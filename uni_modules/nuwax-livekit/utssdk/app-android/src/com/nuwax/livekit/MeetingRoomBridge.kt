@@ -352,7 +352,7 @@ class MeetingRoomBridge(context: Context) {
     return refreshScreenShareState(r)
   }
 
-  fun diag(): String = "probe=android-meeting-20261123-p11 share[${screenShareDiag}] ${floatingWindow.diag()}"
+  fun diag(): String = "probe=android-meeting-20261128-p12 share[${screenShareDiag}] ${floatingWindow.diag()}"
 
   fun configureBackgroundSession(endpoint: String, token: String) { shareLease.configure(endpoint, token) }
 
@@ -399,7 +399,7 @@ class MeetingRoomBridge(context: Context) {
     val r = room ?: return null
     val view = SurfaceViewRenderer(context)
     r.initVideoRenderer(view)
-    applyRemoteScaling(view, true)
+    applyRemoteScaling(view, "", true)
     pipRenderer = view
     updatePipRenderer(view)
     return view
@@ -704,10 +704,10 @@ class MeetingRoomBridge(context: Context) {
       }
       val view = SurfaceViewRenderer(context)
       r.initVideoRenderer(view)
-      applyRemoteScaling(view, hasActiveScreenShare(participant))
-      // 远端还没来帧时透出下层白底（否则格子是纯黑）
+      applyRemoteScaling(view, identity, hasActiveScreenShare(participant))
+      // 手机竖屏画面走 fill 时黑底会被完全盖住；桌面横屏走 fit 时上下露出黑边。
       try {
-        view.setBackgroundColor(Color.TRANSPARENT)
+        view.setBackgroundColor(Color.BLACK)
       } catch (e: Throwable) {
       }
       remoteRenderers[identity] = view
@@ -748,10 +748,16 @@ class MeetingRoomBridge(context: Context) {
     }
   }
 
-  /** 屏幕共享保持完整画面，摄像头才裁切铺满。 */
-  private fun applyRemoteScaling(view: SurfaceViewRenderer, screenShare: Boolean) {
+  /**
+   * 远端画面保持等比：手机摄像头裁切铺满格子；Web/桌面摄像头通常是横屏，完整显示并上下留黑边；
+   * 屏幕共享也必须完整显示，不能裁掉 PPT、代码或桌面边缘。
+   */
+  private fun applyRemoteScaling(view: SurfaceViewRenderer, identity: String, screenShare: Boolean) {
     try {
-      val mode = if (screenShare) {
+      val parts = identity.split(":")
+      val platform = if (parts.size >= 3) parts[2].lowercase() else ""
+      val fit = screenShare || platform == "web"
+      val mode = if (fit) {
         livekit.org.webrtc.RendererCommon.ScalingType.SCALE_ASPECT_FIT
       } else {
         livekit.org.webrtc.RendererCommon.ScalingType.SCALE_ASPECT_FILL
@@ -805,7 +811,7 @@ class MeetingRoomBridge(context: Context) {
   ) {
     val previous = remoteTracks[identity]
     if (previous === next) {
-      applyRemoteScaling(view, hasActiveScreenShare(participant))
+      applyRemoteScaling(view, identity, hasActiveScreenShare(participant))
       return
     }
     try { previous?.removeRenderer(view) } catch (_: Throwable) {}
@@ -817,7 +823,7 @@ class MeetingRoomBridge(context: Context) {
       } catch (_: Throwable) {
       }
     }
-    applyRemoteScaling(view, hasActiveScreenShare(participant))
+    applyRemoteScaling(view, identity, hasActiveScreenShare(participant))
   }
 
   /** 轨道订阅通常晚于 publication；轮询 identity 时顺便把新轨道补到已有视图。 */

@@ -2,7 +2,9 @@ import { EventEmitter } from 'node:events';
 import { readFileSync } from 'node:fs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { RoomEvent, Track } from 'livekit-client';
-import { createMeetingMedia, meetingGridGeometry, meetingStageLayout } from '../../scripts/meeting-harmony/room.mjs';
+import {
+  createMeetingMedia, meetingGridGeometry, meetingStageLayout, meetingVideoUsesContain,
+} from '../../scripts/meeting-harmony/room.mjs';
 
 const rooms = vi.hoisted(() => [] as MockRoom[]);
 vi.mock('livekit-client', async (importOriginal) => {
@@ -67,8 +69,13 @@ describe('Harmony LiveKit room', () => {
     const page = readFileSync(new URL('../../scripts/meeting-harmony/media.html', import.meta.url), 'utf8');
     expect(page).toContain('video { position: absolute; inset: 0;');
     expect(page).toContain('object-fit: cover !important;');
-    expect(page).toContain('video.screen-share { object-fit: contain !important; }');
-    expect(page).toContain('#cameras > figure { height: auto; }');
+    expect(page).toContain('video.desktop-camera, video.screen-share { object-fit: contain !important; }');
+    expect(page).toContain('#cameras > figure { height: 100%; }');
+    expect(meetingVideoUsesContain('tenant:user:android', Track.Source.Camera)).toBe(false);
+    expect(meetingVideoUsesContain('tenant:user:ios', Track.Source.Camera)).toBe(false);
+    expect(meetingVideoUsesContain('tenant:user:harmony', Track.Source.Camera)).toBe(false);
+    expect(meetingVideoUsesContain('tenant:user:web', Track.Source.Camera)).toBe(true);
+    expect(meetingVideoUsesContain('tenant:user:android', Track.Source.ScreenShare)).toBe(true);
   });
 
   it('matches the native mobile grid geometry for two through nine participants', () => {

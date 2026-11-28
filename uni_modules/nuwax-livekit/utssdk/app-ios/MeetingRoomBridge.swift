@@ -32,7 +32,7 @@ import Combine
  */
 public class MeetingRoomBridge: NSObject {
   /// 与页面诊断配套；只有重新制作原生基座才会更新。
-  private static let probeBuild = "ios-meeting-20261125-p13"
+  private static let probeBuild = "ios-meeting-20261128-p14"
   private static var broadcastConfigurationText = "unchecked"
   /// iOS → Android 共享流参数。写入 diag，方便仅凭真机日志确认新基座是否生效。
   private static let screenSharePublishProfile = "bounded720p30-3Mbps-single-h264"
@@ -982,7 +982,9 @@ public class MeetingRoomBridge: NSObject {
     remoteViews[identity]?.track = nil
     let view = VideoView()
     view.mirrorMode = .off
-    view.layoutMode = hasActiveScreenShare(participant) ? .fit : .fill
+    view.layoutMode = shouldFitRemoteVideo(identity, participant) ? .fit : .fill
+    // 手机竖屏 fill 时黑底会被画面盖住；桌面横屏 fit 时上下自然露出黑边。
+    view.backgroundColor = .black
     if let track = firstVideoTrack(participant) {
       view.track = track
       remoteTrackIDs[identity] = ObjectIdentifier(track)
@@ -1087,6 +1089,16 @@ public class MeetingRoomBridge: NSObject {
     return false
   }
 
+  /**
+   * 手机摄像头裁切铺满宫格；Web/桌面摄像头通常是横屏，完整显示并上下留黑边；
+   * 屏幕共享同样必须 fit，避免裁掉桌面边缘。
+   */
+  private static func shouldFitRemoteVideo(_ identity: String, _ participant: RemoteParticipant) -> Bool {
+    let parts = identity.split(separator: ":", omittingEmptySubsequences: false)
+    let platform = parts.count >= 3 ? parts[2].lowercased() : ""
+    return hasActiveScreenShare(participant) || platform == "web"
+  }
+
   /** 已有视图在轨道晚到、摄像头切共享或共享切摄像头时，幂等补绑最新轨道。 */
   private static func syncRemoteVideoViews(_ current: Room) {
     onMain {
@@ -1100,7 +1112,7 @@ public class MeetingRoomBridge: NSObject {
           continue
         }
         ensureVideoSubscriptions(participant)
-        view.layoutMode = hasActiveScreenShare(participant) ? .fit : .fill
+        view.layoutMode = shouldFitRemoteVideo(identity, participant) ? .fit : .fill
         guard let track = firstVideoTrack(participant) else {
           view.track = nil
           remoteTrackIDs.removeValue(forKey: identity)

@@ -286,6 +286,12 @@ export function meetingGridGeometry(count, preferredColumns) {
   return { columns, rows: Math.max(1, Math.ceil(cells / columns)) };
 }
 
+/** 手机摄像头铺满卡片；Web/桌面横屏与屏幕共享完整显示并由黑边补齐。 */
+export function meetingVideoUsesContain(identity, source) {
+  const platform = typeof identity === 'string' ? (identity.split(':')[2] || '').toLowerCase() : '';
+  return source === Track.Source.ScreenShare || platform === 'web';
+}
+
 export function meetingStageLayout(presentation, cameras, shared, fullscreen) {
   const mode = presentation.mode || 'grid';
   const members = new Map();
@@ -433,6 +439,8 @@ function mount() {
         media.autoplay = true;
         media.playsInline = true;
         media.classList.toggle('screen-share', track.source === Track.Source.ScreenShare);
+        media.classList.toggle('desktop-camera', participant &&
+          meetingVideoUsesContain(participant.identity, track.source));
         if (participant && track.source === Track.Source.Camera) media.muted = true;
         const element = participant ? document.createElement('figure') : media;
         const caption = participant ? createCaption() : undefined;

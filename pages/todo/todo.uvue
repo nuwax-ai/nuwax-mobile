@@ -41,7 +41,7 @@
             <view class="todo__main">
               <view class="todo__title-row">
                 <text class="todo__name" :class="item.completed ? 'todo__name--done' : ''">{{ item.title }}</text>
-                <view v-if="item.completed && item.sourceText.length > 0" class="todo__tag todo__tag--aside">
+                <view v-if="item.sourceText.length > 0" class="todo__tag todo__tag--aside">
                   <text class="todo__tag-text">{{ item.sourceText }}</text>
                 </view>
               </view>
@@ -56,8 +56,8 @@
             </view>
             <view
               class="todo__check"
-              :class="item.completed ? 'todo__check--on' : ''"
-              @click.stop="openComplete(item)"
+              :class="mineCheckClass(item)"
+              @click.stop="openComplete(item, true)"
             >
               <view v-if="item.completed" class="todo__tick"></view>
             </view>
@@ -99,7 +99,7 @@
             <view
               class="todo__check"
               :class="item.completed ? 'todo__check--on' : ''"
-              @click.stop="openComplete(item)"
+              @click.stop="openComplete(item, false)"
             >
               <view v-if="item.completed" class="todo__tick"></view>
             </view>
@@ -121,9 +121,9 @@
   import { onShow } from "@dcloudio/uni-app";
   import { emptyI18nParams, t as translateFn, toI18nParams } from "@/utils/i18n";
   import { SUCCESS_CODE } from "@/constants/codes.constants";
-  import { apiErrorMessage, apiResCode, apiResData } from "@/utils/apiResponse";
-  import { apiCalendarListMyCreated, apiCalendarListMyParticipated } from "@/servers/calendar/calendar.uts";
-  import { CalendarEventQueryReq } from "@/types/interfaces/calendar";
+  import { apiErrorMessage, apiResCode, apiResData, apiResMessage } from "@/utils/apiResponse";
+  import { apiCalendarListMyCreated, apiCalendarListMyParticipated, apiCalendarReopen } from "@/servers/calendar/calendar.uts";
+  import { CalendarEventQueryReq, CalendarIdReq } from "@/types/interfaces/calendar";
   import { CalendarCategoryEnum, CalendarEventStatusEnum } from "@/types/enums/calendar";
   import { getMyUserIdSync } from "@/utils/imNoticeBar";
   import TodoCreateSheet from "./components/todo-create-sheet/todo-create-sheet.uvue";
@@ -317,20 +317,77 @@
     return dueChip(label);
   }
 
+  function asObject(raw: any | null): UTSJSONObject | null {
+    if (raw == null) {
+      return null;
+    }
+    try {
+      const text = JSON.stringify(raw);
+      if (text == null || text.length == 0 || text.charAt(0) != "{") {
+        return null;
+      }
+      return JSON.parse(text) as UTSJSONObject | null;
+    } catch (_error) {
+      return null;
+    }
+  }
+
+  function profileText(row: UTSJSONObject): string {
+    const keys = ["name", "nickName", "displayName", "userName", "realName"];
+    for (let i = 0; i < keys.length; i++) {
+      const direct = readText(row, keys[i]);
+      if (direct.length > 0) {
+        return direct;
+      }
+    }
+    const user = asObject(row["user"]);
+    if (user == null) {
+      return "";
+    }
+    for (let i = 0; i < keys.length; i++) {
+      const nested = readText(user, keys[i]);
+      if (nested.length > 0) {
+        return nested;
+      }
+    }
+    return "";
+  }
+
   function personName(row: UTSJSONObject, myId: string): string {
     const userId = readText(row, "userId");
     if (myId.length > 0 && userId == myId) {
       return t("Mobile.Discover.todoAssigneeMe");
     }
-    const name = readText(row, "name");
-    if (name.length > 0) {
-      return name;
+    return profileText(row);
+  }
+
+  /** 我负责的列表里，当前用户不是创建人时，取创建人展示名。 */
+  function creatorDisplayName(record: UTSJSONObject, myId: string): string {
+    const creatorId = readText(record, "creatorId");
+    if (creatorId.length == 0 || (myId.length > 0 && creatorId == myId)) {
+      return "";
     }
-    const nick = readText(row, "nickName");
-    if (nick.length > 0) {
-      return nick;
+    const creatorKeys = ["creatorName", "creatorNickName", "creatorDisplayName", "creatorUserName"];
+    for (let i = 0; i < creatorKeys.length; i++) {
+      const direct = readText(record, creatorKeys[i]);
+      if (direct.length > 0) {
+        return direct;
+      }
     }
-    return readText(row, "userName");
+    const creator = asObject(record["creator"]);
+    if (creator != null) {
+      const nested = profileText(creator);
+      if (nested.length > 0) {
+        return nested;
+      }
+    }
+    const participants = asRecordList(record["participants"]);
+    for (let i = 0; i < participants.length; i++) {
+      if (readText(participants[i], "userId") == creatorId) {
+        return personName(participants[i], myId);
+      }
+    }
+    return "";
   }
 
   function fromLabel(name: string): string {
@@ -405,7 +462,7 @@
     return line;
   }
 
-  function mapRows(raw: any | null): TodoRow[] {
+  function mapRows(raw: any | null, participated: boolean): TodoRow[] {
     const rows: TodoRow[] = [];
     const now = new Date();
     const todayText = formatDay(now);
@@ -438,7 +495,8 @@
       row.creator = myId.length > 0 && creatorId == myId;
       row.assigneeLine = buildAssigneeLine(record);
       row.requireSubmit = readBool(record, "requireSubmit");
-      row.sourceText = fromLabel(sourceName(record, myId));
+      const fromName = participated ? creatorDisplayName(record, myId) : sourceName(record, myId);
+      row.sourceText = fromLabel(fromName);
       row.completeMode = readText(record, "completeMode");
       const hint = readTodoCompleteHint(record, myId);
       row.completeScope = hint.scope;
@@ -466,13 +524,13 @@
         if (apiResCode(res) != SUCCESS_CODE) {
           return null;
         }
-        return mapRows(apiResData<any>(res));
+        return mapRows(apiResData<any>(res), true);
       }
       const created = await apiCalendarListMyCreated(query);
       if (apiResCode(created) != SUCCESS_CODE) {
         return null;
       }
-      return mapRows(apiResData<any>(created));
+      return mapRows(apiResData<any>(created), false);
     } catch (error) {
       const message = apiErrorMessage(error);
       if (message.length > 0) {
@@ -568,8 +626,56 @@
     uni.navigateTo({ url: "/pages/todo/todo-detail?id=" + id });
   }
 
-  function openComplete(item: TodoRow): void {
-    if (item.completed || item.id.length == 0) {
+  let reopening = false;
+
+  /** 我负责的已完成待办，创建人点勾选可重新打开。 */
+  async function reopenParticipated(id: string): Promise<void> {
+    if (reopening || id.length == 0) {
+      return;
+    }
+    reopening = true;
+    try {
+      const query = new CalendarIdReq();
+      query.id = id;
+      const res = await apiCalendarReopen(query);
+      if (apiResCode(res) != SUCCESS_CODE) {
+        const message = apiResMessage(res);
+        if (message.length > 0) {
+          uni.showToast({ title: message, icon: "none" });
+        }
+        reopening = false;
+        return;
+      }
+      uni.showToast({ title: t("Mobile.Discover.todoRestored"), icon: "none" });
+      loadTab(true, true);
+      loadTab(false, true);
+    } catch (error) {
+      const message = apiErrorMessage(error);
+      if (message.length > 0) {
+        uni.showToast({ title: message, icon: "none" });
+      }
+    }
+    reopening = false;
+  }
+
+  function mineCheckClass(item: TodoRow): string {
+    if (!item.completed) {
+      return "";
+    }
+    if (!item.creator) {
+      return "todo__check--on todo__check--locked";
+    }
+    return "todo__check--on";
+  }
+
+  function openComplete(item: TodoRow, participated: boolean): void {
+    if (item.id.length == 0) {
+      return;
+    }
+    if (item.completed) {
+      if (participated && item.creator) {
+        reopenParticipated(item.id);
+      }
       return;
     }
     const proxy = completeSheetRef.value as ComponentPublicInstance | null;
@@ -582,7 +688,8 @@
   }
 
   function onCompleteDone(): void {
-    loadTab(pageIndex.value == 0, true);
+    loadTab(true, true);
+    loadTab(false, true);
   }
 
   function onAdd(): void {
@@ -789,6 +896,10 @@
   .todo__check--on {
     background-color: #5b4dff;
     border-color: #5b4dff;
+  }
+
+  .todo__check--locked {
+    opacity: 0.4;
   }
 
   .todo__tick {

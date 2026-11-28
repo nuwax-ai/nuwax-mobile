@@ -2,17 +2,18 @@
   <!--
     会中弹幕飘屏层（零 props，自驱）。
 
-    ★为什么不用 CSS `@keyframes`：uvue App 端动画支持有限（同 voice-wave-bars 的结论），
-      keyframes 不跑时元素会永远停在起点（left:100%），表现就是「弹幕完全不出现」。
-      这里用约 30fps 定时器更新 left，并逐帧创建新渲染对象，保证原生模板实际刷新。
-    ★逐帧只改本组件内部的 ref：会议页只负责 push 队列，不参与重渲。
+    ★不用 CSS `@keyframes`：uvue App 端动画支持有限（同 voice-wave-bars 的结论），
+      keyframes 不跑时元素会永远停在起点，表现就是「弹幕完全不出现」。
+    ★也不要用定时器逐帧改 `left`：`left` 会触发布局，Android / 鸿蒙上会高频重排，
+      iOS 的 30fps 整数像素位移也会有明显台阶感。这里仅在入场时更新一次 transform，
+      后续位移交给原生 transition 合成线程；JS 只低频取队列和清理到期项。
   -->
   <view class="md-layer">
     <view
       v-for="item in items"
       :key="item.id"
       class="md-item"
-      :style="'top:' + item.top + 'px;left:' + item.x + 'px'"
+      :style="itemStyle(item)"
     >
       <text v-if="item.name.length > 0" class="md-name" :lines="1">{{ item.name }}</text>
       <text class="md-text" :lines="1">{{ item.text }}</text>
@@ -30,10 +31,11 @@
     name: string = "";
     text: string = "";
     top: number = 0;
-    /** 起始时间（ms）：位移进度由 `now - startAt` 推出来，掉帧也不会累计漂移。 */
-    startAt: number = 0;
-    duration: number = 8000;
-    /** 横向位置（px）。uni-app x 原生端对动态 transform 的局部刷新不稳定，使用 left 保证跑动。 */
+    /** 到期时间（ms）：只用于移除节点，不参与逐帧计算。 */
+    expiresAt: number = 0;
+    /** transition 时长；首帧为 0，确保节点先落在屏幕右侧。 */
+    transitionMs: number = 0;
+    /** 横向位置（px）：只写入场起点和离场终点两次。 */
     x: number = 0;
   }
 
@@ -46,33 +48,58 @@
   const LANES = 4;
 
   let timer = -1;
+  let mounted = false;
   let seq = 0;
   let viewportWidth = 375;
 
-  function tick(): void {
+  function itemStyle(item: DanmakuRenderItem): string {
+    return `top:${item.top}px;transform:translateX(${item.x}px);transition-property:transform;transition-duration:${item.transitionMs}ms;transition-timing-function:linear;`;
+  }
+
+  /**
+   * 让刚插入的节点开始移动。必须与插入分成两次原生提交，否则起点和终点可能
+   * 被合并成同一帧，transition 不会触发。这里一批消息只重建一次数组。
+   */
+  function startMoving(ids: string[]): void {
+    if (!mounted || ids.length == 0) return;
     const now = Date.now();
     const list = items.value;
     const next: DanmakuRenderItem[] = [];
     for (let i = 0; i < list.length; i++) {
       const previous = list[i];
-      const progress = (now - previous.startAt) / previous.duration;
-      if (progress >= 1) {
+      if (!ids.includes(previous.id)) {
+        next.push(previous);
         continue;
       }
-      // 每帧创建新实例：UTS 原生模板不会稳定追踪 class 实例字段的原地变更，
-      // 只换数组但复用同一实例仍可能停在首次渲染位置。
       const item = new DanmakuRenderItem();
       item.id = previous.id;
       item.name = previous.name;
       item.text = previous.text;
       item.top = previous.top;
-      item.startAt = previous.startAt;
-      item.duration = previous.duration;
-      item.x = Math.round(viewportWidth + 24 - progress * (viewportWidth + 320));
+      item.expiresAt = now + MOVE_MS + 200;
+      item.transitionMs = MOVE_MS;
+      item.x = -320;
+      next.push(item);
+    }
+    items.value = next;
+  }
+
+  function poll(): void {
+    const now = Date.now();
+    const list = items.value;
+    const next: DanmakuRenderItem[] = [];
+    let changed = false;
+    for (let i = 0; i < list.length; i++) {
+      const item = list[i];
+      if (item.expiresAt > 0 && item.expiresAt <= now) {
+        changed = true;
+        continue;
+      }
       next.push(item);
     }
     // 新弹幕：一次取空队列，按到达顺序错开轨道
     const fresh = drainMeetingDanmaku();
+    const freshIds: string[] = [];
     for (let i = 0; i < fresh.length; i++) {
       seq++;
       const source: MeetingDanmakuMessage = fresh[i];
@@ -81,29 +108,35 @@
       item.name = source.name;
       item.text = source.text;
       item.top = 8 + (seq % LANES) * 32;
-      item.startAt = now;
-      item.duration = MOVE_MS;
-      item.x = viewportWidth;
+      item.x = viewportWidth + 24;
       next.push(item);
+      freshIds.push(item.id);
+      changed = true;
     }
     while (next.length > MAX_ITEMS) {
       next.shift();
+      changed = true;
     }
-    // 新数组 + 全新 item 实例，强制原生模板逐帧刷新 left，形成稳定的右进左出跑马灯。
-    items.value = next;
+    if (changed) items.value = next;
+    if (freshIds.length > 0) {
+      // 给 Android / 鸿蒙原生模板留出一次布局提交；50ms 不影响体感，但能稳定触发过渡。
+      setTimeout(() => { startMoving(freshIds); }, 50);
+    }
   }
 
   onMounted(() => {
     if (timer != -1) {
       return;
     }
+    mounted = true;
     const info = uni.getSystemInfoSync();
     viewportWidth = info.windowWidth > 0 ? info.windowWidth : 375;
-    // left 会参与布局，使用约 30fps，兼顾流畅度和会议页面渲染开销。
-    timer = setInterval(() => { tick(); }, 33);
+    // 消息桥本身约 300ms 拉取一次；100ms 只负责消费队列，不会逐帧改 UI。
+    timer = setInterval(() => { poll(); }, 100);
   });
 
   onUnmounted(() => {
+    mounted = false;
     if (timer != -1) {
       clearInterval(timer);
       timer = -1;
@@ -126,6 +159,7 @@
 
   .md-item {
     position: absolute;
+    left: 0;
     display: flex;
     flex-direction: row;
     align-items: center;

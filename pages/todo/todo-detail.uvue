@@ -2,7 +2,13 @@
   <!-- 待办详情：标题与状态、属性、提交内容，以及完成操作 -->
   <view class="detail">
     <!-- 顶栏 -->
-    <custom-nav-bar :title="t('Mobile.Discover.todoDetailTitle')" className="border-b" hasSafetyZone :show-back="true" />
+    <custom-nav-bar :title="t('Mobile.Discover.todoDetailTitle')" className="border-b" hasSafetyZone :show-back="true">
+      <template #right>
+        <view class="detail__more" @click="openMenu">
+          <svg-icon name="icon-More" size="20" unit="px" color="#1f2329" />
+        </view>
+      </template>
+    </custom-nav-bar>
     <scroll-view v-if="ready" class="detail__scroll" direction="vertical" :show-scrollbar="false">
       <!-- 标题、完成状态、负责人 -->
       <view class="detail__card">
@@ -65,6 +71,36 @@
     </view>
     <!-- 需要提交内容时，从这里打开完成弹层 -->
     <todo-complete-sheet ref="completeSheetRef" @done="onCompleteDone" />
+    <!-- 取消、重新打开 -->
+    <uni-modal-popup
+      ref="menuPopupRef"
+      position="bottom"
+      height="auto"
+      :show-header="false"
+      :body-scroll="false"
+      :mask-click="true"
+      :round="true"
+      :close-on-slide-down="false"
+      :z-index="1600"
+    >
+      <view class="menu">
+        <view class="menu__group">
+          <view class="menu__item" @click="cancelTodo">
+            <text class="menu__text menu__text--danger">{{ t("Mobile.Discover.todoCancel") }}</text>
+          </view>
+          <view class="menu__line"></view>
+          <view class="menu__item" @click="reopenTodo">
+            <text class="menu__text">{{ t("Mobile.Discover.todoReopen") }}</text>
+          </view>
+        </view>
+        <view class="menu__group menu__group--gap">
+          <view class="menu__item" @click="closeMenu">
+            <text class="menu__text">{{ t("Mobile.Discover.todoMenuClose") }}</text>
+          </view>
+        </view>
+        <safety-zone />
+      </view>
+    </uni-modal-popup>
   </view>
 </template>
 
@@ -74,8 +110,8 @@
   import { emptyI18nParams, t as translateFn, toI18nParams } from "@/utils/i18n";
   import { avatarGradient } from "@/pages/message/components/im-row-helpers.uts";
   import { SUCCESS_CODE } from "@/constants/codes.constants";
-  import { apiErrorMessage, apiResCode, apiResData } from "@/utils/apiResponse";
-  import { apiCalendarDetail } from "@/servers/calendar/calendar.uts";
+  import { apiErrorMessage, apiResCode, apiResData, apiResMessage } from "@/utils/apiResponse";
+  import { apiCalendarCancel, apiCalendarDetail, apiCalendarReopen } from "@/servers/calendar/calendar.uts";
   import { CalendarIdReq } from "@/types/interfaces/calendar";
   import { CalendarCompleteModeEnum, CalendarEventStatusEnum, CalendarRemindTypeEnum } from "@/types/enums/calendar";
   import { getMyUserIdSync } from "@/utils/imNoticeBar";
@@ -102,6 +138,8 @@
   const completeScope = ref<string>("");
   const pendingNames = ref<string>("");
   const completeSheetRef = ref<any | null>(null);
+  const menuPopupRef = ref<any | null>(null);
+  const menuBusy = ref<boolean>(false);
   const title = ref<string>("");
   const statusText = ref<string>("");
   const dueText = ref<string>("");
@@ -161,28 +199,68 @@
     }
   }
 
+  function asJsonObject(raw: any | null): UTSJSONObject | null {
+    if (raw == null) {
+      return null;
+    }
+    try {
+      const text = JSON.stringify(raw);
+      if (text == null || text.length == 0 || text.charAt(0) != "{") {
+        return null;
+      }
+      return JSON.parse(text) as UTSJSONObject | null;
+    } catch (_error) {
+      return null;
+    }
+  }
+
+  /** 兼容真实数组，以及 JSON 解析后变成数字键对象的 participants。 */
   function asRecordList(raw: any | null): UTSJSONObject[] {
     const list: UTSJSONObject[] = [];
     if (raw == null) {
       return list;
     }
-    try {
-      const text = JSON.stringify(raw);
-      if (text == null || text.length == 0 || text.charAt(0) != "[") {
-        return list;
-      }
-      const parsed = JSON.parse(text) as UTSJSONObject[] | null;
-      if (parsed == null) {
-        return list;
-      }
-      for (let i = 0; i < parsed.length; i++) {
-        const row = parsed[i];
-        if (row != null) {
-          list.push(row);
+    const items: any[] = [];
+    if (Array.isArray(raw)) {
+      const rows = raw as any[];
+      for (let i = 0; i < rows.length; i++) {
+        if (rows[i] != null) {
+          items.push(rows[i]);
         }
       }
-    } catch (_error) {
-      return list;
+    } else {
+      try {
+        const text = JSON.stringify(raw);
+        if (text == null || text.length == 0) {
+          return list;
+        }
+        const parsed = JSON.parse(text);
+        if (Array.isArray(parsed)) {
+          const rows = parsed as any[];
+          for (let i = 0; i < rows.length; i++) {
+            if (rows[i] != null) {
+              items.push(rows[i]);
+            }
+          }
+        } else if (parsed != null) {
+          const obj = parsed as UTSJSONObject;
+          const keys = UTSJSONObject.keys(obj);
+          for (let i = 0; i < keys.length; i++) {
+            const value = obj[keys[i]];
+            if (value != null) {
+              items.push(value);
+            }
+          }
+        }
+      } catch (_error) {
+        return list;
+      }
+    }
+    for (let i = 0; i < items.length; i++) {
+      const row = asJsonObject(items[i]);
+      if (row != null) {
+        list.push(row);
+      }
     }
     return list;
   }
@@ -311,20 +389,48 @@
     return cleaned.charAt(0);
   }
 
+  function profileText(row: UTSJSONObject, key: string): string {
+    const direct = readText(row, key);
+    if (direct.length > 0) {
+      return direct;
+    }
+    const user = asJsonObject(row["user"]);
+    if (user == null) {
+      return "";
+    }
+    return readText(user, key);
+  }
+
   function displayName(row: UTSJSONObject, myId: string): string {
     const userId = readText(row, "userId");
     if (myId.length > 0 && userId == myId) {
       return t("Mobile.Discover.todoAssigneeMe");
     }
-    const name = readText(row, "name");
+    const name = profileText(row, "name");
     if (name.length > 0) {
       return name;
     }
-    const nick = readText(row, "nickName");
+    const nick = profileText(row, "nickName");
     if (nick.length > 0) {
       return nick;
     }
-    return readText(row, "userName");
+    const display = profileText(row, "displayName");
+    if (display.length > 0) {
+      return display;
+    }
+    const account = profileText(row, "userName");
+    if (account.length > 0) {
+      return account;
+    }
+    return userId;
+  }
+
+  function displayAvatar(row: UTSJSONObject): string {
+    const avatar = profileText(row, "avatar");
+    if (avatar.length > 0) {
+      return avatar;
+    }
+    return profileText(row, "avatarUrl");
   }
 
   function priorityLabel(raw: string): string {
@@ -402,11 +508,26 @@
     if (myId.length > 0 && creatorId == myId) {
       creator = t("Mobile.Discover.todoAssigneeMe");
     }
+    const seenIds: string[] = [];
     for (let i = 0; i < participants.length; i++) {
       const row = participants[i];
+      const userId = readText(row, "userId");
+      if (userId.length > 0) {
+        let duplicated = false;
+        for (let j = 0; j < seenIds.length; j++) {
+          if (seenIds[j] == userId) {
+            duplicated = true;
+            break;
+          }
+        }
+        if (duplicated) {
+          continue;
+        }
+        seenIds.push(userId);
+      }
       const person = new TodoPerson();
       person.name = displayName(row, myId);
-      person.avatar = readText(row, "avatar");
+      person.avatar = displayAvatar(row);
       person.letters = lettersOf(person.name);
       person.avatarStyle = "background-image: " + avatarGradient(person.name) + ";";
       if (person.name.length > 0) {
@@ -496,6 +617,67 @@
       return;
     }
     openCompleteSheet();
+  }
+
+  function callMenu(method: string): void {
+    const proxy = menuPopupRef.value as ComponentPublicInstance | null;
+    if (proxy == null) {
+      return;
+    }
+    proxy.$callMethod(method);
+  }
+
+  function openMenu(): void {
+    if (eventId.length == 0) {
+      return;
+    }
+    callMenu("open");
+  }
+
+  function closeMenu(): void {
+    callMenu("close");
+  }
+
+  function showActionMessage(message: string): void {
+    if (message.length == 0) {
+      return;
+    }
+    uni.showToast({ title: message, icon: "none" });
+  }
+
+  async function runMenuAction(cancel: boolean): Promise<void> {
+    if (eventId.length == 0 || menuBusy.value) {
+      return;
+    }
+    menuBusy.value = true;
+    closeMenu();
+    try {
+      const query = new CalendarIdReq();
+      query.id = eventId;
+      const res = cancel ? await apiCalendarCancel(query) : await apiCalendarReopen(query);
+      if (apiResCode(res) != SUCCESS_CODE) {
+        showActionMessage(apiResMessage(res));
+        menuBusy.value = false;
+        return;
+      }
+      const obj = asObject(apiResData<any>(res));
+      if (obj != null) {
+        applyDetail(obj);
+      } else {
+        await loadDetail();
+      }
+    } catch (error) {
+      showActionMessage(apiErrorMessage(error));
+    }
+    menuBusy.value = false;
+  }
+
+  function cancelTodo(): void {
+    runMenuAction(true);
+  }
+
+  function reopenTodo(): void {
+    runMenuAction(false);
   }
 
   onLoad((options: any) => {
@@ -675,5 +857,50 @@
     font-size: 16px;
     font-weight: 600;
     color: #ffffff;
+  }
+
+  .detail__more {
+    width: 44px;
+    height: 44px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .menu {
+    padding: 8px 12px 8px;
+    background-color: #f2f3f5;
+  }
+
+  .menu__group {
+    border-radius: 12px;
+    background-color: #ffffff;
+    overflow: hidden;
+  }
+
+  .menu__group--gap {
+    margin-top: 8px;
+  }
+
+  .menu__item {
+    height: 52px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .menu__line {
+    height: 1px;
+    margin: 0 16px;
+    background-color: #f2f3f5;
+  }
+
+  .menu__text {
+    font-size: 16px;
+    color: #1f2329;
+  }
+
+  .menu__text--danger {
+    color: #f53f3f;
   }
 </style>

@@ -49,29 +49,43 @@
           <text class="detail__label">{{ t("Mobile.Discover.todoRequirements") }}</text>
           <text class="detail__value">{{ t("Mobile.Discover.todoRequireFile") }}</text>
         </view>
-        <view class="detail__row detail__row--last">
+        <view class="detail__row" :class="sourceName.length == 0 ? 'detail__row--last' : ''">
           <text class="detail__label">{{ t("Mobile.Discover.todoCreator") }}</text>
           <text class="detail__value">{{ creatorName }}</text>
         </view>
+        <view v-if="sourceName.length > 0" class="detail__row detail__row--last">
+          <text class="detail__label">{{ t("Mobile.Discover.todoSource") }}</text>
+          <text class="detail__value">{{ sourceName }}</text>
+        </view>
       </view>
 
-      <!-- 已提交的内容 -->
+      <!-- 已提交的内容。普通责任人看不到其他人的提交 -->
       <view class="detail__card detail__card--gap">
         <text class="detail__section">{{ t("Mobile.Discover.todoSubmitTitle") }}</text>
-        <text v-if="submits.length == 0" class="detail__muted">{{ t("Mobile.Discover.todoSubmitEmpty") }}</text>
-        <text v-for="(line, index) in submits" :key="index" class="detail__submit">{{ line }}</text>
+        <view v-if="submitLocked" class="detail__lock">
+          <view class="detail__lock-mark">
+            <view class="detail__lock-shackle"></view>
+            <view class="detail__lock-body"></view>
+          </view>
+          <text class="detail__lock-text">{{ t("Mobile.Discover.todoSubmitLocked") }}</text>
+        </view>
+        <view v-else>
+          <text v-if="submits.length == 0" class="detail__muted">{{ t("Mobile.Discover.todoSubmitEmpty") }}</text>
+          <text v-for="(line, index) in submits" :key="index" class="detail__submit">{{ line }}</text>
+        </view>
       </view>
     </scroll-view>
-    <!-- 未完成时停在底部的确认按钮 -->
-    <view v-if="ready && canComplete" class="detail__footer">
-      <view class="detail__done" :class="submitting ? 'detail__done--busy' : ''" hover-class="detail__done--hover" @click="confirmDone">
-        <text class="detail__done-text">{{ t("Mobile.Discover.todoConfirmDone") }}</text>
+    <!-- 未完成时确认完成；自己已完成时撤销 -->
+    <view v-if="ready && (canComplete || canRevoke)" class="detail__footer">
+      <view class="detail__done" :class="submitting ? 'detail__done--busy' : ''" hover-class="detail__done--hover" @click="onFooterTap">
+        <view v-if="submitting" class="detail__spin" :style="spinStyle"></view>
+        <text class="detail__done-text">{{ canRevoke ? t("Mobile.Discover.todoRevokeMine") : t("Mobile.Discover.todoConfirmDone") }}</text>
       </view>
       <safety-zone />
     </view>
     <!-- 需要提交内容时，从这里打开完成弹层 -->
     <todo-complete-sheet ref="completeSheetRef" @done="onCompleteDone" />
-    <!-- 取消、重新打开 -->
+    <!-- 取消待办 -->
     <uni-modal-popup
       ref="menuPopupRef"
       position="bottom"
@@ -88,10 +102,6 @@
           <view class="menu__item" @click="cancelTodo">
             <text class="menu__text menu__text--danger">{{ t("Mobile.Discover.todoCancel") }}</text>
           </view>
-          <view class="menu__line"></view>
-          <view class="menu__item" @click="reopenTodo">
-            <text class="menu__text">{{ t("Mobile.Discover.todoReopen") }}</text>
-          </view>
         </view>
         <view class="menu__group menu__group--gap">
           <view class="menu__item" @click="closeMenu">
@@ -105,13 +115,14 @@
 </template>
 
 <script setup lang="uts">
-  import { ref, type ComponentPublicInstance } from "vue";
+  import { computed, onUnmounted, ref, type ComponentPublicInstance } from "vue";
   import { onLoad } from "@dcloudio/uni-app";
   import { emptyI18nParams, t as translateFn, toI18nParams } from "@/utils/i18n";
   import { avatarGradient } from "@/pages/message/components/im-row-helpers.uts";
   import { SUCCESS_CODE } from "@/constants/codes.constants";
   import { apiErrorMessage, apiResCode, apiResData, apiResMessage } from "@/utils/apiResponse";
   import { apiCalendarCancel, apiCalendarDetail, apiCalendarReopen } from "@/servers/calendar/calendar.uts";
+  import { apiImConvDetail } from "@/servers/im.uts";
   import { CalendarIdReq } from "@/types/interfaces/calendar";
   import { CalendarCompleteModeEnum, CalendarEventStatusEnum, CalendarRemindTypeEnum } from "@/types/enums/calendar";
   import { getMyUserIdSync } from "@/utils/imNoticeBar";
@@ -130,6 +141,12 @@
   const ready = ref<boolean>(false);
   const submitting = ref<boolean>(false);
   const canComplete = ref<boolean>(false);
+  const canRevoke = ref<boolean>(false);
+  const submitLocked = ref<boolean>(false);
+  const sourceName = ref<string>("");
+  const spinDeg = ref<number>(0);
+  let spinTimer = 0;
+  let groupToken = 0;
   const needSubmit = ref<boolean>(false);
   const requireFile = ref<boolean>(false);
   const assigneeLine = ref<string>("");
@@ -151,6 +168,33 @@
   const people = ref<TodoPerson[]>([]);
   const submits = ref<string[]>([]);
   let eventId = "";
+
+  const spinStyle = computed((): UTSJSONObject => {
+    const style = new UTSJSONObject();
+    style["transform"] = `rotate(${spinDeg.value}deg)`;
+    style["transitionDuration"] = "800ms";
+    style["borderTopColor"] = "#ffffff";
+    style["borderRightColor"] = "#ffffff";
+    return style;
+  });
+
+  function stopSpin(): void {
+    if (spinTimer != 0) {
+      clearTimeout(spinTimer);
+      spinTimer = 0;
+    }
+  }
+
+  function spinTick(): void {
+    spinDeg.value = spinDeg.value + 360;
+    spinTimer = setTimeout(spinTick, 800);
+  }
+
+  function startSpin(): void {
+    stopSpin();
+    spinDeg.value = 0;
+    spinTimer = setTimeout(spinTick, 16);
+  }
 
   function readQuery(options: any | null, key: string): string {
     if (options == null) {
@@ -425,6 +469,94 @@
     return userId;
   }
 
+  function nestedName(raw: any | null): string {
+    const row = asJsonObject(raw);
+    if (row == null) {
+      return "";
+    }
+    const name = readText(row, "name");
+    if (name.length > 0) {
+      return name;
+    }
+    return readText(row, "groupName");
+  }
+
+  /** 待办挂在群上时，取群名。 */
+  function groupDisplayName(obj: UTSJSONObject): string {
+    const direct = readText(obj, "groupName");
+    if (direct.length > 0) {
+      return direct;
+    }
+    const convName = readText(obj, "groupConvName");
+    if (convName.length > 0) {
+      return convName;
+    }
+    const nested = nestedName(obj["group"]);
+    if (nested.length > 0) {
+      return nested;
+    }
+    return nestedName(obj["groupConv"]);
+  }
+
+  function isAdminRole(text: string): boolean {
+    return text == "2" || text == "3" || text == "ADMIN" || text == "OWNER";
+  }
+
+  /** 详情里如果已经带了群管理身份，就不必再等会话详情。 */
+  function eventSaysGroupAdmin(obj: UTSJSONObject): boolean {
+    if (readBool(obj, "groupAdmin") || readBool(obj, "isGroupAdmin")) {
+      return true;
+    }
+    if (isAdminRole(readText(obj, "myGroupRole")) || isAdminRole(readText(obj, "groupRole"))) {
+      return true;
+    }
+    const group = asJsonObject(obj["group"]);
+    if (group != null && (readBool(group, "groupAdmin") || isAdminRole(readText(group, "myRole")))) {
+      return true;
+    }
+    const conv = asJsonObject(obj["groupConv"]);
+    if (conv != null && (readBool(conv, "groupAdmin") || isAdminRole(readText(conv, "myRole")))) {
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * 群待办补群名，并确认当前用户是不是群主或管理员。
+   * 普通责任人在结果回来前先保持提交内容不可见。
+   */
+  async function loadGroupAccess(convId: string): Promise<void> {
+    groupToken = groupToken + 1;
+    const token = groupToken;
+    if (convId.length == 0) {
+      return;
+    }
+    try {
+      const res = await apiImConvDetail(convId, "", true, true);
+      if (token != groupToken) {
+        return;
+      }
+      if (apiResCode(res) != SUCCESS_CODE) {
+        return;
+      }
+      const data = asObject(apiResData<any>(res));
+      if (data == null) {
+        return;
+      }
+      if (sourceName.value.length == 0) {
+        const name = readText(data, "name");
+        if (name.length > 0) {
+          sourceName.value = name;
+        }
+      }
+      if (isAdminRole(readText(data, "myRole"))) {
+        submitLocked.value = false;
+      }
+    } catch (_error) {
+      return;
+    }
+  }
+
   function displayAvatar(row: UTSJSONObject): string {
     const avatar = profileText(row, "avatar");
     if (avatar.length > 0) {
@@ -504,6 +636,7 @@
       nextSubmits.push(eventRemark);
     }
     let creator = "";
+    let mineDone = false;
     const creatorId = readText(obj, "creatorId");
     if (myId.length > 0 && creatorId == myId) {
       creator = t("Mobile.Discover.todoAssigneeMe");
@@ -512,6 +645,10 @@
     for (let i = 0; i < participants.length; i++) {
       const row = participants[i];
       const userId = readText(row, "userId");
+      const completedText = readText(row, "completed");
+      if (myId.length > 0 && userId == myId && (readBool(row, "completed") || completedText == "1")) {
+        mineDone = true;
+      }
       if (userId.length > 0) {
         let duplicated = false;
         for (let j = 0; j < seenIds.length; j++) {
@@ -533,7 +670,7 @@
       if (person.name.length > 0) {
         nextPeople.push(person);
       }
-      if (creator.length == 0 && readText(row, "userId") == creatorId) {
+      if (creator.length == 0 && userId == creatorId) {
         creator = person.name;
       }
       const remark = readText(row, "completeRemark");
@@ -553,6 +690,29 @@
     people.value = nextPeople;
     submits.value = nextSubmits;
     isCreator.value = myId.length > 0 && creatorId == myId;
+    if (status == `${CalendarEventStatusEnum.CANCELED}`) {
+      canRevoke.value = false;
+    } else if (mineDone) {
+      canComplete.value = false;
+      canRevoke.value = true;
+    } else {
+      canRevoke.value = false;
+    }
+    const convId = readText(obj, "groupConvId");
+    const groupName = groupDisplayName(obj);
+    sourceName.value = groupName;
+    const fromGroup = convId.length > 0 || groupName.length > 0;
+    const groupAdmin = eventSaysGroupAdmin(obj);
+    if (fromGroup && !isCreator.value && !groupAdmin) {
+      submitLocked.value = true;
+    } else {
+      submitLocked.value = false;
+    }
+    if (convId.length > 0 && (groupName.length == 0 || submitLocked.value)) {
+      loadGroupAccess(convId);
+    } else {
+      groupToken = groupToken + 1;
+    }
     completeMode.value = readText(obj, "completeMode");
     const hint = readTodoCompleteHint(obj, myId);
     completeScope.value = hint.scope;
@@ -613,10 +773,49 @@
   }
 
   function confirmDone(): void {
-    if (eventId.length == 0 || !canComplete.value) {
+    if (eventId.length == 0 || !canComplete.value || submitting.value) {
       return;
     }
     openCompleteSheet();
+  }
+
+  /** 撤销自己已完成的部分，重新打开这条待办。 */
+  async function revokeMine(): Promise<void> {
+    if (eventId.length == 0 || submitting.value || !canRevoke.value) {
+      return;
+    }
+    submitting.value = true;
+    startSpin();
+    try {
+      const query = new CalendarIdReq();
+      query.id = eventId;
+      const res = await apiCalendarReopen(query);
+      if (apiResCode(res) != SUCCESS_CODE) {
+        showActionMessage(apiResMessage(res));
+      } else {
+        const obj = asObject(apiResData<any>(res));
+        if (obj != null) {
+          applyDetail(obj);
+        } else {
+          await loadDetail();
+        }
+      }
+    } catch (error) {
+      showActionMessage(apiErrorMessage(error));
+    }
+    stopSpin();
+    submitting.value = false;
+  }
+
+  function onFooterTap(): void {
+    if (submitting.value) {
+      return;
+    }
+    if (canRevoke.value) {
+      revokeMine();
+      return;
+    }
+    confirmDone();
   }
 
   function callMenu(method: string): void {
@@ -645,7 +844,7 @@
     uni.showToast({ title: message, icon: "none" });
   }
 
-  async function runMenuAction(cancel: boolean): Promise<void> {
+  async function runMenuAction(): Promise<void> {
     if (eventId.length == 0 || menuBusy.value) {
       return;
     }
@@ -654,7 +853,7 @@
     try {
       const query = new CalendarIdReq();
       query.id = eventId;
-      const res = cancel ? await apiCalendarCancel(query) : await apiCalendarReopen(query);
+      const res = await apiCalendarCancel(query);
       if (apiResCode(res) != SUCCESS_CODE) {
         showActionMessage(apiResMessage(res));
         menuBusy.value = false;
@@ -673,16 +872,17 @@
   }
 
   function cancelTodo(): void {
-    runMenuAction(true);
-  }
-
-  function reopenTodo(): void {
-    runMenuAction(false);
+    runMenuAction();
   }
 
   onLoad((options: any) => {
     eventId = readQuery(options, "id");
     loadDetail();
+  });
+
+  onUnmounted(() => {
+    stopSpin();
+    groupToken = groupToken + 1;
   });
 </script>
 
@@ -831,6 +1031,52 @@
     color: #1f2329;
   }
 
+  .detail__lock {
+    margin-top: 16px;
+    display: flex;
+    flex-direction: row;
+    align-items: flex-start;
+  }
+
+  .detail__lock-mark {
+    width: 14px;
+    height: 16px;
+    margin-top: 2px;
+    margin-right: 6px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    flex-shrink: 0;
+  }
+
+  .detail__lock-shackle {
+    width: 8px;
+    height: 6px;
+    border-top-width: 1.5px;
+    border-right-width: 1.5px;
+    border-left-width: 1.5px;
+    border-bottom-width: 0;
+    border-style: solid;
+    border-color: #c9cdd4;
+    border-top-left-radius: 4px;
+    border-top-right-radius: 4px;
+  }
+
+  .detail__lock-body {
+    width: 12px;
+    height: 8px;
+    margin-top: -1px;
+    border-radius: 2px;
+    background-color: #c9cdd4;
+  }
+
+  .detail__lock-text {
+    flex: 1;
+    font-size: 13px;
+    line-height: 20px;
+    color: #c9cdd4;
+  }
+
   .detail__footer {
     padding: 12px 16px 8px;
     background-color: #f7f7f8;
@@ -841,8 +1087,22 @@
     border-radius: 12px;
     background-color: #1f2329;
     display: flex;
+    flex-direction: row;
     align-items: center;
     justify-content: center;
+  }
+
+  .detail__spin {
+    width: 16px;
+    height: 16px;
+    margin-right: 8px;
+    border-width: 2px;
+    border-style: solid;
+    border-top-color: rgba(255, 255, 255, 0.28);
+    border-right-color: rgba(255, 255, 255, 0.28);
+    border-bottom-color: rgba(255, 255, 255, 0.28);
+    border-left-color: rgba(255, 255, 255, 0.28);
+    border-radius: 8px;
   }
 
   .detail__done--hover {

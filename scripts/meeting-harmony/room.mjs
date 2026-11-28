@@ -557,6 +557,7 @@ function mount() {
     stage.classList.toggle('fullscreen', fullscreen);
     stage.classList.toggle('solo', layout.members.size <= 1);
     stage.classList.toggle('focused', presentation.focused === true);
+    stage.classList.toggle('paged', presentation.paged === true);
   }
 
   share.addEventListener('click', () => {

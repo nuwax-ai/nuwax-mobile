@@ -157,7 +157,9 @@ object VoipBridge {
     }
     private const val PREFIX = "/api/instant-message/calls"
     private const val CAMERA_HANDOFF_MS = 750L
-    private const val REMOTE_VIDEO_LOSS_MS = 350L
+    // 远端轨短暂消失（重协商/层切换）时的保持窗口：太短会在页面层触发原生视图卸载重建，
+    // 表现为通话画面间歇黑屏；保持期间冻结最后一帧，超过窗口才真正收起视频层。
+    private const val REMOTE_VIDEO_LOSS_MS = 1500L
 
     /** Only lifecycle stages: never log invitations, identities, URLs or credentials. */
     private fun trace(stage: String) {
@@ -1455,9 +1457,12 @@ object VoipBridge {
         val hasRemoteFrame = remoteVideo && views.any { (host, kind) ->
             kind == "remote" && host.isShown && renderers[host]?.isAvailable == true
         }
-        // Track removal can arrive before the participant leaves. Keep the last
-        // frame during that interval and while the room confirms a departure.
-        val holdRemoteFrame = remoteTrack == null && hasRemoteFrame &&
+        // Track removal can arrive before the participant leaves, and renegotiation can drop it
+        // for a moment. Keep the last frame during that interval and while the room confirms a
+        // departure. ★不能以「renderer 已有可用帧」为前提：重协商刚开始时 renderer 往往还没
+        // 出过帧，条件不成立就会立刻把 remoteVideo 置 false → uvue 卸载原生视频视图 →
+        // dispose renderer；轨道回来后重建再等首帧，用户看到的就是「通话界面间歇性黑屏」。
+        val holdRemoteFrame = remoteTrack == null && remoteVideo &&
             (r.remoteParticipants.isEmpty() || deferRemoteVideoLoss)
         if (holdRemoteFrame && r.remoteParticipants.isNotEmpty()) {
             if (remoteVideoLossJob == null) remoteVideoLossJob = scope.launch {
@@ -1471,6 +1476,7 @@ object VoipBridge {
         }
         val remoteVideoOn = remoteTrack != null || holdRemoteFrame
         if (remoteVideo != remoteVideoOn) {
+            trace("remoteVideo $remoteVideo -> $remoteVideoOn track=${if (remoteTrack != null) 1 else 0} hold=${if (holdRemoteFrame) 1 else 0} frame=${if (hasRemoteFrame) 1 else 0}")
             remoteVideo = remoteVideoOn
             emit("remoteVideo", "enabled", remoteVideoOn)
         }

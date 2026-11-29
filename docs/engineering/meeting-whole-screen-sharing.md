@@ -73,7 +73,19 @@ node --test scripts/meeting-connect.test.mjs
 node --test scripts/meeting-screen-share-keepalive.test.mjs
 ```
 
-真机需验证：授权取消/等待超过 60 秒、共享后 Home/切换其他 App、横竖屏、系统停止录屏、返回上一页会议图标与上下拖动（拖动结束不能误入会）、点击回会、其他端接管共享、后台被结束会议、离会时仍在授权弹窗、权限拒绝、断网重连、小窗关闭/恢复、系统关闭自动 PiP 后仍能继续会议并由主动请求出窗。共享开始后保持手机完全不操作至少 30 秒，再让新的 PC 和手机加入/切到共享主画面，均须在约 1 秒内看到静止画面而不是等共享端触摸后才恢复。Android 与 iOS 对看时同时记录实际 codec/尺寸/fps，不能只看 `nativeOn=true` 判定传输流畅。预期基座诊断标记：Android `android-meeting-20261128-p12`，iOS `ios-meeting-20261129-p15`。
+真机需验证：授权取消/等待超过 60 秒、共享后 Home/切换其他 App、横竖屏、系统停止录屏、返回上一页会议图标与上下拖动（拖动结束不能误入会）、点击回会、其他端接管共享、后台被结束会议、离会时仍在授权弹窗、权限拒绝、断网重连、小窗关闭/恢复、系统关闭自动 PiP 后仍能继续会议并由主动请求出窗。共享开始后保持手机完全不操作至少 30 秒，再让新的 PC 和手机加入/切到共享主画面，均须在约 1 秒内看到静止画面而不是等共享端触摸后才恢复。Android 与 iOS 对看时同时记录实际 codec/尺寸/fps，不能只看 `nativeOn=true` 判定传输流畅。预期基座诊断标记：Android `android-meeting-20261129-p13`，iOS `ios-meeting-20261129-p15`。
+
+### Android 看共享/远端画面黑屏（p13）
+
+- 现象：移动端（iOS/Android）发起共享后，PC 和 iOS 能看到画面，Android 参会端只有黑块；Android 之间互看同样黑。
+- 2026-11-29 真机定位（华为 ELS-AN00，iPhone 共享 592x1280 H.264）：Android 侧 `webrtc_video_engine` 统计 `framesDecoded` 持续增长、`decode_fps/render_fps=20`，SurfaceFlinger 里该 cell 的 `SurfaceView` 层也持续出缓冲，但合成出来是纯黑（全屏同样黑）⇒ 卡在渲染/合成，不是订阅也不是解码。
+- 判定顺序（每 3 秒一行 `[MeetingUI] diag`）：
+  - `probe=android-meeting-20261129-p13`（旧包没有后面三段，数据不作数）。
+  - `remotePub[...]`：`identity:source/m<静音>/s<已订阅>/t<有轨道>/<mime>/<宽x高>`；`t0/s0` ⇒ 没订阅到轨（p13 起显式 `setSubscribed(true)` 兜底），`empty` ⇒ publication 都没到。
+  - `views[...]`：`a1,1134x720,v1,s1` 表示视图已挂载、尺寸正常、可见且在屏；`a0` 或 0 尺寸 ⇒ 视图层问题。
+  - `probe[...]`（仅 debuggable 包）：`identity:f<帧数>,y<平均亮度>`；帧数在涨但 `y≈16` ⇒ 对端发来的就是黑帧（采集/编码侧）；`y` 正常却黑屏 ⇒ 渲染/合成侧。
+- p13 同时把会议页的本机/远端渲染器从 `SurfaceViewRenderer` 换成 `TextureViewRenderer`（与能正常出画面的通话页一致）：SurfaceView 在 uni-app x 的 `<native-view>` 里位于窗口之下，实测画面层被合成成纯黑，换成参与窗口绘制的 TextureView 可绕开这一层。
+- 该改动只涉及 Kotlin（Android），必须重打自定义基座后验证；iOS 端诊断不变（`remotePub=`）。
 
 后台释放请求失败会记录简短诊断，回前台由媒体层再次校准；网络中断或 JWT 过期期间不能保证服务端占位立即释放。
 

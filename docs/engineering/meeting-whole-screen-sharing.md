@@ -79,7 +79,7 @@ node --test scripts/meeting-screen-share-keepalive.test.mjs
 
 - 现象：移动端（iOS/Android）发起共享后，PC 和 iOS 能看到画面，Android 参会端只有黑块；Android 之间互看同样黑。
 - 2026-11-29 真机定位（华为 ELS-AN00，iPhone 共享 592x1280 H.264）：Android 侧 `webrtc_video_engine` 统计 `framesDecoded` 持续增长、`decode_fps/render_fps=20`，SurfaceFlinger 里该 cell 的 `SurfaceView` 层也持续出缓冲，但合成出来是纯黑（全屏同样黑）⇒ 卡在渲染/合成，不是订阅也不是解码。
-- 判定顺序（每 3 秒一行 `[MeetingUI] diag`）：
+- 判定顺序：`[MeetingUI]` 调试日志已从页面移除（2026-11-29，避免会中刷屏）；复现时在 `startDiagPoll` 的 3 秒定时器里临时加回一行以 `[MeetingUI] diag` 开头的 `meetingMediaDebugLine()` 输出，字段含义如下：
   - `probe=android-meeting-20261129-p13`（旧包没有后面三段，数据不作数）。
   - `remotePub[...]`：`identity:source/m<静音>/s<已订阅>/t<有轨道>/<mime>/<宽x高>`；`t0/s0` ⇒ 没订阅到轨（p13 起显式 `setSubscribed(true)` 兜底），`empty` ⇒ publication 都没到。
   - `views[...]`：`a1,1134x720,v1,s1` 表示视图已挂载、尺寸正常、可见且在屏；`a0` 或 0 尺寸 ⇒ 视图层问题。

@@ -32,10 +32,10 @@ import Combine
  */
 public class MeetingRoomBridge: NSObject {
   /// 与页面诊断配套；只有重新制作原生基座才会更新。
-  private static let probeBuild = "ios-meeting-20261128-p14"
+  private static let probeBuild = "ios-meeting-20261129-p15"
   private static var broadcastConfigurationText = "unchecked"
   /// iOS → Android 共享流参数。写入 diag，方便仅凭真机日志确认新基座是否生效。
-  private static let screenSharePublishProfile = "bounded720p30-3Mbps-single-h264"
+  private static let screenSharePublishProfile = "bounded720p30-3Mbps-single-h264-keepalive1fps"
 
   private static var room: Room?
   private static var audioSessionRequirement: SessionRequirementHandle?
@@ -572,6 +572,7 @@ public class MeetingRoomBridge: NSObject {
       screenShareErrorText = ""
     Task { @MainActor in
       var candidate: LocalVideoTrack?
+      var candidateProcessor: MeetingScreenShareProcessor?
       do {
         // InAppScreenCapturer 的 options 不执行缩放；实际尺寸由下方 processor 限制。
         // 30fps/3Mbps 是上限，实际发送帧率由 shareTx 统计核对，不能以配置值当作实测值。
@@ -592,11 +593,18 @@ public class MeetingRoomBridge: NSObject {
         }
         candidate = track
         let processor = MeetingScreenShareProcessor()
+        candidateProcessor = processor
         track.processor = processor
+        // BroadcastScreenCapturer is a BufferCapturer. Keep the last frame moving at 1 fps when
+        // ReplayKit becomes damage-driven on a static screen; in-app fallback keeps SDK behavior.
+        if let bufferCapturer = track.capturer as? BufferCapturer {
+          processor.startKeepAlive(capturer: bufferCapturer)
+        }
         screenShareLock.lock()
         let requestStillActive = requestID == screenShareRequestID
         screenShareLock.unlock()
         guard requestStillActive, connectedFlag, room === current else {
+          processor.stopKeepAlive()
           _ = try? await track.capturer.stopCapture()
           return
         }
@@ -622,6 +630,7 @@ public class MeetingRoomBridge: NSObject {
         let publishStillActive = requestID == screenShareRequestID
         screenShareLock.unlock()
         guard publishStillActive, connectedFlag, room === current else {
+          processor.stopKeepAlive()
           try? await current.localParticipant.unpublish(publication: publication)
           _ = try? await track.capturer.stopCapture()
           return
@@ -636,6 +645,7 @@ public class MeetingRoomBridge: NSObject {
         screenShareErrorText = ""
         bridgeLog("screen share published mode=\(useBroadcastExtension ? "broadcast" : "in-app") profile=\(screenSharePublishProfile)")
       } catch {
+        candidateProcessor?.stopKeepAlive()
         if let candidate { _ = try? await candidate.capturer.stopCapture() }
         screenShareLock.lock()
         let requestStillActive = requestID == screenShareRequestID
@@ -674,6 +684,7 @@ public class MeetingRoomBridge: NSObject {
     screenShareTrack = nil
     screenShareProcessor = nil
     screenShareLock.unlock()
+    processor?.stopKeepAlive()
     guard let track = track else { return }
     let publication = current?.localParticipant.trackPublications.values.first {
       $0.track === track

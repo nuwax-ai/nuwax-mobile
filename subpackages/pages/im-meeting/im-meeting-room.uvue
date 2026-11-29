@@ -148,7 +148,7 @@
                 :class="{ 'mr-tile__img--compact': pageCols == 3, 'mr-tile__img--fill': singleCell }"
                 :src="tile.avatar"
                 mode="aspectFill"
-                @error="handleTileAvatarError(tile)"
+                @error="handleTileAvatarError(tile, tile.avatar)"
               />
               <text
                 v-else-if="!tile.hasVideo"
@@ -251,7 +251,7 @@
               class="mr-thumb__img"
               :src="tile.avatar"
               mode="aspectFill"
-              @error="handleTileAvatarError(tile)"
+              @error="handleTileAvatarError(tile, tile.avatar)"
             />
             <text v-else class="mr-thumb__initial">{{ tile.initial }}</text>
           </view>
@@ -278,7 +278,7 @@
               class="mr-thumb__img"
               :src="tile.avatar"
               mode="aspectFill"
-              @error="handleTileAvatarError(tile)"
+              @error="handleTileAvatarError(tile, tile.avatar)"
             />
             <text v-else class="mr-thumb__initial">{{ tile.initial }}</text>
           </view>
@@ -533,7 +533,7 @@
               <view v-for="tile in tiles" :key="tile.key" class="mr-member mr-member--tile">
                 <view class="mr-member__line">
                   <view v-if="tile.avatar.length > 0 && tile.avatarFailed != true" class="mr-avatar">
-                    <image class="mr-avatar__img" :src="tile.avatar" mode="aspectFill" @error="handleTileAvatarError(tile)" />
+                    <image class="mr-avatar__img" :src="tile.avatar" mode="aspectFill" @error="handleTileAvatarError(tile, tile.avatar)" />
                   </view>
                   <view v-else class="mr-avatar">
                     <text class="mr-avatar__text">{{ tile.initial }}</text>
@@ -744,8 +744,8 @@
   import { apiResCode, apiResData, apiResMessage } from "@/utils/apiResponse";
   import { emptyI18nParams, t as translateFn, toI18nParams } from "@/utils/i18n";
   import { getCachedMyInfo, setCachedMyInfo } from "@/utils/im/myInfoCache";
-  // 联系人（取参与者头像：参与者接口只给 userId/name，不带头像）+ 我的资料兜底
-  // 头像展示地址统一解析（受保护地址/尺寸规则，见该文件头）
+  // 在线成员接口头像优先；旧服务端/空头像再由联系人 + 我的资料兜底。
+  // 头像展示地址统一解析（受保护地址/尺寸规则，见该文件头）。
   import { imAvatarDisplayUrl, resolveImAvatarDisplay } from "@/utils/imAvatarDisplay";
   import {
     buildMeetingInviteText,
@@ -848,7 +848,7 @@
     keepsShare: boolean = false;
     /** 单行操作在途（防连点）。 */
     busy: boolean = false;
-    /** 用户真实头像原始地址（联系人表里带来的；空 = 没有头像，用首字兜底）。 */
+    /** 用户真实头像原始地址（成员快照优先，联系人/我的资料兜底）。 */
     avatarRaw: string = "";
     /** 展示用地址（受保护地址需 Bearer/尺寸解析，见 utils/imAvatarDisplay）。 */
     avatar: string = "";
@@ -925,7 +925,7 @@
 
   /** 舞台卡片（会中在线成员；空 = 还没拉到，退回「只有我」的样式）。 */
   const tiles = ref<StageTile[]>([]);
-  /** userId → 头像原始地址（来自联系人表，用来给舞台卡片显示真实头像）。 */
+  /** userId → 头像原始地址（旧服务端/成员快照空头像时的联系人兜底）。 */
   let avatarByUser = new Map<string, string>();
   /** 联系人展示名（服务端已按 备注>昵称>账号 算好）：参与者接口的名字可能只是「用户+id」。 */
   let nameByUser = new Map<string, string>();
@@ -3238,6 +3238,35 @@
     }
   }
 
+  /**
+   * 页面已卸载：所有异步头像/网络回调都要先看它。
+   * ★必须声明在首个使用者之前，uni-app x Android UTS 不支持同级变量前向引用。
+   */
+  let pageUnmounted = false;
+
+  /**
+   * 异步头像解析写回统一整表换引用：Android 原地改 v-for 行不稳定；鸿蒙还要把
+   * 图片转成 ArkWeb 可消费的 data URL。key + raw 双校验避免上一轮请求覆盖新头像。
+   */
+  function applyResolvedParticipantAvatar(key: string, raw: string, resolved: string): void {
+    if (resolved.length == 0 || pageUnmounted) return;
+    const list = tiles.value;
+    const next: StageTile[] = [];
+    let changed = false;
+    for (let i = 0; i < list.length; i++) {
+      const tile = list[i];
+      if (tile.key == key && tile.avatarRaw == raw) {
+        if (tile.avatar != resolved || tile.avatarFailed) {
+          tile.avatar = resolved;
+          tile.avatarFailed = false;
+          changed = true;
+        }
+      }
+      next.push(tile);
+    }
+    if (changed) tiles.value = next;
+  }
+
   // #ifdef APP-HARMONY
   function resolveHarmonyMyAvatar(): void {
     const info = getCachedMyInfo();
@@ -3255,23 +3284,35 @@
     });
   }
 
-  function resolveHarmonyParticipantAvatars(rows: StageTile[]): void {
+  // #endif
+
+  /**
+   * 批量解析舞台头像。
+   * - Android/iOS/H5：resolveImAvatarDisplay 负责受保护地址与远程图片展示地址；
+   * - 鸿蒙：会议舞台由 ArkWeb 承载，必须进一步转成内联 data URL。
+   */
+  function resolveParticipantAvatars(rows: StageTile[]): void {
     const room = roomRaw.value;
     for (let i = 0; i < rows.length; i++) {
       const row = rows[i];
       const raw = row.avatarRaw;
-      if (raw.length == 0 || row.avatar.indexOf("data:image/") == 0) continue;
+      if (raw.length == 0) continue;
       const key = row.key;
+      // #ifdef APP-HARMONY
+      if (row.avatar.indexOf("data:image/") == 0) continue;
       resolveHarmonyMeetingAvatarData(raw).then((resolved: string): void => {
         if (resolved.length == 0 || pageUnmounted || roomRaw.value != room) return;
-        const live = tiles.value.find((tile: StageTile): boolean => tile.key == key && tile.avatarRaw == raw);
-        if (live == null) return;
-        live.avatar = resolved;
-        live.avatarFailed = false;
+        applyResolvedParticipantAvatar(key, raw, resolved);
       });
+      // #endif
+      // #ifndef APP-HARMONY
+      resolveImAvatarDisplay(raw, 96).then((resolved: string): void => {
+        if (resolved.length == 0 || pageUnmounted || roomRaw.value != room) return;
+        applyResolvedParticipantAvatar(key, raw, resolved);
+      });
+      // #endif
     }
   }
-  // #endif
 
   /** 给现有卡片补上头像地址并整表重建（响应式换引用，行级原地写不刷新）。
    *  ★必须写在 loadAvatarMap 之前：uvue 同级函数前向引用报 error18。 */
@@ -3283,6 +3324,15 @@
     const next: StageTile[] = [];
     for (let i = 0; i < list.length; i++) {
       const t = list[i];
+      // 联系人请求通常晚于首轮成员快照：旧逻辑只把已有 avatarRaw 转展示地址，
+      // 没把新到的 map 值补回 avatarRaw，导致必须等下一轮 3 秒轮询才可能出现头像。
+      if (t.avatarRaw.length == 0 && t.userId.length > 0) {
+        const mappedAvatar = avatarByUser.get(t.userId);
+        if (mappedAvatar != null && mappedAvatar.length > 0) {
+          t.avatarRaw = mappedAvatar;
+          t.avatarFailed = false;
+        }
+      }
       if (t.avatarRaw.length > 0 && t.avatar.length == 0) {
         t.avatar = imAvatarDisplayUrl(t.avatarRaw, 96);
       }
@@ -3295,14 +3345,12 @@
       next.push(t);
     }
     tiles.value = next;
-    // #ifdef APP-HARMONY
-    resolveHarmonyParticipantAvatars(tiles.value);
-    // #endif
+    resolveParticipantAvatars(tiles.value);
   }
 
   /**
-   * 联系人表 → userId 头像映射，舞台卡片据此显示真实头像（一次一页，失败静默）。
-   * ★参与者接口只给 userId/name，不带头像；头像统一由联系人表补，取不到就用首字兜底。
+   * 联系人表 → userId 头像映射（一次一页，失败静默）。
+   * ★仅作为旧服务端/成员快照空头像的兜底；新接口应直接使用 participant.avatar。
    */
   async function loadAvatarMap(): Promise<void> {
     if (avatarLoaded) {
@@ -3359,15 +3407,24 @@
    *   而且原生事件回调里读响应式容易踩 NPE（android-native-event-reactive-read-npe），
    *   所以整表重建放在 setTimeout(0) 里做。
    */
-  function handleTileAvatarError(tile: StageTile): void {
+  function handleTileAvatarError(tile: StageTile, failedAvatar: string): void {
+    const key = tile.key;
+    const raw = tile.avatarRaw;
     setTimeout(() => {
-      tile.avatarFailed = true;
       const list = tiles.value;
       const next: StageTile[] = [];
+      let changed = false;
       for (let i = 0; i < list.length; i++) {
-        next.push(list[i]);
+        const current = list[i];
+        // 受保护地址可能先触发 raw URL 的 error，随后异步解析成临时文件成功。
+        // 只处理仍在展示同一失败地址的行，避免旧 error 把新头像重新压回首字兜底。
+        if (current.key == key && current.avatarRaw == raw && current.avatar == failedAvatar) {
+          current.avatarFailed = true;
+          changed = true;
+        }
+        next.push(current);
       }
-      tiles.value = next;
+      if (changed) tiles.value = next;
     }, 0);
   }
 
@@ -3395,9 +3452,6 @@
   let selfSeenInList = false;
   /** 连续看不到自己的次数（3 秒一次）：满 2 次才认定被移出，避免服务端快照抖动误判。 */
   let selfMissingChecks = 0;
-  /** 页面已卸载：延迟退栈的回调别再动导航（否则会把上一页弹掉）。 */
-  let pageUnmounted = false;
-
   function returnFromClosedMeeting(): void {
     if (pageUnmounted) return;
     uni.navigateBack({ delta: 1, fail: (_error) => {
@@ -3820,10 +3874,16 @@
           foundLocal = true;
           localCanPublishMic = tile.canPublish;
         }
+        // 头像与 PC 同口径：LiveKit attribute 是当前席位主动写入的值，优先级最高；
+        // App 不写 attribute 时，使用服务端按 userId 补齐的 participant.avatar。
+        // 旧服务端两处都没有才回退我的资料/联系人表。
+        let participantAvatar = readStr(obj, "avatar").trim();
         const attributesRaw = obj["attributes"];
         if (attributesRaw != null) {
           const attributes = attributesRaw as UTSJSONObject;
           tile.handRaised = readStr(attributes, "handRaised").length > 0;
+          const attributeAvatar = readStr(attributes, "avatar").trim();
+          if (attributeAvatar.length > 0) participantAvatar = attributeAvatar;
         }
         // 更多面板里的举手按钮只代表本机席位，不能被其他参会人的 attributes 带动。
         if (tile.isMe) {
@@ -3889,9 +3949,10 @@
         } else if (tile.isMe && !micOn.value) {
           selfMicMutedSeen = 0;
         }
-        // 真实头像：自己用缓存里的头像（联系人表通常不含自己），别人查联系人表
-        let avatarRaw = "";
-        if (tile.isMe) {
+        // 真实头像：成员快照 > 我的资料 > 联系人表。这样普通会议邀请的非好友、
+        // 群通话里的同群非联系人，以及联系人分页之外的成员都能显示服务端头像。
+        let avatarRaw = participantAvatar;
+        if (avatarRaw.length == 0 && tile.isMe) {
           const mineInfo = getCachedMyInfo();
           avatarRaw = mineInfo != null ? mineInfo.avatar : "";
         }
@@ -3918,9 +3979,7 @@
         if (focusedTileKey.value.length > 0 && focusedTile.value == null) {
           focusedTileKey.value = "";
         }
-        // #ifdef APP-HARMONY
-        resolveHarmonyParticipantAvatars(tiles.value);
-        // #endif
+        resolveParticipantAvatars(tiles.value);
       }
       if (foundLocal) {
         selfSeenInList = true;

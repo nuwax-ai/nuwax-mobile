@@ -550,25 +550,16 @@
                     <text class="mr-badge__text mr-badge__text--muted">{{ t("Mobile.Meeting.speakDisabledBadge") }}</text>
                   </view>
                 </view>
-                <!-- 主持人操作：只对别人显示（自己那份不给按钮） -->
+                <!-- 主持人操作：只对别人显示（自己那份不给按钮）。
+                     ★与 PC 对齐：全员禁言/智能体走发布权限，普通状态走轨道静音；
+                       两种语义只保留一个麦克风按钮，避免误点“取消静音”却仍无发布权限。 -->
                 <view v-if="isHost && !tile.isMe" class="mr-member__acts">
-                  <!-- 麦克风按钮只管静音/取消静音；「允许发言」只属于下面那个发言权限按钮。
-                       ★不能再按 !canPublish 把这里也改成「允许发言」：智能体（canPublish=false 且
-                         未开麦）会同时出现两个「允许发言」（用户反馈）。 -->
-                  <view
-                    v-if="tile.canPublish || tile.micOn"
-                    class="mr-act"
-                    hover-class="mr-act--active"
-                    @click="handleMuteTile(tile)"
-                  >
-                    <text class="mr-act__text">{{ tile.micOn ? t("Mobile.Meeting.muteMember") : t("Mobile.Meeting.unmuteMember") }}</text>
-                  </view>
                   <view
                     class="mr-act"
                     hover-class="mr-act--active"
-                    @click="handleToggleSpeak(tile)"
+                    @click="handleParticipantMicAction(tile)"
                   >
-                    <text class="mr-act__text">{{ tile.canPublish ? t("Mobile.Meeting.disableSpeak") : t("Mobile.Meeting.enableSpeak") }}</text>
+                    <text class="mr-act__text">{{ participantMicActionText(tile) }}</text>
                   </view>
                   <view
                     class="mr-act mr-act--danger"
@@ -845,6 +836,8 @@
     hasVideo: boolean = false;
     /** 服务端下发的发布权限（false = 主持人已禁止发言）。 */
     canPublish: boolean = true;
+    /** 智能体席位（platform=agent）：没有稳定常驻音轨，麦克风操作必须走发布权限。 */
+    isAgent: boolean = false;
     keepsShare: boolean = false;
     /** 单行操作在途（防连点）。 */
     busy: boolean = false;
@@ -3071,32 +3064,6 @@
     }, 80);
   }
 
-  /** 主持人切换房间级全员禁言：开启后普通参会人不能自行开麦。 */
-  async function handleToggleRoomMuteAll(): Promise<void> {
-    if (!isHost.value || roomRaw.value.length == 0 || moreBusy.value.length > 0) {
-      return;
-    }
-    const next = !roomMuteAll.value;
-    moreBusy.value = "muteAll";
-    try {
-      const res = await apiImMeetingUpdateRoomSettings(roomRaw.value, next, null);
-      if (apiResCode(res) != SUCCESS_CODE) {
-        uni.showToast({ title: t("Mobile.Meeting.controlFailed"), icon: "none" });
-        return;
-      }
-      roomMuteAll.value = next;
-      setTimeout(() => { refreshRoomMetadata(); }, 300);
-      uni.showToast({
-        title: t(next ? "Mobile.Meeting.fullMuteEnabled" : "Mobile.Meeting.fullMuteDisabled"),
-        icon: "none",
-      });
-    } catch (_error) {
-      uni.showToast({ title: t("Mobile.Meeting.controlFailed"), icon: "none" });
-    } finally {
-      moreBusy.value = "";
-    }
-  }
-
   /** 主持人一次性静音所有参会人；与 PC 同口径，对方之后仍可自行重新开麦。 */
   async function handleMuteEveryone(): Promise<void> {
     if (!isHost.value || roomRaw.value.length == 0 || moreBusy.value.length > 0) {
@@ -3850,6 +3817,7 @@
         tile.initial = tile.name.length > 0 ? tile.name.substring(0, 1) : "?";
         tile.host = readStr(obj, "host") == "true";
         tile.userId = uid;
+        tile.isAgent = readStr(obj, "platform").toLowerCase() == "agent";
         tile.isMe = isCurrentDeviceIdentity(tile.key, uid, myUserId);
         // 发布权限：permission.canPublish=false ⇒ 主持人已禁止发言（和"静音"是两回事）
         const permRaw = obj["permission"];
@@ -4029,6 +3997,38 @@
   }
 
   /**
+   * 主持人切换房间级全员禁言：开启后普通参会人不能自行开麦。
+   * ★放在 loadParticipants 之后，避免 uni-app x/UTS 的同级函数前向引用编译问题。
+   */
+  async function handleToggleRoomMuteAll(): Promise<void> {
+    if (!isHost.value || roomRaw.value.length == 0 || moreBusy.value.length > 0) {
+      return;
+    }
+    const next = !roomMuteAll.value;
+    moreBusy.value = "muteAll";
+    try {
+      const res = await apiImMeetingUpdateRoomSettings(roomRaw.value, next, null);
+      if (apiResCode(res) != SUCCESS_CODE) {
+        uni.showToast({ title: t("Mobile.Meeting.controlFailed"), icon: "none" });
+        return;
+      }
+      roomMuteAll.value = next;
+      // 与 PC 相同：全员禁言会同步改每个席位的发布权限，成功后立即回读，
+      // 不能继续展示切换前的“取消静音”状态等下一轮 3 秒轮询。
+      await loadParticipants();
+      setTimeout(() => { refreshRoomMetadata(); }, 300);
+      uni.showToast({
+        title: t(next ? "Mobile.Meeting.fullMuteEnabled" : "Mobile.Meeting.fullMuteDisabled"),
+        icon: "none",
+      });
+    } catch (_error) {
+      uni.showToast({ title: t("Mobile.Meeting.controlFailed"), icon: "none" });
+    } finally {
+      moreBusy.value = "";
+    }
+  }
+
+  /**
    * 邀请名单刷新（面板里「邀请参会人」那一行的刷新图标）：
    * 重拉一次联系人 + 立刻重拉一次会中成员，重新判定谁还能勾。
    * ★为什么需要：有人在名单里但已经退出会议时，端上要等他下次「不在会里」才放开勾选；
@@ -4193,7 +4193,7 @@
     loadParticipants();
   }
 
-  /** 禁止发言 / 允许发言（改 canPublish；服务端判权，非主持人会被拒）。 */
+  /** 收回发言 / 允许发言（改麦克风发布源；智能体同时改 canPublish）。 */
   async function handleToggleSpeak(tile: StageTile): Promise<void> {
     if (tile.busy || roomRaw.value.length == 0) {
       return;
@@ -4205,21 +4205,24 @@
     tile.busy = true;
     try {
       const body: UTSJSONObject = {};
+      const allowed = !tile.canPublish;
       // 与 PC 相同：只改麦克风源，保留摄像头及当前共享权限。
       const sources: string[] = ["camera"];
-      if (!tile.canPublish) sources.push("microphone");
+      if (allowed) sources.push("microphone");
       if (tile.keepsShare) {
         sources.push("screen_share");
         sources.push("screen_share_audio");
       }
-      body["canPublish"] = true;
+      // 与 PC 相同：真人只切 canPublishSources；智能体没有稳定常驻音轨，
+      // 代理侧还会读取 canPublish，因此必须同时显式收/放总发布权限。
+      if (tile.isAgent) body["canPublish"] = allowed;
       body["canPublishSources"] = sources;
       const res = await apiImMeetingUpdatePermissions(roomRaw.value, target, body);
       if (apiResCode(res) != SUCCESS_CODE) {
         console.error(`[MeetingUI] update permissions failed target=${target} code=${apiResCode(res)} message=${apiResMessage(res)}`);
         const message = apiResMessage(res);
         uni.showToast({ title: message.length > 0 ? message : t("Mobile.Meeting.failed"), icon: "none" });
-      } else if (!tile.canPublish) {
+      } else if (allowed) {
         // 已放行但音轨仍被主持人静音时，再取消一次轨道静音（PC 同口径）。
         try {
           const unmuteRes = await apiImMeetingMuteParticipant(roomRaw.value, target, false);
@@ -4236,6 +4239,22 @@
     }
     tile.busy = false;
     loadParticipants();
+  }
+
+  /** PC 同口径：全员禁言/智能体改发布权限，其余场景只改当前麦克风轨道。 */
+  function handleParticipantMicAction(tile: StageTile): void {
+    if (roomMuteAll.value || tile.isAgent) {
+      void handleToggleSpeak(tile);
+      return;
+    }
+    void handleMuteTile(tile);
+  }
+
+  function participantMicActionText(tile: StageTile): string {
+    if (roomMuteAll.value || tile.isAgent) {
+      return tile.canPublish ? t("Mobile.Meeting.disableSpeak") : t("Mobile.Meeting.enableSpeak");
+    }
+    return tile.micOn ? t("Mobile.Meeting.muteMember") : t("Mobile.Meeting.unmuteMember");
   }
 
   /** 确认后的移出动作（拆出来：showModal 回调里只做派发；★必须写在 handleKickTile 之前，error18）。 */

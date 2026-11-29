@@ -10,14 +10,18 @@ import io.livekit.android.LiveKit
 import io.livekit.android.events.RoomEvent
 import io.livekit.android.events.collect
 import io.livekit.android.renderer.SurfaceViewRenderer
+import io.livekit.android.renderer.TextureViewRenderer
 import io.livekit.android.room.Room
 import io.livekit.android.room.participant.VideoTrackPublishOptions
 import io.livekit.android.room.track.DataPublishReliability
 import io.livekit.android.room.track.CameraPosition
 import io.livekit.android.room.track.LocalScreencastVideoTrack
 import io.livekit.android.room.track.LocalVideoTrack
+import io.livekit.android.room.track.RemoteTrackPublication
 import io.livekit.android.room.track.Track
 import io.livekit.android.room.track.VideoTrack
+import livekit.org.webrtc.VideoFrame
+import livekit.org.webrtc.VideoSink
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -60,13 +64,19 @@ class MeetingRoomBridge(context: Context) {
   /** 最近一次连接失败原因（空串=无错）。业务层轮询它代替回调。 */
   private var lastErrorText = ""
   /** 视频渲染器（本轮只做本机摄像头预览；远端画面等事件订阅那一批一起做）。 */
-  private var renderer: SurfaceViewRenderer? = null
+  private var renderer: TextureViewRenderer? = null
   /** 当前摄像头位置（默认前置），切摄像头时翻转。 */
   private var cameraPosition: CameraPosition = CameraPosition.FRONT
   /** 远端成员 identity → 渲染视图（同一人复用，离开会议统一释放）。 */
-  private val remoteRenderers = HashMap<String, SurfaceViewRenderer>()
+  private val remoteRenderers = HashMap<String, TextureViewRenderer>()
   /** 远端成员 identity → 当前已挂载轨道；切摄像头/共享时用于先卸旧轨，避免重复 renderer。 */
   private val remoteTracks = HashMap<String, VideoTrack>()
+  /** identity → 实际挂到轨道上的 sink（debuggable 包是亮度探针，release 包就是渲染视图本身）。 */
+  private val remoteSinks = HashMap<String, VideoSink>()
+  /** identity → 亮度探针（仅 debuggable 包，用于判定「黑屏是帧本身黑还是渲染黑」）。 */
+  private val remoteProbes = HashMap<String, LumaProbeSink>()
+  /** 亮度探针只在调试包启用：release 包不额外做一次 YUV 转换。 */
+  private val probeEnabled: Boolean = (context.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
   private val meetingMessages = ConcurrentLinkedQueue<String>()
   @Volatile private var screenShareOn = false
   private var screenShareTrack: LocalScreencastVideoTrack? = null
@@ -383,7 +393,7 @@ class MeetingRoomBridge(context: Context) {
     return refreshScreenShareState(r)
   }
 
-  fun diag(): String = "probe=android-meeting-20261128-p12 share[${screenShareDiag}] ${floatingWindow.diag()}"
+  fun diag(): String = "probe=android-meeting-20261129-p13 share[${screenShareDiag}] remotePub[${remoteVideoPublicationDiag()}] views[${rendererViewDiag()}] probe[${lumaProbeDiag()}] ${floatingWindow.diag()}"
 
   fun configureBackgroundSession(endpoint: String, token: String) { shareLease.configure(endpoint, token) }
 
@@ -635,15 +645,15 @@ class MeetingRoomBridge(context: Context) {
   // ------------------------------------------------------------------ 视频渲染
 
   /**
-   * 创建原生渲染视图（SurfaceViewRenderer），交给页面用 `<native-view>` 绑定。
+   * 创建原生渲染视图（TextureViewRenderer），交给页面用 `<native-view>` 绑定。
    * ★EGL 上下文独立：渲染器自己持有一份，与 SDK 的内部 EGL 不共享也不冲突。
    * ★只在 Android 走这条路；iOS 用 `VideoView`，鸿蒙暂无（见插件 app-harmony 占位）。
    */
-  fun createVideoRenderer(context: Context): SurfaceViewRenderer? {
+  fun createVideoRenderer(context: Context): TextureViewRenderer? {
     releaseRenderer()
     try {
       val r = room ?: return null
-      val view = SurfaceViewRenderer(context)
+      val view = TextureViewRenderer(context)
       // ★用 Room.initVideoRenderer：SDK 内部用同一个 EglBase 初始化，
       //   比自己 `EglBase.create()` 再 init 少一个版本相关的符号（官方推荐做法）
       r.initVideoRenderer(view)
@@ -697,6 +707,7 @@ class MeetingRoomBridge(context: Context) {
     try {
       for (p in r.remoteParticipants.values) {
         if (isEgressParticipant(p)) continue
+        ensureVideoSubscriptions(p)
         if (hasVideoPublication(p)) {
           if (out.isNotEmpty()) {
             out.append(",")
@@ -714,9 +725,9 @@ class MeetingRoomBridge(context: Context) {
   /**
    * 为某个远端成员创建/复用渲染视图并挂上其视频轨道。
    * ★页面每格一个 `<native-view>`，init 时用 identity 来取；
-   *   同一个 identity 复用同一个 SurfaceViewRenderer（重复初始化会黑屏）。
+   *   同一个 identity 复用同一个 TextureViewRenderer（重复初始化会黑屏）。
    */
-  fun createRemoteRenderer(context: Context, identity: String): SurfaceViewRenderer? {
+  fun createRemoteRenderer(context: Context, identity: String): TextureViewRenderer? {
     val r = room ?: return null
     try {
       var target: io.livekit.android.room.participant.RemoteParticipant? = null
@@ -726,6 +737,7 @@ class MeetingRoomBridge(context: Context) {
         }
       }
       val participant = target ?: return null
+      ensureVideoSubscriptions(participant)
       if (!hasVideoPublication(participant)) return null
       val video = preferredVideoTrack(participant)
       val existing = remoteRenderers[identity]
@@ -733,7 +745,7 @@ class MeetingRoomBridge(context: Context) {
         attachRemoteTrack(identity, existing, video, participant)
         return existing
       }
-      val view = SurfaceViewRenderer(context)
+      val view = TextureViewRenderer(context)
       r.initVideoRenderer(view)
       applyRemoteScaling(view, identity, hasActiveScreenShare(participant))
       // 手机竖屏画面走 fill 时黑底会被完全盖住；桌面横屏走 fit 时上下露出黑边。
@@ -754,7 +766,7 @@ class MeetingRoomBridge(context: Context) {
     try {
       for ((identity, view) in remoteRenderers) {
         try {
-          remoteTracks[identity]?.removeRenderer(view)
+          remoteTracks[identity]?.removeRenderer(remoteSinks[identity] ?: view)
           view.release()
         } catch (e: Throwable) {
         }
@@ -763,6 +775,8 @@ class MeetingRoomBridge(context: Context) {
     }
     remoteRenderers.clear()
     remoteTracks.clear()
+    remoteSinks.clear()
+    remoteProbes.clear()
   }
 
   /**
@@ -770,7 +784,7 @@ class MeetingRoomBridge(context: Context) {
    * ★默认是等比适配（letterbox），竖屏卡片里会上下留黑边 —— 用户看到的就是"黑底 + 小画面"。
    *   铺满会裁掉一点边缘，和飞书一致。
    */
-  private fun applyFillScaling(view: SurfaceViewRenderer) {
+  private fun applyFillScaling(view: TextureViewRenderer) {
     try {
       // ★LiveKit 对 WebRTC 做了重打包：枚举在 `livekit.org.webrtc` 下，
       //   不是上游的 `org.webrtc`（云打包实测：org.webrtc 未解析）
@@ -783,17 +797,28 @@ class MeetingRoomBridge(context: Context) {
    * 远端画面保持等比：手机摄像头裁切铺满格子；Web/桌面摄像头通常是横屏，完整显示并上下留黑边；
    * 屏幕共享也必须完整显示，不能裁掉 PPT、代码或桌面边缘。
    */
+  private fun remoteScalingMode(identity: String, screenShare: Boolean): livekit.org.webrtc.RendererCommon.ScalingType {
+    val parts = identity.split(":")
+    val platform = if (parts.size >= 3) parts[2].lowercase() else ""
+    val fit = screenShare || platform == "web"
+    return if (fit) {
+      livekit.org.webrtc.RendererCommon.ScalingType.SCALE_ASPECT_FIT
+    } else {
+      livekit.org.webrtc.RendererCommon.ScalingType.SCALE_ASPECT_FILL
+    }
+  }
+
+  private fun applyRemoteScaling(view: TextureViewRenderer, identity: String, screenShare: Boolean) {
+    try {
+      view.setScalingType(remoteScalingMode(identity, screenShare))
+    } catch (e: Throwable) {
+    }
+  }
+
+  /** PiP 小窗仍是 SurfaceViewRenderer：它挂在独立窗口里，走同一条缩放策略。 */
   private fun applyRemoteScaling(view: SurfaceViewRenderer, identity: String, screenShare: Boolean) {
     try {
-      val parts = identity.split(":")
-      val platform = if (parts.size >= 3) parts[2].lowercase() else ""
-      val fit = screenShare || platform == "web"
-      val mode = if (fit) {
-        livekit.org.webrtc.RendererCommon.ScalingType.SCALE_ASPECT_FIT
-      } else {
-        livekit.org.webrtc.RendererCommon.ScalingType.SCALE_ASPECT_FILL
-      }
-      view.setScalingType(mode)
+      view.setScalingType(remoteScalingMode(identity, screenShare))
     } catch (e: Throwable) {
     }
   }
@@ -818,6 +843,125 @@ class MeetingRoomBridge(context: Context) {
     }
   }
 
+  /**
+   * 显式补订阅远端视频轨（相机 + 屏幕共享）。
+   *
+   * ★为什么需要：iOS 端已实测过「Android 共享的 publication 已到、track 为空」，加了
+   *   `set(subscribed: true)` 才出画面（见 app-ios 的 ensureVideoSubscriptions）。Android 作为
+   *   订阅端同样会漏自动订阅：页面按 publication 建了 native-view（tile.hasVideo=true → 头像被隐藏），
+   *   但 track 一直为空 ⇒ 渲染器无帧 ⇒ 对方共享/开摄像头时看到纯黑。
+   *   `setSubscribed` 幂等，已订阅的轨直接跳过。
+   */
+  private fun ensureVideoSubscriptions(p: io.livekit.android.room.participant.RemoteParticipant) {
+    try {
+      for (publication in p.trackPublications.values) {
+        if (publication.muted) continue
+        val source = publication.source
+        if (source != Track.Source.CAMERA && source != Track.Source.SCREEN_SHARE) continue
+        val remote = publication as? RemoteTrackPublication ?: continue
+        if (remote.subscribed) continue
+        remote.setSubscribed(true)
+      }
+    } catch (_: Throwable) {
+    }
+  }
+
+  /** 订阅态诊断：identity:source/muted/subscribed/track/mime/宽x高，用于判定黑屏卡在订阅还是编码。 */
+  private fun remoteVideoPublicationDiag(): String {
+    val r = room ?: return "none"
+    val parts = ArrayList<String>()
+    try {
+      for (p in r.remoteParticipants.values) {
+        val identity = p.identity?.value ?: "?"
+        for (publication in p.trackPublications.values) {
+          val source = publication.source
+          if (source != Track.Source.CAMERA && source != Track.Source.SCREEN_SHARE) continue
+          val remote = publication as? RemoteTrackPublication
+          val subscribed = if (remote != null && remote.subscribed) 1 else 0
+          val track = if (publication.track != null) 1 else 0
+          val muted = if (publication.muted) 1 else 0
+          val mime = publication.mimeType ?: "-"
+          val dimensions = publication.dimensions
+          val size = if (dimensions != null) "${dimensions.width}x${dimensions.height}" else "-"
+          parts.add("$identity:${source.name}/m$muted/s$subscribed/t$track/$mime/$size")
+        }
+      }
+    } catch (_: Throwable) {
+    }
+    return if (parts.isEmpty()) "empty" else parts.joinToString(";")
+  }
+
+  /**
+   * 只读亮度探针：包住渲染视图，帧照常交给它，同时每 25 帧算一次 Y 平面平均亮度。
+   * 判读：帧在动但 luma≈16 ⇒ 对端发来的就是黑帧（编码/采集侧）；luma 正常却黑屏 ⇒ 渲染/合成侧。
+   * 只在 debuggable 包挂，release 包直接把渲染视图当 sink。
+   */
+  private class LumaProbeSink(private val inner: TextureViewRenderer) : VideoSink {
+    @Volatile var frames: Int = 0
+    @Volatile var luma: Int = -1
+    @Volatile var probeError: String = ""
+
+    override fun onFrame(frame: VideoFrame) {
+      frames += 1
+      try {
+        if (frames % 25 == 0) sample(frame)
+      } catch (t: Throwable) {
+        probeError = t.javaClass.simpleName
+      }
+      inner.onFrame(frame)
+    }
+
+    private fun sample(frame: VideoFrame) {
+      val i420 = frame.buffer.toI420() ?: return
+      try {
+        val data = i420.dataY
+        val stride = i420.strideY
+        val width = i420.width
+        val height = i420.height
+        var sum = 0L
+        var count = 0
+        var row = 0
+        while (row < height) {
+          var col = 0
+          while (col < width) {
+            sum += (data[row * stride + col].toInt() and 0xff)
+            count += 1
+            col += 16
+          }
+          row += 16
+        }
+        if (count > 0) luma = (sum / count).toInt()
+      } finally {
+        i420.release()
+      }
+    }
+  }
+
+  /** identity:f帧数/y亮度（-1=还没采到）。 */
+  private fun lumaProbeDiag(): String {
+    if (remoteProbes.isEmpty()) return "off"
+    val parts = ArrayList<String>()
+    for ((identity, probe) in remoteProbes) {
+      parts.add("$identity:f${probe.frames},y${probe.luma}${if (probe.probeError.isNotEmpty()) ",e${probe.probeError}" else ""}")
+    }
+    return parts.joinToString(";")
+  }
+
+  /** 渲染器视图状态：identity:a挂载,WxH,v可见,s在屏。黑屏时用来区分「视图没挂上/0 尺寸」和「有画面但没画出来」。 */
+  private fun rendererViewDiag(): String {
+    val parts = ArrayList<String>()
+    try {
+      for ((identity, view) in remoteRenderers) {
+        val attached = if (view.isAttachedToWindow) 1 else 0
+        val visible = if (view.visibility == android.view.View.VISIBLE) 1 else 0
+        val shown = if (view.isShown) 1 else 0
+        parts.add("$identity/a$attached,${view.width}x${view.height},v$visible,s$shown")
+      }
+    } catch (_: Throwable) {
+    }
+    return if (parts.isEmpty()) "none" else parts.joinToString(";")
+  }
+
   /** 远端主画面优先共享轨，没有共享才回退摄像头。 */
   private fun preferredVideoTrack(p: io.livekit.android.room.participant.RemoteParticipant): VideoTrack? {
     return try {
@@ -836,7 +980,7 @@ class MeetingRoomBridge(context: Context) {
   /** 幂等切轨：同一轨道不重复 addRenderer；换轨先 removeRenderer。 */
   private fun attachRemoteTrack(
     identity: String,
-    view: SurfaceViewRenderer,
+    view: TextureViewRenderer,
     next: VideoTrack?,
     participant: io.livekit.android.room.participant.RemoteParticipant,
   ) {
@@ -845,12 +989,22 @@ class MeetingRoomBridge(context: Context) {
       applyRemoteScaling(view, identity, hasActiveScreenShare(participant))
       return
     }
-    try { previous?.removeRenderer(view) } catch (_: Throwable) {}
+    try { previous?.removeRenderer(remoteSinks[identity] ?: view) } catch (_: Throwable) {}
     remoteTracks.remove(identity)
+    remoteSinks.remove(identity)
+    remoteProbes.remove(identity)
     if (next != null) {
       try {
-        next.addRenderer(view)
+        val sink: VideoSink = if (probeEnabled) {
+          val probe = LumaProbeSink(view)
+          remoteProbes[identity] = probe
+          probe
+        } else {
+          view
+        }
+        next.addRenderer(sink)
         remoteTracks[identity] = next
+        remoteSinks[identity] = sink
       } catch (_: Throwable) {
       }
     }
@@ -862,10 +1016,13 @@ class MeetingRoomBridge(context: Context) {
     for ((identity, view) in remoteRenderers) {
       val participant = r.remoteParticipants.values.firstOrNull { (it.identity?.value ?: "") == identity }
       if (participant == null) {
-        try { remoteTracks[identity]?.removeRenderer(view) } catch (_: Throwable) {}
+        try { remoteTracks[identity]?.removeRenderer(remoteSinks[identity] ?: view) } catch (_: Throwable) {}
         remoteTracks.remove(identity)
+        remoteSinks.remove(identity)
+        remoteProbes.remove(identity)
         continue
       }
+      ensureVideoSubscriptions(participant)
       attachRemoteTrack(identity, view, preferredVideoTrack(participant), participant)
     }
   }

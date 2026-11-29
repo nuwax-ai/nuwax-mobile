@@ -14,13 +14,21 @@ describe('device call history', () => {
 });
 
 describe('chat call terminals', () => {
-  it('distinguishes decline, cancel and timeout and leaves unknown reasons blank', () => {
+  it('distinguishes decline, busy, cancel and timeout and leaves unknown reasons blank', () => {
     expect(voipChatEndTranslationKey('rejected')).toBe('Mobile.Voip.callDeclined');
+    // 对方通话/会议中自动占线：气泡必须显示忙线，不能落成空串（否则只剩「语音通话」）
+    expect(voipChatEndTranslationKey('busy')).toBe('Mobile.Voip.callBusy');
     expect(voipChatEndTranslationKey('cancelled')).toBe('Mobile.Voip.cancelled');
     expect(voipChatEndTranslationKey('remoteCancelled')).toBe('Mobile.Voip.cancelled');
     expect(voipChatEndTranslationKey('timeout')).toBe('Mobile.Voip.timeout');
     expect(voipChatEndTranslationKey('unknown')).toBe('');
     expect(addVoipChatTerminal([], 'call-1', 'chat', '')).toBeNull();
+  });
+
+  it('persists the busy terminal so the caller bubble can show it', () => {
+    expect(addVoipChatTerminal([], 'call-1', 'chat', 'busy')).toEqual([
+      { callId: 'call-1', convId: 'chat', reason: 'busy' },
+    ]);
   });
 
   it('keeps only the recent results and replaces the matching conversation and call', () => {

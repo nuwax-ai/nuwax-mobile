@@ -62,7 +62,7 @@ interface Configuration {
 }
 interface Command {
   op: string; convId?: string; msgId?: string; route?: string; scope?: string; callId?: string; snapshot?: CallData; action?: string;
-  answerMediaType?: string; enabled?: boolean; hidden?: boolean; senderAvatar?: string;
+  answerMediaType?: string; enabled?: boolean; hidden?: boolean; senderAvatar?: string; roomName?: string;
 }
 interface Envelope { code: string; data: CallData }
 interface MediaEvent { type: string; callId?: string; code?: string; enabled?: boolean; fatal?: boolean; released?: boolean }
@@ -179,6 +179,10 @@ export class VoipBridge {
         if (command.msgId && VoipBridge.configuration?.apiBaseUrl === VoipBridge.nativeVoiceTestOrigin) {
           VoipBridge.markMeetingInviteHandled(command.msgId)
         }
+        return
+      }
+      if (command.op === 'dismissMeetingInvite') {
+        VoipBridge.dismissMeetingInvite(command.roomName ?? '')
         return
       }
       if (['action', 'microphone', 'camera', 'speaker', 'audioRoute', 'switchCamera'].includes(command.op) && command.callId !== VoipBridge.current?.callId) return
@@ -953,6 +957,15 @@ export class VoipBridge {
     const pending = VoipBridge.pendingIncoming
     if (pending?.invite.scene === 'meeting' && pending.invite.msgId === msgId) VoipBridge.dismissPendingIncoming()
     VoipBridge.queue = VoipBridge.queue.filter(item => item.type !== 'meetingInvite' || item.msgId !== msgId)
+  }
+  /** 业务页已经进入同一房间时，立即关闭系统会议来电及其铃声。 */
+  private static dismissMeetingInvite(roomName: string): void {
+    if (!roomName) return
+    const pending = VoipBridge.pendingIncoming
+    if (pending?.invite.scene === 'meeting' && pending.meeting?.roomName === roomName) {
+      VoipBridge.markMeetingInviteHandled(pending.meeting.msgId)
+    }
+    VoipBridge.queue = VoipBridge.queue.filter(item => item.type !== 'meetingInvite' || item.roomName !== roomName)
   }
   private static reportMeetingInvitation(pending: PendingIncoming, action: string): void {
     const meeting = pending.meeting, config = VoipBridge.configuration

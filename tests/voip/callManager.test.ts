@@ -12,6 +12,7 @@ const fake = vi.hoisted(() => ({
   claimAudio: vi.fn(),
   settings: vi.fn(),
   background: false,
+  meetingRoom: '',
   token: 'fixture',
 }));
 
@@ -37,6 +38,7 @@ vi.mock('../../utils/appLifecycle.uts', () => ({ isAppInBackground: () => fake.b
 vi.mock('../../utils/meeting/meetingInviteNavigation.uts', () => ({
   openMeetingInvite: vi.fn(), clearMeetingInviteNavigation: vi.fn(), flushMeetingInviteNavigation: vi.fn(),
 }));
+vi.mock('../../utils/meeting/meetingMedia.uts', () => ({ meetingMediaActiveRoom: () => fake.meetingRoom }));
 vi.mock('../../uni_modules/nuwax-voip/utssdk/web/index.uts', () => ({
   executeVoip: (raw: string) => {
     if (fake.nativeFails) throw new Error("uts plugin unavailable");
@@ -69,7 +71,7 @@ beforeEach(() => {
   });
   clearVoipSession();
   fake.nativeFails = false;
-  fake.commands = []; fake.events = []; fake.token = 'fixture'; fake.background = false;
+  fake.commands = []; fake.events = []; fake.token = 'fixture'; fake.background = false; fake.meetingRoom = '';
   fake.capabilities.mockReset().mockResolvedValue({ enabled: true, audio: true, video: true });
   fake.permissions.mockReset().mockResolvedValue(true);
   fake.create.mockReset().mockRejectedValue(new Error('UNEXPECTED_CREATE'));
@@ -178,6 +180,15 @@ describe('session-level VoIP push readiness', () => {
 });
 
 describe('outgoing call races', () => {
+  it('does not start a 1v1 call while a meeting is connected', async () => {
+    fake.meetingRoom = 'meeting-1';
+    await startVoipCall('chat', 'audio');
+    expect(fake.capabilities).not.toHaveBeenCalled();
+    expect(fake.permissions).not.toHaveBeenCalled();
+    expect(fake.create).not.toHaveBeenCalled();
+    expect(uni.showToast).toHaveBeenCalledWith(expect.objectContaining({ title: 'Mobile.Voip.busy' }));
+  });
+
   it('offers system settings after a denied outgoing permission without creating a call', async () => {
     fake.permissions.mockResolvedValue(false);
     await startVoipCall('chat', 'audio');
@@ -243,6 +254,45 @@ describe('outgoing call races', () => {
 describe('incoming actions and event isolation', () => {
   async function incoming() { await bootstrapVoip(); await deliverIncoming(); }
   function event(value: any) { fake.events.push({ scope: fake.commands.find(c => c.op === 'initialize').scope, ...value }); }
+
+  it('rejects a native incoming call before it can compete with meeting audio', async () => {
+    await bootstrapVoip();
+    fake.meetingRoom = 'meeting-1';
+    const navigate = vi.spyOn(uni, 'navigateTo');
+    await deliverIncoming({ nativeIncomingUI: true, foregroundIncomingPage: true });
+    expect(fake.commands).toContainEqual(expect.objectContaining({ op: 'action', action: 'reject', callId: 'incoming' }));
+    expect(getVoipSnapshot()?.state).toBe('ended');
+    expect(getVoipSnapshot()?.reason).toBe('busy');
+    expect(fake.claimAudio).not.toHaveBeenCalled();
+    expect(navigate).not.toHaveBeenCalled();
+  });
+
+  it('refuses answer when a meeting becomes active after the call started ringing', async () => {
+    await incoming();
+    fake.meetingRoom = 'meeting-1';
+    fake.permissions.mockClear();
+    await answerVoipCall('audio');
+    expect(fake.permissions).not.toHaveBeenCalled();
+    expect(fake.commands.at(-1)).toMatchObject({ op: 'action', action: 'reject', callId: 'incoming' });
+    expect(getVoipSnapshot()?.state).toBe('ended');
+    expect(getVoipSnapshot()?.reason).toBe('busy');
+  });
+
+  it('ends a system-answered call whose first App snapshot is already connecting', async () => {
+    await bootstrapVoip();
+    fake.meetingRoom = 'meeting-1';
+    const navigate = vi.spyOn(uni, 'navigateTo');
+    event({ type: 'snapshot', foregroundIncomingPage: true, snapshot: {
+      callId: 'accepted', convId: 'chat', version: 2, state: 'connecting',
+      callerId: 'bob', calleeId: 'alice', callerDeviceId: 'b1', acceptedDeviceId: 'a1', mediaType: 'audio',
+    } });
+    await vi.advanceTimersByTimeAsync(100);
+    expect(fake.commands.at(-1)).toMatchObject({ op: 'action', action: 'end', callId: 'accepted' });
+    expect(getVoipSnapshot()?.state).toBe('ended');
+    expect(getVoipSnapshot()?.reason).toBe('busy');
+    expect(fake.claimAudio).not.toHaveBeenCalled();
+    expect(navigate).not.toHaveBeenCalled();
+  });
 
   it('opens the foreground call page once for a reported iOS call', async () => {
     await bootstrapVoip();

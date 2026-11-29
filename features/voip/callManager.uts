@@ -18,6 +18,7 @@ import { getImSessionStamp } from "@/utils/im/imSessionScope";
 import { hasAppPrivacyConsent } from "@/utils/appPrivacyConsent";
 import { isAppInBackground } from "@/utils/appLifecycle";
 import { openMeetingInvite, clearMeetingInviteNavigation, flushMeetingInviteNavigation } from "@/utils/meeting/meetingInviteNavigation";
+import { meetingMediaActiveRoom } from "@/utils/meeting/meetingMedia";
 // #ifdef APP-HARMONY
 import { hideHandledMeetingInviteBanner } from "@/utils/im/meetingInviteBanner";
 // #endif
@@ -151,6 +152,24 @@ export function getVoipPeerAvatar(): string {
 }
 function occupyAudio(): void { claimVoipAudio(); stopAllSpeechPlayback(); }
 
+/** PC 端会议与 1v1 共用 call store；App 两套媒体栈分离，需在业务层显式保持同一互斥规则。 */
+function meetingCallConflict(): boolean {
+  try { return meetingMediaActiveRoom().length > 0; } catch (_error) { return false; }
+}
+
+/** 会中来电不进入接听态；若系统 UI 已先接听，也立即结束，避免两套 RTC 同时占音频。 */
+function rejectIncomingDuringMeeting(call: CallSnapshot): boolean {
+  if (call.state == "ended" || call.calleeId != userId || !meetingCallConflict()) return false;
+  pendingIncomingPageId = ""; requestedIncomingPageId = "";
+  const action = call.state == "ringing" ? "reject" : "end";
+  try { send({ op: "action", action, callId: call.callId } as UTSJSONObject); } catch (_error) {}
+  store.endLocal("busy", Date.now());
+  voipNativeIncomingUI.value = false;
+  resetCallControls();
+  releaseVoipAudio();
+  return true;
+}
+
 export function openVoipPage(): void {
   if (voipSystemRingingOnly.value && !voipPermissionPending.value && voipError.value != "CALL_PERMISSION_REQUIRED") return;
   // #ifdef APP-HARMONY
@@ -214,6 +233,7 @@ function consumeNative(): void {
         voipNativeIncomingUI.value = event["nativeIncomingUI"] === true;
         if (firstSnapshot) { voipMicrophone.value = true; voipCamera.value = next.mediaType == "video"; voipError.value = ""; resetCallControls(); }
         voipSystemRingingOnly.value = next.state == "ringing" && event["systemRingingOnly"] === true;
+        if (rejectIncomingDuringMeeting(next)) { voipRevision.value += 1; continue; }
         if (next.state != "ended") {
           if (next.state == "connecting") voipCamera.value = next.mediaType == "video";
           occupyAudio();
@@ -465,6 +485,7 @@ export async function startVoipCall(convId: string, mediaType: string): Promise<
   const operation = ++createSerial;
   creating = true; voipError.value = "";
   try {
+    if (meetingCallConflict()) throw callFailure("CALL_BUSY");
     traceCall("session initializing");
     await bootstrapVoip();
     traceCall(nativeScope.length > 0 ? "session ready" : "session unavailable");
@@ -475,6 +496,7 @@ export async function startVoipCall(convId: string, mediaType: string): Promise<
     const caps = await voipCapabilities(convId);
     traceCall("capabilities received");
     if (epoch != store.epoch || operation != createSerial || nativeScope.length == 0) return;
+    if (meetingCallConflict()) throw callFailure("CALL_BUSY");
     if (store.isBusy()) { openVoipPage(); return; }
     if (caps["enabled"] !== true || caps[mediaType] !== true) throw callFailure("CALL_MEDIA_UNSUPPORTED");
     occupyAudio();
@@ -482,11 +504,13 @@ export async function startVoipCall(convId: string, mediaType: string): Promise<
     if (!await ensureVoipPermissions(mediaType)) throw callFailure("CALL_PERMISSION_REQUIRED");
     traceCall("permissions granted");
     if (epoch != store.epoch || operation != createSerial || nativeScope.length == 0) return;
+    if (meetingCallConflict()) throw callFailure("CALL_BUSY");
     if (store.isBusy()) { openVoipPage(); return; }
     traceCall("room creating");
     const raw = await apiCreateCall(convId, mediaType, generateUUID());
     traceCall("room created");
     if (epoch != store.epoch || operation != createSerial) { cancelCreatedVoipCall(config, `${raw["callId"] ?? ""}`); return; }
+    if (meetingCallConflict()) { cancelCreatedVoipCall(config, `${raw["callId"] ?? ""}`); throw callFailure("CALL_BUSY"); }
     const snapshot = parseCallSnapshot(raw);
     if (!store.apply(snapshot, epoch, userId, Date.now(), deviceId)) { traceCall("snapshot rejected"); cancelCreatedVoipCall(config, snapshot.callId); return; }
     resetCallControls(); voipMicrophone.value = true; voipCamera.value = mediaType == "video"; voipSpeaker.value = mediaType == "video";
@@ -513,6 +537,7 @@ export async function answerVoipCall(mediaType: string): Promise<void> {
   if (current == null || current.state != "ringing" || current.calleeId != userId || answeringCallId == current.callId) return;
   if (mediaType != "audio" && mediaType != "video") return;
   if (mediaType == "video" && current.mediaType != "video") return;
+  if (rejectIncomingDuringMeeting(current)) { voipRevision.value += 1; return; }
   answeringCallId = current.callId;
   try {
     occupyAudio();
@@ -530,6 +555,7 @@ export async function answerVoipCall(mediaType: string): Promise<void> {
 export async function handleVoipInvitation(callId: string, clicked: boolean, convId: string = "", msgId: string = "",
     expiresAt: number = 0, calleeId: string = "", senderAvatar: string = ""): Promise<void> {
   if ((callId.length == 0 && (convId.length == 0 || msgId.length == 0)) || !hasAppPrivacyConsent() || (!isVoipBusinessEnabled() && !isVoipPlatformAccepted() && readVoipDevSession() == null)) return;
+  if (meetingCallConflict()) return;
   if (!Number.isInteger(expiresAt) || (expiresAt != 0 && expiresAt <= Date.now())) return;
   const stamp = getImSessionStamp();
   const serial = bootstrapSerial;

@@ -37,12 +37,21 @@ import { isAuthProtectedFileUrl } from "@/utils/authProtectedFileUrl";
 import { getApiBaseUrl } from "@/constants/config";
 import { emptyI18nParams, t } from "@/utils/i18n";
 import { openMeetingInvite } from "@/utils/meeting/meetingInviteNavigation";
+import { isVoipBusy, voipRevision } from "@/features/voip/integration";
+import { MEETING_MEDIA_CHANGED_EVENT, meetingMediaActiveRoom } from "@/utils/meeting/meetingMedia";
+import eventBus from "@/utils/eventBus";
 // #ifdef APP-HARMONY
 import { markNativeMeetingInviteHandled } from "@/features/voip/integration";
 // #endif
 
 const visible = computed((): boolean => meetingInviteBanner.value != null);
 const joinText = computed((): string => t("Mobile.Meeting.enterRoom", emptyI18nParams(), ""));
+const mediaRevision = ref<number>(0);
+const mediaBusy = computed((): boolean => {
+  voipRevision.value;
+  mediaRevision.value;
+  return isVoipBusy() || meetingMediaActiveRoom().length > 0;
+});
 const topPx = ref<number>(8);
 let hideTimer = 0;
 /** 邀请条展示期间轮询会议状态（主持人结束会议后不必等满 60 秒）。 */
@@ -193,7 +202,8 @@ function syncInvite(): void {
       });
     }
   }
-  startForegroundCallAlert(alertOwner);
+  // 正在通话/开会时邀请仍要看得见，但不能抢占音频焦点或叠加铃声。
+  if (!mediaBusy.value) startForegroundCallAlert(alertOwner);
   hideTimer = setTimeout(() => {
     hideMeetingInviteBanner();
   }, visibleFor);
@@ -204,10 +214,26 @@ function syncInvite(): void {
 
 // 邀请条只做前台提示；60 秒后自动收起，期间每 20 秒核对一次会议是否已结束。
 watch(meetingInviteBanner, () => { syncInvite(); });
+watch(mediaBusy, (busy: boolean): void => {
+  if (busy) {
+    stopForegroundCallAlert(alertOwner);
+  } else if (meetingInviteBanner.value != null) {
+    startForegroundCallAlert(alertOwner);
+  }
+});
 
-onMounted(() => { syncInvite(); });
+const onMediaChanged = (_payload: any): void => {
+  mediaRevision.value += 1;
+  if (mediaBusy.value) stopForegroundCallAlert(alertOwner);
+};
+
+onMounted(() => {
+  eventBus.on(MEETING_MEDIA_CHANGED_EVENT, onMediaChanged);
+  syncInvite();
+});
 
 onUnmounted(() => {
+  eventBus.off(MEETING_MEDIA_CHANGED_EVENT, onMediaChanged);
   avatarRequest++;
   clearTimer();
   stopRoomPoll();
@@ -245,6 +271,12 @@ function join(): void {
   const title = field("title");
   // 被直接邀请的人不应再被密码拦一次：邀请消息里带了密码就随 query 带给令牌接口
   const passcode = field("passcode");
+  if (mediaBusy.value) {
+    // 不在通用横幅里擅自结束当前会议：主持人“结束全体”与参会人“仅退出”语义不同。
+    // 保留邀请条，用户结束当前音视频后仍可在有效期内再次点击。
+    uni.showToast({ title: t("Mobile.Meeting.finishCurrentMediaFirst", emptyI18nParams(), ""), icon: "none" });
+    return;
+  }
   reportHandled(true);
   dismiss();
   if (room.length == 0) return;

@@ -534,7 +534,12 @@ import LiveKitClient
             next = updated
         }
         if let current = snapshot {
-            if current["callId"] as? String != id { notifyBusinessEnd(next, reason: "busy"); rememberTerminal(id); return }
+            if current["callId"] as? String != id {
+                emit("busyIncoming", ["callerName": next["callerDisplayName"] as? String ?? "",
+                                      "callerAvatar": next["callerAvatar"] as? String ?? "",
+                                      "mediaType": next["mediaType"] as? String ?? "audio"])
+                notifyBusinessEnd(next, reason: "busy"); rememberTerminal(id); return
+            }
             if let updated = NuwaxVoipClientPolicy.backfillCallerAvatar(current, from: next) {
                 snapshot = updated
                 emitSnapshot(updated)
@@ -594,6 +599,8 @@ import LiveKitClient
                 } else if call["callerId"] as? String == user, state == "ringing" {
                     project("connecting")
                 }
+            } else if type == "voip:decline", wireString(payload["reason"]) == "busy", ["ringing", "connecting"].contains(state) {
+                finish("busy", notifyRemote: false)
             } else if let reason = NuwaxVoipCallPolicy.signalEndReason(type: type, state: state) { finish(reason, notifyRemote: false) }
             return
         }
@@ -662,7 +669,8 @@ import LiveKitClient
             guard call["state"] as? String == "ringing", permissions(media) else { emit("error", ["code": "CALL_PERMISSION_REQUIRED"]); return false }
             project("connecting", media: call["mediaType"] as? String == "video" ? media : "audio"); return true
         case "ready": if connected && peerReady { project("active") }; return true
-        case "end", "cancel", "reject": finish(NuwaxVoipCallPolicy.endReason(action: action, state: wireString(call["state"]), callee: call["calleeId"] as? String == configuration["userId"] as? String)); return true
+        case "end", "cancel", "reject", "busy":
+            finish(action == "busy" ? "busy" : NuwaxVoipCallPolicy.endReason(action: action, state: wireString(call["state"]), callee: call["calleeId"] as? String == configuration["userId"] as? String)); return true
         default: return false
         }
     }
@@ -672,7 +680,9 @@ import LiveKitClient
         let caller = call["callerId"] as? String == settings["userId"] as? String
         guard let action = NuwaxVoipCallPolicy.businessEndAction(caller: caller, state: wireString(call["state"]), reason: reason),
               let base = settings["apiBaseUrl"] as? String, let url = URL(string: base + prefix + "/" + action) else { return }
-        var body = businessBody(call); if caller { body["reason"] = reason == "timeout" ? "timeout" : "cancel" }
+        var body = businessBody(call)
+        if caller { body["reason"] = reason == "timeout" ? "timeout" : "cancel" }
+        else if reason == "busy" { body["reason"] = "busy" }
         var request = URLRequest(url: url, timeoutInterval: 4); request.httpMethod = "POST"
         request.setValue("Bearer \(settings["accessToken"] as? String ?? "")", forHTTPHeaderField: "Authorization"); request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try? JSONSerialization.data(withJSONObject: body); URLSession.shared.dataTask(with: request).resume()

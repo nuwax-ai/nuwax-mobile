@@ -29,6 +29,8 @@ final class CallPolicyTests: XCTestCase {
         XCTAssertEqual(NuwaxVoipCallPolicy.businessEndAction(caller: true, state: "connecting", reason: "cancelled"), "ended")
         XCTAssertEqual(NuwaxVoipCallPolicy.businessEndAction(caller: true, state: "ringing", reason: "timeout"), "ended")
         XCTAssertEqual(NuwaxVoipCallPolicy.businessEndAction(caller: false, state: "ringing", reason: "rejected"), "declined")
+        XCTAssertEqual(NuwaxVoipCallPolicy.businessEndAction(caller: false, state: "ringing", reason: "busy"), "declined")
+        XCTAssertEqual(NuwaxVoipCallPolicy.businessEndAction(caller: false, state: "connecting", reason: "busy"), "declined")
         XCTAssertNil(NuwaxVoipCallPolicy.businessEndAction(caller: false, state: "connecting", reason: "rejected"))
         XCTAssertNil(NuwaxVoipCallPolicy.businessEndAction(caller: true, state: "ringing", reason: "remoteEnded"))
     }
@@ -97,10 +99,12 @@ final class CallPolicyTests: XCTestCase {
     }
 
     func testOnlyAnExplicitRejectionCanProduceDeclined() {
-        for reason in ["timeout", "systemFocusFiltered", "systemUnavailable", "mediaFailed", "busy", "connectionTimeout", "ended"] {
+        for reason in ["timeout", "systemFocusFiltered", "systemUnavailable", "mediaFailed", "connectionTimeout", "ended"] {
             XCTAssertFalse(NuwaxVoipCallPolicy.canDecline(reason: reason, state: "ringing"), reason)
         }
         XCTAssertTrue(NuwaxVoipCallPolicy.canDecline(reason: "rejected", state: "ringing"))
+        XCTAssertTrue(NuwaxVoipCallPolicy.canDecline(reason: "busy", state: "ringing"))
+        XCTAssertTrue(NuwaxVoipCallPolicy.canDecline(reason: "busy", state: "connecting"))
         XCTAssertFalse(NuwaxVoipCallPolicy.canDecline(reason: "rejected", state: "active"))
     }
 

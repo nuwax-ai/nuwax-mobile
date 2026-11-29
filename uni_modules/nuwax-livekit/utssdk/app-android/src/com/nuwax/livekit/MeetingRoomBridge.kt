@@ -11,9 +11,10 @@ import io.livekit.android.events.RoomEvent
 import io.livekit.android.events.collect
 import io.livekit.android.renderer.SurfaceViewRenderer
 import io.livekit.android.room.Room
+import io.livekit.android.room.participant.VideoTrackPublishOptions
 import io.livekit.android.room.track.DataPublishReliability
-import io.livekit.android.room.track.screencapture.ScreenCaptureParams
 import io.livekit.android.room.track.CameraPosition
+import io.livekit.android.room.track.LocalScreencastVideoTrack
 import io.livekit.android.room.track.LocalVideoTrack
 import io.livekit.android.room.track.Track
 import io.livekit.android.room.track.VideoTrack
@@ -68,6 +69,8 @@ class MeetingRoomBridge(context: Context) {
   private val remoteTracks = HashMap<String, VideoTrack>()
   private val meetingMessages = ConcurrentLinkedQueue<String>()
   @Volatile private var screenShareOn = false
+  private var screenShareTrack: LocalScreencastVideoTrack? = null
+  private var screenShareKeepAlive: MeetingScreenShareKeepAliveProcessor? = null
   private val shareLease = MeetingShareLease()
   private var shareRequestID = 0
   @Volatile private var sharePending = false
@@ -260,10 +263,14 @@ class MeetingRoomBridge(context: Context) {
     val r = room ?: return
     val s = scope ?: return
     s.launch {
+      var candidateKeepAlive: MeetingScreenShareKeepAliveProcessor? = null
       try {
-        val started = r.localParticipant.setScreenShareEnabled(
-          true,
-          ScreenCaptureParams(mediaProjectionPermissionResultData = data, onStop = captureStopped@{
+        val keepAlive = MeetingScreenShareKeepAliveProcessor()
+        candidateKeepAlive = keepAlive
+        val track = r.localParticipant.createScreencastTrack(
+          mediaProjectionPermissionResultData = data,
+          videoProcessor = keepAlive,
+          onStop = captureStopped@{ stoppedTrack ->
             if (requestID != shareRequestID) return@captureStopped
             screenShareOn = false
             screenShareError = "stopped"
@@ -271,20 +278,29 @@ class MeetingRoomBridge(context: Context) {
             shareLease.release()
             s.launch {
               if (room === r && requestID == shareRequestID) {
-                try { r.localParticipant.setScreenShareEnabled(false) } catch (_: Throwable) {}
+                releaseScreenShareTrack(r, stoppedTrack as? LocalScreencastVideoTrack)
               }
             }
-          }),
+          },
+        )
+        screenShareTrack = track
+        screenShareKeepAlive = keepAlive
+        track.startForegroundService(null, null)
+        track.startCapture()
+        val started = r.localParticipant.publishVideoTrack(
+          track,
+          VideoTrackPublishOptions(null, r.localParticipant.screenShareTrackPublishDefaults),
         )
         screenShareDiag = "started=${started}"
         updateSharePending(false)
         if (requestID != shareRequestID || room !== r) {
-          r.localParticipant.setScreenShareEnabled(false)
+          releaseScreenShareTrack(r, track)
           return@launch
         }
         if (!started) {
           screenShareOn = false
           screenShareError = "screen_share_publish"
+          releaseScreenShareTrack(r, track)
           shareLease.release()
           return@launch
         }
@@ -301,7 +317,7 @@ class MeetingRoomBridge(context: Context) {
         if (!ready) {
           refreshScreenShareState(r)
           screenShareError = "screen_share_no_track"
-          r.localParticipant.setScreenShareEnabled(false)
+          releaseScreenShareTrack(r, track)
           shareLease.release()
         } else {
           screenShareError = ""
@@ -311,6 +327,10 @@ class MeetingRoomBridge(context: Context) {
         screenShareError = e.message ?: "screen_share_publish"
         screenShareDiag = "throw=${e.javaClass.simpleName}"
         updateSharePending(false)
+        releaseScreenShareTrack(r)
+        if (screenShareKeepAlive !== candidateKeepAlive) {
+          try { candidateKeepAlive?.close() } catch (_: Throwable) {}
+        }
         shareLease.release()
       }
     }
@@ -321,12 +341,23 @@ class MeetingRoomBridge(context: Context) {
     updateSharePending(false)
     shareLease.release()
     val r = room ?: return
-    val s = scope ?: return
-    s.launch {
-      try { r.localParticipant.setScreenShareEnabled(false) } catch (_: Throwable) {}
-      screenShareOn = false
-      screenShareDiag = "off"
+    releaseScreenShareTrack(r)
+    screenShareOn = false
+    screenShareDiag = "off"
+  }
+
+  private fun releaseScreenShareTrack(r: Room?, expected: LocalScreencastVideoTrack? = null) {
+    val current = screenShareTrack
+    if (expected != null && current !== expected) return
+    screenShareTrack = null
+    val keepAlive = screenShareKeepAlive
+    screenShareKeepAlive = null
+    if (current != null) {
+      try { r?.localParticipant?.unpublishTrack(current) } catch (_: Throwable) {}
+      try { current.stop() } catch (_: Throwable) {}
+      try { current.dispose() } catch (_: Throwable) {}
     }
+    try { keepAlive?.close() } catch (_: Throwable) {}
   }
 
   private fun refreshScreenShareState(r: Room): Boolean {
@@ -858,6 +889,7 @@ class MeetingRoomBridge(context: Context) {
     releaseRenderer()
     releaseRemoteRenderers()
     val r = room
+    releaseScreenShareTrack(r)
     room = null
     val s = scope
     scope = null

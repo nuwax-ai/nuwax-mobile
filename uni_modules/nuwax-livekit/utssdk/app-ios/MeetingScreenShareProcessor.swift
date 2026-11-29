@@ -7,7 +7,7 @@ import LiveKitClient
 /// LiveKit 2.19 的 InAppScreenCapturer 将 ReplayKit 原始帧直接交给编码器，
 /// ScreenShareCaptureOptions.dimensions 并未在该路径执行缩放。
 /// 在 SDK 的串行 processingQueue 上缩放整帧，不操作 UIKit、不占用主线程。
-final class MeetingScreenShareProcessor: NSObject, VideoProcessor {
+final class MeetingScreenShareProcessor: NSObject, @unchecked Sendable, VideoProcessor {
   // 广播时主 App 可在后台，禁止依赖后台不可用的 GPU 渲染。
   private let context = CIContext(options: [.cacheIntermediates: false, .useSoftwareRenderer: true])
   private var pool: CVPixelBufferPool?
@@ -22,6 +22,49 @@ final class MeetingScreenShareProcessor: NSObject, VideoProcessor {
   private let diagnosticLock = NSLock()
   private var diagnosticText = "waiting-frame"
   private var lastFrameTime: TimeInterval?
+  private weak var keepAliveCapturer: BufferCapturer?
+  private var keepAliveTimer: DispatchSourceTimer?
+  private var lastOutputBuffer: CVPixelBuffer?
+
+  /// ReplayKit broadcast capture may stop emitting buffers while the display is unchanged.
+  /// Re-submit the latest processed buffer at 1 fps so a late subscriber's key-frame request can
+  /// be fulfilled without encoding a static phone screen at the configured 30 fps ceiling.
+  func startKeepAlive(capturer: BufferCapturer) {
+    diagnosticLock.lock()
+    keepAliveCapturer = capturer
+    let alreadyStarted = keepAliveTimer != nil
+    diagnosticLock.unlock()
+    if alreadyStarted { return }
+
+    let timer = DispatchSource.makeTimerSource(queue: DispatchQueue(label: "com.nuwax.meeting.screen-share-keepalive"))
+    timer.schedule(deadline: .now() + 1, repeating: 1)
+    timer.setEventHandler { [weak self] in self?.emitKeepAliveFrame() }
+    diagnosticLock.lock()
+    keepAliveTimer = timer
+    diagnosticLock.unlock()
+    timer.resume()
+  }
+
+  func stopKeepAlive() {
+    diagnosticLock.lock()
+    let timer = keepAliveTimer
+    keepAliveTimer = nil
+    keepAliveCapturer = nil
+    lastOutputBuffer = nil
+    diagnosticLock.unlock()
+    timer?.setEventHandler {}
+    timer?.cancel()
+  }
+
+  private func emitKeepAliveFrame() {
+    diagnosticLock.lock()
+    let capturer = keepAliveCapturer
+    let buffer = lastOutputBuffer
+    let age = lastFrameTime.map { ProcessInfo.processInfo.systemUptime - $0 }
+    diagnosticLock.unlock()
+    guard let capturer, let buffer, let age, age >= 0.75 else { return }
+    capturer.capture(buffer, timeStampNs: VideoCapturer.createTimeStampNs())
+  }
 
   func diag() -> String {
     diagnosticLock.lock()
@@ -88,6 +131,9 @@ final class MeetingScreenShareProcessor: NSObject, VideoProcessor {
     context.render(image, to: output)
     lastFrameSlot = slot
     emitted += 1
+    diagnosticLock.lock()
+    lastOutputBuffer = output
+    diagnosticLock.unlock()
     // 每帧取独立 pool buffer；编码器持有期间不会被下一帧覆盖，避免异步读写撕裂。
     return VideoFrame(
       dimensions: Dimensions(width: Int32(targetWidth), height: Int32(targetHeight)),

@@ -213,6 +213,7 @@ function meetingInviteReceiver(platform, nativeVoip = true) {
   const timeouts = new Map();
   const listeners = new Map();
   const banner = { value: null };
+  let stoppedAlerts = 0;
   const context = vm.createContext({
     console: { error() {} },
     Date: { now: () => now },
@@ -224,6 +225,7 @@ function meetingInviteReceiver(platform, nativeVoip = true) {
     setTimeout(fn) { timeouts.set(++nextTimeout, fn); return nextTimeout; },
     clearTimeout: id => timeouts.delete(id),
     getMyUserIdSync: () => 'callee',
+    stopMeetingForegroundCallAlert: () => { stoppedAlerts += 1; },
     UTSJSONObject: class {},
     ref: () => banner,
   });
@@ -235,6 +237,7 @@ function meetingInviteReceiver(platform, nativeVoip = true) {
   context.bindImCallEvents();
   return {
     banner, timeouts,
+    stoppedAlerts: () => stoppedAlerts,
     nativeStatus: status => { nativeState = status; },
     tick() {
       const callbacks = [...timeouts.values()];
@@ -300,6 +303,7 @@ test('从聊天卡片/邀请链接进入同一场会议时收起邀请条，其�
   assert.equal(h.banner.value.inviteId, 'invite-1');
   h.enterRoom('123456789');
   assert.equal(h.banner.value, null);
+  assert.equal(h.stoppedAlerts(), 1);
 });
 
 

@@ -52,7 +52,7 @@ vi.mock('../../features/voip/audioFocus.uts', () => ({ claimVoipAudio: fake.clai
 vi.mock('../../utils/voice/stopAllSpeechPlayback.uts', () => ({ stopAllSpeechPlayback: vi.fn() }));
 vi.mock('../../utils/i18n.uts', () => ({ t: (key: string) => key }));
 
-import { bootstrapVoip, clearVoipSession, getVoipSnapshot, handleVoipInvitation, startVoipCall, answerVoipCall, endVoipCall, restoreVoipCall, voipError, voipHistory, voipAudioRoute, voipAudioRoutes, voipAudioRoutePending, voipAudioInterrupted, voipPermissionPending, voipPushRegistration, voipRemoteVideo, voipCameraSwitching, voipSpeaker, setVoipBackground } from '../../features/voip/callManager.uts';
+import { bootstrapVoip, clearVoipSession, dismissNativeMeetingInviteForRoom, getVoipSnapshot, handleVoipInvitation, startVoipCall, answerVoipCall, endVoipCall, restoreVoipCall, voipError, voipHistory, voipAudioRoute, voipAudioRoutes, voipAudioRoutePending, voipAudioInterrupted, voipPermissionPending, voipPushRegistration, voipRemoteVideo, voipCameraSwitching, voipSpeaker, setVoipBackground } from '../../features/voip/callManager.uts';
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -549,5 +549,19 @@ describe('native plugin unavailable', () => {
     fake.nativeFails = false;
     await bootstrapVoip();
     expect(fake.commands.filter(command => command.op === 'initialize')).toHaveLength(1);
+  });
+});
+
+describe('meeting invitation cleanup', () => {
+  it('asks the native layer to stop the matching room ringtone after bootstrap', async () => {
+    await bootstrapVoip();
+    dismissNativeMeetingInviteForRoom('  room-123  ');
+    expect(fake.commands.at(-1)).toMatchObject({ op: 'dismissMeetingInvite', roomName: 'room-123' });
+  });
+
+  it('does not send an unscoped or empty-room cleanup command', () => {
+    dismissNativeMeetingInviteForRoom('room-123');
+    dismissNativeMeetingInviteForRoom('   ');
+    expect(fake.commands).toEqual([]);
   });
 });

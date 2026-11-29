@@ -481,6 +481,7 @@ object VoipBridge {
                                 senderAvatar = VoipPushPayload.avatarReference(command.opt("senderAvatar")).orEmpty())
                         }
                     }
+                    "dismissMeetingInvite" -> dismissMeetingInvite(command.optString("roomName"))
                     "action" -> act(command.optString("action"), command.optString("answerMediaType", "audio"))
                     "microphone" -> setMicrophone(command.optBoolean("enabled"))
                     "camera" -> setCamera(command.optBoolean("enabled"))
@@ -785,6 +786,14 @@ object VoipBridge {
         try { VoipCallService.removeNotification() } catch (_: Exception) { }
         ctx?.stopService(Intent(ctx, VoipCallService::class.java))
         try { if (ctx != null) NotificationManagerCompat.from(ctx).cancel(9090) } catch (_: Exception) { }
+    }
+
+    /** 业务页已经进入同一房间时，立即关闭系统会议来电及其循环铃声。 */
+    private fun dismissMeetingInvite(roomName: String) {
+        val meeting = current ?: return
+        if (roomName.isBlank() || meeting.optString("scene") != "meeting" ||
+            meeting.optString("roomName") != roomName) return
+        closeMeeting()
     }
 
     private fun receiveSignal(event: JSONObject) {

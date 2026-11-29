@@ -210,6 +210,8 @@ import LiveKitClient
                                                  senderAvatar: NuwaxVoipPushInvitation.avatarReference(command["senderAvatar"]))
                 }
             }
+        case "dismissMeetingInvite":
+            dismissMeetingInvite(roomName: command["roomName"] as? String ?? "")
         case "watch":
             if let value = command["snapshot"] as? [String: Any] {
                 let id = value["callId"] as? String ?? ""
@@ -1033,6 +1035,23 @@ import LiveKitClient
         meetingPushUUIDs.remove(uuid)
         meetingValidatedUUIDs.remove(uuid)
         meetingInvites.removeValue(forKey: uuid)
+    }
+
+    /// 业务页已经进入同一房间时，立即关闭 CallKit 会议来电及其系统铃声。
+    private func dismissMeetingInvite(roomName: String) {
+        guard !roomName.isEmpty else { return }
+        let matches = meetingInvites.compactMap { uuid, invitation in
+            invitation.roomName == roomName ? uuid : nil
+        }
+        for uuid in matches {
+            if let invitation = meetingInvites[uuid] { rememberTerminal(invitation.systemKey) }
+            clearMeeting(uuid)
+            systemBridge?.end(uuid: uuid)
+        }
+        if pendingMeetingAccept?["roomName"] as? String == roomName { pendingMeetingAccept = nil }
+        events.removeAll { event in
+            event["type"] as? String == "meetingInvite" && event["roomName"] as? String == roomName
+        }
     }
 
     /// Meeting answer/reject never enters the 1:1 call state machine. The JS layer

@@ -639,6 +639,20 @@ describe('Harmony system call cold start', () => {
     expect(VoipBridge.queue.filter(event => event.type === 'meetingInvite')).toEqual([]);
   });
 
+  it('stops a system meeting ringtone when the business page enters the same room', async () => {
+    VoipBridge.initialize(meetingConfig);
+    vi.mocked(VoipBridge.request).mockResolvedValueOnce(meetingMessage() as any);
+    await VoipBridge.incoming(meetingPush());
+
+    VoipBridge.execute(JSON.stringify({ op: 'dismissMeetingInvite', scope: meetingConfig.scope, roomName: 'other-room' }));
+    expect(VoipBridge.pendingIncoming).not.toBeNull();
+    VoipBridge.execute(JSON.stringify({ op: 'dismissMeetingInvite', scope: meetingConfig.scope, roomName: '123456789' }));
+
+    expect(VoipBridge.pendingIncoming).toBeNull();
+    expect(kits.reportState).toHaveBeenLastCalledWith(systemId, 'disconnected');
+    expect(VoipBridge.queue.filter(event => event.type === 'meetingInvite')).toEqual([]);
+  });
+
   it.each([{ inviteId: 'other' }, { silent: true }, { mediaType: 'audio' }])('rejects a non-matching IM meeting invitation: %j', async overrides => {
     vi.mocked(VoipBridge.finish).mockImplementation(actualFinish);
     VoipBridge.initialize(meetingConfig);

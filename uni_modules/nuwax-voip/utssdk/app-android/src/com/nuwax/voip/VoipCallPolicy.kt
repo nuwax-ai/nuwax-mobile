@@ -41,7 +41,8 @@ internal object VoipCallPolicy {
     fun matches(signalId: String, messageId: String, callId: String, callMessageId: String): Boolean =
         if (signalId.isNotEmpty()) signalId == callId else messageId.isNotEmpty() && callMessageId.isNotEmpty() && messageId == callMessageId
 
-    fun canDecline(reason: String, state: String) = reason == "rejected" && state == "ringing"
+    fun canDecline(reason: String, state: String) =
+        (reason == "rejected" && state == "ringing") || (reason == "busy" && state in listOf("ringing", "connecting"))
     fun endReason(state: String, callee: Boolean) = if (state != "ringing") "ended" else if (callee) "rejected" else "cancelled"
     fun signalEndReason(type: String, state: String): String? = when {
         type == "voip:cancel" -> if (state == "ringing") "remoteCancelled" else "remoteEnded"

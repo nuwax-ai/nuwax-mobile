@@ -29,6 +29,8 @@ object VoipCallPolicyTest {
         check(VoipCallPolicy.businessEndAction(true, "connecting", "cancelled") == "ended")
         check(VoipCallPolicy.businessEndAction(true, "ringing", "timeout") == "ended")
         check(VoipCallPolicy.businessEndAction(false, "ringing", "rejected") == "declined")
+        check(VoipCallPolicy.businessEndAction(false, "ringing", "busy") == "declined")
+        check(VoipCallPolicy.businessEndAction(false, "connecting", "busy") == "declined")
         check(VoipCallPolicy.businessEndAction(false, "connecting", "rejected") == null)
         check(VoipCallPolicy.businessEndAction(true, "ringing", "remoteEnded") == null)
     }
@@ -149,8 +151,10 @@ object VoipCallPolicyTest {
         check(!VoipCallPolicy.matches("", "", "new", ""))
     }
     private fun onlyAUserRejectionProducesDeclined() {
-        for (reason in listOf("timeout", "systemFailed", "mediaFailed", "busy", "ended")) check(!VoipCallPolicy.canDecline(reason, "ringing")) { reason }
+        for (reason in listOf("timeout", "systemFailed", "mediaFailed", "ended")) check(!VoipCallPolicy.canDecline(reason, "ringing")) { reason }
         check(VoipCallPolicy.canDecline("rejected", "ringing"))
+        check(VoipCallPolicy.canDecline("busy", "ringing"))
+        check(VoipCallPolicy.canDecline("busy", "connecting"))
         check(!VoipCallPolicy.canDecline("rejected", "active"))
     }
     private fun staleRingingSignalsCannotTerminateAnAcceptedCall() {

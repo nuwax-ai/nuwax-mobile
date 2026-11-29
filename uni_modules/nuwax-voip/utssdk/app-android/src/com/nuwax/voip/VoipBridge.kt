@@ -29,6 +29,7 @@ import android.telecom.DisconnectCause
 import android.view.View
 import android.widget.FrameLayout
 import android.widget.ImageView
+import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import androidx.core.app.Person
 import androidx.core.app.NotificationManagerCompat
@@ -482,6 +483,15 @@ object VoipBridge {
                         }
                     }
                     "dismissMeetingInvite" -> dismissMeetingInvite(command.optString("roomName"))
+                    "mediaHint" -> {
+                        val call = current ?: return@launch
+                        if (call.optString("state") !in listOf("ringing", "connecting", "active") ||
+                            nativeUiId != call.optString("callId")) return@launch
+                        val title = command.optString("title").trim().take(60)
+                        val detail = command.optString("detail").trim().take(120)
+                        val text = listOf(title, detail).filter { it.isNotEmpty() }.joinToString("：")
+                        if (text.isNotEmpty()) Toast.makeText(ctx, text, Toast.LENGTH_LONG).show()
+                    }
                     "action" -> act(command.optString("action"), command.optString("answerMediaType", "audio"))
                     "microphone" -> setMicrophone(command.optBoolean("enabled"))
                     "camera" -> setCamera(command.optBoolean("enabled"))
@@ -704,7 +714,14 @@ object VoipBridge {
             .put("version", 1).put("state", "ringing").put("callerId", sender).put("calleeId", config.getString("userId")).put("callerDeviceId", "").put("acceptedDeviceId", "")
             .put("mediaType", media).put("callerDisplayName", conversation.optString("peerName", sender)).put("calleeDisplayName", config.getString("userId"))
             .put("callerAvatar", peerAvatar).put("expiresAt", deadline)
-        if (current != null && current?.optString("callId") != id) { notifyBusinessEnd(next, "busy"); terminal.add(id); return }
+        if (current != null && current?.optString("callId") != id) {
+            queue.add(JSONObject().put("type", "busyIncoming").put("scope", config.optString("scope"))
+                .put("callId", id).put("callerName", next.optString("callerDisplayName"))
+                .put("callerAvatar", next.optString("callerAvatar")).put("mediaType", media))
+            while (queue.size > 256) queue.poll()
+            context?.let { Toast.makeText(it, label("busyIncomingNotice"), Toast.LENGTH_LONG).show() }
+            notifyBusinessEnd(next, "busy"); terminal.add(id); return
+        }
         trace("invitation accepted"); adopt(next)
     }
     /**
@@ -819,7 +836,12 @@ object VoipBridge {
             if (type == "voip:answered") {
                 if (call.optString("calleeId") == config.optString("userId") && call.optString("acceptedDeviceId").isEmpty()) finish("answeredElsewhere", false)
                 else if (call.optString("callerId") == config.optString("userId") && call.optString("state") == "ringing") project("connecting")
-            } else VoipCallPolicy.signalEndReason(type, call.optString("state"))?.let { finish(it, false) }
+            } else {
+                val state = call.optString("state")
+                val reason = if (type == "voip:decline" && payload.optString("reason") == "busy" && state in listOf("ringing", "connecting")) "busy"
+                    else VoipCallPolicy.signalEndReason(type, state)
+                reason?.let { finish(it, false) }
+            }
             return
         }
         if (id.isEmpty() || call?.optString("callId") == id) return
@@ -872,7 +894,7 @@ object VoipBridge {
                 project("connecting", if (call.optString("mediaType") == "video") media else "audio")
             }
             "ready" -> if (connected && peerReady) project("active")
-            "end", "cancel", "reject" -> finish(VoipCallPolicy.endReason(call.optString("state"), call.optString("calleeId") == config.optString("userId")))
+            "end", "cancel", "reject", "busy" -> finish(if (action == "busy") "busy" else VoipCallPolicy.endReason(call.optString("state"), call.optString("calleeId") == config.optString("userId")))
         }
     }
     private fun notifyBusinessEnd(call: JSONObject, reason: String, captured: JSONObject? = null) {
@@ -882,6 +904,7 @@ object VoipBridge {
         val action = VoipCallPolicy.businessEndAction(caller, call.optString("state"), reason) ?: return
         val body = businessBody(call); val path = "/$action"
         if (caller) body.put("reason", if (reason == "timeout") "timeout" else "cancel")
+        else if (reason == "busy") body.put("reason", "busy")
         val request = Request.Builder().url(settings.getString("apiBaseUrl") + PREFIX + path).header("Authorization", "Bearer " + settings.getString("accessToken"))
             .post(body.toString().toRequestBody("application/json".toMediaType())).build()
         scope.launch(Dispatchers.IO) { runCatching { http.newCall(request).execute().close() } }

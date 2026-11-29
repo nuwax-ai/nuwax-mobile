@@ -9,7 +9,7 @@ const kits = vi.hoisted(() => ({
   setDefaultOutputDevice: vi.fn(), getDefaultOutputDevice: vi.fn(), isAudioSessionActivated: vi.fn(),
   activateAudioSession: vi.fn(), deactivateAudioSession: vi.fn(), setAudioSessionScene: vi.fn(),
   onOutputDeviceChange: vi.fn(), offOutputDeviceChange: vi.fn(),
-  checkAccessToken: vi.fn(), requestPermissions: vi.fn(),
+  checkAccessToken: vi.fn(), requestPermissions: vi.fn(), showToast: vi.fn(),
 }));
 vi.mock('BuildProfile', () => ({ default: { DEBUG: true } }));
 vi.mock('@kit.AbilityKit', () => ({
@@ -79,6 +79,7 @@ vi.mock('@kit.AudioKit', () => ({ audio: {
   },
 } }));
 vi.mock('@kit.ArkWeb', () => ({ webview: {} }));
+vi.mock('@kit.ArkUI', () => ({ promptAction: { showToast: kits.showToast } }));
 
 import { VoipBridge, VoipBusinessPolicy } from '../../uni_modules/nuwax-voip/utssdk/app-harmony/VoipBridge.ets';
 import { hasNativeVoipCall, openVoipAppSettings } from '../../uni_modules/nuwax-voip/utssdk/app-harmony/index.uts';
@@ -125,6 +126,7 @@ beforeEach(() => {
   });
   kits.checkAccessToken.mockReset().mockReturnValue(-1);
   kits.requestPermissions.mockReset().mockResolvedValue({ authResults: [] });
+  kits.showToast.mockReset();
   kits.setCommunicationDevice.mockReset().mockImplementation(async (_device, enabled) => {
     kits.getOutputDevices.mockReturnValue([{ deviceType: enabled ? 'speaker' : 'earpiece' }]);
   });
@@ -160,6 +162,21 @@ describe('Harmony video permission recovery', () => {
     kits.checkAccessToken.mockReturnValue(0);
     await expect(VoipBridge.ensurePermissions('video')).resolves.toBe(true);
     expect(kits.requestPermissions).toHaveBeenCalledOnce();
+  });
+});
+
+describe('Harmony in-call hints', () => {
+  it('shows a silent native toast only while a call is active', () => {
+    VoipBridge.configuration = session('alice');
+    VoipBridge.mediaForeground = true;
+    VoipBridge.current = { callId: 'active-call', state: 'active' } as any;
+
+    VoipBridge.execute(JSON.stringify({ op: 'mediaHint', scope: 'alice', title: '项目群', detail: '有一条新消息' }));
+    expect(kits.showToast).toHaveBeenCalledExactlyOnceWith({ message: '项目群：有一条新消息' });
+
+    VoipBridge.current = { callId: 'ended-call', state: 'ended' } as any;
+    VoipBridge.execute(JSON.stringify({ op: 'mediaHint', scope: 'alice', title: '会议邀请', detail: '' }));
+    expect(kits.showToast).toHaveBeenCalledOnce();
   });
 });
 
@@ -799,6 +816,8 @@ describe('PC-aligned business lifecycle', () => {
     expect(VoipBridge.request).toHaveBeenLastCalledWith('/ended', expect.stringContaining('"reason":"timeout"'), false, expect.any(Object));
     VoipBridge.notifyBusinessEnd({ ...call, callerId: 'bob', calleeId: 'alice' }, 'rejected');
     expect(VoipBridge.request).toHaveBeenLastCalledWith('/declined', expect.any(String), false, expect.any(Object));
+    VoipBridge.notifyBusinessEnd({ ...call, callerId: 'bob', calleeId: 'alice' }, 'busy');
+    expect(VoipBridge.request).toHaveBeenLastCalledWith('/declined', expect.stringContaining('"reason":"busy"'), false, expect.any(Object));
   });
   it('does not finish an online call when a nonfatal control warning arrives from the media page', () => {
     setup(); VoipBridge.current = { ...outgoing(), state: 'active' };
@@ -863,7 +882,7 @@ describe('IM call event ordering and isolation', () => {
     await VoipBridge.receiveInvitation(invitation() as any);
     expect(adopt).not.toHaveBeenCalled();
   });
-  it.each(['timeout', 'systemFailed', 'busy', 'mediaFailed'])('does not claim an explicit rejection for %s', reason => {
+  it.each(['timeout', 'systemFailed', 'mediaFailed'])('does not claim an explicit rejection for %s', reason => {
     setup(); vi.mocked(VoipBridge.request).mockClear();
     VoipBridge.notifyBusinessEnd({ callId: 'c1', convId: 'chat', msgId: 'm1', callerId: 'bob', state: 'ringing' } as any, reason);
     expect(VoipBridge.request).not.toHaveBeenCalled();
@@ -872,6 +891,11 @@ describe('IM call event ordering and isolation', () => {
     setup(); vi.mocked(VoipBridge.request).mockClear();
     VoipBridge.notifyBusinessEnd({ callId: 'c1', convId: 'chat', msgId: 'm1', callerId: 'bob', state: 'ringing' } as any, 'rejected');
     expect(VoipBridge.request).toHaveBeenCalledWith('/declined', expect.any(String), false, expect.any(Object));
+  });
+  it('reports an automatic busy result through the declined contract with an explicit reason', () => {
+    setup(); vi.mocked(VoipBridge.request).mockClear();
+    VoipBridge.notifyBusinessEnd({ callId: 'c1', convId: 'chat', msgId: 'm1', callerId: 'bob', state: 'ringing' } as any, 'busy');
+    expect(VoipBridge.request).toHaveBeenCalledWith('/declined', expect.stringContaining('"reason":"busy"'), false, expect.any(Object));
   });
   it('drops a previous media connection failure after a replacement call', async () => {
     setup(); let reject!: (error: Error) => void;

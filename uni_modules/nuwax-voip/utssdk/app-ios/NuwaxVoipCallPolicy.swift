@@ -58,7 +58,9 @@ enum NuwaxVoipCallPolicy {
         return expiry > now ? expiry : nil
     }
 
-    static func canDecline(reason: String, state: String) -> Bool { reason == "rejected" && state == "ringing" }
+    static func canDecline(reason: String, state: String) -> Bool {
+        (reason == "rejected" && state == "ringing") || (reason == "busy" && ["ringing", "connecting"].contains(state))
+    }
 
     static func endReason(action: String, state: String, callee: Bool) -> String {
         if state != "ringing" { return "ended" }

@@ -13,6 +13,7 @@ const fake = vi.hoisted(() => ({
   settings: vi.fn(),
   background: false,
   meetingRoom: '',
+  busyBanner: vi.fn(),
   token: 'fixture',
 }));
 
@@ -39,6 +40,7 @@ vi.mock('../../utils/meeting/meetingInviteNavigation.uts', () => ({
   openMeetingInvite: vi.fn(), clearMeetingInviteNavigation: vi.fn(), flushMeetingInviteNavigation: vi.fn(),
 }));
 vi.mock('../../utils/meeting/meetingMedia.uts', () => ({ meetingMediaActiveRoom: () => fake.meetingRoom }));
+vi.mock('../../utils/im/busyIncomingBanner.uts', () => ({ showBusyIncomingBanner: fake.busyBanner }));
 vi.mock('../../uni_modules/nuwax-voip/utssdk/web/index.uts', () => ({
   executeVoip: (raw: string) => {
     if (fake.nativeFails) throw new Error("uts plugin unavailable");
@@ -77,6 +79,7 @@ beforeEach(() => {
   fake.create.mockReset().mockRejectedValue(new Error('UNEXPECTED_CREATE'));
   fake.snapshot.mockReset().mockRejectedValue(new Error('UNEXPECTED_SNAPSHOT'));
   fake.claimAudio.mockClear();
+  fake.busyBanner.mockClear();
   fake.settings.mockClear();
 });
 
@@ -260,7 +263,8 @@ describe('incoming actions and event isolation', () => {
     fake.meetingRoom = 'meeting-1';
     const navigate = vi.spyOn(uni, 'navigateTo');
     await deliverIncoming({ nativeIncomingUI: true, foregroundIncomingPage: true });
-    expect(fake.commands).toContainEqual(expect.objectContaining({ op: 'action', action: 'reject', callId: 'incoming' }));
+    expect(fake.commands).toContainEqual(expect.objectContaining({ op: 'action', action: 'busy', callId: 'incoming' }));
+    expect(fake.busyBanner).toHaveBeenCalledWith(expect.any(String), expect.any(String), 'audio');
     expect(getVoipSnapshot()?.state).toBe('ended');
     expect(getVoipSnapshot()?.reason).toBe('busy');
     expect(fake.claimAudio).not.toHaveBeenCalled();
@@ -273,7 +277,7 @@ describe('incoming actions and event isolation', () => {
     fake.permissions.mockClear();
     await answerVoipCall('audio');
     expect(fake.permissions).not.toHaveBeenCalled();
-    expect(fake.commands.at(-1)).toMatchObject({ op: 'action', action: 'reject', callId: 'incoming' });
+    expect(fake.commands.at(-1)).toMatchObject({ op: 'action', action: 'busy', callId: 'incoming' });
     expect(getVoipSnapshot()?.state).toBe('ended');
     expect(getVoipSnapshot()?.reason).toBe('busy');
   });
@@ -287,7 +291,7 @@ describe('incoming actions and event isolation', () => {
       callerId: 'bob', calleeId: 'alice', callerDeviceId: 'b1', acceptedDeviceId: 'a1', mediaType: 'audio',
     } });
     await vi.advanceTimersByTimeAsync(100);
-    expect(fake.commands.at(-1)).toMatchObject({ op: 'action', action: 'end', callId: 'accepted' });
+    expect(fake.commands.at(-1)).toMatchObject({ op: 'action', action: 'busy', callId: 'accepted' });
     expect(getVoipSnapshot()?.state).toBe('ended');
     expect(getVoipSnapshot()?.reason).toBe('busy');
     expect(fake.claimAudio).not.toHaveBeenCalled();
@@ -302,6 +306,14 @@ describe('incoming actions and event isolation', () => {
       snapshot: { ...getVoipSnapshot(), version: 2 } });
     await vi.advanceTimersByTimeAsync(100);
     expect(navigate).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ url: '/subpackages/pages/voip-call/voip-call' }));
+  });
+
+  it('shows a non-disruptive banner when native rejects a second incoming call as busy', async () => {
+    await incoming();
+    event({ type: 'busyIncoming', callId: 'second', callerName: 'Carol', callerAvatar: '/c.png', mediaType: 'video' });
+    await vi.advanceTimersByTimeAsync(100);
+    expect(fake.busyBanner).toHaveBeenCalledWith('Carol', '/c.png', 'video');
+    expect(getVoipSnapshot()?.callId).toBe('incoming');
   });
 
   it('defers the App page while CallKit rings and opens it once after the system answers', async () => {

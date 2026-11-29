@@ -10,6 +10,7 @@ import { image } from '@kit.ImageKit'
 import { audio } from '@kit.AudioKit'
 import { webview } from '@kit.ArkWeb'
 import { BusinessError } from '@kit.BasicServicesKit'
+import { promptAction } from '@kit.ArkUI'
 
 export interface CallData {
   callId: string; convId: string; version: number; state: string; callerId: string; calleeId: string;
@@ -34,7 +35,7 @@ interface MeetingInvitation {
 }
 interface ResolvedIncoming { call?: CallData; meeting?: MeetingInvitation; callerAvatar?: string; callerName?: string }
 interface IncomingIdentity { callerName: string; picture: image.PixelMap | null; invalid: boolean }
-interface SignalBody { callId?: string; convId?: string; msgId?: string; userId?: string }
+interface SignalBody { callId?: string; convId?: string; msgId?: string; userId?: string; reason?: string }
 interface ImFrame { op: number; body: CallData }
 interface VideoAudioRouting {
   callId: string
@@ -52,7 +53,9 @@ export class VoipBusinessPolicy {
   static endAction(caller: boolean, state: string, reason: string): string {
     if (['remoteEnded', 'remoteCancelled', 'answeredElsewhere', 'sessionChanged'].includes(reason)) return ''
     if (caller && ['ringing', 'connecting'].includes(state)) return '/ended'
-    return !caller && state === 'ringing' && reason === 'rejected' ? '/declined' : ''
+    if (!caller && ((reason === 'rejected' && state === 'ringing') ||
+      (reason === 'busy' && ['ringing', 'connecting'].includes(state)))) return '/declined'
+    return ''
   }
 }
 interface Configuration {
@@ -62,7 +65,7 @@ interface Configuration {
 }
 interface Command {
   op: string; convId?: string; msgId?: string; route?: string; scope?: string; callId?: string; snapshot?: CallData; action?: string;
-  answerMediaType?: string; enabled?: boolean; hidden?: boolean; senderAvatar?: string; roomName?: string;
+  answerMediaType?: string; enabled?: boolean; hidden?: boolean; senderAvatar?: string; roomName?: string; title?: string; detail?: string;
 }
 interface Envelope { code: string; data: CallData }
 interface MediaEvent { type: string; callId?: string; code?: string; enabled?: boolean; fatal?: boolean; released?: boolean }
@@ -71,6 +74,7 @@ interface CallEvent extends MediaEvent {
   selected?: string;
   action?: string; inviteId?: string; convId?: string; msgId?: string; roomName?: string;
   title?: string; mediaType?: string; passcode?: string; handoffExpiresAt?: number;
+  callerName?: string; callerAvatar?: string;
 }
 interface PushInvitation {
   type?: string; scene?: string; callId: string; convId: string; msgId: string;
@@ -183,6 +187,15 @@ export class VoipBridge {
       }
       if (command.op === 'dismissMeetingInvite') {
         VoipBridge.dismissMeetingInvite(command.roomName ?? '')
+        return
+      }
+      if (command.op === 'mediaHint') {
+        if (!VoipBridge.current || !VoipBridge.mediaForeground ||
+          !['ringing', 'connecting', 'active'].includes(VoipBridge.current.state)) return
+        const title = (command.title ?? '').trim().slice(0, 60)
+        const detail = (command.detail ?? '').trim().slice(0, 120)
+        const message = [title, detail].filter((value: string): boolean => value.length > 0).join('：')
+        if (message.length > 0) promptAction.showToast({ message })
         return
       }
       if (['action', 'microphone', 'camera', 'speaker', 'audioRoute', 'switchCamera'].includes(command.op) && command.callId !== VoipBridge.current?.callId) return
@@ -488,6 +501,10 @@ export class VoipBridge {
     const next = await VoipBridge.verifiedInvitation(message, senderAvatar)
     if (!next || next.callId === VoipBridge.pendingIncoming?.invite.callId || VoipBridge.reconcileVerifiedAvatar(next)) return
     if (VoipBridge.current || VoipBridge.pendingIncoming) {
+      VoipBridge.queue.push({ type: 'busyIncoming', scope: config.scope, callId: next.callId,
+        callerName: next.callerDisplayName ?? '', callerAvatar: next.callerAvatar ?? '', mediaType: next.mediaType })
+      if (VoipBridge.queue.length > 256) VoipBridge.queue.shift()
+      VoipBridge.listeners.forEach(callback => callback())
       VoipBridge.notifyBusinessEnd(next, 'busy')
       VoipBridge.rememberCallId(VoipBridge.terminal, next.callId)
       return
@@ -520,7 +537,11 @@ export class VoipBridge {
           const next = VoipBridge.parse(JSON.stringify(call)); next.version++; next.state = 'connecting'; next.connectExpiresAt = Date.now() + 30000; VoipBridge.adopt(next)
         }
       } else if (type === 'voip:cancel') VoipBridge.finish(call.state === 'ringing' ? 'remoteCancelled' : 'remoteEnded', false)
-      else if (call.state === 'ringing' && (type === 'voip:decline' || type === 'voip:timeout')) VoipBridge.finish(type === 'voip:decline' ? 'rejected' : 'timeout', false)
+      else if ((call.state === 'ringing' || call.state === 'connecting') && type === 'voip:decline' && payload.reason === 'busy') {
+        VoipBridge.finish('busy', false)
+      } else if (call.state === 'ringing' && (type === 'voip:decline' || type === 'voip:timeout')) {
+        VoipBridge.finish(type === 'voip:decline' ? 'rejected' : 'timeout', false)
+      }
       return
     }
     if (!terminalSignal) return
@@ -539,7 +560,7 @@ export class VoipBridge {
       next.state = 'connecting'; next.acceptedDeviceId = VoipBridge.configuration?.deviceId ?? ''; next.connectExpiresAt = Date.now() + 30000
       next.mediaType = current.mediaType === 'video' ? media : 'audio'; VoipBridge.adopt(next)
     } else if (action === 'ready' && VoipBridge.connected && VoipBridge.peerReady) { next.state = 'active'; next.connectedAt = Date.now(); VoipBridge.adopt(next) }
-    else if (['end', 'cancel', 'reject'].includes(action)) VoipBridge.finish(current.state === 'ringing' ? (current.calleeId === VoipBridge.configuration?.userId ? 'rejected' : 'cancelled') : 'ended')
+    else if (['end', 'cancel', 'reject', 'busy'].includes(action)) VoipBridge.finish(action === 'busy' ? 'busy' : current.state === 'ringing' ? (current.calleeId === VoipBridge.configuration?.userId ? 'rejected' : 'cancelled') : 'ended')
   }
   static async mediaJoined(): Promise<void> {
     const call = VoipBridge.current, config = VoipBridge.configuration
@@ -564,7 +585,8 @@ export class VoipBridge {
     const caller = call.callerId === config?.userId
     const path = VoipBusinessPolicy.endAction(caller, call.state, reason)
     if (!path) return
-    VoipBridge.request(path, JSON.stringify({ convId: call.convId, msgId: call.msgId, callId: call.callId, roomName: call.roomName, reason: caller ? (reason === 'timeout' ? 'timeout' : 'cancel') : undefined }), false, config).catch(() => {})
+    VoipBridge.request(path, JSON.stringify({ convId: call.convId, msgId: call.msgId, callId: call.callId, roomName: call.roomName,
+      reason: caller ? (reason === 'timeout' ? 'timeout' : 'cancel') : reason === 'busy' ? 'busy' : undefined }), false, config).catch(() => {})
   }
   static adopt(value: CallData): void {
     const config = VoipBridge.configuration, previous = VoipBridge.current

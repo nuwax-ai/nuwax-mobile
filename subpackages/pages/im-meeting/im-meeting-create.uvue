@@ -180,11 +180,12 @@
   import { getApiBaseUrl } from "@/constants/config";
   import {
     apiImContacts,
+    apiImCreateP2pConversation,
     apiImSearchContacts,
     getImDeviceId,
     imDevicePlatform,
   } from "@/servers/im";
-  import { apiImSendMeetingInviteSignal } from "@/servers/imCall";
+  import { apiImSendMeetingInvite, apiImSendMeetingInviteSignal } from "@/servers/imCall";
   import { apiImMeetingCreateRoom, IM_MEETING_CHANGED_EVENT } from "@/servers/imMeeting";
   import { apiResCode, apiResData } from "@/utils/apiResponse";
   // 会议数据变更广播（走仓内 eventBus，见 servers/imMeeting.uts 常量声明处）
@@ -213,6 +214,8 @@
   class MeetingInvitee {
     userId: string = "";
     displayName: string = "";
+    /** subjectType=2：智能体邀请必须走落库消息，不能走 3007。 */
+    isAgent: boolean = false;
   }
 
   /** 底部安全区（三端统一读取）：footer 底距 = 8 + 它。
@@ -339,6 +342,7 @@
     }
     const nick = readString(item, "nickName");
     row.displayName = nick.length > 0 ? nick : readString(item, "userName");
+    row.isAgent = readNumber(item, "subjectType", 1) == 2;
     return row;
   }
 
@@ -368,16 +372,14 @@
           const items = itemsRaw as UTSJSONObject[];
           for (let i = 0; i < items.length; i++) {
             const item = items[i];
-            // status 2/3 是待确认态，拉进会议会被服务端拒（PC 同口径只取已互为联系人）
-            if (readNumber(item, "status", 1) != 1) {
-              continue;
-            }
-            // subjectType 1=人；智能体不能当参会人
-            if (readNumber(item, "subjectType", 1) != 1) {
+            const isAgent = readNumber(item, "subjectType", 1) == 2;
+            // 真人 status 2/3 是待确认态，会被服务端拒；智能体不走好友审批。
+            if (!isAgent && readNumber(item, "status", 1) != 1) {
               continue;
             }
             const row = readPoolRow(item, selfId);
             if (row != null) {
+              row.isAgent = isAgent;
               rows.push(row);
             }
           }
@@ -766,9 +768,8 @@
   /**
    * ★把邀请发给选中的参会人（对齐 PC 的 notifyMeetingInvitees）。
    *
-   * ★★2026-11-28 起不再「逐人建单聊 + 发 meeting_invite 消息」，改成一次
-   * `POST /calls/meeting-invite` ⇒ 服务端下发一帧 3007 `meeting:invite`：
-   * 不建会话、不落消息，被邀请人在线就直接弹邀请条（非好友 / 同群成员也能收到）。
+   * ★★按主体类型分流：真人走一次 3007 `meeting:invite`（在线端直接弹邀请条）；
+   * 智能体没有客户端长连接，改回逐人建/取单聊并发送 `meeting_invite` 落库消息。
    * 收侧见 utils/im/imCallSession.uts 的 meeting:invite 分支。
    *
    * ★必须等建房成功后再发：房间没建起来就发邀请，对方点进去只会看到「会议不存在」。
@@ -783,48 +784,84 @@
     const inviteTitle = titleText.value.trim();
     // ★会议一律语音开局（PC 同口径）：卡片 mediaType=audio，进会后可再开视频
     const mediaType = "audio";
-    const ids: string[] = [];
+    const humanIds: string[] = [];
+    const agents: MeetingInvitee[] = [];
     for (let i = 0; i < sel.length; i++) {
-      ids.push(sel[i].userId);
+      if (sel[i].isAgent) {
+        agents.push(sel[i]);
+      } else {
+        humanIds.push(sel[i].userId);
+      }
     }
     try {
-      // 整批共用一个 inviteId：它标识「这一次邀请动作」（同一动作重提会被网关去重）。
-      const res = await apiImSendMeetingInviteSignal(
-        ids,
-        room,
-        // 主题没填就用会议号兜底（PC 同口径，邀请不能是一张没标题的空卡）
-        inviteTitle.length > 0 ? inviteTitle : room,
-        mediaType,
-        false,
-        generateUUID(),
-      );
-      if (apiResCode(res) != SUCCESS_CODE) {
-        return t("Mobile.Meeting.inviteesFailed");
-      }
-      const raw = apiResData<any>(res);
-      const data = raw != null ? (raw as UTSJSONObject) : null;
-      let ok = 0;
+      const title = inviteTitle.length > 0 ? inviteTitle : room;
+      let humanOk = 0;
+      let agentOk = 0;
       let failed = 0;
       let targetDevices = 0;
-      if (data != null) {
-        // ★getArray 是 UTSJSONObject 的官方取值方式：JSON 数组在 Android 是 UTSJSONArray，
-        //   直接 as any[] 有 CCE 风险。
-        const invited = data.getArray("invitedUserIds");
-        if (invited != null) {
-          ok = invited.length;
+      if (humanIds.length > 0) {
+        try {
+          // 真人整批共用一个 inviteId：标识这一次 3007 邀请动作。
+          const res = await apiImSendMeetingInviteSignal(
+            humanIds,
+            room,
+            title,
+            mediaType,
+            false,
+            generateUUID(),
+          );
+          if (apiResCode(res) != SUCCESS_CODE) {
+            failed += humanIds.length;
+          } else {
+            const raw = apiResData<any>(res);
+            const data = raw != null ? (raw as UTSJSONObject) : null;
+            if (data != null) {
+              const invited = data.getArray("invitedUserIds");
+              if (invited != null) humanOk = invited.length;
+              const rejected = data.getArray("rejectedUserIds");
+              if (rejected != null) failed += rejected.length;
+              targetDevices = readNumber(data, "targetDevices", 0) + readNumber(data, "pushDevices", 0);
+            }
+          }
+        } catch (_error) {
+          failed += humanIds.length;
         }
-        const rejected = data.getArray("rejectedUserIds");
-        if (rejected != null) {
-          failed = rejected.length;
-        }
-        targetDevices = readNumber(data, "targetDevices", 0) + readNumber(data, "pushDevices", 0);
       }
+      // 智能体逐人串行：先幂等建/取单聊，再落一条 meeting_invite 消息。
+      for (let i = 0; i < agents.length; i++) {
+        try {
+          const convRes = await apiImCreateP2pConversation(agents[i].userId, "", true, true);
+          const convRaw = apiResData<any>(convRes);
+          const convObj = convRaw != null ? (convRaw as UTSJSONObject) : null;
+          const convId = convObj != null ? readString(convObj, "convId") : "";
+          if (apiResCode(convRes) != SUCCESS_CODE || convId.length == 0) {
+            failed += 1;
+            continue;
+          }
+          const msgRes = await apiImSendMeetingInvite(
+            convId,
+            generateUUID(),
+            room,
+            title,
+            mediaType,
+            false,
+            false,
+            generateUUID(),
+          );
+          if (apiResCode(msgRes) == SUCCESS_CODE) agentOk += 1;
+          else failed += 1;
+        } catch (_error) {
+          failed += 1;
+        }
+      }
+      const ok = humanOk + agentOk;
       if (failed == 0 && ok == 0) {
         return t("Mobile.Meeting.inviteesFailed");
       }
       if (failed == 0) {
-        // 在线端与 VoIP 接收端均为空时提示未能通知到人。
-        if (targetDevices == 0) {
+        // ★3007 不落库、无离线推送：targetDevices=0 说明这些人当前一个端都不在线，
+        //   不会响铃。智能体走落库消息，不受这个计数影响。
+        if (humanOk > 0 && agentOk == 0 && targetDevices == 0) {
           const po = new Map<string, string | number>();
           po.set("count", ok);
           return tOf("Mobile.Meeting.inviteesOffline", po);

@@ -10,6 +10,7 @@ const kits = vi.hoisted(() => ({
   activateAudioSession: vi.fn(), deactivateAudioSession: vi.fn(), setAudioSessionScene: vi.fn(),
   onOutputDeviceChange: vi.fn(), offOutputDeviceChange: vi.fn(),
   checkAccessToken: vi.fn(), requestPermissions: vi.fn(), showToast: vi.fn(),
+  createAVPlayer: vi.fn(), getRingerMode: vi.fn(),
 }));
 vi.mock('BuildProfile', () => ({ default: { DEBUG: true } }));
 vi.mock('@kit.AbilityKit', () => ({
@@ -46,14 +47,19 @@ vi.mock('@kit.CallServiceKit', () => ({ voipCall: {
     VOIP_CALL_STATE_ACTIVE: 'active', VOIP_CALL_STATE_DISCONNECTED: 'disconnected',
   },
   VoipCallUiEvent: { VOIP_CALL_EVENT_VOICE_ANSWER: 'answer-voice', VOIP_CALL_EVENT_VIDEO_ANSWER: 'answer-video',
-    VOIP_CALL_EVENT_REJECT: 'reject', VOIP_CALL_EVENT_HANGUP: 'hangup' },
+    VOIP_CALL_EVENT_REJECT: 'reject', VOIP_CALL_EVENT_HANGUP: 'hangup', VOIP_CALL_EVENT_MUTE_RINGTONE: 'mute-ringtone' },
 } }));
 vi.mock('@kit.BackgroundTasksKit', () => ({ backgroundTaskManager: {} }));
 vi.mock('@kit.ImageKit', () => ({ image: {
   createPixelMap: kits.createPicture, createImageSource: kits.createImageSource, PixelMapFormat: { RGBA_8888: 0 },
 } }));
 vi.mock('@kit.AudioKit', () => ({ audio: {
+  AudioRingMode: { RINGER_MODE_NORMAL: 'normal' },
+  DEFAULT_VOLUME_GROUP_ID: 0,
   getAudioManager: () => ({
+    getVolumeManager: () => ({
+      getVolumeGroupManager: async () => ({ getRingerModeSync: kits.getRingerMode }),
+    }),
     getRoutingManager: () => ({
       getPreferredOutputDeviceForRendererInfoSync: kits.getOutputDevices,
       setCommunicationDevice: kits.setCommunicationDevice,
@@ -71,13 +77,14 @@ vi.mock('@kit.AudioKit', () => ({ audio: {
   }),
   AudioSessionScene: { AUDIO_SESSION_SCENE_VOICE_COMMUNICATION: 'call' },
   AudioConcurrencyMode: { CONCURRENCY_MIX_WITH_OTHERS: 'mix' },
-  StreamUsage: { STREAM_USAGE_VIDEO_COMMUNICATION: 'video', STREAM_USAGE_VOICE_COMMUNICATION: 'voice' },
+  StreamUsage: { STREAM_USAGE_VIDEO_COMMUNICATION: 'video', STREAM_USAGE_VOICE_COMMUNICATION: 'voice', STREAM_USAGE_RINGTONE: 'ringtone' },
   CommunicationDeviceType: { SPEAKER: 'speaker' },
   DeviceType: {
     DEFAULT: 'default', SPEAKER: 'speaker', EARPIECE: 'earpiece', BLUETOOTH_SCO: 'sco', BLUETOOTH_A2DP: 'a2dp',
     WIRED_HEADSET: 'wired', WIRED_HEADPHONES: 'headphones', USB_HEADSET: 'usb',
   },
 } }));
+vi.mock('@kit.MediaKit', () => ({ media: { createAVPlayer: kits.createAVPlayer } }));
 vi.mock('@kit.ArkWeb', () => ({ webview: {} }));
 vi.mock('@kit.ArkUI', () => ({ promptAction: { showToast: kits.showToast } }));
 
@@ -127,6 +134,8 @@ beforeEach(() => {
   kits.checkAccessToken.mockReset().mockReturnValue(-1);
   kits.requestPermissions.mockReset().mockResolvedValue({ authResults: [] });
   kits.showToast.mockReset();
+  kits.createAVPlayer.mockReset();
+  kits.getRingerMode.mockReset().mockReturnValue('normal');
   kits.setCommunicationDevice.mockReset().mockImplementation(async (_device, enabled) => {
     kits.getOutputDevices.mockReturnValue([{ deviceType: enabled ? 'speaker' : 'earpiece' }]);
   });
@@ -211,6 +220,70 @@ describe('Harmony system call cold start', () => {
   const ringingCall = (mediaType: string) => ({
     callId, mediaType, state: 'ringing', callerId: 'bob', calleeId: 'alice', version: 1, expiresAt: Date.now() + 30_000,
   }) as Parameters<typeof VoipBridge.adopt>[0];
+
+  function ringtoneFixture() {
+    setup();
+    const descriptor = { fd: 3, offset: 8, length: 1024 };
+    const resourceManager = { getRawFdSync: vi.fn(() => descriptor), closeRawFdSync: vi.fn() };
+    VoipBridge.context = { resourceManager } as any;
+    const player = { on: vi.fn(), prepare: vi.fn().mockResolvedValue(undefined),
+      play: vi.fn().mockResolvedValue(undefined), release: vi.fn().mockResolvedValue(undefined) };
+    kits.createAVPlayer.mockResolvedValue(player);
+    vi.mocked(VoipBridge.request).mockResolvedValueOnce(message() as any).mockResolvedValueOnce(detail as any);
+    return { descriptor, resourceManager, player };
+  }
+
+  it.each(['answer-video', 'reject', 'mute-ringtone', 'remote-cancel', 'timeout'])(
+    'plays the native ringtone and releases it on %s',
+    async event => {
+      const { descriptor, resourceManager, player } = ringtoneFixture();
+      if (event === 'timeout') vi.useFakeTimers();
+      await VoipBridge.incoming(push());
+      await vi.waitFor(() => expect(resourceManager.getRawFdSync).toHaveBeenCalledExactlyOnceWith('voip/ringtone.m4a'));
+      expect(kits.report).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ isUserMuteRingToneAllowed: true }));
+      expect(player).toHaveProperty('fdSrc', descriptor);
+      const changeState = player.on.mock.calls.find(([type]) => type === 'stateChange')![1];
+      changeState('initialized');
+      expect(player).toHaveProperty('audioRendererInfo', { usage: 'ringtone', rendererFlags: 0 });
+      expect(player.prepare).toHaveBeenCalledOnce();
+      changeState('prepared');
+      expect(player).toHaveProperty('loop', true);
+      expect(player.play).toHaveBeenCalledOnce();
+      if (event === 'remote-cancel') {
+        VoipBridge.receiveSignal({ eventType: 'voip:cancel', payload: { convId, callId } } as any);
+      } else if (event === 'timeout') {
+        await vi.advanceTimersByTimeAsync(60_000);
+      } else {
+        VoipBridge.systemEvent({ callId: systemId, voipCallUiEvent: event } as any);
+      }
+      changeState('prepared');
+      expect(player.play).toHaveBeenCalledOnce();
+      await vi.waitFor(() => expect(resourceManager.closeRawFdSync).toHaveBeenCalledExactlyOnceWith('voip/ringtone.m4a'));
+      expect(player.release).toHaveBeenCalledOnce();
+    },
+  );
+
+  it('suppresses the ringtone in vibrate mode while still reporting the system call', async () => {
+    ringtoneFixture();
+    kits.getRingerMode.mockReturnValue('vibrate');
+    await VoipBridge.incoming(push());
+    await vi.waitFor(() => expect(kits.getRingerMode).toHaveBeenCalledOnce());
+    expect(kits.createAVPlayer).not.toHaveBeenCalled();
+    expect(kits.report).toHaveBeenCalledOnce();
+  });
+
+  it('releases a player created after the call ended without opening the ringtone file', async () => {
+    const { resourceManager, player } = ringtoneFixture();
+    let completeCreate!: (instance: typeof player) => void;
+    kits.createAVPlayer.mockReturnValueOnce(new Promise(resolve => { completeCreate = resolve; }));
+    await VoipBridge.incoming(push());
+    await vi.waitFor(() => expect(kits.createAVPlayer).toHaveBeenCalledOnce());
+    VoipBridge.receiveSignal({ eventType: 'voip:cancel', payload: { convId, callId } } as any);
+    completeCreate(player);
+    await vi.waitFor(() => expect(player.release).toHaveBeenCalledOnce());
+    expect(resourceManager.getRawFdSync).not.toHaveBeenCalled();
+    expect(player.play).not.toHaveBeenCalled();
+  });
 
   it.each([['audio', 'voice', 'earpiece'], ['video', 'video', 'speaker']])(
     'applies the %s default using the OS route and retains later manual changes',

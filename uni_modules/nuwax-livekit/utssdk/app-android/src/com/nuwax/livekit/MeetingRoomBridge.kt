@@ -393,7 +393,7 @@ class MeetingRoomBridge(context: Context) {
     return refreshScreenShareState(r)
   }
 
-  fun diag(): String = "probe=android-meeting-20261129-p13 share[${screenShareDiag}] remotePub[${remoteVideoPublicationDiag()}] views[${rendererViewDiag()}] probe[${lumaProbeDiag()}] ${floatingWindow.diag()}"
+  fun diag(): String = "probe=android-meeting-20261130-p14 share[${screenShareDiag}] remotePub[${remoteVideoPublicationDiag()}] views[${rendererViewDiag()}] probe[${lumaProbeDiag()}] ${floatingWindow.diag()}"
 
   fun configureBackgroundSession(endpoint: String, token: String) { shareLease.configure(endpoint, token) }
 
@@ -725,9 +725,10 @@ class MeetingRoomBridge(context: Context) {
   /**
    * 为某个远端成员创建/复用渲染视图并挂上其视频轨道。
    * ★页面每格一个 `<native-view>`，init 时用 identity 来取；
-   *   同一个 identity 复用同一个 TextureViewRenderer（重复初始化会黑屏）。
+   *   同一个 identity 复用同一个 TextureViewRenderer（重复初始化会黑屏），
+   *   页面绑定它的黑底外框，由外框负责 fit 时的等比居中布局。
    */
-  fun createRemoteRenderer(context: Context, identity: String): TextureViewRenderer? {
+  fun createRemoteRenderer(context: Context, identity: String): android.view.View? {
     val r = room ?: return null
     try {
       var target: io.livekit.android.room.participant.RemoteParticipant? = null
@@ -743,19 +744,15 @@ class MeetingRoomBridge(context: Context) {
       val existing = remoteRenderers[identity]
       if (existing != null) {
         attachRemoteTrack(identity, existing, video, participant)
-        return existing
+        return existing.parent as? MeetingVideoView
       }
-      val view = TextureViewRenderer(context)
+      val container = MeetingVideoView(context)
+      val view = container.renderer
       r.initVideoRenderer(view)
       applyRemoteScaling(view, identity, hasActiveScreenShare(participant))
-      // 手机竖屏画面走 fill 时黑底会被完全盖住；桌面横屏走 fit 时上下露出黑边。
-      try {
-        view.setBackgroundColor(Color.BLACK)
-      } catch (e: Throwable) {
-      }
       remoteRenderers[identity] = view
       attachRemoteTrack(identity, view, video, participant)
-      return view
+      return container
     } catch (e: Throwable) {
       return null
     }
@@ -810,7 +807,12 @@ class MeetingRoomBridge(context: Context) {
 
   private fun applyRemoteScaling(view: TextureViewRenderer, identity: String, screenShare: Boolean) {
     try {
-      view.setScalingType(remoteScalingMode(identity, screenShare))
+      val mode = remoteScalingMode(identity, screenShare)
+      (view.parent as? MeetingVideoView)?.setFit(
+        mode == livekit.org.webrtc.RendererCommon.ScalingType.SCALE_ASPECT_FIT,
+      )
+      // fit 的实际尺寸由黑底容器按帧比例计算；渲染器填满内层即可，不能只靠它的 FIT 测量。
+      view.setScalingType(livekit.org.webrtc.RendererCommon.ScalingType.SCALE_ASPECT_FILL)
     } catch (e: Throwable) {
     }
   }
@@ -955,7 +957,8 @@ class MeetingRoomBridge(context: Context) {
         val attached = if (view.isAttachedToWindow) 1 else 0
         val visible = if (view.visibility == android.view.View.VISIBLE) 1 else 0
         val shown = if (view.isShown) 1 else 0
-        parts.add("$identity/a$attached,${view.width}x${view.height},v$visible,s$shown")
+        val container = view.parent as? MeetingVideoView
+        parts.add("$identity/a$attached,${view.width}x${view.height},host=${container?.width ?: 0}x${container?.height ?: 0},v$visible,s$shown")
       }
     } catch (_: Throwable) {
     }

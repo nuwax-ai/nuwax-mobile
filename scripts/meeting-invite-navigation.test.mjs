@@ -6,6 +6,7 @@ import vm from 'node:vm';
 
 function harness(platform = 'APP-IOS', origin = 'https://testagent.xspaceagi.com') {
   let background = false, ready = true, activeRoom = '', resumeCount = 0, voipBusy = false;
+  const appEntryStage = { value: 'main' };
   let now = 1_000_000;
   const navigations = [], timers = new Map(), listeners = new Map();
   let timerID = 0;
@@ -14,6 +15,7 @@ function harness(platform = 'APP-IOS', origin = 'https://testagent.xspaceagi.com
     getApiBaseUrl: () => origin,
     TEST_PUSH_API_ORIGIN: 'https://testagent.xspaceagi.com',
     hasNativeVoipCall: () => voipBusy,
+    appEntryStage,
     Date: { now: () => now },
     IM_SESSION_CLEARED: 'cleared', eventBus: { on: (name, fn) => listeners.set(name, fn) },
     meetingMediaActiveRoom: () => activeRoom, meetingMediaResume: () => resumeCount++,
@@ -25,6 +27,7 @@ function harness(platform = 'APP-IOS', origin = 'https://testagent.xspaceagi.com
   const raw = readFileSync(new URL('../utils/meeting/meetingInviteNavigation.uts', import.meta.url), 'utf8');
   vm.runInContext(stripTypeScriptTypes(preprocessPlatform(raw, platform).replace(/^import[^;]+;/gm, '')).replace(/^export /gm, ''), context);
   return { api: context, navigations, timers,
+    appEntryStage,
     background: value => { background = value; }, ready: value => { ready = value; },
     voipBusy: value => { voipBusy = value; }, advance: ms => { now += ms; }, now: () => now,
     activeRoom: value => { activeRoom = value; }, resumes: () => resumeCount,
@@ -56,6 +59,22 @@ test('重复事件与导航重试不能打开多个会议页面', () => {
   const h = harness(); h.open(); h.open(); h.tick(); assert.equal(h.navigations.length, 1);
   h.finish(false); h.tick(); assert.equal(h.navigations.length, 2);
   h.finish(); h.open(); h.tick(); assert.equal(h.navigations.length, 2);
+});
+
+test('iOS 冷启动接听等已登录的主界面就绪再入会', () => {
+  const h = harness();
+  h.appEntryStage.value = 'privacy';
+  h.open();
+  h.tick();
+  assert.equal(h.navigations.length, 0);
+  h.appEntryStage.value = 'login';
+  h.tick();
+  assert.equal(h.navigations.length, 0);
+  h.appEntryStage.value = 'main';
+  h.tick();
+  assert.equal(h.navigations.length, 1);
+  h.finish();
+  assert.equal(h.timers.size, 0);
 });
 
 test('退出/切换账号清除未完成入会，迟到回调不能消费新账号请求', () => {

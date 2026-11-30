@@ -27,6 +27,8 @@ final class VoipPushTests: XCTestCase {
         XCTAssertEqual(invitation.systemKey, "meeting:invite.123")
         XCTAssertEqual(invitation.title, "room-123")
         XCTAssertEqual(invitation.expiresAt, now + 59_000)
+        XCTAssertEqual(invitation.mediaType, "audio")
+        XCTAssertEqual(invitation.report(labels: [:])["mediaType"] as? String, "video")
         XCTAssertNil(invitation.convId)
         XCTAssertNil(invitation.msgId)
         XCTAssertNil(NuwaxVoipPushInvitation(meetingSignal: signal, userId: String(Int64.max), now: now))
@@ -51,6 +53,8 @@ final class VoipPushTests: XCTestCase {
         }
         let push = try XCTUnwrap(invitation())
         XCTAssertTrue(push.isSignalPush)
+        XCTAssertEqual(push.mediaType, "audio")
+        XCTAssertEqual(push.report(labels: [:])["mediaType"] as? String, "video")
         XCTAssertNil(push.roomName)
         XCTAssertNil(push.title)
         XCTAssertNil(push.convId)
@@ -59,6 +63,7 @@ final class VoipPushTests: XCTestCase {
         XCTAssertNil(invitation(routeId: "retired"))
         XCTAssertNil(invitation(environment: "production"))
         XCTAssertEqual(push.verifiedMeetingSignal(signal, now: now)?.roomName, "actual-room")
+        XCTAssertNil(push.verifiedMeetingSignal(signal.merging(["mediaType": "video"]) { _, new in new }, now: now))
         XCTAssertNil(push.verifiedMeetingSignal(signal, now: now + 59_000))
         XCTAssertNil(push.verifiedMeetingSignal(signal.merging(["inviteId": "other"]) { _, new in new }, now: now))
         XCTAssertNil(push.verifiedMeetingSignal(signal.merging(["sentAt": now]) { _, new in new }, now: now))
@@ -115,6 +120,7 @@ final class VoipPushTests: XCTestCase {
         XCTAssertEqual(named["displayName"] as? String, "Alice")
         XCTAssertEqual(named["handle"] as? String, "Alice")
         XCTAssertEqual(named["callId"] as? String, "call-123")
+        XCTAssertEqual(named["mediaType"] as? String, "audio")
 
         fields["senderName"] = " "
         let unnamed = try XCTUnwrap(parse(fields)).report(labels: [:])

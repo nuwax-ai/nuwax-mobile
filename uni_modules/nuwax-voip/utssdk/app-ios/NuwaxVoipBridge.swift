@@ -54,7 +54,8 @@ import LiveKitClient
     private var meetingValidatedUUIDs = Set<UUID>()
     private var meetingInvites: [UUID: NuwaxVoipPushInvitation] = [:]
     private var meetingPasscodes: [UUID: String] = [:]
-    private var pendingMeetingAccept: [String: Any]?
+    private var pendingMeetingAccept: (uuid: UUID, invitation: NuwaxVoipPushInvitation, passcode: String)?
+    private var meetingAcceptExpiry: Task<Void, Never>?
     private var pendingPushExpiry: [UUID: Task<Void, Never>] = [:]
     private var pushWork: [UUID: NuwaxVoipPushWork] = [:]
     private var pushRegistration: NuwaxVoipApnsRegistration?
@@ -105,15 +106,10 @@ import LiveKitClient
             shared.executeOnMain(command)
         }
     }
-    @objc public nonisolated static func drainEvents() -> String {
+    @objc public nonisolated static func drainEvents(_ scope: String) -> String {
         let read = { @MainActor () -> String in
-            shared.deliverPendingMeetingAccept()
-            let result = shared.events; shared.events = []
-            if let pending = shared.pendingMeetingAccept, result.contains(where: {
-                $0["type"] as? String == "meetingInvite" && $0["action"] as? String == "accept" &&
-                $0["inviteId"] as? String == pending["inviteId"] as? String &&
-                $0["scope"] as? String == shared.configuration["scope"] as? String
-            }) { shared.pendingMeetingAccept = nil }
+            var result = shared.events; shared.events = []
+            if let accept = shared.takePendingMeetingAccept(scope: scope) { result.append(accept) }
             return String(data: (try? JSONSerialization.data(withJSONObject: result)) ?? Data("[]".utf8), encoding: .utf8) ?? "[]"
         }
         return Thread.isMainThread ? MainActor.assumeIsolated(read) : DispatchQueue.main.sync(execute: read)
@@ -1065,7 +1061,7 @@ import LiveKitClient
         }
     }
     @discardableResult private func reset() -> Task<Bool, Never>? {
-        pendingMeetingAccept = nil
+        clearPendingMeetingAccept(endCall: false)
         meetingPasscodes.removeAll()
         closeServerCall()
         let meetingRevocation = storedPushDevice.flatMap { updateMeetingPushRoute($0, action: "unbind") }
@@ -1123,6 +1119,7 @@ import LiveKitClient
         meetingPushUUIDs.contains(uuid) || validatedSystemUUID(uuid) || (pendingPushes[uuid] != nil && pendingPushes[uuid]?.declined == false)
     }
     fileprivate func validatedSystemUUID(_ uuid: UUID) -> Bool {
+        if pendingMeetingAccept?.uuid == uuid { return true }
         // A verified IM message or a server event on the authenticated socket can authorize the handoff.
         if meetingPushUUIDs.contains(uuid) { return meetingValidatedUUIDs.contains(uuid) }
         guard let id = snapshot?["callId"] as? String else { return false }; return callUUIDs[id] == uuid
@@ -1148,7 +1145,7 @@ import LiveKitClient
             clearMeeting(uuid)
             systemBridge?.end(uuid: uuid)
         }
-        if pendingMeetingAccept?["roomName"] as? String == roomName { pendingMeetingAccept = nil }
+        if pendingMeetingAccept?.invitation.roomName == roomName { clearPendingMeetingAccept(endCall: true) }
         events.removeAll { event in
             event["type"] as? String == "meetingInvite" && event["roomName"] as? String == roomName
         }
@@ -1161,26 +1158,43 @@ import LiveKitClient
         let passcode = meetingPasscodes[uuid] ?? ""
         rememberTerminal(invitation.systemKey)
         clearMeeting(uuid)
-        pendingMeetingAccept = ["action": "accept", "callId": invitation.callId,
-            "inviteId": invitation.inviteId ?? "", "roomName": invitation.roomName ?? "",
-            "title": invitation.title ?? "", "mediaType": invitation.mediaType,
-            "passcode": passcode, "convId": invitation.convId ?? "", "msgId": invitation.msgId ?? ""]
+        clearPendingMeetingAccept(endCall: true)
+        pendingMeetingAccept = (uuid, invitation, passcode)
         postSignalMeetingHandled(invitation)
-        deliverPendingMeetingAccept()
-        systemBridge?.end(uuid: uuid)
+        trace("meeting answer waiting for app")
+        meetingAcceptExpiry = Task { @MainActor [weak self] in
+            do { try await Task.sleep(nanoseconds: 60_000_000_000) } catch { return }
+            self?.clearPendingMeetingAccept(endCall: true)
+        }
     }
 
-    /// 锁屏时不消费业务导航；解锁回前台后按最新 UTS scope 重放，直到业务层读取。
-    private func deliverPendingMeetingAccept() {
+    private func clearPendingMeetingAccept(endCall: Bool) {
+        let uuid = pendingMeetingAccept?.uuid
+        pendingMeetingAccept = nil
+        meetingAcceptExpiry?.cancel()
+        meetingAcceptExpiry = nil
+        if endCall, let uuid { systemBridge?.end(uuid: uuid) }
+    }
+
+    /// Let the system finish unlocking into the App before removing its call UI.
+    private func takePendingMeetingAccept(scope: String) -> [String: Any]? {
         guard UIApplication.shared.applicationState == .active, UIApplication.shared.isProtectedDataAvailable,
-              let pending = pendingMeetingAccept, let scope = configuration["scope"] as? String, !scope.isEmpty else { return }
-        if events.contains(where: { $0["type"] as? String == "meetingInvite" &&
-            $0["action"] as? String == "accept" && $0["scope"] as? String == scope &&
-            $0["inviteId"] as? String == pending["inviteId"] as? String }) { return }
-        emit("meetingInvite", pending)
+              !scope.isEmpty, scope == configuration["scope"] as? String,
+              let pending = pendingMeetingAccept else { return nil }
+        let invitation = pending.invitation
+        clearPendingMeetingAccept(endCall: true)
+        trace("meeting answer delivered to app")
+        return ["type": "meetingInvite", "scope": scope, "action": "accept", "callId": invitation.callId,
+                "inviteId": invitation.inviteId ?? "", "roomName": invitation.roomName ?? "",
+                "title": invitation.title ?? "", "mediaType": invitation.mediaType, "passcode": pending.passcode,
+                "convId": invitation.convId ?? "", "msgId": invitation.msgId ?? ""]
     }
 
     fileprivate func endSystemCall(_ uuid: UUID) {
+        if pendingMeetingAccept?.uuid == uuid {
+            clearPendingMeetingAccept(endCall: false)
+            return
+        }
         if let invitation = meetingInvites[uuid] {
             if !meetingValidatedUUIDs.contains(uuid), var pending = pendingPushes[uuid] {
                 // The system can dismiss the UI before the authenticated lookup finishes.
@@ -1231,7 +1245,7 @@ import LiveKitClient
         }
     }
     fileprivate func systemReset() {
-        pendingMeetingAccept = nil
+        clearPendingMeetingAccept(endCall: false)
         meetingPasscodes.removeAll()
         for pending in pendingPushes.values { rememberTerminal(pending.invitation.systemKey) }
         for task in pendingPushExpiry.values { task.cancel() }; pendingPushExpiry = [:]; pendingPushes = [:]
@@ -1316,7 +1330,6 @@ import LiveKitClient
         emit("error", ["code": "CALL_PERMISSION_REQUIRED"]); emit("openPage"); finish("permissionDenied")
     }
     private func becameActive() {
-        deliverPendingMeetingAccept()
         refreshGetuiPushRoute()
         if let device = storedPushDevice, requiredPushRegistration == device.registrationId {
             updateMeetingPushRoute(device, action: "bind")
@@ -1987,6 +2000,7 @@ private enum VoipError: Error { case invalid }
         let update = CXCallUpdate()
         update.remoteHandle = CXHandle(type: .generic, value: name)
         update.localizedCallerName = name
+        if owner?.isMeetingSystemCall(uuid) == true { update.hasVideo = true }
         provider.reportCall(with: uuid, updated: update)
     }
 
@@ -2209,7 +2223,8 @@ private enum VoipError: Error { case invalid }
               let conversation = manager.conversations.first(where: { $0.uuid == uuid }),
               conversation.state != .left else { return }
         let handle = Handle(type: .generic, value: name, displayName: name)
-        manager.reportConversationEvent(.conversationUpdated(.init(members: [handle])), for: conversation)
+        let capabilities: Conversation.Capabilities? = owner?.isMeetingSystemCall(uuid) == true ? [.video, .pausing] : nil
+        manager.reportConversationEvent(.conversationUpdated(.init(members: [handle], capabilities: capabilities)), for: conversation)
     }
     func requestAnswer(uuid: UUID, mediaType: String) {
         guard owner?.validatedSystemUUID(uuid) == true, !registry.hasEnded(uuid), joining[uuid] == nil, !answering.contains(uuid), answerRequested.insert(uuid).inserted else { return }

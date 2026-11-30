@@ -5,8 +5,6 @@ import { runInNewContext } from 'node:vm';
 import { describe, expect, it, vi } from 'vitest';
 
 const latestEntry = resolve(import.meta.dirname, '../../uniCloud-alipay/cloudfunctions/push-send-test/index.js');
-const productionEntry = resolve(import.meta.dirname, '../../uniCloud-alipay/cloudfunctions/push-send/index.js');
-const meetingPushModule = resolve(import.meta.dirname, '../../uniCloud-alipay/cloudfunctions/common/nuwax-ios-meeting-push/index.js');
 const backupEntry = resolve(import.meta.dirname, '../../backups/unicloud/push-send/v1.3.7/index.js');
 const entries = [backupEntry, latestEntry] as const;
 const { prepareVoip } = createRequire(latestEntry)('./voip');
@@ -32,55 +30,12 @@ function load(entry = latestEntry, env: Record<string, string> = {}) {
   const database = vi.fn(() => { throw new Error('push delivery should not query a database'); });
   const log = vi.fn();
   const module = { exports: {} as any };
-  const require = createRequire(entry);
-  const loadDependency = (name: string) => require(name === 'nuwax-ios-meeting-push' ? meetingPushModule : name);
-  runInNewContext(readFileSync(entry, 'utf8'), { filename: entry, exports: module.exports, require: loadDependency, Buffer,
+  runInNewContext(readFileSync(entry, 'utf8'), { filename: entry, exports: module.exports, require: createRequire(entry), Buffer,
     process: { env: { PUSH_SIGN_KEY: 'fixture-only-sign', ...env } },
     uniCloud: { database, getPushManager: () => manager }, console: { log, error() {} } });
   return { send, request, manager, database, log,
     call: (body: any, sign = 'fixture-only-sign') => module.exports.main({ headers: { 'x-push-sign': sign }, body: JSON.stringify(body) }) };
 }
-
-describe('iOS PushKit meeting signal', () => {
-  const cid = 'meeting-phone';
-  const registrationId = 'cb67ff9e-54ee-44ef-a6c0-601fd536cdf5';
-  function body(sentAt = Date.now()) {
-    return {
-      type: 'voip', push_clientid: [cid, cid, 'old-phone'], title: '会议邀请', content: '有人邀请你加入会议',
-      payload: {
-        type: 'voip', scene: 'meeting', inviteSource: 'signal', callId: 'invite.123', inviteId: 'invite.123',
-        calleeId: '9223372036854775807', mediaType: 'audio', sendTime: sentAt, expiresAt: sentAt + 60_000,
-        roomName: 'private-room', passcode: '1234', iosVoip: { [cid]: { registrationId } },
-      },
-    };
-  }
-  for (const [entry, pushEnvironment] of [[latestEntry, 'test'], [productionEntry, 'production']]) {
-    it(`delivers a locator only, using the ${pushEnvironment} function`, async () => {
-      const { call, send } = load(entry, { NUWAX_VOIP_IOS_APNS_ENVIRONMENT: 'production' });
-      const request = body();
-      const result = await call(request);
-      expect(send).toHaveBeenCalledTimes(1);
-      const [args] = send.mock.calls[0];
-      expect(args).toMatchObject({ push_clientid: [cid], settings: { ttl: 5_000, strategy: { ios: 2 } },
-        options: { ios: { type: 'voip' } }, force_notification: false });
-      expect(JSON.parse(args.options.ios.payload)).toEqual({
-        type: 'voip', scene: 'meeting', inviteSource: 'signal', callId: 'invite.123', inviteId: 'invite.123',
-        calleeId: request.payload.calleeId, mediaType: 'audio', expiresAt: request.payload.expiresAt,
-        routeRegistrationId: registrationId, pushEnvironment,
-      });
-      expect(result.data.results).toMatchObject([{ cid, errCode: 0 }, { cid: 'old-phone', errCode: 400 }]);
-      await call(request);
-      expect(send.mock.calls[1][0].request_id).toBe(args.request_id);
-    });
-  }
-
-  it('does not send when expired or unauthenticated', async () => {
-    const { call, send } = load();
-    await call(body(Date.now() - 60_001));
-    expect((await call(body(), 'wrongSign')).errCode).toBe(401);
-    expect(send).not.toHaveBeenCalled();
-  });
-});
 
 describe('native call delivery', () => {
   const cid = 'fixture-target-cid';

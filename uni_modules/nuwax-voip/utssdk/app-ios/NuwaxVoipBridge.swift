@@ -188,6 +188,24 @@ import LiveKitClient
         let operation = command["op"] as? String ?? ""
         if operation == "initialize" { initialize(command); return }
         if operation == "reset" { reset(); return }
+        if operation == "meetingPushProof" {
+            guard let route = storedPushDevice, route.cid == command["cid"] as? String,
+                  route.registrationId == command["registrationId"] as? String,
+                  let nonce = command["nonce"] as? String else { return }
+            updateMeetingPushRoute(route, action: "confirm", nonce: nonce)
+            return
+        }
+        if operation == "meetingPushPreference" {
+            guard command["userId"] as? String == configuration["userId"] as? String,
+                  command["apiBaseUrl"] as? String == configuration["apiBaseUrl"] as? String,
+                  let enabled = command["enabled"] as? Bool else { return }
+            configuration["meetingInvitePushEnabled"] = enabled
+            persist()
+            if let device = storedPushDevice {
+                updateMeetingPushRoute(device, action: enabled ? "bind" : "unbind")
+            }
+            return
+        }
         guard command["scope"] as? String == configuration["scope"] as? String else { return }
         let commandId = command["callId"] as? String ?? ""
         if ["action", "microphone", "camera", "speaker", "audioRoute", "switchCamera"].contains(operation), commandId != snapshot?["callId"] as? String { return }
@@ -358,7 +376,56 @@ import LiveKitClient
             guard let self, run == self.generation else { return }
             self.trace("PushKit registration state=\(state) senderReady=\(ready)")
             self.emit("pushRegistration", ["provider": provider, "state": state, "nativePush": ready])
+            if ready, UIApplication.shared.applicationState == .active, let device = self.storedPushDevice {
+                self.updateMeetingPushRoute(device, action: "bind")
+            }
         })
+    }
+
+    private func meetingCloudRequest(_ body: [String: Any], config: [String: Any]) async throws -> [String: Any] {
+        guard config["pushBusinessEnvironment"] as? String == "test",
+              let address = config["meetingInviteCloudUrl"] as? String, let url = URL(string: address),
+              url.scheme == "https", url.host == "env-00jy72x2l4nj.dev-hz.cloudbasefunction.cn",
+              url.path == "/push-send-test", url.user == nil, url.password == nil, url.port == nil,
+              let token = config["accessToken"] as? String, !token.isEmpty else { throw VoipError.invalid }
+        var request = URLRequest(url: url, timeoutInterval: 5)
+        request.httpMethod = "POST"
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard (response as? HTTPURLResponse)?.statusCode == 200, response.url == url,
+              let envelope = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              envelope["code"] as? String == "0000", let fields = envelope["data"] as? [String: Any] else { throw VoipError.invalid }
+        return fields
+    }
+
+    @discardableResult private func updateMeetingPushRoute(_ device: NuwaxVoipApnsDevice, action: String, nonce: String = "") -> Task<Bool, Never>? {
+        guard let cid = device.cid, let endpoint = configuration["meetingInviteCloudUrl"] as? String,
+              !endpoint.isEmpty, action == "unbind" || configuration["meetingInvitePushEnabled"] as? Bool == true else { return nil }
+        let settings = configuration
+        let run = generation
+        let body = ["meetingAction": action, "cid": cid, "registrationId": device.registrationId,
+                    "environment": device.environment, "nonce": nonce]
+        return Task { @MainActor in
+            if action != "unbind", (generation != run || storedPushDevice != device) { return false }
+            do {
+                let result = try await meetingCloudRequest(body, config: settings)
+                let registered = result["registered"] as? Bool == true
+                trace("meeting push route action=\(action) registered=\(registered)")
+                if action != "unbind", registered,
+                   generation != run || configuration["meetingInvitePushEnabled"] as? Bool != true {
+                    var revoke = body
+                    revoke["meetingAction"] = "unbind"
+                    _ = try? await meetingCloudRequest(revoke, config: settings)
+                    return false
+                }
+                return action == "unbind" ? !registered : registered
+            } catch {
+                trace("meeting push route action=\(action) unavailable")
+                return false
+            }
+        }
     }
     private func request(_ path: String, body: [String: Any]? = nil, absolute: Bool = false, captured: [String: Any]? = nil) async throws -> [String: Any] {
         let run = generation; let config = captured ?? configuration
@@ -1001,6 +1068,7 @@ import LiveKitClient
         pendingMeetingAccept = nil
         meetingPasscodes.removeAll()
         closeServerCall()
+        let meetingRevocation = storedPushDevice.flatMap { updateMeetingPushRoute($0, action: "unbind") }
         generation += 1; imSocket?.cancel(with: .goingAway, reason: nil); imSocket = nil; stream?.cancel(); stream = nil; finish("sessionChanged")
         let revocation = pushRegistration?.stop(revoke: true); pushRegistration = nil
         getuiBindingTask?.cancel(); getuiBindingTask = nil; getuiBinding = nil
@@ -1013,7 +1081,12 @@ import LiveKitClient
         audioLifecycle?.stop(); audioLifecycle = nil; history = NuwaxVoipCallHistory(); historyStorage = nil
         UserDefaults.standard.removeObject(forKey: "nuwax-voip-install-session")
         SecItemDelete([kSecClass: kSecClassGenericPassword, kSecAttrService: service] as CFDictionary)
-        return revocation
+        guard let meetingRevocation else { return revocation }
+        return Task {
+            let imReleased = await revocation?.value ?? true
+            let meetingReleased = await meetingRevocation.value
+            return imReleased && meetingReleased
+        }
     }
     private func removePendingPush(_ uuid: UUID) {
         pendingPushes.removeValue(forKey: uuid)
@@ -1146,6 +1219,13 @@ import LiveKitClient
         Task { @MainActor [weak self] in
             defer { if background != .invalid { UIApplication.shared.endBackgroundTask(background) } }
             guard let self, run == self.generation else { return }
+            if inviteId.hasPrefix("mc-") {
+                for delay in [0, 300, 700] {
+                    if delay > 0 { try? await Task.sleep(nanoseconds: UInt64(delay) * 1_000_000) }
+                    guard run == self.generation else { return }
+                    if (try? await self.meetingCloudRequest(["meetingAction": "handled", "inviteId": inviteId], config: self.configuration)) != nil { return }
+                }
+            }
             _ = try? await self.request("/api/instant-message/calls/meeting-invite-handled",
                                         body: ["inviteId": inviteId, "roomName": room], absolute: true)
         }
@@ -1238,6 +1318,9 @@ import LiveKitClient
     private func becameActive() {
         deliverPendingMeetingAccept()
         refreshGetuiPushRoute()
+        if let device = storedPushDevice, requiredPushRegistration == device.registrationId {
+            updateMeetingPushRoute(device, action: "bind")
+        }
         systemBridge?.resumePendingAnswer()
         guard snapshot != nil else { return }
         emitAudioRoutes()
@@ -1476,6 +1559,7 @@ extension NuwaxVoipBridge: @preconcurrency PKPushRegistryDelegate {
         guard registry === pushRegistry, !configuration.isEmpty else { return }
         getuiBindingTask?.cancel(); getuiBindingTask = nil
         if data.isEmpty {
+            if let device = storedPushDevice { updateMeetingPushRoute(device, action: "unbind") }
             getuiBinding = nil
             pushRegistration?.stop(revoke: true)
             configuration.removeValue(forKey: "apnsRegistration")
@@ -1528,6 +1612,7 @@ extension NuwaxVoipBridge: @preconcurrency PKPushRegistryDelegate {
 
     private func pausePushRoute() {
         guard configuration["pushRoutePaused"] as? Bool != true else { return }
+        if let device = storedPushDevice { updateMeetingPushRoute(device, action: "unbind") }
         pushRegistration?.stop(revoke: false)
         configuration["pushRoutePaused"] = true
         persist()
@@ -1682,7 +1767,7 @@ extension NuwaxVoipBridge: @preconcurrency PKPushRegistryDelegate {
 
     private func lookupSignalMeeting(_ invitation: NuwaxVoipPushInvitation) async throws -> (NuwaxVoipPushInvitation, [String: Any]) {
         guard let id = invitation.inviteId else { throw VoipError.invalid }
-        let signal = try await request("/api/instant-message/calls/meeting-invite?inviteId=\(id)", absolute: true)
+        let signal = try await meetingCloudRequest(["meetingAction": "lookup", "inviteId": id], config: configuration)
         guard let verified = invitation.verifiedMeetingSignal(signal, now: Date().timeIntervalSince1970 * 1000) else {
             throw VoipError.invalid
         }

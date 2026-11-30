@@ -157,6 +157,27 @@ function prepareMeetingRingInvitation(body, now = Date.now()) {
 
 exports.prepareMeetingRingInvitation = prepareMeetingRingInvitation
 
+// Event invites use the same VoIP route with an invitation locator in place of message coordinates.
+function prepareMeetingSignal(body, now) {
+  const source = body.payload
+  if (source.type !== 'voip' || source.scene !== 'meeting' ||
+      !matches(source.inviteId, /^[A-Za-z0-9._-]{1,64}$/) || source.callId !== source.inviteId ||
+      !locator(source.calleeId) || !['audio', 'video'].includes(source.mediaType) || source.silent === true ||
+      !Number.isSafeInteger(source.sendTime) || !Number.isSafeInteger(source.expiresAt) ||
+      source.sendTime <= 0 || source.sendTime > now + 5_000 || source.expiresAt !== source.sendTime + 60_000) {
+    return { error: 'invalid iOS event meeting invitation' }
+  }
+  if (source.expiresAt <= now) return { expired: true }
+  return {
+    payload: {
+      type: 'voip', scene: 'meeting', inviteSource: 'signal', callId: source.inviteId,
+      inviteId: source.inviteId, calleeId: source.calleeId, mediaType: source.mediaType,
+      sendTime: source.sendTime, expiresAt: source.expiresAt
+    },
+    settings: { ttl: source.expiresAt - now }
+  }
+}
+
 // The IM envelope uses one type for both scenes; keep the existing client wire types.
 exports.prepareVoipScene = (body, now = Date.now()) => {
   const source = body.payload
@@ -253,13 +274,20 @@ exports.prepareNativeVoip = (body, now = Date.now()) => {
     return { error: 'Harmony native push requires a target user' }
   }
   if (harmony && body.payload?.scene === 'meeting' && body.payload.silent === true) return { notificationOnly: true }
-  const invitation = body.payload?.scene === 'meeting'
-    ? prepareMeetingRingInvitation(body, now)
-    : prepareCallInvitation(body, now)
+  const meetingSignal = body.payload?.inviteSource === 'signal'
+  if (meetingSignal && !ios) return { error: 'event meeting requires an iOS VoIP route' }
+  let invitation
+  if (meetingSignal) invitation = prepareMeetingSignal(body, now)
+  else if (body.payload?.scene === 'meeting') invitation = prepareMeetingRingInvitation(body, now)
+  else invitation = prepareCallInvitation(body, now)
   if (invitation.error || invitation.expired) return invitation
   if (!strategy && !transmission) return { notificationOnly: true }
   const payload = { ...invitation.payload }
   if (ios) payload.routeRegistrationId = route.registrationId
+  if (meetingSignal) {
+    delete payload.sendTime
+    payload.pushEnvironment = 'test'
+  }
   if (platform === 'android') payload.delivery = 'android-native'
   // Harmony retrieves the authorized room and any passcode through IM after waking.
   if (harmony) {
@@ -267,8 +295,10 @@ exports.prepareNativeVoip = (body, now = Date.now()) => {
     delete payload.passcode
   }
   const { senderAvatar, ...callFields } = payload
+  const requestKey = [route.transport, route.cid, ios ? route.registrationId : '', payload.callId]
+  if (meetingSignal) requestKey.push(payload.inviteSource)
   const requestId = createHash('sha256')
-    .update(JSON.stringify([route.transport, route.cid, ios ? route.registrationId : '', payload.callId]))
+    .update(JSON.stringify(requestKey))
     .digest('hex').slice(0, 32)
   const ttl = harmony || transmission
     ? invitation.settings.ttl

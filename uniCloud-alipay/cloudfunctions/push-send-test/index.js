@@ -1,6 +1,8 @@
 'use strict';
 
 const crypto = require('crypto')
+const { readMeetingRequest, handleMeetingRequest, TEST_SPACE } = require('./meeting')
+const { meetingStore } = require('./meeting-store')
 const { MAX_PAYLOAD, callTargetCids, androidCallRouteForCid, iosCallRouteForCid, prepareVoip, prepareNativeVoip, prepareVoipScene, prepareMeetingRingInvitation } = require('./voip')
 
 const APP_ID = '__UNI__8BF05E4'          // 本项目的 DCloud AppID
@@ -501,10 +503,6 @@ async function handle(event, invocationId) {
   if (!body || typeof body !== 'object' || Array.isArray(body)) return { errCode: 400, errMsg: 'invalid request body' }
   // 顶层 type="voip" 是通话/会议的显式声明；payload.type 缺失时由云函数回填。
   body = withEnvelopeType(body)
-  if (body.payload?.inviteSource === 'signal') {
-    const { sendSignalMeeting } = require('nuwax-ios-meeting-push')
-    return sendSignalMeeting(body, uniPush, process.env.NUWAX_VOIP_IOS_APNS_ENVIRONMENT || 'development', 'test')
-  }
   const iosRegistrations = body.payload?.iosVoip
   const androidGetuiIds = Array.isArray(body.payload?.androidGetui)
     ? callTargetCids(body.payload.androidGetui)
@@ -638,12 +636,21 @@ async function handle(event, invocationId) {
  *   并进补推队列（30s 起指数退避，最多 12 次）⇒ 端上就会收到同一条推送多次。
  *   所以 `[push-send] done ... ms=` 若接近或超过 3000，先怀疑超时重试，而不是云函数重发。
  */
-exports.main = async (event) => {
+exports.main = async (event, context) => {
+  if (event?.Type === 'Timer' && event.TriggerName === 'pruneMeetingInvites' &&
+      context?.SPACEINFO?.spaceId === TEST_SPACE) {
+    await meetingStore(uniCloud).prune()
+    return
+  }
   const invocationId = crypto.randomBytes(4).toString('hex')
   const startedAt = Date.now()
   let code = 'threw'
   try {
-    const result = await handle(event, invocationId)
+    const meeting = readMeetingRequest(event)
+    const result = meeting
+      ? await handleMeetingRequest(uniCloud, uniPush, process.env, event, meeting, context?.SPACEINFO?.spaceId,
+        (body, route, native) => sendNativeVoip(body, route, native, invocationId))
+      : await handle(event, invocationId)
     code = result && typeof result === 'object' ? (result.errCode ?? null) : 'invalid'
     return result
   } finally {

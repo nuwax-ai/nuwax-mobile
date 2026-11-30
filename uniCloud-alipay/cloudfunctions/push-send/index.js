@@ -230,10 +230,6 @@ exports.main = async (event) => {
     return { errCode: 400, errMsg: 'invalid json body' }
   }
 
-  if (body?.payload?.inviteSource === 'signal') {
-    const { sendSignalMeeting } = require('nuwax-ios-meeting-push')
-    return sendSignalMeeting(body, uniPush, process.env.NUWAX_VOIP_IOS_APNS_ENVIRONMENT || 'production', 'production')
-  }
   const ids = Array.isArray(body.push_clientid) ? body.push_clientid : [body.push_clientid]
   if (!ids.length || !ids[0]) return { errCode: 400, errMsg: 'push_clientid required' }
   if (!body.title || !body.content) return { errCode: 400, errMsg: 'title/content required' }

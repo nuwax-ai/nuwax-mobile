@@ -79,6 +79,18 @@ enum NuwaxVoipClientPolicy {
         if required.allSatisfy({ $0 == .authorized }) { return .ready }
         return foreground ? .request : .foreground
     }
+
+    static func prefersAppCall(business: Bool, foreground: Bool, outgoing: Bool,
+                               supportsOptionalReports: Bool, hasSystemInvitation: Bool) -> Bool {
+        business && foreground && !hasSystemInvitation && (outgoing || supportsOptionalReports)
+    }
+
+    /// An interrupted camera can keep its publication while iOS pauses capture.
+    static func cameraPublicationUpdate(enabled: Bool, foreground: Bool, keepWhenBackgrounded: Bool) -> Bool? {
+        if enabled && !foreground && keepWhenBackgrounded { return nil }
+        return enabled && foreground
+    }
+
     static func canRunAudio(state: String?, outgoing: Bool, terminal: Bool, active: Bool, paused: Bool, interrupted: Bool) -> Bool {
         active && !paused && !interrupted && NuwaxVoipCallPolicy.mayActivateAudio(state: state, outgoing: outgoing, terminal: terminal)
     }

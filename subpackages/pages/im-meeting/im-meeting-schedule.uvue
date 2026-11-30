@@ -19,7 +19,9 @@
     避免选到过去；真正的「不能早于现在」仍在提交前校验（同日选早于当前时刻的情况
     picker 拦不住）。
   -->
-  <view class="ms-page">
+  <!-- ★根上挂 handlePageTap：滑过候选列表后输入框已经失焦、blur 也早派发完了，再点别处
+       不会有第二次 blur，没有这层兜底面板就再也收不起来（同 im-meeting-create 修法）。 -->
+  <view class="ms-page" @click="handlePageTap">
     <safety-zone />
     <!-- 前台会议邀请条：本页可能位于栈顶，需自挂一份（见 im-meeting-home 同款注释）。 -->
     <meeting-invite-banner />
@@ -34,7 +36,9 @@
       <view class="ms-header__btn ms-header__btn--ghost" />
     </view>
 
-    <scroll-view class="ms-body" direction="vertical" :show-scrollbar="false">
+    <!-- @scroll 与候选列表同一个「刚翻过」时间源：候选只有两三行时拖不动内层，
+         拖动落在外层这层上，同样会收键盘——不能因此把候选面板带走。 -->
+    <scroll-view class="ms-body" direction="vertical" :show-scrollbar="false" @scroll="markInviteeInteraction">
       <!-- 会议主题 -->
       <view class="ms-card">
         <text class="ms-label">{{ t("Mobile.Meeting.titleLabel") }}</text>
@@ -44,6 +48,8 @@
           :maxlength="60"
           :placeholder="t('Mobile.Meeting.scheduleTitlePlaceholder')"
           placeholder-style="color:#b0aebc;font-size:14px"
+          @click.stop="handleOtherInputTap"
+          @focus="handleOtherInputFocus"
         />
       </view>
 
@@ -128,6 +134,8 @@
           :maxlength="6"
           :placeholder="t('Mobile.Meeting.passcodePlaceholder')"
           placeholder-style="color:#b0aebc;font-size:14px"
+          @click.stop="handleOtherInputTap"
+          @focus="handleOtherInputFocus"
         />
         <text class="ms-hint">{{ passcode.length > 0 ? t("Mobile.Meeting.passcodeHintOn") : t("Mobile.Meeting.passcodeHintOff") }}</text>
       </view>
@@ -138,7 +146,7 @@
              输入外固定 32px 高行槽这两处真机踩过的细节），改这里请对照建群页一起改。 -->
       <view class="ms-card">
         <text class="ms-label">{{ t("Mobile.Meeting.participantsLabel") }}</text>
-        <view class="ms-tagbox" @click="focusInviteeBox">
+        <view class="ms-tagbox" @click.stop="focusInviteeBox">
           <view class="ms-tagbox-main">
             <view
               v-for="p in inviteeTags"
@@ -167,11 +175,22 @@
           </view>
         </view>
 
-        <!-- 候选面板：聚焦即展开，输入框失焦即收起（延迟 180ms 收，避免「点结果」那一下
-             被 v-if 卸载点空；点中行会撤掉这次收起，选中不收起）。
+        <!-- 候选面板：聚焦即展开；★滑动面板列表 / 外层页面导致的失焦不收起（滑动时键盘会被
+             系统收起，随之来的 blur 不该把列表一起带走，Android 上这条 blur 还会拖到松手才到，
+             所以按时间窗判、并挂 @scroll 兜底），只有点到面板/选人盒外部才收起（handlePageTap）。
+             点中行会撤掉待收起，选中不收起。
              面板给了固定最大高并自带滚动，不会把「保存」推到屏幕之外。 -->
-        <view v-if="inviteePanelVisible" class="ms-panel">
-          <scroll-view class="ms-panel-list" direction="vertical" :show-scrollbar="false" :style="{ height: inviteeListHeight }">
+        <view v-if="inviteePanelVisible" class="ms-panel" @click.stop>
+          <scroll-view
+            class="ms-panel-list"
+            direction="vertical"
+            :show-scrollbar="false"
+            :style="{ height: inviteeListHeight }"
+            @touchstart="handleInviteePanelTouchStart"
+            @touchend="handleInviteePanelTouchEnd"
+            @touchcancel="handleInviteePanelTouchEnd"
+            @scroll="markInviteeInteraction"
+          >
             <view v-if="inviteeListState == 'loading'" class="ms-panel-state">
               <text class="ms-panel-state__text">{{ t("Mobile.Common.loading") }}</text>
             </view>
@@ -285,6 +304,18 @@
   /** 失焦收起面板的延迟句柄（<0 = 没有待执行的收起）。
    *  ★为什么要延迟：原生 @blur 可能先于候选行 @click 派发，立刻 v-if 卸载会让那一下点空。 */
   let inviteeBlurTimer = -1;
+  /** 候选列表最近一次触摸/滚动的时间戳（ms），0 = 从未交互。
+   *  ★为什么需要：滑列表时系统会收起键盘（scroll-view 拖动收键盘），input 随之派发 blur，
+   *  按「失焦即收起」会把候选列表一起卸载——用户只是想往下翻几个联系人。
+   *  所以列表互动引起的 blur 一律不收起，收起改由面板外点击兜底（handlePageTap）。
+   *  ★为什么是时间窗而不是「手指是否按着」：Android 上触摸序列先结束（scroll-view 拦截后
+   *  还会派发 touchcancel），键盘收起与 blur 反而拖到**松手时**才到——布尔早被清成 false，
+   *  漏判这一下就正好在松手瞬间把列表收掉（iOS 顺序不同所以看着正常）。
+   *  用普通变量（不走 ref）：这几个回调是原生触摸/滚动事件，只做同步标记，避免在原生事件栈里碰响应式。
+   */
+  let inviteePanelTouchTs = 0;
+  /** 列表互动后多久内到达的 blur 视为「滑动收键盘」，不收起面板。 */
+  const INVITEE_PANEL_TOUCH_GRACE_MS = 1000;
 
   /** 取消待执行的「失焦收起」。点中候选行 / 重新聚焦时调用。 */
   function cancelInviteeBlurCollapse(): void {
@@ -543,7 +574,9 @@
     // 点候选行时若已经吃过一次 @blur（原生 blur 先于 click），撤掉待收起并重新聚焦：
     // 面板展开期间输入框要保持聚焦（同 PC 的 antd 多选下拉——选中不收起），否则会变成
     // 「面板开着、输入框已失焦」，之后再点别处也不会再有 blur 事件，面板就再也收不起来。
-    if (!inviteeInputFocused.value) {
+    // ★只救「刚失焦、收起还没落地」这一种（计时器在跑）；滑列表导致的那种失焦不重拉键盘——
+    //   用户此刻是在翻候选，不该滑两下又弹一次键盘。
+    if (!inviteeInputFocused.value && inviteeBlurTimer != -1) {
       cancelInviteeBlurCollapse();
       inviteeFocusRequest.value = false;
       nextTick((): void => {
@@ -605,14 +638,42 @@
     }
   }
 
+  /**
+   * 其它输入框（会议主题 / 入会密码）聚焦：收起候选面板。
+   * 不能靠根上的 handlePageTap 收：那层会 hideKeyboard，会把刚点出来的键盘又收掉，
+   * 所以这些输入框自己 .stop 掉冒泡、在这里单独处理。
+   */
+  function handleOtherInputFocus(): void {
+    cancelInviteeBlurCollapse();
+    inviteePanelTouchTs = 0;
+    inviteePanelVisible.value = false;
+  }
+
+  /** 其它输入框点击只截停冒泡（见 handleOtherInputFocus 注释），本身不做别的事。 */
+  function handleOtherInputTap(): void {}
+
+  /** blur 是否落在「刚滑过候选列表」的时间窗内（列表互动引起的键盘收起，不该带走面板）。
+   *  ★必须排在 handleInviteeBlur 之前：UTS 同级函数前向引用会报 error18。 */
+  function inviteePanelTouchedRecently(): boolean {
+    if (inviteePanelTouchTs <= 0) {
+      return false;
+    }
+    return Date.now() - inviteePanelTouchTs < INVITEE_PANEL_TOUCH_GRACE_MS;
+  }
+
   /** input 失焦：收起候选面板。
    *  ★延迟 180ms 收：原生 @blur 可能先于候选行 @click 派发，当场 v-if 卸载会让那一下点空；
    *  延迟窗内点中行（toggleInvitee）会撤掉这次收起，多选/边搜边选仍是一路点下去。
-   *  ★窗内重新聚焦（点输入框/选人盒）也不收——判据看 inviteeInputFocused。 */
+   *  ★窗内重新聚焦（点输入框/选人盒）也不收——判据看 inviteeInputFocused。
+   *  ★刚滑过候选列表时到达的 blur（时间窗判定）直接不收：滑动收键盘是系统行为，
+   *  列表要留在原地继续翻；这之后由面板外点击（handlePageTap）负责收起。 */
   function handleInviteeBlur(): void {
     inviteeInputFocused.value = false;
     inviteeFocusRequest.value = false;
     cancelInviteeBlurCollapse();
+    if (inviteePanelTouchedRecently()) {
+      return;
+    }
     inviteeBlurTimer = setTimeout(() => {
       inviteeBlurTimer = -1;
       if (inviteeInputFocused.value) {
@@ -620,6 +681,44 @@
       }
       inviteePanelVisible.value = false;
     }, 180);
+  }
+
+  /** 手指落到候选列表：立即撤掉可能已排队的收起（blur 可能先于 touchstart 到）。 */
+  function handleInviteePanelTouchStart(): void {
+    inviteePanelTouchTs = Date.now();
+    cancelInviteeBlurCollapse();
+  }
+
+  /** 手指离开候选列表（含系统吞掉的 touchcancel）：只刷新时间戳，不等同于「结束互动」——
+   *  Android 的 blur 常常晚于这里才到（见 inviteePanelTouchTs 注释）。 */
+  function handleInviteePanelTouchEnd(): void {
+    inviteePanelTouchTs = Date.now();
+  }
+
+  /** 列表/页面滚动：Android 上比 touch 序列更可靠的「用户在翻候选」信号（甩动惯性也会持续派发）。
+   *  候选列表与外层 ms-body 两处滚动事件都指到这里：列表只有两三行时拖不动内层，
+   *  拖动落在页面那一层上，同样会收键盘。 */
+  function markInviteeInteraction(): void {
+    inviteePanelTouchTs = Date.now();
+    cancelInviteeBlurCollapse();
+  }
+
+  /**
+   * 页面空白 / 其它卡片的点击（冒泡到根）：收起候选面板 + 收键盘。
+   * 选人盒与面板本身都 .stop，不会进到这里。
+   * ★这条兜底是必需的：滑过候选列表后 input 已经失焦、blur 也早派发完了，
+   *  再点别处不会有第二次 blur，没有这一层面板就再也收不起来。
+   */
+  function handlePageTap(): void {
+    cancelInviteeBlurCollapse();
+    inviteePanelTouchTs = 0;
+    if (!inviteePanelVisible.value) {
+      return;
+    }
+    inviteePanelVisible.value = false;
+    inviteeInputFocused.value = false;
+    inviteeFocusRequest.value = false;
+    uni.hideKeyboard({ complete: () => {} });
   }
 
   function retryInviteeList(): void {

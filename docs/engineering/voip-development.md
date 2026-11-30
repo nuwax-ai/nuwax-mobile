@@ -50,9 +50,9 @@ source scripts/local-base-env.sh
 
 Harmony 的媒体宿主为原生 `NuwaxVoipMediaAbility`，媒体与通话控制不依赖 UTS 聊天页。Ability 内 ArkWeb 使用打包资源，不远程加载可变 JS。跨桥只传本次短期媒体凭据；平台登录 token 只留原生控制层。返回键把主 Ability 提到前台，保留媒体 Ability 与 VoIP 长时任务；挂断必须销毁资源。
 
-首次检出项目后在根目录执行 `pnpm install --frozen-lockfile`。日常在 HBuilderX 使用「运行到鸿蒙」或「发行 → App-鸿蒙」。真机运行使用调试证书和包含该设备 UDID 的 Debug Profile。应用市场发布使用发布证书和对应的 Release Profile。签名在 HBuilderX 本机配置。
+首次检出项目后在根目录执行 `pnpm install --frozen-lockfile`。日常在 HBuilderX 使用「运行到鸿蒙」或「发行 → App-鸿蒙」。真机运行使用调试证书和包含该设备 UDID 的 Debug Profile。应用市场发布使用发布证书和对应的 Release Profile。每位开发者把 DevEco Studio 生成的签名配置保存到本机的 `harmony-configs/build-profile.json5`。Git 会忽略该文件。HBuilderX 会优先使用 `manifest.json` 里的签名字段，迁移后请清除其中的个人签名配置。
 
-HBuilderX 会把 `harmony-configs/hvigorfile.ts` 复制到生成的原生工程。该配置在 Hvigor 编译前自动合并来电监听、媒体 Ability、路由和权限，并把媒体 JS、铃声和图标写入鸿蒙工程。升级到带有此配置的版本后，运行一次清空缓存的构建，让 HBuilderX 重新生成工程。
+HBuilderX 会把 `harmony-configs/hvigorfile.ts` 复制到生成的原生工程。该配置在 Hvigor 编译前自动合并来电监听、媒体 Ability、路由和权限，并把媒体 JS、铃声和图标写入鸿蒙工程。在 `.hbuilderx/launch.json` 中通过 `distPathDev` 或 `distPathBuild` 指定外置盘或其他独立输出目录时，编译器会随 VoIP 原生模块传递源码位置。更新后清理项目编译缓存，再运行或发行一次，让 HBuilderX 重新生成工程。
 
 需要用终端重复组装已生成的调试工程时，可继续使用同一套准备逻辑。
 
@@ -60,7 +60,7 @@ HBuilderX 会把 `harmony-configs/hvigorfile.ts` 复制到生成的原生工程�
 pnpm voip:harmony:assemble "$PWD/unpackage/dist/dev/app-harmony"
 ```
 
-assemble 入口先执行准备，再用 DevEco 自带的工具编译 HAP。准备脚本只写当前 worktree 的忽略目录，重复运行时复用已注册的入口。若其他 Ability 已注册 `action.ohos.push.listener`，构建会明确报错。模板源位于 `scripts/voip-native/harmony/`。
+assemble 入口先执行准备，再用 DevEco 自带的工具编译 HAP。准备脚本只写当前 worktree 的忽略目录或 HBuilderX 已配置的鸿蒙输出目录，重复运行时复用已注册的入口。若其他 Ability 已注册 `action.ohos.push.listener`，构建会明确报错。模板源位于 `scripts/voip-native/harmony/`。
 
 **ArkWeb 能否在后台/锁屏持续双向音频必须以真机验证为准。** 30 分钟、系统应答、回收后冷启动任一未通过，鸿蒙开关保持关闭。前台两页演示不能作为替代。
 

@@ -6,7 +6,7 @@
       <text class="gc-head__title">{{ pageTitle }}</text>
       <view class="gc-head__btn gc-head__btn--text" hover-class="gc-head__btn--active" @click="submit"><text class="gc-head__ok">发起</text></view>
     </view>
-    <view class="gc-tip"><text class="gc-tip__text">选择要邀请的群成员，最多 19 人。</text></view>
+    <view class="gc-tip"><text class="gc-tip__text">选择要通知的群成员，最多 19 人；其他成员仍可从群里的通话卡片加入。</text></view>
     <view class="gc-toolbar">
       <text class="gc-count">已选 {{ selectedIds.length }} / {{ Math.min(members.length, 19) }} 人</text>
       <view class="gc-space" />
@@ -39,7 +39,7 @@
   import { apiUserInfo } from "@/servers/account";
   import { apiImConvMembersAll, getImDeviceId, imDevicePlatform } from "@/servers/im";
   import { apiImMeetingCreateRoom } from "@/servers/imMeeting";
-  import { apiImSendMeetingInviteSignal } from "@/servers/imCall";
+  import { apiImSendMeetingInvite, apiImSendMeetingInviteSignal } from "@/servers/imCall";
   import { apiResCode, apiResData } from "@/utils/apiResponse";
   import { generateUUID } from "@/utils/common";
   import { imAvatarDisplayUrl, resolveImAvatarDisplay } from "@/utils/imAvatarDisplay";
@@ -203,7 +203,8 @@
   /**
    * 给勾选的成员发邀请，返回投递读数（与 PC GroupCallDialog 同一份判据）。
    *
-   * 只向勾选的人发点名事件，沿用会议邀请的在线和 VoIP 两种投递方式。
+   * 只向勾选的人发 3007 点名事件，沿用会议邀请的在线和 VoIP 两种投递方式；
+   * 群里的通话卡片由 {@link submit} 单独发一条 silent 消息，没勾选的人也能从卡片点进来。
    */
   async function notifySelected(room: string, title: string): Promise<UTSJSONObject> {
     const list = members.value;
@@ -244,7 +245,7 @@
     return out;
   }
 
-  function showInviteOutcome(outcome: UTSJSONObject): void {
+  function showInviteOutcome(outcome: UTSJSONObject, cardSent: boolean): void {
     const ok = readNumber(outcome, "ok", 0);
     const failed = readNumber(outcome, "failed", 0);
     const targetDevices = readNumber(outcome, "targetDevices", 0);
@@ -254,7 +255,12 @@
     } else if (failed > 0) {
       message = "已发起通话，但勾选的成员没有收到邀请";
     } else if (ok > 0 && targetDevices == 0) {
-      message = "已发起通话，暂时没有可接收邀请的设备";
+      // ★3007 不落库、无离线推送：一个端都不在线时不会响铃，但群卡片仍在，成员能自己点进来。
+      message = cardSent
+        ? `已发给 ${ok} 人，但他们当前不在线（不会响铃）—— 通话卡片已发到群里`
+        : `已发给 ${ok} 人，但他们当前不在线（不会响铃）；群里的通话卡片也没发出去`;
+    } else if (!cardSent) {
+      message = "通话已开始，但群里的通话卡片没发出去";
     }
     if (message.length > 0) {
       uni.showToast({ title: message, icon: "none", duration: 2800 });
@@ -280,6 +286,18 @@
       body["emptyTimeoutSeconds"] = 3600;
       const created = await apiImMeetingCreateRoom(body);
       if (apiResCode(created) != SUCCESS_CODE) { uni.showToast({ title: "发起通话失败", icon: "none" }); return; }
+      // ★群里的通话卡片：silent=true 落到群会话，不响铃、不下发推送。
+      //   没被勾选的成员也能从卡片点进来；勾选成员另外走 3007 点名邀请（一条群消息无法只让部分人响）。
+      //   对齐 PC GroupCallDialog：卡片失败不影响通话本身，只影响提示文案。
+      let cardSent = false;
+      if (convId.value.length > 0) {
+        try {
+          const cardRes = await apiImSendMeetingInvite(convId.value, generateUUID(), room, title, mediaType.value, true, true, generateUUID());
+          cardSent = apiResCode(cardRes) == SUCCESS_CODE;
+        } catch (_e) {
+          cardSent = false;
+        }
+      }
       // 邀请读数在跳转后再提示：redirectTo 会换页，提前弹的 toast 可能被一起清掉。
       const inviteTask = notifySelected(room, title);
       // 群通话也是会议房间：发起人作为主持人默认开麦，摄像头仍默认关闭。
@@ -288,7 +306,7 @@
         url: "/subpackages/pages/im-meeting/im-meeting-room?room=" + encodeURIComponent(room) + "&title=" + encodeURIComponent(title) + "&status=1&host=1&members=1&convId=" + convId.value,
         success: (_res) => {
           void inviteTask.then((outcome: UTSJSONObject): void => {
-            showInviteOutcome(outcome);
+            showInviteOutcome(outcome, cardSent);
           });
         },
       });

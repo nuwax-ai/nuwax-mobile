@@ -134,6 +134,8 @@
   import { apiResCode, apiResData, apiResMessage } from "@/utils/apiResponse";
   import { emptyI18nParams, t as translateFn, toI18nParams } from "@/utils/i18n";
   import { generateUUID } from "@/utils/common";
+  import eventBus from "@/utils/eventBus";
+  import { EVENT_TYPE } from "@/constants/event.constants";
   import { ImForwardItem, ImForwardSession, takeImForwardSession } from "@/utils/im/imForwardSession";
   import { getSafeAreaBottom } from "@/utils/system";
 
@@ -213,6 +215,8 @@
   let searchTimer = 0;
   /** 搜索序号（每次发起自增）：迟到的旧结果按序号作废，防串写新搜索状态（im-search 同款）。 */
   let searchSeq = 0;
+  /** 本次提交已通知过会话列表的目标（去重：同一目标多条消息只补一次静默重拉）。 */
+  let notifiedConvIds: string[] = [];
 
   const footerBottomPx = ref<number>(6 + getSafeAreaBottom());
 
@@ -568,6 +572,29 @@
   }
 
   /**
+   * 转发页发出的消息成功后，通知会话列表补一次静默重拉（同一目标本次只发一次）。
+   *
+   * ★为什么需要这条本地事件：服务端 SEND 扇出的 MSG_RECV 按 deviceId **排除来源端**
+   *   （见 nuwax-im MessageFanoutService#onSend 的 §6.5），发送端自己的设备收不到这条帧；
+   *   聊天页是靠 chat-view 的 replaceByClientMsgId() 广播 ImMessageSent 补刷新的，
+   *   而转发页是独立页面、直接走 REST，不在那条链路上。
+   *   ★不补的话：消息页 onShow 只在「加载失败/未加载/空表」时重拉
+   *   （message-content 的 scheduleShowRefresh），退回列表后该行 lastMsgDigest /
+   *   lastMsgAt / 排序会一直停在旧值，直到下一条 WS 事件碰巧触发刷新。
+   *
+   * 载荷与 chat-view 侧同形（会话列表订阅者只读 convId）。
+   */
+  function notifyConversationListRefresh(targetConvId: string): void {
+    if (targetConvId.length == 0 || notifiedConvIds.indexOf(targetConvId) >= 0) {
+      return;
+    }
+    notifiedConvIds.push(targetConvId);
+    const sent = new UTSJSONObject();
+    sent["convId"] = targetConvId;
+    eventBus.emit(`${EVENT_TYPE.ImMessageSent}`, sent);
+  }
+
+  /**
    * 发送（PC 同款串行逐目标派发，避免并发触发 IM_20005 限流）：
    * - user 形态目标先 createP2p（幂等）解析出 convId，任一失败即记 partialFail
    * - 留言（可选）：先于转发内容逐目标发一条普通 text 消息（微信「留言」同款，服务端无感知）；
@@ -586,6 +613,7 @@
       return;
     }
     sending.value = true;
+    notifiedConvIds = [];
     // 1) 目标解析：user 形态 lazy createP2p
     const targetConvIds: string[] = [];
     let resolveFailed = false;
@@ -636,6 +664,8 @@
           if (apiResCode(res) != SUCCESS_CODE) {
             anyFail = true;
             deadTargets.push(targetConvIds[i]);
+          } else {
+            notifyConversationListRefresh(targetConvIds[i]);
           }
         } catch (_error) {
           anyFail = true;
@@ -658,6 +688,8 @@
           const res = await apiImSendTextMsg(targetConvIds[i], content, generateUUID());
           if (apiResCode(res) != SUCCESS_CODE) {
             anyFail = true;
+          } else {
+            notifyConversationListRefresh(targetConvIds[i]);
           }
         } catch (_error) {
           anyFail = true;
@@ -673,6 +705,8 @@
           const res = await apiImSendMergeForwardMsg(targetConvIds[i], "", itemsJson, generateUUID());
           if (apiResCode(res) != SUCCESS_CODE) {
             anyFail = true;
+          } else {
+            notifyConversationListRefresh(targetConvIds[i]);
           }
         } catch (_error) {
           anyFail = true;
@@ -697,6 +731,8 @@
             const failuresRaw = dataObj == null ? null : dataObj["failures"];
             if (failuresRaw != null && (failuresRaw as any[]).length > 0) {
               anyFail = true;
+            } else {
+              notifyConversationListRefresh(targetConvIds[i]);
             }
           } catch (_error) {
             anyFail = true;

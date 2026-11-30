@@ -44,6 +44,7 @@ async function fixture(abilitySource: string, qa = false, meetingBuilt = true) {
   const dependencies = qa && meetingBuilt ? { '@uni_modules/nuwax-livekit': './uni_modules/nuwax-livekit' } : {};
   writeProject('unpackage/app-harmony/oh-package.json5', JSON.stringify({ dependencies }));
   write('static/app/voip/media.html', '<html><head></head><body></body></html>');
+  write('static/ringtones/ringtone.m4a', 'shared ringtone fixture');
   write('native-voice-fixture.so', 'fixture');
   if (qa) {
     const init = spawnSync('git', ['init', '--quiet'], { cwd: directory, encoding: 'utf8' });
@@ -94,6 +95,7 @@ export default class EntryAbility extends UniEntryAbility {
     const media = `${entry}/resources/rawfile/voip`;
     expect(project.read(`${media}/media.html`)).toBe('<html><head><link rel="stylesheet" href="harmony.css"></head><body></body></html>');
     expect(project.read(`${media}/harmony.css`)).toContain('.local-video');
+    expect(project.read(`${media}/ringtone.m4a`)).toBe('shared ringtone fixture');
     expect(project.read(`${media}/call-icons/microphone-off-ink.png`).length).toBeGreaterThan(0);
     expect(abilities[0].backgroundModes).toBeUndefined();
     expect(source).not.toContain('HarmonyNativeVoice');

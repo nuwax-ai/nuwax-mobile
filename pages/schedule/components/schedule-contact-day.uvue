@@ -27,12 +27,14 @@
           </view>
         </view>
         <view class="cmp__icon" @click="onSwitch">
-          <svg-icon name="icon-Search" size="18" unit="px" color="#1f2329" />
+          <svg-icon name="icon-User" size="20" unit="px" color="#1f2329" />
         </view>
       </view>
 
       <view class="cmp__people">
-        <view class="cmp__gutter"></view>
+        <view class="cmp__gutter cmp__gutter--people">
+          <text class="cmp__gmt">{{ gmtText }}</text>
+        </view>
         <view class="cmp__person">
           <image
             v-if="nameAvatar.length > 0"
@@ -44,7 +46,7 @@
           <view v-else class="cmp__avatar" :style="contactAvatarStyle">
             <text class="cmp__letters">{{ contactLetters }}</text>
           </view>
-          <text class="cmp__person-name cmp__person-name--contact">{{ contactName }}</text>
+          <text class="cmp__person-name cmp__person-name--contact" :lines="1">{{ contactName }}</text>
         </view>
         <view class="cmp__person">
           <image
@@ -57,13 +59,12 @@
           <view v-else class="cmp__avatar cmp__avatar--mine">
             <text class="cmp__letters">{{ mineLetters }}</text>
           </view>
-          <text class="cmp__person-name cmp__person-name--mine">{{ t("Mobile.Discover.scheduleMine") }}</text>
+          <text class="cmp__person-name cmp__person-name--mine" :lines="1">{{ t("Mobile.Discover.scheduleMine") }}</text>
         </view>
       </view>
 
       <view class="cmp__all">
         <view class="cmp__gutter cmp__gutter--all">
-          <text class="cmp__gmt">{{ gmtText }}</text>
           <text class="cmp__all-label">{{ t("Mobile.Discover.scheduleAllDay") }}</text>
         </view>
         <view class="cmp__all-col">
@@ -114,12 +115,13 @@
   import { emptyI18nParams, t as translateFn, toI18nParams } from "@/utils/i18n";
   import { gmtLabel, pad2, shiftDate, toIso } from "@/utils/scheduleBoard";
   import { avatarGradient } from "@/pages/message/components/im-row-helpers.uts";
-  import { apiCalendarListContact, apiCalendarListMy } from "@/servers/calendar/calendar.uts";
-  import { CalendarContactQueryReq, CalendarEventQueryReq } from "@/types/interfaces/calendar";
-  import { CalendarCategoryEnum, CalendarEventStatusEnum } from "@/types/enums/calendar";
+  import { apiCalendarBusy } from "@/servers/calendar/calendar.uts";
+  import { CalendarBusyQueryReq } from "@/types/interfaces/calendar";
   import { SUCCESS_CODE } from "@/constants/codes.constants";
   import { apiResCode, apiResData } from "@/utils/apiResponse";
-  import { getCachedMyInfo } from "@/utils/im/myInfoCache";
+  import { getCachedMyInfo, setCachedMyInfo } from "@/utils/im/myInfoCache";
+  import { getMyUserIdSync } from "@/utils/imNoticeBar";
+  import { apiUserInfo } from "@/servers/account";
 
   class DayChip {
     title: string = "";
@@ -217,8 +219,23 @@
     return cleaned.charAt(0);
   }
 
+  function singleLine(raw: string): string {
+    let out = "";
+    for (let i = 0; i < raw.length; i++) {
+      const ch = raw.charAt(i);
+      if (ch == "\n" || ch == "\r") {
+        if (out.length > 0 && out.charAt(out.length - 1) != " ") {
+          out += " ";
+        }
+      } else {
+        out += ch;
+      }
+    }
+    return out;
+  }
+
   function syncPeople(): void {
-    contactName.value = props.name;
+    contactName.value = singleLine(props.name);
     nameAvatar.value = props.avatar;
     contactLetters.value = lettersOf(props.name);
     contactAvatarStyle.value = "background-image: " + avatarGradient(props.name) + ";";
@@ -290,15 +307,26 @@
     return hour * 60 + minute;
   }
 
+  /** 覆盖当前查看日全天：接口标了 allDay，或起止包住当天 00:00 到 23:59。 */
+  function isAllDaySlot(record: UTSJSONObject, day: string, startRaw: string, endRaw: string): boolean {
+    if (readBool(record, "allDay")) {
+      return true;
+    }
+    const startDate = datePart(startRaw);
+    const endDate = datePart(endRaw).length > 0 ? datePart(endRaw) : startDate;
+    const startMin = clockMin(startRaw);
+    const endMin = clockMin(endRaw);
+    const startsAtDayOpen = startDate < day || (startDate == day && startMin <= 0);
+    const endsAtDayClose = endDate > day || (endDate == day && endMin >= 23 * 60 + 59);
+    return startsAtDayOpen && endsAtDayClose;
+  }
+
   function place(records: UTSJSONObject[], mine: boolean): void {
     const chips: DayChip[] = [];
     const blocks: DayBlock[] = [];
     const day = toIso(viewYear.value, viewMonth.value, viewDay.value);
     for (let i = 0; i < records.length; i++) {
       const record = records[i];
-      if (readText(record, "status") == `${CalendarEventStatusEnum.CANCELED}`) {
-        continue;
-      }
       const startRaw = readText(record, "startTime");
       const endRaw = readText(record, "endTime");
       const startDate = datePart(startRaw);
@@ -307,9 +335,9 @@
         continue;
       }
       const title = readText(record, "title");
-      if (readBool(record, "allDay") || timePart(startRaw).length == 0) {
+      if (isAllDaySlot(record, day, startRaw, endRaw) || timePart(startRaw).length == 0) {
         const chip = new DayChip();
-        chip.title = title;
+        chip.title = title.length > 0 ? title : t("Mobile.Discover.scheduleUntitled");
         chips.push(chip);
         continue;
       }
@@ -348,10 +376,29 @@
   }
 
   function readRecords(raw: any | null): UTSJSONObject[] {
+    const list: UTSJSONObject[] = [];
     if (raw == null) {
-      return [];
+      return list;
     }
-    return raw as UTSJSONObject[];
+    try {
+      const text = JSON.stringify(raw);
+      if (text == null || text.length == 0 || text.charAt(0) != "[") {
+        return list;
+      }
+      const parsed = JSON.parse(text) as UTSJSONObject[] | null;
+      if (parsed == null) {
+        return list;
+      }
+      for (let i = 0; i < parsed.length; i++) {
+        const row = parsed[i];
+        if (row != null) {
+          list.push(row);
+        }
+      }
+    } catch (_error) {
+      return list;
+    }
+    return list;
   }
 
   function placeNow(): void {
@@ -371,6 +418,58 @@
     scrollTop.value = targetHour * HOUR_H;
   }
 
+  function readInfoText(obj: UTSJSONObject, key: string): string {
+    const raw = obj[key];
+    if (raw == null) {
+      return "";
+    }
+    const text = `${raw}`.trim();
+    if (text == "null" || text == "undefined") {
+      return "";
+    }
+    return text;
+  }
+
+  async function resolveMyUserId(): Promise<string> {
+    const cached = getCachedMyInfo();
+    if (cached != null && cached.userId.length > 0) {
+      return cached.userId;
+    }
+    const synced = getMyUserIdSync();
+    if (synced.length > 0) {
+      return synced;
+    }
+    try {
+      const res = await apiUserInfo();
+      if (apiResCode(res) != SUCCESS_CODE) {
+        return "";
+      }
+      const dataRaw = apiResData<any>(res);
+      if (dataRaw == null) {
+        return "";
+      }
+      const text = JSON.stringify(dataRaw);
+      if (text == null || text.length == 0 || text.charAt(0) != "{") {
+        return "";
+      }
+      const data = JSON.parse<UTSJSONObject>(text);
+      if (data == null) {
+        return "";
+      }
+      const userId = readInfoText(data, "id");
+      if (userId.length == 0) {
+        return "";
+      }
+      const nickName = readInfoText(data, "nickName");
+      const userName = readInfoText(data, "userName");
+      const displayName = nickName.length > 0 ? nickName : userName;
+      setCachedMyInfo(userId, displayName, readInfoText(data, "avatar"));
+      return userId;
+    } catch (_error) {
+      return "";
+    }
+  }
+
   async function loadDay(): Promise<void> {
     const userId = props.userId;
     if (userId.length == 0) {
@@ -378,22 +477,24 @@
     }
     loadToken = loadToken + 1;
     const token = loadToken;
+    const myUserId = await resolveMyUserId();
+    if (token != loadToken) {
+      return;
+    }
     const day = toIso(viewYear.value, viewMonth.value, viewDay.value);
     const begin = day + "T00:00:00";
     const end = day + "T23:59:59";
-    const category = `${CalendarCategoryEnum.WORK}`;
     try {
-      const mineQuery = new CalendarEventQueryReq();
+      const mineQuery = new CalendarBusyQueryReq();
+      mineQuery.contactUserId = myUserId;
       mineQuery.beginTime = begin;
       mineQuery.endTime = end;
-      mineQuery.category = category;
-      const contactQuery = new CalendarContactQueryReq();
+      const contactQuery = new CalendarBusyQueryReq();
       contactQuery.contactUserId = userId;
       contactQuery.beginTime = begin;
       contactQuery.endTime = end;
-      contactQuery.category = category;
-      const mineRes = await apiCalendarListMy(mineQuery);
-      const contactRes = await apiCalendarListContact(contactQuery);
+      const mineRes = await apiCalendarBusy(mineQuery);
+      const contactRes = await apiCalendarBusy(contactQuery);
       if (token != loadToken) {
         return;
       }
@@ -496,6 +597,10 @@
     justify-content: center;
   }
 
+  .cmp__arrow {
+    opacity: 0.35;
+  }
+
   .cmp__date {
     flex: 1;
     display: flex;
@@ -527,15 +632,26 @@
     width: 52px;
   }
 
+  .cmp__gutter--people {
+    display: flex;
+    flex-direction: row;
+    align-items: flex-end;
+    padding-left: 4px;
+    padding-bottom: 2px;
+  }
+
   .cmp__gutter--all {
     display: flex;
-    flex-direction: column;
-    justify-content: center;
+    flex-direction: row;
+    align-items: center;
     padding-left: 4px;
   }
 
   .cmp__person {
     flex: 1;
+    width: 0;
+    min-width: 0;
+    padding: 0 8px;
     display: flex;
     flex-direction: column;
     align-items: center;
@@ -562,10 +678,15 @@
   }
 
   .cmp__person-name {
+    width: 100%;
     margin-top: 4px;
     font-size: 12px;
     font-weight: 600;
     line-height: 16px;
+    text-align: center;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    lines: 1;
   }
 
   .cmp__person-name--contact {
@@ -591,7 +712,6 @@
   }
 
   .cmp__all-label {
-    margin-top: 2px;
     font-size: 11px;
   }
 

@@ -61,6 +61,22 @@ describe('VoIP feature integration boundary', () => {
     expect(meetingReceiver).not.toContain('requestIncomingCallUi(');
   });
 
+  it('keeps Android meeting signals visible over an active native call', () => {
+    const bridge = read('uni_modules/nuwax-voip/utssdk/app-android/src/com/nuwax/voip/VoipBridge.kt');
+    const signalReceiver = bridge.slice(
+      bridge.indexOf('private fun receiveSignal('),
+      bridge.indexOf('private fun project('),
+    );
+    const nativeView = read('uni_modules/nuwax-voip/utssdk/app-android/src/com/nuwax/voip/VoipNativeCallView.kt');
+    const manager = read('features/voip/callManager.uts');
+    expect(signalReceiver).toContain('type == "meeting:invite"');
+    expect(signalReceiver).toContain('showMediaHint(');
+    expect(signalReceiver).toContain('emitMeetingInviteSignal(event)');
+    expect(bridge).toContain('snapshot.put("mediaHintTitle"');
+    expect(nativeView).toContain('meetingHint.visibility = if (mediaHintTitle.isNotEmpty()');
+    expect(manager).toMatch(/#ifdef APP-ANDROID \|\| APP-IOS[\s\S]*?eventBus\.emit\("" \+ EVENT_TYPE\.ImCustomEvent, signal\)/);
+  });
+
   it('skips iOS system presentation for foreground meetings only when PushKit permits it', () => {
     const bridge = read('uni_modules/nuwax-voip/utssdk/app-ios/NuwaxVoipBridge.swift');
     expect(bridge).toContain('receiveVoipPush(payload, mustReport: true, completion: completion)');

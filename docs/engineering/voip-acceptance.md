@@ -196,7 +196,7 @@ HBuilderX 5.34 完整资源导出、最终 Android 原生构建和签名校验�
 | 原生策略 | 5 项真实 Kotlin/JVM 案例通过，新增拒绝恢复生产电话身份 |
 | 原生推送解析 | Android Gradle/JUnit 5 项通过，含普通消息回退、大整数 ID、载荷边界及强制通知包裹；修正测试脚本误收独立 policy main 的范围 |
 | HBuilderX／Gradle | 5.34 完整 Android/iOS 资源导出、88 页面；Android 原生及完整 APK 构建成功 |
-| 包校验 | `com.nuwax.app`、女娲Nuwax、1.3.6（136）；签名、原生实现及 718 个内置资源逐一核对，无私钥文件／HX 调试服务／测试监听声明 |
+| 包校验 | `com.nuwax.app`、女娲伙伴、1.3.6（136）；签名、原生实现及 718 个内置资源逐一核对，无私钥文件／HX 调试服务／测试监听声明 |
 | 安装与真机 | 出包时未连接荣耀；随后用户自行安装，确认前台、退桌面、锁屏来电／接听／挂断通过，详见下节。全部 App 进程不存在时的自动来电仍待测试 |
 | 生产 | 未上传产物、部署或改动生产配置 |
 
@@ -244,7 +244,7 @@ APK 为 `out/voip-business-packages/Nuwax-VoIP-Test-20261117-162714.apk`，SHA-2
 | HBuilderX | 5.34.2026102909 完整资源导出通过；88 个页面。离线宿主包含 8 个 UTS 模块；编译期间临时设置已恢复 |
 | 全仓 Vitest | 922 项通过、54 项失败、3 个未处理错误；与干净 HEAD 基线逐条比较，失败案例完全相同，没有新增失败 |
 | i18n | 22 项既有审计问题，位于 launch 隐私页及 useRequest；本次 VoIP 文案覆盖实际四种语言 |
-| 签名与设备 | `com.nuwax.app`、女娲Nuwax、1.3.6（136）；更新后的 `NuwaxAppProfile`，内嵌文件确认覆盖 LLD16 和 zhengqiang，APNs environment 为 development |
+| 签名与设备 | `com.nuwax.app`、女娲伙伴、1.3.6（136）；更新后的 `NuwaxAppProfile`，内嵌文件确认覆盖 LLD16 和 zhengqiang，APNs environment 为 development |
 | 环境与独立性 | 固定 `https://testagent.xspaceagi.com`；发行资源全部内置并逐文件核对，无 DCloudDebugServe，`ipatype=2`；签名宿主拒绝恢复遗留生产电话身份 |
 | 实机与生产 | 本轮没有安装、拨号或更改手机设置；没有上传、部署或改动生产配置。完整后台/无进程 APNs 仍待后端与两台 iPhone 联调 |
 
@@ -254,7 +254,7 @@ IPA：`out/voip-business-packages/Nuwax-VoIP-Test-20261117-113500.ipa`，67,616,
 
 ### 15:15 iPhone 16 覆盖安装与启动核对
 
-按用户要求将上述同一 IPA 覆盖安装到 LLD16（iPhone 16），设备回读确认 `com.nuwax.app`、女娲Nuwax、1.3.6（136），安装回执成功。首次启动被锁屏拒绝；用户解锁后启动成功，进程回读确认存活。本次仅安装与启动，没有发起新通话。
+按用户要求将上述同一 IPA 覆盖安装到 LLD16（iPhone 16），设备回读确认 `com.nuwax.app`、女娲伙伴、1.3.6（136），安装回执成功。首次启动被锁屏拒绝；用户解锁后启动成功，进程回读确认存活。本次仅安装与启动，没有发起新通话。
 
 发现该手机仍保留 11 月 16 日 HBuilderX 的开发页面代码缓存；先备份旧 `www`，再只将 `Documents/uni-app-x/apps/__UNI__8BF05E4/www` 替换为本 IPA 内置资源，没有卸载、清数据或操作相邻 `wxstorage`。设备回读的 `app-service.js`（6,697,428 字节）与 IPA 内文件 SHA-256 完全相同，测试环境配置随本次资源生效。此操作不涉及生产配置或 APNs 发送。
 
@@ -420,7 +420,7 @@ iPhone 加号面板曾出现能力日志 enabled=true、原生布局只显示文
 - [业务接入说明](voip-business-integration.md)为当前对接入口；正式协议改为 RTC rooms/tokens、IM voip 消息和 3007 事件，原生控制 WS 独立于宿主聊天连接。
 - `pnpm voip:test` 56 项通过；全量 804 通过 / 37 项既有失败，相对合并后基线没有新增失败。
 - HBuilderX 5.34 Android 完整 App 编译、iOS 完整资源导出、Swift 6 原生桥编译及鸿蒙未签名 HAP 构建通过。
-- Android 完整 App 本地 HX 基座已生成，`com.nuwax.app` / 1.3.3（133）/“女娲Nuwax”；包含 debug server、CallStyle/Telecom/UniPush，不含专用测试监听声明或 deviceTest 标记。路径 `out/voip-business-packages/android_debug-20261109-150558.apk`。
+- Android 完整 App 本地 HX 基座已生成，`com.nuwax.app` / 1.3.3（133）/“女娲伙伴”；包含 debug server、CallStyle/Telecom/UniPush，不含专用测试监听声明或 deviceTest 标记。路径 `out/voip-business-packages/android_debug-20261109-150558.apk`。
 - iOS 完整 App 本地 HX 基座签名及动态 framework 依赖检查通过，完整业务资源和 7 个 UTS 模块，含 DebugServe/LiveKit/ESP/scopeparser，ipatype=1，无测试标记。路径 `out/voip-business-packages/iOS_debug-latest.ipa`。
 - iPhone 16 后续已接回，覆盖安装完整 App，16:21 HBuilderX local 自定义基座模式完成同步和启动，16:26 同账号呼叫拦截热更新成功；设备 app-service.js 与当前开发产物 SHA-256 一致。镜像确认消息页、联系人与“我的”1.3.3 正常。
 - 16:35 按用户最新要求，安卓接回并覆盖为同分支 VoIP 完整业务版，覆盖前确认签名一致，未卸载或清数据。HX 编译、安装、同步与 App Show 日志通过；安装后 APK 确认 native 来电 Activity/通话服务存在，专用测试监听和 deviceTest 标记不存在。普通发布包不作为此次 VoIP 测试包。

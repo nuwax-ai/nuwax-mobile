@@ -217,11 +217,11 @@ MARsPolicyManager.forceRunPolicyForRecentKill(int policy, String pkg)
 
 ```
 设置 → 电池和设备维护 → 电池 → 后台使用限制
-  → 把「女娲Nuwax」放进「从不休眠的应用」
+  → 把「女娲伙伴」放进「从不休眠的应用」
 
 或
 
-设置 → 应用程序 → 女娲Nuwax → 电池 → 选「不受限制」/ 打开「允许后台活动」
+设置 → 应用程序 → 女娲伙伴 → 电池 → 选「不受限制」/ 打开「允许后台活动」
 ```
 
 授权后实测恢复为 `remove task`，STICKY 在 **1.04 秒**后拉活进程：

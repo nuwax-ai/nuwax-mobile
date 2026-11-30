@@ -43,6 +43,9 @@ internal class VoipNativeCallView(
         private val SUCCESS = Color.rgb(22, 184, 102)
         private val STATUS = Color.rgb(196, 210, 202)
         private val ACTIVE = Color.rgb(50, 214, 138)
+        private val HINT_FILL = Color.argb(230, 247, 248, 248)
+        private val HINT_TEXT = Color.rgb(35, 38, 37)
+        private val HINT_DETAIL = Color.rgb(103, 108, 106)
     }
 
     private val compact = resources.configuration.screenHeightDp < 450
@@ -79,6 +82,23 @@ internal class VoipNativeCallView(
     }
     private val status = label(15f, LABEL).apply { maxLines = 2 }
     private val meetingNumber = label(15f, LABEL).apply { visibility = GONE }
+    private val hintTitle = label(14f, HINT_TEXT).apply {
+        gravity = Gravity.START
+        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        maxLines = 1
+    }
+    private val hintDetail = label(12f, HINT_DETAIL).apply {
+        gravity = Gravity.START
+        maxLines = 1
+    }
+    private val meetingHint = LinearLayout(context).apply {
+        orientation = LinearLayout.VERTICAL
+        visibility = GONE
+        background = rounded(HINT_FILL, 12)
+        setPadding(dp(14), dp(10), dp(14), dp(10))
+        addView(hintTitle, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+        addView(hintDetail, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply { topMargin = dp(3) })
+    }
     private val statusDot = View(context).apply { importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO }
     private val identity = LinearLayout(context).apply {
         orientation = LinearLayout.VERTICAL
@@ -137,6 +157,9 @@ internal class VoipNativeCallView(
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
             addView(header(minimize), LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, dp(48)))
+            addView(meetingHint, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+                marginStart = dp(16); marginEnd = dp(16); topMargin = dp(6); bottomMargin = dp(4)
+            })
             addView(identity, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
             addView(View(context), LinearLayout.LayoutParams(1, 0, 1f))
             val dockWidth = resources.configuration.screenWidthDp.coerceIn(1, 420)
@@ -199,6 +222,18 @@ internal class VoipNativeCallView(
             active -> "%02d:%02d".format(seconds / 60, seconds % 60)
             ringing -> VoipBridge.label(if (incoming) "incoming" else "dialing")
             else -> VoipBridge.label("connecting")
+        }
+        val mediaHintTitle = value.optString("mediaHintTitle")
+        val mediaHintDetail = value.optString("mediaHintDetail")
+        meetingHint.visibility = if (mediaHintTitle.isNotEmpty() || mediaHintDetail.isNotEmpty()) VISIBLE else GONE
+        hintTitle.text = mediaHintTitle
+        hintTitle.visibility = if (mediaHintTitle.isNotEmpty()) VISIBLE else GONE
+        hintDetail.text = mediaHintDetail
+        hintDetail.visibility = if (mediaHintDetail.isNotEmpty()) VISIBLE else GONE
+        meetingHint.contentDescription = listOf(mediaHintTitle, mediaHintDetail).filter { it.isNotEmpty() }.joinToString("，")
+        (meetingHint.layoutParams as? LinearLayout.LayoutParams)?.let {
+            val end = dp(if (hasVideo) 126 else 16)
+            if (it.marginEnd != end) { it.marginEnd = end; meetingHint.layoutParams = it }
         }
         val showVideo = !meeting && !ringing && hasVideo
         val showRemoteVideo = showVideo && value.optBoolean("remoteVideo")

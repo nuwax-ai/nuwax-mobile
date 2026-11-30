@@ -152,6 +152,28 @@ describe('Harmony meeting native stage', () => {
     expect(host.controller.runJavaScript).not.toHaveBeenCalled();
   });
 
+  it('opens the host microphone once after the first connection through the native permission path', async () => {
+    const { session, permissions } = nativeStage();
+    session.attach({ applicationInfo: { accessTokenId: 43 } });
+    session.host.ready = true;
+    session.connect('wss://room.test', 'seat-token', true);
+    const id = session.id;
+
+    session.receive({ type: 'state', id, connection: 'connected', micAllowed: true });
+    await settle();
+
+    expect(permissions.requestPermissionsFromUser).toHaveBeenCalledWith(expect.anything(), ['ohos.permission.MICROPHONE']);
+    const calls = session.host.controller.runJavaScript.mock.calls.map((call: unknown[]) => String(call[0]));
+    expect(calls.some((script: string) => script.includes('"type":"mic"') && script.includes('"on":true'))).toBe(true);
+
+    session.receive({ type: 'state', id, connection: 'reconnecting', micAllowed: true });
+    session.receive({ type: 'state', id, connection: 'connected', micAllowed: true });
+    await settle();
+    const retried = session.host.controller.runJavaScript.mock.calls.map((call: unknown[]) => String(call[0]))
+      .filter((script: string) => script.includes('"type":"mic"') && script.includes('"on":true'));
+    expect(retried).toHaveLength(1);
+  });
+
   it('ignores a stale unmount and disposes the detached frame only after the SDK confirms leave', async () => {
     const { session, stages } = nativeStage();
     const old = session.attach({});

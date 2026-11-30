@@ -82,6 +82,8 @@ export class MeetingStageSession {
   static controlError: string = ''
   static mic: boolean = false
   static micAllowed: boolean = false
+  /** 首次连上房间后是否自动开麦；执行一次即清除，重连不会覆盖用户的手动静音。 */
+  private static initialMicOn: boolean = false
   static cameraAllowed: boolean = false
   private static remoteAudio: boolean = false
   private static backgroundOwner: string = ''
@@ -156,8 +158,9 @@ export class MeetingStageSession {
     host?.dispose()
   }
 
-  static connect(url: string, token: string): void {
+  static connect(url: string, token: string, micOn: boolean = false): void {
     MeetingStageSession.disconnect()
+    MeetingStageSession.initialMicOn = micOn
     MeetingStageSession.connection = 'connecting'
     const command = new Command()
     command.type = 'connect'
@@ -248,6 +251,7 @@ export class MeetingStageSession {
     MeetingStageSession.error = ''
     MeetingStageSession.controlError = ''
     MeetingStageSession.mic = false
+    MeetingStageSession.initialMicOn = false
     MeetingStageSession.micAllowed = false
     MeetingStageSession.cameraAllowed = false
     MeetingStageSession.remoteAudio = false
@@ -466,6 +470,12 @@ export class MeetingStageSession {
       MeetingStageSession.camera = event.camera === true
       MeetingStageSession.micAllowed = event.micAllowed === true
       MeetingStageSession.cameraAllowed = event.cameraAllowed === true
+      // 初始开麦仍走 control：由 ArkTS 先校验发布权限并申请系统麦克风授权，
+      // 不让 ArkWeb 直接绕过原生权限链路。清标记后，断线重连不会擅自重开麦。
+      if (becameConnected && MeetingStageSession.initialMicOn) {
+        MeetingStageSession.initialMicOn = false
+        MeetingStageSession.control('mic', true)
+      }
       MeetingStageSession.level = event.level ?? 0
       MeetingStageSession.raised = event.raised === true
       MeetingStageSession.remoteSpeaker = event.remoteSpeaker ?? ''

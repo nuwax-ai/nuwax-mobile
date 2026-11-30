@@ -25,7 +25,7 @@ function harness({ platform = 'APP-IOS', configThrows = false, coreThrows = fals
   preData = { active: true }, tokenData = {} } = {}) {
   const raw = readFileSync(new URL('../utils/meeting/meetingMedia.uts', import.meta.url), 'utf8');
   const source = forPlatform(raw, platform).replace(/^import[\s\S]*?;\s*$/gm, '');
-  const timers = new Map(), logs = [], operations = [], presentations = [], navigations = [];
+  const timers = new Map(), logs = [], operations = [], connectDevices = [], presentations = [], navigations = [];
   let restoreRequested = false, persistentRestore = false;
   let restoreAcks = 0;
   let pageReady = true, navigationFails = false, deferNavigation = false, voipActive = false;
@@ -49,8 +49,9 @@ function harness({ platform = 'APP-IOS', configThrows = false, coreThrows = fals
     apiResData: response => response.data,
     meetingShareReleaseEndpoint: room => 'https://api.test/rooms/' + room + '/release',
     livekitIsSupported: () => true, livekitSdkVersion: () => '2.19.0|probe=ios-share-20261121-p2',
-    livekitConnect() {
+    livekitConnect(_url, _token, _room, _displayName, micOn, cameraOn) {
       operations.push('connect');
+      connectDevices.push({ micOn, cameraOn });
       if (coreThrows) throw new Error('native failure');
       configured = false; // Android 原生 connect 会清理上一场配置。
     },
@@ -134,8 +135,8 @@ function harness({ platform = 'APP-IOS', configThrows = false, coreThrows = fals
   const context = vm.createContext(globals);
   vm.runInContext(stripTypeScriptTypes(source).replace(/^export /gm, ''), context);
   return {
-    api: context, operations, logs, presentations, navigations, backDeltas,
-    join: () => context.meetingMediaConnect({ room: '123456789', displayName: 'Test', passcode: '' }),
+    api: context, operations, connectDevices, logs, presentations, navigations, backDeltas,
+    join: (micOn = true) => context.meetingMediaConnect({ room: '123456789', displayName: 'Test', passcode: '', micOn }),
     complete() { connected = true; for (const callback of [...timers.values()]) callback(); },
     claims: () => claims,
     releases: () => releases,
@@ -157,6 +158,19 @@ function harness({ platform = 'APP-IOS', configThrows = false, coreThrows = fals
     navigationSucceeded(method) { navigationObservers.get(method).success({}); },
   };
 }
+
+test('媒体连接把按角色决定的入会麦克风状态传给原生层', async () => {
+  const host = harness();
+  await host.join(true);
+  assert.deepEqual(host.connectDevices, [{ micOn: true, cameraOn: false }]);
+
+  const participant = harness();
+  await participant.join(false);
+  assert.deepEqual(participant.connectDevices, [{ micOn: false, cameraOn: false }]);
+
+  const page = readFileSync(new URL('../subpackages/pages/im-meeting/im-meeting-room.uvue', import.meta.url), 'utf8');
+  assert.match(page, /options\.micOn\s*=\s*isHost\.value/);
+});
 
 for (const platform of ['APP-IOS', 'APP-ANDROID']) test(`${platform} 旧基座缺少后台方法：原有聊天、举手和共享仍可用`, async () => {
   const h = harness({ platform, configThrows: true });

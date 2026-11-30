@@ -849,3 +849,21 @@ test('iOS 会议音频按钮以原生启麦和路由的实际结果为准', asyn
   assert.equal(h.api.meetingMediaState().micOn, true);
   assert.equal(h.api.meetingMediaState().speakerOn, false);
 });
+
+test('会议结束返回聊天页时邀请卡片会立即重查状态', () => {
+  const card = readFileSync(new URL('../pages/message/components/chat-meeting-invite-card.uvue', import.meta.url), 'utf8');
+  assert.match(card, /eventBus\.on\(IM_MEETING_CHANGED_EVENT, onMeetingChanged\)/,
+    '卡片未订阅会议变更，子页结束会议后仍会显示“加入会议”');
+  assert.match(card, /eventBus\.off\(IM_MEETING_CHANGED_EVENT, onMeetingChanged\)/,
+    '卡片卸载时必须注销会议变更订阅');
+  assert.match(card, /onMeetingChanged[^=]*=.+loadRoomStatus\(\)/s,
+    '会议变更回调必须重新查询服务端房间状态');
+
+  const chat = readFileSync(new URL('../pages/message/components/chat-view.uvue', import.meta.url), 'utf8');
+  const showStart = chat.indexOf('  function onPageShow(): void {');
+  assert.notEqual(showStart, -1);
+  const showEnd = chat.indexOf('\n  function onPageHide(): void {', showStart);
+  assert.notEqual(showEnd, -1);
+  assert.match(chat.slice(showStart, showEnd), /eventBus\.emit\(IM_MEETING_CHANGED_EVENT, \{\}\)/,
+    '返回聊天页必须补发会议变更，覆盖服务端状态延迟可见');
+});

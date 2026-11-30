@@ -732,8 +732,8 @@
     apiImMeetingUpdatePermissions,
     apiImMeetingUpdateRoomSettings,
   } from "@/servers/imMeeting";
-  import { apiImContacts, apiImConvMembersAll, apiImWhoami } from "@/servers/im";
-  import { apiImSendMeetingInviteSignal } from "@/servers/imCall";
+  import { apiImContacts, apiImConvMembersAll, apiImCreateP2pConversation, apiImWhoami } from "@/servers/im";
+  import { apiImSendMeetingInvite, apiImSendMeetingInviteSignal } from "@/servers/imCall";
   import { apiResCode, apiResData, apiResMessage } from "@/utils/apiResponse";
   import { emptyI18nParams, t as translateFn, toI18nParams } from "@/utils/i18n";
   import { getCachedMyInfo, setCachedMyInfo } from "@/utils/im/myInfoCache";
@@ -2876,70 +2876,111 @@
     }
     // 先快照：后面会清空选中态，失败名单/提示还要用这一批人的名字。
     const selected = inviteSelected.value;
-    const ids: string[] = [];
+    const humanIds: string[] = [];
+    const agents: MeetingInviteContact[] = [];
     for (let i = 0; i < selected.length; i++) {
-      ids.push(selected[i].userId);
+      if (selected[i].isAgent) {
+        agents.push(selected[i]);
+      } else {
+        humanIds.push(selected[i].userId);
+      }
     }
     let sent = 0;
+    let humanSent = 0;
+    let agentSent = 0;
     let targetDevices = 0;
     const failed: string[] = [];
     try {
-      // ★★2026-11-28 对齐 PC：一次 calls/meeting-invite ⇒ 一帧 3007 meeting:invite，
-      //   不建会话、不落消息；被邀请人在线就直接弹邀请条（非好友 / 同群成员也能收到）。
-      //   整批共用一个 inviteId（标识这一次邀请动作），被拒的人不报错、回 rejectedUserIds。
-      const res = await apiImSendMeetingInviteSignal(
-        ids,
-        roomRaw.value,
-        titleRaw.value.length > 0 ? titleRaw.value : roomRaw.value,
-        "audio",
-        false,
-        generateUUID(),
-        passcodeState.value == "value" ? passcodeValue.value : "",
-      );
-      if (apiResCode(res) != SUCCESS_CODE) {
-        for (let i = 0; i < selected.length; i++) {
-          failed.push(selected[i].displayName);
-        }
-      } else {
-        const raw = apiResData<any>(res);
-        const data = raw != null ? (raw as UTSJSONObject) : null;
-        if (data != null) {
-          // ★getArray 是 UTSJSONObject 的官方取值方式：JSON 数组在 Android 是 UTSJSONArray，
-          //   直接 as any[] 有 CCE 风险。
-          const invited = data.getArray("invitedUserIds");
-          if (invited != null) {
-            sent = invited.length;
-          }
-          const rejectedIds = data.getArray("rejectedUserIds");
-          if (rejectedIds != null) {
+      const title = titleRaw.value.length > 0 ? titleRaw.value : roomRaw.value;
+      const passcode = passcodeState.value == "value" ? passcodeValue.value : "";
+      // 真人仍走 3007 响铃；智能体没有客户端长连接，不能放进这一批。
+      if (humanIds.length > 0) {
+        try {
+          const res = await apiImSendMeetingInviteSignal(
+            humanIds,
+            roomRaw.value,
+            title,
+            "audio",
+            false,
+            generateUUID(),
+            passcode,
+          );
+          if (apiResCode(res) != SUCCESS_CODE) {
             for (let i = 0; i < selected.length; i++) {
-              const uid = selected[i].userId;
-              let hit = false;
-              for (let k = 0; k < rejectedIds.length; k++) {
-                if (`${rejectedIds[k]}` == uid) {
-                  hit = true;
-                  break;
+              if (!selected[i].isAgent) failed.push(selected[i].displayName);
+            }
+          } else {
+            const raw = apiResData<any>(res);
+            const data = raw != null ? (raw as UTSJSONObject) : null;
+            if (data != null) {
+              const invited = data.getArray("invitedUserIds");
+              if (invited != null) humanSent = invited.length;
+              const rejectedIds = data.getArray("rejectedUserIds");
+              if (rejectedIds != null) {
+                for (let i = 0; i < selected.length; i++) {
+                  if (selected[i].isAgent) continue;
+                  const uid = selected[i].userId;
+                  let hit = false;
+                  for (let k = 0; k < rejectedIds.length; k++) {
+                    if (`${rejectedIds[k]}` == uid) {
+                      hit = true;
+                      break;
+                    }
+                  }
+                  if (hit) failed.push(selected[i].displayName);
                 }
               }
-              if (hit) {
-                failed.push(selected[i].displayName);
+              const devices = data["targetDevices"];
+              if (devices != null) {
+                const parsed = parseInt(`${devices}`, 10);
+                if (!isNaN(parsed)) targetDevices = parsed;
               }
             }
           }
-          const devices = data["targetDevices"];
-          if (devices != null) {
-            const parsed = parseInt(`${devices}`, 10);
-            if (!isNaN(parsed)) {
-              targetDevices = parsed;
-            }
+        } catch (_error) {
+          for (let i = 0; i < selected.length; i++) {
+            if (!selected[i].isAgent) failed.push(selected[i].displayName);
           }
           const pushDevices = parseInt(`${data["pushDevices"] ?? 0}`, 10);
           if (!isNaN(pushDevices)) targetDevices += pushDevices;
         }
       }
+      // 智能体沿用原来的消息邀请：逐人建/取单聊并发送 meeting_invite。
+      for (let i = 0; i < agents.length; i++) {
+        const agent = agents[i];
+        try {
+          const convRes = await apiImCreateP2pConversation(agent.userId, "", true, true);
+          const convRaw = apiResData<any>(convRes);
+          const convObj = convRaw != null ? (convRaw as UTSJSONObject) : null;
+          const convId = convObj != null ? readStr(convObj, "convId") : "";
+          if (apiResCode(convRes) != SUCCESS_CODE || convId.length == 0) {
+            failed.push(agent.displayName);
+            continue;
+          }
+          const msgRes = await apiImSendMeetingInvite(
+            convId,
+            generateUUID(),
+            roomRaw.value,
+            title,
+            "audio",
+            false,
+            false,
+            generateUUID(),
+            passcode,
+          );
+          if (apiResCode(msgRes) == SUCCESS_CODE) {
+            agentSent += 1;
+          } else {
+            failed.push(agent.displayName);
+          }
+        } catch (_error) {
+          failed.push(agent.displayName);
+        }
+      }
+      sent = humanSent + agentSent;
     } catch (_error) {
       for (let i = 0; i < selected.length; i++) {
-        failed.push(selected[i].displayName);
+        if (failed.indexOf(selected[i].displayName) < 0) failed.push(selected[i].displayName);
       }
     } finally {
       inviteSending.value = false;
@@ -2950,9 +2991,9 @@
     if (sent == 0 && failed.length == 0) {
       message = t("Mobile.Meeting.inviteesFailed");
     } else if (failed.length == 0) {
-      // 在线端与 VoIP 接收端均为空时提示未能通知到人，
-      //   不会响铃 —— 不能报「已邀请成功」。
-      if (targetDevices == 0) {
+      // ★3007 不落库、无离线推送：targetDevices=0 说明这些人当前一个端都不在线，
+      //   不会响铃。智能体走落库消息，不受这个计数影响。
+      if (humanSent > 0 && agentSent == 0 && targetDevices == 0) {
         const po = new Map<string, string | number>();
         po.set("count", sent);
         message = tOf("Mobile.Meeting.inviteesOffline", po);

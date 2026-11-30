@@ -16,6 +16,7 @@ vi.stubGlobal('uni', {
 
 import {
   startForegroundCallAlert,
+  startMeetingForegroundCallAlert,
   stopForegroundCallAlert,
   stopMeetingForegroundCallAlert,
 } from '../../utils/im/foregroundCallAlert.uts';
@@ -28,8 +29,23 @@ beforeEach(() => {
 });
 
 describe('meeting foreground ringtone cleanup', () => {
+  it('does not replay the same invitation when the banner remounts on another page', () => {
+    startMeetingForegroundCallAlert('invite-1');
+    startMeetingForegroundCallAlert('invite-1');
+
+    expect(player.play).toHaveBeenCalledOnce();
+  });
+
+  it('plays a newer invitation after it replaces the previous one', () => {
+    startMeetingForegroundCallAlert('invite-1');
+    startMeetingForegroundCallAlert('invite-2');
+
+    expect(player.play).toHaveBeenCalledTimes(2);
+  });
+
   it('stops a meeting-owned loop synchronously', () => {
     startForegroundCallAlert('meeting-banner-page');
+    player.stop.mockClear();
     stopMeetingForegroundCallAlert();
     expect(player.stop).toHaveBeenCalledOnce();
   });

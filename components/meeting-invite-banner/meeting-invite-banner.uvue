@@ -30,7 +30,7 @@
 <script setup lang="uts">
 import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import { meetingInviteBanner, hideMeetingInviteBanner } from "@/utils/im/meetingInviteBanner";
-import { startForegroundCallAlert, stopForegroundCallAlert } from "@/utils/im/foregroundCallAlert";
+import { startMeetingForegroundCallAlert, stopMeetingForegroundCallAlert } from "@/utils/im/foregroundCallAlert";
 import { apiImMeetingInviteHandled, apiImMeetingPublicRoomSafe } from "@/servers/imMeeting";
 import { SUCCESS_CODE } from "@/constants/codes.constants";
 import { apiResCode, apiResData } from "@/utils/apiResponse";
@@ -50,12 +50,7 @@ import { markIosMeetingInviteHandled } from "@/features/voip/integration";
 import { markNativeMeetingInviteHandled } from "@/features/voip/integration";
 // #endif
 
-const props = defineProps<{ inDialog?: boolean }>();
-let enabled = true;
-// #ifdef APP-IOS
-enabled = props.inDialog == true;
-// #endif
-const visible = computed((): boolean => enabled && meetingInviteBanner.value != null);
+const visible = computed((): boolean => meetingInviteBanner.value != null);
 const ignoreText = computed((): string => t("Mobile.Voip.meetingIgnore", emptyI18nParams(), ""));
 const joinText = computed((): string => t("Mobile.Meeting.enterRoom", emptyI18nParams(), ""));
 const mediaRevision = ref<number>(0);
@@ -80,8 +75,6 @@ let hideTimer = 0;
 const ROOM_POLL_INTERVAL_MS = 20_000;
 let roomPollTimer = 0;
 let roomPollRequest = 0;
-const alertOwner = "meeting-banner-" + Date.now() + "-" + Math.floor(Math.random() * 1000000);
-
 try {
   const info = uni.getWindowInfo();
   topPx.value = (info.statusBarHeight ?? 0) + 8;
@@ -191,7 +184,6 @@ async function pollRoomStatus(): Promise<void> {
 }
 
 function syncInvite(): void {
-  if (!enabled) return;
   clearTimer();
   stopRoomPoll();
   const request = ++avatarRequest;
@@ -199,7 +191,7 @@ function syncInvite(): void {
   // 换了一条邀请：头像失败标记跟着复位，避免上一个人的失败状态遮住新头像
   avatarFailed.value = false;
   if (meetingInviteBanner.value == null) {
-    stopForegroundCallAlert(alertOwner);
+    stopMeetingForegroundCallAlert();
     return;
   }
   let visibleFor = 60_000;
@@ -208,7 +200,7 @@ function syncInvite(): void {
   if (expiresAt.length > 0) {
     visibleFor = Math.min(visibleFor, parseFloat(expiresAt) - Date.now());
     if (!(visibleFor > 0)) {
-      stopForegroundCallAlert(alertOwner);
+      stopMeetingForegroundCallAlert();
       hideMeetingInviteBanner();
       return;
     }
@@ -229,7 +221,7 @@ function syncInvite(): void {
     }
   }
   // 正在通话/开会时邀请仍要看得见，但不能抢占音频焦点或叠加铃声。
-  if (!mediaBusy.value) startForegroundCallAlert(alertOwner);
+  if (!mediaBusy.value) startMeetingForegroundCallAlert(field("inviteId"));
   hideTimer = setTimeout(() => {
     hideMeetingInviteBanner();
   }, visibleFor);
@@ -242,30 +234,29 @@ function syncInvite(): void {
 watch(meetingInviteBanner, () => { syncInvite(); });
 watch(mediaBusy, (busy: boolean): void => {
   if (busy) {
-    stopForegroundCallAlert(alertOwner);
+    stopMeetingForegroundCallAlert();
   } else if (visible.value) {
-    startForegroundCallAlert(alertOwner);
+    startMeetingForegroundCallAlert(field("inviteId"));
   }
 });
 
 const onMediaChanged = (_payload: any): void => {
   mediaRevision.value += 1;
-  if (mediaBusy.value) stopForegroundCallAlert(alertOwner);
+  if (mediaBusy.value) stopMeetingForegroundCallAlert();
 };
 
 onMounted(() => {
-  if (!enabled) return;
   eventBus.on(MEETING_MEDIA_CHANGED_EVENT, onMediaChanged);
   syncInvite();
 });
 
 onUnmounted(() => {
-  if (!enabled) return;
   eventBus.off(MEETING_MEDIA_CHANGED_EVENT, onMediaChanged);
   avatarRequest++;
   clearTimer();
   stopRoomPoll();
-  stopForegroundCallAlert(alertOwner);
+  // 页面跳转会换成栈顶页面的横幅实例，但邀请仍是同一条；振铃由 inviteId 级
+  // owner 持有，不能跟随组件实例卸载，否则新页面挂载时会从头播放。
 });
 
 function dismiss(): void {
@@ -317,9 +308,14 @@ function join(): void {
 <style>
 .meeting-invite-banner {
   position: fixed;
+  /* #ifdef APP-IOS */
+  /* iOS fixed 视图会生成覆盖页面的原生命中层；页内绝对定位只占横幅自身区域。 */
+  position: absolute;
+  /* #endif */
   left: 20rpx;
   right: 20rpx;
   z-index: 99999;
+  pointer-events: auto;
   display: flex;
   flex-direction: row;
   align-items: center;

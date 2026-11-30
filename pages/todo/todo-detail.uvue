@@ -105,9 +105,15 @@
         </view>
       </view>
     </scroll-view>
-    <!-- 未完成时确认完成；自己已完成时撤销。群里只查阅的人不显示 -->
-    <view v-if="showFooter" class="detail__footer">
-      <view class="detail__done" :class="submitting ? 'detail__done--busy' : ''" hover-class="detail__done--hover" @click="onFooterTap">
+    <!-- 群待办可发到当前群；未完成时确认完成，自己已完成时撤销。群里只查阅的人不给完成 -->
+    <view v-if="showSendChat || showFooter" class="detail__footer">
+      <view v-if="showSendChat" class="detail__send" :class="sendingChat ? 'detail__send--busy' : ''" hover-class="detail__send--hover" @click="sendToChat">
+        <text class="detail__send-text">{{ t("Mobile.Discover.todoSendToChat") }}</text>
+      </view>
+      <view v-if="reopenWhole" class="detail__send" :class="submitting ? 'detail__send--busy' : ''" hover-class="detail__send--hover" @click="onFooterTap">
+        <text class="detail__send-text">{{ t("Mobile.Discover.todoRevokeDone") }}</text>
+      </view>
+      <view v-else-if="showFooter" class="detail__done" :class="submitting ? 'detail__done--busy' : ''" hover-class="detail__done--hover" @click="onFooterTap">
         <view v-if="submitting" class="detail__spin" :style="spinStyle"></view>
         <text class="detail__done-text">{{ canRevoke ? t("Mobile.Discover.todoRevokeMine") : t("Mobile.Discover.todoConfirmDone") }}</text>
       </view>
@@ -162,7 +168,8 @@
   import { openRemoteFileUrl } from "@/utils/authProtectedFileUrl.uts";
   // #endif
   import { apiCalendarCancel, apiCalendarDetail, apiCalendarReopen } from "@/servers/calendar/calendar.uts";
-  import { apiImConvDetail } from "@/servers/im.uts";
+  import { apiImConvDetail, apiImSendCardMsg } from "@/servers/im.uts";
+  import { generateUUID } from "@/utils/common";
   import { CalendarIdReq } from "@/types/interfaces/calendar";
   import { CalendarCompleteModeEnum, CalendarEventStatusEnum, CalendarRemindTypeEnum } from "@/types/enums/calendar";
   import { getMyUserIdSync } from "@/utils/imNoticeBar";
@@ -194,6 +201,8 @@
   const submitting = ref<boolean>(false);
   const canComplete = ref<boolean>(false);
   const canRevoke = ref<boolean>(false);
+  /** 我创建的待办已整条完成，底部显示「撤销完成」。 */
+  const reopenWhole = ref<boolean>(false);
   const submitLocked = ref<boolean>(false);
   const sourceName = ref<string>("");
   const spinDeg = ref<number>(0);
@@ -206,6 +215,10 @@
   const isParticipant = ref<boolean>(false);
   const isGroupAdmin = ref<boolean>(false);
   const fromGroup = ref<boolean>(false);
+  const groupConvId = ref<string>("");
+  const sendingChat = ref<boolean>(false);
+  let priorityLevel = "";
+  let eventStatus = "";
   const completeMode = ref<string>("");
   const completeScope = ref<string>("");
   const pendingNames = ref<string>("");
@@ -232,9 +245,20 @@
     return isCreator.value || isGroupAdmin.value;
   });
 
-  /** 群待办里，既不是参与人也不是群管理员时只能查阅，不给完成或撤销。 */
+  /** 只有带群会话号的待办才能发回当前群。 */
+  const showSendChat = computed((): boolean => {
+    return ready.value && groupConvId.value.length > 0;
+  });
+
+  /** 群待办里，既不是参与人也不是群管理员时只能查阅，不给完成或撤销。创建人仍可重新打开已完成的待办。 */
   const showFooter = computed((): boolean => {
-    if (!ready.value || (!canComplete.value && !canRevoke.value)) {
+    if (!ready.value) {
+      return false;
+    }
+    if (reopenWhole.value) {
+      return true;
+    }
+    if (!canComplete.value && !canRevoke.value) {
       return false;
     }
     if (fromGroup.value && !isParticipant.value && !isGroupAdmin.value) {
@@ -846,6 +870,21 @@
     return "";
   }
 
+  /** 群会话 ID 只保留连续数字，避免把非法值写进消息体。 */
+  function unsignedDigits(text: string): string {
+    const trimmed = text.trim();
+    if (trimmed.length == 0 || trimmed == "null" || trimmed == "undefined") {
+      return "";
+    }
+    for (let i = 0; i < trimmed.length; i++) {
+      const ch = trimmed.charAt(i);
+      if (ch < "0" || ch > "9") {
+        return "";
+      }
+    }
+    return trimmed;
+  }
+
   function applyDetail(obj: UTSJSONObject): void {
     const myId = getMyUserIdSync();
     title.value = readText(obj, "title");
@@ -871,7 +910,9 @@
     const endTime = readText(obj, "endTime");
     const startTime = readText(obj, "startTime");
     dueText.value = dueLabel(endTime.length > 0 ? endTime : startTime, readBool(obj, "allDay"));
-    priorityText.value = priorityLabel(readText(obj, "priority"));
+    priorityLevel = readText(obj, "priority");
+    priorityText.value = priorityLabel(priorityLevel);
+    eventStatus = status;
     completeText.value = completeLabel(readText(obj, "completeMode"));
     if (!readBool(obj, "remindEnabled")) {
       remindText.value = t("Mobile.Discover.scheduleRemindNone");
@@ -986,8 +1027,13 @@
     submitPeople.value = submittedNames.length;
     isCreator.value = myId.length > 0 && creatorId == myId;
     isParticipant.value = mineJoined;
+    reopenWhole.value = false;
     if (status == `${CalendarEventStatusEnum.CANCELED}`) {
       canRevoke.value = false;
+    } else if (status == `${CalendarEventStatusEnum.COMPLETED}` && isCreator.value) {
+      canComplete.value = false;
+      canRevoke.value = true;
+      reopenWhole.value = true;
     } else if (mineDone) {
       canComplete.value = false;
       canRevoke.value = true;
@@ -995,6 +1041,7 @@
       canRevoke.value = false;
     }
     const convId = readText(obj, "groupConvId");
+    groupConvId.value = unsignedDigits(convId);
     const groupName = groupDisplayName(obj);
     sourceName.value = groupName;
     const inGroup = convId.length > 0 || groupName.length > 0;
@@ -1030,6 +1077,133 @@
     }
     assigneeLine.value = line;
     ready.value = true;
+  }
+
+  function chipText(key: string, value: string): string {
+    const params = new Map<string, string | number>();
+    params.set("when", value);
+    return translateFn(key, toI18nParams(params), "");
+  }
+
+  /** 卡片底部写其他责任人。只有自己时再退回全部名字。 */
+  function cardAssigneeText(): string {
+    const me = t("Mobile.Discover.todoAssigneeMe");
+    const current = people.value;
+    let others = "";
+    let all = "";
+    for (let i = 0; i < current.length; i++) {
+      const name = current[i].name.trim();
+      if (name.length == 0) {
+        continue;
+      }
+      if (all.length > 0) {
+        all = all + "、";
+      }
+      all = all + name;
+      if (name == me) {
+        continue;
+      }
+      if (others.length > 0) {
+        others = others + "、";
+      }
+      others = others + name;
+    }
+    if (others.length > 0) {
+      return others;
+    }
+    return all;
+  }
+
+  function cardBody(): string {
+    const due = dueText.value.trim();
+    const dueChip = due.length > 0 ? chipText("Mobile.Discover.todoDueLabel", due) : "";
+    let priorityChip = "";
+    if (priorityText.value.length > 0) {
+      priorityChip = t("Mobile.Discover.todoImportant") + " " + priorityText.value;
+    }
+    const completeChip = requireFile.value ? t("Mobile.Discover.todoCardSubmitChip") : "";
+    const statusChip = eventStatus == `${CalendarEventStatusEnum.COMPLETED}` ? t("Mobile.Discover.todoStatusDone") : t("Mobile.Discover.todoStatusOpen");
+    const hot = priorityLevel == "3" ? "true" : "false";
+    return (
+      `{"kind":"todo","title":${JSON.stringify(title.value)},"status":${JSON.stringify(statusChip)},"due":${JSON.stringify(dueChip)},"priority":${JSON.stringify(priorityChip)},"priorityHot":${hot},"complete":${JSON.stringify(completeChip)},"assignee":${JSON.stringify(cardAssigneeText())},"actionUrl":${JSON.stringify("nuwax://todo?id=" + eventId)}}`
+    );
+  }
+
+  function groupChatUrl(): string {
+    let url = "/pages/message/chat?convId=" + groupConvId.value + "&convType=2";
+    const name = sourceName.value.trim();
+    if (name.length > 0) {
+      url = url + "&name=" + encodeURIComponent(name);
+    }
+    return url;
+  }
+
+  function stackedConvId(page: UniPage): string {
+    try {
+      const opts = page.options;
+      if (opts == null || opts["convId"] == null) {
+        return "";
+      }
+      const raw = `${opts["convId"]}`.trim();
+      if (raw.length == 0 || raw == "null" || raw == "undefined") {
+        return "";
+      }
+      return raw;
+    } catch (_error) {
+      return "";
+    }
+  }
+
+  /** 卡片已发到所属群：栈里就是这个群则返回，否则打开该群聊天。 */
+  function openSentGroupChat(): void {
+    const convId = groupConvId.value;
+    const pages = getCurrentPages();
+    for (let i = pages.length - 2; i >= 0; i--) {
+      const page = pages[i];
+      const route = page.route != null ? `${page.route}` : "";
+      if (route != "pages/message/chat" || stackedConvId(page) != convId) {
+        continue;
+      }
+      uni.navigateBack({
+        delta: pages.length - 1 - i,
+        success: () => {},
+        fail: () => {
+          uni.navigateTo({ url: groupChatUrl() });
+        },
+      });
+      return;
+    }
+    uni.navigateTo({ url: groupChatUrl() });
+  }
+
+  /** 把当前群待办以卡片发到所属群，成功后进入该群。 */
+  async function sendToChat(): Promise<void> {
+    if (sendingChat.value || groupConvId.value.length == 0 || eventId.length == 0 || title.value.trim().length == 0) {
+      return;
+    }
+    sendingChat.value = true;
+    try {
+      const res = await apiImSendCardMsg(groupConvId.value, generateUUID(), cardBody());
+      if (apiResCode(res) != SUCCESS_CODE) {
+        const message = apiResMessage(res);
+        uni.showToast({
+          title: message.length > 0 ? message : t("Mobile.Discover.todoSendFailed"),
+          icon: "none",
+        });
+        sendingChat.value = false;
+        return;
+      }
+      uni.showToast({ title: t("Mobile.Discover.todoSentToChat"), icon: "none" });
+      sendingChat.value = false;
+      openSentGroupChat();
+    } catch (error) {
+      const message = apiErrorMessage(error);
+      uni.showToast({
+        title: message.length > 0 ? message : t("Mobile.Discover.todoSendFailed"),
+        icon: "none",
+      });
+      sendingChat.value = false;
+    }
   }
 
   async function loadDetail(): Promise<void> {
@@ -1077,7 +1251,7 @@
     openCompleteSheet();
   }
 
-  /** 撤销自己已完成的部分，重新打开这条待办。 */
+  /** 重新打开待办。整条已完成时由创建人撤销；否则撤销自己已完成的部分。 */
   async function revokeMine(): Promise<void> {
     if (eventId.length == 0 || submitting.value || !canRevoke.value) {
       return;
@@ -1489,6 +1663,30 @@
   .detail__footer {
     padding: 12px 16px 8px;
     background-color: #f7f7f8;
+  }
+
+  .detail__send {
+    height: 48px;
+    margin-bottom: 10px;
+    border-radius: 12px;
+    background-color: #ffffff;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .detail__send--hover {
+    background-color: #f7f7f8;
+  }
+
+  .detail__send--busy {
+    opacity: 0.72;
+  }
+
+  .detail__send-text {
+    font-size: 16px;
+    color: #1f2329;
   }
 
   .detail__done {

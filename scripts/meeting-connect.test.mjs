@@ -867,3 +867,20 @@ test('会议结束返回聊天页时邀请卡片会立即重查状态', () => {
   assert.match(chat.slice(showStart, showEnd), /eventBus\.emit\(IM_MEETING_CHANGED_EVENT, \{\}\)/,
     '返回聊天页必须补发会议变更，覆盖服务端状态延迟可见');
 });
+
+test('会议横幅发现房间结束或被本端处理时同步停止原生系统振铃', () => {
+  const banner = readFileSync(new URL('../components/meeting-invite-banner/meeting-invite-banner.uvue', import.meta.url), 'utf8');
+  const pollStart = banner.indexOf('async function pollRoomStatus(): Promise<void> {');
+  const pollEnd = banner.indexOf('\nfunction syncInvite(): void {', pollStart);
+  assert.notEqual(pollStart, -1);
+  assert.notEqual(pollEnd, -1);
+  assert.match(banner.slice(pollStart, pollEnd), /dismissNativeMeetingInviteForRoom\(room\)/,
+    '会议结束自动收横幅时必须同时停止 Android 原生服务和 iOS CallKit 振铃');
+
+  const handledStart = banner.indexOf('function reportHandled(accepted: boolean): void {');
+  const handledEnd = banner.indexOf('\nfunction reject(): void {', handledStart);
+  assert.notEqual(handledStart, -1);
+  assert.notEqual(handledEnd, -1);
+  assert.match(banner.slice(handledStart, handledEnd), /dismissNativeMeetingInviteForRoom\(room\)/,
+    '加入或忽略邀请时必须同步停止原生系统振铃');
+});

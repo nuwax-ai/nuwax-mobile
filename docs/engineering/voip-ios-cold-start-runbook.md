@@ -52,7 +52,7 @@ git log -3 --oneline
 打开 DCloud 开发者中心，选本应用 `__UNI__8BF05E4` 的 UniPush 2.0 服务；核对其实际关联应用和已有 iOS 凭据。已有普通 APNs 配置先保留。向技术支持提交下面的问题，按实际应用填写，不发私钥：
 
 ```text
-应用：女娲Nuwax；DCloud AppID __UNI__8BF05E4；Bundle ID com.nuwax.app。
+应用：女娲伙伴；DCloud AppID __UNI__8BF05E4；Bundle ID com.nuwax.app。
 现状：使用 uni-app x / HBuilderX 5.34 的现有 UniPush 2.0，普通消息正常。
 目标：真实一对一来电，通过现有唯一 PushKit registry 接原生系统通话。
 

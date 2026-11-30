@@ -1,8 +1,9 @@
 import { readFile, writeFile, mkdir, copyFile, cp, realpath } from 'node:fs/promises';
-import { resolve, relative } from 'node:path';
+import { resolve, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import JSON5 from 'json5';
 import { build } from 'esbuild';
+import { prepareVoipMedia } from './prepare-voip-media.mjs';
 import { pinVoiceQaBridge, stageVoiceQa, verifyVoiceQaTarget } from './voip-native/harmony-voice-qa/stage.mjs';
 
 function prepareEntryAbility(source) {
@@ -38,7 +39,7 @@ function prepareEntryAbility(source) {
 
 const root = await realpath(fileURLToPath(new URL('../', import.meta.url)));
 const project = await realpath(resolve(process.argv[2] ?? `${root}/unpackage/dist/dev/app-harmony`));
-if (!['out/', 'unpackage/'].some(prefix => relative(root, project).startsWith(prefix))) throw new Error('Refusing to modify a project outside this worktree ignored output');
+if (!['out', 'unpackage'].some(dir => relative(root, project).startsWith(dir + sep))) throw new Error('Refusing to modify a project outside this worktree ignored output');
 const voiceQaLibrary = process.env.NUWAX_HARMONY_VOICE_LIBRARY;
 if (voiceQaLibrary) await verifyVoiceQaTarget(root, project);
 const entry = `${project}/entry/src/main`;
@@ -47,7 +48,7 @@ const config = JSON5.parse(await readFile(modulePath, 'utf8'));
 const main = config.module.abilities.find(value => value.name === 'EntryAbility');
 if (!main) throw new Error('EntryAbility not found');
 const abilityPath = await realpath(resolve(entry, main.srcEntry ?? './ets/entryability/EntryAbility.ets'));
-if (!relative(entry, abilityPath).startsWith('ets/')) throw new Error('EntryAbility must be inside the generated entry source directory');
+if (!relative(entry, abilityPath).startsWith('ets' + sep)) throw new Error('EntryAbility must be inside the generated entry source directory');
 const abilitySource = (await readFile(abilityPath, 'utf8')).replace(
   "from '../../../../../uni_modules/nuwax-voip/utssdk/app-harmony/VoipBridge'", "from '@uni_modules/nuwax-voip'");
 const preparedAbility = prepareEntryAbility(abilitySource);
@@ -87,8 +88,8 @@ await mkdir(`${entry}/ets/voip`, { recursive: true });
 await mkdir(`${entry}/ets/pages`, { recursive: true });
 await copyFile(`${source}/NuwaxVoipMediaAbility.ets`, `${entry}/ets/voip/NuwaxVoipMediaAbility.ets`);
 await copyFile(`${source}/NuwaxVoipMedia.ets`, `${entry}/ets/pages/NuwaxVoipMedia.ets`);
-await cp(`${root}/static/app/voip`, `${entry}/resources/rawfile/voip`, { recursive: true });
 const media = `${entry}/resources/rawfile/voip`;
+await prepareVoipMedia(media);
 await copyFile(`${root}/static/ringtones/ringtone.m4a`, `${media}/ringtone.m4a`);
 await cp(`${root}/static/voip/call-icons`, `${media}/call-icons`, { recursive: true });
 await copyFile(`${source}/media.css`, `${media}/harmony.css`);

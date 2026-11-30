@@ -67,7 +67,7 @@ struct NuwaxVoipApnsDevice: Equatable {
         if let cid {
             return ["deviceId": deviceId, "platform": "ios", "pushToken": cid,
                     "iosVoip": ["registrationId": registrationId, "previousRegistrationId": previousRegistrationId,
-                                "action": action]]
+                                "action": action, "meetingSignal": action == "register"]]
         }
         var result = stored
         result["action"] = action

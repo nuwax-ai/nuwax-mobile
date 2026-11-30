@@ -54,9 +54,10 @@ import XCTest
             XCTAssertEqual(body["platform"] as? String, "ios")
             XCTAssertNil(body["token"])
             XCTAssertNil(body["environment"])
-            let registration = try XCTUnwrap(body["iosVoip"] as? [String: String])
-            XCTAssertEqual(registration["registrationId"], old.registrationId)
-            XCTAssertEqual(registration["action"], action)
+            let registration = try XCTUnwrap(body["iosVoip"] as? [String: Any])
+            XCTAssertEqual(registration["registrationId"] as? String, old.registrationId)
+            XCTAssertEqual(registration["action"] as? String, action)
+            XCTAssertEqual(registration["meetingSignal"] as? Bool, action == "register")
         }
         var response: [String: Any] = [
             "deviceId": "phone", "platform": "ios",

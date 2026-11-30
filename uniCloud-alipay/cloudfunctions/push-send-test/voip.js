@@ -159,6 +159,8 @@ function prepareMeetingRingInvitation(body, now = Date.now()) {
 }
 
 exports.prepareMeetingRingInvitation = prepareMeetingRingInvitation
+// 事件版会议（后端离线推送 / 无消息坐标）走同一份校验，index.js 的 handle 需要它。
+exports.prepareMeetingSignal = prepareMeetingSignal
 
 // Event invites use the same VoIP route with an invitation locator in place of message coordinates.
 // ★Event invites have no conversation/message (no convId/msgId), so every native platform must be
@@ -210,7 +212,29 @@ exports.prepareVoipScene = (body, now = Date.now()) => {
     return { call: prepareCallInvitation(body, now) }
   }
   if (source.scene !== 'meeting') return { error: 'invalid voip scene' }
-  if (!locator(source.convId) || !locator(source.msgId) ||
+  // ★★事件版会议（IM 后端离线推送 / 无消息坐标）：`msgId` 一定没有，`convId` 可能只是
+  //   房间标识。旧实现把 msgId 当必填 ⇒ 后端每次会议推送都被 400
+  //   「invalid meeting invitation locator」整条丢弃（真机日志 2026-11-30 22:09）。
+  //   这里按「有 msgId = 消息版 / 无 msgId = 事件版」分流：事件版的定位与响铃字段
+  //   全部随推送下发，校验口径与 prepareMeetingSignal 对齐。
+  if (!locator(source.msgId)) {
+    if (!matches(source.inviteId, /^[A-Za-z0-9._-]{1,128}$/) ||
+        !matches(source.roomName, /^[A-Za-z0-9._-]{1,128}$/) ||
+        typeof source.title !== 'string' || !source.title.trim() ||
+        !['audio', 'video'].includes(source.mediaType) ||
+        (source.passcode !== undefined && !matches(source.passcode, /^[0-9]{4,6}$/))) {
+      return { error: 'invalid event meeting invitation' }
+    }
+    const notice = { type: 'meeting_invite' }
+    for (const field of ['convId', 'convType', 'inviteId', 'roomName', 'title', 'mediaType',
+      'senderName', 'silent', 'groupCall', 'passcode', 'sendTime', 'expiresAt']) {
+      if (source[field] !== undefined) notice[field] = source[field]
+    }
+    if (notice.silent === undefined) notice.silent = false
+    if (notice.groupCall === undefined) notice.groupCall = false
+    return { meeting: withSenderAvatar(notice, source.senderAvatar), event: true }
+  }
+  if (!locator(source.convId) ||
       !Number.isInteger(source.convType) || source.convType < 1 ||
       !matches(source.inviteId, /^[A-Za-z0-9._-]{1,128}$/) || !matches(source.roomName, /^[A-Za-z0-9._-]{1,128}$/)) {
     return { error: 'invalid meeting invitation locator' }
@@ -300,7 +324,10 @@ exports.prepareNativeVoip = (body, now = Date.now(), pushEnvironment = 'test') =
     return { error: 'Harmony native push requires a target user' }
   }
   if (harmony && body.payload?.scene === 'meeting' && body.payload.silent === true) return { notificationOnly: true }
-  const meetingSignal = body.payload?.inviteSource === 'signal'
+  // 有 `inviteSource=signal` 是云函数自己造的载荷；IM 后端离线推送来的事件版会议没有
+  // 这个标记，但同样没有 msgId —— 两者都走 signal 分支（消息坐标不是响铃的前提）。
+  const meetingSignal = body.payload?.inviteSource === 'signal' ||
+    (body.payload?.scene === 'meeting' && body.payload?.msgId == null)
   let invitation
   if (meetingSignal) invitation = prepareMeetingSignal(body, now)
   else if (body.payload?.scene === 'meeting') invitation = prepareMeetingRingInvitation(body, now)

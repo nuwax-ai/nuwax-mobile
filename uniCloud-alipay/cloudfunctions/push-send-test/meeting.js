@@ -67,6 +67,11 @@ function readRoute(body, environment) {
         body.environment !== environment) return null
     return { cid: body.cid, platform, registrationId: body.registrationId }
   }
+  // ★Android 的「原生来电能力位」由端上显式声明（只有基座里带
+  //   VoipPushPayload signal 分支 + VoipBridge.receiveSignalMeetingInvitation 才成立）。
+  //   老包 / 老基座收到 signal 透传会被原生桥判成「不是 VoIP 载荷」而整条丢弃，
+  //   连普通通知都不会出现 —— 所以没声明能力的一律继续走普通通知回退，不做默认。
+  if (platform === 'android' && body.nativeRing === true) return { cid: body.cid, platform, nativeRing: true }
   return { cid: body.cid, platform }
 }
 
@@ -114,6 +119,11 @@ async function bindDevice(store, push, tenant, actor, body, environment, pushEnv
     await tx.set(challengeKey, { proof: hash(nonce) }, Date.now() + 20_000)
     return { sendChallenge: true }
   })
+  // 排查「登记行有没有能力位」：一次 bind/confirm 只打一行，不含账号、cid 之外的身份信息。
+  console.log('[push-send] meeting bind', JSON.stringify({
+    cid, platform, nativeRing: route.nativeRing === true,
+    registered: result.registered === true, challenge: result.sendChallenge === true,
+  }))
   if (result.rejected) return error(403, 'Device proof expired')
   if (!result.sendChallenge) return ok({ registered: result.registered })
 
@@ -170,23 +180,34 @@ function meetingRingBody(cid, route, invitation, calleeId) {
   }
 }
 
-/** Whether the bound device can take a native ring right now, or must fall back to a notice. */
+/**
+ * Whether the bound device can take a native ring right now, or must fall back to a notice.
+ *
+ * ★无厂商通道的 Android（典型：国行三星）没有 `device_token`，厂商通话路由为空。
+ *   这类设备在声明了 `nativeRing` 能力后改用个推透传（`android-getui`）投递原生来电：
+ *   进程被划掉后靠 STICKY 锚点服务拉回来自建连接，原生桥把 signal 载荷直接送进来电界面；
+ *   老客户端不声明能力 ⇒ 继续普通通知回退，不会收到「响不了也通知不了」的透传。
+ */
 async function routeForBinding(push, binding, environment) {
   const cid = binding.cid
   const platform = binding.platform ?? 'ios'
   if (platform === 'ios') return iosCallRouteForCid(cid, { [cid]: binding }, environment)
   if (platform === 'harmonyos') return { cid, platform: 'harmonyos', transport: 'harmony-huawei' }
-  if (typeof push.getClientDetailByCid !== 'function') return null
+  const getuiRoute = binding.nativeRing === true
+    ? { cid, platform: 'android', transport: 'android-getui' }
+    : null
+  if (typeof push.getClientDetailByCid !== 'function') return getuiRoute
   let detail = null
   try {
     const result = await push.getClientDetailByCid(cid)
     const valid = result?.data?.validCids
     detail = valid && typeof valid === 'object' && !Array.isArray(valid) ? valid[cid] : null
-  } catch (_) { return null }
+  } catch (_) { return getuiRoute }
   const token = typeof detail?.device_token === 'string' ? detail.device_token.trim() : ''
-  if (token === '') return null
+  if (token === '') return getuiRoute
   const brand = typeof detail?.brand === 'string' ? detail.brand.trim().toLowerCase() : ''
-  return androidCallRouteForCid(cid, brand, detail?.phone_type)
+  // 有厂商 token 但品牌不在通话能力表里（如三星带 token）同样可以走个推透传。
+  return androidCallRouteForCid(cid, brand, detail?.phone_type) ?? getuiRoute
 }
 
 async function publishInvites(store, tenant, calleeId, invitation, send, environment, push, pushEnvironment) {
@@ -198,6 +219,11 @@ async function publishInvites(store, tenant, calleeId, invitation, send, environ
       const { cid } = binding
       if (await store.get(handledKey)) return 0
       const route = await routeForBinding(push, binding, environment)
+      // 每次邀请对每台登记设备打一行：一眼看出是「没有能力位」还是「走错路由」。
+      console.log('[push-send] meeting binding', JSON.stringify({
+        cid, platform: binding.platform ?? 'ios', nativeRing: binding.nativeRing === true,
+        transport: route?.transport ?? null,
+      }))
       const body = meetingRingBody(cid, route, invitation, calleeId)
       const native = route ? prepareNativeVoip(body, Date.now(), pushEnvironment) : null
       if (native?.expired) return 0

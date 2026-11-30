@@ -146,7 +146,9 @@ struct NuwaxVoipPushInvitation {
         return ["callId": callId,
                 "displayName": meeting ? meetingName : displayName,
                 "handle": meeting ? meetingHandle : displayName,
-                "mediaType": mediaType, "scene": scene]
+                // Meetings have a visual room and screen sharing. Use the system's
+                // video answer flow so it can unlock into the App.
+                "mediaType": meeting ? "video" : mediaType, "scene": scene]
     }
 
     static func callerName(excluding identifiers: [String], _ candidates: Any?...) -> String? {

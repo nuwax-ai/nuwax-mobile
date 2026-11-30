@@ -50,13 +50,9 @@ source scripts/local-base-env.sh
 
 Harmony 的媒体宿主为原生 `NuwaxVoipMediaAbility`，媒体与通话控制不依赖 UTS 聊天页。Ability 内 ArkWeb 使用打包资源，不远程加载可变 JS。跨桥只传本次短期媒体凭据；平台登录 token 只留原生控制层。返回键把主 Ability 提到前台，保留媒体 Ability 与 VoIP 长时任务；挂断必须销毁资源。
 
-首次检出项目后执行 `pnpm install --frozen-lockfile`。把 [local-secrets.env.example](../../scripts/local-secrets.env.example) 的鸿蒙配置块复制到本机的 `scripts/local-secrets.env`，将 `NUWAX_HARMONY_SIGNING_DIR` 改成组内签名材料在本机的目录。然后在项目根目录运行以下命令。
+把 [local-secrets.env.example](../../scripts/local-secrets.env.example) 的鸿蒙配置块复制到本机的 `scripts/local-secrets.env`，将 `NUWAX_HARMONY_SIGNING_DIR` 改成组内签名材料在本机的目录。同步材料时保留 `material` 目录及其中的加密口令文件。示例已预填 macOS 标准工具安装路径，外置盘输出目录可选。
 
-```bash
-pnpm harmony:signing
-```
-
-脚本从 HBuilderX 模板生成包含 Debug 和 Release 的本机 `harmony-configs/build-profile.json5`，并清理 `manifest.json` 中优先级更高的旧签名条目。首次使用时按提示输入口令。更换材料或目录后重新执行即可。Git 忽略本机的 `scripts/local-secrets.env` 和生成的 `harmony-configs/build-profile.json5`。示例已预填 macOS 标准工具安装路径，外置盘输出目录可选。
+在 HBuilderX 运行或发行时，构建会读取本机材料，自动生成包含 Debug 和 Release 的 `harmony-configs/build-profile.json5`，并清理 `manifest.json` 中优先级更高的旧签名条目。更换材料或目录后，修改本机配置再正常构建。Git 忽略本机的 `scripts/local-secrets.env` 和生成的 `harmony-configs/build-profile.json5`。
 
 | 用途 | HBuilderX 操作 | 证书 | 描述文件 |
 | --- | --- | --- | --- |

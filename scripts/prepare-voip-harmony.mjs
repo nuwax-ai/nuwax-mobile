@@ -75,12 +75,13 @@ const receiverOwners = config.module.abilities.filter(value => value.name !== 'E
 if (receiverOwners.length) throw new Error('Native push listener already belongs to another Ability; reconcile it before building');
 main.skills ??= [];
 if (!main.skills.some(skill => skill.actions?.includes('action.ohos.push.listener'))) main.skills.push({ actions: ['action.ohos.push.listener'] });
-if (!config.module.abilities.some(value => value.name === 'NuwaxVoipMediaAbility')) config.module.abilities.push({
-  name: 'NuwaxVoipMediaAbility', srcEntry: './ets/voip/NuwaxVoipMediaAbility.ets', exported: false,
-  launchType: 'singleton', backgroundModes: ['voip'], label: '$string:voip_call_label',
-});
-const callAbility = config.module.abilities.find(value => value.name === 'NuwaxVoipMediaAbility');
-callAbility.orientation = 'portrait';
+let callAbility = config.module.abilities.find(value => value.name === 'NuwaxVoipMediaAbility');
+if (!callAbility) {
+  // Older HBuilderX exports can still be staged before invoking Hvigor from the command line.
+  const overlay = JSON5.parse(await readFile(`${root}/harmony-configs/entry/src/main/module.json5`, 'utf8'));
+  callAbility = overlay.module.abilities.find(value => value.name === 'NuwaxVoipMediaAbility');
+  config.module.abilities.push(callAbility);
+}
 callAbility.startWindowIcon = main.startWindowIcon;
 callAbility.startWindowBackground = main.startWindowBackground;
 const permissions = JSON5.parse(await readFile(`${root}/uni_modules/nuwax-voip/utssdk/app-harmony/module.json5`, 'utf8')).module.requestPermissions;

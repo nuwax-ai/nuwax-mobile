@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { runInNewContext } from 'node:vm';
 import { transformSync } from 'esbuild';
+import JSON5 from 'json5';
 import { afterEach, describe, expect, it } from 'vitest';
 import { fingerprintBusinessQaSource } from '../../scripts/voip-native/prepare-business-qa.mjs';
 import { harmonyVoipSource } from '../../vite.config.mjs';
@@ -31,6 +32,7 @@ async function fixture(abilitySource: string, qa = false, meetingBuilt = true) {
     'scripts/voip-dev/media.html', 'scripts/voip-native/harmony', 'scripts/meeting-harmony',
     'scripts/voip-native/harmony-voice-qa', 'scripts/voip-native/prepare-business-qa.mjs',
     'static/voip/call-icons', 'static/images/icon-hand.svg', 'uni_modules/nuwax-voip/utssdk/app-harmony',
+    'harmony-configs/entry/src/main/module.json5',
   ]) {
     mkdirSync(dirname(join(directory, source)), { recursive: true });
     cpSync(join(root, source), join(directory, source), { recursive: true });
@@ -94,6 +96,14 @@ function applyBuildHook(project: string) {
 describe('Harmony generated VoIP host', () => {
   it.each(['dev', 'build'])('prepares the HBuilderX %s project before packaging without changing its signing config', async stage => {
     const { directory, writeProject } = await fixture('export default class EntryAbility extends UniEntryAbility {}');
+    const overlay = readFileSync(join(root, 'harmony-configs/entry/src/main/module.json5'), 'utf8');
+    writeProject(moduleFile, overlay);
+    // Hvigor reads these abilities during configuration, before the preparation plugin patches assets.
+    const abilities = JSON5.parse(overlay).module.abilities;
+    expect(abilities[0].skills).toContainEqual({ actions: [listener] });
+    expect(abilities[1]).toMatchObject({
+      name: 'NuwaxVoipMediaAbility', backgroundModes: ['voip'], orientation: 'portrait', exported: false,
+    });
     const signing = '{"app":{"signingConfigs":[]}}';
     writeProject('unpackage/app-harmony/build-profile.json5', signing);
     const project = join(directory, 'unpackage', 'dist', stage, 'app-harmony');

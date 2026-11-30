@@ -10,7 +10,7 @@
       <safety-zone />
 
       <view class="create-hub__nav">
-        <view v-if="taskBackVisible" class="create-hub__menu" @click="handleTaskBack">
+        <view v-if="taskBackVisible || stagePull" class="create-hub__menu" @click="handleTaskBack">
           <svg-icon name="icon-a-Chevronleft" size="22" unit="px" color="#111111" />
         </view>
         <view class="create-hub__menu" @click="handleDrawerOpen">
@@ -224,6 +224,7 @@
     <project-task-drawer
       ref="drawerRef"
       :is-logged-in="isLoggedIn"
+      :stage-host="stagePull"
       @conversation-click="handleConversationClick"
       @pin-project="applyPinnedProject"
     />
@@ -1917,6 +1918,16 @@
     callRefMethod(drawerRef.value, "open");
   }
 
+  const props = withDefaults(defineProps<{ stagePull?: boolean }>(), { stagePull: false });
+  const emit = defineEmits<{
+    "stage-close": [];
+    "stage-swipe-start": [];
+    "stage-swipe-move": [distance: number];
+    "stage-swipe-end": [distance: number, velocity: number];
+    "stage-swipe-cancel": [];
+  }>();
+  const stagePull = props.stagePull == true;
+
   /** ── 首页右滑呼出抽屉 ──
       Android 系统返回手势先于页面接收物理左缘的触摸，旧 24px 边缘条在真机上
       会触发系统返回。由完整内容容器承接，包括空白区域；分类横滑单独阻断。
@@ -1928,6 +1939,9 @@
   let edgeSwipeLocked: boolean = false;
   let edgeSwipeFired: boolean = false;
   let edgeDrawerDragStarted = false;
+  let stageSwipeTracking = false;
+  let stageSwipeDistance = 0;
+  let stageSwipeStartedAt = 0;
   /** 右滑触发阈值：窗口宽 20%，下限 56px（对齐 resident-chat-shell__edge-back） */
   function edgeSwipeMinDx(): number {
     const w = rpxToPx(750);
@@ -1939,6 +1953,8 @@
     edgeSwipeTracking = false;
     edgeSwipeLocked = false;
     edgeDrawerDragStarted = false;
+    stageSwipeTracking = false;
+    stageSwipeDistance = 0;
   }
 
   function fireEdgeSwipeOpen(): void {
@@ -1969,9 +1985,11 @@
     edgeSwipeStartX = t.screenX;
     edgeSwipeStartY = t.screenY;
     edgeSwipeIntent.begin(gestureTouchSlop());
+    stageSwipeStartedAt = Date.now();
   }
 
   function onEdgeSwipeTouchCancel(): void {
+    if (stageSwipeTracking) emit("stage-swipe-cancel");
     if (edgeDrawerDragStarted) {
       const drawer = drawerRef.value as ComponentPublicInstance | null;
       if (drawer != null) drawer.$callMethod("endOpenDrag", true);
@@ -2000,6 +2018,20 @@
     }
     const dx = t.screenX - edgeSwipeStartX;
     const dy = t.screenY - edgeSwipeStartY;
+    if (stagePull && edgeSwipeLocked != true) {
+      const up = Math.max(0, -dy);
+      if (stageSwipeTracking || (up > 8 && up > Math.abs(dx) * 1.2)) {
+        if (!stageSwipeTracking) {
+          stageSwipeTracking = true;
+          emit("stage-swipe-start");
+        }
+        stageSwipeDistance = up;
+        emit("stage-swipe-move", up);
+        event.preventDefault();
+        event.stopPropagation();
+        return;
+      }
+    }
     if (edgeSwipeLocked != true) {
       const intent = edgeSwipeIntent.move(dx, dy);
       if (intent == 0) return;
@@ -2031,6 +2063,12 @@
   }
 
   function onEdgeSwipeTouchEnd(e: any): void {
+    if (stageSwipeTracking) {
+      const elapsed = Math.max(1, Date.now() - stageSwipeStartedAt);
+      emit("stage-swipe-end", stageSwipeDistance, (stageSwipeDistance * 1000) / elapsed);
+      resetEdgeSwipeGesture();
+      return;
+    }
     if (edgeDrawerDragStarted) {
       const drawer = drawerRef.value as ComponentPublicInstance | null;
       if (drawer != null) {
@@ -2252,15 +2290,33 @@
 
   const taskBackVisible = ref<boolean>(false);
   function handleTaskBack(): void {
+    if (stagePull) {
+      emit("stage-close");
+      return;
+    }
     uni.navigateBack({ delta: 1 });
   }
 
   onShow(() => {
+    if (stagePull) {
+      taskBackVisible.value = true;
+      scheduleRecommendWidthMeasure(0);
+      loadDefaultAgentEntry();
+      loadChatboxNav();
+      loadSpaces();
+      void refreshLoginStateAndDrawer();
+      return;
+    }
     taskBackVisible.value = getCurrentPages().length > 1;
     scheduleRecommendWidthMeasure(0);
     uni.hideLoading();
     applyTabBarI18n();
 
+    const pendingProject = appGlobalState.pendingPinnedProject;
+    if (pendingProject != null) {
+      appGlobalState.pendingPinnedProject = null;
+      applyPinnedProject(pendingProject);
+    }
     // 处理首页上框的智能体
     const pendingTargetId = appGlobalState.pendingHomeAgentTargetId;
     if (pendingTargetId > 0) {
@@ -2296,6 +2352,15 @@
     // #endif
   });
 
+  onMounted(() => {
+    if (!stagePull) return;
+    taskBackVisible.value = true;
+    loadDefaultAgentEntry();
+    loadChatboxNav();
+    loadSpaces();
+    void refreshLoginStateAndDrawer();
+  });
+
   // 再点已激活的任务 tab（common-tab-bar 派发）：失败空白态即重试；已有内容静默刷新
   // （force 重拉，旧数据在位直到新数据落地，不闪加载态）
   onRetap((): void => {
@@ -2303,6 +2368,7 @@
   });
 
   onBackPress((_options: OnBackPressOptions): boolean => {
+    if (stagePull) return false;
     if (closeTopPopup()) return true;
     // #ifdef APP-IOS
     return handleResidentChatBackPress();

@@ -114,4 +114,79 @@ describe('App meeting invitation cloud entry', () => {
     users.delete('recipient');
     expect((await doRequest('recipient', lookup)).errCode).toBe(401);
   });
+
+  it('binds Android only after the push challenge and registers HarmonyOS directly', async () => {
+    const { doRequest, data, provider } = fixture();
+    expect((await doRequest('recipient', { meetingAction: 'bind', cid: 'bound-android', platform: 'android' })).data)
+      .toEqual({ registered: false });
+    const transmission = JSON.parse(provider.request.mock.calls[0][0].requestData.push_message.transmission);
+    expect(transmission.payload).toMatchObject({
+      type: 'meeting-push-bind', cid: 'bound-android', platform: 'android', pushEnvironment: 'test',
+    });
+    const nonce = transmission.payload.inviteId;
+    expect((await doRequest('recipient', {
+      meetingAction: 'confirm', cid: 'bound-android', platform: 'android', nonce,
+    })).data).toEqual({ registered: true });
+    // HarmonyOS cannot rely on a data-only push, so it registers without the challenge.
+    expect((await doRequest('recipient', { meetingAction: 'bind', cid: 'bound-harmony', platform: 'harmonyos' })).data)
+      .toEqual({ registered: true });
+    expect([...data.values()].filter(row => row.kind === 'route').map(row => row.cid).sort())
+      .toEqual(['bound-android', 'bound-harmony']);
+    // Another account cannot take over an existing HarmonyOS binding.
+    expect((await doRequest('uninvited', { meetingAction: 'bind', cid: 'bound-harmony', platform: 'harmonyos' })).data)
+      .toEqual({ registered: false });
+  });
+
+  it('rings every bound device on its own transport and notices devices without a call route', async () => {
+    const { doRequest, data, key, sent, provider } = fixture();
+    const deadline = Date.now() + 60_000;
+    const bind = (cid: string, platform: string) => data.set(key(tenant + ':device:' + cid), {
+      kind: 'route', tenant, actor: callee, cid, platform, expiresAt: deadline,
+    });
+    bind('bound-huawei', 'android');
+    bind('bound-harmony', 'harmonyos');
+    bind('bound-samsung', 'android');
+    // iOS rows keep the PushKit registration the native receiver compares against.
+    data.set(key(tenant + ':device:bound-iphone'), { kind: 'route', tenant, actor: callee, cid: 'bound-iphone',
+      platform: 'ios', registrationId: device.registrationId, environment: 'development', expiresAt: deadline });
+    provider.getClientDetailByCid = vi.fn(async (cid: string) => ({
+      data: { validCids: { [cid]: cid === 'bound-samsung'
+        ? { device_token: '', brand: 'samsung', phone_type: 1 }
+        : { device_token: 'vendor-token', brand: 'hw', phone_type: 1 } } },
+    }));
+
+    const result = await doRequest('sender', { meetingAction: 'send', userIds: [callee, denied], inviteId: 'from-app',
+      roomName: 'call-room', title: 'Review', passcode: '1234', mediaType: 'video', groupCall: true });
+    expect(result.code).toBe('0000');
+    expect(result.data.pushDevices).toBe(4);
+
+    const byCid = new Map(sent.mock.calls.map(call => [call[0].push_clientid, call]));
+    const huawei = byCid.get('bound-huawei');
+    expect(huawei[1].transport).toBe('android-huawei');
+    expect(huawei[2].settings).toMatchObject({ strategy: { hw: 2 } });
+    expect(huawei[2].payload).toMatchObject({
+      type: 'voip', scene: 'meeting', inviteSource: 'signal', delivery: 'android-native',
+      calleeId: callee, callerId: caller, inviteId: result.data.inviteId,
+      roomName: 'call-room', title: 'Review', passcode: '1234', mediaType: 'video', groupCall: true,
+    });
+    expect(huawei[2].payload).not.toHaveProperty('convId');
+    expect(huawei[2].payload).not.toHaveProperty('msgId');
+
+    const harmony = byCid.get('bound-harmony');
+    expect(harmony[1].transport).toBe('harmony-huawei');
+    expect(harmony[2].payload).toMatchObject({ scene: 'meeting', roomName: 'call-room', passcode: '1234' });
+    expect(harmony[2].payload).not.toHaveProperty('delivery');
+    expect(harmony[2].payload).not.toHaveProperty('convId');
+
+    const samsung = byCid.get('bound-samsung');
+    expect(samsung[1]).toBeNull();
+    expect(samsung[2]).toBeNull();
+    expect(samsung[0].payload).toMatchObject({ scene: 'meeting', inviteSource: 'signal', roomName: 'call-room' });
+
+    const iphone = byCid.get('bound-iphone');
+    expect(iphone[1].transport).toBe('ios-voip');
+    expect(iphone[2].payload).toMatchObject({ inviteSource: 'signal', pushEnvironment: 'test' });
+    expect(iphone[2].payload).not.toHaveProperty('roomName');
+    expect(iphone[2].payload).not.toHaveProperty('passcode');
+  });
 });

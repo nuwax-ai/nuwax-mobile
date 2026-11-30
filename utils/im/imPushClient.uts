@@ -1,5 +1,5 @@
 import { handleVoipInvitation, isNativeImVoipEnabled } from "@/features/voip/integration";
-import { getApiBaseUrl, getImPushEnvironment } from "@/constants/config";
+import { getApiBaseUrl, getImPushEnvironment, getMeetingInviteCloudUrl } from "@/constants/config";
 import { showMeetingInviteBanner } from "@/utils/im/meetingInviteBanner";
 import { getMyUserIdSync } from "@/utils/imNoticeBar";
 // #ifdef APP-ANDROID || APP-IOS || APP-HARMONY
@@ -28,6 +28,10 @@ import notificationManager from "@ohos.notificationManager";
 import Build from "android.os.Build";
 import { classifyOemPushVendor } from "@/utils/push/pushBackgroundPolicy";
 import { ensurePushKeepAlive, preparePushReceiver } from "@/uni_modules/nuwax-push-keepalive";
+// #endif
+// #ifdef APP-ANDROID || APP-HARMONY
+import { apiMeetingInviteCloud } from "@/servers/meetingInviteCloud";
+import { hasImPushPreferenceUser, readImPushEnabled } from "@/utils/im/imPushPreference";
 // #endif
 
 /**
@@ -194,6 +198,69 @@ function showLocalNoticeForReceive(data: UTSJSONObject | null): void {
   }
 }
 
+// #ifdef APP-ANDROID || APP-HARMONY
+/**
+ * 会议邀请「无进程也要响铃」需要云函数知道这个账号有哪些设备 CID。
+ * iOS 由原生 PushKit 自登记；Android/鸿蒙把同一份设备集合登记到会议推送云函数：
+ * `bind` 先申请挑战 → 云函数向该 CID 推一条带 nonce 的透传 → 端上 `confirm` 证明持有该 CID。
+ * 只在测试空间启用（getMeetingInviteCloudUrl 为空即生产），失败绝不影响 IM 主链路。
+ */
+function meetingPushPlatform(): string {
+  // #ifdef APP-HARMONY
+  return "harmonyos";
+  // #endif
+  // #ifndef APP-HARMONY
+  return "android";
+  // #endif
+}
+
+/** 已确认登记成功：6 小时内不再申请（云函数侧 TTL 30 天，回前台再续期即可）；
+ *  未确认（挑战推送没回来）：5 分钟后再试，避免每次取 cid 都打云函数。 */
+let meetingBindCid = "";
+let meetingBindAt = 0;
+let meetingBindConfirmed = false;
+
+function markMeetingBindResolved(cid: string): void {
+  meetingBindCid = cid;
+  meetingBindAt = Date.now();
+  meetingBindConfirmed = true;
+}
+
+async function confirmMeetingPushDevice(cid: string, nonce: string): Promise<void> {
+  if (cid.length == 0 || nonce.length == 0) return;
+  try {
+    const result = await apiMeetingInviteCloud({
+      meetingAction: "confirm", cid: cid, nonce: nonce, platform: meetingPushPlatform(),
+    } as UTSJSONObject);
+    if (`${result["code"] ?? ""}` == "0000") markMeetingBindResolved(cid);
+  } catch (_error) {}
+}
+
+async function syncMeetingPushDevice(cid: string): Promise<void> {
+  if (cid.length == 0) return;
+  // 直接读 token：isLoggedIn 声明在本函数之后，UTS 不允许同级前向引用。
+  const token = uni.getStorageSync(ACCESS_TOKEN);
+  if (token == null || `${token}`.length == 0) return;
+  if (getMeetingInviteCloudUrl(getApiBaseUrl()).length == 0) return;
+  // 与 iOS 同口径：用户关掉 IM 通知开关就不再登记会议响铃；恢复后回前台/下次启动重登记。
+  if (hasImPushPreferenceUser() && !readImPushEnabled()) return;
+  const hold = meetingBindConfirmed ? 6 * 60 * 60 * 1000 : 5 * 60 * 1000;
+  if (cid == meetingBindCid && Date.now() - meetingBindAt < hold) return;
+  meetingBindCid = cid;
+  meetingBindAt = Date.now();
+  meetingBindConfirmed = false;
+  try {
+    const result = await apiMeetingInviteCloud({
+      meetingAction: "bind", cid: cid, platform: meetingPushPlatform(),
+    } as UTSJSONObject);
+    if (`${result["code"] ?? ""}` != "0000") return;
+    // 已登记过同一设备时云函数直接回 registered=true；首次登记要等挑战推送回来 confirm。
+    const data = result["data"] as UTSJSONObject | null;
+    if (data != null && data["registered"] == true) markMeetingBindResolved(cid);
+  } catch (_error) { meetingBindCid = ""; }
+}
+// #endif
+
 /**
  * 注册一份 onPushMessage 回调（被 bindImPushClient 调；iOS 每次事件后还要重挂，见下）。
  *
@@ -239,15 +306,23 @@ function registerPushListener(): void {
       registerPushListener();
       // #endif
       if (pushEnvironment.length > 0 && (!isLoggedIn() || pushEnvironment != getImPushEnvironment(getApiBaseUrl()))) return;
-      // #ifdef APP-IOS
-      if (evData != null) {
-        if (pushPayloadField(evData, "type") == "meeting-push-bind") {
-          if (res.type == "receive") executeVoip(JSON.stringify({
+      // 会议推送设备登记挑战：iOS 交给原生（要带 PushKit 版本），Android/鸿蒙在这里回执。
+      if (evData != null && pushPayloadField(evData, "type") == "meeting-push-bind") {
+        if (res.type == "receive") {
+          // #ifdef APP-IOS
+          executeVoip(JSON.stringify({
             op: "meetingPushProof", nonce: evInviteId, cid: pushPayloadField(evData, "cid"),
             registrationId: pushPayloadField(evData, "registrationId"),
           }));
-          return;
+          // #endif
+          // #ifdef APP-ANDROID || APP-HARMONY
+          confirmMeetingPushDevice(pushPayloadField(evData, "cid"), evInviteId);
+          // #endif
         }
+        return;
+      }
+      // #ifdef APP-IOS
+      if (evData != null) {
         const meetingScene = pushPayloadField(evData, "scene") == "meeting";
         const meetingPush = meetingScene || pushPayloadField(evData, "type") == "meeting_invite";
         if (meetingPush && pushPayloadField(evData, "silent") != "true" &&
@@ -928,6 +1003,10 @@ function applyPushCid(cid: string, forceReport: boolean = false): void {
       console.error("[ImPush][ios] VoIP CID sync unavailable; continuing IM registration");
     }
   }
+  // #endif
+  // #ifdef APP-ANDROID || APP-HARMONY
+  // 会议邀请响铃：登记本机 CID（iOS 在原生侧登记，这里只处理 Android/鸿蒙）。
+  syncMeetingPushDevice(cid);
   // #endif
   if (cid == previous && !forceReport) {
     return;

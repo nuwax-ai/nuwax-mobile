@@ -27,19 +27,27 @@ object VoipPushPayload {
     private fun find(value: JSONObject, depth: Int): JSONObject? {
         if (depth > 4) return null
         if (value.optString("type") == "voip" || value.optString("kind") == "voip.invite") {
-            val conv = id(value.opt("convId")) ?: return null
-            val message = id(value.opt("msgId")) ?: return null
             val meeting = value.optString("scene") == "meeting"
-            val locator = JSONObject().put("type", "voip").put("convId", conv).put("msgId", message)
+            // Event meeting invites carry no conversation/message, so the push itself is the
+            // locator. Everything needed to ring must survive the payload size budget.
+            val signal = meeting && value.optString("inviteSource") == "signal"
+            val locator = JSONObject().put("type", "voip")
+            if (signal) {
+                locator.put("scene", "meeting").put("inviteSource", "signal")
+            } else {
+                val conv = id(value.opt("convId")) ?: return null
+                val message = id(value.opt("msgId")) ?: return null
+                locator.put("convId", conv).put("msgId", message)
+                if (meeting) locator.put("scene", "meeting")
+            }
             avatarReference(value.opt("senderAvatar"))?.let { locator.put("senderAvatar", it) }
             if (value.has("pushEnvironment")) {
                 val environment = value.opt("pushEnvironment")
                 if (environment != "test" && environment != "production") return null
                 locator.put("pushEnvironment", environment)
             }
-            if (meeting) locator.put("scene", "meeting")
             if (!value.has("delivery")) return locator
-            if (!isNative(value) || value.opt("convId") !is String || value.opt("msgId") !is String) return null
+            if (!isNative(value) || (!signal && (value.opt("convId") !is String || value.opt("msgId") !is String))) return null
             val call = (value.opt("callId") as? String)?.takeIf(callId::matches) ?: return null
             val callee = (value.opt("calleeId") as? String)?.takeIf(callId::matches) ?: return null
             val media = (value.opt("mediaType") as? String)?.takeIf { it == "audio" || it == "video" } ?: return null
@@ -54,6 +62,15 @@ object VoipPushPayload {
                 invitation.put("inviteId", invite).put("roomName", room)
                 (value.opt("title") as? String)?.takeIf { it.isNotBlank() }
                     ?.let { invitation.put("title", it.take(80)) }
+                if (signal) {
+                    (value.opt("passcode") as? String)?.takeIf { it.matches(Regex("[0-9]{4,6}")) }
+                        ?.let { invitation.put("passcode", it) }
+                    if (value.opt("groupCall") == true) invitation.put("groupCall", true)
+                    (value.opt("callerId") as? String)?.takeIf { it.matches(callId) && it != callee }
+                        ?.let { invitation.put("callerId", it) }
+                    (value.opt("displayName") as? String)?.trim()?.takeIf { it.isNotEmpty() }
+                        ?.let { invitation.put("displayName", it.take(80)) }
+                }
             }
             return invitation
         }
@@ -76,6 +93,10 @@ object VoipPushPayload {
     }
 
     fun isNative(invitation: JSONObject): Boolean = invitation.opt("delivery") == NATIVE
+
+    /** Event meeting invite: no IM message exists, so the push itself is the invitation. */
+    internal fun isSignalMeeting(invitation: JSONObject): Boolean =
+        invitation.optString("scene") == "meeting" && invitation.optString("inviteSource") == "signal"
 
     internal fun isSilentMeeting(body: JSONObject): Boolean = body.optBoolean("silent")
 

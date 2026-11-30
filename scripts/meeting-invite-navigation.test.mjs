@@ -6,6 +6,7 @@ import vm from 'node:vm';
 
 function harness(platform = 'APP-IOS', origin = 'https://testagent.xspaceagi.com') {
   let background = false, ready = true, activeRoom = '', resumeCount = 0, voipBusy = false;
+  const appEntryStage = { value: 'main' };
   let now = 1_000_000;
   const navigations = [], timers = new Map(), listeners = new Map();
   let timerID = 0;
@@ -14,6 +15,7 @@ function harness(platform = 'APP-IOS', origin = 'https://testagent.xspaceagi.com
     getApiBaseUrl: () => origin,
     TEST_PUSH_API_ORIGIN: 'https://testagent.xspaceagi.com',
     hasNativeVoipCall: () => voipBusy,
+    appEntryStage,
     Date: { now: () => now },
     IM_SESSION_CLEARED: 'cleared', eventBus: { on: (name, fn) => listeners.set(name, fn) },
     meetingMediaActiveRoom: () => activeRoom, meetingMediaResume: () => resumeCount++,
@@ -23,8 +25,9 @@ function harness(platform = 'APP-IOS', origin = 'https://testagent.xspaceagi.com
     clearInterval: id => timers.delete(id),
   });
   const raw = readFileSync(new URL('../utils/meeting/meetingInviteNavigation.uts', import.meta.url), 'utf8');
-  vm.runInContext(stripTypeScriptTypes(preprocessHarmony(raw, platform).replace(/^import[^;]+;/gm, '')).replace(/^export /gm, ''), context);
+  vm.runInContext(stripTypeScriptTypes(preprocessPlatform(raw, platform).replace(/^import[^;]+;/gm, '')).replace(/^export /gm, ''), context);
   return { api: context, navigations, timers,
+    appEntryStage,
     background: value => { background = value; }, ready: value => { ready = value; },
     voipBusy: value => { voipBusy = value; }, advance: ms => { now += ms; }, now: () => now,
     activeRoom: value => { activeRoom = value; }, resumes: () => resumeCount,
@@ -56,6 +59,22 @@ test('重复事件与导航重试不能打开多个会议页面', () => {
   const h = harness(); h.open(); h.open(); h.tick(); assert.equal(h.navigations.length, 1);
   h.finish(false); h.tick(); assert.equal(h.navigations.length, 2);
   h.finish(); h.open(); h.tick(); assert.equal(h.navigations.length, 2);
+});
+
+test('iOS 冷启动接听等已登录的主界面就绪再入会', () => {
+  const h = harness();
+  h.appEntryStage.value = 'privacy';
+  h.open();
+  h.tick();
+  assert.equal(h.navigations.length, 0);
+  h.appEntryStage.value = 'login';
+  h.tick();
+  assert.equal(h.navigations.length, 0);
+  h.appEntryStage.value = 'main';
+  h.tick();
+  assert.equal(h.navigations.length, 1);
+  h.finish();
+  assert.equal(h.timers.size, 0);
 });
 
 test('退出/切换账号清除未完成入会，迟到回调不能消费新账号请求', () => {
@@ -128,9 +147,21 @@ test('鸿蒙生产入口仍沿用现有邀请导航行为', () => {
   assert.match(h.navigations[0].url, /room=222222222/);
 });
 
-function preprocessHarmony(source, platform) {
-  return source.replace(/^[ \t]*\/\/ #(ifdef|ifndef) APP-HARMONY\n([\s\S]*?)^[ \t]*\/\/ #endif$/gm,
-    (_, condition, body) => (condition === 'ifdef') === (platform === 'APP-HARMONY') ? body : '');
+function preprocessPlatform(source, platform) {
+  const layers = [];
+  return source.split('\n').filter(line => {
+    const directive = line.match(/^\s*\/\/ #(ifdef|ifndef) (.+)$/);
+    if (directive) {
+      const match = directive[2].split(' || ').includes(platform);
+      layers.push(directive[1] === 'ifdef' ? match : !match);
+      return false;
+    }
+    if (/^\s*\/\/ #endif$/.test(line)) {
+      layers.pop();
+      return false;
+    }
+    return layers.every(Boolean);
+  }).join('\n');
 }
 
 function meetingNotificationClick(nativeVoip = true) {
@@ -158,7 +189,7 @@ function meetingNotificationClick(nativeVoip = true) {
     buildMeetingInviteUrl: (origin, room) => origin + '/meet/' + room,
     uni: { navigateTo: ({ url }) => webViews.push(url) },
   });
-  vm.runInContext(stripTypeScriptTypes(preprocessHarmony(source, 'APP-HARMONY')), context);
+  vm.runInContext(stripTypeScriptTypes(preprocessPlatform(source, 'APP-HARMONY')), context);
   return {
     opens, handled, dismissed, webViews, appEntryStage,
     click: () => context.openMeetingRoomWithRetry('123', '会议', 'p&c', 0, stamp, 'invite', 'msg', 'callee'),
@@ -220,6 +251,10 @@ function meetingInviteReceiver(platform, nativeVoip = true) {
     eventBus: { on: (name, fn) => listeners.set(name, fn), emit() {} },
     EVENT_TYPE: { ImMessageReceived: 'message', ImCustomEvent: 'custom' },
     isNativeImVoipEnabled: () => nativeVoip,
+    isVoipBusy: () => false,
+    showNativeMediaHint() {},
+    objectI18nParams: value => value,
+    t: key => key,
     isAppInBackground: () => background,
     getNativeMeetingInviteState: () => nativeState,
     setTimeout(fn) { timeouts.set(++nextTimeout, fn); return nextTimeout; },
@@ -229,10 +264,10 @@ function meetingInviteReceiver(platform, nativeVoip = true) {
     UTSJSONObject: class {},
     ref: () => banner,
   });
-  const session = preprocessHarmony(readFileSync(new URL('../utils/im/imCallSession.uts', import.meta.url), 'utf8'), platform);
+  const session = preprocessPlatform(readFileSync(new URL('../utils/im/imCallSession.uts', import.meta.url), 'utf8'), platform);
   const bannerSource = readFileSync(new URL('../utils/im/meetingInviteBanner.uts', import.meta.url), 'utf8');
   for (const source of [bannerSource, session]) {
-    vm.runInContext(stripTypeScriptTypes(source.replace(/^import[^;]+;/gm, '')).replace(/^export /gm, ''), context);
+    vm.runInContext(stripTypeScriptTypes(preprocessPlatform(source, platform).replace(/^import[^;]+;/gm, '')).replace(/^export /gm, ''), context);
   }
   context.bindImCallEvents();
   return {
@@ -255,9 +290,100 @@ function meetingInviteReceiver(platform, nativeVoip = true) {
     handled: () => listeners.get('custom')({
       eventType: 'meeting:invite-handled', payload: { msgId: '9223372036854775807' },
     }),
+    signal: (inviteId, sentAt = now) => listeners.get('custom')({
+      eventType: 'meeting:invite', payload: { inviteId, sentAt, roomName: '123456789', fromUserId: 'caller' },
+    }),
     clear: () => context.clearImCallSession(),
   };
 }
+
+test('iOS 前台接受实时会议邀请，按服务端时间去重及过期', () => {
+  const h = meetingInviteReceiver('APP-IOS');
+  h.signal('background');
+  assert.equal(h.banner.value, null);
+  h.foreground();
+  h.signal('expired', 900_000);
+  assert.equal(h.banner.value, null);
+  h.signal('fresh', 990_000);
+  const invite = h.banner.value;
+  assert.equal(invite.inviteId, 'fresh');
+  assert.equal(invite.convId, '');
+  assert.equal(invite.expiresAt, 1_050_000);
+  h.signal('fresh');
+  assert.equal(h.banner.value, invite);
+});
+
+test('iOS 的普通会议通知点击只展示邀请，静默群卡片仍打开会话', () => {
+  let onPush;
+  const banners = [], conversations = [];
+  const context = vm.createContext({
+    pushListenerGen: 0, lastPushEventKey: '', lastPushEventAt: 0, pushClickReceived: false,
+    console: { error() {}, log() {} },
+    isLoggedIn: () => true,
+    isAppInBackground: () => true,
+    getImSessionStamp: () => 'session',
+    getMyUserIdSync: () => 'callee',
+    openConvWithRetry: convId => conversations.push(convId),
+    showMeetingInviteBanner: invite => banners.push(invite),
+    UTSJSONObject: class {},
+    uni: { onPushMessage: callback => { onPush = callback; } },
+  });
+  const raw = readFileSync(new URL('../utils/im/imPushClient.uts', import.meta.url), 'utf8');
+  const listener = raw.slice(raw.indexOf('function registerPushListener('), raw.indexOf('/** Android 个推在线透传'));
+  const fields = raw.slice(raw.indexOf('function pushField('), raw.indexOf('/**\n * 点击通知打开会话'));
+  vm.runInContext(stripTypeScriptTypes(preprocessPlatform(listener + fields, 'APP-IOS')), context);
+  context.registerPushListener();
+  const payload = { type: 'meeting_invite', inviteId: 'invite-1', roomName: 'room-123', convId: '123', passcode: '1234' };
+  onPush({ type: 'click', data: { payload } });
+  onPush({ type: 'click', data: { payload: { ...payload, inviteId: 'invite-2', silent: true } } });
+  onPush({ type: 'click', data: { payload: { ...payload, inviteId: 'invite-3', calleeId: 'other' } } });
+  onPush({ type: 'click', data: { payload: { ...payload, inviteId: 'invite-4', expiresAt: 1 } } });
+  assert.equal(banners.length, 1);
+  assert.equal(banners[0].inviteId, 'invite-1');
+  assert.equal(banners[0].passcode, '1234');
+  assert.deepEqual(conversations, ['123']);
+});
+
+test('iOS 邀请等待冷启动主界面，在当前页打开并在忽略或已处理时关闭', () => {
+  const meetingInviteBanner = { value: null };
+  const appEntryStage = { value: 'privacy' };
+  const appForegroundRevision = { value: 0 };
+  const watchers = new Map();
+  const open = [], close = [];
+  const parentPage = { route: 'pages/settings/settings' };
+  const dialogPage = { route: 'pages/meeting-invite-dialog/meeting-invite-dialog' };
+  const context = vm.createContext({
+    meetingInviteBanner, appEntryStage, appForegroundRevision,
+    watch: (source, fn) => watchers.set(source, fn),
+    isAppInBackground: () => false,
+    getCurrentPages: () => [parentPage],
+    Date: { now: () => 100 },
+    hideMeetingInviteBanner: () => { meetingInviteBanner.value = null; },
+    uni: {
+      openDialogPage: options => { open.push(options); return dialogPage; },
+      closeDialogPage: options => close.push(options),
+    },
+  });
+  const source = readFileSync(new URL('../utils/im/iosMeetingInviteDialog.uts', import.meta.url), 'utf8');
+  vm.runInContext(stripTypeScriptTypes(source.replace(/^import[^;]+;/gm, '')).replace(/^export /gm, ''), context);
+  context.bindIosMeetingInviteDialog();
+  meetingInviteBanner.value = { inviteId: 'invite', expiresAt: 200 };
+  watchers.get(meetingInviteBanner)();
+  assert.equal(open.length, 0);
+  appEntryStage.value = 'main';
+  watchers.get(appEntryStage)();
+  watchers.get(appForegroundRevision)();
+  assert.equal(open.length, 1);
+  assert.equal(open[0].parentPage, parentPage);
+  meetingInviteBanner.value = null;
+  watchers.get(meetingInviteBanner)();
+  assert.equal(close[0].dialogPage, dialogPage);
+  context.iosMeetingInviteDialogUnloaded();
+  meetingInviteBanner.value = { inviteId: 'expired', expiresAt: 100 };
+  watchers.get(meetingInviteBanner)();
+  assert.equal(open.length, 1);
+  assert.equal(meetingInviteBanner.value, null);
+});
 
 test('鸿蒙测试环境的后台会议邀请回前台补展示，保留原邀请的过期时间', () => {
   const h = meetingInviteReceiver('APP-HARMONY');

@@ -6,6 +6,16 @@
 
 **11 月 21 日动态登记和标准拨号已通过。** 新版 App 在 iPhone 16 上登记成功。锁屏且 App 进程退出后，测试 Web 正常拨号。IM 按被叫设备的 CID 提供实际登记版本，测试云函数完成选路。手机收到 VoIP 推送并接听，Web 同一条通话记录显示 9 秒。基座、测试包和本地安装见 [iOS 本地调试与测试包](voip-ios-qa-package.md)。
 
+## 事件版会议邀请（2026-11-30）
+
+测试 App 发起的点名邀请经 `push-send-test` 转发现有 `POST /api/instant-message/calls/meeting-invite`。IM 逐人校验权限，并继续用 `3007` 通知在线设备。云函数按 IM 返回的名单发送 iOS VoIP。邀请有效期为 60 秒，过期记录由定时任务清理。会议密码和房间信息在原生唤醒后经鉴权查询取得。
+
+安装新签名包后在测试环境登录并打开 App。iPhone 沿用单聊的 PushKit 注册，由普通在线透传校验 CID 归属后，云函数才登记当前来电版本。确认原生日志 `meeting push route action=confirm registered=true` 或续期 `action=bind registered=true`。接受或拒绝时先在云函数记录邀请已处理，再通知同账号其他在线设备。
+
+入口限制在支付宝云 `nuwax-push-test`。先上传私有集合 `nuwax-meeting-push` 的 schema 和索引，再上传 `push-send-test`。设置 `NUWAX_MEETING_INVITE_ENABLED=0` 可关闭会议入口。直接调用 IM 的 PC/Web 发起方仍走实时事件。发起端的 `targetDevices` 统计长连接在线设备，`pushDevices` 统计推送网关受理设备。实际到达以手机原生回调为准。
+
+真机验收分别记录前台、锁屏且 IM 长连接已断、系统回收进程、手动上划结束进程。每种状态用不同邀请验证接受和拒绝，并对照云函数受理、PushKit 回调和实际入会结果。
+
 ## 从字段约定到测试上线
 
 | 顺序 | 负责人 | 可验收的交付物 |

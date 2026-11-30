@@ -10,6 +10,7 @@ struct NuwaxVoipPushInvitation {
     let mediaType: String
     let displayName: String
     let senderAvatar: String?
+    let isSignalPush: Bool
     let convId: String?
     let msgId: String?
     /// Meeting-only fields. They never authorize media; they only locate the invite.
@@ -36,9 +37,11 @@ struct NuwaxVoipPushInvitation {
            received as? String != pushBusinessEnvironment || pushBusinessEnvironment == nil { return nil }
         let scene = payload["scene"] as? String ?? "call"
         guard scene == "call" || scene == "meeting" else { return nil }
+        let signalPush = payload["inviteSource"] as? String == "signal"
+        let idPattern = signalPush ? #"^[A-Za-z0-9._-]{1,64}\z"# : #"^[A-Za-z0-9_-]{1,128}\z"#
         let rawCallId = payload["callId"] as? String ?? (scene == "meeting" ? payload["inviteId"] as? String : nil)
         guard let id = rawCallId,
-              id.range(of: "^[A-Za-z0-9_-]{1,128}\\z", options: .regularExpression) != nil,
+              id.range(of: idPattern, options: .regularExpression) != nil,
               !userId.isEmpty, let callee = payload["calleeId"] as? String, callee == userId,
               let expiry = payload["expiresAt"] as? NSNumber, CFGetTypeID(expiry) != CFBooleanGetTypeID(),
               expiry.doubleValue.isFinite, expiry.doubleValue.rounded() == expiry.doubleValue,
@@ -46,11 +49,20 @@ struct NuwaxVoipPushInvitation {
               let media = payload["mediaType"] as? String, ["audio", "video"].contains(media) else { return nil }
         // Transport int64 IDs as strings. Reject numbers that may already have been rounded by a sender.
         let conv = Self.locator(payload["convId"]), msg = Self.locator(payload["msgId"])
-        guard !business || (conv != nil && msg != nil && payload["type"] as? String == "voip") else { return nil }
+        if signalPush {
+            guard business, scene == "meeting", requiredRegistrationId != nil,
+                  let pushBusinessEnvironment, payload["pushEnvironment"] as? String == pushBusinessEnvironment,
+                  payload["type"] as? String == "voip", payload["inviteId"] as? String == id,
+                  payload["convId"] == nil, payload["msgId"] == nil else { return nil }
+        } else if business && (conv == nil || msg == nil || payload["type"] as? String != "voip") {
+            return nil
+        }
         var invite: String?
         var room: String?
         var meetingTitle: String?
-        if scene == "meeting" {
+        if signalPush {
+            invite = id
+        } else if scene == "meeting" {
             guard let value = payload["inviteId"] as? String,
                   value.range(of: "^[A-Za-z0-9._-]{1,128}\\z", options: .regularExpression) != nil,
                   let roomValue = payload["roomName"] as? String,
@@ -60,6 +72,7 @@ struct NuwaxVoipPushInvitation {
             invite = value; room = roomValue; meetingTitle = titleValue
         }
         self.scene = scene
+        isSignalPush = signalPush
         callId = id; calleeId = callee; expiresAt = expiry.doubleValue; mediaType = media
         convId = conv; msgId = msg
         inviteId = invite; roomName = room; title = meetingTitle
@@ -100,15 +113,42 @@ struct NuwaxVoipPushInvitation {
         guard matches(message, now: now) else { return nil }
     }
 
+    // The authenticated IM socket already identifies the recipient of this event.
+    // PushKit still requires message coordinates and authenticated message lookup.
+    init?(meetingSignal signal: [String: Any], userId: String, now: Double) {
+        guard let sender = Self.responseId(signal["fromUserId"]), sender != userId,
+              let sent = signal["sentAt"] as? NSNumber, CFGetTypeID(sent) != CFBooleanGetTypeID(),
+              sent.doubleValue > 0, sent.doubleValue <= now + 5_000,
+              let invite = signal["inviteId"] as? String, let room = signal["roomName"] as? String,
+              let media = signal["mediaType"] as? String else { return nil }
+        let title = (signal["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        self.init(["scene": "meeting", "callId": invite.replacingOccurrences(of: ".", with: "_"),
+                   "calleeId": userId, "inviteId": invite, "roomName": room,
+                   "mediaType": media, "title": String((title.isEmpty ? room : title).prefix(80)),
+                   "displayName": signal["fromName"] as? String ?? "", "expiresAt": sent.doubleValue + 60_000],
+                  userId: userId, business: false, now: now)
+    }
+
+    func verifiedMeetingSignal(_ signal: [String: Any], now: Double) -> Self? {
+        guard isSignalPush, expiresAt > now,
+              let verified = Self(meetingSignal: signal, userId: calleeId, now: now),
+              verified.inviteId == inviteId, verified.mediaType == mediaType, verified.expiresAt == expiresAt else { return nil }
+        return verified
+    }
+
     func report(labels: [String: Any]) -> [String: Any] {
         // 系统接听布局不可定制；显示会议语义和会议号，不把业务 inviteId 当电话号码。
         let meetingLabel = labels["meetingInvitation"] as? String ?? "会议邀请"
         let numberLabel = labels["meetingNumber"] as? String ?? "会议号"
         let meeting = scene == "meeting"
+        let meetingName = title.map { "\(meetingLabel) · \($0)" } ?? meetingLabel
+        let meetingHandle = roomName.map { "\(numberLabel) \($0)" } ?? meetingLabel
         return ["callId": callId,
-                "displayName": meeting ? "\(meetingLabel) · \(title ?? displayName)" : displayName,
-                "handle": meeting ? "\(numberLabel) \(roomName ?? "")" : displayName,
-                "mediaType": mediaType, "scene": scene]
+                "displayName": meeting ? meetingName : displayName,
+                "handle": meeting ? meetingHandle : displayName,
+                // Meetings have a visual room and screen sharing. Use the system's
+                // video answer flow so it can unlock into the App.
+                "mediaType": meeting ? "video" : mediaType, "scene": scene]
     }
 
     static func callerName(excluding identifiers: [String], _ candidates: Any?...) -> String? {
@@ -144,7 +184,7 @@ struct NuwaxVoipPushInvitation {
             && sent.doubleValue + 60_000 > now && expiresAt <= sent.doubleValue + 60_000
     }
 
-    /// Meeting invites are ordinary `meeting_invite` messages; the push is only a locator.
+    /// Message-backed PushKit invites use the push as a locator for the verified IM message.
     private func matchesMeeting(_ message: [String: Any], now: Double) -> Bool {
         guard let body = message["body"] as? [String: Any],
               message["msgType"] as? String == "meeting_invite",

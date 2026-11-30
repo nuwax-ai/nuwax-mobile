@@ -6,9 +6,9 @@ import { dirname, join, resolve } from 'node:path';
 import { runInNewContext } from 'node:vm';
 import { transformSync } from 'esbuild';
 import JSON5 from 'json5';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { fingerprintBusinessQaSource } from '../../scripts/voip-native/prepare-business-qa.mjs';
-import { harmonyVoipSource } from '../../vite.config.mjs';
+import createViteConfig, { harmonyVoipSource } from '../../vite.config.mjs';
 
 const root = resolve(import.meta.dirname, '../..');
 const fixtures: string[] = [];
@@ -94,6 +94,30 @@ function applyBuildHook(project: string) {
 }
 
 describe('Harmony generated VoIP host', () => {
+  it.each(['app-harmony', 'h5'])('prepares signing only when loading the %s build configuration', platform => {
+    const directory = mkdtempSync(join(tmpdir(), 'nuwax-harmony-config-'));
+    fixtures.push(directory);
+    const compiler = join(directory, 'node_modules/@dcloudio/vite-plugin-uni');
+    mkdirSync(compiler, { recursive: true });
+    mkdirSync(join(directory, 'scripts'));
+    writeFileSync(join(compiler, 'index.js'), 'exports.default = () => ({ name: "uni:test" });');
+    writeFileSync(join(directory, 'scripts/local-base-env.sh'), 'printf "%s\\n" "$@" > signing-prepared.txt');
+    vi.stubEnv('UNI_CLI_CONTEXT', directory);
+    vi.stubEnv('UNI_INPUT_DIR', directory);
+    vi.stubEnv('UNI_PLATFORM', platform);
+    try {
+      createViteConfig();
+      const result = join(directory, 'signing-prepared.txt');
+      if (platform === 'app-harmony') {
+        expect(readFileSync(result, 'utf8')).toBe('--harmony-signing\n--hbuilderx\n');
+      } else {
+        expect(existsSync(result)).toBe(false);
+      }
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it.each(['dev', 'build'])('prepares the HBuilderX %s project before packaging without changing its signing config', async stage => {
     const { directory, writeProject } = await fixture('export default class EntryAbility extends UniEntryAbility {}');
     const overlay = readFileSync(join(root, 'harmony-configs/entry/src/main/module.json5'), 'utf8');

@@ -32,7 +32,8 @@ if [[ "${BASH_SOURCE[0]}" == "$0" && "${1:-}" == "--harmony-signing" ]]; then
   export NUWAX_HARMONY_DEBUG_CERT NUWAX_HARMONY_DEBUG_PROFILE NUWAX_HARMONY_RELEASE_CERT NUWAX_HARMONY_RELEASE_PROFILE
   export NUWAX_HARMONY_STORE_PASSWORD NUWAX_HARMONY_KEY_PASSWORD
   export NUWAX_HARMONY_DIST_PATH_DEV NUWAX_HARMONY_DIST_PATH_BUILD
-  exec node "$_NUWAX_LB_ENV_DIR/configure-harmony-signing.mjs"
+  shift
+  exec "${NUWAX_HARMONY_SIGNING_NODE:-node}" "$_NUWAX_LB_ENV_DIR/configure-harmony-signing.mjs" "$@"
 fi
 
 _nuwax_profile=""

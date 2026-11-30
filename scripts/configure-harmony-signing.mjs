@@ -15,6 +15,7 @@ const studio = process.env.DEVECO_HOME;
 const profilePath = join(root, 'harmony-configs/build-profile.json5');
 const manifestPath = join(root, 'manifest.json');
 const keyAlias = process.env.NUWAX_HARMONY_KEY_ALIAS;
+const fromHBuilder = process.argv.includes('--hbuilderx');
 
 function setting(name) {
   const value = process.env[name];
@@ -132,6 +133,7 @@ function configureLaunchPaths({ applyEdits, modify }) {
 }
 
 async function main() {
+  if (fromHBuilder && !process.env.NUWAX_HARMONY_SIGNING_DIR) return;
   setting('HBUILDERX_HOME');
   setting('DEVECO_HOME');
   setting('NUWAX_HARMONY_KEY_ALIAS');
@@ -146,7 +148,8 @@ async function main() {
   for (const file of [storeFile, ...signing.flatMap(({ certpath, profile }) => [certpath, profile])]) {
     if (!existsSync(file)) throw new Error(`缺少鸿蒙签名文件 ${file}`);
   }
-  const local = existsSync(profilePath) ? JSON5.parse(readFileSync(profilePath, 'utf8')) : readTemplate();
+  const originalProfile = existsSync(profilePath) ? readFileSync(profilePath, 'utf8') : '';
+  const local = originalProfile ? JSON5.parse(originalProfile) : readTemplate();
   const products = local.app.products ??= [];
   const missingProducts = signing.filter(({ name }) => !products.some(product => product.name === name));
   if (missingProducts.length) {
@@ -163,7 +166,11 @@ async function main() {
   const sourceManifest = readFileSync(manifestPath, 'utf8');
   const inline = JSON5.parse(sourceManifest)['app-harmony']?.distribute?.signingConfigs ?? {};
   const existing = local.app.signingConfigs ?? [];
+  const credentialPath = join(dirname(storeFile), 'material/nuwax-hbuilderx-passwords.json');
+  const sharedPasswords = existsSync(credentialPath) ? JSON.parse(readFileSync(credentialPath, 'utf8')) : null;
   const cipher = signingCipher(dirname(storeFile));
+  const savedPasswords = [...existing.map(entry => entry.material), sharedPasswords, ...Object.values(inline)];
+  let encrypted;
   let passwords;
   let certificate;
   const configuredStorePassword = process.env.NUWAX_HARMONY_STORE_PASSWORD;
@@ -172,7 +179,7 @@ async function main() {
     certificate = checkKeystore(storeFile, passwords);
     if (!certificate) throw new Error('local-secrets.env 中的鸿蒙口令或别名与密钥库不匹配');
   } else {
-    for (const saved of [...existing.map(entry => entry.material), ...Object.values(inline)]) {
+    for (const saved of savedPasswords) {
       if (!saved?.storePassword || !saved.keyPassword) continue;
       try {
         passwords = { store: cipher.decrypt(saved.storePassword), key: cipher.decrypt(saved.keyPassword) };
@@ -180,10 +187,14 @@ async function main() {
         continue;
       }
       certificate = checkKeystore(storeFile, passwords);
-      if (certificate) break;
+      if (certificate) {
+        encrypted = { storePassword: saved.storePassword, keyPassword: saved.keyPassword };
+        break;
+      }
     }
   }
   if (!certificate) {
+    if (fromHBuilder) throw new Error('请同步签名材料目录中的加密口令文件，或在本机 local-secrets.env 中配置鸿蒙口令');
     passwords = await promptPasswords();
     certificate = checkKeystore(storeFile, passwords);
   }
@@ -195,13 +206,12 @@ async function main() {
       throw new Error(`证书与签名私钥不匹配 ${certpath}`);
     }
   }
-  const storePassword = cipher.encrypt(passwords.store);
-  const keyPassword = cipher.encrypt(passwords.key);
+  encrypted ??= { storePassword: cipher.encrypt(passwords.store), keyPassword: cipher.encrypt(passwords.key) };
   local.app.signingConfigs = existing.filter(entry => entry.name !== 'default' && entry.name !== 'release');
   for (const { name, certpath, profile } of signing) {
     local.app.signingConfigs.push({
       name, type: 'HarmonyOS',
-      material: { storeFile, keyAlias, storePassword, keyPassword, certpath, profile, signAlg },
+      material: { storeFile, keyAlias, ...encrypted, certpath, profile, signAlg },
     });
   }
 
@@ -216,9 +226,11 @@ async function main() {
     }
   }
   if (readFileSync(manifestPath, 'utf8') !== sourceManifest) throw new Error('manifest.json 已变化，请重试');
-  writeLocal(profilePath, JSON.stringify(local, null, 2) + '\n');
+  const nextProfile = JSON.stringify(local, null, 2) + '\n';
+  if (nextProfile !== originalProfile) writeLocal(profilePath, nextProfile);
   if (cleanedManifest !== sourceManifest) writeLocal(manifestPath, cleanedManifest, statSync(manifestPath).mode & 0o777);
   configureLaunchPaths(jsonEditor);
+  if (process.argv.includes('--save-credentials')) writeLocal(credentialPath, JSON.stringify(encrypted, null, 2) + '\n');
   console.log('已配置 HBuilderX Debug 和 Release 签名。运行到鸿蒙使用调试签名，发行到应用市场使用发布签名。');
 }
 

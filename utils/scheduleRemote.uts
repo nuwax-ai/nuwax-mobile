@@ -1,0 +1,305 @@
+/**
+ * 日程页列表数据。按窗口调用我创建的日程接口，再折成现有卡片用的条目。
+ */
+import { SUCCESS_CODE } from "@/constants/codes.constants";
+import { CalendarCategoryEnum, CalendarEventStatusEnum } from "@/types/enums/calendar";
+import { CalendarEventQueryReq } from "@/types/interfaces/calendar";
+import { apiCalendarListMyCreated } from "@/servers/calendar/calendar.uts";
+import { apiResCode, apiResData } from "@/utils/apiResponse";
+import { emptyI18nParams, t as translateFn } from "@/utils/i18n";
+import { ScheduleEvent } from "@/utils/scheduleStore";
+import { ScheduleItem, scheduleDisplayItem, shiftDate, toIso } from "@/utils/scheduleBoard";
+
+const t = (key: string): string => translateFn(key, emptyI18nParams(), "");
+let lastFailAt = 0;
+
+function readText(obj: UTSJSONObject, key: string): string {
+  const raw = obj[key];
+  if (raw == null) {
+    return "";
+  }
+  const text = `${raw}`.trim();
+  if (text == "null" || text == "undefined") {
+    return "";
+  }
+  return text;
+}
+
+function readBool(obj: UTSJSONObject, key: string): boolean {
+  const raw = obj[key];
+  if (raw == true) {
+    return true;
+  }
+  return raw != null && `${raw}` == "true";
+}
+
+function asObject(raw: any | null): UTSJSONObject | null {
+  if (raw == null) {
+    return null;
+  }
+  try {
+    const text = JSON.stringify(raw);
+    if (text == null || text.length == 0 || text.charAt(0) != "{") {
+      return null;
+    }
+    return JSON.parse<UTSJSONObject>(text);
+  } catch (_error) {
+    return null;
+  }
+}
+
+function asRecordList(raw: any | null): UTSJSONObject[] {
+  const list: UTSJSONObject[] = [];
+  if (raw == null) {
+    return list;
+  }
+  try {
+    const text = JSON.stringify(raw);
+    if (text == null || text.length == 0 || text.charAt(0) != "[") {
+      return list;
+    }
+    const parsed = JSON.parse(text) as UTSJSONObject[] | null;
+    if (parsed == null) {
+      return list;
+    }
+    for (let i = 0; i < parsed.length; i++) {
+      const row = parsed[i];
+      if (row != null) {
+        list.push(row);
+      }
+    }
+  } catch (_error) {
+    return list;
+  }
+  return list;
+}
+
+function datePart(raw: string): string {
+  if (raw.length < 10) {
+    return "";
+  }
+  return raw.substring(0, 10);
+}
+
+function timePart(raw: string): string {
+  if (raw.length < 16) {
+    return "";
+  }
+  const separator = raw.charAt(10);
+  if (separator != "T" && separator != " ") {
+    return "";
+  }
+  return raw.substring(11, 16);
+}
+
+function clockToMin(clock: string): number {
+  const parts = clock.split(":");
+  if (parts.length < 2) {
+    return 0;
+  }
+  const hour = parseInt(parts[0]);
+  const minute = parseInt(parts[1]);
+  if (isNaN(hour) || isNaN(minute)) {
+    return 0;
+  }
+  return hour * 60 + minute;
+}
+
+function nextDate(iso: string): string {
+  const year = parseInt(iso.substring(0, 4));
+  const month = parseInt(iso.substring(5, 7));
+  const day = parseInt(iso.substring(8, 10));
+  if (isNaN(year) || isNaN(month) || isNaN(day)) {
+    return iso;
+  }
+  const next = shiftDate(year, month, day, 1);
+  return toIso(next[0], next[1], next[2]);
+}
+
+function extraValue(obj: UTSJSONObject, key: string): string {
+  const fields = asRecordList(obj["extraFields"]);
+  for (let i = 0; i < fields.length; i++) {
+    if (readText(fields[i], "key") == key) {
+      return readText(fields[i], "value");
+    }
+  }
+  return "";
+}
+
+function remindKey(obj: UTSJSONObject): string {
+  if (!readBool(obj, "remindEnabled")) {
+    return "none";
+  }
+  const minutes = parseInt(readText(obj, "remindBeforeMinutes"));
+  if (isNaN(minutes) || minutes <= 0) {
+    return "start";
+  }
+  if (minutes == 5) {
+    return "m5";
+  }
+  if (minutes == 15) {
+    return "m15";
+  }
+  if (minutes == 30) {
+    return "m30";
+  }
+  if (minutes == 60) {
+    return "h1";
+  }
+  if (minutes == 1440) {
+    return "d1";
+  }
+  return "m15";
+}
+
+function noteFailure(): void {
+  const now = Date.now();
+  if (now - lastFailAt < 1500) {
+    return;
+  }
+  lastFailAt = now;
+  uni.showToast({ title: t("Mobile.Message.loadFailed"), icon: "none" });
+}
+
+function itemOnDay(record: UTSJSONObject, iso: string, startDate: string, endDate: string, allDay: boolean): ScheduleItem | null {
+  const id = readText(record, "id");
+  if (id.length == 0) {
+    return null;
+  }
+  let title = readText(record, "title");
+  if (title.length == 0) {
+    title = t("Mobile.Discover.scheduleUntitled");
+  }
+  if (allDay) {
+    return scheduleDisplayItem(id, title, iso, true, 0, 0);
+  }
+  let startMin = iso == startDate ? clockToMin(timePart(readText(record, "startTime"))) : 0;
+  let endMin = iso == endDate ? clockToMin(timePart(readText(record, "endTime"))) : 24 * 60;
+  if (endMin <= startMin) {
+    endMin = startMin + 30;
+  }
+  if (endMin > 24 * 60) {
+    endMin = 24 * 60;
+  }
+  return scheduleDisplayItem(id, title, iso, false, startMin, endMin);
+}
+
+function mapRecords(raw: any | null, beginDate: string, endDate: string): ScheduleItem[] {
+  const items: ScheduleItem[] = [];
+  const records = asRecordList(raw);
+  for (let i = 0; i < records.length; i++) {
+    const record = records[i];
+    if (readText(record, "status") == `${CalendarEventStatusEnum.CANCELED}`) {
+      continue;
+    }
+    const startDate = datePart(readText(record, "startTime"));
+    if (startDate.length == 0) {
+      continue;
+    }
+    let eventEnd = datePart(readText(record, "endTime"));
+    if (eventEnd.length == 0 || eventEnd < startDate) {
+      eventEnd = startDate;
+    }
+    let cursor = startDate > beginDate ? startDate : beginDate;
+    const last = eventEnd < endDate ? eventEnd : endDate;
+    const allDay = readBool(record, "allDay");
+    let guard = 0;
+    while (cursor <= last && guard < 370) {
+      const item = itemOnDay(record, cursor, startDate, eventEnd, allDay);
+      if (item != null) {
+        items.push(item);
+      }
+      if (cursor == last) {
+        break;
+      }
+      const next = nextDate(cursor);
+      if (next == cursor) {
+        break;
+      }
+      cursor = next;
+      guard = guard + 1;
+    }
+  }
+  items.sort((a: ScheduleItem, b: ScheduleItem): number => {
+    if (a.date != b.date) {
+      return a.date < b.date ? -1 : 1;
+    }
+    if (a.allDay == true && b.allDay != true) {
+      return -1;
+    }
+    if (a.allDay != true && b.allDay == true) {
+      return 1;
+    }
+    return a.startMin - b.startMin;
+  });
+  return items;
+}
+
+/**
+ * 拉取我创建的工作日程。beginDate、endDate 为 yyyy-mm-dd，请求里补成当天的起止时间。
+ * 失败时返回 null，并提示一次。
+ */
+export async function fetchCreatedScheduleItems(beginDate: string, endDate: string): Promise<ScheduleItem[] | null> {
+  let begin = beginDate;
+  let end = endDate;
+  if (end < begin) {
+    begin = endDate;
+    end = beginDate;
+  }
+  const query = new CalendarEventQueryReq();
+  query.beginTime = begin + "T00:00:00";
+  query.endTime = end + "T23:59:59";
+  query.category = `${CalendarCategoryEnum.WORK}`;
+  try {
+    const res = await apiCalendarListMyCreated(query);
+    if (apiResCode(res) != SUCCESS_CODE) {
+      noteFailure();
+      return null;
+    }
+    return mapRecords(apiResData<any>(res), begin, end);
+  } catch (_error) {
+    noteFailure();
+    return null;
+  }
+}
+
+/** 从已拉取的窗口里取出某一天的条目，顺序保持接口结果排序。 */
+export function scheduleItemsOnDate(items: ScheduleItem[], iso: string): ScheduleItem[] {
+  const list: ScheduleItem[] = [];
+  for (let i = 0; i < items.length; i++) {
+    if (items[i].date == iso) {
+      list.push(items[i]);
+    }
+  }
+  return list;
+}
+
+/**
+ * 详情接口记录转成编辑页用的本地结构。读不到 id 或开始日期时返回 null。
+ */
+export function scheduleEventFromRecord(raw: any | null): ScheduleEvent | null {
+  const obj = asObject(raw);
+  if (obj == null) {
+    return null;
+  }
+  const startDate = datePart(readText(obj, "startTime"));
+  const id = readText(obj, "id");
+  if (id.length == 0 || startDate.length == 0) {
+    return null;
+  }
+  const event = new ScheduleEvent();
+  event.id = id;
+  event.title = readText(obj, "title");
+  event.startDate = startDate;
+  const endDate = datePart(readText(obj, "endTime"));
+  event.endDate = endDate.length > 0 ? endDate : startDate;
+  const allDay = readBool(obj, "allDay");
+  event.startTime = allDay ? "" : timePart(readText(obj, "startTime"));
+  event.endTime = allDay ? "" : timePart(readText(obj, "endTime"));
+  event.location = readText(obj, "location");
+  event.notes = readText(obj, "description");
+  const repeat = extraValue(obj, "repeat");
+  event.repeat = repeat.length > 0 ? repeat : "none";
+  event.remind = remindKey(obj);
+  return event;
+}

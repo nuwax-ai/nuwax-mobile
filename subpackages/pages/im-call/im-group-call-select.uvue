@@ -4,14 +4,14 @@
     <view class="gc-head">
       <view class="gc-head__btn" @click="close"><svg-icon name="icon-X" size="18" unit="px" color="#141416" /></view>
       <text class="gc-head__title">{{ pageTitle }}</text>
-      <view class="gc-head__btn gc-head__btn--text" @click="submit"><text class="gc-head__ok">发起</text></view>
+      <view class="gc-head__btn gc-head__btn--text" hover-class="gc-head__btn--active" @click="submit"><text class="gc-head__ok">发起</text></view>
     </view>
     <view class="gc-tip"><text class="gc-tip__text">选择要邀请的群成员，最多 19 人。</text></view>
     <view class="gc-toolbar">
       <text class="gc-count">已选 {{ selectedIds.length }} / {{ Math.min(members.length, 19) }} 人</text>
       <view class="gc-space" />
-      <text class="gc-link" @click="selectAll">全选</text>
-      <text class="gc-link" @click="clearAll">清空</text>
+      <text class="gc-link" hover-class="gc-link--active" @click="selectAll">全选</text>
+      <text class="gc-link" hover-class="gc-link--active" @click="clearAll">清空</text>
     </view>
     <scroll-view class="gc-list" direction="vertical" :show-scrollbar="false">
       <view v-if="loading" class="gc-state"><text class="gc-state__text">正在加载群成员…</text></view>
@@ -21,7 +21,9 @@
         <view class="gc-check" :class="isSelected(m) ? 'gc-check--on' : ''">
           <svg-icon v-if="isSelected(m)" name="icon-Check" size="11" unit="px" color="#ffffff" />
         </view>
-        <image v-if="m.avatar.length > 0" class="gc-avatar" :src="m.avatar" mode="aspectFill" />
+        <view v-if="m.avatar.length > 0 && m.avatarFailed != true" class="gc-avatar gc-avatar--clip">
+          <image class="gc-avatar__img" :src="m.avatar" mode="aspectFill" @error="handleAvatarError(m)" />
+        </view>
         <view v-else class="gc-avatar gc-avatar--text"><text class="gc-avatar__text">{{ m.name.charAt(0) }}</text></view>
         <text class="gc-name text-ellipsis">{{ m.name }}</text>
       </view>
@@ -40,13 +42,17 @@
   import { apiImSendMeetingInviteSignal } from "@/servers/imCall";
   import { apiResCode, apiResData } from "@/utils/apiResponse";
   import { generateUUID } from "@/utils/common";
-  import { imAvatarDisplayUrl } from "@/utils/imAvatarDisplay";
+  import { imAvatarDisplayUrl, resolveImAvatarDisplay } from "@/utils/imAvatarDisplay";
   import { makeMeetingNo } from "@/utils/meeting/meetingLink";
 
   class GroupCallMember {
     userId: string = "";
     name: string = "";
+    /** 接口原始地址：异步解析/跳转带参都用它，展示地址 avatar 可能是 blob:/data: */
+    avatarRaw: string = "";
     avatar: string = "";
+    /** 图片加载失败（或解析失败）后标死字母兜底，避免反复重试空白图 */
+    avatarFailed: boolean = false;
   }
 
   const convId = ref<string>("");
@@ -91,6 +97,56 @@
     return "";
   }
 
+  // ===== 头像（与群成员页/转发页同一套全端处理）=====
+
+  /** 展示尺寸 rpx：行内头像 40px，88rpx 在 2x/3x 下略大于盒高，够清晰且省流量 */
+  const AVATAR_SIZE_RPX = 88;
+
+  /** App-Android 不追踪 ref 数组内实例属性的原地变更：@error 置 avatarFailed /
+   *  异步解析回填 avatar 后 v-for 行可能不重渲，去抖合并一次整表重建强制重渲
+   *  （im-msg-read-status scheduleRowsRefresh 同款；key 稳定，iOS/H5 无副作用）。 */
+  let rowsRefreshTimer = 0;
+
+  function copyMembers(live: GroupCallMember[]): GroupCallMember[] {
+    const copy: GroupCallMember[] = [];
+    for (let i = 0; i < live.length; i++) copy.push(live[i]);
+    return copy;
+  }
+
+  function scheduleRowsRefresh(): void {
+    if (rowsRefreshTimer != 0) return;
+    rowsRefreshTimer = setTimeout((): void => {
+      rowsRefreshTimer = 0;
+      members.value = copyMembers(members.value);
+    }, 50);
+  }
+
+  /** 图片加载失败 → 字母兜底（并强制重渲，Android 上不重渲会停在空白图）。 */
+  function handleAvatarError(m: GroupCallMember): void {
+    m.avatarFailed = true;
+    scheduleRowsRefresh();
+  }
+
+  /** 批量解析头像展示地址：/api/f/ 受保护地址在 H5（ORB 拦截）与鸿蒙（ArkUI 直连
+   *  无 Cookie 必失败）上首帧返回空串，须换 Bearer temp 文件；Android/iOS 的 svg
+   *  与普通位图直连可用，这里只对受保护地址实际换链。已解析的行跳过（avatar 非空
+   *  且 ≠ 原址）；空串（藏图）与等于原址的行都要解析。 */
+  function resolveMemberAvatars(): void {
+    const live = members.value;
+    for (let i = 0; i < live.length; i++) {
+      const row = live[i];
+      const raw = row.avatarRaw;
+      if (raw.length == 0 || (row.avatar.length > 0 && row.avatar != raw)) continue;
+      resolveImAvatarDisplay(raw, AVATAR_SIZE_RPX).then((resolved: string) => {
+        if (resolved != raw && resolved != row.avatar) {
+          row.avatar = resolved;
+          row.avatarFailed = false; // 首帧失败可能已标死字母兜底，解析成功救回
+          scheduleRowsRefresh();
+        }
+      });
+    }
+  }
+
   async function loadMembers(): Promise<void> {
     if (loading.value || convId.value.length == 0) return;
     loading.value = true;
@@ -110,10 +166,13 @@
         m.name = readString(row, "nickName");
         if (m.name.length == 0) m.name = readString(row, "name");
         if (m.name.length == 0) m.name = "用户" + uid;
-        m.avatar = imAvatarDisplayUrl(readString(row, "avatar"), 88);
+        m.avatarRaw = readString(row, "avatar");
+        m.avatar = imAvatarDisplayUrl(m.avatarRaw, AVATAR_SIZE_RPX);
         out.push(m);
       }
       members.value = out;
+      // ★必须在赋值之后解析（行取自 ref 数组＝响应式代理实例，异步写回才触发刷新）
+      resolveMemberAvatars();
       const ids: string[] = [];
       const count = Math.min(out.length, 19);
       for (let i = 0; i < count; i++) ids.push(out[i].userId);
@@ -254,6 +313,7 @@
   .gc-head { height: 48px; padding: 0 8px; background-color: #ffffff; display: flex; flex-direction: row; align-items: center; }
   .gc-head__btn { width: 54px; height: 44px; align-items: center; justify-content: center; }
   .gc-head__btn--text { align-items: flex-end; }
+  .gc-head__btn--active { opacity: 0.55; }
   .gc-head__title { flex: 1; text-align: center; font-size: 17px; font-weight: 600; color: #141416; }
   .gc-head__ok { color: #5147ff; font-size: 15px; font-weight: 600; }
   .gc-tip { margin: 12px 16px 0; padding: 12px; border-radius: 10px; background-color: #efedff; }
@@ -261,12 +321,15 @@
   .gc-toolbar { height: 48px; padding: 0 18px; display: flex; flex-direction: row; align-items: center; }
   .gc-count { color: #777481; font-size: 13px; }
   .gc-space { flex: 1; }
-  .gc-link { margin-left: 18px; color: #5147ff; font-size: 13px; }
+  .gc-link { margin-left: 18px; padding: 2px 0; color: #5147ff; font-size: 13px; }
+  .gc-link--active { opacity: 0.5; }
   .gc-list { flex: 1; background-color: #ffffff; }
   .gc-row { height: 62px; padding: 0 18px; display: flex; flex-direction: row; align-items: center; border-bottom: 1px solid #f0eff3; }
   .gc-check { width: 20px; height: 20px; margin-right: 12px; border-radius: 10px; border: 1px solid #c7c5cf; align-items: center; justify-content: center; }
   .gc-check--on { border-color: #5147ff; background-color: #5147ff; }
   .gc-avatar { width: 40px; height: 40px; border-radius: 20px; margin-right: 12px; }
+  .gc-avatar--clip { overflow: hidden; }
+  .gc-avatar__img { width: 100%; height: 100%; }
   .gc-avatar--text { background-color: #7772d8; align-items: center; justify-content: center; }
   .gc-avatar__text { color: #ffffff; font-size: 16px; }
   .gc-name { flex: 1; color: #1f1f22; font-size: 15px; }

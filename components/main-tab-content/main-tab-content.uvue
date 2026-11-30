@@ -37,6 +37,7 @@
         @touchcancel="handleDismissTouchEnd"
       >
         <!-- #ifndef APP-HARMONY -->
+        <!-- #ifndef APP-ANDROID -->
         <view
           v-if="partnerVoiceAlive"
           class="tab-shell-record"
@@ -48,6 +49,7 @@
         >
           <voice-record-panel @close="handleVoicePanelClose()" @recording-change="handleVoiceRecordingChange($event)" />
         </view>
+        <!-- #endif -->
         <!-- #endif -->
         <view class="tab-shell-foreground" :style="pageStyle">
       <uni-tab class="tab-shell" :style="safeAreaStyle" :active-index="activeIndex" @change="handleTabChange">
@@ -74,13 +76,13 @@
       </uni-tab>
         </view>
       </view>
-      <!-- #ifdef APP-HARMONY -->
-      <!-- 录音层单独盖在消息页上滑入滑出。消息列表不跟轨道平移，
-           录音几秒后再返回时不会整页重绘闪一下。 -->
+      <!-- #ifdef APP-ANDROID || APP-HARMONY -->
+      <!-- 录音层盖在消息页上滑入滑出，消息列表不跟轨道平移。
+           跟手位移不绑 :style，由 paintVoiceCover 直接写原生 transform，避免每帧重排录音面板。 -->
       <view
         v-if="partnerVoiceAlive"
+        id="partner-voice-cover"
         class="tab-shell-record tab-shell-record--cover"
-        :style="harmonyRecordCoverStyle"
         @touchstart="handleDismissTouchStart"
         @touchmove="handleDismissTouchMove"
         @touchend="handleDismissTouchEnd"
@@ -88,6 +90,8 @@
       >
         <voice-record-panel @close="handleVoicePanelClose()" @recording-change="handleVoiceRecordingChange($event)" />
       </view>
+      <!-- #endif -->
+      <!-- #ifdef APP-HARMONY -->
       <view id="partner-pull-shell-fade" class="tab-shell__shell-fade" :style="harmonyShellFadeStyle" />
       <!-- #endif -->
       <!-- #ifndef APP-HARMONY -->
@@ -185,11 +189,12 @@
   });
   const trackStyle = computed((): string => {
     const width = stageViewportWidth.value;
-    // #ifdef APP-HARMONY
-    // 鸿蒙消息页保持单屏不动。录音层用独立盖层平移，见 harmonyRecordCoverStyle。
+    // #ifdef APP-HARMONY || APP-ANDROID
+    // 消息页保持单屏不动。录音层用独立盖层平移，见 paintVoiceCover。
     return `width: ${width}px;`;
     // #endif
     // #ifndef APP-HARMONY
+    // #ifndef APP-ANDROID
     const alive = partnerVoiceAlive.value;
     // 收成单屏时时长必须是 0。否则 translateX 从 -屏宽回到 0 会把消息页再滑进来一次。
     const duration = !alive || partnerVoiceDragging.value || partnerVoiceSnapless.value ? 0 : partnerVoiceSettleMs.value;
@@ -201,6 +206,7 @@
       shift = shift + 0.01;
     }
     return `width: ${trackWidth}px; transform: translateX(${shift}px); transition-property: transform; transition-duration: ${duration}ms; transition-timing-function: cubic-bezier(0.22, 0.61, 0.36, 1);`;
+    // #endif
     // #endif
   });
   const pageStyle = computed((): string => {
@@ -214,20 +220,114 @@
     const hit = partnerVoiceDragging.value && !partnerVoiceFromRecord.value ? "none" : "auto";
     return `width: ${stageViewportWidth.value}px; pointer-events: ${hit};`;
   });
-  // #ifdef APP-HARMONY
-  const harmonyRecordCoverStyle = computed((): string => {
-    const width = stageViewportWidth.value;
-    const duration = partnerVoiceDragging.value || partnerVoiceSnapless.value ? 0 : partnerVoiceSettleMs.value;
+  // #ifdef APP-ANDROID || APP-HARMONY
+  /** 录音盖层节点。跟手期间只改它的 transform，不改任何会进模板的响应式样式。 */
+  let voiceCoverEl: UniElement | null = null;
+  /** 本次跟手已经把过渡时长写成 0。之后每帧只写 transform，避免反复触发布局。 */
+  let voiceCoverFollow = false;
+
+  function voiceCoverShift(width: number): number {
     let shift = partnerVoiceOffset.value - width;
     if (partnerVoicePaint.value % 2 == 1) {
       shift = shift + 0.01;
     }
+    return shift;
+  }
+
+  function voiceCoverHit(): string {
     const covered = partnerVoiceOpen.value || partnerVoiceOffset.value > 1;
-    let hit = "none";
     if (covered && !(partnerVoiceDragging.value && !partnerVoiceFromRecord.value)) {
-      hit = "auto";
+      return "auto";
     }
-    return `width: ${width}px; pointer-events: ${hit}; transform: translateX(${shift}px); transition-property: transform; transition-duration: ${duration}ms; transition-timing-function: cubic-bezier(0.22, 0.61, 0.36, 1);`;
+    return "none";
+  }
+
+  function voiceCoverDuration(): number {
+    if (partnerVoiceDragging.value || partnerVoiceSnapless.value) {
+      return 0;
+    }
+    return partnerVoiceSettleMs.value;
+  }
+
+  /**
+   * 把当前位移写到盖层。Android 与鸿蒙共用。
+   * transformOnly 为真时只写 translateX（跟手）。松手后先写时长、下一帧再写终点，过渡才能跑起来。
+   */
+  function paintVoiceCover(durationMs: number, transformOnly: boolean): void {
+    if (!partnerVoiceAlive.value) {
+      voiceCoverEl = null;
+      voiceCoverFollow = false;
+      return;
+    }
+    if (voiceCoverEl == null) {
+      voiceCoverEl = uni.getElementById("partner-voice-cover") as UniElement | null;
+    }
+    const node = voiceCoverEl;
+    if (node == null) {
+      return;
+    }
+    const width = stageViewportWidth.value;
+    if (!transformOnly) {
+      const duration = Math.max(0, durationMs);
+      node.style.setProperty("width", width + "px");
+      node.style.setProperty("pointer-events", voiceCoverHit());
+      node.style.setProperty("transition-property", "transform");
+      node.style.setProperty("transition-duration", duration + "ms");
+      node.style.setProperty("transition-timing-function", duration <= 0 ? "linear" : "cubic-bezier(0.22, 0.61, 0.36, 1)");
+    }
+    node.style.setProperty("transform", "translateX(" + voiceCoverShift(width) + "px)");
+  }
+
+  function paintVoiceCoverSoon(): void {
+    if (voiceCoverEl != null) {
+      return;
+    }
+    nextTick((): void => {
+      const follow = partnerVoiceDragging.value;
+      paintVoiceCover(follow ? 0 : voiceCoverDuration(), false);
+      voiceCoverFollow = follow;
+    });
+  }
+
+  // 跟手只写原生 transform。松手时时长和终点分两帧写。
+  watch((): number => partnerVoiceOffset.value, (_offset: number): void => {
+    if (partnerVoiceDragging.value) {
+      paintVoiceCover(0, voiceCoverFollow);
+      voiceCoverFollow = voiceCoverEl != null;
+      paintVoiceCoverSoon();
+      return;
+    }
+    voiceCoverFollow = false;
+    paintVoiceCover(voiceCoverDuration(), false);
+  });
+  watch((): number => partnerVoiceSettleMs.value, (_ms: number): void => {
+    if (partnerVoiceDragging.value) {
+      return;
+    }
+    voiceCoverFollow = false;
+    // 这一帧写上松开后的时长，位移仍停在手指松开的位置。终点由随后的 offset 写入。
+    paintVoiceCover(voiceCoverDuration(), false);
+  });
+  watch((): boolean => partnerVoiceSnapless.value, (_snapless: boolean): void => {
+    if (!partnerVoiceDragging.value) {
+      voiceCoverFollow = false;
+      paintVoiceCover(voiceCoverDuration(), false);
+    }
+  });
+  watch((): number => partnerVoicePaint.value, (_paint: number): void => {
+    paintVoiceCover(voiceCoverDuration(), false);
+  });
+  watch((): boolean => partnerVoiceAlive.value, (alive: boolean): void => {
+    voiceCoverEl = null;
+    voiceCoverFollow = false;
+    if (!alive) {
+      return;
+    }
+    nextTick((): void => {
+      const follow = partnerVoiceDragging.value;
+      paintVoiceCover(follow ? 0 : voiceCoverDuration(), false);
+      voiceCoverFollow = follow && voiceCoverEl != null;
+    });
   });
   // #endif
 
@@ -288,7 +388,7 @@
   }
 
   function handleVoicePanelClose(): void {
-    // #ifdef APP-HARMONY
+    // #ifdef APP-HARMONY || APP-ANDROID
     // 录音几秒后系统栏高度可能已变。先在盖层还挡着时把消息页宽度对齐，再滑走录音层。
     safeArea.value = readMainTabSafeArea();
     nextTick((): void => {
@@ -296,7 +396,9 @@
     });
     // #endif
     // #ifndef APP-HARMONY
+    // #ifndef APP-ANDROID
     closePartnerVoiceDrawer();
+    // #endif
     // #endif
   }
 
@@ -1003,8 +1105,8 @@
   .tab-shell__pull-release-hint { position: absolute; left: 50%; margin-left: -58px; width: 116px; height: 28px; z-index: 11; border-radius: 14px; background-color: #e7e6ea; align-items: center; justify-content: center; opacity: 0; pointer-events: none; }
   .tab-shell__pull-release-hint-text { color: #55545c; font-size: 13px; line-height: 18px; }
   .tab-shell { flex: 1; height: 100%; box-sizing: border-box; background-color: #ffffff; /* #ifdef H5 || WEB */ padding-top: constant(safe-area-inset-top); padding-top: env(safe-area-inset-top, 0px); padding-left: constant(safe-area-inset-left); padding-left: env(safe-area-inset-left, 0px); padding-right: constant(safe-area-inset-right); padding-right: env(safe-area-inset-right, 0px); /* #endif */ }
-  /* 录音抽屉与主界面同排（宽 = 两屏，横向位移见 trackStyle）；`.tab-shell-stage` 与
-     `.tab-shell` 的样式沿用上方 Stage 版本，勿重复定义。 */
+  /* iOS 录音抽屉与主界面同排（宽 = 两屏，横向位移见 trackStyle）。
+     Android、鸿蒙的录音层是盖在消息页上的绝对定位层，消息页保持单屏。 */
   .tab-shell-track {
     height: 100%;
     flex-direction: row;
@@ -1024,7 +1126,11 @@
     left: 0;
     top: 0;
     bottom: 0;
+    width: 100%;
     z-index: 6;
+    pointer-events: none;
+    /* 首帧还没写到原生 transform 时先停在屏外，避免盖住消息页闪一下。 */
+    transform: translateX(-100%);
   }
 
   .tab-shell-foreground {

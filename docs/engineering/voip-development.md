@@ -50,9 +50,22 @@ source scripts/local-base-env.sh
 
 Harmony 的媒体宿主为原生 `NuwaxVoipMediaAbility`，媒体与通话控制不依赖 UTS 聊天页。Ability 内 ArkWeb 使用打包资源，不远程加载可变 JS。跨桥只传本次短期媒体凭据；平台登录 token 只留原生控制层。返回键把主 Ability 提到前台，保留媒体 Ability 与 VoIP 长时任务；挂断必须销毁资源。
 
-首次检出项目后在根目录执行 `pnpm install --frozen-lockfile`。日常在 HBuilderX 使用「运行到鸿蒙」或「发行 → App-鸿蒙」。真机运行使用调试证书和包含该设备 UDID 的 Debug Profile。应用市场发布使用发布证书和对应的 Release Profile。每位开发者把 DevEco Studio 生成的签名配置保存到本机的 `harmony-configs/build-profile.json5`。Git 会忽略该文件。HBuilderX 会优先使用 `manifest.json` 里的签名字段，迁移后请清除其中的个人签名配置。
+首次检出项目后执行 `pnpm install --frozen-lockfile`。把 [local-secrets.env.example](../../scripts/local-secrets.env.example) 的鸿蒙配置块复制到本机的 `scripts/local-secrets.env`，将 `NUWAX_HARMONY_SIGNING_DIR` 改成组内签名材料在本机的目录。然后在项目根目录运行以下命令。
 
-HBuilderX 会把 `harmony-configs/hvigorfile.ts` 复制到生成的原生工程。该配置在 Hvigor 编译前自动合并来电监听、媒体 Ability、路由和权限，并把媒体 JS、铃声和图标写入鸿蒙工程。在 `.hbuilderx/launch.json` 中通过 `distPathDev` 或 `distPathBuild` 指定外置盘或其他独立输出目录时，编译器会随 VoIP 原生模块传递源码位置。更新后清理项目编译缓存，再运行或发行一次，让 HBuilderX 重新生成工程。
+```bash
+pnpm harmony:signing
+```
+
+脚本从 HBuilderX 模板生成包含 Debug 和 Release 的本机 `harmony-configs/build-profile.json5`，并清理 `manifest.json` 中优先级更高的旧签名条目。首次使用时按提示输入口令。更换材料或目录后重新执行即可。Git 忽略本机的 `scripts/local-secrets.env` 和生成的 `harmony-configs/build-profile.json5`。示例已预填 macOS 标准工具安装路径，外置盘输出目录可选。
+
+| 用途 | HBuilderX 操作 | 证书 | 描述文件 |
+| --- | --- | --- | --- |
+| Debug 真机开发 | 运行 → 运行到鸿蒙 | `nuwax-signing-harmony-debug.cer` | `nuwax-signing-harmony-debug.p7b` |
+| Release 应用市场 | 发行 → App-Harmony-本地打包 → 生成安装包 | `nuwax-signing-harmony.cer` | `nuwax-signing-harmonyRelease.p7b` |
+
+两套签名使用 `nuwax-signing-harmony.p12`，别名为 `nuwax-harmony`。Debug 描述文件须包含目标真机的 UDID。运行到鸿蒙即使选择了 release 构建模式，也使用 Debug 签名。发布签名私钥由组内获授权的发布人员管理。
+
+HBuilderX 会把 `harmony-configs` 中的来电监听和媒体 Ability 声明复制到原生工程，再由 `hvigorfile.ts` 准备路由、权限、媒体 JS、铃声和图标。在 `.hbuilderx/launch.json` 中通过 `distPathDev` 或 `distPathBuild` 指定外置盘或其他独立输出目录时，编译器会随 VoIP 原生模块传递源码位置。更新后清理项目编译缓存，再运行或发行一次，让 HBuilderX 重新生成工程。
 
 需要用终端重复组装已生成的调试工程时，可继续使用同一套准备逻辑。
 

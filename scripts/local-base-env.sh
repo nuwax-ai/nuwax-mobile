@@ -16,6 +16,25 @@
 _NUWAX_LB_ENV_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
 _NUWAX_REPO_ROOT="$(cd "$_NUWAX_LB_ENV_DIR/.." && pwd)"
 
+_nuwax_load_local_secrets() {
+  local signing_env="${NUWAX_SIGNING_ENV:-${NUWAX_SIGNING_HOME:-${NUWAX_WORKSPACE_ROOT:-$HOME/workspace}/nuwax-signing}/local-secrets.env}"
+  if [[ -f "$_NUWAX_LB_ENV_DIR/local-secrets.env" ]]; then
+    source "$_NUWAX_LB_ENV_DIR/local-secrets.env"
+  elif [[ -f "$signing_env" ]]; then
+    source "$signing_env"
+  fi
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" && "${1:-}" == "--harmony-signing" ]]; then
+  _nuwax_load_local_secrets || exit 1
+  export HBUILDERX_HOME DEVECO_HOME
+  export NUWAX_HARMONY_SIGNING_DIR NUWAX_HARMONY_KEYSTORE NUWAX_HARMONY_KEY_ALIAS NUWAX_HARMONY_SIGN_ALG
+  export NUWAX_HARMONY_DEBUG_CERT NUWAX_HARMONY_DEBUG_PROFILE NUWAX_HARMONY_RELEASE_CERT NUWAX_HARMONY_RELEASE_PROFILE
+  export NUWAX_HARMONY_STORE_PASSWORD NUWAX_HARMONY_KEY_PASSWORD
+  export NUWAX_HARMONY_DIST_PATH_DEV NUWAX_HARMONY_DIST_PATH_BUILD
+  exec node "$_NUWAX_LB_ENV_DIR/configure-harmony-signing.mjs"
+fi
+
 _nuwax_profile=""
 if [[ -f "$_NUWAX_REPO_ROOT/custom-base.lock.json" && -f "$_NUWAX_LB_ENV_DIR/resolve-package-profile.mjs" ]]; then
   _nuwax_profile="$(node "$_NUWAX_LB_ENV_DIR/resolve-package-profile.mjs" sdk "${NUWAX_HX_VERSION:-}")" || return 1
@@ -32,12 +51,9 @@ export NUWAX_MAIN_ROOT="${NUWAX_MAIN_ROOT:-$_NUWAX_REPO_ROOT}"
 export NUWAX_BUNDLE_ID="${NUWAX_BUNDLE_ID:-com.nuwax.app}"
 export NUWAX_APPID="${NUWAX_APPID:-__UNI__8BF05E4}"
 
-# 本机敏感配置（gitignore）：AppKey / Android 正式签名 / iOS 签名。存在则 source，绝不入库。
-if [[ -f "$_NUWAX_LB_ENV_DIR/local-secrets.env" ]]; then
-  source "$_NUWAX_LB_ENV_DIR/local-secrets.env"
-elif [[ -f "${NUWAX_SIGNING_ENV:-${NUWAX_SIGNING_HOME:-$NUWAX_WORKSPACE_ROOT/nuwax-signing}/local-secrets.env}" ]]; then
-  source "${NUWAX_SIGNING_ENV:-${NUWAX_SIGNING_HOME:-$NUWAX_WORKSPACE_ROOT/nuwax-signing}/local-secrets.env}"
-fi
+# 本机敏感配置（gitignore）：AppKey 与各平台签名。
+_nuwax_load_local_secrets
+unset -f _nuwax_load_local_secrets
 
 # ---------- iOS ----------
 export UNIAPPX_SDK_ROOT="${UNIAPPX_SDK_ROOT:-$NUWAX_SDK_ROOT/ios/${NUWAX_HX_VERSION}/UniAppX-iOS@${NUWAX_HX_VERSION}}"

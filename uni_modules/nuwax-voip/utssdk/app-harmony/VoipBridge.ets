@@ -501,7 +501,8 @@ export class VoipBridge {
     const next = await VoipBridge.verifiedInvitation(message, senderAvatar)
     if (!next || next.callId === VoipBridge.pendingIncoming?.invite.callId || VoipBridge.reconcileVerifiedAvatar(next)) return
     if (VoipBridge.current || VoipBridge.pendingIncoming) {
-      VoipBridge.queue.push({ type: 'busyIncoming', scope: config.scope, callId: next.callId,
+      // receiveInvitation 里没有局部 config（verifiedInvitation 才有），只能从单例配置取。
+      VoipBridge.queue.push({ type: 'busyIncoming', scope: VoipBridge.configuration?.scope ?? '', callId: next.callId,
         callerName: next.callerDisplayName ?? '', callerAvatar: next.callerAvatar ?? '', mediaType: next.mediaType })
       if (VoipBridge.queue.length > 256) VoipBridge.queue.shift()
       VoipBridge.listeners.forEach(callback => callback())

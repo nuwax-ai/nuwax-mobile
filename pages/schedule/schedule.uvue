@@ -2,8 +2,16 @@
   <view class="schedule">
     <custom-nav-bar :title="t('Mobile.Discover.calendar')" className="border-b" hasSafetyZone :show-back="true">
       <template #right>
-        <view class="schedule__today" @click="onToday">
-          <text class="schedule__today-text">{{ t("Mobile.Discover.scheduleToday") }}</text>
+        <view class="schedule__nav">
+          <view class="schedule__icon" @click="openContacts">
+            <svg-icon name="icon-User" size="20" unit="px" color="#141416" />
+          </view>
+          <view class="schedule__icon" @click="onCreate">
+            <svg-icon name="icon-Plus" size="20" unit="px" color="#141416" />
+          </view>
+          <view class="schedule__today" @click="onToday">
+            <text class="schedule__today-text">{{ t("Mobile.Discover.scheduleToday") }}</text>
+          </view>
         </view>
       </template>
     </custom-nav-bar>
@@ -88,17 +96,96 @@
       @pick="onSelect"
       @open="onOpen"
     />
+
+    <schedule-contact-day
+      ref="compareRef"
+      :user-id="selectedContactId"
+      :name="selectedContactName"
+      :avatar="selectedContactAvatar"
+      :year="selectedYear"
+      :month="selectedMonth"
+      :day="selectedDay"
+      @switch-contact="openContacts"
+    />
+
+    <uni-modal-popup
+      ref="contactPopupRef"
+      position="bottom"
+      height="78%"
+      :show-header="false"
+      :body-scroll="false"
+      :mask-click="true"
+      :round="true"
+      :close-on-slide-down="false"
+      :z-index="1800"
+    >
+      <view class="contacts">
+        <view class="contacts__bar">
+          <text class="contacts__cancel" @click="closeContacts">{{ t("Mobile.Common.cancel") }}</text>
+          <text class="contacts__title">{{ t("Mobile.Discover.schedulePickContact") }}</text>
+          <view class="contacts__cancel contacts__cancel--ghost"></view>
+        </view>
+        <view v-if="contactLoading && contacts.length == 0" class="contacts__state">
+          <text class="contacts__state-text">{{ t("Mobile.Page.loadingMore") }}</text>
+        </view>
+        <view v-else-if="contactFailed && contacts.length == 0" class="contacts__state" @click="loadContacts">
+          <text class="contacts__state-text">{{ t("Mobile.Message.loadFailed") }}</text>
+        </view>
+        <view v-else-if="contacts.length == 0" class="contacts__state">
+          <text class="contacts__state-text">{{ t("Mobile.Message.emptyContact") }}</text>
+        </view>
+        <scroll-view v-else class="contacts__list" direction="vertical" :show-scrollbar="false">
+          <view
+            v-for="(person, index) in contacts"
+            :key="index"
+            class="contacts__row"
+            @click="pickContact(person.userId)"
+          >
+            <image
+              v-if="person.avatar.length > 0"
+              class="contacts__avatar"
+              :src="person.avatar"
+              mode="aspectFill"
+              @error="clearContactAvatar(index)"
+            />
+            <view v-else class="contacts__avatar" :style="avatarStyle(person.name)">
+              <text class="contacts__letters">{{ avatarLetters(person.name) }}</text>
+            </view>
+            <view class="contacts__main">
+              <text class="contacts__name">{{ person.name }}</text>
+              <text v-if="person.remark.length > 0" class="contacts__remark">{{ person.remark }}</text>
+            </view>
+            <view :class="person.userId == selectedContactId ? 'contacts__radio contacts__radio--on' : 'contacts__radio'">
+              <svg-icon v-if="person.userId == selectedContactId" name="icon-Check" size="12" unit="px" color="#ffffff" />
+            </view>
+          </view>
+        </scroll-view>
+        <safety-zone />
+      </view>
+    </uni-modal-popup>
   </view>
 </template>
 
 <script setup lang="uts">
-  import { ref } from "vue";
+  import { ref, type ComponentPublicInstance } from "vue";
   import { onShow } from "@dcloudio/uni-app";
   import MonthCalendar from "@/components/month-calendar/month-calendar.uvue";
   import ScheduleGrid from "./components/schedule-grid.uvue";
   import ScheduleAgenda from "./components/schedule-agenda.uvue";
+  import ScheduleContactDay from "./components/schedule-contact-day.uvue";
   import { emptyI18nParams, t as translateFn } from "@/utils/i18n";
   import { ScheduleItem, dateLine as formatDateLine, itemsOnDate, shiftDate, toIso } from "@/utils/scheduleBoard";
+  import { avatarGradient } from "@/pages/message/components/im-row-helpers.uts";
+  import { apiImContacts } from "@/servers/im";
+  import { SUCCESS_CODE } from "@/constants/codes.constants";
+  import { apiResCode, apiResData } from "@/utils/apiResponse";
+
+  class ScheduleContact {
+    userId: string = "";
+    name: string = "";
+    avatar: string = "";
+    remark: string = "";
+  }
 
   const t = (key: string): string => translateFn(key, emptyI18nParams(), "");
   const today = new Date();
@@ -111,6 +198,14 @@
   const showingToday = ref<boolean>(false);
   const monthItems = ref<ScheduleItem[]>([]);
   const markVersion = ref<number>(0);
+  const contactPopupRef = ref<any | null>(null);
+  const compareRef = ref<any | null>(null);
+  const contacts = ref<ScheduleContact[]>([]);
+  const contactLoading = ref<boolean>(false);
+  const contactFailed = ref<boolean>(false);
+  const selectedContactId = ref<string>("");
+  const selectedContactName = ref<string>("");
+  const selectedContactAvatar = ref<string>("");
 
   const weekdayKeys: string[] = [
     "Mobile.Discover.weekdaySun",
@@ -187,6 +282,157 @@
     });
   }
 
+  function callContactPopup(method: string): void {
+    const proxy = contactPopupRef.value as ComponentPublicInstance | null;
+    if (proxy == null) {
+      return;
+    }
+    proxy.$callMethod(method);
+  }
+
+  function closeContacts(): void {
+    callContactPopup("close");
+  }
+
+  function openCompare(): void {
+    const proxy = compareRef.value as ComponentPublicInstance | null;
+    if (proxy == null) {
+      return;
+    }
+    proxy.$callMethod("open");
+  }
+
+  function pickContact(userId: string): void {
+    selectedContactId.value = userId;
+    const list = contacts.value;
+    for (let i = 0; i < list.length; i++) {
+      if (list[i].userId == userId) {
+        selectedContactName.value = list[i].name;
+        selectedContactAvatar.value = list[i].avatar;
+        break;
+      }
+    }
+    closeContacts();
+    setTimeout(() => {
+      openCompare();
+    }, 30);
+  }
+
+  function clearContactAvatar(index: number): void {
+    const list = contacts.value;
+    if (index < 0 || index >= list.length) {
+      return;
+    }
+    list[index].avatar = "";
+    contacts.value = list;
+  }
+
+  function avatarLetters(name: string): string {
+    let cleaned = "";
+    for (let i = 0; i < name.length; i++) {
+      const ch = name.charAt(i);
+      if (ch != " " && ch != "\t" && ch != "　") {
+        cleaned += ch;
+      }
+    }
+    if (cleaned.length == 0) {
+      return "#";
+    }
+    let hasCjk = false;
+    for (let i = 0; i < cleaned.length; i++) {
+      const code = cleaned.charCodeAt(i);
+      if (code != null && code > 0x2e80) {
+        hasCjk = true;
+        break;
+      }
+    }
+    if (hasCjk && cleaned.length >= 2) {
+      return cleaned.substring(cleaned.length - 2);
+    }
+    return cleaned.charAt(0);
+  }
+
+  function avatarStyle(name: string): string {
+    return "background-image: " + avatarGradient(name) + ";";
+  }
+
+  function readText(obj: UTSJSONObject, key: string): string {
+    const raw = obj[key];
+    if (raw == null) {
+      return "";
+    }
+    const text = `${raw}`.trim();
+    if (text == "null" || text == "undefined") {
+      return "";
+    }
+    return text;
+  }
+
+  function readRows(raw: any | null): UTSJSONObject[] {
+    if (raw == null) {
+      return [];
+    }
+    return raw as UTSJSONObject[];
+  }
+
+  async function loadContacts(): Promise<void> {
+    if (contactLoading.value) {
+      return;
+    }
+    contactLoading.value = true;
+    contactFailed.value = false;
+    try {
+      const res = await apiImContacts();
+      if (apiResCode(res) != SUCCESS_CODE) {
+        contactFailed.value = true;
+        contactLoading.value = false;
+        return;
+      }
+      const dataRaw = apiResData<any>(res);
+      const data = dataRaw != null ? (dataRaw as UTSJSONObject) : null;
+      const items = data != null ? readRows(data["items"]) : [];
+      const next: ScheduleContact[] = [];
+      for (let i = 0; i < items.length; i++) {
+        const row = items[i];
+        const status = readText(row, "status");
+        if (status == "2" || status == "3") {
+          continue;
+        }
+        const userId = readText(row, "userId");
+        if (userId.length == 0) {
+          continue;
+        }
+        const display = readText(row, "displayName");
+        const nick = readText(row, "nickName");
+        const account = readText(row, "userName");
+        let name = display;
+        if (name.length == 0) {
+          name = nick;
+        }
+        if (name.length == 0) {
+          name = account;
+        }
+        const person = new ScheduleContact();
+        person.userId = userId;
+        person.name = name.length > 0 ? name : userId;
+        person.avatar = readText(row, "avatar");
+        person.remark = readText(row, "remark");
+        next.push(person);
+      }
+      contacts.value = next;
+    } catch (_error) {
+      contactFailed.value = true;
+    }
+    contactLoading.value = false;
+  }
+
+  function openContacts(): void {
+    callContactPopup("open");
+    if (contacts.value.length == 0) {
+      loadContacts();
+    }
+  }
+
   onShow(() => {
     markVersion.value = markVersion.value + 1;
     refreshMonthLine();
@@ -204,14 +450,144 @@
     background-color: #f7f7f8;
   }
 
+  .schedule__nav {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .schedule__icon {
+    width: 32px;
+    height: 32px;
+    margin-right: 4px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
   .schedule__today {
     height: 28px;
+    margin-left: 4px;
     padding: 0 12px;
     border-radius: 14px;
     background-color: #eeedfe;
     display: flex;
     align-items: center;
     justify-content: center;
+  }
+
+  .contacts {
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+    background-color: #ffffff;
+  }
+
+  .contacts__bar {
+    height: 52px;
+    padding: 0 16px;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .contacts__cancel {
+    width: 48px;
+    font-size: 16px;
+    color: #1f2329;
+  }
+
+  .contacts__cancel--ghost {
+    color: rgba(0, 0, 0, 0);
+  }
+
+  .contacts__title {
+    flex: 1;
+    font-size: 16px;
+    font-weight: 600;
+    color: #1f2329;
+    text-align: center;
+  }
+
+  .contacts__state {
+    flex: 1;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .contacts__state-text {
+    font-size: 14px;
+    color: #86909c;
+  }
+
+  .contacts__list {
+    flex: 1;
+  }
+
+  .contacts__row {
+    padding: 10px 16px;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .contacts__avatar {
+    width: 44px;
+    height: 44px;
+    border-radius: 22px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    overflow: hidden;
+    flex-shrink: 0;
+  }
+
+  .contacts__letters {
+    font-size: 15px;
+    font-weight: 600;
+    color: #ffffff;
+  }
+
+  .contacts__main {
+    flex: 1;
+    min-width: 0;
+    margin-left: 12px;
+    margin-right: 12px;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .contacts__name {
+    font-size: 16px;
+    font-weight: 600;
+    line-height: 22px;
+    color: #1f2329;
+  }
+
+  .contacts__remark {
+    margin-top: 2px;
+    font-size: 13px;
+    line-height: 18px;
+    color: #86909c;
+  }
+
+  .contacts__radio {
+    width: 22px;
+    height: 22px;
+    border-radius: 11px;
+    border-width: 1.5px;
+    border-style: solid;
+    border-color: #d0d3d8;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+
+  .contacts__radio--on {
+    border-color: #5b4dff;
+    background-color: #5b4dff;
   }
 
   .schedule__today-text {

@@ -1,11 +1,13 @@
 import { spawnSync } from 'node:child_process';
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { runInNewContext } from 'node:vm';
 import { transformSync } from 'esbuild';
 import { afterEach, describe, expect, it } from 'vitest';
 import { fingerprintBusinessQaSource } from '../../scripts/voip-native/prepare-business-qa.mjs';
+import { harmonyVoipSource } from '../../vite.config.mjs';
 
 const root = resolve(import.meta.dirname, '../..');
 const fixtures: string[] = [];
@@ -73,6 +75,22 @@ afterEach(() => {
   for (const path of fixtures.splice(0)) rmSync(path, { recursive: true, force: true });
 });
 
+function applyBuildHook(project: string) {
+  const code = transformSync(readFileSync(join(root, 'harmony-configs/hvigorfile.ts'), 'utf8'), { loader: 'ts', format: 'cjs' }).code;
+  const system = {};
+  const require = createRequire(import.meta.url);
+  const loaded = { exports: {} };
+  runInNewContext(code, {
+    module: loaded,
+    exports: loaded.exports,
+    process,
+    require: (id: string) => id === '@ohos/hvigor-ohos-plugin' ? { appTasks: system } : require(id),
+  });
+  const config = (loaded.exports as { default: { system: unknown; plugins: { apply(node: { getNodePath(): string }): void }[] } }).default;
+  expect(config.system).toBe(system);
+  config.plugins[0].apply({ getNodePath: () => project });
+}
+
 describe('Harmony generated VoIP host', () => {
   it.each(['dev', 'build'])('prepares the HBuilderX %s project before packaging without changing its signing config', async stage => {
     const { directory, writeProject } = await fixture('export default class EntryAbility extends UniEntryAbility {}');
@@ -81,27 +99,43 @@ describe('Harmony generated VoIP host', () => {
     const project = join(directory, 'unpackage', 'dist', stage, 'app-harmony');
     mkdirSync(dirname(project), { recursive: true });
     renameSync(join(directory, 'unpackage/app-harmony'), project);
-    const hook = join(project, 'hvigorfile.ts');
-    cpSync(join(root, 'harmony-configs/hvigorfile.ts'), hook);
-
-    const code = transformSync(readFileSync(hook, 'utf8'), { loader: 'ts', format: 'cjs' }).code;
-    const system = {};
-    const require = createRequire(import.meta.url);
-    const loaded = { exports: {} };
-    runInNewContext(code, {
-      module: loaded,
-      exports: loaded.exports,
-      process,
-      require: (id: string) => id === '@ohos/hvigor-ohos-plugin' ? { appTasks: system } : require(id),
-    });
-    const config = (loaded.exports as { default: { system: unknown; plugins: { apply(node: { getNodePath(): string }): void }[] } }).default;
-    expect(config.system).toBe(system);
-    config.plugins[0].apply({ getNodePath: () => project });
+    applyBuildHook(project);
 
     expect(readFileSync(join(project, 'build-profile.json5'), 'utf8')).toBe(signing);
     expect(readFileSync(join(project, 'entry/src/main/module.json5'), 'utf8')).toContain(listener);
     expect(readFileSync(join(project, 'entry/src/main/resources/rawfile/voip/media.js'), 'utf8')).toContain('nuwax.voip.media-ready.v1');
     expect(existsSync(join(directory, 'static/app/voip'))).toBe(false);
+  });
+
+  it.each(['distPathDev', 'distPathBuild'])('uses the compiler marker for a separate HBuilderX %s directory', async outputKey => {
+    const { directory, write, writeProject } = await fixture('export default class EntryAbility extends UniEntryAbility {}');
+    const signing = '{"app":{"signingConfigs":[]}}';
+    writeProject('unpackage/app-harmony/build-profile.json5', signing);
+    const compiled = join(directory, 'unpackage/app-harmony');
+    const external = mkdtempSync(join(tmpdir(), 'nuwax-harmony-external-'));
+    fixtures.push(external);
+    const project = join(external, 'app-harmony');
+    harmonyVoipSource(directory).generateBundle.call({
+      emitFile(asset: { fileName: string; source: string }) {
+        write(join('unpackage/app-harmony', asset.fileName), asset.source);
+      },
+    });
+    cpSync(compiled, project, { recursive: true });
+    write('.hbuilderx/launch.json', `{
+      // Project-local HBuilderX launch settings
+      configurations: [{ type: 'uni-app:app-harmony', ${outputKey}: ${JSON.stringify(project)} }],
+    }`);
+
+    applyBuildHook(project);
+    expect(readFileSync(join(project, 'build-profile.json5'), 'utf8')).toBe(signing);
+    expect(readFileSync(join(project, 'entry/src/main/module.json5'), 'utf8')).toContain(listener);
+    expect(readFileSync(join(project, 'entry/src/main/resources/rawfile/voip/media.js'), 'utf8')).toContain('nuwax.voip.media-ready.v1');
+    expect(readFileSync(join(compiled, 'entry/src/main/module.json5'), 'utf8')).not.toContain(listener);
+
+    const unconfigured = join(external, 'unconfigured');
+    cpSync(compiled, unconfigured, { recursive: true });
+    expect(() => applyBuildHook(unconfigured)).toThrow('鸿蒙通话资源准备失败');
+    expect(readFileSync(join(unconfigured, 'entry/src/main/module.json5'), 'utf8')).not.toContain(listener);
   });
 
   it('installs one synchronous hook and one listener and is safe to run again', async () => {

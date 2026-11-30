@@ -39,7 +39,23 @@ function prepareEntryAbility(source) {
 
 const root = await realpath(fileURLToPath(new URL('../', import.meta.url)));
 const project = await realpath(resolve(process.argv[2] ?? `${root}/unpackage/dist/dev/app-harmony`));
-if (!['out', 'unpackage'].some(dir => relative(root, project).startsWith(dir + sep))) throw new Error('Refusing to modify a project outside this worktree ignored output');
+if (!['out', 'unpackage'].some(dir => relative(root, project).startsWith(dir + sep))) {
+  const launchFile = await readFile(resolve(root, '.hbuilderx/launch.json'), 'utf8').catch(error => {
+    if (error.code === 'ENOENT') return '{}';
+    throw error;
+  });
+  const configuredPaths = (JSON5.parse(launchFile).configurations ?? [])
+    .filter(config => config.type === 'uni-app:app-harmony')
+    .flatMap(config => [config.distPathDev, config.distPathBuild])
+    .filter(value => typeof value === 'string' && value.length > 0);
+  const outputPaths = await Promise.all(configuredPaths.map(path => realpath(resolve(root, path)).catch(error => {
+    if (error.code === 'ENOENT') return null;
+    throw error;
+  })));
+  if (!outputPaths.includes(project)) {
+    throw new Error('[voip] 鸿蒙工程必须位于当前项目的构建目录，或由 .hbuilderx/launch.json 的 distPathDev / distPathBuild 指定');
+  }
+}
 const voiceQaLibrary = process.env.NUWAX_HARMONY_VOICE_LIBRARY;
 if (voiceQaLibrary) await verifyVoiceQaTarget(root, project);
 const entry = `${project}/entry/src/main`;

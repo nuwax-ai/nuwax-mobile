@@ -101,11 +101,12 @@ describe('ArkWeb camera preview', () => {
     const pending = engine.execute({ op: 'connect', callId: 'video', mediaType: 'video', cameraEnabled: false });
     await vi.waitFor(() => expect(fake.rooms).toHaveLength(1));
     const room = fake.rooms[0], participant = room.localParticipant;
+    let facingMode = 'user';
     const track = {
-      attach: vi.fn(() => ({ remove: vi.fn() })),
+      attach: vi.fn(() => ({ style: { transform: '' }, remove: vi.fn() })),
       detach: vi.fn(),
-      restartTrack: vi.fn(async () => {}),
-      mediaStreamTrack: { getSettings: () => ({ facingMode: 'user' }) },
+      restartTrack: vi.fn(async ({ facingMode: mode }: { facingMode: string }) => { facingMode = mode; }),
+      mediaStreamTrack: { getSettings: () => ({ facingMode }) },
     };
     const publication = { videoTrack: track };
     participant.setCameraEnabled.mockResolvedValue(publication);
@@ -125,10 +126,15 @@ describe('ArkWeb camera preview', () => {
     await engine.execute({ op: 'background', hidden: false });
     const firstPreview = root.append.mock.calls[0][0];
     expect(firstPreview).toMatchObject({ className: 'local-video', muted: true, playsInline: true });
+    expect(firstPreview.style.transform).toBe('scaleX(-1)');
     await engine.execute({ op: 'background', hidden: false });
     expect(track.attach).toHaveBeenCalledTimes(1);
     await engine.execute({ op: 'switchCamera', callId: 'video' });
     expect(track.restartTrack).toHaveBeenCalledWith({ facingMode: 'environment' });
+    expect(firstPreview.style.transform).toBe('');
+    await engine.execute({ op: 'switchCamera', callId: 'video' });
+    expect(track.restartTrack).toHaveBeenLastCalledWith({ facingMode: 'user' });
+    expect(firstPreview.style.transform).toBe('scaleX(-1)');
     expect(events).toContainEqual({ type: 'cameraSwitching', callId: 'video', enabled: false });
 
     await engine.execute({ op: 'background', hidden: true });
@@ -137,6 +143,7 @@ describe('ArkWeb camera preview', () => {
     expect(participant.setCameraEnabled).toHaveBeenLastCalledWith(false);
     await engine.execute({ op: 'background', hidden: false });
     expect(root.append).toHaveBeenCalledTimes(2);
+    expect(root.append.mock.calls[1][0].style.transform).toBe('scaleX(-1)');
 
     await engine.execute({ op: 'camera', callId: 'video', enabled: false });
     await engine.execute({ op: 'background', hidden: true });

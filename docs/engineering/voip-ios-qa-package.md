@@ -54,7 +54,7 @@ shasum -a 256 "$IPA"
 bash scripts/voip-native/install-nuwax-ios.sh "$COREDEVICE_ID" "$IPA"
 ```
 
-首次安装和更新都用上述脚本。它先验证 `com.nuwax.app` 的签名，直接安装或覆盖，再回读手机上的版本和构建号。出现「设备回读通过」后，在手机上打开「女娲Nuwax」，确认能进入 App。两次打包可能沿用同一版本和构建号，交接时请记录本次 IPA 的 SHA-256。Apple Configurator 也可用于安装已签名的 IPA。
+首次安装和更新都用上述脚本。它先验证 `com.nuwax.app` 的签名，直接安装或覆盖，再回读手机上的版本和构建号。出现「设备回读通过」后，在手机上打开「女娲伙伴」，确认能进入 App。两次打包可能沿用同一版本和构建号，交接时请记录本次 IPA 的 SHA-256。Apple Configurator 也可用于安装已签名的 IPA。
 
 如果安装失败，保留现有 App 和数据，先检查连接、信任、解锁状态、开发者模式，以及描述文件是否覆盖该手机、是否与签名证书匹配。
 

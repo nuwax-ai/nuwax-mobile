@@ -6,7 +6,7 @@
 
 ## 当前入口与范围
 
-使用完整“女娲Nuwax”App：同意隐私政策 → 登录测试环境 → 消息 → 真人联系人单聊 → 加号 → 语音/视频通话。安装身份仍为 `com.nuwax.app` / `__UNI__8BF05E4`。无需测试页面、Alice/Bob 身份或本地开发呼叫服务。真实 App 忽略专用测试宿主留下的开发身份。
+使用完整“女娲伙伴”App：同意隐私政策 → 登录测试环境 → 消息 → 真人联系人单聊 → 加号 → 语音/视频通话。安装身份仍为 `com.nuwax.app` / `__UNI__8BF05E4`。无需测试页面、Alice/Bob 身份或本地开发呼叫服务。真实 App 忽略专用测试宿主留下的开发身份。
 
 2026-11-26 起，Android/iOS 的普通云发行包和原测试包统一走新版单聊通话，使用当前配置的 HTTPS 服务地址。云发行默认使用 `https://agent.nuwax.com`，切换测试域名后仍使用相同通话页面。Android 本地 tester 仍可通过原生固定域名限制测试包，iOS 独立 tester 仍固定测试环境。鸿蒙业务入口使用测试地址 `https://testagent.xspaceagi.com`，可通过 HBuilderX development 模式或隔离签名测试包联调。`isVoipPlatformAccepted()` 仍为 false。能力由单聊详情及联系人 `subjectType=1` 判断，未知主体、群聊和智能体暂不开放。能力查询和创建均拦截同账号自呼。
 

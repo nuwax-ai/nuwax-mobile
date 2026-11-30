@@ -41,6 +41,8 @@ import LiveKitClient
     private var microphone = true, camera = false, audioActive = false
     private var remoteVideo = false
     private var switchingCameraTrack: LocalVideoTrack?
+    private var cameraPublicationTask: Task<Void, Error>?
+    private let videoPictureInPicture = NuwaxVoipVideoPictureInPicture()
     private var ownsCallAudio = false
     private var audioRouteChosen = false
     private var defaultAudioRoutePending = false
@@ -63,6 +65,10 @@ import LiveKitClient
     private var getuiBinding: (token: Data, cid: String)?
     private var pushProvider: String { NuwaxVoipClientPolicy.pushProvider(info: Bundle.main.infoDictionary ?? [:]) }
     private var systemBridge: NuwaxSystemCalling?
+    /// The push registry and the system bridge stay available for offline invitations.
+    private var appManagedCallID: String?
+    private var callSystem: NuwaxSystemCalling? { appManagedCallID == nil ? systemBridge : nil }
+    private var pendingAppAnswerMedia: String?
     #if DEBUG
     private var systemDiagnostics: NuwaxVoipSystemDiagnostics?
     #endif
@@ -127,13 +133,21 @@ import LiveKitClient
     }
     @objc public nonisolated static func createVideoView(_ local: Bool) -> UIView {
         MainActor.assumeIsolated {
-            let video = VideoView(); shared.views.append(WeakVideoView(video, local: local)); shared.refreshViews(); return video
+            let video = VideoView()
+            shared.views.append(WeakVideoView(video, local: local))
+            shared.refreshViews()
+            if !local {
+                // The UTS binding attaches the view after this method returns.
+                DispatchQueue.main.async { shared.refreshViews() }
+            }
+            return video
         }
     }
     @objc public nonisolated static func releaseVideoView(_ view: UIView) {
         MainActor.assumeIsolated {
             (view as? VideoView)?.track = nil
             shared.views.removeAll { $0.view == nil || $0.view === view }
+            shared.refreshViews()
         }
     }
     private func emit(_ type: String, _ values: [String: Any] = [:]) {
@@ -146,7 +160,7 @@ import LiveKitClient
         var foregroundIncomingPage = false
         var systemRingingOnly = false
         let state = value["state"] as? String
-        if let system = systemBridge,
+        if let system = callSystem,
            value["calleeId"] as? String == configuration["userId"] as? String,
            state != "ended", let id = value["callId"] as? String {
             let presented = system.isPresented(uuid: uuid(id))
@@ -155,6 +169,9 @@ import LiveKitClient
             nativeIncoming = state == "ringing" && presented
             systemRingingOnly = nativeIncoming && system is NuwaxLegacySystemCalls
             foregroundIncomingPage = presented && !systemRingingOnly
+        } else if appManagedCallID != nil, state == "ringing",
+                  value["calleeId"] as? String == configuration["userId"] as? String {
+            foregroundIncomingPage = true
         }
         // The App can also open the call after the system UI has already answered it.
         emit("snapshot", ["snapshot": value, "nativeIncomingUI": nativeIncoming,
@@ -169,6 +186,10 @@ import LiveKitClient
             systemBridge?.updateIncomingCallerName(name, uuid: uuid)
         }
         emitSnapshot(value)
+        if let media = pendingAppAnswerMedia, value["state"] as? String == "ringing" {
+            pendingAppAnswerMedia = nil
+            systemBridge?.requestAnswer(uuid: uuid, mediaType: media)
+        }
     }
     fileprivate func systemIncomingFailed(_ uuid: UUID, error: Error) {
         if meetingPushUUIDs.contains(uuid) {
@@ -242,13 +263,21 @@ import LiveKitClient
             }
         case "action":
             let action = command["action"] as? String ?? ""
-            if action == "accept", let system = systemBridge, let id = snapshot?["callId"] as? String {
-                system.requestAnswer(uuid: uuid(id), mediaType: command["answerMediaType"] as? String ?? "audio"); return
+            let media = command["answerMediaType"] as? String ?? "audio"
+            Task {
+                guard self.snapshot?["callId"] as? String == commandId else { return }
+                if action == "accept", let system = self.callSystem {
+                    guard self.snapshot?["state"] as? String == "ringing" else { return }
+                    let uuid = self.uuid(commandId)
+                    if system.isPresented(uuid: uuid) { system.requestAnswer(uuid: uuid, mediaType: media) }
+                    else { self.pendingAppAnswerMedia = media }
+                } else {
+                    await self.action(action, answerMediaType: media)
+                }
             }
-            Task { guard self.snapshot?["callId"] as? String == commandId else { return }; await self.action(action, answerMediaType: command["answerMediaType"] as? String ?? "audio") }
         case "microphone":
             let enabled = command["enabled"] as? Bool ?? false
-            if let system = systemBridge { system.requestMute(uuid: uuid(commandId), muted: !enabled) }
+            if let system = callSystem { system.requestMute(uuid: uuid(commandId), muted: !enabled) }
             else { Task { guard self.snapshot?["callId"] as? String == commandId else { return }; await self.setMicrophone(enabled) } }
         case "camera": Task { guard self.snapshot?["callId"] as? String == commandId else { return }; await self.setCamera(command["enabled"] as? Bool ?? false) }
         case "audioRoute":
@@ -267,6 +296,7 @@ import LiveKitClient
                 visibleCallPageID = nil
             }
             updateProximity()
+            refreshViews()
         default: break
         }
     }
@@ -312,7 +342,7 @@ import LiveKitClient
                 interrupted: { [weak self] began, resume, reason in self?.handleInterruption(began: began, resume: resume, reason: reason) },
                 mediaReset: { [weak self] in if self?.snapshot != nil { self?.finish("audioReset") } },
                 foreground: { [weak self] in self?.becameActive() },
-                background: { [weak self] in self?.refreshCallAfterVisibilityChange() })
+                background: { [weak self] in self?.enteredBackground() })
         }
         #if DEBUG
         if systemDiagnostics == nil {
@@ -781,7 +811,21 @@ import LiveKitClient
         let ranks = ["ringing", "connecting", "active", "ended"]
         guard let rank = ranks.firstIndex(of: state), (value["version"] as? Int ?? 0) > 0 else { return }
         if let previous = snapshot, previous["callId"] as? String == id, let oldRank = ranks.firstIndex(of: previous["state"] as? String ?? ""), rank < oldRank { return }
-        if snapshot?["callId"] as? String != id { microphone = true; camera = value["mediaType"] as? String == "video"; systemPaused = false; audioInterrupted = false; audioRouteChosen = false; defaultAudioRoutePending = false }
+        let caller = value["callerId"] as? String == user && value["callerDeviceId"] as? String == configuration["deviceId"] as? String
+        if snapshot?["callId"] as? String != id {
+            let hasSystemInvitation = callUUIDs[id].map { pendingPushes[$0] != nil } ?? false
+            var supportsOptionalReports = false
+            #if compiler(>=6.3)
+            if #available(iOS 26.4, *) { supportsOptionalReports = true }
+            #endif
+            let appOwnsCall = NuwaxVoipClientPolicy.prefersAppCall(business: business,
+                foreground: UIApplication.shared.applicationState == .active, outgoing: caller,
+                supportsOptionalReports: supportsOptionalReports, hasSystemInvitation: hasSystemInvitation)
+            appManagedCallID = appOwnsCall ? id : nil
+            trace(appOwnsCall ? "single call owned by app" : "single call uses system presentation")
+            microphone = true; camera = value["mediaType"] as? String == "video"
+            systemPaused = false; audioInterrupted = false; audioRouteChosen = false; defaultAudioRoutePending = false
+        }
         snapshot = value; observeHistory(value); emitSnapshot(value)
         updateProximity()
         if state == "ended" { finish(); return }
@@ -798,11 +842,10 @@ import LiveKitClient
                 if self.snapshot?["callId"] as? String == id && self.snapshot?["state"] as? String == state { self.finish(!preparing && state == "ringing" ? "timeout" : "connectionTimeout") }
             }
         }
-        let caller = value["callerId"] as? String == user && value["callerDeviceId"] as? String == configuration["deviceId"] as? String
         let accepted = value["acceptedDeviceId"] as? String ?? ""
         if value["calleeId"] as? String == user && !accepted.isEmpty && accepted != configuration["deviceId"] as? String { finish("answeredElsewhere"); return }
         if state == "ringing" {
-            if let system = systemBridge {
+            if let system = callSystem {
                 system.register(value, uuid: uuid(id), incoming: !caller)
             } else if !caller && UIApplication.shared.applicationState != .active {
                 let content = UNMutableNotificationContent(); content.title = "Nuwax"; content.body = value["displayName"] as? String ?? ""; content.sound = .default
@@ -852,11 +895,14 @@ import LiveKitClient
                 guard signal.hasPrefix("wss://") || (self.configuration["development"] as? Bool == true && signal.hasPrefix("ws://")) else { throw VoipError.invalid }
                 self.acquireCallAudio()
                 if !self.audioRouteChosen { AudioManager.shared.isSpeakerOutputPreferred = preferSpeaker }
-                let next = Room(delegate: self); self.room = next
+                let keepCameraPublication = preferSpeaker && self.appManagedCallID == id
+                // LiveKit's default background suspension mutes the publication for the peer.
+                let next = Room(delegate: self, roomOptions: RoomOptions(suspendLocalVideoTracksInBackground: !keepCameraPublication))
+                self.room = next
                 try await next.connect(url: credentials["serverUrl"] as? String ?? "", token: credentials["participantToken"] as? String ?? "")
                 guard !Task.isCancelled, self.room === next, run == self.generation, self.snapshot?["callId"] as? String == id, !self.terminal.contains(id) else { await next.disconnect(); return }
                 self.observeRemotePresence(next)
-                if let system = self.systemBridge {
+                if let system = self.callSystem {
                     system.mediaConnected(uuid: self.uuid(id))
                     for _ in 0..<100 {
                         if self.audioActive || Task.isCancelled { break }
@@ -869,10 +915,10 @@ import LiveKitClient
                         return
                     }
                 } else {
-                    AudioManager.shared.audioSession.isAutomaticConfigurationEnabled = true
                     try self.configureCallAudioSession()
                     try AVAudioSession.sharedInstance().setActive(true)
                     self.audioActive = true; self.updateAudioEngine()
+                    self.trace("app call audio activated")
                 }
                 guard !Task.isCancelled, self.room === next, run == self.generation, self.snapshot?["callId"] as? String == id else { await next.disconnect(); return }
                 self.applyDefaultAudioRoute(preferSpeaker: preferSpeaker)
@@ -890,8 +936,12 @@ import LiveKitClient
                         self.emit("audioRoutePending", ["enabled": false])
                     }
                 }
-                if self.camera && UIApplication.shared.applicationState == .active { try await next.localParticipant.setCamera(enabled: true) }
-                if UIApplication.shared.applicationState != .active { try? await next.localParticipant.setCamera(enabled: false) }
+                if self.camera && UIApplication.shared.applicationState == .active {
+                    try await self.updateCameraPublication(true, in: next)
+                }
+                if !keepCameraPublication && UIApplication.shared.applicationState != .active {
+                    try? await self.updateCameraPublication(false, in: next)
+                }
                 guard !Task.isCancelled, self.room === next, run == self.generation, self.snapshot?["callId"] as? String == id else { await next.disconnect(); return }
                 self.connected = true; self.emit("connected"); self.emitAudioRoutes(); self.refreshViews(); self.announceMediaReady()
                 if self.business {
@@ -908,7 +958,7 @@ import LiveKitClient
     private func maybeReady() {
         if connected && peerReady && !readySent, let id = snapshot?["callId"] as? String {
             readySent = true; let run = generation
-            if let system = systemBridge { system.peerMediaReady(uuid: uuid(id)) }
+            if let system = callSystem { system.peerMediaReady(uuid: uuid(id)) }
             Task { guard run == self.generation, self.snapshot?["callId"] as? String == id else { return }; _ = await self.action("ready") }
         }
     }
@@ -956,13 +1006,45 @@ import LiveKitClient
         if enabled && !permissions("video") { emit("error", ["code": "CALL_PERMISSION_REQUIRED"]); return }
         guard snapshot?["mediaType"] as? String == "video" else { return }
         let target = room, id = snapshot?["callId"] as? String, run = generation
-        do { try await target?.localParticipant.setCamera(enabled: enabled && UIApplication.shared.applicationState == .active) }
-        catch { if run == generation, snapshot?["callId"] as? String == id { emit("error", ["code": "CALL_MEDIA_FAILED"]) }; return }
-        if run != generation || snapshot?["callId"] as? String != id || room !== target || UIApplication.shared.applicationState != .active {
+        let keepCameraPublication = appManagedCallID != nil
+        do {
+            if let update = NuwaxVoipClientPolicy.cameraPublicationUpdate(enabled: enabled,
+                foreground: UIApplication.shared.applicationState == .active, keepWhenBackgrounded: keepCameraPublication),
+                let target {
+                try await updateCameraPublication(update, in: target)
+            }
+        } catch { if run == generation, snapshot?["callId"] as? String == id { emit("error", ["code": "CALL_MEDIA_FAILED"]) }; return }
+        if run != generation || snapshot?["callId"] as? String != id || room !== target ||
+            (!keepCameraPublication && UIApplication.shared.applicationState != .active) {
             try? await target?.localParticipant.setCamera(enabled: false)
         }
         guard run == generation, snapshot?["callId"] as? String == id, room === target else { return }
         camera = enabled; refreshViews(); emit("camera", ["enabled": enabled])
+    }
+
+    private func updateCameraPublication(_ enabled: Bool, in target: Room) async throws {
+        // The initial publish and camera controls may overlap while LiveKit creates its track.
+        let pending = cameraPublicationTask
+        let operation = Task { @MainActor [weak self, weak target] in
+            _ = await pending?.result
+            guard let self, let target, self.room === target, !Task.isCancelled else { return }
+            if enabled && UIApplication.shared.applicationState != .active { return }
+            guard enabled, self.appManagedCallID != nil,
+                  target.localParticipant.firstCameraPublication == nil else {
+                try await target.localParticipant.setCamera(enabled: enabled)
+                return
+            }
+
+            // Configure the capture session before publishing starts the camera.
+            let track = await LocalVideoTrack.createCameraTrack()
+            guard self.room === target, !Task.isCancelled, UIApplication.shared.applicationState == .active else { return }
+            if let capturer = track.capturer as? CameraCapturer, capturer.isMultitaskingAccessSupported {
+                capturer.isMultitaskingAccessEnabled = true
+            }
+            try await target.localParticipant.publish(videoTrack: track)
+        }
+        cameraPublicationTask = operation
+        try await operation.value
     }
 
     private func switchCamera() async {
@@ -1006,9 +1088,21 @@ import LiveKitClient
             item.view?.isHidden = track == nil
             item.view?.track = track
         }
+        refreshVideoPictureInPicture(remoteTrack: remoteTrack)
+    }
+
+    private func refreshVideoPictureInPicture(remoteTrack: VideoTrack?) {
+        guard room != nil, let id = appManagedCallID, snapshot?["callId"] as? String == id,
+              snapshot?["mediaType"] as? String == "video" else {
+            videoPictureInPicture.stop()
+            return
+        }
+        let source = visibleCallPageID == id ? views.first { !$0.local && $0.view?.window != nil }?.view : nil
+        videoPictureInPicture.update(source: source, track: remoteTrack)
     }
 
     private func releaseMedia() async {
+        cameraPublicationTask?.cancel(); cameraPublicationTask = nil
         let old = room; room = nil; switchingCameraTrack = nil; refreshViews()
         connected = false; peerReady = false; await old?.disconnect()
     }
@@ -1018,18 +1112,19 @@ import LiveKitClient
         if let id = snapshot?["callId"] as? String {
             history.end(callID: id, reason: reason.isEmpty ? (snapshot?["reason"] as? String ?? "ended") : reason, now: Date().timeIntervalSince1970 * 1000); saveHistory()
             rememberTerminal(id)
-            if let system = systemBridge { system.end(uuid: uuid(id)) }
+            if let system = callSystem { system.end(uuid: uuid(id)) }
             UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: ["voip-\(id)", "voip-permission-\(id)"])
             UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: ["voip-\(id)", "voip-permission-\(id)"])
         }
         expiryTask?.cancel(); expiryTask = nil
         mediaTask?.cancel(); mediaTask = nil; mediaId = ""
+        cameraPublicationTask?.cancel(); cameraPublicationTask = nil
         reconnectTask?.cancel(); reconnectTask = nil; reconnectWindow.cancel()
         cancelRemoteLeft(); everHadRemote = false
         let old = room; room = nil; switchingCameraTrack = nil; refreshViews()
         audioActive = false; systemPaused = false; audioInterrupted = false; defaultAudioRoutePending = false
         let hadCallAudio = ownsCallAudio
-        let managesAudioSession = systemBridge == nil
+        let managesAudioSession = callSystem == nil
         ownsCallAudio = false
         if hadCallAudio { try? AudioManager.shared.setEngineAvailability(.none) }
         let run = generation
@@ -1044,7 +1139,8 @@ import LiveKitClient
             try? AudioManager.shared.setEngineAvailability(.default)
         }
         if !reason.isEmpty { emit("localEnded", ["reason": reason]) }
-        snapshot = nil; connected = false; peerReady = false; readySent = false
+        snapshot = nil; appManagedCallID = nil; pendingAppAnswerMedia = nil
+        connected = false; peerReady = false; readySent = false
         visibleCallPageID = nil
         updateProximity()
     }
@@ -1122,7 +1218,7 @@ import LiveKitClient
         if pendingMeetingAccept?.uuid == uuid { return true }
         // A verified IM message or a server event on the authenticated socket can authorize the handoff.
         if meetingPushUUIDs.contains(uuid) { return meetingValidatedUUIDs.contains(uuid) }
-        guard let id = snapshot?["callId"] as? String else { return false }; return callUUIDs[id] == uuid
+        guard appManagedCallID == nil, let id = snapshot?["callId"] as? String else { return false }; return callUUIDs[id] == uuid
     }
     fileprivate func isMeetingSystemCall(_ uuid: UUID) -> Bool { meetingInvites[uuid] != nil }
 
@@ -1250,7 +1346,7 @@ import LiveKitClient
         for pending in pendingPushes.values { rememberTerminal(pending.invitation.systemKey) }
         for task in pendingPushExpiry.values { task.cancel() }; pendingPushExpiry = [:]; pendingPushes = [:]
         meetingPushUUIDs.removeAll(); meetingValidatedUUIDs.removeAll(); meetingInvites.removeAll()
-        finish("systemReset")
+        if appManagedCallID == nil { finish("systemReset") }
     }
     fileprivate func ownsSystemManager(_ manager: AnyObject) -> Bool {
         guard let current = systemBridge else { return false }
@@ -1275,7 +1371,7 @@ import LiveKitClient
         try AVAudioSession.sharedInstance().setCategory(.playAndRecord, mode: .voiceChat, options: [.allowBluetooth])
     }
     fileprivate func audioActivated(_ active: Bool) {
-        guard ownsCallAudio else { return }
+        guard ownsCallAudio, callSystem != nil else { return }
         let id = snapshot?["callId"] as? String ?? ""
         let outgoing = snapshot?["callerId"] as? String == configuration["userId"] as? String
             && snapshot?["callerDeviceId"] as? String == configuration["deviceId"] as? String
@@ -1336,7 +1432,27 @@ import LiveKitClient
         }
         systemBridge?.resumePendingAnswer()
         guard snapshot != nil else { return }
+        videoPictureInPicture.returnedToForeground()
         emitAudioRoutes()
+        refreshCallAfterVisibilityChange()
+    }
+    private func switchRingingCallToSystem() -> [String: Any]? {
+        guard let id = appManagedCallID, var call = snapshot,
+              call["callId"] as? String == id, call["state"] as? String == "ringing",
+              call["calleeId"] as? String == configuration["userId"] as? String,
+              (call["expiresAt"] as? Double ?? 0) > Date().timeIntervalSince1970 * 1000 else { return nil }
+        appManagedCallID = nil
+        // The UI has already seen the app-owned snapshot, so the system update needs a new version.
+        call["version"] = (call["version"] as? Int ?? 0) + 1
+        snapshot = call
+        trace("ringing app call handed to system")
+        return call
+    }
+    private func enteredBackground() {
+        if UIApplication.shared.applicationState == .background, let system = systemBridge,
+           let call = switchRingingCallToSystem(), let id = call["callId"] as? String {
+            system.register(call, uuid: uuid(id), incoming: true)
+        }
         refreshCallAfterVisibilityChange()
     }
     private func refreshCallAfterVisibilityChange() {
@@ -1347,8 +1463,10 @@ import LiveKitClient
         guard snapshot?["mediaType"] as? String == "video", let target = room else { return }
         Task {
             guard self.room === target else { return }
-            let enableCamera = self.camera && UIApplication.shared.applicationState == .active
-            try? await target.localParticipant.setCamera(enabled: enableCamera)
+            if let update = NuwaxVoipClientPolicy.cameraPublicationUpdate(enabled: self.camera,
+                foreground: UIApplication.shared.applicationState == .active, keepWhenBackgrounded: self.appManagedCallID != nil) {
+                try? await self.updateCameraPublication(update, in: target)
+            }
             if self.room === target { self.refreshViews() }
         }
     }
@@ -1356,14 +1474,18 @@ import LiveKitClient
         if pushProvider == "unipush", let registry = pushRegistry,
            let token = registry.pushToken(for: .voIP) { updatePushToken(token, registry: registry) }
     }
-    fileprivate func pauseAudio(_ paused: Bool) { systemPaused = paused; updateAudioEngine() }
+    fileprivate func pauseAudio(_ paused: Bool) {
+        guard callSystem != nil else { return }
+        systemPaused = paused
+        updateAudioEngine()
+    }
     private func handleInterruption(began: Bool, resume: Bool, reason: UInt?) {
         guard ownsCallAudio, snapshot != nil else { return }
         trace("call audio interruption began=\(began) resume=\(resume) reason=\(reason.map(String.init) ?? "unknown")")
         if began {
             audioInterrupted = true
         } else if resume {
-            if systemBridge != nil {
+            if callSystem != nil {
                 // CallKit and LiveCommunicationKit each own activation of their audio session.
                 if audioActive { restoreCallAudioCategoryIfNeeded(); audioInterrupted = false }
             } else {
@@ -1383,7 +1505,7 @@ import LiveKitClient
     private func acquireCallAudio() {
         guard !ownsCallAudio else { return }
         ownsCallAudio = true
-        AudioManager.shared.audioSession.isAutomaticConfigurationEnabled = systemBridge == nil
+        AudioManager.shared.audioSession.isAutomaticConfigurationEnabled = false
         updateAudioEngine()
     }
     private func updateAudioEngine() {
@@ -1689,25 +1811,48 @@ extension NuwaxVoipBridge: @preconcurrency PKPushRegistryDelegate {
             completion()
             return
         }
-        if invitation == nil && !mustReport {
-            trace("PushKit ignored invitation outside current registration")
+        if !mustReport, let invitation, invitation.scene == "call", business, UIApplication.shared.applicationState == .active {
+            if invitation.callId != appManagedCallID { refreshForegroundCallFromPush(invitation, run: run, route: route) }
+            if pushProvider == "unipush" {
+                let raw = payload.dictionaryPayload
+                Task { @MainActor in NuwaxVoipGetui.recordReceipt(raw) }
+            }
             completion()
             return
         }
-        let systemUUID = invitation.map { uuid($0.systemKey) } ?? UUID()
-        trace("PushKit received callId=\(invitation?.callId ?? "invalid") systemUUID=\(systemUUID.uuidString)")
+        let trackedInvitation: NuwaxVoipPushInvitation?
+        let promotedRingingCall: Bool
+        if let invitation, invitation.scene == "call", invitation.callId == appManagedCallID {
+            // A ringing call can still be presented by the system. Once App audio has
+            // been accepted, report any mandatory duplicate under a separate UUID.
+            promotedRingingCall = invitation.convId == snapshot?["convId"] as? String &&
+                invitation.msgId == snapshot?["msgId"] as? String &&
+                invitation.mediaType == snapshot?["mediaType"] as? String &&
+                switchRingingCallToSystem() != nil
+            trackedInvitation = promotedRingingCall ? invitation : nil
+        } else {
+            promotedRingingCall = false
+            trackedInvitation = invitation
+        }
+        if trackedInvitation == nil && !mustReport {
+            trace("PushKit skipped optional untracked invitation")
+            completion()
+            return
+        }
+        let systemUUID = trackedInvitation.map { uuid($0.systemKey) } ?? UUID()
+        trace("PushKit received callId=\(trackedInvitation?.callId ?? "untracked") systemUUID=\(systemUUID.uuidString)")
         let system: NuwaxSystemCalling
         if let current = systemBridge { system = current }
         else if #available(iOS 17.4, *) { system = NuwaxSystemCalls(owner: self); systemBridge = system }
         else { system = NuwaxLegacySystemCalls(owner: self); systemBridge = system }
         let duplicate = pendingPushes[systemUUID] != nil
-        if let invitation, !terminal.contains(invitation.systemKey), !duplicate, !validatedSystemUUID(systemUUID) {
+        if let invitation = trackedInvitation, !terminal.contains(invitation.systemKey), !duplicate, !validatedSystemUUID(systemUUID) {
             pendingPushes[systemUUID] = PendingPush(invitation: invitation)
             expirePendingPush(systemUUID, invitation: invitation)
         }
         // Mark the meeting UUID before report so an early answer still routes to the
         // meeting flow instead of the 1:1 call state machine.
-        if let invitation, invitation.scene == "meeting", snapshot == nil, meetingInvites[systemUUID] == nil,
+        if let invitation = trackedInvitation, invitation.scene == "meeting", snapshot == nil, meetingInvites[systemUUID] == nil,
            !terminal.contains(invitation.systemKey) {
             meetingPushUUIDs.insert(systemUUID)
             meetingInvites[systemUUID] = invitation
@@ -1726,7 +1871,7 @@ extension NuwaxVoipBridge: @preconcurrency PKPushRegistryDelegate {
                 work?.cancel()
                 guard let self, run == self.generation, !self.validatedSystemUUID(systemUUID) else { return }
                 self.trace("PushKit validation background time expired systemUUID=\(systemUUID.uuidString)")
-                if let invitation {
+                if let invitation = trackedInvitation {
                     self.rememberTerminal(invitation.systemKey)
                     if invitation.scene == "meeting" { self.clearMeeting(systemUUID) }
                 }
@@ -1738,7 +1883,7 @@ extension NuwaxVoipBridge: @preconcurrency PKPushRegistryDelegate {
         work.reportThenValidate(report: { finished in
             system.reportIncoming(report, uuid: systemUUID, requiredByPushKit: mustReport, completion: finished)
         }, validate: { [weak self] in
-            guard let self, run == self.generation, let invitation, !self.configuration.isEmpty else { system.end(uuid: systemUUID); return }
+            guard let self, run == self.generation, let invitation = trackedInvitation, !self.configuration.isEmpty else { system.end(uuid: systemUUID); return }
             await self.validatePush(invitation, systemUUID: systemUUID, system: system, run: run, duplicate: duplicate, route: route)
         }, completion: { [weak self] result in
             defer { completion() }
@@ -1753,15 +1898,35 @@ extension NuwaxVoipBridge: @preconcurrency PKPushRegistryDelegate {
             case .failure(let error):
                 system.end(uuid: systemUUID)
                 if run == self.generation {
-                    if invitation?.scene == "meeting" { self.clearMeeting(systemUUID) }
+                    if trackedInvitation?.scene == "meeting" { self.clearMeeting(systemUUID) }
                     self.removePendingPush(systemUUID)
-                    if let invitation {
+                    if promotedRingingCall, self.validatedSystemUUID(systemUUID) {
+                        self.systemIncomingFailed(systemUUID, error: error)
+                        return
+                    }
+                    if let invitation = trackedInvitation {
                         self.rememberTerminal(invitation.systemKey)
                         if self.snapshot == nil { self.emit("error", ["code": NuwaxVoipIncomingFailure(error).code]) }
                     }
                 }
             }
         })
+    }
+
+    private func refreshForegroundCallFromPush(_ invitation: NuwaxVoipPushInvitation, run: Int, route: String?) {
+        guard let conv = invitation.convId, let msg = invitation.msgId else { return }
+        Task { @MainActor [weak self] in
+            guard let self, run == self.generation, route == self.requiredPushRegistration,
+                  !self.terminal.contains(invitation.callId),
+                  let message = try? await self.request("/api/instant-message/messages/\(msg)?convId=\(conv)", absolute: true),
+                  run == self.generation, route == self.requiredPushRegistration,
+                  invitation.matches(message, now: Date().timeIntervalSince1970 * 1000),
+                  var call = await self.businessInvitation(message, senderAvatar: invitation.senderAvatar),
+                  run == self.generation, route == self.requiredPushRegistration,
+                  invitation.expiresAt > Date().timeIntervalSince1970 * 1000 else { return }
+            call["expiresAt"] = invitation.expiresAt
+            self.adoptBusinessInvitation(call)
+        }
     }
 
     private func refreshForegroundMeetingFromPush(_ invitation: NuwaxVoipPushInvitation?, run: Int, route: String?) {

@@ -3390,8 +3390,14 @@
   /** 格式横条列表态（互斥）：""=无 / "ol"=有序 / "ul"=无序——与输入末行的列表前缀同步。 */
   const listKind = ref<string>("");
   // 底部安全区（home indicator）：iOS 初始化阶段可能取不到 safeAreaInsets
-  // （同 getStatusBarHeight 的坑），onReady 再刷新一次
-  const safeBottomPx = ref<number>(getSafeAreaBottom());
+  // （同 getStatusBarHeight 的坑），onReady 再刷新一次。
+  // 非有限值归零：个别 Android 机型取值会返回 NaN，直接进 emojiSlotPx/liftPx 会得到
+  // NaN，让位节点高度/transform 全部失效（真机症状：表情面板盖住输入坞、页面不顶上去）。
+  const readSafeBottomPx = (): number => {
+    const value = getSafeAreaBottom();
+    return isNaN(value) ? 0 : value;
+  };
+  const safeBottomPx = ref<number>(readSafeBottomPx());
   /**
    * 系统键盘高度 px（App 三端/小程序监听；H5 不支持该 API 恒 0，浏览器自理）。
    * 配合 textarea adjust-position=false：让位由 liftPx 承担——主体按余量插值平移
@@ -3413,6 +3419,15 @@
    *  回声门的「真重开键盘」判据——真升起必先经聚焦（时间戳晚于 0 落地），聚焦先于
    *  0 落地则是收起沿回声。★须声明在 isKbEdgeEcho/scheduleIosKbApply 之前（error18）。 */
   let kbFocusReqTs = 0;
+  /**
+   * 面板互斥期间被「回声门」拦下的最近一次真实正高度 + 时间戳（0=没有）。
+   * 鸿蒙 editor 已聚焦时再点输入框不会再派发 @focus，键盘升起的真值会命中
+   * applyKeyboardHeight 面板守卫的第三条（kbFocusReqTs < panelSwitchTs）被整笔丢掉，
+   * keyboardHeight 停在 0；用户随后键入时靠这里记下的读数把让位接回来
+   * （真机症状：表情面板选完表情、点光标到表情后面再删除，页面下落、键盘盖住输入框）。
+   */
+  let kbSuppressedHeight = 0;
+  let kbSuppressedTs = 0;
   /** onKeyboardHeightChange 监听 id（onLoad 注册、onUnload 按注销，防误伤全局其他监听）。 */
   let chatKeyboardListenerId = 0;
 
@@ -8110,6 +8125,11 @@
           inputFocused.value != true ||
           kbFocusReqTs < panelSwitchTs)
       ) {
+        // 记下被拦下的读数：鸿蒙「面板开着、editor 已聚焦，用户再点输入框回键盘」时
+        // 不会有新的 @focus，这一笔真值会被无条件拦掉；用户一旦键入（面板清空前）
+        // 用它把让位接上，见 handleInputTyped。
+        kbSuppressedHeight = height;
+        kbSuppressedTs = now;
         return;
       }
       // 展开面板内嵌表情同款（setExpandPanel("emoji") 恒 hideKeyboard，有收起沿）：
@@ -14141,6 +14161,21 @@
    *  同款成员选择页（consumeTypedAt 已回退该 @，选中后统一重插 "@token "）。 */
   function handleInputTyped(): void {
     if (panelMode.value == "emoji" || panelMode.value == "plus") {
+      // #ifdef APP-HARMONY
+      // 面板还开着就收到用户键入 = 键盘真的在：鸿蒙 editor 已聚焦时再点输入框只抬 IME、
+      // 不派发 @focus，键盘升起的真值被 applyKeyboardHeight 面板守卫整笔拦下，
+      // keyboardHeight 仍是 0。此时若直接清面板，liftPx 会从面板高塌到 0——真机症状：
+      // 表情面板选完表情、点光标到表情后面再删除，页面下落、键盘盖住输入框。
+      // 清面板前先用被拦下的真值（近 5s 内）或缓存高度把让位接上，后续真事件幂等校正。
+      if (keyboardHeight.value <= 0) {
+        const estimate = kbSuppressedHeight > 0 && Date.now() - kbSuppressedTs < 5000
+          ? kbSuppressedHeight
+          : kbLastHCache;
+        if (estimate > 0) {
+          applyKeyboardHeight(estimate, "predict");
+        }
+      }
+      // #endif
       panelMode.value = "";
     }
     syncListKind();
@@ -16705,7 +16740,7 @@
 
   function onPageReady(): void {
     // 二次刷新底部安全区（iOS 首帧前 safeAreaInsets 可能为 0）
-    safeBottomPx.value = getSafeAreaBottom();
+    safeBottomPx.value = readSafeBottomPx();
     // 进页静默窗：等首帧布局（含鸿蒙上晚一拍才落地的内联样式）稳定后再放开让位过渡，
     // 否则 dock 底距会从 0 缓动到终值 —— 「工具栏先贴底、再上跳一个安全距离」
     setTimeout((): void => {

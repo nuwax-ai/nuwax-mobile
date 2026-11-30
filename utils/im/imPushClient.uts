@@ -226,7 +226,8 @@ function registerPushListener(): void {
       const evConvId = evData != null ? pushPayloadField(evData, "convId") : "";
       const evContent = evData != null ? pushPayloadField(evData, "content") : "";
       const evCallId = evData != null ? pushPayloadField(evData, "callId") : "";
-      const eventKey = `${res.type}|${pushEnvironment}|${evConvId}|${evContent}|${evCallId}`;
+      const evInviteId = evData != null ? pushPayloadField(evData, "inviteId") : "";
+      const eventKey = `${res.type}|${pushEnvironment}|${evConvId}|${evContent}|${evCallId}|${evInviteId}`;
       const eventNow = Date.now();
       const duplicated = eventKey == lastPushEventKey && eventNow - lastPushEventAt < 1500;
       lastPushEventKey = eventKey;
@@ -238,6 +239,21 @@ function registerPushListener(): void {
       registerPushListener();
       // #endif
       if (pushEnvironment.length > 0 && (!isLoggedIn() || pushEnvironment != getImPushEnvironment(getApiBaseUrl()))) return;
+      // #ifdef APP-IOS
+      if (evData != null) {
+        const meetingScene = pushPayloadField(evData, "scene") == "meeting";
+        const meetingPush = meetingScene || pushPayloadField(evData, "type") == "meeting_invite";
+        if (meetingPush && pushPayloadField(evData, "silent") != "true" &&
+            (res.type == "click" || !isAppInBackground())) {
+          if (res.type == "click") pushClickReceived = true;
+          showIosMeetingPush(evData, getImSessionStamp());
+          return;
+        }
+        // 原生响铃载荷在后台由系统来电处理；普通通知继续沿用本地补发/打开会话的路径。
+        if (meetingScene) return;
+      }
+      // #endif
+      // #ifndef APP-IOS
       // 会议响铃由原生来电通道（PushKit/全屏 Intent/前台服务）展示，JS 不再创建本地通知，
       // 避免系统来电界面与普通通知重复；前台在线透传则在 App 顶部展示邀请条。
       if (evData != null && pushPayloadField(evData, "scene") == "meeting") {
@@ -283,6 +299,7 @@ function registerPushListener(): void {
         }
         return;
       }
+      // #endif
       if (evData != null && (pushPayloadField(evData, "kind") == "voip.invite" ||
           (pushPayloadField(evData, "type") == "voip" && isNativeImVoipEnabled()))) {
         // #ifdef APP-ANDROID
@@ -318,6 +335,7 @@ function registerPushListener(): void {
         console.error("[ImPush] click without data");
         return;
       }
+      // #ifndef APP-IOS
       // 会议邀请通知点击后直接进会，不再绕回会话列表。
       const pushType = pushPayloadField(data, "type");
       const meetingRoom = pushPayloadField(data, "roomName");
@@ -329,6 +347,7 @@ function registerPushListener(): void {
           pushPayloadField(data, "inviteId"), pushPayloadField(data, "msgId"), pushPayloadField(data, "calleeId"));
         return;
       }
+      // #endif
       const convId = pushPayloadField(data, "convId");
       if (convId.length == 0) {
         // 无会话参数的推送（如系统公告）交给默认行为：仅拉起 App。
@@ -1051,6 +1070,39 @@ function pushPayloadField(data: UTSJSONObject, key: string): string {
   return "";
 }
 
+// #ifdef APP-IOS
+function showIosMeetingPush(data: UTSJSONObject, stamp: string, attempt: number = 0): void {
+  if (stamp != getImSessionStamp() || !isLoggedIn()) return;
+  const inviteId = pushPayloadField(data, "inviteId");
+  const room = pushPayloadField(data, "roomName");
+  if (!/^[A-Za-z0-9._-]{1,128}$/.test(inviteId) || !/^[A-Za-z0-9._-]{1,128}$/.test(room)) return;
+  const callee = pushPayloadField(data, "calleeId");
+  const user = getMyUserIdSync();
+  if (callee.length > 0 && user.length == 0 && attempt < PUSH_CLICK_NAV_MAX_RETRY) {
+    setTimeout((): void => { showIosMeetingPush(data, stamp, attempt + 1); }, 300);
+    return;
+  }
+  if (callee.length > 0 && callee != user) return;
+  const expiry = pushPayloadField(data, "expiresAt");
+  const expiresAt = expiry.length > 0 ? parseFloat(expiry) : 0;
+  if (expiry.length > 0 && (!/^[0-9]+$/.test(expiry) || !Number.isSafeInteger(expiresAt) || expiresAt <= Date.now())) return;
+
+  const banner = new UTSJSONObject();
+  banner["inviteId"] = inviteId;
+  banner["convId"] = pushPayloadField(data, "convId");
+  banner["msgId"] = pushPayloadField(data, "msgId");
+  banner["roomName"] = room;
+  banner["title"] = pushPayloadField(data, "title");
+  const sender = pushPayloadField(data, "senderName");
+  banner["senderName"] = sender.length > 0 ? sender : pushPayloadField(data, "displayName");
+  banner["senderAvatar"] = pushPayloadField(data, "senderAvatar");
+  banner["mediaType"] = pushPayloadField(data, "mediaType");
+  banner["passcode"] = pushPayloadField(data, "passcode");
+  if (expiresAt > 0) banner["expiresAt"] = expiresAt;
+  showMeetingInviteBanner(banner);
+}
+// #endif
+
 /**
  * 点击通知打开会话：等页面栈与登录态就绪后再跳。
  * - 未登录直接丢弃：登录流程会落首页，此时续跳会话无意义（且可能撞未授权接口）
@@ -1104,6 +1156,7 @@ function openConvWithRetry(
   }, attempt == 0 ? PUSH_CLICK_NAV_DELAY_MS : 300);
 }
 
+// #ifndef APP-IOS
 /**
  * 点击会议邀请通知后进会：与 {@link openConvWithRetry} 同一套等待策略 ——
  * 冷启动时页面栈为空 / 还停在启动页（随后会 reLaunch 到主 Tab），此时立即
@@ -1168,6 +1221,7 @@ function openMeetingRoomWithRetry(
     } });
   }, attempt == 0 ? PUSH_CLICK_NAV_DELAY_MS : 300);
 }
+// #endif
 
 // #ifdef APP-ANDROID
 /** 上一次观察到的系统通知权限状态（仅内存，用于识别「关 → 开」边沿）。 */

@@ -6,6 +6,14 @@
 
 **11 月 21 日动态登记和标准拨号已通过。** 新版 App 在 iPhone 16 上登记成功。锁屏且 App 进程退出后，测试 Web 正常拨号。IM 按被叫设备的 CID 提供实际登记版本，测试云函数完成选路。手机收到 VoIP 推送并接听，Web 同一条通话记录显示 9 秒。基座、测试包和本地安装见 [iOS 本地调试与测试包](voip-ios-qa-package.md)。
 
+## 事件版会议邀请（2026-11-30）
+
+实时邀请仍走 IM `3007`。对声明支持事件版会议的 iPhone，IM 也通过现有 CID 和来电登记版本发送 PushKit。推送携带 `inviteId` 和有效期，接收端恢复登录后调用 `GET /api/instant-message/calls/meeting-invite?inviteId=…` 读取当前账号的待处理邀请。服务器保留 60 秒，接听或拒绝使用现有的已处理接口同步其余设备。
+
+测试部署先发布 `nuwax-ios-meeting-push` 公用模块及 `push-send-test`，再部署 `nuwax-im` 并开启 `IM_PUSH_OFFLINE_IOS_MEETING_SIGNAL_ENABLED=true`。安装新签名包后打开 App 完成一次 iOS 来电登记。生产空间使用对应的 `push-send` 和生产签名。
+
+真机验收分别记录前台、锁屏且 IM 长连接已断、系统回收进程、手动上划结束进程。每种状态用不同邀请验证接受和拒绝，并对照云函数受理、PushKit 回调和实际入会结果。
+
 ## 从字段约定到测试上线
 
 | 顺序 | 负责人 | 可验收的交付物 |

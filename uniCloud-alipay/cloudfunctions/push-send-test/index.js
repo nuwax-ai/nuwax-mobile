@@ -501,6 +501,10 @@ async function handle(event, invocationId) {
   if (!body || typeof body !== 'object' || Array.isArray(body)) return { errCode: 400, errMsg: 'invalid request body' }
   // 顶层 type="voip" 是通话/会议的显式声明；payload.type 缺失时由云函数回填。
   body = withEnvelopeType(body)
+  if (body.payload?.inviteSource === 'signal') {
+    const { sendSignalMeeting } = require('nuwax-ios-meeting-push')
+    return sendSignalMeeting(body, uniPush, process.env.NUWAX_VOIP_IOS_APNS_ENVIRONMENT || 'development', 'test')
+  }
   const iosRegistrations = body.payload?.iosVoip
   const androidGetuiIds = Array.isArray(body.payload?.androidGetui)
     ? callTargetCids(body.payload.androidGetui)

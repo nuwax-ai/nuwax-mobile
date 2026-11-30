@@ -20,6 +20,49 @@ final class VoipPushTests: XCTestCase {
     private func parse(_ raw: [AnyHashable: Any]) -> NuwaxVoipPushInvitation? {
         NuwaxVoipPushInvitation(raw, userId: "bob", business: true, now: now)
     }
+    func testAuthenticatedMeetingSignalUsesInviteIDWithoutRequiringMessageCoordinates() throws {
+        let signal: [String: Any] = ["inviteId": "invite.123", "roomName": "room-123", "sentAt": now - 1000,
+                                     "fromUserId": NSNumber(value: Int64.max), "fromName": "Alice", "mediaType": "audio"]
+        let invitation = try XCTUnwrap(NuwaxVoipPushInvitation(meetingSignal: signal, userId: "456", now: now))
+        XCTAssertEqual(invitation.systemKey, "meeting:invite.123")
+        XCTAssertEqual(invitation.title, "room-123")
+        XCTAssertEqual(invitation.expiresAt, now + 59_000)
+        XCTAssertNil(invitation.convId)
+        XCTAssertNil(invitation.msgId)
+        XCTAssertNil(NuwaxVoipPushInvitation(meetingSignal: signal, userId: String(Int64.max), now: now))
+        XCTAssertNil(NuwaxVoipPushInvitation(meetingSignal: signal, userId: "456", now: now + 60_000))
+        XCTAssertNil(NuwaxVoipPushInvitation(meetingSignal: signal, userId: "456", now: now - 10_000))
+        XCTAssertNil(NuwaxVoipPushInvitation(meetingSignal: signal.merging(["roomName": "other/room"]) { _, new in new },
+                                            userId: "456", now: now))
+    }
+    func testColdMeetingPushRequiresCurrentRouteAndAuthenticatedInvite() throws {
+        let route = "cb67ff9e-54ee-44ef-a6c0-601fd536cdf5"
+        let signal: [String: Any] = ["inviteId": "invite.123", "roomName": "actual-room", "sentAt": now - 1000,
+                                     "fromUserId": "123", "title": "Actual meeting", "mediaType": "audio"]
+        let wire: [AnyHashable: Any] = [
+            "type": "voip", "scene": "meeting", "inviteSource": "signal", "inviteId": "invite.123",
+            "callId": "invite.123", "calleeId": "456", "expiresAt": now + 59_000, "mediaType": "audio",
+            "routeRegistrationId": route, "pushEnvironment": "test",
+            "roomName": "push-room", "title": "Push title", "passcode": "1111"
+        ]
+        func invitation(user: String = "456", routeId: String? = route, environment: String = "test") -> NuwaxVoipPushInvitation? {
+            NuwaxVoipPushInvitation(wire, userId: user, business: true, now: now,
+                                    requiredRegistrationId: routeId, pushBusinessEnvironment: environment)
+        }
+        let push = try XCTUnwrap(invitation())
+        XCTAssertTrue(push.isSignalPush)
+        XCTAssertNil(push.roomName)
+        XCTAssertNil(push.title)
+        XCTAssertNil(push.convId)
+        XCTAssertNil(invitation(user: "789"))
+        XCTAssertNil(invitation(routeId: nil))
+        XCTAssertNil(invitation(routeId: "retired"))
+        XCTAssertNil(invitation(environment: "production"))
+        XCTAssertEqual(push.verifiedMeetingSignal(signal, now: now)?.roomName, "actual-room")
+        XCTAssertNil(push.verifiedMeetingSignal(signal, now: now + 59_000))
+        XCTAssertNil(push.verifiedMeetingSignal(signal.merging(["inviteId": "other"]) { _, new in new }, now: now))
+        XCTAssertNil(push.verifiedMeetingSignal(signal.merging(["sentAt": now]) { _, new in new }, now: now))
+    }
     func testFullInvitationAndGetuiWrappers() throws {
         XCTAssertEqual(parse(payload)?.callId, "call-123")
         XCTAssertNotNil(parse(["payload": payload]))

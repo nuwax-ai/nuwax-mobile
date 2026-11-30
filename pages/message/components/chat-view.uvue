@@ -48,9 +48,15 @@
       </view>
       <!-- 右侧：待办、语音/视频通话、会话详情。三枚按钮共用 handleHeaderAction，
            避免聊天页渲染 lambda 再多捕获一个函数（Android 255 参数上限）。
-           系统通知会话用同宽占位，保证标题居中。 -->
+           showHeaderMore：2 群/团队/智能体出待办；1 个人单聊只有通话和详情；
+           0 系统通知用同宽占位，保证标题居中。 -->
       <view v-if="showHeaderMore" class="chat-header__actions">
-        <view class="chat-header__btn" hover-class="chat-header__btn--active" @click="handleHeaderAction('todo')">
+        <view
+          v-if="showHeaderMore == 2"
+          class="chat-header__btn"
+          hover-class="chat-header__btn--active"
+          @click="handleHeaderAction('todo')"
+        >
           <svg-icon name="icon-Calendar" size="20" unit="px" color="#141416" />
         </view>
         <view class="chat-header__btn" hover-class="chat-header__btn--active" @click="handleHeaderAction('call')">
@@ -644,6 +650,31 @@
                     <text class="chat-merge__text text-ellipsis">{{ mi.preview }}</text>
                   </view>
                   <text class="chat-merge__count">{{ tCount("Mobile.Message.mergeForwardCount", msg.mergeTotal) }}</text>
+                </view>
+                <!-- 群待办卡片（body.kind=todo）：角标、状态、标题、标签和查看详情。字段都在行上，不新增模板函数。 -->
+                <view v-else-if="msg.msgType == 'card' && msg.cardTodo" class="chat-todo">
+                  <view class="chat-todo__top">
+                    <text class="chat-todo__badge">{{ t("Mobile.Discover.todo") }}</text>
+                    <text v-if="msg.cardTodoStatus.length > 0" class="chat-todo__status">{{ msg.cardTodoStatus }}</text>
+                  </view>
+                  <text class="chat-todo__title">{{ msg.cardTitle }}</text>
+                  <view v-if="msg.cardTodoDue.length > 0 || msg.cardTodoPriority.length > 0 || msg.cardTodoComplete.length > 0" class="chat-todo__chips">
+                    <text v-if="msg.cardTodoDue.length > 0" class="chat-todo__chip">{{ msg.cardTodoDue }}</text>
+                    <text v-if="msg.cardTodoPriority.length > 0" class="chat-todo__chip" :class="msg.cardTodoPriorityHot ? 'chat-todo__chip--hot' : ''">{{ msg.cardTodoPriority }}</text>
+                    <text v-if="msg.cardTodoComplete.length > 0" class="chat-todo__chip">{{ msg.cardTodoComplete }}</text>
+                  </view>
+                  <view class="chat-todo__foot">
+                    <text class="chat-todo__name text-ellipsis">{{ msg.cardTodoAssignee }}</text>
+                    <text
+                      v-if="msg.cardActionUrl.length > 0"
+                      class="chat-todo__link"
+                      @click="handleCardLinkTap(msg)"
+                      @touchstart="handleMsgTouchStart(msg, $event)"
+                      @touchmove="handleMsgTouchMove($event)"
+                      @touchend="handleMsgTouchEnd"
+                      @touchcancel="handleMsgTouchEnd"
+                    >{{ t("Mobile.Message.cardViewDetail") }}</text>
+                  </view>
                 </view>
                 <!-- 互动卡片（msgType=card）：标题/正文/字段行 + 动作按钮（入群审核的同意/拒绝）。
                      按钮形态由服务端回填的 state 决定（判据在 cardActionStateOf，对齐 PC lib/card.ts）；
@@ -2065,7 +2096,8 @@
   import { SUCCESS_CODE } from "@/constants/codes.constants";
   import { IM_CHAT_INPUT_METHOD } from "@/constants/common.constants";
   import { apiTenantConfig, apiUserInfo } from "@/servers/account";
-  import { cacheDefaultAgentName, readCachedTenantConfig, readDefaultAgentPrompts, readDefaultAgentPromptsByAgentId } from "@/utils/tenantAgentConfig";
+  import { cacheDefaultAgentName, readCachedTenantConfig, readDefaultAgentPrompts, readDefaultAgentPromptsByAgentId, resolveDefaultIMAgentId, resolveDefaultIMAgentName } from "@/utils/tenantAgentConfig";
+  import { chatTodoComposeOn, consumeGroupTodoCompose } from "@/utils/chatTodoCompose";
   import { AudioFile, AudioUploader } from "@/servers/audioUploader";
   import {
     apiImContacts,
@@ -2542,6 +2574,14 @@
     cardActions: ImCardAction[] = [];
     /** 卡片跳转链接（body.actionUrl）：底部「查看详情」蓝字，点击打开页面（对齐 PC InteractionCard）。 */
     cardActionUrl: string = "";
+    /** 群待办卡片（body.kind=todo）。文案在发送时写定，接收端只展示。 */
+    cardTodo: boolean = false;
+    cardTodoStatus: string = "";
+    cardTodoDue: string = "";
+    cardTodoPriority: string = "";
+    cardTodoPriorityHot: boolean = false;
+    cardTodoComplete: string = "";
+    cardTodoAssignee: string = "";
     /** 表情回复（MessageDto.reactions / WS 3008 全量快照；空数组=无人回复）。 */
     reactions: ImReaction[] = [];
     /** 智能体处理状态明细（拉路径 agentStatusDetail 与 3006 帧单调并入；空=没衔接智能体）。 */
@@ -3202,6 +3242,9 @@
   });
 
   watch(inputText, (value: string): void => {
+    if (value.trim().length == 0) {
+      chatTodoComposeOn.value = false;
+    }
     if (value.trim().length > 0) {
       agentGuidePromptStopped.value = true;
       stopAgentGuidePromptRotation();
@@ -3503,20 +3546,27 @@
   // #endif
   /** 当前输入行数（1 起步；模板 :style 消费）。 */
   const chatInputLines = ref<number>(1);
+  /** 群待办预填时把正文让开左侧「待办」角标。 */
+  function todoComposePad(): string {
+    if (chatTodoComposeOn.value) {
+      return ";padding-left:62px";
+    }
+    return "";
+  }
   const chatInputHeightStyle = computed(
     (): string => {
       // #ifdef APP-ANDROID
       if (androidInputFitCss.value > 0) {
         // 贴内容：单行 = 实测内容高，多行按 22px 行距追加（内容填满盒、gravity 无感）
         const lineCss = CHAT_INPUT_LINE_PX;
-        return `height: ${Math.round(androidInputFitCss.value + lineCss * (chatInputLines.value - 1))}px`;
+        return `height: ${Math.round(androidInputFitCss.value + lineCss * (chatInputLines.value - 1))}px${todoComposePad()}`;
       }
       // Android 无量测（冷启动首帧）回落基线 29px（行高22+上下余量7）而非 36px：
       // 贴近内容高 → top 与 CENTER 同位，进页首帧 placeholder 不从盒顶下坠
-      return `height: ${CHAT_INPUT_LINE_PX * chatInputLines.value + 7}px`;
+      return `height: ${CHAT_INPUT_LINE_PX * chatInputLines.value + 7}px${todoComposePad()}`;
       // #endif
       // #ifdef APP-HARMONY
-      return `height: ${CHAT_INPUT_LINE_PX * chatInputLines.value + CHAT_INPUT_BASE_PX}px`;
+      return `height: ${CHAT_INPUT_LINE_PX * chatInputLines.value + CHAT_INPUT_BASE_PX}px${todoComposePad()}`;
       // #endif
     },
   );
@@ -3599,10 +3649,13 @@
   // 多行时文字会贴 pill 上下缘（5px ≈ Android 盒侧 4+textarea 2 的视觉）。
   // H5 公共块本就 22px + 上下 5px，此覆盖无变化。
   const chatInputHeightStyle = computed(
-    (): string =>
-      chatInputMultiLine.value
-        ? "line-height: 22px; padding-top: 5px; padding-bottom: 5px"
-        : "",
+    (): string => {
+      const pad = chatTodoComposeOn.value ? "padding-left:62px;" : "";
+      if (chatInputMultiLine.value) {
+        return pad + "line-height: 22px; padding-top: 5px; padding-bottom: 5px";
+      }
+      return pad;
+    },
   );
   const chatInputBoxHeightStyle = "";
   // #endif
@@ -3711,13 +3764,22 @@
     return uid.length > 0 && peerUserIdFromDetail.value == uid;
   });
 
-  /** header 右上角「...」显隐：群式会话（进群设置页）与普通单聊（进对端个人资料页）
-   *  均显示；系统通知会话不出资料页（头像点按同口径），ghost 占位保标题绝对居中。 */
-  const showHeaderMore = computed((): boolean => {
+  /** header 右上角按钮档位（沿用原符号，模板不再新增捕获）：
+   *  0 系统通知：不出「...」也不出待办，ghost 占位保标题居中；
+   *  1 个人单聊（含与自己）：只出「...」进资料页；
+   *  2 群/团队，或智能体单聊：待办 +「...」。
+   *  智能体：入口 peerSubject、联系人主体类型、会话详情 agentId 任一命中即可。 */
+  const showHeaderMore = computed((): number => {
     if (isGroupLike.value) {
-      return true;
+      return 2;
     }
-    return convType.value == 1 && isSystemConvLike.value != true;
+    if (convType.value != 1 || isSystemConvLike.value) {
+      return 0;
+    }
+    if (peerSubjectSaysAgent || isAgentP2p.value || agentIdFromDetail.value > 0) {
+      return 2;
+    }
+    return 1;
   });
 
   /** 单聊智能体判定是否齐料（详情 peerUserId 与联系人都已回程，成败皆算）：资料库页签
@@ -5599,6 +5661,15 @@
         }
         // 跳转链接：展示卡（无 actions）靠它落「查看详情」；交互卡也可同时携带
         row.cardActionUrl = readString(body, "actionUrl");
+        if (readString(body, "kind") == "todo") {
+          row.cardTodo = true;
+          row.cardTodoStatus = readString(body, "status");
+          row.cardTodoDue = readString(body, "due");
+          row.cardTodoPriority = readString(body, "priority");
+          row.cardTodoPriorityHot = readBool(body, "priorityHot");
+          row.cardTodoComplete = readString(body, "complete");
+          row.cardTodoAssignee = readString(body, "assignee");
+        }
       } else if (row.msgType == "merge_forward") {
         // 合并转发卡片：title 可缺省（渲染回落「聊天记录」）；预览只取前 2 条，
         // 其余收进「共 N 条」尾行（items 总数用 body.items 原始长度）
@@ -6735,7 +6806,11 @@
    * ★字符串返回（真机对象语法 :class 不响应式更新，同行内灰角标教训）。
    */
   function bubbleCls(msg: ImMsgRow): string {
-    return isMine(msg) ? "chat-bubble--mine" : "";
+    let cls = isMine(msg) ? "chat-bubble--mine" : "";
+    if (msg.cardTodo) {
+      cls = cls.length > 0 ? cls + " chat-bubble--todo" : "chat-bubble--todo";
+    }
+    return cls;
   }
 
   function isSameChatDay(a: Date, b: Date): boolean {
@@ -12089,6 +12164,25 @@
     if (url.length == 0) {
       return;
     }
+    const todoMark = "nuwax://todo?id=";
+    if (url.indexOf(todoMark) == 0) {
+      const todoId = url.substring(todoMark.length);
+      let todoDigits = true;
+      if (todoId.length == 0) {
+        todoDigits = false;
+      }
+      for (let i = 0; i < todoId.length; i++) {
+        const ch = todoId.charAt(i);
+        if (ch < "0" || ch > "9") {
+          todoDigits = false;
+          break;
+        }
+      }
+      if (todoDigits) {
+        uni.navigateTo({ url: "/pages/todo/todo-detail?id=" + todoId });
+      }
+      return;
+    }
     // 消息体的 actionUrl 可能是站内相对路径（如 /repo/doc/xxx，PC 端渲染时才补域名），
     // web-view 只能加载完整地址，不补全就是白屏（此前 iPhone 白屏的根因）
     const base = getApiBaseUrl();
@@ -16388,6 +16482,50 @@
     clearFlashTimers();
   }
 
+  /**
+   * 群待办快速创建回到本页：输入框左侧亮「待办」，正文预填 @女娲 新建待办：。
+   * 成员名片能对上默认智能体时用成员 token，发送时提及反扫才能带上对方。
+   */
+  async function applyGroupTodoCompose(): Promise<void> {
+    if (!consumeGroupTodoCompose(convId.value)) {
+      return;
+    }
+    if (isGroupLike.value != true || convDisbanded.value) {
+      return;
+    }
+    if (members.value.length == 0) {
+      await loadMembers();
+    }
+    let agentName = "";
+    const agentId = await resolveDefaultIMAgentId();
+    agentName = await resolveDefaultIMAgentName(agentId);
+    if (agentName.length == 0) {
+      agentName = t("Mobile.Share.appName");
+    }
+    let token = "";
+    const all = members.value;
+    for (let i = 0; i < all.length; i++) {
+      const member = all[i];
+      if (member.token == agentName || member.name == agentName || member.nickName == agentName) {
+        token = member.token;
+        break;
+      }
+    }
+    if (token.length == 0) {
+      token = agentName;
+    }
+    inputText.value = "@" + token + " " + t("Mobile.Discover.todoQuickComposeLead");
+    chatTodoComposeOn.value = true;
+    if (voiceMode.value) {
+      voiceMode.value = false;
+    }
+    setTimeout((): void => {
+      if (pageVisible == true) {
+        focusChatInput();
+      }
+    }, 300);
+  }
+
   // 首次 onShow 与 onLoad 的首屏拉取重合，跳过避免重复请求（message.uvue 同款惯用法）
   let chatHasShownOnce = false;
   function onPageShow(): void {
@@ -16395,6 +16533,7 @@
     // 输入框与草稿对齐（背层 Stage 实例跨进入复用，别的实例可能已改过草稿；
     // 正常路径两侧相等，不改写。见 syncComposerFromDraft）
     syncComposerFromDraft();
+    applyGroupTodoCompose();
     // 占位提示轮换随回页恢复（onHide 停过；隐藏期间不写响应式、不触发整页重渲染）。
     // 已聚焦过（agentGuidePromptFocusStopped）时 start 内部自会拦掉，回页不会重新轮播
     startAgentGuidePromptRotation();
@@ -17116,6 +17255,16 @@
     align-self: flex-end;
   }
 
+  .chat-bubble--todo {
+    width: 254px;
+    padding: 14px 14px 12px;
+    background-color: #ffffff;
+    border-width: 1px;
+    border-style: solid;
+    border-color: #e6e4ff;
+    border-radius: 16px;
+  }
+
   .chat-bubble__text {
     /* 16/25：对齐飞书手机端正文字号（原 15/23 偏小，长段中文密） */
     font-size: 16px;
@@ -17197,6 +17346,86 @@
     font-size: 13px;
     line-height: 19px;
     color: #22212a;
+  }
+
+  .chat-todo__top {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .chat-todo__badge {
+    padding: 2px 8px;
+    border-radius: 8px;
+    background-color: #eeedfe;
+    font-size: 12px;
+    line-height: 18px;
+    color: #5b4dff;
+  }
+
+  .chat-todo__status {
+    font-size: 12px;
+    line-height: 18px;
+    color: #86909c;
+  }
+
+  .chat-todo__title {
+    margin-top: 10px;
+    font-size: 18px;
+    line-height: 26px;
+    font-weight: 700;
+    color: #1f2329;
+  }
+
+  .chat-todo__chips {
+    margin-top: 10px;
+    display: flex;
+    flex-direction: row;
+    flex-wrap: wrap;
+  }
+
+  .chat-todo__chip {
+    margin-right: 6px;
+    margin-bottom: 6px;
+    padding: 2px 8px;
+    border-radius: 8px;
+    background-color: #f2f3f5;
+    font-size: 12px;
+    line-height: 18px;
+    color: #4e5969;
+  }
+
+  .chat-todo__chip--hot {
+    background-color: #ffece8;
+    color: #f53f3f;
+  }
+
+  .chat-todo__foot {
+    margin-top: 8px;
+    padding-top: 10px;
+    border-top-width: 1px;
+    border-top-style: solid;
+    border-top-color: #f2f3f5;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .chat-todo__name {
+    flex: 1;
+    margin-right: 8px;
+    font-size: 13px;
+    line-height: 20px;
+    color: #4e5969;
+  }
+
+  .chat-todo__link {
+    font-size: 13px;
+    line-height: 20px;
+    font-weight: 600;
+    color: #5b4dff;
   }
 
   /* ===== 互动卡片（msgType=card，气泡内）：标题/正文/字段行 + 动作按钮 ===== */

@@ -89,6 +89,7 @@ await copyFile(`${source}/NuwaxVoipMediaAbility.ets`, `${entry}/ets/voip/NuwaxVo
 await copyFile(`${source}/NuwaxVoipMedia.ets`, `${entry}/ets/pages/NuwaxVoipMedia.ets`);
 await cp(`${root}/static/app/voip`, `${entry}/resources/rawfile/voip`, { recursive: true });
 const media = `${entry}/resources/rawfile/voip`;
+await copyFile(`${root}/static/ringtones/ringtone.m4a`, `${media}/ringtone.m4a`);
 await cp(`${root}/static/voip/call-icons`, `${media}/call-icons`, { recursive: true });
 await copyFile(`${source}/media.css`, `${media}/harmony.css`);
 const mediaHtml = await readFile(`${media}/media.html`, 'utf8');

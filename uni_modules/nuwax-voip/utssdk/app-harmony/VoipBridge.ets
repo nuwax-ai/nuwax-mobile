@@ -8,6 +8,7 @@ import { voipCall } from '@kit.CallServiceKit'
 import { backgroundTaskManager } from '@kit.BackgroundTasksKit'
 import { image } from '@kit.ImageKit'
 import { audio } from '@kit.AudioKit'
+import { media } from '@kit.MediaKit'
 import { webview } from '@kit.ArkWeb'
 import { BusinessError } from '@kit.BasicServicesKit'
 import { promptAction } from '@kit.ArkUI'
@@ -83,7 +84,10 @@ interface PushInvitation {
 interface PushDelivery { callId: string; data: string; header?: string }
 interface PendingIncoming {
   invite: PushInvitation; nativeId: string; timer: number; action: string; answerMediaType: string;
-  meeting?: MeetingInvitation;
+  meeting?: MeetingInvitation; ringtoneMuted?: boolean;
+}
+interface IncomingRingtone {
+  nativeId: string; callId: string; player?: media.AVPlayer; closeSource?: () => void;
 }
 
 /** This module owns the media Ability and control stream; neither belongs to a UTS page. */
@@ -123,6 +127,8 @@ export class VoipBridge {
   static nativeId = ''
   static answeredNativeId = ''
   static pendingIncoming: PendingIncoming | null = null
+  private static incomingRingtone: IncomingRingtone | null = null
+  private static ringtoneRelease: Promise<void> = Promise.resolve()
   static terminal: Set<string> = new Set()
   static reportedInvitations: Set<string> = new Set()
   private static handledMeetingMessages: Set<string> = new Set()
@@ -622,6 +628,7 @@ export class VoipBridge {
       const deadline = preparing ? (value.prepareExpiresAt ?? Date.now() + 30000) : value.expiresAt
       VoipBridge.expiry = setTimeout(() => { if (VoipBridge.current?.callId === value.callId && VoipBridge.current.state === 'ringing') VoipBridge.finish(preparing ? 'connectionTimeout' : 'timeout') }, Math.max(0, deadline - Date.now()))
     } else {
+      VoipBridge.stopIncomingRingtone(VoipBridge.nativeId)
       if (VoipBridge.expiry >= 0) clearTimeout(VoipBridge.expiry)
       if (value.state === 'connecting') VoipBridge.expiry = setTimeout(() => {
         if (VoipBridge.current?.callId === value.callId && VoipBridge.current.state === 'connecting') VoipBridge.finish('connectionTimeout')
@@ -962,6 +969,70 @@ export class VoipBridge {
       })
     })
   }
+  private static async startIncomingRingtone(pending: PendingIncoming): Promise<void> {
+    const context = VoipBridge.context
+    if (!context || VoipBridge.nativeId !== pending.nativeId || pending.action ||
+      pending.ringtoneMuted || VoipBridge.incomingRingtone) return
+    const ringtone: IncomingRingtone = { nativeId: pending.nativeId, callId: pending.invite.callId }
+    const source = 'voip/ringtone.m4a'
+    VoipBridge.incomingRingtone = ringtone
+    const fail = (error: BusinessError): void => {
+      if (VoipBridge.incomingRingtone !== ringtone) return
+      VoipBridge.traceIncoming(`ringtoneFailed code=${error.code}`, ringtone.callId)
+      VoipBridge.stopIncomingRingtone(ringtone.nativeId)
+    }
+    try {
+      await VoipBridge.ringtoneRelease
+      if (VoipBridge.incomingRingtone !== ringtone) return
+      const volume = await audio.getAudioManager().getVolumeManager().getVolumeGroupManager(audio.DEFAULT_VOLUME_GROUP_ID)
+      if (VoipBridge.incomingRingtone !== ringtone) return
+      if (volume.getRingerModeSync() !== audio.AudioRingMode.RINGER_MODE_NORMAL) {
+        VoipBridge.traceIncoming('ringtoneSuppressedByMode', ringtone.callId)
+        VoipBridge.stopIncomingRingtone(ringtone.nativeId)
+        return
+      }
+      const player = await media.createAVPlayer()
+      if (VoipBridge.incomingRingtone !== ringtone) {
+        await player.release()
+        return
+      }
+      ringtone.player = player
+      player.on('error', fail)
+      player.on('stateChange', state => {
+        if (VoipBridge.incomingRingtone !== ringtone) return
+        try {
+          if (state === 'initialized') {
+            player.audioRendererInfo = { usage: audio.StreamUsage.STREAM_USAGE_RINGTONE, rendererFlags: 0 }
+            player.prepare().catch(fail)
+          } else if (state === 'prepared') {
+            if (pending.invite.expiresAt <= Date.now()) {
+              VoipBridge.stopIncomingRingtone(ringtone.nativeId)
+              return
+            }
+            player.loop = true
+            player.play().catch(fail)
+          } else if (state === 'playing') {
+            VoipBridge.traceIncoming('ringtonePlaying', ringtone.callId)
+          }
+        } catch (error) { fail(error as BusinessError) }
+      })
+      const descriptor = context.resourceManager.getRawFdSync(source)
+      ringtone.closeSource = () => context.resourceManager.closeRawFdSync(source)
+      player.fdSrc = descriptor
+    } catch (error) { fail(error as BusinessError) }
+  }
+  private static stopIncomingRingtone(nativeId: string): void {
+    const ringtone = VoipBridge.incomingRingtone
+    if (!ringtone || ringtone.nativeId !== nativeId) return
+    VoipBridge.incomingRingtone = null
+    const player = ringtone.player
+    if (!player) return
+    VoipBridge.ringtoneRelease = Promise.resolve().then(() => player.release()).then(() => {
+      VoipBridge.traceIncoming('ringtoneReleased', ringtone.callId)
+    }).finally(() => ringtone.closeSource?.()).catch((error: BusinessError): void => {
+      VoipBridge.traceIncoming(`ringtoneReleaseFailed code=${error.code}`, ringtone.callId)
+    })
+  }
   static clearPendingIncoming(): void {
     const pending = VoipBridge.pendingIncoming
     if (pending) clearTimeout(pending.timer)
@@ -1064,7 +1135,8 @@ export class VoipBridge {
         const result = await voipCall.reportIncomingCall({ callId: id, voipCallType: invite.mediaType === 'video' ? voipCall.VoipCallType.VOIP_CALL_VIDEO : voipCall.VoipCallType.VOIP_CALL_VOICE,
           userName: displayName || VoipBridge.configuration?.callLabel || 'Nuwax', userProfile: picture,
           abilityName: meeting ? 'EntryAbility' : 'NuwaxVoipMediaAbility',
-          voipCallState: voipCall.VoipCallState.VOIP_CALL_STATE_RINGING, showBannerForIncomingCall: true, isConferenceCall: meeting, isVoiceAnswerSupported: true })
+          voipCallState: voipCall.VoipCallState.VOIP_CALL_STATE_RINGING, showBannerForIncomingCall: true, isConferenceCall: meeting,
+          isVoiceAnswerSupported: true, isUserMuteRingToneAllowed: true })
         if (result !== voipCall.ErrorReason.ERROR_NONE) {
           VoipBridge.traceIncoming(`systemRingRejected code=${result}`, invite.callId)
           throw new Error('CALL_SYSTEM_UNAVAILABLE')
@@ -1088,6 +1160,7 @@ export class VoipBridge {
       VoipBridge.traceIncoming('verified', invite.callId)
       if (resolved.meeting) {
         pending.meeting = resolved.meeting
+        VoipBridge.startIncomingRingtone(pending)
         VoipBridge.reportMeetingInvitation(pending, pending.action || 'presented')
         return
       }
@@ -1100,6 +1173,8 @@ export class VoipBridge {
         VoipBridge.nativeId = ''
       } else if (pending.action) {
         VoipBridge.action(pending.action, pending.answerMediaType, pending.action === 'accept')
+      } else if (VoipBridge.current.state === 'ringing') {
+        VoipBridge.startIncomingRingtone(pending)
       }
     } catch (error) {
       if (VoipBridge.pendingIncoming !== pending) return
@@ -1124,11 +1199,15 @@ export class VoipBridge {
       }
       else VoipBridge.action('accept', media, true)
     } else if (event === voipCall.VoipCallUiEvent.VOIP_CALL_EVENT_REJECT || event === voipCall.VoipCallUiEvent.VOIP_CALL_EVENT_HANGUP) {
+      VoipBridge.stopIncomingRingtone(info.callId)
       if (pending) {
         pending.action = 'reject'
         if (pending.meeting) VoipBridge.reportMeetingInvitation(pending, 'reject')
       }
       else VoipBridge.action(event === voipCall.VoipCallUiEvent.VOIP_CALL_EVENT_REJECT ? 'reject' : 'end')
+    } else if (event === voipCall.VoipCallUiEvent.VOIP_CALL_EVENT_MUTE_RINGTONE) {
+      if (pending) pending.ringtoneMuted = true
+      VoipBridge.stopIncomingRingtone(info.callId)
     } else if (pending?.invite.scene === 'meeting') return
     else if (event === voipCall.VoipCallUiEvent.VOIP_CALL_EVENT_MUTED || event === voipCall.VoipCallUiEvent.VOIP_CALL_EVENT_UNMUTED) {
       VoipBridge.microphone = event === voipCall.VoipCallUiEvent.VOIP_CALL_EVENT_UNMUTED
@@ -1137,6 +1216,7 @@ export class VoipBridge {
   }
   static reportState(state: voipCall.VoipCallState, id: string = VoipBridge.nativeId, mediaType: string = ''): void {
     if (!id) return
+    if (state !== voipCall.VoipCallState.VOIP_CALL_STATE_RINGING) VoipBridge.stopIncomingRingtone(id)
     if (state === voipCall.VoipCallState.VOIP_CALL_STATE_ANSWERED) {
       if (VoipBridge.answeredNativeId === id) return
       VoipBridge.answeredNativeId = id

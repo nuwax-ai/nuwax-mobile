@@ -5,7 +5,7 @@
       @touchstart="onEdgeSwipeTouchStart"
       @touchmove="onEdgeSwipeTouchMove"
       @touchend="onEdgeSwipeTouchEnd"
-      @touchcancel="onEdgeSwipeTouchCancel"
+      @touchcancel="onStageAreaTouchCancel"
     >
       <safety-zone />
 
@@ -1997,8 +1997,20 @@
     resetEdgeSwipeGesture();
   }
 
+  /** 模板 touchcancel。鸿蒙会在上滑过程中派 cancel，随后 touchend 仍带着最终位移。
+   *  这里不能清状态，否则跟手被拆掉、松手补判也拿不到起点（对齐会话页 Stage 上滑）。 */
+  function onStageAreaTouchCancel(): void {
+    // #ifdef APP-HARMONY
+    if (stagePull && !edgeDrawerDragStarted) return;
+    // #endif
+    onEdgeSwipeTouchCancel();
+  }
+
   function onGuideScroll(): void {
     // 原生列表已经滚动，本轮不再让外层抽屉竞争触摸。
+    // 任务层上滑回发现页时，引导列表的滚动事件不能拆掉这次手势：
+    // 鸿蒙会在位移还没过上滑阈值时就派 scroll。
+    if (stagePull || stageSwipeTracking) return;
     if (!edgeSwipeLocked) resetEdgeSwipeGesture();
   }
 
@@ -2009,6 +2021,8 @@
     if (e == null) return;
     const event = e as UniTouchEvent;
     if (event.touches == null || event.touches.length != 1) {
+      // 鸿蒙偶发空 touches。上滑回发现页要留到 touchend，不能在这里拆掉手势。
+      if (stagePull) return;
       onEdgeSwipeTouchCancel();
       return;
     }
@@ -2027,8 +2041,12 @@
         }
         stageSwipeDistance = up;
         emit("stage-swipe-move", up);
+        // 鸿蒙上 preventDefault 会让原生把后续 move 收成 touchcancel，上滑因此断掉。
+        // 会话页也只在 Android 拦截默认滚动。
+        // #ifndef APP-HARMONY
         event.preventDefault();
         event.stopPropagation();
+        // #endif
         return;
       }
     }
@@ -2036,7 +2054,11 @@
       const intent = edgeSwipeIntent.move(dx, dy);
       if (intent == 0) return;
       // 纵向一旦确认，本次触摸不再转成横向。
+      // 鸿蒙 gestureTouchSlop 为 0：第一个 1px 的上滑就会被判成纵向并 reset，
+      // 后面的 move 全部被丢掉，任务层就回不到发现页。会话页上滑只忽略未过阈值的帧，
+      // 不拆手势；这里同样留到超过 8px 再交给上面的 Stage 分支。
       if (intent == -1 || dx < 0) {
+        if (stagePull && Math.abs(dx) <= Math.abs(dy) * 1.2) return;
         resetEdgeSwipeGesture();
         return;
       }
@@ -2069,6 +2091,29 @@
       resetEdgeSwipeGesture();
       return;
     }
+    // 鸿蒙：scroll-view / 原生层可能吃掉中间的 touchmove，只在松手时给出最终位移。
+    // 与会话页 APP-ANDROID 的 touchend 补判同一口径（110px、横向 1.2）。
+    // #ifdef APP-HARMONY
+    if (stagePull && !edgeSwipeLocked && !edgeDrawerDragStarted && e != null) {
+      const event = e as UniTouchEvent;
+      const touches = event.changedTouches;
+      if (touches != null && touches.length > 0) {
+        const t = touches[0];
+        if (t != null) {
+          const dx = t.screenX - edgeSwipeStartX;
+          const swipeUp = Math.max(0, edgeSwipeStartY - t.screenY);
+          if (swipeUp >= 110 && Math.abs(dx) <= swipeUp * 1.2) {
+            emit("stage-swipe-start");
+            emit("stage-swipe-move", swipeUp);
+            const elapsed = Math.max(1, Date.now() - stageSwipeStartedAt);
+            emit("stage-swipe-end", swipeUp, (swipeUp * 1000) / elapsed);
+            resetEdgeSwipeGesture();
+            return;
+          }
+        }
+      }
+    }
+    // #endif
     if (edgeDrawerDragStarted) {
       const drawer = drawerRef.value as ComponentPublicInstance | null;
       if (drawer != null) {

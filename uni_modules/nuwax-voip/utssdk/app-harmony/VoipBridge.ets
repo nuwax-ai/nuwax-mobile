@@ -80,6 +80,8 @@ interface CallEvent extends MediaEvent {
 interface PushInvitation {
   type?: string; scene?: string; callId: string; convId: string; msgId: string;
   calleeId: string; expiresAt: number; mediaType: string; displayName?: string; inviteId?: string; senderAvatar?: string;
+  // Event meeting invites have no IM message; these fields carry the invitation itself.
+  inviteSource?: string; roomName?: string; title?: string; passcode?: string; callerId?: string;
 }
 interface PushDelivery { callId: string; data: string; header?: string }
 interface PendingIncoming {
@@ -855,13 +857,17 @@ export class VoipBridge {
     if (!invite || !userId || invite.calleeId !== userId || typeof invite.callId !== 'string' ||
       !/^[A-Za-z0-9_-]{1,128}$/.test(invite.callId) || !['audio', 'video'].includes(invite.mediaType) ||
       !Number.isSafeInteger(invite.expiresAt) || invite.expiresAt <= now || VoipBridge.terminal.has(invite.callId)) return null
+    // Event invites (no message) are only ever meeting rings and validate from the payload.
+    const signal = invite.scene === 'meeting' && invite.inviteSource === 'signal'
     if (VoipBridge.business() && (invite.type !== 'voip' || (invite.scene !== undefined && !['call', 'meeting'].includes(invite.scene)) ||
-      invite.expiresAt > now + 65000 || typeof invite.convId !== 'string' || !/^[1-9][0-9]{0,18}$/.test(invite.convId) ||
-      typeof invite.msgId !== 'string' || !/^[1-9][0-9]{0,18}$/.test(invite.msgId))) return null
+      invite.expiresAt > now + 65000 ||
+      (!signal && (typeof invite.convId !== 'string' || !/^[1-9][0-9]{0,18}$/.test(invite.convId) ||
+        typeof invite.msgId !== 'string' || !/^[1-9][0-9]{0,18}$/.test(invite.msgId))))) return null
     if (invite.scene === 'meeting' && (!VoipBridge.business() ||
       VoipBridge.configuration?.apiBaseUrl !== VoipBridge.nativeVoiceTestOrigin ||
       typeof invite.inviteId !== 'string' || !/^[A-Za-z0-9._-]{1,128}$/.test(invite.inviteId) ||
-      VoipBridge.handledMeetingMessages.has(invite.msgId))) return null
+      (signal && (typeof invite.roomName !== 'string' || !/^[A-Za-z0-9._-]{1,128}$/.test(invite.roomName))) ||
+      (!signal && VoipBridge.handledMeetingMessages.has(invite.msgId)))) return null
     return invite
   }
   private static resolveMeetingMessage(invite: PushInvitation, message: CallData): ResolvedIncoming | null {
@@ -887,9 +893,23 @@ export class VoipBridge {
       const call = await VoipBridge.request(`/${encodeURIComponent(invite.callId)}`)
       return call.callId === invite.callId && call.calleeId === invite.calleeId ? { call, callerAvatar: call.callerAvatar } : null
     }
-    const msg = await VoipBridge.notificationMessage(invite.convId, invite.msgId, invite.scene === 'meeting' ? '' : invite.callId)
+    if (invite.scene === 'meeting') {
+      // Event invites have no message: the invitation is the push payload itself.
+      if (invite.inviteSource === 'signal') {
+        const title = (invite.title ?? '').trim(), passcode = invite.passcode ?? ''
+        if (!title || (passcode && !/^[0-9]{4,6}$/.test(passcode)) ||
+          invite.expiresAt <= Date.now() || VoipBridge.terminal.has(invite.callId)) return null
+        const meeting: MeetingInvitation = {
+          inviteId: invite.inviteId ?? '', convId: '', msgId: '', roomName: invite.roomName ?? '', title, passcode,
+        }
+        return { meeting, callerAvatar: VoipBridge.avatarReference(invite.senderAvatar), callerName: invite.displayName?.trim() }
+      }
+      const msg = await VoipBridge.notificationMessage(invite.convId, invite.msgId, '')
+      if (VoipBridge.pendingIncoming !== pending || !msg) return null
+      return VoipBridge.resolveMeetingMessage(invite, msg)
+    }
+    const msg = await VoipBridge.notificationMessage(invite.convId, invite.msgId, invite.callId)
     if (VoipBridge.pendingIncoming !== pending || !msg) return null
-    if (invite.scene === 'meeting') return VoipBridge.resolveMeetingMessage(invite, msg)
     if (msg.body?.mediaType !== invite.mediaType) return null
     const call = await VoipBridge.verifiedInvitation(msg, invite.senderAvatar ?? '')
     if (!call || invite.expiresAt > call.expiresAt) return null
@@ -1047,10 +1067,11 @@ export class VoipBridge {
     VoipBridge.clearPendingIncoming()
   }
   private static markMeetingInviteHandled(msgId: string): void {
-    VoipBridge.rememberCallId(VoipBridge.handledMeetingMessages, msgId)
+    // Event invites have no message id; remembering '' would block every later invitation.
+    if (msgId) VoipBridge.rememberCallId(VoipBridge.handledMeetingMessages, msgId)
     const pending = VoipBridge.pendingIncoming
-    if (pending?.invite.scene === 'meeting' && pending.invite.msgId === msgId) VoipBridge.dismissPendingIncoming()
-    VoipBridge.queue = VoipBridge.queue.filter(item => item.type !== 'meetingInvite' || item.msgId !== msgId)
+    if (pending?.invite.scene === 'meeting' && msgId && pending.invite.msgId === msgId) VoipBridge.dismissPendingIncoming()
+    VoipBridge.queue = VoipBridge.queue.filter(item => item.type !== 'meetingInvite' || !msgId || item.msgId !== msgId)
   }
   /** 业务页已经进入同一房间时，立即关闭系统会议来电及其铃声。 */
   private static dismissMeetingInvite(roomName: string): void {

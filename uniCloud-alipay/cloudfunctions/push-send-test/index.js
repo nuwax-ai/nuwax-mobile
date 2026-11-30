@@ -1,6 +1,8 @@
 'use strict';
 
 const crypto = require('crypto')
+const { readMeetingRequest, handleMeetingRequest, TEST_SPACE } = require('./meeting')
+const { meetingStore } = require('./meeting-store')
 const { MAX_PAYLOAD, callTargetCids, androidCallRouteForCid, iosCallRouteForCid, prepareVoip, prepareNativeVoip, prepareVoipScene, prepareMeetingRingInvitation } = require('./voip')
 
 const APP_ID = '__UNI__8BF05E4'          // 本项目的 DCloud AppID
@@ -634,12 +636,21 @@ async function handle(event, invocationId) {
  *   并进补推队列（30s 起指数退避，最多 12 次）⇒ 端上就会收到同一条推送多次。
  *   所以 `[push-send] done ... ms=` 若接近或超过 3000，先怀疑超时重试，而不是云函数重发。
  */
-exports.main = async (event) => {
+exports.main = async (event, context) => {
+  if (event?.Type === 'Timer' && event.TriggerName === 'pruneMeetingInvites' &&
+      context?.SPACEINFO?.spaceId === TEST_SPACE) {
+    await meetingStore(uniCloud).prune()
+    return
+  }
   const invocationId = crypto.randomBytes(4).toString('hex')
   const startedAt = Date.now()
   let code = 'threw'
   try {
-    const result = await handle(event, invocationId)
+    const meeting = readMeetingRequest(event)
+    const result = meeting
+      ? await handleMeetingRequest(uniCloud, uniPush, process.env, event, meeting, context?.SPACEINFO?.spaceId,
+        (body, route, native) => sendNativeVoip(body, route, native, invocationId))
+      : await handle(event, invocationId)
     code = result && typeof result === 'object' ? (result.errCode ?? null) : 'invalid'
     return result
   } finally {

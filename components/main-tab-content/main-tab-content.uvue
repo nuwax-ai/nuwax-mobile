@@ -4,7 +4,7 @@
     <view v-if="pullChatPrepared" id="partner-pull-chat" class="tab-shell__chat-layer" :style="harmonyChatStyle">
     <!-- #endif -->
     <!-- #ifndef APP-HARMONY -->
-    <view v-if="pullChatPrepared" id="partner-pull-chat" class="tab-shell__chat-layer">
+    <view v-if="pullChatPrepared" id="partner-pull-chat" class="tab-shell__chat-layer" :style="messagePullLayerStyle">
     <!-- #endif -->
       <chat-view
         :key="pullChatKey"
@@ -20,7 +20,7 @@
     <view v-if="pullTaskPrepared" id="partner-pull-task" class="tab-shell__chat-layer" :style="harmonyTaskStyle">
     <!-- #endif -->
     <!-- #ifndef APP-HARMONY -->
-    <view v-if="pullTaskPrepared" id="partner-pull-task" class="tab-shell__chat-layer tab-shell__chat-layer--task">
+    <view v-if="pullTaskPrepared" id="partner-pull-task" class="tab-shell__chat-layer tab-shell__chat-layer--task" :style="taskLayerStyle">
     <!-- #endif -->
       <index-content
         :stage-pull="true"
@@ -41,8 +41,8 @@
     <view id="partner-pull-scrim" class="tab-shell__pull-scrim" />
     <view id="partner-pull-shell" class="tab-shell__shell">
     <!-- #endif -->
-      <!-- 录音抽屉（横滑）+ 主界面：track 的横向位移由 partnerVoiceDrawer 驱动，
-           外层 shell 只管 Stage 下拉/上滑的纵向位移，两套位移互不干扰。 -->
+      <!-- 录音抽屉（横滑）+ 主界面。录音层是盖在消息页上的绝对定位层，
+           消息页和底栏不跟着平移。外层 shell 只管 Stage 下拉/上滑的纵向位移。 -->
       <view
         class="tab-shell-track"
         :style="trackStyle"
@@ -51,21 +51,6 @@
         @touchend="handleDismissTouchEnd"
         @touchcancel="handleDismissTouchEnd"
       >
-        <!-- #ifndef APP-HARMONY -->
-        <!-- #ifndef APP-ANDROID -->
-        <view
-          v-if="partnerVoiceAlive"
-          class="tab-shell-record"
-          :style="recordStyle"
-          @touchstart="handleDismissTouchStart"
-          @touchmove="handleDismissTouchMove"
-          @touchend="handleDismissTouchEnd"
-          @touchcancel="handleDismissTouchEnd"
-        >
-          <voice-record-panel @close="handleVoicePanelClose()" @recording-change="handleVoiceRecordingChange($event)" />
-        </view>
-        <!-- #endif -->
-        <!-- #endif -->
         <view class="tab-shell-foreground" :style="pageStyle">
       <uni-tab class="tab-shell" :style="safeAreaStyle" :active-index="activeIndex" @change="handleTabChange">
         <uni-tab-content>
@@ -98,9 +83,9 @@
       </uni-tab>
         </view>
       </view>
-      <!-- #ifdef APP-ANDROID || APP-HARMONY -->
-      <!-- 录音层盖在消息页上滑入滑出，消息列表不跟轨道平移。
-           跟手位移不绑 :style，由 paintVoiceCover 直接写原生 transform，避免每帧重排录音面板。 -->
+      <!-- #ifndef H5 -->
+      <!-- 录音层盖在消息页上滑入滑出，消息列表和底栏不跟轨道平移。
+           跟手和松手都不绑 :style，由 paintVoiceCover 直接写原生 transform，避免每帧重排整页。 -->
       <view
         v-if="partnerVoiceAlive"
         id="partner-voice-cover"
@@ -141,19 +126,23 @@
   import DiscoverContent from "@/pages/discover/discover-content.uvue";
   import IndexContent from "@/pages/index/index-content.uvue";
   import MineContent from "@/pages/mine/mine-content.uvue";
-  import { MAIN_TAB_PATHS, mainTabActivePath, mainTabPageVisible, selectMainTab, syncMainTabLocation } from "@/utils/mainTabNavigation";
+  import { MAIN_TAB_PATHS, mainTabActivePath, mainTabPageVisible, selectMainTab, stageTaskChatHostActive, syncMainTabLocation } from "@/utils/mainTabNavigation";
   import { dispatchMainTabBack, dispatchMainTabResize } from "@/hooks/useMainTabLifecycle";
   import { syncNativeTabBarState } from "@/utils/commonBusiness";
   import { getStatusBarHeight } from "@/utils/system.uts";
   import { readMainTabSafeArea, type MainTabSafeArea } from "@/utils/mainTabSafeArea";
   import { maybePromptProfileSetup } from "@/utils/profileSetupPrompt";
   import { closeTopPopup } from "@/utils/popupBackRegistry";
+  // #ifdef APP-IOS
+  import { handleResidentChatBackPress } from "@/utils/residentChatShell";
+  // #endif
   // #ifndef H5
   import VoiceRecordPanel from "@/pages/message/components/voice-record-panel/voice-record-panel.uvue";
   // #endif
   import {
     beginPartnerVoiceDrag,
     closePartnerVoiceDrawer,
+    dismissPartnerVoiceDrawer,
     endPartnerVoiceDrag,
     movePartnerVoiceDrag,
     partnerVoiceAlive,
@@ -163,7 +152,9 @@
     partnerVoiceOffset,
     partnerVoiceOpen,
     partnerVoicePaint,
+    partnerVoiceRecordEnabled,
     partnerVoiceSettleMs,
+    partnerVoiceSettling,
     partnerVoiceSnapless,
     setPartnerVoiceRecording,
   } from "@/utils/voice-note/partnerVoiceDrawer";
@@ -213,40 +204,15 @@
     return Math.max(partnerVoiceMaxOffset(), insetFloor);
   });
   const trackStyle = computed((): string => {
-    const width = stageViewportWidth.value;
-    // #ifdef APP-HARMONY || APP-ANDROID
-    // 消息页保持单屏不动。录音层用独立盖层平移，见 paintVoiceCover。
-    return `width: ${width}px;`;
-    // #endif
-    // #ifndef APP-HARMONY
-    // #ifndef APP-ANDROID
-    const alive = partnerVoiceAlive.value;
-    // 收成单屏时时长必须是 0。否则 translateX 从 -屏宽回到 0 会把消息页再滑进来一次。
-    const duration = !alive || partnerVoiceDragging.value || partnerVoiceSnapless.value ? 0 : partnerVoiceSettleMs.value;
-    const trackWidth = alive ? width * 2 : width;
-    // 录音在左、伙伴页在右。位移 0 时露出右页，位移满一屏时露出左页。
-    // 吸附序号让同一次终点的样式也变化，安卓不会丢掉已经写过的 translateX。
-    let shift = alive ? partnerVoiceOffset.value - width : 0;
-    if (alive && partnerVoicePaint.value % 2 == 1) {
-      shift = shift + 0.01;
-    }
-    return `width: ${trackWidth}px; transform: translateX(${shift}px); transition-property: transform; transition-duration: ${duration}ms; transition-timing-function: cubic-bezier(0.22, 0.61, 0.36, 1);`;
-    // #endif
-    // #endif
+    // 录音层单独盖在上面。轨道保持一屏宽，左右滑不再把底栏和其它 Tab 一起推走。
+    return `width: ${stageViewportWidth.value}px;`;
   });
   const pageStyle = computed((): string => {
     // 从录音页左滑关闭时，伙伴页会滑到手指下面。跟手期间不让它接走触摸。
     const hit = partnerVoiceDragging.value && partnerVoiceFromRecord.value ? "none" : "auto";
     return `width: ${stageViewportWidth.value}px; pointer-events: ${hit};`;
   });
-  const recordStyle = computed((): string => {
-    // 从伙伴页右滑打开时，录音层会滑到手指下面。跟手期间不让它接走触摸。
-    // 状态栏高度由录音面板里的 custom-nav-bar 自己占位，和消息页同一套。
-    const hit = partnerVoiceDragging.value && !partnerVoiceFromRecord.value ? "none" : "auto";
-    return `width: ${stageViewportWidth.value}px; pointer-events: ${hit};`;
-  });
-  // #ifdef APP-ANDROID || APP-HARMONY
-  /** 录音盖层节点。跟手期间只改它的 transform，不改任何会进模板的响应式样式。 */
+  /** 录音盖层节点。跟手和松手只改它的 transform，不改会让整页重排的样式。 */
   let voiceCoverEl: UniElement | null = null;
   /** 本次跟手已经把过渡时长写成 0。之后每帧只写 transform，避免反复触发布局。 */
   let voiceCoverFollow = false;
@@ -268,15 +234,15 @@
   }
 
   function voiceCoverDuration(): number {
-    if (partnerVoiceDragging.value || partnerVoiceSnapless.value) {
+    if (partnerVoiceDragging.value || partnerVoiceSettling.value || partnerVoiceSnapless.value) {
       return 0;
     }
     return partnerVoiceSettleMs.value;
   }
 
   /**
-   * 把当前位移写到盖层。Android 与鸿蒙共用。
-   * transformOnly 为真时只写 translateX（跟手）。松手后先写时长、下一帧再写终点，过渡才能跑起来。
+   * 把当前位移写到盖层。iOS、Android、鸿蒙共用。
+   * transformOnly 为真时只写 translateX（跟手和松手逐帧）。时长保持 0，避免过渡和逐帧位移叠在一起。
    */
   function paintVoiceCover(durationMs: number, transformOnly: boolean): void {
     if (!partnerVoiceAlive.value) {
@@ -308,15 +274,32 @@
       return;
     }
     nextTick((): void => {
-      const follow = partnerVoiceDragging.value;
+      const follow = partnerVoiceDragging.value || partnerVoiceSettling.value;
       paintVoiceCover(follow ? 0 : voiceCoverDuration(), false);
       voiceCoverFollow = follow;
     });
   }
 
-  // 跟手只写原生 transform。松手时时长和终点分两帧写。
+  // 跟手和松手都只写原生 transform。盖层在消息页显示期间保持挂着，收回后不卸。
+  // 方向刚锁定、收拢刚开始时先把时长和点击穿透写上，后面的帧只改 translateX。
+  watch((): boolean => partnerVoiceDragging.value, (dragging: boolean): void => {
+    if (!dragging) {
+      return;
+    }
+    voiceCoverFollow = false;
+    paintVoiceCover(0, false);
+    voiceCoverFollow = voiceCoverEl != null;
+  });
+  watch((): boolean => partnerVoiceSettling.value, (settling: boolean): void => {
+    if (!settling) {
+      return;
+    }
+    voiceCoverFollow = false;
+    paintVoiceCover(0, false);
+    voiceCoverFollow = voiceCoverEl != null;
+  });
   watch((): number => partnerVoiceOffset.value, (_offset: number): void => {
-    if (partnerVoiceDragging.value) {
+    if (partnerVoiceDragging.value || partnerVoiceSettling.value) {
       paintVoiceCover(0, voiceCoverFollow);
       voiceCoverFollow = voiceCoverEl != null;
       paintVoiceCoverSoon();
@@ -326,11 +309,10 @@
     paintVoiceCover(voiceCoverDuration(), false);
   });
   watch((): number => partnerVoiceSettleMs.value, (_ms: number): void => {
-    if (partnerVoiceDragging.value) {
+    if (partnerVoiceDragging.value || partnerVoiceSettling.value) {
       return;
     }
     voiceCoverFollow = false;
-    // 这一帧写上松开后的时长，位移仍停在手指松开的位置。终点由随后的 offset 写入。
     paintVoiceCover(voiceCoverDuration(), false);
   });
   watch((): boolean => partnerVoiceSnapless.value, (_snapless: boolean): void => {
@@ -349,12 +331,11 @@
       return;
     }
     nextTick((): void => {
-      const follow = partnerVoiceDragging.value;
+      const follow = partnerVoiceDragging.value || partnerVoiceSettling.value;
       paintVoiceCover(follow ? 0 : voiceCoverDuration(), false);
       voiceCoverFollow = follow && voiceCoverEl != null;
     });
   });
-  // #endif
 
   function touchPointX(eventValue: Any): number {
     const e = eventValue as UniTouchEvent;
@@ -436,6 +417,17 @@
   const pullTaskActive = ref<boolean>(false);
   /** 这次下拉背后是任务页。消息页下拉仍是女娲会话。 */
   const pullStageTask = ref<boolean>(false);
+  /**
+   * 任务层不透明度。必须走模板样式，不能只靠 setProperty：
+   * iOS 上类选择器 opacity:0 会压过命令式赋值，任务页本体仍透明，
+   * 只剩 position:fixed 的输入条浮在消息下拉会话上面。
+   */
+  const taskLayerStyle = ref<string>("opacity: 0;");
+  /** 发现页下拉出任务时，收起已经准备好的消息下拉会话。空样式时仍走会话层原有类和跟手 transform。 */
+  const messagePullConcealed = ref<boolean>(false);
+  const messagePullLayerStyle = computed((): string => {
+    return messagePullConcealed.value ? "opacity: 0; pointer-events: none;" : "";
+  });
   const pullChatKey = ref<number>(0);
   const pullChatRef = ref<any | null>(null);
 
@@ -952,6 +944,29 @@
     return stageTaskEl;
   }
 
+  /** 任务层显示时把消息下拉会话藏起来。两层同为 z-index 1，iOS 会让先挂上的会话盖住任务页。 */
+  function concealMessagePullLayer(): void {
+    if (!pullChatPrepared.value || pullChatActive.value) return;
+    messagePullConcealed.value = true;
+  }
+
+  function restoreMessagePullLayer(): void {
+    if (pullChatActive.value) return;
+    messagePullConcealed.value = false;
+  }
+
+  function writeTaskLayerStyle(opacity: string, transform: string, pointerEvents: string, durationMs: number): void {
+    const timing = durationMs <= 0 ? "linear" : STAGE_EASING;
+    taskLayerStyle.value = "opacity: " + opacity
+      + "; transform: " + transform
+      + "; pointer-events: " + pointerEvents
+      + "; transition-property: transform, opacity"
+      + "; transition-duration: " + durationMs + "ms"
+      + "; transition-timing-function: " + timing + ";";
+    if (opacity == "0") restoreMessagePullLayer();
+    else concealMessagePullLayer();
+  }
+
   function paintTaskPull(distanceValue: number): void {
     resolveStageNodes();
     const distance = Math.max(0, distanceValue);
@@ -1024,8 +1039,10 @@
     }
     if (shellFade != null) shellFade.style.setProperty("opacity", "0");
     if (task != null) {
+      const taskTransform = "translateY(0px) scale(" + PULL_CHAT_BASE_SCALE + ")";
+      writeTaskLayerStyle("0", taskTransform, "none", duration);
       task.style.setProperty("transition-duration", duration + "ms");
-      task.style.setProperty("transform", "translateY(0px) scale(" + PULL_CHAT_BASE_SCALE + ")");
+      task.style.setProperty("transform", taskTransform);
       task.style.setProperty("opacity", "0");
     }
     if (scrim != null) scrim.style.setProperty("opacity", "1");
@@ -1051,6 +1068,7 @@
   function commitTaskStage(): void {
     clearStageAnimationTimer();
     pullTaskActive.value = true;
+    stageTaskChatHostActive.value = true;
     stageAnimating = true;
     // #ifdef APP-HARMONY
     const height = screenHeight();
@@ -1074,8 +1092,10 @@
     }
     if (shellFade != null) shellFade.style.setProperty("opacity", "0.14");
     if (task != null) {
+      const taskTransform = "translateY(0px) scale(1)";
+      writeTaskLayerStyle("1", taskTransform, "auto", PULL_COMMIT_DURATION_MS);
       task.style.setProperty("transition-duration", PULL_COMMIT_DURATION_MS + "ms");
-      task.style.setProperty("transform", "translateY(0px) scale(1)");
+      task.style.setProperty("transform", taskTransform);
       task.style.setProperty("opacity", "1");
       task.style.setProperty("pointer-events", "auto");
     }
@@ -1110,7 +1130,11 @@
     const shell = stageShellEl;
     const task = taskBackNode();
     if (shell != null) shell.style.setProperty("transition-duration", "0ms");
-    if (task != null) task.style.setProperty("transition-duration", "0ms");
+    if (task != null) {
+      task.style.setProperty("transition-duration", "0ms");
+      writeTaskLayerStyle("1", "translateY(0px) scale(" + PULL_CHAT_BASE_SCALE + ")", "none", 0);
+      task.style.setProperty("opacity", "1");
+    }
     // #endif
   }
 
@@ -1162,7 +1186,8 @@
     const task = taskBackNode();
     const shell = stageShellEl;
     if (task != null) {
-      task.style.setProperty("transform", "translateY(" + (-distance) + "px) scale(1)");
+      const taskTransform = "translateY(" + (-distance) + "px) scale(1)";
+      task.style.setProperty("transform", taskTransform);
     }
     if (shell != null) {
       shell.style.setProperty("transform", "translateY(" + Math.max(0, height - distance * 1.35) + "px)");
@@ -1183,7 +1208,9 @@
     const shell = stageShellEl;
     const scrim = stageScrimEl;
     if (task != null) {
-      task.style.setProperty("transform", "translateY(" + (-screenHeight()) + "px) scale(1)");
+      const taskTransform = "translateY(" + (-screenHeight()) + "px) scale(1)";
+      writeTaskLayerStyle("0", taskTransform, "none", STAGE_DURATION_MS);
+      task.style.setProperty("transform", taskTransform);
       task.style.setProperty("opacity", "0");
     }
     if (shell != null) shell.style.setProperty("transform", "translateY(0px)");
@@ -1192,6 +1219,7 @@
     stageAnimationTimer = setTimeout((): void => {
       stageAnimationTimer = 0;
       pullTaskActive.value = false;
+      stageTaskChatHostActive.value = false;
       resetTaskStage(false);
     }, STAGE_DURATION_MS);
   }
@@ -1207,7 +1235,9 @@
     const task = taskBackNode();
     const shell = stageShellEl;
     if (task != null) {
-      task.style.setProperty("transform", "translateY(0px) scale(1)");
+      const taskTransform = "translateY(0px) scale(1)";
+      writeTaskLayerStyle("1", taskTransform, "auto", STAGE_DURATION_MS);
+      task.style.setProperty("transform", taskTransform);
       task.style.setProperty("opacity", "1");
     }
     if (shell != null) shell.style.setProperty("transform", "translateY(" + screenHeight() + "px)");
@@ -1323,11 +1353,25 @@
     nextTick((): void => { initPreparedChat(0); });
   }
 
+  function warmPartnerVoiceSurface(): void {
+    if (partnerVoiceRecordEnabled != true) {
+      return;
+    }
+    if (!mainTabPageVisible.value || mainTabActivePath.value != "/pages/message/message") {
+      return;
+    }
+    partnerVoiceAlive.value = true;
+  }
+
   watch((): string => mainTabActivePath.value, (path: string) => {
     // 覆盖底栏点击之外的程序化切换、登录回跳和 tab-shell?tab=... 冷启动直达。
     if (path == MAIN_TAB_PATHS[1]) unionRecordVisited.value = true;
     if (path == MAIN_TAB_PATHS[2]) pullTaskPrepared.value = true;
-    if (path != "/pages/message/message") closePartnerVoiceDrawer();
+    if (path != "/pages/message/message") {
+      dismissPartnerVoiceDrawer();
+    } else {
+      warmPartnerVoiceSurface();
+    }
     if (mainTabPageVisible.value) syncMainTabLocation();
   });
 
@@ -1353,6 +1397,7 @@
       nextTick((): void => { setStageHitTesting(false); });
     }
     if (contentReady) promptProfileSetup();
+    warmPartnerVoiceSurface();
   }
 
   function readyContent(): void {
@@ -1388,15 +1433,20 @@
     contentMounted = false;
     hideContent();
     clearStageAnimationTimer();
-    closePartnerVoiceDrawer();
+    dismissPartnerVoiceDrawer();
     if (pullChatPrepared.value) unloadPreparedChat();
     clearStageNodes();
+    stageTaskChatHostActive.value = false;
     mainTabPageVisible.value = false;
   });
 
   function onPageBackPress(options: OnBackPressOptions): boolean {
     if (stageAnimating) return true;
     if (pullTaskActive.value) {
+      // 聊天盖在发现页拉出的任务层上时，先关聊天，不要把任务层一起退回发现页。
+      // #ifdef APP-IOS
+      if (handleResidentChatBackPress()) return true;
+      // #endif
       // 会话列表开着时，返回只收列表，不把整个任务页退回发现页。
       if (closeTopPopup()) return true;
       closePullTask();
@@ -1453,16 +1503,15 @@
      会话页顶部而不是空白灰区。scale 数值须与 PULL_CHAT_BASE_SCALE 同步（首帧走这里，
      之后由合成层每帧覆写）。 */
   .tab-shell__chat-layer { position: absolute; left: 0; right: 0; top: 0; bottom: 0; z-index: 1; background-color: #ffffff; transform-origin: center top; transform: translateY(0px) scale(0.7); opacity: 1; pointer-events: none; }
-  /* 任务层默认藏起，避免盖住背后的女娲会话。下拉发现页时再写成不透明。 */
-  .tab-shell__chat-layer--task { opacity: 0; }
+  /* 任务层默认藏起，并压在消息下拉会话之上。发现页下拉时再写成不透明。 */
+  .tab-shell__chat-layer--task { opacity: 0; z-index: 2; }
   .tab-shell__pull-scrim { position: absolute; left: 0; right: 0; top: 0; bottom: 0; z-index: 2; background-color: #f1f0f5; opacity: 1; pointer-events: none; }
   .tab-shell__shell { position: absolute; left: 0; right: 0; top: 0; bottom: 0; z-index: 3; overflow: hidden; transform: translateY(0px); }
   .tab-shell__shell-fade { position: absolute; left: 0; right: 0; top: 0; bottom: 0; z-index: 10; background-color: #ffffff; opacity: 0; pointer-events: none; }
   .tab-shell__pull-release-hint { position: absolute; left: 50%; margin-left: -58px; width: 116px; height: 28px; z-index: 11; border-radius: 14px; background-color: #e7e6ea; align-items: center; justify-content: center; opacity: 0; pointer-events: none; }
   .tab-shell__pull-release-hint-text { color: #55545c; font-size: 13px; line-height: 18px; }
   .tab-shell { flex: 1; height: 100%; box-sizing: border-box; background-color: #ffffff; /* #ifdef H5 || WEB */ padding-top: constant(safe-area-inset-top); padding-top: env(safe-area-inset-top, 0px); padding-left: constant(safe-area-inset-left); padding-left: env(safe-area-inset-left, 0px); padding-right: constant(safe-area-inset-right); padding-right: env(safe-area-inset-right, 0px); /* #endif */ }
-  /* iOS 录音抽屉与主界面同排（宽 = 两屏，横向位移见 trackStyle）。
-     Android、鸿蒙的录音层是盖在消息页上的绝对定位层，消息页保持单屏。 */
+  /* 录音层盖在消息页上，三端都只平移这一层。消息页保持单屏，底栏不跟着走。 */
   .tab-shell-track {
     height: 100%;
     flex-direction: row;

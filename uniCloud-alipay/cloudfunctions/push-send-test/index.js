@@ -3,7 +3,7 @@
 const crypto = require('crypto')
 const { readMeetingRequest, handleMeetingRequest, TEST_SPACE } = require('./meeting')
 const { meetingStore } = require('./meeting-store')
-const { MAX_PAYLOAD, callTargetCids, androidCallRouteForCid, iosCallRouteForCid, prepareVoip, prepareNativeVoip, prepareVoipScene, prepareMeetingRingInvitation } = require('./voip')
+const { MAX_PAYLOAD, callTargetCids, androidCallRouteForCid, iosCallRouteForCid, prepareVoip, prepareNativeVoip, prepareVoipScene, prepareMeetingRingInvitation, prepareMeetingSignal } = require('./voip')
 
 const APP_ID = '__UNI__8BF05E4'          // 本项目的 DCloud AppID
 // 后端握手密钥：**只**从环境变量读（uniCloud 控制台 → 云函数 → 环境变量 PUSH_SIGN_KEY）。
@@ -623,13 +623,20 @@ async function handle(event, invocationId, pushEnvironment) {
   const meetingRequested = scene?.meeting != null &&
     body.payload?.silent !== true
   // 响铃字段不完整/已过期时回退普通 IM 通知，不能整条 400——否则用户连会议卡片都收不到。
-  const ringAttempt = meetingRequested ? prepareMeetingRingInvitation(body) : null
+  // 事件版会议（无 msgId）没有消息可查，响铃载荷全部来自推送本体：校验口径走
+  // prepareMeetingSignal，与端上 VoipPushPayload 的 signal 分支一致。
+  const eventMeeting = scene?.event === true
+  const ringAttempt = meetingRequested
+    ? (eventMeeting ? prepareMeetingSignal(body, Date.now()) : prepareMeetingRingInvitation(body))
+    : null
   const meetingRinging = ringAttempt != null && ringAttempt.error == null && ringAttempt.expired !== true
   const strictCids = scene?.call != null || meetingRinging
   // 会议响铃排查：只记决策相关的布尔与会议定位字段，不落邀请正文或用户身份。
   if (scene?.meeting != null) {
     console.log('[push-send] meeting decision', JSON.stringify({
       hasCallRoute: body.callRoute != null,
+      // event=true ⇒ 后端离线推送的事件版会议（无 msgId，响铃字段全在 payload 里）
+      event: eventMeeting,
       silent: body.payload?.silent === true,
       inviteId: body.payload?.inviteId ?? null,
       roomName: body.payload?.roomName ?? null,
@@ -663,7 +670,9 @@ async function handle(event, invocationId, pushEnvironment) {
   if (!ids?.length || !ids[0]) return { errCode: 400, errMsg: 'push_clientid required' }
   if (!body.title || !body.content) return { errCode: 400, errMsg: 'title/content required' }
 
-  const voip = scene ? scene.call : prepareVoip(body)
+  // 会议场景不再走 prepareVoip：事件版没有 msgId，消息版已有 scene.meeting 兜底载荷，
+  // 再按「voip 必须带 convId+msgId」校验只会把整条邀请 400 掉。
+  const voip = scene ? (scene.call ?? null) : prepareVoip(body)
   if (voip && voip.error) return { errCode: 400, errMsg: voip.error }
   if (voip && voip.expired) return { errCode: 0, errMsg: 'expired invitation skipped', data: { skipped: true, batches: 0 } }
 

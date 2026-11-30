@@ -28,8 +28,12 @@ App 的会议邀请自 2026-11-28 起走**事件版**（`POST /api/instant-messa
 4. 邀请时 `publishInvites` 遍历所有登记行，按平台选路：
    - iOS → `ios-voip`（PushKit，仍要求 `registrationId` 与 APNs 环境一致）；
    - 鸿蒙 → `harmony-huawei`（Push Kit `voip_call`）；
-   - Android → 查个推设备档案的 `brand` 选厂商通道（华为透传），无厂商 token 时回退普通通知；
-5. 无原生路由（未获批通话能力的厂商、查档失败）时仍发一条普通通知，点开直达会议，**不再静默丢弃**。
+   - Android → 查个推设备档案的 `brand` 选厂商通道（华为透传）；
+   - Android **无厂商通道**（国行三星等）且登记行带 `nativeRing` 能力位 → `android-getui`
+     个推透传原生来电（靠 `push-swipe-kill-sticky-keepalive.md` 的 STICKY 锚点把进程拉回来）；
+     没带能力位 → 普通通知；
+5. 无原生路由（未获批通话能力的厂商、查档失败、老客户端未声明能力）时仍发一条普通通知，
+   点开直达会议，**不再静默丢弃**。
 
 Android 的挑战透传只在 App 在线时可送达；鸿蒙没有等价的「数据消息必达」保证，因此鸿蒙登记
 **不做挑战**（`bind` 直接写入）。补偿约束：响铃载荷必须点名本机用户（`calleeId`），且邀请只有
@@ -87,7 +91,46 @@ Android 的挑战透传只在 App 在线时可送达；鸿蒙没有等价的「�
 - **生产**：App 的会议邀请只在测试环境经云函数（`getMeetingInviteCloudUrl` 为空即直连 IM），
   生产要响铃需要 IM 侧对事件版邀请补离线推送，或给云函数开通同一套设备登记。届时建议直接
   复用本函数的逐设备选路，不必再写一遍。
-- Android **无厂商通道**设备（三星）登记后只做普通通知回退：个推自建通道在进程被杀后无法保证
-  按时送达，响铃依赖端上 STICKY 保活（见 push-swipe-kill-sticky-keepalive.md）。
+- **PC 发起的会议目前没有任何离线投递**：PC 直接 `POST /calls/meeting-invite`，IM 只广播
+  3007 给在线设备，不经过本云函数 ⇒ 划掉 / 离线的设备收不到（与品牌无关）。这需要 IM 侧
+  在 `sendMeetingInvite` 里补离线推送，端上无法补救。
+- Android **无厂商通道**设备（三星）登记后默认仍是普通通知回退：个推自建通道在进程被杀后
+  无法保证按时送达，送达与响铃都依赖端上 STICKY 保活（见 push-swipe-kill-sticky-keepalive.md）。
+  端上声明 `nativeRing` 能力后改走 `android-getui` 透传原生来电，见下节。
 - iOS 用户从多任务上滑强杀 App 后，系统不投递 PushKit，直到用户重新打开 App；这是平台限制。
 - 端上关闭 IM 通知开关时不再登记（iOS 同口径），恢复后回前台重新登记。
+
+## 7. Android 无厂商通道的原生来电（`nativeRing` 能力位）
+
+三星这类设备没有 `device_token`，厂商通话路由为空。升级路径：
+
+1. 端上 `bind` / `confirm` 带 `nativeRing: true`（`utils/im/imPushClient.uts`
+   `meetingNativeRingCapable()`），云函数把它写进 `nuwax-meeting-push` 的路线行；
+2. 邀请时 `routeForBinding` 对「无厂商 token / 品牌不在通话能力表里」的 Android 返回
+   `{platform:'android', transport:'android-getui'}`，`prepareNativeVoip` 产出的 signal
+   载荷带 `delivery=android-native`，经个推透传下发；
+3. 划掉后 STICKY 锚点把进程拉回，`PushRuntime` → `VoipBridge.receiveUniPush` →
+   `receiveSignalMeetingInvitation` 直接进 `VoipIncomingActivity` 全屏来电。
+
+★★**能力位必须和基座一致**：`VoipPushPayload` 的 signal 分支与
+`VoipBridge.receiveSignalMeetingInvitation` 是原生代码（2026-11-30 起），老基座收到 signal
+透传时 `VoipPushPayload.invitation()` 解析不出邀请 ⇒ `ImHeadlessPush` 又把它当 `type=voip`
+一票否决 ⇒ **整条推送被吞掉，连普通通知都没有**。所以老包/老基座绝不能声明 `nativeRing`，
+必须重打 Android 自定义基座（含 `nuwax-voip` 与 `nuwax-push-keepalive` 的原生类）后才生效。
+
+验证口径：划掉 App → **由 App 发起**会议邀请（PC 发起不经过本云函数，见 §6）→ 三星应出现
+全屏来电而不是通知；若没有，先看 `adb shell dumpsys activity services com.nuwax.app` 里保活
+服务是否还在，再查 `VoipBridge` 的 `native push routed to call` 调试日志与全屏通知权限。
+
+### 7.1 后端离线推送的事件版信封（2026-11-30 新增）
+
+IM 后端会给会议邀请补离线推送，信封形如
+`{ type:"voip", payload:{ scene:"meeting", convId, convType, inviteId, callId, calleeId,
+roomName, title, senderName, mediaType, silent, groupCall, sendTime, expiresAt } }`，
+**没有 `msgId`**。旧实现把它当「消息版会议」校验（必须 convId+msgId），直接
+`400 invalid meeting invitation locator` 整条丢弃（真机日志 22:09:41，`ms=1`）。
+
+现在 `prepareVoipScene` 按「有 msgId = 消息版 / 无 msgId = 事件版」分流，事件版走
+`prepareMeetingSignal` 的响铃口径 + 逐设备选路；后端在 `payload.androidGetui` 里点名的
+CID 走个推透传（三星即此路），其余设备回退一条 `meeting_invite` 普通通知。
+`[push-send] meeting decision` 日志里的 `event` 字段可区分两种信封。

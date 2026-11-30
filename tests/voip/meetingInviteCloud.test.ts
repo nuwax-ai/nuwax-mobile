@@ -189,4 +189,60 @@ describe('App meeting invitation cloud entry', () => {
     expect(iphone[2].payload).not.toHaveProperty('roomName');
     expect(iphone[2].payload).not.toHaveProperty('passcode');
   });
+
+  it('rings a vendor-less Android that declared nativeRing through the Getui transmission', async () => {
+    const { doRequest, data, sent, provider } = fixture();
+    const bound = { meetingAction: 'bind', cid: 'bound-samsung', platform: 'android', nativeRing: true };
+    expect((await doRequest('recipient', bound)).data).toEqual({ registered: false });
+    const nonce = JSON.parse(provider.request.mock.calls[0][0].requestData.push_message.transmission).payload.inviteId;
+    // 首次登记的路线行由 confirm 写入，能力位必须跟着一起回执。
+    expect((await doRequest('recipient', { ...bound, meetingAction: 'confirm', nonce })).data)
+      .toEqual({ registered: true });
+    expect([...data.values()].find(row => row.kind === 'route' && row.cid === 'bound-samsung'))
+      .toMatchObject({ platform: 'android', nativeRing: true });
+    // 无厂商 token（国行三星）：不再回退普通通知，走个推透传原生来电。
+    provider.getClientDetailByCid = vi.fn(async () => ({
+      data: { validCids: { 'bound-samsung': { device_token: '', brand: 'samsung', phone_type: 1 } } },
+    }));
+
+    const result = await doRequest('sender', { meetingAction: 'send', userIds: [callee, denied], inviteId: 'to-samsung',
+      roomName: 'call-room', title: 'Review', passcode: '1234', mediaType: 'audio', groupCall: false });
+    expect(result.data.pushDevices).toBe(1);
+    expect(sent).toHaveBeenCalledTimes(1);
+    const [pushBody, route, native] = sent.mock.calls[0];
+    expect(route).toEqual({ cid: 'bound-samsung', platform: 'android', transport: 'android-getui' });
+    expect(pushBody.push_clientid).toBe('bound-samsung');
+    expect(native.payload).toMatchObject({
+      type: 'voip', scene: 'meeting', inviteSource: 'signal', delivery: 'android-native',
+      calleeId: callee, callerId: caller, inviteId: result.data.inviteId,
+      roomName: 'call-room', title: 'Review', passcode: '1234', mediaType: 'audio',
+      pushEnvironment: 'test',
+    });
+    expect(native.payload).not.toHaveProperty('convId');
+    expect(native.payload).not.toHaveProperty('msgId');
+    // signal 载荷不带给发送端核对用的 sendTime，过期只看 expiresAt。
+    expect(native.payload).not.toHaveProperty('sendTime');
+    expect(native.settings).toEqual({ ttl: expect.any(Number) });
+    expect(native.settings.ttl).toBeLessThanOrEqual(60_000);
+  });
+
+  it('keeps the notice fallback when a vendor-less Android never declared nativeRing', async () => {
+    const { doRequest, data, key, sent, provider } = fixture();
+    const deadline = Date.now() + 60_000;
+    data.set(key(tenant + ':device:old-android'), {
+      kind: 'route', tenant, actor: callee, cid: 'old-android', platform: 'android', expiresAt: deadline,
+    });
+    // 老包只带 bind（不带能力位）：路线行保持无标记。
+    await doRequest('recipient', { meetingAction: 'bind', cid: 'old-android', platform: 'android' });
+    provider.getClientDetailByCid = vi.fn(async () => ({
+      data: { validCids: { 'old-android': { device_token: '', brand: 'samsung', phone_type: 1 } } },
+    }));
+    await doRequest('sender', { meetingAction: 'send', userIds: [callee, denied], inviteId: 'to-old',
+      roomName: 'call-room', title: 'Review', mediaType: 'audio', groupCall: false });
+    const [pushBody, route, native] = sent.mock.calls[0];
+    expect(route).toBeNull();
+    expect(native).toBeNull();
+    // 送进 send 的仍是响铃信封；sendMeetingRing 内部才会把它换成 meetingNoticeBody 的普通通知。
+    expect(pushBody.payload).toMatchObject({ type: 'voip', scene: 'meeting', inviteSource: 'signal', roomName: 'call-room' });
+  });
 });

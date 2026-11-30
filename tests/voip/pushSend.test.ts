@@ -545,6 +545,57 @@ describe('meeting ringing delivery', () => {
     expect(args.payload).not.toHaveProperty('androidGetui');
   });
 
+  // ★2026-11-30 真机日志：IM 后端离线推送的事件版会议没有 msgId，旧实现按「消息版」
+  //   校验直接 400 invalid meeting invitation locator，整条邀请被丢弃（三星只收到过一次
+  //   回退通知、之后什么都收不到）。事件版必须按 signal 口径投递。
+  const eventPayload = () => {
+    const sentAt = Date.now();
+    return {
+      type: 'voip', scene: 'meeting', convId: '249419461445025792', convType: 1,
+      callId: 'mc-event', inviteId: 'mc-event', calleeId: '10002', mediaType: 'audio',
+      roomName: 'room-event', title: '周会', senderName: '张三', silent: false, groupCall: false,
+      sendTime: sentAt, expiresAt: sentAt + 60_000,
+    };
+  };
+
+  it('rings a backend event-meeting push that carries no msgId', async () => {
+    const cid = 'fixture-samsung';
+    const loaded = load(latestEntry, ringEnv);
+    loaded.manager.getClientDetailByCid = vi.fn().mockResolvedValue({
+      errCode: 0,
+      data: { validCids: { [cid]: { device_token: '', brand: 'samsung', phone_type: 1 } } },
+    });
+    const { call, send } = loaded;
+    const result = await call({
+      ...envelope, push_clientid: [cid],
+      payload: { ...eventPayload(), androidGetui: [cid] },
+    });
+    expect(result.errCode).toBe(0);
+    expect(result.data.results).toMatchObject([
+      { cid, delivery: 'native', transport: 'android-getui', errCode: 0 },
+    ]);
+    const args = send.mock.calls[0][0];
+    expect(args.payload).toMatchObject({
+      type: 'voip', scene: 'meeting', inviteSource: 'signal', delivery: 'android-native',
+      callId: 'mc-event', inviteId: 'mc-event', calleeId: '10002',
+      roomName: 'room-event', title: '周会', mediaType: 'audio', pushEnvironment: 'test',
+    });
+    expect(args.payload).not.toHaveProperty('msgId');
+    expect(args.payload).not.toHaveProperty('sendTime');
+  });
+
+  it('falls back to a meeting notice when an event invite has no native route', async () => {
+    const { call, send } = load(latestEntry, ringEnv);
+    const result = await call({ ...envelope, push_clientid: ['fixture-plain'], payload: eventPayload() });
+    expect(result.errCode).toBe(0);
+    const args = send.mock.calls[0][0];
+    expect(args.payload).toMatchObject({
+      type: 'meeting_invite', inviteId: 'mc-event', roomName: 'room-event', title: '周会',
+      mediaType: 'audio', silent: false, groupCall: false,
+    });
+    expect(args.payload).not.toHaveProperty('msgId');
+  });
+
   it('clamps a long meeting deadline to the 60 second ringing window', async () => {
     const { call, send } = load(latestEntry, { ...ringEnv, NUWAX_VOIP_IOS_APNS_ENVIRONMENT: 'development' });
     const cid = 'fixture-target-cid';

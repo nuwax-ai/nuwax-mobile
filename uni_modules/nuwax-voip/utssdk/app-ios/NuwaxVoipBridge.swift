@@ -611,7 +611,8 @@ import LiveKitClient
     }
     private func businessInvitation(_ message: [String: Any], senderAvatar: String? = nil) async -> [String: Any]? {
         let run = generation, user = configuration["userId"] as? String
-        guard message["msgType"] as? String == "voip", (message["senderType"] as? Int ?? 1) == 1, (message["msgStatus"] as? Int ?? 1) == 1,
+        // ★智能体主动拨号：后端 meetings/agent-call 以 senderType=BOT(2) 发 voip 邀请（真人拨号是 HUMAN(1)）。
+        guard message["msgType"] as? String == "voip", [1, 2].contains(message["senderType"] as? Int ?? 1), (message["msgStatus"] as? Int ?? 1) == 1,
               let body = message["body"] as? [String: Any], let id = body["callId"] as? String, let roomName = body["roomName"] as? String,
               let media = body["mediaType"] as? String, ["audio", "video"].contains(media), !roomName.isEmpty,
               id.range(of: "^[A-Za-z0-9_-]{1,128}$", options: .regularExpression) != nil else { return nil }

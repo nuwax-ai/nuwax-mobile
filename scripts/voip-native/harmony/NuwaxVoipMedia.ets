@@ -2,9 +2,13 @@ import { webview } from '@kit.ArkWeb'
 import { image } from '@kit.ImageKit'
 import { abilityAccessCtrl } from '@kit.AbilityKit'
 import { runningLock } from '@kit.BasicServicesKit'
+import { util } from '@kit.ArkTS'
 import { PiPWindow, window } from '@kit.ArkUI'
 import { VoipBridge } from '@uni_modules/nuwax-voip'
 import { HarmonyVideoPiP, HarmonyVideoPiPSurface } from '@uni_modules/nuwax-livekit'
+
+const voipMediaOrigin = 'https://nuwax-voip.invalid'
+const voipMediaURL = voipMediaOrigin + '/media.html'
 
 class CallProximityLock {
   private lock: runningLock.RunningLock | undefined
@@ -97,6 +101,7 @@ struct NuwaxVoipMedia {
   private displayedCallId = ''
   private requestedAudioRoute: string = ''
   private requestedAudioRouteAt: number = 0
+  private proxyReloaded: boolean = false
   private proximity: CallProximityLock = new CallProximityLock()
   @State private lastPeer: string = ''
   @State private lastVideo: boolean = false
@@ -106,6 +111,43 @@ struct NuwaxVoipMedia {
   private avatarReference: string = ''
   private avatarRequest: number = 0
   private listener: () => void = () => { this.refreshCall() }
+
+  private isMediaAsset(url: string, name: string): boolean {
+    return url === voipMediaOrigin + '/' + name
+  }
+
+  private mediaAssetNotFound(): WebResourceResponse {
+    const response = new WebResourceResponse()
+    response.setResponseData('')
+    response.setResponseMimeType('text/plain')
+    response.setResponseEncoding('utf-8')
+    response.setResponseCode(404)
+    response.setReasonMessage('Not Found')
+    response.setResponseIsReady(true)
+    return response
+  }
+
+  private mediaAssetResponse(url: string): WebResourceResponse {
+    let name = ''
+    let mime = ''
+    if (this.isMediaAsset(url, 'media.html')) { name = 'media.html'; mime = 'text/html' }
+    else if (this.isMediaAsset(url, 'media.js')) { name = 'media.js'; mime = 'text/javascript' }
+    else if (this.isMediaAsset(url, 'harmony.css')) { name = 'harmony.css'; mime = 'text/css' }
+    else return this.mediaAssetNotFound()
+    const context = VoipBridge.mediaContext
+    if (!context) return this.mediaAssetNotFound()
+    try {
+      const bytes = context.resourceManager.getRawFileContentSync('voip/' + name)
+      const response = new WebResourceResponse()
+      response.setResponseData(util.TextDecoder.create('utf-8').decodeToString(bytes))
+      response.setResponseMimeType(mime)
+      response.setResponseEncoding('utf-8')
+      response.setResponseCode(200)
+      response.setReasonMessage('OK')
+      response.setResponseIsReady(true)
+      return response
+    } catch (_) { return this.mediaAssetNotFound() }
+  }
 
   aboutToAppear(): void {
     VoipBridge.controller = this.web
@@ -449,14 +491,22 @@ struct NuwaxVoipMedia {
         .linearGradient({ direction: GradientDirection.Bottom, colors: [['#46534F', 0], ['#202827', 1]] })
         .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
         .hitTestBehavior(HitTestMode.None)
-      Web({ src: $rawfile('voip/media.html'), controller: this.web })
+      Web({ src: voipMediaURL, controller: this.web })
         .width('100%').height('100%').opacity(this.showVideo() ? 1 : 0)
         .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
         .javaScriptAccess(true).fileAccess(true).domStorageAccess(false).mediaPlayGestureAccess(false)
         .javaScriptProxy({
           object: this.proxy, name: 'NuwaxVoip', methodList: ['postMessage', 'postPiPFrame'], controller: this.web
         })
-        .onLoadIntercept(event => { return !event.data.getRequestUrl().startsWith('resource://') && !event.data.getRequestUrl().startsWith('file://') })
+        .onPageEnd(() => {
+          // ArkWeb exposes a newly registered JS proxy on the next navigation. Serve the
+          // bundled page behind a stable HTTPS URL so this one refresh is valid on Harmony.
+          if (!this.proxyReloaded) { this.proxyReloaded = true; this.web.refresh() }
+        })
+        .onLoadIntercept(event => {
+          return event.data.isMainFrame() && !this.isMediaAsset(event.data.getRequestUrl(), 'media.html')
+        })
+        .onInterceptRequest(event => this.mediaAssetResponse(event.request.getRequestUrl()))
         .onPermissionRequest(event => {
           const context = VoipBridge.mediaContext, call = VoipBridge.current, config = VoipBridge.configuration
           if (!context || !call || call.callId !== VoipBridge.mediaId) { event.request.deny(); return }

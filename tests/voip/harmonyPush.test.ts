@@ -343,6 +343,41 @@ describe('Harmony system call cold start', () => {
     return { descriptor, resourceManager, player };
   }
 
+  it.each(['audio', 'video'])('rings for a foreground %s invitation until the caller cancels', async mediaType => {
+    const { resourceManager, player } = ringtoneFixture();
+    VoipBridge.background = false;
+    vi.mocked(VoipBridge.request).mockReset().mockResolvedValue(detail as any);
+    const incoming = message();
+    incoming.body.mediaType = mediaType;
+    await VoipBridge.receiveInvitation(incoming as any);
+    await vi.waitFor(() => expect(resourceManager.getRawFdSync).toHaveBeenCalledExactlyOnceWith('voip/ringtone.m4a'));
+    expect(kits.report).not.toHaveBeenCalled();
+    const changeState = player.on.mock.calls.find(([type]) => type === 'stateChange')![1];
+    changeState('initialized');
+    changeState('prepared');
+    expect(player.play).toHaveBeenCalledOnce();
+
+    VoipBridge.receiveSignal({ eventType: 'voip:cancel', payload: { convId, callId } } as any);
+    await vi.waitFor(() => expect(player.release).toHaveBeenCalledOnce());
+  });
+
+  it('keeps one ringtone when the system push arrives after the foreground invitation', async () => {
+    const { resourceManager, player } = ringtoneFixture();
+    VoipBridge.background = false;
+    const incoming = message();
+    vi.mocked(VoipBridge.request).mockReset()
+      .mockResolvedValueOnce(detail as any).mockResolvedValueOnce(incoming as any).mockResolvedValueOnce(detail as any);
+    await VoipBridge.receiveInvitation(incoming as any);
+    await vi.waitFor(() => expect(resourceManager.getRawFdSync).toHaveBeenCalledOnce());
+    await VoipBridge.incoming(push());
+    expect(kits.report).toHaveBeenCalledOnce();
+    expect(kits.createAVPlayer).toHaveBeenCalledOnce();
+
+    VoipBridge.systemEvent({ callId: systemId, voipCallUiEvent: 'mute-ringtone' } as any);
+    await vi.waitFor(() => expect(player.release).toHaveBeenCalledOnce());
+    expect(VoipBridge.current?.state).toBe('ringing');
+  });
+
   it.each(['answer-video', 'reject', 'mute-ringtone', 'remote-cancel', 'timeout'])(
     'plays the native ringtone and releases it on %s',
     async event => {

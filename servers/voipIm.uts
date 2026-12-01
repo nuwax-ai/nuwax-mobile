@@ -9,16 +9,23 @@ export async function imVoipCapabilities(convId: string): Promise<UTSJSONObject>
   const response = await apiImConvDetail(convId, "", true, true);
   const data = apiResData<UTSJSONObject>(response) as UTSJSONObject | null;
   if (apiResCode(response) != "0000" || data == null) throw callFailure("CALL_SERVICE_UNAVAILABLE");
-  // 当前后端仅实现真人 RTC；没有智能体语音参与者或模型视频能力声明。
+  // ★★与智能体的单聊一期只有音频（对齐 PC 2026-11-30）：代理侧只创建 LocalAudioTrack，
+  // 拨号协议收到 mediaType=video 直接回 CALL_UNSUPPORTED_MEDIA 且不静默降级
+  // （否则被叫接起来发现没有画面）⇒ 这里给智能体只放 audio，video 恒 false。
+  // 判据与页面 isAgentP2p / 合规提示同源：会话详情的对端主体类型是权威值，
+  // 联系人里命中的非真人主体作补充（智能体常常不在通讯录里）。
   const peerId = `${data["peerUserId"] ?? ""}`;
+  const peerSubjectType = `${data["peerSubjectType"] ?? "1"}`;
   const contacts = apiResData<UTSJSONObject>(await apiImContacts()) as UTSJSONObject | null;
   const items = contacts != null ? contacts["items"] as UTSJSONObject[] | null : null;
-  let human = false;
+  let contactFound = false;
+  let contactIsHuman = false;
   let contactAvatar = "";
   if (items != null) {
     for (let i = 0; i < items.length; i++) {
-      if (`${items[i]["userId"] ?? ""}` == peerId && `${items[i]["subjectType"] ?? ""}` == "1") {
-        human = true;
+      if (`${items[i]["userId"] ?? ""}` == peerId) {
+        contactFound = true;
+        contactIsHuman = `${items[i]["subjectType"] ?? ""}` == "1";
         contactAvatar = `${items[i]["avatar"] ?? ""}`.trim();
         break;
       }
@@ -27,9 +34,13 @@ export async function imVoipCapabilities(convId: string): Promise<UTSJSONObject>
   const me = apiResData<UTSJSONObject>(await apiImWhoami()) as UTSJSONObject | null;
   const callerId = me != null ? `${me["userId"] ?? ""}` : "";
   const callerDisplayName = me != null ? `${me["displayName"] ?? me["userId"] ?? ""}` : "";
-  const enabled = callerId.length > 0 && peerId != callerId && human && `${data["convType"] ?? ""}` == "1" && `${data["peerSubjectType"] ?? "1"}` == "1" && peerId.length > 0 && peerId != "1999999999999";
+  const isAgentPeer = peerSubjectType != "1" || (contactFound && !contactIsHuman);
+  const human = contactFound && contactIsHuman;
+  const peerOk = callerId.length > 0 && peerId.length > 0 && peerId != callerId &&
+    `${data["convType"] ?? ""}` == "1" && peerId != "1999999999999";
+  const enabled = peerOk && (human || isAgentPeer);
   const peerAvatar = `${data["peerAvatar"] ?? ""}`.trim();
-  return { enabled, audio: enabled, video: enabled, callerId, callerDisplayName, peerId, peerName: `${data["peerName"] ?? peerId}`,
+  return { enabled, audio: enabled, video: enabled && human, callerId, callerDisplayName, peerId, peerName: `${data["peerName"] ?? peerId}`,
     peerAvatar: peerAvatar.length > 0 ? peerAvatar : contactAvatar } as UTSJSONObject;
 }
 
@@ -38,7 +49,12 @@ export async function createImVoipCall(convId: string, mediaType: string, callId
   const caps = await imVoipCapabilities(convId);
   if (stamp != getImSessionStamp()) throw callFailure("CALL_SESSION_CHANGED");
   if (caps[mediaType] !== true || `${caps["callerId"] ?? ""}`.length == 0) throw callFailure("CALL_MEDIA_UNSUPPORTED");
-  const roomName = `call-${callId}`;
+  // ★房间名必须与 PC / 旧链路同形（`im-<convId前32>-<t36>-<rand>`，见 utils/im/imCallSession.uts）：
+  // 智能体侧靠这条通话邀请把房间和会话对上；`call-<callId>` 这种自造格式在 PC 上没出现过，
+  // 真机实测「人拨智能体」会一直停在呼叫中。
+  const now = Date.now();
+  const rand = Math.floor(Math.random() * 100000000).toString(36);
+  const roomName = "im-" + convId.substring(0, 32) + "-" + now.toString(36) + "-" + rand;
   const response = await request({ url: "/api/instant-message/meetings/rtc/rooms", method: "POST", suppressErrorToast: true,
     data: { name: roomName, maxParticipants: 2, emptyTimeoutSeconds: 120, platform: imDevicePlatform(), deviceId: getImDeviceId() } });
   if (stamp != getImSessionStamp()) throw callFailure("CALL_SESSION_CHANGED");

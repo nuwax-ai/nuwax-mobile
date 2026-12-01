@@ -4,9 +4,11 @@
 
 从移动端 `feat-2026.11` 开始。准备好 Xcode（真机联调用过 27.2）、HBuilderX 5.34、XcodeGen、CocoaPods、Node.js 和 `pnpm install --frozen-lockfile` 安装的项目依赖。启动 HBuilderX 并导入移动端 checkout。首次打包会下载 DCloud 的 iOS 5.34 离线 SDK 到 `out/voip-native-work/ios-sdk/`。已有相同版本时，可以用 `UNIAPPX_SDK_ROOT` 指定 `UniAppX-iOS@5.34` 目录。
 
-签名用团队的 `nuwax-signing/local-secrets.env`，也可以设置 `NUWAX_SIGNING_ENV` 指向本机受控配置。先将 Apple Development 证书和私钥导入钥匙串，并在 Xcode 安装描述文件。参考 [签名配置示例](../../scripts/local-secrets.env.example)，填写 `DCLOUD_APPKEY`、`IOS_DEVELOPMENT_TEAM`、`IOS_PROVISIONING_PROFILE_UUID` 和 `IOS_PROVISIONING_PROFILE_PATH`。Getui 客户端配置由 `NUWAX_IOS_UNIPUSH_CLIENT_IPA` 指定的同应用基座提供，请保存在 `unpackage/debug` 之外。脚本验签时核对包名与 Getui 客户端配置。证书、描述文件、密钥、SDK 和签名包通过团队渠道管理。
+本机签名配置保存在项目内被 Git 忽略的 `scripts/local-secrets.env`，也可以设置 `NUWAX_SIGNING_ENV` 指向其他本机受控配置。先将 Apple Development 证书和私钥导入钥匙串，并在 Xcode 安装描述文件。参考 [签名配置示例](../../scripts/local-secrets.env.example)，填写 `DCLOUD_APPKEY`、`IOS_DEVELOPMENT_TEAM`、`IOS_PROVISIONING_PROFILE_UUID` 和 `IOS_PROVISIONING_PROFILE_PATH`。Getui 客户端配置由 `NUWAX_IOS_UNIPUSH_CLIENT_IPA` 指定的同应用基座提供，请保存在 `unpackage/debug` 之外。脚本验签时核对包名与 Getui 客户端配置。证书、描述文件、密钥、SDK 和签名包通过团队渠道管理。
 
-开发描述文件须包含对应的 Apple Development 证书、目标手机的 UDID，并带 `aps-environment=development`。如果同一份 IPA 要安装到 iPhone 13 和 iPhone 16，描述文件需覆盖两台设备。使用仓库内的本机签名配置时，先按示例填写，再执行 `export NUWAX_SIGNING_ENV="$PWD/scripts/local-secrets.env"`。
+开发描述文件须包含对应的 Apple Development 证书、目标手机的 UDID，并带 `aps-environment=development`。如果同一份 IPA 要安装到 iPhone 13 和 iPhone 16，描述文件需覆盖两台设备。
+
+`make ios-tester` 优先读取项目内的 `scripts/local-secrets.env`，不存在时回退到 `nuwax-signing/local-secrets.env`；也可以用 `NUWAX_SIGNING_ENV` 指定其他文件。同事按示例填写自己的描述文件、UniPush 基座及广播扩展路径。
 
 ### 日常调试基座
 
@@ -30,6 +32,8 @@ make ios-tester
 脚本直接从当前 checkout 生成资源，不再复制或导入 `voip-business-qa-project`。服务地址、通话入口和更新检查均遵循当前分支代码与设备上保存的配置；当前代码在发行模式下默认生产域名，设备已保存的域名优先。运行时确认所选环境，再登录对应账号。
 
 HBuilderX 生成本地 iOS 发行资源，随后离线 SDK 构建 Debug 原生宿主、签名、验证 APNs 元数据并生成独立 IPA。SDK `ipatype=2`，不链接 HX DebugServe；调试基座仍沿用原流程及路径。资源、证书派生文件及产物都不进入版本库。
+
+独立测试包包含会议整屏共享扩展。默认从 `nuwax-signing/ios-app/MeetingBroadcast.appex` 读取已签名的开发版扩展，也可用 `NUWAX_IOS_BROADCAST_APPEX` 指定；主 App 开发描述文件和扩展描述文件须授权同一个 App Group、覆盖相同目标设备并使用匹配的开发证书。扩展版本必须与 App 版本一致。打包会校验扩展签名、设备范围、共享权限、依赖和最终 IPA；不满足时直接失败。配置检查不能代替真机广播验收。
 
 产物位置：
 

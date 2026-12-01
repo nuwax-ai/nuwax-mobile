@@ -11,6 +11,7 @@ const kits = vi.hoisted(() => ({
   onOutputDeviceChange: vi.fn(), offOutputDeviceChange: vi.fn(),
   checkAccessToken: vi.fn(), requestPermissions: vi.fn(), showToast: vi.fn(),
   createAVPlayer: vi.fn(), getRingerMode: vi.fn(),
+  requestSuspendDelay: vi.fn(), cancelSuspendDelay: vi.fn(),
 }));
 vi.mock('BuildProfile', () => ({ default: { DEBUG: true } }));
 vi.mock('@kit.AbilityKit', () => ({
@@ -49,7 +50,9 @@ vi.mock('@kit.CallServiceKit', () => ({ voipCall: {
   VoipCallUiEvent: { VOIP_CALL_EVENT_VOICE_ANSWER: 'answer-voice', VOIP_CALL_EVENT_VIDEO_ANSWER: 'answer-video',
     VOIP_CALL_EVENT_REJECT: 'reject', VOIP_CALL_EVENT_HANGUP: 'hangup', VOIP_CALL_EVENT_MUTE_RINGTONE: 'mute-ringtone' },
 } }));
-vi.mock('@kit.BackgroundTasksKit', () => ({ backgroundTaskManager: {} }));
+vi.mock('@kit.BackgroundTasksKit', () => ({ backgroundTaskManager: {
+  requestSuspendDelay: kits.requestSuspendDelay, cancelSuspendDelay: kits.cancelSuspendDelay,
+} }));
 vi.mock('@kit.ImageKit', () => ({ image: {
   createPixelMap: kits.createPicture, createImageSource: kits.createImageSource, PixelMapFormat: { RGBA_8888: 0 },
 } }));
@@ -139,6 +142,8 @@ beforeEach(() => {
   kits.showToast.mockReset();
   kits.createAVPlayer.mockReset();
   kits.getRingerMode.mockReset().mockReturnValue('normal');
+  kits.requestSuspendDelay.mockReset().mockImplementation(() => { throw new Error('Unavailable in fixture'); });
+  kits.cancelSuspendDelay.mockReset();
   kits.setCommunicationDevice.mockReset().mockImplementation(async (_device, enabled) => {
     kits.getOutputDevices.mockReturnValue([{ deviceType: enabled ? 'speaker' : 'earpiece' }]);
   });
@@ -376,6 +381,35 @@ describe('Harmony system call cold start', () => {
     VoipBridge.systemEvent({ callId: systemId, voipCallUiEvent: 'mute-ringtone' } as any);
     await vi.waitFor(() => expect(player.release).toHaveBeenCalledOnce());
     expect(VoipBridge.current?.state).toBe('ringing');
+  });
+
+  it('keeps control available for a background call and releases it when the caller cancels', async () => {
+    ringtoneFixture();
+    VoipBridge.background = true;
+    vi.mocked(VoipBridge.startStream).mockClear();
+    kits.requestSuspendDelay.mockReturnValueOnce({ requestId: 17 });
+
+    await VoipBridge.incoming(push());
+    expect(VoipBridge.startStream).toHaveBeenCalledOnce();
+    expect(kits.requestSuspendDelay).toHaveBeenCalledOnce();
+
+    VoipBridge.receiveSignal({ eventType: 'voip:cancel', payload: { convId, callId } } as any);
+    expect(kits.cancelSuspendDelay).toHaveBeenCalledExactlyOnceWith(17);
+    expect(kits.reportState).toHaveBeenCalledExactlyOnceWith(systemId, 'disconnected');
+    expect(VoipBridge.current).toBeNull();
+  });
+
+  it('reports a new push even when the previous incoming call expired before its timer ran', async () => {
+    setup();
+    VoipBridge.background = true;
+    VoipBridge.current = { ...ringingCall('audio'), callId: 'expired-call', expiresAt: Date.now() - 1000 };
+    VoipBridge.nativeId = 'expired-system-call';
+    vi.mocked(VoipBridge.request).mockResolvedValueOnce(message() as any).mockResolvedValueOnce(detail as any);
+
+    await VoipBridge.incoming(push());
+    expect(kits.reportState).toHaveBeenCalledExactlyOnceWith('expired-system-call', 'disconnected');
+    expect(kits.report).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ callId: systemId }));
+    expect(kits.reportError).not.toHaveBeenCalled();
   });
 
   it.each(['answer-video', 'reject', 'mute-ringtone', 'remote-cancel', 'timeout'])(
@@ -828,6 +862,41 @@ describe('Harmony system call cold start', () => {
     }));
     expect(kits.reportState).toHaveBeenCalledExactlyOnceWith(systemId, 'disconnected');
     expect(VoipBridge.pendingIncoming).toBeNull();
+  });
+
+  it.each([2, 3, 1])('clears a meeting without a message ID when its room has status %i or the invite expires', async status => {
+    VoipBridge.initialize(meetingConfig);
+    vi.useFakeTimers();
+    const roomName = '123456789';
+    vi.mocked(VoipBridge.request).mockResolvedValueOnce({ status } as any);
+    await VoipBridge.incoming(push({ scene: 'meeting', inviteSource: 'signal', inviteId: 'event-invite',
+      roomName, title: '测试会议', convId: '', msgId: '' }));
+
+    await vi.advanceTimersByTimeAsync(20000);
+    expect(VoipBridge.request).toHaveBeenCalledWith(`/api/instant-message/meetings/public/rooms/${roomName}`, '', true, expect.any(Object));
+    if (status === 1) {
+      expect(kits.reportState).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(10000);
+    }
+    expect(kits.reportState).toHaveBeenCalledExactlyOnceWith(systemId, 'disconnected');
+    expect(VoipBridge.pendingIncoming).toBeNull();
+    expect(VoipBridge.nativeId).toBe('');
+    expect(VoipBridge.queue).toContainEqual(expect.objectContaining({ type: 'meetingInvite', action: 'timeout', msgId: '' }));
+  });
+
+  it('clears an expired system meeting before showing the next push even if the timer is suspended', async () => {
+    VoipBridge.initialize(meetingConfig);
+    vi.useFakeTimers();
+    await VoipBridge.incoming(push({ callId: 'expired-meeting', scene: 'meeting', inviteSource: 'signal',
+      inviteId: 'event-invite', roomName: '123456789', title: '测试会议', convId: '', msgId: '' }, 'expired-system-meeting'));
+    vi.setSystemTime(Date.now() + 31000);
+    vi.mocked(VoipBridge.request).mockResolvedValueOnce(message() as any).mockResolvedValueOnce(detail as any);
+
+    await VoipBridge.incoming(push());
+    expect(kits.reportState).toHaveBeenCalledExactlyOnceWith('expired-system-meeting', 'disconnected');
+    expect(kits.report).toHaveBeenCalledTimes(2);
+    expect(kits.report).toHaveBeenLastCalledWith(expect.objectContaining({ callId: systemId }));
+    expect(kits.reportError).not.toHaveBeenCalled();
   });
 
   it('ignores a duplicate meeting push after the same account handled it on another device', async () => {

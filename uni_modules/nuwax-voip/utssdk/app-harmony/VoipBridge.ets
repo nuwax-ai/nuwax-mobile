@@ -24,7 +24,7 @@ export interface CallData {
   convType?: number; peerUserId?: string; peerName?: string; peerAvatar?: string;
   msgType?: string; senderType?: number; senderId?: string; senderName?: string; senderAvatar?: string; msgStatus?: number; sendTime?: number;
   body?: InvitationBody; eventType?: string; payload?: SignalBody;
-  heartbeatInterval?: number; seq?: number;
+  heartbeatInterval?: number; seq?: number; status?: number;
 }
 interface InvitationBody {
   callId: string; roomName: string; mediaType: string;
@@ -86,8 +86,9 @@ interface PushInvitation {
 interface PushDelivery { callId: string; data: string; header?: string }
 interface PendingIncoming {
   invite: PushInvitation; nativeId: string; timer: number; action: string; answerMediaType: string;
-  meeting?: MeetingInvitation; ringtoneMuted?: boolean;
+  meeting?: MeetingInvitation; ringtoneMuted?: boolean; meetingStatusTimer?: number;
 }
+interface IncomingControlDelay { callId: string; requestId: number }
 interface IncomingRingtone {
   callId: string; player?: media.AVPlayer; closeSource?: () => void;
 }
@@ -116,6 +117,8 @@ export class VoipBridge {
   static connected = false
   static reconnecting = false
   static peerReady = false
+  static mediaIssues: Map<string, string> = new Map()
+  static lastMediaEndReason = ''
   static microphone = true
   static speakerEnabled = false
   static audioRoute = ''
@@ -133,6 +136,8 @@ export class VoipBridge {
   static nativeId = ''
   static answeredNativeId = ''
   static pendingIncoming: PendingIncoming | null = null
+  private static incomingControlDelay: IncomingControlDelay | null = null
+  private static imControlDeadline = 0
   private static incomingRingtone: IncomingRingtone | null = null
   private static ringtoneRelease: Promise<void> = Promise.resolve()
   private static outgoingRingtone: OutgoingRingtone | null = null
@@ -238,6 +243,12 @@ export class VoipBridge {
       else if (command.op === 'switchCamera') VoipBridge.switchCamera()
       else if (command.op === 'background') {
         VoipBridge.background = command.hidden === true
+        const pending = VoipBridge.pendingIncoming
+        const call = VoipBridge.current
+        if (pending) VoipBridge.keepIncomingControl(pending.invite.callId)
+        else if (call?.state === 'ringing' && call.calleeId === VoipBridge.configuration?.userId) {
+          VoipBridge.keepIncomingControl(call.callId)
+        }
         VoipBridge.syncOutgoingRingtone()
         // EntryAbility hiding while the call Ability opens is not a camera-background event.
         if (VoipBridge.mediaContext == null) VoipBridge.media(raw)
@@ -286,6 +297,9 @@ export class VoipBridge {
       VoipBridge.emit('cameraSwitching', '', undefined, '', VoipBridge.cameraSwitching)
       if (VoipBridge.connected) VoipBridge.emit('connected')
       if (VoipBridge.peerReady) VoipBridge.emit('peerMediaReady')
+      VoipBridge.emit('microphone', '', undefined, '', VoipBridge.microphone)
+      VoipBridge.emit('camera', '', undefined, '', VoipBridge.camera)
+      VoipBridge.mediaIssues.forEach((code: string, device: string) => VoipBridge.emit(device, code))
     }
   }
   static sessionQuery(encrypted: boolean): asset.AssetMap {
@@ -456,6 +470,7 @@ export class VoipBridge {
   }
   static stopSocket(): void {
     const socket = VoipBridge.socket; VoipBridge.socket = null
+    VoipBridge.imControlDeadline = 0
     if (VoipBridge.heartbeat >= 0) clearInterval(VoipBridge.heartbeat)
     VoipBridge.heartbeat = -1
     socket?.close().catch(() => {})
@@ -467,7 +482,8 @@ export class VoipBridge {
     const send = (op: number, body: string = '{}'): void => {
       socket.send(`{"v":1,"op":${op},"reqId":"${util.generateRandomUUID()}","ts":${Date.now()},"body":${body}}`).catch(() => {})
     }
-    let lastFrame = Date.now(), acknowledged = false
+    let receiveWindow = 10000, acknowledged = false
+    VoipBridge.imControlDeadline = Date.now() + receiveWindow
     const retry = (): void => { if (VoipBridge.socket === socket && run === VoipBridge.generation) { VoipBridge.stopSocket(); VoipBridge.reconnect(run) } }
     socket.on('open', () => {
       if (VoipBridge.socket !== socket) return
@@ -475,15 +491,17 @@ export class VoipBridge {
     })
     socket.on('message', (_error, text) => {
       if (run !== VoipBridge.generation || VoipBridge.socket !== socket || typeof text !== 'string') return
-      lastFrame = Date.now()
+      VoipBridge.imControlDeadline = Date.now() + receiveWindow
       try {
         const frame = JSON.parse(text.replace(/("(?:convId|msgId|senderId|userId|peerUserId)"\s*:\s*)([0-9]{16,})(?=[,}\s])/g, '$1"$2"')) as ImFrame
         const body = frame.body
         if (frame.op === 1001) {
           acknowledged = true
           const interval = Math.max(5, Math.min(60, body.heartbeatInterval ?? 30)) * 1000
+          receiveWindow = interval * 2
+          VoipBridge.imControlDeadline = Date.now() + receiveWindow
           if (VoipBridge.heartbeat >= 0) clearInterval(VoipBridge.heartbeat)
-          VoipBridge.heartbeat = setInterval(() => { if (Date.now() - lastFrame > interval * 2) retry(); else send(2000) }, interval)
+          VoipBridge.heartbeat = setInterval(() => { if (Date.now() > VoipBridge.imControlDeadline) retry(); else send(2000) }, interval)
         } else if (frame.op === 1002 || frame.op === 9000) { VoipBridge.stopSocket(); VoipBridge.emit('error', 'CALL_CONTROL_REJECTED') }
         else if (frame.op === 3002 && body.msgType === 'voip') {
           send(3003, JSON.stringify({ convId: body.convId, seq: body.seq }))
@@ -511,7 +529,9 @@ export class VoipBridge {
   static async verifiedInvitation(message: CallData, senderAvatar: string = ''): Promise<CallData | null> {
     const config = VoipBridge.configuration, body = message.body
     const run = VoipBridge.generation
-    if (!config || message.msgType !== 'voip' || (message.senderType ?? 1) !== 1 || (message.msgStatus ?? 1) !== 1 ||
+    // ★智能体主动拨号：后端 meetings/agent-call 以 senderType=BOT(2) 发 voip 邀请（真人拨号是 HUMAN(1)）。
+    const senderType = message.senderType ?? 1
+    if (!config || message.msgType !== 'voip' || (senderType !== 1 && senderType !== 2) || (message.msgStatus ?? 1) !== 1 ||
       !body || !body.callId || !body.roomName || !['audio', 'video'].includes(body.mediaType)) return null
     const sent = message.sendTime ?? 0, id = body.callId, now = Date.now()
     const senderId = `${message.senderId ?? ''}`, convId = `${message.convId ?? ''}`, msgId = `${message.msgId ?? ''}`
@@ -635,6 +655,8 @@ export class VoipBridge {
     if (!previous || previous.callId !== value.callId) {
       VoipBridge.microphone = true
       VoipBridge.camera = value.mediaType === 'video'
+      VoipBridge.mediaIssues.clear()
+      VoipBridge.lastMediaEndReason = ''
       VoipBridge.cameraSwitching = false
       VoipBridge.remoteVideo = false
       VoipBridge.speakerEnabled = false
@@ -659,6 +681,7 @@ export class VoipBridge {
       const deadline = preparing ? (value.prepareExpiresAt ?? Date.now() + 30000) : value.expiresAt
       VoipBridge.expiry = setTimeout(() => { if (VoipBridge.current?.callId === value.callId && VoipBridge.current.state === 'ringing') VoipBridge.finish(preparing ? 'connectionTimeout' : 'timeout') }, Math.max(0, deadline - Date.now()))
     } else {
+      VoipBridge.releaseIncomingControl(value.callId)
       VoipBridge.stopIncomingRingtone(value.callId)
       if (VoipBridge.expiry >= 0) clearTimeout(VoipBridge.expiry)
       if (value.state === 'connecting') VoipBridge.expiry = setTimeout(() => {
@@ -682,7 +705,9 @@ export class VoipBridge {
       VoipBridge.pendingVideoAnswer = ''
       VoipBridge.answering = call.callId
       try {
-        const allowed = await VoipBridge.ensurePermissions(mediaType)
+        const allowed = await VoipBridge.ensurePermissions('audio')
+        if (allowed && mediaType === 'video' && run === VoipBridge.generation && VoipBridge.current?.callId === call.callId &&
+          VoipBridge.current.state === 'ringing') await VoipBridge.ensurePermissions('video')
         if (run !== VoipBridge.generation || VoipBridge.current?.callId !== call.callId || VoipBridge.current.state !== 'ringing') return
         if (systemAnswer) VoipBridge.traceIncoming(`systemAccept media=${mediaType} permission=${allowed}`, call.callId)
         if (!allowed) {
@@ -777,7 +802,8 @@ export class VoipBridge {
       await start(context, call.callId, signal, token, VoipBridge.microphone)
       return
     }
-    VoipBridge.media(JSON.stringify({ op: 'connect', protocol: call.protocol, callId: call.callId, serverUrl: credentials.serverUrl, participantToken: credentials.participantToken, mediaType: call.mediaType, microphoneEnabled: VoipBridge.microphone, cameraEnabled: VoipBridge.camera }))
+    const peerId = call.callerId === VoipBridge.configuration?.userId ? call.calleeId : call.callerId
+    VoipBridge.media(JSON.stringify({ op: 'connect', protocol: call.protocol, callId: call.callId, peerId, serverUrl: credentials.serverUrl, participantToken: credentials.participantToken, mediaType: call.mediaType, microphoneEnabled: VoipBridge.microphone, cameraEnabled: VoipBridge.camera }))
     VoipBridge.traceIncoming('mediaConnectCommandSent', call.callId)
     if (!VoipBridge.mediaForeground) VoipBridge.showMedia()
   }
@@ -833,9 +859,11 @@ export class VoipBridge {
       }
       const call = VoipBridge.current
       if (!call || event.callId !== call.callId) return
-      if (event.type === 'peerParticipantConnected' && call.callerId === VoipBridge.configuration?.userId && call.state === 'ringing') {
-        // Match PC: a remote participant joining ends the ringing phase; media-ready still gates the call clock.
-        const next = VoipBridge.parse(JSON.stringify(call)); next.version++; next.state = 'active'
+      if (event.type === 'peerParticipantConnected' && VoipBridge.business() &&
+        call.callerId === VoipBridge.configuration?.userId && call.state === 'ringing') {
+        // Stop ringback when the peer joins, while keeping the connection deadline until ready.
+        const next = VoipBridge.parse(JSON.stringify(call)); next.version++; next.state = 'connecting'
+        next.connectExpiresAt = Date.now() + 30000
         VoipBridge.adopt(next)
       }
       if (event.type === 'connected') {
@@ -855,11 +883,19 @@ export class VoipBridge {
       }
       if (event.type === 'reconnecting') VoipBridge.reconnecting = true
       if (event.type === 'peerMediaReady') VoipBridge.peerReady = true
+      if (event.type === 'microphone') VoipBridge.microphone = event.enabled === true
+      if (event.type === 'camera') VoipBridge.camera = event.enabled === true
       if (event.type === 'remoteVideo') VoipBridge.remoteVideo = event.enabled === true
       if (event.type === 'cameraSwitching') VoipBridge.cameraSwitching = event.enabled === true
       if (event.type === 'remoteEnded') { VoipBridge.finish('remoteEnded', false); return }
-      if (event.type === 'disconnected' || (event.type === 'error' && event.fatal !== false)) { VoipBridge.finish('disconnected'); return }
-      VoipBridge.emit(event.type, event.code, undefined, '', event.enabled)
+      if (event.type === 'disconnected') { VoipBridge.finish(call.state === 'active' ? 'disconnected' : 'mediaFailed'); return }
+      if (event.type === 'error' && event.fatal !== false) { VoipBridge.finish('mediaFailed'); return }
+      if (['localMicIssue', 'localCameraIssue', 'peerMicIssue', 'peerCameraIssue'].includes(event.type)) {
+        const code = event.code ?? ''
+        if (['missing', 'denied', 'unreadable', 'failed'].includes(code)) VoipBridge.mediaIssues.set(event.type, code)
+        else VoipBridge.mediaIssues.delete(event.type)
+        VoipBridge.emit(event.type, VoipBridge.mediaIssues.get(event.type) ?? '')
+      } else VoipBridge.emit(event.type, event.code, undefined, '', event.enabled)
       if (VoipBridge.current?.callId === call.callId && VoipBridge.connected && VoipBridge.peerReady && !VoipBridge.readySent) {
         VoipBridge.readySent = true
         VoipBridge.reportState(voipCall.VoipCallState.VOIP_CALL_STATE_ACTIVE, VoipBridge.nativeId, call.mediaType)
@@ -870,7 +906,10 @@ export class VoipBridge {
   static async outgoing(call: CallData): Promise<void> {
     const id = util.generateRandomUUID(), run = VoipBridge.generation
     VoipBridge.nativeId = id
-    const picture = await image.createPixelMap(new Uint8Array([61, 89, 139, 255]).buffer, { size: { width: 1, height: 1 }, pixelFormat: image.PixelMapFormat.RGBA_8888 })
+    // 系统横幅头像＝被叫方头像：受保护地址（/api/f/）必须带 Bearer 拉取，拿不到再退回 1×1 纯色占位
+    // （只给占位图时系统只会画被叫名首字圆，见真机截图）。主叫上报要快，头像预算压到 1s。
+    const avatar = await VoipBridge.loadCallAvatar(call.calleeAvatar ?? '', 96, 1000).catch((): image.PixelMap | null => null)
+    const picture = avatar ?? await image.createPixelMap(new Uint8Array([61, 89, 139, 255]).buffer, { size: { width: 1, height: 1 }, pixelFormat: image.PixelMapFormat.RGBA_8888 })
     try {
       if (run !== VoipBridge.generation || VoipBridge.current?.callId !== call.callId) return
       const result = await voipCall.reportOutgoingCall({ callId: id, voipCallType: call.mediaType === 'video' ? voipCall.VoipCallType.VOIP_CALL_VIDEO : voipCall.VoipCallType.VOIP_CALL_VOICE,
@@ -971,7 +1010,12 @@ export class VoipBridge {
   static avatarAddress(raw: string, baseUrl: string): string {
     const avatar = raw.trim()
     const address = avatar.startsWith('/') && VoipBridge.avatarReference(avatar) ? baseUrl.replace(/\/$/, '') + avatar : avatar
-    return /^https:\/\/[A-Za-z0-9.-]+(?::[0-9]{1,5})?\/[^\s\\]+$/.test(address) ? address : ''
+    if (/^https:\/\/[A-Za-z0-9.-]+(?::[0-9]{1,5})?\/[^\s\\]+$/.test(address)) return address
+    // 开发/联调环境的服务端是 http：只放行与配置同源的头像，避免把 Bearer 发给第三方。
+    const base = baseUrl.replace(/\/$/, '')
+    if (VoipBridge.configuration?.development === true && base.length > 0 && address.startsWith(base + '/') &&
+      !/[\s\\]/.test(address)) return address
+    return ''
   }
   /**
    * 通话页头像：受保护地址（/api/f/、/api/user/avatar/）必须带 Bearer 拉取再解码成 PixelMap。
@@ -979,7 +1023,7 @@ export class VoipBridge {
    *   只剩首字圆（鸿蒙拨打页实测）。与 Android VoipNativeCallView.loadPeerAvatar 同规则：只对
    *   同源受保护路径带 token，跨域地址一律不带，避免把登录凭据发给第三方。
    */
-  static async loadCallAvatar(reference: string, size: number = 208): Promise<image.PixelMap | null> {
+  static async loadCallAvatar(reference: string, size: number = 208, timeout: number = 4000): Promise<image.PixelMap | null> {
     const config = VoipBridge.configuration
     const address = VoipBridge.avatarAddress(reference, config?.apiBaseUrl ?? '')
     if (!config || !address) return null
@@ -991,7 +1035,7 @@ export class VoipBridge {
       if (protectedPath) header['Authorization'] = `Bearer ${config.accessToken}`
       const response = await connection.request(address, {
         method: http.RequestMethod.GET, header, expectDataType: http.HttpDataType.ARRAY_BUFFER,
-        connectTimeout: 4000, readTimeout: 4000, maxLimit: 4 * 1024 * 1024, usingCache: false,
+        connectTimeout: timeout, readTimeout: timeout, maxLimit: 4 * 1024 * 1024, usingCache: false,
       })
       if (response.responseCode !== 200 || !(response.result instanceof ArrayBuffer)) return null
       const source = image.createImageSource(response.result)
@@ -1217,11 +1261,15 @@ export class VoipBridge {
   }
   static clearPendingIncoming(): void {
     const pending = VoipBridge.pendingIncoming
-    if (pending) clearTimeout(pending.timer)
+    if (pending) {
+      clearTimeout(pending.timer)
+      if (pending.meetingStatusTimer !== undefined) clearTimeout(pending.meetingStatusTimer)
+    }
     VoipBridge.pendingIncoming = null
   }
   static dismissPendingIncoming(): void {
     const pending = VoipBridge.pendingIncoming
+    if (pending) VoipBridge.releaseIncomingControl(pending.invite.callId)
     if (pending && VoipBridge.nativeId === pending.nativeId) {
       VoipBridge.reportState(voipCall.VoipCallState.VOIP_CALL_STATE_DISCONNECTED)
       VoipBridge.nativeId = ''
@@ -1241,6 +1289,7 @@ export class VoipBridge {
     const pending = VoipBridge.pendingIncoming
     if (pending?.invite.scene === 'meeting' && pending.meeting?.roomName === roomName) {
       VoipBridge.markMeetingInviteHandled(pending.meeting.msgId)
+      if (VoipBridge.pendingIncoming === pending) VoipBridge.dismissPendingIncoming()
     }
     VoipBridge.queue = VoipBridge.queue.filter(item => item.type !== 'meetingInvite' || item.roomName !== roomName)
   }
@@ -1253,7 +1302,10 @@ export class VoipBridge {
       roomName: meeting.roomName, title: meeting.title, passcode: action === 'accept' ? meeting.passcode : '',
       mediaType: pending.answerMediaType, handoffExpiresAt: action === 'accept' ? Date.now() + 60_000 : undefined,
     }
-    if (action !== 'presented') VoipBridge.markMeetingInviteHandled(meeting.msgId)
+    if (action !== 'presented') {
+      VoipBridge.markMeetingInviteHandled(meeting.msgId)
+      if (VoipBridge.pendingIncoming === pending) VoipBridge.dismissPendingIncoming()
+    }
     VoipBridge.queue.push(event)
     if (VoipBridge.queue.length > 256) VoipBridge.queue.shift()
     const context = VoipBridge.context
@@ -1262,6 +1314,47 @@ export class VoipBridge {
         abilityName: 'EntryAbility' }).catch(() => {})
     }
   }
+  private static keepIncomingControl(callId: string): void {
+    if (!VoipBridge.background || !VoipBridge.business()) return
+    if (!VoipBridge.incomingControlDelay) {
+      try {
+        const delay = backgroundTaskManager.requestSuspendDelay('Process incoming call control', () => {
+          VoipBridge.releaseIncomingControl(callId)
+        })
+        VoipBridge.incomingControlDelay = { callId, requestId: delay.requestId }
+        VoipBridge.traceIncoming('incomingControlDelayStarted', callId)
+      } catch (error) {
+        VoipBridge.traceIncoming(`incomingControlDelayUnavailable code=${(error as BusinessError).code ?? 'unknown'}`, callId)
+      }
+    }
+    if (!VoipBridge.socket || Date.now() > VoipBridge.imControlDeadline) {
+      try { VoipBridge.startStream() }
+      catch (error) { VoipBridge.traceIncoming(`incomingControlReconnectFailed code=${(error as BusinessError).code ?? 'unknown'}`, callId) }
+    }
+  }
+  private static releaseIncomingControl(callId?: string): void {
+    const delay = VoipBridge.incomingControlDelay
+    if (!delay || (callId !== undefined && callId !== delay.callId)) return
+    VoipBridge.incomingControlDelay = null
+    try { backgroundTaskManager.cancelSuspendDelay(delay.requestId) } catch (_) {}
+  }
+  private static watchMeetingRoom(pending: PendingIncoming, roomName: string): void {
+    if (VoipBridge.pendingIncoming !== pending || pending.action || !roomName || Date.now() + 20000 >= pending.invite.expiresAt) return
+    pending.meetingStatusTimer = setTimeout(async () => {
+      const config = VoipBridge.configuration
+      if (!config || VoipBridge.pendingIncoming !== pending || pending.action || Date.now() >= pending.invite.expiresAt) return
+      const room = await VoipBridge.request(`/api/instant-message/meetings/public/rooms/${encodeURIComponent(roomName)}`, '', true, config)
+        .catch((): CallData | null => null)
+      if (VoipBridge.pendingIncoming !== pending || pending.action) return
+      if (room?.status === 2 || room?.status === 3) VoipBridge.reportMeetingInvitation(pending, 'timeout')
+      else VoipBridge.watchMeetingRoom(pending, roomName)
+    }, 20000)
+  }
+  private static expirePendingIncoming(pending: PendingIncoming): void {
+    if (VoipBridge.pendingIncoming !== pending) return
+    if (pending.meeting) VoipBridge.reportMeetingInvitation(pending, 'timeout')
+    else VoipBridge.dismissPendingIncoming()
+  }
   static async incoming(info: pushCommon.VoIPInfo): Promise<void> {
     VoipBridge.restore()
     const delivery = VoipBridge.pushDelivery(info)
@@ -1269,8 +1362,15 @@ export class VoipBridge {
       VoipBridge.traceIncoming('pushMissingCallId')
       return
     }
-    if (delivery.callId === VoipBridge.pendingIncoming?.nativeId) return
     const id = delivery.callId
+    // A push can wake the process before its expired ringing timers run.
+    const pending = VoipBridge.pendingIncoming
+    if (pending && pending.invite.expiresAt <= Date.now()) VoipBridge.expirePendingIncoming(pending)
+    const livePending = VoipBridge.pendingIncoming
+    if (livePending && id === livePending.nativeId) {
+      VoipBridge.traceIncoming('pushAlreadyPending', livePending.invite.callId)
+      return
+    }
     const invite = VoipBridge.pushInvitation(delivery.data)
     if (!invite) {
       if (id === VoipBridge.nativeId) return
@@ -1278,15 +1378,24 @@ export class VoipBridge {
       await voipCall.reportIncomingCallError(id, voipCall.VoipCallFailureCause.OTHER)
       return
     }
-    const current = VoipBridge.current
+    let current = VoipBridge.current
+    if (!VoipBridge.pendingIncoming && current?.state === 'ringing' && current.calleeId === VoipBridge.configuration?.userId &&
+      current.expiresAt <= Date.now()) {
+      VoipBridge.finish('timeout', false)
+      current = VoipBridge.current
+    }
     if (invite.scene !== 'meeting' && current?.callId === invite.callId && current.convId === invite.convId &&
       current.msgId === invite.msgId && current.calleeId === invite.calleeId &&
       (current.state !== 'ringing' || current.mediaType === invite.mediaType)) {
       VoipBridge.backfillCallerAvatar(current, VoipBridge.avatarReference(invite.senderAvatar))
     }
-    if (id === VoipBridge.nativeId) return
+    if (id === VoipBridge.nativeId) {
+      VoipBridge.traceIncoming('pushAlreadyReported', invite.callId)
+      return
+    }
     if (VoipBridge.pendingIncoming || VoipBridge.nativeId || VoipBridge.reportedInvitations.has(invite.callId) ||
       (current && (invite.scene === 'meeting' || current.callId !== invite.callId || current.state !== 'ringing'))) {
+      VoipBridge.traceIncoming(`pushBusy pending=${VoipBridge.pendingIncoming != null} native=${!!VoipBridge.nativeId} state=${current?.state ?? 'none'}`, invite.callId)
       await voipCall.reportIncomingCallError(id, voipCall.VoipCallFailureCause.ROUTE_BUSY); return
     }
     await VoipBridge.presentIncoming(invite, id)
@@ -1294,14 +1403,11 @@ export class VoipBridge {
   static async presentIncoming(invite: PushInvitation, id: string, verifiedCall: CallData | null = null): Promise<void> {
     const meeting = invite.scene === 'meeting'
     const pending: PendingIncoming = { invite, nativeId: id, action: '', answerMediaType: 'audio',
-      timer: setTimeout(() => {
-        const live = VoipBridge.pendingIncoming
-        if (!live || live.nativeId !== id) return
-        if (live.meeting) VoipBridge.reportMeetingInvitation(live, 'timeout')
-        else VoipBridge.dismissPendingIncoming()
-      }, invite.expiresAt - Date.now()) }
+      timer: -1 }
+    pending.timer = setTimeout(() => VoipBridge.expirePendingIncoming(pending), invite.expiresAt - Date.now())
     VoipBridge.pendingIncoming = pending
     VoipBridge.traceIncoming(verifiedCall ? 'onlineInvitation' : 'received', invite.callId)
+    VoipBridge.keepIncomingControl(invite.callId)
     try {
       const verification = verifiedCall ? Promise.resolve<ResolvedIncoming | null>({ call: verifiedCall, callerAvatar: verifiedCall.callerAvatar }) :
         VoipBridge.resolvePushInvitation(pending).catch((): ResolvedIncoming | null => null)
@@ -1345,6 +1451,7 @@ export class VoipBridge {
         pending.meeting = resolved.meeting
         if (!pending.action && !pending.ringtoneMuted) VoipBridge.startIncomingRingtone(invite.callId, invite.expiresAt)
         VoipBridge.reportMeetingInvitation(pending, pending.action || 'presented')
+        VoipBridge.watchMeetingRoom(pending, resolved.meeting.roomName)
         return
       }
       const call = resolved.call
@@ -1352,6 +1459,7 @@ export class VoipBridge {
       VoipBridge.clearPendingIncoming()
       if (!VoipBridge.reconcileVerifiedAvatar(call)) VoipBridge.adopt(call)
       if (VoipBridge.current?.callId !== call.callId) {
+        VoipBridge.releaseIncomingControl(call.callId)
         VoipBridge.reportState(voipCall.VoipCallState.VOIP_CALL_STATE_DISCONNECTED)
         VoipBridge.nativeId = ''
       } else if (pending.action) {
@@ -1550,6 +1658,7 @@ export class VoipBridge {
   }
   static finish(reason: string = '', notifyRemote: boolean = true): void {
     VoipBridge.clearPendingIncoming()
+    VoipBridge.releaseIncomingControl()
     VoipBridge.stopIncomingRingtone()
     VoipBridge.stopOutgoingRingtone()
     VoipBridge.pendingVideoAnswer = ''
@@ -1570,8 +1679,10 @@ export class VoipBridge {
       VoipBridge.stopTask(id)
     }
     if (reason) VoipBridge.emit('localEnded', '', undefined, reason)
+    VoipBridge.lastMediaEndReason = call ? reason : ''
     VoipBridge.current = null; VoipBridge.mediaId = ''; VoipBridge.connected = false; VoipBridge.reconnecting = false; VoipBridge.peerReady = false; VoipBridge.answering = ''
     VoipBridge.cameraSwitching = false; VoipBridge.remoteVideo = false; VoipBridge.audioRoutePending = false
+    VoipBridge.mediaIssues.clear()
     VoipBridge.listeners.forEach(callback => callback())
   }
   static traceIncoming(stage: string, callId: string = ''): void {

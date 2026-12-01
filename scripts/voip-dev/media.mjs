@@ -2,10 +2,23 @@ import { Room, RoomEvent, Track, ConnectionState } from 'livekit-client';
 import { createHarmonyPiP } from '../harmony-media-pip.mjs';
 
 export const MEDIA_READY_TOPIC = 'nuwax.voip.media-ready.v1';
+function parsePeerReady(data, topic, callId) {
+  if (topic !== MEDIA_READY_TOPIC || !callId || !data || data.byteLength > 256) return null;
+  try {
+    const value = JSON.parse(new TextDecoder().decode(data));
+    return value.v === 1 && value.type === 'ready' && value.callId === callId ? value : null;
+  } catch { return null; }
+}
+
 export function isPeerMediaReady(data, topic, callId) {
-  if (topic !== MEDIA_READY_TOPIC || !callId || !data || data.byteLength > 256) return false;
-  try { const value = JSON.parse(new TextDecoder().decode(data)); return value.v === 1 && value.type === 'ready' && value.callId === callId; }
-  catch { return false; }
+  return parsePeerReady(data, topic, callId) !== null;
+}
+
+function captureIssue(error) {
+  if (['NotFoundError', 'DevicesNotFoundError'].includes(error?.name)) return 'missing';
+  if (['NotAllowedError', 'PermissionDeniedError', 'SecurityError'].includes(error?.name)) return 'denied';
+  if (['NotReadableError', 'TrackStartError', 'AbortError'].includes(error?.name)) return 'unreadable';
+  return 'failed';
 }
 
 /** Harmony ArkWeb can expose its JS proxy after the page script has already run. */
@@ -31,11 +44,19 @@ export function createMediaEngine(emit, root = document.body) {
   let localPrimary = false;
   const remoteVideos = new Map();
   let cameraWork = Promise.resolve();
+  let announceReady = () => {};
+  const localIssues = new Map();
   const views = new Set();
   const trace = (stage, detail = {}) => {
     try { console.info(`[NuwaxVoipMedia] ${stage} ${JSON.stringify(detail)}`); } catch {}
   };
   const notify = (type, extra = {}) => emit({ type, callId, ...extra });
+  const setLocalIssue = (type, code) => {
+    if ((localIssues.get(type) ?? '') === code) return;
+    localIssues.set(type, code);
+    notify(type, { code });
+    announceReady();
+  };
   const pip = createHarmonyPiP(() => {
     const remote = [...remoteVideos].find(([publication]) => !publication.isMuted);
     if (localPreview && (!localPrimary || !remote)) {
@@ -76,7 +97,19 @@ export function createMediaEngine(emit, root = document.body) {
   };
   const updateCamera = () => queueCamera(async target => {
     const enabled = camera && !hidden;
-    const publication = await target.localParticipant.setCameraEnabled(enabled);
+    let publication;
+    try {
+      publication = await target.localParticipant.setCameraEnabled(enabled);
+      if (target !== cameraRoom) { publication?.track?.stop(); return; }
+      if (enabled && !publication?.videoTrack) throw new Error('Local camera track unavailable');
+      if (enabled) setLocalIssue('localCameraIssue', '');
+    } catch (error) {
+      if (!enabled) throw error;
+      if (target !== cameraRoom) return;
+      camera = false;
+      setLocalIssue('localCameraIssue', captureIssue(error));
+      notify('camera', { enabled: false });
+    }
     if (target !== cameraRoom) return;
     const track = enabled && camera && !hidden ? publication?.videoTrack : null;
     if (track && track === localPreview?.track) return;
@@ -93,10 +126,26 @@ export function createMediaEngine(emit, root = document.body) {
       updateVideoLayout();
     }
   });
+  const setMicrophone = async (target, enabled) => {
+    try {
+      const publication = await target.localParticipant.setMicrophoneEnabled(enabled);
+      if (target !== room) { if (enabled) publication?.track?.stop(); return; }
+      if (enabled && !publication?.audioTrack) throw new Error('Local microphone track unavailable');
+      if (enabled) setLocalIssue('localMicIssue', '');
+    } catch (error) {
+      if (!enabled) throw error;
+      if (target !== room) return;
+      microphone = false;
+      setLocalIssue('localMicIssue', captureIssue(error));
+      notify('microphone', { enabled: false });
+    }
+  };
   const clear = async () => {
     pip.stop();
     cameraRoom = null;
     cameraWork = Promise.resolve();
+    announceReady = () => {};
+    localIssues.clear();
     removeLocalPreview();
     clearTimeout(remoteLeftTimer); remoteLeftTimer = null;
     const previous = room; room = null;
@@ -121,7 +170,7 @@ export function createMediaEngine(emit, root = document.body) {
       if (fixture) {
         const track = room?.localParticipant.getTrackPublication(Track.Source.Microphone)?.audioTrack;
         if (microphone) await track?.unmute(); else await track?.mute();
-      } else await room?.localParticipant.setMicrophoneEnabled(microphone);
+      } else if (target) await setMicrophone(target, microphone);
       if (run === generation && target === room) notify('microphone', { enabled: microphone }); return;
     }
     if (command.op === 'camera') {
@@ -170,17 +219,31 @@ export function createMediaEngine(emit, root = document.body) {
       videoCaptureDefaults: { resolution: { width: 640, height: 360, frameRate: 20 } } });
     room = next;
     const current = () => run === generation && room === next;
-    let everHadRemote = false, recovering = false;
+    let everHadRemote = false, recovering = false, peerReady = false;
+    const isCallPeer = participant => {
+      const parts = participant?.identity?.split(':');
+      return !!command.peerId && parts?.length === 3 && parts[1] === command.peerId;
+    };
+    const hasPeer = () => command.peerId
+      ? [...next.remoteParticipants.values()].some(isCallPeer)
+      : next.remoteParticipants.size > 0;
+    const markPeerReady = () => {
+      if (peerReady) return;
+      peerReady = true;
+      notify('peerMediaReady');
+    };
     const observeRemotePresence = () => {
       if (!current() || command.protocol !== 'im-voip-v1') return;
-      if (next.remoteParticipants.size > 0) {
-        everHadRemote = true; clearTimeout(remoteLeftTimer); remoteLeftTimer = null; return;
+      if (hasPeer()) {
+        everHadRemote = true; clearTimeout(remoteLeftTimer); remoteLeftTimer = null;
+        if (command.peerId) markPeerReady();
+        return;
       }
       if (!everHadRemote || remoteLeftTimer != null) return;
       remoteLeftTimer = setTimeout(() => {
         if (!current()) return;
         remoteLeftTimer = null;
-        if (next.remoteParticipants.size > 0) return;
+        if (hasPeer()) return;
         if (recovering || next.state === ConnectionState.Reconnecting) { observeRemotePresence(); return; }
         notify('remoteEnded');
       }, 3000);
@@ -200,28 +263,37 @@ export function createMediaEngine(emit, root = document.body) {
       }
       updateVideoLayout();
     };
-    const announceReady = () => {
+    announceReady = () => {
       if (!current() || !localReady) return;
       trace('readyPublishStarting', { topic: MEDIA_READY_TOPIC });
       Promise.resolve(next.localParticipant.publishData?.(
-        new TextEncoder().encode(JSON.stringify({ v: 1, type: 'ready', callId })),
+        new TextEncoder().encode(JSON.stringify({ v: 1, type: 'ready', callId,
+          micIssue: localIssues.get('localMicIssue') || undefined,
+          cameraIssue: localIssues.get('localCameraIssue') || undefined })),
         { reliable: true, topic: MEDIA_READY_TOPIC },
       )).then(() => trace('readyPublishSucceeded', { topic: MEDIA_READY_TOPIC }))
         .catch(error => trace('readyPublishFailed', { topic: MEDIA_READY_TOPIC,
           error: `${error?.name ?? 'Error'}:${error?.message ?? ''}`.slice(0, 160) }));
     };
-    next.on(RoomEvent.ParticipantConnected, () => {
-      everHadRemote = true;
+    const markLocalReady = () => {
+      localReady = true;
+      trace('localMediaReady', { remoteParticipants: next.remoteParticipants.size });
+      notify('connected'); announceReady();
+    };
+    next.on(RoomEvent.ParticipantConnected, participant => {
       trace('peerParticipantConnected');
-      notify('peerParticipantConnected');
+      if (command.protocol !== 'im-voip-v1' || isCallPeer(participant)) notify('peerParticipantConnected');
       observeRemotePresence();
       announceReady();
     });
     next.on(RoomEvent.DataReceived, (data, participant, _kind, topic) => {
-      if (!current() || !participant) return;
-      const ready = isPeerMediaReady(data, topic, callId);
-      trace('peerDataReceived', { topic: `${topic ?? ''}`, bytes: data?.byteLength ?? 0, ready });
-      if (ready) notify('peerMediaReady');
+      if (!current() || !participant || (command.protocol === 'im-voip-v1' && !isCallPeer(participant))) return;
+      const ready = parsePeerReady(data, topic, callId);
+      trace('peerDataReceived', { topic: `${topic ?? ''}`, bytes: data?.byteLength ?? 0, ready: !!ready });
+      if (!ready) return;
+      notify('peerMicIssue', { code: ready.micIssue });
+      notify('peerCameraIssue', { code: ready.cameraIssue });
+      markPeerReady();
     });
     next.on(RoomEvent.TrackSubscribed, (track, publication, participant) => {
       if (!current()) return;
@@ -237,7 +309,7 @@ export function createMediaEngine(emit, root = document.body) {
         remoteVideos.set(publication, element);
         syncRemoteVideo();
       }
-      if (track.kind === Track.Kind.Audio) notify('peerMediaReady');
+      if (track.kind === Track.Kind.Audio && (command.protocol !== 'im-voip-v1' || isCallPeer(participant))) markPeerReady();
     });
     next.on(RoomEvent.TrackPublished, publication => {
       if (current()) trace('peerTrackPublished', { kind: publication.kind ?? '', source: publication.source ?? '', muted: publication.isMuted === true });
@@ -270,24 +342,27 @@ export function createMediaEngine(emit, root = document.body) {
       if (!current()) { await next.disconnect(); return; }
       trace('connectSucceeded', { remoteParticipants: next.remoteParticipants.size });
       observeRemotePresence();
-      await next.startAudio?.();
-      if (command.synthetic === true) {
-        // Explicit test fixture: real WebRTC audio, does NOT validate the microphone/voice AI.
-        const context = new AudioContext(); const oscillator = context.createOscillator();
-        const gain = context.createGain(); gain.gain.value = 0.015;
-        const destination = context.createMediaStreamDestination();
-        oscillator.frequency.value = 440; oscillator.connect(gain).connect(destination); oscillator.start();
-        fixture = { context, oscillator };
-        await context.resume();
-        await next.localParticipant.publishTrack(destination.stream.getAudioTracks()[0], { source: Track.Source.Microphone });
-      } else {
-        await next.localParticipant.setMicrophoneEnabled(microphone);
-        trace('microphonePublished', { enabled: microphone });
-      }
+      if (command.protocol === 'im-voip-v1') markLocalReady();
+      try { await next.startAudio?.(); }
+      catch { if (current()) notify('playbackBlocked'); }
       if (!current()) { await next.disconnect(); return; }
       cameraRoom = next;
-      if (camera && !hidden) await updateCamera();
-      if (current()) { localReady = true; trace('localMediaReady', { remoteParticipants: next.remoteParticipants.size }); notify('connected'); announceReady(); }
+      const cameraSetup = camera && !hidden ? updateCamera() : Promise.resolve();
+      const microphoneSetup = async () => {
+        if (command.synthetic === true) {
+          // Explicit test fixture: real WebRTC audio, does NOT validate the microphone/voice AI.
+          const context = new AudioContext(); const oscillator = context.createOscillator();
+          const gain = context.createGain(); gain.gain.value = 0.015;
+          const destination = context.createMediaStreamDestination();
+          oscillator.frequency.value = 440; oscillator.connect(gain).connect(destination); oscillator.start();
+          fixture = { context, oscillator };
+          await context.resume();
+          await next.localParticipant.publishTrack(destination.stream.getAudioTracks()[0], { source: Track.Source.Microphone });
+        } else await setMicrophone(next, microphone);
+      };
+      await Promise.all([cameraSetup, microphoneSetup()]);
+      if (!current()) { await next.disconnect(); return; }
+      if (!localReady) markLocalReady();
     } catch (error) {
       if (current()) {
         trace('connectFailed', { error: `${error?.name ?? 'Error'}:${error?.message ?? ''}`.slice(0, 160) });

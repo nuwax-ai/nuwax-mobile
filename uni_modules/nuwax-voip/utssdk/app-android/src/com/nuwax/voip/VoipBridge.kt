@@ -107,6 +107,7 @@ object VoipBridge {
     private var room: Room? = null
     private var mediaId = ""
     private var peerReady = false
+    private val mediaIssues = linkedMapOf<String, String>()
     private var connected = false
     private var reconnecting = false
     private var readySent = false
@@ -125,6 +126,9 @@ object VoipBridge {
     private var incomingUiWait: Job? = null
     private var incomingAvatarJob: Job? = null
     private var incomingAvatar: Bitmap? = null
+    /** 主叫系统横幅（CallStyle）显示的被叫头像；拿不到时留空，别退回首字圆。 */
+    private var outgoingAvatarJob: Job? = null
+    private var outgoingAvatar: Bitmap? = null
     private val currentEndpointType = MutableStateFlow<Int?>(null)
     private val availableCallEndpoints = MutableStateFlow<List<CallEndpointCompat>>(emptyList())
     private var speaker = false
@@ -247,13 +251,36 @@ object VoipBridge {
     }
 
     private fun cameraVisible() = !hidden || resumedAppActivity.get() != null || nativeUiId == current?.optString("callId")
+
+    // MIUI/HyperOS AppOps codes for the app's own call presentation settings.
+    private const val XIAOMI_OP_BACKGROUND_POPUP = 10021
+    private const val XIAOMI_OP_SHOW_ON_LOCK_SCREEN = 10020
+    private val xiaomiCheckOp by lazy {
+        // The numeric overload may be hidden on some ROMs. Leave the state unknown in that case.
+        runCatching {
+            AppOpsManager::class.java.getMethod("checkOpNoThrow", Integer.TYPE, Integer.TYPE, String::class.java)
+        }.getOrNull()
+    }
+
+    private fun xiaomiCallPermission(ctx: Context, op: Int): Boolean? {
+        val check = xiaomiCheckOp ?: return null
+        return runCatching {
+            val manager = ctx.getSystemService(AppOpsManager::class.java)
+            when (check.invoke(manager, op, ctx.applicationInfo.uid, ctx.packageName) as? Int) {
+                AppOpsManager.MODE_ALLOWED -> true
+                AppOpsManager.MODE_IGNORED, AppOpsManager.MODE_ERRORED -> false
+                else -> null
+            }
+        }.getOrNull()
+    }
+
     @JvmStatic fun presentationStatus(ctx: Context): String {
         val manager = ctx.getSystemService(NotificationManager::class.java)
         val channel = VoipNotificationChannels.incoming(manager)
         val presented = manager.getNotificationChannel(VoipNotificationChannels.PRESENTED_INCOMING)
         val audio = ctx.getSystemService(AudioManager::class.java)
         val interruptionFilter = manager.currentInterruptionFilter
-        return JSONObject().put("supported", true)
+        val status = JSONObject().put("supported", true)
             .put("bundleId", ctx.packageName)
             .put("developmentListener", VoipDevControlService.running)
             .put("uniPushConfigured", ctx.packageManager.getApplicationInfo(ctx.packageName, PackageManager.GET_META_DATA).metaData?.getBoolean("nuwax.voip.uniPush", false) == true)
@@ -274,7 +301,12 @@ object VoipBridge {
             .put("doNotDisturbActive", interruptionFilter != NotificationManager.INTERRUPTION_FILTER_ALL &&
                 interruptionFilter != NotificationManager.INTERRUPTION_FILTER_UNKNOWN)
             .put("ringerAudible", audio.ringerMode == AudioManager.RINGER_MODE_NORMAL && audio.getStreamVolume(AudioManager.STREAM_RING) > 0)
-            .put("keyguardLocked", ctx.getSystemService(KeyguardManager::class.java).isKeyguardLocked).toString()
+            .put("keyguardLocked", ctx.getSystemService(KeyguardManager::class.java).isKeyguardLocked)
+        if (Build.MANUFACTURER.equals("xiaomi", ignoreCase = true)) {
+            status.put("vendorPopup", xiaomiCallPermission(ctx, XIAOMI_OP_BACKGROUND_POPUP))
+            status.put("vendorLockScreen", xiaomiCallPermission(ctx, XIAOMI_OP_SHOW_ON_LOCK_SCREEN))
+        }
+        return status.toString()
     }
     @JvmStatic fun openPresentationSettings(ctx: Context) {
         openAlertSettings(ctx, if (Build.VERSION.SDK_INT >= 34) "fullScreen" else "notifications")
@@ -299,6 +331,15 @@ object VoipBridge {
             "overlay" -> Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, packageUri)
             "fullScreen" -> Intent(Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT, packageUri)
             "ringer" -> return startSettings(ctx, Intent(Settings.ACTION_SOUND_SETTINGS))
+            "vendorPopup", "vendorLockScreen" -> {
+                if (Build.MANUFACTURER.equals("xiaomi", ignoreCase = true)) {
+                    val miuiPermissions = Intent("miui.intent.action.APP_PERM_EDITOR")
+                        .setPackage("com.miui.securitycenter")
+                        .putExtra("extra_pkgname", ctx.packageName)
+                    if (startSettings(ctx, miuiPermissions)) return true
+                }
+                return startSettings(ctx, Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, packageUri))
+            }
             "background" -> return startSettings(ctx, Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, packageUri))
             else -> return false
         }
@@ -586,6 +627,34 @@ object VoipBridge {
         incomingAvatar = null
     }
 
+    /**
+     * 主叫横幅头像是被叫方的 `calleeAvatar`（受保护地址同源带 Bearer）。
+     * 与来电不同，主叫没有「首字圆」兜底：拿不到就保持空，交给系统默认。
+     */
+    private fun prepareOutgoingAvatar(call: JSONObject) {
+        clearOutgoingAvatar()
+        val run = generation
+        val id = call.optString("callId")
+        val reference = (call.opt("calleeAvatar") as? String)?.trim().orEmpty()
+        if (reference.isEmpty()) { trace("outgoing avatar missing"); return }
+        outgoingAvatarJob = scope.launch {
+            val bitmap = loadPeerAvatar(reference, 64) { avatarDiag("outgoing probe " + avatarRefKind(reference) + " " + it) }
+            if (bitmap == null) { trace("outgoing avatar unavailable"); return@launch }
+            val active = current ?: return@launch
+            if (run != generation || active.optString("callId") != id ||
+                active.optString("callerId") != config.optString("userId")) return@launch
+            outgoingAvatar = bitmap
+            // 横幅已经发过一次，补头像只能重新 post；主叫通知 setOnlyAlertOnce，不会重复响铃。
+            publishCall()
+        }
+    }
+
+    private fun clearOutgoingAvatar() {
+        outgoingAvatarJob?.cancel()
+        outgoingAvatarJob = null
+        outgoingAvatar = null
+    }
+
     private fun callerInitialAvatar(displayName: String): Bitmap {
         val name = displayName.trim().ifEmpty { "?" }
         val initial = name.substring(0, Character.charCount(name.codePointAt(0)))
@@ -623,6 +692,9 @@ object VoipBridge {
             .put("remoteVideo", remoteVideo).put("cameraSwitching", switchingCameraTrack != null)
             .put("defaultAudioRoutePending", defaultAudioRoutePending)
             .put("mediaReady", connected && peerReady).put("reconnecting", reconnecting)
+            .put("mediaWarnings", mediaIssues.entries.joinToString("\n") { (device, reason) ->
+                label(device).takeUnless { it == device }?.replace("{reason}", label("mediaIssue_$reason")).orEmpty()
+            }.trim())
         activeMediaHint()?.let {
             snapshot.put("mediaHintTitle", it.optString("title"))
                 .put("mediaHintDetail", it.optString("detail"))
@@ -719,12 +791,12 @@ object VoipBridge {
 
     private suspend fun updateCameraVisibility() {
         val target = room ?: return
-        val enabled = camera && cameraVisible()
+        val id = current?.optString("callId") ?: return
+        if (camera && cameraVisible()) { setCamera(true); return }
         try {
-            if (enabled) VoipCallService.enableCapture(true)
-            target.localParticipant.setCameraEnabled(enabled)
-            if (room !== target || enabled != (camera && cameraVisible())) return
-            if (!enabled) VoipCallService.enableCapture(false)
+            target.localParticipant.setCameraEnabled(false)
+            if (room !== target || (camera && cameraVisible())) return
+            VoipCallService.setCapture(id, camera = false)
             refreshViews()
         } catch (cancelled: CancellationException) { throw cancelled }
         catch (_: Exception) { if (room === target) emit("error", "code", "CALL_NATIVE_FAILED") }
@@ -853,6 +925,9 @@ object VoipBridge {
             emit("audioRoutePending", "enabled", defaultAudioRoutePending)
             if (connected) emit("connected")
             if (peerReady) emit("peerMediaReady")
+            emit("microphone", "enabled", microphone)
+            emit("camera", "enabled", camera)
+            mediaIssues.forEach { (device, reason) -> emit(device, "code", reason) }
             emit("remoteVideo", "enabled", remoteVideo)
             emit("cameraSwitching", "enabled", switchingCameraTrack != null)
         }
@@ -993,7 +1068,11 @@ object VoipBridge {
                                           senderAvatar: String = "") {
         trace("invitation validating")
         if (message.optString("msgType") == "meeting_invite") { receiveMeetingInvitation(message, push, sessionScope, senderAvatar); return }
-        if (message.optString("msgType") != "voip" || message.optInt("senderType", 1) != 1 || message.optInt("msgStatus", 1) != 1) return
+        // ★智能体主动拨号：后端 meetings/agent-call 以 senderType=BOT(2) 发 voip 邀请
+        //   （与真人拨号 HUMAN(1) 同构，见 ImMeetingRpcServiceImpl#agentCall）；
+        //   只放行 HUMAN/BOT，SYSTEM 等其它类型仍拒绝。
+        val senderType = message.optInt("senderType", 1)
+        if (message.optString("msgType") != "voip" || (senderType != 1 && senderType != 2) || message.optInt("msgStatus", 1) != 1) return
         val body = message.optJSONObject("body") ?: return
         val id = body.optString("callId"); val conv = message.optString("convId"); val sender = message.optString("senderId")
         val media = body.optString("mediaType")
@@ -1241,6 +1320,7 @@ object VoipBridge {
         stopMeetingStatusPoll()
         clearIncomingUiWait()
         clearIncomingAvatar()
+        clearOutgoingAvatar()
         incomingNotifications.reset()
         try { VoipCallService.removeNotification() } catch (_: Exception) { }
         ctx?.stopService(Intent(ctx, VoipCallService::class.java))
@@ -1351,7 +1431,7 @@ object VoipBridge {
             "accept" -> {
                 if (call.optString("state") != "ringing" || call.optString("calleeId") != config.optString("userId")) return
                 if (media != "audio" && !(media == "video" && call.optString("mediaType") == "video")) return
-                if (!permissions(media)) { emit("error", "code", "CALL_PERMISSION_REQUIRED"); return }
+                if (!microphonePermission()) { emit("error", "code", "CALL_PERMISSION_REQUIRED"); return }
                 project("connecting", if (call.optString("mediaType") == "video") media else "audio")
             }
             "ready" -> if (connected && peerReady) project("active")
@@ -1385,7 +1465,7 @@ object VoipBridge {
         if (old?.optString("callId") == id && snapshot.optLong("version") <= old.optLong("version")) return
         if (snapshot.optString("state") == "ringing" && snapshot.optLong("expiresAt") <= System.currentTimeMillis()) return
         val first = old == null || old.optString("callId") != id
-        if (first) { microphone = true; camera = snapshot.optString("mediaType") == "video"; speaker = false; onEarpiece = false; audioRouteChosen = false; defaultAudioRoutePending = false }
+        if (first) { microphone = true; camera = snapshot.optString("mediaType") == "video"; speaker = false; onEarpiece = false; audioRouteChosen = false; defaultAudioRoutePending = false; mediaIssues.clear() }
         current = snapshot
         if (snapshot.optString("state") != "ringing") stopOutgoingRingback(id)
         emitSnapshot(snapshot)
@@ -1413,6 +1493,7 @@ object VoipBridge {
             prepareIncomingAvatar(snapshot)
             if (!hidden) requestIncomingCallUi(id, fallbackToAppPage = true)
         }
+        if (first && caller && phase == "ringing") prepareOutgoingAvatar(snapshot)
         if (telecomJob == null) addTelecom(snapshot, !caller)
         if (control != null) publishCall()
         if ((snapshot.optString("state") != "ringing" || (business() && caller)) && (caller || accepted == config.optString("deviceId"))) connectMedia(snapshot)
@@ -1488,7 +1569,7 @@ object VoipBridge {
             finish(VoipCallPolicy.endReason(call.optString("state"), call.optString("calleeId") == config.optString("userId")))
             return
         }
-        if (action == "accept" && !permissions(answerMediaType)) { emit("error", "code", "CALL_PERMISSION_REQUIRED"); return }
+        if (action == "accept" && !microphonePermission()) { emit("error", "code", "CALL_PERMISSION_REQUIRED"); return }
         try {
             val result = api("/$id/actions", JSONObject().put("action", action).put("actionId", UUID.randomUUID().toString()).put("answerMediaType", answerMediaType))
             if (current?.optString("callId") == id) adopt(result)
@@ -1656,11 +1737,12 @@ object VoipBridge {
         catch (_: Exception) { incomingNotifications.reset(); trace("call service failed") }
     }
     internal fun hasSystemCall() = current != null && (control != null || current?.optString("scene") == "meeting")
-    private fun permissions(type: String): Boolean {
-        val ctx = context ?: return false
-        return ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED &&
-            (type != "video" || ContextCompat.checkSelfPermission(ctx, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED)
-    }
+    private fun microphonePermission() = context?.let {
+        ContextCompat.checkSelfPermission(it, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+    } == true
+    private fun cameraPermission() = context?.let {
+        ContextCompat.checkSelfPermission(it, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+    } == true
 
     private fun connectMedia(snapshot: JSONObject) {
         val id = snapshot.optString("callId")
@@ -1678,7 +1760,6 @@ object VoipBridge {
         mediaJob = scope.launch {
             try {
                 if (snapshot.optString("mediaType") != "video") camera = false
-                check(permissions(snapshot.optString("mediaType")))
                 val c = withTimeout(5000) {
                     while (control == null) delay(50)
                     control!!
@@ -1716,24 +1797,29 @@ object VoipBridge {
                         if (room !== next) return@collect
                         when (event) {
                             is RoomEvent.TrackSubscribed -> {
-                                if (event.track.kind == Track.Kind.AUDIO) { peerReady = true; emit("peerMediaReady"); maybeReady() }
+                                if (event.track.kind == Track.Kind.AUDIO && (!business() || isCallPeer(event.participant.identity?.value))) markPeerReady()
                                 refreshViews()
                             }
                             is RoomEvent.TrackUnsubscribed, is RoomEvent.TrackUnpublished,
                             is RoomEvent.TrackMuted, is RoomEvent.TrackUnmuted -> refreshViews()
-                            is RoomEvent.ParticipantConnected -> { everHadRemote = true; observeRemotePresence(next, id, run); refreshViews(); announceMediaReady() }
+                            is RoomEvent.ParticipantConnected -> { observeRemotePresence(next, id, run); refreshViews(); announceMediaReady() }
                             is RoomEvent.DataReceived -> {
                                 if (event.participant != null && event.topic == "nuwax.voip.media-ready.v1" && event.data.size <= 256) {
                                     val payload = runCatching { JSONObject(String(event.data, Charsets.UTF_8)) }.getOrNull()
-                                    if (payload?.optInt("v") == 1 && payload.optString("type") == "ready" && payload.optString("callId") == id) {
-                                        peerReady = true; emit("peerMediaReady"); maybeReady()
+                                    if (payload?.optInt("v") == 1 && payload.optString("type") == "ready" && payload.optString("callId") == id &&
+                                        (!business() || isCallPeer(event.participant?.identity?.value))) {
+                                        setMediaIssue("peerMicIssue", payload.optString("micIssue"))
+                                        setMediaIssue("peerCameraIssue", payload.optString("cameraIssue"))
+                                        markPeerReady()
                                     }
                                 }
                             }
                             is RoomEvent.Reconnecting -> { reconnecting = true; emit("reconnecting"); observeRemotePresence(next, id, run) }
                             is RoomEvent.Reconnected -> { reconnecting = false; emit("connected"); refreshViews(); observeRemotePresence(next, id, run); announceMediaReady() }
                             is RoomEvent.ParticipantDisconnected -> { refreshViews(); observeRemotePresence(next, id, run) }
-                            is RoomEvent.Disconnected -> if (!terminal.contains(id)) { finish("disconnected") }
+                            is RoomEvent.Disconnected -> if (!terminal.contains(id)) {
+                                finish(if (current?.optString("state") == "active") "disconnected" else "mediaFailed")
+                            }
                             else -> {}
                         }
                     }
@@ -1741,31 +1827,51 @@ object VoipBridge {
                 next.connect(credentials.getString("serverUrl"), credentials.getString("participantToken"))
                 if (room !== next || run != generation || terminal.contains(id)) { next.release(); return@launch }
                 observeRemotePresence(next, id, run)
-                // Android 14+: phoneCall alone does not grant microphone/camera foreground-service access.
-                withTimeout(5000) { while (!VoipCallService.enableCapture(camera && cameraVisible())) delay(50) }
-                next.localParticipant.setMicrophoneEnabled(microphone)
-                if (camera && cameraVisible()) next.localParticipant.setCameraEnabled(true)
                 connected = true; emit("connected"); refreshViews(); announceMediaReady()
+                launch {
+                    if (run == generation && room === next && !terminal.contains(id) && microphone) setMicrophone(true)
+                }
+                launch {
+                    if (run == generation && room === next && !terminal.contains(id) && camera && cameraVisible()) setCamera(true)
+                }
                 if (business()) mediaJoined()
                 if (room !== next || run != generation || current?.optString("callId") != id) return@launch
                 maybeReady()
                 context?.let { VoipCallService.show(it, id) }
-            } catch (_: Exception) { if (run == generation && !terminal.contains(id)) { finish("mediaFailed"); emit("error", "code", "CALL_MEDIA_FAILED") } }
+            } catch (error: Exception) {
+                if (run == generation && !terminal.contains(id)) {
+                    trace("media connection failed error=${error.javaClass.simpleName}")
+                    finish("mediaFailed")
+                }
+            }
         }
+    }
+    private fun isCallPeer(identity: String?): Boolean {
+        val call = current ?: return false
+        val localId = config.optString("userId")
+        val peerId = call.optString(if (call.optString("callerId") == localId) "calleeId" else "callerId")
+        val parts = identity?.split(':') ?: return false
+        return peerId.isNotEmpty() && parts.size == 3 && parts[1] == peerId
+    }
+    private fun markPeerReady() {
+        if (peerReady) return
+        peerReady = true; emit("peerMediaReady"); maybeReady()
     }
     private fun observeRemotePresence(target: Room, id: String, run: Int) {
         if (!business() || room !== target || run != generation || current?.optString("callId") != id) return
-        if (target.remoteParticipants.isNotEmpty()) {
-            everHadRemote = true; remoteLeftJob?.cancel(); remoteLeftJob = null; return
+        if (target.remoteParticipants.values.any { isCallPeer(it.identity?.value) }) {
+            everHadRemote = true; remoteLeftJob?.cancel(); remoteLeftJob = null
+            markPeerReady()
+            return
         }
         if (!everHadRemote || remoteLeftJob != null) return
         val job = scope.launch(start = CoroutineStart.LAZY) {
             try {
                 while (room === target && run == generation && current?.optString("callId") == id) {
                     delay(VoipCallPolicy.REMOTE_LEFT_GRACE_MS)
-                    if (target.remoteParticipants.isNotEmpty()) return@launch
+                    if (target.remoteParticipants.values.any { isCallPeer(it.identity?.value) }) return@launch
                     val recovering = reconnecting || target.state == Room.State.RECONNECTING
-                    if (VoipCallPolicy.shouldFinishRemoteLeft(everHadRemote, target.remoteParticipants.size, recovering, true)) {
+                    if (VoipCallPolicy.shouldFinishRemoteLeft(everHadRemote, 0, recovering, true)) {
                         finish("remoteEnded", false); return@launch
                     }
                 }
@@ -1773,6 +1879,10 @@ object VoipBridge {
         }
         remoteLeftJob = job; job.start()
     }
+    /**
+     * 对端进房同样算媒体就绪（与 PC 侧 remoteCount > 0 对齐）：智能体不发三端私有的
+     * media-ready 包，TTS 音频也要等开口才订阅得到，只认 peerReady 会让界面一直停在「连接中」。
+     */
     private fun maybeReady() { if (connected && peerReady && !readySent) {
         readySent = true; val id = current?.optString("callId"); val run = generation
         scope.launch { if (run == generation && current?.optString("callId") == id) act("ready") }
@@ -1780,7 +1890,9 @@ object VoipBridge {
     private fun announceMediaReady() {
         val target = room ?: return; val id = current?.optString("callId") ?: return; val run = generation
         if (!connected) return
-        val data = JSONObject().put("v", 1).put("type", "ready").put("callId", id).toString().toByteArray(Charsets.UTF_8)
+        val data = JSONObject().put("v", 1).put("type", "ready").put("callId", id)
+            .put("micIssue", mediaIssues["localMicIssue"].orEmpty()).put("cameraIssue", mediaIssues["localCameraIssue"].orEmpty())
+            .toString().toByteArray(Charsets.UTF_8)
         scope.launch {
             if (run == generation && room === target && current?.optString("callId") == id) {
                 try { target.localParticipant.publishData(data, topic = "nuwax.voip.media-ready.v1") }
@@ -1789,19 +1901,60 @@ object VoipBridge {
             }
         }
     }
+    private fun setMediaIssue(device: String, value: String) {
+        val issue = if (value in listOf("missing", "denied", "unreadable", "failed")) value else ""
+        if (mediaIssues[device].orEmpty() == issue) return
+        if (issue.isEmpty()) mediaIssues.remove(device) else mediaIssues[device] = issue
+        emit(device, "code", issue)
+    }
+    private suspend fun captureIssue(feature: String, operation: suspend () -> Boolean): String {
+        return try {
+            if (operation()) ""
+            else if (context?.packageManager?.hasSystemFeature(feature) == false) "missing" else "failed"
+        } catch (cancelled: CancellationException) { throw cancelled }
+        catch (error: Exception) {
+            trace("capture failed feature=$feature error=${error.javaClass.simpleName}")
+            if (error is SecurityException) "denied" else "failed"
+        }
+    }
     private suspend fun setMicrophone(enabled: Boolean) {
-        val target = room; val id = current?.optString("callId"); val run = generation
-        microphone = enabled; target?.localParticipant?.setMicrophoneEnabled(enabled)
-        if (run == generation && current?.optString("callId") == id && room === target) emit("microphone", "enabled", enabled)
+        val target = room; val id = current?.optString("callId") ?: return; val run = generation
+        val issue = if (enabled && !microphonePermission()) "denied"
+        else if (target != null) captureIssue(PackageManager.FEATURE_MICROPHONE) {
+            // Android 14+ needs a microphone foreground service for capture.
+            (!enabled || withTimeoutOrNull(5000) {
+                while (!VoipCallService.setCapture(id, microphone = true)) delay(50)
+                true
+            } == true) && target.localParticipant.setMicrophoneEnabled(enabled)
+        } else ""
+        if (run != generation || current?.optString("callId") != id || room !== target) return
+        if (issue.isEmpty() || enabled) microphone = enabled && issue.isEmpty()
+        else emit("error", "code", "CALL_MEDIA_FAILED")
+        if (enabled) { setMediaIssue("localMicIssue", issue); announceMediaReady() }
+        emit("microphone", "enabled", microphone)
     }
     private suspend fun setCamera(enabled: Boolean) {
         if (current?.optString("mediaType") != "video") return
-        if (enabled && !permissions("video")) { emit("error", "code", "CALL_PERMISSION_REQUIRED"); return }
-        val target = room; val id = current?.optString("callId"); val run = generation
-        camera = enabled
-        if (room != null) VoipCallService.enableCapture(enabled && cameraVisible())
-        target?.localParticipant?.setCameraEnabled(enabled && cameraVisible())
-        if (run == generation && current?.optString("callId") == id && room === target) { refreshViews(); emit("camera", "enabled", enabled) }
+        val target = room; val id = current?.optString("callId") ?: return; val run = generation
+        val capture = enabled && cameraVisible()
+        val issue = if (enabled && !cameraPermission()) "denied"
+        else if (target != null) captureIssue(PackageManager.FEATURE_CAMERA_ANY) {
+            if (capture) withTimeoutOrNull(5000) {
+                while (!VoipCallService.setCapture(id, camera = true)) delay(50)
+                true
+            } == true && target.localParticipant.setCameraEnabled(true)
+            else {
+                val updated = target.localParticipant.setCameraEnabled(false)
+                if (run == generation && room === target) VoipCallService.setCapture(id, camera = false)
+                updated
+            }
+        } else ""
+        if (run != generation || current?.optString("callId") != id || room !== target) return
+        if (issue.isEmpty() || enabled) camera = enabled && issue.isEmpty()
+        else emit("error", "code", "CALL_MEDIA_FAILED")
+        if (capture && issue.isNotEmpty()) runCatching { VoipCallService.setCapture(id, camera = false) }
+        if (enabled) { setMediaIssue("localCameraIssue", issue); announceMediaReady() }
+        refreshViews(); emit("camera", "enabled", camera)
     }
 
     private suspend fun switchCamera() {
@@ -1999,6 +2152,15 @@ object VoipBridge {
         if (reason.isNotEmpty()) emit("localEnded", "reason", reason)
         // Close the visible native call screen before the renderer is detached.
         val closeNativeUi = onNativeUiEnded.takeIf { nativeUiId == id }
+        val failureLabel = when (reason) {
+            "mediaFailed" -> "mediaConnectionFailed"
+            "connectionTimeout" -> "connectionTimeout"
+            "disconnected" -> "interruptedEnd"
+            else -> null
+        }
+        if (closeNativeUi != null && failureLabel != null) {
+            context?.let { Toast.makeText(it, label(failureLabel), Toast.LENGTH_LONG).show() }
+        }
         nativeUiId = ""
         onNativeUiEnded = null
         mediaHint = null
@@ -2010,6 +2172,7 @@ object VoipBridge {
         stopMeetingStatusPoll()
         clearIncomingUiWait()
         clearIncomingAvatar()
+        clearOutgoingAvatar()
         releaseMedia(); mediaJob?.cancel(); mediaJob = null; mediaId = ""
         val c = control; control = null
         currentEndpointType.value = null; availableCallEndpoints.value = emptyList()
@@ -2204,9 +2367,12 @@ object VoipBridge {
         val meeting = s.optString("scene") == "meeting"
         val personName = if (meeting) "${label("meetingInvitation")} · ${s.optString("title")}" else
             s.optString(if (s.optString("callerId") == config.optString("userId")) "calleeDisplayName" else "callerDisplayName", "Nuwax")
-        val avatar = if (s.optString("calleeId") == config.optString("userId")) {
-            incomingAvatar ?: callerInitialAvatar(s.optString("callerDisplayName"))
-        } else null
+        // 来电显示对方（caller）头像，主叫显示被叫（callee）头像；缺主叫分支时系统只会画首字圆。
+        val avatar = when {
+            s.optString("calleeId") == config.optString("userId") -> incomingAvatar ?: callerInitialAvatar(s.optString("callerDisplayName"))
+            s.optString("callerId") == config.optString("userId") -> outgoingAvatar
+            else -> null
+        }
         val person = Person.Builder().setName(personName).setImportant(true)
             .apply { if (avatar != null) setIcon(IconCompat.createWithBitmap(avatar)) }.build()
         val style = if (incoming) NotificationCompat.CallStyle.forIncomingCall(person, intent("reject"), answer)
@@ -2253,6 +2419,9 @@ class VoipActionReceiver : BroadcastReceiver() {
 class VoipCallService : Service() {
     private var ringtone: Ringtone? = null
     private var ringtoneVibrator: Vibrator? = null
+    private var foregroundCallId = ""
+    private var microphoneCaptureEnabled = false
+    private var cameraCaptureEnabled = false
 
     override fun onCreate() { super.onCreate(); instance = this }
     override fun onDestroy() {
@@ -2266,6 +2435,11 @@ class VoipCallService : Service() {
         if (!VoipBridge.hasSystemCall()) { stopForeground(STOP_FOREGROUND_REMOVE); stopSelf(); return START_NOT_STICKY }
         val callId = intent?.getStringExtra("callId") ?: ""
         if (VoipBridge.uiSnapshot(callId) == null) return START_NOT_STICKY
+        if (foregroundCallId != callId) {
+            foregroundCallId = callId
+            microphoneCaptureEnabled = false
+            cameraCaptureEnabled = false
+        }
         val channel = VoipBridge.presentedRingtoneChannel(this)
         // Updating an insistent notification can leave its SystemUI ringtone running.
         // Remove that alert before posting the silent foreground notification.
@@ -2278,10 +2452,17 @@ class VoipCallService : Service() {
         return START_NOT_STICKY
     }
 
-    private fun publishForeground(useServiceRingtone: Boolean) {
+    private fun publishForeground(useServiceRingtone: Boolean, microphone: Boolean = microphoneCaptureEnabled,
+                                  camera: Boolean = cameraCaptureEnabled) {
         val notification = VoipBridge.notification(this, useServiceRingtone = useServiceRingtone)
-        if (Build.VERSION.SDK_INT >= 29) startForeground(9090, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL)
-        else startForeground(9090, notification)
+        if (Build.VERSION.SDK_INT >= 29) {
+            var types = ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL
+            if (Build.VERSION.SDK_INT >= 30) {
+                if (microphone) types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                if (camera) types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+            }
+            startForeground(9090, notification, types)
+        } else startForeground(9090, notification)
     }
 
     private fun startRinging(channel: NotificationChannel): Boolean {
@@ -2322,13 +2503,14 @@ class VoipCallService : Service() {
         fun stopIncomingRingtone() { instance?.stopRinging() }
         fun removeNotification() { stopIncomingRingtone(); instance?.stopForeground(STOP_FOREGROUND_REMOVE) }
         fun show(context: Context, id: String) { ContextCompat.startForegroundService(context, Intent(context, VoipCallService::class.java).putExtra("callId", id)) }
-        fun enableCapture(video: Boolean): Boolean {
-            val service = instance ?: return false
-            if (Build.VERSION.SDK_INT >= 30) {
-                val types = ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE or
-                    (if (video) ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA else 0)
-                service.startForeground(9090, VoipBridge.notification(service), types)
-            }
+        fun setCapture(callId: String, microphone: Boolean? = null, camera: Boolean? = null): Boolean {
+            val service = instance?.takeIf { it.foregroundCallId == callId } ?: return false
+            val micEnabled = microphone ?: service.microphoneCaptureEnabled
+            val cameraEnabled = camera ?: service.cameraCaptureEnabled
+            if (micEnabled == service.microphoneCaptureEnabled && cameraEnabled == service.cameraCaptureEnabled) return true
+            service.publishForeground(useServiceRingtone = false, microphone = micEnabled, camera = cameraEnabled)
+            service.microphoneCaptureEnabled = micEnabled
+            service.cameraCaptureEnabled = cameraEnabled
             return true
         }
     }

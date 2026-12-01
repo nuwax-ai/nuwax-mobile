@@ -14,7 +14,10 @@ _nuwax_java_major() {
 if [[ "$(_nuwax_java_major "${JAVA_HOME:-}")" != "17" ]]; then
   for _nuwax_jdk_candidate in \
     "/opt/homebrew/opt/openjdk@17" \
-    "/Applications/Android Studio.app/Contents/jbr/Contents/Home"; do
+    "/Applications/Android Studio.app/Contents/jbr/Contents/Home" \
+    "/Applications/HBuilderX.app/Contents/HBuilderX/plugins/amazon-corretto"; do
+    # ★HBuilderX 自带 Corretto 17：Android Studio 升级后 JBR 会变成 21/25，
+    #   上面那条参数化路径就不再满足「必须 17」，这里兜底（check-android-push.sh 已同款默认）。
     if [[ "$(_nuwax_java_major "$_nuwax_jdk_candidate")" == "17" ]]; then
       export JAVA_HOME="$_nuwax_jdk_candidate"
       break

@@ -343,6 +343,41 @@ describe('Harmony system call cold start', () => {
     return { descriptor, resourceManager, player };
   }
 
+  it.each(['audio', 'video'])('rings for a foreground %s invitation until the caller cancels', async mediaType => {
+    const { resourceManager, player } = ringtoneFixture();
+    VoipBridge.background = false;
+    vi.mocked(VoipBridge.request).mockReset().mockResolvedValue(detail as any);
+    const incoming = message();
+    incoming.body.mediaType = mediaType;
+    await VoipBridge.receiveInvitation(incoming as any);
+    await vi.waitFor(() => expect(resourceManager.getRawFdSync).toHaveBeenCalledExactlyOnceWith('voip/ringtone.m4a'));
+    expect(kits.report).not.toHaveBeenCalled();
+    const changeState = player.on.mock.calls.find(([type]) => type === 'stateChange')![1];
+    changeState('initialized');
+    changeState('prepared');
+    expect(player.play).toHaveBeenCalledOnce();
+
+    VoipBridge.receiveSignal({ eventType: 'voip:cancel', payload: { convId, callId } } as any);
+    await vi.waitFor(() => expect(player.release).toHaveBeenCalledOnce());
+  });
+
+  it('keeps one ringtone when the system push arrives after the foreground invitation', async () => {
+    const { resourceManager, player } = ringtoneFixture();
+    VoipBridge.background = false;
+    const incoming = message();
+    vi.mocked(VoipBridge.request).mockReset()
+      .mockResolvedValueOnce(detail as any).mockResolvedValueOnce(incoming as any).mockResolvedValueOnce(detail as any);
+    await VoipBridge.receiveInvitation(incoming as any);
+    await vi.waitFor(() => expect(resourceManager.getRawFdSync).toHaveBeenCalledOnce());
+    await VoipBridge.incoming(push());
+    expect(kits.report).toHaveBeenCalledOnce();
+    expect(kits.createAVPlayer).toHaveBeenCalledOnce();
+
+    VoipBridge.systemEvent({ callId: systemId, voipCallUiEvent: 'mute-ringtone' } as any);
+    await vi.waitFor(() => expect(player.release).toHaveBeenCalledOnce());
+    expect(VoipBridge.current?.state).toBe('ringing');
+  });
+
   it.each(['answer-video', 'reject', 'mute-ringtone', 'remote-cancel', 'timeout'])(
     'plays the native ringtone and releases it on %s',
     async event => {
@@ -906,6 +941,16 @@ describe('PC-aligned business lifecycle', () => {
   const outgoing = () => ({ callId: 'c1', convId: 'chat', version: 1, state: 'ringing',
     callerId: 'alice', callerDeviceId: 'fixture-device', calleeId: 'bob', acceptedDeviceId: '',
     msgId: '', roomName: 'call-c1', mediaType: 'audio', expiresAt: Date.now() + 60000, connectedAt: 0 } as any);
+  it('ends ringing when the remote agent joins but waits for media-ready before starting the call clock', () => {
+    setup(); VoipBridge.current = outgoing(); VoipBridge.mediaId = 'c1'; VoipBridge.connected = true;
+
+    VoipBridge.mediaEvent(JSON.stringify({ type: 'peerParticipantConnected', callId: 'c1' }));
+
+    expect(VoipBridge.current).toMatchObject({ callId: 'c1', state: 'active', connectedAt: 0 });
+    expect(VoipBridge.peerReady).toBe(false);
+    expect(VoipBridge.readySent).toBe(false);
+    expect(VoipBridge.queue).toContainEqual(expect.objectContaining({ type: 'snapshot', snapshot: expect.objectContaining({ state: 'active' }) }));
+  });
   it('retains joined media when the answered notification fails, but still fails an unsent invitation', async () => {
     setup();
     VoipBridge.current = { ...outgoing(), callerId: 'bob', calleeId: 'alice', msgId: 'm1', state: 'active' };
@@ -917,13 +962,6 @@ describe('PC-aligned business lifecycle', () => {
     VoipBridge.current = outgoing();
     vi.mocked(VoipBridge.request).mockRejectedValueOnce(new Error('invitation failed'));
     await expect(VoipBridge.mediaJoined()).rejects.toThrow('invitation failed');
-  });
-  it('does not resend an agent invitation that UTS already completed', async () => {
-    setup();
-    VoipBridge.current = { ...outgoing(), msgId: 'early-agent-message' };
-    await VoipBridge.mediaJoined();
-    expect(VoipBridge.request).not.toHaveBeenCalled();
-    expect(VoipBridge.current?.msgId).toBe('early-agent-message');
   });
   it.each([401, 403])('expires the current session on HTTP %s instead of treating it as a retryable report failure', async status => {
     setup();

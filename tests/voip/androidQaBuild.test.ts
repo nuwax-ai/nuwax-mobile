@@ -53,8 +53,11 @@ import xml.etree.ElementTree as ET
 sys.path.insert(0, sys.argv[1])
 from android_resources import RESOURCE_PATH, LOCALES, configure_resources, localized_labels
 source = Path(sys.argv[2])
-with wave.open(str(source/RESOURCE_PATH/'raw/nuwax_voip_ring.wav')) as audio:
-    assert (audio.getnchannels(), audio.getsampwidth(), audio.getframerate(), audio.getnframes()) == (1, 2, 22050, 88200)
+ringtone = source/RESOURCE_PATH/'raw/nuwax_voip_ring.wav'
+ios_ringtone = source/'uni_modules/nuwax-voip/utssdk/app-ios/Resources/nuwax_voip_ring.wav'
+assert ringtone.read_bytes() == ios_ringtone.read_bytes()
+with wave.open(str(ringtone)) as audio:
+    assert (audio.getnchannels(), audio.getsampwidth(), audio.getframerate(), audio.getnframes()) == (1, 2, 22050, 110250)
     samples = array.array('h', audio.readframes(audio.getnframes()))
     if sys.byteorder != 'little': samples.byteswap()
     assert max(map(abs, samples)) < 32767

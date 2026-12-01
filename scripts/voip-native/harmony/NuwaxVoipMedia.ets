@@ -101,7 +101,6 @@ struct NuwaxVoipMedia {
   private displayedCallId = ''
   private requestedAudioRoute: string = ''
   private requestedAudioRouteAt: number = 0
-  private proxyReloaded: boolean = false
   private proximity: CallProximityLock = new CallProximityLock()
   @State private lastPeer: string = ''
   @State private lastVideo: boolean = false
@@ -498,10 +497,8 @@ struct NuwaxVoipMedia {
         .javaScriptProxy({
           object: this.proxy, name: 'NuwaxVoip', methodList: ['postMessage', 'postPiPFrame'], controller: this.web
         })
-        .onPageEnd(() => {
-          // ArkWeb exposes a newly registered JS proxy on the next navigation. Serve the
-          // bundled page behind a stable HTTPS URL so this one refresh is valid on Harmony.
-          if (!this.proxyReloaded) { this.proxyReloaded = true; this.web.refresh() }
+        .onTitleReceive(event => {
+          if (event.title.startsWith('{"type":')) VoipBridge.mediaEvent(event.title)
         })
         .onLoadIntercept(event => {
           return event.data.isMainFrame() && !this.isMediaAsset(event.data.getRequestUrl(), 'media.html')

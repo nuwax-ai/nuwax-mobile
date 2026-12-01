@@ -21,6 +21,18 @@ async function media(root = {}) {
   return { engine: createMediaEngine((event: any) => events.push(event), root), events };
 }
 describe('media bridge lifetime', () => {
+  it('serializes Harmony events through document titles without a JS proxy', async () => {
+    vi.useFakeTimers();
+    const { createNativeEventBridge } = await import('../../scripts/voip-dev/media.mjs');
+    const target = { title: '' };
+    const bridge = createNativeEventBridge(target);
+    bridge.emit({ type: 'webReady' });
+    bridge.emit({ type: 'connected', callId: 'call' });
+    expect(JSON.parse(target.title)).toMatchObject({ type: 'webReady', bridgeSequence: 1 });
+    await vi.advanceTimersByTimeAsync(20);
+    expect(JSON.parse(target.title)).toMatchObject({ type: 'connected', callId: 'call', bridgeSequence: 2 });
+  });
+
   it('confirms a muted peer through a scoped reliable packet and repeats after a peer joins', async () => {
     const { engine, events } = await media();
     const pending = engine.execute({ op: 'connect', callId: 'muted', mediaType: 'audio', microphoneEnabled: false });

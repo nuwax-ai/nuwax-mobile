@@ -55,7 +55,7 @@ export function pinVoiceQaBridge(source) {
     .replace(restore, restore.replace('if (config)', 'if (config && config.apiBaseUrl === VoipBridge.nativeVoiceTestOrigin)'));
 }
 
-function wireMeetingTaskReturn(source) {
+export function wireMeetingTaskReturn(source) {
   const marker = '// nuwax-meeting-task-return';
   const hook = name => `if (VoipBridge.current == null) handleMeetingBackgroundWant(${name}) ${marker}`;
   const imports = "import { handleMeetingBackgroundWant } from '@uni_modules/nuwax-livekit'\n";
@@ -87,7 +87,7 @@ function wireMeetingTaskReturn(source) {
   }` + body;
 }
 
-export async function stageVoiceQa(project, library, entryAbility, abilitySource, abilityConfig) {
+export async function stageVoiceQa(project, library, entryAbility, abilitySource) {
   const entry = `${project}/entry`;
   const nativeLibrary = `${entry}/libs/arm64-v8a/${libraryName}`;
   const types = `${entry}/src/main/cpp/types/libnuwax_harmony_rtc`;
@@ -104,7 +104,7 @@ export async function stageVoiceQa(project, library, entryAbility, abilitySource
   }
 
   const unhooked = abilitySource.replace(importHook, '').replace('\n' + voiceHooks, '');
-  const prepared = wireMeetingTaskReturn(unhooked.replace(anchor, anchor + '\n' + voiceHooks));
+  const prepared = unhooked.replace(anchor, anchor + '\n' + voiceHooks);
   await mkdir(dirname(nativeLibrary), { recursive: true });
   await mkdir(types, { recursive: true });
   if (library !== nativeLibrary) await copyFile(library, nativeLibrary);
@@ -115,7 +115,5 @@ export async function stageVoiceQa(project, library, entryAbility, abilitySource
   entryPackage.dependencies[libraryName] = dependency;
   await writeFile(packageFile, JSON.stringify(entryPackage, null, 2) + '\n');
 
-  abilityConfig.backgroundModes ??= [];
-  if (!abilityConfig.backgroundModes.includes('voip')) abilityConfig.backgroundModes.push('voip');
   await writeFile(entryAbility, importHook + prepared);
 }

@@ -85,8 +85,24 @@ if (!callAbility) {
   callAbility = overlay.module.abilities.find(value => value.name === 'NuwaxVoipMediaAbility');
   config.module.abilities.push(callAbility);
 }
-callAbility.startWindowIcon = main.startWindowIcon;
-callAbility.startWindowBackground = main.startWindowBackground;
+// 通话 Ability 是独立的全屏页。沿用主 Ability 的白色启动窗 + 图标，每次拨号都会先闪一下白屏；
+// 改成通话页底色作启动窗背景，图标换成 1×1 透明图（Harmony schema 要求 startWindowIcon 必填），
+// 这样启动窗只剩与通话页同色的底，进入拨打/接听界面不再白闪。
+const windowIcon = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR42mNgAAIAAAUAAen63NgAAAAASUVORK5CYII=', 'base64');
+await mkdir(`${entry}/resources/base/media`, { recursive: true });
+await writeFile(`${entry}/resources/base/media/voip_call_window_icon.png`, windowIcon);
+callAbility.startWindowIcon = '$media:voip_call_window_icon';
+callAbility.startWindowBackground = '$color:voip_call_window_background';
+const colorFile = `${entry}/resources/base/element/color.json`;
+let colors = { color: [] };
+try { colors = JSON5.parse(await readFile(colorFile, 'utf8')); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+colors.color ??= [];
+const windowColor = colors.color.find(value => value.name === 'voip_call_window_background');
+if (windowColor) windowColor.value = '#202827';
+else colors.color.push({ name: 'voip_call_window_background', value: '#202827' });
+await mkdir(`${entry}/resources/base/element`, { recursive: true });
+await writeFile(colorFile, JSON.stringify(colors, null, 2) + '\n');
 const permissions = JSON5.parse(await readFile(`${root}/uni_modules/nuwax-voip/utssdk/app-harmony/module.json5`, 'utf8')).module.requestPermissions;
 const pluginModule = `${project}/uni_modules/nuwax-voip/src/main/module.json5`;
 const plugin = JSON5.parse(await readFile(pluginModule, 'utf8'));

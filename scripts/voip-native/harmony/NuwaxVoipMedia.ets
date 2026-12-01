@@ -1,4 +1,5 @@
 import { webview } from '@kit.ArkWeb'
+import { image } from '@kit.ImageKit'
 import { abilityAccessCtrl } from '@kit.AbilityKit'
 import { runningLock } from '@kit.BasicServicesKit'
 import { PiPWindow, window } from '@kit.ArkUI'
@@ -93,10 +94,11 @@ struct NuwaxVoipMedia {
   private proximity: CallProximityLock = new CallProximityLock()
   @State private lastPeer: string = ''
   @State private lastVideo: boolean = false
-  @State private avatar: string = ''
-  @State private avatarFailed: boolean = false
+  @State private avatar: image.PixelMap | undefined = undefined
   @State private revision: number = 0
   @State private previewTop: number = 64
+  private avatarReference: string = ''
+  private avatarRequest: number = 0
   private listener: () => void = () => { this.refreshCall() }
 
   aboutToAppear(): void {
@@ -137,6 +139,9 @@ struct NuwaxVoipMedia {
     this.onPageHide()
     if (VoipBridge.mediaVisibilityChanged === this.mediaVisibilityChanged) VoipBridge.mediaVisibilityChanged = undefined
     this.pip.detach()
+    this.avatarRequest++
+    this.avatar?.release().catch(() => {})
+    this.avatar = undefined
     VoipBridge.listeners = VoipBridge.listeners.filter(callback => callback !== this.listener)
   }
 
@@ -157,10 +162,9 @@ struct NuwaxVoipMedia {
       this.lastPeer = (outgoing ? call.calleeDisplayName : call.callerDisplayName) || call.displayName
       this.lastVideo = call.mediaType === 'video'
       const reference = (outgoing ? call.calleeAvatar : call.callerAvatar) ?? ''
-      const avatar = VoipBridge.avatarAddress(reference, VoipBridge.configuration?.apiBaseUrl ?? '')
-      if (avatar !== this.avatar) {
-        this.avatar = avatar
-        this.avatarFailed = false
+      if (reference !== this.avatarReference) {
+        this.avatarReference = reference
+        this.loadAvatar(reference, call.callId)
       }
       this.showAudioRouteFeedback()
     } else if (this.visible && this.displayedCallId && this.closeTimer < 0) {
@@ -171,6 +175,20 @@ struct NuwaxVoipMedia {
     }
     this.updateProximity()
     this.revision++
+  }
+
+  /** 头像统一走 VoipBridge.loadCallAvatar（受保护地址带 Bearer），不再让 ArkUI 直连 /api/f/。 */
+  private loadAvatar(reference: string, callId: string): void {
+    const request = ++this.avatarRequest
+    this.avatar = undefined
+    if (!reference) return
+    VoipBridge.loadCallAvatar(reference).then((picture: image.PixelMap | null) => {
+      if (request !== this.avatarRequest || VoipBridge.current?.callId !== callId) {
+        picture?.release().catch(() => {})
+        return
+      }
+      this.avatar = picture ?? undefined
+    }).catch(() => {})
   }
 
   private updateProximity(): void {
@@ -310,12 +328,11 @@ struct NuwaxVoipMedia {
       if (!this.showRemoteVideo()) {
         Stack() {
           Stack() {
-            if (this.avatar.startsWith('https://') && !this.avatarFailed) {
+            // 首字圆常驻垫底：真图未到/加载失败也绝不空白，且出图是叠加而不是替换节点。
+            Text(this.peerName().slice(0, 1)).fontSize(44).fontWeight(FontWeight.Medium).fontColor('#F0F5F2')
+            if (this.avatar !== undefined) {
               Image(this.avatar).width('100%').height('100%').objectFit(ImageFit.Cover)
                 .borderRadius(52)
-                .onError(() => { this.avatarFailed = true })
-            } else {
-              Text(this.peerName().slice(0, 1)).fontSize(44).fontWeight(FontWeight.Medium).fontColor('#F0F5F2')
             }
           }.width(104).height(104).backgroundColor('#71867C').borderRadius(52).clip(true)
         }.width(116).height(116).border({ width: 1, color: '#1AFFFFFF', radius: 58 }).margin({ bottom: 25 })

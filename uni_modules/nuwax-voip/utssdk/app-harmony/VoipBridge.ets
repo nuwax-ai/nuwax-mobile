@@ -91,6 +91,9 @@ interface PendingIncoming {
 interface IncomingRingtone {
   nativeId: string; callId: string; player?: media.AVPlayer; closeSource?: () => void;
 }
+interface OutgoingRingtone {
+  callId: string; timer: number; player?: media.AVPlayer; closeSource?: () => void;
+}
 
 /** This module owns the media Ability and control stream; neither belongs to a UTS page. */
 export class VoipBridge {
@@ -131,6 +134,8 @@ export class VoipBridge {
   static pendingIncoming: PendingIncoming | null = null
   private static incomingRingtone: IncomingRingtone | null = null
   private static ringtoneRelease: Promise<void> = Promise.resolve()
+  private static outgoingRingtone: OutgoingRingtone | null = null
+  private static outgoingRingtoneRelease: Promise<void> = Promise.resolve()
   static terminal: Set<string> = new Set()
   static reportedInvitations: Set<string> = new Set()
   private static handledMeetingMessages: Set<string> = new Set()
@@ -217,6 +222,10 @@ export class VoipBridge {
         return
       }
       if (command.op === 'watch' && command.snapshot) VoipBridge.adopt(command.snapshot)
+      else if (command.op === 'ringback' && command.callId) {
+        if (command.enabled === true) VoipBridge.startOutgoingRingtone(command.callId)
+        else VoipBridge.stopOutgoingRingtone(command.callId)
+      }
       else if (command.op === 'action') VoipBridge.action(command.action ?? '', command.answerMediaType ?? 'audio')
       else if (command.op === 'audioRoute') {
         if (command.route === 'speaker' || command.route === 'earpiece' || command.route === 'auto') VoipBridge.speaker(command.route === 'speaker')
@@ -228,6 +237,7 @@ export class VoipBridge {
       else if (command.op === 'switchCamera') VoipBridge.switchCamera()
       else if (command.op === 'background') {
         VoipBridge.background = command.hidden === true
+        if (command.hidden === true) VoipBridge.stopOutgoingRingtone()
         // EntryAbility hiding while the call Ability opens is not a camera-background event.
         if (VoipBridge.mediaContext == null) VoipBridge.media(raw)
       }
@@ -618,7 +628,9 @@ export class VoipBridge {
       VoipBridge.audioRoutePending = false
       VoipBridge.audioRouteChosen = false
     }
-    VoipBridge.current = value; VoipBridge.emit('snapshot', '', value)
+    VoipBridge.current = value
+    if (value.state !== 'ringing') VoipBridge.stopOutgoingRingtone(value.callId)
+    VoipBridge.emit('snapshot', '', value)
     if (value.state === 'ended') { VoipBridge.finish(); return }
     if (value.calleeId === config.userId && value.acceptedDeviceId && value.acceptedDeviceId !== config.deviceId) { VoipBridge.finish('answeredElsewhere'); return }
     if (value.state === 'ringing') {
@@ -1041,6 +1053,63 @@ export class VoipBridge {
       player.fdSrc = descriptor
     } catch (error) { fail(error as BusinessError) }
   }
+  private static async startOutgoingRingtone(id: string): Promise<void> {
+    const call = VoipBridge.current, context = VoipBridge.context
+    if (!context || !call || call.callId !== id || call.state !== 'ringing' ||
+      call.callerId !== VoipBridge.configuration?.userId || !VoipBridge.connected) return
+    if (VoipBridge.outgoingRingtone?.callId === id) return
+    VoipBridge.stopOutgoingRingtone()
+    const ringtone: OutgoingRingtone = { callId: id, timer: -1 }
+    VoipBridge.outgoingRingtone = ringtone
+    const source = 'voip/ringtone.m4a'
+    const fail = (error: BusinessError): void => {
+      if (VoipBridge.outgoingRingtone !== ringtone) return
+      VoipBridge.traceIncoming(`outgoingRingtoneFailed code=${error.code}`, id)
+      VoipBridge.stopOutgoingRingtone(id)
+    }
+    ringtone.timer = setTimeout(() => VoipBridge.stopOutgoingRingtone(id), 95000)
+    try {
+      await VoipBridge.outgoingRingtoneRelease
+      if (VoipBridge.outgoingRingtone !== ringtone) return
+      const player = await media.createAVPlayer()
+      if (VoipBridge.outgoingRingtone !== ringtone) { await player.release(); return }
+      ringtone.player = player
+      player.on('error', fail)
+      player.on('stateChange', state => {
+        if (VoipBridge.outgoingRingtone !== ringtone) return
+        if (VoipBridge.current?.callId !== id || VoipBridge.current.state !== 'ringing') {
+          VoipBridge.stopOutgoingRingtone(id); return
+        }
+        try {
+          if (state === 'initialized') {
+            player.audioRendererInfo = { usage: call.mediaType === 'video' ?
+              audio.StreamUsage.STREAM_USAGE_VIDEO_COMMUNICATION : audio.StreamUsage.STREAM_USAGE_VOICE_COMMUNICATION, rendererFlags: 0 }
+            player.prepare().catch(fail)
+          } else if (state === 'prepared') {
+            if (call.expiresAt <= Date.now()) { VoipBridge.stopOutgoingRingtone(id); return }
+            player.loop = true
+            player.play().catch(fail)
+          }
+        } catch (error) { fail(error as BusinessError) }
+      })
+      const descriptor = context.resourceManager.getRawFdSync(source)
+      ringtone.closeSource = () => context.resourceManager.closeRawFdSync(source)
+      player.fdSrc = descriptor
+    } catch (error) { fail(error as BusinessError) }
+  }
+  private static stopOutgoingRingtone(id: string = ''): void {
+    const ringtone = VoipBridge.outgoingRingtone
+    if (!ringtone || (id.length > 0 && ringtone.callId !== id)) return
+    VoipBridge.outgoingRingtone = null
+    if (ringtone.timer >= 0) clearTimeout(ringtone.timer)
+    const player = ringtone.player
+    if (!player) { ringtone.closeSource?.(); return }
+    VoipBridge.outgoingRingtoneRelease = Promise.resolve().then(() => player.release()).finally(() => {
+      ringtone.closeSource?.()
+    }).catch((error: BusinessError): void => {
+      VoipBridge.traceIncoming(`outgoingRingtoneReleaseFailed code=${error.code}`, ringtone.callId)
+    })
+  }
   private static stopIncomingRingtone(nativeId: string): void {
     const ringtone = VoipBridge.incomingRingtone
     if (!ringtone || ringtone.nativeId !== nativeId) return
@@ -1385,6 +1454,7 @@ export class VoipBridge {
   }
   static finish(reason: string = '', notifyRemote: boolean = true): void {
     VoipBridge.clearPendingIncoming()
+    VoipBridge.stopOutgoingRingtone()
     VoipBridge.pendingVideoAnswer = ''
     const call = VoipBridge.current
     if (notifyRemote && call && VoipBridge.business()) VoipBridge.notifyBusinessEnd(call, reason)

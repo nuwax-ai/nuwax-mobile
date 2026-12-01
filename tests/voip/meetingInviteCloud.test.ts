@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { describe, expect, it, vi } from 'vitest';
+import { getMeetingInviteCloudUrl, getImPushEnvironment } from '../../constants/config.uts';
 
 const { handleMeetingRequest, readMeetingRequest } = createRequire(import.meta.url)('../../uniCloud-alipay/cloudfunctions/push-send-test/meeting.js');
 const space = 'env-00jy72x2l4nj';
@@ -51,15 +52,34 @@ function fixture() {
 }
 
 describe('App meeting invitation cloud entry', () => {
-  it('requires a login and accepts HTTP requests in the test cloud only', async () => {
+  it('uses the test cloud only for the test origin and production for other domains', () => {
+    const test = 'https://testagent.xspaceagi.com';
+    expect(getImPushEnvironment(test)).toBe('test');
+    expect(getMeetingInviteCloudUrl(test)).toBe('https://env-00jy72x2l4nj.dev-hz.cloudbasefunction.cn/push-send-test');
+    for (const origin of ['https://agent.nuwax.com', 'https://company.example']) {
+      expect(getImPushEnvironment(origin)).toBe('production');
+      expect(getMeetingInviteCloudUrl(origin)).toBe('https://env-00jy6ydc5dxi.dev-hz.cloudbasefunction.cn/push-send');
+    }
+    expect(getMeetingInviteCloudUrl('')).toBe('');
+  });
+
+  it('requires a login and routes each cloud space to its own IM origin', async () => {
     const { doRequest, request } = fixture();
     const body = { meetingAction: 'send' };
     expect(readMeetingRequest({ httpMethod: 'POST', body: JSON.stringify(body) })).toEqual(body);
     expect(readMeetingRequest({ httpMethod: 'POST', body: '{"type":"voip"}' })).toBeNull();
     expect(readMeetingRequest({ body: JSON.stringify(body) })).toBeNull();
-    expect((await doRequest('sender', body, 'other-space')).errCode).toBe(503);
-    expect(request).not.toHaveBeenCalled();
-    expect((await doRequest('random', body)).errCode).toBe(401);
+    vi.stubEnv('NUWAX_IM_ORIGIN', '');
+    try {
+      expect((await doRequest('random', body)).errCode).toBe(401);
+      expect((await doRequest('random', body, 'env-00jy6ydc5dxi')).errCode).toBe(401);
+      expect(request.mock.calls.map(([url]) => url)).toEqual([
+        'https://testagent.xspaceagi.com/api/instant-message/users/me',
+        'https://agent.nuwax.com/api/instant-message/users/me',
+      ]);
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it('binds the iPhone only after proof arrives through the destination CID', async () => {

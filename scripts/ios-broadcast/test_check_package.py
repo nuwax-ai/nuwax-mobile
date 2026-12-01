@@ -8,14 +8,19 @@ import check_package as audit
 
 
 class PackageAuditTests(unittest.TestCase):
-    def fixture(self, path, missing_extension=False, group=True, team='TEAM', version='141'):
+    def fixture(self, path, missing_extension=False, group=True, team='TEAM', version='141',
+                nested_process_mode=False):
         host = dict(CFBundleIdentifier='com.nuwax.app', CFBundleVersion='141',
                     CFBundleShortVersionString='1.4.1', RTCAppGroupIdentifier='group.com.nuwax.app',
                     RTCScreenSharingExtension='com.nuwax.app.broadcast')
         ext = dict(host, CFBundleIdentifier='com.nuwax.app.broadcast', CFBundleVersion=version,
                    CFBundleExecutable='MeetingBroadcast', NSExtension={
                        'NSExtensionPointIdentifier': 'com.apple.broadcast-services-upload',
-                       'NSExtensionPrincipalClass': 'MeetingBroadcast.SampleHandler'})
+                       'NSExtensionPrincipalClass': 'MeetingBroadcast.SampleHandler',
+                       'RPBroadcastProcessMode': 'RPBroadcastProcessModeSampleBuffer'})
+        if nested_process_mode:
+            config = ext['NSExtension']
+            config['NSExtensionAttributes'] = {'RPBroadcastProcessMode': config.pop('RPBroadcastProcessMode')}
         def profile(bundle, team):
             return dict(TeamIdentifier=[team], ExpirationDate=datetime.utcnow() + timedelta(days=7),
                         Entitlements={'application-identifier': team + '.' + bundle,
@@ -35,7 +40,8 @@ class PackageAuditTests(unittest.TestCase):
             path = Path(directory) / 'fixture.ipa'
             for options, expected in [({}, None), ({'missing_extension': True}, '未嵌入'),
                                       ({'group': False}, '未授权共享'), ({'team': 'OTHER'}, 'Team 不一致'),
-                                      ({'version': '140'}, '版本不一致')]:
+                                      ({'version': '140'}, '版本不一致'),
+                                      ({'nested_process_mode': True}, 'NSExtension 下的 RPBroadcastProcessMode')]:
                 with self.subTest(options=options):
                     self.fixture(path, **options)
                     before = path.read_bytes()

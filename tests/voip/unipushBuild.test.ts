@@ -94,6 +94,14 @@ with tempfile.TemporaryDirectory(prefix='voip-push-build-') as directory:
     assert (root / VIVO_RECEIVER_FILE).is_file()
     assert (root / 'app/build.gradle').read_text().count('com.assist-v3:vivo:3.3.0') == 1
     os.environ.pop('NUWAX_ANDROID_VOIP_RELEASE_ORIGIN')
+    os.environ['NUWAX_ANDROID_VIVO_VOIP'] = '1'
+    runpy.run_path(entry, run_name='__main__')
+    app = ET.parse(manifest).getroot().find('application')
+    entries = {n.get(ANDROID+'name') for n in app.findall('meta-data')}
+    assert 'nuwax.voip.releaseApiOrigin' not in entries and 'nuwax.voip.qaApiOrigin' not in entries
+    assert [r.get(ANDROID+'name') for r in app.findall('receiver')] == names
+    assert (root / VIVO_RECEIVER_FILE).is_file()
+    os.environ.pop('NUWAX_ANDROID_VIVO_VOIP')
     runpy.run_path(entry, run_name='__main__')
     app = ET.parse(manifest).getroot().find('application')
     assert not app.findall('receiver') and not (root / VIVO_RECEIVER_FILE).exists()

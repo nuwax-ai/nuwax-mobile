@@ -11,6 +11,7 @@ from pathlib import Path, PurePosixPath
 
 ROOT = Path(__file__).resolve().parents[2]
 PLUGIN = Path('uni_modules/nuwax-livekit/utssdk/app-ios')
+SAMPLE_BUFFER_MODE = 'RPBroadcastProcessModeSampleBuffer'
 
 
 def decode_profile(raw):
@@ -33,11 +34,22 @@ def check_profile(profile, bundle, group, errors, label):
     return profile.get('TeamIdentifier', [])
 
 
-def check_pair(host, extension, errors):
-    if extension.get('NSExtension', {}).get('NSExtensionPointIdentifier') != 'com.apple.broadcast-services-upload':
+def check_broadcast_extension(extension):
+    errors = []
+    config = extension.get('NSExtension', {})
+    if not isinstance(config, dict):
+        return ['扩展 NSExtension 必须是字典']
+    if config.get('NSExtensionPointIdentifier') != 'com.apple.broadcast-services-upload':
         errors.append('扩展不是 Broadcast Upload Extension')
-    if not extension.get('NSExtension', {}).get('NSExtensionPrincipalClass'):
+    if not config.get('NSExtensionPrincipalClass'):
         errors.append('扩展缺少 SampleHandler 入口')
+    if config.get('RPBroadcastProcessMode') != SAMPLE_BUFFER_MODE:
+        errors.append('扩展 NSExtension 下的 RPBroadcastProcessMode 必须为 RPBroadcastProcessModeSampleBuffer')
+    return errors
+
+
+def check_pair(host, extension, errors):
+    errors.extend(check_broadcast_extension(extension))
     if extension.get('RTCAppGroupIdentifier') != host.get('RTCAppGroupIdentifier'):
         errors.append('主 App 与扩展的 App Group 不一致')
     for key in ['CFBundleVersion', 'CFBundleShortVersionString']:

@@ -19,7 +19,7 @@ import java.util.concurrent.TimeUnit
 class MeetingScreenShareKeepAliveProcessor : NoDropVideoProcessor(), AutoCloseable {
   private val frameLock = Any()
   private var videoSink: VideoSink? = null
-  private var lastBuffer: VideoFrame.Buffer? = null
+  private var lastBuffer: VideoFrame.I420Buffer? = null
   private var lastRotation = 0
   private var lastSourceFrameAtNs = 0L
   private var captureRunning = false
@@ -52,15 +52,18 @@ class MeetingScreenShareKeepAliveProcessor : NoDropVideoProcessor(), AutoCloseab
   }
 
   override fun onFrameCaptured(frame: VideoFrame) {
+    // SurfaceTextureHelper cannot deliver the next frame while its texture is retained.
+    // Cache the CPU buffer and deliver the original frame to the normal encoder path.
+    val buffer = frame.buffer.toI420()
     val sink = synchronized(frameLock) {
-      // Capturer shutdown and its final frame can race. Never retain a late frame after close.
-      if (closed) return
-      frame.buffer.retain()
+      if (closed || !captureRunning) {
+        buffer?.release()
+        return
+      }
       lastBuffer?.release()
-      lastBuffer = frame.buffer
+      lastBuffer = buffer
       lastRotation = frame.rotation
       lastSourceFrameAtNs = System.nanoTime()
-      captureRunning = true
       videoSink
     }
     sink?.onFrame(frame)

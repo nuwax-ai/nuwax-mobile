@@ -116,6 +116,8 @@ export class VoipBridge {
   static connected = false
   static reconnecting = false
   static peerReady = false
+  /** 对端已进房。智能体不实现三端私有的 media-ready 包，进房是它唯一可观测的就绪信号。 */
+  static peerJoined = false
   static microphone = true
   static speakerEnabled = false
   static audioRoute = ''
@@ -759,7 +761,7 @@ export class VoipBridge {
     })
   }
   static async connect(call: CallData): Promise<void> {
-    VoipBridge.mediaId = call.callId; VoipBridge.connected = false; VoipBridge.peerReady = false; VoipBridge.readySent = false
+    VoipBridge.mediaId = call.callId; VoipBridge.connected = false; VoipBridge.peerReady = false; VoipBridge.peerJoined = false; VoipBridge.readySent = false
     if (call.mediaType !== 'video') VoipBridge.camera = false
     const run = VoipBridge.generation
     VoipBridge.traceIncoming('mediaCredentialsStarting', call.callId)
@@ -815,6 +817,26 @@ export class VoipBridge {
       VoipBridge.emit('error', 'CALL_MEDIA_COMMAND_FAILED')
     })
   }
+  /**
+   * 本地已连上、且对端出现任意一路就绪信号时进入通话态。
+   *
+   * <p>★对端进房（peerParticipantConnected）同样算就绪，与 PC 侧 remoteCount &gt; 0 的判定对齐：
+   * 智能体不实现三端私有的 media-ready 数据包，它的 TTS 音频也要等开口才订阅得到；
+   * 若继续只认 media-ready，原生页会一直停在「连接中」而实际已经互通。
+   * 幂等：真 media-ready 先到时不会重复上报系统状态或重复发 ready。
+   */
+  static promoteMediaReady(): void {
+    const call = VoipBridge.current
+    if (!call || !VoipBridge.connected || !(VoipBridge.peerReady || VoipBridge.peerJoined)) return
+    if (!VoipBridge.peerReady) {
+      VoipBridge.peerReady = true
+      VoipBridge.emit('peerMediaReady')
+    }
+    if (VoipBridge.readySent) return
+    VoipBridge.readySent = true
+    VoipBridge.reportState(voipCall.VoipCallState.VOIP_CALL_STATE_ACTIVE, VoipBridge.nativeId, call.mediaType)
+    VoipBridge.action('ready')
+  }
   static mediaEvent(raw: string): void {
     try {
       const event = JSON.parse(raw) as MediaEvent
@@ -833,10 +855,15 @@ export class VoipBridge {
       }
       const call = VoipBridge.current
       if (!call || event.callId !== call.callId) return
-      if (event.type === 'peerParticipantConnected' && call.callerId === VoipBridge.configuration?.userId && call.state === 'ringing') {
-        // Match PC: a remote participant joining ends the ringing phase; media-ready still gates the call clock.
-        const next = VoipBridge.parse(JSON.stringify(call)); next.version++; next.state = 'active'
-        VoipBridge.adopt(next)
+      if (event.type === 'peerParticipantConnected') {
+        // Match PC: a remote participant joining ends the ringing phase, and for peers that never send
+        // media-ready (agents) it is also the only readiness signal — promote it to a connected call here.
+        VoipBridge.peerJoined = true
+        if (call.callerId === VoipBridge.configuration?.userId && call.state === 'ringing') {
+          const next = VoipBridge.parse(JSON.stringify(call)); next.version++; next.state = 'active'
+          VoipBridge.adopt(next)
+        }
+        VoipBridge.promoteMediaReady()
       }
       if (event.type === 'connected') {
         const firstConnection = !VoipBridge.connected
@@ -852,6 +879,8 @@ export class VoipBridge {
           }
         })
         VoipBridge.syncOutgoingRingtone()
+        // The peer may have joined before this device finished connecting.
+        VoipBridge.promoteMediaReady()
       }
       if (event.type === 'reconnecting') VoipBridge.reconnecting = true
       if (event.type === 'peerMediaReady') VoipBridge.peerReady = true
@@ -860,17 +889,16 @@ export class VoipBridge {
       if (event.type === 'remoteEnded') { VoipBridge.finish('remoteEnded', false); return }
       if (event.type === 'disconnected' || (event.type === 'error' && event.fatal !== false)) { VoipBridge.finish('disconnected'); return }
       VoipBridge.emit(event.type, event.code, undefined, '', event.enabled)
-      if (VoipBridge.current?.callId === call.callId && VoipBridge.connected && VoipBridge.peerReady && !VoipBridge.readySent) {
-        VoipBridge.readySent = true
-        VoipBridge.reportState(voipCall.VoipCallState.VOIP_CALL_STATE_ACTIVE, VoipBridge.nativeId, call.mediaType)
-        VoipBridge.action('ready')
-      }
+      if (VoipBridge.current?.callId === call.callId) VoipBridge.promoteMediaReady()
     } catch (_) { VoipBridge.emit('error', 'CALL_INVALID_MEDIA_EVENT') }
   }
   static async outgoing(call: CallData): Promise<void> {
     const id = util.generateRandomUUID(), run = VoipBridge.generation
     VoipBridge.nativeId = id
-    const picture = await image.createPixelMap(new Uint8Array([61, 89, 139, 255]).buffer, { size: { width: 1, height: 1 }, pixelFormat: image.PixelMapFormat.RGBA_8888 })
+    // 系统横幅头像＝被叫方头像：受保护地址（/api/f/）必须带 Bearer 拉取，拿不到再退回 1×1 纯色占位
+    // （只给占位图时系统只会画被叫名首字圆，见真机截图）。主叫上报要快，头像预算压到 1s。
+    const avatar = await VoipBridge.loadCallAvatar(call.calleeAvatar ?? '', 96, 1000).catch((): image.PixelMap | null => null)
+    const picture = avatar ?? await image.createPixelMap(new Uint8Array([61, 89, 139, 255]).buffer, { size: { width: 1, height: 1 }, pixelFormat: image.PixelMapFormat.RGBA_8888 })
     try {
       if (run !== VoipBridge.generation || VoipBridge.current?.callId !== call.callId) return
       const result = await voipCall.reportOutgoingCall({ callId: id, voipCallType: call.mediaType === 'video' ? voipCall.VoipCallType.VOIP_CALL_VIDEO : voipCall.VoipCallType.VOIP_CALL_VOICE,
@@ -971,7 +999,12 @@ export class VoipBridge {
   static avatarAddress(raw: string, baseUrl: string): string {
     const avatar = raw.trim()
     const address = avatar.startsWith('/') && VoipBridge.avatarReference(avatar) ? baseUrl.replace(/\/$/, '') + avatar : avatar
-    return /^https:\/\/[A-Za-z0-9.-]+(?::[0-9]{1,5})?\/[^\s\\]+$/.test(address) ? address : ''
+    if (/^https:\/\/[A-Za-z0-9.-]+(?::[0-9]{1,5})?\/[^\s\\]+$/.test(address)) return address
+    // 开发/联调环境的服务端是 http：只放行与配置同源的头像，避免把 Bearer 发给第三方。
+    const base = baseUrl.replace(/\/$/, '')
+    if (VoipBridge.configuration?.development === true && base.length > 0 && address.startsWith(base + '/') &&
+      !/[\s\\]/.test(address)) return address
+    return ''
   }
   /**
    * 通话页头像：受保护地址（/api/f/、/api/user/avatar/）必须带 Bearer 拉取再解码成 PixelMap。
@@ -979,7 +1012,7 @@ export class VoipBridge {
    *   只剩首字圆（鸿蒙拨打页实测）。与 Android VoipNativeCallView.loadPeerAvatar 同规则：只对
    *   同源受保护路径带 token，跨域地址一律不带，避免把登录凭据发给第三方。
    */
-  static async loadCallAvatar(reference: string, size: number = 208): Promise<image.PixelMap | null> {
+  static async loadCallAvatar(reference: string, size: number = 208, timeout: number = 4000): Promise<image.PixelMap | null> {
     const config = VoipBridge.configuration
     const address = VoipBridge.avatarAddress(reference, config?.apiBaseUrl ?? '')
     if (!config || !address) return null
@@ -991,7 +1024,7 @@ export class VoipBridge {
       if (protectedPath) header['Authorization'] = `Bearer ${config.accessToken}`
       const response = await connection.request(address, {
         method: http.RequestMethod.GET, header, expectDataType: http.HttpDataType.ARRAY_BUFFER,
-        connectTimeout: 4000, readTimeout: 4000, maxLimit: 4 * 1024 * 1024, usingCache: false,
+        connectTimeout: timeout, readTimeout: timeout, maxLimit: 4 * 1024 * 1024, usingCache: false,
       })
       if (response.responseCode !== 200 || !(response.result instanceof ArrayBuffer)) return null
       const source = image.createImageSource(response.result)

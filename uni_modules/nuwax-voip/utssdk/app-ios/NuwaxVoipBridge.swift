@@ -38,6 +38,8 @@ import LiveKitClient
     private var room: Room?
     private var mediaId = ""
     private var connected = false, peerReady = false, readySent = false
+    // 对端已进房。智能体不实现三端私有的 media-ready 包，进房是它唯一可观测的就绪信号。
+    private var peerJoined = false
     private var microphone = true, camera = false, audioActive = false
     private var remoteVideo = false
     private var switchingCameraTrack: LocalVideoTrack?
@@ -777,7 +779,7 @@ import LiveKitClient
                   media == "audio" || (media == "video" && call["mediaType"] as? String == "video") else { return false }
             guard call["state"] as? String == "ringing", permissions(media) else { emit("error", ["code": "CALL_PERMISSION_REQUIRED"]); return false }
             project("connecting", media: call["mediaType"] as? String == "video" ? media : "audio"); return true
-        case "ready": if connected && peerReady { project("active") }; return true
+        case "ready": if connected && (peerReady || peerJoined) { project("active") }; return true
         case "end", "cancel", "reject", "busy":
             finish(action == "busy" ? "busy" : NuwaxVoipCallPolicy.endReason(action: action, state: wireString(call["state"]), callee: call["calleeId"] as? String == configuration["userId"] as? String)); return true
         default: return false
@@ -879,7 +881,7 @@ import LiveKitClient
     }
     private func connectMedia(_ value: [String: Any]) {
         guard let id = value["callId"] as? String, id != mediaId else { return }
-        mediaId = id; connected = false; peerReady = false; readySent = false
+        mediaId = id; connected = false; peerReady = false; peerJoined = false; readySent = false
         cancelRemoteLeft(); everHadRemote = false
         let run = generation
         let preferSpeaker = value["mediaType"] as? String == "video"
@@ -973,12 +975,14 @@ import LiveKitClient
             }
         }
     }
+    /// 对端进房同样算媒体就绪（与 PC 侧 remoteCount > 0 对齐）：智能体不发三端私有的
+    /// media-ready 包，TTS 音频也要等开口才订阅得到，只认 peerReady 会让界面一直停在「连接中」。
     private func maybeReady() {
-        if connected && peerReady && !readySent, let id = snapshot?["callId"] as? String {
-            readySent = true; let run = generation
-            if let system = callSystem { system.peerMediaReady(uuid: uuid(id)) }
-            Task { guard run == self.generation, self.snapshot?["callId"] as? String == id else { return }; _ = await self.action("ready") }
-        }
+        guard connected, peerReady || peerJoined, !readySent, let id = snapshot?["callId"] as? String else { return }
+        if !peerReady { peerReady = true; emit("peerMediaReady") }
+        readySent = true; let run = generation
+        if let system = callSystem { system.peerMediaReady(uuid: uuid(id)) }
+        Task { guard run == self.generation, self.snapshot?["callId"] as? String == id else { return }; _ = await self.action("ready") }
     }
     private func cancelRemoteLeft() {
         remoteLeftToken = nil; remoteLeftTask?.cancel(); remoteLeftTask = nil
@@ -1122,7 +1126,7 @@ import LiveKitClient
     private func releaseMedia() async {
         cameraPublicationTask?.cancel(); cameraPublicationTask = nil
         let old = room; room = nil; switchingCameraTrack = nil; refreshViews()
-        connected = false; peerReady = false; await old?.disconnect()
+        connected = false; peerReady = false; peerJoined = false; await old?.disconnect()
     }
     fileprivate func finish(_ reason: String = "", notifyRemote: Bool = true) {
         trace("call ending reason=\(reason.isEmpty ? "remoteState" : reason)")
@@ -1158,7 +1162,7 @@ import LiveKitClient
         }
         if !reason.isEmpty { emit("localEnded", ["reason": reason]) }
         snapshot = nil; appManagedCallID = nil; pendingAppAnswerMedia = nil
-        connected = false; peerReady = false; readySent = false
+        connected = false; peerReady = false; peerJoined = false; readySent = false
         visibleCallPageID = nil
         updateProximity()
     }
@@ -1663,7 +1667,7 @@ import LiveKitClient
 
 extension NuwaxVoipBridge: RoomDelegate {
     public nonisolated func room(_ room: Room, participantDidConnect participant: RemoteParticipant) {
-        DispatchQueue.main.async { if self.room === room { self.everHadRemote = true; self.observeRemotePresence(room); self.announceMediaReady() } }
+        DispatchQueue.main.async { if self.room === room { self.everHadRemote = true; self.peerJoined = true; self.observeRemotePresence(room); self.announceMediaReady(); self.maybeReady() } }
     }
     public nonisolated func room(_ room: Room, participant: RemoteParticipant?, didReceiveData data: Data, forTopic topic: String, encryptionType: EncryptionType) {
         guard participant != nil else { return }

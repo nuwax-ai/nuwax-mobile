@@ -87,6 +87,15 @@ describe('VoIP feature integration boundary', () => {
     expect(manager).toContain('hideHandledMeetingInviteBanner(msgId, inviteId);');
   });
 
+  it('lets every native host reuse an agent invitation pre-sent by the UTS layer', () => {
+    const android = read('uni_modules/nuwax-voip/utssdk/app-android/src/com/nuwax/voip/VoipBridge.kt');
+    const ios = read('uni_modules/nuwax-voip/utssdk/app-ios/NuwaxVoipBridge.swift');
+    const harmony = read('uni_modules/nuwax-voip/utssdk/app-harmony/VoipBridge.ets');
+    expect(android).toContain('if (call.optString("msgId").isNotEmpty()) return@withContext');
+    expect(ios).toContain('if !wireString(call["msgId"]).isEmpty { return }');
+    expect(harmony).toContain('if (call.msgId) return');
+  });
+
   it('skips iOS system presentation for foreground meetings only when PushKit permits it', () => {
     const bridge = read('uni_modules/nuwax-voip/utssdk/app-ios/NuwaxVoipBridge.swift');
     expect(bridge).toContain('receiveVoipPush(payload, mustReport: true, completion: completion)');

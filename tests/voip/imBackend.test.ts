@@ -42,31 +42,14 @@ describe('actual IM backend adapter', () => {
     await expect(createImVoipCall(conv, 'video', 'c1')).rejects.toThrow('CALL_MEDIA_UNSUPPORTED');
     expect(f.request).not.toHaveBeenCalled();
   });
-  it('sends an agent voice invitation immediately after room creation with the native retry idempotency key', async () => {
-    const sentAt = 1_700_000_000_000;
-    vi.spyOn(Date, 'now').mockReturnValue(sentAt + 250);
+  it('waits for native RTC join before sending an agent voice invitation', async () => {
     f.detail.mockResolvedValue({ code: '0000', data: { convType: 1, peerUserId: peer, peerName: 'Agent', peerSubjectType: 2 } });
     f.contacts.mockResolvedValue({ code: '0000', data: { items: [] } });
-    f.request
-      .mockResolvedValueOnce({ code: '0000', data: { name: 'created-room' } })
-      .mockResolvedValueOnce({ code: '0000', data: { msgId: '1987654321098765999', sendTime: sentAt } });
+    f.request.mockResolvedValueOnce({ code: '0000', data: { name: 'created-room' } });
     const call = await createImVoipCall(conv, 'audio', 'call-agent-1');
-    expect(call).toMatchObject({ msgId: '1987654321098765999', mediaType: 'audio', state: 'ringing' });
-    expect(call.expiresAt).toBe(sentAt + 60000);
-    expect(f.request).toHaveBeenCalledTimes(2);
-    const invitation = f.request.mock.calls[1][0];
-    expect(invitation).toMatchObject({ url: '/api/instant-message/messages', method: 'POST', suppressErrorToast: true, timeout: 3000 });
-    expect(invitation.data).toContain(`"convId":${conv}`);
-    expect(JSON.parse(invitation.data)).toMatchObject({
-      msgType: 'voip', clientMsgId: 'call-agent-1', deviceId: 'physical-device',
-      body: { callId: 'call-agent-1', mediaType: 'audio', roomName: call.roomName },
-    });
-  });
-  it('falls back to the native post-join invitation when the early agent invitation fails', async () => {
-    f.detail.mockResolvedValue({ code: '0000', data: { convType: 1, peerUserId: peer, peerName: 'Agent', peerSubjectType: 2 } });
-    f.contacts.mockResolvedValue({ code: '0000', data: { items: [] } });
-    f.request.mockResolvedValueOnce({ code: '0000', data: { name: 'created-room' } }).mockRejectedValueOnce(new Error('timeout'));
-    await expect(createImVoipCall(conv, 'audio', 'call-agent-2')).resolves.toMatchObject({ msgId: '', state: 'ringing' });
+    expect(call).toMatchObject({ msgId: '', mediaType: 'audio', state: 'ringing' });
+    expect(f.request).toHaveBeenCalledTimes(1);
+    expect(f.request).toHaveBeenLastCalledWith(expect.objectContaining({ url: '/api/instant-message/meetings/rtc/rooms' }));
   });
   it('uses an explicit non-human contact type when conversation detail lacks the subject type', async () => {
     f.detail.mockResolvedValue({ code: '0000', data: { convType: 1, peerUserId: peer, peerName: 'Agent' } });

@@ -752,8 +752,6 @@ import LiveKitClient
         guard let call = snapshot else { return }
         let settings = configuration, run = generation
         if call["callerId"] as? String == configuration["userId"] as? String {
-            // Agent calls may already have sent the idempotent invitation from UTS while native media prepares.
-            if !wireString(call["msgId"]).isEmpty { return }
             let result = try await request("/api/instant-message/messages", body: ["convId": wireString(call["convId"]), "deviceId": configuration["deviceId"] as? String ?? "", "clientMsgId": wireString(call["callId"]), "msgType": "voip", "body": ["callId": wireString(call["callId"]), "roomName": wireString(call["roomName"]), "mediaType": wireString(call["mediaType"])]], absolute: true, captured: settings)
             guard run == generation, snapshot?["callId"] as? String == call["callId"] as? String else { var late = call; late["msgId"] = wireString(result["msgId"]); notifyBusinessEnd(late, reason: "cancel", captured: settings); return }
             if var next = snapshot {

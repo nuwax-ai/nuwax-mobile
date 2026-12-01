@@ -1,0 +1,1 @@
+import"./index-CGlaTz4D.js";const e=new class{constructor(){this.localAgentList=[],this.searchPlaceholder="",this.pendingHomeAgentTargetId=0,this.pendingHomeAgentName="",this.pendingHomeAgentIcon="",this.pendingPinnedProject=null}};export{e as a};

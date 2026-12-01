@@ -1,6 +1,7 @@
 import { webview } from '@kit.ArkWeb'
 import { abilityAccessCtrl } from '@kit.AbilityKit'
 import { runningLock } from '@kit.BasicServicesKit'
+import { window } from '@kit.ArkUI'
 import { VoipBridge } from '@uni_modules/nuwax-voip'
 
 class CallProximityLock {
@@ -83,6 +84,7 @@ struct NuwaxVoipMedia {
   @State private avatar: string = ''
   @State private avatarFailed: boolean = false
   @State private revision: number = 0
+  @State private previewTop: number = 64
   private listener: () => void = () => { this.refreshCall() }
 
   aboutToAppear(): void {
@@ -94,6 +96,12 @@ struct NuwaxVoipMedia {
 
   onPageShow(): void {
     this.visible = true
+    const context = VoipBridge.mediaContext
+    if (context) window.getLastWindow(context).then(current => {
+      if (!this.visible || VoipBridge.mediaContext !== context) return
+      const inset = current.getWindowAvoidArea(window.AvoidAreaType.TYPE_SYSTEM).topRect.height
+      this.previewTop = Math.max(0, 64 - this.getUIContext().px2vp(inset))
+    }).catch(() => {})
     VoipBridge.refreshAudioRoute()
     this.refreshCall()
     if (this.timer < 0) this.timer = setInterval(() => {
@@ -420,6 +428,22 @@ struct NuwaxVoipMedia {
         Blank()
         this.callDock()
       }.width('100%').height('100%')
+      if (this.showVideo() && VoipBridge.camera && VoipBridge.remoteVideo) {
+        Column() {
+          Row() {
+            Blank()
+            Button({ type: ButtonType.Normal, stateEffect: false }) {}
+              .width(94).height(138).padding(0).backgroundColor(Color.Transparent)
+              .accessibilityText(this.label('swapVideo'))
+              .onClick(() => {
+                const call = VoipBridge.current
+                if (call) VoipBridge.media(JSON.stringify({ op: 'swapVideo', callId: call.callId }))
+              })
+          }.width('100%').padding({ top: this.previewTop, right: 16 })
+          Blank()
+        }.width('100%').height('100%').expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
+          .hitTestBehavior(HitTestMode.Transparent)
+      }
     }.width('100%').height('100%')
   }
 }

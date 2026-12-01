@@ -1785,20 +1785,18 @@ object VoipBridge {
     }
 
     private fun postCallNotification(ctx: Context, id: String, incoming: Boolean, visible: Boolean, forceBanner: Boolean) {
-        // Once the call page is visible, its CallStyle drops the full-screen Intent.
-        // Post it through the phoneCall foreground service so the system accepts it.
         if (incoming && !visible && (forceBanner || Build.VERSION.SDK_INT >= 31)) {
-            try {
-                val manager = NotificationManagerCompat.from(ctx)
-                val alert = notification(ctx, forceBanner = forceBanner)
-                try { manager.notify(9090, alert) }
-                catch (ex: IllegalArgumentException) {
-                    if (alert.fullScreenIntent == null) throw ex
-                    manager.notify(9090, notification(ctx, forceBanner = true))
+            if (current?.optString("scene") != "meeting") {
+                // Telecom requires a CallStyle notification within five seconds. The phoneCall
+                // service can post that style even when the banner has no full-screen intent.
+                try {
+                    VoipCallService.show(ctx, id, forceBanner)
+                    return
+                } catch (_: RuntimeException) {
+                    trace("incoming call foreground service unavailable")
                 }
-                trace("incoming call notification posted")
             }
-            catch (_: Exception) { incomingNotifications.reset(); trace("incoming call notification failed") }
+            postStandaloneIncomingNotification(ctx, forceBanner)
             return
         }
         try { VoipCallService.show(ctx, id) }
@@ -1809,6 +1807,29 @@ object VoipBridge {
             catch (_: Exception) { incomingNotifications.reset(); trace("call notification failed") }
         }
         catch (_: Exception) { incomingNotifications.reset(); trace("call service failed") }
+    }
+
+    private fun postStandaloneIncomingNotification(ctx: Context, forceBanner: Boolean) {
+        try {
+            val manager = NotificationManagerCompat.from(ctx)
+            val alert = notification(ctx, forceBanner = forceBanner)
+            try { manager.notify(9090, alert) }
+            catch (ex: IllegalArgumentException) {
+                if (alert.fullScreenIntent == null) throw ex
+                manager.notify(9090, notification(ctx, forceBanner = true))
+            }
+            trace("incoming call notification posted")
+        } catch (_: Exception) {
+            incomingNotifications.reset()
+            trace("incoming call notification failed")
+        }
+    }
+
+    internal fun onCallForegroundNotificationFailed(ctx: Context, id: String) {
+        val call = current ?: return
+        if (call.optString("callId") == id && isRingingIncoming(call) && !callUiVisible(id)) {
+            postStandaloneIncomingNotification(ctx, forceBanner = true)
+        }
     }
     internal fun hasSystemCall() = current != null && (control != null || current?.optString("scene") == "meeting")
     private fun microphonePermission() = context?.let {
@@ -2423,7 +2444,8 @@ object VoipBridge {
 
     internal fun takeReplacedIncomingAlert(callId: String) = incomingNotifications.takeReplacedAlert(callId)
 
-    internal fun notification(ctx: Context, useServiceRingtone: Boolean = false, forceBanner: Boolean = false): Notification {
+    internal fun notification(ctx: Context, useServiceRingtone: Boolean = false, forceBanner: Boolean = false,
+                              foregroundService: Boolean = false): Notification {
         ensureNotificationChannels(ctx)
         val s = current ?: JSONObject()
         val incoming = isRingingIncoming(s)
@@ -2475,7 +2497,7 @@ object VoipBridge {
             .setPriority(priority).setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
             .setOngoing(true).setOnlyAlertOnce(!incoming)
         if (avatar != null) builder.setLargeIcon(avatar)
-        if (incoming && (meeting || (alert && !fullScreen))) {
+        if (incoming && (meeting || (alert && !fullScreen && !foregroundService))) {
             // A banner without a full-screen intent must be postable without a foreground service.
             builder.addPerson(person)
                 .addAction(android.R.drawable.ic_menu_close_clear_cancel, label(if (meeting) "meetingIgnore" else "reject"), intent("reject"))
@@ -2529,15 +2551,23 @@ class VoipCallService : Service() {
         if (channel != null && VoipBridge.takeReplacedIncomingAlert(callId)) {
             getSystemService(NotificationManager::class.java).cancel(9090)
         }
-        publishForeground(useServiceRingtone = channel != null)
+        val forceBanner = intent?.getBooleanExtra("forceBanner", false) == true
+        try {
+            publishForeground(useServiceRingtone = channel != null, forceBanner = forceBanner)
+        } catch (_: RuntimeException) {
+            stopSelf(startId)
+            VoipBridge.onCallForegroundNotificationFailed(this, callId)
+            return START_NOT_STICKY
+        }
         if (channel == null) stopRinging()
-        else if (!startRinging(channel)) publishForeground(useServiceRingtone = false)
+        else if (!startRinging(channel)) publishForeground(useServiceRingtone = false, forceBanner = forceBanner)
         return START_NOT_STICKY
     }
 
     private fun publishForeground(useServiceRingtone: Boolean, microphone: Boolean = microphoneCaptureEnabled,
-                                  camera: Boolean = cameraCaptureEnabled) {
-        val notification = VoipBridge.notification(this, useServiceRingtone = useServiceRingtone)
+                                  camera: Boolean = cameraCaptureEnabled, forceBanner: Boolean = false) {
+        val notification = VoipBridge.notification(this, useServiceRingtone = useServiceRingtone,
+            forceBanner = forceBanner, foregroundService = true)
         if (Build.VERSION.SDK_INT >= 29) {
             var types = ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL
             if (Build.VERSION.SDK_INT >= 30) {
@@ -2585,7 +2615,10 @@ class VoipCallService : Service() {
         private var instance: VoipCallService? = null
         fun stopIncomingRingtone() { instance?.stopRinging() }
         fun removeNotification() { stopIncomingRingtone(); instance?.stopForeground(STOP_FOREGROUND_REMOVE) }
-        fun show(context: Context, id: String) { ContextCompat.startForegroundService(context, Intent(context, VoipCallService::class.java).putExtra("callId", id)) }
+        fun show(context: Context, id: String, forceBanner: Boolean = false) {
+            ContextCompat.startForegroundService(context, Intent(context, VoipCallService::class.java)
+                .putExtra("callId", id).putExtra("forceBanner", forceBanner))
+        }
         fun setCapture(callId: String, microphone: Boolean? = null, camera: Boolean? = null): Boolean {
             val service = instance?.takeIf { it.foregroundCallId == callId } ?: return false
             val micEnabled = microphone ?: service.microphoneCaptureEnabled

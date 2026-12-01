@@ -41,6 +41,16 @@ import { t } from "@/utils/i18n";
 
 export const voipRevision = ref<number>(0);
 export const voipError = ref<string>("");
+export const voipMediaWarnings = ref<string[]>([]);
+const mediaIssueDevices = ["localMicIssue", "localCameraIssue", "peerMicIssue", "peerCameraIssue"];
+const mediaIssueReasons = ["missing", "denied", "unreadable", "failed"];
+const mediaIssues = new Map<string, string>();
+
+function voipMediaIssueLabel(device: string): string {
+  const params = new Map<string, string | number>();
+  params.set("reason", "{reason}");
+  return t("Mobile.Voip." + device, params as Record<string, string | number>);
+}
 export const voipMicrophone = ref<boolean>(true);
 export const voipCamera = ref<boolean>(false);
 export const voipRemoteVideo = ref<boolean>(false);
@@ -330,7 +340,7 @@ function consumeNative(): void {
         voipSystemRingingOnly.value = next.state == "ringing" && event["systemRingingOnly"] === true;
         if (rejectIncomingDuringMeeting(next)) { voipRevision.value += 1; continue; }
         if (next.state != "ended") {
-          if (next.state == "connecting") voipCamera.value = next.mediaType == "video";
+          if (next.mediaType != "video") voipCamera.value = false;
           occupyAudio();
           if (next.calleeId == userId) {
             if (event["foregroundIncomingPage"] === true) {
@@ -423,6 +433,13 @@ function consumeNative(): void {
         if (type == "reconnecting") store.reconnecting = true;
         if (type == "microphone") voipMicrophone.value = event["enabled"] === true;
         if (type == "camera") voipCamera.value = event["enabled"] === true;
+        if (mediaIssueDevices.includes(type)) {
+          const code = `${event["code"] ?? ""}`;
+          if (mediaIssueReasons.includes(code)) {
+            mediaIssues.set(type, voipMediaIssueLabel(type).replace("{reason}", t("Mobile.Voip.mediaIssue_" + code)));
+          } else mediaIssues.delete(type);
+          voipMediaWarnings.value = mediaIssueDevices.map((device: string): string => mediaIssues.get(device) ?? "").filter((message: string): boolean => message.length > 0);
+        }
         if (type == "remoteVideo") voipRemoteVideo.value = event["enabled"] === true;
         if (type == "cameraSwitching") voipCameraSwitching.value = event["enabled"] === true;
         if (type == "speaker") voipSpeaker.value = event["enabled"] === true;
@@ -442,6 +459,7 @@ function consumeNative(): void {
 }
 
 function resetCallControls(): void {
+  mediaIssues.clear(); voipMediaWarnings.value = [];
   userSelectedAudioRoute = false;
   voipSystemRingingOnly.value = false;
   voipRemoteVideo.value = false;
@@ -543,8 +561,13 @@ export async function bootstrapVoip(): Promise<void> {
   config["incomingNotificationLabel"] = t("Mobile.Voip.notificationIncoming");
   config["ongoingNotificationLabel"] = t("Mobile.Voip.notificationOngoing");
   const labels = new UTSJSONObject();
-  const labelKeys = ["meetingInvitation", "meetingNumber", "meetingInvitedBy", "meetingJoin", "meetingIgnore", "meetingJoining", "meetingMinimize", "title", "audio", "video", "minimize", "mute", "unmute", "speaker", "earpiece", "speakerOn", "speakerOff", "switchedToEarpiece", "bluetooth", "headset", "cameraOff", "cameraOn", "switchCamera", "swapVideo", "hangup", "connecting", "reconnecting", "ended", "incoming", "dialing", "answerAudio", "answerVideo", "reject", "busyIncomingNotice", "permissionRequired", "permissionForeground", "testListenerTitle", "testListenerNotification", "testListenerStop"];
+  const labelKeys = ["meetingInvitation", "meetingNumber", "meetingInvitedBy", "meetingJoin", "meetingIgnore", "meetingJoining", "meetingMinimize", "title", "audio", "video", "minimize", "mute", "unmute", "speaker", "earpiece", "speakerOn", "speakerOff", "switchedToEarpiece", "bluetooth", "headset", "cameraOff", "cameraOn", "switchCamera", "swapVideo", "hangup", "connecting", "reconnecting", "ended", "incoming", "dialing", "answerAudio", "answerVideo", "reject", "busyIncomingNotice", "permissionRequired", "permissionForeground", "mediaConnectionFailed", "connectionTimeout", "interruptedEnd", "testListenerTitle", "testListenerNotification", "testListenerStop"];
   for (let i = 0; i < labelKeys.length; i++) labels[labelKeys[i]] = t("Mobile.Voip." + labelKeys[i]);
+  for (let i = 0; i < mediaIssueDevices.length; i++) labels[mediaIssueDevices[i]] = voipMediaIssueLabel(mediaIssueDevices[i]);
+  for (let i = 0; i < mediaIssueReasons.length; i++) {
+    const key = "mediaIssue_" + mediaIssueReasons[i];
+    labels[key] = t("Mobile.Voip." + key);
+  }
   // 会议忙线说明来自会议域文案（与 PC/应用内邀请条同一套 key）。
   labels["busyInCall"] = t("Mobile.Meeting.busyInCall");
   labels["finishCurrentMediaFirst"] = t("Mobile.Meeting.finishCurrentMediaFirst");
@@ -593,6 +616,13 @@ export async function voipCapabilities(convId: string): Promise<UTSJSONObject> {
   try { return await apiCallCapabilities(convId); } catch (_e) { return disabled; }
 }
 
+async function requestCallPermissions(mediaType: string, isCurrent: () => boolean): Promise<boolean> {
+  if (!await ensureVoipPermissions("audio")) return false;
+  // A video call can receive video even if the user keeps their own camera off.
+  if (mediaType == "video" && isCurrent()) await ensureVoipPermissions("video");
+  return true;
+}
+
 export async function startVoipCall(convId: string, mediaType: string): Promise<void> {
   traceCall("dial tapped");
   if (creating) { traceCall("dial already pending"); return; }
@@ -616,7 +646,7 @@ export async function startVoipCall(convId: string, mediaType: string): Promise<
     if (caps["enabled"] !== true || caps[mediaType] !== true) throw callFailure("CALL_MEDIA_UNSUPPORTED");
     occupyAudio();
     traceCall("permissions checking");
-    if (!await ensureVoipPermissions(mediaType)) throw callFailure("CALL_PERMISSION_REQUIRED");
+    if (!await requestCallPermissions(mediaType, (): boolean => epoch == store.epoch && operation == createSerial && !store.isBusy())) throw callFailure("CALL_PERMISSION_REQUIRED");
     traceCall("permissions granted");
     if (epoch != store.epoch || operation != createSerial || nativeScope.length == 0) return;
     if (meetingCallConflict()) throw callFailure("CALL_BUSY");
@@ -658,7 +688,8 @@ export async function answerVoipCall(mediaType: string): Promise<void> {
   answeringCallId = current.callId;
   try {
     occupyAudio();
-    const permitted = await ensureVoipPermissions(mediaType);
+    const permitted = await requestCallPermissions(mediaType, (): boolean =>
+      epoch == store.epoch && store.current?.callId == current.callId && store.current?.state == "ringing");
     if (epoch != store.epoch || store.current?.callId != current.callId || store.current?.state != "ringing") return;
     if (!permitted) { voipError.value = "CALL_PERMISSION_REQUIRED"; return; }
     // #ifdef APP-HARMONY

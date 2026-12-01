@@ -1,8 +1,9 @@
 import { webview } from '@kit.ArkWeb'
 import { abilityAccessCtrl } from '@kit.AbilityKit'
 import { runningLock } from '@kit.BasicServicesKit'
-import { window } from '@kit.ArkUI'
+import { PiPWindow, window } from '@kit.ArkUI'
 import { VoipBridge } from '@uni_modules/nuwax-voip'
+import { HarmonyVideoPiP, HarmonyVideoPiPSurface } from '@uni_modules/nuwax-livekit'
 
 class CallProximityLock {
   private lock: runningLock.RunningLock | undefined
@@ -32,7 +33,13 @@ class CallProximityLock {
   }
 }
 
-class MediaProxy { postMessage(raw: string): void { VoipBridge.mediaEvent(raw) } }
+class MediaProxy {
+  private readonly pip: HarmonyVideoPiP
+
+  constructor(pip: HarmonyVideoPiP) { this.pip = pip }
+  postMessage(raw: string): void { VoipBridge.mediaEvent(raw) }
+  postPiPFrame(source: string): void { this.pip.postFrame(source) }
+}
 
 @Component
 struct NuwaxCallControl {
@@ -71,7 +78,12 @@ struct NuwaxCallControl {
 @Component
 struct NuwaxVoipMedia {
   private web: webview.WebviewController = new webview.WebviewController()
-  private proxy: MediaProxy = new MediaProxy()
+  private pip: HarmonyVideoPiP = new HarmonyVideoPiP(this.web, PiPWindow.PiPTemplateType.VIDEO_CALL, 216, 320,
+    (hidden: boolean) => VoipBridge.media(JSON.stringify({ op: 'background', hidden })))
+  private proxy: MediaProxy = new MediaProxy(this.pip)
+  private mediaVisibilityChanged: (foreground: boolean) => void = (foreground: boolean) => {
+    this.pip.setForeground(foreground)
+  }
   private timer = -1
   private closeTimer = -1
   private visible = false
@@ -90,6 +102,7 @@ struct NuwaxVoipMedia {
   aboutToAppear(): void {
     VoipBridge.controller = this.web
     VoipBridge.mediaReady = false
+    VoipBridge.mediaVisibilityChanged = this.mediaVisibilityChanged
     VoipBridge.listeners.push(this.listener)
     this.refreshCall()
   }
@@ -122,6 +135,8 @@ struct NuwaxVoipMedia {
 
   aboutToDisappear(): void {
     this.onPageHide()
+    if (VoipBridge.mediaVisibilityChanged === this.mediaVisibilityChanged) VoipBridge.mediaVisibilityChanged = undefined
+    this.pip.detach()
     VoipBridge.listeners = VoipBridge.listeners.filter(callback => callback !== this.listener)
   }
 
@@ -132,6 +147,8 @@ struct NuwaxVoipMedia {
 
   private refreshCall(): void {
     const call = VoipBridge.current
+    this.pip.setEnabled(call?.state === 'active' && call.mediaType === 'video' && VoipBridge.connected &&
+      (VoipBridge.camera || VoipBridge.remoteVideo))
     if (call) {
       this.cancelClose()
       if (this.displayedCallId !== call.callId) this.requestedAudioRoute = ''
@@ -392,6 +409,7 @@ struct NuwaxVoipMedia {
 
   build() {
     Stack({ alignContent: Alignment.Bottom }) {
+      HarmonyVideoPiPSurface({ pip: this.pip })
       Column()
         .width('100%').height('100%')
         .linearGradient({ direction: GradientDirection.Bottom, colors: [['#46534F', 0], ['#202827', 1]] })
@@ -401,7 +419,9 @@ struct NuwaxVoipMedia {
         .width('100%').height('100%').opacity(this.showVideo() ? 1 : 0)
         .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
         .javaScriptAccess(true).fileAccess(true).domStorageAccess(false).mediaPlayGestureAccess(false)
-        .javaScriptProxy({ object: this.proxy, name: 'NuwaxVoip', methodList: ['postMessage'], controller: this.web })
+        .javaScriptProxy({
+          object: this.proxy, name: 'NuwaxVoip', methodList: ['postMessage', 'postPiPFrame'], controller: this.web
+        })
         .onLoadIntercept(event => { return !event.data.getRequestUrl().startsWith('resource://') && !event.data.getRequestUrl().startsWith('file://') })
         .onPermissionRequest(event => {
           const context = VoipBridge.mediaContext, call = VoipBridge.current, config = VoipBridge.configuration

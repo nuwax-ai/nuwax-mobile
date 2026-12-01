@@ -1,4 +1,5 @@
 import { Room, RoomEvent, Track, ConnectionState } from 'livekit-client';
+import { createHarmonyPiP } from '../harmony-media-pip.mjs';
 
 export const MEDIA_READY_TOPIC = 'nuwax.voip.media-ready.v1';
 export function isPeerMediaReady(data, topic, callId) {
@@ -16,6 +17,13 @@ export function createMediaEngine(emit, root = document.body) {
   let cameraWork = Promise.resolve();
   const views = new Set();
   const notify = (type, extra = {}) => emit({ type, callId, ...extra });
+  const pip = createHarmonyPiP(() => {
+    const remote = [...remoteVideos].find(([publication]) => !publication.isMuted);
+    if (localPreview && (!localPrimary || !remote)) {
+      return { element: localPreview.element, mirror: !!localPreview.element.style.transform };
+    }
+    if (remote) return { track: remote[0].track, element: remote[1] };
+  }, frame => window.NuwaxVoip?.postPiPFrame?.(frame), 216, 320);
   const updateVideoLayout = () => {
     const remote = [...remoteVideos].find(([publication]) => !publication.isMuted)?.[1];
     if (localPrimary && (!localPreview || !remote)) {
@@ -67,6 +75,7 @@ export function createMediaEngine(emit, root = document.body) {
     }
   });
   const clear = async () => {
+    pip.stop();
     cameraRoom = null;
     cameraWork = Promise.resolve();
     removeLocalPreview();
@@ -229,11 +238,12 @@ export function createMediaEngine(emit, root = document.body) {
       else await next.disconnect();
     }
   }
-  return { execute, async startAudio() { await room?.startAudio(); }, room: () => room };
+  return { execute, pip, async startAudio() { await room?.startAudio(); }, room: () => room };
 }
 
 if (document.documentElement.dataset.native === 'true') {
   const engine = createMediaEngine(event => window.NuwaxVoip?.postMessage(JSON.stringify(event)), document.getElementById('media'));
+  window.nuwaxVideoPiP = engine.pip;
   window.nuwaxVoipMedia = { execute: raw => {
     const command = JSON.parse(raw);
     return engine.execute(command).catch(() => window.NuwaxVoip?.postMessage(JSON.stringify({ type: 'error', callId: command.callId, code: 'MEDIA_COMMAND_FAILED', fatal: false })));

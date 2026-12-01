@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 import JSON5 from 'json5';
 import { build } from 'esbuild';
 import { prepareVoipMedia } from './prepare-voip-media.mjs';
-import { pinVoiceQaBridge, stageVoiceQa, verifyVoiceQaTarget } from './voip-native/harmony-voice-qa/stage.mjs';
+import { pinVoiceQaBridge, stageVoiceQa, verifyVoiceQaTarget, wireMeetingTaskReturn } from './voip-native/harmony-voice-qa/stage.mjs';
 
 function prepareEntryAbility(source) {
   const marker = '// nuwax-voip-entry-hook';
@@ -67,7 +67,7 @@ const abilityPath = await realpath(resolve(entry, main.srcEntry ?? './ets/entrya
 if (!relative(entry, abilityPath).startsWith('ets' + sep)) throw new Error('EntryAbility must be inside the generated entry source directory');
 const abilitySource = (await readFile(abilityPath, 'utf8')).replace(
   "from '../../../../../uni_modules/nuwax-voip/utssdk/app-harmony/VoipBridge'", "from '@uni_modules/nuwax-voip'");
-const preparedAbility = prepareEntryAbility(abilitySource);
+const preparedAbility = wireMeetingTaskReturn(prepareEntryAbility(abilitySource));
 if (!voiceQaLibrary && preparedAbility.includes('VoipBridge.nativeVoiceStart = HarmonyNativeVoice.start')) {
   throw new Error('Generated QA output contains native voice. Supply NUWAX_HARMONY_VOICE_LIBRARY or regenerate the standard project.');
 }
@@ -75,6 +75,9 @@ const receiverOwners = config.module.abilities.filter(value => value.name !== 'E
 if (receiverOwners.length) throw new Error('Native push listener already belongs to another Ability; reconcile it before building');
 main.skills ??= [];
 if (!main.skills.some(skill => skill.actions?.includes('action.ohos.push.listener'))) main.skills.push({ actions: ['action.ohos.push.listener'] });
+// Meetings acquire their VOIP background task on EntryAbility, not on the call Ability.
+main.backgroundModes ??= [];
+if (!main.backgroundModes.includes('voip')) main.backgroundModes.push('voip');
 let callAbility = config.module.abilities.find(value => value.name === 'NuwaxVoipMediaAbility');
 if (!callAbility) {
   // Older HBuilderX exports can still be staged before invoking Hvigor from the command line.
@@ -127,7 +130,7 @@ for (const locale of ['base', 'en_US', 'zh_CN', 'zh_TW', 'zh_HK']) {
   await writeFile(path, JSON.stringify(strings, null, 2) + '\n');
 }
 if (voiceQaLibrary) {
-  await stageVoiceQa(project, resolve(voiceQaLibrary), abilityPath, preparedAbility, main);
+  await stageVoiceQa(project, resolve(voiceQaLibrary), abilityPath, preparedAbility);
 } else await writeFile(abilityPath, preparedAbility);
 const meeting = `${entry}/resources/rawfile/nuwax-meeting`;
 await mkdir(meeting, { recursive: true });

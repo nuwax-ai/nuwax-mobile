@@ -69,13 +69,15 @@ pnpm meeting:ios:check
 
 仓库包含 `Info.plist`、`UTS.entitlements` 和 `nativeResources/ios/ios-extension.json`，记录扩展 ID、App Group 和描述文件名。准备脚本校验签名材料，把扩展和扩展描述文件复制到 HBuilderX 读取的项目路径，同时同步配置。项目内的签名副本由 Git 忽略，换打包机器时从受控渠道同步 `nuwax-signing/ios-app` 中适用于该次构建的材料。
 
-HBuilderX 云打包选择新主 App 描述文件和匹配证书，生成自定义基座。先完成插件代码修改再打包，避免包内原生源码版本与热更新资源不一致。正式发行包也需要同样嵌入扩展。
+HBuilderX 云打包选择与扩展匹配的主 App 描述文件和证书。App Store 发行前在该次发行的 checkout 执行 `make ios-cloud-release-prepare`，再在 HBuilderX 选择 App Store，使用 Distribution 证书和主 App 的 Distribution Profile。该命令默认读取 `nuwax-signing/ios-app/AppStore/MeetingBroadcast.appex` 和同级 `ios-app` 下的主 App 与广播扩展 Distribution Profile。
+
+云打包准备脚本和本地正式打包脚本共用扩展处理逻辑。旧扩展上的 `RPBroadcastProcessMode` 如果误写在 `NSExtensionAttributes` 内，脚本会在打包副本移到 `NSExtension` 直属层级，用原签名身份重签，并验证原 entitlements。此时打包 Mac 的钥匙串需要已有匹配的证书和私钥。新生成的扩展直接使用正确层级。
 
 ```bash
-# 审计实际下载的包；默认命令检查 unpackage/debug/iOS_debug.ipa
+# 审计实际待上传的商店 IPA
+python3 scripts/ios-broadcast/check_package.py --ipa '/实际路径/正式包.ipa'
+# 也可以审计本地自定义基座 unpackage/debug/iOS_debug.ipa
 pnpm meeting:ios:check-base
-# 或指定实际输出
-python3 scripts/ios-broadcast/check_package.py --ipa '/实际路径/iOS_debug.ipa'
 ```
 
 检查通过只说明配置齐全，不替代签名有效性及真机测试。本流程不自动运行构建、不下载或替换现有基座。

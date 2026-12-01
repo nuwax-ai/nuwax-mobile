@@ -95,6 +95,7 @@ object VoipBridge {
     private var streamJob: Job? = null
     private var mediaJob: Job? = null
     private var expiryJob: Job? = null
+    private var meetingStatusJob: Job? = null
     private var remoteLeftJob: Job? = null
     private var everHadRemote = false
     private var telecomJob: Job? = null
@@ -162,6 +163,8 @@ object VoipBridge {
     // 远端轨短暂消失（重协商/层切换）时的保持窗口：太短会在页面层触发原生视图卸载重建，
     // 表现为通话画面间歇黑屏；保持期间冻结最后一帧，超过窗口才真正收起视频层。
     private const val REMOTE_VIDEO_LOSS_MS = 1500L
+    /** 会议邀请响铃期间核对房间状态的间隔：对齐应用内邀请条（ROOM_POLL_INTERVAL_MS）。 */
+    private const val MEETING_STATUS_POLL_MS = 20_000L
 
     /** Only lifecycle stages: never log invitations, identities, URLs or credentials. */
     private fun trace(stage: String) {
@@ -245,6 +248,7 @@ object VoipBridge {
             }
             "overlay" -> Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, packageUri)
             "fullScreen" -> Intent(Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT, packageUri)
+            "ringer" -> return startSettings(ctx, Intent(Settings.ACTION_SOUND_SETTINGS))
             "background" -> return startSettings(ctx, Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, packageUri))
             else -> return false
         }
@@ -267,6 +271,8 @@ object VoipBridge {
             "meetingIgnore" -> "忽略"
             "meetingJoining" -> "正在加入会议…"
             "meetingMinimize" -> "收起"
+            "busyInCall" -> "你正在通话中"
+            "finishCurrentMediaFirst" -> "请先结束当前通话或会议，再加入新会议"
             "speaker" -> "扬声器"
             "earpiece" -> "听筒"
             "speakerOn" -> "扬声器已打开"
@@ -278,33 +284,63 @@ object VoipBridge {
         }
         return config.optJSONObject("labels")?.optString(key, fallback) ?: fallback
     }
-    internal suspend fun loadPeerAvatar(raw: String, sizePx: Int): Bitmap? {
-        val base = config.optString("apiBaseUrl").toHttpUrlOrNull() ?: return null
-        val url = base.resolve(raw) ?: return null
+    /** 头像专用 HTTP：冷启动（划掉进程后被推送拉起）首请求常超过通用 4s，单独放宽。 */
+    private val avatarHttp = OkHttpClient.Builder()
+        .connectTimeout(6, TimeUnit.SECONDS).readTimeout(8, TimeUnit.SECONDS).callTimeout(12, TimeUnit.SECONDS).build()
+
+    /**
+     * 头像相关诊断：**release 也输出**，只含阶段与 HTTP 状态，不含 URL / 姓名 / ID。
+     * 用于定位「振铃页只有首字圆」到底卡在哪一步；排查完可整体删除。
+     */
+    internal fun avatarDiag(stage: String) { Log.i("NuwaxVoip", "avatar: " + stage) }
+
+    internal fun avatarRefKind(raw: String): String = when {
+        raw.contains("/api/user/avatar/") -> "user-avatar"
+        raw.contains("/api/f/") -> "f"
+        raw.startsWith("https://") -> "https"
+        raw.startsWith("http://") -> "http"
+        raw.startsWith("/") -> "relative"
+        else -> "other"
+    }
+
+    internal suspend fun loadPeerAvatar(raw: String, sizePx: Int, outcome: ((String) -> Unit)? = null): Bitmap? {
+        val base = config.optString("apiBaseUrl").toHttpUrlOrNull()
+        if (base == null) { outcome?.invoke("no-base"); return null }
+        val url = base.resolve(raw)
+        if (url == null) { outcome?.invoke("bad-url"); return null }
         val sameOrigin = url.scheme == base.scheme && url.host == base.host && url.port == base.port
-        if (url.scheme != "https" && !(sameOrigin && config.optBoolean("development"))) return null
-        if (url.username.isNotEmpty() || url.password.isNotEmpty()) return null
+        if (url.scheme != "https" && !(sameOrigin && config.optBoolean("development"))) { outcome?.invoke("scheme"); return null }
+        if (url.username.isNotEmpty() || url.password.isNotEmpty()) { outcome?.invoke("userinfo"); return null }
         val request = Request.Builder().url(url)
-        if (sameOrigin && url.encodedPath.startsWith("/api/f/", ignoreCase = true)) {
+        // /api/f/ 与动态头像端点 /api/user/avatar/ 都可能要登录头；仅同源才带，避免把 token 发给第三方地址。
+        if (sameOrigin && (url.encodedPath.startsWith("/api/f/", ignoreCase = true) ||
+                url.encodedPath.startsWith("/api/user/avatar/", ignoreCase = true))) {
             request.header("Authorization", "Bearer " + config.optString("accessToken"))
         }
         return withContext(Dispatchers.IO) {
             try {
-                http.newCall(request.build()).execute().use { response ->
-                    if (!response.isSuccessful) return@use null
-                    val source = response.body?.source() ?: return@use null
-                    if (source.request(4 * 1024 * 1024L + 1)) return@use null
+                avatarHttp.newCall(request.build()).execute().use { response ->
+                    if (!response.isSuccessful) { outcome?.invoke("http-" + response.code); return@use null }
+                    val source = response.body?.source()
+                    if (source == null) { outcome?.invoke("no-body"); return@use null }
+                    if (source.request(4 * 1024 * 1024L + 1)) { outcome?.invoke("too-large"); return@use null }
                     val bytes = source.readByteArray()
                     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
                     BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
-                    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@use decodeSvgAvatar(bytes, sizePx)
+                    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+                        val svg = decodeSvgAvatar(bytes, sizePx)
+                        outcome?.invoke(if (svg == null) "decode" else "ok")
+                        return@use svg
+                    }
                     val largestSide = maxOf(bounds.outWidth, bounds.outHeight)
                     val options = BitmapFactory.Options()
                     options.inSampleSize = 1
                     while (largestSide / options.inSampleSize > sizePx * 2) options.inSampleSize *= 2
-                    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
+                    val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
+                    outcome?.invoke(if (bitmap == null) "decode" else "ok")
+                    bitmap
                 }
-            } catch (_: java.io.IOException) { null }
+            } catch (_: java.io.IOException) { outcome?.invoke("io"); null }
         }
     }
 
@@ -316,36 +352,131 @@ object VoipBridge {
         val settings = config
         incomingAvatarJob = scope.launch {
             var url = (call.opt("callerAvatar") as? String)?.trim().orEmpty()
+            avatarDiag("incoming push=" + url.isNotEmpty() + " caller=" + caller.isNotEmpty() +
+                " name=" + call.optString("callerDisplayName").isNotEmpty() +
+                (if (url.isNotEmpty()) " kind=" + avatarRefKind(url) else ""))
             if (url.isEmpty() && business() && caller.isNotEmpty()) {
-                url = lookupCallerAvatar(caller, settings)
-                val active = current ?: return@launch
-                if (run != generation || active.optString("callId") != id || active.optString("callerId") != caller) return@launch
-                if (url.isNotEmpty() && (active.opt("callerAvatar") as? String).isNullOrBlank()) {
-                    active.put("callerAvatar", url)
-                    if (active.optString("scene") != "meeting") {
-                        active.put("version", active.optLong("version") + 1)
-                        emitSnapshot(active)
-                    }
+                url = resolveCallerAvatar(caller, call, settings)
+                applyIncomingAvatar(url, id, run)
+            }
+            trace(if (url.isEmpty()) "incoming avatar missing" else "incoming avatar resolved")
+            if (url.isEmpty()) return@launch
+            var bitmap = loadPeerAvatar(url, 64) { avatarDiag("probe " + avatarRefKind(url) + " " + it) }
+            // 推送里的头像地址可能已过期/跨域不可读。别让一个坏地址顶掉联系人，
+            // 按与 1:1 相同的顺序重新解析一次再退回首字圆。
+            if (bitmap == null && business() && caller.isNotEmpty()) {
+                val fallback = resolveCallerAvatar(caller, call, settings, skip = url)
+                if (fallback.isNotEmpty() && fallback != url) {
+                    url = fallback
+                    // 原地址确认不可读：允许覆盖快照里的 callerAvatar，否则原生页会一直重试坏地址。
+                    applyIncomingAvatar(url, id, run, force = true)
+                    bitmap = loadPeerAvatar(url, 64) { avatarDiag("retry " + avatarRefKind(url) + " " + it) }
                 }
             }
-            if (url.isEmpty()) return@launch
-            val bitmap = loadPeerAvatar(url, 64) ?: return@launch
+            if (bitmap == null) { trace("incoming avatar unavailable"); return@launch }
             if (run == generation && current?.optString("callId") == id) incomingAvatar = bitmap
         }
     }
 
-    private suspend fun lookupCallerAvatar(caller: String, settings: JSONObject): String {
+    /**
+     * 解析出的发起人头像写回当前快照；默认只在原本为空时写入，避免晚到响应盖掉更好的结果。
+     * force=true 仅用于「原地址已确认不可读」的回退覆盖。
+     */
+    private fun applyIncomingAvatar(url: String, id: String, run: Int, force: Boolean = false): Boolean {
+        if (url.isEmpty() || run != generation) return false
+        val active = current ?: return false
+        if (active.optString("callId") != id) return false
+        if (!force && !(active.opt("callerAvatar") as? String).isNullOrBlank()) return false
+        val previous = (active.opt("callerAvatar") as? String)?.trim().orEmpty()
+        if (previous == url) return false
+        active.put("callerAvatar", url)
+        if (active.optString("scene") != "meeting") {
+            active.put("version", active.optLong("version") + 1)
+            emitSnapshot(active)
+        }
+        return true
+    }
+
+    /**
+     * 发起人头像补齐（顺序对齐 1:1：「会话对端 → 联系人 → 平台联系人搜索」）。
+     *
+     * ★事件版会议/群通话邀请没有 convId/msgId，原生只能靠推送自带的 senderAvatar；
+     *   一旦推送缺字段或地址不可读，这里用 callerId 逐级兜底，保证展示的是**发起人**
+     *   本人的头像（不是群头像）。查询失败一律返回空串，调用方退回首字圆。
+     */
+    private suspend fun resolveCallerAvatar(caller: String, call: JSONObject, settings: JSONObject, skip: String = ""): String {
+        val conv = call.optString("convId")
+        if (conv.isNotEmpty()) {
+            val peer = conversationCallerAvatar(conv, caller, settings)
+            if (peer.isNotEmpty() && peer != skip) { avatarDiag("source=conversation"); return peer }
+        }
+        val contact = contactCallerAvatar(caller, settings)
+        if (contact.isNotEmpty() && contact != skip) { avatarDiag("source=contacts"); return contact }
+        val searched = searchCallerAvatar(caller, call.optString("callerDisplayName"), settings)
+        if (searched.isNotEmpty() && searched != skip) { avatarDiag("source=search"); return searched }
+        avatarDiag("source=none")
+        return ""
+    }
+
+    /** 消息版邀请/单聊邀请带 convId：单聊直接取对端头像，群会话从成员列表里按 callerId 找发起人。 */
+    private suspend fun conversationCallerAvatar(convId: String, caller: String, settings: JSONObject): String {
+        val conv = try {
+            api("/api/instant-message/conversations/" + Uri.encode(convId), absolute = true, captured = settings)
+        } catch (cancelled: CancellationException) { throw cancelled }
+        catch (_: Exception) { avatarDiag("conversation-error"); return "" }
+        if (conv.optInt("convType") == 1) {
+            if (conv.optString("peerUserId") != caller) { avatarDiag("conversation-miss"); return "" }
+            return (conv.opt("peerAvatar") as? String)?.trim().orEmpty()
+        }
+        // 群会话：群头像不是发起人头像，必须按成员行匹配 callerId。
+        val members = try {
+            api("/api/instant-message/conversations/" + Uri.encode(convId) + "/members?limit=100",
+                absolute = true, captured = settings).optJSONArray("records")
+        } catch (cancelled: CancellationException) { throw cancelled }
+        catch (_: Exception) { avatarDiag("members-error"); return "" }
+        if (members == null) { avatarDiag("members-none"); return "" }
+        for (index in 0 until members.length()) {
+            val member = members.optJSONObject(index) ?: continue
+            if (member.optString("userId") == caller) return (member.opt("avatar") as? String)?.trim().orEmpty()
+        }
+        avatarDiag("members-miss")
+        return ""
+    }
+
+    private suspend fun contactCallerAvatar(caller: String, settings: JSONObject): String {
         val contacts = try {
             api("/api/instant-message/contacts", absolute = true, captured = settings).optJSONArray("items")
         } catch (cancelled: CancellationException) { throw cancelled }
-        catch (_: Exception) { return "" }
-        if (contacts == null) return ""
+        catch (_: Exception) { avatarDiag("contacts-error"); return "" }
+        if (contacts == null) { avatarDiag("contacts-none"); return "" }
         for (index in 0 until contacts.length()) {
             val contact = contacts.optJSONObject(index) ?: continue
-            if (contact.optString("userId") == caller && contact.optInt("subjectType") == 1 && contact.optInt("status") == 1) {
-                return (contact.opt("avatar") as? String)?.trim().orEmpty()
-            }
+            if (contact.optString("userId") != caller) continue
+            // subjectType 缺省按「人」处理（旧实现缺省 0 会整行跳过）；展示头像不要求已互为联系人。
+            if (contact.optInt("subjectType", 1) != 1) continue
+            val avatar = (contact.opt("avatar") as? String)?.trim().orEmpty()
+            if (avatar.isNotEmpty()) return avatar
         }
+        avatarDiag("contacts-miss")
+        return ""
+    }
+
+    /** 非联系人（同群成员常见）：用推送里的发起人昵称搜人，按 callerId 精确命中，避免张冠李戴。 */
+    private suspend fun searchCallerAvatar(caller: String, displayName: String, settings: JSONObject): String {
+        val keyword = displayName.trim()
+        if (keyword.isEmpty()) { avatarDiag("search-skip"); return "" }
+        val data = try {
+            api("/api/instant-message/search/contacts?keyword=" + Uri.encode(keyword) + "&limit=20",
+                absolute = true, captured = settings)
+        } catch (cancelled: CancellationException) { throw cancelled }
+        catch (_: Exception) { avatarDiag("search-error"); return "" }
+        val items = data.optJSONArray("items")
+        if (items == null) { avatarDiag("search-none"); return "" }
+        for (index in 0 until items.length()) {
+            val item = items.optJSONObject(index) ?: continue
+            if (item.optString("userId") == caller) return (item.opt("avatar") as? String)?.trim().orEmpty()
+        }
+        avatarDiag("search-miss")
         return ""
     }
 
@@ -395,6 +526,9 @@ object VoipBridge {
         activeMediaHint()?.let {
             snapshot.put("mediaHintTitle", it.optString("title"))
                 .put("mediaHintDetail", it.optString("detail"))
+                // 会议邀请才有操作按钮；普通消息提示保持纯展示。
+                .put("mediaHintInviteId", it.optString("inviteId"))
+                .put("mediaHintBusy", it.optString("inviteId").isNotEmpty())
         }
         return snapshot
     }
@@ -407,14 +541,16 @@ object VoipBridge {
     }
 
     private fun showMediaHint(title: String, detail: String, inviteId: String = "", msgId: String = "",
-                              expiresAt: Long = System.currentTimeMillis() + 60_000L) {
+                              expiresAt: Long = System.currentTimeMillis() + 60_000L, roomName: String = "",
+                              convId: String = "", passcode: String = "", mediaType: String = "") {
         val call = current ?: return
         if (call.optString("scene") == "meeting" || call.optString("state") !in listOf("ringing", "connecting", "active")) return
         val safeTitle = title.trim().take(60)
         val safeDetail = detail.trim().take(120)
         if (safeTitle.isEmpty() && safeDetail.isEmpty()) return
         mediaHint = JSONObject().put("title", safeTitle).put("detail", safeDetail)
-            .put("inviteId", inviteId).put("msgId", msgId)
+            .put("inviteId", inviteId).put("msgId", msgId).put("roomName", roomName)
+            .put("convId", convId).put("passcode", passcode).put("mediaType", mediaType)
             .put("expiresAt", expiresAt.coerceAtMost(System.currentTimeMillis() + 60_000L))
     }
 
@@ -422,6 +558,20 @@ object VoipBridge {
         val hint = mediaHint ?: return
         if ((msgId.isNotEmpty() && hint.optString("msgId") == msgId) ||
             (inviteId.isNotEmpty() && hint.optString("inviteId") == inviteId)) mediaHint = null
+    }
+
+    /**
+     * 原生通话页轻提示上的「忽略」：只收起这条邀请并让 JS 按拒绝上报，
+     * 绝不结束/影响当前正在进行的通话（通话结束前不允许入会，见 showMediaHint 调用方）。
+     */
+    internal fun rejectMediaHint(id: String) {
+        val hint = mediaHint ?: return
+        if (id.isNotEmpty() && id != current?.optString("callId")) return
+        if (hint.optString("inviteId").isEmpty()) return
+        mediaHint = null
+        // 复用会议来电的拒绝通道：JS 收到 meetingInvite(action=reject) 后回写 handled。
+        emitMeeting("reject", hint)
+        trace("media hint rejected")
     }
 
     private fun meetingHintTitle(sender: String): String = if (sender.isBlank()) label("meetingInvitation")
@@ -529,7 +679,9 @@ object VoipBridge {
                     "mediaHint" -> {
                         val expiry = command.optLong("expiresAt").takeIf { it > 0 } ?: (System.currentTimeMillis() + 60_000L)
                         showMediaHint(command.optString("title"), command.optString("detail"),
-                            command.optString("inviteId"), command.optString("msgId"), expiry)
+                            command.optString("inviteId"), command.optString("msgId"), expiry,
+                            command.optString("roomName"), command.optString("convId"),
+                            command.optString("passcode"), command.optString("mediaType"))
                     }
                     "action" -> act(command.optString("action"), command.optString("answerMediaType", "audio"))
                     "microphone" -> setMicrophone(command.optBoolean("enabled"))
@@ -794,7 +946,8 @@ object VoipBridge {
         // 忙线不打断：原生通话 Activity 覆盖 uvue 页面时，在顶部保留可见提示；
         // 同时把邀请转给 JS，收起原生页后仍能看到原来的应用内横幅。
         if (current != null) {
-            showMediaHint(meetingHintTitle(message.optString("senderName")), title, inviteId, msg, deadline)
+            showMediaHint(meetingHintTitle(message.optString("senderName")), title, inviteId, msg, deadline,
+                room, conv, body.optString("passcode"), media)
             val payload = JSONObject().put("inviteId", inviteId).put("roomName", room).put("title", title)
                 .put("mediaType", media).put("passcode", body.optString("passcode"))
                 .put("fromUserId", sender).put("fromName", message.optString("senderName"))
@@ -827,6 +980,7 @@ object VoipBridge {
         }
         requestBackgroundCallUi(inviteId)
         publishCall()
+        startMeetingStatusPoll(inviteId, room)
     }
 
     /**
@@ -853,7 +1007,8 @@ object VoipBridge {
             return
         }
         if (current != null) {
-            showMediaHint(meetingHintTitle(invitation.optString("displayName")), title, inviteId, "", deadline)
+            showMediaHint(meetingHintTitle(invitation.optString("displayName")), title, inviteId, "", deadline,
+                room, "", invitation.optString("passcode"), media)
             emitMeetingInviteSignal(signal)
             return
         }
@@ -882,6 +1037,7 @@ object VoipBridge {
         }
         requestBackgroundCallUi(inviteId)
         publishCall()
+        startMeetingStatusPoll(inviteId, room)
     }
 
     private fun signalMeetingPayload(invitation: JSONObject): JSONObject {
@@ -909,12 +1065,72 @@ object VoipBridge {
         while (queue.size > 256) queue.poll()
     }
 
+    /**
+     * 会议/群通话邀请响铃期间每 20 秒核对一次房间状态（与应用内邀请条同款口径）：
+     * 主持人结束（status=2）或取消（status=3）后立刻收铃，不必等 60 秒自然过期。
+     *
+     * ★只有原生来电需要这份轮询：进程被划掉后应用内邀请条（JS）根本不会运行，
+     *   而 IM 的 `meeting:invite-handled` 只发给在线设备，挂断帧漏收就会一直响到过期。
+     * ★查询失败 / 无记录（status 缺失）一律保持响铃：绝不凭一次网络抖动把还能进的会判成结束。
+     */
+    private fun startMeetingStatusPoll(inviteId: String, room: String) {
+        stopMeetingStatusPoll()
+        if (inviteId.isEmpty() || room.isEmpty()) return
+        val run = generation
+        meetingStatusJob = scope.launch {
+            while (isActive) {
+                delay(MEETING_STATUS_POLL_MS)
+                if (run != generation) return@launch
+                val active = current ?: return@launch
+                if (active.optString("callId") != inviteId || active.optString("state") != "ringing" ||
+                    active.optString("scene") != "meeting" || terminal.contains(inviteId)) return@launch
+                val status = meetingRoomStatus(room) ?: continue
+                if (status != 2 && status != 3) continue
+                val latest = current ?: return@launch
+                if (latest.optString("callId") != inviteId) return@launch
+                trace("meeting ended while ringing")
+                // 与 60 秒自然过期同一条收尾路径：通知其它端「未接/已忽略」并停铃、关原生页。
+                emitMeeting("timeout", latest)
+                closeMeeting()
+                return@launch
+            }
+        }
+    }
+
+    private fun stopMeetingStatusPoll() {
+        meetingStatusJob?.cancel()
+        meetingStatusJob = null
+    }
+
+    /** 匿名可调的会议房间状态（{@code im_meeting.status}）：0 未开始 / 1 进行中 / 2 已结束 / 3 已取消。 */
+    private suspend fun meetingRoomStatus(room: String): Int? {
+        val settings = JSONObject(config.toString())
+        val base = settings.optString("apiBaseUrl")
+        if (base.isEmpty()) return null
+        val request = Request.Builder()
+            .url(base + "/api/instant-message/meetings/public/rooms/" + Uri.encode(room))
+            .header("Authorization", "Bearer " + settings.optString("accessToken")).build()
+        return withContext(Dispatchers.IO) {
+            try {
+                http.newCall(request).execute().use { response ->
+                    if (!response.isSuccessful) return@use null
+                    val envelope = JSONObject(response.body?.string() ?: "{}")
+                    if (envelope.optString("code") != "0000") return@use null
+                    val data = envelope.optJSONObject("data") ?: return@use null
+                    data.optInt("status", -1).takeIf { it >= 0 }
+                }
+            } catch (cancelled: CancellationException) { throw cancelled }
+            catch (_: Exception) { null }
+        }
+    }
+
     private fun closeMeeting() {
         val ctx = context
         val id = current?.optString("callId") ?: ""
         if (id.isNotEmpty()) { terminal.add(id); if (terminal.size > 128) terminal.remove(terminal.first()) }
         current = null
         expiryJob?.cancel(); expiryJob = null
+        stopMeetingStatusPoll()
         clearIncomingUiWait()
         clearIncomingAvatar()
         incomingNotifications.reset()
@@ -925,9 +1141,11 @@ object VoipBridge {
 
     /** 业务页已经进入同一房间时，立即关闭系统会议来电及其循环铃声。 */
     private fun dismissMeetingInvite(roomName: String) {
+        if (roomName.isBlank()) return
+        // 通话中的轻提示同房间也要收起（用户可能已从应用内邀请条/其它入口入会）。
+        if (mediaHint?.optString("roomName") == roomName) mediaHint = null
         val meeting = current ?: return
-        if (roomName.isBlank() || meeting.optString("scene") != "meeting" ||
-            meeting.optString("roomName") != roomName) return
+        if (meeting.optString("scene") != "meeting" || meeting.optString("roomName") != roomName) return
         closeMeeting()
     }
 
@@ -944,7 +1162,8 @@ object VoipBridge {
                 !room.matches(Regex("[A-Za-z0-9._-]{1,128}")) || senderId == config.optString("userId") ||
                 sentAt <= 0 || sentAt > now + 5_000L || sentAt + 60_000L <= now || terminal.contains(inviteId)) return
             showMediaHint(meetingHintTitle(payload.optString("fromName")), payload.optString("title"),
-                inviteId, expiresAt = sentAt + 60_000L)
+                inviteId, expiresAt = sentAt + 60_000L, roomName = room,
+                passcode = payload.optString("passcode"), mediaType = payload.optString("mediaType"))
             // 与 iOS 一致，把原生控制连接收到的 3007 交给现有 JS 邀请条去重和处理。
             emitMeetingInviteSignal(event)
             return
@@ -1671,6 +1890,7 @@ object VoipBridge {
             renderers.keys.toList().forEach(::freezeVideoForExit)
         }
         expiryJob?.cancel(); expiryJob = null
+        stopMeetingStatusPoll()
         clearIncomingUiWait()
         clearIncomingAvatar()
         releaseMedia(); mediaJob?.cancel(); mediaJob = null; mediaId = ""

@@ -1,6 +1,7 @@
 import AVFoundation
 import Foundation
 import UIKit
+import OSLog
 // CocoaPods 的 pod 名是 LiveKitClient，Swift 模块名随之也是 LiveKitClient
 // （`import LiveKit` 是 SPM 的模块名，云打包实测解析不到）
 import LiveKitClient
@@ -32,14 +33,17 @@ import Combine
  */
 public class MeetingRoomBridge: NSObject {
   /// 与页面诊断配套；只有重新制作原生基座才会更新。
-  private static let probeBuild = "ios-meeting-20261129-p15"
+  private static let probeBuild = "ios-meeting-20261201-p16"
+  private static let lifecycleLog = Logger(subsystem: "com.nuwax.app", category: "MeetingLifecycle")
   private static var broadcastConfigurationText = "unchecked"
   /// iOS → Android 共享流参数。写入 diag，方便仅凭真机日志确认新基座是否生效。
   private static let screenSharePublishProfile = "bounded720p30-3Mbps-single-h264-keepalive1fps"
 
   private static var room: Room?
   private static var audioSessionRequirement: SessionRequirementHandle?
+  private static var audioInterruptionObserver: NSObjectProtocol?
   private static var micChangePending = false
+  private static var cameraChangeTask: Task<Void, Never>?
   private static var videoView: VideoView?
   /// 连接状态由业务层轮询（UTS 回调类型跨到 Swift 会变成 UTSCallback，编译不过）
   private static var connectedFlag = false
@@ -78,6 +82,28 @@ public class MeetingRoomBridge: NSObject {
     func room(_ current: Room, participant: RemoteParticipant, didUnsubscribeTrack publication: RemoteTrackPublication) {
       MeetingRoomBridge.updatePictureInPicture()
     }
+
+    func room(_ current: Room, participant: Participant, trackPublication: TrackPublication, didUpdateIsMuted isMuted: Bool) {
+      if trackPublication.source == .camera || trackPublication.source == .screenShareVideo {
+        MeetingRoomBridge.updatePictureInPicture()
+      }
+    }
+
+    func room(_ current: Room, didStartReconnectWithMode mode: ReconnectMode) {
+      MeetingRoomBridge.onMain {
+        guard MeetingRoomBridge.room === current else { return }
+        MeetingRoomBridge.lifecycleLog.notice("reconnecting mode=\(String(describing: mode), privacy: .public) app=\(UIApplication.shared.applicationState.rawValue)")
+      }
+    }
+
+    func room(_ current: Room, didCompleteReconnectWithMode mode: ReconnectMode) {
+      MeetingRoomBridge.onMain {
+        guard MeetingRoomBridge.room === current else { return }
+        MeetingRoomBridge.lifecycleLog.notice("reconnected mode=\(String(describing: mode), privacy: .public) app=\(UIApplication.shared.applicationState.rawValue)")
+        MeetingRoomBridge.updatePictureInPicture()
+      }
+    }
+
     func room(_ current: Room, didUpdateMetadata metadata: String?) {
       MeetingRoomBridge.onMain {
         guard MeetingRoomBridge.room === current,
@@ -95,6 +121,7 @@ public class MeetingRoomBridge: NSObject {
     func room(_ current: Room, didDisconnectWithError error: LiveKitError?) {
       MeetingRoomBridge.onMain {
         guard MeetingRoomBridge.room === current else { return }
+        MeetingRoomBridge.lifecycleLog.notice("room disconnected code=\(error?.code ?? 0) app=\(UIApplication.shared.applicationState.rawValue)")
         MeetingRoomBridge.connectedFlag = false
         MeetingRoomBridge.releaseAudioSession()
         MeetingRoomBridge.stopScreenShare()
@@ -194,6 +221,8 @@ public class MeetingRoomBridge: NSObject {
     onMain {
       connectionGeneration += 1
       micChangePending = false
+      cameraChangeTask?.cancel()
+      cameraChangeTask = nil
       let generation = connectionGeneration
       // 上一场没断干净时先收尾（业务层一般会先 disconnect，这里兜底防两个 Room 抢音频会话）
       if let stale = room {
@@ -208,7 +237,8 @@ public class MeetingRoomBridge: NSObject {
           bridgeLog("audio session active cat=\(AVAudioSession.sharedInstance().category.rawValue)")
           let delegate = MeetingDataDelegate()
           dataDelegate = delegate
-          let created = Room(delegate: delegate)
+          // Keep the camera publication during PiP, as in app-managed video calls.
+          let created = Room(delegate: delegate, roomOptions: RoomOptions(suspendLocalVideoTracksInBackground: false))
           room = created
           try await created.connect(url: serverUrl, token: token)
           guard generation == connectionGeneration, room === created else {
@@ -227,15 +257,8 @@ public class MeetingRoomBridge: NSObject {
               bridgeLog("join microphone permission denied")
             }
           }
-          if cameraOn {
-            if await LiveKitSDK.ensureDeviceAccess(for: [.video]) {
-              do { try await created.localParticipant.setCamera(enabled: true) }
-              catch { deviceErrorText = "set_device"; bridgeLog("join setCamera failed: \(error)") }
-              attachLocalVideo()
-            } else {
-              deviceErrorText = "camera_denied"
-              bridgeLog("join camera permission denied")
-            }
+          if cameraOn, generation == connectionGeneration, room === created {
+            setCameraEnabled(true)
           }
         } catch {
           guard generation == connectionGeneration else { return }
@@ -318,6 +341,8 @@ public class MeetingRoomBridge: NSObject {
     screenShareLock.unlock()
     onMain {
       connectionGeneration += 1
+      cameraChangeTask?.cancel()
+      cameraChangeTask = nil
       releaseVideoView()
       releaseRemoteVideoViews()
       stopScreenShareInternal(room: room)
@@ -426,15 +451,21 @@ public class MeetingRoomBridge: NSObject {
 
   private static func updatePictureInPicture() {
     onMain {
-      guard let current = room else { return }
+      guard connectedFlag, let current = room else { return }
       let participants = current.remoteParticipants.values.filter {
         !($0.identity?.stringValue ?? "").hasPrefix("EG_")
       }
       let sharer = participants.first { participant in
         participant.trackPublications.values.contains { $0.source == .screenShareVideo && !$0.isMuted }
       }
-      let track = sharer.flatMap { firstVideoTrack($0) } ?? participants.compactMap { firstVideoTrack($0) }.first
-      MeetingPictureInPicture.shared.update(track)
+      let remoteTrack = sharer.flatMap { firstVideoTrack($0) } ?? participants.compactMap { firstVideoTrack($0) }.first
+      // LiveKit only returns the local camera track when its publication is unmuted.
+      let track = remoteTrack ?? current.localParticipant.firstCameraVideoTrack
+      let inlineSource: VideoView? = track.flatMap { selected in
+        if videoView?.track === selected { return videoView }
+        return remoteViews.values.first { $0.track === selected }
+      }
+      MeetingPictureInPicture.shared.update(track, inlineSource: inlineSource)
     }
   }
 
@@ -766,37 +797,48 @@ public class MeetingRoomBridge: NSObject {
   }
 
   public static func setCameraEnabled(_ enabled: Bool) {
-    bridgeLog("camera enter enabled=\(enabled) main=\(Thread.isMainThread ? 1 : 0)")
     onMain {
-      Task { @MainActor in
-        bridgeLog("camera task begin enabled=\(enabled) \(debugSnapshot())")
-        guard let room = room else {
-          bridgeLog("setCamera skipped: no room")
-          return
-        }
+      guard connectedFlag, let target = room else { return }
+      // Wait for the previous camera action before checking for a publication.
+      let pending = cameraChangeTask
+      cameraChangeTask = Task { @MainActor in
+        await pending?.value
+        guard connectedFlag, room === target, !Task.isCancelled else { return }
         if enabled {
-          bridgeLog("camera permission begin status=\(AVCaptureDevice.authorizationStatus(for: .video).rawValue)")
+          guard UIApplication.shared.applicationState == .active else { return }
           let allowed = await LiveKitSDK.ensureDeviceAccess(for: [.video])
-          bridgeLog("camera permission end allowed=\(allowed) status=\(AVCaptureDevice.authorizationStatus(for: .video).rawValue)")
+          guard connectedFlag, room === target, !Task.isCancelled else { return }
           guard allowed else {
             deviceErrorText = "camera_denied"
             bridgeLog("setCamera skipped: camera permission denied")
             return
           }
+          // The system permission prompt may still be dismissing when access is granted.
+          guard UIApplication.shared.applicationState != .background else { return }
         }
-        bridgeLog("camera sdk begin enabled=\(enabled)")
         do {
-          try await room.localParticipant.setCamera(enabled: enabled)
+          if enabled, target.localParticipant.firstCameraPublication == nil {
+            // Configure the capturer before publishing starts capture.
+            let track = await LocalVideoTrack.createCameraTrack()
+            guard connectedFlag, room === target, !Task.isCancelled,
+                  UIApplication.shared.applicationState != .background else { return }
+            if let capturer = track.capturer as? CameraCapturer {
+              let supported = capturer.isMultitaskingAccessSupported
+              if supported { capturer.isMultitaskingAccessEnabled = true }
+              lifecycleLog.notice("meetingCamera multitaskingSupported=\(supported) multitaskingEnabled=\(capturer.isMultitaskingAccessEnabled)")
+            }
+            try await target.localParticipant.publish(videoTrack: track)
+          } else {
+            try await target.localParticipant.setCamera(enabled: enabled)
+          }
+          guard connectedFlag, room === target else { return }
           deviceErrorText = ""
-          bridgeLog("camera sdk end enabled=\(enabled) \(debugSnapshot())")
+          attachLocalVideo()
+          bridgeLog("camera updated enabled=\(target.localParticipant.isCameraEnabled())")
         } catch {
+          guard room === target else { return }
           deviceErrorText = "set_device"
           bridgeLog("setCamera(\(enabled)) failed: \(error)")
-        }
-        if enabled {
-          bridgeLog("camera attach begin")
-          attachLocalVideo()
-          bridgeLog("camera attach end")
         }
       }
     }
@@ -924,6 +966,7 @@ public class MeetingRoomBridge: NSObject {
 
   public static func attachLocalVideo() {
     doOnMainSync {
+      defer { updatePictureInPicture() }
       guard let room = room else {
         bridgeLog("attachLocalVideo skipped: no room")
         return
@@ -1165,9 +1208,20 @@ public class MeetingRoomBridge: NSObject {
     audio.isSpeakerOutputPreferred = true
     // Keep both routes available even while the room's microphone track is muted.
     audioSessionRequirement = try audio.audioSession.acquire(requirement: .playbackAndRecording)
+    audioInterruptionObserver = NotificationCenter.default.addObserver(
+      forName: AVAudioSession.interruptionNotification, object: AVAudioSession.sharedInstance(), queue: .main
+    ) { note in
+      guard let type = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt else { return }
+      let reason = note.userInfo?[AVAudioSessionInterruptionReasonKey] as? UInt
+      lifecycleLog.notice("audio interruption type=\(type) reason=\(reason.map(String.init) ?? "unknown", privacy: .public) app=\(UIApplication.shared.applicationState.rawValue)")
+    }
   }
 
   private static func releaseAudioSession() {
+    if let observer = audioInterruptionObserver {
+      NotificationCenter.default.removeObserver(observer)
+      audioInterruptionObserver = nil
+    }
     let requirement = audioSessionRequirement
     audioSessionRequirement = nil
     try? requirement?.release()

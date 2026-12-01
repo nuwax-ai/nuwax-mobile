@@ -51,7 +51,6 @@ interface BrowserEvent {
   left?: boolean
   people?: number
   mic?: boolean
-  remoteAudio?: boolean
   camera?: boolean
   micAllowed?: boolean
   cameraAllowed?: boolean
@@ -85,7 +84,6 @@ export class MeetingStageSession {
   /** 首次连上房间后是否自动开麦；执行一次即清除，重连不会覆盖用户的手动静音。 */
   private static initialMicOn: boolean = false
   static cameraAllowed: boolean = false
-  private static remoteAudio: boolean = false
   private static backgroundOwner: string = ''
   private static backgroundRetryAt: number = 0
   private static foreground: boolean = true
@@ -254,7 +252,6 @@ export class MeetingStageSession {
     MeetingStageSession.initialMicOn = false
     MeetingStageSession.micAllowed = false
     MeetingStageSession.cameraAllowed = false
-    MeetingStageSession.remoteAudio = false
     MeetingStageSession.backgroundRetryAt = 0
     MeetingStageSession.restoreRequested = false
     MeetingStageSession.camera = false
@@ -308,14 +305,14 @@ export class MeetingStageSession {
       return
     }
     const host = MeetingStageSession.host
+    // A connected meeting needs to receive audio when anyone unmutes, including after the app is hidden.
     if (!host || !MeetingStageSession.foreground || MeetingStageSession.connection !== 'connected' ||
-        MeetingStageSession.backgroundOwner.length > 0 || Date.now() < MeetingStageSession.backgroundRetryAt ||
-        (!MeetingStageSession.mic && !MeetingStageSession.remoteAudio && !MeetingStageSession.sharing)) return
+        MeetingStageSession.backgroundOwner.length > 0 || Date.now() < MeetingStageSession.backgroundRetryAt) return
     const owner = 'meeting:' + MeetingStageSession.id
     MeetingStageSession.backgroundOwner = owner
     host.acquireBackgroundTask(owner, () => {
       return MeetingStageSession.backgroundOwner === owner && MeetingStageSession.foreground &&
-        MeetingStageSession.isConnected() && (MeetingStageSession.mic || MeetingStageSession.remoteAudio || MeetingStageSession.sharing)
+        MeetingStageSession.isConnected()
     }).then((granted) => {
       if (MeetingStageSession.backgroundOwner !== owner) return
       if (granted) {
@@ -466,7 +463,6 @@ export class MeetingStageSession {
       if (MeetingStageSession.connection === 'disconnected') MeetingStageSession.releaseShare()
       MeetingStageSession.people = event.people ?? 0
       MeetingStageSession.mic = event.mic === true
-      MeetingStageSession.remoteAudio = event.remoteAudio === true
       MeetingStageSession.camera = event.camera === true
       MeetingStageSession.micAllowed = event.micAllowed === true
       MeetingStageSession.cameraAllowed = event.cameraAllowed === true

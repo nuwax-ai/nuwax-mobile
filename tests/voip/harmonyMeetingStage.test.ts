@@ -377,18 +377,17 @@ describe('Harmony meeting share lease', () => {
 
 
 describe('Harmony meeting background lifecycle', () => {
-  it('abstains while the room has no media and acquires when remote audio arrives', async () => {
+  it('keeps a muted meeting reachable in the background throughout reconnect', async () => {
     const { session, task, mount } = connectedStage();
     const id = session.id;
     session.receive({ type: 'state', id, connection: 'connected' });
-    expect(task.acquire).not.toHaveBeenCalled();
-    session.receive({ type: 'state', id, connection: 'connected', remoteAudio: true });
     expect(task.acquire).toHaveBeenCalledOnce();
     expect(task.acquire.mock.lastCall?.[0]).toBe('meeting:' + id);
+    await settle();
 
     session.releaseView(mount.id);
     session.setAppForeground(false);
-    session.receive({ type: 'state', id, connection: 'reconnecting', remoteAudio: true });
+    session.receive({ type: 'state', id, connection: 'reconnecting' });
     expect(task.release).not.toHaveBeenCalled();
     session.receive({ type: 'state', id, connection: 'disconnected' });
     await settle();

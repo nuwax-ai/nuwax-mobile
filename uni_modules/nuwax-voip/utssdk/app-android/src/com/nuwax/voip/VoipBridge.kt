@@ -251,13 +251,36 @@ object VoipBridge {
     }
 
     private fun cameraVisible() = !hidden || resumedAppActivity.get() != null || nativeUiId == current?.optString("callId")
+
+    // MIUI/HyperOS AppOps codes for the app's own call presentation settings.
+    private const val XIAOMI_OP_BACKGROUND_POPUP = 10021
+    private const val XIAOMI_OP_SHOW_ON_LOCK_SCREEN = 10020
+    private val xiaomiCheckOp by lazy {
+        // The numeric overload may be hidden on some ROMs. Leave the state unknown in that case.
+        runCatching {
+            AppOpsManager::class.java.getMethod("checkOpNoThrow", Integer.TYPE, Integer.TYPE, String::class.java)
+        }.getOrNull()
+    }
+
+    private fun xiaomiCallPermission(ctx: Context, op: Int): Boolean? {
+        val check = xiaomiCheckOp ?: return null
+        return runCatching {
+            val manager = ctx.getSystemService(AppOpsManager::class.java)
+            when (check.invoke(manager, op, ctx.applicationInfo.uid, ctx.packageName) as? Int) {
+                AppOpsManager.MODE_ALLOWED -> true
+                AppOpsManager.MODE_IGNORED, AppOpsManager.MODE_ERRORED -> false
+                else -> null
+            }
+        }.getOrNull()
+    }
+
     @JvmStatic fun presentationStatus(ctx: Context): String {
         val manager = ctx.getSystemService(NotificationManager::class.java)
         val channel = VoipNotificationChannels.incoming(manager)
         val presented = manager.getNotificationChannel(VoipNotificationChannels.PRESENTED_INCOMING)
         val audio = ctx.getSystemService(AudioManager::class.java)
         val interruptionFilter = manager.currentInterruptionFilter
-        return JSONObject().put("supported", true)
+        val status = JSONObject().put("supported", true)
             .put("bundleId", ctx.packageName)
             .put("developmentListener", VoipDevControlService.running)
             .put("uniPushConfigured", ctx.packageManager.getApplicationInfo(ctx.packageName, PackageManager.GET_META_DATA).metaData?.getBoolean("nuwax.voip.uniPush", false) == true)
@@ -278,7 +301,12 @@ object VoipBridge {
             .put("doNotDisturbActive", interruptionFilter != NotificationManager.INTERRUPTION_FILTER_ALL &&
                 interruptionFilter != NotificationManager.INTERRUPTION_FILTER_UNKNOWN)
             .put("ringerAudible", audio.ringerMode == AudioManager.RINGER_MODE_NORMAL && audio.getStreamVolume(AudioManager.STREAM_RING) > 0)
-            .put("keyguardLocked", ctx.getSystemService(KeyguardManager::class.java).isKeyguardLocked).toString()
+            .put("keyguardLocked", ctx.getSystemService(KeyguardManager::class.java).isKeyguardLocked)
+        if (Build.MANUFACTURER.equals("xiaomi", ignoreCase = true)) {
+            status.put("vendorPopup", xiaomiCallPermission(ctx, XIAOMI_OP_BACKGROUND_POPUP))
+            status.put("vendorLockScreen", xiaomiCallPermission(ctx, XIAOMI_OP_SHOW_ON_LOCK_SCREEN))
+        }
+        return status.toString()
     }
     @JvmStatic fun openPresentationSettings(ctx: Context) {
         openAlertSettings(ctx, if (Build.VERSION.SDK_INT >= 34) "fullScreen" else "notifications")

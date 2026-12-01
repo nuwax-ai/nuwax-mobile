@@ -10,6 +10,8 @@ const fake = vi.hoisted(() => ({
   create: vi.fn(),
   snapshot: vi.fn(),
   claimAudio: vi.fn(),
+  startRingback: vi.fn(),
+  stopRingback: vi.fn(),
   settings: vi.fn(),
   background: false,
   meetingRoom: '',
@@ -51,6 +53,7 @@ vi.mock('../../uni_modules/nuwax-voip/utssdk/web/index.uts', () => ({
   openVoipAppSettings: fake.settings,
 }));
 vi.mock('../../features/voip/audioFocus.uts', () => ({ claimVoipAudio: fake.claimAudio, releaseVoipAudio: vi.fn() }));
+vi.mock('../../features/voip/outgoingRingback.uts', () => ({ startOutgoingRingback: fake.startRingback, stopOutgoingRingback: fake.stopRingback }));
 vi.mock('../../utils/voice/stopAllSpeechPlayback.uts', () => ({ stopAllSpeechPlayback: vi.fn() }));
 vi.mock('../../utils/i18n.uts', () => ({ t: (key: string) => key }));
 
@@ -79,6 +82,7 @@ beforeEach(() => {
   fake.create.mockReset().mockRejectedValue(new Error('UNEXPECTED_CREATE'));
   fake.snapshot.mockReset().mockRejectedValue(new Error('UNEXPECTED_SNAPSHOT'));
   fake.claimAudio.mockClear();
+  fake.startRingback.mockClear(); fake.stopRingback.mockClear();
   fake.busyBanner.mockClear();
   fake.settings.mockClear();
 });
@@ -213,6 +217,29 @@ describe('outgoing call races', () => {
     expect(fake.create).toHaveBeenCalledOnce();
     expect(fake.commands).toContainEqual(expect.objectContaining({ op: 'watch', snapshot: expect.objectContaining({ callId: 'outgoing' }) }));
     expect(getVoipSnapshot()?.callId).toBe('outgoing');
+    expect(fake.startRingback).toHaveBeenCalledWith('outgoing');
+  });
+
+  it('stops outgoing ringback on acceptance, cancellation and background, and resumes only while dialing', async () => {
+    const call = { callId: 'outgoing', convId: 'chat', version: 1, state: 'ringing',
+      callerId: 'alice', calleeId: 'bob', callerDeviceId: 'a1', mediaType: 'audio', expiresAt: Date.now() + 45_000 };
+    fake.create.mockResolvedValue(call);
+    await startVoipCall('chat', 'audio');
+    fake.stopRingback.mockClear();
+    setVoipBackground(true);
+    expect(fake.stopRingback).toHaveBeenCalled();
+    setVoipBackground(false);
+    expect(fake.startRingback).toHaveBeenCalledTimes(2);
+    endVoipCall();
+    fake.startRingback.mockClear();
+    setVoipBackground(false);
+    expect(fake.startRingback).not.toHaveBeenCalled();
+    const scope = fake.commands.find(command => command.op === 'initialize').scope;
+    fake.events.push({ type: 'snapshot', scope, snapshot: { ...call, version: 2, state: 'connecting' } });
+    fake.stopRingback.mockClear();
+    await vi.advanceTimersByTimeAsync(100);
+    expect(fake.stopRingback).toHaveBeenCalled();
+    expect(fake.startRingback).not.toHaveBeenCalled();
   });
 
   it('drops a capability response after logout before requesting permissions or audio', async () => {

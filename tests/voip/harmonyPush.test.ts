@@ -5,7 +5,7 @@ const transport = vi.hoisted(() => ({ request: vi.fn(), destroy: vi.fn() }));
 const kits = vi.hoisted(() => ({
   receive: vi.fn(), loadAsset: vi.fn(), report: vi.fn(), reportError: vi.fn(), reportState: vi.fn(),
   onCall: vi.fn(), createPicture: vi.fn(), createImageSource: vi.fn(), createCallId: vi.fn(),
-  getOutputDevices: vi.fn(), setCommunicationDevice: vi.fn(),
+  getOutputDevices: vi.fn(), getAvailableDevices: vi.fn(), setCommunicationDevice: vi.fn(),
   setDefaultOutputDevice: vi.fn(), getDefaultOutputDevice: vi.fn(), isAudioSessionActivated: vi.fn(),
   activateAudioSession: vi.fn(), deactivateAudioSession: vi.fn(), setAudioSessionScene: vi.fn(),
   onOutputDeviceChange: vi.fn(), offOutputDeviceChange: vi.fn(),
@@ -62,6 +62,7 @@ vi.mock('@kit.AudioKit', () => ({ audio: {
     }),
     getRoutingManager: () => ({
       getPreferredOutputDeviceForRendererInfoSync: kits.getOutputDevices,
+      getDevicesSync: kits.getAvailableDevices,
       setCommunicationDevice: kits.setCommunicationDevice,
     }),
     getSessionManager: () => ({
@@ -79,6 +80,7 @@ vi.mock('@kit.AudioKit', () => ({ audio: {
   AudioConcurrencyMode: { CONCURRENCY_MIX_WITH_OTHERS: 'mix' },
   StreamUsage: { STREAM_USAGE_VIDEO_COMMUNICATION: 'video', STREAM_USAGE_VOICE_COMMUNICATION: 'voice', STREAM_USAGE_RINGTONE: 'ringtone' },
   CommunicationDeviceType: { SPEAKER: 'speaker' },
+  DeviceFlag: { OUTPUT_DEVICES_FLAG: 'output' },
   DeviceType: {
     DEFAULT: 'default', SPEAKER: 'speaker', EARPIECE: 'earpiece', BLUETOOTH_SCO: 'sco', BLUETOOTH_A2DP: 'a2dp',
     WIRED_HEADSET: 'wired', WIRED_HEADPHONES: 'headphones', USB_HEADSET: 'usb',
@@ -120,6 +122,7 @@ beforeEach(() => {
   kits.createImageSource.mockReset();
   kits.createCallId.mockReset().mockReturnValue('local-system-call');
   kits.getOutputDevices.mockReset().mockReturnValue([{ deviceType: 'earpiece' }]);
+  kits.getAvailableDevices.mockReset().mockReturnValue([{ deviceType: 'earpiece' }, { deviceType: 'speaker' }]);
   kits.getDefaultOutputDevice.mockReset().mockReturnValue('default');
   kits.isAudioSessionActivated.mockReset().mockReturnValue(false);
   kits.setAudioSessionScene.mockReset();
@@ -147,6 +150,113 @@ beforeEach(() => {
   vi.mocked(VoipBridge.finish).mockClear();
 });
 afterEach(() => { VoipBridge.clearPendingIncoming(); VoipBridge.reset(); vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.useRealTimers(); });
+
+describe('Harmony outgoing waiting sound', () => {
+  function fixture(mediaType: 'audio' | 'video') {
+    const resourceManager = { getRawFdSync: vi.fn(() => ({ fd: 3, offset: 8, length: 1024 })), closeRawFdSync: vi.fn() };
+    const player = { on: vi.fn(), prepare: vi.fn().mockResolvedValue(undefined),
+      play: vi.fn().mockResolvedValue(undefined), release: vi.fn().mockResolvedValue(undefined) };
+    VoipBridge.context = { resourceManager } as any;
+    VoipBridge.configuration = session('alice');
+    VoipBridge.current = { callId: 'outgoing', callerId: 'alice', state: 'ringing', mediaType,
+      expiresAt: Date.now() + 30_000 } as any;
+    VoipBridge.connected = true;
+    kits.createAVPlayer.mockResolvedValue(player);
+    const command = (enabled: boolean) => VoipBridge.execute(JSON.stringify({ op: 'ringback', scope: 'alice', callId: 'outgoing', enabled }));
+    return { resourceManager, player, command };
+  }
+
+  it.each([['audio', 'voice'], ['video', 'video']] as const)(
+    'plays %s waiting sound through its communication stream and stops on hangup', async (mediaType, usage) => {
+      const { resourceManager, player, command } = fixture(mediaType);
+      command(true);
+      await vi.waitFor(() => expect(resourceManager.getRawFdSync).toHaveBeenCalledOnce());
+      command(true);
+      expect(kits.createAVPlayer).toHaveBeenCalledOnce();
+      const changeState = player.on.mock.calls.find(([type]) => type === 'stateChange')![1];
+      changeState('initialized');
+      expect(player).toHaveProperty('audioRendererInfo', { usage, rendererFlags: 0 });
+      changeState('prepared');
+      expect(player.play).toHaveBeenCalledOnce();
+      command(false);
+      changeState('prepared');
+      expect(player.play).toHaveBeenCalledOnce();
+      await vi.waitFor(() => expect(player.release).toHaveBeenCalledOnce());
+      await vi.waitFor(() => expect(resourceManager.closeRawFdSync).toHaveBeenCalledOnce());
+    },
+  );
+
+  it('keeps the waiting sound while the app hides behind the media Ability', async () => {
+    const { player, command } = fixture('audio');
+    command(true);
+    await vi.waitFor(() => expect(kits.createAVPlayer).toHaveBeenCalledOnce());
+    const changeState = player.on.mock.calls.find(([type]) => type === 'stateChange')![1];
+    changeState('initialized');
+    changeState('prepared');
+    expect(player.play).toHaveBeenCalledOnce();
+    // 媒体 Ability 抢到前台后 EntryAbility 必然 hidden；这不是用户离开通话。
+    VoipBridge.execute(JSON.stringify({ op: 'background', scope: 'alice', hidden: true }));
+    expect(VoipBridge.background).toBe(true);
+    expect(player.release).not.toHaveBeenCalled();
+    command(false);
+    await vi.waitFor(() => expect(player.release).toHaveBeenCalledOnce());
+  });
+
+  it('releases a player that finishes creating after the call was stopped', async () => {
+    const { player, command } = fixture('audio');
+    let resolve!: (player: any) => void;
+    kits.createAVPlayer.mockReturnValue(new Promise(done => { resolve = done; }));
+    command(true);
+    await vi.waitFor(() => expect(kits.createAVPlayer).toHaveBeenCalledOnce());
+    command(false);
+    resolve(player);
+    await vi.waitFor(() => expect(player.release).toHaveBeenCalledOnce());
+    expect(player.play).not.toHaveBeenCalled();
+  });
+
+  it('releases a pending player when the call is no longer ringing', async () => {
+    const { resourceManager, player, command } = fixture('video');
+    command(true);
+    await vi.waitFor(() => expect(resourceManager.getRawFdSync).toHaveBeenCalledOnce());
+    const changeState = player.on.mock.calls.find(([type]) => type === 'stateChange')![1];
+    VoipBridge.current!.state = 'connecting';
+    changeState('prepared');
+    expect(player.play).not.toHaveBeenCalled();
+    await vi.waitFor(() => expect(player.release).toHaveBeenCalledOnce());
+    await vi.waitFor(() => expect(resourceManager.closeRawFdSync).toHaveBeenCalledOnce());
+  });
+
+  it('plays in the native call screen even when the entry screen is hidden', async () => {
+    const { resourceManager, player } = fixture('video');
+    VoipBridge.background = true;
+    VoipBridge.mediaForeground = true;
+    VoipBridge.audioRoute = 'speaker';
+    VoipBridge.audioRoutePending = true;
+    VoipBridge.syncOutgoingRingtone();
+    expect(kits.createAVPlayer).not.toHaveBeenCalled();
+    VoipBridge.audioRoutePending = false;
+    VoipBridge.syncOutgoingRingtone();
+    await vi.waitFor(() => expect(resourceManager.getRawFdSync).toHaveBeenCalledOnce());
+    VoipBridge.mediaForeground = false;
+    VoipBridge.syncOutgoingRingtone();
+    await vi.waitFor(() => expect(player.release).toHaveBeenCalledOnce());
+  });
+
+  it('plays through the available speaker when the device has no earpiece', async () => {
+    const { resourceManager, player } = fixture('audio');
+    VoipBridge.background = false;
+    VoipBridge.audioRoute = 'speaker';
+    VoipBridge.audioRoutePending = false;
+    VoipBridge.syncOutgoingRingtone();
+    expect(kits.createAVPlayer).not.toHaveBeenCalled();
+    kits.getAvailableDevices.mockReturnValue([{ deviceType: 'speaker' }]);
+    VoipBridge.syncOutgoingRingtone();
+    await vi.waitFor(() => expect(resourceManager.getRawFdSync).toHaveBeenCalledOnce());
+    VoipBridge.current!.state = 'ended';
+    VoipBridge.syncOutgoingRingtone();
+    await vi.waitFor(() => expect(player.release).toHaveBeenCalledOnce());
+  });
+});
 
 describe('Harmony video permission recovery', () => {
   it('opens the system authorization page from the call permission button', () => {
@@ -294,12 +404,8 @@ describe('Harmony system call cold start', () => {
       VoipBridge.speaker(mediaType === 'video', false);
       await vi.waitFor(() => expect(VoipBridge.audioRoutePending).toBe(false));
       expect(kits.getOutputDevices).toHaveBeenCalledWith({ usage, rendererFlags: 0 });
-      if (mediaType === 'video') {
-        expect(kits.setDefaultOutputDevice).toHaveBeenCalledExactlyOnceWith('speaker');
-        expect(kits.setCommunicationDevice).not.toHaveBeenCalled();
-      } else {
-        expect(kits.setCommunicationDevice).toHaveBeenCalledExactlyOnceWith('speaker', false);
-      }
+      expect(kits.setDefaultOutputDevice).toHaveBeenCalledExactlyOnceWith(route);
+      expect(kits.setCommunicationDevice).not.toHaveBeenCalled();
       expect(VoipBridge.audioRoute).toBe(route);
       VoipBridge.speaker(mediaType === 'audio');
       VoipBridge.speaker(mediaType === 'video', false);
@@ -310,14 +416,14 @@ describe('Harmony system call cold start', () => {
         await vi.waitFor(() => expect(VoipBridge.audioRoutePending).toBe(false));
         expect(VoipBridge.audioRoute).toBe('speaker');
         expect(kits.setDefaultOutputDevice.mock.calls).toEqual([['speaker'], ['earpiece'], ['speaker']]);
-        expect(kits.activateAudioSession).toHaveBeenCalledOnce();
-        VoipBridge.finish('ended', false);
-        await vi.waitFor(() => expect(kits.deactivateAudioSession).toHaveBeenCalledOnce());
-        expect(kits.setDefaultOutputDevice).toHaveBeenLastCalledWith('default');
-        expect(kits.offOutputDeviceChange).toHaveBeenCalledExactlyOnceWith('currentOutputDeviceChanged', kits.onOutputDeviceChange.mock.lastCall?.[1]);
       } else {
-        expect(kits.setCommunicationDevice).toHaveBeenCalledTimes(2);
+        expect(kits.setDefaultOutputDevice.mock.calls).toEqual([['earpiece'], ['speaker']]);
       }
+      expect(kits.activateAudioSession).toHaveBeenCalledOnce();
+      VoipBridge.finish('ended', false);
+      await vi.waitFor(() => expect(kits.deactivateAudioSession).toHaveBeenCalledOnce());
+      expect(kits.setDefaultOutputDevice).toHaveBeenLastCalledWith('default');
+      expect(kits.offOutputDeviceChange).toHaveBeenCalledExactlyOnceWith('currentOutputDeviceChanged', kits.onOutputDeviceChange.mock.lastCall?.[1]);
     },
   );
 
@@ -811,6 +917,13 @@ describe('PC-aligned business lifecycle', () => {
     VoipBridge.current = outgoing();
     vi.mocked(VoipBridge.request).mockRejectedValueOnce(new Error('invitation failed'));
     await expect(VoipBridge.mediaJoined()).rejects.toThrow('invitation failed');
+  });
+  it('does not resend an agent invitation that UTS already completed', async () => {
+    setup();
+    VoipBridge.current = { ...outgoing(), msgId: 'early-agent-message' };
+    await VoipBridge.mediaJoined();
+    expect(VoipBridge.request).not.toHaveBeenCalled();
+    expect(VoipBridge.current?.msgId).toBe('early-agent-message');
   });
   it.each([401, 403])('expires the current session on HTTP %s instead of treating it as a retryable report failure', async status => {
     setup();

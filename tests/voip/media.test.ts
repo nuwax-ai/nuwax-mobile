@@ -177,6 +177,35 @@ describe('ArkWeb camera preview', () => {
     await engine.execute({ op: 'disconnect', callId: 'video' });
   });
 
+  it('swaps the local and remote video, and resets when either video disappears', async () => {
+    const { root, engine, pending, room } = await joiningVideo();
+    room.resolve(); await pending;
+    await engine.execute({ op: 'camera', callId: 'video', enabled: true });
+    const local = root.append.mock.calls[0][0];
+    vi.stubGlobal('HTMLVideoElement', class {});
+    const remote = { dataset: {}, style: { visibility: '' }, remove: vi.fn() };
+    const track = { kind: 'video', attach: () => remote, detach: () => [remote] };
+    const publication = { isMuted: false };
+    room.on.mock.calls.find(([type]: any[]) => type === 'subscribed')[1](track, publication, { identity: 'peer' });
+    await engine.execute({ op: 'swapVideo', callId: 'video' });
+    expect(local.className).toBe('local-video video-primary');
+    expect(remote.className).toBe('remote-video video-preview');
+    await engine.execute({ op: 'swapVideo', callId: 'video' });
+    expect(local.className).toBe('local-video');
+    expect(remote.className).toBe('remote-video');
+    await engine.execute({ op: 'swapVideo', callId: 'video' });
+    publication.isMuted = true;
+    room.on.mock.calls.find(([type]: any[]) => type === 'muted')[1]();
+    expect(local.className).toBe('local-video');
+    publication.isMuted = false;
+    room.on.mock.calls.find(([type]: any[]) => type === 'unmuted')[1]();
+    expect(remote.className).toBe('remote-video');
+    await engine.execute({ op: 'swapVideo', callId: 'video' });
+    await engine.execute({ op: 'camera', callId: 'video', enabled: false });
+    expect(remote.className).toBe('remote-video');
+    await engine.execute({ op: 'disconnect', callId: 'video' });
+  });
+
   it('ignores a camera enable completion after the call is hung up', async () => {
     const { root, engine, events, pending, room, participant, publication } = await joiningVideo();
     room.resolve();

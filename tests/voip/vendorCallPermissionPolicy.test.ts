@@ -51,6 +51,16 @@ it("includes vendor checks in the overall Android call alert list", () => {
   setVendorCallSettingReviewed(status, "vendorPopup", true);
   expect(module.exports.androidCallAlertSteps(status).find((step: { id: string }) => step.id === "vendorPopup").ready).toBe(true);
   expect(module.exports.androidCallAlertSteps(status).find((step: { id: string }) => step.id === "vendorLockScreen").ready).toBe(false);
+
+  // A fresh system reading takes precedence over a previous manual confirmation.
+  status["vendorPopup"] = false;
+  status["vendorLockScreen"] = true;
+  const detected = module.exports.androidCallAlertSteps(status);
+  expect(detected.find((step: { id: string }) => step.id === "vendorPopup")).toMatchObject({ ready: false, manual: false });
+  expect(detected.find((step: { id: string }) => step.id === "vendorLockScreen")).toMatchObject({ ready: true, manual: false });
+
+  status["vendorPopup"] = true;
+  expect(module.exports.androidCallAlertSteps(status).find((step: { id: string }) => step.id === "vendorPopup")).toMatchObject({ ready: true, manual: false });
 });
 
 describe("manual vendor setting confirmations", () => {

@@ -752,6 +752,8 @@ import LiveKitClient
         guard let call = snapshot else { return }
         let settings = configuration, run = generation
         if call["callerId"] as? String == configuration["userId"] as? String {
+            // Agent calls may already have sent the idempotent invitation from UTS while native media prepares.
+            if !wireString(call["msgId"]).isEmpty { return }
             let result = try await request("/api/instant-message/messages", body: ["convId": wireString(call["convId"]), "deviceId": configuration["deviceId"] as? String ?? "", "clientMsgId": wireString(call["callId"]), "msgType": "voip", "body": ["callId": wireString(call["callId"]), "roomName": wireString(call["roomName"]), "mediaType": wireString(call["mediaType"])]], absolute: true, captured: settings)
             guard run == generation, snapshot?["callId"] as? String == call["callId"] as? String else { var late = call; late["msgId"] = wireString(result["msgId"]); notifyBusinessEnd(late, reason: "cancel", captured: settings); return }
             if var next = snapshot {
@@ -886,9 +888,11 @@ import LiveKitClient
         defaultAudioRoutePending = !audioRouteChosen
         if defaultAudioRoutePending { emit("audioRoutePending", ["enabled": true]) }
         mediaTask = Task { @MainActor in
+            var failureStage = "permissions"
             do {
                 if value["mediaType"] as? String != "video" { self.camera = false }
                 guard self.permissions(self.camera ? "video" : "audio") else { throw VoipError.invalid }
+                failureStage = "credentials"
                 let credentials = try await (self.business ? self.businessCredentials(value) : self.request("/\(id)/credentials", body: [:]))
                 guard !Task.isCancelled, run == self.generation, self.snapshot?["callId"] as? String == id, !self.terminal.contains(id) else { return }
                 let signal = credentials["serverUrl"] as? String ?? ""
@@ -899,6 +903,7 @@ import LiveKitClient
                 // LiveKit's default background suspension mutes the publication for the peer.
                 let next = Room(delegate: self, roomOptions: RoomOptions(suspendLocalVideoTracksInBackground: !keepCameraPublication))
                 self.room = next
+                failureStage = "connect"
                 try await next.connect(url: credentials["serverUrl"] as? String ?? "", token: credentials["participantToken"] as? String ?? "")
                 guard !Task.isCancelled, self.room === next, run == self.generation, self.snapshot?["callId"] as? String == id, !self.terminal.contains(id) else { await next.disconnect(); return }
                 self.observeRemotePresence(next)
@@ -915,6 +920,7 @@ import LiveKitClient
                         return
                     }
                 } else {
+                    failureStage = "audioSession"
                     try self.configureCallAudioSession()
                     try AVAudioSession.sharedInstance().setActive(true)
                     self.audioActive = true; self.updateAudioEngine()
@@ -922,6 +928,7 @@ import LiveKitClient
                 }
                 guard !Task.isCancelled, self.room === next, run == self.generation, self.snapshot?["callId"] as? String == id else { await next.disconnect(); return }
                 self.applyDefaultAudioRoute(preferSpeaker: preferSpeaker)
+                failureStage = "microphone"
                 try await next.localParticipant.setMicrophone(enabled: self.microphone)
                 guard !Task.isCancelled, self.room === next, run == self.generation, self.snapshot?["callId"] as? String == id else { await next.disconnect(); return }
                 if self.defaultAudioRoutePending {
@@ -937,6 +944,7 @@ import LiveKitClient
                     }
                 }
                 if self.camera && UIApplication.shared.applicationState == .active {
+                    failureStage = "camera"
                     try await self.updateCameraPublication(true, in: next)
                 }
                 if !keepCameraPublication && UIApplication.shared.applicationState != .active {
@@ -948,11 +956,23 @@ import LiveKitClient
                     Task { @MainActor in
                         guard run == self.generation, self.snapshot?["callId"] as? String == id else { return }
                         do { try await self.mediaJoined() }
-                        catch { if run == self.generation && self.snapshot?["callId"] as? String == id { self.finish("mediaFailed") } }
+                        catch {
+                            if run == self.generation && self.snapshot?["callId"] as? String == id {
+                                let failure = error as NSError
+                                NSLog("[NuwaxVoipMedia] stage=invite domain=%@ code=%ld", failure.domain, failure.code)
+                                self.finish("mediaFailed")
+                            }
+                        }
                     }
                 }
                 self.maybeReady()
-            } catch { if run == self.generation && !self.terminal.contains(id) { self.finish("mediaFailed"); self.emit("error", ["code": "CALL_MEDIA_FAILED"]) } }
+            } catch {
+                if run == self.generation && !self.terminal.contains(id) {
+                    let failure = error as NSError
+                    NSLog("[NuwaxVoipMedia] stage=%@ domain=%@ code=%ld", failureStage, failure.domain, failure.code)
+                    self.finish("mediaFailed"); self.emit("error", ["code": "CALL_MEDIA_FAILED"])
+                }
+            }
         }
     }
     private func maybeReady() {
@@ -1506,9 +1526,10 @@ import LiveKitClient
         guard !ownsCallAudio else { return }
         ownsCallAudio = true
         AudioManager.shared.audioSession.isAutomaticConfigurationEnabled = false
-        updateAudioEngine()
+        // 尚在等待系统激活，不能把初始化状态误报为通话音频被中断。
+        updateAudioEngine(reportState: false)
     }
-    private func updateAudioEngine() {
+    private func updateAudioEngine(reportState: Bool = true) {
         guard ownsCallAudio else { return }
         let id = snapshot?["callId"] as? String ?? ""
         let outgoing = snapshot?["callerId"] as? String == configuration["userId"] as? String
@@ -1520,7 +1541,7 @@ import LiveKitClient
             trace("call audio engine transition failed enabled=\(enabled) code=\((error as NSError).code)")
             emit("error", ["code": "CALL_AUDIO_ROUTE_UNAVAILABLE"])
         }
-        emit("audioInterrupted", ["enabled": systemPaused || audioInterrupted || !audioActive])
+        if reportState { emit("audioInterrupted", ["enabled": systemPaused || audioInterrupted || !audioActive]) }
         updateProximity()
     }
     private func applyDefaultAudioRoute(preferSpeaker: Bool) {

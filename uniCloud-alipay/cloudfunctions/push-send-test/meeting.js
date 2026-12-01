@@ -3,10 +3,21 @@
 const { createHash, randomBytes } = require('crypto')
 const { androidCallRouteForCid, iosCallRouteForCid, prepareNativeVoip, withSenderAvatar } = require('./voip')
 
-const IM_ORIGIN = 'https://testagent.xspaceagi.com'
 const { meetingStore } = require('./meeting-store')
 const TEST_SPACE = 'env-00jy72x2l4nj'
 exports.TEST_SPACE = TEST_SPACE
+// 会议接口去调哪套 IM 必须与部署空间一致：测试空间 → 测试 IM，其它（生产）→ 生产 IM。
+// ★不能用单一测试域名：整包拷到生产空间后，生产用户的 Bearer 会被发到测试 IM。
+// NUWAX_IM_ORIGIN 可显式覆盖（企业/私有化部署时指向自己的 IM 站点）。
+const TEST_IM_ORIGIN = 'https://testagent.xspaceagi.com'
+const PROD_IM_ORIGIN = 'https://agent.nuwax.com'
+const imOriginFor = spaceId => process.env.NUWAX_IM_ORIGIN ||
+  (spaceId === TEST_SPACE ? TEST_IM_ORIGIN : PROD_IM_ORIGIN)
+// APNs 业务环境：生产空间固定 production（不接受 development，dev 签名包不应连生产）；
+// 测试空间默认 development，仍可用 NUWAX_VOIP_IOS_APNS_ENVIRONMENT 覆盖（如 TestFlight 生产签名包）。
+const apnsEnvironmentFor = (config, spaceId) => spaceId === TEST_SPACE
+  ? (config.NUWAX_VOIP_IOS_APNS_ENVIRONMENT || 'development')
+  : 'production'
 const INVITE_TTL = 60_000
 const BINDING_TTL = 30 * 24 * 60 * 60_000
 const id = value => typeof value === 'string' && /^[1-9][0-9]{0,18}$/.test(value) && BigInt(value) <= 9223372036854775807n
@@ -32,8 +43,8 @@ function parseIm(text) {
     token => /^-?\d{16,}$/.test(token) ? JSON.stringify(token) : token))
 }
 
-async function callIm(cloud, authorization, path, body) {
-  const response = await cloud.httpclient.request(IM_ORIGIN + '/api/instant-message' + path, {
+async function callIm(origin, cloud, authorization, path, body) {
+  const response = await cloud.httpclient.request(origin + '/api/instant-message' + path, {
     method: body == null ? 'GET' : 'POST',
     headers: { Authorization: authorization, 'Content-Type': 'application/json' },
     content: body,
@@ -238,7 +249,7 @@ async function publishInvites(store, tenant, calleeId, invitation, send, environ
   return sent.reduce((sum, count) => sum + count, 0)
 }
 
-async function sendMeeting(cloud, store, tenant, actor, user, authorization, body, send, environment, push, pushEnvironment) {
+async function sendMeeting(cloud, store, tenant, actor, user, authorization, origin, body, send, environment, push, pushEnvironment) {
   const fields = meetingFields(body)
   if (!fields) return error(400, 'Invalid meeting invitation')
   const inviteId = 'mc-' + hash(tenant + ':' + actor + ':' + body.inviteId).slice(0, 32)
@@ -256,7 +267,7 @@ async function sendMeeting(cloud, store, tenant, actor, user, authorization, bod
   // numeric ID literals, after each value has been checked against the int64 range.
   const requested = [...new Set(body.userIds)]
   const imBody = '{"userIds":[' + requested.join(',') + '],' + JSON.stringify({ ...fields, inviteId }).slice(1)
-  const response = await callIm(cloud, authorization, '/calls/meeting-invite', imBody)
+  const response = await callIm(origin, cloud, authorization, '/calls/meeting-invite', imBody)
   if (response.code !== '0000') return response
   const result = response.data
   if (result?.inviteId !== inviteId || !Array.isArray(result.invitedUserIds) || !Array.isArray(result.rejectedUserIds) ||
@@ -285,7 +296,7 @@ async function sendMeeting(cloud, store, tenant, actor, user, authorization, bod
   return ok(result)
 }
 
-async function receiveMeeting(cloud, store, tenant, actor, authorization, body) {
+async function receiveMeeting(cloud, store, tenant, actor, authorization, origin, body) {
   if (!cloudId(body.inviteId)) return error(404, 'Invitation unavailable')
   const record = await store.get(tenant + ':invite:' + body.inviteId)
   if (!record?.invitation || !record.result.invitedUserIds.includes(actor)) return error(404, 'Invitation unavailable')
@@ -296,23 +307,26 @@ async function receiveMeeting(cloud, store, tenant, actor, authorization, body) 
   }
   const { invitation } = record
   await store.set(handled, {}, record.expiresAt)
-  return callIm(cloud, authorization, '/calls/meeting-invite-handled',
+  return callIm(origin, cloud, authorization, '/calls/meeting-invite-handled',
     JSON.stringify({ inviteId: body.inviteId, roomName: invitation.roomName }))
 }
 
 exports.handleMeetingRequest = async function (cloud, push, config, event, body, spaceId, send) {
-  if (spaceId !== TEST_SPACE || config.NUWAX_MEETING_INVITE_ENABLED === '0') return error(503, 'Meeting invitations disabled')
+  // 会议邀请端点默认在所有部署空间开放（测试 + 生产）。紧急关闭：NUWAX_MEETING_INVITE_ENABLED=0
+  // （环境变量改完必须重新上传函数才生效）。IM 站点按空间选择，见 imOriginFor。
+  if (config.NUWAX_MEETING_INVITE_ENABLED === '0') return error(503, 'Meeting invitations disabled')
   if (body.meetingAction === 'capabilities') return ok({ enabled: true })
   const headers = event.headers || {}
   const authorization = headers.authorization || headers.Authorization
   if (typeof authorization !== 'string' || !/^Bearer [^\s]{1,8192}$/i.test(authorization)) return error(401, 'Authentication required')
+  const imOrigin = imOriginFor(spaceId)
   try {
-    const identity = await callIm(cloud, authorization, '/users/me')
+    const identity = await callIm(imOrigin, cloud, authorization, '/users/me')
     if (identity.code !== '0000') return identity
     const actor = String(identity.data?.userId ?? '')
     const tenant = String(identity.data?.tenantId ?? '')
     if (!id(actor) || !id(tenant)) return error(403, 'Invalid IM identity')
-    const environment = config.NUWAX_VOIP_IOS_APNS_ENVIRONMENT || 'development'
+    const environment = apnsEnvironmentFor(config, spaceId)
     const pushEnvironment = pushEnvironmentFor(spaceId)
     const store = meetingStore(cloud)
     switch (body.meetingAction) {
@@ -321,10 +335,10 @@ exports.handleMeetingRequest = async function (cloud, push, config, event, body,
       case 'unbind':
         return await bindDevice(store, push, tenant, actor, body, environment, pushEnvironment)
       case 'send':
-        return await sendMeeting(cloud, store, tenant, actor, identity.data, authorization, body, send, environment, push, pushEnvironment)
+        return await sendMeeting(cloud, store, tenant, actor, identity.data, authorization, imOrigin, body, send, environment, push, pushEnvironment)
       case 'lookup':
       case 'handled':
-        return await receiveMeeting(cloud, store, tenant, actor, authorization, body)
+        return await receiveMeeting(cloud, store, tenant, actor, authorization, imOrigin, body)
       default:
         return error(400, 'Unknown meeting action')
     }

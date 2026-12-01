@@ -34,6 +34,9 @@ object VoipPushPayload {
             val locator = JSONObject().put("type", "voip")
             if (signal) {
                 locator.put("scene", "meeting").put("inviteSource", "signal")
+                // 后端事件版信封只给 senderName、不带 senderAvatar/callerId。带上会话坐标
+                // （numeric 才收；可能是房间标识，查不到时原生按失败降级）用于反查发起人头像。
+                id(value.opt("convId"))?.let { locator.put("convId", it) }
             } else {
                 val conv = id(value.opt("convId")) ?: return null
                 val message = id(value.opt("msgId")) ?: return null

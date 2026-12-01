@@ -17,14 +17,20 @@ export default class NuwaxVoipMediaAbility extends UIAbility {
   }
   onBackground(): void {
     VoipBridge.mediaForeground = false
+    VoipBridge.syncOutgoingRingtone()
     VoipBridge.listeners.forEach(callback => callback())
-    VoipBridge.media(JSON.stringify({ op: 'background', hidden: true }))
+    this.updateMediaVisibility(false)
   }
   onForeground(): void {
     VoipBridge.mediaForeground = true
+    VoipBridge.syncOutgoingRingtone()
     VoipBridge.listeners.forEach(callback => callback())
-    VoipBridge.media(JSON.stringify({ op: 'background', hidden: false }))
+    this.updateMediaVisibility(true)
     VoipBridge.resumeSystemVideoAnswer()
+  }
+  private updateMediaVisibility(foreground: boolean): void {
+    if (VoipBridge.mediaVisibilityChanged) VoipBridge.mediaVisibilityChanged(foreground)
+    else VoipBridge.media(JSON.stringify({ op: 'background', hidden: !foreground }))
   }
   onDestroy(): void {
     if (VoipBridge.mediaContext !== this.context) return
@@ -33,6 +39,8 @@ export default class NuwaxVoipMediaAbility extends UIAbility {
       VoipBridge.action('end')
     }
     VoipBridge.controller = null; VoipBridge.mediaReady = false; VoipBridge.mediaContext = null
+    VoipBridge.mediaVisibilityChanged = undefined
     VoipBridge.mediaForeground = false; VoipBridge.mediaContentLoaded = false
+    VoipBridge.syncOutgoingRingtone()
   }
 }

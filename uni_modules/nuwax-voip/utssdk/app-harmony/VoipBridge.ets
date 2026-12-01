@@ -38,7 +38,7 @@ interface ResolvedIncoming { call?: CallData; meeting?: MeetingInvitation; calle
 interface IncomingIdentity { callerName: string; picture: image.PixelMap | null; invalid: boolean }
 interface SignalBody { callId?: string; convId?: string; msgId?: string; userId?: string; reason?: string }
 interface ImFrame { op: number; body: CallData }
-interface VideoAudioRouting {
+interface CallAudioRouting {
   callId: string
   session: audio.AudioSessionManager
   previousDevice: audio.DeviceType
@@ -91,6 +91,9 @@ interface PendingIncoming {
 interface IncomingRingtone {
   nativeId: string; callId: string; player?: media.AVPlayer; closeSource?: () => void;
 }
+interface OutgoingRingtone {
+  callId: string; timer: number; player?: media.AVPlayer; closeSource?: () => void;
+}
 
 /** This module owns the media Ability and control stream; neither belongs to a UTS page. */
 export class VoipBridge {
@@ -120,10 +123,11 @@ export class VoipBridge {
   private static audioRouteChosen = false
   private static audioRouteSerial = 0
   private static audioRouteWork: Promise<void> = Promise.resolve()
-  private static videoAudioRouting: VideoAudioRouting | undefined
+  private static callAudioRouting: CallAudioRouting | undefined
   static camera = false
   static cameraSwitching = false
   static remoteVideo = false
+  static mediaVisibilityChanged?: (foreground: boolean) => void
   static generation = 0
   static mediaId = ''
   static nativeId = ''
@@ -131,6 +135,8 @@ export class VoipBridge {
   static pendingIncoming: PendingIncoming | null = null
   private static incomingRingtone: IncomingRingtone | null = null
   private static ringtoneRelease: Promise<void> = Promise.resolve()
+  private static outgoingRingtone: OutgoingRingtone | null = null
+  private static outgoingRingtoneRelease: Promise<void> = Promise.resolve()
   static terminal: Set<string> = new Set()
   static reportedInvitations: Set<string> = new Set()
   private static handledMeetingMessages: Set<string> = new Set()
@@ -217,6 +223,10 @@ export class VoipBridge {
         return
       }
       if (command.op === 'watch' && command.snapshot) VoipBridge.adopt(command.snapshot)
+      else if (command.op === 'ringback' && command.callId) {
+        if (command.enabled === true) VoipBridge.startOutgoingRingtone(command.callId)
+        else VoipBridge.stopOutgoingRingtone(command.callId)
+      }
       else if (command.op === 'action') VoipBridge.action(command.action ?? '', command.answerMediaType ?? 'audio')
       else if (command.op === 'audioRoute') {
         if (command.route === 'speaker' || command.route === 'earpiece' || command.route === 'auto') VoipBridge.speaker(command.route === 'speaker')
@@ -228,6 +238,7 @@ export class VoipBridge {
       else if (command.op === 'switchCamera') VoipBridge.switchCamera()
       else if (command.op === 'background') {
         VoipBridge.background = command.hidden === true
+        VoipBridge.syncOutgoingRingtone()
         // EntryAbility hiding while the call Ability opens is not a camera-background event.
         if (VoipBridge.mediaContext == null) VoipBridge.media(raw)
       }
@@ -576,6 +587,8 @@ export class VoipBridge {
     const run = VoipBridge.generation
     if (!call || !config) return
     if (call.callerId === config.userId) {
+      // Agent calls may pre-send from UTS; do not repeat a completed idempotent invitation.
+      if (call.msgId) return
       const invitation: InvitationBody = { callId: call.callId, roomName: call.roomName ?? '', mediaType: call.mediaType }
       const result = await VoipBridge.request('/api/instant-message/messages', JSON.stringify({ convId: call.convId, deviceId: config.deviceId, clientMsgId: call.callId, msgType: 'voip', body: invitation }), true, config)
       if (VoipBridge.generation !== run || VoipBridge.current?.callId !== call.callId) { call.msgId = result.msgId; VoipBridge.notifyBusinessEnd(call, 'cancel', config); return }
@@ -618,7 +631,9 @@ export class VoipBridge {
       VoipBridge.audioRoutePending = false
       VoipBridge.audioRouteChosen = false
     }
-    VoipBridge.current = value; VoipBridge.emit('snapshot', '', value)
+    VoipBridge.current = value
+    if (value.state !== 'ringing') VoipBridge.stopOutgoingRingtone(value.callId)
+    VoipBridge.emit('snapshot', '', value)
     if (value.state === 'ended') { VoipBridge.finish(); return }
     if (value.calleeId === config.userId && value.acceptedDeviceId && value.acceptedDeviceId !== config.deviceId) { VoipBridge.finish('answeredElsewhere'); return }
     if (value.state === 'ringing') {
@@ -806,6 +821,7 @@ export class VoipBridge {
         if (VoipBridge.nativeVoiceCallId !== call.callId) VoipBridge.startTask()
         const id = call.callId, run = VoipBridge.generation
         if (firstConnection && VoipBridge.business()) VoipBridge.mediaJoined().catch(() => { if (run === VoipBridge.generation && VoipBridge.current?.callId === id) VoipBridge.finish('mediaFailed') })
+        VoipBridge.syncOutgoingRingtone()
       }
       if (event.type === 'reconnecting') VoipBridge.reconnecting = true
       if (event.type === 'peerMediaReady') VoipBridge.peerReady = true
@@ -920,6 +936,40 @@ export class VoipBridge {
     const avatar = raw.trim()
     const address = avatar.startsWith('/') && VoipBridge.avatarReference(avatar) ? baseUrl.replace(/\/$/, '') + avatar : avatar
     return /^https:\/\/[A-Za-z0-9.-]+(?::[0-9]{1,5})?\/[^\s\\]+$/.test(address) ? address : ''
+  }
+  /**
+   * 通话页头像：受保护地址（/api/f/、/api/user/avatar/）必须带 Bearer 拉取再解码成 PixelMap。
+   * ★ArkUI <image> 直连这些地址不带 Cookie，服务端回 200 + JSON 错误包，Image 解码失败后永远
+   *   只剩首字圆（鸿蒙拨打页实测）。与 Android VoipNativeCallView.loadPeerAvatar 同规则：只对
+   *   同源受保护路径带 token，跨域地址一律不带，避免把登录凭据发给第三方。
+   */
+  static async loadCallAvatar(reference: string, size: number = 208): Promise<image.PixelMap | null> {
+    const config = VoipBridge.configuration
+    const address = VoipBridge.avatarAddress(reference, config?.apiBaseUrl ?? '')
+    if (!config || !address) return null
+    const base = config.apiBaseUrl.replace(/\/$/, '')
+    const protectedPath = address.startsWith(base + '/api/f/') || address.startsWith(base + '/api/user/avatar/')
+    const connection = http.createHttp()
+    try {
+      const header: Record<string, string> = {}
+      if (protectedPath) header['Authorization'] = `Bearer ${config.accessToken}`
+      const response = await connection.request(address, {
+        method: http.RequestMethod.GET, header, expectDataType: http.HttpDataType.ARRAY_BUFFER,
+        connectTimeout: 4000, readTimeout: 4000, maxLimit: 4 * 1024 * 1024, usingCache: false,
+      })
+      if (response.responseCode !== 200 || !(response.result instanceof ArrayBuffer)) return null
+      const source = image.createImageSource(response.result)
+      try {
+        const info = await source.getImageInfo()
+        const width = info.size.width, height = info.size.height
+        if (width < 1 || height < 1 || width * height > 4096 * 4096) return null
+        const scale = Math.min(1, size / Math.max(width, height))
+        return await source.createPixelMap({ desiredSize: { width: Math.max(1, Math.round(width * scale)),
+          height: Math.max(1, Math.round(height * scale)) }, desiredPixelFormat: image.PixelMapFormat.RGBA_8888 })
+      } finally { await source.release().catch(() => {}) }
+    } catch (_) {
+      return null
+    } finally { connection.destroy() }
   }
   private static backfillCallerAvatar(call: CallData, avatar: string): void {
     const config = VoipBridge.configuration
@@ -1040,6 +1090,83 @@ export class VoipBridge {
       ringtone.closeSource = () => context.resourceManager.closeRawFdSync(source)
       player.fdSrc = descriptor
     } catch (error) { fail(error as BusinessError) }
+  }
+  static syncOutgoingRingtone(): void {
+    const call = VoipBridge.current, route = VoipBridge.audioRoute
+    const defaultRoute = call?.mediaType === 'video' ? 'speaker' : 'earpiece'
+    let speakerOnly = false
+    if (call?.mediaType === 'audio' && route === 'speaker') {
+      try {
+        const devices = audio.getAudioManager().getRoutingManager().getDevicesSync(audio.DeviceFlag.OUTPUT_DEVICES_FLAG)
+        speakerOnly = devices.length > 0 && !devices.some(device => device.deviceType === audio.DeviceType.EARPIECE)
+      } catch (_) {}
+    }
+    const routeReady = route.length > 0 && !VoipBridge.audioRoutePending &&
+      (VoipBridge.audioRouteChosen || route === defaultRoute || speakerOnly || (route !== 'speaker' && route !== 'earpiece'))
+    if (call && call.state === 'ringing' && call.callerId === VoipBridge.configuration?.userId &&
+      call.expiresAt > Date.now() && VoipBridge.connected && routeReady && (!VoipBridge.background || VoipBridge.mediaForeground)) {
+      VoipBridge.startOutgoingRingtone(call.callId)
+    } else VoipBridge.stopOutgoingRingtone()
+  }
+  private static async startOutgoingRingtone(id: string): Promise<void> {
+    const call = VoipBridge.current, context = VoipBridge.context
+    if (!context || !call || call.callId !== id || call.state !== 'ringing' ||
+      call.callerId !== VoipBridge.configuration?.userId || !VoipBridge.connected) return
+    if (VoipBridge.outgoingRingtone?.callId === id) return
+    VoipBridge.stopOutgoingRingtone()
+    const ringtone: OutgoingRingtone = { callId: id, timer: -1 }
+    VoipBridge.outgoingRingtone = ringtone
+    const source = 'voip/ringtone.m4a'
+    const fail = (error: BusinessError): void => {
+      if (VoipBridge.outgoingRingtone !== ringtone) return
+      console.warn(`[NuwaxVoip] outgoing ringtone failed: ${error.code}`)
+      VoipBridge.traceIncoming(`outgoingRingtoneFailed code=${error.code}`, id)
+      VoipBridge.stopOutgoingRingtone(id)
+    }
+    ringtone.timer = setTimeout(() => VoipBridge.stopOutgoingRingtone(id), 95000)
+    try {
+      await VoipBridge.outgoingRingtoneRelease
+      if (VoipBridge.outgoingRingtone !== ringtone) return
+      const player = await media.createAVPlayer()
+      if (VoipBridge.outgoingRingtone !== ringtone) { await player.release(); return }
+      ringtone.player = player
+      player.on('error', fail)
+      player.on('stateChange', state => {
+        if (VoipBridge.outgoingRingtone !== ringtone) return
+        if (VoipBridge.current?.callId !== id || VoipBridge.current.state !== 'ringing') {
+          VoipBridge.stopOutgoingRingtone(id); return
+        }
+        try {
+          if (state === 'initialized') {
+            player.audioRendererInfo = { usage: call.mediaType === 'video' ?
+              audio.StreamUsage.STREAM_USAGE_VIDEO_COMMUNICATION : audio.StreamUsage.STREAM_USAGE_VOICE_COMMUNICATION, rendererFlags: 0 }
+            player.prepare().catch(fail)
+          } else if (state === 'prepared') {
+            if (call.expiresAt <= Date.now()) { VoipBridge.stopOutgoingRingtone(id); return }
+            player.loop = true
+            player.play().catch(fail)
+          } else if (state === 'playing') {
+            console.info('[NuwaxVoip] outgoing ringtone playing')
+          }
+        } catch (error) { fail(error as BusinessError) }
+      })
+      const descriptor = context.resourceManager.getRawFdSync(source)
+      ringtone.closeSource = () => context.resourceManager.closeRawFdSync(source)
+      player.fdSrc = descriptor
+    } catch (error) { fail(error as BusinessError) }
+  }
+  private static stopOutgoingRingtone(id: string = ''): void {
+    const ringtone = VoipBridge.outgoingRingtone
+    if (!ringtone || (id.length > 0 && ringtone.callId !== id)) return
+    VoipBridge.outgoingRingtone = null
+    if (ringtone.timer >= 0) clearTimeout(ringtone.timer)
+    const player = ringtone.player
+    if (!player) { ringtone.closeSource?.(); return }
+    VoipBridge.outgoingRingtoneRelease = Promise.resolve().then(() => player.release()).finally(() => {
+      ringtone.closeSource?.()
+    }).catch((error: BusinessError): void => {
+      VoipBridge.traceIncoming(`outgoingRingtoneReleaseFailed code=${error.code}`, ringtone.callId)
+    })
   }
   private static stopIncomingRingtone(nativeId: string): void {
     const ringtone = VoipBridge.incomingRingtone
@@ -1256,8 +1383,8 @@ export class VoipBridge {
     if (!call) return
     let route = ''
     try {
-      const videoAudio = VoipBridge.videoAudioRouting
-      let type = videoAudio?.callId === call.callId ? videoAudio.currentDevice : undefined
+      const callAudio = VoipBridge.callAudioRouting
+      let type = callAudio?.callId === call.callId ? callAudio.currentDevice : undefined
       if (type === undefined) {
         const routing = audio.getAudioManager().getRoutingManager()
         const devices = routing.getPreferredOutputDeviceForRendererInfoSync({
@@ -1279,12 +1406,17 @@ export class VoipBridge {
     VoipBridge.emit('audioRoute')
     VoipBridge.emit('speaker', '', undefined, '', VoipBridge.speakerEnabled)
   }
-  private static async setVideoAudioDevice(id: string, enabled: boolean): Promise<void> {
-    let routing = VoipBridge.videoAudioRouting
+  /**
+   * ArkWeb/WebRTC 的远端音频属于 VoIP 播放流。鸿蒙已废弃的
+   * AudioRoutingManager.setCommunicationDevice 只会改变通信设备标记，不能切换这类流的
+   * 实际出口；语音和视频都必须通过 VOICE_COMMUNICATION AudioSession 选择默认设备。
+   */
+  private static async setCallAudioDevice(id: string, enabled: boolean): Promise<void> {
+    let routing = VoipBridge.callAudioRouting
     if (!routing) {
       const session = audio.getAudioManager().getSessionManager()
       const listener = (event: audio.CurrentOutputDeviceChangedEvent): void => {
-        const active = VoipBridge.videoAudioRouting
+        const active = VoipBridge.callAudioRouting
         if (!active || active.callId !== id || VoipBridge.current?.callId !== id) return
         active.currentDevice = event.devices[0]?.deviceType
         VoipBridge.refreshAudioRoute()
@@ -1294,7 +1426,7 @@ export class VoipBridge {
         previousDevice: session.isAudioSessionActivated() ? session.getDefaultOutputDevice() : audio.DeviceType.DEFAULT,
       }
       session.on('currentOutputDeviceChanged', listener)
-      VoipBridge.videoAudioRouting = routing
+      VoipBridge.callAudioRouting = routing
     }
     const session = routing.session
     if (!session.isAudioSessionActivated()) {
@@ -1303,14 +1435,13 @@ export class VoipBridge {
       routing.ownsSession = true
     }
     if (VoipBridge.current?.callId !== id) return
-    // Video defaults to speaker on Harmony even after the speaker override is removed.
     await session.setDefaultOutputDevice(enabled ? audio.DeviceType.SPEAKER : audio.DeviceType.EARPIECE)
   }
-  private static restoreVideoAudioDevice(id: string): void {
+  private static restoreCallAudioDevice(id: string): void {
     VoipBridge.audioRouteWork = VoipBridge.audioRouteWork.then(async () => {
-      const routing = VoipBridge.videoAudioRouting
+      const routing = VoipBridge.callAudioRouting
       if (!routing || routing.callId !== id) return
-      VoipBridge.videoAudioRouting = undefined
+      VoipBridge.callAudioRouting = undefined
       const session = routing.session
       try { session.off('currentOutputDeviceChanged', routing.listener) } catch (_) {}
       try {
@@ -1319,7 +1450,7 @@ export class VoipBridge {
         if (routing.ownsSession && session.isAudioSessionActivated()) await session.deactivateAudioSession()
       }
     }).catch((error: BusinessError) => {
-      VoipBridge.traceIncoming(`videoAudioRestoreFailed code=${error.code}`, id)
+      VoipBridge.traceIncoming(`callAudioRestoreFailed code=${error.code}`, id)
     })
   }
   static speaker(enabled: boolean, manual: boolean = true): void {
@@ -1334,13 +1465,9 @@ export class VoipBridge {
     VoipBridge.audioRouteWork = VoipBridge.audioRouteWork.then(async () => {
       if (!live()) return
       VoipBridge.refreshAudioRoute()
-      if (call?.mediaType === 'video') {
-        await VoipBridge.setVideoAudioDevice(id, enabled)
-        return
-      }
-      if (!manual && (VoipBridge.audioRoute === 'bluetooth' || VoipBridge.audioRoute === 'headset')) return
-      const routing = audio.getAudioManager().getRoutingManager()
-      await routing.setCommunicationDevice(audio.CommunicationDeviceType.SPEAKER, enabled)
+      if (!manual && call?.mediaType !== 'video' &&
+        (VoipBridge.audioRoute === 'bluetooth' || VoipBridge.audioRoute === 'headset')) return
+      await VoipBridge.setCallAudioDevice(id, enabled)
     }).catch((error: BusinessError) => {
       if (live()) VoipBridge.traceIncoming(`audioRouteFailed code=${error.code}`, id)
       if (live() && manual) VoipBridge.emit('error', 'CALL_AUDIO_ROUTE_FAILED')
@@ -1349,6 +1476,7 @@ export class VoipBridge {
       VoipBridge.refreshAudioRoute()
       VoipBridge.audioRoutePending = false
       VoipBridge.emit('audioRoutePending', '', undefined, '', false)
+      VoipBridge.syncOutgoingRingtone()
     })
   }
   static startTask(): void {
@@ -1385,6 +1513,7 @@ export class VoipBridge {
   }
   static finish(reason: string = '', notifyRemote: boolean = true): void {
     VoipBridge.clearPendingIncoming()
+    VoipBridge.stopOutgoingRingtone()
     VoipBridge.pendingVideoAnswer = ''
     const call = VoipBridge.current
     if (notifyRemote && call && VoipBridge.business()) VoipBridge.notifyBusinessEnd(call, reason)
@@ -1398,7 +1527,7 @@ export class VoipBridge {
     VoipBridge.media(JSON.stringify({ op: 'disconnect', callId: id })); VoipBridge.commands = []
     VoipBridge.reportState(voipCall.VoipCallState.VOIP_CALL_STATE_DISCONNECTED); VoipBridge.nativeId = ''
     if (id) {
-      VoipBridge.restoreVideoAudioDevice(id)
+      VoipBridge.restoreCallAudioDevice(id)
       VoipBridge.stopTask(id)
     }
     if (reason) VoipBridge.emit('localEnded', '', undefined, reason)

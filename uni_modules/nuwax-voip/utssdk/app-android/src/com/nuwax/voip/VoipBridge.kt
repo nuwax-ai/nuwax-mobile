@@ -12,6 +12,7 @@ import android.graphics.Color
 import android.graphics.Paint
 import android.media.AudioAttributes
 import android.media.AudioManager
+import android.media.MediaPlayer
 import android.media.Ringtone
 import android.media.RingtoneManager
 import android.net.Uri
@@ -130,6 +131,9 @@ object VoipBridge {
     private var onEarpiece = false
     private var audioRouteChosen = false
     private var defaultAudioRoutePending = false
+    private var outgoingRingback: MediaPlayer? = null
+    private var outgoingRingbackId = ""
+    private var outgoingRingbackTimeout: Job? = null
     private var proximityLock: PowerManager.WakeLock? = null
     private val terminal = LinkedHashSet<String>()
     private val incomingNotifications = VoipIncomingNotificationGate()
@@ -169,6 +173,52 @@ object VoipBridge {
     /** Only lifecycle stages: never log invitations, identities, URLs or credentials. */
     private fun trace(stage: String) {
         if (((context?.applicationInfo?.flags ?: 0) and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) Log.d("NuwaxVoip", stage)
+    }
+
+    private fun stopOutgoingRingback(id: String = "") {
+        if (id.isNotEmpty() && outgoingRingbackId != id) return
+        outgoingRingbackId = ""
+        outgoingRingbackTimeout?.cancel(); outgoingRingbackTimeout = null
+        val player = outgoingRingback; outgoingRingback = null
+        if (player != null) {
+            runCatching { player.stop() }
+            runCatching { player.release() }
+        }
+    }
+
+    private fun startOutgoingRingback(id: String) {
+        val call = current ?: return
+        if (id.isEmpty() || hidden || !connected || call.optString("callId") != id ||
+            call.optString("state") != "ringing" || call.optString("callerId") != config.optString("userId")) return
+        if (outgoingRingbackId == id && outgoingRingback != null) return
+        stopOutgoingRingback()
+        val ctx = context ?: return
+        try {
+            val player = MediaPlayer()
+            outgoingRingback = player; outgoingRingbackId = id
+            player.setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
+            ctx.assets.openFd("apps/__UNI__8BF05E4/www/static/ringtones/ringtone.m4a").use {
+                player.setDataSource(it.fileDescriptor, it.startOffset, it.length)
+            }
+            player.isLooping = true
+            player.setOnPreparedListener {
+                if (outgoingRingback === it && outgoingRingbackId == id && current?.optString("callId") == id &&
+                    current?.optString("state") == "ringing" && !hidden) it.start()
+                else if (outgoingRingback === it) stopOutgoingRingback(id)
+                else runCatching { it.release() }
+            }
+            player.setOnErrorListener { _, _, _ ->
+                Log.w("NuwaxVoip", "outgoing waiting sound failed")
+                if (outgoingRingback === player) stopOutgoingRingback(id)
+                true
+            }
+            outgoingRingbackTimeout = scope.launch { delay(95_000); stopOutgoingRingback(id) }
+            player.prepareAsync()
+        } catch (error: Exception) {
+            Log.w("NuwaxVoip", "outgoing waiting sound unavailable: ${error.javaClass.simpleName}")
+            stopOutgoingRingback(id)
+        }
     }
 
     @JvmStatic fun setActivity(value: Activity) {
@@ -349,13 +399,18 @@ object VoipBridge {
         val run = generation
         val id = call.optString("callId")
         val caller = call.optString("callerId")
+        val displayName = call.optString("callerDisplayName").trim()
+        val conv = call.optString("convId")
+        // callerId 可能缺失（后端事件版信封只给 senderName）：此时仍按会话坐标/昵称兜底，
+        // 不能用 caller 非空把整条补齐链路直接挡掉。
+        val canResolve = business() && (caller.isNotEmpty() || conv.isNotEmpty() || displayName.isNotEmpty())
         val settings = config
         incomingAvatarJob = scope.launch {
             var url = (call.opt("callerAvatar") as? String)?.trim().orEmpty()
             avatarDiag("incoming push=" + url.isNotEmpty() + " caller=" + caller.isNotEmpty() +
-                " name=" + call.optString("callerDisplayName").isNotEmpty() +
+                " name=" + displayName.isNotEmpty() + " conv=" + conv.isNotEmpty() +
                 (if (url.isNotEmpty()) " kind=" + avatarRefKind(url) else ""))
-            if (url.isEmpty() && business() && caller.isNotEmpty()) {
+            if (url.isEmpty() && canResolve) {
                 url = resolveCallerAvatar(caller, call, settings)
                 applyIncomingAvatar(url, id, run)
             }
@@ -364,7 +419,7 @@ object VoipBridge {
             var bitmap = loadPeerAvatar(url, 64) { avatarDiag("probe " + avatarRefKind(url) + " " + it) }
             // 推送里的头像地址可能已过期/跨域不可读。别让一个坏地址顶掉联系人，
             // 按与 1:1 相同的顺序重新解析一次再退回首字圆。
-            if (bitmap == null && business() && caller.isNotEmpty()) {
+            if (bitmap == null && canResolve) {
                 val fallback = resolveCallerAvatar(caller, call, settings, skip = url)
                 if (fallback.isNotEmpty() && fallback != url) {
                     url = fallback
@@ -406,40 +461,63 @@ object VoipBridge {
      */
     private suspend fun resolveCallerAvatar(caller: String, call: JSONObject, settings: JSONObject, skip: String = ""): String {
         val conv = call.optString("convId")
+        val displayName = call.optString("callerDisplayName")
         if (conv.isNotEmpty()) {
-            val peer = conversationCallerAvatar(conv, caller, settings)
+            val peer = conversationCallerAvatar(conv, caller, displayName, settings)
             if (peer.isNotEmpty() && peer != skip) { avatarDiag("source=conversation"); return peer }
         }
-        val contact = contactCallerAvatar(caller, settings)
-        if (contact.isNotEmpty() && contact != skip) { avatarDiag("source=contacts"); return contact }
-        val searched = searchCallerAvatar(caller, call.optString("callerDisplayName"), settings)
+        if (caller.isNotEmpty()) {
+            val contact = contactCallerAvatar(caller, settings)
+            if (contact.isNotEmpty() && contact != skip) { avatarDiag("source=contacts"); return contact }
+        }
+        val searched = searchCallerAvatar(caller, displayName, settings)
         if (searched.isNotEmpty() && searched != skip) { avatarDiag("source=search"); return searched }
         avatarDiag("source=none")
         return ""
     }
 
-    /** 消息版邀请/单聊邀请带 convId：单聊直接取对端头像，群会话从成员列表里按 callerId 找发起人。 */
-    private suspend fun conversationCallerAvatar(convId: String, caller: String, settings: JSONObject): String {
+    /**
+     * 带会话坐标时的发起人头像：单聊直接取对端头像；群会话从成员列表里找人。
+     * ★callerId 缺失时（后端事件版信封）单聊仍可用（对端就是发起人），群会话退化为按昵称匹配。
+     */
+    private suspend fun conversationCallerAvatar(convId: String, caller: String, displayName: String, settings: JSONObject): String {
         val conv = try {
             api("/api/instant-message/conversations/" + Uri.encode(convId), absolute = true, captured = settings)
         } catch (cancelled: CancellationException) { throw cancelled }
         catch (_: Exception) { avatarDiag("conversation-error"); return "" }
         if (conv.optInt("convType") == 1) {
-            if (conv.optString("peerUserId") != caller) { avatarDiag("conversation-miss"); return "" }
+            // 单聊：有 callerId 时必须是对端本人；没有时对端即邀请发起人。
+            if (caller.isNotEmpty() && conv.optString("peerUserId") != caller) { avatarDiag("conversation-miss"); return "" }
             return (conv.opt("peerAvatar") as? String)?.trim().orEmpty()
         }
-        // 群会话：群头像不是发起人头像，必须按成员行匹配 callerId。
+        // 群会话：群头像不是发起人头像，必须按成员行匹配。
         val members = try {
             api("/api/instant-message/conversations/" + Uri.encode(convId) + "/members?limit=100",
                 absolute = true, captured = settings).optJSONArray("records")
         } catch (cancelled: CancellationException) { throw cancelled }
         catch (_: Exception) { avatarDiag("members-error"); return "" }
         if (members == null) { avatarDiag("members-none"); return "" }
+        val name = displayName.trim()
+        var matched = ""
+        var count = 0
         for (index in 0 until members.length()) {
             val member = members.optJSONObject(index) ?: continue
-            if (member.optString("userId") == caller) return (member.opt("avatar") as? String)?.trim().orEmpty()
+            val hit = if (caller.isNotEmpty()) {
+                member.optString("userId") == caller
+            } else if (name.isNotEmpty()) {
+                // 群成员 name=全局昵称、nickName=群名片；与推送 senderName 做精确匹配。
+                val globalName = member.optString("name").trim()
+                val cardName = member.optString("nickName").trim()
+                (globalName.isNotEmpty() && globalName.equals(name, ignoreCase = true)) ||
+                    (cardName.isNotEmpty() && cardName.equals(name, ignoreCase = true))
+            } else false
+            if (!hit) continue
+            count += 1
+            if (count == 1) matched = (member.opt("avatar") as? String)?.trim().orEmpty()
+            if (count > 1) break
         }
-        avatarDiag("members-miss")
+        if (count == 1 && matched.isNotEmpty()) return matched
+        avatarDiag(if (count > 1) "members-ambiguous" else "members-miss")
         return ""
     }
 
@@ -461,7 +539,11 @@ object VoipBridge {
         return ""
     }
 
-    /** 非联系人（同群成员常见）：用推送里的发起人昵称搜人，按 callerId 精确命中，避免张冠李戴。 */
+    /**
+     * 非联系人（同群成员常见）：用推送里的发起人昵称搜人。
+     * ★有 callerId 时按 userId 精确命中；没有时只接受昵称/账号名与关键词完全一致且**唯一**的结果，
+     *   宁可不显示，也不拿一个同名的人的头像顶上去。
+     */
     private suspend fun searchCallerAvatar(caller: String, displayName: String, settings: JSONObject): String {
         val keyword = displayName.trim()
         if (keyword.isEmpty()) { avatarDiag("search-skip"); return "" }
@@ -472,11 +554,29 @@ object VoipBridge {
         catch (_: Exception) { avatarDiag("search-error"); return "" }
         val items = data.optJSONArray("items")
         if (items == null) { avatarDiag("search-none"); return "" }
+        if (caller.isNotEmpty()) {
+            for (index in 0 until items.length()) {
+                val item = items.optJSONObject(index) ?: continue
+                if (item.optString("userId") == caller) return (item.opt("avatar") as? String)?.trim().orEmpty()
+            }
+            avatarDiag("search-miss")
+            return ""
+        }
+        var matched = ""
+        var count = 0
         for (index in 0 until items.length()) {
             val item = items.optJSONObject(index) ?: continue
-            if (item.optString("userId") == caller) return (item.opt("avatar") as? String)?.trim().orEmpty()
+            val nick = item.optString("nickName").trim()
+            val account = item.optString("userName").trim()
+            val exact = (nick.isNotEmpty() && nick.equals(keyword, ignoreCase = true)) ||
+                (nick.isEmpty() && account.equals(keyword, ignoreCase = true))
+            if (!exact) continue
+            count += 1
+            if (count == 1) matched = (item.opt("avatar") as? String)?.trim().orEmpty()
+            if (count > 1) break
         }
-        avatarDiag("search-miss")
+        if (count == 1 && matched.isNotEmpty()) { avatarDiag("source=search-name"); return matched }
+        avatarDiag(if (count > 1) "search-ambiguous" else "search-miss")
         return ""
     }
 
@@ -687,9 +787,16 @@ object VoipBridge {
                     "microphone" -> setMicrophone(command.optBoolean("enabled"))
                     "camera" -> setCamera(command.optBoolean("enabled"))
                     "speaker" -> setSpeaker(command.optBoolean("enabled"))
+                    "ringback" -> {
+                        val id = command.optString("callId")
+                        if (id.isNotEmpty()) {
+                            if (command.optBoolean("enabled")) startOutgoingRingback(id) else stopOutgoingRingback(id)
+                        }
+                    }
                     "switchCamera" -> switchCamera()
                     "background" -> {
                         hidden = command.optBoolean("hidden")
+                        if (hidden) stopOutgoingRingback()
                         updateProximity()
                         if (!hidden && appCallUiId.isNotEmpty()) updatePresentedIncoming(appCallUiId)
                         if (cameraHandoffJob == null) updateCameraVisibility()
@@ -1016,7 +1123,8 @@ object VoipBridge {
         val next = JSONObject().put("protocol", "im-voip-v1").put("scene", "meeting")
             .put("callId", inviteId).put("inviteId", inviteId).put("roomName", room).put("title", title)
             .put("passcode", invitation.optString("passcode"))
-            .put("msgId", "").put("convId", "").put("version", 1).put("state", "ringing")
+            // 后端事件版信封可能带会话坐标（numeric）但不带 callerId/senderAvatar，留给头像反查用。
+            .put("msgId", "").put("convId", invitation.optString("convId")).put("version", 1).put("state", "ringing")
             .put("callerId", sender).put("calleeId", config.optString("userId")).put("acceptedDeviceId", "")
             .put("mediaType", media)
             .put("callerDisplayName", invitation.optString("displayName", title))
@@ -1222,6 +1330,9 @@ object VoipBridge {
         val call = current ?: return@withContext
         val settings = JSONObject(config.toString()); val run = generation
         if (call.optString("callerId") == config.optString("userId")) {
+            // Agent calls can pre-send from UTS so the proxy starts while native media is preparing.
+            // A non-empty msgId proves that idempotent send already completed.
+            if (call.optString("msgId").isNotEmpty()) return@withContext
             val invitation = JSONObject().put("convId", call.getString("convId")).put("deviceId", config.getString("deviceId")).put("clientMsgId", call.getString("callId")).put("msgType", "voip")
                 .put("body", JSONObject().put("callId", call.getString("callId")).put("roomName", call.getString("roomName")).put("mediaType", call.getString("mediaType")))
             val response = api("/api/instant-message/messages", invitation, true, settings)
@@ -1278,7 +1389,9 @@ object VoipBridge {
         if (snapshot.optString("state") == "ringing" && snapshot.optLong("expiresAt") <= System.currentTimeMillis()) return
         val first = old == null || old.optString("callId") != id
         if (first) { microphone = true; camera = snapshot.optString("mediaType") == "video"; speaker = false; onEarpiece = false; audioRouteChosen = false; defaultAudioRoutePending = false }
-        current = snapshot; emitSnapshot(snapshot)
+        current = snapshot
+        if (snapshot.optString("state") != "ringing") stopOutgoingRingback(id)
+        emitSnapshot(snapshot)
         updateProximity()
         if (snapshot.optString("state") == "ended") { finish(); return }
         expiryJob?.cancel(); expiryJob = null
@@ -1770,6 +1883,12 @@ object VoipBridge {
         val view = FrameLayout(ctx); view.setBackgroundColor(android.graphics.Color.BLACK)
         views[view] = if (local) "local" else "remote"; scope.launch { refreshViews() }; return view
     }
+    internal fun swapVideoViews(primary: FrameLayout, preview: FrameLayout, localPrimary: Boolean) {
+        if (!views.containsKey(primary) || !views.containsKey(preview)) return
+        views[primary] = if (localPrimary) "local" else "remote"
+        views[preview] = if (localPrimary) "remote" else "local"
+        refreshViews()
+    }
     @JvmStatic fun releaseVideoView(view: FrameLayout) {
         val renderer = renderers.remove(view) ?: view.getChildAt(0) as? TextureViewRenderer
         if (renderer != null) {
@@ -1878,6 +1997,7 @@ object VoipBridge {
             if (!terminal.add(id)) return
             if (terminal.size > 128) terminal.remove(terminal.first())
         }
+        stopOutgoingRingback(id)
         if (notifyRemote && reason.isNotEmpty() && reason != "answeredElsewhere" && reason != "sessionChanged") closeServerCall(reason)
         if (reason.isNotEmpty()) emit("localEnded", "reason", reason)
         // Close the visible native call screen before the renderer is detached.

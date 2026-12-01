@@ -109,9 +109,16 @@ function ordinaryNotificationCategory(body) {
   return category
 }
 
-/** 只有一对一通话才下发 VoipCall 渠道；会议邀请和 IM 消息都不传 channelId。 */
+/**
+ * 一对一通话与会议邀请都走来电渠道：两者都是「响铃类」通知，端上渠道已建好
+ * （nuwax-voip-incoming-v2 = IMPORTANCE_HIGH + 铃声）。IM 消息不传 channelId。
+ * ★会议邀请也要传：华为在 App 被划掉时只展示「通知消息」，没有 channel_id 会落到
+ *   默认渠道而没有铃声（2026-12-01 真机复现）。
+ */
 function notificationChannel(body) {
-  return body.type === 'voip' && body.payload?.scene === 'call' ? VOIP_CHANNEL : ''
+  if (body.type !== 'voip') return ''
+  const scene = body.payload?.scene
+  return scene === 'call' || scene === 'meeting' ? VOIP_CHANNEL : ''
 }
 
 /**
@@ -133,13 +140,13 @@ function withEnvelopeType(body) {
 }
 
 /** 只有白名单渠道名才下发，避免调用方注入任意通知渠道。 */
-function buildChannelOptions(channelId) {
+function buildChannelOptions(channelId, category) {
   if (channelId !== VOIP_CHANNEL) return null
-  return {
-    android: {
-      HW: { '/message/android/notification/channel_id': VOIP_CHANNEL }
-    }
-  }
+  const hw = { '/message/android/notification/channel_id': VOIP_CHANNEL }
+  // 华为「音视频通话（VOIP）」自分类权益只作用于通知消息。顶层 category 依赖
+  // uni-push 的映射，这里显式写进华为通道参数，避免权益已开通却仍按营销类降级。
+  if (category && category.huawei) hw['/message/android/notification/category'] = category.huawei
+  return { android: { HW: hw } }
 }
 
 /** 厂商角标 options 与通话渠道 options 必须合并，直接赋值会互相覆盖。 */
@@ -434,6 +441,27 @@ async function sendMeetingRing(body, route, nativeVoip, invocationId, pushEnviro
   return sendOrdinaryPush(meetingNoticeBody(body), [body.push_clientid], null, null, invocationId)
 }
 
+/**
+ * 华为 Android 的离线兜底：`ups.transmission` 是数据消息，App 被划掉后华为只离线缓存、
+ * 不弹通知也不响铃（真机 2026-12-01 复现，个推侧返回 successed_offline 但设备无感知）。
+ * 只有「通知消息」才由系统在进程被杀时展示，并按下发的 channel_id 播放铃声。
+ * 所以透传之外再补一条同 cid 的通知：
+ *   - App 在线/前台：force_notification=false，不额外打扰，原生来电界面照常；
+ *   - App 被杀：系统展示通知并按 nuwax-voip-incoming-v2 渠道响铃，点击进会议/来电页。
+ */
+const RING_NOTICE_TTL = 60_000
+async function sendHuaweiRingNotice(body, cid, nativeVoip, invocationId) {
+  const notice = Object.assign({}, body, {
+    push_clientid: cid,
+    // 透传的 5s ttl 只够在线投递；通知要覆盖整个邀请窗口。
+    settings: { ttl: RING_NOTICE_TTL },
+  })
+  delete notice.callRoute
+  return sendOrdinaryPush(
+    notice, [cid], { payload: nativeVoip.payload, settings: { ttl: RING_NOTICE_TTL } }, null, invocationId
+  )
+}
+
 async function sendNativeVoip(body, route, nativeVoip, invocationId, harmonyTestMessage) {
   const huaweiTransmission = route.transport === 'android-huawei'
   const harmony = route.transport === 'harmony-huawei'
@@ -468,6 +496,12 @@ async function sendNativeVoip(body, route, nativeVoip, invocationId, harmonyTest
           push_channel: pushChannel
         }
       })
+      // 华为：透传之后补一条通知消息，保证 App 被杀时系统仍能展示并响铃。
+      // 其它 Android 厂商的传输路由（如 android-getui）不受影响。
+      // 内层 try：兜底通知失败不能把已经成功的透传结果改写成失败（也不触发 catch 里的补发）。
+      if (huaweiTransmission) {
+        try { await sendHuaweiRingNotice(body, route.cid, nativeVoip, invocationId) } catch (_) {}
+      }
     } else {
       const ios = route.platform === 'ios'
       const nativeOptions = ios ? mergeOptions(nativeVoip.options, buildChannelOptions(notificationChannel(body))) : nativeVoip.options
@@ -499,8 +533,12 @@ async function sendNativeVoip(body, route, nativeVoip, invocationId, harmonyTest
       ...(harmony ? { testMessage: harmonyTestMessage } : {}),
     }))
     return { errCode, data: { requestId: nativeVoip.requestId, tasks } }
-  } catch {
+  } catch (err) {
     console.error('[push-send] call transport failed', JSON.stringify({ invocationId, cid: route.cid, requestId: nativeVoip.requestId }))
+    // 透传失败时通知兜底更关键：否则华为设备彻底静默。单独 try，失败不覆盖上面的错误结果。
+    if (huaweiTransmission) {
+      try { await sendHuaweiRingNotice(body, route.cid, nativeVoip, invocationId) } catch (_) {}
+    }
     return { errCode: -1, data: { requestId: nativeVoip.requestId } }
   }
 }
@@ -598,6 +636,10 @@ async function handle(event, invocationId, pushEnvironment) {
   // 顶层 type="voip" 是通话/会议的显式声明；payload.type 缺失时由云函数回填。
   body = withEnvelopeType(body)
   const iosRegistrations = body.payload?.iosVoip
+  // APNs 业务环境：生产空间固定 production；测试空间默认 development，可用环境变量覆盖。
+  const apnsEnvironment = pushEnvironment === 'test'
+    ? (process.env.NUWAX_VOIP_IOS_APNS_ENVIRONMENT || 'development')
+    : 'production'
   const androidGetuiIds = Array.isArray(body.payload?.androidGetui)
     ? callTargetCids(body.payload.androidGetui)
     : null
@@ -684,8 +726,7 @@ async function handle(event, invocationId, pushEnvironment) {
     const notificationCids = []
     for (let i = 0; i < ids.length; i++) {
       const cid = ids[i]
-      const iosRoute = iosCallRouteForCid(cid, iosRegistrations,
-        process.env.NUWAX_VOIP_IOS_APNS_ENVIRONMENT || 'development')
+      const iosRoute = iosCallRouteForCid(cid, iosRegistrations, apnsEnvironment)
       const route = iosRoute ?? await resolveAutoCallRoute(
         cid, invocationId, allowHarmony, androidGetui)
       if (route != null) {
@@ -740,9 +781,13 @@ async function handle(event, invocationId, pushEnvironment) {
  *   所以 `[push-send] done ... ms=` 若接近或超过 3000，先怀疑超时重试，而不是云函数重发。
  */
 exports.main = async (event, context) => {
-  if (event?.Type === 'Timer' && event.TriggerName === 'pruneMeetingInvites' &&
-      context?.SPACEINFO?.spaceId === TEST_SPACE) {
-    await meetingStore(uniCloud).prune()
+  if (event?.Type === 'Timer' && event.TriggerName === 'pruneMeetingInvites') {
+    try {
+      await meetingStore(uniCloud).prune()
+    } catch (e) {
+      // 清理失败只记日志：过期记录不能影响普通推送入口。
+      console.error('[push-send] prune failed', (e && e.message) || String(e))
+    }
     return
   }
   const spaceId = context?.SPACEINFO?.spaceId
@@ -779,8 +824,8 @@ async function sendOrdinaryPush(body, ids, voip, meeting, invocationId) {
   const expiry = body.settings && Number.isSafeInteger(body.settings.ttl) ? body.settings.ttl : null
   // 厂商离线角标参数（App 进程不在时唯一能改桌面角标的途径）
   const vendorBadgeOptions = buildVendorBadgeOptions(body.badge)
-  // 只有一对一通话才下发 VoipCall 渠道；会议邀请和 IM 消息都不传 channelId。
-  const channelOptions = buildChannelOptions(notificationChannel(body))
+  // 通话与会议响铃都下发电渠渠道参数；IM 消息不传 channelId。
+  const channelOptions = buildChannelOptions(notificationChannel(body), category)
   // ★小米通知类别 + 模板：缺 channel_id/template_id 会被小米 27001/10016 拒收
   const xiaomiChannel = resolveXiaomiChannel(body, payload)
   const sendOptions = mergeOptions(

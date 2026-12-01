@@ -125,6 +125,7 @@ describe('Harmony generated VoIP host', () => {
     // Hvigor reads these abilities during configuration, before the preparation plugin patches assets.
     const abilities = JSON5.parse(overlay).module.abilities;
     expect(abilities[0].skills).toContainEqual({ actions: [listener] });
+    expect(abilities[0].backgroundModes).toEqual(['audioPlayback', 'audioRecording', 'voip']);
     expect(abilities[1]).toMatchObject({
       name: 'NuwaxVoipMediaAbility', backgroundModes: ['voip'], orientation: 'portrait', exported: false,
     });
@@ -199,9 +200,10 @@ export default class EntryAbility extends UniEntryAbility {
     expect(project.read(`${media}/harmony.css`)).toContain('.local-video');
     expect(project.read(`${media}/ringtone.m4a`)).toBe('shared ringtone fixture');
     expect(project.read(`${media}/call-icons/microphone-off-ink.png`).length).toBeGreaterThan(0);
-    expect(abilities[0].backgroundModes).toBeUndefined();
+    expect(abilities[0].backgroundModes).toEqual(['voip']);
     expect(source).not.toContain('HarmonyNativeVoice');
-    expect(source).not.toContain('handleMeetingBackgroundWant');
+    expect(source.match(/nuwax-meeting-task-return/g)).toHaveLength(1);
+    expect(source).toMatch(/onNewWant\([^)]*\): void \{\s+if \(VoipBridge\.current == null\) handleMeetingBackgroundWant\(want\) .*\n\s+super\.onNewWant\(/);
     const meetingMedia = project.read(`${entry}/resources/rawfile/nuwax-meeting/media.html`);
     const meetingRoom = project.read(`${entry}/resources/rawfile/nuwax-meeting/room.js`);
     expect(meetingMedia).toBe(readFileSync(join(root, 'harmony-configs/entry/src/main/resources/rawfile/nuwax-meeting/media.html'), 'utf8'));

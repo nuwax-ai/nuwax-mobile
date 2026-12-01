@@ -73,8 +73,18 @@ describe('VoIP feature integration boundary', () => {
     expect(signalReceiver).toContain('showMediaHint(');
     expect(signalReceiver).toContain('emitMeetingInviteSignal(event)');
     expect(bridge).toContain('snapshot.put("mediaHintTitle"');
-    expect(nativeView).toContain('meetingHint.visibility = if (mediaHintTitle.isNotEmpty()');
+    expect(nativeView).toContain('meetingHint.visibility = if (hintShown)');
     expect(manager).toMatch(/#ifdef APP-ANDROID \|\| APP-IOS[\s\S]*?eventBus\.emit\("" \+ EVENT_TYPE\.ImCustomEvent, signal\)/);
+    // 通话中原生轻提示必须给出「忽略 / 加入」两个入口：视频通话不再为了避让
+    // 右上角本地画面把卡片挤偏（卡片固定在底部操作区上方）。
+    expect(bridge).toContain('internal fun rejectMediaHint(');
+    expect(bridge).toContain('put("mediaHintInviteId"');
+    expect(nativeView).toContain('invite("reject")');
+    expect(nativeView).toContain('invite("accept")');
+    expect(nativeView).toContain('hintButton(HINT_JOIN_BUSY, HINT_JOIN_BUSY_TEXT)');
+    expect(nativeView).toContain('updateLocalVideoTop(');
+    expect(nativeView).not.toContain('if (hasVideo) 126 else 16');
+    expect(manager).toContain('hideHandledMeetingInviteBanner(msgId, inviteId);');
   });
 
   it('skips iOS system presentation for foreground meetings only when PushKit permits it', () => {

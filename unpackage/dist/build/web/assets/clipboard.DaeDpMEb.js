@@ -1,0 +1,1 @@
+import{fe as a,ff as t}from"./index-6rHgnd3e.js";function s(s,n,c){if(0==s.length)return c(),null;const e="".concat(s);a({data:e,showToast:!1,success:()=>{t(new UTSJSONObject({success:a=>{(null!=a.data?"".concat(a.data):"").length>0?n():c()},fail:()=>{n()}}))},fail:()=>{c()}})}export{s as w};

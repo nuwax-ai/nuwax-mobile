@@ -587,6 +587,8 @@ export class VoipBridge {
     const run = VoipBridge.generation
     if (!call || !config) return
     if (call.callerId === config.userId) {
+      // Agent calls may pre-send from UTS; do not repeat a completed idempotent invitation.
+      if (call.msgId) return
       const invitation: InvitationBody = { callId: call.callId, roomName: call.roomName ?? '', mediaType: call.mediaType }
       const result = await VoipBridge.request('/api/instant-message/messages', JSON.stringify({ convId: call.convId, deviceId: config.deviceId, clientMsgId: call.callId, msgType: 'voip', body: invitation }), true, config)
       if (VoipBridge.generation !== run || VoipBridge.current?.callId !== call.callId) { call.msgId = result.msgId; VoipBridge.notifyBusinessEnd(call, 'cancel', config); return }

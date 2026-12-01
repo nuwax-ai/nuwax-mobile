@@ -404,12 +404,8 @@ describe('Harmony system call cold start', () => {
       VoipBridge.speaker(mediaType === 'video', false);
       await vi.waitFor(() => expect(VoipBridge.audioRoutePending).toBe(false));
       expect(kits.getOutputDevices).toHaveBeenCalledWith({ usage, rendererFlags: 0 });
-      if (mediaType === 'video') {
-        expect(kits.setDefaultOutputDevice).toHaveBeenCalledExactlyOnceWith('speaker');
-        expect(kits.setCommunicationDevice).not.toHaveBeenCalled();
-      } else {
-        expect(kits.setCommunicationDevice).toHaveBeenCalledExactlyOnceWith('speaker', false);
-      }
+      expect(kits.setDefaultOutputDevice).toHaveBeenCalledExactlyOnceWith(route);
+      expect(kits.setCommunicationDevice).not.toHaveBeenCalled();
       expect(VoipBridge.audioRoute).toBe(route);
       VoipBridge.speaker(mediaType === 'audio');
       VoipBridge.speaker(mediaType === 'video', false);
@@ -420,14 +416,14 @@ describe('Harmony system call cold start', () => {
         await vi.waitFor(() => expect(VoipBridge.audioRoutePending).toBe(false));
         expect(VoipBridge.audioRoute).toBe('speaker');
         expect(kits.setDefaultOutputDevice.mock.calls).toEqual([['speaker'], ['earpiece'], ['speaker']]);
-        expect(kits.activateAudioSession).toHaveBeenCalledOnce();
-        VoipBridge.finish('ended', false);
-        await vi.waitFor(() => expect(kits.deactivateAudioSession).toHaveBeenCalledOnce());
-        expect(kits.setDefaultOutputDevice).toHaveBeenLastCalledWith('default');
-        expect(kits.offOutputDeviceChange).toHaveBeenCalledExactlyOnceWith('currentOutputDeviceChanged', kits.onOutputDeviceChange.mock.lastCall?.[1]);
       } else {
-        expect(kits.setCommunicationDevice).toHaveBeenCalledTimes(2);
+        expect(kits.setDefaultOutputDevice.mock.calls).toEqual([['earpiece'], ['speaker']]);
       }
+      expect(kits.activateAudioSession).toHaveBeenCalledOnce();
+      VoipBridge.finish('ended', false);
+      await vi.waitFor(() => expect(kits.deactivateAudioSession).toHaveBeenCalledOnce());
+      expect(kits.setDefaultOutputDevice).toHaveBeenLastCalledWith('default');
+      expect(kits.offOutputDeviceChange).toHaveBeenCalledExactlyOnceWith('currentOutputDeviceChanged', kits.onOutputDeviceChange.mock.lastCall?.[1]);
     },
   );
 
@@ -921,6 +917,13 @@ describe('PC-aligned business lifecycle', () => {
     VoipBridge.current = outgoing();
     vi.mocked(VoipBridge.request).mockRejectedValueOnce(new Error('invitation failed'));
     await expect(VoipBridge.mediaJoined()).rejects.toThrow('invitation failed');
+  });
+  it('does not resend an agent invitation that UTS already completed', async () => {
+    setup();
+    VoipBridge.current = { ...outgoing(), msgId: 'early-agent-message' };
+    await VoipBridge.mediaJoined();
+    expect(VoipBridge.request).not.toHaveBeenCalled();
+    expect(VoipBridge.current?.msgId).toBe('early-agent-message');
   });
   it.each([401, 403])('expires the current session on HTTP %s instead of treating it as a retryable report failure', async status => {
     setup();

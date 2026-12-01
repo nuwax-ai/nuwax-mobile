@@ -38,7 +38,7 @@ interface ResolvedIncoming { call?: CallData; meeting?: MeetingInvitation; calle
 interface IncomingIdentity { callerName: string; picture: image.PixelMap | null; invalid: boolean }
 interface SignalBody { callId?: string; convId?: string; msgId?: string; userId?: string; reason?: string }
 interface ImFrame { op: number; body: CallData }
-interface VideoAudioRouting {
+interface CallAudioRouting {
   callId: string
   session: audio.AudioSessionManager
   previousDevice: audio.DeviceType
@@ -123,7 +123,7 @@ export class VoipBridge {
   private static audioRouteChosen = false
   private static audioRouteSerial = 0
   private static audioRouteWork: Promise<void> = Promise.resolve()
-  private static videoAudioRouting: VideoAudioRouting | undefined
+  private static callAudioRouting: CallAudioRouting | undefined
   static camera = false
   static cameraSwitching = false
   static remoteVideo = false
@@ -1385,12 +1385,17 @@ export class VoipBridge {
     VoipBridge.emit('audioRoute')
     VoipBridge.emit('speaker', '', undefined, '', VoipBridge.speakerEnabled)
   }
-  private static async setVideoAudioDevice(id: string, enabled: boolean): Promise<void> {
-    let routing = VoipBridge.videoAudioRouting
+  /**
+   * ArkWeb/WebRTC 的远端音频属于 VoIP 播放流。鸿蒙已废弃的
+   * AudioRoutingManager.setCommunicationDevice 只会改变通信设备标记，不能切换这类流的
+   * 实际出口；语音和视频都必须通过 VOICE_COMMUNICATION AudioSession 选择默认设备。
+   */
+  private static async setCallAudioDevice(id: string, enabled: boolean): Promise<void> {
+    let routing = VoipBridge.callAudioRouting
     if (!routing) {
       const session = audio.getAudioManager().getSessionManager()
       const listener = (event: audio.CurrentOutputDeviceChangedEvent): void => {
-        const active = VoipBridge.videoAudioRouting
+        const active = VoipBridge.callAudioRouting
         if (!active || active.callId !== id || VoipBridge.current?.callId !== id) return
         active.currentDevice = event.devices[0]?.deviceType
         VoipBridge.refreshAudioRoute()
@@ -1400,7 +1405,7 @@ export class VoipBridge {
         previousDevice: session.isAudioSessionActivated() ? session.getDefaultOutputDevice() : audio.DeviceType.DEFAULT,
       }
       session.on('currentOutputDeviceChanged', listener)
-      VoipBridge.videoAudioRouting = routing
+      VoipBridge.callAudioRouting = routing
     }
     const session = routing.session
     if (!session.isAudioSessionActivated()) {
@@ -1409,14 +1414,13 @@ export class VoipBridge {
       routing.ownsSession = true
     }
     if (VoipBridge.current?.callId !== id) return
-    // Video defaults to speaker on Harmony even after the speaker override is removed.
     await session.setDefaultOutputDevice(enabled ? audio.DeviceType.SPEAKER : audio.DeviceType.EARPIECE)
   }
-  private static restoreVideoAudioDevice(id: string): void {
+  private static restoreCallAudioDevice(id: string): void {
     VoipBridge.audioRouteWork = VoipBridge.audioRouteWork.then(async () => {
-      const routing = VoipBridge.videoAudioRouting
+      const routing = VoipBridge.callAudioRouting
       if (!routing || routing.callId !== id) return
-      VoipBridge.videoAudioRouting = undefined
+      VoipBridge.callAudioRouting = undefined
       const session = routing.session
       try { session.off('currentOutputDeviceChanged', routing.listener) } catch (_) {}
       try {
@@ -1425,7 +1429,7 @@ export class VoipBridge {
         if (routing.ownsSession && session.isAudioSessionActivated()) await session.deactivateAudioSession()
       }
     }).catch((error: BusinessError) => {
-      VoipBridge.traceIncoming(`videoAudioRestoreFailed code=${error.code}`, id)
+      VoipBridge.traceIncoming(`callAudioRestoreFailed code=${error.code}`, id)
     })
   }
   static speaker(enabled: boolean, manual: boolean = true): void {
@@ -1440,13 +1444,9 @@ export class VoipBridge {
     VoipBridge.audioRouteWork = VoipBridge.audioRouteWork.then(async () => {
       if (!live()) return
       VoipBridge.refreshAudioRoute()
-      if (call?.mediaType === 'video') {
-        await VoipBridge.setVideoAudioDevice(id, enabled)
-        return
-      }
-      if (!manual && (VoipBridge.audioRoute === 'bluetooth' || VoipBridge.audioRoute === 'headset')) return
-      const routing = audio.getAudioManager().getRoutingManager()
-      await routing.setCommunicationDevice(audio.CommunicationDeviceType.SPEAKER, enabled)
+      if (!manual && call?.mediaType !== 'video' &&
+        (VoipBridge.audioRoute === 'bluetooth' || VoipBridge.audioRoute === 'headset')) return
+      await VoipBridge.setCallAudioDevice(id, enabled)
     }).catch((error: BusinessError) => {
       if (live()) VoipBridge.traceIncoming(`audioRouteFailed code=${error.code}`, id)
       if (live() && manual) VoipBridge.emit('error', 'CALL_AUDIO_ROUTE_FAILED')
@@ -1505,7 +1505,7 @@ export class VoipBridge {
     VoipBridge.media(JSON.stringify({ op: 'disconnect', callId: id })); VoipBridge.commands = []
     VoipBridge.reportState(voipCall.VoipCallState.VOIP_CALL_STATE_DISCONNECTED); VoipBridge.nativeId = ''
     if (id) {
-      VoipBridge.restoreVideoAudioDevice(id)
+      VoipBridge.restoreCallAudioDevice(id)
       VoipBridge.stopTask(id)
     }
     if (reason) VoipBridge.emit('localEnded', '', undefined, reason)

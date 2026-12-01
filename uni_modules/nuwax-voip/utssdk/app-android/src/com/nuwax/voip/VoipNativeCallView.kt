@@ -59,6 +59,15 @@ internal class VoipNativeCallView(
     private val compact = resources.configuration.screenHeightDp < 450
     private val remote = VoipBridge.createVideoView(context, false)
     private val local = VoipBridge.createVideoView(context, true)
+    private var localPrimary = false
+    private var displayedCallId = ""
+    private val previewTouch = View(context).apply {
+        isFocusable = true
+        setOnClickListener {
+            localPrimary = !localPrimary
+            VoipBridge.swapVideoViews(remote, local, localPrimary)
+        }
+    }
     private val shade = View(context).apply {
         background = gradient(Color.TRANSPARENT, Color.argb(217, 0, 0, 0))
         importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
@@ -203,6 +212,9 @@ internal class VoipNativeCallView(
                 addView(videoActions)
             }, LinearLayout.LayoutParams(dp(dockWidth), LayoutParams.WRAP_CONTENT))
         }, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        content.addView(previewTouch, LayoutParams(dp(94), dp(138), Gravity.TOP or Gravity.END).apply {
+            topMargin = dp(64); marginEnd = dp(16)
+        })
     }
 
     private fun header(minimize: () -> Unit) = FrameLayout(context).apply {
@@ -227,6 +239,11 @@ internal class VoipNativeCallView(
     }
 
     fun render(value: JSONObject, ringing: Boolean, hasVideo: Boolean, answering: Boolean) {
+        val callId = value.optString("callId")
+        if (displayedCallId != callId) {
+            displayedCallId = callId
+            if (localPrimary) { localPrimary = false; VoipBridge.swapVideoViews(remote, local, false) }
+        }
         val incoming = value.optBoolean("incoming")
         val meeting = value.optString("scene") == "meeting"
         minimizeText.text = VoipBridge.label(if (meeting) "meetingMinimize" else "minimize")
@@ -280,12 +297,18 @@ internal class VoipNativeCallView(
         val showVideo = !meeting && !ringing && hasVideo
         val showRemoteVideo = showVideo && value.optBoolean("remoteVideo")
         val cameraOn = value.optBoolean("camera")
+        if ((!showRemoteVideo || !cameraOn) && localPrimary) {
+            localPrimary = false
+            VoipBridge.swapVideoViews(remote, local, false)
+        }
         updateIdentity(showRemoteVideo, active && !reconnecting)
         remote.visibility = if (showRemoteVideo) VISIBLE else INVISIBLE
         local.visibility = if (showVideo && cameraOn) VISIBLE else INVISIBLE
         // 横幅在页头下方：视频通话时把右上角本地画面下移，避免被横幅压住。
         // 极矮屏幕（compact）没有足够空间，改为暂时收起小窗，横幅消失后自动恢复。
         if (showVideo && hintShown && compact) local.visibility = INVISIBLE
+        previewTouch.visibility = if (showRemoteVideo && cameraOn && local.visibility == VISIBLE) VISIBLE else GONE
+        previewTouch.contentDescription = VoipBridge.label("swapVideo")
         updateLocalVideoTop(showVideo && hintShown && !compact)
         shade.visibility = if (showRemoteVideo) VISIBLE else GONE
         ringActions.visibility = if (ringing) VISIBLE else GONE
@@ -341,6 +364,11 @@ internal class VoipNativeCallView(
         if (params.topMargin != top) {
             params.topMargin = top
             local.layoutParams = params
+        }
+        val touchParams = previewTouch.layoutParams as? FrameLayout.LayoutParams
+        if (touchParams != null && touchParams.topMargin != top) {
+            touchParams.topMargin = top
+            previewTouch.layoutParams = touchParams
         }
     }
 

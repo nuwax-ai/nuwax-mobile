@@ -11,14 +11,27 @@ export function isPeerMediaReady(data, topic, callId) {
 export function createMediaEngine(emit, root = document.body) {
   let room = null, generation = 0, fixture = null, microphone = true, camera = false, hidden = false, callId = '';
   let remoteLeftTimer = null, cameraRoom = null, localPreview = null;
+  let localPrimary = false;
+  const remoteVideos = new Map();
   let cameraWork = Promise.resolve();
   const views = new Set();
   const notify = (type, extra = {}) => emit({ type, callId, ...extra });
+  const updateVideoLayout = () => {
+    const remote = [...remoteVideos].find(([publication]) => !publication.isMuted)?.[1];
+    if (localPrimary && (!localPreview || !remote)) {
+      localPrimary = false;
+    }
+    if (localPreview) localPreview.element.className = localPrimary ? 'local-video video-primary' : 'local-video';
+    for (const [publication, element] of remoteVideos) {
+      element.className = localPrimary && !publication.isMuted ? 'remote-video video-preview' : 'remote-video';
+    }
+  };
   const removeLocalPreview = () => {
     if (!localPreview) return;
     localPreview.track.detach(localPreview.element);
     localPreview.element.remove();
     localPreview = null;
+    updateVideoLayout();
   };
   const updatePreviewMirror = (track, fallback = 'user') => {
     if (localPreview?.track !== track) return;
@@ -50,6 +63,7 @@ export function createMediaEngine(emit, root = document.body) {
       localPreview = { track, element };
       updatePreviewMirror(track);
       root.append(element);
+      updateVideoLayout();
     }
   });
   const clear = async () => {
@@ -61,6 +75,7 @@ export function createMediaEngine(emit, root = document.body) {
     const oldFixture = fixture; fixture = null;
     for (const view of views) view.remove();
     views.clear();
+    remoteVideos.clear(); localPrimary = false;
     if (oldFixture) { oldFixture.oscillator.stop(); await oldFixture.context.close(); }
     await previous?.disconnect();
   };
@@ -84,6 +99,13 @@ export function createMediaEngine(emit, root = document.body) {
     if (command.op === 'camera') {
       camera = command.enabled === true;
       await updateCamera();
+      return;
+    }
+    if (command.op === 'swapVideo') {
+      const remote = [...remoteVideos].some(([publication]) => !publication.isMuted);
+      if (!localPreview || !remote) return;
+      localPrimary = !localPrimary;
+      updateVideoLayout();
       return;
     }
     if (command.op === 'switchCamera') {
@@ -136,7 +158,6 @@ export function createMediaEngine(emit, root = document.body) {
       }, 3000);
     };
     let localReady = false;
-    const remoteVideos = new Map();
     let remoteVideoVisible = false;
     const syncRemoteVideo = () => {
       if (!current()) return;
@@ -149,6 +170,7 @@ export function createMediaEngine(emit, root = document.body) {
         remoteVideoVisible = visible;
         notify('remoteVideo', { enabled: visible });
       }
+      updateVideoLayout();
     };
     const announceReady = () => {
       if (!current() || !localReady) return;

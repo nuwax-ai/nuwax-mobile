@@ -148,6 +148,66 @@ beforeEach(() => {
 });
 afterEach(() => { VoipBridge.clearPendingIncoming(); VoipBridge.reset(); vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.useRealTimers(); });
 
+describe('Harmony outgoing waiting sound', () => {
+  function fixture(mediaType: 'audio' | 'video') {
+    const resourceManager = { getRawFdSync: vi.fn(() => ({ fd: 3, offset: 8, length: 1024 })), closeRawFdSync: vi.fn() };
+    const player = { on: vi.fn(), prepare: vi.fn().mockResolvedValue(undefined),
+      play: vi.fn().mockResolvedValue(undefined), release: vi.fn().mockResolvedValue(undefined) };
+    VoipBridge.context = { resourceManager } as any;
+    VoipBridge.configuration = session('alice');
+    VoipBridge.current = { callId: 'outgoing', callerId: 'alice', state: 'ringing', mediaType,
+      expiresAt: Date.now() + 30_000 } as any;
+    VoipBridge.connected = true;
+    kits.createAVPlayer.mockResolvedValue(player);
+    const command = (enabled: boolean) => VoipBridge.execute(JSON.stringify({ op: 'ringback', scope: 'alice', callId: 'outgoing', enabled }));
+    return { resourceManager, player, command };
+  }
+
+  it.each([['audio', 'voice'], ['video', 'video']] as const)(
+    'plays %s waiting sound through its communication stream and stops on hangup', async (mediaType, usage) => {
+      const { resourceManager, player, command } = fixture(mediaType);
+      command(true);
+      await vi.waitFor(() => expect(resourceManager.getRawFdSync).toHaveBeenCalledOnce());
+      command(true);
+      expect(kits.createAVPlayer).toHaveBeenCalledOnce();
+      const changeState = player.on.mock.calls.find(([type]) => type === 'stateChange')![1];
+      changeState('initialized');
+      expect(player).toHaveProperty('audioRendererInfo', { usage, rendererFlags: 0 });
+      changeState('prepared');
+      expect(player.play).toHaveBeenCalledOnce();
+      command(false);
+      changeState('prepared');
+      expect(player.play).toHaveBeenCalledOnce();
+      await vi.waitFor(() => expect(player.release).toHaveBeenCalledOnce());
+      await vi.waitFor(() => expect(resourceManager.closeRawFdSync).toHaveBeenCalledOnce());
+    },
+  );
+
+  it('releases a player that finishes creating after the call was stopped', async () => {
+    const { player, command } = fixture('audio');
+    let resolve!: (player: any) => void;
+    kits.createAVPlayer.mockReturnValue(new Promise(done => { resolve = done; }));
+    command(true);
+    await vi.waitFor(() => expect(kits.createAVPlayer).toHaveBeenCalledOnce());
+    command(false);
+    resolve(player);
+    await vi.waitFor(() => expect(player.release).toHaveBeenCalledOnce());
+    expect(player.play).not.toHaveBeenCalled();
+  });
+
+  it('releases a pending player when the call is no longer ringing', async () => {
+    const { resourceManager, player, command } = fixture('video');
+    command(true);
+    await vi.waitFor(() => expect(resourceManager.getRawFdSync).toHaveBeenCalledOnce());
+    const changeState = player.on.mock.calls.find(([type]) => type === 'stateChange')![1];
+    VoipBridge.current!.state = 'connecting';
+    changeState('prepared');
+    expect(player.play).not.toHaveBeenCalled();
+    await vi.waitFor(() => expect(player.release).toHaveBeenCalledOnce());
+    await vi.waitFor(() => expect(resourceManager.closeRawFdSync).toHaveBeenCalledOnce());
+  });
+});
+
 describe('Harmony video permission recovery', () => {
   it('opens the system authorization page from the call permission button', () => {
     const openAppAuthorizeSetting = vi.fn();

@@ -57,7 +57,7 @@ vi.mock('../../features/voip/outgoingRingback.uts', () => ({ startOutgoingRingba
 vi.mock('../../utils/voice/stopAllSpeechPlayback.uts', () => ({ stopAllSpeechPlayback: vi.fn() }));
 vi.mock('../../utils/i18n.uts', () => ({ t: (key: string) => key }));
 
-import { bootstrapVoip, clearVoipSession, dismissNativeMeetingInviteForRoom, getVoipSnapshot, handleVoipInvitation, startVoipCall, answerVoipCall, endVoipCall, restoreVoipCall, voipError, voipHistory, voipAudioRoute, voipAudioRoutes, voipAudioRoutePending, voipAudioInterrupted, voipPermissionPending, voipPushRegistration, voipRemoteVideo, voipCameraSwitching, voipSpeaker, setVoipBackground } from '../../features/voip/callManager.uts';
+import { bootstrapVoip, clearVoipSession, dismissNativeMeetingInviteForRoom, getVoipSnapshot, handleVoipInvitation, startVoipCall, answerVoipCall, endVoipCall, restoreVoipCall, voipError, voipHistory, voipAudioRoute, voipAudioRoutes, voipAudioRoutePending, voipAudioInterrupted, voipPermissionPending, voipPushRegistration, voipRemoteVideo, voipCameraSwitching, voipSpeaker, setVoipBackground, setVoipSpeaker } from '../../features/voip/callManager.uts';
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -217,7 +217,7 @@ describe('outgoing call races', () => {
     expect(fake.create).toHaveBeenCalledOnce();
     expect(fake.commands).toContainEqual(expect.objectContaining({ op: 'watch', snapshot: expect.objectContaining({ callId: 'outgoing' }) }));
     expect(getVoipSnapshot()?.callId).toBe('outgoing');
-    expect(fake.startRingback).toHaveBeenCalledWith('outgoing');
+    expect(fake.startRingback).not.toHaveBeenCalled();
   });
 
   it('stops outgoing ringback on acceptance, cancellation and background, and resumes only while dialing', async () => {
@@ -225,6 +225,15 @@ describe('outgoing call races', () => {
       callerId: 'alice', calleeId: 'bob', callerDeviceId: 'a1', mediaType: 'audio', expiresAt: Date.now() + 45_000 };
     fake.create.mockResolvedValue(call);
     await startVoipCall('chat', 'audio');
+    const scope = fake.commands.find(command => command.op === 'initialize').scope;
+    fake.events.push(
+      { type: 'audioRoutePending', scope, callId: 'outgoing', enabled: true },
+      { type: 'audioRoute', scope, callId: 'outgoing', selected: 'earpiece' },
+      { type: 'connected', scope, callId: 'outgoing' },
+      { type: 'audioRoutePending', scope, callId: 'outgoing', enabled: false },
+    );
+    await vi.advanceTimersByTimeAsync(100);
+    expect(fake.startRingback).toHaveBeenCalledWith('outgoing');
     fake.stopRingback.mockClear();
     setVoipBackground(true);
     expect(fake.stopRingback).toHaveBeenCalled();
@@ -234,10 +243,61 @@ describe('outgoing call races', () => {
     fake.startRingback.mockClear();
     setVoipBackground(false);
     expect(fake.startRingback).not.toHaveBeenCalled();
-    const scope = fake.commands.find(command => command.op === 'initialize').scope;
     fake.events.push({ type: 'snapshot', scope, snapshot: { ...call, version: 2, state: 'connecting' } });
     fake.stopRingback.mockClear();
     await vi.advanceTimersByTimeAsync(100);
+    expect(fake.stopRingback).toHaveBeenCalled();
+    expect(fake.startRingback).not.toHaveBeenCalled();
+  });
+
+  it.each([['audio', 'speaker', 'earpiece'], ['video', 'earpiece', 'speaker']])(
+    'waits for the default %s output before playing the waiting sound', async (media, wrong, correct) => {
+      fake.create.mockResolvedValue({ callId: 'outgoing', convId: 'chat', version: 1, state: 'ringing',
+        callerId: 'alice', calleeId: 'bob', callerDeviceId: 'a1', mediaType: media, expiresAt: Date.now() + 45_000 });
+      await startVoipCall('chat', media);
+      const scope = fake.commands.find(command => command.op === 'initialize').scope;
+      fake.events.push(
+        { type: 'audioRoutePending', scope, callId: 'outgoing', enabled: true },
+        { type: 'audioRoute', scope, callId: 'outgoing', selected: wrong },
+        { type: 'connected', scope, callId: 'outgoing' },
+        { type: 'audioRoutePending', scope, callId: 'outgoing', enabled: false },
+      );
+      await vi.advanceTimersByTimeAsync(100);
+      expect(fake.startRingback).not.toHaveBeenCalled();
+      fake.events.push({ type: 'audioRoute', scope, callId: 'outgoing', selected: correct });
+      await vi.advanceTimersByTimeAsync(100);
+      expect(fake.startRingback).toHaveBeenCalledWith('outgoing');
+    },
+  );
+
+  it('allows an explicitly selected output while waiting', async () => {
+    fake.create.mockResolvedValue({ callId: 'outgoing', convId: 'chat', version: 1, state: 'ringing',
+      callerId: 'alice', calleeId: 'bob', callerDeviceId: 'a1', mediaType: 'audio', expiresAt: Date.now() + 45_000 });
+    await startVoipCall('chat', 'audio');
+    setVoipSpeaker(true);
+    const scope = fake.commands.find(command => command.op === 'initialize').scope;
+    fake.events.push({ type: 'connected', scope, callId: 'outgoing' },
+      { type: 'audioRoute', scope, callId: 'outgoing', selected: 'speaker' });
+    await vi.advanceTimersByTimeAsync(100);
+    expect(fake.startRingback).toHaveBeenCalledWith('outgoing');
+  });
+
+  it('stops outgoing ringback when media setup ends the call and ignores subsequent errors', async () => {
+    fake.create.mockResolvedValue({ callId: 'outgoing', convId: 'chat', version: 1, state: 'ringing',
+      callerId: 'alice', calleeId: 'bob', callerDeviceId: 'a1', mediaType: 'video', expiresAt: Date.now() + 45_000 });
+    await startVoipCall('chat', 'video');
+    const scope = fake.commands.find(command => command.op === 'initialize').scope;
+    fake.events.push({ type: 'connected', scope, callId: 'outgoing' },
+      { type: 'audioRoute', scope, callId: 'outgoing', selected: 'speaker' });
+    await vi.advanceTimersByTimeAsync(100);
+    expect(fake.startRingback).toHaveBeenCalledWith('outgoing');
+    fake.startRingback.mockClear(); fake.stopRingback.mockClear();
+    fake.events.push(
+      { type: 'localEnded', scope, callId: 'outgoing', reason: 'mediaFailed' },
+      { type: 'error', scope, callId: '', code: 'CALL_MEDIA_FAILED' },
+    );
+    await vi.advanceTimersByTimeAsync(100);
+    expect(getVoipSnapshot()?.state).toBe('ended');
     expect(fake.stopRingback).toHaveBeenCalled();
     expect(fake.startRingback).not.toHaveBeenCalled();
   });

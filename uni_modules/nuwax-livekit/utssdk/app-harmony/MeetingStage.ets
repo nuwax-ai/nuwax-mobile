@@ -3,9 +3,10 @@ import { webview } from '@kit.ArkWeb'
 import { audio } from '@kit.AudioKit'
 import { util } from '@kit.ArkTS'
 import { http } from '@kit.NetworkKit'
-import { BuilderNode, FrameNode, NodeController, UIContext } from '@kit.ArkUI'
+import { BuilderNode, FrameNode, NodeController, PiPWindow, UIContext } from '@kit.ArkUI'
 import { BusinessError } from '@kit.BasicServicesKit'
 import { EntryVoipBackgroundTask } from './EntryVoipBackgroundTask.ets'
+import { HarmonyVideoPiP, HarmonyVideoPiPSurface } from './HarmonyVideoPiP.ets'
 
 export const meetingAsset = 'nuwax-meeting/media.html'
 export const meetingScriptAsset = 'nuwax-meeting/room.js'
@@ -236,6 +237,7 @@ export class MeetingStageSession {
 
   static disconnect(): Promise<boolean> {
     const host = MeetingStageSession.host
+    host?.pip.setEnabled(false)
     const connection = MeetingStageSession.connection
     let leaving = host?.leaving
     if (!leaving && host && connection.length > 0 && connection !== 'disconnected' && !MeetingStageSession.pending) {
@@ -292,6 +294,7 @@ export class MeetingStageSession {
 
   static setAppForeground(foreground: boolean): void {
     MeetingStageSession.foreground = foreground
+    MeetingStageSession.host?.pip.setForeground(foreground)
     if (foreground) {
       MeetingStageSession.host?.keepActive()
       if (MeetingStageSession.isConnected()) MeetingStageSession.host?.readSpeaker()
@@ -478,6 +481,8 @@ export class MeetingStageSession {
       MeetingStageSession.metadata = event.metadata ?? ''
       MeetingStageSession.videos = event.videos ?? ''
       MeetingStageSession.shared = event.shared === true
+      MeetingStageSession.host?.pip.setEnabled(MeetingStageSession.isConnected() &&
+        (MeetingStageSession.camera || MeetingStageSession.shared || MeetingStageSession.videos.length > 0))
       const lease = MeetingStageSession.shareLease
       const currentShare = lease != null && lease.id === event.shareId
       MeetingStageSession.sharing = currentShare && event.sharing === true
@@ -501,6 +506,7 @@ export class MeetingStageSession {
 
 export class MeetingStageHost {
   controller: webview.WebviewController = new webview.WebviewController()
+  readonly pip: HarmonyVideoPiP = new HarmonyVideoPiP(this.controller, PiPWindow.PiPTemplateType.VIDEO_MEETING, 320, 180)
   ready: boolean = false
   screenSupported: boolean = false
   private context: common.UIAbilityContext
@@ -541,6 +547,7 @@ export class MeetingStageHost {
 
   dispose(): void {
     this.ready = false
+    this.pip.detach()
     this.stage?.dispose()
     this.stage = undefined
   }
@@ -582,6 +589,10 @@ export class MeetingStageHost {
       if (event.type === 'leaveComplete') this.completeLeave(event.id, event.left === true)
       else MeetingStageSession.receive(event)
     } catch (_) {}
+  }
+
+  postPiPFrame(source: string): void {
+    this.pip.postFrame(source)
   }
 
   loaded(url: string): void {
@@ -792,7 +803,10 @@ struct MeetingStageWeb {
     Web({ src: mediaURL, controller: this.host.controller })
       .width('100%').height('100%')
       .javaScriptAccess(true).domStorageAccess(false).fileAccess(false).mediaPlayGestureAccess(false)
-      .javaScriptProxy({ object: this.host, name: 'NuwaxMeeting', methodList: ['postMessage'], controller: this.host.controller })
+      .javaScriptProxy({
+        object: this.host, name: 'NuwaxMeeting', methodList: ['postMessage', 'postPiPFrame'],
+        controller: this.host.controller
+      })
       .onLoadIntercept((event) => {
         const url = event.data.getRequestUrl()
         return event.data.isMainFrame() && !this.host.isAsset(url, 'media.html')
@@ -815,5 +829,8 @@ struct MeetingStageWeb {
 
 @Builder
 function buildMeetingStage(host: MeetingStageHost) {
-  MeetingStageWeb({ host: host })
+  Stack() {
+    HarmonyVideoPiPSurface({ pip: host.pip })
+    MeetingStageWeb({ host: host })
+  }.width('100%').height('100%')
 }

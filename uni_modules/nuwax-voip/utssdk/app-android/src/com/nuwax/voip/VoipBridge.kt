@@ -1031,7 +1031,11 @@ object VoipBridge {
                                           senderAvatar: String = "") {
         trace("invitation validating")
         if (message.optString("msgType") == "meeting_invite") { receiveMeetingInvitation(message, push, sessionScope, senderAvatar); return }
-        if (message.optString("msgType") != "voip" || message.optInt("senderType", 1) != 1 || message.optInt("msgStatus", 1) != 1) return
+        // ★智能体主动拨号：后端 meetings/agent-call 以 senderType=BOT(2) 发 voip 邀请
+        //   （与真人拨号 HUMAN(1) 同构，见 ImMeetingRpcServiceImpl#agentCall）；
+        //   只放行 HUMAN/BOT，SYSTEM 等其它类型仍拒绝。
+        val senderType = message.optInt("senderType", 1)
+        if (message.optString("msgType") != "voip" || (senderType != 1 && senderType != 2) || message.optInt("msgStatus", 1) != 1) return
         val body = message.optJSONObject("body") ?: return
         val id = body.optString("callId"); val conv = message.optString("convId"); val sender = message.optString("senderId")
         val media = body.optString("mediaType")

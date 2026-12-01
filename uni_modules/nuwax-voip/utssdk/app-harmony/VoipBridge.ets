@@ -529,7 +529,9 @@ export class VoipBridge {
   static async verifiedInvitation(message: CallData, senderAvatar: string = ''): Promise<CallData | null> {
     const config = VoipBridge.configuration, body = message.body
     const run = VoipBridge.generation
-    if (!config || message.msgType !== 'voip' || (message.senderType ?? 1) !== 1 || (message.msgStatus ?? 1) !== 1 ||
+    // ★智能体主动拨号：后端 meetings/agent-call 以 senderType=BOT(2) 发 voip 邀请（真人拨号是 HUMAN(1)）。
+    const senderType = message.senderType ?? 1
+    if (!config || message.msgType !== 'voip' || (senderType !== 1 && senderType !== 2) || (message.msgStatus ?? 1) !== 1 ||
       !body || !body.callId || !body.roomName || !['audio', 'video'].includes(body.mediaType)) return null
     const sent = message.sendTime ?? 0, id = body.callId, now = Date.now()
     const senderId = `${message.senderId ?? ''}`, convId = `${message.convId ?? ''}`, msgId = `${message.msgId ?? ''}`

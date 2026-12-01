@@ -20,6 +20,7 @@ import androidx.core.view.WindowInsetsCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 import kotlin.math.roundToInt
@@ -31,6 +32,7 @@ internal class VoipNativeCallView(
     end: () -> Unit,
     toggle: (String) -> Unit,
     minimize: () -> Unit,
+    invite: (String) -> Unit,
     flip: () -> Unit,
 ) : FrameLayout(context) {
     companion object {
@@ -46,6 +48,12 @@ internal class VoipNativeCallView(
         private val HINT_FILL = Color.argb(230, 247, 248, 248)
         private val HINT_TEXT = Color.rgb(35, 38, 37)
         private val HINT_DETAIL = Color.rgb(103, 108, 106)
+        private val HINT_BUSY = Color.rgb(240, 160, 32)
+        private val HINT_BTN = Color.rgb(233, 234, 236)
+        private val HINT_BTN_TEXT = Color.rgb(100, 106, 115)
+        /** 通话中「入会」置灰（与应用内邀请条忙线态同色），点击仍给出明确提示。 */
+        private val HINT_JOIN_BUSY = Color.rgb(241, 241, 243)
+        private val HINT_JOIN_BUSY_TEXT = Color.rgb(143, 143, 153)
     }
 
     private val compact = resources.configuration.screenHeightDp < 450
@@ -85,19 +93,41 @@ internal class VoipNativeCallView(
     private val hintTitle = label(14f, HINT_TEXT).apply {
         gravity = Gravity.START
         typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-        maxLines = 1
+        maxLines = 2
     }
     private val hintDetail = label(12f, HINT_DETAIL).apply {
         gravity = Gravity.START
         maxLines = 1
     }
+    private val hintBusy = label(11f, HINT_BUSY).apply {
+        gravity = Gravity.START
+        maxLines = 1
+        visibility = GONE
+    }
+    private val hintIgnore = hintButton(HINT_BTN, HINT_BTN_TEXT).apply {
+        text = VoipBridge.label("meetingIgnore")
+        setOnClickListener { invite("reject") }
+    }
+    private val hintJoin = hintButton(HINT_JOIN_BUSY, HINT_JOIN_BUSY_TEXT).apply {
+        text = VoipBridge.label("meetingJoin")
+        setOnClickListener { invite("accept") }
+    }
+    private val hintActions = LinearLayout(context).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.END
+        visibility = GONE
+        addView(hintIgnore, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
+        addView(hintJoin, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply { marginStart = dp(8) })
+    }
     private val meetingHint = LinearLayout(context).apply {
         orientation = LinearLayout.VERTICAL
         visibility = GONE
         background = rounded(HINT_FILL, 12)
-        setPadding(dp(14), dp(10), dp(14), dp(10))
+        setPadding(dp(14), dp(12), dp(14), dp(12))
         addView(hintTitle, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
         addView(hintDetail, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply { topMargin = dp(3) })
+        addView(hintBusy, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply { topMargin = dp(4) })
+        addView(hintActions, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply { topMargin = dp(10) })
     }
     private val statusDot = View(context).apply { importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO }
     private val identity = LinearLayout(context).apply {
@@ -157,6 +187,8 @@ internal class VoipNativeCallView(
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
             addView(header(minimize), LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, dp(48)))
+            // ★会议邀请轻提示固定挂在页头下方、整行宽度：不再用 marginEnd 给小窗让位，
+            //   视频通话时改为把右上角本地画面整体下移（见 updateLocalVideoTop）。
             addView(meetingHint, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
                 marginStart = dp(16); marginEnd = dp(16); topMargin = dp(6); bottomMargin = dp(4)
             })
@@ -225,22 +257,36 @@ internal class VoipNativeCallView(
         }
         val mediaHintTitle = value.optString("mediaHintTitle")
         val mediaHintDetail = value.optString("mediaHintDetail")
-        meetingHint.visibility = if (mediaHintTitle.isNotEmpty() || mediaHintDetail.isNotEmpty()) VISIBLE else GONE
+        val hintShown = mediaHintTitle.isNotEmpty() || mediaHintDetail.isNotEmpty()
+        // 会议邀请才带操作按钮；普通消息提示保持纯展示（不抢当前通话交互）。
+        val hintInvite = value.optString("mediaHintInviteId").isNotEmpty()
+        val hintBusyText = if (hintInvite && value.optBoolean("mediaHintBusy")) VoipBridge.label("busyInCall") else ""
+        meetingHint.visibility = if (hintShown) VISIBLE else GONE
         hintTitle.text = mediaHintTitle
         hintTitle.visibility = if (mediaHintTitle.isNotEmpty()) VISIBLE else GONE
         hintDetail.text = mediaHintDetail
         hintDetail.visibility = if (mediaHintDetail.isNotEmpty()) VISIBLE else GONE
-        meetingHint.contentDescription = listOf(mediaHintTitle, mediaHintDetail).filter { it.isNotEmpty() }.joinToString("，")
-        (meetingHint.layoutParams as? LinearLayout.LayoutParams)?.let {
-            val end = dp(if (hasVideo) 126 else 16)
-            if (it.marginEnd != end) { it.marginEnd = end; meetingHint.layoutParams = it }
+        hintBusy.text = hintBusyText
+        hintBusy.visibility = if (hintBusyText.isNotEmpty()) VISIBLE else GONE
+        hintActions.visibility = if (hintInvite) VISIBLE else GONE
+        if (hintInvite) {
+            hintIgnore.text = VoipBridge.label("meetingIgnore")
+            hintJoin.text = VoipBridge.label("meetingJoin")
+            hintIgnore.contentDescription = hintIgnore.text
+            hintJoin.contentDescription = hintJoin.text
         }
+        meetingHint.contentDescription = listOf(mediaHintTitle, mediaHintDetail, hintBusyText)
+            .filter { it.isNotEmpty() }.joinToString("，")
         val showVideo = !meeting && !ringing && hasVideo
         val showRemoteVideo = showVideo && value.optBoolean("remoteVideo")
         val cameraOn = value.optBoolean("camera")
         updateIdentity(showRemoteVideo, active && !reconnecting)
         remote.visibility = if (showRemoteVideo) VISIBLE else INVISIBLE
         local.visibility = if (showVideo && cameraOn) VISIBLE else INVISIBLE
+        // 横幅在页头下方：视频通话时把右上角本地画面下移，避免被横幅压住。
+        // 极矮屏幕（compact）没有足够空间，改为暂时收起小窗，横幅消失后自动恢复。
+        if (showVideo && hintShown && compact) local.visibility = INVISIBLE
+        updateLocalVideoTop(showVideo && hintShown && !compact)
         shade.visibility = if (showRemoteVideo) VISIBLE else GONE
         ringActions.visibility = if (ringing) VISIBLE else GONE
         audioActions.visibility = if (!ringing && !hasVideo) VISIBLE else GONE
@@ -275,6 +321,29 @@ internal class VoipNativeCallView(
         }
     }
 
+    /**
+     * 会议邀请横幅挂在页头下方时，视频通话的右上角本地小窗要整体下移到横幅以下，
+     * 否则横幅会盖住小窗（过去用 marginEnd 给小窗让位，横幅因此偏左）。
+     * 横幅高度随标题行数/按钮变化，按实际内容宽度量一次，不用固定偏移。
+     */
+    private fun updateLocalVideoTop(shift: Boolean) {
+        val params = local.layoutParams as? FrameLayout.LayoutParams ?: return
+        val top = if (shift) {
+            // 略窄于实际可用宽度，宁可把横幅估高一点，也别让小窗压回横幅上。
+            val hintWidth = (resources.configuration.screenWidthDp.coerceIn(1, 420) - 40).coerceAtLeast(1)
+            meetingHint.measure(
+                View.MeasureSpec.makeMeasureSpec(dp(hintWidth), View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
+            )
+            // 页头 48dp + 横幅 topMargin 6dp，再留 8dp 间距。
+            dp(54) + meetingHint.measuredHeight + dp(8)
+        } else dp(64)
+        if (params.topMargin != top) {
+            params.topMargin = top
+            local.layoutParams = params
+        }
+    }
+
     private fun updateIdentity(showVideo: Boolean, active: Boolean) {
         val newVisibility = if (showVideo) GONE else VISIBLE
         if (identity.paddingTop == 0 || avatar.visibility != newVisibility) {
@@ -304,12 +373,25 @@ internal class VoipNativeCallView(
         avatarImage.setImageDrawable(null)
         avatarImage.visibility = GONE
         initials.visibility = VISIBLE
-        if (url.isEmpty()) return
+        if (url.isEmpty()) { VoipBridge.avatarDiag("view url-empty"); return }
+        VoipBridge.avatarDiag("view url=" + VoipBridge.avatarRefKind(url))
         avatarJob = CoroutineScope(Dispatchers.Main.immediate).launch {
-            val bitmap = VoipBridge.loadPeerAvatar(url, dp(104)) ?: return@launch
-            avatarImage.setImageBitmap(bitmap)
-            initials.visibility = GONE
-            avatarImage.visibility = VISIBLE
+            // 划掉进程后被推送拉起的冷启动首请求常撞上 4s 调用超时；重试几次再退回首字圆，
+            // 否则一次瞬时失败会把真实头像永久钉成字母。
+            for (attempt in 0 until 3) {
+                if (attempt > 0) delay(700L * attempt)
+                if (avatarUrl != url) return@launch
+                val bitmap = VoipBridge.loadPeerAvatar(url, dp(104)) {
+                    VoipBridge.avatarDiag("view " + VoipBridge.avatarRefKind(url) + " " + it)
+                }
+                if (bitmap != null) {
+                    if (avatarUrl != url) return@launch
+                    avatarImage.setImageBitmap(bitmap)
+                    initials.visibility = GONE
+                    avatarImage.visibility = VISIBLE
+                    return@launch
+                }
+            }
         }
     }
 
@@ -409,6 +491,17 @@ internal class VoipNativeCallView(
         setTextColor(color)
         gravity = Gravity.CENTER
         ellipsize = TextUtils.TruncateAt.END
+    }
+
+    private fun hintButton(fill: Int, textColor: Int) = TextView(context).apply {
+        gravity = Gravity.CENTER
+        textSize = 13f
+        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        setPadding(dp(16), dp(7), dp(16), dp(7))
+        setTextColor(textColor)
+        background = rounded(fill, 16)
+        isFocusable = true
+        isClickable = true
     }
 
     private fun rounded(color: Int, radius: Int) = GradientDrawable().apply {

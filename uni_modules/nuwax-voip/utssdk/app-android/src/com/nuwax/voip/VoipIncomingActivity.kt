@@ -122,16 +122,25 @@ class VoipIncomingActivity : Activity() {
             return
         }
         if (missing.isNotEmpty()) { pendingAnswer = type; requestPermissions(missing.toTypedArray(), 901); return }
+        submitAnswer(type)
+    }
+    private fun submitAnswer(type: String) {
+        val value = VoipBridge.uiSnapshot(callId) ?: return
+        if (!value.optBoolean("incoming") || value.optString("state") != "ringing" || actionPending) return
+        val pendingCallId = callId
         actionPending = true
-        VoipBridge.uiCommand(callId, "action", mediaType = type)
-        handler.postDelayed({ actionPending = false; if (!isFinishing) render() }, 4500)
+        VoipBridge.uiCommand(pendingCallId, "action", mediaType = type)
+        handler.postDelayed({
+            if (callId == pendingCallId) { actionPending = false; if (!isFinishing) render() }
+        }, 4500)
         render()
     }
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode != 901) return
         val type = pendingAnswer; pendingAnswer = null
-        if (type != null && grantResults.isNotEmpty() && grantResults.all { it == PackageManager.PERMISSION_GRANTED }) answer(type)
+        if (type == null || grantResults.isEmpty()) return
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) submitAnswer(type)
         else Toast.makeText(this, VoipBridge.label("permissionRequired"), Toast.LENGTH_LONG).show()
     }
     private fun endCall() {

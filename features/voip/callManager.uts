@@ -35,6 +35,7 @@ import { revokeVoipPushBeforeLogout } from "@/uni_modules/nuwax-voip";
 import { isVoipReleaseOrigin } from "@/uni_modules/nuwax-voip";
 // #endif
 import { claimVoipAudio, releaseVoipAudio } from "./audioFocus";
+import { startOutgoingRingback, stopOutgoingRingback } from "./outgoingRingback";
 import { stopAllSpeechPlayback } from "@/utils/voice/stopAllSpeechPlayback";
 import { t } from "@/utils/i18n";
 
@@ -70,6 +71,17 @@ let bootstrapSerial = 0, createSerial = 0;
 let answeringCallId = "";
 let pendingIncomingPageId = "";
 let requestedIncomingPageId = "";
+let silencedOutgoingCallId = "";
+
+function syncOutgoingRingback(hidden: boolean): void {
+  const call = store.current;
+  if (!hidden && !voipAudioInterrupted.value && call != null && call.state == "ringing" &&
+      call.callerId == userId && call.callId != silencedOutgoingCallId && call.expiresAt > Date.now()) {
+    startOutgoingRingback(call.callId);
+  } else {
+    stopOutgoingRingback();
+  }
+}
 // #ifdef APP-IOS
 let voipLogoutStamp = "";
 let voipLogoutRevocation: Promise<boolean> | null = null;
@@ -382,6 +394,7 @@ function consumeNative(): void {
         if (type == "connected") voipPermissionPending.value = false;
       }
       store.syncActiveClock(Date.now());
+      syncOutgoingRingback(isAppInBackground());
       voipRevision.value += 1;
     }
     openPendingIncomingPage();
@@ -414,6 +427,8 @@ export async function prepareIosVoipLogout(): Promise<void> {
 // #endif
 
 export function clearVoipSession(): void {
+  stopOutgoingRingback();
+  silencedOutgoingCallId = "";
   // #ifdef APP-IOS
   voipLogoutStamp = ""; voipLogoutRevocation = null;
   // #endif
@@ -467,6 +482,8 @@ export async function bootstrapVoip(): Promise<void> {
   if (timer != 0) { clearInterval(timer); timer = 0; }
   const sameIdentity = userId == uid && deviceId == `${config["deviceId"]}` && sessionApiBase == `${config["apiBaseUrl"]}`;
   if (!sameIdentity) {
+    stopOutgoingRingback();
+    silencedOutgoingCallId = "";
     // #ifdef APP-ANDROID || APP-IOS || APP-HARMONY
     chatHistoryImStamp.value = "";
     // #endif
@@ -568,7 +585,9 @@ export async function startVoipCall(convId: string, mediaType: string): Promise<
     const snapshot = parseCallSnapshot(raw);
     if (!store.apply(snapshot, epoch, userId, Date.now(), deviceId)) { traceCall("snapshot rejected"); cancelCreatedVoipCall(config, snapshot.callId); return; }
     resetCallControls(); voipMicrophone.value = true; voipCamera.value = mediaType == "video"; voipSpeaker.value = mediaType == "video";
+    silencedOutgoingCallId = "";
     send({ op: "watch", snapshot: raw } as UTSJSONObject);
+    syncOutgoingRingback(isAppInBackground());
     traceCall("native call dispatched");
     voipRevision.value += 1; openVoipPage();
   } catch (error) {
@@ -636,6 +655,10 @@ export async function handleVoipInvitation(callId: string, clicked: boolean, con
 export function endVoipCall(): void {
   const current = store.current;
   if (current == null || current.state == "ended") return;
+  if (current.callerId == userId) {
+    silencedOutgoingCallId = current.callId;
+    stopOutgoingRingback();
+  }
   let action = "end";
   if (current.state == "ringing") action = current.callerId == userId ? "cancel" : "reject";
   send({ op: "action", action, callId: current.callId } as UTSJSONObject);
@@ -646,6 +669,7 @@ export function setVoipCamera(enabled: boolean): void { send({ op: "camera", ena
 export function setVoipSpeaker(enabled: boolean): void { send({ op: "speaker", enabled } as UTSJSONObject); }
 export function switchVoipCamera(): void { send({ op: "switchCamera" } as UTSJSONObject); }
 export function setVoipBackground(hidden: boolean): void {
+  syncOutgoingRingback(hidden);
   if (!hidden) flushMeetingInviteNavigation();
   try {
     send({ op: "background", hidden } as UTSJSONObject);

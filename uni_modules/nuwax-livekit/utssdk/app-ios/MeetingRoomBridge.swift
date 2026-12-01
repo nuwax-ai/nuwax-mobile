@@ -1,6 +1,7 @@
 import AVFoundation
 import Foundation
 import UIKit
+import OSLog
 // CocoaPods 的 pod 名是 LiveKitClient，Swift 模块名随之也是 LiveKitClient
 // （`import LiveKit` 是 SPM 的模块名，云打包实测解析不到）
 import LiveKitClient
@@ -33,6 +34,7 @@ import Combine
 public class MeetingRoomBridge: NSObject {
   /// 与页面诊断配套；只有重新制作原生基座才会更新。
   private static let probeBuild = "ios-meeting-20261201-p16"
+  private static let lifecycleLog = Logger(subsystem: "com.nuwax.app", category: "MeetingLifecycle")
   private static var broadcastConfigurationText = "unchecked"
   /// iOS → Android 共享流参数。写入 diag，方便仅凭真机日志确认新基座是否生效。
   private static let screenSharePublishProfile = "bounded720p30-3Mbps-single-h264-keepalive1fps"
@@ -90,14 +92,14 @@ public class MeetingRoomBridge: NSObject {
     func room(_ current: Room, didStartReconnectWithMode mode: ReconnectMode) {
       MeetingRoomBridge.onMain {
         guard MeetingRoomBridge.room === current else { return }
-        MeetingRoomBridge.bridgeLog("reconnecting mode=\(mode) app=\(UIApplication.shared.applicationState.rawValue)")
+        MeetingRoomBridge.lifecycleLog.notice("reconnecting mode=\(String(describing: mode), privacy: .public) app=\(UIApplication.shared.applicationState.rawValue)")
       }
     }
 
     func room(_ current: Room, didCompleteReconnectWithMode mode: ReconnectMode) {
       MeetingRoomBridge.onMain {
         guard MeetingRoomBridge.room === current else { return }
-        MeetingRoomBridge.bridgeLog("reconnected mode=\(mode) app=\(UIApplication.shared.applicationState.rawValue)")
+        MeetingRoomBridge.lifecycleLog.notice("reconnected mode=\(String(describing: mode), privacy: .public) app=\(UIApplication.shared.applicationState.rawValue)")
         MeetingRoomBridge.updatePictureInPicture()
       }
     }
@@ -119,7 +121,7 @@ public class MeetingRoomBridge: NSObject {
     func room(_ current: Room, didDisconnectWithError error: LiveKitError?) {
       MeetingRoomBridge.onMain {
         guard MeetingRoomBridge.room === current else { return }
-        MeetingRoomBridge.bridgeLog("room disconnected code=\(error?.code ?? 0) app=\(UIApplication.shared.applicationState.rawValue)")
+        MeetingRoomBridge.lifecycleLog.notice("room disconnected code=\(error?.code ?? 0) app=\(UIApplication.shared.applicationState.rawValue)")
         MeetingRoomBridge.connectedFlag = false
         MeetingRoomBridge.releaseAudioSession()
         MeetingRoomBridge.stopScreenShare()
@@ -458,7 +460,12 @@ public class MeetingRoomBridge: NSObject {
       }
       let remoteTrack = sharer.flatMap { firstVideoTrack($0) } ?? participants.compactMap { firstVideoTrack($0) }.first
       // LiveKit only returns the local camera track when its publication is unmuted.
-      MeetingPictureInPicture.shared.update(remoteTrack ?? current.localParticipant.firstCameraVideoTrack)
+      let track = remoteTrack ?? current.localParticipant.firstCameraVideoTrack
+      let inlineSource: VideoView? = track.flatMap { selected in
+        if videoView?.track === selected { return videoView }
+        return remoteViews.values.first { $0.track === selected }
+      }
+      MeetingPictureInPicture.shared.update(track, inlineSource: inlineSource)
     }
   }
 
@@ -815,8 +822,10 @@ public class MeetingRoomBridge: NSObject {
             let track = await LocalVideoTrack.createCameraTrack()
             guard connectedFlag, room === target, !Task.isCancelled,
                   UIApplication.shared.applicationState != .background else { return }
-            if let capturer = track.capturer as? CameraCapturer, capturer.isMultitaskingAccessSupported {
-              capturer.isMultitaskingAccessEnabled = true
+            if let capturer = track.capturer as? CameraCapturer {
+              let supported = capturer.isMultitaskingAccessSupported
+              if supported { capturer.isMultitaskingAccessEnabled = true }
+              lifecycleLog.notice("meetingCamera multitaskingSupported=\(supported) multitaskingEnabled=\(capturer.isMultitaskingAccessEnabled)")
             }
             try await target.localParticipant.publish(videoTrack: track)
           } else {
@@ -825,7 +834,6 @@ public class MeetingRoomBridge: NSObject {
           guard connectedFlag, room === target else { return }
           deviceErrorText = ""
           attachLocalVideo()
-          updatePictureInPicture()
           bridgeLog("camera updated enabled=\(target.localParticipant.isCameraEnabled())")
         } catch {
           guard room === target else { return }
@@ -958,6 +966,7 @@ public class MeetingRoomBridge: NSObject {
 
   public static func attachLocalVideo() {
     doOnMainSync {
+      defer { updatePictureInPicture() }
       guard let room = room else {
         bridgeLog("attachLocalVideo skipped: no room")
         return
@@ -1204,7 +1213,7 @@ public class MeetingRoomBridge: NSObject {
     ) { note in
       guard let type = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt else { return }
       let reason = note.userInfo?[AVAudioSessionInterruptionReasonKey] as? UInt
-      bridgeLog("audio interruption type=\(type) reason=\(reason.map(String.init) ?? "unknown") app=\(UIApplication.shared.applicationState.rawValue)")
+      lifecycleLog.notice("audio interruption type=\(type) reason=\(reason.map(String.init) ?? "unknown", privacy: .public) app=\(UIApplication.shared.applicationState.rawValue)")
     }
   }
 

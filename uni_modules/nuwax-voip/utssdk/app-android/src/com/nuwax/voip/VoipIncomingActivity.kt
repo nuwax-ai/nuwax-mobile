@@ -40,7 +40,7 @@ class VoipIncomingActivity : Activity() {
         window.statusBarColor = VoipNativeCallView.BACKDROP_TOP
         window.navigationBarColor = VoipNativeCallView.BACKDROP_BOTTOM
         callId = intent.getStringExtra("callId") ?: ""
-        callView = VoipNativeCallView(this, ::answer, ::endCall, ::toggleMedia, ::minimizeCall) {
+        callView = VoipNativeCallView(this, ::answer, ::endCall, ::toggleMedia, ::minimizeCall, ::inviteAction) {
             VoipBridge.uiCommand(callId, "switchCamera")
         }
         setContentView(callView)
@@ -159,6 +159,22 @@ class VoipIncomingActivity : Activity() {
     private fun minimizeCall() {
         VoipBridge.beginVideoMinimize(callId, application)
         finish()
+    }
+
+    /**
+     * 通话中会议邀请轻提示上的操作。
+     * - 忽略：收起提示并让 JS 回写 handled，不影响当前通话；
+     * - 加入：通话未结束前一律不入会（与 PC/应用内邀请条同口径，绝不自动挂断），
+     *   只提示先结束当前通话。
+     */
+    private fun inviteAction(action: String) {
+        if (action == "accept") {
+            Toast.makeText(this, VoipBridge.label("finishCurrentMediaFirst"), Toast.LENGTH_LONG).show()
+            return
+        }
+        lastRenderedSnapshot = null
+        VoipBridge.rejectMediaHint(callId)
+        if (!isFinishing) render()
     }
 
     private var requestedAudioRoute = ""

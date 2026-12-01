@@ -134,3 +134,44 @@ roomName, title, senderName, mediaType, silent, groupCall, sendTime, expiresAt }
 `prepareMeetingSignal` 的响铃口径 + 逐设备选路；后端在 `payload.androidGetui` 里点名的
 CID 走个推透传（三星即此路），其余设备回退一条 `meeting_invite` 普通通知。
 `[push-send] meeting decision` 日志里的 `event` 字段可区分两种信封。
+
+## 8. 原生响铃期间的收铃与发起人头像（2026-11-30）
+
+进程被划掉后应用内邀请条（JS）不运行，原生 `VoipBridge` 必须自己兜住两件事：
+
+- **收铃**：邀请响铃期间每 20 秒查一次
+  `GET /api/instant-message/meetings/public/rooms/{room}`（与应用内邀请条
+  `ROOM_POLL_INTERVAL_MS` 同口径），`status=2`（已结束）/`3`（已取消）时走与 60 秒
+  自然过期相同的收尾（`meetingInvite` action=timeout + 停铃 + 关原生页）。
+  查询失败 / `status` 缺失一律保持响铃，不凭一次网络抖动误收。此前 IM 的
+  `meeting:invite-handled` 只发给在线设备，挂断帧漏收就会一直响到 60 秒过期。
+- **发起人头像**：1:1 通话的振铃头像是原生用推送里的 `convId` 拉
+  `/conversations/{convId}` 的 `peerAvatar` 得到的；事件版会议/群通话邀请没有会话坐标，
+  只能靠推送自带的 `senderAvatar`。现在补三级兜底，均按 `callerId` 精确匹配**发起人**
+  本人（绝不拿群头像顶替）：会话对端（有 convId 时；群会话取成员列表里 callerId 那一行）
+  → 通讯录 → `search/contacts`（用推送里的发起人昵称搜人，按 userId 命中）。
+  推送地址不可读时同样会回退重解析，原生页对头像加载也做了 3 次重试，避免冷启动
+  首次请求超时把真实头像永久钉成首字圆。
+
+## 9. 通话中的会议邀请轻提示（Android 原生通话页）
+
+被叫方如果由系统来电页（`VoipIncomingActivity`）接管，整个通话期间 uvue 页面都在它下面，
+应用内邀请条（JS）被遮住，只能由原生 `VoipNativeCallView` 投影一条轻提示。原实现只有
+两行纯文本：
+
+- 卡片挂在页头下方，视频通话时为了让开右上角本地画面被设成 `marginEnd=126dp`，
+  实测（小米）整条卡片偏左、与其它元素对不齐；
+- 没有忽略/加入入口，用户无法收起或意识到可以稍后入会。
+
+现在：
+
+- 卡片固定在**页头下方（屏幕顶部）**、整行宽度，仍与页面左右 16dp 边距对齐；
+- 视频通话时不再用 `marginEnd` 给小窗让位，而是**把右上角本地小窗整体下移**到横幅以下
+  （横幅高度按实际内容测量）；极矮屏幕放不下时临时收起小窗，横幅消失后自动恢复；
+- 会议邀请（`mediaHintInviteId` 非空）带「忽略 / 加入」按钮，普通消息提示保持纯文本；
+- 「加入」在通话中**置灰**（与应用内邀请条的忙线态同色），点击只提示「请先结束当前通话或
+  会议，再加入新会议」（与 PC 同口径，绝不自动挂断）；通话结束后原生页收起，原邀请条仍在
+  有效期内可加入。
+- 「忽略」只收起提示并走 `meetingInvite(action=reject)` 回写 handled，**不影响当前通话**；
+- Android 端 `meetingInvite` 的 reject/timeout 也会收起应用内邀请条（原先只在 iOS/鸿蒙做），
+  避免原生页关闭后看到一条已经被拒绝的横幅。

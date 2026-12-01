@@ -7,8 +7,7 @@ import { VOIP_VENDOR_CALL_REVIEW_KEY, restoreInstallScopedStorage, snapshotInsta
 
 describe("Android vendor call settings", () => {
   it.each([
-    ["Xiaomi", ""], ["", "Redmi"], ["HUAWEI", ""], ["HONOR", ""],
-    ["OPPO", ""], ["", "realme"], ["vivo", ""], ["", "iQOO"],
+    ["Xiaomi", ""], ["", "Redmi"], ["", "POCO"],
   ])("requires both manual checks for %s %s", (manufacturer, brand) => {
     const steps = vendorCallPermissionSteps(manufacturer, brand, false, false);
     expect(steps.map((step) => [step.id, step.ready, step.manual])).toEqual([
@@ -20,12 +19,13 @@ describe("Android vendor call settings", () => {
     const steps = vendorCallPermissionSteps("Xiaomi", "", true, false);
     expect(steps.map((step) => step.ready)).toEqual([true, false]);
     expect(steps[0].description).toBe("Mobile.Voip.setupVendorPopupXiaomi");
-    expect(vendorCallPermissionSteps("HUAWEI", "", true, true).map((step) => step.ready)).toEqual([true, true]);
   });
 
-  it("does not invent vendor switches on unrelated Android devices", () => {
-    expect(vendorCallPermissionSteps("Google", "Pixel", false, false)).toEqual([]);
-    expect(vendorCallPermissionSteps("", "", false, false)).toEqual([]);
+  it.each([
+    ["vivo", ""], ["", "iQOO"], ["HUAWEI", ""], ["HONOR", ""], ["OPPO", ""],
+    ["", "realme"], ["Google", "Pixel"], ["", ""],
+  ])("omits Xiaomi permission checks on %s %s", (manufacturer, brand) => {
+    expect(vendorCallPermissionSteps(manufacturer, brand, true, true)).toEqual([]);
   });
 });
 

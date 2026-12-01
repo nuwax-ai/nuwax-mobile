@@ -282,6 +282,11 @@ object VoipBridge {
         }.getOrNull()
     }
 
+    private fun vendorAllowsCallUi(ctx: Context, locked: Boolean): Boolean =
+        !Build.MANUFACTURER.equals("xiaomi", ignoreCase = true) ||
+            (xiaomiCallPermission(ctx, XIAOMI_OP_BACKGROUND_POPUP) != false &&
+                (!locked || xiaomiCallPermission(ctx, XIAOMI_OP_SHOW_ON_LOCK_SCREEN) != false))
+
     @JvmStatic fun presentationStatus(ctx: Context): String {
         val manager = ctx.getSystemService(NotificationManager::class.java)
         val channel = VoipNotificationChannels.incoming(manager)
@@ -339,6 +344,7 @@ object VoipBridge {
             "overlay" -> Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, packageUri)
             "fullScreen" -> Intent(Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT, packageUri)
             "ringer" -> return startSettings(ctx, Intent(Settings.ACTION_SOUND_SETTINGS))
+            "vivoPermissions" -> Intent("com.iqoo.secure.PERMISSION_MANAGER").setPackage("com.vivo.permissionmanager")
             "vendorPopup", "vendorLockScreen" -> {
                 if (Build.MANUFACTURER.equals("xiaomi", ignoreCase = true)) {
                     val miuiPermissions = Intent("miui.intent.action.APP_PERM_EDITOR")
@@ -368,6 +374,9 @@ object VoipBridge {
             "meetingInvitedBy" -> "{name} 邀请你加入会议"
             "meetingJoin" -> "入会"
             "meetingIgnore" -> "忽略"
+            "reject" -> "拒接"
+            "answerAudio" -> "语音接听"
+            "answerVideo" -> "视频接听"
             "meetingJoining" -> "正在加入会议…"
             "meetingMinimize" -> "收起"
             "busyInCall" -> "你正在通话中"
@@ -1385,11 +1394,22 @@ object VoipBridge {
             val now = System.currentTimeMillis()
             if (!inviteId.matches(Regex("[A-Za-z0-9._-]{1,128}")) ||
                 !room.matches(Regex("[A-Za-z0-9._-]{1,128}")) || senderId == config.optString("userId") ||
-                sentAt <= 0 || sentAt > now + 5_000L || sentAt + 60_000L <= now || terminal.contains(inviteId)) return
+                sentAt <= 0 || sentAt > now + 5_000L || sentAt + 60_000L <= now || terminal.contains(inviteId) ||
+                current?.optString("callId") == inviteId) return
+            if (hidden && current == null) {
+                // The JS banner defers to native presentation while the app is in the background.
+                val invitation = JSONObject().put("inviteId", inviteId).put("roomName", room)
+                    .put("title", payload.optString("title")).put("passcode", payload.optString("passcode"))
+                    .put("mediaType", if (payload.optString("mediaType") == "video") "video" else "audio")
+                    .put("callerId", senderId).put("displayName", payload.optString("fromName"))
+                    .put("senderAvatar", payload.optString("fromAvatar")).put("expiresAt", sentAt + 60_000L)
+                receiveSignalMeetingInvitation(invitation, config.optString("scope"))
+                return
+            }
             showMediaHint(meetingHintTitle(payload.optString("fromName")), payload.optString("title"),
                 inviteId, expiresAt = sentAt + 60_000L, roomName = room,
                 passcode = payload.optString("passcode"), mediaType = payload.optString("mediaType"))
-            // 与 iOS 一致，把原生控制连接收到的 3007 交给现有 JS 邀请条去重和处理。
+            // Foreground and busy calls keep the existing in-app invitation handling.
             emitMeetingInviteSignal(event)
             return
         }
@@ -1660,6 +1680,10 @@ object VoipBridge {
             return
         }
         val locked = ctx.getSystemService(KeyguardManager::class.java).isKeyguardLocked
+        if (!vendorAllowsCallUi(ctx, locked)) {
+            trace("background call activity skipped: vendor presentation denied")
+            return
+        }
         trace(if (locked) "locked call activity requested" else "unlocked incoming call activity requested")
         requestIncomingCallUi(id)
     }
@@ -1704,7 +1728,10 @@ object VoipBridge {
             ctx.startActivity(VoipIncomingActivity.intent(ctx, id))
         } catch (ex: RuntimeException) {
             trace("incoming call activity declined: " + ex.javaClass.simpleName)
-            if (!fallbackToAppPage) return
+            if (!fallbackToAppPage) {
+                publishCall(forceBanner = true)
+                return
+            }
         }
         // startActivity can return without showing anything. Leave enough time for the
         // Activity to resume while keeping enough time to post the fallback notification.
@@ -1719,8 +1746,9 @@ object VoipBridge {
             incomingUiWait = null
             val call = current
             if (call?.optString("callId") == id && isRingingIncoming(call) && hasSystemCall()) {
-                trace(if (callUiVisible(id)) "incoming call UI visible after activity request" else "incoming call UI not visible after activity request")
-                publishCall()
+                val visible = callUiVisible(id)
+                trace(if (visible) "incoming call UI visible after activity request" else "incoming call UI not visible after activity request")
+                publishCall(forceBanner = !visible)
             }
         }
     }
@@ -1730,7 +1758,7 @@ object VoipBridge {
         incomingUiWait = null
     }
 
-    private fun publishCall() {
+    private fun publishCall(forceBanner: Boolean = false) {
         val ctx = context ?: return
         val call = current ?: return
         val id = call.optString("callId")
@@ -1749,18 +1777,27 @@ object VoipBridge {
                 withTimeoutOrNull(1_800L) { avatarJob.join() }
                 val active = current ?: return@launch
                 if (run == generation && active.optString("callId") == id && isRingingIncoming(active) &&
-                    incomingNotifications.hasUnpresentedAlert(id)) postCallNotification(ctx, id, incoming, visible)
+                    incomingNotifications.hasUnpresentedAlert(id)) postCallNotification(ctx, id, incoming, visible, forceBanner)
             }
             return
         }
-        postCallNotification(ctx, id, incoming, visible)
+        postCallNotification(ctx, id, incoming, visible, forceBanner)
     }
 
-    private fun postCallNotification(ctx: Context, id: String, incoming: Boolean, visible: Boolean) {
+    private fun postCallNotification(ctx: Context, id: String, incoming: Boolean, visible: Boolean, forceBanner: Boolean) {
         // Once the call page is visible, its CallStyle drops the full-screen Intent.
         // Post it through the phoneCall foreground service so the system accepts it.
-        if (incoming && Build.VERSION.SDK_INT >= 31 && !visible) {
-            try { NotificationManagerCompat.from(ctx).notify(9090, notification(ctx)); trace("incoming call notification posted") }
+        if (incoming && !visible && (forceBanner || Build.VERSION.SDK_INT >= 31)) {
+            try {
+                val manager = NotificationManagerCompat.from(ctx)
+                val alert = notification(ctx, forceBanner = forceBanner)
+                try { manager.notify(9090, alert) }
+                catch (ex: IllegalArgumentException) {
+                    if (alert.fullScreenIntent == null) throw ex
+                    manager.notify(9090, notification(ctx, forceBanner = true))
+                }
+                trace("incoming call notification posted")
+            }
             catch (_: Exception) { incomingNotifications.reset(); trace("incoming call notification failed") }
             return
         }
@@ -2386,7 +2423,7 @@ object VoipBridge {
 
     internal fun takeReplacedIncomingAlert(callId: String) = incomingNotifications.takeReplacedAlert(callId)
 
-    internal fun notification(ctx: Context, useServiceRingtone: Boolean = false): Notification {
+    internal fun notification(ctx: Context, useServiceRingtone: Boolean = false, forceBanner: Boolean = false): Notification {
         ensureNotificationChannels(ctx)
         val s = current ?: JSONObject()
         val incoming = isRingingIncoming(s)
@@ -2395,6 +2432,12 @@ object VoipBridge {
         val ringsInService = useServiceRingtone && presentedSoundAllowed == true
         val ringsInNotification = VoipCallPolicy.notificationRings(incoming, presentedSoundAllowed, ringsInService)
         val alert = incoming && !presented
+        val fullScreen = alert && !forceBanner && run {
+            val locked = ctx.getSystemService(KeyguardManager::class.java).isKeyguardLocked
+            val manager = ctx.getSystemService(NotificationManager::class.java)
+            VoipCallPolicy.useNotificationFullScreen(locked,
+                Build.VERSION.SDK_INT < 34 || manager.canUseFullScreenIntent(), vendorAllowsCallUi(ctx, locked))
+        }
         fun intent(action: String): PendingIntent = PendingIntent.getBroadcast(ctx, action.hashCode(), Intent(ctx, VoipActionReceiver::class.java)
             .setData(Uri.parse("nuwax-voip://call/" + Uri.encode(s.optString("callId"))))
             .putExtra("action", action).putExtra("callId", s.optString("callId")), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
@@ -2412,9 +2455,7 @@ object VoipBridge {
         }
         val person = Person.Builder().setName(personName).setImportant(true)
             .apply { if (avatar != null) setIcon(IconCompat.createWithBitmap(avatar)) }.build()
-        val style = if (incoming) NotificationCompat.CallStyle.forIncomingCall(person, intent("reject"), answer)
-            .setIsVideo(!meeting && s.optString("mediaType") == "video")
-            else NotificationCompat.CallStyle.forOngoingCall(person, intent(if (s.optString("state") == "ringing") "cancel" else "end"))
+        val video = !meeting && s.optString("mediaType") == "video"
         val channel = when {
             alert -> VoipNotificationChannels.INCOMING
             presented && !ringsInService -> VoipNotificationChannels.presentedIncoming(ctx)
@@ -2434,12 +2475,17 @@ object VoipBridge {
             .setPriority(priority).setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
             .setOngoing(true).setOnlyAlertOnce(!incoming)
         if (avatar != null) builder.setLargeIcon(avatar)
-        if (meeting && incoming) {
-            // CallStyle 的接听文案由系统生成；会议用明确的「入会」动作。
-            builder.addAction(android.R.drawable.ic_menu_close_clear_cancel, label("meetingIgnore"), intent("reject"))
-                .addAction(android.R.drawable.ic_menu_call, label("meetingJoin"), answer)
-        } else builder.setStyle(style)
-        if (alert) builder.setFullScreenIntent(content, true)
+        if (incoming && (meeting || (alert && !fullScreen))) {
+            // A banner without a full-screen intent must be postable without a foreground service.
+            builder.addPerson(person)
+                .addAction(android.R.drawable.ic_menu_close_clear_cancel, label(if (meeting) "meetingIgnore" else "reject"), intent("reject"))
+                .addAction(android.R.drawable.ic_menu_call, label(if (meeting) "meetingJoin" else if (video) "answerVideo" else "answerAudio"), answer)
+        } else if (incoming) {
+            builder.setStyle(NotificationCompat.CallStyle.forIncomingCall(person, intent("reject"), answer).setIsVideo(video))
+        } else {
+            builder.setStyle(NotificationCompat.CallStyle.forOngoingCall(person, intent(if (s.optString("state") == "ringing") "cancel" else "end")))
+        }
+        if (fullScreen) builder.setFullScreenIntent(content, true)
         if (!ringsInNotification) builder.setSilent(true)
         return builder.build().also {
             if (ringsInNotification) it.flags = it.flags or Notification.FLAG_INSISTENT

@@ -48,6 +48,21 @@ final class ClientStateTests: XCTestCase {
         XCTAssertTrue(NuwaxVoipClientPolicy.allowsOrigin("https://enterprise.example", pinnedOrigin: nil))
     }
 
+    func testMeetingCloudAcceptsOnlyTheEndpointForTheActiveEnvironment() {
+        let test = "https://testagent.xspaceagi.com"
+        let production = "https://agent.nuwax.com"
+        let enterprise = "https://company.example"
+        let testCloud = "https://env-00jy72x2l4nj.dev-hz.cloudbasefunction.cn/push-send-test"
+        let productionCloud = "https://env-00jy6ydc5dxi.dev-hz.cloudbasefunction.cn/push-send"
+        XCTAssertEqual(NuwaxVoipClientPolicy.meetingCloudURL(origin: test, environment: "test", address: testCloud)?.absoluteString, testCloud)
+        for origin in [production, enterprise] {
+            XCTAssertEqual(NuwaxVoipClientPolicy.meetingCloudURL(origin: origin, environment: "production", address: productionCloud)?.absoluteString, productionCloud)
+            XCTAssertNil(NuwaxVoipClientPolicy.meetingCloudURL(origin: origin, environment: "production", address: testCloud))
+        }
+        XCTAssertNil(NuwaxVoipClientPolicy.meetingCloudURL(origin: test, environment: "production", address: productionCloud))
+        XCTAssertNil(NuwaxVoipClientPolicy.meetingCloudURL(origin: production, environment: "production", address: productionCloud + "?redirect=1"))
+    }
+
     func testMissingCallerAvatarUsesTheMatchedActiveContactWithoutChangingCallState() throws {
         let call: [String: Any] = ["callId": "call-a", "callerId": "42", "state": "active",
                                    "version": 3, "callerAvatar": " "]

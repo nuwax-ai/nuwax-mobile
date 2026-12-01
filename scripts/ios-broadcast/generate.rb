@@ -52,7 +52,7 @@ version = JSON.parse(File.read(File.join(root, 'manifest.json')))
     plist['NSExtension'] = {
       'NSExtensionPointIdentifier' => 'com.apple.broadcast-services-upload',
       'NSExtensionPrincipalClass' => '$(PRODUCT_MODULE_NAME).SampleHandler',
-      'NSExtensionAttributes' => { 'RPBroadcastProcessMode' => 'RPBroadcastProcessModeSampleBuffer' }
+      'RPBroadcastProcessMode' => 'RPBroadcastProcessModeSampleBuffer'
     }
   else
     plist['UILaunchScreen'] = {}

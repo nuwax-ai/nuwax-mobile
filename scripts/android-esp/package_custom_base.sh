@@ -57,7 +57,7 @@ export SKIP_INSTALL=1
 if [[ "$ANDROID_BUNDLE_ID" == com.nuwax.app ]]; then
   export NUWAX_ANDROID_UNIPUSH_CONFIG="${NUWAX_ANDROID_UNIPUSH_CONFIG:-$WT_ROOT/config/android/unipush-client.json}"
   if [[ "$BUILD_TYPE" == debug && -z "${NUWAX_ANDROID_QA_PROJECT:-}" && "${NUWAX_VOIP_DEVICE_TEST:-0}" != 1 ]]; then
-    export NUWAX_ANDROID_VOIP_RELEASE_ORIGIN="${NUWAX_ANDROID_VOIP_RELEASE_ORIGIN:-https://testagent.xspaceagi.com}"
+    export NUWAX_ANDROID_VOIP_RELEASE_ORIGIN="${NUWAX_ANDROID_VOIP_RELEASE_ORIGIN-https://testagent.xspaceagi.com}"
   fi
 fi
 

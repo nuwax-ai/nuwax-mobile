@@ -127,6 +127,7 @@ export class VoipBridge {
   static camera = false
   static cameraSwitching = false
   static remoteVideo = false
+  static mediaVisibilityChanged?: (foreground: boolean) => void
   static generation = 0
   static mediaId = ''
   static nativeId = ''

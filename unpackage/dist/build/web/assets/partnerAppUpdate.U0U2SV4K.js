@@ -1,0 +1,1 @@
+import{a0 as t,b2 as s,cs as n}from"./index-DVwtnQLw.js";const r=n;function i(t){const n=(t=>{const s=t.trim();return s.startsWith("v")||s.startsWith("V")?s.substring(1):s})(t);if(0==n.length)return null;s(r,n)}function o(){return t(this,void 0,void 0,(function*(){return Promise.resolve(null)}))}export{o as c,i as r};

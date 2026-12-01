@@ -2,7 +2,7 @@
 """Generate isolated iOS 5.34 test or full business App hosts; never print signing material."""
 import os, json, plistlib, re, shutil, subprocess
 from pathlib import Path
-from ios_push_config import IOS_LAUNCH_STORYBOARD, IOS_VOIP_RINGTONE, selected_push_configuration
+from ios_push_config import IOS_LAUNCH_STORYBOARD, IOS_VOIP_RINGTONE, selected_profile, selected_push_configuration
 ROOT=Path(__file__).resolve().parents[3]
 SDK=Path(os.environ['UNIAPPX_SDK_ROOT']).resolve()
 BUSINESS=os.environ.get('NUWAX_VOIP_BUSINESS_HOST')=='1'
@@ -27,6 +27,11 @@ if HX_DEV:
 push_info, push_entitlements = selected_push_configuration('com.nuwax.app')
 if STANDALONE and push_entitlements['aps-environment'] != 'development':
  raise ValueError('The standalone QA host requires a development APNs profile')
+if STANDALONE:
+ group='group.com.nuwax.app'
+ if group not in selected_profile()['Entitlements'].get('com.apple.security.application-groups', []):
+  raise ValueError('The standalone iOS profile must authorize the meeting broadcast App Group')
+ push_entitlements['com.apple.security.application-groups']=[group]
 OUT.mkdir(parents=True,exist_ok=True)
 APP=OUT/'App'
 shutil.copytree(SDK/'UniAppXDemo/UniAppXDemo',APP,dirs_exist_ok=True)
@@ -117,6 +122,9 @@ if BUSINESS:
  info['NSLocalNetworkUsageDescription']=info.get('NSLocalNetworkUsageDescription') if 'NSLocalNetworkUsageDescription' in MANIFEST.get('app-ios',{}).get('distribute',{}).get('privacyDescription',{}) else '连接您配置的企业服务器及局域网设备。'
  info['NSAppTransportSecurity']={'NSAllowsLocalNetworking':True}
 info.update(push_info)
+if STANDALONE:
+ info['RTCAppGroupIdentifier']='group.com.nuwax.app'
+ info['RTCScreenSharingExtension']='com.nuwax.app.broadcast'
 (APP/'Info.plist').write_bytes(plistlib.dumps(info));os.chmod(APP/'Info.plist',0o600)
 if BUSINESS:
  # Use the real product icon in both the HX host and the standalone QA App.

@@ -399,13 +399,18 @@ object VoipBridge {
         val run = generation
         val id = call.optString("callId")
         val caller = call.optString("callerId")
+        val displayName = call.optString("callerDisplayName").trim()
+        val conv = call.optString("convId")
+        // callerId 可能缺失（后端事件版信封只给 senderName）：此时仍按会话坐标/昵称兜底，
+        // 不能用 caller 非空把整条补齐链路直接挡掉。
+        val canResolve = business() && (caller.isNotEmpty() || conv.isNotEmpty() || displayName.isNotEmpty())
         val settings = config
         incomingAvatarJob = scope.launch {
             var url = (call.opt("callerAvatar") as? String)?.trim().orEmpty()
             avatarDiag("incoming push=" + url.isNotEmpty() + " caller=" + caller.isNotEmpty() +
-                " name=" + call.optString("callerDisplayName").isNotEmpty() +
+                " name=" + displayName.isNotEmpty() + " conv=" + conv.isNotEmpty() +
                 (if (url.isNotEmpty()) " kind=" + avatarRefKind(url) else ""))
-            if (url.isEmpty() && business() && caller.isNotEmpty()) {
+            if (url.isEmpty() && canResolve) {
                 url = resolveCallerAvatar(caller, call, settings)
                 applyIncomingAvatar(url, id, run)
             }
@@ -414,7 +419,7 @@ object VoipBridge {
             var bitmap = loadPeerAvatar(url, 64) { avatarDiag("probe " + avatarRefKind(url) + " " + it) }
             // 推送里的头像地址可能已过期/跨域不可读。别让一个坏地址顶掉联系人，
             // 按与 1:1 相同的顺序重新解析一次再退回首字圆。
-            if (bitmap == null && business() && caller.isNotEmpty()) {
+            if (bitmap == null && canResolve) {
                 val fallback = resolveCallerAvatar(caller, call, settings, skip = url)
                 if (fallback.isNotEmpty() && fallback != url) {
                     url = fallback
@@ -456,40 +461,63 @@ object VoipBridge {
      */
     private suspend fun resolveCallerAvatar(caller: String, call: JSONObject, settings: JSONObject, skip: String = ""): String {
         val conv = call.optString("convId")
+        val displayName = call.optString("callerDisplayName")
         if (conv.isNotEmpty()) {
-            val peer = conversationCallerAvatar(conv, caller, settings)
+            val peer = conversationCallerAvatar(conv, caller, displayName, settings)
             if (peer.isNotEmpty() && peer != skip) { avatarDiag("source=conversation"); return peer }
         }
-        val contact = contactCallerAvatar(caller, settings)
-        if (contact.isNotEmpty() && contact != skip) { avatarDiag("source=contacts"); return contact }
-        val searched = searchCallerAvatar(caller, call.optString("callerDisplayName"), settings)
+        if (caller.isNotEmpty()) {
+            val contact = contactCallerAvatar(caller, settings)
+            if (contact.isNotEmpty() && contact != skip) { avatarDiag("source=contacts"); return contact }
+        }
+        val searched = searchCallerAvatar(caller, displayName, settings)
         if (searched.isNotEmpty() && searched != skip) { avatarDiag("source=search"); return searched }
         avatarDiag("source=none")
         return ""
     }
 
-    /** 消息版邀请/单聊邀请带 convId：单聊直接取对端头像，群会话从成员列表里按 callerId 找发起人。 */
-    private suspend fun conversationCallerAvatar(convId: String, caller: String, settings: JSONObject): String {
+    /**
+     * 带会话坐标时的发起人头像：单聊直接取对端头像；群会话从成员列表里找人。
+     * ★callerId 缺失时（后端事件版信封）单聊仍可用（对端就是发起人），群会话退化为按昵称匹配。
+     */
+    private suspend fun conversationCallerAvatar(convId: String, caller: String, displayName: String, settings: JSONObject): String {
         val conv = try {
             api("/api/instant-message/conversations/" + Uri.encode(convId), absolute = true, captured = settings)
         } catch (cancelled: CancellationException) { throw cancelled }
         catch (_: Exception) { avatarDiag("conversation-error"); return "" }
         if (conv.optInt("convType") == 1) {
-            if (conv.optString("peerUserId") != caller) { avatarDiag("conversation-miss"); return "" }
+            // 单聊：有 callerId 时必须是对端本人；没有时对端即邀请发起人。
+            if (caller.isNotEmpty() && conv.optString("peerUserId") != caller) { avatarDiag("conversation-miss"); return "" }
             return (conv.opt("peerAvatar") as? String)?.trim().orEmpty()
         }
-        // 群会话：群头像不是发起人头像，必须按成员行匹配 callerId。
+        // 群会话：群头像不是发起人头像，必须按成员行匹配。
         val members = try {
             api("/api/instant-message/conversations/" + Uri.encode(convId) + "/members?limit=100",
                 absolute = true, captured = settings).optJSONArray("records")
         } catch (cancelled: CancellationException) { throw cancelled }
         catch (_: Exception) { avatarDiag("members-error"); return "" }
         if (members == null) { avatarDiag("members-none"); return "" }
+        val name = displayName.trim()
+        var matched = ""
+        var count = 0
         for (index in 0 until members.length()) {
             val member = members.optJSONObject(index) ?: continue
-            if (member.optString("userId") == caller) return (member.opt("avatar") as? String)?.trim().orEmpty()
+            val hit = if (caller.isNotEmpty()) {
+                member.optString("userId") == caller
+            } else if (name.isNotEmpty()) {
+                // 群成员 name=全局昵称、nickName=群名片；与推送 senderName 做精确匹配。
+                val globalName = member.optString("name").trim()
+                val cardName = member.optString("nickName").trim()
+                (globalName.isNotEmpty() && globalName.equals(name, ignoreCase = true)) ||
+                    (cardName.isNotEmpty() && cardName.equals(name, ignoreCase = true))
+            } else false
+            if (!hit) continue
+            count += 1
+            if (count == 1) matched = (member.opt("avatar") as? String)?.trim().orEmpty()
+            if (count > 1) break
         }
-        avatarDiag("members-miss")
+        if (count == 1 && matched.isNotEmpty()) return matched
+        avatarDiag(if (count > 1) "members-ambiguous" else "members-miss")
         return ""
     }
 
@@ -511,7 +539,11 @@ object VoipBridge {
         return ""
     }
 
-    /** 非联系人（同群成员常见）：用推送里的发起人昵称搜人，按 callerId 精确命中，避免张冠李戴。 */
+    /**
+     * 非联系人（同群成员常见）：用推送里的发起人昵称搜人。
+     * ★有 callerId 时按 userId 精确命中；没有时只接受昵称/账号名与关键词完全一致且**唯一**的结果，
+     *   宁可不显示，也不拿一个同名的人的头像顶上去。
+     */
     private suspend fun searchCallerAvatar(caller: String, displayName: String, settings: JSONObject): String {
         val keyword = displayName.trim()
         if (keyword.isEmpty()) { avatarDiag("search-skip"); return "" }
@@ -522,11 +554,29 @@ object VoipBridge {
         catch (_: Exception) { avatarDiag("search-error"); return "" }
         val items = data.optJSONArray("items")
         if (items == null) { avatarDiag("search-none"); return "" }
+        if (caller.isNotEmpty()) {
+            for (index in 0 until items.length()) {
+                val item = items.optJSONObject(index) ?: continue
+                if (item.optString("userId") == caller) return (item.opt("avatar") as? String)?.trim().orEmpty()
+            }
+            avatarDiag("search-miss")
+            return ""
+        }
+        var matched = ""
+        var count = 0
         for (index in 0 until items.length()) {
             val item = items.optJSONObject(index) ?: continue
-            if (item.optString("userId") == caller) return (item.opt("avatar") as? String)?.trim().orEmpty()
+            val nick = item.optString("nickName").trim()
+            val account = item.optString("userName").trim()
+            val exact = (nick.isNotEmpty() && nick.equals(keyword, ignoreCase = true)) ||
+                (nick.isEmpty() && account.equals(keyword, ignoreCase = true))
+            if (!exact) continue
+            count += 1
+            if (count == 1) matched = (item.opt("avatar") as? String)?.trim().orEmpty()
+            if (count > 1) break
         }
-        avatarDiag("search-miss")
+        if (count == 1 && matched.isNotEmpty()) { avatarDiag("source=search-name"); return matched }
+        avatarDiag(if (count > 1) "search-ambiguous" else "search-miss")
         return ""
     }
 
@@ -1073,7 +1123,8 @@ object VoipBridge {
         val next = JSONObject().put("protocol", "im-voip-v1").put("scene", "meeting")
             .put("callId", inviteId).put("inviteId", inviteId).put("roomName", room).put("title", title)
             .put("passcode", invitation.optString("passcode"))
-            .put("msgId", "").put("convId", "").put("version", 1).put("state", "ringing")
+            // 后端事件版信封可能带会话坐标（numeric）但不带 callerId/senderAvatar，留给头像反查用。
+            .put("msgId", "").put("convId", invitation.optString("convId")).put("version", 1).put("state", "ringing")
             .put("callerId", sender).put("calleeId", config.optString("userId")).put("acceptedDeviceId", "")
             .put("mediaType", media)
             .put("callerDisplayName", invitation.optString("displayName", title))

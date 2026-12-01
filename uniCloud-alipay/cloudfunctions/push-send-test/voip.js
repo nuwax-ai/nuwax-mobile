@@ -182,6 +182,8 @@ function prepareMeetingSignal(body, now) {
     sendTime: source.sendTime, expiresAt: source.expiresAt
   }
   if (locator(source.callerId)) payload.callerId = source.callerId
+  // 会话坐标（后端事件版信封可能带）：只给原生反查发起人头像用，不参与响铃授权。
+  if (locator(source.convId)) payload.convId = source.convId
   if (typeof source.roomName === 'string' && source.roomName !== '') {
     if (!matches(source.roomName, /^[A-Za-z0-9._-]{1,128}$/)) return { error: 'invalid event meeting roomName' }
     payload.roomName = source.roomName

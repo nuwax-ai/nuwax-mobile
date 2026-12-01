@@ -165,8 +165,25 @@ let badgeRetryTimer: number | null = null;
  *  原版失败即止会让 tabbar 停旧值直到下一事件，网关瞬断 / 网络切换窗口内丢的
  *  unread-total 无自愈；有限补一发兜住瞬态失败，不与持续故障共振。 */
 let badgeRetryUsed = false;
+/**
+ * 回前台、消息/智联录显示、WS 补拉共用的未读刷新。
+ * 安静 300ms 后打一次；连续触发会往后推，但最迟 1 秒一定打，避免消息风暴把请求无限推迟。
+ */
+let badgeScheduleTimer: number | null = null;
+let badgeScheduleDeadline = 0;
+const BADGE_SCHEDULE_QUIET_MS = 300;
+const BADGE_SCHEDULE_MAX_MS = 1000;
+
+function clearBadgeSchedule(): void {
+  const timerId = badgeScheduleTimer;
+  if (timerId != null) clearTimeout(timerId);
+  badgeScheduleTimer = null;
+  badgeScheduleDeadline = 0;
+}
 
 export async function refreshImUnreadBadge(): Promise<void> {
+  // 立即拉取覆盖尚未发出的排队刷新，避免紧接着再打一次。
+  clearBadgeSchedule();
   if (isAppInBackground()) return;
   // 只跳过登录页这一次请求，调用方与刷新时机不变
   if (isOnLoginPage()) return;
@@ -244,42 +261,63 @@ export async function refreshImUnreadBadge(): Promise<void> {
   }
 }
 
+/**
+ * 合并回前台、切 Tab、WS 补拉的未读刷新。
+ * 300ms 内的后续触发只推迟同一次请求，最迟不超过第一次触发后的 1 秒。
+ */
+export function scheduleImUnreadBadge(): void {
+  if (isAppInBackground()) return;
+  const now = Date.now();
+  if (badgeScheduleDeadline == 0) {
+    badgeScheduleDeadline = now + BADGE_SCHEDULE_MAX_MS;
+  }
+  let fireAt = now + BADGE_SCHEDULE_QUIET_MS;
+  if (fireAt > badgeScheduleDeadline) {
+    fireAt = badgeScheduleDeadline;
+  }
+  let wait = fireAt - now;
+  if (wait < 0) wait = 0;
+  const pending = badgeScheduleTimer;
+  if (pending != null) clearTimeout(pending);
+  badgeScheduleTimer = setTimeout((): void => {
+    badgeScheduleTimer = null;
+    badgeScheduleDeadline = 0;
+    if (isAppInBackground()) return;
+    imUnreadLog("去抖到点 → 全量拉 unread-total");
+    refreshImUnreadBadge();
+  }, wait);
+}
+
+/** 切到消息或智联录时刷新角标，与回前台、WS 补拉共用同一次去抖。 */
+export function scheduleTabImUnreadBadge(): void {
+  scheduleImUnreadBadge();
+}
+
 /** 退出登录等场景立即清零徽标。 */
 export function clearImUnreadBadge(): void {
   badgeRevision += 1;
   badgeRefreshOwed = false;
   badgeRetryUsed = false;
+  clearBadgeSchedule();
   const retryTimer = badgeRetryTimer;
   if (retryTimer != null) clearTimeout(retryTimer);
   badgeRetryTimer = null;
-  const timer = wsRefreshTimer;
-  if (timer != null) clearTimeout(timer);
-  wsRefreshTimer = null;
   applyUnreadCount(0, 0, 0);
 }
 
 // ==================== WS 帧驱动 tabBar 角标（最后一环） ====================
 
-/** WS 未读相关帧 → 角标刷新的去抖定时器（群消息风暴合并为一次 HTTP 全量拉取）。 */
-let wsRefreshTimer: number | null = null;
 /** 防重复绑定（App 生命周期内只绑一次）。 */
 let wsEventsBound = false;
 
 /**
- * WS 帧 → 角标刷新（1s 去抖）：走全量 GET unread-total 而非本地 +1——
- * 自己在其他端发的消息不计未读、免打扰会话整体不计（total 已排除）、已读边界随会话状态变，
- * 本地加必然算不准；全量拉一次永远与服务端口径一致，风暴期合并为一次请求。
- * 无轮询：断线/重连窗口由回前台 onShow 全量拉一次兜底（App.uvue）。
+ * WS 帧 → 角标刷新：并进 scheduleImUnreadBadge。
+ * 自己在其他端发的消息不计未读、免打扰会话整体不计，本地加必然算不准，仍走全量 unread-total。
+ * 回前台的 onShow 与重连补拉共用这一次，不再各打一发。
  */
 function scheduleWsRefresh(): void {
-  // 局部变量承接：可变模块属性无法 smart cast 到 Number（Kotlin 并发限制）
-  const timerId = wsRefreshTimer;
-  if (timerId != null || isAppInBackground()) return;
-  wsRefreshTimer = setTimeout(() => {
-    wsRefreshTimer = null;
-    imUnreadLog("ws 去抖到点 → 全量拉 unread-total");
-    refreshImUnreadBadge();
-  }, 1000);
+  imUnreadLog("ws 帧 → 并入未读去抖");
+  scheduleImUnreadBadge();
 }
 
 /**

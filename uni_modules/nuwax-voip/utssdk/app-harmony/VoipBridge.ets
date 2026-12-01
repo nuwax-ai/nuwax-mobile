@@ -237,7 +237,8 @@ export class VoipBridge {
       else if (command.op === 'switchCamera') VoipBridge.switchCamera()
       else if (command.op === 'background') {
         VoipBridge.background = command.hidden === true
-        if (command.hidden === true) VoipBridge.stopOutgoingRingtone()
+        // ★不在这里停回铃音：鸿蒙的通话页是独立媒体 Ability，EntryAbility 必然退到后台，
+        //   按 hidden 停会让每次拨号都没有等待音。回铃音只跟随通话状态（接通/挂断/超时）。
         // EntryAbility hiding while the call Ability opens is not a camera-background event.
         if (VoipBridge.mediaContext == null) VoipBridge.media(raw)
       }
@@ -932,6 +933,40 @@ export class VoipBridge {
     const avatar = raw.trim()
     const address = avatar.startsWith('/') && VoipBridge.avatarReference(avatar) ? baseUrl.replace(/\/$/, '') + avatar : avatar
     return /^https:\/\/[A-Za-z0-9.-]+(?::[0-9]{1,5})?\/[^\s\\]+$/.test(address) ? address : ''
+  }
+  /**
+   * 通话页头像：受保护地址（/api/f/、/api/user/avatar/）必须带 Bearer 拉取再解码成 PixelMap。
+   * ★ArkUI <image> 直连这些地址不带 Cookie，服务端回 200 + JSON 错误包，Image 解码失败后永远
+   *   只剩首字圆（鸿蒙拨打页实测）。与 Android VoipNativeCallView.loadPeerAvatar 同规则：只对
+   *   同源受保护路径带 token，跨域地址一律不带，避免把登录凭据发给第三方。
+   */
+  static async loadCallAvatar(reference: string, size: number = 208): Promise<image.PixelMap | null> {
+    const config = VoipBridge.configuration
+    const address = VoipBridge.avatarAddress(reference, config?.apiBaseUrl ?? '')
+    if (!config || !address) return null
+    const base = config.apiBaseUrl.replace(/\/$/, '')
+    const protectedPath = address.startsWith(base + '/api/f/') || address.startsWith(base + '/api/user/avatar/')
+    const connection = http.createHttp()
+    try {
+      const header: Record<string, string> = {}
+      if (protectedPath) header['Authorization'] = `Bearer ${config.accessToken}`
+      const response = await connection.request(address, {
+        method: http.RequestMethod.GET, header, expectDataType: http.HttpDataType.ARRAY_BUFFER,
+        connectTimeout: 4000, readTimeout: 4000, maxLimit: 4 * 1024 * 1024, usingCache: false,
+      })
+      if (response.responseCode !== 200 || !(response.result instanceof ArrayBuffer)) return null
+      const source = image.createImageSource(response.result)
+      try {
+        const info = await source.getImageInfo()
+        const width = info.size.width, height = info.size.height
+        if (width < 1 || height < 1 || width * height > 4096 * 4096) return null
+        const scale = Math.min(1, size / Math.max(width, height))
+        return await source.createPixelMap({ desiredSize: { width: Math.max(1, Math.round(width * scale)),
+          height: Math.max(1, Math.round(height * scale)) }, desiredPixelFormat: image.PixelMapFormat.RGBA_8888 })
+      } finally { await source.release().catch(() => {}) }
+    } catch (_) {
+      return null
+    } finally { connection.destroy() }
   }
   private static backfillCallerAvatar(call: CallData, avatar: string): void {
     const config = VoipBridge.configuration

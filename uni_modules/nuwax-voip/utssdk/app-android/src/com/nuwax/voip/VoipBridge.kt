@@ -303,6 +303,15 @@ object VoipBridge {
             "overlay" -> Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, packageUri)
             "fullScreen" -> Intent(Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT, packageUri)
             "ringer" -> return startSettings(ctx, Intent(Settings.ACTION_SOUND_SETTINGS))
+            "vendorPopup", "vendorLockScreen" -> {
+                if (Build.MANUFACTURER.equals("xiaomi", ignoreCase = true)) {
+                    val miuiPermissions = Intent("miui.intent.action.APP_PERM_EDITOR")
+                        .setPackage("com.miui.securitycenter")
+                        .putExtra("extra_pkgname", ctx.packageName)
+                    if (startSettings(ctx, miuiPermissions)) return true
+                }
+                return startSettings(ctx, Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, packageUri))
+            }
             "background" -> return startSettings(ctx, Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, packageUri))
             else -> return false
         }

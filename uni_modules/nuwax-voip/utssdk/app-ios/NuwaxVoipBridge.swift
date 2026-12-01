@@ -38,8 +38,7 @@ import LiveKitClient
     private var room: Room?
     private var mediaId = ""
     private var connected = false, peerReady = false, readySent = false
-    // 对端已进房。智能体不实现三端私有的 media-ready 包，进房是它唯一可观测的就绪信号。
-    private var peerJoined = false
+    private var mediaIssues: [String: String] = [:]
     private var microphone = true, camera = false, audioActive = false
     private var remoteVideo = false
     private var switchingCameraTrack: LocalVideoTrack?
@@ -378,6 +377,8 @@ import LiveKitClient
             emit("audioRoutePending", ["enabled": defaultAudioRoutePending])
             emitAudioRoutes()
             if connected { emit("connected") }; if peerReady { emit("peerMediaReady") }
+            emit("microphone", ["enabled": microphone]); emit("camera", ["enabled": camera])
+            for (device, reason) in mediaIssues { emit(device, ["code": reason]) }
             emit("remoteVideo", ["enabled": remoteVideo])
             emit("cameraSwitching", ["enabled": switchingCameraTrack != nil])
         }
@@ -777,9 +778,9 @@ import LiveKitClient
         case "accept":
             guard call["calleeId"] as? String == configuration["userId"] as? String,
                   media == "audio" || (media == "video" && call["mediaType"] as? String == "video") else { return false }
-            guard call["state"] as? String == "ringing", permissions(media) else { emit("error", ["code": "CALL_PERMISSION_REQUIRED"]); return false }
+            guard call["state"] as? String == "ringing", microphonePermission else { emit("error", ["code": "CALL_PERMISSION_REQUIRED"]); return false }
             project("connecting", media: call["mediaType"] as? String == "video" ? media : "audio"); return true
-        case "ready": if connected && (peerReady || peerJoined) { project("active") }; return true
+        case "ready": if connected && peerReady { project("active") }; return true
         case "end", "cancel", "reject", "busy":
             finish(action == "busy" ? "busy" : NuwaxVoipCallPolicy.endReason(action: action, state: wireString(call["state"]), callee: call["calleeId"] as? String == configuration["userId"] as? String)); return true
         default: return false
@@ -826,6 +827,7 @@ import LiveKitClient
             appManagedCallID = appOwnsCall ? id : nil
             trace(appOwnsCall ? "single call owned by app" : "single call uses system presentation")
             microphone = true; camera = value["mediaType"] as? String == "video"
+            mediaIssues.removeAll()
             systemPaused = false; audioInterrupted = false; audioRouteChosen = false; defaultAudioRoutePending = false
         }
         snapshot = value; observeHistory(value); emitSnapshot(value)
@@ -865,7 +867,7 @@ import LiveKitClient
             finish(NuwaxVoipCallPolicy.endReason(action: action, state: wireString(value["state"]), callee: value["calleeId"] as? String == configuration["userId"] as? String))
             return true
         }
-        if action == "accept" && !permissions(answerMediaType) { emit("error", ["code": "CALL_PERMISSION_REQUIRED"]); return false }
+        if action == "accept" && !microphonePermission { emit("error", ["code": "CALL_PERMISSION_REQUIRED"]); return false }
         do {
             let result = try await request("/\(id)/actions", body: ["action": action, "actionId": UUID().uuidString, "answerMediaType": answerMediaType])
             guard snapshot?["callId"] as? String == id else { return false }
@@ -876,23 +878,19 @@ import LiveKitClient
             emit("error", ["code": "CALL_ACTION_FAILED"]); return false
         }
     }
-    fileprivate func permissions(_ type: String) -> Bool {
-        AVCaptureDevice.authorizationStatus(for: .audio) == .authorized && (type != "video" || AVCaptureDevice.authorizationStatus(for: .video) == .authorized)
-    }
+    private var microphonePermission: Bool { AVCaptureDevice.authorizationStatus(for: .audio) == .authorized }
     private func connectMedia(_ value: [String: Any]) {
         guard let id = value["callId"] as? String, id != mediaId else { return }
-        mediaId = id; connected = false; peerReady = false; peerJoined = false; readySent = false
+        mediaId = id; connected = false; peerReady = false; readySent = false
         cancelRemoteLeft(); everHadRemote = false
         let run = generation
         let preferSpeaker = value["mediaType"] as? String == "video"
         defaultAudioRoutePending = !audioRouteChosen
         if defaultAudioRoutePending { emit("audioRoutePending", ["enabled": true]) }
         mediaTask = Task { @MainActor in
-            var failureStage = "permissions"
+            var failureStage = "credentials"
             do {
                 if value["mediaType"] as? String != "video" { self.camera = false }
-                guard self.permissions(self.camera ? "video" : "audio") else { throw VoipError.invalid }
-                failureStage = "credentials"
                 let credentials = try await (self.business ? self.businessCredentials(value) : self.request("/\(id)/credentials", body: [:]))
                 guard !Task.isCancelled, run == self.generation, self.snapshot?["callId"] as? String == id, !self.terminal.contains(id) else { return }
                 let signal = credentials["serverUrl"] as? String ?? ""
@@ -928,9 +926,16 @@ import LiveKitClient
                 }
                 guard !Task.isCancelled, self.room === next, run == self.generation, self.snapshot?["callId"] as? String == id else { await next.disconnect(); return }
                 self.applyDefaultAudioRoute(preferSpeaker: preferSpeaker)
-                failureStage = "microphone"
-                try await next.localParticipant.setMicrophone(enabled: self.microphone)
-                guard !Task.isCancelled, self.room === next, run == self.generation, self.snapshot?["callId"] as? String == id else { await next.disconnect(); return }
+                self.connected = true; self.emit("connected"); self.emitAudioRoutes(); self.refreshViews(); self.announceMediaReady()
+                Task { @MainActor in
+                    guard run == self.generation, self.room === next, self.snapshot?["callId"] as? String == id, self.microphone else { return }
+                    await self.setMicrophone(true)
+                }
+                Task { @MainActor in
+                    guard run == self.generation, self.room === next, self.snapshot?["callId"] as? String == id,
+                          self.camera, UIApplication.shared.applicationState == .active else { return }
+                    await self.setCamera(true)
+                }
                 if self.defaultAudioRoutePending {
                     Task { @MainActor in
                         try? await Task.sleep(nanoseconds: 300_000_000)
@@ -943,15 +948,6 @@ import LiveKitClient
                         self.emit("audioRoutePending", ["enabled": false])
                     }
                 }
-                if self.camera && UIApplication.shared.applicationState == .active {
-                    failureStage = "camera"
-                    try await self.updateCameraPublication(true, in: next)
-                }
-                if !keepCameraPublication && UIApplication.shared.applicationState != .active {
-                    try? await self.updateCameraPublication(false, in: next)
-                }
-                guard !Task.isCancelled, self.room === next, run == self.generation, self.snapshot?["callId"] as? String == id else { await next.disconnect(); return }
-                self.connected = true; self.emit("connected"); self.emitAudioRoutes(); self.refreshViews(); self.announceMediaReady()
                 if self.business {
                     Task { @MainActor in
                         guard run == self.generation, self.snapshot?["callId"] as? String == id else { return }
@@ -970,26 +966,39 @@ import LiveKitClient
                 if run == self.generation && !self.terminal.contains(id) {
                     let failure = error as NSError
                     NSLog("[NuwaxVoipMedia] stage=%@ domain=%@ code=%ld", failureStage, failure.domain, failure.code)
-                    self.finish("mediaFailed"); self.emit("error", ["code": "CALL_MEDIA_FAILED"])
+                    self.finish("mediaFailed")
                 }
             }
         }
     }
-    /// 对端进房同样算媒体就绪（与 PC 侧 remoteCount > 0 对齐）：智能体不发三端私有的
-    /// media-ready 包，TTS 音频也要等开口才订阅得到，只认 peerReady 会让界面一直停在「连接中」。
     private func maybeReady() {
-        guard connected, peerReady || peerJoined, !readySent, let id = snapshot?["callId"] as? String else { return }
-        if !peerReady { peerReady = true; emit("peerMediaReady") }
-        readySent = true; let run = generation
-        if let system = callSystem { system.peerMediaReady(uuid: uuid(id)) }
-        Task { guard run == self.generation, self.snapshot?["callId"] as? String == id else { return }; _ = await self.action("ready") }
+        if connected && peerReady && !readySent, let id = snapshot?["callId"] as? String {
+            readySent = true; let run = generation
+            if let system = callSystem { system.peerMediaReady(uuid: uuid(id)) }
+            Task { guard run == self.generation, self.snapshot?["callId"] as? String == id else { return }; _ = await self.action("ready") }
+        }
     }
     private func cancelRemoteLeft() {
         remoteLeftToken = nil; remoteLeftTask?.cancel(); remoteLeftTask = nil
     }
+    private func isCallPeer(_ identity: String?) -> Bool {
+        guard let call = snapshot, let identity else { return false }
+        let localID = configuration["userId"] as? String
+        let peerID = wireString(call[(call["callerId"] as? String == localID) ? "calleeId" : "callerId"])
+        let parts = identity.split(separator: ":", omittingEmptySubsequences: false)
+        return !peerID.isEmpty && parts.count == 3 && parts[1] == peerID
+    }
+    private func markPeerReady() {
+        guard !peerReady else { return }
+        peerReady = true; emit("peerMediaReady"); maybeReady()
+    }
     fileprivate func observeRemotePresence(_ target: Room) {
         guard business, room === target, let id = snapshot?["callId"] as? String else { return }
-        if !target.remoteParticipants.isEmpty { everHadRemote = true; cancelRemoteLeft(); return }
+        if target.remoteParticipants.values.contains(where: { isCallPeer($0.identity?.stringValue) }) {
+            everHadRemote = true; cancelRemoteLeft()
+            markPeerReady()
+            return
+        }
         guard everHadRemote, remoteLeftTask == nil else { return }
         let token = UUID(), run = generation
         remoteLeftToken = token
@@ -998,8 +1007,8 @@ import LiveKitClient
             while !Task.isCancelled, self.room === target, run == self.generation, self.snapshot?["callId"] as? String == id {
                 do { try await Task.sleep(nanoseconds: NuwaxVoipCallPolicy.remoteLeftGrace) } catch { return }
                 guard !Task.isCancelled else { return }
-                if !target.remoteParticipants.isEmpty { return }
-                if NuwaxVoipCallPolicy.shouldFinishRemoteLeft(everHadRemote: self.everHadRemote, remoteCount: target.remoteParticipants.count,
+                if target.remoteParticipants.values.contains(where: { self.isCallPeer($0.identity?.stringValue) }) { return }
+                if NuwaxVoipCallPolicy.shouldFinishRemoteLeft(everHadRemote: self.everHadRemote, remoteCount: 0,
                     reconnecting: target.connectionState == .reconnecting || self.reconnectTask != nil, graceElapsed: true) {
                     self.finish("remoteEnded", notifyRemote: false); return
                 }
@@ -1008,40 +1017,78 @@ import LiveKitClient
     }
     fileprivate func announceMediaReady() {
         guard connected, let target = room, let id = snapshot?["callId"] as? String,
-              let data = try? JSONSerialization.data(withJSONObject: ["v": 1, "type": "ready", "callId": id]) else { return }
+              let data = try? JSONSerialization.data(withJSONObject: ["v": 1, "type": "ready", "callId": id,
+                "micIssue": mediaIssues["localMicIssue"] ?? "", "cameraIssue": mediaIssues["localCameraIssue"] ?? ""]) else { return }
         let run = generation
         Task {
             guard run == self.generation, self.room === target, self.snapshot?["callId"] as? String == id else { return }
             try? await target.localParticipant.publish(data: data, options: DataPublishOptions(topic: NuwaxVoipCallPolicy.readyTopic, reliable: true))
         }
     }
+    private func setMediaIssue(_ device: String, _ value: String) {
+        let issue = ["missing", "denied", "unreadable", "failed"].contains(value) ? value : ""
+        guard mediaIssues[device, default: ""] != issue else { return }
+        mediaIssues[device] = issue.isEmpty ? nil : issue
+        emit(device, ["code": issue])
+    }
+    private func captureIssue(_ kind: AVMediaType, error: Error) -> String {
+        let detail = error as NSError
+        NSLog("[NuwaxVoipMedia] capture=%@ domain=%@ code=%ld", kind.rawValue, detail.domain, detail.code)
+        if AVCaptureDevice.authorizationStatus(for: kind) != .authorized { return "denied" }
+        if kind == .video && AVCaptureDevice.default(for: .video) == nil { return "missing" }
+        if kind == .audio && !AVAudioSession.sharedInstance().isInputAvailable { return "missing" }
+        return "failed"
+    }
     @discardableResult fileprivate func setMicrophone(_ enabled: Bool) async -> Bool {
         let target = room, id = snapshot?["callId"] as? String, run = generation
-        do { try await target?.localParticipant.setMicrophone(enabled: enabled) }
-        catch { if run == generation, snapshot?["callId"] as? String == id { emit("error", ["code": "CALL_MEDIA_FAILED"]) }; return false }
-        guard run == generation, snapshot?["callId"] as? String == id, room === target else {
+        let priorIssue = mediaIssues["localMicIssue"]
+        var issue = ""
+        if enabled && AVCaptureDevice.authorizationStatus(for: .audio) != .authorized { issue = "denied" }
+        else if enabled && target != nil && audioActive && !AVAudioSession.sharedInstance().isInputAvailable { issue = "missing" }
+        else {
+            do {
+                if enabled && priorIssue != nil && audioActive && !audioInterrupted && !systemPaused {
+                    try AudioManager.shared.setEngineAvailability(.default)
+                }
+                let publication = try await target?.localParticipant.setMicrophone(enabled: enabled)
+                if enabled && target != nil && publication == nil { issue = "failed" }
+            }
+            catch { issue = captureIssue(.audio, error: error) }
+        }
+        guard !Task.isCancelled, run == generation, snapshot?["callId"] as? String == id, room === target else {
             try? await target?.localParticipant.setMicrophone(enabled: false); return false
         }
-        microphone = enabled; emit("microphone", ["enabled": enabled]); return true
+        if issue.isEmpty { microphone = enabled }
+        if enabled {
+            setMediaIssue("localMicIssue", issue)
+            if priorIssue != nil || !issue.isEmpty { updateAudioEngine(reportState: false) }
+            announceMediaReady()
+        }
+        if enabled && !issue.isEmpty { microphone = false }
+        emit("microphone", ["enabled": microphone]); return issue.isEmpty
     }
     private func setCamera(_ enabled: Bool) async {
-        if enabled && !permissions("video") { emit("error", ["code": "CALL_PERMISSION_REQUIRED"]); return }
         guard snapshot?["mediaType"] as? String == "video" else { return }
         let target = room, id = snapshot?["callId"] as? String, run = generation
         let keepCameraPublication = appManagedCallID != nil
+        var issue = ""
         do {
-            if let update = NuwaxVoipClientPolicy.cameraPublicationUpdate(enabled: enabled,
+            if enabled && AVCaptureDevice.authorizationStatus(for: .video) != .authorized { issue = "denied" }
+            else if let update = NuwaxVoipClientPolicy.cameraPublicationUpdate(enabled: enabled,
                 foreground: UIApplication.shared.applicationState == .active, keepWhenBackgrounded: keepCameraPublication),
                 let target {
                 try await updateCameraPublication(update, in: target)
             }
-        } catch { if run == generation, snapshot?["callId"] as? String == id { emit("error", ["code": "CALL_MEDIA_FAILED"]) }; return }
+        } catch { issue = captureIssue(.video, error: error) }
         if run != generation || snapshot?["callId"] as? String != id || room !== target ||
             (!keepCameraPublication && UIApplication.shared.applicationState != .active) {
             try? await target?.localParticipant.setCamera(enabled: false)
         }
-        guard run == generation, snapshot?["callId"] as? String == id, room === target else { return }
-        camera = enabled; refreshViews(); emit("camera", ["enabled": enabled])
+        guard !Task.isCancelled, run == generation, snapshot?["callId"] as? String == id, room === target else { return }
+        if issue.isEmpty { camera = enabled }
+        if enabled { setMediaIssue("localCameraIssue", issue); announceMediaReady() }
+        if enabled && !issue.isEmpty { camera = false }
+        refreshViews(); emit("camera", ["enabled": camera])
     }
 
     private func updateCameraPublication(_ enabled: Bool, in target: Room) async throws {
@@ -1126,7 +1173,7 @@ import LiveKitClient
     private func releaseMedia() async {
         cameraPublicationTask?.cancel(); cameraPublicationTask = nil
         let old = room; room = nil; switchingCameraTrack = nil; refreshViews()
-        connected = false; peerReady = false; peerJoined = false; await old?.disconnect()
+        connected = false; peerReady = false; await old?.disconnect()
     }
     fileprivate func finish(_ reason: String = "", notifyRemote: Bool = true) {
         trace("call ending reason=\(reason.isEmpty ? "remoteState" : reason)")
@@ -1162,7 +1209,7 @@ import LiveKitClient
         }
         if !reason.isEmpty { emit("localEnded", ["reason": reason]) }
         snapshot = nil; appManagedCallID = nil; pendingAppAnswerMedia = nil
-        connected = false; peerReady = false; peerJoined = false; readySent = false
+        connected = false; peerReady = false; readySent = false
         visibleCallPageID = nil
         updateProximity()
     }
@@ -1426,7 +1473,9 @@ import LiveKitClient
             default: return .denied
             }
         }
-        return NuwaxVoipClientPolicy.permissionPlan(microphone: status(.audio), camera: status(.video), video: media == "video", foreground: UIApplication.shared.applicationState == .active)
+        let camera = status(.video)
+        return NuwaxVoipClientPolicy.permissionPlan(microphone: status(.audio), camera: camera,
+            video: media == "video" && camera != .denied, foreground: UIApplication.shared.applicationState == .active)
     }
     fileprivate func mediaControlFailed() { emit("error", ["code": "CALL_MEDIA_FAILED"]) }
     fileprivate func permissionPending(mediaType: String) {
@@ -1487,7 +1536,8 @@ import LiveKitClient
             guard self.room === target else { return }
             if let update = NuwaxVoipClientPolicy.cameraPublicationUpdate(enabled: self.camera,
                 foreground: UIApplication.shared.applicationState == .active, keepWhenBackgrounded: self.appManagedCallID != nil) {
-                try? await self.updateCameraPublication(update, in: target)
+                if update { await self.setCamera(true) }
+                else { try? await self.updateCameraPublication(false, in: target) }
             }
             if self.room === target { self.refreshViews() }
         }
@@ -1538,7 +1588,9 @@ import LiveKitClient
             && snapshot?["callerDeviceId"] as? String == configuration["deviceId"] as? String
         let enabled = NuwaxVoipClientPolicy.canRunAudio(state: snapshot?["state"] as? String, outgoing: outgoing,
             terminal: id.isEmpty || terminal.contains(id), active: audioActive, paused: systemPaused, interrupted: audioInterrupted)
-        do { try AudioManager.shared.setEngineAvailability(enabled ? .default : .none) }
+        let availability = AudioEngineAvailability(isInputAvailable: enabled && mediaIssues["localMicIssue"] == nil,
+                                                  isOutputAvailable: enabled)
+        do { try AudioManager.shared.setEngineAvailability(availability) }
         catch {
             trace("call audio engine transition failed enabled=\(enabled) code=\((error as NSError).code)")
             emit("error", ["code": "CALL_AUDIO_ROUTE_UNAVAILABLE"])
@@ -1667,14 +1719,19 @@ import LiveKitClient
 
 extension NuwaxVoipBridge: RoomDelegate {
     public nonisolated func room(_ room: Room, participantDidConnect participant: RemoteParticipant) {
-        DispatchQueue.main.async { if self.room === room { self.everHadRemote = true; self.peerJoined = true; self.observeRemotePresence(room); self.announceMediaReady(); self.maybeReady() } }
+        DispatchQueue.main.async { if self.room === room { self.observeRemotePresence(room); self.announceMediaReady() } }
     }
     public nonisolated func room(_ room: Room, participant: RemoteParticipant?, didReceiveData data: Data, forTopic topic: String, encryptionType: EncryptionType) {
-        guard participant != nil else { return }
+        guard let participant else { return }
         DispatchQueue.main.async {
             guard self.room === room, let id = self.snapshot?["callId"] as? String,
+                  !self.business || self.isCallPeer(participant.identity?.stringValue),
                   NuwaxVoipCallPolicy.isPeerReady(data, topic: topic, callID: id) else { return }
-            self.peerReady = true; self.emit("peerMediaReady"); self.maybeReady()
+            if let payload = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+                self.setMediaIssue("peerMicIssue", payload["micIssue"] as? String ?? "")
+                self.setMediaIssue("peerCameraIssue", payload["cameraIssue"] as? String ?? "")
+            }
+            self.markPeerReady()
         }
     }
     public nonisolated func room(_ room: Room, participantDidDisconnect participant: RemoteParticipant) {
@@ -1685,7 +1742,7 @@ extension NuwaxVoipBridge: RoomDelegate {
     }
     public nonisolated func room(_ room: Room, participant: RemoteParticipant, didSubscribeTrack publication: RemoteTrackPublication) {
         DispatchQueue.main.async { guard self.room === room else { return }; self.refreshViews()
-            if publication.track is AudioTrack { self.peerReady = true; self.emit("peerMediaReady"); self.maybeReady() } }
+            if publication.track is AudioTrack && (!self.business || self.isCallPeer(participant.identity?.stringValue)) { self.markPeerReady() } }
     }
     public nonisolated func room(_ room: Room, participant: RemoteParticipant, didUnsubscribeTrack publication: RemoteTrackPublication) {
         DispatchQueue.main.async { if self.room === room { self.refreshViews() } }
@@ -1709,7 +1766,10 @@ extension NuwaxVoipBridge: RoomDelegate {
         } }
     }
     public nonisolated func room(_ room: Room, didDisconnectWithError error: LiveKitError?) {
-        DispatchQueue.main.async { if self.room === room { self.finish("disconnected") } }
+        DispatchQueue.main.async {
+            guard self.room === room else { return }
+            self.finish(self.snapshot?["state"] as? String == "active" ? "disconnected" : "mediaFailed")
+        }
     }
 }
 extension NuwaxVoipBridge: @preconcurrency PKPushRegistryDelegate {
@@ -2255,7 +2315,8 @@ private enum VoipError: Error { case invalid }
                     guard let self else { return }
                     self.permissionRequests.remove(uuid)
                     guard self.owner?.ownsSystemManager(self) == true, self.owner?.validatedSystemUUID(uuid) == true, self.answers[uuid] != nil, !self.registry.hasEnded(uuid) else { return }
-                    if granted { self.invitationReady(uuid: uuid) } else { self.owner?.permissionFailed() }
+                    if granted || self.owner?.permissionPlan(media) == .ready { self.invitationReady(uuid: uuid) }
+                    else { self.owner?.permissionFailed() }
                 }
             }
             return
@@ -2520,7 +2581,8 @@ private enum VoipError: Error { case invalid }
                     guard let self else { return }
                     self.permissionRequests.remove(uuid)
                     guard self.owner?.ownsSystemManager(self) == true, self.owner?.validatedSystemUUID(uuid) == true, self.joining[uuid] != nil, !self.registry.hasEnded(uuid) else { return }
-                    if granted { self.invitationReady(uuid: uuid) } else { self.owner?.permissionFailed() }
+                    if granted || self.owner?.permissionPlan(media) == .ready { self.invitationReady(uuid: uuid) }
+                    else { self.owner?.permissionFailed() }
                 }
             }
             return

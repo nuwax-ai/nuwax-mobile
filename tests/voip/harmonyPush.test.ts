@@ -106,7 +106,7 @@ function session(userId: string) {
 beforeEach(() => {
   if (VoipBridge.expiry >= 0) clearTimeout(VoipBridge.expiry);
   VoipBridge.expiry = -1; VoipBridge.mediaId = ''; VoipBridge.nativeId = ''; VoipBridge.connected = false; VoipBridge.readySent = false;
-  VoipBridge.peerReady = false; VoipBridge.peerJoined = false;
+  VoipBridge.peerReady = false;
   VoipBridge.mediaForeground = false;
   VoipBridge.mediaContentLoaded = false;
   VoipBridge.context = null;
@@ -948,11 +948,13 @@ describe('PC-aligned business lifecycle', () => {
 
     VoipBridge.mediaEvent(JSON.stringify({ type: 'peerParticipantConnected', callId: 'c1' }));
 
-    expect(VoipBridge.current).toMatchObject({ callId: 'c1', state: 'active' });
+    expect(VoipBridge.current).toMatchObject({ callId: 'c1', state: 'connecting', connectedAt: 0 });
+    expect(VoipBridge.peerReady).toBe(false);
+    expect(VoipBridge.readySent).toBe(false);
+    expect(VoipBridge.queue).toContainEqual(expect.objectContaining({ type: 'snapshot', snapshot: expect.objectContaining({ state: 'connecting' }) }));
+
+    VoipBridge.mediaEvent(JSON.stringify({ type: 'peerMediaReady', callId: 'c1' }));
     expect(VoipBridge.current?.connectedAt).toBeGreaterThan(0);
-    expect(VoipBridge.peerReady).toBe(true);
-    expect(VoipBridge.readySent).toBe(true);
-    expect(VoipBridge.queue).toContainEqual(expect.objectContaining({ type: 'peerMediaReady' }));
     expect(VoipBridge.queue).toContainEqual(expect.objectContaining({ type: 'snapshot', snapshot: expect.objectContaining({ state: 'active' }) }));
   });
   it('retains joined media when the answered notification fails, but still fails an unsent invitation', async () => {

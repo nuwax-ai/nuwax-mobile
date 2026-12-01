@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 const token = vi.hoisted(() => ({ get: vi.fn() }));
 const transport = vi.hoisted(() => ({ request: vi.fn(), destroy: vi.fn() }));
 const kits = vi.hoisted(() => ({
-  receive: vi.fn(), loadAsset: vi.fn(), report: vi.fn(), reportError: vi.fn(), reportState: vi.fn(),
+  receive: vi.fn(), loadAsset: vi.fn(), report: vi.fn(), reportError: vi.fn(), reportState: vi.fn(), reportOutgoing: vi.fn(),
   onCall: vi.fn(), createPicture: vi.fn(), createImageSource: vi.fn(), createCallId: vi.fn(),
   getOutputDevices: vi.fn(), getAvailableDevices: vi.fn(), setCommunicationDevice: vi.fn(),
   setDefaultOutputDevice: vi.fn(), getDefaultOutputDevice: vi.fn(), isAudioSessionActivated: vi.fn(),
@@ -39,11 +39,12 @@ vi.mock('@kit.AssetStoreKit', () => ({ asset: {
 vi.mock('@kit.PushKit', () => ({ pushService: { getToken: token.get, receiveMessage: kits.receive } }));
 vi.mock('@kit.CallServiceKit', () => ({ voipCall: {
   on: kits.onCall, reportIncomingCall: kits.report, reportIncomingCallError: kits.reportError, reportCallStateChange: kits.reportState,
+  reportOutgoingCall: kits.reportOutgoing,
   ErrorReason: { ERROR_NONE: 0 },
   VoipCallType: { VOIP_CALL_VOICE: 'voice', VOIP_CALL_VIDEO: 'video' },
   VoipCallFailureCause: { OTHER: 'other', ROUTE_BUSY: 'busy' },
   VoipCallState: {
-    VOIP_CALL_STATE_RINGING: 'ringing', VOIP_CALL_STATE_ANSWERED: 'answered',
+    VOIP_CALL_STATE_DIALING: 'dialing', VOIP_CALL_STATE_RINGING: 'ringing', VOIP_CALL_STATE_ANSWERED: 'answered',
     VOIP_CALL_STATE_ACTIVE: 'active', VOIP_CALL_STATE_DISCONNECTED: 'disconnected',
   },
   VoipCallUiEvent: { VOIP_CALL_EVENT_VOICE_ANSWER: 'answer-voice', VOIP_CALL_EVENT_VIDEO_ANSWER: 'answer-video',
@@ -105,7 +106,7 @@ function session(userId: string) {
 beforeEach(() => {
   if (VoipBridge.expiry >= 0) clearTimeout(VoipBridge.expiry);
   VoipBridge.expiry = -1; VoipBridge.mediaId = ''; VoipBridge.nativeId = ''; VoipBridge.connected = false; VoipBridge.readySent = false;
-  VoipBridge.peerReady = false;
+  VoipBridge.peerReady = false; VoipBridge.peerJoined = false;
   VoipBridge.mediaForeground = false;
   VoipBridge.mediaContentLoaded = false;
   VoipBridge.context = null;
@@ -118,6 +119,7 @@ beforeEach(() => {
   kits.report.mockReset().mockResolvedValue(0);
   kits.reportError.mockReset().mockResolvedValue(undefined);
   kits.reportState.mockReset().mockResolvedValue(undefined);
+  kits.reportOutgoing.mockReset().mockResolvedValue(0);
   kits.createPicture.mockReset().mockResolvedValue({ release: vi.fn() });
   kits.createImageSource.mockReset();
   kits.createCallId.mockReset().mockReturnValue('local-system-call');
@@ -941,14 +943,16 @@ describe('PC-aligned business lifecycle', () => {
   const outgoing = () => ({ callId: 'c1', convId: 'chat', version: 1, state: 'ringing',
     callerId: 'alice', callerDeviceId: 'fixture-device', calleeId: 'bob', acceptedDeviceId: '',
     msgId: '', roomName: 'call-c1', mediaType: 'audio', expiresAt: Date.now() + 60000, connectedAt: 0 } as any);
-  it('ends ringing when the remote agent joins but waits for media-ready before starting the call clock', () => {
+  it('treats a remote participant joining as media-ready for peers that never send the private ready packet', () => {
     setup(); VoipBridge.current = outgoing(); VoipBridge.mediaId = 'c1'; VoipBridge.connected = true;
 
     VoipBridge.mediaEvent(JSON.stringify({ type: 'peerParticipantConnected', callId: 'c1' }));
 
-    expect(VoipBridge.current).toMatchObject({ callId: 'c1', state: 'active', connectedAt: 0 });
-    expect(VoipBridge.peerReady).toBe(false);
-    expect(VoipBridge.readySent).toBe(false);
+    expect(VoipBridge.current).toMatchObject({ callId: 'c1', state: 'active' });
+    expect(VoipBridge.current?.connectedAt).toBeGreaterThan(0);
+    expect(VoipBridge.peerReady).toBe(true);
+    expect(VoipBridge.readySent).toBe(true);
+    expect(VoipBridge.queue).toContainEqual(expect.objectContaining({ type: 'peerMediaReady' }));
     expect(VoipBridge.queue).toContainEqual(expect.objectContaining({ type: 'snapshot', snapshot: expect.objectContaining({ state: 'active' }) }));
   });
   it('retains joined media when the answered notification fails, but still fails an unsent invitation', async () => {
@@ -1128,5 +1132,62 @@ describe('IM call event ordering and isolation', () => {
     VoipBridge.current = { callId: 'new' } as any;
     reject(new Error('old transport')); await Promise.resolve();
     expect(VoipBridge.finish).not.toHaveBeenCalled();
+  });
+});
+
+describe('Harmony outgoing system call profile', () => {
+  const call = () => ({ callId: 'c1', convId: 'chat', version: 1, state: 'ringing',
+    callerId: 'alice', callerDeviceId: 'fixture-device', calleeId: 'bob',
+    calleeDisplayName: '女娲', calleeAvatar: '/api/f/agent-avatar.png', acceptedDeviceId: '',
+    msgId: '', roomName: 'call-c1', mediaType: 'audio', expiresAt: Date.now() + 60_000, connectedAt: 0 } as any);
+
+  it('reports the callee avatar so the banner does not fall back to the name initial', async () => {
+    VoipBridge.initialize({ ...session('alice'), apiBaseUrl: 'https://platform.example', development: false, qaAccepted: true, protocol: 'im-voip-v1' });
+    const picture = { release: vi.fn() };
+    const source = { getImageInfo: vi.fn().mockResolvedValue({ size: { width: 192, height: 192 } }),
+      createPixelMap: vi.fn().mockResolvedValue(picture), release: vi.fn().mockResolvedValue(undefined) };
+    kits.createImageSource.mockReturnValue(source);
+    transport.request.mockResolvedValue({ responseCode: 200, result: new ArrayBuffer(64) });
+    VoipBridge.current = call();
+
+    await VoipBridge.outgoing(call());
+
+    expect(transport.request).toHaveBeenCalledExactlyOnceWith('https://platform.example/api/f/agent-avatar.png',
+      expect.objectContaining({ method: 'GET', header: { Authorization: 'Bearer fixture-alice' } }));
+    expect(kits.reportOutgoing).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      userName: '女娲', userProfile: picture, voipCallState: 'dialing',
+    }));
+    expect(kits.createPicture).not.toHaveBeenCalled();
+    expect(picture.release).toHaveBeenCalledOnce();
+  });
+
+  it('loads a same-origin http avatar for development sessions', async () => {
+    VoipBridge.initialize({ ...session('alice'), protocol: 'im-voip-v1' });
+    const picture = { release: vi.fn() };
+    kits.createImageSource.mockReturnValue({ getImageInfo: vi.fn().mockResolvedValue({ size: { width: 96, height: 96 } }),
+      createPixelMap: vi.fn().mockResolvedValue(picture), release: vi.fn().mockResolvedValue(undefined) });
+    transport.request.mockResolvedValue({ responseCode: 200, result: new ArrayBuffer(64) });
+    VoipBridge.current = call();
+
+    await VoipBridge.outgoing(call());
+
+    expect(transport.request).toHaveBeenCalledExactlyOnceWith('http://development.example/api/f/agent-avatar.png',
+      expect.objectContaining({ header: { Authorization: 'Bearer fixture-alice' } }));
+    expect(kits.reportOutgoing).toHaveBeenCalledWith(expect.objectContaining({ userProfile: picture }));
+  });
+
+  it('falls back to the placeholder when the avatar response is not usable', async () => {
+    VoipBridge.initialize({ ...session('alice'), apiBaseUrl: 'https://platform.example', development: false, qaAccepted: true, protocol: 'im-voip-v1' });
+    const fallback = { release: vi.fn() };
+    kits.createPicture.mockResolvedValue(fallback);
+    transport.request.mockResolvedValue({ responseCode: 404, result: 'not found' });
+    VoipBridge.current = call();
+
+    await VoipBridge.outgoing(call());
+
+    expect(transport.request).toHaveBeenCalledOnce();
+    expect(kits.createPicture).toHaveBeenCalledOnce();
+    expect(kits.reportOutgoing).toHaveBeenCalledWith(expect.objectContaining({ userName: '女娲', userProfile: fallback }));
+    expect(fallback.release).toHaveBeenCalledOnce();
   });
 });

@@ -107,6 +107,8 @@ object VoipBridge {
     private var room: Room? = null
     private var mediaId = ""
     private var peerReady = false
+    // 对端已进房。智能体不实现三端私有的 media-ready 包，进房是它唯一可观测的就绪信号。
+    private var peerJoined = false
     private var connected = false
     private var reconnecting = false
     private var readySent = false
@@ -125,6 +127,9 @@ object VoipBridge {
     private var incomingUiWait: Job? = null
     private var incomingAvatarJob: Job? = null
     private var incomingAvatar: Bitmap? = null
+    /** 主叫系统横幅（CallStyle）显示的被叫头像；拿不到时留空，别退回首字圆。 */
+    private var outgoingAvatarJob: Job? = null
+    private var outgoingAvatar: Bitmap? = null
     private val currentEndpointType = MutableStateFlow<Int?>(null)
     private val availableCallEndpoints = MutableStateFlow<List<CallEndpointCompat>>(emptyList())
     private var speaker = false
@@ -584,6 +589,34 @@ object VoipBridge {
         incomingAvatarJob?.cancel()
         incomingAvatarJob = null
         incomingAvatar = null
+    }
+
+    /**
+     * 主叫横幅头像是被叫方的 `calleeAvatar`（受保护地址同源带 Bearer）。
+     * 与来电不同，主叫没有「首字圆」兜底：拿不到就保持空，交给系统默认。
+     */
+    private fun prepareOutgoingAvatar(call: JSONObject) {
+        clearOutgoingAvatar()
+        val run = generation
+        val id = call.optString("callId")
+        val reference = (call.opt("calleeAvatar") as? String)?.trim().orEmpty()
+        if (reference.isEmpty()) { trace("outgoing avatar missing"); return }
+        outgoingAvatarJob = scope.launch {
+            val bitmap = loadPeerAvatar(reference, 64) { avatarDiag("outgoing probe " + avatarRefKind(reference) + " " + it) }
+            if (bitmap == null) { trace("outgoing avatar unavailable"); return@launch }
+            val active = current ?: return@launch
+            if (run != generation || active.optString("callId") != id ||
+                active.optString("callerId") != config.optString("userId")) return@launch
+            outgoingAvatar = bitmap
+            // 横幅已经发过一次，补头像只能重新 post；主叫通知 setOnlyAlertOnce，不会重复响铃。
+            publishCall()
+        }
+    }
+
+    private fun clearOutgoingAvatar() {
+        outgoingAvatarJob?.cancel()
+        outgoingAvatarJob = null
+        outgoingAvatar = null
     }
 
     private fun callerInitialAvatar(displayName: String): Bitmap {
@@ -1241,6 +1274,7 @@ object VoipBridge {
         stopMeetingStatusPoll()
         clearIncomingUiWait()
         clearIncomingAvatar()
+        clearOutgoingAvatar()
         incomingNotifications.reset()
         try { VoipCallService.removeNotification() } catch (_: Exception) { }
         ctx?.stopService(Intent(ctx, VoipCallService::class.java))
@@ -1354,7 +1388,7 @@ object VoipBridge {
                 if (!permissions(media)) { emit("error", "code", "CALL_PERMISSION_REQUIRED"); return }
                 project("connecting", if (call.optString("mediaType") == "video") media else "audio")
             }
-            "ready" -> if (connected && peerReady) project("active")
+            "ready" -> if (connected && (peerReady || peerJoined)) project("active")
             "end", "cancel", "reject", "busy" -> finish(if (action == "busy") "busy" else VoipCallPolicy.endReason(call.optString("state"), call.optString("calleeId") == config.optString("userId")))
         }
     }
@@ -1413,6 +1447,7 @@ object VoipBridge {
             prepareIncomingAvatar(snapshot)
             if (!hidden) requestIncomingCallUi(id, fallbackToAppPage = true)
         }
+        if (first && caller && phase == "ringing") prepareOutgoingAvatar(snapshot)
         if (telecomJob == null) addTelecom(snapshot, !caller)
         if (control != null) publishCall()
         if ((snapshot.optString("state") != "ringing" || (business() && caller)) && (caller || accepted == config.optString("deviceId"))) connectMedia(snapshot)
@@ -1665,7 +1700,7 @@ object VoipBridge {
     private fun connectMedia(snapshot: JSONObject) {
         val id = snapshot.optString("callId")
         if (mediaId == id) return
-        mediaId = id; connected = false; peerReady = false; readySent = false
+        mediaId = id; connected = false; peerReady = false; peerJoined = false; readySent = false
         val defaultEndpoint = if (snapshot.optString("mediaType") == "video") {
             CallEndpointCompat.TYPE_SPEAKER
         } else {
@@ -1721,7 +1756,7 @@ object VoipBridge {
                             }
                             is RoomEvent.TrackUnsubscribed, is RoomEvent.TrackUnpublished,
                             is RoomEvent.TrackMuted, is RoomEvent.TrackUnmuted -> refreshViews()
-                            is RoomEvent.ParticipantConnected -> { everHadRemote = true; observeRemotePresence(next, id, run); refreshViews(); announceMediaReady() }
+                            is RoomEvent.ParticipantConnected -> { everHadRemote = true; peerJoined = true; observeRemotePresence(next, id, run); refreshViews(); announceMediaReady(); maybeReady() }
                             is RoomEvent.DataReceived -> {
                                 if (event.participant != null && event.topic == "nuwax.voip.media-ready.v1" && event.data.size <= 256) {
                                     val payload = runCatching { JSONObject(String(event.data, Charsets.UTF_8)) }.getOrNull()
@@ -1773,10 +1808,17 @@ object VoipBridge {
         }
         remoteLeftJob = job; job.start()
     }
-    private fun maybeReady() { if (connected && peerReady && !readySent) {
+    /**
+     * 对端进房同样算媒体就绪（与 PC 侧 remoteCount > 0 对齐）：智能体不发三端私有的
+     * media-ready 包，TTS 音频也要等开口才订阅得到，只认 peerReady 会让界面一直停在「连接中」。
+     */
+    private fun maybeReady() {
+        if (!connected || !(peerReady || peerJoined)) return
+        if (!peerReady) { peerReady = true; emit("peerMediaReady") }
+        if (readySent) return
         readySent = true; val id = current?.optString("callId"); val run = generation
         scope.launch { if (run == generation && current?.optString("callId") == id) act("ready") }
-    } }
+    }
     private fun announceMediaReady() {
         val target = room ?: return; val id = current?.optString("callId") ?: return; val run = generation
         if (!connected) return
@@ -1986,7 +2028,7 @@ object VoipBridge {
             host.removeView(renderer)
             renderer.release()
         }
-        renderers.clear(); bindings.clear(); old?.release(); connected = false; peerReady = false; reconnecting = false
+        renderers.clear(); bindings.clear(); old?.release(); connected = false; peerReady = false; peerJoined = false; reconnecting = false
     }
     private fun finish(reason: String = "", notifyRemote: Boolean = true) {
         val id = current?.optString("callId") ?: ""
@@ -2010,6 +2052,7 @@ object VoipBridge {
         stopMeetingStatusPoll()
         clearIncomingUiWait()
         clearIncomingAvatar()
+        clearOutgoingAvatar()
         releaseMedia(); mediaJob?.cancel(); mediaJob = null; mediaId = ""
         val c = control; control = null
         currentEndpointType.value = null; availableCallEndpoints.value = emptyList()
@@ -2204,9 +2247,12 @@ object VoipBridge {
         val meeting = s.optString("scene") == "meeting"
         val personName = if (meeting) "${label("meetingInvitation")} · ${s.optString("title")}" else
             s.optString(if (s.optString("callerId") == config.optString("userId")) "calleeDisplayName" else "callerDisplayName", "Nuwax")
-        val avatar = if (s.optString("calleeId") == config.optString("userId")) {
-            incomingAvatar ?: callerInitialAvatar(s.optString("callerDisplayName"))
-        } else null
+        // 来电显示对方（caller）头像，主叫显示被叫（callee）头像；缺主叫分支时系统只会画首字圆。
+        val avatar = when {
+            s.optString("calleeId") == config.optString("userId") -> incomingAvatar ?: callerInitialAvatar(s.optString("callerDisplayName"))
+            s.optString("callerId") == config.optString("userId") -> outgoingAvatar
+            else -> null
+        }
         val person = Person.Builder().setName(personName).setImportant(true)
             .apply { if (avatar != null) setIcon(IconCompat.createWithBitmap(avatar)) }.build()
         val style = if (incoming) NotificationCompat.CallStyle.forIncomingCall(person, intent("reject"), answer)

@@ -260,9 +260,22 @@ struct NuwaxVoipMedia {
   }
 
   private status(): string {
+    if (this.phase() === 'ended' && VoipBridge.lastMediaEndReason === 'mediaFailed') return this.label('mediaConnectionFailed')
+    if (this.phase() === 'ended' && VoipBridge.lastMediaEndReason === 'connectionTimeout') return this.label('connectionTimeout')
+    if (this.phase() === 'ended' && VoipBridge.lastMediaEndReason === 'disconnected') return this.label('interruptedEnd')
     if (this.phase() !== 'active') return this.label(this.phase())
     const seconds = Math.max(0, Math.floor((Date.now() - (VoipBridge.current?.connectedAt ?? Date.now())) / 1000))
     return `${Math.floor(seconds / 60)}`.padStart(2, '0') + ':' + `${seconds % 60}`.padStart(2, '0')
+  }
+
+  private mediaWarnings(): string {
+    this.revision
+    const warnings: string[] = []
+    VoipBridge.mediaIssues.forEach((code: string, device: string) => {
+      const label = this.label(device)
+      if (label) warnings.push(label.replace('{reason}', this.label('mediaIssue_' + code)))
+    })
+    return warnings.join('\n')
   }
 
   private peerName(): string {
@@ -397,7 +410,11 @@ struct NuwaxVoipMedia {
         Text(this.status()).fontSize(this.phase() === 'active' ? 20 : 15)
           .fontColor(this.phase() === 'active' ? Color.White : '#ADFFFFFF')
           .textShadow(callTextShadow(this.lastVideo))
-      }.height(24).margin({ top: 14 })
+      }.constraintSize({ minHeight: 24 }).margin({ top: 14 })
+      if (this.mediaWarnings().length > 0) {
+        Text(this.mediaWarnings()).fontSize(13).fontColor('#DDFFFFFF').margin({ top: 8 })
+          .textShadow(callTextShadow(this.lastVideo))
+      }
     }.width('100%').alignItems(this.showRemoteVideo() ? HorizontalAlign.Start : HorizontalAlign.Center)
       .padding({ top: this.showRemoteVideo() ? 14 : 48, left: 28, right: this.showRemoteVideo() ? 128 : 28 })
   }

@@ -946,9 +946,13 @@ describe('PC-aligned business lifecycle', () => {
 
     VoipBridge.mediaEvent(JSON.stringify({ type: 'peerParticipantConnected', callId: 'c1' }));
 
-    expect(VoipBridge.current).toMatchObject({ callId: 'c1', state: 'active', connectedAt: 0 });
+    expect(VoipBridge.current).toMatchObject({ callId: 'c1', state: 'connecting', connectedAt: 0 });
     expect(VoipBridge.peerReady).toBe(false);
     expect(VoipBridge.readySent).toBe(false);
+    expect(VoipBridge.queue).toContainEqual(expect.objectContaining({ type: 'snapshot', snapshot: expect.objectContaining({ state: 'connecting' }) }));
+
+    VoipBridge.mediaEvent(JSON.stringify({ type: 'peerMediaReady', callId: 'c1' }));
+    expect(VoipBridge.current?.connectedAt).toBeGreaterThan(0);
     expect(VoipBridge.queue).toContainEqual(expect.objectContaining({ type: 'snapshot', snapshot: expect.objectContaining({ state: 'active' }) }));
   });
   it('retains joined media when the answered notification fails, but still fails an unsent invitation', async () => {

@@ -552,6 +552,16 @@ describe('incoming actions and event isolation', () => {
     await incoming(); await answerVoipCall('video');
     expect(fake.permissions).not.toHaveBeenCalled();
   });
+  it('accepts a video call with microphone permission even when camera permission is denied', async () => {
+    await incoming();
+    event({ type: 'snapshot', snapshot: { ...getVoipSnapshot(), version: 2, mediaType: 'video' } });
+    await vi.advanceTimersByTimeAsync(100);
+    fake.permissions.mockResolvedValueOnce(true).mockResolvedValueOnce(false);
+    await answerVoipCall('video');
+    expect(fake.permissions.mock.calls).toEqual([['audio'], ['video']]);
+    expect(fake.commands).toContainEqual(expect.objectContaining({ op: 'action', action: 'accept', answerMediaType: 'video', callId: 'incoming' }));
+    expect(voipError.value).toBe('');
+  });
   it('retains the call and clock when only access credentials refresh', async () => {
     await incoming(); const original = getVoipSnapshot();
     fake.token = 'refreshed'; await bootstrapVoip();

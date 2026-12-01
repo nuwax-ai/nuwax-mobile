@@ -1330,9 +1330,6 @@ object VoipBridge {
         val call = current ?: return@withContext
         val settings = JSONObject(config.toString()); val run = generation
         if (call.optString("callerId") == config.optString("userId")) {
-            // Agent calls can pre-send from UTS so the proxy starts while native media is preparing.
-            // A non-empty msgId proves that idempotent send already completed.
-            if (call.optString("msgId").isNotEmpty()) return@withContext
             val invitation = JSONObject().put("convId", call.getString("convId")).put("deviceId", config.getString("deviceId")).put("clientMsgId", call.getString("callId")).put("msgType", "voip")
                 .put("body", JSONObject().put("callId", call.getString("callId")).put("roomName", call.getString("roomName")).put("mediaType", call.getString("mediaType")))
             val response = api("/api/instant-message/messages", invitation, true, settings)

@@ -87,13 +87,17 @@ describe('VoIP feature integration boundary', () => {
     expect(manager).toContain('hideHandledMeetingInviteBanner(msgId, inviteId);');
   });
 
-  it('lets every native host reuse an agent invitation pre-sent by the UTS layer', () => {
+  it('sends the agent invitation from every native host only after the local RTC join', () => {
     const android = read('uni_modules/nuwax-voip/utssdk/app-android/src/com/nuwax/voip/VoipBridge.kt');
     const ios = read('uni_modules/nuwax-voip/utssdk/app-ios/NuwaxVoipBridge.swift');
     const harmony = read('uni_modules/nuwax-voip/utssdk/app-harmony/VoipBridge.ets');
-    expect(android).toContain('if (call.optString("msgId").isNotEmpty()) return@withContext');
-    expect(ios).toContain('if !wireString(call["msgId"]).isEmpty { return }');
-    expect(harmony).toContain('if (call.msgId) return');
+    // UTS 不再提前发邀请：智能体可能先进空房再退出，而服务端 clientMsgId 幂等会挡住二次唤醒。
+    expect(android).not.toContain('if (call.optString("msgId").isNotEmpty()) return@withContext');
+    expect(ios).not.toContain('if !wireString(call["msgId"]).isEmpty { return }');
+    expect(harmony).not.toContain('if (call.msgId) return');
+    expect(android).toContain('.put("clientMsgId", call.getString("callId"))');
+    expect(ios).toContain('"clientMsgId": wireString(call["callId"])');
+    expect(harmony).toContain('clientMsgId: call.callId');
   });
 
   it('skips iOS system presentation for foreground meetings only when PushKit permits it', () => {

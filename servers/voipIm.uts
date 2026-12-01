@@ -4,7 +4,6 @@ import { apiImConvDetail, apiImContacts, apiImWhoami, getImDeviceId, imDevicePla
 import { apiResCode, apiResData } from "@/utils/apiResponse";
 import { getImSessionStamp } from "@/utils/im/imSessionScope";
 import { callFailure } from "@/features/voip/callErrors";
-import { apiImSendVoipInvite } from "@/servers/imCall";
 
 export async function imVoipCapabilities(convId: string): Promise<UTSJSONObject> {
   const response = await apiImConvDetail(convId, "", true, true);
@@ -64,36 +63,12 @@ export async function createImVoipCall(convId: string, mediaType: string, callId
     data: { name: roomName, maxParticipants: 2, emptyTimeoutSeconds: 120, platform: imDevicePlatform(), deviceId: getImDeviceId() } });
   if (stamp != getImSessionStamp()) throw callFailure("CALL_SESSION_CHANGED");
   if (`${(response as UTSJSONObject)["code"] ?? ""}` != "0000") throw callFailure("CALL_SERVICE_UNAVAILABLE");
-  let msgId = "";
-  let expiresAt = Date.now() + 60000;
-  if (caps["agent"] === true) {
-    // 智能体不像真人客户端需要先响铃再点接听；它收到邀请后还要经过代理签票、启动会话并入 RTC。
-    // APP 若等 Telecom / CallKit、音频路线和本地采集全部完成后才发邀请，慢机或系统调度会先耗掉
-    // 5～10 秒，甚至在 30 秒准备超时前都没有把邀请送到代理。房间创建成功后先发一次，使代理与
-    // 本机 RTC 并行准备。原生层入房后仍会用同一个 callId 作为 clientMsgId 重发，服务端幂等返回
-    // 同一 msgId；旧自定义基座也可直接兼容。提前发送失败则保留原生入房后的既有重试路径。
-    try {
-      const inviteResponse = await apiImSendVoipInvite(convId, callId, mediaType, roomName, callId, true, 3000);
-      if (stamp != getImSessionStamp()) throw callFailure("CALL_SESSION_CHANGED");
-      if (apiResCode(inviteResponse) == "0000") {
-        const inviteData = apiResData<UTSJSONObject>(inviteResponse) as UTSJSONObject | null;
-        if (inviteData != null) {
-          msgId = `${inviteData["msgId"] ?? ""}`;
-          const acknowledgedAt = Date.now();
-          // 注意：UTS 编译到 Kotlin 时 Number(x) 会生成 new Number(x)，Kotlin 的 Number 是抽象类会编译失败，
-          // 字符串转数字必须用 parseFloat / parseInt。
-          const sentAt = parseFloat(`${inviteData["sendTime"] ?? "0"}`);
-          expiresAt = (Number.isFinite(sentAt) && sentAt > 0 ? Math.min(sentAt, acknowledgedAt) : acknowledgedAt) + 60000;
-        }
-      }
-    } catch (_error) {
-      if (stamp != getImSessionStamp()) throw callFailure("CALL_SESSION_CHANGED");
-      // 非会话切换错误走原生媒体连通后的幂等重试，不能让一次快速邀请失败直接终止呼叫。
-    }
-  }
-  return { protocol: "im-voip-v1", callId, roomName, msgId, convId, version: 1, state: "ringing", mediaType,
+  // 与 PC 保持同一顺序：先由本机加入 RTC，再由原生媒体层发送邀请。
+  // 智能体收到邀请后会立即进房；若在本机入房前提前发送，它可能进入空房后退出，
+  // 而服务端 clientMsgId 幂等又会阻止二次消息重新唤醒，最终界面永久停在“呼叫中”。
+  return { protocol: "im-voip-v1", callId, roomName, msgId: "", convId, version: 1, state: "ringing", mediaType,
     callerId: `${caps["callerId"]}`, callerDeviceId: getImDeviceId(), calleeId: `${caps["peerId"]}`,
     callerDisplayName: `${caps["callerDisplayName"]}`, calleeDisplayName: `${caps["peerName"]}`,
     calleeAvatar: `${caps["peerAvatar"] ?? ""}`,
-    acceptedDeviceId: "", expiresAt } as UTSJSONObject;
+    acceptedDeviceId: "", expiresAt: Date.now() + 60000 } as UTSJSONObject;
 }

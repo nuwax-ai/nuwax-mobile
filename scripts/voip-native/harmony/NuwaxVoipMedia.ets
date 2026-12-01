@@ -42,6 +42,10 @@ class MediaProxy {
   postPiPFrame(source: string): void { this.pip.postFrame(source) }
 }
 
+function callTextShadow(video: boolean): ShadowOptions {
+  return { radius: video ? 4 : 0, color: video ? '#D9000000' : Color.Transparent, offsetX: 0, offsetY: 0 }
+}
+
 @Component
 struct NuwaxCallControl {
   @Prop icon: string = ''
@@ -51,6 +55,7 @@ struct NuwaxCallControl {
   @Prop large: boolean = false
   @Prop dense: boolean = false
   @Prop disabled: boolean = false
+  @Prop shadow: boolean = false
   onPress: () => void = () => {}
 
   build() {
@@ -65,6 +70,7 @@ struct NuwaxCallControl {
         .backgroundColor(this.tone === 'danger' ? '#EE4D5A' : this.tone === 'success' ? '#16B866' :
           this.selected ? Color.White : '#24FFFFFF')
         Text(this.label).fontColor(Color.White).fontSize(this.dense ? 12 : 13).textAlign(TextAlign.Center)
+          .textShadow(callTextShadow(this.shadow))
           .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis }).margin({ top: 12 })
       }.width('100%').height('100%')
     }
@@ -314,11 +320,13 @@ struct NuwaxVoipMedia {
         Row({ space: 7 }) {
           Image($rawfile('voip/call-icons/minimize-white.png')).width(20).height(20)
           Text(this.label('minimize')).fontSize(12).fontColor('#B3FFFFFF').maxLines(1)
+            .textShadow(callTextShadow(this.lastVideo))
         }.width('100%').alignItems(VerticalAlign.Center)
       }.padding(0).width(104).height(44).backgroundColor(Color.Transparent)
         .accessibilityText(this.label('minimize')).onClick(() => this.minimize())
       Text(this.label(this.lastVideo ? 'video' : 'audio')).layoutWeight(1)
         .fontSize(13).fontColor('#99FFFFFF').textAlign(TextAlign.Center).maxLines(1)
+        .textShadow(callTextShadow(this.lastVideo))
       Blank().width(104).height(44)
     }.width('100%').height(48).alignItems(VerticalAlign.Center).padding({ left: 16, right: 16 })
   }
@@ -339,6 +347,7 @@ struct NuwaxVoipMedia {
       }
       Text(this.peerName()).width('100%').fontSize(this.showRemoteVideo() ? 20 : 28).fontWeight(FontWeight.Bold)
         .fontColor(Color.White).textAlign(this.showRemoteVideo() ? TextAlign.Start : TextAlign.Center)
+        .textShadow(callTextShadow(this.lastVideo))
         .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
       Row({ space: 9 }) {
         if (this.phase() !== 'ended') {
@@ -346,6 +355,7 @@ struct NuwaxVoipMedia {
         }
         Text(this.status()).fontSize(this.phase() === 'active' ? 20 : 15)
           .fontColor(this.phase() === 'active' ? Color.White : '#ADFFFFFF')
+          .textShadow(callTextShadow(this.lastVideo))
       }.height(24).margin({ top: 14 })
     }.width('100%').alignItems(this.showRemoteVideo() ? HorizontalAlign.Start : HorizontalAlign.Center)
       .padding({ top: this.showRemoteVideo() ? 14 : 48, left: 28, right: this.showRemoteVideo() ? 128 : 28 })
@@ -357,15 +367,18 @@ struct NuwaxVoipMedia {
         Row() {
           NuwaxCallControl({
             icon: 'hangup', label: this.label('reject'), tone: 'danger', large: true,
+            shadow: this.lastVideo,
             onPress: () => this.leaveCall()
           })
           NuwaxCallControl({
             icon: 'phone', label: this.label('answerAudio'), tone: this.lastVideo ? 'default' : 'success', large: true,
+            shadow: this.lastVideo,
             onPress: () => { VoipBridge.action('accept', 'audio') }
           })
           if (this.lastVideo) {
             NuwaxCallControl({
               icon: 'video', label: this.label('answerVideo'), tone: 'success', large: true,
+              shadow: this.lastVideo,
               onPress: () => { VoipBridge.action('accept', 'video') }
             })
           }
@@ -374,6 +387,7 @@ struct NuwaxVoipMedia {
       } else if (this.phase() === 'ended') {
         NuwaxCallControl({
           icon: 'close', label: this.label('close') || this.label('minimize'), large: true,
+          shadow: this.lastVideo,
           onPress: () => this.minimize()
         })
       } else {
@@ -382,10 +396,11 @@ struct NuwaxVoipMedia {
             this.microphoneControl(true)
             NuwaxCallControl({
               icon: this.camera() ? 'video' : 'video-off', label: this.label(this.camera() ? 'cameraOff' : 'cameraOn'),
-              selected: !this.camera(), dense: true, onPress: () => this.sendControl('camera', !this.camera())
+              selected: !this.camera(), dense: true, shadow: this.lastVideo,
+              onPress: () => this.sendControl('camera', !this.camera())
             })
             NuwaxCallControl({
-              icon: 'switch-camera', label: this.label('switchCamera'), dense: true,
+              icon: 'switch-camera', label: this.label('switchCamera'), dense: true, shadow: this.lastVideo,
               disabled: !this.camera() || VoipBridge.cameraSwitching,
               onPress: () => this.sendControl('switchCamera')
             })
@@ -398,6 +413,7 @@ struct NuwaxVoipMedia {
           }
           NuwaxCallControl({
             icon: 'hangup', label: this.label('hangup'), tone: 'danger', large: true,
+            shadow: this.lastVideo,
             onPress: () => this.leaveCall()
           })
           if (!this.lastVideo) {
@@ -411,7 +427,8 @@ struct NuwaxVoipMedia {
   @Builder private microphoneControl(dense: boolean) {
     NuwaxCallControl({
       icon: this.microphone() ? 'microphone' : 'microphone-off', label: this.label(this.microphone() ? 'mute' : 'unmute'),
-      selected: !this.microphone(), dense: dense, onPress: () => this.sendControl('microphone', !this.microphone())
+      selected: !this.microphone(), dense: dense, shadow: this.lastVideo,
+      onPress: () => this.sendControl('microphone', !this.microphone())
     })
   }
 
@@ -420,7 +437,7 @@ struct NuwaxVoipMedia {
       icon: this.audioOutputIcon(),
       label: this.audioOutputLabel(),
       selected: !VoipBridge.audioRoutePending && this.speaker(), disabled: VoipBridge.audioRoutePending,
-      dense: dense, onPress: () => this.toggleSpeaker()
+      dense: dense, shadow: this.lastVideo, onPress: () => this.toggleSpeaker()
     })
   }
 

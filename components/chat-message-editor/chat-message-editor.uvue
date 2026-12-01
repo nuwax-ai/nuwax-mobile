@@ -66,17 +66,27 @@
     return text;
   }
 
-  function setEditorSelection(index: number): void {
+  /**
+   * 把 Quill selection 挪到 index。
+   * focusEditor=false（外部程序化改写后的光标收尾）：只在编辑器当前真有焦点时静默挪光标。
+   * 表情面板这类场景「键盘已收、editor 仍持焦」，只要挪光标；一旦编辑器没焦点就什么都不做
+   * ——Quill 的 setSelection 在无焦点时会自己 root.focus()，会把 IME 拉起来盖住面板。
+   */
+  function setEditorSelection(index: number, focusEditor: boolean = true): void {
     const editor = resolveEditorElement();
     const web = editor != null ? editor.querySelector("web-view") : null;
     if (web == null) return;
     const cursor = Math.max(0, index);
+    const guardJs = focusEditor
+      ? ""
+      : "var ed=document.querySelector('.ql-editor');if(!ed||document.activeElement!==ed)return;";
+    const focusJs = focusEditor ? "q.focus();" : "";
     (web as UniWebViewElement).evalJS(
-      `(function moveCursor(at,attempt){var root=document.querySelector('.ql-container');var q=root&&(root.__quill||(window.Quill&&window.Quill.find(root)));if(!q){if((attempt||0)<10)setTimeout(function(){moveCursor(at,(attempt||0)+1)},30);return;}var end=Math.max(0,q.getLength()-1);q.setSelection(Math.min(at,end),0,'silent');q.focus();})(${cursor},0);`,
+      `(function moveCursor(at,attempt){var root=document.querySelector('.ql-container');var q=root&&(root.__quill||(window.Quill&&window.Quill.find(root)));if(!q){if((attempt||0)<10)setTimeout(function(){moveCursor(at,(attempt||0)+1)},30);return;}${guardJs}var end=Math.max(0,q.getLength()-1);q.setSelection(Math.min(at,end),0,'silent');${focusJs}})(${cursor},0);`,
     );
   }
 
-  function setPlainText(text: string, selection: number = -1): void {
+  function setPlainText(text: string, selection: number = -1, focusSelection: boolean = true): void {
     if (editorContext == null || editorReady != true) return;
     const insert = new UTSJSONObject();
     insert["insert"] = text.length > 0 ? `${text}\n` : "\n";
@@ -90,7 +100,7 @@
       complete: (_res: any): void => {
         syncingContent = false;
         localText = text;
-        if (selection >= 0) setEditorSelection(selection);
+        if (selection >= 0) setEditorSelection(selection, focusSelection);
       },
     });
   }
@@ -131,7 +141,10 @@
     const text = editorText(event);
     localText = text;
     if (syncingContent) return;
-    if (text != props.modelValue) emit("update:modelValue", text);
+    // 内容没变的事件（setContents 收尾后迟到的回投等）不再当「用户键入」上报：宿主用
+    // input 事件判定面板→键盘切换（handleInputTyped），空转事件会误清表情/加号面板。
+    if (text == props.modelValue) return;
+    emit("update:modelValue", text);
     emit("input");
   }
 
@@ -146,7 +159,12 @@
   watch((): string => props.modelValue, (value: string): void => {
     if (value == localText) return;
     localText = value;
-    setPlainText(value);
+    // 外部程序化改写（表情点选/浮层退格/@提及/草稿与编辑回填）都是整段 setContents，
+    // 鸿蒙 Quill 落内容后会把 selection 复位到正文最前——真机症状：点输入框 → 开表情
+    // 面板 → 选一个表情，光标停在表情左边（再输入会插到表情前）。输入坞切表情/加号
+    // 面板只 hideKeyboard、不失焦，故把光标钉到正文末尾；编辑器没焦点时 JS 侧静默跳过
+    // （不抢焦点、不弹键盘，比如进会话恢复草稿）。
+    setPlainText(value, value.length, false);
   });
 
   watch((): boolean => props.focusRequest, (focus: boolean): void => {

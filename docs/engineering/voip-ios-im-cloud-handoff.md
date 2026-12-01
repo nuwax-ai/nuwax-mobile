@@ -8,7 +8,7 @@
 
 ## 事件版会议邀请（2026-11-30）
 
-测试 App 发起的点名邀请经 `push-send-test` 转发现有 `POST /api/instant-message/calls/meeting-invite`。IM 逐人校验权限，并继续用 `3007` 通知在线设备。云函数按 IM 返回的名单发送 iOS VoIP。邀请有效期为 60 秒，过期记录由定时任务清理。会议密码和房间信息在原生唤醒后经鉴权查询取得。
+测试 App 发起的点名邀请经 `push-send-test` 转发现有 `POST /api/instant-message/calls/meeting-invite`。IM 逐人校验权限，并继续用 `3007` 通知在线设备。云函数按 IM 返回的名单逐设备投递原生响铃：iOS 走 PushKit，鸿蒙走 Push Kit，Android 华为走厂商透传，其余厂商回退普通通知。设备由端上自登记（`meetingAction=bind/confirm`），见 [会议邀请离线响铃](meeting-invite-offline-ring.md)。邀请有效期为 60 秒，过期记录由定时任务清理。iOS 的会议密码和房间信息在原生唤醒后经鉴权查询取得；Android/鸿蒙直接使用推送载荷里的字段（事件版没有消息可查）。
 
 安装新签名包后在测试环境登录并打开 App。iPhone 沿用单聊的 PushKit 注册，由普通在线透传校验 CID 归属后，云函数才登记当前来电版本。确认原生日志 `meeting push route action=confirm registered=true` 或续期 `action=bind registered=true`。接受或拒绝时先在云函数记录邀请已处理，再通知同账号其他在线设备。
 

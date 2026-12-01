@@ -118,6 +118,8 @@ object VoipBridge {
     private var nativeUiId = ""
     private var onNativeUiEnded: (() -> Unit)? = null
     private var appCallUiId = ""
+    /** 通话中收到的会议/消息轻提示；只投影到通话 UI，不改变当前媒体会话。 */
+    private var mediaHint: JSONObject? = null
     private var incomingUiWait: Job? = null
     private var incomingAvatarJob: Job? = null
     private var incomingAvatar: Bitmap? = null
@@ -384,12 +386,51 @@ object VoipBridge {
     internal fun uiSnapshot(id: String): JSONObject? {
         val value = current ?: return null
         if (value.optString("callId") != id || value.optString("state") == "ended" || terminal.contains(id)) return null
-        return JSONObject(value.toString()).put("incoming", value.optString("calleeId") == config.optString("userId"))
+        val snapshot = JSONObject(value.toString()).put("incoming", value.optString("calleeId") == config.optString("userId"))
             .put("microphone", microphone).put("camera", camera).put("speaker", speaker)
             .put("audioOutput", audioOutputKind())
             .put("remoteVideo", remoteVideo).put("cameraSwitching", switchingCameraTrack != null)
             .put("defaultAudioRoutePending", defaultAudioRoutePending)
             .put("mediaReady", connected && peerReady).put("reconnecting", reconnecting)
+        activeMediaHint()?.let {
+            snapshot.put("mediaHintTitle", it.optString("title"))
+                .put("mediaHintDetail", it.optString("detail"))
+        }
+        return snapshot
+    }
+
+    private fun activeMediaHint(): JSONObject? {
+        val hint = mediaHint ?: return null
+        if (hint.optLong("expiresAt") > System.currentTimeMillis()) return hint
+        mediaHint = null
+        return null
+    }
+
+    private fun showMediaHint(title: String, detail: String, inviteId: String = "", msgId: String = "",
+                              expiresAt: Long = System.currentTimeMillis() + 60_000L) {
+        val call = current ?: return
+        if (call.optString("scene") == "meeting" || call.optString("state") !in listOf("ringing", "connecting", "active")) return
+        val safeTitle = title.trim().take(60)
+        val safeDetail = detail.trim().take(120)
+        if (safeTitle.isEmpty() && safeDetail.isEmpty()) return
+        mediaHint = JSONObject().put("title", safeTitle).put("detail", safeDetail)
+            .put("inviteId", inviteId).put("msgId", msgId)
+            .put("expiresAt", expiresAt.coerceAtMost(System.currentTimeMillis() + 60_000L))
+    }
+
+    private fun clearMediaHint(msgId: String = "", inviteId: String = "") {
+        val hint = mediaHint ?: return
+        if ((msgId.isNotEmpty() && hint.optString("msgId") == msgId) ||
+            (inviteId.isNotEmpty() && hint.optString("inviteId") == inviteId)) mediaHint = null
+    }
+
+    private fun meetingHintTitle(sender: String): String = if (sender.isBlank()) label("meetingInvitation")
+        else label("meetingInvitedBy").replace("{name}", sender.trim())
+
+    private fun emitMeetingInviteSignal(event: JSONObject) {
+        queue.add(JSONObject().put("type", "meetingInviteSignal").put("scope", config.optString("scope"))
+            .put("event", event))
+        while (queue.size > 256) queue.poll()
     }
     internal fun nativeVisible(id: String, visible: Boolean, onEnded: (() -> Unit)? = null) {
         trace(if (visible) "native call activity visible" else "native call activity hidden")
@@ -486,13 +527,9 @@ object VoipBridge {
                     }
                     "dismissMeetingInvite" -> dismissMeetingInvite(command.optString("roomName"))
                     "mediaHint" -> {
-                        val call = current ?: return@launch
-                        if (call.optString("state") !in listOf("ringing", "connecting", "active") ||
-                            nativeUiId != call.optString("callId")) return@launch
-                        val title = command.optString("title").trim().take(60)
-                        val detail = command.optString("detail").trim().take(120)
-                        val text = listOf(title, detail).filter { it.isNotEmpty() }.joinToString("：")
-                        if (text.isNotEmpty()) Toast.makeText(ctx, text, Toast.LENGTH_LONG).show()
+                        val expiry = command.optLong("expiresAt").takeIf { it > 0 } ?: (System.currentTimeMillis() + 60_000L)
+                        showMediaHint(command.optString("title"), command.optString("detail"),
+                            command.optString("inviteId"), command.optString("msgId"), expiry)
                     }
                     "action" -> act(command.optString("action"), command.optString("answerMediaType", "audio"))
                     "microphone" -> setMicrophone(command.optBoolean("enabled"))
@@ -754,8 +791,18 @@ object VoipBridge {
         if (sent <= 0 || sent + 60000 <= now) return
         val deadline = if (push == null) sent + 60000 else push.optLong("expiresAt")
         if (deadline <= now) return
-        // 忙线不打断：保留聊天卡片，用户结束后自行加入。
-        if (current != null) return
+        // 忙线不打断：原生通话 Activity 覆盖 uvue 页面时，在顶部保留可见提示；
+        // 同时把邀请转给 JS，收起原生页后仍能看到原来的应用内横幅。
+        if (current != null) {
+            showMediaHint(meetingHintTitle(message.optString("senderName")), title, inviteId, msg, deadline)
+            val payload = JSONObject().put("inviteId", inviteId).put("roomName", room).put("title", title)
+                .put("mediaType", media).put("passcode", body.optString("passcode"))
+                .put("fromUserId", sender).put("fromName", message.optString("senderName"))
+                .put("fromAvatar", (message.opt("senderAvatar") as? String)?.trim().orEmpty())
+                .put("sentAt", sent)
+            emitMeetingInviteSignal(JSONObject().put("eventType", "meeting:invite").put("payload", payload))
+            return
+        }
         val next = JSONObject().put("protocol", "im-voip-v1").put("scene", "meeting")
             .put("callId", inviteId).put("inviteId", inviteId).put("roomName", room).put("title", title)
             .put("passcode", body.optString("passcode"))
@@ -780,6 +827,75 @@ object VoipBridge {
         }
         requestBackgroundCallUi(inviteId)
         publishCall()
+    }
+
+    /**
+     * 事件版会议邀请（`inviteSource=signal`）：IM 只发在线 3007，进程被杀/无在线端时
+     * 由云函数按已登记设备直接推这一条。没有消息坐标，全部校验与展示字段都取自推送本身。
+     */
+    private fun receiveSignalMeetingInvitation(invitation: JSONObject, sessionScope: String) {
+        if (sessionScope.isEmpty() || config.optString("scope") != sessionScope) return
+        val inviteId = invitation.optString("inviteId")
+        val room = invitation.optString("roomName")
+        val title = invitation.optString("title")
+        val media = invitation.optString("mediaType")
+        val sender = invitation.optString("callerId")
+        val deadline = invitation.optLong("expiresAt")
+        val now = System.currentTimeMillis()
+        if (!inviteId.matches(Regex("[A-Za-z0-9._-]{1,128}")) ||
+            !room.matches(Regex("[A-Za-z0-9._-]{1,128}")) ||
+            media !in listOf("audio", "video") || deadline <= now || terminal.contains(inviteId) ||
+            current?.optString("callId") == inviteId) return
+        val signal = signalMeetingPayload(invitation)
+        // 前台由应用内邀请条展示；原生只负责熄屏/后台的来电响铃。
+        if (!hidden) {
+            emitMeetingInviteSignal(signal)
+            return
+        }
+        if (current != null) {
+            showMediaHint(meetingHintTitle(invitation.optString("displayName")), title, inviteId, "", deadline)
+            emitMeetingInviteSignal(signal)
+            return
+        }
+        if (sender == config.optString("userId")) return
+        val next = JSONObject().put("protocol", "im-voip-v1").put("scene", "meeting")
+            .put("callId", inviteId).put("inviteId", inviteId).put("roomName", room).put("title", title)
+            .put("passcode", invitation.optString("passcode"))
+            .put("msgId", "").put("convId", "").put("version", 1).put("state", "ringing")
+            .put("callerId", sender).put("calleeId", config.optString("userId")).put("acceptedDeviceId", "")
+            .put("mediaType", media)
+            .put("callerDisplayName", invitation.optString("displayName", title))
+            .put("callerAvatar", (invitation.opt("senderAvatar") as? String)?.trim().orEmpty())
+            .put("calleeDisplayName", config.optString("userId"))
+            .put("expiresAt", deadline)
+        current = next
+        prepareIncomingAvatar(next)
+        trace("event meeting invitation accepted")
+        expiryJob?.cancel()
+        expiryJob = scope.launch {
+            delay((deadline - System.currentTimeMillis()).coerceIn(0L, 60_000L))
+            val active = current
+            if (active?.optString("callId") == inviteId && active.optString("scene") == "meeting") {
+                emitMeeting("timeout", active)
+                closeMeeting()
+            }
+        }
+        requestBackgroundCallUi(inviteId)
+        publishCall()
+    }
+
+    private fun signalMeetingPayload(invitation: JSONObject): JSONObject {
+        val deadline = invitation.optLong("expiresAt")
+        return JSONObject().put("eventType", "meeting:invite").put("payload", JSONObject()
+            .put("inviteId", invitation.optString("inviteId"))
+            .put("roomName", invitation.optString("roomName"))
+            .put("title", invitation.optString("title"))
+            .put("mediaType", invitation.optString("mediaType"))
+            .put("passcode", invitation.optString("passcode"))
+            .put("fromUserId", invitation.optString("callerId"))
+            .put("fromName", invitation.optString("displayName"))
+            .put("fromAvatar", invitation.optString("senderAvatar"))
+            .put("sentAt", deadline - 60_000L))
     }
 
     private fun emitMeeting(action: String, meeting: JSONObject) {
@@ -818,8 +934,24 @@ object VoipBridge {
     private fun receiveSignal(event: JSONObject) {
         val payload = event.optJSONObject("payload") ?: return
         val type = event.optString("eventType")
+        if (type == "meeting:invite") {
+            val inviteId = payload.optString("inviteId")
+            val room = payload.optString("roomName")
+            val senderId = payload.optString("fromUserId")
+            val sentAt = payload.optLong("sentAt")
+            val now = System.currentTimeMillis()
+            if (!inviteId.matches(Regex("[A-Za-z0-9._-]{1,128}")) ||
+                !room.matches(Regex("[A-Za-z0-9._-]{1,128}")) || senderId == config.optString("userId") ||
+                sentAt <= 0 || sentAt > now + 5_000L || sentAt + 60_000L <= now || terminal.contains(inviteId)) return
+            showMediaHint(meetingHintTitle(payload.optString("fromName")), payload.optString("title"),
+                inviteId, expiresAt = sentAt + 60_000L)
+            // 与 iOS 一致，把原生控制连接收到的 3007 交给现有 JS 邀请条去重和处理。
+            emitMeetingInviteSignal(event)
+            return
+        }
         if (type == "meeting:invite-handled") {
             val invite = payload.optString("inviteId")
+            clearMediaHint(payload.optString("msgId"), invite)
             if (invite.isNotEmpty()) {
                 terminal.add(invite)
                 if (terminal.size > 128) terminal.remove(terminal.first())
@@ -1533,6 +1665,7 @@ object VoipBridge {
         val closeNativeUi = onNativeUiEnded.takeIf { nativeUiId == id }
         nativeUiId = ""
         onNativeUiEnded = null
+        mediaHint = null
         closeNativeUi?.invoke()
         if (id.isNotEmpty() && appCallUiId == id && !hidden) {
             renderers.keys.toList().forEach(::freezeVideoForExit)
@@ -1625,6 +1758,12 @@ object VoipBridge {
                     loadConfig()?.takeIf { it.optString("scope") == sessionScope }?.let { initialize(it) }
                 }
                 if (!business() || sessionScope.isEmpty() || config.optString("scope") != sessionScope) return@launch
+                // Event meeting invites have no message to fetch; the push was already validated
+                // by VoipPushPayload against the local account and expiry window.
+                if (VoipPushPayload.isSignalMeeting(invitation)) {
+                    receiveSignalMeetingInvitation(invitation, sessionScope)
+                    return@launch
+                }
                 val message = api("/api/instant-message/messages/" + Uri.encode(invitation.getString("msgId")) +
                     "?convId=" + Uri.encode(invitation.getString("convId")), absolute = true)
                 if (config.optString("scope") != sessionScope) return@launch

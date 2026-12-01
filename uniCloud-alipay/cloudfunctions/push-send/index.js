@@ -15,6 +15,12 @@ const MAX_PAYLOAD = 800                   // 透传数据字符数
 // 临时联调开关：设为 1 时输出推送正文、完整 payload 与目标 cid。
 // 默认关闭，避免生产云函数日志长期留存用户私聊内容。
 const DEBUG_MESSAGE_CONTENT = process.env.PUSH_DEBUG_MESSAGE_CONTENT === '1'
+// 部署自检：冷启动打一行环境摘要（只报「有没有」，不打印任何密钥/文案值）。
+// ★排障「部署后全部 401」先看这行：signKey=missing ⇒ 该空间/该函数的环境变量没配。
+console.log('[push-send] env', JSON.stringify({
+  signKey: SIGN_KEY ? 'set' : 'missing',
+  debugMessageContent: DEBUG_MESSAGE_CONTENT ? 'on' : 'off',
+}))
 // 消息分类：★只有鸿蒙通道「必填」，不配会被认定为"营销类别"而限量推送。
 // ★华为/小米等 Android 通道的 category 是「自分类权益」，必须先在厂商后台申请到该分类才能传，
 //   未申请就传可能被拒或降级 —— 所以我们只默认给 harmony，其余通道留给后端按需显式覆盖。
@@ -160,6 +166,62 @@ function buildVendorBadgeOptions(badge) {
   }
 }
 
+// ==================== 小米通知类别 + 模板（自分类） ====================
+//
+// ★为什么必须下发：小米对这三类 channel 在开放平台申请时勾了「使用模板」，服务端强制校验：
+//   - 不带 channel_id            → 27001 invalid channel info
+//   - 带 channel_id 不带模板 ID  → 10016 template_id is empty
+//   不满足时小米直接拒收，个推降级成离线存储（successed_offline），设备端 xmsf 零日志。
+//   表现为「划掉 App 后收不到」。模板审核通过后按 channel + template_id + template_params 下发。
+// ★与华为 /message/android/notification/channel_id 不同：小米这个值是
+//   **小米后台申请的「通知类别 id」**，不是端上 Android NotificationChannel 名称。
+// ★厂商参数走个推 options.android.XM 透传；个推只把当前设备所属通道那份应用到该通道，
+//   所以和华为 HW 的角标参数可以同时塞在 options.android 里。
+const XIAOMI_CHANNEL = {
+  // channelId = 小米开放平台通知类别；templateId = 模板管理里的模板 ID
+  IM_P2P: { channelId: '166613', templateId: 'P29264', kind: 'chat' },   // 单聊：${sender}$ 发来一条消息 / ${content}$
+  IM_GROUP: { channelId: '166614', templateId: 'P29265', kind: 'chat' }, // 群聊：${sender}$ 在群聊中发来消息 / ${content}$
+  VOIP: { channelId: '167958', templateId: 'P29266', kind: 'voip' }      // 通话：${caller}$ 邀请你通话
+}
+
+/**
+ * 按消息类型选小米通知类别。
+ *   VoIP（顶层 type=voip / payload 带通话或会议标识）→ 音视频通话提醒
+ *   群聊（convType=2）→ 群聊天通知
+ *   其余（单聊/未知）→ 好友聊天通知
+ */
+function resolveXiaomiChannel(body, payload) {
+  const p = payload && typeof payload === 'object' ? payload : {}
+  const isVoip = body.type === 'voip' || p.type === 'voip' || p.type === 'meeting_invite' ||
+    p.scene === 'call' || p.scene === 'meeting' ||
+    p.callId !== undefined || p.calleeId !== undefined
+  if (isVoip) return XIAOMI_CHANNEL.VOIP
+  if (String(p.convType) === '2') return XIAOMI_CHANNEL.IM_GROUP
+  return XIAOMI_CHANNEL.IM_P2P
+}
+
+/** 小米模板变量：聊天模板用 sender(发送者昵称=title) + content(正文)；通话/会议只有 caller。 */
+function buildXiaomiTemplateParams(channel, title, content) {
+  if (!channel) return null
+  if (channel.kind === 'voip') return { caller: title }
+  return { sender: title, content: content }
+}
+
+/** 把小米通知类别 + 模板合并进厂商 options（保留已有的 HW/HO 角标键）。 */
+function buildXiaomiChannelOptions(options, channel, title, content) {
+  if (!channel) return options
+  const merged = options && typeof options === 'object' ? Object.assign({}, options) : {}
+  const params = buildXiaomiTemplateParams(channel, title, content)
+  merged.android = Object.assign({}, merged.android, {
+    XM: {
+      '/extra/channel_id': String(channel.channelId),
+      '/extra/template_id': String(channel.templateId),
+      '/extra/template_params': JSON.stringify(params)
+    }
+  })
+  return merged
+}
+
 // 简单签名校验：后端在 header 里带 X-Push-Sign
 function verifySign(event) {
   // 环境变量缺失：fail-closed（否则空密钥 + 空 header 会被判为相等）
@@ -242,6 +304,10 @@ exports.main = async (event) => {
   const category = body.category && typeof body.category === 'object' ? body.category : DEFAULT_CATEGORY
   // 厂商离线角标参数（App 进程不在时唯一能改桌面角标的途径）
   const vendorBadgeOptions = buildVendorBadgeOptions(body.badge)
+  // ★小米通知类别 + 模板：缺 channel_id/template_id 会被小米 27001/10016 拒收（设备端零日志）
+  const xiaomiChannel = resolveXiaomiChannel(body, payload)
+  // 与华为角标合并成同一份 options（个推按设备所属通道各取所需，其余键忽略）
+  const vendorOptions = buildXiaomiChannelOptions(vendorBadgeOptions, xiaomiChannel, title, content)
 
   // 运维日志：证明「后端确实调了云函数」，并回显本次下发的关键参数
   // （uniCloud 控制台 → 云函数 push-send → 日志）。
@@ -258,6 +324,8 @@ exports.main = async (event) => {
     badge: body.badge === undefined ? null : body.badge,
     // 在线消息由客户端按前后台状态决定是否创建本地通知。
     force_notification: false,
+    // 小米通知类别：166613 单聊 / 166614 群聊 / 167958 通话；模板见 XIAOMI_CHANNEL
+    xiaomiChannel: xiaomiChannel ? xiaomiChannel.channelId : null,
     request_id: body.request_id || null
   }))
   if (DEBUG_MESSAGE_CONTENT) {
@@ -292,10 +360,11 @@ exports.main = async (event) => {
     if (body.badge !== undefined && body.badge !== null && body.badge !== '') {
       args.badge = body.badge
     }
-    // ★Android 厂商离线角标：华为走 Push Kit 原生字段，系统侧直接写桌面图标，
-    //   全程不依赖 App 进程（验收场景 C：进程被杀仍要显示数字）。
-    if (vendorBadgeOptions != null) {
-      args.options = vendorBadgeOptions
+    // ★Android 厂商参数：
+    //   华为角标走 Push Kit 原生字段，系统侧直接写桌面图标，全程不依赖 App 进程；
+    //   小米通知类别 + 模板走 /extra.channel_id + /extra/template_id + /extra/template_params。
+    if (vendorOptions != null) {
+      args.options = vendorOptions
     }
     try {
       const res = await uniPush.sendMessage(args)
@@ -325,6 +394,8 @@ exports.main = async (event) => {
         badge: body.badge === undefined ? null : body.badge,
         // 厂商角标实际下发值（华为 set_num 等）：排查「后台收推送但桌面没数字」时先看这里
         vendorBadge: vendorBadgeOptions,
+        // 小米通知类别 + 模板实际下发值：排查「小米收不到」时先看这里
+        xiaomiChannel: xiaomiChannel ? { channelId: xiaomiChannel.channelId, templateId: xiaomiChannel.templateId } : null,
         category: category
       },
       results

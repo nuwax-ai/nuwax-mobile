@@ -1,7 +1,7 @@
 'use strict'
 
 const { createHash, randomBytes } = require('crypto')
-const { iosCallRouteForCid, prepareNativeVoip } = require('./voip')
+const { androidCallRouteForCid, iosCallRouteForCid, prepareNativeVoip, withSenderAvatar } = require('./voip')
 
 const IM_ORIGIN = 'https://testagent.xspaceagi.com'
 const { meetingStore } = require('./meeting-store')
@@ -12,6 +12,15 @@ const BINDING_TTL = 30 * 24 * 60 * 60_000
 const id = value => typeof value === 'string' && /^[1-9][0-9]{0,18}$/.test(value) && BigInt(value) <= 9223372036854775807n
 const inviteId = value => typeof value === 'string' && /^[A-Za-z0-9._-]{1,64}$/.test(value)
 const cloudId = value => typeof value === 'string' && /^mc-[0-9a-f]{32}$/.test(value)
+const cidPattern = /^[A-Za-z0-9_-]{1,128}$/
+const registrationPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/
+// Devices register their own CID and are trusted after the push challenge below. iOS also
+// pins the PushKit registration/environment because APNs routing depends on it.
+const ROUTE_PLATFORMS = new Set(['ios', 'android', 'harmonyos'])
+// The deployed space decides the business environment written into native ring payloads
+// (the client drops pushes from the other one). Test space → `test`, anything else → `production`,
+// so copying this function to the production space needs no extra configuration.
+const pushEnvironmentFor = spaceId => spaceId === TEST_SPACE ? 'test' : 'production'
 const hash = value => createHash('sha256').update(value).digest('hex')
 const ok = data => ({ code: '0000', data })
 const error = (errCode, errMsg) => ({ errCode, errMsg })
@@ -48,32 +57,52 @@ function readMeetingRequest(event) {
 }
 exports.readMeetingRequest = readMeetingRequest
 
+/** Older iOS clients omit `platform`; anything unrecognized stays out. */
 function readRoute(body, environment) {
-  if (typeof body.cid !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(body.cid) ||
-      typeof body.registrationId !== 'string' || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(body.registrationId) ||
-      body.environment !== environment) return null
-  return { cid: body.cid, registrationId: body.registrationId }
+  if (typeof body.cid !== 'string' || !cidPattern.test(body.cid)) return null
+  const platform = body.platform === undefined ? 'ios' : body.platform
+  if (!ROUTE_PLATFORMS.has(platform)) return null
+  if (platform === 'ios') {
+    if (typeof body.registrationId !== 'string' || !registrationPattern.test(body.registrationId) ||
+        body.environment !== environment) return null
+    return { cid: body.cid, platform, registrationId: body.registrationId }
+  }
+  // ★Android 的「原生来电能力位」由端上显式声明（只有基座里带
+  //   VoipPushPayload signal 分支 + VoipBridge.receiveSignalMeetingInvitation 才成立）。
+  //   老包 / 老基座收到 signal 透传会被原生桥判成「不是 VoIP 载荷」而整条丢弃，
+  //   连普通通知都不会出现 —— 所以没声明能力的一律继续走普通通知回退，不做默认。
+  if (platform === 'android' && body.nativeRing === true) return { cid: body.cid, platform, nativeRing: true }
+  return { cid: body.cid, platform }
 }
 
-async function bindDevice(store, push, tenant, actor, body, environment) {
+async function bindDevice(store, push, tenant, actor, body, environment, pushEnvironment) {
   const route = readRoute(body, environment)
-  if (!route) return error(400, 'Invalid iOS route')
-  const { cid, registrationId } = route
+  if (!route) return error(400, 'Invalid push route')
+  const { cid, platform } = route
   const routeKey = tenant + ':device:' + cid
-  const challengeKey = tenant + ':claim:' + actor + ':' + cid + ':' + registrationId
+  const challengeKey = tenant + ':claim:' + actor + ':' + cid + ':' + (route.registrationId ?? platform)
   const rateKey = tenant + ':claim-rate:' + actor
   const record = { kind: 'route', tenant, actor, ...route }
   const nonce = randomBytes(24).toString('hex')
 
   const result = await store.atomic(async tx => {
     const active = await tx.get(routeKey)
-    const sameRoute = active?.actor === actor && active.registrationId === registrationId
+    const sameRoute = active?.actor === actor && (active.platform ?? 'ios') === platform &&
+      (platform !== 'ios' || active.registrationId === route.registrationId)
     if (body.meetingAction === 'unbind') {
       if (await tx.get(challengeKey)) await tx.remove(challengeKey)
       if (sameRoute) await tx.remove(routeKey)
       return { registered: false }
     }
     if (sameRoute) {
+      await tx.set(routeKey, record, Date.now() + BINDING_TTL)
+      return { registered: true }
+    }
+    // HarmonyOS has no guarantee that a data-only transmission reaches the app, so the
+    // possession challenge cannot complete there. Register directly instead: a ring still has
+    // to name this device's user (`calleeId`) and come from an IM-approved inviter, so knowing
+    // another device's CID is not enough to make it ring.
+    if (platform === 'harmonyos' && (!active || active.actor === actor)) {
       await tx.set(routeKey, record, Date.now() + BINDING_TTL)
       return { registered: true }
     }
@@ -90,6 +119,11 @@ async function bindDevice(store, push, tenant, actor, body, environment) {
     await tx.set(challengeKey, { proof: hash(nonce) }, Date.now() + 20_000)
     return { sendChallenge: true }
   })
+  // 排查「登记行有没有能力位」：一次 bind/confirm 只打一行，不含账号、cid 之外的身份信息。
+  console.log('[push-send] meeting bind', JSON.stringify({
+    cid, platform, nativeRing: route.nativeRing === true,
+    registered: result.registered === true, challenge: result.sendChallenge === true,
+  }))
   if (result.rejected) return error(403, 'Device proof expired')
   if (!result.sendChallenge) return ok({ registered: result.registered })
 
@@ -103,7 +137,10 @@ async function bindDevice(store, push, tenant, actor, body, environment) {
       audience: { cid: [cid] },
       settings: { ttl: -1, strategy: { ios: 4 } },
       push_message: { transmission: JSON.stringify({
-        unipush_version: '2.0', payload: { type: 'meeting-push-bind', inviteId: nonce, cid, registrationId, pushEnvironment: 'test' },
+        unipush_version: '2.0', payload: {
+          type: 'meeting-push-bind', inviteId: nonce, cid, platform,
+          registrationId: route.registrationId ?? '', pushEnvironment,
+        },
       }) },
     },
   })
@@ -121,7 +158,59 @@ function meetingFields(body) {
   return { roomName, title, passcode, mediaType: body.mediaType, groupCall: body.groupCall === true }
 }
 
-async function publishInvites(store, tenant, calleeId, invitation, send, environment) {
+/**
+ * Event invites ring through a push that carries no conversation/message coordinates, so every
+ * platform validates the invitation from the payload alone (see the native receivers).
+ */
+function meetingRingBody(cid, route, invitation, calleeId) {
+  const payload = withSenderAvatar({
+    type: 'voip', scene: 'meeting', inviteSource: 'signal', calleeId,
+    callId: invitation.inviteId, inviteId: invitation.inviteId, callerId: invitation.fromUserId,
+    roomName: invitation.roomName, title: invitation.title || invitation.roomName,
+    mediaType: invitation.mediaType, groupCall: invitation.groupCall === true,
+    displayName: invitation.fromName,
+    sendTime: invitation.sentAt, expiresAt: invitation.sentAt + INVITE_TTL,
+    ...(invitation.passcode ? { passcode: invitation.passcode } : {}),
+  }, invitation.fromAvatar)
+  return {
+    type: 'voip', push_clientid: cid,
+    ...(route ? { callRoute: route } : {}),
+    title: '会议邀请', content: '有人邀请你加入会议',
+    payload,
+  }
+}
+
+/**
+ * Whether the bound device can take a native ring right now, or must fall back to a notice.
+ *
+ * ★无厂商通道的 Android（典型：国行三星）没有 `device_token`，厂商通话路由为空。
+ *   这类设备在声明了 `nativeRing` 能力后改用个推透传（`android-getui`）投递原生来电：
+ *   进程被划掉后靠 STICKY 锚点服务拉回来自建连接，原生桥把 signal 载荷直接送进来电界面；
+ *   老客户端不声明能力 ⇒ 继续普通通知回退，不会收到「响不了也通知不了」的透传。
+ */
+async function routeForBinding(push, binding, environment) {
+  const cid = binding.cid
+  const platform = binding.platform ?? 'ios'
+  if (platform === 'ios') return iosCallRouteForCid(cid, { [cid]: binding }, environment)
+  if (platform === 'harmonyos') return { cid, platform: 'harmonyos', transport: 'harmony-huawei' }
+  const getuiRoute = binding.nativeRing === true
+    ? { cid, platform: 'android', transport: 'android-getui' }
+    : null
+  if (typeof push.getClientDetailByCid !== 'function') return getuiRoute
+  let detail = null
+  try {
+    const result = await push.getClientDetailByCid(cid)
+    const valid = result?.data?.validCids
+    detail = valid && typeof valid === 'object' && !Array.isArray(valid) ? valid[cid] : null
+  } catch (_) { return getuiRoute }
+  const token = typeof detail?.device_token === 'string' ? detail.device_token.trim() : ''
+  if (token === '') return getuiRoute
+  const brand = typeof detail?.brand === 'string' ? detail.brand.trim().toLowerCase() : ''
+  // 有厂商 token 但品牌不在通话能力表里（如三星带 token）同样可以走个推透传。
+  return androidCallRouteForCid(cid, brand, detail?.phone_type) ?? getuiRoute
+}
+
+async function publishInvites(store, tenant, calleeId, invitation, send, environment, push, pushEnvironment) {
   const handledKey = tenant + ':handled:' + invitation.inviteId + ':' + calleeId
   if (await store.get(handledKey)) return 0
   const bindings = await store.routes(tenant, calleeId)
@@ -129,26 +218,27 @@ async function publishInvites(store, tenant, calleeId, invitation, send, environ
     try {
       const { cid } = binding
       if (await store.get(handledKey)) return 0
-      const route = iosCallRouteForCid(cid, { [cid]: binding }, environment)
-      if (!route) return 0
-      const body = {
-        type: 'voip', push_clientid: cid, callRoute: route,
-        title: '会议邀请', content: '有人邀请你加入会议',
-        payload: {
-          type: 'voip', scene: 'meeting', inviteSource: 'signal', calleeId,
-          callId: invitation.inviteId, inviteId: invitation.inviteId, mediaType: invitation.mediaType,
-          sendTime: invitation.sentAt, expiresAt: invitation.sentAt + INVITE_TTL,
-        },
+      const route = await routeForBinding(push, binding, environment)
+      // 每次邀请对每台登记设备打一行：一眼看出是「没有能力位」还是「走错路由」。
+      console.log('[push-send] meeting binding', JSON.stringify({
+        cid, platform: binding.platform ?? 'ios', nativeRing: binding.nativeRing === true,
+        transport: route?.transport ?? null,
+      }))
+      const body = meetingRingBody(cid, route, invitation, calleeId)
+      const native = route ? prepareNativeVoip(body, Date.now(), pushEnvironment) : null
+      if (native?.expired) return 0
+      // No usable native route (vendor without call capability, lookup failure, incomplete
+      // payload): still deliver a notification so the invite is not silently dropped.
+      if (!route || !native || native.error || native.notificationOnly) {
+        return (await send(body, null, null)).errCode === 0 ? 1 : 0
       }
-      const native = prepareNativeVoip(body)
-      if (native?.error || native?.expired || !native) return 0
       return (await send(body, route, native)).errCode === 0 ? 1 : 0
     } catch (_) { return 0 }
   }))
   return sent.reduce((sum, count) => sum + count, 0)
 }
 
-async function sendMeeting(cloud, store, tenant, actor, user, authorization, body, send, environment) {
+async function sendMeeting(cloud, store, tenant, actor, user, authorization, body, send, environment, push, pushEnvironment) {
   const fields = meetingFields(body)
   if (!fields) return error(400, 'Invalid meeting invitation')
   const inviteId = 'mc-' + hash(tenant + ':' + actor + ':' + body.inviteId).slice(0, 32)
@@ -188,7 +278,7 @@ async function sendMeeting(cloud, store, tenant, actor, user, authorization, bod
   // Bound fan-out to avoid opening hundreds of parallel requests to the push provider.
   for (let i = 0; i < result.invitedUserIds.length && Date.now() < deadline; i += 8) {
     const deliveries = await Promise.all(result.invitedUserIds.slice(i, i + 8).map(callee =>
-      publishInvites(store, tenant, callee, invitation, send, environment).catch(() => 0)))
+      publishInvites(store, tenant, callee, invitation, send, environment, push, pushEnvironment).catch(() => 0)))
     result.pushDevices += deliveries.reduce((sum, count) => sum + count, 0)
   }
   await store.set(key, record, deadline)
@@ -223,14 +313,15 @@ exports.handleMeetingRequest = async function (cloud, push, config, event, body,
     const tenant = String(identity.data?.tenantId ?? '')
     if (!id(actor) || !id(tenant)) return error(403, 'Invalid IM identity')
     const environment = config.NUWAX_VOIP_IOS_APNS_ENVIRONMENT || 'development'
+    const pushEnvironment = pushEnvironmentFor(spaceId)
     const store = meetingStore(cloud)
     switch (body.meetingAction) {
       case 'bind':
       case 'confirm':
       case 'unbind':
-        return await bindDevice(store, push, tenant, actor, body, environment)
+        return await bindDevice(store, push, tenant, actor, body, environment, pushEnvironment)
       case 'send':
-        return await sendMeeting(cloud, store, tenant, actor, identity.data, authorization, body, send, environment)
+        return await sendMeeting(cloud, store, tenant, actor, identity.data, authorization, body, send, environment, push, pushEnvironment)
       case 'lookup':
       case 'handled':
         return await receiveMeeting(cloud, store, tenant, actor, authorization, body)

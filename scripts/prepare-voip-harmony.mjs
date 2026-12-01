@@ -1,8 +1,9 @@
 import { readFile, writeFile, mkdir, copyFile, cp, realpath } from 'node:fs/promises';
-import { resolve, relative } from 'node:path';
+import { resolve, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import JSON5 from 'json5';
 import { build } from 'esbuild';
+import { prepareVoipMedia } from './prepare-voip-media.mjs';
 import { pinVoiceQaBridge, stageVoiceQa, verifyVoiceQaTarget } from './voip-native/harmony-voice-qa/stage.mjs';
 
 function prepareEntryAbility(source) {
@@ -38,7 +39,23 @@ function prepareEntryAbility(source) {
 
 const root = await realpath(fileURLToPath(new URL('../', import.meta.url)));
 const project = await realpath(resolve(process.argv[2] ?? `${root}/unpackage/dist/dev/app-harmony`));
-if (!['out/', 'unpackage/'].some(prefix => relative(root, project).startsWith(prefix))) throw new Error('Refusing to modify a project outside this worktree ignored output');
+if (!['out', 'unpackage'].some(dir => relative(root, project).startsWith(dir + sep))) {
+  const launchFile = await readFile(resolve(root, '.hbuilderx/launch.json'), 'utf8').catch(error => {
+    if (error.code === 'ENOENT') return '{}';
+    throw error;
+  });
+  const configuredPaths = (JSON5.parse(launchFile).configurations ?? [])
+    .filter(config => config.type === 'uni-app:app-harmony')
+    .flatMap(config => [config.distPathDev, config.distPathBuild])
+    .filter(value => typeof value === 'string' && value.length > 0);
+  const outputPaths = await Promise.all(configuredPaths.map(path => realpath(resolve(root, path)).catch(error => {
+    if (error.code === 'ENOENT') return null;
+    throw error;
+  })));
+  if (!outputPaths.includes(project)) {
+    throw new Error('[voip] 鸿蒙工程必须位于当前项目的构建目录，或由 .hbuilderx/launch.json 的 distPathDev / distPathBuild 指定');
+  }
+}
 const voiceQaLibrary = process.env.NUWAX_HARMONY_VOICE_LIBRARY;
 if (voiceQaLibrary) await verifyVoiceQaTarget(root, project);
 const entry = `${project}/entry/src/main`;
@@ -47,7 +64,7 @@ const config = JSON5.parse(await readFile(modulePath, 'utf8'));
 const main = config.module.abilities.find(value => value.name === 'EntryAbility');
 if (!main) throw new Error('EntryAbility not found');
 const abilityPath = await realpath(resolve(entry, main.srcEntry ?? './ets/entryability/EntryAbility.ets'));
-if (!relative(entry, abilityPath).startsWith('ets/')) throw new Error('EntryAbility must be inside the generated entry source directory');
+if (!relative(entry, abilityPath).startsWith('ets' + sep)) throw new Error('EntryAbility must be inside the generated entry source directory');
 const abilitySource = (await readFile(abilityPath, 'utf8')).replace(
   "from '../../../../../uni_modules/nuwax-voip/utssdk/app-harmony/VoipBridge'", "from '@uni_modules/nuwax-voip'");
 const preparedAbility = prepareEntryAbility(abilitySource);
@@ -58,12 +75,13 @@ const receiverOwners = config.module.abilities.filter(value => value.name !== 'E
 if (receiverOwners.length) throw new Error('Native push listener already belongs to another Ability; reconcile it before building');
 main.skills ??= [];
 if (!main.skills.some(skill => skill.actions?.includes('action.ohos.push.listener'))) main.skills.push({ actions: ['action.ohos.push.listener'] });
-if (!config.module.abilities.some(value => value.name === 'NuwaxVoipMediaAbility')) config.module.abilities.push({
-  name: 'NuwaxVoipMediaAbility', srcEntry: './ets/voip/NuwaxVoipMediaAbility.ets', exported: false,
-  launchType: 'singleton', backgroundModes: ['voip'], label: '$string:voip_call_label',
-});
-const callAbility = config.module.abilities.find(value => value.name === 'NuwaxVoipMediaAbility');
-callAbility.orientation = 'portrait';
+let callAbility = config.module.abilities.find(value => value.name === 'NuwaxVoipMediaAbility');
+if (!callAbility) {
+  // Older HBuilderX exports can still be staged before invoking Hvigor from the command line.
+  const overlay = JSON5.parse(await readFile(`${root}/harmony-configs/entry/src/main/module.json5`, 'utf8'));
+  callAbility = overlay.module.abilities.find(value => value.name === 'NuwaxVoipMediaAbility');
+  config.module.abilities.push(callAbility);
+}
 callAbility.startWindowIcon = main.startWindowIcon;
 callAbility.startWindowBackground = main.startWindowBackground;
 const permissions = JSON5.parse(await readFile(`${root}/uni_modules/nuwax-voip/utssdk/app-harmony/module.json5`, 'utf8')).module.requestPermissions;
@@ -87,8 +105,9 @@ await mkdir(`${entry}/ets/voip`, { recursive: true });
 await mkdir(`${entry}/ets/pages`, { recursive: true });
 await copyFile(`${source}/NuwaxVoipMediaAbility.ets`, `${entry}/ets/voip/NuwaxVoipMediaAbility.ets`);
 await copyFile(`${source}/NuwaxVoipMedia.ets`, `${entry}/ets/pages/NuwaxVoipMedia.ets`);
-await cp(`${root}/static/app/voip`, `${entry}/resources/rawfile/voip`, { recursive: true });
 const media = `${entry}/resources/rawfile/voip`;
+await prepareVoipMedia(media);
+await copyFile(`${root}/static/ringtones/ringtone.m4a`, `${media}/ringtone.m4a`);
 await cp(`${root}/static/voip/call-icons`, `${media}/call-icons`, { recursive: true });
 await copyFile(`${source}/media.css`, `${media}/harmony.css`);
 const mediaHtml = await readFile(`${media}/media.html`, 'utf8');

@@ -89,7 +89,27 @@ final class ClientStateTests: XCTestCase {
         XCTAssertEqual(NuwaxVoipClientPolicy.permissionPlan(microphone: .authorized, camera: .denied, video: true, foreground: true), .settings)
         XCTAssertEqual(NuwaxVoipClientPolicy.permissionPlan(microphone: .denied, camera: .notDetermined, video: false, foreground: true), .settings)
     }
-    func testAudioRequiresSystemActivationAndStopsForHoldOrInterruption() {
+    func testForegroundCallsCanUseAppAudioOnlyBeforeSystemPresentation() {
+        for (business, foreground, outgoing, optionalReports, systemInvitation, expected) in [
+            (true, true, true, false, false, true),
+            (true, true, false, true, false, true),
+            (true, true, false, false, false, false),
+            (true, true, false, true, true, false),
+            (true, false, false, true, false, false),
+            (false, true, true, true, false, false)
+        ] {
+            XCTAssertEqual(NuwaxVoipClientPolicy.prefersAppCall(business: business, foreground: foreground,
+                outgoing: outgoing, supportsOptionalReports: optionalReports, hasSystemInvitation: systemInvitation), expected)
+        }
+    }
+    func testLockingAnAppCallDoesNotSignalCameraOff() {
+        XCTAssertNil(NuwaxVoipClientPolicy.cameraPublicationUpdate(enabled: true, foreground: false, keepWhenBackgrounded: true))
+        XCTAssertEqual(NuwaxVoipClientPolicy.cameraPublicationUpdate(enabled: true, foreground: true, keepWhenBackgrounded: true), true)
+        XCTAssertEqual(NuwaxVoipClientPolicy.cameraPublicationUpdate(enabled: false, foreground: false, keepWhenBackgrounded: true), false)
+        XCTAssertEqual(NuwaxVoipClientPolicy.cameraPublicationUpdate(enabled: false, foreground: true, keepWhenBackgrounded: true), false)
+        XCTAssertEqual(NuwaxVoipClientPolicy.cameraPublicationUpdate(enabled: true, foreground: false, keepWhenBackgrounded: false), false)
+    }
+    func testAudioRequiresActivationAndStopsForHoldOrInterruption() {
         for (paused, interrupted, active, terminal, expected) in [
             (false, false, true, false, true), (true, false, true, false, false),
             (false, true, true, false, false), (false, false, false, false, false), (false, false, true, true, false)

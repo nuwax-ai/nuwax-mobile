@@ -35,7 +35,7 @@ class VoiceNoteForegroundService : Service() {
         val notification = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             Notification.Builder(this, CHANNEL)
                 .setContentTitle("正在录音")
-                .setContentText("退到后台后会继续录音，直到你停止")
+                .setContentText("退到后台会继续录音，直到你停止")
                 .setSmallIcon(iconId)
                 .setOngoing(true)
                 .build()
@@ -43,7 +43,7 @@ class VoiceNoteForegroundService : Service() {
             @Suppress("DEPRECATION")
             Notification.Builder(this)
                 .setContentTitle("正在录音")
-                .setContentText("退到后台后会继续录音，直到你停止")
+                .setContentText("退到后台会继续录音，直到你停止")
                 .setSmallIcon(iconId)
                 .setOngoing(true)
                 .build()

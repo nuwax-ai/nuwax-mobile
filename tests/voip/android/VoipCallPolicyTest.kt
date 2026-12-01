@@ -9,13 +9,14 @@ object VoipCallPolicyTest {
         incomingSoundHonorsSilenceAndExplicitChoices()
         presentedNotificationRingsOnlyWhenAllowedAndTheServiceIsNotRinging()
         backgroundUiSupportsAudioAndVideo()
+        notificationFullScreenRequiresLockAndBothPermissions()
         notificationAnswerPreservesTheInvitationMedia()
         duplicatedInvitationsCannotRestartOrStopTheRingingNotification()
         showingTheCallUiReplacesTheAlertWithoutRearmingIt()
         endingOrAnsweringReleasesTheIncomingNotificationSlot()
         ringTimeStartsAfterInvitationAcknowledgement(); activeHangupDoesNotSendLegacyCancel()
         reconnectMustNotLookLikeRemoteHangup(); authFailuresAreSeparateFromNotificationFailures()
-        println("17 Kotlin call policy cases passed")
+        println("18 Kotlin call policy cases passed")
     }
     private fun ringTimeStartsAfterInvitationAcknowledgement() {
         check(VoipCallPolicy.ringDeadline(120000, 120500) == 180000L)
@@ -79,6 +80,12 @@ object VoipCallPolicyTest {
         check(VoipCallPolicy.shouldOpenBackgroundCallUi("audio"))
         check(VoipCallPolicy.shouldOpenBackgroundCallUi("video"))
         check(!VoipCallPolicy.shouldOpenBackgroundCallUi(""))
+    }
+    private fun notificationFullScreenRequiresLockAndBothPermissions() {
+        check(VoipCallPolicy.useNotificationFullScreen(locked = true, allowedBySystem = true, allowedByVendor = true))
+        check(!VoipCallPolicy.useNotificationFullScreen(locked = false, allowedBySystem = true, allowedByVendor = true))
+        check(!VoipCallPolicy.useNotificationFullScreen(locked = true, allowedBySystem = false, allowedByVendor = true))
+        check(!VoipCallPolicy.useNotificationFullScreen(locked = true, allowedBySystem = true, allowedByVendor = false))
     }
     private fun notificationAnswerPreservesTheInvitationMedia() {
         check(VoipCallPolicy.answerMediaType(invited = "video", requested = null) == "video")

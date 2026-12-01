@@ -904,7 +904,10 @@ export class VoipBridge {
   static async outgoing(call: CallData): Promise<void> {
     const id = util.generateRandomUUID(), run = VoipBridge.generation
     VoipBridge.nativeId = id
-    const picture = await image.createPixelMap(new Uint8Array([61, 89, 139, 255]).buffer, { size: { width: 1, height: 1 }, pixelFormat: image.PixelMapFormat.RGBA_8888 })
+    // 系统横幅头像＝被叫方头像：受保护地址（/api/f/）必须带 Bearer 拉取，拿不到再退回 1×1 纯色占位
+    // （只给占位图时系统只会画被叫名首字圆，见真机截图）。主叫上报要快，头像预算压到 1s。
+    const avatar = await VoipBridge.loadCallAvatar(call.calleeAvatar ?? '', 96, 1000).catch((): image.PixelMap | null => null)
+    const picture = avatar ?? await image.createPixelMap(new Uint8Array([61, 89, 139, 255]).buffer, { size: { width: 1, height: 1 }, pixelFormat: image.PixelMapFormat.RGBA_8888 })
     try {
       if (run !== VoipBridge.generation || VoipBridge.current?.callId !== call.callId) return
       const result = await voipCall.reportOutgoingCall({ callId: id, voipCallType: call.mediaType === 'video' ? voipCall.VoipCallType.VOIP_CALL_VIDEO : voipCall.VoipCallType.VOIP_CALL_VOICE,
@@ -1005,7 +1008,12 @@ export class VoipBridge {
   static avatarAddress(raw: string, baseUrl: string): string {
     const avatar = raw.trim()
     const address = avatar.startsWith('/') && VoipBridge.avatarReference(avatar) ? baseUrl.replace(/\/$/, '') + avatar : avatar
-    return /^https:\/\/[A-Za-z0-9.-]+(?::[0-9]{1,5})?\/[^\s\\]+$/.test(address) ? address : ''
+    if (/^https:\/\/[A-Za-z0-9.-]+(?::[0-9]{1,5})?\/[^\s\\]+$/.test(address)) return address
+    // 开发/联调环境的服务端是 http：只放行与配置同源的头像，避免把 Bearer 发给第三方。
+    const base = baseUrl.replace(/\/$/, '')
+    if (VoipBridge.configuration?.development === true && base.length > 0 && address.startsWith(base + '/') &&
+      !/[\s\\]/.test(address)) return address
+    return ''
   }
   /**
    * 通话页头像：受保护地址（/api/f/、/api/user/avatar/）必须带 Bearer 拉取再解码成 PixelMap。
@@ -1013,7 +1021,7 @@ export class VoipBridge {
    *   只剩首字圆（鸿蒙拨打页实测）。与 Android VoipNativeCallView.loadPeerAvatar 同规则：只对
    *   同源受保护路径带 token，跨域地址一律不带，避免把登录凭据发给第三方。
    */
-  static async loadCallAvatar(reference: string, size: number = 208): Promise<image.PixelMap | null> {
+  static async loadCallAvatar(reference: string, size: number = 208, timeout: number = 4000): Promise<image.PixelMap | null> {
     const config = VoipBridge.configuration
     const address = VoipBridge.avatarAddress(reference, config?.apiBaseUrl ?? '')
     if (!config || !address) return null
@@ -1025,7 +1033,7 @@ export class VoipBridge {
       if (protectedPath) header['Authorization'] = `Bearer ${config.accessToken}`
       const response = await connection.request(address, {
         method: http.RequestMethod.GET, header, expectDataType: http.HttpDataType.ARRAY_BUFFER,
-        connectTimeout: 4000, readTimeout: 4000, maxLimit: 4 * 1024 * 1024, usingCache: false,
+        connectTimeout: timeout, readTimeout: timeout, maxLimit: 4 * 1024 * 1024, usingCache: false,
       })
       if (response.responseCode !== 200 || !(response.result instanceof ArrayBuffer)) return null
       const source = image.createImageSource(response.result)

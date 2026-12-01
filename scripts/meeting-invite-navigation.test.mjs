@@ -344,45 +344,14 @@ test('iOS 的普通会议通知点击只展示邀请，静默群卡片仍打开�
   assert.deepEqual(conversations, ['123']);
 });
 
-test('iOS 邀请等待冷启动主界面，在当前页打开并在忽略或已处理时关闭', () => {
-  const meetingInviteBanner = { value: null };
-  const appEntryStage = { value: 'privacy' };
-  const appForegroundRevision = { value: 0 };
-  const watchers = new Map();
-  const open = [], close = [];
-  const parentPage = { route: 'pages/settings/settings' };
-  const dialogPage = { route: 'pages/meeting-invite-dialog/meeting-invite-dialog' };
-  const context = vm.createContext({
-    meetingInviteBanner, appEntryStage, appForegroundRevision,
-    watch: (source, fn) => watchers.set(source, fn),
-    isAppInBackground: () => false,
-    getCurrentPages: () => [parentPage],
-    Date: { now: () => 100 },
-    hideMeetingInviteBanner: () => { meetingInviteBanner.value = null; },
-    uni: {
-      openDialogPage: options => { open.push(options); return dialogPage; },
-      closeDialogPage: options => close.push(options),
-    },
-  });
-  const source = readFileSync(new URL('../utils/im/iosMeetingInviteDialog.uts', import.meta.url), 'utf8');
-  vm.runInContext(stripTypeScriptTypes(source.replace(/^import[^;]+;/gm, '')).replace(/^export /gm, ''), context);
-  context.bindIosMeetingInviteDialog();
-  meetingInviteBanner.value = { inviteId: 'invite', expiresAt: 200 };
-  watchers.get(meetingInviteBanner)();
-  assert.equal(open.length, 0);
-  appEntryStage.value = 'main';
-  watchers.get(appEntryStage)();
-  watchers.get(appForegroundRevision)();
-  assert.equal(open.length, 1);
-  assert.equal(open[0].parentPage, parentPage);
-  meetingInviteBanner.value = null;
-  watchers.get(meetingInviteBanner)();
-  assert.equal(close[0].dialogPage, dialogPage);
-  context.iosMeetingInviteDialogUnloaded();
-  meetingInviteBanner.value = { inviteId: 'expired', expiresAt: 100 };
-  watchers.get(meetingInviteBanner)();
-  assert.equal(open.length, 1);
-  assert.equal(meetingInviteBanner.value, null);
+test('iOS 会议邀请使用页内局部横幅，不创建拦截整页触摸的 dialogPage', () => {
+  const app = readFileSync(new URL('../App.uvue', import.meta.url), 'utf8');
+  const pages = readFileSync(new URL('../pages.json', import.meta.url), 'utf8');
+  const banner = readFileSync(new URL('../components/meeting-invite-banner/meeting-invite-banner.uvue', import.meta.url), 'utf8');
+  assert.doesNotMatch(app, /bindIosMeetingInviteDialog|iosMeetingInviteDialog/);
+  assert.doesNotMatch(pages, /pages\/meeting-invite-dialog\/meeting-invite-dialog/);
+  assert.doesNotMatch(banner, /inDialog|in-dialog/);
+  assert.match(banner, /#ifdef APP-IOS[\s\S]*?position:\s*absolute/);
 });
 
 test('鸿蒙测试环境的后台会议邀请回前台补展示，保留原邀请的过期时间', () => {

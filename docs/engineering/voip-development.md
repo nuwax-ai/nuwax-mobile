@@ -50,14 +50,26 @@ source scripts/local-base-env.sh
 
 Harmony 的媒体宿主为原生 `NuwaxVoipMediaAbility`，媒体与通话控制不依赖 UTS 聊天页。Ability 内 ArkWeb 使用打包资源，不远程加载可变 JS。跨桥只传本次短期媒体凭据；平台登录 token 只留原生控制层。返回键把主 Ability 提到前台，保留媒体 Ability 与 VoIP 长时任务；挂断必须销毁资源。
 
-HBuilderX 生成 Harmony 原生工程后、hvigor 编译前执行：
+把 [local-secrets.env.example](../../scripts/local-secrets.env.example) 的鸿蒙配置块复制到本机的 `scripts/local-secrets.env`，将 `NUWAX_HARMONY_SIGNING_DIR` 改成组内签名材料在本机的目录。同步材料时保留 `material` 目录及其中的加密口令文件。示例已预填 macOS 标准工具安装路径，外置盘输出目录可选。
+
+在 HBuilderX 运行或发行时，构建会读取本机材料，自动生成包含 Debug 和 Release 的 `harmony-configs/build-profile.json5`，并清理 `manifest.json` 中优先级更高的旧签名条目。更换材料或目录后，修改本机配置再正常构建。Git 忽略本机的 `scripts/local-secrets.env` 和生成的 `harmony-configs/build-profile.json5`。
+
+| 用途 | HBuilderX 操作 | 证书 | 描述文件 |
+| --- | --- | --- | --- |
+| Debug 真机开发 | 运行 → 运行到鸿蒙 | `nuwax-signing-harmony-debug.cer` | `nuwax-signing-harmony-debug.p7b` |
+| Release 应用市场 | 发行 → App-Harmony-本地打包 → 生成安装包 | `nuwax-signing-harmony.cer` | `nuwax-signing-harmonyRelease.p7b` |
+
+两套签名使用 `nuwax-signing-harmony.p12`，别名为 `nuwax-harmony`。Debug 描述文件须包含目标真机的 UDID。运行到鸿蒙即使选择了 release 构建模式，也使用 Debug 签名。发布签名私钥由组内获授权的发布人员管理。
+
+HBuilderX 会把 `harmony-configs` 中的来电监听和媒体 Ability 声明复制到原生工程，再由 `hvigorfile.ts` 准备路由、权限、媒体 JS、铃声和图标。在 `.hbuilderx/launch.json` 中通过 `distPathDev` 或 `distPathBuild` 指定外置盘或其他独立输出目录时，编译器会随 VoIP 原生模块传递源码位置。更新后清理项目编译缓存，再运行或发行一次，让 HBuilderX 重新生成工程。
+
+需要用终端重复组装已生成的调试工程时，可继续使用同一套准备逻辑。
 
 ```bash
-pnpm voip:prepare
 pnpm voip:harmony:assemble "$PWD/unpackage/dist/dev/app-harmony"
 ```
 
-assemble 入口使用 DevEco 自带的 Node/JBR/hvigor，先执行 prepare 再编译 HAP。prepare 脚本只允许修改当前 worktree 忽略目录下的工程；合并权限、单个推送监听、媒体 Ability 和页面路由，并复制模板、i18n reason 和 ArkWeb 资源。重复执行不增加重复项；发现其他 Ability 已拥有 push listener 则拒绝构建，让维护者协调现有 uni-push 接收方，不能默默抢占。模板源在 `scripts/voip-native/harmony/`，不手改生成目录。每次 HBuilderX 重生成工程后都须重新运行该步骤；正式打包入口须把它设为 hvigor 前置步骤。
+assemble 入口先执行准备，再用 DevEco 自带的工具编译 HAP。准备脚本只写当前 worktree 的忽略目录或 HBuilderX 已配置的鸿蒙输出目录，重复运行时复用已注册的入口。若其他 Ability 已注册 `action.ohos.push.listener`，构建会明确报错。模板源位于 `scripts/voip-native/harmony/`。
 
 **ArkWeb 能否在后台/锁屏持续双向音频必须以真机验证为准。** 30 分钟、系统应答、回收后冷启动任一未通过，鸿蒙开关保持关闭。前台两页演示不能作为替代。
 

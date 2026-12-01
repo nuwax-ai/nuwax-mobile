@@ -1,8 +1,14 @@
 import { spawnSync } from 'node:child_process';
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { runInNewContext } from 'node:vm';
+import { transformSync } from 'esbuild';
+import JSON5 from 'json5';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { fingerprintBusinessQaSource } from '../../scripts/voip-native/prepare-business-qa.mjs';
+import createViteConfig, { harmonyVoipSource } from '../../vite.config.mjs';
 
 const root = resolve(import.meta.dirname, '../..');
 const fixtures: string[] = [];
@@ -22,9 +28,11 @@ async function fixture(abilitySource: string, qa = false, meetingBuilt = true) {
     writeFileSync(join(directory, path), content);
   };
   for (const source of [
-    'scripts/prepare-voip-harmony.mjs', 'scripts/voip-native/harmony', 'scripts/meeting-harmony',
+    'scripts/prepare-voip-harmony.mjs', 'scripts/prepare-voip-media.mjs', 'scripts/voip-dev/media.mjs',
+    'scripts/voip-dev/media.html', 'scripts/voip-native/harmony', 'scripts/meeting-harmony',
     'scripts/voip-native/harmony-voice-qa', 'scripts/voip-native/prepare-business-qa.mjs',
     'static/voip/call-icons', 'static/images/icon-hand.svg', 'uni_modules/nuwax-voip/utssdk/app-harmony',
+    'harmony-configs/entry/src/main/module.json5',
   ]) {
     mkdirSync(dirname(join(directory, source)), { recursive: true });
     cpSync(join(root, source), join(directory, source), { recursive: true });
@@ -43,7 +51,7 @@ async function fixture(abilitySource: string, qa = false, meetingBuilt = true) {
   writeProject('unpackage/app-harmony/entry/oh-package.json5', '{"dependencies":{}}');
   const dependencies = qa && meetingBuilt ? { '@uni_modules/nuwax-livekit': './uni_modules/nuwax-livekit' } : {};
   writeProject('unpackage/app-harmony/oh-package.json5', JSON.stringify({ dependencies }));
-  write('static/app/voip/media.html', '<html><head></head><body></body></html>');
+  write('static/ringtones/ringtone.m4a', 'shared ringtone fixture');
   write('native-voice-fixture.so', 'fixture');
   if (qa) {
     const init = spawnSync('git', ['init', '--quiet'], { cwd: directory, encoding: 'utf8' });
@@ -62,14 +70,108 @@ async function fixture(abilitySource: string, qa = false, meetingBuilt = true) {
     env: { ...process.env, NUWAX_HARMONY_VOICE_LIBRARY: voice ? join(directory, 'native-voice-fixture.so') : '' },
   });
   const read = (path: string) => readFileSync(join(directory, prefix + path), 'utf8');
-  return { run, read, write, writeProject };
+  return { directory, run, read, write, writeProject };
 }
 
 afterEach(() => {
   for (const path of fixtures.splice(0)) rmSync(path, { recursive: true, force: true });
 });
 
+function applyBuildHook(project: string) {
+  const code = transformSync(readFileSync(join(root, 'harmony-configs/hvigorfile.ts'), 'utf8'), { loader: 'ts', format: 'cjs' }).code;
+  const system = {};
+  const require = createRequire(import.meta.url);
+  const loaded = { exports: {} };
+  runInNewContext(code, {
+    module: loaded,
+    exports: loaded.exports,
+    process,
+    require: (id: string) => id === '@ohos/hvigor-ohos-plugin' ? { appTasks: system } : require(id),
+  });
+  const config = (loaded.exports as { default: { system: unknown; plugins: { apply(node: { getNodePath(): string }): void }[] } }).default;
+  expect(config.system).toBe(system);
+  config.plugins[0].apply({ getNodePath: () => project });
+}
+
 describe('Harmony generated VoIP host', () => {
+  it.each(['app-harmony', 'h5'])('prepares signing only when loading the %s build configuration', platform => {
+    const directory = mkdtempSync(join(tmpdir(), 'nuwax-harmony-config-'));
+    fixtures.push(directory);
+    const compiler = join(directory, 'node_modules/@dcloudio/vite-plugin-uni');
+    mkdirSync(compiler, { recursive: true });
+    mkdirSync(join(directory, 'scripts'));
+    writeFileSync(join(compiler, 'index.js'), 'exports.default = () => ({ name: "uni:test" });');
+    writeFileSync(join(directory, 'scripts/local-base-env.sh'), 'printf "%s\\n" "$@" > signing-prepared.txt');
+    vi.stubEnv('UNI_CLI_CONTEXT', directory);
+    vi.stubEnv('UNI_INPUT_DIR', directory);
+    vi.stubEnv('UNI_PLATFORM', platform);
+    try {
+      createViteConfig();
+      const result = join(directory, 'signing-prepared.txt');
+      if (platform === 'app-harmony') {
+        expect(readFileSync(result, 'utf8')).toBe('--harmony-signing\n--hbuilderx\n');
+      } else {
+        expect(existsSync(result)).toBe(false);
+      }
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it.each(['dev', 'build'])('prepares the HBuilderX %s project before packaging without changing its signing config', async stage => {
+    const { directory, writeProject } = await fixture('export default class EntryAbility extends UniEntryAbility {}');
+    const overlay = readFileSync(join(root, 'harmony-configs/entry/src/main/module.json5'), 'utf8');
+    writeProject(moduleFile, overlay);
+    // Hvigor reads these abilities during configuration, before the preparation plugin patches assets.
+    const abilities = JSON5.parse(overlay).module.abilities;
+    expect(abilities[0].skills).toContainEqual({ actions: [listener] });
+    expect(abilities[1]).toMatchObject({
+      name: 'NuwaxVoipMediaAbility', backgroundModes: ['voip'], orientation: 'portrait', exported: false,
+    });
+    const signing = '{"app":{"signingConfigs":[]}}';
+    writeProject('unpackage/app-harmony/build-profile.json5', signing);
+    const project = join(directory, 'unpackage', 'dist', stage, 'app-harmony');
+    mkdirSync(dirname(project), { recursive: true });
+    renameSync(join(directory, 'unpackage/app-harmony'), project);
+    applyBuildHook(project);
+
+    expect(readFileSync(join(project, 'build-profile.json5'), 'utf8')).toBe(signing);
+    expect(readFileSync(join(project, 'entry/src/main/module.json5'), 'utf8')).toContain(listener);
+    expect(readFileSync(join(project, 'entry/src/main/resources/rawfile/voip/media.js'), 'utf8')).toContain('nuwax.voip.media-ready.v1');
+    expect(existsSync(join(directory, 'static/app/voip'))).toBe(false);
+  });
+
+  it.each(['distPathDev', 'distPathBuild'])('uses the compiler marker for a separate HBuilderX %s directory', async outputKey => {
+    const { directory, write, writeProject } = await fixture('export default class EntryAbility extends UniEntryAbility {}');
+    const signing = '{"app":{"signingConfigs":[]}}';
+    writeProject('unpackage/app-harmony/build-profile.json5', signing);
+    const compiled = join(directory, 'unpackage/app-harmony');
+    const external = mkdtempSync(join(tmpdir(), 'nuwax-harmony-external-'));
+    fixtures.push(external);
+    const project = join(external, 'app-harmony');
+    harmonyVoipSource(directory).generateBundle.call({
+      emitFile(asset: { fileName: string; source: string }) {
+        write(join('unpackage/app-harmony', asset.fileName), asset.source);
+      },
+    });
+    cpSync(compiled, project, { recursive: true });
+    write('.hbuilderx/launch.json', `{
+      // Project-local HBuilderX launch settings
+      configurations: [{ type: 'uni-app:app-harmony', ${outputKey}: ${JSON.stringify(project)} }],
+    }`);
+
+    applyBuildHook(project);
+    expect(readFileSync(join(project, 'build-profile.json5'), 'utf8')).toBe(signing);
+    expect(readFileSync(join(project, 'entry/src/main/module.json5'), 'utf8')).toContain(listener);
+    expect(readFileSync(join(project, 'entry/src/main/resources/rawfile/voip/media.js'), 'utf8')).toContain('nuwax.voip.media-ready.v1');
+    expect(readFileSync(join(compiled, 'entry/src/main/module.json5'), 'utf8')).not.toContain(listener);
+
+    const unconfigured = join(external, 'unconfigured');
+    cpSync(compiled, unconfigured, { recursive: true });
+    expect(() => applyBuildHook(unconfigured)).toThrow('鸿蒙通话资源准备失败');
+    expect(readFileSync(join(unconfigured, 'entry/src/main/module.json5'), 'utf8')).not.toContain(listener);
+  });
+
   it('installs one synchronous hook and one listener and is safe to run again', async () => {
     const project = await fixture(`import { UniEntryAbility } from '@dcloudio/uni-app-x-runtime'
 export default class EntryAbility extends UniEntryAbility {
@@ -92,8 +194,10 @@ export default class EntryAbility extends UniEntryAbility {
     expect(JSON.parse(project.read(`${entry}/resources/base/profile/main_pages.json`)).src)
       .toEqual(['pages/Index', 'pages/NuwaxVoipMedia']);
     const media = `${entry}/resources/rawfile/voip`;
-    expect(project.read(`${media}/media.html`)).toBe('<html><head><link rel="stylesheet" href="harmony.css"></head><body></body></html>');
+    expect(project.read(`${media}/media.html`)).toContain('<link rel="stylesheet" href="harmony.css"></head>');
+    expect(project.read(`${media}/media.html`)).toContain('<script src="media.js"></script>');
     expect(project.read(`${media}/harmony.css`)).toContain('.local-video');
+    expect(project.read(`${media}/ringtone.m4a`)).toBe('shared ringtone fixture');
     expect(project.read(`${media}/call-icons/microphone-off-ink.png`).length).toBeGreaterThan(0);
     expect(abilities[0].backgroundModes).toBeUndefined();
     expect(source).not.toContain('HarmonyNativeVoice');

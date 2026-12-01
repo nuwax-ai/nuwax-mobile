@@ -20,6 +20,11 @@ export function createMediaEngine(emit, root = document.body) {
     localPreview.element.remove();
     localPreview = null;
   };
+  const updatePreviewMirror = (track, fallback = 'user') => {
+    if (localPreview?.track !== track) return;
+    const facingMode = track.mediaStreamTrack.getSettings().facingMode || fallback;
+    localPreview.element.style.transform = facingMode === 'environment' ? '' : 'scaleX(-1)';
+  };
   const queueCamera = change => {
     const target = cameraRoom;
     if (!target) return Promise.resolve();
@@ -43,6 +48,7 @@ export function createMediaEngine(emit, root = document.body) {
       element.playsInline = true;
       element.className = 'local-video';
       localPreview = { track, element };
+      updatePreviewMirror(track);
       root.append(element);
     }
   });
@@ -88,7 +94,9 @@ export function createMediaEngine(emit, root = document.body) {
           const track = target.localParticipant.getTrackPublication(Track.Source.Camera)?.videoTrack;
           if (!track) return;
           const mode = track.mediaStreamTrack.getSettings().facingMode;
-          await track.restartTrack({ facingMode: mode === 'environment' ? 'user' : 'environment' });
+          const nextMode = mode === 'environment' ? 'user' : 'environment';
+          await track.restartTrack({ facingMode: nextMode });
+          if (target === cameraRoom) updatePreviewMirror(track, nextMode);
         });
       } finally {
         if (run === generation) notify('cameraSwitching', { enabled: false });

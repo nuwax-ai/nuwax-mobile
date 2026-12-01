@@ -9,6 +9,9 @@ const matches = (value, pattern) => typeof value === 'string' && pattern.exec(va
 const locator = value => matches(value, /^[1-9][0-9]{0,18}$/) && BigInt(value) <= 9223372036854775807n
 const isCallCid = value => matches(value, /^[A-Za-z0-9_-]{1,128}$/)
 
+// Exported for the meeting fan-out, which builds a notification fallback payload by hand.
+exports.withSenderAvatar = (payload, value) => withSenderAvatar(payload, value)
+
 function withSenderAvatar(payload, value) {
   if (typeof value !== 'string') return payload
   const avatar = value.trim()
@@ -156,8 +159,13 @@ function prepareMeetingRingInvitation(body, now = Date.now()) {
 }
 
 exports.prepareMeetingRingInvitation = prepareMeetingRingInvitation
+// 事件版会议（后端离线推送 / 无消息坐标）走同一份校验，index.js 的 handle 需要它。
+exports.prepareMeetingSignal = prepareMeetingSignal
 
 // Event invites use the same VoIP route with an invitation locator in place of message coordinates.
+// ★Event invites have no conversation/message (no convId/msgId), so every native platform must be
+//   able to validate and present the call from the push payload alone. Display/locator fields are
+//   copied here; the receiver still authorizes the room through IM after waking.
 function prepareMeetingSignal(body, now) {
   const source = body.payload
   if (source.type !== 'voip' || source.scene !== 'meeting' ||
@@ -165,15 +173,32 @@ function prepareMeetingSignal(body, now) {
       !locator(source.calleeId) || !['audio', 'video'].includes(source.mediaType) || source.silent === true ||
       !Number.isSafeInteger(source.sendTime) || !Number.isSafeInteger(source.expiresAt) ||
       source.sendTime <= 0 || source.sendTime > now + 5_000 || source.expiresAt !== source.sendTime + 60_000) {
-    return { error: 'invalid iOS event meeting invitation' }
+    return { error: 'invalid event meeting invitation' }
   }
   if (source.expiresAt <= now) return { expired: true }
+  const payload = {
+    type: 'voip', scene: 'meeting', inviteSource: 'signal', callId: source.inviteId,
+    inviteId: source.inviteId, calleeId: source.calleeId, mediaType: source.mediaType,
+    sendTime: source.sendTime, expiresAt: source.expiresAt
+  }
+  if (locator(source.callerId)) payload.callerId = source.callerId
+  if (typeof source.roomName === 'string' && source.roomName !== '') {
+    if (!matches(source.roomName, /^[A-Za-z0-9._-]{1,128}$/)) return { error: 'invalid event meeting roomName' }
+    payload.roomName = source.roomName
+  }
+  if (typeof source.title === 'string' && source.title.trim() !== '') {
+    payload.title = Array.from(source.title.trim()).slice(0, 80).join('')
+  }
+  if (typeof source.passcode === 'string' && source.passcode !== '') {
+    if (!matches(source.passcode, /^[0-9]{4,6}$/)) return { error: 'invalid event meeting passcode' }
+    payload.passcode = source.passcode
+  }
+  const name = typeof source.displayName === 'string' ? source.displayName.trim()
+    : (typeof source.senderName === 'string' ? source.senderName.trim() : '')
+  if (name !== '') payload.displayName = Array.from(name).slice(0, 80).join('')
+  if (source.groupCall === true) payload.groupCall = true
   return {
-    payload: {
-      type: 'voip', scene: 'meeting', inviteSource: 'signal', callId: source.inviteId,
-      inviteId: source.inviteId, calleeId: source.calleeId, mediaType: source.mediaType,
-      sendTime: source.sendTime, expiresAt: source.expiresAt
-    },
+    payload: withSenderAvatar(payload, source.senderAvatar),
     settings: { ttl: source.expiresAt - now }
   }
 }
@@ -187,7 +212,29 @@ exports.prepareVoipScene = (body, now = Date.now()) => {
     return { call: prepareCallInvitation(body, now) }
   }
   if (source.scene !== 'meeting') return { error: 'invalid voip scene' }
-  if (!locator(source.convId) || !locator(source.msgId) ||
+  // ★★事件版会议（IM 后端离线推送 / 无消息坐标）：`msgId` 一定没有，`convId` 可能只是
+  //   房间标识。旧实现把 msgId 当必填 ⇒ 后端每次会议推送都被 400
+  //   「invalid meeting invitation locator」整条丢弃（真机日志 2026-11-30 22:09）。
+  //   这里按「有 msgId = 消息版 / 无 msgId = 事件版」分流：事件版的定位与响铃字段
+  //   全部随推送下发，校验口径与 prepareMeetingSignal 对齐。
+  if (!locator(source.msgId)) {
+    if (!matches(source.inviteId, /^[A-Za-z0-9._-]{1,128}$/) ||
+        !matches(source.roomName, /^[A-Za-z0-9._-]{1,128}$/) ||
+        typeof source.title !== 'string' || !source.title.trim() ||
+        !['audio', 'video'].includes(source.mediaType) ||
+        (source.passcode !== undefined && !matches(source.passcode, /^[0-9]{4,6}$/))) {
+      return { error: 'invalid event meeting invitation' }
+    }
+    const notice = { type: 'meeting_invite' }
+    for (const field of ['convId', 'convType', 'inviteId', 'roomName', 'title', 'mediaType',
+      'senderName', 'silent', 'groupCall', 'passcode', 'sendTime', 'expiresAt']) {
+      if (source[field] !== undefined) notice[field] = source[field]
+    }
+    if (notice.silent === undefined) notice.silent = false
+    if (notice.groupCall === undefined) notice.groupCall = false
+    return { meeting: withSenderAvatar(notice, source.senderAvatar), event: true }
+  }
+  if (!locator(source.convId) ||
       !Number.isInteger(source.convType) || source.convType < 1 ||
       !matches(source.inviteId, /^[A-Za-z0-9._-]{1,128}$/) || !matches(source.roomName, /^[A-Za-z0-9._-]{1,128}$/)) {
     return { error: 'invalid meeting invitation locator' }
@@ -254,7 +301,10 @@ exports.androidCallRouteForCid = (cid, brand, phoneType) => {
 }
 
 // One authenticated IM route per request. No caller-controlled vendor options or broadcast target.
-exports.prepareNativeVoip = (body, now = Date.now()) => {
+// `pushEnvironment` is the business environment of the deployed space (`test` / `production`):
+// the client drops native ring pushes from the other one. Callers pass it in explicitly so the
+// same code works when this function is copied to the production space.
+exports.prepareNativeVoip = (body, now = Date.now(), pushEnvironment = 'test') => {
   if (!Object.prototype.hasOwnProperty.call(body, 'callRoute')) return null
   const route = body.callRoute
   const transport = callTransports.get(route?.transport)
@@ -274,8 +324,10 @@ exports.prepareNativeVoip = (body, now = Date.now()) => {
     return { error: 'Harmony native push requires a target user' }
   }
   if (harmony && body.payload?.scene === 'meeting' && body.payload.silent === true) return { notificationOnly: true }
-  const meetingSignal = body.payload?.inviteSource === 'signal'
-  if (meetingSignal && !ios) return { error: 'event meeting requires an iOS VoIP route' }
+  // 有 `inviteSource=signal` 是云函数自己造的载荷；IM 后端离线推送来的事件版会议没有
+  // 这个标记，但同样没有 msgId —— 两者都走 signal 分支（消息坐标不是响铃的前提）。
+  const meetingSignal = body.payload?.inviteSource === 'signal' ||
+    (body.payload?.scene === 'meeting' && body.payload?.msgId == null)
   let invitation
   if (meetingSignal) invitation = prepareMeetingSignal(body, now)
   else if (body.payload?.scene === 'meeting') invitation = prepareMeetingRingInvitation(body, now)
@@ -286,11 +338,19 @@ exports.prepareNativeVoip = (body, now = Date.now()) => {
   if (ios) payload.routeRegistrationId = route.registrationId
   if (meetingSignal) {
     delete payload.sendTime
-    payload.pushEnvironment = 'test'
+    payload.pushEnvironment = pushEnvironment
+    // iOS resolves the room/passcode through the authenticated lookup after waking, so those
+    // credentials never travel in the PushKit payload. Android/Harmony read them from here
+    // because an event invite has no message to fetch.
+    if (ios) {
+      delete payload.roomName
+      delete payload.passcode
+    }
   }
   if (platform === 'android') payload.delivery = 'android-native'
-  // Harmony retrieves the authorized room and any passcode through IM after waking.
-  if (harmony) {
+  // Message-backed Harmony invites retrieve the authorized room and passcode through IM after
+  // waking. Event invites have no message to read, so their payload must carry both.
+  if (harmony && !meetingSignal) {
     delete payload.roomName
     delete payload.passcode
   }
@@ -308,7 +368,7 @@ exports.prepareNativeVoip = (body, now = Date.now()) => {
     // Test-space probe via UniPush. Vendor receipt and SDK callback are verified separately.
     const seconds = Math.floor(ttl / 1000)
     if (seconds < 1) return { expired: true }
-    const callPayload = withSenderAvatar({ ...callFields, scene: payload.scene ?? 'call', pushEnvironment: 'test' }, senderAvatar)
+    const callPayload = withSenderAvatar({ ...callFields, scene: payload.scene ?? 'call', pushEnvironment }, senderAvatar)
     const options = { android: { VV: {
       '/header/message-type': 3,
       '/message/extraData': JSON.stringify(callPayload),

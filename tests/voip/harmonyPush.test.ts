@@ -183,6 +183,22 @@ describe('Harmony outgoing waiting sound', () => {
     },
   );
 
+  it('keeps the waiting sound while the app hides behind the media Ability', async () => {
+    const { player, command } = fixture('audio');
+    command(true);
+    await vi.waitFor(() => expect(kits.createAVPlayer).toHaveBeenCalledOnce());
+    const changeState = player.on.mock.calls.find(([type]) => type === 'stateChange')![1];
+    changeState('initialized');
+    changeState('prepared');
+    expect(player.play).toHaveBeenCalledOnce();
+    // 媒体 Ability 抢到前台后 EntryAbility 必然 hidden；这不是用户离开通话。
+    VoipBridge.execute(JSON.stringify({ op: 'background', scope: 'alice', hidden: true }));
+    expect(VoipBridge.background).toBe(true);
+    expect(player.release).not.toHaveBeenCalled();
+    command(false);
+    await vi.waitFor(() => expect(player.release).toHaveBeenCalledOnce());
+  });
+
   it('releases a player that finishes creating after the call was stopped', async () => {
     const { player, command } = fixture('audio');
     let resolve!: (player: any) => void;

@@ -412,10 +412,10 @@ import LiveKitClient
     }
 
     private func meetingCloudRequest(_ body: [String: Any], config: [String: Any]) async throws -> [String: Any] {
-        guard config["pushBusinessEnvironment"] as? String == "test",
-              let address = config["meetingInviteCloudUrl"] as? String, let url = URL(string: address),
-              url.scheme == "https", url.host == "env-00jy72x2l4nj.dev-hz.cloudbasefunction.cn",
-              url.path == "/push-send-test", url.user == nil, url.password == nil, url.port == nil,
+        guard let origin = config["apiBaseUrl"] as? String,
+              let environment = config["pushBusinessEnvironment"] as? String,
+              let address = config["meetingInviteCloudUrl"] as? String,
+              let url = NuwaxVoipClientPolicy.meetingCloudURL(origin: origin, environment: environment, address: address),
               let token = config["accessToken"] as? String, !token.isEmpty else { throw VoipError.invalid }
         var request = URLRequest(url: url, timeoutInterval: 5)
         request.httpMethod = "POST"

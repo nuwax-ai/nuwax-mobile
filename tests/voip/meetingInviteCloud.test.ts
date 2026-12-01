@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { describe, expect, it, vi } from 'vitest';
+import { getMeetingInviteCloudUrl, getImPushEnvironment } from '../../constants/config.uts';
 
 const { handleMeetingRequest, readMeetingRequest } = createRequire(import.meta.url)('../../uniCloud-alipay/cloudfunctions/push-send-test/meeting.js');
 const space = 'env-00jy72x2l4nj';
@@ -51,6 +52,17 @@ function fixture() {
 }
 
 describe('App meeting invitation cloud entry', () => {
+  it('uses the test cloud only for the test origin and production for other domains', () => {
+    const test = 'https://testagent.xspaceagi.com';
+    expect(getImPushEnvironment(test)).toBe('test');
+    expect(getMeetingInviteCloudUrl(test)).toBe('https://env-00jy72x2l4nj.dev-hz.cloudbasefunction.cn/push-send-test');
+    for (const origin of ['https://agent.nuwax.com', 'https://company.example']) {
+      expect(getImPushEnvironment(origin)).toBe('production');
+      expect(getMeetingInviteCloudUrl(origin)).toBe('https://env-00jy6ydc5dxi.dev-hz.cloudbasefunction.cn/push-send');
+    }
+    expect(getMeetingInviteCloudUrl('')).toBe('');
+  });
+
   it('requires a login and routes each cloud space to its own IM origin', async () => {
     const { doRequest, request } = fixture();
     const body = { meetingAction: 'send' };

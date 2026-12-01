@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Embed the development ReplayKit extension in the standalone iOS host."""
+"""Embed the matching signed ReplayKit extension in the standalone iOS host."""
 import hashlib
 import os
 import plistlib
@@ -42,7 +42,8 @@ team = os.environ['IOS_DEVELOPMENT_TEAM']
 ext_ent = ext_profile.get('Entitlements', {})
 assert ext_profile.get('ExpirationDate').replace(tzinfo=timezone.utc) > datetime.now(timezone.utc), 'Broadcast profile expired'
 assert team in ext_profile.get('TeamIdentifier', []) and ext_ent.get('application-identifier') == f'{team}.{EXTENSION_ID}'
-assert ext_ent.get('get-task-allow') is True and GROUP in ext_ent.get('com.apple.security.application-groups', [])
+assert ext_ent.get('get-task-allow', False) == profile['Entitlements'].get('get-task-allow', False)
+assert GROUP in ext_ent.get('com.apple.security.application-groups', [])
 assert set(profile.get('ProvisionedDevices', [])).issubset(ext_profile.get('ProvisionedDevices', [])), 'Broadcast profile does not cover all host devices'
 host_certs = {hashlib.sha1(c).hexdigest().upper() for c in profile.get('DeveloperCertificates', [])}
 ext_certs = {hashlib.sha1(c).hexdigest().upper() for c in ext_profile.get('DeveloperCertificates', [])}
@@ -62,7 +63,7 @@ with tempfile.TemporaryDirectory(prefix='nuwax-broadcast-sign-') as temp:
     identity = hashlib.sha1((temp_dir / 'codesign0').read_bytes()).hexdigest().upper()
     assert identity in host_certs and identity in ext_certs, 'Broadcast signing certificate does not match host profile'
     identities = subprocess.check_output(['security', 'find-identity', '-v', '-p', 'codesigning'], text=True)
-    assert identity in identities, 'Matching development signing identity is unavailable'
+    assert identity in identities, 'Matching signing identity is unavailable'
     destination = app / 'PlugIns' / 'MeetingBroadcast.appex'
     destination.parent.mkdir(parents=True, exist_ok=True)
     if destination.exists():

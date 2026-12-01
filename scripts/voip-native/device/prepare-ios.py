@@ -6,6 +6,7 @@ from ios_push_config import IOS_LAUNCH_STORYBOARD, IOS_VOIP_RINGTONE, selected_p
 ROOT=Path(__file__).resolve().parents[3]
 SDK=Path(os.environ['UNIAPPX_SDK_ROOT']).resolve()
 BUSINESS=os.environ.get('NUWAX_VOIP_BUSINESS_HOST')=='1'
+FORMAL=BUSINESS and os.environ.get('NUWAX_IOS_FORMAL')=='1'
 HX_DEV=BUSINESS and os.environ.get('NUWAX_IOS_HX_DEV_NATIVE')=='1'
 QA_PROJECT=Path(os.environ['NUWAX_IOS_QA_PROJECT']).resolve() if os.environ.get('NUWAX_IOS_QA_PROJECT') else None
 STANDALONE=bool(QA_PROJECT) or (BUSINESS and os.environ.get('NUWAX_IOS_STANDALONE')=='1')
@@ -16,7 +17,7 @@ if QA_PROJECT:
  assert qa['flavor']=='voip-business-qa' and qa['apiOrigin']=='https://testagent.xspaceagi.com', 'Invalid QA source variant'
 HX_DEV_ROOT=ROOT/'unpackage/dist/dev/app-ios'
 PROJECT='VoipBusiness' if BUSINESS else 'VoipDeviceTest'
-OUT=ROOT/('out/voip-business-qa-ios' if STANDALONE else 'out/voip-business-ios' if BUSINESS else 'out/voip-device-ios')
+OUT=ROOT/('out/voip-business-production-ios' if FORMAL else 'out/voip-business-qa-ios' if STANDALONE else 'out/voip-business-ios' if BUSINESS else 'out/voip-device-ios')
 RES=ROOT/('unpackage/resources/app-ios' if BUSINESS else 'out/voip-device-project/unpackage/resources/app-ios')
 if QA_PROJECT: RES=QA_PROJECT/'unpackage/resources/app-ios'
 MANIFEST=json.loads((ROOT/'manifest.json').read_text())
@@ -25,8 +26,8 @@ assert (RES/'__UNI__8BF05E4/www/app-service.js').is_file(), 'Export device proje
 if HX_DEV:
  assert (HX_DEV_ROOT/'app-service.js').is_file(), 'HX development resources missing: finish the HBuilderX iOS compile before building the development host; never fall back to release resources'
 push_info, push_entitlements = selected_push_configuration('com.nuwax.app')
-if STANDALONE and push_entitlements['aps-environment'] != 'development':
- raise ValueError('The standalone QA host requires a development APNs profile')
+if STANDALONE and push_entitlements['aps-environment'] != ('production' if FORMAL else 'development'):
+ raise ValueError('The standalone APNs profile must match the build mode')
 if STANDALONE:
  group='group.com.nuwax.app'
  if group not in selected_profile()['Entitlements'].get('com.apple.security.application-groups', []):
@@ -146,7 +147,7 @@ while queue:
  text=subprocess.check_output(['otool','-L',str(b)],text=True)
  queue.extend(x for x in re.findall(r'@rpath/([^/]+)\.framework/',text) if not x.startswith('libswift') and x not in seen)
 frameworks=[{'framework':str(libs[n]),'embed':True,'codeSign':True} for n in sorted(seen)]
-base={'SWIFT_VERSION':'5.0','IPHONEOS_DEPLOYMENT_TARGET':'15.0','ENABLE_MODULE_VERIFIER':'NO','SWIFT_STRICT_CONCURRENCY':'minimal','CLANG_ENABLE_MODULES':'YES','CODE_SIGN_IDENTITY':'Apple Development','DEVELOPMENT_TEAM':os.environ['IOS_DEVELOPMENT_TEAM']}
+base={'SWIFT_VERSION':'5.0','IPHONEOS_DEPLOYMENT_TARGET':'15.0','ENABLE_MODULE_VERIFIER':'NO','SWIFT_STRICT_CONCURRENCY':'minimal','CLANG_ENABLE_MODULES':'YES','CODE_SIGN_IDENTITY':'Apple Distribution' if FORMAL else 'Apple Development','DEVELOPMENT_TEAM':os.environ['IOS_DEVELOPMENT_TEAM']}
 spec={'name':PROJECT,'options':{'deploymentTarget':{'iOS':'15.0'},'transitivelyLinkDependencies':True},'settings':{'base':base,'configs':{'Debug':{'SWIFT_ACTIVE_COMPILATION_CONDITIONS':'$(inherited) DEBUG'},'Release':{'SWIFT_ACTIVE_COMPILATION_CONDITIONS':'$(inherited)'}}},'packages':{'LiveKit':{'url':'https://github.com/livekit/client-sdk-swift.git','exactVersion':'2.19.0'}},'targets':{}}
 modules=[]
 pods={}

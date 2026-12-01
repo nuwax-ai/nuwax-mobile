@@ -99,6 +99,7 @@ internal class VoipNativeCallView(
         maxLines = 2
     }
     private val status = label(15f, LABEL).apply { maxLines = 2 }
+    private val mediaWarnings = label(13f, LABEL).apply { visibility = GONE }
     private val meetingNumber = label(15f, LABEL).apply { visibility = GONE }
     private val hintTitle = label(14f, HINT_TEXT).apply {
         gravity = Gravity.START
@@ -152,6 +153,7 @@ internal class VoipNativeCallView(
             addView(statusDot, LinearLayout.LayoutParams(dp(5), dp(5)).apply { marginEnd = dp(9) })
             addView(status)
         }, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply { topMargin = dp(10) })
+        addView(mediaWarnings, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply { topMargin = dp(8) })
         addView(meetingNumber, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply { topMargin = dp(12) })
     }
 
@@ -274,6 +276,9 @@ internal class VoipNativeCallView(
             ringing -> VoipBridge.label(if (incoming) "incoming" else "dialing")
             else -> VoipBridge.label("connecting")
         }
+        val warnings = value.optString("mediaWarnings")
+        mediaWarnings.text = warnings
+        mediaWarnings.visibility = if (warnings.isNotEmpty()) VISIBLE else GONE
         val mediaHintTitle = value.optString("mediaHintTitle")
         val mediaHintDetail = value.optString("mediaHintDetail")
         val hintShown = mediaHintTitle.isNotEmpty() || mediaHintDetail.isNotEmpty()
@@ -349,7 +354,7 @@ internal class VoipNativeCallView(
     private fun updateVideoTextShadow(enabled: Boolean) {
         if (videoTextShadow == enabled) return
         videoTextShadow = enabled
-        for (text in arrayOf(kind, minimizeText, name, status)) text.setVideoTextShadow(enabled)
+        for (text in arrayOf(kind, minimizeText, name, status, mediaWarnings)) text.setVideoTextShadow(enabled)
         for (control in arrayOf(reject, audio, video, videoMicrophone, camera, switchCamera, videoSpeaker, videoHangup)) {
             control.setCaptionShadow(enabled)
         }

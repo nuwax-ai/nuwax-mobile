@@ -2,12 +2,14 @@ import AVFoundation
 import AVKit
 import CoreMedia
 import CoreVideo
+import OSLog
 import UIKit
 import LiveKitClient
 
 /// 系统视频通话画中画，不申请跨应用悬浮层权限，也不移动宫格中现有的 VideoView。
 final class MeetingPictureInPicture: NSObject, AVPictureInPictureControllerDelegate {
   static let shared = MeetingPictureInPicture()
+  private let logger = Logger(subsystem: "com.nuwax.app", category: "MeetingPiP")
   private var controller: AVPictureInPictureController?
   private var content: AVPictureInPictureVideoCallViewController?
   private var video: VideoView?
@@ -16,6 +18,9 @@ final class MeetingPictureInPicture: NSObject, AVPictureInPictureControllerDeleg
   private var snapshotObserver: NSObjectProtocol?
   private var source: UIView?
   private weak var sourceAnchor: UIView?
+  private weak var sourceScene: UIWindowScene?
+  private weak var selectedTrack: (any VideoTrack)?
+  private weak var inlineVideoSource: VideoView?
   private var edgePosition: CGFloat = 0.68
   private var starting = false
   private var stoppingForForeground = false
@@ -38,8 +43,7 @@ final class MeetingPictureInPicture: NSObject, AVPictureInPictureControllerDeleg
   private var activeCount = 0
   private var possibilityObservation: NSKeyValueObservation?
 
-  func makeSourceView() -> UIView {
-    stop()
+  private func makeSourceView() {
     let source = MeetingEdgeHandle(frame: CGRect(x: 0, y: 0, width: 36, height: 64))
     source.backgroundColor = .white
     source.layer.borderColor = UIColor(white: 232.0 / 255.0, alpha: 1).cgColor
@@ -92,32 +96,6 @@ final class MeetingPictureInPicture: NSObject, AVPictureInPictureControllerDeleg
     orientationObserver = NotificationCenter.default.addObserver(forName: UIDevice.orientationDidChangeNotification, object: nil, queue: .main) { [weak self] _ in
       self?.layoutEdgeHandle()
     }
-    guard AVPictureInPictureController.isPictureInPictureSupported() else {
-      lastFailure = "unsupported"
-      refreshDiagnostics()
-      return source
-    }
-    let content = AVPictureInPictureVideoCallViewController()
-    content.preferredContentSize = CGSize(width: 320, height: 180)
-    // 未挂到 PiP 窗口前 view 的 bounds 是零，子视图按零尺寸布局会导致内容层不可见。
-    content.view.frame = CGRect(x: 0, y: 0, width: 320, height: 180)
-    content.view.backgroundColor = UIColor(white: 0.12, alpha: 1)
-    // 无远端视频时也必须提供可由系统合成的视频层；UIImageView 不是 PiP 媒体源。
-    let preview = MeetingPiPPreviewView(frame: content.view.bounds)
-    preview.clipsToBounds = true
-    preview.backgroundColor = UIColor(white: 0.12, alpha: 1)
-    preview.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-    content.view.addSubview(preview)
-    let video = VideoView()
-    // PiP 使用 SampleBuffer 渲染，不能依赖进入后台后可能暂停的 Metal 视图。
-    video.renderMode = .sampleBuffer
-    video.layoutMode = .fit
-    video.mirrorMode = .off
-    // 没有轨道时先藏起来，否则空白视频层会盖住封面，也让系统看不到有效内容。
-    video.isHidden = true
-    video.frame = content.view.bounds
-    video.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-    content.view.addSubview(video)
     // iOS 的“自动开启画中画”受系统设置影响。这里仅准备最后一帧，
     // 不能在 applicationState 已变为 inactive 后手动 start，否则 AVKit 会静默忽略，
     // 并可能与系统自己的自动 PiP 启动竞争。
@@ -132,22 +110,6 @@ final class MeetingPictureInPicture: NSObject, AVPictureInPictureControllerDeleg
       self.preview?.redisplay()
       self.logState("willResignActive")
     }
-    let controller = AVPictureInPictureController(contentSource: .init(
-      activeVideoCallSourceView: source, contentViewController: content
-    ))
-    controller.delegate = self
-    controller.canStartPictureInPictureAutomaticallyFromInline = true
-    self.content = content
-    self.video = video
-    self.preview = preview
-    self.controller = controller
-    sourceAnchor = source
-    possibilityObservation = controller.observe(\.isPictureInPicturePossible, options: [.new]) { [weak self] _, _ in
-      DispatchQueue.main.async {
-        self?.logState("possibleChanged")
-      }
-    }
-    return source
   }
 
   func setPresentation(pageVisible: Bool, foreground _: Bool) {
@@ -156,11 +118,12 @@ final class MeetingPictureInPicture: NSObject, AVPictureInPictureControllerDeleg
     self.pageVisible = pageVisible
     // 业务 onHide 可能因页面/授权弹窗晚到；是否进入系统 PiP 以 OS 生命周期为准。
     let appState = UIApplication.shared.applicationState
-    if source == nil { _ = makeSourceView() }
+    if source == nil { makeSourceView() }
     guard let source else { return }
+    let inlineVideo = pageVisible ? visibleInlineVideo() : nil
     let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
       .first { $0.activationState == .foregroundActive || $0.activationState == .foregroundInactive }
-    let hostWindow = scene?.windows.first(where: { $0.isKeyWindow })
+    let hostWindow = inlineVideo?.window ?? scene?.windows.first(where: { $0.isKeyWindow })
       ?? UIApplication.shared.windows.first(where: { $0.isKeyWindow && !$0.isHidden })
     if appState == .active && !leavingForeground && !starting,
        controller?.isPictureInPictureActive != true,
@@ -173,12 +136,18 @@ final class MeetingPictureInPicture: NSObject, AVPictureInPictureControllerDeleg
       source.isHidden = pageVisible
       layoutEdgeHandle()
       if !pageVisible { window.bringSubviewToFront(source) }
+      // Wait for the actual video tile to attach before registering a live call source.
+      if pageVisible, selectedTrack != nil, inlineVideo == nil {
+        if controller != nil { discardController() }
+        refreshDiagnostics()
+        return
+      }
       // uni-app 页面可能由 presented/navigation 控制器承载；根视图挂在 window
       // 并不代表它可见。离开会议页后，以实际显示的返回会议入口作为来源。
-      let anchor = pageVisible ? (visiblePageView(in: window) ?? source) : source
+      let anchor = pageVisible ? (inlineVideo ?? visiblePageView(in: window) ?? source) : source
       let anchorChanged = sourceAnchor !== anchor
-      updateSourceAnchor(anchor)
       if anchor === source { source.isHidden = false }
+      prepareController(anchor: anchor, track: selectedTrack)
       if anchorChanged || !wasPageVisible || previewSnapshot == nil { capturePreviewSnapshot() }
       if preview?.hasFrame != true { preview?.displayPlaceholder() }
     }
@@ -189,6 +158,18 @@ final class MeetingPictureInPicture: NSObject, AVPictureInPictureControllerDeleg
     capturePromptVisible = visible
     controller?.canStartPictureInPictureAutomaticallyFromInline = !visible
     logState(visible ? "capturePromptShown" : "capturePromptDismissed")
+  }
+
+  private func visibleInlineVideo() -> UIView? {
+    guard let view = inlineVideoSource, let window = view.window, !window.isHidden,
+          window.windowScene?.activationState == .foregroundActive,
+          !view.bounds.isEmpty, view.convert(view.bounds, to: window).intersects(window.bounds) else { return nil }
+    var ancestor: UIView? = view
+    while let current = ancestor, current !== window {
+      if current.isHidden || current.alpha <= 0 { return nil }
+      ancestor = current.superview
+    }
+    return view
   }
 
   private func visiblePageView(in window: UIWindow) -> UIView? {
@@ -217,11 +198,98 @@ final class MeetingPictureInPicture: NSObject, AVPictureInPictureControllerDeleg
     source.frame = CGRect(x: max(0, window.bounds.width - 36), y: top + available * edgePosition, width: 36, height: 64)
   }
 
-  /// 只在来源真正变化时重建 contentSource；同一实例反复赋值会让系统丢掉 PiP 能力。
-  private func updateSourceAnchor(_ anchor: UIView) {
-    guard sourceAnchor !== anchor, let content, let controller else { return }
-    controller.contentSource = .init(activeVideoCallSourceView: anchor, contentViewController: content)
+  private func prepareController(anchor: UIView, track: (any VideoTrack)?) {
+    guard let window = anchor.window, AVPictureInPictureController.isPictureInPictureSupported() else { return }
+    let scene = window.windowScene
+    if controller != nil, sourceAnchor === anchor, sourceScene === scene, (video != nil) == (track != nil) {
+      updateRenderer(track: track)
+      return
+    }
+    discardController()
+    // As in one-to-one calls, register a fresh content controller for the live source.
+    // A cover and a live track use separate sample-buffer renderers, one at a time.
+    let content = AVPictureInPictureVideoCallViewController()
+    content.preferredContentSize = preferredSize(track: track, anchor: anchor)
+    content.view.frame.size = content.preferredContentSize
+    content.view.backgroundColor = .black
+    self.content = content
+    updateRenderer(track: track)
+    let next = AVPictureInPictureController(contentSource: .init(
+      activeVideoCallSourceView: anchor, contentViewController: content
+    ))
+    next.delegate = self
+    next.canStartPictureInPictureAutomaticallyFromInline = !capturePromptVisible
+    controller = next
     sourceAnchor = anchor
+    sourceScene = scene
+    possibilityObservation = next.observe(\.isPictureInPicturePossible, options: [.new]) { [weak self, weak next] _, _ in
+      DispatchQueue.main.async {
+        guard let self, let next, self.controller === next else { return }
+        self.logState("possibleChanged")
+      }
+    }
+    logState("sourceBound")
+  }
+
+  private func preferredSize(track: (any VideoTrack)?, anchor: UIView) -> CGSize {
+    guard let track else { return CGSize(width: 320, height: 180) }
+    let reference: CGSize
+    if let dimensions = track.dimensions, dimensions.width > 0, dimensions.height > 0 {
+      reference = CGSize(width: CGFloat(dimensions.width), height: CGFloat(dimensions.height))
+    } else {
+      reference = anchor.bounds.size
+    }
+    guard reference.width > 0, reference.height > 0 else { return CGSize(width: 320, height: 180) }
+    let scale = 320 / max(reference.width, reference.height)
+    return CGSize(width: max(1, (reference.width * scale).rounded()),
+                  height: max(1, (reference.height * scale).rounded()))
+  }
+
+  private func updateRenderer(track: (any VideoTrack)?) {
+    guard let content else { return }
+    if let track {
+      preview?.removeFromSuperview()
+      preview = nil
+      if video == nil {
+        let renderer = VideoView(frame: content.view.bounds)
+        renderer.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        renderer.renderMode = .sampleBuffer
+        renderer.layoutMode = .fit
+        renderer.mirrorMode = .off
+        content.view.addSubview(renderer)
+        video = renderer
+      }
+      if video?.track !== track { video?.track = track }
+      if let anchor = sourceAnchor {
+        let size = preferredSize(track: track, anchor: anchor)
+        if content.preferredContentSize != size { content.preferredContentSize = size }
+      }
+    } else if preview == nil {
+      video?.track = nil
+      video?.removeFromSuperview()
+      video = nil
+      let renderer = MeetingPiPPreviewView(frame: content.view.bounds)
+      renderer.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+      content.view.addSubview(renderer)
+      preview = renderer
+      if let previewSnapshot { renderer.display(previewSnapshot) }
+      else { renderer.displayPlaceholder() }
+    }
+  }
+
+  private func discardController() {
+    possibilityObservation = nil
+    controller?.delegate = nil
+    controller?.canStartPictureInPictureAutomaticallyFromInline = false
+    if controller?.isPictureInPictureActive == true { controller?.stopPictureInPicture() }
+    controller?.contentSource = nil
+    controller = nil
+    video?.track = nil
+    video = nil
+    preview = nil
+    content = nil
+    sourceAnchor = nil
+    sourceScene = nil
   }
 
   @objc private func restoreMeeting() { restoreRequested = true }
@@ -240,19 +308,24 @@ final class MeetingPictureInPicture: NSObject, AVPictureInPictureControllerDeleg
     recognizer.setTranslation(.zero, in: window)
   }
 
-  func update(_ track: (any VideoTrack)?) {
-    let trackChanged = video?.track !== track
-    if trackChanged { video?.track = track }
-    video?.isHidden = track == nil
-    // 保留封面视频层在下方，避免切轨时异步创建的 LiveKit renderer 留出空白。
-    if track == nil && (trackChanged || preview?.hasFrame != true) { preview?.redisplay() }
+  func update(_ track: (any VideoTrack)?, inlineSource: VideoView?) {
+    let trackChanged = selectedTrack !== track
+    selectedTrack = track
+    inlineVideoSource = inlineSource
+    if controller?.isPictureInPictureActive == true {
+      updateRenderer(track: track)
+      return
+    }
+    let visibleVideo = visibleInlineVideo()
+    if source != nil, trackChanged || (pageVisible && sourceAnchor !== visibleVideo && visibleVideo != nil) {
+      setPresentation(pageVisible: pageVisible, foreground: true)
+    }
   }
 
   /// 只截会议页，离开会议后保留最后一帧，不能把聊天/设置页带进系统小窗。
   private func capturePreviewSnapshot() {
-    guard pageVisible, !capturePromptVisible, UIApplication.shared.applicationState != .background,
-          let anchor = sourceAnchor, anchor !== source, anchor.window != nil,
-          !anchor.isHidden, !anchor.bounds.isEmpty else { return }
+    guard preview != nil, pageVisible, !capturePromptVisible, UIApplication.shared.applicationState != .background,
+          let window = source?.window, let anchor = visiblePageView(in: window) else { return }
     let scale = min(1, 640 / max(anchor.bounds.width, anchor.bounds.height))
     let size = CGSize(width: anchor.bounds.width * scale, height: anchor.bounds.height * scale)
     let format = UIGraphicsImageRendererFormat()
@@ -294,19 +367,13 @@ final class MeetingPictureInPicture: NSObject, AVPictureInPictureControllerDeleg
     foregroundObserver = nil
     orientationObserver = nil
     snapshotObserver = nil
-    possibilityObservation = nil
-    controller?.delegate = nil
-    controller?.stopPictureInPicture()
-    video?.track = nil
+    discardController()
     source?.removeFromSuperview()
     restoreRequested = false
-    controller = nil
-    content = nil
-    video = nil
-    preview = nil
     previewSnapshot = nil
     source = nil
-    sourceAnchor = nil
+    selectedTrack = nil
+    inlineVideoSource = nil
     starting = false
     stoppingForForeground = false
     capturePromptVisible = false
@@ -333,7 +400,7 @@ final class MeetingPictureInPicture: NSObject, AVPictureInPictureControllerDeleg
 
   private func refreshDiagnostics() {
     let anchor = controller?.contentSource?.activeVideoCallSourceView
-    let value = "pip[build=ios-pip-20261125-p13,possible=\(controller?.isPictureInPicturePossible == true ? 1 : 0),active=\(controller?.isPictureInPictureActive == true ? 1 : 0),starting=\(starting ? 1 : 0),trigger=\(startTrigger),source=\(anchor?.window == nil ? 0 : 1),hidden=\(anchor?.isHidden == true ? 1 : 0),frame=\(preview?.hasFrame == true ? 1 : 0),previewStatus=\(preview?.displayLayer.status.rawValue ?? -1),videoLayer=\(video?.avSampleBufferDisplayLayer == nil ? 0 : 1),app=\(UIApplication.shared.applicationState.rawValue),auto=\(controller?.canStartPictureInPictureAutomaticallyFromInline == true ? 1 : 0),prompt=\(capturePromptVisible ? 1 : 0),life=r\(resignCount)b\(backgroundCount)a\(activeCount),err=\(lastFailure)]"
+    let value = "pip[build=ios-pip-20261201-p15,possible=\(controller?.isPictureInPicturePossible == true ? 1 : 0),active=\(controller?.isPictureInPictureActive == true ? 1 : 0),starting=\(starting ? 1 : 0),trigger=\(startTrigger),source=\(anchor?.window == nil ? 0 : 1),scene=\(sourceScene == nil ? 0 : 1),inline=\(anchor is VideoView ? 1 : 0),hidden=\(anchor?.isHidden == true ? 1 : 0),frame=\(preview?.hasFrame == true ? 1 : 0),previewStatus=\(preview?.displayLayer.status.rawValue ?? -1),videoLayer=\(video?.avSampleBufferDisplayLayer == nil ? 0 : 1),app=\(UIApplication.shared.applicationState.rawValue),auto=\(controller?.canStartPictureInPictureAutomaticallyFromInline == true ? 1 : 0),prompt=\(capturePromptVisible ? 1 : 0),life=r\(resignCount)b\(backgroundCount)a\(activeCount),err=\(lastFailure)]"
     diagnosticLock.lock()
     diagnosticSnapshot = value
     diagnosticLock.unlock()
@@ -342,10 +409,8 @@ final class MeetingPictureInPicture: NSObject, AVPictureInPictureControllerDeleg
   private func logState(_ event: String) {
     refreshDiagnostics()
     let anchor = controller?.contentSource?.activeVideoCallSourceView
-    NSLog("[MeetingPiP] %@ %@ anchor=%@ rect=%@ audio=%@", event, diag(),
-      anchor.map { String(describing: type(of: $0)) } ?? "nil",
-      NSCoder.string(for: anchor.map { $0.convert($0.bounds, to: $0.window) } ?? .zero),
-      AVAudioSession.sharedInstance().category.rawValue)
+    let rect = NSCoder.string(for: anchor.map { $0.convert($0.bounds, to: $0.window) } ?? .zero)
+    logger.notice("\(event, privacy: .public) \(self.diag(), privacy: .public) rect=\(rect, privacy: .public) audio=\(AVAudioSession.sharedInstance().category.rawValue, privacy: .public)")
   }
 
   func pictureInPictureControllerWillStartPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {

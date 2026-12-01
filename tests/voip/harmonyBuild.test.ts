@@ -29,7 +29,7 @@ async function fixture(abilitySource: string, qa = false, meetingBuilt = true) {
   };
   for (const source of [
     'scripts/prepare-voip-harmony.mjs', 'scripts/prepare-voip-media.mjs', 'scripts/voip-dev/media.mjs',
-    'scripts/voip-dev/media.html', 'scripts/voip-native/harmony', 'scripts/meeting-harmony',
+    'scripts/voip-dev/media.html', 'scripts/voip-native/harmony', 'scripts/meeting-harmony', 'scripts/harmony-media-pip.mjs',
     'scripts/voip-native/harmony-voice-qa', 'scripts/voip-native/prepare-business-qa.mjs',
     'static/voip/call-icons', 'static/images/icon-hand.svg', 'uni_modules/nuwax-voip/utssdk/app-harmony',
     'harmony-configs/entry/src/main/module.json5',
@@ -200,6 +200,13 @@ export default class EntryAbility extends UniEntryAbility {
     expect(project.read(`${media}/harmony.css`)).toContain('.local-video');
     expect(project.read(`${media}/ringtone.m4a`)).toBe('shared ringtone fixture');
     expect(project.read(`${media}/call-icons/microphone-off-ink.png`).length).toBeGreaterThan(0);
+    const mediaPage = project.read(`${entry}/ets/pages/NuwaxVoipMedia.ets`);
+    expect(mediaPage).toContain("const voipMediaURL = voipMediaOrigin + '/media.html'");
+    expect(mediaPage).toContain('Web({ src: voipMediaURL');
+    expect(mediaPage).toContain("name: 'NuwaxVoip', methodList: ['postMessage', 'postPiPFrame']");
+    expect(mediaPage).toContain("getRawFileContentSync('voip/' + name)");
+    expect(mediaPage).toContain('.onInterceptRequest(event => this.mediaAssetResponse(event.request.getRequestUrl()))');
+    expect(mediaPage).toContain("if (!this.proxyReloaded) { this.proxyReloaded = true; this.web.refresh() }");
     expect(abilities[0].backgroundModes).toEqual(['voip']);
     expect(source).not.toContain('HarmonyNativeVoice');
     expect(source.match(/nuwax-meeting-task-return/g)).toHaveLength(1);

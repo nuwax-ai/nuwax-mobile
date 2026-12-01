@@ -1,7 +1,14 @@
 import { webview } from '@kit.ArkWeb'
+import { image } from '@kit.ImageKit'
 import { abilityAccessCtrl } from '@kit.AbilityKit'
 import { runningLock } from '@kit.BasicServicesKit'
+import { util } from '@kit.ArkTS'
+import { PiPWindow, window } from '@kit.ArkUI'
 import { VoipBridge } from '@uni_modules/nuwax-voip'
+import { HarmonyVideoPiP, HarmonyVideoPiPSurface } from '@uni_modules/nuwax-livekit'
+
+const voipMediaOrigin = 'https://nuwax-voip.invalid'
+const voipMediaURL = voipMediaOrigin + '/media.html'
 
 class CallProximityLock {
   private lock: runningLock.RunningLock | undefined
@@ -31,7 +38,17 @@ class CallProximityLock {
   }
 }
 
-class MediaProxy { postMessage(raw: string): void { VoipBridge.mediaEvent(raw) } }
+class MediaProxy {
+  private readonly pip: HarmonyVideoPiP
+
+  constructor(pip: HarmonyVideoPiP) { this.pip = pip }
+  postMessage(raw: string): void { VoipBridge.mediaEvent(raw) }
+  postPiPFrame(source: string): void { this.pip.postFrame(source) }
+}
+
+function callTextShadow(video: boolean): ShadowOptions {
+  return { radius: video ? 4 : 0, color: video ? '#D9000000' : Color.Transparent, offsetX: 0, offsetY: 0 }
+}
 
 @Component
 struct NuwaxCallControl {
@@ -42,6 +59,7 @@ struct NuwaxCallControl {
   @Prop large: boolean = false
   @Prop dense: boolean = false
   @Prop disabled: boolean = false
+  @Prop withShadow: boolean = false
   onPress: () => void = () => {}
 
   build() {
@@ -56,6 +74,7 @@ struct NuwaxCallControl {
         .backgroundColor(this.tone === 'danger' ? '#EE4D5A' : this.tone === 'success' ? '#16B866' :
           this.selected ? Color.White : '#24FFFFFF')
         Text(this.label).fontColor(Color.White).fontSize(this.dense ? 12 : 13).textAlign(TextAlign.Center)
+          .textShadow(callTextShadow(this.withShadow))
           .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis }).margin({ top: 12 })
       }.width('100%').height('100%')
     }
@@ -70,30 +89,82 @@ struct NuwaxCallControl {
 @Component
 struct NuwaxVoipMedia {
   private web: webview.WebviewController = new webview.WebviewController()
-  private proxy: MediaProxy = new MediaProxy()
+  private pip: HarmonyVideoPiP = new HarmonyVideoPiP(this.web, PiPWindow.PiPTemplateType.VIDEO_CALL, 216, 320,
+    (hidden: boolean) => VoipBridge.media(JSON.stringify({ op: 'background', hidden })))
+  private proxy: MediaProxy = new MediaProxy(this.pip)
+  private mediaVisibilityChanged: (foreground: boolean) => void = (foreground: boolean) => {
+    this.pip.setForeground(foreground)
+  }
   private timer = -1
   private closeTimer = -1
   private visible = false
   private displayedCallId = ''
   private requestedAudioRoute: string = ''
   private requestedAudioRouteAt: number = 0
+  private proxyReloaded: boolean = false
   private proximity: CallProximityLock = new CallProximityLock()
   @State private lastPeer: string = ''
   @State private lastVideo: boolean = false
-  @State private avatar: string = ''
-  @State private avatarFailed: boolean = false
+  @State private avatar: image.PixelMap | undefined = undefined
   @State private revision: number = 0
+  @State private previewTop: number = 64
+  private avatarReference: string = ''
+  private avatarRequest: number = 0
   private listener: () => void = () => { this.refreshCall() }
+
+  private isMediaAsset(url: string, name: string): boolean {
+    return url === voipMediaOrigin + '/' + name
+  }
+
+  private mediaAssetNotFound(): WebResourceResponse {
+    const response = new WebResourceResponse()
+    response.setResponseData('')
+    response.setResponseMimeType('text/plain')
+    response.setResponseEncoding('utf-8')
+    response.setResponseCode(404)
+    response.setReasonMessage('Not Found')
+    response.setResponseIsReady(true)
+    return response
+  }
+
+  private mediaAssetResponse(url: string): WebResourceResponse {
+    let name = ''
+    let mime = ''
+    if (this.isMediaAsset(url, 'media.html')) { name = 'media.html'; mime = 'text/html' }
+    else if (this.isMediaAsset(url, 'media.js')) { name = 'media.js'; mime = 'text/javascript' }
+    else if (this.isMediaAsset(url, 'harmony.css')) { name = 'harmony.css'; mime = 'text/css' }
+    else return this.mediaAssetNotFound()
+    const context = VoipBridge.mediaContext
+    if (!context) return this.mediaAssetNotFound()
+    try {
+      const bytes = context.resourceManager.getRawFileContentSync('voip/' + name)
+      const response = new WebResourceResponse()
+      response.setResponseData(util.TextDecoder.create('utf-8').decodeToString(bytes))
+      response.setResponseMimeType(mime)
+      response.setResponseEncoding('utf-8')
+      response.setResponseCode(200)
+      response.setReasonMessage('OK')
+      response.setResponseIsReady(true)
+      return response
+    } catch (_) { return this.mediaAssetNotFound() }
+  }
 
   aboutToAppear(): void {
     VoipBridge.controller = this.web
     VoipBridge.mediaReady = false
+    VoipBridge.mediaVisibilityChanged = this.mediaVisibilityChanged
     VoipBridge.listeners.push(this.listener)
     this.refreshCall()
   }
 
   onPageShow(): void {
     this.visible = true
+    const context = VoipBridge.mediaContext
+    if (context) window.getLastWindow(context).then(current => {
+      if (!this.visible || VoipBridge.mediaContext !== context) return
+      const inset = current.getWindowAvoidArea(window.AvoidAreaType.TYPE_SYSTEM).topRect.height
+      this.previewTop = Math.max(0, 64 - this.getUIContext().px2vp(inset))
+    }).catch(() => {})
     VoipBridge.refreshAudioRoute()
     this.refreshCall()
     if (this.timer < 0) this.timer = setInterval(() => {
@@ -114,6 +185,11 @@ struct NuwaxVoipMedia {
 
   aboutToDisappear(): void {
     this.onPageHide()
+    if (VoipBridge.mediaVisibilityChanged === this.mediaVisibilityChanged) VoipBridge.mediaVisibilityChanged = undefined
+    this.pip.detach()
+    this.avatarRequest++
+    this.avatar?.release().catch(() => {})
+    this.avatar = undefined
     VoipBridge.listeners = VoipBridge.listeners.filter(callback => callback !== this.listener)
   }
 
@@ -124,6 +200,8 @@ struct NuwaxVoipMedia {
 
   private refreshCall(): void {
     const call = VoipBridge.current
+    this.pip.setEnabled(call?.state === 'active' && call.mediaType === 'video' && VoipBridge.connected &&
+      (VoipBridge.camera || VoipBridge.remoteVideo))
     if (call) {
       this.cancelClose()
       if (this.displayedCallId !== call.callId) this.requestedAudioRoute = ''
@@ -132,10 +210,9 @@ struct NuwaxVoipMedia {
       this.lastPeer = (outgoing ? call.calleeDisplayName : call.callerDisplayName) || call.displayName
       this.lastVideo = call.mediaType === 'video'
       const reference = (outgoing ? call.calleeAvatar : call.callerAvatar) ?? ''
-      const avatar = VoipBridge.avatarAddress(reference, VoipBridge.configuration?.apiBaseUrl ?? '')
-      if (avatar !== this.avatar) {
-        this.avatar = avatar
-        this.avatarFailed = false
+      if (reference !== this.avatarReference) {
+        this.avatarReference = reference
+        this.loadAvatar(reference, call.callId)
       }
       this.showAudioRouteFeedback()
     } else if (this.visible && this.displayedCallId && this.closeTimer < 0) {
@@ -146,6 +223,20 @@ struct NuwaxVoipMedia {
     }
     this.updateProximity()
     this.revision++
+  }
+
+  /** 头像统一走 VoipBridge.loadCallAvatar（受保护地址带 Bearer），不再让 ArkUI 直连 /api/f/。 */
+  private loadAvatar(reference: string, callId: string): void {
+    const request = ++this.avatarRequest
+    this.avatar = undefined
+    if (!reference) return
+    VoipBridge.loadCallAvatar(reference).then((picture: image.PixelMap | null) => {
+      if (request !== this.avatarRequest || VoipBridge.current?.callId !== callId) {
+        picture?.release().catch(() => {})
+        return
+      }
+      this.avatar = picture ?? undefined
+    }).catch(() => {})
   }
 
   private updateProximity(): void {
@@ -271,11 +362,13 @@ struct NuwaxVoipMedia {
         Row({ space: 7 }) {
           Image($rawfile('voip/call-icons/minimize-white.png')).width(20).height(20)
           Text(this.label('minimize')).fontSize(12).fontColor('#B3FFFFFF').maxLines(1)
+            .textShadow(callTextShadow(this.lastVideo))
         }.width('100%').alignItems(VerticalAlign.Center)
       }.padding(0).width(104).height(44).backgroundColor(Color.Transparent)
         .accessibilityText(this.label('minimize')).onClick(() => this.minimize())
       Text(this.label(this.lastVideo ? 'video' : 'audio')).layoutWeight(1)
         .fontSize(13).fontColor('#99FFFFFF').textAlign(TextAlign.Center).maxLines(1)
+        .textShadow(callTextShadow(this.lastVideo))
       Blank().width(104).height(44)
     }.width('100%').height(48).alignItems(VerticalAlign.Center).padding({ left: 16, right: 16 })
   }
@@ -285,18 +378,18 @@ struct NuwaxVoipMedia {
       if (!this.showRemoteVideo()) {
         Stack() {
           Stack() {
-            if (this.avatar.startsWith('https://') && !this.avatarFailed) {
+            // 首字圆常驻垫底：真图未到/加载失败也绝不空白，且出图是叠加而不是替换节点。
+            Text(this.peerName().slice(0, 1)).fontSize(44).fontWeight(FontWeight.Medium).fontColor('#F0F5F2')
+            if (this.avatar !== undefined) {
               Image(this.avatar).width('100%').height('100%').objectFit(ImageFit.Cover)
                 .borderRadius(52)
-                .onError(() => { this.avatarFailed = true })
-            } else {
-              Text(this.peerName().slice(0, 1)).fontSize(44).fontWeight(FontWeight.Medium).fontColor('#F0F5F2')
             }
           }.width(104).height(104).backgroundColor('#71867C').borderRadius(52).clip(true)
         }.width(116).height(116).border({ width: 1, color: '#1AFFFFFF', radius: 58 }).margin({ bottom: 25 })
       }
       Text(this.peerName()).width('100%').fontSize(this.showRemoteVideo() ? 20 : 28).fontWeight(FontWeight.Bold)
         .fontColor(Color.White).textAlign(this.showRemoteVideo() ? TextAlign.Start : TextAlign.Center)
+        .textShadow(callTextShadow(this.lastVideo))
         .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
       Row({ space: 9 }) {
         if (this.phase() !== 'ended') {
@@ -304,6 +397,7 @@ struct NuwaxVoipMedia {
         }
         Text(this.status()).fontSize(this.phase() === 'active' ? 20 : 15)
           .fontColor(this.phase() === 'active' ? Color.White : '#ADFFFFFF')
+          .textShadow(callTextShadow(this.lastVideo))
       }.height(24).margin({ top: 14 })
     }.width('100%').alignItems(this.showRemoteVideo() ? HorizontalAlign.Start : HorizontalAlign.Center)
       .padding({ top: this.showRemoteVideo() ? 14 : 48, left: 28, right: this.showRemoteVideo() ? 128 : 28 })
@@ -315,15 +409,18 @@ struct NuwaxVoipMedia {
         Row() {
           NuwaxCallControl({
             icon: 'hangup', label: this.label('reject'), tone: 'danger', large: true,
+            withShadow: this.lastVideo,
             onPress: () => this.leaveCall()
           })
           NuwaxCallControl({
             icon: 'phone', label: this.label('answerAudio'), tone: this.lastVideo ? 'default' : 'success', large: true,
+            withShadow: this.lastVideo,
             onPress: () => { VoipBridge.action('accept', 'audio') }
           })
           if (this.lastVideo) {
             NuwaxCallControl({
               icon: 'video', label: this.label('answerVideo'), tone: 'success', large: true,
+              withShadow: this.lastVideo,
               onPress: () => { VoipBridge.action('accept', 'video') }
             })
           }
@@ -332,6 +429,7 @@ struct NuwaxVoipMedia {
       } else if (this.phase() === 'ended') {
         NuwaxCallControl({
           icon: 'close', label: this.label('close') || this.label('minimize'), large: true,
+          withShadow: this.lastVideo,
           onPress: () => this.minimize()
         })
       } else {
@@ -340,10 +438,11 @@ struct NuwaxVoipMedia {
             this.microphoneControl(true)
             NuwaxCallControl({
               icon: this.camera() ? 'video' : 'video-off', label: this.label(this.camera() ? 'cameraOff' : 'cameraOn'),
-              selected: !this.camera(), dense: true, onPress: () => this.sendControl('camera', !this.camera())
+              selected: !this.camera(), dense: true, withShadow: this.lastVideo,
+              onPress: () => this.sendControl('camera', !this.camera())
             })
             NuwaxCallControl({
-              icon: 'switch-camera', label: this.label('switchCamera'), dense: true,
+              icon: 'switch-camera', label: this.label('switchCamera'), dense: true, withShadow: this.lastVideo,
               disabled: !this.camera() || VoipBridge.cameraSwitching,
               onPress: () => this.sendControl('switchCamera')
             })
@@ -356,6 +455,7 @@ struct NuwaxVoipMedia {
           }
           NuwaxCallControl({
             icon: 'hangup', label: this.label('hangup'), tone: 'danger', large: true,
+            withShadow: this.lastVideo,
             onPress: () => this.leaveCall()
           })
           if (!this.lastVideo) {
@@ -369,7 +469,8 @@ struct NuwaxVoipMedia {
   @Builder private microphoneControl(dense: boolean) {
     NuwaxCallControl({
       icon: this.microphone() ? 'microphone' : 'microphone-off', label: this.label(this.microphone() ? 'mute' : 'unmute'),
-      selected: !this.microphone(), dense: dense, onPress: () => this.sendControl('microphone', !this.microphone())
+      selected: !this.microphone(), dense: dense, withShadow: this.lastVideo,
+      onPress: () => this.sendControl('microphone', !this.microphone())
     })
   }
 
@@ -378,23 +479,34 @@ struct NuwaxVoipMedia {
       icon: this.audioOutputIcon(),
       label: this.audioOutputLabel(),
       selected: !VoipBridge.audioRoutePending && this.speaker(), disabled: VoipBridge.audioRoutePending,
-      dense: dense, onPress: () => this.toggleSpeaker()
+      dense: dense, withShadow: this.lastVideo, onPress: () => this.toggleSpeaker()
     })
   }
 
   build() {
     Stack({ alignContent: Alignment.Bottom }) {
+      HarmonyVideoPiPSurface({ pip: this.pip })
       Column()
         .width('100%').height('100%')
         .linearGradient({ direction: GradientDirection.Bottom, colors: [['#46534F', 0], ['#202827', 1]] })
         .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
         .hitTestBehavior(HitTestMode.None)
-      Web({ src: $rawfile('voip/media.html'), controller: this.web })
+      Web({ src: voipMediaURL, controller: this.web })
         .width('100%').height('100%').opacity(this.showVideo() ? 1 : 0)
         .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
         .javaScriptAccess(true).fileAccess(true).domStorageAccess(false).mediaPlayGestureAccess(false)
-        .javaScriptProxy({ object: this.proxy, name: 'NuwaxVoip', methodList: ['postMessage'], controller: this.web })
-        .onLoadIntercept(event => { return !event.data.getRequestUrl().startsWith('resource://') && !event.data.getRequestUrl().startsWith('file://') })
+        .javaScriptProxy({
+          object: this.proxy, name: 'NuwaxVoip', methodList: ['postMessage', 'postPiPFrame'], controller: this.web
+        })
+        .onPageEnd(() => {
+          // ArkWeb exposes a newly registered JS proxy on the next navigation. Serve the
+          // bundled page behind a stable HTTPS URL so this one refresh is valid on Harmony.
+          if (!this.proxyReloaded) { this.proxyReloaded = true; this.web.refresh() }
+        })
+        .onLoadIntercept(event => {
+          return event.data.isMainFrame() && !this.isMediaAsset(event.data.getRequestUrl(), 'media.html')
+        })
+        .onInterceptRequest(event => this.mediaAssetResponse(event.request.getRequestUrl()))
         .onPermissionRequest(event => {
           const context = VoipBridge.mediaContext, call = VoipBridge.current, config = VoipBridge.configuration
           if (!context || !call || call.callId !== VoipBridge.mediaId) { event.request.deny(); return }
@@ -420,6 +532,22 @@ struct NuwaxVoipMedia {
         Blank()
         this.callDock()
       }.width('100%').height('100%')
+      if (this.showVideo() && VoipBridge.camera && VoipBridge.remoteVideo) {
+        Column() {
+          Row() {
+            Blank()
+            Button({ type: ButtonType.Normal, stateEffect: false }) {}
+              .width(94).height(138).padding(0).backgroundColor(Color.Transparent)
+              .accessibilityText(this.label('swapVideo'))
+              .onClick(() => {
+                const call = VoipBridge.current
+                if (call) VoipBridge.media(JSON.stringify({ op: 'swapVideo', callId: call.callId }))
+              })
+          }.width('100%').padding({ top: this.previewTop, right: 16 })
+          Blank()
+        }.width('100%').height('100%').expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
+          .hitTestBehavior(HitTestMode.Transparent)
+      }
     }.width('100%').height('100%')
   }
 }

@@ -123,6 +123,7 @@
   import { SUCCESS_CODE } from "@/constants/codes.constants";
   import { imAvatarDisplayUrl, resolveImAvatarDisplay } from "@/utils/imAvatarDisplay";
   import {
+    apiImContacts,
     apiImConversations,
     apiImCreateP2pConversation,
     apiImForwardMsg,
@@ -138,6 +139,8 @@
   import { EVENT_TYPE } from "@/constants/event.constants";
   import { ImForwardItem, ImForwardSession, takeImForwardSession } from "@/utils/im/imForwardSession";
   import { getSafeAreaBottom } from "@/utils/system";
+  // 单聊会话行展示名覆写（备注 > 昵称 > 账号）：与消息列表 displayConvName 同一索引
+  import { getCachedContactNames } from "@/utils/im/contactNameCache";
 
   const t = (key: string): string => translateFn(key, emptyI18nParams(), "");
 
@@ -217,12 +220,24 @@
   let searchSeq = 0;
   /** 本次提交已通知过会话列表的目标（去重：同一目标多条消息只补一次静默重拉）。 */
   let notifiedConvIds: string[] = [];
+  /** userId → 展示名（备注 > 昵称 > 账号）：进页现拉通讯录建表，见 loadContactDisplayNames。
+   *  空表（拉取失败）= 回落模块缓存索引 / 会话接口自带 peerName。 */
+  let contactDisplayNames: Map<string, string> | null = null;
 
   const footerBottomPx = ref<number>(6 + getSafeAreaBottom());
 
   function readString(obj: UTSJSONObject, key: string): string {
     const raw = obj[key];
     return raw != null ? `${raw}` : "";
+  }
+
+  function readNumber(obj: UTSJSONObject, key: string, fallback: number): number {
+    const raw = obj[key];
+    if (raw == null) {
+      return fallback;
+    }
+    const parsed = parseFloat(`${raw}`);
+    return isNaN(parsed) ? fallback : parsed;
   }
 
   // ===== 头像（名字首字母 + 哈希渐变底，与聊天页/pin 页同款） =====
@@ -271,7 +286,13 @@
     }
   }
 
-  /** 会话行（最近对话 + 会话搜索共用）：显示名 name > peerName。
+  /** 会话行（最近对话 + 会话搜索共用）：显示名 群名 > 联系人展示名 > 会话自带名。
+   *  ★单聊必须先按联系人展示名覆写（备注 > 昵称 > 账号）：/conversations 的
+   *  peerName 只回对方平台昵称、不含我方备注，直接取的话资料页刚改完备注，转发页
+   *  「最近对话」仍是旧名（消息列表 displayConvName 同一口径，PC ForwardModal 的
+   *  convTitleOf(remarkOf(contacts, peerUserId)) 同源）。来源两档：① 本页进页现拉的
+   *  通讯录表（loadContactDisplayNames，不依赖跨页缓存时序）；② 模块级联系人索引
+   *  （消息页整表刷新 / 资料页改备注单条覆写写入），作现拉失败时的兜底。
    *  ★不过滤 status：那是 /conversations 列表接口的字段，搜索接口契约里没有
    *  （ConversationSearchItem 不含 status），拿列表语义误杀搜索结果会表现为
    *  「接口有数据页面却空」；解散群选了发送也会被服务端拒绝，无需前端拦。 */
@@ -284,9 +305,29 @@
     row.kind = "conv";
     row.key = `c:${convId}`;
     row.convId = convId;
-    const name = readString(obj, "name");
-    const peerName = readString(obj, "peerName");
-    row.name = name.length > 0 ? name : peerName;
+    const convType = readNumber(obj, "convType", 1);
+    const peerUserId = readString(obj, "peerUserId");
+    let name = "";
+    if (convType == 1 && peerUserId.length > 0) {
+      // 单聊：备注优先，其次模块索引，最后会话自带名（接口 name 对单聊恒为 null，
+      // 但不依赖这一点——服务端若回了 name 也照样让位给备注）
+      const fetchedMap = contactDisplayNames;
+      const fetched = fetchedMap != null ? fetchedMap.get(peerUserId) : null;
+      const cachedIndex = getCachedContactNames();
+      const cached = cachedIndex != null ? cachedIndex.get(peerUserId) : null;
+      if (fetched != null && fetched.length > 0) {
+        name = fetched;
+      } else if (cached != null && cached.length > 0) {
+        name = cached;
+      }
+    }
+    if (name.length == 0) {
+      name = readString(obj, "name");
+    }
+    if (name.length == 0) {
+      name = readString(obj, "peerName");
+    }
+    row.name = name;
     row.avatarRaw = readString(obj, "avatar").length > 0 ? readString(obj, "avatar") : readString(obj, "peerAvatar");
     row.avatar = imAvatarDisplayUrl(row.avatarRaw, 72);
     return row;
@@ -353,13 +394,56 @@
 
   // ===== 数据加载 =====
 
+  /**
+   * 现拉通讯录建「userId → 展示名」表（备注 > 昵称 > 账号）。
+   * ★为什么不能只读 contactNameCache：那份索引靠消息页整表刷新 / 资料页单条覆写维护，
+   * 本页经聊天页直接进入、跨包再取时可能还没覆盖到刚改备注的联系人（真机实测：
+   * 红米上改完备注进转发页仍是旧名）。转发目标数量有限、进页一次请求可接受，
+   * 与 PC ForwardModal 直接读 contacts store 的 remarkOf 同口径。
+   * 失败不阻断列表：保持 null，行名回落模块索引 / 会话接口 peerName。
+   */
+  async function loadContactDisplayNames(): Promise<void> {
+    const map = new Map<string, string>();
+    try {
+      const res = await apiImContacts();
+      if (apiResCode(res) == SUCCESS_CODE) {
+        const dataRaw = apiResData<any>(res);
+        const dataObj = dataRaw != null ? (dataRaw as UTSJSONObject) : null;
+        const itemsRaw = dataObj == null ? null : dataObj["items"];
+        if (itemsRaw != null) {
+          const items = itemsRaw as UTSJSONObject[];
+          for (let i = 0; i < items.length; i++) {
+            const uid = readString(items[i], "userId");
+            if (uid.length == 0) {
+              continue;
+            }
+            const remark = readString(items[i], "remark");
+            const display = readString(items[i], "displayName");
+            const nickName = readString(items[i], "nickName");
+            const name = remark.length > 0 ? remark : (display.length > 0 ? display : nickName);
+            if (name.length > 0) {
+              map.set(uid, name);
+            }
+          }
+        }
+      }
+    } catch (_error) {
+      // 失败保持空表：行名回落模块索引 / peerName，不影响转发
+    }
+    contactDisplayNames = map;
+  }
+
   /** 最近对话（首屏；空关键词时列表数据源）。 */
   async function loadRecent(): Promise<void> {
     searchSeq++;
     searching.value = true;
     loadFailed.value = false;
     try {
+      // 通讯录与最近会话并行拉（行名要用 remark，但不必串行多等一个 RTT）；
+      // 建行前再等通讯录落地，失败也照常出行（见 loadContactDisplayNames 注释）
+      const contactsTask: Promise<void> = loadContactDisplayNames();
       const res = await apiImConversations("", 50);
+      await contactsTask;
       if (apiResCode(res) != SUCCESS_CODE) {
         searching.value = false;
         loadFailed.value = true;
@@ -393,6 +477,10 @@
     const seq = searchSeq;
     searching.value = true;
     loadFailed.value = false;
+    // 首屏通讯录还没回来就开搜：补一次，保证会话搜索命中行同样带备注
+    if (contactDisplayNames == null) {
+      await loadContactDisplayNames();
+    }
     const contacts: FwTarget[] = [];
     const convs: FwTarget[] = [];
     let anyOk = false;

@@ -9,17 +9,20 @@ import { createImVoipCall, imVoipCapabilities } from '../../servers/voipIm.uts';
 const uid = '1987654321098765432', peer = '1987654321098765433', conv = '1987654321098765434';
 beforeEach(() => {
   vi.resetAllMocks(); f.stamp = 'a';
-  f.detail.mockResolvedValue({ code: '0000', data: { convType: 1, peerUserId: peer, peerName: 'Peer' } });
+  f.detail.mockResolvedValue({ code: '0000', data: { convType: 1, peerUserId: peer, peerName: 'Peer', peerSubjectType: 1 } });
   f.contacts.mockResolvedValue({ code: '0000', data: { items: [{ userId: peer, subjectType: 1 }] } });
   f.me.mockResolvedValue({ code: '0000', data: { userId: uid } });
   f.request.mockResolvedValue({ code: '0000', data: { name: 'call-c1' } });
 });
 describe('actual IM backend adapter', () => {
   it('creates only a two-person RTC room, preserving all int64 IDs; native join sends the invitation', async () => {
+    vi.spyOn(Date, 'now').mockReturnValue(1_700_000_000_000);
+    vi.spyOn(Math, 'random').mockReturnValue(0.12345678);
     const call = await createImVoipCall(conv, 'video', 'c1');
-    expect(call).toMatchObject({ protocol: 'im-voip-v1', callId: 'c1', roomName: 'call-c1', msgId: '', convId: conv, callerId: uid, calleeId: peer, mediaType: 'video', state: 'ringing' });
+    const roomName = `im-${conv}-${(1_700_000_000_000).toString(36)}-${Math.floor(0.12345678 * 100000000).toString(36)}`;
+    expect(call).toMatchObject({ protocol: 'im-voip-v1', callId: 'c1', roomName, msgId: '', convId: conv, callerId: uid, calleeId: peer, mediaType: 'video', state: 'ringing' });
     expect(call.expiresAt).toBeGreaterThan(Date.now() + 59000);
-    expect(f.request).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ url: '/api/instant-message/meetings/rtc/rooms', data: { name: 'call-c1', maxParticipants: 2, emptyTimeoutSeconds: 120, platform: 'android', deviceId: 'physical-device' } }));
+    expect(f.request).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ url: '/api/instant-message/meetings/rtc/rooms', data: { name: roomName, maxParticipants: 2, emptyTimeoutSeconds: 120, platform: 'android', deviceId: 'physical-device' } }));
   });
   it('uses the configured peer avatar for outbound voice and video calls', async () => {
     f.contacts.mockResolvedValue({ code: '0000', data: { items: [{ userId: peer, subjectType: 1, avatar: '/api/f/contact.png' }] } });
@@ -31,8 +34,48 @@ describe('actual IM backend adapter', () => {
     f.detail.mockResolvedValue({ code: '0000', data: { convType, peerUserId: peer } });
     expect((await imVoipCapabilities(conv)).enabled).toBe(false);
   });
-  it.each([2, undefined])('does not advertise agent or unknown subject capabilities (%s)', async subjectType => {
-    f.contacts.mockResolvedValue({ code: '0000', data: { items: [{ userId: peer, subjectType }] } });
+  it('advertises audio only for an explicitly identified agent peer', async () => {
+    f.detail.mockResolvedValue({ code: '0000', data: { convType: 1, peerUserId: peer, peerName: 'Agent', peerSubjectType: 2 } });
+    f.contacts.mockResolvedValue({ code: '0000', data: { items: [] } });
+    const caps = await imVoipCapabilities(conv);
+    expect(caps).toMatchObject({ enabled: true, audio: true, video: false, peerId: peer });
+    await expect(createImVoipCall(conv, 'video', 'c1')).rejects.toThrow('CALL_MEDIA_UNSUPPORTED');
+    expect(f.request).not.toHaveBeenCalled();
+  });
+  it('sends an agent voice invitation immediately after room creation with the native retry idempotency key', async () => {
+    const sentAt = 1_700_000_000_000;
+    vi.spyOn(Date, 'now').mockReturnValue(sentAt + 250);
+    f.detail.mockResolvedValue({ code: '0000', data: { convType: 1, peerUserId: peer, peerName: 'Agent', peerSubjectType: 2 } });
+    f.contacts.mockResolvedValue({ code: '0000', data: { items: [] } });
+    f.request
+      .mockResolvedValueOnce({ code: '0000', data: { name: 'created-room' } })
+      .mockResolvedValueOnce({ code: '0000', data: { msgId: '1987654321098765999', sendTime: sentAt } });
+    const call = await createImVoipCall(conv, 'audio', 'call-agent-1');
+    expect(call).toMatchObject({ msgId: '1987654321098765999', mediaType: 'audio', state: 'ringing' });
+    expect(call.expiresAt).toBe(sentAt + 60000);
+    expect(f.request).toHaveBeenCalledTimes(2);
+    const invitation = f.request.mock.calls[1][0];
+    expect(invitation).toMatchObject({ url: '/api/instant-message/messages', method: 'POST', suppressErrorToast: true, timeout: 3000 });
+    expect(invitation.data).toContain(`"convId":${conv}`);
+    expect(JSON.parse(invitation.data)).toMatchObject({
+      msgType: 'voip', clientMsgId: 'call-agent-1', deviceId: 'physical-device',
+      body: { callId: 'call-agent-1', mediaType: 'audio', roomName: call.roomName },
+    });
+  });
+  it('falls back to the native post-join invitation when the early agent invitation fails', async () => {
+    f.detail.mockResolvedValue({ code: '0000', data: { convType: 1, peerUserId: peer, peerName: 'Agent', peerSubjectType: 2 } });
+    f.contacts.mockResolvedValue({ code: '0000', data: { items: [] } });
+    f.request.mockResolvedValueOnce({ code: '0000', data: { name: 'created-room' } }).mockRejectedValueOnce(new Error('timeout'));
+    await expect(createImVoipCall(conv, 'audio', 'call-agent-2')).resolves.toMatchObject({ msgId: '', state: 'ringing' });
+  });
+  it('uses an explicit non-human contact type when conversation detail lacks the subject type', async () => {
+    f.detail.mockResolvedValue({ code: '0000', data: { convType: 1, peerUserId: peer, peerName: 'Agent' } });
+    f.contacts.mockResolvedValue({ code: '0000', data: { items: [{ userId: peer, subjectType: 2 }] } });
+    expect(await imVoipCapabilities(conv)).toMatchObject({ enabled: true, audio: true, video: false });
+  });
+  it('does not advertise capabilities when neither source identifies the peer subject', async () => {
+    f.detail.mockResolvedValue({ code: '0000', data: { convType: 1, peerUserId: peer, peerName: 'Unknown' } });
+    f.contacts.mockResolvedValue({ code: '0000', data: { items: [{ userId: peer }] } });
     expect((await imVoipCapabilities(conv)).audio).toBe(false);
     await expect(createImVoipCall(conv, 'audio', 'c1')).rejects.toThrow('CALL_MEDIA_UNSUPPORTED');
     expect(f.request).not.toHaveBeenCalled();

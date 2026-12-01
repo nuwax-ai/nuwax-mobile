@@ -888,6 +888,13 @@ describe('PC-aligned business lifecycle', () => {
     vi.mocked(VoipBridge.request).mockRejectedValueOnce(new Error('invitation failed'));
     await expect(VoipBridge.mediaJoined()).rejects.toThrow('invitation failed');
   });
+  it('does not resend an agent invitation that UTS already completed', async () => {
+    setup();
+    VoipBridge.current = { ...outgoing(), msgId: 'early-agent-message' };
+    await VoipBridge.mediaJoined();
+    expect(VoipBridge.request).not.toHaveBeenCalled();
+    expect(VoipBridge.current?.msgId).toBe('early-agent-message');
+  });
   it.each([401, 403])('expires the current session on HTTP %s instead of treating it as a retryable report failure', async status => {
     setup();
     transport.request.mockResolvedValue({ responseCode: status, result: 'not JSON' });

@@ -59,6 +59,16 @@ internal class VoipNativeCallView(
     private val compact = resources.configuration.screenHeightDp < 450
     private val remote = VoipBridge.createVideoView(context, false)
     private val local = VoipBridge.createVideoView(context, true)
+    private var localPrimary = false
+    private var displayedCallId = ""
+    private var videoTextShadow = false
+    private val previewTouch = View(context).apply {
+        isFocusable = true
+        setOnClickListener {
+            localPrimary = !localPrimary
+            VoipBridge.swapVideoViews(remote, local, localPrimary)
+        }
+    }
     private val shade = View(context).apply {
         background = gradient(Color.TRANSPARENT, Color.argb(217, 0, 0, 0))
         importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
@@ -203,6 +213,9 @@ internal class VoipNativeCallView(
                 addView(videoActions)
             }, LinearLayout.LayoutParams(dp(dockWidth), LayoutParams.WRAP_CONTENT))
         }, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        content.addView(previewTouch, LayoutParams(dp(94), dp(138), Gravity.TOP or Gravity.END).apply {
+            topMargin = dp(64); marginEnd = dp(16)
+        })
     }
 
     private fun header(minimize: () -> Unit) = FrameLayout(context).apply {
@@ -227,8 +240,14 @@ internal class VoipNativeCallView(
     }
 
     fun render(value: JSONObject, ringing: Boolean, hasVideo: Boolean, answering: Boolean) {
+        val callId = value.optString("callId")
+        if (displayedCallId != callId) {
+            displayedCallId = callId
+            if (localPrimary) { localPrimary = false; VoipBridge.swapVideoViews(remote, local, false) }
+        }
         val incoming = value.optBoolean("incoming")
         val meeting = value.optString("scene") == "meeting"
+        updateVideoTextShadow(hasVideo && !meeting)
         minimizeText.text = VoipBridge.label(if (meeting) "meetingMinimize" else "minimize")
         (minimizeText.parent as? View)?.contentDescription = minimizeText.text
         val active = value.optString("state") == "active" && value.optBoolean("mediaReady")
@@ -280,12 +299,18 @@ internal class VoipNativeCallView(
         val showVideo = !meeting && !ringing && hasVideo
         val showRemoteVideo = showVideo && value.optBoolean("remoteVideo")
         val cameraOn = value.optBoolean("camera")
+        if ((!showRemoteVideo || !cameraOn) && localPrimary) {
+            localPrimary = false
+            VoipBridge.swapVideoViews(remote, local, false)
+        }
         updateIdentity(showRemoteVideo, active && !reconnecting)
         remote.visibility = if (showRemoteVideo) VISIBLE else INVISIBLE
         local.visibility = if (showVideo && cameraOn) VISIBLE else INVISIBLE
         // 横幅在页头下方：视频通话时把右上角本地画面下移，避免被横幅压住。
         // 极矮屏幕（compact）没有足够空间，改为暂时收起小窗，横幅消失后自动恢复。
         if (showVideo && hintShown && compact) local.visibility = INVISIBLE
+        previewTouch.visibility = if (showRemoteVideo && cameraOn && local.visibility == VISIBLE) VISIBLE else GONE
+        previewTouch.contentDescription = VoipBridge.label("swapVideo")
         updateLocalVideoTop(showVideo && hintShown && !compact)
         shade.visibility = if (showRemoteVideo) VISIBLE else GONE
         ringActions.visibility = if (ringing) VISIBLE else GONE
@@ -321,6 +346,20 @@ internal class VoipNativeCallView(
         }
     }
 
+    private fun updateVideoTextShadow(enabled: Boolean) {
+        if (videoTextShadow == enabled) return
+        videoTextShadow = enabled
+        for (text in arrayOf(kind, minimizeText, name, status)) text.setVideoTextShadow(enabled)
+        for (control in arrayOf(reject, audio, video, videoMicrophone, camera, switchCamera, videoSpeaker, videoHangup)) {
+            control.setCaptionShadow(enabled)
+        }
+    }
+
+    private fun TextView.setVideoTextShadow(enabled: Boolean) {
+        val radius = if (enabled) 4f * resources.displayMetrics.density else 0f
+        setShadowLayer(radius, 0f, 0f, Color.argb(217, 0, 0, 0))
+    }
+
     /**
      * 会议邀请横幅挂在页头下方时，视频通话的右上角本地小窗要整体下移到横幅以下，
      * 否则横幅会盖住小窗（过去用 marginEnd 给小窗让位，横幅因此偏左）。
@@ -341,6 +380,11 @@ internal class VoipNativeCallView(
         if (params.topMargin != top) {
             params.topMargin = top
             local.layoutParams = params
+        }
+        val touchParams = previewTouch.layoutParams as? FrameLayout.LayoutParams
+        if (touchParams != null && touchParams.topMargin != top) {
+            touchParams.topMargin = top
+            previewTouch.layoutParams = touchParams
         }
     }
 
@@ -455,6 +499,10 @@ internal class VoipNativeCallView(
         override fun setEnabled(enabled: Boolean) {
             super.setEnabled(enabled)
             alpha = if (enabled) 1f else 0.55f
+        }
+
+        fun setCaptionShadow(enabled: Boolean) {
+            caption.setVideoTextShadow(enabled)
         }
 
         fun update(labelKey: String, iconName: String = defaultIcon, color: Int = NEUTRAL, selected: Boolean = false) {

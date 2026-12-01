@@ -29,7 +29,7 @@ async function fixture(abilitySource: string, qa = false, meetingBuilt = true) {
   };
   for (const source of [
     'scripts/prepare-voip-harmony.mjs', 'scripts/prepare-voip-media.mjs', 'scripts/voip-dev/media.mjs',
-    'scripts/voip-dev/media.html', 'scripts/voip-native/harmony', 'scripts/meeting-harmony',
+    'scripts/voip-dev/media.html', 'scripts/voip-native/harmony', 'scripts/meeting-harmony', 'scripts/harmony-media-pip.mjs',
     'scripts/voip-native/harmony-voice-qa', 'scripts/voip-native/prepare-business-qa.mjs',
     'static/voip/call-icons', 'static/images/icon-hand.svg', 'uni_modules/nuwax-voip/utssdk/app-harmony',
     'harmony-configs/entry/src/main/module.json5',

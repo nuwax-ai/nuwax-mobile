@@ -1883,6 +1883,12 @@ object VoipBridge {
         val view = FrameLayout(ctx); view.setBackgroundColor(android.graphics.Color.BLACK)
         views[view] = if (local) "local" else "remote"; scope.launch { refreshViews() }; return view
     }
+    internal fun swapVideoViews(primary: FrameLayout, preview: FrameLayout, localPrimary: Boolean) {
+        if (!views.containsKey(primary) || !views.containsKey(preview)) return
+        views[primary] = if (localPrimary) "local" else "remote"
+        views[preview] = if (localPrimary) "remote" else "local"
+        refreshViews()
+    }
     @JvmStatic fun releaseVideoView(view: FrameLayout) {
         val renderer = renderers.remove(view) ?: view.getChildAt(0) as? TextureViewRenderer
         if (renderer != null) {

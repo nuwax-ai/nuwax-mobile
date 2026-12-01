@@ -5,7 +5,7 @@ const transport = vi.hoisted(() => ({ request: vi.fn(), destroy: vi.fn() }));
 const kits = vi.hoisted(() => ({
   receive: vi.fn(), loadAsset: vi.fn(), report: vi.fn(), reportError: vi.fn(), reportState: vi.fn(),
   onCall: vi.fn(), createPicture: vi.fn(), createImageSource: vi.fn(), createCallId: vi.fn(),
-  getOutputDevices: vi.fn(), setCommunicationDevice: vi.fn(),
+  getOutputDevices: vi.fn(), getAvailableDevices: vi.fn(), setCommunicationDevice: vi.fn(),
   setDefaultOutputDevice: vi.fn(), getDefaultOutputDevice: vi.fn(), isAudioSessionActivated: vi.fn(),
   activateAudioSession: vi.fn(), deactivateAudioSession: vi.fn(), setAudioSessionScene: vi.fn(),
   onOutputDeviceChange: vi.fn(), offOutputDeviceChange: vi.fn(),
@@ -62,6 +62,7 @@ vi.mock('@kit.AudioKit', () => ({ audio: {
     }),
     getRoutingManager: () => ({
       getPreferredOutputDeviceForRendererInfoSync: kits.getOutputDevices,
+      getDevicesSync: kits.getAvailableDevices,
       setCommunicationDevice: kits.setCommunicationDevice,
     }),
     getSessionManager: () => ({
@@ -79,6 +80,7 @@ vi.mock('@kit.AudioKit', () => ({ audio: {
   AudioConcurrencyMode: { CONCURRENCY_MIX_WITH_OTHERS: 'mix' },
   StreamUsage: { STREAM_USAGE_VIDEO_COMMUNICATION: 'video', STREAM_USAGE_VOICE_COMMUNICATION: 'voice', STREAM_USAGE_RINGTONE: 'ringtone' },
   CommunicationDeviceType: { SPEAKER: 'speaker' },
+  DeviceFlag: { OUTPUT_DEVICES_FLAG: 'output' },
   DeviceType: {
     DEFAULT: 'default', SPEAKER: 'speaker', EARPIECE: 'earpiece', BLUETOOTH_SCO: 'sco', BLUETOOTH_A2DP: 'a2dp',
     WIRED_HEADSET: 'wired', WIRED_HEADPHONES: 'headphones', USB_HEADSET: 'usb',
@@ -120,6 +122,7 @@ beforeEach(() => {
   kits.createImageSource.mockReset();
   kits.createCallId.mockReset().mockReturnValue('local-system-call');
   kits.getOutputDevices.mockReset().mockReturnValue([{ deviceType: 'earpiece' }]);
+  kits.getAvailableDevices.mockReset().mockReturnValue([{ deviceType: 'earpiece' }, { deviceType: 'speaker' }]);
   kits.getDefaultOutputDevice.mockReset().mockReturnValue('default');
   kits.isAudioSessionActivated.mockReset().mockReturnValue(false);
   kits.setAudioSessionScene.mockReset();
@@ -205,6 +208,37 @@ describe('Harmony outgoing waiting sound', () => {
     expect(player.play).not.toHaveBeenCalled();
     await vi.waitFor(() => expect(player.release).toHaveBeenCalledOnce());
     await vi.waitFor(() => expect(resourceManager.closeRawFdSync).toHaveBeenCalledOnce());
+  });
+
+  it('plays in the native call screen even when the entry screen is hidden', async () => {
+    const { resourceManager, player } = fixture('video');
+    VoipBridge.background = true;
+    VoipBridge.mediaForeground = true;
+    VoipBridge.audioRoute = 'speaker';
+    VoipBridge.audioRoutePending = true;
+    VoipBridge.syncOutgoingRingtone();
+    expect(kits.createAVPlayer).not.toHaveBeenCalled();
+    VoipBridge.audioRoutePending = false;
+    VoipBridge.syncOutgoingRingtone();
+    await vi.waitFor(() => expect(resourceManager.getRawFdSync).toHaveBeenCalledOnce());
+    VoipBridge.mediaForeground = false;
+    VoipBridge.syncOutgoingRingtone();
+    await vi.waitFor(() => expect(player.release).toHaveBeenCalledOnce());
+  });
+
+  it('plays through the available speaker when the device has no earpiece', async () => {
+    const { resourceManager, player } = fixture('audio');
+    VoipBridge.background = false;
+    VoipBridge.audioRoute = 'speaker';
+    VoipBridge.audioRoutePending = false;
+    VoipBridge.syncOutgoingRingtone();
+    expect(kits.createAVPlayer).not.toHaveBeenCalled();
+    kits.getAvailableDevices.mockReturnValue([{ deviceType: 'speaker' }]);
+    VoipBridge.syncOutgoingRingtone();
+    await vi.waitFor(() => expect(resourceManager.getRawFdSync).toHaveBeenCalledOnce());
+    VoipBridge.current!.state = 'ended';
+    VoipBridge.syncOutgoingRingtone();
+    await vi.waitFor(() => expect(player.release).toHaveBeenCalledOnce());
   });
 });
 

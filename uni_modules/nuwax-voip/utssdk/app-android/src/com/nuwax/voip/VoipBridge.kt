@@ -12,6 +12,7 @@ import android.graphics.Color
 import android.graphics.Paint
 import android.media.AudioAttributes
 import android.media.AudioManager
+import android.media.MediaPlayer
 import android.media.Ringtone
 import android.media.RingtoneManager
 import android.net.Uri
@@ -130,6 +131,9 @@ object VoipBridge {
     private var onEarpiece = false
     private var audioRouteChosen = false
     private var defaultAudioRoutePending = false
+    private var outgoingRingback: MediaPlayer? = null
+    private var outgoingRingbackId = ""
+    private var outgoingRingbackTimeout: Job? = null
     private var proximityLock: PowerManager.WakeLock? = null
     private val terminal = LinkedHashSet<String>()
     private val incomingNotifications = VoipIncomingNotificationGate()
@@ -169,6 +173,52 @@ object VoipBridge {
     /** Only lifecycle stages: never log invitations, identities, URLs or credentials. */
     private fun trace(stage: String) {
         if (((context?.applicationInfo?.flags ?: 0) and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) Log.d("NuwaxVoip", stage)
+    }
+
+    private fun stopOutgoingRingback(id: String = "") {
+        if (id.isNotEmpty() && outgoingRingbackId != id) return
+        outgoingRingbackId = ""
+        outgoingRingbackTimeout?.cancel(); outgoingRingbackTimeout = null
+        val player = outgoingRingback; outgoingRingback = null
+        if (player != null) {
+            runCatching { player.stop() }
+            runCatching { player.release() }
+        }
+    }
+
+    private fun startOutgoingRingback(id: String) {
+        val call = current ?: return
+        if (id.isEmpty() || hidden || !connected || call.optString("callId") != id ||
+            call.optString("state") != "ringing" || call.optString("callerId") != config.optString("userId")) return
+        if (outgoingRingbackId == id && outgoingRingback != null) return
+        stopOutgoingRingback()
+        val ctx = context ?: return
+        try {
+            val player = MediaPlayer()
+            outgoingRingback = player; outgoingRingbackId = id
+            player.setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
+            ctx.assets.openFd("apps/__UNI__8BF05E4/www/static/ringtones/ringtone.m4a").use {
+                player.setDataSource(it.fileDescriptor, it.startOffset, it.length)
+            }
+            player.isLooping = true
+            player.setOnPreparedListener {
+                if (outgoingRingback === it && outgoingRingbackId == id && current?.optString("callId") == id &&
+                    current?.optString("state") == "ringing" && !hidden) it.start()
+                else if (outgoingRingback === it) stopOutgoingRingback(id)
+                else runCatching { it.release() }
+            }
+            player.setOnErrorListener { _, _, _ ->
+                Log.w("NuwaxVoip", "outgoing waiting sound failed")
+                if (outgoingRingback === player) stopOutgoingRingback(id)
+                true
+            }
+            outgoingRingbackTimeout = scope.launch { delay(95_000); stopOutgoingRingback(id) }
+            player.prepareAsync()
+        } catch (error: Exception) {
+            Log.w("NuwaxVoip", "outgoing waiting sound unavailable: ${error.javaClass.simpleName}")
+            stopOutgoingRingback(id)
+        }
     }
 
     @JvmStatic fun setActivity(value: Activity) {
@@ -687,9 +737,16 @@ object VoipBridge {
                     "microphone" -> setMicrophone(command.optBoolean("enabled"))
                     "camera" -> setCamera(command.optBoolean("enabled"))
                     "speaker" -> setSpeaker(command.optBoolean("enabled"))
+                    "ringback" -> {
+                        val id = command.optString("callId")
+                        if (id.isNotEmpty()) {
+                            if (command.optBoolean("enabled")) startOutgoingRingback(id) else stopOutgoingRingback(id)
+                        }
+                    }
                     "switchCamera" -> switchCamera()
                     "background" -> {
                         hidden = command.optBoolean("hidden")
+                        if (hidden) stopOutgoingRingback()
                         updateProximity()
                         if (!hidden && appCallUiId.isNotEmpty()) updatePresentedIncoming(appCallUiId)
                         if (cameraHandoffJob == null) updateCameraVisibility()
@@ -1278,7 +1335,9 @@ object VoipBridge {
         if (snapshot.optString("state") == "ringing" && snapshot.optLong("expiresAt") <= System.currentTimeMillis()) return
         val first = old == null || old.optString("callId") != id
         if (first) { microphone = true; camera = snapshot.optString("mediaType") == "video"; speaker = false; onEarpiece = false; audioRouteChosen = false; defaultAudioRoutePending = false }
-        current = snapshot; emitSnapshot(snapshot)
+        current = snapshot
+        if (snapshot.optString("state") != "ringing") stopOutgoingRingback(id)
+        emitSnapshot(snapshot)
         updateProximity()
         if (snapshot.optString("state") == "ended") { finish(); return }
         expiryJob?.cancel(); expiryJob = null
@@ -1878,6 +1937,7 @@ object VoipBridge {
             if (!terminal.add(id)) return
             if (terminal.size > 128) terminal.remove(terminal.first())
         }
+        stopOutgoingRingback(id)
         if (notifyRemote && reason.isNotEmpty() && reason != "answeredElsewhere" && reason != "sessionChanged") closeServerCall(reason)
         if (reason.isNotEmpty()) emit("localEnded", "reason", reason)
         // Close the visible native call screen before the renderer is detached.

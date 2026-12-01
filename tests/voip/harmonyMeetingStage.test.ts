@@ -60,6 +60,12 @@ function nativeStage() {
     wrapBuilder: (builder: unknown) => builder,
     buildMeetingStage: vi.fn(),
     EntryVoipBackgroundTask: task,
+    PiPWindow: { PiPTemplateType: { VIDEO_MEETING: 2 } },
+    HarmonyVideoPiP: class {
+      setEnabled = vi.fn();
+      setForeground = vi.fn();
+      detach = vi.fn();
+    },
     audio: {
       CommunicationDeviceType: { SPEAKER: 2 },
       DeviceType: { DEFAULT: 1000, EARPIECE: 1, SPEAKER: 2 },

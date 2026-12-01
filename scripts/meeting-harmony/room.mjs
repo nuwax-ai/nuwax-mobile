@@ -3,6 +3,7 @@ import microphoneIcon from '../../static/voip/call-icons/microphone-ink.png';
 import microphoneOffIcon from '../../static/voip/call-icons/microphone-off-ink.png';
 import switchCameraIcon from '../../static/voip/call-icons/switch-camera-white.png';
 import handIcon from '../../static/images/icon-hand.svg';
+import { createHarmonyPiP } from '../harmony-media-pip.mjs';
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -348,6 +349,8 @@ function mount() {
   let cameras = [];
   let shared;
   let thumbSnapshot = '';
+  let mainCamera = '';
+  let sharedVisible = false;
 
   function createCaption() {
     const caption = document.createElement('figcaption');
@@ -467,6 +470,8 @@ function mount() {
 
   function renderLayout() {
     const layout = meetingStageLayout(presentation, cameras, shared, fullscreen);
+    mainCamera = layout.main;
+    sharedVisible = layout.sharedVisible || layout.sharedInGrid;
     const activeKeys = layout.visible;
     const visualKeys = new Set();
     const sharedIdentity = shared?.participant.identity;
@@ -582,6 +587,17 @@ function mount() {
     if (capture) mediaRoom.dispatch({ type: 'cancelShare', id: capture.id, shareId: capture.shareId });
   });
   window.meetingMedia = { ...mediaRoom, setStagePresentation };
+  window.nuwaxVideoPiP = createHarmonyPiP(() => {
+    if (shared && sharedVisible) {
+      return { track: shared.track, element: tracks.get(shared.track)?.media, contain: true };
+    }
+    const camera = cameras.find(({ participant }) => participant.identity === mainCamera) ||
+      cameras.find(({ track }) => !track.isLocal) || cameras[0];
+    if (camera) {
+      const element = tracks.get(camera.track)?.media;
+      return { track: camera.track, element, mirror: !!element && getComputedStyle(element).transform !== 'none' };
+    }
+  }, frame => window.NuwaxMeeting?.postPiPFrame(frame), 320, 180);
   window.addEventListener('pagehide', mediaRoom.disconnect);
 }
 

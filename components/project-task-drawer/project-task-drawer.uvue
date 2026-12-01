@@ -10,7 +10,7 @@
     项目列表为完整接口（2026-09-21 契约，对齐 PC toProjectItem）：回包行自带
     conversations 直接映射子会话，展开/收起为纯本地切换，无逐项目会话补拉。
   -->
-  <view v-show="drawerPresented" class="drawer-overlay" @touchmove.stop="keepDrawerScroll">
+  <view v-show="drawerPresented" class="drawer-overlay" :style="drawerOverlayStyle" @touchmove.stop="keepDrawerScroll">
     <view :id="drawerMaskDomId" class="drawer-mask" :style="drawerMaskStyle" @click="handleMaskClick" />
     <view :id="drawerPanelDomId" class="drawer-panel" :style="drawerPanelStyle">
     <view
@@ -289,15 +289,20 @@
   let drawerAnimationSequence = 0;
   let drawerRegistryId = 0;
   let drawerOpeningDrag = false;
+  /** 本次右滑开始时面板的位移。吸附未结束时从这里接着拖，而不是跳回屏外。 */
+  let openDragOrigin = 0;
+  let drawerAnimFrom = 0;
+  let drawerAnimTo = 0;
+  let drawerAnimStart = 0;
+  let drawerAnimDuration = 0;
   let drawerVisibilityHandler: ((visible: boolean) => void) | null = null;
   let drawerLastOffset = 0;
   let drawerLastTime = 0;
   let drawerVelocity = 0;
   let drawerSuppressClickUntil = 0;
   let drawerFrameId = 0;
-  // 位移写在面板节点上。H5 若改 drawerOffset，样式计算在列表的父节点上，
-  // 每一帧都会把项目行和任务行整表重绘。
-  // #ifdef APP-ANDROID || APP-IOS || H5 || WEB
+  // 位移写在面板节点上。改 drawerOffset 会让样式落在列表父节点上，整表重绘。
+  // #ifdef APP-ANDROID || APP-IOS || APP-HARMONY || H5 || WEB
   let drawerPanelElement: UniElement | null = null;
   let drawerMaskElement: UniElement | null = null;
   let drawerPaintedDuration = -1;
@@ -315,6 +320,10 @@
     return `opacity: ${progress}; transition-property: opacity; transition-duration: ${duration}; transition-timing-function: ease-out;`;
   });
   const drawerVisible = ref<boolean>(false);
+  /** 关上后不接收点击，事件交给后面的任务页。列表仍挂着，避免下次展开重新排版。 */
+  const drawerOverlayStyle = computed((): string => {
+    return drawerVisible.value ? "" : "pointer-events: none;";
+  });
   const drawerDragging = ref<boolean>(false);
   const drawerHostVisible = ref<boolean>(false);
   // 抽屉在返回任务页时保留开合态；详情页或 iOS 聊天壳覆盖期间不能据此发起列表查询。
@@ -725,18 +734,22 @@
   }
 
   function paintDrawer(offset: number, duration: number): void {
-    // Android / iOS 只写原生节点。这里再改 drawerOffset，:style 会整表重绘并把刚写上的位移盖掉。
-    // #ifdef APP-ANDROID || APP-IOS || H5 || WEB
+    // 只写原生节点。再改 drawerOffset 会让 :style 整表重绘，并把刚写上的位移盖掉。
+    // 鸿蒙时长用 0s，并带上 timing function，避免 0ms 把过渡清掉。
+    // #ifdef APP-ANDROID || APP-IOS || APP-HARMONY || H5 || WEB
     if (drawerPanelElement == null) drawerPanelElement = uni.getElementById(drawerPanelDomId);
     if (drawerMaskElement == null) drawerMaskElement = uni.getElementById(drawerMaskDomId);
     const panel = drawerPanelElement;
     const mask = drawerMaskElement;
     if (panel != null && mask != null) {
       if (drawerPaintedDuration != duration) {
+        const durationText = duration <= 0 ? "0s" : `${duration}ms`;
         panel.style.setProperty("transition-property", "transform");
         mask.style.setProperty("transition-property", "opacity");
-        panel.style.setProperty("transition-duration", `${duration}ms`);
-        mask.style.setProperty("transition-duration", `${duration}ms`);
+        panel.style.setProperty("transition-timing-function", "ease-out");
+        mask.style.setProperty("transition-timing-function", "ease-out");
+        panel.style.setProperty("transition-duration", durationText);
+        mask.style.setProperty("transition-duration", durationText);
         drawerPaintedDuration = duration;
       }
       panel.style.setProperty("transform", offset == 0 && duration == 0 ? "none" : `translateX(${offset}px)`);
@@ -771,13 +784,29 @@
     drawerAnimationTimer = null;
   }
 
+  /** 吸附动画进行中时，样式里的位移已是终点，画面还在中间。 */
+  function visualDrawerOffset(): number {
+    if (drawerAnimationTimer == null || drawerAnimDuration <= 0) return drawerLastOffset;
+    let progress = (Date.now() - drawerAnimStart) / drawerAnimDuration;
+    if (progress < 0) progress = 0;
+    if (progress > 1) progress = 1;
+    const remain = 1 - progress;
+    const eased = 1 - remain * remain;
+    return drawerAnimFrom + (drawerAnimTo - drawerAnimFrom) * eased;
+  }
+
   function settleDrawer(opened: boolean): void {
+    const from = visualDrawerOffset();
     clearDrawerAnimation();
     drawerOpeningDrag = false;
     resetDrawerSwipe();
     const target = opened ? 0 : -drawerWidth.value;
-    const distance = Math.abs(target - drawerLastOffset);
+    const distance = Math.abs(target - from);
     const duration = Math.round(160 + 120 * distance / drawerWidth.value);
+    drawerAnimFrom = from;
+    drawerAnimTo = target;
+    drawerAnimStart = Date.now();
+    drawerAnimDuration = duration;
     drawerLastOffset = target;
     paintDrawer(target, duration);
     drawerSuppressClickUntil = Date.now() + duration + 80;
@@ -790,9 +819,8 @@
       if (opened) {
         if (drawerVisibilityHandler != null) drawerVisibilityHandler!(true);
       }
-      else {
-        drawerPresented.value = false;
-        if (drawerRegistryId != 0) unregisterPopupClose(drawerRegistryId);
+      else if (drawerRegistryId != 0) {
+        unregisterPopupClose(drawerRegistryId);
         drawerRegistryId = 0;
       }
     }, duration);
@@ -800,11 +828,12 @@
 
   function close(): void {
     if (!drawerPresented.value) return;
+    if (drawerOpeningDrag != true && drawerVisible.value != true && drawerLastOffset <= -drawerWidth.value + 1) return;
     settleDrawer(false);
   }
 
   /**
-   * 不播滑出，直接卸掉抽屉。返回任务页时侧边栏已经是关闭的。
+   * 不播滑出，直接移出屏幕。列表保持挂着，返回任务页时侧边栏已经是关闭的。
    */
   function dismissWithoutAnimation(): void {
     if (!drawerPresented.value) return;
@@ -816,7 +845,6 @@
     drawerSuppressClickUntil = 0;
     drawerDragging.value = false;
     if (drawerVisibilityHandler != null) drawerVisibilityHandler!(false);
-    drawerPresented.value = false;
     if (drawerRegistryId != 0) unregisterPopupClose(drawerRegistryId);
     drawerRegistryId = 0;
   }
@@ -831,18 +859,21 @@
     }, 360);
   }
 
-  function prepareDrawer(): void {
-    clearDrawerAnimation();
+  /** 第一次展开才挂上列表。之后保持挂载，只改位移。 */
+  function ensureDrawerMounted(): void {
     const viewport = uni.getWindowInfo();
-    drawerWidth.value = Math.max(1, viewport.windowWidth * 0.85);
-    drawerViewportHeight.value = viewport.windowHeight;
+    const width = Math.max(1, viewport.windowWidth * 0.85);
+    if (drawerWidth.value != width) drawerWidth.value = width;
+    if (drawerViewportHeight.value != viewport.windowHeight) drawerViewportHeight.value = viewport.windowHeight;
+    if (drawerPresented.value) return;
+    clearDrawerAnimation();
     drawerDuration.value = 0;
-    drawerOffset.value = -drawerWidth.value;
+    drawerOffset.value = -width;
     drawerPresented.value = true;
     drawerVelocity = 0;
     drawerLastTime = Date.now();
-    drawerLastOffset = drawerOffset.value;
-    // #ifdef APP-ANDROID || APP-IOS || H5 || WEB
+    drawerLastOffset = -width;
+    // #ifdef APP-ANDROID || APP-IOS || APP-HARMONY || H5 || WEB
     drawerPaintedDuration = -1;
     // #endif
     paintDrawer(drawerLastOffset, 0);
@@ -880,14 +911,20 @@
 
   // 首页持有最初的触摸序列，浮层不更换触摸宿主，避免中途丢失 move/end。
   function beginOpenDrag(): void {
-    if (drawerPresented.value) return;
-    prepareDrawer();
+    const visual = visualDrawerOffset();
+    const presented = drawerPresented.value;
+    clearDrawerAnimation();
+    if (!presented) ensureDrawerMounted();
+    else drawerLastOffset = visual;
+    openDragOrigin = drawerLastOffset;
     drawerOpeningDrag = true;
+    drawerDragging.value = true;
+    if (drawerRegistryId == 0) drawerRegistryId = registerPopupClose((): void => close());
   }
 
   function updateOpenDrag(distance: number): void {
     if (!drawerOpeningDrag) return;
-    updateDrawerOffset(distance - drawerWidth.value);
+    updateDrawerOffset(openDragOrigin + distance);
   }
 
   function endOpenDrag(cancelled: boolean): void {
@@ -1600,10 +1637,15 @@
   drawerVisibilityHandler = (visible: boolean): void => handlePopupVisible(visible);
 
   function open(): void {
-    if (drawerPresented.value) return;
-    prepareDrawer();
-    // 先提交屏外起点，下一帧再展开；菜单按钮和手势共用同一套缓动。
+    if (drawerVisible.value && drawerOpeningDrag != true) return;
+    const firstMount = drawerPresented.value != true;
+    ensureDrawerMounted();
+    // 第一次先提交屏外起点，下一帧再展开。之后列表还在，直接从当前位置吸附打开。
     const sequence = drawerAnimationSequence;
+    if (!firstMount) {
+      settleDrawer(true);
+      return;
+    }
     nextTick((): void => {
       if (sequence != drawerAnimationSequence) return;
       drawerAnimationTimer = setTimeout((): void => settleDrawer(true), 16);

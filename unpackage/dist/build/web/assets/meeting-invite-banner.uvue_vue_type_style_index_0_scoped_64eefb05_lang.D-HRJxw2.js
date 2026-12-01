@@ -1,1 +1,0 @@
-import{ei as e,b7 as n}from"./index-6rHgnd3e.js";function i(){return e().length>0?"Mobile.Meeting.busyInMeeting":n()?"Mobile.Meeting.busyInCall":""}function t(i){const t=e();return t.length>0&&t==i?"Mobile.Meeting.busyInMeeting":n()?"Mobile.Meeting.busyInCall":""}export{i as a,t as m};

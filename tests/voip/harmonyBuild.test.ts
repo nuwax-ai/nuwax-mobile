@@ -206,7 +206,8 @@ export default class EntryAbility extends UniEntryAbility {
     expect(mediaPage).toContain("name: 'NuwaxVoip', methodList: ['postMessage', 'postPiPFrame']");
     expect(mediaPage).toContain("getRawFileContentSync('voip/' + name)");
     expect(mediaPage).toContain('.onInterceptRequest(event => this.mediaAssetResponse(event.request.getRequestUrl()))');
-    expect(mediaPage).toContain("if (!this.proxyReloaded) { this.proxyReloaded = true; this.web.refresh() }");
+    expect(mediaPage).toContain('.onTitleReceive(event => {');
+    expect(mediaPage).toContain("event.title.startsWith('{\"type\":')");
     expect(abilities[0].backgroundModes).toEqual(['voip']);
     expect(source).not.toContain('HarmonyNativeVoice');
     expect(source.match(/nuwax-meeting-task-return/g)).toHaveLength(1);

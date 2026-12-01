@@ -8,6 +8,22 @@ export function isPeerMediaReady(data, topic, callId) {
   catch { return false; }
 }
 
+/** Harmony ArkWeb can expose its JS proxy after the page script has already run. */
+export function createNativeEventBridge(target = document) {
+  const pending = [];
+  let sequence = 0, sending = false;
+  const flush = () => {
+    if (sending || pending.length === 0) return;
+    sending = true;
+    const event = pending.shift();
+    target.title = JSON.stringify({ type: event.type, ...event, bridgeSequence: ++sequence });
+    setTimeout(() => { sending = false; flush(); }, 20);
+  };
+  return {
+    emit(event) { pending.push(event); if (pending.length > 64) pending.shift(); flush(); },
+  };
+}
+
 /** Only media commands cross this bridge; platform/auth credentials never enter the HTML URL. */
 export function createMediaEngine(emit, root = document.body) {
   let room = null, generation = 0, fixture = null, microphone = true, camera = false, hidden = false, callId = '';
@@ -16,6 +32,9 @@ export function createMediaEngine(emit, root = document.body) {
   const remoteVideos = new Map();
   let cameraWork = Promise.resolve();
   const views = new Set();
+  const trace = (stage, detail = {}) => {
+    try { console.info(`[NuwaxVoipMedia] ${stage} ${JSON.stringify(detail)}`); } catch {}
+  };
   const notify = (type, extra = {}) => emit({ type, callId, ...extra });
   const pip = createHarmonyPiP(() => {
     const remote = [...remoteVideos].find(([publication]) => !publication.isMuted);
@@ -183,14 +202,31 @@ export function createMediaEngine(emit, root = document.body) {
     };
     const announceReady = () => {
       if (!current() || !localReady) return;
-      next.localParticipant.publishData?.(new TextEncoder().encode(JSON.stringify({ v: 1, type: 'ready', callId })), { reliable: true, topic: MEDIA_READY_TOPIC }).catch(() => {});
+      trace('readyPublishStarting', { topic: MEDIA_READY_TOPIC });
+      Promise.resolve(next.localParticipant.publishData?.(
+        new TextEncoder().encode(JSON.stringify({ v: 1, type: 'ready', callId })),
+        { reliable: true, topic: MEDIA_READY_TOPIC },
+      )).then(() => trace('readyPublishSucceeded', { topic: MEDIA_READY_TOPIC }))
+        .catch(error => trace('readyPublishFailed', { topic: MEDIA_READY_TOPIC,
+          error: `${error?.name ?? 'Error'}:${error?.message ?? ''}`.slice(0, 160) }));
     };
-    next.on(RoomEvent.ParticipantConnected, () => { everHadRemote = true; observeRemotePresence(); announceReady(); });
+    next.on(RoomEvent.ParticipantConnected, () => {
+      everHadRemote = true;
+      trace('peerParticipantConnected');
+      notify('peerParticipantConnected');
+      observeRemotePresence();
+      announceReady();
+    });
     next.on(RoomEvent.DataReceived, (data, participant, _kind, topic) => {
-      if (current() && participant && isPeerMediaReady(data, topic, callId)) notify('peerMediaReady');
+      if (!current() || !participant) return;
+      const ready = isPeerMediaReady(data, topic, callId);
+      trace('peerDataReceived', { topic: `${topic ?? ''}`, bytes: data?.byteLength ?? 0, ready });
+      if (ready) notify('peerMediaReady');
     });
     next.on(RoomEvent.TrackSubscribed, (track, publication, participant) => {
       if (!current()) return;
+      trace('peerTrackSubscribed', { kind: track.kind, source: publication.source ?? '' });
+      notify('peerTrackSubscribed', { kind: track.kind });
       const element = track.attach();
       element.autoplay = true;
       if (element instanceof HTMLVideoElement) element.playsInline = true;
@@ -203,6 +239,14 @@ export function createMediaEngine(emit, root = document.body) {
       }
       if (track.kind === Track.Kind.Audio) notify('peerMediaReady');
     });
+    next.on(RoomEvent.TrackPublished, publication => {
+      if (current()) trace('peerTrackPublished', { kind: publication.kind ?? '', source: publication.source ?? '', muted: publication.isMuted === true });
+    });
+    next.on(RoomEvent.TrackSubscriptionFailed, (_trackSid, _participant, error) => {
+      if (current()) trace('peerTrackSubscriptionFailed', {
+        error: `${error?.name ?? 'Error'}:${error?.message ?? ''}`.slice(0, 160),
+      });
+    });
     next.on(RoomEvent.TrackUnsubscribed, (track, publication) => {
       for (const element of track.detach()) { views.delete(element); element.remove(); }
       if (remoteVideos.delete(publication)) syncRemoteVideo();
@@ -212,11 +256,19 @@ export function createMediaEngine(emit, root = document.body) {
     next.on(RoomEvent.Reconnecting, () => { if (current()) { recovering = true; notify('reconnecting'); observeRemotePresence(); } });
     next.on(RoomEvent.Reconnected, () => { if (current()) { recovering = false; notify('connected'); observeRemotePresence(); announceReady(); } });
     next.on(RoomEvent.AudioPlaybackStatusChanged, () => { if (current() && !next.canPlaybackAudio) notify('playbackBlocked'); });
-    next.on(RoomEvent.ParticipantDisconnected, observeRemotePresence);
+    next.on(RoomEvent.ParticipantDisconnected, () => {
+      if (current()) notify('peerParticipantDisconnected');
+      observeRemotePresence();
+    });
+    next.on(RoomEvent.ConnectionStateChanged, state => {
+      if (current()) { trace('connectionState', { state }); notify('connectionState', { state }); }
+    });
     next.on(RoomEvent.Disconnected, () => { if (current()) notify('disconnected'); });
     try {
+      trace('connectStarting', { mediaType: command.mediaType, microphoneEnabled: microphone });
       await next.connect(command.serverUrl, command.participantToken);
       if (!current()) { await next.disconnect(); return; }
+      trace('connectSucceeded', { remoteParticipants: next.remoteParticipants.size });
       observeRemotePresence();
       await next.startAudio?.();
       if (command.synthetic === true) {
@@ -228,13 +280,19 @@ export function createMediaEngine(emit, root = document.body) {
         fixture = { context, oscillator };
         await context.resume();
         await next.localParticipant.publishTrack(destination.stream.getAudioTracks()[0], { source: Track.Source.Microphone });
-      } else await next.localParticipant.setMicrophoneEnabled(microphone);
+      } else {
+        await next.localParticipant.setMicrophoneEnabled(microphone);
+        trace('microphonePublished', { enabled: microphone });
+      }
       if (!current()) { await next.disconnect(); return; }
       cameraRoom = next;
       if (camera && !hidden) await updateCamera();
-      if (current()) { localReady = true; notify('connected'); announceReady(); }
-    } catch {
-      if (current()) { await clear(); if (run === generation) notify('error', { code: 'MEDIA_CONNECT_FAILED', fatal: true }); }
+      if (current()) { localReady = true; trace('localMediaReady', { remoteParticipants: next.remoteParticipants.size }); notify('connected'); announceReady(); }
+    } catch (error) {
+      if (current()) {
+        trace('connectFailed', { error: `${error?.name ?? 'Error'}:${error?.message ?? ''}`.slice(0, 160) });
+        await clear(); if (run === generation) notify('error', { code: 'MEDIA_CONNECT_FAILED', fatal: true });
+      }
       else await next.disconnect();
     }
   }
@@ -242,11 +300,12 @@ export function createMediaEngine(emit, root = document.body) {
 }
 
 if (document.documentElement.dataset.native === 'true') {
-  const engine = createMediaEngine(event => window.NuwaxVoip?.postMessage(JSON.stringify(event)), document.getElementById('media'));
+  const bridge = createNativeEventBridge();
+  const engine = createMediaEngine(bridge.emit, document.getElementById('media'));
   window.nuwaxVideoPiP = engine.pip;
   window.nuwaxVoipMedia = { execute: raw => {
     const command = JSON.parse(raw);
-    return engine.execute(command).catch(() => window.NuwaxVoip?.postMessage(JSON.stringify({ type: 'error', callId: command.callId, code: 'MEDIA_COMMAND_FAILED', fatal: false })));
+    return engine.execute(command).catch(() => bridge.emit({ type: 'error', callId: command.callId, code: 'MEDIA_COMMAND_FAILED', fatal: false }));
   } };
-  window.NuwaxVoip?.postMessage(JSON.stringify({ type: 'webReady' }));
+  bridge.emit({ type: 'webReady' });
 }

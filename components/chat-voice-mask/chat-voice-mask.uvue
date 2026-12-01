@@ -1,0 +1,315 @@
+<template>
+  <!-- 按住说话全屏蒙层（liveAsr 三阶段）：按住中=顶部状态气泡+波形（不拦截触摸，
+       手势全程落在其下的录音按钮上，鸿蒙 v-if 插节点会打手势的教训保持常驻 DOM）；
+       松手识别中=气泡「语音识别中」；识别完成=中部可编辑卡片 + 底部 取消/仅发语音/确认
+       （后两态拦截触摸）。实时逐字文案需 vox-server 下发 asr_partial（现协议仅 stop 后
+       一次 asr_result，docs/integration/app-asr-tts.md），当前按住中显示状态提示，
+       识别完成文本落入编辑卡，后端支持后气泡直接接逐字文本。
+       从 chat-view 拆出：页面渲染 lambda 已到 255 参数硬限，阶段/波形/草稿若继续写在
+       页面模板上，多一个绑定就会 VerifyError 整页加载失败。 -->
+  <view
+    class="chat-voice-mask"
+    :class="{
+      'chat-voice-mask--on': view.stage != 'idle',
+      'chat-voice-mask--cancel': view.willCancel && view.stage == 'recording',
+      'chat-voice-mask--interactive': view.stage == 'processing' || view.stage == 'editing',
+    }"
+  >
+    <!-- 按住中：状态气泡 + 波形 -->
+    <view v-if="view.stage == 'recording'" class="chat-voice-stage">
+      <view class="chat-voice-bubble" :class="view.willCancel ? 'chat-voice-bubble--cancel' : ''">
+        <text class="chat-voice-bubble__text">{{ view.hint }}</text>
+      </view>
+      <view class="chat-voice-bubble__tail" />
+      <view class="chat-voice-wave">
+        <view class="chat-voice-baseline" />
+        <view class="chat-voice-bars">
+          <view
+            v-for="(barHeight, index) in view.barHeights"
+            :key="index"
+            class="chat-voice-bar"
+            :style="{ height: barHeight + 'px' }"
+          />
+        </view>
+      </view>
+    </view>
+    <!-- 松手识别中 -->
+    <view v-else-if="view.stage == 'processing'" class="chat-voice-stage">
+      <view class="chat-voice-bubble">
+        <text class="chat-voice-bubble__text">{{ t("Mobile.Voice.recognizing") }}</text>
+      </view>
+      <view class="chat-voice-bubble__tail" />
+    </view>
+    <!-- 识别完成：中部编辑卡（页面居中，卡下提示行 + 取消/仅发语音按钮排），
+         ✓ 大圆钮独立沉底居中（设计稿二版；轻触卡片拉键盘编辑） -->
+    <view v-else-if="view.stage == 'editing'" class="chat-voice-edit">
+      <view class="chat-voice-edit__main">
+        <!-- 编辑卡抽子组件（随行数自适应高度 + 卡下三角收在组件内）：chat.uvue 渲染
+             lambda 有 255 参数硬限，页面侧 :style 顶层引用顶破即 R8 VerifyError
+             整页加载失败（2026-11-03 实测），组件化后页面引用数净减 -->
+        <voice-draft-card
+          :model-value="view.draft"
+          :focus="view.draftFocus"
+          @update:model-value="handleDraft"
+          @focus="emitAction('focus')"
+          @blur="emitAction('blur')"
+          @cardtap="emitAction('cardtap')"
+        />
+        <text class="chat-voice-card__hint">{{ t("Mobile.Voice.tapToEdit") }}</text>
+        <view class="chat-voice-actions">
+          <view
+            class="chat-voice-action"
+            hover-class="chat-voice-action--active"
+            @click="emitAction('cancel')"
+          >
+            <svg-icon name="icon-a-Return" size="17" unit="px" color="#ffffff" />
+            <text class="chat-voice-action__text">{{ t("Mobile.Common.cancel") }}</text>
+          </view>
+          <view
+            v-if="view.showSendAudio"
+            class="chat-voice-action"
+            hover-class="chat-voice-action--active"
+            @click="emitAction('sendAudio')"
+          >
+            <svg-icon name="icon-Mic" size="17" unit="px" color="#ffffff" />
+            <text class="chat-voice-action__text">{{ t("Mobile.Voice.sendVoiceOnly") }}</text>
+          </view>
+        </view>
+      </view>
+      <view
+        class="chat-voice-confirm"
+        :class="view.confirmEnabled ? '' : 'chat-voice-confirm--disabled'"
+        hover-class="chat-voice-confirm--active"
+        @click="emitAction('confirm')"
+      >
+        <svg-icon name="icon-Check" size="29" unit="px" color="#2a8cff" />
+      </view>
+    </view>
+  </view>
+</template>
+
+<script setup lang="uts">
+  import { computed } from "vue";
+  import { emptyI18nParams, t as translateFn } from "@/utils/i18n";
+  import { ChatVoiceMaskModel } from "@/components/chat-voice-mask/chatVoiceMask.uts";
+
+  /** 不要再声明名为 Props 的 interface：编译器会让组件去实现它，model 字段就会和生成属性冲突。
+   *  类型必须是 class，interface 会被展开进 PropType，uvue 编译直接语法错误。 */
+  const props = defineProps<{
+    /** 蒙层三阶段的视图数据，会话页只传这一个对象 */
+    model: ChatVoiceMaskModel;
+  }>();
+
+  /** 类实例 prop 在模板里会变成 any，直接 model.stage 报「找不到名称」。
+   *  与 conv-row-item 的 row 桥接相同：脚本里转回类型，模板只读 view。 */
+  const view = computed<ChatVoiceMaskModel>((): ChatVoiceMaskModel => props.model as ChatVoiceMaskModel);
+
+  const emit = defineEmits<{
+    /** focus / blur / cardtap / cancel / sendAudio / confirm */
+    (e: "action", kind: string): void;
+    /** 编辑卡草稿变更 */
+    (e: "draft", value: string): void;
+  }>();
+
+  const t = (key: string): string => translateFn(key, emptyI18nParams(), "");
+
+  function emitAction(kind: string): void {
+    emit("action", kind);
+  }
+
+  function handleDraft(value: string): void {
+    emit("draft", value);
+  }
+</script>
+
+<style lang="scss" scoped>
+  /* 贴父级 .chat-page 全屏 absolute（fixed 在 App-Android 定位不稳）；
+     常驻 DOM，opacity 切换。recording 不拦截触摸，processing/editing 才拦截。 */
+  .chat-voice-mask {
+    position: absolute;
+    left: 0;
+    right: 0;
+    top: 0;
+    bottom: 0;
+    z-index: 998;
+    pointer-events: none;
+    opacity: 0;
+    background-color: rgba(17, 24, 39, 0.62);
+    transition: opacity 0.16s ease;
+  }
+
+  .chat-voice-mask--on {
+    opacity: 1;
+  }
+
+  .chat-voice-mask--cancel {
+    background-color: rgba(96, 26, 26, 0.66);
+  }
+
+  .chat-voice-mask--interactive {
+    pointer-events: auto;
+    background-color: rgba(17, 24, 39, 0.95);
+  }
+
+  .chat-voice-stage {
+    position: absolute;
+    left: 0;
+    right: 0;
+    top: 36%;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+  }
+
+  .chat-voice-bubble {
+    max-width: 76%;
+    background-color: rgba(255, 255, 255, 0.94);
+    border-radius: 12px;
+    padding: 10px 15px;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .chat-voice-bubble--cancel {
+    background-color: rgba(255, 214, 214, 0.96);
+  }
+
+  .chat-voice-bubble__text {
+    font-size: 14px;
+    line-height: 21px;
+    color: #1f2937;
+    text-align: center;
+  }
+
+  .chat-voice-bubble__tail {
+    width: 10px;
+    height: 10px;
+    background-color: rgba(255, 255, 255, 0.94);
+    transform: rotate(45deg);
+    margin-top: -5px;
+  }
+
+  .chat-voice-wave {
+    position: relative;
+    width: 100%;
+    height: 56px;
+    margin-top: 28px;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .chat-voice-baseline {
+    position: absolute;
+    left: 12%;
+    right: 12%;
+    height: 1px;
+    background-color: rgba(255, 255, 255, 0.45);
+  }
+
+  .chat-voice-bars {
+    width: 76%;
+    height: 56px;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .chat-voice-bar {
+    width: 2px;
+    margin-left: 1.5px;
+    margin-right: 1.5px;
+    border-radius: 2px;
+    background-color: #ffffff;
+    /* #ifndef APP */
+    transition: height 0.12s ease;
+    /* #endif */
+  }
+
+  .chat-voice-edit {
+    position: absolute;
+    left: 24px;
+    right: 24px;
+    top: 0;
+    bottom: 0;
+    display: flex;
+    flex-direction: column;
+    justify-content: flex-start;
+  }
+
+  .chat-voice-edit__main {
+    flex: 1;
+    min-height: 0;
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    justify-content: flex-end;
+    padding-bottom: 112px;
+    box-sizing: border-box;
+  }
+
+  .chat-voice-card__hint {
+    font-size: 12px;
+    line-height: 18px;
+    color: rgba(255, 255, 255, 0.55);
+    text-align: center;
+    margin-top: 10px;
+  }
+
+  .chat-voice-actions {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 32px;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .chat-voice-action {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    margin-left: 36px;
+    margin-right: 36px;
+  }
+
+  .chat-voice-action--active {
+    opacity: 0.6;
+  }
+
+  .chat-voice-action__text {
+    font-size: 12px;
+    line-height: 17px;
+    color: #ffffff;
+    margin-top: 4px;
+  }
+
+  .chat-voice-confirm {
+    align-self: center;
+    margin-bottom: 100px;
+    width: 72px;
+    height: 72px;
+    border-radius: 36px;
+    background-color: #ffffff;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+    padding-left: 8px;
+  }
+
+  .chat-voice-confirm--active {
+    opacity: 0.85;
+  }
+
+  .chat-voice-confirm--disabled {
+    opacity: 0.45;
+  }
+</style>

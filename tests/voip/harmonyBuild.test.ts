@@ -200,6 +200,13 @@ export default class EntryAbility extends UniEntryAbility {
     expect(project.read(`${media}/harmony.css`)).toContain('.local-video');
     expect(project.read(`${media}/ringtone.m4a`)).toBe('shared ringtone fixture');
     expect(project.read(`${media}/call-icons/microphone-off-ink.png`).length).toBeGreaterThan(0);
+    const mediaPage = project.read(`${entry}/ets/pages/NuwaxVoipMedia.ets`);
+    expect(mediaPage).toContain("const voipMediaURL = voipMediaOrigin + '/media.html'");
+    expect(mediaPage).toContain('Web({ src: voipMediaURL');
+    expect(mediaPage).toContain("name: 'NuwaxVoip', methodList: ['postMessage', 'postPiPFrame']");
+    expect(mediaPage).toContain("getRawFileContentSync('voip/' + name)");
+    expect(mediaPage).toContain('.onInterceptRequest(event => this.mediaAssetResponse(event.request.getRequestUrl()))');
+    expect(mediaPage).toContain("if (!this.proxyReloaded) { this.proxyReloaded = true; this.web.refresh() }");
     expect(abilities[0].backgroundModes).toEqual(['voip']);
     expect(source).not.toContain('HarmonyNativeVoice');
     expect(source.match(/nuwax-meeting-task-return/g)).toHaveLength(1);

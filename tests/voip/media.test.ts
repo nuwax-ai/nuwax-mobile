@@ -8,7 +8,7 @@ vi.mock('livekit-client', () => ({
     resolve!: () => void;
     state = 'connected'; remoteParticipants = new Map();
     on = vi.fn(); disconnect = vi.fn(async () => {});
-    localParticipant = { setMicrophoneEnabled: vi.fn(async () => {}), setCameraEnabled: vi.fn(async () => {}), getTrackPublication: vi.fn(), publishData: vi.fn(async () => {}) };
+    localParticipant = { setMicrophoneEnabled: vi.fn(async (enabled: boolean) => enabled ? { audioTrack: {} } : undefined), setCameraEnabled: vi.fn(async () => {}), getTrackPublication: vi.fn(), publishData: vi.fn(async () => {}) };
     constructor() { fake.rooms.push(this); }
     connect() { return new Promise<void>(resolve => { this.resolve = resolve; }); }
   },
@@ -73,6 +73,35 @@ describe('media bridge lifetime', () => {
     expect(engine.room()).toBe(fake.rooms[0]);
     expect(fake.rooms[0].localParticipant.setMicrophoneEnabled).not.toHaveBeenCalledWith(false);
     await engine.execute({ op: 'disconnect', callId: 'new' });
+  });
+
+  it.each(['web', 'android'])('joins a trackless %s peer before capture settles and reports independent device failures', async platform => {
+    const { engine, events } = await media();
+    const pending = engine.execute({ op: 'connect', protocol: 'im-voip-v1', callId: 'pc-call', peerId: '42', mediaType: 'video' });
+    await vi.waitFor(() => expect(fake.rooms).toHaveLength(1));
+    const room = fake.rooms[0];
+    let rejectMic!: (error: Error) => void;
+    room.localParticipant.setMicrophoneEnabled.mockReturnValueOnce(new Promise((_resolve, reject) => { rejectMic = reject; }));
+    room.localParticipant.setCameraEnabled.mockRejectedValueOnce(Object.assign(new Error(), { name: 'NotReadableError' }));
+    room.remoteParticipants.set('other', { identity: '1:13:web' });
+    room.resolve();
+
+    await vi.waitFor(() => expect(events).toContainEqual(expect.objectContaining({ type: 'connected', callId: 'pc-call' })));
+    expect(events.some(event => event.type === 'peerMediaReady')).toBe(false);
+    const onJoined = room.on.mock.calls.find(([type]: any[]) => type === 'participant')[1];
+    const peer = { identity: `1:42:${platform}` };
+    room.remoteParticipants.set('peer', peer);
+    onJoined(peer);
+    expect(events).toContainEqual(expect.objectContaining({ type: 'peerMediaReady', callId: 'pc-call' }));
+    await vi.waitFor(() => expect(events).toContainEqual(expect.objectContaining({ type: 'localCameraIssue', code: 'unreadable' })));
+
+    rejectMic(Object.assign(new Error(), { name: 'NotFoundError' }));
+    await pending;
+    expect(events).toContainEqual(expect.objectContaining({ type: 'localMicIssue', code: 'missing' }));
+    const [packet] = room.localParticipant.publishData.mock.lastCall;
+    expect(JSON.parse(new TextDecoder().decode(packet))).toMatchObject({ callId: 'pc-call', micIssue: 'missing', cameraIssue: 'unreadable' });
+    expect(room.disconnect).not.toHaveBeenCalled();
+    await engine.execute({ op: 'disconnect' });
   });
   it('does not acquire the microphone after a pending join is cancelled', async () => {
     const { engine, events } = await media();
@@ -264,6 +293,24 @@ describe('business-call remote departure protection', () => {
     await vi.advanceTimersByTimeAsync(1000); emit('left');
     await vi.advanceTimersByTimeAsync(1999); expect(events.some(e => e.type === 'remoteEnded')).toBe(false);
     await vi.advanceTimersByTimeAsync(1); expect(events.filter(e => e.type === 'remoteEnded')).toHaveLength(1);
+    await engine.execute({ op: 'disconnect' });
+  });
+  it('does not treat an unrelated participant as the expected caller or keep the call alive', async () => {
+    vi.useFakeTimers();
+    const { engine, events } = await media();
+    const joining = engine.execute({ op: 'connect', callId: 'call', protocol: 'im-voip-v1', peerId: '42', mediaType: 'audio' });
+    await vi.waitFor(() => expect(fake.rooms).toHaveLength(1));
+    const room = fake.rooms[0]; room.resolve(); await joining;
+    const [onJoined, onLeft] = ['participant', 'left'].map(event => room.on.mock.calls.find(([type]: any[]) => type === event)[1]);
+    const unexpected = { identity: '1:13:web' };
+    room.remoteParticipants.set('other', unexpected); onJoined(unexpected);
+    expect(events.some(event => event.type === 'peerMediaReady')).toBe(false);
+    const peer = { identity: '1:42:ios' };
+    room.remoteParticipants.set('peer', peer); onJoined(peer);
+    expect(events.some(event => event.type === 'peerMediaReady')).toBe(true);
+    room.remoteParticipants.delete('peer'); onLeft(peer);
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(events.filter(event => event.type === 'remoteEnded')).toHaveLength(1);
     await engine.execute({ op: 'disconnect' });
   });
   it('does not classify an initially empty room as a peer hanging up', async () => {

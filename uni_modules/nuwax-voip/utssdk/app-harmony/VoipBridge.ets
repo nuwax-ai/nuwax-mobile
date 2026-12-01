@@ -116,6 +116,8 @@ export class VoipBridge {
   static connected = false
   static reconnecting = false
   static peerReady = false
+  static mediaIssues: Map<string, string> = new Map()
+  static lastMediaEndReason = ''
   static microphone = true
   static speakerEnabled = false
   static audioRoute = ''
@@ -286,6 +288,9 @@ export class VoipBridge {
       VoipBridge.emit('cameraSwitching', '', undefined, '', VoipBridge.cameraSwitching)
       if (VoipBridge.connected) VoipBridge.emit('connected')
       if (VoipBridge.peerReady) VoipBridge.emit('peerMediaReady')
+      VoipBridge.emit('microphone', '', undefined, '', VoipBridge.microphone)
+      VoipBridge.emit('camera', '', undefined, '', VoipBridge.camera)
+      VoipBridge.mediaIssues.forEach((code: string, device: string) => VoipBridge.emit(device, code))
     }
   }
   static sessionQuery(encrypted: boolean): asset.AssetMap {
@@ -635,6 +640,8 @@ export class VoipBridge {
     if (!previous || previous.callId !== value.callId) {
       VoipBridge.microphone = true
       VoipBridge.camera = value.mediaType === 'video'
+      VoipBridge.mediaIssues.clear()
+      VoipBridge.lastMediaEndReason = ''
       VoipBridge.cameraSwitching = false
       VoipBridge.remoteVideo = false
       VoipBridge.speakerEnabled = false
@@ -682,7 +689,9 @@ export class VoipBridge {
       VoipBridge.pendingVideoAnswer = ''
       VoipBridge.answering = call.callId
       try {
-        const allowed = await VoipBridge.ensurePermissions(mediaType)
+        const allowed = await VoipBridge.ensurePermissions('audio')
+        if (allowed && mediaType === 'video' && run === VoipBridge.generation && VoipBridge.current?.callId === call.callId &&
+          VoipBridge.current.state === 'ringing') await VoipBridge.ensurePermissions('video')
         if (run !== VoipBridge.generation || VoipBridge.current?.callId !== call.callId || VoipBridge.current.state !== 'ringing') return
         if (systemAnswer) VoipBridge.traceIncoming(`systemAccept media=${mediaType} permission=${allowed}`, call.callId)
         if (!allowed) {
@@ -777,7 +786,8 @@ export class VoipBridge {
       await start(context, call.callId, signal, token, VoipBridge.microphone)
       return
     }
-    VoipBridge.media(JSON.stringify({ op: 'connect', protocol: call.protocol, callId: call.callId, serverUrl: credentials.serverUrl, participantToken: credentials.participantToken, mediaType: call.mediaType, microphoneEnabled: VoipBridge.microphone, cameraEnabled: VoipBridge.camera }))
+    const peerId = call.callerId === VoipBridge.configuration?.userId ? call.calleeId : call.callerId
+    VoipBridge.media(JSON.stringify({ op: 'connect', protocol: call.protocol, callId: call.callId, peerId, serverUrl: credentials.serverUrl, participantToken: credentials.participantToken, mediaType: call.mediaType, microphoneEnabled: VoipBridge.microphone, cameraEnabled: VoipBridge.camera }))
     VoipBridge.traceIncoming('mediaConnectCommandSent', call.callId)
     if (!VoipBridge.mediaForeground) VoipBridge.showMedia()
   }
@@ -833,9 +843,11 @@ export class VoipBridge {
       }
       const call = VoipBridge.current
       if (!call || event.callId !== call.callId) return
-      if (event.type === 'peerParticipantConnected' && call.callerId === VoipBridge.configuration?.userId && call.state === 'ringing') {
-        // Match PC: a remote participant joining ends the ringing phase; media-ready still gates the call clock.
-        const next = VoipBridge.parse(JSON.stringify(call)); next.version++; next.state = 'active'
+      if (event.type === 'peerParticipantConnected' && VoipBridge.business() &&
+        call.callerId === VoipBridge.configuration?.userId && call.state === 'ringing') {
+        // Stop ringback when the peer joins, while keeping the connection deadline until ready.
+        const next = VoipBridge.parse(JSON.stringify(call)); next.version++; next.state = 'connecting'
+        next.connectExpiresAt = Date.now() + 30000
         VoipBridge.adopt(next)
       }
       if (event.type === 'connected') {
@@ -855,11 +867,19 @@ export class VoipBridge {
       }
       if (event.type === 'reconnecting') VoipBridge.reconnecting = true
       if (event.type === 'peerMediaReady') VoipBridge.peerReady = true
+      if (event.type === 'microphone') VoipBridge.microphone = event.enabled === true
+      if (event.type === 'camera') VoipBridge.camera = event.enabled === true
       if (event.type === 'remoteVideo') VoipBridge.remoteVideo = event.enabled === true
       if (event.type === 'cameraSwitching') VoipBridge.cameraSwitching = event.enabled === true
       if (event.type === 'remoteEnded') { VoipBridge.finish('remoteEnded', false); return }
-      if (event.type === 'disconnected' || (event.type === 'error' && event.fatal !== false)) { VoipBridge.finish('disconnected'); return }
-      VoipBridge.emit(event.type, event.code, undefined, '', event.enabled)
+      if (event.type === 'disconnected') { VoipBridge.finish(call.state === 'active' ? 'disconnected' : 'mediaFailed'); return }
+      if (event.type === 'error' && event.fatal !== false) { VoipBridge.finish('mediaFailed'); return }
+      if (['localMicIssue', 'localCameraIssue', 'peerMicIssue', 'peerCameraIssue'].includes(event.type)) {
+        const code = event.code ?? ''
+        if (['missing', 'denied', 'unreadable', 'failed'].includes(code)) VoipBridge.mediaIssues.set(event.type, code)
+        else VoipBridge.mediaIssues.delete(event.type)
+        VoipBridge.emit(event.type, VoipBridge.mediaIssues.get(event.type) ?? '')
+      } else VoipBridge.emit(event.type, event.code, undefined, '', event.enabled)
       if (VoipBridge.current?.callId === call.callId && VoipBridge.connected && VoipBridge.peerReady && !VoipBridge.readySent) {
         VoipBridge.readySent = true
         VoipBridge.reportState(voipCall.VoipCallState.VOIP_CALL_STATE_ACTIVE, VoipBridge.nativeId, call.mediaType)
@@ -1570,8 +1590,10 @@ export class VoipBridge {
       VoipBridge.stopTask(id)
     }
     if (reason) VoipBridge.emit('localEnded', '', undefined, reason)
+    VoipBridge.lastMediaEndReason = call ? reason : ''
     VoipBridge.current = null; VoipBridge.mediaId = ''; VoipBridge.connected = false; VoipBridge.reconnecting = false; VoipBridge.peerReady = false; VoipBridge.answering = ''
     VoipBridge.cameraSwitching = false; VoipBridge.remoteVideo = false; VoipBridge.audioRoutePending = false
+    VoipBridge.mediaIssues.clear()
     VoipBridge.listeners.forEach(callback => callback())
   }
   static traceIncoming(stage: string, callId: string = ''): void {

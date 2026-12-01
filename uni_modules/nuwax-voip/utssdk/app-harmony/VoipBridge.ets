@@ -1383,8 +1383,8 @@ export class VoipBridge {
     if (!call) return
     let route = ''
     try {
-      const videoAudio = VoipBridge.videoAudioRouting
-      let type = videoAudio?.callId === call.callId ? videoAudio.currentDevice : undefined
+      const callAudio = VoipBridge.callAudioRouting
+      let type = callAudio?.callId === call.callId ? callAudio.currentDevice : undefined
       if (type === undefined) {
         const routing = audio.getAudioManager().getRoutingManager()
         const devices = routing.getPreferredOutputDeviceForRendererInfoSync({

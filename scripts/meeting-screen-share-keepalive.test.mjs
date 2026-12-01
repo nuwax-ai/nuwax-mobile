@@ -11,7 +11,9 @@ const iosBridge = read('../uni_modules/nuwax-livekit/utssdk/app-ios/MeetingRoomB
 test('Android 屏幕共享在静止时按 1 fps 重发最后一帧，并成对管理原生 buffer', () => {
   assert.match(androidProcessor, /scheduleAtFixedRate\(::emitIdleFrame, 1, 1, TimeUnit\.SECONDS\)/);
   assert.match(androidProcessor, /lastSourceFrameAtNs < IDLE_FRAME_AFTER_NS/);
-  assert.match(androidProcessor, /frame\.buffer\.retain\(\)/);
+  assert.match(androidProcessor, /val buffer = frame\.buffer\.toI420\(\)/);
+  assert.match(androidProcessor, /lastBuffer = buffer/);
+  assert.doesNotMatch(androidProcessor, /frame\.buffer\.retain\(\)/);
   assert.match(androidProcessor, /lastBuffer\?\.release\(\)/);
   assert.match(androidProcessor, /VideoFrame\(snapshot\.second, snapshot\.third, System\.nanoTime\(\)\)/);
 });

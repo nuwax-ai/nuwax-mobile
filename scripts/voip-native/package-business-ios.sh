@@ -29,6 +29,7 @@ python3 scripts/voip-native/device/prepare-ios.py
 xcodebuild -workspace "$VOIP_BUILD_DIR/VoipBusiness.xcworkspace" -scheme UniAppX -configuration Debug -destination 'generic/platform=iOS' -derivedDataPath "$VOIP_BUILD_DIR-derived" build
 VOIP_APP="$VOIP_BUILD_DIR-derived/Build/Products/Debug-iphoneos/UniAppX.app"
 if [[ -n "${NUWAX_IOS_QA_PROJECT:-}" || "${NUWAX_IOS_STANDALONE:-0}" == 1 ]]; then
+  python3 scripts/voip-native/device/embed-ios-broadcast.py "$VOIP_APP"
   python3 scripts/voip-native/verify-business-qa-ios.py
 else
   codesign --verify --deep --strict "$VOIP_APP"
@@ -44,6 +45,9 @@ VOIP_PACKAGE_PREFIX="iOS_debug"
 if [[ -n "${NUWAX_IOS_QA_PROJECT:-}" || "${NUWAX_IOS_STANDALONE:-0}" == 1 ]]; then VOIP_PACKAGE_PREFIX="Nuwax-iOS-Test"; fi
 VOIP_IPA="$VOIP_PACKAGE_PREFIX-$(date +%Y%m%d-%H%M%S).ipa"
 (cd "$VOIP_STAGE" && zip -qry "$VOIP_IPA" Payload)
+if [[ -n "${NUWAX_IOS_QA_PROJECT:-}" || "${NUWAX_IOS_STANDALONE:-0}" == 1 ]]; then
+  python3 scripts/ios-broadcast/check_package.py --ipa "$VOIP_STAGE/$VOIP_IPA"
+fi
 mv "$VOIP_STAGE/$VOIP_IPA" "$VOIP_OUT/$VOIP_IPA"
 if [[ -n "${NUWAX_IOS_QA_PROJECT:-}" || "${NUWAX_IOS_STANDALONE:-0}" == 1 ]]; then
   if [[ -n "${NUWAX_IOS_QA_PROJECT:-}" ]]; then

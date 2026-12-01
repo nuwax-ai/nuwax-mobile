@@ -3,6 +3,9 @@
 set -euo pipefail
 VOIP_REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$VOIP_REPO_ROOT"
+if [[ -z "${NUWAX_SIGNING_ENV:-}" && -f "$VOIP_REPO_ROOT/scripts/local-secrets.env" ]]; then
+  export NUWAX_SIGNING_ENV="$VOIP_REPO_ROOT/scripts/local-secrets.env"
+fi
 export NUWAX_SIGNING_ENV="${NUWAX_SIGNING_ENV:-${NUWAX_SIGNING_HOME:-$HOME/workspace/nuwax-signing}/local-secrets.env}"
 export HX_CLI="${HX_CLI:-/Applications/HBuilderX.app/Contents/MacOS/cli}"
 [[ -x "$HX_CLI" ]] || { echo 'Install HBuilderX 5.34 or set HX_CLI.' >&2; exit 1; }

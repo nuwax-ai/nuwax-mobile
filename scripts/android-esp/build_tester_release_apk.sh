@@ -112,7 +112,9 @@ trap 'rm -rf "$TESTER_RESOURCES"' EXIT
 cp -R "$ROOT_DIR/unpackage/resources/app-android" "$TESTER_RESOURCES/"
 export APP_RESOURCES_DIR="$TESTER_RESOURCES/app-android"
 python3 "$SCRIPT_DIR/set_app_resource_api_env.py" test "$APP_RESOURCES_DIR"
-export NUWAX_ANDROID_VOIP_RELEASE_ORIGIN=https://testagent.xspaceagi.com
+# 测试域名只作为登录默认值，切换站点后继续使用原生 VoIP 和 vivo 来电接收器。
+export NUWAX_ANDROID_VOIP_RELEASE_ORIGIN=""
+export NUWAX_ANDROID_VIVO_VOIP=1
 
 # ---------- [2/4] Release 出包 ----------
 step 2 4 "出 Release 包（无 HX debug-server，assembleRelease）"

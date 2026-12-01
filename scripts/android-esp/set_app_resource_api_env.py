@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import re
 from pathlib import Path
 
 
@@ -10,6 +11,7 @@ ENDPOINTS = {
     "test": "https://testagent.xspaceagi.com",
     "production": "https://agent.nuwax.com",
 }
+DEFAULT_ASSIGNMENT = re.compile(r'^([ \t]*DEFAULT_API_BASE_URL[ \t]*=[ \t]*)"([^"]+)"', re.MULTILINE)
 
 
 def main() -> None:
@@ -29,24 +31,13 @@ def main() -> None:
         raise SystemExit(f"✗ 找不到 Android appResource 源码: {source}")
 
     text = source.read_text()
-    known_count = sum(text.count(endpoint) for endpoint in ENDPOINTS.values())
-    if known_count == 0:
-        raise SystemExit("✗ appResource 中未找到已知 API 地址，拒绝生成环境不明的 APK")
-
+    assignments = list(DEFAULT_ASSIGNMENT.finditer(text))
+    if len(assignments) != 1 or assignments[0].group(2) not in ENDPOINTS.values():
+        raise SystemExit("✗ appResource 中应有一处已知的默认 API 地址赋值")
     expected = ENDPOINTS[args.environment]
-    for endpoint in ENDPOINTS.values():
-        text = text.replace(endpoint, expected)
-    source.write_text(text)
-
-    if expected not in text:
-        raise SystemExit(f"✗ appResource API 环境写入失败: {expected}")
-    unexpected = [
-        endpoint
-        for name, endpoint in ENDPOINTS.items()
-        if name != args.environment and endpoint in text
-    ]
-    if unexpected:
-        raise SystemExit(f"✗ appResource 仍包含非目标 API 地址: {unexpected}")
+    # 仅替换登录默认地址，推送环境识别和云函数路由仍需要两个业务域名。
+    start, end = assignments[0].span(2)
+    source.write_text(text[:start] + expected + text[end:])
     print(f"✓ Android appResource API 环境={args.environment}: {expected}")
 
 

@@ -93,9 +93,10 @@ if __name__ == "__main__":
     config_path = os.environ.get("NUWAX_ANDROID_UNIPUSH_CONFIG")
     qa_path = os.environ.get("NUWAX_ANDROID_QA_PROJECT")
     release_origin = os.environ.get("NUWAX_ANDROID_VOIP_RELEASE_ORIGIN")
+    vivo_voip = os.environ.get("NUWAX_ANDROID_VIVO_VOIP") == "1"
     if enabled and release_origin:
         raise SystemExit("Android VoIP release origin cannot be combined with the device test host")
     configure_qa_manifest(project, Path(qa_path) if qa_path else None, release_origin)
     configure_test_host(project, enabled)
-    configure(project, Path(config_path) if config_path else None, enable_vivo_voip=bool(qa_path or release_origin))
+    configure(project, Path(config_path) if config_path else None, enable_vivo_voip=vivo_voip or bool(qa_path or release_origin))
     configure_resources(project, Path(qa_path) if qa_path else Path(__file__).resolve().parents[3])

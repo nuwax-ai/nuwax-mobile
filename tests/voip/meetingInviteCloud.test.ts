@@ -51,15 +51,23 @@ function fixture() {
 }
 
 describe('App meeting invitation cloud entry', () => {
-  it('requires a login and accepts HTTP requests in the test cloud only', async () => {
+  it('requires a login and routes each cloud space to its own IM origin', async () => {
     const { doRequest, request } = fixture();
     const body = { meetingAction: 'send' };
     expect(readMeetingRequest({ httpMethod: 'POST', body: JSON.stringify(body) })).toEqual(body);
     expect(readMeetingRequest({ httpMethod: 'POST', body: '{"type":"voip"}' })).toBeNull();
     expect(readMeetingRequest({ body: JSON.stringify(body) })).toBeNull();
-    expect((await doRequest('sender', body, 'other-space')).errCode).toBe(503);
-    expect(request).not.toHaveBeenCalled();
-    expect((await doRequest('random', body)).errCode).toBe(401);
+    vi.stubEnv('NUWAX_IM_ORIGIN', '');
+    try {
+      expect((await doRequest('random', body)).errCode).toBe(401);
+      expect((await doRequest('random', body, 'env-00jy6ydc5dxi')).errCode).toBe(401);
+      expect(request.mock.calls.map(([url]) => url)).toEqual([
+        'https://testagent.xspaceagi.com/api/instant-message/users/me',
+        'https://agent.nuwax.com/api/instant-message/users/me',
+      ]);
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it('binds the iPhone only after proof arrives through the destination CID', async () => {

@@ -245,6 +245,7 @@ object VoipBridge {
             }
             "overlay" -> Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, packageUri)
             "fullScreen" -> Intent(Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT, packageUri)
+            "ringer" -> return startSettings(ctx, Intent(Settings.ACTION_SOUND_SETTINGS))
             "background" -> return startSettings(ctx, Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, packageUri))
             else -> return false
         }

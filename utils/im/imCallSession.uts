@@ -6,6 +6,9 @@ import { isNativeImVoipEnabled, isVoipBusy, showNativeMediaHint } from "@/featur
 import { isAppInBackground } from "@/utils/appLifecycle.uts";
 import { hideHandledMeetingInviteBanner, showMeetingInviteBanner } from "@/utils/im/meetingInviteBanner";
 import { getMyUserIdSync } from "@/utils/imNoticeBar";
+import { apiImWhoami } from "@/servers/im";
+import { apiResData } from "@/utils/apiResponse";
+import { getImSessionStamp } from "@/utils/im/imSessionScope";
 import { t } from "@/utils/i18n";
 import { objectI18nParams } from "@/utils/i18nParams";
 // #ifdef APP-HARMONY
@@ -92,12 +95,29 @@ function showForegroundMeetingInvite(banner: UTSJSONObject): void {
 /**
  * 多端去重：A 多处登录时给 B 拨号/发会议邀请，服务端扇出只排除发起端，
  * 会送到 A 的其它设备。发送者＝我且对端不是我自己 ⇒ 是我自己别的设备发出的回声。
- * 自呼（对端＝我）保留响铃；信息不足时保守放行。
+ * 自呼（对端＝我）保留响铃；身份信息不完整时拒绝展示，不能把未核实的同步消息当成来电。
  */
 export function isIncomingCallForMe(senderId: string, myUserId: string, peerUserId: string): boolean {
-  if (senderId.length == 0 || myUserId.length == 0) return true;
+  if (senderId.length == 0 || myUserId.length == 0) return false;
   if (senderId != myUserId) return true;
   return peerUserId.length > 0 && peerUserId == myUserId;
+}
+
+/**
+ * H5 冷启动或刚登录时，账号横幅缓存可能晚于第一条 WS 消息。来电判断不能在缓存为空时
+ * fail-open；用 IM 的 /users/me 补一次权威身份，并用会话戳阻止切账号后的迟到响应开页面。
+ */
+async function resolveIncomingUserId(stamp: string): Promise<string> {
+  const cached = getMyUserIdSync();
+  if (cached.length > 0) return cached;
+  try {
+    const response = await apiImWhoami();
+    if (stamp != getImSessionStamp()) return "";
+    const data = apiResData<UTSJSONObject>(response) as UTSJSONObject | null;
+    return data != null ? `${data["userId"] ?? ""}` : "";
+  } catch (_error) {
+    return "";
+  }
 }
 
 function copySession(): ImCallSession {
@@ -144,6 +164,35 @@ function parseBody(raw: any | null): UTSJSONObject | null {
     }
   }
   return raw as UTSJSONObject;
+}
+
+async function handleVoipMessage(obj: UTSJSONObject): Promise<void> {
+  const body = parseBody(obj["body"]);
+  if (body == null) return;
+  const stamp = getImSessionStamp();
+  const senderId = readString(obj, "senderId");
+  const myUserId = await resolveIncomingUserId(stamp);
+  if (stamp != getImSessionStamp() || !isIncomingCallForMe(senderId, myUserId, "")) return;
+  const callId = readString(body, "callId");
+  const roomName = readString(body, "roomName");
+  const mediaType = readString(body, "mediaType").toLowerCase();
+  if (callId.length == 0 || roomName.length == 0 || (mediaType != "audio" && mediaType != "video")) return;
+  if (heard.has(callId) || session.callId == callId) return;
+  heard.add(callId);
+  if (session.phase != "idle" && session.phase != "ended") return;
+  session = new ImCallSession();
+  session.phase = "incoming";
+  session.direction = "in";
+  session.callId = callId;
+  session.msgId = readString(obj, "msgId");
+  session.convId = readString(obj, "convId");
+  session.mediaType = mediaType;
+  session.roomName = roomName;
+  session.peerName = readString(obj, "senderName");
+  session.peerAvatar = readString(obj, "senderAvatar");
+  session.startedAt = Date.now();
+  changed();
+  openCallPage();
 }
 
 const onMessageReceived = (payload: any): void => {
@@ -205,30 +254,8 @@ const onMessageReceived = (payload: any): void => {
     return;
   }
   if (msgType != "voip" || isNativeImVoipEnabled()) return;
-  const body = parseBody(obj["body"]);
-  if (body == null) return;
-  // 自己其它设备拨出的通话回声不弹来电页；原生通道已按 sender==user 过滤。
-  if (!isIncomingCallForMe(readString(obj, "senderId"), getMyUserIdSync(), "")) return;
-  const callId = readString(body, "callId");
-  const roomName = readString(body, "roomName");
-  const mediaType = readString(body, "mediaType").toLowerCase();
-  if (callId.length == 0 || roomName.length == 0 || (mediaType != "audio" && mediaType != "video")) return;
-  if (heard.has(callId) || session.callId == callId) return;
-  heard.add(callId);
-  if (session.phase != "idle" && session.phase != "ended") return;
-  session = new ImCallSession();
-  session.phase = "incoming";
-  session.direction = "in";
-  session.callId = callId;
-  session.msgId = readString(obj, "msgId");
-  session.convId = readString(obj, "convId");
-  session.mediaType = mediaType;
-  session.roomName = roomName;
-  session.peerName = readString(obj, "senderName");
-  session.peerAvatar = readString(obj, "senderAvatar");
-  session.startedAt = Date.now();
-  changed();
-  openCallPage();
+  // H5/非原生通道必须先核实当前账号；同账号其它设备拨出的回声不得打开来电页。
+  void handleVoipMessage(obj);
 };
 
 const onCustomEvent = (payload: any): void => {

@@ -35,6 +35,9 @@ internal object VoipCallPolicy {
     fun shouldOpenBackgroundCallUi(mediaType: String): Boolean =
         mediaType == "audio" || mediaType == "video"
 
+    fun useNotificationFullScreen(locked: Boolean, allowedBySystem: Boolean, allowedByVendor: Boolean): Boolean =
+        locked && allowedBySystem && allowedByVendor
+
     fun answerMediaType(invited: String, requested: String?): String =
         if (invited == "video" && (requested == null || requested == "video")) "video" else "audio"
 

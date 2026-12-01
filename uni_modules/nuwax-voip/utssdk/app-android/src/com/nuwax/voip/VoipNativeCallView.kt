@@ -61,6 +61,7 @@ internal class VoipNativeCallView(
     private val local = VoipBridge.createVideoView(context, true)
     private var localPrimary = false
     private var displayedCallId = ""
+    private var videoTextShadow = false
     private val previewTouch = View(context).apply {
         isFocusable = true
         setOnClickListener {
@@ -246,6 +247,7 @@ internal class VoipNativeCallView(
         }
         val incoming = value.optBoolean("incoming")
         val meeting = value.optString("scene") == "meeting"
+        updateVideoTextShadow(hasVideo && !meeting)
         minimizeText.text = VoipBridge.label(if (meeting) "meetingMinimize" else "minimize")
         (minimizeText.parent as? View)?.contentDescription = minimizeText.text
         val active = value.optString("state") == "active" && value.optBoolean("mediaReady")
@@ -342,6 +344,20 @@ internal class VoipNativeCallView(
                 switchCamera.isEnabled = cameraOn && !value.optBoolean("cameraSwitching")
             }
         }
+    }
+
+    private fun updateVideoTextShadow(enabled: Boolean) {
+        if (videoTextShadow == enabled) return
+        videoTextShadow = enabled
+        for (text in arrayOf(kind, minimizeText, name, status)) text.setVideoTextShadow(enabled)
+        for (control in arrayOf(reject, audio, video, videoMicrophone, camera, switchCamera, videoSpeaker, videoHangup)) {
+            control.setCaptionShadow(enabled)
+        }
+    }
+
+    private fun TextView.setVideoTextShadow(enabled: Boolean) {
+        val radius = if (enabled) 4f * resources.displayMetrics.density else 0f
+        setShadowLayer(radius, 0f, 0f, Color.argb(217, 0, 0, 0))
     }
 
     /**
@@ -483,6 +499,10 @@ internal class VoipNativeCallView(
         override fun setEnabled(enabled: Boolean) {
             super.setEnabled(enabled)
             alpha = if (enabled) 1f else 0.55f
+        }
+
+        fun setCaptionShadow(enabled: Boolean) {
+            caption.setVideoTextShadow(enabled)
         }
 
         fun update(labelKey: String, iconName: String = defaultIcon, color: Int = NEUTRAL, selected: Boolean = false) {

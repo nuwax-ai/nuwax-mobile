@@ -7,8 +7,7 @@ import { VOIP_VENDOR_CALL_REVIEW_KEY, restoreInstallScopedStorage, snapshotInsta
 
 describe("Android vendor call settings", () => {
   it.each([
-    ["Xiaomi", ""], ["", "Redmi"], ["HUAWEI", ""], ["HONOR", ""],
-    ["OPPO", ""], ["", "realme"], ["vivo", ""], ["", "iQOO"],
+    ["Xiaomi", ""], ["", "Redmi"], ["", "POCO"],
   ])("requires both manual checks for %s %s", (manufacturer, brand) => {
     const steps = vendorCallPermissionSteps(manufacturer, brand, false, false);
     expect(steps.map((step) => [step.id, step.ready, step.manual])).toEqual([
@@ -20,12 +19,24 @@ describe("Android vendor call settings", () => {
     const steps = vendorCallPermissionSteps("Xiaomi", "", true, false);
     expect(steps.map((step) => step.ready)).toEqual([true, false]);
     expect(steps[0].description).toBe("Mobile.Voip.setupVendorPopupXiaomi");
-    expect(vendorCallPermissionSteps("HUAWEI", "", true, true).map((step) => step.ready)).toEqual([true, true]);
   });
 
-  it("does not invent vendor switches on unrelated Android devices", () => {
-    expect(vendorCallPermissionSteps("Google", "Pixel", false, false)).toEqual([]);
-    expect(vendorCallPermissionSteps("", "", false, false)).toEqual([]);
+  it.each([
+    ["vivo", "", "Vivo"], ["", "iQOO", "Vivo"],
+    ["HUAWEI", "", "Other"], ["HONOR", "", "Other"], ["OPPO", "", "Other"],
+    ["", "OnePlus", "Other"], ["", "realme", "Other"],
+  ])("includes the applicable manual checks for %s %s", (manufacturer, brand, copy) => {
+    const steps = vendorCallPermissionSteps(manufacturer, brand, false, true);
+    expect(steps.map((step) => [step.id, step.description, step.ready, step.manual])).toEqual([
+      ["vendorPopup", `Mobile.Voip.setupVendorPopup${copy}`, false, true],
+      ["vendorLockScreen", `Mobile.Voip.setupVendorLock${copy}`, true, true],
+    ]);
+  });
+
+  it.each([
+    ["Google", "Pixel"], ["Samsung", "Galaxy"], ["", ""],
+  ])("omits OEM-specific checks for %s %s", (manufacturer, brand) => {
+    expect(vendorCallPermissionSteps(manufacturer, brand, true, true)).toEqual([]);
   });
 });
 
@@ -36,7 +47,8 @@ it("includes vendor checks in the overall Android call alert list", () => {
   runInNewContext(code, {
     module, exports: module.exports, UTSJSONObject, uni,
     require: (name: string) => {
-      if (name === "@/uni_modules/nuwax-voip") return { getVoipPresentationStatus: () => "{}" };
+      if (name === "android.os.Build") return { BRAND: "iQOO" };
+      if (name === "@/uni_modules/nuwax-voip") return { getVoipPresentationStatus: () => '{"supported":true}' };
       if (name === "@/utils/push/pushBackgroundStatus") return { readBackgroundRestricted: () => ({ supported: true, restricted: false }) };
       if (name === "@/utils/push/vendorCallPermissionPolicy") return { readVendorCallSettingsReview, vendorCallPermissionSteps };
       throw new Error(`Unexpected dependency: ${name}`);
@@ -61,6 +73,13 @@ it("includes vendor checks in the overall Android call alert list", () => {
 
   status["vendorPopup"] = true;
   expect(module.exports.androidCallAlertSteps(status).find((step: { id: string }) => step.id === "vendorPopup")).toMatchObject({ ready: true, manual: false });
+
+  // A brand from Android still identifies the vendor when the bridge omits the manufacturer.
+  const brandOnlyStatus = module.exports.readAndroidCallPresentation();
+  expect(module.exports.androidCallAlertSteps(brandOnlyStatus)).toEqual(expect.arrayContaining([
+    expect.objectContaining({ id: "vendorPopup", description: "Mobile.Voip.setupVendorPopupVivo", ready: false, manual: true }),
+    expect.objectContaining({ id: "vendorLockScreen", description: "Mobile.Voip.setupVendorLockVivo", ready: false, manual: true }),
+  ]));
 });
 
 describe("manual vendor setting confirmations", () => {

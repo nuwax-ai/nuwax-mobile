@@ -2,7 +2,7 @@
 
 女娲个人版使用旧版 Bugly 异常上报。Android SDK 固定为 `com.tencent.bugly:crashreport:4.1.9.7`，覆盖 Java/Kotlin、原生崩溃和 ANR。iOS SDK 固定为 `2.7.1.1`，覆盖原生崩溃。SDK 版本与接入 API 参见 [Android 指南](https://bugly.qq.com/docs/user-guide/instruction-manual-android/?v=1.0.0)和 [iOS 指南](https://bugly.qq.com/docs/user-guide/instruction-manual-ios/?v=1.0.0)。
 
-**本次集成仅支持 Android 和 iOS。** HarmonyOS NEXT 的插件元数据明确标记为不支持，构建时排除 Bugly 原生实现与设置入口。鸿蒙冷启动只记录一次本地信息日志 `[CrashDiagnostics] init_skipped platform=app-harmony reason=unsupported_platform`，无 Bugly 初始化、授权读写或网络上报。
+**本次集成仅支持 Android 和 iOS。** HarmonyOS NEXT 的插件元数据明确标记为不支持，构建时排除 Bugly 原生实现与设置入口。鸿蒙冷启动只记录一次本地信息日志 `[CrashDiagnostics] init_skipped platform=app-harmony reason=unsupported_platform`，无 Bugly 初始化、授权读写或网络上报。鸿蒙故障验收走 [华为 APMS 与真机日志](./harmony-apms.md)。
 
 ## 项目配置和授权
 

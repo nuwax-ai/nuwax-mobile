@@ -13,7 +13,8 @@ const kits = vi.hoisted(() => ({
   createAVPlayer: vi.fn(), getRingerMode: vi.fn(),
   requestSuspendDelay: vi.fn(), cancelSuspendDelay: vi.fn(),
 }));
-vi.mock('BuildProfile', () => ({ default: { DEBUG: true } }));
+const buildProfile = vi.hoisted(() => ({ DEBUG: true }));
+vi.mock('BuildProfile', () => ({ default: buildProfile }));
 vi.mock('@kit.AbilityKit', () => ({
   bundleManager: {
     BundleFlag: { GET_BUNDLE_INFO_DEFAULT: 0 },
@@ -107,6 +108,7 @@ function session(userId: string) {
 }
 
 beforeEach(() => {
+  buildProfile.DEBUG = true;
   if (VoipBridge.expiry >= 0) clearTimeout(VoipBridge.expiry);
   VoipBridge.expiry = -1; VoipBridge.mediaId = ''; VoipBridge.nativeId = ''; VoipBridge.connected = false; VoipBridge.readySent = false;
   VoipBridge.peerReady = false;
@@ -329,6 +331,22 @@ describe('Harmony system call cold start', () => {
     VoipBridge.initialize(config);
   };
   const meetingConfig = { ...config, apiBaseUrl: 'https://testagent.xspaceagi.com' };
+  it('enables business calls in release and checks the push environment', () => {
+    buildProfile.DEBUG = false;
+    VoipBridge.initialize(config);
+    expect(VoipBridge.configuration).toBeNull();
+    VoipBridge.initialize({
+      ...config, apiBaseUrl: 'https://agent.nuwax.com', development: false,
+      businessEnabled: true, pushBusinessEnvironment: 'production',
+    });
+    expect(VoipBridge.business()).toBe(true);
+    expect(VoipBridge.pushInvitation(JSON.stringify(invite({
+      scene: 'meeting', inviteId: 'production-meeting', pushEnvironment: 'production',
+    })))).not.toBeNull();
+    expect(VoipBridge.pushInvitation(JSON.stringify(invite({
+      scene: 'meeting', inviteId: 'test-meeting', pushEnvironment: 'test',
+    })))).toBeNull();
+  });
   const meetingPush = () => push({ scene: 'meeting', inviteId: 'qa-meeting', roomName: 'untrusted-room', passcode: '4321' });
   const meetingMessage = () => ({
     convId, msgId, msgType: 'meeting_invite', senderId: 'bob', sendTime: Date.now(),
@@ -675,7 +693,7 @@ describe('Harmony system call cold start', () => {
     await vi.waitFor(() => expect(media).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
       callId, state: 'connecting', mediaType: 'video',
     })));
-    expect(permission).toHaveBeenCalledExactlyOnceWith('video');
+    expect(permission.mock.calls).toEqual([['audio'], ['video']]);
   });
 
   it('does not request camera access when the caller cancels before the window is ready', async () => {

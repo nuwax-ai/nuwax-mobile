@@ -1,0 +1,400 @@
+# 蒸汽（Vapor）模式规则清单
+
+> 适用：`feat/nuwa-zhuoda-2026.12-vapor` 及后续所有 vapor 线，特别是 `feat-2026.11`（主线 VDOM）合入后的全量代码批量修复。
+> 配套审计脚本：[scripts/vapor/audit-vapor-rules.mjs](../../scripts/vapor/audit-vapor-rules.mjs)（规则编号一一对应）。
+> 上一代规约（仍有效，本文引用不重复展开）：[vapor-scss-flatten-rules.md](vapor-scss-flatten-rules.md)、[vapor-known-issues.md](vapor-known-issues.md)、[vapor-tech-debt.md](vapor-tech-debt.md)。
+
+**三个来源**（每条规则均已标注）：
+
+- **A 官方蒸汽模式规则**：权威依据。本地知识库 `HBuilderX/plugins/hbuilderx-ai-chat/uni-agent/knowledges/uni-app-x/docs/app-vapor.md`（与在线 https://doc.dcloud.net.cn/uni-app-x/app-vapor.html 同源）、`css/common/selector.md`、`css/common/style-isolation.md`、`page.md`、`collocation/manifest.md`、`component/scroll-view.md`、`component/swiper.md`、`release.md`；迁移 skill `skills/migrate-uniappx-vdom-to-vapor/SKILL.md`。本机 HBuilderX 5.34.2026102909；旧 vapor 线改造时为 5.23/5.24。
+- **B 旧 vapor 线已定规约**：`feat/nuwa-zhuoda-2026.07-vapor` 2026-08 改造沉淀，出处为上列 docs/vapor 文档与配套提交。
+- **C 本次固化/补充**：本次梳理从旧线提交抽样固化、对主线预扫发现的新模式、以及工程约束。
+
+**确定程度**：
+
+- ✅ 已由官方文档确认（权威，直接照做）
+- 🔧 来自旧 vapor 线实践（真机/UI 走查验证过，官方文档未覆盖或不写明细）
+- ⏳ 待编译验证（结论可疑或依赖 HX 版本，批量修复前先跑一次编译核对）
+
+---
+
+## ① 一页速查表
+
+| 编号 | 一句话规则 | 来源 | 确定程度 | 自动检测 |
+|---|---|---|---|---|
+| V01 | 页面/组件只用组合式 API（`<script setup>`），禁选项式 `export default` | A | ✅ | 自动（error） |
+| V02 | 禁 `mixins`，抽成 composable 合并进 setup | A | ✅ | 自动（error） |
+| V03 | 选择器只认单 class 与分组：后代/子代/兄弟/标签/id/属性选择器运行时**整条静默丢弃** → BEM/hoist | A | ✅ | 自动（error） |
+| V04 | 复合选择器 `.a.b`、`&.x` 同样整条丢弃 → BEM 变体单类（R3） | A | ✅ | 自动（error） |
+| V05 | 伪类/伪元素（`:hover/:active/:last-child/:focus-within/::before`…）整条丢弃 → 条件状态类 / hover-class / unicode 直显；`:hover/:active` 可接受丢弃 | A | ✅（修法 🔧） | 自动（error） |
+| V06 | 样式隔离 2.0：组件默认 `isolated`，依赖全局样式的组件必须 `defineOptions({ styleIsolation: 'app' })` | A | ✅ | 近似（warn） |
+| V07 | `scroll-x`/`scroll-y` 已废弃，vapor 被忽略 → 用 `direction`（横滚 `direction="horizontal"`）与 `bounces` | A | ✅ | 自动（error） |
+| V08 | scroll-view/swiper 等布尔属性默认值 true→false 翻转，一律显式 `:attr="true"` | A | ⏳（官方无明细清单） | 人工 |
+| V09 | `list-item` 的 v-for 必须带 `:key`；list-item/list-view 同文件；仅第一个带 `:key` 的 v-for 复用，其余降级 view | A | ✅ | 部分（`:key` 自动） |
+| V10 | uvue 页面/纯 uts 文件禁 `java.*`/`android.*`/`UTSAndroid`/`UTSiOS` → 下沉 uts 插件（`uni_modules/*/utssdk/` 内不受限） | A | ✅ | 自动（error） |
+| V11 | uts 兼容模式组件不再支持；`uni-loading`→内置 `loading`、`uni-popup`→`page-container` | A | ✅ | 部分（标签自动） |
+| V12 | manifest 三件套：`uni-app-x.vapor:true` + `styleIsolationVersion:"2"` + `vapor-render-target:"bytecode"` | A | ✅ | 自动（error） |
+| V13 | 双模（vapor+VDOM）共存的插件/文件用条件编译 `#ifdef VUE3-VAPOR` 分支 | A | ✅ | 人工 |
+| V14 | 最低系统版本：Android 6.0+（target 36）/ iOS 15+ / 鸿蒙 API 20+ | A | ✅ | 人工 |
+| V15 | Web/小程序仍按 VDOM 运行：评审时勿把 App 端 vapor 行为套用到 H5，反之亦然 | A | ✅ | 人工 |
+| V16 | 视图层（template/style）编译为字节码/机器码；业务代码进 `app-service.js`，不落 .kt；改样式后必须重导资源 | A | ✅ | 人工 |
+| V17 | Element API 无 Drawable（`getDrawableContext` 未实现，官方 TODO）→ 业务代码禁 lime 组件（`<l-*>`、`lime-*` import） | A（禁令 🔧） | ✅ | 自动（error） |
+| V18 | vapor App 端页面默认可滚动（与 web/小程序拉齐）：删掉旧「条件编译包一层 scroll-view」写法 | A | ✅ | 人工 |
+| V19 | SCSS 反嵌套按 R1–R6 细则手动逐文件执行（不上批量脚本）；违规由 V03/V04 检出 | B | 🔧 | 方法论（人工） |
+| V20 | 多行属性 `v-if="` 换行写条件 vapor 不求值（整段不渲染）→ 压单行或抽 script 函数 | B | 🔧（5.34 待复验） | 自动（error） |
+| V21 | `<text>` 内嵌 `<text v-if>` 丢外层文本 → 内联表达式或拆兄弟节点 | B | 🔧（5.34 部分修复，仍规避） | 自动（error） |
+| V22 | 薄壳页（模板仅一个子组件作页面根）：组件根在 APP 分支加 `flex: 1` | B | 🔧 | 人工 |
+| V23 | 页面根显式 `background-color: #ffffff`（vapor 默认页背景非白） | B | 🔧 | 人工 |
+| V24 | web-view：`createWebviewContext().evalJS` 在 vapor 缺失 → 优先元素级 `UniWebViewElement.evalJS`，context 仅作 VDOM 回退 | B | 🔧 | 自动（error） |
+| V25 | reactive 数组元素属性修改不触发重渲染 → `splice(0, len, next)` 整体替换 | B | 🔧 | 人工 |
+| V26 | iconfont：组件内 `<text class="iconfont">` 必须 `font-family` 内联（或 defineOptions 放开全局） | B | 🔧 | 近似（warn） |
+| V27 | `<swiper-item>` 禁止被 `<template v-for>` 包裹（断 provide/inject → 启动期 NPE）；v-for 直接上 swiper-item | C | 🔧 | 自动（error） |
+| V28 | vapor Android 入口 Activity 是 `io.dcloud.uniappxv.UniAppActivity`（VDOM 为 `io.dcloud.uniapp.UniAppActivity`）；影响 push-send 华为角标 `class` 等 | C | 🔧 | 自动（error） |
+| V29 | 工具链：Java 17（JVM target 17）/ minSdk 23 / targetSdk 36 | C | 🔧 | 人工 |
+
+---
+
+## ② 每条规则详细说明
+
+### A 组 · 官方蒸汽模式规则
+
+#### V01 仅组合式 API
+
+vapor 的 vue 框架只支持 `<script setup>` 组合式；选项式（`export default { data() ... }`）不被支持。
+
+反例（主线 `components/agent-intervention/mcp-ask-question-card/mcp-ask-question-card.uvue`、`App.uvue` 均为选项式）：
+
+```vue
+<script>
+export default {
+  data() { return { visible: false } }
+}
+</script>
+```
+
+正例（vapor 线 `components/svg-icon/svg-icon.uvue`）：
+
+```vue
+<script setup lang="uts">
+const sizeNum = ref<number>(32)
+</script>
+```
+
+转换要点（迁移 skill 约束）：只加必要的 `setup`，不自动加 `lang`；watcher 保留 source/deep/immediate/清理逻辑；页面生命周期（onLoad/onShow…）不能机械替换成组件生命周期。第三方 uni_modules（uni-icons、lime-button 等）里的选项式同样要在合并时升级或移除。
+
+#### V02 禁 mixin
+
+`mixins: [...]` 直接去掉，把 mixin 的 data/computed/watch/methods/生命周期合并进当前组件组合式代码，或抽普通 composable。`uniCloud.mixinDatacom` 改组合式：`defineProps({...uniCloud.datacomProps})` + `uniCloud.useDatacom(props)`（HX 5.32+）。
+
+#### V03 关系选择器整条丢弃（BEM/hoist）
+
+运行时只认 **单 class 选择器** 与 **分组选择器**（`.a, .b`）。以下全部**整条静默丢弃**（不是告警，是直接失效）：后代 `.a .b`、子代 `.a > .b`、兄弟 `.a + .b` / `.a ~ .b`、标签 `view`、id `#x`、属性 `[type=text]`（`page` 选择器除外，全平台支持）。SCSS 是编译期方案本身可用，但嵌套编出的就是后代选择器 → 照丢。
+
+修复按 R1–R6（V19）执行：同名唯一就 hoist 顶层单类（R1，默认策略，模板零改动）；融合 amp `&__x` 展开即单类、合规（R2）；同名撞色才 BEM 改名并同步模板（R3）。
+
+反例（主线 `subpackages/pages/login/components/login-form/login-form.uvue`，审计 1107–1202 行一片嵌套）：
+
+```scss
+.login-panel {
+  .login-segmented { ... }
+  .login-fields { .clear-btn { ... } }   /* 编出 .login-fields .clear-btn，丢 */
+}
+```
+
+正例（vapor 线 `pages/index/home-content/home-content.uvue` 的反嵌套范式）：
+
+```scss
+.conv-item { background: #fff; padding: 0 32rpx; }
+.conv-item-inner { padding: 24rpx 0; }
+.conversation-title { font-size: 30rpx; }
+```
+
+补充（官方 selector.md）：只支持「CSS 声明的多个选择器中最后一个规则的变更对 DOM 的更新」——动态改父级 class 不会刷新后代样式，动态 class 绑在目标元素自己身上。
+
+#### V04 复合选择器丢弃
+
+`.a.b`、`&.is-active`、`view.foo`、`#id.x` 编译出的复合选择器整条丢弃。旧线已把业务代码清完（HEAD 扫描业务 0 残留），主线合入后重新出现 51 个业务文件。拆法见 R3：按变体改名 `.diff-line-added` / `.line-number-added`（`components/diff-list-view/components/diff-content-view/diff-content-view.uvue` 是现成样板，commit `30ab74f24`）。
+
+#### V05 伪类/伪元素丢弃
+
+`:last-child`、`:first-child`、`:hover`、`:active`、`:focus`、`:focus-within`、`::before/::after` 全部丢弃。处理分层（旧线规约 R6）：
+
+- **功能性静态伪类**（`:last-child` 去末项间距、`:focus-within` 聚焦边框）→ 模板条件状态类。
+  正例（commit `320269e12`，login-form）：
+
+  ```html
+  <input ... @focus="phoneFocused = true" @blur="phoneFocused = false" />
+  <view class="phone-input-wrapper" :class="{ 'phone-input-wrapper--focus': phoneFocused }">
+  ```
+
+  ```scss
+  .phone-input-wrapper--focus { border-color: #5147ff; background-color: #ffffff; }
+  ```
+
+  `:last-child` 同理转 `--last` 状态类（commit `cc26b603f`，范式 `.msg-list-item--last`）。
+- **触摸态**（`:hover`/`:active`）：移动端无意义，**接受丢弃**，保留在 SCSS 里给 H5 用；点击态需求用 `hover-class` 属性。
+- **伪元素**：字体图标改 unicode 直显（`<text class="iconfont">{{ unicode }}</text>`）；`::placeholder` 用 `placeholder-class`。
+
+注意：`:hover/:active` 残留会让 V05 永远非零，这是**设计内**的；批量修复时用 `--ignore V05` 看其余，或对 V05 逐条人工分类。
+
+#### V06 样式隔离 2.0 与 defineOptions
+
+vapor 强制样式隔离策略 2.0：组件默认 `isolated`，全局（App.uvue）与页面的同名 class **不透传**进组件。凡组件依赖全局工具类（`.h-full/.flex/.flex-1/.relative`…）或全局 `.iconfont` 字体的，必须放开：
+
+```uts
+// vapor styleIsolation 2.0 默认 isolated，放开接收全局样式（工具类/iconfont 等全局 class）
+defineOptions({ styleIsolation: 'app' });
+```
+
+判断标准（旧线 §9.0，commit `d1486aeb` 一次放开 88 个组件）：组件模板用了「自己 style 里没定义」的全局类 → 加 `'app'`；还需要页面级样式 → 升 `'app-and-page'`；App.uvue 应用根与无全局类的纯模板组件不加。官方无项目级开关，只能逐组件。外部定制子组件样式走 `externalClasses`（见 style-isolation.md），不要靠放开隔离兜底。
+
+#### V07 scroll-x/scroll-y 废弃 → direction
+
+vapor 下 `scroll-x`/`scroll-y` 被忽略（编译告警 `Property 'scroll-y' is not supported on '<scroll-view>'`；HX 5.34 文档已标废弃，Vapor 列为 x）。统一改：
+
+```html
+<!-- ❌ 主线写法（21 处） -->
+<scroll-view scroll-x="true" scroll-y="false">
+<!-- ✅ vapor -->
+<scroll-view direction="horizontal">
+```
+
+竖向用默认 `direction="vertical"`；回弹用 `bounces`。旧线落地见 vapor-tech-debt.md §9.3(c)（块级公式横滚）。
+
+#### V08 布尔属性默认值翻转（人工）
+
+官方原文：「布尔属性规范化。scroll-view、swiper等部分组件布尔属性默认值从true改为false」，**未公布明细清单**。工程约定：App 端 scroll-view/swiper/list-view 的滚动、回弹、指示点、autoplay、circular 等布尔属性一律显式绑定 `:attr="true"`，不依赖默认值。旧线实例：notice-bar 重写时显式 `:scroll-x="true"`（后被 V07 direction 取代）。待编译验证：以 5.34 编译告警为准逐个确认。
+
+#### V09 list-view/list-item 复用约束
+
+- `list-item` 的 `v-for` 必须带 `:key`，否则无法复用（编译为 view）。脚本自动检测（当前 HEAD/主线均 0 违规，合并后重扫）。
+- list-item 与 list-view 必须同文件，包进另一组件不复用。
+- 仅第一个带 `:key` 的 v-for 复用；同 list-view 下第 2 组起降级 view。
+- 旧线经验：会话页最终弃用 list-view 改 scroll-view 手动窗口化（commit `f4b86245d`），新页面选型时先评估。
+
+#### V10 uvue/纯 uts 禁原生 API
+
+vapor 用 js 引擎驱动页面，uvue 页面与纯 uts 文件**不能** `import` `java.*`/`android.*`/`androidx.*`/`kotlin.*`，也不能直接用 `UTSAndroid`/`UTSiOS`；相关能力收敛进 uts 插件（`uni_modules/*/utssdk/app-android/` 内不受限）。主线预扫 16 个文件命中（conversation-input、chat-view、utils/imPushClient.uts、utils/fileUploader.uts 等），是合并的最大改造面之一。旧线样板：下载进公共目录恢复时新增 `uni_modules/nuwax-android-downloads` 插件封装 MediaStore（commit `bc3c200f`）。
+
+审计脚本的两条教训（2026-12-02）：
+
+- import 路径在字符串里，脚本去注释时若同时抹空字符串，原生 import 检测就永远命中不了——第一轮各组「V10 归零」只覆盖了 `UTSAndroid` 调用，实际漏了 8 个文件 18 处 `android.*`/`androidx.*` import。现在匹配用保留字符串的副本。
+- `#ifdef APP-ANDROID && !VUE3-VAPOR` 里的 `UTSAndroid` 是留给 VDOM 包的双模分支，不算违规（脚本按「Android 蒸汽包」求值条件编译后再判）。
+
+本轮下沉后的插件分工（页面只传 Element / 回调，`getAndroidView` 一律在插件内执行）：
+
+| 插件 | 承接的原生能力 | 主要调用方 |
+|---|---|---|
+| `nuwax-android-permissions` | 运行时权限申请/设置页、软键盘 inset、touchSlop、Build 信息、输入框原生量测与 gravity | chat-view、conversation-input、resident-chat-shell、scan-launcher、voice-record-panel、imPushClient |
+| `nuwax-android-downloads` | MediaStore/下载目录、APK 安装、content:// 探测、content URI 物化到缓存 | fileTree、fileUploader、chat-view |
+| `nuwax-android-webview` | WebView textZoom、访问令牌预置、历史/标题/URL | appWebViewHistory、webviewTextZoom |
+| `nuwax-android-device-env` | 蓝牙/定位开关、FCM 可用性、电池优化与后台限制、系统设置页 | androidBleEnvironment、pushBackgroundStatus |
+| `nuwax-android-view` | EditText 行数/滚动条/纯选择菜单、主线程投递、原生滚动、ViewPager2 观察、绘制前锚定、会话视频全屏返回帧守卫 | chat-view、msg-select-copy-sheet、resident-chat-shell、imPrependAnchor、androidChatVideoLayout、androidNativePager |
+
+第三方 uni_modules（mp-html、katex、lime-*、uni-scss 等）的违规不在改造范围，审计汇总里单列、不计入业务清零。
+
+#### V11 组件模式与废弃组件
+
+只支持 uts 标准模式组件（native-view）；兼容模式组件不再支持。早期废弃组件替换：`<uni-loading>` → 内置 `<loading>`；`<uni-popup>` → `<page-container>`。脚本检测标签（当前两分支均 0，防止合并 reintroduce）。
+
+#### V12 manifest 三件套
+
+```json
+"uni-app-x": {
+  "vapor": true,
+  "styleIsolationVersion": "2",
+  "vapor-render-target": "bytecode"
+}
+```
+
+主线 `feat-2026.11` 的 manifest 是 `"uni-app-x" : {}`（空），合并时必须以 vapor 线为准。注意不要按普通 Vue Vapor 教程改 `main.uts`（迁移 skill 明确禁止）。
+
+#### V13 条件编译 VUE3-VAPOR
+
+同时兼容 VDOM 与 vapor 的插件/文件用 `// #ifdef VUE3-VAPOR`（及 `<!-- #ifdef (APP && VUE3-VAPOR) -->`）分支，参考官方 swiper 文档示例与 `uni_modules/uni-ai-x/sdk/proxy-web.uts` 的既有写法。人工检查：合并三方插件时核对是否带 vapor 分支。
+
+#### V14 最低系统版本
+
+Android 蒸汽要求 6.0+（minSdk 23）、默认 target 36（VDOM 为 5.0+/target 32，老原生插件不支持 target 36 会报错）；iOS 15+；鸿蒙 API 20+（6.0+）。另注意 vapor 页面生命周期差异：`onInit` 在鸿蒙 vapor 不支持（page.md 兼容表）。
+
+#### V15 Web/小程序仍按 VDOM 运行
+
+vapor 项目编译到 web/小程序仍以 VDOM 跑：H5 特有样式（`#ifdef H5` 里的关系选择器等）保留不删；App 端行为（V18 页面默认滚动、V07 direction）不要想当然套到 H5；合并评审时按端区分（vapor-mainline-sync-notes.md §三.2 的双轨架构注意点）。
+
+#### V16 视图层编译为字节码
+
+template/style 直接编译为字节码（`vapor-render-target:"bytecode"`，默认；机器码编译极慢不采用）。业务产物是 `www/app-service.js` + `bytes/*.bytes`，**不落 .kt**；两个推论：① 改任何样式后必须重新导资源（`make app-resource`）再验证，否则基于旧字节码误判；② Kotlin 侧无法引用业务组件类（vapor-tech-debt.md §8 的桥接死胡同根因）。
+
+#### V17 无 Drawable → 禁 lime
+
+vapor 未实现 `getDrawableContext`（官方 Element API TODO），lime 0.x 组件（l-button/l-checkbox/l-cascader/l-loading/l-icon…）渲染 watcher 直接崩，且 import 即触发 lime-icon 读 `icons.json` 崩溃。**业务代码禁止**出现 `<l-*>` 标签与 `lime-*` import；已有组件用原生 view+text+svg-icon+`:class` 状态替换（旧线已 de-lime：mcp-ask-question-card、acp-permission-card、new-conversation-set，commit 记录见 vapor-known-issues.md D1）。主线预扫发现合并会重新带回 3 个文件的 lime 引用，必须再执行 de-lime。lime v4（官方 vapor 兼容版）未公开源码，升级前维持禁令。
+
+#### V18 页面默认可滚动
+
+vapor App 端页面默认可滚动（与 web/小程序拉齐，HX 5.12+）：删除旧 VDOM 时代「`#ifndef` 条件编译把页面内容包一层 scroll-view」的写法（官方 page.md 明确会出编译告警）。需要禁止滚动时用 pages.json `disableScroll`。人工检查旧页面模板。
+
+### B 组 · 旧 vapor 线已定规约
+
+#### V19 SCSS 反嵌套执行细则（方法论）
+
+R1 hoist 顶层单类（默认，模板零改动）/ R2 融合 amp 拍平（`&__x` 本就合规，仅整洁）/ R3 撞色 BEM 改名+改模板（唯一动模板的情形）/ R4 `@keyframes` 原样保留（from/to 不是关系选择器）/ R5 `@media` 保留包裹内部再拍平 / R6 伪类逐文件登记（转条件类或接受丢弃）。**手动逐文件改，不上批量脚本**（历史上脚本改挂过 `@keyframes` 与 hoist 丢子选择器两个 bug）。每文件自检 4 条与 dart-sass 编译命令见 [vapor-scss-flatten-rules.md](vapor-scss-flatten-rules.md) §三。
+
+#### V20 多行属性 v-if 不求值
+
+`v-if="` 后换行再写条件，vapor 编译器不求值（分支整段不渲染、无报错）。radio/select 共用一个多行 `v-else-if` 会互相拖死，易误判为数据问题。修法：压成单行；或条件挪进 script 函数 `v-if="isRadioLike(field)"`。排查口诀见 vapor-known-issues.md C1。HEAD 上仍有 3 处残留（published-agent-list，疑似未触发路径），批量修复时一并清零。
+
+#### V21 text 嵌套 text v-if
+
+`<text>{{label}}<text v-if="required">*</text></text>` 在 vapor 下外层文本丢失。修法：内联表达式 `<text>{{ label }}{{ required ? '*' : '' }}</text>`，或拆成 view 下平级两个 text。⏳ 官方 5.34 release note 已有「text 嵌套 text 上使用 v-if/v-for 可能无法显示」的修复记录，**但 5.34 实机行为待复验**，规约仍以规避为准。主线预扫 4 文件 8 处（含 ai-msg），合并时统一改。
+
+#### V22 薄壳页 flex:1
+
+页面模板只有一个子组件（如 `<published-agent-list />`）时，vapor/APP 下组件 host 不带高度 → 塌成内容高。组件根类在 `#ifdef MP-WEIXIN || APP` 分支补 `flex: 1`（页面默认 flex column，flex 子项不依赖 host 高度）。样板：`published-agent-list.uvue`（vapor-tech-debt.md §9.2）。人工检查 pages.json 注册页里模板为单组件的页面。
+
+#### V23 页面背景显式白
+
+vapor 默认页背景非白，页根不写 `background-color` 就透灰。页面根显式 `background-color: #ffffff`（其它主 tab 均有，个别页漏）。人工检查；合并时对新增页面（V03 扫出的 144 文件里挑页面）逐个核对。
+
+#### V24 web-view evalJS 元素级兜底
+
+vapor 运行时 `createWebviewContext(id)` 返回的 context **没有 `evalJS` 方法**（`TypeError: this.webviewContext.evalJS is not a function`）；`@message`（web→宿主）方向正常。统一走「元素优先、context 回退」（`uni_modules/uni-ai-x/sdk/proxy-web.uts`，实跑验证 18/18）：
+
+```uts
+// #ifdef APP
+// vapor 运行时缺口：context 没有 evalJS；元素级 evalJS 直连原生 WebView.evaluateJavascript
+const webEl = uni.getElementById(this.webviewId) as UniWebViewElement | null
+let dispatched = false
+if (webEl != null) { try { webEl.evalJS(code); dispatched = true } catch (e1) { ... } }
+if (dispatched == false && this.webviewContext != null) {
+  this.webviewContext!.evalJS(code)  // 非 vapor（VDOM）回退
+}
+// #endif
+```
+
+脚本检测 `createWebviewContext(...).evalJS` 直接链式调用。合并主线对 agent-detail/proxy-web 的改动时，保留 vapor 侧结构（sync-notes §三.4）。
+
+#### V25 reactive 数组元素属性修改不重渲染
+
+`token.href = imageDataURL` 这类**直接改 reactive 数组元素属性**在 vapor bytecode 下不触发重渲染（下游 prop 永远停在旧值）。两个可靠出路：解析期就把值备好（列表赋值时带值）；或 `arr.splice(0, len, next)` 整体替换（vapor 唯一可靠触发方式）。样板：`uni-ai-msg-code.uvue` mermaid 回填（vapor-tech-debt.md §9.3(b)）。无法静态可靠检测 → 人工：合并后对「数组元素属性赋值」code review 一遍，重点 watch/回调里改元素属性的场景。
+
+#### V26 iconfont 内联
+
+组件里 `<text class="iconfont">{{ unicode }}</text>` 依赖全局 `.iconfont { font-family }` 透传，vapor isolated 下字体不进 → 空白/豆腐块。修法：`svg-icon.uvue` 的 `iconStyle` 内联 `font-family: iconfont`（内联不受隔离影响）+ defineOptions 双保险：
+
+```uts
+// vapor styleIsolation 2.0 不把全局 .iconfont{font-family} 透传进组件，内联保证命中字体
+let style = "font-family: iconfont; font-size: " + sizeNum.value.toString() + "rpx;";
+```
+
+主线预扫 14 个组件命中（含 ai-msg、manual-component-bar 系列），合并时按 svg-icon 样板补内联。fallback：App.uvue onLaunch `uni.loadFontFace({ global: true, ... })`。
+
+### C 组 · 本次固化 / 补充
+
+#### V27 swiper-item 禁止 template v-for 包裹
+
+`<template v-for>` 包 `<swiper-item>` 会断 vapor 的 provide/inject，swiper-item 拿不到父 swiper 上下文 → 启动期 `swiperItem.value.itemId` NPE ×4（真机日志定位，commit `4813f3610`）。v-for 直接上 swiper-item：
+
+```html
+<!-- ❌ -->
+<template v-for="(category, index) in categories" :key="category.key">
+  <swiper-item>...</swiper-item>
+</template>
+<!-- ✅ -->
+<swiper-item v-for="(category, index) in categories" :key="category.key">...</swiper-item>
+```
+
+主线预扫：`published-agent-list`、`published-app-square` 共 5 处，合并时必须拆包。
+
+#### V28 vapor 入口 Activity（华为角标）
+
+vapor Android 离线打包入口 Activity 是 **`io.dcloud.uniappxv.UniAppActivity`**（VDOM 为 `io.dcloud.uniapp.UniAppActivity`）。`uniCloud-alipay/cloudfunctions/push-send/index.js` 的 `HW_LAUNCHER_ACTIVITY` 写错华为角标**整条不生效且不报错**：
+
+```js
+// ❌ 现网残留（HEAD 与主线均为 VDOM 值）
+const HW_LAUNCHER_ACTIVITY = 'io.dcloud.uniapp.UniAppActivity'
+// ✅ vapor 包
+const HW_LAUNCHER_ACTIVITY = 'io.dcloud.uniappxv.UniAppActivity'
+```
+
+预扫命中 8 处：push-send 正式/测试云函数、tests/voip 夹具、backups 归档、`build_device_base.sh` 的 am start 提示、`uni_modules/nuwax-livekit/utssdk/app-android/AndroidManifest.xml`。修复范围以「正式链路」为准：push-send（两端云函数）必须改；tests 夹具同步；backups 归档不改；livekit 的 AndroidManifest 属插件打包产物，待验证（见 §④）。
+
+#### V29 工具链：Java 17 / minSdk 23 / targetSdk 36
+
+vapor 运行时 jar 是 JVM 17 字节码（`Cannot inline bytecode built with JVM target 17`），uts 插件 gradle 模块 `jvmTarget 17`（`scripts/android-esp/inject_all_uts_modules.py` 已落地）；minSdk 23（Android 6.0+）、targetSdk 36（V14）。新插件入库时核对其 build.gradle 不被降到 17 以下；本地打包 JAVA_HOME 用 Android Studio JBR。
+
+---
+
+## ③ 本次批量修复的执行顺序
+
+合并冲突解决后，按依赖顺序一次跑完（避免来回改）：
+
+1. **V12 manifest 三件套**（先决条件，没开 vapor 其它验证无意义；以 vapor 侧 manifest 为准）。
+2. **V28 push-send 入口 Activity** + 云函数部署（独立于 App 端，可并行；上线后要真机验证华为角标）。
+3. **V01/V02 选项式与 mixin**（不先转组合式，编译期直接报错，后面的样式修复无法编译验证）：主线 App.uvue、agent-intervention 三卡、uni-icons/lime-button 三方。
+4. **V10 原生 API 下沉 uts 插件**（16 个文件，改造量最大；先做否则页面跑不起来）。
+5. **V17 de-lime**（3 个文件重新引回 lime，运行时崩溃级，优先于样式）。
+6. **V27 swiper-item 拆包**（启动期 NPE 级）。
+7. **V20/V21 模板写法**（多行 v-if、嵌套 text v-if：不渲染/丢文本，属功能性损坏）。
+8. **V24 evalJS 兜底结构**：合并 agent-detail/proxy-web 改动时保留 vapor 侧「元素优先」结构（冲突时以 vapor 侧结构为准、主线侧功能为准）。
+9. **V03/V04/V19 SCSS 反嵌套**（量大：业务 126 文件后代 + 51 文件复合；按报障驱动优先 → 手动逐文件 R1–R6 → 每文件 dart-sass 自检）。
+10. **V05 伪类分诊**：`:last-child`/`:focus-within` 等功能性的转状态类；`:hover`/`:active` 登记为接受丢弃。
+11. **V06/V26 defineOptions 与 iconfont 内联**（27 + 14 个组件，批量补丁；App.uvue 与纯模板组件跳过）。
+12. **V07 direction 改写**（21 处）。
+13. **V22/V23 薄壳页与页面背景**（人工走查新页面清单）。
+14. 全部完成后：`make app-resource` 重导资源（V16），`pnpm uni:build` 编译核对「Invalid selector」归零，再跑本脚本 `--worktree --summary` 复扫，最后按 vapor-mainline-sync-notes.md §四回归。
+
+不建议：跳过 3/4 直接改样式（无法编译验证）；用脚本批量改 SCSS（V19 明确禁止）。
+
+---
+
+## ④ 待验证清单（批量修复前先跑一轮确认）
+
+1. **V08 布尔属性明细**：5.34 编译 scroll-view/swiper 页面，收集告警清单，固化成显式绑定白名单。
+2. **V20 多行 v-if**：5.34 下复验是否已修（官方无修复记录，按规约仍压单行）。
+3. **V21 text 嵌套 text v-if**：5.34 release note 已记修复（`#32539`），复验后可降级该规约。
+4. **V28 livekit 插件 AndroidManifest**：确认 uts 插件自带 manifest 的 activity class 在 vapor 打包链路是否被 `configure_app.py` 覆盖，决定是否纳入修复范围。
+5. **V05 `:focus-within` 5.34 行为**：确认仍丢弃（旧线 5.23 验证过）；若官方已支持则登录页可回退部分状态类。
+6. **V17 lime v4**：上游若公开 vapor 兼容版源码，重评禁令。
+7. **uni-icons / uni-scss 三方件**：确认新版是否支持样式隔离 2.0 与 vapor（官方建议选支持的组件版本）。
+8. **鸿蒙 vapor**：本线未覆盖（历史只做 Android/iOS）；合并引入的 harmony 分支差异需单独验证 V12/V14。
+
+---
+
+## 附：审计脚本用法与两分支扫描对比
+
+```bash
+# 审计某个 git ref（默认 HEAD）
+node scripts/vapor/audit-vapor-rules.mjs --ref feat-2026.11 --summary --json /tmp/audit.json
+# 审计工作区
+node scripts/vapor/audit-vapor-rules.mjs --worktree
+# 按规则分工 / 过滤
+node scripts/vapor/audit-vapor-rules.mjs --worktree --only V03,V04 --summary
+node scripts/vapor/audit-vapor-rules.mjs --worktree --ignore V05   # V05 的 :hover/:active 残留属接受丢弃
+# 范围与明细
+node scripts/vapor/audit-vapor-rules.mjs --ref feat-2026.11 --paths 'pages/**,components/**'
+```
+
+退出码：有 error 级违规 → 1（warn 级默认不影响；`--strict` 时也 → 1）。
+
+**2026-12-02 实测对比**（同一脚本，文件集：.uvue/.uts/.scss + manifest/pages.json + 工程文件）：
+
+| 规则 | HEAD（旧 vapor 线）合计 | 其中业务代码 | feat-2026.11（主线）合计 | 其中业务代码 |
+|---|---|---|---|---|
+| V01 | 1（三方） | 0 | 7 | 4 |
+| V02 | 2（三方） | 0 | 2 | 0 |
+| V03 | 504 | 8 文件 | 2354 | 126 文件 |
+| V04 | 40 | 0 文件 | 227 | 51 文件 |
+| V05 | 493 | 30 文件（多为接受丢弃） | 522 | 45 文件 |
+| V06（warn） | 1 | 1 | 27 | 27 |
+| V07 | 8 | 8 | 21 | 17 |
+| V10 | 4 | 4 | 16 | 15 |
+| V12 | 0 | — | 2 | manifest 为空 |
+| V17 | 0 | 0 | 11 | 3 文件 |
+| V20 | 3 | 1 文件 | 3 | 3 文件 |
+| V21 | 0 | 0 | 8 | 4 文件 |
+| V26（warn） | 0 | 0 | 14 | 14 |
+| V27 | 0 | 0 | 5 | 2 文件 |
+| V28 | 1（push-send） | 1 | 8 | 5（另有 backups 归档 2、tests 2） |
+| **总计** | **1057（error 1056 / warn 1）** | | **3227（error 3186 / warn 41）** | |
+
+对比结论：HEAD 的业务残留与旧线交接文档一致（后代/复合基本清完，残差=伪类接受丢弃 + 三方 uni_modules），证明检测有效；主线三个月新增代码把 V03×4.7、V04 全量、V06/V26/V21/V27 重新引入，且 manifest 为空 —— 批量修复面即上表主线列。

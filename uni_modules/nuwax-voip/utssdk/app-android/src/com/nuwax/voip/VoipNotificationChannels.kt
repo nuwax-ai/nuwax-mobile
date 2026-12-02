@@ -12,8 +12,14 @@ import android.provider.Settings
 internal object VoipNotificationChannels {
     private const val LEGACY = "nuwax-voip"
     private const val PREVIOUS_INCOMING = "nuwax-voip-incoming-v1"
+    const val PRESENTED_INCOMING = "nuwax-voip-incoming-presented-v1"
     const val INCOMING = "nuwax-voip-incoming-v2"
-    const val ONGOING = "nuwax-voip-ongoing-v1"
+    /**
+     * v2：重要性由 LOW 提到 DEFAULT。One UI 对低重要性通知使用精简布局，
+     * CallStyle 的通话样式（圆形 person 头像/挂断按钮）会被降级成普通通知（方形大图 + 应用徽标）。
+     * 渠道创建后重要性只能由用户改，故必须换 id 让新设置生效。
+     */
+    const val ONGOING = "nuwax-voip-ongoing-v2"
 
     fun incoming(manager: NotificationManager): NotificationChannel? =
         manager.getNotificationChannel(INCOMING) ?: manager.getNotificationChannel(PREVIOUS_INCOMING) ?: manager.getNotificationChannel(LEGACY)
@@ -22,6 +28,26 @@ internal object VoipNotificationChannels {
         val id = context.resources.getIdentifier(resource, "string", context.packageName)
         check(id != 0) { "Missing packaged call notification label" }
         return context.getString(id)
+    }
+
+    fun presentedIncoming(context: Context): String {
+        val manager = context.getSystemService(NotificationManager::class.java)
+        val incoming = manager.getNotificationChannel(INCOMING) ?: return INCOMING
+        // Keep using the invitation channel if the user has already reduced its importance.
+        if (incoming.importance <= NotificationManager.IMPORTANCE_DEFAULT) return INCOMING
+        if (manager.getNotificationChannel(PRESENTED_INCOMING) == null) {
+            val channel = NotificationChannel(PRESENTED_INCOMING,
+                resourceLabel(context, "nuwax_voip_presented_incoming_channel"), NotificationManager.IMPORTANCE_DEFAULT)
+            channel.setSound(incoming.sound, incoming.audioAttributes)
+            incoming.vibrationPattern?.let { channel.vibrationPattern = it }
+            channel.enableVibration(incoming.shouldVibrate())
+            channel.lockscreenVisibility = incoming.lockscreenVisibility
+            channel.setShowBadge(incoming.canShowBadge())
+            incoming.group?.let { channel.group = it }
+            channel.setBypassDnd(incoming.canBypassDnd())
+            manager.createNotificationChannel(channel)
+        }
+        return PRESENTED_INCOMING
     }
 
     fun ensure(context: Context, name: String, incomingName: String) {
@@ -54,7 +80,7 @@ internal object VoipNotificationChannels {
             if (channel.name.toString() != incomingName) { channel.name = incomingName; manager.createNotificationChannel(channel) }
         }
         if (manager.getNotificationChannel(ONGOING) == null) {
-            val channel = NotificationChannel(ONGOING, name, NotificationManager.IMPORTANCE_LOW)
+            val channel = NotificationChannel(ONGOING, name, NotificationManager.IMPORTANCE_DEFAULT)
             channel.setSound(null, null)
             channel.enableVibration(false)
             manager.createNotificationChannel(channel)

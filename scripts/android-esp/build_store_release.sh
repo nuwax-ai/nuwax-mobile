@@ -168,6 +168,13 @@ write_local_properties "$PROJ"
 echo "==== 2) 同步资源并配置正式宿主 ===="
 "$SCRIPT_DIR/sync_local_pack_resources.sh"
 python3 "$SCRIPT_DIR/configure_app.py"
+if [[ -d "$ROOT_DIR/uni_modules/nuwax-voip/utssdk/app-android" ]]; then
+  # 正式包使用生产默认地址，同时清除 SDK 工作副本中可能残留的测试包限制。
+  NUWAX_ANDROID_UNIPUSH_CONFIG="${NUWAX_ANDROID_UNIPUSH_CONFIG:-$ROOT_DIR/config/android/unipush-client.json}" \
+    ANDROID_ESP_PROJECT="$PROJ" NUWAX_ANDROID_QA_PROJECT="" NUWAX_VOIP_DEVICE_TEST=0 \
+    NUWAX_ANDROID_VOIP_RELEASE_ORIGIN="" NUWAX_ANDROID_VIVO_VOIP=1 \
+    python3 "$ROOT_DIR/scripts/voip-native/device/configure-android.py"
+fi
 
 GRADLE_TASKS=()
 contains_format apk && GRADLE_TASKS+=(":app:assembleRelease")

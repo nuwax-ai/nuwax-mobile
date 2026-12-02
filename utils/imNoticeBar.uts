@@ -14,6 +14,8 @@ import { resolveMainTabPagePath } from "@/utils/mainTabNavigation";
 import { t } from "@/utils/i18n";
 import { resolveDisplayImageUrl } from "@/utils/remoteSvgImage";
 import { isWorkCommercialBlockedSync } from "@/utils/workCommercial";
+import { meetingMediaActiveRoom } from "@/utils/meeting/meetingMedia";
+import { isVoipBusy, showNativeMediaHint } from "@/features/voip/integration";
 // #ifdef APP-ANDROID || APP-IOS || APP-HARMONY
 import { readImPushEnabled, IM_PUSH_PREFERENCE_CHANGED } from "@/utils/im/imPushPreference";
 // #endif
@@ -28,6 +30,8 @@ import { readImPushEnabled, IM_PUSH_PREFERENCE_CHANGED } from "@/utils/im/imPush
  * - App 后台 → Android 转系统本地通知（见下），其余端归离线推送/角标
  * - 自己在其他端发的多端同步消息（senderId == myUserId）→ 不弹/不通知
  * - 重连补拉重放（reqId == "sync-fallback"）→ 不弹（风暴源头）
+ * - App 单对单音视频邀请（msgType == "voip"）→ 由通话界面提示，不弹普通消息横幅
+ * - 正在会议中收到 1v1 音视频邀请（msgType == "voip"）→ 不弹；通话忙线逻辑独立处理
  * - 免打扰会话（dnd）且未 @到我 → 不弹/不通知
  * 单条横幅：新消息直接顶掉当前内容并重置计时（纯本地 UI，无请求放大，不去抖）。
  *
@@ -320,13 +324,24 @@ function handleNoticeMessage(payload: any): void {
   if (reqIdRaw != null && `${reqIdRaw}` == "sync-fallback") {
     return;
   }
-  // App 后台：不发本地通知（鸿蒙本地通知已删，进程冻结后执行不到），一律归
-  // uni-push 离线推送 / 角标；回前台不补弹横幅
-  if (isAppInBackground()) {
+  // #ifdef APP-ANDROID || APP-IOS || APP-HARMONY
+  // 单对单来电由通话界面处理，不重复显示普通消息横幅。
+  if (readStr(obj, "msgType") == "voip") return;
+  // #endif
+  // 通话邀请本身仍照常进入消息列表、未读与 VoIP 状态机；这里只禁止它在会中再走
+  // 一遍“普通新消息”顶部横幅，避免用户看到一条 5 秒后消失、又无法接听的通知。
+  if (readStr(obj, "msgType") == "voip" && meetingMediaActiveRoom().length > 0) {
     return;
   }
-  // 横幅组件只挂 4 个非消息 tab 页：非 tab 页（聊天页/二级页）不弹；
-  // 消息 tab 不弹且顺带清掉切页前的残留态
+  // App 后台：不发本地通知（鸿蒙本地通知已删，进程冻结后执行不到），一律归
+  // uni-push 离线推送 / 角标；回前台不补弹横幅
+  // 原生通话 Activity / Ability 会让 uni 页面收到 onHide；此时仍需走完过滤并把
+  // 合法消息转成原生轻提示。真正退到桌面且没有活动通话时仍交给离线推送。
+  if (isAppInBackground() && !isVoipBusy()) {
+    return;
+  }
+  // 普通页面仍只在非消息 tab 提示；通话页/会议页是例外：用户会在这里长时间停留，
+  // 又不能为了看消息而中断媒体会话，所以允许顶部轻提示。
   const pages = getCurrentPages();
   if (pages.length == 0) {
     return;
@@ -336,7 +351,10 @@ function handleNoticeMessage(payload: any): void {
     return;
   }
   const route = resolveMainTabPagePath(`${currentPage.route}`).substring(1);
-  if (!isTabBarRoute(route)) {
+  const mediaPage = route == "subpackages/pages/voip-call/voip-call" ||
+    route == "subpackages/pages/im-call/im-call" ||
+    route == "subpackages/pages/im-meeting/im-meeting-room";
+  if (!isTabBarRoute(route) && !mediaPage) {
     return;
   }
   if (route == "pages/message/message") {
@@ -403,6 +421,7 @@ function handleNoticeMessage(payload: any): void {
   imNoticeData.value = data;
   imNoticeVisible.value = true;
   resetHideTimer();
+  if (mediaPage) showNativeMediaHint(data.title, data.digest);
   // 头像异步解析（受保护 /api/f/ 与远程 SVG）：回来时仍是本条则整替为可展示地址
   if (data.avatar.length > 0) {
     const stamp = getImSessionStamp();

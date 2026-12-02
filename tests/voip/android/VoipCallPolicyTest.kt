@@ -5,13 +5,18 @@ object VoipCallPolicyTest {
         explicitCallIdMustMatch(); onlyAUserRejectionProducesDeclined()
         staleRingingSignalsCannotTerminateAnAcceptedCall(); userHangupIsDistinctFromCancelAndReject()
         standaloneQaCannotRestoreProductionIdentity()
-        releaseOriginRequiresAnExplicitMatchingHttpsPin()
+        releaseOriginAllowsHttpsAndHonorsAnOptionalPin()
         incomingSoundHonorsSilenceAndExplicitChoices()
+        presentedNotificationRingsOnlyWhenAllowedAndTheServiceIsNotRinging()
+        backgroundUiSupportsAudioAndVideo()
+        notificationFullScreenRequiresLockAndBothPermissions()
+        notificationAnswerPreservesTheInvitationMedia()
         duplicatedInvitationsCannotRestartOrStopTheRingingNotification()
+        showingTheCallUiReplacesTheAlertWithoutRearmingIt()
         endingOrAnsweringReleasesTheIncomingNotificationSlot()
         ringTimeStartsAfterInvitationAcknowledgement(); activeHangupDoesNotSendLegacyCancel()
         reconnectMustNotLookLikeRemoteHangup(); authFailuresAreSeparateFromNotificationFailures()
-        println("13 Kotlin call policy cases passed")
+        println("18 Kotlin call policy cases passed")
     }
     private fun ringTimeStartsAfterInvitationAcknowledgement() {
         check(VoipCallPolicy.ringDeadline(120000, 120500) == 180000L)
@@ -25,6 +30,8 @@ object VoipCallPolicyTest {
         check(VoipCallPolicy.businessEndAction(true, "connecting", "cancelled") == "ended")
         check(VoipCallPolicy.businessEndAction(true, "ringing", "timeout") == "ended")
         check(VoipCallPolicy.businessEndAction(false, "ringing", "rejected") == "declined")
+        check(VoipCallPolicy.businessEndAction(false, "ringing", "busy") == "declined")
+        check(VoipCallPolicy.businessEndAction(false, "connecting", "busy") == "declined")
         check(VoipCallPolicy.businessEndAction(false, "connecting", "rejected") == null)
         check(VoipCallPolicy.businessEndAction(true, "ringing", "remoteEnded") == null)
     }
@@ -55,6 +62,13 @@ object VoipCallPolicyTest {
         check(sound(true, null, false) == null)
         check(sound(true, null, true) == null)
     }
+    private fun presentedNotificationRingsOnlyWhenAllowedAndTheServiceIsNotRinging() {
+        check(VoipCallPolicy.notificationRings(incoming = true, presentedSoundAllowed = null, serviceRings = false))
+        check(!VoipCallPolicy.notificationRings(incoming = true, presentedSoundAllowed = true, serviceRings = true))
+        check(VoipCallPolicy.notificationRings(incoming = true, presentedSoundAllowed = true, serviceRings = false))
+        check(!VoipCallPolicy.notificationRings(incoming = true, presentedSoundAllowed = false, serviceRings = false))
+        check(!VoipCallPolicy.notificationRings(incoming = false, presentedSoundAllowed = null, serviceRings = false))
+    }
     private fun duplicatedInvitationsCannotRestartOrStopTheRingingNotification() {
         val gate = VoipIncomingNotificationGate()
         check(gate.publish("call-a", true))
@@ -62,12 +76,60 @@ object VoipCallPolicyTest {
         check(gate.publish("call-b", true))
         check(!gate.publish("call-b", true))
     }
+    private fun backgroundUiSupportsAudioAndVideo() {
+        check(VoipCallPolicy.shouldOpenBackgroundCallUi("audio"))
+        check(VoipCallPolicy.shouldOpenBackgroundCallUi("video"))
+        check(!VoipCallPolicy.shouldOpenBackgroundCallUi(""))
+    }
+    private fun notificationFullScreenRequiresLockAndBothPermissions() {
+        check(VoipCallPolicy.useNotificationFullScreen(locked = true, allowedBySystem = true, allowedByVendor = true))
+        check(!VoipCallPolicy.useNotificationFullScreen(locked = false, allowedBySystem = true, allowedByVendor = true))
+        check(!VoipCallPolicy.useNotificationFullScreen(locked = true, allowedBySystem = false, allowedByVendor = true))
+        check(!VoipCallPolicy.useNotificationFullScreen(locked = true, allowedBySystem = true, allowedByVendor = false))
+    }
+    private fun notificationAnswerPreservesTheInvitationMedia() {
+        check(VoipCallPolicy.answerMediaType(invited = "video", requested = null) == "video")
+        check(VoipCallPolicy.answerMediaType(invited = "audio", requested = null) == "audio")
+        check(VoipCallPolicy.answerMediaType(invited = "video", requested = "video") == "video")
+        check(VoipCallPolicy.answerMediaType(invited = "video", requested = "audio") == "audio")
+        check(VoipCallPolicy.answerMediaType(invited = "audio", requested = "video") == "audio")
+    }
+    private fun showingTheCallUiReplacesTheAlertWithoutRearmingIt() {
+        val gate = VoipIncomingNotificationGate()
+        check(gate.publish("direct", incoming = true, uiVisible = true))
+        check(gate.wasPresented("direct"))
+        check(gate.wasPresentedFirst("direct"))
+        check(!gate.takeReplacedAlert("direct"))
+        check(!gate.publish("direct", incoming = true, uiVisible = false))
+        check(gate.publish("fallback", incoming = true))
+        check(!gate.wasPresented("fallback"))
+        check(gate.hasUnpresentedAlert("fallback"))
+        check(!gate.hasUnpresentedAlert("direct"))
+        check(!gate.takeReplacedAlert("fallback"))
+        check(gate.publish("fallback", incoming = true, uiVisible = true))
+        check(!gate.hasUnpresentedAlert("fallback"))
+        check(gate.wasPresented("fallback"))
+        check(!gate.wasPresentedFirst("fallback"))
+        check(!gate.publish("fallback", incoming = true, uiVisible = true))
+        check(!gate.publish("fallback", incoming = true, uiVisible = false))
+        check(!gate.takeReplacedAlert("direct"))
+        check(gate.takeReplacedAlert("fallback"))
+        check(!gate.takeReplacedAlert("fallback"))
+        gate.reset()
+        check(!gate.wasPresented("fallback"))
+        check(!gate.hasUnpresentedAlert("fallback"))
+    }
     private fun endingOrAnsweringReleasesTheIncomingNotificationSlot() {
         val gate = VoipIncomingNotificationGate()
-        check(gate.publish("call-a", true))
+        check(gate.publish("call-a", true, uiVisible = true))
+        check(gate.wasPresentedFirst("call-a"))
         check(gate.publish("call-a", false)) // silent connecting notification must replace the alert
+        check(!gate.wasPresentedFirst("call-a"))
         check(gate.publish("call-a", false))
         check(gate.publish("call-b", true))
+        check(gate.hasUnpresentedAlert("call-b"))
+        check(gate.publish("call-b", false))
+        check(!gate.hasUnpresentedAlert("call-b"))
         gate.reset() // hangup/logout/media failure must not leave a notification owner
         check(gate.publish("call-c", true))
         gate.reset() // failed publication may retry
@@ -79,11 +141,15 @@ object VoipCallPolicyTest {
         check(!VoipCallPolicy.originAllowed("https://testagent.xspaceagi.com", "https://agent.nuwax.com"))
         check(!VoipCallPolicy.originAllowed("https://testagent.xspaceagi.com", "https://testagent.xspaceagi.com.evil.example"))
     }
-    private fun releaseOriginRequiresAnExplicitMatchingHttpsPin() {
+    private fun releaseOriginAllowsHttpsAndHonorsAnOptionalPin() {
         val origin = "https://release.example"
-        check(!VoipCallPolicy.releaseOriginAllowed(null, origin))
+        check(VoipCallPolicy.releaseOriginAllowed(null, origin))
+        check(VoipCallPolicy.releaseOriginAllowed(null, "https://agent.nuwax.com"))
+        check(VoipCallPolicy.releaseOriginAllowed(null, "https://testagent.xspaceagi.com"))
         check(!VoipCallPolicy.releaseOriginAllowed(origin, "https://test.example"))
         check(!VoipCallPolicy.releaseOriginAllowed("http://release.example", "http://release.example"))
+        check(!VoipCallPolicy.releaseOriginAllowed(null, "https://user@release.example"))
+        check(!VoipCallPolicy.releaseOriginAllowed(null, "https://release.example/path"))
         check(VoipCallPolicy.releaseOriginAllowed(origin, origin))
     }
     private fun explicitCallIdMustMatch() {
@@ -92,8 +158,10 @@ object VoipCallPolicyTest {
         check(!VoipCallPolicy.matches("", "", "new", ""))
     }
     private fun onlyAUserRejectionProducesDeclined() {
-        for (reason in listOf("timeout", "systemFailed", "mediaFailed", "busy", "ended")) check(!VoipCallPolicy.canDecline(reason, "ringing")) { reason }
+        for (reason in listOf("timeout", "systemFailed", "mediaFailed", "ended")) check(!VoipCallPolicy.canDecline(reason, "ringing")) { reason }
         check(VoipCallPolicy.canDecline("rejected", "ringing"))
+        check(VoipCallPolicy.canDecline("busy", "ringing"))
+        check(VoipCallPolicy.canDecline("busy", "connecting"))
         check(!VoipCallPolicy.canDecline("rejected", "active"))
     }
     private fun staleRingingSignalsCannotTerminateAnAcceptedCall() {

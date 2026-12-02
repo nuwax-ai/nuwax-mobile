@@ -2,7 +2,18 @@
 import eventBus from "@/utils/eventBus";
 import { EVENT_TYPE } from "@/constants/event.constants";
 import { apiImMeetingInviteHandled } from "@/servers/imMeeting";
-import { isNativeImVoipEnabled } from "@/features/voip/integration";
+import { isNativeImVoipEnabled, isVoipBusy, showNativeMediaHint } from "@/features/voip/integration";
+import { isAppInBackground } from "@/utils/appLifecycle.uts";
+import { hideHandledMeetingInviteBanner, showMeetingInviteBanner } from "@/utils/im/meetingInviteBanner";
+import { getMyUserIdSync } from "@/utils/imNoticeBar";
+import { apiImWhoami } from "@/servers/im";
+import { apiResData } from "@/utils/apiResponse";
+import { getImSessionStamp } from "@/utils/im/imSessionScope";
+import { t } from "@/utils/i18n";
+import { objectI18nParams } from "@/utils/i18nParams";
+// #ifdef APP-HARMONY
+import { getNativeMeetingInviteState } from "@/uni_modules/nuwax-voip";
+// #endif
 
 export const IM_CALL_CHANGED_EVENT = "im-call-changed";
 
@@ -24,10 +35,89 @@ let bound = false;
 let session = new ImCallSession();
 const heard = new Set<string>();
 const heardMeetingInvites = new Set<string>();
+// #ifdef APP-HARMONY
+let pendingHarmonyMeetingInvite: UTSJSONObject | null = null;
+let pendingHarmonyMeetingSentAt = 0;
+let harmonyMeetingRetryTimer = 0;
+
+function clearPendingHarmonyMeetingInvite(): void {
+  pendingHarmonyMeetingInvite = null;
+  pendingHarmonyMeetingSentAt = 0;
+  if (harmonyMeetingRetryTimer != 0) {
+    clearTimeout(harmonyMeetingRetryTimer);
+    harmonyMeetingRetryTimer = 0;
+  }
+}
+
+export function resumeHarmonyMeetingInvite(): void {
+  if (isAppInBackground()) return;
+  const pending = pendingHarmonyMeetingInvite;
+  if (pending == null) return;
+  if (!isNativeImVoipEnabled() || Date.now() >= parseFloat(readString(pending, "expiresAt"))) {
+    clearPendingHarmonyMeetingInvite();
+    return;
+  }
+  let nativeState = "";
+  try { nativeState = getNativeMeetingInviteState(readString(pending, "msgId")); } catch (_error) {}
+  if (nativeState == "pending") {
+    // 原生可能仍在核实消息。卡片上报失败时，仍有机会在原有效期内显示 WS 备用邀请。
+    if (harmonyMeetingRetryTimer == 0) {
+      harmonyMeetingRetryTimer = setTimeout(() => {
+        harmonyMeetingRetryTimer = 0;
+        resumeHarmonyMeetingInvite();
+      }, 500);
+    }
+    return;
+  }
+  clearPendingHarmonyMeetingInvite();
+  if (nativeState != "handled") showForegroundMeetingInvite(pending);
+}
+// #endif
 
 function readString(obj: UTSJSONObject, key: string): string {
   const raw = obj[key];
   return raw == null ? "" : "" + raw;
+}
+
+function showForegroundMeetingInvite(banner: UTSJSONObject): void {
+  showMeetingInviteBanner(banner);
+  const sender = readString(banner, "senderName");
+  const title = readString(banner, "title");
+  const params = objectI18nParams({ name: sender });
+  const heading = sender.length > 0 ? t("Mobile.Voip.meetingInvitedBy", params) : t("Mobile.Voip.meetingInvitation");
+  const rawExpiry = banner["expiresAt"];
+  const expiresAt = typeof rawExpiry == "number" ? rawExpiry : 0;
+  showNativeMediaHint(heading, title, readString(banner, "inviteId"), readString(banner, "msgId"), expiresAt,
+    readString(banner, "roomName"), readString(banner, "convId"), readString(banner, "passcode"),
+    readString(banner, "mediaType"));
+}
+
+/**
+ * 多端去重：A 多处登录时给 B 拨号/发会议邀请，服务端扇出只排除发起端，
+ * 会送到 A 的其它设备。发送者＝我且对端不是我自己 ⇒ 是我自己别的设备发出的回声。
+ * 自呼（对端＝我）保留响铃；身份信息不完整时拒绝展示，不能把未核实的同步消息当成来电。
+ */
+export function isIncomingCallForMe(senderId: string, myUserId: string, peerUserId: string): boolean {
+  if (senderId.length == 0 || myUserId.length == 0) return false;
+  if (senderId != myUserId) return true;
+  return peerUserId.length > 0 && peerUserId == myUserId;
+}
+
+/**
+ * H5 冷启动或刚登录时，账号横幅缓存可能晚于第一条 WS 消息。来电判断不能在缓存为空时
+ * fail-open；用 IM 的 /users/me 补一次权威身份，并用会话戳阻止切账号后的迟到响应开页面。
+ */
+async function resolveIncomingUserId(stamp: string): Promise<string> {
+  const cached = getMyUserIdSync();
+  if (cached.length > 0) return cached;
+  try {
+    const response = await apiImWhoami();
+    if (stamp != getImSessionStamp()) return "";
+    const data = apiResData<UTSJSONObject>(response) as UTSJSONObject | null;
+    return data != null ? `${data["userId"] ?? ""}` : "";
+  } catch (_error) {
+    return "";
+  }
 }
 
 function copySession(): ImCallSession {
@@ -76,44 +166,13 @@ function parseBody(raw: any | null): UTSJSONObject | null {
   return raw as UTSJSONObject;
 }
 
-const onMessageReceived = (payload: any): void => {
-  if (payload == null) return;
-  const obj = payload as UTSJSONObject;
-  const msgType = readString(obj, "msgType");
-  if (msgType == "meeting_invite") {
-    // iOS/Android 的会议响铃由原生来电通道接管，WS 不再重复弹窗；
-    // 鸿蒙暂保留应用内弹层，后续接 H5 会议页。
-    if (isNativeImVoipEnabled()) return;
-    const invite = parseBody(obj["body"]);
-    if (invite == null || readString(invite, "silent") == "true") return;
-    const inviteId = readString(invite, "inviteId");
-    const room = readString(invite, "roomName");
-    const title = readString(invite, "title");
-    const media = readString(invite, "mediaType") == "video" ? "video" : "audio";
-    if (inviteId.length == 0 || room.length == 0 || heardMeetingInvites.has(inviteId)) return;
-    heardMeetingInvites.add(inviteId);
-    if (session.phase != "idle" && session.phase != "ended") return;
-    const convId = readString(obj, "convId");
-    const msgId = readString(obj, "msgId");
-    const sender = readString(obj, "senderName");
-    uni.showModal({
-      title: media == "video" ? "群视频通话" : "群语音通话",
-      content: (sender.length > 0 ? sender + " 邀请你加入：" : "邀请你加入：") + (title.length > 0 ? title : "群通话"),
-      confirmText: "加入",
-      cancelText: "忽略",
-      success: (res) => {
-        apiImMeetingInviteHandled(convId, msgId, inviteId, room, true);
-        if (!res.confirm) return;
-        uni.navigateTo({
-          url: "/subpackages/pages/im-meeting/im-meeting-room?room=" + encodeURIComponent(room) + "&title=" + encodeURIComponent(title) + "&status=1&host=0&call=1&video=" + (media == "video" ? "1" : "0"),
-        });
-      },
-    });
-    return;
-  }
-  if (msgType != "voip" || isNativeImVoipEnabled()) return;
+async function handleVoipMessage(obj: UTSJSONObject): Promise<void> {
   const body = parseBody(obj["body"]);
   if (body == null) return;
+  const stamp = getImSessionStamp();
+  const senderId = readString(obj, "senderId");
+  const myUserId = await resolveIncomingUserId(stamp);
+  if (stamp != getImSessionStamp() || !isIncomingCallForMe(senderId, myUserId, "")) return;
   const callId = readString(body, "callId");
   const roomName = readString(body, "roomName");
   const mediaType = readString(body, "mediaType").toLowerCase();
@@ -134,12 +193,131 @@ const onMessageReceived = (payload: any): void => {
   session.startedAt = Date.now();
   changed();
   openCallPage();
+}
+
+const onMessageReceived = (payload: any): void => {
+  if (payload == null) return;
+  const obj = payload as UTSJSONObject;
+  const msgType = readString(obj, "msgType");
+  if (msgType == "meeting_invite") {
+    const invite = parseBody(obj["body"]);
+    if (invite == null || readString(invite, "silent") == "true") return;
+    // 自己其它设备发出的会议邀请回声不展示邀请条（聊天卡片仍在）。
+    if (!isIncomingCallForMe(readString(obj, "senderId"), getMyUserIdSync(), "")) return;
+    const inviteId = readString(invite, "inviteId");
+    const room = readString(invite, "roomName");
+    const title = readString(invite, "title");
+    const media = readString(invite, "mediaType") == "video" ? "video" : "audio";
+    if (inviteId.length == 0 || room.length == 0 || heardMeetingInvites.has(inviteId)) return;
+    heardMeetingInvites.add(inviteId);
+    // ★会议邀请不再受 1v1 通话态门控：会议和通话是两件事，一条悬挂的 voip 会话
+    //   不该把会议邀请条吞掉（真机反馈：前台收不到参会提醒）。
+    const convId = readString(obj, "convId");
+    const msgId = readString(obj, "msgId");
+    const sender = readString(obj, "senderName");
+    const senderAvatar = readString(obj, "senderAvatar");
+    // #ifndef APP-HARMONY
+    // 后台/熄屏交给原生会议来电通道；前台展示应用内邀请条。
+    if (isNativeImVoipEnabled() && isAppInBackground() && !isVoipBusy()) return;
+    // #endif
+    const banner = new UTSJSONObject();
+    banner["inviteId"] = inviteId;
+    banner["convId"] = convId;
+    banner["msgId"] = msgId;
+    banner["roomName"] = room;
+    banner["title"] = title;
+    banner["senderName"] = sender;
+    banner["senderAvatar"] = senderAvatar;
+    banner["mediaType"] = media;
+    banner["passcode"] = readString(invite, "passcode");
+    // #ifdef APP-HARMONY
+    if (isNativeImVoipEnabled()) {
+      const now = Date.now();
+      const sentAtRaw = obj["sendTime"];
+      if (typeof sentAtRaw != "number") return;
+      const sentAt = sentAtRaw as number;
+      if (!Number.isSafeInteger(sentAt) || sentAt <= 0 || sentAt > now + 5000) return;
+      const expiresAt = Math.min(sentAt, now) + 60_000;
+      if (expiresAt <= now) return;
+      banner["expiresAt"] = expiresAt;
+      // 系统卡片与 WS 备用提示共用消息坐标，优先由已接管的原生卡片处理。
+      if (sentAt >= pendingHarmonyMeetingSentAt) {
+        pendingHarmonyMeetingInvite = banner;
+        pendingHarmonyMeetingSentAt = sentAt;
+        resumeHarmonyMeetingInvite();
+      }
+      return;
+    }
+    // #endif
+    console.error(`[MeetingInvite] banner show inviteId=${inviteId} room=${room} sender=${sender}`);
+    showForegroundMeetingInvite(banner);
+    return;
+  }
+  if (msgType != "voip" || isNativeImVoipEnabled()) return;
+  // H5/非原生通道必须先核实当前账号；同账号其它设备拨出的回声不得打开来电页。
+  void handleVoipMessage(obj);
 };
 
 const onCustomEvent = (payload: any): void => {
-  if (payload == null || session.callId.length == 0) return;
+  if (payload == null) return;
   const obj = payload as UTSJSONObject;
   const eventType = readString(obj, "eventType");
+  if (eventType == "meeting:invite-handled") {
+    const handled = parseBody(obj["payload"]);
+    if (handled != null) {
+      const msgId = readString(handled, "msgId");
+      const inviteId = readString(handled, "inviteId");
+      hideHandledMeetingInviteBanner(msgId, inviteId);
+      // #ifdef APP-HARMONY
+      const pending = pendingHarmonyMeetingInvite;
+      if (pending != null && ((msgId.length > 0 && readString(pending, "msgId") == msgId) ||
+        (inviteId.length > 0 && readString(pending, "inviteId") == inviteId))) {
+        clearPendingHarmonyMeetingInvite();
+      }
+      // #endif
+    }
+    return;
+  }
+  if (eventType == "meeting:invite") {
+    // ★★2026-11-28 对齐 PC：邀请的主路径改成与会话无关的 3007 事件
+    //   （一次 POST /calls/meeting-invite ⇒ 一帧 meeting:invite，不建会话、不落消息）。
+    //   与消息版共用同一条前台邀请条与同一个去重集合，差异只有「没有 convId/msgId」。
+    const signal = parseBody(obj["payload"]);
+    if (signal == null) return;
+    const inviteId = readString(signal, "inviteId");
+    const room = readString(signal, "roomName");
+    if (inviteId.length == 0 || room.length == 0 || heardMeetingInvites.has(inviteId)) return;
+    // 服务端已剔掉邀请人自己；这里再防一次多端回声（同一账号不该提醒自己开会）。
+    const fromUserId = readString(signal, "fromUserId");
+    if (fromUserId.length > 0 && fromUserId == getMyUserIdSync()) return;
+    // 后台仍在线时 Android/iOS 原生长连接接管；通话中仍保留提示，不把邀请吞掉。
+    if (isAppInBackground() && !isVoipBusy()) return;
+    // #ifdef APP-ANDROID || APP-IOS
+    const now = Date.now();
+    const sentAtRaw = signal["sentAt"];
+    if (typeof sentAtRaw != "number") return;
+    const sentAt = sentAtRaw as number;
+    if (!Number.isSafeInteger(sentAt) || sentAt <= 0 || sentAt > now + 5000 || sentAt + 60_000 <= now) return;
+    // #endif
+    heardMeetingInvites.add(inviteId);
+    const banner = new UTSJSONObject();
+    banner["inviteId"] = inviteId;
+    banner["convId"] = "";
+    banner["msgId"] = "";
+    banner["roomName"] = room;
+    banner["title"] = readString(signal, "title");
+    banner["senderName"] = readString(signal, "fromName");
+    banner["senderAvatar"] = readString(signal, "fromAvatar");
+    banner["mediaType"] = readString(signal, "mediaType") == "video" ? "video" : "audio";
+    banner["passcode"] = readString(signal, "passcode");
+    // #ifdef APP-ANDROID || APP-IOS
+    banner["expiresAt"] = sentAt + 60_000;
+    // #endif
+    console.error(`[MeetingInvite] signal banner show inviteId=${inviteId} room=${room} from=${readString(signal, "fromName")}`);
+    showForegroundMeetingInvite(banner);
+    return;
+  }
+  if (session.callId.length == 0) return;
   if (eventType != "voip:answered" && eventType != "voip:cancel" && eventType != "voip:timeout" && eventType != "voip:decline") return;
   const body = parseBody(obj["payload"]);
   if (body == null || readString(body, "callId") != session.callId) return;
@@ -170,7 +348,7 @@ export function getImCallSession(): ImCallSession { return copySession(); }
 
 export function startOutgoingImCall(convId: string, peerName: string, peerAvatar: string, mediaType: string): boolean {
   if (session.phase != "idle" && session.phase != "ended") {
-    uni.showToast({ title: "你正在通话中", icon: "none" });
+    uni.showToast({ title: t("Mobile.Meeting.busyInCall"), icon: "none" });
     return false;
   }
   const now = Date.now();
@@ -204,6 +382,10 @@ export function finishImCall(detail: string = ""): void {
 }
 
 export function clearImCallSession(): void {
+  // #ifdef APP-HARMONY
+  clearPendingHarmonyMeetingInvite();
+  // #endif
+  heardMeetingInvites.clear();
   session = new ImCallSession();
   changed();
 }

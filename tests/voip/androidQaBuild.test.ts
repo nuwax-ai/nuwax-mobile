@@ -1,6 +1,35 @@
 import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
 import { expect, it } from 'vitest';
+
+it('changes the Android login default without merging the push environments', () => {
+  const directory = mkdtempSync(resolve(tmpdir(), 'nuwax-android-resource-'));
+  try {
+    const sourceDir = resolve(directory, 'uniappx/app-android/src');
+    const source = resolve(sourceDir, 'index.kt');
+    const script = resolve(import.meta.dirname, '../../scripts/android-esp/set_app_resource_api_env.py');
+    const production = 'https://agent.nuwax.com';
+    const test = 'https://testagent.xspaceagi.com';
+    const generate = (origin: string) => [
+      `val TEST_PUSH_API_ORIGIN = "${test}"`,
+      `val PROD_PUSH_API_ORIGIN = "${production}"`,
+      'var DEFAULT_API_BASE_URL = ""',
+      'val runBlock = run {',
+      `    DEFAULT_API_BASE_URL = "${origin}"`,
+      '}',
+    ].join('\n');
+    mkdirSync(sourceDir, { recursive: true });
+    writeFileSync(source, generate(production));
+    execFileSync('python3', [script, 'test', directory]);
+    expect(readFileSync(source, 'utf8')).toBe(generate(test));
+    execFileSync('python3', [script, 'production', directory]);
+    expect(readFileSync(source, 'utf8')).toBe(generate(production));
+  } finally {
+    rmSync(directory, { recursive: true });
+  }
+});
 
 it('adds a fixed test origin only to the QA host, removes it on a normal rebuild, and rejects a production variant', () => {
   const result = execFileSync('python3', ['-c', `
@@ -53,8 +82,11 @@ import xml.etree.ElementTree as ET
 sys.path.insert(0, sys.argv[1])
 from android_resources import RESOURCE_PATH, LOCALES, configure_resources, localized_labels
 source = Path(sys.argv[2])
-with wave.open(str(source/RESOURCE_PATH/'raw/nuwax_voip_ring.wav')) as audio:
-    assert (audio.getnchannels(), audio.getsampwidth(), audio.getframerate(), audio.getnframes()) == (1, 2, 22050, 88200)
+ringtone = source/RESOURCE_PATH/'raw/nuwax_voip_ring.wav'
+ios_ringtone = source/'uni_modules/nuwax-voip/utssdk/app-ios/Resources/nuwax_voip_ring.wav'
+assert ringtone.read_bytes() == ios_ringtone.read_bytes()
+with wave.open(str(ringtone)) as audio:
+    assert (audio.getnchannels(), audio.getsampwidth(), audio.getframerate(), audio.getnframes()) == (1, 2, 22050, 110250)
     samples = array.array('h', audio.readframes(audio.getnframes()))
     if sys.byteorder != 'little': samples.byteswap()
     assert max(map(abs, samples)) < 32767

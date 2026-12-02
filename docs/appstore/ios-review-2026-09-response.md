@@ -3,7 +3,7 @@
 > **当前状态（2026-09-14）：1.0.5(105) 已通过 Transporter 上传 App Store Connect，待重新提交审核。**
 > 负责提审的同学直接从「七、重新提审步骤」开始执行。
 
-App Store Connect 路径：App Store Connect → 女娲Nuwax → 分发 → App 审核 → iOS 提交
+App Store Connect 路径：App Store Connect → 女娲伙伴 → 分发 → App 审核 → iOS 提交
 
 ### 提审时间线
 

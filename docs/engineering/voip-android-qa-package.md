@@ -1,14 +1,26 @@
 # 荣耀／华为 Android 真实 App 测试包
 
-使用 `mobile-voip` 的 `feat/nuwa-basic-2026.11-voip-calls` 源码、本机 HBuilderX 5.34 和对应隔离 SDK，生成 `com.nuwax.app` 完整女娲 App。仅忽略目录中的 QA 副本固定测试环境 `https://testagent.xspaceagi.com`，跳过商店版本升级，保留真实单聊语音／视频入口。页面资源内置，安装后无需 HBuilderX、电脑或局域网测试服务。
+使用包含当前 VoIP 实现的移动端分支（联调使用 `feat-2026.11`）、macOS 上的 HBuilderX 5.34 和同版本 Android 离线 SDK，生成 `com.nuwax.app` 完整女娲 App。标准测试包直接编译当前项目，再对导出资源设置测试环境；页面资源内置，安装后无需 HBuilderX、电脑或局域网测试服务。
 
 ## 本地准备与安装
 
+日常使用标准 Android 打包入口。在 macOS 上启动 HBuilderX 5.34 并导入项目，再在仓库根目录执行命令。
+
 ```bash
-bash scripts/voip-native/package-business-qa-android.sh
-# 手机接上并允许 USB 调试后；只有一台 Android 时不需要指定序列号
-python3 scripts/voip-native/android-qa-device.py install
+pnpm install --frozen-lockfile
+make android-tester   # 生成可直接安装的 unpackage/debug/android_release.apk
+
+make app-resource    # 自己重打可供 HBuilderX 调试的基座时使用
+make base-android     # 生成 unpackage/debug/android_debug.apk
 ```
+
+标准入口读取资源的 HBuilderX 版本，按需下载 SDK 并生成本机工作副本。团队的 Android 签名和 DCloud 离线 AppKey 沿用现有签名配置。个推、华为、荣耀、vivo、小米和 OPPO 复用已发布 APK 的客户端配置。vivo、小米和 OPPO 的厂商适配用于普通推送，专用来电按各厂商实测结果验收。
+
+先前发布的 `1.4.0` 云基座包含华为 SDK 和接听页，使用 DCloud 默认 UniPush 接收器。当前云打包和标准本地入口都会注册 `NuwaxUniPushIntentService`；它在无 Activity 时补普通 IM 通知，并把识别出的通话邀请送进原生流程。云端和本地包都必须重新验收 manifest、透传回调、通知展示及点击行为。
+
+## 历史专用诊断包
+
+旧的 `bash scripts/voip-native/package-business-qa-android.sh` 入口现在转到 `make android-tester` 的流程，不再创建或导入 QA 项目。下文专用包路径、专用验包和安装工具属于历史记录；`android-qa-device.py install` 只接受旧的专用包及其元数据，不适用于新的标准测试包。日志、快照和进程检查仍可单独使用。
 
 签名配置从 `${NUWAX_SIGNING_HOME:-$HOME/workspace/nuwax-signing}/local-secrets.env` 加载；UniPush 客户端配置为同目录下 `android/unipush-client.json`，也可用 `NUWAX_ANDROID_UNIPUSH_CONFIG` 指向受控文件。结构为：
 
@@ -69,7 +81,7 @@ python3 scripts/voip-native/android-qa-device.py reclaim
 
 v2 保留旧渠道的禁用、重要度、显式静音、自选声音及振动，只把可确认未由用户修改的旧系统默认声音迁移为随包铃声；旧系统无法可靠读取用户选择时保留原声音，不强制打开声音或绕过勿扰。分类默认值应由 App 提供，不要求用户去隐藏设置中选铃声。覆盖安装后打开 App 并接收一次来电才会创建新渠道；系统强制要求的通知／全屏授权仍按标准界面申请。
 
-`python3 scripts/voip-native/generate-android-ringtone.py` 可从源码重复生成 PCM 铃声和四种语言的原生分类名称。分类文案只维护 `constants/i18n-locales/` 两个 VoIP key；本地打包钩子校验生成资源与词典一致后复制到插件 Android library，缺失或过期时终止打包。APK 校验同时核对铃声原字节、原生分类名称及 v2 实现。`NuwaxVoip` 日志记录权限、渠道、铃声音量与模式、勿扰、锁屏、全屏 Intent 和通知分组，不采集凭据或业务载荷。
+主叫等待音、应用内提示和鸿蒙共用 `static/ringtones/ringtone.m4a`。更新音源后，安装有 `ffmpeg` 的环境可运行 `python3 scripts/voip-native/generate-android-ringtone.py`，从同一音源生成 Android 和 iOS 系统来电使用的 PCM WAV，并同步四种语言的 Android 通知分类名称。分类文案统一维护在 `constants/i18n-locales/`。本地打包钩子校验分类名称与词典一致后复制资源到插件 Android library，资源缺失或分类名称过期时终止打包。APK 校验同时核对铃声原字节、原生分类名称及 v2 实现。`NuwaxVoip` 日志记录权限、渠道、铃声音量与模式、勿扰、锁屏、全屏 Intent 和通知分组，不采集凭据或业务载荷。
 
 重新测试：来电持续响铃、重复在线／推送不导致声音停止或重启、接听停铃、拒接／主叫取消／超时停铃，以及通话中更新通知不再响铃。再核对华为锁屏是否展示来电界面。修补包构建通过仍须这两台真机复测，不能预先登记已修复。
 

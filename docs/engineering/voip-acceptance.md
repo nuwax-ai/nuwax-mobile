@@ -1,8 +1,103 @@
 # VoIP 接入验收记录
 
-更新日期为 2026-11-17。工作树 `mobile-voip`，分支 `feat/nuwa-basic-2026.11-voip-calls`；从双远程一致的 `feat-2026.11@5c71314ca028c580098623ba4f214d19d0cb206e` 派生。主 checkout 与已有调试基座未替换。
+更新日期为 2026-11-20。11 月 17 日的基线工作树 `mobile-voip`，分支 `feat/nuwa-basic-2026.11-voip-calls`；从双远程一致的 `feat-2026.11@5c71314ca028c580098623ba4f214d19d0cb206e` 派生。该轮未替换主 checkout 与已有调试基座。
 
-**当前状态：华为新包锁屏来电铃声、亮屏及原生来电界面通过；荣耀可接打且锁屏有提示／能亮屏，铃声仍待新包复测。iOS 无进程来电及三端完整验收仍待验证。生产开关保持关闭。** 本文分别注明用户实机确认、构建检查与原生日志证据，不将其中一类扩大为完整验收。
+**当前状态。** 11 月 20 日 19:42，华为 ABR-AL80 无进程、熄屏锁屏状态下，测试 Web 真实发起的一对一语音邀请经测试 IM（不带 callRoute）→ 测试空间云函数按 `brand` 动态路由华为透传 → 冷启动 → Telecom 登记 → App 直开接听页 → 自动亮屏，主叫挂断后收尾（详见 11-20 晚间复盘）。被叫接听、双向音频与铃声听感待验。vivo 锁屏无进程单聊通知此前已通过；语音在 vivo 回退普通通知，厂商来电权益待申请。
+
+## 2026-11-20 按空间配置后的回归
+
+| 已有证据 | 适用范围 | 新链路待验 |
+| --- | --- | --- |
+| 华为普通通知闭环通过（10 月 30 日） | ABR-AL80 上记录了后端调用、厂商接收和通知栏到达 | 从独立测试空间复测普通通知和点击定位 |
+| 华为锁屏无进程语音来电通过（11 月 19 日） | 单设备 HMS 灰度，确认自动亮屏、原生接听页及接听后进入通话服务 | 按当前测试包和已确认的原生能力复测，补双向音频与挂断 |
+| 荣耀退桌面、锁屏可接听和挂断（11 月 17 日） | 用户实机确认，锁屏铃声有待复测，拨入前的全部进程状态未取得 | 分别复测提示、响铃、亮屏与无进程唤醒 |
+| iPhone 后台清理后无来电（11 月 17 日） | 对应版本的实机结果 | 单独验收 PushKit 登记、签名环境与无进程来电 |
+| vivo 锁屏无进程单聊通知（11 月 20 日） | V2219A、Android 12、QA 1.4.0（140），独立测试空间到达 `VPushChannel_2`，点击进入对应会话 | 原生接听界面、铃声与双向媒体 |
+
+### vivo 单聊与语音实测
+
+以下测试均使用 V2219A 上同签名的 1.4.0（140）QA 包。18:00 的点击和开关使用临时修补的测试函数。随后测试空间一度恢复到 `f37520ffd` 的入口。18:14 从双远端提交 `1d10393b3` 发布到 `nuwax-push-test` 的 `push-send-test`，重新下载的三个函数文件均与该提交逐字节一致，入口 Git blob 为 `29d2286f5`。以下时间均为北京时间。
+
+- **注册。** 1.3.8 包内两项 `com.vivo.push.*` 客户端配置沿用了离线 SDK 模板的 `111`，覆盖了适配器的正确值；真机 `Assist_VV` 回调 `10005`。修正元数据后同签名覆盖安装，回调为 `0`，本机和 UniPush 控制台均出现厂商 Token。
+- **厂商分类。** 锁屏且 App 全部进程回收、应用未被强停时，观察到普通通知缺少 vivo 分类会出现云端 `successed_offline` 而手机无通知。标准 IM 信封以及测试 IM 实际使用的无顶层类型、含会话和消息 ID 的 IM 信封，在本轮修补版本上均下发 `category.vivo=IM`。直接对账见 17:57 与 17:59 两次实测。
+- **真实单聊。** 北京时间 18:00:54，Web 向该 vivo 发送单聊。消息 ID `249474076425326592`，测试函数请求 `0a4b07da17951688574087963220`，UniPush 任务 `RASS_1120_25dae1fc04be8b6f41c503ae983f7f4a`。18:00:58 系统发布同一文案，渠道 `VPushChannel_2`，importance 为 4；随后解锁、点通知，冷启动进入对应单聊并显示该消息。
+- **停发与恢复。** 在 App 设置关闭消息通知，IM 对同一设备返回 `pushed=false / push_disabled`，关闭期间的单聊未产生对应系统通知。恢复开关后设备自测返回 `pushed=true`。再次锁屏、回收进程，恢复后的真实单聊 `249475371718676480` 到达同一厂商渠道。
+- **语音。** 17:50:37 的真实语音邀请 `249471485364670464` 在测试函数请求 `0a4b4e7517951682400715471168` 命中普通通知回退，`callRoute` 为空，手机未唤醒。该次实拨早于分类修复。vivo 无进程原生接听需要厂商支持的通话链路，见[厂商接入记录](voip-cn-provider-onboarding.md)。
+
+#### 合入后同版本复测
+
+两次发送均从测试 Web 或另一端进入测试 IM，再由独立测试函数向单个 CID 投递。vivo 锁屏，应用未被强停，采样覆盖两次发送前后。
+
+| 场景 | IM 和测试函数 | 真机结果 |
+| --- | --- | --- |
+| 单聊文字 | 18:14:46.658 发送，消息 `249477565385805824`，函数请求 `0a4b081b17951696892847877220`。入站无顶层 `type`，出站含 `vivo: IM`，UniPush 任务 `RASS_1120_639a52f402b744171237400087e22fa2` 返回 `successed_offline` | 18:14:50.278 在 `VPushChannel_2` 建立对应文案的通知，耗时 3.62 秒 |
+| 一对一语音实拨 | 18:15:26.875 发起，消息 `249477734068129792`，函数请求 `0a4b087517951697291256311220`。入站为 `voip / call / audio`、`callRoute=null`，普通通知出站含 `vivo: IM`，受理码为 0 | 18:15:29.913 在同一渠道建立「邀请你语音通话」通知，耗时 3.04 秒。拨打至挂断后屏幕持续熄灭，无 App 进程、通话服务或全屏接听页。听感未采集 |
+
+当前测试函数支持 iOS 与华为 Android 的原生路由。vivo 若要在无进程时响铃并接听，仍需确认该应用可用的厂商离线来电能力、适配客户端并由 IM 对该设备提供相应路由。
+
+### 华为 ABR-AL80 新测试包
+
+11 月 20 日从 `d568661d6` 构建 QA 1.4.0（140），保留应用数据覆盖安装于 EMUI 14.2 / Android 12。手机回读 APK 的 SHA-256 为 `27c80e08090dd996a1a9fd878fc32fe7432b0594b9b7c3d6176d75b58efac9b5`，与本地产物一致。以下实拨均先确认锁屏、女娲无进程、应用未强停。
+
+| 测试 | 发送 | 设备观察 |
+| --- | --- | --- |
+| 18:28，测试 Web 实拨 | 消息 `249480898355924992`，测试函数请求 `0a4b09d717951704839418173167`，单 CID 指纹与华为手机一致、`callRoute=null` | 收到华为普通通知，屏幕持续熄灭。测试 IM 的自动 HMS 来电路由待接通 |
+| 18:29，有效语音邀请，另向当前设备指定 HMS | 消息 `249481242020417536`，定向回执 `successed_offline` | 18:29:26.627 系统记录启动管理阻止 `HmsPushMessageService`，女娲未启动 |
+| 18:32，仅对女娲打开关联启动和后台活动，复测定向 HMS | 消息 `249482099524898816`，定向回执 `successed_offline` | HMS 拉起推送进程和主进程，邀请经校验进入 Telecom，发布 ID 9090 的原生来电通知。在无人操作的观察窗口内屏幕持续熄灭 |
+| 18:37，在「音视频通话邀请通知」里明确选择高重要度后复拨 | 消息 `249483192531161088`，定向 HMS 任务 `RASS_1120_12594add7ac6f4279cddb4425aed1989` | 原生层登记来电并发布全屏 Intent。系统保存的重要度为 4，实际通知重要度为 3；18:37:16.488 SystemUI 以 `Not important enough` 拒绝全屏展示。18:37:54 手动亮屏后锁屏显示来电通知 |
+
+调整启动管理后已回读确认自启动关闭、关联启动和后台活动开启。18:32 的来电渠道 `nuwax-voip-incoming-v2` 已保存为高重要度（4），具体通知的有效重要度为普通（3）。定向对照额外调用了测试函数，只用于验证从 HMS 到手机的路径。
+
+18:37 已在女娲的应用通知页回读，高重要度开启屏幕提示、锁屏显示所有通知内容、振动开启，渠道选择了应用来电音。明确选择高重要度后系统记录了用户选择，实际投递仍被降级。该通实拨时全机为静音模式、铃声音量为 0，没有取得可听铃声、自动亮屏或双向通话的通过结果。
+
+### 11-20 晚间复盘：屏幕不亮的三层根因与两处修复
+
+对照代码与真机回读（`dumpsys notification`：渠道 `nuwax-voip-incoming-v2` 的原始与已保存重要度均为 4、铃声振动俱全，渠道本身无恙），18:32／18:37 屏幕不亮由三层因素叠加：
+
+1. **QA 1.4.0（140）不含 11-19 的锁屏开页补丁。** 当天验证通过的 `requestLockedHuaweiCallUi`（在 Core-Telecom `addCall` 注册成功后直接打开接听页）只存在于 `out/voip-huawei-direct-call.lGEUZIki/native-ui.patch` 与 1.3.9 隔离包，未合入任何分支；`git diff d568661d6..HEAD` 对 VoipBridge 为空证实 QA 140 无此逻辑。
+2. **主分支仅有的开页路径在无进程场景失效。** `VoipBridge.apply` 里的 `startActivity` 以 `!hidden` 为前提，冷启动无 Activity 时 `hidden = activity.get() == null` 恒为真，该分支不执行。
+3. **全屏 Intent 被 EMUI 降级拦截。** 渠道保存值为 4，但系统把该条通知的有效重要度算成 3，SystemUI 以 `Not important enough` 拒绝全屏展示；11-19 同样被拒绝，靠第 1 条的直接 `startActivity`（Telecom 后台启动豁免 + 悬浮窗权限）才点亮屏幕，铃声同理受全机静音影响。
+
+另有两处隐藏帮凶当日排除：重装 QA 包后 EMUI 把悬浮窗 appop 重置回 default（`requestLockedCallUi` 的门控必挡），且该 APK 清单未声明 `SYSTEM_ALERT_WINDOW` 时系统会隐藏悬浮窗开关、adb appops 写入也不生效（11-19 隔离包是手工在打包工程 app 清单里声明的，未进任何分支）。已在 nuwax-voip 插件清单正式声明。
+
+据此在 `feat-2026.11` 落两处修改（本轮只针对 Android，iOS 不动）：
+
+- **`VoipBridge.requestLockedCallUi`（正式化 11-19 补丁、放宽为通用门控）。** 在 `addCall` 成功回调内调用；条件为业务来电、被叫、ringing、audio、未过期、未展示过、锁屏、悬浮窗已授、通知启用、来电渠道保存重要度 ≥ HIGH、勿扰关闭，不再限定华为／API 31。渠道保存值（本机为 4）满足门控，EMUI 对单条通知的有效重要度降级不再阻断开页。
+- **`push-send-test` 按 CID 动态判定厂商通道自动路由。** 后端未带 `callRoute` 且为单 CID 语音邀请时，云函数经 `uniPush.getClientDetailByCid(cid)` 查个推云端设备档案动态判定；显式 `callRoute` 仍优先，多 CID 扇出不自动判定。
+
+#### 19:17 首轮真实链路失败与两层云函数缺陷
+
+QA 1.4.0（140，含上述原生补丁与清单声明）装机后首测：测试 Web 实拨到达华为普通通知渠道（pushagent 渠道、有效重要度 3），女娲无进程未唤醒。回读同请求云函数日志与本地复现，证实两层缺陷：
+
+1. **字段名与格式双重错位。** DCloud `getClientDetailByCid` 文档写驼峰 `phoneModel`，实测返回为下划线 `phone_model` 且取值是内部型号码（本机 `ABR-AL80`，不含品牌词）；首版按文档字段+品牌正则判空失败。按个推 REST v2 官方用户信息接口改为 **`brand` 代码判定**（华为-hw、小米-xm、vivo-vv、OPPO-op、魅族-mz、苹果-iphone），实测 `brand:"hw"` 直接命中。
+2. **IM 单 CID 数组形态。** 测试 IM `UniPushChannel.buildBody` 用 `putArray("push_clientid")`，单目标也是 `[cid]`；`prepareNativeVoip` 严格要求 `body.push_clientid === route.cid`（字符串），自动路由设置 `callRoute` 后仍会被拒并静默回退普通通知。已在「已校验单目标且自动命中」分支归一为字符串，多目标与显式路由契约不变，并补 `[cid]` 数组走真实发送分支的回归用例。
+
+#### 19:42 第二轮真实链路通过（无进程、锁屏、自动路由）
+
+前置状态（均有回读证据）：QA 1.4.0（140，`5980d2c03`+`7ff5d0f71` 等价产物 191511）、熄屏锁屏、主进程与推送进程经 run-as 同 UID 受控退出全部不存在（自然回收与 am kill 均被最近任务残留 + UniPushService sticky 自启阻挡，run-as kill 后 stopped=false 仍成立）、悬浮窗 allow、后台弹窗允许、渠道 v2 保存重要度 4、勿扰关、铃声音量 9/15 未静音。测试空间函数为 `b3b5c2f27`。
+
+- **云函数（19:42:18，141ms）。** `in`：scene=call、单 CID、`callRoute=null`、callId `call-mwowszcg-8s6pwl`。`call route auto`：`brand:"hw"`、`device_token` 长度 114、`phone_model:"ABR-AL80"`、`transport:"android-huawei"`。`call transport`：requestId `fe042bb3d266867d721e91e63bec1e77`、errCode 0。
+- **设备（19:42:19–26）。** 19.924 推送进程为 `com.igexin.sdk.HmsPushMessageService` 启动（透传接收，非 pushagent 通知）；21.064 主进程为 `VoipUniPushIntentService` 启动；25.370 Telecom 登记；25.478 发布 ID 9090 的 CallStyle 通知（`nuwax-voip-incoming-v2`、**有效重要度 4**、category=call、带接听/拒接）；25.501 `START VoipIncomingActivity from uid 10437`——**App 自身直开接听页（`requestLockedCallUi` 路径）而非 SystemUI 全屏 Intent**；25.501 系统 `buzzBeepBlinkLocked hasValidSound=true,hasValidVibrate=true`；25.532 屏幕唤醒；19:42:40 主叫挂断后页面收尾。callId 云端与设备 `nuwax-voip://call/call-mwowszcg-8s6pwl` 一致。
+
+证据：`out/voip-android-qa-20261120/real-web-retest/`（设备阶段与进程时间线）、`out/voip-android-qa-20261120/cloud-1942/function-logs.md`（云函数日志）、`controlled-exit-before-retest2.json`（受控退出基线）。
+
+**结果与局限。** 通过：无进程、锁屏、熄屏状态下，真实测试 Web 发起的一对一语音邀请经测试 IM（不带路由）→ 云函数动态判 brand → 华为透传 → 冷启动 → Telecom 登记 → App 直开接听页 → 自动亮屏，主叫挂断后收尾。未通过/未验证：**被叫侧接听、双向音频、可听铃声听感**（系统已判定通知声音有效，听感未采集）；未接听/拒接/超时路径未单独跑；vivo（brand=vv 将回退普通通知，厂商来电权益另见接入记录）、荣耀（brand 取值与 ho 通道未实测）未覆盖；多设备扇出仍要求后端逐台带显式 `callRoute`；`brand` 判定依赖个推云端档案，App 长期不在线时档案的时效性未单独验证。
+
+## 2026-11-19 华为无进程锁屏来电成功，荣耀后续复测按此流程
+
+**实测条件。** iPhone 在女娲内发起语音，华为 ABR-AL80（EMUI 14.2、Android 12、API 31）安装女娲 1.3.9 隔离测试包。华为锁屏熄屏，女娲主进程与推送进程均不存在，应用未被强行停止。测试机已允许女娲关联启动、后台活动、后台弹窗、悬浮窗和麦克风，自启动关闭、勿扰关闭。这些是该轮的设备状态，各开关的必要性需分别验证。
+
+**原生改动。** 在 Android 的 `VoipBridge.addTelecom` 中，等业务邀请校验通过、Core-Telecom 的 `addCall` 注册成功且仍由本次回调持有该通话，再发布现有 CallStyle 通知，同时尝试打开现有 `VoipIncomingActivity`。测试包再次核对 callId、被叫身份、语音类型、ringing 状态、有效期和是否已显示。仅在设备锁屏、用户已授予悬浮窗权限、来电通知已启用且渠道为 HIGH、勿扰关闭时尝试一次。保留原通知供用户操作。接听页通过 `setShowWhenLocked(true)` 和 `setTurnScreenOn(true)` 显示在锁屏之上，麦克风已授权时由用户点击接听。
+
+**实拨结果。** 22:46:47 单设备灰度命中，云端与手机 callId 均为 `f4462960-95a6-441e-95d8-6d726a400e16`。22:46:54.368 Telecom 注册成功，.443 女娲请求打开接听页，.475 系统因该窗口唤醒设备，.577 屏幕点亮，.722 来电页可见，锁屏仍生效。SystemUI 到 .869 仍以 `Not important enough` 拒绝通知全屏 Intent。用户实机反馈成功，设备进入通话中前台服务。双向听感、视频以及其他机型需单独验收。22:47:03 已回读确认共享云函数代码和环境变量恢复。仅隔离包带有原生改动。
+
+**华为和荣耀后续联调。**
+
+1. 记录机型、Android API、安装包、权限与锁屏状态。分别记录后台在线和无进程场景。在线对照需确认同一主进程锁屏存活至少 30 秒；无进程对照需确认应用仍可接收推送。
+2. 华为按已验证的单设备 HMS 路由实拨。荣耀先确认其实际厂商路由已能把同一通邀请交给原生层，再验证展示。本次测试包的机型条件为 HUAWEI / API 31，荣耀须在对应测试包启用同样的展示逻辑。每次仅对指定设备开灰度，测完回滚并回读。
+3. 对齐同一 callId 的云端回执、原生邀请、Telecom 注册、接听页启动、系统亮屏和锁屏状态。用户先不触屏，待自动展示后从锁屏点接听，分别核对双向音频、挂断和通知释放。单独记录未接、拒接和主叫取消。
+
+本机证据在 `out/voip-huawei-direct-call.lGEUZIki/`，含 `result.md`、`native-ui.patch`、签名测试包、原生与系统时间线；测试包 SHA-256 为 `15f20e72b6419cf134c4339114ba3a20a0696eba865798bbda689a6255b31311`。
 
 ## 2026-11-17 iOS 无进程链路独立跟进
 
@@ -101,7 +196,7 @@ HBuilderX 5.34 完整资源导出、最终 Android 原生构建和签名校验�
 | 原生策略 | 5 项真实 Kotlin/JVM 案例通过，新增拒绝恢复生产电话身份 |
 | 原生推送解析 | Android Gradle/JUnit 5 项通过，含普通消息回退、大整数 ID、载荷边界及强制通知包裹；修正测试脚本误收独立 policy main 的范围 |
 | HBuilderX／Gradle | 5.34 完整 Android/iOS 资源导出、88 页面；Android 原生及完整 APK 构建成功 |
-| 包校验 | `com.nuwax.app`、女娲Nuwax、1.3.6（136）；签名、原生实现及 718 个内置资源逐一核对，无私钥文件／HX 调试服务／测试监听声明 |
+| 包校验 | `com.nuwax.app`、女娲伙伴、1.3.6（136）；签名、原生实现及 718 个内置资源逐一核对，无私钥文件／HX 调试服务／测试监听声明 |
 | 安装与真机 | 出包时未连接荣耀；随后用户自行安装，确认前台、退桌面、锁屏来电／接听／挂断通过，详见下节。全部 App 进程不存在时的自动来电仍待测试 |
 | 生产 | 未上传产物、部署或改动生产配置 |
 
@@ -149,7 +244,7 @@ APK 为 `out/voip-business-packages/Nuwax-VoIP-Test-20261117-162714.apk`，SHA-2
 | HBuilderX | 5.34.2026102909 完整资源导出通过；88 个页面。离线宿主包含 8 个 UTS 模块；编译期间临时设置已恢复 |
 | 全仓 Vitest | 922 项通过、54 项失败、3 个未处理错误；与干净 HEAD 基线逐条比较，失败案例完全相同，没有新增失败 |
 | i18n | 22 项既有审计问题，位于 launch 隐私页及 useRequest；本次 VoIP 文案覆盖实际四种语言 |
-| 签名与设备 | `com.nuwax.app`、女娲Nuwax、1.3.6（136）；更新后的 `NuwaxAppProfile`，内嵌文件确认覆盖 LLD16 和 zhengqiang，APNs environment 为 development |
+| 签名与设备 | `com.nuwax.app`、女娲伙伴、1.3.6（136）；更新后的 `NuwaxAppProfile`，内嵌文件确认覆盖 LLD16 和 zhengqiang，APNs environment 为 development |
 | 环境与独立性 | 固定 `https://testagent.xspaceagi.com`；发行资源全部内置并逐文件核对，无 DCloudDebugServe，`ipatype=2`；签名宿主拒绝恢复遗留生产电话身份 |
 | 实机与生产 | 本轮没有安装、拨号或更改手机设置；没有上传、部署或改动生产配置。完整后台/无进程 APNs 仍待后端与两台 iPhone 联调 |
 
@@ -159,7 +254,7 @@ IPA：`out/voip-business-packages/Nuwax-VoIP-Test-20261117-113500.ipa`，67,616,
 
 ### 15:15 iPhone 16 覆盖安装与启动核对
 
-按用户要求将上述同一 IPA 覆盖安装到 LLD16（iPhone 16），设备回读确认 `com.nuwax.app`、女娲Nuwax、1.3.6（136），安装回执成功。首次启动被锁屏拒绝；用户解锁后启动成功，进程回读确认存活。本次仅安装与启动，没有发起新通话。
+按用户要求将上述同一 IPA 覆盖安装到 LLD16（iPhone 16），设备回读确认 `com.nuwax.app`、女娲伙伴、1.3.6（136），安装回执成功。首次启动被锁屏拒绝；用户解锁后启动成功，进程回读确认存活。本次仅安装与启动，没有发起新通话。
 
 发现该手机仍保留 11 月 16 日 HBuilderX 的开发页面代码缓存；先备份旧 `www`，再只将 `Documents/uni-app-x/apps/__UNI__8BF05E4/www` 替换为本 IPA 内置资源，没有卸载、清数据或操作相邻 `wxstorage`。设备回读的 `app-service.js`（6,697,428 字节）与 IPA 内文件 SHA-256 完全相同，测试环境配置随本次资源生效。此操作不涉及生产配置或 APNs 发送。
 
@@ -325,7 +420,7 @@ iPhone 加号面板曾出现能力日志 enabled=true、原生布局只显示文
 - [业务接入说明](voip-business-integration.md)为当前对接入口；正式协议改为 RTC rooms/tokens、IM voip 消息和 3007 事件，原生控制 WS 独立于宿主聊天连接。
 - `pnpm voip:test` 56 项通过；全量 804 通过 / 37 项既有失败，相对合并后基线没有新增失败。
 - HBuilderX 5.34 Android 完整 App 编译、iOS 完整资源导出、Swift 6 原生桥编译及鸿蒙未签名 HAP 构建通过。
-- Android 完整 App 本地 HX 基座已生成，`com.nuwax.app` / 1.3.3（133）/“女娲Nuwax”；包含 debug server、CallStyle/Telecom/UniPush，不含专用测试监听声明或 deviceTest 标记。路径 `out/voip-business-packages/android_debug-20261109-150558.apk`。
+- Android 完整 App 本地 HX 基座已生成，`com.nuwax.app` / 1.3.3（133）/“女娲伙伴”；包含 debug server、CallStyle/Telecom/UniPush，不含专用测试监听声明或 deviceTest 标记。路径 `out/voip-business-packages/android_debug-20261109-150558.apk`。
 - iOS 完整 App 本地 HX 基座签名及动态 framework 依赖检查通过，完整业务资源和 7 个 UTS 模块，含 DebugServe/LiveKit/ESP/scopeparser，ipatype=1，无测试标记。路径 `out/voip-business-packages/iOS_debug-latest.ipa`。
 - iPhone 16 后续已接回，覆盖安装完整 App，16:21 HBuilderX local 自定义基座模式完成同步和启动，16:26 同账号呼叫拦截热更新成功；设备 app-service.js 与当前开发产物 SHA-256 一致。镜像确认消息页、联系人与“我的”1.3.3 正常。
 - 16:35 按用户最新要求，安卓接回并覆盖为同分支 VoIP 完整业务版，覆盖前确认签名一致，未卸载或清数据。HX 编译、安装、同步与 App Show 日志通过；安装后 APK 确认 native 来电 Activity/通话服务存在，专用测试监听和 deviceTest 标记不存在。普通发布包不作为此次 VoIP 测试包。
@@ -347,7 +442,7 @@ iPhone 加号面板曾出现能力日志 enabled=true、原生布局只显示文
 ## 2026-11-09 UniPush 原生接收排查
 
 - 后端只读刷新到 `nuwax-im/feat-video-meeting@c626558ead9c427c713335dd38426f81151b7406`，确认 `UniPushChannel` 仍发送 `force_notification=true`。5.34 的普通 UniPush 接收器会直接生成通知，原有 UTS receive 分流不足以触发原生来电。详细协议核对文档的其余接口仍以原记录版本为准，本轮没有修改后端。
-- 来电接收器、最小载荷解析均归属 `uni_modules/nuwax-voip`；生成脚本在完整 App 原生模块注册唯一 SDK 接收器子类，普通推送和 CID 回调沿用父类。载荷只接受有效 convId/msgId，不信任推送凭据；会话、消息参与方、时效、重复与终态仍由既有原生流程检查。关闭适配后恢复 SDK 接收器。
+- 当前唯一 Getui 接收器归属 `uni_modules/nuwax-push-keepalive`，由云打包直接编译，本地生成脚本复用同一源码；VoIP 最小载荷解析仍归属 `uni_modules/nuwax-voip`，接收器通过反射进行可选分流。载荷只接受有效 convId/msgId，不信任推送凭据；会话、消息参与方、时效、重复与终态仍由既有原生流程检查。
 - `pnpm voip:test`：10 个文件、57 项通过；`pnpm voip:android:push:check` 在真实 Kotlin/JSONObject 中运行 5 项载荷测试，0 失败。验证强制通知包装、字符串包装、int64、拒绝浮点舍入值、载荷界限和普通消息回退。未因本轮修改重跑全量测试，不将前批全量数据当作本批结果。
 - HBuilderX 5.34 完整 Android/iOS App 资源导出通过；Android 本地完整基座 `out/voip-business-packages/android_debug-20261109-181005.apk` 构建成功，manifest 有 `VoipUniPushIntentService`、`VoipCallService`，无 SDK 旧接收器重复声明、专用测试监听或 deviceTest 标记。18:18 由 HBuilderX 覆盖安装，未卸载/清数据。HX 调试资源同步缺少的 8002 reverse 端口补齐后，18:20:51 App 启动并完成真实业务控制鉴权，未重启 ADB、未修改主 checkout、未上传基座。
 - 实机持久化的 Getui 接收器为新原生类，SDK CID 与 UTS 已登记 CID 一致；当前本地配置有 Getui AppID，未配置 Xiaomi 适配。不能由“已取得 CID”或“服务端返回成功”推导厂商推送到达。
@@ -406,7 +501,7 @@ NW-367 推送前置仅作为用户提供的关联线索，未独立核实工单�
 | 持续与释放 | 锁屏双向语音 30 分钟；挂断后无麦克风/摄像头占用、通知、FGS 或 VoIP 长时任务残留 |
 | 账号 | 登出、切账号、登录刷新、旧请求返回、旧设备/旧 token 来电隔离 |
 | 既有音频 | 录音取消、ASR/TTS、消息音视频与通话互斥；冷启动系统接听也要验证原生音频焦点，无旧录音自动恢复 |
-| iOS 安装范围 | iOS 15–17.3 前台与普通通知；17.4+ PushKit/LCK；两种系统版本分别安装测试 |
+| iOS 安装范围 | iOS 15–17.3 PushKit/CallKit；17.4+ PushKit/LCK；两种系统版本分别安装测试 |
 | Harmony ArkWeb | 系统接听、锁屏持续双向音频、主 Ability 返回、媒体 Ability 生命周期、相机前后台切换和后台挂断释放 |
 | 正式智能体 | 正式服务真实呼叫、正确上下文、双向语音；合成音轨不计入此项 |
 

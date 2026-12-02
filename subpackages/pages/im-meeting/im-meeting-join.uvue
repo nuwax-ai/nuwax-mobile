@@ -15,6 +15,8 @@
   -->
   <view class="mj-page">
     <safety-zone />
+    <!-- 前台会议邀请条：本页可能位于栈顶，需自挂一份（见 im-meeting-home 同款注释）。 -->
+    <meeting-invite-banner />
 
     <view class="mj-header">
       <view class="mj-header__btn" hover-class="mj-header__btn--active" @click="handleBack">
@@ -29,12 +31,14 @@
     <scroll-view class="mj-body" direction="vertical" :show-scrollbar="false">
       <view class="mj-card">
         <text class="mj-label">{{ t("Mobile.Meeting.joinNoLabel") }}</text>
+        <!-- 输入类型见 noInputType：Android/iOS 用 number 拉数字键盘；鸿蒙必须 text（见注释） -->
         <input
           class="mj-input"
+          :type="noInputType"
           v-model="rawNo"
           :maxlength="80"
           :placeholder="t('Mobile.Meeting.joinNoPlaceholder')"
-          placeholder-style="color:#b0aebc"
+          placeholder-style="color:#b0aebc;font-size:14px"
         />
       </view>
 
@@ -46,7 +50,7 @@
           type="number"
           :maxlength="6"
           :placeholder="t('Mobile.Meeting.joinPasscodePlaceholder')"
-          placeholder-style="color:#b0aebc"
+          placeholder-style="color:#b0aebc;font-size:14px"
         />
         <!-- 设了密码却没填：就地提示，不把用户丢回上一屏（PC 由服务端拦，端上先讲清楚） -->
         <text v-if="needPasscodeHint" class="mj-hint mj-hint--warn">{{ t("Mobile.Meeting.passcodeRequired") }}</text>
@@ -78,6 +82,7 @@
   import { apiImMeetingPublicRoomSafe } from "@/servers/imMeeting";
   import { hasLoginSession } from "@/utils/authSession";
   import { apiResCode, apiResData } from "@/utils/apiResponse";
+  import MeetingInviteBanner from "@/components/meeting-invite-banner/meeting-invite-banner.uvue";
   import { emptyI18nParams, t as translateFn } from "@/utils/i18n";
   import { normalizeMeetingNo, readInviteNoFromUrl } from "@/utils/meeting/meetingLink";
 
@@ -89,17 +94,20 @@
   /** 上次校验提示「该会议需要入会密码」：只在用户填了空密码试过之后亮起。 */
   const needPasscodeHint = ref<boolean>(false);
 
-  onLoad((options: any) => {
-    // 邀请卡片/深链带过来的会议号（或 slug）：预填，用户点一下就能进
-    if (options == null) {
-      return;
-    }
-    const obj = options as UTSJSONObject;
-    const preset = obj["room"];
-    if (preset != null) {
-      rawNo.value = `${preset}`;
-    }
-  });
+  /**
+   * 会议号输入框的类型。
+   * · Android / iOS：number 只改键盘，程序写入的邀请码照常显示 → 保留数字键盘。
+   * · 鸿蒙：ArkUI 的 InputType.Number 会强制过滤文本，**连程序写入的预填值也过滤**；
+   *   而邀请链接带的是分享 slug（如 `rn5usnh5mmbm`），用 number 会被截成一串残缺数字，
+   *   页面自动入会再拿这个错值去校验 → 就报「会议号格式不对」。
+   *   该字段本来就要吃 slug / 整条邀请链接，鸿蒙只能维持文本输入。
+   */
+  // #ifdef APP-HARMONY
+  const noInputType: string = "text";
+  // #endif
+  // #ifndef APP-HARMONY
+  const noInputType: string = "number";
+  // #endif
 
   function handleBack(): void {
     uni.navigateBack({ delta: 1 });
@@ -212,9 +220,13 @@
       //   ★入会密码随 query 带过去：令牌接口对设了密码的会议会校验它；
       //     不传的话用户刚输完密码又会在下一屏 401。
       const roomTitle = readStr(data, "title");
+      // ★链接里带的可能是分享 slug：服务端在这里已经把真实房间名/会议号返回了，
+      //   进会中页用真实值，页面上的「会议号」才不会显示成一串 slug。
+      const resolved = readStr(data, "room");
+      const pageRoom = resolved.length > 0 ? resolved : room;
       const statusValue = status >= 0 ? status : 1;
       const url =
-        `/subpackages/pages/im-meeting/im-meeting-room?room=${encodeURIComponent(room)}` +
+        `/subpackages/pages/im-meeting/im-meeting-room?room=${encodeURIComponent(pageRoom)}` +
         `&title=${encodeURIComponent(roomTitle)}` +
         `&status=${statusValue}` +
         `&start=&members=0` +
@@ -228,6 +240,30 @@
       checking.value = false;
     }
   }
+
+  /**
+   * ★必须写在 handleSubmit 之后：uvue 同级函数不支持前向引用（error18）。
+   *
+   * `room`：邀请卡片/会议链接带过来的会议号或 slug（预填）。
+   * `auto=1`：从会议链接点进来的 —— 先自动校验一次：
+   *   · 会议不需要密码 / 已随链接带密码 ⇒ 直接进会；
+   *   · 需要密码 ⇒ 停在密码输入框（needPasscodeHint 会亮），用户填完再点「加入」。
+   */
+  onLoad((options: any) => {
+    if (options == null) {
+      return;
+    }
+    const obj = options as UTSJSONObject;
+    const preset = obj["room"];
+    if (preset != null) {
+      rawNo.value = `${preset}`;
+    }
+    const auto = obj["auto"];
+    if (auto != null && `${auto}` == "1" && rawNo.value.trim().length > 0) {
+      // 等首帧渲染完再发请求：成功时直接 redirectTo 会中页，失败/缺密码时本页已经可见
+      setTimeout(() => { handleSubmit(); }, 60);
+    }
+  });
 </script>
 
 <style lang="scss" scoped>
@@ -290,7 +326,7 @@
   .mj-label {
     font-size: 13px;
     line-height: 18px;
-    color: rgba(21, 23, 31, 0.55);
+    color: rgba(21, 23, 31, 0.8);
   }
 
   .mj-input {
@@ -301,11 +337,12 @@
     color: #141416;
   }
 
+  /* 与发起会议页一致：提示文案用 rgba(21,23,31,0.8)，0.4 在灰底上发灰读不清 */
   .mj-hint {
     margin-top: 6px;
     font-size: 11px;
     line-height: 16px;
-    color: rgba(21, 23, 31, 0.4);
+    color: rgba(21, 23, 31, 0.8);
   }
 
   .mj-hint--warn {

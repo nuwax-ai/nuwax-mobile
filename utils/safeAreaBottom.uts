@@ -15,22 +15,37 @@ import { hasAppPrivacyConsent } from "@/utils/appPrivacyConsent";
 
 const SAFE_BOTTOM_STORAGE_KEY = "NUWAX_SAFE_BOTTOM_PX";
 
+/**
+ * 非有限值一律归零。个别 Android 机型/时机 getSystemInfoSync().safeAreaInsets.bottom
+ * 会给出 NaN：NaN 参与 px 拼接就是 "NaNpx"（无效样式），让位高度/transform 整段失效
+ * ——真机症状就是聊天页表情面板盖住输入坞、页面不顶上去（2026-11-30 真机日志实测
+ * safe=NaN → lift=NaN → dockT=translateY(-NaNpx)）。
+ */
+const finiteOrZero = (value: number): number => {
+  if (isNaN(value) || value < 0) return 0;
+  return value;
+};
+
 /** 底部安全区实测值（0 = 这一拍取不到，也可能是真的 0）。 */
 const readSafeBottomLive = (): number => {
   if (!hasAppPrivacyConsent()) return 0;
-  // #ifdef APP-HARMONY
-  // 鸿蒙口径：页面 setup 阶段 getSystemInfoSync().safeAreaInsets.bottom 恒为 0，真值要等
-  // onReady 才读到（真机实测 25）。getWindowInfo 与主 Tab 同一口径（见 utils/mainTabSafeArea.uts），
-  // 多数机型 setup 期就有值，个别机型首帧同样为 0 —— 所以还要靠下面的缓存兜住。
-  const winInsets = uni.getWindowInfo().safeAreaInsets;
-  if (winInsets != null && winInsets.bottom > 0) {
-    return winInsets.bottom;
+  // #ifdef APP
+  // getWindowInfo 与主 Tab 同一口径（见 utils/mainTabSafeArea.uts）：鸿蒙 setup 阶段
+  // getSystemInfoSync 恒 0、个别 Android 机型 getSystemInfoSync 给 NaN，都优先走这里；
+  // 取不到（0/NaN）再回落下面的系统信息。getWindowInfo 未就绪时抛错也按取不到处理。
+  try {
+    const winInsets = uni.getWindowInfo().safeAreaInsets;
+    if (winInsets != null && winInsets.bottom > 0 && !isNaN(winInsets.bottom)) {
+      return finiteOrZero(winInsets.bottom);
+    }
+  } catch (_eWinBottom) {
+    // ignore：回落系统信息
   }
   // #endif
   const info = uni.getSystemInfoSync();
   const safeBottom = info.safeAreaInsets?.bottom;
-  if (safeBottom != null && safeBottom > 0) {
-    return safeBottom;
+  if (safeBottom != null && safeBottom > 0 && !isNaN(safeBottom)) {
+    return finiteOrZero(safeBottom);
   }
   return 0;
 };
@@ -50,7 +65,7 @@ const ensureSafeBottomHydrated = (): void => {
     const raw = uni.getStorageSync(SAFE_BOTTOM_STORAGE_KEY);
     if (raw != null) {
       const n = parseInt(`${raw}`);
-      if (n > 0) {
+      if (!isNaN(n) && n > 0) {
         safeBottomCached = n;
       }
     }
@@ -61,7 +76,7 @@ const ensureSafeBottomHydrated = (): void => {
 
 /** 记下真值：模块变量 + 落盘（值没变不重复写）。 */
 const rememberSafeBottom = (value: number): void => {
-  if (value <= 0) return;
+  if (isNaN(value) || value <= 0) return;
   if (safeBottomCached == value) return;
   safeBottomCached = value;
   try {
@@ -77,15 +92,15 @@ export const primeSafeAreaBottom = (): void => {
   rememberSafeBottom(readSafeBottomLive());
 };
 
-/** 底部安全区高度；普通屏为 0。 */
+/** 底部安全区高度；普通屏为 0（返回值恒为有限数，见 finiteOrZero）。 */
 export const getSafeAreaBottom = (): number => {
   ensureSafeBottomHydrated();
   const live = readSafeBottomLive();
   if (live > 0) {
     // 顺手刷新缓存：任何一次取到真值的调用都能让后续页面受益（含下次启动）
     rememberSafeBottom(live);
-    return live;
+    return finiteOrZero(live);
   }
   // 这一拍取不到：用已记下的真值（启动后 / 上次运行），没有就按 0
-  return safeBottomCached > 0 ? safeBottomCached : 0;
+  return finiteOrZero(safeBottomCached > 0 ? safeBottomCached : 0);
 };

@@ -4,7 +4,7 @@ import { resolve } from 'node:path';
 import { runInNewContext } from 'node:vm';
 import { describe, expect, it, vi } from 'vitest';
 
-const latestEntry = resolve(import.meta.dirname, '../../uniCloud-alipay/cloudfunctions/push-send/index.js');
+const latestEntry = resolve(import.meta.dirname, '../../uniCloud-alipay/cloudfunctions/push-send-test/index.js');
 const backupEntry = resolve(import.meta.dirname, '../../backups/unicloud/push-send/v1.3.7/index.js');
 const entries = [backupEntry, latestEntry] as const;
 const { prepareVoip } = createRequire(latestEntry)('./voip');
@@ -12,36 +12,57 @@ const { prepareVoip } = createRequire(latestEntry)('./voip');
 const ordinaryFixtures = JSON.parse(readFileSync(resolve(import.meta.dirname, 'fixtures/push-send-ordinary.json'), 'utf8'));
 const now = 1_793_000_000_000;
 const locator = { type: 'voip', convId: '245475557381246976', msgId: '9223372036854775807' };
+const senderAvatar = '/api/user/avatar/10001/profile-hash';
+/**
+ * 小米通知类别 + 模板是新增的厂商参数，只走 Android 通知；历史断言只关心
+ * 角标/通话渠道是否被误加，所以比对前剥掉 XM，专门的小米用例单独覆盖。
+ */
+function stripXiaomi(options: unknown) {
+  if (!options || typeof options !== 'object') return options;
+  const copy = JSON.parse(JSON.stringify(options));
+  if (copy.android && typeof copy.android === 'object') {
+    delete copy.android.XM;
+    if (!Object.keys(copy.android).length) delete copy.android;
+  }
+  if (copy.harmony && typeof copy.harmony === 'object' && !Object.keys(copy.harmony).length) delete copy.harmony;
+  return Object.keys(copy).length ? copy : undefined;
+}
+
+/** 回显里的 xiaomiChannel 是本次新增；与历史备份对账时剥掉。 */
+function stripXiaomiEcho(result: any) {
+  const copy = JSON.parse(JSON.stringify(result));
+  if (copy?.data?.applied) delete copy.data.applied.xiaomiChannel;
+  return copy;
+}
+
+/** 读取本次下发的小米渠道参数。 */
+function xiaomiOptions(args: any) { return args?.options?.android?.XM; }
+
 const notificationOnlyTransports = [
-  ['android-honor', 'android'],
-  ['android-xiaomi', 'android'],
-  ['android-vivo', 'android'],
-  ['android-oppo', 'android'],
-  ['android-oppo-global', 'android'],
-  ['android-meizu', 'android'],
-  ['android-smartisan', 'android'],
-  ['android-fcm', 'android'],
-  ['harmony-huawei', 'harmonyos'],
+  ['android-honor', 'ho'],
+  ['android-xiaomi', 'xm'],
+  ['android-oppo', 'op'],
+  ['android-oppo-global', 'opg'],
+  ['android-meizu', 'mz'],
+  ['android-smartisan', 'st'],
+  ['android-fcm', 'fcm'],
 ] as const;
 
-function load(entry = latestEntry, env: Record<string, string> = {}, routes: Record<string, unknown>[] = []) {
+function load(entry = latestEntry, env: Record<string, string> = {}, spaceId = 'env-00jy72x2l4nj') {
   const send = vi.fn().mockResolvedValue({ errCode: 0, data: { accepted: true } });
   const request = vi.fn().mockResolvedValue({ errCode: 0, data: { accepted: true } });
   const manager = { sendMessage: send, request };
-  const query = {
-    where: vi.fn((filter: { _id: string[] }) => {
-      const selected = routes.filter(route => filter._id.includes(String(route._id)));
-      return { field: () => ({ limit: () => ({ get: async () => ({ data: selected }) }) }) };
-    }),
-  };
-  const collection = vi.fn(() => query);
-  const database = vi.fn(() => ({ collection, command: { in: (ids: string[]) => ids } }));
+  const database = vi.fn(() => { throw new Error('push delivery should not query a database'); });
+  const log = vi.fn();
   const module = { exports: {} as any };
   runInNewContext(readFileSync(entry, 'utf8'), { filename: entry, exports: module.exports, require: createRequire(entry), Buffer,
     process: { env: { PUSH_SIGN_KEY: 'fixture-only-sign', ...env } },
-    uniCloud: { database, getPushManager: () => manager }, console: { log() {}, error() {} } });
-  return { send, request, manager, database, collection, query,
-    call: (body: any, sign = 'fixture-only-sign') => module.exports.main({ headers: { 'x-push-sign': sign }, body: JSON.stringify(body) }) };
+    uniCloud: { database, getPushManager: () => manager }, console: { log, error() {} } });
+  return { send, request, manager, database, log,
+    // The deployed space decides the business environment written into native pushes.
+    call: (body: any, sign = 'fixture-only-sign') => module.exports.main(
+      { headers: { 'x-push-sign': sign }, body: JSON.stringify(body) },
+      { SPACEINFO: { spaceId } }) };
 }
 
 describe('native call delivery', () => {
@@ -52,6 +73,35 @@ describe('native call delivery', () => {
     push_clientid: cid, title: 'Nuwax', content: 'call',
     callRoute: { cid, platform: 'ios', transport: 'ios-voip', environment: 'development', registrationId },
     payload: { ...locator, callId: 'same-call', calleeId: 'bob', convType: 1, mediaType: 'audio', expiresAt },
+  });
+
+  it('uses each iOS registration from the IM batch and keeps other recipients on their existing routes', async () => {
+    const { call, send } = load();
+    const nextRegistrationId = '2872678e-3315-4a30-b20f-12200b5f74ed';
+    const { callRoute, ...body } = makeBody();
+    const iosVoip = {
+      [cid]: { registrationId },
+      'second-ios': { registrationId: nextRegistrationId },
+      'invalid-ios': { registrationId: 'not-a-version' },
+      'outside-batch': { registrationId },
+    };
+    const result = await call({
+      ...body, push_clientid: [cid, 'second-ios', 'android-cid', 'invalid-ios', cid],
+      payload: { ...body.payload, scene: 'call', calleeId: '1234', iosVoip, senderAvatar },
+    });
+    expect(result.errCode).toBe(0);
+    expect(send).toHaveBeenCalledTimes(3);
+    expect(result.data.results.slice(0, 2)).toMatchObject([
+      { cid, transport: 'ios-voip' }, { cid: 'second-ios', transport: 'ios-voip' },
+    ]);
+    for (const [index, expected] of [registrationId, nextRegistrationId].entries()) {
+      const args = send.mock.calls[index][0];
+      expect(JSON.parse(args.options.ios.payload)).toMatchObject({ routeRegistrationId: expected, calleeId: '1234', senderAvatar });
+      expect(args.payload).not.toHaveProperty('iosVoip');
+    }
+    expect(send.mock.calls[2][0].push_clientid).toEqual(['android-cid', 'invalid-ios']);
+    expect(send.mock.calls[2][0].payload.senderAvatar).toBe(senderAvatar);
+    expect(send.mock.calls[2][0].payload).not.toHaveProperty('iosVoip');
   });
 
   it('sends the real iOS VoIP options to one device and returns only its provider task status', async () => {
@@ -70,16 +120,12 @@ describe('native call delivery', () => {
     expect(send.mock.calls[2][0].request_id).not.toBe(args.request_id);
   });
 
-  it('sends Huawei Android pure transmission only when enabled', async () => {
+  it('sends Huawei Android pure transmission for a verified route', async () => {
     const transport = 'android-huawei';
     const body = makeBody();
-    const invitation = { ...body, callRoute: { cid, platform: 'android', transport }, settings: { ttl: 2000 }, options: { ios: { type: 'voip' } } };
-    const disabled = load();
-    expect((await disabled.call(invitation)).errCode).toBe(503);
-    expect(disabled.request).not.toHaveBeenCalled();
-    expect(disabled.send).not.toHaveBeenCalled();
+    const invitation = { ...body, payload: { ...body.payload, senderAvatar }, callRoute: { cid, platform: 'android', transport }, settings: { ttl: 2000 }, options: { ios: { type: 'voip' } } };
 
-    const { call, send, request, manager } = load(latestEntry, { NUWAX_VOIP_ANDROID_TRANSPORTS: transport });
+    const { call, send, request, manager } = load();
     expect((await call(invitation)).errCode).toBe(0);
     expect(send).not.toHaveBeenCalled();
     const args = request.mock.calls[0][0];
@@ -89,17 +135,101 @@ describe('native call delivery', () => {
     });
     const transmission = args.requestData.push_message.transmission;
     expect(args.requestData.push_channel).toEqual({ android: { ups: { transmission } } });
-    expect(JSON.parse(transmission)).toEqual({ unipush_version: '2.0', payload: { ...body.payload, delivery: 'android-native' } });
+    expect(JSON.parse(transmission)).toEqual({ unipush_version: '2.0', payload: { ...body.payload, delivery: 'android-native', senderAvatar } });
 
     Object.assign(manager, { request: undefined });
     expect(await call(invitation)).toMatchObject({ errCode: 503, errMsg: 'UniPush transmission adapter unavailable' });
     expect(send).not.toHaveBeenCalled();
   });
 
-  it.each(notificationOnlyTransports)('keeps %s unavailable for native calls on %s', async (transport, platform) => {
-    const { call, send, request } = load(latestEntry, { NUWAX_VOIP_ANDROID_TRANSPORTS: transport });
-    const result = await call({ ...makeBody(), callRoute: { cid, platform, transport } });
-    expect(result).toEqual({ errCode: 400, errMsg: 'native call transport unavailable' });
+  it('sends a capability-gated Android Getui transmission without a vendor strategy', async () => {
+    const body = makeBody(Date.now() + 45_000);
+    const { call, send, request } = load();
+    expect((await call({
+      ...body, push_clientid: [cid],
+      callRoute: { cid, platform: 'android', transport: 'android-getui' },
+    })).errCode).toBe(0);
+
+    expect(request).not.toHaveBeenCalled();
+    expect(send).toHaveBeenCalledOnce();
+    const args = send.mock.calls[0][0];
+    expect(args).toMatchObject({
+      push_clientid: [cid], force_notification: false,
+      payload: { callId: 'same-call', delivery: 'android-native' },
+    });
+    expect(args.settings.ttl).toBeGreaterThan(5_000);
+    expect(args.settings.ttl).toBeLessThanOrEqual(45_000);
+    expect(args.settings).not.toHaveProperty('strategy');
+  });
+
+  it('sends one Huawei HarmonyOS VoIP request through the dedicated vendor channel', async () => {
+    const { call, send, request } = load();
+    const { payload, ...body } = makeBody();
+    const invitation = { ...body, push_clientid: [cid],
+      callRoute: { cid, platform: 'harmonyos', transport: 'harmony-huawei' },
+      payload: { ...payload, scene: 'call', calleeId: '10002', roomName: 'call-same-call', token: 'omitted', senderAvatar },
+      options: { ios: { type: 'voip' } }, settings: { ttl: 30000 },
+    };
+    expect((await call(invitation)).errCode).toBe(0);
+    expect(send).not.toHaveBeenCalled();
+    expect(request).toHaveBeenCalledOnce();
+    const args = request.mock.calls[0][0];
+    expect(args).toMatchObject({
+      method: 'POST', module: '/push/single/cid',
+      requestData: { audience: { cid: [cid] }, settings: { ttl: 30000, strategy: { hoshw: 2 } } },
+    });
+    const channel = args.requestData.push_channel.harmony.custom.HW;
+    expect(channel.type).toBe('voip_call');
+    expect(args.requestData.push_channel.harmony.options.HW).toEqual({ '/pushOptions/testMessage': true });
+    expect(JSON.parse(JSON.parse(channel.payload).extraData)).toEqual({ ...payload, calleeId: '10002', senderAvatar });
+    expect(Object.keys(args.requestData.push_channel)).toEqual(['harmony']);
+    await call({ ...invitation, push_clientid: cid });
+    expect(request.mock.calls[1][0].requestData.request_id).toBe(args.requestData.request_id);
+  });
+
+  it('drops the HarmonyOS test marker outside the test space', async () => {
+    const { call, request } = load(latestEntry, {}, 'env-production-space');
+    const { payload, ...body } = makeBody();
+    await call({ ...body, push_clientid: [cid],
+      callRoute: { cid, platform: 'harmonyos', transport: 'harmony-huawei' },
+      payload: { ...payload, scene: 'call', calleeId: '10002', pushEnvironment: 'production' } });
+    const channel = request.mock.calls[0][0].requestData.push_channel.harmony;
+    expect(channel.options).toBeUndefined();
+    expect(Object.keys(channel)).toEqual(['custom']);
+  });
+
+  it('rejects malformed HarmonyOS routes and skips expired calls without falling back to a notification', async () => {
+    const { call, send, request } = load();
+    const { payload, ...body } = makeBody();
+    const route = { cid, platform: 'harmonyos', transport: 'harmony-huawei' };
+    const invitation = { ...body, callRoute: route, payload: { ...payload, scene: 'call', calleeId: '10002' } };
+    expect((await call({ ...invitation, push_clientid: [cid, 'other-cid'] })).errCode).toBe(400);
+    expect((await call({ ...invitation, callRoute: { ...route, platform: 'android' } })).errCode).toBe(400);
+    expect(await call({ ...invitation, payload: { ...invitation.payload, expiresAt: Date.now() - 1 } }))
+      .toEqual({ errCode: 0, data: { skipped: true } });
+    expect(request).not.toHaveBeenCalled();
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it.each(notificationOnlyTransports)('delivers an explicit %s route by notification', async (transport) => {
+    const { call, send, request } = load();
+    const body = makeBody();
+    const callRoute = { cid, platform: 'android', transport };
+    expect((await call({ ...body, push_clientid: [cid], callRoute })).errCode).toBe(0);
+    expect(send).toHaveBeenCalledOnce();
+    expect(send.mock.calls[0][0]).toMatchObject({ push_clientid: [cid], payload: body.payload });
+    expect(send.mock.calls[0][0].payload).not.toHaveProperty('delivery');
+    expect(send.mock.calls[0][0].settings).not.toHaveProperty('strategy');
+    expect(request).not.toHaveBeenCalled();
+  });
+
+  it('rejects a notification-only route for a different target and skips expired invitations', async () => {
+    const { call, send, request } = load();
+    const callRoute = { cid, platform: 'android', transport: 'android-honor' };
+    expect(await call({ ...makeBody(), push_clientid: [cid, 'other-cid'], callRoute }))
+      .toEqual({ errCode: 400, errMsg: 'one matching call device is required' });
+    expect(await call({ ...makeBody(Date.now() - 1), callRoute }))
+      .toEqual({ errCode: 0, data: { skipped: true } });
     expect(send).not.toHaveBeenCalled();
     expect(request).not.toHaveBeenCalled();
   });
@@ -112,21 +242,22 @@ describe('native call delivery', () => {
     expect(result.errCode).toBe(0);
     const args = send.mock.calls[0][0];
     expect(args.settings.strategy).toEqual({ ios: 2 });
+    expect(args.category).toEqual({ harmony: 'VOIP', huawei: 'VOIP' });
     expect(args.options.ios.type).toBe('voip');
-    expect(args.options.android.HW['/message/android/notification/channel_id']).toBe('VoipCall');
+    expect(args.options.android.HW['/message/android/notification/channel_id']).toBe('nuwax-voip-incoming-v2');
   });
 
-  it('falls back to the ordinary VoIP notice when a scene=call native route is not enabled', async () => {
-    const { call, send } = load();
+  it('delivers a caller name in the PushKit payload even if senderName is blank', async () => {
+    const { call, send } = load(latestEntry, env);
     const body = makeBody();
-    const result = await call({ ...body, type: 'voip',
-      payload: { ...body.payload, calleeId: '10002', scene: 'call' } });
-    expect(result.errCode).toBe(0);
-    expect(send).toHaveBeenCalledTimes(1);
-    expect(send.mock.calls[0][0].settings).not.toHaveProperty('strategy');
+    const payload = { ...body.payload, calleeId: '10002', scene: 'call',
+      senderName: ' ', callerDisplayName: ' Alice ', displayName: body.payload.callId };
+    expect((await call({ ...body, type: 'voip', payload })).errCode).toBe(0);
+    const delivered = JSON.parse(send.mock.calls[0][0].options.ios.payload);
+    expect(delivered).toMatchObject({ callId: body.payload.callId, displayName: 'Alice' });
   });
 
-  it('fails closed for mixed devices, wrong platform, invalid invites, missing configuration and wrong signed environment', async () => {
+  it('fails closed for mixed devices, wrong platform and invalid invites', async () => {
     const { call, send } = load(latestEntry, env);
     const body = makeBody();
     expect((await call(body, 'bad-sign')).errCode).toBe(401);
@@ -135,8 +266,6 @@ describe('native call delivery', () => {
     expect((await call({ ...body, payload: { ...body.payload, callId: undefined } })).errCode).toBe(400);
     expect((await call(makeBody(Date.now() + 70_000))).errCode).toBe(400);
     expect((await call(makeBody(Date.now() - 100))).data.skipped).toBe(true);
-    expect((await call({ ...body, callRoute: { ...body.callRoute, environment: 'production' } })).errCode).toBe(503);
-    expect((await load().call(body)).errCode).toBe(503);
     expect(send).not.toHaveBeenCalled();
   });
 });
@@ -173,37 +302,47 @@ describe('VoIP UniPush notice isolation', () => {
     expect(send).not.toHaveBeenCalled();
     expect((await call({ ...body, options: { ios: { type: 'voip' } } })).errCode).toBe(0);
     expect(send.mock.calls[0][0]).toMatchObject({ payload: locator, settings: { ttl: 60000 } });
-    expect(send.mock.calls[0][0]).not.toHaveProperty('options');
+    expect(stripXiaomi(send.mock.calls[0][0].options)).toBeUndefined();
   });
 });
 
 describe('IM invitation scenes', () => {
-  const envelope = { push_clientid: ['fixture-cid-1', 'fixture-cid-2'], title: '张三', content: '邀请你通话' };
+  const envelope = { push_clientid: ['fixture-cid-1', 'fixture-cid-2'], title: '张三', content: '邀请你通话', type: 'voip' };
   const callPayload = () => ({ ...locator, scene: 'call', convType: 1, callId: 'fixture-call', calleeId: '10002',
     mediaType: 'video', expiresAt: Date.now() + 30_000, senderName: '张三' });
   const meetingFields = { ...locator, scene: 'meeting', convType: 2, inviteId: 'fixture-invite', roomName: '123456789',
     title: '周会', mediaType: 'audio', senderName: '张三', silent: true, groupCall: true, passcode: '1234' };
 
-  it('keeps the meeting on IM notifications even when the input has a VoIP category or route', async () => {
-    const { call, send, database } = load(latestEntry, { NUWAX_VOIP_DEVICE_ROUTE_LOOKUP: '1' });
-    const backup = load(backupEntry);
+  it('drops only the avatar when the meeting would otherwise exceed the push budget', async () => {
+    const { call, send } = load();
+    const payload = { ...meetingFields, title: '会'.repeat(120), senderName: '人'.repeat(120),
+      roomName: 'r'.repeat(128), inviteId: 'm'.repeat(128), senderAvatar: 'https://images.example.test/' + 'a'.repeat(210) };
+    expect((await call({ ...envelope, payload })).errCode).toBe(0);
+    expect(send.mock.calls[0][0].payload).toMatchObject({ type: 'meeting_invite', inviteId: payload.inviteId });
+    expect(send.mock.calls[0][0].payload).not.toHaveProperty('senderAvatar');
+  });
+
+  it.each(['//images.example.test/avatar', 'https://images.example.test/avatar?token=secret', '/api/f/../private',
+    'file:///tmp/avatar', 'https://images.example.test/' + 'a'.repeat(240), 42])('ignores an invalid optional avatar %s', value => {
+    const result = prepareVoip({ payload: { ...locator, senderAvatar: value } }, now);
+    expect(result.payload).toEqual(locator);
+  });
+
+  it('keeps a meeting with an IM envelope on the IM category', async () => {
+    const { call, send, database } = load();
     const { scene, ...expected } = meetingFields;
     const request = {
-      ...envelope, category: { harmony: 'VOIP', huawei: 'VOIP' }, callRoute: { transport: 'ios-voip' },
-      payload: { ...meetingFields, expiresAt: 1, accessToken: 'fixture-extra' },
+      ...envelope, type: 'im',
+      payload: { ...meetingFields, expiresAt: 1, accessToken: 'fixture-extra', senderAvatar },
     };
     const result = await call(request);
     expect(result.errCode).toBe(0);
     const args = send.mock.calls[0][0];
-    expect(args.payload).toEqual({ ...expected, type: 'meeting_invite' });
-    expect(args.category).toEqual({ harmony: 'IM', huawei: 'IM' });
+    expect(args.payload).toEqual({ ...expected, type: 'meeting_invite', senderAvatar });
+    expect(args.category).toEqual({ harmony: 'IM', huawei: 'IM', vivo: 'IM' });
     expect(args).not.toHaveProperty('settings');
-    expect(args).not.toHaveProperty('options');
+    expect(stripXiaomi(args.options)).toBeUndefined();
     expect(database).not.toHaveBeenCalled();
-    expect((await backup.call(request)).errCode).toBe(0);
-    expect(backup.send.mock.calls[0][0]).toMatchObject({
-      payload: { type: 'voip', scene: 'meeting' }, category: request.category,
-    });
   });
 
   it('passes the call deadline and recipient through the ordinary fallback pending a verified route', async () => {
@@ -236,10 +375,10 @@ describe('IM invitation scenes', () => {
 });
 
 describe('envelope type and scene-driven notification config', () => {
-  const envelope = { push_clientid: ['fixture-cid-1', 'fixture-cid-2'], title: '张三', content: '邀请你通话' };
+  const envelope = { push_clientid: ['fixture-cid-1', 'fixture-cid-2'], title: '张三', content: '邀请你通话', type: 'voip' };
   const callFields = () => ({ convId: '245475557381246976', msgId: '245475557381246977', scene: 'call', convType: 1,
     callId: 'fixture-call', calleeId: '10002', mediaType: 'audio', roomName: 'im-90001-live', senderName: '张三' });
-  const meetingFields = () => ({ convId: '245475557381246976', msgId: '245475557381246977', scene: 'meeting', convType: 2,
+  const meetingFields = () => ({ convId: '245475557381246976', msgId: '245475557381246977', type: 'voip', scene: 'meeting', convType: 2,
     inviteId: 'mi-fixture', roomName: '123456789', title: '周会', mediaType: 'video', senderName: '张三',
     silent: false, groupCall: false });
 
@@ -251,12 +390,12 @@ describe('envelope type and scene-driven notification config', () => {
     expect(result.errCode).toBe(0);
     const args = send.mock.calls[0][0];
     expect(args.payload).toEqual({ ...expected, type: 'voip', displayName: '张三', sendTime, expiresAt: sendTime + 60_000 });
-    expect(args.category).toEqual({ harmony: 'VOIP', huawei: 'VOIP' });
-    expect(args.options.android.HW['/message/android/notification/channel_id']).toBe('VoipCall');
+    expect(args.category).toEqual({ harmony: 'VOIP', huawei: 'VOIP', vivo: 'IM' });
+    expect(args.options.android.HW['/message/android/notification/channel_id']).toBe('nuwax-voip-incoming-v2');
     expect(args.settings.ttl).toBeLessThanOrEqual(60_000);
   });
 
-  it('merges the VoipCall channel with vendor badge options instead of overwriting them', async () => {
+  it('merges the incoming-call channel with vendor badge options instead of overwriting them', async () => {
     const { call, send } = load();
     await call({ ...envelope, type: 'voip', channelId: 'VoipCall', badge: 120,
       payload: { ...callFields(), expiresAt: Date.now() + 30_000 } });
@@ -264,19 +403,25 @@ describe('envelope type and scene-driven notification config', () => {
     expect(hardware).toMatchObject({
       '/message/android/notification/badge/class': 'io.dcloud.uniapp.UniAppActivity',
       '/message/android/notification/badge/set_num': 99,
-      '/message/android/notification/channel_id': 'VoipCall',
+      '/message/android/notification/channel_id': 'nuwax-voip-incoming-v2',
     });
     expect(send.mock.calls[0][0].options.harmony.HW['/payload/notification/badge']).toEqual({ setNum: 99 });
   });
 
-  it('keeps meeting invitations on IM classification without a VoIP channel', async () => {
+  it('keeps a meeting with an IM envelope on the IM category', async () => {
     const { call, send } = load();
-    await call({ ...envelope, type: 'voip', channelId: 'VoipCall',
-      category: { harmony: 'VOIP', huawei: 'VOIP' }, payload: meetingFields() });
+    await call({ ...envelope, type: 'im', category: { harmony: 'IM', huawei: 'IM' }, payload: meetingFields() });
     const args = send.mock.calls[0][0];
     expect(args.payload.type).toBe('meeting_invite');
-    expect(args.category).toEqual({ harmony: 'IM', huawei: 'IM' });
-    expect(args).not.toHaveProperty('options');
+    expect(args.category).toEqual({ harmony: 'IM', huawei: 'IM', vivo: 'IM' });
+    expect(stripXiaomi(args.options)).toBeUndefined();
+  });
+
+  it('adds the vivo IM category for a chat sent without an envelope type', async () => {
+    const { call, send } = load();
+    const payload = { convId: '123', msgId: '456', convType: 1, type: 'text' };
+    await call({ push_clientid: 'fixture-cid', payload, title: '张三', content: '你好', category: { harmony: 'IM', huawei: 'IM' } });
+    expect(send.mock.calls[0][0].category).toEqual({ harmony: 'IM', huawei: 'IM', vivo: 'IM' });
   });
 
   it('leaves ordinary IM message envelopes untouched by the VoIP channel and type fields', async () => {
@@ -286,19 +431,30 @@ describe('envelope type and scene-driven notification config', () => {
     const args = send.mock.calls[0][0];
     expect(args.payload).toEqual(payload);
     expect(args.category).toEqual({ harmony: 'IM' });
-    expect(args).not.toHaveProperty('options');
+    expect(stripXiaomi(args.options)).toBeUndefined();
     expect(args).not.toHaveProperty('settings');
   });
 
-  it('does not treat an IM wire type at the envelope level as a call envelope', async () => {
+  it('forces the VOIP category without adding a call channel when the scene is absent', async () => {
     const { call, send } = load();
     const payload = { convId: '123', convType: 1 };
-    await call({ ...envelope, type: 'voip', payload });
+    await call({ ...envelope, type: 'voip', category: { harmony: 'IM', huawei: 'IM' }, payload });
     const args = send.mock.calls[0][0];
     expect(args.payload).toEqual(payload);
-    expect(args.category).toEqual({ harmony: 'IM' });
+    expect(args.category).toEqual({ harmony: 'VOIP', huawei: 'VOIP' });
     expect(args).not.toHaveProperty('settings');
-    expect(args).not.toHaveProperty('options');
+    expect(stripXiaomi(args.options)).toBeUndefined();
+  });
+
+  it('forces the IM category from the envelope type even when the input category is VOIP', async () => {
+    const { call, send } = load();
+    const payload = { convId: '123', convType: 1 };
+    await call({ ...envelope, type: 'im', category: { harmony: 'VOIP', huawei: 'VOIP' }, payload });
+    const args = send.mock.calls[0][0];
+    expect(args.payload).toEqual(payload);
+    expect(args.category).toEqual({ harmony: 'IM', huawei: 'IM', vivo: 'IM' });
+    expect(stripXiaomi(args.options)).toBeUndefined();
+    expect(args).not.toHaveProperty('settings');
   });
 
   it('skips a scene=call invitation whose sendTime window has elapsed', async () => {
@@ -313,38 +469,131 @@ describe('meeting ringing delivery', () => {
   const ringPayload = () => ({ ...locator, scene: 'meeting', convType: 1, inviteId: 'mi-ring', roomName: '123456789',
     title: '周会', mediaType: 'video', senderName: '张三', silent: false, groupCall: true,
     callId: 'mi-ring', calleeId: '10002', expiresAt: Date.now() + 30_000 });
-  const envelope = { title: '张三', content: '会议邀请：周会' };
+  const envelope = { title: '张三', content: '会议邀请：周会', type: 'voip' };
   const registrationId = 'cb67ff9e-54ee-44ef-a6c0-601fd536cdf5';
   const ringEnv = { NUWAX_VOIP_MEETING_RING: '1' };
 
-  it('keeps meetings on ordinary IM notifications while the ringing switch is off', async () => {
+  it('keeps meetings on the ordinary channel while the ringing switch is off', async () => {
     const { call, send } = load();
-    await call({ ...envelope, push_clientid: 'fixture-cid', channelId: 'VoipCall', payload: ringPayload() });
+    await call({ ...envelope, push_clientid: 'fixture-cid', payload: ringPayload() });
     const args = send.mock.calls[0][0];
     expect(args.payload.type).toBe('meeting_invite');
-    expect(args.category).toEqual({ harmony: 'IM', huawei: 'IM' });
+    expect(args.category).toEqual({ harmony: 'VOIP', huawei: 'VOIP' });
     expect(args).not.toHaveProperty('settings');
-    expect(args).not.toHaveProperty('options');
+    expect(stripXiaomi(args.options)).toBeUndefined();
   });
 
-  it('rings through the iOS VoIP route with the meeting payload and VoipCall channel', async () => {
+  it('rings through the iOS VoIP route without adding the Android call channel', async () => {
     const cid = 'fixture-target-cid';
     const { call, send } = load(latestEntry, { ...ringEnv, NUWAX_VOIP_IOS_APNS_ENVIRONMENT: 'development' });
     const result = await call({
       ...envelope, push_clientid: cid, channelId: 'VoipCall',
       callRoute: { cid, platform: 'ios', transport: 'ios-voip', environment: 'development', registrationId },
-      payload: ringPayload(),
+      payload: { ...ringPayload(), senderAvatar },
     });
     expect(result.errCode).toBe(0);
     const args = send.mock.calls[0][0];
     expect(args.settings).toMatchObject({ ttl: 5000, strategy: { ios: 2 } });
     expect(args.category).toEqual({ harmony: 'VOIP', huawei: 'VOIP' });
     expect(args.options.ios.type).toBe('voip');
-    expect(args.options.android.HW['/message/android/notification/channel_id']).toBe('VoipCall');
+    expect(args.options).not.toHaveProperty('android');
     const pushed = JSON.parse(args.options.ios.payload);
     expect(pushed).toMatchObject({ type: 'voip', scene: 'meeting', callId: 'mi-ring', calleeId: '10002',
-      inviteId: 'mi-ring', roomName: '123456789', title: '周会', mediaType: 'video', displayName: '张三' });
+      inviteId: 'mi-ring', roomName: '123456789', title: '周会', mediaType: 'video', displayName: '张三', senderAvatar });
     expect(pushed.expiresAt).toBeLessThanOrEqual(Date.now() + 61_000);
+  });
+
+  it('rings a meeting from IM registration metadata and preserves silent meetings', async () => {
+    const cid = 'fixture-ios';
+    const { call, send } = load();
+    const payload = { ...ringPayload(), iosVoip: { [cid]: { registrationId } } };
+    await call({ ...envelope, push_clientid: [cid], payload });
+    expect(send.mock.calls[0][0]).toMatchObject({
+      options: { ios: { type: 'voip' } }, payload: { scene: 'meeting', routeRegistrationId: registrationId },
+    });
+    await call({ ...envelope, push_clientid: [cid], payload: { ...payload, silent: true } });
+    expect(send.mock.calls[1][0].payload).toMatchObject({ type: 'meeting_invite', silent: true });
+    expect(send.mock.calls[1][0].payload).not.toHaveProperty('iosVoip');
+    expect(send.mock.calls[1][0].options?.ios?.type).not.toBe('voip');
+  });
+
+  it('rings a meeting through the capability-gated Android Getui route', async () => {
+    const cid = 'fixture-samsung';
+    const loaded = load(latestEntry, ringEnv);
+    loaded.manager.getClientDetailByCid = vi.fn().mockResolvedValue({
+      errCode: 0,
+      data: { validCids: { [cid]: { device_token: '', brand: 'samsung', phone_type: 1 } } },
+    });
+    const { call, send, request, manager } = loaded;
+    const result = await call({
+      ...envelope, push_clientid: [cid],
+      payload: { ...ringPayload(), androidGetui: [cid] },
+    });
+
+    expect(result.data.results).toMatchObject([
+      { cid, delivery: 'native', transport: 'android-getui', errCode: 0 },
+    ]);
+    expect(manager.getClientDetailByCid).toHaveBeenCalledWith(cid);
+    expect(request).not.toHaveBeenCalled();
+    const args = send.mock.calls[0][0];
+    expect(args.force_notification).toBe(false);
+    expect(args.settings.ttl).toBeGreaterThan(5_000);
+    expect(args.settings).not.toHaveProperty('strategy');
+    expect(args.payload).toMatchObject({
+      type: 'voip', scene: 'meeting', callId: 'mi-ring', delivery: 'android-native',
+    });
+    expect(args.payload).not.toHaveProperty('androidGetui');
+  });
+
+  // ★2026-11-30 真机日志：IM 后端离线推送的事件版会议没有 msgId，旧实现按「消息版」
+  //   校验直接 400 invalid meeting invitation locator，整条邀请被丢弃（三星只收到过一次
+  //   回退通知、之后什么都收不到）。事件版必须按 signal 口径投递。
+  const eventPayload = () => {
+    const sentAt = Date.now();
+    return {
+      type: 'voip', scene: 'meeting', convId: '249419461445025792', convType: 1,
+      callId: 'mc-event', inviteId: 'mc-event', calleeId: '10002', mediaType: 'audio',
+      roomName: 'room-event', title: '周会', senderName: '张三', silent: false, groupCall: false,
+      sendTime: sentAt, expiresAt: sentAt + 60_000,
+    };
+  };
+
+  it('rings a backend event-meeting push that carries no msgId', async () => {
+    const cid = 'fixture-samsung';
+    const loaded = load(latestEntry, ringEnv);
+    loaded.manager.getClientDetailByCid = vi.fn().mockResolvedValue({
+      errCode: 0,
+      data: { validCids: { [cid]: { device_token: '', brand: 'samsung', phone_type: 1 } } },
+    });
+    const { call, send } = loaded;
+    const result = await call({
+      ...envelope, push_clientid: [cid],
+      payload: { ...eventPayload(), androidGetui: [cid] },
+    });
+    expect(result.errCode).toBe(0);
+    expect(result.data.results).toMatchObject([
+      { cid, delivery: 'native', transport: 'android-getui', errCode: 0 },
+    ]);
+    const args = send.mock.calls[0][0];
+    expect(args.payload).toMatchObject({
+      type: 'voip', scene: 'meeting', inviteSource: 'signal', delivery: 'android-native',
+      callId: 'mc-event', inviteId: 'mc-event', calleeId: '10002',
+      roomName: 'room-event', title: '周会', mediaType: 'audio', pushEnvironment: 'test',
+    });
+    expect(args.payload).not.toHaveProperty('msgId');
+    expect(args.payload).not.toHaveProperty('sendTime');
+  });
+
+  it('falls back to a meeting notice when an event invite has no native route', async () => {
+    const { call, send } = load(latestEntry, ringEnv);
+    const result = await call({ ...envelope, push_clientid: ['fixture-plain'], payload: eventPayload() });
+    expect(result.errCode).toBe(0);
+    const args = send.mock.calls[0][0];
+    expect(args.payload).toMatchObject({
+      type: 'meeting_invite', inviteId: 'mc-event', roomName: 'room-event', title: '周会',
+      mediaType: 'audio', silent: false, groupCall: false,
+    });
+    expect(args.payload).not.toHaveProperty('msgId');
   });
 
   it('clamps a long meeting deadline to the 60 second ringing window', async () => {
@@ -359,172 +608,361 @@ describe('meeting ringing delivery', () => {
     expect(pushed.expiresAt).toBeLessThanOrEqual(Date.now() + 60_000);
   });
 
-  it('rings each registered device and falls back to an IM card for unregistered ones', async () => {
-    const binding = { appId: '__UNI__8BF05E4', calleeId: '10002', active: true };
-    const route = { ...binding, _id: 'huawei-cid', platform: 'android', transport: 'android-huawei' };
-    const { call, send, request } = load(latestEntry, { ...ringEnv, NUWAX_VOIP_DEVICE_ROUTE_LOOKUP: '1',
-      NUWAX_VOIP_ANDROID_TRANSPORTS: 'android-huawei' }, [route]);
-    const result = await call({ ...envelope, push_clientid: ['huawei-cid', 'notice-cid'], payload: ringPayload() });
-    expect(result.data.results).toMatchObject([
-      { clientid: 'huawei-cid', errCode: 0, delivery: 'native', transport: 'android-huawei' },
-      { clientid: 'notice-cid', errCode: 0, delivery: 'notification' },
-    ]);
-    const [native] = request.mock.calls.map(([args]) => args);
-    expect(native.requestData.settings).toMatchObject({ strategy: { hw: 2 } });
-    const transmission = JSON.parse(native.requestData.push_message.transmission);
-    expect(transmission.payload).toMatchObject({ type: 'voip', scene: 'meeting', delivery: 'android-native' });
-    const notice = send.mock.calls[0][0];
-    expect(notice.payload.type).toBe('meeting_invite');
-    expect(notice.category).toEqual({ harmony: 'IM', huawei: 'IM' });
-    expect(notice).not.toHaveProperty('settings');
+  it('sends an ordinary meeting card without a route', async () => {
+    const { call, send, request, database } = load(latestEntry, ringEnv);
+    const cids = ['fixture-first-cid', 'fixture-second-cid'];
+    expect((await call({ ...envelope, push_clientid: cids, payload: ringPayload() })).errCode).toBe(0);
+    expect(request).not.toHaveBeenCalled();
+    expect(send).toHaveBeenCalledOnce();
+    expect(send.mock.calls[0][0]).toMatchObject({ push_clientid: cids, payload: { type: 'meeting_invite' } });
+    expect(send.mock.calls[0][0]).not.toHaveProperty('settings');
+    expect(database).not.toHaveBeenCalled();
   });
 
-  it('never rings a silent group card and rejects incomplete ringing invitations', async () => {
-    const env = { ...ringEnv, NUWAX_VOIP_DEVICE_ROUTE_LOOKUP: '1' };
-    const silent = load(latestEntry, env);
-    await silent.call({ ...envelope, push_clientid: 'fixture-cid', payload: { ...ringPayload(), silent: true } });
-    expect(silent.send.mock.calls[0][0].payload.type).toBe('meeting_invite');
-    expect(silent.send.mock.calls[0][0]).not.toHaveProperty('settings');
-
-    const incomplete = ringPayload();
-    delete (incomplete as any).calleeId;
-    const { call, send } = load(latestEntry, env);
-    expect((await call({ ...envelope, push_clientid: 'fixture-cid', payload: incomplete })).errCode).toBe(400);
+  it('rings a meeting through an explicit Huawei route without a database', async () => {
+    const cid = 'fixture-meeting-cid';
+    const { call, send, request, database } = load(latestEntry, {
+      ...ringEnv, NUWAX_VOIP_ANDROID_TRANSPORTS: 'android-huawei',
+    });
+    const result = await call({
+      ...envelope, push_clientid: cid,
+      callRoute: { cid, platform: 'android', transport: 'android-huawei' },
+      payload: { ...ringPayload(), senderAvatar },
+    });
+    expect(result.errCode).toBe(0);
+    const [{ requestData }] = request.mock.calls[0];
+    expect(requestData.audience.cid).toEqual([cid]);
+    expect(JSON.parse(requestData.push_message.transmission).payload).toMatchObject({
+      type: 'voip', scene: 'meeting', calleeId: '10002', delivery: 'android-native', senderAvatar,
+    });
     expect(send).not.toHaveBeenCalled();
+    expect(database).not.toHaveBeenCalled();
+  });
+
+  it('keeps the avatar on the Harmony meeting route and retrieves the room and passcode through IM', async () => {
+    const cid = 'fixture-harmony-meeting-cid';
+    const { call, send, request } = load(latestEntry);
+    const body = {
+      ...envelope, push_clientid: [cid],
+      callRoute: { cid, platform: 'harmonyos', transport: 'harmony-huawei' },
+      payload: { ...ringPayload(), passcode: '1234', senderAvatar },
+    };
+    expect((await call(body)).errCode).toBe(0);
+    const [{ requestData }] = request.mock.calls[0];
+    const { custom, options } = requestData.push_channel.harmony;
+    expect(options.HW).toEqual({ '/pushOptions/testMessage': true });
+    const pushed = JSON.parse(JSON.parse(custom.HW.payload).extraData);
+    expect(pushed).toMatchObject({ scene: 'meeting', inviteId: 'mi-ring', calleeId: '10002',
+      convId: body.payload.convId, msgId: body.payload.msgId, senderAvatar });
+    expect(pushed).not.toHaveProperty('roomName');
+    expect(pushed).not.toHaveProperty('passcode');
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { enabled: false, silent: false, explicit: false },
+    { enabled: false, silent: false, explicit: true },
+    { enabled: true, silent: true, explicit: false },
+  ])('keeps ordinary Harmony meeting delivery with %j', async ({ enabled, silent, explicit }) => {
+    const cid = 'fixture-harmony-meeting-cid';
+    const { call, send, request, manager } = load(latestEntry, { NUWAX_VOIP_HARMONY_MEETING_RING: enabled ? '1' : '0' });
+    manager.getClientDetailByCid = vi.fn().mockResolvedValue({
+      errCode: 0, data: { validCids: { [cid]: { device_token: 'vendor-token', brand: 'hoshw', phone_type: 7 } } },
+    });
+    const callRoute = explicit ? { cid, platform: 'harmonyos', transport: 'harmony-huawei' } : undefined;
+    expect((await call({ ...envelope, push_clientid: [cid], callRoute, payload: { ...ringPayload(), silent, senderAvatar } })).errCode).toBe(0);
+    expect(request).not.toHaveBeenCalled();
+    expect(send.mock.calls[0][0]).toMatchObject({ push_clientid: [cid], payload: { type: 'meeting_invite', senderAvatar } });
+  });
+
+  it.each([{ silent: true }, { calleeId: undefined }])('falls back for meetings that cannot ring: %j', async overrides => {
+    const { call, send, request } = load(latestEntry, { ...ringEnv, NUWAX_VOIP_ANDROID_TRANSPORTS: 'android-huawei' });
+    const cid = 'meeting-recipient';
+    const result = await call({
+      ...envelope, push_clientid: cid,
+      callRoute: { cid, platform: 'android', transport: 'android-huawei' },
+      payload: { ...ringPayload(), ...overrides },
+    });
+    expect(result.errCode).toBe(0);
+    expect(request).not.toHaveBeenCalled();
+    expect(send).toHaveBeenCalledOnce();
+    expect(send.mock.calls[0][0]).toMatchObject({ push_clientid: [cid], payload: { type: 'meeting_invite' } });
+    expect(send.mock.calls[0][0]).not.toHaveProperty('settings');
   });
 });
 
-describe('CID-based native call delivery', () => {
-  const env = {
-    NUWAX_VOIP_DEVICE_ROUTE_LOOKUP: '1',
-    NUWAX_VOIP_ANDROID_TRANSPORTS: 'android-huawei,android-honor',
-    NUWAX_VOIP_IOS_APNS_ENVIRONMENT: 'development',
-  };
-  const registrationId = 'cb67ff9e-54ee-44ef-a6c0-601fd536cdf5';
-  const binding = { appId: '__UNI__8BF05E4', calleeId: '10002', active: true };
-  const huaweiRoute = { ...binding, _id: 'huawei-cid', platform: 'android', transport: 'android-huawei' };
-  const honorRoute = { ...binding, _id: 'honor-cid', platform: 'android', transport: 'android-honor' };
-  const iosRoute = { ...binding, _id: 'ios-cid', platform: 'ios', transport: 'ios-voip', environment: 'development', registrationId };
+describe('VoIP CID validation without a route lookup', () => {
   const makeCall = (cids: string[], mediaType = 'audio') => ({
     push_clientid: cids, title: '张三', content: '邀请你通话', request_id: 'fixture-batch-request',
-    payload: { ...locator, scene: 'call', convType: 1, callId: 'fixture-call', calleeId: binding.calleeId,
+    payload: { ...locator, scene: 'call', convType: 1, callId: 'fixture-call', calleeId: '10002',
       mediaType, expiresAt: Date.now() + 30_000, senderName: '张三' },
   });
 
-  it.each(['audio', 'video'])('assembles %s routes from trusted CID records and falls back for an unregistered device', async mediaType => {
-    const routes = [huaweiRoute, honorRoute, iosRoute];
-    const { call, send, request: sendTransmission, collection, query } = load(latestEntry, env, routes);
-    const backup = load(backupEntry, env, routes);
-    const cids = ['huawei-cid', 'honor-cid', 'ios-cid', 'notice-cid'];
-    const body = makeCall([...cids, 'huawei-cid'], mediaType);
-    const request = { ...body, callRoute: { platform: 'android', transport: 'android-vivo', cid: 'attacker-cid' } };
-    expect((await backup.call(request)).errCode).toBe(0);
-    expect(backup.database).not.toHaveBeenCalled();
-    expect(backup.send).toHaveBeenCalledOnce();
-    expect(backup.send.mock.calls[0][0]).toMatchObject({ push_clientid: body.push_clientid, payload: body.payload });
-    expect(backup.send.mock.calls[0][0]).not.toHaveProperty('settings');
-    expect(backup.send.mock.calls[0][0]).not.toHaveProperty('options');
-    const response = await call(request);
-    expect(collection).toHaveBeenCalledOnce();
-    expect(collection).toHaveBeenCalledWith('voip-device-routes');
-    expect(query.where).toHaveBeenCalledWith({ _id: cids });
-    expect(response).toMatchObject({ errCode: 0, data: { total: 4, results: cids.map((cid, i) => ({
-      clientid: cid, errCode: 0, delivery: i === 0 || i === 2 ? 'native' : 'notification',
-    })) } });
-    expect(sendTransmission).toHaveBeenCalledOnce();
-    expect(send).toHaveBeenCalledTimes(3);
-    const huawei = sendTransmission.mock.calls[0][0].requestData;
-    expect(huawei).toMatchObject({ audience: { cid: ['huawei-cid'] }, settings: { strategy: { hw: 2 } } });
-    expect(JSON.parse(huawei.push_channel.android.ups.transmission).payload).toMatchObject({
-      callId: body.payload.callId, calleeId: binding.calleeId, mediaType, delivery: 'android-native',
+  it.each(['audio', 'video'])('validates and deduplicates %s targets and sends one ordinary batch', async mediaType => {
+    const { call, send, request, database } = load();
+    const cids = ['first-test-cid', 'second-test-cid'];
+    const body = makeCall([...cids, cids[0]], mediaType);
+    expect((await call(body)).errCode).toBe(0);
+    expect(send).toHaveBeenCalledOnce();
+    expect(send.mock.calls[0][0]).toMatchObject({
+      push_clientid: cids, request_id: body.request_id,
+      payload: { callId: body.payload.callId, calleeId: body.payload.calleeId, mediaType },
     });
-    const [honor, ios, notice] = send.mock.calls.map(([args]) => args);
-    expect(honor.push_clientid).toEqual(['honor-cid']);
-    expect(honor.settings).not.toHaveProperty('strategy');
-    expect(ios).toMatchObject({ push_clientid: ['ios-cid'], settings: { strategy: { ios: 2 } },
-      payload: { callId: body.payload.callId, mediaType, routeRegistrationId: registrationId }, options: { ios: { type: 'voip' } } });
-    expect(JSON.parse(ios.options.ios.payload)).toEqual(ios.payload);
-    expect(notice.push_clientid).toEqual(['notice-cid']);
-    expect(notice.payload).not.toHaveProperty('delivery');
-    expect(notice.request_id).not.toBe(body.request_id);
-    const firstIds = [huawei.request_id, ...send.mock.calls.map(([args]) => args.request_id)];
-    expect(new Set(firstIds).size).toBe(4);
-    send.mockClear();
-    sendTransmission.mockClear();
-    await call(body);
-    expect([sendTransmission.mock.calls[0][0].requestData.request_id, ...send.mock.calls.map(([args]) => args.request_id)]).toEqual(firstIds);
-  });
-
-  it.each(notificationOnlyTransports)('keeps %s reachable by ordinary notification for a verified registered CID', async (transport, platform) => {
-    const { call, send, request } = load(latestEntry, { ...env, NUWAX_VOIP_ANDROID_TRANSPORTS: transport },
-      [{ ...binding, _id: 'fixture-device-cid', platform, transport }]);
-    expect(await call(makeCall(['fixture-device-cid']))).toMatchObject({ errCode: 0, data: { results: [
-      { clientid: 'fixture-device-cid', delivery: 'notification' },
-    ] } });
     expect(request).not.toHaveBeenCalled();
-    expect(send.mock.calls[0][0].payload).not.toHaveProperty('delivery');
-    expect(send.mock.calls[0][0].settings).not.toHaveProperty('strategy');
+    expect(database).not.toHaveBeenCalled();
   });
 
-  it('blocks withdrawn, cross-account and foreign-app bindings without sending those devices a fallback', async () => {
-    const revoked = { ...huaweiRoute, _id: 'revoked-cid', active: false };
-    const wrongAccount = { ...honorRoute, _id: 'rebound-cid', calleeId: '30004' };
-    const wrongApp = { ...iosRoute, _id: 'foreign-cid', appId: '__UNI__OTHER' };
-    const { call, send, request } = load(latestEntry, env, [revoked, wrongAccount, wrongApp, huaweiRoute]);
-    const denied = [revoked._id, wrongAccount._id, wrongApp._id];
-    expect(await call(makeCall([...denied, huaweiRoute._id]))).toMatchObject({
-      errCode: 403, data: { results: [
-        ...denied.map(clientid => ({ clientid, errCode: 403 })),
-        { clientid: huaweiRoute._id, errCode: 0, delivery: 'native' },
-      ] },
+  it('skips invalid targets and expired calls before invoking UniPush', async () => {
+    const { call, send, request, database } = load();
+    const body = makeCall(['fixture-target-cid']);
+    expect((await call({ ...body, push_clientid: ['invalid cid'] })).errCode).toBe(400);
+    expect(await call({ ...body, payload: { ...body.payload, expiresAt: Date.now() - 1 } })).toMatchObject({
+      errCode: 0, data: { skipped: true },
     });
     expect(send).not.toHaveBeenCalled();
-    expect(request).toHaveBeenCalledOnce();
-    expect(request.mock.calls[0][0].requestData.audience.cid).toEqual([huaweiRoute._id]);
+    expect(request).not.toHaveBeenCalled();
+    expect(database).not.toHaveBeenCalled();
   });
 
-  it('does not let a supplied single-device route bypass CID reassignment checks', async () => {
-    const { call, send, request } = load(latestEntry, env, [{ ...huaweiRoute, calleeId: '30004' }]);
-    const cid = huaweiRoute._id;
-    const result = await call({
+  it('reports an explicit native route provider error without sending a duplicate notification', async () => {
+    const cid = 'fixture-target-cid';
+    const { call, send, request, database } = load(latestEntry, { NUWAX_VOIP_ANDROID_TRANSPORTS: 'android-huawei' });
+    request.mockResolvedValueOnce({ errCode: 20001 });
+    expect((await call({
       ...makeCall([cid]), push_clientid: cid,
       callRoute: { cid, platform: 'android', transport: 'android-huawei' },
-    });
-    expect(result).toMatchObject({ errCode: 403, data: { results: [{ clientid: cid, errCode: 403 }] } });
+    })).errCode).toBe(20001);
+    expect(request).toHaveBeenCalledOnce();
     expect(send).not.toHaveBeenCalled();
+    expect(database).not.toHaveBeenCalled();
+  });
+});
+
+describe('automatic vendor route resolution', () => {
+  const makeCall = (cid: string) => ({
+    push_clientid: cid, title: '张三', content: '邀请你通话',
+    payload: { ...locator, scene: 'call', convType: 1, callId: 'auto-route-call', calleeId: '10002',
+      mediaType: 'audio', expiresAt: Date.now() + 30_000, senderName: '张三' },
+  });
+  const withRegistry = (loadable: ReturnType<typeof load>, entries: Record<string, unknown>) => {
+    loadable.manager.getClientDetailByCid = vi.fn()
+      .mockResolvedValue({ errCode: 0, data: { validCids: entries } });
+    return loadable;
+  };
+
+  it.each(notificationOnlyTransports)('resolves %s from the registry and delivers one notification', async (transport, brand) => {
+    const cid = 'vendor-registry-cid';
+    const { call, send, request, log } = withRegistry(load(), {
+      [cid]: { device_token: 'vendor-token', brand: brand.toUpperCase(), phone_type: 1 },
+    });
+    const result = await call(makeCall(cid));
+    const [, routeLog] = log.mock.calls.find(([event]) => event === '[push-send] call route auto')!;
+    expect(JSON.parse(routeLog)).toMatchObject({ brand, transport });
+    expect(result.data.results).toEqual([{ delivery: 'notification', errCode: 0, cids: [cid] }]);
+    expect(send).toHaveBeenCalledOnce();
     expect(request).not.toHaveBeenCalled();
   });
 
-  it('falls back for incomplete iOS registration or a disabled vendor and skips database access for stale or invalid calls', async () => {
-    const { call, send, database } = load(latestEntry, { ...env, NUWAX_VOIP_ANDROID_TRANSPORTS: '' },
-      [huaweiRoute, { ...iosRoute, registrationId: undefined }]);
-    const invitation = makeCall(['huawei-cid', 'ios-cid']);
-    expect((await call({ ...invitation, push_clientid: ['huawei-cid', 'invalid cid'] })).errCode).toBe(400);
-    expect((await call({ ...invitation, payload: { ...invitation.payload, expiresAt: Date.now() - 1 } })).data.skipped).toBe(true);
-    expect(database).not.toHaveBeenCalled();
-    expect(send).not.toHaveBeenCalled();
-    expect(await call(invitation)).toMatchObject({ errCode: 0, data: { results: [
-      { clientid: 'huawei-cid', delivery: 'notification' },
-      { clientid: 'ios-cid', delivery: 'notification' },
-    ] } });
-    expect(send.mock.calls.every(([args]) => !args.settings.strategy && !args.options)).toBe(true);
+  it.each(['call', 'meeting'])('uses the UniPush vivo call options for a ringing %s', async scene => {
+    const cid = 'vivo-cid';
+    const { call, send, request } = withRegistry(load(), { [cid]: { brand: 'VV', device_token: 'vendor-registration' } });
+    const base = makeCall(cid);
+    const payload = scene === 'call' ? base.payload : { ...base.payload, scene, convType: 2,
+      inviteId: 'qa-meeting', roomName: 'qa-room', title: '测试会议', silent: false, groupCall: true };
+    const body = { ...base, type: 'voip', push_clientid: [cid], payload };
+    const auto = await call(body);
+    expect(auto.data.results).toMatchObject([{ cid, transport: 'android-vivo', delivery: 'native', errCode: 0 }]);
+    const args = send.mock.calls[0][0];
+    expect(args.push_clientid).toEqual([cid]);
+    expect(args.settings).toEqual({ ttl: 5000, strategy: { vv: 2 } });
+    expect(args.options.android.VV).toEqual({ '/header/message-type': 3, '/message/extraData': JSON.stringify(args.payload),
+      '/options/ttl': 5, '/options/appMessageId': args.request_id });
+    expect(args.payload).toMatchObject({ scene, type: 'voip', delivery: 'android-native', pushEnvironment: 'test' });
+    expect(args).not.toHaveProperty('category');
+    expect(JSON.stringify(args)).not.toContain('vendor-registration');
+    await call({ ...body, callRoute: { cid, transport: 'android-vivo', platform: 'android' } });
+    expect(send.mock.calls[1][0].request_id).toBe(args.request_id);
+    expect(request).not.toHaveBeenCalled();
   });
 
-  it('fails closed on a lookup error and reports a vendor error without a duplicate fallback', async () => {
-    const { call, send, request: sendTransmission, database } = load(latestEntry, env, [huaweiRoute, honorRoute]);
-    database.mockImplementationOnce(() => { throw new Error('fixture database down'); });
-    const request = makeCall(['huawei-cid', 'honor-cid']);
-    expect(await call(request)).toMatchObject({ errCode: 503 });
-    expect(send).not.toHaveBeenCalled();
-    expect(sendTransmission).not.toHaveBeenCalled();
-    sendTransmission.mockResolvedValueOnce({ errCode: 20001 });
-    expect(await call(request)).toMatchObject({ errCode: 20001, data: { results: [
-      { clientid: 'huawei-cid', errCode: 20001, delivery: 'native' },
-      { clientid: 'honor-cid', errCode: 0, delivery: 'notification' },
-    ] } });
-    expect(sendTransmission).toHaveBeenCalledOnce();
+  it('propagates a vivo submission failure without sending an IM duplicate', async () => {
+    const cid = 'vivo-cid';
+    const { call, send } = withRegistry(load(), { [cid]: { brand: 'vv', device_token: 'token' } });
+    send.mockResolvedValueOnce({ errCode: 10097 });
+    expect((await call(makeCall(cid))).errCode).toBe(10097);
     expect(send).toHaveBeenCalledOnce();
-    expect(send.mock.calls[0][0].push_clientid).toEqual(['honor-cid']);
+  });
+
+  it('skips a vivo call with less than one second left on either routing path', async () => {
+    const cid = 'vivo-cid';
+    const { call, send } = withRegistry(load(), { [cid]: { brand: 'vv', device_token: 'token' } });
+    const body = { ...makeCall(cid), settings: { ttl: 500 } };
+    expect((await call(body)).data.results).toMatchObject([{ cid, skipped: true }]);
+    expect((await call({ ...body, callRoute: { cid, transport: 'android-vivo', platform: 'android' } })).data.skipped).toBe(true);
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it('routes one Huawei-registered cid through the native transmission channel', async () => {
+    const cid = 'huawei-registry-cid';
+    const { call, send, request, manager } = withRegistry(load(), {
+      [cid]: { device_token: 'vendor-token', brand: 'hw', phone_type: 1 },
+    });
+    expect((await call(makeCall(cid))).errCode).toBe(0);
+    expect(manager.getClientDetailByCid).toHaveBeenCalledWith(cid);
+    const [{ requestData }] = request.mock.calls[0];
+    expect(requestData.audience.cid).toEqual([cid]);
+    expect(requestData.settings).toMatchObject({ strategy: { hw: 2 } });
+    expect(JSON.parse(requestData.push_message.transmission).payload).toMatchObject({
+      delivery: 'android-native', callId: 'auto-route-call',
+    });
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it('normalizes the IM single-cid array before the native route consistency check', async () => {
+    // 测试 IM 的 UniPushChannel.buildBody 用 putArray("push_clientid")，单目标也是 [cid]。
+    // 自动路由命中后必须归一为字符串，否则 prepareNativeVoip 的
+    // body.push_clientid !== route.cid 会拒掉并静默回退普通通知。
+    const cid = 'huawei-array-target-cid';
+    const { call, send, request, manager } = withRegistry(load(), {
+      [cid]: { device_token: 'vendor-token', brand: 'hw', phone_type: 1 },
+    });
+    expect((await call({ ...makeCall(cid), push_clientid: [cid] })).errCode).toBe(0);
+    expect(manager.getClientDetailByCid).toHaveBeenCalledWith(cid);
+    expect(request).toHaveBeenCalledOnce();
+    const [{ requestData }] = request.mock.calls[0];
+    expect(requestData.audience.cid).toEqual([cid]);
+    expect(JSON.parse(requestData.push_message.transmission).payload).toMatchObject({
+      delivery: 'android-native', callId: 'auto-route-call',
+    });
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it('routes by brand even when the registry phone model is empty', async () => {
+    // 2026-11-20 华为真机实测：hasVendorToken=true、phoneModel=""。机型字段不可作判据。
+    const cid = 'empty-model-huawei-cid';
+    const { call, send, request } = withRegistry(load(), {
+      [cid]: { device_token: 'vendor-token', brand: 'hw', phoneModel: '' },
+    });
+    expect((await call(makeCall(cid))).errCode).toBe(0);
+    expect(request).toHaveBeenCalledOnce();
+    expect(send).not.toHaveBeenCalled();
+    const [{ requestData }] = request.mock.calls[0];
+    expect(JSON.parse(requestData.push_message.transmission).payload).toMatchObject({ delivery: 'android-native' });
+  });
+
+  it.each([[7, 'hoshw'], ['7', 'HW']])('routes direct calls and audible meeting invitations to Harmony (%s, %s)', async (phoneType, brand) => {
+    const cid = 'harmony-registry-cid';
+    const { call, send, request } = withRegistry(load(), {
+      [cid]: { device_token: 'vendor-token', brand, phone_type: phoneType },
+    });
+    const body = makeCall(cid);
+    const result = await call({ ...body, push_clientid: [cid] });
+    expect(result.data.results).toMatchObject([{ cid, transport: 'harmony-huawei', delivery: 'native', errCode: 0 }]);
+    expect(request.mock.calls[0][0].requestData.push_channel).toMatchObject({
+      harmony: { custom: { HW: { type: 'voip_call' } } },
+    });
+    expect(send).not.toHaveBeenCalled();
+
+    const meeting = await call({ ...body, payload: { ...body.payload, scene: 'meeting', convType: 2,
+      inviteId: 'qa-meeting', roomName: 'qa-room', title: '测试会议', silent: false, groupCall: true } });
+    expect(meeting.data.results).toMatchObject([{ cid, transport: 'harmony-huawei', delivery: 'native', errCode: 0 }]);
+    expect(request).toHaveBeenCalledTimes(2);
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['no vendor token', { device_token: '', brand: 'hw', phone_type: 1 }],
+    ['no vivo vendor token', { device_token: ' ', brand: 'vv', phone_type: 1 }],
+    ['unknown brand', { device_token: 'vendor-token', brand: 'unknown', phone_type: 1 }],
+    ['HarmonyOS without a vendor token', { device_token: '', brand: 'hw', phone_type: 7 }],
+    ['missing registry entry', undefined],
+  ])('keeps the ordinary notification when the registry says %s', async (_name, entry) => {
+    const cid = 'registry-cid';
+    const { call, send, request, manager } = withRegistry(load(), entry ? { [cid]: entry } : {});
+    expect((await call(makeCall(cid))).errCode).toBe(0);
+    expect(manager.getClientDetailByCid).toHaveBeenCalledWith(cid);
+    expect(request).not.toHaveBeenCalled();
+    expect(send).toHaveBeenCalledOnce();
+    expect(send.mock.calls[0][0]).toMatchObject({ push_clientid: [cid], payload: { callId: 'auto-route-call' } });
+  });
+
+  it('uses Android Getui only for CIDs explicitly marked by the IM service', async () => {
+    const cid = 'samsung-getui-cid';
+    const { call, send, request } = withRegistry(load(), {
+      [cid]: { device_token: '', brand: 'samsung', phone_type: 1 },
+    });
+    const body = makeCall(cid);
+    const result = await call({
+      ...body, push_clientid: [cid],
+      payload: { ...body.payload, androidGetui: [cid] },
+    });
+
+    expect(result.data.results).toMatchObject([
+      { cid, delivery: 'native', transport: 'android-getui', errCode: 0 },
+    ]);
+    expect(request).not.toHaveBeenCalled();
+    const args = send.mock.calls[0][0];
+    expect(args).toMatchObject({
+      push_clientid: [cid], force_notification: false,
+      payload: { callId: 'auto-route-call', delivery: 'android-native' },
+    });
+    expect(args.payload).not.toHaveProperty('androidGetui');
+    expect(args.settings).not.toHaveProperty('strategy');
+  });
+
+  it('keeps a vendor route ahead of the Android Getui fallback', async () => {
+    const cid = 'vendor-first-cid';
+    const { call, send, request } = withRegistry(load(), {
+      [cid]: { device_token: 'vendor-token', brand: 'hw', phone_type: 1 },
+    });
+    const body = makeCall(cid);
+    await call({
+      ...body, push_clientid: [cid],
+      payload: { ...body.payload, androidGetui: [cid] },
+    });
+
+    expect(request).toHaveBeenCalledOnce();
+    expect(send).not.toHaveBeenCalled();
+    expect(request.mock.calls[0][0].requestData.settings.strategy).toEqual({ hw: 2 });
+  });
+
+  it('never blocks delivery when the registry lookup fails', async () => {
+    const cid = 'registry-outage-cid';
+    const { call, send, request, manager } = load();
+    manager.getClientDetailByCid = vi.fn().mockRejectedValue(new Error('registry down'));
+    expect((await call(makeCall(cid))).errCode).toBe(0);
+    expect(manager.getClientDetailByCid).toHaveBeenCalledWith(cid);
+    expect(request).not.toHaveBeenCalled();
+    expect(send).toHaveBeenCalledOnce();
+  });
+
+  it('resolves a multi-cid fan-out per device', async () => {
+    const { call, send, request, manager } = withRegistry(load(), {
+      'fanout-a': { device_token: 'vendor-token', brand: 'hw', phone_type: 1 },
+    });
+    const result = await call({ ...makeCall('fanout-a'), push_clientid: ['fanout-a', 'fanout-b'] });
+    expect(result.errCode).toBe(0);
+    expect(manager.getClientDetailByCid).toHaveBeenCalledTimes(2);
+    expect(request).toHaveBeenCalledOnce();
+    expect(send).toHaveBeenCalledOnce();
+    expect(send.mock.calls[0][0].push_clientid).toEqual(['fanout-b']);
+    expect(result.data.results).toMatchObject([
+      { cid: 'fanout-a', delivery: 'native' },
+      { delivery: 'notification', cids: ['fanout-b'] },
+    ]);
+  });
+
+  it('prefers an explicit callRoute over auto resolution', async () => {
+    const cid = 'explicit-route-cid';
+    const { call, send, request, manager } = withRegistry(load(), {
+      [cid]: { device_token: 'vendor-token', brand: 'hw', phone_type: 1 },
+    });
+    expect((await call({
+      ...makeCall(cid), callRoute: { cid, platform: 'ios', transport: 'ios-voip', environment: 'development', registrationId: 'cb67ff9e-54ee-44ef-a6c0-601fd536cdf5' },
+    })).errCode).toBe(0);
+    expect(manager.getClientDetailByCid).not.toHaveBeenCalled();
+    expect(send).toHaveBeenCalledOnce();
+    expect(send.mock.calls[0][0].settings).toMatchObject({ strategy: { ios: 2 } });
   });
 });
 
@@ -532,17 +970,21 @@ describe('ordinary production notifications remain compatible', () => {
   it.each(ordinaryFixtures)('matches the rollback backup and expected output: $label', async fixture => {
     for (const entry of entries) {
       const { call, send } = load(entry);
-      expect(await call(fixture.body)).toEqual(fixture.result);
-      expect(send.mock.calls.map(([args]) => JSON.parse(JSON.stringify(args)))).toEqual(fixture.calls);
+      expect(stripXiaomiEcho(await call(fixture.body))).toEqual(fixture.result);
+      expect(send.mock.calls.map(([args]) => {
+        const copy = JSON.parse(JSON.stringify(args));
+        const options = stripXiaomi(copy.options);
+        if (options === undefined) delete copy.options; else copy.options = options;
+        return copy;
+      })).toEqual(fixture.calls);
     }
   });
-  it('preserves ordinary and legacy meeting behavior with lookup enabled, including signature and provider errors', async () => {
-    const env = { NUWAX_VOIP_DEVICE_ROUTE_LOOKUP: '1' };
+  it('preserves ordinary and legacy meeting behavior, including signature and provider errors', async () => {
     for (const payload of [
       { type: 'message', convId: '123' },
       { type: 'meeting_invite', convId: '123', msgId: '456', inviteId: 'existing-meeting', roomName: '123456789', silent: true },
     ]) {
-      const fixtures = entries.map(entry => load(entry, env));
+      const fixtures = entries.map(entry => load(entry));
       const body = { push_clientid: 'cid-fixture', title: 'Nuwax', content: 'fixture', payload };
       for (const fixture of fixtures) {
         expect(await fixture.call(body, 'wrong-sign')).toEqual({ errCode: 401, errMsg: 'invalid sign' });
@@ -551,19 +993,28 @@ describe('ordinary production notifications remain compatible', () => {
       }
       const [backup, latest] = await Promise.all(fixtures.map(fixture => fixture.call(body)));
       expect(backup.errCode).toBe(20001);
-      expect(latest).toEqual(backup);
-      expect(fixtures[1].send.mock.calls).toEqual(fixtures[0].send.mock.calls);
+      expect(stripXiaomiEcho(latest)).toEqual(stripXiaomiEcho(backup));
+      const callsOf = (fixture: ReturnType<typeof load>) => fixture.send.mock.calls.map(([args]) => {
+        const copy = JSON.parse(JSON.stringify(args));
+        const options = stripXiaomi(copy.options);
+        if (options === undefined) delete copy.options; else copy.options = options;
+        return copy;
+      });
+      expect(callsOf(fixtures[1])).toEqual(callsOf(fixtures[0]));
       expect(fixtures[1].database).not.toHaveBeenCalled();
     }
   });
   it('keeps legacy call locators in the ordinary path with a 60-second TTL in the latest version', async () => {
     const body = { push_clientid: 'fixture-cid', title: 'Nuwax', content: 'call', payload: { ...locator, convType: 1 } };
-    const [backup, latest] = entries.map(entry => load(entry, { NUWAX_VOIP_DEVICE_ROUTE_LOOKUP: '1' }));
+    const [backup, latest] = entries.map(entry => load(entry));
     expect((await backup.call(body)).errCode).toBe(0);
     expect((await latest.call(body)).errCode).toBe(0);
     const backupArgs = backup.send.mock.calls[0][0];
     expect(backupArgs).not.toHaveProperty('settings');
-    expect(latest.send.mock.calls[0][0]).toEqual({ ...backupArgs, settings: { ttl: 60_000 } });
+    const latestArgs = JSON.parse(JSON.stringify(latest.send.mock.calls[0][0]));
+    const options = stripXiaomi(latestArgs.options);
+    if (options === undefined) delete latestArgs.options; else latestArgs.options = options;
+    expect(latestArgs).toEqual({ ...backupArgs, settings: { ttl: 60_000 } });
     expect(latest.database).not.toHaveBeenCalled();
   });
   it('retains the updated foreground notification policy and Harmony badge for messages and calls', async () => {
@@ -578,9 +1029,69 @@ describe('ordinary production notifications remain compatible', () => {
     const body = { push_clientid: Array.from({ length: 501 }, (_, i) => `cid-${i}`), title: 'Nuwax', content: 'message' };
     const [backup, latest] = entries.map(entry => load(entry));
     const [backupResult, latestResult] = await Promise.all([backup.call(body), latest.call(body)]);
-    expect(latestResult).toEqual(backupResult);
-    expect(latest.send.mock.calls).toEqual(backup.send.mock.calls);
+    expect(stripXiaomiEcho(latestResult)).toEqual(stripXiaomiEcho(backupResult));
+    const callsOf = (fixture: ReturnType<typeof load>) => fixture.send.mock.calls.map(([args]) => {
+      const copy = JSON.parse(JSON.stringify(args));
+      const options = stripXiaomi(copy.options);
+      if (options === undefined) delete copy.options; else copy.options = options;
+      return copy;
+    });
+    expect(callsOf(latest)).toEqual(callsOf(backup));
     expect(latest.send.mock.calls.map(([args]) => args.push_clientid.length)).toEqual([500, 1]);
     expect(latest.send.mock.calls[0][0]).not.toHaveProperty('settings');
+  });
+});
+
+describe('Xiaomi notification channel and template', () => {
+  const xiaomi = (args: any) => args.options.android.XM;
+
+  it('uses the single-chat channel and sender/content template for a direct message', async () => {
+    const { call, send } = load();
+    await call({ push_clientid: 'cid-xm', title: '张三', content: '你好', payload: { convId: '123', convType: 1, type: 'text' } });
+    expect(xiaomi(send.mock.calls[0][0])).toEqual({
+      '/extra/channel_id': '166613',
+      '/extra/template_id': 'P29264',
+      '/extra/template_params': JSON.stringify({ sender: '张三', content: '你好' }),
+    });
+  });
+
+  it('uses the group channel for group chat messages', async () => {
+    const { call, send } = load();
+    await call({ push_clientid: 'cid-xm', title: '张三', content: '群消息', payload: { convId: '123', convType: 2, type: 'text' } });
+    expect(xiaomi(send.mock.calls[0][0])).toMatchObject({
+      '/extra/channel_id': '166614',
+      '/extra/template_id': 'P29265',
+    });
+  });
+
+  it('uses the call channel with a caller-only template for calls and meeting cards', async () => {
+    for (const payload of [
+      { ...locator, scene: 'call', convType: 1, callId: 'c1', calleeId: '10002', mediaType: 'audio', expiresAt: Date.now() + 30_000 },
+      { ...locator, scene: 'meeting', convType: 2, inviteId: 'mi-1', roomName: '123456789', title: '周会',
+        mediaType: 'audio', senderName: '张三', silent: true, groupCall: true },
+    ]) {
+      const { call, send } = load();
+      await call({ push_clientid: 'cid-xm', title: '张三', content: '邀请你通话', type: 'voip', payload });
+      expect(xiaomi(send.mock.calls[0][0])).toEqual({
+        '/extra/channel_id': '167958',
+        '/extra/template_id': 'P29266',
+        '/extra/template_params': JSON.stringify({ caller: '张三' }),
+      });
+    }
+  });
+
+  it('merges the Xiaomi channel with Huawei badge options instead of overwriting them', async () => {
+    const { call, send } = load();
+    await call({ push_clientid: 'cid-xm', title: '张三', content: '你好', badge: 7,
+      payload: { convId: '123', convType: 1, type: 'text' } });
+    const hardware = send.mock.calls[0][0].options.android;
+    expect(hardware.HW['/message/android/notification/badge/set_num']).toBe(7);
+    expect(hardware.XM['/extra/channel_id']).toBe('166613');
+  });
+
+  it('reports the applied Xiaomi channel in the response', async () => {
+    const { call } = load();
+    const result = await call({ push_clientid: 'cid-xm', title: '张三', content: '你好', payload: { convId: '123', convType: 2, type: 'text' } });
+    expect(result.data.applied.xiaomiChannel).toEqual({ channelId: '166614', templateId: 'P29265' });
   });
 });

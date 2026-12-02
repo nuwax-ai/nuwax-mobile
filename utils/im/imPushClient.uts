@@ -1,22 +1,37 @@
 import { handleVoipInvitation, isNativeImVoipEnabled } from "@/features/voip/integration";
-import { getApiBaseUrl } from "@/constants/config";
-import { buildMeetingInviteUrl } from "@/utils/meeting/meetingLink";
+import { getApiBaseUrl, getImPushEnvironment, getMeetingInviteCloudUrl } from "@/constants/config";
+import { showMeetingInviteBanner } from "@/utils/im/meetingInviteBanner";
+import { getMyUserIdSync } from "@/utils/imNoticeBar";
 // #ifdef APP-ANDROID || APP-IOS || APP-HARMONY
 import { ACCESS_TOKEN } from "@/constants/home.constants";
 import { apiImDeviceRegister } from "@/servers/im";
 import { isAppInBackground } from "@/utils/appLifecycle.uts";
+import { getImSessionStamp } from "@/utils/im/imSessionScope";
 import { NOTIFY_PERMISSION_ASKED_KEY } from "@/utils/installScopedStorage";
 import { syncAppIconBadge } from "@/utils/appIconBadge";
 // #ifdef APP-IOS
-import { syncVoipPushCid } from "@/uni_modules/nuwax-voip";
+import { executeVoip, syncVoipPushCid } from "@/uni_modules/nuwax-voip";
 // #endif
 // #ifdef APP-HARMONY
+import { appEntryStage } from "@/utils/appEntryState";
+import { buildMeetingInviteUrl } from "@/utils/meeting/meetingLink";
+import { openMeetingInvite } from "@/utils/meeting/meetingInviteNavigation";
+import { meetingMediaSupported } from "@/utils/meeting/meetingMedia";
+import { markNativeMeetingInviteHandled } from "@/features/voip/integration";
+import { getNativeMeetingInviteState } from "@/uni_modules/nuwax-voip";
+import { hideHandledMeetingInviteBanner } from "@/utils/im/meetingInviteBanner";
 // ★勿改成 @kit.NotificationKit 具名导入：基座 JS 运行时模块表不提供 notificationManager
 //   具名导出（SyntaxError，2026-10-22 真机实锤），必须默认导入（官方 runtime 同款）。
 import notificationManager from "@ohos.notificationManager";
 // #endif
 // #ifdef APP-ANDROID
 import Build from "android.os.Build";
+import { classifyOemPushVendor } from "@/utils/push/pushBackgroundPolicy";
+import { ensurePushKeepAlive, preparePushReceiver } from "@/uni_modules/nuwax-push-keepalive";
+// #endif
+// #ifdef APP-ANDROID || APP-HARMONY
+import { apiMeetingInviteCloud } from "@/servers/meetingInviteCloud";
+import { hasImPushPreferenceUser, readImPushEnabled } from "@/utils/im/imPushPreference";
 // #endif
 
 /**
@@ -183,6 +198,91 @@ function showLocalNoticeForReceive(data: UTSJSONObject | null): void {
   }
 }
 
+// #ifdef APP-ANDROID || APP-HARMONY
+/**
+ * 会议邀请「无进程也要响铃」需要云函数知道这个账号有哪些设备 CID。
+ * iOS 由原生 PushKit 自登记；Android/鸿蒙把同一份设备集合登记到会议推送云函数：
+ * `bind` 先申请挑战 → 云函数向该 CID 推一条带 nonce 的透传 → 端上 `confirm` 证明持有该 CID。
+ * 测试域名使用测试空间，其余有效域名使用正式空间。绑定失败不影响 IM 主链路。
+ */
+function meetingPushPlatform(): string {
+  // #ifdef APP-HARMONY
+  return "harmonyos";
+  // #endif
+  // #ifndef APP-HARMONY
+  return "android";
+  // #endif
+}
+
+/**
+ * 事件版会议（3007，无消息坐标）能否在 Android 上产生**原生来电**。
+ *
+ * ★能力随基座编译：`VoipPushPayload` 的 signal 分支与 `VoipBridge.receiveSignalMeetingInvitation`
+ *   自 2026-11-30 才进基座。基座不含这两段时，云函数下发的 signal 透传会被原生桥判成
+ *   「不是 VoIP 载荷」**整条丢弃**（连普通通知都不会出现），所以老基座必须不声明能力，
+ *   由云函数继续走普通通知回退。
+ * ★鸿蒙走 Push Kit `voip_call`，不经过这个标记。
+ * ★声明后仍依赖端上条件：通知权限开启、系统允许全屏通知。
+ */
+function meetingNativeRingCapable(): boolean {
+  // #ifdef APP-ANDROID
+  return true;
+  // #endif
+  // #ifndef APP-ANDROID
+  return false;
+  // #endif
+}
+
+/** 已确认登记成功：6 小时内不再申请（云函数侧 TTL 30 天，回前台再续期即可）；
+ *  未确认（挑战推送没回来）：5 分钟后再试，避免每次取 cid 都打云函数。 */
+let meetingBindCid = "";
+let meetingBindAt = 0;
+let meetingBindConfirmed = false;
+
+function markMeetingBindResolved(cid: string): void {
+  meetingBindCid = cid;
+  meetingBindAt = Date.now();
+  meetingBindConfirmed = true;
+}
+
+async function confirmMeetingPushDevice(cid: string, nonce: string): Promise<void> {
+  if (cid.length == 0 || nonce.length == 0) return;
+  try {
+    const result = await apiMeetingInviteCloud({
+      meetingAction: "confirm", cid: cid, nonce: nonce, platform: meetingPushPlatform(),
+      // 首次登记的路线行由 confirm 写入，能力位必须跟着一起带，否则要等下一次 bind 刷新。
+      nativeRing: meetingNativeRingCapable(),
+    } as UTSJSONObject);
+    if (`${result["code"] ?? ""}` == "0000") markMeetingBindResolved(cid);
+  } catch (_error) {}
+}
+
+async function syncMeetingPushDevice(cid: string): Promise<void> {
+  if (cid.length == 0) return;
+  // 直接读 token：isLoggedIn 声明在本函数之后，UTS 不允许同级前向引用。
+  const token = uni.getStorageSync(ACCESS_TOKEN);
+  if (token == null || `${token}`.length == 0) return;
+  if (getMeetingInviteCloudUrl(getApiBaseUrl()).length == 0) return;
+  // 与 iOS 同口径：用户关掉 IM 通知开关就不再登记会议响铃；恢复后回前台/下次启动重登记。
+  if (hasImPushPreferenceUser() && !readImPushEnabled()) return;
+  const hold = meetingBindConfirmed ? 6 * 60 * 60 * 1000 : 5 * 60 * 1000;
+  if (cid == meetingBindCid && Date.now() - meetingBindAt < hold) return;
+  meetingBindCid = cid;
+  meetingBindAt = Date.now();
+  meetingBindConfirmed = false;
+  try {
+    const result = await apiMeetingInviteCloud({
+      meetingAction: "bind", cid: cid, platform: meetingPushPlatform(),
+      nativeRing: meetingNativeRingCapable(),
+    } as UTSJSONObject);
+    if (`${result["code"] ?? ""}` != "0000") return;
+    // 已登记过同一设备时云函数直接回 registered=true；首次登记要等挑战推送回来 confirm。
+    const data = result["data"] as UTSJSONObject | null;
+    if (data != null && data["registered"] == true) markMeetingBindResolved(cid);
+  } catch (_error) { meetingBindCid = ""; }
+}
+// #endif
+
 /**
  * 注册一份 onPushMessage 回调（被 bindImPushClient 调；iOS 每次事件后还要重挂，见下）。
  *
@@ -211,10 +311,12 @@ function registerPushListener(): void {
       }
       // 相邻重复事件（iOS 重挂若被框架重放）：只处理一次，防止连弹/反复跳转
       const evData = res.data;
+      const pushEnvironment = evData != null ? pushPayloadField(evData, "pushEnvironment") : "";
       const evConvId = evData != null ? pushPayloadField(evData, "convId") : "";
       const evContent = evData != null ? pushPayloadField(evData, "content") : "";
       const evCallId = evData != null ? pushPayloadField(evData, "callId") : "";
-      const eventKey = `${res.type}|${evConvId}|${evContent}|${evCallId}`;
+      const evInviteId = evData != null ? pushPayloadField(evData, "inviteId") : "";
+      const eventKey = `${res.type}|${pushEnvironment}|${evConvId}|${evContent}|${evCallId}|${evInviteId}`;
       const eventNow = Date.now();
       const duplicated = eventKey == lastPushEventKey && eventNow - lastPushEventAt < 1500;
       lastPushEventKey = eventKey;
@@ -225,17 +327,93 @@ function registerPushListener(): void {
       // #ifdef APP-IOS
       registerPushListener();
       // #endif
-      // 会议响铃由原生来电通道（PushKit/全屏 Intent/前台服务）展示，JS 不再创建本地通知，
-      // 避免系统来电界面与普通通知重复。
-      if (evData != null && pushPayloadField(evData, "scene") == "meeting") {
+      if (pushEnvironment.length > 0 && (!isLoggedIn() || pushEnvironment != getImPushEnvironment(getApiBaseUrl()))) return;
+      // 会议推送设备登记挑战：iOS 交给原生（要带 PushKit 版本），Android/鸿蒙在这里回执。
+      if (evData != null && pushPayloadField(evData, "type") == "meeting-push-bind") {
+        if (res.type == "receive") {
+          // #ifdef APP-IOS
+          executeVoip(JSON.stringify({
+            op: "meetingPushProof", nonce: evInviteId, cid: pushPayloadField(evData, "cid"),
+            registrationId: pushPayloadField(evData, "registrationId"),
+          }));
+          // #endif
+          // #ifdef APP-ANDROID || APP-HARMONY
+          confirmMeetingPushDevice(pushPayloadField(evData, "cid"), evInviteId);
+          // #endif
+        }
         return;
       }
+      // #ifdef APP-IOS
+      if (evData != null) {
+        const meetingScene = pushPayloadField(evData, "scene") == "meeting";
+        const meetingPush = meetingScene || pushPayloadField(evData, "type") == "meeting_invite";
+        if (meetingPush && pushPayloadField(evData, "silent") != "true" &&
+            (res.type == "click" || !isAppInBackground())) {
+          if (res.type == "click") pushClickReceived = true;
+          showIosMeetingPush(evData, getImSessionStamp());
+          return;
+        }
+        // 原生响铃载荷在后台由系统来电处理；普通通知继续沿用本地补发/打开会话的路径。
+        if (meetingScene) return;
+      }
+      // #endif
+      // #ifndef APP-IOS
+      // 会议响铃由原生来电通道（PushKit/全屏 Intent/前台服务）展示，JS 不再创建本地通知，
+      // 避免系统来电界面与普通通知重复；前台在线透传则在 App 顶部展示邀请条。
+      if (evData != null && pushPayloadField(evData, "scene") == "meeting") {
+        // 多端回声：推送被扇出到发起人其它端时，calleeId 不是当前账号，不展示邀请条。
+        const pushedCallee = pushPayloadField(evData, "calleeId");
+        const myUserId = getMyUserIdSync();
+        if (pushedCallee.length > 0 && myUserId.length > 0 && pushedCallee != myUserId) return;
+        const meetingRoom = pushPayloadField(evData, "roomName");
+        // ★点通知（含 App 被杀后的冷启动）：必须直接进会议。
+        //   以前这段只处理「是否弹邀请条」就 return，冷启动点通知等于什么都不做，
+        //   表现就是「点横幅进去停在消息页、没进会议」。
+        if (res.type == "click" && meetingRoom.length > 0) {
+          openMeetingRoomWithRetry(
+            meetingRoom,
+            pushPayloadField(evData, "title"),
+            pushPayloadField(evData, "passcode"),
+            0,
+            getImSessionStamp(),
+            pushPayloadField(evData, "inviteId"),
+            pushPayloadField(evData, "msgId"),
+            pushedCallee,
+          );
+          return;
+        }
+        if (!isAppInBackground()) {
+          // #ifdef APP-HARMONY
+          try {
+            const nativeState = getNativeMeetingInviteState(pushPayloadField(evData, "msgId"));
+            if (nativeState == "pending" || nativeState == "handled") return;
+          } catch (_error) {}
+          // #endif
+          const banner = new UTSJSONObject();
+          banner["inviteId"] = pushPayloadField(evData, "inviteId");
+          banner["convId"] = pushPayloadField(evData, "convId");
+          banner["msgId"] = pushPayloadField(evData, "msgId");
+          banner["roomName"] = pushPayloadField(evData, "roomName");
+          banner["title"] = pushPayloadField(evData, "title");
+          banner["senderName"] = pushPayloadField(evData, "displayName");
+          banner["senderAvatar"] = pushPayloadField(evData, "senderAvatar");
+          banner["mediaType"] = pushPayloadField(evData, "mediaType");
+          banner["passcode"] = pushPayloadField(evData, "passcode");
+          showMeetingInviteBanner(banner);
+        }
+        return;
+      }
+      // #endif
       if (evData != null && (pushPayloadField(evData, "kind") == "voip.invite" ||
           (pushPayloadField(evData, "type") == "voip" && isNativeImVoipEnabled()))) {
         // #ifdef APP-ANDROID
         if (pushPayloadField(evData, "delivery") == "android-native") return;
         // #endif
-        handleVoipInvitation(evCallId, res.type == "click", evConvId, pushPayloadField(evData, "msgId"));
+        const expiry = pushPayloadField(evData, "expiresAt");
+        if (expiry.length > 0 && !/^[0-9]+$/.test(expiry)) return;
+        handleVoipInvitation(evCallId, res.type == "click", evConvId, pushPayloadField(evData, "msgId"),
+          expiry.length == 0 ? 0 : parseFloat(expiry), pushPayloadField(evData, "calleeId"),
+          pushPayloadField(evData, "senderAvatar"));
         return;
       }
       if (res.type != "click") {
@@ -261,27 +439,19 @@ function registerPushListener(): void {
         console.error("[ImPush] click without data");
         return;
       }
+      // #ifndef APP-IOS
       // 会议邀请通知点击后直接进会，不再绕回会话列表。
       const pushType = pushPayloadField(data, "type");
       const meetingRoom = pushPayloadField(data, "roomName");
       if (pushType == "meeting_invite" && meetingRoom.length > 0) {
         const meetingTitle = pushPayloadField(data, "title");
-        const meetingMedia = pushPayloadField(data, "mediaType");
-        // #ifdef APP-HARMONY
-        // 鸿蒙会议后续直接接 H5 会议地址，点击通知打开 Web 会议页。
-        const h5 = buildMeetingInviteUrl(getApiBaseUrl(), meetingRoom);
-        if (h5.length > 0) {
-          uni.navigateTo({ url: "/subpackages/pages/webview/webview?url=" + encodeURIComponent(h5) });
-        }
-        // #endif
-        // #ifdef APP-ANDROID || APP-IOS
-        uni.navigateTo({
-          url: "/subpackages/pages/im-meeting/im-meeting-room?room=" + encodeURIComponent(meetingRoom) +
-            "&title=" + encodeURIComponent(meetingTitle) + "&status=1&host=0&call=1&video=" + (meetingMedia == "video" ? "1" : "0"),
-        });
-        // #endif
+        // 被直接邀请的人免填密码：邀请推送里带了密码就带给令牌接口
+        const meetingPasscode = pushPayloadField(data, "passcode");
+        openMeetingRoomWithRetry(meetingRoom, meetingTitle, meetingPasscode, 0, getImSessionStamp(),
+          pushPayloadField(data, "inviteId"), pushPayloadField(data, "msgId"), pushPayloadField(data, "calleeId"));
         return;
       }
+      // #endif
       const convId = pushPayloadField(data, "convId");
       if (convId.length == 0) {
         // 无会话参数的推送（如系统公告）交给默认行为：仅拉起 App。
@@ -298,6 +468,7 @@ function registerPushListener(): void {
         pushPayloadField(data, "name"),
         pushPayloadField(data, "avatar"),
         0,
+        getImSessionStamp(),
       );
     });
   } catch (e) {
@@ -335,6 +506,51 @@ function showLocalNoticeForAndroid(data: UTSJSONObject | null): void {
   }
 }
 
+// #ifdef APP-ANDROID
+/** 仅限流已受理的启动请求；失败或下次回前台允许重试。 */
+let pushKeepAliveRequestedAt = 0;
+
+/**
+ * 只有「没有厂商推送通道」的设备才启动自己的 START_STICKY 锚点服务。
+ *
+ * 为什么需要：三星等非厂商通道设备上，用户从最近任务划掉 App 时，ROM 会按包名把
+ *   `:pushservice` 连同主进程一起 kill（reason = "remove task"）；而 uni-push 的
+ *   UniPushService 继承的 com.igexin.sdk.PushService.onStartCommand 硬编码
+ *   return START_NOT_STICKY，系统不会重启它 —— 长连接断了就再也回不来，离线推送全丢。
+ *   锚点返回 START_STICKY 请求系统重建服务，再请求个推重连；不承诺重启时间或在线。
+ *   冷启动收包、通知展示另由原生 UniPush 适配器补齐。
+ *   详见 docs/engineering/push-swipe-kill-sticky-keepalive.md
+ *
+ * 为什么在这里判定而不是直接调 getPushBackgroundStatus()：
+ *   pushBackgroundStatus.uts 反向 import 了本文件（getImNotifyPermissionState），
+ *   直接引用会形成循环依赖。classifyOemPushVendor 是纯策略层（无任何项目内依赖），
+ *   且与 readVendor() 口径一致 —— pushBackgroundStatus 里 fcmConfigured 恒为 false，
+ *   未命中 OEM 时 resolvePushSystemVendor 必然返回 "none"。
+ *   ★若将来接入 FCM 并把 fcmConfigured 改成 true，这里必须同步改成走 readVendor 口径。
+ *
+ * ★闸门用 vendor 而不是「是否弹过设置引导」：manualSettingsRequired 是状态（用户按引导
+ *   设置好后就变 false、不再弹窗），但设备始终是非厂商通道设备，划掉照样被杀。
+ */
+function ensurePushKeepAliveIfNoVendorChannel(): void {
+  const now = Date.now();
+  if (pushKeepAliveRequestedAt > 0 && now - pushKeepAliveRequestedAt < 10000) return;
+  try {
+    const oem = classifyOemPushVendor(`${Build.MANUFACTURER}`, `${Build.BRAND}`);
+    if (oem != "none") {
+      console.log(`[ImPush] 保活锚点跳过，厂商通道=${oem}`);
+      return;
+    }
+    if (ensurePushKeepAlive()) {
+      pushKeepAliveRequestedAt = now;
+      console.log("[ImPush] 保活启动请求已受理，推送在线状态以原生回调为准");
+    }
+  } catch (e) {
+    // 保活属于增强能力，失败绝不能影响推送主链路
+    console.warn(`[ImPush] 保活锚点启动失败: ${e}`);
+  }
+}
+// #endif
+
 /**
  * 绑定推送消息监听（登录后由 scheduleImPushAfterLogin 调；已登录冷启动还会经
  * bindImPushClientIfLoggedIn 在 onLaunch 提前绑一次，保证点通知进来的 click 不丢。幂等。）
@@ -343,6 +559,15 @@ function showLocalNoticeForAndroid(data: UTSJSONObject | null): void {
  * 见 showLocalNoticeForReceive。
  */
 export function bindImPushClient(): void {
+  // #ifdef APP-ANDROID
+  // 必须早于 pushBound 守卫和任何 uni-push API：无 Activity 的进程恢复不会执行
+  // DCloud initPush，PushActionHolder 可能为空。桥接安装幂等，失败仍保留 DCloud 原链路，
+  // 不阻断前台推送或 WebSocket。
+  preparePushReceiver();
+  // ★放在 pushBound 守卫之前：已登录冷启动时本函数可能被调用多次，锚点启动要保证每次
+  //   都能走到（只限流已受理的请求，启动失败不会永久锁住重试）。
+  ensurePushKeepAliveIfNoVendorChannel();
+  // #endif
   if (pushBound) {
     return;
   }
@@ -361,6 +586,11 @@ export function bindImPushClient(): void {
  *     曾被注销，后端需要重新拿一次有效注册（见 syncImPushOnForeground）。
  */
 export function syncImPushClientId(forceReport: boolean = false): void {
+  // #ifdef APP-ANDROID
+  // 该函数是导出 API，设置页等入口可能不经 bindImPushClient；再次安装桥接，确保
+  // getPushClientId 初始化前已有无 Activity 回调，不替换 DCloud 接收器。
+  preparePushReceiver();
+  // #endif
   // ★ 云打包开关：同 bindImPushClient。
   try {
     uni.getPushClientId({
@@ -787,7 +1017,18 @@ function applyPushCid(cid: string, forceReport: boolean = false): void {
     // 落盘失败仅影响下次冷启动提前带 cid，不影响本次上报
   }
   // #ifdef APP-IOS
-  if (isLoggedIn()) syncVoipPushCid();
+  if (isLoggedIn()) {
+    try {
+      syncVoipPushCid();
+    } catch (_e) {
+      // 通话插件不可用不能中断普通 IM 的 CID 上报；保留诊断，不冒充同步成功。
+      console.error("[ImPush][ios] VoIP CID sync unavailable; continuing IM registration");
+    }
+  }
+  // #endif
+  // #ifdef APP-ANDROID || APP-HARMONY
+  // 会议邀请响铃：登记本机 CID（iOS 在原生侧登记，这里只处理 Android/鸿蒙）。
+  syncMeetingPushDevice(cid);
   // #endif
   if (cid == previous && !forceReport) {
     return;
@@ -937,6 +1178,39 @@ function pushPayloadField(data: UTSJSONObject, key: string): string {
   return "";
 }
 
+// #ifdef APP-IOS
+function showIosMeetingPush(data: UTSJSONObject, stamp: string, attempt: number = 0): void {
+  if (stamp != getImSessionStamp() || !isLoggedIn()) return;
+  const inviteId = pushPayloadField(data, "inviteId");
+  const room = pushPayloadField(data, "roomName");
+  if (!/^[A-Za-z0-9._-]{1,128}$/.test(inviteId) || !/^[A-Za-z0-9._-]{1,128}$/.test(room)) return;
+  const callee = pushPayloadField(data, "calleeId");
+  const user = getMyUserIdSync();
+  if (callee.length > 0 && user.length == 0 && attempt < PUSH_CLICK_NAV_MAX_RETRY) {
+    setTimeout((): void => { showIosMeetingPush(data, stamp, attempt + 1); }, 300);
+    return;
+  }
+  if (callee.length > 0 && callee != user) return;
+  const expiry = pushPayloadField(data, "expiresAt");
+  const expiresAt = expiry.length > 0 ? parseFloat(expiry) : 0;
+  if (expiry.length > 0 && (!/^[0-9]+$/.test(expiry) || !Number.isSafeInteger(expiresAt) || expiresAt <= Date.now())) return;
+
+  const banner = new UTSJSONObject();
+  banner["inviteId"] = inviteId;
+  banner["convId"] = pushPayloadField(data, "convId");
+  banner["msgId"] = pushPayloadField(data, "msgId");
+  banner["roomName"] = room;
+  banner["title"] = pushPayloadField(data, "title");
+  const sender = pushPayloadField(data, "senderName");
+  banner["senderName"] = sender.length > 0 ? sender : pushPayloadField(data, "displayName");
+  banner["senderAvatar"] = pushPayloadField(data, "senderAvatar");
+  banner["mediaType"] = pushPayloadField(data, "mediaType");
+  banner["passcode"] = pushPayloadField(data, "passcode");
+  if (expiresAt > 0) banner["expiresAt"] = expiresAt;
+  showMeetingInviteBanner(banner);
+}
+// #endif
+
 /**
  * 点击通知打开会话：等页面栈与登录态就绪后再跳。
  * - 未登录直接丢弃：登录流程会落首页，此时续跳会话无意义（且可能撞未授权接口）
@@ -950,8 +1224,10 @@ function openConvWithRetry(
   name: string,
   avatar: string,
   attempt: number,
+  stamp: string,
 ): void {
   setTimeout((): void => {
+    if (stamp != getImSessionStamp()) return;
     if (!isLoggedIn()) {
       console.error("[ImPush] click dropped: not logged in");
       return;
@@ -961,7 +1237,7 @@ function openConvWithRetry(
     const topRoute = top != null ? `${top.route}` : "";
     const notReady = pages.length == 0 || topRoute == LAUNCH_PAGE_ROUTE || topRoute == LOGIN_PAGE_ROUTE;
     if (notReady && attempt < PUSH_CLICK_NAV_MAX_RETRY) {
-      openConvWithRetry(convId, convType, name, avatar, attempt + 1);
+      openConvWithRetry(convId, convType, name, avatar, attempt + 1, stamp);
       return;
     }
     if (topRoute == LOGIN_PAGE_ROUTE) {
@@ -987,6 +1263,73 @@ function openConvWithRetry(
     uni.navigateTo({ url: url, fail: failHandler });
   }, attempt == 0 ? PUSH_CLICK_NAV_DELAY_MS : 300);
 }
+
+// #ifndef APP-IOS
+/**
+ * 点击会议邀请通知后进会：与 {@link openConvWithRetry} 同一套等待策略 ——
+ * 冷启动时页面栈为空 / 还停在启动页（随后会 reLaunch 到主 Tab），此时立即
+ * navigateTo 会被冲掉，所以按 300ms 重试到页面栈就绪（最多几次）。
+ * ★会议邀请推送的顶层 type 是 "voip"，区分会议靠 scene == "meeting"。
+ */
+function openMeetingRoomWithRetry(
+  roomName: string,
+  title: string,
+  passcode: string,
+  attempt: number,
+  stamp: string,
+  inviteId: string = "",
+  msgId: string = "",
+  calleeId: string = "",
+): void {
+  setTimeout((): void => {
+    if (stamp != getImSessionStamp()) return;
+    if (!isLoggedIn()) {
+      console.error("[ImPush] meeting click dropped: not logged in");
+      return;
+    }
+    const pages = getCurrentPages();
+    const top = pages.length > 0 ? pages[pages.length - 1] : null;
+    const topRoute = top != null ? `${top.route}` : "";
+    let notReady = pages.length == 0 || topRoute == LAUNCH_PAGE_ROUTE || topRoute == LOGIN_PAGE_ROUTE;
+    // #ifdef APP-HARMONY
+    const userId = getMyUserIdSync();
+    if (calleeId.length > 0 && userId.length > 0 && userId != calleeId) return;
+    notReady = notReady || (topRoute == "pages/tab-shell/tab-shell" && appEntryStage.value != "main");
+    notReady = notReady || (calleeId.length > 0 && userId.length == 0);
+    // #endif
+    if (notReady && attempt < PUSH_CLICK_NAV_MAX_RETRY) {
+      openMeetingRoomWithRetry(roomName, title, passcode, attempt + 1, stamp, inviteId, msgId, calleeId);
+      return;
+    }
+    if (topRoute == LOGIN_PAGE_ROUTE) {
+      console.error("[ImPush] meeting click dropped: still on login page");
+      return;
+    }
+    // #ifdef APP-HARMONY
+    if (notReady) return;
+    if (isNativeImVoipEnabled() && meetingMediaSupported()) {
+      try { if (getNativeMeetingInviteState(msgId) == "handled") return; } catch (_error) {}
+      markNativeMeetingInviteHandled(msgId);
+      hideHandledMeetingInviteBanner(msgId, inviteId);
+      openMeetingInvite(inviteId, roomName, title, passcode);
+    } else {
+      const h5 = buildMeetingInviteUrl(getApiBaseUrl(), roomName);
+      if (h5.length > 0) uni.navigateTo({ url: "/subpackages/pages/webview/webview?url=" + encodeURIComponent(h5) });
+    }
+    return;
+    // #endif
+    // 邀请入会默认静音、关摄像头：不带 call/video，设备由用户在会中主动打开。
+    let url = "/subpackages/pages/im-meeting/im-meeting-room?room=" + encodeURIComponent(roomName) +
+      "&title=" + encodeURIComponent(title) + "&status=1&host=0";
+    if (passcode.length > 0) {
+      url += "&pc=" + encodeURIComponent(passcode);
+    }
+    uni.navigateTo({ url: url, fail: (err: any): void => {
+      console.error(`[ImPush] meeting nav fail: ${JSON.stringify(err)}`);
+    } });
+  }, attempt == 0 ? PUSH_CLICK_NAV_DELAY_MS : 300);
+}
+// #endif
 
 // #ifdef APP-ANDROID
 /** 上一次观察到的系统通知权限状态（仅内存，用于识别「关 → 开」边沿）。 */

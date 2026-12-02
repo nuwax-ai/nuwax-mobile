@@ -41,6 +41,10 @@ import { orObject, orString } from "@/utils/utsCoalesce";
 import { applyXClientTypeHeader } from "@/utils/appWebViewDetect";
 import { getLocalFallback } from "@/constants/i18n.local.constants";
 import { hasAppPrivacyConsent } from "@/utils/appPrivacyConsent";
+import { localText } from "@/utils/i18nLocalText";
+// #ifdef APP-ANDROID || APP-IOS || APP-HARMONY
+import { runAuthKickSideEffect } from "@/utils/authKickSideEffects";
+// #endif
 
 let lastErrorToastAt = 0;
 let lastErrorToastMessage = "";
@@ -67,7 +71,7 @@ export default function request(options: any): Promise<any> {
   // Android 未同意时不发送业务请求，包括持有旧登录 token 的升级用户。
   if (!hasAppPrivacyConsent()) {
     return new Promise<any>((_resolve, reject) => {
-      reject(new Error("请先阅读并同意隐私政策"));
+      reject(new Error(localText("Mobile.Auth.privacyConsentRequired")));
     });
   }
   // Android: 调用方传入的对象字面量运行时为 UTSJSONObject，禁止 options.xxx interface 属性访问
@@ -290,6 +294,10 @@ export default function request(options: any): Promise<any> {
           // 先落默认值再被接口刷新，直观表现就是闪烁。
           const hadToken = accessToken != null && `${accessToken}`.length > 0;
           if (hadToken) {
+            // #ifdef APP-ANDROID || APP-IOS || APP-HARMONY
+            // 解绑推送并清通知。不 await：失败或未完成都不拦住下面的清态和跳登录页。
+            runAuthKickSideEffect();
+            // #endif
             uni.setStorageSync(ACCESS_TOKEN, ""); // 清空token【兼容鸿蒙系统】
             clearStoragePreservingApiBaseUrl(); // 清空业务缓存，保留企业域名
           }
@@ -306,6 +314,10 @@ export default function request(options: any): Promise<any> {
           // 重定向到登录页（4011 或 IM 网关 IM_10402：平台要求跳 message 指定地址登录）
           // 与 4010 分支同理：本地没有登录态时不清缓存（否则会连带清掉 i18n/租户配置缓存）
           if (accessToken != null && `${accessToken}`.length > 0) {
+            // #ifdef APP-ANDROID || APP-IOS || APP-HARMONY
+            // 同 4010：只发起解绑，不根据结果决定是否跳登录页。
+            runAuthKickSideEffect();
+            // #endif
             uni.setStorageSync(ACCESS_TOKEN, ""); // 清空token【兼容鸿蒙系统】
             clearStoragePreservingApiBaseUrl(); // 清空业务缓存，保留企业域名
           }
@@ -430,26 +442,30 @@ export function createSSEConnection<T = any>(options: SSEOptions<T>) {
       openWhenHidden: true,
       onopen: async (response: any) => {
         if (response.status >= 400) {
-          throw new Error(
-            String(response.statusText != null ? response.statusText : String(response.status != null ? response.status : 0)),
-          );
+          throw new Error(`http_${response.status}`);
+        }
+        if (!response.headers.get("content-type")?.startsWith("text/event-stream")) {
+          throw new Error("invalid_content_type");
         }
         if (options.onOpen != null) {
           options.onOpen(response);
         }
       },
       onmessage: (event: EventSourceMessage) => {
+        const payload = event.data.trim();
+        if (payload.length == 0) return;
+        if (payload == "[DONE]") {
+          options.onMessage(payload);
+          return;
+        }
+        let data: T | null;
         try {
-          const data = event.data != null ? (JSON.parse(event.data) as T) : null;
-          if (data !== null) {
-            options.onMessage(data);
-          }
-        } catch (error) {
-          const errMsg = error != null ? String(error) : "Unknown error";
-          const normalizedError = new Error(errMsg);
-          if (options.onError != null) {
-            options.onError(normalizedError);
-          }
+          data = JSON.parse(payload) as T;
+        } catch (_error) {
+          return;
+        }
+        if (data !== null) {
+          options.onMessage(data);
         }
       },
       onclose: () => {
@@ -458,41 +474,18 @@ export function createSSEConnection<T = any>(options: SSEOptions<T>) {
         }
       },
       onerror: (error: any) => {
-        if (error != null && error.name === "AbortError") {
-          console.log("SSE连接已被中止");
-          return;
-        }
-        const errMsg2 = error != null ? String(error) : "Unknown error";
-        const normalizedError = new Error(errMsg2);
-        if (options.onError != null) {
-          options.onError(normalizedError);
-        }
-        throw normalizedError;
+        // POST 会启动新一轮任务。异常由业务层用 GET /sub 续接，禁止库重发 POST。
+        throw error;
       },
     } as any;
     fetchEventSource(options.url, fetchOptions).catch((error: any) => {
-      if (error != null && error.name === "AbortError") {
-        console.log("SSE连接已被中止");
-        return;
-      }
-      const errMsg3 = error != null ? String(error) : "Unknown error";
-      const normalized = new Error(errMsg3);
-      if (options.onError != null) {
-        options.onError(normalized);
-      }
+      if (controller.signal.aborted) return;
+      options.onError?.(error);
     });
     return controller;
   } catch (error) {
-    if (error != null && (error as any).name === "AbortError") {
-      console.log("SSE连接已被中止");
-      return undefined;
-    }
-    const errMsg4 = error != null ? String(error) : "Unknown error";
-    const normalized = new Error(errMsg4);
-    if (options.onError != null) {
-      options.onError(normalized);
-    }
-    throw normalized;
+    if (!controller.signal.aborted) options.onError?.(error);
+    return controller;
   }
   // #endif
 

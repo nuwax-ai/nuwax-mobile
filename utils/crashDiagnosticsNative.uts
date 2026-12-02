@@ -1,42 +1,46 @@
 /** Android/iOS 实现，由 crashDiagnostics.uts 按平台引用。 */
 import { API_BASE_URL_CHANGED_EVENT, getApiBaseUrl, getDefaultApiBaseUrl } from "@/constants/config";
 import {
-  BUGLY_ANDROID_RELEASE_APP_ID, BUGLY_ANDROID_TEST_APP_ID,
+  BUGLY_ANDROID_APP_ID,
   BUGLY_IOS_RELEASE_APP_ID, BUGLY_IOS_TEST_APP_ID,
   BUGLY_RELEASE_ORIGIN, BUGLY_TEST_ORIGIN, BUGLY_SERVICE_ENVIRONMENTS, type BuglyServiceEnvironment,
 } from "@/constants/bugly.config";
 import { hasAppPrivacyConsent } from "@/utils/appPrivacyConsent";
 import { CRASH_DIAGNOSTICS_CONSENT_KEY } from "@/utils/installScopedStorage";
-import { getBuglyPlatform, initializeBugly, stopBugly } from "@/uni_modules/nuwax-bugly";
+import { getBuglyPlatform, initializeBugly, stopBugly, updateBuglyService } from "@/uni_modules/nuwax-bugly";
 
 let startupChecked = false;
 let activeServiceHost = "";
 
+function getPlatform(): string {
+  try {
+    return getBuglyPlatform();
+  } catch (_error) {
+    // 标准基座可能没有该原生插件。
+    return "";
+  }
+}
+
 function getCurrentService(): BuglyServiceEnvironment | null {
   const origin = getApiBaseUrl().toLowerCase();
-  const buildOrigin = getDefaultApiBaseUrl();
+  const iosTestBuild = getPlatform() == "ios" && getDefaultApiBaseUrl() == BUGLY_TEST_ORIGIN;
   for (let i = 0; i < BUGLY_SERVICE_ENVIRONMENTS.length; i++) {
     const service = BUGLY_SERVICE_ENVIRONMENTS[i];
     const httpsOrigin = `https://${service.host}`;
     if (origin != httpsOrigin && origin != `${httpsOrigin}:443`) continue;
-    // 试点项目仅承接测试流量。团队项目可按实际域名查看各环境。
-    if (buildOrigin == BUGLY_TEST_ORIGIN && service.environment != "test") return null;
+    if (iosTestBuild && service.environment != "test") return null;
     return service;
   }
   return null;
 }
 
 function getAppId(): string {
+  const platform = getPlatform();
+  if (platform == "android") return BUGLY_ANDROID_APP_ID;
+  if (platform != "ios") return "";
   const buildOrigin = getDefaultApiBaseUrl();
-  try {
-    const platform = getBuglyPlatform();
-    if (platform != "android" && platform != "ios") return "";
-    const android = platform == "android";
-    if (buildOrigin == BUGLY_TEST_ORIGIN) return android ? BUGLY_ANDROID_TEST_APP_ID : BUGLY_IOS_TEST_APP_ID;
-    if (buildOrigin == BUGLY_RELEASE_ORIGIN) return android ? BUGLY_ANDROID_RELEASE_APP_ID : BUGLY_IOS_RELEASE_APP_ID;
-  } catch (_error) {
-    // 标准基座可能没有该原生插件。
-  }
+  if (buildOrigin == BUGLY_TEST_ORIGIN) return BUGLY_IOS_TEST_APP_ID;
+  if (buildOrigin == BUGLY_RELEASE_ORIGIN) return BUGLY_IOS_RELEASE_APP_ID;
   return "";
 }
 
@@ -70,8 +74,23 @@ function stopCrashDiagnostics(): boolean {
 }
 
 function onApiBaseUrlChanged(): void {
+  if (activeServiceHost.length == 0) return;
   const service = getCurrentService();
-  if (service == null || service.host != activeServiceHost) stopCrashDiagnostics();
+  if (service == null || !hasAppPrivacyConsent() || !hasConsent(getAppId())) {
+    stopCrashDiagnostics();
+    return;
+  }
+  if (service.host == activeServiceHost) return;
+  try {
+    if (updateBuglyService(service.host, service.environment)) {
+      activeServiceHost = service.host;
+      console.log(`[CrashDiagnostics] service_changed environment=${service.environment} service_host=${service.host}`);
+      return;
+    }
+  } catch (_error) {
+    console.warn("[CrashDiagnostics] Failed to update Bugly service");
+  }
+  stopCrashDiagnostics();
 }
 
 export function setCrashDiagnosticsAllowed(allowed: boolean): boolean {
@@ -91,7 +110,7 @@ export function setCrashDiagnosticsAllowed(allowed: boolean): boolean {
   return stopCrashDiagnostics();
 }
 
-/** App 冷启动时检查一次。运行中撤回授权或切换服务域时，停止本进程的采集。 */
+/** App 冷启动时检查一次。Android 在已授权的官方服务之间切换时更新上报渠道。 */
 export function startCrashDiagnostics(): void {
   if (startupChecked || !hasAppPrivacyConsent()) return;
   startupChecked = true;

@@ -1,6 +1,6 @@
 import { beforeEach, expect, it, vi } from "vitest";
 import {
-  BUGLY_ANDROID_TEST_APP_ID,
+  BUGLY_ANDROID_APP_ID,
   BUGLY_IOS_TEST_APP_ID,
   BUGLY_RELEASE_ORIGIN,
   BUGLY_TEST_ORIGIN,
@@ -17,6 +17,7 @@ const fixture = vi.hoisted(() => ({
   platform: "android",
   privacyGranted: true,
   initializeBugly: vi.fn(),
+  updateBuglyService: vi.fn(),
   stopBugly: vi.fn(),
 }));
 const originChangedEvent = "nuwax:api-base-url-changed";
@@ -29,6 +30,7 @@ vi.mock("@/utils/appPrivacyConsent", () => ({ hasAppPrivacyConsent: () => fixtur
 vi.mock("@/uni_modules/nuwax-bugly", () => ({
   getBuglyPlatform: () => fixture.platform,
   initializeBugly: fixture.initializeBugly,
+  updateBuglyService: fixture.updateBuglyService,
   stopBugly: fixture.stopBugly,
 }));
 
@@ -44,6 +46,7 @@ beforeEach(() => {
   fixture.buildOrigin = BUGLY_TEST_ORIGIN;
   fixture.runtimeOrigin = BUGLY_TEST_ORIGIN;
   fixture.initializeBugly.mockReset().mockReturnValue(true);
+  fixture.updateBuglyService.mockReset().mockImplementation(() => fixture.platform == "android");
   fixture.stopBugly.mockReset();
   vi.stubGlobal("uni", {
     getStorageSync: (key: string) => storage.get(key) ?? "",
@@ -55,13 +58,13 @@ beforeEach(() => {
 
 it("keeps crash diagnostics inert on unsupported platforms", async () => {
   const diagnostics = await import("@/utils/crashDiagnostics.uts");
-  storage.set(CRASH_DIAGNOSTICS_CONSENT_KEY, BUGLY_ANDROID_TEST_APP_ID);
+  storage.set(CRASH_DIAGNOSTICS_CONSENT_KEY, BUGLY_ANDROID_APP_ID);
   diagnostics.startCrashDiagnostics();
   expect(diagnostics.isCrashDiagnosticsAvailable()).toBe(false);
   expect(diagnostics.isCrashDiagnosticsAllowed()).toBe(false);
   expect(diagnostics.setCrashDiagnosticsAllowed(true)).toBe(false);
   expect(diagnostics.setCrashDiagnosticsAllowed(false)).toBe(false);
-  expect(storage.get(CRASH_DIAGNOSTICS_CONSENT_KEY)).toBe(BUGLY_ANDROID_TEST_APP_ID);
+  expect(storage.get(CRASH_DIAGNOSTICS_CONSENT_KEY)).toBe(BUGLY_ANDROID_APP_ID);
   expect(events.size).toBe(0);
   expect(fixture.initializeBugly).not.toHaveBeenCalled();
   expect(fixture.stopBugly).not.toHaveBeenCalled();
@@ -81,12 +84,12 @@ it("does not reuse trial consent or start until the next cold launch after opt-i
   const after = await import("@/utils/crashDiagnosticsNative.uts");
   after.startCrashDiagnostics();
   after.startCrashDiagnostics();
-  expect(fixture.initializeBugly).toHaveBeenCalledExactlyOnceWith(BUGLY_ANDROID_TEST_APP_ID, "testagent.xspaceagi.com", "test");
+  expect(fixture.initializeBugly).toHaveBeenCalledExactlyOnceWith(BUGLY_ANDROID_APP_ID, "testagent.xspaceagi.com", "test");
 });
 
 it("requires Android app privacy authorization even with a matching Bugly preference", async () => {
   fixture.privacyGranted = false;
-  storage.set(CRASH_DIAGNOSTICS_CONSENT_KEY, BUGLY_ANDROID_TEST_APP_ID);
+  storage.set(CRASH_DIAGNOSTICS_CONSENT_KEY, BUGLY_ANDROID_APP_ID);
   const diagnostics = await import("@/utils/crashDiagnosticsNative.uts");
   diagnostics.startCrashDiagnostics();
   expect(diagnostics.isCrashDiagnosticsAvailable()).toBe(false);
@@ -96,6 +99,57 @@ it("requires Android app privacy authorization even with a matching Bugly prefer
   fixture.privacyGranted = true;
   diagnostics.startCrashDiagnostics();
   expect(fixture.initializeBugly).toHaveBeenCalledTimes(1);
+});
+
+it.each([
+  [BUGLY_TEST_ORIGIN, BUGLY_TEST_ORIGIN, "testagent.xspaceagi.com", "test"],
+  [BUGLY_TEST_ORIGIN, BUGLY_RELEASE_ORIGIN, "agent.nuwax.com", "production"],
+  [BUGLY_RELEASE_ORIGIN, BUGLY_TEST_ORIGIN, "testagent.xspaceagi.com", "test"],
+  [BUGLY_RELEASE_ORIGIN, BUGLY_RELEASE_ORIGIN, "agent.nuwax.com", "production"],
+])("starts Android diagnostics for build %s and service %s", async (build, origin, host, environment) => {
+  fixture.buildOrigin = build;
+  fixture.runtimeOrigin = origin;
+  const diagnostics = await import("@/utils/crashDiagnosticsNative.uts");
+  expect(diagnostics.isCrashDiagnosticsAvailable()).toBe(true);
+  expect(diagnostics.isCrashDiagnosticsAllowed()).toBe(false);
+  expect(diagnostics.setCrashDiagnosticsAllowed(true)).toBe(true);
+  expect(storage.get(CRASH_DIAGNOSTICS_CONSENT_KEY)).toBe(BUGLY_ANDROID_APP_ID);
+  diagnostics.startCrashDiagnostics();
+  expect(fixture.initializeBugly).toHaveBeenCalledExactlyOnceWith(BUGLY_ANDROID_APP_ID, host, environment);
+});
+
+it("updates the Android channel both ways in the same process", async () => {
+  fixture.buildOrigin = BUGLY_RELEASE_ORIGIN;
+  fixture.runtimeOrigin = BUGLY_RELEASE_ORIGIN;
+  storage.set(CRASH_DIAGNOSTICS_CONSENT_KEY, BUGLY_ANDROID_APP_ID);
+  const diagnostics = await import("@/utils/crashDiagnosticsNative.uts");
+  diagnostics.startCrashDiagnostics();
+  expect(fixture.initializeBugly).toHaveBeenCalledExactlyOnceWith(BUGLY_ANDROID_APP_ID, "agent.nuwax.com", "production");
+
+  fixture.runtimeOrigin = BUGLY_TEST_ORIGIN;
+  events.get(originChangedEvent)?.();
+  expect(diagnostics.isCrashDiagnosticsAllowed()).toBe(true);
+  expect(fixture.updateBuglyService).toHaveBeenCalledExactlyOnceWith("testagent.xspaceagi.com", "test");
+
+  fixture.runtimeOrigin = "https://AGENT.NUWAX.COM:443";
+  events.get(originChangedEvent)?.();
+  expect(diagnostics.isCrashDiagnosticsAllowed()).toBe(true);
+  expect(fixture.updateBuglyService).toHaveBeenLastCalledWith("agent.nuwax.com", "production");
+  events.get(originChangedEvent)?.();
+  expect(fixture.updateBuglyService).toHaveBeenCalledTimes(2);
+  expect(fixture.initializeBugly).toHaveBeenCalledTimes(1);
+  expect(fixture.stopBugly).not.toHaveBeenCalled();
+});
+
+it("stops Android reporting if the new channel cannot be applied", async () => {
+  storage.set(CRASH_DIAGNOSTICS_CONSENT_KEY, BUGLY_ANDROID_APP_ID);
+  fixture.updateBuglyService.mockReturnValue(false);
+  const diagnostics = await import("@/utils/crashDiagnosticsNative.uts");
+  diagnostics.startCrashDiagnostics();
+  fixture.runtimeOrigin = BUGLY_RELEASE_ORIGIN;
+  events.get(originChangedEvent)?.();
+  expect(fixture.updateBuglyService).toHaveBeenCalledExactlyOnceWith("agent.nuwax.com", "production");
+  expect(fixture.stopBugly).toHaveBeenCalledTimes(1);
 });
 
 it("keeps iOS consent across logout and stops capture when consent is withdrawn", async () => {
@@ -119,7 +173,7 @@ it("keeps iOS consent across logout and stops capture when consent is withdrawn"
 });
 
 it("stops on a service change and waits for a cold launch on returning", async () => {
-  storage.set(CRASH_DIAGNOSTICS_CONSENT_KEY, BUGLY_ANDROID_TEST_APP_ID);
+  storage.set(CRASH_DIAGNOSTICS_CONSENT_KEY, BUGLY_ANDROID_APP_ID);
   const diagnostics = await import("@/utils/crashDiagnosticsNative.uts");
   diagnostics.startCrashDiagnostics();
   fixture.runtimeOrigin = "https://enterprise.example";
@@ -127,6 +181,7 @@ it("stops on a service change and waits for a cold launch on returning", async (
   expect(diagnostics.isCrashDiagnosticsAvailable()).toBe(false);
   expect(diagnostics.setCrashDiagnosticsAllowed(true)).toBe(false);
   expect(fixture.stopBugly).toHaveBeenCalledTimes(1);
+  expect(fixture.updateBuglyService).not.toHaveBeenCalled();
 
   fixture.runtimeOrigin = BUGLY_TEST_ORIGIN;
   events.get(originChangedEvent)?.();
@@ -137,7 +192,7 @@ it("stops on a service change and waits for a cold launch on returning", async (
 
 it("cannot use test consent for the iOS or unconfigured production project", async () => {
   fixture.platform = "ios";
-  storage.set(CRASH_DIAGNOSTICS_CONSENT_KEY, BUGLY_ANDROID_TEST_APP_ID);
+  storage.set(CRASH_DIAGNOSTICS_CONSENT_KEY, BUGLY_ANDROID_APP_ID);
   const test = await import("@/utils/crashDiagnosticsNative.uts");
   test.startCrashDiagnostics();
   expect(test.isCrashDiagnosticsAllowed()).toBe(false);
@@ -152,16 +207,17 @@ it("cannot use test consent for the iOS or unconfigured production project", asy
   expect(fixture.initializeBugly).not.toHaveBeenCalled();
 });
 
-it("uses the configured production project only with its own consent", async () => {
+it("uses the configured iOS production project only with its own consent", async () => {
+  fixture.platform = "ios";
   const releaseAppId = "release-app-fixture";
   vi.doMock("@/constants/bugly.config", async (importOriginal) => ({
     ...await importOriginal<typeof import("@/constants/bugly.config.uts")>(),
-    BUGLY_ANDROID_RELEASE_APP_ID: releaseAppId,
+    BUGLY_IOS_RELEASE_APP_ID: releaseAppId,
   }));
   try {
     fixture.buildOrigin = BUGLY_RELEASE_ORIGIN;
     fixture.runtimeOrigin = BUGLY_RELEASE_ORIGIN;
-    storage.set(CRASH_DIAGNOSTICS_CONSENT_KEY, BUGLY_ANDROID_TEST_APP_ID);
+    storage.set(CRASH_DIAGNOSTICS_CONSENT_KEY, BUGLY_IOS_TEST_APP_ID);
     const diagnostics = await import("@/utils/crashDiagnosticsNative.uts");
     expect(diagnostics.isCrashDiagnosticsAvailable()).toBe(true);
     diagnostics.startCrashDiagnostics();
@@ -177,11 +233,12 @@ it("uses the configured production project only with its own consent", async () 
   }
 });
 
-it("reports a switched service under the same team project and the new domain on cold launch", async () => {
+it("continues to switch the iOS team project's channel on cold launch", async () => {
+  fixture.platform = "ios";
   const releaseAppId = "release-app-fixture";
   vi.doMock("@/constants/bugly.config", async (importOriginal) => ({
     ...await importOriginal<typeof import("@/constants/bugly.config.uts")>(),
-    BUGLY_ANDROID_RELEASE_APP_ID: releaseAppId,
+    BUGLY_IOS_RELEASE_APP_ID: releaseAppId,
   }));
   try {
     fixture.buildOrigin = BUGLY_RELEASE_ORIGIN;
@@ -207,13 +264,12 @@ it("reports a switched service under the same team project and the new domain on
 });
 
 it.each([
-  BUGLY_RELEASE_ORIGIN,
   "http://testagent.xspaceagi.com",
   "https://testagent.xspaceagi.com:8443",
   "https://testagent.xspaceagi.com.enterprise.example",
-])("keeps the pilot SDK disabled for %s", async (origin) => {
+])("keeps Android diagnostics disabled for %s", async (origin) => {
   fixture.runtimeOrigin = origin;
-  storage.set(CRASH_DIAGNOSTICS_CONSENT_KEY, BUGLY_ANDROID_TEST_APP_ID);
+  storage.set(CRASH_DIAGNOSTICS_CONSENT_KEY, BUGLY_ANDROID_APP_ID);
   const diagnostics = await import("@/utils/crashDiagnosticsNative.uts");
   expect(diagnostics.isCrashDiagnosticsAvailable()).toBe(false);
   expect(diagnostics.isCrashDiagnosticsAllowed()).toBe(false);
@@ -221,11 +277,12 @@ it.each([
   expect(fixture.initializeBugly).not.toHaveBeenCalled();
 });
 
-it("stops team reporting when an enterprise login activates a tenant domain", async () => {
+it("stops iOS team reporting when enterprise login activates a tenant domain", async () => {
+  fixture.platform = "ios";
   const releaseAppId = "release-app-fixture";
   vi.doMock("@/constants/bugly.config", async (importOriginal) => ({
     ...await importOriginal<typeof import("@/constants/bugly.config.uts")>(),
-    BUGLY_ANDROID_RELEASE_APP_ID: releaseAppId,
+    BUGLY_IOS_RELEASE_APP_ID: releaseAppId,
   }));
   const log = vi.spyOn(console, "log").mockImplementation(() => {});
   try {

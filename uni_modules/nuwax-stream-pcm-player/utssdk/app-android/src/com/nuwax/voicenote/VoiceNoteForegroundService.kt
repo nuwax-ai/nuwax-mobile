@@ -15,6 +15,7 @@ import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.Drawable
 import android.os.Build
 import android.os.IBinder
+import android.util.Log
 import android.widget.RemoteViews
 import java.io.File
 import java.util.ArrayDeque
@@ -111,6 +112,7 @@ class VoiceNoteForegroundService : Service() {
             iconId = info.icon
         }
         val title = if (recording) "正在录音..." else "录音已暂停"
+        val elapsed = formatElapsed(elapsedMs)
         val launch = packageManager.getLaunchIntentForPackage(packageName)
         val content = if (launch != null) {
             PendingIntent.getActivity(this, 0, launch, pendingFlags())
@@ -125,7 +127,7 @@ class VoiceNoteForegroundService : Service() {
         }
         builder
             .setContentTitle(title)
-            .setContentText(formatElapsed(elapsedMs))
+            .setContentText(elapsed)
             .setSmallIcon(iconId)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
@@ -133,9 +135,15 @@ class VoiceNoteForegroundService : Service() {
         if (content != null) {
             builder.setContentIntent(content)
         }
+        val avatar = appAvatarBitmap()
+        if (avatar != null) {
+            builder.setLargeIcon(avatar)
+        }
 
+        // 优先自定义布局（头像 + 大计时 + 圆形暂停 + 结束）。资源未打进包时走 MediaStyle。
         val custom = buildCustomViews(recording, elapsedMs)
         if (custom != null) {
+            Log.i(TAG, "voice-note notify using custom layout")
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
                 builder.setCustomContentView(custom)
                 builder.setCustomBigContentView(custom)
@@ -145,15 +153,46 @@ class VoiceNoteForegroundService : Service() {
                 builder.setContent(custom)
             }
         } else {
-            // 自定义布局资源缺失时退回文字按钮
-            if (recording) {
-                builder.addAction(action("暂停", ACTION_PAUSE, 1))
-            } else {
-                builder.addAction(action("继续", ACTION_RESUME, 2))
-            }
-            builder.addAction(action("结束", ACTION_FINISH, 3))
+            Log.w(TAG, "voice-note notify custom layout missing, fallback MediaStyle")
+            applyMediaActions(builder, recording)
         }
         return builder.build()
+    }
+
+    /**
+     * 不依赖插件 layout 资源：大图标 + 折叠态就显示暂停/结束。
+     * 图标用系统资源，避免自定义 drawable 没打进基座时整条退化成旧样式。
+     */
+    private fun applyMediaActions(builder: Notification.Builder, recording: Boolean) {
+        val primaryIcon = if (recording) {
+            android.R.drawable.ic_media_pause
+        } else {
+            android.R.drawable.ic_media_play
+        }
+        val primaryLabel = if (recording) "暂停" else "继续"
+        val primaryAction = if (recording) ACTION_PAUSE else ACTION_RESUME
+        val primaryRequest = if (recording) 1 else 2
+        @Suppress("DEPRECATION")
+        builder.addAction(
+            Notification.Action.Builder(
+                primaryIcon,
+                primaryLabel,
+                broadcastPending(primaryAction, primaryRequest),
+            ).build(),
+        )
+        @Suppress("DEPRECATION")
+        builder.addAction(
+            Notification.Action.Builder(
+                android.R.drawable.ic_menu_close_clear_cancel,
+                "结束",
+                broadcastPending(ACTION_FINISH, 3),
+            ).build(),
+        )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+            builder.setStyle(
+                Notification.MediaStyle().setShowActionsInCompactView(0, 1),
+            )
+        }
     }
 
     private fun buildCustomViews(recording: Boolean, elapsedMs: Long): RemoteViews? {
@@ -166,6 +205,10 @@ class VoiceNoteForegroundService : Service() {
         val pauseIcon = resId("drawable", "nuwax_voice_note_pause")
         val resumeIcon = resId("drawable", "nuwax_voice_note_resume")
         if (layoutId == 0 || titleId == 0 || elapsedId == 0 || primaryId == 0 || finishId == 0) {
+            Log.w(
+                TAG,
+                "voice-note layout ids missing layout=$layoutId title=$titleId elapsed=$elapsedId primary=$primaryId finish=$finishId pkg=$packageName",
+            )
             return null
         }
         val views = RemoteViews(packageName, layoutId)
@@ -230,11 +273,6 @@ class VoiceNoteForegroundService : Service() {
         return PendingIntent.getBroadcast(this, request, intent, pendingFlags())
     }
 
-    private fun action(label: String, name: String, request: Int): Notification.Action {
-        @Suppress("DEPRECATION")
-        return Notification.Action.Builder(0, label, broadcastPending(name, request)).build()
-    }
-
     private fun pendingFlags(): Int {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
@@ -268,6 +306,7 @@ class VoiceNoteForegroundService : Service() {
     }
 
     companion object {
+        private const val TAG = "VoiceNoteNotify"
         private const val CHANNEL = "nuwax_voice_note"
         private const val NOTIFY_ID = 24011
         const val EXTRA_MODE = "nuwax_mode"

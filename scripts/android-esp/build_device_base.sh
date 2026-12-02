@@ -100,7 +100,8 @@ else
     if [[ -n "${DEV:-}" ]]; then
       "$ADB" -s "$DEV" install -r "$DEST"
       echo "✓ 已安装到 $DEV ($BUNDLE)"
-      echo "  启动: $ADB -s $DEV shell am start -n $BUNDLE/io.dcloud.uniapp.UniAppActivity"
+      # vapor 线的入口 Activity 是 io.dcloud.uniappxv.UniAppActivity（VDOM 线才是 io.dcloud.uniapp.UniAppActivity）
+      echo "  启动: $ADB -s $DEV shell am start -n $BUNDLE/io.dcloud.uniappxv.UniAppActivity"
     else
       echo "⚠ 无已连接 adb device，跳过安装"
     fi

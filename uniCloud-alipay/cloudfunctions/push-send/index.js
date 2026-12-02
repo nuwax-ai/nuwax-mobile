@@ -205,10 +205,24 @@ const uniPush = uniCloud.getPushManager({ appId: APP_ID })
 // ⇒ 厂商能做的走这里；做不到的（小米/OPPO/vivo）只能靠 App 运行时
 //   setAppBadgeNumber 兜底，或后续接 Foreground Service 方案。
 
-/** 本包桌面入口 Activity 全路径 —— aapt2 dump badging 实证（正式包与调试包一致，
- *  uni-app x 固定为 UniAppActivity）。
+/** 本包桌面入口 Activity 全路径 —— aapt2 dump badging 实证（正式包与调试包一致）。
+ *  uni-app x 的 VDOM 包固定为 io.dcloud.uniapp.UniAppActivity；
+ *  蒸汽模式（vapor）包换成 io.dcloud.uniappxv.UniAppActivity，两种包灰度期并存。
  *  ★华为 badge.class 必填且必须是 launcher activity，写错整条角标不生效（不报错）。 */
-const HW_LAUNCHER_ACTIVITY = 'io.dcloud.uniapp.UniAppActivity'
+const HW_LAUNCHER_ACTIVITY_VDOM = 'io.dcloud.uniapp.UniAppActivity'
+const HW_LAUNCHER_ACTIVITY_VAPOR = 'io.dcloud.uniappxv.UniAppActivity'
+/**
+ * 请求方声明本条推送目标包的入口 Activity（二选一，都缺省按 VDOM）：
+ *   launcherActivity  完整类名（优先级最高，只接受合法 Java 类名）
+ *   appRenderMode     'vapor' | 'vdom'
+ * 后端按目标设备的安装包类型下发；老版本后端不带这两个字段，行为与之前完全一致。
+ */
+function resolveHwLauncherActivity(body) {
+  const explicit = body && typeof body.launcherActivity === 'string' ? body.launcherActivity.trim() : ''
+  if (/^[A-Za-z_][\w]*(\.[A-Za-z_][\w]*)+$/.test(explicit) && explicit.length <= 200) return explicit
+  const mode = body && typeof body.appRenderMode === 'string' ? body.appRenderMode.trim().toLowerCase() : ''
+  return mode === 'vapor' ? HW_LAUNCHER_ACTIVITY_VAPOR : HW_LAUNCHER_ACTIVITY_VDOM
+}
 /** 华为 set_num 取值 0~99（≥100 系统显示 99+；这里先夹到 99，避免厂商侧拒收）。 */
 const VENDOR_BADGE_MAX = 99
 
@@ -222,10 +236,11 @@ const VENDOR_BADGE_MAX = 99
  * add_num 丢一条就永久偏小且无法自愈，不用。
  * 两者同时存在以 set_num 为准；都为空时华为默认 +1（不是我们要的语义）。
  * @param {number} unreadCount
+ * @param {string} launcherActivity 目标包的桌面入口 Activity（见 resolveHwLauncherActivity）
  */
-function buildHuaweiBadge(unreadCount) {
+function buildHuaweiBadge(unreadCount, launcherActivity) {
   return {
-    '/message/android/notification/badge/class': HW_LAUNCHER_ACTIVITY,
+    '/message/android/notification/badge/class': launcherActivity,
     '/message/android/notification/badge/set_num': unreadCount
   }
 }
@@ -251,9 +266,9 @@ function buildHarmonyHuaweiBadge(unreadCount) {
  *   /android/notification/badge/setNum
  * ⚠️ 通道 key（推定为 "HO"）与字段名均未在本项目真机验证，贸然下发有整批被拒风险。
  */
-function buildHonorBadge(unreadCount) {
+function buildHonorBadge(unreadCount, launcherActivity) {
   return {
-    '/android/notification/badge/badgeClass': HW_LAUNCHER_ACTIVITY,
+    '/android/notification/badge/badgeClass': launcherActivity,
     '/android/notification/badge/setNum': unreadCount
   }
 }
@@ -264,7 +279,7 @@ function buildHonorBadge(unreadCount) {
  * 适配器注册表：新增厂商只需在这里加一项。
  * channel = 个推 options.android 的通道 key（华为 "HW"，荣耀 "HO"…）。
  * enabled=false 的不参与下发（保留实现，待真机验证后打开）。
- * @type {{vendor:string, channel:string, enabled:boolean, build:(n:number)=>Object}[]}
+ * @type {{vendor:string, channel:string, enabled:boolean, build:(n:number, launcherActivity:string)=>Object}[]}
  */
 const VENDOR_BADGE_ADAPTERS = [
   { vendor: 'Huawei', channel: 'HW', enabled: true, build: buildHuaweiBadge },
@@ -287,16 +302,18 @@ function parseBadgeCount(badge) {
 /**
  * PushRouter：业务 unreadCount → Android / HarmonyOS 厂商参数。
  * @param {number|string} badge 服务端算出的未读总数
+ * @param {Object} body 请求体（用来决定目标包的入口 Activity，见 resolveHwLauncherActivity）
  * @returns {Object|null} 如 { android: { HW: {...} }, harmony: { HW: {...} } }；null = 本次不下发厂商角标
  */
-function buildVendorBadgeOptions(badge) {
+function buildVendorBadgeOptions(badge, body) {
   const raw = parseBadgeCount(badge)
   if (raw === null) return null
   const unreadCount = Math.max(0, Math.min(raw, VENDOR_BADGE_MAX))
+  const launcherActivity = resolveHwLauncherActivity(body)
   const android = {}
   for (const adapter of VENDOR_BADGE_ADAPTERS) {
     if (!adapter.enabled) continue
-    android[adapter.channel] = adapter.build(unreadCount)
+    android[adapter.channel] = adapter.build(unreadCount, launcherActivity)
   }
   return {
     android,
@@ -823,7 +840,7 @@ async function sendOrdinaryPush(body, ids, voip, meeting, invocationId) {
   // 响铃邀请的回退通知不应沿用 SDK 默认的 1 小时离线保留期。
   const expiry = body.settings && Number.isSafeInteger(body.settings.ttl) ? body.settings.ttl : null
   // 厂商离线角标参数（App 进程不在时唯一能改桌面角标的途径）
-  const vendorBadgeOptions = buildVendorBadgeOptions(body.badge)
+  const vendorBadgeOptions = buildVendorBadgeOptions(body.badge, body)
   // 通话与会议响铃都下发电渠渠道参数；IM 消息不传 channelId。
   const channelOptions = buildChannelOptions(notificationChannel(body), category)
   // ★小米通知类别 + 模板：缺 channel_id/template_id 会被小米 27001/10016 拒收

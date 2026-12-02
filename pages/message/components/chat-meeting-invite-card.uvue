@@ -1,13 +1,26 @@
 <template>
-  <view class="chat-meeting-invite">
-    <text v-if="from.length > 0" class="chat-meeting-invite__from">{{ from }}</text>
-    <text class="chat-meeting-invite__title">{{ title.length > 0 ? title : t("Mobile.Meeting.infoTitle") }}</text>
+  <view class="chat-meeting-invite" @click.stop="handleJoin">
+    <view class="chat-meeting-invite__head">
+      <view class="chat-meeting-invite__head-icon">
+        <svg-icon
+          :name="mediaType == 'video' ? 'icon-VideoCamera' : 'icon-voice'"
+          size="18"
+          unit="px"
+          color="#8f8f99"
+        />
+      </view>
+      <text class="chat-meeting-invite__title">{{ title.length > 0 ? title : t("Mobile.Meeting.infoTitle") }}</text>
+    </view>
     <view class="chat-meeting-invite__row">
-      <text class="chat-meeting-invite__label">{{ t("Mobile.Meeting.roomNoLabel") }}</text>
+      <view class="chat-meeting-invite__row-icon">
+        <svg-icon name="icon-Info" size="16" unit="px" color="#8f8f99" />
+      </view>
+      <text class="chat-meeting-invite__label">{{ t("Mobile.Meeting.roomNoLabel") }}：</text>
       <text class="chat-meeting-invite__value">{{ roomDisplay }}</text>
     </view>
     <view v-if="passcode.length > 0" class="chat-meeting-invite__row">
-      <text class="chat-meeting-invite__label">{{ t("Mobile.Meeting.passcodeLabel") }}</text>
+      <view class="chat-meeting-invite__row-icon" />
+      <text class="chat-meeting-invite__label">{{ t("Mobile.Meeting.passcodeLabel") }}：</text>
       <text class="chat-meeting-invite__value">{{ passcode }}</text>
     </view>
     <!-- 与 PC 会议邀请卡同口径：通话/会议中先说清为什么此刻点不了，点击再补一句提示 -->
@@ -40,16 +53,24 @@
   import eventBus from "@/utils/eventBus";
 
   const props = defineProps<{
-    from: string;
     title: string;
     room: string;
     roomDisplay: string;
     passcode: string;
+    /** 会议媒体类型：audio / video（决定标题前的图标）。 */
+    mediaType: string;
   }>();
   const emit = defineEmits<{ (e: "join"): void }>();
   const status = ref<number>(-1);
   const inactive = ref<boolean>(false);
   const hint = ref<string>("");
+  /** 防止连点重复打开会议详情。 */
+  const detailOpening = ref<boolean>(false);
+  /** 上次成功查到房间状态的时刻（点按时只在状态过期后复核，避免每次入会都多等一次请求）。 */
+  let statusLoadedAt: number = 0;
+  /** 会议状态轮询（PC MeetingInviteCard 同款）：群成员没参会、收不到本地事件时，
+   *  靠它把「加入会议」换成「会议已结束」；一查到 2/3 就停，历史卡不再发请求。 */
+  let statusPollTimer = 0;
   /** 会议媒体状态不是响应式的：靠会议事件戳一下，卡片的忙线文案才会跟着进出会变化。 */
   const mediaRevision = ref<number>(0);
   const t = (key: string): string => translateFn(key, emptyI18nParams(), "");
@@ -73,6 +94,13 @@
     return isNaN(parsed) ? -1 : parsed;
   }
 
+  function stopStatusPolling(): void {
+    if (statusPollTimer != 0) {
+      clearInterval(statusPollTimer);
+      statusPollTimer = 0;
+    }
+  }
+
   async function loadRoomStatus(): Promise<void> {
     try {
       const res = await apiImMeetingPublicRoomSafe(props.room);
@@ -80,17 +108,53 @@
       const raw = apiResData<any>(res);
       if (raw == null) return;
       const nextStatus = readStatus(raw as UTSJSONObject);
+      statusLoadedAt = Date.now();
       if (nextStatus == 2 || nextStatus == 3) {
         status.value = nextStatus;
         inactive.value = true;
+        stopStatusPolling();
       }
     } catch (_e) {
       // 查询失败不推断会议已结束，保留可加入状态，与 PC 卡片一致。
     }
   }
 
-  function handleJoin(): void {
-    if (inactive.value) return;
+  function startStatusPolling(): void {
+    if (statusPollTimer != 0) return;
+    statusPollTimer = setInterval((): void => {
+      if (inactive.value) {
+        stopStatusPolling();
+        return;
+      }
+      loadRoomStatus();
+    }, 30000);
+  }
+
+  /**
+   * 已结束/已取消：点卡片进「会议详情」；进行中仍是入会。
+   * ★不做参会人校验：邀请卡可能被转发给非参会人，也允许点进详情页，
+   *   由详情页自己按成员权限展示或拒绝。这里只把会议号带过去，详情页负责反查 meetingId。
+   */
+  function openMeetingDetail(): void {
+    if (detailOpening.value) return;
+    detailOpening.value = true;
+    uni.navigateTo({
+      url:
+        `/subpackages/pages/im-meeting/im-meeting-detail?room=${encodeURIComponent(props.room)}` +
+        `&title=${encodeURIComponent(props.title)}`,
+      complete: (): void => { detailOpening.value = false; },
+    });
+  }
+
+  async function refreshThenJoin(): Promise<void> {
+    // 30 秒内的状态够新，直接用；过期了才补一次，避免正常入会也被探测请求拖慢。
+    if (Date.now() - statusLoadedAt > 30000) {
+      await loadRoomStatus();
+    }
+    if (inactive.value) {
+      openMeetingDetail();
+      return;
+    }
     if (busyText.value.length > 0) {
       // 与 PC 一致：不挂断当前通话/会议，只给出明确原因。
       hint.value = t("Mobile.Meeting.finishCurrentMediaFirst");
@@ -98,6 +162,17 @@
     }
     hint.value = "";
     emit("join");
+  }
+
+  function handleJoin(): void {
+    // 已结束/已取消：按钮与整张卡片都变成「查看会议详情」的入口。
+    if (inactive.value) {
+      openMeetingDetail();
+      return;
+    }
+    // 卡片挂载后可能已经过了很久（会议在别处结束）：点按时先复核一次状态，
+    // 避免把「已结束」当成「可加入」直接跳入会页。
+    refreshThenJoin();
   }
 
   const onMediaChanged = (_payload: any): void => { mediaRevision.value += 1; };
@@ -112,9 +187,11 @@
     eventBus.on(MEETING_MEDIA_CHANGED_EVENT, onMediaChanged);
     eventBus.on(IM_MEETING_CHANGED_EVENT, onMeetingChanged);
     loadRoomStatus();
+    startStatusPolling();
   });
 
   onUnmounted((): void => {
+    stopStatusPolling();
     eventBus.off(MEETING_MEDIA_CHANGED_EVENT, onMediaChanged);
     eventBus.off(IM_MEETING_CHANGED_EVENT, onMeetingChanged);
   });
@@ -122,19 +199,35 @@
 
 <style lang="scss" scoped>
   .chat-meeting-invite {
-    min-width: 190px;
+    align-self: stretch;
+    padding: 14px;
     display: flex;
     flex-direction: column;
+    background-color: #ffffff;
+    border-width: 1px;
+    border-style: solid;
+    border-color: #e6e6eb;
+    border-radius: 12px;
   }
 
-  .chat-meeting-invite__from {
-    margin-bottom: 2px;
-    font-size: 12px;
-    line-height: 17px;
-    color: #8a8f99;
+  .chat-meeting-invite__head {
+    display: flex;
+    flex-direction: row;
+    align-items: flex-start;
+  }
+
+  .chat-meeting-invite__head-icon {
+    flex-shrink: 0;
+    margin-top: 2px;
+    margin-right: 8px;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
   }
 
   .chat-meeting-invite__title {
+    flex: 1;
+    min-width: 0;
     font-size: 16px;
     line-height: 23px;
     font-weight: 600;
@@ -145,22 +238,31 @@
     display: flex;
     flex-direction: row;
     align-items: center;
-    margin-top: 8px;
+    margin-top: 10px;
+  }
+
+  .chat-meeting-invite__row-icon {
+    width: 16px;
+    height: 18px;
+    flex-shrink: 0;
+    margin-right: 8px;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
   }
 
   .chat-meeting-invite__label {
-    width: 62px;
     flex-shrink: 0;
-    font-size: 12px;
-    line-height: 18px;
+    font-size: 14px;
+    line-height: 20px;
     color: #8f8f99;
   }
 
   .chat-meeting-invite__value {
     flex: 1;
     min-width: 0;
-    font-size: 13px;
-    line-height: 18px;
+    font-size: 14px;
+    line-height: 20px;
     color: #22212a;
   }
 
@@ -179,9 +281,9 @@
   }
 
   .chat-meeting-invite__join {
-    height: 36px;
+    height: 40px;
     margin-top: 14px;
-    border-radius: 7px;
+    border-radius: 8px;
     display: flex;
     align-items: center;
     justify-content: center;
@@ -189,7 +291,10 @@
   }
 
   .chat-meeting-invite__join--inactive {
-    background-color: #f1f1f3;
+    background-color: #ffffff;
+    border-width: 1px;
+    border-style: solid;
+    border-color: #e6e6eb;
   }
 
   .chat-meeting-invite__join-text {

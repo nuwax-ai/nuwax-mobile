@@ -62,7 +62,7 @@ export class VoipBusinessPolicy {
 interface Configuration {
   scope: string; apiBaseUrl: string; accessToken: string; deviceId: string; userId: string;
   development: boolean; qaAccepted: boolean; businessEnabled?: boolean; protocol?: string; callLabel: string; labels?: Record<string, string>;
-  pushEnvironment?: string; background?: boolean;
+  pushEnvironment?: string; pushBusinessEnvironment?: string; background?: boolean;
 }
 interface Command {
   op: string; convId?: string; msgId?: string; route?: string; scope?: string; callId?: string; snapshot?: CallData; action?: string;
@@ -80,6 +80,7 @@ interface CallEvent extends MediaEvent {
 interface PushInvitation {
   type?: string; scene?: string; callId: string; convId: string; msgId: string;
   calleeId: string; expiresAt: number; mediaType: string; displayName?: string; inviteId?: string; senderAvatar?: string;
+  pushEnvironment?: string;
   // Event meeting invites have no IM message; these fields carry the invitation itself.
   inviteSource?: string; roomName?: string; title?: string; passcode?: string; callerId?: string;
 }
@@ -186,8 +187,11 @@ export class VoipBridge {
     VoipBridge.listeners.forEach(callback => callback())
   }
   static drain(): string { const result = JSON.stringify(VoipBridge.queue); VoipBridge.queue = []; return result }
+  static supportsMeetingPush(): boolean {
+    return VoipBridge.business() && VoipBridge.configuration?.apiBaseUrl.startsWith('https://') === true
+  }
   static meetingInviteState(msgId: string): string {
-    if (!msgId || VoipBridge.configuration?.apiBaseUrl !== VoipBridge.nativeVoiceTestOrigin) return ''
+    if (!msgId || !VoipBridge.supportsMeetingPush()) return ''
     if (VoipBridge.handledMeetingMessages.has(msgId)) return 'handled'
     const pending = VoipBridge.pendingIncoming
     return pending && pending.invite.scene === 'meeting' && pending.invite.msgId === msgId ? 'pending' : ''
@@ -199,7 +203,7 @@ export class VoipBridge {
       if (command.op === 'initialize') { VoipBridge.initialize(JSON.parse(raw) as Configuration); return }
       if (command.scope !== VoipBridge.configuration?.scope) return
       if (command.op === 'meetingInviteHandled') {
-        if (command.msgId && VoipBridge.configuration?.apiBaseUrl === VoipBridge.nativeVoiceTestOrigin) {
+        if (command.msgId && VoipBridge.supportsMeetingPush()) {
           VoipBridge.markMeetingInviteHandled(command.msgId)
         }
         return
@@ -264,7 +268,7 @@ export class VoipBridge {
   static initialize(config: Configuration, restoring: boolean = false): void {
     if ((!config.development && !config.qaAccepted && !config.businessEnabled) || !config.accessToken || !config.userId ||
       (!config.apiBaseUrl.startsWith('https://') && !(config.development && config.apiBaseUrl.startsWith('http://')))) return
-    if ((config.development || (config.businessEnabled && !config.qaAccepted)) && !BuildProfile.DEBUG) return
+    if (config.development && !BuildProfile.DEBUG) return
     const previous = VoipBridge.configuration
     if (previous && (previous.userId !== config.userId || previous.apiBaseUrl !== config.apiBaseUrl || previous.deviceId !== config.deviceId)) VoipBridge.reset()
     VoipBridge.configuration = config
@@ -954,8 +958,9 @@ export class VoipBridge {
       invite.expiresAt > now + 65000 ||
       (!signal && (typeof invite.convId !== 'string' || !/^[1-9][0-9]{0,18}$/.test(invite.convId) ||
         typeof invite.msgId !== 'string' || !/^[1-9][0-9]{0,18}$/.test(invite.msgId))))) return null
-    if (invite.scene === 'meeting' && (!VoipBridge.business() ||
-      VoipBridge.configuration?.apiBaseUrl !== VoipBridge.nativeVoiceTestOrigin ||
+    const pushEnvironment = VoipBridge.configuration?.pushBusinessEnvironment
+    if (invite.pushEnvironment && pushEnvironment && invite.pushEnvironment !== pushEnvironment) return null
+    if (invite.scene === 'meeting' && (!VoipBridge.supportsMeetingPush() ||
       typeof invite.inviteId !== 'string' || !/^[A-Za-z0-9._-]{1,128}$/.test(invite.inviteId) ||
       (signal && (typeof invite.roomName !== 'string' || !/^[A-Za-z0-9._-]{1,128}$/.test(invite.roomName))) ||
       (!signal && VoipBridge.handledMeetingMessages.has(invite.msgId)))) return null

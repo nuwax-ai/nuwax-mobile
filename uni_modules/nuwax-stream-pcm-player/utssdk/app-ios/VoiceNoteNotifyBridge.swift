@@ -17,28 +17,30 @@ public class VoiceNoteNotifyBridge: NSObject, UNUserNotificationCenterDelegate {
     private var shownElapsed = -1
     private let queue = NSMutableArray()
 
-    public func update(_ recording: Bool, elapsedMs: Int) {
+    // UTS number 进 Swift 是 NSNumber；第二参也用 _，与同模块 initPlayer 一致。
+    public func update(_ recording: Bool, _ elapsedMs: NSNumber) {
         install()
+        let ms = elapsedMs.intValue
         let mode = recording ? "recording" : "paused"
-        let second = elapsedMs / 1000
+        let second = ms / 1000
         let shownSecond = shownElapsed >= 0 ? shownElapsed / 1000 : -1
         if mode == shownMode && second == shownSecond {
             return
         }
         shownMode = mode
-        shownElapsed = elapsedMs
+        shownElapsed = ms
         let center = UNUserNotificationCenter.current()
         center.getNotificationSettings { settings in
             if settings.authorizationStatus == .notDetermined {
                 center.requestAuthorization(options: [.alert, .sound]) { granted, _ in
                     if granted {
-                        self.publish(recording: recording, elapsedMs: elapsedMs)
+                        self.publish(recording: recording, elapsedMs: ms)
                     }
                 }
                 return
             }
             if settings.authorizationStatus == .authorized || settings.authorizationStatus == .provisional {
-                self.publish(recording: recording, elapsedMs: elapsedMs)
+                self.publish(recording: recording, elapsedMs: ms)
             }
         }
     }

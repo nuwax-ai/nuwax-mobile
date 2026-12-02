@@ -1,6 +1,6 @@
 <template>
   <view class="offline-h5-container">
-    <web-view v-if="source.length > 0" id="offline-h5-webview" class="offline-h5-webview"
+    <web-view v-if="source.length > 0" id="offline-h5-webview" ref="webviewEl" class="offline-h5-webview"
       :src="source" :bounces="false" @load="handleDocumentLoad" @error="handleDocumentError"
       @message="handleMessage" />
     <view class="webview-placeholder" />
@@ -20,6 +20,10 @@
 <script setup lang="uts">
 import { ref, watch, getCurrentInstance, onUnmounted, type PropType } from 'vue';
 import { OfflineH5Session } from '@/components/offline-h5-container/offline-h5-session';
+// #ifdef APP-ANDROID && VUE3-VAPOR
+import { resolveLocalWebViewSrc } from '@/uni_modules/nuwax-android-webview';
+// #endif
+import { ensureWebviewContextEvalJS } from '@/utils/webviewContextShim';
 
 const props = defineProps({
   request: { type: Object as PropType<UTSJSONObject>, required: true },
@@ -42,6 +46,8 @@ const emit = defineEmits<{
 const instance = getCurrentInstance();
 const session = new OfflineH5Session();
 const source = ref<string>('');
+/** web-view 元素：蒸汽模式的脚本注入走元素级 evalJS（见 evalWebScript）。 */
+const webviewEl = ref<UniWebViewElement | null>(null);
 const loading = ref<boolean>(true);
 const failed = ref<boolean>(false);
 let timer = 0;
@@ -93,8 +99,42 @@ function publishReady(id: string): void {
   emit('ready', readyInfo());
 }
 function loadCurrentDocument(): void {
-  source.value = session.documentUrl;
+  let src = session.documentUrl;
+  // #ifdef APP-ANDROID && VUE3-VAPOR
+  // 蒸汽模式 web-view 模块会把带长 hash 的应用相对路径整串 canonicalize
+  // （File name too long），改传绝对路径；远程地址不受影响。
+  const resolved = resolveLocalWebViewSrc(src);
+  if (resolved != null) src = resolved;
+  // #endif
+  source.value = src;
   emit('source-change', session.documentUrl);
+}
+/**
+ * 向 web-view 注入脚本，返回是否已投递。
+ * 蒸汽模式下 uni.createWebviewContext() 返回的对象没有 evalJS（V24，5.34 标准基座实测
+ * typeof 为 undefined），元素级 UniWebViewElement.evalJS 直连原生 WebView 可用；这里用模板 ref
+ * 而不是 uni.getElementById：任务首页同时挂着常驻壳与预热两个容器，id 相同。
+ * 发给宿主的 context 已由 ensureWebviewContextEvalJS 补齐 evalJS；context 路径留给其它平台。
+ */
+function evalWebScript(code: string): boolean {
+  // #ifdef APP-ANDROID && VUE3-VAPOR
+  const element = webviewEl.value;
+  if (element != null) {
+    try {
+      element!.evalJS(code);
+      return true;
+    } catch (_error) {
+      // 元素级失败再试 context
+    }
+  }
+  // #endif
+  if (context == null) return false;
+  try {
+    context!.evalJS(code);
+    return true;
+  } catch (_error) {
+    return false;
+  }
 }
 function armTimeout(): void {
   clearTimer();
@@ -138,13 +178,11 @@ function openRequest(): void {
   const preferLocal = props.request['preferLocal'] == true && canLoadLocalDocument(localUrl, remoteUrl);
   session.open(stringOption('requestKey'), stringOption('scopeKey'), localUrl, remoteUrl, preferLocal);
   console.log(`[offline-h5] open phase=${session.phase} key=${session.requestKey}`);
-  if (session.phase == 'navigating-local' && context != null) {
+  if (session.phase == 'navigating-local' && (context != null || webviewEl.value != null)) {
     const route = session.documentUrl.substring(session.documentUrl.indexOf('#') + 1);
     const payload: UTSJSONObject = { route: route, requestId: session.requestId };
-    try {
-      context!.evalJS(`window.OfflineH5Bridge && window.OfflineH5Bridge.navigate(${JSON.stringify(payload)})`);
-    } catch (_error) {
-      // 失效的原生上下文不能打断超时安装，否则加载遮罩会永久等待。
+    // 失效的原生上下文不能打断超时安装，否则加载遮罩会永久等待。
+    if (!evalWebScript(`window.OfflineH5Bridge && window.OfflineH5Bridge.navigate(${JSON.stringify(payload)})`)) {
       advanceFallback(session.requestId);
       return;
     }
@@ -161,7 +199,7 @@ function handleDocumentLoad(event: UniWebViewLoadEvent): void {
   setTimeout(() => {
     if (disposed || !session.accepts(id)) return;
     try {
-      context = uni.createWebviewContext('offline-h5-webview', instance?.proxy);
+      context = ensureWebviewContextEvalJS(uni.createWebviewContext('offline-h5-webview', instance?.proxy), (): UniWebViewElement | null => { return webviewEl.value; });
     } catch (_error) {
       context = null;
     }
@@ -256,13 +294,8 @@ function handleMessage(event: UniWebViewMessageEvent): void {
       }
       setTimeout(() => {
         if (disposed || !session.accepts(id)) return;
-        if (context != null) {
-          try {
-            context!.evalJS(`window.OfflineH5Bridge && window.OfflineH5Bridge.acknowledge(${JSON.stringify(type)},${JSON.stringify(id)})`);
-          } catch (_error) {
-            // ACK 是停止重发的优化；回传失败不能阻断 READY / 登录失效事件。
-          }
-        }
+        // ACK 是停止重发的优化；回传失败不能阻断 READY / 登录失效事件。
+        evalWebScript(`window.OfflineH5Bridge && window.OfflineH5Bridge.acknowledge(${JSON.stringify(type)},${JSON.stringify(id)})`);
         if (type == 'OFFLINE_H5_PAGE_READY') publishReady(id);
         if (type == 'OFFLINE_H5_ERROR') advanceFallback(id);
         if (type == 'OFFLINE_H5_AUTH_REQUIRED' && authReportedId != id) {

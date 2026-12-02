@@ -23,6 +23,8 @@ App 读取当前主 API 服务地址（`getApiBaseUrl()`），将匹配到的域
 
 在对应的 Android 或 iOS 项目进入「异常上报 → 高级搜索」，在「全渠道」中选目标域名，再按版本和日期缩小范围。初始化成功后，本地日志也会记录 `environment` 和 `service_host`。
 
+Android 用户授权后，App 将系统提供的设备型号写入崩溃详情的自定义字段 `device_model`。SDK 的内置机型字段受个人信息采集开关控制。
+
 Android 旧版 SDK 在构造上传请求时读取当前渠道。排查切域后补传的离线崩溃时，需对照个例详情里的 `service_host` 和 `environment`，确认事件发生时访问的服务。
 
 ## 云打包

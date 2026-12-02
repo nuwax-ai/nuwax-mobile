@@ -1,6 +1,7 @@
 package com.nuwax.bugly
 
 import android.content.Context
+import android.os.Build
 import com.tencent.bugly.crashreport.CrashReport
 
 object BuglyBridge {
@@ -17,6 +18,11 @@ object BuglyBridge {
         CrashReport.setAnrProcessInfoCollectEnable(false)
         CrashReport.initCrashReport(context, appId, false, strategy)
         updateService(context, serviceHost, environment)
+        // The SDK masks its built-in model field when optional collection is disabled.
+        val deviceModel = Build.MODEL.trim()
+        if (deviceModel.isNotEmpty()) {
+            CrashReport.putUserData(context, "device_model", deviceModel)
+        }
     }
 
     fun updateService(context: Context, serviceHost: String, environment: String) {

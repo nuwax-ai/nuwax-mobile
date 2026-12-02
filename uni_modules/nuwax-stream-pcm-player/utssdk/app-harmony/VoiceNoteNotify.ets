@@ -3,7 +3,7 @@
  * 按钮通过公共事件入队，录音引擎取走后走和面板相同的暂停、继续、结束。
  */
 import notificationManager from '@ohos.notificationManager';
-import wantAgent from '@ohos.app.ability.wantAgent';
+import wantAgent, { WantAgent } from '@ohos.app.ability.wantAgent';
 import commonEventManager from '@ohos.commonEventManager';
 
 const NOTE_ID: number = 24011;
@@ -56,7 +56,7 @@ function ensureSubscriber(): void {
   });
 }
 
-function agentFor(action: string, requestCode: number): Promise<wantAgent.WantAgent> {
+function agentFor(action: string, requestCode: number): Promise<WantAgent> {
   const info: wantAgent.WantAgentInfo = {
     wants: [{ action: action }],
     actionType: wantAgent.OperationType.SEND_COMMON_EVENT,
@@ -66,24 +66,33 @@ function agentFor(action: string, requestCode: number): Promise<wantAgent.WantAg
   return wantAgent.getWantAgent(info);
 }
 
+function actionButton(title: string, agent: WantAgent): notificationManager.NotificationActionButton {
+  const button: notificationManager.NotificationActionButton = {
+    title: title,
+    wantAgent: agent,
+  };
+  return button;
+}
+
 async function publish(recording: boolean, elapsedMs: number): Promise<void> {
   const pauseAgent = await agentFor(PAUSE_EVENT, 1);
   const resumeAgent = await agentFor(RESUME_EVENT, 2);
   const finishAgent = await agentFor(FINISH_EVENT, 3);
-  const primary = recording
-    ? { title: '暂停', wantAgent: pauseAgent }
-    : { title: '继续', wantAgent: resumeAgent };
-  const finish = { title: '结束', wantAgent: finishAgent };
+  const primary = actionButton(recording ? '暂停' : '继续', recording ? pauseAgent : resumeAgent);
+  const finish = actionButton('结束', finishAgent);
+  const normal: notificationManager.NotificationBasicContent = {
+    title: recording ? '正在录音' : '录音已暂停',
+    text: formatElapsed(elapsedMs),
+  };
+  const content: notificationManager.NotificationContent = {
+    notificationContentType: notificationManager.ContentType.NOTIFICATION_CONTENT_BASIC_TEXT,
+    normal: normal,
+  };
+  const buttons: Array<notificationManager.NotificationActionButton> = [primary, finish];
   const request: notificationManager.NotificationRequest = {
     id: NOTE_ID,
-    content: {
-      contentType: notificationManager.ContentType.NOTIFICATION_CONTENT_BASIC_TEXT,
-      normal: {
-        title: recording ? '正在录音' : '录音已暂停',
-        text: formatElapsed(elapsedMs),
-      },
-    },
-    actionButtons: [primary, finish],
+    content: content,
+    actionButtons: buttons,
   };
   await notificationManager.publish(request);
 }

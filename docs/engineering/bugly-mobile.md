@@ -6,8 +6,8 @@
 
 ## 项目配置和授权
 
-- [`constants/bugly.config.uts`](../../constants/bugly.config.uts) 按平台及发包环境选择 App ID。试点项目仅接收已配置测试域的上报。正式包配置团队管理的 Android、iOS 项目 ID，核对对应的包名、Bundle ID 及项目权限。正式包在同一平台的团队项目里按实际服务域区分环境。正式 App ID 为空时，正式包的设置入口隐藏，SDK 不初始化。
-- 用户在「设置 → 崩溃诊断」主动开启，授权随 Bugly 项目保存在本机，跨退出登录保留。Android 同时需要 App 的首启隐私授权。关闭诊断或切换服务域时停止当前进程的采集。切换后，下次冷启动按新域名初始化。企业自定义域名默认关闭采集。
+- [`constants/bugly.config.uts`](../../constants/bugly.config.uts) 为 Android 配置同一个 Bugly 项目 `nuwax-android`，测试包和正式包在测试站与正式站都使用该项目。iOS 按发包环境选择项目，测试项目仅接收测试域上报，正式项目 ID 为空时隐藏设置入口。
+- 用户在「设置 → 崩溃诊断」主动开启，下次冷启动开始采集。授权随 Bugly 项目保存在本机，退出登录后保留。Android 同时需要 App 的首启隐私授权。在两个官方站点间切换时，已启动的 Android 诊断立即更新渠道。关闭诊断、切到企业自定义域名，或 iOS 切域时，停止当前进程的采集。
 - 初始化前关闭 SDK 可选个人信息采集。Android 还关闭用户统计、Bugly 日志上传和 ANR 进程信息采集。App 不提供账号 ID、自定义设备 ID、会话内容或业务日志。上架前将实际启用的数据项、用途和供应商写入对外隐私政策、第三方 SDK 清单和商店申报。参见 [Bugly 合规指引](https://bugly.qq.com/docs/user-guide/instruction-manual-privacy/)、[Android SDK 隐私说明](https://privacy.qq.com/document/preview/4e23190d4ff04bd99e6ea89e0773a74f)和 [iOS SDK 隐私说明](https://privacy.qq.com/document/preview/fc748b3d96224fdb825ea79e132c1a56)。
 
 ## 按访问域名查日志
@@ -36,5 +36,5 @@ Android 旧版 SDK 在构造上传请求时读取当前渠道。排查切域后�
 - Android 和 iOS 分别用云端签名 QA 包，在真机验证未开启、开启后冷启动、关闭后及切换服务地址。通过授权前后的网络记录和测试项目事件确认采集边界。
 - 鸿蒙包在真机验证冷启动可进入应用，设置页不展示崩溃诊断入口，日志中每个进程只出现一条 `init_skipped`，并确认没有 Bugly 网络请求。
 - 用 QA 专用的临时崩溃入口触发 Android Java 和原生崩溃、ANR 以及 iOS 原生崩溃。重启后在各自测试项目按平台、版本和 `testagent.xspaceagi.com` 渠道查收，检查符号化后的业务栈和诊断字段。QA 崩溃入口随测试结束移除。
-- 用配置团队项目的签名 QA 包分别连接测试和正式域，确认两个域名均可在「高级搜索」独立查到。验证离线崩溃在切域后延迟上传时保留崩溃时的域名和环境标签。
+- 用 Android 签名 QA 包分别连接测试站和正式站。开启诊断并重启后，双向切域并触发测试崩溃，确认同一项目可按两个渠道独立查到个例。验证离线崩溃在切域后延迟上传时保留崩溃时的域名和环境标签。
 - 记录 HBuilderX 提交体积、最终 APK/IPA 字节数、平台版本、符号产物和测试结果。

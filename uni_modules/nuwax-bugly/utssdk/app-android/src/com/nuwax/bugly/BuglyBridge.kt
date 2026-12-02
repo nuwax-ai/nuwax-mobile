@@ -16,6 +16,11 @@ object BuglyBridge {
         CrashReport.setCollectPrivacyInfo(context, false)
         CrashReport.setAnrProcessInfoCollectEnable(false)
         CrashReport.initCrashReport(context, appId, false, strategy)
+        updateService(context, serviceHost, environment)
+    }
+
+    fun updateService(context: Context, serviceHost: String, environment: String) {
+        CrashReport.setAppChannel(context, serviceHost)
         CrashReport.putUserData(context, "service_host", serviceHost)
         CrashReport.putUserData(context, "environment", environment)
     }

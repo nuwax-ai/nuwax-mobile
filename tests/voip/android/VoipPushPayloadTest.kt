@@ -23,6 +23,18 @@ class VoipPushPayloadTest {
         assertNotNull(VoipPushPayload.invitation("""{"kind":"voip.invite","convId":1987654321098765432,"msgId":1987654321098765433}"""))
     }
 
+    @Test fun preservesSafeAvatarWithoutMakingItRequiredForRinging() {
+        val avatar = "/api/user/avatar/10001/profile-hash"
+        val push = JSONObject(locator).put("senderAvatar", " $avatar ")
+        assertEquals(avatar, JSONObject(VoipPushPayload.invitation(push.toString())!!).getString("senderAvatar"))
+        for (unsafe in listOf("https://images.example.test/avatar?token=secret", "//example.test/avatar", "/api/f/%2e%2e/private")) {
+            push.put("senderAvatar", unsafe)
+            val parsed = JSONObject(VoipPushPayload.invitation(push.toString())!!)
+            assertFalse(parsed.has("senderAvatar"))
+            assertEquals("1987654321098765432", parsed.getString("convId"))
+        }
+    }
+
     @Test fun leavesOrdinaryAndUnrecognizedPushesWithTheSdk() {
         for (raw in listOf("{}", "not-json", "[]", """{"type":"message","convId":"1","msgId":"2"}""", """{"title":"Call","convId":"1","msgId":"2"}""")) {
             assertNull(raw, VoipPushPayload.invitation(raw))
@@ -60,6 +72,23 @@ class VoipPushPayloadTest {
         assertFalse(VoipPushPayload.matches(parsed, JSONObject(message.toString()).put("msgId", 99L), "bob", now))
         assertFalse(VoipPushPayload.matches(parsed, JSONObject(message.toString()).put("sendTime", now - 31_000), "bob", now))
         message.getJSONObject("body").put("callId", "other")
+        assertFalse(VoipPushPayload.matches(parsed, message, "bob", now))
+    }
+
+    @Test fun nativeMeetingPushOnlyRingsWhenTheAuthoritativeInviteIsAudible() {
+        val now = 1_793_000_000_000L
+        val push = JSONObject(locator).put("delivery", "android-native").put("callId", "mi-12")
+            .put("scene", "meeting").put("inviteId", "mi-12").put("roomName", "123456789")
+            .put("calleeId", "bob").put("expiresAt", now + 30_000).put("mediaType", "video")
+        val parsed = JSONObject(VoipPushPayload.invitation(push.toString())!!)
+        val body = JSONObject().put("inviteId", "mi-12").put("roomName", "123456789")
+        val message = JSONObject().put("msgType", "meeting_invite").put("convId", parsed.getString("convId"))
+            .put("msgId", parsed.getString("msgId")).put("sendTime", now - 1000).put("body", body)
+
+        assertTrue(VoipPushPayload.matches(parsed, message, "bob", now))
+        body.put("silent", false)
+        assertTrue(VoipPushPayload.matches(parsed, message, "bob", now))
+        body.put("silent", true)
         assertFalse(VoipPushPayload.matches(parsed, message, "bob", now))
     }
 

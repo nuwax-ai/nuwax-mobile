@@ -1,35 +1,45 @@
 import { nextTick, ref } from "vue";
-import { gestureTouchSlop } from "@/utils/gestureTouchSlop";
-// #ifdef APP-ANDROID
-import Build from "android.os.Build";
-import Context from "android.content.Context";
-import Vibrator from "android.os.Vibrator";
-import VibratorManager from "android.os.VibratorManager";
-import VibrationEffect from "android.os.VibrationEffect";
-// #endif
 
 /**
  * 伙伴页录音层开关。false：不显示顶部录音图标，右滑也不会打开录音面板。
- * 改成 true 即恢复现在的录音入口。
+ * H5 没有录音面板，图标和消息页左右滑动一并关掉。App 端保持开启。
  */
+// #ifdef H5
+export const partnerVoiceRecordEnabled = false;
+// #endif
+// #ifndef H5
 export const partnerVoiceRecordEnabled = true;
+// #endif
 
-/** 松手完成切换的距离：右滑、左滑都是滑过屏幕宽度的三成。越过这条线轻震一下。 */
+/** 手指几乎停住时，要滑过屏幕宽度的三成才切换。轻轻一滑不看这条线。 */
 const partnerVoiceCommitRatio = 0.3;
+/** 轻轻一滑的速度（px/ms）。顺着滑动方向就收到全开或全关。 */
+const partnerVoiceFlickSpeed = 0.18;
+/** 轻滑至少离开起点这么远，手指微颤不算滑。 */
+const partnerVoiceFlickDistance = 16;
 /** 当前松手是否会停在录音页。和这次震动一致。 */
 let hapticPast = false;
 
-/** 伙伴页右滑位移（px）。0 为伙伴页，等于屏幕宽度时录音铺满整屏。左右并排，一起平移。 */
+/** 伙伴页右滑位移（px）。0 为伙伴页，等于屏幕宽度时录音铺满整屏。
+ *  三端都只平移录音盖层，消息页和底栏停在原地。 */
 export const partnerVoiceOffset = ref<number>(0);
-/** 跟手拖动中：两层都不做过渡，松手后再缓动到开或关。 */
+/** 跟手拖动中：盖层不做过渡，位移直接跟手指。 */
 export const partnerVoiceDragging = ref<boolean>(false);
+/** 松手后的收拢还在逐帧写位移。这段时间盖层时长保持 0，波形计时也先停着。 */
+export const partnerVoiceSettling = ref<boolean>(false);
+/** 这次滑动从已经露出的录音层开始。跟手时不让伙伴页把手指抢走。 */
+export const partnerVoiceFromRecord = ref<boolean>(false);
+/** 盖层 CSS 过渡时长。跟手和松手都由位移逐帧写，这里保持 0，避免和逐帧位移叠成一段滞后。 */
+export const partnerVoiceSettleMs = ref<number>(0);
 /** 已吸附打开。 */
 export const partnerVoiceOpen = ref<boolean>(false);
+/** 每次吸附加一，让位移样式字符串变化，安卓才会把已经写过的 translateX 再应用一次。 */
+export const partnerVoicePaint = ref<number>(0);
 /** 录音进行中：伙伴页麦克风保持红色。 */
 export const partnerVoiceRecording = ref<boolean>(false);
 /** 横向拖动时锁住会话列表的纵向滚动，避免又滑又滚。 */
 export const partnerVoiceScrollLock = ref<boolean>(false);
-/** 第一次露出后保持挂载，收回动画时左边的录音层不会先消失。 */
+/** 消息页显示期间保持挂载，收回后不卸，避免下一次右滑再创建录音面板。离开消息页才卸。 */
 export const partnerVoiceAlive = ref<boolean>(false);
 /** 卸掉左侧录音页时不做位移动画，避免伙伴页再从左边滑进来一次。 */
 export const partnerVoiceSnapless = ref<boolean>(false);
@@ -42,14 +52,23 @@ let beginTime = 0;
 let lastX = 0;
 let lastTime = 0;
 let velocity = 0;
+/** 最近几次横向采样。停顿的那一帧不拿来算速度，避免轻扫被算成没滑动。 */
+let velocityXs: number[] = [];
+let velocityTs: number[] = [];
 let axis = "";
 let tracking = false;
 let aliveTimer = 0;
+let settleTimer = 0;
+let settleFrom = 0;
+let settleTo = 0;
+let settleStartAt = 0;
+let settleDuration = 0;
+/** 按下时先停住尚未播完的收拢。没判成左右滑就按原来的方向继续。 */
+let settlePaused = false;
+let settlePausedOpen = false;
 /** 最近一次松手是否算横滑。列表用它吞掉随后的点击，函数本身保持无返回值。 */
 let partnerVoiceClaimed = false;
-/** 点麦克风或主动开关会作废尚未落地的吸附，避免刚打开又被拉回伙伴页。
- *  新的手指按下不作废：录音层滑到手指下时会接走触摸，上一次吸附若被取消，
- *  而新触摸又不够 18px 横滑，位移就会停在半路。 */
+/** 点麦克风或主动开关会作废尚未落地的吸附，避免刚打开又被拉回伙伴页。 */
 let gestureEpoch = 0;
 /** 松手后待落地的全开/全关。手指还按着时先挂起，松手或抬手丢失后再收。 */
 let hasPendingSettle = false;
@@ -57,10 +76,19 @@ let pendingSettleOpen = false;
 let settleSerial = 0;
 let restWatchTimer = 0;
 let lastMoveAt = 0;
-/** 松手后若仍停在半路，等多久再强制收到全开或全关。跟手时每次检查都会顺延。 */
-const partnerVoiceRestWatchMs = 420;
-/** 手指还按着但超过这么久没有新位移，视为抬手事件丢失。 */
-const partnerVoiceRestIdleMs = 640;
+/** 这么久没有新的位移，视为抬手事件丢失。手指还在滑动时不会触发。 */
+const partnerVoiceMoveIdleMs = 480;
+/** 松手动画没在预计时间内落地时，隔这么久再补一次终点。安卓热更新会按这个名字找静态方法，不能删。 */
+const partnerVoiceSettleFallbackMs = 32;
+/** 用这段时间里的有效采样算轻滑速度。更早的慢速拖动不把末尾一甩拉平。 */
+const partnerVoiceVelocityWindowMs = 80;
+/** 单帧间隔超过这个值视为主线程停顿，不参与速度。 */
+const partnerVoiceVelocityStaleDt = 48;
+/** 同一次按下从子视图冒泡到外层的间隔。这段时间内不换手势代号。 */
+const partnerVoiceBeginDedupeMs = 40;
+/** 当前手势代号。过期的 touchend/touchcancel 不能把还按着的手指清掉。 */
+let dragToken = 0;
+let lastBeginAt = 0;
 
 function cancelPartnerVoiceAliveTimer(): void {
   if (aliveTimer != 0) {
@@ -69,19 +97,35 @@ function cancelPartnerVoiceAliveTimer(): void {
   }
 }
 
-/** 收回动画结束后卸掉左侧录音页，页面恢复单屏，避免路由一直处于横滑锁定。 */
-function schedulePartnerVoiceUnmount(): void {
+function cancelPartnerVoiceSettleTimer(): void {
+  if (settleTimer != 0) {
+    clearTimeout(settleTimer);
+    settleTimer = 0;
+  }
+}
+
+function pausePartnerVoiceSettle(): void {
+  if (!partnerVoiceSettling.value) {
+    settlePaused = false;
+    return;
+  }
+  settlePaused = true;
+  settlePausedOpen = partnerVoiceOpen.value;
+  settleSerial = settleSerial + 1;
+  cancelPartnerVoiceSettleTimer();
+}
+
+/** 离开消息页时直接卸掉盖层。滑入滑出本身不卸，避免下一次右滑再付一次挂载。 */
+function unmountPartnerVoiceSurface(): void {
   cancelPartnerVoiceAliveTimer();
-  aliveTimer = setTimeout(() => {
-    aliveTimer = 0;
-    if (!partnerVoiceOpen.value && partnerVoiceOffset.value <= 0 && !partnerVoiceDragging.value && !tracking) {
-      partnerVoiceSnapless.value = true;
-      partnerVoiceAlive.value = false;
-      nextTick(() => {
-        partnerVoiceSnapless.value = false;
-      });
-    }
-  }, 320);
+  cancelPartnerVoiceSettleTimer();
+  partnerVoiceSettling.value = false;
+  partnerVoiceSettleMs.value = 0;
+  partnerVoiceSnapless.value = true;
+  partnerVoiceAlive.value = false;
+  nextTick(() => {
+    partnerVoiceSnapless.value = false;
+  });
 }
 
 /** 录音铺满整屏时，伙伴页（含底栏）右移一整屏。 */
@@ -104,18 +148,115 @@ function cancelPartnerVoiceRestWatch(): void {
   }
 }
 
-/** 收到全开或全关。调用时 tracking 已经放下，过渡时长已是 280ms。 */
-function commitPartnerVoiceSettle(open: boolean): void {
-  cancelPartnerVoiceRestWatch();
-  cancelPartnerVoiceAliveTimer();
+/** 剩余距离越短，收得越快。整屏大约 320ms，接近微信侧滑松手后的 ease-out。 */
+function settleDurationMs(open: boolean): number {
   const max = partnerVoiceMaxOffset();
+  const distance = Math.abs((open ? max : 0) - partnerVoiceOffset.value);
+  if (max <= 0) {
+    return 320;
+  }
+  let ms = Math.round(120 + (distance / max) * 200);
+  if (ms < 120) {
+    ms = 120;
+  }
+  if (ms > 320) {
+    ms = 320;
+  }
+  return ms;
+}
+
+function offsetIsMid(): boolean {
+  const max = partnerVoiceMaxOffset();
+  const offset = partnerVoiceOffset.value;
+  return offset > 1 && offset < max - 1;
+}
+
+/** 起点快、越接近终点越慢。和原来的 cubic-bezier(0.22, 0.61, 0.36, 1) 同一类收势。 */
+function easePartnerVoiceSettle(t: number): number {
+  const inv = 1 - t;
+  return 1 - inv * inv * inv;
+}
+
+function finishPartnerVoiceSettle(open: boolean): void {
+  cancelPartnerVoiceSettleTimer();
+  partnerVoiceSettling.value = false;
   partnerVoiceDragging.value = false;
   partnerVoiceScrollLock.value = false;
+  tracking = false;
+  axis = "";
+  partnerVoiceSettleMs.value = 0;
   partnerVoiceOpen.value = open;
-  partnerVoiceOffset.value = open ? max : 0;
-  if (!open) {
-    schedulePartnerVoiceUnmount();
+  partnerVoiceOffset.value = open ? partnerVoiceMaxOffset() : 0;
+  partnerVoicePaint.value = partnerVoicePaint.value + 1;
+}
+
+function stepPartnerVoiceSettle(serial: number, epoch: number): void {
+  settleTimer = 0;
+  if (serial != settleSerial || epoch != gestureEpoch || !partnerVoiceSettling.value) {
+    return;
   }
+  const duration = settleDuration;
+  let t = duration <= 0 ? 1 : (Date.now() - settleStartAt) / duration;
+  if (t < 0) {
+    t = 0;
+  }
+  if (t > 1) {
+    t = 1;
+  }
+  if (t >= 1) {
+    finishPartnerVoiceSettle(settleTo > 1);
+    return;
+  }
+  partnerVoiceOffset.value = settleFrom + (settleTo - settleFrom) * easePartnerVoiceSettle(t);
+  settleTimer = setTimeout(() => {
+    stepPartnerVoiceSettle(serial, epoch);
+  }, 16);
+}
+
+/**
+ * 从当前位移逐帧收到全开或全关。
+ * 盖层时长保持 0，每一帧只改 translateX，不再先写时长、下一帧再写终点。
+ */
+function beginPartnerVoiceSettle(open: boolean): void {
+  cancelPartnerVoiceRestWatch();
+  cancelPartnerVoiceAliveTimer();
+  cancelPartnerVoiceSettleTimer();
+  settlePaused = false;
+  hasPendingSettle = false;
+  pendingSettleOpen = open;
+  settleSerial = settleSerial + 1;
+  const serial = settleSerial;
+  const epoch = gestureEpoch;
+  const max = partnerVoiceMaxOffset();
+  settleFrom = partnerVoiceOffset.value;
+  settleTo = open ? max : 0;
+  settleDuration = settleDurationMs(open);
+  partnerVoiceDragging.value = false;
+  partnerVoiceScrollLock.value = false;
+  tracking = false;
+  axis = "";
+  velocity = 0;
+  partnerVoiceSettleMs.value = 0;
+  partnerVoiceOpen.value = open;
+  if (Math.abs(settleTo - settleFrom) <= 1) {
+    finishPartnerVoiceSettle(open);
+    return;
+  }
+  partnerVoiceSettling.value = true;
+  settleStartAt = Date.now();
+  settleTimer = setTimeout(() => {
+    stepPartnerVoiceSettle(serial, epoch);
+  }, 16);
+  const fallbackMs = settleDuration + partnerVoiceSettleFallbackMs + (partnerVoiceMoveIdleMs > 0 ? 400 : 400);
+  setTimeout(() => {
+    if (serial != settleSerial || epoch != gestureEpoch) {
+      return;
+    }
+    if (!partnerVoiceSettling.value && !offsetIsMid()) {
+      return;
+    }
+    finishPartnerVoiceSettle(open);
+  }, fallbackMs);
 }
 
 /** 方向已经丢了时，按当前位移决定全开还是全关。正在关的用剩余 30%，正在开的用滑过 30%。 */
@@ -124,73 +265,11 @@ function partnerVoiceRestingOpen(offset: number): boolean {
   if (max <= 0) {
     return false;
   }
-  const closing = partnerVoiceOpen.value && startOffset > max * 0.5;
+  const closing = startOffset > max * 0.5;
   if (closing) {
     return offset > max * (1 - partnerVoiceCommitRatio);
   }
   return offset >= max * partnerVoiceCommitRatio;
-}
-
-function flushPartnerVoiceSettle(serial: number, epoch: number): void {
-  if (serial != settleSerial) {
-    return;
-  }
-  if (epoch != gestureEpoch) {
-    hasPendingSettle = false;
-    return;
-  }
-  if (!hasPendingSettle) {
-    return;
-  }
-  if (tracking || partnerVoiceDragging.value) {
-    return;
-  }
-  hasPendingSettle = false;
-  commitPartnerVoiceSettle(pendingSettleOpen);
-}
-
-/** 抬手事件丢失、或下一次触摸没再结算时，禁止停在半路。 */
-function armPartnerVoiceRestWatch(): void {
-  cancelPartnerVoiceRestWatch();
-  const serial = settleSerial;
-  const epoch = gestureEpoch;
-  restWatchTimer = setTimeout(() => {
-    restWatchTimer = 0;
-    if (serial != settleSerial || epoch != gestureEpoch) {
-      return;
-    }
-    const max = partnerVoiceMaxOffset();
-    const offset = partnerVoiceOffset.value;
-    if (offset <= 0 || offset >= max) {
-      hasPendingSettle = false;
-      return;
-    }
-    if ((tracking || partnerVoiceDragging.value) && Date.now() - lastMoveAt < partnerVoiceRestIdleMs) {
-      armPartnerVoiceRestWatch();
-      return;
-    }
-    tracking = false;
-    axis = "";
-    velocity = 0;
-    partnerVoiceDragging.value = false;
-    partnerVoiceScrollLock.value = false;
-    const open = hasPendingSettle ? pendingSettleOpen : partnerVoiceRestingOpen(offset);
-    hasPendingSettle = false;
-    settleSerial = settleSerial + 1;
-    commitPartnerVoiceSettle(open);
-  }, partnerVoiceRestWatchMs);
-}
-
-function schedulePartnerVoiceSettle(open: boolean): void {
-  hasPendingSettle = true;
-  pendingSettleOpen = open;
-  settleSerial = settleSerial + 1;
-  const serial = settleSerial;
-  const epoch = gestureEpoch;
-  nextTick(() => {
-    flushPartnerVoiceSettle(serial, epoch);
-  });
-  armPartnerVoiceRestWatch();
 }
 
 function notePartnerVoiceMotion(): void {
@@ -199,7 +278,7 @@ function notePartnerVoiceMotion(): void {
 
 /** 宽度变化后，已打开的录音层继续铺满；没有手指按下时不许停在半路。 */
 export function syncPartnerVoiceOffsetToWidth(): void {
-  if (tracking || partnerVoiceDragging.value || hasPendingSettle) {
+  if (tracking || partnerVoiceDragging.value || partnerVoiceSettling.value || hasPendingSettle) {
     return;
   }
   const max = partnerVoiceMaxOffset();
@@ -217,51 +296,73 @@ export function syncPartnerVoiceOffsetToWidth(): void {
     partnerVoiceOffset.value = 0;
     return;
   }
-  commitPartnerVoiceSettle(partnerVoiceRestingOpen(offset));
+  beginPartnerVoiceSettle(partnerVoiceRestingOpen(offset));
 }
 
 export function setPartnerVoiceRecording(recording: boolean): void {
   partnerVoiceRecording.value = recording;
 }
 
-/** 麦克风点击：先无动画把录音页放在左边，再把伙伴页连底栏滑到右侧。 */
+/** 麦克风点击：盖层从左侧滑入，消息页留在原地。 */
 export function openPartnerVoiceDrawer(): void {
   if (partnerVoiceRecordEnabled != true) {
     return;
   }
   gestureEpoch = gestureEpoch + 1;
   const epoch = gestureEpoch;
+  cancelPartnerVoiceSettleTimer();
   hasPendingSettle = false;
   cancelPartnerVoiceRestWatch();
   cancelPartnerVoiceAliveTimer();
   partnerVoiceDragging.value = false;
   partnerVoiceScrollLock.value = false;
+  partnerVoiceSettling.value = false;
+  settlePaused = false;
   tracking = false;
   axis = "";
   hapticPast = true;
-  partnerVoiceOpen.value = true;
   const max = partnerVoiceMaxOffset();
   const wasAlive = partnerVoiceAlive.value;
   partnerVoiceAlive.value = true;
-  if (partnerVoiceOffset.value >= max) {
+  partnerVoiceOpen.value = true;
+  if (partnerVoiceOffset.value >= max - 1) {
+    partnerVoiceOffset.value = max;
     partnerVoiceSnapless.value = false;
     return;
   }
   if (!wasAlive) {
     partnerVoiceSnapless.value = true;
+    partnerVoiceSettleMs.value = 0;
     partnerVoiceOffset.value = 0;
+    nextTick(() => {
+      if (epoch != gestureEpoch) {
+        return;
+      }
+      partnerVoiceSnapless.value = false;
+      nextTick(() => {
+        if (epoch != gestureEpoch) {
+          return;
+        }
+        beginPartnerVoiceSettle(true);
+      });
+    });
+    return;
   }
-  nextTick(() => {
-    if (epoch != gestureEpoch) {
-      return;
-    }
-    partnerVoiceSnapless.value = false;
-    partnerVoiceOffset.value = partnerVoiceMaxOffset();
-  });
+  beginPartnerVoiceSettle(true);
 }
 
-/** 录音层返回，或切离伙伴页。 */
+/** 录音层返回：滑回去，面板留在消息页，下一次右滑不用再挂载。 */
 export function closePartnerVoiceDrawer(): void {
+  gestureEpoch = gestureEpoch + 1;
+  hapticPast = false;
+  if (!partnerVoiceAlive.value && partnerVoiceOffset.value <= 0 && !partnerVoiceOpen.value && !partnerVoiceSettling.value) {
+    return;
+  }
+  beginPartnerVoiceSettle(false);
+}
+
+/** 切离消息页或外壳卸载。不播滑出，直接卸掉盖层，避免盖在别的 Tab 上。 */
+export function dismissPartnerVoiceDrawer(): void {
   gestureEpoch = gestureEpoch + 1;
   hasPendingSettle = false;
   cancelPartnerVoiceRestWatch();
@@ -270,78 +371,112 @@ export function closePartnerVoiceDrawer(): void {
   tracking = false;
   axis = "";
   velocity = 0;
+  velocityXs = [] as number[];
+  velocityTs = [] as number[];
   hapticPast = false;
+  settlePaused = false;
   partnerVoiceOffset.value = 0;
   partnerVoiceOpen.value = false;
-  schedulePartnerVoiceUnmount();
+  unmountPartnerVoiceSurface();
 }
 
-/** 右滑从伙伴页算，越过 30% 打开；左滑从录音页算，滑回 30% 就收回。 */
-function partnerVoiceReleaseOpens(offset: number): boolean {
-  const max = partnerVoiceMaxOffset();
-  const closing = startOffset > max * 0.5;
-  if (closing) {
-    return offset > max * (1 - partnerVoiceCommitRatio);
-  }
-  return offset >= max * partnerVoiceCommitRatio;
-}
 
-export function beginPartnerVoiceDrag(x: number, y: number): void {
+export function beginPartnerVoiceDrag(x: number, y: number): number {
   if (partnerVoiceRecordEnabled != true) {
-    return;
+    return dragToken;
   }
-  // 不增加 gestureEpoch。录音层接走这次触摸时，上一次松手的全开/全关还要落地。
+  const now = Date.now();
+  // 同一次按下会冒泡到多层。不换代号，否则先到的 touchend 会被当成过期。
+  if (tracking && now - lastBeginAt <= partnerVoiceBeginDedupeMs) {
+    notePartnerVoiceMotion();
+    return dragToken;
+  }
   cancelPartnerVoiceAliveTimer();
+  const stolen = tracking;
+  dragToken = dragToken + 1;
+  lastBeginAt = now;
   notePartnerVoiceMotion();
   tracking = true;
-  axis = "";
   startX = x;
   startY = y;
   startOffset = partnerVoiceOffset.value;
-  beginTime = Date.now();
+  beginTime = now;
   lastX = x;
-  lastTime = beginTime;
+  lastTime = now;
+  if (!stolen) {
+    pausePartnerVoiceSettle();
+    axis = "";
+    velocity = 0;
+    velocityXs = [x];
+    velocityTs = [now];
+    hapticPast = partnerVoiceRestingOpen(startOffset);
+    partnerVoiceScrollLock.value = false;
+    partnerVoiceFromRecord.value = partnerVoiceOpen.value || startOffset > 1;
+    return dragToken;
+  }
+  // 录音层滑到手指下面时，新的一层会接走这次触摸。停掉尚未播完的收拢，继续 1:1 跟手。
+  settlePaused = false;
+  hasPendingSettle = false;
+  settleSerial = settleSerial + 1;
+  cancelPartnerVoiceSettleTimer();
+  partnerVoiceSettling.value = false;
+  cancelPartnerVoiceRestWatch();
+  return dragToken;
+}
+
+function resetPartnerVoiceVelocity(x: number, now: number): void {
   velocity = 0;
-  hapticPast = partnerVoiceReleaseOpens(startOffset);
-  partnerVoiceScrollLock.value = false;
+  velocityXs = [x];
+  velocityTs = [now];
 }
 
-/** 比系统 light 更短、幅度更低。安卓 light 仍接近满幅短震。 */
-const partnerVoiceHapticMs = 8;
-const partnerVoiceHapticAmplitude = 28;
-
-// #ifdef APP-ANDROID
-function androidVibrator(): Vibrator | null {
-  const context = UTSAndroid.getAppContext();
-  if (context == null) {
-    return null;
+/** 最近 80ms 内、单帧没有明显停顿的位移。停顿帧会把轻滑速度算没。 */
+function velocityFromRecentSamples(): number {
+  const count = velocityXs.length;
+  if (count < 2) {
+    return 0;
   }
-  if (Build.VERSION.SDK_INT >= 31) {
-    const manager = context.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as VibratorManager | null;
-    if (manager == null) {
-      return null;
+  const endX = velocityXs[count - 1];
+  const endT = velocityTs[count - 1];
+  let fromX = endX;
+  let fromT = endT;
+  let index = count - 2;
+  while (index >= 0) {
+    const dt = velocityTs[index + 1] - velocityTs[index];
+    if (dt > partnerVoiceVelocityStaleDt) {
+      break;
     }
-    return manager.getDefaultVibrator();
+    if (endT - velocityTs[index] > partnerVoiceVelocityWindowMs && index < count - 2) {
+      break;
+    }
+    fromX = velocityXs[index];
+    fromT = velocityTs[index];
+    index = index - 1;
   }
-  return context.getSystemService(Context.VIBRATOR_SERVICE) as Vibrator | null;
+  const span = endT - fromT;
+  if (span <= 0) {
+    return 0;
+  }
+  return (endX - fromX) / span;
 }
-// #endif
+
+function pushPartnerVoiceVelocity(x: number, now: number): void {
+  velocityXs.push(x);
+  velocityTs.push(now);
+  if (velocityXs.length > 8) {
+    velocityXs = velocityXs.slice(velocityXs.length - 8);
+    velocityTs = velocityTs.slice(velocityTs.length - 8);
+  }
+  const recent = velocityFromRecentSamples();
+  if (recent != 0) {
+    velocity = recent;
+  }
+}
 
 function pulsePartnerVoiceHaptic(): void {
   // #ifdef APP-ANDROID
-  try {
-    const vibrator = androidVibrator();
-    if (vibrator != null && vibrator.hasVibrator()) {
-      if (Build.VERSION.SDK_INT >= 26) {
-        vibrator.vibrate(VibrationEffect.createOneShot(partnerVoiceHapticMs.toLong(), partnerVoiceHapticAmplitude.toInt()));
-      } else {
-        vibrator.vibrate(partnerVoiceHapticMs.toLong());
-      }
-      return;
-    }
-  } catch (_error) {
-    // 取不到震动器时走下面的系统短震。
-  }
+  // Android 右滑露出录音面板不震动。
+  return;
   // #endif
   try {
     uni.vibrateShort({
@@ -355,12 +490,12 @@ function pulsePartnerVoiceHaptic(): void {
   }
 }
 
-/** 右滑越过 30% 线时轻震一下；退回线内再震一下。左滑不震。 */
+/** 右滑越过 30% 线时轻震一下；退回线内再震一下。左滑不震。Android 不震。 */
 function syncPartnerVoiceHaptic(): void {
   if (!partnerVoiceDragging.value) {
     return;
   }
-  const passed = partnerVoiceReleaseOpens(partnerVoiceOffset.value);
+  const passed = partnerVoiceRestingOpen(partnerVoiceOffset.value);
   if (passed == hapticPast) {
     return;
   }
@@ -384,6 +519,36 @@ function applyPartnerVoiceOffset(next: number): void {
 }
 
 /**
+ * 方向还混在一起时，最多再等这么远。
+ * 右滑已经明显比上下滑大时不必等满：等满 8px 页面才突然跟上，手感会顿一下；
+ * 拖到系统触摸容差（大约 8px，再晚到 18px）列表会把这次手势截走。
+ */
+function partnerVoiceDecideAt(): number {
+  return 8;
+}
+
+/** 右滑超过 2px 且明显大于上下滑时提前跟手。再短更容易把列表的上下滑判成右滑。 */
+function partnerVoiceEarlyHorizontal(dx: number, dy: number): boolean {
+  const adx = Math.abs(dx);
+  const ady = Math.abs(dy);
+  return adx >= 2 && adx > ady * 1.25;
+}
+
+/** 面板只要露出一条，左右滑都只负责把它开全或关全，不看录音、补传。 */
+function partnerVoiceCanDrag(dx: number): boolean {
+  const max = partnerVoiceMaxOffset();
+  const offset = partnerVoiceOffset.value;
+  const exposed = partnerVoiceOpen.value || offset > 1;
+  if (dx < 0 && exposed) {
+    return true;
+  }
+  if (dx > 0 && offset < max - 1) {
+    return true;
+  }
+  return false;
+}
+
+/**
  * 跟手移动。返回 true 表示这次触摸已锁定为左右滑，调用方应阻止列表把它当成下拉。
  * 坐标用屏幕坐标：页面自己在 translateX，用相对坐标会越滑越滞。
  */
@@ -394,25 +559,30 @@ export function movePartnerVoiceDrag(x: number, y: number): boolean {
   const dx = x - startX;
   const dy = y - startY;
   if (axis == "") {
-    const slop = gestureTouchSlop();
-    // 小于 18px 仍视为点击。过早 preventDefault 会把页面路由锁住，随后的 navigateTo 报 locked。
-    const decideAt = slop > 18 ? slop : 18;
-    if (Math.abs(dx) < decideAt && Math.abs(dy) < decideAt) {
+    const adx = Math.abs(dx);
+    const ady = Math.abs(dy);
+    const decideAt = partnerVoiceDecideAt();
+    const earlyHorizontal = partnerVoiceEarlyHorizontal(dx, dy);
+    if (!earlyHorizontal && adx < decideAt && ady < decideAt) {
       return false;
     }
-    const horizontal = Math.abs(dx) > Math.abs(dy);
-    const canOpen = dx > 0 && !partnerVoiceOpen.value;
-    const canClose = partnerVoiceOpen.value;
-    if (horizontal && (canOpen || canClose)) {
+    const horizontal = earlyHorizontal || adx > ady;
+    if (horizontal && partnerVoiceCanDrag(dx)) {
       axis = "h";
       // 手指已经接管位移，上一次松手的决定作废，改由这次松手重新结算。
       hasPendingSettle = false;
+      settleSerial = settleSerial + 1;
+      cancelPartnerVoiceSettleTimer();
+      partnerVoiceSettling.value = false;
+      settlePaused = false;
+      cancelPartnerVoiceRestWatch();
       partnerVoiceAlive.value = true;
       partnerVoiceDragging.value = true;
       partnerVoiceScrollLock.value = true;
-      armPartnerVoiceRestWatch();
-    } else {
+    } else if (!horizontal) {
       axis = "v";
+      return false;
+    } else {
       return false;
     }
   }
@@ -421,8 +591,10 @@ export function movePartnerVoiceDrag(x: number, y: number): boolean {
   }
   const now = Date.now();
   const dt = now - lastTime;
-  if (dt > 0) {
-    velocity = (x - lastX) / dt;
+  if (dt > 0 && dt <= partnerVoiceVelocityStaleDt) {
+    pushPartnerVoiceVelocity(x, now);
+  } else if (dt > partnerVoiceVelocityStaleDt) {
+    resetPartnerVoiceVelocity(x, now);
   }
   lastX = x;
   lastTime = now;
@@ -436,39 +608,39 @@ export function movePartnerVoiceDrag(x: number, y: number): boolean {
  * 传负数表示没有坐标。轻点不关闭，避免误触录音按钮。
  * 返回值保持 void：改成 boolean 后，未使用返回值的调用会按旧签名查找而报 NoSuchMethodError。
  */
-export function endPartnerVoiceDrag(x: number, y: number): void {
+export function endPartnerVoiceDrag(x: number, y: number, token: number): void {
+  if (token != dragToken) {
+    return;
+  }
   if (!tracking) {
     partnerVoiceClaimed = false;
-    // 抬手已经丢过一次：再来的触摸结束时如果还停在半路，立刻收到两端之一。
-    // 麦克风刚打开（partnerVoiceOpen）或上一次吸附还没落地时不插手。
-    if (!hasPendingSettle && !partnerVoiceDragging.value && !partnerVoiceOpen.value) {
-      const max = partnerVoiceMaxOffset();
-      const offset = partnerVoiceOffset.value;
-      if (offset > 0 && offset < max) {
-        schedulePartnerVoiceSettle(partnerVoiceRestingOpen(offset));
-      }
+    // 抬手已经丢过一次：再来的结束事件如果还停在半路，立刻收到两端之一。
+    if (!hasPendingSettle && !partnerVoiceDragging.value && !partnerVoiceSettling.value && offsetIsMid()) {
+      beginPartnerVoiceSettle(partnerVoiceRestingOpen(partnerVoiceOffset.value));
     }
     return;
   }
   if (x >= 0 && y >= 0 && axis != "v") {
     const dx = x - startX;
     const dy = y - startY;
-    const slop = gestureTouchSlop();
-    const decideAt = slop > 18 ? slop : 18;
+    const decideAt = partnerVoiceDecideAt();
     const horizontal = Math.abs(dx) > Math.abs(dy) && Math.abs(dx) >= decideAt;
-    const canOpen = dx > 0 && !partnerVoiceOpen.value;
-    const canClose = partnerVoiceOpen.value;
-    if (axis == "" && horizontal && (canOpen || canClose)) {
+    if (axis == "" && horizontal && partnerVoiceCanDrag(dx)) {
       axis = "h";
       hasPendingSettle = false;
       partnerVoiceAlive.value = true;
       partnerVoiceDragging.value = true;
+      settlePaused = false;
     }
     if (axis == "h") {
       const now = Date.now();
+      pushPartnerVoiceVelocity(x, now);
       const span = now - beginTime;
       if (span > 0) {
-        velocity = dx / span;
+        const average = dx / span;
+        if (Math.abs(average) > Math.abs(velocity)) {
+          velocity = average;
+        }
       }
       applyPartnerVoiceOffset(startOffset + dx);
     }
@@ -483,26 +655,24 @@ export function endPartnerVoiceDrag(x: number, y: number): void {
   partnerVoiceScrollLock.value = false;
   if (!wasHorizontal) {
     velocity = 0;
+    if (settlePaused) {
+      const resumeOpen = settlePausedOpen;
+      settlePaused = false;
+      beginPartnerVoiceSettle(resumeOpen);
+      return;
+    }
     const max = partnerVoiceMaxOffset();
     const offset = partnerVoiceOffset.value;
     const shouldSettle = hasPendingSettle || (offset > 0 && offset < max);
     partnerVoiceClaimed = shouldSettle;
-    if (hasPendingSettle) {
-      const serial = settleSerial;
-      const epoch = gestureEpoch;
-      nextTick(() => {
-        flushPartnerVoiceSettle(serial, epoch);
-      });
-    } else if (shouldSettle) {
-      schedulePartnerVoiceSettle(partnerVoiceRestingOpen(offset));
-    } else if (!partnerVoiceOpen.value && offset <= 0) {
-      schedulePartnerVoiceUnmount();
+    if (shouldSettle) {
+      beginPartnerVoiceSettle(partnerVoiceRestingOpen(offset));
     }
     return;
   }
-  const max = partnerVoiceMaxOffset();
   const displacement = partnerVoiceOffset.value - startOffset;
-  const flicked = displacement * velocity > 0 && Math.abs(velocity) > 0.45 && Math.abs(displacement) >= max * 0.08;
+  settlePaused = false;
+  const flicked = displacement * velocity > 0 && Math.abs(velocity) > partnerVoiceFlickSpeed && Math.abs(displacement) >= partnerVoiceFlickDistance;
   let open = hapticPast;
   const flickOpen = velocity > 0;
   if (flicked && flickOpen != open) {
@@ -513,7 +683,9 @@ export function endPartnerVoiceDrag(x: number, y: number): void {
     }
   }
   velocity = 0;
-  schedulePartnerVoiceSettle(open);
+  velocityXs = [] as number[];
+  velocityTs = [] as number[];
+  beginPartnerVoiceSettle(open);
   partnerVoiceClaimed = true;
 }
 

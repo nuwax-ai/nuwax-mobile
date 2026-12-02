@@ -6,9 +6,11 @@
 
 ## 当前入口与范围
 
-使用完整“女娲Nuwax”App：同意隐私政策 → 登录测试环境 → 消息 → 真人联系人单聊 → 加号 → 语音/视频通话。安装身份仍为 `com.nuwax.app` / `__UNI__8BF05E4`。无需测试页面、Alice/Bob 身份或本地开发呼叫服务。真实 App 忽略专用测试宿主留下的开发身份。
+使用完整“女娲伙伴”App：同意隐私政策 → 登录测试环境 → 消息 → 真人联系人单聊 → 加号 → 语音/视频通话。安装身份仍为 `com.nuwax.app` / `__UNI__8BF05E4`。无需测试页面、Alice/Bob 身份或本地开发呼叫服务。真实 App 忽略专用测试宿主留下的开发身份。
 
-当前仅在 **HBuilderX development 运行模式、测试地址 `https://testagent.xspaceagi.com`、Android/iOS** 开放入口。`isVoipPlatformAccepted()` 仍为 false；生产发行和鸿蒙入口未开放，不表示三端验收完成。能力由单聊详情及联系人 `subjectType=1` 判断；未知主体、群聊和智能体暂不开放。同账号的两台设备不作为主被叫，能力查询和创建均拦截呼叫自己。此判断是客户端联调范围，不代替后端能力声明。
+普通发行包默认连接 `https://agent.nuwax.com`。Android、iOS 和鸿蒙在测试站与生产站均走新版单聊通话，设备绑定和会议推送使用所选站点对应的云函数空间。Android 本地 `make android-tester` 默认连接测试站。隔离签名 QA 包可以固定测试域名，鸿蒙专用锁屏语音库随该 QA 包联调。`isVoipPlatformAccepted()` 仍为 false。能力由单聊详情和联系人主体类型决定。能力查询和创建均拦截同账号自呼。
+
+云发行需要以实际 APK/IPA 核对原生模块、来电界面与推送配置。iOS 插件声明 UniPush 和后台模式；APNs 环境由嵌入的签名 profile 读取，App Store 无 profile 时使用 production，不能根据 API 域名推断。IPA 出包后仍需核对 `aps-environment` 与 profile 的实际签名一致、VoIP 铃声和启动 hook 已打入，并在测试及正式服务分别验证前台、锁屏、进程回收接听。Android vivo 专用 receiver 当前由本地离线脚本注入，普通云包不包含相同的专用适配；其他云包原生通道与机型行为也必须实机验证。不要将业务入口统一视作厂商离线来电已对齐。
 
 ## 协议与代码归属
 
@@ -22,6 +24,23 @@
 
 主叫生成 callId/roomName → 创建 RTC 房间 → 原生获取本账号 RTC token → 连接并发布媒体 → 发送 `msgType=voip` 消息并保存 msgId。被叫接收邀请时不采集；点击接听并获得权限后入房，成功连接后调用 `/calls/answered`。主叫取消/超时调用 `/calls/ended`，被叫拒接调用 `/calls/declined`。通话中离房通过 LiveKit 对端离开事件结束另一端。
 
+### 鸿蒙测试环境推送交接
+
+IM 在测试环境按被叫当前账号的 `platform=harmonyos` 设备记录选取已绑定华为通道的 UniPush CID。单聊来电每台设备向现有签名认证的 `push-send-test` 入口发送一条定向请求，沿用现有 `title`、`content` 和邀请字段，并设置以下路由。
+
+```json
+{
+  "push_clientid": "harmony-cid",
+  "callRoute": {"platform": "harmonyos", "transport": "harmony-huawei", "cid": "harmony-cid"}
+}
+```
+
+邀请使用 `payload.type=voip`、`scene=call`、`convType=1`，携带业务 `callId`、字符串 `convId/msgId/calleeId`、`mediaType` 和 `sendTime` 或 `expiresAt`，时间单位为毫秒。云函数按同一通话和 CID 生成固定请求 ID，投递 `harmony.custom.HW.type=voip_call`。测试需要对应 HAP 的华为应用内通话消息权益和真实 CID 绑定。原生端收到后先上报系统来电，再校验消息详情、会话参与方和有效期。RTC 房间从已校验的 IM 消息读取，RTC 凭据在接听后获取。 [个推厂商通道](https://docs.getui.com/getui/server/rest_v2/common_args/) · [华为推送权益](https://developer.huawei.com/consumer/cn/doc/harmonyos-guides/push-apply-right)
+
+签名测试 HAP 首次登录后回读设备登记。确认被叫已锁屏且拨号前无进程，按一个业务 `callId` 关联发送任务、`[NuwaxVoip] received/systemRinging/verified`、系统接听、双向媒体及挂断。聚合投递没有原生回调时，用同一 HAP 的华为 Push Token 直发 `push-type: 10`，并按华为调测要求设置 `testMessage`，用于对照。通过首通后再测 30 分钟锁屏音频、解锁视频、取消和切账号，并分开记录最近任务划除与设置强停。 [华为应用内通话指南](https://developer.huawei.com/consumer/en/doc/harmonyos-guides/push-voip/)
+
+若 App 仍在后台运行且只收到 IM WS 邀请，ArkTS 在验真后也会用本地系统 UUID 上报系统来电，日志为 `onlineInvitation`。同一邀请后到的华为推送按忙线回报，避免重复响铃。冷启动仍需华为专用推送。真机联调分别覆盖后台 WS 和无进程推送两条路径。
+
 凭据映射为 `wsUrl → serverUrl`、`token → participantToken`。RTC 的 ISO expiresAt 不作为数字呼叫时效使用。邀请按消息 sendTime 加 60 秒过期；本地连接超时 30 秒。业务显示 active、开始计时必须同时有媒体连接与对端音频订阅。
 
 独立原生 IM 连接使用现有 WS 协议 `im-v1`，控制路由为 `<physical baseId>#voip`，与普通消息连接的 deviceId 分开。握手 1000/1001、按服务端间隔心跳、断线重连；只 ACK VoIP 3002 邀请，处理 3007 通话事件，不注册额外 push 设备。收到拒绝或 KICK 时停止重连并报告错误。此连接仍占网关连接配额，需联调核对配额及普通消息离线推送。
@@ -33,16 +52,10 @@
 HBuilderX 与离线 SDK 均使用 **5.34**。脚本只修改此 worktree 的 `out/`，产物写 `out/voip-business-packages/` 及本 worktree `unpackage/debug/`，不安装、不上传。签名和 uni-push 配置仅通过受控本地路径传入，不提交。
 
 ```bash
-# HBuilderX 已启动；绝对路径确保不使用主 checkout 或专用测试工程
-/Applications/HBuilderX.app/Contents/MacOS/cli publish app \
-  --type appResource --project "$PWD"
-
-NUWAX_SIGNING_ENV=<受控签名环境文件> \
-NUWAX_ANDROID_UNIPUSH_CONFIG=<匹配包名和签名的本地配置> \
-  bash scripts/voip-native/package-business-android.sh
-
-NUWAX_SIGNING_ENV=<受控签名环境文件> \
-  bash scripts/voip-native/package-business-ios.sh
+# HBuilderX 已启动。从当前检出目录执行。
+make app-resource
+make base-android
+make base-ios-device
 
 # 同名项目的 launch 命令存在歧义：给工作树导入一个唯一 IDE 名称。
 # 链接放在工作树的同级，避免位于项目内部造成循环扫描。
@@ -69,11 +82,10 @@ iOS 完整宿主包含完整业务资源、所有导出 UTS 模块、模块声�
 
 ### HBuilderX 5.34 的 iOS 原生复用
 
-本机 HBuilderX 动态 SPM 编译遇到 Xcode 索引目录参数错误；完整原生工程的同一 Swift 源码可正常构建。需要原生调试包装信息时，先让 HX 生成开发 Swift，再以 `NUWAX_IOS_HX_DEV_NATIVE=1` 执行 `package-business-ios.sh`，使用同一批生成代码构建完整宿主。`register-business-ios-cache.mjs` 核对 HX 版本、LiveKit 锁定版本、原生源文件、生成 Swift、构建时序及宿主签名后，登记实际已构建的原生缓存，并将成功的 HX 原生补丁整合、签名进宿主；校验失败会中止。`--verify-only` 只验证，不登记或打包。
+本机 HBuilderX 动态 SPM 编译遇到 Xcode 索引目录参数错误；完整原生工程使用同一份 Swift 源码，并由会议和通话模块共用 CocoaPods 锁定的 LiveKit 版本。需要原生调试包装信息时，先让 HX 生成开发 Swift，再以 `NUWAX_IOS_HX_DEV_NATIVE=1` 执行 `make base-ios-device`。`register-business-ios-cache.mjs` 核对 HX 版本、LiveKit 锁定版本、原生源文件、生成 Swift、构建时序及宿主签名，再登记已构建的缓存，将已通过校验的 HX 原生补丁签名进宿主。`--verify-only` 用于单独校验。
 
 ```bash
-NUWAX_IOS_HX_DEV_NATIVE=1 NUWAX_SIGNING_ENV=<受控签名环境文件> \
-  bash scripts/voip-native/package-business-ios.sh
+NUWAX_IOS_HX_DEV_NATIVE=1 make base-ios-device
 node scripts/voip-native/register-business-ios-cache.mjs
 ```
 
@@ -144,7 +156,7 @@ VoIP 入口组件同时修正了 iOS 异步能力返回后的根节点占位，�
 - 电话房间绑定主被叫/获胜设备并收紧 token 授权；当前同租户房间授权及 platform 级 identity 尚不满足该目标。
 - 普通设备刷新不能清空 voipToken；PushKit token 的环境和精确撤销；鸿蒙原生 Push Token 的独立契约。
 - 实际 PushKit、鸿蒙 VoIP、安卓厂商来电推送发送与冷启动原生接收。当前原生 WS 仅在进程有执行机会时工作，不能替代系统唤醒；普通 UniPush 回调不证明系统回收后可来电。
-- 鸿蒙系统来电需要专用推送 native callId 和系统报告流程，当前入口保持关闭，不能用前台 ArkWeb 演示替代验收。
+- 鸿蒙冷启动来电使用推送回调的系统 callId。鸿蒙生产入口待签名包、真实投递和锁屏双向音频通过后开放。
 - 智能体真实媒体参与者、上下文及双向语音；当前真人 RTC 不声明模型视频能力。
 
 后端逐项源码依据见[实际接口核对](voip-im-backend-review.md)。原[目标契约](voip-client-contract.md)保留作后端增强目标，不是当前已部署接口清单。

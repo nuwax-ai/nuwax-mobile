@@ -3,17 +3,34 @@ import XCTest
 @testable import VoipPush
 
 final class CallPolicyTests: XCTestCase {
+    func testSystemAnswerPreservesTheInvitationMediaUnlessAudioWasRequested() {
+        XCTAssertEqual(NuwaxVoipCallPolicy.answerMediaType(invited: "video", requested: nil), "video")
+        XCTAssertEqual(NuwaxVoipCallPolicy.answerMediaType(invited: "audio", requested: nil), "audio")
+        XCTAssertEqual(NuwaxVoipCallPolicy.answerMediaType(invited: "video", requested: "video"), "video")
+        XCTAssertEqual(NuwaxVoipCallPolicy.answerMediaType(invited: "video", requested: "audio"), "audio")
+        XCTAssertEqual(NuwaxVoipCallPolicy.answerMediaType(invited: "audio", requested: "video"), "audio")
+    }
     func testRingTimeUsesTheAcceptedInvitationAndDoesNotExtendExpiredRetries() {
         XCTAssertEqual(NuwaxVoipCallPolicy.ringDeadline(sendTime: 120_000, acknowledgedAt: 120_500), 180_000)
         XCTAssertEqual(NuwaxVoipCallPolicy.ringDeadline(sendTime: nil, acknowledgedAt: 120_500), 180_500)
         XCTAssertEqual(NuwaxVoipCallPolicy.ringDeadline(sendTime: 1_000_000, acknowledgedAt: 120_500), 180_500)
         XCTAssertLessThan(NuwaxVoipCallPolicy.ringDeadline(sendTime: 1000, acknowledgedAt: 120_500), 120_500)
     }
+    func testOrdinaryNotificationCannotExtendTheMessageDeadlineOrRestoreAnExpiredInvite() {
+        XCTAssertEqual(NuwaxVoipCallPolicy.incomingExpiry(messageExpiry: 60_000, notificationExpiry: 0, now: 10_000), 60_000)
+        XCTAssertEqual(NuwaxVoipCallPolicy.incomingExpiry(messageExpiry: 60_000, notificationExpiry: 30_000, now: 10_000), 30_000)
+        XCTAssertEqual(NuwaxVoipCallPolicy.incomingExpiry(messageExpiry: 60_000, notificationExpiry: 70_000, now: 10_000), 60_000)
+        XCTAssertNil(NuwaxVoipCallPolicy.incomingExpiry(messageExpiry: 60_000, notificationExpiry: 30_000, now: 30_000))
+        XCTAssertNil(NuwaxVoipCallPolicy.incomingExpiry(messageExpiry: 60_000, notificationExpiry: .infinity, now: 10_000))
+        XCTAssertNil(NuwaxVoipCallPolicy.incomingExpiry(messageExpiry: 60_000, notificationExpiry: -1, now: 10_000))
+    }
     func testActiveHangupDoesNotBecomeLegacyCancel() {
         XCTAssertNil(NuwaxVoipCallPolicy.businessEndAction(caller: true, state: "active", reason: "ended"))
         XCTAssertEqual(NuwaxVoipCallPolicy.businessEndAction(caller: true, state: "connecting", reason: "cancelled"), "ended")
         XCTAssertEqual(NuwaxVoipCallPolicy.businessEndAction(caller: true, state: "ringing", reason: "timeout"), "ended")
         XCTAssertEqual(NuwaxVoipCallPolicy.businessEndAction(caller: false, state: "ringing", reason: "rejected"), "declined")
+        XCTAssertEqual(NuwaxVoipCallPolicy.businessEndAction(caller: false, state: "ringing", reason: "busy"), "declined")
+        XCTAssertEqual(NuwaxVoipCallPolicy.businessEndAction(caller: false, state: "connecting", reason: "busy"), "declined")
         XCTAssertNil(NuwaxVoipCallPolicy.businessEndAction(caller: false, state: "connecting", reason: "rejected"))
         XCTAssertNil(NuwaxVoipCallPolicy.businessEndAction(caller: true, state: "ringing", reason: "remoteEnded"))
     }
@@ -82,10 +99,12 @@ final class CallPolicyTests: XCTestCase {
     }
 
     func testOnlyAnExplicitRejectionCanProduceDeclined() {
-        for reason in ["timeout", "systemFocusFiltered", "systemUnavailable", "mediaFailed", "busy", "connectionTimeout", "ended"] {
+        for reason in ["timeout", "systemFocusFiltered", "systemUnavailable", "mediaFailed", "connectionTimeout", "ended"] {
             XCTAssertFalse(NuwaxVoipCallPolicy.canDecline(reason: reason, state: "ringing"), reason)
         }
         XCTAssertTrue(NuwaxVoipCallPolicy.canDecline(reason: "rejected", state: "ringing"))
+        XCTAssertTrue(NuwaxVoipCallPolicy.canDecline(reason: "busy", state: "ringing"))
+        XCTAssertTrue(NuwaxVoipCallPolicy.canDecline(reason: "busy", state: "connecting"))
         XCTAssertFalse(NuwaxVoipCallPolicy.canDecline(reason: "rejected", state: "active"))
     }
 

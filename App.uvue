@@ -11,6 +11,7 @@
     bindImUnreadWsEvents,
     clearImUnreadBadge,
     refreshImUnreadBadge,
+    scheduleImUnreadBadge,
   } from "@/utils/imUnreadBadge";
   import { bindImNoticeEvents, clearImNoticeState } from "@/utils/imNoticeBar";
   // #ifdef APP-ANDROID || APP-IOS || APP-HARMONY
@@ -35,11 +36,16 @@
   import { clearImChatCache } from "@/utils/im/imChatCache";
   import { clearImForwardSession } from "@/utils/im/imForwardSession";
   import { bindImCallEvents, clearImCallSession } from "@/utils/im/imCallSession";
+  // #ifdef APP-HARMONY
+  import { resumeHarmonyMeetingInvite } from "@/utils/im/imCallSession";
+  // #endif
   import eventBus from "@/utils/eventBus";
   import { bootstrapVoip, clearVoipSession, setVoipBackground } from "@/features/voip/integration";
+  import { clearMeetingInviteBanner, resetMeetingInviteBannerSeen } from "@/utils/im/meetingInviteBanner";
+  import { meetingMediaReconcile, meetingMediaDisconnect, meetingMediaSetAppForeground } from "@/utils/meeting/meetingMedia";
   import { EVENT_TYPE } from "@/constants/event.constants";
   import { initCmark } from "@/uni_modules/uni-cmark";
-  import { setAppInBackground } from "@/utils/appLifecycle.uts";
+  import { isAppInBackground, setAppInBackground } from "@/utils/appLifecycle.uts";
   import { routeIncomingQrLogin } from "@/utils/qrLoginNavigation";
   import { APP_PRIVACY_GRANTED_EVENT, hasAppPrivacyConsent, prepareAppPrivacyConsent } from "@/utils/appPrivacyConsent";
   // #ifdef APP-ANDROID || APP-IOS || APP-HARMONY
@@ -52,7 +58,7 @@
   import { clearNotificationsOnAppOpen } from "@/utils/notificationClear.uts";
   // 桌面角标：App 前台/退后台生命周期清零；后台收到新推送时重新允许厂商角标落地。
   import { clearAppIconBadge, setAppIconBadgeSuppressed } from "@/utils/appIconBadge.uts";
-  import { voiceNoteOnAppExit, voiceNoteOnAppShow } from "@/utils/voice-note/voiceNoteEngine.uts";
+  import { voiceNoteOnAppExit, voiceNoteOnAppHide, voiceNoteOnAppShow } from "@/utils/voice-note/voiceNoteEngine.uts";
   // #ifdef H5 || WEB
   import { bootstrapH5AccessTokenFromUrl } from "@/utils/authSession";
   import { isAppWebViewEmbedded, readAppWebViewHostPlatform } from "@/utils/appWebViewDetect";
@@ -179,6 +185,8 @@
   // 启动 WS：token 已就绪则立即 connect，否则等下次 reconnect
   eventBus.on(IM_SESSION_CLEARED, (_event: any) => {
     clearVoipSession();
+    clearMeetingInviteBanner();
+    resetMeetingInviteBannerSeen();
     // 注销设备（登出/切账号/换 token 都走这里；此刻还是旧 token，按旧账号注销本 deviceId）
     unregisterImDeviceSafe();
     stopImWsClient();
@@ -187,6 +195,7 @@
     clearImChatCache();
     clearImForwardSession();
     clearImCallSession();
+    void meetingMediaDisconnect();
   });
   eventBus.on(IM_SESSION_READY, (_event: any) => {
     bootstrapVoip().catch((_e) => {});
@@ -332,7 +341,7 @@
       // #ifdef H5 || WEB
       setTimeout(() => {
         refreshSystemMessageBadge();
-        refreshImUnreadBadge();
+        scheduleImUnreadBadge();
       }, 200);
       // #endif
       eventBus.on(`${EVENT_TYPE.NewNotifyMessage}`, (_event: any) => {
@@ -365,8 +374,13 @@
       // #endif
       if (!hasAppPrivacyConsent()) return;
       console.log("App Show");
+      meetingMediaSetAppForeground(true);
+      meetingMediaReconcile();
       setAppInBackground(false);
-      bootstrapVoip().then(() => { setVoipBackground(false); }).catch((_e) => {});
+      // #ifdef APP-HARMONY
+      resumeHarmonyMeetingInvite();
+      // #endif
+      bootstrapVoip().then(() => { setVoipBackground(isAppInBackground()); }).catch((_e) => {});
       setAppIconBadgeSuppressed(true);
       // 打开 App（冷启动 / 回前台）即清空通知栏里本 App 的推送通知。
       // 点通知进 App 时系统只会消掉被点的那条，其余留在这里统一清掉。
@@ -396,9 +410,9 @@
       startEventPolling();
       // #endif
       refreshSystemMessageBadge();
-      // IM 未读徽标：回前台全量拉一次（实时更新由 WS 帧去抖全量拉驱动，此处兜断线窗口）。
-      refreshImUnreadBadge();
-      // 伙伴页录音：回前台继续计时、切段，并补传未完成的分段。
+      // IM 未读徽标：与消息页显示、重连补拉共用一次去抖，回前台不再各打一发。
+      scheduleImUnreadBadge();
+      // 伙伴页录音：退后台后继续。从最近任务划掉或进程被杀，按完成结束，下次点开始录音再补传。
       voiceNoteOnAppShow();
       // IM WS：恢复心跳 + 强制重连（OS 后台期间 socket 状态不可信）
       reconnectImWsOnForeground();
@@ -412,6 +426,7 @@
     onHide: function () {
       if (!hasAppPrivacyConsent()) return;
       console.log("App Hide");
+      meetingMediaSetAppForeground(false);
       setAppInBackground(true);
       setVoipBackground(true);
       setAppIconBadgeSuppressed(false);
@@ -424,6 +439,10 @@
       // 连接不断就永远走不到离线推送（退后台 / 锁屏都触发 onHide，真机已验）。
       // 回前台由 onShow 的 reconnectImWsOnForeground 重建 + 补拉。
       pauseImWsKeepalive();
+      // #ifdef APP-HARMONY
+      // 伙伴页录音：短时保活必须在刚退后台时申请，等电话接通再申请会被系统拒绝。
+      voiceNoteOnAppHide();
+      // #endif
     },
     // #ifdef APP-ANDROID || APP-HARMONY
     onLastPageBackPress: function () {
@@ -449,7 +468,7 @@
     // #endif
     onExit: function () {
       console.log("App Exit");
-      // 录音中退出：停掉当前段，作为最后一段上传并 complete。
+      // 直接退出程序：本次按完成结束，下次点开始录音再补传。
       voiceNoteOnAppExit();
     },
   };

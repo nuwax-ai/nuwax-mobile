@@ -5,12 +5,12 @@
       @touchstart="onEdgeSwipeTouchStart"
       @touchmove="onEdgeSwipeTouchMove"
       @touchend="onEdgeSwipeTouchEnd"
-      @touchcancel="onEdgeSwipeTouchCancel"
+      @touchcancel="onStageAreaTouchCancel($event)"
     >
       <safety-zone />
 
       <view class="create-hub__nav">
-        <view v-if="taskBackVisible" class="create-hub__menu" @click="handleTaskBack">
+        <view v-if="taskBackVisible || stagePull" class="create-hub__menu" @click="handleTaskBack">
           <svg-icon name="icon-a-Chevronleft" size="22" unit="px" color="#111111" />
         </view>
         <view class="create-hub__menu" @click="handleDrawerOpen">
@@ -224,6 +224,7 @@
     <project-task-drawer
       ref="drawerRef"
       :is-logged-in="isLoggedIn"
+      :stage-host="stagePull"
       @conversation-click="handleConversationClick"
       @pin-project="applyPinnedProject"
     />
@@ -1214,6 +1215,9 @@
       if (apiResCode(res) == SUCCESS_CODE) {
         const detail = resObject(apiResData<any>(res));
         if (detail != null && summonedExpertId.value == targetId) {
+          if (summonedExpertIcon.value.trim().length == 0) {
+            summonedExpertIcon.value = strOf(detail["icon"]);
+          }
           const typeStr = strOf(detail["type"]);
           summonedExpertType.value = typeStr.length > 0 ? typeStr : "ChatBot";
           summonedExpertEnableVersionControl.value = detail["enableVersionControl"] == 1 ? 1 : 0;
@@ -1914,6 +1918,16 @@
     callRefMethod(drawerRef.value, "open");
   }
 
+  const props = withDefaults(defineProps<{ stagePull?: boolean }>(), { stagePull: false });
+  const emit = defineEmits<{
+    "stage-close": [];
+    "stage-swipe-start": [];
+    "stage-swipe-move": [distance: number];
+    "stage-swipe-end": [distance: number, velocity: number];
+    "stage-swipe-cancel": [];
+  }>();
+  const stagePull = props.stagePull == true;
+
   /** ── 首页右滑呼出抽屉 ──
       Android 系统返回手势先于页面接收物理左缘的触摸，旧 24px 边缘条在真机上
       会触发系统返回。由完整内容容器承接，包括空白区域；分类横滑单独阻断。
@@ -1924,6 +1938,10 @@
   let edgeSwipeStartY: number = 0;
   let edgeSwipeLocked: boolean = false;
   let edgeSwipeFired: boolean = false;
+  let edgeDrawerDragStarted = false;
+  let stageSwipeTracking = false;
+  let stageSwipeDistance = 0;
+  let stageSwipeStartedAt = 0;
   /** 右滑触发阈值：窗口宽 20%，下限 56px（对齐 resident-chat-shell__edge-back） */
   function edgeSwipeMinDx(): number {
     const w = rpxToPx(750);
@@ -1934,6 +1952,9 @@
   function resetEdgeSwipeGesture(): void {
     edgeSwipeTracking = false;
     edgeSwipeLocked = false;
+    edgeDrawerDragStarted = false;
+    stageSwipeTracking = false;
+    stageSwipeDistance = 0;
   }
 
   function fireEdgeSwipeOpen(): void {
@@ -1963,17 +1984,58 @@
     edgeSwipeTracking = true;
     edgeSwipeStartX = t.screenX;
     edgeSwipeStartY = t.screenY;
-    edgeSwipeIntent.begin(gestureTouchSlop());
+    // 鸿蒙 gestureTouchSlop 为 0，1px 横漂就会锁成抽屉拖动，上滑回发现页再也抢不回来。
+    const slop = gestureTouchSlop();
+    edgeSwipeIntent.begin(stagePull && slop < 8 ? 8 : slop);
+    stageSwipeStartedAt = Date.now();
   }
 
   function onEdgeSwipeTouchCancel(): void {
-    const drawer = drawerRef.value as ComponentPublicInstance | null;
-    if (drawer != null) drawer.$callMethod("endOpenDrag", true);
+    if (stageSwipeTracking) emit("stage-swipe-cancel");
+    if (edgeDrawerDragStarted) {
+      const drawer = drawerRef.value as ComponentPublicInstance | null;
+      if (drawer != null) drawer.$callMethod("endOpenDrag", true);
+    }
     resetEdgeSwipeGesture();
+  }
+
+  /** 按最终上滑位移收起任务层。会话页在原生把 move 吃掉时也走这条。 */
+  function commitStageSwipeUp(distance: number): void {
+    const elapsed = Math.max(1, Date.now() - stageSwipeStartedAt);
+    if (!stageSwipeTracking) emit("stage-swipe-start");
+    emit("stage-swipe-move", distance);
+    emit("stage-swipe-end", distance, (distance * 1000) / elapsed);
+    resetEdgeSwipeGesture();
+  }
+
+  /** 模板 touchcancel。鸿蒙上滑常在这里结束，不再把后续 move 交回来。
+   *  位移已经向上就直接收起，对齐会话页 Android 的 cancel 补判。 */
+  function onStageAreaTouchCancel(e: any): void {
+    // #ifdef APP-HARMONY
+    if (stagePull && !edgeDrawerDragStarted && e != null) {
+      const event = e as UniTouchEvent;
+      let dx = 0;
+      let swipeUp = stageSwipeDistance;
+      const touches = event.changedTouches != null && event.changedTouches.length > 0 ? event.changedTouches : event.touches;
+      if (touches != null && touches.length > 0 && touches[0] != null) {
+        dx = touches[0].screenX - edgeSwipeStartX;
+        swipeUp = Math.max(swipeUp, Math.max(0, edgeSwipeStartY - touches[0].screenY));
+      }
+      if (swipeUp >= 8 && Math.abs(dx) <= swipeUp * 1.2) {
+        commitStageSwipeUp(Math.max(swipeUp, 110));
+        return;
+      }
+      if (!stageSwipeTracking) return;
+    }
+    // #endif
+    onEdgeSwipeTouchCancel();
   }
 
   function onGuideScroll(): void {
     // 原生列表已经滚动，本轮不再让外层抽屉竞争触摸。
+    // 任务层上滑回发现页时，引导列表的滚动事件不能拆掉这次手势：
+    // 鸿蒙会在位移还没过上滑阈值时就派 scroll。
+    if (stagePull || stageSwipeTracking) return;
     if (!edgeSwipeLocked) resetEdgeSwipeGesture();
   }
 
@@ -1984,6 +2046,8 @@
     if (e == null) return;
     const event = e as UniTouchEvent;
     if (event.touches == null || event.touches.length != 1) {
+      // 鸿蒙偶发空 touches。上滑回发现页要留到 touchend，不能在这里拆掉手势。
+      if (stagePull) return;
       onEdgeSwipeTouchCancel();
       return;
     }
@@ -1993,15 +2057,42 @@
     }
     const dx = t.screenX - edgeSwipeStartX;
     const dy = t.screenY - edgeSwipeStartY;
+    if (stagePull) {
+      const up = Math.max(0, -dy);
+      // 已经锁成右滑时，手指明显改向上就交回 Stage，避免抽屉的 0s/0ms 过渡把上滑吃掉。
+      if (stageSwipeTracking || (up > 8 && up > Math.abs(dx) * 1.2)) {
+        if (edgeDrawerDragStarted) {
+          const drawer = drawerRef.value as ComponentPublicInstance | null;
+          if (drawer != null) drawer.$callMethod("endOpenDrag", true);
+          edgeDrawerDragStarted = false;
+        }
+        edgeSwipeLocked = false;
+        if (!stageSwipeTracking) {
+          stageSwipeTracking = true;
+          emit("stage-swipe-start");
+        }
+        stageSwipeDistance = up;
+        emit("stage-swipe-move", up);
+        // 鸿蒙上 preventDefault 会让原生把后续 move 收成 touchcancel，上滑因此断掉。
+        // 会话页也只在 Android 拦截默认滚动。
+        // #ifndef APP-HARMONY
+        event.preventDefault();
+        event.stopPropagation();
+        // #endif
+        return;
+      }
+    }
     if (edgeSwipeLocked != true) {
       const intent = edgeSwipeIntent.move(dx, dy);
       if (intent == 0) return;
       // 纵向一旦确认，本次触摸不再转成横向。
+      // 鸿蒙容差为 0 时，未过 8px 的上滑不能 reset，否则后面的 move 全部丢失。
       if (intent == -1 || dx < 0) {
+        if (stagePull && Math.abs(dx) <= Math.abs(dy) * 1.2) return;
         resetEdgeSwipeGesture();
         return;
       }
-      if (dx > 0 && intent == 1) {
+      if (dx > 0 && intent == 1 && (!stagePull || (dx > 8 && dx > Math.abs(dy) * 1.2))) {
         edgeSwipeLocked = true;
       } else {
         return;
@@ -2009,19 +2100,43 @@
     }
     event.preventDefault();
     event.stopPropagation();
-    if (!isLoggedIn.value) {
+    if (!edgeDrawerDragStarted && !isLoggedIn.value) {
       if (dx >= edgeSwipeMinDx()) fireEdgeSwipeOpen();
       return;
     }
     const drawer = drawerRef.value as ComponentPublicInstance | null;
     if (drawer != null) {
-      drawer.$callMethod("beginOpenDrag");
+      if (!edgeDrawerDragStarted) {
+        drawer.$callMethod("beginOpenDrag");
+        edgeDrawerDragStarted = true;
+      }
       drawer.$callMethod("updateOpenDrag", dx);
     }
   }
 
   function onEdgeSwipeTouchEnd(e: any): void {
-    if (edgeSwipeTracking && edgeSwipeLocked && isLoggedIn.value) {
+    if (stageSwipeTracking) {
+      const elapsed = Math.max(1, Date.now() - stageSwipeStartedAt);
+      emit("stage-swipe-end", stageSwipeDistance, (stageSwipeDistance * 1000) / elapsed);
+      resetEdgeSwipeGesture();
+      return;
+    }
+    // 鸿蒙：中间 move 可能被原生吃掉，或先被误锁成抽屉。松手时按最终位移补判。
+    // #ifdef APP-HARMONY
+    if (stagePull && !edgeDrawerDragStarted && e != null) {
+      const event = e as UniTouchEvent;
+      const touches = event.changedTouches;
+      if (touches != null && touches.length > 0 && touches[0] != null) {
+        const dx = touches[0].screenX - edgeSwipeStartX;
+        const swipeUp = Math.max(0, edgeSwipeStartY - touches[0].screenY);
+        if (swipeUp >= 110 && Math.abs(dx) <= swipeUp * 1.2) {
+          commitStageSwipeUp(swipeUp);
+          return;
+        }
+      }
+    }
+    // #endif
+    if (edgeDrawerDragStarted) {
       const drawer = drawerRef.value as ComponentPublicInstance | null;
       if (drawer != null) {
         const event = e as UniTouchEvent;
@@ -2220,6 +2335,7 @@
   // ════════════════ 8. 生命周期 ════════════════
 
   onMounted(() => scheduleRecommendWidthMeasure(0));
+  onHide((): void => { onEdgeSwipeTouchCancel(); });
   onResize((_event: OnResizeOptions): void => scheduleRecommendWidthMeasure(0));
   onUnmounted(() => {
     if (recommendWidthMeasureTimer != 0) clearTimeout(recommendWidthMeasureTimer);
@@ -2241,15 +2357,33 @@
 
   const taskBackVisible = ref<boolean>(false);
   function handleTaskBack(): void {
+    if (stagePull) {
+      emit("stage-close");
+      return;
+    }
     uni.navigateBack({ delta: 1 });
   }
 
   onShow(() => {
+    if (stagePull) {
+      taskBackVisible.value = true;
+      scheduleRecommendWidthMeasure(0);
+      loadDefaultAgentEntry();
+      loadChatboxNav();
+      loadSpaces();
+      void refreshLoginStateAndDrawer();
+      return;
+    }
     taskBackVisible.value = getCurrentPages().length > 1;
     scheduleRecommendWidthMeasure(0);
     uni.hideLoading();
     applyTabBarI18n();
 
+    const pendingProject = appGlobalState.pendingPinnedProject;
+    if (pendingProject != null) {
+      appGlobalState.pendingPinnedProject = null;
+      applyPinnedProject(pendingProject);
+    }
     // 处理首页上框的智能体
     const pendingTargetId = appGlobalState.pendingHomeAgentTargetId;
     if (pendingTargetId > 0) {
@@ -2285,6 +2419,15 @@
     // #endif
   });
 
+  onMounted(() => {
+    if (!stagePull) return;
+    taskBackVisible.value = true;
+    loadDefaultAgentEntry();
+    loadChatboxNav();
+    loadSpaces();
+    void refreshLoginStateAndDrawer();
+  });
+
   // 再点已激活的任务 tab（common-tab-bar 派发）：失败空白态即重试；已有内容静默刷新
   // （force 重拉，旧数据在位直到新数据落地，不闪加载态）
   onRetap((): void => {
@@ -2292,6 +2435,7 @@
   });
 
   onBackPress((_options: OnBackPressOptions): boolean => {
+    if (stagePull) return false;
     if (closeTopPopup()) return true;
     // #ifdef APP-IOS
     return handleResidentChatBackPress();

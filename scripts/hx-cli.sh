@@ -55,18 +55,10 @@ cli_kind=""
 case "${1:-}:${2:-}" in
   launch:app-android)
     bash "$SCRIPT_DIR/patch-hx-android-base-appid.sh"
-    HX_LAUNCHER_MAIN="${HX_APP_ROOT:-/Applications/HBuilderX.app/Contents/HBuilderX}/plugins/launcher/out/main.js"
-    # 兼容三种状态：本仓补丁版（/www/manifest.json）、HX 5.26+ 上游自修版（www/manifest.json）、未修版（报错）
-    if ! grep -qF 'getZipEntriesFile)(t,"/www/manifest.json")' "$HX_LAUNCHER_MAIN" 2>/dev/null \
-      && ! grep -qF 'getZipEntriesFile)(t,"www/manifest.json")' "$HX_LAUNCHER_MAIN" 2>/dev/null; then
-      echo "[hx-cli] 错误：HBuilderX 自定义基座 appid 补丁未生效，Android 可能提示「未检测到应用资源」。" >&2
-      echo "[hx-cli] 请完全退出 HBuilderX 后重试；若仍失败见 scripts/patch-hx-android-base-appid.sh" >&2
-      exit 1
-    fi
     ;;
 esac
 case "${1:-}:${2:-}" in
-  launch:app-*|publish:app|pack:app*)
+  launch:app-*|publish:app|publish:app-android|pack:app*)
     hx_run "$SCRIPT_DIR/generate-app-privacy-policy.mjs"
     hx_run "$SCRIPT_DIR/prepare-offline-h5.mjs"
     hx_run "$SCRIPT_DIR/prepare-voip-media.mjs"
@@ -99,9 +91,10 @@ if [[ -n "$cli_kind" && $cli_status -eq 0 ]]; then
         exit 1
       fi
       ;;
-    publish:app)
-      # appResource 发行产物在 unpackage/resources/app-*（iOS/Android 各一份）
-      for d in "$ROOT_DIR"/unpackage/resources/app-*/static/app/offline-h5; do
+    publish:app|publish:app-android)
+      resource_platform=app-android
+      [[ "$cli_kind" != publish:app ]] || resource_platform='app-*'
+      for d in "$ROOT_DIR"/unpackage/resources/$resource_platform/*/www/static/app/offline-h5; do
         [[ -d "$d" ]] && verify_targets+=("$d")
       done
       ;;

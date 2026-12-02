@@ -30,6 +30,9 @@
       @plus-tap="openAddDrawer"
       @plus-rect="onHeaderPlusMeasured"
     />
+    <!-- #ifdef APP-ANDROID -->
+    <incoming-call-setup-hint />
+    <!-- #endif -->
     <view class="im-body">
         <!-- loading 喂首拉加载态（convInitialLoading）而非在途标志 convLoading：
              空表后的静默刷新不回闪「加载中」，首拉前的间隙帧也不闪「暂无消息」 -->
@@ -75,7 +78,9 @@
          气泡根 @touchstart/.touchend/.touchcancel 三阶段全断冒泡（气泡内不算点外——
          add-menu-drawer 同款，漏断 touchend 会让页面吞击守卫拿旧起点误判滑动、白吞
          item click），同手势补发的 click 全吞（rowMenuTouchSwallowed）防误进会话/
-         误触入口；Android 返回先关浮层；列表滚动随浮层锁死（direction=none）。
+         误触入口；Android 返回先关浮层；列表滚动随浮层锁死（direction=none；
+         ★鸿蒙例外——平台不支持运行期切 direction，切了会让列表跳回顶部并连带
+         收层，见 conv-list-pane 的 ROW_MENU_LOCK_SCROLL）。
          底部导航：MP 原生 tabBar / 其余 common-tab-bar，切页时由 onHide 收起浮层 -->
     <!-- 飞书式压暗蒙层条 + 行旁锚定气泡：已抽为 row-menu-pop 组件（Stage 2），显隐/
          定位/操作项经 props 下发，收层请求与操作分发经 mask-close/act-tap 上抛 -->
@@ -158,6 +163,9 @@
   import RowMenuPop from "./components/row-menu-pop.uvue";
   import ImHeaderTabs from "./components/im-header-tabs.uvue";
   import ConvListPane from "./components/conv-list-pane.uvue";
+  // #ifdef APP-ANDROID
+  import IncomingCallSetupHint from "@/features/voip/components/incoming-call-setup-hint.uvue";
+  // #endif
   import {
     beginPartnerVoiceDrag,
     endPartnerVoiceDrag,
@@ -212,8 +220,8 @@
   import { readCachedDefaultAgentName, readCachedTenantConfig, readDefaultAgentPrompts, readDefaultIMAgentId, resolveDefaultIMAgentId, resolveDefaultIMAgentName, cacheDefaultAgentName } from "@/utils/tenantAgentConfig";
   import type { RequestResponse } from "@/types/interfaces/request";
   import { apiResCode, apiResData } from "@/utils/apiResponse";
-  import { refreshImUnreadBadge, clearImUnreadBadge } from "@/utils/imUnreadBadge";
-  import { consumeConvReadMark } from "@/utils/im/imConvReadLocal";
+  import { refreshImUnreadBadge, scheduleTabImUnreadBadge, clearImUnreadBadge } from "@/utils/imUnreadBadge";
+  import { consumeConvReadMark, IM_CONV_READ_LOCAL, unreadAfterConvRead, unreadAfterLocalView } from "@/utils/im/imConvReadLocal";
   // 伙伴页列表缓存（SWR）：进页先水合缓存秒出，网络回包整表替换后回写
   import {
     clearImListCache,
@@ -228,13 +236,14 @@
     saveImSpacesCache,
   } from "@/utils/im/imListCache";
   // 会话草稿（微信式）：聊天页未发文案，列表摘要行显示「[草稿]xxx」
-  import { chatDraftHasContent, chatDraftRecency, chatDraftsVersion, getChatDraftConversationMetas } from "@/utils/im/chatDrafts";
+  import { CHAT_DRAFTS_CHANGED, chatDraftHasContent, chatDraftRecency, chatDraftsVersion, getChatDraftConversationMetas } from "@/utils/im/chatDrafts";
   import { initImWsClient, stopImWsClient } from "@/utils/im/imWsClient";
   import { isWorkCommercialBlockedSync, resolveWorkCommercialBlocked } from "@/utils/workCommercial";
   import eventBus from "@/utils/eventBus";
   import { getImSessionStamp, IM_SESSION_CLEARED } from "@/utils/im/imSessionScope";
   import { getCachedMyInfo, setCachedMyInfo } from "@/utils/im/myInfoCache";
   import { setCachedChatRecords } from "@/utils/im/imChatCache";
+  import { contactNameCacheRevision } from "@/utils/im/contactNameCache";
 
   import { isAuthProtectedFileUrl, releaseDisplayImageUrl } from "@/utils/authProtectedFileUrl";
   import { isAppInBackground } from "@/utils/appLifecycle";
@@ -1095,6 +1104,8 @@
     }
     // unreadCount：服务端没算时键整个不存在（非 0），整表刷新下只能按 0 展示。
     row.unreadCount = readNumber(obj, "unreadCount", 0);
+    row.lastMsgSeq = readNumber(obj, "lastMsgSeq", 0);
+    row.unreadCount = unreadAfterLocalView(row.convId, row.unreadCount, row.lastMsgSeq);
     row.lastMsgAt = readNumber(obj, "lastMsgAt", 0);
     // memberCount：群聊行在智联录「我的群组」里展示
     row.memberCount = readNumber(obj, "memberCount", 0);
@@ -1748,6 +1759,92 @@
     scheduleCurrentConvRowsIcons(conversations.value, convRevision);
   }
 
+  // ===== 联系人展示名索引（单聊会话行标题 / 进会话 name 入参的数据源）=====
+  // 消息页不挂通讯录，但会话行标题要「备注 > 昵称 > 账号」——索引只在智联录/资料页
+  // 的通讯录回包里建立，纯内存。冷启不补的话（杀进程重开）行标题与进会话的 name
+  // 都回落会话接口的 peerName（不含备注），改过的备注要等进智联录才恢复。做法对齐
+  // 列表本身：先用通讯录缓存水合（智联录/资料页/本页回写），再静默拉一次整表刷新。
+  let contactNamesHydrateSession = "";
+  let contactNamesRemoteSession = "";
+  let contactNamesRemoteSyncing = false;
+
+  /** 通讯录条目 → 展示名索引行（只取 rebuildContactNameIndex 需要的三字段）。 */
+  function readContactNameRow(obj: UTSJSONObject): ImContactRow {
+    const row = new ImContactRow();
+    row.userId = readString(obj, "userId");
+    row.displayName = readString(obj, "displayName");
+    row.remark = readString(obj, "remark");
+    return row;
+  }
+
+  /** 水合通讯录缓存建索引（本会话水合过则跳过）：索引变化且已有会话行时换行身份
+   *  重渲标题。 */
+  function hydrateContactNamesFromCache(): void {
+    if (workGateBlocked.value) return;
+    if (messagePageDisposed || messagePageSession != getImSessionStamp()) return;
+    const stamp = getImSessionStamp();
+    if (contactNamesHydrateSession == stamp) return;
+    contactNamesHydrateSession = stamp;
+    const cached = readImContactsCache();
+    if (cached == null) return;
+    const list: ImContactRow[] = [];
+    for (let i = 0; i < cached.items.length; i++) {
+      if (readNumber(cached.items[i], "status", 1) != 1) continue;
+      const row = readContactNameRow(cached.items[i]);
+      if (row.userId.length > 0) list.push(row);
+    }
+    if (list.length == 0) return;
+    // 隐藏期不整表替换（同 onHide 口径）：索引版本号已 bump，回页 onShow 自会重建
+    if (rebuildContactNameIndex(list) && conversations.value.length > 0 && messagePageVisible && !isAppInBackground()) {
+      conversations.value = cloneConvRows(conversations.value);
+    }
+  }
+
+  /** 通讯录整表刷新（每会话成功一次；失败下次 onShow 重试）：重建展示名索引 +
+   *  回写通讯录缓存（智联录与冷启水合共用同一份）。force=WS 联系人更新事件驱动，
+   *  突破「每会话一次」（跨端改备注要即时生效）。 */
+  async function loadContactNames(force: boolean): Promise<void> {
+    if (contactNamesRemoteSyncing) return;
+    // 隐藏页不发包（口径同整表刷新调度）：回页 onShow 再试
+    if (!messagePageVisible || isAppInBackground()) return;
+    if (workGateBlocked.value || workGatePending.value) return;
+    if (messagePageDisposed || messagePageSession != getImSessionStamp()) return;
+    if (!force && contactNamesRemoteSession == getImSessionStamp()) return;
+    if (!hasLoginSession()) {
+      // App / 小程序 token 缺失即纯匿名，不发包；H5 放行请求由 4010 兜底
+      //（口径同智联录 loadContacts）
+      // #ifndef H5 || WEB
+      return;
+      // #endif
+    }
+    contactNamesRemoteSyncing = true;
+    try {
+      const res = await apiImContacts();
+      contactNamesRemoteSyncing = false;
+      if (messagePageDisposed || messagePageSession != getImSessionStamp()) return;
+      if (apiResCode(res) != SUCCESS_CODE) return;
+      const dataRaw = apiResData<any>(res);
+      const dataObj = dataRaw != null ? (dataRaw as UTSJSONObject) : null;
+      const itemsRaw = dataObj == null ? null : dataObj["items"];
+      if (itemsRaw == null) return;
+      const items = itemsRaw as UTSJSONObject[];
+      const list: ImContactRow[] = [];
+      for (let i = 0; i < items.length; i++) {
+        if (readNumber(items[i], "status", 1) != 1) continue;
+        const row = readContactNameRow(items[i]);
+        if (row.userId.length > 0) list.push(row);
+      }
+      contactNamesRemoteSession = getImSessionStamp();
+      saveImContactsCache(res);
+      // 回包期间可能已切走/退后台：索引照更，行重建留给回页 onShow 的版本号比对
+      if (rebuildContactNameIndex(list) && conversations.value.length > 0 && messagePageVisible && !isAppInBackground()) {
+        conversations.value = cloneConvRows(conversations.value);
+      }
+    } catch (_error) {
+      contactNamesRemoteSyncing = false;
+    }
+  }
+
   /** 触发服务端默认智能体补建（DEV-325 挂在 whoami 尾部的异步旁路：加联系人+建会话
    *  置顶+发默认消息，ensure 语义幂等）。App 端 whoami 只挂在 chat 页 onLoad，新账号
    *  伙伴页空、无会话可进 ⇒ 那条触发链断裂——在此补一脚对齐 PC web「每次进 IM 必调」。
@@ -1896,10 +1993,14 @@
     refreshPullEntryAgent();
     // 先水合再首拉：缓存命中秒出列表（加载态直接进静默刷新语义），网络照常整表替换
     //（onShow 复查可能已抢先解锁并补拉过：loadXxx 自带 loading 去重，水合已有数据早退，重复调用无害）
+    // ★展示名索引先于会话行水合：行标题渲染时即按备注取名，不闪昵称
+    hydrateContactNamesFromCache();
     hydrateConversationsFromCache();
     loadConversations();
-    // ★不再拉通讯录/群组/团队：智联录已是独立 tab（pages/union-record），由
-    //   union-record-content 自己 hydrate + load，这里多发请求无人消费。
+    // 通讯录整表（仅展示名索引用，每会话一次）：消息页虽不挂通讯录，但单聊行标题与
+    // 进会话的 name 入参取自此索引——冷启不拉就只能显示会话接口的 peerName（无备注）。
+    // 群组/团队仍归智联录自己 hydrate + load。
+    loadContactNames(false);
     // 默认智能体补建触发（fire-and-forget，不消费响应）：异步补建赶不上首拉属预期，
     // 靠 WS 推送（ImConversationUpdated/ImContactUpdated 已订阅）或下次回页刷新出现
     pingWhoamiForAgentProvision();
@@ -1912,6 +2013,7 @@
   // 行/tab/入口上会误进聊天页、误开弹层。页面级记录触摸位移，超阈值时短暂置吞击标志，
   // click 处理器首行用 pageTapSwallowed() 拦截（50ms 后自动失效，不影响后续正常点击）；
   // iOS 滑动不派生 click，守卫恒不触发，已验证交互零影响。
+  let voiceDragToken = 0;
   let pageTouchStartX = 0;
   let pageTouchStartY = 0;
   /** 上次页面级 touchstart 时刻：冒泡去重用（见 handlePageTouchStart）。 */
@@ -1962,8 +2064,9 @@
       closeRowMenu();
       rowMenuTouchSwallowed = touchingRowPending.length == 0;
     }
+    voiceDragToken = 0;
     if (!menuWasOpen && !addDrawerVisible.value && !workGateBlocked.value && !workGatePending.value) {
-      beginPartnerVoiceDrag(e.touches[0].screenX, e.touches[0].screenY);
+      voiceDragToken = beginPartnerVoiceDrag(e.touches[0].screenX, e.touches[0].screenY);
     }
   }
 
@@ -2006,7 +2109,7 @@
     const endEvent = eventValue as UniTouchEvent;
     const endX = endEvent.changedTouches != null && endEvent.changedTouches.length > 0 ? endEvent.changedTouches[0].screenX : -1;
     const endY = endEvent.changedTouches != null && endEvent.changedTouches.length > 0 ? endEvent.changedTouches[0].screenY : -1;
-    endPartnerVoiceDrag(endX, endY);
+    endPartnerVoiceDrag(endX, endY, voiceDragToken);
     const claimed = takePartnerVoiceClaim();
     // 手势活跃窗口收尾（问题2）：400ms 后复位（盖住 swiper 300ms 切页动画尾部）；
     // 无条件 arm（finishPageTouch 对位移≤10px 的点按提前 return，不能放它里面）
@@ -2031,7 +2134,7 @@
     const endEvent = eventValue as UniTouchEvent;
     const endX = endEvent.changedTouches != null && endEvent.changedTouches.length > 0 ? endEvent.changedTouches[0].screenX : -1;
     const endY = endEvent.changedTouches != null && endEvent.changedTouches.length > 0 ? endEvent.changedTouches[0].screenY : -1;
-    endPartnerVoiceDrag(endX, endY);
+    endPartnerVoiceDrag(endX, endY, voiceDragToken);
     armPageTouchIdleClear();
     finishPageTouch(eventValue);
   }
@@ -2821,6 +2924,8 @@
    *  通讯录列表由智联录页自己维护。 */
   function handleContactRequestResolved(): void {
     loadConversations();
+    // 同意/拒绝后底栏「智联录」角标随服务端待处理申请数重算（同一 unread-total 响应）
+    refreshImUnreadBadge();
   }
 
   /** 点击「新的伙伴申请」：弹底部申请详情卡片（理由全文 + 同意/拒绝）。 */
@@ -3331,6 +3436,17 @@
     }
     convRevision += 1;
     scheduleConvRefresh();
+    // 隐藏列表也要记住新消息水位，避免迟到的旧已读回包清掉新消息。
+    const previousRow = findConvRowById(convId);
+    const receivedSeq = readNumber(obj, "seq", 0);
+    if (previousRow != null && receivedSeq > previousRow.lastMsgSeq) {
+      const rowIndex = conversations.value.indexOf(previousRow);
+      if (rowIndex >= 0) {
+        const latestRow = cloneConvRow(previousRow);
+        latestRow.lastMsgSeq = receivedSeq;
+        conversations.value.splice(rowIndex, 1, latestRow);
+      }
+    }
     if (!messagePageVisible || isAppInBackground()) return;
     const existing = findConvRowById(convId);
     const sendTime = readNumber(obj, "sendTime", 0);
@@ -3399,30 +3515,57 @@
       const idx = conversations.value.indexOf(existing);
       if (idx >= 0) {
         const updated = cloneConvRow(existing);
-        updated.unreadCount = unread;
-        conversations.value.splice(idx, 1, updated);
+        // 通知也携带会话高度：迟到帧不能覆盖更高水位；未知高度只触发权威刷新。
+        const incomingSeq = readNumber(obj, "lastMsgSeq", 0);
+        if (incomingSeq <= 0 || incomingSeq < existing.lastMsgSeq) return;
+        updated.lastMsgSeq = incomingSeq;
+        updated.unreadCount = unreadAfterLocalView(convId, unread, incomingSeq);
+        const rows = conversations.value.slice();
+        rows.splice(idx, 1, updated);
+        conversations.value = rows;
       }
     }
 
   }
 
-  /** 消费本端 read 标记（imConvReadLocal）：read 回包 unreadCleared 本地清行角标。
-   *  来源端收不到自己的 CONV_UNREAD 帧（deviceId 排除），后端回显 unreadCleared 就是
-   *  为来源端本地清红点设计的；行口径含免打扰，advanced=true 时置 0/按量减恒对，
-   *  权威值由 onShow 300ms 去抖的 loadConversations 回包覆盖纠正。
-   *  克隆换身份仅重渲该行（同 handleImConvUnread 机制，不吃整表重排）。 */
+  /** 已读回包立即更新列表，不依赖返回页面与网络回包的先后顺序。 */
   function applyPendingConvReadMark(): void {
-    const mark = consumeConvReadMark();
-    if (mark == null) return;
-    if (!mark.caughtUp && mark.cleared <= 0) return;
-    const existing = findConvRowById(mark.convId);
-    if (existing == null || existing.unreadCount <= 0) return;
-    const idx = conversations.value.indexOf(existing);
-    if (idx < 0) return;
-    const updated = cloneConvRow(existing);
-    updated.unreadCount = mark.caughtUp ? 0 : Math.max(0, existing.unreadCount - mark.cleared);
-    conversations.value.splice(idx, 1, updated);
+    if (messagePageDisposed || messagePageSession != getImSessionStamp()) return;
+    let mark = consumeConvReadMark("message");
+    let changed = false;
+    const rows = conversations.value.slice();
+    while (mark != null) {
+      const targetConvId = mark.convId;
+      const idx = rows.findIndex((row: ImConvRow): boolean => row.convId == targetConvId);
+      const existing = idx >= 0 ? rows[idx] : null;
+      if (existing != null && existing.unreadCount > 0) {
+        if (idx >= 0) {
+          const updated = cloneConvRow(existing);
+          updated.unreadCount = unreadAfterConvRead(mark, existing.unreadCount, existing.lastMsgSeq);
+          rows.splice(idx, 1, updated);
+        }
+      }
+      changed = true;
+      mark = consumeConvReadMark("message");
+    }
+    // 返回列表时即使一次性通知已被隐藏页消费，也重新应用持续保存的已查看水位。
+    for (let i = 0; i < rows.length; i++) {
+      const existing = rows[i];
+      const unread = unreadAfterLocalView(existing.convId, existing.unreadCount, existing.lastMsgSeq);
+      if (unread == existing.unreadCount) continue;
+      const updated = cloneConvRow(existing);
+      updated.unreadCount = unread;
+      rows.splice(i, 1, updated);
+      changed = true;
+    }
+    if (changed) {
+      // 同时换数组与行对象，确保跨 conv-list-pane / conv-row-item 的属性更新落到原生渲染。
+      conversations.value = rows;
+      convRevision += 1;
+      scheduleConvRefresh();
+    }
   }
+  const onLocalConvRead = (_payload: any): void => { applyPendingConvReadMark(); };
 
   function handleImConvUpdated(payload: any): void {
     if (payload == null) {
@@ -3455,16 +3598,32 @@
   }
 
   function handleImContactUpdated(_payload: any): void {
-    // 通讯录已归智联录页维护；本页只关心它带来的会话标题/会话行变化，
-    // 重拉会话列表即可（服务端 peerName 已按备注/昵称算好）。
+    // 通讯录表本身归智联录维护；本页只关心它带来的会话行变化：重拉会话列表
+    //（对方昵称/头像等）+ 强制刷新展示名索引（对方在别的端改了我方备注，会话接口
+    //  peerName 不含备注，只靠会话回包拿不到新名）。
     if (!messagePageVisible || isAppInBackground()) return;
     loadConversations();
+    loadContactNames(true);
+  }
+
+  /**
+   * 本端在会话页发送成功（chat-view 的 replaceByClientMsgId 广播，客户端本地事件）：
+   * 服务端 MSG_RECV 只发给对端，发送端收不到自己的消息帧——会话行的 lastMsgDigest/
+   * lastMsgAt/排位不会自己变，从会话页返回后一直停在对方上一条。这里按 WS 帧同款
+   * 路径补一次静默刷新：可见时 500ms 去抖重拉 /conversations；隐藏（被会话页盖住）
+   * 时 scheduleConvRefresh 只记 convRefreshOwed，回页 onShow 消费并立即拉，不必
+   * 等用户切 tab 才看到刚发出的消息。
+   */
+  function handleImMessageSent(_payload: any): void {
+    convRevision += 1;
+    scheduleConvRefresh();
   }
 
   // ★App-Android(UTS→Kotlin) 裸函数引用传 eventBus.on 绑不上回调（编译产物原样
   // 透传函数名，运行时不成立，订阅静默失效——列表页不实时的直接原因；App.uvue/
   // imUnreadBadge 的箭头包装形态真机验证有效）。必须箭头包装；on/off 须同一引用，
   // 故存为具名 const（现写箭头字面量是不同引用，off 将匹配失败造成泄漏）。
+  const onImMessageSent = (payload: any): void => { handleImMessageSent(payload); };
   const onImMessagesSynced = (payload: any): void => { handleImMessagesSynced(payload); };
   const onImMessageReceived = (payload: any): void => { handleImMessageReceived(payload); };
   const onImMessageRevoked = (payload: any): void => { handleImMessageRevoked(payload); };
@@ -3508,7 +3667,9 @@
     // 里补跑——联系人原本就随页面首拉，供智联录角标与展示名索引）
     initWorkGate();
     eventBus.on(IM_SESSION_CLEARED, onImSessionCleared);
+    eventBus.on(IM_CONV_READ_LOCAL, onLocalConvRead);
     // 订阅 IM WS 事件
+    eventBus.on(`${EVENT_TYPE.ImMessageSent}`, onImMessageSent);
     eventBus.on(`${EVENT_TYPE.ImMessagesSynced}`, onImMessagesSynced);
     eventBus.on(`${EVENT_TYPE.ImMessageReceived}`, onImMessageReceived);
     eventBus.on(`${EVENT_TYPE.ImMessageRevoked}`, onImMessageRevoked);
@@ -3523,6 +3684,37 @@
   let showRefreshTimer = 0;
   /** 草稿版本快照（onHide 记录；-1=无快照，回退为现状必重建）。 */
   let draftsVersionAtHide = -1;
+  /** 联系人展示名索引版本快照（onHide 记录）：隐藏期间资料页/智联录改备注会
+   *  bump 索引版本，回页据此换行身份让会话行标题重求值（displayConvName 读模块
+   *  级索引，行组件按 conv 对象身份跳过重渲染）。-1=无快照，首帧不比对。 */
+  let convNameRevisionAtHide = -1;
+
+  /** 草稿变更广播的整表重建（背层 Stage 会话关闭不经过本页 onShow，光靠 onHide/onShow
+   *  的版本比对拿不到通知）：可见时去抖重建一次，规则与 onShow 的草稿分支同一套
+   *  （深克隆 + 草稿浮顶重排，行组件靠行对象身份变化重渲染）。手势窗口内顺延。 */
+  let draftRowRefreshTimer = 0;
+  function scheduleDraftRowRefresh(): void {
+    if (draftRowRefreshTimer != 0) clearTimeout(draftRowRefreshTimer);
+    draftRowRefreshTimer = setTimeout(() => {
+      draftRowRefreshTimer = 0;
+      if (messagePageDisposed || !messagePageVisible || isAppInBackground()) return;
+      if (pageTouchActive) {
+        scheduleDraftRowRefresh();
+        return;
+      }
+      if (chatDraftsVersion() == draftsVersionAtHide) return;
+      if (!convLoaded.value) return;
+      conversations.value = reorderConvRows(mergeDraftConversationRows(cloneConvRows(conversations.value)));
+      assignConvFallbacks(conversations.value);
+      // 同步快照：回页 onShow 不必再为同一批变更重复整表重建
+      draftsVersionAtHide = chatDraftsVersion();
+    }, 220);
+  }
+  function onChatDraftsChanged(): void {
+    scheduleDraftRowRefresh();
+  }
+  // 草稿写入广播（chatDrafts.setChatDraft 派发）：背层 Stage 会话的草稿变更只能靠它即时上屏
+  uni.$on(CHAT_DRAFTS_CHANGED, onChatDraftsChanged);
 
   function scheduleShowRefresh(): void {
     if (showRefreshTimer != 0) clearTimeout(showRefreshTimer);
@@ -3544,6 +3736,12 @@
 
   onUnload((): void => {
     eventBus.off(IM_SESSION_CLEARED, onImSessionCleared);
+    eventBus.off(IM_CONV_READ_LOCAL, onLocalConvRead);
+    uni.$off(CHAT_DRAFTS_CHANGED, onChatDraftsChanged);
+    if (draftRowRefreshTimer != 0) {
+      clearTimeout(draftRowRefreshTimer);
+      draftRowRefreshTimer = 0;
+    }
     // 浮层开着时卸载：收起浮层（注销返回拦截经 watch）
     closeRowMenu();
     cancelRowLongPress();
@@ -3562,6 +3760,7 @@
     if (pageTouchIdleTimer != 0) clearTimeout(pageTouchIdleTimer);
     if (pageTouchHardTimer != 0) clearTimeout(pageTouchHardTimer);
     // 注销 IM WS 事件订阅（避免页面销毁后泄漏）
+    eventBus.off(`${EVENT_TYPE.ImMessageSent}`, onImMessageSent);
     eventBus.off(`${EVENT_TYPE.ImMessagesSynced}`, onImMessagesSynced);
     eventBus.off(`${EVENT_TYPE.ImMessageReceived}`, onImMessageReceived);
     eventBus.off(`${EVENT_TYPE.ImMessageRevoked}`, onImMessageRevoked);
@@ -3579,6 +3778,8 @@
     messagePageVisible = false;
     // 草稿脏标记快照（问题1）：回页时版本号未变则跳过同步整表重建
     draftsVersionAtHide = chatDraftsVersion();
+    // 联系人展示名索引快照：回页时版本号变了才重建会话行（资料页改完备注）
+    convNameRevisionAtHide = contactNameCacheRevision();
     if (convRefreshTimer != 0) clearTimeout(convRefreshTimer);
     convRefreshTimer = 0;
     // 隐藏期不再整表替换（问题1/3）：挂起的图标表与 onShow 去抖刷新 timer 一并
@@ -3603,7 +3804,7 @@
     syncNativeTabBarState();
     messagePageVisible = true;
     setCurrentPageNavigationBarTitle();
-    refreshImUnreadBadge();
+    scheduleTabImUnreadBadge();
     // 本端刚读过的会话：read 回包 unreadCleared 本地清行角标（不等 300ms 去抖全量刷新）
     applyPendingConvReadMark();
     // 重读目标智能体，顺带预取它的会话。ChatView 常驻在 tab-shell 的双屏 Stage。
@@ -3618,11 +3819,14 @@
       workGateBlocked.value = false;
       initImWsClient();
       refreshImUnreadBadge();
+      hydrateContactNamesFromCache();
       hydrateConversationsFromCache();
       loadConversations();
       // 解锁也是「进 IM」：blocked 期间从未触发过补建，随首拉一并补上
       pingWhoamiForAgentProvision();
     }
+    // 通讯录整表刷新只成功一次/会话；失败（或上次被闸门/未登录挡下）随每次回页重试
+    loadContactNames(false);
     // 页面隐藏期间收到 IM 事件时，scheduleConvRefresh/refreshConvImmediately 只会
     // 记下 convRefreshOwed（隐藏页不能改整表），onHide 又会撤掉已武装的 timer。
     // 回到消息 Tab 后必须主动消费这笔欠账，否则角标已更新但会话列表仍停在旧快照。
@@ -3636,6 +3840,12 @@
       checkPartnerAppUpdate();
       return;
     }
+    // 联系人展示名索引在隐藏期间实际变化（资料页/智联录改备注、联系人整表刷新）：
+    // 会话行标题走 displayConvName 读模块级索引，行组件按 conv 对象身份跳过重渲染，
+    // 不换行身份标题不会重求值、停在旧名。回页比对版本号，变了就整表深克隆。
+    const nameRevision = contactNameCacheRevision();
+    const nameRevisionChanged = convNameRevisionAtHide >= 0 && nameRevision != convNameRevisionAtHide;
+    convNameRevisionAtHide = nameRevision;
     // 从聊天页返回且草稿确有写入（隐藏前后版本号变化）才同步整表重建：让「[草稿]xxx」
     // 即时上屏 + 按草稿态本地重排（草稿会话浮到置顶区，免等网络往返才跳动位置，
     // reorderConvRows 与网络刷新同规则）。隐藏期无草稿写入则跳过——快速切 tab 不再
@@ -3646,6 +3856,11 @@
       // 触发重渲染——浅拷只换数组身份，行组件会跳过、草稿不上屏
       conversations.value = reorderConvRows(mergeDraftConversationRows(cloneConvRows(conversations.value)));
       assignConvFallbacks(conversations.value);
+      // 记下已重建到的版本：退页 flush 的广播晚到时不必再整表重建一遍
+      draftsVersionAtHide = chatDraftsVersion();
+    } else if (nameRevisionChanged) {
+      // 草稿分支已深克隆过（标题同批重求值），这里只补「仅名字变了」的场景
+      conversations.value = cloneConvRows(conversations.value);
     }
     // 保留：兜底隐藏期异步解析的头像原地回填与相对时间刷新（50ms 后、激活首帧之外；
     // timer 回调内有手势/隐藏守卫，见 runIconTableRefresh）
@@ -3661,9 +3876,10 @@
   .im-page {
     display: flex;
     flex-direction: column;
+    flex: 1;
     height: 100%;
     position: relative;
-    background-color: #ffffff;
+    background-color: #f7f7f8;
     position: relative;
   }
 
@@ -3703,6 +3919,7 @@
   .im-body {
     flex: 1;
     min-height: 0;
+    background-color: #f7f7f8;
   }
 
   /* 列表态样式（.im-pane/.im-state/.im-foot）与行样式（.chat-item 全族等）已随
@@ -3735,12 +3952,12 @@
   page {
     height: 100%;
     overflow: hidden;
-    background-color: #ffffff;
+    background-color: #f7f7f8;
   }
   uni-page-body {
     height: 100%;
     overflow: hidden;
-    background-color: #ffffff;
+    background-color: #f7f7f8;
   }
   /* #endif */
   /* #ifdef MP-WEIXIN || MP-ALIPAY || MP-BAIDU || MP-TOUTIAO || MP-QQ || MP-LARK || MP-KUAISHOU || MP-JD */

@@ -34,6 +34,9 @@ enum NuwaxVoipCallPolicy {
         guard !terminal else { return false }
         return state == "connecting" || state == "active" || (state == "ringing" && outgoing)
     }
+    static func answerMediaType(invited: String?, requested: String?) -> String {
+        (invited == "video" && (requested == nil || requested == "video")) ? "video" : "audio"
+    }
     static func isDuplicateIncomingReport(_ error: Error) -> Bool {
         let value = error as NSError
         return value.domain == "com.apple.CallKit.error.incomingcall" && value.code == 2
@@ -49,7 +52,15 @@ enum NuwaxVoipCallPolicy {
         return !messageID.isEmpty && !callMessageID.isEmpty && messageID == callMessageID
     }
 
-    static func canDecline(reason: String, state: String) -> Bool { reason == "rejected" && state == "ringing" }
+    static func incomingExpiry(messageExpiry: Double, notificationExpiry: Double, now: Double) -> Double? {
+        guard messageExpiry.isFinite, notificationExpiry.isFinite, notificationExpiry >= 0 else { return nil }
+        let expiry = notificationExpiry == 0 ? messageExpiry : min(notificationExpiry, messageExpiry)
+        return expiry > now ? expiry : nil
+    }
+
+    static func canDecline(reason: String, state: String) -> Bool {
+        (reason == "rejected" && state == "ringing") || (reason == "busy" && ["ringing", "connecting"].contains(state))
+    }
 
     static func endReason(action: String, state: String, callee: Bool) -> String {
         if state != "ringing" { return "ended" }

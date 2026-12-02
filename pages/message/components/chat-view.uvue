@@ -46,10 +46,21 @@
              ★零绑定组件——模板不新增捕获参数（渲染 lambda 已顶 255 上限，见 utils/chatAiHint.uts） -->
         <chat-ai-hint />
       </view>
-      <!-- 右侧：语音/视频通话 + 会话详情（群聊/团队「...」进群设置页，单聊进对端资料页）。
-           通话菜单内部区分单聊直拨与群聊选人；两枚按钮共用一个分发函数，
-           避免聊天页渲染 lambda 再多捕获一个函数（Android 255 参数上限）。 -->
+      <!-- 右侧：待办、语音/视频通话、会话详情。三枚按钮共用 handleHeaderAction，
+           避免聊天页渲染 lambda 再多捕获一个函数（Android 255 参数上限）。
+           showHeaderMore：2 群/团队/智能体出待办；1 个人单聊只有通话和详情；
+           0 系统通知用同宽占位，保证标题居中。 -->
       <view v-if="showHeaderMore" class="chat-header__actions">
+        <!-- 会话顶栏待办入口暂时关闭
+        <view
+          v-if="showHeaderMore == 2"
+          class="chat-header__btn"
+          hover-class="chat-header__btn--active"
+          @click="handleHeaderAction('todo')"
+        >
+          <svg-icon name="icon-Calendar" size="20" unit="px" color="#141416" />
+        </view>
+        -->
         <view class="chat-header__btn" hover-class="chat-header__btn--active" @click="handleHeaderAction('call')">
           <svg-icon name="icon-VideoCamera" size="20" unit="px" color="#141416" />
         </view>
@@ -102,7 +113,9 @@
          ★不要在这里绑 @touchmove：原生滚动/overscroll 期间 scroll-view 内事件的 clientY 会被
          框架按滚动偏移补偿，同一根手指每帧会被本节点与页面根 view 各写一次（真实值 + 带偏移
          值），上滑收起时父层卡片就在两组距离之间来回跳（真机实测 dy 在 -220 与 -145 间交替）。
-         起手/收手仍保留在列表上（幂等，兼作原生吞事件时的兜底），move 统一由根 view 处理。 -->
+         起手/收手仍保留在列表上（幂等，兼作原生吞事件时的兜底），move 统一由根 view 处理。
+         H5 例外：scroll-view 还能滚动时会拦住冒泡，上滑收键盘改在列表上接 @touchmove.stop。
+         条件编译只能独占一行，不能再套一层注释，否则 H5 会把后续属性当成正文渲染。 -->
     <scroll-view
       id="im-chat-body"
       class="chat-body"
@@ -114,7 +127,10 @@
       @scroll="handleChatScroll"
       @scrolltoupper="handleLoadOlder"
       @click="handleBodyTap"
-      @touchstart="handleBodyTouchStart($event)"
+      @touchstart.stop="handleBodyTouchStart($event)"
+      <!-- #ifdef H5 || WEB -->
+      @touchmove.stop="handlePageTouchMove($event)"
+      <!-- #endif -->
       @touchend="handlePageTouchEnd($event)"
       @touchcancel="handlePageTouchCancel($event, true)"
     >
@@ -198,19 +214,19 @@
         </view>
         <!-- 撤回 / 系统行：无正文无图无附件不进气泡（撤回的消息仍在列表里，勿过滤）；
              互动卡片（cardTitle 非空）与合并转发卡片走下方气泡渲染，不落 digest 系统行。
+             音视频通话记录走普通消息行，展示发起者头像、昵称和发送方向，不落居中系统行。
              系统消息（msgType=system，「xxx 被设为管理员」这类会话事件，对齐 PC DEV-196）
              即使带正文也走本行——居中灰字、无头像无气泡无操作；文案在 sysText 的 system
              分支（body.text 优先、digest 兜底、全空整行不渲染，见 sysMsgTextOf） -->
         <view
-          v-if="msg.msgType != 'meeting_invite' && ((msg.msgType == 'system' && sysMsgTextOf(msg).length > 0) || (msg.bodyText.length == 0 && msg.imageUrl.length == 0 && msg.audioUrl.length == 0 && msg.videoUrl.length == 0 && msg.imageAtts.length == 0 && msg.linkAtts.length == 0 && msg.cardTitle.length == 0 && msg.mergeItems.length == 0 && (msg.revoked || msg.digest.length > 0)))"
+          v-if="msg.msgType != 'meeting_invite' && !hasVoipRecordMedia(msg) && ((msg.msgType == 'system' && sysMsgTextOf(msg).length > 0) || (msg.bodyText.length == 0 && msg.imageUrl.length == 0 && msg.audioUrl.length == 0 && msg.videoUrl.length == 0 && msg.imageAtts.length == 0 && msg.linkAtts.length == 0 && msg.cardTitle.length == 0 && msg.mergeItems.length == 0 && (msg.revoked || msg.digest.length > 0)))"
           class="chat-sys"
-          :class="msg.msgType == 'meeting_invite' ? 'chat-sys--meeting' : ''"
           @click="handleBubbleTap(msg)"
         >
           <text class="chat-sys__text">{{ sysText(msg, membersTick + contactRemarkTick) }}</text>
         </view>
         <view
-          v-else-if="msg.msgType == 'meeting_invite' || msg.bodyText.length > 0 || msg.imageUrl.length > 0 || msg.audioUrl.length > 0 || msg.videoUrl.length > 0 || msg.imageAtts.length > 0 || msg.linkAtts.length > 0 || msg.cardTitle.length > 0 || msg.mergeItems.length > 0"
+          v-else-if="msg.msgType == 'meeting_invite' || hasVoipRecordMedia(msg) || msg.bodyText.length > 0 || msg.imageUrl.length > 0 || msg.audioUrl.length > 0 || msg.videoUrl.length > 0 || msg.imageAtts.length > 0 || msg.linkAtts.length > 0 || msg.cardTitle.length > 0 || msg.mergeItems.length > 0"
           class="chat-row"
           :class="rowCls(msg)"
         >
@@ -220,7 +236,7 @@
           <view
             v-if="multiSelectMode"
             class="chat-ava-wrap"
-            :class="isGroupLike && isMine(msg) != true ? 'chat-ava-wrap--check-named' : 'chat-ava-wrap--check'"
+            :class="(isGroupLike || hasVoipRecordMedia(msg)) && isMine(msg) != true ? 'chat-ava-wrap--check-named' : 'chat-ava-wrap--check'"
             @click="toggleMultiSelect(msg)"
           >
             <view class="chat-check" :class="multiCheckCls(msg)">
@@ -286,10 +302,10 @@
             <!-- #endif -->
           </view>
           <view class="chat-col" :class="isMine(msg) ? 'chat-col--mine' : ''">
-            <!-- 微信式：我方行不显示昵称（头像已在右侧标识发送者），仅对方行展示；
+            <!-- 微信式：我方行不显示昵称（头像已在右侧标识发送者），群聊与通话的对方行展示；
                  联系人索引（备注）优先于 senderName 快照，tick 尾参驱动 Android 重渲 -->
-            <text v-if="isGroupLike && isMine(msg) != true" class="chat-name text-ellipsis">{{
-              groupSenderName(msg, contactRemarkTick)
+            <text v-if="(isGroupLike || hasVoipRecordMedia(msg)) && isMine(msg) != true" class="chat-name text-ellipsis">{{
+              isGroupLike ? groupSenderName(msg, contactRemarkTick) : titleName
             }}</text>
             <!-- 气泡横排包层：[状态列][图片|气泡]——align-items:flex-end 让发送态/已读
                  icon 沉到气泡左下角；包层只包气泡本体，下方表情行/pin 署名行/时间行
@@ -396,11 +412,31 @@
                   <view v-else class="chat-read__ring chat-read__ring--pending" />
                 </view>
               </view>
+              <!-- 音视频通话记录：卡片内容与状态文案保持原样，仅复用普通消息行的头像、
+                   昵称和左右方向；点击仍按原逻辑重新发起对应类型的通话。 -->
+              <view
+                v-if="hasVoipRecordMedia(msg)"
+                class="chat-voip-record"
+                :class="msg.voipMediaType == 'video' ? 'chat-voip-record--video' : ''"
+                @click="handleBubbleTap(msg)"
+              >
+                <view class="chat-voip-record__icon-wrap" :class="msg.voipMediaType == 'video' ? 'chat-voip-record__icon-wrap--video' : ''">
+                  <image
+                    class="chat-voip-record__icon"
+                    :src="msg.voipMediaType == 'video' ? '/static/voip/call-icons/video-ink.png' : '/static/voip/call-icons/phone-ink.png'"
+                    mode="aspectFit"
+                  />
+                </view>
+                <view class="chat-voip-record__content">
+                  <text class="chat-voip-record__title">{{ msg.voipMediaType == 'video' ? t("Mobile.Voip.video") : t("Mobile.Voip.audio") }}</text>
+                  <text v-if="msg.voipStatusText.length > 0" class="chat-voip-record__status">{{ msg.voipStatusText }}</text>
+                </view>
+              </view>
               <!-- 图片消息：不进气泡，点击全屏放大（微信交互）。box 定尺寸并承载 loading 态：
                    未加载完成前灰底转圈（imageLoaded 字段模板直读——App-Android 方法调用绑定
                    不收集方法体内依赖，videoPlayUrl 同款；url 被受保护解析回填时复位重转） -->
               <view
-                v-if="msg.msgType == 'image' && msg.imageUrl.length > 0"
+                v-else-if="msg.msgType == 'image' && msg.imageUrl.length > 0"
                 :id="'chat-img-box-' + msg.msgId"
                 class="chat-image-box"
               >
@@ -485,21 +521,27 @@
                   class="chat-video__player"
                   :class="msg.msgId.indexOf('local-') == 0 ? 'chat-video__player--local' : ''"
                   :src="msg.videoPlayUrl"
-                  <!-- #ifdef APP -->
-                  :controls="videoFullscreen"
+                  <!-- #ifdef APP-IOS || APP-HARMONY -->
+                  :controls="confirmedChatVideoControlsPlayerId == 'chatVideoPlayer-' + msg.msgId"
                   <!-- #endif -->
                   <!-- #ifdef APP-ANDROID -->
-                  :show-progress="videoFullscreen"
-                  :show-play-btn="videoFullscreen"
-                  :show-fullscreen-btn="videoFullscreen"
+                  :controls="androidChatVideoControlsPlayerId == 'chatVideoPlayer-' + msg.msgId"
+                  :show-progress="androidChatVideoControlsPlayerId == 'chatVideoPlayer-' + msg.msgId"
+                  :show-play-btn="androidChatVideoControlsPlayerId == 'chatVideoPlayer-' + msg.msgId"
+                  :show-fullscreen-btn="androidChatVideoControlsPlayerId == 'chatVideoPlayer-' + msg.msgId"
                   :show-center-play-btn="false"
-                  :enable-progress-gesture="videoFullscreen"
+                  :enable-progress-gesture="androidChatVideoControlsPlayerId == 'chatVideoPlayer-' + msg.msgId"
                   <!-- #endif -->
                   <!-- #ifndef APP -->
                   :controls="true"
                   :show-fullscreen-btn="true"
                   <!-- #endif -->
+                  <!-- #ifdef APP-HARMONY -->
+                  :title="confirmedChatVideoControlsPlayerId == 'chatVideoPlayer-' + msg.msgId ? msg.videoFileName : ''"
+                  <!-- #endif -->
+                  <!-- #ifndef APP-HARMONY -->
                   :title="msg.videoFileName"
+                  <!-- #endif -->
                   object-fit="contain"
                   <!-- #ifdef APP-IOS -->
                   @touchstart="handlePageTouchStart($event)"
@@ -546,20 +588,15 @@
               >
                 <!-- 会议邀请：按飞书口径展示主题/会议号/密码和加入按钮，不展示 PC 网页链接；
                      点击按钮直接走 App 会议信息页，避免把外部 URL 交给浏览器打开 PC 页面。 -->
-                <view v-if="msg.msgType == 'meeting_invite' && msg.meetingRoom.length > 0" class="chat-meeting-invite">
-                  <text class="chat-meeting-invite__title">{{ msg.meetingTitle.length > 0 ? msg.meetingTitle : t("Mobile.Meeting.infoTitle") }}</text>
-                  <view class="chat-meeting-invite__row">
-                    <text class="chat-meeting-invite__label">{{ t("Mobile.Meeting.roomNoLabel") }}</text>
-                    <text class="chat-meeting-invite__value">{{ msg.meetingRoomDisplay }}</text>
-                  </view>
-                  <view v-if="msg.meetingPasscode.length > 0" class="chat-meeting-invite__row">
-                    <text class="chat-meeting-invite__label">{{ t("Mobile.Meeting.passcodeLabel") }}</text>
-                    <text class="chat-meeting-invite__value">{{ msg.meetingPasscode }}</text>
-                  </view>
-                  <view class="chat-meeting-invite__join" @click.stop="handleBubbleTap(msg)">
-                    <text class="chat-meeting-invite__join-text">{{ t("Mobile.Meeting.join") }}</text>
-                  </view>
-                </view>
+                <chat-meeting-invite-card
+                  v-if="msg.msgType == 'meeting_invite' && msg.meetingRoom.length > 0"
+                  :from="msg.meetingInviteFrom"
+                  :title="msg.meetingTitle"
+                  :room="msg.meetingRoom"
+                  :room-display="msg.meetingRoomDisplay"
+                  :passcode="msg.meetingPasscode"
+                  @join="handleBubbleTap(msg)"
+                />
                 <!-- 引用的原消息：点击进全屏详情，可「定位到聊天位置」。可点元素须自带
                      长按三件套（吞触摸流，气泡根收不到 touchstart，同分段 text） -->
                 <view
@@ -620,6 +657,31 @@
                     <text class="chat-merge__text text-ellipsis">{{ mi.preview }}</text>
                   </view>
                   <text class="chat-merge__count">{{ tCount("Mobile.Message.mergeForwardCount", msg.mergeTotal) }}</text>
+                </view>
+                <!-- 群待办卡片（body.kind=todo）：角标、状态、标题、标签和查看详情。字段都在行上，不新增模板函数。 -->
+                <view v-else-if="msg.msgType == 'card' && msg.cardTodo" class="chat-todo">
+                  <view class="chat-todo__top">
+                    <text class="chat-todo__badge">{{ t("Mobile.Discover.todo") }}</text>
+                    <text v-if="msg.cardTodoStatus.length > 0" class="chat-todo__status">{{ msg.cardTodoStatus }}</text>
+                  </view>
+                  <text class="chat-todo__title">{{ msg.cardTitle }}</text>
+                  <view v-if="msg.cardTodoDue.length > 0 || msg.cardTodoPriority.length > 0 || msg.cardTodoComplete.length > 0" class="chat-todo__chips">
+                    <text v-if="msg.cardTodoDue.length > 0" class="chat-todo__chip">{{ msg.cardTodoDue }}</text>
+                    <text v-if="msg.cardTodoPriority.length > 0" class="chat-todo__chip" :class="msg.cardTodoPriorityHot ? 'chat-todo__chip--hot' : ''">{{ msg.cardTodoPriority }}</text>
+                    <text v-if="msg.cardTodoComplete.length > 0" class="chat-todo__chip">{{ msg.cardTodoComplete }}</text>
+                  </view>
+                  <view class="chat-todo__foot">
+                    <text class="chat-todo__name text-ellipsis">{{ msg.cardTodoAssignee }}</text>
+                    <text
+                      v-if="msg.cardActionUrl.length > 0"
+                      class="chat-todo__link"
+                      @click="handleCardLinkTap(msg)"
+                      @touchstart="handleMsgTouchStart(msg, $event)"
+                      @touchmove="handleMsgTouchMove($event)"
+                      @touchend="handleMsgTouchEnd"
+                      @touchcancel="handleMsgTouchEnd"
+                    >{{ t("Mobile.Message.cardViewDetail") }}</text>
+                  </view>
                 </view>
                 <!-- 互动卡片（msgType=card）：标题/正文/字段行 + 动作按钮（入群审核的同意/拒绝）。
                      按钮形态由服务端回填的 state 决定（判据在 cardActionStateOf，对齐 PC lib/card.ts）；
@@ -781,21 +843,27 @@
                     :id="'chatVideoPlayer-' + msg.msgId"
                     class="chat-video__player"
                     :src="msg.videoPlayUrl"
-                    <!-- #ifdef APP -->
-                    :controls="videoFullscreen"
+                    <!-- #ifdef APP-IOS || APP-HARMONY -->
+                    :controls="confirmedChatVideoControlsPlayerId == 'chatVideoPlayer-' + msg.msgId"
                     <!-- #endif -->
                     <!-- #ifdef APP-ANDROID -->
-                    :show-progress="videoFullscreen"
-                    :show-play-btn="videoFullscreen"
-                    :show-fullscreen-btn="videoFullscreen"
+                    :controls="androidChatVideoControlsPlayerId == 'chatVideoPlayer-' + msg.msgId"
+                    :show-progress="androidChatVideoControlsPlayerId == 'chatVideoPlayer-' + msg.msgId"
+                    :show-play-btn="androidChatVideoControlsPlayerId == 'chatVideoPlayer-' + msg.msgId"
+                    :show-fullscreen-btn="androidChatVideoControlsPlayerId == 'chatVideoPlayer-' + msg.msgId"
                     :show-center-play-btn="false"
-                    :enable-progress-gesture="videoFullscreen"
+                    :enable-progress-gesture="androidChatVideoControlsPlayerId == 'chatVideoPlayer-' + msg.msgId"
                     <!-- #endif -->
                     <!-- #ifndef APP -->
                     :controls="true"
                     :show-fullscreen-btn="true"
                     <!-- #endif -->
+                    <!-- #ifdef APP-HARMONY -->
+                    :title="confirmedChatVideoControlsPlayerId == 'chatVideoPlayer-' + msg.msgId ? msg.videoFileName : ''"
+                    <!-- #endif -->
+                    <!-- #ifndef APP-HARMONY -->
                     :title="msg.videoFileName"
+                    <!-- #endif -->
                     object-fit="contain"
                     <!-- #ifdef APP-IOS -->
                     @touchstart="handlePageTouchStart($event)"
@@ -1182,7 +1250,34 @@
                 @input="handleInputTyped"
               />
               <!-- #endif -->
-              <!-- #ifndef APP-HARMONY -->
+              <!-- #ifdef APP-IOS -->
+              <!-- iOS 单独一支：只多一个 :cursor（程序化改写正文后把原生光标钉到末尾，
+                   iOS 的 UITextView 被整体重写后 selectedRange 复位到 0，真机症状=空输入框
+                   长按头像，@xxx 落在光标后面、继续输入会插到 @xxx 之前）。
+                   ★不能把 :cursor 加进下面 Android 共用的那支：Android 渲染 lambda 已顶
+                   255 参数硬限，多一个顶层引用即 R8 桩 VerifyError 整页加载失败。 -->
+              <textarea
+                id="chat-input-textarea"
+                class="chat-input"
+                v-model="inputText"
+                :cursor="inputCaret"
+                :disabled="composerLocked"
+                :maxlength="-1"
+                :auto-height="chatInputAutoHeight"
+                :placeholder="nativeChatInputPlaceholder"
+                placeholder-style="color:#b6b5c1;font-size:16px;font-weight:400;line-height:24px;"
+                :style="chatInputHeightStyle"
+                :show-confirm-bar="false"
+                :disable-default-padding="true"
+                :adjust-position="false"
+                :hold-keyboard="true"
+                :focus="focusRequest"
+                @focus="handleInputFocus"
+                @blur="handleInputBlur"
+                @input="handleInputTyped"
+              />
+              <!-- #endif -->
+              <!-- #ifndef APP-HARMONY || APP-IOS -->
               <textarea
                 id="chat-input-textarea"
                 class="chat-input"
@@ -1473,7 +1568,9 @@
           <!-- 文件入口：全端 uni.chooseFile（iOS 5.26 基座已实现，上传直通；旧「走插件」结论已废） -->
           <view class="chat-plus-item" hover-class="chat-plus-item--active" @click="handlePickFile">
             <view class="chat-plus-item__icon">
-              <svg-icon name="icon-Folder" size="26" unit="px" color="#e0942e" />
+              <view class="chat-plus-item__glyph">
+                <svg-icon name="icon-Folder" size="26" unit="px" color="#e0942e" />
+              </view>
             </view>
             <text class="chat-plus-item__text">{{ t("Mobile.Chat.file") }}</text>
           </view>
@@ -1870,90 +1967,13 @@
       </view>
     </view>
 
-    <!-- 按住说话全屏蒙层（liveAsr 三阶段）：按住中=顶部状态气泡+波形（不拦截触摸，
-         手势全程落在其下的录音按钮上，鸿蒙 v-if 插节点会打手势的教训保持常驻 DOM）；
-         松手识别中=气泡「语音识别中」；识别完成=中部可编辑卡片 + 底部 取消/仅发语音/确认
-         （后两态拦截触摸）。实时逐字文案需 vox-server 下发 asr_partial（现协议仅 stop 后
-         一次 asr_result，docs/integration/app-asr-tts.md），当前按住中显示状态提示，
-         识别完成文本落入编辑卡，后端支持后气泡直接接逐字文本 -->
-    <view
-      class="chat-voice-mask"
-      :class="{
-        'chat-voice-mask--on': voiceStage != 'idle',
-        'chat-voice-mask--cancel': recordWillCancel && voiceStage == 'recording',
-        'chat-voice-mask--interactive': voiceStage == 'processing' || voiceStage == 'editing',
-      }"
-    >
-      <!-- 按住中：状态气泡 + 波形 -->
-      <view v-if="voiceStage == 'recording'" class="chat-voice-stage">
-        <view class="chat-voice-bubble" :class="recordWillCancel ? 'chat-voice-bubble--cancel' : ''">
-          <text class="chat-voice-bubble__text">{{ recordOverlayHint }}</text>
-        </view>
-        <view class="chat-voice-bubble__tail" />
-        <view class="chat-voice-wave">
-          <view class="chat-voice-baseline" />
-          <view class="chat-voice-bars">
-            <view
-              v-for="(bar, index) in waveformBars"
-              :key="index"
-              class="chat-voice-bar"
-              :style="{ height: `${bar.height}px` }"
-            />
-          </view>
-        </view>
-      </view>
-      <!-- 松手识别中 -->
-      <view v-else-if="voiceStage == 'processing'" class="chat-voice-stage">
-        <view class="chat-voice-bubble">
-          <text class="chat-voice-bubble__text">{{ t("Mobile.Voice.recognizing") }}</text>
-        </view>
-        <view class="chat-voice-bubble__tail" />
-      </view>
-      <!-- 识别完成：中部编辑卡（页面居中，卡下提示行 + 取消/仅发语音按钮排），
-           ✓ 大圆钮独立沉底居中（设计稿二版；轻触卡片拉键盘编辑） -->
-      <view v-else-if="voiceStage == 'editing'" class="chat-voice-edit">
-        <view class="chat-voice-edit__main">
-          <!-- 编辑卡抽子组件（随行数自适应高度 + 卡下三角收在组件内）：chat.uvue 渲染
-               lambda 有 255 参数硬限，页面侧 :style 顶层引用顶破即 R8 VerifyError
-               整页加载失败（2026-11-03 实测），组件化后页面引用数净减 -->
-          <voice-draft-card
-            v-model="voiceDraftText"
-            :focus="voiceDraftFocus"
-            @focus="handleVoiceDraftFocus"
-            @blur="handleVoiceDraftBlur"
-            @cardtap="handleVoiceCardTap"
-          />
-          <text class="chat-voice-card__hint">{{ t("Mobile.Voice.tapToEdit") }}</text>
-          <view class="chat-voice-actions">
-            <view
-              class="chat-voice-action"
-              hover-class="chat-voice-action--active"
-              @click="handleVoiceEditCancel"
-            >
-              <svg-icon name="icon-a-Return" size="17" unit="px" color="#ffffff" />
-              <text class="chat-voice-action__text">{{ t("Mobile.Common.cancel") }}</text>
-            </view>
-            <view
-              v-if="voicePcmPath.length > 0"
-              class="chat-voice-action"
-              hover-class="chat-voice-action--active"
-              @click="handleVoiceSendAudio"
-            >
-              <svg-icon name="icon-Mic" size="17" unit="px" color="#ffffff" />
-              <text class="chat-voice-action__text">{{ t("Mobile.Voice.sendVoiceOnly") }}</text>
-            </view>
-          </view>
-        </view>
-        <view
-          class="chat-voice-confirm"
-          :class="voiceDraftText.trim().length > 0 && voiceAudioSending != true ? '' : 'chat-voice-confirm--disabled'"
-          hover-class="chat-voice-confirm--active"
-          @click="handleVoiceEditConfirm"
-        >
-          <svg-icon name="icon-Check" size="29" unit="px" color="#2a8cff" />
-        </view>
-      </view>
-    </view>
+    <!-- 按住说话全屏蒙层：阶段、波形、草稿收进子组件，页面只传一个 model。
+         这些标识符若留在本页模板，渲染 lambda 会超过 255 参数，Android 直接 VerifyError。 -->
+    <chat-voice-mask
+      :model="voiceMaskView"
+      @action="handleVoiceMaskAction"
+      @draft="handleVoiceMaskDraft"
+    />
 
     <!-- 长按消息操作弹窗（显隐规则在页面侧 buildActionsFor，组件只渲染与上抛；
          表情快选条数据由 sheetQuickEmojis 按 selectedId 消息算出） -->
@@ -1997,6 +2017,8 @@
   }>();
   import VoiceWaveBars from "./voice-wave-bars.uvue";
   import ChatFaceIcon from "./chat-face-icon.uvue";
+  import ChatVoiceMask from "@/components/chat-voice-mask/chat-voice-mask.uvue";
+  import { ChatVoiceMaskModel } from "@/components/chat-voice-mask/chatVoiceMask.uts";
   // #ifdef APP-ANDROID
   import AppCompatEditText from "androidx.appcompat.widget.AppCompatEditText";
   import Gravity from "android.view.Gravity";
@@ -2006,7 +2028,8 @@
   import { SUCCESS_CODE } from "@/constants/codes.constants";
   import { IM_CHAT_INPUT_METHOD } from "@/constants/common.constants";
   import { apiTenantConfig, apiUserInfo } from "@/servers/account";
-  import { cacheDefaultAgentName, readCachedTenantConfig, readDefaultAgentPrompts, readDefaultAgentPromptsByAgentId } from "@/utils/tenantAgentConfig";
+  import { cacheDefaultAgentName, readCachedTenantConfig, readDefaultAgentPrompts, readDefaultAgentPromptsByAgentId, resolveDefaultIMAgentId, resolveDefaultIMAgentName } from "@/utils/tenantAgentConfig";
+  import { chatTodoComposeOn, consumeGroupTodoCompose } from "@/utils/chatTodoCompose";
   import { AudioFile, AudioUploader } from "@/servers/audioUploader";
   import {
     apiImContacts,
@@ -2078,11 +2101,15 @@
   import { apiResCode, apiResData, apiResMessage } from "@/utils/apiResponse";
   import eventBus from "@/utils/eventBus";
   import { startOutgoingImCall } from "@/utils/im/imCallSession";
-  import { isNativeImVoipEnabled, startVoipCall } from "@/features/voip/integration";
-  import { apiImMeetingInviteHandled } from "@/servers/imMeeting";
+  import { getVoipChatEndKey, isNativeImVoipEnabled, startVoipCall, voipRevision } from "@/features/voip/integration";
+  // #ifdef APP-HARMONY
+  import { markNativeMeetingInviteHandled } from "@/features/voip/integration";
+  // #endif
+  import { apiImMeetingInviteHandled, IM_MEETING_CHANGED_EVENT } from "@/servers/imMeeting";
+  import { hideHandledMeetingInviteBanner } from "@/utils/im/meetingInviteBanner";
   import { getImSessionStamp, IM_SESSION_CLEARED } from "@/utils/im/imSessionScope";
   // 会话草稿（微信式）：未发文案+暂存图本地按 convId 记忆，列表「[草稿]xxx」+ 进页回显
-  import { getChatDraft, getChatDraftMedia, rememberChatDraftConversation, setChatDraft } from "@/utils/im/chatDrafts";
+  import { CHAT_DRAFTS_CHANGED, getChatDraft, getChatDraftMedia, getChatDraftRevision, rememberChatDraftConversation, setChatDraft } from "@/utils/im/chatDrafts";
   import { ChatStagedMedia as StagedImage, stagedMediaName, stagedMediaMime, readStagedMedia, serializeStagedMedia, ensureStagedPathDisplayable } from "@/utils/im/chatStagedMedia";
   // 失败行发件箱（微信式）：发送失败的乐观行跨重启本地保留，重进会话回显末尾可重发
   import { getFailedSends, removeFailedSend, upsertFailedSend } from "@/utils/im/chatFailedSends";
@@ -2112,6 +2139,7 @@
   import { getCachedContactRemarks, setCachedContactRemarks } from "@/utils/im/contactRemarkCache";
   import {
     buildAuthProtectedFileHeaders,
+    downloadAuthProtectedFileToTemp,
     extractFileNameFromUrl,
     fetchAuthProtectedFileAkUrl,
     fetchAuthProtectedFileDisplayUrl,
@@ -2147,14 +2175,16 @@
   import { pcmToWavFile, PcmToWavResult } from "@/utils/voice/pcmToWav";
   import { UploadFileInfo } from "@/types/interfaces/common.uts";
   import { imUnreadCount, refreshImUnreadBadge } from "@/utils/imUnreadBadge";
-  import { noteConvReadFromReadReport } from "@/utils/im/imConvReadLocal";
+  import { noteConvReadFromReadReport, confirmedConvReadSeq, noteConvViewedLocally } from "@/utils/im/imConvReadLocal";
   import { isRemoteSvgUrl, resolveAppSvgUrl, resolveDisplayImageUrl } from "@/utils/remoteSvgImage";
-  import { getSafeAreaBottom, handleExternalLinkInWebview, isWorkCommercialRepoLinkBlocked, openDocPreviewLinkPage, openNativeHomeChatLink, openNativeSpaceInviteLink } from "@/utils/system";
+  import { getSafeAreaBottom, handleExternalLinkInWebview, isWorkCommercialRepoLinkBlocked, openDocPreviewLinkPage, openNativeHomeChatLink, openNativeMeetingInviteLink, openNativeSpaceInviteLink } from "@/utils/system";
   import { resolveWorkCommercialBlocked } from "@/utils/workCommercial";
   // 会话资料库：空间 docs 页经站内 webview 打开（含商业版闸门与防重复导航）
-  import { openNativeRepoLibraryPage } from "@/utils/repoLibraryLink";
+  import { openNativeRepoLibraryPage, resolveRepoRequestOrigin } from "@/utils/repoLibraryLink";
   import { getApiBaseUrl } from "@/constants/config";
   import { formatMeetingId } from "@/utils/meeting/meetingLink";
+  // 开会/通话中不自动结束当前媒体，只提示（与 PC 会议邀请卡同口径）
+  import { meetingBusyKey } from "@/utils/meeting/meetingMediaBusy";
   import { emptyI18nParams, t as translateFn, toI18nParams } from "@/utils/i18n";
   import { unescapeMarkdownEscapes } from "@/utils/markdown.uts";
   import { setAiContentHintVisible } from "@/utils/chatAiHint.uts";
@@ -2180,7 +2210,14 @@
     startChatVideoBackSwipe,
     finishChatVideoBackSwipe,
   } from "@/utils/chatVideoControl.uts";
+  // #ifdef APP-ANDROID
+  import { cancelAndroidChatVideoInlineLayout, androidChatVideoControlsPlayerId, confirmAndroidChatVideoControls } from "@/utils/androidChatVideoLayout.uts";
+  // #endif
+  // #ifdef APP-IOS || APP-HARMONY
+  import { confirmedChatVideoControlsPlayerId } from "@/utils/chatVideoControl.uts";
+  // #endif
   import VoipChatActions from "@/features/voip/components/chat-actions.uvue";
+  import ChatMeetingInviteCard from "./chat-meeting-invite-card.uvue";
   import { isVoipAudioOccupied, VOIP_AUDIO_CLAIM } from "@/features/voip/audioFocus";
   import VoiceRecorderButton from "@/components/conversation-input/voice-recorder-button/voice-recorder-button.uvue";
   import iconMd from "@/static/filetree/icon_md.svg";
@@ -2469,6 +2506,14 @@
     cardActions: ImCardAction[] = [];
     /** 卡片跳转链接（body.actionUrl）：底部「查看详情」蓝字，点击打开页面（对齐 PC InteractionCard）。 */
     cardActionUrl: string = "";
+    /** 群待办卡片（body.kind=todo）。文案在发送时写定，接收端只展示。 */
+    cardTodo: boolean = false;
+    cardTodoStatus: string = "";
+    cardTodoDue: string = "";
+    cardTodoPriority: string = "";
+    cardTodoPriorityHot: boolean = false;
+    cardTodoComplete: string = "";
+    cardTodoAssignee: string = "";
     /** 表情回复（MessageDto.reactions / WS 3008 全量快照；空数组=无人回复）。 */
     reactions: ImReaction[] = [];
     /** 智能体处理状态明细（拉路径 agentStatusDetail 与 3006 帧单调并入；空=没衔接智能体）。 */
@@ -2485,6 +2530,9 @@
     mergeTotal: number = 0;
     /** 合并转发全量条目（点卡片拉起聊天记录详情侧栏看全量；气泡只渲染 mergeItems 前 2 条）。 */
     mergeAllItems: ImMergeItem[] = [];
+    voipCallId: string = "";
+    voipMediaType: string = "";
+    voipStatusText: string = "";
     /** 会议邀请卡片（msgType=meeting_invite）：系统摘要行点击直接加入。 */
     meetingInviteId: string = "";
     meetingRoom: string = "";
@@ -2492,6 +2540,8 @@
     meetingTitle: string = "";
     meetingMedia: string = "audio";
     meetingPasscode: string = "";
+    /** 卡片抬头「xxx邀请您参加会议」：解析行时算好，模板直接渲染（不再引新函数）。 */
+    meetingInviteFrom: string = "";
     avatarFailed: boolean = false;
   }
 
@@ -2599,10 +2649,7 @@
   /** 本组件是否作为伙伴页双屏 Stage 的背层会话。 */
   let pullEntryDialog = false;
   let pullEntryClosing = false;
-  let pullEntryScreenHeight = 0;
-  /** 后置状态全部声明完成后再注入，规避 UTS error18 前向引用。
-   *  返回空串 = 允许上滑退出，否则是不允许的原因。 */
-  let pullEntrySwipeBackGuard: (() => string) | null = null;
+  // 上滑收起手势已下线，stageSwipe* 仅作为遗留状态清理（不会被置为候选态）。
   let stageSwipeCandidate = false;
   let stageSwipeTracking = false;
   let stageSwipeDistance = 0;
@@ -2633,9 +2680,30 @@
     return true;
   }
 
+  /** H5 的 Touch.screenX 在 uni 事件里经常是 0，列表下拉用的是 client。
+   *  App 必须用 screen：滚动容器会改写 client，两套坐标会让收回来回跳。 */
+  function stagePointX(screen: number, client: number): number {
+    let value = screen;
+    // #ifdef H5 || WEB
+    value = client;
+    // #endif
+    return value;
+  }
+
+  function stagePointY(screen: number, client: number): number {
+    let value = screen;
+    // #ifdef H5 || WEB
+    value = client;
+    // #endif
+    return value;
+  }
+
   function handlePageTouchStart(eventValue: Any): void {
     startChatVideoBackSwipe(eventValue);
     entryFollowLatest = false;
+    // 背层会话实例会跨多次下拉复用。每轮新触摸先清掉上一轮可能因原生
+    // scroll-view cancel / 空 changedTouches 而未收尾的 Stage 状态。
+    resetStageSwipe();
     const e = eventValue as UniTouchEvent;
     if (e.touches.length == 0) {
       return;
@@ -2644,17 +2712,11 @@
     // 偶尔会按当前节点（已被 transform）的局部坐标回传，页面一移动，下一帧坐标基准也
     // 跟着变，形成轻微的正反馈抖动。screenX/screenY 始终以物理屏幕为基准，手势全程
     // 统一使用它；iOS/H5 同一根触点内也保持等价。
-    pageTouchStartX = e.touches[0].screenX;
-    pageTouchStartY = e.touches[0].screenY;
-    stageSwipeDistance = 0;
+    pageTouchStartX = stagePointX(e.touches[0].screenX, e.touches[0].clientX);
+    pageTouchStartY = stagePointY(e.touches[0].screenY, e.touches[0].clientY);
     stageSwipeStartedAt = Date.now();
-    stageSwipeTracking = false;
-    stageSwipeCandidate = false;
-    if (pullEntryDialog && pullEntryScreenHeight > 0) {
-      const guard = pullEntrySwipeBackGuard;
-      const reason = guard != null ? guard() : "not-ready";
-      stageSwipeCandidate = reason.length == 0;
-    }
+    // ★「上滑收起」手势已下线（产品要求）：起手不再进入 stageSwipeCandidate，上滑只用于
+    //   滚动消息列表，不会退出到消息列表页。收起仍走顶部返回键 / 系统返回（closePullEntryDialog）。
   }
 
   function handlePageTouchMove(eventValue: Any): void {
@@ -2662,8 +2724,8 @@
     const e = eventValue as UniTouchEvent;
     if (e.touches.length == 0) return;
     const touch = e.touches[0];
-    const dx = touch.screenX - pageTouchStartX;
-    const dy = touch.screenY - pageTouchStartY;
+    const dx = stagePointX(touch.screenX, touch.clientX) - pageTouchStartX;
+    const dy = stagePointY(touch.screenY, touch.clientY) - pageTouchStartY;
     // 横向判据只用来在**起手前**筛掉误滑，且只 return 不 reset：
     //  · Android 起手的第一个 move 常是 dx=0/dy=0（实测偶发），紧接着原生列表就派 cancel；
     //    清掉 candidate 等于把 cancel→touchend 的补判一起废掉。
@@ -2697,6 +2759,10 @@
       stageSwipeTracking = true;
       emit("stage-swipe-start");
     }
+    // #ifdef H5 || WEB
+    // 跟手之后不再交给列表。H5 在未严格贴底时会把 touchmove 停在 scroll-view 上。
+    e.preventDefault();
+    // #endif
     stageSwipeDistance = distance;
     emit("stage-swipe-move", distance);
   }
@@ -2708,13 +2774,13 @@
       return;
     }
     const t = e.changedTouches[0];
-    const dx = t.screenX - pageTouchStartX;
-    const dy = t.screenY - pageTouchStartY;
+    const dx = stagePointX(t.screenX, t.clientX) - pageTouchStartX;
+    const dy = stagePointY(t.screenY, t.clientY) - pageTouchStartY;
     // Android：本次手势 mid-move 可能已被原生列表吃掉（见 handlePageTouchCancel），这里拿最终
     // 位移补判。不依赖 cancel 是否来过（个别机型连 cancel 都不派）；只要「贴底判定通过 + 从未
     // 跟手 + 最终位移够」，在已贴底的列表上就只可能是一次上滑退出。
     // 直接走返回键同一条关闭通道（closePullEntryDialog）：不经合成层手势，避免一帧跃迁再滑出。
-    // #ifdef APP-ANDROID
+    // #ifdef APP-ANDROID || H5 || WEB
     if (!stageSwipeTracking && pullEntryDialog && stageSwipeCandidate) {
       const swipeUp = Math.max(0, -dy);
       // 110 = 与 tab-shell 的 CLOSE_TRIGGER_PX 同值；1.2 = 与 move 里同一横向口径
@@ -3124,6 +3190,9 @@
   });
 
   watch(inputText, (value: string): void => {
+    if (value.trim().length == 0) {
+      chatTodoComposeOn.value = false;
+    }
     if (value.trim().length > 0) {
       agentGuidePromptStopped.value = true;
       stopAgentGuidePromptRotation();
@@ -3149,6 +3218,25 @@
   // 发送清空 inputText/stagedImages 也会经此清除草稿；纯空白文案且无暂存图不算草稿
   // （setChatDraft 内判）。指纹含暂存图路径：选图/删图与键入同样触发去抖落盘。
   let chatDraftSaveTimer = 0;
+
+  /** 本实例上次与草稿同步时的会话修订号（-1=还没同步过）。见 chatDrafts.getChatDraftRevision：
+   *  同一会话可能有两个输入框实例（普通会话页 + tab-shell 背层实例），谁最后一次改的草稿，
+   *  两边进来都得用那份；本实例手里的文案一旦被别人改过就作废，绝不再写回去。
+   *  ★必须定义在下面的 watch 之前（UTS 无提升，先用后定义报 error18）。 */
+  let draftRevSynced = -1;
+
+  function noteDraftRev(): void {
+    draftRevSynced = getChatDraftRevision(convId.value);
+  }
+
+  /** 把输入框切成草稿当前值（草稿被别的实例改过时用：本实例残留的文案已作废）。 */
+  function adoptStoredDraft(): void {
+    const draft = getChatDraft(convId.value);
+    if (draft != inputText.value) {
+      inputText.value = draft;
+    }
+    noteDraftRev();
+  }
 
   /** 草稿要记忆的暂存图路径；H5 相册是 blob: URL，页面卸载即失效，不入草稿。 */
   function stagedDraftMedia(): StagedImage[] {
@@ -3180,6 +3268,7 @@
       chatDraftSaveTimer = 0;
       if (isChatActive()) {
         setChatDraft(convId.value, inputText.value, [], stagedDraftMedia());
+        noteDraftRev();
       }
     }, 600) as number;
   });
@@ -3193,7 +3282,35 @@
     if (convId.value.length == 0) {
       return;
     }
+    // 草稿已被别的实例改写/清空（比如在普通会话页里把文案删掉了）⇒ 以草稿为准，
+    // 不能把本实例手里的残留文案写回去——否则删掉的文案会被背层实例的退页补存复活。
+    if (draftRevSynced >= 0 && getChatDraftRevision(convId.value) != draftRevSynced) {
+      adoptStoredDraft();
+      return;
+    }
     setChatDraft(convId.value, inputText.value, [], stagedDraftMedia());
+    noteDraftRev();
+    // 草稿落定：通知可见中的消息页刷新行摘要（背层 Stage 会话都不经过 onShow）。
+    // ★只在这里发、不在逐键入的去抖写盘里发——行摘要是整表重建，不能跟着敲字跑。
+    uni.$emit(CHAT_DRAFTS_CHANGED);
+  }
+
+  /** 回页时把输入框与本地草稿对齐一次。
+   *  普通聊天页每次进入都是新实例，草稿在 initFromOptions 里回显一次就够；但**背层
+   *  Stage 实例（tab-shell 下拉进入的默认智能体会话）是跨「进入/退出」复用的**，只在
+   *  prepare 时读过一次草稿，之后输入框一直留着上次的文案——在普通会话页里把草稿删掉
+   *  后，再下拉回到背层实例，删掉的文案又被带回来了。
+   *  退页路径都会 flushChatDraft（草稿 == 进框），所以正常场景下这里两侧相等、不改写；
+   *  只在别的实例动过草稿时才以草稿为准。★去抖窗内还有待写输入时不动，防覆盖刚敲的内容。 */
+  function syncComposerFromDraft(): void {
+    const draft = convId.value.length > 0 ? getChatDraft(convId.value) : "";
+    if (convId.value.length == 0 || chatDraftSaveTimer != 0) {
+      return;
+    }
+    if (draft != inputText.value) {
+      inputText.value = draft;
+    }
+    noteDraftRev();
   }
   /** 面板态（飞书式）：“”=无 / "emoji"=表情 / "plus"=加号（两者与键盘互斥）；
    *  "font"=格式横条（B/I/S/U + 列表）——与系统键盘【共存】，Aa 键即聚焦拉键盘。 */
@@ -3204,6 +3321,12 @@
   const focusRequest = ref<boolean>(false);
   /** 鸿蒙主输入框组件实例：程序化插入 @ 后显式恢复 Quill 光标。 */
   const chatMessageEditorRef = ref<any | null>(null);
+  /**
+   * iOS 主输入框 cursor 属性（仅 APP-IOS 模板绑定）：程序化改写正文后原生 UITextView 的
+   * selectedRange 会复位到 0，须把光标位置重新指到末尾。-1 = 不干预（默认值，与
+   * chat-input-phone 同口径：写 -1 是空操作，不会挪动用户自己的光标）。
+   */
+  const inputCaret = ref<number>(-1);
   /** @ 成员选择页选完待聚焦：事件先于 navigateBack 到达（本页仍隐藏），延迟到 onShow 后拉键盘。 */
   let pendingFocusAfterAtPick = false;
   /** 格式横条样式态（B/I/S/U 点击切背景，不插标记）：激活的样式在发送时按行包装正文，
@@ -3215,8 +3338,14 @@
   /** 格式横条列表态（互斥）：""=无 / "ol"=有序 / "ul"=无序——与输入末行的列表前缀同步。 */
   const listKind = ref<string>("");
   // 底部安全区（home indicator）：iOS 初始化阶段可能取不到 safeAreaInsets
-  // （同 getStatusBarHeight 的坑），onReady 再刷新一次
-  const safeBottomPx = ref<number>(getSafeAreaBottom());
+  // （同 getStatusBarHeight 的坑），onReady 再刷新一次。
+  // 非有限值归零：个别 Android 机型取值会返回 NaN，直接进 emojiSlotPx/liftPx 会得到
+  // NaN，让位节点高度/transform 全部失效（真机症状：表情面板盖住输入坞、页面不顶上去）。
+  const readSafeBottomPx = (): number => {
+    const value = getSafeAreaBottom();
+    return isNaN(value) ? 0 : value;
+  };
+  const safeBottomPx = ref<number>(readSafeBottomPx());
   /**
    * 系统键盘高度 px（App 三端/小程序监听；H5 不支持该 API 恒 0，浏览器自理）。
    * 配合 textarea adjust-position=false：让位由 liftPx 承担——主体按余量插值平移
@@ -3238,6 +3367,15 @@
    *  回声门的「真重开键盘」判据——真升起必先经聚焦（时间戳晚于 0 落地），聚焦先于
    *  0 落地则是收起沿回声。★须声明在 isKbEdgeEcho/scheduleIosKbApply 之前（error18）。 */
   let kbFocusReqTs = 0;
+  /**
+   * 面板互斥期间被「回声门」拦下的最近一次真实正高度 + 时间戳（0=没有）。
+   * 鸿蒙 editor 已聚焦时再点输入框不会再派发 @focus，键盘升起的真值会命中
+   * applyKeyboardHeight 面板守卫的第三条（kbFocusReqTs < panelSwitchTs）被整笔丢掉，
+   * keyboardHeight 停在 0；用户随后键入时靠这里记下的读数把让位接回来
+   * （真机症状：表情面板选完表情、点光标到表情后面再删除，页面下落、键盘盖住输入框）。
+   */
+  let kbSuppressedHeight = 0;
+  let kbSuppressedTs = 0;
   /** onKeyboardHeightChange 监听 id（onLoad 注册、onUnload 按注销，防误伤全局其他监听）。 */
   let chatKeyboardListenerId = 0;
 
@@ -3371,20 +3509,27 @@
   // #endif
   /** 当前输入行数（1 起步；模板 :style 消费）。 */
   const chatInputLines = ref<number>(1);
+  /** 群待办预填时把正文让开左侧「待办」角标。 */
+  function todoComposePad(): string {
+    if (chatTodoComposeOn.value) {
+      return ";padding-left:62px";
+    }
+    return "";
+  }
   const chatInputHeightStyle = computed(
     (): string => {
       // #ifdef APP-ANDROID
       if (androidInputFitCss.value > 0) {
         // 贴内容：单行 = 实测内容高，多行按 22px 行距追加（内容填满盒、gravity 无感）
         const lineCss = CHAT_INPUT_LINE_PX;
-        return `height: ${Math.round(androidInputFitCss.value + lineCss * (chatInputLines.value - 1))}px`;
+        return `height: ${Math.round(androidInputFitCss.value + lineCss * (chatInputLines.value - 1))}px${todoComposePad()}`;
       }
       // Android 无量测（冷启动首帧）回落基线 29px（行高22+上下余量7）而非 36px：
       // 贴近内容高 → top 与 CENTER 同位，进页首帧 placeholder 不从盒顶下坠
-      return `height: ${CHAT_INPUT_LINE_PX * chatInputLines.value + 7}px`;
+      return `height: ${CHAT_INPUT_LINE_PX * chatInputLines.value + 7}px${todoComposePad()}`;
       // #endif
       // #ifdef APP-HARMONY
-      return `height: ${CHAT_INPUT_LINE_PX * chatInputLines.value + CHAT_INPUT_BASE_PX}px`;
+      return `height: ${CHAT_INPUT_LINE_PX * chatInputLines.value + CHAT_INPUT_BASE_PX}px${todoComposePad()}`;
       // #endif
     },
   );
@@ -3467,10 +3612,13 @@
   // 多行时文字会贴 pill 上下缘（5px ≈ Android 盒侧 4+textarea 2 的视觉）。
   // H5 公共块本就 22px + 上下 5px，此覆盖无变化。
   const chatInputHeightStyle = computed(
-    (): string =>
-      chatInputMultiLine.value
-        ? "line-height: 22px; padding-top: 5px; padding-bottom: 5px"
-        : "",
+    (): string => {
+      const pad = chatTodoComposeOn.value ? "padding-left:62px;" : "";
+      if (chatInputMultiLine.value) {
+        return pad + "line-height: 22px; padding-top: 5px; padding-bottom: 5px";
+      }
+      return pad;
+    },
   );
   const chatInputBoxHeightStyle = "";
   // #endif
@@ -3546,6 +3694,18 @@
     setAiContentHintVisible(peerSubjectSaysAgent || isAgentP2p.value);
   }
 
+  /** 通话入口的「对端是智能体」判据：与合规提示 / 顶栏按钮档位同源——入口带来的
+   *  peerSubject、联系人反查 isAgentP2p、会话详情 agentId 任一命中即算。
+   *  ★PC 端只有联系人反查一路（fail-open）；移动端入口带来的 peerSubject 是列表/智联录
+   *  同步算好的权威值，且智能体常常不在通讯录里，单用 isAgentP2p 会把智能体会话漏判成
+   *  普通单聊、把「视频通话」放出去（代理侧没有视频，拨过去只会是永远没画面的通话）。 */
+  function isAgentPeerConversation(): boolean {
+    if (convType.value != 1) {
+      return false;
+    }
+    return peerSubjectSaysAgent || isAgentP2p.value || agentIdFromDetail.value > 0;
+  }
+
   // 不加 immediate：首帧值由 onLoad 写（首帧前），这里只管「齐料后翻真」的补齐。
   // ★回调保留 on 形参（不用零参 lambda）：零参 lambda 在 UTS 侧匹配不上一参回调。
   watch(isAgentP2p, (on: boolean) => {
@@ -3579,13 +3739,22 @@
     return uid.length > 0 && peerUserIdFromDetail.value == uid;
   });
 
-  /** header 右上角「...」显隐：群式会话（进群设置页）与普通单聊（进对端个人资料页）
-   *  均显示；系统通知会话不出资料页（头像点按同口径），ghost 占位保标题绝对居中。 */
-  const showHeaderMore = computed((): boolean => {
+  /** header 右上角按钮档位（沿用原符号，模板不再新增捕获）：
+   *  0 系统通知：不出「...」也不出待办，ghost 占位保标题居中；
+   *  1 个人单聊（含与自己）：只出「...」进资料页；
+   *  2 群/团队，或智能体单聊：待办 +「...」。
+   *  智能体：入口 peerSubject、联系人主体类型、会话详情 agentId 任一命中即可。 */
+  const showHeaderMore = computed((): number => {
     if (isGroupLike.value) {
-      return true;
+      return 2;
     }
-    return convType.value == 1 && isSystemConvLike.value != true;
+    if (convType.value != 1 || isSystemConvLike.value) {
+      return 0;
+    }
+    if (peerSubjectSaysAgent || isAgentP2p.value || agentIdFromDetail.value > 0) {
+      return 2;
+    }
+    return 1;
   });
 
   /** 单聊智能体判定是否齐料（详情 peerUserId 与联系人都已回程，成败皆算）：资料库页签
@@ -4052,6 +4221,21 @@
     return "";
   }
 
+  function hasVoipRecordMedia(msg: ImMsgRow): boolean {
+    return msg.msgType == "voip" && !msg.revoked && (msg.voipMediaType == "audio" || msg.voipMediaType == "video");
+  }
+
+  function voipStatusTextOf(msg: ImMsgRow): string {
+    if (msg.msgType != "voip" || msg.voipCallId.length == 0 || msg.revoked || convType.value != 1 || !isChatCurrent()) return "";
+    const key = getVoipChatEndKey(convId.value, msg.voipCallId);
+    return key.length > 0 ? t(key) : "";
+  }
+
+  function appendVoipEndText(msg: ImMsgRow, text: string): string {
+    const statusText = voipStatusTextOf(msg);
+    return statusText.length > 0 ? `${text} · ${statusText}` : text;
+  }
+
   function sysText(msg: ImMsgRow, _tick: number): string {
     if (msg.revoked) {
       // 管理员撤他人消息：senderId 不是我但 revokeById 是我 ⇒ 也算「你撤回了一条消息」
@@ -4076,7 +4260,7 @@
     if (msg.msgType == "system") {
       return sysMsgTextOf(msg);
     }
-    return msg.digest;
+    return appendVoipEndText(msg, msg.digest);
   }
 
   /** 消息当前置顶信息（命中返回 ImPinInfo，未置顶返回 null）。 */
@@ -4247,6 +4431,22 @@
     return rest;
   }
 
+  /**
+   * 会议邀请卡片抬头：「xxx邀请您参加会议」。
+   * ★只收发送者名（解析行时就定下来，写进行字段）：模板新增函数引用会多占
+   *   chat-view 渲染 lambda 的参数槽，255 上限已经贴边，不能再加（见行组件化结论）。
+   *   名字为空的自己发送场景整行不渲染，别出一条无主语的话。
+   */
+  function meetingInviteFromLine(senderName: string): string {
+    const name = senderName.trim();
+    if (name.length == 0) {
+      return "";
+    }
+    const params = new Map<string, string | number>();
+    params.set("name", name);
+    return translateFn("Mobile.Meeting.inviteYou", toI18nParams(params), "");
+  }
+
   /** 纯链接文本消息（整条就是一个 URL、无空格）：按微信同款蓝色链接字渲染。 */
   function isUrlMsg(msg: ImMsgRow): boolean {
     if (msg.msgType != "text") {
@@ -4291,7 +4491,7 @@
    *  后端日志类正文满篇转义方括号不再裸显反斜杠）。★仅显示层——发送/编辑/复制/引用
    *  预览等保真场景仍读 msg.bodyText 原文。 */
   function displayBodyOf(msg: ImMsgRow): string {
-    return unescapeMarkdownEscapes(msg.bodyText);
+    return appendVoipEndText(msg, unescapeMarkdownEscapes(msg.bodyText));
   }
 
   // ===== 富文本渲染模型（PC 端 Markdown 存储格式的移动端渲染，嵌套 text 分段） =====
@@ -5007,6 +5207,36 @@
     }
   }
 
+  /**
+   * iOS 专用：程序化改写正文（@提及追加 / 编辑回填）后把原生光标钉到正文末尾。
+   * iOS 的 UITextView 被整体重写后 selectedRange 复位到 0（Android 框架自己会把光标
+   * 带去末尾，鸿蒙走 setTextAndSelection）。真机症状：输入框空着、光标在里面时长按
+   * 头像，@xxx 出现在光标后面，继续输入会插到 @xxx 之前；编辑回填同款。
+   * 修法=下一帧单独发一次 cursor（与 value 分两轮推送，确保落在正文改写之后），再补一次
+   * 元素聚焦兜住「cursor 只在聚焦流程里落地」的端（已聚焦时幂等）；60ms 后写回 -1
+   * （-1 = 不干预，不会动后续用户光标）。未聚焦时不处理：那次聚焦由 focusChatInput 走。
+   */
+  function pinIosInputCaretAtEnd(text: string): void {
+    // #ifdef APP-IOS
+    if (inputFocused.value) {
+      // 两拍：第一拍等正文 value 渲染落地，第二拍推 cursor（属性更新可能即时生效，
+      // 也可能只在聚焦流程里落地）再补一次元素聚焦——两条链路都覆盖，已聚焦时聚焦幂等。
+      nextTick((): void => {
+        inputCaret.value = text.length;
+        nextTick((): void => {
+          const el = uni.getElementById("chat-input-textarea");
+          if (el != null) {
+            (el as UniTextareaElement).focus();
+          }
+          setTimeout((): void => {
+            inputCaret.value = -1;
+          }, 60);
+        });
+      });
+    }
+    // #endif
+  }
+
   /** 提及文本追加到输入末尾：前缀无空白时补一个空格（与既有正文隔开，PC replaceBeforeCaret 同语义）。 */
   function appendMentionText(token: string): void {
     const text = inputText.value;
@@ -5022,6 +5252,7 @@
       if (proxy != null) proxy.$callMethod("setTextAndSelection", nextText, nextText.length);
     });
     // #endif
+    pinIosInputCaretAtEnd(nextText);
   }
 
   /** 键盘敲 @ 检测用的输入快照：watch 跟随一切改写（发送清空/表情/提及回填/编辑等），
@@ -5056,12 +5287,21 @@
   }
 
   /**
-   * at-select 页选完回填事件（payload 为 { tokens: string[] }，token 不带 @ 前缀）：
+   * at-select 页选完回填事件（payload 为 { convId, tokens: string[] }，token 不带 @ 前缀）：
    * 逐个追加到输入框（多选按勾选顺序插入），与旧内嵌面板点选同语义。
+   * ★只认发起页：uni.$on 是全局广播，页面栈里可能同时压着多个 chat 页（会话之间
+   *  互跳：智能体会话 → 成员资料 → 发消息进入另一会话 → @）。不按 convId 过滤时，
+   *  隐藏中的那个 chat 页也会 append "@xxx "，它再次 onShow 时就带着这句文案，
+   *  被 onHide/onUnload 的 flushChatDraft 落成自己的草稿（消息列表那行出现草稿、
+   *  再进页输入框回显 @xxx）。旧版发布端 payload 无 convId，此时保持原行为不拦。
    */
   function onAtPickEvent(data: any): void {
     const obj = data == null ? null : (data as UTSJSONObject);
     if (obj == null) {
+      return;
+    }
+    const targetConvId = readString(obj, "convId");
+    if (targetConvId.length > 0 && targetConvId != convId.value) {
       return;
     }
     const raw = obj["tokens"];
@@ -5106,9 +5346,67 @@
 
   // ===== Aa 键聚焦驱动 =====
 
-  /** 未聚焦时拉起键盘：focus 属性 false→true 变化触发（blur 已复位 false）。
-   *  仅 Aa 键调用（开格式横条时拉键盘）；格式横条 icon 一律不动键盘态。 */
+  /** 主输入框原生失焦：Android textarea / 鸿蒙 editor 分平台调用。 */
+  function blurMainChatInput(): void {
+    // #ifdef APP-ANDROID
+    const raw = uni.getElementById("chat-input-textarea");
+    if (raw != null) {
+      (raw as UniTextareaElement).blur();
+    }
+    // #endif
+    // #ifdef APP-HARMONY
+    const proxy = chatMessageEditorRef.value as ComponentPublicInstance | null;
+    if (proxy != null) proxy.$callMethod("blur");
+    // #endif
+    focusRequest.value = false;
+  }
+
+  /**
+   * 部分 Android / 鸿蒙键盘的系统收起键只把 IME 高度降为 0，不会让输入控件失焦，
+   * 结果是键盘已经消失但光标仍持续闪烁。真实收起沿补一次原生 blur；切表情/加号面板
+   * 时保留原焦点，避免破坏面板与输入框之间的既有切换逻辑。
+   */
+  function blurMainChatInputAfterKeyboardClosed(): void {
+    if (inputFocused.value != true) return;
+    if (panelMode.value == "emoji" || panelMode.value == "plus") return;
+    blurMainChatInput();
+  }
+
+  /**
+   * 键盘被系统收起但输入框没失焦（Android 键盘右上「下三角」/ 鸿蒙收起箭头）时强制重开：
+   * 原生控件仍持焦点、光标还在闪，`focus` 属性对已聚焦控件是空操作，键盘唤不回。
+   * 处置=先真正断一次焦（Android textarea 走元素 blur；鸿蒙 editor 走 EditorContext.blur），
+   * 等 @blur 派发完再把 focus 属性推成 true，由框架走完整聚焦流程把软键盘拉起来。
+   * 见 conversation-input 的 scheduleAndroidEditorDefocus（同类「焦点悬挂」结论）。
+   */
+  function reopenChatInputKeyboard(): void {
+    blurMainChatInput();
+    // 等原生 @blur 派发完再推 focus（handleInputBlur 会把 focusRequest 复位 false，
+    // 抢在它前面写 true 会被立刻踩掉，原生已聚焦又收不到 new focus）。
+    setTimeout((): void => {
+      focusRequest.value = true;
+      // #ifdef APP-HARMONY
+      nextTick((): void => {
+        const editor = uni.getElementById("chat-message-editor-input");
+        if (editor != null) {
+          (editor as UniEditorElement).focus();
+        }
+      });
+      // #endif
+    }, 80);
+  }
+
+  /** 拉起键盘：focus 属性 false→true 变化触发（blur 已复位 false）。
+   *  Aa 键、引用/编辑/长按头像 @提及等程序化入口共用；格式横条 icon 一律不动键盘态。 */
   function focusChatInput(): void {
+    // 已聚焦但键盘实际不在（光标在闪、IME 被系统收掉）：Android/鸿蒙不会因此失焦，
+    // 单靠下面的 focus 属性推不动键盘，先断焦再重聚焦（iOS 由系统保证收起即失焦，不触达）。
+    // #ifdef APP-ANDROID || APP-HARMONY
+    if (inputFocused.value && keyboardHeight.value <= 0) {
+      reopenChatInputKeyboard();
+      return;
+    }
+    // #endif
     if (inputFocused.value) {
       return;
     }
@@ -5227,10 +5525,21 @@
     // body=null（撤回/审核拦截）不出气泡；text 读 body.text，image 读 body.url，
     // rich_text 读 body.text + body.attachments（图片附件与文件/链接附件分开存）
     const bodyRaw = obj["body"];
-    if (bodyRaw != null) {
+    if (row.msgType == "voip" && typeof bodyRaw == "string") {
+      try {
+        const body = JSON.parse<UTSJSONObject>(bodyRaw);
+        if (body != null) {
+          row.voipCallId = readString(body, "callId");
+          row.voipMediaType = readString(body, "mediaType").toLowerCase();
+        }
+      } catch (_e) { /* 历史消息仍可显示摘要。 */ }
+    } else if (bodyRaw != null) {
       const body = bodyRaw as UTSJSONObject;
       row.bodyText = readString(body, "text");
-      if (row.msgType == "image") {
+      if (row.msgType == "voip") {
+        row.voipCallId = readString(body, "callId");
+        row.voipMediaType = readString(body, "mediaType").toLowerCase();
+      } else if (row.msgType == "image") {
         row.imageUrl = readString(body, "url");
       } else if (row.msgType == "file") {
         // 文件消息按链接卡片渲染（与 rich_text 附件同款，可点击打开=下载+系统查看器；
@@ -5262,6 +5571,8 @@
         row.meetingTitle = readString(body, "title");
         row.meetingMedia = readString(body, "mediaType") == "video" ? "video" : "audio";
         row.meetingPasscode = readString(body, "passcode");
+        // 抬头文案在这一步定下来（senderName 已由 WS/历史消息填好）
+        row.meetingInviteFrom = meetingInviteFromLine(row.senderName);
       } else if (row.msgType == "audio") {
         // 语音消息：body.url 即播放地址；duration 秒可缺省（>3600 按 ms 误传换算回秒，
         // 超出合理语音时长不展示，首播后由播放器回填真值）
@@ -5325,6 +5636,15 @@
         }
         // 跳转链接：展示卡（无 actions）靠它落「查看详情」；交互卡也可同时携带
         row.cardActionUrl = readString(body, "actionUrl");
+        if (readString(body, "kind") == "todo") {
+          row.cardTodo = true;
+          row.cardTodoStatus = readString(body, "status");
+          row.cardTodoDue = readString(body, "due");
+          row.cardTodoPriority = readString(body, "priority");
+          row.cardTodoPriorityHot = readBool(body, "priorityHot");
+          row.cardTodoComplete = readString(body, "complete");
+          row.cardTodoAssignee = readString(body, "assignee");
+        }
       } else if (row.msgType == "merge_forward") {
         // 合并转发卡片：title 可缺省（渲染回落「聊天记录」）；预览只取前 2 条，
         // 其余收进「共 N 条」尾行（items 总数用 body.items 原始长度）
@@ -5474,6 +5794,7 @@
       row.audioAsrState = hiddenRaw == true ? 4 : 2;
       row.audioAsrText = cachedAsr;
     }
+    row.voipStatusText = voipStatusTextOf(row);
     return row;
   }
 
@@ -5682,6 +6003,20 @@
       messages.value = messages.value.slice();
     }, 50);
   }
+
+  watch(voipRevision, (): void => {
+    const rows = messages.value;
+    let changed = false;
+    for (let i = 0; i < rows.length; i++) {
+      if (rows[i].msgType != "voip") continue;
+      const next = voipStatusTextOf(rows[i]);
+      if (rows[i].voipStatusText != next) {
+        rows[i].voipStatusText = next;
+        changed = true;
+      }
+    }
+    if (changed) messages.value = rows.slice();
+  });
 
   // ===== 智能体「处理中」转钟驱动（对齐 PC 1.6s/圈；App 端 CSS animation 不可靠，
   // 用 transition 自转——spin-loading 同款：角度单调递增 + linear transition，
@@ -6446,7 +6781,11 @@
    * ★字符串返回（真机对象语法 :class 不响应式更新，同行内灰角标教训）。
    */
   function bubbleCls(msg: ImMsgRow): string {
-    return isMine(msg) ? "chat-bubble--mine" : "";
+    let cls = isMine(msg) ? "chat-bubble--mine" : "";
+    if (msg.cardTodo) {
+      cls = cls.length > 0 ? cls + " chat-bubble--todo" : "chat-bubble--todo";
+    }
+    return cls;
   }
 
   function isSameChatDay(a: Date, b: Date): boolean {
@@ -7217,6 +7556,16 @@
   }
 
   function replaceByClientMsgId(confirmed: ImMsgRow): void {
+    // ★本端发送成功要广播给会话列表：服务端 MSG_RECV 只发给对端，不回推发送端，
+    // 消息页那行的 lastMsgDigest/lastMsgAt 只有重拉 /conversations 才会变成刚发的
+    // 这条（否则从会话页返回后列表摘要一直停在对方上一条，切换 tab 才刷新）。
+    // 收口在本函数（文本/媒体/语音/重发成功的确认都经此），消息页侧 500ms 去抖 +
+    // 隐藏期只记欠账、回页立即拉（见 message-content 订阅处）。
+    const sent = new UTSJSONObject();
+    sent["convId"] = convId.value;
+    sent["msgId"] = confirmed.msgId;
+    sent["sendTime"] = confirmed.sendTime;
+    eventBus.emit(`${EVENT_TYPE.ImMessageSent}`, sent);
     const rows = messages.value;
     for (let i = 0; i < rows.length; i++) {
       if (rows[i].clientMsgId.length > 0 && rows[i].clientMsgId == confirmed.clientMsgId) {
@@ -7409,12 +7758,18 @@
     // 续轮只写模块级状态（read 标记 / unread-total pull），无页面依赖，离开后照常推进。
     while (wantedReadSeq > reportedReadSeq) {
       const seq = wantedReadSeq;
-      const res = await apiImReadReport(convId.value, seq);
+      const targetConv = convId.value;
+      const res = await apiImReadReport(targetConv, seq);
+      // 退页仍可落本账号的已读结果；换账号后的迟到回包必须丢弃。
+      if (pageSessionStamp != getImSessionStamp() || targetConv != convId.value) return;
       if (apiResCode(res) != SUCCESS_CODE) return;
-      reportedReadSeq = Math.max(reportedReadSeq, seq);
+      const confirmed = confirmedConvReadSeq(res, seq);
+      if (confirmed <= 0) return;
+      reportedReadSeq = confirmed;
       // unreadCleared 回显（来源端收不到自己的 CONV_UNREAD 帧）→ 列表行角标本地清
       noteConvReadFromReadReport(convId.value, res);
       refreshImUnreadBadge();
+      if (confirmed < seq) return;
     }
   }
 
@@ -7448,7 +7803,9 @@
 
   /** 合并相邻消息/补拉/页面恢复的水位；只有服务端成功才推进本地确认值。 */
   function reportReadIfNeeded(seq: number): void {
-    if (!isChatActive() || seq <= reportedReadSeq || seq <= 0) return;
+    if (!isChatActive() || seq <= 0) return;
+    noteConvViewedLocally(convId.value, seq);
+    if (seq <= reportedReadSeq) return;
     wantedReadSeq = Math.max(wantedReadSeq, seq);
     if (readReportRunning || readReportTimer != 0) return;
     readReportTimer = setTimeout(() => {
@@ -7491,16 +7848,6 @@
    *  在读历史不打扰（不拽走阅读位置，靠「回到底部」浮钮回最新）；与浮钮 200px
    *  亮钮阈值构成迟滞带，避免临界抖动。初值 true：进页即在底，首个探测前不误拦。 */
   const nearChatBottom = ref<boolean>(true);
-  // 必须放在上述所有 ref 声明之后：chat.uvue 的 UTS 编译不支持函数体前向引用。
-  pullEntrySwipeBackGuard = (): string => {
-    if (nearChatBottom.value != true) return "reading-history";
-    if (keyboardHeight.value > 0) return "keyboard";
-    if (panelMode.value.length > 0) return "panel";
-    if (expandPanel.value.length > 0) return "expand-panel";
-    if (expanded.value == true) return "expanded";
-    if (multiSelectMode.value == true) return "multi-select";
-    return "";
-  };
   /** 触发展示阈值（px）：距底余量超过该值才算「在读历史」——略大于 NEAR_BOTTOM_PX，
    *  避免贴底微滚/回弹就闪钮。 */
   const JUMP_LATEST_TRIGGER_PX = 200;
@@ -7629,6 +7976,14 @@
    *  回到最新消息。只供 pullEntry 调用，不影响普通会话从搜索/文件页返回时保留阅读位置。 */
   function preparePullEntryCommit(): void {
     if (!pullEntryDialog) return;
+    // Stage 背层组件不卸载，上一轮上滑关闭的瞬时手势/防重状态不能带进二次展开。
+    resetStageSwipe();
+    pullEntryClosing = false;
+    pageTouchSwallowed = false;
+    if (pageTouchResetTimer != 0) {
+      clearTimeout(pageTouchResetTimer);
+      pageTouchResetTimer = 0;
+    }
     entryFollowLatest = true;
     showJumpLatest.value = false;
     scrollToBottom();
@@ -7728,6 +8083,11 @@
           inputFocused.value != true ||
           kbFocusReqTs < panelSwitchTs)
       ) {
+        // 记下被拦下的读数：鸿蒙「面板开着、editor 已聚焦，用户再点输入框回键盘」时
+        // 不会有新的 @focus，这一笔真值会被无条件拦掉；用户一旦键入（面板清空前）
+        // 用它把让位接上，见 handleInputTyped。
+        kbSuppressedHeight = height;
+        kbSuppressedTs = now;
         return;
       }
       // 展开面板内嵌表情同款（setExpandPanel("emoji") 恒 hideKeyboard，有收起沿）：
@@ -7903,12 +8263,18 @@
   function pollAndroidImeHeight(): void {
     androidImePollTimer = 0;
     const height = readAndroidImeHeight();
+    const previousHeight = keyboardHeight.value;
     // 与事件回调读数一致时不动（事件正常的机型零开销）；不一致 = 事件丢了，轮询接管；
     // 升降动画沿的中间回声值拦下（isKbEdgeEcho：升沿矮回声/降沿正回声），终值/归零放行
     let applied = false;
     if (height != keyboardHeight.value && !isKbEdgeEcho(height)) {
       applyKeyboardHeight(height, "event");
       applied = true;
+    }
+    // 部分机型收起键盘不派发 blur，且键盘高度事件也可能丢失；轮询确认从正高度归零后
+    // 主动断开输入框焦点，避免键盘消失后光标仍闪烁。
+    if (applied && height <= 0 && previousHeight > 0) {
+      blurMainChatInputAfterKeyboardClosed();
     }
     if (applied) {
       imeReadStreak = imeReadStreak + 1;
@@ -9367,6 +9733,8 @@
     resetQuoteMentionSnapshot();
     editTarget.value = target;
     inputText.value = msg.bodyText;
+    // iOS：整体重写正文后原生光标会复位到 0，不钉到末尾就成了「从头继续改」
+    pinIosInputCaretAtEnd(msg.bodyText);
     focusChatInput();
   }
 
@@ -9988,25 +10356,13 @@
   }
 
   /**
-   * 暂存媒体消费（发送统一出口）：形态判定对齐 PC chooseMessageShape——
-   * 单附件无文字 → image/video；有文字或多附件 → 一条 rich_text。
-   * 文字发送键（handleSend）与语音识别（handleVoiceStop）共用：
-   * 语音模式下说完自动发送时，同样带上已选暂存图一起发。
-   * @return true = 本次消费了暂存图并已发起发送（调用方直接 return）；
-   *         false = 无暂存图，调用方走自己的纯文本路径
+   * 暂存媒体合成一条 rich_text 发送（文案 + 附件 / 无文案多图共用）：
+   * 乐观行与串行上传见 sendRichTextWithRow。
+   * ★单行只承载一个内联视频（row.videoUrl 单字段），第 2+ 个视频附件在收发两端
+   * 都会被降级成文件卡片（只剩文件名 + 未下载文案）；无文案的多选视频不走这里，
+   * 由 dispatchStagedSend 逐条拆成独立视频消息。
    */
-  function dispatchStagedSend(text: string): boolean {
-    if (stagedImages.value.length == 0) {
-      return false;
-    }
-    const media = stagedImages.value;
-    stagedImages.value = [];
-    if (text.length == 0 && media.length == 1) {
-      // 单附件走既有媒体队列，保留图片/视频类型；清掉残留的纯空白输入。
-      inputText.value = "";
-      queueMediaRow(media[0].localPath, stagedMediaName(media[0]), media[0].kind == "image", media[0].kind == "video");
-      return true;
-    }
+  function sendStagedRichTextWithRow(text: string, media: StagedImage[]): void {
     const richBody = applyActiveMarks(text);
     inputText.value = "";
     const clientMsgId = generateUUID();
@@ -10044,6 +10400,78 @@
     journalOutgoingRow(row);
     scrollToBottom();
     mediaSendChain = mediaSendChain.then((): Promise<void> => sendRichTextWithRow(row, media));
+  }
+
+  /**
+   * 暂存媒体消费（发送统一出口）：形态判定对齐 PC chooseMessageShape——
+   * 单附件无文字 → image/video；有文字或多附件 → 一条 rich_text。
+   * ★例外：无文案的多选视频不进 rich_text，逐个拆成独立视频消息（见下方注释）。
+   * 文字发送键（handleSend）与语音识别（handleVoiceStop）共用：
+   * 语音模式下说完自动发送时，同样带上已选暂存图一起发。
+   * @return true = 本次消费了暂存图并已发起发送（调用方直接 return）；
+   *         false = 无暂存图，调用方走自己的纯文本路径
+   */
+  function dispatchStagedSend(text: string): boolean {
+    if (stagedImages.value.length == 0) {
+      return false;
+    }
+    const media = stagedImages.value;
+    stagedImages.value = [];
+    if (text.length == 0 && media.length == 1) {
+      // 单附件走既有媒体队列，保留图片/视频类型；清掉残留的纯空白输入。
+      inputText.value = "";
+      queueMediaRow(media[0].localPath, stagedMediaName(media[0]), media[0].kind == "image", media[0].kind == "video");
+      return true;
+    }
+    if (text.length == 0) {
+      // 无文案多附件：视频逐个独立成消息。rich_text 行只有一个 videoUrl 字段，
+      // 第 2+ 个视频附件会被降级成文件卡片（真机表现=多选视频一起发时只有第一个
+      // 有预览，其余只剩文件名 + 未下载）；拆条后各自走视频消息管线内联预览/播放
+      // （PC 的多视频网格点播在移动端没有对应控件，微信/企微移动端同样逐条发送）。
+      // 图片按连续段合并：单张 → image 消息，多张 → 一条 rich_text 多图网格（原行为）。
+      inputText.value = "";
+      let images: StagedImage[] = [];
+      for (let i = 0; i < media.length; i++) {
+        const item = media[i];
+        if (item.kind == "video") {
+          if (images.length == 1) {
+            queueMediaRow(images[0].localPath, stagedMediaName(images[0]), true, false);
+          } else if (images.length > 1) {
+            sendStagedRichTextWithRow("", images);
+          }
+          images = [] as StagedImage[];
+          queueMediaRow(item.localPath, stagedMediaName(item), false, true);
+        } else {
+          images.push(item);
+        }
+      }
+      if (images.length == 1) {
+        queueMediaRow(images[0].localPath, stagedMediaName(images[0]), true, false);
+      } else if (images.length > 1) {
+        sendStagedRichTextWithRow("", images);
+      }
+      return true;
+    }
+    // 有文案/图文混排：合成一条 rich_text（PC sendComposed 契约不变）。其中第 2+ 个
+    // 视频附件在单行数据模型里无处安放（同样会降级成文件卡片），拆出来紧跟其后
+    // 作为独立视频消息发送——首个视频仍留在 rich_text 内联播放，顺序与选择一致。
+    const richMedia: StagedImage[] = [];
+    const extraVideos: StagedImage[] = [];
+    let videoTaken = false;
+    for (let i = 0; i < media.length; i++) {
+      if (media[i].kind == "video") {
+        if (videoTaken) {
+          extraVideos.push(media[i]);
+          continue;
+        }
+        videoTaken = true;
+      }
+      richMedia.push(media[i]);
+    }
+    sendStagedRichTextWithRow(text, richMedia);
+    for (let i = 0; i < extraVideos.length; i++) {
+      queueMediaRow(extraVideos[i].localPath, stagedMediaName(extraVideos[i]), false, true);
+    }
     return true;
   }
 
@@ -10516,12 +10944,15 @@
     uni.showToast({ title: t("Mobile.Message.videoPlayFailed"), icon: "none" });
   }
 
-  /** 原生全屏状态回写；不重建播放器、不 seek，退出后保留原进度。 */
+  /** 原生全屏状态回写；Android 返回布局由全屏前安装的原生绘制守卫处理。 */
   function handleVideoFullscreenChange(msgId: string, eventValue: Any): void {
     const event = eventValue as UniVideoFullScreenChangeEvent;
     const fullscreen = event.detail.fullScreen;
     const playerId = chatVideoKeyOf(msgId);
     confirmChatVideoFullscreen(fullscreen, playerId);
+    // #ifdef APP-ANDROID
+    confirmAndroidChatVideoControls(playerId, fullscreen);
+    // #endif
     cancelChatVideoFullscreenSettle();
     chatVideoFullscreenSettleTimer = setTimeout((): void => {
       chatVideoFullscreenSettleTimer = 0;
@@ -10545,6 +10976,12 @@
    *  （临时目录重启后可能被系统清理）。探测失败≠删行——行保留失败态，重发时提示。 */
   function localFileReadable(path: string): boolean {
     if (path.length == 0) {
+      return false;
+    }
+    // ★远程地址恒不是本地文件：iOS 的 accessSync 失败只打 log 不抛异常（见下方分支），
+    //  https:// 地址会一路被判「可读」→ 直接喂给 uni.uploadFile → 「request system error」。
+    //  （2026-11-24 已发送语音「转文字」iOS 必失败即此因）
+    if (path.indexOf("http://") == 0 || path.indexOf("https://") == 0) {
       return false;
     }
     // #ifdef H5
@@ -10780,12 +11217,56 @@
     }
   }
 
-  /** STT 按文件扩展名识别格式：下载临时名无扩展名时补拷一份 .wav（失败回落原路径试传）。 */
+  /**
+   * STT 取本地音频文件（仅服务端地址走这里）：
+   * · 受保护 /api/f/** → downloadAuthProtectedFileToTemp（鸿蒙 ak 直链 + 三级兜底）。
+   *   ★不能复用 fetchChatVideoProtectedUrl：那是裸 downloadFile + Bearer，鸿蒙跟随
+   *   302 到对象存储时会把 Bearer 原样转发，S3 判非法签名回 400（2026-11-02 实证，
+   *   本次「鸿蒙转文字报 400」即此路径）；视频侧早就 ak 优先，语音这条一直没接上。
+   * · 非受保护（第三方 CDN 直链等）→ 裸头整段下载。
+   */
+  function downloadAudioForStt(url: string): Promise<string> {
+    // #ifdef APP
+    if (isAuthProtectedFileUrl(url)) {
+      return downloadAuthProtectedFileToTemp(url);
+    }
+    return new Promise<string>((resolve, reject) => {
+      uni.downloadFile({
+        url: resolveAuthProtectedFileFetchUrl(url),
+        header: {} as UTSJSONObject,
+        success: (res) => {
+          const tempPath = res.tempFilePath;
+          if (res.statusCode == 200 && tempPath != null && tempPath.length > 0) {
+            resolve(tempPath);
+            return;
+          }
+          reject(new Error(translateFn("Mobile.Error.downloadStatus", objectI18nParams({ status: res.statusCode }), "")));
+        },
+        fail: (err) => {
+          reject(new Error(err.errMsg != null ? err.errMsg : "download fail"));
+        },
+      });
+    });
+    // #endif
+    // #ifndef APP
+    return Promise.resolve(url);
+    // #endif
+  }
+
+  /** STT 按文件扩展名识别格式（平台靠后缀认格式）：已是已知音频后缀则原样用，
+   *  无后缀/未知后缀才补拷一份 .wav（失败回落原路径试传）。 */
   function ensureWavSuffixForStt(path: string, msgId: string): string {
     // #ifdef APP
-    const lower = path.toLowerCase();
-    if (path.length == 0 || (lower.length >= 4 && lower.substring(lower.length - 4) == ".wav")) {
+    if (path.length == 0) {
       return path;
+    }
+    const lower = path.toLowerCase();
+    const knownAudioExts = [".wav", ".mp3", ".m4a", ".aac", ".ogg", ".webm", ".amr", ".flac"];
+    for (let i = 0; i < knownAudioExts.length; i++) {
+      const ext = knownAudioExts[i];
+      if (lower.length > ext.length && lower.substring(lower.length - ext.length) == ext) {
+        return path;
+      }
     }
     const target = `${uni.env.USER_DATA_PATH}/asr-${msgId}.wav`;
     try {
@@ -10804,7 +11285,7 @@
 
   /**
    * 长按「转文字」（仅 App，动作项在 buildActionsFor 收敛）：本地占位行直传 wav /
-   * 远端行整段下载（受保护 /api/f/ 自动带鉴权头，复用视频兜底下载封装）→ 上传
+   * 远端行整段下载（受保护 /api/f/ 走 downloadAudioForStt：鸿蒙 ak 直链，其余端 Bearer）→ 上传
    * /api/audio/stt → 文本落在语音条下方。转写中行内小白块三点 loading（audioAsrState=1
    * 同时抑制菜单项，防重入）；结果仅存 chatAsrTextCache，IM 消息体无文本字段不落库。
    * 已收起（state=4）再点=直接展开缓存文本，不重新转写。
@@ -10827,12 +11308,21 @@
     setRowAsrState(msgId, 1, "");
     let uploadPath = "";
     try {
-      if (localFileReadable(msg.audioUrl)) {
+      const audioUrl = msg.audioUrl;
+      // ★先按地址形态分流，不能只问 localFileReadable：iOS 上它对 https 地址恒判
+      // 「可读」（accessSync 失败不抛异常），会把远程地址当 filePath 交给 uploadFile。
+      const isRemote = audioUrl.indexOf("http://") == 0 ||
+        audioUrl.indexOf("https://") == 0 ||
+        isAuthProtectedFileUrl(audioUrl);
+      if (isRemote) {
+        // 服务端地址：整段下载到临时文件（受保护地址按端选链路，见 downloadAudioForStt）
+        uploadPath = await downloadAudioForStt(audioUrl);
+      } else if (localFileReadable(audioUrl)) {
         // 本地占位行（刚录的 wav 直传）或已落盘缓存：文件就在，免下载
-        uploadPath = msg.audioUrl;
+        uploadPath = audioUrl;
       } else {
-        // 远端地址：整段下载到临时文件（同视频整段兜底路径，含受保护鉴权头）
-        uploadPath = await fetchChatVideoProtectedUrl(msg.audioUrl, null);
+        // 既不是服务端地址、本地文件也已失效（重启后临时目录被清）
+        throw new Error(t("Mobile.Message.sendFileExpired"));
       }
       uploadPath = ensureWavSuffixForStt(uploadPath, msgId);
       const audio = new AudioFile(uploadPath, msg.audioDuration, 0, "wav");
@@ -10845,18 +11335,11 @@
       chatAsrHidden.set(msgId, false);
       setRowAsrState(msgId, 2, text);
     } catch (error: any) {
+      // 原始原因（下载/网络/平台错误码）只进日志：后端 message 与系统异常文案对用户
+      // 没有可操作性，界面统一一句「转写失败，请稍后重试」。
       console.error("[ChatAudio] voice to text failed msgId=" + msgId, error);
       setRowAsrState(msgId, 3, "");
-      let tip = "";
-      try {
-        const err = error as Error;
-        if (err != null && err.message != null) {
-          tip = err.message;
-        }
-      } catch (_e) {
-        // ignore
-      }
-      uni.showToast({ title: tip.length > 0 ? tip : t("Mobile.Message.voiceTranscribeFailed"), icon: "none" });
+      uni.showToast({ title: t("Mobile.Message.voiceTranscribeFailed"), icon: "none" });
     }
     // #endif
   }
@@ -10935,6 +11418,33 @@
     openImMergeRecord(session);
   }
 
+  /** 点击历史语音/视频通话记录：按原媒体类型重新发起一通新通话。 */
+  function redialVoipRecord(msg: ImMsgRow): void {
+    if (msg.revoked) return;
+    if (msg.voipMediaType != "audio" && msg.voipMediaType != "video") {
+      uni.showToast({ title: t("Mobile.Voip.unknownMediaType"), icon: "none" });
+      return;
+    }
+    // 对齐 PC：智能体单聊只有语音（代理侧只发布音频），视频历史记录不重拨；
+    // 旧链路（无原生 voip）也没有智能体接听路径，维持原提示。
+    if (isSystemConvLike.value ||
+        (isAgentPeerConversation() && (!isNativeImVoipEnabled() || msg.voipMediaType != "audio"))) {
+      uni.showToast({ title: t("Mobile.Voip.unsupportedConversation"), icon: "none" });
+      return;
+    }
+    if (isGroupLike.value) {
+      uni.navigateTo({
+        url: `/subpackages/pages/im-call/im-group-call-select?convId=${convId.value}&name=${encodeURIComponent(titleName.value)}&media=${msg.voipMediaType}`,
+      });
+      return;
+    }
+    if (isNativeImVoipEnabled()) {
+      startVoipCall(convId.value, msg.voipMediaType);
+      return;
+    }
+    startOutgoingImCall(convId.value, titleName.value, peerAvatar.value, msg.voipMediaType);
+  }
+
   /** 气泡点按：失败行重发优先（先于语音播放/卡片详情——微信同款，失败行点哪都是重发）；
    *  其余按类型分派。 */
   function handleBubbleTap(msg: ImMsgRow): void {
@@ -10946,6 +11456,10 @@
     }
     if (msg.status == 2 && msg.local) {
       retrySendRow(msg);
+      return;
+    }
+    if (msg.msgType == "voip") {
+      redialVoipRecord(msg);
       return;
     }
     // 语音消息：点按=播放/停止（微信同款；不出时间行）
@@ -10960,12 +11474,26 @@
     }
     // 会议邀请：上报已处理（其它端摘掉该邀请并停铃）+ 入会（create=false，绝不凭空建房）
     if (msg.msgType == "meeting_invite" && msg.meetingRoom.length > 0) {
+      // ★整颗气泡都可点，不能只靠卡片里的按钮拦截：通话/会议中直接点气泡同样只提示，
+      //   不自动挂断当前通话（与 PC 会议邀请卡一致）。
+      if (meetingBusyKey().length > 0) {
+        uni.showToast({ title: t("Mobile.Meeting.finishCurrentMediaFirst"), icon: "none" });
+        return;
+      }
       apiImMeetingInviteHandled(convId.value, msg.msgId, msg.meetingInviteId, msg.meetingRoom, true);
+      // 从聊天卡片进会也算「已处理」：收起全局邀请条并停铃，同一条邀请不再重复弹。
+      hideHandledMeetingInviteBanner(msg.msgId, msg.meetingInviteId);
+      // #ifdef APP-HARMONY
+      // 系统卡片可能还挂着同一条邀请，一并交给原生收起。
+      markNativeMeetingInviteHandled(msg.msgId);
+      // #endif
+      // 邀请入会同样默认静音、关摄像头，不再带 call/video 自动开设备。
       uni.navigateTo({
         url:
           `/subpackages/pages/im-meeting/im-meeting-room?room=${encodeURIComponent(msg.meetingRoom)}` +
-          `&title=${encodeURIComponent(msg.meetingTitle)}&status=1&host=0&call=1` +
-          `&video=${msg.meetingMedia == "video" ? "1" : "0"}` +
+          `&title=${encodeURIComponent(msg.meetingTitle)}&status=1&host=0` +
+          // 群里的会议/群通话卡片带群会话 id：会中「邀请参会人」据此把群成员排在最前
+          (isGroupLike.value ? `&convId=${convId.value}` : "") +
           (msg.meetingPasscode.length > 0 ? `&pc=${encodeURIComponent(msg.meetingPasscode)}` : ""),
       });
       return;
@@ -11617,6 +12145,25 @@
     if (url.length == 0) {
       return;
     }
+    const todoMark = "nuwax://todo?id=";
+    if (url.indexOf(todoMark) == 0) {
+      const todoId = url.substring(todoMark.length);
+      let todoDigits = true;
+      if (todoId.length == 0) {
+        todoDigits = false;
+      }
+      for (let i = 0; i < todoId.length; i++) {
+        const ch = todoId.charAt(i);
+        if (ch < "0" || ch > "9") {
+          todoDigits = false;
+          break;
+        }
+      }
+      if (todoDigits) {
+        uni.navigateTo({ url: "/pages/todo/todo-detail?id=" + todoId });
+      }
+      return;
+    }
     // 消息体的 actionUrl 可能是站内相对路径（如 /repo/doc/xxx，PC 端渲染时才补域名），
     // web-view 只能加载完整地址，不补全就是白屏（此前 iPhone 白屏的根因）
     const base = getApiBaseUrl();
@@ -11624,6 +12171,8 @@
       url = base + url;
     }
     if (openNativeSpaceInviteLink(url)) return;
+    // 会议邀请链接：App 内直接进会（设了密码的先填密码），不开 webview
+    if (openNativeMeetingInviteLink(url)) return;
     // 工作商业版未授权：资料库卡片链接不开 webview，toast 授权提示
     //（本路径直开 webview 页、不经 handleExternalLink，须单独拦）
     if (isWorkCommercialRepoLinkBlocked(url)) {
@@ -12138,6 +12687,25 @@
     }
   }
   const waveformBars = ref<ChatWaveformBar[]>([] as ChatWaveformBar[]);
+  /** 蒙层视图模型：模板只捕获这一个对象，阶段/波形/草稿不再各自占渲染参数。 */
+  const voiceMaskView = computed((): ChatVoiceMaskModel => {
+    const bars = waveformBars.value;
+    const heights: number[] = [];
+    for (let i = 0; i < bars.length; i++) {
+      heights.push(bars[i].height);
+    }
+    const draft = voiceDraftText.value;
+    return new ChatVoiceMaskModel(
+      voiceStage.value,
+      recordWillCancel.value == true,
+      recordOverlayHint.value,
+      heights,
+      draft,
+      voiceDraftFocus.value == true,
+      voicePcmPath.value.length > 0,
+      draft.trim().length > 0 && voiceAudioSending.value != true,
+    );
+  });
   let voiceWaveTimer = 0;
 
   /** 波形包络：中间高两侧低（1-dist²）叠随机抖动模拟音量起伏（参考实现同款参数）。 */
@@ -12415,6 +12983,37 @@
     }
     closeVoiceEdit();
     handleVoiceStop(text);
+  }
+
+  /** 蒙层子组件的动作（UTS 先声明后使用：须在各 handleVoice* 之后）。 */
+  function handleVoiceMaskAction(kind: string): void {
+    if (kind == "focus") {
+      handleVoiceDraftFocus();
+      return;
+    }
+    if (kind == "blur") {
+      handleVoiceDraftBlur();
+      return;
+    }
+    if (kind == "cardtap") {
+      handleVoiceCardTap();
+      return;
+    }
+    if (kind == "cancel") {
+      handleVoiceEditCancel();
+      return;
+    }
+    if (kind == "sendAudio") {
+      handleVoiceSendAudio();
+      return;
+    }
+    if (kind == "confirm") {
+      handleVoiceEditConfirm();
+    }
+  }
+
+  function handleVoiceMaskDraft(value: string): void {
+    voiceDraftText.value = value;
   }
 
   function handleVoiceError(error: any): void {
@@ -13573,6 +14172,21 @@
    *  同款成员选择页（consumeTypedAt 已回退该 @，选中后统一重插 "@token "）。 */
   function handleInputTyped(): void {
     if (panelMode.value == "emoji" || panelMode.value == "plus") {
+      // #ifdef APP-HARMONY
+      // 面板还开着就收到用户键入 = 键盘真的在：鸿蒙 editor 已聚焦时再点输入框只抬 IME、
+      // 不派发 @focus，键盘升起的真值被 applyKeyboardHeight 面板守卫整笔拦下，
+      // keyboardHeight 仍是 0。此时若直接清面板，liftPx 会从面板高塌到 0——真机症状：
+      // 表情面板选完表情、点光标到表情后面再删除，页面下落、键盘盖住输入框。
+      // 清面板前先用被拦下的真值（近 5s 内）或缓存高度把让位接上，后续真事件幂等校正。
+      if (keyboardHeight.value <= 0) {
+        const estimate = kbSuppressedHeight > 0 && Date.now() - kbSuppressedTs < 5000
+          ? kbSuppressedHeight
+          : kbLastHCache;
+        if (estimate > 0) {
+          applyKeyboardHeight(estimate, "predict");
+        }
+      }
+      // #endif
       panelMode.value = "";
     }
     syncListKind();
@@ -14094,8 +14708,8 @@
       if (isCamera != true) {
         pickHarmonyAlbumMedia(
           room,
-          (paths: string[], isVideos: boolean[]): void => {
-            stagePickedAlbumFiles(paths, isVideos, room);
+          (paths: string[], isVideos: boolean[], posters: string[]): void => {
+            stagePickedAlbumFiles(paths, isVideos, room, posters);
           },
           (_code: string, _message: string): void => {
             // 取消/失败均静默（对齐 chooseMedia fail 的非权限路径；
@@ -14311,23 +14925,47 @@
     });
   }
 
-  /** 顶栏右侧统一分发（call=语音/视频通话，more=会话详情）：两枚按钮共用一个函数，
+  /** 顶栏右侧统一分发（todo=待办，call=语音/视频通话，more=会话详情）：三枚按钮共用一个函数，
    *  避免聊天页渲染 lambda 再多捕获一个函数（Android 255 参数上限）。
+   *  todo：群会话带 groupConvId 进群待办，单聊进个人待办。
    *  call：单聊直拨；群聊进选人页（群内只叫被勾选的人，其余人点群卡片加入）。
    *       智能体单聊与系统通知会话没有对端人，直接提示不支持。
    *  more：群式会话进群设置页；单聊进对端个人资料页（handleAvatarTap 同款路由与参数
    *       ——name/头像先出首帧，资料页自行解析；对端为智能体带 subject=agent 走智能体
    *       形态。对端 userId 由 convDetail 异步回填，未就绪时静默不跳）。 */
   function handleHeaderAction(kind: string): void {
-    if (kind == "call") {
-      if (isAgentP2p.value || isSystemConvLike.value) {
-        uni.showToast({ title: "当前会话暂不支持通话", icon: "none" });
+    if (kind == "todo") {
+      if (convId.value.length == 0) {
         return;
       }
+      let url = "/pages/todo/todo";
+      if (isGroupLike.value) {
+        url = url + "?groupConvId=" + convId.value;
+      }
+      uni.navigateTo({ url: url });
+      return;
+    }
+    if (kind == "call") {
+      // 对齐 PC 2026-11-30：系统通知会话没有对端人，整根拦；智能体单聊一期只有音频
+      // （代理侧只发布 LocalAudioTrack，视频邀请会被 CALL_UNSUPPORTED_MEDIA 拒且不降级），
+      // 菜单只保留「语音通话」；旧链路没有智能体接听路径，也维持原提示。
+      if (isSystemConvLike.value) {
+        uni.showToast({ title: t("Mobile.Voip.unsupportedConversation"), icon: "none" });
+        return;
+      }
+      const agentPeer = isAgentPeerConversation();
+      if (agentPeer && !isNativeImVoipEnabled()) {
+        uni.showToast({ title: t("Mobile.Voip.unsupportedConversation"), icon: "none" });
+        return;
+      }
+      const items: string[] = ["语音通话"];
+      if (!agentPeer) {
+        items.push("视频通话");
+      }
       uni.showActionSheet({
-        itemList: ["语音通话", "视频通话"],
+        itemList: items,
         success: (res) => {
-          const media = res.tapIndex == 1 ? "video" : "audio";
+          const media = !agentPeer && res.tapIndex == 1 ? "video" : "audio";
           if (isGroupLike.value) {
             uni.navigateTo({
               url: `/subpackages/pages/im-call/im-group-call-select?convId=${convId.value}&name=${encodeURIComponent(titleName.value)}&media=${media}`,
@@ -14495,7 +15133,9 @@
     }
     // 空间 docs 页用完整库 UI：不带 just_show_content/hide_sheet（那是单篇文档预览参数，
     // PC iframe 同样裸拼 /repo/space/{id}/docs）；登录态由 webview 页 /repo/ 注入换票
-    const base = getApiBaseUrl();
+    // ★域名走 resolveRepoRequestOrigin：生产 H5 的 getApiBaseUrl() 恒为空（同源相对请求），
+    //  用它才会回退到 window.location.origin；App 端有值，取值与原来完全一致。
+    const base = resolveRepoRequestOrigin();
     if (base.length == 0) {
       uni.showToast({ title: docsErrorText(null), icon: "none" });
       return;
@@ -15524,7 +16164,6 @@
     convId.value = readOption(options, "convId");
     pullEntryDialog = readOption(options, "pullEntry") == "1";
     pullEntryClosing = false;
-    pullEntryScreenHeight = uni.getWindowInfo().windowHeight;
     // 「N 条新消息」提示：模块级 ref 跨页存活，本页首帧前无条件清零（条数由本页推导，
     // 组件零绑定读模块 ref，见 utils/chatNewMsgTip.uts）
     newMsgTipCount = 0;
@@ -15553,6 +16192,8 @@
         }
         stagedImages.value = restored;
       }
+      // 记下本实例的起点修订号：之后退页 flush 时据此判断草稿是否已被别的实例改过
+      noteDraftRev();
     }
     const convTypeRaw = readOption(options, "convType");
     const parsedType = parseFloat(convTypeRaw);
@@ -15673,6 +16314,8 @@
     // 保存监听 id 精确注销（无参 off 会清掉全局所有监听，殃及 conversation-input 等组件）；
     // Android 上事件可能不派发（子页返回后），由 startAndroidImePolling 轮询兜底
     chatKeyboardListenerId = uni.onKeyboardHeightChange((res) => {
+      const keyboardWasVisible = keyboardHeight.value > 0;
+      const keyboardWasConfirmed = kbPredictConfirmed;
       // 相同高度的重复回调忽略（收起时可能补发多次 0），避免无谓重排；
       // 但预抬后同高回调 = 真值确认，须清看门狗防误回落；同高确认也证明当前值即终值，
       // 必须同时撤销缓落地的矮中间值（否则 500ms 后落地矮值 = 让位先落后弹）
@@ -15728,6 +16371,18 @@
       }
       applyKeyboardHeight(res.height, "event");
       // #ifdef APP-ANDROID
+      if (res.height <= 0 && keyboardWasVisible) {
+        blurMainChatInputAfterKeyboardClosed();
+      }
+      // #endif
+      // #ifdef APP-HARMONY
+      // 鸿蒙聚焦时可能先按缓存预抬；只有真实键盘高度已确认后再收到 0 才算收起，
+      // 防止键盘刚拉起时的初始 0 回调误把 editor 断焦。
+      if (res.height <= 0 && keyboardWasVisible && keyboardWasConfirmed) {
+        blurMainChatInputAfterKeyboardClosed();
+      }
+      // #endif
+      // #ifdef APP-ANDROID
       // 残留让位自愈网：事件通道不启轮询，这一笔正高度之后真实的「收起 0」若丢失
       // （相册/文件选择器、系统权限弹窗返回后这类机型常见），没人再按 insets 把它清回 0，
       // 让位就永久挂在半空（输入坞下方留白）。正高度落地后确保 IME 轮询链在跑：它按
@@ -15765,6 +16420,9 @@
   }
 
   function onPageUnload(): void {
+    // #ifdef APP-ANDROID
+    cancelAndroidChatVideoInlineLayout();
+    // #endif
     cancelChatVideoFullscreenSettle();
     // 顶部页签：解除本页对模块级 store 的注册（清链接列表与「打开链接」回调）。
     // ★只在这里清、不在 onHide 清：进子页（Pin/文件/资料库）会走 onHide，那时清掉
@@ -15881,10 +16539,61 @@
     clearFlashTimers();
   }
 
+  /**
+   * 群待办快速创建回到本页：输入框左侧亮「待办」，正文预填 @女娲 新建待办：。
+   * 成员名片能对上默认智能体时用成员 token，发送时提及反扫才能带上对方。
+   */
+  async function applyGroupTodoCompose(): Promise<void> {
+    if (!consumeGroupTodoCompose(convId.value)) {
+      return;
+    }
+    if (isGroupLike.value != true || convDisbanded.value) {
+      return;
+    }
+    if (members.value.length == 0) {
+      await loadMembers();
+    }
+    let agentName = "";
+    const agentId = await resolveDefaultIMAgentId();
+    agentName = await resolveDefaultIMAgentName(agentId);
+    if (agentName.length == 0) {
+      agentName = t("Mobile.Share.appName");
+    }
+    let token = "";
+    const all = members.value;
+    for (let i = 0; i < all.length; i++) {
+      const member = all[i];
+      if (member.token == agentName || member.name == agentName || member.nickName == agentName) {
+        token = member.token;
+        break;
+      }
+    }
+    if (token.length == 0) {
+      token = agentName;
+    }
+    inputText.value = "@" + token + " " + t("Mobile.Discover.todoQuickComposeLead");
+    chatTodoComposeOn.value = true;
+    if (voiceMode.value) {
+      voiceMode.value = false;
+    }
+    setTimeout((): void => {
+      if (pageVisible == true) {
+        focusChatInput();
+      }
+    }, 300);
+  }
+
   // 首次 onShow 与 onLoad 的首屏拉取重合，跳过避免重复请求（message.uvue 同款惯用法）
   let chatHasShownOnce = false;
   function onPageShow(): void {
     pageVisible = true;
+    // 会议子页的广播可能早于服务端状态对读可见；回到聊天页再补发一次，
+    // 让仍挂载的会议邀请卡片立即重查并切成“已结束/已取消”。
+    eventBus.emit(IM_MEETING_CHANGED_EVENT, {});
+    // 输入框与草稿对齐（背层 Stage 实例跨进入复用，别的实例可能已改过草稿；
+    // 正常路径两侧相等，不改写。见 syncComposerFromDraft）
+    syncComposerFromDraft();
+    applyGroupTodoCompose();
     // 占位提示轮换随回页恢复（onHide 停过；隐藏期间不写响应式、不触发整页重渲染）。
     // 已聚焦过（agentGuidePromptFocusStopped）时 start 内部自会拦掉，回页不会重新轮播
     startAgentGuidePromptRotation();
@@ -15989,6 +16698,9 @@
   }
 
   function onPageHide(): void {
+    // #ifdef APP-ANDROID
+    cancelAndroidChatVideoInlineLayout();
+    // #endif
     // 输入框占位提示轮换：离页即停（隐藏页不必每 5s 写一次响应式、白纱也不该在幕后动）
     stopAgentGuidePromptRotation();
     cancelChatVideoFullscreenSettle();
@@ -16050,7 +16762,7 @@
 
   function onPageReady(): void {
     // 二次刷新底部安全区（iOS 首帧前 safeAreaInsets 可能为 0）
-    safeBottomPx.value = getSafeAreaBottom();
+    safeBottomPx.value = readSafeBottomPx();
     // 进页静默窗：等首帧布局（含鸿蒙上晚一拍才落地的内联样式）稳定后再放开让位过渡，
     // 否则 dock 底距会从 0 缓动到终值 —— 「工具栏先贴底、再上跳一个安全距离」
     setTimeout((): void => {
@@ -16090,6 +16802,11 @@
     onPageUnload: onPageUnload as any,
     onPageBackPress: onPageBackPress as any,
     preparePullEntryCommit: preparePullEntryCommit as any,
+    // 草稿同步落盘：背层会话（tab-shell Stage）退页要等收层动画结束才派发 onPageHide，
+    // 由父级在收层起点主动调一次，避免去抖窗内的最后一次输入（尤其删空）晚于重进回显。
+    flushChatDraft: flushChatDraft as any,
+    // 回页/拉入时与草稿对齐输入框（背层实例跨进入复用，别的实例可能已改过草稿）
+    syncComposerFromDraft: syncComposerFromDraft as any,
   });
 </script>
 
@@ -16171,10 +16888,10 @@
     background-color: rgba(81, 71, 255, 0.06);
   }
 
-  /* 右侧「通话 + 详情」两枚按钮：固定 72px（两枚 36px），左侧返回组同宽，
-     标题基准才保持在正中（与 chat-header__left 的 72px 成对，改一处必改另一处） */
+  /* 右侧「待办 + 通话 + 详情」三枚按钮：固定 108px（三枚 36px），左侧返回组同宽，
+     标题基准才保持在正中（与 chat-header__left 的 108px 成对，改一处必改另一处） */
   .chat-header__actions {
-    width: 72px;
+    width: 108px;
     display: flex;
     flex-direction: row;
     align-items: center;
@@ -16217,9 +16934,9 @@
   /* 返回键 + 未读角标横排组：占原返回键槽位（角标进布局流，不越按钮盒——App 原生
      渲染裁剪越界子元素）；标题居中基准随左组加宽右移半角标宽（飞书同样不保绝对居中） */
   .chat-header__left {
-    /* 与右侧 .chat-header__actions 同宽 72px：标题保持居中。用 min-width 不用 width ——
+    /* 与右侧 .chat-header__actions 同宽 108px：标题保持居中。用 min-width 不用 width ——
        未读角标进布局流会把左组撑宽（App 原生裁剪越界子元素，定宽会切角标） */
-    min-width: 72px;
+    min-width: 108px;
     display: flex;
     flex-direction: row;
     align-items: center;
@@ -16261,7 +16978,14 @@
   }
 
   .chat-header__title {
+    /* ★必须显式定宽 + text-align：只给 max-width 时，Android/iOS 的 text 对 nowrap
+       长文本不按 210 收窄（按内容宽撑开），在 align-items:center 的标题列里居中溢出，
+       长会话名看着像「整体居中且左端被裁」；鸿蒙端会按 max-width 截断所以表现正常。
+       width:100% 把盒子钉在标题列宽度上（宽屏再由 210 上限收口），短名靠 text-align
+       仍居中，长名从左侧起排、尾部省略号，三端一致。 */
+    width: 100%;
     max-width: 210px;
+    text-align: center;
     font-size: 16.5px;
     line-height: 23px;
     font-weight: 500;
@@ -16598,6 +17322,16 @@
     align-self: flex-end;
   }
 
+  .chat-bubble--todo {
+    width: 254px;
+    padding: 14px 14px 12px;
+    background-color: #ffffff;
+    border-width: 1px;
+    border-style: solid;
+    border-color: #e6e4ff;
+    border-radius: 16px;
+  }
+
   .chat-bubble__text {
     /* 16/25：对齐飞书手机端正文字号（原 15/23 偏小，长段中文密） */
     font-size: 16px;
@@ -16616,58 +17350,6 @@
 
   .chat-bubble__text--link-mine {
     color: #576b95;
-  }
-
-  .chat-meeting-invite {
-    min-width: 190px;
-    display: flex;
-    flex-direction: column;
-  }
-
-  .chat-meeting-invite__title {
-    font-size: 16px;
-    line-height: 23px;
-    font-weight: 600;
-    color: #22212a;
-  }
-
-  .chat-meeting-invite__row {
-    display: flex;
-    flex-direction: row;
-    align-items: center;
-    margin-top: 8px;
-  }
-
-  .chat-meeting-invite__label {
-    width: 62px;
-    flex-shrink: 0;
-    font-size: 12px;
-    line-height: 18px;
-    color: #8f8f99;
-  }
-
-  .chat-meeting-invite__value {
-    flex: 1;
-    min-width: 0;
-    font-size: 13px;
-    line-height: 18px;
-    color: #22212a;
-  }
-
-  .chat-meeting-invite__join {
-    height: 36px;
-    margin-top: 14px;
-    border-radius: 7px;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    background-color: #111111;
-  }
-
-  .chat-meeting-invite__join-text {
-    font-size: 14px;
-    line-height: 20px;
-    color: #ffffff;
   }
 
   /* ===== 语音消息（msgType=audio，气泡内）：声波条（voice-wave-bars 子组件自带样式）
@@ -16731,6 +17413,86 @@
     font-size: 13px;
     line-height: 19px;
     color: #22212a;
+  }
+
+  .chat-todo__top {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .chat-todo__badge {
+    padding: 2px 8px;
+    border-radius: 8px;
+    background-color: #eeedfe;
+    font-size: 12px;
+    line-height: 18px;
+    color: #5b4dff;
+  }
+
+  .chat-todo__status {
+    font-size: 12px;
+    line-height: 18px;
+    color: #86909c;
+  }
+
+  .chat-todo__title {
+    margin-top: 10px;
+    font-size: 18px;
+    line-height: 26px;
+    font-weight: 700;
+    color: #1f2329;
+  }
+
+  .chat-todo__chips {
+    margin-top: 10px;
+    display: flex;
+    flex-direction: row;
+    flex-wrap: wrap;
+  }
+
+  .chat-todo__chip {
+    margin-right: 6px;
+    margin-bottom: 6px;
+    padding: 2px 8px;
+    border-radius: 8px;
+    background-color: #f2f3f5;
+    font-size: 12px;
+    line-height: 18px;
+    color: #4e5969;
+  }
+
+  .chat-todo__chip--hot {
+    background-color: #ffece8;
+    color: #f53f3f;
+  }
+
+  .chat-todo__foot {
+    margin-top: 8px;
+    padding-top: 10px;
+    border-top-width: 1px;
+    border-top-style: solid;
+    border-top-color: #f2f3f5;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .chat-todo__name {
+    flex: 1;
+    margin-right: 8px;
+    font-size: 13px;
+    line-height: 20px;
+    color: #4e5969;
+  }
+
+  .chat-todo__link {
+    font-size: 13px;
+    line-height: 20px;
+    font-weight: 600;
+    color: #5b4dff;
   }
 
   /* ===== 互动卡片（msgType=card，气泡内）：标题/正文/字段行 + 动作按钮 ===== */
@@ -17712,6 +18474,61 @@
     background-color: #efedff;
   }
 
+  .chat-voip-record {
+    min-height: 52px;
+    padding: 8px 14px;
+    border-radius: 8px;
+    background-color: #f1f2f4;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .chat-voip-record--video {
+    background-color: #dceaff;
+  }
+
+  .chat-voip-record__icon-wrap {
+    width: 38px;
+    height: 38px;
+    border-radius: 19px;
+    background-color: #e5f1ff;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .chat-voip-record__icon-wrap--video {
+    background-color: #e7f6ef;
+  }
+
+  .chat-voip-record__icon {
+    width: 20px;
+    height: 20px;
+  }
+
+  .chat-voip-record__content {
+    margin-left: 12px;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+  }
+
+  .chat-voip-record__title {
+    font-size: 15px;
+    line-height: 21px;
+    color: #202126;
+    font-weight: 500;
+  }
+
+  .chat-voip-record__status {
+    margin-top: 2px;
+    font-size: 12px;
+    line-height: 17px;
+    color: #9a9ca5;
+  }
+
   .chat-bottom-anchor {
     height: 2px;
   }
@@ -18520,202 +19337,7 @@
     background-color: rgba(81, 71, 255, 0.12);
   }
 
-  /* ===== 按住说话全屏蒙层（liveAsr 三阶段，布局对齐设计稿）=====
-     贴 .chat-page 全屏 absolute（fixed 在 App-Android 定位不稳的仓库教训）；
-     常驻 DOM opacity 切换；recording 态 pointer-events:none 不拦截触摸（按住手势
-     落在其下的录音按钮上），processing/editing 态切 auto 拦截底层交互 */
-  .chat-voice-mask {
-    position: absolute;
-    left: 0;
-    right: 0;
-    top: 0;
-    bottom: 0;
-    z-index: 998;
-    pointer-events: none;
-    opacity: 0;
-    background-color: rgba(17, 24, 39, 0.62);
-    transition: opacity 0.16s ease;
-  }
-
-  .chat-voice-mask--on {
-    opacity: 1;
-  }
-
-  /* 上滑取消（按住中）：蒙层微偏红提示 */
-  .chat-voice-mask--cancel {
-    background-color: rgba(96, 26, 26, 0.66);
-  }
-
-  /* 松手后（识别中/编辑中）加深背景，突出编辑卡（透明度 0.95） */
-  .chat-voice-mask--interactive {
-    pointer-events: auto;
-    background-color: rgba(17, 24, 39, 0.95);
-  }
-
-  /* 按住中/识别中阶段容器：顶部气泡 + 波形（整体下移至页面中间偏上） */
-  .chat-voice-stage {
-    position: absolute;
-    left: 0;
-    right: 0;
-    top: 36%;
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-  }
-
-  .chat-voice-bubble {
-    max-width: 76%;
-    background-color: rgba(255, 255, 255, 0.94);
-    border-radius: 12px;
-    padding: 10px 15px;
-    display: flex;
-    flex-direction: row;
-    align-items: center;
-    justify-content: center;
-  }
-
-  .chat-voice-bubble--cancel {
-    background-color: rgba(255, 214, 214, 0.96);
-  }
-
-  .chat-voice-bubble__text {
-    font-size: 14px;
-    line-height: 21px;
-    color: #1f2937;
-    text-align: center;
-  }
-
-  /* 气泡下小尾巴（旋转 45° 小方块，App 不支持伪元素） */
-  .chat-voice-bubble__tail {
-    width: 10px;
-    height: 10px;
-    background-color: rgba(255, 255, 255, 0.94);
-    transform: rotate(45deg);
-    margin-top: -5px;
-  }
-
-  .chat-voice-wave {
-    position: relative;
-    width: 100%;
-    height: 56px;
-    margin-top: 28px;
-    display: flex;
-    flex-direction: row;
-    align-items: center;
-    justify-content: center;
-  }
-
-  .chat-voice-baseline {
-    position: absolute;
-    left: 12%;
-    right: 12%;
-    height: 1px;
-    background-color: rgba(255, 255, 255, 0.45);
-  }
-
-  .chat-voice-bars {
-    width: 76%;
-    height: 56px;
-    display: flex;
-    flex-direction: row;
-    align-items: center;
-    justify-content: center;
-  }
-
-  .chat-voice-bar {
-    width: 2px;
-    margin-left: 1.5px;
-    margin-right: 1.5px;
-    border-radius: 2px;
-    background-color: #ffffff;
-    /* #ifndef APP */
-    transition: height 0.12s ease;
-    /* #endif */
-  }
-
-  /* 识别完成：整页容器——上半区编辑主体（垂直居中），✓ 大圆钮沉底居中 */
-  .chat-voice-edit {
-    position: absolute;
-    left: 24px;
-    right: 24px;
-    top: 0;
-    bottom: 0;
-    display: flex;
-    flex-direction: column;
-    justify-content: flex-start;
-  }
-
-  /* 编辑主体（卡片+提示行+按钮排）：在 ✓ 上方剩余空间内整体垂直居中；
-     padding-top 260px=居中组净下移 130px（编辑区与取消/仅发语音两键整体下沉） */
-  .chat-voice-edit__main {
-    flex: 1;
-    display: flex;
-    flex-direction: column;
-    justify-content: center;
-    padding-top: 260px;
-  }
-
-  /* 编辑框下提示行（原 placeholder 文案移到这里；编辑卡本体在 voice-draft-card 组件） */
-  .chat-voice-card__hint {
-    font-size: 12px;
-    line-height: 18px;
-    color: rgba(255, 255, 255, 0.55);
-    text-align: center;
-    margin-top: 10px;
-  }
-
-  /* 取消 ↩ / 仅发语音 🎤 一排居中，间距加大（相对卡片再下沉） */
-  .chat-voice-actions {
-    display: flex;
-    flex-direction: row;
-    align-items: center;
-    justify-content: center;
-    margin-top: 64px;
-  }
-
-  .chat-voice-action {
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    justify-content: center;
-    margin-left: 36px;
-    margin-right: 36px;
-  }
-
-  .chat-voice-action--active {
-    opacity: 0.6;
-  }
-
-  .chat-voice-action__text {
-    font-size: 12px;
-    line-height: 17px;
-    color: #ffffff;
-    margin-top: 4px;
-  }
-
-  /* ✓ 确认大圆钮：蒙层下方，水平居中（略上提避开底边）；尺寸 54→72（增大 1/3，好按）。
-     padding-left 8px=勾字形光学右移 4px（字形骨架偏左，居中也显偏左，父容器校正） */
-  .chat-voice-confirm {
-    align-self: center;
-    margin-bottom: 100px;
-    width: 72px;
-    height: 72px;
-    border-radius: 36px;
-    background-color: #ffffff;
-    display: flex;
-    flex-direction: row;
-    align-items: center;
-    justify-content: center;
-    padding-left: 8px;
-  }
-
-  .chat-voice-confirm--active {
-    opacity: 0.85;
-  }
-
-  .chat-voice-confirm--disabled {
-    opacity: 0.45;
-  }
+  /* 按住说话蒙层样式在 components/chat-voice-mask（拆出以让本页渲染 lambda 回到 255 以内）。 */
 
   /* ===== 飞书式内嵌面板（表情 / 加号），与键盘互斥 ===== */
   /* 让位填充带：贴屏底（absolute 于 .chat-page、不占布局），高度=liftPx 且与主体平移
@@ -18994,6 +19616,11 @@
     flex-direction: row;
     align-items: center;
     justify-content: center;
+  }
+
+  /* 圆内图标视觉微调：整体右移 1px（视觉居中，不改变点击热区） */
+  .chat-plus-item__glyph {
+    margin-left: 1px;
   }
 
   .chat-plus-item__text {

@@ -1,8 +1,52 @@
 """APNs metadata comes from the selected signing profile; no private material is printed."""
 import os
 import plistlib
+import re
 import subprocess
+import zipfile
 from pathlib import Path
+
+
+IOS_VOIP_RINGTONE = (Path(__file__).resolve().parents[3]
+    / 'uni_modules/nuwax-voip/utssdk/app-ios/Resources/nuwax_voip_ring.wav')
+IOS_LAUNCH_STORYBOARD = 'LaunchScreen'
+
+
+def verify_bundled_ringtone(app):
+    embedded = app / IOS_VOIP_RINGTONE.name
+    if not embedded.is_file() or embedded.read_bytes() != IOS_VOIP_RINGTONE.read_bytes():
+        raise ValueError('Missing or stale native VoIP ringtone in the main iOS App bundle')
+
+
+def verify_launch_storyboard(app, info):
+    if (info.get('UILaunchStoryboardName') != IOS_LAUNCH_STORYBOARD
+            or not (app / 'Base.lproj' / f'{IOS_LAUNCH_STORYBOARD}.storyboardc' / 'Info.plist').is_file()):
+        raise ValueError('Missing launch storyboard declaration or compiled resource in the iOS App bundle')
+
+
+def validate_getui(config):
+    keys = ('appid', 'appKey', 'appSecret')
+    if not isinstance(config, dict) or any(
+        not isinstance(config.get(key), str) or not re.fullmatch(r'[A-Za-z0-9]+', config[key])
+        or config[key].lower() in ('appid', 'appkey', 'appsecret', 'placeholder')
+        for key in keys
+    ):
+        raise ValueError('Missing valid Getui SDK credentials in the iOS base')
+    return {key: config[key] for key in keys}
+
+
+def getui_client_configuration(bundle_id):
+    source = os.environ.get('NUWAX_IOS_UNIPUSH_CLIENT_IPA')
+    if not source:
+        raise ValueError('Set NUWAX_IOS_UNIPUSH_CLIENT_IPA to a trusted iOS base for this UniPush app')
+    with zipfile.ZipFile(Path(source).expanduser()) as ipa:
+        plists = [name for name in ipa.namelist() if re.fullmatch(r'Payload/[^/]+\.app/Info\.plist', name)]
+        if len(plists) != 1:
+            raise ValueError('Expected one App Info.plist in the iOS base')
+        info = plistlib.loads(ipa.read(plists[0]))
+    if info.get('CFBundleIdentifier') != bundle_id:
+        raise ValueError('Getui credentials must come from a base for the same bundle ID')
+    return validate_getui(info.get('getui'))
 
 
 def push_configuration(entitlements, bundle_id, team_id, provider='apns'):
@@ -37,8 +81,12 @@ def selected_profile():
 
 def selected_push_configuration(bundle_id):
     decoded = selected_profile()
-    return push_configuration(decoded.get('Entitlements', {}), bundle_id, os.environ['IOS_DEVELOPMENT_TEAM'],
-                              os.environ.get('NUWAX_IOS_VOIP_PUSH_PROVIDER', 'apns'))
+    provider = os.environ.get('NUWAX_IOS_VOIP_PUSH_PROVIDER', 'apns')
+    info, entitlements = push_configuration(decoded.get('Entitlements', {}), bundle_id,
+                                           os.environ['IOS_DEVELOPMENT_TEAM'], provider)
+    if provider == 'unipush':
+        info['getui'] = getui_client_configuration(bundle_id)
+    return info, entitlements
 
 
 def verify_signed_push(info, entitlements):
@@ -51,6 +99,10 @@ def verify_signed_push(info, entitlements):
     identifier = entitlements.get('application-identifier', '')
     if not bundle or not identifier.endswith('.' + bundle):
         raise ValueError('Signed App identifier differs from its bundle ID')
+    if info['NuwaxVoipPushProvider'] == 'unipush':
+        getui = validate_getui(info.get('getui'))
+        if os.environ.get('NUWAX_IOS_UNIPUSH_CLIENT_IPA') and getui != getui_client_configuration(bundle):
+            raise ValueError('Signed Getui configuration differs from the selected iOS base')
 
 
 def has_native_launch_restore(disassembly):
@@ -80,13 +132,15 @@ def verify_native_launch_restore(app, info):
 
 def verify_business_qa(app, info, project):
     import json
-    metadata = json.loads((Path(project) / 'nuwax-local-qa.json').read_text())
-    if metadata.get('flavor') != 'voip-business-qa' or metadata.get('apiOrigin') != 'https://testagent.xspaceagi.com':
+    metadata = json.loads((Path(project) / 'nuwax-local-qa.json').read_text()) if project else None
+    if metadata and (metadata.get('flavor') != 'voip-business-qa' or metadata.get('apiOrigin') != 'https://testagent.xspaceagi.com'):
         raise ValueError('Unexpected QA source metadata')
     if info.get('CFBundleIdentifier') != 'com.nuwax.app' or info.get('NuwaxVoipDeviceTest'):
         raise ValueError('QA must package the real business App')
-    if info.get('NuwaxBuildFlavor') != metadata['flavor'] or info.get('NuwaxAPIOrigin') != metadata['apiOrigin'] or info.get('NuwaxSourceDigest') != metadata['sourceDigest']:
+    if metadata and (info.get('NuwaxBuildFlavor') != metadata['flavor'] or info.get('NuwaxAPIOrigin') != metadata['apiOrigin'] or info.get('NuwaxSourceDigest') != metadata['sourceDigest']):
         raise ValueError('QA host and compiled source metadata differ')
+    if not metadata and any(key in info for key in ('NuwaxBuildFlavor', 'NuwaxAPIOrigin', 'NuwaxSourceDigest')):
+        raise ValueError('Unexpected stale QA metadata in current-project host')
     if info.get('uniapp-x', {}).get('ipatype') != 2 or (app / 'Frameworks/DCloudDebugServe.framework').exists():
         raise ValueError('Standalone QA must not depend on the HBuilderX debug host')
     if not {'audio', 'voip', 'remote-notification'}.issubset(info.get('UIBackgroundModes', [])):
@@ -108,7 +162,7 @@ def verify_business_qa(app, info, project):
     script = (www / 'app-service.js').read_text()
     if not all(route in script for route in ('subpackages/pages/voip-call/voip-call', 'subpackages/pages/voip-history/voip-history', 'pages/message/chat')):
         raise ValueError('Missing real App business resources')
-    print('Standalone real App QA verified: test origin, embedded resources, signing profile and no private signing material')
+    print('Standalone real App verified: embedded resources, signing profile and no private signing material')
 
 
 if __name__ == '__main__':
@@ -119,8 +173,10 @@ if __name__ == '__main__':
         raise ValueError('Cannot read signed App entitlements')
     info = plistlib.loads((app / 'Info.plist').read_bytes())
     verify_signed_push(info, plistlib.loads(result.stdout))
+    verify_launch_storyboard(app, info)
     if not info.get('NuwaxVoipDeviceTest'):
+        verify_bundled_ringtone(app)
         verify_native_launch_restore(app, info)
-    if os.environ.get('NUWAX_IOS_QA_PROJECT'):
-        verify_business_qa(app, info, os.environ['NUWAX_IOS_QA_PROJECT'])
+    if os.environ.get('NUWAX_IOS_QA_PROJECT') or os.environ.get('NUWAX_IOS_STANDALONE') == '1':
+        verify_business_qa(app, info, os.environ.get('NUWAX_IOS_QA_PROJECT'))
     print('Signed APNs VoIP metadata verified (no installation or upload)')

@@ -14,8 +14,12 @@
     ★会议号/分享 slug 在**进页那一刻**生成，不是点提交时生成：
     用户随时可能先复制邀请发出去，服务端建会用同一个值（另起一个号会让刚发出去的链接失效）。
   -->
-  <view class="mc-page">
+  <!-- 根上挂一层点击兜底：收起候选面板（面板展开期间 input 可能已经因滑动列表失焦，
+       那种失焦不收起面板，之后也就不会再有 blur 可依赖，见 handlePageTap）。 -->
+  <view class="mc-page" @click="handlePageTap">
     <safety-zone />
+    <!-- 前台会议邀请条：本页可能位于栈顶，需自挂一份（见 im-meeting-home 同款注释）。 -->
+    <meeting-invite-banner />
 
     <!-- 顶部：返回 + 标题 -->
     <view class="mc-header">
@@ -28,7 +32,9 @@
       <view class="mc-header__btn mc-header__btn--ghost" />
     </view>
 
-    <scroll-view class="mc-body" direction="vertical" :show-scrollbar="false">
+    <!-- @scroll 与候选列表同一个「刚翻过」时间源：候选只有两三行时拖不动内层，
+         拖动落在外层这层上，同样会收键盘——不能因此把候选面板带走。 -->
+    <scroll-view class="mc-body" direction="vertical" :show-scrollbar="false" @scroll="markInviteeInteraction">
       <!-- 表单态：★没有「会议已创建」结果屏——建房成功直接 redirectTo 会议信息页
            （见 handleSubmit），返回即回到伙伴页会议 tab，不停在一个已经没用的中间屏上。 -->
       <!-- 会议主题：不填就用会议号当标题（PC 同口径），并说明一律语音开局 -->
@@ -39,7 +45,9 @@
             v-model="titleText"
             :maxlength="60"
             :placeholder="t('Mobile.Meeting.createTitlePlaceholder')"
-            placeholder-style="color:#b0aebc"
+            placeholder-style="color:#b0aebc;font-size:14px"
+            @click.stop="handleTitleTap"
+            @focus="handleTitleFocus"
           />
           <text class="mc-hint">{{ t("Mobile.Meeting.createTitleHint") }}</text>
         </view>
@@ -59,7 +67,7 @@
              （灰盒 + 已选芯片 + 尾部输入 + 右侧放大镜）；聚焦即在下方展开候选面板。 -->
         <view class="mc-card">
           <text class="mc-label">{{ t("Mobile.Meeting.inviteesLabel") }}</text>
-          <view class="mc-tagbox" @click="focusInviteeBox">
+          <view class="mc-tagbox" @click.stop="focusInviteeBox">
             <view class="mc-tagbox-main">
               <view
                 v-for="p in inviteeTags"
@@ -88,10 +96,21 @@
             </view>
           </view>
 
-          <!-- 候选面板：聚焦即展开，输入框失焦即收起（延迟 180ms 收，避免「点结果」那一下
-               被 v-if 卸载点空；点中行会撤掉这次收起，选中不收起） -->
-          <view v-if="inviteePanelVisible" class="mc-panel">
-            <scroll-view class="mc-panel-list" direction="vertical" :show-scrollbar="false" :style="{ height: inviteeListHeight }">
+          <!-- 候选面板：聚焦即展开；★滑动面板列表导致的失焦不收起（滑动时键盘会被系统收起，
+               随之来的 blur 不该把列表一起带走，Android 上这条 blur 还会拖到松手才到，
+               所以按时间窗判、并挂 @scroll 兜底），只有点到面板/选人盒外部才收起（handlePageTap）。
+               点中行会撤掉待收起，选中不收起。 -->
+          <view v-if="inviteePanelVisible" class="mc-panel" @click.stop>
+            <scroll-view
+              class="mc-panel-list"
+              direction="vertical"
+              :show-scrollbar="false"
+              :style="{ height: inviteeListHeight }"
+              @touchstart="handleInviteePanelTouchStart"
+              @touchend="handleInviteePanelTouchEnd"
+              @touchcancel="handleInviteePanelTouchEnd"
+              @scroll="markInviteeInteraction"
+            >
               <view v-if="inviteeListState == 'loading'" class="mc-panel-state">
                 <text class="mc-panel-state__text">{{ t("Mobile.Common.loading") }}</text>
               </view>
@@ -130,42 +149,52 @@
           <switch class="mc-switch" :checked="allowGuest" color="#5147ff" @change="handleAllowGuestChange" />
         </view>
 
-        <view class="mc-submit">
-          <view
-            class="mc-primary"
-            :class="{ 'mc-primary--disabled': submitting }"
-            hover-class="mc-primary--active"
-            @click="handleSubmit"
-          >
-            <text class="mc-primary__text">{{ submitting ? t("Mobile.Meeting.creating") : t("Mobile.Meeting.start") }}</text>
-          </view>
-        </view>
-
-      <view class="mc-tail" />
+      <!-- 底部留白 = footer 高度（8 + 46 + 底距），让最后一张卡片能滚出固定按钮 -->
+      <view class="mc-tail" :style="{ height: (footerBottomPadPx + 54) + 'px' }" />
     </scroll-view>
+
+    <!-- 主操作固定在底部：移出 mc-body 滚动区并 position: fixed，不占 flex 流。
+         ★为什么不用「scroll-view flex:1 + footer 兄弟节点」：uvue Android 下 scroll-view
+         按内容高度参与 flex 分配，会把 footer 压成几十像素（实测华为 ELS-AN00 只剩 25px，
+         按钮溢出到窗口外、视觉贴屏幕底，uiautomator 节点 bounds 可直接看出来）。
+         ★底距用 JS 读的 safeBottomPx（不用 CSS env()）：三端口径统一走 utils/system 的
+         getSafeAreaBottom（鸿蒙 setup 期常读 0，onReady 再补一次），Android/iOS/鸿蒙一致；
+         手势导航 Android 系统读数就是 0（手势条悬浮），另加最小保底，见 footerBottomPadPx。 -->
+    <view class="mc-footer" :style="{ paddingBottom: footerBottomPadPx + 'px' }">
+      <view
+        class="mc-primary"
+        :class="{ 'mc-primary--disabled': submitting }"
+        hover-class="mc-primary--active"
+        @click="handleSubmit"
+      >
+        <text class="mc-primary__text">{{ submitting ? t("Mobile.Meeting.creating") : t("Mobile.Meeting.start") }}</text>
+      </view>
+    </view>
   </view>
 </template>
 
 <script setup lang="uts">
   import { computed, nextTick, onUnmounted, ref, watch } from "vue";
-  import { onLoad } from "@dcloudio/uni-app";
+  import { onLoad, onReady } from "@dcloudio/uni-app";
   import { SUCCESS_CODE } from "@/constants/codes.constants";
   import { getApiBaseUrl } from "@/constants/config";
   import {
     apiImContacts,
     apiImCreateP2pConversation,
     apiImSearchContacts,
-    apiImSendTextMsg,
     getImDeviceId,
     imDevicePlatform,
   } from "@/servers/im";
+  import { apiImSendMeetingInvite, apiImSendMeetingInviteSignal } from "@/servers/imCall";
   import { apiImMeetingCreateRoom, IM_MEETING_CHANGED_EVENT } from "@/servers/imMeeting";
   import { apiResCode, apiResData } from "@/utils/apiResponse";
   // 会议数据变更广播（走仓内 eventBus，见 servers/imMeeting.uts 常量声明处）
   import eventBus from "@/utils/eventBus";
+  import MeetingInviteBanner from "@/components/meeting-invite-banner/meeting-invite-banner.uvue";
   import { generateUUID } from "@/utils/common";
   import { emptyI18nParams, t as translateFn, toI18nParams } from "@/utils/i18n";
   import { getCachedMyInfo } from "@/utils/im/myInfoCache";
+  import { getSafeAreaBottom } from "@/utils/system";
   import {
     buildMeetingInviteText,
     buildMeetingInviteUrl,
@@ -185,7 +214,21 @@
   class MeetingInvitee {
     userId: string = "";
     displayName: string = "";
+    /** subjectType=2：智能体邀请必须走落库消息，不能走 3007。 */
+    isAgent: boolean = false;
   }
+
+  /** 底部安全区（三端统一读取）：footer 底距 = 8 + 它。
+   *  ★不能只靠 CSS env(safe-area-inset-bottom)：鸿蒙 setup 期读 0、Android 个别机型同样，
+   *  utils/system 的 getSafeAreaBottom 带 storage 兜底，onReady 再补一次真值。 */
+  const safeBottomPx = ref<number>(getSafeAreaBottom());
+  /** 读不到安全区时的最小保底（px）。
+   *  ★手势导航的 Android（实测华为 ELS-AN00）系统 insets 底部就是 0——手势条是悬浮画在
+   *  内容之上的，NAVIGATION_BAR / BOTTOM_MANDATORY_GESTURES 均 invisible，App 无从读数；
+   *  只按读数走会让圆角按钮离屏幕物理底边只剩 8px，视觉贴底且被手势条压住下沿。 */
+  const FOOTER_MIN_SAFE_BOTTOM_PX = 16;
+  /** footer 实际底距：8px 内容间距 + max(安全区, 保底)。 */
+  const footerBottomPadPx = computed((): number => 8 + Math.max(safeBottomPx.value, FOOTER_MIN_SAFE_BOTTOM_PX));
 
   /** 会议号 = LiveKit 房间名：进页生成，提交与复制邀请用的是同一个值。 */
   const roomName = ref<string>("");
@@ -221,6 +264,18 @@
   /** 失焦收起面板的延迟句柄（<0 = 没有待执行的收起）。
    *  ★为什么要延迟：原生 @blur 可能先于候选行 @click 派发，立刻 v-if 卸载会让那一下点空。 */
   let inviteeBlurTimer = -1;
+  /** 候选列表最近一次触摸/滚动的时间戳（ms），0 = 从未交互。
+   *  ★为什么需要：滑列表时系统会收起键盘（scroll-view 拖动收键盘），input 随之派发 blur，
+   *  按原来的「失焦即收起」会把候选列表一起卸载——用户只是想往下翻几个联系人。
+   *  所以列表互动引起的 blur 一律不收起，收起改由面板外点击兜底（handlePageTap）。
+   *  ★为什么是时间窗而不是「手指是否按着」：Android 上触摸序列先结束（scroll-view 拦截后
+   *  还会派发 touchcancel），键盘收起与 blur 反而拖到**松手时**才到——布尔早被清成 false，
+   *  漏判这一下就正好在松手瞬间把列表收掉（iOS 顺序不同所以看着正常）。
+   *  用普通变量（不走 ref）：这几个回调是原生触摸/滚动事件，只做同步标记，避免在原生事件栈里碰响应式。
+   */
+  let inviteePanelTouchTs = 0;
+  /** 列表互动后多久内到达的 blur 视为「滑动收键盘」，不收起面板。 */
+  const INVITEE_PANEL_TOUCH_GRACE_MS = 1000;
 
   /** 取消待执行的「失焦收起」。点中候选行 / 重新聚焦时调用。 */
   function cancelInviteeBlurCollapse(): void {
@@ -287,6 +342,7 @@
     }
     const nick = readString(item, "nickName");
     row.displayName = nick.length > 0 ? nick : readString(item, "userName");
+    row.isAgent = readNumber(item, "subjectType", 1) == 2;
     return row;
   }
 
@@ -316,16 +372,14 @@
           const items = itemsRaw as UTSJSONObject[];
           for (let i = 0; i < items.length; i++) {
             const item = items[i];
-            // status 2/3 是待确认态，拉进会议会被服务端拒（PC 同口径只取已互为联系人）
-            if (readNumber(item, "status", 1) != 1) {
-              continue;
-            }
-            // subjectType 1=人；智能体不能当参会人
-            if (readNumber(item, "subjectType", 1) != 1) {
+            const isAgent = readNumber(item, "subjectType", 1) == 2;
+            // 真人 status 2/3 是待确认态，会被服务端拒；智能体不走好友审批。
+            if (!isAgent && readNumber(item, "status", 1) != 1) {
               continue;
             }
             const row = readPoolRow(item, selfId);
             if (row != null) {
+              row.isAgent = isAgent;
               rows.push(row);
             }
           }
@@ -488,7 +542,9 @@
     // 点候选行时若已经吃过一次 @blur（原生 blur 先于 click），撤掉待收起并重新聚焦：
     // 面板展开期间输入框要保持聚焦（同 PC 的 antd 多选下拉——选中不收起），否则会变成
     // 「面板开着、输入框已失焦」，之后再点别处也不会再有 blur 事件，面板就再也收不起来。
-    if (!inviteeInputFocused.value) {
+    // ★只救「刚失焦、收起还没落地」这一种（计时器在跑）；滑列表导致的那种失焦不重拉键盘——
+    //   用户此刻是在翻候选，不该滑两下又弹一次键盘。
+    if (!inviteeInputFocused.value && inviteeBlurTimer != -1) {
       cancelInviteeBlurCollapse();
       inviteeFocusRequest.value = false;
       nextTick((): void => {
@@ -550,14 +606,42 @@
     }
   }
 
+  /**
+   * 会议主题输入框聚焦：收起候选面板（用户已经转去编辑主题）。
+   * 不能靠根上的 handlePageTap 收：那层会 hideKeyboard，会把刚点出来的主题键盘又收掉，
+   * 所以主题框自己 .stop 掉冒泡、在这里单独处理。
+   */
+  function handleTitleFocus(): void {
+    cancelInviteeBlurCollapse();
+    inviteePanelTouchTs = 0;
+    inviteePanelVisible.value = false;
+  }
+
+  /** 主题框点击只截停冒泡（见 handleTitleFocus 注释），本身不做别的事。 */
+  function handleTitleTap(): void {}
+
+  /** blur 是否落在「刚滑过候选列表」的时间窗内（列表互动引起的键盘收起，不该带走面板）。
+   *  ★必须排在 handleInviteeBlur 之前：UTS 同级函数前向引用会报 error18。 */
+  function inviteePanelTouchedRecently(): boolean {
+    if (inviteePanelTouchTs <= 0) {
+      return false;
+    }
+    return Date.now() - inviteePanelTouchTs < INVITEE_PANEL_TOUCH_GRACE_MS;
+  }
+
   /** input 失焦：收起候选面板。
    *  ★延迟 180ms 收：原生 @blur 可能先于候选行 @click 派发，当场 v-if 卸载会让那一下点空；
    *  延迟窗内点中行（toggleInvitee）会撤掉这次收起，多选/边搜边选仍是一路点下去。
-   *  ★窗内重新聚焦（点输入框/选人盒）也不收——判据看 inviteeInputFocused。 */
+   *  ★窗内重新聚焦（点输入框/选人盒）也不收——判据看 inviteeInputFocused。
+   *  ★刚滑过候选列表时到达的 blur（时间窗判定）直接不收：滑动收键盘是系统行为，
+   *  列表要留在原地继续翻；这之后由面板外点击（handlePageTap）负责收起。 */
   function handleInviteeBlur(): void {
     inviteeInputFocused.value = false;
     inviteeFocusRequest.value = false;
     cancelInviteeBlurCollapse();
+    if (inviteePanelTouchedRecently()) {
+      return;
+    }
     inviteeBlurTimer = setTimeout(() => {
       inviteeBlurTimer = -1;
       if (inviteeInputFocused.value) {
@@ -565,6 +649,44 @@
       }
       inviteePanelVisible.value = false;
     }, 180);
+  }
+
+  /** 手指落到候选列表：立即撤掉可能已排队的收起（blur 可能先于 touchstart 到）。 */
+  function handleInviteePanelTouchStart(): void {
+    inviteePanelTouchTs = Date.now();
+    cancelInviteeBlurCollapse();
+  }
+
+  /** 手指离开候选列表（含系统吞掉的 touchcancel）：只刷新时间戳，不等同于「结束互动」——
+   *  Android 的 blur 常常晚于这里才到（见 inviteePanelTouchTs 注释）。 */
+  function handleInviteePanelTouchEnd(): void {
+    inviteePanelTouchTs = Date.now();
+  }
+
+  /** 列表/页面滚动：Android 上比 touch 序列更可靠的「用户在翻候选」信号（甩动惯性也会持续派发）。
+   *  候选列表与外层 mc-body 两处滚动事件都指到这里：列表只有两三行时拖不动内层，
+   *  拖动落在页面那一层上，同样会收键盘。 */
+  function markInviteeInteraction(): void {
+    inviteePanelTouchTs = Date.now();
+    cancelInviteeBlurCollapse();
+  }
+
+  /**
+   * 页面空白 / 其它卡片的点击（冒泡到根）：收起候选面板 + 收键盘。
+   * 选人盒与面板本身都 .stop，不会进到这里。
+   * ★这条兜底是必需的：滑过候选列表后 input 已经失焦、blur 也早派发完了，
+   *  再点别处不会有第二次 blur，没有这一层面板就再也收不起来。
+   */
+  function handlePageTap(): void {
+    cancelInviteeBlurCollapse();
+    inviteePanelTouchTs = 0;
+    if (!inviteePanelVisible.value) {
+      return;
+    }
+    inviteePanelVisible.value = false;
+    inviteeInputFocused.value = false;
+    inviteeFocusRequest.value = false;
+    uni.hideKeyboard({ complete: () => {} });
   }
 
   function retryInviteeList(): void {
@@ -581,6 +703,11 @@
     // 9 位号段与 PC 同源（makeMeetingNo 取模）；随机种子够用，服务端还会校验唯一性
     roomName.value = makeMeetingNo(Math.floor(Math.random() * 1000000000));
     shareSlug = makeShareSlug();
+  });
+
+  // 鸿蒙/个别机型 setup 期 safeAreaInsets 读 0，页面就绪后再补一次真值（同 at-select）
+  onReady(() => {
+    safeBottomPx.value = getSafeAreaBottom();
   });
 
   function handleBack(): void {
@@ -639,62 +766,120 @@
   }
 
   /**
-   * ★把邀请逐个发给选中的参会人（对齐 PC 的 notifyMeetingInvitees）。
+   * ★把邀请发给选中的参会人（对齐 PC 的 notifyMeetingInvitees）。
    *
-   * PC 发的是「来电式」定制消息（会触发全屏来电页）；App 侧没有这条消息类型，
-   * 走普通单聊文本 —— 对方在会话里能看到会议号/密码/链接，点链接即可进会。
+   * ★★按主体类型分流：真人走一次 3007 `meeting:invite`（在线端直接弹邀请条）；
+   * 智能体没有客户端长连接，改回逐人建/取单聊并发送 `meeting_invite` 落库消息。
+   * 收侧见 utils/im/imCallSession.uts 的 meeting:invite 分支。
+   *
    * ★必须等建房成功后再发：房间没建起来就发邀请，对方点进去只会看到「会议不存在」。
-   * ★逐个发、失败只累计不中断：某个人发不出去不该让后面的人全都收不到。
+   * ★服务端逐人过闸门，不合格的人进 rejectedUserIds 且不报错；这里如实把
+   *   投递人数 / 被拒人数 / 在线设备数分开读，不把 HTTP 200 当成「他们都收到了」。
    */
   async function sendInvitesToContacts(room: string): Promise<string> {
     const sel = invitees.value;
     if (sel.length == 0) {
       return "";
     }
-    const url = buildMeetingInviteUrl(getApiBaseUrl(), shareSlug.length > 0 ? shareSlug : room);
-    const who = myDisplayName();
     const inviteTitle = titleText.value.trim();
-    let ok = 0;
-    let failed = 0;
+    // ★会议一律语音开局（PC 同口径）：卡片 mediaType=audio，进会后可再开视频
+    const mediaType = "audio";
+    const humanIds: string[] = [];
+    const agents: MeetingInvitee[] = [];
     for (let i = 0; i < sel.length; i++) {
-      const person = sel[i];
-      try {
-        // 单聊会话：服务端幂等，已有那一条就直接返回
-        const convRes = await apiImCreateP2pConversation(person.userId, "", true);
-        if (apiResCode(convRes) != SUCCESS_CODE) {
-          failed++;
-          continue;
-        }
-        const convRaw = apiResData<any>(convRes);
-        const convObj = convRaw != null ? (convRaw as UTSJSONObject) : null;
-        const convId = convObj == null ? "" : readString(convObj, "convId");
-        if (convId.length == 0) {
-          failed++;
-          continue;
-        }
-        const text = buildMeetingInviteText(who, inviteTitle, room, url);
-        const sendRes = await apiImSendTextMsg(convId, text, generateUUID());
-        if (apiResCode(sendRes) == SUCCESS_CODE) {
-          ok++;
-        } else {
-          failed++;
-        }
-      } catch (_e) {
-        failed++;
+      if (sel[i].isAgent) {
+        agents.push(sel[i]);
+      } else {
+        humanIds.push(sel[i].userId);
       }
     }
-    if (failed == 0) {
-      const p1 = new Map<string, string | number>();
-      p1.set("count", ok);
-      return tOf("Mobile.Meeting.inviteesSent", p1);
-    }
-    if (ok == 0) {
+    try {
+      const title = inviteTitle.length > 0 ? inviteTitle : room;
+      let humanOk = 0;
+      let agentOk = 0;
+      let failed = 0;
+      let targetDevices = 0;
+      if (humanIds.length > 0) {
+        try {
+          // 真人整批共用一个 inviteId：标识这一次 3007 邀请动作。
+          const res = await apiImSendMeetingInviteSignal(
+            humanIds,
+            room,
+            title,
+            mediaType,
+            false,
+            generateUUID(),
+          );
+          if (apiResCode(res) != SUCCESS_CODE) {
+            failed += humanIds.length;
+          } else {
+            const raw = apiResData<any>(res);
+            const data = raw != null ? (raw as UTSJSONObject) : null;
+            if (data != null) {
+              const invited = data.getArray("invitedUserIds");
+              if (invited != null) humanOk = invited.length;
+              const rejected = data.getArray("rejectedUserIds");
+              if (rejected != null) failed += rejected.length;
+              targetDevices = readNumber(data, "targetDevices", 0) + readNumber(data, "pushDevices", 0);
+            }
+          }
+        } catch (_error) {
+          failed += humanIds.length;
+        }
+      }
+      // 智能体逐人串行：先幂等建/取单聊，再落一条 meeting_invite 消息。
+      for (let i = 0; i < agents.length; i++) {
+        try {
+          const convRes = await apiImCreateP2pConversation(agents[i].userId, "", true, true);
+          const convRaw = apiResData<any>(convRes);
+          const convObj = convRaw != null ? (convRaw as UTSJSONObject) : null;
+          const convId = convObj != null ? readString(convObj, "convId") : "";
+          if (apiResCode(convRes) != SUCCESS_CODE || convId.length == 0) {
+            failed += 1;
+            continue;
+          }
+          const msgRes = await apiImSendMeetingInvite(
+            convId,
+            generateUUID(),
+            room,
+            title,
+            mediaType,
+            false,
+            false,
+            generateUUID(),
+          );
+          if (apiResCode(msgRes) == SUCCESS_CODE) agentOk += 1;
+          else failed += 1;
+        } catch (_error) {
+          failed += 1;
+        }
+      }
+      const ok = humanOk + agentOk;
+      if (failed == 0 && ok == 0) {
+        return t("Mobile.Meeting.inviteesFailed");
+      }
+      if (failed == 0) {
+        // ★3007 不落库、无离线推送：targetDevices=0 说明这些人当前一个端都不在线，
+        //   不会响铃。智能体走落库消息，不受这个计数影响。
+        if (humanOk > 0 && agentOk == 0 && targetDevices == 0) {
+          const po = new Map<string, string | number>();
+          po.set("count", ok);
+          return tOf("Mobile.Meeting.inviteesOffline", po);
+        }
+        const p1 = new Map<string, string | number>();
+        p1.set("count", ok);
+        return tOf("Mobile.Meeting.inviteesSent", p1);
+      }
+      if (ok == 0) {
+        return t("Mobile.Meeting.inviteesFailed");
+      }
+      const p2 = new Map<string, string | number>();
+      p2.set("count", ok);
+      p2.set("failed", failed);
+      return tOf("Mobile.Meeting.inviteesSentPartial", p2);
+    } catch (_e) {
       return t("Mobile.Meeting.inviteesFailed");
     }
-    const p2 = new Map<string, string | number>();
-    p2.set("count", ok);
-    p2.set("failed", failed);
-    return tOf("Mobile.Meeting.inviteesSentPartial", p2);
   }
 
   /**
@@ -837,10 +1022,12 @@
     margin-right: 12px;
   }
 
+  /* 字段标题 / 提示文案：取会议「历史记录」卡片标题同色 rgba(21,23,31,0.8)，
+     原来的 0.55 / 0.4 在灰底 #f5f6f8 上显得发灰、读不清 */
   .mc-label {
     font-size: 13px;
     line-height: 18px;
-    color: rgba(21, 23, 31, 0.55);
+    color: rgba(21, 23, 31, 0.8);
   }
 
   .mc-label--inline {
@@ -852,7 +1039,7 @@
     margin-top: 4px;
     font-size: 11px;
     line-height: 16px;
-    color: rgba(21, 23, 31, 0.4);
+    color: rgba(21, 23, 31, 0.8);
   }
 
   .mc-input {
@@ -1067,9 +1254,16 @@
     background-color: #5147ff;
   }
 
-  /* 提交按钮：建房成功后本页会被 redirectTo 换掉，不再有「已创建」结果屏样式 */
-  .mc-submit {
-    margin: 20px 12px 0 12px;
+  /* 提交按钮固定底部（不随 mc-body 滚动）：建房成功后本页会被 redirectTo 换掉，
+     不再有「已创建」结果屏样式。底部间距 8px + 安全区（safeBottomPx 行内覆盖 padding-bottom）。
+     ★position: fixed 脱离父 flex 流——同级 scroll-view 的 flex:1 在 Android 上会把它压扁 */
+  .mc-footer {
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    padding: 8px 12px 8px 12px;
+    background-color: #f5f6f8;
   }
 
   /* 主操作黑色（PC 端主按钮同款；预约页「保存」、加入页「加入」同一套） */
@@ -1098,7 +1292,5 @@
     color: #ffffff;
   }
 
-  .mc-tail {
-    height: 32px;
-  }
+  /* mc-tail 高度由行内 style 给（= 固定 footer 高度），这里不再写死 */
 </style>

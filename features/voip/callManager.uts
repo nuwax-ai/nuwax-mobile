@@ -3,6 +3,12 @@ import { callFailure, callErrorTranslationKey, isIncomingPresentationError } fro
 import { ref } from "vue";
 import { CallStateStore, CallSnapshot, parseCallSnapshot } from "./callState";
 import { VoipHistoryRecord, parseVoipHistory } from "./callHistory";
+// #ifdef APP-ANDROID || APP-IOS || APP-HARMONY
+import { voipChatEndTranslationKey } from "./callHistory";
+// #endif
+// #ifdef APP-ANDROID || APP-HARMONY
+import { VoipChatTerminal, addVoipChatTerminal, readVoipChatTerminals } from "./callHistory";
+// #endif
 import { apiCallCapabilities, apiCreateCall, apiCallSnapshot, voipSessionConfig, readVoipDevSession, setVoipDevSession, cancelCreatedVoipCall } from "@/servers/voip";
 import { apiImWhoami } from "@/servers/im";
 import { apiImMeetingInviteHandled } from "@/servers/imMeeting";
@@ -11,24 +17,61 @@ import { generateUUID } from "@/utils/common";
 import { getImSessionStamp } from "@/utils/im/imSessionScope";
 import { hasAppPrivacyConsent } from "@/utils/appPrivacyConsent";
 import { isAppInBackground } from "@/utils/appLifecycle";
+import { openMeetingInvite, clearMeetingInviteNavigation, flushMeetingInviteNavigation } from "@/utils/meeting/meetingInviteNavigation";
+import { meetingMediaActiveRoom } from "@/utils/meeting/meetingMedia";
+import { showBusyIncomingBanner } from "@/utils/im/busyIncomingBanner";
+import { hideHandledMeetingInviteBanner } from "@/utils/im/meetingInviteBanner";
 import { executeVoip, drainVoipEvents, ensureVoipPermissions, openVoipAppSettings } from "@/uni_modules/nuwax-voip";
+// #ifdef APP-ANDROID || APP-IOS
+import eventBus from "@/utils/eventBus";
+import { EVENT_TYPE } from "@/constants/event.constants";
+// #endif
+// #ifdef APP-IOS
+import { revokeVoipPushBeforeLogout } from "@/uni_modules/nuwax-voip";
+// #endif
 // #ifdef APP-ANDROID
 import { isVoipReleaseOrigin } from "@/uni_modules/nuwax-voip";
 // #endif
 import { claimVoipAudio, releaseVoipAudio } from "./audioFocus";
+// #ifndef APP-ANDROID || APP-HARMONY
+import { startOutgoingRingback, stopOutgoingRingback } from "./outgoingRingback";
+// #endif
 import { stopAllSpeechPlayback } from "@/utils/voice/stopAllSpeechPlayback";
 import { t } from "@/utils/i18n";
 
 export const voipRevision = ref<number>(0);
 export const voipError = ref<string>("");
+export const voipMediaWarnings = ref<string[]>([]);
+const mediaIssueDevices = ["localMicIssue", "localCameraIssue", "peerMicIssue", "peerCameraIssue"];
+const mediaIssueReasons = ["missing", "denied", "unreadable", "failed"];
+const mediaIssues = new Map<string, string>();
+
+function voipMediaIssueLabel(device: string): string {
+  const params = new Map<string, string | number>();
+  params.set("reason", "{reason}");
+  return t("Mobile.Voip." + device, params as Record<string, string | number>);
+}
 export const voipMicrophone = ref<boolean>(true);
 export const voipCamera = ref<boolean>(false);
+export const voipRemoteVideo = ref<boolean>(false);
+export const voipCameraSwitching = ref<boolean>(false);
 export const voipSpeaker = ref<boolean>(false);
+export const voipAudioRoutePending = ref<boolean>(false);
 export const voipAudioInterrupted = ref<boolean>(false);
 export const voipPermissionPending = ref<boolean>(false);
+/** 系统来电 UI 正在负责响铃时，应用内通话页不得重复播放提示音。 */
+export const voipNativeIncomingUI = ref<boolean>(false);
+export const voipSystemRingingOnly = ref<boolean>(false);
 export const voipAudioRoutes = ref<UTSJSONObject[]>([]);
 export const voipAudioRoute = ref<string>("");
 export const voipHistory = ref<VoipHistoryRecord[]>([]);
+// #ifdef APP-ANDROID || APP-IOS || APP-HARMONY
+const chatHistoryImStamp = ref<string>("");
+// #endif
+// #ifdef APP-ANDROID || APP-HARMONY
+const chatTerminals = ref<VoipChatTerminal[]>([]);
+let chatHistoryStorageKey = "";
+// #endif
 /** Registration/sender declaration only; never evidence that a device received a VoIP push. */
 export const voipPushRegistration = ref<UTSJSONObject>({ provider: "", state: "unknown", serverReady: false } as UTSJSONObject);
 const store = new CallStateStore();
@@ -36,6 +79,57 @@ let userId = "", deviceId = "", sessionStamp = "", nativeScope = "", sessionApiB
 let timer = 0, creating = false, routeOpening = false;
 let bootstrapSerial = 0, createSerial = 0;
 let answeringCallId = "";
+let pendingIncomingPageId = "";
+let requestedIncomingPageId = "";
+let silencedOutgoingCallId = "";
+let userSelectedAudioRoute = false;
+
+function startCallRingback(callId: string): void {
+  // #ifdef APP-ANDROID
+  if (nativeScope.length > 0) executeVoip(JSON.stringify({ op: "ringback", scope: nativeScope, callId: callId, enabled: true } as UTSJSONObject));
+  // #endif
+  // #ifndef APP-ANDROID || APP-HARMONY
+  startOutgoingRingback(callId);
+  // #endif
+}
+
+function stopCallRingback(): void {
+  // #ifdef APP-ANDROID
+  const callId = store.current?.callId ?? "";
+  if (nativeScope.length > 0 && callId.length > 0) {
+    try { executeVoip(JSON.stringify({ op: "ringback", scope: nativeScope, callId: callId, enabled: false } as UTSJSONObject)); } catch (_error) {}
+  }
+  // #endif
+  // #ifndef APP-ANDROID || APP-HARMONY
+  stopOutgoingRingback();
+  // #endif
+}
+
+function syncOutgoingRingback(hidden: boolean): void {
+  // #ifdef APP-HARMONY
+  // ★鸿蒙的通话界面是独立的全屏媒体 Ability，拉起后 EntryAbility 必然退到后台（App.onHide）。
+  //   不能把这种“后台”当成用户离开通话，否则每次拨号都会立刻停掉回铃音（真机复现）。
+  //   回铃音只跟随通话状态：接通/挂断/超时由原生停止。
+  hidden = false;
+  // #endif
+  const call = store.current;
+  const route = voipAudioRoute.value;
+  const defaultRoute = call?.mediaType == "video" ? "speaker" : "earpiece";
+  // 等原生媒体和默认路由确定，再播放等待音，避免语音通话先外放后切听筒。
+  // 蓝牙／有线耳机和用户主动选择的输出优先于内置默认路线。
+  const routeReady = store.mediaConnected && !voipAudioRoutePending.value && route.length > 0 &&
+    (userSelectedAudioRoute || route == defaultRoute || (route != "speaker" && route != "earpiece"));
+  if (!hidden && !voipAudioInterrupted.value && call != null && call.state == "ringing" &&
+      call.callerId == userId && call.callId != silencedOutgoingCallId && call.expiresAt > Date.now() && routeReady) {
+    startCallRingback(call.callId);
+  } else {
+    stopCallRingback();
+  }
+}
+// #ifdef APP-IOS
+let voipLogoutStamp = "";
+let voipLogoutRevocation: Promise<boolean> | null = null;
+// #endif
 
 /** 开发联调只记录阶段；不输出账号、会话、平台 token 或 RTC 凭据。 */
 function traceCall(stage: string): void {
@@ -47,16 +141,16 @@ export function isVoipPlatformAccepted(): boolean {
   return false;
 }
 
-/** 当前只开放测试环境的 HBuilderX 真 App 联调；生产和鸿蒙验收闸门保持关闭。 */
+/** 使用当前登录环境启用新版单聊通话。 */
 export function isVoipBusinessEnabled(): boolean {
   // #ifdef APP-ANDROID
-  if (isVoipReleaseOrigin(getApiBaseUrl())) return true;
+  return isVoipReleaseOrigin(getApiBaseUrl());
   // #endif
   let supported = false;
-  // #ifdef APP-ANDROID || APP-IOS
+  // #ifdef APP-IOS || APP-HARMONY
   supported = true;
   // #endif
-  return supported && process.env.NODE_ENV == "development" && getApiBaseUrl() == "https://testagent.xspaceagi.com";
+  return supported && getApiBaseUrl().startsWith("https://");
 }
 
 function send(command: UTSJSONObject): void {
@@ -66,7 +160,78 @@ function send(command: UTSJSONObject): void {
   executeVoip(JSON.stringify(command));
 }
 
+// #ifdef APP-HARMONY
+export function markNativeMeetingInviteHandled(msgId: string): void {
+  if (nativeScope.length == 0 || msgId.length == 0) return;
+  try { send({ op: "meetingInviteHandled", msgId } as UTSJSONObject); } catch (_error) {}
+}
+// #endif
+
+// #ifdef APP-IOS
+export function markIosMeetingInviteHandled(inviteId: string): void {
+  if (nativeScope.length == 0 || inviteId.length == 0) return;
+  try { send({ op: "meetingInviteHandled", inviteId } as UTSJSONObject); } catch (_error) {}
+}
+// #endif
+
+/**
+ * 任一业务入口开始进入会议时，按房间收掉仍在响铃的原生会议来电。
+ *
+ * 聊天卡片、会议列表和邀请链接通常没有 msgId，不能复用“已处理消息”的精确匹配；
+ * 原生层只在当前来电也是同一 roomName 时才会关闭，避免误伤其它会议邀请。
+ */
+export function dismissNativeMeetingInviteForRoom(roomName: string): void {
+  const room = roomName.trim();
+  if (nativeScope.length == 0 || room.length == 0) return;
+  try { send({ op: "dismissMeetingInvite", roomName: room } as UTSJSONObject); } catch (_error) {}
+}
+
+/**
+ * 原生通话 Activity / Ability 可能覆盖应用内 uvue 页面；把会议邀请与普通消息同步成
+ * 一条静默轻提示。原生层只会在确有活动通话时展示，不响铃、不抢音频焦点。
+ *
+ * 会议邀请额外带 roomName/convId/passcode/mediaType：原生卡片上的「忽略」要按这些坐标
+ * 回写 handled，否则收起原生页后应用内邀请条还会再冒出来。
+ */
+export function showNativeMediaHint(title: string, detail: string, inviteId: string = "", msgId: string = "", expiresAt: number = 0,
+  roomName: string = "", convId: string = "", passcode: string = "", mediaType: string = ""): void {
+  if (nativeScope.length == 0) return;
+  const safeTitle = title.trim().substring(0, 60);
+  const safeDetail = detail.trim().substring(0, 120);
+  if (safeTitle.length == 0 && safeDetail.length == 0) return;
+  try { send({ op: "mediaHint", title: safeTitle, detail: safeDetail,
+    inviteId: inviteId, msgId: msgId, expiresAt: expiresAt, roomName: roomName, convId: convId,
+    passcode: passcode, mediaType: mediaType } as UTSJSONObject); } catch (_error) {}
+}
+
 export function getVoipSnapshot(): CallSnapshot | null { return store.current; }
+export function getVoipChatEndKey(convId: string, callId: string): string {
+  // #ifdef APP-ANDROID || APP-IOS || APP-HARMONY
+  const stamp = chatHistoryImStamp.value;
+  if (stamp.length == 0 || stamp != getImSessionStamp()) return "";
+  // #endif
+  // #ifdef APP-ANDROID || APP-HARMONY
+  const row = chatTerminals.value.find((entry: VoipChatTerminal): boolean => entry.convId == convId && entry.callId == callId);
+  if (row != null) return voipChatEndTranslationKey(row.reason);
+  // #endif
+  // #ifdef APP-IOS
+  const row = voipHistory.value.find((entry: VoipHistoryRecord): boolean => entry.convId == convId && entry.callId == callId && entry.endedAt > 0);
+  if (row != null) return voipChatEndTranslationKey(row.reason);
+  // #endif
+  return "";
+}
+
+// #ifdef APP-ANDROID || APP-HARMONY
+function rememberVoipChatTerminal(call: CallSnapshot, reason: string): void {
+  if (chatHistoryStorageKey.length == 0 || chatHistoryImStamp.value != getImSessionStamp()) return;
+  const records = addVoipChatTerminal(chatTerminals.value, call.callId, call.convId, reason);
+  if (records == null) return;
+  chatTerminals.value = records;
+  try { uni.setStorageSync(chatHistoryStorageKey, JSON.stringify(records)); }
+  catch (_e) { /* Keep the observation visible for this app session. */ }
+}
+// #endif
+
 export function getVoipPhase(): string { return store.phase(userId); }
 export function getVoipConnectedAt(): number { return store.activeStartedAt; }
 export function isVoipBusy(): boolean { return store.isBusy() || creating; }
@@ -75,12 +240,38 @@ export function getVoipPeerName(): string {
   if (s == null) return "";
   return s.callerId == userId ? s.calleeDisplayName : s.callerDisplayName;
 }
+export function getVoipPeerAvatar(): string {
+  const s = store.current;
+  if (s == null) return "";
+  return s.callerId == userId ? s.calleeAvatar : s.callerAvatar;
+}
 function occupyAudio(): void { claimVoipAudio(); stopAllSpeechPlayback(); }
 
+/** PC 端会议与 1v1 共用 call store；App 两套媒体栈分离，需在业务层显式保持同一互斥规则。 */
+function meetingCallConflict(): boolean {
+  try { return meetingMediaActiveRoom().length > 0; } catch (_error) { return false; }
+}
+
+/** 会中来电不进入接听态；若系统 UI 已先接听，也立即结束，避免两套 RTC 同时占音频。 */
+function rejectIncomingDuringMeeting(call: CallSnapshot): boolean {
+  if (call.state == "ended" || call.calleeId != userId || !meetingCallConflict()) return false;
+  pendingIncomingPageId = ""; requestedIncomingPageId = "";
+  showBusyIncomingBanner(call.callerDisplayName, call.callerAvatar, call.mediaType);
+  const action = "busy";
+  try { send({ op: "action", action, callId: call.callId } as UTSJSONObject); } catch (_error) {}
+  store.endLocal("busy", Date.now());
+  voipNativeIncomingUI.value = false;
+  resetCallControls();
+  releaseVoipAudio();
+  return true;
+}
+
 export function openVoipPage(): void {
+  if (voipSystemRingingOnly.value && !voipPermissionPending.value && voipError.value != "CALL_PERMISSION_REQUIRED") return;
   // #ifdef APP-HARMONY
   const active = store.current;
-  if (active != null && (active.state == "connecting" || active.state == "active")) { showNativeVoipMedia(); return; }
+  // 鸿蒙原生页覆盖呼出、来电、连接中和通话中，避免 uvue 页面与原生 Ability 叠成两个呼叫任务。
+  if (active != null && active.state != "ended") { showNativeVoipMedia(); return; }
   // #endif
   if (routeOpening) return;
   const pages = getCurrentPages();
@@ -89,9 +280,41 @@ export function openVoipPage(): void {
   uni.navigateTo({ url: "/subpackages/pages/voip-call/voip-call", complete: () => { routeOpening = false; } });
 }
 
+export function restoreVoipCall(): void {
+  const call = store.current;
+  if (call == null || call.state == "ended" ||
+      (call.state == "ringing" && call.expiresAt <= Date.now())) return;
+  // #ifdef APP-ANDROID
+  if (call.calleeId == userId) {
+    send({ op: "restoreCall", callId: call.callId } as UTSJSONObject);
+    return;
+  }
+  // #endif
+  openVoipPage();
+}
+
+function openPendingIncomingPage(): void {
+  if (pendingIncomingPageId.length == 0) return;
+  const call = store.current;
+  if (call == null || call.callId != pendingIncomingPageId || call.state == "ended" ||
+      (call.state == "ringing" && call.expiresAt <= Date.now())) {
+    pendingIncomingPageId = "";
+    return;
+  }
+  if (isAppInBackground() || routeOpening || getCurrentPages().length == 0) return;
+  pendingIncomingPageId = "";
+  traceCall("opening incoming call page");
+  openVoipPage();
+}
+
 function consumeNative(): void {
   try {
+    // #ifdef APP-IOS
+    const events = JSON.parse(drainVoipEvents(nativeScope)) as UTSJSONObject[];
+    // #endif
+    // #ifndef APP-IOS
     const events = JSON.parse(drainVoipEvents()) as UTSJSONObject[];
+    // #endif
     for (let i = 0; i < events.length; i++) {
       const event = events[i];
       if (`${event["scope"] ?? ""}` != nativeScope || nativeScope.length == 0) continue;
@@ -109,34 +332,68 @@ function consumeNative(): void {
         const next = parseCallSnapshot(raw);
         const firstSnapshot = store.current?.callId != next.callId;
         if (!store.apply(next, store.epoch, userId, Date.now(), deviceId)) continue;
+        voipNativeIncomingUI.value = event["nativeIncomingUI"] === true;
         if (firstSnapshot) { voipMicrophone.value = true; voipCamera.value = next.mediaType == "video"; voipError.value = ""; resetCallControls(); }
+        voipSystemRingingOnly.value = next.state == "ringing" && event["systemRingingOnly"] === true;
+        if (rejectIncomingDuringMeeting(next)) { voipRevision.value += 1; continue; }
         if (next.state != "ended") {
-          if (next.state == "connecting") voipCamera.value = next.mediaType == "video";
+          if (next.mediaType != "video") voipCamera.value = false;
           occupyAudio();
-          if (next.state == "ringing" && next.calleeId == userId && !isAppInBackground() && event["nativeIncomingUI"] !== true) openVoipPage();
-        } else { resetCallControls(); releaseVoipAudio(); }
+          if (next.calleeId == userId) {
+            if (event["foregroundIncomingPage"] === true) {
+              // The system may defer the App page until answer. Request it once per call.
+              if (requestedIncomingPageId != next.callId) {
+                requestedIncomingPageId = next.callId;
+                pendingIncomingPageId = next.callId;
+              }
+            } else if (next.state == "ringing" && !voipNativeIncomingUI.value && !isAppInBackground()) openVoipPage();
+          }
+        } else {
+          // #ifdef APP-ANDROID || APP-HARMONY
+          rememberVoipChatTerminal(next, next.reason);
+          // #endif
+          voipNativeIncomingUI.value = false; resetCallControls(); releaseVoipAudio();
+        }
         if (next.calleeId == userId && next.acceptedDeviceId.length > 0 && next.acceptedDeviceId != deviceId) {
           store.endLocal("answeredElsewhere", Date.now()); releaseVoipAudio();
         }
+      } else if (type == "busyIncoming") {
+        if (!isAppInBackground()) {
+          showBusyIncomingBanner(`${event["callerName"] ?? ""}`, `${event["callerAvatar"] ?? ""}`, `${event["mediaType"] ?? "audio"}`);
+        }
+        continue;
+      } else if (type == "meetingInviteSignal") {
+        // #ifdef APP-ANDROID || APP-IOS
+        const signal = event["event"];
+        if (signal != null) eventBus.emit("" + EVENT_TYPE.ImCustomEvent, signal);
+        // #endif
+        continue;
       } else if (type == "meetingInvite") {
         // 会议来电：原生只负责熄屏响铃/来电卡片，接听后由这里打开会议页；
-        // 忽略/超时回写 meeting-invite-handled，其余端收起邀请。
+        // 系统卡片接管时收起同一条应用内邀请，接听/忽略/超时再同步给其余端。
         const action = `${event["action"] ?? ""}`;
         const inviteId = `${event["inviteId"] ?? ""}`;
         const room = `${event["roomName"] ?? ""}`;
         const title = `${event["title"] ?? ""}`;
-        const media = `${event["mediaType"] ?? "audio"}`;
         const convId = `${event["convId"] ?? ""}`;
         const msgId = `${event["msgId"] ?? ""}`;
+        // Android 原生通话页上的「忽略」也走这里：邀请条同样要收起，
+        // 否则收起原生页后会看到一条已经被拒绝的横幅。
+        hideHandledMeetingInviteBanner(msgId, inviteId);
         if (action == "accept" && room.length > 0) {
-          if (convId.length > 0 && msgId.length > 0 && inviteId.length > 0) {
+          // ★事件版邀请（3007 meeting:invite）没有 convId/msgId，只要 inviteId 就能上报；
+          //   消息版仍带消息坐标，两种由 apiImMeetingInviteHandled 自己分流。
+          if (inviteId.length > 0) {
             apiImMeetingInviteHandled(convId, msgId, inviteId, room, true);
           }
-          uni.navigateTo({
-            url: "/subpackages/pages/im-meeting/im-meeting-room?room=" + encodeURIComponent(room) +
-              "&title=" + encodeURIComponent(title) + "&status=1&host=0&call=1&video=" + (media == "video" ? "1" : "0"),
-          });
-        } else if ((action == "reject" || action == "timeout") && convId.length > 0 && msgId.length > 0 && inviteId.length > 0) {
+          // #ifdef APP-HARMONY
+          const expiry = event["handoffExpiresAt"];
+          openMeetingInvite(inviteId, room, title, `${event["passcode"] ?? ""}`, typeof expiry == "number" ? expiry : 0);
+          // #endif
+          // #ifndef APP-HARMONY
+          openMeetingInvite(inviteId, room, title, `${event["passcode"] ?? ""}`);
+          // #endif
+        } else if ((action == "reject" || action == "timeout") && inviteId.length > 0) {
           apiImMeetingInviteHandled(convId, msgId, inviteId, room, false);
         }
         continue;
@@ -152,7 +409,12 @@ function consumeNative(): void {
       } else if (type == "localEnded") {
         traceCall("native call ended");
         if (store.current != null && `${event["callId"] ?? ""}` != store.current?.callId) continue;
-        store.endLocal(`${event["reason"] ?? "failed"}`, Date.now());
+        const reason = `${event["reason"] ?? "failed"}`;
+        // #ifdef APP-ANDROID || APP-HARMONY
+        const call = store.current;
+        if (call != null && call.state != "ended") rememberVoipChatTerminal(call, reason);
+        // #endif
+        store.endLocal(reason, Date.now());
         resetCallControls();
         releaseVoipAudio();
       } else if (type == "openPage") {
@@ -168,31 +430,82 @@ function consumeNative(): void {
         if (type == "reconnecting") store.reconnecting = true;
         if (type == "microphone") voipMicrophone.value = event["enabled"] === true;
         if (type == "camera") voipCamera.value = event["enabled"] === true;
+        if (mediaIssueDevices.includes(type)) {
+          const code = `${event["code"] ?? ""}`;
+          if (mediaIssueReasons.includes(code)) {
+            mediaIssues.set(type, voipMediaIssueLabel(type).replace("{reason}", t("Mobile.Voip.mediaIssue_" + code)));
+          } else mediaIssues.delete(type);
+          voipMediaWarnings.value = mediaIssueDevices.map((device: string): string => mediaIssues.get(device) ?? "").filter((message: string): boolean => message.length > 0);
+        }
+        if (type == "remoteVideo") voipRemoteVideo.value = event["enabled"] === true;
+        if (type == "cameraSwitching") voipCameraSwitching.value = event["enabled"] === true;
         if (type == "speaker") voipSpeaker.value = event["enabled"] === true;
+        if (type == "audioRoute") voipAudioRoute.value = `${event["selected"] ?? ""}`;
+        if (type == "audioRoutePending") voipAudioRoutePending.value = event["enabled"] === true;
         if (type == "audioInterrupted") voipAudioInterrupted.value = event["enabled"] === true;
         if (type == "audioRoutes") { voipAudioRoutes.value = event["routes"] as UTSJSONObject[]; voipAudioRoute.value = `${event["selected"] ?? ""}`; }
         if (type == "permissionPending") voipPermissionPending.value = true;
         if (type == "connected") voipPermissionPending.value = false;
       }
       store.syncActiveClock(Date.now());
+      syncOutgoingRingback(isAppInBackground());
       voipRevision.value += 1;
     }
+    openPendingIncomingPage();
   } catch (_e) { /* Native event decoding cannot break App/IM initialization. */ }
 }
 
 function resetCallControls(): void {
+  mediaIssues.clear(); voipMediaWarnings.value = [];
+  userSelectedAudioRoute = false;
+  voipSystemRingingOnly.value = false;
+  voipRemoteVideo.value = false;
+  voipCameraSwitching.value = false;
+  voipSpeaker.value = false;
+  voipAudioRoutePending.value = false;
   voipAudioInterrupted.value = false; voipPermissionPending.value = false;
   voipAudioRoutes.value = []; voipAudioRoute.value = "";
 }
 
+// #ifdef APP-IOS
+export async function prepareIosVoipLogout(): Promise<void> {
+  const stamp = getImSessionStamp();
+  try {
+    if (voipLogoutStamp != stamp) {
+      voipLogoutStamp = stamp;
+      bootstrapSerial += 1; createSerial += 1;
+      voipLogoutRevocation = revokeVoipPushBeforeLogout();
+    }
+    const pending = voipLogoutRevocation;
+    if (pending != null) await pending;
+  } catch (_error) { /* 离线或使用旧基座时继续完成本地退出。 */ }
+}
+// #endif
+
 export function clearVoipSession(): void {
+  stopCallRingback();
+  silencedOutgoingCallId = "";
+  // #ifdef APP-IOS
+  voipLogoutStamp = ""; voipLogoutRevocation = null;
+  // #endif
+  clearMeetingInviteNavigation();
   bootstrapSerial += 1; createSerial += 1;
   setVoipDevSession(null);
   try { send({ op: "reset" } as UTSJSONObject); } catch (_e) { /* Older bases must still be able to log out. */ }
   if (timer != 0) { clearInterval(timer); timer = 0; }
   store.reset(); creating = false; answeringCallId = ""; userId = ""; deviceId = ""; sessionStamp = ""; nativeScope = ""; sessionApiBase = "";
+  pendingIncomingPageId = "";
+  requestedIncomingPageId = "";
   voipError.value = ""; voipRevision.value += 1;
+  voipNativeIncomingUI.value = false;
   resetCallControls(); voipHistory.value = [];
+  // #ifdef APP-ANDROID || APP-IOS || APP-HARMONY
+  chatHistoryImStamp.value = "";
+  // #endif
+  // #ifdef APP-ANDROID || APP-HARMONY
+  chatHistoryStorageKey = "";
+  chatTerminals.value = [];
+  // #endif
   resetPushRegistration();
   releaseVoipAudio();
 }
@@ -206,6 +519,9 @@ export async function bootstrapVoip(): Promise<void> {
   const dev = readVoipDevSession();
   if (!isVoipBusinessEnabled() && !isVoipPlatformAccepted() && dev == null) return;
   const stamp = getImSessionStamp();
+  // #ifdef APP-IOS
+  if (voipLogoutStamp == stamp) return;
+  // #endif
   const serial = bootstrapSerial;
   const config = voipSessionConfig();
   let uid = `${config["userId"] ?? ""}`;
@@ -221,7 +537,15 @@ export async function bootstrapVoip(): Promise<void> {
   // Do not reset the native singleton here: it may already own a cold-start system call.
   if (timer != 0) { clearInterval(timer); timer = 0; }
   const sameIdentity = userId == uid && deviceId == `${config["deviceId"]}` && sessionApiBase == `${config["apiBaseUrl"]}`;
-  if (!sameIdentity) { store.reset(); resetCallControls(); voipHistory.value = []; releaseVoipAudio(); }
+  if (!sameIdentity) {
+    stopCallRingback();
+    silencedOutgoingCallId = "";
+    // #ifdef APP-ANDROID || APP-IOS || APP-HARMONY
+    chatHistoryImStamp.value = "";
+    // #endif
+    if (userId.length > 0) clearMeetingInviteNavigation();
+    store.reset(); pendingIncomingPageId = ""; requestedIncomingPageId = ""; resetCallControls(); voipHistory.value = []; releaseVoipAudio();
+  }
   sessionStamp = currentScope; userId = uid; deviceId = `${config["deviceId"]}`;
   sessionApiBase = `${config["apiBaseUrl"]}`;
   nativeScope = generateUUID();
@@ -234,10 +558,52 @@ export async function bootstrapVoip(): Promise<void> {
   config["incomingNotificationLabel"] = t("Mobile.Voip.notificationIncoming");
   config["ongoingNotificationLabel"] = t("Mobile.Voip.notificationOngoing");
   const labels = new UTSJSONObject();
-  const labelKeys = ["title", "audio", "video", "minimize", "mute", "unmute", "speaker", "earpiece", "cameraOff", "cameraOn", "switchCamera", "hangup", "connecting", "reconnecting", "ended", "incoming", "dialing", "answerAudio", "answerVideo", "reject", "permissionRequired", "permissionForeground", "testListenerTitle", "testListenerNotification", "testListenerStop"];
+  const labelKeys = ["meetingInvitation", "meetingNumber", "meetingInvitedBy", "meetingJoin", "meetingIgnore", "meetingJoining", "meetingMinimize", "title", "audio", "video", "minimize", "mute", "unmute", "speaker", "earpiece", "speakerOn", "speakerOff", "switchedToEarpiece", "bluetooth", "headset", "cameraOff", "cameraOn", "switchCamera", "swapVideo", "hangup", "connecting", "reconnecting", "ended", "incoming", "dialing", "answerAudio", "answerVideo", "reject", "busyIncomingNotice", "permissionRequired", "permissionForeground", "mediaConnectionFailed", "connectionTimeout", "interruptedEnd", "testListenerTitle", "testListenerNotification", "testListenerStop"];
   for (let i = 0; i < labelKeys.length; i++) labels[labelKeys[i]] = t("Mobile.Voip." + labelKeys[i]);
+  for (let i = 0; i < mediaIssueDevices.length; i++) labels[mediaIssueDevices[i]] = voipMediaIssueLabel(mediaIssueDevices[i]);
+  for (let i = 0; i < mediaIssueReasons.length; i++) {
+    const key = "mediaIssue_" + mediaIssueReasons[i];
+    labels[key] = t("Mobile.Voip." + key);
+  }
+  // 会议忙线说明来自会议域文案（与 PC/应用内邀请条同一套 key）。
+  labels["busyInCall"] = t("Mobile.Meeting.busyInCall");
+  labels["finishCurrentMediaFirst"] = t("Mobile.Meeting.finishCurrentMediaFirst");
+  // #ifdef APP-HARMONY
+  labels["close"] = t("Mobile.Voip.close");
+  // #endif
+  // 原生展示时才知道邀请人；保留占位符，避免 t 的空参数插值提前抹去姓名。
+  const inviterParams = new Map<string, string | number>();
+  inviterParams.set("name", "{name}");
+  labels["meetingInvitedBy"] = t("Mobile.Voip.meetingInvitedBy", inviterParams as Record<string, string | number>);
   config["labels"] = labels;
-  send(config);
+  try {
+    send(config);
+  } catch (error) {
+    // 初始化失败不能留下“已经初始化”的会话戳，否则下次回前台也不会重试。
+    sessionStamp = "";
+    // #ifdef APP-ANDROID || APP-IOS || APP-HARMONY
+    chatHistoryImStamp.value = "";
+    // #endif
+    voipError.value = "CALL_SYSTEM_UNAVAILABLE";
+    throw error;
+  }
+  // #ifdef APP-ANDROID || APP-IOS || APP-HARMONY
+  const historyStamp = dev == null && `${config["accessToken"] ?? ""}`.length > 0 ? stamp : "";
+  // #endif
+  // #ifdef APP-ANDROID || APP-HARMONY
+  // Android and Harmony report terminal events. Keep just enough history to render the chat record.
+  const historyKey = historyStamp.length > 0 ? `NUWAX_VOIP_CHAT_V1:${encodeURIComponent(sessionApiBase)}:${encodeURIComponent(uid)}` : "";
+  if (chatHistoryStorageKey != historyKey) {
+    chatHistoryStorageKey = historyKey;
+    chatTerminals.value = historyKey.length > 0 ? readVoipChatTerminals(historyKey) : [];
+  }
+  // #endif
+  // #ifdef APP-ANDROID || APP-IOS || APP-HARMONY
+  chatHistoryImStamp.value = historyStamp;
+  // #endif
+  // #ifdef APP-HARMONY
+  voipRevision.value += 1;
+  // #endif
   timer = setInterval((): void => { consumeNative(); }, 100);
 }
 
@@ -247,6 +613,13 @@ export async function voipCapabilities(convId: string): Promise<UTSJSONObject> {
   try { return await apiCallCapabilities(convId); } catch (_e) { return disabled; }
 }
 
+async function requestCallPermissions(mediaType: string, isCurrent: () => boolean): Promise<boolean> {
+  if (!await ensureVoipPermissions("audio")) return false;
+  // A video call can receive video even if the user keeps their own camera off.
+  if (mediaType == "video" && isCurrent()) await ensureVoipPermissions("video");
+  return true;
+}
+
 export async function startVoipCall(convId: string, mediaType: string): Promise<void> {
   traceCall("dial tapped");
   if (creating) { traceCall("dial already pending"); return; }
@@ -254,6 +627,7 @@ export async function startVoipCall(convId: string, mediaType: string): Promise<
   const operation = ++createSerial;
   creating = true; voipError.value = "";
   try {
+    if (meetingCallConflict()) throw callFailure("CALL_BUSY");
     traceCall("session initializing");
     await bootstrapVoip();
     traceCall(nativeScope.length > 0 ? "session ready" : "session unavailable");
@@ -264,22 +638,27 @@ export async function startVoipCall(convId: string, mediaType: string): Promise<
     const caps = await voipCapabilities(convId);
     traceCall("capabilities received");
     if (epoch != store.epoch || operation != createSerial || nativeScope.length == 0) return;
+    if (meetingCallConflict()) throw callFailure("CALL_BUSY");
     if (store.isBusy()) { openVoipPage(); return; }
     if (caps["enabled"] !== true || caps[mediaType] !== true) throw callFailure("CALL_MEDIA_UNSUPPORTED");
     occupyAudio();
     traceCall("permissions checking");
-    if (!await ensureVoipPermissions(mediaType)) throw callFailure("CALL_PERMISSION_REQUIRED");
+    if (!await requestCallPermissions(mediaType, (): boolean => epoch == store.epoch && operation == createSerial && !store.isBusy())) throw callFailure("CALL_PERMISSION_REQUIRED");
     traceCall("permissions granted");
     if (epoch != store.epoch || operation != createSerial || nativeScope.length == 0) return;
+    if (meetingCallConflict()) throw callFailure("CALL_BUSY");
     if (store.isBusy()) { openVoipPage(); return; }
     traceCall("room creating");
     const raw = await apiCreateCall(convId, mediaType, generateUUID());
     traceCall("room created");
     if (epoch != store.epoch || operation != createSerial) { cancelCreatedVoipCall(config, `${raw["callId"] ?? ""}`); return; }
+    if (meetingCallConflict()) { cancelCreatedVoipCall(config, `${raw["callId"] ?? ""}`); throw callFailure("CALL_BUSY"); }
     const snapshot = parseCallSnapshot(raw);
     if (!store.apply(snapshot, epoch, userId, Date.now(), deviceId)) { traceCall("snapshot rejected"); cancelCreatedVoipCall(config, snapshot.callId); return; }
     resetCallControls(); voipMicrophone.value = true; voipCamera.value = mediaType == "video"; voipSpeaker.value = mediaType == "video";
+    silencedOutgoingCallId = "";
     send({ op: "watch", snapshot: raw } as UTSJSONObject);
+    syncOutgoingRingback(isAppInBackground());
     traceCall("native call dispatched");
     voipRevision.value += 1; openVoipPage();
   } catch (error) {
@@ -302,27 +681,42 @@ export async function answerVoipCall(mediaType: string): Promise<void> {
   if (current == null || current.state != "ringing" || current.calleeId != userId || answeringCallId == current.callId) return;
   if (mediaType != "audio" && mediaType != "video") return;
   if (mediaType == "video" && current.mediaType != "video") return;
+  if (rejectIncomingDuringMeeting(current)) { voipRevision.value += 1; return; }
   answeringCallId = current.callId;
   try {
     occupyAudio();
-    const permitted = await ensureVoipPermissions(mediaType);
+    const permitted = await requestCallPermissions(mediaType, (): boolean =>
+      epoch == store.epoch && store.current?.callId == current.callId && store.current?.state == "ringing");
     if (epoch != store.epoch || store.current?.callId != current.callId || store.current?.state != "ringing") return;
     if (!permitted) { voipError.value = "CALL_PERMISSION_REQUIRED"; return; }
+    // #ifdef APP-HARMONY
+    if (voipError.value == "CALL_PERMISSION_REQUIRED") voipError.value = "";
+    // #endif
     send({ op: "action", action: "accept", answerMediaType: mediaType, callId: current.callId } as UTSJSONObject);
   } finally { if (epoch == store.epoch && answeringCallId == current.callId) answeringCallId = ""; }
 }
 
 /** Ordinary app-push adapter (including iOS 15); a push only initiates an authoritative query. */
-export async function handleVoipInvitation(callId: string, clicked: boolean, convId: string = "", msgId: string = ""): Promise<void> {
+export async function handleVoipInvitation(callId: string, clicked: boolean, convId: string = "", msgId: string = "",
+    expiresAt: number = 0, calleeId: string = "", senderAvatar: string = ""): Promise<void> {
   if ((callId.length == 0 && (convId.length == 0 || msgId.length == 0)) || !hasAppPrivacyConsent() || (!isVoipBusinessEnabled() && !isVoipPlatformAccepted() && readVoipDevSession() == null)) return;
+  if (meetingCallConflict()) return;
+  if (!Number.isInteger(expiresAt) || (expiresAt != 0 && expiresAt <= Date.now())) return;
+  const stamp = getImSessionStamp();
+  const serial = bootstrapSerial;
   try {
     await bootstrapVoip(); const epoch = store.epoch;
+    if (stamp != getImSessionStamp() || serial != bootstrapSerial || nativeScope.length == 0 ||
+        (calleeId.length > 0 && calleeId != userId) ||
+        (expiresAt > 0 && expiresAt <= Date.now())) return;
     if (readVoipDevSession() == null) {
-      send({ op: "invitation", convId, msgId } as UTSJSONObject);
+      if (convId.length == 0 || msgId.length == 0) return;
+      send({ op: "invitation", callId, convId, msgId, expiresAt, senderAvatar } as UTSJSONObject);
       return;
     }
     const raw = await apiCallSnapshot(callId);
-    if (epoch != store.epoch || nativeScope.length == 0) return;
+    if (stamp != getImSessionStamp() || serial != bootstrapSerial || epoch != store.epoch ||
+        (expiresAt > 0 && expiresAt <= Date.now())) return;
     const snapshot = parseCallSnapshot(raw);
     if (snapshot.state == "ended" || (snapshot.state == "ringing" && snapshot.expiresAt <= Date.now())) return;
     send({ op: "watch", snapshot: raw } as UTSJSONObject);
@@ -333,6 +727,10 @@ export async function handleVoipInvitation(callId: string, clicked: boolean, con
 export function endVoipCall(): void {
   const current = store.current;
   if (current == null || current.state == "ended") return;
+  if (current.callerId == userId) {
+    silencedOutgoingCallId = current.callId;
+    stopCallRingback();
+  }
   let action = "end";
   if (current.state == "ringing") action = current.callerId == userId ? "cancel" : "reject";
   send({ op: "action", action, callId: current.callId } as UTSJSONObject);
@@ -340,13 +738,34 @@ export function endVoipCall(): void {
 
 export function setVoipMicrophone(enabled: boolean): void { send({ op: "microphone", enabled } as UTSJSONObject); }
 export function setVoipCamera(enabled: boolean): void { send({ op: "camera", enabled } as UTSJSONObject); }
-export function setVoipSpeaker(enabled: boolean): void { send({ op: "speaker", enabled } as UTSJSONObject); }
+export function setVoipSpeaker(enabled: boolean): void {
+  userSelectedAudioRoute = true;
+  send({ op: "speaker", enabled } as UTSJSONObject);
+}
 export function switchVoipCamera(): void { send({ op: "switchCamera" } as UTSJSONObject); }
-export function setVoipBackground(hidden: boolean): void { send({ op: "background", hidden } as UTSJSONObject); }
+export function setVoipBackground(hidden: boolean): void {
+  syncOutgoingRingback(hidden);
+  if (!hidden) flushMeetingInviteNavigation();
+  try {
+    send({ op: "background", hidden } as UTSJSONObject);
+  } catch (_e) {
+    // 原生插件异常不能打断 App.onHide 后续的角标清理、轮询停止和 IM 退后台。
+    voipError.value = "CALL_SYSTEM_UNAVAILABLE";
+    console.error("[VoipCall] native background notification unavailable");
+  }
+}
+// #ifdef APP-ANDROID || APP-IOS
+export function setVoipCallPageVisible(callId: string, visible: boolean): void {
+  send({ op: "callPageVisibility", callId, visible } as UTSJSONObject);
+}
+// #endif
 export function setVoipDevelopmentListener(enabled: boolean): void { send({ op: "developmentListener", enabled } as UTSJSONObject); }
 export function showNativeVoipMedia(): void { send({ op: "showMedia" } as UTSJSONObject); }
 
-export function setVoipAudioRoute(route: string): void { send({ op: "audioRoute", route } as UTSJSONObject); }
+export function setVoipAudioRoute(route: string): void {
+  userSelectedAudioRoute = true;
+  send({ op: "audioRoute", route } as UTSJSONObject);
+}
 export async function refreshVoipHistory(): Promise<void> { await bootstrapVoip(); send({ op: "history" } as UTSJSONObject); }
 export function clearVoipHistory(): void { send({ op: "clearHistory" } as UTSJSONObject); }
 export function openVoipHistory(): void { uni.navigateTo({ url: "/subpackages/pages/voip-history/voip-history" }); }

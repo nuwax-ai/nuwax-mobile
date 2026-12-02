@@ -29,6 +29,9 @@ import {
   beginVoiceNoteBackground,
   consumeVoiceNoteTaskRemoved,
   endVoiceNoteBackground,
+  hideVoiceNoteNotify,
+  pollVoiceNoteNotifyAction,
+  updateVoiceNoteNotify,
 } from "@/uni_modules/nuwax-stream-pcm-player";
 // #endif
 // #ifdef APP-IOS
@@ -36,6 +39,9 @@ import {
   VoiceNoteM4aRecorder,
   beginVoiceNoteBackground,
   endVoiceNoteBackground,
+  hideVoiceNoteNotify,
+  pollVoiceNoteNotifyAction,
+  updateVoiceNoteNotify,
 } from "@/uni_modules/nuwax-stream-pcm-player";
 // #endif
 // #ifdef APP-HARMONY
@@ -43,6 +49,9 @@ import {
   VoiceNoteM4aRecorder,
   beginVoiceNoteBackground,
   endVoiceNoteBackground,
+  hideVoiceNoteNotify,
+  pollVoiceNoteNotifyAction,
+  updateVoiceNoteNotify,
   holdVoiceNoteCall,
   markVoiceNoteBackgroundStale,
   releaseVoiceNoteCall,
@@ -184,10 +193,77 @@ function keepLiveRecording(record: VoiceNoteRecord): void {
   }
 }
 
+let notifyPump = 0;
+/** 通知按钮要调到后面才声明的暂停、继续、结束。 */
+let onNotifyAction: ((action: string) => void) | null = null;
+
+function notifyElapsed(record: VoiceNoteRecord): number {
+  let shown = record.accumulatedMs + record.openElapsedMs;
+  if (record.phase == "recording" && record.segmentStartedAt > 0) {
+    const extra = Date.now() - record.segmentStartedAt;
+    if (extra > 0) {
+      shown = shown + extra;
+    }
+  }
+  return shown;
+}
+
+function stopNotifyPump(): void {
+  if (notifyPump != 0) {
+    clearInterval(notifyPump);
+    notifyPump = 0;
+  }
+}
+
+function pumpVoiceNoteNotify(): void {
+  // #ifdef APP-ANDROID || APP-IOS || APP-HARMONY
+  let action = "";
+  try {
+    action = pollVoiceNoteNotifyAction();
+  } catch (_e) {
+    action = "";
+  }
+  if (action.length == 0 || onNotifyAction == null) {
+    return;
+  }
+  onNotifyAction!(action);
+  // #endif
+}
+
+function ensureNotifyPump(): void {
+  if (notifyPump != 0) {
+    return;
+  }
+  notifyPump = setInterval(() => {
+    pumpVoiceNoteNotify();
+  }, 400);
+}
+
+/** 录音中、暂停中刷新通知上的时长和按钮。会话结束后收起。 */
+function syncVoiceNoteNotify(): void {
+  // #ifdef APP-ANDROID || APP-IOS || APP-HARMONY
+  const current = panelMemory;
+  if (current != null && (current.phase == "recording" || current.phase == "paused")) {
+    try {
+      updateVoiceNoteNotify(current.phase == "recording", notifyElapsed(current));
+    } catch (_e) {
+    }
+    ensureNotifyPump();
+    return;
+  }
+  try {
+    hideVoiceNoteNotify();
+  } catch (_e) {
+  }
+  stopNotifyPump();
+  // #endif
+}
+
 function touch(record: VoiceNoteRecord): void {
   keepLiveRecording(record);
   rememberPanelMemory(record);
   upsertVoiceNote(record);
+  syncVoiceNoteNotify();
 }
 
 function beginBackground(): void {
@@ -531,6 +607,7 @@ function onTick(): void {
     onInterruptTick!();
   }
   // #endif
+  syncVoiceNoteNotify();
   const segmentElapsed = openSegmentMs(record, Date.now());
   if (!deferRotate && segmentElapsed >= segmentMs && stopIntent.length == 0) {
     // 鸿蒙切段要先停掉 AVRecorder 再 start。后台不允许重新 start，文件继续写，回前台再切。
@@ -2904,6 +2981,20 @@ export function finishVoiceNote(): void {
   void pumpQueue(record.localId, false);
 }
 
+onNotifyAction = (action: string): void => {
+  if (action == "pause") {
+    stopVoiceNote();
+    return;
+  }
+  if (action == "resume") {
+    void startVoiceNote();
+    return;
+  }
+  if (action == "finish") {
+    finishVoiceNote();
+  }
+};
+
 let recoveringAbandoned = false;
 
 /** 本进程里没有采集器时，缓存里仍是录音中或暂停的那一次。说明上次是直接退出的。 */
@@ -3112,6 +3203,7 @@ async function uploadMistakenFailedNotes(): Promise<void> {
 
 /** 回前台：本进程仍在录就继续计时和切段。从最近任务划掉或进程已被杀掉，则把这次按完成结束，不在这里上传。 */
 export function voiceNoteOnAppShow(): void {
+  pumpVoiceNoteNotify();
   void uploadMistakenFailedNotes();
   clearStaleBackfillRunning();
   dropStoredSuccessNotes();

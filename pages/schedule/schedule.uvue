@@ -4,7 +4,7 @@
       <template #right>
         <view class="schedule__nav">
           <view class="schedule__icon" @click="openContacts">
-            <svg-icon name="icon-User" size="20" unit="px" color="#141416" />
+            <image class="schedule__add-contact" src="/static/icons/schedule-add-contact.png" mode="aspectFit" />
           </view>
           <view class="schedule__icon" @click="onCreate">
             <svg-icon name="icon-Plus" size="20" unit="px" color="#141416" />
@@ -39,6 +39,7 @@
             :focus-month="selectedMonth"
             :focus-day="selectedDay"
             :mark-version="markVersion"
+            :items="calendarItems"
             @select="onSelect"
           />
         </view>
@@ -55,11 +56,18 @@
             <text class="schedule__create-text">+ {{ t("Mobile.Discover.scheduleCreate") }}</text>
           </view>
         </view>
-        <view v-for="(item, index) in monthItems" :key="index" class="schedule__card" @click="onOpen(item.id)">
-          <view class="schedule__card-bar" :style="'background-color:' + item.solid"></view>
-          <view class="schedule__card-body">
-            <text class="schedule__card-title">{{ item.title }}</text>
-            <text class="schedule__card-time">{{ item.timeRange }}</text>
+        <view
+          v-for="(item, index) in monthItems"
+          :key="index"
+          :class="index == monthItems.length - 1 ? 'schedule__card schedule__card--last' : 'schedule__card'"
+          @click="onOpen(item.id)"
+        >
+          <view class="schedule__card-face">
+            <view class="schedule__card-bar" :style="'background-color:' + item.solid"></view>
+            <view class="schedule__card-body">
+              <text class="schedule__card-title">{{ item.title }}</text>
+              <text class="schedule__card-time">{{ item.timeRange }}</text>
+            </view>
           </view>
         </view>
       </scroll-view>
@@ -122,7 +130,9 @@
       <view class="contacts">
         <view class="contacts__bar">
           <text class="contacts__cancel" @click="closeContacts">{{ t("Mobile.Common.cancel") }}</text>
-          <text class="contacts__title">{{ t("Mobile.Discover.schedulePickContact") }}</text>
+          <view class="contacts__title">
+            <text class="contacts__title-text" :lines="1">{{ t("Mobile.Discover.schedulePickContact") }}</text>
+          </view>
           <view class="contacts__cancel contacts__cancel--ghost"></view>
         </view>
         <view v-if="contactLoading && contacts.length == 0" class="contacts__state">
@@ -152,8 +162,8 @@
               <text class="contacts__letters">{{ avatarLetters(person.name) }}</text>
             </view>
             <view class="contacts__main">
-              <text class="contacts__name">{{ person.name }}</text>
-              <text v-if="person.remark.length > 0" class="contacts__remark">{{ person.remark }}</text>
+              <text class="contacts__name" :lines="1">{{ person.name }}</text>
+              <text v-if="person.remark.length > 0" class="contacts__remark" :lines="1">{{ person.remark }}</text>
             </view>
             <view :class="person.userId == selectedContactId ? 'contacts__radio contacts__radio--on' : 'contacts__radio'">
               <svg-icon v-if="person.userId == selectedContactId" name="icon-Check" size="12" unit="px" color="#ffffff" />
@@ -174,7 +184,8 @@
   import ScheduleAgenda from "./components/schedule-agenda.uvue";
   import ScheduleContactDay from "./components/schedule-contact-day.uvue";
   import { emptyI18nParams, t as translateFn } from "@/utils/i18n";
-  import { ScheduleItem, dateLine as formatDateLine, itemsOnDate, shiftDate, toIso } from "@/utils/scheduleBoard";
+  import { ScheduleItem, dateLine as formatDateLine, shiftDate, toIso } from "@/utils/scheduleBoard";
+  import { fetchCreatedScheduleItems, scheduleItemsOnDate } from "@/utils/scheduleRemote";
   import { avatarGradient } from "@/pages/message/components/im-row-helpers.uts";
   import { apiImContacts } from "@/servers/im";
   import { SUCCESS_CODE } from "@/constants/codes.constants";
@@ -197,6 +208,7 @@
   const emptyText = ref<string>("");
   const showingToday = ref<boolean>(false);
   const monthItems = ref<ScheduleItem[]>([]);
+  const calendarItems = ref<ScheduleItem[]>([]);
   const markVersion = ref<number>(0);
   const contactPopupRef = ref<any | null>(null);
   const compareRef = ref<any | null>(null);
@@ -217,7 +229,21 @@
     "Mobile.Discover.weekdaySat",
   ];
 
-  function refreshMonthLine(): void {
+  let monthLoadToken = 0;
+  let loadedMonthKey = "";
+
+  /** 当前月历格子覆盖的起止日期。只含这一页，不含左右预加载的月份。 */
+  function monthGridBounds(year: number, month: number): string[] {
+    const firstWeekday = new Date(year, month - 1, 1).getDay();
+    const start = shiftDate(year, month, 1, -firstWeekday);
+    const end = shiftDate(start[0], start[1], start[2], 41);
+    const bounds: string[] = [];
+    bounds.push(toIso(start[0], start[1], start[2]));
+    bounds.push(toIso(end[0], end[1], end[2]));
+    return bounds;
+  }
+
+  function paintMonthLine(): void {
     const year = selectedYear.value;
     const month = selectedMonth.value;
     const day = selectedDay.value;
@@ -226,7 +252,33 @@
     const now = new Date();
     showingToday.value = year == now.getFullYear() && month == now.getMonth() + 1 && day == now.getDate();
     emptyText.value = showingToday.value ? t("Mobile.Discover.scheduleEmptyToday") : t("Mobile.Discover.scheduleEmptyDay");
-    monthItems.value = itemsOnDate(toIso(year, month, day));
+  }
+
+  async function refreshMonthLine(force: boolean): Promise<void> {
+    paintMonthLine();
+    const year = selectedYear.value;
+    const month = selectedMonth.value;
+    const iso = toIso(year, month, selectedDay.value);
+    const bounds = monthGridBounds(year, month);
+    const rangeKey = bounds[0] + "|" + bounds[1];
+    if (!force && rangeKey == loadedMonthKey) {
+      monthItems.value = scheduleItemsOnDate(calendarItems.value, iso);
+      return;
+    }
+    monthLoadToken = monthLoadToken + 1;
+    const token = monthLoadToken;
+    if (rangeKey != loadedMonthKey) {
+      monthItems.value = [] as ScheduleItem[];
+      calendarItems.value = [] as ScheduleItem[];
+    }
+    const items = await fetchCreatedScheduleItems(bounds[0], bounds[1]);
+    if (token != monthLoadToken || items == null) {
+      return;
+    }
+    loadedMonthKey = rangeKey;
+    calendarItems.value = items;
+    monthItems.value = scheduleItemsOnDate(items, iso);
+    markVersion.value = markVersion.value + 1;
   }
 
   function applyParts(year: number, month: number, day: number): void {
@@ -239,7 +291,7 @@
     selectedYear.value = year;
     selectedMonth.value = month;
     selectedDay.value = day;
-    refreshMonthLine();
+    void refreshMonthLine(false);
   }
 
   function onSelect(value: string): void {
@@ -262,6 +314,9 @@
 
   function setMode(next: string): void {
     mode.value = next;
+    if (next == "month") {
+      void refreshMonthLine(false);
+    }
   }
 
   function onOpen(id: string): void {
@@ -434,11 +489,14 @@
   }
 
   onShow(() => {
-    markVersion.value = markVersion.value + 1;
-    refreshMonthLine();
+    if (mode.value != "month") {
+      markVersion.value = markVersion.value + 1;
+      return;
+    }
+    void refreshMonthLine(true);
   });
 
-  refreshMonthLine();
+  paintMonthLine();
 </script>
 
 <style scoped>
@@ -463,6 +521,11 @@
     display: flex;
     align-items: center;
     justify-content: center;
+  }
+
+  .schedule__add-contact {
+    width: 20px;
+    height: 20px;
   }
 
   .schedule__today {
@@ -503,10 +566,22 @@
 
   .contacts__title {
     flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .contacts__title-text {
     font-size: 16px;
     font-weight: 600;
     color: #1f2329;
     text-align: center;
+    lines: 1;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   .contacts__state {
@@ -559,17 +634,27 @@
   }
 
   .contacts__name {
+    width: 100%;
     font-size: 16px;
     font-weight: 600;
     line-height: 22px;
     color: #1f2329;
+    lines: 1;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   .contacts__remark {
+    width: 100%;
     margin-top: 2px;
     font-size: 13px;
     line-height: 18px;
     color: #86909c;
+    lines: 1;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   .contacts__radio {
@@ -654,9 +739,10 @@
   }
 
   .schedule__date-today {
-    margin-left: 8px;
-    font-size: 14px;
-    color: #5b4dff;
+    margin-left: 6px;
+    font-size: 12px;
+    font-weight: 400;
+    color: #9a99a3;
   }
 
   .schedule__empty {
@@ -704,6 +790,14 @@
 
   .schedule__card {
     margin: 0 16px 10px;
+  }
+
+  .schedule__card--last {
+    margin-bottom: 0;
+    padding-bottom: 24px;
+  }
+
+  .schedule__card-face {
     padding: 14px 14px 14px 0;
     background-color: #ffffff;
     border-radius: 12px;

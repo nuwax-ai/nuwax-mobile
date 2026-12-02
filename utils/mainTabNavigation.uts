@@ -2,20 +2,86 @@ import { nextTick, ref } from "vue";
 import { activateAppEntryMain, isAppEntryLogin } from "@/utils/appEntryState";
 import { CUSTOM_TAB_BAR_ENABLED } from "@/constants/customTabBar.constants";
 import { closeAllPopups } from "@/utils/popupBackRegistry";
+import { readCachedWorkCommercialEdition, resolveWorkCommercialBlocked } from "@/utils/workCommercial";
 
 /** 自定义 Tab 只切换内容；此页面在主界面期间始终保留。 */
 export const MAIN_TAB_PAGE = "/pages/tab-shell/tab-shell";
+/** 商业版底栏：消息、智联录、发现、我的。下标仍被角标等旧调用使用。 */
 export const MAIN_TAB_PATHS: string[] = [
   "/pages/message/message",
   "/pages/union-record/union-record",
   "/pages/discover/discover",
   "/pages/mine/mine",
 ];
+/** 非商业版底栏：任务、专家、应用、我的。 */
+export const PERSONAL_MAIN_TAB_PATHS: string[] = [
+  "/pages/index/index",
+  "/pages/expert-list/expert-list",
+  "/pages/app-dev/app-dev",
+  "/pages/mine/mine",
+];
+/**
+ * pending：租户配置还没判定，主界面先留白。
+ * commercial / personal：对应底栏。
+ */
+export const mainTabEdition = ref<string>("pending");
 export const mainTabActivePath = ref<string>(MAIN_TAB_PATHS[0]);
 export const mainTabPageVisible = ref<boolean>(false);
 export const mainTabBarCovered = ref<boolean>(false);
 /** 发现页下拉出的任务层正在显示。iOS 聊天壳就挂在这一层上，不必再 navigateTo 首页。 */
 export const stageTaskChatHostActive = ref<boolean>(false);
+
+export function mainTabPathOnly(url: string): string {
+  const path = url.split("?")[0].split("#")[0];
+  return path.startsWith("/") ? path : `/${path}`;
+}
+
+/** 当前底栏上的页面。未判定时先按商业版，避免把任务页误当成底栏。 */
+export function visibleMainTabPaths(): string[] {
+  if (mainTabEdition.value == "personal") return PERSONAL_MAIN_TAB_PATHS;
+  return MAIN_TAB_PATHS;
+}
+
+export function homeMainTabPath(): string {
+  const paths = visibleMainTabPaths();
+  return paths.length > 0 ? paths[0] : MAIN_TAB_PATHS[0];
+}
+
+/** 非商业版从伙伴、智联录、发现跳进来时，内容仍留在主界面里，只是底栏不列出。 */
+export function isOverflowTabPath(url: string): boolean {
+  if (mainTabEdition.value != "personal") return false;
+  const path = mainTabPathOnly(url);
+  return path == MAIN_TAB_PATHS[0] || path == MAIN_TAB_PATHS[1] || path == MAIN_TAB_PATHS[2];
+}
+
+export function isShellHostedTab(url: string): boolean {
+  return visibleMainTabPaths().includes(mainTabPathOnly(url));
+}
+
+/**
+ * 按授权切换底栏。当前页还在新底栏或溢出页里就留在原地，否则回到该套第一项。
+ */
+export function setMainTabEdition(commercial: boolean): void {
+  const next = commercial ? "commercial" : "personal";
+  mainTabEdition.value = next;
+  const path = mainTabActivePath.value;
+  if (visibleMainTabPaths().includes(path) || isOverflowTabPath(path)) return;
+  mainTabActivePath.value = homeMainTabPath();
+}
+
+/**
+ * 登录回跳前定出版本。缓存已有 workCommercialEdition 就直接用；
+ * 没有则拉一次 /api/tenant/config。缺键按非商业版。
+ */
+export async function ensureMainTabEdition(): Promise<void> {
+  const cached = readCachedWorkCommercialEdition();
+  if (cached != null) {
+    setMainTabEdition(cached == true);
+    return;
+  }
+  const blocked = await resolveWorkCommercialBlocked();
+  setMainTabEdition(blocked != true);
+}
 
 class MainTabSwitchResult implements AsyncApiSuccessResult {
   errMsg: string;
@@ -25,13 +91,9 @@ class MainTabSwitchResult implements AsyncApiSuccessResult {
   }
 }
 
-export function mainTabPathOnly(url: string): string {
-  const path = url.split("?")[0].split("#")[0];
-  return path.startsWith("/") ? path : `/${path}`;
-}
-
 export function isMainTabPath(url: string): boolean {
-  return MAIN_TAB_PATHS.includes(mainTabPathOnly(url));
+  const path = mainTabPathOnly(url);
+  return visibleMainTabPaths().includes(path) || isOverflowTabPath(path);
 }
 
 /** 对外保持原来的业务路由，避免 backUrl、登录回跳暴露容器页。 */
@@ -55,10 +117,23 @@ export function syncMainTabLocation(): void {
 }
 
 export function selectMainTab(index: number): void {
-  if (index >= 0 && index < MAIN_TAB_PATHS.length) {
-    if (mainTabActivePath.value != MAIN_TAB_PATHS[index]) closeAllPopups();
-    mainTabActivePath.value = MAIN_TAB_PATHS[index];
+  const paths = visibleMainTabPaths();
+  if (index >= 0 && index < paths.length) {
+    if (mainTabActivePath.value != paths[index]) closeAllPopups();
+    mainTabActivePath.value = paths[index];
   }
+}
+
+/** 切到当前底栏项，或非商业版仍需打开的消息 / 智联录 / 发现。 */
+export function selectMainTabPath(path: string): void {
+  const index = visibleMainTabPaths().indexOf(path);
+  if (index >= 0) {
+    selectMainTab(index);
+    return;
+  }
+  if (!isOverflowTabPath(path)) return;
+  if (mainTabActivePath.value != path) closeAllPopups();
+  mainTabActivePath.value = path;
 }
 
 function completeMainTabSwitch(options: SwitchTabOptions): void {
@@ -75,14 +150,14 @@ function failMainTabSwitch(options: SwitchTabOptions, error: IUniError): void {
   options.complete?.(new MainTabSwitchResult(error.errMsg));
 }
 
-/** 小程序继续使用原生 switchTab；App / Web 复用常驻容器。 */
+/** 三端都在常驻容器里切内容。不在当前底栏、也不是溢出页的地址仍走原生 switchTab。 */
 export function switchMainTab(options: SwitchTabOptions): void {
   const path = mainTabPathOnly(options.url);
   if (!CUSTOM_TAB_BAR_ENABLED || !isMainTabPath(path)) {
     uni.switchTab(options);
     return;
   }
-  selectMainTab(MAIN_TAB_PATHS.indexOf(path));
+  selectMainTabPath(path);
   const pages = getCurrentPages();
   for (let i = pages.length - 1; i >= 0; i--) {
     const page = pages[i];
@@ -108,3 +183,13 @@ export function switchMainTab(options: SwitchTabOptions): void {
     fail: (error) => failMainTabSwitch(options, error),
   });
 }
+
+/** 缓存已能判定时，首帧就用对应底栏，不等页面挂载。 */
+function applyCachedMainTabEdition(): void {
+  const cached = readCachedWorkCommercialEdition();
+  if (cached == null) return;
+  mainTabEdition.value = cached ? "commercial" : "personal";
+  mainTabActivePath.value = homeMainTabPath();
+}
+
+applyCachedMainTabEdition();

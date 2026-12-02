@@ -25,7 +25,17 @@ import { hideHandledMeetingInviteBanner } from "@/utils/im/meetingInviteBanner";
 import notificationManager from "@ohos.notificationManager";
 // #endif
 // #ifdef APP-ANDROID
-import Build from "android.os.Build";
+// vapor V10：纯 uts 文件禁 UTSAndroid 与 android.*（Build 等），
+// 下沉 uni_modules/nuwax-android-permissions 插件。
+import {
+  getBuildManufacturer,
+  getBuildBrand,
+  getSdkInt,
+  hasPermission,
+  hasUniActivity,
+  requestPermissions,
+  openPermissionSettings,
+} from "@/uni_modules/nuwax-android-permissions";
 import { classifyOemPushVendor } from "@/utils/push/pushBackgroundPolicy";
 import { ensurePushKeepAlive, preparePushReceiver } from "@/uni_modules/nuwax-push-keepalive";
 // #endif
@@ -535,7 +545,7 @@ function ensurePushKeepAliveIfNoVendorChannel(): void {
   const now = Date.now();
   if (pushKeepAliveRequestedAt > 0 && now - pushKeepAliveRequestedAt < 10000) return;
   try {
-    const oem = classifyOemPushVendor(`${Build.MANUFACTURER}`, `${Build.BRAND}`);
+    const oem = classifyOemPushVendor(getBuildManufacturer(), getBuildBrand());
     if (oem != "none") {
       console.log(`[ImPush] 保活锚点跳过，厂商通道=${oem}`);
       return;
@@ -703,11 +713,11 @@ export const IM_NOTIFY_PERMISSION_UNKNOWN = "unknown";
  *   项目暂无先例（有 UTS→Kotlin 编译风险），先用厂商判断兜住实际场景。
  */
 function androidNotifyPermissionAvailable(): boolean {
-  if (Build.VERSION.SDK_INT >= 33) {
+  if (getSdkInt() >= 33) {
     return true;
   }
-  const manufacturer = `${Build.MANUFACTURER}`.toLowerCase();
-  const brand = `${Build.BRAND}`.toLowerCase();
+  const manufacturer = getBuildManufacturer().toLowerCase();
+  const brand = getBuildBrand().toLowerCase();
   return manufacturer.indexOf("huawei") >= 0 || brand.indexOf("huawei") >= 0 ||
     manufacturer.indexOf("honor") >= 0 || brand.indexOf("honor") >= 0;
 }
@@ -727,12 +737,10 @@ function androidNotifyPermissionState(): string {
     if (!androidNotifyPermissionAvailable()) {
       return IM_NOTIFY_PERMISSION_GRANTED;
     }
-    const activity = UTSAndroid.getUniActivity();
-    if (activity == null) {
+    if (!hasUniActivity()) {
       return IM_NOTIFY_PERMISSION_UNKNOWN;
     }
-    const permissions = ["android.permission.POST_NOTIFICATIONS"] as string[];
-    if (UTSAndroid.checkSystemPermissionGranted(activity, permissions)) {
+    if (hasPermission("android.permission.POST_NOTIFICATIONS")) {
       return IM_NOTIFY_PERMISSION_GRANTED;
     }
     return notifyAskedBefore() ? IM_NOTIFY_PERMISSION_DENIED : IM_NOTIFY_PERMISSION_UNDETERMINED;
@@ -835,9 +843,8 @@ export function getImNotifyPermissionState(): Promise<string> {
 export function openImNotifyPermissionSettings(): void {
   // #ifdef APP-ANDROID
   try {
-    const activity = UTSAndroid.getUniActivity();
-    if (androidNotifyPermissionAvailable() && activity != null) {
-      UTSAndroid.gotoSystemPermissionActivity(activity, ["android.permission.POST_NOTIFICATIONS"] as string[]);
+    if (androidNotifyPermissionAvailable() && hasUniActivity()) {
+      openPermissionSettings(["android.permission.POST_NOTIFICATIONS"] as string[]);
       return;
     }
   } catch (e) {
@@ -876,8 +883,8 @@ function requestAndroidNotifyPermission(attempt: number = 0): void {
       markNotifyAsked();
       return;
     }
-    const activity = UTSAndroid.getUniActivity();
-    if (activity == null) {
+    const permissions = ["android.permission.POST_NOTIFICATIONS"] as string[];
+    if (!hasUniActivity()) {
       // 登录回调早期 Activity 可能尚未就绪：延后重试，别把机会丢掉（不落标记）
       if (attempt < 6) {
         setTimeout((): void => {
@@ -888,8 +895,7 @@ function requestAndroidNotifyPermission(attempt: number = 0): void {
       }
       return;
     }
-    const permissions = ["android.permission.POST_NOTIFICATIONS"] as string[];
-    if (UTSAndroid.checkSystemPermissionGranted(activity, permissions)) {
+    if (hasPermission("android.permission.POST_NOTIFICATIONS")) {
       // 已授权（老版本装过 / 用户手动开过）：不再打扰
       markNotifyAsked();
       return;
@@ -897,21 +903,17 @@ function requestAndroidNotifyPermission(attempt: number = 0): void {
     // ★标记在系统响应之后落（见 notifyAskedBefore 注释）：
     //   这里只置内存在途位，避免「Activity 还没就绪」等技术性失败吃掉唯一机会。
     notifyAskInFlight = true;
-    UTSAndroid.requestSystemPermission(
-      activity,
-      permissions,
-      (allGranted: boolean, _granted: string[]): void => {
-        notifyAskInFlight = false;
-        markNotifyAsked();
+    // vapor V10：UTSAndroid.requestSystemPermission 下沉插件（resolve(false)=拒绝或 activity 缺失）
+    requestPermissions(permissions).then((allGranted: boolean): void => {
+      notifyAskInFlight = false;
+      markNotifyAsked();
+      if (allGranted) {
         console.error(`[ImPush][android] notification permission granted=${allGranted}`);
-      },
-      (_doNotAskAgain: boolean, _denied: string[]): void => {
+      } else {
         // 拒绝：不阻塞使用，推送到达后系统静默丢弃，等用户去设置手动开
-        notifyAskInFlight = false;
-        markNotifyAsked();
         console.error("[ImPush][android] notification permission denied");
-      },
-    );
+      }
+    });
   } catch (e) {
     notifyAskInFlight = false;
     console.error("[ImPush][android] requestAndroidNotifyPermission threw:", e);

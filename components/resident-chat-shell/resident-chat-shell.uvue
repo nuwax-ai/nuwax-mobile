@@ -49,7 +49,8 @@
 		<view v-if="aiPrivacyModalOpen" class="ai-privacy-overlay">
 			<view class="ai-privacy-dialog">
 				<text class="ai-privacy-dialog-title">{{ aiPrivacyTitle }}</text>
-				<scroll-view scroll-y class="ai-privacy-dialog-body">
+				<!-- vapor: scroll-y 已废弃被忽略（V07），纵向是 direction 默认值，删属性 -->
+				<scroll-view class="ai-privacy-dialog-body">
 					<text class="ai-privacy-dialog-text">{{ aiPrivacyBody }}</text>
 				</scroll-view>
 				<view class="ai-privacy-dialog-actions">
@@ -81,6 +82,16 @@
 	import { onTabPageShow as onShow, onTabPageHide as onHide } from "@/hooks/useMainTabLifecycle"
 	import { mainTabActivePath, stageTaskChatHostActive } from "@/utils/mainTabNavigation"
 	import { useI18n, emptyI18nParams } from '@/utils/i18n'
+	// #ifdef APP-ANDROID
+	// vapor：原生接口收拢进 uts 插件（docs/vapor/vapor-rules.md V10）
+	import {
+		hasPermission,
+		requestPermissionsDetail,
+		openPermissionSettings,
+		getImeBottomInsetDevicePx,
+	} from '@/uni_modules/nuwax-android-permissions'
+	import { runOnMainThread as runOnAndroidMainThread } from '@/uni_modules/nuwax-android-view'
+	// #endif
 	// #ifdef APP-IOS
 	import { getApiBaseUrl } from '@/constants/config'
 	import { ACCESS_TOKEN } from '@/constants/home.constants'
@@ -249,17 +260,16 @@
 	/**
 	 * Android：web-view @message / @load 常在 JavaBridge 线程回调；改 :src / 显隐必须回到主线程，
 	 * 否则 loadUrl 抛 “WebView method was called on thread 'JavaBridge'”。
+	 * vapor：页面不再持有 activity，runOnUiThread 经 nuwax-android-view 插件的 runOnMainThread 出口投递
+	 * （语义不变：投递成功即异步执行；拿不到 activity / 投递异常时退化为直接调用）。
 	 */
 	function runOnMainThread(fn: () => void): void {
 		// #ifdef APP-ANDROID
 		try {
-			const activity = UTSAndroid.getUniActivity()
-			if (activity != null) {
-				activity.runOnUiThread((): void => {
-					fn()
-				})
-				return
-			}
+			runOnAndroidMainThread((): void => {
+				fn()
+			})
+			return
 		} catch (_eMain) {
 			// fall through
 		}
@@ -599,38 +609,20 @@
 	 * 与 softInputMode 无关地派发，是唯一可靠读数。
 	 */
 	function readAndroidImeHeight(): number {
+		// #ifdef APP-ANDROID
+		// vapor：WindowInsets 读数收拢进 nuwax-android-permissions（getImeBottomInsetDevicePx），
+		// 设备 px → css px 页面侧换算（等价原原生桥的 devicePX2px）
 		try {
-			const activity = UTSAndroid.getUniActivity()
-			if (activity == null) {
+			const devicePx = getImeBottomInsetDevicePx()
+			if (devicePx <= 0) {
 				return 0
 			}
-			const win = activity.getWindow()
-			if (win == null) {
-				return 0
-			}
-			const decor = win.getDecorView()
-			if (decor == null) {
-				return 0
-			}
-			const insets = decor.getRootWindowInsets()
-			if (insets == null) {
-				return 0
-			}
-			// WindowInsets.Type.ime() = 1 << 3 = 8（API 30+）；返回值是 Insets，取 bottom 字段
-			const ime = insets.getInsets(8)
-			if (ime == null) {
-				return 0
-			}
-			const px = ime.bottom
-			if (px <= 0) {
-				return 0
-			}
-			// device px → css px（与 uni-app x 键盘监听一致的换算）
-			const css = UTSAndroid.devicePX2px(px)
+			const css = devicePx / (uni.getSystemInfoSync().pixelRatio as number)
 			return css > 0 ? css : 0
 		} catch (_eIme) {
 			// ignore
 		}
+		// #endif
 		return 0
 	}
 
@@ -1336,31 +1328,21 @@
 	let iosRequestCameraPermissionFn: (() => Promise<NativeMicPermissionResult>) | null = null
 	// #endif
 
-	/** 申请麦克风权限（Android 用 UTSAndroid；iOS 检查授权状态 + not-determined 主动请求）
+	/** 申请麦克风权限（Android 走 nuwax-android-permissions 插件；iOS 检查授权状态 + not-determined 主动请求）
 	 *  deniedForever=true 表示系统不会再弹授权窗，只能引导去系统设置开启 */
 	async function ensureNativeMicPermission(): Promise<NativeMicPermissionResult> {
 		// #ifdef APP-ANDROID
+		// vapor：原生权限桥收拢进插件（V10）；requestPermissionsDetail 保留 doNotAskAgain 语义，
+		// activity 未就绪由插件判空兜底（callback(false, false)）
 		return await new Promise<NativeMicPermissionResult>((resolve) => {
-			const activity = UTSAndroid.getUniActivity()
-			if (activity == null) {
-				resolve(new NativeMicPermissionResult(false, false))
-				return
-			}
 			const permission = ["android.permission.RECORD_AUDIO"] as string[]
-			if (UTSAndroid.checkSystemPermissionGranted(activity, permission)) {
+			if (hasPermission(permission[0])) {
 				resolve(new NativeMicPermissionResult(true, false))
 				return
 			}
-			UTSAndroid.requestSystemPermission(
-				activity,
-				permission,
-				(allGranted: boolean, _granted: string[]) => {
-					resolve(new NativeMicPermissionResult(allGranted, false))
-				},
-				(doNotAskAgain: boolean, _denied: string[]) => {
-					resolve(new NativeMicPermissionResult(false, doNotAskAgain))
-				},
-			)
+			requestPermissionsDetail(permission, (granted: boolean, doNotAskAgain: boolean) => {
+				resolve(new NativeMicPermissionResult(granted, doNotAskAgain))
+			})
 		})
 		// #endif
 		// #ifdef APP-IOS
@@ -1407,13 +1389,8 @@
 			success: (res) => {
 				if (res.confirm == true) {
 					// #ifdef APP-ANDROID
-					const activity = UTSAndroid.getUniActivity()
-					if (activity != null) {
-						UTSAndroid.gotoSystemPermissionActivity(
-							activity,
-							[permissionName] as string[],
-						)
-					}
+					// vapor：gotoSystemPermissionActivity 收拢进插件（openPermissionSettings）
+					openPermissionSettings([permissionName] as string[])
 					// #endif
 					// #ifdef APP-IOS
 					suppressHideUnmount = true
@@ -1437,31 +1414,20 @@
 		)
 	}
 
-	/** 申请相机权限（Android 用 UTSAndroid；iOS 检查授权状态）
+	/** 申请相机权限（Android 走 nuwax-android-permissions 插件；iOS 检查授权状态）
 	 *  deniedForever=true 表示系统不会再弹授权窗，只能引导去系统设置开启 */
 	async function ensureNativeCameraPermission(): Promise<NativeMicPermissionResult> {
 		// #ifdef APP-ANDROID
+		// vapor：原生权限桥收拢进插件（V10）；requestPermissionsDetail 保留 doNotAskAgain 语义
 		return await new Promise<NativeMicPermissionResult>((resolve) => {
-			const activity = UTSAndroid.getUniActivity()
-			if (activity == null) {
-				resolve(new NativeMicPermissionResult(false, false))
-				return
-			}
 			const permission = ["android.permission.CAMERA"] as string[]
-			if (UTSAndroid.checkSystemPermissionGranted(activity, permission)) {
+			if (hasPermission(permission[0])) {
 				resolve(new NativeMicPermissionResult(true, false))
 				return
 			}
-			UTSAndroid.requestSystemPermission(
-				activity,
-				permission,
-				(allGranted: boolean, _granted: string[]) => {
-					resolve(new NativeMicPermissionResult(allGranted, false))
-				},
-				(doNotAskAgain: boolean, _denied: string[]) => {
-					resolve(new NativeMicPermissionResult(false, doNotAskAgain))
-				},
-			)
+			requestPermissionsDetail(permission, (granted: boolean, doNotAskAgain: boolean) => {
+				resolve(new NativeMicPermissionResult(granted, doNotAskAgain))
+			})
 		})
 		// #endif
 		// #ifdef APP-IOS
@@ -1484,21 +1450,14 @@
 	}
 
 	// #ifdef APP-ANDROID
-	/** 解析相册媒体权限：targetSdk>=33 用 READ_MEDIA_IMAGES，否则用旧 READ_EXTERNAL_STORAGE。
-	 *  uni-app x 运行时对两侧都做硬校验——targetSdk<33 请求新媒体权限抛 IllegalStateException
-	 *  （本生产基座 targetSdk=32 实测），targetSdk>=33 请求旧权限抛 IllegalArgumentException，
-	 *  必须按运行时 targetSdkVersion 分流，不能固定只请求某一个。 */
+	/** 解析相册媒体权限：取 READ_MEDIA_IMAGES。
+	 *  uni-app x 运行时按 targetSdkVersion 硬校验权限名（targetSdk<33 请求新媒体权限抛
+	 *  IllegalStateException，>=33 请求旧权限抛 IllegalArgumentException）。原实现按运行时
+	 *  targetSdkVersion 分流；vapor 页面读不到 targetSdkVersion（V10 下沉后无此出口），
+	 *  本线（vapor）targetSdk 固定 36 ≥ 33，恒取新权限；如需兼容旧 targetSdk=32 基座，
+	 *  须先在 nuwax-android-permissions 补 targetSdk 出口再恢复分流。 */
 	function resolveAlbumMediaPermission(): string {
-		try {
-			const activity = UTSAndroid.getUniActivity()
-			const appInfo = activity?.getApplicationInfo()
-			if (appInfo != null && appInfo.targetSdkVersion >= 33) {
-				return "android.permission.READ_MEDIA_IMAGES"
-			}
-		} catch (_eResolve) {
-			// 读取失败按旧权限兜底（当前生产基座 targetSdk=32）
-		}
-		return "android.permission.READ_EXTERNAL_STORAGE"
+		return "android.permission.READ_MEDIA_IMAGES"
 	}
 	// #endif
 
@@ -1509,27 +1468,16 @@
 	 *  deniedForever=true 表示系统不会再弹授权窗，只能引导去系统设置开启 */
 	async function ensureNativeAlbumPermission(): Promise<NativeMicPermissionResult> {
 		// #ifdef APP-ANDROID
+		// vapor：原生权限桥收拢进插件（V10）；requestPermissionsDetail 保留 doNotAskAgain 语义
 		return await new Promise<NativeMicPermissionResult>((resolve) => {
-			const activity = UTSAndroid.getUniActivity()
-			if (activity == null) {
-				resolve(new NativeMicPermissionResult(false, false))
-				return
-			}
 			const permission = [resolveAlbumMediaPermission()] as string[]
-			if (UTSAndroid.checkSystemPermissionGranted(activity, permission)) {
+			if (hasPermission(permission[0])) {
 				resolve(new NativeMicPermissionResult(true, false))
 				return
 			}
-			UTSAndroid.requestSystemPermission(
-				activity,
-				permission,
-				(allGranted: boolean, _granted: string[]) => {
-					resolve(new NativeMicPermissionResult(allGranted, false))
-				},
-				(doNotAskAgain: boolean, _denied: string[]) => {
-					resolve(new NativeMicPermissionResult(false, doNotAskAgain))
-				},
-			)
+			requestPermissionsDetail(permission, (granted: boolean, doNotAskAgain: boolean) => {
+				resolve(new NativeMicPermissionResult(granted, doNotAskAgain))
+			})
 		})
 		// #endif
 		// #ifdef APP-IOS

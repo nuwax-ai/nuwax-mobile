@@ -24,9 +24,11 @@ function fixture() {
     getAndroidView: () => view,
   };
   const anchor = { getBoundingClientRect: () => ({ top: 100 + contentTop - scrollY }) };
+  // vapor 后绘制前锚定在 nuwax-android-view 插件里；插件加载期会求值 ViewPager2 子类，给个空壳
   const preserve = loadUtsClass("utils/im/imPrependAnchor.uts", "preserveImPrependAnchor", {
     uni: { getElementById: (id: string) => id === 'body' ? body : anchor },
-  });
+    ViewPager2: { OnPageChangeCallback: class {}, SCROLL_STATE_IDLE: 0 },
+  }, ["uni_modules/nuwax-android-view/utssdk/app-android/index.uts"]);
   const cancel = preserve('body', 'anchor');
   return { body, observer, view, cancel, draw: () => listener.onPreDraw(), prepend: (height: number) => contentTop += height };
 }

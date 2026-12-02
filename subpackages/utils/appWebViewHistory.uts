@@ -12,47 +12,26 @@
  * 要恢复 iOS 的 canGoBack / goBack / allowsBackForwardNavigationGestures，须新建
  * `uni_modules/<plugin>/utssdk/app-ios`，并重打 iOS 自定义基座（参见
  * uni_modules/nuwax-ios-file-picker、nuwax-notification-clear 的写法）。
+ *
+ * vapor：Android 分支的 WebView 查找/历史/标题/地址读写下沉到 uts 插件
+ * uni_modules/nuwax-android-webview（纯 .uts 业务文件禁原生 import，见
+ * docs/vapor/vapor-rules.md V10），本文件只保留跨端调度与鸿蒙分支。
  */
 
 // #ifdef APP-ANDROID
-import WebView from "android.webkit.WebView";
-import View from "android.view.View";
-import ViewGroup from "android.view.ViewGroup";
+// vapor: 原生 WebView 能力下沉 uts 插件（V10）
+import {
+  primeWebViewAccessToken,
+  clearWebViewHistory,
+  webViewCanGoBack,
+  webViewGoBack,
+  webViewPageTitle,
+  webViewPageUrl,
+} from '@/uni_modules/nuwax-android-webview';
 // #endif
 
 // #ifdef APP-HARMONY
 import { webview } from "@kit.ArkWeb";
-// #endif
-
-// #ifdef APP-ANDROID
-/** 从指定节点向下找第一个 WebView。DCloud 的实现类继承 android.webkit.WebView。 */
-function findAndroidWebView(elementId: string): WebView | null {
-  const el = uni.getElementById(elementId);
-  if (el == null) {
-    return null;
-  }
-  return findAndroidWebViewIn(el.getAndroidView());
-}
-
-function findAndroidWebViewIn(view: View | null): WebView | null {
-  if (view == null) {
-    return null;
-  }
-  if (view instanceof WebView) {
-    return view as WebView;
-  }
-  if (view instanceof ViewGroup) {
-    const group = view as ViewGroup;
-    const count: Int = group.getChildCount();
-    for (let i: Int = 0; i < count; i++) {
-      const found = findAndroidWebViewIn(group.getChildAt(i));
-      if (found != null) {
-        return found;
-      }
-    }
-  }
-  return null;
-}
 // #endif
 
 const REPO_TOKEN_HTML_HEAD = "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"></head><body><script>try{localStorage.setItem('ACCESS_TOKEN',";
@@ -95,23 +74,7 @@ export function primeAppWebViewAccessToken(
   const baseUrl = origin + "/";
   // #ifdef APP-ANDROID
   try {
-    const webView = findAndroidWebView(elementId);
-    if (webView == null) {
-      return false;
-    }
-    const activity = UTSAndroid.getUniActivity();
-    if (activity == null) {
-      webView.loadDataWithBaseURL(baseUrl, html, "text/html", "utf-8", nextUrl);
-      return true;
-    }
-    activity.runOnUiThread((): void => {
-      try {
-        webView.loadDataWithBaseURL(baseUrl, html, "text/html", "utf-8", nextUrl);
-      } catch (_eLoad) {
-        // 视图已拆掉时忽略
-      }
-    });
-    return true;
+    return primeWebViewAccessToken(elementId, baseUrl, html, nextUrl);
   } catch (_e) {
     return false;
   }
@@ -142,31 +105,6 @@ export function primeAppWebViewAccessToken(
 /** 上一条历史是引导文档时，不能把它当成网页上一页。 */
 function historyUrlIsBootstrap(raw: string): boolean {
   return raw.indexOf("about:blank") >= 0 || raw.indexOf("about://") == 0 || raw.indexOf("data:text/html") == 0;
-}
-// #endif
-
-// #ifdef APP-ANDROID
-/** 上一条历史是 about:blank 或注入用的 data 文档时，不能把它当成网页上一页。 */
-function androidPreviousUrlIsBootstrap(webView: WebView): boolean {
-  try {
-    const list = webView.copyBackForwardList();
-    if (list == null) {
-      return false;
-    }
-    const index = list.getCurrentIndex();
-    if (index <= 0) {
-      return false;
-    }
-    const item = list.getItemAtIndex(index - 1);
-    if (item == null) {
-      return false;
-    }
-    const raw = item.getUrl();
-    const prev = raw != null ? raw : "";
-    return historyUrlIsBootstrap(prev);
-  } catch (_e) {
-    return false;
-  }
 }
 // #endif
 
@@ -226,22 +164,7 @@ function clearHarmonyWebViewHistory(elementId: string): void {
 export function clearAndroidWebViewHistory(elementId: string): void {
   // #ifdef APP-ANDROID
   try {
-    const webView = findAndroidWebView(elementId);
-    if (webView == null) {
-      return;
-    }
-    const activity = UTSAndroid.getUniActivity();
-    if (activity == null) {
-      webView.clearHistory();
-      return;
-    }
-    activity.runOnUiThread((): void => {
-      try {
-        webView.clearHistory();
-      } catch (_eClear) {
-        // 历史清不掉时，返回判断仍会跳过 about:blank
-      }
-    });
+    clearWebViewHistory(elementId);
   } catch (_e) {
     // 视图还没挂上时忽略
   }
@@ -266,14 +189,7 @@ export function clearAndroidWebViewHistory(elementId: string): void {
 export function appWebViewCanGoBack(elementId: string): boolean {
   // #ifdef APP-ANDROID
   try {
-    const androidView = findAndroidWebView(elementId);
-    if (androidView == null || androidView.canGoBack() != true) {
-      return false;
-    }
-    if (androidPreviousUrlIsBootstrap(androidView)) {
-      return false;
-    }
-    return true;
+    return webViewCanGoBack(elementId);
   } catch (_eAndroid) {
     return false;
   }
@@ -312,28 +228,10 @@ export function appWebViewCanGoBack(elementId: string): boolean {
 export function appWebViewGoBack(elementId: string): boolean {
   // #ifdef APP-ANDROID
   try {
-    const androidView = findAndroidWebView(elementId);
-    if (androidView != null && androidView.canGoBack() && androidPreviousUrlIsBootstrap(androidView) != true) {
-      // WebView.goBack 必须在主线程。已在主线程时 runOnUiThread 会立即执行。
-      const target = androidView;
-      const activity = UTSAndroid.getUniActivity();
-      if (activity != null) {
-        activity.runOnUiThread((): void => {
-          try {
-            target.goBack();
-          } catch (_eGo) {
-            // 后退失败时页面栈已由 onBackPress 消费；下一轮查询 canGoBack 仍为 true，可再退
-          }
-        });
-      } else {
-        androidView.goBack();
-      }
-      return true;
-    }
+    return webViewGoBack(elementId);
   } catch (_eAndroidBack) {
     return false;
   }
-  return false;
   // #endif
   // #ifdef APP-IOS
   // 访问 WKWebView 须走 utssdk 插件（见文件头），永远不消费返回事件。
@@ -374,12 +272,7 @@ export function appWebViewGoBack(elementId: string): boolean {
 export function appWebViewPageTitle(elementId: string): string {
   // #ifdef APP-ANDROID
   try {
-    const androidView = findAndroidWebView(elementId);
-    if (androidView == null) {
-      return "";
-    }
-    const raw = androidView.getTitle();
-    return raw != null ? `${raw}`.trim() : "";
+    return webViewPageTitle(elementId);
   } catch (_eTitle) {
     return "";
   }
@@ -414,12 +307,7 @@ export function appWebViewPageTitle(elementId: string): string {
 export function appWebViewPageUrl(elementId: string): string {
   // #ifdef APP-ANDROID
   try {
-    const androidView = findAndroidWebView(elementId);
-    if (androidView == null) {
-      return "";
-    }
-    const raw = androidView.getUrl();
-    return raw != null ? `${raw}`.trim() : "";
+    return webViewPageUrl(elementId);
   } catch (_eUrl) {
     return "";
   }

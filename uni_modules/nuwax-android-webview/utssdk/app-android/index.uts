@@ -1,0 +1,276 @@
+/**
+ * Android 内嵌 web-view 原生能力桥（UTS 插件）。
+ *
+ * 蒸汽模式下 uvue 页面 / 纯 .uts 业务文件禁 android.* import 与 UTSAndroid 调用
+ * （docs/vapor/vapor-rules.md V10），内嵌 H5 的 WebView 查找、textZoom 修正、
+ * 前进/后退/历史判断等原生操作统一收敛到本插件，业务侧只传 web-view 元素 id。
+ *
+ * 覆盖业务：
+ * - subpackages/utils/webviewTextZoom.uts（字体放大修复的轮询投递）
+ * - subpackages/utils/appWebViewHistory.uts（Android 分支的历史/标题/地址读写）
+ */
+
+import WebView from 'android.webkit.WebView';
+import View from 'android.view.View';
+import ViewGroup from 'android.view.ViewGroup';
+import { getElementById as uniGetElementById } from 'io.dcloud.uniapp.extapi';
+
+/**
+ * 从指定节点向下递归找第一个 WebView（SysWebView 等 DCloud 实现均继承 android.webkit.WebView）。
+ */
+function findFirstWebView(view: View | null): WebView | null {
+  if (view == null) {
+    return null;
+  }
+  if (view instanceof WebView) {
+    return view as WebView;
+  }
+  if (view instanceof ViewGroup) {
+    const group = view as ViewGroup;
+    const count: Int = group.getChildCount();
+    for (let i: Int = 0; i < count; i++) {
+      const child = group.getChildAt(i);
+      if (child == null) {
+        continue;
+      }
+      const found = findFirstWebView(child);
+      if (found != null) {
+        return found;
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * 按 web-view 元素 id 取原生 WebView。元素未挂载返回 null。
+ */
+function findWebViewByElementId(elementId: string): WebView | null {
+  const element = uniGetElementById(elementId);
+  const view = element?.getAndroidView<View>();
+  return findFirstWebView(view);
+}
+
+/** 上一条历史是引导文档（about:blank / 注入用 data 文档）时，不能当成网页上一页。 */
+function historyUrlIsBootstrap(raw: string): boolean {
+  return raw.indexOf("about:blank") >= 0 || raw.indexOf("about://") == 0 || raw.indexOf("data:text/html") == 0;
+}
+
+/** 上一条历史是 about:blank 或注入用的 data 文档时，不能把它当成网页上一页。 */
+function previousUrlIsBootstrap(webView: WebView): boolean {
+  try {
+    const list = webView.copyBackForwardList();
+    if (list == null) {
+      return false;
+    }
+    const index = list.getCurrentIndex();
+    if (index <= 0) {
+      return false;
+    }
+    const item = list.getItemAtIndex(index - 1);
+    if (item == null) {
+      return false;
+    }
+    const raw = item.getUrl();
+    const prev = raw != null ? raw : "";
+    return historyUrlIsBootstrap(prev);
+  } catch (_e) {
+    return false;
+  }
+}
+
+/**
+ * 单次尝试（须在主线程调用）：找到 WebView 并设置 textZoom；未找到返回 false。
+ */
+function applyTextZoomOnce(textZoom: number): boolean {
+  const activity = UTSAndroid.getUniActivity();
+  if (activity == null) {
+    return false;
+  }
+  const window = activity.getWindow();
+  if (window == null) {
+    return false;
+  }
+  const decorView = window.getDecorView();
+  if (decorView == null) {
+    return false;
+  }
+  const webView = findFirstWebView(decorView);
+  if (webView == null) {
+    return false;
+  }
+  try {
+    webView.settings.textZoom = textZoom.toInt();
+  } catch (_eZoom) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * 遍历当前 Activity 视图树定位 WebView 并强制 textZoom（修复系统字体缩放传导到内嵌 H5）。
+ * WebView.settings 必须在主线程改（JavaBridge 线程直改会抛异常），统一经 runOnUiThread 投递；
+ * 结果经 onDone(ok) 回报，ok=false 表示本轮未找到或设置失败（调用方按需重试）。
+ * @param textZoom 目标缩放百分比（业务侧固定传 100）
+ * @param onDone 本轮投递结束回调（主线程执行）
+ */
+@UTSJS.keepAlive
+export function applyTextZoom(textZoom: number, onDone: (ok: boolean) => void): void {
+  const activity = UTSAndroid.getUniActivity();
+  if (activity == null) {
+    onDone(false);
+    return;
+  }
+  activity.runOnUiThread((): void => {
+    let ok = false;
+    try {
+      ok = applyTextZoomOnce(textZoom);
+    } catch (_eApply) {
+      ok = false;
+    }
+    onDone(ok);
+  });
+}
+
+/**
+ * 在资料库所在源上写入 ACCESS_TOKEN 引导文档，再跳到资料库地址（loadDataWithBaseURL）。
+ * 视图还没挂上时返回 false；loadDataWithBaseURL 统一投递主线程。
+ * @param elementId web-view 的 id
+ * @param baseUrl 资料库站点源（带尾斜杠）
+ * @param html 引导文档（业务侧 buildRepoTokenHtml 生成）
+ * @param nextUrl 资料库地址
+ */
+export function primeWebViewAccessToken(elementId: string, baseUrl: string, html: string, nextUrl: string): boolean {
+  try {
+    const webView = findWebViewByElementId(elementId);
+    if (webView == null) {
+      return false;
+    }
+    const activity = UTSAndroid.getUniActivity();
+    if (activity == null) {
+      webView.loadDataWithBaseURL(baseUrl, html, "text/html", "utf-8", nextUrl);
+      return true;
+    }
+    activity.runOnUiThread((): void => {
+      try {
+        webView.loadDataWithBaseURL(baseUrl, html, "text/html", "utf-8", nextUrl);
+      } catch (_eLoad) {
+        // 视图已拆掉时忽略
+      }
+    });
+    return true;
+  } catch (_e) {
+    return false;
+  }
+}
+
+/**
+ * 清掉 WebView 历史，避免右滑先回到 about:blank。视图未挂载时静默忽略。
+ * @param elementId web-view 的 id
+ */
+export function clearWebViewHistory(elementId: string): void {
+  try {
+    const webView = findWebViewByElementId(elementId);
+    if (webView == null) {
+      return;
+    }
+    const activity = UTSAndroid.getUniActivity();
+    if (activity == null) {
+      webView.clearHistory();
+      return;
+    }
+    activity.runOnUiThread((): void => {
+      try {
+        webView.clearHistory();
+      } catch (_eClear) {
+        // 历史清不掉时，返回判断仍会跳过 about:blank
+      }
+    });
+  } catch (_e) {
+    // 视图还没挂上时忽略
+  }
+}
+
+/**
+ * 当前 web-view 是否还能退回网页上一页（引导文档不算网页页）。
+ * 原生视图还没挂上时返回 false，调用方应离开本页，避免把用户困在白屏。
+ * @param elementId web-view 的 id
+ */
+export function webViewCanGoBack(elementId: string): boolean {
+  try {
+    const webView = findWebViewByElementId(elementId);
+    if (webView == null || webView.canGoBack() != true) {
+      return false;
+    }
+    if (previousUrlIsBootstrap(webView)) {
+      return false;
+    }
+    return true;
+  } catch (_eAndroid) {
+    return false;
+  }
+}
+
+/**
+ * 网页还有上一页时后退（goBack 须主线程，runOnUiThread 在主线程会立即执行），
+ * 返回 true。没有上一页或视图不可用时返回 false。
+ * @param elementId web-view 的 id
+ */
+export function webViewGoBack(elementId: string): boolean {
+  try {
+    const webView = findWebViewByElementId(elementId);
+    if (webView != null && webView.canGoBack() && previousUrlIsBootstrap(webView) != true) {
+      const target = webView;
+      const activity = UTSAndroid.getUniActivity();
+      if (activity != null) {
+        activity.runOnUiThread((): void => {
+          try {
+            target.goBack();
+          } catch (_eGo) {
+            // 后退失败时页面栈已由 onBackPress 消费；下一轮查询 canGoBack 仍为 true，可再退
+          }
+        });
+      } else {
+        target.goBack();
+      }
+      return true;
+    }
+  } catch (_eAndroidBack) {
+    return false;
+  }
+  return false;
+}
+
+/**
+ * 内嵌网页当前文档标题。视图未挂上或读失败时返回空串（加载中可能是地址本身，调用方自行过滤）。
+ * @param elementId web-view 的 id
+ */
+export function webViewPageTitle(elementId: string): string {
+  try {
+    const webView = findWebViewByElementId(elementId);
+    if (webView == null) {
+      return "";
+    }
+    const raw = webView.getTitle();
+    return raw != null ? `${raw}`.trim() : "";
+  } catch (_eTitle) {
+    return "";
+  }
+}
+
+/**
+ * 内嵌网页当前地址。视图未挂上或读失败时返回空串。
+ * @param elementId web-view 的 id
+ */
+export function webViewPageUrl(elementId: string): string {
+  try {
+    const webView = findWebViewByElementId(elementId);
+    if (webView == null) {
+      return "";
+    }
+    const raw = webView.getUrl();
+    return raw != null ? `${raw}`.trim() : "";
+  } catch (_eUrl) {
+    return "";
+  }
+}

@@ -47,7 +47,8 @@ it("includes vendor checks in the overall Android call alert list", () => {
   runInNewContext(code, {
     module, exports: module.exports, UTSJSONObject, uni,
     require: (name: string) => {
-      if (name === "android.os.Build") return { BRAND: "iQOO" };
+      // vapor（V10）后 Build.BRAND 经 nuwax-android-permissions 插件读取
+      if (name === "@/uni_modules/nuwax-android-permissions") return { getBuildBrand: () => "iQOO" };
       if (name === "@/uni_modules/nuwax-voip") return { getVoipPresentationStatus: () => '{"supported":true}' };
       if (name === "@/utils/push/pushBackgroundStatus") return { readBackgroundRestricted: () => ({ supported: true, restricted: false }) };
       if (name === "@/utils/push/vendorCallPermissionPolicy") return { readVendorCallSettingsReview, vendorCallPermissionSteps };

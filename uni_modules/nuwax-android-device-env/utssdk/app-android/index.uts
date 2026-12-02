@@ -1,0 +1,215 @@
+import ActivityManager from 'android.app.ActivityManager';
+import BluetoothAdapter from 'android.bluetooth.BluetoothAdapter';
+import Context from 'android.content.Context';
+import Intent from 'android.content.Intent';
+import PackageInfo from 'android.content.pm.PackageInfo';
+import LocationManager from 'android.location.LocationManager';
+import Build from 'android.os.Build';
+import PowerManager from 'android.os.PowerManager';
+import Settings from 'android.provider.Settings';
+import Uri from 'android.net.Uri';
+
+/**
+ * nuwax-android-device-env · app-android
+ *
+ * vapor（V10）原生接口下沉：uvue 页面 / 纯 uts 文件禁 `java.*` / `android.*` / `UTSAndroid`，
+ * 「设备环境 + 推送后台状态」的原生探测统一收敛到本插件（插件 utssdk 内不受限）。
+ *
+ * 服务对象（调用方导出签名与语义保持不变）：
+ * - utils/provisioning/androidBleEnvironment.uts —— 蓝牙开关 / 定位开关 / 机型信息 / 蓝牙与定位设置页
+ * - utils/push/pushBackgroundStatus.uts —— FCM 可用性 / 电池优化忽略 / 后台限制 / 应用详情设置页
+ *
+ * 约定（与下沉前业务层的 try/catch 口径一致）：
+ * - 所有函数都不向调用方抛异常，失败一律走返回值兜底；
+ * - 版本门槛在插件内判断（SDK_INT 是原生值，js 侧无等价 API）：
+ *   isIgnoringBatteryOptimizations 需要 API 23+，isBackgroundRestricted 需要 API 28+，
+ *   不满足或取不到 context / 系统服务 / 原生调用抛错时状态查询返回 "unsupported"，
+ *   对应业务层 supported=false（nullable 字段保持 null）；
+ * - 多状态结果用字符串枚举返回（uts 插件桥接对 string / boolean 最稳）。
+ */
+
+/** 设备系统 API 等级（Build.VERSION.SDK_INT）。 */
+export function getAndroidSdkInt(): number {
+  return Build.VERSION.SDK_INT;
+}
+
+/** 设备厂商（Build.MANUFACTURER），原样返回不做大小写处理。 */
+export function getAndroidManufacturer(): string {
+  return `${Build.MANUFACTURER}`;
+}
+
+/** 设备品牌（Build.BRAND），原样返回不做大小写处理。 */
+export function getAndroidBrand(): string {
+  return `${Build.BRAND}`;
+}
+
+/** 设备型号（Build.MODEL），原样返回。 */
+export function getAndroidModel(): string {
+  return `${Build.MODEL}`;
+}
+
+/** 当前机型是否有蓝牙适配器（模拟器 / 部分定制机可能没有）。 */
+export function hasBluetoothAdapter(): boolean {
+  try {
+    return BluetoothAdapter.getDefaultAdapter() != null;
+  } catch (e) {
+    return false;
+  }
+}
+
+/**
+ * 蓝牙主开关是否打开（BLE_ON 底座状态同样返回 false，与乐鑫库的判定保持一致）。
+ * 取不到适配器或探测抛错时返回 false。
+ */
+export function isBluetoothEnabled(): boolean {
+  try {
+    const adapter = BluetoothAdapter.getDefaultAdapter();
+    if (adapter == null) return false;
+    return adapter!!.isEnabled();
+  } catch (e) {
+    return false;
+  }
+}
+
+/**
+ * 系统「位置信息」总开关是否打开（GPS 或网络定位任一可用即视为打开）。
+ * 取不到 context / 探测抛错时返回 true（保守放行，与历史口径一致，不要拿它硬拦截）。
+ */
+export function isLocationServiceEnabled(): boolean {
+  try {
+    const context = UTSAndroid.getAppContext();
+    if (context == null) return true;
+    const manager = context!!.getSystemService(Context.LOCATION_SERVICE) as LocationManager;
+    return manager.isProviderEnabled(LocationManager.GPS_PROVIDER)
+      || manager.isProviderEnabled(LocationManager.NETWORK_PROVIDER);
+  } catch (e) {
+    return true;
+  }
+}
+
+/** 经系统设置 Action 拉起 Activity；返回是否成功跳转。 */
+function startSettingsActivity(action: string): boolean {
+  try {
+    const activity = UTSAndroid.getUniActivity();
+    if (activity == null) return false;
+    const intent = new Intent(action);
+    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+    activity!!.startActivity(intent);
+    return true;
+  } catch (e) {
+    return false;
+  }
+}
+
+/** 拉起系统蓝牙设置页；返回是否成功跳转。 */
+export function openBluetoothSettings(): boolean {
+  return startSettingsActivity(Settings.ACTION_BLUETOOTH_SETTINGS);
+}
+
+/** 拉起系统定位设置页；返回是否成功跳转。 */
+export function openLocationSettings(): boolean {
+  return startSettingsActivity(Settings.ACTION_LOCATION_SOURCE_SETTINGS);
+}
+
+/**
+ * FCM（GMS 核心包）是否真实可用。返回 "available" | "unavailable" | "unknown"。
+ *
+ * 不引入 Google SDK 编译依赖，通过系统包状态确认：
+ * 包必须存在、启用、有版本信息，且能创建包上下文。任何初始化异常返回 unknown，避免误导。
+ * 若机器实际装了 GMS 但这里报 unavailable，多半是根 AndroidManifest.xml 缺 <queries>
+ * 包可见性声明（Android 11+ 过滤），需重新云打包自定义基座。
+ */
+export function getFcmAvailability(): string {
+  const context = UTSAndroid.getAppContext();
+  if (context == null) return "unknown";
+  const packageManager = context!!.getPackageManager();
+  if (packageManager == null) return "unknown";
+  let packageInfo: PackageInfo | null = null;
+  try {
+    packageInfo = packageManager!!.getPackageInfo("com.google.android.gms", 0);
+  } catch (_missing) {
+    return "unavailable";
+  }
+  if (packageInfo == null) return "unavailable";
+  try {
+    const appInfo = packageInfo!!.applicationInfo;
+    if (appInfo == null || appInfo!!.enabled != true) return "unavailable";
+    const versionName = packageInfo!!.versionName;
+    if (versionName == null || `${versionName}`.trim().length == 0) return "unavailable";
+    // 能创建 GMS 包上下文，才视为安装状态可被当前应用正常初始化使用。
+    const gmsContext = context!!.createPackageContext(
+      "com.google.android.gms",
+      Context.CONTEXT_IGNORE_SECURITY,
+    );
+    if (gmsContext == null) return "unknown";
+    return "available";
+  } catch (_e) {
+    return "unknown";
+  }
+}
+
+/**
+ * 电池优化忽略状态。返回 "ignored" | "not_ignored" | "unsupported"。
+ *
+ * API 23+ 才有该查询；SDK_INT < 23、取不到 context / PowerManager、原生调用抛错时
+ * 返回 "unsupported"，对应业务层 supported=false（ignored=null）。
+ */
+export function getBatteryOptimizationState(): string {
+  if (Build.VERSION.SDK_INT < 23) return "unsupported";
+  try {
+    const context = UTSAndroid.getAppContext();
+    if (context == null) return "unsupported";
+    const manager = context!!.getSystemService(Context.POWER_SERVICE) as PowerManager;
+    if (manager == null) return "unsupported";
+    return manager.isIgnoringBatteryOptimizations(context!!.getPackageName())
+      ? "ignored"
+      : "not_ignored";
+  } catch (_e) {
+    return "unsupported";
+  }
+}
+
+/**
+ * 应用后台限制状态。返回 "restricted" | "not_restricted" | "unsupported"。
+ *
+ * API 28+ 才有该查询；SDK_INT < 28、取不到 context / ActivityManager、原生调用抛错时
+ * 返回 "unsupported"，对应业务层 supported=false（restricted=null）。
+ */
+export function getBackgroundRestrictionState(): string {
+  if (Build.VERSION.SDK_INT < 28) return "unsupported";
+  try {
+    const context = UTSAndroid.getAppContext();
+    if (context == null) return "unsupported";
+    const manager = context!!.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager;
+    if (manager == null) return "unsupported";
+    return manager.isBackgroundRestricted() ? "restricted" : "not_restricted";
+  } catch (_e) {
+    return "unsupported";
+  }
+}
+
+/**
+ * 拉起本应用的系统「应用详情」设置页；返回是否成功跳转。
+ *
+ * 取不到 context / activity、目标页不可解析（resolveActivity 为 null）或跳转抛错时
+ * 返回 false，调用方静默忽略即可（与下沉前 startResolvableSettings 行为一致）。
+ */
+export function openAppDetailsSettings(): boolean {
+  try {
+    const context = UTSAndroid.getAppContext();
+    if (context == null) return false;
+    const activity = UTSAndroid.getUniActivity();
+    if (activity == null) return false;
+    const intent = new Intent(
+      Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+      Uri.parse(`package:${context!!.getPackageName()}`),
+    );
+    const target = intent.resolveActivity(activity!!.getPackageManager());
+    if (target == null) return false;
+    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+    activity!!.startActivity(intent);
+    return true;
+  } catch (_e) {
+    return false;
+  }
+}

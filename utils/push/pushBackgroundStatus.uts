@@ -11,14 +11,18 @@ import {
   IM_NOTIFY_PERMISSION_GRANTED,
 } from "@/utils/im/imPushClient";
 // #ifdef APP-ANDROID
-import ActivityManager from "android.app.ActivityManager";
-import Context from "android.content.Context";
-import Intent from "android.content.Intent";
-import PackageInfo from "android.content.pm.PackageInfo";
-import Uri from "android.net.Uri";
-import Build from "android.os.Build";
-import PowerManager from "android.os.PowerManager";
-import Settings from "android.provider.Settings";
+// vapor: 原生探测（ActivityManager / PowerManager / Build / Settings，以及
+// AppContext / UniActivity 获取）已下沉到 uts 插件 uni_modules/nuwax-android-device-env
+// （纯 uts 禁原生 import）。
+import {
+  getAndroidBrand,
+  getAndroidManufacturer,
+  getAndroidSdkInt,
+  getBackgroundRestrictionState,
+  getBatteryOptimizationState,
+  getFcmAvailability,
+  openAppDetailsSettings,
+} from "@/uni_modules/nuwax-android-device-env";
 // #endif
 
 export class PushBatteryOptimizationStatus {
@@ -78,7 +82,7 @@ function storageScope(): string {
   } catch (_e) {}
   let androidMajor = "na";
   // #ifdef APP-ANDROID
-  androidMajor = `${Build.VERSION.SDK_INT}`;
+  androidMajor = `${getAndroidSdkInt()}`;
   // #endif
   return `${version}_${androidMajor}`;
 }
@@ -124,43 +128,21 @@ export function canAutoShowPushBackgroundGuide(): boolean {
 
 // #ifdef APP-ANDROID
 /**
- * 不引入 Google SDK 编译依赖，通过系统包状态确认 GMS 是否真实可用：
- * 包必须存在、启用、有版本信息，且能创建包上下文。任何初始化异常返回 unknown，避免误导。
+ * GMS 包状态探测在插件 nuwax-android-device-env 内完成（包必须存在、启用、有版本信息，
+ * 且能创建包上下文；任何初始化异常返回 unknown，避免误导）。
+ * ★若机器实际装了 GMS 却被判 unavailable，多半是根 AndroidManifest.xml 缺 <queries>
+ *   包可见性（Android 11+ 过滤），需重新云打包自定义基座。
  */
 function detectFcmAvailability(): FcmAvailability {
-  const context = UTSAndroid.getAppContext();
-  if (context == null) return "unknown";
-  const packageManager = context!!.getPackageManager();
-  if (packageManager == null) return "unknown";
-  let packageInfo: PackageInfo | null = null;
-  try {
-    packageInfo = packageManager!!.getPackageInfo("com.google.android.gms", 0);
-  } catch (_missing) {
-    // ★若这里报 NameNotFoundException 但机器实际装了 GMS，多半是根 AndroidManifest.xml
-    //   缺 <queries> 包可见性（Android 11+ 过滤），需重新云打包自定义基座。
-    return "unavailable";
-  }
-  if (packageInfo == null) return "unavailable";
-  try {
-    const appInfo = packageInfo!!.applicationInfo;
-    if (appInfo == null || appInfo!!.enabled != true) return "unavailable";
-    const versionName = packageInfo!!.versionName;
-    if (versionName == null || `${versionName}`.trim().length == 0) return "unavailable";
-    // 能创建 GMS 包上下文，才视为安装状态可被当前应用正常初始化使用。
-    const gmsContext = context!!.createPackageContext(
-      "com.google.android.gms",
-      Context.CONTEXT_IGNORE_SECURITY,
-    );
-    if (gmsContext == null) return "unknown";
-    return "available";
-  } catch (_e) {
-    return "unknown";
-  }
+  const state = getFcmAvailability();
+  if (state == "available") return "available";
+  if (state == "unavailable") return "unavailable";
+  return "unknown";
 }
 
 function readVendor(): PushSystemVendor {
-  const manufacturer = `${Build.MANUFACTURER}`;
-  const brand = `${Build.BRAND}`;
+  const manufacturer = getAndroidManufacturer();
+  const brand = getAndroidBrand();
   const fcmDetected = detectFcmAvailability();
   /**
    * 个推控制台是否配置了 FCM 通道。
@@ -177,46 +159,19 @@ function readVendor(): PushSystemVendor {
 }
 
 function readBatteryOptimization(): PushBatteryOptimizationStatus {
-  if (Build.VERSION.SDK_INT < 23) return new PushBatteryOptimizationStatus(false, null);
-  try {
-    const context = UTSAndroid.getAppContext();
-    if (context == null) return new PushBatteryOptimizationStatus(false, null);
-    const manager = context!!.getSystemService(Context.POWER_SERVICE) as PowerManager;
-    if (manager == null) return new PushBatteryOptimizationStatus(false, null);
-    return new PushBatteryOptimizationStatus(
-      true,
-      manager.isIgnoringBatteryOptimizations(context!!.getPackageName()),
-    );
-  } catch (_e) {
-    return new PushBatteryOptimizationStatus(false, null);
-  }
+  // API 23 门槛与取服务失败 / 原生抛错的兜底都在插件内判定（"unsupported"）。
+  const state = getBatteryOptimizationState();
+  if (state == "ignored") return new PushBatteryOptimizationStatus(true, true);
+  if (state == "not_ignored") return new PushBatteryOptimizationStatus(true, false);
+  return new PushBatteryOptimizationStatus(false, null);
 }
 
 export function readBackgroundRestricted(): PushBackgroundRestrictionStatus {
-  if (Build.VERSION.SDK_INT < 28) return new PushBackgroundRestrictionStatus(false, null);
-  try {
-    const context = UTSAndroid.getAppContext();
-    if (context == null) return new PushBackgroundRestrictionStatus(false, null);
-    const manager = context!!.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager;
-    if (manager == null) return new PushBackgroundRestrictionStatus(false, null);
-    return new PushBackgroundRestrictionStatus(true, manager.isBackgroundRestricted());
-  } catch (_e) {
-    return new PushBackgroundRestrictionStatus(false, null);
-  }
-}
-
-function startResolvableSettings(intent: Intent): boolean {
-  try {
-    const activity = UTSAndroid.getUniActivity();
-    if (activity == null) return false;
-    const target = intent.resolveActivity(activity!!.getPackageManager());
-    if (target == null) return false;
-    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-    activity!!.startActivity(intent);
-    return true;
-  } catch (_e) {
-    return false;
-  }
+  // API 28 门槛与取服务失败 / 原生抛错的兜底都在插件内判定（"unsupported"）。
+  const state = getBackgroundRestrictionState();
+  if (state == "restricted") return new PushBackgroundRestrictionStatus(true, true);
+  if (state == "not_restricted") return new PushBackgroundRestrictionStatus(true, false);
+  return new PushBackgroundRestrictionStatus(false, null);
 }
 // #endif
 
@@ -269,13 +224,9 @@ export function openNotificationSettings(): void {
 
 export function openApplicationDetailsSettings(): void {
   // #ifdef APP-ANDROID
-  const context = UTSAndroid.getAppContext();
-  if (context == null) return;
-  const intent = new Intent(
-    Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-    Uri.parse(`package:${context!!.getPackageName()}`),
-  );
-  startResolvableSettings(intent);
+  // 插件内完成 context/activity 获取、intent 构造与 resolveActivity 预检；
+  // 跳转失败返回 false，这里与历史行为一致静默忽略。
+  openAppDetailsSettings();
   // #endif
 }
 

@@ -1,0 +1,454 @@
+import View from "android.view.View";
+import ViewGroup from "android.view.ViewGroup";
+import TextureView from "android.view.TextureView";
+import ViewTreeObserver from "android.view.ViewTreeObserver";
+import ActionMode from "android.view.ActionMode";
+import Menu from "android.view.Menu";
+import MenuItem from "android.view.MenuItem";
+import R from "android.R";
+import ViewPager2 from "androidx.viewpager2.widget.ViewPager2";
+import AppCompatEditText from "androidx.appcompat.widget.AppCompatEditText";
+import type { ChatVideoGuardHost } from "../interface.uts";
+
+/**
+ * nuwax-android-view · app-android
+ *
+ * vapor（V10）原生视图树接口下沉：安卓蒸汽模式页面跑在 js 里，拿不到原生 view 类型，
+ * 官方要求 getAndroidView 一类操作放进 uts 插件。本插件收拢以下调用方原先直接
+ * import 的 android.* / androidx.* 类，导出签名与语义保持不变：
+ * - pages/message/components/chat-view.uvue —— 输入框行数 / 原生滚动条开关
+ * - pages/message/components/msg-select-copy-sheet —— 选择复制画布的键盘抑制 + 菜单过滤
+ * - components/resident-chat-shell —— 主线程投递
+ * - utils/im/imPrependAnchor.uts —— 头部插入的绘制前锚定
+ * - utils/androidChatVideoLayout.uts —— 会话视频全屏返回帧守卫
+ * - utils/androidNativePager.uts —— 原生分页状态观察
+ *
+ * 约定：页面侧只传 Element 与回调，插件返回可 stop / dispose 的句柄；
+ * 需要跨帧持有页面回调的工厂函数都标 @UTSJS.keepAlive（同 nuwax-android-pull-action）。
+ */
+
+// ===== EditText（chat-view 输入框 / 选择复制画布） =====
+
+/** 原生 EditText 行数：视图未挂载 / 非 EditText → 0，由调用方走估算。 */
+export function getEditTextLineCount(el: UniElement | null): number {
+  if (el == null) return 0;
+  const host = el.getAndroidView();
+  if (host instanceof AppCompatEditText) {
+    return (host as AppCompatEditText).getLineCount();
+  }
+  return 0;
+}
+
+/** 原生 EditText 垂直滚动条开关：只在钳制态（真实行数超上限、框内滚动）开启。 */
+export function setEditTextVerticalScrollBarEnabled(el: UniElement | null, enabled: boolean): void {
+  if (el == null) return;
+  const host = el.getAndroidView();
+  if (host instanceof AppCompatEditText) {
+    (host as AppCompatEditText).setVerticalScrollBarEnabled(enabled);
+  }
+}
+
+/** 选择态菜单只留 复制（保留系统原装菜单项，点击仍走系统默认处理）。 */
+class SelectCopyModeCallback implements ActionMode.Callback {
+  /** 倒序遍历删白名单外菜单项（onCreate/onPrepare 双钩都滤，防系统后补项）。 */
+  filterMenuItems(menu: Menu | null): void {
+    if (menu == null) {
+      return;
+    }
+    for (let i = menu.size() - 1; i >= 0; i--) {
+      const item: MenuItem | null = menu.getItem(i);
+      if (item == null) {
+        continue;
+      }
+      const id = item.getItemId();
+      if (id != R.id.copy) {
+        menu.removeItem(id);
+      }
+    }
+  }
+
+  override onCreateActionMode(mode: ActionMode | null, menu: Menu | null): boolean {
+    this.filterMenuItems(menu);
+    return true;
+  }
+
+  override onPrepareActionMode(mode: ActionMode | null, menu: Menu | null): boolean {
+    this.filterMenuItems(menu);
+    return false;
+  }
+
+  override onActionItemClicked(mode: ActionMode | null, item: MenuItem | null): boolean {
+    return false;
+  }
+
+  override onDestroyActionMode(mode: ActionMode | null): void {}
+}
+
+/** 点按定位光标的插入菜单：纯选择场景一律不弹（onCreateActionMode 回 false 即拦）。 */
+class NoInsertionModeCallback implements ActionMode.Callback {
+  override onCreateActionMode(mode: ActionMode | null, menu: Menu | null): boolean {
+    return false;
+  }
+
+  override onPrepareActionMode(mode: ActionMode | null, menu: Menu | null): boolean {
+    return false;
+  }
+
+  override onActionItemClicked(mode: ActionMode | null, item: MenuItem | null): boolean {
+    return false;
+  }
+
+  override onDestroyActionMode(mode: ActionMode | null): void {}
+}
+
+/**
+ * 把 textarea 原生视图强化为「纯选择」：不弹键盘 + 两个菜单钩子（setter 幂等）。
+ * 视图未挂载 / 非 EditText → false，供上层重试。
+ */
+export function applySelectOnlyEditText(el: UniElement | null): boolean {
+  if (el == null) return false;
+  const host = el.getAndroidView();
+  if (host instanceof AppCompatEditText) {
+    const edit = host as AppCompatEditText;
+    edit.setShowSoftInputOnFocus(false);
+    edit.setCustomSelectionActionModeCallback(new SelectCopyModeCallback());
+    edit.setCustomInsertionActionModeCallback(new NoInsertionModeCallback());
+    return true;
+  }
+  return false;
+}
+
+/**
+ * 超长画布内部滚动复位：若用户已圈选出选区（起止不等）则不打扰；
+ * 否则把光标挪回首、scrollY 归零，打开时始终从顶部呈现。
+ */
+export function resetEditTextScrollTop(el: UniElement | null): void {
+  if (el == null) return;
+  const host = el.getAndroidView();
+  if (host instanceof AppCompatEditText) {
+    const edit = host as AppCompatEditText;
+    if (edit.getSelectionStart() != edit.getSelectionEnd()) {
+      return;
+    }
+    edit.setSelection(0);
+    edit.scrollTo(0, 0);
+  }
+}
+
+// ===== 主线程 =====
+
+/** 把任务投递到 Android 主线程执行（WebView.settings 一类必须在主线程改）。activity 为空时直接执行。 */
+export function runOnMainThread(task: () => void): void {
+  const activity = UTSAndroid.getUniActivity();
+  if (activity == null) {
+    task();
+    return;
+  }
+  activity.runOnUiThread((): void => {
+    task();
+  });
+}
+
+// ===== 原生滚动 =====
+
+/** 在元素原生视图当前 scrollY 上累加 deltaY 并立即重绘（NestedScrollView 同帧同步生效）。拿不到原生视图 → false。 */
+export function scrollElementBy(element: UniElement | null, deltaY: number): boolean {
+  if (element == null) return false;
+  const view = element.getAndroidView();
+  if (view == null) return false;
+  const y = view.getScrollY() + deltaY;
+  view.scrollTo(0, Math.max(0, y).toInt());
+  view.invalidate();
+  return true;
+}
+
+// ===== 原生分页观察 =====
+
+/** 只观察公开的原生分页状态，不改触摸监听器、子视图结构或滚动参数。 */
+class AndroidPagerChangeCallback extends ViewPager2.OnPageChangeCallback {
+  private pager: ViewPager2;
+  private settled: (index: number) => void;
+
+  constructor(pager: ViewPager2, settled: (index: number) => void) {
+    super();
+    this.pager = pager;
+    this.settled = settled;
+  }
+
+  override onPageScrollStateChanged(state: Int): void {
+    if (state == ViewPager2.SCROLL_STATE_IDLE) this.settled(this.pager.getCurrentItem());
+  }
+}
+
+/** 原生分页观察句柄：synchronize 只用于重新打开/挂载；dispose 释放回调。 */
+export class AndroidPagerObserver {
+  private pager: ViewPager2;
+  private callback: AndroidPagerChangeCallback;
+
+  constructor(pager: ViewPager2, settled: (index: number) => void) {
+    this.pager = pager;
+    this.callback = new AndroidPagerChangeCallback(pager, settled);
+    pager.registerOnPageChangeCallback(this.callback);
+  }
+
+  synchronize(index: number): void {
+    // 仅用于重新打开/挂载，与正在进行的触摸无关。
+    this.pager.setCurrentItem(index.toInt(), false);
+  }
+
+  dispose(): void {
+    this.pager.unregisterOnPageChangeCallback(this.callback);
+  }
+}
+
+function findPager(view: View): ViewPager2 | null {
+  if (view instanceof ViewPager2) return view as ViewPager2;
+  if (view instanceof ViewGroup) {
+    const group = view as ViewGroup;
+    for (let i = 0; i < group.getChildCount(); i++) {
+      const child = group.getChildAt(i.toInt());
+      if (child == null) continue;
+      const pager = findPager(child);
+      if (pager != null) return pager;
+    }
+  }
+  return null;
+}
+
+/** 在元素的原生视图树里找 ViewPager2 并挂页码变化回调；找不到原生视图 → null。 */
+@UTSJS.keepAlive
+export function createAndroidPagerObserver(element: UniElement | null, settled: (index: number) => void): AndroidPagerObserver | null {
+  if (element == null) return null;
+  const host = element.getAndroidView();
+  if (host == null) return null;
+  const pager = findPager(host);
+  return pager != null ? new AndroidPagerObserver(pager, settled) : null;
+}
+
+// ===== 头部插入的绘制前锚定（翻页 prepend 阅读位置守卫） =====
+
+/** 在原生布局完成、第一帧绘制之前补偿头部插入，避免先显示新页再跳回。 */
+export class PrependDrawAnchor implements ViewTreeObserver.OnPreDrawListener {
+  private view: View;
+  private observer: ViewTreeObserver;
+  private readAnchorTop: () => number;
+  /** 锚点内容偏移基线（原生 scrollY 为当前真值，读取同步）。 */
+  private offset0: number;
+  private timer: number = 0;
+  private stopped: boolean = false;
+  private done: ((reason: string) => void) | null = null;
+
+  constructor(view: View, observer: ViewTreeObserver, readAnchorTop: () => number) {
+    this.view = view;
+    this.observer = observer;
+    this.readAnchorTop = readAnchorTop;
+    this.offset0 = this.anchorTop() + view.getScrollY();
+  }
+
+  /** 锚点距视口顶偏移（不含滚动量），由页面侧按两元素 rect 差给出。 */
+  anchorTop(): number {
+    return this.readAnchorTop();
+  }
+
+  /** 收工回调（stop 时必定回调一次，reason 固定 "android"）。 */
+  setDoneCallback(callback: ((reason: string) => void) | null): void {
+    this.done = callback;
+  }
+
+  /** 兜底：无新增记录、请求结果重复等路径同样释放监听。 */
+  setTimeoutStop(ms: number): void {
+    this.timer = setTimeout((): void => {
+      this.stop();
+    }, ms) as number;
+  }
+
+  stop(): void {
+    if (this.stopped) return;
+    this.stopped = true;
+    if (this.observer.isAlive()) this.observer.removeOnPreDrawListener(this);
+    if (this.timer != 0) {
+      clearTimeout(this.timer);
+      this.timer = 0;
+    }
+    const cb = this.done;
+    if (cb != null) cb("android");
+  }
+
+  override onPreDraw(): boolean {
+    if (this.stopped) return true;
+    const cur = this.anchorTop() + this.view.getScrollY();
+    const delta = cur - this.offset0;
+    if (Math.abs(delta) < 0.5) return true;
+    // 基线重定到实测值：补偿后内容偏移即为其，后续绘制 delta 归零（用户滚动不改变
+    // 内容偏移，不会被对抗；只有布局变化才会）。原生 scrollTo 同帧生效，下次绘制
+    // 直接呈现保留的位置。提示浮层与消息插入可能分两次布局，持续到窗口结束。
+    this.offset0 = cur;
+    this.view.scrollTo(0, Math.max(0, this.view.getScrollY() + delta).toInt());
+    this.view.invalidate();
+    return false;
+  }
+}
+
+/** 取滚动区原生视图并挂上绘制前锚定；元素未挂载 → null。readAnchorTop 每帧回调页面侧取锚点位置。 */
+@UTSJS.keepAlive
+export function createPrependDrawAnchor(body: UniElement | null, readAnchorTop: () => number): PrependDrawAnchor | null {
+  if (body == null) return null;
+  const view = body.getAndroidView();
+  if (view == null) return null;
+  const observer = view.getViewTreeObserver();
+  const guard = new PrependDrawAnchor(view, observer, readAnchorTop);
+  observer.addOnPreDrawListener(guard);
+  return guard;
+}
+
+// ===== 会话视频全屏返回帧守卫 =====
+
+/** 找到实际视频纹理，只使用 Android 公共类型，不依赖框架私有类名/字段。 */
+function findVideoTexture(view: View): TextureView | null {
+  if (view instanceof TextureView) return view as TextureView;
+  if (view instanceof ViewGroup) {
+    const group = view as ViewGroup;
+    for (let i = 0; i < group.getChildCount(); i++) {
+      const child = group.getChildAt(i.toInt());
+      if (child == null) continue;
+      const texture = findVideoTexture(child);
+      if (texture != null) return texture;
+    }
+  }
+  return null;
+}
+
+/**
+ * 全屏前安装，监听原生容器「移出 → 移回」，在错误尺寸的返回帧提交前拦截绘制。
+ * getAndroidView() 在 video 上返回 TextureView，不能拿它的直接父级判断全屏搬移；
+ * 必须向上找到原位容器的直接子视图。整个过程不重建播放器、不 seek、不改播放态。
+ */
+export class ChatVideoDrawGuard implements ViewTreeObserver.OnPreDrawListener {
+  playerId: string;
+  private root: View;
+  private inlineView: View;
+  private texture: TextureView;
+  private observer: ViewTreeObserver;
+  private host: ChatVideoGuardHost;
+  movedOut: boolean = false;
+  stopped: boolean = false;
+  private repairStartedAt: number = 0;
+  private entryTimer: number = 0;
+  private repairTimer: number = 0;
+
+  constructor(playerId: string, root: View, inlineView: View, texture: TextureView,
+    observer: ViewTreeObserver, host: ChatVideoGuardHost) {
+    this.playerId = playerId;
+    this.root = root;
+    this.inlineView = inlineView;
+    this.texture = texture;
+    this.observer = observer;
+    this.host = host;
+  }
+
+  stop(): void {
+    if (this.stopped) return;
+    this.stopped = true;
+    if (this.host.getControlsPlayerId() == this.playerId) this.host.setControlsPlayerId("");
+    if (this.host.getHiddenBarPlayerId() == this.playerId) this.host.setHiddenBarPlayerId("");
+    if (this.observer.isAlive()) this.observer.removeOnPreDrawListener(this);
+    if (this.entryTimer != 0) clearTimeout(this.entryTimer);
+    if (this.repairTimer != 0) clearTimeout(this.repairTimer);
+    this.entryTimer = 0;
+    this.repairTimer = 0;
+    this.inlineView.invalidate();
+  }
+
+  /** 请求失败/没有真正进入全屏的路径不留下常驻监听。 */
+  armEntryTimeout(): void {
+    this.entryTimer = setTimeout((): void => {
+      this.entryTimer = 0;
+      if (!this.movedOut) this.stop();
+    }, 1500) as number;
+  }
+
+  override onPreDraw(): boolean {
+    if (this.stopped) return true;
+    if (!this.inlineView.isAttachedToWindow() || !this.root.isAttachedToWindow()) {
+      this.stop();
+      return true;
+    }
+    if (this.root.getParent() != this.inlineView) {
+      this.movedOut = true;
+      // 系统控制条只在原生播放器已移入全屏容器后开启，避免在缩略视频上提前闪现。
+      this.host.setControlsPlayerId(this.playerId);
+      return true; // 全屏播放期间不拦帧、不改尺寸。
+    }
+    if (!this.movedOut) return true;
+    if (this.host.getControlsPlayerId() == this.playerId) {
+      this.host.setControlsPlayerId("");
+      // 先给响应式 controls=false 一次提交机会，不能让返回首帧携带全屏播放条。
+      this.inlineView.invalidate();
+      return false;
+    }
+
+    const width = this.inlineView.getWidth();
+    const height = this.inlineView.getHeight();
+    if (width > 0 && height > 0 && this.root.getWidth() == width && this.root.getHeight() == height
+      && this.texture.getWidth() == width && this.texture.getHeight() == height
+      && !this.root.isLayoutRequested() && !this.texture.isLayoutRequested()) {
+      this.stop();
+      return true; // 外层与纹理均已完成布局，才让会话返回帧显示出来。
+    }
+
+    // 正常只挡一帧（真机探针约 25ms）。异常路径最多等待 250ms，不能卡住整页绘制。
+    if (this.repairStartedAt == 0) {
+      this.repairStartedAt = Date.now();
+      this.repairTimer = setTimeout((): void => {
+        this.stop();
+      }, 250) as number;
+    }
+    if (Date.now() - this.repairStartedAt >= 250 || width <= 0 || height <= 0) {
+      this.stop();
+      return true;
+    }
+    try {
+      const sizeState = this.host.syncInlineSize();
+      if (sizeState < 0) {
+        this.stop();
+        return true;
+      }
+      // onPreDraw 在 layout 完成后执行，避免在 onLayoutChange 遍历样式时直接改集合。
+      if (sizeState > 0) this.root.requestLayout();
+      this.inlineView.invalidate();
+      return false;
+    } catch (_error) {
+      this.stop();
+      return true;
+    }
+  }
+}
+
+/**
+ * 必须在 requestFullScreen 之前调用，原位的原生父容器此时才可确定。
+ * 原生视图不可探测 → null（调用方以真正的 fullscreenchange 兜底）。
+ */
+@UTSJS.keepAlive
+export function prepareChatVideoInlineLayout(playerId: string, element: UniElement | null, inlineElement: UniElement | null,
+  host: ChatVideoGuardHost): ChatVideoDrawGuard | null {
+  if (element == null || inlineElement == null) return null;
+  const inlineView = inlineElement.getAndroidView();
+  const nativeView = element.getAndroidView();
+  if (inlineView == null || nativeView == null || nativeView == inlineView) return null;
+  // 可变的 View? 在 UTS → Kotlin 循环中不能稳定收窄，遍历变量显式保持非空。
+  let root: View = nativeView as View;
+  // video.getAndroidView() 是内部纹理；向上找被全屏管理器搬动的整块 video。
+  while (root.getParent() != inlineView) {
+    const parent = root.getParent();
+    if (!(parent instanceof View)) return null;
+    root = parent as View;
+  }
+  const texture = findVideoTexture(root);
+  const observer = inlineView.getViewTreeObserver();
+  if (texture == null || !observer.isAlive()) return null;
+  const guard = new ChatVideoDrawGuard(playerId, root, inlineView, texture, observer, host);
+  host.setHiddenBarPlayerId(playerId);
+  observer.addOnPreDrawListener(guard);
+  guard.armEntryTimeout();
+  return guard;
+}

@@ -235,7 +235,7 @@ describe("搜索页横拖预览请求", () => {
 
 describe("原生滚动所有权", () => {
   it("分页仅在 IDLE 读取最终原生页码", async () => {
-    const source = readFileSync("utils/androidNativePager.uts", "utf8");
+    const source = readFileSync("uni_modules/nuwax-android-view/utssdk/app-android/index.uts", "utf8");
     const start = source.indexOf("  override onPageScrollStateChanged");
     const method = source.slice(start, source.indexOf("\n  }", start) + 4)
       .replace("override onPageScrollStateChanged", "function onPageScrollStateChanged");

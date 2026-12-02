@@ -3,8 +3,16 @@ import { transformSync } from "esbuild";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
 // 执行 Android UTS 模块的真实守卫，原生视图树/绘制观察器仅作行为模拟。
-const source = readFileSync("utils/androidChatVideoLayout.uts", "utf8")
-  .replace(/^import .+;$/gm, "").replace(/\bexport /g, "").replace(/\.toInt\(\)/g, "");
+// vapor（V10）后守卫本体在 nuwax-android-view 插件里，页面侧包装与插件源码拼在一起加载。
+const strip = (s: string) => s
+  .replace(/^import .+;$/gm, "")
+  .replace(/@UTSJS\.keepAlive\b/g, "")
+  .replace(/\bexport /g, "")
+  .replace(/\.toInt\(\)/g, "");
+const source = [
+  strip(readFileSync("uni_modules/nuwax-android-view/utssdk/app-android/index.uts", "utf8")),
+  strip(readFileSync("utils/androidChatVideoLayout.uts", "utf8")),
+].join("\n");
 const code = transformSync(source, { loader: "ts" }).code;
 
 function harness() {
@@ -45,7 +53,9 @@ function harness() {
     getAndroidView: () => texture, // 真实 video API 返回纹理，非被全屏搬动的 root。
     style: { setProperty },
   };
-  const api = new Function("View", "ViewGroup", "TextureView", "ref", `${code};return {prepareAndroidChatVideoInlineLayout,cancelAndroidChatVideoInlineLayout,confirmAndroidChatVideoControls,androidChatVideoControlsPlayerId,androidChatVideoHiddenBarPlayerId};`)(View, ViewGroup, TextureView, (value: unknown) => ({ value }));
+  // 插件源码里的 ViewPager2 回调子类在加载时求值，给个空壳即可
+  const ViewPager2 = { OnPageChangeCallback: class {}, SCROLL_STATE_IDLE: 0 };
+  const api = new Function("View", "ViewGroup", "TextureView", "ViewPager2", "ref", `${code};return {prepareAndroidChatVideoInlineLayout,cancelAndroidChatVideoInlineLayout,confirmAndroidChatVideoControls,androidChatVideoControlsPlayerId,androidChatVideoHiddenBarPlayerId};`)(View, ViewGroup, TextureView, ViewPager2, (value: unknown) => ({ value }));
   return {
     inline, root, texture, element, setProperty, observer, listeners,
     confirm: (fullscreen: boolean) => api.confirmAndroidChatVideoControls("chatVideoPlayer-42", fullscreen),

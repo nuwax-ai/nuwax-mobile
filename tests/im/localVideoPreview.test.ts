@@ -12,9 +12,20 @@ function previewResolver(android = true) {
   const prepare = vi.fn(() => { files.add("/cache/preview.mp4"); return "/cache/preview.mp4"; });
   const scope = {
     localVideoPreviewPaths: cachedPaths,
-    File: class { constructor(private path: string) {} exists() { return files.has(this.path); } length() { return files.has(this.path) ? 100 : 0; } },
     prepareUploadFilePath: prepare, generateFileUid: () => "123",
     UTSAndroid: { getDispatcher: (name: "io" | "main") => ({ async: (callback: Function) => queues[name].push(callback) }) },
+    // vapor（V10）后缓存实查与 io/main 线程拷贝都在 nuwax-android-downloads 插件里；
+    // 这里按插件契约模拟：拷贝在 io 队列执行并调用业务侧 prepareUploadFilePath，结果经 main 队列回调。
+    isUploadCacheFilePresent: (path: string) => files.has(path),
+    // 失败类别 → i18n 文案的映射函数在切片之外；未知类别原样透传错误文本（与业务实现一致）
+    materializeErrorToMessage: (errorKind: string) => errorKind,
+    resolveVideoPreviewPathViaCache: (path: string, uid: string, onDone: (resolved: string, errorKind: string) => void) => {
+      queues.io.push(() => {
+        let resolved = "", errorKind = "";
+        try { resolved = prepare(path, uid, "mp4"); } catch (error) { errorKind = (error as Error).message; }
+        queues.main.push(() => onDone(resolved, errorKind));
+      });
+    },
   };
   const js = transformSync(code.replace("export function", "function"), { loader: "ts" }).code;
   const resolve = new Function("scope", `with(scope){${js};return resolveLocalVideoPreviewPath;}`)(scope);

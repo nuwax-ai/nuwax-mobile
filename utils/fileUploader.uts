@@ -19,11 +19,13 @@ import { iosLocalFileExists } from "@/uni_modules/nuwax-ios-file-picker";
 // #endif
 
 // #ifdef APP-ANDROID
-import Uri from "android.net.Uri";
-import File from "java.io.File";
-import FileInputStream from "java.io.FileInputStream";
-import FileOutputStream from "java.io.FileOutputStream";
-import InputStream from "java.io.InputStream";
+// vapor: 原生 Uri/File 流拷贝与 ContentResolver 探测下沉 uts 插件
+// uni_modules/nuwax-android-downloads（纯 .uts 禁 android.*/java.* import，V10）
+import {
+  materializeUploadFilePath,
+  isUploadCacheFilePresent,
+  resolveVideoPreviewPathViaCache,
+} from "@/uni_modules/nuwax-android-downloads";
 // #endif
 
 function readObjectField(obj: UTSJSONObject | null, key: string): any | null {
@@ -149,66 +151,15 @@ function pathExtensionOf(path: string): string {
 }
 
 // #ifdef APP-ANDROID
-/** 流拷贝到缓存文件（16K 缓冲，finally 关闭两侧流）。 */
-function copyStreamTo(input: InputStream, output: FileOutputStream): void {
-  try {
-    const buffer = new ByteArray(1024 * 16);
-    let readCount = input.read(buffer);
-    while (readCount != -1) {
-      output.write(buffer, 0, readCount);
-      readCount = input.read(buffer);
-    }
-    output.flush();
-  } finally {
-    input.close();
-    output.close();
+/** 插件物化失败类别映射回原 i18n 文案（"context"/"unavailable" 之外的类别是原始错误文本）。 */
+function materializeErrorToMessage(errorKind: string): string {
+  if (errorKind == "context") {
+    return t("Mobile.Error.androidContextUnavailable");
   }
-}
-
-/**
- * ContentResolver 报告的 mime 映射扩展名（相册视频的真实容器 / 相册图片的真实格式）：
- * URI 末段无扩展名时优先用它，避免把 mkv/3gp 一律盲补成 .mp4。
- * 认不出的容器返回空串，交回调用方 fallbackExtension。
- */
-function extensionOfResolverMime(mime: string): string {
-  if (mime.length == 0) {
-    return "";
+  if (errorKind == "unavailable") {
+    return t("Mobile.Error.selectedFileUnavailable");
   }
-  const slash = mime.indexOf("/");
-  const sub = slash >= 0 ? mime.substring(slash + 1) : mime;
-  // 图片：相册图片 URI 末段同样是纯数字 id，不映射会让 jpg/png 一律落 .tmp、
-  // 服务端嗅探成 octet-stream（图片消息被降级成文件附件的根因）
-  if (sub == "jpeg") {
-    return "jpg";
-  }
-  if (
-    sub == "png" || sub == "gif" || sub == "webp" || sub == "bmp" ||
-    sub == "heic" || sub == "heif" || sub == "avif"
-  ) {
-    return sub;
-  }
-  if (sub == "mp4") {
-    return "mp4";
-  }
-  if (sub == "quicktime") {
-    return "mov";
-  }
-  if (sub == "x-matroska") {
-    return "mkv";
-  }
-  if (sub == "webm") {
-    return "webm";
-  }
-  if (sub == "3gpp" || sub == "3gpp2") {
-    return "3gp";
-  }
-  if (sub == "x-msvideo" || sub == "avi" || sub == "msvideo") {
-    return "avi";
-  }
-  if (sub == "mpeg" || sub == "mp2t") {
-    return "mpeg";
-  }
-  return "";
+  return errorKind;
 }
 // #endif
 
@@ -226,67 +177,15 @@ function extensionOfResolverMime(mime: string): string {
  */
 function prepareUploadFilePath(filePath: string, uid: string, fallbackExtension: string): string {
   // #ifdef APP-ANDROID
-  try {
-    const context = UTSAndroid.getAppContext();
-    if (context == null) {
-      throw new Error(t("Mobile.Error.androidContextUnavailable"));
-    }
-    if (filePath.indexOf("content://") != 0) {
-      // 已带扩展名或调用方未提供类型线索：保持原路径（原行为）
-      if (pathExtensionOf(filePath).length > 0 || fallbackExtension.length == 0) {
-        return filePath;
-      }
-      const plainTarget = new File(
-        context.getCacheDir(),
-        "nuwax_upload_" + uid + "." + fallbackExtension,
-      );
-      copyStreamTo(new FileInputStream(new File(filePath)), new FileOutputStream(plainTarget));
-      const renamedPath = plainTarget.getAbsolutePath();
-      console.log("[fileUploader] materialized extensionless path=" + renamedPath);
-      return renamedPath;
-    }
-    const uri = Uri.parse(filePath);
-    const input = context.getContentResolver().openInputStream(uri);
-    if (input == null) {
-      throw new Error(t("Mobile.Error.selectedFileUnavailable"));
-    }
-    let extension = ".tmp";
-    const lastSegmentRaw = uri.getLastPathSegment();
-    if (lastSegmentRaw != null) {
-      const lastSegment = `${lastSegmentRaw}`;
-      const dotIndex = lastSegment.lastIndexOf(".");
-      if (dotIndex >= 0 && lastSegment.length - dotIndex <= 12) {
-        extension = lastSegment.substring(dotIndex);
-      }
-    }
-    if (extension == ".tmp") {
-      // 末段无扩展名：先问 ContentResolver 真实容器（mkv 如实 .mkv），
-      // 查不到再用调用方 displayFileName 的扩展名兜底
-      let resolverMime = "";
-      try {
-        resolverMime = context.getContentResolver().getType(uri) ?? "";
-      } catch (_eType) {
-        resolverMime = "";
-      }
-      const resolverExt = extensionOfResolverMime(resolverMime);
-      if (resolverExt.length > 0) {
-        extension = "." + resolverExt;
-      } else if (fallbackExtension.length > 0) {
-        extension = "." + fallbackExtension;
-      }
-    }
-    const target = new File(
-      context.getCacheDir(),
-      "nuwax_upload_" + uid + extension,
-    );
-    copyStreamTo(input, new FileOutputStream(target));
-    const resolvedPath = target.getAbsolutePath();
-    console.log("[fileUploader] materialized content uri path=" + resolvedPath);
-    return resolvedPath;
-  } catch (error) {
-    console.error("[fileUploader] materialize content uri failed:", error);
-    throw error;
+  // vapor: 原生物化（content:// 经 ContentResolver 拷贝到缓存、扩展名裁决）由
+  // uni_modules/nuwax-android-downloads 插件完成，本层只做失败类别 → i18n 文案映射，
+  // 对调用方保持「成功返回路径 / 失败抛错」的原语义。
+  const result = materializeUploadFilePath(filePath, uid, fallbackExtension);
+  if (result.success) {
+    return result.path;
   }
+  console.error("[fileUploader] materialize content uri failed:", result.errorKind);
+  throw new Error(materializeErrorToMessage(result.errorKind));
   // #endif
   // #ifdef APP-IOS
   // iOS uploadFile 只认系统选择器返回的托管/沙盒路径（agent-detail chooseFile 直传
@@ -316,33 +215,23 @@ export function resolveLocalVideoPreviewPath(filePath: string): Promise<string> 
   if (filePath.startsWith("content://")) {
     const cached = localVideoPreviewPaths.get(filePath);
     if (cached != null) {
-      const cachedFile = new File(cached);
-      if (cachedFile.exists() && cachedFile.length() > 0) return Promise.resolve(cached);
+      // vapor: 原 new File(cached).exists()/length() 实查改由插件 isUploadCacheFilePresent 完成（V10）
+      if (isUploadCacheFilePresent(cached)) return Promise.resolve(cached);
       localVideoPreviewPaths.delete(filePath);
     }
     const uid = `preview-${generateFileUid()}`;
     return new Promise<string>((resolve, reject) => {
-      UTSAndroid.getDispatcher("io").async(function (_: any | null): void {
-        let localPath = "";
-        let failure = "";
-        try {
-          // 优先按 ContentResolver 的 MIME 保留真实容器，不转码。
-          localPath = prepareUploadFilePath(filePath, uid, "mp4");
-        } catch (error) {
-          failure = `${error}`;
+      // vapor: 原 io/main 线程派发（getDispatcher）改由插件内部完成（js 单线程无 dispatcher），
+      // 大视频复制仍在 io 线程、回填回调回到主线程，时序与原实现一致。
+      resolveVideoPreviewPathViaCache(filePath, uid, (resolvedPath: string, errorKind: string): void => {
+        if (resolvedPath.length == 0) {
+          reject(new Error(materializeErrorToMessage(errorKind)));
+          return;
         }
-        const resolvedPath = localPath;
-        const errorMessage = failure;
-        UTSAndroid.getDispatcher("main").async(function (_main: any | null): void {
-          if (resolvedPath.length == 0) {
-            reject(new Error(errorMessage));
-            return;
-          }
-          if (localVideoPreviewPaths.size >= 32) localVideoPreviewPaths.clear();
-          localVideoPreviewPaths.set(filePath, resolvedPath);
-          resolve(resolvedPath);
-        }, null);
-      }, null);
+        if (localVideoPreviewPaths.size >= 32) localVideoPreviewPaths.clear();
+        localVideoPreviewPaths.set(filePath, resolvedPath);
+        resolve(resolvedPath);
+      });
     });
   }
   // #endif

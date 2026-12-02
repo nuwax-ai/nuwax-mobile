@@ -1,5 +1,12 @@
-// Android 运行时权限桥接：把 UTSAndroid 调用收拢到 uts 插件内，
-// 让 uvue 页面在蒸汽模式（vapor）下不再直接引用 UTSAndroid。
+// Android 运行时权限 + 系统 UI/设备信息桥接：把 UTSAndroid / android.* / androidx.* 调用收拢到
+// uts 插件内，让 uvue 页面与纯 uts 文件在蒸汽模式（vapor）下不再直接引用原生 API（docs/vapor 规则 V10）。
+// 设备 px → css px 的换算统一放在调用方（页面侧），本插件只返回设备 px。
+
+import Build from "android.os.Build";
+import ViewConfiguration from "android.view.ViewConfiguration";
+import Gravity from "android.view.Gravity";
+import Layout from "android.text.Layout";
+import AppCompatEditText from "androidx.appcompat.widget.AppCompatEditText";
 
 /** 检查录音权限是否已授予（同步，无弹窗）。*/
 export function checkRecordPermission(): boolean {
@@ -37,4 +44,162 @@ export function openRecordPermissionSettings(): void {
   if (activity == null) return;
   const perms = ["android.permission.RECORD_AUDIO"] as string[];
   UTSAndroid.gotoSystemPermissionActivity(activity, perms);
+}
+
+// ===== 通用运行时权限（vapor V10 契约） =====
+
+/** 检查指定运行时权限是否已授予（同步，无弹窗）。未授予 / activity 为空 → false。*/
+export function hasPermission(permission: string): boolean {
+  const activity = UTSAndroid.getUniActivity();
+  if (activity == null) return false;
+  const perms = [permission] as string[];
+  return UTSAndroid.checkSystemPermissionGranted(activity, perms);
+}
+
+/**
+ * 当前是否有可用的 UniActivity。
+ * 登录回调早期 Activity 可能尚未就绪，调用方需要区分「未授予」与「Activity 未就绪」
+ * （后者要延后重试而不是吃掉唯一一次系统弹窗机会，见 utils/im/imPushClient.uts）。
+ */
+export function hasUniActivity(): boolean {
+  return UTSAndroid.getUniActivity() != null;
+}
+
+/** 请求运行时权限（弹系统对话框）。resolve(true)=全部授予；用户拒绝 / activity 为空 → false。*/
+export function requestPermissions(permissions: string[]): Promise<boolean> {
+  return new Promise((resolve) => {
+    const activity = UTSAndroid.getUniActivity();
+    if (activity == null) {
+      resolve(false);
+      return;
+    }
+    UTSAndroid.requestSystemPermission(
+      activity,
+      permissions,
+      (allGranted: boolean, _granted: string[]) => {
+        resolve(allGranted);
+      },
+      (_doNotAskAgain: boolean, _denied: string[]) => {
+        resolve(false);
+      },
+    );
+  });
+}
+
+/**
+ * 同 requestPermissions，但把成功回调的 allGranted 与失败回调的 doNotAskAgain（永久拒绝，
+ * 即用户勾选「不再询问」后系统不再弹窗）分别报给 callback，供需要精确区分引导路径的调用方
+ * 使用（scan-launcher 相机权限 / voice-record-panel 拒绝后引导去系统设置）。
+ * activity 为空 → callback(false, false)。
+ */
+export function requestPermissionsDetail(permissions: string[], callback: (allGranted: boolean, doNotAskAgain: boolean) => void): void {
+  const activity = UTSAndroid.getUniActivity();
+  if (activity == null) {
+    callback(false, false);
+    return;
+  }
+  UTSAndroid.requestSystemPermission(
+    activity,
+    permissions,
+    (allGranted: boolean, _granted: string[]) => {
+      callback(allGranted, false);
+    },
+    (doNotAskAgain: boolean, _denied: string[]) => {
+      callback(false, doNotAskAgain);
+    },
+  );
+}
+
+/** 跳转系统权限设置页（用户拒绝且勾选"不再询问"时引导）。activity 为空时静默返回。*/
+export function openPermissionSettings(permissions: string[]): void {
+  const activity = UTSAndroid.getUniActivity();
+  if (activity == null) return;
+  UTSAndroid.gotoSystemPermissionActivity(activity, permissions);
+}
+
+// ===== 系统 UI / 设备信息（vapor V10 契约） =====
+
+/**
+ * 软键盘高度：activity window decorView 的 WindowInsets ime bottom（设备 px）；
+ * 无键盘或异常 → 0。getInsets(8) 的 8 = WindowInsets.Type.ime()（沿用主线的字面量写法）。
+ */
+export function getImeBottomInsetDevicePx(): number {
+  try {
+    const activity = UTSAndroid.getUniActivity();
+    if (activity == null) return 0;
+    const win = activity.getWindow();
+    if (win == null) return 0;
+    const decor = win.getDecorView();
+    if (decor == null) return 0;
+    const insets = decor.getRootWindowInsets();
+    if (insets == null) return 0;
+    const ime = insets.getInsets(8);
+    if (ime == null || ime.bottom <= 0) return 0;
+    return ime.bottom;
+  } catch (_error) {
+    return 0;
+  }
+}
+
+/** ViewConfiguration.scaledTouchSlop（设备 px）。context 不可用 / 异常 → 0。*/
+export function getTouchSlopDevicePx(): number {
+  try {
+    const context = UTSAndroid.getAppContext();
+    if (context == null) return 0;
+    return ViewConfiguration.get(context).getScaledTouchSlop();
+  } catch (_error) {
+    return 0;
+  }
+}
+
+/** Build.MANUFACTURER（系统字符串，原样返回）。*/
+export function getBuildManufacturer(): string {
+  return `${Build.MANUFACTURER}`;
+}
+
+/** Build.BRAND（系统字符串，原样返回）。*/
+export function getBuildBrand(): string {
+  return `${Build.BRAND}`;
+}
+
+/** Build.VERSION.SDK_INT。*/
+export function getSdkInt(): number {
+  return Build.VERSION.SDK_INT;
+}
+
+// ===== 输入框原生量测（vapor V10 契约） =====
+// 官方文档：安卓蒸汽模式页面跑在 js 里，拿不到原生 view 类型，
+// 必须在 uts 插件里执行 getAndroidView（逻辑照抄主线 chat-view.uvue 的原始写法）。
+
+/**
+ * 输入框原生 EditText「已布局文本高 + paddingTop + paddingBottom」（设备 px）。
+ * 已布局文本高取 Layout.getHeight()（含行距/includeFontPadding 等一切，getLineHeight()
+ * 只是理论行高）；拿不到原生视图 / 尚未布局（getLayout() 为 null）→ 0，由调用方决定是否落地。
+ */
+export function measureEditTextFitHeightDevicePx(el: UniElement | null): number {
+  if (el == null) return 0;
+  const host = el.getAndroidView();
+  if (host instanceof AppCompatEditText) {
+    const edit = host as AppCompatEditText;
+    const layout: Layout | null = edit.getLayout();
+    if (layout == null) {
+      return 0;
+    }
+    return layout.getHeight() + edit.getPaddingTop() + edit.getPaddingBottom();
+  }
+  return 0;
+}
+
+/**
+ * 把输入框原生 EditText 的 gravity 设为垂直居中（水平保持默认 leading，与现有左对齐一致）。
+ * 成功 → true；拿不到原生视图 → false（调用方可带重试）。
+ */
+export function centerEditTextGravity(el: UniElement | null): boolean {
+  if (el == null) return false;
+  const host = el.getAndroidView();
+  if (host instanceof AppCompatEditText) {
+    (host as AppCompatEditText).setGravity(Gravity.CENTER_VERTICAL);
+    return true;
+  }
+  return false;
 }

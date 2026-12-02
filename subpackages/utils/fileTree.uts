@@ -11,12 +11,11 @@ import { downloadAuthProtectedFileToTemp, isAuthProtectedFileUrl } from "@/utils
 // #endif
 
 // #ifdef APP-ANDROID
-// 5.23 蒸汽 SDK 下 uvue/uts 业务文件无法直接 import java.io/android.os，已把原生拷贝逻辑
-// 下沉到 uts 插件 uni_modules/nuwax-android-downloads（插件内允许原生 import）。
-// 主线新增的 tryInstallApk / findDownloadedFilePath / isFilePresentInDownload / 原生
-// openAndroidDownloads 同样依赖 java import，vapor 线暂不能进业务文件：对应函数未采纳，
-// 调用点做了降级（见下方各处「vapor 线降级」注释），待下沉插件后恢复。
-import { copyToPublicDownload } from '@/uni_modules/nuwax-android-downloads';
+// vapor: 原生能力（MediaStore 下载实查 / APK 安装 / 拉起系统下载列表）下沉 uts 插件
+// uni_modules/nuwax-android-downloads（插件内允许原生 import；纯 .uts 业务文件禁
+// android.*/java.* import，见 docs/vapor/vapor-rules.md V10）。主线 fileTree 的
+// 原生实现已等价搬入插件，此处只保留跨端调度。
+import { copyToPublicDownload, tryInstallApk, openSystemDownloads, findDownloadedFilePath, isFilePresentInDownload } from '@/uni_modules/nuwax-android-downloads';
 // #endif
 
 // #ifdef APP-HARMONY
@@ -748,12 +747,13 @@ export function mergeDirectoryLevelFiles(
   };
   // #endif
 
-  /* vapor 线（合并说明）：主线在此处还有一段 #ifdef APP-ANDROID 的 java import 版原生实现
+  /* vapor 线（合并说明）：主线在此处有一段 Android 条件编译的 java import 版原生实现
      （findOwnDownloadUri / copyToPublicDownload / tryInstallApk / matchesDownloadName /
-     findDownloadedFilePath / isFilePresentInDownload），依赖 android.* / java.io import，
-     蒸汽 SDK 业务文件无法承载，未采纳。copyToPublicDownload 已由
-     uni_modules/nuwax-android-downloads 提供；tryInstallApk / findDownloadedFilePath /
-     isFilePresentInDownload 的调用点见下方各「vapor 线降级」注释，待下沉插件后恢复。 */
+     findDownloadedFilePath / isFilePresentInDownload）。tryInstallApk / matchesDownloadName /
+     findDownloadedFilePath / isFilePresentInDownload 已等价搬入
+     uni_modules/nuwax-android-downloads 插件（下方 Android 分支调插件）；
+     copyToPublicDownload 沿用插件现有实现（重名加缀去重口径），findOwnDownloadUri
+     （同名覆盖语义）未搬入。 */
 
   /** 录音文件不是文档。openDocument 在鸿蒙会按网页链接交给浏览器。 */
   function isAudioDownloadPath(filePath: string): boolean {
@@ -772,12 +772,13 @@ export function mergeDirectoryLevelFiles(
   }
 
   // #ifdef APP-ANDROID
-  /** 打开系统下载列表。录音已经在公共 Download 目录里。
-   * vapor 线降级：拉起系统下载列表需要 java Intent，业务文件无法承载（见文件头说明），
-   * 暂以 toast 指引代替，待 openAndroidDownloads 下沉插件后恢复主线实现。 */
+  /** 打开系统下载列表。录音已经在公共 Download 目录里。插件拉起失败时 toast 兜底。 */
   function openAndroidDownloads(): void {
+    if (openSystemDownloads()) {
+      return;
+    }
     uni.showToast({
-      title: t("Mobile.FileTree.openDownloadDirFailed"),
+      title: t("Mobile.FileTree.openFailed"),
       icon: "none",
       duration: 3000,
     });
@@ -953,9 +954,9 @@ export function mergeDirectoryLevelFiles(
   // #ifdef APP
   export function openDownloadedFile(filePath: string): void {
     // #ifdef APP-ANDROID
-    // vapor 线降级：tryInstallApk 依赖 java import（业务文件无法承载，见文件头说明），
-    // .apk「打开」暂回落 openDocument（合并前 vapor 行为）；录音仍走 openAndroidDownloads
-    // （vapor 暂代实现），待下沉插件后恢复 tryInstallApk 分支。
+    if (filePath.toLowerCase().endsWith('.apk') && tryInstallApk(filePath)) {
+      return;
+    }
     if (isAudioDownloadPath(filePath)) {
       openAndroidDownloads();
       return;
@@ -996,8 +997,10 @@ export function mergeDirectoryLevelFiles(
       return false;
     }
     // #ifdef APP-ANDROID
-    // vapor 线降级：isFilePresentInDownload 依赖 java import（MediaStore 实查），未下沉
-    // 插件前维持注册表 flag 语义（与 iOS 口径一致），不做实查纠偏。
+    const display = fileName.length > 0 ? fileName : extractFileNameFromUrl(url);
+    if (display.length > 0) {
+      return isFilePresentInDownload(display);
+    }
     // #endif
     return true;
   }
@@ -1137,9 +1140,7 @@ export function mergeDirectoryLevelFiles(
   // #ifdef APP
   export async function resolveDownloadedFilePath(filename: string): Promise<string> {
     // #ifdef APP-ANDROID
-    // vapor 线降级：findDownloadedFilePath 依赖 java import（MediaStore/File 实查），未
-    // 下沉插件前返回 ""，调用方按「找不到回落重走下载」口径处理。
-    return "";
+    return findDownloadedFilePath(filename);
     // #endif
     // #ifndef APP-ANDROID
     return await findSandboxDownloadedPath(filename);

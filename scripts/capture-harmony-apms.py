@@ -44,14 +44,19 @@ def write_lines(destination, lines):
     destination.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
 
 
-def capture(command, bundle, lines, out, full_hilog):
+def read_hilog(command, lines, *filters):
+    # --tail 已经是一次性读取。部分 HarmonyOS 版本拒绝将它与 --exit 组合。
+    logs = run_hdc(command, "shell", "hilog", "-z", str(lines), *filters).splitlines()
+    if logs and "[CODE:" in logs[0] and not re.match(r"^\d{2}-\d{2} ", logs[0]):
+        raise RuntimeError(logs[0])
+    return logs
+
+
+def capture(command, bundle, lines, out, full_hilog, app_pid):
     report = {"bundle": bundle, "host_time": datetime.now().astimezone().isoformat(timespec="seconds"), "warnings": []}
     warnings = report["warnings"]
     try:
-        # --tail 已经是一次性读取。部分 HarmonyOS 版本拒绝将它与 --exit 组合。
-        hilog = run_hdc(command, "shell", "hilog", "-z", str(lines)).splitlines()
-        if hilog and "[CODE:" in hilog[0] and not re.match(r"^\d{2}-\d{2} ", hilog[0]):
-            raise RuntimeError(hilog[0])
+        hilog = read_hilog(command, lines)
         bundle_pattern = re.compile(rf"(?<![\w.]){re.escape(bundle)}(?![\w.])")
         app_lines = [line for line in hilog if bundle_pattern.search(line)]
         apms_lines = [line for line in hilog if APMS_REPORT.search(line)]
@@ -62,6 +67,18 @@ def capture(command, bundle, lines, out, full_hilog):
         report.update(hilog_lines=len(hilog), app_hilog_lines=len(app_lines), apms_report_lines=len(apms_lines))
     except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
         warnings.append(f"HiLog：{error}")
+
+    try:
+        pid = str(app_pid) if app_pid is not None else run_hdc(command, "shell", "pidof", "-s", bundle)
+        if pid and not re.fullmatch(r"[1-9][0-9]*", pid):
+            raise RuntimeError("设备未返回有效的进程号")
+        uniapp_logs = read_hilog(command, lines, "-T", "JSAPP", "-P", pid) if pid else []
+        write_lines(out / "uniapp-hilog.txt", uniapp_logs)
+        report.update(uniapp_hilog_pid=int(pid) if pid else None, uniapp_hilog_lines=len(uniapp_logs))
+        if not pid:
+            warnings.append("uni-app 日志：应用进程已退出，可用 --app-pid 指定复现时记录的进程号")
+    except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
+        warnings.append(f"uni-app 日志：{error}")
 
     for key, shell_args in (
         ("device_time", ("date", "+%Y-%m-%dT%H:%M:%S%z")),
@@ -105,7 +122,7 @@ def capture(command, bundle, lines, out, full_hilog):
     (out / "summary.json").write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     for warning in warnings:
         print(f"提示：{warning}")
-    return "hilog_lines" in report or bool(report["freeze_files"])
+    return "hilog_lines" in report or bool(report.get("uniapp_hilog_lines") or report["freeze_files"])
 
 
 def main():
@@ -113,6 +130,7 @@ def main():
     parser.add_argument("--device", help="hdc list targets 返回的设备")
     parser.add_argument("--bundle", default="com.nuwax.apphm", help="应用包名，默认 com.nuwax.apphm")
     parser.add_argument("--lines", type=int, default=12000, help="读取最近的 HiLog 行数，默认 12000")
+    parser.add_argument("--app-pid", type=int, help="复现时记录的应用进程号，默认查询当前运行的进程")
     parser.add_argument("--full-hilog", action="store_true", help="同时保存尾部原始 HiLog，可能包含其他应用日志")
     parser.add_argument("--output-dir", type=Path, default=ROOT / "unpackage/diagnostics/harmony-apms", help="采集目录的父目录")
     parser.add_argument("--hdc", default=os.environ.get("HDC") or shutil.which("hdc") or str(DEVECO_HDC))
@@ -121,11 +139,13 @@ def main():
         parser.error("--bundle 需要有效的应用包名")
     if not 1 <= args.lines <= 50000:
         parser.error("--lines 需要在 1 至 50000 之间")
+    if args.app_pid is not None and args.app_pid < 1:
+        parser.error("--app-pid 需要正整数进程号")
     try:
         device = select_device(args.hdc, args.device)
         args.output_dir.mkdir(parents=True, exist_ok=True)
         out = Path(tempfile.mkdtemp(prefix=datetime.now().strftime("%Y%m%d-%H%M%S-"), dir=args.output_dir.resolve()))
-        collected = capture([args.hdc, "-t", device], args.bundle, args.lines, out, args.full_hilog)
+        collected = capture([args.hdc, "-t", device], args.bundle, args.lines, out, args.full_hilog, args.app_pid)
     except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
         parser.exit(1, f"采集失败：{error}\n")
     print(f"采集目录：{out}")

@@ -2,8 +2,20 @@ package com.nuwax.voip
 
 /** Business policy, independent from Telecom/media, and executable on the JVM. */
 internal object VoipCallPolicy {
+    // 与 android.media.AudioManager.RINGER_MODE_* 数值一致；纯 JVM 测试不依赖 android.jar。
+    const val RINGER_SILENT = 0
+    const val RINGER_VIBRATE = 1
+    const val RINGER_NORMAL = 2
+
     fun notificationRings(incoming: Boolean, presentedSoundAllowed: Boolean?, serviceRings: Boolean): Boolean =
         incoming && presentedSoundAllowed != false && !serviceRings
+
+    /**
+     * 震动模式下来电需要持续震动，而通知渠道只震一次（部分 OEM 还会直接抑制渠道震动），
+     * 因此由前台服务循环驱动；静音模式不动，用户关闭渠道震动时也不越过其选择。
+     */
+    fun serviceVibrates(ringerMode: Int, channelVibrates: Boolean): Boolean =
+        ringerMode != RINGER_SILENT && channelVibrates
 
     const val PREPARE_TIMEOUT_MS = 30000L
     const val REMOTE_LEFT_GRACE_MS = 3000L

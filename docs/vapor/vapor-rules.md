@@ -45,12 +45,16 @@
 | V21 | `<text>` 内嵌 `<text v-if>` 丢外层文本 → 内联表达式或拆兄弟节点 | B | 🔧（5.34 部分修复，仍规避） | 自动（error） |
 | V22 | 薄壳页（模板仅一个子组件作页面根）：组件根在 APP 分支加 `flex: 1` | B | 🔧 | 人工 |
 | V23 | 页面根显式 `background-color: #ffffff`（vapor 默认页背景非白） | B | 🔧 | 人工 |
-| V24 | web-view：`createWebviewContext().evalJS` 在 vapor 缺失 → 优先元素级 `UniWebViewElement.evalJS`，context 仅作 VDOM 回退 | B | 🔧 | 自动（error） |
+| V24 | web-view：蒸汽包 `createWebviewContext()` 返回的 context **没有 evalJS**（5.34 复验仍在）→ 返回值一律经 `ensureWebviewContextEvalJS(ById)` 补齐，或元素级 `UniWebViewElement.evalJS` | B | ✅（12-02 实证） | 自动（error） |
 | V25 | reactive 数组元素属性修改不触发重渲染 → `splice(0, len, next)` 整体替换 | B | 🔧 | 人工 |
 | V26 | iconfont：组件内 `<text class="iconfont">` 必须 `font-family` 内联（或 defineOptions 放开全局） | B | 🔧 | 近似（warn） |
 | V27 | `<swiper-item>` 禁止被 `<template v-for>` 包裹（断 provide/inject → 启动期 NPE）；v-for 直接上 swiper-item | C | 🔧 | 自动（error） |
 | V28 | vapor Android 入口 Activity 是 `io.dcloud.uniappxv.UniAppActivity`（VDOM 为 `io.dcloud.uniapp.UniAppActivity`）；影响 push-send 华为角标 `class` 等 | C | 🔧 | 自动（error） |
 | V29 | 工具链：Java 17（JVM target 17）/ minSdk 23 / targetSdk 36 | C | 🔧 | 人工 |
+| V30 | `<web-view>` 本地 src 带 query/hash 时，蒸汽包改传绝对路径（`resolveLocalWebViewSrc`）：模块把整串 src 当文件名 canonicalize，长 hash 抛 `File name too long` | C | ✅（模拟器实证） | 人工 |
+| V31 | `:style` 对象不写值为 undefined 的键（蒸汽运行时逐键报 `invalid value`）→ 条件写入 | C | ✅ | 人工 |
+| V32 | `JSON.parse` 无效/空输入会抛异常（页面是 JS 引擎语义，不是 UTS 的静默失败）→ 包 try/catch 或先校验 | C | ✅ | 人工 |
+| V33 | 元素级 `addEventListener` 收到的 uts 组件自定义事件（如 `<editor>` 内层 web-view 的 `message`）不带 `detail` → 读 `detail.*` 前判空；模板 `@message` 绑定不受影响 | C | ✅（模拟器实证） | 人工 |
 
 ---
 
@@ -180,6 +184,7 @@ vapor 用 js 引擎驱动页面，uvue 页面与纯 uts 文件**不能** `import
 
 - import 路径在字符串里，脚本去注释时若同时抹空字符串，原生 import 检测就永远命中不了——第一轮各组「V10 归零」只覆盖了 `UTSAndroid` 调用，实际漏了 8 个文件 18 处 `android.*`/`androidx.*` import。现在匹配用保留字符串的副本。
 - `#ifdef APP-ANDROID && !VUE3-VAPOR` 里的 `UTSAndroid` 是留给 VDOM 包的双模分支，不算违规（脚本按「Android 蒸汽包」求值条件编译后再判）。
+- `UniElement.getAndroidView()` 在页面/纯 uts 里同样不可用：运行时抛 `TypeError: el.getAndroidView is not a function`（`utils/im/stageSwipeConfig.uts` 模拟器实证），不是编译期报错。脚本已把 `.getAndroidView(` 调用计入 V10；需要原生 View 的，把元素传进插件、在插件里取。
 
 本轮下沉后的插件分工（页面只传 Element / 回调，`getAndroidView` 一律在插件内执行）：
 
@@ -273,6 +278,14 @@ if (dispatched == false && this.webviewContext != null) {
 
 脚本检测 `createWebviewContext(...).evalJS` 直接链式调用。合并主线对 agent-detail/proxy-web 的改动时，保留 vapor 侧结构（sync-notes §三.4）。
 
+**2026-12-02 复验与修订（HBuilderX 5.34 标准基座，Android 蒸汽包）**：
+
+- 缺口仍在：`typeof uni.createWebviewContext(...).evalJS === 'undefined'`，调用抛 `TypeError: context.evalJS is not a function`。模块 Kotlin 侧 `WebViewContextImpl.evalJS` 是存在的（反编译 `uni-web-view-release.aar`），缺的是 JS 代理对象上的方法。
+- 上面的链式检测**不够**：主线代码几乎都是「先存 `ctx` 再 `ctx.evalJS(...)`」（常驻聊天壳 6 处、agent-detail 5 处、通用 webview / 外链 / 文件预览 / 商品详情各 1 处），脚本一直报 V24=0，实际蒸汽包里这些注入全部静默失效（离线 H5 的 `PAGE_READY` 因收不到 ACK 每秒重发，实测 24s 内 114 条）。现在脚本要求每个 `uni.createWebviewContext(` 的返回值都经 `ensureWebviewContextEvalJS(ById)` 包一层。
+- 修法改为**集中补齐**而不是逐处改写：`utils/webviewContextShim.uts` 在蒸汽包里给 context 对象补一个 `evalJS`，转发到元素（元素在调用时才取，web-view 随 v-if 重建后仍指向新实例）；调用方照常 `ctx.evalJS(code)`，`@context-ready` 传给宿主的 context 也是补齐过的。元素来源：页面内 id 唯一时用 `ensureWebviewContextEvalJSById(ctx, id)`；同页多实例同 id（任务首页的常驻壳与预热容器）用容器内模板 ref 传取元素的函数。
+- 实证：补齐后 `typeof` 为 `function`、调用不抛错，`PAGE_READY` 每个容器只发 1 次即停。
+- 子代理在 agent-detail 里写的元素兜底用了不存在的 id `agent-detail-webview`（实际是 `offline-h5-webview`），蒸汽包里永远 `return false`——盲写的兜底要逐个核 id。
+
 #### V25 reactive 数组元素属性修改不重渲染
 
 `token.href = imageDataURL` 这类**直接改 reactive 数组元素属性**在 vapor bytecode 下不触发重渲染（下游 prop 永远停在旧值）。两个可靠出路：解析期就把值备好（列表赋值时带值）；或 `arr.splice(0, len, next)` 整体替换（vapor 唯一可靠触发方式）。样板：`uni-ai-msg-code.uvue` mermaid 回填（vapor-tech-debt.md §9.3(b)）。无法静态可靠检测 → 人工：合并后对「数组元素属性赋值」code review 一遍，重点 watch/回调里改元素属性的场景。
@@ -322,6 +335,52 @@ const HW_LAUNCHER_ACTIVITY = 'io.dcloud.uniappxv.UniAppActivity'
 
 vapor 运行时 jar 是 JVM 17 字节码（`Cannot inline bytecode built with JVM target 17`），uts 插件 gradle 模块 `jvmTarget 17`（`scripts/android-esp/inject_all_uts_modules.py` 已落地）；minSdk 23（Android 6.0+）、targetSdk 36（V14）。新插件入库时核对其 build.gradle 不被降到 17 以下；本地打包 JAVA_HOME 用 Android Studio JBR。
 
+HBuilderX CLI 调试备注（5.34，2026-12-02）：`cli launch app-android --project <worktree 绝对路径> --vaporRenderTarget bytecode --deviceId <序列号> --playground standard` 全量编译约 100s（105 页面）。launch 后挂着的**差量编译（watch）在本工程两次都以 `编译器内存溢出`（node 堆 5GB OOM）收场**，改文件后不要指望热同步，停掉旧的 launch 重新全量跑。uts 插件新增导出函数后，增量链路报 `xxx is not exported by …uts-proxy` 且 `--cleanCache true` 清不掉，要手删 `unpackage/cache/vapor/uts_standard_android/app-android/uts/uni_modules/<插件>` 再编。
+
+#### V30 web-view 本地 src 带长 query/hash 改传绝对路径
+
+蒸汽模式的 `<web-view>` 由 `uni-web-view` 模块（`uts.sdk.modules.DCloudUniWebView`）实现，`loadUrl` 对非 `http(s)://` 的 src 整串调 `UTSAndroid.convert2AbsFullPath`：应用相对路径会拼到 www 根目录后做 `File.getCanonicalPath()`，query/hash 也成了文件名的一部分。离线 H5 的本地入口把 `accessToken`（JWT）放在 hash 里，超过 255 字节即抛 `java.io.IOException: File name too long`，`<web-view>` 根本不加载，容器 12s 后 `fallback phase=failed`。
+
+反编译（5.34 蒸汽离线 SDK `app-runtime-release.aar`）确认：`convert2AbsFullPath` 对 `/storage/emulated/0`、`/data/user/0/<pkg>`、www 根开头的**绝对路径只做前缀透传**，不 canonicalize。因此只需在插件里把路径段转成绝对路径、query/hash 原样拼回：
+
+```ts
+// components/offline-h5-container/offline-h5-container.uvue（#ifdef APP-ANDROID && VUE3-VAPOR）
+const resolved = resolveLocalWebViewSrc(session.documentUrl);   // /static/app/offline-h5/index.html?apiBase=…#…
+if (resolved != null) source.value = resolved;                   // /storage/emulated/0/Android/data/<pkg>/apps/<appid>/www/static/app/offline-h5/index.html?apiBase=…#…
+```
+
+最终加载的 URL 与 VDOM 包完全一致（`file:///storage/…/index.html?…#…`），H5 协议不用改。同类写法（本地 html + query）以后统一经 `nuwax-android-webview.resolveLocalWebViewSrc`，不要直接把 `/static/…?…` 交给 `:src`。资源在 assets 的发行包根目录以 `/android_asset/` 开头，同样走透传分支，但本轮只在标准基座（外置存储资源）实证。
+
+#### V31 :style 对象不写 undefined 值
+
+蒸汽运行时对样式对象逐键校验，值为 `undefined` 的键会报 `invalid value`（`custom-nav-bar` 未传 `backgroundColor` 时每个页面都刷一条）。VDOM 下是静默忽略，所以主线上这种写法没人注意。修法是条件写入：
+
+```ts
+// ❌ backgroundColor: props.transparentBackground == true ? 'transparent' : props.backgroundColor
+// ✅
+const style: UTSJSONObject = {} as UTSJSONObject;
+if (props.transparentBackground == true) style['backgroundColor'] = 'transparent';
+else if (props.backgroundColor != null) style['backgroundColor'] = props.backgroundColor!;
+```
+
+#### V32 JSON.parse 会抛异常
+
+蒸汽包里页面逻辑跑在 JS 引擎上，`JSON.parse('')`、`JSON.parse('不是 JSON')` 是抛 `SyntaxError` 的 JS 语义；即使外层有 try/catch 兜住，dev 运行时也会把这次异常打到控制台（登录链路有一条 `JSON.parse` SyntaxError 即此类噪声，属已捕获）。解析外部输入（storage、接口回包、WebView 消息）前先判空/判形，或包 try/catch 给默认值；审计脚本统计业务代码约 40 处裸 `JSON.parse`，抽查均有前置校验，新代码按此执行。
+
+#### V33 元素级自定义事件不带 detail
+
+蒸汽模式下用 `UniElement.addEventListener("message", cb)` 监听 uts 组件的自定义事件（实证场景：`<editor>` 内层 web-view 的 `message`），回调收到的 `event` 只有 `timeStamp / currentTarget / target / type / cancelable / bubbles`，**没有 `detail`**；照 VDOM 写法读 `event.detail.data` 每个事件抛一次 `TypeError: Cannot read properties of undefined (reading 'data')`（日志标签 `uniElement event callback`）。模板上的 `@message="fn"` 绑定不受影响（离线 H5 容器靠它收 `PAGE_READY`，正常）。
+
+```ts
+// components/conversation-input/conversation-input.uvue
+// #ifdef APP-ANDROID && VUE3-VAPOR
+if ((event as any)['detail'] == null) return;   // 判空后走别的通道
+// #endif
+const data = (event as UniWebViewMessageEvent).detail.data;
+```
+
+改法优先级：先找同一信息的其它通道（该例的编辑器布局本就随 `<editor>` 的 `input` 事件 `delta.__nuwaxComposer.layout` 送达，多行增长实测正常），元素级监听只做判空兜底；不要为了拿 detail 去改用轮询 evalJS。
+
 ---
 
 ## ③ 本次批量修复的执行顺序
@@ -357,6 +416,8 @@ vapor 运行时 jar 是 JVM 17 字节码（`Cannot inline bytecode built with JV
 6. **V17 lime v4**：上游若公开 vapor 兼容版源码，重评禁令。
 7. **uni-icons / uni-scss 三方件**：确认新版是否支持样式隔离 2.0 与 vapor（官方建议选支持的组件版本）。
 8. **鸿蒙 vapor**：本线未覆盖（历史只做 Android/iOS）；合并引入的 harmony 分支差异需单独验证 V12/V14。
+9. **V30 发行包**：资源进 assets 后 www 根变为 `/android_asset/apps/<appid>/www/`，按反编译应同样走透传；打出自定义基座后复验离线 H5。
+10. **标准基座跑不了原生插件链路**：标准调试基座不含 `androidx.core:core-telecom`，登录后 `nuwax-voip` 的 `VoipBridge.finish` 抛 `NoClassDefFoundError`、进程 3s 后被杀；voip / livekit / esp / pay 相关验证必须用自定义基座（见 V29 工具链）。
 
 ---
 

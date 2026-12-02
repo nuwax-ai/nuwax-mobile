@@ -604,8 +604,17 @@ function auditScriptBlocks(filePath, scriptBlocks, ctx, isUvue) {
     }
     const mm = codeSafe.match(/\bmixins\s*:/);
     if (mm) addViolation('V02', filePath, b.baseLine + lineOf(mm.index), 'mixins 不再支持 → 抽 composable 合并进 setup');
+    // V24：蒸汽模式下 createWebviewContext() 返回的对象没有 evalJS（5.34 实测 typeof 为 undefined），
+    // 链式直调与「先存变量再 ctx.evalJS」都失效；返回值必须经 ensureWebviewContextEvalJS(ById) 补齐，
+    // 或整处走元素级 UniWebViewElement.evalJS。
     const em = codeSafe.match(/createWebviewContext\s*\([^)]*\)\s*\.\s*evalJS\s*\(/);
     if (em) addViolation('V24', filePath, b.baseLine + lineOf(em.index), 'createWebviewContext().evalJS 在 vapor 缺失 → 优先元素级 UniWebViewElement.evalJS，context 仅作 VDOM 回退');
+    for (const cw of codeRaw.matchAll(/(?<![\w$.])uni\s*\.\s*createWebviewContext\s*\(/g)) {
+      if (em && cw.index <= em.index && cw.index + 60 > em.index) continue; // 链式直调已按上面报过
+      const before = codeRaw.slice(Math.max(0, cw.index - 80), cw.index);
+      if (/ensureWebviewContextEvalJS(?:ById)?\s*\(\s*$/.test(before)) continue;
+      addViolation('V24', filePath, b.baseLine + lineOf(cw.index), '蒸汽模式 context 缺 evalJS → createWebviewContext 的返回值须用 ensureWebviewContextEvalJS(ById) 包一层（utils/webviewContextShim.uts）');
+    }
     if (!/(^|\/)uni_modules\/[^/]+\/utssdk\//.test(filePath)) {
       // import 路径在字符串里，codeSafe 已把字符串抹空，必须用保留字符串的副本匹配
       const NATIVE_IMPORT = /(?:\bfrom|\bimport|\brequire)\s*\(?\s*["'](java|javax|android|androidx|kotlin|kotlinx|com|io|org|platform|darwin)\.[\w.]*["']/g;
@@ -618,6 +627,9 @@ function auditScriptBlocks(filePath, scriptBlocks, ctx, isUvue) {
       }
       const ua = codeSafe.match(/\b(UTSAndroid|UTSiOS)\b/);
       if (ua) addViolation('V10', filePath, b.baseLine + lineOf(ua.index), `${ua[1]} 在页面/纯 uts 直接调用 → 下沉 uts 插件`);
+      // 蒸汽模式页面跑在 js 里，UniElement.getAndroidView 不存在（运行时 TypeError）；官方要求在 uts 插件内执行
+      const gv = codeSafe.match(/\.\s*getAndroidView\s*(<[^>]*>)?\s*\(/);
+      if (gv) addViolation('V10', filePath, b.baseLine + lineOf(gv.index), '页面/纯 uts 直接调 getAndroidView()（蒸汽模式 JS 侧无此方法，运行时 TypeError）→ 下沉 uts 插件');
     }
   }
 }
@@ -1159,7 +1171,7 @@ async function main() {
     V07: { severity: 'error', source: 'A', title: 'scroll-x/scroll-y 已废弃 → direction / bounces' },
     V08: { severity: 'error', source: 'A', title: '布尔属性默认值翻转 → 显式绑定 :attr="true"', detect: '人工' },
     V09: { severity: 'error', source: 'A', title: 'list-item v-for 必须 :key（同文件；首个 v-for 才复用）', detect: '部分' },
-    V10: { severity: 'error', source: 'A', title: 'uvue/纯 uts 禁原生 API（java./android./androidx./kotlin./UTSAndroid/UTSiOS）→ 下沉 uts 插件' },
+    V10: { severity: 'error', source: 'A', title: 'uvue/纯 uts 禁原生 API（java./android./androidx./kotlin. import、UTSAndroid/UTSiOS、getAndroidView()）→ 下沉 uts 插件' },
     V11: { severity: 'error', source: 'A', title: '禁 uts 兼容模式组件；uni-loading→loading、uni-popup→page-container', detect: '部分' },
     V12: { severity: 'error', source: 'A', title: 'manifest：vapor:true + styleIsolationVersion:"2" + vapor-render-target:"bytecode"' },
     V13: { severity: 'error', source: 'A', title: '条件编译：双模分支用 VUE3-VAPOR；#ifdef/#ifndef/#endif 必须配平', detect: '配平自动/其余人工' },

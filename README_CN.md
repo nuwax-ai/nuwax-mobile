@@ -63,6 +63,8 @@ pnpm install
 yarn install
 ```
 
+> **Git 远程约定**：内部开发者 `origin` 指内网主仓（`git.yichamao.com/agent-platform/agent-platform-front-weapp`），`github` 指公开镜像仓，详见 [docs/archive/switch-git-remote.md](docs/archive/switch-git-remote.md)。
+
 ### 开发
 
 #### H5 开发
@@ -96,6 +98,8 @@ H5 版本部署在 `{域名}/m/` 路径下。
 - `platformConfig.json` - 平台特定配置
 
 ## 文档
+
+安卓正式包上传 S3、生成 `latest.json`：参见 [APK 发布使用指南](docs/engineering/android-apk-distribution-s3.md)（含首次环境与凭证配置、本地 APK/下载链接发布、结果核对及常见问题）。
 
 更多文档请查看 [docs](./docs) 目录。
 

@@ -18,11 +18,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from local_base_paths import (
-    android_sdk_build,
-    default_android_esp_work,
-    hx_version,
-)
+from local_base_paths import default_android_esp_work, hx_version
 
 WORK = Path(os.environ.get("ANDROID_ESP_WORK", default_android_esp_work()))
 PROJ = Path(os.environ.get("ANDROID_ESP_PROJECT", str(WORK / "project")))
@@ -50,6 +46,11 @@ ENABLE_HX_DEBUG = os.environ.get("ENABLE_HX_DEBUG", "1") != "0"
 # 默认关闭：DCloud 运行时反射重、官方无 keep 支持，属高风险；显式 NUWAX_ENABLE_R8=1 才开启。
 # 开启后须真机全量冒烟（EasyCom/支付/OAuth/分享/定位/扫码/cmark/ESP）。
 ENABLE_R8 = os.environ.get("NUWAX_ENABLE_R8", "0") == "1"
+# 蒸汽模式（bytecode/vapor）总开关：默认关闭，流程与主线 VDOM 完全一致。
+# 显式 NUWAX_VAPOR=1 才执行蒸汽模式专属处理：剥离 uniappx 模板的 HelloUniAppX 演示
+# 源码与远程依赖、剥离 canvas 注册、生成 UniAppConfig / IndexKt 运行时引导存根。
+# 背景与版本要求见 docs/vapor/vapor-tech-debt.md、docs/vapor/vapor-known-issues.md。
+VAPOR_MODE = os.environ.get("NUWAX_VAPOR", "").strip().lower() in {"1", "true", "yes", "on"}
 # Android 变体签名模式：release 时 debug/release 两个变体统一使用正式证书。
 ANDROID_SIGNING_MODE = os.environ.get("ANDROID_SIGNING_MODE", "debug").strip().lower()
 if ANDROID_SIGNING_MODE not in {"debug", "release"}:
@@ -66,9 +67,9 @@ APP_RESOURCES_DIR = Path(
 )
 
 # HelloUniAppX 演示用的兄弟 UTS 模块（settings.gradle include + 各 build.gradle
-# implementation project(...)）。vapor 下这些示例模块的引用方是 uniappx 主模块的
-# index.kt 演示胶水；strip_uniappx_demo_sources() 删除该胶水后即可安全剥离兄弟
-# 模块（业务在字节码 + 独立 uts 插件，与示例零耦合）。5.23 模板新增 test-native-view。
+# implementation project(...)）。本地基座只保留业务插件，示例模块一律剥离；
+# 5.23+ 模板新增 test-native-view。蒸汽模式下还会由 strip_uniappx_demo_sources()
+# 删除 uniappx 主模块里的演示胶水（NUWAX_VAPOR=1 才执行）。
 SAMPLE_MODULES: list[str] = [
     "test-invoke-network-api",
     "uni-getbatteryinfo",
@@ -118,8 +119,8 @@ def configure_settings() -> None:
     marker = WORK / "injected-uts-modules.txt"
     if marker.is_file():
         injected = {x.strip() for x in marker.read_text().splitlines() if x.strip()}
-    # 剥离示例兄弟模块 include（uniappx 演示胶水由 strip_uniappx_demo_sources
-    # 单独删除，故这些兄弟模块不再被引用、可安全注释掉），并追加注入的业务 uts 插件。
+    # 剥离示例兄弟模块 include（蒸汽模式下 uniappx 演示胶水另由
+    # strip_uniappx_demo_sources 删除），并追加注入的业务 uts 插件。
     keep = {"app", "uniappx"} | injected | {"uts-nuwax-esp-provisioning"}
     seen: set[str] = set()
     lines = []
@@ -561,11 +562,12 @@ def configure_splash_screen() -> None:
             "android:windowNoTitle": "true",
         },
     )
+    # 业务 Activity 不再使用带 Logo 的背景；避免系统启动屏退出后再出现一遍 Logo。
     upsert_style(
         resources,
         "Theme.Nuwax.UniAppContent",
         "@style/UniAppX.Activity.DefaultTheme",
-        {"android:windowBackground": "@drawable/nuwax_splash_background"},
+        {"android:windowBackground": "@android:color/white"},
     )
     write_resources_xml(themes_path, resources)
 
@@ -578,7 +580,7 @@ def configure_splash_screen() -> None:
             "android:windowSplashScreenBackground": "#FFFFFF",
             "android:windowSplashScreenAnimatedIcon": "@drawable/nuwax_splash_icon",
             "android:windowSplashScreenIconBackgroundColor": "#FFFFFF",
-            "android:windowBackground": "@drawable/nuwax_splash_background",
+            "android:windowBackground": "@android:color/white",
             "android:windowNoTitle": "true",
         },
     )
@@ -657,12 +659,8 @@ def configure_launcher_icon() -> None:
 
 def find_debug_server_aar() -> Path | None:
     """在离线 SDK 中定位 debug-server-release.aar（HX 日志/资源同步依赖）。"""
-    sdk_dir = (
-        f"Android-uni-app-x-SDK@{android_sdk_build()}-{hx_version()}"
-    )
     candidates = [
         WORK / "sdk-root" / "SDK" / "libs" / "debug-server-release.aar",
-        WORK / sdk_dir / "SDK" / "libs" / "debug-server-release.aar",
         # project/app → ../../SDK/libs（官方示例相对路径）
         PROJ / ".." / "SDK" / "libs" / "debug-server-release.aar",
     ]
@@ -1070,13 +1068,15 @@ def main() -> None:
     relocate_main_activity()
     strip_project_deps(PROJ / "app" / "build.gradle")
     strip_project_deps(PROJ / "uniappx" / "build.gradle")
-    # vapor: 删除 uniappx 主模块的 HelloUniAppX 演示 kt 树（兄弟模块依赖已在上面剥离）
-    strip_uniappx_demo_sources()
+    if VAPOR_MODE:
+        # 蒸汽模式专属：业务在字节码，uniappx 模板里的 HelloUniAppX 演示 kt 树与
+        # 示例远程依赖都不进包（VDOM 默认流程绝不能执行，演示源码是 VDOM 业务载体）。
+        strip_uniappx_demo_sources()
+        # uniappx 模板也声明了 getui/map/media3/wechat 等远程依赖（runtimeClasspath 会
+        # 把它们带进 APK），与 app 一并 strip。androidsvg 不 strip（见 OPTIONAL_REMOTE_DEPS
+        # 注释，改由 Maven 提供）。
+        strip_optional_remote_deps(PROJ / "uniappx" / "build.gradle")
     strip_optional_remote_deps(PROJ / "app" / "build.gradle")
-    # uniappx 模板也声明了 getui/map/media3/wechat 等远程依赖（runtimeClasspath 会
-    # 把它们带进 APK），与 app 一并 strip。androidsvg 不 strip（见 OPTIONAL_REMOTE_DEPS
-    # 注释，改由 Maven 提供）。
-    strip_optional_remote_deps(PROJ / "uniappx" / "build.gradle")
     # Release 闪退修复：LeakCanary 不得进非 debuggable 包
     confine_leakcanary_to_debug(PROJ / "app" / "build.gradle")
     confine_leakcanary_to_debug(PROJ / "uniappx" / "build.gradle")
@@ -1084,16 +1084,22 @@ def main() -> None:
     patch_sdk_libs_excludes(PROJ / "app" / "build.gradle")
     patch_sdk_libs_excludes(PROJ / "uniappx" / "build.gradle")
     patch_gradle_properties()
-    # canvas aar 已在 SDK/libs exclude 剥离；同步去 UTSRegisterComponents 注册项防反射加载缺失类
-    strip_canvas_registration()
+    if VAPOR_MODE:
+        # canvas aar 已在 SDK/libs exclude 剥离；同步去 UTSRegisterComponents 注册项防反射加载缺失类
+        strip_canvas_registration()
     # path-a 已验证不可行：vapor 运行时(libVapor)只有 jar(纯类)，缺 Android 资源
     # (style/UniAppX.Activity.DefaultTheme 等)；离线 SDK 的 aar(含资源)是 VDM 版。
     # 换 jar 丢资源→manifest 链接失败。需 DCloud 提供"vapor 运行时 aar(含资源)"才能独立 APK。
+    # （官方 5.34+ Android 离线 SDK 已自带蒸汽模式 aar（app-runtime-release.aar 等），
+    #  优先以 SDK 自带的 aar 为准；本注入仅作旧 HX libVapor jar 的备用参考。）
     # inject_vapor_runtime_into_app()
     configure_manifest()
     configure_app_name()
-    generate_uni_app_config()
-    generate_index_kt_stub()
+    if VAPOR_MODE:
+        # 蒸汽模式运行时反射 uni.<appid>.UniAppConfig / IndexKt.main 引导，
+        # HX app-resource 不再生成这些 kt → 构建期生成引导存根（VDOM 由 HX 生成，勿覆盖）。
+        generate_uni_app_config()
+        generate_index_kt_stub()
     configure_splash_screen()
     configure_launcher_icon()
     enable_hx_debug_channel()

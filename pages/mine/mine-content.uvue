@@ -1,0 +1,870 @@
+<template>
+  <view class="container relative flex flex-col">
+    <!-- 顶部导航栏 -->
+    <custom-nav-bar :title="t('Mobile.Nav.mine')" className="border-b" hasSafetyZone />
+
+    <!-- 新消息顶部横幅（fixed 覆盖层） -->
+    <im-notice-bar />
+
+    <scroll-view class="flex-1" direction="vertical" :show-scrollbar="false">
+      <!-- 用户卡：整卡点击进账号管理页；卡内右侧二维码图标单独跳我的二维码页
+           （@click.stop 阻断冒泡，避免一次点击推两层页面；openMyQr 内部自带空信息守卫） -->
+      <view class="profile-card" v-if="isLoggedIn">
+      <view class="user-card" @click="handleAccountManagement">
+        <!-- 圆形裁剪必须由外层 view（border-radius + overflow: hidden）承担：
+             Android 端 <image> 自身的 border-radius 裁不住 SVG（矢量图不是位图，圆角被跳过），
+             头像会露出 SVG 自带的圆角方形底板。与 components/agent-icon 保持同一结构。 -->
+        <view class="user-avatar">
+          <image
+            v-if="currentAvatar.length > 0"
+            class="user-avatar-image"
+            :src="currentAvatar"
+            mode="aspectFill"
+            :fade-show="false"
+            :alt="t('Mobile.Common.avatarAlt')"
+            @error="handleImageError"
+          />
+        </view>
+        <view class="user-info">
+          <text class="user-name text-ellipsis">{{ displayName }}</text>
+          <text class="user-desc text-ellipsis">{{ displayAccount }}</text>
+        </view>
+        <!-- 右侧竖排：二维码（点击进我的二维码页）+ 其正下方的右箭头（整卡点击进账号管理） -->
+        <view class="user-side">
+          <view class="user-qr-btn" v-if="myUserIdStr.length > 0" @click.stop="openMyQr">
+            <svg-icon name="icon-Qrcode" size="15" unit="px" color="#9a98a5" />
+          </view>
+          <text class="user-card-arrow">›</text>
+        </view>
+      </view>
+      <!-- 我的积分（iOS 上架版隐藏：积分属付费体系展示，3.1.1/2.1(b)） -->
+      <!-- #ifndef APP-IOS -->
+      <view class="profile-card-divider"></view>
+      <view class="points-row" @click.stop="handleMyCredits">
+        <view class="points-card-icon-box">
+          <svg-icon name="icon-member" size="20" unit="px" />
+        </view>
+        <text class="points-card-title">{{ t("Mobile.Mine.subscriptionAndCredits") }}</text>
+        <text class="points-card-value">{{ totalCreditDisplay }}</text>
+        <text class="points-card-arrow">›</text>
+      </view>
+      <!-- #endif -->
+      </view>
+
+      <!-- 未登录引导 -->
+      <view class="user-card" v-else @click="handleLogin">
+        <view class="user-avatar">
+          <image class="user-avatar-image" :src="defaultAvatar" :fade-show="false" mode="aspectFill" :alt="t('Mobile.Common.avatarAlt')" />
+        </view>
+        <view class="user-info">
+          <text class="user-name">{{ t("Mobile.Common.loginRegister") }}</text>
+          <text class="user-desc">{{ t("Mobile.Mine.loginTip") }}</text>
+        </view>
+      </view>
+
+      <!-- 系统消息 -->
+      <view class="card-group logout-group">
+        <view class="row-item" @click="handleSystemMessages">
+          <view class="row-icon-box">
+            <svg-icon name="icon-bell" size="20" unit="px" />
+          </view>
+          <view class="row-info">
+            <text class="row-title">{{ t("Mobile.SystemMessages.title") }}</text>
+          </view>
+          <view v-if="systemMessageUnreadCount > 0" class="row-badge">
+            <text class="row-badge-text">{{ systemMessageUnreadCount > 99 ? "99+" : `${systemMessageUnreadCount}` }}</text>
+          </view>
+          <text class="row-arrow">›</text>
+        </view>
+        <view class="row-item" @click="openTodo">
+          <view class="row-icon-box">
+            <svg-icon name="icon-CheckSquareOutlined" size="20" unit="px" />
+          </view>
+          <view class="row-info">
+            <text class="row-title">{{ t("Mobile.Discover.todo") }}</text>
+          </view>
+          <text class="row-arrow">›</text>
+        </view>
+      </view>
+
+      <view class="card-group logout-group">
+        <!-- 检查更新：仅 App，按当前平台读取租户配置中的版本信息 -->
+        <!-- #ifdef APP-ANDROID || APP-IOS || APP-HARMONY -->
+        <view class="row-item" @click="handleCheckUpdate">
+          <view class="row-icon-box">
+            <svg-icon name="icon-refresh" size="20" unit="px" />
+          </view>
+          <view class="row-info">
+            <text class="row-title">{{ t("Mobile.Mine.checkUpdate") }}</text>
+          </view>
+          <text class="row-value">{{ appVersionDisplay }}</text>
+          <text class="row-arrow">›</text>
+        </view>
+        <!-- #endif -->
+        <view class="row-item" @click="openSettings">
+          <view class="row-icon-box">
+            <svg-icon name="icon-settings" size="20" unit="px" />
+          </view>
+          <view class="row-info">
+            <text class="row-title">{{ t("Mobile.Mine.settings") }}</text>
+          </view>
+          <text class="row-arrow">›</text>
+        </view>
+      </view>
+
+      <view class="bottom-space"></view>
+    </scroll-view>
+
+
+    <!-- 登录弹窗（仅微信小程序） -->
+    <!-- #ifdef MP-WEIXIN -->
+    <auth-login-popup ref="loginPopupRef" />
+    <!-- #endif -->
+  </view>
+</template>
+
+<script setup lang="uts">
+  import { ref, computed, onUnmounted, type ComponentPublicInstance } from "vue";
+  import { useMainTabLifecycle } from "@/hooks/useMainTabLifecycle";
+  import { SUCCESS_CODE } from "@/constants/codes.constants";
+  import { apiUserInfo } from "@/servers/account";
+  // #ifdef APP-ANDROID || APP-IOS || APP-HARMONY
+  import { apiTenantConfig } from "@/servers/account";
+  import { isOpenableExternalUrl } from "@/utils/openExternalUrl";
+  import { setPendingAppStoreUrl } from "@/utils/pendingAppStoreUrl";
+  // #endif
+  import { apiGetCreditSummary } from "@/subpackages/servers/subscription";
+  import { UserInfo } from "@/types/interfaces/login";
+  import { apiResCode, apiResData } from "@/utils/apiResponse";
+  import { resolveDisplayImageUrl } from "@/utils/remoteSvgImage";
+  import defaultAvatar from "@/static/assets/avatar.png";
+  import { syncNativeTabBarState } from "@/utils/commonBusiness";
+  import { goToLogin } from "@/utils/authNavigation";
+  import { setCurrentPageNavigationBarTitle, formatNumber } from "@/utils/system";
+  import { useAuthInterceptor } from "@/hooks/useAuthInterceptor";
+  import { emptyI18nParams, t as translateFn } from "@/utils/i18n";
+  // #ifdef MP-WEIXIN
+  import AuthLoginPopup from "@/components/auth-login-popup/auth-login-popup.uvue";
+  // #endif
+  import { refreshSystemMessageBadge, systemMessageUnreadCount } from "@/utils/notificationBadge";
+  import { isWorkCommercialBlockedSync } from "@/utils/workCommercial";
+  import eventBus from "@/utils/eventBus";
+  import { PROFILE_SETUP_COMPLETED_EVENT } from "@/utils/profileSetupPrompt";
+  // #ifdef APP-IOS
+  import {
+    isResidentChatVisible,
+    isResidentChatCoverActive,
+  } from "@/utils/residentChatShell";
+  // #endif
+
+  const { onLoad, onShow, onHide } = useMainTabLifecycle("/pages/mine/mine");
+
+  const t = (key: string): string => translateFn(key, emptyI18nParams(), "");
+
+  // 登录拦截
+  const { loginPopupRef, hasToken } = useAuthInterceptor();
+
+  // 登录态
+  const isLoggedIn = ref<boolean>(false);
+  // 用户信息
+  const userInfo = ref<UserInfo | null>(null);
+  // 我的 userId 字符串（★int64 雪花号：UserInfo.id 走 number 丢精度，
+  // 个人名片码须用模板串化口径——同 chat.uvue loadMyInfo）
+  const myUserIdStr = ref<string>("");
+  // 当前头像
+  // 首次解析完成前不给 <image> src（空串）：iOS 端替换 src 会取消上一张在途请求并补发 error，
+  // handleImageError 会把刚解析好的头像误判失败。详见 agent-icon。
+  // 之后 tab 再进入时不要先清空：v-if 卸掉 <image> 会闪一下；原始地址未变则直接复用已展示的 src。
+  const currentAvatar = ref<string>("");
+  const lastRawAvatar = ref<string>("");
+  // onLoad 与 tab onShow 可能连续刷新；旧头像请求不得覆盖较新的用户信息。
+  let avatarResolveSeq = 0;
+
+  const resetUserAvatar = (src : string) : void => {
+    avatarResolveSeq++;
+    lastRawAvatar.value = "";
+    currentAvatar.value = src;
+  };
+
+  const applyUserAvatar = async (avatar : string) : Promise<void> => {
+    const raw = avatar.length > 0 ? avatar : defaultAvatar;
+    if (raw == lastRawAvatar.value && currentAvatar.value.length > 0) {
+      return;
+    }
+    const seq = ++avatarResolveSeq;
+    lastRawAvatar.value = raw;
+    try {
+      // 受保护地址（/api/f/）与远程 SVG 由 resolveDisplayImageUrl 统一处理：
+      // Android / iOS 上 SVG 必须带鉴权头取文本再改尺寸生成 data URL，
+      // 不能先 downloadFile 落成本地文件（否则退回原生 1:1 光栅化，头像显示异常）。
+      const resolved = await resolveDisplayImageUrl(raw, 120, 120);
+      if (seq != avatarResolveSeq) return;
+      if (resolved == currentAvatar.value) return;
+      currentAvatar.value = resolved;
+    } catch (_e) {
+      if (seq == avatarResolveSeq) {
+        currentAvatar.value = defaultAvatar;
+      }
+    }
+  };
+  // 积分概览
+  const creditsSummary = ref<UTSJSONObject | null>(null);
+  const totalCreditDisplay = computed((): string => {
+    const summary = creditsSummary.value;
+    if (summary == null) return "0";
+    const raw = summary["totalCredit"];
+    if (raw == null) return "0";
+    const value = raw as number;
+    return value % 1 == 0 ? formatNumber(value, 0) : formatNumber(value, 2);
+  });
+
+  // 用户名字段（uvue 模板不支持 ?.）
+  const displayName = computed((): string => {
+    const u = userInfo.value;
+    if (u == null) return "";
+    return u.nickName.length > 0 ? u.nickName : u.userName;
+  });
+  const displayAccount = computed((): string => {
+    const u = userInfo.value;
+    if (u == null) return "";
+    return u.phone.length > 0 ? u.phone : u.email;
+  });
+
+  const handleImageError = () => {
+    // 尚未给出 src（解析中）时收到的 error 一定不属于当前头像，忽略
+    if (currentAvatar.value.length == 0) return;
+    currentAvatar.value = defaultAvatar;
+  };
+
+  /**
+   * 用户信息 data 在安卓上有时是 JSON 字符串。直接 as UTSJSONObject 会抛
+   * ClassCastException，且不一定能被 try/catch 接住。先收成文本再解析。
+   */
+  function readUserInfo(rawData: any | null): UserInfo | null {
+    if (rawData == null) return null;
+    let jsonText = "";
+    if (typeof rawData == "string") {
+      jsonText = `${rawData}`.trim();
+    } else {
+      const encoded = JSON.stringify(rawData);
+      jsonText = encoded != null ? encoded : "";
+    }
+    if (jsonText.length == 0 || jsonText.charAt(0) != "{") return null;
+    const parsed = JSON.parse(jsonText) as UTSJSONObject | null;
+    if (parsed == null) return null;
+    return new UserInfo(parsed);
+  }
+
+  // 查询当前登录用户信息
+  const fetchUserInfo = async () => {
+    const res = await apiUserInfo();
+    if (res != null && apiResCode(res) == SUCCESS_CODE) {
+      const info = readUserInfo(apiResData<any>(res));
+      userInfo.value = info;
+      myUserIdStr.value = info != null ? `${info.id}` : "";
+      if (info != null) {
+        await applyUserAvatar(info.avatar);
+      } else {
+        resetUserAvatar(defaultAvatar);
+      }
+    }
+  };
+
+  /** 切到「我的」时的资料刷新去抖。快速切走则取消，停稳后才打用户信息、积分和系统通知未读。 */
+  let mineLoadTimer = 0;
+
+  function clearMineLoadTimer(): void {
+    if (mineLoadTimer == 0) return;
+    clearTimeout(mineLoadTimer);
+    mineLoadTimer = 0;
+  }
+
+  // 新用户引导弹窗（tab-shell 挂）保存成功：正停在「我的」tab 时立即刷新用户信息
+  // （其余场景靠 tab onShow 自然刷新）。eventBus 回调必须单参，off 须同引用。
+  const onProfileSetupCompleted = (_payload: any): void => {
+    fetchUserInfo();
+  };
+  eventBus.on(PROFILE_SETUP_COMPLETED_EVENT, onProfileSetupCompleted);
+  onUnmounted(() => {
+    clearMineLoadTimer();
+    eventBus.off(PROFILE_SETUP_COMPLETED_EVENT, onProfileSetupCompleted);
+  });
+
+  /** 个人名片二维码：跳独立展示页（正面含 logo 码 + 翻转链接面；码内容页内重建，
+   *  userName 即登录账号，同时作为码内 ?a= 预填搜索关键字）。 */
+  function openMyQr(): void {    const u = userInfo.value;
+    if (u == null || myUserIdStr.value.length == 0) {
+      return;
+    }
+    uni.navigateTo({
+      url:
+        `/subpackages/pages/qr-show/qr-show?type=user` +
+        `&name=${encodeURIComponent(displayName.value)}` +
+        `&account=${encodeURIComponent(u.userName)}` +
+        `&userId=${encodeURIComponent(myUserIdStr.value)}`,
+    });
+  }
+
+  // Android：组件 ref 是 Gen* 类，禁止 as UTSJSONObject 或直接点方法；用 $callMethod 调 defineExpose 方法
+  function callRefMethod(inst: any | null, methodName: string): void {
+    if (inst == null) {
+      return;
+    }
+    const proxy = inst as ComponentPublicInstance;
+    proxy.$callMethod(methodName);
+  }
+
+  // 登录
+  const handleLogin = () => {
+    // #ifdef MP-WEIXIN
+    callRefMethod(loginPopupRef.value, "open");
+    // #endif
+
+    // #ifdef H5 || WEB || APP
+    goToLogin();
+    // #endif
+  };
+
+  // 账号管理
+  const handleAccountManagement = () => {
+    if (isLoggedIn.value) {
+      uni.navigateTo({ url: "/subpackages/pages/account-management/account-management" });
+    } else {
+      handleLogin();
+    }
+  };
+
+  // 系统消息
+  const handleSystemMessages = () => {
+    if (isLoggedIn.value) {
+      uni.navigateTo({ url: "/subpackages/pages/system-messages/system-messages" });
+    } else {
+      handleLogin();
+    }
+  };
+
+  /** 待办：进入待办列表。 */
+  const openTodo = () => {
+    uni.navigateTo({ url: "/pages/todo/todo" });
+  };
+
+  const handleMyCredits = () => {
+    uni.navigateTo({ url: "/subpackages/pages/my-credits/my-credits" });
+  };
+
+  const fetchCreditsSummary = async () => {
+    try {
+      const res = await apiGetCreditSummary();
+      if (apiResCode(res) == SUCCESS_CODE) {
+        const dataRaw = apiResData<any>(res);
+        creditsSummary.value = dataRaw != null ? (dataRaw as UTSJSONObject) : null;
+      }
+    } catch (e) {
+      // 积分接口失败时保留默认展示，不影响“我的”页其余内容。
+      creditsSummary.value = null;
+    }
+  };
+
+
+  // #ifdef APP-ANDROID || APP-IOS || APP-HARMONY
+  const appVersion = computed((): string => {
+    const version = uni.getAppBaseInfo().appVersion ?? "";
+    return version.trim();
+  });
+  const appVersionDisplay = computed((): string => {
+    return appVersion.value.length > 0 ? `v${appVersion.value}` : "--";
+  });
+
+  const handleBack = () => {
+    jumpNavigateBack();
+  };
+
+  const handleAboutNuwax = () => {
+    uni.navigateTo({ url: "/subpackages/pages/about-nuwax/about-nuwax" });
+  };
+
+  /** 兼容配置中被 Markdown 链接语法包裹的更新地址。 */
+  const normalizeUpdateUrl = (rawUrl: string): string => {
+    let url = rawUrl.trim();
+    const separator = "](";
+    if (url.startsWith("[") && url.endsWith(")")) {
+      const separatorIndex = url.indexOf(separator);
+      if (separatorIndex >= 0) {
+        url = url.substring(separatorIndex + separator.length, url.length - 1).trim();
+      }
+    }
+    return url;
+  };
+
+  const normalizedVersion = (version: string): string => {
+    const value = version.trim();
+    if (value.startsWith("v") || value.startsWith("V")) {
+      return value.substring(1);
+    }
+    return value;
+  };
+
+  /** 取版本号第 index 段（从 0 起：大、中、小版本）。缺段或非数字按 0。 */
+  const versionPartAt = (version: string, index: number): number => {
+    const parts = version.split(".");
+    if (index < 0 || index >= parts.length) {
+      return 0;
+    }
+    const raw = parts[index];
+    let value = 0;
+    let seenDigit = false;
+    for (let i = 0; i < raw.length; i++) {
+      const codeRaw = raw.charCodeAt(i);
+      if (codeRaw == null) {
+        break;
+      }
+      const code = codeRaw as number;
+      if (code < 48 || code > 57) {
+        break;
+      }
+      seenDigit = true;
+      value = value * 10 + (code - 48);
+    }
+    return seenDigit == true ? value : 0;
+  };
+
+  /**
+   * 远端版本是否比当前版本新。
+   * 从大版本号开始逐段比数字，大版本相同再比中版本，再比小版本。
+   */
+  const isRemoteVersionNewer = (current: string, remote: string): boolean => {
+    const currentVersion = normalizedVersion(current);
+    const remoteVersion = normalizedVersion(remote);
+    const currentParts = currentVersion.split(".");
+    const remoteParts = remoteVersion.split(".");
+    const length = currentParts.length > remoteParts.length ? currentParts.length : remoteParts.length;
+    for (let i = 0; i < length; i++) {
+      const currentPart = versionPartAt(currentVersion, i);
+      const remotePart = versionPartAt(remoteVersion, i);
+      if (remotePart > currentPart) {
+        return true;
+      }
+      if (remotePart < currentPart) {
+        return false;
+      }
+    }
+    return false;
+  };
+
+  // 检查更新
+  const handleCheckUpdate = async () => {
+    try {
+      const response = await apiTenantConfig();
+      if (apiResCode(response) != SUCCESS_CODE) {
+        throw new Error();
+      }
+      const dataRaw = apiResData<any>(response);
+      if (dataRaw == null) {
+        throw new Error();
+      }
+      const data = dataRaw as UTSJSONObject;
+      const versionConfigRaw = data["appVersionInfo"];
+      // 未配置版本信息 / 无当前平台条目：视为已是最新，不走失败提示
+      if (versionConfigRaw == null || typeof versionConfigRaw != "string") {
+        uni.showToast({
+          title: t("Mobile.Mine.alreadyLatest"),
+          icon: "none",
+        });
+        return;
+      }
+      const versionConfig = JSON.parse<UTSJSONObject>(versionConfigRaw as string);
+      if (versionConfig == null) {
+        uni.showToast({
+          title: t("Mobile.Mine.alreadyLatest"),
+          icon: "none",
+        });
+        return;
+      }
+
+      let platformKey = "";
+      // #ifdef APP-IOS
+      platformKey = "ios";
+      // #endif
+      // #ifdef APP-ANDROID
+      platformKey = "android";
+      // #endif
+      // #ifdef APP-HARMONY
+      platformKey = "harmonyos";
+      // #endif
+
+      const platformRaw = versionConfig[platformKey];
+      if (platformRaw == null) {
+        uni.showToast({
+          title: t("Mobile.Mine.alreadyLatest"),
+          icon: "none",
+        });
+        return;
+      }
+      const platformInfo = platformRaw as UTSJSONObject;
+      const latestVersionRaw = platformInfo["version"];
+      const versionInfoRaw = platformInfo["versionInfo"];
+      const updateUrlRaw = platformInfo["url"];
+      const latestVersion = latestVersionRaw != null ? `${latestVersionRaw}`.trim() : "";
+      const versionInfo = versionInfoRaw != null ? `${versionInfoRaw}`.trim() : "";
+      const updateUrl = updateUrlRaw != null ? normalizeUpdateUrl(`${updateUrlRaw}`) : "";
+      if (latestVersion.length == 0) {
+        uni.showToast({
+          title: t("Mobile.Mine.alreadyLatest"),
+          icon: "none",
+        });
+        return;
+      }
+
+      if (isRemoteVersionNewer(appVersion.value, latestVersion) != true) {
+        uni.showToast({
+          title: t("Mobile.Mine.alreadyLatest"),
+          icon: "none",
+        });
+        return;
+      }
+      if (isOpenableExternalUrl(updateUrl) != true) {
+        throw new Error();
+      }
+
+      const modalTitle = t("Mobile.Mine.newVersion");
+      const modalContent = versionInfo.length > 0 ? versionInfo : t("Mobile.Mine.newVersionAvailable");
+      setPendingAppStoreUrl(updateUrl);
+      uni.openDialogPage({
+        url: "/pages/mine/components/update-dialog/update-dialog"
+          + `?title=${encodeURIComponent(modalTitle)}`
+          + `&versionInfo=${encodeURIComponent(modalContent)}`
+          + `&storeLink=${encodeURIComponent(updateUrl)}`,
+        animationType: "fade-in",
+      });
+    } catch (error) {
+      console.error("检测更新失败:", error);
+      uni.showToast({
+        title: t("Mobile.Mine.checkUpdateFailed"),
+        icon: "none",
+      });
+    }
+  };
+
+  // #endif
+
+  function openSettings(): void {
+    uni.navigateTo({ url: "/subpackages/pages/settings/settings" });
+  }
+
+  const performLoad = async () => {
+    setCurrentPageNavigationBarTitle();
+    const loggedIn = await hasToken();
+    isLoggedIn.value = loggedIn;
+    if (loggedIn) {
+      fetchUserInfo();
+      fetchCreditsSummary();
+      refreshSystemMessageBadge();
+    } else {
+      userInfo.value = null;
+      myUserIdStr.value = "";
+      resetUserAvatar(defaultAvatar);
+      creditsSummary.value = null;
+      refreshSystemMessageBadge();
+    }
+  };
+
+  const MINE_LOAD_DEBOUNCE_MS = 300;
+
+  function scheduleMineLoad(): void {
+    clearMineLoadTimer();
+    mineLoadTimer = setTimeout(() => {
+      mineLoadTimer = 0;
+      performLoad();
+    }, MINE_LOAD_DEBOUNCE_MS);
+  }
+
+  // tab 页每次显示时刷新登录态与数据；300ms 内离开不发请求
+  onHide(() => {
+    clearMineLoadTimer();
+  });
+
+  onShow(() => {
+    // 清除可能残留的 mask:true loading，避免跨 tab 吞点击（对齐 index.uvue）
+    uni.hideLoading();
+    // 校准原生 tabBar 显隐（自绘模式常隐 / 兜底模式恢复原生栏）
+    // #ifdef APP-IOS
+    // 常驻壳仍覆盖时跳过：避免兜底模式把原生栏 show 到壳上
+    if (
+      isResidentChatVisible() != true &&
+      isResidentChatCoverActive() != true
+    ) {
+      syncNativeTabBarState();
+    }
+    // #endif
+    // #ifndef APP-IOS
+    syncNativeTabBarState();
+    // #endif
+    scheduleMineLoad();
+  });
+</script>
+
+<style lang="scss" scoped>
+  .container {
+    height: 100%;
+    background-color: #f7f7f7;
+  }
+
+  .profile-card {
+    background-color: #ffffff;
+    margin: 12px 12px 0;
+    border-radius: 12px;
+    overflow: hidden;
+
+    .user-card {
+      margin: 0;
+      border-radius: 0;
+    }
+  }
+
+  .profile-card-divider {
+    height: 1px;
+    background-color: #f5f5f5;
+  }
+
+  .points-row {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    padding: 16px;
+  }
+
+  /* 用户卡 */
+  .user-card {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    padding: 16px;
+    background-color: #ffffff;
+    margin: 12px 12px 0;
+    border-radius: 12px;
+
+    .user-avatar {
+      width: 60px;
+      height: 60px;
+      border-radius: 50%;
+      overflow: hidden;
+      flex-shrink: 0;
+      margin-right: 12px;
+      background-color: #f5f5f5;
+
+      .user-avatar-image {
+        width: 100%;
+        height: 100%;
+      }
+    }
+
+    .user-info {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+
+      .user-name {
+        font-size: 18px;
+        font-weight: 600;
+        color: #1a1a1a;
+        margin-bottom: 4px;
+      }
+
+      .user-desc {
+        font-size: 13px;
+        color: #999999;
+      }
+    }
+
+    /* 右侧竖排：二维码图标在上、右箭头在其正下方（卡内两个独立点击区） */
+    .user-side {
+      flex-shrink: 0;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      margin-left: 8px;
+
+      .user-qr-btn {
+        width: 28px;
+        height: 28px;
+        display: flex;
+        flex-direction: row;
+        align-items: center;
+        justify-content: center;
+      }
+
+      .user-card-arrow {
+        font-size: 20px;
+        color: #c0c0c0;
+        font-weight: 300;
+        line-height: 1;
+      }
+    }
+  }
+
+  /* 与语言、系统消息等行的图标槽一致：28px 盒、右边距 12px */
+  .points-card-icon-box {
+    width: 28px;
+    height: 28px;
+    margin-right: 12px;
+    flex-shrink: 0;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .points-card-title {
+    flex: 1;
+    font-size: 15px;
+    font-weight: 500;
+    color: #1a1a1a;
+  }
+
+  .points-card-value {
+    font-size: 15px;
+    color: #8a8a93;
+    margin-right: 4px;
+  }
+
+  .points-card-arrow {
+    font-size: 20px;
+    color: #c0c0c0;
+    font-weight: 300;
+    line-height: 1;
+  }
+
+  /* 卡片组 */
+  .card-group {
+    background-color: #ffffff;
+    border-radius: 12px;
+    margin: 0 12px;
+    overflow: hidden;
+  }
+
+  /* 行项 */
+  .row-item {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    padding: 14px 16px;
+    border-bottom: 1px solid #f5f5f5;
+
+    &:last-child {
+      border-bottom-width: 0;
+    }
+
+    .row-icon-box {
+      width: 28px;
+      height: 28px;
+      margin-right: 12px;
+      display: flex;
+      flex-direction: row;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .row-icon-terminal {
+      border-radius: 8px;
+      background-color: #ece8ff;
+    }
+
+    .terminal-monitor {
+      width: 16px;
+      height: 14px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: flex-end;
+    }
+
+    .terminal-monitor-screen {
+      width: 16px;
+      height: 10px;
+      border-width: 1.5px;
+      border-style: solid;
+      border-color: #7b6cf6;
+      border-radius: 2px;
+    }
+
+    .terminal-monitor-neck {
+      width: 2px;
+      height: 2.5px;
+      background-color: #7b6cf6;
+    }
+
+    .terminal-monitor-base {
+      width: 8px;
+      height: 1.5px;
+      border-radius: 1px;
+      background-color: #7b6cf6;
+    }
+
+    .row-info {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+
+      .row-title {
+        font-size: 15px;
+        font-weight: 500;
+        color: #1a1a1a;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        lines: 1;
+      }
+    }
+
+    .row-arrow {
+      font-size: 20px;
+      color: #c0c0c0;
+      font-weight: 300;
+      line-height: 1;
+      padding-left: 4px;
+    }
+
+    .row-value {
+      font-size: 13px;
+      color: #999999;
+      margin-left: 8px;
+    }
+
+    .row-badge {
+      min-width: 18px;
+      height: 18px;
+      padding: 0 5px;
+      border-radius: 9px;
+      background-color: #ff4d4f;
+      display: flex;
+      flex-direction: row;
+      align-items: center;
+      justify-content: center;
+      margin-right: 4px;
+
+      .row-badge-text {
+        font-size: 11px;
+        font-weight: 600;
+        color: #ffffff;
+        line-height: 18px;
+        text-align: center;
+      }
+    }
+
+    /* 推送通知开关：row-info 已 flex:1，这里只补左侧间距（右缘与其它行箭头对齐口径一致） */
+    .push-switch {
+      margin-left: 8px;
+    }
+  }
+
+  .logout-group {
+    margin-top: 12px;
+  }
+
+  .bottom-space {
+    height: 20px;
+  }
+</style>

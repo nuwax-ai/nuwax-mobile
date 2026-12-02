@@ -1,0 +1,204 @@
+<template>
+  <view class="chat-meeting-invite">
+    <text v-if="from.length > 0" class="chat-meeting-invite__from">{{ from }}</text>
+    <text class="chat-meeting-invite__title">{{ title.length > 0 ? title : t("Mobile.Meeting.infoTitle") }}</text>
+    <view class="chat-meeting-invite__row">
+      <text class="chat-meeting-invite__label">{{ t("Mobile.Meeting.roomNoLabel") }}</text>
+      <text class="chat-meeting-invite__value">{{ roomDisplay }}</text>
+    </view>
+    <view v-if="passcode.length > 0" class="chat-meeting-invite__row">
+      <text class="chat-meeting-invite__label">{{ t("Mobile.Meeting.passcodeLabel") }}</text>
+      <text class="chat-meeting-invite__value">{{ passcode }}</text>
+    </view>
+    <!-- 与 PC 会议邀请卡同口径：通话/会议中先说清为什么此刻点不了，点击再补一句提示 -->
+    <text v-if="busyText.length > 0" class="chat-meeting-invite__busy">{{ busyText }}</text>
+    <view
+      class="chat-meeting-invite__join"
+      :class="inactive || busyText.length > 0 ? 'chat-meeting-invite__join--inactive' : ''"
+      @click.stop="handleJoin"
+    >
+      <text
+        class="chat-meeting-invite__join-text"
+        :class="inactive || busyText.length > 0 ? 'chat-meeting-invite__join-text--inactive' : ''"
+      >
+        {{ status == 2 ? t("Mobile.Meeting.ended") : status == 3 ? t("Mobile.Meeting.roomCancelled") : t("Mobile.Meeting.join") }}
+      </text>
+    </view>
+    <text v-if="hint.length > 0" class="chat-meeting-invite__hint">{{ hint }}</text>
+  </view>
+</template>
+
+<script setup lang="uts">
+  import { computed, onMounted, onUnmounted, ref, watch } from "vue";
+  import { SUCCESS_CODE } from "@/constants/codes.constants";
+  import { apiImMeetingPublicRoomSafe, IM_MEETING_CHANGED_EVENT } from "@/servers/imMeeting";
+  import { apiResCode, apiResData } from "@/utils/apiResponse";
+  import { emptyI18nParams, t as translateFn } from "@/utils/i18n";
+  import { voipRevision } from "@/features/voip/integration";
+  import { MEETING_MEDIA_CHANGED_EVENT } from "@/utils/meeting/meetingMedia";
+  import { meetingBusyKeyForRoom } from "@/utils/meeting/meetingMediaBusy";
+  import eventBus from "@/utils/eventBus";
+
+  const props = defineProps<{
+    from: string;
+    title: string;
+    room: string;
+    roomDisplay: string;
+    passcode: string;
+  }>();
+  const emit = defineEmits<{ (e: "join"): void }>();
+  const status = ref<number>(-1);
+  const inactive = ref<boolean>(false);
+  const hint = ref<string>("");
+  /** 会议媒体状态不是响应式的：靠会议事件戳一下，卡片的忙线文案才会跟着进出会变化。 */
+  const mediaRevision = ref<number>(0);
+  const t = (key: string): string => translateFn(key, emptyI18nParams(), "");
+  /** 忙线原因（空 = 可以加入）：与 PC 卡片一致，先说明状态，不自动挂断用户正在进行的通话。
+   *  ★按房间判定：只有正在开的这场会的卡片显示「你正在会议中」，会话里其余会议卡
+   *  保持「加入会议」（点击仍会被全局忙线拦下并提示）。 */
+  const busyText = computed((): string => {
+    voipRevision.value;
+    mediaRevision.value;
+    const key = meetingBusyKeyForRoom(props.room);
+    return key.length > 0 ? t(key) : "";
+  });
+  // 通话结束后自动收起上一次点击留下的提示，避免卡片一直挂着「请先结束…」。
+  watch(busyText, (): void => { if (busyText.value.length == 0) hint.value = ""; });
+
+  function readStatus(data: UTSJSONObject): number {
+    const raw = data["status"];
+    if (raw == null) return -1;
+    if (typeof raw == "number") return raw as number;
+    const parsed = parseInt(`${raw}`, 10);
+    return isNaN(parsed) ? -1 : parsed;
+  }
+
+  async function loadRoomStatus(): Promise<void> {
+    try {
+      const res = await apiImMeetingPublicRoomSafe(props.room);
+      if (apiResCode(res) != SUCCESS_CODE) return;
+      const raw = apiResData<any>(res);
+      if (raw == null) return;
+      const nextStatus = readStatus(raw as UTSJSONObject);
+      if (nextStatus == 2 || nextStatus == 3) {
+        status.value = nextStatus;
+        inactive.value = true;
+      }
+    } catch (_e) {
+      // 查询失败不推断会议已结束，保留可加入状态，与 PC 卡片一致。
+    }
+  }
+
+  function handleJoin(): void {
+    if (inactive.value) return;
+    if (busyText.value.length > 0) {
+      // 与 PC 一致：不挂断当前通话/会议，只给出明确原因。
+      hint.value = t("Mobile.Meeting.finishCurrentMediaFirst");
+      return;
+    }
+    hint.value = "";
+    emit("join");
+  }
+
+  const onMediaChanged = (_payload: any): void => { mediaRevision.value += 1; };
+  /**
+   * 会议页结束/退出后会广播这条事件。卡片实例在聊天页被子页盖住时不会卸载，
+   * 所以必须主动重查；否则返回聊天页仍停在首次挂载时的“加入会议”。
+   * ★用箭头包装，避免 App-Android 上裸函数引用订阅静默失效（eventBus 既有约束）。
+   */
+  const onMeetingChanged = (_payload: any): void => { loadRoomStatus(); };
+
+  onMounted((): void => {
+    eventBus.on(MEETING_MEDIA_CHANGED_EVENT, onMediaChanged);
+    eventBus.on(IM_MEETING_CHANGED_EVENT, onMeetingChanged);
+    loadRoomStatus();
+  });
+
+  onUnmounted((): void => {
+    eventBus.off(MEETING_MEDIA_CHANGED_EVENT, onMediaChanged);
+    eventBus.off(IM_MEETING_CHANGED_EVENT, onMeetingChanged);
+  });
+</script>
+
+<style lang="scss" scoped>
+  .chat-meeting-invite {
+    min-width: 190px;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .chat-meeting-invite__from {
+    margin-bottom: 2px;
+    font-size: 12px;
+    line-height: 17px;
+    color: #8a8f99;
+  }
+
+  .chat-meeting-invite__title {
+    font-size: 16px;
+    line-height: 23px;
+    font-weight: 600;
+    color: #22212a;
+  }
+
+  .chat-meeting-invite__row {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    margin-top: 8px;
+  }
+
+  .chat-meeting-invite__label {
+    width: 62px;
+    flex-shrink: 0;
+    font-size: 12px;
+    line-height: 18px;
+    color: #8f8f99;
+  }
+
+  .chat-meeting-invite__value {
+    flex: 1;
+    min-width: 0;
+    font-size: 13px;
+    line-height: 18px;
+    color: #22212a;
+  }
+
+  .chat-meeting-invite__busy {
+    margin-top: 10px;
+    font-size: 12px;
+    line-height: 17px;
+    color: #f0a020;
+  }
+
+  .chat-meeting-invite__hint {
+    margin-top: 6px;
+    font-size: 12px;
+    line-height: 17px;
+    color: #8f8f99;
+  }
+
+  .chat-meeting-invite__join {
+    height: 36px;
+    margin-top: 14px;
+    border-radius: 7px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background-color: #111111;
+  }
+
+  .chat-meeting-invite__join--inactive {
+    background-color: #f1f1f3;
+  }
+
+  .chat-meeting-invite__join-text {
+    font-size: 14px;
+    line-height: 20px;
+    color: #ffffff;
+  }
+
+  .chat-meeting-invite__join-text--inactive {
+    color: #8f8f99;
+  }
+</style>

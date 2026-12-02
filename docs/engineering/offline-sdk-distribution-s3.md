@@ -1,5 +1,7 @@
 # 离线 SDK · S3 分发
 
+当前分支的 SDK 选择、独立的本地目录及维护者预演命令见 [分支打包手册](./branch-packaging.md)。以下历史默认路径及 latest 行为适用于独立下载入口和未配置分支 SDK 的 checkout。
+
 > 把 `nuwax-mobile-offline-sdk`（DCloud uni-app x 离线 SDK + 乐鑫配网依赖等）放到 Nuwax S3（MinIO），团队成员一条命令拉取，**方便同事在本机打自定义基座**（不必每人自己找官方包、也不靠 clone 维护者本机 Git）。
 >
 > **本机目录说明**（本地 Git vs S3）：[`nuwax-mobile-offline-sdk/README.md`](../../../nuwax-mobile-offline-sdk/README.md) · [LOCAL-AND-S3.md](../../../nuwax-mobile-offline-sdk/docs/LOCAL-AND-S3.md)  

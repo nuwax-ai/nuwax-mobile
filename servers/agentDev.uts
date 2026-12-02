@@ -13,7 +13,8 @@ import type {
 } from "@/types/interfaces/agent";
 import { ACCESS_TOKEN } from "@/constants/home.constants";
 import { getApiBaseUrl } from "@/constants/config";
-import { COMMON_HEADERS } from "@/constants/common.constants";
+import { applyBearerAuthorization } from "@/utils/authSession";
+import { applyXClientTypeHeader } from "@/utils/appWebViewDetect";
 import { t } from "@/utils/i18n";
 
 // 主页智能体列表接口 - 数据列表查询
@@ -26,43 +27,43 @@ export async function apiHomeCategoryList(): Promise<RequestResponse<any>> {
   return res;
 }
 
-// 获取首页和对话框推荐列表
+// 获取首页和对话框推荐列表（与 PC 对齐：纯 GET 无参数，后台未区分 App 端推荐位）
 export async function apiDisplayRecommendList(): Promise<RequestResponse<any>> {
   const res = await request({
     url: "/api/display/recommend/list",
     method: "GET",
-    data: {
-      forApp: true,
-    },
-    header: {
-      "Content-Type": "application/x-www-form-urlencoded",
-    },
   });
   return res;
 }
 
 // 已发布的智能体详情接口
+// suppressErrorToast：静默兜底场景（如下拉提示语补名称）用，失败不弹全屏提示。
 export async function apiPublishedAgentInfo(
   agentId: number,
   withConversationId: boolean = false,
+  recId: number | null = null,
+  suppressErrorToast: boolean = false,
 ): Promise<RequestResponse<AgentDetailDto>> {
+  const data = new UTSJSONObject();
+  data["withConversationId"] = withConversationId;
+  if (recId != null) data["recId"] = recId;
   const res = await request({
     url: `/api/published/agent/${agentId}`,
     method: "GET",
-    data: {
-      withConversationId,
-    },
+    data,
+    suppressErrorToast: suppressErrorToast,
   });
   return res;
 }
 
 // 查询用户最近使用过的智能体列表
 export async function apiUserUsedAgentList(params: ListParams): Promise<RequestResponse<AgentInfo[]>> {
-  const { size, pageIndex, keyword } = params;
+  const { size, pageIndex, keyword, type } = params;
   // 对关键词进行编码
   const _keyword = keyword != null && keyword != "" ? `&kw=${encodeURIComponent(keyword)}` : "";
+  const _type = type != null && type != "" ? `&type=${encodeURIComponent(type)}` : "";
   const res = await request({
-    url: `/api/user/agent/used/list/${size}?pageIndex=${pageIndex}${_keyword}`,
+    url: `/api/user/agent/used/list/${size}?pageIndex=${pageIndex}${_keyword}${_type}`,
     method: "GET",
   });
   return res;
@@ -122,15 +123,50 @@ export async function apiUserTicketCreate(): Promise<RequestResponse<string>> {
 }
 
 // 查询文件列表。Android Gson 无法实例化 UTS interface，响应必须按动态对象读取。
-export async function apiGetStaticFileList(cId: number): Promise<RequestResponse<any>> {
+// type: file 仅文件、dir 仅目录、all 全部；limit 在类型过滤后截取。不传则不限制。
+export async function apiGetStaticFileList(
+  cId: number,
+  type: string | null = null,
+  limit: number | null = null,
+  relativePath: string | null = null,
+  depth: number | null = 1,
+  recursive: boolean | null = true,
+): Promise<RequestResponse<any>> {
+  const data = new UTSJSONObject();
+  data["cId"] = cId;
+  if (type != null) data["type"] = type;
+  if (limit != null) data["limit"] = limit;
+  if (relativePath != null && relativePath.length > 0) data["relativePath"] = relativePath;
+  if (depth != null) data["depth"] = depth;
+  if (recursive != null) data["recursive"] = recursive;
   const res = await request({
     url: "/api/computer/static/file-list",
     method: "GET",
-    data: {
-      cId,
-    },
+    data,
   });
   return res;
+}
+
+// 会话文件 @ 搜索。与 PC apiSearchFiles 保持相同的有界搜索参数。
+export async function apiSearchFiles(
+  cId: number,
+  kw: string,
+  limit: number = 100,
+): Promise<RequestResponse<any>> {
+  const data = new UTSJSONObject();
+  data["cId"] = cId;
+  data["kw"] = kw;
+  data["type"] = "file";
+  data["customTargetDir"] = "";
+  data["relativePath"] = "";
+  data["limit"] = limit;
+  data["maxVisit"] = 20000;
+  data["timeoutMs"] = 2000;
+  return await request({
+    url: "/api/computer/static/search-files",
+    method: "GET",
+    data,
+  });
 }
 
 /**
@@ -170,12 +206,12 @@ export async function apiDownloadAllFiles(cId: number): Promise<DownloadAllFiles
   // #ifdef H5 || WEB
   // H5 环境：直接使用 uni.request 获取完整响应
   const accessToken = uni.getStorageSync(ACCESS_TOKEN);
-  const header: any = {
-    // ...COMMON_HEADERS,
-  };
-  if (Boolean(accessToken)) {
-    header["Authorization"] = `Bearer ${accessToken}`;
-  }
+  const header = new UTSJSONObject();
+  applyBearerAuthorization(
+    header,
+    accessToken != null ? `${accessToken}` : null,
+  );
+  applyXClientTypeHeader(header);
 
   return new Promise((resolve, reject) => {
     uni.request({

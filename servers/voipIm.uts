@@ -1,0 +1,74 @@
+/** nuwax-im feat-video-meeting 的一对一电话适配；会议 API 仅用作底层 RTC 房间。 */
+import request from "@/servers/useRequest";
+import { apiImConvDetail, apiImContacts, apiImWhoami, getImDeviceId, imDevicePlatform } from "@/servers/im";
+import { apiResCode, apiResData } from "@/utils/apiResponse";
+import { getImSessionStamp } from "@/utils/im/imSessionScope";
+import { callFailure } from "@/features/voip/callErrors";
+
+export async function imVoipCapabilities(convId: string): Promise<UTSJSONObject> {
+  const response = await apiImConvDetail(convId, "", true, true);
+  const data = apiResData<UTSJSONObject>(response) as UTSJSONObject | null;
+  if (apiResCode(response) != "0000" || data == null) throw callFailure("CALL_SERVICE_UNAVAILABLE");
+  // ★★与智能体的单聊一期只有音频（对齐 PC 2026-11-30）：代理侧只创建 LocalAudioTrack，
+  // 拨号协议收到 mediaType=video 直接回 CALL_UNSUPPORTED_MEDIA 且不静默降级
+  // （否则被叫接起来发现没有画面）⇒ 这里给智能体只放 audio，video 恒 false。
+  // 判据与页面 isAgentP2p / 合规提示同源：会话详情的对端主体类型是权威值，
+  // 联系人里命中的非真人主体作补充（智能体常常不在通讯录里）。
+  const peerId = `${data["peerUserId"] ?? ""}`;
+  const peerSubjectType = `${data["peerSubjectType"] ?? "1"}`;
+  const contacts = apiResData<UTSJSONObject>(await apiImContacts()) as UTSJSONObject | null;
+  const items = contacts != null ? contacts["items"] as UTSJSONObject[] | null : null;
+  let contactFound = false;
+  let contactIsHuman = false;
+  let contactIsAgent = false;
+  let contactAvatar = "";
+  if (items != null) {
+    for (let i = 0; i < items.length; i++) {
+      if (`${items[i]["userId"] ?? ""}` == peerId) {
+        contactFound = true;
+        const contactSubjectType = `${items[i]["subjectType"] ?? ""}`;
+        contactIsHuman = contactSubjectType == "1";
+        // 未返回主体类型不能当成智能体；只接受服务端明确给出的非真人类型。
+        contactIsAgent = contactSubjectType.length > 0 && contactSubjectType != "1";
+        contactAvatar = `${items[i]["avatar"] ?? ""}`.trim();
+        break;
+      }
+    }
+  }
+  const me = apiResData<UTSJSONObject>(await apiImWhoami()) as UTSJSONObject | null;
+  const callerId = me != null ? `${me["userId"] ?? ""}` : "";
+  const callerDisplayName = me != null ? `${me["displayName"] ?? me["userId"] ?? ""}` : "";
+  const isAgentPeer = peerSubjectType != "1" || (contactFound && contactIsAgent);
+  const human = contactFound && contactIsHuman;
+  const peerOk = callerId.length > 0 && peerId.length > 0 && peerId != callerId &&
+    `${data["convType"] ?? ""}` == "1" && peerId != "1999999999999";
+  const enabled = peerOk && (human || isAgentPeer);
+  const peerAvatar = `${data["peerAvatar"] ?? ""}`.trim();
+  return { enabled, audio: enabled, video: enabled && human, agent: isAgentPeer, callerId, callerDisplayName, peerId, peerName: `${data["peerName"] ?? peerId}`,
+    peerAvatar: peerAvatar.length > 0 ? peerAvatar : contactAvatar } as UTSJSONObject;
+}
+
+export async function createImVoipCall(convId: string, mediaType: string, callId: string): Promise<UTSJSONObject> {
+  const stamp = getImSessionStamp();
+  const caps = await imVoipCapabilities(convId);
+  if (stamp != getImSessionStamp()) throw callFailure("CALL_SESSION_CHANGED");
+  if (caps[mediaType] !== true || `${caps["callerId"] ?? ""}`.length == 0) throw callFailure("CALL_MEDIA_UNSUPPORTED");
+  // ★房间名必须与 PC / 旧链路同形（`im-<convId前32>-<t36>-<rand>`，见 utils/im/imCallSession.uts）：
+  // 智能体侧靠这条通话邀请把房间和会话对上；`call-<callId>` 这种自造格式在 PC 上没出现过，
+  // 真机实测「人拨智能体」会一直停在呼叫中。
+  const now = Date.now();
+  const rand = Math.floor(Math.random() * 100000000).toString(36);
+  const roomName = "im-" + convId.substring(0, 32) + "-" + now.toString(36) + "-" + rand;
+  const response = await request({ url: "/api/instant-message/meetings/rtc/rooms", method: "POST", suppressErrorToast: true,
+    data: { name: roomName, maxParticipants: 2, emptyTimeoutSeconds: 120, platform: imDevicePlatform(), deviceId: getImDeviceId() } });
+  if (stamp != getImSessionStamp()) throw callFailure("CALL_SESSION_CHANGED");
+  if (`${(response as UTSJSONObject)["code"] ?? ""}` != "0000") throw callFailure("CALL_SERVICE_UNAVAILABLE");
+  // 与 PC 保持同一顺序：先由本机加入 RTC，再由原生媒体层发送邀请。
+  // 智能体收到邀请后会立即进房；若在本机入房前提前发送，它可能进入空房后退出，
+  // 而服务端 clientMsgId 幂等又会阻止二次消息重新唤醒，最终界面永久停在“呼叫中”。
+  return { protocol: "im-voip-v1", callId, roomName, msgId: "", convId, version: 1, state: "ringing", mediaType,
+    callerId: `${caps["callerId"]}`, callerDeviceId: getImDeviceId(), calleeId: `${caps["peerId"]}`,
+    callerDisplayName: `${caps["callerDisplayName"]}`, calleeDisplayName: `${caps["peerName"]}`,
+    calleeAvatar: `${caps["peerAvatar"] ?? ""}`,
+    acceptedDeviceId: "", expiresAt: Date.now() + 60000 } as UTSJSONObject;
+}

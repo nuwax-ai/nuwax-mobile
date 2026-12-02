@@ -14,10 +14,13 @@ import {
   getVoxBaseUrl,
 } from "../constants/config";
 import {
+  IM_AUTH_REDIRECT,
+  IM_TOKEN_INVALID,
   REDIRECT_LOGIN,
   SUCCESS_CODE,
   USER_NO_LOGIN,
 } from "@/constants/codes.constants";
+import { applyBearerAuthorization, bootstrapH5AccessTokenFromUrl } from "@/utils/authSession";
 
 // #ifdef H5 || WEB
 import {
@@ -32,176 +35,45 @@ import {
   LOGIN_PAGE_PATH,
   LOGIN_WEIXIN_PAGE_PATH,
   redirectToLoginOnce,
+  canRequestNativeLogin,
 } from "@/utils/authNavigation";
 import { orObject, orString } from "@/utils/utsCoalesce";
+import { applyXClientTypeHeader } from "@/utils/appWebViewDetect";
+import { getLocalFallback } from "@/constants/i18n.local.constants";
+import { hasAppPrivacyConsent } from "@/utils/appPrivacyConsent";
+import { localText } from "@/utils/i18nLocalText";
+// #ifdef APP-ANDROID || APP-IOS || APP-HARMONY
+import { runAuthKickSideEffect } from "@/utils/authKickSideEffects";
+// #endif
+
+let lastErrorToastAt = 0;
+let lastErrorToastMessage = "";
+
+function showRequestErrorToast(message: string): void {
+  if (message.length == 0) return;
+  const now = Date.now();
+  if (now - lastErrorToastAt < 500 || (message == lastErrorToastMessage && now - lastErrorToastAt < 2500)) return;
+  lastErrorToastAt = now;
+  lastErrorToastMessage = message;
+  try {
+    uni.showToast({ title: message, icon: "none", duration: 2500 });
+  } catch (_error) {
+    // 提示失败不能改变请求 Promise 的返回/拒绝行为。
+  }
+}
 
 // 请求/响应日志开关：开发环境(HBuilderX 运行=development)自动开，发行打包(NODE_ENV=production，如打 APK)自动关
 // const ENABLE_REQUEST_LOG = process.env.NODE_ENV !== "production";
 
-/**
- * 规范化 cookie 票据值：尝试 URL 解码 + 去 Bearer 前缀（与 speechToken.normalizeAccessToken 对齐）。
- */
-function normalizeTicketValue(value: string): string {
-  let v = value;
-  try {
-    const decoded = decodeURIComponent(v);
-    if (decoded != null) {
-      v = decoded;
-    }
-  } catch (_eDecode) {
-    // JWT 等未编码值时 decodeURIComponent 可能抛错：原样保留
-  }
-  if (v.startsWith("Bearer ")) {
-    v = v.substring(7);
-  }
-  return v;
-}
-
-/** 从一条 Set-Cookie 指令中提取 ticket 值（形如 ticket=xxx; Path=/; HttpOnly；无则空串） */
-function extractTicketFromSetCookie(setCookieStr: string): string {
-  if (setCookieStr == null || setCookieStr.length == 0) {
-    return "";
-  }
-  // 只取第一个分号前（name=value），避免 Expires 等属性值里的分号干扰
-  const segEnd = setCookieStr.indexOf(";");
-  const nameValue = segEnd >= 0 ? setCookieStr.substring(0, segEnd) : setCookieStr;
-  const eq = nameValue.indexOf("=");
-  if (eq < 0) {
-    return "";
-  }
-  const name = nameValue.substring(0, eq).trim();
-  if (name != "ticket") {
-    return "";
-  }
-  return normalizeTicketValue(nameValue.substring(eq + 1).trim());
-}
-
-/**
- * 从 header 的 Set-Cookie 字段提取 ticket 值。
- * okhttp 会把多个 Set-Cookie 聚合为逗号分隔的一个字符串，而 cookie 属性值（Expires 等）
- * 自身也可能含逗号，不能按逗号切分还原；直接在整个串里扫描 "ticket=" 更稳。
- * JWT 值不含 ; / , / 空格，可安全截取到第一个分隔符。
- */
-function extractTicketFromSetCookieHeader(headerValue: string): string {
-  if (headerValue == null || headerValue.length == 0) {
-    return "";
-  }
-  const needle = "ticket=";
-  let searchFrom = 0;
-  while (true) {
-    const idx = headerValue.indexOf(needle, searchFrom);
-    if (idx < 0) {
-      return "";
-    }
-    // 须是独立 cookie 名（前面为串首、空格或分号），避免 x_ticket= 等子串误命中
-    const before = idx == 0 ? ";" : headerValue.charAt(idx - 1);
-    if (before == ";" || before == " ") {
-      const start = idx + needle.length;
-      let end = start;
-      while (end < headerValue.length) {
-        const ch = headerValue.charAt(end);
-        if (ch == ";" || ch == "," || ch == " ") {
-          break;
-        }
-        end++;
-      }
-      return normalizeTicketValue(headerValue.substring(start, end));
-    }
-    searchFrom = idx + needle.length;
-  }
-}
-
-/** H5：从 document.cookie 读 ticket（仅非 HttpOnly 可读） */
-// #ifdef H5 || WEB
-function readDocumentCookieTicket(): string {
-  try {
-    const raw = document.cookie;
-    if (raw == null || raw.length == 0) {
-      return "";
-    }
-    const parts = raw.split(";");
-    const prefix = "ticket=";
-    for (let i = 0; i < parts.length; i++) {
-      let part = parts[i];
-      while (part.length > 0 && part.charAt(0) == " ") {
-        part = part.substring(1);
-      }
-      if (part.indexOf(prefix) == 0) {
-        return normalizeTicketValue(part.substring(prefix.length));
-      }
-    }
-  } catch (_e) {
-    // ignore
-  }
-  return "";
-}
-// #endif
-
-/**
- * 登录票据（ticket）同步：把响应/环境里的 ticket 写入本地 token（ACCESS_TOKEN）。
- * 优先级：
- * 1. 响应 Set-Cookie（App 端 res.cookies 是 uni-app x 官方解析数组，每条一项）
- * 2. document.cookie（H5 端：Set-Cookie 响应头属浏览器禁用头不暴露给 JS，
- *    同源下浏览器已自动写入，直接从 cookie 读即可）
- * 未取得 ticket 时保持原 token 不动。
- */
-function syncTicketToLocalToken(
-  resHeader: UTSJSONObject | null,
-  setCookies: Array<string> | null,
-): void {
-  // #ifdef APP
-  // 1. 优先：响应 header 里的 Set-Cookie（原始头；key 大小写不确定，两个写法都试）
-  try {
-    if (resHeader != null) {
-      let setCookieRaw = resHeader["Set-Cookie"];
-      if (setCookieRaw == null) {
-        setCookieRaw = resHeader["set-cookie"];
-      }
-      if (setCookieRaw != null) {
-        // Set-Cookie 存在但里面没有 ticket 时返回空，不会误写
-        const ticket = extractTicketFromSetCookieHeader(`${setCookieRaw}`);
-        if (ticket.length > 0) {
-          uni.setStorageSync(ACCESS_TOKEN, ticket);
-          return;
-        }
-      }
-    }
-  } catch (_e) {
-    // ignore
-  }
-  // 2. 兜底：res.cookies（uni-app x 官方 Set-Cookie 解析数组，每条一项；
-  //    若 uni-app x 已把 Set-Cookie 从 header 剥离交给 CookieManager，此路兜上）
-  try {
-    if (setCookies != null && setCookies.length > 0) {
-      for (let i = 0; i < setCookies.length; i++) {
-        const ticket = extractTicketFromSetCookie(`${setCookies[i]}`);
-        if (ticket.length > 0) {
-          uni.setStorageSync(ACCESS_TOKEN, ticket);
-          return;
-        }
-      }
-    }
-  } catch (_e) {
-    // ignore
-  }
-  // #endif
-  // #ifdef H5 || WEB
-  // H5：Set-Cookie 响应头属浏览器禁用头不暴露给 JS，同源下浏览器已自动写入，直接从 cookie 读
-  try {
-    const ticket = readDocumentCookieTicket();
-    if (ticket.length > 0) {
-      uni.setStorageSync(ACCESS_TOKEN, ticket);
-      return;
-    }
-  } catch (_e) {
-    // ignore
-  }
-  // #endif
-}
-
 // 微信小程序：request
 // 参数/返回值均用 any：Android 运行时对象字面量与响应体均为 UTSJSONObject，禁止 interface 强转
 export default function request(options: any): Promise<any> {
+  // Android 未同意时不发送业务请求，包括持有旧登录 token 的升级用户。
+  if (!hasAppPrivacyConsent()) {
+    return new Promise<any>((_resolve, reject) => {
+      reject(new Error(localText("Mobile.Auth.privacyConsentRequired")));
+    });
+  }
   // Android: 调用方传入的对象字面量运行时为 UTSJSONObject，禁止 options.xxx interface 属性访问
   // （Kotlin 会生成 RequestOptions.getData() 等虚调用，UTSJSONObject 未实现该接口 → IncompatibleClassChangeError）
   const opts = options as UTSJSONObject;
@@ -209,6 +81,8 @@ export default function request(options: any): Promise<any> {
   const url = urlVal != null ? `${urlVal}` : "";
   const methodVal = opts["method"];
   const method = methodVal != null ? `${methodVal}` : "POST";
+  const authReturnRaw = opts["authReturnUrl"];
+  const authReturnUrl = authReturnRaw != null ? `${authReturnRaw}` : "";
   const dataVal = opts["data"];
   // Android: uni.request 的 data 只能是 UTSJSONObject 或 string。
   // 自定义 class（如 SquarePublishedListParams）在小程序可直接序列化，Android 会发畸形 body 导致接口报错。
@@ -238,6 +112,15 @@ export default function request(options: any): Promise<any> {
   const baseUrl = baseUrlRaw != null ? `${baseUrlRaw}` : getApiBaseUrl();
   const skipAuthRaw = opts["skipAuth"];
   const skipAuth = skipAuthRaw == true;
+  // 已由业务层提示的操作或后台请求，可关闭默认错误 Toast。
+  const suppressErrorToast = opts["suppressErrorToast"] == true ||
+    url.includes("/api/notify/event/collect/batch") ||
+    url.includes("/api/i18n/lang/list") ||
+    url.includes("/api/i18n/query") ||
+    url.includes("/api/tenant/config");
+  // #ifdef H5 || WEB
+  bootstrapH5AccessTokenFromUrl();
+  // #endif
   const accessToken = uni.getStorageSync(ACCESS_TOKEN);
   const accessTokenOriginRaw = uni.getStorageSync(ACCESS_TOKEN_ORIGIN);
   const accessTokenOrigin = accessTokenOriginRaw != null ? `${accessTokenOriginRaw}` : "";
@@ -261,23 +144,12 @@ export default function request(options: any): Promise<any> {
     }
   }
 
-  // 根据客户端平台条件动态添加 X-Client-Type Header ("ios" / "android")
-  // #ifdef APP-IOS
-  header["X-Client-Type"] = "ios";
-  // #endif
-  // #ifdef APP-ANDROID
-  header["X-Client-Type"] = "android";
-  // #endif
-  if (!skipAuth && tokenMatchesOrigin && accessToken != null && accessToken != "") {
-    // #ifdef H5 || WEB
-    if (process.env.NODE_ENV === "development") {
-      header["Authorization"] = `Bearer ${accessToken}`;
-    }
-    // #endif
-
-    // #ifdef MP-WEIXIN || APP
-    header["Authorization"] = `Bearer ${accessToken}`;
-    // #endif
+  // 统一识别头：原生 App ios/android/harmony；小程序 mp-weixin；
+  // 浏览器 H5 为 h5；App 内嵌 H5 与宿主同值（ios/android/harmony）。
+  applyXClientTypeHeader(header);
+  // App / 小程序 / H5 开发 / App 内嵌 H5 → Bearer；浏览器 H5 生产仍走 Cookie ticket
+  if (!skipAuth && tokenMatchesOrigin) {
+    applyBearerAuthorization(header, accessToken != null ? `${accessToken}` : null);
   }
 
   // uEnvProd
@@ -303,16 +175,6 @@ export default function request(options: any): Promise<any> {
     // servers/vox/* 均显式传入 baseUrl: VOX_BASE_URL，主站接口不传，故以「调用方是否显式指定」区分。
     const isVox = baseUrlRaw != null && baseUrl == getVoxBaseUrl();
     const logTag = isVox ? "[VoxReq]" : "[ApiReq]";
-    const hasToken = accessToken != null && accessToken != "";
-    let reqBodyStr = "";
-    if (requestData != null && typeof requestData != "string") {
-      const s = JSON.stringify(requestData);
-      reqBodyStr = s != null ? s : "";
-    } else if (typeof requestData == "string") {
-      reqBodyStr = requestData as string;
-    }
-    const reqBodyLog = reqBodyStr != "" ? reqBodyStr.replace(/"(deviceSecret|signature|password|accessToken|token)"\s*:\s*"[^"]*"/g, '"$1":"***"') : "(empty)";
-    // if (ENABLE_REQUEST_LOG) console.log(`${logTag} → ${method} ${fullUrl} | token=${hasToken ? "yes" : "no"} | body=${reqBodyLog}`);
     uni.request<UTSJSONObject>({
       url: fullUrl,
       method: method,
@@ -320,69 +182,142 @@ export default function request(options: any): Promise<any> {
       data: requestData as any,
       timeout: timeoutNum,
       header: header,
+      // #ifdef H5 || WEB || APP-HARMONY
+      // H5 默认 JSON.parse 会损失 int64 精度；鸿蒙 uni-network 遇到空串、HTML 等非
+      // JSON 正文时会在 success/fail 之前直接抛 Invalid Token。统一先取文本，再由
+      // success 里的 parseJsonKeepInt64 做格式预检和安全解析。
+      dataType: "text",
+      // #endif
+      // #ifdef APP-IOS || APP-ANDROID
+      // App 端运行时会无视 <string> 泛型与 dataType "text"，仍把 JSON 预解析成对象：
+      // >2^53 的雪花号（convId/msgId 等）在 Number→string 转换时即已按 17 位有效
+      // 数字舍入（…8256→…8260 → 后端报 IM_20103），事后无法恢复——只能按原始字节
+      // 返回（iOS 2026-09-21、Android 2026-09-23 真机均验证 responseType
+      // "arraybuffer" 生效；取回字节后两端的解码/改写路径分叉，见 success 内注释）。
+      responseType: "arraybuffer",
+      // #endif
       success: (res) => {
-        // 登录票据同步：优先从响应 Set-Cookie 提取 ticket 写入本地 token（ACCESS_TOKEN），
-        // 无 Set-Cookie 时退回 document.cookie（H5 端 Set-Cookie 头不暴露给 JS，浏览器已自动写入）。
-        // #ifdef APP
-        // res.header 类型为 any，须断言为 UTSJSONObject（UTS 不允许 any → UTSJSONObject? 隐式传参）
-        syncTicketToLocalToken(res.header as UTSJSONObject, res.cookies);
+        // 登录态（ACCESS_TOKEN）不再从响应 Set-Cookie 同步：登录/内嵌注入即权威，cookie 轮换不得覆盖
+        // （防止进入聊天页时带入被服务端 cookie 轮换淘汰的旧 token → 4010 弹登录）。
+        // App 端（iOS/Android）：res.data 为 ArrayBuffer（见上方 responseType），按字节防精度解析；
+        // 万一运行时不认 responseType 按对象/文本返回，instanceof 不中则直通（下方字符串兜底）。
+        // Android 直通对象时禁止 JSON.parse<T> 或强转为 interface（UTSJSONObject 宽松取值）
+        let responseData: any | null = res.data as any | null;
+        // #ifdef APP-IOS || APP-ANDROID
+        if (responseData instanceof ArrayBuffer) {
+          const abBuffer = responseData;
+          // iOS：单遍「UTF-8 解码 + 防精度改写」（parseArrayBufferKeepInt64，Swift
+          //   String 追加摊还 O(1)，真机验证流畅）。
+          // Android：勿走 parseArrayBufferKeepInt64 —— UTS→Kotlin 的 String 不可变，
+          //   逐字符 out += 每次整串拷贝（O(n²)）且每字节一次小对象分配，大响应在
+          //   主线程 GC 风暴直接卡死/ANR（2026-09-24 真机：切 tab 长加载后冻结；
+          //   iOS 同代码无此问题）。改 native TextDecoder 线性一次解码，防精度改写
+          //   复用 parseJsonKeepInt64（hasLossyIntLiteral 预检，绝大多数响应零改写）。
+          //   同因先例：utils/utf8.uts（App 端解码即为此用的 TextDecoder）。
+          // #ifdef APP-IOS
+          const text = parseArrayBufferKeepInt64(abBuffer);
+          // #endif
+          // #ifdef APP-ANDROID
+          const text = decodeArrayBufferText(abBuffer);
+          // #endif
+          if (text.length == 0) {
+            responseData = null; // 空正文：走下方空对象兜底（204 等）
+          } else {
+            // 禁止 JSON.parse(text)：401/502 网关常返回 Unauthorized / HTML。
+            // Android Gson 抛 JsonSyntaxException，UTS catch 拦不住。
+            // parseJsonKeepInt64 先按首尾字符预检，非对象/数组原文返回。
+            responseData = parseJsonKeepInt64(text);
+          }
+        }
         // #endif
-        // #ifndef APP
-        syncTicketToLocalToken(null, null);
+        // #ifdef H5 || WEB || APP-HARMONY || APP-IOS || APP-ANDROID
+        // H5 / 鸿蒙：dataType 已传 "text"，res.data 是原始文本。合法 JSON 在这里
+        // 解析，非 JSON 正文保持字符串，避免运行时解析器在业务回调前直接抛错。
+        // App 端：正常走上方字节分支；万一运行时按文本返回（非 arraybuffer 的兜底
+        // 路径），同样经 parseJsonKeepInt64 保精度。若已返回对象则直通，行为不变。
+        if (typeof responseData == "string") {
+          try {
+            responseData = parseJsonKeepInt64(`${responseData}`);
+          } catch (_e) {
+            responseData = res.data; // 非 JSON 响应（如网关 HTML 错误页）保持字符串，与默认兜底一致
+          }
+        }
         // #endif
-        // res.data 已是 UTSJSONObject，禁止 JSON.parse<T> 或强转为 interface
-        const responseData = res.data;
-        const respObj = responseData != null ? (responseData as UTSJSONObject) : null;
+        const respObj = responseData instanceof UTSJSONObject
+          ? (responseData as UTSJSONObject)
+          : null;
+        // Harmony Promise 的 Any 为非空类型；204/空正文不能直接 `null as any`，
+        // 否则会在 resolve 前触发 Kotlin ClassCastException/NPE。空正文统一回落为空对象。
+        const resolvedResponseData: any = responseData != null
+          ? (responseData as any)
+          : (new UTSJSONObject() as any);
         const codeVal = respObj != null ? respObj["code"] : null;
         const code = codeVal != null ? `${codeVal}` : null;
         const msgVal = respObj != null ? respObj["message"] : null;
         const errorMessage = msgVal != null ? `${msgVal}` : "";
-        let respBodyStr = "";
-        if (respObj != null) {
-          const s = JSON.stringify(respObj);
-          respBodyStr = s != null ? s : "";
-        }
-        // 脱敏：deviceSecret/signature/password/token 等敏感字段值替换为 ***，禁止日志/埋点泄露
-        respBodyStr = respBodyStr.replace(/"(deviceSecret|signature|password|accessToken|token)"\s*:\s*"[^"]*"/g, '"$1":"***"');
-        // 响应体截断，避免长列表刷屏
-        const respPreview = respBodyStr.length > 800 ? respBodyStr.substring(0, 800) + "…(truncated)" : respBodyStr;
-        // if (ENABLE_REQUEST_LOG) console.log(`${logTag} ← ${method} ${fullUrl} | http=${res.statusCode} | code=${code != null ? code : "null"} | msg=${errorMessage} | data=${respPreview != "" ? respPreview : "(empty)"}`);
         // UTS→Kotlin: `===` 引用相等，业务码比较一律 `==`。
 
         // 登录跳转豁免接口：batch 事件上报、多语言列表、租户配置信息。
         // 后两者是登录页挂载即调的游客接口，若参与踢登录页会在登录页自身形成
         // 「挂载→请求返回鉴权码→踢登录页→再挂载」的重定向循环；调用方按非成功码自行处理即可。
+        // 设备注销 DELETE（/devices/ 带 id 段，注册 POST 无尾斜杠不会误中）：
+        // fire-and-forget 清理调用，常带上一会话已失效的旧凭证 → 401 属预期；
+        // 若参与踢登录，重登成功瞬间会被这条迟到响应拽回登录页（2026-10-21 实测卡登录）。
         const isAuthKickExemptUrl = url != null &&
           (url.includes("/api/notify/event/collect/batch") ||
             url.includes("/api/i18n/lang/list") ||
-            url.includes("/api/tenant/config"));
+            url.includes("/api/tenant/config") ||
+            url.includes("/api/instant-message/devices/"));
+        // IM_10401/IM_10402 走下方踢登录分支（清登录态 + 跳登录页），不在这 toast：
+        // 否则用户看到「token 无效或已过期」后停在已失效的页面上，没有出路
+        if (!suppressErrorToast && !(opts["suppressNotFoundToast"] == true && res.statusCode == 404) &&
+            code != USER_NO_LOGIN && code != REDIRECT_LOGIN &&
+            code != IM_TOKEN_INVALID && code != IM_AUTH_REDIRECT &&
+            ((code != null && code != SUCCESS_CODE) || res.statusCode >= 400)) {
+          const fallback = getLocalFallback(currentLang, "Mobile.Common.operationFailed");
+          const message = errorMessage.trim();
+          showRequestErrorToast(message.length > 0 ? message : fallback);
+        }
+
         // vox 网关未登录响应不踢主站登录态（可能未实现主站 token 校验代理，避免误清 storage）
         const isVoxUrl = isVox;
-        if (isAuthKickExemptUrl) {
-          resolve(responseData as any);
-        } else if (code == USER_NO_LOGIN && !isVoxUrl) {
-          // 用户未登录，跳转到登录页
+        if (isAuthKickExemptUrl || opts["suppressAuthRedirect"] == true) {
+          resolve(resolvedResponseData);
+        } else if ((code == USER_NO_LOGIN || code == IM_TOKEN_INVALID) && !isVoxUrl) {
+          // 用户未登录（4010）或 IM 网关判 token 无效/过期（IM_10401，HTTP 401），跳转到登录页。
+          // ★IM_10401 与 4010 同语义：重新登录是唯一解。聊天页初始化链全是 IM 接口
+          //   （主站接口才会回 4010），此前它只走通用错误 toast，token 过期用户被晾在
+          //   空会话页无路可走。仅这两个码踢登录：IM_10403 账号停用是「重登也修不好」，
+          //   IM_10503 认证服务不可用是可重试瞬态，踢了都会造成误伤，维持原 toast。
           // 仅在本地确实存有登录态时才清缓存：游客冷启动时多个接口都会返回 4010，
           // 无条件 clearStorage 会把 i18n 文案与租户配置缓存一并清掉，登录页文案/站点名
           // 先落默认值再被接口刷新，直观表现就是闪烁。
           const hadToken = accessToken != null && `${accessToken}`.length > 0;
           if (hadToken) {
+            // #ifdef APP-ANDROID || APP-IOS || APP-HARMONY
+            // 解绑推送并清通知。不 await：失败或未完成都不拦住下面的清态和跳登录页。
+            runAuthKickSideEffect();
+            // #endif
             uni.setStorageSync(ACCESS_TOKEN, ""); // 清空token【兼容鸿蒙系统】
             clearStoragePreservingApiBaseUrl(); // 清空业务缓存，保留企业域名
           }
           // 并发/连续多个接口返回 4010 时，跳转由 redirectToLoginOnce 去重，
           // 已在登录页则完全不再 reLaunch，避免登录页被反复重建。
           // #ifdef H5 || WEB || APP
-          redirectToLoginOnce(LOGIN_PAGE_PATH);
+          redirectToLoginOnce(LOGIN_PAGE_PATH, authReturnUrl);
           // #endif
           // #ifdef MP-WEIXIN
           redirectToLoginOnce(LOGIN_WEIXIN_PAGE_PATH);
           // #endif
-          resolve(responseData as any);
-        } else if (code == REDIRECT_LOGIN) {
-          // 重定向到登录页
+          resolve(resolvedResponseData);
+        } else if (code == REDIRECT_LOGIN || code == IM_AUTH_REDIRECT) {
+          // 重定向到登录页（4011 或 IM 网关 IM_10402：平台要求跳 message 指定地址登录）
           // 与 4010 分支同理：本地没有登录态时不清缓存（否则会连带清掉 i18n/租户配置缓存）
           if (accessToken != null && `${accessToken}`.length > 0) {
+            // #ifdef APP-ANDROID || APP-IOS || APP-HARMONY
+            // 同 4010：只发起解绑，不根据结果决定是否跳登录页。
+            runAuthKickSideEffect();
+            // #endif
             uni.setStorageSync(ACCESS_TOKEN, ""); // 清空token【兼容鸿蒙系统】
             clearStoragePreservingApiBaseUrl(); // 清空业务缓存，保留企业域名
           }
@@ -393,14 +328,14 @@ export default function request(options: any): Promise<any> {
             // #ifdef H5 || WEB || APP
             // 如果url在登录白名单地址中，则不跳转到登录页
             if (LOGIN_WHITELIST_URL.includes(url)) {
-              resolve(responseData as any);
+              resolve(resolvedResponseData);
               resolvedEarly = true;
             } else {
               redirectUrl = errorMessage.replace(
                 "/login",
                 LOGIN_PAGE_PATH,
               );
-              redirectToLoginOnce(redirectUrl);
+              redirectToLoginOnce(redirectUrl, authReturnUrl);
             }
             // #endif
 
@@ -428,7 +363,11 @@ export default function request(options: any): Promise<any> {
             // #endif
           } else {
             // #ifdef H5 || WEB
-            window.location.href = errorMessage;
+            if (canRequestNativeLogin()) {
+              redirectToLoginOnce(LOGIN_PAGE_PATH);
+            } else {
+              window.location.href = errorMessage;
+            }
             // #endif
             // #ifdef MP
             handleExternalLink(errorMessage);
@@ -436,19 +375,19 @@ export default function request(options: any): Promise<any> {
             // #ifdef APP
             // APP 端无法也无需跳 H5 登录 URL：登录态已在上方清理，
             // 这里必须回到原生登录页，否则用户停留在已清态的页面上（无任何跳转）。
-            redirectToLoginOnce(LOGIN_PAGE_PATH);
+            redirectToLoginOnce(LOGIN_PAGE_PATH, authReturnUrl);
             // #endif
           }
           if (!resolvedEarly) {
-            resolve(responseData as any);
+            resolve(resolvedResponseData);
           }
         } else {
-          resolve(responseData as any);
+          resolve(resolvedResponseData);
         }
       },
       fail: (error: any) => {
         console.error(`${logTag} ✕ ${method} ${fullUrl} | 网络/请求失败:`, error);
-        // 网络错误或其他错误，也返回错误信息
+        // 网络错误或其他错误，也返回错误信息（不 toast，静默 reject 由调用方决定提示）
         reject(error);
       },
     });
@@ -480,11 +419,13 @@ export function createSSEConnection<T = any>(options: SSEOptions<T>) {
     const headers = new UTSJSONObject(COMMON_HEADERS);
     headers["Content-Type"] = "application/json";
     headers["Accept-Language"] = currentLang;
+    applyXClientTypeHeader(headers);
     if (options.headers != null) {
       const optHeaders = options.headers as UTSJSONObject;
-      const headerKeys = Object.keys(optHeaders);
+      const headerKeys = UTSJSONObject.keys(optHeaders);
       for (let hi = 0; hi < headerKeys.length; hi++) {
-        headers[headerKeys[hi]] = optHeaders[headerKeys[hi]];
+        const hk = headerKeys[hi];
+        headers[hk] = optHeaders[hk];
       }
     }
     if (fragment != null && fragment != "") {
@@ -501,26 +442,30 @@ export function createSSEConnection<T = any>(options: SSEOptions<T>) {
       openWhenHidden: true,
       onopen: async (response: any) => {
         if (response.status >= 400) {
-          throw new Error(
-            String(response.statusText != null ? response.statusText : String(response.status != null ? response.status : 0)),
-          );
+          throw new Error(`http_${response.status}`);
+        }
+        if (!response.headers.get("content-type")?.startsWith("text/event-stream")) {
+          throw new Error("invalid_content_type");
         }
         if (options.onOpen != null) {
           options.onOpen(response);
         }
       },
       onmessage: (event: EventSourceMessage) => {
+        const payload = event.data.trim();
+        if (payload.length == 0) return;
+        if (payload == "[DONE]") {
+          options.onMessage(payload);
+          return;
+        }
+        let data: T | null;
         try {
-          const data = event.data != null ? (JSON.parse(event.data) as T) : null;
-          if (data !== null) {
-            options.onMessage(data);
-          }
-        } catch (error) {
-          const errMsg = error != null ? String(error) : "Unknown error";
-          const normalizedError = new Error(errMsg);
-          if (options.onError != null) {
-            options.onError(normalizedError);
-          }
+          data = JSON.parse(payload) as T;
+        } catch (_error) {
+          return;
+        }
+        if (data !== null) {
+          options.onMessage(data);
         }
       },
       onclose: () => {
@@ -529,50 +474,40 @@ export function createSSEConnection<T = any>(options: SSEOptions<T>) {
         }
       },
       onerror: (error: any) => {
-        if (error != null && error.name === "AbortError") {
-          console.log("SSE连接已被中止");
-          return;
-        }
-        const errMsg2 = error != null ? String(error) : "Unknown error";
-        const normalizedError = new Error(errMsg2);
-        if (options.onError != null) {
-          options.onError(normalizedError);
-        }
-        throw normalizedError;
+        // POST 会启动新一轮任务。异常由业务层用 GET /sub 续接，禁止库重发 POST。
+        throw error;
       },
     } as any;
     fetchEventSource(options.url, fetchOptions).catch((error: any) => {
-      if (error != null && error.name === "AbortError") {
-        console.log("SSE连接已被中止");
-        return;
-      }
-      const errMsg3 = error != null ? String(error) : "Unknown error";
-      const normalized = new Error(errMsg3);
-      if (options.onError != null) {
-        options.onError(normalized);
-      }
+      if (controller.signal.aborted) return;
+      options.onError?.(error);
     });
     return controller;
   } catch (error) {
-    if (error != null && (error as any).name === "AbortError") {
-      console.log("SSE连接已被中止");
-      return undefined;
-    }
-    const errMsg4 = error != null ? String(error) : "Unknown error";
-    const normalized = new Error(errMsg4);
-    if (options.onError != null) {
-      options.onError(normalized);
-    }
-    throw normalized;
+    if (!controller.signal.aborted) options.onError?.(error);
+    return controller;
   }
   // #endif
 
   // #ifdef APP-PLUS || APP
   let buffer = "";
+  // 与 H5 分支一致：合并调用方 headers（含 Authorization），勿传空对象导致鉴权丢失
+  const appSseHeaders = new UTSJSONObject(COMMON_HEADERS);
+  appSseHeaders["Content-Type"] = "application/json";
+  appSseHeaders["Accept-Language"] = currentLang;
+  applyXClientTypeHeader(appSseHeaders);
+  if (options.headers != null) {
+    const optHeaders = options.headers as UTSJSONObject;
+    const headerKeys = UTSJSONObject.keys(optHeaders);
+    for (let hi = 0; hi < headerKeys.length; hi++) {
+      const hk = headerKeys[hi];
+      appSseHeaders[hk] = optHeaders[hk];
+    }
+  }
   const task = uni.request({
     url: options.url,
     method: options.method != null ? options.method : "POST",
-    header: new UTSJSONObject(),
+    header: appSseHeaders,
     data:
       options.body != null && typeof options.body === "object"
         ? JSON.stringify(options.body)
@@ -697,3 +632,331 @@ function arrayBufferToString(buffer: ArrayBuffer): string {
     return result;
   }
 }
+
+/** 单字符是否为十进制数字字面量（0-9）。UTS 字符串无大小比较运算符，逐个枚举。 */
+function isDigitChar(ch: string): boolean {
+  return ch == "0" || ch == "1" || ch == "2" || ch == "3" || ch == "4" ||
+    ch == "5" || ch == "6" || ch == "7" || ch == "8" || ch == "9";
+}
+
+/** 单字符是否为 JSON 允许的空白（空格/Tab/LF/CR）。 */
+function isWsChar(ch: string): boolean {
+  return ch == " " || ch == "\t" || ch == "\n" || ch == "\r";
+}
+
+/**
+ * 快速预检：响应里是否存在「冒号后 ≥16 位连续数字」（>2^53 的 int64 才会丢精度）。
+ * 绝大多数响应（i18n/配置/小数值）预检不中，直接走原生 JSON.parse，零改写开销。
+ * 字符串字面量内的数字不算（扫描跟踪引号与反斜杠转义）。
+ * 冒号后允许先出现空白再数数字；后跟 . e E（浮点/科学计数）的不算（加引号会产出非法 JSON）。
+ * 单字符访问一律 charAt(i)：下标 raw[i] 在 Android 端返回 Char，与 String 比较编译不过。
+ */
+function hasLossyIntLiteral(raw: string): boolean {
+  const n = raw.length;
+  let i = 0;
+  let inString = false;
+  while (i < n) {
+    const ch = raw.charAt(i);
+    if (inString) {
+      if (ch == "\\") {
+        i += 2;
+        continue;
+      }
+      if (ch == "\"") {
+        inString = false;
+      }
+      i++;
+      continue;
+    }
+    if (ch == "\"") {
+      inString = true;
+      i++;
+      continue;
+    }
+    if (ch == ":") {
+      let j = i + 1;
+      while (j < n && isWsChar(raw.charAt(j))) {
+        j++;
+      }
+      const digitsFrom = j;
+      while (j < n && isDigitChar(raw.charAt(j))) {
+        j++;
+      }
+      if (j - digitsFrom >= 16 &&
+        (j >= n ||
+          (raw.charAt(j) != "." && raw.charAt(j) != "e" && raw.charAt(j) != "E"))
+      ) {
+        return true;
+      }
+      i = j;
+      continue;
+    }
+    i++;
+  }
+  return false;
+}
+
+/**
+ * H5 专用防精度 JSON 解析：解析前把「对象值位置 ≥16 位的无符号整数字面量」改写成
+ * 字符串再 JSON.parse。
+ *
+ * 背景：后端 convId/msgId/userId 等雪花号是 int64（19 位，远超 JS 的 2^53），
+ * H5 默认按数字解析会被舍入（225429701454200828 → …830），拼进 URL 后后端
+ * 查无此会话（IM_20103 会话不存在）。雪花号在页面层本就约定「存字符串」
+ * （readString 统一 `${raw}` 转换），改写字面量不改变消费方式。
+ *
+ * 规则与边界：
+ * - 只处理冒号后紧跟的数字（对象值位置）；数组元素、负数、浮点/科学计数法不动
+ * - 15 位及以下整数本就精确，保持数字类型（seq/sendTime/code/unreadCount 等）
+ * - 字符串字面量内部绝不改写（跟踪引号开合与 \\ 转义），消息文本再像 JSON 也安全
+ * - 16 位但 ≤2^53 的值（极少见）会被一并字符串化，对 `${}`/URL 拼接无影响
+ */
+export function parseJsonKeepInt64(raw: string): any | null {
+  let candidate = raw.trim();
+  if (candidate.length == 0) {
+    return null;
+  }
+  // 部分 Android 网关响应会带 UTF-8 BOM；JSON.parse/Gson 不会自动忽略。
+  if (candidate.charCodeAt(0) == 0xfeff) {
+    candidate = candidate.substring(1).trim();
+    if (candidate.length == 0) return null;
+  }
+  // 普通 API 约定返回对象或数组。401/502 等网关偶尔直接返回 Unauthorized、
+  // Bad Gateway 或 HTML；这类正文不能交给 Gson JSON.parse，否则即使外层 catch
+  // 已兜底，Android 仍会输出 JsonSyntaxException。
+  const first = candidate.charAt(0);
+  const last = candidate.charAt(candidate.length - 1);
+  const isObject = first == "{" && last == "}";
+  const isArray = first == "[" && last == "]";
+  if (!isObject && !isArray) {
+    return candidate;
+  }
+  try {
+    if (!hasLossyIntLiteral(candidate)) {
+      return JSON.parse(candidate);
+    }
+  } catch (_plain: any) {
+    return candidate;
+  }
+  // 改写循环统一在 candidate（已 trim/剥 BOM）上扫描与取串：原实现扫 raw 取
+  // candidate.substring，响应带 BOM/前置空白时索引错位，改写出非法 JSON。
+  // ★段式拷贝（2026-09-26 Android 真机卡顿修复）：只对「需加引号的 ≥16 位整数」
+  //   断段，其余内容（含字符串字面量、普通数字）整段 substring 追加。
+  //   旧实现逐字符 out += ch 在 UTS→Kotlin 上每次整串拷贝（O(n²)）：35KB 的 IM
+  //   会话列表满是雪花号 → 主线程数百 ms~秒级卡死，任务/消息 tab 互切掉帧。
+  //   Swift(JS) 字符串 += 摊还 O(1) 不受影响，但统一走段式无回归。追加次数从
+  //   n 降为「改写点数 + 1」，总拷贝量 O(n)。
+  let out = "";
+  let i = 0;
+  let segStart = 0;
+  const n = candidate.length;
+  while (i < n) {
+    const ch = candidate.charAt(i);
+    if (ch == "\"") {
+      // 字符串字面量整段跳过（不改写内容），处理 \" 与 \\ 转义
+      i++;
+      while (i < n) {
+        const sc = candidate.charAt(i);
+        if (sc == "\\") {
+          i += 2;
+          continue;
+        }
+        if (sc == "\"") {
+          i++;
+          break;
+        }
+        i++;
+      }
+      continue;
+    }
+    if (ch != ":") {
+      i++;
+      continue;
+    }
+    // 冒号：跳空白后数数字，判定是否 ≥16 位无符号整数（浮点/科学计数不动）
+    i++;
+    while (i < n && isWsChar(candidate.charAt(i))) {
+      i++;
+    }
+    let j = i;
+    while (j < n && isDigitChar(candidate.charAt(j))) {
+      j++;
+    }
+    if (j == i) {
+      continue;
+    }
+    const lossy = j - i >= 16 &&
+      (j >= n ||
+        (candidate.charAt(j) != "." &&
+          candidate.charAt(j) != "e" &&
+          candidate.charAt(j) != "E"));
+    if (lossy) {
+      // 冒号与空白留在未变段；仅把数字字面量替换为带引号形式
+      out += candidate.substring(segStart, i);
+      out += "\"";
+      out += candidate.substring(i, j);
+      out += "\"";
+      segStart = j;
+    }
+    i = j;
+  }
+  if (segStart == 0) {
+    // 无改写点：直接返回原文（等价旧路径无拼接）
+    try {
+      return JSON.parse(candidate);
+    } catch (_plain2: any) {
+      return candidate;
+    }
+  }
+  out += candidate.substring(segStart, n);
+  try {
+    return JSON.parse(out);
+  } catch (_rewritten: any) {
+    return candidate;
+  }
+}
+
+// #ifdef APP-IOS
+/** 字节值是否为十进制数字（0x30-0x39）。 */
+function isDigitByte(b: number): boolean {
+  return b >= 0x30 && b <= 0x39;
+}
+
+/** 字节值是否为 JSON 允许的空白（空格/Tab/LF/CR）。 */
+function isWsByte(b: number): boolean {
+  return b == 0x20 || b == 0x09 || b == 0x0a || b == 0x0d;
+}
+
+/**
+ * iOS 专用：ArrayBuffer → JSON 文本，单遍同时完成 UTF-8 解码与
+ * 「对象值位置 ≥16 位无符号整数字面量」加引号（>2^53 雪花号防精度，语义对齐 parseJsonKeepInt64）。
+ *
+ * 仅 iOS 的原因：Swift String 追加为摊还 O(1)，逐字符拼接可行；Android（UTS→Kotlin）
+ * String 不可变，同款拼接每次整串拷贝 O(n²) + 逐字节小对象分配 → 主线程 GC 风暴、
+ * 切 tab 卡死/ANR（2026-09-24 真机），Android 已改走 decodeArrayBufferText +
+ * parseJsonKeepInt64，勿再合流两端。
+ *
+ * 不复用字符串级预检/改写的原因：UTS 字符串下标在 iOS 上可能非 O(1)，大响应
+ * （i18n 语言包、租户配置）逐字符扫描会退化 O(n²)——旧全端字节方案疑似因此引起
+ * 页面切换卡顿后被撤（未证实）。本函数全程 Uint8Array 索引 O(1)；UTF-8 多字节
+ * 序列按码点原子消费，≥0x80 的续字节不可能与 ASCII token（" \ : 数字 空白）撞车，
+ * 串内/串外状态判断安全。开头跳过 UTF-8 BOM 与首尾空白，保证产出可直接 JSON.parse。
+ */
+function parseArrayBufferKeepInt64(buffer: ArrayBuffer): string {
+  const bytes = new Uint8Array(buffer);
+  const n = bytes.length;
+  let i = 0;
+  let end = n;
+  // UTF-8 BOM（EF BB BF）与首部空白
+  if (n >= 3 && bytes[0] == 0xef && bytes[1] == 0xbb && bytes[2] == 0xbf) {
+    i = 3;
+  }
+  while (i < end && isWsByte(bytes[i])) {
+    i += 1;
+  }
+  while (end > i && isWsByte(bytes[end - 1])) {
+    end -= 1;
+  }
+  let out = "";
+  let inString = false;
+  while (i < end) {
+    const b0 = bytes[i];
+    if (b0 >= 0x80) {
+      // 多字节序列原子解码（中文/emoji 等；>0xFFFF 拆 UTF-16 代理对，截断/非法给替换字符）
+      if (b0 < 0xe0 && i + 1 < end) {
+        out += String.fromCharCode(((b0 & 0x1f) << 6) | (bytes[i + 1] & 0x3f));
+        i += 2;
+      } else if (b0 < 0xf0 && i + 2 < end) {
+        out += String.fromCharCode(((b0 & 0x0f) << 12) | ((bytes[i + 1] & 0x3f) << 6) | (bytes[i + 2] & 0x3f));
+        i += 3;
+      } else if (i + 3 < end) {
+        const cp = ((b0 & 0x07) << 18) | ((bytes[i + 1] & 0x3f) << 12) | ((bytes[i + 2] & 0x3f) << 6) | (bytes[i + 3] & 0x3f);
+        const v = cp - 0x10000;
+        out += String.fromCharCode(0xd800 + (v >> 10));
+        out += String.fromCharCode(0xdc00 + (v & 0x3ff));
+        i += 4;
+      } else {
+        out += String.fromCharCode(0xfffd);
+        i += 1;
+      }
+      continue;
+    }
+    if (inString) {
+      if (b0 == 0x5c && i + 1 < end) {
+        // 转义成对原样输出（\" 不误判出串；\uXXXX 的十六进制位按普通 ASCII 走）
+        out += String.fromCharCode(b0);
+        out += String.fromCharCode(bytes[i + 1]);
+        i += 2;
+        continue;
+      }
+      if (b0 == 0x22) {
+        inString = false;
+      }
+      out += String.fromCharCode(b0);
+      i += 1;
+      continue;
+    }
+    if (b0 == 0x22) {
+      inString = true;
+      out += String.fromCharCode(b0);
+      i += 1;
+      continue;
+    }
+    if (b0 == 0x3a) {
+      // 对象值位置：跳空白 → 数数字；≥16 位且后跟非 . e E（浮点/科学计数）才加引号
+      out += String.fromCharCode(b0);
+      i += 1;
+      while (i < end && isWsByte(bytes[i])) {
+        out += String.fromCharCode(bytes[i]);
+        i += 1;
+      }
+      let j = i;
+      while (j < end && isDigitByte(bytes[j])) {
+        j += 1;
+      }
+      if (j > i) {
+        const lossy = j - i >= 16 &&
+          (j >= end ||
+            (bytes[j] != 0x2e && bytes[j] != 0x65 && bytes[j] != 0x45));
+        if (lossy) {
+          out += "\"";
+        }
+        for (let k = i; k < j; k++) {
+          out += String.fromCharCode(bytes[k]);
+        }
+        if (lossy) {
+          out += "\"";
+        }
+      }
+      i = j;
+      continue;
+    }
+    out += String.fromCharCode(b0);
+    i += 1;
+  }
+  return out;
+}
+// #endif
+
+// #ifdef APP-ANDROID
+/**
+ * Android 专用：ArrayBuffer → 文本，native TextDecoder 一次线性解码（O(n)、
+ * 零逐字符分配）。产出交 parseJsonKeepInt64 做防精度解析（hasLossyIntLiteral
+ * 预检，绝大多数响应零改写直通原生 JSON.parse）。
+ *
+ * 不走 parseArrayBufferKeepInt64 的原因见 success 内注释：Kotlin String 不可变，
+ * 逐字符 out += 拼接 O(n²)。同因先例：utils/utf8.uts（App 端 UTF-8 解码统一
+ * TextDecoder，streamRequest.uts 多处在用）。
+ *
+ * TextDecoder 默认（非 fatal）解码不抛错、非法序列给替换字符、剥除 UTF-8 BOM；
+ * parseJsonKeepInt64 内也有 BOM/首尾空白清理，双保险。try 兜底仅防解码器在
+ * 特定运行时上的意外异常直抛主线程，返回空串走空正文分支。
+ */
+function decodeArrayBufferText(buffer: ArrayBuffer): string {
+  try {
+    return new TextDecoder().decode(new Uint8Array(buffer));
+  } catch (_e) {
+    return "";
+  }
+}
+// #endif

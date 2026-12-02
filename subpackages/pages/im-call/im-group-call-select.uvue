@@ -1,0 +1,373 @@
+<template>
+  <view class="gc-page">
+    <safety-zone />
+    <view class="gc-head">
+      <view class="gc-head__btn" @click="close"><svg-icon name="icon-X" size="18" unit="px" color="#141416" /></view>
+      <text class="gc-head__title">{{ pageTitle }}</text>
+      <view class="gc-head__btn gc-head__btn--text" hover-class="gc-head__btn--active" @click="submit"><text class="gc-head__ok">{{ t("Mobile.Voip.groupCallStart") }}</text></view>
+    </view>
+    <view class="gc-tip"><text class="gc-tip__text">{{ t("Mobile.Voip.groupCallInviteHint", inviteLimitParams) }}</text></view>
+    <view class="gc-toolbar">
+      <text class="gc-count">{{ selectedCountText }}</text>
+      <view class="gc-space" />
+      <text class="gc-link" hover-class="gc-link--active" @click="selectAll">{{ t("Mobile.Common.selectAll") }}</text>
+      <text class="gc-link" hover-class="gc-link--active" @click="clearAll">{{ t("Mobile.Common.clearSelection") }}</text>
+    </view>
+    <scroll-view class="gc-list" direction="vertical" :show-scrollbar="false">
+      <view v-if="loading" class="gc-state"><text class="gc-state__text">{{ t("Mobile.Voip.groupCallMembersLoading") }}</text></view>
+      <view v-else-if="failed" class="gc-state" @click="loadMembers"><text class="gc-state__text">{{ t("Mobile.Message.loadFailed") }}</text></view>
+      <view v-else-if="members.length == 0" class="gc-state"><text class="gc-state__text">{{ t("Mobile.Voip.groupCallMembersEmpty") }}</text></view>
+      <view v-for="m in members" :key="m.userId" class="gc-row" @click="toggle(m)">
+        <view class="gc-check" :class="isSelected(m) ? 'gc-check--on' : ''">
+          <svg-icon v-if="isSelected(m)" name="icon-Check" size="11" unit="px" color="#ffffff" />
+        </view>
+        <view v-if="m.avatar.length > 0 && m.avatarFailed != true" class="gc-avatar gc-avatar--clip">
+          <image class="gc-avatar__img" :src="m.avatar" mode="aspectFill" @error="handleAvatarError(m)" />
+        </view>
+        <view v-else class="gc-avatar gc-avatar--text"><text class="gc-avatar__text">{{ m.name.charAt(0) }}</text></view>
+        <text class="gc-name text-ellipsis">{{ m.name }}</text>
+      </view>
+      <view class="gc-tail" />
+    </scroll-view>
+  </view>
+</template>
+
+<script setup lang="uts">
+  import { computed, ref } from "vue";
+  import { onLoad } from "@dcloudio/uni-app";
+  import { SUCCESS_CODE } from "@/constants/codes.constants";
+  import { apiUserInfo } from "@/servers/account";
+  import { apiImConvMembersAll, getImDeviceId, imDevicePlatform } from "@/servers/im";
+  import { apiImMeetingCreateRoom } from "@/servers/imMeeting";
+  import { apiImSendMeetingInvite, apiImSendMeetingInviteSignal } from "@/servers/imCall";
+  import { apiResCode, apiResData } from "@/utils/apiResponse";
+  import { generateUUID } from "@/utils/common";
+  import { imAvatarDisplayUrl, resolveImAvatarDisplay } from "@/utils/imAvatarDisplay";
+  import { emptyI18nParams, t as translateFn } from "@/utils/i18n";
+  import { objectI18nParams } from "@/utils/i18nParams";
+  import { makeMeetingNo } from "@/utils/meeting/meetingLink";
+
+  // 本地 t 包装：★模板里不能直接调 import 进来的 t——生成代码是 `unref(t)(...)`，
+  //   Android 会报 "Function invocation 't(...)' expected / Unresolved reference 'invoke'"。
+  //   UTS 会把箭头函数的可选参数生成 Kotlin 必填参数，所以显式给默认值。
+  function t(key: string, params: Record<string, string | number> | null = null): string {
+    return translateFn(key, params != null ? params : emptyI18nParams(), "");
+  }
+
+  class GroupCallMember {
+    userId: string = "";
+    name: string = "";
+    /** 接口原始地址：异步解析/跳转带参都用它，展示地址 avatar 可能是 blob:/data: */
+    avatarRaw: string = "";
+    avatar: string = "";
+    /** 图片加载失败（或解析失败）后标死字母兜底，避免反复重试空白图 */
+    avatarFailed: boolean = false;
+  }
+
+  const GROUP_CALL_INVITE_LIMIT = 19;
+  const inviteLimitParams = objectI18nParams({ limit: GROUP_CALL_INVITE_LIMIT });
+  const convId = ref<string>("");
+  const groupName = ref<string>("群聊");
+  const mediaType = ref<string>("audio");
+  const members = ref<GroupCallMember[]>([]);
+  const selectedIds = ref<string[]>([]);
+  const loading = ref<boolean>(false);
+  const failed = ref<boolean>(false);
+  const submitting = ref<boolean>(false);
+  const pageTitle = computed((): string => t(mediaType.value == "video" ? "Mobile.Voip.groupCallStartVideo" : "Mobile.Voip.groupCallStartAudio"));
+  const selectedCountText = computed((): string => t("Mobile.Voip.groupCallSelectedCount", objectI18nParams({
+    count: selectedIds.value.length,
+    limit: Math.min(members.value.length, GROUP_CALL_INVITE_LIMIT),
+  })));
+
+  function option(options: any, key: string): string {
+    if (options == null) return "";
+    const obj = options as UTSJSONObject;
+    const raw = obj[key];
+    if (raw == null) return "";
+    try { return decodeURIComponent("" + raw)!!; } catch (_e) { return "" + raw; }
+  }
+
+  function readString(obj: UTSJSONObject, key: string): string {
+    const raw = obj[key];
+    return raw == null ? "" : "" + raw;
+  }
+
+  function readNumber(obj: UTSJSONObject, key: string, fallback: number): number {
+    const raw = obj[key];
+    if (raw == null) return fallback;
+    const parsed = parseInt(`${raw}`, 10);
+    return isNaN(parsed) ? fallback : parsed;
+  }
+
+  async function myUserId(): Promise<string> {
+    try {
+      const res = await apiUserInfo();
+      if (apiResCode(res) == SUCCESS_CODE) {
+        const raw = apiResData<any>(res);
+        const obj = raw != null ? (raw as UTSJSONObject) : null;
+        if (obj != null) return readString(obj, "id");
+      }
+    } catch (_e) {}
+    return "";
+  }
+
+  // ===== 头像（与群成员页/转发页同一套全端处理）=====
+
+  /** 展示尺寸 rpx：行内头像 40px，88rpx 在 2x/3x 下略大于盒高，够清晰且省流量 */
+  const AVATAR_SIZE_RPX = 88;
+
+  /** App-Android 不追踪 ref 数组内实例属性的原地变更：@error 置 avatarFailed /
+   *  异步解析回填 avatar 后 v-for 行可能不重渲，去抖合并一次整表重建强制重渲
+   *  （im-msg-read-status scheduleRowsRefresh 同款；key 稳定，iOS/H5 无副作用）。 */
+  let rowsRefreshTimer = 0;
+
+  function copyMembers(live: GroupCallMember[]): GroupCallMember[] {
+    const copy: GroupCallMember[] = [];
+    for (let i = 0; i < live.length; i++) copy.push(live[i]);
+    return copy;
+  }
+
+  function scheduleRowsRefresh(): void {
+    if (rowsRefreshTimer != 0) return;
+    rowsRefreshTimer = setTimeout((): void => {
+      rowsRefreshTimer = 0;
+      members.value = copyMembers(members.value);
+    }, 50);
+  }
+
+  /** 图片加载失败 → 字母兜底（并强制重渲，Android 上不重渲会停在空白图）。 */
+  function handleAvatarError(m: GroupCallMember): void {
+    m.avatarFailed = true;
+    scheduleRowsRefresh();
+  }
+
+  /** 批量解析头像展示地址：/api/f/ 受保护地址在 H5（ORB 拦截）与鸿蒙（ArkUI 直连
+   *  无 Cookie 必失败）上首帧返回空串，须换 Bearer temp 文件；Android/iOS 的 svg
+   *  与普通位图直连可用，这里只对受保护地址实际换链。已解析的行跳过（avatar 非空
+   *  且 ≠ 原址）；空串（藏图）与等于原址的行都要解析。 */
+  function resolveMemberAvatars(): void {
+    const live = members.value;
+    for (let i = 0; i < live.length; i++) {
+      const row = live[i];
+      const raw = row.avatarRaw;
+      if (raw.length == 0 || (row.avatar.length > 0 && row.avatar != raw)) continue;
+      resolveImAvatarDisplay(raw, AVATAR_SIZE_RPX).then((resolved: string) => {
+        if (resolved != raw && resolved != row.avatar) {
+          row.avatar = resolved;
+          row.avatarFailed = false; // 首帧失败可能已标死字母兜底，解析成功救回
+          scheduleRowsRefresh();
+        }
+      });
+    }
+  }
+
+  async function loadMembers(): Promise<void> {
+    if (loading.value || convId.value.length == 0) return;
+    loading.value = true;
+    failed.value = false;
+    try {
+      const mine = await myUserId();
+      const records = await apiImConvMembersAll(convId.value);
+      if (records == null) { failed.value = true; return; }
+      const out: GroupCallMember[] = [];
+      for (let i = 0; i < records.length; i++) {
+        const row = records[i];
+        const uid = readString(row, "userId");
+        if (uid.length == 0 || uid == mine || readString(row, "self") == "true") continue;
+        if (row["agentMode"] != null) continue;
+        const m = new GroupCallMember();
+        m.userId = uid;
+        m.name = readString(row, "nickName");
+        if (m.name.length == 0) m.name = readString(row, "name");
+        if (m.name.length == 0) m.name = "用户" + uid;
+        m.avatarRaw = readString(row, "avatar");
+        m.avatar = imAvatarDisplayUrl(m.avatarRaw, AVATAR_SIZE_RPX);
+        out.push(m);
+      }
+      members.value = out;
+      // ★必须在赋值之后解析（行取自 ref 数组＝响应式代理实例，异步写回才触发刷新）
+      resolveMemberAvatars();
+      // 默认不勾选任何成员：只发群里的通话卡片，需要谁响铃由用户自己点选。
+      selectedIds.value = [];
+    } catch (_e) {
+      failed.value = true;
+    } finally {
+      loading.value = false;
+    }
+  }
+
+  function isSelected(m: GroupCallMember): boolean { return selectedIds.value.indexOf(m.userId) >= 0; }
+  function toggle(m: GroupCallMember): void {
+    const at = selectedIds.value.indexOf(m.userId);
+    if (at >= 0) { selectedIds.value.splice(at, 1); return; }
+    if (selectedIds.value.length >= GROUP_CALL_INVITE_LIMIT) {
+      uni.showToast({ title: t("Mobile.Voip.groupCallInviteLimit", inviteLimitParams), icon: "none" });
+      return;
+    }
+    selectedIds.value.push(m.userId);
+  }
+  function selectAll(): void {
+    const ids: string[] = [];
+    const count = Math.min(members.value.length, GROUP_CALL_INVITE_LIMIT);
+    for (let i = 0; i < count; i++) ids.push(members.value[i].userId);
+    selectedIds.value = ids;
+  }
+  function clearAll(): void { selectedIds.value = []; }
+  function close(): void { uni.navigateBack({ delta: 1 }); }
+
+  /**
+   * 给勾选的成员发邀请，返回投递读数（与 PC GroupCallDialog 同一份判据）。
+   *
+   * 只向勾选的人发 3007 点名事件，沿用会议邀请的在线和 VoIP 两种投递方式；
+   * 群里的通话卡片由 {@link submit} 单独发一条 silent 消息，没勾选的人也能从卡片点进来。
+   */
+  async function notifySelected(room: string, title: string): Promise<UTSJSONObject> {
+    const list = members.value;
+    const ids: string[] = [];
+    for (let i = 0; i < list.length; i++) {
+      const m = list[i];
+      if (selectedIds.value.indexOf(m.userId) < 0) continue;
+      ids.push(m.userId);
+    }
+    let ok = 0;
+    let failed = 0;
+    let targetDevices = 0;
+    if (ids.length > 0) {
+      try {
+        const res = await apiImSendMeetingInviteSignal(ids, room, title, mediaType.value, true, generateUUID());
+        if (apiResCode(res) == SUCCESS_CODE) {
+          const raw = apiResData<any>(res);
+          const data = raw != null ? (raw as UTSJSONObject) : null;
+          if (data != null) {
+            // getArray 是 UTSJSONObject 的官方取值方式：JSON 数组在 Android 是 UTSJSONArray。
+            const invited = data.getArray("invitedUserIds");
+            if (invited != null) ok = invited.length;
+            const rejected = data.getArray("rejectedUserIds");
+            if (rejected != null) failed = rejected.length;
+            targetDevices = readNumber(data, "targetDevices", 0) + readNumber(data, "pushDevices", 0);
+          }
+        } else {
+          failed = ids.length;
+        }
+      } catch (_e) {
+        failed = ids.length;
+      }
+    }
+    const out = new UTSJSONObject();
+    out["ok"] = ok;
+    out["failed"] = failed;
+    out["targetDevices"] = targetDevices;
+    return out;
+  }
+
+  function showInviteOutcome(outcome: UTSJSONObject, cardSent: boolean): void {
+    const ok = readNumber(outcome, "ok", 0);
+    const failed = readNumber(outcome, "failed", 0);
+    const targetDevices = readNumber(outcome, "targetDevices", 0);
+    let message = "";
+    if (failed > 0 && ok > 0) {
+      message = `已通知 ${ok} 人，${failed} 人没发出去`;
+    } else if (failed > 0) {
+      message = "已发起通话，但勾选的成员没有收到邀请";
+    } else if (ok > 0 && targetDevices == 0) {
+      // ★3007 不落库、无离线推送：一个端都不在线时不会响铃，但群卡片仍在，成员能自己点进来。
+      message = cardSent
+        ? `已发给 ${ok} 人，但他们当前不在线（不会响铃）—— 通话卡片已发到群里`
+        : `已发给 ${ok} 人，但他们当前不在线（不会响铃）；群里的通话卡片也没发出去`;
+    } else if (!cardSent) {
+      message = "通话已开始，但群里的通话卡片没发出去";
+    }
+    if (message.length > 0) {
+      uni.showToast({ title: message, icon: "none", duration: 2800 });
+    }
+  }
+
+  async function submit(): Promise<void> {
+    if (submitting.value) return;
+    submitting.value = true;
+    const room = makeMeetingNo(Math.floor(Math.random() * 1000000000));
+    const title = groupName.value + (mediaType.value == "video" ? " 的视频通话" : " 的语音通话");
+    try {
+      const body: UTSJSONObject = {};
+      body["name"] = room;
+      body["platform"] = imDevicePlatform();
+      body["deviceId"] = getImDeviceId();
+      body["maxParticipants"] = 20;
+      body["origin"] = 1;
+      body["title"] = title;
+      body["meetingType"] = mediaType.value == "video" ? 2 : 1;
+      body["allowGuest"] = false;
+      body["convId"] = convId.value;
+      body["emptyTimeoutSeconds"] = 3600;
+      const created = await apiImMeetingCreateRoom(body);
+      if (apiResCode(created) != SUCCESS_CODE) { uni.showToast({ title: t("Mobile.Voip.startFailed"), icon: "none" }); return; }
+      // ★群里的通话卡片：silent=true 落到群会话，不响铃、不下发推送。
+      //   没被勾选的成员也能从卡片点进来；勾选成员另外走 3007 点名邀请（一条群消息无法只让部分人响）。
+      //   对齐 PC GroupCallDialog：卡片失败不影响通话本身，只影响提示文案。
+      let cardSent = false;
+      if (convId.value.length > 0) {
+        try {
+          const cardRes = await apiImSendMeetingInvite(convId.value, generateUUID(), room, title, mediaType.value, true, true, generateUUID());
+          cardSent = apiResCode(cardRes) == SUCCESS_CODE;
+        } catch (_e) {
+          cardSent = false;
+        }
+      }
+      // 邀请读数在跳转后再提示：redirectTo 会换页，提前弹的 toast 可能被一起清掉。
+      const inviteTask = notifySelected(room, title);
+      // 群通话也是会议房间：发起人作为主持人默认开麦，摄像头仍默认关闭。
+      // ★带 convId：会中「邀请参会人」面板据此把群成员排在最前（普通会议没有这个参数）。
+      uni.redirectTo({
+        url: "/subpackages/pages/im-meeting/im-meeting-room?room=" + encodeURIComponent(room) + "&title=" + encodeURIComponent(title) + "&status=1&host=1&members=1&convId=" + convId.value,
+        success: (_res) => {
+          void inviteTask.then((outcome: UTSJSONObject): void => {
+            showInviteOutcome(outcome, cardSent);
+          });
+        },
+      });
+    } catch (_e) {
+      uni.showToast({ title: t("Mobile.Voip.startFailed"), icon: "none" });
+    } finally {
+      submitting.value = false;
+    }
+  }
+
+  onLoad((options: any) => {
+    convId.value = option(options, "convId");
+    const name = option(options, "name");
+    if (name.length > 0) groupName.value = name;
+    mediaType.value = option(options, "media") == "video" ? "video" : "audio";
+    loadMembers();
+  });
+</script>
+
+<style lang="scss" scoped>
+  .gc-page { flex: 1; background-color: #f7f8fa; }
+  .gc-head { height: 48px; padding: 0 8px; background-color: #ffffff; display: flex; flex-direction: row; align-items: center; }
+  .gc-head__btn { width: 54px; height: 44px; align-items: center; justify-content: center; }
+  .gc-head__btn--text { align-items: flex-end; }
+  .gc-head__btn--active { opacity: 0.55; }
+  .gc-head__title { flex: 1; text-align: center; font-size: 17px; font-weight: 600; color: #141416; }
+  .gc-head__ok { color: #5147ff; font-size: 15px; font-weight: 600; }
+  .gc-tip { margin: 12px 16px 0; padding: 12px; border-radius: 10px; background-color: #efedff; }
+  .gc-tip__text { color: #59566c; font-size: 13px; line-height: 19px; }
+  .gc-toolbar { height: 48px; padding: 0 18px; display: flex; flex-direction: row; align-items: center; }
+  .gc-count { color: #777481; font-size: 13px; }
+  .gc-space { flex: 1; }
+  .gc-link { margin-left: 18px; padding: 2px 0; color: #5147ff; font-size: 13px; }
+  .gc-link--active { opacity: 0.5; }
+  .gc-list { flex: 1; background-color: #ffffff; }
+  .gc-row { height: 62px; padding: 0 18px; display: flex; flex-direction: row; align-items: center; border-bottom: 1px solid #f0eff3; }
+  .gc-check { width: 20px; height: 20px; margin-right: 12px; border-radius: 10px; border: 1px solid #c7c5cf; align-items: center; justify-content: center; }
+  .gc-check--on { border-color: #5147ff; background-color: #5147ff; }
+  .gc-avatar { width: 40px; height: 40px; border-radius: 20px; margin-right: 12px; }
+  .gc-avatar--clip { overflow: hidden; }
+  .gc-avatar__img { width: 100%; height: 100%; }
+  .gc-avatar--text { background-color: #7772d8; align-items: center; justify-content: center; }
+  .gc-avatar__text { color: #ffffff; font-size: 16px; }
+  .gc-name { flex: 1; color: #1f1f22; font-size: 15px; }
+  .gc-state { padding: 48px 20px; align-items: center; }
+  .gc-state__text { color: #8a8792; font-size: 14px; }
+  .gc-tail { height: 24px; }
+</style>

@@ -1,0 +1,223 @@
+// nuwax-harmony-album-picker · app-harmony
+//
+// 直开系统相册选择器（PhotoViewPicker，IMAGE_VIDEO_TYPE 图+视频混选），
+// 对齐 uni.chooseMedia 鸿蒙运行时相册分支的行为（isPhotoTakingSupported=false
+// 不出拍摄入口、maxSelectNumber=count），但不经过其顶层分流——运行时对混选
+// mediaType 会先弹自家「拍摄/从相册选择」action sheet 且无视 sourceType:["album"]，
+// 与聊天页图片键的二选一弹窗叠成双层（Android/iOS 无此层）。
+//
+// 权限：系统相册选择器属安全控件，无需任何媒体读取权限（与运行时相册分支一致）。
+// fileType 判定：扩展名优先（媒体库图片与视频 URI 都在 /Photo/ 段下，见 isVideoUri），
+// 均未命中按图片。
+// 产物路径：不是媒体库 URI，而是 cacheDir 下的沙箱副本——媒体库读授权只在本会话可靠，
+// 草稿回显/跨页预览/上传都需要长期可读的路径（见 materializeToCache）。
+import { photoAccessHelper } from '@kit.MediaLibraryKit';
+import { BusinessError } from '@kit.BasicServicesKit';
+import { media } from '@kit.MediaKit';
+import { image } from '@kit.ImageKit';
+// @kit.CoreFileKit 不导出 fs（ArkTS 编译报 10505001）；官方 runtime 同款默认导入
+import fs from '@ohos.file.fs';
+import type {
+  HarmonyAlbumFailCallback,
+  HarmonyAlbumSuccessCallback,
+} from '../interface.uts';
+
+/**
+ * URI → 是否视频。
+ *
+ * ★扩展名优先（2026-10-27 真机修）：鸿蒙媒体库的图片与视频 URI **都在 /Photo/ 段下**
+ * （视频形如 file://media/Photo/12/VID_20261027120000/VID_20261027120000.mp4），
+ * 原实现「/Photo/ 直接判图片」会把视频全判成图片塞进聊天页的暂存条——真机现象：
+ * 相册里选视频后没直接发出去，而是出现在输入框上方的预览区。
+ */
+function isVideoUri(uri: string): boolean {
+  if (uri.indexOf('/Video/') >= 0) {
+    return true;
+  }
+  const lower = uri.toLowerCase();
+  return (
+    lower.indexOf('.mp4') >= 0 ||
+    lower.indexOf('.mov') >= 0 ||
+    lower.indexOf('.3gp') >= 0 ||
+    lower.indexOf('.mkv') >= 0 ||
+    lower.indexOf('.mpg') >= 0 ||
+    lower.indexOf('.mpeg') >= 0 ||
+    lower.indexOf('.webm') >= 0 ||
+    lower.indexOf('.m4v') >= 0
+  );
+}
+
+/** URI 末段（媒体库原名，可能带扩展名）。 */
+function tailNameOf(uri: string): string {
+  const cut = uri.indexOf('?');
+  const pure = cut >= 0 ? uri.substring(0, cut) : uri;
+  const segs = pure.split('/');
+  if (segs.length == 0) {
+    return '';
+  }
+  return segs[segs.length - 1];
+}
+
+/**
+ * 媒体库 URI → 沙箱缓存副本（返回副本绝对路径；失败回退原 URI）。
+ *
+ * 为什么要复制：file://media/… 是媒体库授权 URI，读授权只对本进程本次会话可靠，
+ * 而暂存图要活得更久——真机实证「相册选图 → 返回消息列表 → 再进聊天页」后，
+ * 输入框上方的草稿图空白（回显时那个 URI 已读不出来）。复制进 cacheDir 后与普通
+ * 本地文件同源：草稿跨页/跨进程可读，预览、上传、视频播放都按普通路径走。
+ * 文件名保留媒体库原名（视频整段直接把该名当展示名，加前缀会变成用户可见的怪名字）。
+ */
+function materializeToCache(uri: string, isVideo: boolean, index: number): string {
+  try {
+    const cacheDir = UTSHarmony.getUIAbilityContext().cacheDir;
+    let name = tailNameOf(uri);
+    if (name.length == 0) {
+      name = `album_${Date.now()}_${index}`;
+    }
+    // 扩展名补齐：上传链路按物理文件名判 mime（服务端嗅探），无扩展名会退化成
+    // application/octet-stream（图片降级成文件卡片、视频被判 file）
+    if (name.indexOf('.') < 0) {
+      name = isVideo ? `${name}.mp4` : `${name}.jpg`;
+    }
+    const dest = `${cacheDir}/${name}`;
+    const src = fs.openSync(uri, fs.OpenMode.READ_ONLY);
+    try {
+      fs.copyFileSync(src.fd, dest);
+    } finally {
+      fs.closeSync(src);
+    }
+    return dest;
+  } catch (e) {
+    // 复制失败：回退原 URI 降级（本会话内仍可能可读，别直接把用户选的图丢掉）
+    console.error(`[HarmonyAlbumPicker] copy to cache failed: ${uri} ${e}`);
+    return uri;
+  }
+}
+
+/**
+ * 视频缓存副本 -> 首帧 JPEG。
+ *
+ * 其它端 uni.chooseMedia 会返回 thumbTempFilePath；鸿蒙 PhotoViewPicker 只给媒体 URI，
+ * 若不主动取帧，聊天输入框暂存区只能显示灰底和播放按钮。失败返回空串，保持视频本身
+ * 仍可预览、上传，不让缩略图失败影响用户选择结果。
+ */
+function fetchVideoFirstFrame(generator: media.AVImageGenerator): Promise<image.PixelMap> {
+  const params: media.PixelMapParams = { width: 280, height: -1 };
+  return new Promise<image.PixelMap>((resolve, reject) => {
+    // UTS 对 fetchFrameByTime 的 Promise / callback 重载会推成 void & Promise<PixelMap>，
+    // 必须显式传 PixelMapParams 并走四参数 callback 重载。
+    generator.fetchFrameByTime(
+      0,
+      media.AVImageQueryOptions.AV_IMAGE_QUERY_NEXT_SYNC,
+      params,
+      (err: BusinessError, data: image.PixelMap): void => {
+        // 鸿蒙真机桥接层实测可能直接把数字 0 塞进 err（而非 BusinessError 对象）。
+        const errText = err != null ? `${err}` : "null";
+        const errCode = err != null && err.code != null ? err.code : 0;
+        if (err != null && errCode != 0 && errText != "0") {
+          reject(err);
+          return;
+        }
+        resolve(data);
+      },
+    );
+  });
+}
+
+async function createVideoPoster(videoPath: string, index: number): Promise<string> {
+  let stage = "open-source";
+  try {
+    const source = fs.openSync(videoPath, fs.OpenMode.READ_ONLY);
+    try {
+      stage = "create-generator";
+      const generator = await media.createAVImageGenerator();
+      try {
+        // fdSrc 的 offset / length 均可省略，播放器会读取整个文件；这样复制失败回退
+        // file://media URI 时也不额外依赖 statSync 对媒体库 URI 的支持。
+        generator.fdSrc = { fd: source.fd };
+        stage = "fetch-frame";
+        const pixelMap: image.PixelMap = await fetchVideoFirstFrame(generator);
+        try {
+          stage = "create-packer";
+          const packer = image.createImagePacker();
+          try {
+            const packOption: image.PackingOption = { format: 'image/jpeg', quality: 88 };
+            stage = "pack-jpeg";
+            const buffer = await packer.packToData(pixelMap, packOption);
+            const cacheDir = UTSHarmony.getUIAbilityContext().cacheDir;
+            const posterPath = `${cacheDir}/album_video_poster_${Date.now()}_${index}.jpg`;
+            stage = "write-jpeg";
+            const output = fs.openSync(posterPath, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
+            try {
+              fs.writeSync(output.fd, buffer);
+            } finally {
+              fs.closeSync(output);
+            }
+            return posterPath;
+          } finally {
+            // 鸿蒙 UTS 桥接对部分 Promise<void> 成功结果会抛出数字 0；资源释放不应
+            // 覆盖已成功生成的 posterPath。沿用项目内 ImagePacker 的非 await 释放方式。
+            packer.release();
+          }
+        } finally {
+          pixelMap.release();
+        }
+      } finally {
+        generator.release();
+      }
+    } finally {
+      fs.closeSync(source);
+    }
+  } catch (e) {
+    console.error(`[HarmonyAlbumPicker] create video poster failed: stage=${stage} path=${videoPath} error=${e}`);
+    return '';
+  }
+}
+
+export function pickHarmonyAlbumMedia(
+  count: number,
+  success: HarmonyAlbumSuccessCallback,
+  fail: HarmonyAlbumFailCallback,
+): void {
+  try {
+    const selectOptions = new photoAccessHelper.PhotoSelectOptions();
+    selectOptions.MIMEType = photoAccessHelper.PhotoViewMIMETypes.IMAGE_VIDEO_TYPE;
+    selectOptions.maxSelectNumber = count > 0 ? count : 9;
+    // 调用方（聊天页图片键 action sheet）已提供拍摄/相册二选一，选择器内不出拍摄入口
+    selectOptions.isPhotoTakingSupported = false;
+    selectOptions.isOriginalSupported = false;
+    new photoAccessHelper.PhotoViewPicker()
+      .select(selectOptions)
+      .then(async (result: photoAccessHelper.PhotoSelectResult) => {
+        const uris = result.photoUris;
+        if (uris == null || uris.length == 0) {
+          // 用户取消：部分版本以空结果 resolve（而非 reject），两种口径都归 CANCEL
+          fail('CANCEL', 'empty selection');
+          return;
+        }
+        const paths: string[] = [];
+        const isVideos: boolean[] = [];
+        const posters: string[] = [];
+        for (let i = 0; i < uris.length; i++) {
+          const uri = `${uris[i]}`;
+          const video = isVideoUri(uri);
+          // 一律落沙箱副本（见 materializeToCache）：暂存草稿要跨页/跨进程可读，
+          // 视频还要靠它挂本地播放器与上传
+          const path = materializeToCache(uri, video, i);
+          paths.push(path);
+          isVideos.push(video);
+          posters.push(video ? await createVideoPoster(path, i) : '');
+        }
+        success(paths, isVideos, posters);
+      })
+      .catch((e: BusinessError) => {
+        // 用户取消在部分版本以 reject 返回，与真实失败同走 catch：
+        // 鸿蒙真机 console.log/warn 不可见，排障日志须用 console.error
+        console.error(`[HarmonyAlbumPicker] select failed: ${e.code} ${e.message}`);
+        fail('CANCEL', `select failed: ${e.code}`);
+      });
+  } catch (e) {
+    console.error(`[HarmonyAlbumPicker] select threw: ${e}`);
+    fail('ERROR', `${e}`);
+  }
+}

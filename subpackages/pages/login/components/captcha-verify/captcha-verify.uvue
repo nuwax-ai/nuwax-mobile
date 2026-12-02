@@ -3,7 +3,7 @@
     <view class="captcha-verify-header">
       <!-- 返回按钮 -->
       <view class="back-box" @tap="handleBack">
-        <svg-icon name="icon-a-Chevronleft" />
+        <svg-icon name="icon-a-Chevronleft" size="16" unit="px" />
       </view>
     </view>
     <view class="captcha-verify-content">
@@ -38,7 +38,7 @@
           :hold-keyboard="true"
           cursor-spacing="0"
           :placeholder="t('Mobile.Auth.inputVerifyCode')"
-          cursor-color="#5147FF"
+          cursor-color="#111111"
           @input="handleInput"
           @focus="handleFocus"
           @blur="handleBlur"
@@ -46,13 +46,19 @@
           @longpress="handleLongPress"
         />
       </view>
+      <image-captcha
+        v-if="needImageCaptcha && countdown <= 0"
+        :refreshToken="imageCaptchaRefreshToken"
+        :disabled="sending"
+        @change="handleImageCaptchaChange"
+      />
       <view class="resend-container">
         <text class="countdown" v-if="countdown > 0">{{
           resendCountdownText
         }}</text>
         <text
           class="resend-btn"
-          :class="{ disabled: countdown > 0 }"
+          :class="{ disabled: countdown > 0 || sending }"
           @tap="handleResend"
           >{{ t("Mobile.Auth.resend") }}</text
         >
@@ -69,7 +75,9 @@
   import { apiSendCode } from "@/servers/account";
   import { SUCCESS_CODE, AGENT_NOT_EXIST } from "@/constants/codes.constants";
   import { SendCode } from "@/types/interfaces/login";
-  import { apiResCode, apiResMessage } from "@/utils/apiResponse";
+  import { apiResCode, apiResMessage, apiErrorMessage } from "@/utils/apiResponse";
+  import ImageCaptcha from "@/components/image-captcha/image-captcha.uvue";
+  import { isImageCaptchaEnabled, imageCaptchaValidationKey } from "@/utils/imageCaptcha";
   import { useI18n, toI18nParams, emptyI18nParams } from "@/utils/i18n";
 
   const { t: tFn } = useI18n();
@@ -95,6 +103,16 @@
 
   const captchaCode = ref<string>("");
   const countdown = ref<number>(59);
+  const sending = ref<boolean>(false);
+  const imageCaptchaId = ref<string>("");
+  const imageCaptchaCode = ref<string>("");
+  const imageCaptchaRefreshToken = ref<number>(0);
+  const needImageCaptcha = computed((): boolean => isImageCaptchaEnabled(props.tenantConfigInfo != null ? props.tenantConfigInfo : null));
+
+  function handleImageCaptchaChange(captchaId: string, captchaCode: string): void {
+    imageCaptchaId.value = captchaId;
+    imageCaptchaCode.value = captchaCode;
+  }
   let countdownTimer: number | null = null;
   const captchaInputRef = ref<any | null>(null);
   const isFocused = ref<boolean>(false);
@@ -225,6 +243,7 @@
     }
   };
 
+  // #ifndef APP-ANDROID
   const getClipboardAndPaste = async () => {
     try {
       const res = await uni.getClipboardData(new GetClipboardDataOptions());
@@ -240,6 +259,7 @@
       });
     }
   };
+  // #endif
 
   const handleInput = async (event: UniInputEvent) => {
     let value = `${event.detail.value}`;
@@ -294,7 +314,7 @@
     }
     // #endif
 
-    // #ifdef MP-WEIXIN || APP
+    // #ifdef MP-WEIXIN || APP-IOS || APP-HARMONY
     // 微信小程序和App平台在用户点击粘贴后触发此事件
     // 延迟一下确保粘贴操作完成后再读取
     setTimeout(() => {
@@ -304,7 +324,8 @@
   };
 
   const handleLongPress = async (event: any) => {
-    // #ifdef MP-WEIXIN || APP
+    // Android 的系统粘贴由 input 原生菜单完成并触发 handleInput，长按本身不读剪贴板。
+    // #ifdef MP-WEIXIN || APP-IOS || APP-HARMONY
     // 长按时直接读取剪贴板并询问是否填充
     try {
       const res = await uni.getClipboardData(new GetClipboardDataOptions());
@@ -340,10 +361,19 @@
   };
 
   const handleResend = async () => {
-    if (countdown.value > 0) return;
+    if (countdown.value > 0 || sending.value) return;
+    const validationKey = imageCaptchaValidationKey(needImageCaptcha.value, imageCaptchaId.value, imageCaptchaCode.value);
+    if (validationKey.length > 0) {
+      uni.showToast({ title: t(validationKey), icon: "none" });
+      return;
+    }
     const params = new SendCode();
     // Android：勿赋 SendCodeEnum，会序列化为 { value: "LOGIN_OR_REGISTER" }
     params.type = "LOGIN_OR_REGISTER";
+    if (needImageCaptcha.value) {
+      params.captchaId = imageCaptchaId.value;
+      params.captchaCode = imageCaptchaCode.value;
+    }
 
     if (isEmailAuth.value) {
       params.email = phoneOrEmailVal.value;
@@ -351,6 +381,7 @@
       params.phone = phoneOrEmailVal.value;
     }
     try {
+      sending.value = true;
       uni.showLoading({
         title: t("Mobile.Auth.sending"),
         mask: false,
@@ -373,6 +404,8 @@
             icon: "none",
             duration: 5000,
           });
+        } else {
+          uni.showToast({ title: message.length > 0 ? message : t("Mobile.Common.operationFailed"), icon: "none" });
         }
       } else {
         // 手机验证码
@@ -390,7 +423,13 @@
           });
         }
       }
+    } catch (error) {
+      const message = apiErrorMessage(error);
+      uni.showToast({ title: message.length > 0 ? message : t("Mobile.Common.operationFailed"), icon: "none" });
     } finally {
+      handleImageCaptchaChange("", "");
+      imageCaptchaRefreshToken.value = imageCaptchaRefreshToken.value + 1;
+      sending.value = false;
       uni.hideLoading();
     }
   };
@@ -421,6 +460,11 @@
     flex-direction: column;
   }
 
+  /* vapor: 主线嵌套样式反嵌套为顶层单类，取主线最新 px 值/配色。
+     - .captcha-verify-header 自身无声明，省略；.back-box/.iconfont 提为同层；
+     - border-radius:50% 沿 vapor 换算为 px（29px 盒的一半 = 29rpx）；
+     - :focus 伪类运行时丢弃，聚焦态样式（border + 白底 + outline）并入条件类 .active；
+     - &.disabled hoist 为同层单类（resend-btn 模板 :class 绑定）。 */
   .back-box {
     /* #ifdef H5 */
     display: inline-block;
@@ -428,17 +472,23 @@
     /* #ifndef H5 */
     display: flex;
     /* #endif */
-    width: 58rpx;
-    height: 58rpx;
-    line-height: 58rpx;
+    width: 29px;
+    height: 29px;
+    line-height: 29px;
     text-align: center;
     /* #ifdef APP */
-    background-color: #f5f6fa;
+    background-color: #f5f5f5;
     /* #endif */
     /* #ifndef APP */
-    background-color: rgba(12, 20, 102, 0.04);
+    background-color: rgba(0, 0, 0, 0.04);
     /* #endif */
     border-radius: 29rpx;
+  }
+
+  .iconfont {
+    font-size: 20px;
+    line-height: 29px;
+    color: #333;
   }
 
   .captcha-verify-content {
@@ -452,54 +502,52 @@
   }
 
   .title {
-    font-size: 40rpx;
-    line-height: 56rpx;
+    font-size: 20px;
+    line-height: 28px;
     font-weight: 600;
-    color: rgba(21, 23, 31, 1);
-    margin-bottom: 24rpx;
-    line-height: 64rpx;
+    color: rgba(0, 0, 0, 1);
+    margin-bottom: 12px;
+    line-height: 32px;
     text-align: center;
   }
 
   .phone-info {
-    font-size: 28rpx;
+    font-size: 14px;
     font-weight: 400;
-    color: rgba(21, 23, 31, 0.7);
-    margin-bottom: 80rpx;
-    line-height: 44rpx;
+    color: rgba(0, 0, 0, 0.7);
+    margin-bottom: 40px;
+    line-height: 22px;
     text-align: center;
   }
 
   .captcha-input-container {
     display: flex;
     justify-content: center;
-    margin-bottom: 80rpx;
+    margin-bottom: 40px;
   }
 
   .captcha-input {
     width: 100%;
-    // max-width: 600rpx;
-    height: 88rpx;
-    border: 2rpx solid transparent;
-    border-radius: 16rpx;
+    height: 44px;
+    border: 1px solid transparent;
+    border-radius: 8px;
     text-align: left;
-    font-size: 32rpx;
+    font-size: 16px;
     font-weight: 400;
-    color: rgba(21, 23, 31, 1);
+    color: rgba(0, 0, 0, 1);
     /* #ifdef APP */
-    background-color: #f5f6fa;
+    background-color: #f5f5f5;
     /* #endif */
     /* #ifndef APP */
-    background-color: rgba(12, 20, 102, 0.04);
+    background-color: rgba(0, 0, 0, 0.04);
     /* #endif */
-    padding: 0 24rpx;
-    // letter-spacing: 8rpx;
+    padding: 0 12px;
   }
 
   // vapor: :focus 伪类运行时丢弃，聚焦态样式（border + 白底 + outline）并入 .active
   //（input 已 :class="{ active: isFocused }"，isFocused 由 @focus/@blur 驱动）
   .active {
-    border-color: rgba(81, 71, 255, 1);
+    border-color: #111111;
     background-color: #ffffff;
     /* #ifndef APP */
     outline: none;
@@ -511,21 +559,21 @@
     flex-direction: row;
     justify-content: flex-end;
     align-items: center;
-    font-size: 28rpx;
+    font-size: 14px;
     font-weight: 400;
-    line-height: 44rpx;
-    color: rgba(21, 23, 31, 0.7);
+    line-height: 22px;
+    color: rgba(0, 0, 0, 0.7);
   }
 
   .countdown {
-    margin-right: 16rpx;
+    margin-right: 8px;
   }
 
   .resend-btn {
     /* #ifndef APP */
     cursor: pointer;
     /* #endif */
-    color: #5147ff;
+    color: #111111;
   }
 
   // vapor: 原 &.disabled hoist 为同层单类

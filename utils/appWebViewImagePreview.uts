@@ -1,0 +1,932 @@
+/**
+ * App web-view 内嵌 H5 的图片预览。
+ *
+ * uni.previewImage 在 H5 关闭时会 history.back / uni.navigateBack，
+ * 内嵌 WebView 里会把承载页（agent-detail）一并弹掉，表现为回到首页。
+ * H5（浏览器直开 + App 内嵌）统一走自绘遮罩，带计数、切图和下载。
+ */
+import { getApiBaseUrl } from "@/constants/config";
+import { ACCESS_TOKEN } from "@/constants/home.constants";
+import { isAppWebViewEmbedded, applyXClientTypeHeader } from "@/utils/appWebViewDetect";
+import { downloadAuthProtectedFileToTemp, errorReasonText, isAuthProtectedFileUrl, resolveAuthProtectedFileFetchUrl } from "@/utils/authProtectedFileUrl";
+import { t as translateFn, emptyI18nParams } from "@/utils/i18n";
+import { objectI18nParams } from "@/utils/i18nParams";
+
+const t = (key: string): string => translateFn(key, emptyI18nParams(), "");
+
+type PreviewOpenHandler = (urls: string[], current: string) => void;
+
+let previewHostOpen: PreviewOpenHandler | null = null;
+let previewHookInstalled: boolean = false;
+
+function isAlreadyAbsoluteMediaUrl(url: string): boolean {
+  if (url.indexOf("http://") == 0 || url.indexOf("https://") == 0) {
+    return true;
+  }
+  if (url.indexOf("data:") == 0 || url.indexOf("blob:") == 0) {
+    return true;
+  }
+  if (
+    url.indexOf("file://") == 0 ||
+    url.indexOf("wxfile://") == 0 ||
+    url.indexOf("content://") == 0 ||
+    url.indexOf("uniapp://") == 0 ||
+    url.indexOf("internal://") == 0 ||
+    url.indexOf("_doc/") == 0 ||
+    url.indexOf("_www/") == 0
+  ) {
+    return true;
+  }
+  // #ifdef APP
+  // chooseImage 的 tempFilePaths 也可能直接是系统绝对路径，不能拼 API origin。
+  if (url.indexOf("/storage/") == 0 || url.indexOf("/data/user/") == 0 ||
+      url.indexOf("/var/mobile/") == 0 || url.indexOf("/private/var/") == 0 ||
+      url.indexOf("/tmp/") == 0) return true;
+  // #endif
+  // #ifdef APP-HARMONY
+  // 鸿蒙沙箱绝对路径没有 file:// scheme（/data/storage/el2/base/cache/…）：遗漏会被
+  // 当相对路径拼上 API origin 成废址，预览全空。受保护图片在鸿蒙就是先下载落这里。
+  if (url.indexOf("/data/storage/") == 0) return true;
+  // #endif
+  return false;
+}
+
+function isUsableHttpOrigin(origin: string): boolean {
+  if (origin.length == 0 || origin == "null") {
+    return false;
+  }
+  if (origin.indexOf("http://") == 0 || origin.indexOf("https://") == 0) {
+    return true;
+  }
+  return false;
+}
+
+function resolvePageOrigin(): string {
+  // #ifdef H5 || WEB
+  try {
+    const loc = window.location;
+    if (loc != null) {
+      const protocol = `${loc.protocol}`;
+      const host = `${loc.host}`;
+      // Android WebView 上 origin 偶发为 null / file://，host 仍可用
+      if (
+        protocol.length > 0 &&
+        host.length > 0 &&
+        protocol.indexOf("http") == 0
+      ) {
+        return `${protocol}//${host}`;
+      }
+      const origin = `${loc.origin}`;
+      if (isUsableHttpOrigin(origin) == true) {
+        return origin;
+      }
+    }
+  } catch (_e) {
+    // ignore
+  }
+  // #endif
+  const apiBase = getApiBaseUrl();
+  if (isUsableHttpOrigin(apiBase) == true) {
+    return apiBase;
+  }
+  return "";
+}
+
+function extractHttpOrigin(url: string): string {
+  if (url.indexOf("http://") != 0 && url.indexOf("https://") != 0) {
+    return "";
+  }
+  const protoIdx = url.indexOf("://");
+  if (protoIdx < 0) {
+    return "";
+  }
+  const after = url.substring(protoIdx + 3);
+  const slashIdx = after.indexOf("/");
+  if (slashIdx < 0) {
+    return url;
+  }
+  return url.substring(0, protoIdx + 3 + slashIdx);
+}
+
+/** 站点根路径（/api/...、/static/... 等）或当前页 / 接口同源地址。第三方 CDN 不算。 */
+function isSameOriginPreviewUrl(url: string): boolean {
+  if (url.indexOf("/") == 0 && url.indexOf("//") != 0) {
+    return true;
+  }
+  const urlOrigin = extractHttpOrigin(url);
+  if (urlOrigin.length == 0) {
+    return false;
+  }
+  const pageOrigin = resolvePageOrigin();
+  if (pageOrigin.length > 0 && urlOrigin == pageOrigin) {
+    return true;
+  }
+  const apiBase = getApiBaseUrl();
+  if (apiBase.length > 0 && urlOrigin == apiBase) {
+    return true;
+  }
+  return false;
+}
+
+function toAbsolutePreviewUrl(url: string): string {
+  if (url.length == 0) {
+    return url;
+  }
+  if (isAlreadyAbsoluteMediaUrl(url) == true) {
+    return url;
+  }
+  if (url.indexOf("//") == 0) {
+    // #ifdef H5 || WEB
+    try {
+      const proto = window.location.protocol;
+      if (proto != null && proto.length > 0) {
+        return `${proto}${url}`;
+      }
+    } catch (_eProto) {
+      // ignore
+    }
+    // #endif
+    return `https:${url}`;
+  }
+  const path = url.indexOf("/") == 0 ? url : `/${url}`;
+  const apiBase = getApiBaseUrl();
+  if (path.indexOf("/api/") == 0 && isUsableHttpOrigin(apiBase) == true) {
+    return `${apiBase}${path}`;
+  }
+  const origin = resolvePageOrigin();
+  if (origin.length == 0) {
+    return path;
+  }
+  return `${origin}${path}`;
+}
+
+/**
+ * 预览必须用绝对 URL：页面内 img 可用 /api/... 等根路径，
+ * uni.previewImage 会把根路径当成本地资源，出现黑底裂图（如 3/3 刷新图标）。
+ */
+export function normalizePreviewImageUrl(url: string): string {
+  // ACCESS_TOKEN 不是一次性 _ticket，不能直接拼成查询参数；受保护的 /api/f/
+  // 图片由调用方通过 authProtectedFileUrl 携带 Bearer 拉成临时/blob 地址。
+  return toAbsolutePreviewUrl(url);
+}
+
+function normalizePreviewImageUrls(urls: string[]): string[] {
+  const out: string[] = [];
+  const len = urls.length;
+  for (let i = 0; i < len; i++) {
+    out.push(normalizePreviewImageUrl(urls[i]));
+  }
+  return out;
+}
+
+/** uni-app x App 端 current 只接受索引，H5 端仍使用 URL。 */
+export function previewImageIndex(urls: string[], current: string): number {
+  for (let i = 0; i < urls.length; i++) {
+    if (urls[i] == current) return i;
+  }
+  return 0;
+}
+
+/**
+ * 会话页预览遮罩挂载 / 卸载时登记。
+ */
+export function setAppWebViewImagePreviewHost(
+  open: PreviewOpenHandler | null,
+): void {
+  previewHostOpen = open;
+}
+
+function toUrlList(raw: any): string[] {
+  const urls: string[] = [];
+  if (raw == null) {
+    return urls;
+  }
+  try {
+    const arr = raw as string[];
+    const len = arr.length;
+    for (let i = 0; i < len; i++) {
+      const item = arr[i];
+      if (item != null) {
+        const text = `${item}`;
+        if (text.length > 0) {
+          urls.push(text);
+        }
+      }
+    }
+  } catch (_e) {
+    // ignore
+  }
+  return urls;
+}
+
+function resolveCurrentUrl(urls: string[], currentRaw: any): string {
+  if (urls.length == 0) {
+    return "";
+  }
+  if (currentRaw == null) {
+    return urls[0];
+  }
+  if (typeof currentRaw == "number") {
+    const idx = currentRaw as number;
+    if (idx >= 0 && idx < urls.length) {
+      return urls[idx];
+    }
+    return urls[0];
+  }
+  const text = `${currentRaw}`;
+  if (text.length == 0) {
+    return urls[0];
+  }
+  for (let i = 0; i < urls.length; i++) {
+    if (urls[i] == text) {
+      return text;
+    }
+  }
+  const asNum = parseFloat(text);
+  if (!isNaN(asNum) && asNum >= 0 && asNum < urls.length) {
+    const idx = asNum as number;
+    return urls[idx];
+  }
+  return text;
+}
+
+function tryOpenHost(urls: string[], current: string): boolean {
+  // #ifdef H5 || WEB
+  const opener = previewHostOpen;
+  if (opener == null) {
+    return false;
+  }
+  if (current.length == 0 && urls.length == 0) {
+    return false;
+  }
+  const next = current.length > 0 ? current : urls[0];
+  opener(urls, next);
+  return true;
+  // #endif
+  // #ifndef H5 || WEB
+  return false;
+  // #endif
+}
+
+/**
+ * 解析 uni.previewImage 入参并尝试走内嵌遮罩。
+ * 相对路径先转成绝对 URL，再交给遮罩。
+ * @returns 已由遮罩承接时为 true
+ */
+export function tryOpenAppWebViewImagePreview(options: any): boolean {
+  if (options == null) {
+    return false;
+  }
+  const obj = options as UTSJSONObject;
+  const rawUrls = toUrlList(obj["urls"]);
+  const rawCurrent = resolveCurrentUrl(rawUrls, obj["current"]);
+  const urls = normalizePreviewImageUrls(rawUrls);
+  const current = normalizePreviewImageUrl(rawCurrent);
+  return tryOpenHost(urls, current);
+}
+
+/**
+ * 与 uni.previewImage 同语义；相对路径转为绝对地址后再预览。
+ * H5 走自绘遮罩（含下载），其它端走官方预览。
+ */
+export function previewImageCompat(urls: string[], current: string): void {
+  const absUrls = normalizePreviewImageUrls(urls);
+  const absCurrent = normalizePreviewImageUrl(current);
+  if (absUrls.length == 0) return;
+  if (tryOpenHost(absUrls, absCurrent) == true) {
+    return;
+  }
+  // #ifdef APP
+  uni.previewImage({
+    urls: absUrls,
+    current: previewImageIndex(absUrls, absCurrent),
+    fail: (error) => {
+      if (error.errCode == 1101001) return;
+      console.warn("[image-preview] App preview failed:", error.errMsg);
+      uni.showToast({ title: t("Mobile.Intervention.McpAsk.previewImageFailed"), icon: "none" });
+    },
+  });
+  return;
+  // #endif
+  // #ifndef APP
+  uni.previewImage({
+    urls: absUrls,
+    current: absCurrent,
+  });
+  // #endif
+}
+
+function previewWithNormalizedOptions(options: any): void {
+  if (options == null) {
+    return;
+  }
+  const obj = options as UTSJSONObject;
+  const rawUrls = toUrlList(obj["urls"]);
+  const rawCurrent = resolveCurrentUrl(rawUrls, obj["current"]);
+  const absUrls = normalizePreviewImageUrls(rawUrls);
+  const absCurrent = normalizePreviewImageUrl(rawCurrent);
+  if (tryOpenHost(absUrls, absCurrent) == true) {
+    return;
+  }
+  uni.previewImage({
+    urls: absUrls,
+    current: absCurrent,
+  });
+}
+
+/**
+ * 挂 window.__nuwaxPreviewImage，供 mp-html 走自绘遮罩。
+ * 不改写 uni.previewImage。H5 会话页挂载遮罩后由此承接，带下载按钮。
+ */
+export function installAppWebViewImagePreviewHook(): void {
+  // #ifdef H5 || WEB
+  if (previewHookInstalled == true) {
+    return;
+  }
+  try {
+    const w = window as any;
+    if (w == null) {
+      return;
+    }
+    w.__nuwaxPreviewImage = (options: any): void => {
+      previewWithNormalizedOptions(options);
+    };
+    previewHookInstalled = true;
+  } catch (_e) {
+    // ignore
+  }
+  // #endif
+}
+
+/** 页面卸载时去掉 hook，避免残留影响后续非内嵌页。 */
+export function uninstallAppWebViewImagePreviewHook(): void {
+  // #ifdef H5 || WEB
+  if (previewHookInstalled != true) {
+    return;
+  }
+  try {
+    const w = window as any;
+    if (w != null) {
+      w.__nuwaxPreviewImage = null;
+    }
+  } catch (_e) {
+    // ignore
+  }
+  previewHookInstalled = false;
+  // #endif
+}
+
+function guessPreviewImageFileName(url: string): string {
+  let path = url;
+  const hashIdx = path.indexOf("#");
+  if (hashIdx >= 0) {
+    path = path.substring(0, hashIdx);
+  }
+  const queryIdx = path.indexOf("?");
+  if (queryIdx >= 0) {
+    path = path.substring(0, queryIdx);
+  }
+  const slashIdx = path.lastIndexOf("/");
+  if (slashIdx >= 0 && slashIdx < path.length - 1) {
+    const name = path.substring(slashIdx + 1);
+    if (name.length > 0 && name.indexOf(".") >= 0) {
+      return name;
+    }
+  }
+  return `nuwax_image_${Date.now()}.jpg`;
+}
+
+function resolvePreviewDownloadMimeType(header: any | null): string {
+  if (header == null) {
+    return "image/jpeg";
+  }
+  const obj = header as UTSJSONObject;
+  let ct = obj["content-type"];
+  if (ct == null) {
+    ct = obj["Content-Type"];
+  }
+  if (ct != null && `${ct}`.length > 0) {
+    return `${ct}`;
+  }
+  return "image/jpeg";
+}
+
+// #ifdef H5 || WEB
+function triggerBrowserImageDownload(blobUrl: string, fileName: string): void {
+  try {
+    const doc = document;
+    const anchor = doc.createElement("a");
+    anchor.href = blobUrl;
+    anchor.download = fileName;
+    anchor.style.display = "none";
+    doc.body.appendChild(anchor);
+    anchor.click();
+    doc.body.removeChild(anchor);
+  } catch (_e) {
+    // ignore
+  }
+}
+
+/**
+ * 预览页 → 原生：保存当前图到相册。
+ * 不走 nativeDownloadBridge（那是文件树 zip 下载桥）。
+ */
+function postPreviewSaveImageToNative(url: string, fileName: string): boolean {
+  try {
+    const w = window as any;
+    if (w == null) {
+      return false;
+    }
+    const uniGlobal = w.uni;
+    if (
+      uniGlobal == null ||
+      uniGlobal.webView == null ||
+      uniGlobal.webView.postMessage == null
+    ) {
+      return false;
+    }
+    uniGlobal.webView.postMessage({
+      "data": {
+        "type": "download",
+        "action": "saveImage",
+        "url": url,
+        "filename": fileName,
+      } as UTSJSONObject,
+    });
+    return true;
+  } catch (_e) {
+    return false;
+  }
+}
+// #endif
+
+/**
+ * 预览页下载当前图片。
+ * App 内嵌 H5：走原生保存相册（WebView 会忽略 a[download]）。
+ * 浏览器直开：仍走 blob 下载。
+ */
+export function downloadPreviewImage(url: string): void {
+  if (url.length == 0) {
+    return;
+  }
+  // #ifdef APP
+  savePreviewImageToAlbumInApp(url);
+  return;
+  // #endif
+  // #ifdef H5 || WEB
+  const fileName = guessPreviewImageFileName(url);
+
+  if (
+    isAppWebViewEmbedded() == true &&
+    url.indexOf("data:") != 0 &&
+    url.indexOf("blob:") != 0
+  ) {
+    if (postPreviewSaveImageToNative(url, fileName) == true) {
+      return;
+    }
+  }
+
+  uni.showLoading({ title: t("Mobile.FileTree.downloading"), mask: true });
+
+  if (url.indexOf("data:") == 0 || url.indexOf("blob:") == 0) {
+    triggerBrowserImageDownload(url, fileName);
+    uni.hideLoading();
+    uni.showToast({
+      title: t("Mobile.FileTree.downloadComplete"),
+      icon: "success",
+    });
+    return;
+  }
+
+    const header = new UTSJSONObject();
+    if (isSameOriginPreviewUrl(url) == true) {
+      applyXClientTypeHeader(header);
+    }
+
+    uni.request({
+      url: url,
+      method: "GET",
+      header: header,
+    responseType: "arraybuffer",
+    dataType: "text",
+    success: (res) => {
+      uni.hideLoading();
+      if (res.statusCode == 200 && res.data != null) {
+        try {
+          const mimeType = resolvePreviewDownloadMimeType(res.header);
+          const blob = new Blob([res.data as ArrayBuffer], { type: mimeType });
+          const objectUrl = URL.createObjectURL(blob);
+          triggerBrowserImageDownload(objectUrl, fileName);
+          setTimeout((): void => {
+            URL.revokeObjectURL(objectUrl);
+          }, 2000);
+          uni.showToast({
+            title: t("Mobile.FileTree.downloadComplete"),
+            icon: "none",
+          });
+          return;
+        } catch (_eBlob) {
+          // fallthrough
+        }
+      }
+      uni.showToast({
+        title: t("Mobile.FileTree.downloadNetworkFailed"),
+        icon: "none",
+      });
+    },
+    fail: (_err) => {
+      uni.hideLoading();
+      uni.showToast({
+        title: t("Mobile.FileTree.downloadNetworkFailed"),
+        icon: "none",
+      });
+    },
+  });
+  // #endif
+}
+
+/**
+ * APP 原生：下载预览图并保存到系统相册。
+ * 仅由内嵌 WebView 壳在收到预览页 saveImage 消息后调用。
+ */
+// #ifdef APP
+function readAlbumAuthorizeStatus(): string {
+  try {
+    const setting = uni.getAppAuthorizeSetting();
+    return `${setting.albumAuthorized}`;
+  } catch (_e) {
+    return "";
+  }
+}
+
+function isAlbumAccessDeniedForever(): boolean {
+  const status = readAlbumAuthorizeStatus();
+  return status == "denied" || status == "config error" || status == "restricted";
+}
+
+function readUniFailMessage(err: any | null): string {
+  if (err == null) {
+    return "";
+  }
+  try {
+    const obj = err as UTSJSONObject;
+    const errMsg = obj["errMsg"];
+    if (errMsg != null) {
+      return `${errMsg}`;
+    }
+    const message = obj["message"];
+    if (message != null) {
+      return `${message}`;
+    }
+  } catch (_e) {
+    // ignore
+  }
+  return `${err}`;
+}
+
+function isAlbumPermissionError(errMsg: string): boolean {
+  if (errMsg.length == 0) {
+    return false;
+  }
+  const lower = errMsg.toLowerCase();
+  return (
+    lower.indexOf("auth deny") >= 0 ||
+    lower.indexOf("auth denied") >= 0 ||
+    lower.indexOf("authorize:fail") >= 0 ||
+    lower.indexOf("no permission") >= 0 ||
+    lower.indexOf("permission denied") >= 0 ||
+    lower.indexOf("unauthorized") >= 0 ||
+    lower.indexOf("not authorized") >= 0 ||
+    lower.indexOf("access denied") >= 0 ||
+    lower.indexOf("user denied") >= 0 ||
+    errMsg.indexOf("没有权限") >= 0 ||
+    errMsg.indexOf("权限被拒") >= 0 ||
+    errMsg.indexOf("权限拒绝") >= 0
+  );
+}
+
+function guideSaveImageAlbumSettings(): void {
+  uni.showModal({
+    title: t("Mobile.AgentDetail.albumPermissionTitle"),
+    content: t("Mobile.ImagePreview.albumPermissionSaveContent"),
+    confirmText: t("Mobile.Voice.goToSettings"),
+    cancelText: t("Mobile.Common.cancel"),
+    success: (res) => {
+      if (res.confirm == true) {
+        uni.openAppAuthorizeSetting({});
+      }
+    },
+  });
+}
+
+/** 相册保存反馈 toast。aboveDialog=true：保存期间有原生全屏弹层盖着 uni 窗口（Android
+ *  原生图片查看器 Dialog）——uni.showToast 默认画在页面层会被盖住看不见，须带 position
+ *  走系统级 android.widget.Toast（原生 Toast 窗口在任何应用窗口之上；该分支不渲染
+ *  icon，只出居中文本）。 */
+function albumSaveToast(title: string, icon: string, aboveDialog: boolean): void {
+  if (aboveDialog) {
+    uni.showToast({ title: title, icon: icon, position: "center" });
+  } else {
+    uni.showToast({ title: title, icon: icon });
+  }
+}
+
+/**
+ * 把媒体地址取到本地临时文件（保存相册 / 原生查看器共用）。
+ *
+ * ★受保护 `/api/f/**` 必须走 downloadAuthProtectedFileToTemp（与文件详情页下载同一条链路）：
+ * 鸿蒙下载器跟随 302 到对象存储时会把 Authorization 原样转发，S3/MinIO 把它当非法签名
+ * 直接回 400 —— 2026-11-16 真机实证：会话页长按视频「下载视频」1~2 秒即弹
+ * 「下载失败，请检查网络」，同一条视频在 Android/iOS 正常（这两端跨主机重定向会丢鉴权头）。
+ * 统一链路的鸿蒙分支先用 /api/file/ak/refresh 换临时签名直链，再以空请求头下载。
+ *
+ * 非受保护地址（CDN / S3 直链）保持原来的裸下载：只在同源时带 Bearer，
+ * 对象存储见到业务 JWT 同样会 400。
+ */
+function downloadMediaFileForApp(url: string): Promise<string> {
+  // #ifdef APP
+  // 受保护文件走统一链路（鸿蒙=ak 直链三级兜底，Android/iOS=原 Bearer 行为）。
+  // 文件详情页能下载而这里不能的差别就在这一条：原先本函数绕过统一链路直接带 Bearer。
+  if (isAuthProtectedFileUrl(url)) {
+    return downloadAuthProtectedFileToTemp(url);
+  }
+  // #endif
+  const fetchUrl = resolveAuthProtectedFileFetchUrl(url);
+  const sameOrigin = isSameOriginPreviewUrl(fetchUrl) == true;
+  const header = new UTSJSONObject();
+  if (sameOrigin) {
+    const tokenRaw = uni.getStorageSync(ACCESS_TOKEN);
+    const token = tokenRaw != null ? `${tokenRaw}` : "";
+    if (token.length > 0) {
+      header.set("Authorization", `Bearer ${token}`);
+    }
+    applyXClientTypeHeader(header);
+  }
+  return new Promise<string>((resolve, reject) => {
+    uni.downloadFile({
+      url: fetchUrl,
+      header: header,
+      success: (res) => {
+        const tempPath = res.tempFilePath;
+        if (res.statusCode == 200 && tempPath != null && tempPath.length > 0) {
+          resolve(tempPath);
+          return;
+        }
+        reject(new Error(translateFn("Mobile.Error.downloadStatus", objectI18nParams({ status: res.statusCode }))));
+      },
+      fail: (err) => {
+        const msg = readUniFailMessage(err);
+        reject(new Error(msg.length > 0 ? msg : "downloadFile fail"));
+      },
+    });
+  });
+}
+
+/**
+ * APP 原生：下载预览图并保存到系统相册。内嵌 WebView 壳的预览保存、Android 原生
+ * 图片查看器长按保存（经 chat.uvue ActionSheet 确认）共用本函数。
+ * @param toastAboveDialog 调用方有原生全屏弹层盖着页面层时传 true：反馈 toast 走
+ *  系统级（position 分支）、跳过页面级 showLoading（同样会被盖住，跳过避免无谓闪烁）。
+ */
+export function savePreviewImageToAlbumInApp(
+  downloadUrl: string,
+  toastAboveDialog: boolean = false,
+): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    if (downloadUrl.length == 0) {
+      reject(new Error(t("Mobile.FileTree.downloadNetworkFailed")));
+      return;
+    }
+    // iOS 拒绝一次后系统不再弹授权窗；下次点击应引导去设置，而不是直接保存失败。
+    // #ifdef APP-IOS
+    if (isAlbumAccessDeniedForever() == true) {
+      guideSaveImageAlbumSettings();
+      reject(new Error(t("Mobile.ImagePreview.saveToAlbumFailed")));
+      return;
+    }
+    // #endif
+    if (toastAboveDialog != true) {
+      uni.showLoading({ title: t("Mobile.FileTree.downloading"), mask: true });
+    }
+    // 统一走 downloadMediaFileForApp：受保护 /api/f/** 在鸿蒙必须 ak 直链下载，
+    // 否则 302 转发 Bearer 被对象存储 400（与「下载视频」同一个坑）
+    downloadMediaFileForApp(downloadUrl).then((tempPath: string): void => {
+      uni.saveImageToPhotosAlbum({
+        filePath: tempPath,
+        success: (_saveRes) => {
+          uni.hideLoading();
+          albumSaveToast(t("Mobile.ImagePreview.savedToAlbum"), "success", toastAboveDialog);
+          resolve();
+        },
+        fail: (saveErr) => {
+          uni.hideLoading();
+          console.error("保存预览图到相册失败:", saveErr);
+          const saveErrMsg = readUniFailMessage(saveErr);
+          if (isAlbumPermissionError(saveErrMsg) == true || isAlbumAccessDeniedForever() == true) {
+            guideSaveImageAlbumSettings();
+          } else {
+            albumSaveToast(t("Mobile.ImagePreview.saveToAlbumFailed"), "none", toastAboveDialog);
+          }
+          reject(saveErr);
+        },
+      });
+    }).catch((err: any | null): void => {
+      uni.hideLoading();
+      albumSaveToast(t("Mobile.FileTree.downloadNetworkFailed"), "none", toastAboveDialog);
+      reject(err != null ? err : new Error(t("Mobile.FileTree.downloadNetworkFailed")));
+    });
+  });
+}
+
+/**
+ * 下载预览图到临时文件（onOk=本地临时路径，onFail=错误消息）。
+ * 供 nuwax-image-viewer 原生查看器取图：与 savePreviewImageToAlbumInApp 同一网络栈与
+ * 鉴权规则（同源带 Bearer + X-Client-Type；CDN/S3 直链裸下——带 JWT 会 400），
+ * 规避原生 ImageSource 直连的 TLS/UA/相对路径差异。相对路径先归一化成绝对地址。
+ */
+export function downloadPreviewImageToTemp(
+  url: string,
+  onOk: (path: string) => void,
+  onFail: (message: string) => void,
+): void {
+  const target = normalizePreviewImageUrl(url);
+  if (target.length == 0) {
+    onFail("empty url");
+    return;
+  }
+  // 统一走 downloadMediaFileForApp：受保护 /api/f/** 在鸿蒙必须 ak 直链下载
+  // （原生查看器取图同样会撞 302 转发 Bearer → 400）
+  downloadMediaFileForApp(target).then((tempPath: string): void => {
+    onOk(tempPath);
+  }).catch((err: any | null): void => {
+    onFail(errorReasonText(err));
+  });
+}
+
+/**
+ * APP 原生：下载视频并保存到系统相册（IM 视频消息长按「下载视频」）。
+ * 与 savePreviewImageToAlbumInApp 同骨架，差异点：
+ * - saveVideoToPhotosAlbum；成功文案通用（"已保存至相册"），失败用视频专属 key；
+ * - 入参允许站内相对路径（IM body.url 是 /api/f/... 原样地址，先归一化再下载）；
+ *   鉴权头仍按原始地址判定（相对路径恒同源 → 带 Bearer；CDN 直链不带，S3/MinIO 带 JWT 会 400）。
+ */
+export function saveVideoToAlbumInApp(downloadUrl: string): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    if (downloadUrl.length == 0) {
+      reject(new Error(t("Mobile.FileTree.downloadNetworkFailed")));
+      return;
+    }
+    // iOS 拒绝一次后系统不再弹授权窗；下次点击应引导去设置，而不是直接保存失败。
+    // #ifdef APP-IOS
+    if (isAlbumAccessDeniedForever() == true) {
+      guideSaveImageAlbumSettings();
+      reject(new Error(t("Mobile.ImagePreview.saveVideoToAlbumFailed")));
+      return;
+    }
+    // #endif
+    uni.showLoading({ title: t("Mobile.FileTree.downloading"), mask: true });
+    // 统一走 downloadMediaFileForApp：受保护 /api/f/** 在鸿蒙用 ak 直链下载
+    // （原先这里直接带 Bearer，302 到对象存储被 400 拒绝 → 长按下载视频必失败）
+    downloadMediaFileForApp(downloadUrl).then((tempPath: string): void => {
+      uni.saveVideoToPhotosAlbum({
+        filePath: tempPath,
+        success: (_saveRes) => {
+          uni.hideLoading();
+          uni.showToast({
+            title: t("Mobile.ImagePreview.savedToAlbum"),
+            icon: "success",
+          });
+          resolve();
+        },
+        fail: (saveErr) => {
+          uni.hideLoading();
+          console.error("保存视频到相册失败:", saveErr);
+          const saveErrMsg = readUniFailMessage(saveErr);
+          if (isAlbumPermissionError(saveErrMsg) == true || isAlbumAccessDeniedForever() == true) {
+            guideSaveImageAlbumSettings();
+          } else {
+            uni.showToast({
+              title: t("Mobile.ImagePreview.saveVideoToAlbumFailed"),
+              icon: "none",
+            });
+          }
+          reject(saveErr);
+        },
+      });
+    }).catch((err: any | null): void => {
+      uni.hideLoading();
+      uni.showToast({
+        title: t("Mobile.FileTree.downloadNetworkFailed"),
+        icon: "none",
+      });
+      reject(err != null ? err : new Error(t("Mobile.FileTree.downloadNetworkFailed")));
+    });
+  });
+}
+
+/**
+ * 二维码临时文件路径。
+ * 鸿蒙 USER_DATA_PATH 是 unifile://，相册进程读不到，保存会直接失败。
+ * 这里改用 UIAbility 沙盒 filesDir 的真实路径。
+ */
+function qrAlbumTempFilePath(fileName: string): string {
+  // #ifdef APP-HARMONY
+  const filesDir = `${UTSHarmony.getUIAbilityContext().getApplicationContext().filesDir}`;
+  return `${filesDir}/${fileName}`;
+  // #endif
+  // #ifndef APP-HARMONY
+  return `${uni.env.USER_DATA_PATH}/${fileName}`;
+  // #endif
+}
+
+/** 交给相册保存的路径。鸿蒙需要 file:// 沙盒地址，相册进程才能打开。 */
+function qrAlbumSaveFilePath(filePath: string): string {
+  // #ifdef APP-HARMONY
+  if (filePath.indexOf("file://") == 0) {
+    return filePath;
+  }
+  if (filePath.indexOf("/") == 0) {
+    return `file://${filePath}`;
+  }
+  // #endif
+  return filePath;
+}
+
+/**
+ * APP 原生：把 data:image/...;base64,... 直存系统相册（二维码保存图专用）。
+ * 与 savePreviewImageToAlbumInApp 差异：无下载步骤——base64 先写沙盒临时文件
+ * （writeFile encoding base64），成功后 saveImageToPhotosAlbum。
+ * 只有保存接口返回的错误明确是权限拒绝时才引导去设置。
+ * writeFile 本身 fail 的端 → 降级 previewImageCompat 让用户长按保存。
+ */
+export function saveDataUrlImageToAlbumInApp(dataUrl: string, fileName: string): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    const commaIdx = dataUrl.indexOf(",");
+    if (dataUrl.indexOf("data:image/") != 0 || commaIdx < 0) {
+      reject(new Error(t("Mobile.ImagePreview.saveToAlbumFailed")));
+      return;
+    }
+    const base64 = dataUrl.substring(commaIdx + 1);
+    if (base64.length == 0) {
+      reject(new Error(t("Mobile.ImagePreview.saveToAlbumFailed")));
+      return;
+    }
+    // iOS 拒绝一次后系统不再弹授权窗；下次点击应引导去设置，而不是直接保存失败。
+    // #ifdef APP-IOS
+    if (isAlbumAccessDeniedForever() == true) {
+      guideSaveImageAlbumSettings();
+      reject(new Error(t("Mobile.ImagePreview.saveToAlbumFailed")));
+      return;
+    }
+    // #endif
+    const safeName = fileName.length > 0 ? fileName : `qr-${Date.now()}.png`;
+    const filePath = qrAlbumTempFilePath(safeName);
+    // 全程不 showLoading：页面用按钮「保存中...」态作反馈（遮罩在快操作下
+    // 的出现/消失本身就是一次全屏闪动，双层反馈真机实测观感差）
+    uni.getFileSystemManager().writeFile({
+      filePath: filePath,
+      data: base64,
+      encoding: "base64",
+      success: (_res) => {
+        uni.saveImageToPhotosAlbum({
+          filePath: qrAlbumSaveFilePath(filePath),
+          success: (_saveRes) => {
+            uni.showToast({
+              title: t("Mobile.ImagePreview.savedToAlbum"),
+              icon: "success",
+            });
+            // 沙盒临时文件即写即清（失败静默：占一份缓存空间，无功能影响）
+            uni.getFileSystemManager().unlink({
+              filePath: filePath,
+              fail: (_unlinkErr) => {},
+            });
+            resolve();
+          },
+          fail: (saveErr) => {
+            console.error("保存二维码图到相册失败:", saveErr);
+            const saveErrMsg = readUniFailMessage(saveErr);
+            if (isAlbumPermissionError(saveErrMsg) == true) {
+              guideSaveImageAlbumSettings();
+            } else {
+              uni.showToast({
+                title: t("Mobile.ImagePreview.saveToAlbumFailed"),
+                icon: "none",
+              });
+            }
+            reject(saveErr);
+          },
+        });
+      },
+      fail: (err) => {
+        // 写盘失败的端：降级系统预览，用户长按自带保存
+        previewImageCompat([dataUrl], dataUrl);
+        uni.showToast({
+          title: t("Mobile.Qr.saveFallbackPreview"),
+          icon: "none",
+        });
+        reject(err);
+      },
+    });
+  });
+}
+// #endif

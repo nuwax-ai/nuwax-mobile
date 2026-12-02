@@ -147,7 +147,12 @@ export class StreamPcmRecorder {
    * 用户按下后只重新挂 tap，首帧不再空等 1s、也不会被自愈重启切掉开头。
    */
   prepareSession(): void {
+    console.log("[PCMRec-UTS] prepareSession")
     this.bridge.prepareSession()
+    const diag = this.bridge.takeDiag()
+    if (diag.length > 0) {
+      console.log("[PCMRec-DIAG] " + diag)
+    }
   }
 
   /**
@@ -361,5 +366,241 @@ export class StreamPcmRecorder {
       this.pollTimer = 0
     }
     this.polling = false
+  }
+}
+
+/**
+ * iOS 相机 / 相册授权预检（H5 内嵌页拍照/选图前调用）。
+ * 结果经 permissionResolved / permissionGranted 轮询拉取，与麦克风授权同一模式。
+ * 注意：iOS 桥 Bool 用 `== true` 严格比较恒不成立，必须真值判断。
+ */
+const voiceNoteBackgroundBridge = new VoiceNoteBackgroundBridge()
+
+/**
+ * 伙伴页录音。一次会话共用一个 AVAudioEngine，每段单独写成 m4a。与 StreamPcmRecorder 无关。
+ * start / rotate 返回落盘绝对路径，失败返回空字符串。stop、pause、resume 成功返回 "1"。
+ */
+export class VoiceNoteM4aRecorder {
+  private bridge: VoiceNoteM4aBridge = new VoiceNoteM4aBridge()
+
+  start(localId: string, indexName: string): Promise<string> {
+    try {
+      const path = this.bridge.startSegment(localId + "|" + indexName)
+      return Promise.resolve(`${path}`)
+    } catch (e) {
+      console.warn(`[voice-note] m4a start failed ${e.message}`)
+      return Promise.resolve("")
+    }
+  }
+
+  /** 打断后重开一段。iOS 录音器还在，直接开下一段。 */
+  restart(localId: string, indexName: string): Promise<string> {
+    return this.start(localId, indexName)
+  }
+
+  /** 最近一次开录失败的原因。成功时为空。 */
+  takeLastError(): string {
+    try {
+      return `${this.bridge.takeLastError()}`
+    } catch (_e) {
+      return ""
+    }
+  }
+
+  /** 封上当前段并打开下一段。 */
+  rotate(localId: string, indexName: string): Promise<string> {
+    try {
+      const path = this.bridge.rotateSegment(localId + "|" + indexName)
+      return Promise.resolve(`${path}`)
+    } catch (e) {
+      console.warn(`[voice-note] m4a rotate failed ${e.message}`)
+      return Promise.resolve("")
+    }
+  }
+
+  stop(): Promise<string> {
+    try {
+      return Promise.resolve(`${this.bridge.stopSegment()}`)
+    } catch (e) {
+      console.warn(`[voice-note] m4a stop failed ${e.message}`)
+      return Promise.resolve("0")
+    }
+  }
+
+  /** 第三方语音打断时封口，并留在后台。挂断后才能马上开下一段。 */
+  sealForInterruption(): Promise<string> {
+    try {
+      return Promise.resolve(`${this.bridge.sealForInterruption()}`)
+    } catch (e) {
+      console.warn(`[voice-note] m4a seal for interruption failed ${e.message}`)
+      return Promise.resolve("0")
+    }
+  }
+
+  /** 原生已经在挂断回调里开好的文件。旧基座没有这个方法时返回空。 */
+  currentRecordingPath(): string {
+    try {
+      return `${this.bridge.currentRecordingPath()}`
+    } catch (_e) {
+      return ""
+    }
+  }
+
+  /** 下一段已经录了多久。旧基座没有这个方法时返回 0。 */
+  currentRecordingElapsedMs(): number {
+    try {
+      const parsed = parseInt(`${this.bridge.currentRecordingElapsedMs()}`)
+      if (isNaN(parsed) || parsed <= 0) {
+        return 0
+      }
+      return parsed
+    } catch (_e) {
+      return 0
+    }
+  }
+
+  /** 给没有 moov 的 m4a 补封口。成功返回 "1"。 */
+  seal(filePath: string): Promise<string> {
+    try {
+      return Promise.resolve(`${this.bridge.sealFile(filePath)}`)
+    } catch (e) {
+      console.warn(`[voice-note] m4a seal failed ${e.message}`)
+      return Promise.resolve("0")
+    }
+  }
+
+  pause(): Promise<string> {
+    try {
+      return Promise.resolve(`${this.bridge.pauseSegment()}`)
+    } catch (e) {
+      console.warn(`[voice-note] m4a pause failed ${e.message}`)
+      return Promise.resolve("0")
+    }
+  }
+
+  resume(): Promise<string> {
+    try {
+      return Promise.resolve(`${this.bridge.resumeSegment()}`)
+    } catch (e) {
+      console.warn(`[voice-note] m4a resume failed ${e.message}`)
+      return Promise.resolve("0")
+    }
+  }
+
+  /** 刚封口的那一段按实际写入采样算出的时长，读一次后清零。 */
+  takeClosedDurationMs(): number {
+    try {
+      const parsed = parseInt(`${this.bridge.takeClosedDurationMs()}`, 10)
+      if (isNaN(parsed) || parsed < 0) {
+        return 0
+      }
+      return parsed
+    } catch (_e) {
+      return 0
+    }
+  }
+
+  /** 当前输入音量，0 到 100。录音器没在写时为 -1，页面不要把它画成静音柱。 */
+  takeLevel(): number {
+    try {
+      const parsed = parseInt(`${this.bridge.takeLevel()}`, 10)
+      if (isNaN(parsed)) {
+        return 0
+      }
+      if (parsed < 0) {
+        return -1
+      }
+      if (parsed > 100) {
+        return 100
+      }
+      return parsed
+    } catch (_e) {
+      return 0
+    }
+  }
+
+  /** 其他应用抢走音频时返回一次 began 或 ended。 */
+  takeInterruption(): string {
+    try {
+      const event = `${this.bridge.takeInterruption()}`
+      // 原生暂停带发生时间，形如 began|毫秒。只认纯 began 时页面收不到，计时不会停。
+      if (event == "began" || event == "ended" || event == "swap" || event.indexOf("began|") == 0 || event.indexOf("ended|") == 0 || event.indexOf("swap|") == 0) {
+        return event
+      }
+      return ""
+    } catch (_e) {
+      return ""
+    }
+  }
+}
+
+/** 伙伴页录音开始：激活 playAndRecord，配合 UIBackgroundModes audio 在后台继续录。 */
+export function beginVoiceNoteBackground(): void {
+  voiceNoteBackgroundBridge.begin()
+}
+
+const voiceNoteNotifyBridge = new VoiceNoteNotifyBridge()
+
+/** 刷新后台录音通知。recording 为真时按钮是暂停，否则是继续。 */
+export function updateVoiceNoteNotify(recording: boolean, elapsedMs: number): void {
+  voiceNoteNotifyBridge.update(recording, Math.floor(elapsedMs))
+}
+
+/** 取走一条通知按钮动作：pause / resume / finish。没有则空串。 */
+export function pollVoiceNoteNotifyAction(): string {
+  return voiceNoteNotifyBridge.poll()
+}
+
+/** 录音结束时收起通知。 */
+export function hideVoiceNoteNotify(): void {
+  voiceNoteNotifyBridge.hide()
+}
+
+/** 伙伴页录音结束。不关闭音频会话，避免切段瞬间被系统挂起。 */
+export function endVoiceNoteBackground(): void {
+  voiceNoteBackgroundBridge.end()
+}
+
+export class IosMediaPermission {
+  private bridge: IosMediaPermissionBridge = new IosMediaPermissionBridge()
+
+  requestCameraPermission(): void {
+    this.bridge.requestCameraPermission()
+  }
+
+  cameraPermissionResolved(): boolean {
+    const v = this.bridge.cameraPermissionResolved()
+    if (v) {
+      return true
+    }
+    return false
+  }
+
+  cameraPermissionGranted(): boolean {
+    const v = this.bridge.cameraPermissionGranted()
+    if (v) {
+      return true
+    }
+    return false
+  }
+
+  requestPhotoLibraryPermission(): void {
+    this.bridge.requestPhotoLibraryPermission()
+  }
+
+  photoPermissionResolved(): boolean {
+    const v = this.bridge.photoPermissionResolved()
+    if (v) {
+      return true
+    }
+    return false
+  }
+
+  photoPermissionGranted(): boolean {
+    const v = this.bridge.photoPermissionGranted()
+    if (v) {
+      return true
+    }
+    return false
   }
 }

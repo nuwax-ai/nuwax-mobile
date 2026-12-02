@@ -2,53 +2,23 @@
 
 import fs from "node:fs";
 import path from "node:path";
-import vm from "node:vm";
+import { parseLocaleBundle } from "./i18n-locales.mjs";
 
 const rootDir = process.cwd();
 
 const localeConfig = {
   "zh-cn": {
-    file: path.join(rootDir, "constants/i18n-locales/zh-CN.uts"),
+    file: path.join(rootDir, "constants/i18n-locales/zh-cn.uts"),
     exportName: "I18N_ZH_CN",
   },
   "en-us": {
-    file: path.join(rootDir, "constants/i18n-locales/en-US.uts"),
+    file: path.join(rootDir, "constants/i18n-locales/en-us.uts"),
     exportName: "I18N_EN_US",
   },
 };
 
 const outputCsv = path.join(rootDir, "docs/i18n-platform-default-import.csv");
 const outputJson = path.join(rootDir, "docs/i18n-platform-default-import.json");
-
-const parseLocaleBundle = (filePath, exportName) => {
-  const source = fs.readFileSync(filePath, "utf8");
-  const exportRegex = new RegExp(
-    `export\\s+const\\s+${exportName}\\s*:\\s*Record<[^>]+>\\s*=`,
-    "m",
-  );
-
-  if (!exportRegex.test(source)) {
-    throw new Error(`Cannot find export \"${exportName}\" in ${filePath}`);
-  }
-
-  const executable = source.replace(exportRegex, "module.exports =");
-  const sandbox = {
-    module: { exports: {} },
-    exports: {},
-  };
-
-  vm.runInNewContext(executable, sandbox, {
-    filename: filePath,
-    timeout: 1000,
-  });
-
-  const bundle = sandbox.module.exports;
-  if (!bundle || typeof bundle !== "object" || Array.isArray(bundle)) {
-    throw new Error(`Invalid locale bundle in ${filePath}`);
-  }
-
-  return bundle;
-};
 
 const csvEscape = (value) => {
   const normalized = String(value ?? "")

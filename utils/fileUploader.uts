@@ -3,13 +3,28 @@
  * 从 chat-input-phone 提取的共享上传逻辑
  * 供 MCP Ask 卡片等组件复用
  */
-import { getUploadFileAction } from "@/constants/common.constants";
+import { getUploadFileAction, UPLOAD_MAX_FILE_MB } from "@/constants/common.constants";
 import { ACCESS_TOKEN } from "@/constants/home.constants";
 import { SUCCESS_CODE } from "@/constants/codes.constants";
 import { UploadFileInfo } from "@/types/interfaces/common.uts";
 import { UploadFileStatus } from "@/types/enums/common.uts";
 import { t } from "@/utils/i18n.uts";
 import { orEmpty, orNumber, orString } from "@/utils/utsCoalesce";
+import { applyBearerAuthorization } from "@/utils/authSession";
+import { applyXClientTypeHeader } from "@/utils/appWebViewDetect";
+import { formatFileSize } from "@/utils/imFileCard";
+
+// #ifdef APP-IOS
+import { iosLocalFileExists } from "@/uni_modules/nuwax-ios-file-picker";
+// #endif
+
+// #ifdef APP-ANDROID
+import Uri from "android.net.Uri";
+import File from "java.io.File";
+import FileInputStream from "java.io.FileInputStream";
+import FileOutputStream from "java.io.FileOutputStream";
+import InputStream from "java.io.InputStream";
+// #endif
 
 function readObjectField(obj: UTSJSONObject | null, key: string): any | null {
   if (obj == null) {
@@ -116,16 +131,248 @@ export function generateFileUid(): string {
 function buildUploadHeaders(): UTSJSONObject {
   const token = uni.getStorageSync(ACCESS_TOKEN) ?? "";
   const header = {} as UTSJSONObject;
-  // #ifdef H5 || WEB
-  if (process.env.NODE_ENV === "development") {
-    header["Authorization"] = `Bearer ${token}`;
+  // App / 小程序 / H5 开发 / App 内嵌 H5 → Bearer；浏览器 H5 生产仍走 Cookie
+  applyBearerAuthorization(header, token != null ? `${token}` : null);
+  applyXClientTypeHeader(header);
+  return header;
+}
+
+/** 路径末段扩展名（小写、无点；无扩展名返回空串）。displayFileName 无斜杠同样适用。 */
+function pathExtensionOf(path: string): string {
+  const segs = path.split("/");
+  const seg = segs.length > 0 ? segs[segs.length - 1] : "";
+  const dot = seg.lastIndexOf(".");
+  if (dot <= 0 || dot == seg.length - 1) {
+    return "";
+  }
+  return seg.substring(dot + 1).toLowerCase();
+}
+
+// #ifdef APP-ANDROID
+/** 流拷贝到缓存文件（16K 缓冲，finally 关闭两侧流）。 */
+function copyStreamTo(input: InputStream, output: FileOutputStream): void {
+  try {
+    const buffer = new ByteArray(1024 * 16);
+    let readCount = input.read(buffer);
+    while (readCount != -1) {
+      output.write(buffer, 0, readCount);
+      readCount = input.read(buffer);
+    }
+    output.flush();
+  } finally {
+    input.close();
+    output.close();
+  }
+}
+
+/**
+ * ContentResolver 报告的 mime 映射扩展名（相册视频的真实容器 / 相册图片的真实格式）：
+ * URI 末段无扩展名时优先用它，避免把 mkv/3gp 一律盲补成 .mp4。
+ * 认不出的容器返回空串，交回调用方 fallbackExtension。
+ */
+function extensionOfResolverMime(mime: string): string {
+  if (mime.length == 0) {
+    return "";
+  }
+  const slash = mime.indexOf("/");
+  const sub = slash >= 0 ? mime.substring(slash + 1) : mime;
+  // 图片：相册图片 URI 末段同样是纯数字 id，不映射会让 jpg/png 一律落 .tmp、
+  // 服务端嗅探成 octet-stream（图片消息被降级成文件附件的根因）
+  if (sub == "jpeg") {
+    return "jpg";
+  }
+  if (
+    sub == "png" || sub == "gif" || sub == "webp" || sub == "bmp" ||
+    sub == "heic" || sub == "heif" || sub == "avif"
+  ) {
+    return sub;
+  }
+  if (sub == "mp4") {
+    return "mp4";
+  }
+  if (sub == "quicktime") {
+    return "mov";
+  }
+  if (sub == "x-matroska") {
+    return "mkv";
+  }
+  if (sub == "webm") {
+    return "webm";
+  }
+  if (sub == "3gpp" || sub == "3gpp2") {
+    return "3gp";
+  }
+  if (sub == "x-msvideo" || sub == "avi" || sub == "msvideo") {
+    return "avi";
+  }
+  if (sub == "mpeg" || sub == "mp2t") {
+    return "mpeg";
+  }
+  return "";
+}
+// #endif
+
+/**
+ * Android 系统文件选择器返回的通常是 content:// URI，而 uni.uploadFile 内部仍会
+ * 尝试按文件路径查询 `_data` 列；部分 Provider 不提供该列，会直接抛出 CursorWindow
+ * col -1。上传前通过 ContentResolver 把内容复制到应用缓存，交给上传器真实路径。
+ *
+ * 缓存文件扩展名优先级：URI 末段自带 → ContentResolver 报告的真实容器 mime
+ * （mkv 如实 .mkv，不盲补 .mp4）→ fallbackExtension（调用方 displayFileName 的
+ * 扩展名——调用方明确知道文件类型，如相册混选视频）→ .tmp。
+ * uni.uploadFile 的 multipart 文件名取自物理路径末段，服务端按它嗅探 mimeType：
+ * 扩展名缺失（相册视频 URI 末段常是纯数字 id）会被判成 octet-stream，
+ * 视频消息确认后降级成不可预览的文件附件。无扩展名的普通本地路径同此处理。
+ */
+function prepareUploadFilePath(filePath: string, uid: string, fallbackExtension: string): string {
+  // #ifdef APP-ANDROID
+  try {
+    const context = UTSAndroid.getAppContext();
+    if (context == null) {
+      throw new Error(t("Mobile.Error.androidContextUnavailable"));
+    }
+    if (filePath.indexOf("content://") != 0) {
+      // 已带扩展名或调用方未提供类型线索：保持原路径（原行为）
+      if (pathExtensionOf(filePath).length > 0 || fallbackExtension.length == 0) {
+        return filePath;
+      }
+      const plainTarget = new File(
+        context.getCacheDir(),
+        "nuwax_upload_" + uid + "." + fallbackExtension,
+      );
+      copyStreamTo(new FileInputStream(new File(filePath)), new FileOutputStream(plainTarget));
+      const renamedPath = plainTarget.getAbsolutePath();
+      console.log("[fileUploader] materialized extensionless path=" + renamedPath);
+      return renamedPath;
+    }
+    const uri = Uri.parse(filePath);
+    const input = context.getContentResolver().openInputStream(uri);
+    if (input == null) {
+      throw new Error(t("Mobile.Error.selectedFileUnavailable"));
+    }
+    let extension = ".tmp";
+    const lastSegmentRaw = uri.getLastPathSegment();
+    if (lastSegmentRaw != null) {
+      const lastSegment = `${lastSegmentRaw}`;
+      const dotIndex = lastSegment.lastIndexOf(".");
+      if (dotIndex >= 0 && lastSegment.length - dotIndex <= 12) {
+        extension = lastSegment.substring(dotIndex);
+      }
+    }
+    if (extension == ".tmp") {
+      // 末段无扩展名：先问 ContentResolver 真实容器（mkv 如实 .mkv），
+      // 查不到再用调用方 displayFileName 的扩展名兜底
+      let resolverMime = "";
+      try {
+        resolverMime = context.getContentResolver().getType(uri) ?? "";
+      } catch (_eType) {
+        resolverMime = "";
+      }
+      const resolverExt = extensionOfResolverMime(resolverMime);
+      if (resolverExt.length > 0) {
+        extension = "." + resolverExt;
+      } else if (fallbackExtension.length > 0) {
+        extension = "." + fallbackExtension;
+      }
+    }
+    const target = new File(
+      context.getCacheDir(),
+      "nuwax_upload_" + uid + extension,
+    );
+    copyStreamTo(input, new FileOutputStream(target));
+    const resolvedPath = target.getAbsolutePath();
+    console.log("[fileUploader] materialized content uri path=" + resolvedPath);
+    return resolvedPath;
+  } catch (error) {
+    console.error("[fileUploader] materialize content uri failed:", error);
+    throw error;
   }
   // #endif
-
-  // #ifdef MP-WEIXIN || APP
-  header["Authorization"] = `Bearer ${token}`;
+  // #ifdef APP-IOS
+  // iOS uploadFile 只认系统选择器返回的托管/沙盒路径（agent-detail chooseFile 直传
+  // 实证），第三方物化的裸 tmp 绝对路径会被判 Illegal file——此层只做存在性兜底
+  // （原生 FileManager；accessSync 失败静默不抛、恒判 true 不可靠），零路径加工。
+  if (filePath.indexOf("/") == 0 && iosLocalFileExists(filePath) != true) {
+    return "";
+  }
+  return filePath;
   // #endif
-  return header;
+  // #ifndef APP-ANDROID || APP-IOS
+  return filePath;
+  // #endif
+}
+
+// #ifdef APP-ANDROID
+/** 仅缓存预览副本路径；读写均在主线程，文件存在性每次重新确认。 */
+const localVideoPreviewPaths = new Map<string, string>();
+// #endif
+
+/**
+ * Android 相册 content URI 先复制为播放器可读的沙箱文件（不上传）。
+ * 大视频复制在 IO 线程完成，回到主线程后才回填播放器；其他端保留原路径。
+ */
+export function resolveLocalVideoPreviewPath(filePath: string): Promise<string> {
+  // #ifdef APP-ANDROID
+  if (filePath.startsWith("content://")) {
+    const cached = localVideoPreviewPaths.get(filePath);
+    if (cached != null) {
+      const cachedFile = new File(cached);
+      if (cachedFile.exists() && cachedFile.length() > 0) return Promise.resolve(cached);
+      localVideoPreviewPaths.delete(filePath);
+    }
+    const uid = `preview-${generateFileUid()}`;
+    return new Promise<string>((resolve, reject) => {
+      UTSAndroid.getDispatcher("io").async(function (_: any | null): void {
+        let localPath = "";
+        let failure = "";
+        try {
+          // 优先按 ContentResolver 的 MIME 保留真实容器，不转码。
+          localPath = prepareUploadFilePath(filePath, uid, "mp4");
+        } catch (error) {
+          failure = `${error}`;
+        }
+        const resolvedPath = localPath;
+        const errorMessage = failure;
+        UTSAndroid.getDispatcher("main").async(function (_main: any | null): void {
+          if (resolvedPath.length == 0) {
+            reject(new Error(errorMessage));
+            return;
+          }
+          if (localVideoPreviewPaths.size >= 32) localVideoPreviewPaths.clear();
+          localVideoPreviewPaths.set(filePath, resolvedPath);
+          resolve(resolvedPath);
+        }, null);
+      }, null);
+    });
+  }
+  // #endif
+  return Promise.resolve(filePath);
+}
+
+/** 上传体积闸门（对齐 PC nuwax-im-web UPLOAD_MAX_MB=100）：超出 toast 提示并拦下，
+ *  返回 false。size<=0（平台未提供大小）放行 fail-open，不让闸门挡住正常发送；
+ *  服务端真实上限未实测，超限最终由网关 413 兜底（uploadSingleFile 有对应文案）。 */
+export function enforceUploadSizeLimit(displayName: string, size: number): boolean {
+  if (size <= 0) {
+    return true;
+  }
+  const maxBytes = UPLOAD_MAX_FILE_MB * 1024 * 1024;
+  if (size <= maxBytes) {
+    return true;
+  }
+  // UTS 的 i18n 插值参数须用 Map，不能传对象字面量（同 streamRequest.uts 先例）
+  const params = new Map<string, string | number>();
+  params.set("name", displayName);
+  params.set("size", formatFileSize(size));
+  params.set("max", UPLOAD_MAX_FILE_MB);
+  uni.showToast({
+    title: t(
+      "Mobile.FileUploader.overLimit",
+      params as Record<string, string | number>,
+    ),
+    icon: "none",
+  });
+  return false;
 }
 
 /**
@@ -140,19 +387,37 @@ export function uploadSingleFile(
   filePath: string,
   uid: string,
   onProgress?: (percent: number) => void,
+  displayFileName: string = "",
 ): Promise<UploadResult> {
   const header = buildUploadHeaders();
 
   const progressCallback = onProgress;
 
   return new Promise((resolve, _reject) => {
-    const lastSegment = filePath.split("/").pop();
+    let uploadPath = filePath;
+    try {
+      uploadPath = prepareUploadFilePath(
+        filePath,
+        uid,
+        pathExtensionOf(displayFileName),
+      );
+    } catch (_prepareError) {
+      resolve(createFailedUploadResult(t("Mobile.FileUploader.uploadFailed")));
+      return;
+    }
+    if (uploadPath.length == 0) {
+      // iOS 沙盒临时件已被系统清理（App 重启/更新后 tmp、Inbox 会清空）：
+      // 明确让用户重新选择，不要让 uploadFile 报无从理解的 "Illegal file"
+      resolve(createFailedUploadResult(t("Mobile.Message.sendFileExpired")));
+      return;
+    }
+    const lastSegment = uploadPath.split("/").pop();
     const fileName = orString(lastSegment as any, "file");
     const formDataObj = new UTSJSONObject();
     formDataObj["type"] = "tmp";
     const uploadTask: UploadTask = uni.uploadFile({
       url: getUploadFileAction(),
-      filePath: filePath,
+      filePath: uploadPath,
       name: "file",
       header: header,
       formData: formDataObj,
@@ -167,6 +432,34 @@ export function uploadSingleFile(
           );
           const resultObj = parseUploadResponseData(res.data);
           if (resultObj == null) {
+            // 非 2xx 的响应体是网关/代理的 HTML 错误页（413=body 超限、504=上传超时等），
+            // parse 必然失败——按状态码给可行动文案，不再误导性报「解析响应失败」
+            if (res.statusCode == 413) {
+              console.error(
+                "[fileUploader] 上传被拒 413 (请求体超限), data=" + rawPreview
+              );
+              resolve(
+                createFailedUploadResult(t("Mobile.FileUploader.tooLarge")),
+              );
+              return;
+            }
+            if (res.statusCode != 200) {
+              console.error(
+                "[fileUploader] 上传收到非 200 响应 statusCode=" +
+                  res.statusCode +
+                  " data=" +
+                  rawPreview
+              );
+              resolve(
+                createFailedUploadResult(
+                  t("Mobile.FileUploader.uploadFailed") +
+                    " (HTTP " +
+                    res.statusCode +
+                    ")",
+                ),
+              );
+              return;
+            }
             console.error(
               "[fileUploader] 解析上传响应失败, statusCode=" +
                 res.statusCode +
@@ -189,10 +482,12 @@ export function uploadSingleFile(
           if (codeText == SUCCESS_CODE) {
             const uploadedFile = new UploadFileInfo();
             uploadedFile.key = orEmpty(readObjectField(dataObj, "key"));
-            uploadedFile.name = orString(
+            const serverFileName = orString(
               readObjectField(dataObj, "fileName"),
               fileName,
             );
+            uploadedFile.name =
+              displayFileName.length > 0 ? displayFileName : serverFileName;
             uploadedFile.type = orString(
               readObjectField(dataObj, "mimeType"),
               "application/octet-stream",
@@ -226,14 +521,21 @@ export function uploadSingleFile(
       fail: (error) => {
         console.error("[fileUploader] 上传失败:", error);
         const errorObj = error as UTSJSONObject;
-        resolve(
-          createFailedUploadResult(
-            orString(
-              readObjectField(errorObj, "errMsg"),
-              t("Mobile.FileUploader.networkError"),
-            ),
-          ),
+        // iOS 系统 NSError 细节藏在 cause.message（errMsg 只有一句无用的
+        // "request system error"）：一并透出，避免「未能完成操作。（NSURLErrorDomain…）」只进日志不进 toast
+        let reason = orString(
+          readObjectField(errorObj, "errMsg"),
+          t("Mobile.FileUploader.networkError"),
         );
+        const causeRaw = readObjectField(errorObj, "cause");
+        if (causeRaw != null && typeof causeRaw == "object") {
+          const causeObj = causeRaw as UTSJSONObject;
+          const causeMsg = orString(readObjectField(causeObj, "message"), "");
+          if (causeMsg.length > 0) {
+            reason = `${reason} (${causeMsg})`;
+          }
+        }
+        resolve(createFailedUploadResult(reason));
       },
     });
 

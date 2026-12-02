@@ -1,5 +1,5 @@
 <template>
-  <view class="agent-icon">
+  <view v-if="showDefaultIcon || currentIcon.length > 0" class="agent-icon" :style="iconStyle">
     <view class="agent-icon-mask">
       <image
         v-if="currentIcon.length > 0"
@@ -27,20 +27,122 @@
 </template>
 
 <script setup lang="uts">
-  import { ref, watch } from "vue";
+  import { computed, ref, watch } from "vue";
   import defaultAgentIcon from "@/static/assets/agent_image.png";
   import { resolveAppSvgUrl } from "@/utils/remoteSvgImage";
+  // #ifdef APP
+  import { getApiBaseUrl } from "@/constants/config";
+  import { isRemoteSvgUrl, resolveDisplayImageUrl } from "@/utils/remoteSvgImage";
+  import { fetchAuthProtectedFileAkUrl, isAuthProtectedFileUrl, resolveAuthProtectedFileFetchUrl } from "@/utils/authProtectedFileUrl";
+  // #endif
 
-  interface AgentIconProps {
-    icon: string;
-    alt?: string | null;
-  }
-
-  const props = withDefaults(defineProps<AgentIconProps>(), {
-    alt: null,
+  const props = defineProps({
+    icon: {
+      type: String,
+      required: true,
+    },
+    showDefaultIcon: {
+      type: Boolean,
+      default: true,
+    },
+    alt: {
+      type: String,
+      default: null,
+    },
+    size: {
+      type: Number,
+      default: 96,
+    },
+    // 勿命名为 radius：Android 会把 :radius 当成原生/样式属性，Vue prop 收不到，一直走默认圆形。
+    iconRadius: {
+      type: Number,
+      default: -1,
+    },
+    marginRight: {
+      type: Number,
+      default: 24,
+    },
+    /**
+     * size/iconRadius/marginRight 的单位：缺省 rpx（全仓既有调用方口径，随屏宽缩放）；
+     * "px" 供已 px 化的页面用（密度类定值，宽屏/折叠屏展开不放大——
+     * 传值时数值记得 ÷2 保持 375 手机像素等值）
+     */
+    unit: {
+      type: String,
+      default: "rpx",
+    },
   });
 
-  // App 端远程 SVG 需按容器尺寸（96rpx）各自解析；H5/小程序 resolveAppSvgUrl 原样透传。
+  /** CSS 单位（unit prop 归一） */
+  function cssUnit(): string {
+    return props.unit == "px" ? "px" : "rpx";
+  }
+
+  /**
+   * 圆角 CSS 值。iconRadius &lt; 0 表示圆形。
+   * 不用 50%：Android 上 class 的 50% 会把图片裁成圆，且父级 overflow 不一定裁切 image。
+   */
+  function radiusCss(): string {
+    if (props.iconRadius >= 0) {
+      return `${props.iconRadius}${cssUnit()}`;
+    }
+    return `${Math.floor(props.size / 2)}${cssUnit()}`;
+  }
+
+  const clipStyle = computed((): string => {
+    return `border-radius:${radiusCss()};`;
+  });
+
+  const iconStyle = computed((): string => {
+    return `width:${props.size}${cssUnit()};height:${props.size}${cssUnit()};margin-right:${props.marginRight}${cssUnit()};${clipStyle.value}`;
+  });
+
+  /**
+   * App 端 SVG 光栅化接口 resolveAppSvgUrl 按 rpx 口径换算物理像素（×windowWidth/750）。
+   * px 调用方须折回 rpx 等价值（cssPx × 750/windowWidth），保证光栅尺寸与 CSS 盒一致。
+   */
+  function rasterSize(css: number): number {
+    if (props.unit != "px") {
+      return css;
+    }
+    let win = 375;
+    try {
+      const w = uni.getWindowInfo().windowWidth;
+      if (w > 0) {
+        win = w;
+      }
+    } catch (_e) {
+      // 保持兜底 375
+    }
+    return (css * 750) / win;
+  }
+
+  async function resolveIconUrl(icon: string): Promise<string> {
+    // 本地资源无需补 API 域名，否则默认图也会请求服务器。
+    if (icon == defaultAgentIcon || icon.startsWith("/static/")) return icon;
+    const size = rasterSize(props.size);
+    // #ifdef APP
+    if (isAuthProtectedFileUrl(icon)) {
+      const url = resolveAuthProtectedFileFetchUrl(icon);
+      if (icon.startsWith("//") || !url.startsWith(`${getApiBaseUrl()}/`)) return icon;
+      // #ifdef APP-ANDROID || APP-IOS
+      if (isRemoteSvgUrl(url)) {
+        const resolved = await resolveAppSvgUrl(url, size, size);
+        if (resolved.startsWith("data:")) return resolved;
+        try {
+          return await fetchAuthProtectedFileAkUrl(url);
+        } catch (_error) {
+          return resolved;
+        }
+      }
+      // #endif
+      return await resolveDisplayImageUrl(url, size, size);
+    }
+    // #endif
+    return await resolveAppSvgUrl(icon, size, size);
+  }
+
+  // App 端远程 SVG 需按容器实际尺寸各自解析。
   // raw* 保存未解析的原始值用于比对，currentIcon/pendingIcon 保存解析后的 src。
   //
   // currentIcon 初始必须为空串（解析完成前不给 <image> 任何 src）：
@@ -48,7 +150,13 @@
   // 事件里拿不到是哪个 src 失败，handleImageError 会把「刚解析好的 data URL」误判为加载失败而换成默认图。
   // 表现：同一个远程 SVG 图标出现多次时，先渲染的几个（未命中缓存、真的发起过原图请求）显示默认图，
   // 后面命中 data URL 缓存的（微任务内直接给最终 src，没有被取消的请求）反而正常。Android 取消请求不报错，故只在 iOS 复现。
-  const rawCurrentIcon = ref<string>(props.icon.length > 0 ? props.icon : defaultAgentIcon);
+  function iconOrFallback(icon: string): string {
+    const trimmed = icon.trim();
+    if (trimmed.length > 0) return trimmed;
+    return props.showDefaultIcon ? defaultAgentIcon : "";
+  }
+
+  const rawCurrentIcon = ref<string>(iconOrFallback(props.icon));
   const currentIcon = ref<string>("");
   const rawPendingIcon = ref<string>("");
   const pendingIcon = ref<string>("");
@@ -58,10 +166,11 @@
   // 异步解析竞态序号：保证过期的解析结果不会覆盖新目标
   let resolveSeq = 0;
 
-  // 初始图标解析（挂载即执行；PNG/非 App 端微任务内透传完成，无闪烁）
+  // 初始图标解析（挂载即执行）。
   const applyInitialIcon = () : void => {
     const seq = ++resolveSeq;
-    resolveAppSvgUrl(rawCurrentIcon.value, 96, 96).then((resolved : string) => {
+    if (rawCurrentIcon.value.length == 0) return;
+    resolveIconUrl(rawCurrentIcon.value).then((resolved : string) => {
       if (seq == resolveSeq) {
         currentIcon.value = resolved;
       }
@@ -72,7 +181,14 @@
   watch(
     () : string => props.icon,
     (icon : string) => {
-      const nextIcon = icon.length > 0 ? icon : defaultAgentIcon;
+      const nextIcon = iconOrFallback(icon);
+      if (!props.showDefaultIcon) {
+        if (nextIcon == rawCurrentIcon.value) return;
+        rawCurrentIcon.value = nextIcon;
+        currentIcon.value = "";
+        applyInitialIcon();
+        return;
+      }
       if (nextIcon == rawCurrentIcon.value) {
         pendingIconVisible.value = false;
         pendingIcon.value = "";
@@ -90,7 +206,7 @@
       pendingIconVisible.value = false;
       rawPendingIcon.value = nextIcon;
       const seq = ++resolveSeq;
-      resolveAppSvgUrl(nextIcon, 96, 96).then((resolved : string) => {
+      resolveIconUrl(nextIcon).then((resolved : string) => {
         if (seq != resolveSeq || rawPendingIcon.value != nextIcon) return;
         pendingResolvedFor.value = nextIcon;
         pendingIcon.value = resolved;
@@ -101,6 +217,10 @@
   const handleImageError = () => {
     // 尚未给出 src（解析中）时收到的 error 一定不属于当前图，忽略
     if (currentIcon.value.length == 0) return;
+    if (!props.showDefaultIcon) {
+      currentIcon.value = "";
+      return;
+    }
     if (rawCurrentIcon.value != defaultAgentIcon) {
       rawCurrentIcon.value = defaultAgentIcon;
       currentIcon.value = defaultAgentIcon;
@@ -108,8 +228,8 @@
   };
 
   const handlePendingImageLoad = () => {
-    const expectedIcon = props.icon.length > 0 ? props.icon : defaultAgentIcon;
-    if (rawPendingIcon.value == expectedIcon) {
+    const expectedIcon = props.icon.trim();
+    if (rawPendingIcon.value == expectedIcon || rawPendingIcon.value == defaultAgentIcon) {
       pendingIconVisible.value = true;
     }
   };
@@ -133,19 +253,20 @@
 
 <style scoped lang="scss">
   .agent-icon {
-    width: 96rpx;
-    height: 96rpx;
-    border-radius: 50%;
+    width: 48px;
+    height: 48px;
     flex-shrink: 0;
-    margin-right: 24rpx;
+    margin-right: 12px;
+    /* ★App 端不支持 border-radius: inherit：裁剪上提到外层，
+       由外层自身的动态圆角（内联 50%/props.radius）直接裁剪子图 */
+    overflow: hidden;
   }
 
+  /* vapor: 扁平单类（原嵌套 .agent-icon .agent-icon-mask 后代选择器会被 styleIsolation2.0 丢弃） */
   .agent-icon-mask {
     position: relative;
     width: 100%;
     height: 100%;
-    border-radius: 50%;
-    overflow: hidden;
   }
 
   /* vapor: 扁平单类（原嵌套在 mask 内的后代选择器会被 styleIsolation2.0 丢弃） */

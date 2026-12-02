@@ -1,13 +1,30 @@
 import type { FileNode } from '@/types/interfaces/agent'
 import { ACCESS_TOKEN } from '@/constants/home.constants'
-import { COMMON_HEADERS } from '@/constants/common.constants'
 import { t, toI18nParams } from "@/utils/i18n";
+import { applyXClientTypeHeader } from "@/utils/appWebViewDetect";
 import { orEmpty, orNumber, orString } from "@/utils/utsCoalesce.uts";
+import { imFileDownloadKey, isImFileDownloaded, markImFileDownloaded } from "@/utils/imFileDownloadRegistry";
+import { extractFileNameFromUrl } from "@/utils/authProtectedFileUrl";
+import { objectI18nParams } from "@/utils/i18nParams";
+// #ifdef APP
+import { downloadAuthProtectedFileToTemp, isAuthProtectedFileUrl } from "@/utils/authProtectedFileUrl";
+// #endif
 
 // #ifdef APP-ANDROID
 // 5.23 蒸汽 SDK 下 uvue/uts 业务文件无法直接 import java.io/android.os，已把原生拷贝逻辑
 // 下沉到 uts 插件 uni_modules/nuwax-android-downloads（插件内允许原生 import）。
+// 主线新增的 tryInstallApk / findDownloadedFilePath / isFilePresentInDownload / 原生
+// openAndroidDownloads 同样依赖 java import，vapor 线暂不能进业务文件：对应函数未采纳，
+// 调用点做了降级（见下方各处「vapor 线降级」注释），待下沉插件后恢复。
 import { copyToPublicDownload } from '@/uni_modules/nuwax-android-downloads';
+// #endif
+
+// #ifdef APP-HARMONY
+import type { Want } from "@kit.AbilityKit";
+import { BusinessError } from "@kit.BasicServicesKit";
+import fs from "@ohos.file.fs";
+import fileUri from "@ohos.file.fileuri";
+import picker from "@ohos.file.picker";
 // #endif
 
 /**
@@ -111,6 +128,25 @@ function readFileItemField(file: any, key: string): any | null {
 
 function getFileItemPath(file: any): string {
   return orEmpty(readFileItemField(file, "name"));
+}
+
+/** 鸿蒙 downloadFile 要求请求头名称为小写；其它平台保持原有大小写。 */
+function normalizeDownloadHeaders(header: UTSJSONObject): UTSJSONObject {
+  // #ifdef APP-HARMONY
+  const normalized = new UTSJSONObject();
+  const keys = UTSJSONObject.keys(header);
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i];
+    const value = header[key];
+    if (value != null) {
+      normalized.set(key.toLowerCase(), `${value}`);
+    }
+  }
+  return normalized;
+  // #endif
+  // #ifndef APP-HARMONY
+  return header;
+  // #endif
 }
 
 function getBaseFileName(fullPath: string): string {
@@ -316,6 +352,113 @@ export const transformFlatListToTree = (files: any[]): FileNode[] => {
   return root;
 };
 
+function normalizeWorkspaceRelPath(path: string): string {
+  let s = path;
+  while (s.length > 0 && s.charAt(0) == "/") {
+    s = s.substring(1);
+  }
+  while (s.length > 0 && s.charAt(s.length - 1) == "/") {
+    s = s.substring(0, s.length - 1);
+  }
+  return s;
+}
+
+function parentDirectoryPath(relativePath: string): string {
+  const name = normalizeWorkspaceRelPath(relativePath);
+  const parts = splitPathParts(name);
+  if (parts.length <= 1) {
+    return "";
+  }
+  const parentParts: string[] = [];
+  for (let i = 0; i < parts.length - 1; i++) {
+    parentParts.push(parts[i]);
+  }
+  return parentParts.join("/");
+}
+
+function fileItemRelName(file: any): string {
+  return normalizeWorkspaceRelPath(getFileItemPath(file));
+}
+
+function nameInList(names: string[], target: string): boolean {
+  for (let i = 0; i < names.length; i++) {
+    if (names[i] == target) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * 对齐 nuwax AppDevPro mergeDirectoryLevelFiles：
+ * 只替换 directoryPath 的直接子项，保留兄弟目录和已经懒加载的更深层节点。
+ * 接口 name 始终是工作区根起算的相对路径。
+ */
+export function mergeDirectoryLevelFiles(
+  loadedFiles: any[],
+  directoryFiles: any[],
+  directoryPath: string,
+): any[] {
+  const normalizedDirectoryPath = normalizeWorkspaceRelPath(directoryPath);
+  const incomingNames: string[] = [];
+  for (let i = 0; i < directoryFiles.length; i++) {
+    incomingNames.push(fileItemRelName(directoryFiles[i]));
+  }
+  const removedChildPaths: string[] = [];
+  for (let i = 0; i < loadedFiles.length; i++) {
+    const name = fileItemRelName(loadedFiles[i]);
+    if (parentDirectoryPath(name) == normalizedDirectoryPath) {
+      if (nameInList(incomingNames, name) == false) {
+        removedChildPaths.push(name);
+      }
+    }
+  }
+  const retainedFiles: any[] = [];
+  for (let i = 0; i < loadedFiles.length; i++) {
+    const name = fileItemRelName(loadedFiles[i]);
+    if (parentDirectoryPath(name) == normalizedDirectoryPath) {
+      continue;
+    }
+    let underRemoved = false;
+    for (let r = 0; r < removedChildPaths.length; r++) {
+      const removedPath = removedChildPaths[r];
+      if (name == removedPath || name.indexOf(removedPath + "/") == 0) {
+        underRemoved = true;
+        break;
+      }
+    }
+    if (underRemoved == false) {
+      retainedFiles.push(loadedFiles[i]);
+    }
+  }
+  const merged = new Map<string, any>();
+  const mergedKeys: string[] = [];
+  const upsert = (file: any) => {
+    const name = fileItemRelName(file);
+    if (name.length == 0) {
+      return;
+    }
+    if (merged.has(name) == false) {
+      mergedKeys.push(name);
+    }
+    merged.set(name, file);
+  };
+  for (let i = 0; i < retainedFiles.length; i++) {
+    upsert(retainedFiles[i]);
+  }
+  for (let i = 0; i < directoryFiles.length; i++) {
+    upsert(directoryFiles[i]);
+  }
+  const result: any[] = [];
+  for (let i = 0; i < mergedKeys.length; i++) {
+    const item = merged.get(mergedKeys[i]);
+    if (item != null) {
+      result.push(item);
+    }
+  }
+  return result;
+}
+
 
   /**
    * 从响应头中解析文件名
@@ -374,12 +517,11 @@ export const transformFlatListToTree = (files: any[]): FileNode[] => {
     return new Promise<string>((resolve, reject) => {
       // 获取访问令牌并构建请求头
       const accessToken = uni.getStorageSync(ACCESS_TOKEN);
-      const header: any = {
-        // ...COMMON_HEADERS,
-      };
+      const header = new UTSJSONObject();
       if (accessToken) {
         header['Authorization'] = `Bearer ${accessToken}`;
       }
+      applyXClientTypeHeader(header);
       
       uni.showLoading({ title: t("Mobile.FileTree.downloading") });
       uni.downloadFile({
@@ -606,86 +748,541 @@ export const transformFlatListToTree = (files: any[]): FileNode[] => {
   };
   // #endif
 
+  /* vapor 线（合并说明）：主线在此处还有一段 #ifdef APP-ANDROID 的 java import 版原生实现
+     （findOwnDownloadUri / copyToPublicDownload / tryInstallApk / matchesDownloadName /
+     findDownloadedFilePath / isFilePresentInDownload），依赖 android.* / java.io import，
+     蒸汽 SDK 业务文件无法承载，未采纳。copyToPublicDownload 已由
+     uni_modules/nuwax-android-downloads 提供；tryInstallApk / findDownloadedFilePath /
+     isFilePresentInDownload 的调用点见下方各「vapor 线降级」注释，待下沉插件后恢复。 */
+
+  /** 录音文件不是文档。openDocument 在鸿蒙会按网页链接交给浏览器。 */
+  function isAudioDownloadPath(filePath: string): boolean {
+    const lower = filePath.toLowerCase();
+    const query = lower.indexOf("?");
+    const path = query >= 0 ? lower.substring(0, query) : lower;
+    return path.endsWith(".m4a") || path.endsWith(".aac") || path.endsWith(".mp3") || path.endsWith(".wav");
+  }
+
+  function audioDownloadBaseName(filePath: string): string {
+    const query = filePath.indexOf("?");
+    const path = query >= 0 ? filePath.substring(0, query) : filePath;
+    const slash = path.lastIndexOf("/");
+    if (slash < 0 || slash >= path.length - 1) return "录音.m4a";
+    return path.substring(slash + 1);
+  }
+
+  // #ifdef APP-ANDROID
+  /** 打开系统下载列表。录音已经在公共 Download 目录里。
+   * vapor 线降级：拉起系统下载列表需要 java Intent，业务文件无法承载（见文件头说明），
+   * 暂以 toast 指引代替，待 openAndroidDownloads 下沉插件后恢复主线实现。 */
+  function openAndroidDownloads(): void {
+    uni.showToast({
+      title: t("Mobile.FileTree.openDownloadDirFailed"),
+      icon: "none",
+      duration: 3000,
+    });
+  }
+  // #endif
+
+  // #ifdef APP-HARMONY
+  /** 下载模式返回目录。文件名里的非法字符换成下划线，扩展名保持原样。 */
+  function harmonySafeDownloadName(rawName: string): string {
+    const dot = rawName.lastIndexOf(".");
+    const hasSuffix = dot > 0 && dot < rawName.length - 1;
+    const base = hasSuffix ? rawName.substring(0, dot) : rawName;
+    const suffix = hasSuffix ? rawName.substring(dot) : "";
+    let out = "";
+    for (let i = 0; i < base.length; i++) {
+      const ch = base.charAt(i);
+      const illegal = ch == "/" || ch == "\\" || ch == ":" || ch == "*" || ch == "?" || ch == "\"" || ch == "<" || ch == ">" || ch == "|" || ch == "(" || ch == ")" || ch == " ";
+      out += illegal ? "_" : ch;
+    }
+    if (out.length == 0) out = "文件";
+    return out + suffix;
+  }
+
+  /** viewData 会停在文件管理首页。用打开目录的链接进到本次授权的文件夹。 */
+  function showHarmonyOpenFolderFailed(): void {
+    uni.showToast({
+      title: t("Mobile.FileTree.openFailed"),
+      icon: "none",
+      duration: 3000,
+    });
+  }
+
+  function openHarmonyDownloadFolder(dirUri: string): void {
+    const context = UTSHarmony.getUIAbilityContext();
+    console.error("打开下载目录 " + dirUri);
+    context.openLink("filemanager://openDirectory", {
+      parameters: {
+        fileUri: dirUri,
+      },
+    }).catch((error: BusinessError): void => {
+      console.error("按目录打开文件管理失败:", error);
+      try {
+        const want: Want = {
+          bundleName: "com.huawei.hmos.files",
+          abilityName: "EntryAbility",
+          uri: dirUri,
+          parameters: {
+            fileUri: dirUri,
+          },
+        };
+        context.startAbility(want);
+      } catch (e) {
+        console.error("打开系统文件失败:", e);
+        showHarmonyOpenFolderFailed();
+      }
+    });
+  }
+
+  /**
+   * uni 虚拟路径换成沙盒真实路径。
+   * USER_DATA_PATH 在鸿蒙是 unifile://usr，原生 fs 不认这个 scheme。
+   */
+  function harmonySandboxPath(filePath: string): string {
+    const prefix = "unifile://usr";
+    if (!filePath.startsWith(prefix)) return filePath;
+    let rest = filePath.substring(prefix.length);
+    if (rest.startsWith("/")) {
+      rest = rest.substring(1);
+    }
+    const filesDir = `${UTSHarmony.getUIAbilityContext().getApplicationContext().filesDir}`;
+    if (filesDir.endsWith("/")) return filesDir + rest;
+    return filesDir + "/" + rest;
+  }
+
+  /** 用户关掉系统保存界面时不要再提示失败。 */
+  function harmonyPickerCancelled(error: BusinessError): boolean {
+    if (error.code == 1001) return true;
+    const message = error.message != null ? error.message.toLowerCase() : "";
+    return message.indexOf("cancel") >= 0;
+  }
+
+  /**
+   * DOWNLOAD 模式返回的是目录 URI，不能直接 open。
+   * 先用 fileUri 把「目录 + 文件名」转成真实路径，再创建并写入。
+   */
+  function writeSandboxAudioToHarmonyDir(srcPath: string, dirUri: string, fileName: string): void {
+    const separator = dirUri.endsWith("/") ? "" : "/";
+    const targetUri = dirUri + separator + encodeURIComponent(fileName);
+    const realPath = new fileUri.FileUri(targetUri).path;
+    const srcFile = fs.openSync(srcPath, fs.OpenMode.READ_ONLY);
+    let destFd = -1;
+    try {
+      const destFile = fs.openSync(realPath, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
+      destFd = destFile.fd;
+      fs.copyFileSync(srcFile.fd, destFd);
+    } finally {
+      fs.closeSync(srcFile);
+      if (destFd >= 0) fs.closeSync(destFd);
+    }
+  }
+
+  /**
+   * 沙盒重名会写成「名字 (n).后缀」。系统目录应优先用下载时的原始文件名。
+   * 只在没有传入原始文件名、只能从沙盒路径取名时去掉这个序号。
+   */
+  function harmonyOriginalDownloadName(rawName: string): string {
+    const dot = rawName.lastIndexOf(".");
+    const hasSuffix = dot > 0 && dot < rawName.length - 1;
+    const base = hasSuffix ? rawName.substring(0, dot) : rawName;
+    const suffix = hasSuffix ? rawName.substring(dot) : "";
+    if (base.length < 4 || !base.endsWith(")")) return rawName;
+    const open = base.lastIndexOf(" (");
+    if (open <= 0) return rawName;
+    const num = base.substring(open + 2, base.length - 1);
+    if (num.length == 0) return rawName;
+    for (let i = 0; i < num.length; i++) {
+      const ch = num.charAt(i);
+      if (ch < "0" || ch > "9") return rawName;
+    }
+    return base.substring(0, open) + suffix;
+  }
+
+  /**
+   * 把沙盒文件写入系统下载目录里本应用的文件夹。
+   * 手机不能直接写公共 Download；DOWNLOAD 模式会授权该目录，且不要再传文件名和后缀。
+   * preferredName 是下载时的原始文件名。沙盒路径可能已加「 (n)」，不能拿它当系统目录里的名字。
+   */
+  function saveHarmonyFileToDownload(filePath: string, preferredName: string = ""): void {
+    const rawName = preferredName.length > 0 ? preferredName : harmonyOriginalDownloadName(audioDownloadBaseName(filePath));
+    const name = harmonySafeDownloadName(rawName);
+    const src = harmonySandboxPath(filePath);
+    const options = new picker.DocumentSaveOptions();
+    options.pickerMode = picker.DocumentPickerMode.DOWNLOAD;
+    const documentPicker = new picker.DocumentViewPicker();
+    documentPicker.save(options).then((uris: string[]): void => {
+      if (uris.length == 0) {
+        uni.showToast({
+          title: t("Mobile.FileTree.openDownloadDirFailed"),
+          icon: "none",
+          duration: 3000,
+        });
+        return;
+      }
+      const dirUri = uris[0];
+      try {
+        writeSandboxAudioToHarmonyDir(src, dirUri, name);
+        openHarmonyDownloadFolder(dirUri);
+      } catch (e) {
+        console.error("写入下载目录失败:", e);
+        uni.showToast({
+          title: t("Mobile.FileTree.openDownloadDirFailed"),
+          icon: "none",
+          duration: 3000,
+        });
+      }
+    }).catch((error: BusinessError): void => {
+      if (harmonyPickerCancelled(error)) return;
+      console.error("保存到系统下载目录失败:", error);
+      uni.showToast({
+        title: t("Mobile.FileTree.openDownloadDirFailed"),
+        icon: "none",
+        duration: 3000,
+      });
+    });
+  }
+  // #endif
+
+  /**
+   * 打开已下载文件（下载成功弹窗「打开」同款链路，供 im-file-detail「打开」按钮复用）：
+   * Android apk 发系统安装 Intent（openDocument 无接收方会静默无反应），
+   * 录音文件打开系统下载目录，其余走 uni.openDocument，失败 toast 兜底。
+   */
+  // #ifdef APP
+  export function openDownloadedFile(filePath: string): void {
+    // #ifdef APP-ANDROID
+    // vapor 线降级：tryInstallApk 依赖 java import（业务文件无法承载，见文件头说明），
+    // .apk「打开」暂回落 openDocument（合并前 vapor 行为）；录音仍走 openAndroidDownloads
+    // （vapor 暂代实现），待下沉插件后恢复 tryInstallApk 分支。
+    if (isAudioDownloadPath(filePath)) {
+      openAndroidDownloads();
+      return;
+    }
+    // #endif
+    // #ifdef APP-HARMONY
+    if (isAudioDownloadPath(filePath)) {
+      saveHarmonyFileToDownload(filePath);
+      return;
+    }
+    // #endif
+    uni.openDocument({
+      filePath: filePath,
+      success: () => {
+        console.log('打开文件成功');
+      },
+      fail: (err) => {
+        console.error('打开文件失败:', err);
+        uni.showToast({
+          title: t("Mobile.FileTree.openFailed"),
+          icon: 'none',
+          duration: 3000,
+        });
+      },
+    });
+  }
+  // #endif
+
+  /**
+   * IM 文件卡片「已下载」判定 = 注册表 flag + Android 真实存在性校验：
+   * 用户删了 Download 目录里的文件后 flag 仍在，Android 按 MediaStore 实查纠偏；
+   * 其余平台（iOS 落私有 tmp 无公共目录可查）维持 flag 语义。
+   */
+  // #ifdef APP
+  export function isImFileDownloadedNow(fileName: string, url: string): boolean {
+    const key = imFileDownloadKey(fileName, url);
+    if (!isImFileDownloaded(key)) {
+      return false;
+    }
+    // #ifdef APP-ANDROID
+    // vapor 线降级：isFilePresentInDownload 依赖 java import（MediaStore 实查），未下沉
+    // 插件前维持注册表 flag 语义（与 iOS 口径一致），不做实查纠偏。
+    // #endif
+    return true;
+  }
+  // #endif
+
+  /**
+   * 非 Android（iOS/鸿蒙）下载落盘目录：应用沙盒 USER_DATA_PATH 下 Download/。
+   * 鸿蒙/iOS USER_DATA_PATH 均为 unifile:// 虚拟路径（iOS 实测 `unifile://usr/`，带尾斜杠），
+   * 拼 Download 时避免再补斜杠成双斜杠。
+   */
+  // #ifdef APP
+  // #ifndef APP-ANDROID
+  function sandboxDownloadDir(): string {
+    const base = uni.env.USER_DATA_PATH;
+    return base.endsWith('/') ? `${base}Download` : `${base}/Download`;
+  }
+
+  /** 沙盒落盘名清理：发端文件名可含文件系统非法字符（/ \ : * ? " < > |），替换为 _。 */
+  function sanitizeSandboxFileName(filename: string): string {
+    const trimmed = filename.trim();
+    let out = '';
+    for (let i = 0; i < trimmed.length; i++) {
+      const ch = trimmed.charAt(i);
+      if (ch == '/' || ch == '\\' || ch == ':' || ch == '*' || ch == '?' || ch == '"' || ch == '<' || ch == '>' || ch == '|') {
+        out += '_';
+      } else {
+        out += ch;
+      }
+    }
+    return out;
+  }
+
+  /**
+   * 异步实查路径存在：iOS 上 *Sync 系（access/copyFile）失败只打 log 不抛异常、
+   * accessSync 对不存在文件恒判存在（2026-11-03 真机两轮实证：accessSync 内部打
+   * 1300002 失败日志但 UTS 侧不抛错，回捞/去重全被带偏），唯一可靠信号=异步 API 回调。
+   */
+  function sandboxPathExists(path: string): Promise<boolean> {
+    return new Promise<boolean>((resolve) => {
+      uni.getFileSystemManager().getFileInfo({
+        filePath: path,
+        success: (_res) => {
+          resolve(true);
+        },
+        fail: (_err) => {
+          resolve(false);
+        },
+      });
+    });
+  }
+
+  /**
+   * 非 Android（iOS/鸿蒙）：把下载临时文件以真实文件名拷入沙盒 Download 目录。
+   * downloadFile 临时文件名为 UUID+扩展名（用户反馈：预览顶部标题显示 70d2….docx），
+   * 直接 openDocument 标题即 UUID；拷贝改名后预览标题才是真实文件名。
+   * 同名直接覆盖，不再追加 " (n)"。弹窗里的保存位置因此始终是原始文件名。
+   * 任一步失败回落临时路径（与 copyToPublicDownload 失败口径一致，至少还能打开）。
+   */
+  async function copyToNamedSandbox(tempFilePath: string, filename: string): Promise<string> {
+    const safeName = sanitizeSandboxFileName(filename);
+    if (safeName.length == 0) {
+      return tempFilePath;
+    }
+    const fs = uni.getFileSystemManager();
+    const dir = sandboxDownloadDir();
+    // 幂等建目录：recursive 已存在不报错；不依赖 accessSync 判存在（iOS 恒判存在不可信）
+    try {
+      fs.mkdirSync(dir, true);
+    } catch (_eMkdir) {
+      // 已存在/权限等：拷贝回验兜底
+    }
+    const target = `${dir}/${safeName}`;
+    if (await sandboxPathExists(target)) {
+      await new Promise<void>((resolve) => {
+        fs.unlink({
+          filePath: target,
+          success: (_res) => {
+            resolve();
+          },
+          fail: (_err) => {
+            resolve();
+          },
+        });
+      });
+    }
+    const copied = await new Promise<boolean>((resolve) => {
+      fs.copyFile({
+        srcPath: tempFilePath,
+        destPath: target,
+        success: (_res) => {
+          resolve(true);
+        },
+        fail: (_err) => {
+          resolve(false);
+        },
+      });
+    });
+    if (copied && (await sandboxPathExists(target))) {
+      return target;
+    }
+    // 拷贝失败/未落盘：回落临时路径（标题退化为 UUID，至少还能打开）
+    return tempFilePath;
+  }
+
+  /** 沙盒 Download 内按文件名回捞落盘路径（含重名加缀 "name (n).ext"，异步实查），找不到返回 ""。 */
+  async function findSandboxDownloadedPath(filename: string): Promise<string> {
+    const safeName = sanitizeSandboxFileName(filename);
+    if (safeName.length == 0) {
+      return "";
+    }
+    const dir = sandboxDownloadDir();
+    const direct = `${dir}/${safeName}`;
+    if (await sandboxPathExists(direct)) {
+      return direct;
+    }
+    const dotIdx = safeName.lastIndexOf('.');
+    const base = dotIdx > 0 ? safeName.substring(0, dotIdx) : safeName;
+    const ext = dotIdx > 0 ? safeName.substring(dotIdx) : '';
+    for (let i = 1; i <= 20; i++) {
+      const candidate = `${dir}/${base} (${i})${ext}`;
+      if (await sandboxPathExists(candidate)) {
+        return candidate;
+      }
+    }
+    return "";
+  }
+  // #endif
+  // #endif
+
+  /**
+   * 取该文件的落盘路径（按文件名回捞，含重名加缀），找不到返回 ""。
+   * Android：公共 Download（MediaStore/File 实查，同步）；iOS/鸿蒙：沙盒 Download
+   * （异步实查——iOS 上该目录文件会被系统清理，必须实查而非信注册表 flag）。
+   * 用途：im-file-detail 已下载但文件是别处下的（本页无 localPath）时直接打开；
+   * 找不到（旧 UUID 临时文件/沙盒文件被系统清理）返回 ""，调用方回落重走下载。
+   */
+  // #ifdef APP
+  export async function resolveDownloadedFilePath(filename: string): Promise<string> {
+    // #ifdef APP-ANDROID
+    // vapor 线降级：findDownloadedFilePath 依赖 java import（MediaStore/File 实查），未
+    // 下沉插件前返回 ""，调用方按「找不到回落重走下载」口径处理。
+    return "";
+    // #endif
+    // #ifndef APP-ANDROID
+    return await findSandboxDownloadedPath(filename);
+    // #endif
+  }
+  // #endif
+
   /**
    * APP 原生环境：下载全量打包文件并提示保存/打开
    * @param downloadUrl 下载地址
    * @param filename 文件名称
+   * @param needAuth 是否带 Bearer/X-Client-Type 头（默认 true）。非受保护的对象
+   *   存储裸直链（s3p）必须传 false：S3 兼容存储会把 Authorization 头当非法
+   *   签名解析，带 Bearer 反而被拒。
+   * @param silent 静默模式（默认 false；im-file-detail 内联下载用）：不弹全屏
+   *   loading、不弹「下载完成」确认框（页面自管内联状态，本函数弹窗即被页面替换），
+   *   失败 toast 仍由内部弹出。
+   * @param openDownloads 安卓点「打开」时进入系统下载目录。录音等非文档不要走 openDocument，
+   *   否则系统找不到对应应用时会把文件交给浏览器。
+   * @param openHarmonyFolder 鸿蒙点「打开」时把文件写入系统下载目录并进入该文件夹。
+   *   产物预览里的日志等文件没有对应应用，openDocument 只会弹出打开方式。
    * @returns 返回保存的文件路径
    */
   // #ifdef APP
-  export const downloadFileInApp = async (downloadUrl: string, filename: string): Promise<string> => {
+  export async function downloadFileInApp(downloadUrl: string, filename: string, needAuth: boolean = true, silent: boolean = false, openDownloads: boolean = false, openHarmonyFolder: boolean = false): Promise<string> {
     return new Promise<string>((resolve, reject) => {
-      const accessToken = uni.getStorageSync(ACCESS_TOKEN);
       const header = new UTSJSONObject();
-      if (accessToken != null && `${accessToken}` != '') {
-        header.set('Authorization', `Bearer ${accessToken}`);
+      if (needAuth) {
+        const accessToken = uni.getStorageSync(ACCESS_TOKEN);
+        if (accessToken != null && `${accessToken}` != '') {
+          header.set('Authorization', `Bearer ${accessToken}`);
+        }
+        applyXClientTypeHeader(header);
+      }
+      const requestHeader = normalizeDownloadHeaders(header);
+
+      if (!silent) {
+        uni.showLoading({ title: t("Mobile.FileTree.downloading") });
       }
 
-      uni.showLoading({ title: t("Mobile.FileTree.downloading") });
-      uni.downloadFile({
-        url: downloadUrl,
-        header: header,
-        success: (res) => {
-          if (res.statusCode === 200) {
-            let finalFilePath = res.tempFilePath;
-            // #ifdef APP-ANDROID
-            finalFilePath = copyToPublicDownload(res.tempFilePath, filename);
-            // #endif
+      const finishTempDownload = (tempFilePath: string): void => {
+        // 下载成功汇合处理：打标 + 非静默弹窗 + resolve（iOS/鸿蒙拷贝为异步，抽出共用）
+        const finishDownloadSuccess = (finalFilePath: string): void => {
+          // 全 App 下载汇合点打标：IM 文件卡片「已下载」状态按文件名登记
+          // （本函数拿不到原始 url，注册表故以 fileName 为主键）
+          markImFileDownloaded(filename);
+          if (!silent) {
             uni.hideLoading();
             const modalParams = new Map<string, any>();
             modalParams.set("fileName", filename);
             modalParams.set("filePath", finalFilePath);
+            const savedContentKey = openDownloads
+              ? "Mobile.FileTree.audioSavedContentApp"
+              : "Mobile.FileTree.zipSavedContentApp";
             uni.showModal({
               title: t("Mobile.FileTree.downloadComplete"),
-              content: t("Mobile.FileTree.zipSavedContentApp", toI18nParams(modalParams), ""),
+              content: t(savedContentKey, toI18nParams(modalParams), ""),
               confirmText: t("Mobile.Common.open"),
               cancelText: t("Mobile.Common.cancel"),
               success: (modalRes) => {
-                if (modalRes.confirm) {
-                  uni.openDocument({
-                    filePath: finalFilePath,
-                    success: () => {
-                      console.log('打开文件成功');
-                    },
-                    fail: (err) => {
-                      console.error('打开文件失败:', err);
-                      uni.showToast({
-                        title: t("Mobile.FileTree.openFailed"),
-                        icon: 'none',
-                        duration: 3000,
-                      });
-                    },
-                  });
+                if (modalRes.confirm != true) return;
+                // #ifdef APP-ANDROID
+                if (openDownloads) {
+                  openAndroidDownloads();
+                  return;
                 }
+                // #endif
+                // #ifdef APP-HARMONY
+                if (openHarmonyFolder || isAudioDownloadPath(filename) || isAudioDownloadPath(finalFilePath)) {
+                  saveHarmonyFileToDownload(finalFilePath, filename);
+                  return;
+                }
+                // #endif
+                openDownloadedFile(finalFilePath);
               },
             });
-            resolve(finalFilePath);
+          }
+          resolve(finalFilePath);
+        };
+        // #ifdef APP-ANDROID
+        finishDownloadSuccess(copyToPublicDownload(tempFilePath, filename));
+        // #endif
+        // #ifndef APP-ANDROID
+        // iOS/鸿蒙：临时文件名为 UUID，拷入沙盒 Download 改成真实文件名再打开（异步实查）
+        copyToNamedSandbox(tempFilePath, filename).then((namedPath: string): void => {
+          finishDownloadSuccess(namedPath);
+        }).catch((_eNamed: any | null): void => {
+          // 兜底回落临时路径，勿让 Promise 挂起（页面会卡在下载中）
+          finishDownloadSuccess(tempFilePath);
+        });
+        // #endif
+      };
+
+      const failDownload = (err: any | null): void => {
+        uni.hideLoading();
+        console.error('下载文件失败:', err);
+        uni.showToast({
+          title: t("Mobile.FileTree.downloadNetworkFailed"),
+          icon: 'none',
+          duration: 2000,
+        });
+        reject(err != null ? err : new Error(t("Mobile.FileTree.downloadNetworkFailed")));
+      };
+
+      // /api/f/... 在鸿蒙不能带 Bearer 跨主机重定向，统一走 ak 临时签名下载。
+      // Android/iOS 也复用该函数，但仍保持原 Bearer 请求行为。
+      if (needAuth && isAuthProtectedFileUrl(downloadUrl)) {
+        downloadAuthProtectedFileToTemp(downloadUrl).then(
+          (tempFilePath: string): void => {
+            finishTempDownload(tempFilePath);
+          },
+          (err: any | null): void => {
+            failDownload(err);
+          },
+        );
+        return;
+      }
+
+      uni.downloadFile({
+        url: downloadUrl,
+        header: requestHeader,
+        success: (res) => {
+          if (res.statusCode === 200) {
+            finishTempDownload(res.tempFilePath);
           } else {
             uni.hideLoading();
             uni.showToast({
-              title: t("Mobile.FileTree.downloadFailedWithCode"),
+              title: t("Mobile.FileTree.downloadFailedWithCode", objectI18nParams({ code: res.statusCode })),
               icon: 'none',
               duration: 2000,
             });
             reject(
               new Error(
-                t("Mobile.FileTree.downloadFailedWithCode"),
+                `statusCode=${res.statusCode}`,
               ),
             );
           }
         },
         fail: (err) => {
-          uni.hideLoading();
-          console.error('下载文件失败:', err);
-          uni.showToast({
-            title: t("Mobile.FileTree.downloadNetworkFailed"),
-            icon: 'none',
-            duration: 2000,
-          });
-          reject(err);
+          failDownload(err);
         },
       });
     });
-  };
+  }
   // #endif
 

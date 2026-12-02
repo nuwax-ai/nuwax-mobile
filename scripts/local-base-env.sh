@@ -4,29 +4,51 @@
 # 用法：
 #   source scripts/local-base-env.sh
 #
-# 仓外本机目录（默认基于 $HOME/workspace，可覆盖）——三者职责不同，勿混放证书：
+# 仓外本机目录（默认基于 $HOME/workspace，可覆盖）——职责不同，勿混放证书：
 #   NUWAX_OFFLINE_SDK_HOME = …/nuwax-mobile-offline-sdk
 #     ├── sdk/{ios,android,harmony}/<ver>/
 #     ├── work/{ios,android,harmony}/
 #     └── archives/*.zip          # 无证书；S3 包也不含签名材料
 #   NUWAX_SIGNING_HOME     = …/nuwax-signing
-#     ├── local-secrets.env   # 口令 / AppKey / UUID（权威；仅本地 Git）
+#     ├── local-secrets.env   # 签名口令 / AppKey / UUID 的权威副本（仅本地 Git）
 #     └── android|ios-app|…   # 签名实体（极敏感，永不进业务仓 / SDK / S3）
 #
 # 进 Git 可推远程的只有 nuwax-mobile 内脚本/文档；SDK、work、signing 均不进业务仓远程。
-# 敏感配置：优先 $NUWAX_SIGNING_HOME/local-secrets.env，回退 scripts/local-secrets.env。
+# 敏感配置：优先 scripts/local-secrets.env，缺省回退 $NUWAX_SIGNING_HOME/local-secrets.env。
 # 兼容旧变量：UNIAPPX_SDK_ROOT / ANDROID_ESP_WORK / IOS_ESP_BUILD_ROOT 等仍可手动覆盖。
 
 _NUWAX_LB_ENV_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
 _NUWAX_REPO_ROOT="$(cd "$_NUWAX_LB_ENV_DIR/.." && pwd)"
 
-# 版本默认对齐本机 HBuilderX 稳定版（蒸汽模式 vapor 需 Android 编译器 5.21+，稳定版 5.23 即可，见 docs）
-export NUWAX_HX_VERSION="${NUWAX_HX_VERSION:-5.23}"
-# Android 离线 SDK 构建号（官方包名 Android-uni-app-x-SDK@<build>-<ver>；5.23=14987，5.15=14915）
-export NUWAX_ANDROID_SDK_BUILD="${NUWAX_ANDROID_SDK_BUILD:-14987}"
+_nuwax_load_local_secrets() {
+  local signing_env="${NUWAX_SIGNING_ENV:-${NUWAX_SIGNING_HOME:-${NUWAX_WORKSPACE_ROOT:-$HOME/workspace}/nuwax-signing}/local-secrets.env}"
+  if [[ -f "$_NUWAX_LB_ENV_DIR/local-secrets.env" ]]; then
+    source "$_NUWAX_LB_ENV_DIR/local-secrets.env"
+  elif [[ -f "$signing_env" ]]; then
+    source "$signing_env"
+  fi
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" && "${1:-}" == "--harmony-signing" ]]; then
+  _nuwax_load_local_secrets || exit 1
+  export HBUILDERX_HOME DEVECO_HOME
+  export NUWAX_HARMONY_SIGNING_DIR NUWAX_HARMONY_KEYSTORE NUWAX_HARMONY_KEY_ALIAS NUWAX_HARMONY_SIGN_ALG
+  export NUWAX_HARMONY_DEBUG_CERT NUWAX_HARMONY_DEBUG_PROFILE NUWAX_HARMONY_RELEASE_CERT NUWAX_HARMONY_RELEASE_PROFILE
+  export NUWAX_HARMONY_STORE_PASSWORD NUWAX_HARMONY_KEY_PASSWORD
+  export NUWAX_HARMONY_DIST_PATH_DEV NUWAX_HARMONY_DIST_PATH_BUILD
+  shift
+  exec "${NUWAX_HARMONY_SIGNING_NODE:-node}" "$_NUWAX_LB_ENV_DIR/configure-harmony-signing.mjs" "$@"
+fi
+
+_nuwax_profile=""
+if [[ -f "$_NUWAX_REPO_ROOT/custom-base.lock.json" && -f "$_NUWAX_LB_ENV_DIR/resolve-package-profile.mjs" ]]; then
+  _nuwax_profile="$(node "$_NUWAX_LB_ENV_DIR/resolve-package-profile.mjs" sdk "${NUWAX_HX_VERSION:-}")" || return 1
+fi
+IFS=$'\t' read -r _nuwax_sdk_version _nuwax_sdk_home <<< "$_nuwax_profile"
+export NUWAX_HX_VERSION="${NUWAX_HX_VERSION:-${_nuwax_sdk_version:-5.24}}"
 export NUWAX_WORKSPACE_ROOT="${NUWAX_WORKSPACE_ROOT:-$HOME/workspace}"
-export NUWAX_OFFLINE_SDK_HOME="${NUWAX_OFFLINE_SDK_HOME:-$NUWAX_WORKSPACE_ROOT/nuwax-mobile-offline-sdk}"
-export NUWAX_SIGNING_HOME="${NUWAX_SIGNING_HOME:-$NUWAX_WORKSPACE_ROOT/nuwax-signing}"
+export NUWAX_OFFLINE_SDK_HOME="${NUWAX_OFFLINE_SDK_HOME:-${_nuwax_sdk_home:-$NUWAX_WORKSPACE_ROOT/nuwax-mobile-offline-sdk}}"
+unset _nuwax_profile _nuwax_sdk_version _nuwax_sdk_home
 export NUWAX_SDK_ROOT="${NUWAX_SDK_ROOT:-$NUWAX_OFFLINE_SDK_HOME/sdk}"
 export NUWAX_LOCAL_BASE_ROOT="${NUWAX_LOCAL_BASE_ROOT:-$NUWAX_OFFLINE_SDK_HOME/work}"
 export NUWAX_SDK_ARCHIVES="${NUWAX_SDK_ARCHIVES:-$NUWAX_OFFLINE_SDK_HOME/archives}"
@@ -34,18 +56,9 @@ export NUWAX_MAIN_ROOT="${NUWAX_MAIN_ROOT:-$_NUWAX_REPO_ROOT}"
 export NUWAX_BUNDLE_ID="${NUWAX_BUNDLE_ID:-com.nuwax.app}"
 export NUWAX_APPID="${NUWAX_APPID:-__UNI__8BF05E4}"
 
-# 本机敏感配置：AppKey / Android 正式签名路径与口令 / iOS Team·Profile。
-# 权威路径在签名目录；业务仓 scripts/local-secrets.env 仅作回退（勿提交真实值到远程）。
-_NUWAX_SECRETS_SIGNING="${NUWAX_SIGNING_HOME}/local-secrets.env"
-_NUWAX_SECRETS_LEGACY="${_NUWAX_LB_ENV_DIR}/local-secrets.env"
-if [[ -f "$_NUWAX_SECRETS_SIGNING" ]]; then
-  # shellcheck source=/dev/null
-  source "$_NUWAX_SECRETS_SIGNING"
-elif [[ -f "$_NUWAX_SECRETS_LEGACY" ]]; then
-  echo "[local-base-env] 警告：使用已弃用的 $_NUWAX_SECRETS_LEGACY；请迁移到 $_NUWAX_SECRETS_SIGNING" >&2
-  # shellcheck source=/dev/null
-  source "$_NUWAX_SECRETS_LEGACY"
-fi
+# 本机敏感配置（gitignore）：AppKey 与各平台签名。
+_nuwax_load_local_secrets
+unset -f _nuwax_load_local_secrets
 
 # ---------- iOS ----------
 export UNIAPPX_SDK_ROOT="${UNIAPPX_SDK_ROOT:-$NUWAX_SDK_ROOT/ios/${NUWAX_HX_VERSION}/UniAppX-iOS@${NUWAX_HX_VERSION}}"
@@ -54,21 +67,20 @@ export IOS_ESP_OUT="${IOS_ESP_OUT:-$IOS_ESP_BUILD_ROOT/out}"
 export IOS_ESP_FRAMEWORKS_DIR="${IOS_ESP_FRAMEWORKS_DIR:-$IOS_ESP_BUILD_ROOT/official/build/frameworks-iphoneos}"
 
 # ---------- Android ----------
-export UNIAPPX_ANDROID_SDK_ROOT="${UNIAPPX_ANDROID_SDK_ROOT:-$NUWAX_SDK_ROOT/android/${NUWAX_HX_VERSION}/Android-uni-app-x-SDK@${NUWAX_ANDROID_SDK_BUILD}-${NUWAX_HX_VERSION}}"
-# 显式 build 号目录不存在时（build 号随 HX 版本变/换机），glob 匹配同 HX 版本下任意 build 号的 SDK 目录兜底
-if [[ ! -d "$UNIAPPX_ANDROID_SDK_ROOT/uniappxnativepackage" ]]; then
-  _ALT=""
+# build 号（14915/14987…）随 HX 版本变；glob 匹配 sdk/ 下实际目录，避免硬编码 14915。
+if [[ -z "${UNIAPPX_ANDROID_SDK_ROOT:-}" ]]; then
+  _NUWAX_ANDROID_SDK=""
   for _d in "$NUWAX_SDK_ROOT"/android/"${NUWAX_HX_VERSION}"/Android-uni-app-x-SDK@*-"${NUWAX_HX_VERSION}"; do
     if [[ -d "$_d/uniappxnativepackage" ]]; then
-      _ALT="$_d"; break
+      _NUWAX_ANDROID_SDK="$_d"; break
     fi
   done
-  [[ -n "$_ALT" ]] && export UNIAPPX_ANDROID_SDK_ROOT="$_ALT"
-  unset _d _ALT
+  [[ -n "$_NUWAX_ANDROID_SDK" ]] && export UNIAPPX_ANDROID_SDK_ROOT="$_NUWAX_ANDROID_SDK"
+  unset _d _NUWAX_ANDROID_SDK
 fi
 export ANDROID_ESP_WORK="${ANDROID_ESP_WORK:-$NUWAX_LOCAL_BASE_ROOT/android}"
 # 按版本选 work 工程，避免多 checkout 共享符号链接互相污染。
-# 默认 NUWAX_HX_VERSION=5.23（当前 diff 线 VDOM 5.23）；回退其他版本时显式 export 覆盖。
+# 默认 NUWAX_HX_VERSION=5.24（与当前 HBuilderX 对齐）；回退其他版本时显式 export 覆盖。
 # glob 匹配 build 号（14915/14987…），匹配不到则回退旧的 project 符号链接。
 if [[ -z "${ANDROID_ESP_PROJECT:-}" ]]; then
   _NUWAX_PROJ_MATCH=""
@@ -103,9 +115,7 @@ fi
 
 if [[ "${NUWAX_LOCAL_BASE_ENV_VERBOSE:-0}" == "1" ]]; then
   echo "NUWAX_HX_VERSION=$NUWAX_HX_VERSION"
-  echo "NUWAX_ANDROID_SDK_BUILD=$NUWAX_ANDROID_SDK_BUILD"
   echo "NUWAX_OFFLINE_SDK_HOME=$NUWAX_OFFLINE_SDK_HOME"
-  echo "NUWAX_SIGNING_HOME=$NUWAX_SIGNING_HOME"
   echo "NUWAX_MAIN_ROOT=$NUWAX_MAIN_ROOT"
   echo "UNIAPPX_SDK_ROOT=$UNIAPPX_SDK_ROOT"
   echo "IOS_ESP_BUILD_ROOT=$IOS_ESP_BUILD_ROOT"

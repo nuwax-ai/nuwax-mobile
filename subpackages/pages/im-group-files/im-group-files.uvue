@@ -1,0 +1,717 @@
+<template>
+  <view class="gf-page">
+    <safety-zone />
+
+    <!-- 顶部：返回 + 标题（入参决定：单聊文件按钮传「文件」，群信息页缺省「群文件」） -->
+    <view class="gf-header">
+      <view class="gf-header__btn" hover-class="gf-header__btn--active" @click="handleBack">
+        <back-chevron :size="20" color="#141416" />
+      </view>
+      <view class="gf-header__title-wrap">
+        <text class="gf-header__title">{{ titleText }}</text>
+      </view>
+      <view class="gf-header__btn gf-header__btn--ghost" />
+    </view>
+
+    <!-- 分类 tab：全部/图片/文件/视频/音频（对齐 PC 端 ChatFilesPanel） -->
+    <view class="gf-tabs">
+      <view
+        v-for="k in kindTabs"
+        :key="k.id"
+        class="gf-tab"
+        :class="activeKind == k.id ? 'gf-tab--on' : ''"
+        hover-class="gf-tab--hover"
+        @click="switchKind(k.id)"
+      >
+        <text
+          class="gf-tab__text"
+          :class="activeKind == k.id ? 'gf-tab__text--on' : ''"
+        >{{ k.label }}</text>
+      </view>
+    </view>
+
+    <!-- 横滑切页（directional-pager，已读状态页/全局搜索同款）：禁 swiper 原生跟手
+         拖动、由 tracker 判向整页跳一档，避免与列表纵向滚动抢手势（斜滑不劫持）。
+         懒挂载：首次点击或横拖预览（@preview）时才挂对应 pane，各 tab 滚动位置
+         独立保留。pane 抽组件（im-file-pane）：activeKind 提交只重渲页头 tab 栏，
+         行列表是组件缓存粒度、props 不变整体跳过，不再全量重执行——伙伴页横滑
+         卡顿（切页动画窗内数百行内联 v-for 重跑冻住动画）的教训。 -->
+    <directional-pager
+      class="gf-body"
+      :current="activeKindIndex"
+      :count="kindTabs.length"
+      @change="handlePagerChange"
+      @preview="handlePagerPreview"
+    >
+      <swiper-item>
+        <im-file-pane
+          v-if="kindMounted('all')"
+          :files="paneFiles[0]"
+          :loading="filesLoading"
+          :error="filesError"
+          :has-more="filesHasMore"
+          :auto-stopped="filesAutoStopped"
+          :downloading-keys="downloadingKeys"
+          @rowtap="handleFileTap"
+          @preview="handlePreview"
+          @download="handleDownload"
+          @loadolder="loadOlderFromUi"
+          @resolved="onThumbResolved"
+        />
+      </swiper-item>
+      <swiper-item>
+        <im-file-pane
+          v-if="kindMounted('image')"
+          :files="paneFiles[1]"
+          :loading="filesLoading"
+          :error="filesError"
+          :has-more="filesHasMore"
+          :auto-stopped="filesAutoStopped"
+          :downloading-keys="downloadingKeys"
+          @rowtap="handleFileTap"
+          @preview="handlePreview"
+          @download="handleDownload"
+          @loadolder="loadOlderFromUi"
+          @resolved="onThumbResolved"
+        />
+      </swiper-item>
+      <swiper-item>
+        <im-file-pane
+          v-if="kindMounted('file')"
+          :files="paneFiles[2]"
+          :loading="filesLoading"
+          :error="filesError"
+          :has-more="filesHasMore"
+          :auto-stopped="filesAutoStopped"
+          :downloading-keys="downloadingKeys"
+          @rowtap="handleFileTap"
+          @preview="handlePreview"
+          @download="handleDownload"
+          @loadolder="loadOlderFromUi"
+          @resolved="onThumbResolved"
+        />
+      </swiper-item>
+      <swiper-item>
+        <im-file-pane
+          v-if="kindMounted('video')"
+          :files="paneFiles[3]"
+          :loading="filesLoading"
+          :error="filesError"
+          :has-more="filesHasMore"
+          :auto-stopped="filesAutoStopped"
+          :downloading-keys="downloadingKeys"
+          @rowtap="handleFileTap"
+          @preview="handlePreview"
+          @download="handleDownload"
+          @loadolder="loadOlderFromUi"
+          @resolved="onThumbResolved"
+        />
+      </swiper-item>
+      <swiper-item>
+        <im-file-pane
+          v-if="kindMounted('audio')"
+          :files="paneFiles[4]"
+          :loading="filesLoading"
+          :error="filesError"
+          :has-more="filesHasMore"
+          :auto-stopped="filesAutoStopped"
+          :downloading-keys="downloadingKeys"
+          @rowtap="handleFileTap"
+          @preview="handlePreview"
+          @download="handleDownload"
+          @loadolder="loadOlderFromUi"
+          @resolved="onThumbResolved"
+        />
+      </swiper-item>
+    </directional-pager>
+  </view>
+</template>
+
+<script setup lang="uts">
+  import { switchMainTab } from "@/utils/mainTabNavigation";
+
+  import { ref, computed } from "vue";
+  import { onLoad } from "@dcloudio/uni-app";
+  import {
+    classifyKind,
+    isUsableUrl,
+    isValidKind,
+    readNumber,
+    readString,
+  } from "@/utils/imChatAttachments";
+  import { apiImConvFiles } from "@/servers/im";
+  import { apiResCode, apiResData } from "@/utils/apiResponse";
+  import { SUCCESS_CODE } from "@/constants/codes.constants";
+  import DirectionalPager from "@/components/directional-pager/directional-pager.uvue";
+  import { GfFile, gfCanPreviewUrl } from "@/components/im-file-pane/gf-models";
+  import {
+    isAuthProtectedFileUrl,
+    openAuthProtectedLinkUrl,
+  } from "@/utils/authProtectedFileUrl";
+  // 预览/下载实现（网关 webview、ak 换链、下载名归一、平台下载路由）与聊天页
+  // 文件卡片、引用/合并转发详情共用，本页只维护交互（行内「下载中」态等）
+  import { downloadImFileUrl, openImFilePreview } from "@/utils/imFileAction";
+  import { emptyI18nParams, t as translateFn } from "@/utils/i18n";
+
+  const t = (key: string): string => translateFn(key, emptyI18nParams(), "");
+
+  /**
+   * 文件行模型 GfFile 与预览口径 gfCanPreviewUrl 已抽至
+   * components/im-file-pane/gf-models.uts（页面与列表面组件共用同一类型）。
+   */
+
+  /** 分类 tab（全部 + 图片/文件/视频/音频，顺序对齐 PC ATTACHMENT_KINDS）。 */
+  class GfKindTab {
+    id: string = "all";
+    label: string = "";
+  }
+
+  // ===== 页面入参 =====
+  const convId = ref<string>("");
+  /** 标题：入参 title 优先（单聊「文件」tab 传入），缺省回落「群文件」（群信息页入口）。 */
+  const titleText = ref<string>("");
+
+  // ===== 状态 =====
+  const files = ref<GfFile[]>([]);
+  const activeKind = ref<string>("all");
+  /**
+   * 缩略图组件上抛的解析结果（原始 url → 可展示地址）：只被事件处理器读取
+   * （点行放大预览），不做模板绑定，无需响应式。
+   */
+  const resolvedThumbs = new Map<string, string>();
+
+  function onThumbResolved(url: string, src: string): void {
+    resolvedThumbs.set(url, src);
+  }
+
+  function makeKindTab(id: string, labelKey: string): GfKindTab {
+    const k = new GfKindTab();
+    k.id = id;
+    k.label = t(labelKey);
+    return k;
+  }
+
+  const kindTabs = ref<GfKindTab[]>([
+    makeKindTab("all", "Mobile.Common.all"),
+    makeKindTab("image", "Mobile.Message.filesTabImage"),
+    makeKindTab("file", "Mobile.Message.filesTabFile"),
+    makeKindTab("video", "Mobile.Message.filesTabVideo"),
+    makeKindTab("audio", "Mobile.Message.filesTabAudio"),
+  ]);
+
+  /** 五个 tab 的文件分组（下标与 kindTabs 顺序一一对应；all = 不筛）。
+   *  绑定直接读 computed 数组下标（paneFiles[i]），非方法调用——Android 方法调用
+   *  绑定不收集依赖的坑位。 */
+  const paneFiles = computed<GfFile[][]>((): GfFile[][] => {
+    const all = files.value;
+    const tabs = kindTabs.value;
+    const out: GfFile[][] = [];
+    for (let i = 0; i < tabs.length; i++) {
+      const kind = tabs[i].id;
+      if (kind == "all") {
+        out.push(all);
+        continue;
+      }
+      const bucket: GfFile[] = [];
+      for (let j = 0; j < all.length; j++) {
+        if (all[j].kind == kind) {
+          bucket.push(all[j]);
+        }
+      }
+      out.push(bucket);
+    }
+    return out;
+  });
+
+  /** 当前 tab 在 pager 里的页码（kindTabs 下标）。 */
+  const activeKindIndex = computed((): number => {
+    const tabs = kindTabs.value;
+    for (let i = 0; i < tabs.length; i++) {
+      if (tabs[i].id == activeKind.value) {
+        return i;
+      }
+    }
+    return 0;
+  });
+
+  // ===== pane 懒挂载（conversation-search 同款）：首访/横拖预览时才挂对应 tab 的
+  // 列表面，挂后常驻（切回直接显示、滚动位置独立保留）。整体替换数组写入。 =====
+  const visitedKinds = ref<string[]>(["all"] as string[]);
+
+  function kindMounted(kind: string): boolean {
+    return visitedKinds.value.indexOf(kind) >= 0;
+  }
+
+  function markKindVisited(kind: string): void {
+    if (visitedKinds.value.indexOf(kind) >= 0) {
+      return;
+    }
+    const next = [] as string[];
+    for (let i = 0; i < visitedKinds.value.length; i++) {
+      next.push(visitedKinds.value[i]);
+    }
+    next.push(kind);
+    visitedKinds.value = next;
+  }
+
+  /** 横拖预览（directional-pager @preview）：提前挂目标页内容，滑过去不空屏。 */
+  function handlePagerPreview(index: number): void {
+    if (index >= 0 && index < kindTabs.value.length) {
+      markKindVisited(kindTabs.value[index].id);
+    }
+  }
+
+  /** 横滑落定（directional-pager @change）：页码映射回 tab，走统一提交。 */
+  function handlePagerChange(index: number): void {
+    if (index < 0 || index >= kindTabs.value.length) {
+      return;
+    }
+    const kind = kindTabs.value[index].id;
+    markKindVisited(kind);
+    activeKind.value = kind;
+  }
+
+  /** tab 点击：立即落定 activeKind（pager :current 随之滑向目标页）。 */
+  function switchKind(id: string): void {
+    markKindVisited(id);
+    activeKind.value = id;
+  }
+
+  function readOption(options: any | null, key: string): string {
+    if (options == null) {
+      return "";
+    }
+    const obj = options as UTSJSONObject;
+    const raw = obj[key];
+    if (raw == null) {
+      return "";
+    }
+    const value = `${raw}`;
+    try {
+      const decoded = decodeURIComponent(value);
+      return decoded != null ? decoded : value;
+    } catch (_e) {
+      return value;
+    }
+  }
+
+  // ===== 展示辅助（分类/后缀判断已挪 utils/imChatAttachments，与聊天页共用） =====
+
+  /** 文件大小展示：B / KB / MB / GB（一位小数，<1KB 直接给字节数）。 */
+  function formatSize(size: number): string {
+    if (size <= 0) {
+      return "";
+    }
+    if (size < 1024) {
+      return `${size} B`;
+    }
+    const kb = size / 1024;
+    if (kb < 1024) {
+      return `${kb.toFixed(1)} KB`;
+    }
+    const mb = kb / 1024;
+    if (mb < 1024) {
+      return `${mb.toFixed(1)} MB`;
+    }
+    const gb = mb / 1024;
+    return `${gb.toFixed(1)} GB`;
+  }
+
+  /** 时间展示：MM-DD HH:mm（跨年补年份）。 */
+  function formatTime(ms: number): string {
+    if (ms <= 0) {
+      return "";
+    }
+    const d = new Date(ms);
+    const now = new Date();
+    const pad = (n: number): string => (n < 10 ? `0${n}` : `${n}`);
+    const md = `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+    if (d.getFullYear() != now.getFullYear()) {
+      return `${d.getFullYear()}-${md}`;
+    }
+    return md;
+  }
+
+  /** 次行左段：发送人 · 大小（缺失项自动跳过；过长由 UI 省略，不挤右侧时间）。 */
+  function buildSub(senderName: string, size: number): string {
+    const parts: string[] = [];
+    if (senderName.length > 0) {
+      parts.push(senderName);
+    }
+    const sizeText = formatSize(size);
+    if (sizeText.length > 0) {
+      parts.push(sizeText);
+    }
+    return parts.join(" · ");
+  }
+
+  // ===== 数据源：服务端全量分页（对齐 PC ChatFilesPanel / DEV-300） =====
+  // 此前聚合聊天页「已加载消息」的窗口附件缓存（要找更早的文件得先回消息往上翻），
+  // 现改走 GET /conversations/{convId}/files：服务端按会话检索附件行（新→旧），
+  // 首屏拉一页、滚到底自动翻更早，覆盖会话全部消息。
+
+  /** 每页拉多少条原始消息（服务端 clamp 到 [20,100]；附件行可能多于消息数）。 */
+  const PAGE_SIZE = 20;
+  /**
+   * 空页自动续拉保险丝：「空页 + hasMore=true」合法（整页消息全被撤回/清空过滤），
+   * 须续拉但要有上限，否则游标不推进的服务端 bug 会把端上变成请求泵；
+   * 50 页 = 至少 1000 条消息无一附件才触顶，触顶后如实给「继续查找」入口。
+   */
+  const MAX_AUTO_PAGES = 50;
+
+  const filesLoading = ref<boolean>(false);
+  const filesError = ref<boolean>(false);
+  /** 初始 true：首屏失败后的「点击重试」靠它放行（同 PC 无缓存先给 true 的理由）。 */
+  const filesHasMore = ref<boolean>(true);
+  const filesAutoStopped = ref<boolean>(false);
+
+  /** 翻页游标 = 上一页 nextCursor（本页最小 seq 的字符串形态）；空串 = 首页。只被请求链读写，不绑模板。 */
+  let filesCursor = "";
+  /** 请求在途闸门（scrolltolower/重试点按会连发）。非 reactive，模板不绑。 */
+  let filesInflight = false;
+
+  function readBool(obj: UTSJSONObject, key: string): boolean {
+    const raw = obj[key];
+    return raw != null && `${raw}` == "true";
+  }
+
+  /**
+   * 服务端附件行（ConvFileDto）→ 面板行 GfFile。口径与 PC convFileItemsOf 对齐：
+   * url 过 isUsableUrl 闸门（服务端透传 ≠ 可信，不合法不入列）；kind 认不出按
+   * mime/扩展名重分类（比 PC 归 file 更准，与聊天页收集路径同款）；key = msgId#index。
+   */
+  function toGfFile(rec: UTSJSONObject): GfFile | null {
+    const url = readString(rec, "url");
+    if (!isUsableUrl(url)) {
+      return null;
+    }
+    const kindRaw = readString(rec, "kind");
+    const f = new GfFile();
+    f.key = `${readString(rec, "msgId")}#${readNumber(rec, "index", 0)}`;
+    // kind=file 再按扩展名重判（视频发送契约修正前的老消息 kind=file 的 .mp4/.mp3
+    // 归位 video/audio，行图标与 tab 分组一致）；image/video/audio 尊重服务端 kind
+    f.kind = isValidKind(kindRaw) && kindRaw != "file" ? kindRaw : classifyKind("", url);
+    f.url = url;
+    f.fileName = readString(rec, "fileName");
+    f.size = readNumber(rec, "size", 0);
+    f.senderName = readString(rec, "senderName");
+    f.sendTime = readNumber(rec, "sendTime", 0);
+    f.subText = buildSub(f.senderName, f.size);
+    f.timeText = formatTime(f.sendTime);
+    return f;
+  }
+
+  /**
+   * 从当前游标往更早翻，直到拿到非空一页 / 翻完 / 触 MAX_AUTO_PAGES 保险丝。
+   * 兼任三条路径：首屏（onLoad，游标空串）、滚到底续翻、失败重试（含首屏失败——
+   * hasMore 初始 true 放行）。列表新→旧为服务端 seq DESC 原序，只追加不排序。
+   */
+  async function loadOlder(): Promise<void> {
+    if (convId.value.length == 0 || filesInflight || !filesHasMore.value) {
+      return;
+    }
+    filesInflight = true;
+    filesLoading.value = true;
+    filesError.value = false;
+    filesAutoStopped.value = false;
+    let pages = 0;
+    try {
+      while (pages < MAX_AUTO_PAGES) {
+        pages += 1;
+        const res = await apiImConvFiles(convId.value, filesCursor, PAGE_SIZE);
+        if (apiResCode(res) != SUCCESS_CODE) {
+          throw new Error(t("Mobile.Error.groupFilesFailed"));
+        }
+        const dataRaw = apiResData<any>(res);
+        if (dataRaw == null) {
+          throw new Error(t("Mobile.Error.groupFilesEmpty"));
+        }
+        const dataObj = dataRaw as UTSJSONObject;
+        filesHasMore.value = readBool(dataObj, "hasMore");
+        filesCursor = readString(dataObj, "nextCursor");
+        const recordsRaw = dataObj["records"];
+        const records = recordsRaw != null ? (recordsRaw as UTSJSONObject[]) : ([] as UTSJSONObject[]);
+        // 追加去重（key=msgId#index，防服务端边界重叠），整表替换数组写入
+        const seen = new Set<string>();
+        const next = [] as GfFile[];
+        for (let i = 0; i < files.value.length; i++) {
+          seen.add(files.value[i].key);
+          next.push(files.value[i]);
+        }
+        let appended = 0;
+        for (let i = 0; i < records.length; i++) {
+          const f = toGfFile(records[i]);
+          if (f == null || seen.has(f.key)) {
+            continue;
+          }
+          seen.add(f.key);
+          next.push(f);
+          appended += 1;
+        }
+        files.value = next;
+        // 空页 + hasMore：合法形态，自动续拉；拿到非空页或翻完即停
+        if (appended > 0 || !filesHasMore.value) {
+          break;
+        }
+      }
+      if (pages >= MAX_AUTO_PAGES && filesHasMore.value) {
+        filesAutoStopped.value = true;
+      }
+    } catch (_e) {
+      filesError.value = true;
+    } finally {
+      filesInflight = false;
+      filesLoading.value = false;
+    }
+  }
+
+  /** 模板事件入口（pane scrolltolower / 失败重试 / 继续查找点按）：转异步不等待。 */
+  function loadOlderFromUi(): void {
+    loadOlder();
+  }
+
+  // ===== 预览（站内 webview 打开平台预览网关页，对齐 Web 端「开新窗预览」语义） =====
+  // 按钮显隐口径（PREVIEWABLE_EXTS / gfCanPreviewUrl）在 gf-models.uts，
+  // 由 im-file-pane 行内直接调用。打开动作与聊天页文件卡片、引用/合并转发详情
+  // 共用 utils/imFileAction（ak 换链、失败 toast 等口径只维护一份）。
+
+  /** 预览按钮：能预览的类型走平台预览网关（受保护地址先换 ak 匿名直链）。 */
+  function handlePreview(f: GfFile): void {
+    // 文件名一并带上：预览网关页自身 <title> 是英文占位，导航栏标题靠它
+    openImFilePreview(f.url, f.fileName);
+  }
+
+  // ===== 下载（★真下载语义，不再是「打开资源」） =====
+  // 下载名归一（imFileDownloadNameOf）与平台下载路由（App/H5）都在
+  // utils/imFileAction，与聊天页文件卡片、引用/合并转发详情共用同一份实现。
+
+  /**
+   * 在途下载行 key（msgId#index）集合：整组替换写入（Set 原地变更不触发重渲），
+   * 行内按钮据此转「下载中」并挡重复点按——大文件连点会叠多个 downloadFile。
+   */
+  const downloadingKeys = ref<string[]>([]);
+
+  function isDownloading(key: string): boolean {
+    return downloadingKeys.value.indexOf(key) >= 0;
+  }
+
+  function markDownloading(key: string): void {
+    if (isDownloading(key)) {
+      return;
+    }
+    const next = [] as string[];
+    for (let i = 0; i < downloadingKeys.value.length; i++) {
+      next.push(downloadingKeys.value[i]);
+    }
+    next.push(key);
+    downloadingKeys.value = next;
+  }
+
+  function unmarkDownloading(key: string): void {
+    const next = [] as string[];
+    for (let i = 0; i < downloadingKeys.value.length; i++) {
+      if (downloadingKeys.value[i] != key) {
+        next.push(downloadingKeys.value[i]);
+      }
+    }
+    downloadingKeys.value = next;
+  }
+
+  /**
+   * 下载按钮：走 utils/imFileAction 的统一下载路由（受保护地址带 Bearer；H5 普通
+   * 地址拉 blob 存盘；App 下载后交系统查看器）。在途期间行按钮转「下载中」
+   * （mark/unmark 与组件侧 emitDownload 闸门双保险），成功/失败都回落常态；
+   * 失败提示由链路内部弹出（failToast=true），调用方不必再 toast。
+   */
+  function handleDownload(f: GfFile): void {
+    if (f.url.length == 0 || isDownloading(f.key)) {
+      return;
+    }
+    markDownloading(f.key);
+    downloadImFileUrl(f.url, f.fileName)
+      .then((): void => {
+        unmarkDownloading(f.key);
+      })
+      .catch((_e: any | null) => {
+        unmarkDownloading(f.key);
+      });
+  }
+
+  /**
+   * 行点击（整卡可点，与右缘两个按钮并行的快捷入口）：
+   * - 图片 → 放大预览（优先用缩略图组件已解析的展示地址）；
+   * - 预览网关支持的类型 → 走「预览」按钮同一链路；
+   * - 其余（zip/doc 等网关不认的）→ 走「下载」按钮同一链路。
+   * ★不再走「受保护直开页面 / 外链打开」旧路径——那条链路在真机上常无可见反馈，
+   *   用户感知就是「条目点不动」；统一到按钮同款动作后每次点击都有明确响应。
+   * ★定义在 handleDownload 之后：UTS→Kotlin 先用后定义会报「找不到名称」（error18）。
+   */
+  function handleFileTap(f: GfFile): void {
+    if (f.url.length == 0) {
+      return;
+    }
+    if (f.kind == "image") {
+      const resolved = resolvedThumbs.get(f.url);
+      if (resolved != null && resolved.length > 0) {
+        uni.previewImage({ urls: [resolved], current: resolved });
+        return;
+      }
+      // 缩略图还没解析出来（解析中/失败）：退回带凭证「打开页面」看原图
+      if (isAuthProtectedFileUrl(f.url)) {
+        openAuthProtectedLinkUrl(f.url).catch((_e: any | null) => {
+          uni.showToast({ title: t("Mobile.Message.loadFailed"), icon: "none" });
+        });
+        return;
+      }
+      uni.previewImage({ urls: [f.url], current: f.url });
+      return;
+    }
+    if (gfCanPreviewUrl(f.url)) {
+      handlePreview(f);
+      return;
+    }
+    handleDownload(f);
+  }
+
+  function handleBack(): void {
+    const pages = getCurrentPages();
+    if (pages.length <= 1) {
+      switchMainTab({ url: "/pages/message/message" });
+      return;
+    }
+    uni.navigateBack({ delta: 1 });
+  }
+
+  onLoad((options: any) => {
+    convId.value = readOption(options, "convId");
+    const title = readOption(options, "title");
+    titleText.value = title.length > 0 ? title : t("Mobile.Message.groupFiles");
+    loadOlderFromUi();
+  });
+</script>
+
+<style lang="scss" scoped>
+  /* ===== 页面骨架：浅灰底（与 Pin 页同底色，白卡浮起） ===== */
+  .gf-page {
+    display: flex;
+    flex-direction: column;
+    height: 100%;
+    background-color: #f2f3f5;
+    /* #ifdef H5 */
+    position: fixed;
+    top: 0;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    /* #endif */
+  }
+
+  .gf-header {
+    flex-shrink: 0;
+    height: 54px;
+    padding: 0 10px;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    background-color: rgba(0, 0, 0, 0);
+    border-bottom: 1px solid #e5e6eb;
+  }
+
+  .gf-header__btn {
+    width: 36px;
+    height: 36px;
+    border-radius: 12px;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+
+  .gf-header__btn--active {
+    background-color: rgba(81, 71, 255, 0.06);
+  }
+
+  .gf-header__btn--ghost {
+    background-color: rgba(0, 0, 0, 0);
+  }
+
+  .gf-header__title-wrap {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: row;
+    justify-content: center;
+  }
+
+  .gf-header__title {
+    font-size: 16.5px;
+    line-height: 23px;
+    font-weight: 600;
+    color: #17171a;
+  }
+
+  /* ===== 分类 tab ===== */
+  .gf-tabs {
+    flex-shrink: 0;
+    padding: 10px 16px 2px;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .gf-tab {
+    padding: 5px 13px;
+    margin-right: 7px;
+    border-radius: 15px;
+    background-color: #ffffff;
+    border: 1px solid #ecebf1;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .gf-tab--on {
+    background-color: rgba(81, 71, 255, 0.1);
+    border: 1px solid rgba(81, 71, 255, 0.28);
+  }
+
+  .gf-tab--hover {
+    background-color: rgba(81, 71, 255, 0.06);
+  }
+
+  .gf-tab__text {
+    font-size: 13px;
+    line-height: 18px;
+    color: #6b6878;
+  }
+
+  .gf-tab__text--on {
+    color: #5147ff;
+    font-weight: 600;
+  }
+
+  /* pager 占据页头/tab 之外的剩余空间（directional-pager 自带 flex:1/height:0，
+     同已读状态页 .rs-body 叠加写法）；行级样式已随列表移入 im-file-pane。 */
+  .gf-body {
+    flex: 1;
+    min-height: 0;
+  }
+</style>
+
+<!-- uvue (uni-app x Android/iOS) 不支持 page 选择器，仅 H5 / 小程序需要 -->
+<style lang="scss">
+  /* #ifdef H5 */
+  page {
+    height: 100%;
+    overflow: hidden;
+    background-color: #f2f3f5;
+  }
+  uni-page-body {
+    height: 100%;
+    overflow: hidden;
+    background-color: #f2f3f5;
+  }
+  /* #endif */
+</style>

@@ -1,0 +1,2272 @@
+<template>
+  <!--
+    项目/任务抽屉（App v3 新交互）：左滑抽屉承载「项目」分组 +「任务」（会话历史）列表。
+    固定遮罩与面板独立合成；拖动时直接更新位移，松手后吸附到开/关端点。
+    职责边界：本组件 = 抽屉容器（滚动/下拉刷新/生命周期）+ 项目分组业务；
+    任务（会话历史）列表为独立可复用组件 conversation-history-list，
+    由本组件在其 scroll-view 内组装，触底/下拉/静默刷新经 expose 入口触发。
+    项目行 = 开合文件夹 + 名称 + 类型标签 + ＋；子会话行 = 状态点 + 名称 + 相对时间；
+    任务行 = 状态角标 + 标题 + 相对时间；区头无计数。
+    项目列表为完整接口（2026-09-21 契约，对齐 PC toProjectItem）：回包行自带
+    conversations 直接映射子会话，展开/收起为纯本地切换，无逐项目会话补拉。
+  -->
+  <view v-show="drawerPresented" :id="drawerOverlayDomId" class="drawer-overlay" @touchmove.stop="keepDrawerScroll">
+    <view :id="drawerMaskDomId" class="drawer-mask" :style="drawerMaskStyle" @click="handleMaskClick" />
+    <view :id="drawerPanelDomId" class="drawer-panel" :style="drawerPanelStyle">
+    <view
+      class="drawer-wrap"
+      :style="drawerTopPaddingStyle"
+    >
+      <!-- 两区共用一个滚动容器。展开项目只增删固定高度的扁平行，避免原生 sticky-section 错排。 -->
+      <view class="section-header" @click="toggleProjectSection"
+        @touchstart="onDrawerSwipeTouchStart" @touchmove="onDrawerSwipeTouchMove"
+        @touchend="onDrawerSwipeTouchEnd" @touchcancel="onDrawerSwipeTouchCancel"
+      >
+        <view class="header-title-row">
+          <text class="section-title-text">{{ sectionProjectTitle }}</text>
+          <svg-icon
+            :name="projectSectionCollapsed ? 'icon-a-Chevronright' : 'icon-a-Chevrondown'"
+            size="12"
+            unit="px"
+            color="#939397"
+            customClass="section-arrow"
+          />
+          <view v-if="projectToggleAllVisible" class="header-toggle-all-btn" @click.stop="toggleAllProjectChildren">
+            <view class="toggle-all-chevrons">
+              <svg-icon name="icon-a-Chevronup" size="8" unit="px" color="#8b8e96" />
+              <svg-icon name="icon-a-Chevrondown" size="8" unit="px" color="#8b8e96" />
+            </view>
+          </view>
+        </view>
+        <view class="header-search-btn" @click.stop="handleSearch">
+          <svg-icon name="icon-Search" size="20" unit="px" color="#939397" />
+        </view>
+      </view>
+      <view class="drawer-list-area">
+      <scroll-view
+        v-if="listMounted"
+        class="drawer-scroll"
+        direction="vertical"
+        :show-scrollbar="false"
+        :refresher-enabled="true"
+        :refresher-triggered="refreshing"
+        <!-- #ifndef APP-IOS -->
+        @touchstart="onDrawerSwipeTouchStart"
+        @touchmove="onDrawerSwipeTouchMove"
+        @touchend="onDrawerSwipeTouchEnd"
+        @touchcancel="onDrawerSwipeTouchCancel"
+        <!-- #endif -->
+        @scroll="handleStickyScroll"
+        @scrolltolower="handleScrollTolower"
+        @refresherrefresh="handleRefresh"
+        @refresherrestore="resetRefresher"
+        @refresherabort="resetRefresher"
+      >
+        <template v-if="projectRows.length > 0">
+          <view v-if="projectWindow.before > 0" :style="listHeightStyle(projectWindow.before)" />
+          <view v-for="row in renderedProjectRows" :key="row.key" :style="listHeightStyle(projectRowHeight(row))">
+            <view
+              v-if="row.kind == PROJECT_FLAT_KIND_GROUP"
+              class="project-row"
+              @click="toggleProjectExpand(row.group.key)"
+              @longpress="handleProjectLongPress(row.group.key)"
+            >
+              <view class="project-leading-icon">
+                <image :src="row.group.expanded ? folderOpenMutedIcon : folderClosedMutedIcon" class="project-folder-image" mode="aspectFit" />
+              </view>
+              <view class="project-pin-btn" @click.stop="handleProjectPinTap(row.group.key)">
+                <image :src="row.group.pinned ? pinActiveIcon : pinIcon" class="project-pin-image" mode="aspectFit" />
+              </view>
+              <image v-if="!row.group.owner" :src="teamIcon" class="project-team-image" mode="aspectFit" />
+              <text class="project-name" :lines="1">
+                {{ row.group.name }}
+              </text>
+              <!-- 类型标签（常规项目/网页应用/网站应用；未知类型文案为空串不渲染） -->
+              <text v-if="projectTypeTag(row.group.projectType).length > 0" class="project-type-tag">{{ projectTypeTag(row.group.projectType) }}</text>
+              <view class="project-row-flex" />
+              <view class="project-add-btn" @click.stop="handleAddConversation(row.group.key)">
+                <text class="project-add-icon">＋</text>
+              </view>
+            </view>
+            <view
+              v-else-if="row.kind == PROJECT_FLAT_KIND_CHILD"
+              class="project-child-row"
+              @click="handleProjectChildClick(row.group.key, row.child.id)"
+              @longpress="handleProjectChildLongPress(row.group.key, row.child.id)"
+            >
+              <!-- 状态点仅在有状态时占位（对齐设计稿：无状态子项与项目名左对齐） -->
+              <view v-if="row.child.taskStatus == 'EXECUTING' || row.child.taskStatus == 'FAILED'" class="child-status">
+                <svg-icon v-if="row.child.taskStatus == 'EXECUTING'" name="icon-Loader" size="12" unit="px" color="#8b8e96" customClass="status-running" />
+                <svg-icon v-else name="icon-waring" size="12" unit="px" color="#e54d4d" />
+              </view>
+              <text class="child-name" :lines="1">{{ row.child.name }}</text>
+              <text class="child-time">{{ formatTimeLabel(row.child.modified) }}</text>
+            </view>
+            <!-- 子会话随列表回包（完整接口契约）：无会话仅显示空态文案，无在途/失败态 -->
+            <view v-else class="project-child-empty">
+              <text class="project-child-empty-text">{{ t("Mobile.Project.noConversation") }}</text>
+            </view>
+          </view>
+          <view v-if="projectWindow.after > 0" :style="listHeightStyle(projectWindow.after)" />
+        </template>
+        <view v-else-if="!projectSectionCollapsed && !projectLoading" class="empty-state">
+          <image :src="noData" class="empty-image" :alt="t('Mobile.Common.noDataImageAlt')" />
+          <text class="empty-text">{{ t("Mobile.Conversation.projectEmpty") }}</text>
+        </view>
+        <!-- 项目分页由本区入口触发，避免任务触底时在视口上方插入项目；全端保留入口。 -->
+        <view
+          v-if="!projectSectionCollapsed && projectLoadMoreVisible"
+          class="project-load-more"
+          @click="handleProjectLoadMore"
+        >
+          <text class="project-load-more-text">{{ projectLoadMoreText }}</text>
+        </view>
+
+        <view class="section-header task-section-header" @click="toggleTaskSection">
+          <view class="header-title-row">
+            <text class="section-title-text">{{ sectionTaskTitle }}</text>
+            <svg-icon
+              :name="taskSectionCollapsed ? 'icon-a-Chevronright' : 'icon-a-Chevrondown'"
+              size="12"
+              unit="px"
+              color="#939397"
+              customClass="section-arrow"
+            />
+          </view>
+        </view>
+        <!-- 折叠用 v-show 不用 v-if：组件实例持有已加载数据，v-if 销毁重建会清空
+             conversationList 且 loadIfEmpty 不会再触发（首载仅抽屉打开时调）→ 永久空态 -->
+        <conversation-history-list
+          v-show="!taskSectionCollapsed"
+          ref="taskListRef"
+          :is-logged-in="isLoggedIn"
+          :is-visible="drawerDataVisible"
+          :drawer-dragging="drawerDragging"
+          :window-top="taskWindowTop"
+          :window-bottom="taskWindowBottom"
+          :allow-silent-refresh="allowSilentRefresh"
+          :force-structure-refresh="forceTaskStructure"
+          @structure-refresh-armed="onTaskStructureRefreshArmed"
+          @conversation-click="relayConversationClick"
+          @count-change="handleTaskCountChange"
+          @hasmore-change="handleTaskHasMoreChange"
+        />
+      </scroll-view>
+      <!-- 任务标题到达滚动区顶部后，浮动副本接替自然位；项目标题与搜索始终在上方。 -->
+      <view v-if="showFloatingTaskHeader" class="floating-section-header"
+        @touchstart="onDrawerSwipeTouchStart" @touchmove="onDrawerSwipeTouchMove"
+        @touchend="onDrawerSwipeTouchEnd" @touchcancel="onDrawerSwipeTouchCancel"
+      >
+        <view class="section-header task-section-header" @click="toggleTaskSection">
+          <view class="header-title-row">
+            <text class="section-title-text">{{ sectionTaskTitle }}</text>
+            <svg-icon
+              :name="taskSectionCollapsed ? 'icon-a-Chevronright' : 'icon-a-Chevrondown'"
+              size="12"
+              unit="px"
+              color="#939397"
+              customClass="section-arrow"
+            />
+          </view>
+        </view>
+      </view>
+      </view>
+    </view>
+    </view>
+  </view>
+</template>
+
+<script setup lang="uts">
+  import { HorizontalGestureIntent, resolveDrawerOpen } from "@/utils/horizontalGesture";
+  import { gestureTouchSlop } from "@/utils/gestureTouchSlop";
+  import { ref, computed, watch, nextTick, onMounted, onUnmounted, type ComponentPublicInstance } from "vue";
+  import {
+    DRAWER_PROJECT_ROW_HEIGHT, DRAWER_PROJECT_CHILD_HEIGHT, DRAWER_PROJECT_EMPTY_CHILD_HEIGHT,
+    DRAWER_PROJECT_GAP, DRAWER_PROJECT_EMPTY_HEIGHT, DRAWER_PROJECT_MORE_HEIGHT, DRAWER_SCROLL_STEP,
+    DrawerListWindow, DRAWER_TASK_HEADER_HEIGHT, resolveDrawerListWindow,
+  } from "@/utils/drawerListWindow";
+  import { registerPopupClose, unregisterPopupClose } from "@/utils/popupBackRegistry";
+  import ConversationHistoryList from "@/components/conversation-history-list/conversation-history-list.uvue";
+  import { SUCCESS_CODE } from "@/constants/codes.constants.uts";
+  import eventBus from "@/utils/eventBus";
+  import { EVENT_TYPE } from "@/constants/event.constants";
+  import { onTabPageShow, onTabPageHide } from "@/hooks/useMainTabLifecycle";
+  import { mainTabBarCovered } from "@/utils/mainTabNavigation";
+  import { DRAWER_TITLE_CHANGED, captureDrawerTitleContext, publishDrawerTitleChange } from "@/utils/drawerTitleSync";
+  import { beginDrawerTitleRead, resolveDrawerTitle } from "@/utils/drawerTitleState";
+  import { ensureConversationTitleFromDetail, readDefinedConversationTitle } from "@/utils/conversationTitleBootstrap";
+  import { getImSessionStamp } from "@/utils/im/imSessionScope";
+  import {
+    apiAgentConversation,
+    apiAgentConversationUpdate,
+    apiAgentConversationDelete,
+  } from "@/servers/conversation";
+  import { AgentConversationUpdateParams } from "@/types/interfaces/agent";
+  import { PinnedProjectInfo } from "@/types/interfaces/displayRecommend";
+  import {
+    apiUserProjectTabPageQuery,
+    apiNormalProjectUpdate,
+    apiUserProjectDelete,
+    apiUserAppUpdate,
+    apiUserAppDelete,
+    apiUserProjectPin,
+    apiUserProjectArchive,
+    apiUserProjectCollect,
+    apiUserProjectUnCollect,
+  } from "@/servers/project";
+  import {
+    UserProjectUpdateParams,
+    UserAppUpdateParams,
+  } from "@/types/interfaces/projectInfo";
+  import { apiResCode, apiResData, apiResMessage } from "@/utils/apiResponse";
+  import { formatListTimeAgo } from "@/utils/common";
+  import { getCurrentPagePath } from "@/utils/commonBusiness";
+  import { t as translateFn, emptyI18nParams } from "@/utils/i18n";
+  import { clearConversationFlags } from "@/utils/conversationLocalFlags.uts";
+  import { clearProjectFlags } from "@/utils/projectLocalFlags.uts";
+  import { migrateProjectFavorites } from "@/utils/favoritesMigration.uts";
+  import { prefetchConversationList, clearCachedConversationList } from "@/utils/conversationListCache";
+  import {
+    ProjectChildView,
+    ProjectGroupView,
+    ProjectFlatRow,
+    flattenProjectRows,
+    PROJECT_FLAT_KIND_GROUP,
+    PROJECT_FLAT_KIND_CHILD,
+    mapProjectTabResponse,
+    mapProjectTotalPages,
+    mapProjectTotalCount,
+    remainingProjectCount,
+    appendProjectGroupsDedup,
+    reconcileProjectGroups,
+    computeProjectHasMore,
+    needsProjectChase,
+    projectTypeLabelKey,
+    projectKeyOf,
+    PROJECT_PAGE_SIZE,
+    MIN_VISIBLE_PROJECTS,
+    MAX_PROJECT_CHASE_PAGES,
+  } from "@/utils/projectGroupProjection.uts";
+  import noData from "@/static/assets/no_data.png";
+  import pinIcon from "@/static/icons/pin.svg";
+  import pinActiveIcon from "@/static/icons/pin-active.svg";
+  import teamIcon from "@/static/icons/team.svg";
+  import folderOpenMutedIcon from "@/static/icons/folder-open-muted.svg";
+  import folderClosedMutedIcon from "@/static/icons/folder-closed-muted.svg";
+
+  const t = (key: string): string => translateFn(key, emptyI18nParams(), "");
+
+  interface ProjectTaskDrawerProps {
+    isLoggedIn: boolean;
+    /** 发现页下拉露出的任务层。当前 Tab 仍是发现页，不能等任务 Tab 的 onShow 才拉列表。 */
+    stageHost: boolean | null;
+  }
+  const props = defineProps<ProjectTaskDrawerProps>();
+  // 任务页与发现页会同时挂上抽屉。节点 id 按实例区分，避免跟手时写到另一份面板。
+  const drawerDomKey = `${Date.now()}-${Math.floor(Math.random() * 1000000)}`;
+  const drawerOverlayDomId = "project-drawer-overlay-" + drawerDomKey;
+  const drawerMaskDomId = "project-drawer-mask-" + drawerDomKey;
+  const drawerPanelDomId = "project-drawer-panel-" + drawerDomKey;
+
+  const emit = defineEmits<{
+    (e: "conversation-click", item: any): void;
+    (e: "pin-project", project: PinnedProjectInfo): void;
+  }>();
+
+  const drawerPresented = ref<boolean>(false);
+  const drawerWidth = ref<number>(uni.getWindowInfo().windowWidth * 0.85);
+  const drawerViewportHeight = ref<number>(uni.getWindowInfo().windowHeight);
+  const drawerScrollBand = ref<number>(0);
+  const projectSectionCollapsed = ref<boolean>(false);
+  const taskSectionCollapsed = ref<boolean>(false);
+  const drawerOffset = ref<number>(-drawerWidth.value);
+  const drawerDuration = ref<number>(0);
+  const drawerTopInset = ref<number>(0);
+  // #ifdef APP
+  drawerTopInset.value = uni.getWindowInfo().statusBarHeight + 8;
+  // #endif
+  const drawerTopPaddingStyle = computed((): string => `padding-top: ${drawerTopInset.value}px;`);
+  let drawerAnimationTimer: number | null = null;
+  let drawerAnimationSequence = 0;
+  let drawerRegistryId = 0;
+  let drawerOpeningDrag = false;
+  /** 本次右滑开始时面板的位移。吸附未结束时从这里接着拖，而不是跳回屏外。 */
+  let openDragOrigin = 0;
+  let drawerAnimFrom = 0;
+  let drawerAnimTo = 0;
+  let drawerAnimStart = 0;
+  let drawerAnimDuration = 0;
+  let drawerVisibilityHandler: ((visible: boolean) => void) | null = null;
+  let drawerLastOffset = 0;
+  let drawerLastTime = 0;
+  let drawerVelocity = 0;
+  let drawerSuppressClickUntil = 0;
+  let drawerFrameId = 0;
+  // 位移写在面板节点上。改 drawerOffset 会让样式落在列表父节点上，整表重绘。
+  // #ifdef APP-ANDROID || APP-IOS || APP-HARMONY || H5 || WEB
+  let drawerOverlayElement: UniElement | null = null;
+  let drawerPanelElement: UniElement | null = null;
+  let drawerMaskElement: UniElement | null = null;
+  let drawerPaintedDuration = -1;
+  // #endif
+  const drawerPanelStyle = computed((): string => {
+    // 始终用 translateX。H5 在 none 和 translateX(0) 之间切换会拆掉合成层，闪一帧。
+    // 鸿蒙不接受单独的 0ms，且内联时长会清掉样式表里的 timing function。
+    const duration = drawerDuration.value <= 0 ? "0s" : `${drawerDuration.value}ms`;
+    return `width: ${drawerWidth.value}px; transform: translateX(${drawerOffset.value}px); transition-property: transform; transition-duration: ${duration}; transition-timing-function: ease-out;`;
+  });
+  const drawerMaskStyle = computed((): string => {
+    const progress = Math.max(0, Math.min(1, 1 + drawerOffset.value / drawerWidth.value));
+    const duration = drawerDuration.value <= 0 ? "0s" : `${drawerDuration.value}ms`;
+    return `opacity: ${progress}; transition-property: opacity; transition-duration: ${duration}; transition-timing-function: ease-out;`;
+  });
+  const drawerVisible = ref<boolean>(false);
+  const drawerDragging = ref<boolean>(false);
+  const drawerHostVisible = ref<boolean>(false);
+  // 抽屉在返回任务页时保留开合态；详情页或 iOS 聊天壳覆盖期间不能据此发起列表查询。
+  const drawerDataVisible = computed((): boolean => drawerVisible.value && drawerHostVisible.value && !mainTabBarCovered.value);
+  // 浏览列表下方时延后头部对账，防止新增/重排的行改变当前阅读位置。
+  const allowSilentRefresh = ref<boolean>(true);
+  // 抽屉刚打开的这一次对账必须落地新增/状态/排序。
+  // 滚动位置只限制「已经打开后」的后台刷新，不能把这次回包降级成只改标题。
+  const forceTaskStructure = ref<boolean>(false);
+  let forceProjectStructure = false;
+
+  /** Android：组件 ref 是 Gen* 类，禁止 as UTSJSONObject；用 $callMethod 调 defineExpose 方法 */
+  function callRefMethod(inst: any | null, methodName: string): void {
+    if (inst == null) {
+      return;
+    }
+    const proxy = inst as ComponentPublicInstance;
+    proxy.$callMethod(methodName);
+  }
+
+  // ============================================================
+  // 项目分组（真实接口 /api/user-project/tab/page-query）
+  // UTS class 深层追踪不可靠（Android）：可变数据放普通数组，版本号驱动 computed。
+  // 标记读侧：服务端字段回读打标（2026-09-13 后端化）；写侧走接口成功后改字段。
+  // ============================================================
+  let projectGroupsData: ProjectGroupView[] = [] as ProjectGroupView[];
+  const projectVersion = ref<number>(0);
+  const projectLoading = ref<boolean>(false);
+  let projectLoadedOnce = false;
+  let projectDataGeneration = 0;
+  let projectRequestPromise: Promise<boolean> | null = null;
+  let projectSilentRefreshPending = false;
+  let runProjectSilentRefresh: () => void = (): void => {};
+  let projectFavoritesMigrationTriggered = false;
+  // 分页游标：pageSize=20 + 触底加载 + 刷新追拉
+  let projectNextPage = 1;
+  let projectHasMore = false;
+  let projectTotalPagesCache = 0;
+  let projectLoadingMore = false;
+  // 「查看更多」入口（09-21 非 H5 端需求）：hasMore/loadingMore/total 为普通 let，
+  // 模板需响应式镜像；projectTotalCountCache 供剩余数计算
+  let projectTotalCountCache = 0;
+  const projectHasMoreView = ref<boolean>(false);
+  const projectLoadingMoreView = ref<boolean>(false);
+  const projectRemainingView = ref<number>(0);
+
+  /** 列表投影（对齐 PC ProjectPanel）：隐藏归档项、置顶排前、稳定顺序。 */
+  const visibleProjectGroups = computed((): ProjectGroupView[] => {
+    const _v = projectVersion.value;
+    const pinnedRows: ProjectGroupView[] = [] as ProjectGroupView[];
+    const normalRows: ProjectGroupView[] = [] as ProjectGroupView[];
+    for (let i = 0; i < projectGroupsData.length; i++) {
+      const group = projectGroupsData[i];
+      if (group == null || group.archived) {
+        continue;
+      }
+      if (group.pinned) {
+        pinnedRows.push(group);
+      } else {
+        normalRows.push(group);
+      }
+    }
+    const rows: ProjectGroupView[] = pinnedRows;
+    for (let i = 0; i < normalRows.length; i++) {
+      rows.push(normalRows[i]);
+    }
+    return rows;
+  });
+
+  function findProjectGroup(groupKey: string): ProjectGroupView | null {
+    for (let i = 0; i < projectGroupsData.length; i++) {
+      if (projectKeyOf(projectGroupsData[i].id, projectGroupsData[i].projectType) == groupKey) {
+        return projectGroupsData[i];
+      }
+    }
+    return null;
+  }
+
+  function formatTimeLabel(targetTime: string): string {
+    if (targetTime.length == 0) return "";
+    const ago = formatListTimeAgo(targetTime);
+    return ago != null ? ago : "";
+  }
+
+  /** 类型标签文案（projectTypeLabelKey 未知类型返回空串 = 不展示标签） */
+  function projectTypeTag(projectType: string): string {
+    const key = projectTypeLabelKey(projectType);
+    return key.length > 0 ? t(key) : "";
+  }
+
+  /**
+   * 子会话随项目列表回包（2026-09-21 完整接口契约，对齐 PC toProjectItem
+   * 直接消费 record.conversations）：展开/收起纯本地切换已就位数据，
+   * 不再调用 /api/user-project/conversations 逐项目补拉。
+   */
+
+  /** 统计累计数据中非归档项目数（chase 判定的「可见行」口径，对齐 visibleProjectGroups 过滤） */
+  function countVisibleProjects(groups: ProjectGroupView[]): number {
+    let count = 0;
+    for (let i = 0; i < groups.length; i++) {
+      const group = groups[i];
+      if (group != null && group.archived != true) {
+        count++;
+      }
+    }
+    return count;
+  }
+
+  /** 同步「查看更多」入口响应式镜像（剩余数 = total - 已加载可见行，钳 0） */
+  function syncProjectLoadMoreState(): void {
+    projectHasMoreView.value = projectHasMore;
+    projectRemainingView.value = remainingProjectCount(projectTotalCountCache, countVisibleProjects(projectGroupsData));
+  }
+
+  /** 「查看更多」入口可见性：还有下一页且当前有可见项目行（H5 走触底加载不展示，模板条件编译控制） */
+  const projectLoadMoreVisible = computed((): boolean => {
+    return projectHasMoreView.value == true && visibleProjectGroups.value.length > 0;
+  });
+
+  /** 「查看更多」文案：加载中 / 查看更多 (剩余数)（对齐 PC load-more-entry；total 未回读时不带计数） */
+  const projectLoadMoreText = computed((): string => {
+    if (projectLoadingMoreView.value == true) {
+      return t("Mobile.Page.loadingMore");
+    }
+    const base = t("Mobile.Project.viewMore");
+    const remaining = projectRemainingView.value;
+    return remaining > 0 ? `${base} (${remaining})` : base;
+  });
+
+  function projectRowHeight(row: ProjectFlatRow): number {
+    const height = row.kind == PROJECT_FLAT_KIND_GROUP ? DRAWER_PROJECT_ROW_HEIGHT
+      : (row.kind == PROJECT_FLAT_KIND_CHILD ? DRAWER_PROJECT_CHILD_HEIGHT : DRAWER_PROJECT_EMPTY_CHILD_HEIGHT);
+    return height + (row.groupEnd ? DRAWER_PROJECT_GAP : 0);
+  }
+
+  function listHeightStyle(height: number): string {
+    return `height: ${height}px; flex-shrink: 0;`;
+  }
+
+  const projectRows = computed((): ProjectFlatRow[] => {
+    return projectSectionCollapsed.value ? ([] as ProjectFlatRow[]) : flattenProjectRows(visibleProjectGroups.value);
+  });
+  const projectOffsets = computed((): number[] => {
+    const offsets: number[] = [0];
+    const rows = projectRows.value;
+    for (let i = 0; i < rows.length; i++) offsets.push(offsets[i] + projectRowHeight(rows[i]));
+    return offsets;
+  });
+  const projectContentHeight = computed((): number => {
+    if (projectSectionCollapsed.value) return 0;
+    const offsets = projectOffsets.value;
+    const rowsHeight = offsets[offsets.length - 1];
+    const emptyHeight = rowsHeight == 0 && !projectLoading.value ? DRAWER_PROJECT_EMPTY_HEIGHT : 0;
+    return rowsHeight + emptyHeight + (projectLoadMoreVisible.value ? DRAWER_PROJECT_MORE_HEIGHT : 0);
+  });
+  // 以滚动分段驱动窗口，缓冲区覆盖相邻两次更新之间的距离。
+  const windowTop = computed((): number => Math.max(0, drawerScrollBand.value - DRAWER_SCROLL_STEP * 2));
+  const windowBottom = computed((): number => drawerScrollBand.value + drawerViewportHeight.value + DRAWER_SCROLL_STEP * 3);
+  const projectWindow = computed((): DrawerListWindow => resolveDrawerListWindow(projectOffsets.value, windowTop.value, windowBottom.value));
+  const renderedProjectRows = computed((): ProjectFlatRow[] => projectRows.value.slice(projectWindow.value.start, projectWindow.value.end));
+  const taskWindowTop = computed((): number => Math.max(0, windowTop.value - projectContentHeight.value - DRAWER_TASK_HEADER_HEIGHT));
+  const taskWindowBottom = computed((): number => {
+    if (taskSectionCollapsed.value) return taskWindowTop.value;
+    return Math.max(0, windowBottom.value - projectContentHeight.value - DRAWER_TASK_HEADER_HEIGHT);
+  });
+
+  function protectProjectTitles(groups: ProjectGroupView[], titleRevision: number): void {
+    for (let i = 0; i < groups.length; i++) {
+      const group = groups[i];
+      group.name = resolveDrawerTitle("project", group.id, group.projectType, group.name, titleRevision);
+      for (let j = 0; j < group.children.length; j++) {
+        const child = group.children[j];
+        const title = resolveDrawerTitle("conversation", child.id, "", child.name, titleRevision);
+        if (title != child.name) child.titlePending = false;
+        child.name = title;
+      }
+    }
+  }
+
+  /**
+   * 拉一页项目并投影；返回 null=请求失败（调用方决定保留/中止），空数组=成功但无行。
+   * 同时回写 projectTotalPagesCache。
+   */
+  async function fetchProjectPage(page: number): Promise<ProjectGroupView[] | null> {
+    if (!props.isLoggedIn || !drawerHostVisible.value || mainTabBarCovered.value) return null;
+    const generation = projectDataGeneration;
+    const titleRevision = beginDrawerTitleRead();
+    const res = await apiUserProjectTabPageQuery(page, PROJECT_PAGE_SIZE);
+    if (generation != projectDataGeneration || apiResCode(res) != SUCCESS_CODE) {
+      return null;
+    }
+    const data = apiResData<any>(res);
+    projectTotalPagesCache = mapProjectTotalPages(data);
+    projectTotalCountCache = mapProjectTotalCount(data);
+    // 子会话随列表行回包直接映射；空主题兜底与任务列表「未命名会话」口径一致
+    const groups = mapProjectTabResponse(data, null, t("Mobile.Conversation.unnamed"));
+    protectProjectTitles(groups, titleRevision);
+    return groups;
+  }
+
+  /** 滚动中只更新同身份的已有行，项目/子会话的顺序和数量均保持不变。 */
+  function mergeProjectTitles(incoming: ProjectGroupView[]): void {
+    const groupsByKey = new Map<string, ProjectGroupView>();
+    for (let i = 0; i < incoming.length; i++) groupsByKey.set(incoming[i].key, incoming[i]);
+    let changed = false;
+    for (let i = 0; i < projectGroupsData.length; i++) {
+      const current = projectGroupsData[i];
+      const fresh = groupsByKey.get(current.key);
+      if (fresh == null) continue;
+      if (current.name != fresh.name) {
+        current.name = fresh.name;
+        changed = true;
+      }
+      const childrenById = new Map<number, ProjectChildView>();
+      for (let j = 0; j < fresh.children.length; j++) childrenById.set(fresh.children[j].id, fresh.children[j]);
+      for (let j = 0; j < current.children.length; j++) {
+        const child = current.children[j];
+        const next = childrenById.get(child.id);
+        if (next == null || (child.name == next.name && child.titlePending == next.titlePending && child.taskStatus == next.taskStatus)) continue;
+        child.name = next.name;
+        child.titlePending = next.titlePending;
+        child.taskStatus = next.taskStatus;
+        changed = true;
+      }
+    }
+    if (changed) projectVersion.value++;
+  }
+
+  function flushPendingProjectRefresh(): void {
+    if (!projectSilentRefreshPending || !props.isLoggedIn || !drawerDataVisible.value || projectRequestPromise != null) return;
+    projectSilentRefreshPending = false;
+    const generation = projectDataGeneration;
+    setTimeout(() => {
+      if (generation == projectDataGeneration && props.isLoggedIn) runProjectSilentRefresh();
+    }, 0);
+  }
+
+  async function fetchProjects(): Promise<boolean> {
+    const generation = projectDataGeneration;
+    const titleRevision = beginDrawerTitleRead();
+    try {
+      // 刷新：页码 1 起，前端过滤（归档）后可见行不足 MIN_VISIBLE_PROJECTS 时继续追拉
+      // （归档项回包含但被过滤，单页可能稀疏；对齐 PC loadData(isRefresh) + chase）
+      let page = 1;
+      let acc: ProjectGroupView[] = [] as ProjectGroupView[];
+      let lastCount = 0;
+      let visibleCount = 0;
+      let successCount = 0;
+      for (let fetched = 0; fetched < MAX_PROJECT_CHASE_PAGES; fetched++) {
+        if (
+          fetched > 0 &&
+          !needsProjectChase(visibleCount, MIN_VISIBLE_PROJECTS, page - 1, projectTotalPagesCache, lastCount, PROJECT_PAGE_SIZE)
+        ) {
+          break;
+        }
+        const groups = await fetchProjectPage(page);
+        if (groups == null) {
+          // 中途失败：已有数据则保留展示，仅停止追拉
+          break;
+        }
+        successCount++;
+        lastCount = groups.length;
+        acc = appendProjectGroupsDedup(acc, groups);
+        visibleCount = countVisibleProjects(acc);
+        page++;
+      }
+      // 整轮一页未成功：不动现有数据、维持「未加载过」，下次打开自动重拉（对齐原单发语义）
+      if (successCount == 0 || generation != projectDataGeneration) {
+        return false;
+      }
+      protectProjectTitles(acc, titleRevision);
+      projectGroupsData = projectLoadedOnce ? reconcileProjectGroups(projectGroupsData, acc) : acc;
+      projectNextPage = page;
+      projectHasMore = computeProjectHasMore(page - 1, projectTotalPagesCache, lastCount, PROJECT_PAGE_SIZE);
+      syncProjectLoadMoreState();
+      // 首载默认展开；刷新保留已有项目展开态，避免收起的项目突然撑开。
+      projectVersion.value = projectVersion.value + 1;
+      projectLoadedOnce = true;
+      // 首次加载成功后触发本地项目收藏一次性迁移（幂等，未完成前重试）
+      if (projectFavoritesMigrationTriggered != true) {
+        projectFavoritesMigrationTriggered = true;
+        migrateProjectFavorites();
+      }
+      return true;
+    } catch (error) {
+      console.error("fetchProjects error:", error);
+      return false;
+    }
+  }
+
+  async function requestProjects(): Promise<boolean> {
+    const pending = projectRequestPromise;
+    if (pending != null) {
+      return await pending;
+    }
+    projectLoading.value = true;
+    const requestPromise = fetchProjects();
+    projectRequestPromise = requestPromise;
+    try {
+      return await requestPromise;
+    } finally {
+      projectRequestPromise = null;
+      projectLoading.value = false;
+      flushPendingProjectRefresh();
+    }
+  }
+
+  /** 打开后的对账回包与当前行一致时，不抬版本号，列表不重绘。 */
+  function projectGroupsVisuallySame(current: ProjectGroupView[], next: ProjectGroupView[]): boolean {
+    if (current.length != next.length) return false;
+    for (let i = 0; i < current.length; i++) {
+      const left = current[i];
+      const right = next[i];
+      if (left.id != right.id || left.projectType != right.projectType || left.name != right.name) return false;
+      if (left.pinned != right.pinned || left.owner != right.owner || left.archived != right.archived || left.expanded != right.expanded) return false;
+      if (left.children.length != right.children.length) return false;
+      for (let j = 0; j < left.children.length; j++) {
+        const child = left.children[j];
+        const incomingChild = right.children[j];
+        if (child.id != incomingChild.id || child.name != incomingChild.name) return false;
+        if (child.taskStatus != incomingChild.taskStatus || child.modified != incomingChild.modified) return false;
+      }
+    }
+    return true;
+  }
+
+  /**
+   * 抽屉再次打开时后台对账：重取当前已加载页数，但不进入 loading、不清空列表，
+   * 并按项目 id 保留展开态与已加载子会话。用户看到的是原内容就地更新。
+   */
+  async function silentRefreshProjects(): Promise<boolean> {
+    if (!props.isLoggedIn) return false;
+    if (!drawerDataVisible.value) {
+      projectSilentRefreshPending = true;
+      return false;
+    }
+    if (projectRequestPromise != null) {
+      projectSilentRefreshPending = true;
+      return false;
+    }
+    projectSilentRefreshPending = false;
+    const forceStructure = forceProjectStructure;
+    forceProjectStructure = false;
+    if (!projectLoadedOnce) return await requestProjects();
+    const loadedPages = projectNextPage > 1 ? projectNextPage - 1 : 1;
+    const generation = projectDataGeneration;
+    const titleRevision = beginDrawerTitleRead();
+    const run = async (): Promise<boolean> => {
+      let acc: ProjectGroupView[] = [] as ProjectGroupView[];
+      let lastCount = 0;
+      for (let page = 1; page <= loadedPages; page++) {
+        const groups = await fetchProjectPage(page);
+        if (groups == null) return false;
+        lastCount = groups.length;
+        acc = appendProjectGroupsDedup(acc, groups);
+      }
+      if (generation != projectDataGeneration) return false;
+      // 请求发出后抽屉已关上：不再改列表，避免和收起动画叠在一起重绘。
+      if (!drawerDataVisible.value) return false;
+      protectProjectTitles(acc, titleRevision);
+      // 打开抽屉时的对账必须整表落地。已经打开后若用户正在往下看，
+      // 只改已有行的文字，避免新行插到视口上方把阅读位置顶走。
+      if (!forceStructure && !allowSilentRefresh.value) {
+        mergeProjectTitles(acc);
+        return true;
+      }
+      const reconciled = reconcileProjectGroups(projectGroupsData, acc);
+      projectNextPage = loadedPages + 1;
+      projectHasMore = computeProjectHasMore(loadedPages, projectTotalPagesCache, lastCount, PROJECT_PAGE_SIZE);
+      syncProjectLoadMoreState();
+      if (!projectGroupsVisuallySame(projectGroupsData, reconciled)) {
+        projectGroupsData = reconciled;
+        projectVersion.value = projectVersion.value + 1;
+      }
+      return true;
+    };
+    const requestPromise = run();
+    projectRequestPromise = requestPromise;
+    try {
+      return await requestPromise;
+    } catch (error) {
+      console.error("silentRefreshProjects error:", error);
+      return false;
+    } finally {
+      projectRequestPromise = null;
+      flushPendingProjectRefresh();
+    }
+  }
+
+  runProjectSilentRefresh = (): void => { silentRefreshProjects(); };
+
+  function toggleProjectExpand(groupKey: string): void {
+    const group = findProjectGroup(groupKey);
+    if (group == null) return;
+    group.expanded = group.expanded != true;
+    projectVersion.value = projectVersion.value + 1;
+  }
+
+  const drawerSwipeIntent = new HorizontalGestureIntent();
+  let drawerSwipeTracking = false;
+  let drawerSwipeLocked = false;
+  let drawerSwipeStartX = 0;
+  let drawerSwipeStartY = 0;
+
+  function resetDrawerSwipe(): void {
+    drawerSwipeTracking = false;
+    drawerSwipeLocked = false;
+  }
+
+  function setDrawerAcceptsTouches(accept: boolean): void {
+    // 只写节点。改响应式样式会让 H5 重绘整层，面板闪一帧。
+    // #ifdef APP-ANDROID || APP-IOS || APP-HARMONY || H5 || WEB
+    if (drawerOverlayElement == null) drawerOverlayElement = uni.getElementById(drawerOverlayDomId);
+    const overlay = drawerOverlayElement;
+    if (overlay != null) overlay.style.setProperty("pointer-events", accept ? "auto" : "none");
+    // #endif
+  }
+
+  /** 页面被盖住后节点可能已重建，丢弃旧引用，避免写到已经不在树上的浮层。 */
+  function forgetDrawerElements(): void {
+    // #ifdef APP-ANDROID || APP-IOS || APP-HARMONY || H5 || WEB
+    drawerOverlayElement = null;
+    drawerPanelElement = null;
+    drawerMaskElement = null;
+    drawerPaintedDuration = -1;
+    // #endif
+  }
+
+  function paintDrawer(offset: number, duration: number): void {
+    // 只写原生节点。再改 drawerOffset 会让 :style 整表重绘，并把刚写上的位移盖掉。
+    // 鸿蒙时长用 0s，并带上 timing function，避免 0ms 把过渡清掉。
+    // #ifdef APP-ANDROID || APP-IOS || APP-HARMONY || H5 || WEB
+    if (drawerPanelElement == null) drawerPanelElement = uni.getElementById(drawerPanelDomId);
+    if (drawerMaskElement == null) drawerMaskElement = uni.getElementById(drawerMaskDomId);
+    const panel = drawerPanelElement;
+    const mask = drawerMaskElement;
+    if (panel != null && mask != null) {
+      if (drawerPaintedDuration != duration) {
+        const durationText = duration <= 0 ? "0s" : `${duration}ms`;
+        panel.style.setProperty("transition-property", "transform");
+        mask.style.setProperty("transition-property", "opacity");
+        panel.style.setProperty("transition-timing-function", "ease-out");
+        mask.style.setProperty("transition-timing-function", "ease-out");
+        panel.style.setProperty("transition-duration", durationText);
+        mask.style.setProperty("transition-duration", durationText);
+        drawerPaintedDuration = duration;
+      }
+      panel.style.setProperty("transform", `translateX(${offset}px)`);
+      mask.style.setProperty("opacity", `${1 + offset / drawerWidth.value}`);
+      return;
+    }
+    // #endif
+    drawerDuration.value = duration;
+    drawerOffset.value = offset;
+  }
+
+  function paintDrawerDragFrame(): void {
+    drawerFrameId = 0;
+    paintDrawer(drawerLastOffset, 0);
+  }
+
+  function cancelDrawerDragFrame(): void {
+    if (drawerFrameId == 0) return;
+    // #ifdef APP-ANDROID || H5 || WEB
+    cancelAnimationFrame(drawerFrameId);
+    // #endif
+    // #ifndef APP-ANDROID || H5 || WEB
+    clearTimeout(drawerFrameId);
+    // #endif
+    drawerFrameId = 0;
+  }
+
+  function clearDrawerAnimation(): void {
+    cancelDrawerDragFrame();
+    drawerAnimationSequence += 1;
+    if (drawerAnimationTimer != null) clearTimeout(drawerAnimationTimer!);
+    drawerAnimationTimer = null;
+  }
+
+  /** 吸附动画进行中时，样式里的位移已是终点，画面还在中间。 */
+  function visualDrawerOffset(): number {
+    if (drawerAnimationTimer == null || drawerAnimDuration <= 0) return drawerLastOffset;
+    let progress = (Date.now() - drawerAnimStart) / drawerAnimDuration;
+    if (progress < 0) progress = 0;
+    if (progress > 1) progress = 1;
+    const remain = 1 - progress;
+    const eased = 1 - remain * remain;
+    return drawerAnimFrom + (drawerAnimTo - drawerAnimFrom) * eased;
+  }
+
+  function settleDrawer(opened: boolean): void {
+    const from = visualDrawerOffset();
+    clearDrawerAnimation();
+    drawerOpeningDrag = false;
+    resetDrawerSwipe();
+    const target = opened ? 0 : -drawerWidth.value;
+    const distance = Math.abs(target - from);
+    const duration = Math.round(160 + 120 * distance / drawerWidth.value);
+    drawerAnimFrom = from;
+    drawerAnimTo = target;
+    drawerAnimStart = Date.now();
+    drawerAnimDuration = duration;
+    drawerLastOffset = target;
+    setDrawerAcceptsTouches(opened);
+    paintDrawer(target, duration);
+    drawerSuppressClickUntil = Date.now() + duration + 80;
+    // 运动期间暂停列表刷新和锚点测量；在落定后才更新业务可见状态。
+    if (!opened && drawerVisibilityHandler != null) drawerVisibilityHandler!(false);
+    drawerAnimationTimer = setTimeout((): void => {
+      drawerAnimationTimer = null;
+      paintDrawer(target, 0);
+      drawerDragging.value = false;
+      if (opened) {
+        if (drawerVisibilityHandler != null) drawerVisibilityHandler!(true);
+      }
+      else if (drawerRegistryId != 0) {
+        unregisterPopupClose(drawerRegistryId);
+        drawerRegistryId = 0;
+      }
+    }, duration);
+  }
+
+  function close(): void {
+    if (!drawerPresented.value) return;
+    if (drawerOpeningDrag != true && drawerVisible.value != true && drawerLastOffset <= -drawerWidth.value + 1) return;
+    settleDrawer(false);
+  }
+
+  /**
+   * 不播滑出，直接移出屏幕。列表保持挂着，返回任务页时侧边栏已经是关闭的。
+   */
+  function dismissWithoutAnimation(): void {
+    if (!drawerPresented.value) return;
+    clearDrawerAnimation();
+    drawerOpeningDrag = false;
+    resetDrawerSwipe();
+    drawerLastOffset = -drawerWidth.value;
+    setDrawerAcceptsTouches(false);
+    paintDrawer(drawerLastOffset, 0);
+    drawerSuppressClickUntil = 0;
+    drawerDragging.value = false;
+    if (drawerVisibilityHandler != null) drawerVisibilityHandler!(false);
+    if (drawerRegistryId != 0) unregisterPopupClose(drawerRegistryId);
+    drawerRegistryId = 0;
+    // 进聊天或切走后必须卸掉全屏浮层。只移出屏幕时，iOS 返回后透明层仍会把发现页点死。
+    drawerPresented.value = false;
+    forgetDrawerElements();
+  }
+
+  /**
+   * 先让页面跳转开始，侧边栏保持打开。
+   * 聊天页盖住任务页之后再卸抽屉，避免先滑收侧边栏、再滑进聊天页。
+   */
+  function scheduleDismissAfterNavigation(): void {
+    setTimeout((): void => {
+      dismissWithoutAnimation();
+    }, 360);
+  }
+
+  /** 第一次展开才挂上列表。之后保持挂载，只改位移。 */
+  function ensureDrawerMounted(): void {
+    const viewport = uni.getWindowInfo();
+    const width = Math.max(1, viewport.windowWidth * 0.85);
+    if (drawerWidth.value != width) drawerWidth.value = width;
+    if (drawerViewportHeight.value != viewport.windowHeight) drawerViewportHeight.value = viewport.windowHeight;
+    if (drawerPresented.value) return;
+    clearDrawerAnimation();
+    drawerDuration.value = 0;
+    drawerOffset.value = -width;
+    drawerPresented.value = true;
+    drawerVelocity = 0;
+    drawerLastTime = Date.now();
+    drawerLastOffset = -width;
+    // #ifdef APP-ANDROID || APP-IOS || APP-HARMONY || H5 || WEB
+    drawerPaintedDuration = -1;
+    // #endif
+    paintDrawer(drawerLastOffset, 0);
+    if (drawerRegistryId == 0) drawerRegistryId = registerPopupClose((): void => close());
+  }
+
+  function handleMaskClick(): void {
+    if (Date.now() < drawerSuppressClickUntil || drawerOpeningDrag) return;
+    close();
+  }
+
+  function updateDrawerOffset(offset: number): void {
+    const next = Math.max(-drawerWidth.value, Math.min(0, offset));
+    if (next == drawerLastOffset) return;
+    const now = Date.now();
+    const elapsed = now - drawerLastTime;
+    if (elapsed > 0) drawerVelocity = (next - drawerLastOffset) / elapsed;
+    drawerLastOffset = next;
+    drawerLastTime = now;
+    if (drawerFrameId != 0) return;
+    // #ifdef APP-ANDROID || H5 || WEB
+    drawerFrameId = requestAnimationFrame((): void => { paintDrawerDragFrame(); });
+    // #endif
+    // #ifndef APP-ANDROID || H5 || WEB
+    drawerFrameId = setTimeout((): void => { paintDrawerDragFrame(); }, 16);
+    // #endif
+  }
+
+  function finishDrawerDrag(cancelled: boolean, wasOpen: boolean): void {
+    if (cancelled) { settleDrawer(wasOpen); return; }
+    const velocity = Date.now() - drawerLastTime <= 100 ? drawerVelocity : 0;
+    const opened = resolveDrawerOpen(drawerLastOffset, drawerWidth.value, velocity, wasOpen);
+    settleDrawer(opened);
+  }
+
+  // 首页持有最初的触摸序列，浮层不更换触摸宿主，避免中途丢失 move/end。
+  function beginOpenDrag(): void {
+    const visual = visualDrawerOffset();
+    const presented = drawerPresented.value;
+    clearDrawerAnimation();
+    if (!presented) ensureDrawerMounted();
+    else drawerLastOffset = visual;
+    openDragOrigin = drawerLastOffset;
+    drawerOpeningDrag = true;
+    if (drawerRegistryId == 0) drawerRegistryId = registerPopupClose((): void => close());
+  }
+
+  function updateOpenDrag(distance: number): void {
+    if (!drawerOpeningDrag) return;
+    updateDrawerOffset(openDragOrigin + distance);
+  }
+
+  function endOpenDrag(cancelled: boolean): void {
+    if (!drawerOpeningDrag) return;
+    finishDrawerDrag(cancelled, false);
+  }
+
+  function keepDrawerScroll(): void {
+    // 发现页根节点也监听 touchmove，稍斜的滑动会被它 preventDefault，列表就滚不动。
+  }
+
+  function onDrawerSwipeTouchStart(e: UniTouchEvent): void {
+    if (!drawerVisible.value || drawerSwipeTracking || drawerAnimationTimer != null) return;
+    if (e.touches.length != 1) return;
+    drawerSwipeTracking = true;
+    drawerSwipeLocked = false;
+    drawerSwipeStartX = e.touches[0].screenX;
+    drawerSwipeStartY = e.touches[0].screenY;
+    drawerSwipeIntent.begin(gestureTouchSlop());
+    drawerLastOffset = 0;
+    drawerLastTime = Date.now();
+    drawerVelocity = 0;
+  }
+
+  function onDrawerSwipeTouchCancel(): void {
+    if (drawerSwipeLocked) finishDrawerDrag(true, true);
+    else resetDrawerSwipe();
+  }
+
+  function onDrawerSwipeTouchMove(e: UniTouchEvent): void {
+    if (!drawerSwipeTracking) return;
+    if (e.touches.length != 1) { onDrawerSwipeTouchCancel(); return; }
+    const dx = e.touches[0].screenX - drawerSwipeStartX;
+    const dy = e.touches[0].screenY - drawerSwipeStartY;
+    if (!drawerSwipeLocked) {
+      const intent = drawerSwipeIntent.move(dx, dy);
+      if (intent == 0) return;
+      if (intent == -1 || dx > 0) { resetDrawerSwipe(); return; }
+      if (intent != 1 || dx >= 0) return;
+      drawerSwipeLocked = true;
+      drawerDragging.value = true;
+      allowSilentRefresh.value = false;
+    }
+    e.preventDefault();
+    e.stopPropagation();
+    updateDrawerOffset(dx);
+  }
+
+  function onDrawerSwipeTouchEnd(e: UniTouchEvent): void {
+    if (!drawerSwipeTracking) return;
+    if (drawerSwipeLocked) {
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.changedTouches.length > 0) updateDrawerOffset(e.changedTouches[0].screenX - drawerSwipeStartX);
+      finishDrawerDrag(false, true);
+    } else resetDrawerSwipe();
+  }
+
+
+  /** 项目「＋」新建会话：上框到首页（对齐 PC ProjectPanel pin → /home）；PageApp 不上框。 */
+  function handleAddConversation(groupKey: string): void {
+    const group = findProjectGroup(groupKey);
+    if (group == null) return;
+    if (group.projectType == "PageApp") {
+      uni.showToast({ title: t("Mobile.Project.addConversationPending"), icon: "none" });
+      return;
+    }
+    const pinned = new PinnedProjectInfo();
+    pinned.projectId = group.id;
+    pinned.projectType = group.projectType;
+    pinned.name = group.name;
+    pinned.icon = group.icon;
+    pinned.sandboxId = group.sandboxId;
+    pinned.sandboxType = group.sandboxType;
+    pinned.workspacePath = group.workspacePath;
+    pinned.devAgentId = group.devAgentId;
+    close();
+    emit("pin-project", pinned);
+  }
+
+  /** 抽屉搜索（设计稿右上角放大镜）：跳会话搜索页（任务=会话历史）。 */
+  function handleSearch(): void {
+    close();
+    uni.navigateTo({
+      url:
+        "/subpackages/pages/conversation-search/conversation-search?backUrl=" +
+        encodeURIComponent(getCurrentPagePath()),
+    });
+  }
+
+  // ============================================================
+  // 项目长按操作：六项（对齐 PC ProjectPanel 2026-09-13 服务端化）
+  // 置顶/归档/收藏：NormalProject/UserApp 走真实接口（pin/archive 传目标态 +
+  // projectType 必传 query、collect/unCollect 双路径带 projectType），成功才更新字段；PageApp 契约未覆盖暂本地。
+  // 重命名/删除按 projectType 路由真实接口；新建会话 = 占位提示（PC 亦未接入）。
+  // ============================================================
+  /** PageApp 无标记接口：本地直接改字段（对齐 PC） */
+  function projectFlagsUseRealApi(projectType: string): boolean {
+    return projectType == "NormalProject" || projectType == "UserApp";
+  }
+
+  function applyProjectFlag(group: ProjectGroupView, field: string, value: boolean): void {
+    group.pinned = field == "pinned" ? value : group.pinned;
+    group.archived = field == "archived" ? value : group.archived;
+    group.collected = field == "collected" ? value : group.collected;
+    projectVersion.value = projectVersion.value + 1;
+  }
+
+  function performProjectPinToggle(group: ProjectGroupView, successTitleOn: string, successTitleOff: string): void {
+    const next = group.pinned != true;
+    if (projectFlagsUseRealApi(group.projectType) != true) {
+      applyProjectFlag(group, "pinned", next);
+      uni.showToast({ title: next ? successTitleOn : successTitleOff, icon: "none" });
+      return;
+    }
+    apiUserProjectPin(group.id, next, group.projectType).then((res) => {
+      if (apiResCode(res) == SUCCESS_CODE) {
+        applyProjectFlag(group, "pinned", next);
+        uni.showToast({ title: next ? successTitleOn : successTitleOff, icon: "none" });
+      } else {
+        uni.showToast({ title: apiResMessage(res).length > 0 ? apiResMessage(res) : t("Mobile.Common.operationFailed"), icon: "none" });
+      }
+    }).catch((_e) => {
+      uni.showToast({ title: t("Mobile.Common.operationFailed"), icon: "none" });
+    });
+  }
+
+  function handleProjectPinTap(groupKey: string): void {
+    const group = findProjectGroup(groupKey);
+    if (group == null) return;
+    performProjectPinToggle(group, t("Mobile.Conversation.pinSuccess"), t("Mobile.Conversation.unpinSuccess"));
+  }
+
+  function performProjectArchiveToggle(group: ProjectGroupView, successTitleOn: string, successTitleOff: string): void {
+    const next = group.archived != true;
+    if (projectFlagsUseRealApi(group.projectType) != true) {
+      applyProjectFlag(group, "archived", next);
+      uni.showToast({ title: next ? successTitleOn : successTitleOff, icon: "none" });
+      return;
+    }
+    apiUserProjectArchive(group.id, next, group.projectType).then((res) => {
+      if (apiResCode(res) == SUCCESS_CODE) {
+        applyProjectFlag(group, "archived", next);
+        uni.showToast({ title: next ? successTitleOn : successTitleOff, icon: "none" });
+      } else {
+        uni.showToast({ title: apiResMessage(res).length > 0 ? apiResMessage(res) : t("Mobile.Common.operationFailed"), icon: "none" });
+      }
+    }).catch((_e) => {
+      uni.showToast({ title: t("Mobile.Common.operationFailed"), icon: "none" });
+    });
+  }
+
+  /** 归档行内二次确认（对齐 PC 09-19/20 定调）：归档方向需确认，取消归档直接切换 */
+  function confirmProjectArchiveToggle(group: ProjectGroupView, successTitleOn: string, successTitleOff: string): void {
+    if (group.archived != true) {
+      uni.showModal({
+        title: t("Mobile.Conversation.archive"),
+        content: t("Mobile.Conversation.archiveConfirm"),
+        cancelText: t("Mobile.Common.cancel"),
+        confirmText: t("Mobile.Common.confirm"),
+        success: (res) => {
+          if (res.confirm) {
+            performProjectArchiveToggle(group, successTitleOn, successTitleOff);
+          }
+        },
+      });
+      return;
+    }
+    performProjectArchiveToggle(group, successTitleOn, successTitleOff);
+  }
+
+  function performProjectCollectToggle(group: ProjectGroupView, successTitleOn: string, successTitleOff: string): void {
+    const next = group.collected != true;
+    if (projectFlagsUseRealApi(group.projectType) != true) {
+      applyProjectFlag(group, "collected", next);
+      uni.showToast({ title: next ? successTitleOn : successTitleOff, icon: "none" });
+      return;
+    }
+    // projectType 为后端必传 query（归属校验，同 conversation/create 口径）
+    const request = next
+      ? apiUserProjectCollect(group.id, group.projectType)
+      : apiUserProjectUnCollect(group.id, group.projectType);
+    request.then((res) => {
+      if (apiResCode(res) == SUCCESS_CODE) {
+        applyProjectFlag(group, "collected", next);
+        uni.showToast({ title: next ? successTitleOn : successTitleOff, icon: "none" });
+      } else {
+        uni.showToast({ title: apiResMessage(res).length > 0 ? apiResMessage(res) : t("Mobile.Common.operationFailed"), icon: "none" });
+      }
+    }).catch((_e) => {
+      uni.showToast({ title: t("Mobile.Common.operationFailed"), icon: "none" });
+    });
+  }
+
+  function performProjectRenameSubmit(group: ProjectGroupView, newName: string): Promise<void> {
+    if (newName.length == 0) {
+      uni.showToast({ title: t("Mobile.Components.HistoryConversationList.renameTitleEmpty"), icon: "none" });
+      return Promise.resolve();
+    }
+    if (newName.length > 50) {
+      uni.showToast({ title: t("Mobile.Components.HistoryConversationList.renameTitleTooLong"), icon: "none" });
+      return Promise.resolve();
+    }
+    // PageApp 契约未覆盖改名（对齐 PC）：仅本地改名
+    if (group.projectType != "NormalProject" && group.projectType != "UserApp") {
+      group.name = newName;
+      projectVersion.value = projectVersion.value + 1;
+      uni.showToast({ title: t("Mobile.Components.HistoryConversationList.renameSuccess"), icon: "success" });
+      return Promise.resolve();
+    }
+    const titleContext = captureDrawerTitleContext();
+    const applyLocal = (): void => {
+      group.name = newName;
+      publishDrawerTitleChange("project", group.id, newName, group.projectType, titleContext);
+      projectVersion.value = projectVersion.value + 1;
+      uni.showToast({ title: t("Mobile.Components.HistoryConversationList.renameSuccess"), icon: "success" });
+    };
+    if (group.projectType == "UserApp") {
+      const params = new UserAppUpdateParams();
+      params.id = group.id;
+      params.name = newName;
+      return apiUserAppUpdate(params).then((updateRes) => {
+        if (apiResCode(updateRes) == SUCCESS_CODE) {
+          applyLocal();
+        } else {
+          const errorMessage = apiResMessage(updateRes);
+          uni.showToast({ title: errorMessage.length > 0 ? errorMessage : t("Mobile.Common.operationFailed"), icon: "none" });
+        }
+      }).catch((_e) => {
+        uni.showToast({ title: t("Mobile.Common.operationFailed"), icon: "none" });
+      });
+    }
+    const projectParams = new UserProjectUpdateParams();
+    projectParams.id = group.id;
+    projectParams.name = newName;
+    return apiNormalProjectUpdate(projectParams).then((updateRes) => {
+      if (apiResCode(updateRes) == SUCCESS_CODE) {
+        applyLocal();
+      } else {
+        const errorMessage = apiResMessage(updateRes);
+        uni.showToast({ title: errorMessage.length > 0 ? errorMessage : t("Mobile.Common.operationFailed"), icon: "none" });
+      }
+    }).catch((_e) => {
+      uni.showToast({ title: t("Mobile.Common.operationFailed"), icon: "none" });
+    });
+  }
+
+  function handleProjectRename(group: ProjectGroupView): void {
+    uni.showModal({
+      title: t("Mobile.Components.HistoryConversationList.renameModalTitle"),
+      editable: true,
+      placeholderText: t("Mobile.Components.HistoryConversationList.renamePlaceholder"),
+      content: group.name,
+      cancelText: t("Mobile.Common.cancel"),
+      confirmText: t("Mobile.Common.confirm"),
+      success: (res) => {
+        if (res.confirm) {
+          const rawContent = res.content;
+          const newName = rawContent != null ? rawContent.trim() : "";
+          performProjectRenameSubmit(group, newName);
+        }
+      },
+    });
+  }
+
+  function performProjectDeleteSubmit(group: ProjectGroupView): Promise<void> {
+    const request = group.projectType == "UserApp"
+      ? apiUserAppDelete(group.id)
+      : apiUserProjectDelete(group.id);
+    return request.then((deleteRes) => {
+      if (apiResCode(deleteRes) == SUCCESS_CODE) {
+        uni.showToast({ title: t("Mobile.Components.HistoryConversationList.deleteSuccess"), icon: "success" });
+        const next: ProjectGroupView[] = [] as ProjectGroupView[];
+        const deletedKey = projectKeyOf(group.id, group.projectType);
+        let hasSameIdProject = false;
+        for (let i = 0; i < projectGroupsData.length; i++) {
+          if (projectKeyOf(projectGroupsData[i].id, projectGroupsData[i].projectType) != deletedKey) {
+            next.push(projectGroupsData[i]);
+            if (projectGroupsData[i].id == group.id) hasSameIdProject = true;
+          }
+        }
+        // 旧本地标记只有数字 ID；同号的另一类项目仍存在时保留，避免误清它的残留收藏。
+        if (!hasSameIdProject) clearProjectFlags(group.id);
+        projectGroupsData = next;
+        projectVersion.value = projectVersion.value + 1;
+      } else {
+        const errorMessage = apiResMessage(deleteRes);
+        uni.showToast({ title: errorMessage.length > 0 ? errorMessage : t("Mobile.Common.operationFailed"), icon: "none" });
+      }
+    }).catch((_e) => {
+      uni.showToast({ title: t("Mobile.Common.operationFailed"), icon: "none" });
+    });
+  }
+
+  function handleProjectDelete(group: ProjectGroupView): void {
+    uni.showModal({
+      title: t("Mobile.Project.deleteModalTitle"),
+      content: t("Mobile.Project.deleteModalContent"),
+      cancelText: t("Mobile.Common.cancel"),
+      confirmText: t("Mobile.Common.confirm"),
+      confirmColor: "#ff4d4f",
+      success: (res) => {
+        if (res.confirm) {
+          performProjectDeleteSubmit(group);
+        }
+      },
+    });
+  }
+
+  function handleProjectLongPress(groupKey: string): void {
+    if (drawerDragging.value) return;
+    const group = findProjectGroup(groupKey);
+    if (group == null) {
+      return;
+    }
+    // PageApp 契约未覆盖删除（对齐 PC）：不挂删除项
+    const canDelete = group.projectType == "NormalProject" || group.projectType == "UserApp";
+    const options: string[] = [];
+    options.push(group.pinned ? t("Mobile.Conversation.unpin") : t("Mobile.Conversation.pin"));
+    options.push(group.archived ? t("Mobile.Conversation.unarchive") : t("Mobile.Conversation.archive"));
+    options.push(group.collected ? t("Mobile.Conversation.unfavorite") : t("Mobile.Conversation.favorite"));
+    options.push(t("Mobile.Components.HistoryConversationList.rename"));
+    if (canDelete) {
+      options.push(t("Mobile.Components.HistoryConversationList.delete"));
+    }
+    options.push(t("Mobile.Conversation.newConversation"));
+    uni.showActionSheet({
+      itemList: options,
+      cancelText: t("Mobile.Common.cancel"),
+      success: (res) => {
+        if (res.tapIndex == 0) {
+          performProjectPinToggle(
+            group,
+            t("Mobile.Conversation.pinSuccess"),
+            t("Mobile.Conversation.unpinSuccess"),
+          );
+        } else if (res.tapIndex == 1) {
+          confirmProjectArchiveToggle(
+            group,
+            t("Mobile.Conversation.archiveSuccess"),
+            t("Mobile.Conversation.unarchiveSuccess"),
+          );
+        } else if (res.tapIndex == 2) {
+          performProjectCollectToggle(
+            group,
+            t("Mobile.Conversation.favoriteSuccess"),
+            t("Mobile.Conversation.unfavoriteSuccess"),
+          );
+        } else if (res.tapIndex == 3) {
+          handleProjectRename(group);
+        } else if (res.tapIndex == 4 && canDelete) {
+          handleProjectDelete(group);
+        } else {
+          handleAddConversation(projectKeyOf(group.id, group.projectType));
+        }
+      },
+    });
+  }
+
+  // ============================================================
+  // 项目子会话长按操作：两项（重命名/删除；PC 定调子项不做置顶）
+  // ============================================================
+  function performChildRenameSubmit(group: ProjectGroupView, child: ProjectChildView, newName: string): Promise<void> {
+    if (newName.length == 0) {
+      uni.showToast({ title: t("Mobile.Components.HistoryConversationList.renameTitleEmpty"), icon: "none" });
+      return Promise.resolve();
+    }
+    if (newName.length > 50) {
+      uni.showToast({ title: t("Mobile.Components.HistoryConversationList.renameTitleTooLong"), icon: "none" });
+      return Promise.resolve();
+    }
+    const updateParams = new AgentConversationUpdateParams();
+    updateParams.id = child.id;
+    updateParams.topic = newName;
+    const titleContext = captureDrawerTitleContext();
+    return apiAgentConversationUpdate(updateParams).then((updateRes) => {
+      if (apiResCode(updateRes) == SUCCESS_CODE) {
+        child.name = newName;
+        child.titlePending = false;
+        publishDrawerTitleChange("conversation", child.id, newName, "", titleContext);
+        projectVersion.value = projectVersion.value + 1;
+        uni.showToast({ title: t("Mobile.Components.HistoryConversationList.renameSuccess"), icon: "success" });
+      } else {
+        const errorMessage = apiResMessage(updateRes);
+        uni.showToast({ title: errorMessage.length > 0 ? errorMessage : t("Mobile.Common.operationFailed"), icon: "none" });
+      }
+    }).catch((_e) => {
+      uni.showToast({ title: t("Mobile.Common.operationFailed"), icon: "none" });
+    });
+  }
+
+  function performChildDeleteSubmit(group: ProjectGroupView, child: ProjectChildView): Promise<void> {
+    return apiAgentConversationDelete(child.id).then((deleteRes) => {
+      if (apiResCode(deleteRes) == SUCCESS_CODE) {
+        uni.showToast({ title: t("Mobile.Components.HistoryConversationList.deleteSuccess"), icon: "success" });
+        clearConversationFlags(child.id);
+        const next: ProjectChildView[] = [] as ProjectChildView[];
+        for (let i = 0; i < group.children.length; i++) {
+          if (group.children[i].id != child.id) {
+            next.push(group.children[i]);
+          }
+        }
+        group.children = next;
+        projectVersion.value = projectVersion.value + 1;
+      } else {
+        const errorMessage = apiResMessage(deleteRes);
+        uni.showToast({ title: errorMessage.length > 0 ? errorMessage : t("Mobile.Common.operationFailed"), icon: "none" });
+      }
+    }).catch((_e) => {
+      uni.showToast({ title: t("Mobile.Common.operationFailed"), icon: "none" });
+    });
+  }
+
+  function handleProjectChildLongPress(groupKey: string, childId: number): void {
+    if (drawerDragging.value) return;
+    const group = findProjectGroup(groupKey);
+    if (group == null) return;
+    let child: ProjectChildView | null = null;
+    for (let i = 0; i < group.children.length; i++) {
+      if (group.children[i].id == childId) {
+        child = group.children[i];
+        break;
+      }
+    }
+    if (child == null) return;
+    const options = [
+      t("Mobile.Components.HistoryConversationList.rename"),
+      t("Mobile.Components.HistoryConversationList.delete"),
+    ];
+    uni.showActionSheet({
+      itemList: options,
+      cancelText: t("Mobile.Common.cancel"),
+      success: (res) => {
+        if (res.tapIndex == 0) {
+          uni.showModal({
+            title: t("Mobile.Components.HistoryConversationList.renameModalTitle"),
+            editable: true,
+            placeholderText: t("Mobile.Components.HistoryConversationList.renamePlaceholder"),
+            content: child!.name,
+            cancelText: t("Mobile.Common.cancel"),
+            confirmText: t("Mobile.Common.confirm"),
+            success: (modalRes) => {
+              if (modalRes.confirm) {
+                const rawContent = modalRes.content;
+                const newName = rawContent != null ? rawContent.trim() : "";
+                performChildRenameSubmit(group, child!, newName);
+              }
+            },
+          });
+        } else if (res.tapIndex == 1) {
+          uni.showModal({
+            title: t("Mobile.Components.HistoryConversationList.deleteModalTitle"),
+            content: t("Mobile.Components.HistoryConversationList.deleteModalContent"),
+            cancelText: t("Mobile.Common.cancel"),
+            confirmText: t("Mobile.Common.confirm"),
+            confirmColor: "#ff4d4f",
+            success: (modalRes) => {
+              if (modalRes.confirm) {
+                performChildDeleteSubmit(group, child!);
+              }
+            },
+          });
+        }
+      },
+    });
+  }
+
+  // ============================================================
+  // 点击跳转
+  // ============================================================
+  function handleProjectChildClick(groupKey: string, childId: number): void {
+    const group = findProjectGroup(groupKey);
+    if (group == null) return;
+    let child: ProjectChildView | null = null;
+    for (let i = 0; i < group.children.length; i++) {
+      if (group.children[i].id == childId) {
+        child = group.children[i];
+        break;
+      }
+    }
+    if (child == null) return;
+    const targetType = child.devTargetType.length > 0 ? child.devTargetType : group.projectType;
+    // 常规项目跳转用会话 agentId；全栈项目用会话 devTargetId
+    if (targetType == "NormalProject" && child.agentId <= 0) {
+      uni.showToast({ title: t("Mobile.Conversation.agentIdMissing"), icon: "none" });
+      return;
+    }
+    if (targetType == "UserApp" && child.devTargetId <= 0) {
+      uni.showToast({ title: t("Mobile.Conversation.agentIdMissing"), icon: "none" });
+      return;
+    }
+    if (targetType != "NormalProject" && targetType != "UserApp" && child.agentId <= 0) {
+      uni.showToast({ title: t("Mobile.Conversation.agentIdMissing"), icon: "none" });
+      return;
+    }
+    const payload = new UTSJSONObject();
+    payload["id"] = group.id;
+    // 会话ID
+    payload["conversationId"] = child.id;
+    // 常规项目跳转用
+    payload["agentId"] = child.agentId;
+    // 全栈项目跳转用
+    payload["devTargetId"] = child.devTargetId;
+    payload["devTargetType"] = child.devTargetType;
+    // 会话主题
+    payload["topic"] = child.name;
+    // 以会话 devTargetType 为准，缺失时回落项目类型
+    payload["pType"] = targetType;
+    emit("conversation-click", payload);
+    scheduleDismissAfterNavigation();
+  }
+
+  /** 任务列表（子组件）点击透传给页面层跳转 */
+  function relayConversationClick(item: any): void {
+    emit("conversation-click", item);
+    scheduleDismissAfterNavigation();
+  }
+
+  // ============================================================
+  // 区头标题（2026-09-21 设计稿定调：无计数）；taskCount 与子组件 count-change
+  // 上报链路保留，仅标题不再拼接，便于后续恢复计数
+  // ============================================================
+  const taskCount = ref<number>(0);
+
+  /** 子组件可见行数上报（分页/长按归档删除等都覆盖） */
+  function handleTaskCountChange(count: number): void {
+    taskCount.value = count;
+  }
+
+  /** 子组件是否还有任务下一页上报（触底分区分流用；初值 true 与子组件默认一致） */
+  const taskListHasMore = ref<boolean>(true);
+
+  function handleTaskHasMoreChange(hasMore: boolean): void {
+    taskListHasMore.value = hasMore == true;
+  }
+
+  const sectionProjectTitle = computed((): string => {
+    return t("Mobile.Common.projects");
+  });
+
+  const sectionTaskTitle = computed((): string => {
+    return t("Mobile.Common.tasks");
+  });
+
+  /** 分组折叠态（对齐 PC：点击分组头折叠/展开整个分组，计数保留） */
+
+  // ============================================================
+  // 抽屉生命周期 / 刷新（滚动与下拉刷新在此，经 expose 入口驱动子组件）
+  // ============================================================
+  const taskListRef = ref<any | null>(null);
+  const listMounted = ref<boolean>(false);
+  const refreshing = ref<boolean>(false);
+  let refreshInFlight = false;
+
+  // 全端（09-21 Android/鸿蒙并入 scroll-view 路径）
+  // ============================================================
+  // 任务区浮动标题：项目标题与搜索在滚动区外常驻，任务标题越过滚动区顶后接替自然位。
+  // ============================================================
+  const showFloatingTaskHeader = ref<boolean>(false);
+  let stickyLastScrollTop = 0;
+  const STICKY_TRIGGER_EPS = 1;
+
+  function updateFloatingHeader(scrollTop: number): void {
+    showFloatingTaskHeader.value = scrollTop > STICKY_TRIGGER_EPS
+      && scrollTop + STICKY_TRIGGER_EPS >= projectContentHeight.value;
+  }
+
+  function handleStickyScroll(e: UniScrollEvent): void {
+    const st = Math.max(0, e.detail.scrollTop);
+    // 仅在列表确实开始纵向移动时交出未锁定的触点。横向锁定后保留收尾事件。
+    if (!drawerSwipeLocked && Math.abs(st - stickyLastScrollTop) > STICKY_TRIGGER_EPS) resetDrawerSwipe();
+    stickyLastScrollTop = st;
+    drawerScrollBand.value = Math.floor(st / DRAWER_SCROLL_STEP) * DRAWER_SCROLL_STEP;
+    const wasAllowed = allowSilentRefresh.value;
+    allowSilentRefresh.value = st <= STICKY_TRIGGER_EPS && !refreshInFlight && !drawerSwipeLocked;
+    if (!wasAllowed && allowSilentRefresh.value) {
+      silentRefreshProjects();
+    }
+    updateFloatingHeader(st);
+  }
+
+  watch(projectContentHeight, (_height: number) => {
+    updateFloatingHeader(stickyLastScrollTop);
+  });
+
+  const MAX_PROJECT_TITLE_CHECKS = 4;
+  const attemptedProjectTitleIds = new Set<number>();
+  const pendingProjectTitleIds = new Set<number>();
+  let projectTitleChecksThisOpen = 0;
+
+  function needsProjectConversationTitle(child: ProjectChildView): boolean {
+    return child.id > 0 && child.titlePending && child.taskStatus != "CREATE" && child.taskStatus != "EXECUTING";
+  }
+
+  async function recoverProjectConversationTitle(groupKey: string, id: number, onSettled: () => void): Promise<void> {
+    const context = captureDrawerTitleContext();
+    const generation = projectDataGeneration;
+    pendingProjectTitleIds.add(id);
+    try {
+      const response = await apiAgentConversation(id, true);
+      if (generation != projectDataGeneration || context.session != getImSessionStamp() || apiResCode(response) != SUCCESS_CODE) return;
+      const group = findProjectGroup(groupKey);
+      // 在途期间列表可能已经收到新标题，或用户已经手动改名。
+      if (group == null || !group.children.some((child: ProjectChildView): boolean => {
+        return child.id == id && needsProjectConversationTitle(child);
+      })) return;
+      const detail = apiResData<any>(response);
+      const title = readDefinedConversationTitle(detail);
+      if (title.length > 0) {
+        publishDrawerTitleChange("conversation", id, title, "", context);
+      } else {
+        await ensureConversationTitleFromDetail(detail);
+      }
+    } catch (_error) {
+      // 下次打开抽屉可再补偿；后台读取失败不影响抽屉操作。
+    } finally {
+      pendingProjectTitleIds.delete(id);
+      if (generation == projectDataGeneration && context.session == getImSessionStamp()) onSettled();
+    }
+  }
+
+  // 项目会话的标题可能晚于 ChatFinished，也可能因离开 WebView 丢失自动命名触发。
+  // 仅在可见抽屉补查少量未命名项，优先采用服务端已落库的标题。
+  function recoverUnnamedProjectTitles(): void {
+    if (!drawerDataVisible.value || !props.isLoggedIn) return;
+    const groups = visibleProjectGroups.value;
+    let hasCandidate = false;
+    for (let i = 0; i < groups.length; i++) {
+      const group = groups[i];
+      if (!group.expanded || (group.projectType != "NormalProject" && group.projectType != "UserApp")) continue;
+      for (let j = 0; j < group.children.length; j++) {
+        if (projectTitleChecksThisOpen >= MAX_PROJECT_TITLE_CHECKS ||
+          pendingProjectTitleIds.size >= MAX_PROJECT_TITLE_CHECKS) return;
+        const child = group.children[j];
+        if (!needsProjectConversationTitle(child)) continue;
+        hasCandidate = true;
+        if (attemptedProjectTitleIds.has(child.id) || pendingProjectTitleIds.has(child.id)) continue;
+        attemptedProjectTitleIds.add(child.id);
+        projectTitleChecksThisOpen++;
+        recoverProjectConversationTitle(group.key, child.id, (): void => { recoverUnnamedProjectTitles(); });
+      }
+    }
+    // 跨次打开保留进度。只有本次尚未补查且已轮过可见候选时，才开始下一轮。
+    if (hasCandidate && projectTitleChecksThisOpen == 0 && pendingProjectTitleIds.size == 0) {
+      attemptedProjectTitleIds.clear();
+      recoverUnnamedProjectTitles();
+    }
+  }
+
+  watch(projectVersion, (_v: number) => {
+    recoverUnnamedProjectTitles();
+  });
+
+  /** 点击分组头折叠/展开整个分组。 */
+  function toggleProjectSection(): void {
+    projectSectionCollapsed.value = projectSectionCollapsed.value != true;
+  }
+
+  function toggleTaskSection(): void {
+    taskSectionCollapsed.value = taskSectionCollapsed.value != true;
+  }
+
+  // ============================================================
+  // 项目区头「全部展开/收起」按钮（对齐 PC section-tool → ProjectPanel.toggleAll）
+  // ============================================================
+  /** 可见（非归档）项目是否全部处于展开态 */
+  const projectChildrenAllExpanded = computed((): boolean => {
+    const rows = visibleProjectGroups.value;
+    for (let i = 0; i < rows.length; i++) {
+      if (rows[i].expanded != true) {
+        return false;
+      }
+    }
+    return true;
+  });
+
+  /** 无可见项目时隐藏入口（对齐 PC 空列表 disabled 语义） */
+  const projectToggleAllVisible = computed((): boolean => {
+    return visibleProjectGroups.value.length > 0;
+  });
+
+  /** 全部展开/收起项目下会话：全展开 → 全收起，否则 → 全展开；项目区被分组折叠时先展开分组 */
+  function toggleAllProjectChildren(): void {
+    if (projectToggleAllVisible.value != true) return;
+    const collapse = projectChildrenAllExpanded.value;
+    for (let i = 0; i < projectGroupsData.length; i++) {
+      const group = projectGroupsData[i];
+      if (group == null || group.archived == true) continue;
+      group.expanded = collapse != true;
+    }
+    if (projectSectionCollapsed.value) {
+      projectSectionCollapsed.value = false;
+    }
+    projectVersion.value = projectVersion.value + 1;
+  }
+
+  function handlePopupVisible(visible: boolean): void {
+    if (visible && drawerVisible.value) {
+      allowSilentRefresh.value = stickyLastScrollTop <= STICKY_TRIGGER_EPS && !refreshInFlight;
+      return;
+    }
+    drawerVisible.value = visible == true;
+    if (visible) {
+      if (props.isLoggedIn && !projectLoadedOnce && projectRequestPromise == null) requestProjects();
+      allowSilentRefresh.value = stickyLastScrollTop <= STICKY_TRIGGER_EPS && !refreshInFlight;
+    }
+    if (!visible) resetDrawerSwipe();
+  }
+
+  drawerVisibilityHandler = (visible: boolean): void => handlePopupVisible(visible);
+
+  function open(): void {
+    if (drawerVisible.value && drawerOpeningDrag != true) return;
+    const firstMount = drawerPresented.value != true;
+    ensureDrawerMounted();
+    // 第一次先提交屏外起点，下一帧再展开。之后列表还在，直接从当前位置吸附打开。
+    const sequence = drawerAnimationSequence;
+    if (!firstMount) {
+      settleDrawer(true);
+      return;
+    }
+    nextTick((): void => {
+      if (sequence != drawerAnimationSequence) return;
+      drawerAnimationTimer = setTimeout((): void => settleDrawer(true), 16);
+    });
+  }
+
+  /** 首页 onShow resume：抽屉开着时静默补差（任务头部 + 项目全量）。 */
+  function armStructureRefresh(): void {
+    forceTaskStructure.value = true;
+    forceProjectStructure = true;
+  }
+
+  function onTaskStructureRefreshArmed(): void {
+    forceTaskStructure.value = false;
+  }
+
+  function resumeData(): void {
+    if (!drawerDataVisible.value || !props.isLoggedIn) return;
+    armStructureRefresh();
+    callRefMethod(taskListRef.value, "silentRefresh");
+    silentRefreshProjects();
+  }
+
+  /** 创建项目后标记待刷新；抽屉实际可见时才查询，下次打开即可回读新项目。 */
+  function refreshProjects(): void {
+    if (!props.isLoggedIn) return;
+    silentRefreshProjects();
+  }
+
+  /**
+   * 任务列表首载兜底：抽屉打开后 slot 子组件的挂载可能晚于 nextTick
+   * （ref 短暂为 null），带短重试直到 ref 绑定。
+   */
+  function ensureTaskListLoaded(retries: number): void {
+    if (!drawerDataVisible.value) return;
+    const inst = taskListRef.value;
+    if (inst != null) {
+      callRefMethod(inst, "loadIfEmpty");
+      callRefMethod(inst, "silentRefresh");
+      return;
+    }
+    if (retries <= 0) return;
+    setTimeout(() => {
+      ensureTaskListLoaded(retries - 1);
+    }, 120);
+  }
+
+  function resetRefresher(): void {
+    refreshing.value = false;
+  }
+
+  async function performRefresh(): Promise<void> {
+    try {
+      await nextTick();
+      // 等待两区请求完成后再收起刷新层，保留原滚动容器和任务组件实例。
+      const taskProxy = taskListRef.value as ComponentPublicInstance | null;
+      const taskRefresh = taskProxy != null ? taskProxy.$callMethod("refresh") as Promise<void> : null;
+      const pendingProjects = projectRequestPromise;
+      if (pendingProjects != null) await pendingProjects;
+      await requestProjects();
+      if (taskRefresh != null) await taskRefresh;
+    } catch (error) {
+      console.error("performRefresh error:", error);
+    } finally {
+      refreshInFlight = false;
+      refreshing.value = false;
+      allowSilentRefresh.value = stickyLastScrollTop <= STICKY_TRIGGER_EPS;
+    }
+  }
+
+  function handleRefresh(): void {
+    if (refreshInFlight) return;
+    refreshing.value = true;
+    refreshInFlight = true;
+    allowSilentRefresh.value = false;
+    performRefresh();
+  }
+
+  /** 触底加载项目下一页（对齐 PC loadData 翻页语义：拉一页、去重追加、保留展开态不重置）。
+   *  追加页默认收起：子会话随列表回包后一页 10 个项目展开会新增大量行，
+   *  把任务区整体推远（用户视口内容剧变，形似整列表重载）。 */
+  async function loadMoreProjects(): Promise<void> {
+    if (refreshInFlight || projectHasMore != true || projectLoadingMore || projectRequestPromise != null) {
+      return;
+    }
+    projectLoadingMore = true;
+    projectLoadingMoreView.value = true;
+    const generation = projectDataGeneration;
+    const titleRevision = beginDrawerTitleRead();
+    const run = async (): Promise<boolean> => {
+      const groups = await fetchProjectPage(projectNextPage);
+      if (groups == null || generation != projectDataGeneration) return false;
+      if (groups.length == 0) {
+        projectHasMore = false;
+        return true;
+      }
+      // 追加页收起（单行紧凑增量，任务区位置稳定；点项目行/区头「全部展开」可展开）
+      for (let g = 0; g < groups.length; g++) {
+        groups[g].expanded = false;
+      }
+      const lastCount = groups.length;
+      protectProjectTitles(groups, titleRevision);
+      projectGroupsData = appendProjectGroupsDedup(projectGroupsData, groups);
+      projectNextPage = projectNextPage + 1;
+      projectHasMore = computeProjectHasMore(projectNextPage - 1, projectTotalPagesCache, lastCount, PROJECT_PAGE_SIZE);
+      projectVersion.value = projectVersion.value + 1;
+      return true;
+    };
+    // 翻页与刷新共用在途锁，避免旧页回包覆盖刷新后的页码或已追加的数据。
+    const requestPromise = run().catch((error): boolean => {
+      console.error("loadMoreProjects error:", error);
+      return false;
+    });
+    projectRequestPromise = requestPromise;
+    try {
+      await requestPromise;
+    } finally {
+      projectRequestPromise = null;
+      projectLoadingMore = false;
+      projectLoadingMoreView.value = false;
+      syncProjectLoadMoreState();
+      flushPendingProjectRefresh();
+    }
+  }
+
+  /** 「查看更多」入口点击：复用触底加载下一页逻辑（自带防重入/无更多守卫） */
+  function handleProjectLoadMore(): void {
+    loadMoreProjects();
+  }
+
+  /** 触底只追加当前展开的尾部分组；吸顶头是显示状态，不能用于决定分页目标。
+   *  任务展开时，即使已经到底，也不能回头插入上方项目。 */
+  function handleScrollTolower(): void {
+    if (refreshInFlight || !drawerVisible.value) return;
+    if (!taskSectionCollapsed.value) {
+      if (taskListHasMore.value) {
+        callRefMethod(taskListRef.value, "loadMore");
+        return;
+      }
+      return;
+    }
+    if (!projectSectionCollapsed.value && projectHasMore == true) {
+      loadMoreProjects();
+    }
+  }
+
+  /** 连续展开的刷新间隔。间隔内直接用当前列表，避免来回开关把请求和重绘叠满。 */
+  const DRAWER_OPEN_REFRESH_COOLDOWN_MS = 2000;
+  let drawerOpenRefreshAt = 0;
+
+  // 抽屉每次变为可见且子组件挂载完成后再触发任务列表首载（见 open() 注释）
+  watch(drawerDataVisible, (visible: boolean) => {
+    if (visible != true || props.isLoggedIn != true) return;
+    const now = Date.now();
+    if (projectLoadedOnce && now - drawerOpenRefreshAt < DRAWER_OPEN_REFRESH_COOLDOWN_MS) {
+      projectSilentRefreshPending = false;
+      return;
+    }
+    drawerOpenRefreshAt = now;
+    projectTitleChecksThisOpen = 0;
+    armStructureRefresh();
+    nextTick(() => {
+      ensureTaskListLoaded(8);
+    });
+    if (projectLoadedOnce) {
+      silentRefreshProjects();
+    } else {
+      forceProjectStructure = false;
+    }
+  });
+
+  /**
+   * 消费全局 batch 轮询分发的 ChatFinished：抽屉开着时静默刷新任务头部与项目列表，
+   * 保证执行中/已完成状态及时更新。
+   */
+  function handleChatFinishedEvent(_data: any | null): void {
+    if (!drawerDataVisible.value) return;
+    callRefMethod(taskListRef.value, "silentRefresh");
+    silentRefreshProjects();
+  }
+
+  // ★App-Android(UTS→Kotlin) 裸函数引用传 eventBus.on 绑不上回调（订阅静默失效）；
+  // 须箭头包装，on/off 同一引用故存具名 const
+  const onChatFinishedEvent = (_data: any): void => { handleChatFinishedEvent(_data); };
+
+  /** 不依赖弹层 slot 挂载：项目存本组件，任务首屏放跨实例缓存。 */
+  async function preloadDrawerData(): Promise<void> {
+    if (!props.isLoggedIn || !drawerHostVisible.value || mainTabBarCovered.value) return;
+    const pending = projectRequestPromise;
+    if (pending != null) await pending;
+    if (!props.isLoggedIn || !drawerHostVisible.value || mainTabBarCovered.value) return;
+    if (!projectLoadedOnce) requestProjects();
+    const loaded = await prefetchConversationList();
+    if (loaded && props.isLoggedIn) callRefMethod(taskListRef.value, "loadIfEmpty");
+  }
+
+  watch((): boolean => props.isLoggedIn, (loggedIn: boolean) => {
+    if (loggedIn) {
+      preloadDrawerData();
+      return;
+    }
+    projectDataGeneration++;
+    attemptedProjectTitleIds.clear();
+    projectTitleChecksThisOpen = 0;
+    projectSilentRefreshPending = false;
+    projectLoadedOnce = false;
+    projectGroupsData = [] as ProjectGroupView[];
+    projectHasMore = false;
+    projectNextPage = 1;
+    projectTotalPagesCache = 0;
+    projectTotalCountCache = 0;
+    projectVersion.value++;
+    syncProjectLoadMoreState();
+    clearCachedConversationList();
+  });
+
+  const onDrawerTitleChanged = (data: any): void => {
+    if (!props.isLoggedIn || data == null) return;
+    const payload = data as UTSJSONObject;
+    const id = payload["id"] != null ? parseFloat(`${payload["id"]}`) : 0;
+    const title = payload["title"] != null ? `${payload["title"]}` : "";
+    let changed = false;
+    for (let i = 0; i < projectGroupsData.length; i++) {
+      const group = projectGroupsData[i];
+      if (payload["kind"] == "project" && group.id == id && group.projectType == payload["projectType"]) {
+        group.name = title;
+        changed = true;
+      }
+      if (payload["kind"] == "conversation") {
+        for (let j = 0; j < group.children.length; j++) {
+          const child = group.children[j];
+          if (child.id == id) {
+            child.name = title;
+            child.titlePending = false;
+            changed = true;
+          }
+        }
+      }
+    }
+    if (changed) projectVersion.value++;
+    silentRefreshProjects();
+  };
+
+  onTabPageShow(() => {
+    drawerHostVisible.value = true;
+    // 切回任务页不刷新。列表更新留在侧边栏真正打开时，避免来回切 Tab 把隐藏列表反复重绘。
+    if (!projectLoadedOnce) preloadDrawerData();
+    if (drawerPresented.value && !drawerVisible.value) {
+      nextTick((): void => {
+        forgetDrawerElements();
+        drawerLastOffset = -drawerWidth.value;
+        setDrawerAcceptsTouches(false);
+        paintDrawer(drawerLastOffset, 0);
+      });
+    }
+  });
+  onTabPageHide(() => {
+    if (props.stageHost == true) return;
+    drawerHostVisible.value = false;
+    if (drawerOpeningDrag) dismissWithoutAnimation();
+    else if (drawerSwipeLocked) settleDrawer(true);
+    else resetDrawerSwipe();
+  });
+
+  onMounted(() => {
+    eventBus.on(DRAWER_TITLE_CHANGED, onDrawerTitleChanged);
+    eventBus.on(`${EVENT_TYPE.ChatFinished}`, onChatFinishedEvent);
+    if (props.stageHost == true) drawerHostVisible.value = true;
+    preloadDrawerData();
+    nextTick(() => {
+      listMounted.value = true;
+    });
+  });
+
+  onUnmounted(() => {
+    eventBus.off(DRAWER_TITLE_CHANGED, onDrawerTitleChanged);
+    projectDataGeneration++;
+    projectSilentRefreshPending = false;
+    clearDrawerAnimation();
+    if (drawerRegistryId != 0) unregisterPopupClose(drawerRegistryId);
+    drawerRegistryId = 0;
+    eventBus.off(`${EVENT_TYPE.ChatFinished}`, onChatFinishedEvent);
+    refreshing.value = false;
+    listMounted.value = false;
+  });
+
+  defineExpose({
+    open: open as any,
+    dismiss: dismissWithoutAnimation as any,
+    beginOpenDrag: beginOpenDrag as any,
+    updateOpenDrag: updateOpenDrag as any,
+    endOpenDrag: endOpenDrag as any,
+    close: close as any,
+    resumeData: resumeData as any,
+    refreshProjects: refreshProjects as any,
+  });
+</script>
+
+<style lang="scss" scoped>
+  .drawer-overlay { position: fixed; top: 0; right: 0; bottom: 0; left: 0; z-index: 999; overflow: hidden; pointer-events: none; }
+  .drawer-mask { position: absolute; top: 0; right: 0; bottom: 0; left: 0; background-color: rgba(0, 0, 0, 0.4); transition-property: opacity; transition-timing-function: ease-out; }
+  .drawer-panel { position: absolute; top: 0; bottom: 0; left: 0; display: flex; flex-direction: column; background-color: #ffffff; border-top-right-radius: 10px; border-bottom-right-radius: 10px; overflow: hidden; transition-property: transform; transition-timing-function: ease-out; }
+
+  .drawer-wrap {
+    position: relative;
+    width: 100%;
+    /* 高度链用 flex 而非 height:100%（iOS 上百分比高度对 flex 计算父级会断裂） */
+    display: flex;
+    flex-direction: column;
+    flex: 1;
+    min-height: 0;
+    background-color: #ffffff;
+    /* #ifdef APP-IOS */
+    /* 抽屉面板 fixed 锚到物理屏底（含 home 指示条区域），底部内容留出安全区 */
+    padding-bottom: env(safe-area-inset-bottom);
+    /* #endif */
+  }
+
+  .drawer-scroll {
+    /* #ifdef H5 || WEB */
+    overflow-anchor: none;
+    touch-action: pan-y;
+    /* #endif */
+    width: 100%;
+    flex: 1;
+    min-height: 0;
+  }
+
+  .drawer-list-area {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    flex: 1;
+    min-height: 0;
+    width: 100%;
+  }
+
+  /* 吸顶/浮头场景下分组头必须不透明（PC 同款防穿帮：滚动内容不得从头后透出） */
+  .section-header {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+    padding: 6px 16px 5px;
+    background-color: #ffffff;
+
+    .section-title-text {
+      font-size: 14px;
+      font-weight: 400;
+      color: #8b8e96;
+      line-height: 20px;
+    }
+
+    .header-search-btn {
+      flex-shrink: 0;
+      width: 28px;
+      height: 28px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      margin-right: -4px;
+    }
+  }
+
+  /* 分组头文案行：标题 + 紧随的折叠箭头（对齐 PC：chevron 跟在 label 文案旁） */
+  .header-title-row {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+  }
+
+  /* 分组折叠箭头（与项目行箭头同视觉） */
+  .section-arrow {
+    flex-shrink: 0;
+    font-size: 12px;
+    color: #939397;
+    margin-left: 4px;
+  }
+
+  /* 项目区头「全部展开/收起」图标按钮（对齐 PC section-tool：上下双 chevron，
+     与 header-search-btn 同命中区域） */
+  .header-toggle-all-btn {
+    flex-shrink: 0;
+    width: 28px;
+    height: 28px;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+    margin-left: 4px;
+  }
+
+  .toggle-all-chevrons {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+  }
+
+  /* 任务分组头：与项目区的间距并入 padding-top（吸顶条整块不透明，不用 margin 防透缝） */
+  .task-section-header {
+    height: 35px;
+    box-sizing: border-box;
+    padding-top: 10px;
+  }
+
+  /* 任务吸顶头钉在滚动区顶部；项目头与搜索是滚动区外的常驻兄弟节点。 */
+  .floating-section-header {
+    position: absolute;
+    top: 0;
+    left: 0;
+    right: 0;
+    z-index: 10;
+    background-color: #ffffff;
+  }
+
+  // ===== 项目分组（对齐设计稿：无分割线，留白分组） =====
+  .project-row {
+      height: 38px;
+      box-sizing: border-box;
+      display: flex;
+      flex-direction: row;
+      align-items: center;
+      padding: 7px 16px;
+
+      .project-leading-icon {
+        flex-shrink: 0;
+        width: 16px;
+        height: 16px;
+        margin-right: 2px;
+      }
+
+      .project-folder-image {
+        width: 16px;
+        height: 16px;
+      }
+
+      .project-pin-btn {
+        flex-shrink: 0;
+        width: 20px;
+        height: 24px;
+        margin-right: 2px;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+      }
+
+      .project-pin-image {
+        width: 11.5px;
+        height: 11.5px;
+      }
+
+      /* 类型标签（2026-09-21 设计稿恢复：常规项目/网页应用/全栈项目，灰底小圆角 pill） */
+      .project-type-tag {
+        flex-shrink: 0;
+        margin-left: 6px;
+        padding: 1px 6px;
+        border-radius: 4px;
+        background-color: #f2f3f7;
+        font-size: 10px;
+        color: #85858b;
+        line-height: 15px;
+      }
+
+      /* 弹性占位：项目名/标签贴左，＋钉在行右缘 */
+      .project-row-flex {
+        flex: 1;
+      }
+
+      .project-team-image {
+        flex-shrink: 0;
+        width: 11px;
+        height: 11px;
+        margin-right: 4px;
+      }
+
+      .project-name {
+        flex-shrink: 1;
+        min-width: 0;
+        font-size: 17.5px;
+        font-weight: 400;
+        color: #29292d;
+        line-height: 24px;
+        margin-right: 6px;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+
+      /* ＋按钮（2026-09-21 设计稿：纯＋号无底色，保留 24px 命中区域） */
+      .project-add-btn {
+        flex-shrink: 0;
+        width: 24px;
+        height: 24px;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+
+        .project-add-icon {
+          font-size: 18px;
+          color: #929298;
+          line-height: 20px;
+        }
+      }
+    }
+
+    .project-child-row {
+      height: 33px;
+      box-sizing: border-box;
+      display: flex;
+      flex-direction: row;
+      align-items: center;
+      padding: 5.5px 16px 5.5px 36px;
+
+      .child-status {
+        flex-shrink: 0;
+        height: 16px;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        margin-right: 6px;
+
+        .status-running {
+          color: #5147ff;
+        }
+
+        .status-failed {
+          font-size: 12px;
+          color: #e54d4d;
+        }
+      }
+
+      .child-name {
+        flex: 1;
+        min-width: 0;
+        font-size: 15px;
+        font-weight: 400;
+        color: #38383d;
+        line-height: 22px;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+
+      .child-time {
+        flex-shrink: 0;
+        font-size: 11px;
+        color: #a0a0a5;
+        line-height: 16px;
+        margin-left: 6px;
+      }
+    }
+
+    .project-child-empty {
+      height: 25px;
+      box-sizing: border-box;
+      padding: 3px 16px 5px 36px;
+
+      .project-child-empty-text {
+        font-size: 12px;
+        color: #b3b6bd;
+        line-height: 17px;
+      }
+    }
+
+  // ===== 空态 =====
+  .empty-state {
+    height: 165px;
+    box-sizing: border-box;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    padding: 30px 0;
+
+    .empty-image {
+      width: 75px;
+      height: 75px;
+    }
+
+    .empty-text {
+      font-size: 14px;
+      color: #999;
+      margin-top: 12px;
+    }
+  }
+
+  /* 项目区「查看更多」入口（对齐 PC load-more-entry：小号居中次级文字） */
+  .project-load-more {
+    height: 44px;
+    box-sizing: border-box;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: flex-start;
+    padding: 12px 16px;
+
+    .project-load-more-text {
+      font-size: 14px;
+      color: #8b8e96;
+      line-height: 20px;
+    }
+  }
+</style>

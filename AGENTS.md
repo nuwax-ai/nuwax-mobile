@@ -58,9 +58,22 @@ feat/nuwa-zhuoda-<YYYY.MM>[-<slug>]   →  release/nuwa-zhuoda  →  生产发�
 
 - **禁止**桌搭专属提交直接合入 `release/nuwa-basic` / `main`
 - **推荐**定期把 `release/nuwa-basic` merge 进 `release/nuwa-zhuoda`
-- `dev` 与历史 `feat-2026.*` 等旧分支保留不动；新需求一律按上表命名，**不要**再写 `feat/2026.07`、`feat/zhuoda/2026.07`、`feat-2026.7.18`、`feature/2026.07-zhuoda-dong` 这类旧格式
+- 当前跨端需求线按用户约定统一为 `feat-2026.11`；其它产品专属分支仍按上表命名。`dev` 与既有旧分支保留；除当前跨端需求线外，**不要**再写 `feat/2026.07`、`feat/zhuoda/2026.07`、`feat-2026.7.18`、`feature/2026.07-zhuoda-dong` 这类旧格式
 
 旧名对照（已删除远程旧分支）：`feat-app-zhuoda` → `release/nuwa-basic`；`feature/2026.07-zhuoda-dong` → `release/nuwa-zhuoda`。本地若仍停在旧名，执行 `git fetch --prune` 后切到对应 `release/*`。
+
+## Git 远程约定
+
+仓库有两个托管端，交付以两端都推到为准。本机 remote 别名不在此写死，同事的 `origin` 指向哪一端都可以。
+
+- 公开端：GitHub `nuwax-ai/nuwax-mobile`
+- 内网端：`git.yichamao.com` 上的 `agent-platform/agent-platform-front-weapp`
+
+操作前先看当前仓库的 `git remote -v`，按 URL 认出这两端，再对实际别名 fetch / push。不要改写别人的 remote 配置，也不要假设 `remote.pushDefault` 或某个固定别名（`origin` / `gitlab` / `github` 都只是本机名字）。
+
+- 每次合并与提交完成后，对应分支必须推到上述两端。构建产物提交同样遵守。只推一端不得报告完成。
+- push 前先 fetch 两端，保留双方已有提交；共享分支不强推、不改写同事历史。任一端失败就保留现场、补齐另一端，并回读核对两端该分支 HEAD 一致。
+- 当前跨端需求联调分支为 `feat-2026.11`，与 PC Web 同名。[docs/archive/switch-git-remote.md](docs/archive/switch-git-remote.md) 只记录当时某台机器的 remote 名称，不能当作当前本机的别名。
 
 ## 构建工具链（重要）
 
@@ -166,7 +179,7 @@ make base-ios-simulator              # → Pandora_simulator_debug.app（模拟�
 
 # Step 5  用 / 发
 #   HX：运行 → 使用自定义基座运行 → 选 unpackage/debug 下对应包
-#   或发给同事：make base-publish   /   make base-ship（一键：资源→出包→S3）
+#   或发给同事：显式设置 NUWAX_BASE_VERSION 后执行 make base-publish / make base-ship
 ```
 
 要点：
@@ -177,18 +190,20 @@ make base-ios-simulator              # → Pandora_simulator_debug.app（模拟�
 
 ## 自定义基座同步更新
 
-含原生插件联调时，从 S3 拉最新基座到 `unpackage/debug/`（**不指定版本 = 最新**）。详情：[docs/engineering/custom-base-distribution-s3.md](docs/engineering/custom-base-distribution-s3.md)。
+含原生插件联调时，从 S3 拉取自定义基座。默认读取 `manifest.json` 的 App 版本系列和 `custom-base.lock.json` 的映射，保存到 `unpackage/debug/`。显式指定基座版本可临时覆盖映射并保存到版本目录。详情：[docs/engineering/custom-base-distribution-s3.md](docs/engineering/custom-base-distribution-s3.md)。
 
 ```bash
-pnpm base:fetch
+pnpm base:info     # 显示当前分支命中的映射、HX 及平台
+pnpm base:list     # 列出可下载的版本
+pnpm base:fetch    # 自动按映射下载
 # 或：make base-fetch
-# 或：curl -fsSL https://s3.nuwax.com:9443/nuwax-packages/mobile-custom-bases/fetch-custom-base-s3.sh | bash
 # 自签证书：NUWAX_S3_INSECURE=1
-# vapor 蒸汽模式基座：pnpm base:fetch:vapor（= NUWAX_BASE_CHANNEL=vapor）
-# 固定版本：NUWAX_BASE_VERSION=1.0.0 pnpm base:fetch
+# 固定版本：NUWAX_BASE_VERSION=1.3.7 pnpm base:fetch
+# 跟随独立通道：NUWAX_BASE_CHANNEL=vapor pnpm base:fetch
+# vapor 蒸汽基座：pnpm base:fetch:vapor（= NUWAX_BASE_CHANNEL=vapor make base-fetch）
 ```
 
-HX：运行 → **使用自定义基座运行** → 选 `unpackage/debug/` 下 apk / ipa / 模拟器 `.app`（真机与模拟器勿混用）。仅同步使用**不需要**本机打基座，也不需要 iOS 开发证书。
+HX：运行 → **使用自定义基座运行** → 选下载命令输出目录下的 apk / ipa / 模拟器 `.app`（真机与模拟器勿混用）。仅同步使用**不需要**本机打基座，也不需要 iOS 开发证书。
 
 ## 离线 SDK 同步
 
@@ -211,9 +226,11 @@ pnpm i18n:audit            # i18n 文案审计
 pnpm i18n:export-defaults  # 导出平台默认文案
 pnpm verify:mcp-ask        # 校验 mcp-ask 契约
 pnpm uni:build             # 编译 app-android 并提取关键错误
-pnpm base:fetch            # 同步最新自定义基座（S3）
-pnpm base:fetch:vapor      # 同步最新 vapor 蒸汽基座（S3）
-pnpm base:publish          # 发布自定义基座到 S3（维护者）
+pnpm base:fetch            # 按当前 App 版本系列同步基座（S3）
+pnpm base:fetch:vapor      # 同步 vapor 蒸汽基座（S3，独立通道）
+pnpm app:version:check     # 参数传上次正式发布的 Git tag 或提交
+pnpm base:publish          # 发布指定版本的自定义基座到 S3（维护者）
+pnpm base:promote          # 将指定的已发布版本切换为通道当前版本（维护者）
 pnpm base:ship             # 一键：appResource → 出包 → 上传 S3（维护者）
 pnpm base:help             # 列出 make 基座相关目标
 pnpm sdk:fetch             # 拉取离线 SDK（sdk/+archives/，首次/换机）
@@ -231,6 +248,7 @@ pnpm hx:ios:simulators     # iOS 模拟器列表
 pnpm hx:ios:sim -- --deviceId <UDID>      # 跑模拟器（须指定 UDID）
 pnpm hx:ios:device -- --deviceId <序列号>  # 跑真机
 pnpm hx:ios:log            # iOS 应用日志
+pnpm publish:h5            # 发行/打包 H5（Web 产物输出至 unpackage/dist/build/web/）
 
 # 卡顿/崩溃/性能诊断（grab-* 抓 logcat + bugreport 全线程栈 + HANG 主线程栈 + 内存，归档到 .diag/<tag>/）
 bash scripts/grab-diag.sh [tag]               # 默认 Redmi 真机 8PNNT4TKHIJVU8RO；定位卡死看 main-stacks.txt（at uni.* / at uts.*）
@@ -258,7 +276,7 @@ bash scripts/grab-perf-stats.sh               # 性能统计
 make app-resource && make base-android        # iOS 模拟器：make base-ios-simulator（免签）
 ```
 
-- `scripts/android-esp/inject_all_uts_modules.py` 把每个插件 config.json 的 `dependencies` 以 `compileOnly` 注入对应 uts 模块 build.gradle；DCloud 约定坐标 `-aar` 后缀是打包类型提示，真实 artifactId 不含（`androidsvg-aar`→`androidsvg`）
+- `scripts/android-esp/inject_all_uts_modules.py` 把每个插件 config.json 的 `dependencies` 注入对应 uts 模块 build.gradle（字符串坐标转 `implementation`；`{id, source}` 条目的 `source` 是完整 Gradle 表达式，原样保留；`project.repositories` 写入 settings.gradle）；DCloud 约定坐标 `-aar` 后缀是打包类型提示，真实 artifactId 不含（`androidsvg-aar`→`androidsvg`）
 - 打出的基座 dex 含插件产物（`uts/sdk/modules/<Plugin>/`），运行不再重编插件
 
 **带三方依赖插件的 HBuilderX 运行配置**（cli launch 必需，本机已知路径）：
@@ -279,36 +297,30 @@ make app-resource && make base-android        # iOS 模拟器：make base-ios-si
 
 ## 工程约定
 
+- 会议相关问题先参考同级 PC 仓库 ../nuwax-im 的接口、状态管理和参会人权限实现，再核对后端契约后修改 App；跨端行为应尽量保持一致。
 - 组件/页面使用 `.uvue` + `.uts`（uni-app x），Web/小程序兼容代码注意条件编译（`#ifdef APP-ANDROID`、`#ifdef H5`、`#ifdef MP-WEIXIN` 等）
 - 网络请求统一走 `servers/` 目录的 UTS 模块，不要在页面里直接写 `uni.request`
 - `unpackage/` 下仅 `unpackage/dist/build/web/` 被允许提交（用于 H5 部署），其余产物不进版本库
 - 样式变量统一放在 [uni.scss](uni.scss)
 
-## vapor（蒸汽模式）开发约束（权威指导）
+## 鸿蒙会话输入框踩坑记录
 
-> **权威文档**：https://doc.dcloud.net.cn/uni-app-x/app-vapor.html — 所有 vapor 相关决策以此为准。详细交接见 [docs/vapor/vapor-tech-debt.md](docs/vapor/vapor-tech-debt.md)（含 附 D 官方约束摘要）。
-> 条件编译：`// #ifdef VUE3-VAPOR` 是蒸汽模式专属条件。
+会话详情页主输入框的鸿蒙实现经过真机验证，后续修改时保留以下约束：
 
-**CSS（styleIsolation 2.0 强制）**：
-- 只支持**简单 class + 分组选择器**；后代 `.a .b`、复合 `.a.b`、伪类 `:last-child`/`:active` 等运行时**整条丢弃**（非警告）。SCSS 嵌套编译出的后代也会丢 → 反嵌套为顶层单类（BEM `.parent__child`）。
-- styleIsolation 默认 `isolated`（组件不受外部同名 class 影响）；`<script setup>` 内 `defineOptions({ styleIsolation: 'app' | 'app-and-page' })` 放开。需接收全局工具类/iconfont 的组件记得放开。
-- 不支持的值：`em`、`display:inline`、`%` font-size、`color:inherit`、`max-height:none/%`。
+- 鸿蒙原生 `<textarea>` 的 placeholder 样式和聚焦行为不稳定：通过 `placeholder-style` 设置透明度时，进入页面可能出现文案由浅变深；在输入框上覆盖普通 `<text>` 自绘 placeholder 时，即使键盘被拉起，也可能出现输入框没有真正获得焦点。不要再用透明度方案修 placeholder，也不要仅靠覆盖层点击事件修主输入框聚焦。
+- `APP-HARMONY` 的主输入框使用 [components/chat-message-editor/chat-message-editor.uvue](components/chat-message-editor/chat-message-editor.uvue) 封装 `<editor>`；Android、iOS、H5 等平台继续使用原 `<textarea>`。不要为统一代码而把鸿蒙实现改回 `<textarea>`。
+- `<editor>` 内容按纯文本处理：通过 `EditorContext.setContents` 写入 delta，通过 `UniEditorInputEvent.detail.text` 回传 `v-model`，避免把富文本 HTML 写入现有消息发送链路。
+- `<editor>` ready 后再创建 `EditorContext` 和处理聚焦。程序化聚焦要在 `nextTick` 后调用 `UniEditorElement.focus()`；只切换 `focus`/`focusRequest` 状态不足以保证鸿蒙真机获得焦点。
+- placeholder 使用固定颜色 `#b6b5c1`，不叠加 opacity。只有输入内容非空时才隐藏；聚焦空输入框时仍应显示。轮播文案的原有白纱动画继续由 `chat-input-veil` 实现，并保持遮罩层级高于输入内容且 `pointer-events: none`。
+- 输入框高度仍由 [pages/message/chat.uvue](pages/message/chat.uvue) 的行数计算控制，最多自然增长到 4 行；超过 4 行后固定高度，并由 `.ql-editor` 内部 `overflow-y: auto` 显示 3px 垂直滚动条。不要让 `<editor>` 自己无限撑高。
+- `<editor>` 在鸿蒙中由内层 web-view 渲染，字体、padding、placeholder 和滚动条样式需要在 ready 后注入到 `.ql-editor` / `.ql-editor.ql-blank::before`；只写组件外层 scoped CSS 无法稳定覆盖内部样式。
+- 当前协作约定：除非用户明确要求，不主动运行 HBuilderX、`pnpm uni:build` 或任何平台编译；默认只做静态检查（如 `git diff --check`）。
 
-**uvue 原生 API**：
-- **uvue 页面/纯 uts 文件不能用 `java.*`/`android.*` 原生 import**（含 `UTSAndroid`）→ 挪进 uts 插件（`uni_modules/*/utssdk/app-android/`，插件内可用原生 import）。
-- 第三方 `.ts`/`.uts`（lime-shared、uni-ai-x 等）也受此限 → 用 `#ifdef VUE3-VAPOR` 分支绕（vapor 下直接调/空实现，VDOM-APP 保留原逻辑）。
+## vapor（蒸汽模式）约束（仅 vapor 线适用）
 
-**组件**：
-- **布尔属性默认 `false`**（scroll-view `scroll-y`、swiper 等）→ 必须显式 `:scroll-y="true"`。
-- **list-view**：v-for 必须有 `:key`；list-item + list-view 同文件；第一个 v-for+`:key` 才回收，其余降级为 view（可能不滚）。scroll-view 更稳（无回收约束）。
-- **flatten**（view/text/image）：`<view flatten>` 不创建独立元素，有 css/事件限制。
-- 仅支持 uts 标准模式组件（native-view），不支持 uts 兼容模式。
+> 业务工程默认仍按主线 VDOM 流程开发；以下约束只在显式启用蒸汽模式（`NUWAX_VAPOR=1` / `#ifdef VUE3-VAPOR`）时生效。权威文档：https://doc.dcloud.net.cn/uni-app-x/app-vapor.html ；交接细节见 [docs/vapor/vapor-tech-debt.md](docs/vapor/vapor-tech-debt.md) 与 [docs/vapor/vapor-known-issues.md](docs/vapor/vapor-known-issues.md)。
 
-**编译目标**：bytecode（默认，5.11+，编译快）；manifest `uni-app-x: { vapor:true, styleIsolationVersion:"2", vapor-render-target:"bytecode" }`。
-
-**OS 版本**：Android 6.0+/target36，iOS 15+，鸿蒙 API 20+。
-
-**关键坑（实跑总结）**：
-- 独立离线 vapor APK 卡启动屏：运行时反射 `uni.<appid>.UniAppConfig` + `IndexKt.main` 引导，vapor 不生成这些 kt → 需 `configure_app.py generate_uni_app_config()` 生成 UniAppConfig（IndexKt/main 完整桥接待 DCloud 提供 vapor-runtime aar）。详见记忆 `vapor-uniappconfig-required`。
-- 自定义基座（HX「运行到自定义基座」）能跑（自动生成脚手架）；独立离线 APK 当前不行 → 用 HX 自定义基座或云打包验证业务。
-- 图标字体：svg-icon 已内联 `font-family`，但 `@font-face`（App.uvue @import iconfont.css）vapor 下可能不加载 → 必要时 `uni.loadFontFace()` 动态加载。
+- CSS（styleIsolation 2.0）只支持简单 class + 分组选择器；后代/复合/伪类选择器运行时整条丢弃（SCSS 嵌套编译出的后代同样会丢，需反嵌套为顶层单类）；`em`、`display:inline`、`%` font-size、`color:inherit`、`max-height:none/%` 不支持。
+- uvue 页面/纯 uts 文件不能用 `java.*`/`android.*` 原生 import（含 `UTSAndroid`）→ 挪进 uts 插件；第三方 `.ts`/`.uts`（lime-shared、uni-ai-x 等）受同样限制，用 `#ifdef VUE3-VAPOR` 分支绕开。
+- 布尔属性默认 `false`（如 scroll-view 须显式 `:scroll-y="true"`）；list-view 的 v-for 必须带 `:key`，滚动容器优先 scroll-view。
+- manifest 需 `uni-app-x: { vapor:true, styleIsolationVersion:"2", vapor-render-target:"bytecode" }`；独立离线 vapor APK 需 `configure_app.py` 的蒸汽模式专属处理（生成 UniAppConfig/IndexKt 引导，详见 docs/vapor/），自定义基座验证优先。

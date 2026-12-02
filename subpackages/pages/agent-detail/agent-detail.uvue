@@ -4,63 +4,106 @@
 	<chat-conversation-component ref="chatConversationComponentRef" />
 	<!-- #endif -->
 	<!-- #ifdef APP -->
-	<!-- App 端：通过 web-view 内嵌 H5 同页（H5 侧渲染聊天组件），透传当前页 agentId / conversationId。
+	<!-- #ifdef APP-IOS -->
+	<!-- iOS：聊天已迁至首页常驻 web-view 壳（resident-chat-shell）。
+	     若仍有旧链接 navigateTo 本页，则转开常驻壳并回到首页 Tab，避免再创建/销毁 WKWebView。 -->
+	<view class="app-redirect-placeholder"></view>
+	<!-- #endif -->
+	<!-- #ifndef APP-IOS -->
+	<!-- App 端（Android / 鸿蒙）：离线 H5 容器（本地包优先、远程回退），透传当前页 agentId / conversationId。
 	     webview 全屏铺满（含状态栏/刘海区域），顶部刘海由内嵌 H5 的 custom-nav-bar 内部
 	     safety-zone 依据 URL fragment 注入的 statusBarHeight 自行占位（原生不再加 status-bar-spacer）。 -->
 	<view class="app-webview-root">
-		<web-view
-			id="agent-detail-webview"
-			class="webview-fill"
-			v-if="webViewAlive"
-			:src="agentDetailWebUrl"
-			@load="handleWebViewLoad"
+		<offline-h5-container
+			v-if="webViewAlive && offlineChatReady"
+			:request="offlineChatRequest"
+			:loading-text="t('Mobile.Page.loading')"
+			:error-text="t('Mobile.Link.openFailed')"
+			@context-ready="handleOfflineContextReady"
+			@document-load="handleWebViewLoad"
 			@message="handleWebViewMessage"
-			:bounces="false"
-			:android-nested-scroll="'none'"
-		/>
+				@title-change="handleOfflineTitleChange"
+			@title-bootstrap="handleOfflineTitleBootstrap"
+			@auth-required="handleOfflineAuthRequired"
+		>
+			<template #loading>
+				<chat-skeleton />
+			</template>
+		</offline-h5-container>
 		<!-- 不可见 sibling 占位（勿删）：Android 上页面仅有 web-view 单节点时走全屏原生层，
 		     createWebviewContext 拿不到 context，evalJS 注入失效；该占位使 web-view 保持普通节点模式。 -->
 		<view class="webview-node-placeholder" />
 	</view>
 	<!-- #endif -->
+	<!-- #endif -->
 </template>
 
 <script setup lang="uts">
+
 	import ChatConversationComponent from '@/subpackages/pages/chat-conversation-component/chat-conversation-component.uvue'
 	import { ref, onUnmounted, getCurrentInstance, type ComponentPublicInstance } from 'vue'
+	import { buildComposerKeyboardResolverScript } from "@/utils/composerKeyboardLayout"
 	import { getCurrentPageFullPath } from '@/utils/common'
 	import { onAddToFavorites, onShow, onHide, onShareAppMessage } from '@dcloudio/uni-app'
 	import { useI18n, emptyI18nParams } from '@/utils/i18n'
+	// #ifdef APP-IOS
+	// iOS：本页仅作旧链接兜底，转开首页常驻壳
+	import { onLoad } from '@dcloudio/uni-app'
+	import { openResidentChat } from '@/utils/residentChatShell'
+	import { readProjectChatType } from '@/utils/projectNameBootstrap.uts'
+	// #endif
 	// #ifdef APP
+	// #ifndef APP-IOS
 	import { onLoad, onBackPress } from '@dcloudio/uni-app'
+	import { createChatOfflineH5Request } from '@/utils/chatOfflineH5'
+	import { APP_FOREGROUND_EVENT, buildAppForegroundWebViewEvent } from '@/utils/appLifecycle.uts'
+	import { handleProjectOfflineH5AuthRequired, handleProjectOfflineH5TitleChange, handleProjectOfflineH5TitleBootstrap } from '@/components/offline-h5-container/offline-h5-project'
+	import { readProjectChatType } from '@/utils/projectNameBootstrap.uts'
 	import { getApiBaseUrl } from '@/constants/config'
 	import { ACCESS_TOKEN } from '@/constants/home.constants'
+	import { applyXClientTypeHeader } from '@/utils/appWebViewDetect'
 	import { getUploadFileAction } from '@/constants/common.constants'
-	import { getStatusBarHeight } from '@/utils/system.uts'
+	import { openExternalLinkPage, openInnerWebviewPage } from '@/utils/system.uts'
+	import { openNativeRepoLibraryPage } from '@/utils/repoLibraryLink.uts'
 	import { consumeLatestPendingOpenUiAction } from '@/utils/pendingOpenUiAction.uts'
+	import { consumePendingChatDraft, serializePendingChatDraft } from '@/utils/pendingChatDraft'
+	import {
+		acknowledgeAppNativePayResult,
+		beginAppNativePaySession,
+		checkActiveAppPayResult,
+		getStoredAppNativePayResult,
+		launchAppNativePayRedirect,
+		requestAppNativePayRedirect,
+		storeAppNativePayResult,
+	} from '@/subpackages/utils/paymentUtils.uts'
 	// App web-view 内嵌页原生语音：录音（RecorderManager + 流式 ASR 转写）与 TTS 播报
-	import { voiceStreamSpeaker } from '@/subpackages/utils/voice/voiceStreamSpeaker'
+	import { voiceStreamSpeaker } from '@/utils/voice/voiceStreamSpeaker'
 	import {
 		ttsWebSocketPlayer,
 		type TtsPlaybackState,
-	} from '@/subpackages/utils/voice/ttsWebSocketPlayer'
-	import { audioPlayerManager } from '@/subpackages/utils/voice/audioPlayerManager'
-	import { stopAllSpeechPlayback } from '@/subpackages/utils/voice/stopAllSpeechPlayback'
-	import { VoiceSettings } from '@/subpackages/utils/voice/voiceTypes'
+	} from '@/utils/voice/ttsWebSocketPlayer'
+	import { audioPlayerManager } from '@/utils/voice/audioPlayerManager'
+	import { stopAllSpeechPlayback } from '@/utils/voice/stopAllSpeechPlayback'
+	import { VoiceSettings } from '@/utils/voice/voiceTypes'
 	// 流式 ASR（与 TTS 同一套 WS 基建）：内嵌页录音走 PCM→WS 转写，不再 HTTP 上传音频文件
 	import {
 		asrWebSocketClient,
 		ASR_SAMPLE_RATE,
-	} from '@/subpackages/utils/voice/asrWebSocketClient'
-	import { streamLocalAudioFileToAsrFrom } from '@/subpackages/utils/voice/pcmStreamRecorder'
+	} from '@/utils/voice/asrWebSocketClient'
+	import { streamLocalAudioFileToAsrFrom } from '@/utils/voice/pcmStreamRecorder'
 	// 实时推流管道（边说边传）：VAD + 预滚 + packetizer + sentBytes
-	import { NativeStreamAsrPipeline } from '@/subpackages/utils/voice/nativeStreamAsrPipeline'
+	import { NativeStreamAsrPipeline } from '@/utils/voice/nativeStreamAsrPipeline'
 	// 文件树「下载全部」：内嵌 H5 改走原生下载（下载到系统公共目录）
 	import { downloadFileInApp } from '@/subpackages/utils/fileTree'
+	import { savePreviewImageToAlbumInApp } from '@/utils/appWebViewImagePreview.uts'
+	// #ifdef APP-ANDROID
+	import { resolveAndroidProtectedImageRedirect } from '@/utils/androidProtectedImageRedirect.uts'
+	// #endif
 	// Android 内嵌 H5 字体放大修复：强制 webview textZoom = 100%
 	import { fixAppWebviewTextZoom } from '@/subpackages/utils/webviewTextZoom'
 	// App 三端原生录音：StreamPcmRecorder（原生采集 + 写文件 + 实时帧转发，边说边传 ASR）
 	import { StreamPcmRecorder } from '@/uni_modules/nuwax-stream-pcm-player'
+	// #endif
 	// #endif
 	// #ifdef APP-HARMONY
 	// 鸿蒙专属：录音权限被永久拒绝时跳转应用权限设置页
@@ -72,10 +115,15 @@
 
 	const { t: tFn } = useI18n()
 	const t = (key: string): string => tFn(key, emptyI18nParams(), "")
+	// 分享标题兜底（MP 分享/收藏用）
+	const name = t('Mobile.Common.appName')
 
 	// #ifdef APP
-	/** App 端 web-view 加载的 H5 同页地址，形如 {API_BASE_URL}/m/#/subpackages/pages/agent-detail/agent-detail?id=xxx&conversationId=yyy&accessToken=xxx */
-	const agentDetailWebUrl = ref<string>("")
+	// #ifndef APP-IOS
+	/** App 端离线容器请求（本地包优先、远程回退），形如 chat:<agentId>:<conversationId>；
+	 *  onLoad 组装完成后 offlineChatReady 置 true 才挂容器，避免空请求开出无效地址。 */
+	const offlineChatRequest = ref<UTSJSONObject>({})
+	const offlineChatReady = ref<boolean>(false)
 	/** iOS 26 WKWebView 释放竞态缓解：退出页面前先卸载 web-view 节点（v-if），
 	 *  延时后再执行真实导航，把 webview 销毁从页面栈 pop 的关键路径上摘出来。 */
 	const webViewAlive = ref<boolean>(true)
@@ -93,6 +141,11 @@
 	let latestInjectedKeyboardHeight: number = 0
 	/** 底部手势条/导航条高度（safeAreaInsets.bottom）：onKeyboardHeightChange 兜底值归一化为完整 IME 时使用 */
 	let latestInjectedSafeAreaBottom: number = 0
+	/** 防止多次 onShow 并发核对同一笔支付订单。 */
+	let nativePayResultChecking: boolean = false
+	/** 首页创建会话后的首条消息；原生 storage 与内嵌 H5 隔离，需显式桥接并等 ACK。 */
+	let pendingChatDraftJson: string = ""
+	let pendingChatDraftConversationId: number = 0
 
 	/**
 	 * 直接读 WindowInsets 的 IME 高度（device px → css px）。
@@ -154,28 +207,20 @@
 	}
 
 	/**
-	 * 读取 Android 底部手势条/导航条高度（safe-area-inset-bottom）。
-	 * 全屏 webview 下 H5 无法可靠读取（env() 通常为 0），由原生侧读取并注入。
-	 */
-	function readAndroidSafeAreaBottom(): number {
-		return readNativeSafeAreaBottom()
-	}
-
-	/**
-	 * 幂等注入脚本：uni.webview JSSDK（网页 → 原生 postMessage 桥）+ ticket cookie
+	 * 幂等注入脚本：uni.webview JSSDK（网页 → 原生 postMessage 桥）
 	 * + localStorage 的 ACCESS_TOKEN + 内嵌标记方法。
+	 * App 内嵌聊天用 token 鉴权，不写 ticket cookie。
 	 * JSSDK 与既有 uni-app H5 运行时会合并（保留现有 uni 全局），仅内嵌 App web-view 时生效。
 	 * 脚本随 H5 构建发布在 static/ 下（相对路径 ./static/... 按文档 base 解析，
 	 * 部署在 /m/ 或根路径都能命中），不依赖线上 nginx 根 /static/ 目录。
 	 */
 	function buildBridgeCode(tokenLiteral: string): string {
-		return `try{if(!window.uni||!uni.webView){var s=document.createElement('script');s.src='./static/uni.webview.1.5.5.js';document.head.appendChild(s);}}catch(e){}try{document.cookie='ticket='+${tokenLiteral}+'; path=/';}catch(e){} try{localStorage.setItem('ACCESS_TOKEN',${tokenLiteral});}catch(e){} window.__nuwaxSetAppEmbedded && window.__nuwaxSetAppEmbedded();`
+		return `try{if(!window.uni||!uni.webView){var s=document.createElement('script');s.src='./static/uni.webview.1.5.5.js';document.head.appendChild(s);}}catch(e){}try{localStorage.setItem('ACCESS_TOKEN',${tokenLiteral});}catch(e){} window.__nuwaxSetAppEmbedded && window.__nuwaxSetAppEmbedded();`
 	}
 
 	/**
 	 * 生成键盘高度注入脚本（字符串拼接，避免 UTS 模板字符串误解析 {}）。
-	 * @param withDomFix iOS/鸿蒙为 true 时：安装 focus 跟手抬升 + 用桥接终值校正；
-	 *   桥接轮询传 false（仍安装 focus 预测逻辑，但不按终值改 cover，避免刷屏）。
+	 * @param withDomFix 鸿蒙的既有兼容修正；iOS 只传键盘信息，由 H5 负责布局。
 	 */
 	function buildKeyboardHeightInjectCode(
 		h: number,
@@ -184,6 +229,7 @@
 	): string {
 		const heightNum = `${Math.round(h)}`
 		const safeBottomNum = `${Math.round(safeBottom)}`
+		// #ifdef APP-HARMONY
 		let cachedLastH = 0
 		try {
 			const raw = uni.getStorageSync("NUWAX_KB_LAST_H")
@@ -200,6 +246,7 @@
 			cachedLastH = latestInjectedKeyboardHeight
 		}
 		const cachedLastNum = `${Math.round(cachedLastH)}`
+		// #endif
 		let platform = "unknown"
 		// #ifdef APP-ANDROID
 		platform = "android"
@@ -230,7 +277,10 @@
 			platform +
 			"'}}));}catch(e){}"
 
-		// #ifdef APP-IOS || APP-HARMONY
+		// #ifndef APP-IOS
+		code = code + buildComposerKeyboardResolverScript()
+		// #endif
+		// #ifdef APP-HARMONY
 		// 首次：无缓存时系统可能先 pan（整页跟键盘），桥接终值再垫 cover →「底部晚出现」。
 		// 再次：有 LastH，focusin 立刻抬 cover+锁滚，不再依赖系统 pan。
 		// 此处：尽早恢复 LastH；桥接终值若 cover 仍为 0 则瞬间校正（禁止晚到的 0→h 动画）。
@@ -240,7 +290,8 @@
 			cachedLastNum +
 			">0){window.__nuwaxKbLastH=" +
 			cachedLastNum +
-			";}window.__nuwaxKbDefaultH=Math.max(300,Math.round((window.innerHeight||700)*0.475));window.__nuwaxKbPersistLast=function(h){try{if(h>0){window.__nuwaxKbLastH=h;localStorage.setItem('__nuwaxKbLastH',''+Math.round(h));}}catch(_p){}};window.__nuwaxKbResolveCover=function(h){try{if(!(h>0))return 0;var plat=window.__nuwaxKbPlatform||'';if(plat!=='harmony'&&plat!=='ios')return h;var top=0;var vv=window.visualViewport;if(vv&&vv.offsetTop!=null&&vv.offsetTop>2)top=vv.offsetTop;if(top>2){var next=h-top;return next>2?Math.round(next):0;}return h;}catch(_rc){return h>0?h:0;}};window.__nuwaxKbApplyCover=function(h,anim){try{var cover=window.__nuwaxKbResolveCover?window.__nuwaxKbResolveCover(h):(h>0?h:0);var covers=document.querySelectorAll('.keyboard-cover');for(var i=0;i<covers.length;i++){covers[i].style.setProperty('transition','none','important');covers[i].style.setProperty('transform','none','important');covers[i].style.setProperty('height',(cover>0?cover:0)+'px','important');}}catch(_a){}};window.__nuwaxKbSyncCoverFromVv=function(){try{var ih=window.__nuwaxKeyboardHeight||0;if(window.__nuwaxKbApplyCover)window.__nuwaxKbApplyCover(ih,false);}catch(_sv){}};window.__nuwaxKbSyncNav=function(){try{var navs=document.querySelectorAll('.layout-fixed');for(var j=0;j<navs.length;j++){navs[j].style.setProperty('transition','none','important');navs[j].style.top='0px';navs[j].style.setProperty('transform','none','important');}}catch(_n){}};window.__nuwaxKbCoverCur=function(){try{var c=document.querySelector('.keyboard-cover');return c?c.getBoundingClientRect().height:0;}catch(_c){return 0;}};window.__nuwaxKbLockDoc=function(){try{var html=document.documentElement;var body=document.body;if(html)html.style.overflow='hidden';if(body)body.style.overflow='hidden';if(window.__nuwaxKbLockScroll)window.__nuwaxKbLockScroll();}catch(_l){}};window.__nuwaxKbDispatch=function(h){try{window.__nuwaxKeyboardHeight=h;window.dispatchEvent(new CustomEvent('nuwax:keyboardHeightChange',{detail:{height:h,safeAreaBottom:window.__nuwaxSafeAreaBottom||0,platform:window.__nuwaxKbPlatform||'ios'}}));}catch(_d){}};window.__nuwaxKbUnlockPage=function(){try{if(window.__nuwaxKbUnlockTimer){clearTimeout(window.__nuwaxKbUnlockTimer);window.__nuwaxKbUnlockTimer=0;}window.__nuwaxKbFocusLock=false;var html=document.documentElement;var body=document.body;if(html){html.style.overflow='';html.style.height='';html.style.position='';}if(body){body.style.overflow='';body.style.position='';body.style.width='';body.style.top='';body.style.left='';body.style.height='';body.style.bottom='';}var covers=document.querySelectorAll('.keyboard-cover');for(var i=0;i<covers.length;i++){covers[i].style.transition='';covers[i].style.removeProperty('height');}var navs=document.querySelectorAll('.layout-fixed');for(var j=0;j<navs.length;j++){navs[j].style.transform='';navs[j].style.top='';}try{window.scrollTo(0,0);}catch(_s){}try{window.dispatchEvent(new Event('resize'));}catch(_r){}}catch(_u){}};window.__nuwaxKbPredictOpen=function(){try{if(window.__nuwaxKbUnlockTimer){clearTimeout(window.__nuwaxKbUnlockTimer);window.__nuwaxKbUnlockTimer=0;}window.__nuwaxKbFocusLock=true;var target=window.__nuwaxKbLastH>0?window.__nuwaxKbLastH:window.__nuwaxKbDefaultH;window.__nuwaxKbDomH=target;window.__nuwaxKbLockDoc();window.__nuwaxKbApplyCover(target,true);window.__nuwaxKbDispatch(target);var n=0;var tick=function(){if(window.__nuwaxKbLockScroll)window.__nuwaxKbLockScroll();if(window.__nuwaxKbSyncNav)window.__nuwaxKbSyncNav();if(++n<30)requestAnimationFrame(tick);};requestAnimationFrame(tick);}catch(_o){}};window.__nuwaxKbPredictClose=function(){try{window.__nuwaxKbFocusLock=false;window.__nuwaxKbDomH=0;window.__nuwaxKbApplyCover(0,true);window.__nuwaxKbDispatch(0);if(window.__nuwaxKbUnlockTimer)clearTimeout(window.__nuwaxKbUnlockTimer);window.__nuwaxKbUnlockTimer=setTimeout(function(){window.__nuwaxKbUnlockTimer=0;if((window.__nuwaxKeyboardHeight||0)>0)return;if(window.__nuwaxKbUnlockPage)window.__nuwaxKbUnlockPage();},280);}catch(_c){}};if(!window.__nuwaxKbLockInstalled){window.__nuwaxKbLockInstalled=true;window.__nuwaxKbLockScroll=function(){if((window.__nuwaxKeyboardHeight||0)<=0&&window.__nuwaxKbFocusLock!=true)return;try{if(window.scrollY)window.scrollTo(0,0);var de=document.documentElement;if(de)de.scrollTop=0;var b=document.body;if(b)b.scrollTop=0;}catch(_l){}};window.addEventListener('scroll',window.__nuwaxKbLockScroll,true);if(window.visualViewport){window.visualViewport.addEventListener('scroll',window.__nuwaxKbLockScroll);window.visualViewport.addEventListener('resize',function(){if(window.__nuwaxKbLockScroll)window.__nuwaxKbLockScroll();if(window.__nuwaxKbSyncCoverFromVv)window.__nuwaxKbSyncCoverFromVv();if(window.__nuwaxKbSyncNav)window.__nuwaxKbSyncNav();});}document.addEventListener('focusin',function(ev){try{var t=ev&&ev.target;var tag=t&&t.tagName?(''+t.tagName).toLowerCase():'';if(tag!=='textarea'&&tag!=='input')return;if(window.__nuwaxKbPredictOpen)window.__nuwaxKbPredictOpen();}catch(_f){}},true);document.addEventListener('focusout',function(){try{setTimeout(function(){var a=document.activeElement;var tag=a&&a.tagName?(''+a.tagName).toLowerCase():'';if(tag==='textarea'||tag==='input')return;if(window.__nuwaxKbPredictClose)window.__nuwaxKbPredictClose();},30);}catch(_o){}},true);}}catch(_inst){}"
+			";}window.__nuwaxKbDefaultH=Math.max(300,Math.round((window.innerHeight||700)*0.475));window.__nuwaxKbPersistLast=function(h){try{if(h>0){window.__nuwaxKbLastH=h;localStorage.setItem('__nuwaxKbLastH',''+Math.round(h));}}catch(_p){}};window.__nuwaxKbApplyCover=function(h,anim){try{var cover=window.__nuwaxKbResolveCover?window.__nuwaxKbResolveCover(h):(h>0?h:0);var covers=document.querySelectorAll('.keyboard-cover');for(var i=0;i<covers.length;i++){covers[i].style.setProperty('transition','none','important');covers[i].style.setProperty('transform','none','important');covers[i].style.setProperty('height',(cover>0?cover:0)+'px','important');}}catch(_a){}};window.__nuwaxKbSyncCoverFromVv=function(){try{var ih=window.__nuwaxKeyboardHeight||0;if(window.__nuwaxKbApplyCover)window.__nuwaxKbApplyCover(ih,false);}catch(_sv){}};window.__nuwaxKbSyncNav=function(){try{var navs=document.querySelectorAll('.layout-fixed');for(var j=0;j<navs.length;j++){navs[j].style.setProperty('transition','none','important');navs[j].style.top='0px';navs[j].style.setProperty('transform','none','important');}}catch(_n){}};window.__nuwaxKbCoverCur=function(){try{var c=document.querySelector('.keyboard-cover');return c?c.getBoundingClientRect().height:0;}catch(_c){return 0;}};window.__nuwaxKbLockDoc=function(){try{var html=document.documentElement;var body=document.body;if(html)html.style.overflow='hidden';if(body)body.style.overflow='hidden';if(window.__nuwaxKbLockScroll)window.__nuwaxKbLockScroll();}catch(_l){}};window.__nuwaxKbDispatch=function(h){try{window.__nuwaxKeyboardHeight=h;window.dispatchEvent(new CustomEvent('nuwax:keyboardHeightChange',{detail:{height:h,safeAreaBottom:window.__nuwaxSafeAreaBottom||0,platform:window.__nuwaxKbPlatform||'ios'}}));}catch(_d){}};window.__nuwaxKbUnlockPage=function(){try{if(window.__nuwaxKbUnlockTimer){clearTimeout(window.__nuwaxKbUnlockTimer);window.__nuwaxKbUnlockTimer=0;}window.__nuwaxKbFocusLock=false;var html=document.documentElement;var body=document.body;if(html){html.style.overflow='';html.style.height='';html.style.position='';}if(body){body.style.overflow='';body.style.position='';body.style.width='';body.style.top='';body.style.left='';body.style.height='';body.style.bottom='';}var covers=document.querySelectorAll('.keyboard-cover');for(var i=0;i<covers.length;i++){covers[i].style.transition='';covers[i].style.removeProperty('height');}var navs=document.querySelectorAll('.layout-fixed');for(var j=0;j<navs.length;j++){navs[j].style.transform='';navs[j].style.top='';}try{window.scrollTo(0,0);}catch(_s){}try{window.dispatchEvent(new Event('resize'));}catch(_r){}}catch(_u){}};window.__nuwaxKbPredictOpen=function(){};window.__nuwaxKbPredictClose=function(){try{window.__nuwaxKbFocusLock=false;window.__nuwaxKbDomH=0;window.__nuwaxKbApplyCover(0,true);window.__nuwaxKbDispatch(0);if(window.__nuwaxKbUnlockTimer)clearTimeout(window.__nuwaxKbUnlockTimer);window.__nuwaxKbUnlockTimer=setTimeout(function(){window.__nuwaxKbUnlockTimer=0;if((window.__nuwaxKeyboardHeight||0)>0)return;if(window.__nuwaxKbUnlockPage)window.__nuwaxKbUnlockPage();},280);}catch(_c){}};if(!window.__nuwaxKbLockInstalled){window.__nuwaxKbLockInstalled=true;window.__nuwaxKbLockScroll=function(){if((window.__nuwaxKeyboardHeight||0)<=0&&window.__nuwaxKbFocusLock!=true)return;try{if(window.scrollY)window.scrollTo(0,0);var de=document.documentElement;if(de)de.scrollTop=0;var b=document.body;if(b)b.scrollTop=0;}catch(_l){}};window.addEventListener('scroll',window.__nuwaxKbLockScroll,true);if(window.visualViewport){window.visualViewport.addEventListener('scroll',window.__nuwaxKbLockScroll);window.visualViewport.addEventListener('resize',function(){if(window.__nuwaxKbLockScroll)window.__nuwaxKbLockScroll();if(window.__nuwaxKbSyncCoverFromVv)window.__nuwaxKbSyncCoverFromVv();if(window.__nuwaxKbSyncNav)window.__nuwaxKbSyncNav();});}document.addEventListener('focusin',function(ev){try{var t=ev&&ev.target;var tag=t&&t.tagName?(''+t.tagName).toLowerCase():'';if(tag!=='textarea'&&tag!=='input'&&!(t&&t.isContentEditable))return;if(window.__nuwaxKbPredictOpen)window.__nuwaxKbPredictOpen();}catch(_f){}},true);}}catch(_inst){}"
+
 
 		if (withDomFix == true) {
 			// 终值校正：已跟手则微调；cover 仍为 0 说明首次未预测成功——瞬间贴齐，禁止晚到动画
@@ -255,6 +306,17 @@
 		// #endif
 		code = code + "})()"
 		return code
+	}
+
+	/** 首条消息不进 URL（避免正文暴露到路由日志），通过全局快照 + 事件交给内嵌 H5。 */
+	function buildPendingChatDraftInjectCode(): string {
+		if (pendingChatDraftJson.length == 0 || pendingChatDraftConversationId <= 0) {
+			return ""
+		}
+		const jsonLiteral = JSON.stringify(pendingChatDraftJson)
+		// 前一段 bridge/keyboard 脚本以 IIFE 结束但不保证带分号；这里必须主动分隔，
+		// 否则拼接后会变成 `})()try{...}`，WebView 直接报 Unexpected token 'try'。
+		return ";try{window.__nuwaxPendingChatDraft=" + jsonLiteral + ";window.dispatchEvent(new CustomEvent('nuwax:pendingChatDraft',{detail:{json:" + jsonLiteral + "}}));}catch(e){}"
 	}
 
 	/**
@@ -278,8 +340,8 @@
 		let ctx: WebviewContext | null = appWebViewBridgeContext
 		if (ctx == null) {
 			try {
-				// 官方示例传组件实例辅助平台绑定，避免创建 context 失败
-				ctx = uni.createWebviewContext("agent-detail-webview", instance?.proxy)
+				// 容器内 web-view 的 id；@context-ready 正常到达时已缓存，此处仅兜底
+				ctx = uni.createWebviewContext("offline-h5-webview", instance?.proxy)
 				appWebViewBridgeContext = ctx
 			} catch (e) {
 				return false
@@ -291,7 +353,21 @@
 		try {
 			// 注入轮询顺带补发键盘高度：@load 前键盘已弹起、事件早于 webview 就绪时，
 			// 高度先缓存在 latestInjectedKeyboardHeight，随桥脚本一起落到 H5。
-			ctx.evalJS(code + buildKeyboardHeightInjectCode(latestInjectedKeyboardHeight, latestInjectedSafeAreaBottom, false))
+			ctx.evalJS(code + buildKeyboardHeightInjectCode(latestInjectedKeyboardHeight, latestInjectedSafeAreaBottom, false) + buildPendingChatDraftInjectCode())
+			// 原生已拿到结算结果、但 H5 尚未 ACK：随 @load 注入窗口重复补发。
+			// ACK 到达后 storage 被清理，后续轮询自然停止重放。
+			const paySnapshot = getStoredAppNativePayResult()
+			if (paySnapshot != null) {
+				const requestId = paySnapshot["requestId"] != null ? `${paySnapshot["requestId"]}` : ""
+				const result = paySnapshot["result"] != null ? `${paySnapshot["result"]}` : ""
+				if (requestId.indexOf("app_pay_") == 0 && result.length > 0) {
+					const requestLiteral = JSON.stringify(requestId)
+					const resultLiteral = JSON.stringify(result)
+					ctx.evalJS(
+						`try{window.__nuwaxOnNativePayResult&&window.__nuwaxOnNativePayResult(${requestLiteral},${resultLiteral});}catch(e){}`,
+					)
+				}
+			}
 		} catch (e) {
 			// vapor：createWebviewContext 返回的 ctx 无 evalJS 方法（TypeError，见
 			// uni-ai-x/sdk/math-render.uts 同坑备注）→ 兜底走元素级 evalJS
@@ -319,9 +395,26 @@
 	 * 避免 Android 上加载期 evalJS 落在 about:blank / 中间文档、被后续导航丢弃
 	 * （此前自动注入失败根因）。短窗口 5s 覆盖 H5 异步分包延迟注册 __nuwaxSetAppEmbedded 的情况。
 	 */
+	/** 容器 web-view 上下文就绪：缓存供语音桥 evalJS 回传使用（替代按 id 创建） */
+	function handleOfflineContextReady(context: WebviewContext): void {
+		appWebViewBridgeContext = context
+	}
+
+	function handleOfflineAuthRequired(info: UTSJSONObject): void {
+		handleProjectOfflineH5AuthRequired(info)
+	}
+
+	function handleOfflineTitleBootstrap(info: UTSJSONObject): void {
+		handleProjectOfflineH5TitleBootstrap(info)
+	}
+
+	function handleOfflineTitleChange(info: UTSJSONObject): void {
+		handleProjectOfflineH5TitleChange(info)
+	}
+
 	function startAppWebViewBridge(): void {
-		// URL 尚未生成（onLoad 未执行 / 无 id 参数）时不启动
-		if (agentDetailWebUrl.value.length == 0) {
+		// 请求尚未生成（onLoad 未执行 / 无 id 参数）时不启动
+		if (offlineChatReady.value != true) {
 			return
 		}
 		// 幂等重启：@load 重复触发只重开窗口
@@ -357,7 +450,7 @@
 		try {
 			let ctx = appWebViewBridgeContext
 			if (ctx == null) {
-				ctx = uni.createWebviewContext("agent-detail-webview", instance?.proxy)
+				ctx = uni.createWebviewContext("offline-h5-webview", instance?.proxy)
 				appWebViewBridgeContext = ctx
 			}
 			if (ctx != null) {
@@ -380,34 +473,44 @@
 		evalBridgeJS(bridgeCode + buildKeyboardHeightInjectCode(h, latestInjectedSafeAreaBottom, true))
 	}
 
-	/** IME 高度短轮询（仅 Android 有实际逻辑；函数本身各端都声明，避免嵌套 ifdef 裁掉定义后闭包仍引用） */
+	/**
+	 * Android IME 高度独立监测。
+	 * 部分华为 / EMUI 设备键盘显示时不派发 uni.onKeyboardHeightChange，不能再由该事件启动兜底；
+	 * 页面存活期间直接轮询 WindowInsets，变化时才注入 H5，收起时也能可靠写回 0。
+	 */
 	let imePollTimer: number = 0
-	let imePollCount: number = 0
-	let imePollMax: number = 0
 	function pollImeHeightOnce(): void {
 		// #ifdef APP-ANDROID
 		try {
 			const v = readAndroidImeHeight()
-			if (v > imePollMax) {
-				imePollMax = v
+			if (Math.abs(v - latestInjectedKeyboardHeight) > 1) {
 				injectKeyboardHeightToH5(v)
 			}
-			imePollCount++
-			if (imePollCount < 5 && v > 0) {
-				imePollTimer = setTimeout((): void => {
-					pollImeHeightOnce()
-				}, 100) as number
-			} else {
-				imePollTimer = 0
-				imePollCount = 0
-				imePollMax = 0
-			}
+			const nextDelay = v > 0 ? 100 : 180
+			imePollTimer = setTimeout((): void => {
+				pollImeHeightOnce()
+			}, nextDelay) as number
 		} catch (_ePoll) {
-			imePollTimer = 0
-			imePollCount = 0
-			imePollMax = 0
+			imePollTimer = setTimeout((): void => {
+				pollImeHeightOnce()
+			}, 250) as number
 		}
 		// #endif
+	}
+
+	function startImeHeightMonitor(): void {
+		// #ifdef APP-ANDROID
+		if (imePollTimer == 0) {
+			pollImeHeightOnce()
+		}
+		// #endif
+	}
+
+	function stopImeHeightMonitor(): void {
+		if (imePollTimer != 0) {
+			clearTimeout(imePollTimer)
+			imePollTimer = 0
+		}
 	}
 
 	/**
@@ -426,14 +529,6 @@
 			if (imeCss > 0) {
 				h = imeCss
 				usedImeRead = true
-				// 键盘动画期间取值可能偏小：短轮询取动画结束后的完整 IME 高
-				imePollMax = imeCss
-				imePollCount = 0
-				if (imePollTimer == 0) {
-					imePollTimer = setTimeout((): void => {
-						pollImeHeightOnce()
-					}, 100) as number
-				}
 			}
 		} catch (_eIme) {
 			// ignore
@@ -456,7 +551,7 @@
 		}
 		// #ifdef APP-ANDROID
 		// 非 IME 直读路径（onKeyboardHeightChange 兜底）：高度不含底部安全区，补手势条
-		if (!usedImeRead) {
+		if (!usedImeRead && h > 0) {
 			try {
 				const sysInfo = uni.getSystemInfoSync()
 				const safeInset = sysInfo.safeAreaInsets
@@ -1836,6 +1931,7 @@
 		const token = uni.getStorageSync(ACCESS_TOKEN)
 		const header = new UTSJSONObject()
 		header["Authorization"] = `Bearer ${token}`
+		applyXClientTypeHeader(header)
 		const formData = new UTSJSONObject()
 		formData["type"] = "tmp"
 		const results: UTSJSONObject[] = []
@@ -2025,6 +2121,25 @@
 		// #endif
 	}
 
+	/** 预览图保存到相册：原生 downloadFile + saveImageToPhotosAlbum，结果回传 H5 */
+	function nativeSavePreviewImage(url: string): void {
+		// #ifdef APP
+		savePreviewImageToAlbumInApp(url).then(
+			() => {
+				evalBridgeJS(
+					`window.__onNativeDownloadResult && window.__onNativeDownloadResult(${jsonStringifyForBridge({ "success": true, "error": "" } as UTSJSONObject)})`,
+				)
+			},
+			(err: any) => {
+				const errMsg = readRecorderErrorMessage(err)
+				evalBridgeJS(
+					`window.__onNativeDownloadResult && window.__onNativeDownloadResult(${jsonStringifyForBridge({ "success": false, "error": errMsg } as UTSJSONObject)})`,
+				)
+			},
+		)
+		// #endif
+	}
+
 	/**
 	 * 原生 file-preview-page 提交 OpenUI 表单后 navigateBack → 本页 onShow。
 	 * 从原生 storage 消费续作消息，经 evalJS 注入内嵌 H5 的 __nuwaxOnOpenUiResume。
@@ -2044,6 +2159,100 @@
 
 	// ---- 消息分发 ----
 
+	function isEmbeddedNativePayRequestId(requestId: string): boolean {
+		return requestId.indexOf("app_pay_") == 0
+	}
+
+	/** 确认原生已持久化支付请求，使 H5 停止重发。 */
+	function notifyH5NativePayAccepted(requestId: string): void {
+		const literal = JSON.stringify(requestId)
+		evalBridgeJS(
+			`try{window.__nuwaxOnNativePayAccepted&&window.__nuwaxOnNativePayAccepted(${literal});}catch(e){}`,
+		)
+	}
+
+	/** 告知 H5 收银台参数已就位、即将切走：撤「支付处理中」遮罩、弹支付确认框。 */
+	function notifyH5NativePayLaunched(requestId: string): void {
+		const literal = JSON.stringify(requestId)
+		evalBridgeJS(
+			`try{window.__nuwaxOnNativePayLaunched&&window.__nuwaxOnNativePayLaunched(${literal});}catch(e){}`,
+		)
+	}
+
+	/** 将持久化的原生支付状态回传 H5；未收到 ACK 时会在 @load 注入窗口补发。 */
+	function notifyH5NativePayResult(requestId: string, result: string): void {
+		const requestLiteral = JSON.stringify(requestId)
+		const resultLiteral = JSON.stringify(result)
+		evalBridgeJS(
+			`try{window.__nuwaxOnNativePayResult&&window.__nuwaxOnNativePayResult(${requestLiteral},${resultLiteral});}catch(e){}`,
+		)
+	}
+
+	/** 确认原生已处理同步请求；即使当前没有结果，也让 H5 停止重试。 */
+	function notifyH5NativePaySyncComplete(consumerId: string): void {
+		const literal = JSON.stringify(consumerId)
+		evalBridgeJS(
+			`try{window.__nuwaxOnNativePaySyncComplete&&window.__nuwaxOnNativePaySyncComplete(${literal});}catch(e){}`,
+		)
+	}
+
+	/** 接收 H5 已选择的渠道；requestId 重发只确认，不重复拉起收银台。 */
+	async function handleNativePayRequest(
+		orderId: number,
+		requestId: string,
+		payChannel: string,
+	): Promise<void> {
+		const isNew = beginAppNativePaySession(orderId, requestId, payChannel)
+		notifyH5NativePayAccepted(requestId)
+		if (isNew != true) {
+			const stored = getStoredAppNativePayResult()
+			if (stored != null) {
+				const result = stored["result"] != null ? `${stored["result"]}` : ""
+				if (result.length > 0) {
+					notifyH5NativePayResult(requestId, result)
+				}
+			}
+			return
+		}
+		try {
+			// 两段式：先取收银台参数（H5 侧此时还压着「支付处理中」遮罩），
+			// 拿到后先通知 H5 撤遮罩、弹确认框，再真正切到第三方 App。
+			const redirectUrl = await requestAppNativePayRedirect(
+				orderId,
+				payChannel,
+				requestId,
+			)
+			notifyH5NativePayLaunched(requestId)
+			await launchAppNativePayRedirect(payChannel, redirectUrl)
+		} catch (error) {
+			console.error("[native-pay] launch failed", error)
+			storeAppNativePayResult(requestId, "failed")
+			notifyH5NativePayResult(requestId, "failed")
+		}
+	}
+
+	/** 从微信/支付宝回到 App 后核对服务端结算状态。 */
+	async function checkNativePayOnResume(): Promise<void> {
+		if (nativePayResultChecking == true) {
+			return
+		}
+		nativePayResultChecking = true
+		try {
+			const snapshot = await checkActiveAppPayResult()
+			if (snapshot != null) {
+				const requestId = snapshot["requestId"] != null ? `${snapshot["requestId"]}` : ""
+				const result = snapshot["result"] != null ? `${snapshot["result"]}` : ""
+				if (isEmbeddedNativePayRequestId(requestId) && result.length > 0) {
+					notifyH5NativePayResult(requestId, result)
+				}
+			}
+		} catch (error) {
+			console.warn("[native-pay] settlement check failed", error)
+		} finally {
+			nativePayResultChecking = false
+		}
+	}
+
 	/** web-view @message：分发原生语音指令（录音 / TTS）与媒体选择（拍照 / 相册 / 文件） */
 	/**
 	 * 返回首页的“优雅退出”：iOS 26 WKWebView 释放竞态缓解（2026-08-17 崩溃分析：
@@ -2056,12 +2265,41 @@
 		if (webViewAlive.value) {
 			webViewAlive.value = false
 			setTimeout(() => {
-				uni.switchTab({ url: "/pages/index/index" })
+				uni.navigateTo({ url: "/pages/index/index" })
 			}, 150)
 			return
 		}
 		// #endif
-		uni.switchTab({ url: "/pages/index/index" })
+		uni.navigateTo({ url: "/pages/index/index" })
+	}
+
+	/**
+	 * 「优雅 pop」：与 graceExitToHome 同源的 iOS 26 WKWebView 释放竞态缓解，
+	 * 区别是回到页面栈里真实的上一页（如系统消息列表），而不是无条件回首页。
+	 * 先卸载 web-view 再 navigateBack；二次进入 onBackPress 时 webViewAlive 已为 false，
+	 * 会直接放行给框架 pop，不会递归。
+	 */
+	function graceNavigateBack(): void {
+		// #ifdef APP-IOS
+		if (webViewAlive.value) {
+			webViewAlive.value = false
+			setTimeout(() => {
+				uni.navigateBack({
+					delta: 1,
+					fail: (_err: any | null) => {
+						graceExitToHome()
+					},
+				})
+			}, 150)
+			return
+		}
+		// #endif
+		uni.navigateBack({
+			delta: 1,
+			fail: (_err: any | null) => {
+				graceExitToHome()
+			},
+		})
 	}
 
 	/**
@@ -2097,13 +2335,8 @@
 					return
 				}
 			}
-			// 上一页是 Tab/列表等：pop 回去；失败则回首页
-			uni.navigateBack({
-				delta: 1,
-				fail: (_err: any | null) => {
-					graceExitToHome()
-				},
-			})
+			// 上一页是 Tab/列表等（如系统消息列表）：pop 回去；失败则回首页
+			graceNavigateBack()
 			return
 		}
 		graceExitToHome()
@@ -2115,6 +2348,59 @@
 			return
 		}
 		const type = `${msg["type"]}`
+		if (type == "pending-chat-draft-consumed") {
+			const raw = msg["conversationId"]
+			const conversationId = raw != null ? parseInt(`${raw}`) : 0
+			if (conversationId > 0 && conversationId == pendingChatDraftConversationId) {
+				pendingChatDraftJson = ""
+				pendingChatDraftConversationId = 0
+			}
+			return
+		}
+		if (type == "native-pay") {
+			const orderId = parseInt(`${msg["orderId"]}`)
+			const requestId = msg["requestId"] != null ? `${msg["requestId"]}` : ""
+			const payChannel = msg["payChannel"] != null ? `${msg["payChannel"]}` : ""
+			if (
+				!isNaN(orderId) &&
+				orderId > 0 &&
+				isEmbeddedNativePayRequestId(requestId) &&
+				(payChannel == "WxPay" || payChannel == "AliPay")
+			) {
+				handleNativePayRequest(orderId, requestId, payChannel).catch((): void => {})
+			} else {
+				if (requestId.length > 0) {
+					storeAppNativePayResult(requestId, "failed")
+					notifyH5NativePayResult(requestId, "failed")
+				}
+			}
+			return
+		}
+		if (type == "native-pay-result-ack") {
+			const requestId = msg["requestId"] != null ? `${msg["requestId"]}` : ""
+			if (isEmbeddedNativePayRequestId(requestId)) {
+				acknowledgeAppNativePayResult(requestId)
+			}
+			return
+		}
+		if (type == "native-pay-result-sync") {
+			const consumerId = msg["consumerId"] != null ? `${msg["consumerId"]}` : ""
+			const stored = getStoredAppNativePayResult()
+			let deliveredResult = false
+			if (stored != null) {
+				const requestId = stored["requestId"] != null ? `${stored["requestId"]}` : ""
+				const result = stored["result"] != null ? `${stored["result"]}` : ""
+				if (isEmbeddedNativePayRequestId(requestId) && result.length > 0) {
+					notifyH5NativePayResult(requestId, result)
+					deliveredResult = true
+				}
+			}
+			// 有结果时等待 H5 ACK；下一次同步确认 storage 已清理后再结束重试。
+			if (consumerId.length > 0 && deliveredResult != true) {
+				notifyH5NativePaySyncComplete(consumerId)
+			}
+			return
+		}
 		if (type == "record") {
 			const action = `${msg["action"]}`
 			if (action == "start") {
@@ -2158,7 +2444,29 @@
 				if (cId.length > 0) {
 					nativeDownloadAllFiles(cId)
 				}
+			} else if (action == "saveImage") {
+				const imageUrl = msg["url"] != null ? `${msg["url"]}` : ""
+				if (imageUrl.length > 0) {
+					nativeSavePreviewImage(imageUrl)
+				}
 			}
+			return
+		}
+		if (type == "protected-image-url") {
+			// #ifdef APP-ANDROID
+			const requestId = msg["requestId"] != null ? `${msg["requestId"]}` : ""
+			const imageUrl = msg["url"] != null ? `${msg["url"]}` : ""
+			if (requestId.length > 0 && imageUrl.length > 0) {
+				resolveAndroidProtectedImageRedirect(imageUrl).then(
+					(directUrl: string) => {
+						evalBridgeJS(`window.__nuwaxProtectedImageResult && window.__nuwaxProtectedImageResult(${jsonStringifyForBridge({ "requestId": requestId, "url": directUrl } as UTSJSONObject)})`)
+					},
+					(_error: any) => {
+						evalBridgeJS(`window.__nuwaxProtectedImageResult && window.__nuwaxProtectedImageResult(${jsonStringifyForBridge({ "requestId": requestId, "url": "" } as UTSJSONObject)})`)
+					},
+				)
+			}
+			// #endif
 			return
 		}
 		if (type == "app-exit") {
@@ -2169,6 +2477,31 @@
 		if (type == "app-nav-back") {
 			// H5 导航栏返回：原生侧安全 pop / 回首页（见 handleAppNavBackFromH5）
 			handleAppNavBackFromH5()
+			return
+		}
+		if (type == "app-open-external-link") {
+			const href = msg["url"] != null ? `${msg["url"]}` : ""
+			const title = msg["title"] != null ? `${msg["title"]}` : ""
+			// 消息页要求用站内 webview 页承载（对齐应用广场）；其它调用方不带该字段
+			const useInnerWebview = msg["useInnerWebview"] == true
+			if (href.length > 0) {
+				if (useInnerWebview) {
+					openInnerWebviewPage(href, title)
+				} else {
+					openExternalLinkPage(href, title)
+				}
+			}
+			return
+		}
+		if (type == "app-open-repo-link") {
+			// 内嵌 H5（含本地包）点资料库链接：必须开原生预览页，不能在包内再跳一层 H5
+			const href = msg["url"] != null ? `${msg["url"]}` : ""
+			const title = msg["title"] != null ? `${msg["title"]}` : ""
+			console.log(`[repo-link] agent-detail recv url=${href} title=${title}`)
+			if (href.length > 0) {
+				const opened = openNativeRepoLibraryPage(href, title)
+				console.log(`[repo-link] agent-detail navigate=${opened}`)
+			}
 			return
 		}
 		if (type == "popup-back") {
@@ -2256,9 +2589,12 @@
 			return true
 		}
 		// #ifdef APP-IOS
-		// iOS 26 WKWebView 释放竞态缓解：退出聊天壳回首页时先优雅卸载再延时 switchTab
+		// iOS 26 WKWebView 释放竞态缓解：先优雅卸载 webview 再导航。
+		// 注意 onBackPress 对 uni.navigateBack 同样会触发，这里必须 pop 回栈里真实的上一页，
+		// 不能无条件 switchTab 回首页 —— 否则从系统消息列表进来的会话，返回会落到首页
+		// （Android 无此分支，直接 return false 交给框架 pop，所以只有 iOS 有该问题）。
 		if (webViewAlive.value) {
-			graceExitToHome()
+			graceNavigateBack()
 			return true
 		}
 		// #endif
@@ -2269,43 +2605,84 @@
 		const optionsObj = options as UTSJSONObject
 		const idRaw = optionsObj["id"]
 		const convRaw = optionsObj["conversationId"]
-		const agentId = idRaw != null ? `${idRaw}` : ""
-		if (agentId.length == 0) {
+		const id = idRaw != null ? `${idRaw}` : ""
+		if (id.length == 0) {
 			return
 		}
-
-		// H5 同页基准地址：{API_BASE_URL}/m/#/...（APP 端 getApiBaseUrl 恒为绝对域名，
-		// 见 constants/config.uts；H5 部署在 /m/ 下走 hash 路由）
-		let webUrl = `${getApiBaseUrl()}/m/#/subpackages/pages/agent-detail/agent-detail?id=${agentId}`
 		const conversationId = convRaw != null ? `${convRaw}` : ""
-		if (conversationId.length > 0) {
-			webUrl = `${webUrl}&conversationId=${conversationId}`
+		// 首页草稿在原生 runtime；详情内容在内嵌 H5。进入壳时先消费并保留到 H5 ACK。
+		pendingChatDraftJson = ""
+		pendingChatDraftConversationId = 0
+		const agentIdNum = parseInt(id)
+		const conversationIdNum = conversationId.length > 0 ? parseInt(conversationId) : 0
+		if (agentIdNum > 0 && conversationIdNum > 0) {
+			const pendingDraft = consumePendingChatDraft(conversationIdNum, agentIdNum)
+			if (pendingDraft != null) {
+				console.log(`[pending-chat-draft] native-consumed conversationId=${conversationIdNum} toolCount=${pendingDraft.selectedComponents.length}`)
+				const serialized = serializePendingChatDraft(pendingDraft)
+				if (serialized.length > 0) {
+					pendingChatDraftJson = serialized
+					pendingChatDraftConversationId = conversationIdNum
+				}
+			}
 		}
-		// 状态栏（刘海）高度注入：webview 全屏铺满后顶部刘海区域由 H5 内部导航栏处理，
-		// 此参数供内嵌 H5 的 custom-nav-bar safety-zone 在页面内做状态栏占位（见 getEmbeddedStatusBarHeight）。
-		webUrl = `${webUrl}&statusBarHeight=${getStatusBarHeight()}`
-		// URL 参数兜底透传登录态：追加到 hash fragment（# 后内容仅客户端可见，不会随 HTTP 请求发往服务端）。
-		// H5 侧聊天组件 onLoad 读取并写入 storage / ticket cookie。
-		// 与 @load evalJS 注入互为备份：任一成功即可完成登录态透传（脚本幂等，重复无副作用）。
-		const tokenRaw = uni.getStorageSync(ACCESS_TOKEN)
-		const accessToken = tokenRaw != null ? `${tokenRaw}` : ""
-		if (accessToken.length > 0) {
-			webUrl = `${webUrl}&accessToken=${encodeURIComponent(accessToken)}`
-		}
-		agentDetailWebUrl.value = webUrl
-		// 诊断：最终交给 web-view 的 H5 同页地址（排查内嵌页不渲染时先看这里）
-		console.log(`[AgentDetailWebView] 页面地址 ${webUrl}`)
+		// 离线容器请求：本地包优先、远程 /m/ 回退。路由参数（statusBarHeight / appEmbedded /
+		// accessToken、apiBase）由 chatOfflineH5 与 projectOfflineH5 统一组装，与 iOS 常驻壳同一套协议。
+		const pType = readProjectChatType(optionsObj)
+		latestInjectedSafeAreaBottom = readNativeSafeAreaBottom()
+		offlineChatRequest.value = createChatOfflineH5Request(id, conversationId, pType, latestInjectedSafeAreaBottom)
+		offlineChatReady.value = true
 		// 尽早复位 webview textZoom：webview 挂载后立刻生效，避免 H5 首帧以放大字号渲染
 		fixAppWebviewTextZoom()
 		// 键盘高度桥：系统键盘高度 → 内嵌 H5（幂等注册，onUnmounted 注销）
 		// Android / iOS / 鸿蒙均注入：H5 keyboard-cover 抬升输入区，避免系统 pan 把固定导航顶出屏。
-		// #ifdef APP-ANDROID
-		// 先算一次底部手势条高度，随注入轮询落到 H5（@load 前键盘已弹起时也带得上）
-		latestInjectedSafeAreaBottom = readAndroidSafeAreaBottom()
-		// #endif
+		// 底部安全区已随 URL 交给 H5 首帧，后续桥注入继续同步键盘状态。
 		if (appKeyboardHeightListenerId == 0) {
 			appKeyboardHeightListenerId = uni.onKeyboardHeightChange(onAppKeyboardHeightChangeForWebView)
 		}
+		// 华为 / EMUI 可能完全不触发 onKeyboardHeightChange；WindowInsets 监测必须独立启动。
+		startImeHeightMonitor()
+	})
+	// #endif
+	// #endif
+
+	// #ifdef APP-IOS
+	// iOS：旧链接兜底 → 转开首页常驻壳（若仍在首页则 emit，否则内部 switchTab 回首页）。
+	// 禁止在本页再 switchTab（Android 会 NPE），统一交给 openResidentChat。
+	onLoad((options: any) => {
+		const optionsObj = options as UTSJSONObject
+		const idRaw = optionsObj['id']
+		const convRaw = optionsObj['conversationId']
+		const idText = idRaw != null ? `${idRaw}` : ''
+		if (idText.length == 0) {
+			uni.navigateTo({ url: '/pages/index/index' })
+			return
+		}
+		let idNum = 0
+		try {
+			idNum = parseInt(idText)
+			if (idNum != idNum) {
+				idNum = 0
+			}
+		} catch (_e) {
+			idNum = 0
+		}
+		if (idNum <= 0) {
+			uni.navigateTo({ url: '/pages/index/index' })
+			return
+		}
+		let conversationId: number | null = null
+		if (convRaw != null && `${convRaw}`.length > 0) {
+			try {
+				const c = parseInt(`${convRaw}`)
+				if (c == c && c > 0) {
+					conversationId = c
+				}
+			} catch (_eConv) {
+				conversationId = null
+			}
+		}
+		openResidentChat(idNum, conversationId, readProjectChatType(optionsObj))
 	})
 	// #endif
 
@@ -2319,20 +2696,28 @@
 		proxy.$callMethod(methodName)
 	}
 
+	// #ifdef APP-ANDROID || APP-HARMONY
+	function onAppForeground(hiddenAt: any): void {
+		if (webViewAlive.value && offlineChatReady.value && typeof hiddenAt == 'number') {
+			evalBridgeJS(buildAppForegroundWebViewEvent(hiddenAt as number))
+		}
+	}
+	uni.$on(APP_FOREGROUND_EVENT, onAppForeground)
+	// #endif
+
 	onShow(() => {
 		// #ifdef APP
+		// #ifndef APP-IOS
+		startImeHeightMonitor()
+		// 微信/支付宝返回前台：以服务端结算状态为准，并把结果回传内嵌 H5。
+		checkNativePayOnResume().catch((): void => {})
 		// 从原生 OpenUI 预览返回：把暂存续作注入内嵌 H5（须在 callChatMethod 之前，
 		// App 壳无原生 chat 组件，triggerResume 对内嵌场景无效）
 		deliverPendingOpenUiResumeToH5()
 		// #endif
-		// #ifdef APP-IOS
-		// 预热 AVAudioSession：把冷启动 deactivate/自惹中断提前打完，按下后只 start engine
-		try {
-			ensureNativeRecorder().prepareSession()
-		} catch (_eWarm) {
-			// ignore
-		}
 		// #endif
+		// 注：AVAudioSession 预热（ensureNativeRecorder().prepareSession）已迁至
+		// 常驻壳（iOS）统一处理；Android / 鸿蒙本就不编译该方法（仅 iOS 插件提供）。
         // #ifndef MP-WEIXIN
         callChatMethod("triggerResume")
         // #endif
@@ -2346,6 +2731,11 @@
         // #endif
 	})
 	onHide(() => {
+		// #ifdef APP
+		// #ifndef APP-IOS
+		stopImeHeightMonitor()
+		// #endif
+		// #endif
         // #ifndef MP-WEIXIN
         callChatMethod("triggerHide")
         // #endif
@@ -2359,7 +2749,11 @@
 	})
 
 	onUnmounted(() => {
+		// #ifdef APP-ANDROID || APP-HARMONY
+		uni.$off(APP_FOREGROUND_EVENT, onAppForeground)
+		// #endif
 		// #ifdef APP
+		// #ifndef APP-IOS
 		// 离开页面即停止注入短轮询，避免对已销毁的 webview 继续 evalJS
 		if (appWebViewBridgeTimer != 0) {
 			clearInterval(appWebViewBridgeTimer)
@@ -2375,10 +2769,7 @@
 			appKeyboardHeightListenerId = 0
 		}
 		// 停掉 IME 高度短轮询（变量各端均有；仅 Android 会真正启动）
-		if (imePollTimer != 0) {
-			clearTimeout(imePollTimer)
-			imePollTimer = 0
-		}
+		stopImeHeightMonitor()
 		// 停掉原生语音：断开 TTS 状态订阅并停止播报/录音，避免残留播放与监听
 		if (nativeTtsStateListenerId != 0) {
 			try {
@@ -2434,6 +2825,7 @@
 		} catch (_eDis) {
 			// ignore
 		}
+		// #endif
 		// #endif
 		/**
 		 * 事件监听, 刷新首页，重新请求我的收藏数据
@@ -2491,5 +2883,12 @@
 		height: 1px;
 		opacity: 0;
 		pointer-events: none;
+	}
+
+	/* iOS 旧链接兜底占位：本页仅作中转，无可见内容 */
+	.app-redirect-placeholder {
+		width: 1px;
+		height: 1px;
+		opacity: 0;
 	}
 </style>

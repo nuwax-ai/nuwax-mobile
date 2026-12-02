@@ -7,12 +7,18 @@
     >
       <!-- 微信安全区 -->
       <safety-zone v-if="hasSafetyZone"></safety-zone>
-      <view :class="['nav-bar', leftWide == true ? 'nav-bar-left-wide' : '']">
+      <view
+        :class="[
+          'nav-bar',
+          leftWide == true ? 'nav-bar-left-wide' : '',
+          displaySubtitle.length > 0 ? 'nav-bar-stacked' : '',
+        ]"
+      >
         <!-- 左侧菜单按钮 -->
         <view :class="['left-box', titleAlign == 'left' ? 'left-box-compact' : '', leftWide == true ? 'left-box-wide' : '']">
           <view class="menu-btn">
             <view v-if="showBack" class="back-btn" @click="onBackClick">
-              <svg-icon name="icon-a-Chevronleft" size="44" />
+              <svg-icon name="icon-a-Chevronleft" size="22" unit="px" />
             </view>
             <slot name="left"></slot>
           </view>
@@ -20,11 +26,18 @@
 
         <!-- 中间 logo + 名称 -->
         <view :class="leftWide == true ? 'logo-wrap-hidden' : 'logo-wrap'">
-          <view class="title-box" :class="titleAlign == 'left' ? 'title-box-left' : ''">
+          <view
+            class="title-box"
+            :class="[
+              titleAlign == 'left' ? 'title-box-left' : '',
+              displaySubtitle.length > 0 ? 'title-box-stacked' : '',
+            ]"
+          >
             <!-- 图标 -->
             <view class="logo" v-if="icon != null && icon != ''">
               <image
                 v-if="currentIcon.length > 0"
+                :key="currentIcon"
                 class="logo__image"
                 :src="currentIcon"
                 mode="aspectFill"
@@ -32,8 +45,19 @@
                 @error="handleImageError"
               ></image>
             </view>
-            <!-- 标题 -->
+            <!-- 标题。有副标题时上下两行：标题在上，副标题在下。 -->
             <text
+              v-if="displaySubtitle.length > 0"
+              class="title text-ellipsis title-stacked"
+              >{{ displayTitle }}</text
+            >
+            <text
+              v-if="displaySubtitle.length > 0"
+              class="subtitle text-ellipsis"
+              >{{ displaySubtitle }}</text
+            >
+            <text
+              v-if="displaySubtitle.length == 0"
               class="title text-ellipsis"
               :class="[icon != null && icon != '' ? 'title-exist-icon' : 'title-no-icon', titleAlign == 'left' ? 'title-text-left' : '']"
               >{{ displayTitle }}</text
@@ -79,8 +103,9 @@ import { computed, ref, watch, onMounted, onUnmounted } from "vue";
 import { chatService } from "@/utils/chatService";
 import agentImage from "@/static/assets/agent_image.png";
 import { translateText, t as translateFn, emptyI18nParams } from "@/utils/i18n";
-import { isAppWebViewEmbedded } from "@/utils/system.uts";
-import { resolveAppSvgUrl } from "@/utils/remoteSvgImage";
+import { isAppWebViewEmbedded, isIosAppWebView } from "@/utils/appWebViewDetect";
+import { resolveDisplayImageUrl } from "@/utils/remoteSvgImage";
+import { isAuthProtectedFileUrl } from "@/utils/authProtectedFileUrl";
 import {
   dumpKeyboardDiag,
   resolveNavKeyboardOffset,
@@ -94,6 +119,8 @@ const clientRect = uni.getMenuButtonBoundingClientRect();
 
 const props = defineProps({
   title: String,
+  /** 标题下方的第二行。为空时标题仍单行垂直居中。 */
+  subtitle: String,
   icon: String,
   showBack: Boolean,
   className: String,
@@ -111,6 +138,10 @@ const emit = defineEmits(["back"]);
 
 const displayTitle = computed<string>(() => {
   return translateText(props.title != null ? props.title : "");
+});
+
+const displaySubtitle = computed<string>(() => {
+  return props.subtitle != null ? props.subtitle : "";
 });
 
 // #ifdef H5 || WEB
@@ -222,9 +253,27 @@ const layoutStyle = computed((): UTSJSONObject => {
 
 // 当前显示的图标（用于处理加载失败时使用默认图片）
 // App 端 <image> 渲染远程 SVG 时按声明尺寸 1:1 光栅化，CSS 宽高/mode 缩放失效（显示为裁切或过小），
-// 需按容器尺寸走 resolveAppSvgUrl 解析为 data URL（H5/小程序原样透传，不产生额外请求）。
-// 尺寸取 .logo 容器 64rpx × .image 的 106%（overscan）≈ 68rpx，保证 1:1 绘制正好铺满。
-const NAV_ICON_RPX = 68;
+// 需按容器尺寸解析为 data URL；/api/f/ 图片还需先经鉴权解析为可展示的地址。
+// 尺寸取 .logo 容器 32px × .image 的 106%（overscan）≈ 34px，保证 1:1 绘制正好铺满。
+const NAV_ICON_PX = 34;
+
+/**
+ * App 端 SVG 光栅化接口按 rpx 口径换算物理像素（×windowWidth/750）。
+ * 本组件尺寸是 px 口径，须折回 rpx 等价值（cssPx × 750/windowWidth），
+ * 保证光栅尺寸与 32px 盒一致——否则折叠屏展开时图标会被按屏宽放大。
+ */
+function rasterSize(css: number): number {
+  let win = 375;
+  try {
+    const w = uni.getWindowInfo().windowWidth;
+    if (w > 0) {
+      win = w;
+    }
+  } catch (_e) {
+    // 保持兜底 375
+  }
+  return (css * 750) / win;
+}
 // 解析完成前不给 <image> 任何 src（初始为空串）：iOS 端替换 src 会取消上一张的在途请求并补发一次 error，
 // 事件无法区分是哪个 src 失败，handleImageError 会把刚解析好的图标误判为加载失败而换回默认图。
 // 详见 components/agent-icon/agent-icon.uvue 的同类说明。
@@ -233,11 +282,12 @@ const currentIcon = ref<string>("");
 let iconResolveSeq = 0;
 
 /**
- * 是否需要等待 resolveAppSvgUrl 解析后再显示。
- * App 端远程 SVG 直接塞给 <image> 会显示成裁切/超小图，解析前先占位默认头像，避免闪一帧异常图；
- * 其余情况（非 App 端、PNG/JPG、已是 data URL）立即显示，无占位闪烁。
+ * 受保护图片与 App 端远程 SVG 都要等待解析后再给 <image> src。
+ * /api/f/ 原地址不能直接交给 image：请求没有 Bearer，失败事件还会作废在途解析，
+ * 导致真实头像一直被默认图替代。普通公开图片立即显示。
  */
-function needsSvgResolve(url: string): boolean {
+function needsIconResolve(url: string): boolean {
+  if (isAuthProtectedFileUrl(url)) return true;
   // #ifdef APP
   const lower = url.toLowerCase();
   if (lower.startsWith("data:image/svg")) return false;
@@ -258,27 +308,39 @@ const onBackClick = () => {
   // #ifdef H5 || WEB
   // App web-view 内嵌：勿用 uni.webView.navigateBack——JSSDK 在 JavaBridge 线程调原生
   // navigateBack，Android 上常出现 getCurrentPages 为空 → errCode=4 未捕获 Promise。
-  // 改为 postMessage，由承载页（agent-detail）在原生主路径按页面栈安全 pop / switchTab。
-  if (isAppWebViewEmbedded() == true) {
-    try {
-      const w = window as any;
-      if (
-        w != null &&
-        w.uni != null &&
-        w.uni.webView != null &&
-        w.uni.webView.postMessage != null
-      ) {
+  // 改为 postMessage，由常驻壳 hide / history.back。
+  // 判定：有 uni.webView.postMessage 即视为 App 内嵌（勿仅依赖 isAppWebViewEmbedded，
+  // 桥注入偏晚时标记未置位会导致返回无效）。
+  try {
+    const w = window as any;
+    if (
+      w != null &&
+      w.uni != null &&
+      w.uni.webView != null &&
+      w.uni.webView.postMessage != null
+    ) {
+      if (isIosAppWebView() == true) {
+        // iOS 常驻壳：聊天根页（仅一层）必须 app-exit 关壳；多层才壳内 history.back
+        const pages = getCurrentPages();
+        const msgType = pages.length > 1 ? "app-nav-back" : "app-exit";
         w.uni.webView.postMessage({
-          data: { "type": "app-nav-back" } as UTSJSONObject,
+          data: { "type": msgType } as UTSJSONObject,
         });
         return;
       }
-    } catch (_e) {
-      // ignore
+      // Android / 鸿蒙（zhuoda 独立页壳）：一律 app-nav-back，由壳内按 SPA 栈判定返回/退出
+      w.uni.webView.postMessage({
+        data: { "type": "app-nav-back" } as UTSJSONObject,
+      });
+      return;
     }
-    // JSSDK 不可用兜底：回 H5 首页（浏览器语义）
+  } catch (_e) {
+    // ignore
+  }
+  if (isAppWebViewEmbedded() == true) {
+    // JSSDK 不可用兜底：回消息首页（浏览器语义）
     uni.reLaunch({
-      url: "/pages/index/index",
+      url: "/pages/message/message",
     });
     return;
   }
@@ -294,7 +356,7 @@ const onBackClick = () => {
   }
   // 如果页面栈只有一个页面（浏览器刷新后），使用浏览器历史记录返回 如果没有历史记录，跳转到首页
   uni.reLaunch({
-    url: "/pages/index/index",
+    url: "/pages/message/message",
   });
 };
 
@@ -315,10 +377,10 @@ watch(
   () : string | null => props.icon as string | null,
   (newIcon : string | null) => {
     const nextIcon = newIcon != null && newIcon != "" ? newIcon : agentImage;
-    // App 端远程 SVG 解析完成前不给 src（给了会先闪一帧裁切图，且换 src 时会触发 iOS 的假 error）；其余情况立即显示
-    currentIcon.value = needsSvgResolve(nextIcon) ? "" : nextIcon;
+    // 鉴权 / SVG 解析完成前不给 src，避免原地址的失败事件把正确的解析结果作废。
+    currentIcon.value = needsIconResolve(nextIcon) ? "" : nextIcon;
     const seq = ++iconResolveSeq;
-    resolveAppSvgUrl(nextIcon, NAV_ICON_RPX, NAV_ICON_RPX).then((resolved : string) => {
+    resolveDisplayImageUrl(nextIcon, rasterSize(NAV_ICON_PX), rasterSize(NAV_ICON_PX)).then((resolved : string) => {
       if (seq == iconResolveSeq) {
         currentIcon.value = resolved;
       }
@@ -364,19 +426,37 @@ watch(
 .nav-bar-placeholder {
   height: $nav-bar-height-h5;
 }
+
+/* App 内嵌 H5（fixed=true，仅聊天页会传）：导航条与占位改用 px 定高，
+   折叠屏展开/平板不会把 90rpx 按屏宽放大成两倍高（45px = 90rpx @375）。
+   浏览器直开 H5（fixed=false）仍走 $nav-bar-height-h5，桌面端按屏宽缩放的既有行为不变。 */
+.layout.layout-fixed .nav-bar {
+  height: 45px;
+}
+
+.layout-placeholder .nav-bar-placeholder {
+  height: 45px;
+}
 /* #endif */
 
 .nav-bar {
   display: flex;
   flex-direction: row;
   align-items: center;
+  /* H5 高度与聊天页固定导航占位共用 $nav-bar-height-h5（改此处高度须同步 styles/nav-bar-size.scss） */
   height: $nav-bar-height-h5;
   /* #ifndef H5 */
-  /* 64rpx 图标加上下 20rpx 内边距，避免 Android 父容器裁切标题区域。 */
-  height: 104rpx;
+  /* 32px 图标加上下 10px 内边距，避免 Android 父容器裁切标题区域。 */
+  height: 52px;
   /* #endif */
-  padding: 24rpx 32rpx;
+  padding: 12px 16px;
   box-sizing: border-box;
+}
+
+/* 主线新增副标题堆叠模式；vapor: 原 &.nav-bar-stacked 复合选择器拍平为单类（模板 :class 绑定） */
+.nav-bar-stacked {
+  padding-top: 6px;
+  padding-bottom: 6px;
 }
 
 .left-box {
@@ -384,7 +464,8 @@ watch(
   min-width: 30%;
   /* #endif */
   /* #ifndef H5 */
-  min-width: 180rpx;
+  /* 左右各 90px 预留（375 屏等值），避免挤压中间标题。 */
+  min-width: 90px;
   /* #endif */
   align-items: flex-start;
 }
@@ -423,10 +504,11 @@ watch(
   flex-direction: row;
   align-items: center;
   justify-content: center;
-  min-width: 64rpx;
-  height: 64rpx;
-  padding: 10rpx;
-  margin-left: -10rpx;
+  /* 48px 满足移动端稳定点击热区；图标为 22px。 */
+  min-width: 48px;
+  height: 48px;
+  padding: 5px;
+  margin-left: -8px;
   /* #ifdef H5 */
   cursor: pointer;
   /* #endif */
@@ -443,16 +525,25 @@ watch(
   overflow: hidden;
 }
 
+/* 主线新增副标题堆叠模式；vapor: 原 &.title-box-stacked 复合选择器拍平为单类（模板 :class 绑定） */
+.title-box-stacked {
+  flex-direction: column;
+  align-items: center;
+}
+
+/* 标题左对齐：容器从左侧排布，文字也左对齐（有/无图标都生效）
+   （vapor: 主线写在 &.title-box-left 后代 .title 上，此处由模板绑定的 .title-text-left 等价实现） */
+
 .title-box-left {
   justify-content: flex-start;
 }
 
 .logo {
-  margin-right: 12rpx;
-  width: 64rpx;
-  height: 64rpx;
-  /* vapor: 原 border-radius:50% 不被支持，元素为 64rpx 方形，等价 32rpx */
-  border-radius: 32rpx;
+  margin-right: 6px;
+  width: 32px;
+  height: 32px;
+  /* vapor: 原 border-radius:50% 不被支持，元素为 32px 方形，等价 16px */
+  border-radius: 16px;
   overflow: hidden;
   position: relative;
   flex-shrink: 0;
@@ -469,9 +560,9 @@ watch(
 .title {
   flex: 1;
   min-width: 0;
-  font-size: 32rpx;
+  font-size: 16px;
   font-weight: 600;
-  line-height: 48rpx;
+  line-height: 24px;
   color: rgba(21, 23, 31, 1);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -480,7 +571,7 @@ watch(
 
 .title-exist-icon {
   /* #ifdef H5 */
-  max-width: calc(100% - 64rpx - 12rpx);
+  max-width: calc(100% - 32px - 6px);
   /* #endif */
   text-align: left;
 }
@@ -493,16 +584,40 @@ watch(
   text-align: left;
 }
 
+/* 主线新增副标题堆叠模式；vapor: 原 &-stacked 拍平为单类（模板 class 静态绑定） */
+.title-stacked {
+  flex: none;
+  width: 100%;
+  font-size: 15px;
+  line-height: 20px;
+  text-align: center;
+}
+
+/* 主线新增副标题；vapor: 原嵌套 .subtitle 拍平为顶层单类 */
+.subtitle {
+  width: 100%;
+  margin-top: 1px;
+  font-size: 11px;
+  line-height: 14px;
+  font-weight: 400;
+  color: #8e8e93;
+  text-align: center;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .right-box {
   /* #ifdef H5 */
   min-width: 30%;
   /* #endif */
   /* #ifndef H5 */
-  min-width: 180rpx;
+  min-width: 90px;
   /* #endif */
   display: flex;
   flex-direction: row;
   align-items: center;
+  /* App 端 slot 容器默认从起始位排列，需明确整体靠右 */
   justify-content: flex-end;
   align-content: flex-end;
 }

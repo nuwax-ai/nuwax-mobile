@@ -1,8 +1,11 @@
 import { orEmpty } from "@/utils/utsCoalesce";
+import { mapMarkdownOutsideCodeFences } from "@/utils/markdownCodeFence.uts";
 import {
   findNextMarkdownContainerFence,
   findNextMarkdownCustomProcessTag,
   toMarkdownCustomProcessHtml,
+  MarkdownContainerFenceMatch,
+  MarkdownCustomProcessTagMatch,
 } from "@/utils/markdownCustomProcess.uts";
 import { isOpenUiRenderToolName } from "@/utils/openUiSchema.uts";
 import { openUiStatusPriority } from "@/utils/openUiMarkdown.uts";
@@ -114,8 +117,8 @@ function escapedBracketRule(delimiters: MathDelimiter[]) {
   };
 }
 
-/** groupMarkdownContainers / dedupe 用的过程块匹配结果。 */
-class MarkdownContainerMatch {
+/** groupMarkdownContainers / dedupe / conversationTrace 投影共用的过程块匹配结果。 */
+export class MarkdownContainerMatch {
   index: number = 0;
   endIndex: number = 0;
   executeId: string = "";
@@ -141,64 +144,84 @@ function expandLeadingWhitespace(text: string, index: number): number {
 }
 
 /** 按出现顺序收集 HTML / :::container 过程块（引号感知，允许 name 含 >）。 */
-function collectMarkdownContainerMatches(
+export function collectMarkdownContainerMatches(
   text: string,
 ): MarkdownContainerMatch[] {
   const matches: MarkdownContainerMatch[] = [];
   let from = 0;
+  // 某类标记在剩余文本扫不到后不再重扫：旧实现每推进一个 fence 都对剩余全文
+  // 再 indexOf 一遍 html 标记（反之亦然），无该类标记的大文本退化为 O(标记数 × 文本长)。
+  let htmlAlive = true;
+  let fenceAlive = true;
   while (from < text.length) {
-    const htmlTag = findNextMarkdownCustomProcessTag(text, from);
-    const fence = findNextMarkdownContainerFence(text, from);
-    const htmlFound = htmlTag.found == true;
-    const fenceFound = fence.found == true;
-    if (htmlFound != true && fenceFound != true) {
+    let htmlTag: MarkdownCustomProcessTagMatch | null = null;
+    if (htmlAlive) {
+      const found = findNextMarkdownCustomProcessTag(text, from);
+      if (found.found == true) {
+        htmlTag = found;
+      } else {
+        htmlAlive = false;
+      }
+    }
+    let fence: MarkdownContainerFenceMatch | null = null;
+    if (fenceAlive) {
+      const found = findNextMarkdownContainerFence(text, from);
+      if (found.found == true) {
+        fence = found;
+      } else {
+        fenceAlive = false;
+      }
+    }
+    if (htmlTag == null && fence == null) {
       break;
     }
     let useHtml = false;
-    if (htmlFound == true && fenceFound == true) {
+    if (htmlTag != null && fence != null) {
       useHtml = htmlTag.index <= fence.index;
     } else {
-      useHtml = htmlFound == true;
+      useHtml = htmlTag != null;
     }
     const item = new MarkdownContainerMatch();
     if (useHtml == true) {
-      if (htmlTag.executeId.length == 0) {
-        from = htmlTag.endIndex > from ? htmlTag.endIndex : from + 1;
+      const tag = htmlTag!;
+      if (tag.executeId.length == 0) {
+        from = tag.endIndex > from ? tag.endIndex : from + 1;
         continue;
       }
-      item.index = expandLeadingWhitespace(text, htmlTag.index);
-      item.endIndex = htmlTag.endIndex;
-      item.executeId = htmlTag.executeId;
+      item.index = expandLeadingWhitespace(text, tag.index);
+      item.endIndex = tag.endIndex;
+      item.executeId = tag.executeId;
       item.fullMatch = text.substring(item.index, item.endIndex);
-      item.tagMatch = htmlTag.tagMatch;
-      item.type = htmlTag.type;
-      item.status = htmlTag.status;
-      item.name = htmlTag.name;
-      item.isPlan = htmlTag.type == "Plan";
+      item.tagMatch = tag.tagMatch;
+      item.type = tag.type;
+      item.status = tag.status;
+      item.name = tag.name;
+      item.isPlan = tag.type == "Plan";
       matches.push(item);
-      from = htmlTag.endIndex > from ? htmlTag.endIndex : from + 1;
+      from = tag.endIndex > from ? tag.endIndex : from + 1;
     } else {
-      if (fence.executeId.length == 0) {
-        from = fence.endIndex > from ? fence.endIndex : from + 1;
+      const hit = fence!;
+      if (hit.executeId.length == 0) {
+        from = hit.endIndex > from ? hit.endIndex : from + 1;
         continue;
       }
-      item.index = expandLeadingWhitespace(text, fence.index);
-      item.endIndex = fence.endIndex;
-      item.executeId = fence.executeId;
+      item.index = expandLeadingWhitespace(text, hit.index);
+      item.endIndex = hit.endIndex;
+      item.executeId = hit.executeId;
       item.fullMatch = text.substring(item.index, item.endIndex);
-      item.tagMatch = fence.fullMatch;
-      item.type = fence.type;
-      item.status = fence.status;
-      item.name = fence.name;
-      item.isPlan = fence.type == "Plan";
+      item.tagMatch = hit.fullMatch;
+      item.type = hit.type;
+      item.status = hit.status;
+      item.name = hit.name;
+      item.isPlan = hit.type == "Plan";
       matches.push(item);
-      from = fence.endIndex > from ? fence.endIndex : from + 1;
+      from = hit.endIndex > from ? hit.endIndex : from + 1;
     }
   }
   return matches;
 }
 
-function normalizeContainerTag(m: MarkdownContainerMatch): string {
+export function normalizeContainerTag(m: MarkdownContainerMatch): string {
   return toMarkdownCustomProcessHtml(
     m.executeId,
     orEmpty(m.type),
@@ -368,10 +391,53 @@ export function groupMarkdownContainers(text: string): string {
   return finalResult;
 }
 
+/** ASCII 标点码位判定（CommonMark 反斜杠转义只认 ASCII 标点）。charCodeAt 返回 Number?，调用方须判空。 */
+function isAsciiPunctuationCode(code: number): boolean {
+  return (
+    (code >= 33 && code <= 47) ||
+    (code >= 58 && code <= 64) ||
+    (code >= 91 && code <= 96) ||
+    (code >= 123 && code <= 126)
+  );
+}
+
+/**
+ * CommonMark 反斜杠转义还原（★仅显示层用）：反斜杠 + ASCII 标点 → 标点本身，
+ * 其余原样（后跟字母/数字/结尾的反斜杠不动）。对齐 PC IM web 的 marked 渲染口径——
+ * 后端日志类正文（logback 风格）满篇转义方括号，marked 在分词层即还原成普通方括号，
+ * 移动端纯文本插值与自研标记子集解析没有这层，须在各正文展示出口统一过本函数。
+ * 发送/编辑/复制/引用预览等保真场景保持原文，不过本函数。
+ */
+export function unescapeMarkdownEscapes(text: string): string {
+  if (text.indexOf("\\") < 0) {
+    return text;
+  }
+  let out = "";
+  let i = 0;
+  const n = text.length;
+  while (i < n) {
+    if (text.charAt(i) == "\\" && i + 1 < n) {
+      const nextCode = text.charCodeAt(i + 1);
+      if (nextCode != null && isAsciiPunctuationCode(nextCode)) {
+        out += text.charAt(i + 1);
+        i += 2;
+        continue;
+      }
+    }
+    out += text.charAt(i);
+    i += 1;
+  }
+  return out;
+}
+
 // 新的数学公式替换函数 - 直接替换为 $$ 分隔符
 export function replaceMathBracket(text: string): string {
-  // return text; //临时关闭
+  return mapMarkdownOutsideCodeFences(text, (body: string): string => {
+    return replaceMathBracketInBody(body);
+  });
+}
 
+function replaceMathBracketInBody(text: string): string {
   // 创建只包含非美元符号分隔符的选项
   const nonDollarDelimiters: MathDelimiter[] = [];
   for (let i = 0; i < defaultDelimiters.length; i++) {

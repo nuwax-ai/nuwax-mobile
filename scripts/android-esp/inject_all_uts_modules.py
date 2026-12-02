@@ -33,12 +33,14 @@ APP_RES = Path(
 )
 COMPILE_SDK = int(os.environ.get("ANDROID_COMPILE_SDK", "34"))
 
-# 蒸汽（vapor/bytecode）模式下，uts→kt 编译器会给插件 index.kt 生成
-# `import io.dcloud.uniappxv.runtime.*` 及 UTSCallback.fnJS 桥接访问器。
-# 这套 vapor 运行时只在 HBuilderX 的 uniapp-runextension/libVapor/*.jar，
-# 不在离线 SDK 的 SDK/libs（那里的 app-runtime/uts-runtime aar 是旧版，
-# 无 uniappxv、无 fnJS）。注入时把这些 vapor jar 拷进插件 vapor-libs/ 作 compileOnly，
-# 并从 SDK/libs fileTree 排除旧版同名运行时，避免 io.dcloud.uts/* 类重复冲突。
+# 蒸汽模式（bytecode/vapor）总开关：默认关闭，注入产物与主线 VDOM 完全一致。
+# 显式 NUWAX_VAPOR=1 后，仅对引用了 io.dcloud.uniappxv 的插件做蒸汽适配：
+# jvmTarget 17（vapor 运行时 jar 是 JVM 17 字节码，1.8 无法 inline）、
+# 可选地把 HX libVapor 的运行时 jar 拷进插件 vapor-libs/ 作 compileOnly，
+# 并从 SDK/libs fileTree 排除旧版同名运行时 aar，避免 io.dcloud.uts/* 类重复。
+# 注意：官方 5.34+ Android 离线 SDK 已自带蒸汽模式 aar（app-runtime-release.aar、
+# breakpad-build-release.aar 等），jar 注入仅在 SDK 未含蒸汽 aar 的旧版本下需要。
+VAPOR_MODE = os.environ.get("NUWAX_VAPOR", "").strip().lower() in {"1", "true", "yes", "on"}
 VAPOR_RUNTIME_JARS = [
     "app-runtime-release.jar",
     "uniExtAPI-release.jar",
@@ -53,8 +55,7 @@ VAPOR_SDK_LIBS_EXCLUDE = [
 VAPOR_RUNTIME_SRC = Path(
     os.environ.get(
         "HX_VAPOR_RUNTIME_DIR",
-        # 默认走稳定版 HBuilderX.app（5.23+ 含 vapor runtime）；本机无 Alpha。
-        # vapor 需 5.21+，稳定版 5.23 即可（见 docs/vapor-tech-debt.md / memory vapor-branch-tooling）。
+        # 默认走稳定版 HBuilderX.app（5.23+ 含 vapor runtime）。
         "/Applications/HBuilderX.app/Contents/HBuilderX/plugins/"
         "uniapp-runextension/libVapor",
     )
@@ -69,12 +70,18 @@ def die(msg: str) -> None:
 def copy_vapor_runtime(mod: Path, uses_vapor: bool) -> None:
     """把 HX libVapor 的 vapor 运行时 jar 拷进插件模块 vapor-libs/（compileOnly）。
 
-    仅 vapor 插件（uses_vapor）才拷贝，避免给非 vapor 插件引入多余依赖。
+    仅蒸汽模式且插件引用 uniappxv 时执行，避免给非 vapor 插件引入多余依赖。
+    5.34+ 离线 SDK 的 SDK/libs 已自带蒸汽 aar 时无需本步骤：找不到 libVapor
+    目录或 jar 时仅告警跳过（不致命，编译类由 SDK aar 提供）。
     """
-    if not uses_vapor:
+    if not VAPOR_MODE or not uses_vapor:
         return
     if not VAPOR_RUNTIME_SRC.is_dir():
-        die(f"插件引用 uniappxv 但找不到 vapor 运行时目录: {VAPOR_RUNTIME_SRC}")
+        print(
+            f"  ⚠ 跳过 vapor jar 注入：找不到 {VAPOR_RUNTIME_SRC}"
+            "（SDK 5.34+ 自带蒸汽 aar 时无需注入）"
+        )
+        return
     dest = mod / "vapor-libs"
     dest.mkdir(parents=True, exist_ok=True)
     copied = []
@@ -84,7 +91,11 @@ def copy_vapor_runtime(mod: Path, uses_vapor: bool) -> None:
             shutil.copy2(src, dest / jar)
             copied.append(jar)
     if not copied:
-        die(f"未从 {VAPOR_RUNTIME_SRC} 拷到任何 vapor 运行时 jar")
+        print(
+            f"  ⚠ 未从 {VAPOR_RUNTIME_SRC} 拷到任何 vapor 运行时 jar"
+            "（SDK 5.34+ 自带蒸汽 aar 时无需注入）"
+        )
+        return
     print(f"  ✓ vapor 运行时 → {mod.name}/vapor-libs ({len(copied)} jar)")
 
 
@@ -113,39 +124,6 @@ def detect_min_sdk(export_dir: Path) -> int:
     return 21
 
 
-def detect_dependencies(export_dir: Path) -> list[str]:
-    """读 config.json 的 dependencies（Maven 坐标数组），供模块编译期 compileOnly。
-
-    UTS 插件 index.kt 若 import 了三方包（如 com.caverock.androidsvg），
-    该模块自身的 build.gradle 必须声明依赖，否则 compileDebugKotlin 报
-    Unresolved reference。打包侧由 app/build.gradle 的 implementation 真正打进 APK。
-
-    坐标归一化：DCloud config.json 约定 artifactId 的 "-aar" 后缀是打包类型提示
-    （HBuilderX 生成 app/build.gradle 时同样去掉），真实 Maven artifactId 不含它。
-    例如 com.caverock:androidsvg-aar:1.4 → com.caverock:androidsvg:1.4。
-    """
-    cfg = export_dir / "config.json"
-    if cfg.is_file():
-        try:
-            data = json.loads(cfg.read_text())
-            deps = data.get("dependencies", [])
-            if isinstance(deps, list):
-                out: list[str] = []
-                for d in deps:
-                    d = str(d).strip()
-                    if not d:
-                        continue
-                    parts = d.split(":")
-                    if len(parts) >= 2 and parts[1].endswith("-aar"):
-                        parts[1] = parts[1][:-4]
-                        d = ":".join(parts)
-                    out.append(d)
-                return out
-        except Exception:
-            pass
-    return []
-
-
 def has_abi_libs(libs: Path) -> bool:
     if not libs.is_dir():
         return False
@@ -172,13 +150,45 @@ def plugin_uses_vapor(export_dir: Path) -> bool:
     return False
 
 
+def dependency_line(entry) -> str:
+    """把 config.json 的 dependencies 条目转成 dependencies {} 里的一行。
+
+    支持两种官方写法：
+      "io.livekit:livekit-android:2.28.2"
+      {"id": "...", "source": "compileOnly('...') { exclude group: '...' }"}
+    第二种的 source 是完整 Gradle 表达式（含配置名与 exclude 等），原样保留。
+    """
+    if isinstance(entry, str):
+        return f"implementation {json.dumps(entry)}"
+    if isinstance(entry, dict):
+        source = entry.get("source")
+        if isinstance(source, str) and source.strip():
+            return " ".join(source.split())
+        dep_id = entry.get("id")
+        if isinstance(dep_id, str) and dep_id.strip():
+            return f"implementation {json.dumps(dep_id.strip())}"
+    raise ValueError(f"无法解析的原生依赖条目: {entry!r}")
+
+
+def read_native_dependencies(export_dir: Path) -> tuple[list[str], list[str]]:
+    config = export_dir / "config.json"
+    if not config.is_file():
+        return [], []
+    data = json.loads(config.read_text())
+    dependencies = [dependency_line(entry) for entry in data.get("dependencies", [])]
+    repositories = data.get("project", {}).get("repositories", [])
+    if not all(isinstance(value, str) for value in repositories):
+        raise ValueError(f"无效原生依赖仓库配置: {export_dir.name}")
+    return dependencies, repositories
+
+
 def write_module_gradle(
     mod: Path,
     namespace: str,
     min_sdk: int,
     jni_from_libs: bool,
-    uses_vapor: bool,
-    extra_deps: list[str] | None = None,
+    dependency_lines: list[str] | None = None,
+    uses_vapor: bool = False,
 ) -> None:
     jni_block = ""
     if jni_from_libs:
@@ -189,17 +199,24 @@ def write_module_gradle(
         }
     }
 """
-    # vapor 插件：从 SDK/libs fileTree 排除旧版运行时 aar（与 vapor jar 同包，防类重复）。
+    dependency_lines = "\n".join(f"    {line}" for line in (dependency_lines or []))
+    # 蒸汽模式适配（仅 uses_vapor=True 时生效；默认关闭时产物与主线完全一致）。
+    # 从 SDK/libs fileTree 排除旧版运行时 aar（与 vapor 运行时同包，防类重复）。
     sdk_exclude = ""
     if uses_vapor:
         excludes = ", ".join(f"'**/{n}'" for n in VAPOR_SDK_LIBS_EXCLUDE)
         sdk_exclude = f", exclude: [{excludes}]"
-    # vapor 运行时 jar 是 JVM 17 字节码，插件须用 jvmTarget 17 才能 inline，否则
+    # vapor 运行时是 JVM 17 字节码，插件须用 jvmTarget 17 才能 inline，否则
     # 报 “Cannot inline bytecode built with JVM target 17 into bytecode ... 1.8”。
     jvm_target = "17" if uses_vapor else "1.8"
     java_compat = "JavaVersion.VERSION_17" if uses_vapor else "JavaVersion.VERSION_1_8"
-    # 插件 config.json 声明的三方 Maven 依赖 → 模块编译期 compileOnly
-    extra_dep_lines = "".join(f'    compileOnly "{d}"\n' for d in (extra_deps or []))
+    # 蒸汽运行时 jar（uniappxv / fnJS）由 copy_vapor_runtime 拷入 ./vapor-libs（compileOnly）。
+    vapor_libs_line = (
+        "    // 蒸汽模式 vapor 运行时（uniappxv / fnJS），由 inject_all_uts_modules 拷贝注入\n"
+        "    compileOnly fileTree(include: ['*.jar'], dir: './vapor-libs')\n"
+        if uses_vapor
+        else ""
+    )
     text = f"""plugins {{
     alias(libs.plugins.android.library)
     alias(libs.plugins.jetbrains.kotlin.android)
@@ -236,14 +253,13 @@ android {{
 dependencies {{
     compileOnly fileTree(include: ['*.aar'], dir: '../../SDK/libs'{sdk_exclude})
     compileOnly fileTree(include: ['*.aar', '*.jar'], dir: './libs')
-    // 蒸汽模式 vapor 运行时（uniappxv / fnJS），由 inject_all_uts_modules 拷贝注入
-    compileOnly fileTree(include: ['*.jar'], dir: './vapor-libs')
-    compileOnly "com.alibaba:fastjson:1.2.83"
+{vapor_libs_line}    compileOnly "com.alibaba:fastjson:1.2.83"
     compileOnly "androidx.core:core-ktx:1.10.1"
     compileOnly 'org.jetbrains.kotlinx:kotlinx-coroutines-core:1.3.8'
     compileOnly 'org.jetbrains.kotlinx:kotlinx-coroutines-android:1.3.8'
-{extra_dep_lines}}}"""
-
+{dependency_lines}
+}}
+"""
     (mod / "build.gradle").write_text(text)
     (mod / "consumer-rules.pro").write_text("")
     (mod / "proguard-rules.pro").write_text("")
@@ -296,14 +312,16 @@ def inject_one(export_dir: Path) -> str:
     mod = PROJ / gradle_name
     namespace = detect_namespace(export_dir)
     min_sdk = detect_min_sdk(export_dir)
-    extra_deps = detect_dependencies(export_dir)
+    dependencies, repositories = read_native_dependencies(export_dir)
 
     if mod.exists():
         shutil.rmtree(mod)
     (mod / "libs").mkdir(parents=True)
     (mod / "src/main/java").mkdir(parents=True)
 
-    uses_vapor = plugin_uses_vapor(export_dir)
+    # 蒸汽模式（NUWAX_VAPOR=1）才扫描插件源码判定是否引用 uniappxv；
+    # 默认关闭时不扫描、不注入，产物与主线 VDOM 完全一致。
+    uses_vapor = plugin_uses_vapor(export_dir) if VAPOR_MODE else False
 
     libs_src = export_dir / "libs"
     jni = has_abi_libs(libs_src)
@@ -315,7 +333,21 @@ def inject_one(export_dir: Path) -> str:
             else:
                 shutil.copy2(item, dst)
 
-    write_module_gradle(mod, namespace, min_sdk, jni, uses_vapor, extra_deps)
+    write_module_gradle(mod, namespace, min_sdk, jni, dependencies, uses_vapor)
+    # FAIL_ON_PROJECT_REPOS: repositories belong to settings, never the library build file.
+    if repositories:
+        settings = PROJ / "settings.gradle"
+        content = settings.read_text()
+        for repository in repositories:
+            # Existing SDKs may use a slightly different Gradle spelling of the same URL.
+            url = re.search(r"https://[^'\"\s}]+", repository)
+            if url and url.group(0) in content:
+                continue
+            content, count = re.subn(r"(dependencyResolutionManagement\s*\{[\s\S]*?repositories\s*\{)",
+                lambda match: match.group(1) + "\n        " + repository, content, count=1)
+            if count != 1:
+                raise ValueError("无法定位 dependencyResolutionManagement.repositories")
+        settings.write_text(content)
     copy_manifest(export_dir, mod)
     copy_kotlin_sources(export_dir, mod)
     # 蒸汽模式：vapor 插件注入 vapor 运行时 jar（compileOnly，含 uniappxv / fnJS）

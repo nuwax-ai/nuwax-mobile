@@ -4,6 +4,7 @@ import { utf8ArrayToString } from "@/utils/utf8.uts";
 import { t } from "@/utils/i18n";
 import { readRawField } from "@/utils/readRawField.uts";
 import { isAppInBackground } from "@/utils/appLifecycle.uts";
+import { applyXClientTypeHeader } from "@/utils/appWebViewDetect";
 
 /**
  * 合并两个 Uint8Array。
@@ -147,6 +148,65 @@ function isSseHeartBeatPayload(data: any): boolean {
   return eventTypeRaw != null && `${eventTypeRaw}` == "HEART_BEAT";
 }
 
+/**
+ * 判断是否为必须原样交给业务层的 Agent 干预事件。
+ *
+ * ACP / MCP Ask 的后端事件存在扁平与嵌套两种形状，部分帧顶层没有 data。
+ * 这里仅识别稳定的事件标记，不在传输层解析具体交互内容。
+ */
+function isAgentInterventionPayload(payload: any): boolean {
+  if (payload == null) return false;
+  const nested = readRawField(payload, "data");
+  const eventTypeRaw = readRawField(payload, "eventType");
+  const eventType = eventTypeRaw != null ? `${eventTypeRaw}` : "";
+  if (eventType == "ACP_REQUEST_PERMISSION") return true;
+
+  const messageTypeRaw = readRawField(payload, "messageType") != null
+    ? readRawField(payload, "messageType")
+    : readRawField(payload, "message_type");
+  const messageType = messageTypeRaw != null ? `${messageTypeRaw}` : "";
+  const subTypeRaw = readRawField(payload, "subType") != null
+    ? readRawField(payload, "subType")
+    : readRawField(payload, "sub_type");
+  const subType = subTypeRaw != null ? `${subTypeRaw}` : "";
+  if (
+    messageType == "acpRequestPermission" ||
+    subType == "request_permission" ||
+    subType == "AcpRequestPermission"
+  ) {
+    return true;
+  }
+
+  const result = readRawField(payload, "result");
+  const input = readRawField(result, "input");
+  const subEventTypeRaw = readRawField(payload, "subEventType") != null
+    ? readRawField(payload, "subEventType")
+    : readRawField(payload, "sub_event_type");
+  const subEventType = subEventTypeRaw != null ? `${subEventTypeRaw}` : "";
+  const nameRaw = readRawField(payload, "name") != null
+    ? readRawField(payload, "name")
+    : readRawField(result, "name");
+  const name = nameRaw != null ? `${nameRaw}` : "";
+  if (
+    subEventType == "REQUEST_PERMISSION" ||
+    readRawField(payload, "request_permission_request") != null ||
+    readRawField(payload, "requestPermissionRequest") != null ||
+    readRawField(input, "request_permission_request") != null ||
+    readRawField(input, "requestPermissionRequest") != null ||
+    name == "Backend.Sandbox.Event.RequestPermission" ||
+    subEventType == "ASK_QUESTION" ||
+    name == "Backend.Sandbox.Event.AskQuestion" ||
+    name == "AskQuestion"
+  ) {
+    return true;
+  }
+
+  // 外层 data 可能本身就是事件 envelope。
+  return nested != null && nested !== payload
+    ? isAgentInterventionPayload(nested)
+    : false;
+}
+
 /** 不应下发给业务 onChunk 的 SSE 载荷（无 data 的完成包 / 心跳等） */
 function shouldSkipSsePayloadEmit(data: any): boolean {
   if (data == null) {
@@ -157,6 +217,9 @@ function shouldSkipSsePayloadEmit(data: any): boolean {
   }
   if (isSseHeartBeatPayload(data)) {
     return true;
+  }
+  if (isAgentInterventionPayload(data)) {
+    return false;
   }
   return readRawField(data, "data") == null;
 }
@@ -245,9 +308,32 @@ function canCoalesceProcessingFrames(previous: string, next: string): boolean {
   ) {
     return false;
   }
+  // 审批/提问帧属于一次性干预事件，不能被相同 executeId 的后续状态帧覆盖。
+  if (
+    looksLikeAgentInterventionFrame(previous) ||
+    looksLikeAgentInterventionFrame(next)
+  ) {
+    return false;
+  }
   const previousId = peekSseProcessingExecuteId(previous);
   const nextId = peekSseProcessingExecuteId(next);
   return previousId.length > 0 && previousId == nextId;
+}
+
+/** 入队前的轻量识别，避免为每个 PROCESSING 帧额外 JSON.parse。 */
+function looksLikeAgentInterventionFrame(content: string): boolean {
+  return (
+    content.indexOf("ACP_REQUEST_PERMISSION") >= 0 ||
+    content.indexOf("acpRequestPermission") >= 0 ||
+    content.indexOf("request_permission") >= 0 ||
+    content.indexOf("requestPermissionRequest") >= 0 ||
+    content.indexOf("AcpRequestPermission") >= 0 ||
+    content.indexOf("REQUEST_PERMISSION") >= 0 ||
+    content.indexOf("Backend.Sandbox.Event.RequestPermission") >= 0 ||
+    content.indexOf("ASK_QUESTION") >= 0 ||
+    content.indexOf("Backend.Sandbox.Event.AskQuestion") >= 0 ||
+    content.indexOf("\"name\":\"AskQuestion\"") >= 0
+  );
 }
 
 /**
@@ -451,7 +537,7 @@ export class StreamRequest {
    * 空闲阈值需更宽，避免误杀仍在进行的长连接。
    */
   private readonly TIMEOUT_DURATION_APP: number = 180000;
-  private timeoutCallback: (() => void) | null = null;
+  private timeoutCallback: ((reason: string) => void) | null = null;
   /** 当前请求使用的空闲超时（ms） */
   private activeTimeoutDuration: number = 60000;
 
@@ -497,6 +583,13 @@ export class StreamRequest {
     this.clearTimeoutMonitor();
     // 保存超时回调
     this.timeoutCallback = config.onTimeout != null ? config.onTimeout : null;
+
+    let streamHeaders = config.headers;
+    if (streamHeaders == null) {
+      streamHeaders = new UTSJSONObject();
+      config.headers = streamHeaders;
+    }
+    applyXClientTypeHeader(streamHeaders);
 
     try {
       // #ifdef H5 || WEB
@@ -547,34 +640,25 @@ export class StreamRequest {
         body: config.body,
         abortController: this.abortController,
         onMessage: (data: any) => {
-          if (this.isAborted) return;
+          if (this.isAborted || this.receivedTerminalMarker) return;
           // 更新最后接收数据的时间
           this.updateLastChunkTime();
 
           try {
-            // 检查是否完成
-            if (isCompletedPayload(data)) {
-              // 与 App 对齐：标记终态，避免随后 onClose 误触发 onTimeout
-              this.receivedTerminalMarker = true;
-
-              // 清除超时监控
-              console.log(
-                "[SSE] completed 标记触发，准备清除定时器，当前 timer ID:",
-                this.timeoutCheckTimer,
-              );
-              this.clearTimeoutMonitor();
-
-              config.onComplete?.();
-              return;
-            }
-
             // FINAL_RESULT：业务终态事件（正常会话进入即整轮结束，可能不带 completed）。
-            // 与 completed 帧不同，其携带 finalResult 载荷，须先派发业务层再标终态收尾。
+            // 带 completed=true 时也须先派发 finalResult 载荷再收尾。
             if (isFinalResultPayload(data)) {
               const finalChunk = createContentChunk(
                 data != null ? JSON.stringify(data) : "",
               );
               config.onChunk?.(finalChunk);
+              this.receivedTerminalMarker = true;
+              this.clearTimeoutMonitor();
+              config.onComplete?.();
+              return;
+            }
+
+            if (data == "[DONE]" || isCompletedPayload(data)) {
               this.receivedTerminalMarker = true;
               this.clearTimeoutMonitor();
               config.onComplete?.();
@@ -595,26 +679,22 @@ export class StreamRequest {
           }
         },
         onError: (error: any) => {
-          // 清除超时监控
-          this.clearTimeoutMonitor();
-          // 如果是中止错误，不触发错误回调
-          if (isAbortError(error) || this.isAborted) {
-            console.log("SSE连接已被中止");
-            return;
-          }
+          if (this.isAborted || this.receivedTerminalMarker) return;
+          this.abort();
           config.onError?.(error);
         },
         onOpen: (response: any) => {
-          console.log("SSE连接已建立:", response);
+          this.updateLastChunkTime();
+          config.onOpen?.(response);
         },
         onClose: () => {
-          console.log("SSE连接已关闭");
           // 正常 completed 后 EventSource 也会 onClose；勿再当超时/异常断流
           if (this.isAborted == true || this.receivedTerminalMarker == true) {
             return;
           }
           // 无终态的异常关闭：恢复停止按钮 / 触发回补
-          config.onTimeout?.();
+          this.abort();
+          config.onTimeout?.("eof_without_terminal");
         },
       });
     } catch (error) {
@@ -624,11 +704,8 @@ export class StreamRequest {
         isAbortError(error) ||
         this.isAborted
       ) {
-        console.log("SSE连接已被中止");
         return;
       }
-      // 只有真正的错误才触发错误回调
-      config.onError?.(error);
       throw error; // 重新抛出非中止错误
     }
   }
@@ -1144,6 +1221,9 @@ export class StreamRequest {
       if (isAppInBackground() == true) {
         return;
       }
+      // #ifdef H5
+      if (document.hidden) return;
+      // #endif
       const now = Date.now();
       const timeSinceLastChunk = now - this.lastChunkReceivedTime;
       const limit = this.activeTimeoutDuration;
@@ -1211,9 +1291,9 @@ export class StreamRequest {
       return;
     }
 
-    this.clearTimeoutMonitor();
-    this.isAborted = true;
-    this.releaseRequestTask(true);
+    const idleMs = Date.now() - this.lastChunkReceivedTime;
+    const timeoutCallback = this.timeoutCallback;
+    this.abort();
 
     // 显示轻提示
     uni.showToast({
@@ -1223,9 +1303,8 @@ export class StreamRequest {
     });
 
     // 调用超时回调
-    const timeoutCallback = this.timeoutCallback;
     if (timeoutCallback != null) {
-      timeoutCallback();
+      timeoutCallback(`idle_timeout idleMs=${idleMs}`);
     }
   }
 
@@ -1598,10 +1677,6 @@ export class StreamRequest {
 
           // 已收到 SSE 终态：关连接时常再报 fail，忽略即可
           if (this.receivedTerminalMarker == true) {
-            console.warn(
-              "[SSE-APP] ignore fail after terminal marker:",
-              collectRequestErrorText(err),
-            );
             finishStream();
             return;
           }
@@ -1609,14 +1684,6 @@ export class StreamRequest {
           // iOS：录音/TTS/服务端关连后常报「网络连接已中断」。
           // 软收尾：先冲刷 residual，再走 onTimeout（hydrate/sub），禁止 onError 双回调清会话。
           if (isNetworkConnectionLostError(err) == true) {
-            console.warn(
-              "[SSE-APP] connection lost soft-close hasChunk=" +
-                `${hasReceivedChunk}` +
-                " background=" +
-                `${isAppInBackground()}` +
-                " " +
-                collectRequestErrorText(err),
-            );
             this.flushPendingUtf8Bytes();
             if (this.buffer.trim().length > 0) {
               this.appendAndProcessSSEText("\n\n", config, finishStream, true);
@@ -1630,7 +1697,7 @@ export class StreamRequest {
                 return;
               }
               this.clearTimeoutMonitor();
-              config.onTimeout?.();
+              config.onTimeout?.("connection_lost");
               finishStream();
             });
             return;
@@ -1669,12 +1736,8 @@ export class StreamRequest {
             return;
           }
 
-              console.warn(
-                "[SSE-APP] complete without terminal background=" +
-                  `${isAppInBackground()}`,
-              );
               this.clearTimeoutMonitor();
-              config.onTimeout?.();
+              config.onTimeout?.("eof_without_terminal");
               finishStream();
             });
           });
@@ -1698,7 +1761,6 @@ export class StreamRequest {
           chunkBuffer = extractChunkArrayBuffer(result);
         }
         if (chunkBuffer == null) {
-          console.warn("[SSE-APP] onChunkReceived 无法解析 ArrayBuffer，已刷新空闲计时", result);
           return;
         }
         handleChunkBuffer(chunkBuffer);

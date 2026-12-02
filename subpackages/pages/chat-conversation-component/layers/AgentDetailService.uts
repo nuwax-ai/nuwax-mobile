@@ -1,5 +1,8 @@
+import { appendInlineThink, finalizeInlineThink } from "@/utils/inlineThink.uts";
 import { nextTick } from "vue";
-import { setMessageIdRewrite } from "@/subpackages/utils/voice/speechIdRewrite";
+import { ensureConversationTitleFromPrompt, ensureConversationTitleFromDetail, firstUserTitlePrompt } from "@/utils/conversationTitleBootstrap";
+import { setMessageIdRewrite } from "@/utils/voice/speechIdRewrite";
+import { hasMissingConversationSettings } from "@/subpackages/utils/conversationSettings.uts";
 import {
   MessageInfo,
   ConversationChatParams,
@@ -16,6 +19,7 @@ import {
   ConversationFinalResult,
   markdownElItem,
 } from "@/types/interfaces/conversationInfo";
+import type { SelectedDocInfo } from "@/types/interfaces/knowledgeList";
 import type {
   AgentSelectedComponentInfo,
   AgentManualComponentInfo,
@@ -24,9 +28,15 @@ import type {
   EventConfig,
   EventArg,
   FileNode,
-  AgentConversationUpdateParams,
 } from "@/types/interfaces/agent";
 import type { SandboxInfo, SandboxListResponse } from "@/types/interfaces/sandbox";
+import {
+  resolveBoundConversationComputerId,
+  resolveBoundComputerUnavailableKey,
+  resolveConversationComputerId,
+  resolveHomeComputerId,
+  isPersistedConversationMessageId,
+} from "@/components/conversation-input/conversationInputOptions.uts";
 import { StringAnyRecord, UploadFileInfo } from "@/types/interfaces/common";
 import { RequestResponse } from "@/types/interfaces/request";
 import { apiResCode, apiResData, apiResMessage } from "@/utils/apiResponse";
@@ -55,6 +65,8 @@ import { OpenCloseEnum } from "@/types/enums/space";
 import { SUCCESS_CODE } from "@/constants/codes.constants";
 import { API_HEADERS } from "@/constants/api.constants";
 import { ACCESS_TOKEN } from "@/constants/home.constants";
+import { applyBearerAuthorization } from "@/utils/authSession";
+import { applyXClientTypeHeader } from "@/utils/appWebViewDetect";
 import { chatService } from "@/utils/chatService";
 import {
   isStreamPerfMockEnabled,
@@ -67,7 +79,6 @@ import {
   StreamBurstDetector,
 } from "@/subpackages/components/ai-msg/plainStreamDisplay.uts";
 import { resolveStreamRenderProfile, STREAM_RENDER_KIND_PLAIN } from "@/subpackages/components/ai-msg/streamRenderPolicy.uts";
-import { isAppInBackground } from "@/utils/appLifecycle.uts";
 import { bumpPollGeneration } from "@/subpackages/hooks/useConversationStatusPolling.uts";
 import {
   StreamChunk,
@@ -78,7 +89,6 @@ import {
   apiAgentConversationCreate,
   apiAgentConversation,
   apiAgentConversationChatSuggest,
-  apiAgentConversationUpdate,
   apiAgentConversationChatStop,
   apiTempChatConversationStop,
   apiTempChatConversationQuery,
@@ -90,6 +100,7 @@ import {
   apiCollectAgent,
   apiUnCollectAgent,
   apiGetStaticFileList,
+  apiSearchFiles,
 } from "@/servers/agentDev";
 import {
   apiGetSandboxList,
@@ -134,20 +145,23 @@ import AgentDetailUtils from "./AgentDetailUtils.uts";
 import { TEMP_CONVERSATION_UID } from "@/constants/common.constants";
 import { getApiBaseUrl } from "@/constants/config";
 import { CustomActionService } from "@/subpackages/utils/customActionService";
-import { transformFlatListToTree } from "@/subpackages/utils/fileTree";
+import { transformFlatListToTree, mergeDirectoryLevelFiles } from "@/subpackages/utils/fileTree";
 import {
   extractTaskResult,
   getFileProxyUrlByConversationIdAndFilePath,
+  FILE_PREVIEW_SOURCE_ARTIFACT,
   jumpToFilePreviewPage,
 } from "@/utils/system.uts";
 import { t } from "@/utils/i18n";
-import { stopAllSpeechPlayback } from "@/subpackages/utils/voice/stopAllSpeechPlayback";
-import { buildAssistantSpeakableText } from "@/subpackages/utils/voice/textFilter";
+import { replaceLocationHash } from "@/utils/conversationShareUrl.uts";
+import { stopAllSpeechPlayback } from "@/utils/voice/stopAllSpeechPlayback";
+import { buildAssistantSpeakableText } from "@/utils/voice/textFilter";
 import { extractOpenUiArtifactFromMessage } from "@/utils/openUiSchema.uts";
 import {
   isAssistantMessageInfo,
   canReuseAssistantOnSubResume,
   isTurnUserReadyFromMessageInfoList,
+  readBizEnumStr,
 } from "@/subpackages/utils/subResumeGate.uts";
 
 /** 超时回调类型 */
@@ -156,6 +170,24 @@ type NullableTimeoutCallback = any | null;
 
 /** 每页加载消息数量 */
 const MESSAGE_LIST_SIZE = 10;
+
+/**
+ * resumeConversationState 的返回：续接判定 + 本次拉取的会话详情响应。
+ * 续接链（resume → sub → 订阅检查）复用同一份响应，避免三次全量详情请求。
+ * response 在「早退未拉取」时为 null，调用方需自行补拉。
+ */
+export class ConversationResumeResult {
+  needResume: boolean = false;
+  response: RequestResponse<ConversationInfo> | null = null;
+
+  constructor(
+    needResume: boolean,
+    response: RequestResponse<ConversationInfo> | null,
+  ) {
+    this.needResume = needResume;
+    this.response = response;
+  }
+}
 
 /**
  * 为助手草稿写入可播报缓存（工具栏点击时直接用，避免重复清洗）。
@@ -299,6 +331,8 @@ class _ConversationChatSuggestParams implements ConversationChatSuggestParams {
   sandboxId?: string;
   skillIds?: number[];
   agentMode?: "ask" | "yolo";
+  // 接口 ConversationChatParams.selectedDocs（Kotlin 需实现全部成员；可选签名保持一致）
+  selectedDocs?: SelectedDocInfo[];
 
   constructor(raw: any | null) {
     if (raw == null) {
@@ -320,6 +354,10 @@ class _ConversationChatSuggestParams implements ConversationChatSuggestParams {
     const selectedRaw = readRawField(raw, "selectedComponents");
     if (selectedRaw != null) {
       this.selectedComponents = selectedRaw as AgentSelectedComponentInfo[];
+    }
+    const selectedDocsRaw = readRawField(raw, "selectedDocs");
+    if (selectedDocsRaw != null) {
+      this.selectedDocs = selectedDocsRaw as SelectedDocInfo[];
     }
     const variableRaw = readRawField(raw, "variableParams");
     if (variableRaw != null) {
@@ -343,7 +381,7 @@ class _ConversationChatSuggestParams implements ConversationChatSuggestParams {
   }
 }
 
-function buildConversationChatSuggestParams(raw: any): ConversationChatSuggestParams {
+function buildConversationChatSuggestParams(raw: any | null): ConversationChatSuggestParams {
   return new _ConversationChatSuggestParams(raw);
 }
 
@@ -545,13 +583,6 @@ function parseAgentSelectedSandbox(raw: any | null): UTSJSONObject {
   return parsed != null ? parsed : new UTSJSONObject();
 }
 
-function sandboxListContains(list: SandboxInfo[], sandboxId: string): boolean {
-  for (let i = 0; i < list.length; i++) {
-    if (list[i].sandboxId == sandboxId) return true;
-  }
-  return false;
-}
-
 /** Android：UTSJSONObject 不能 as EventBindConfig，通过 class 构造 */
 class _EventArg implements EventArg {
   inputType: string | null = null;
@@ -622,18 +653,20 @@ export function parseEventBindConfig(raw: any | null): EventBindConfig | null {
 
 export default class AgentDetailService {
   private data: AgentDetailData;
+  private contextFileRequestVersion: number = 0;
+  private sandboxListRequestVersion: number = 0;
+  /** 文件树懒加载扁平缓存（name 为工作区根相对路径），对齐 AppDevPro mergeDirectoryLevelFiles */
+  private fileTreeFlatFiles: any[] = [];
   /** 流式会话代数：abort/新开流时递增，用于丢弃旧 SSE 回调 */
   private streamGeneration: number = 0;
+  /** 建议请求版本：新请求或中断续接后丢弃旧回包。 */
+  private chatSuggestRequestVersion: number = 0;
   /**
    * live/sub fail 后置 true：保持 isConversationActive 视觉态（loading 不消失），
    * 同时标记「需恢复」，busy 判断据此放行轮询 / 立即续接；
    * 续接成功 / 正常收尾 / 强制关态 / 用户停止 / 新发送时复位。
    */
   private streamResumePending: boolean = false;
-  /** 续接连续失败次数：达到阈值强制关态，避免保持态无限 loading */
-  private resumeFailStreak: number = 0;
-  /** 保持态下续接连续失败阈值 */
-  private readonly MAX_RESUME_FAIL_STREAK: number = 3;
   /**
    * SSE 流式期间的消息列表草稿：始终保存最新态，避免未 flush 时下一帧读到旧 list。
    * 对 messageList / updateMessageComponent 做短时合并，减轻主线程卡顿。
@@ -685,11 +718,8 @@ export default class AgentDetailService {
   private subStreamRequest: StreamRequest | null = null;
   /** sub 是否已订阅（执行中） */
   private isSubscribed: boolean = false;
-  /**
-   * 退后台被系统掐断 live/sub 后待回前台续接。
-   * 为 true 时不把本地 taskStatus 误标 COMPLETE/FAILED。
-   */
-  private pendingBackgroundReconnect: boolean = false;
+  private subGeneration: number = 0;
+  private subStreamStartedAt: number = 0;
   /**
    * 最近一轮 live 流启动时刻（handleConversation 开新流时刷新）。
    * 远端终态强制收尾的宽限期依据：新流启动后 REMOTE_TERMINAL_GRACE_MS 内
@@ -697,19 +727,55 @@ export default class AgentDetailService {
    */
   private liveStreamStartedAt: number = 0;
   private readonly REMOTE_TERMINAL_GRACE_MS: number = 15000;
+  /**
+   * 最近一次 handleQueryConversation 重建后的会话指纹（taskStatus + 消息数 + 末条 id/textLen）。
+   * 回前台续接时若服务端指纹与本地一致，说明会话未变化，跳过整表重建（长历史省整份 parse/adapt）。
+   */
+  private lastListFingerprint: string = "";
 
   constructor(data: AgentDetailData) {
     this.data = data;
   }
 
-  /** 是否有待回前台的后台断流续接 */
-  get needsBackgroundReconnect(): boolean {
-    return this.pendingBackgroundReconnect == true;
+  isCurrentStream(conversationId: number | null, streamGen: number): boolean {
+    return this.data.conversationId.value == conversationId && this.streamGeneration == streamGen;
   }
 
-  /** 清除后台续接标记（续接成功 / 确认已结束 / 用户停会话） */
-  clearBackgroundReconnectPending(): void {
-    this.pendingBackgroundReconnect = false;
+  /** 切换或离开会话时，断开本地订阅并作废在途恢复请求。 */
+  detachConversationStreams(): void {
+    this.streamGeneration = this.streamGeneration + 1;
+    this.streamResumePending = false;
+    this.endStreamListDraft();
+    chatService.abort();
+    this.abortSubConversation();
+  }
+
+  recoverStreamAfterBackground(hiddenAt: number): boolean {
+    const cid = this.data.conversationId.value;
+    if (cid == null || cid == 0 || this.data.isTempChat.value || this.data.isStoppingConversation.value) return false;
+    const live = chatService.isCurrentlyStreaming;
+    if (!live && !this.isSubscribed) return false;
+    const startedAt = live ? this.liveStreamStartedAt : this.subStreamStartedAt;
+    // WebView visibilitychange 与原生 onShow 可能都到达，保留已在本次恢复后打开的订阅。
+    if (startedAt > hiddenAt) return false;
+    this.detachConversationStreams();
+    this.sealStreamingAssistantBeforeClear();
+    this.clearStreamingAssistantText();
+    this.streamResumePending = true;
+    this.logStreamRecovery("disconnected", `source=foreground reason=long_background hiddenMs=${Date.now() - hiddenAt}`);
+    return true;
+  }
+
+  private logStreamRecovery(event: string, reason: string): void {
+    const cid = this.data.conversationId.value;
+    const requestId = this.data.currentConversationRequestId.value;
+    console.info(`[ChatStream] ${event} cid=${cid} requestId=${requestId} gen=${this.streamGeneration} ${reason}`);
+  }
+
+  private streamErrorReason(error: any): string {
+    const message = readRawField(error, "message");
+    const reason = message != null ? `${message}` : "";
+    return /^http_[0-9]{3}$/.test(reason) || reason == "invalid_content_type" ? reason : "transport_error";
   }
 
   /** 取得流式草稿列表（首次从 messageList 拷贝） */
@@ -988,10 +1054,7 @@ export default class AgentDetailService {
       this.flushStreamUiPublish();
       return;
     }
-    // 折叠态已发过 think 头：draft/pending 已持有最新 think，无需再开定时冲刷
-    if (thinkHeavy == true && this.lastPublishedThinkLen > 0) {
-      return;
-    }
+    // 分段思考正文也需持续发布，仍使用较长合并窗限制刷新频率。
     const wantMs =
       thinkHeavy == true
         ? this.THINK_UI_COALESCE_MS
@@ -1237,16 +1300,6 @@ export default class AgentDetailService {
     }
     const taskStatusRaw = readRawField(stopConvInfo, "taskStatus");
     if (taskStatusRaw == null || `${taskStatusRaw}` != `${TaskStatus.EXECUTING}`) {
-      // 预期 EXECUTING 才写：skip 日志用于确认「没写入是因为本来就不在执行中」，
-      // 而不是路径没走到（排查固化 EXECUTING 时 cur= 值是关键证据）
-      console.log(
-        "[AgentDetailService] taskStatus terminal skip: cur=" +
-          `${taskStatusRaw}` +
-          " next=" +
-          `${nextStatus}` +
-          " convId=" +
-          `${this.data.conversationId.value}`,
-      );
       return;
     }
     try {
@@ -1260,12 +1313,6 @@ export default class AgentDetailService {
       }
       convObj["taskStatus"] = nextStatus;
       this.data.conversationInfo.value = convObj as any;
-      console.log(
-        "[AgentDetailService] taskStatus terminal: EXECUTING -> " +
-          `${nextStatus}` +
-          " convId=" +
-          `${this.data.conversationId.value}`,
-      );
     } catch (_e) {
       // ignore
     }
@@ -1312,6 +1359,53 @@ export default class AgentDetailService {
   }
 
   /**
+   * 会话详情轻量指纹：taskStatus + 消息数 + 末条 id/text 长度。
+   * 只读原始字段（不 parseMessageList / 不 adaptHistoryMessage），用于判断
+   * 回前台时服务端会话是否变化，避免空闲场景整表重建。
+   */
+  private fingerprintConversationData(dataObj: UTSJSONObject | null): string {
+    if (dataObj == null) {
+      return "";
+    }
+    let taskStatusStr = "";
+    const taskStatusRaw = dataObj["taskStatus"];
+    if (taskStatusRaw != null) {
+      try {
+        const nested = (taskStatusRaw as UTSJSONObject)["value"];
+        if (nested != null) {
+          taskStatusStr = `${nested}`;
+        } else {
+          taskStatusStr = `${taskStatusRaw}`;
+        }
+      } catch (_e) {
+        taskStatusStr = `${taskStatusRaw}`;
+      }
+    }
+    const listRaw = dataObj["messageList"];
+    let listLen = 0;
+    let lastFp = "none";
+    if (listRaw != null && Array.isArray(listRaw)) {
+      const list = listRaw as any[];
+      listLen = list.length;
+      if (listLen > 0) {
+        const last = list[listLen - 1] as UTSJSONObject;
+        let lastId = "";
+        const lastIdRaw = last["id"];
+        if (lastIdRaw != null) {
+          lastId = `${lastIdRaw}`;
+        }
+        let lastTextLen = 0;
+        const lastTextRaw = last["text"];
+        if (lastTextRaw != null) {
+          lastTextLen = `${lastTextRaw}`.length;
+        }
+        lastFp = `${lastId}:${lastTextLen}`;
+      }
+    }
+    return `${taskStatusStr}|${listLen}|${lastFp}`;
+  }
+
+  /**
    * 处理查询会话
    */
   async handleQueryConversation(
@@ -1324,9 +1418,20 @@ export default class AgentDetailService {
       return;
     }
 
+    const responseObj = responseDataRaw as UTSJSONObject;
+    // 进页时 conversationId 会提前赋值，不能据此判断工具是否已初始化。
+    // 用上次已应用的详情识别会话：同会话刷新只更新可用工具，保留首页草稿
+    // 或用户手动选择（包括全部取消），避免续接/回补把它们覆盖为默认勾选。
+    const previousInfo = this.data.conversationInfo.value;
+    const previousId = previousInfo != null ? readRawField(previousInfo, "id") : null;
+    const incomingId = responseObj["id"];
+    const initializeToolSelection = previousId == null || incomingId == null || `${previousId}` != `${incomingId}`;
+    if (previousId != null && incomingId != null && `${previousId}` != `${incomingId}`) {
+      this.resetSandboxSelection();
+    }
     // Android: 通过 any 赋值跳过泛型运行时检查，避免 UTSJSONObject as ConversationInfo 异常
     this.data.conversationInfo.value = responseDataRaw as any;
-    const responseObj = responseDataRaw as UTSJSONObject;
+    if (!this.data.isTempChat.value) ensureConversationTitleFromDetail(responseDataRaw);
     const agentVal = this.toAgentJson(responseObj["agent"]);
     this.data.agentInfo.value = agentVal;
     if (agentVal != null) {
@@ -1354,8 +1459,9 @@ export default class AgentDetailService {
     const manualCompsArr: AgentManualComponentInfo[] =
       agentCompsRaw2 != null ? parseManualComponents(agentCompsRaw2) : [];
     this.data.manualComponents.value = manualCompsArr;
-    // 初始化默认选中组件
-    this.data.selectedComponents.value = manualCompsArr
+    // 仅首次进入/切换会话初始化默认工具；重复详情响应不能重置选中态。
+    if (initializeToolSelection) {
+      this.data.selectedComponents.value = manualCompsArr
       .filter(
         (item: AgentManualComponentInfo): boolean =>
           item.defaultSelected == DefaultSelectedEnum.Yes,
@@ -1364,9 +1470,6 @@ export default class AgentDetailService {
         (item: AgentManualComponentInfo): AgentSelectedComponentInfo =>
           new AgentSelectedComponentInfo(item.id, item.type),
       );
-    // 如果变量参数存在,则禁用变量参数
-    if (responseObj["variables"] != null) {
-      this.data.isSendMessageRef.value = true;
     }
     // 变量参数（Android：保持 any[]，禁止 as BindConfigWithSub[]）
     let _variables: any[] = [];
@@ -1382,8 +1485,10 @@ export default class AgentDetailService {
     this.data.variables.value = _variables;
     // 用户填充变量
     const vars2 = responseObj["variables"];
-    this.data.userFillVariables.value =
-      vars2 != null ? AgentDetailUtils.utsObjToRecord(vars2 as UTSJSONObject) : (new Map<string, any>() as any as StringAnyRecord);
+    if (vars2 != null && UTSJSONObject.keys(vars2 as UTSJSONObject).length > 0 && !hasMissingConversationSettings(_variables, vars2)) {
+      this.data.isSendMessageRef.value = true;
+    }
+    this.data.userFillVariables.value = vars2 as UTSJSONObject | null;
     // 消息列表（Android：UTSJSONObject[] 不能 as MessageInfo[]，通过 parseMessageList 转换）
     const rawMessageList = responseObj["messageList"];
     const _messageList = parseMessageList(rawMessageList);
@@ -1391,11 +1496,12 @@ export default class AgentDetailService {
     // 排除预置问题
     let msgRealCount = 0;
     for (let mi2 = 0; mi2 < _messageList.length; mi2++) {
-      if (_messageList[mi2].id != null) {
+      if (isPersistedConversationMessageId(_messageList[mi2].id != null ? `${_messageList[mi2].id}` : "")) {
         msgRealCount++;
       }
     }
     if (msgRealCount > 0) {
+      this.data.sandboxSelectionStarted.value = true;
       const processedMessageList = _messageList.map((message: MessageInfo) => {
         const adaptedMessage = adaptHistoryMessage(message);
         let rawText = "";
@@ -1443,6 +1549,8 @@ export default class AgentDetailService {
       this.fillChatSuggestFromAgent(responseObj);
     }
     this.data.isLoadingConversation.value = false;
+    // 记录会话指纹：后续回前台续接据此判断是否跳过整表重建（须在 messageList 落盘后记录）
+    this.lastListFingerprint = this.fingerprintConversationData(responseDataRaw);
 
     // 获取沙盒列表
     this.handleGetSandboxList();
@@ -1469,6 +1577,9 @@ export default class AgentDetailService {
       const overCallLimit = agentForSub["overCallLimit"] == true;
 
       // 是否弹出模态框：要求订阅且未订阅，或超出调用限制（已订阅时不主动弹窗）
+      // iOS 上架版无应用内购买渠道（3.1.1）：不自动弹订阅（支付）弹窗、
+      // 也不禁用输入框，避免用户在无支付渠道下被锁死在会话里；超额由后端返回错误提示。
+      // #ifndef APP-IOS
       let shouldShowModal = false;
       if (paymentRequired == true) {
         if (subscribed == false) {
@@ -1503,6 +1614,21 @@ export default class AgentDetailService {
       } else {
         this.data.subscriptionRequired.value = false;
       }
+      // #endif
+      // #ifdef APP-IOS
+      this.data.subscriptionModalVisible.value = false;
+      this.data.subscriptionRequired.value = false;
+      // iOS 上架版（3.1.1）：付费智能体不提供访问（含已购），提示后退出会话
+      if (paymentRequired == true) {
+        uni.showToast({
+          title: t("Mobile.Conversation.paidAgentUnavailable"),
+          icon: "none",
+        });
+        setTimeout(() => {
+          uni.navigateBack({});
+        }, 800);
+      }
+      // #endif
     }
   }
 
@@ -1696,7 +1822,7 @@ export default class AgentDetailService {
 
     const requestIdRaw = readRawField(res, "requestId");
     const requestIdStr = requestIdRaw != null ? `${requestIdRaw}` : "";
-    this.data.currentConversationRequestId.value = requestIdStr;
+    if (requestIdStr.length > 0) this.data.currentConversationRequestId.value = requestIdStr;
 
     if (this.data.messageList.value.length == 0) {
       // #ifdef APP
@@ -1731,7 +1857,11 @@ export default class AgentDetailService {
     let arraySpliceAction = 1;
     const currentMessage = list[index];
 
-    const currentTextSnapshot = readMessageText(currentMessage);
+    const isThinkEvent = eventTypeStr == `${ConversationEventTypeEnum.MESSAGE}` &&
+      `${readRawField(responseData, "type")}` == `${MessageModeEnum.THINK}`;
+    const currentTextSnapshot = isThinkEvent
+      ? readMessageText(currentMessage)
+      : finalizeInlineThink(readMessageText(currentMessage));
     const isNewConversation = currentTextSnapshot.length == 0;
 
     // 确保流式过程中消息始终可见
@@ -1858,6 +1988,7 @@ export default class AgentDetailService {
       if (type == `${MessageModeEnum.THINK}`) {
         const m = cloneMessageInfoDraft(currentMessage);
         m["think"] = `${readMessageThink(currentMessage)}${text}`;
+        m["text"] = appendInlineThink(currentTextSnapshot, text, finished);
         m["status"] = MessageStatusEnum.Incomplete;
         newMessage = buildMessageInfoFromDraft(m);
         thinkHeavyUi = true;
@@ -1972,6 +2103,7 @@ export default class AgentDetailService {
       // #endif
       const m = cloneMessageInfoDraft(currentMessage);
       m["status"] = MessageStatusEnum.Complete;
+      m["text"] = currentTextSnapshot;
       m["finalResult"] = responseData;
       m["requestId"] = requestIdStr;
       // speakableText 不在此处写入：由会话结束后的 persistLastAssistantSpeakableText 统一落盘
@@ -1991,17 +2123,12 @@ export default class AgentDetailService {
       // #endif
       const m = cloneMessageInfoDraft(currentMessage);
       m["status"] = "error";
+      m["text"] = currentTextSnapshot;
       // 出错即终态：EXECUTING 工具卡置 FAILED，否则旋转 loading 不消失（对齐 PC onError）
       const failedTools = this.patchDraftExecutingProcessingToFailed(m);
       newMessage = buildMessageInfoFromDraft(m);
       this.data.isConversationActive.value = false;
       this.markConversationTaskStatusIfExecuting(TaskStatus.FAILED);
-      console.log(
-        "[AgentDetailService] ERROR event terminal: taskStatus->FAILED toolsFailed=" +
-          `${failedTools}` +
-          " msgId=" +
-          `${currentMessageId}`,
-      );
     }
 
     // 更新消息列表草稿
@@ -2233,48 +2360,122 @@ export default class AgentDetailService {
     uni.$emit("streamMessageUpdate");
   }
 
-  // 获取文件树列表
-  async fetchFileList(cId: number): Promise<void> {
+  /** 输入词变更时立即废弃在途响应，防止旧搜索覆盖新结果。 */
+  invalidateContextFileRequest(): void {
+    this.contextFileRequestVersion += 1;
+  }
+
+  private readStaticFileList(result: RequestResponse<any>): any[] {
+    const dataRaw = apiResData<any>(result);
+    if (dataRaw == null) {
+      return [];
+    }
+    const rdFiles = dataRaw as UTSJSONObject;
+    const filesVal = rdFiles["files"];
+    if (filesVal == null) {
+      return [];
+    }
+    return filesVal as any[];
+  }
+
+  private applyWorkspaceFileTreeFiles(files: any[], directoryPath: string, reset: boolean): void {
+    if (reset == true) {
+      this.fileTreeFlatFiles = [];
+    }
+    this.fileTreeFlatFiles = mergeDirectoryLevelFiles(
+      this.fileTreeFlatFiles,
+      files,
+      directoryPath,
+    );
+    if (this.fileTreeFlatFiles.length > 0) {
+      this.data.fileList.value = transformFlatListToTree(this.fileTreeFlatFiles);
+    } else {
+      this.data.fileList.value = [];
+    }
+  }
+
+  // @ 初始列表用 file-list；有词时用 search-files。文件树按层拉取（depth=2, recursive=false）。
+  async fetchFileList(cId: number, contextOnly: boolean = false, keyword: string = ""): Promise<void> {
+    const requestVersion = this.contextFileRequestVersion;
     try {
-      this.data.isLoadingFiles.value = true;
-      const result = await apiGetStaticFileList(cId);
-      this.data.isLoadingFiles.value = false;
+      if (contextOnly) {
+        this.data.contextFileList.value = [];
+        this.data.contextFileLoading.value = true;
+        this.data.contextFileError.value = false;
+      }
+      else this.data.isLoadingFiles.value = true;
+      const result = contextOnly
+        ? keyword.length > 0
+          ? await apiSearchFiles(cId, keyword, 100)
+          : await apiGetStaticFileList(cId, "file", 100)
+        : await apiGetStaticFileList(cId, null, null, null, 2, false);
+      // 切换会话后不写回上一个会话的上下文。
+      if (contextOnly && (this.data.conversationId.value != cId || requestVersion != this.contextFileRequestVersion)) return;
       const responseCode = apiResCode(result);
       if (responseCode == SUCCESS_CODE) {
-        let files: any[] = [];
-        const dataRaw = apiResData<any>(result);
-        if (dataRaw != null) {
-          const rdFiles = dataRaw as UTSJSONObject;
-          const filesVal = rdFiles["files"];
-          if (filesVal != null) {
-            files = filesVal as any[];
+        let files: any[] = this.readStaticFileList(result);
+
+        // search-files 也可能命中目录；@ 弹层只展示文件。
+        if (contextOnly && files.length > 0) {
+          const onlyFiles: any[] = [];
+          for (let i = 0; i < files.length; i++) {
+            const fileRaw = files[i];
+            if (fileRaw != null && (fileRaw as UTSJSONObject)["isDir"] != true) {
+              onlyFiles.push(fileRaw);
+            }
           }
+          files = onlyFiles;
         }
 
-        let treeData: FileNode[] = [];
-
-        // 检查是否是新的扁平格式
-        if (files.length > 0) {
-          const firstFileRaw = files[0];
-          const firstFile =
-            firstFileRaw != null
-              ? firstFileRaw as UTSJSONObject
-              : new UTSJSONObject();
-          const firstNameVal = firstFile["name"];
-          if (firstNameVal != null && `${firstNameVal}`.length > 0) {
-            treeData = transformFlatListToTree(files);
-          } else {
-            treeData = files as FileNode[];
+        if (contextOnly) {
+          let treeData: FileNode[] = [];
+          if (files.length > 0) {
+            const firstFileRaw = files[0];
+            const firstFile =
+              firstFileRaw != null
+                ? firstFileRaw as UTSJSONObject
+                : new UTSJSONObject();
+            const firstNameVal = firstFile["name"];
+            if (firstNameVal != null && `${firstNameVal}`.length > 0) {
+              treeData = transformFlatListToTree(files);
+            } else {
+              treeData = files as FileNode[];
+            }
           }
+          this.data.contextFileList.value = treeData;
         } else {
-          treeData = files as FileNode[];
+          this.applyWorkspaceFileTreeFiles(files, "", true);
         }
-
-        this.data.fileList.value = treeData;
+      } else if (contextOnly) {
+        this.data.contextFileError.value = true;
       }
     } catch (error) {
+      if (contextOnly && this.data.conversationId.value == cId && requestVersion == this.contextFileRequestVersion) {
+        this.data.contextFileError.value = true;
+      }
     } finally {
-      this.data.isLoadingFiles.value = false;
+      if (contextOnly) {
+        if (this.data.conversationId.value == cId && requestVersion == this.contextFileRequestVersion) {
+          this.data.contextFileLoading.value = false;
+        }
+      } else this.data.isLoadingFiles.value = false;
+    }
+  }
+
+  /** 展开文件夹时按 relativePath 拉取该层及下一层，合并进已有树，不改动其它页面默认参数。 */
+  async fetchFileTreeChildren(cId: number, relativePath: string): Promise<void> {
+    if (cId <= 0 || relativePath.length == 0) {
+      return;
+    }
+    try {
+      const result = await apiGetStaticFileList(cId, null, null, relativePath, 2, false);
+      if (apiResCode(result) != SUCCESS_CODE) {
+        return;
+      }
+      const files = this.readStaticFileList(result);
+      this.applyWorkspaceFileTreeFiles(files, relativePath, false);
+    } catch (_e) {
+      // 展开失败时保持当前层，避免整棵树被清空
     }
   }
 
@@ -2287,6 +2488,9 @@ export default class AgentDetailService {
     // 是否是临时会话
     isTempChat: boolean = false,
     onTimeout : NullableTimeoutCallback,
+    onRequestStarted: NullableTimeoutCallback = null,
+    // 发送台账清除钩子：本轮流首个 SSE 数据块（=服务端已受理该条发送）时回调一次
+    onFirstChunk: NullableTimeoutCallback = null,
   ): Promise<void> {
     try {
       // 清空问题建议列表
@@ -2295,11 +2499,8 @@ export default class AgentDetailService {
       this.data.streamingAssistantText.value = "";
       this.data.streamingAssistantMessageId.value = currentMessageId;
 
-      // 标记是否已经更新过主题，确保只更新一次
-      let hasUpdatedTopic = false;
       // 本轮流代数；abort / 新开流后旧回调直接丢弃
       this.streamGeneration = this.streamGeneration + 1;
-      this.pendingBackgroundReconnect = false;
       this.endStreamListDraft();
       this.streamBurstDetector.reset(currentMessageId);
       this.data.streamDisplayPacing.value = false;
@@ -2367,6 +2568,8 @@ export default class AgentDetailService {
         );
         return;
       }
+      // 发送台账首包通知：本轮流收到首个有效数据块时只回调一次
+      let sendJournalFirstChunkSeen = false;
       await chatService.sendMessage(
         params,
         // 处理流式数据
@@ -2384,6 +2587,11 @@ export default class AgentDetailService {
             }
             // #endif
             return;
+          }
+          // 发送台账：首个有效数据块 = 服务端已受理该条发送，清除台账（仅一次）
+          if (sendJournalFirstChunkSeen != true) {
+            sendJournalFirstChunkSeen = true;
+            if (onFirstChunk != null) (onFirstChunk as () => void)();
           }
           try {
             const result = JSON.parse(chunk);
@@ -2412,31 +2620,6 @@ export default class AgentDetailService {
               }
               // #endif
               return;
-            }
-
-            // 流式数据开始时，第一次收到数据时更新主题（只执行一次）
-            const convInfo = this.data.conversationInfo.value;
-            let topicUpdated = 0;
-            if (convInfo != null) {
-              const tuVal = readRawField(convInfo, "topicUpdated");
-              if (tuVal != null) {
-                topicUpdated = tuVal as number;
-              }
-            }
-            if (
-              !hasUpdatedTopic &&
-              !isTempChat &&
-              this.data.needUpdateTopicRef.value &&
-              topicUpdated != 1 // 只有未更新过才会执行，避免重复修改标题
-            ) {
-              hasUpdatedTopic = true;
-              const convIdRaw = readRawField(params, "conversationId");
-              const messageRaw = readRawField(params, "message");
-              const convIdStr = convIdRaw != null ? `${convIdRaw}` : "";
-              const messageStr = messageRaw != null ? `${messageRaw}` : "";
-              if (convIdStr.length > 0 && messageStr.length > 0) {
-                this.handleUpdateTopic(convIdStr, messageStr);
-              }
             }
 
             this.handleChangeMessageList(resultObj, currentMessageId);
@@ -2477,20 +2660,25 @@ export default class AgentDetailService {
           if (streamGen != this.streamGeneration) {
             return;
           }
-          console.error(
-            "[AgentDetailService] Chat stream error callback:",
-            error,
-          );
-          this.finalizeStreamAbnormally(isTempChat, streamGen, onTimeout, true);
+          this.finalizeStreamAbnormally(isTempChat, streamGen, onTimeout, this.streamErrorReason(error));
         },
         isTempChat,
         // 超时 / 连接异常关闭回调（H5 onClose、App 无 SSE 终态的 HTTP complete）
-        () => {
+        (reason: string) => {
           if (streamGen != this.streamGeneration) {
             return;
           }
-          console.warn("[SSE-Stream] stream abnormal close / timeout");
-          this.finalizeStreamAbnormally(isTempChat, streamGen, onTimeout, false);
+          this.finalizeStreamAbnormally(isTempChat, streamGen, onTimeout, reason);
+        },
+        () => {
+          if (!isTempChat) {
+            const id = readRawField(params, "conversationId");
+            const firstPrompt = firstUserTitlePrompt(this.data.messageList.value);
+            const sentMessage = readRawField(params, "message");
+            const prompt = firstPrompt.length > 0 ? firstPrompt : (typeof sentMessage == "string" ? `${sentMessage}` : "");
+            if (id != null) this.handleUpdateTopic(`${id}`, prompt);
+            if (onRequestStarted != null) (onRequestStarted as () => void)();
+          }
         },
       );
     } catch (error) {
@@ -2569,7 +2757,7 @@ export default class AgentDetailService {
     const chatMessage: UTSJSONObject = {
       role: AssistantRoleEnum.USER,
       type: MessageModeEnum.CHAT,
-      text: "(perf test)",
+          text: t("Mobile.Debug.perfMessage"),
       time: nowIso,
       id: chatMessageId,
       messageType: MessageTypeEnum.USER,
@@ -2697,7 +2885,7 @@ export default class AgentDetailService {
         finished: finished,
       });
     } catch (eSpeak) {
-      console.warn("[AgentDetailService] streamSpeakFeed ignored (TTS must not break SSE)", eSpeak);
+      // ignore
     }
   }
 
@@ -2721,70 +2909,32 @@ export default class AgentDetailService {
         }
       }
     } catch (eSeal) {
-      console.warn("[AgentDetailService] sealStreamingAssistant ignored", eSeal);
+      // ignore
     }
   }
 
-  /**
-   * 流式异常收尾：冲刷草稿 → 落盘打字机正文 → 清通道 → 强制会话终态（触发全量 KaTeX）→ 回补。
-   * Android 进后台杀 SSE 时：静默软收尾 + pendingBackgroundReconnect，不标本地 COMPLETE，
-   * 等回前台 / scheduleRecover 用 sub 续流。
-   */
+  /** 连接中断后保留当前回复，普通会话由状态轮询确认并续接。 */
   private finalizeStreamAbnormally(
     isTempChat: boolean,
     streamGen: number,
     onTimeout: NullableTimeoutCallback,
-    isRealError: boolean,
+    reason: string,
   ): void {
     this.endStreamListDraft();
     this.sealStreamingAssistantBeforeClear();
     this.clearStreamingAssistantText();
-
-    const fromBackground = isAppInBackground() == true;
-    if (fromBackground == true) {
-      this.pendingBackgroundReconnect = true;
-      // 保持「生成中」，便于回前台续接；不调 onTimeout（避免按钮态立刻变空闲）
-      console.warn(
-        "[SSE-Stream] soft finalize while background, pending reconnect gen=" +
-          `${streamGen}`,
-      );
-      this.scheduleRecoverIfAssistantLoading(isTempChat, streamGen);
-      return;
-    }
+    this.logStreamRecovery("disconnected", `source=live reason=${reason}`);
 
     if (isTempChat == true) {
-      // 临时会话无 conversationId，无法续接：与正常 complete 对齐，延后 inactive，
-      // 让 ai-msg 走 fallback_full + KaTeX 终态刷图
-      const genAtAbnormal = this.streamGeneration;
+      // 临时会话没有可续接的服务端会话。
+      const conversationId = this.data.conversationId.value;
       setTimeout(() => {
-        if (genAtAbnormal != this.streamGeneration) {
-          return;
-        }
+        if (!this.isCurrentStream(conversationId, streamGen)) return;
         this.data.isConversationActive.value = false;
-        this.markConversationTaskCompleteIfExecuting();
       }, 150);
-      if (onTimeout != null) {
-        (onTimeout as () => void)();
-      }
-      return;
+    } else {
+      this.streamResumePending = true;
     }
-
-    // 普通会话：fail 不关态（保持 loading 视觉，避免「消失→续接→又出现」翻转）。
-    // 标记「需恢复」并立即续接；能否续接由 scheduleRecoverIfAssistantLoading 判断
-    // （能 → sub 恢复；不能 / 后端已结束 → 收尾关态），连续失败达阈值强制关态并落 FAILED
-    // （cleanupSub 的 resumeFailStreak 阈值路径；taskStatus 终态在那里写，不在 fail 时刻写：
-    // 若立即落 FAILED，网络抖动后续接成功时会与「任务实际仍在执行」矛盾，且重引翻转）。
-    // isRealError 仅用于日志区分来源（真实网络 error vs timeout/异常关闭兜底）。
-    console.log(
-      "[SSE-Stream] abnormal finalize: isRealError=" +
-        `${isRealError}` +
-        " gen=" +
-        `${streamGen}` +
-        " -> resumePending",
-    );
-    this.streamResumePending = true;
-    this.resumeFailStreak = this.resumeFailStreak + 1;
-    this.scheduleRecoverIfAssistantLoading(false, streamGen);
     if (onTimeout != null) {
       (onTimeout as () => void)();
     }
@@ -2818,10 +2968,7 @@ export default class AgentDetailService {
       }
       this.data.messageList.value = [...list.slice(0, list.length - 1), updated];
     } catch (ePersist) {
-      console.warn(
-        "[AgentDetailService] persistSpeakableText ignored (must not break SSE/UI)",
-        ePersist,
-      );
+      // ignore
     }
   }
 
@@ -2832,10 +2979,8 @@ export default class AgentDetailService {
     params: ConversationChatParams | TempConversationChatParams,
     isTempChat: boolean,
   ): Promise<void> {
-    // 正常结束：清后台续接标记与保持态标记
-    this.pendingBackgroundReconnect = false;
+    // 正常结束后停止续接。
     this.streamResumePending = false;
-    this.resumeFailStreak = 0;
     // 完成回调里已同步 endStreamListDraft；此处再调一次幂等兜底（异常入口/竞态）
     this.endStreamListDraft();
 
@@ -2875,16 +3020,11 @@ export default class AgentDetailService {
     // 仅当最后一条消息仍有未决 OpenUI 时回补，避免所有普通会话额外请求。
     await this.hydrateCompletedOpenUiIfNeeded(isTempChat);
 
-    // 如果不是临时会话,则处理问题建议，临时会话，不需要处理问题建议
+    // live 与 sub 共用建议加载，临时会话保持不生成建议。
     if (!isTempChat) {
-      if (this.data.isSuggest.value) {
-        const suggestParams = buildConversationChatSuggestParams(params);
-        const responseData = await apiAgentConversationChatSuggest(suggestParams);
-        // 更新问题建议列表
-        const rd = responseData != null ? responseData.data : null;
-        this.data.chatSuggestList.value = rd != null ? (rd as any[]) : [];
-      }
+      await this.refreshChatSuggest(buildConversationChatSuggestParams(params), genAtComplete);
     }
+    if (genAtComplete != this.streamGeneration) return;
     // 会话完成后根据消息列表中的最后一条消息 判断是否存在 <task-result> 标签
     const lastMessage =
       this.data.messageList.value[this.data.messageList.value.length - 1];
@@ -2902,7 +3042,7 @@ export default class AgentDetailService {
                 taskResult.file,
               );
             if (fileProxyUrl != null) {
-              jumpToFilePreviewPage(cidStr, fileProxyUrl);
+              jumpToFilePreviewPage(cidStr, fileProxyUrl, FILE_PREVIEW_SOURCE_ARTIFACT);
             }
           }
       } catch (error) {
@@ -2915,6 +3055,33 @@ export default class AgentDetailService {
     // 正常 onComplete 不做 recover；异常断流由 finalize → 详情回补，EXECUTING 由页面轮询开 sub
   }
 
+  /** 回复完成后加载建议；失败不影响收尾，旧会话/旧轮次的结果不得覆盖当前建议。 */
+  private async refreshChatSuggest(
+    params: ConversationChatSuggestParams,
+    streamGen: number,
+  ): Promise<void> {
+    const conversationId = params.conversationId;
+    if (this.data.isTempChat.value || !this.data.isSuggest.value || conversationId <= 0 ||
+      this.data.conversationId.value != conversationId || this.streamGeneration != streamGen) {
+      return;
+    }
+    this.chatSuggestRequestVersion = this.chatSuggestRequestVersion + 1;
+    const requestVersion = this.chatSuggestRequestVersion;
+    try {
+      const response = await apiAgentConversationChatSuggest(params);
+      if (requestVersion != this.chatSuggestRequestVersion || this.streamGeneration != streamGen ||
+        this.data.conversationId.value != conversationId || this.data.isTempChat.value || !this.data.isSuggest.value) {
+        return;
+      }
+      if (apiResCode(response) != SUCCESS_CODE) return;
+      // Android 响应是 UTSJSONObject，统一用 apiResData，避免接口属性访问。
+      const suggestions = apiResData<any>(response);
+      this.data.chatSuggestList.value = suggestions != null ? (suggestions as any[]) : [];
+    } catch (error) {
+      // ignore
+    }
+  }
+
   /** 用历史详情链路回补已完成但 live SSE 未携带 ref 的 OpenUI。 */
   private async hydrateCompletedOpenUiIfNeeded(isTempChat: boolean): Promise<void> {
     if (isTempChat) {
@@ -2925,6 +3092,7 @@ export default class AgentDetailService {
       return;
     }
     // RENDER_UI ref 由后端异步落库，实测可能晚于正文流结束数秒。
+    const streamGen = this.streamGeneration;
     const delays = [250, 750, 1500, 3000, 6000] as number[];
     for (let i = 0; i < delays.length; i++) {
       const currentList = this.data.messageList.value;
@@ -2934,11 +3102,13 @@ export default class AgentDetailService {
       }
       await waitForOpenUiHydrate(delays[i]);
       // 用户已发起下一轮时，禁止旧完成回调覆盖新消息。
-      if (this.data.isConversationActive.value || chatService.isCurrentlyStreaming) {
+      if (!this.isCurrentStream(conversationId, streamGen) ||
+        this.data.isConversationActive.value || chatService.isCurrentlyStreaming) {
         return;
       }
       try {
         const res = await apiAgentConversation(conversationId);
+        if (!this.isCurrentStream(conversationId, streamGen)) return;
         if (apiResCode(res) == SUCCESS_CODE) {
           await this.handleQueryConversation(res);
         }
@@ -2949,113 +3119,46 @@ export default class AgentDetailService {
   }
 
   /**
-   * App：流异常中断后拉一次会话详情补终态；
-   * 若后端仍为 EXECUTING，立刻开 sub 续流（不等页面轮询，避免「第一句后卡住、结束才整段出来」）。
-   */
-  private scheduleRecoverIfAssistantLoading(
-    isTempChat: boolean,
-    streamGenAtSchedule: number,
-  ): void {
-    if (isTempChat == true) {
-      return;
-    }
-    let needRecover = false;
-    const listForRecover = this.data.messageList.value;
-    if (listForRecover.length > 0) {
-      const lastForRecover = listForRecover[listForRecover.length - 1];
-      if (
-        lastForRecover != null &&
-        lastForRecover.messageType == MessageTypeEnum.ASSISTANT
-      ) {
-        const status = lastForRecover.status;
-        const textLen = readMessageText(lastForRecover).trim().length;
-        const noFinal = lastForRecover.finalResult == null;
-        if (
-          noFinal == true &&
-          (status == MessageStatusEnum.Loading ||
-            status == MessageStatusEnum.Incomplete ||
-            textLen == 0)
-        ) {
-          needRecover = true;
-        }
-      }
-    }
-    if (needRecover != true && this.pendingBackgroundReconnect != true) {
-      // 无需恢复（正文已生成完 / 已是终态）：结束保持态，收尾关态
-      this.streamResumePending = false;
-      const genAtNoRecover = this.streamGeneration;
-      setTimeout(() => {
-        if (genAtNoRecover != this.streamGeneration) {
-          return;
-        }
-        this.data.isConversationActive.value = false;
-        this.markConversationTaskCompleteIfExecuting();
-      }, 150);
-      return;
-    }
-    setTimeout(() => {
-      if (streamGenAtSchedule != this.streamGeneration) {
-        return;
-      }
-      // 已由 live/sub 接管则无需再拉
-      if (this.isSubscribed == true || chatService.isCurrentlyStreaming) {
-        return;
-      }
-      this.resumeConversationState().then((needSub: boolean) => {
-        if (needSub != true) {
-          // 后端已结束：清 pending，结束保持态，收尾关态（避免保持态无限 loading）
-          this.pendingBackgroundReconnect = false;
-          this.streamResumePending = false;
-          this.data.isConversationActive.value = false;
-          this.markConversationTaskCompleteIfExecuting();
-          return;
-        }
-        if (streamGenAtSchedule != this.streamGeneration) {
-          return;
-        }
-        if (this.isSubscribed == true || chatService.isCurrentlyStreaming) {
-          return;
-        }
-        const cid = this.data.conversationId.value;
-        if (cid == null || cid == 0) {
-          return;
-        }
-        this.handleSubConversation(cid, null);
-      });
-    }, 400);
-  }
-
-  /**
    * 订阅 sub 流恢复 EXECUTING 会话的流式输出（刷新/重进/断流回补/跨端续接）。
    *
    * 四端（H5 / iOS / Android / 微信小程序）同一路径：
-   * 1) reload 会话详情 → 2) subResumeGate 确认本轮用户已在列表 →
-   * 3) ensurePlaceholder（复用进行中助手或新建）→ 4) GET /chat/sub →
-   * 5) handleChangeMessageList 写 UI + streamSpeakFeed（TTS）
+   * 1) reload 会话详情（续接链已拉过新鲜详情时复用 preloadedResponse，跳过二次全量请求）→
+   * 2) subResumeGate 确认本轮用户已在列表 → 3) ensurePlaceholder（复用进行中助手或新建）→
+   * 4) GET /chat/sub → 5) handleChangeMessageList 写 UI + streamSpeakFeed（TTS）
    *
-   * onSubClose: sub 关闭（完成/错误/超时）时回调，页面据此恢复轮询。
+   * @param preloadedResponse 续接链（resumeConversationState / 进页 / 轮询）刚拉取的新鲜详情响应，
+   *                          非 null 时跳过方法内的 apiAgentConversation 重拉。
+   * @param skipListRebuild   true 时跳过 messageList 整表重建（仅当调用方已用同一响应重建过列表，
+   *                         如 resume/进页路径；轮询路径因未重建必须传 false）。
+   * @param onSubClose        sub 关闭（完成/错误/超时）时回调，页面据此恢复轮询。
    */
   async handleSubConversation(
     conversationId: number,
     onSubClose: any | null = null,
+    // 轮询等调用方可能以 any 持有该响应（UTS 不做 any→UTSJSONObject 隐式转换），故放宽为 any，
+    // 使用处显式 cast（见下方 result 赋值），避免 error17。
+    preloadedResponse: any | null = null,
+    skipListRebuild: boolean = false,
   ): Promise<void> {
-    // 防重 / live SSE 在跑时不订阅
-    if (this.isSubscribed) {
-      return;
-    }
-    if (chatService.isCurrentlyStreaming) {
-      return;
-    }
+    if (this.data.conversationId.value != conversationId || this.isSubscribed ||
+      chatService.isCurrentlyStreaming || this.data.isStoppingConversation.value) return;
 
     // 先中断旧 sub，再标记订阅（abort 会置 isSubscribed=false，必须在标记前）
     this.abortSubConversation();
     this.isSubscribed = true;
-    // 已接管续流：清 pending；若随后在后台再被掐断，softCleanup 会再置位
-    this.pendingBackgroundReconnect = false;
+    this.subStreamStartedAt = Date.now();
+    const streamGen = this.streamGeneration;
+    const subscriptionGen = this.subGeneration;
+    const isCurrentSub = (): boolean =>
+      this.isSubscribed && this.subGeneration == subscriptionGen &&
+      this.isCurrentStream(conversationId, streamGen);
+    const suggestParams = buildConversationChatSuggestParams(null);
+    suggestParams.conversationId = conversationId;
 
     // 可变：复用历史助手时会改成已有 id
     let targetMessageId = generateUniqueId();
     let hasBoundTarget = false;
+    let replayHistory: MessageInfo[] | null = null;
     /** 仅当新建了空占位时，cleanup 才允许删掉空泡 */
     let createdNewPlaceholder = false;
 
@@ -3092,39 +3195,18 @@ export default class AgentDetailService {
       this.data.messageList.value = next;
     };
 
-    let isCleanedUp = false;
-    const cleanupSub = (finalizeMessage: boolean, keepActive: boolean): void => {
-      if (isCleanedUp) {
-        return;
-      }
-      isCleanedUp = true;
+    const cleanupSub = (retryReason: string | null): void => {
+      if (!isCurrentSub()) return;
       this.endStreamListDraft();
-      if (this.subStreamRequest != null) {
-        this.subStreamRequest!.abort();
-        this.subStreamRequest = null;
-      }
-      this.isSubscribed = false;
-      if (finalizeMessage == true) {
-        this.finalizeTerminalAssistantMessage();
-      }
-      // 与 live SSE 完成对齐：先冲刷 TTS 终态，再关会话态（否则播报图标卡住）
-      this.sealStreamingAssistantBeforeClear();
-      if (keepActive == true) {
-        // 续接失败：保持进行中视觉（loading 不消失），标记待恢复由轮询再续接；
-        // 连续失败达阈值才强制关态，避免后端一直 EXECUTING 且 sub 一直失败时无限 loading。
-        this.streamResumePending = true;
-        this.resumeFailStreak = this.resumeFailStreak + 1;
-        if (this.resumeFailStreak >= this.MAX_RESUME_FAIL_STREAK) {
-          this.streamResumePending = false;
-          this.resumeFailStreak = 0;
-          this.data.isConversationActive.value = false;
-          this.markConversationTaskStatusIfExecuting(TaskStatus.FAILED);
-        }
+      this.abortSubConversation();
+      this.streamResumePending = retryReason != null;
+      if (retryReason != null) {
+        this.logStreamRecovery("disconnected", `source=sub reason=${retryReason}`);
       } else {
-        this.streamResumePending = false;
-        this.resumeFailStreak = 0;
+        this.finalizeTerminalAssistantMessage();
         this.data.isConversationActive.value = false;
       }
+      this.sealStreamingAssistantBeforeClear();
       this.clearStreamingAssistantText();
       removeEmptyPlaceholder();
       if (onSubClose != null) {
@@ -3132,117 +3214,86 @@ export default class AgentDetailService {
       }
     };
 
-    /** 后台被系统掐断 sub：清订阅、保留 pending，不标 FAILED / 不关生成中 */
-    const softCleanupSubWhileBackground = (): void => {
-      if (isCleanedUp) {
-        return;
-      }
-      isCleanedUp = true;
-      this.endStreamListDraft();
-      if (this.subStreamRequest != null) {
-        this.subStreamRequest!.abort();
-        this.subStreamRequest = null;
-      }
-      this.isSubscribed = false;
-      this.pendingBackgroundReconnect = true;
-      console.warn(
-        "[SSE-Sub] soft cleanup while background, pending reconnect",
-      );
-      if (onSubClose != null) {
-        (onSubClose as () => void)();
-      }
-    };
-
-    // 1. reload 历史（拿最新 messageList）
+    // 1. 拿最新会话详情（拿最新 messageList）。
+    // 续接链（resume / 进页 / 轮询）已有新鲜响应时复用，跳过二次全量请求；
+    // 否则仍自拉一次（兜底）。
     try {
-      const result = await apiAgentConversation(conversationId);
-      // await 期间本地可能已接管（用户发消息 → live SSE / 新一轮发送 abort 本 sub）：
-      // 放弃续接，避免用 reload 的旧列表覆盖本地刚写入的用户+Loading 气泡（ai-msg 闪没），
-      // 或形成 live+sub 双流。此时 send 流程已 abort 本 sub（isSubscribed=false），无需 cleanupSub。
-      if (this.isSubscribed == false || chatService.isCurrentlyStreaming == true) {
-        // 确保不残留订阅标记，避免阻塞后续轮询续接
-        this.isSubscribed = false;
+      let result: RequestResponse<ConversationInfo> | null = null;
+      if (preloadedResponse != null) {
+        result = preloadedResponse as RequestResponse<ConversationInfo>;
+      } else {
+        result = await apiAgentConversation(conversationId);
+      }
+      if (!isCurrentSub()) return;
+      const code = apiResCode(result!);
+      if (code != SUCCESS_CODE) {
+        cleanupSub(`detail_failed code=${code}`);
         return;
       }
-      if (apiResCode(result) != SUCCESS_CODE) {
-        // reload 失败：保持态（不关 loading），等待轮询再续接
-        cleanupSub(false, true);
-        return;
-      }
-      const dataRaw = apiResData<any>(result);
+      const dataRaw = apiResData<any>(result!);
       if (dataRaw == null) {
-        cleanupSub(false, true);
+        cleanupSub("detail_missing");
         return;
       }
       const dataObj = dataRaw as UTSJSONObject;
-      const taskStatusRaw = dataObj["taskStatus"];
-      const taskStatusStr =
-        taskStatusRaw != null ? `${taskStatusRaw}` : "";
-      // 轮询与详情之间任务可能已结束；此时不可再建立 sub 或插入占位
-      if (taskStatusStr != `${TaskStatus.EXECUTING}`) {
-        // 仍刷新一次列表，避免界面停在半截字
-        await this.handleQueryConversation(result);
-        // 刷新期间本地可能已接管（用户新发送）：放弃收尾，避免覆盖新会话状态
-        if (this.isSubscribed == false || chatService.isCurrentlyStreaming == true) {
-          this.isSubscribed = false;
-          return;
+      const taskStatus = readBizEnumStr(dataObj, "taskStatus");
+      if (taskStatus != `${TaskStatus.EXECUTING}`) {
+        const completed = taskStatus == `${TaskStatus.COMPLETE}`;
+        if (completed || taskStatus == `${TaskStatus.FAILED}` || taskStatus == `${TaskStatus.CANCEL}`) {
+          if (skipListRebuild != true) await this.handleQueryConversation(result!);
+          if (!isCurrentSub()) return;
+          cleanupSub(null);
+          if (completed) this.refreshChatSuggest(suggestParams, streamGen);
+        } else {
+          cleanupSub("detail_not_executing");
         }
-        // 后端已非执行中：正常收尾关态
-        cleanupSub(true, false);
         return;
       }
-      const rawMessageList = dataObj["messageList"];
-      const parsedList = parseMessageList(rawMessageList);
-      if (parsedList.length > 0) {
-        const processed: MessageInfo[] = [];
-        for (let mi = 0; mi < parsedList.length; mi++) {
-          const message = parsedList[mi];
-          const adaptedMessage = adaptHistoryMessage(message);
-          let rawText = "";
-          if (adaptedMessage.text != null) {
-            rawText = `${adaptedMessage.text}`;
+      ensureConversationTitleFromDetail(dataObj);
+      const agent = dataObj["agent"];
+      if (agent != null) {
+        this.data.isSuggest.value = readRawField(agent, "openSuggest") == OpenCloseEnum.Open;
+      }
+      // skipListRebuild=true：列表已由调用方（resume/进页的 handleQueryConversation）
+      // 用同一响应重建过，此处不再重复 parse，仅复用其重建结果。
+      if (skipListRebuild != true) {
+        const rawMessageList = dataObj["messageList"];
+        const parsedList = parseMessageList(rawMessageList);
+        if (parsedList.length > 0) {
+          const processed: MessageInfo[] = [];
+          for (let mi = 0; mi < parsedList.length; mi++) {
+            const message = parsedList[mi];
+            const adaptedMessage = adaptHistoryMessage(message);
+            let rawText = "";
+            if (adaptedMessage.text != null) {
+              rawText = `${adaptedMessage.text}`;
+            }
+            const text = handleMessageProcess(rawText);
+            let id = generateUniqueId();
+            if (adaptedMessage.id != null) {
+              id = `${adaptedMessage.id}`;
+            }
+            adaptedMessage.text = text;
+            adaptedMessage.id = id;
+            processed.push(adaptedMessage);
           }
-          const text = handleMessageProcess(rawText);
-          let id = generateUniqueId();
-          if (adaptedMessage.id != null) {
-            id = `${adaptedMessage.id}`;
-          }
-          adaptedMessage.text = text;
-          adaptedMessage.id = id;
-          processed.push(adaptedMessage);
+          // sub 重载的历史可能携带 pending 审批/提问：reconcile 后才进入可渲染队列（对齐 main）
+          replayHistory = reconcileAcpPermissionStatusesInMessageList(processed);
         }
-        // sub 重载的历史可能携带 pending 审批/提问：reconcile 后才进入可渲染队列（对齐 main）
-        this.data.messageList.value =
-          reconcileAcpPermissionStatusesInMessageList(processed);
       }
 
       // 与轮询门禁共用 subResumeGate：本轮用户未进列表则不开 sub（四端一致）
       if (
-        isTurnUserReadyFromMessageInfoList(this.data.messageList.value) !=
+        isTurnUserReadyFromMessageInfoList(replayHistory ?? this.data.messageList.value) !=
         true
       ) {
-        // 用户未就绪：保持态，等下一轮轮询门禁通过后再续接
-        cleanupSub(false, true);
+        cleanupSub("turn_user_pending");
         return;
       }
 
-      // 续接成功接管：清除保持态标记与失败计数
-      this.streamResumePending = false;
-      this.resumeFailStreak = 0;
       this.data.isConversationActive.value = true;
-    } catch (error) {
-      // await 期间本地已接管（用户发消息 → live SSE）：直接放弃续接，避免 cleanupSub 误关
-      // 本地刚置位的 isConversationActive；此时 send 已 abort 本 sub，无需清态
-      if (this.isSubscribed == false || chatService.isCurrentlyStreaming == true) {
-        this.isSubscribed = false;
-        return;
-      }
-      console.error(
-        "[AgentDetailService] handleSubConversation reload failed:",
-        error,
-      );
-      // reload 失败：保持态，等待轮询再续接
-      cleanupSub(false, true);
+    } catch (_error) {
+      cleanupSub("detail_request_error");
       return;
     }
 
@@ -3257,6 +3308,8 @@ export default class AgentDetailService {
         return;
       }
       hasBoundTarget = true;
+      // 看到实际回放前保留屏幕上的半截回复，避免连接失败或回放尚未到达时只剩用户提示词。
+      if (replayHistory != null) this.data.messageList.value = replayHistory as MessageInfo[];
       const list = this.data.messageList.value;
       if (list.length > 0) {
         const last = list[list.length - 1];
@@ -3308,84 +3361,68 @@ export default class AgentDetailService {
     };
 
     // 3. 订阅 sub（GET SSE）—— 四端同一 URL / 同一 handleChangeMessageList 写 UI+TTS
+    // 鉴权与 live SSE（chatService）一致：
+    // - App / 小程序 / App 内嵌 H5 → Authorization Bearer
+    // - 浏览器 H5 生产 → 不写 Bearer，继续 Cookie ticket
     const token = uni.getStorageSync(ACCESS_TOKEN);
     const header = new UTSJSONObject(API_HEADERS as UTSJSONObject);
-    // H5 / 小程序 / App 统一带 Bearer（与 live SSE 一致；H5 生产环境有 cookie 时多带也不影响）
-    if (token != null && `${token}`.length > 0) {
-      header["Authorization"] = `Bearer ${token}`;
-    }
+    applyBearerAuthorization(header, token != null ? `${token}` : null);
+    applyXClientTypeHeader(header);
 
-    this.subStreamRequest = new StreamRequest();
+    const subRequest = new StreamRequest();
+    this.subStreamRequest = subRequest;
+    let hasReplay = false;
     const requestConfig = new StreamRequestConfig();
     requestConfig.url = `${getApiBaseUrl()}/api/agent/conversation/chat/sub/${conversationId}`;
     requestConfig.method = "GET";
     requestConfig.headers = header;
     requestConfig.onChunk = (chunk: StreamChunk) => {
-      if (chunk.type != "content") {
-        return;
-      }
+      if (!isCurrentSub() || chunk.type != "content") return;
       try {
         const result = JSON.parse(chunk.data);
-        if (result == null) {
-          return;
-        }
-        const resultObj = result;
-        // 干预事件字段常在 _intervention/result.data，顶层 data 可能为 null；先放行给事件识别
-        const isInterventionChunk =
-          isAcpPermissionEvent(resultObj) || isMcpAskToolCallEvent(resultObj);
-        if (readRawField(resultObj, "data") == null && !isInterventionChunk) {
-          if (shouldSkipSsePayloadWithoutData(resultObj)) {
-            return;
-          }
-          return;
-        }
+        if (result == null) return;
+        // 干预事件可能没有顶层 data，仍需交给业务层。
+        const isIntervention = isAcpPermissionEvent(result) || isMcpAskToolCallEvent(result);
+        if (readRawField(result, "data") == null && !isIntervention) return;
+        const eventType = readBizEnumStr(result, "eventType");
+        // 只有终态帧时，保留已有回复，等详情回补落库正文。
+        if (eventType == `${ConversationEventTypeEnum.FINAL_RESULT}` && !hasReplay) return;
         ensurePlaceholder();
-        this.handleChangeMessageList(resultObj, targetMessageId);
-        const eventTypeRaw = readRawField(resultObj, "eventType");
-        const eventTypeStr =
-          eventTypeRaw != null ? `${eventTypeRaw}` : "";
-        if (eventTypeStr == `${ConversationEventTypeEnum.ERROR}`) {
-          // 服务端明确报错：正常收尾关态
-          cleanupSub(true, false);
+        this.handleChangeMessageList(result, targetMessageId);
+        if (!hasReplay) {
+          hasReplay = true;
+          this.streamResumePending = false;
+          this.logStreamRecovery("reconnected", "source=sub");
         }
-      } catch (e) {
+        if (eventType == `${ConversationEventTypeEnum.ERROR}`) {
+          cleanupSub(null);
+        }
+      } catch (_error) {
       }
     };
     requestConfig.onComplete = () => {
-      // sub SSE 正常结束：立刻关掉 Loading（不等 ChatFinished / 详情回拉）
-      this.pendingBackgroundReconnect = false;
+      if (!isCurrentSub()) return;
+      if (!hasReplay) {
+        cleanupSub("terminal_without_replay");
+        return;
+      }
+      this.logStreamRecovery("recovery_finished", "source=sub reason=terminal_frame");
       this.markConversationTaskCompleteIfExecuting();
-      // 正常完成：收尾关态
-      cleanupSub(true, false);
+      cleanupSub(null);
+      this.refreshChatSuggest(suggestParams, streamGen);
     };
     requestConfig.onError = (error: any) => {
-      if (isAppInBackground() == true) {
-        softCleanupSubWhileBackground();
-        return;
-      }
-      this.pendingBackgroundReconnect = false;
-      // sub 流失败：保持态（不关 loading），由轮询再续接；连续失败达阈值才收尾
-      cleanupSub(false, true);
+      cleanupSub(this.streamErrorReason(error));
     };
-    requestConfig.onTimeout = () => {
-      if (isAppInBackground() == true) {
-        softCleanupSubWhileBackground();
-        return;
-      }
-      this.pendingBackgroundReconnect = false;
-      // sub 超时：保持态，等待轮询再续接
-      cleanupSub(false, true);
+    requestConfig.onTimeout = (reason: string) => {
+      cleanupSub(reason);
     };
 
+    this.logStreamRecovery("reconnect_attempt", "source=sub reason=executing");
     try {
-      await this.subStreamRequest!.request(requestConfig);
+      await subRequest.request(requestConfig);
     } catch (error) {
-      if (isAppInBackground() == true && isCleanedUp != true) {
-        softCleanupSubWhileBackground();
-      } else {
-        // sub 请求异常：保持态，等待轮询再续接
-        cleanupSub(false, true);
-      }
+      cleanupSub(this.streamErrorReason(error));
     }
   }
 
@@ -3393,6 +3430,8 @@ export default class AgentDetailService {
    * 中断 sub 流恢复连接
    */
   abortSubConversation(): void {
+    this.subGeneration = this.subGeneration + 1;
+    this.chatSuggestRequestVersion = this.chatSuggestRequestVersion + 1;
     if (this.subStreamRequest != null) {
       this.subStreamRequest!.abort();
       this.subStreamRequest = null;
@@ -3543,32 +3582,37 @@ export default class AgentDetailService {
    *
    * @returns 是否执行了强制收尾（false = 判定为陈旧终态，已忽略）
    */
-  handleRemoteConversationTerminal(): boolean {
-    if (chatService.isCurrentlyStreaming) {
+  handleRemoteConversationTerminal(response: RequestResponse<ConversationInfo>): boolean {
+    const wasRecovering = this.streamResumePending;
+    const status = readBizEnumStr(apiResData<any>(response), "taskStatus");
+    const notStarted = status == `${TaskStatus.CREATE}`;
+    if (notStarted && (!wasRecovering || chatService.isCurrentlyStreaming || this.isSubscribed)) return false;
+    if (chatService.isCurrentlyStreaming || wasRecovering) {
       const startedAt = this.liveStreamStartedAt;
       if (startedAt > 0) {
         const streamAge = Date.now() - startedAt;
         if (streamAge < this.REMOTE_TERMINAL_GRACE_MS) {
-          console.warn(
-            "[RemoteTerminal] skip stale terminal force-close, streamAge=" +
-              `${streamAge}` +
-              "ms < grace=" +
-              `${this.REMOTE_TERMINAL_GRACE_MS}`,
-          );
           return false;
         }
       }
     }
-    this.pendingBackgroundReconnect = false;
-    this.streamResumePending = false;
-    this.resumeFailStreak = 0;
-    this.streamGeneration = this.streamGeneration + 1;
-    this.endStreamListDraft();
-    chatService.abort();
-    this.abortSubConversation();
+    this.detachConversationStreams();
     this.finalizeTerminalAssistantMessage();
     this.data.isConversationActive.value = false;
     this.clearStreamingAssistantText();
+    if (wasRecovering) {
+      this.logStreamRecovery("recovery_finished", `source=detail status=${status}`);
+      // CREATE 没有本轮服务端回复，保留本地消息供用户重试。
+      if (!notStarted) {
+        this.handleQueryConversation(response);
+        const conversationId = this.data.conversationId.value;
+        if (status == `${TaskStatus.COMPLETE}` && conversationId != null) {
+          const suggestParams = buildConversationChatSuggestParams(null);
+          suggestParams.conversationId = conversationId;
+          this.refreshChatSuggest(suggestParams, this.streamGeneration);
+        }
+      }
+    }
     return true;
   }
 
@@ -3580,18 +3624,9 @@ export default class AgentDetailService {
     // 停止会话后，清空问题建议列表（对齐 PC handleClearSideEffect：停止即清空，防止旧建议残留）
     this.data.chatSuggestList.value = [];
 
-    // 用户主动停止：取消后台续接与保持态
-    this.pendingBackgroundReconnect = false;
-    this.streamResumePending = false;
-    this.resumeFailStreak = 0;
-
     const wasConversationActive = this.data.isConversationActive.value;
 
-    // 无论 UI 是否已标为结束，都先中止本地 SSE / sub，避免 chunk 回调继续跑
-    this.streamGeneration = this.streamGeneration + 1;
-    this.endStreamListDraft();
-    chatService.abort();
-    this.abortSubConversation();
+    this.detachConversationStreams();
 
     // 断流后不会再收到消息/工具终态，必须在本地同步收口。
     // 即使 active 已被其他回调提前清掉，也要先清理可能残留的 Loading/EXECUTING。
@@ -3651,12 +3686,33 @@ export default class AgentDetailService {
   }
 
   /**
+   * 切换会话时清除环境快照，并使上一会话的在途列表响应失效。
+   */
+  resetSandboxSelection(): void {
+    this.sandboxListRequestVersion = this.sandboxListRequestVersion + 1;
+    this.data.currentSandboxId.value = "";
+    this.data.sandboxList.value = [];
+    this.data.sandboxSelectionStarted.value = false;
+    this.data.hasChangedSandboxInEmptyConversation.value = false;
+    this.data.isSandboxSwitchDisabled.value = false;
+    this.data.isSandboxUnavailable.value = false;
+    this.data.sandboxDisabledText.value = "";
+  }
+
+  /**
    * 获取沙盒列表 (严格模式 - 移动端重构 Phase 9)
    */
   async handleGetSandboxList(useAgentSelected: boolean = true): Promise<void> {
     if (this.data.isTempChat.value) return;
+    this.sandboxListRequestVersion = this.sandboxListRequestVersion + 1;
+    const requestVersion = this.sandboxListRequestVersion;
+    const requestConversationId = this.data.conversationId.value;
+    const requestAgentId = this.data.agentId.value;
     try {
       const res = await apiGetSandboxList();
+      if (requestVersion != this.sandboxListRequestVersion
+        || requestConversationId != this.data.conversationId.value
+        || requestAgentId != this.data.agentId.value) return;
 
       const sandboxDataRaw = apiResData<any>(res);
       if (apiResCode(res) == SUCCESS_CODE && sandboxDataRaw != null) {
@@ -3696,33 +3752,33 @@ export default class AgentDetailService {
           return;
         }
 
-        // 2.2.1 个人电脑 (Priority 1)
+        // 会话保存的电脑优先于智能体默认值（对齐 PC 历史会话选择器）。
+        const serverIdRaw = conversationInfo != null
+          ? (conversationInfo as UTSJSONObject)["sandboxServerId"]
+          : null;
         const sandboxIdRaw = agentInfo != null ? agentInfo["sandboxId"] : null;
-        const sandboxIdStr = sandboxIdRaw != null ? `${sandboxIdRaw}` : "";
-        if (sandboxIdStr.length > 0) {
-          const personalSandboxId = sandboxIdStr;
-          const exists = sandboxListContains(
-            sandboxList,
-            personalSandboxId,
-          );
-
-          if (!exists) {
-            // 2.2.1.1 不在列表中 -> 展示“个人电脑不可用”
-            this.data.currentSandboxId.value = personalSandboxId; // 或者是空？通常显示名字需要ID匹配，或者UI显示"不可用"
-            this.data.isSandboxSwitchDisabled.value = true;
-            this.data.isSandboxUnavailable.value = true;
-            this.data.sandboxDisabledText.value = t(
-              "Mobile.Sandbox.unavailable",
-            );
-            // this.data.wholeDisabled.value = true;
-          } else {
-            // 2.2.1.2 在列表中 -> 展示对应的电脑名称且不可切换
-            this.data.currentSandboxId.value = personalSandboxId;
-            this.data.isSandboxSwitchDisabled.value = true;
-            this.data.isSandboxUnavailable.value = false;
-            this.data.sandboxDisabledText.value = "";
-            // this.data.wholeDisabled.value = false;
+        const boundAgentId = resolveBoundConversationComputerId("", sandboxIdRaw != null ? `${sandboxIdRaw}` : "");
+        const selectionLocked = this.data.sandboxSelectionStarted.value
+          || this.data.isConversationActive.value || boundAgentId.length > 0;
+        const effectiveId = resolveConversationComputerId(
+          serverIdRaw != null ? `${serverIdRaw}` : "",
+          sandboxIdRaw != null ? `${sandboxIdRaw}` : "",
+          this.data.currentSandboxId.value,
+          this.data.hasChangedSandboxInEmptyConversation.value,
+        );
+        if (selectionLocked || effectiveId.length > 0) {
+          const availableIds: string[] = [];
+          for (let i = 0; i < sandboxList.length; i++) {
+            availableIds.push(sandboxList[i].sandboxId);
           }
+          const unavailableKey = selectionLocked ? resolveBoundComputerUnavailableKey(
+            effectiveId,
+            availableIds,
+          ) : "";
+          this.data.currentSandboxId.value = effectiveId;
+          this.data.isSandboxSwitchDisabled.value = selectionLocked;
+          this.data.isSandboxUnavailable.value = unavailableKey.length > 0;
+          this.data.sandboxDisabledText.value = unavailableKey.length > 0 ? t(unavailableKey) : "";
           return;
         }
 
@@ -3738,41 +3794,6 @@ export default class AgentDetailService {
           return;
         }
 
-        // 2.2.3 共享电脑 (Priority 3)
-        let sharedSandboxId = "";
-        if (conversationInfo != null) {
-          const convObj = conversationInfo as UTSJSONObject;
-          const serverIdRaw = convObj["sandboxServerId"];
-          if (serverIdRaw != null) {
-            sharedSandboxId = `${serverIdRaw}`;
-          }
-        }
-        if (sharedSandboxId.length > 0) {
-          const exists = sandboxListContains(
-            sandboxList,
-            sharedSandboxId,
-          );
-
-          if (!exists) {
-            // 2.2.3.1 不在列表中 -> 展示“电脑不可用”
-            this.data.currentSandboxId.value = sharedSandboxId;
-            this.data.isSandboxSwitchDisabled.value = true;
-            this.data.isSandboxUnavailable.value = true;
-            this.data.sandboxDisabledText.value = t(
-              "Mobile.Sandbox.unavailable",
-            );
-            // this.data.wholeDisabled.value = true;
-          } else {
-            // 2.2.3.2 在列表中 -> 展示对应的电脑名称且不可切换
-            this.data.currentSandboxId.value = sharedSandboxId;
-            this.data.isSandboxSwitchDisabled.value = true;
-            this.data.isSandboxUnavailable.value = false;
-            this.data.sandboxDisabledText.value = "";
-            // this.data.wholeDisabled.value = false;
-          }
-          return;
-        }
-
         // 2.2.4 默认选择 (Priority 4)
         // conversationInfo?.sandboxServerId 和 conversationInfo?.agent?.sandboxId 都为空
         this.data.isSandboxSwitchDisabled.value = false;
@@ -3780,27 +3801,11 @@ export default class AgentDetailService {
         this.data.sandboxDisabledText.value = "";
         // this.data.wholeDisabled.value = false;
 
-        let initialId = "";
         const selectedMap = this.data.agentSelectedSandbox.value as UTSJSONObject;
         const selectedId = selectedMap[agentId];
-        if (selectedId != null) {
-          const idStr = `${selectedId}`;
-          if (idStr.length > 0) {
-            // agentSelected 优先
-            initialId = idStr;
-            // 校验是否存在，不存在默认第一个
-            if (!sandboxListContains(sandboxList, initialId)) {
-              initialId = sandboxList[0].sandboxId;
-            }
-          } else {
-            // 默认第一个
-            initialId = sandboxList[0].sandboxId;
-          }
-        } else {
-          // 默认第一个
-          initialId = sandboxList[0].sandboxId;
-        }
-        this.data.currentSandboxId.value = initialId;
+        const availableIds: string[] = [];
+        for (let i = 0; i < sandboxList.length; i++) availableIds.push(sandboxList[i].sandboxId);
+        this.data.currentSandboxId.value = resolveHomeComputerId(selectedId != null ? `${selectedId}` : "", availableIds);
       }
     } catch (error) {
       console.error("[AgentDetailService] 获取沙盒列表失败:", error, `${error}`);
@@ -3811,8 +3816,11 @@ export default class AgentDetailService {
    * 切换沙盒
    */
   async handleSelectSandbox(sandboxId: string): Promise<void> {
+    const boundRaw = this.agentField("sandboxId");
     // 如果禁止切换，直接返回
-    if (this.data.isSandboxSwitchDisabled.value) {
+    if (this.data.isSandboxSwitchDisabled.value || this.data.sandboxSelectionStarted.value
+      || this.data.isConversationActive.value
+      || resolveBoundConversationComputerId("", boundRaw != null ? `${boundRaw}` : "").length > 0) {
       return;
     }
 
@@ -3826,12 +3834,16 @@ export default class AgentDetailService {
       }
     }
 
+    // 当前会话选择立即生效；记忆写回不能延迟改选，也不能在发送后再覆盖环境。
+    const selectedConversationId = this.data.conversationId.value;
+    this.data.currentSandboxId.value = sandboxId;
+    this.data.hasChangedSandboxInEmptyConversation.value = true;
     try {
       // 调用 API 更新选中记录
       await apiUpdateSelectedSandbox(agentId, sandboxId);
+      if (selectedConversationId != this.data.conversationId.value) return;
 
       // 更新本地状态
-      this.data.currentSandboxId.value = sandboxId;
       const selectedMap = this.data.agentSelectedSandbox.value as UTSJSONObject;
       selectedMap[agentId] = sandboxId;
       this.data.agentSelectedSandbox.value = selectedMap;
@@ -3865,64 +3877,40 @@ export default class AgentDetailService {
    *
    * @returns 是否需要订阅 sub（后端 EXECUTING）
    */
-  async resumeConversationState(): Promise<boolean> {
-    // 1. 检查会话ID
+  async resumeConversationState(): Promise<ConversationResumeResult> {
     const conversationId = this.data.conversationId.value;
-    if ((conversationId == null || conversationId == 0) || this.data.isTempChat.value) {
-      return false;
-    }
-
-    // 2. 用户正在主动停止 / 本地 live 或 sub 已在跑 → 不抢
-    if (this.data.isStoppingConversation.value) {
-      return false;
-    }
-    if (chatService.isCurrentlyStreaming || this.isSubscribed) {
-      return false;
+    const streamGen = this.streamGeneration;
+    if (conversationId == null || conversationId == 0 || this.data.isTempChat.value ||
+      this.data.isStoppingConversation.value || this.streamResumePending ||
+      chatService.isCurrentlyStreaming || this.isSubscribed) {
+      return new ConversationResumeResult(false, null);
     }
 
     try {
-      // 3. 始终拉一次详情：跨端时本地气泡可能已是 Complete，不能只靠「异常中断」判断
       const res = await apiAgentConversation(conversationId);
-      if (apiResCode(res) != SUCCESS_CODE) {
-        return false;
+      if (!this.isCurrentStream(conversationId, streamGen) ||
+        this.streamResumePending || chatService.isCurrentlyStreaming || this.isSubscribed) {
+        return new ConversationResumeResult(false, null);
       }
-      const convData = apiResData<ConversationInfo>(res);
-      const convObj = convData != null ? (convData as UTSJSONObject) : null;
-      let taskStatusStr = "";
-      if (convObj != null) {
-        const taskStatusRaw = convObj["taskStatus"];
-        if (taskStatusRaw != null) {
-          // App：可能是字符串或带 value 的对象
-          try {
-            const nested = (taskStatusRaw as UTSJSONObject)["value"];
-            if (nested != null) {
-              taskStatusStr = `${nested}`;
-            } else {
-              taskStatusStr = `${taskStatusRaw}`;
-            }
-          } catch (_e) {
-            taskStatusStr = `${taskStatusRaw}`;
-          }
-        }
+      const code = apiResCode(res);
+      const convObj = apiResData<any>(res);
+      if (code != SUCCESS_CODE || convObj == null) {
+        this.logStreamRecovery("detail_failed", `source=foreground code=${code}`);
+        return new ConversationResumeResult(false, null);
+      }
+      const taskStatus = readBizEnumStr(convObj, "taskStatus");
+      ensureConversationTitleFromDetail(convObj);
+      if (this.fingerprintConversationData(convObj as UTSJSONObject) != this.lastListFingerprint) {
+        await this.handleQueryConversation(res);
       }
 
-      // 刷新消息列表（其它端新消息 / 半截字终态）
-      await this.handleQueryConversation(res);
-
-      if (taskStatusStr == `${TaskStatus.EXECUTING}`) {
-        // 恢复检查确认后端仍在执行：清除保持态标记（正式接管由 handleSubConversation 完成）
-        this.streamResumePending = false;
-        this.resumeFailStreak = 0;
-        this.data.isConversationActive.value = true;
-        return true;
+      // 只有建立 sub 后才置生成态。否则页面会把这次详情检查误当作已在收流。
+      return new ConversationResumeResult(taskStatus == `${TaskStatus.EXECUTING}`, res);
+    } catch (_error) {
+      if (this.isCurrentStream(conversationId, streamGen)) {
+        this.logStreamRecovery("detail_failed", "source=foreground reason=request_error");
       }
-      this.pendingBackgroundReconnect = false;
-      this.data.isConversationActive.value = false;
-      return false;
-    } catch (error) {
-      console.error("[SessionResume] 恢复会话状态失败:", error);
-      this.data.isConversationActive.value = false;
-      return false;
+      return new ConversationResumeResult(false, null);
     }
   }
 
@@ -3930,6 +3918,9 @@ export default class AgentDetailService {
     data: HandleSendMessageData | any,
     isTempChat: boolean = false,
     onTimeout: NullableTimeoutCallback = null,
+    onRequestStarted: NullableTimeoutCallback = null,
+    // 发送台账清除钩子：透传给 handleConversation，本轮流首个 SSE 数据块时回调一次
+    onFirstChunk: NullableTimeoutCallback = null,
   ): Promise<void> {
     const dataObj = AgentDetailUtils.toSendMessageParamsObject(data);
     const messageInfo = dataObj["messageInfo"] as string | null;
@@ -3997,6 +3988,8 @@ export default class AgentDetailService {
       }
     }
 
+    this.data.sandboxSelectionStarted.value = true;
+
     // 发送新消息前：打断上一条流式/工具栏/队列播报（H5 + App 统一）
     stopAllSpeechPlayback();
     uni.$emit("streamSpeakInterrupt", {});
@@ -4013,10 +4006,8 @@ export default class AgentDetailService {
         newUrl = `/subpackages/pages/agent-detail/agent-detail?id=${this.data.agentId.value}&conversationId=${this.data.conversationId.value}`;
       }
 
-      // 修改url参数且不刷新页面
-      const url = new URL(location.href);
-      url.hash = newUrl; // 修改参数
-      history.replaceState(null, "", url.toString()); // 替换当前历史记录
+      // 不用 URL.hash：部分 WebView 会把地址收成 https://域名./#/路由
+      replaceLocationHash(newUrl);
     }
     // #endif
 
@@ -4096,14 +4087,27 @@ export default class AgentDetailService {
       newMessageList = [...newMessageList, currentMsgInfo];
     }
     // AgentDetailUtils.checkConversationActive(newMessageList, this.data)
-    // 新发送接管：清除保持态标记与失败计数
+    // 新发送接管：清除上一轮的待恢复标记。
     this.streamResumePending = false;
-    this.resumeFailStreak = 0;
     this.data.isConversationActive.value = true;
     this.data.messageList.value = newMessageList;
     // 会话一开始就绑定流式播报目标（不等首包正文），H5/App 均可立刻 begin
     this.data.streamingAssistantMessageId.value = currentMessageId;
     this.data.streamingAssistantText.value = "";
+
+    // 发送时再次解析会话环境；列表尚未返回时也不能用旧选择覆盖会话记录。
+    const conversationInfo = this.data.conversationInfo.value;
+    const savedSandboxRaw = conversationInfo != null ? (conversationInfo as UTSJSONObject)["sandboxServerId"] : null;
+    const agentSandboxRaw = this.agentField("sandboxId");
+    const payloadSandboxRaw = dataObj["sandboxId"];
+    const selectedSandboxId = resolveConversationComputerId(
+      savedSandboxRaw != null ? `${savedSandboxRaw}` : "",
+      agentSandboxRaw != null ? `${agentSandboxRaw}` : "",
+      this.data.currentSandboxId.value.length > 0 ? this.data.currentSandboxId.value
+        : (payloadSandboxRaw != null ? `${payloadSandboxRaw}` : ""),
+      this.data.hasChangedSandboxInEmptyConversation.value,
+    );
+    if (!isTempChat) this.data.currentSandboxId.value = selectedSandboxId.length > 0 ? selectedSandboxId : "-1";
 
     // 发送消息
     let params: any = {};
@@ -4117,6 +4121,8 @@ export default class AgentDetailService {
         selectedComponents: selectedComponents,
         skillIds: dataObj["skillIds"],
         agentMode: dataObj["agentMode"],
+        // 资料库文档（对齐 PC selectedDocs：随消息发送）
+        selectedDocs: dataObj["selectedDocs"],
       };
     } else {
       params = {
@@ -4127,47 +4133,33 @@ export default class AgentDetailService {
         selectedComponents: selectedComponents,
         skillIds: dataObj["skillIds"],
         debug: false,
-        sandboxId: (this.data.currentSandboxId.value != null && this.data.currentSandboxId.value.length > 0)
-          ? this.data.currentSandboxId.value
-          : dataObj["sandboxId"],
+        sandboxId: this.data.currentSandboxId.value,
         modelId:
           (this.data.currentModelId.value != null && this.data.currentModelId.value != 0)
             ? this.data.currentModelId.value
             : (dataObj["modelId"] != null ? dataObj["modelId"] : 0),
         agentMode: dataObj["agentMode"],
+        // 资料库文档（对齐 PC selectedDocs：随消息发送）
+        selectedDocs: dataObj["selectedDocs"],
       };
     }
-    this.handleConversation(params, currentMessageId, isTempChat, onTimeout);
+    this.handleConversation(params, currentMessageId, isTempChat, onTimeout, onRequestStarted, onFirstChunk);
   }
 
-  // 根据用户消息更新会话主题
-  async handleUpdateTopic(
-    conversationId: string,
-    messageInfo: string,
-  ): Promise<void> {
-    const params = new AgentConversationUpdateParams();
-    params.id = parseInt(conversationId);
-    params.firstMessage = messageInfo;
-
-    const res = await apiAgentConversationUpdate(params);
-    const code = apiResCode(res);
-    const responseData = apiResData<any>(res);
-    const message = apiResMessage(res);
-    if (code == SUCCESS_CODE) {
-      const topicUpdatedRaw = responseData != null ? (responseData as UTSJSONObject)["topicUpdated"] : null;
-      this.data.needUpdateTopicRef.value = topicUpdatedRaw != 1;
-      // 更新会话主题
-      const conv = this.data.conversationInfo.value;
-      if (conv != null && responseData != null) {
-        const convObj = JSON.parse(JSON.stringify(conv)) as UTSJSONObject;
-        convObj["topic"] = (responseData as UTSJSONObject)["topic"];
-        this.data.conversationInfo.value = convObj as any;
-      }
-    } else {
-      uni.showToast({
-        title: message != null ? message : "",
-        icon: "none",
-      });
+  // 成功一次后不再生成；失败由独立任务重试，不能用 SSE 首包充当成功标记。
+  async handleUpdateTopic(conversationId: string, messageInfo: string): Promise<void> {
+    const id = parseInt(conversationId);
+    const response = await ensureConversationTitleFromPrompt(id, messageInfo, this.data.conversationInfo.value);
+    if (response == null || this.data.conversationId.value != id) return;
+    const topic = readRawField(response, "topic");
+    if (topic == null || `${topic}`.trim().length == 0) return;
+    this.data.needUpdateTopicRef.value = false;
+    const conv = this.data.conversationInfo.value;
+    if (conv != null) {
+      const next = JSON.parse(JSON.stringify(conv)) as UTSJSONObject;
+      next["topic"] = topic;
+      next["topicUpdated"] = 1;
+      this.data.conversationInfo.value = next as any;
     }
   }
 
@@ -4176,6 +4168,7 @@ export default class AgentDetailService {
    * @param isTempChat 是否是临时会话
    */
   clearConversationData(isTempChat: boolean = false): void {
+    this.resetSandboxSelection();
     // 创建新会话后，问题建议列表改为空
     this.data.chatSuggestList.value = [];
     // 创建新会话后，是否正在加载会话改为false
@@ -4186,8 +4179,7 @@ export default class AgentDetailService {
     this.data.wholeDisabled.value = false;
     // 创建新会话后，是否发送过消息改为false, 让对话设置框取消禁用状态
     this.data.isSendMessageRef.value = false;
-    // 创建新会话后，用户填写变量参数改为空对象
-    this.data.userFillVariables.value = new Map<string, any>() as any as StringAnyRecord;
+    this.data.userFillVariables.value = null;
 
     // 重新根据 manualComponents 初始化默认选中的组件
     this.data.selectedComponents.value = (
@@ -4243,6 +4235,7 @@ export default class AgentDetailService {
     if (code == SUCCESS_CODE && rdObj != null) {
       const idVal = rdObj["id"];
       if (idVal != null && (idVal as number) != 0) {
+        this.resetSandboxSelection();
         this.data.conversationId.value = idVal as number;
 
         // 更新会话信息
@@ -4291,12 +4284,8 @@ export default class AgentDetailService {
         newUrl = `/subpackages/pages/agent-detail/agent-detail?id=${this.data.agentId.value}&conversationId=${rdObj["id"]}`;
       }
 
-      // #ifdef WEB || H5
-      // 修改rul参数且不刷新页面
-      const url = new URL(location.href);
-      url.hash = newUrl; // 修改参数
-      history.replaceState(null, "", url.toString()); // 替换当前历史记录
-      // #endif
+      // 不用 URL.hash：部分 WebView 会把地址收成 https://域名./#/路由
+      replaceLocationHash(newUrl);
 
       // #ifdef MP-WEIXIN
       uni.redirectTo({
@@ -4472,46 +4461,11 @@ export default class AgentDetailService {
             typeof variableParams == "object" &&
             Object.keys(variableParams)?.length > 0
           ) {
-            this.data.userFillVariables.value = variableParams as StringAnyRecord;
+            this.data.userFillVariables.value = variableParams as UTSJSONObject;
           }
           // 如果存在消息或文件，则发送消息
           if (message != null && message.trim().length > 0) {
-            // 智能体必填变量参数 name 列表（排除系统变量）
-            const requiredNames = _variables
-              .filter((item: any) => item.systemVariable != true && item.require == true)
-              .map((item: any) => item.name);
-
-            // 用户自带的url参数中的变量参数对象
-            const vp =
-              variableParams != null &&
-              typeof variableParams == "object" &&
-              !Array.isArray(variableParams)
-                ? (variableParams as Record<string, unknown>)
-                : null;
-
-            // 判断用户自带的url参数中的变量参数是否存在且不为空
-            const variableValuePresent = (val: unknown): boolean => {
-              if (val == null || val == undefined) return false;
-              if (typeof val == "string") return val.trim() != "";
-              if (typeof val == "number") return !Number.isNaN(val);
-              if (typeof val == "boolean") return true;
-              return false;
-            };
-
-            // 判断用户自带的url参数中的变量参数是否满足智能体必填变量参数要求
-            const allRequiredInParams =
-              requiredNames.length == 0 ||
-              (vp != null &&
-                requiredNames.every(
-                  (name: string) =>
-                    Object.prototype.hasOwnProperty.call(vp, name) &&
-                    variableValuePresent(vp[name]),
-                ));
-
-            /**
-             * 如果用户自带的url参数中的变量参数满足智能体必填变量参数要求，则发送消息，否则不发送消息
-             */
-            if (allRequiredInParams) {
+            if (!hasMissingConversationSettings(_variables, variableParams ?? null)) {
               // 将消息信息转换为消息信息对象
               newParams.messageInfo = message;
               delete newParams.message; // 删除消息信息
@@ -4535,6 +4489,9 @@ export default class AgentDetailService {
       const overCallLimit = respObj["overCallLimit"] == true;
 
       // 是否弹出模态框：要求订阅且未订阅，或超出调用限制（已订阅时不主动弹窗）
+      // iOS 上架版无应用内购买渠道（3.1.1）：不自动弹订阅（支付）弹窗、
+      // 也不禁用输入框，避免用户在无支付渠道下被锁死在会话里；超额由后端返回错误提示。
+      // #ifndef APP-IOS
       const shouldShowModal =
         paymentRequired && (!subscribed || overCallLimit) && !subscribed;
       if (shouldShowModal && this.data.enableSubscription.value == 1) {
@@ -4551,6 +4508,21 @@ export default class AgentDetailService {
       } else {
         this.data.subscriptionRequired.value = false;
       }
+      // #endif
+      // #ifdef APP-IOS
+      this.data.subscriptionModalVisible.value = false;
+      this.data.subscriptionRequired.value = false;
+      // iOS 上架版（3.1.1）：付费智能体不提供访问（含已购），提示后退出会话
+      if (paymentRequired == true) {
+        uni.showToast({
+          title: t("Mobile.Conversation.paidAgentUnavailable"),
+          icon: "none",
+        });
+        setTimeout(() => {
+          uni.navigateBack({});
+        }, 800);
+      }
+      // #endif
     }
   }
 
@@ -4762,10 +4734,19 @@ export default class AgentDetailService {
   /**
    * 刷新或重新查询会话订阅与限制状态
    */
-  async handleCheckSubscriptionLimit(): Promise<void> {
+  async handleCheckSubscriptionLimit(
+    preloadedResponse: RequestResponse<ConversationInfo> | null = null,
+  ): Promise<void> {
     const id = this.data.conversationId.value;
+    const streamGen = this.streamGeneration;
     if (id != null && id != 0) {
-      const res = await apiAgentConversation(id);
+      // 续接链已拉过新鲜详情时复用，跳过二次全量请求；
+      // 购买成功回调等「必须最新」的场景不传 preloadedResponse，走自拉。
+      const res =
+        preloadedResponse != null
+          ? preloadedResponse
+          : await apiAgentConversation(id);
+      if (!this.isCurrentStream(id, streamGen)) return;
       const convRaw = apiResData<any>(res);
       if (apiResCode(res) == SUCCESS_CODE && convRaw != null) {
         // Android Gson 不能实例化 ConversationInfo interface，直接按 JSON 对象读取。
@@ -4806,6 +4787,16 @@ export default class AgentDetailService {
           // #ifdef APP-IOS
           this.data.subscriptionModalVisible.value = false;
           this.data.subscriptionRequired.value = false;
+          // iOS 上架版（3.1.1）：付费智能体不提供访问（含已购），提示后退出会话
+          if (paymentRequired == true) {
+            uni.showToast({
+              title: t("Mobile.Conversation.paidAgentUnavailable"),
+              icon: "none",
+            });
+            setTimeout(() => {
+              uni.navigateBack({});
+            }, 800);
+          }
           // #endif
         }
       }

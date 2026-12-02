@@ -451,6 +451,13 @@
     isBlockShellEmpty as resolveIsBlockShellEmpty,
     isOpenUiOnlyParagraph as resolveIsOpenUiOnlyParagraph
   } from '../openui/openui-node-helpers.js'
+
+  /** 资料库路径以 /repo/ 开头，交给业务 linktap 打开，避免被当成 uni 页面 navigateTo。 */
+  function isRepoLibraryHref (href) {
+    if (href == null) return false
+    return `${href}`.trim().indexOf('/repo/') === 0
+  }
+
   export default {
     name: 'node',
     options: {
@@ -730,7 +737,7 @@
         // #endif
         // 自动预览图片
         if (this.root.previewImg) {
-          uni.previewImage({
+          const previewOpts = {
             // #ifdef MP-WEIXIN
             showmenu: this.root.showImgMenu,
             // #endif
@@ -740,7 +747,33 @@
             // #endif
             current: parseInt(node.attrs.i),
             urls: this.root.imgList
-          })
+          }
+          // App 内嵌 H5：uni.previewImage 关闭会 history.back / navigateBack，把原生聊天页弹回首页
+          try {
+            if (typeof window !== 'undefined' && typeof window.__nuwaxPreviewImage === 'function') {
+              window.__nuwaxPreviewImage(previewOpts)
+              return
+            }
+          } catch (ePrev) {}
+          // #ifdef H5
+          // 相对路径（如 /api/computer/static/...）在页面 img 能显示，
+          // uni.previewImage 会当成本地资源导致黑底裂图，预览前补当前 origin。
+          try {
+            const origin = (typeof location !== 'undefined' && location.origin) ? location.origin : ''
+            const list = previewOpts.urls
+            if (origin && origin !== 'null' && list && list.length) {
+              previewOpts.urls = list.map(src => {
+                if (!src || /^(https?:|data:|blob:|file:|wxfile:|content:)/i.test(src)) return src
+                if (src.indexOf('//') === 0) {
+                  const proto = location.protocol || 'https:'
+                  return proto + src
+                }
+                return origin + (src.charAt(0) === '/' ? src : '/' + src)
+              })
+            }
+          } catch (eAbs) {}
+          // #endif
+          uni.previewImage(previewOpts)
         }
       },
 
@@ -823,6 +856,9 @@
           innerText: this.root.getText(node.children || []) // 链接内的文本内容
         }, attrs))
         if (href) {
+          if (isRepoLibraryHref(href)) {
+            return
+          }
           if (href[0] === '#') {
             // 跳转锚点
             this.root.navigateTo(href.substring(1)).catch(() => { })

@@ -1,0 +1,195 @@
+import { computed, inject, onMounted, onUnmounted, provide, ref, watch, type Ref } from "vue";
+import { onShow as onPageShow, onHide as onPageHide, onUnload as onPageUnload } from "@dcloudio/uni-app";
+import { CUSTOM_TAB_BAR_ENABLED } from "@/constants/customTabBar.constants";
+import { isOverflowTabPath, isShellHostedTab, mainTabActivePath, mainTabPageVisible, switchMainTab } from "@/utils/mainTabNavigation";
+import { closeTopPopup } from "@/utils/popupBackRegistry";
+
+type TabLoadHandler = (options: OnLoadOptions) => void;
+type TabBackHandler = (options: OnBackPressOptions) => boolean;
+type TabResizeHandler = (options: OnResizeOptions) => void;
+type TabRetapHandler = () => void;
+
+class MainTabScope {
+  path: string;
+  visible: Ref<boolean>;
+  loadOptions: OnLoadOptions = {} as OnLoadOptions;
+  backHandlers: TabBackHandler[] = [];
+  resizeHandlers: TabResizeHandler[] = [];
+  retapHandlers: TabRetapHandler[] = [];
+
+  constructor(path: string, visible: Ref<boolean>) {
+    this.path = path;
+    this.visible = visible;
+  }
+}
+
+const SCOPE_KEY = "nuwaxMainTabScope";
+/** 同一路径可能同时有底栏里的一份和独立页面上的一份（iOS 任务页承载常驻聊天）。分发给出当前可见的那份。 */
+const tabScopeGroups = new Map<string, MainTabScope[]>();
+
+function addTabScope(scope: MainTabScope): void {
+  const existing = tabScopeGroups.get(scope.path);
+  const list: MainTabScope[] = existing != null ? existing : [];
+  for (let i = 0; i < list.length; i++) {
+    if (list[i] == scope) {
+      tabScopeGroups.set(scope.path, list);
+      return;
+    }
+  }
+  list.push(scope);
+  tabScopeGroups.set(scope.path, list);
+}
+
+function removeTabScope(scope: MainTabScope): void {
+  const existing = tabScopeGroups.get(scope.path);
+  if (existing == null) return;
+  const next: MainTabScope[] = [];
+  for (let i = 0; i < existing.length; i++) {
+    if (existing[i] != scope) next.push(existing[i]);
+  }
+  tabScopeGroups.set(scope.path, next);
+}
+
+function activeTabScope(path: string): MainTabScope | null {
+  const existing = tabScopeGroups.get(path);
+  if (existing == null) return null;
+  for (let i = existing.length - 1; i >= 0; i--) {
+    if (existing[i].visible.value) return existing[i];
+  }
+  return null;
+}
+
+/**
+ * 底栏页、以及非商业版仍要在主界面里打开的消息/智联录/发现，收到页面 onShow 时收回容器。
+ * 栈顶已经是任务页时不收：这页是 iOS 常驻聊天 web-view 的载体。
+ */
+function shouldEnterShell(path: string): boolean {
+  if (!CUSTOM_TAB_BAR_ENABLED) return false;
+  if (!isShellHostedTab(path) && !isOverflowTabPath(path)) return false;
+  if (path != "/pages/index/index") return true;
+  const pages = getCurrentPages();
+  if (pages.length == 0) return false;
+  const current = pages[pages.length - 1];
+  if (current == null) return false;
+  return `${current.route}`.indexOf("pages/index/index") < 0;
+}
+
+function registerShow(scope: MainTabScope, handler: () => void): void {
+  let mounted = false;
+  onMounted(() => {
+    mounted = true;
+    if (scope.visible.value) handler();
+  });
+  watch((): boolean => scope.visible.value, (visible: boolean) => {
+    if (mounted && visible) handler();
+  });
+}
+
+function registerHide(scope: MainTabScope, handler: () => void): void {
+  watch((): boolean => scope.visible.value, (visible: boolean, previous: boolean) => {
+    if (!visible && previous) handler();
+  });
+}
+
+type MainTabLifecycle = {
+  onLoad: (handler: TabLoadHandler) => void;
+  onShow: (handler: () => void) => void;
+  onHide: (handler: () => void) => void;
+  onUnload: (handler: () => void) => void;
+  onBackPress: (handler: TabBackHandler) => void;
+  onResize: (handler: TabResizeHandler) => void;
+  onRetap: (handler: TabRetapHandler) => void;
+};
+
+/** 首次挂载初始化一次；激活状态 + 容器显隐共同决定业务显隐。 */
+export function useMainTabLifecycle(path: string): MainTabLifecycle {
+  const inherited = inject<MainTabScope | null>(SCOPE_KEY, null);
+  const visible = computed((): boolean => mainTabPageVisible.value && mainTabActivePath.value == path);
+  const scope = inherited != null ? inherited : new MainTabScope(path, visible);
+  provide(SCOPE_KEY, scope);
+  addTabScope(scope);
+  onUnmounted(() => {
+    removeTabScope(scope);
+  });
+  return {
+    onLoad: (handler: TabLoadHandler): void => { onMounted(() => handler(scope.loadOptions)); },
+    onShow: (handler: () => void): void => registerShow(scope, handler),
+    onHide: (handler: () => void): void => registerHide(scope, handler),
+    onUnload: (handler: () => void): void => { onUnmounted(handler); },
+    onBackPress: (handler: TabBackHandler): void => { scope.backHandlers.push(handler); },
+    onResize: (handler: TabResizeHandler): void => { scope.resizeHandlers.push(handler); },
+    onRetap: (handler: TabRetapHandler): void => { scope.retapHandlers.push(handler); },
+  };
+}
+
+/** 内嵌组件复用所属 Tab 的显隐；其他普通页面仍走原有页面钩子。 */
+export function onTabPageShow(handler: () => void): void {
+  const scope = inject<MainTabScope | null>(SCOPE_KEY, null);
+  if (scope == null) onPageShow(handler);
+  else registerShow(scope, handler);
+}
+
+export function onTabPageHide(handler: () => void): void {
+  const scope = inject<MainTabScope | null>(SCOPE_KEY, null);
+  if (scope == null) onPageHide(handler);
+  else registerHide(scope, handler);
+}
+
+export function onTabPageUnload(handler: () => void): void {
+  const scope = inject<MainTabScope | null>(SCOPE_KEY, null);
+  if (scope == null) onPageUnload(handler);
+  else onUnmounted(handler);
+}
+
+export function dispatchMainTabBack(path: string, options: OnBackPressOptions): boolean {
+  if (closeTopPopup()) return true;
+  const scope = activeTabScope(path);
+  if (scope == null) return false;
+  for (let i = scope.backHandlers.length - 1; i >= 0; i--) {
+    if (scope.backHandlers[i](options)) return true;
+  }
+  return false;
+}
+
+export function dispatchMainTabResize(path: string, options: OnResizeOptions): void {
+  const scope = activeTabScope(path);
+  if (scope == null) return;
+  scope.resizeHandlers.forEach((handler: TabResizeHandler) => handler(options));
+}
+
+/** 双击自绘底栏的 tab 项（如「伙伴」定位首条未读）：按 path 寻址当前激活 Tab 的 retap 订阅者。 */
+export function dispatchMainTabRetap(path: string): void {
+  const scope = activeTabScope(path);
+  if (scope == null) return;
+  scope.retapHandlers.forEach((handler: TabRetapHandler) => handler());
+}
+
+type MainTabEntry = {
+  load: (options: OnLoadOptions) => void;
+  show: () => void;
+  hide: () => void;
+  ready: () => void;
+  back: (options: OnBackPressOptions) => boolean;
+  resize: (options: OnResizeOptions) => void;
+};
+
+/** 页面直接注册 SDK 钩子，再转发到此作用域（保留 UTS 页面的生命周期编译标记）。 */
+export function useMainTabEntry(path: string): MainTabEntry {
+  const scope = new MainTabScope(path, ref<boolean>(false));
+  provide(SCOPE_KEY, scope);
+  let ready = false;
+  return {
+    load: (options: OnLoadOptions): void => { scope.loadOptions = options; },
+    show: (): void => {
+      scope.visible.value = true;
+      if (ready && shouldEnterShell(path)) switchMainTab({ url: path });
+    },
+    ready: (): void => {
+      ready = true;
+      if (shouldEnterShell(path)) switchMainTab({ url: path });
+    },
+    hide: (): void => { scope.visible.value = false; },
+    back: (options: OnBackPressOptions): boolean => dispatchMainTabBack(path, options),
+    resize: (options: OnResizeOptions): void => dispatchMainTabResize(path, options),
+  };
+}

@@ -63,6 +63,8 @@ pnpm install
 yarn install
 ```
 
+> **Git remotes**: internal developers use `origin` for the primary GitLab repo (`git.yichamao.com/agent-platform/agent-platform-front-weapp`) and `github` for the public mirror. See [docs/archive/switch-git-remote.md](docs/archive/switch-git-remote.md).
+
 ### Development
 
 #### H5 Development
@@ -96,6 +98,8 @@ Via HBuilderX: "Release" → "Mini Program-WeChat"
 - `platformConfig.json` - Platform-specific configurations
 
 ## Documentation
+
+For uploading completed Android APKs to S3 and publishing `latest.json`, see the [APK publishing guide (Chinese)](docs/engineering/android-apk-distribution-s3.md), including setup, credentials, local files/download links, verification, and troubleshooting.
 
 Additional documentation can be found in the [docs](./docs) directory.
 

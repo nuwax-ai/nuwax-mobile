@@ -4,52 +4,173 @@
       {{ msg.error_msg }}
     </text>
     <template v-else>
-      <!-- AI 思考模式 -->
-      <view class="think-container" v-if="thinkContent.length > 0">
-        <view class="think-header">
-          <view class="think-header-left" @tap="changeThinkContent">
-            <svg-icon name="icon-BulbOutlined" customClass="thinking-icon" />
-            <text class="thinking-title">
-              {{
-                isThinkingFinished
-                  ? t("Mobile.Chat.thought")
-                  : t("Mobile.Chat.thinking")
-              }}
-            </text>
-            <view class="expand-icon-box">
-              <svg-icon
-                :key="hideThinkContent ? 'think-down' : 'think-up'"
-                :name="
-                  hideThinkContent
-                    ? 'icon-a-Chevrondown'
-                    : 'icon-a-Chevronup'
-                "
-                size="28"
-                customClass="expand-icon"
-              />
+      <!-- V2 整轮工作轨迹：思考 + 过程正文 + 工具组（折叠状态机见 setup trace* 段） -->
+      <work-trace-container
+        v-if="tracePresentation.hasTrace"
+        :expanded="traceExpanded"
+        :header-text="traceHeaderText"
+        :running="traceRunning"
+        :failed="tracePresentation.metrics.failed"
+        @toggle="toggleTraceExpanded"
+      >
+        <view class="think-container" v-if="thinkContent.length > 0 && !tracePresentation.hasInlineThoughts">
+          <view class="think-header">
+            <view class="think-header-left" @tap="changeThinkContent">
+              <svg-icon name="icon-BulbOutlined" size="16" unit="px" customClass="thinking-icon" />
+              <text
+                class="thinking-title"
+                :class="{ 'shimmer-text': !isThinkingFinished }"
+              >
+                {{
+                  isThinkingFinished
+                    ? t("Mobile.Chat.thought")
+                    : t("Mobile.Chat.thinking")
+                }}
+              </text>
+              <!-- 完成态：思考时长（有锚才显示，历史消息无时长）；运行态：首行内容 ticker 贴尾跟随 -->
+              <text
+                v-if="isThinkingFinished && thinkDurationText.length > 0"
+                class="think-duration"
+              >· {{ thinkDurationText }}</text>
+              <view
+                v-else-if="!isThinkingFinished && thinkTickerText.length > 0"
+                class="think-ticker"
+              >
+                <text class="think-ticker-dot">·</text>
+                <scroll-view
+                  class="think-ticker-scroll"
+                  direction="horizontal"
+                  scroll-x
+                  :scroll-y="false"
+                  :scroll-left="thinkTickerScrollLeft"
+                  scroll-with-animation
+                >
+                  <text class="think-ticker-text">{{ thinkTickerText }}</text>
+                </scroll-view>
+              </view>
+              <text
+                class="iconfont think-caret"
+                :class="{ 'think-caret-open': !hideThinkContent }"
+              >&#xe647;</text>
+            </view>
+          </view>
+          <view
+            v-if="shouldRenderThinkContent"
+            class="think-content"
+            :class="{ 'hide-think-content': hideThinkContent }"
+          >
+            <view class="text-box">
+              <text
+                v-if="thinkDisplayText.length > 0"
+                class="think-plain-text"
+                :selectable="true"
+              >{{ thinkDisplayText }}</text>
             </view>
           </view>
         </view>
         <view
-          v-if="shouldRenderThinkContent"
-          class="think-content"
-          :class="{ 'hide-think-content': hideThinkContent }"
+          v-for="renderItem in traceRenderItems"
+          :key="renderItem.item.id"
         >
-          <view class="text-box">
-            <!--
-              单 text 展示：UTS 对 ref 数组 v-for 不稳定（会报找不到 thinkFrozenParts）。
-              增量逻辑仍在 paintThinkIncremental 内维护 frozen/live，仅拼接后绑定。
-            -->
-            <text
-              v-if="thinkDisplayText.length > 0"
-              class="think-plain-text"
-              :selectable="true"
-            >{{ thinkDisplayText }}</text>
-          </view>
+          <!-- #ifdef H5 || MP-WEIXIN -->
+          <mp-html
+            class="chat-rich-text"
+            v-if="
+              renderItem.item.kind == 'narration' ||
+              renderItem.item.kind == 'openui'
+            "
+            :content="renderItem.content"
+            :processing-list="renderProcessingList"
+            :is-current-streaming="false"
+            :conversation-id="mpHtmlConversationId"
+            :markdown="true"
+            :selectable="true"
+            :container-style="'width: 100%;'"
+            :tag-style="mpHtmlTagStyle"
+            :scroll-table="true"
+            :copy-link="false"
+            @linktap="handleMpHtmlLinkTap"
+          />
+          <!-- #endif -->
+          <!-- #ifdef APP -->
+          <app-trace-markdown
+            v-if="
+              renderItem.item.kind == 'narration' ||
+              renderItem.item.kind == 'openui'
+            "
+            :content="renderItem.content"
+            :processing-list="renderProcessingList"
+            :conversation-id="mpHtmlConversationId"
+            :is-current-streaming="false"
+            :is-app-details="isAppDetails"
+          />
+          <!-- #endif -->
+          <thought-trace-row
+            v-else-if="renderItem.item.kind == 'reasoning'"
+            :text="renderItem.item.text"
+            :running="renderItem.item.status == 'running'"
+          />
+          <tool-trace-group
+            v-else-if="renderItem.item.kind == 'tool-group'"
+            :rows-json="traceGroupRowsJson(renderItem.item)"
+            :title="traceGroupTitle(renderItem.item)"
+            :first-kind="traceGroupFirstKind(renderItem.item)"
+            :status="renderItem.item.status"
+            :expanded="traceGroupIsExpanded(renderItem.item, groupExpandedVersion)"
+            :node-expanded-ids="traceExpandedNodeIds"
+            @toggle="toggleTraceGroup(renderItem.item)"
+            @toggle-node="toggleTraceNodeById"
+          />
+          <plan-trace-row
+            v-else-if="renderItem.item.kind == 'plan'"
+            :row="traceRowForChild(renderItem.item.row)"
+            :expanded="traceNodeIsExpanded(renderItem.item.row)"
+            @toggle="toggleTraceNode(renderItem.item.row)"
+          />
+          <tool-trace-row
+            v-else-if="renderItem.item.kind == 'tool-row'"
+            :row="traceRowForChild(renderItem.item.row)"
+            :expanded="traceNodeIsExpanded(renderItem.item.row)"
+            @toggle="toggleTraceNode(renderItem.item.row)"
+          />
+        </view>
+      </work-trace-container>
+      <!-- OpenUI 产物常显（对齐 PC OpenUiTraceNode）：轨迹收起态仍保持显示 -->
+      <view
+        v-if="tracePresentation.hasTrace && traceExpanded != true && openuiRenderItems.length > 0"
+        class="openui-persistent"
+      >
+        <view v-for="renderItem in openuiRenderItems" :key="renderItem.item.id">
+          <!-- #ifdef H5 || MP-WEIXIN -->
+          <mp-html
+            class="chat-rich-text"
+            :content="renderItem.content"
+            :processing-list="renderProcessingList"
+            :is-current-streaming="false"
+            :conversation-id="mpHtmlConversationId"
+            :markdown="true"
+            :selectable="true"
+            :container-style="'width: 100%;'"
+            :tag-style="mpHtmlTagStyle"
+            :scroll-table="true"
+            :copy-link="false"
+            @linktap="handleMpHtmlLinkTap"
+          />
+          <!-- #endif -->
+          <!-- #ifdef APP -->
+          <app-trace-markdown
+            :content="renderItem.content"
+            :processing-list="renderProcessingList"
+            :conversation-id="mpHtmlConversationId"
+            :is-current-streaming="false"
+            :is-app-details="isAppDetails"
+          />
+          <!-- #endif -->
         </view>
       </view>
 
-      <!-- AI 答复内容：结构内容走 UniAiXMsgRender；Android 纯文本/代码流式走对应轻量叶子。 -->
+      <!-- AI 答复内容：主线 V2 最终回答（终态 outputText / 运行态实时末段正文，始终独立可见）；
+           Android 流式命中策略时走 vapor 轻量叶子（纯文本/代码/公式），终态无闪切回 Markdown 渲染。 -->
       <view class="answer-container">
         <!--
           约 512 字在自然换行处冻结一个静态块，只更新有界尾块。
@@ -82,21 +203,39 @@
           :body-text="formulaStreamInitialBodyText"
           :is-app-details="isAppDetails"
         />
-        <UniAiXMsgRender
-          v-else-if="renderMarkdownElList.length > 0"
-          :markdown-el-list="renderMarkdownElList"
+        <!-- #ifdef H5 || MP-WEIXIN -->
+        <mp-html
+          v-else-if="finalAnswerContent.length > 0"
+          class="chat-rich-text"
+          :content="finalAnswerContent"
           :processing-list="renderProcessingList"
-          :is-current-streaming="isConversationActive && isLastMsg"
+          :is-current-streaming="traceRunning"
           :conversation-id="mpHtmlConversationId"
-          :body-text="resolveBodyText()"
+          :markdown="true"
+          :selectable="true"
+          :container-style="'width: 100%;'"
+          :tag-style="mpHtmlTagStyle"
+          :scroll-table="true"
+          :copy-link="false"
+          @linktap="handleMpHtmlLinkTap"
+        />
+        <!-- #endif -->
+        <!-- #ifdef APP -->
+        <app-trace-markdown
+          v-else-if="finalAnswerContent.length > 0"
+          :content="finalAnswerContent"
+          :processing-list="renderProcessingList"
+          :is-current-streaming="traceRunning"
+          :conversation-id="mpHtmlConversationId"
           :is-app-details="isAppDetails"
         />
+        <!-- #endif -->
       </view>
     </template>
     <!-- APP：CSS animation 对 image 无效，用 transition 自转（1s/圈，对齐 H5） -->
     <!-- #ifdef APP -->
     <view v-if="showLoadingIcon" class="icon-loading-wrap">
-      <spin-loading size="48rpx" color="#3bb346" :duration-ms="800" />
+      <spin-loading size="24px" color="#3bb346" :duration-ms="800" />
     </view>
     <!-- #endif -->
     <!-- #ifndef APP -->
@@ -131,22 +270,23 @@
   // #ifdef H5 || MP-WEIXIN
   import mpHtml from "@/subpackages/uni_modules/mp-html/components/mp-html/mp-html.vue";
   // #endif
-  import UniAiXMsgRender from "@/uni_modules/uni-ai-x/components/uni-ai-x-msg/uni-ai-x-msg.uvue";
   import PlainStreamFastText from "@/subpackages/components/ai-msg/plain-stream-fast-text.uvue";
   import CodeStreamFastRender from "@/subpackages/components/ai-msg/code-stream-fast-render.uvue";
   import FormulaStreamFrozenRender from "@/subpackages/components/ai-msg/formula-stream-frozen-render.uvue";
   import { stripOpenUiActionIdMarker } from "@/utils/openUiSchema.uts";
   // #ifdef APP
   import SpinLoading from "@/subpackages/components/spin-loading/spin-loading.uvue";
+  import AppTraceMarkdown from "@/subpackages/components/ai-msg/app-trace-markdown.uvue";
   // #endif
   import { AiMsgMarkdownParser } from "@/subpackages/components/ai-msg/aiMsgMarkdownParser.uts";
   import { TaskStatus } from "@/types/enums/agent";
-  import { useI18n, emptyI18nParams } from "@/utils/i18n";
+  import { useI18n, emptyI18nParams, toI18nParams } from "@/utils/i18n";
   import { groupMarkdownContainers } from "@/utils/markdown.uts";
   import { syncOpenUiProcessTagsWithProcessingList } from "@/utils/openUiMarkdown.uts";
   // #ifdef H5 || MP-WEIXIN
   import { replaceMathBracket } from "@/utils/markdown.uts";
   import { handleExternalLink } from "@/utils/system.uts";
+  import { openRepoLibraryPreview } from "@/utils/repoLibraryLink.uts";
   // #endif
   import { stripIncompleteCustomMarkupTail, stripOrphanCustomProcessGroupCloseTags } from "@/utils/markdownCustomProcess.uts";
   // #ifdef H5 || MP-WEIXIN
@@ -173,6 +313,23 @@
     STREAM_RENDER_KIND_TABLE,
     STREAM_RENDER_KIND_FORMULA,
   } from "@/subpackages/components/ai-msg/streamRenderPolicy.uts";
+  import {
+    projectTurnTrace,
+    formatElapsedParts,
+    formatElapsedClock,
+    TurnTraceInput,
+    TraceItem,
+    getRowsGroupStatus,
+    toolGroupCountI18nKey,
+    toolTraceActionI18nKey,
+    type TurnTracePresentation,
+  } from "@/subpackages/components/ai-msg/conversationTrace.uts";
+  import WorkTraceContainer from "@/subpackages/components/work-trace/work-trace-container.uvue";
+  import ToolTraceGroup from "@/subpackages/components/work-trace/tool-trace-group.uvue";
+  import ToolTraceRow from "@/subpackages/components/work-trace/tool-trace-row.uvue";
+  import ThoughtTraceRow from "@/subpackages/components/work-trace/thought-trace-row.uvue";
+  import PlanTraceRow from "@/subpackages/components/work-trace/plan-trace-row.uvue";
+  import type { TraceToolRow } from "@/subpackages/components/ai-msg/conversationTrace.uts";
 
   const { t: tFn } = useI18n();
   const t = (key: string): string => tFn(key, emptyI18nParams(), "");
@@ -194,6 +351,16 @@
       streamDisplayPacing?: boolean;
       thinkText?: string;
       /**
+       * 会话 FINAL_RESULT（V2 轨迹投影用：最终回答 / 耗时 / 失败态）。
+       * MessageInfo.finalResult 透传；流式中为空。
+       */
+      finalResult?: any;
+      /**
+       * 本轮用户消息时间（V2 轨迹运行耗时锚点，对齐 PC 1fa82c7433：
+       * 与会话状态条同一起点=用户发送时刻；父层取 assistant 消息前最近 USER 消息 time）。
+       */
+      userMessageTime?: string;
+      /**
        * 预计算可播报正文（MessageInfo.speakableText）。
        * 非空时工具栏直接播报，不再二次过滤。
        */
@@ -209,6 +376,14 @@
       isAppDetails?: boolean;
       /** 是否启用语音播报按钮（仅 App web-view 内嵌页为 true）。 */
       enableVoice?: boolean;
+      /**
+       * 历史消息懒解析：为 true 时挂载不立刻解析 markdown，
+       * 等滚近视口（IntersectionObserver）再解析。仅 H5/WEB 生效。
+       * 流式末条 / 非 H5 端不受影响（恒立即解析）。
+       */
+      deferParse?: boolean;
+      /** 懒解析定位 key：对应父级消息包裹元素 id 后缀（`${id}_${index}`）。 */
+      deferKey?: string;
     }>(),
     {
       msg: null,
@@ -220,10 +395,14 @@
       bodyText: "",
       streamDisplayPacing: false,
       thinkText: "",
+      finalResult: null,
+      userMessageTime: "",
       speakableText: "",
       showToolBar: true,
       isAppDetails: false,
       enableVoice: true,
+      deferParse: false,
+      deferKey: "",
     },
   );
 
@@ -965,6 +1144,141 @@
     });
   }
 
+  // #ifdef H5 || WEB
+  /**
+   * 历史消息懒解析：deferParse 消息挂载时先不解析，等滚近视口（含 300px 提前量）
+   * 再解析。大历史会话首屏只解析视口内消息，避免全量 markdown 解析阻塞主线程。
+   * 实现：模块级注册表 + document scroll 捕获监听 + getBoundingClientRect 判可见
+   * （不用 IntersectionObserver，规避 UTS 对浏览器构造器类型的依赖）。
+   */
+  interface LazyMarkdownEntry {
+    el: any;
+    done: boolean;
+    cb: () => void;
+  }
+  const LAZY_VIEWPORT_BUFFER: number = 300;
+  let lazyMarkdownRegistry: LazyMarkdownEntry[] = [] as LazyMarkdownEntry[];
+  let lazyScrollBound = false;
+  let lazyCheckTimer: number = 0;
+  /** 懒解析已完成（含兜底立即解析），避免 body 未变时反复注册。 */
+  let lazyMarkdownDone = false;
+  /** 本组件是否已注册（卸载时按此移除）。 */
+  let lazyMarkdownRegistered = false;
+  let lazyMarkdownRegisteredEl: any = null;
+
+  function checkLazyMarkdownVisibility(): void {
+    const w = window as any;
+    const vh = w != null && w.innerHeight != null ? (w.innerHeight as number) : 800;
+    const remaining: LazyMarkdownEntry[] = [] as LazyMarkdownEntry[];
+    const list = lazyMarkdownRegistry;
+    for (let i = 0; i < list.length; i++) {
+      const item = list[i];
+      if (item == null || item.done == true || item.el == null) {
+        continue;
+      }
+      try {
+        const rect = item.el.getBoundingClientRect() as any;
+        if (rect != null && rect.top < vh + LAZY_VIEWPORT_BUFFER && rect.bottom > -LAZY_VIEWPORT_BUFFER) {
+          item.done = true;
+          item.cb();
+        } else {
+          remaining.push(item);
+        }
+      } catch (_eRect) {
+        item.done = true;
+        item.cb();
+      }
+    }
+    lazyMarkdownRegistry = remaining;
+  }
+
+  function onLazyMarkdownScroll(): void {
+    if (lazyCheckTimer != 0) {
+      return;
+    }
+    lazyCheckTimer = setTimeout((): void => {
+      lazyCheckTimer = 0;
+      checkLazyMarkdownVisibility();
+    }, 60) as number;
+  }
+
+  function ensureLazyMarkdownScrollListener(): void {
+    if (lazyScrollBound == true) {
+      return;
+    }
+    lazyScrollBound = true;
+    try {
+      const w = window as any;
+      if (w != null && w.document != null && w.document.addEventListener != null) {
+        // capture=true：捕获到任意滚动容器（含消息 scroll-view）的 scroll 事件
+        w.document.addEventListener("scroll", onLazyMarkdownScroll, true);
+      }
+    } catch (_eBound) {
+      // ignore
+    }
+  }
+
+  function teardownLazyMarkdownParse(): void {
+    if (lazyMarkdownRegistered == true) {
+      const el = lazyMarkdownRegisteredEl;
+      const list = lazyMarkdownRegistry;
+      const next: LazyMarkdownEntry[] = [] as LazyMarkdownEntry[];
+      for (let i = 0; i < list.length; i++) {
+        const item = list[i];
+        if (item == null || item.el == el) {
+          continue;
+        }
+        next.push(item);
+      }
+      lazyMarkdownRegistry = next;
+      lazyMarkdownRegistered = false;
+      lazyMarkdownRegisteredEl = null;
+    }
+  }
+
+  function finishLazyMarkdownParse(): void {
+    lazyMarkdownDone = true;
+    teardownLazyMarkdownParse();
+    runBodyMarkdownParseNow(true);
+  }
+
+  function setupLazyMarkdownParse(): void {
+    if (lazyMarkdownRegistered == true) {
+      return;
+    }
+    try {
+      const w = window as any;
+      if (w == null || w.document == null || w.document.getElementById == null) {
+        finishLazyMarkdownParse();
+        return;
+      }
+      const key = `${props.deferKey}`;
+      if (key.length == 0) {
+        finishLazyMarkdownParse();
+        return;
+      }
+      const rootEl = w.document.getElementById(`msg-wrapper-${key}`);
+      if (rootEl == null) {
+        // 包裹元素未就绪：立即解析兜底，避免消息一直空白
+        finishLazyMarkdownParse();
+        return;
+      }
+      lazyMarkdownRegisteredEl = rootEl;
+      lazyMarkdownRegistered = true;
+      lazyMarkdownRegistry.push({
+        el: rootEl,
+        done: false,
+        cb: (): void => finishLazyMarkdownParse(),
+      } as LazyMarkdownEntry);
+      ensureLazyMarkdownScrollListener();
+      // 已可见的消息（如首屏底部几条）立即解析，不必等滚动
+      checkLazyMarkdownVisibility();
+    } catch (_eObs) {
+      finishLazyMarkdownParse();
+    }
+  }
+  // #endif
+
   /** 合并高频 chunk 后解析：intervalMs 合并窗内多次调用只解析一次 */
   function scheduleMergedParse(intervalMs: number): void {
     streamMdParsePending = true;
@@ -983,6 +1297,10 @@
 
   /** 流式：合并高频 chunk 后再解析；非流式：立即解析；首帧无结果时立即解析 */
   function scheduleBodyMarkdownParse(): void {
+    // 主线在 App 侧曾直接 return（V2 分段渲染器已按段解析轨迹/最终回答）；
+    // vapor 保留整段解析入口：纯文本/代码/公式快通道的终态无闪切换
+    // （tryFinish*Finalization → isFinishedBodyRendered）依赖本 parser 定稿，
+    // 且历史消息延迟分批解析仍由本入口调度，App 不可提前返回。
     const streaming =
       isConversationActive.value == true && isLastMsg.value == true;
     let rawBody = resolveBodyText();
@@ -1121,7 +1439,503 @@
       sanitizeMpHtmlProcessNameNewlines(withConversationLink),
     );
   });
+  // #endif
 
+  // =========================================================================
+  // V2 整轮工作轨迹（对齐 PC presentation-v2）：
+  // 投影（conversationTrace.uts 纯函数）→ 折叠状态机（本组件托管）→ work-trace 组件树。
+  // =========================================================================
+
+  /** V2 轨迹渲染项：trace item + 平台渲染器共用的预清洗 content。 */
+  class TraceRenderItem {
+    item: TraceItem = new TraceItem();
+    content: string = "";
+  }
+
+  /** 当前轮是否流式运行中（与旧链路 isCurrentStreaming 同门控）。 */
+  const traceRunning = computed((): boolean => {
+    return isConversationActive.value == true && isLastMsg.value == true;
+  });
+
+  const tracePresentation = computed((): TurnTracePresentation => {
+    const _rev = streamRevision.value;
+    const input = new TurnTraceInput();
+    input.bodyText = resolveBodyText();
+    input.thinkText = resolveThinkText();
+    input.processingList = msg.value.processingList;
+    input.finalResult = props.finalResult;
+    input.running = traceRunning.value;
+    input.messageKey =
+      msg.value._id.length > 0 ? msg.value._id : "msg";
+    return projectTurnTrace(input);
+  });
+
+  /** 段级清洗：与旧 mpHtmlContent 同链，但不做 groupMarkdownContainers（投影已消费分组）。 */
+  function sanitizeTraceSegment(raw: string): string {
+    const withOpenUiSync = syncOpenUiProcessTagsWithProcessingList(
+      raw,
+      msg.value.processingList != null
+        ? (msg.value.processingList as any[])
+        : null,
+    );
+    const cleaned = stripOpenUiActionIdMarker(
+      stripMarkdownImages(
+        stripAdaptedAgentInfoHtml(
+          stripAgentInfoTags(
+            stripOrphanCustomProcessGroupCloseTags(
+              stripIncompleteCustomMarkupTail(withOpenUiSync),
+            ),
+          ),
+        ),
+      ),
+    );
+    // #ifdef H5 || MP-WEIXIN
+    const withConversationLink = replaceConversationDetailTags(
+      cleaned,
+      conversationDetailPagePath(),
+      t("Mobile.Chat.viewTaskDetails"),
+    );
+    return replaceMathBracket(
+      sanitizeMpHtmlProcessNameNewlines(withConversationLink),
+    );
+    // #endif
+    // #ifdef APP
+    return cleaned;
+    // #endif
+  }
+
+  /**
+   * 预计算渲染项（避免模板函数每帧重算）。
+   * 运行态末段正文已被提升为实时回答区，轨迹内 narration / openui 段均为稳定段
+   * （content 不再变化，mp-html 不重复解析）。
+   */
+  const traceRenderItems = computed((): TraceRenderItem[] => {
+    const items = tracePresentation.value.items;
+    const out: TraceRenderItem[] = [] as TraceRenderItem[];
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i];
+      const render = new TraceRenderItem();
+      render.item = item;
+      if (item.kind == "narration" || item.kind == "openui") {
+        render.content = sanitizeTraceSegment(item.text);
+      }
+      out.push(render);
+    }
+    return out;
+  });
+
+  /** 最终回答区（终态 outputText / 运行态实时末段正文）。 */
+  const finalAnswerContent = computed((): string => {
+    const raw = tracePresentation.value.finalAnswerText;
+    if (raw.length == 0) return "";
+    return sanitizeTraceSegment(raw);
+  });
+
+  // ---- 折叠状态机（对齐 PC WorkTraceDisclosure，全部托管在本组件实例）----
+
+  /** 未手动干预时跟随默认（运行展开 / 终态收起）；UTS 无 ref<boolean|null>，拆双值。 */
+  const traceManualTouched = ref<boolean>(false);
+  const traceManualExpandedValue = ref<boolean>(false);
+  /** 轨迹收起态常显的 OpenUI 产物（对齐 PC OpenUiTraceNode：收起态保持显示）。 */
+  const openuiRenderItems = computed((): TraceRenderItem[] => {
+    const items = traceRenderItems.value;
+    const out: TraceRenderItem[] = [] as TraceRenderItem[];
+    for (let i = 0; i < items.length; i++) {
+      if (items[i].item.kind == "openui") {
+        out.push(items[i]);
+      }
+    }
+    return out;
+  });
+
+  const traceExpanded = computed((): boolean => {
+    return traceManualTouched.value
+      ? traceManualExpandedValue.value
+      : traceRunning.value;
+  });
+
+  function toggleTraceExpanded(): void {
+    traceManualTouched.value = true;
+    traceManualExpandedValue.value = traceExpanded.value != true;
+  }
+
+  const traceNow = ref<number>(Date.now());
+  let traceTimerId: number = 0;
+  /** 无任何工具 startTime 时的运行锚点兜底（首次进入 running 记录）。 */
+  let traceAnchorFallback: number = 0;
+
+  function startTraceTimer(): void {
+    if (traceTimerId != 0) return;
+    traceTimerId = setInterval((): void => {
+      traceNow.value = Date.now();
+    }, 1000) as number;
+  }
+
+  function stopTraceTimer(): void {
+    if (traceTimerId != 0) {
+      clearInterval(traceTimerId);
+      traceTimerId = 0;
+    }
+  }
+
+  watch(
+    (): boolean => traceRunning.value,
+    (running: boolean) => {
+      if (running == true) {
+        if (traceAnchorFallback <= 0) {
+          traceAnchorFallback = Date.now();
+        }
+        startTraceTimer();
+      } else {
+        stopTraceTimer();
+        // 运行 → 终态：自动收起一次；用户此后可手动展开并保持
+        traceManualTouched.value = false;
+        traceManualExpandedValue.value = false;
+      }
+    },
+    { immediate: true },
+  );
+
+  onUnmounted(() => {
+    stopTraceTimer();
+  });
+
+  /** 组展开状态 map：无值 = 跟随默认（活动组展开）；version 驱动模板重算。 */
+  const groupExpandedVersion = ref<number>(0);
+  let groupExpandedMap: Map<string, boolean> = new Map();
+  let previousActiveGroups: Set<string> = new Set();
+  let autoCollapsedGroups: Set<string> = new Set();
+
+  const activeGroupKey = computed((): string => {
+    const items = tracePresentation.value.items;
+    let key = "";
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i];
+      if (item.kind == "tool-group" && item.active) {
+        key = key.length == 0 ? item.id : key + "|" + item.id;
+      }
+    }
+    return key;
+  });
+
+  /** 旧活动组失去 active 时自动收起一次；用户手动重开后不再被强制关闭。 */
+  watch(
+    (): string => activeGroupKey.value,
+    (key: string) => {
+      const current: Set<string> = new Set();
+      if (key.length > 0) {
+        const parts = key.split("|");
+        for (let i = 0; i < parts.length; i++) {
+          current.add(parts[i]);
+        }
+      }
+      let changed = false;
+      previousActiveGroups.forEach((groupId: string) => {
+        if (
+          current.has(groupId) != true &&
+          autoCollapsedGroups.has(groupId) != true
+        ) {
+          groupExpandedMap.set(groupId, false);
+          autoCollapsedGroups.add(groupId);
+          changed = true;
+        }
+      });
+      previousActiveGroups = current;
+      if (changed) {
+        groupExpandedVersion.value = groupExpandedVersion.value + 1;
+      }
+    },
+  );
+
+  function traceGroupIsExpanded(item: TraceItem, _version: number = groupExpandedVersion.value): boolean {
+    const manual = groupExpandedMap.get(item.id);
+    return manual != null ? manual : item.active;
+  }
+
+  function toggleTraceGroup(item: TraceItem): void {
+    const current = traceGroupIsExpanded(item);
+    groupExpandedMap.set(item.id, !current);
+    groupExpandedVersion.value = groupExpandedVersion.value + 1;
+  }
+
+  // 行内联详情展开（第三层，对齐 PC nodeExpanded）：默认收起，点击行展开；
+  // 版本号驱动模板重算；外层收起不清空（组件实例托管）。
+  // 待办卡（kind=todo）例外（对齐 PC TodoTraceNode）：运行中默认展开、
+  // 结束自动收起一次、历史收起——默认值随行运行态，手动值优先。
+  let nodeExpandedMap: Map<string, boolean> = new Map();
+  const nodeExpandedVersion = ref<number>(0);
+  let previousRunningTodoNodes: Set<string> = new Set();
+  let autoCollapsedTodoNodes: Set<string> = new Set();
+
+  function traceNodeIsExpanded(row: TraceToolRow | null): boolean {
+    const _v = nodeExpandedVersion.value;
+    if (row == null) return false;
+    const manual = nodeExpandedMap.get(row.id);
+    if (manual != null) return manual;
+    return row.kind == "todo" && row.status == "running";
+  }
+
+  function toggleTraceNode(row: TraceToolRow | null): void {
+    if (row == null) return;
+    const current = traceNodeIsExpanded(row);
+    nodeExpandedMap.set(row.id, !current);
+    nodeExpandedVersion.value = nodeExpandedVersion.value + 1;
+  }
+
+  /**
+   * Android UTS 的跨组件 class props 会丢失字段元数据；序列化成 plain
+   * UTSJSONObject 再交给纯展示子组件，避免 TraceItem/TraceToolRow 强转崩溃。
+   */
+  function traceRowDto(row: TraceToolRow): UTSJSONObject {
+    const dto = new UTSJSONObject();
+    dto["id"] = row.id;
+    dto["kind"] = row.kind;
+    dto["status"] = row.status;
+    dto["name"] = row.name;
+    dto["componentType"] = row.componentType;
+    dto["processing"] = row.processing;
+    dto["target"] = row.target;
+    dto["meta"] = row.meta;
+    dto["isCreate"] = row.isCreate;
+    dto["fileCount"] = row.fileCount;
+    dto["files"] = row.files;
+    dto["planSteps"] = row.planSteps;
+    return dto;
+  }
+
+  function traceGroupRowsJson(item: TraceItem): string {
+    const rows: UTSJSONObject[] = [] as UTSJSONObject[];
+    for (let i = 0; i < item.rows.length; i++) {
+      rows.push(traceRowDto(item.rows[i]));
+    }
+    return JSON.stringify(rows);
+  }
+
+  function traceGroupFirstKind(item: TraceItem): string {
+    return item.rows.length > 0 ? item.rows[0].kind : "generic";
+  }
+
+  function traceGroupTitle(item: TraceItem): string {
+    const rows = item.rows;
+    const kinds: string[] = [] as string[];
+    for (let i = 0; i < rows.length; i++) {
+      if (kinds.indexOf(rows[i].kind) < 0) kinds.push(rows[i].kind);
+    }
+    let title = "";
+    for (let i = 0; i < kinds.length; i++) {
+      const kind = kinds[i];
+      const matching: TraceToolRow[] = [] as TraceToolRow[];
+      let allCreate = true;
+      for (let j = 0; j < rows.length; j++) {
+        if (rows[j].kind == kind) {
+          matching.push(rows[j]);
+          if (rows[j].isCreate != true) allCreate = false;
+        }
+      }
+      if (matching.length == 0) continue;
+      const status = getRowsGroupStatus(matching);
+      let label = "";
+      if (status == "running") {
+        label = t(toolTraceActionI18nKey(kind, status, kind == "file-edit" && allCreate));
+      } else {
+        const params = new Map<string, string | number>();
+        params.set("count", matching.length);
+        label = tFn(
+          toolGroupCountI18nKey(kind, kind == "file-edit" && allCreate),
+          toI18nParams(params),
+          "",
+        );
+      }
+      if (label.length > 0) title = title.length == 0 ? label : title + " · " + label;
+    }
+    return title.length > 0 ? title : t("Mobile.ThirdParty.MpHtml.toolCall");
+  }
+
+  function traceRowForChild(row: TraceToolRow | null): UTSJSONObject | null {
+    if (row == null) return null;
+    return JSON.parseObject(JSON.stringify(traceRowDto(row)));
+  }
+
+  const traceExpandedNodeIds = computed((): string => {
+    const _v = nodeExpandedVersion.value;
+    let ids = "|";
+    const items = tracePresentation.value.items;
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i];
+      if (item.row != null && traceNodeIsExpanded(item.row)) {
+        ids = ids + item.row!.id + "|";
+      }
+      for (let j = 0; j < item.rows.length; j++) {
+        if (traceNodeIsExpanded(item.rows[j])) {
+          ids = ids + item.rows[j].id + "|";
+        }
+      }
+    }
+    return ids;
+  });
+
+  function toggleTraceNodeById(id: string): void {
+    const current = nodeExpandedMap.get(id);
+    nodeExpandedMap.set(id, current == null ? true : !current);
+    nodeExpandedVersion.value = nodeExpandedVersion.value + 1;
+  }
+
+  const runningTodoKey = computed((): string => {
+    const items = tracePresentation.value.items;
+    let key = "";
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i];
+      const row = item.row;
+      if (
+        item.kind == "plan" &&
+        row != null &&
+        row!.kind == "todo" &&
+        row!.status == "running"
+      ) {
+        key = key.length == 0 ? row!.id : key + "|" + row!.id;
+      }
+      for (let j = 0; j < item.rows.length; j++) {
+        const child = item.rows[j];
+        if (child.kind == "todo" && child.status == "running") {
+          key = key.length == 0 ? child.id : key + "|" + child.id;
+        }
+      }
+    }
+    return key;
+  });
+
+  /** 待办卡运行结束自动收起一次（对齐 PC TodoTraceNode useEffect）。 */
+  watch(
+    (): string => runningTodoKey.value,
+    (key: string) => {
+      const current: Set<string> = new Set();
+      if (key.length > 0) {
+        const parts = key.split("|");
+        for (let i = 0; i < parts.length; i++) {
+          current.add(parts[i]);
+        }
+      }
+      let changed = false;
+      previousRunningTodoNodes.forEach((rowId: string) => {
+        if (
+          current.has(rowId) != true &&
+          autoCollapsedTodoNodes.has(rowId) != true
+        ) {
+          nodeExpandedMap.set(rowId, false);
+          autoCollapsedTodoNodes.add(rowId);
+          changed = true;
+        }
+      });
+      previousRunningTodoNodes = current;
+      if (changed) {
+        nodeExpandedVersion.value = nodeExpandedVersion.value + 1;
+      }
+    },
+  );
+
+  /** 消息切换（复用组件实例）时重置全部轨迹状态。 */
+  function resetTraceFoldState(): void {
+    traceManualTouched.value = false;
+    traceManualExpandedValue.value = false;
+    groupExpandedMap = new Map();
+    previousActiveGroups = new Set();
+    autoCollapsedGroups = new Set();
+    groupExpandedVersion.value = groupExpandedVersion.value + 1;
+    nodeExpandedMap = new Map();
+    previousRunningTodoNodes = new Set();
+    autoCollapsedTodoNodes = new Set();
+    nodeExpandedVersion.value = nodeExpandedVersion.value + 1;
+    traceAnchorFallback = 0;
+    traceNow.value = Date.now();
+    stopTraceTimer();
+  }
+
+  function formatTraceElapsed(ms: number): string {
+    const parts = formatElapsedParts(ms);
+    if (parts.length == 0) return "";
+    return parts
+      .replace("{h}", t("Mobile.Chat.WorkTrace.timeHour"))
+      .replace("{m}", t("Mobile.Chat.WorkTrace.timeMinute"))
+      .replace("{s}", t("Mobile.Chat.WorkTrace.timeSecond"));
+  }
+
+  /** 运行耗时时钟（MM:SS，对齐 PC formatElapsedClock / V1 状态条形态）。 */
+  function formatTraceClock(ms: number): string {
+    return formatElapsedClock(ms);
+  }
+
+  /** 解析本轮用户消息时间 prop（无效/未传返回 0）。 */
+  function resolveUserMessageTimeMs(): number {
+    const raw = props.userMessageTime;
+    if (raw == null) return 0;
+    const text = `${raw}`.trim();
+    if (text.length == 0) return 0;
+    const parsed = new Date(text).getTime();
+    // NaN 判定（UTS 无 isNaN）
+    if (parsed != parsed) return 0;
+    return parsed as number;
+  }
+
+  /**
+   * 运行态耗时（锚点对齐 PC 1fa82c7433）：本轮用户消息时间 > 工具最早开始时间 > 首次进入 running 的本地时间。
+   * 终态文案不变（finalResult start/end 或工具 min/max）。
+   */
+  const traceElapsedText = computed((): string => {
+    const metrics = tracePresentation.value.metrics;
+    if (traceRunning.value == true) {
+      const userTimeMs = resolveUserMessageTimeMs();
+      let anchor = -1;
+      if (userTimeMs > 0) {
+        anchor = userTimeMs;
+      } else if (metrics.elapsedAnchorMs > 0) {
+        anchor = metrics.elapsedAnchorMs;
+      } else {
+        anchor = traceAnchorFallback;
+      }
+      if (anchor > 0) {
+        return formatTraceClock(traceNow.value - anchor);
+      }
+      return "";
+    }
+    if (metrics.elapsedMs >= 0) {
+      return formatTraceElapsed(metrics.elapsedMs);
+    }
+    return "";
+  });
+
+  /** 轨迹头：运行「工作中 T」；终态「N 次工具调用 · 已工作 T」；无指标兜底「执行过程」。 */
+  const traceHeaderText = computed((): string => {
+    if (traceRunning.value == true) {
+      if (traceElapsedText.value.length == 0) {
+        return t("Mobile.Chat.WorkTrace.traceTitleProcessOnly");
+      }
+      const p = new Map<string, string | number>();
+      p.set("time", traceElapsedText.value);
+      return tFn("Mobile.Chat.WorkTrace.traceMetricRunning", toI18nParams(p), "");
+    }
+    const metrics = tracePresentation.value.metrics;
+    let text = "";
+    if (metrics.toolCount > 0) {
+      const p = new Map<string, string | number>();
+      p.set("count", metrics.toolCount);
+      text = tFn("Mobile.Chat.WorkTrace.traceMetricTools", toI18nParams(p), "");
+    }
+    if (traceElapsedText.value.length > 0) {
+      const p = new Map<string, string | number>();
+      p.set("time", traceElapsedText.value);
+      const elapsedText = tFn(
+        "Mobile.Chat.WorkTrace.traceMetricElapsed",
+        toI18nParams(p),
+        "",
+      );
+      text = text.length > 0 ? text + " · " + elapsedText : elapsedText;
+    }
+    if (text.length == 0) {
+      return t("Mobile.Chat.WorkTrace.traceTitleProcessOnly");
+    }
+    return text;
+  });
+  // #ifdef H5 || MP-WEIXIN
   /** 长文本换行，避免 mp-html 内 p/li/div/span 换行失效（对齐 dev tag-style）。 */
   const mpHtmlTagStyle = {
     p: "word-break: break-all; overflow-wrap: break-word;",
@@ -1130,22 +1944,52 @@
     span: "word-break: break-all; overflow-wrap: break-word;",
   };
 
+  /** 从 linktap 事件或 event.detail 读取字符串字段。 */
+  const readLinkTapField = (eventObj: UTSJSONObject, key: string): string => {
+    const detailRaw = eventObj["detail"];
+    if (detailRaw != null) {
+      const detailObj = detailRaw as UTSJSONObject;
+      const inDetail = detailObj[key];
+      if (inDetail != null) {
+        const text = `${inDetail}`.trim();
+        if (text.length > 0) {
+          return text;
+        }
+      }
+    }
+    const direct = eventObj[key];
+    if (direct != null) {
+      const text = `${direct}`.trim();
+      if (text.length > 0) {
+        return text;
+      }
+    }
+    return "";
+  };
+
   /** mp-html 链接点击：外部链接统一跳转（对齐 dev markdown-msg handleLinkTap）。 */
   const handleMpHtmlLinkTap = (event: any): void => {
-    const detail = event != null ? event.detail : null;
-    const href =
-      detail != null && detail.href != null ? `${detail.href}` : "";
+    if (event == null) {
+      return;
+    }
+    const eventObj = event as UTSJSONObject;
+    const href = readLinkTapField(eventObj, "href");
     if (href.length == 0) {
       return;
     }
     // 会话详情链接是站内路由，mp-html 内部已 navigateTo，勿再走 webview
     if (
-      href.startsWith("/subpackages/pages/agent-detail/agent-detail") ||
-      href.startsWith("/subpackages/pages/app-details/app-details")
+      href.indexOf("/subpackages/pages/agent-detail/agent-detail") == 0 ||
+      href.indexOf("/subpackages/pages/app-details/app-details") == 0
     ) {
       return;
     }
-    handleExternalLink(href);
+    const linkTitle = readLinkTapField(eventObj, "innerText");
+    // 资料库：请求域名 + /repo/doc|share/ 路径 + 只看正文参数，走站内 webview
+    if (openRepoLibraryPreview(href, linkTitle)) {
+      return;
+    }
+    handleExternalLink(href, linkTitle);
   };
   // #endif
 
@@ -1156,6 +2000,53 @@
     // Android：MsgItem 字段变更不一定被深层追踪；think 用独立 revision，勿绑 streamRevision
     const _rev = thinkStreamRevision.value;
     return resolveThinkText();
+  });
+
+  // 思考时长锚点（对齐 PC 投影层锚点语义：首见思考内容打点、翻完成收口；
+  // 历史消息首见即终态，无锚不臆造时长）
+  let thinkAnchorStartMs: number = 0;
+  const thinkDurationSec = ref<number>(-1);
+
+  // 运行中 ticker：思考内容首行贴尾跟随（对齐 PC「正在思考 · <内容>」滚动）
+  const thinkTickerText = ref<string>("");
+  const thinkTickerScrollLeft = ref<number>(0);
+
+  watch(
+    (): string => thinkContent.value,
+    (content: string) => {
+      if (content.length > 0) {
+        if (thinkAnchorStartMs == 0 && isThinkingFinished.value != true) {
+          thinkAnchorStartMs = Date.now();
+        }
+        if (isThinkingFinished.value != true) {
+          const idx = content.indexOf("\n");
+          const line = idx >= 0 ? content.substring(0, idx) : content;
+          thinkTickerText.value = line.trim();
+          // 贴尾：内容增长时持续滚到最右（scroll-with-animation 平滑）
+          thinkTickerScrollLeft.value = thinkTickerScrollLeft.value + 1000;
+        }
+      }
+    },
+    { immediate: true },
+  );
+
+  watch(
+    (): boolean => isThinkingFinished.value,
+    (finished: boolean) => {
+      if (finished && thinkAnchorStartMs > 0 && thinkDurationSec.value < 0) {
+        const sec = Math.round((Date.now() - thinkAnchorStartMs) / 1000);
+        thinkDurationSec.value = sec > 0 ? sec : 1;
+        thinkAnchorStartMs = 0;
+      }
+    },
+  );
+
+  const thinkDurationText = computed((): string => {
+    const sec = thinkDurationSec.value;
+    if (sec < 0) return "";
+    const params = new Map<string, string | number>();
+    params.set("count", sec);
+    return tFn("Mobile.Chat.WorkTrace.thinkDuration", toI18nParams(params), "");
   });
 
   /**
@@ -1518,8 +2409,13 @@
       thinkPaintedRaw = "";
       thinkTextPending = "";
       thinkDisplayText.value = "";
+      thinkAnchorStartMs = 0;
+      thinkDurationSec.value = -1;
+      thinkTickerText.value = "";
+      thinkTickerScrollLeft.value = 0;
       // 新消息默认折叠思考区
       hideThinkContent.value = true;
+      resetTraceFoldState();
     },
   );
 
@@ -1528,7 +2424,21 @@
     (): string =>
       resolveBodyText() + "|" + `${msg.value.state}` + "|" + `${isLastMsg.value}`,
     () => {
-      // 流式纯文本 / 结构 Markdown / 终态定稿统一由一个入口决定，避免结束态绕过无闪切换。
+      if (isLastMsg.value == true && isConversationActive.value == true) {
+        // 流式：合并 chunk 后解析（vapor 纯文本/代码快通道在 schedule 内判定）。
+        scheduleBodyMarkdownParse();
+        return;
+      }
+      // #ifdef H5 || WEB
+      // 历史 / 非流式末条：deferParse 历史消息先懒解析（滚近视口再解析），
+      // 大历史会话避免首屏全量 markdown 解析阻塞主线程。
+      if (props.deferParse == true && lazyMarkdownDone == false) {
+        setupLazyMarkdownParse();
+        return;
+      }
+      // #endif
+      // 历史 / 非流式末条：统一入口（vapor 快通道终态无闪切换 + 历史延迟分批，
+      // 兜底定稿解析，避免结束态绕过无闪切换）。
       scheduleBodyMarkdownParse();
     },
     { immediate: true },
@@ -1573,6 +2483,9 @@
       clearTimeout(historyParseDeferredTimer);
       historyParseDeferredTimer = 0;
     }
+    // #ifdef H5 || WEB
+    teardownLazyMarkdownParse();
+    // #endif
     if (thinkTextThrottleTimer != null) {
       clearTimeout(thinkTextThrottleTimer!);
       thinkTextThrottleTimer = null;
@@ -1593,8 +2506,8 @@
     user-select: text;
     -webkit-user-select: text;
     // #endif
-    padding: 0 32rpx;
-    min-height: 90rpx;
+    padding: 0 16px;
+    min-height: 45px;
     box-sizing: border-box;
   }
 
@@ -1606,7 +2519,7 @@
     display: flex;
     flex-direction: row;
     align-items: center;
-    padding: 8rpx 0;
+    padding: 4px 0;
   }
 
   .think-header-left {
@@ -1615,104 +2528,169 @@
     align-items: center;
   }
 
+  /* 思考标题与工具行同为 14px 次级文字色，图标同 kind-icon。
+     vapor: 主线 .msg-root 嵌套版已按顶层单类反嵌套（BEM 扁平），取主线最新 px 值。 */
   .thinking-icon {
-    font-size: 36rpx;
-    color: #999;
-    margin-right: 12rpx;
+    font-size: 14px;
+    line-height: 20px;
+    color: rgba(5, 5, 5, 0.45);
+    margin-right: 6px;
   }
 
   .thinking-title {
-    color: #999;
-    font-size: 28rpx;
+    color: #666;
+    font-size: 14px;
+    line-height: 20px;
+    font-weight: 400;
   }
 
-  .expand-icon-box {
+  /* 箭头与工具行完全一致（tool-trace-row node-disclosure 同规格：10px 四级灰、-90°收起/0°展开） */
+  .think-caret {
+    flex-shrink: 0;
+    margin-left: 6px;
+    color: rgba(5, 5, 5, 0.25);
+    font-size: 10px;
+    line-height: 10px;
+    transform: rotate(-90deg);
+    transition: transform 0.18s ease, color 0.18s ease;
+  }
+
+  .think-caret-open {
+    transform: rotate(0deg);
+    color: rgba(5, 5, 5, 0.65);
+  }
+
+  /* 完成态思考时长（有锚才显示，历史消息无） */
+  .think-duration {
+    margin-left: 4px;
+    color: #666;
+    font-size: 14px;
+    line-height: 20px;
+  }
+
+  /* 运行中 ticker：首行内容贴尾跟随（对齐 PC「正在思考 · <内容>」） */
+  .think-ticker {
+    flex: 1 1 auto;
+    min-width: 0;
     display: flex;
+    flex-direction: row;
     align-items: center;
-    justify-content: center;
-    width: 32rpx;
-    height: 32rpx;
-    margin-left: 12rpx;
+    overflow: hidden;
   }
 
-  .expand-icon {
-    font-size: 28rpx;
-    color: #999;
+  .think-ticker-dot {
+    flex-shrink: 0;
+    color: #666;
+    font-size: 14px;
+  }
+
+  .think-ticker-scroll {
+    flex: 1 1 auto;
+    min-width: 0;
+    height: 20px;
+  }
+
+  .think-ticker-text {
+    display: flex;
+    white-space: nowrap;
+    font-size: 14px;
+    color: #666;
+    line-height: 20px;
   }
 
   .think-content {
     overflow: hidden;
     transition: all 0.3s ease;
-    padding-top: 8rpx;
+    padding-top: 4px;
+
+    /* #ifndef APP */
+    /* 展开态限高内滚（对齐工具详情的紧凑策略；收起态 height:0 不受影响）。
+       注意：style 块内禁用 // 注释——dev 管线按纯 CSS 跑 postcss 会报 Unknown word，
+       导致整个样式模块加载失败（已思考标题因此丢字号）。 */
+    max-height: 200px;
+    overflow-y: auto;
+
+    /* vapor: &.hide-think-content 复合选择器 App 运行时整条丢弃（R6 原样保留，H5 需要）；
+       App 收起态由模板 v-if（shouldRenderThinkContent）直接卸载。 */
+    &.hide-think-content {
+      height: 0;
+      padding-top: 0;
+      opacity: 0;
+    }
+    /* #endif */
   }
 
   .text-box {
-    border-left: 4rpx solid #efefef;
-    padding-left: 20rpx;
+    border-left: 2px solid #efefef;
+    padding-left: 10px;
     background-color: rgba(245, 245, 245, 0.3);
-    border-radius: 0 8rpx 8rpx 0;
-    padding-top: 8rpx;
-    padding-bottom: 8rpx;
+    border-radius: 0 4px 4px 0;
+    padding-top: 4px;
+    padding-bottom: 4px;
   }
 
-  /* 思考正文：原生 text 可吃 class 字号颜色；保留换行。
-     vapor: 合并原重复定义（顶层 + 误深层缩进两份），取 width:100% / line-height:1.4。 */
+  /* 思考正文：原生 text 可吃 class 字号颜色；保留换行。 */
   .think-plain-text {
     width: 100%;
-    font-size: 28rpx;
-    color: #888;
+    font-size: 14px;
+    color: #888888;
     line-height: 1.4;
     white-space: pre-wrap;
   }
+
+    /* OpenUI 产物常显区（轨迹收起态）：仅布局容器 */
+    .openui-persistent {
+      width: 100%;
+    }
 
     .answer-container {
       /* 仅布局。App 禁止在 view 写 color/font-size/line-height。
        * AI 答复正文样式在 UniAiXMsg 的 text 上（非用户气泡 .user-msg-text）：
        * - uni-ai-text-md `.text` / `.uni-ai-text-md-paragraph-box-text`
        * - uni-ai-x-msg `.msg-root-paragraph-text`
-       * 取值：color #404040、font-size 32rpx、line-height 48rpx(=1.5)
-       * vapor: .answer-plain-stream-text 提为顶层单类（原 .answer-container .answer-plain-stream-text 后代选择器被丢）
+       * 取值：color #404040、font-size 16px、line-height 24px(=1.5)
        */
       width: 100%;
     }
 
-    .answer-plain-stream-text {
-      width: 100%;
-      color: #404040;
-      font-size: 32rpx;
-      line-height: 48rpx;
-      white-space: pre-wrap;
+    /* #ifdef H5 || MP-WEIXIN */
+    .chat-rich-text {
+      @include chat-body-typography;
+      /* #ifdef H5 */
+      -webkit-text-size-adjust: 100%;
+      text-size-adjust: 100%;
+      /* #endif */
     }
+    /* #endif */
 
     .answer-fallback {
       /* 若使用：须挂在 <text class="answer-fallback">，勿挂 view */
       width: 100%;
-      font-size: 32rpx;
+      @include chat-body-typography;
       color: #404040;
-      line-height: 48rpx;
       white-space: pre-wrap;
     }
 
   .error-msg {
     color: #ff4d4f;
-    font-size: 28rpx;
-    line-height: 52rpx;
+    font-size: 14px;
+    line-height: 26px;
   }
 
   .loging-icon {
-    margin-top: 16rpx;
-    width: 32rpx;
-    height: 32rpx;
+    margin-top: 8px;
+    width: 16px;
+    height: 16px;
   }
   .stop-text {
     color: #aaa;
-    font-size: 28rpx;
-    padding: 16rpx 0;
+    font-size: 14px;
+    padding: 8px 0;
   }
   .need-try {
     color: #ff4d4f;
-    font-size: 28rpx;
-    padding: 16rpx;
+    font-size: 14px;
+    padding: 8px;
   }
   .error-msg,
   .stop-text,
@@ -1723,10 +2701,11 @@
 
   .text {
     color: #15171f;
-    // vapor: 原 `.paragraph-box .text` 字号 32rpx 并入（避免嵌套覆盖在 vapor 丢失）
-    font-size: 32rpx;
+    // vapor: 原 `.paragraph-box .text` 并入（避免嵌套覆盖在 vapor 丢失）；
+    // 取主线最新 px 值（16px，密度不缩放），替代原 32rpx。
+    font-size: 16px;
     font-weight: 400;
-    line-height: 56rpx;
+    line-height: 28px;
     white-space: pre-wrap;
     /* #ifndef APP */
     word-break: break-all;
@@ -1799,45 +2778,46 @@
   }
   // vapor: 原 `.heading-box` 仅含嵌套子规则（.text + .depth-1..6），自身无属性。
   // .heading-box 单独的 width/margin 由文件末尾的扁平 group 选择器承担。
-  // 原 `.heading-box .text` 后代选择器在 vapor 被丢弃；.text 由外部 markdown 组件渲染
-  // （不在本文件可改范围）。删除——避免扁平 .text 全局污染（40rpx/600 仅应作用于标题）。
-  // 标题色 #15171f / 加粗 600 由下方扁平 .depth-N 各级字号承担渲染（vapor 现状）。
+  // 原 `.heading-box .text`（主线 px 版：#15171f / 20px / 600 / 28px）后代选择器在 vapor
+  // 被丢弃；.text 由外部 markdown 组件渲染（不在本文件可改范围），无法 BEM 改名——
+  // 保持删除，避免扁平 .text 全局污染（色/加粗仅应作用于标题）。
+  // 标题色/加粗仍由下方扁平 .depth-N 各级字号承担渲染；各级取主线最新 px 值。
 
   .depth-1 {
-    font-size: 50rpx;
-    line-height: 60rpx;
+    font-size: 25px;
+    line-height: 30px;
   }
 
   .depth-2 {
-    font-size: 42rpx;
-    line-height: 56rpx;
+    font-size: 21px;
+    line-height: 28px;
   }
 
   .depth-3 {
-    font-size: 34rpx;
-    line-height: 56rpx;
+    font-size: 17px;
+    line-height: 28px;
   }
 
   .depth-4 {
-    font-size: 30rpx;
-    line-height: 56rpx;
+    font-size: 15px;
+    line-height: 28px;
   }
 
   .depth-5 {
-    font-size: 26rpx;
-    line-height: 56rpx;
+    font-size: 13px;
+    line-height: 28px;
   }
 
   .depth-6 {
-    font-size: 24rpx;
+    font-size: 12px;
     color: #999;
-    line-height: 56rpx;
+    line-height: 28px;
   }
 
   .hr {
-    height: 2rpx;
+    height: 1px;
     background: #ddd;
-    margin: 20rpx 0;
+    margin: 10px 0;
   }
   .br {
     width: 100%;
@@ -1847,7 +2827,7 @@
   }
 
   .list-box {
-    padding-left: 10rpx;
+    padding-left: 5px;
   }
 
   .list-content {
@@ -1870,17 +2850,17 @@
   }
 
   .list-item-index {
-    width: 40rpx;
+    width: 20px;
   }
 
-  // vapor: 原 &.unordered / &.task hoist 为同层单类（与 .list-item-index 同特异性）
+  // vapor: 原 &.unordered / &.task hoist 为同层单类（与 .list-item-index 同特异性）；取主线 px 值
   .unordered {
-    font-size: 28rpx;
+    font-size: 14px;
     color: #000;
   }
 
   .task {
-    font-size: 28rpx;
+    font-size: 14px;
     color: #666;
   }
 
@@ -1899,12 +2879,12 @@
 
   .hr-box {
     background-color: #ddd;
-    height: 2rpx;
+    height: 1px;
   }
 
   .tool-call-box {
     width: 100%;
-    margin: 10rpx 0;
+    margin: 5px 0;
   }
 
   .table-box,
@@ -1917,7 +2897,7 @@
   .loging-icon,
   .math-box {
     width: 100%;
-    margin: 10rpx 0;
+    margin: 5px 0;
   }
   .paragraph-box {
     margin-top: 0;
@@ -1925,15 +2905,15 @@
   }
 
   .space-box {
-    height: 30rpx;
+    height: 15px;
   }
 
   .codespan {
     color: #666;
     background-color: #f5f5f5;
-    padding: 4rpx 8rpx;
-    border-radius: 10rpx;
-    font-size: 28rpx;
+    padding: 2px 4px;
+    border-radius: 5px;
+    font-size: 14px;
     /* #ifndef APP */
     word-break: break-all;
     overflow-wrap: anywhere;
@@ -1941,10 +2921,10 @@
   }
 
   .icon-loading-wrap {
-    width: 48rpx;
-    height: 48rpx;
-    margin-right: 10rpx;
-    margin-bottom: 20rpx;
+    width: 24px;
+    height: 24px;
+    margin-right: 5px;
+    margin-bottom: 10px;
     display: flex;
     flex-direction: row;
     align-items: center;
@@ -1952,10 +2932,10 @@
   }
 
   .icon-loading-image {
-    width: 48rpx;
-    height: 48rpx;
-    margin-right: 10rpx;
-    margin-bottom: 20rpx;
+    width: 24px;
+    height: 24px;
+    margin-right: 5px;
+    margin-bottom: 10px;
     /* #ifndef APP */
     -webkit-touch-callout: none !important;
     -webkit-user-select: none !important;
@@ -1975,6 +2955,111 @@
     to {
       transform: rotate(360deg);
     }
+  }
+  /* #endif */
+
+  /* dev 兜底：思考区样式在 H5 dev 下深层嵌套选择器可能不命中（真实页已思考字号曾因此
+     回退为继承值，与工具标题不一致），此处按顶层单类选择器重复声明等值规则。
+     与 .msg-root 内嵌套版本必须保持同步。 */
+  .thinking-icon {
+    font-size: 14px;
+    line-height: 20px;
+    color: rgba(5, 5, 5, 0.45);
+    margin-right: 6px;
+  }
+
+  .thinking-title {
+    color: #666;
+    font-size: 14px;
+    line-height: 20px;
+    font-weight: 400;
+  }
+
+  .think-caret {
+    flex-shrink: 0;
+    margin-left: 6px;
+    color: rgba(5, 5, 5, 0.25);
+    font-size: 10px;
+    line-height: 10px;
+    transform: rotate(-90deg);
+    transition: transform 0.18s ease, color 0.18s ease;
+  }
+
+  .think-caret-open {
+    transform: rotate(0deg);
+    color: rgba(5, 5, 5, 0.65);
+  }
+
+  /* 顶层兜底：思考时长 + 运行中 ticker（与嵌套版本等值，防 dev 深层链路不命中） */
+  .think-duration {
+    margin-left: 4px;
+    color: #666;
+    font-size: 14px;
+    line-height: 20px;
+  }
+
+  .think-ticker {
+    flex: 1 1 auto;
+    min-width: 0;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    overflow: hidden;
+  }
+
+  .think-ticker-dot {
+    flex-shrink: 0;
+    color: #666;
+    font-size: 14px;
+  }
+
+  .think-ticker-scroll {
+    flex: 1 1 auto;
+    min-width: 0;
+    height: 20px;
+  }
+
+  .think-ticker-text {
+    display: flex;
+    white-space: nowrap;
+    font-size: 14px;
+    color: #666;
+    line-height: 20px;
+  }
+
+  .think-content {
+    /* #ifndef APP */
+    max-height: 200px;
+    overflow-y: auto;
+    /* #endif */
+  }
+
+  /* #ifndef APP */
+  /* 运行中文案扫光：思考中标题与 V2 轨迹 running 行同款（对齐 PC shimmer-text） */
+  @keyframes v2-shimmer-sweep {
+    0% {
+      background-position: 200% 0;
+    }
+
+    100% {
+      background-position: -200% 0;
+    }
+  }
+
+  .shimmer-text {
+    background: linear-gradient(
+      90deg,
+      rgba(5, 5, 5, 0.45) 0%,
+      rgba(5, 5, 5, 0.45) 38%,
+      rgba(0, 0, 0, 0.88) 50%,
+      rgba(5, 5, 5, 0.45) 62%,
+      rgba(5, 5, 5, 0.45) 100%
+    );
+    background-size: 200% 100%;
+    background-clip: text;
+    -webkit-background-clip: text;
+    -webkit-text-fill-color: transparent;
+    animation: v2-shimmer-sweep 2.4s linear infinite;
   }
   /* #endif */
 </style>

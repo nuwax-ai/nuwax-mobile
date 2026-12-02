@@ -47,6 +47,8 @@ nuwax-signing/                         # 本机：签名 + 口令权威（敏感
 
 ## 3. 环境变量
 
+本地打包脚本使用 PATH 中的 `python3`，兼容 Python 3.9.6，仅使用标准库。可运行 `python3 --version` 确认当前解释器。
+
 统一入口：`source scripts/local-base-env.sh`。
 
 | 变量 | 默认 | 含义 |
@@ -69,8 +71,8 @@ nuwax-signing/                         # 本机：签名 + 口令权威（敏感
 ```bash
 cd <本仓根目录>  # nuwax-mobile
 # 需先打开 HBuilderX，且项目已导入；发 S3 需 NUWAX_S3_* 或 ~/.aws
-make base-ship
-# 或：pnpm base:ship
+NUWAX_HX_VERSION=5.34 NUWAX_BASE_VERSION=2.1.0 NUWAX_BASE_NO_PROMOTE=1 make base-ship
+# 也可将 make base-ship 换成 pnpm base:ship
 ```
 
 | 开关 | 含义 |
@@ -83,7 +85,7 @@ make base-ship
 
 ### 3.2 仅出包（不上传）
 
-先 HX「生成本地打包 App 资源」（或 CLI：`pnpm hx:…` / `scripts/hx-cli.sh publish app --type appResource`），再：
+先在 HBuilderX 生成本地打包 App 资源，或执行 `make app-resource`。`make android-tester` 自带资源导出。
 
 ```bash
 make base-android          # → unpackage/debug/android_debug.apk
@@ -96,24 +98,26 @@ make base-all              # 三份一起打（不装设备、不上 S3）
 | 文件 | 用途 |
 |------|------|
 | `android_debug.apk` | Android 真机 / 模拟器（同一包；默认含 HX `debug-server`，见 `ENABLE_HX_DEBUG`） |
-| `android_release.apk` | 给测试的接近发行包：`ENABLE_HX_DEBUG=0 ANDROID_BUILD_TYPE=release make base-android`（与调试基座、正式包共用正式签名） |
-| `iOS_debug.ipa` | **iOS 真机** HX 自定义基座 |
+| `android_release.apk` | `make android-tester` 生成的完整可安装测试 APK，使用团队 Android 签名 |
+| `iOS_debug.ipa` | **iOS 真机** HX 自定义基座，含 VoIP 和其他原生插件。见 [iOS 本地调试与测试包](voip-ios-qa-package.md) |
 | `Pandora_simulator_debug.app` | **iOS 模拟器**（官方命名；**Release + 默认 x86_64/Rosetta**，对齐 ExtAPI 仅有的 x86_64-sim；与真机包勿混用） |
 
 一键出包（不含资源/S3）：`./scripts/package-custom-bases.sh`（`TARGETS=android,ios-device,ios-simulator`）。
 
 Android 调试基座：`configure_app.py` 默认 `ENABLE_HX_DEBUG=1`（`app/libs/debug-server` + `DCLOUD_DEBUG`），否则 HX 控制台无 `console.log`。正式向 / 发测试包用 `ENABLE_HX_DEBUG=0`，并建议 `ANDROID_BUILD_TYPE=release`（`assembleRelease`，debuggable=false）。`configure_app.py` 会把官方示例的 LeakCanary 改为 `debugImplementation`，避免 Release 启动闪退。
 
+Android 基座和测试 APK 共用标准打包入口。脚本根据 HBuilderX 导出资源选择同版本的离线 SDK，首次使用 5.34 时会自动从 S3 拉取。标准本地包读取应用级的 [`config/android/unipush-client.json`](../../config/android/unipush-client.json)，复用已发布 APK 中的个推、华为、荣耀、vivo、小米和 OPPO 客户端配置。签名及 DCloud 离线 AppKey 复用 `scripts/local-secrets.env` 或团队的 `nuwax-signing/local-secrets.env`。Android 测试包使用测试环境，调试基座在测试环境下同样启用 VoIP。
+
 iOS 模拟器注意：官方 5.15 `DCloudUTSExtAPI` 无 arm64-simulator slice。Apple Silicon 上若出现「UTS-Storage / uni-getSystemInfo 模块不存在」，请用脚本默认的 `SIM_FORCE_X86_64=1` 重打，并安装/选用 **支持 Rosetta** 的 iOS Simulator runtime（见 DCloud 模拟器文档）。
 
 ## 4. S3 分发（同事免打包）
 
-版本默认 = `manifest.json` 的 `versionName`；**同版本覆盖**；同事 **不指定版本 = 最新**（安装/同步更新）。
+每次出新包使用独立基座 ID。同一 App 版本可对应多个基座。维护者按通道切换当前版本，同事也可固定基座 ID。
 
 ```bash
-make base-ship       # 维护者：资源 + 出包 + 上传（推荐）
-make base-publish    # 仅上传当前 unpackage/debug（需 NUWAX_S3_* 或 ~/.aws）
-make base-fetch      # 拉最新到 unpackage/debug/
+NUWAX_BASE_VERSION=2.1.0 NUWAX_BASE_NO_PROMOTE=1 make base-publish
+make base-info
+make base-fetch   # 按 App 版本系列匹配并下载
 ```
 
 详见 [custom-base-distribution-s3.md](./custom-base-distribution-s3.md)。仅用自定义基座的同事不需要 iOS 开发证书。

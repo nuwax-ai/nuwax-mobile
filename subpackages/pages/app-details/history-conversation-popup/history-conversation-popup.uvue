@@ -6,17 +6,17 @@
       <view class="user-meta">
         <text class="nickname text-ellipsis">{{ userNickname }}</text>
         
-        <!-- 积分展示（iOS 上架版仅展示，无增购入口） -->
+        <!-- 积分展示（iOS 上架版隐藏整个区块：积分/增购属付费体系展示，3.1.1/2.1(b)） -->
+        <!-- #ifndef APP-IOS -->
         <view v-if="props.isSubscriptionEnabled" class="credits-show" @click="handleGoSubscriptions">
           <text class="credits-label">{{ t('Mobile.MySubscriptions.totalCredits') }}</text>
           <text class="credits-value">{{ formatCredit(props.totalCredit) }}</text>
-          <!-- #ifndef APP-IOS -->
           <view class="credits-action">
             <text class="action-text">{{ t('Mobile.MySubscriptions.addPurchase') }}</text>
             <svg-icon name="icon-Chevronright-1" />
           </view>
-          <!-- #endif -->
         </view>
+        <!-- #endif -->
       </view>
     </view>
  
@@ -57,10 +57,16 @@
 
 import type { ConversationInfo} from '@/types/interfaces/conversationInfo';
 import { apiLogout } from '@/servers/account';
+import { unregisterImDeviceSafe } from '@/utils/im/imWsClient';
 import { t as translateFn, emptyI18nParams } from '@/utils/i18n';
 import CustomNavBarSpeak from '@/components/custom-nav-bar/custom-nav-bar-speak/custom-nav-bar-speak.uvue'
 import { formatNumber } from "@/utils/system";
 import { clearStoragePreservingApiBaseUrl } from "@/constants/config";
+// #ifdef APP-IOS
+import { teardownResidentChatForLogout } from "@/utils/residentChatShell";
+import { prepareIosVoipLogout } from "@/features/voip/integration";
+// #endif
+import { ACCESS_TOKEN } from "@/constants/home.constants";
 
 const t = (key: string): string => translateFn(key, emptyI18nParams(), "");
 
@@ -172,6 +178,18 @@ function getCurrentPageInfo(): string {
 // 退出登录
 // 本地优先：服务端注销只是 best-effort，域名不可达时也必须清本地态回登录页，避免锁死登录态（与 mine.uvue 一致）
 const handleLogout = async ()=>{
+  // 先注销 IM 设备再调 /api/user/logout：logout 会清服务端会话（H5 即清 ticket
+  // cookie），且下方本地清 token 早于 IM_SESSION_CLEARED 事件——顺序反了 DELETE
+  // devices 既没 Cookie 也没 Bearer，必然 401。此刻本地登录态未动，凭证齐全。
+  // #ifdef APP-IOS
+  await prepareIosVoipLogout()
+  // #endif
+  // #ifdef APP-ANDROID || APP-IOS
+  await unregisterImDeviceSafe(true)
+  // #endif
+  // #ifndef APP-ANDROID || APP-IOS
+  await unregisterImDeviceSafe()
+  // #endif
 
   try {
     await apiLogout()
@@ -179,11 +197,16 @@ const handleLogout = async ()=>{
     console.error('服务端注销失败，继续本地退出:', error)
   }
 
+  // #ifdef APP-IOS
+  await teardownResidentChatForLogout()
+  // #endif
+
   uni.showToast({
     title: t('Mobile.Header.logoutSuccess'),
     icon: 'success'
   })
 
+  uni.setStorageSync(ACCESS_TOKEN, "") // 清空 token【兼容鸿蒙系统】，与 mine.uvue 保持一致
   clearStoragePreservingApiBaseUrl()
   // 获取当前页面完整路径
   // #ifdef H5 || WEB
@@ -197,11 +220,9 @@ const handleLogout = async ()=>{
   uni.reLaunch({ url: "/subpackages/pages/login-weixin/login-weixin?redirect=" + encodeURIComponent(fullPathMP) });
   // #endif
 
-  // #ifdef APP-ANDROID
-  uni.reLaunch({ url: "/subpackages/pages/login/login" });
-  // #endif
-
-  // #ifdef APP-IOS
+  // App 端（Android / iOS / 鸿蒙）统一回登录页且不带 redirect。
+  // 此前按平台枚举漏了 APP-HARMONY，鸿蒙端退出登录没有任何分支参与编译，停在原页面。
+  // #ifdef APP
   uni.reLaunch({ url: "/subpackages/pages/login/login" });
   // #endif
 }

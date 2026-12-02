@@ -190,7 +190,7 @@ App 在后台时，面板不再刷新数字和波浪。引擎里的阶段和时�
 
 开始时打开麦克风并申请音频焦点。用户点暂停只把 `paused` 设上并停采集，不再往文件里写，不封口、不上传。再点继续就在同一个 `AudioRecord` 上重新 `startRecording`。用户暂停不会在通话结束后自动恢复。
 
-Android 9 起，后台麦克风必须挂麦克风类型的前台服务，否则系统会停掉录音。开始录音后拉起 `VoiceNoteForegroundService`，通知栏显示「正在录音」。服务类型在 Android 14 及以上是 `microphone`。退到后台采集继续，面板同样不刷新波浪和数字。
+Android 9 起，后台麦克风必须挂麦克风类型的前台服务，否则系统会停掉录音。开始录音后拉起 `VoiceNoteForegroundService`，通知栏用自定义布局展示控制条（头像、标题、计时、圆形暂停/继续、「结束」），交互对齐飞书类录音条。服务类型在 Android 14 及以上是 `microphone`。退到后台采集继续，面板同样不刷新波浪和数字。自定义布局在 `utssdk/app-android/res/layout/nuwax_voice_note_notify.xml`，改原生资源后需重打自定义基座。
 
 满 1 小时切段时只 `closeEncoder` 再 `openEncoder`，`AudioRecord` 不停。
 

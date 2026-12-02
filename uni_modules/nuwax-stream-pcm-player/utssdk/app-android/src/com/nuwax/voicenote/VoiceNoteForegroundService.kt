@@ -9,15 +9,21 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.drawable.BitmapDrawable
+import android.graphics.drawable.Drawable
 import android.os.Build
 import android.os.IBinder
+import android.widget.RemoteViews
 import java.io.File
 import java.util.ArrayDeque
 
 /**
  * 伙伴页录音退后台继续采集。
  * Android 9 起后台麦克风必须挂 microphone 类型的前台服务，否则系统会停掉录音。
- * 通知上带已录时长、暂停/继续和结束。按钮先入队，由录音引擎在下一拍执行。
+ * 通知交互参考飞书类控制条：头像 + 标题/计时 + 圆形暂停/继续 + 「结束」。
+ * 按钮先入队，由录音引擎在下一拍执行。
  * 写在 Kotlin 里：UTS 的 `extends Service` 会生成不带构造调用的父类声明，Release 编译直接失败。
  */
 class VoiceNoteNotifyReceiver : BroadcastReceiver() {
@@ -57,6 +63,7 @@ object VoiceNoteNotifyQueue {
 class VoiceNoteForegroundService : Service() {
     private var shownMode = ""
     private var shownElapsed = -1L
+    private var appIconBitmap: Bitmap? = null
 
     override fun onBind(intent: Intent?): IBinder? {
         return null
@@ -103,7 +110,7 @@ class VoiceNoteForegroundService : Service() {
         if (info.icon > 0) {
             iconId = info.icon
         }
-        val title = if (recording) "正在录音" else "录音已暂停"
+        val title = if (recording) "正在录音..." else "录音已暂停"
         val launch = packageManager.getLaunchIntentForPackage(packageName)
         val content = if (launch != null) {
             PendingIntent.getActivity(this, 0, launch, pendingFlags())
@@ -126,21 +133,106 @@ class VoiceNoteForegroundService : Service() {
         if (content != null) {
             builder.setContentIntent(content)
         }
-        if (recording) {
-            builder.addAction(action("暂停", ACTION_PAUSE, 1))
+
+        val custom = buildCustomViews(recording, elapsedMs)
+        if (custom != null) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                builder.setCustomContentView(custom)
+                builder.setCustomBigContentView(custom)
+                builder.setStyle(Notification.DecoratedCustomViewStyle())
+            } else {
+                @Suppress("DEPRECATION")
+                builder.setContent(custom)
+            }
         } else {
-            builder.addAction(action("继续", ACTION_RESUME, 2))
+            // 自定义布局资源缺失时退回文字按钮
+            if (recording) {
+                builder.addAction(action("暂停", ACTION_PAUSE, 1))
+            } else {
+                builder.addAction(action("继续", ACTION_RESUME, 2))
+            }
+            builder.addAction(action("结束", ACTION_FINISH, 3))
         }
-        builder.addAction(action("结束", ACTION_FINISH, 3))
         return builder.build()
     }
 
-    private fun action(label: String, name: String, request: Int): Notification.Action {
+    private fun buildCustomViews(recording: Boolean, elapsedMs: Long): RemoteViews? {
+        val layoutId = resId("layout", "nuwax_voice_note_notify")
+        val titleId = resId("id", "nuwax_voice_note_title")
+        val elapsedId = resId("id", "nuwax_voice_note_elapsed")
+        val primaryId = resId("id", "nuwax_voice_note_primary")
+        val finishId = resId("id", "nuwax_voice_note_finish")
+        val avatarId = resId("id", "nuwax_voice_note_avatar")
+        val pauseIcon = resId("drawable", "nuwax_voice_note_pause")
+        val resumeIcon = resId("drawable", "nuwax_voice_note_resume")
+        if (layoutId == 0 || titleId == 0 || elapsedId == 0 || primaryId == 0 || finishId == 0) {
+            return null
+        }
+        val views = RemoteViews(packageName, layoutId)
+        views.setTextViewText(titleId, if (recording) "正在录音..." else "录音已暂停")
+        views.setTextViewText(elapsedId, formatElapsed(elapsedMs))
+        if (avatarId != 0) {
+            val bitmap = appAvatarBitmap()
+            if (bitmap != null) {
+                views.setImageViewBitmap(avatarId, bitmap)
+            } else if (applicationInfo.icon > 0) {
+                views.setImageViewResource(avatarId, applicationInfo.icon)
+            }
+        }
+        if (recording) {
+            if (pauseIcon != 0) {
+                views.setImageViewResource(primaryId, pauseIcon)
+            }
+            views.setOnClickPendingIntent(primaryId, broadcastPending(ACTION_PAUSE, 1))
+        } else {
+            if (resumeIcon != 0) {
+                views.setImageViewResource(primaryId, resumeIcon)
+            }
+            views.setOnClickPendingIntent(primaryId, broadcastPending(ACTION_RESUME, 2))
+        }
+        views.setOnClickPendingIntent(finishId, broadcastPending(ACTION_FINISH, 3))
+        return views
+    }
+
+    private fun appAvatarBitmap(): Bitmap? {
+        val cached = appIconBitmap
+        if (cached != null && !cached.isRecycled) {
+            return cached
+        }
+        return try {
+            val drawable = packageManager.getApplicationIcon(applicationInfo)
+            val bitmap = drawableToBitmap(drawable, 120)
+            appIconBitmap = bitmap
+            bitmap
+        } catch (_e: Exception) {
+            null
+        }
+    }
+
+    private fun drawableToBitmap(drawable: Drawable, size: Int): Bitmap {
+        if (drawable is BitmapDrawable && drawable.bitmap != null) {
+            return Bitmap.createScaledBitmap(drawable.bitmap, size, size, true)
+        }
+        val bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bitmap)
+        drawable.setBounds(0, 0, size, size)
+        drawable.draw(canvas)
+        return bitmap
+    }
+
+    private fun resId(type: String, name: String): Int {
+        return resources.getIdentifier(name, type, packageName)
+    }
+
+    private fun broadcastPending(name: String, request: Int): PendingIntent {
         val intent = Intent(this, VoiceNoteNotifyReceiver::class.java)
         intent.action = name
-        val pending = PendingIntent.getBroadcast(this, request, intent, pendingFlags())
+        return PendingIntent.getBroadcast(this, request, intent, pendingFlags())
+    }
+
+    private fun action(label: String, name: String, request: Int): Notification.Action {
         @Suppress("DEPRECATION")
-        return Notification.Action.Builder(0, label, pending).build()
+        return Notification.Action.Builder(0, label, broadcastPending(name, request)).build()
     }
 
     private fun pendingFlags(): Int {

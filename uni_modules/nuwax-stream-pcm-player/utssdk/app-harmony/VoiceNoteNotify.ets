@@ -1,19 +1,32 @@
 /**
  * 录音退后台后的系统通知：已录时长、暂停/继续、结束。
+ *
+ * 鸿蒙 AUDIO_RECORDING 长时任务会再挂一条系统通知，应用侧这条用来提供按钮。
+ * 秒级重复 publish 会让「正在录音」闪烁，且 CONSTANT_FLAG 下反复重建 WantAgent
+ * 会使按钮点了没反应。这里缓存 WantAgent，并把时长刷新降到数秒一次。
+ *
  * 按钮通过公共事件入队，录音引擎取走后走和面板相同的暂停、继续、结束。
  */
 import notificationManager from '@ohos.notificationManager';
-import wantAgent, { WantAgent } from '@ohos.app.ability.wantAgent';
+import { common, wantAgent, Want, WantAgent } from '@kit.AbilityKit';
 import commonEventManager from '@ohos.commonEventManager';
 
 const NOTE_ID: number = 24011;
 const PAUSE_EVENT: string = 'com.nuwax.voicenote.pause';
 const RESUME_EVENT: string = 'com.nuwax.voicenote.resume';
 const FINISH_EVENT: string = 'com.nuwax.voicenote.finish';
+/** 时长文案刷新间隔。太密会闪，太疏计数器跳变大。 */
+const ELAPSED_REFRESH_MS: number = 5000;
 
 let shownMode: string = '';
 let shownElapsed: number = -1;
 let subscribed: boolean = false;
+let bindContext: common.UIAbilityContext | null = null;
+let pauseAgent: WantAgent | null = null;
+let resumeAgent: WantAgent | null = null;
+let finishAgent: WantAgent | null = null;
+let agentsReady: boolean = false;
+let agentsBusy: boolean = false;
 const pending: string[] = [];
 
 function formatElapsed(elapsedMs: number): string {
@@ -26,7 +39,12 @@ function formatElapsed(elapsedMs: number): string {
 }
 
 function pushAction(action: string): void {
+  // 同动作连点只保留一个，避免队列堆起来
+  if (pending.length > 0 && pending[pending.length - 1] == action) {
+    return;
+  }
   pending.push(action);
+  console.log('[voice-note] notify action queued ' + action);
 }
 
 function ensureSubscriber(): void {
@@ -34,6 +52,7 @@ function ensureSubscriber(): void {
     return;
   }
   subscribed = true;
+  // 通知按钮的公共事件常由系统代发，不要用 publisherBundleName 过滤，否则点了收不到。
   const info: commonEventManager.CommonEventSubscribeInfo = {
     events: [PAUSE_EVENT, RESUME_EVENT, FINISH_EVENT],
   };
@@ -56,14 +75,48 @@ function ensureSubscriber(): void {
   });
 }
 
-function agentFor(action: string, requestCode: number): Promise<WantAgent> {
+async function agentFor(action: string, requestCode: number): Promise<WantAgent> {
+  const want: Want = {
+    action: action,
+  };
+  const ctx = bindContext;
+  if (ctx != null && ctx.abilityInfo.bundleName.length > 0) {
+    want.bundleName = ctx.abilityInfo.bundleName;
+  }
   const info: wantAgent.WantAgentInfo = {
-    wants: [{ action: action }],
+    wants: [want],
     actionType: wantAgent.OperationType.SEND_COMMON_EVENT,
     requestCode: requestCode,
-    actionFlags: [wantAgent.WantAgentFlags.CONSTANT_FLAG],
+    // 固定 requestCode 时用 UPDATE，避免 CONSTANT 下反复 publish 把按钮弄失效
+    actionFlags: [wantAgent.WantAgentFlags.UPDATE_PRESENT_FLAG],
   };
-  return wantAgent.getWantAgent(info);
+  return await wantAgent.getWantAgent(info);
+}
+
+async function ensureAgents(): Promise<boolean> {
+  if (agentsReady && pauseAgent != null && resumeAgent != null && finishAgent != null) {
+    return true;
+  }
+  if (agentsBusy) {
+    return false;
+  }
+  agentsBusy = true;
+  try {
+    pauseAgent = await agentFor(PAUSE_EVENT, 1);
+    resumeAgent = await agentFor(RESUME_EVENT, 2);
+    finishAgent = await agentFor(FINISH_EVENT, 3);
+    agentsReady = true;
+    return true;
+  } catch (e) {
+    agentsReady = false;
+    pauseAgent = null;
+    resumeAgent = null;
+    finishAgent = null;
+    console.warn('[voice-note] notify agents failed ' + e);
+    return false;
+  } finally {
+    agentsBusy = false;
+  }
 }
 
 function actionButton(title: string, agent: WantAgent): notificationManager.NotificationActionButton {
@@ -75,14 +128,18 @@ function actionButton(title: string, agent: WantAgent): notificationManager.Noti
 }
 
 async function publish(recording: boolean, elapsedMs: number): Promise<void> {
-  const pauseAgent = await agentFor(PAUSE_EVENT, 1);
-  const resumeAgent = await agentFor(RESUME_EVENT, 2);
-  const finishAgent = await agentFor(FINISH_EVENT, 3);
+  const ready = await ensureAgents();
+  if (!ready || pauseAgent == null || resumeAgent == null || finishAgent == null) {
+    return;
+  }
   const primary = actionButton(recording ? '暂停' : '继续', recording ? pauseAgent : resumeAgent);
   const finish = actionButton('结束', finishAgent);
+  const title = recording ? '正在录音' : '录音已暂停';
+  const elapsed = formatElapsed(elapsedMs);
   const normal: notificationManager.NotificationBasicContent = {
-    title: recording ? '正在录音' : '录音已暂停',
-    text: formatElapsed(elapsedMs),
+    title: title,
+    text: elapsed,
+    additionalText: recording ? '录音中' : '已暂停',
   };
   const content: notificationManager.NotificationContent = {
     notificationContentType: notificationManager.ContentType.NOTIFICATION_CONTENT_BASIC_TEXT,
@@ -93,20 +150,42 @@ async function publish(recording: boolean, elapsedMs: number): Promise<void> {
     id: NOTE_ID,
     content: content,
     actionButtons: buttons,
+    // 常驻控制条，点按钮不要把通知清掉
+    isOngoing: true,
+    tapDismissed: false,
+    showDeliveryTime: false,
+    notificationSlotType: notificationManager.SlotType.SERVICE_INFORMATION,
   };
   await notificationManager.publish(request);
 }
 
+function shouldPublish(recording: boolean, elapsedMs: number): boolean {
+  const mode = recording ? 'recording' : 'paused';
+  if (mode != shownMode) {
+    return true;
+  }
+  if (shownElapsed < 0) {
+    return true;
+  }
+  const delta = elapsedMs - shownElapsed;
+  if (delta < 0) {
+    return true;
+  }
+  return delta >= ELAPSED_REFRESH_MS;
+}
+
 export class VoiceNoteNotify {
+  /** 绑定 Ability 上下文，公共事件 Want 带上 bundleName。 */
+  static bind(context: common.UIAbilityContext): void {
+    bindContext = context;
+  }
+
   static update(recording: boolean, elapsedMs: number): void {
     ensureSubscriber();
-    const mode = recording ? 'recording' : 'paused';
-    const second = Math.floor(elapsedMs / 1000);
-    const shownSecond = shownElapsed >= 0 ? Math.floor(shownElapsed / 1000) : -1;
-    if (mode == shownMode && second == shownSecond) {
+    if (!shouldPublish(recording, elapsedMs)) {
       return;
     }
-    shownMode = mode;
+    shownMode = recording ? 'recording' : 'paused';
     shownElapsed = elapsedMs;
     publish(recording, elapsedMs).catch((e: Object) => {
       console.warn('[voice-note] notify publish failed ' + e);

@@ -1,7 +1,7 @@
 import { computed, inject, onMounted, onUnmounted, provide, ref, watch, type Ref } from "vue";
 import { onShow as onPageShow, onHide as onPageHide, onUnload as onPageUnload } from "@dcloudio/uni-app";
 import { CUSTOM_TAB_BAR_ENABLED } from "@/constants/customTabBar.constants";
-import { isOverflowTabPath, isShellHostedTab, mainTabActivePath, mainTabPageVisible, switchMainTab } from "@/utils/mainTabNavigation";
+import { isMainTabPath, mainTabActivePath, mainTabPageVisible, switchMainTab } from "@/utils/mainTabNavigation";
 import { closeTopPopup } from "@/utils/popupBackRegistry";
 
 type TabLoadHandler = (options: OnLoadOptions) => void;
@@ -24,55 +24,7 @@ class MainTabScope {
 }
 
 const SCOPE_KEY = "nuwaxMainTabScope";
-/** 同一路径可能同时有底栏里的一份和独立页面上的一份（iOS 任务页承载常驻聊天）。分发给出当前可见的那份。 */
-const tabScopeGroups = new Map<string, MainTabScope[]>();
-
-function addTabScope(scope: MainTabScope): void {
-  const existing = tabScopeGroups.get(scope.path);
-  const list: MainTabScope[] = existing != null ? existing : [];
-  for (let i = 0; i < list.length; i++) {
-    if (list[i] == scope) {
-      tabScopeGroups.set(scope.path, list);
-      return;
-    }
-  }
-  list.push(scope);
-  tabScopeGroups.set(scope.path, list);
-}
-
-function removeTabScope(scope: MainTabScope): void {
-  const existing = tabScopeGroups.get(scope.path);
-  if (existing == null) return;
-  const next: MainTabScope[] = [];
-  for (let i = 0; i < existing.length; i++) {
-    if (existing[i] != scope) next.push(existing[i]);
-  }
-  tabScopeGroups.set(scope.path, next);
-}
-
-function activeTabScope(path: string): MainTabScope | null {
-  const existing = tabScopeGroups.get(path);
-  if (existing == null) return null;
-  for (let i = existing.length - 1; i >= 0; i--) {
-    if (existing[i].visible.value) return existing[i];
-  }
-  return null;
-}
-
-/**
- * 底栏页、以及非商业版仍要在主界面里打开的消息/智联录/发现，收到页面 onShow 时收回容器。
- * 栈顶已经是任务页时不收：这页是 iOS 常驻聊天 web-view 的载体。
- */
-function shouldEnterShell(path: string): boolean {
-  if (!CUSTOM_TAB_BAR_ENABLED) return false;
-  if (!isShellHostedTab(path) && !isOverflowTabPath(path)) return false;
-  if (path != "/pages/index/index") return true;
-  const pages = getCurrentPages();
-  if (pages.length == 0) return false;
-  const current = pages[pages.length - 1];
-  if (current == null) return false;
-  return `${current.route}`.indexOf("pages/index/index") < 0;
-}
+const tabScopes = new Map<string, MainTabScope>();
 
 function registerShow(scope: MainTabScope, handler: () => void): void {
   let mounted = false;
@@ -107,9 +59,9 @@ export function useMainTabLifecycle(path: string): MainTabLifecycle {
   const visible = computed((): boolean => mainTabPageVisible.value && mainTabActivePath.value == path);
   const scope = inherited != null ? inherited : new MainTabScope(path, visible);
   provide(SCOPE_KEY, scope);
-  addTabScope(scope);
+  tabScopes.set(path, scope);
   onUnmounted(() => {
-    removeTabScope(scope);
+    if (tabScopes.get(path) == scope) tabScopes.delete(path);
   });
   return {
     onLoad: (handler: TabLoadHandler): void => { onMounted(() => handler(scope.loadOptions)); },
@@ -143,8 +95,8 @@ export function onTabPageUnload(handler: () => void): void {
 
 export function dispatchMainTabBack(path: string, options: OnBackPressOptions): boolean {
   if (closeTopPopup()) return true;
-  const scope = activeTabScope(path);
-  if (scope == null) return false;
+  const scope = tabScopes.get(path);
+  if (scope == null || !scope.visible.value) return false;
   for (let i = scope.backHandlers.length - 1; i >= 0; i--) {
     if (scope.backHandlers[i](options)) return true;
   }
@@ -152,15 +104,15 @@ export function dispatchMainTabBack(path: string, options: OnBackPressOptions): 
 }
 
 export function dispatchMainTabResize(path: string, options: OnResizeOptions): void {
-  const scope = activeTabScope(path);
-  if (scope == null) return;
+  const scope = tabScopes.get(path);
+  if (scope == null || !scope.visible.value) return;
   scope.resizeHandlers.forEach((handler: TabResizeHandler) => handler(options));
 }
 
 /** 双击自绘底栏的 tab 项（如「伙伴」定位首条未读）：按 path 寻址当前激活 Tab 的 retap 订阅者。 */
 export function dispatchMainTabRetap(path: string): void {
-  const scope = activeTabScope(path);
-  if (scope == null) return;
+  const scope = tabScopes.get(path);
+  if (scope == null || !scope.visible.value) return;
   scope.retapHandlers.forEach((handler: TabRetapHandler) => handler());
 }
 
@@ -182,11 +134,11 @@ export function useMainTabEntry(path: string): MainTabEntry {
     load: (options: OnLoadOptions): void => { scope.loadOptions = options; },
     show: (): void => {
       scope.visible.value = true;
-      if (ready && shouldEnterShell(path)) switchMainTab({ url: path });
+      if (CUSTOM_TAB_BAR_ENABLED && ready && isMainTabPath(path)) switchMainTab({ url: path });
     },
     ready: (): void => {
       ready = true;
-      if (shouldEnterShell(path)) switchMainTab({ url: path });
+      if (CUSTOM_TAB_BAR_ENABLED && isMainTabPath(path)) switchMainTab({ url: path });
     },
     hide: (): void => { scope.visible.value = false; },
     back: (options: OnBackPressOptions): boolean => dispatchMainTabBack(path, options),

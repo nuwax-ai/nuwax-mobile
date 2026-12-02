@@ -17,7 +17,11 @@
     <meeting-invite-banner />
 
     <view v-if="loading && !ready" class="state">
-      <text class="state__text">{{ t("Mobile.Common.loading") }}</text>
+      <!-- App 端 CSS animation 不可靠：用 chat-staged-spinner 的 JS transform+transition 转圈 -->
+      <view class="state__spinner">
+        <chat-staged-spinner />
+      </view>
+      <text class="state__text state__text--loading">{{ t("Mobile.Common.loading") }}</text>
     </view>
     <view v-else-if="failed && !ready" class="state">
       <text class="state__text">{{ errorText }}</text>
@@ -287,9 +291,10 @@
 <script setup lang="uts">
   import { computed, ref } from "vue";
   import { onLoad, onUnload } from "@dcloudio/uni-app";
+  import ChatStagedSpinner from "@/components/chat-staged-spinner/chat-staged-spinner.uvue";
   import { SUCCESS_CODE } from "@/constants/codes.constants";
   import { apiImContacts, apiImMyGroups } from "@/servers/im";
-  import { apiImMeetingRecordDetail, apiImMeetingRecordFileUrl, apiImMeetingGetReplayShare, apiImMeetingCreateReplayShare, apiImMeetingRevokeReplayShare } from "@/servers/imMeeting";
+  import { apiImMeetingRecordDetail, apiImMeetingRecords, apiImMeetingRecordFileUrl, apiImMeetingGetReplayShare, apiImMeetingCreateReplayShare, apiImMeetingRevokeReplayShare } from "@/servers/imMeeting";
   import { apiResCode, apiResData, apiResMessage } from "@/utils/apiResponse";
   import MeetingInviteBanner from "@/components/meeting-invite-banner/meeting-invite-banner.uvue";
   import { emptyI18nParams, t as translateFn, toI18nParams } from "@/utils/i18n";
@@ -346,6 +351,8 @@
   }
 
   const meetingId = ref<string>("");
+  /** 邀请卡只带会议号进来（卡可能被转发给非参会人）：没有 id 时用它反查。 */
+  const entryRoom = ref<string>("");
   const fallbackTitle = ref<string>("");
   const loading = ref<boolean>(false);
   const ready = ref<boolean>(false);
@@ -1337,10 +1344,6 @@
     }
   }
 
-  function handleRefresh(): void {
-    if (!loading.value) fetchDetail(false);
-  }
-
   function handleFileClick(file: DetailFile): void {
     if (file.status != 2) {
       uni.showToast({ title: file.stateText, icon: "none" });
@@ -1678,14 +1681,90 @@
     }
   }
 
+  /**
+   * 会议号 → meetingId：邀请卡只带 room（卡可能被转发给非参会人）。
+   * ★口径与 im-meeting-room 一致：在「我参与过的会议」里反查；查不到就让详情页
+   *   进入自己的失败态 —— 服务端详情接口本来也会按成员权限拒绝，端上不编造内容。
+   */
+  async function findMeetingIdByRoom(room: string): Promise<string> {
+    if (room.length == 0) return "";
+    let beforeId = "";
+    // ★不设 60 条上限：一直向后翻到列表尾。历史会议可能已经很老，
+    //   按页数截断会让参会人自己也打不开详情（用户明确要求不能限制前 N 条）。
+    while (true) {
+      try {
+        const res = await apiImMeetingRecords(beforeId, 20, true);
+        if (apiResCode(res) != SUCCESS_CODE) return "";
+        const data = apiResData<any>(res);
+        if (data == null) return "";
+        let list: UTSJSONObject[] | null = null;
+        if (Array.isArray(data)) {
+          list = data as UTSJSONObject[];
+        } else if (typeof data == "object") {
+          const records = (data as UTSJSONObject)["records"];
+          if (records != null) list = records as UTSJSONObject[];
+        }
+        if (list == null) return "";
+        for (let i = 0; i < list.length; i++) {
+          const item = list[i];
+          if (item == null) continue;
+          const obj = item as UTSJSONObject;
+          if (readStr(obj, "roomName") == room) return readStr(obj, "id");
+        }
+        if (list.length < 20) return "";
+        const last = list[list.length - 1] as UTSJSONObject;
+        const next = readStr(last, "id");
+        // 游标没有前进（服务端异常/重复页）：立即停，避免死循环。
+        if (next.length == 0 || next == beforeId) return "";
+        beforeId = next;
+      } catch (_error) {
+        return "";
+      }
+    }
+  }
+
+  /** 只带会议号进来时：先反查 id，拿到后走与正常入口一致的加载流程。 */
+  async function resolveMeetingIdFromRoom(): Promise<void> {
+    failed.value = false;
+    errorText.value = "";
+    loading.value = true;
+    const id = await findMeetingIdByRoom(entryRoom.value);
+    loading.value = false;
+    if (id.length == 0) {
+      failed.value = true;
+      errorText.value = t("Mobile.Meeting.detailUnavailable");
+      return;
+    }
+    meetingId.value = id;
+    fetchDetail(false);
+    void loadMemberAvatars();
+    startPolling();
+  }
+
+  function handleRefresh(): void {
+    if (loading.value) return;
+    // 只带会议号进来且反查失败：重试应重走反查，而不是拿空 id 去请求详情。
+    if (meetingId.value.length == 0 && entryRoom.value.length > 0) {
+      resolveMeetingIdFromRoom();
+      return;
+    }
+    fetchDetail(false);
+  }
+
   onLoad((options: any): void => {
     if (options != null) {
       const params = options as UTSJSONObject;
       meetingId.value = readStr(params, "id");
+      entryRoom.value = readStr(params, "room");
       fallbackTitle.value = readStr(params, "title");
     }
     setCurrentPageNavigationBarTitle();
     if (meetingId.value.length == 0) {
+      // 会议邀请卡只带 room：允许任何人点进来，由详情页按成员权限展示或拒绝。
+      if (entryRoom.value.length > 0) {
+        void resolveMeetingIdFromRoom();
+        return;
+      }
       failed.value = true;
       errorText.value = t("Mobile.Meeting.detailMissing");
       return;
@@ -1741,9 +1820,28 @@
   }
 
   .state__text { font-size: 28rpx; color: #85818d; text-align: center; }
-  .state__button { margin-top: 28rpx; padding: 16rpx 36rpx; border-radius: 18rpx; background: #5147ff; }
-  .state__button--active { opacity: 0.8; }
-  .state__button-text { font-size: 26rpx; color: #ffffff; font-weight: 600; }
+  .state__text--loading { margin-top: 20rpx; }
+  /* 会议详情要先按会议号反查记录，再拉详情，可能多等一拍：给明确的转圈加载态。
+     chat-staged-spinner 自身绝对铺满父盒，这里只给一个定尺寸的定位容器。 */
+  .state__spinner {
+    width: 28px;
+    height: 28px;
+    position: relative;
+  }
+  /* 主操作黑色（与会议模块「加入 / 保存」同一套按钮风格） */
+  .state__button {
+    margin-top: 16px;
+    height: 46px;
+    padding: 0 32px;
+    border-radius: 23px;
+    background-color: #111111;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+  .state__button--active { opacity: 0.85; }
+  .state__button-text { font-size: 15px; color: #ffffff; font-weight: 600; }
 
   .card {
     margin: 24rpx 24rpx 0;

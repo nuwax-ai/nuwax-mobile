@@ -8,6 +8,7 @@ object VoipCallPolicyTest {
         releaseOriginAllowsHttpsAndHonorsAnOptionalPin()
         incomingSoundHonorsSilenceAndExplicitChoices()
         presentedNotificationRingsOnlyWhenAllowedAndTheServiceIsNotRinging()
+        serviceKeepsVibratingInVibrateMode()
         backgroundUiSupportsAudioAndVideo()
         notificationFullScreenRequiresLockAndBothPermissions()
         notificationAnswerPreservesTheInvitationMedia()
@@ -16,7 +17,7 @@ object VoipCallPolicyTest {
         endingOrAnsweringReleasesTheIncomingNotificationSlot()
         ringTimeStartsAfterInvitationAcknowledgement(); activeHangupDoesNotSendLegacyCancel()
         reconnectMustNotLookLikeRemoteHangup(); authFailuresAreSeparateFromNotificationFailures()
-        println("18 Kotlin call policy cases passed")
+        println("19 Kotlin call policy cases passed")
     }
     private fun ringTimeStartsAfterInvitationAcknowledgement() {
         check(VoipCallPolicy.ringDeadline(120000, 120500) == 180000L)
@@ -68,6 +69,15 @@ object VoipCallPolicyTest {
         check(VoipCallPolicy.notificationRings(incoming = true, presentedSoundAllowed = true, serviceRings = false))
         check(!VoipCallPolicy.notificationRings(incoming = true, presentedSoundAllowed = false, serviceRings = false))
         check(!VoipCallPolicy.notificationRings(incoming = false, presentedSoundAllowed = null, serviceRings = false))
+    }
+    private fun serviceKeepsVibratingInVibrateMode() {
+        // 震动模式下来电必须持续震动；静音模式及用户关闭渠道震动时都不越过其选择。
+        check(VoipCallPolicy.serviceVibrates(VoipCallPolicy.RINGER_VIBRATE, true))
+        check(VoipCallPolicy.serviceVibrates(VoipCallPolicy.RINGER_NORMAL, true))
+        check(!VoipCallPolicy.serviceVibrates(VoipCallPolicy.RINGER_SILENT, true))
+        check(!VoipCallPolicy.serviceVibrates(VoipCallPolicy.RINGER_VIBRATE, false))
+        // 常量必须与 android.media.AudioManager.RINGER_MODE_* 一致。
+        check(VoipCallPolicy.RINGER_SILENT == 0 && VoipCallPolicy.RINGER_VIBRATE == 1 && VoipCallPolicy.RINGER_NORMAL == 2)
     }
     private fun duplicatedInvitationsCannotRestartOrStopTheRingingNotification() {
         val gate = VoipIncomingNotificationGate()

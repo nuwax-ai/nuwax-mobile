@@ -1786,15 +1786,14 @@ object VoipBridge {
 
     private fun postCallNotification(ctx: Context, id: String, incoming: Boolean, visible: Boolean, forceBanner: Boolean) {
         if (incoming && !visible && (forceBanner || Build.VERSION.SDK_INT >= 31)) {
-            if (current?.optString("scene") != "meeting") {
-                // Telecom requires a CallStyle notification within five seconds. The phoneCall
-                // service can post that style even when the banner has no full-screen intent.
-                try {
-                    VoipCallService.show(ctx, id, forceBanner)
-                    return
-                } catch (_: RuntimeException) {
-                    trace("incoming call foreground service unavailable")
-                }
+            // Telecom requires a CallStyle notification within five seconds. The phoneCall
+            // service can post that style even when the banner has no full-screen intent.
+            // 会议邀请也走服务：standalone 通知渠道在震动模式下只会震一次，无法持续震动。
+            try {
+                VoipCallService.show(ctx, id, forceBanner)
+                return
+            } catch (_: RuntimeException) {
+                trace("incoming call foreground service unavailable")
             }
             postStandaloneIncomingNotification(ctx, forceBanner)
             return
@@ -2413,7 +2412,7 @@ object VoipBridge {
         return VoipCallPolicy.originAllowed(fixedOrigin, value.optString("apiBaseUrl"))
     }
 
-    private fun ensureNotificationChannels(ctx: Context) {
+    internal fun ensureNotificationChannels(ctx: Context) {
         VoipNotificationChannels.ensure(ctx,
             config.optString("ongoingNotificationLabel").ifEmpty { VoipNotificationChannels.resourceLabel(ctx, "nuwax_voip_ongoing_channel") },
             config.optString("incomingNotificationLabel").ifEmpty { VoipNotificationChannels.resourceLabel(ctx, "nuwax_voip_incoming_channel") })
@@ -2442,10 +2441,32 @@ object VoipBridge {
         return channel.takeIf { audio.ringerMode == AudioManager.RINGER_MODE_NORMAL && audio.getStreamVolume(AudioManager.STREAM_RING) > 0 }
     }
 
+    /**
+     * 震动模式（含会议邀请）的持续震动由前台服务驱动：通知渠道只会震一次，
+     * EMUI 等系统还可能把渠道震动压缩成一次极短提示。
+     * 铃声仍由通知（接听页未呈现）或 [presentedRingtoneChannel]（接听页已呈现）负责，
+     * 两者互不抢占，因此这里只返回「服务可以震动」时使用的渠道。
+     */
+    internal fun vibrationAlertChannel(ctx: Context): NotificationChannel? {
+        val call = current ?: return null
+        if (!isRingingIncoming(call)) return null
+        val audio = ctx.getSystemService(AudioManager::class.java)
+        // 正常模式下通知渠道的 insistent 铃声已在工作，重复震动会打扰用户；只接管震动模式。
+        if (audio.ringerMode != AudioManager.RINGER_MODE_VIBRATE) return null
+        val manager = ctx.getSystemService(NotificationManager::class.java)
+        if (!manager.areNotificationsEnabled()) return null
+        val channel = VoipNotificationChannels.incoming(manager) ?: return null
+        if (!VoipCallPolicy.serviceVibrates(audio.ringerMode, channel.shouldVibrate())) return null
+        if (channel.importance < NotificationManager.IMPORTANCE_DEFAULT) return null
+        val filter = manager.currentInterruptionFilter
+        if (filter != NotificationManager.INTERRUPTION_FILTER_ALL && !channel.canBypassDnd()) return null
+        return channel
+    }
+
     internal fun takeReplacedIncomingAlert(callId: String) = incomingNotifications.takeReplacedAlert(callId)
 
     internal fun notification(ctx: Context, useServiceRingtone: Boolean = false, forceBanner: Boolean = false,
-                              foregroundService: Boolean = false): Notification {
+                              foregroundService: Boolean = false, useServiceVibration: Boolean = false): Notification {
         ensureNotificationChannels(ctx)
         val s = current ?: JSONObject()
         val incoming = isRingingIncoming(s)
@@ -2508,7 +2529,11 @@ object VoipBridge {
             builder.setStyle(NotificationCompat.CallStyle.forOngoingCall(person, intent(if (s.optString("state") == "ringing") "cancel" else "end")))
         }
         if (fullScreen) builder.setFullScreenIntent(content, true)
-        if (!ringsInNotification) builder.setSilent(true)
+        // 震动模式下系统本来就不会播放通知声音，震动由服务循环驱动；
+        // 此时把通知静音可避免渠道在每次更新时再震一次。
+        val vibratesInService = incoming && useServiceVibration &&
+            ctx.getSystemService(AudioManager::class.java).ringerMode == AudioManager.RINGER_MODE_VIBRATE
+        if (!ringsInNotification || vibratesInService) builder.setSilent(true)
         return builder.build().also {
             if (ringsInNotification) it.flags = it.flags or Notification.FLAG_INSISTENT
             trace("call notification channel=$channel, fullscreenIntent=" + (it.fullScreenIntent != null) + ", groupAlertBehavior=" + it.groupAlertBehavior + ", flags=" + it.flags)
@@ -2545,7 +2570,12 @@ class VoipCallService : Service() {
             microphoneCaptureEnabled = false
             cameraCaptureEnabled = false
         }
+        // 首次来电时渠道可能尚未创建（FGS 路径不经过 notification()），这里先保证渠道存在，
+        // 否则本次判定会拿到 null，震动/铃声要等到第二次来电才由服务接管。
+        VoipBridge.ensureNotificationChannels(this)
         val channel = VoipBridge.presentedRingtoneChannel(this)
+        // 铃声不由服务接管时（接听页未呈现或系统为震动模式），震动仍需要服务循环驱动。
+        val vibrationChannel = if (channel == null) VoipBridge.vibrationAlertChannel(this) else null
         // Updating an insistent notification can leave its SystemUI ringtone running.
         // Remove that alert before posting the silent foreground notification.
         if (channel != null && VoipBridge.takeReplacedIncomingAlert(callId)) {
@@ -2553,21 +2583,24 @@ class VoipCallService : Service() {
         }
         val forceBanner = intent?.getBooleanExtra("forceBanner", false) == true
         try {
-            publishForeground(useServiceRingtone = channel != null, forceBanner = forceBanner)
+            publishForeground(useServiceRingtone = channel != null, forceBanner = forceBanner,
+                useServiceVibration = channel != null || vibrationChannel != null)
         } catch (_: RuntimeException) {
             stopSelf(startId)
             VoipBridge.onCallForegroundNotificationFailed(this, callId)
             return START_NOT_STICKY
         }
-        if (channel == null) stopRinging()
-        else if (!startRinging(channel)) publishForeground(useServiceRingtone = false, forceBanner = forceBanner)
+        if (channel == null && vibrationChannel == null) stopRinging()
+        else if (!startAlerts(channel, vibrationChannel)) publishForeground(useServiceRingtone = false,
+            forceBanner = forceBanner, useServiceVibration = false)
         return START_NOT_STICKY
     }
 
     private fun publishForeground(useServiceRingtone: Boolean, microphone: Boolean = microphoneCaptureEnabled,
-                                  camera: Boolean = cameraCaptureEnabled, forceBanner: Boolean = false) {
+                                  camera: Boolean = cameraCaptureEnabled, forceBanner: Boolean = false,
+                                  useServiceVibration: Boolean = ringtoneVibrator != null) {
         val notification = VoipBridge.notification(this, useServiceRingtone = useServiceRingtone,
-            forceBanner = forceBanner, foregroundService = true)
+            forceBanner = forceBanner, foregroundService = true, useServiceVibration = useServiceVibration)
         if (Build.VERSION.SDK_INT >= 29) {
             var types = ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL
             if (Build.VERSION.SDK_INT >= 30) {
@@ -2578,32 +2611,47 @@ class VoipCallService : Service() {
         } else startForeground(9090, notification)
     }
 
-    private fun startRinging(channel: NotificationChannel): Boolean {
-        if (ringtone != null) return true
-        val attributes = AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
-            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION).build()
-        try {
-            val player = RingtoneManager.getRingtone(this, channel.sound) ?: return false
-            ringtone = player
-            player.audioAttributes = attributes
-            player.isLooping = true
-            player.play()
-        } catch (error: Exception) {
-            Log.w("NuwaxVoip", "Unable to start incoming ringtone: ${error.javaClass.simpleName}")
-            stopRinging()
-            return false
+    /**
+     * 铃声与震动相互独立：震动模式下没有铃声渠道也要持续震动，
+     * 铃声失败也不应吞掉震动（反之亦然）。任一真正启动即视为服务已接管提示。
+     */
+    private fun startAlerts(ringChannel: NotificationChannel?, vibrationChannel: NotificationChannel?): Boolean {
+        var started = false
+        if (ringChannel != null && ringtone == null) {
+            val attributes = AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION).build()
+            try {
+                val player = RingtoneManager.getRingtone(this, ringChannel.sound)
+                if (player != null) {
+                    ringtone = player
+                    player.audioAttributes = attributes
+                    player.isLooping = true
+                    player.play()
+                    started = true
+                } else {
+                    Log.w("NuwaxVoip", "Unable to resolve incoming ringtone")
+                }
+            } catch (error: Exception) {
+                Log.w("NuwaxVoip", "Unable to start incoming ringtone: ${error.javaClass.simpleName}")
+                ringtone?.stop(); ringtone = null
+            }
         }
-        try {
-            if (channel.shouldVibrate()) {
+        val buzzChannel = ringChannel ?: vibrationChannel
+        if (buzzChannel != null && ringtoneVibrator == null &&
+            VoipCallPolicy.serviceVibrates(getSystemService(AudioManager::class.java).ringerMode, buzzChannel.shouldVibrate())) {
+            val attributes = AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION).build()
+            try {
                 val vibrator = getSystemService(VibratorManager::class.java).defaultVibrator
-                val pattern = channel.vibrationPattern?.takeIf { it.isNotEmpty() } ?: longArrayOf(0, 250, 1000)
+                val pattern = buzzChannel.vibrationPattern?.takeIf { it.isNotEmpty() } ?: longArrayOf(0, 250, 1000)
                 ringtoneVibrator = vibrator
                 vibrator.vibrate(VibrationEffect.createWaveform(pattern, 0), attributes)
+                started = true
+            } catch (error: Exception) {
+                Log.w("NuwaxVoip", "Unable to start incoming vibration: ${error.javaClass.simpleName}")
             }
-        } catch (error: Exception) {
-            Log.w("NuwaxVoip", "Unable to start incoming vibration: ${error.javaClass.simpleName}")
         }
-        return true
+        return started
     }
 
     private fun stopRinging() {

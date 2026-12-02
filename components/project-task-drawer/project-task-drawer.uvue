@@ -10,7 +10,7 @@
     项目列表为完整接口（2026-09-21 契约，对齐 PC toProjectItem）：回包行自带
     conversations 直接映射子会话，展开/收起为纯本地切换，无逐项目会话补拉。
   -->
-  <view v-show="drawerPresented" :id="drawerOverlayDomId" class="drawer-overlay" @touchmove.stop="keepDrawerScroll">
+  <view v-show="drawerPresented" class="drawer-overlay" @touchmove.stop="keepDrawerScroll">
     <view :id="drawerMaskDomId" class="drawer-mask" :style="drawerMaskStyle" @click="handleMaskClick" />
     <view :id="drawerPanelDomId" class="drawer-panel" :style="drawerPanelStyle">
     <view
@@ -264,7 +264,6 @@
   const props = defineProps<ProjectTaskDrawerProps>();
   // 任务页与发现页会同时挂上抽屉。节点 id 按实例区分，避免跟手时写到另一份面板。
   const drawerDomKey = `${Date.now()}-${Math.floor(Math.random() * 1000000)}`;
-  const drawerOverlayDomId = "project-drawer-overlay-" + drawerDomKey;
   const drawerMaskDomId = "project-drawer-mask-" + drawerDomKey;
   const drawerPanelDomId = "project-drawer-panel-" + drawerDomKey;
 
@@ -290,30 +289,23 @@
   let drawerAnimationSequence = 0;
   let drawerRegistryId = 0;
   let drawerOpeningDrag = false;
-  /** 本次右滑开始时面板的位移。吸附未结束时从这里接着拖，而不是跳回屏外。 */
-  let openDragOrigin = 0;
-  let drawerAnimFrom = 0;
-  let drawerAnimTo = 0;
-  let drawerAnimStart = 0;
-  let drawerAnimDuration = 0;
   let drawerVisibilityHandler: ((visible: boolean) => void) | null = null;
   let drawerLastOffset = 0;
   let drawerLastTime = 0;
   let drawerVelocity = 0;
   let drawerSuppressClickUntil = 0;
   let drawerFrameId = 0;
-  // 位移写在面板节点上。改 drawerOffset 会让样式落在列表父节点上，整表重绘。
-  // #ifdef APP-ANDROID || APP-IOS || APP-HARMONY || H5 || WEB
-  let drawerOverlayElement: UniElement | null = null;
+  // #ifdef APP-ANDROID || APP-IOS
   let drawerPanelElement: UniElement | null = null;
   let drawerMaskElement: UniElement | null = null;
   let drawerPaintedDuration = -1;
   // #endif
   const drawerPanelStyle = computed((): string => {
-    // 始终用 translateX。H5 在 none 和 translateX(0) 之间切换会拆掉合成层，闪一帧。
-    // 鸿蒙不接受单独的 0ms，且内联时长会清掉样式表里的 timing function。
+    const transform = drawerOffset.value == 0 && drawerDuration.value == 0 ? "none" : `translateX(${drawerOffset.value}px)`;
+    // 鸿蒙不接受单独的 0ms，且内联时长会清掉样式表里的 timing function，
+    // 控制台报 parseTimeToMs / transitionTimingFunction is empty，transform 也不生效。
     const duration = drawerDuration.value <= 0 ? "0s" : `${drawerDuration.value}ms`;
-    return `width: ${drawerWidth.value}px; transform: translateX(${drawerOffset.value}px); transition-property: transform; transition-duration: ${duration}; transition-timing-function: ease-out;`;
+    return `width: ${drawerWidth.value}px; transform: ${transform}; transition-property: transform; transition-duration: ${duration}; transition-timing-function: ease-out;`;
   });
   const drawerMaskStyle = computed((): string => {
     const progress = Math.max(0, Math.min(1, 1 + drawerOffset.value / drawerWidth.value));
@@ -628,25 +620,6 @@
     }
   }
 
-  /** 打开后的对账回包与当前行一致时，不抬版本号，列表不重绘。 */
-  function projectGroupsVisuallySame(current: ProjectGroupView[], next: ProjectGroupView[]): boolean {
-    if (current.length != next.length) return false;
-    for (let i = 0; i < current.length; i++) {
-      const left = current[i];
-      const right = next[i];
-      if (left.id != right.id || left.projectType != right.projectType || left.name != right.name) return false;
-      if (left.pinned != right.pinned || left.owner != right.owner || left.archived != right.archived || left.expanded != right.expanded) return false;
-      if (left.children.length != right.children.length) return false;
-      for (let j = 0; j < left.children.length; j++) {
-        const child = left.children[j];
-        const incomingChild = right.children[j];
-        if (child.id != incomingChild.id || child.name != incomingChild.name) return false;
-        if (child.taskStatus != incomingChild.taskStatus || child.modified != incomingChild.modified) return false;
-      }
-    }
-    return true;
-  }
-
   /**
    * 抽屉再次打开时后台对账：重取当前已加载页数，但不进入 loading、不清空列表，
    * 并按项目 id 保留展开态与已加载子会话。用户看到的是原内容就地更新。
@@ -678,8 +651,6 @@
         acc = appendProjectGroupsDedup(acc, groups);
       }
       if (generation != projectDataGeneration) return false;
-      // 请求发出后抽屉已关上：不再改列表，避免和收起动画叠在一起重绘。
-      if (!drawerDataVisible.value) return false;
       protectProjectTitles(acc, titleRevision);
       // 打开抽屉时的对账必须整表落地。已经打开后若用户正在往下看，
       // 只改已有行的文字，避免新行插到视口上方把阅读位置顶走。
@@ -687,14 +658,11 @@
         mergeProjectTitles(acc);
         return true;
       }
-      const reconciled = reconcileProjectGroups(projectGroupsData, acc);
+      projectGroupsData = reconcileProjectGroups(projectGroupsData, acc);
       projectNextPage = loadedPages + 1;
       projectHasMore = computeProjectHasMore(loadedPages, projectTotalPagesCache, lastCount, PROJECT_PAGE_SIZE);
       syncProjectLoadMoreState();
-      if (!projectGroupsVisuallySame(projectGroupsData, reconciled)) {
-        projectGroupsData = reconciled;
-        projectVersion.value = projectVersion.value + 1;
-      }
+      projectVersion.value = projectVersion.value + 1;
       return true;
     };
     const requestPromise = run();
@@ -730,45 +698,21 @@
     drawerSwipeLocked = false;
   }
 
-  function setDrawerAcceptsTouches(accept: boolean): void {
-    // 只写节点。改响应式样式会让 H5 重绘整层，面板闪一帧。
-    // #ifdef APP-ANDROID || APP-IOS || APP-HARMONY || H5 || WEB
-    if (drawerOverlayElement == null) drawerOverlayElement = uni.getElementById(drawerOverlayDomId);
-    const overlay = drawerOverlayElement;
-    if (overlay != null) overlay.style.setProperty("pointer-events", accept ? "auto" : "none");
-    // #endif
-  }
-
-  /** 页面被盖住后节点可能已重建，丢弃旧引用，避免写到已经不在树上的浮层。 */
-  function forgetDrawerElements(): void {
-    // #ifdef APP-ANDROID || APP-IOS || APP-HARMONY || H5 || WEB
-    drawerOverlayElement = null;
-    drawerPanelElement = null;
-    drawerMaskElement = null;
-    drawerPaintedDuration = -1;
-    // #endif
-  }
-
   function paintDrawer(offset: number, duration: number): void {
-    // 只写原生节点。再改 drawerOffset 会让 :style 整表重绘，并把刚写上的位移盖掉。
-    // 鸿蒙时长用 0s，并带上 timing function，避免 0ms 把过渡清掉。
-    // #ifdef APP-ANDROID || APP-IOS || APP-HARMONY || H5 || WEB
+    // #ifdef APP-ANDROID || APP-IOS
     if (drawerPanelElement == null) drawerPanelElement = uni.getElementById(drawerPanelDomId);
     if (drawerMaskElement == null) drawerMaskElement = uni.getElementById(drawerMaskDomId);
     const panel = drawerPanelElement;
     const mask = drawerMaskElement;
     if (panel != null && mask != null) {
       if (drawerPaintedDuration != duration) {
-        const durationText = duration <= 0 ? "0s" : `${duration}ms`;
         panel.style.setProperty("transition-property", "transform");
         mask.style.setProperty("transition-property", "opacity");
-        panel.style.setProperty("transition-timing-function", "ease-out");
-        mask.style.setProperty("transition-timing-function", "ease-out");
-        panel.style.setProperty("transition-duration", durationText);
-        mask.style.setProperty("transition-duration", durationText);
+        panel.style.setProperty("transition-duration", `${duration}ms`);
+        mask.style.setProperty("transition-duration", `${duration}ms`);
         drawerPaintedDuration = duration;
       }
-      panel.style.setProperty("transform", `translateX(${offset}px)`);
+      panel.style.setProperty("transform", offset == 0 && duration == 0 ? "none" : `translateX(${offset}px)`);
       mask.style.setProperty("opacity", `${1 + offset / drawerWidth.value}`);
       return;
     }
@@ -800,31 +744,14 @@
     drawerAnimationTimer = null;
   }
 
-  /** 吸附动画进行中时，样式里的位移已是终点，画面还在中间。 */
-  function visualDrawerOffset(): number {
-    if (drawerAnimationTimer == null || drawerAnimDuration <= 0) return drawerLastOffset;
-    let progress = (Date.now() - drawerAnimStart) / drawerAnimDuration;
-    if (progress < 0) progress = 0;
-    if (progress > 1) progress = 1;
-    const remain = 1 - progress;
-    const eased = 1 - remain * remain;
-    return drawerAnimFrom + (drawerAnimTo - drawerAnimFrom) * eased;
-  }
-
   function settleDrawer(opened: boolean): void {
-    const from = visualDrawerOffset();
     clearDrawerAnimation();
     drawerOpeningDrag = false;
     resetDrawerSwipe();
     const target = opened ? 0 : -drawerWidth.value;
-    const distance = Math.abs(target - from);
+    const distance = Math.abs(target - drawerLastOffset);
     const duration = Math.round(160 + 120 * distance / drawerWidth.value);
-    drawerAnimFrom = from;
-    drawerAnimTo = target;
-    drawerAnimStart = Date.now();
-    drawerAnimDuration = duration;
     drawerLastOffset = target;
-    setDrawerAcceptsTouches(opened);
     paintDrawer(target, duration);
     drawerSuppressClickUntil = Date.now() + duration + 80;
     // 运动期间暂停列表刷新和锚点测量；在落定后才更新业务可见状态。
@@ -836,8 +763,9 @@
       if (opened) {
         if (drawerVisibilityHandler != null) drawerVisibilityHandler!(true);
       }
-      else if (drawerRegistryId != 0) {
-        unregisterPopupClose(drawerRegistryId);
+      else {
+        drawerPresented.value = false;
+        if (drawerRegistryId != 0) unregisterPopupClose(drawerRegistryId);
         drawerRegistryId = 0;
       }
     }, duration);
@@ -845,12 +773,11 @@
 
   function close(): void {
     if (!drawerPresented.value) return;
-    if (drawerOpeningDrag != true && drawerVisible.value != true && drawerLastOffset <= -drawerWidth.value + 1) return;
     settleDrawer(false);
   }
 
   /**
-   * 不播滑出，直接移出屏幕。列表保持挂着，返回任务页时侧边栏已经是关闭的。
+   * 不播滑出，直接卸掉抽屉。返回任务页时侧边栏已经是关闭的。
    */
   function dismissWithoutAnimation(): void {
     if (!drawerPresented.value) return;
@@ -858,16 +785,13 @@
     drawerOpeningDrag = false;
     resetDrawerSwipe();
     drawerLastOffset = -drawerWidth.value;
-    setDrawerAcceptsTouches(false);
     paintDrawer(drawerLastOffset, 0);
     drawerSuppressClickUntil = 0;
     drawerDragging.value = false;
     if (drawerVisibilityHandler != null) drawerVisibilityHandler!(false);
+    drawerPresented.value = false;
     if (drawerRegistryId != 0) unregisterPopupClose(drawerRegistryId);
     drawerRegistryId = 0;
-    // 进聊天或切走后必须卸掉全屏浮层。只移出屏幕时，iOS 返回后透明层仍会把发现页点死。
-    drawerPresented.value = false;
-    forgetDrawerElements();
   }
 
   /**
@@ -880,21 +804,18 @@
     }, 360);
   }
 
-  /** 第一次展开才挂上列表。之后保持挂载，只改位移。 */
-  function ensureDrawerMounted(): void {
-    const viewport = uni.getWindowInfo();
-    const width = Math.max(1, viewport.windowWidth * 0.85);
-    if (drawerWidth.value != width) drawerWidth.value = width;
-    if (drawerViewportHeight.value != viewport.windowHeight) drawerViewportHeight.value = viewport.windowHeight;
-    if (drawerPresented.value) return;
+  function prepareDrawer(): void {
     clearDrawerAnimation();
+    const viewport = uni.getWindowInfo();
+    drawerWidth.value = Math.max(1, viewport.windowWidth * 0.85);
+    drawerViewportHeight.value = viewport.windowHeight;
     drawerDuration.value = 0;
-    drawerOffset.value = -width;
+    drawerOffset.value = -drawerWidth.value;
     drawerPresented.value = true;
     drawerVelocity = 0;
     drawerLastTime = Date.now();
-    drawerLastOffset = -width;
-    // #ifdef APP-ANDROID || APP-IOS || APP-HARMONY || H5 || WEB
+    drawerLastOffset = drawerOffset.value;
+    // #ifdef APP-ANDROID || APP-IOS
     drawerPaintedDuration = -1;
     // #endif
     paintDrawer(drawerLastOffset, 0);
@@ -932,19 +853,14 @@
 
   // 首页持有最初的触摸序列，浮层不更换触摸宿主，避免中途丢失 move/end。
   function beginOpenDrag(): void {
-    const visual = visualDrawerOffset();
-    const presented = drawerPresented.value;
-    clearDrawerAnimation();
-    if (!presented) ensureDrawerMounted();
-    else drawerLastOffset = visual;
-    openDragOrigin = drawerLastOffset;
+    if (drawerPresented.value) return;
+    prepareDrawer();
     drawerOpeningDrag = true;
-    if (drawerRegistryId == 0) drawerRegistryId = registerPopupClose((): void => close());
   }
 
   function updateOpenDrag(distance: number): void {
     if (!drawerOpeningDrag) return;
-    updateDrawerOffset(openDragOrigin + distance);
+    updateDrawerOffset(distance - drawerWidth.value);
   }
 
   function endOpenDrag(cancelled: boolean): void {
@@ -1657,15 +1573,10 @@
   drawerVisibilityHandler = (visible: boolean): void => handlePopupVisible(visible);
 
   function open(): void {
-    if (drawerVisible.value && drawerOpeningDrag != true) return;
-    const firstMount = drawerPresented.value != true;
-    ensureDrawerMounted();
-    // 第一次先提交屏外起点，下一帧再展开。之后列表还在，直接从当前位置吸附打开。
+    if (drawerPresented.value) return;
+    prepareDrawer();
+    // 先提交屏外起点，下一帧再展开；菜单按钮和手势共用同一套缓动。
     const sequence = drawerAnimationSequence;
-    if (!firstMount) {
-      settleDrawer(true);
-      return;
-    }
     nextTick((): void => {
       if (sequence != drawerAnimationSequence) return;
       drawerAnimationTimer = setTimeout((): void => settleDrawer(true), 16);
@@ -1812,19 +1723,9 @@
     }
   }
 
-  /** 连续展开的刷新间隔。间隔内直接用当前列表，避免来回开关把请求和重绘叠满。 */
-  const DRAWER_OPEN_REFRESH_COOLDOWN_MS = 2000;
-  let drawerOpenRefreshAt = 0;
-
   // 抽屉每次变为可见且子组件挂载完成后再触发任务列表首载（见 open() 注释）
   watch(drawerDataVisible, (visible: boolean) => {
     if (visible != true || props.isLoggedIn != true) return;
-    const now = Date.now();
-    if (projectLoadedOnce && now - drawerOpenRefreshAt < DRAWER_OPEN_REFRESH_COOLDOWN_MS) {
-      projectSilentRefreshPending = false;
-      return;
-    }
-    drawerOpenRefreshAt = now;
     projectTitleChecksThisOpen = 0;
     armStructureRefresh();
     nextTick(() => {
@@ -1911,16 +1812,7 @@
 
   onTabPageShow(() => {
     drawerHostVisible.value = true;
-    // 切回任务页不刷新。列表更新留在侧边栏真正打开时，避免来回切 Tab 把隐藏列表反复重绘。
-    if (!projectLoadedOnce) preloadDrawerData();
-    if (drawerPresented.value && !drawerVisible.value) {
-      nextTick((): void => {
-        forgetDrawerElements();
-        drawerLastOffset = -drawerWidth.value;
-        setDrawerAcceptsTouches(false);
-        paintDrawer(drawerLastOffset, 0);
-      });
-    }
+    preloadDrawerData();
   });
   onTabPageHide(() => {
     if (props.stageHost == true) return;
@@ -1965,7 +1857,7 @@
 </script>
 
 <style lang="scss" scoped>
-  .drawer-overlay { position: fixed; top: 0; right: 0; bottom: 0; left: 0; z-index: 999; overflow: hidden; pointer-events: none; }
+  .drawer-overlay { position: fixed; top: 0; right: 0; bottom: 0; left: 0; z-index: 999; overflow: hidden; }
   .drawer-mask { position: absolute; top: 0; right: 0; bottom: 0; left: 0; background-color: rgba(0, 0, 0, 0.4); transition-property: opacity; transition-timing-function: ease-out; }
   .drawer-panel { position: absolute; top: 0; bottom: 0; left: 0; display: flex; flex-direction: column; background-color: #ffffff; border-top-right-radius: 10px; border-bottom-right-radius: 10px; overflow: hidden; transition-property: transform; transition-timing-function: ease-out; }
 

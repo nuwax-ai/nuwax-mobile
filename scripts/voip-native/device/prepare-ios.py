@@ -187,6 +187,14 @@ for p in sorted((RES/'uni_modules').iterdir()):
    frameworks.append({'framework':str(library),'embed':True,'codeSign':True})
   if config.get('dependencies-pods'): pods[module]=config['dependencies-pods']
   pod_sources.update(config.get('dependencies-pod-sources', []))
+ if p.name=='nuwax-bugly':
+  native=ROOT/'uni_modules'/p.name/'utssdk/app-ios'
+  library=native/'Frameworks/Bugly.xcframework'
+  assert library.is_dir(), 'Run python3 scripts/prepare-bugly-ios-sdk.py before packaging'
+  deps.append({'framework':str(library),'embed':False})
+  deps += [{'sdk':'SystemConfiguration.framework'},{'sdk':'Security.framework'}]
+  settings['OTHER_LDFLAGS']=['$(inherited)','-ObjC','-lc++','-lz']
+  shutil.copy2(native/'PrivacyInfo.xcprivacy',dest/'PrivacyInfo.xcprivacy')
  if p.name=='nuwax-voip':
   deps += [{'sdk':'LiveCommunicationKit.framework','weak':True},{'sdk':'CallKit.framework'},{'sdk':'PushKit.framework'},{'sdk':'AVFoundation.framework'},{'sdk':'Security.framework'},{'sdk':'UserNotifications.framework'}]
   if BUSINESS:

@@ -303,9 +303,7 @@ exports.androidCallRouteForCid = (cid, brand, phoneType) => {
 }
 
 // One authenticated IM route per request. No caller-controlled vendor options or broadcast target.
-// `pushEnvironment` is the business environment of the deployed space (`test` / `production`):
-// the client drops native ring pushes from the other one. Callers pass it in explicitly so the
-// same code works when this function is copied to the production space.
+// `pushEnvironment` identifies the IM environment in native push payloads.
 exports.prepareNativeVoip = (body, now = Date.now(), pushEnvironment = 'test') => {
   if (!Object.prototype.hasOwnProperty.call(body, 'callRoute')) return null
   const route = body.callRoute

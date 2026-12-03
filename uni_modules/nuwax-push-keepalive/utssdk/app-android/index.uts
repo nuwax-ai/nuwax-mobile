@@ -1,5 +1,6 @@
 import Intent from 'android.content.Intent';
 import PushDeliverySession from 'com.nuwax.pushkeepalive.PushDeliverySession';
+import PushReviveScheduler from 'com.nuwax.pushkeepalive.PushReviveScheduler';
 import PushRuntime from 'com.nuwax.pushkeepalive.PushRuntime';
 
 /**
@@ -46,7 +47,14 @@ export function ensurePushKeepAlive(): boolean {
   try {
     const intent = new Intent()
     intent.setClassName(activity, KEEPALIVE_SERVICE)
-    return activity.startService(intent) != null
+    const started = activity.startService(intent) != null
+    // 前台调用：此时不可能被划掉，取消 Job 兜底，避免前台被周期性唤醒。
+    // 兜底失败不影响锚点启动结果（旧基座没有该原生类时只记日志）。
+    try {
+      const context = UTSAndroid.getAppContext()
+      if (context != null) PushReviveScheduler.setForeground(context, true)
+    } catch (_eWatchdog) {}
+    return started
   } catch (e) {
     console.warn(`[push-keepalive] start failed: ${e}`)
     return false
@@ -60,12 +68,31 @@ export function ensurePushKeepAlive(): boolean {
 export function stopPushKeepAlive(): void {
   const context = UTSAndroid.getAppContext()
   if (context == null) return
+  // 先取消 Job 兜底，再停锚点；兜底失败不能阻断停服务（旧基座可能没有该原生类）。
+  try {
+    PushReviveScheduler.cancel(context)
+  } catch (_eWatchdog) {}
   try {
     const intent = new Intent()
     intent.setClassName(context, KEEPALIVE_SERVICE)
     context.stopService(intent)
   } catch (e) {
     console.warn(`[push-keepalive] stop failed: ${e}`)
+  }
+}
+
+/**
+ * App 前后台切换时同步 Job 兜底（App.uvue onShow / onHide 调用）。
+ * 前台取消；后台排一次 60s 兜底，之后由 Job 自己续 10 分钟心跳，直到回前台或登出。
+ * 非「无厂商通道」设备或未登录时是空操作（原生侧有 PushDeliverySession 门闸）。
+ */
+export function setPushWatchdogForeground(foreground: boolean): void {
+  const context = UTSAndroid.getAppContext()
+  if (context == null) return
+  try {
+    PushReviveScheduler.setForeground(context, foreground)
+  } catch (e) {
+    console.warn(`[push-keepalive] watchdog foreground=${foreground} failed: ${e}`)
   }
 }
 

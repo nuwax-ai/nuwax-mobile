@@ -11,6 +11,7 @@ const kits = vi.hoisted(() => ({
   onOutputDeviceChange: vi.fn(), offOutputDeviceChange: vi.fn(),
   checkAccessToken: vi.fn(), requestPermissions: vi.fn(), showToast: vi.fn(),
   createAVPlayer: vi.fn(), getRingerMode: vi.fn(),
+  startVibration: vi.fn(), stopVibrationSync: vi.fn(),
   requestSuspendDelay: vi.fn(), cancelSuspendDelay: vi.fn(),
 }));
 const buildProfile = vi.hoisted(() => ({ DEBUG: true }));
@@ -59,7 +60,7 @@ vi.mock('@kit.ImageKit', () => ({ image: {
   createPixelMap: kits.createPicture, createImageSource: kits.createImageSource, PixelMapFormat: { RGBA_8888: 0 },
 } }));
 vi.mock('@kit.AudioKit', () => ({ audio: {
-  AudioRingMode: { RINGER_MODE_NORMAL: 'normal' },
+  AudioRingMode: { RINGER_MODE_NORMAL: 'normal', RINGER_MODE_VIBRATE: 'vibrate', RINGER_MODE_SILENT: 'silent' },
   DEFAULT_VOLUME_GROUP_ID: 0,
   getAudioManager: () => ({
     getVolumeManager: () => ({
@@ -92,6 +93,9 @@ vi.mock('@kit.AudioKit', () => ({ audio: {
   },
 } }));
 vi.mock('@kit.MediaKit', () => ({ media: { createAVPlayer: kits.createAVPlayer } }));
+vi.mock('@kit.SensorServiceKit', () => ({ vibrator: {
+  startVibration: kits.startVibration, stopVibrationSync: kits.stopVibrationSync,
+} }));
 vi.mock('@kit.ArkWeb', () => ({ webview: {} }));
 vi.mock('@kit.ArkUI', () => ({ promptAction: { showToast: kits.showToast } }));
 
@@ -146,6 +150,8 @@ beforeEach(() => {
   kits.showToast.mockReset();
   kits.createAVPlayer.mockReset();
   kits.getRingerMode.mockReset().mockReturnValue('normal');
+  kits.startVibration.mockReset().mockResolvedValue(undefined);
+  kits.stopVibrationSync.mockReset();
   kits.requestSuspendDelay.mockReset().mockImplementation(() => { throw new Error('Unavailable in fixture'); });
   kits.cancelSuspendDelay.mockReset();
   kits.setCommunicationDevice.mockReset().mockImplementation(async (_device, enabled) => {
@@ -462,12 +468,30 @@ describe('Harmony system call cold start', () => {
     },
   );
 
-  it('suppresses the ringtone in vibrate mode while still reporting the system call', async () => {
+  it('replaces the suppressed ringtone with continuous vibration in vibrate mode', async () => {
     ringtoneFixture();
     kits.getRingerMode.mockReturnValue('vibrate');
     await VoipBridge.incoming(push());
     await vi.waitFor(() => expect(kits.getRingerMode).toHaveBeenCalledOnce());
     expect(kits.createAVPlayer).not.toHaveBeenCalled();
+    expect(kits.report).toHaveBeenCalledOnce();
+    await vi.waitFor(() => expect(kits.startVibration).toHaveBeenCalled());
+    expect(kits.startVibration).toHaveBeenCalledWith({ type: 'time', duration: 250 }, { usage: 'ring' });
+
+    VoipBridge.receiveSignal({ eventType: 'voip:cancel', payload: { convId, callId } } as any);
+    expect(kits.stopVibrationSync).toHaveBeenCalledOnce();
+    const pulses = kits.startVibration.mock.calls.length;
+    await new Promise(resolve => setTimeout(resolve, 1400));
+    expect(kits.startVibration).toHaveBeenCalledTimes(pulses);
+  });
+
+  it('stays silent without vibration in silent mode', async () => {
+    ringtoneFixture();
+    kits.getRingerMode.mockReturnValue('silent');
+    await VoipBridge.incoming(push());
+    await vi.waitFor(() => expect(kits.getRingerMode).toHaveBeenCalledOnce());
+    expect(kits.createAVPlayer).not.toHaveBeenCalled();
+    expect(kits.startVibration).not.toHaveBeenCalled();
     expect(kits.report).toHaveBeenCalledOnce();
   });
 

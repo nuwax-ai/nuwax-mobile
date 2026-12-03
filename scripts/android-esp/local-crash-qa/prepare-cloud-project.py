@@ -31,7 +31,7 @@ dest.mkdir(parents=True)
 for raw in filter(None, paths):
     path = Path(raw.decode())
     source = repo / path
-    if "uniCloud" in path.parts or path.parts[:2] == ("uni_modules", "nuwax-bugly") or not source.is_file():
+    if "uniCloud" in path.parts or not source.is_file():
         continue
     target = dest / path
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -55,13 +55,6 @@ config["uniStatistics"] = {"enable": False}
 manifest.write_text(json.dumps(config, ensure_ascii=False, indent=2) + "\n")
 replace_once("constants/config.uts", 'DEFAULT_API_BASE_URL = "https://agent.nuwax.com";',
              'DEFAULT_API_BASE_URL = TEST_PUSH_API_ORIGIN;')
-(dest / "utils/crashDiagnostics.uts").write_text(
-    "export function isCrashDiagnosticsAvailable(): boolean { return false }\n"
-    "export function isCrashDiagnosticsAllowed(): boolean { return false }\n"
-    "export function setCrashDiagnosticsAllowed(_allowed: boolean): boolean { return false }\n"
-    "export function startCrashDiagnostics(): void {}\n"
-)
-(dest / "utils/crashDiagnosticsNative.uts").unlink()
 about = "subpackages/pages/about-nuwax/about-nuwax.uvue"
 replace_once(about, '<script setup lang="uts">', '<script setup lang="uts">\n'
              '  import { openLocalCrashReports } from "@/uni_modules/nuwax-local-crash";\n'

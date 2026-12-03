@@ -1,0 +1,156 @@
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import {
+  configureDiagnosticFrameScheduler,
+  createListDiagnosticPerformance,
+  finishDiagnosticTabResponse,
+  startDiagnosticTabResponse,
+} from "@/utils/diagnostics/performance.uts";
+
+const fixture = vi.hoisted(() => ({
+  enabled: true,
+  background: false,
+  foreground: { value: 0 },
+  record: vi.fn(),
+}));
+
+vi.mock("vue", () => ({
+  nextTick: (callback: () => void) => Promise.resolve().then(callback),
+}));
+vi.mock("@/utils/appLifecycle", () => ({
+  isAppInBackground: () => fixture.background,
+  appForegroundRevision: fixture.foreground,
+}));
+vi.mock("@/utils/diagnostics/reports", () => ({
+  canRecordLocalDiagnosticLogs: () => fixture.enabled,
+}));
+vi.mock("@/utils/diagnostics/events", () => ({
+  recordDiagnosticMeasurements: fixture.record,
+}));
+
+const message = "/pages/message/message";
+const contacts = "/pages/union-record/union-record";
+let now = 1000;
+
+beforeEach(() => {
+  now = 1000;
+  fixture.enabled = true;
+  fixture.background = false;
+  fixture.foreground.value = 0;
+  fixture.record.mockClear();
+  vi.spyOn(Date, "now").mockImplementation(() => now);
+});
+
+afterEach(() => vi.restoreAllMocks());
+
+function listFixture(route = message) {
+  let nextId = 0;
+  const frames = new Map<number, (time: number) => void>();
+  configureDiagnosticFrameScheduler(
+    (callback) => {
+      const id = ++nextId;
+      frames.set(id, callback);
+      return id;
+    },
+    (id) => { frames.delete(id); },
+  );
+  const list = createListDiagnosticPerformance(route);
+  return {
+    list,
+    frames,
+    frame(time: number) {
+      now = time;
+      const callbacks = [...frames.values()];
+      frames.clear();
+      expect(callbacks).toHaveLength(1);
+      callbacks[0](time);
+    },
+  };
+}
+
+it("does no frame sampling or reporting when local diagnostics are off", async () => {
+  fixture.enabled = false;
+  const { list, frames } = listFixture();
+  list.start();
+  list.dataReady("network", 10);
+  list.scroll(now);
+  expect(startDiagnosticTabResponse()).toBe(0);
+  expect(frames.size).toBe(0);
+  await Promise.resolve();
+  expect(fixture.record).not.toHaveBeenCalled();
+});
+
+it("times the first cached and network data commit separately and ignores later refreshes", async () => {
+  const { list } = listFixture(contacts);
+  list.start();
+  now = 1020;
+  list.dataReady("cache", 40);
+  now = 1032;
+  await Promise.resolve();
+  now = 1180;
+  list.dataReady("network", 42);
+  list.dataReady("network", 43);
+  now = 1200;
+  await Promise.resolve();
+  expect(fixture.record.mock.calls).toEqual([
+    ["list_initial_data", contacts, "source=cache rows=40 ui_commit_ms=32"],
+    ["list_initial_data", contacts, "source=network rows=42 ui_commit_ms=200"],
+  ]);
+});
+
+it("aggregates frame delays once per sampled scroll and rate limits the next sample", () => {
+  const { list, frames, frame } = listFixture();
+  list.scroll(now);
+  frame(1016);
+  frame(1032);
+  frame(1072);
+  frame(1088);
+  frame(1104);
+  expect(fixture.record).not.toHaveBeenCalled();
+  frame(1120);
+  expect(fixture.record.mock.calls).toEqual([
+    ["list_scroll", message, "window_ms=120 frame_intervals=5 avg_interval_ms=21 max_interval_ms=40 intervals_ge_34ms=1"],
+  ]);
+  list.scroll(1500);
+  expect(frames.size).toBe(0);
+  list.scroll(9000);
+  expect(frames.size).toBe(1);
+  list.stopScroll();
+  expect(frames.size).toBe(0);
+});
+
+it("drops a queued list result on unmount and stops sampling after backgrounding", async () => {
+  const { list, frames, frame } = listFixture();
+  list.start();
+  list.dataReady("cache", 10);
+  list.dispose();
+  await Promise.resolve();
+  list.scroll(now);
+  fixture.background = true;
+  frame(1200);
+  expect(frames.size).toBe(0);
+  expect(fixture.record).not.toHaveBeenCalled();
+});
+
+it("keeps only the committed bottom-tab change and separately times an active-tab retap", async () => {
+  let activePath = message;
+  const current = () => activePath;
+  const first = startDiagnosticTabResponse();
+  now = 1008;
+  activePath = contacts;
+  finishDiagnosticTabResponse(first, message, contacts, current);
+  const second = startDiagnosticTabResponse();
+  now = 1015;
+  activePath = message;
+  finishDiagnosticTabResponse(second, contacts, message, current);
+  now = 1045;
+  await Promise.resolve();
+  const retap = startDiagnosticTabResponse();
+  now = 1048;
+  finishDiagnosticTabResponse(retap, message, message, current);
+  now = 1060;
+  await Promise.resolve();
+  expect(fixture.record.mock.calls).toEqual([
+    ["tab_response", message, `from=${contacts} interaction=switch handler_ms=7 ui_commit_ms=37`],
+    ["tab_response", message, `from=${message} interaction=retap handler_ms=3 ui_commit_ms=15`],
+  ]);
+});

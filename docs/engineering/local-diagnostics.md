@@ -1,0 +1,113 @@
+# 移动端本地诊断日志接入
+
+在 Nuwax 移动端的页面、组件或业务模块里，从 `@/utils/diagnostics/index` 导入 `trackDiagnostic` 即可。Android、iOS 和鸿蒙使用同一套调用方式。用户开启本地诊断后，事件写入本机日志，由用户选择文件导出。
+
+本文面向在 **nuwax-mobile** 中开发业务的同事和 Agent。包含该功能的代码已合入 `feat-2026.11`；开始前先确认自己的分支包含该分支的诊断代码，并按项目 Git 约定同步，避免覆盖已有工作。业务代码复用现有接口，不需要重新接入 Bugly、DCloud 统计或单独创建日志服务。现阶段也没有自动上传或远程查询日志的能力。
+
+可以直接把下面的话交给同事的 Agent：
+
+> 请先阅读 `docs/engineering/local-diagnostics.md`，在当前业务的关键操作和失败分支接入 `@/utils/diagnostics/index` 的 `trackDiagnostic`。先确认现有埋点，使用固定事件名、数字状态码和必要的耗时，不记录用户数据，保持原有业务行为。按文档检查日志开关和导出结果，并明确报告哪些平台完成了真机验证。
+
+若只是排查已经发生的问题，请用户先按下方「验证与导出」操作；开启之前的业务事件无法补录。若希望新增业务过程日志，才需要改业务代码并安装包含改动的包。普通 `console.log` 不会因为开启本功能自动进入诊断文件。
+
+## 业务主动埋点
+
+```uts
+import { trackDiagnostic } from "@/utils/diagnostics/index";
+
+trackDiagnostic("contacts.search.open");
+trackDiagnostic("contacts.sync.result", { status: 200, durationMs: 240 });
+```
+
+需要记录真实耗时和异常时，在现有业务入口计时，并把日志调用放在已知成功或失败的位置。下面的例子接收一项失败时会抛出异常的列表加载操作。
+
+```uts
+async function refreshContacts(load: () => Promise<void>): Promise<void> {
+  const startedAt = Date.now();
+  try {
+    await load();
+    trackDiagnostic("contacts.list.refresh", { durationMs: Date.now() - startedAt });
+  } catch (error) {
+    trackDiagnostic("contacts.list.refresh", { durationMs: Date.now() - startedAt, error });
+    throw error;
+  }
+}
+```
+
+如果现有函数用返回码表达失败，在原有成功或失败分支里记录 `status`。保留原来的异常处理、提示和返回值。
+
+| 字段 | 用法 |
+| --- | --- |
+| 事件名 | 固定名称，例如 `contacts.list.refresh`。以英文字母开头，最多 64 个字符，可用字母、数字、点、下划线和短横线。 |
+| `status` | 可选数字，使用已有 HTTP 或业务结果码。缺省或为 0 时省略。 |
+| `durationMs` | 可选的非负耗时，以毫秒记录。例如点击开始到接口完成，或缓存读取开始到数据落表。选择一个固定起止点。 |
+| `error` | 可选，传入实际捕获的异常。日志保存异常类型和平台可提取的代码栈。 |
+
+普通事件在日志里用 `custom.` 前缀，带异常的事件用 `custom_error.`。日志会附上事件时间和当前页面路由。给异常加业务上下文时用固定事件名，账号、聊天内容、搜索词、令牌、完整 URL、请求体和响应体都应留在埋点之外。一个关键动作或一次异步操作通常记录一条，连续滚动交给下方的性能采样。
+
+- 不要把动态值拼进事件名，也不要传异常消息、用户输入、完整请求地址或其他敏感内容作为事件名；`status` 使用不含用户信息的数字码。检查异常栈可能包含的敏感信息后再分享导出文件。
+- `error` 应传捕获到的异常对象，不要额外拼接业务数据。异常摘要及可提取的栈因平台和异常类型而异，并不保证包含异常消息或完整堆栈；原生崩溃另见下文。
+- 路由在调用时获取；异步操作完成前如果页面发生切换，记录的可能是完成时的页面，而非操作开始的页面。
+- 埋点需要先同意 App 隐私协议并在设置中开启本地诊断；未开启、不可用或不支持的平台不会写入。H5 和小程序调用为无记录行为。日志失败不会改变业务结果，不能依赖它实现业务逻辑。
+- Android 对相同的 `custom_error` 事件、路由、状态码和异常摘要做约 10 秒去重；短时间内复现多次不能据日志行数推断发生次数。
+
+```text
+2026-12-03T19:40:12.123+08:00 custom.contacts.sync.result status=200 route=pages/union-record/union-record duration_ms=240
+```
+
+## 复用页面性能采集
+
+消息、智联录和底部导航已经接入。其他列表可以从同一模块创建采集器，传入该页面的实际路由。
+
+```uts
+import { createListDiagnosticPerformance } from "@/utils/diagnostics/index";
+
+const listDiagnostics = createListDiagnosticPerformance("/pages/example/example");
+```
+
+| 加到已有回调的位置 | 调用 |
+| --- | --- |
+| 页面初始化，读取缓存和首个请求之前 | `listDiagnostics.start()` |
+| 缓存赋给界面状态之后 | `listDiagnostics.dataReady("cache", cachedRows.length)` |
+| 首次接口结果赋给界面状态之后 | `listDiagnostics.dataReady("network", rows.length)` |
+| 可见列表的滚动回调 | `listDiagnostics.scroll(Date.now())` |
+| 页面或页签隐藏 | `listDiagnostics.stopScroll()` |
+| 页面卸载 | `listDiagnostics.dispose()` |
+
+底栏内嵌页可沿用 [消息页的 `useMainTabLifecycle` 接法](../../pages/message/message-content.uvue)，普通页面使用自身的显隐和卸载回调。帧调度由应用入口统一配置。
+
+| 日志事件 | 读取方式 |
+| --- | --- |
+| `custom.perf.list_initial_data` | `source=cache` 或 `source=network`，各记录首次数据更新。包含 `rows` 和从初始化到 Vue 更新提交的 `ui_commit_ms`。 |
+| `custom.perf.list_scroll` | 一次采样输出一条汇总，包含平均、最大帧回调间隔以及达到 34 ms 的次数。用它排查可感知的停顿，实际渲染帧率需用设备工具测量。 |
+| `custom.perf.tab_response` | 底栏已统一记录来源与目标路由、切换或重按、点击处理 `handler_ms` 和 Vue 更新提交 `ui_commit_ms`。 |
+
+## 自动记录的内容
+
+- 应用前后台、页面加载和显示、应用收到的运行时错误。需要注明业务步骤且已经在代码里捕获的异常，可主动调用 `trackDiagnostic`。
+- 请求错误和部分重新登录原因。可结合前后路由、认证事件和数字状态码还原触发过程。
+- 系统可交付的原生崩溃，随独立的崩溃文件保存。业务只处理正常流程，原生崩溃由诊断模块捕获或从系统读取。日志包含设备型号、系统版本、App 版本和构建号，能关联到的崩溃前事件会附在堆栈之后。
+
+Android 的 Java/Kotlin 未捕获异常已验证可在重启后导出并读到文件和行号。iOS 使用 MetricKit，鸿蒙使用 HiAppEvent，本地运行日志与系统分享入口已在独立模拟器工程验证，两端的原生崩溃回调与堆栈仍需设备验收。强制结束进程等情况可能只有退出前已经写入的时间线。
+
+Android 本地崩溃采集针对已安装处理器后发生的 Java/Kotlin 未捕获异常；C/C++ 原生崩溃、ANR、被系统杀进程和开启采集之前的崩溃不能按这条链路保证捕获。iOS/鸿蒙的系统崩溃报告是否交付及交付时间由系统决定，不能把空列表当作没有崩溃的证明。
+
+## 验证与导出
+
+1. 安装含本次源码的验证包。在「我的 → 设置 → 本地诊断日志」开启采集，再复现要观察的操作。
+2. 到「查看与导出诊断日志」按手机本地日期选择文件。可以逐个、整天或多选导出。Android 单份导出日志文件、多份导出为包含各个 `.log` 的 ZIP，iOS 和鸿蒙通过系统分享交付文件；系统分享是否成功还取决于所选目标。
+3. 打开 UTF-8 日志，核对机型、系统、版本和发生时间。搜索固定事件名，再核对它前后的页面、请求或登录事件。性能样本核对对应路由、数据来源和耗时。
+4. 要验收崩溃，在验证包复现一次后重启 App，导出对应崩溃文件。采集和导出都在手机上完成。检查异常类型、可读堆栈、文件行号或待符号化帧，以及崩溃前的时间线。
+
+日志最长保留 7 天。列表可以手动删除所选文件。关闭本地诊断后会停止采集，并清除 App 内保存的诊断日志。已经导出到系统文件目录的副本由用户在该目录管理。
+
+### 没找到日志时
+
+1. 核对安装包是否包含接入代码、App 隐私协议是否已同意，以及「本地诊断日志」是否在复现前开启；开启后重新复现一次。
+2. 搜索 `custom.事件名` 或 `custom_error.事件名`，确认导出的是对应日期和设备的**运行日志**；原生崩溃查看**崩溃日志**。检查调用点是否执行、事件名是否符合上面的规则。
+3. 检查日志是否已过保留期限、被手动删除，或因关闭诊断被清除。高频场景还可能受文件轮转和 Android 错误去重影响。
+4. 导出失败时先确认系统文件选择器或分享目标实际完成保存，再检查存储空间和目标权限；记录设备、系统、App 版本、复现时间及现象交给维护者。不要为了调试绕过用户授权。
+
+## 后续接入日志平台
+
+当前输出是本地文件。需要扩展日志平台时，由诊断模块维护者在事件分发入口增加适配，复用 `DiagnosticEventSink`，在适配层管理上传授权和失败处理。业务页沿用 `trackDiagnostic`。如果平台还需要接收原生崩溃，由各端的崩溃报告写入链路提供已落盘报告，在应用运行时处理。[事件分发源码](../../utils/diagnostics/events.uts)

@@ -1,0 +1,158 @@
+// #ifdef APP-ANDROID
+import { appendDiagnosticEvent, describeDiagnosticError } from "@/uni_modules/nuwax-diagnostic-logs";
+// #endif
+// #ifdef APP-IOS || APP-HARMONY
+import { recordPortableDiagnosticEvent } from "./portable";
+// #endif
+import { canRecordLocalDiagnosticLogs } from "./reports";
+
+import type { DiagnosticDetails, DiagnosticEvent, DiagnosticEventSink } from "./types";
+
+// #ifdef APP
+const localFileSink: DiagnosticEventSink = (event: DiagnosticEvent): void => {
+  // #ifdef APP-ANDROID
+  appendDiagnosticEvent(event.name, event.status, event.route, event.time, event.errorSummary, event.measurements);
+  // #endif
+  // #ifdef APP-IOS || APP-HARMONY
+  recordPortableDiagnosticEvent(event.name, event.status, event.route, event.time, event.errorSummary, event.measurements);
+  // #endif
+};
+
+let activeTabRoute = "";
+let loadedPages: UniPage[] = [];
+const loadedTabRoutes: string[] = [];
+
+function currentDiagnosticRoute(): string {
+  const pages = getCurrentPages();
+  if (pages.length == 0) return "";
+  const route = pages[pages.length - 1].route;
+  return route == "pages/tab-shell/tab-shell" && activeTabRoute.length > 0 ? activeTabRoute : route;
+}
+
+function summarizeDiagnosticError(error: any | null): string {
+  if (error == null) return "";
+  // #ifdef APP-ANDROID
+  return describeDiagnosticError(error);
+  // #endif
+  // #ifdef APP-IOS || APP-HARMONY
+  const frames = String(error).split("\n").filter((line: string): boolean => {
+    return /^\s*at\s+[A-Za-z0-9_.$/-]+.*:\d+/.test(line);
+  });
+  return frames.length > 0 ? "  exception=runtime_error\n" + frames.slice(0, 16).join("\n") + "\n" : "  exception=runtime_error\n";
+  // #endif
+}
+
+// Reporting adapters can subscribe here with their own upload consent and failure handling.
+function dispatchDiagnosticEvent(event: DiagnosticEvent): void {
+  localFileSink(event);
+}
+// #endif
+
+export function recordDiagnosticEvent(name: string, status: number = 0, route: string = "", error: any | null = null): void {
+  writeDiagnosticEvent(name, status, route, error, "");
+}
+
+export function recordDiagnosticMeasurements(name: string, route: string, measurements: string): void {
+  if (!/^[a-z0-9_.=/ -]{1,360}$/.test(measurements)) return;
+  writeDiagnosticEvent(`custom.perf.${name}`, 0, route, null, measurements);
+}
+
+function writeDiagnosticEvent(name: string, status: number, route: string, error: any | null, measurements: string): void {
+  // #ifdef APP
+  try {
+    if (!canRecordLocalDiagnosticLogs()) return;
+    dispatchDiagnosticEvent({
+      name,
+      status,
+      route: route.length > 0 ? route : currentDiagnosticRoute(),
+      time: Date.now(),
+      errorSummary: summarizeDiagnosticError(error),
+      measurements,
+    } as DiagnosticEvent);
+  } catch (_error) {
+    // Diagnostics must never change the result of a business operation.
+  }
+  // #endif
+}
+
+/** Record a business event, optionally including its result, elapsed time, or error. */
+export function trackDiagnostic(event: string, details: DiagnosticDetails | null = null): void {
+  if (!/^[A-Za-z][A-Za-z0-9_.-]{0,63}$/.test(event)) return;
+  const error = details?.error ?? null;
+  const duration = details?.durationMs;
+  const measurements = duration != null && Number.isFinite(duration) && duration >= 0
+    ? `duration_ms=${duration.toFixed(0)}`
+    : "";
+  const prefix = error != null ? "custom_error." : "custom.";
+  writeDiagnosticEvent(`${prefix}${event}`, details?.status ?? 0, "", error, measurements);
+}
+
+export function trackDiagnosticEvent(event: string, status: number = 0): void {
+  trackDiagnostic(event, { status } as DiagnosticDetails);
+}
+
+export function trackDiagnosticError(event: string, error: any): void {
+  trackDiagnostic(event, { error } as DiagnosticDetails);
+}
+
+export function captureDiagnosticRoute(): string {
+  // #ifdef APP
+  try {
+    if (canRecordLocalDiagnosticLogs()) return currentDiagnosticRoute();
+  } catch (_error) {}
+  // #endif
+  return "";
+}
+
+export function recordUnhandledDiagnosticError(error: any): void {
+  // #ifdef APP
+  try {
+    const route = currentDiagnosticRoute();
+    recordDiagnosticEvent(route.length > 0 ? "page_error" : "app_error", 0, route, error);
+  } catch (_error) {
+    recordDiagnosticEvent("app_error", 0, "", error);
+  }
+  // #endif
+}
+
+export function recordDiagnosticTabShow(route: string): void {
+  // #ifdef APP
+  activeTabRoute = route;
+  try {
+    if (canRecordLocalDiagnosticLogs() && !loadedTabRoutes.includes(route)) {
+      loadedTabRoutes.push(route);
+      recordDiagnosticEvent("page_load", 0, route);
+    }
+    recordDiagnosticEvent("page_show", 0, route);
+  } catch (_error) {
+    // Navigation continues when diagnostics are unavailable.
+  }
+  // #endif
+}
+
+export function recordDiagnosticLoginShown(): void {
+  // #ifdef APP
+  const route = "/subpackages/pages/login/login";
+  activeTabRoute = route;
+  recordDiagnosticEvent("custom.auth.login.visible", 0, route);
+  // #endif
+}
+
+export function recordDiagnosticPageShow(): void {
+  // #ifdef APP
+  try {
+    if (!canRecordLocalDiagnosticLogs()) return;
+    const pages = getCurrentPages();
+    if (pages.length == 0) return;
+    const page = pages[pages.length - 1];
+    loadedPages = loadedPages.filter((loaded: UniPage): boolean => pages.includes(loaded));
+    if (!loadedPages.includes(page)) {
+      loadedPages.push(page);
+      recordDiagnosticEvent("page_load", 0, page.route);
+    }
+    recordDiagnosticEvent("page_show", 0, page.route);
+  } catch (_error) {
+    // Ignore unavailable lifecycle context.
+  }
+  // #endif
+}

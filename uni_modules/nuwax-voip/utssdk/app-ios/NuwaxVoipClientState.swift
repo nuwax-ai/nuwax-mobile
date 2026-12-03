@@ -47,7 +47,7 @@ enum NuwaxVoipClientPolicy {
         let test = origin.lowercased() == "https://testagent.xspaceagi.com"
         guard environment == (test ? "test" : "production") else { return nil }
         let expected = test
-            ? "https://env-00jy72x2l4nj.dev-hz.cloudbasefunction.cn/push-send-test"
+            ? "https://env-00jy6ydc5dxi.dev-hz.cloudbasefunction.cn/push-send-test"
             : "https://env-00jy6ydc5dxi.dev-hz.cloudbasefunction.cn/push-send"
         return address == expected ? URL(string: expected) : nil
     }

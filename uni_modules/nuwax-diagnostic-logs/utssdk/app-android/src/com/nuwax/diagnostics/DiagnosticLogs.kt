@@ -12,7 +12,6 @@ import android.util.AtomicFile
 import java.io.File
 import java.io.IOException
 import java.io.OutputStream
-import java.text.ParsePosition
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -145,15 +144,9 @@ object DiagnosticLogs {
             if (!consentFile(context).isFile) return@guarded "[]"
             val reports = JSONArray()
             val localFormat = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US)
-            val eventFormat = eventTimeFormat()
             for (file in prune(context, System.currentTimeMillis()).asReversed()) {
                 val crash = file.name.startsWith("crash-")
-                val millis = if (crash) {
-                    file.name.removePrefix("crash-").substringBefore('-').toLongOrNull()
-                } else {
-                    runtimeStartedAt(file, eventFormat)
-                }
-                val localTime = localFormat.format(Date(millis ?: file.lastModified()))
+                val localTime = localFormat.format(Date(file.lastModified()))
                 reports.put(
                     JSONObject()
                         .put("id", reportId(file))
@@ -312,16 +305,6 @@ object DiagnosticLogs {
         val app = context.packageManager.getPackageInfo(context.packageName, 0)
         return "package=${context.packageName} version=${app.versionName} build=${versionCode(app)}\n" +
             "device=${Build.MANUFACTURER} ${Build.MODEL} android=${Build.VERSION.RELEASE}"
-    }
-
-    /** Runtime files, including older UTC-day files, start with two metadata lines. */
-    private fun runtimeStartedAt(file: File, eventFormat: SimpleDateFormat): Long? {
-        val firstEvent = file.bufferedReader().use { reader ->
-            reader.readLine()
-            reader.readLine()
-            reader.readLine()
-        } ?: return null
-        return eventFormat.parse(firstEvent.substringBefore(' '), ParsePosition(0))?.time
     }
 
     private fun eventTimeFormat(): SimpleDateFormat =

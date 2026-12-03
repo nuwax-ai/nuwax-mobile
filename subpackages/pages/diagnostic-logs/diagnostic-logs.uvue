@@ -6,6 +6,11 @@
           <svg-icon name="icon-a-Chevronleft" size="22" unit="px" />
         </view>
       </template>
+      <template v-slot:right>
+        <view v-if="groups.length > 0" class="select-all" @tap="toggleAll">
+          <text class="select-all-text">{{ t(allSelected ? "Mobile.DiagnosticLogs.deselectAll" : "Mobile.Common.selectAll") }}</text>
+        </view>
+      </template>
     </custom-nav-bar>
 
     <scroll-view class="report-scroll" direction="vertical" :show-scrollbar="false">
@@ -13,7 +18,9 @@
       <view class="report-group" v-for="group in groups" :key="group.day">
         <view class="day-row" @tap="toggleDay(group)">
           <view class="check-box" :class="{ 'check-box--checked': isDaySelected(group) }">
-            <svg-icon v-if="isDaySelected(group)" name="icon-Check" size="12" unit="px" color="#ffffff" />
+            <view v-if="isDaySelected(group)" class="check-glyph">
+              <svg-icon name="icon-Check" size="12" unit="px" color="#ffffff" />
+            </view>
           </view>
           <view class="row-info">
             <text class="day-title">{{ group.day }}</text>
@@ -23,20 +30,29 @@
         </view>
         <view class="file-row" v-for="report in group.reports" :key="report.id" @tap="toggleReport(report.id)">
           <view class="check-box" :class="{ 'check-box--checked': selectedIds.includes(report.id) }">
-            <svg-icon v-if="selectedIds.includes(report.id)" name="icon-Check" size="12" unit="px" color="#ffffff" />
+            <view v-if="selectedIds.includes(report.id)" class="check-glyph">
+              <svg-icon name="icon-Check" size="12" unit="px" color="#ffffff" />
+            </view>
           </view>
           <view class="row-info">
             <text class="file-title">{{ t(report.crash ? "Mobile.DiagnosticLogs.crash" : "Mobile.DiagnosticLogs.runtime") }}</text>
             <text class="secondary-text">{{ report.name }}</text>
           </view>
-          <text class="secondary-text">{{ report.time }}</text>
+          <view class="file-metadata">
+            <text class="secondary-text">{{ report.time }}</text>
+            <text class="secondary-text">{{ report.size }}</text>
+          </view>
         </view>
       </view>
     </scroll-view>
 
     <view v-if="groups.length > 0" class="export-bar" :style="exportBarStyle">
       <text class="selection-text">{{ selectedText }}</text>
-      <button class="export-button" :class="{ 'export-button--disabled': selectedIds.length == 0 }"
+      <button class="action-button delete-button" :class="{ 'action-button--disabled': selectedIds.length == 0 }"
+        :disabled="selectedIds.length == 0" @tap="deleteSelected">
+        {{ t("Mobile.Common.delete") }}
+      </button>
+      <button class="action-button export-button" :class="{ 'action-button--disabled': selectedIds.length == 0 }"
         :disabled="selectedIds.length == 0" @tap="exportSelected">
         {{ t("Mobile.DiagnosticLogs.export") }}
       </button>
@@ -50,19 +66,24 @@
   import { jumpNavigateBack } from "@/utils/common";
   import { emptyI18nParams, t as translateFn, toI18nParams } from "@/utils/i18n";
   import { getSafeAreaBottom } from "@/utils/safeAreaBottom";
-  import { trackDiagnosticEvent } from "@/utils/diagnosticEvents";
   import {
-    exportAndroidDiagnosticReports,
-    listAndroidDiagnosticReports,
-    type AndroidDiagnosticReport,
-  } from "@/utils/androidDiagnosticLogs";
+    trackDiagnosticEvent,
+    deleteLocalDiagnosticReports,
+    exportLocalDiagnosticReports,
+    listLocalDiagnosticReports,
+    type LocalDiagnosticReport,
+  } from "@/utils/diagnostics/index";
 
-  type ReportGroup = { day: string; reports: AndroidDiagnosticReport[] };
+  type ReportGroup = { day: string; reports: LocalDiagnosticReport[] };
 
   const groups = ref<ReportGroup[]>([]);
+  const visibleIds = ref<string[]>([]);
   const selectedIds = ref<string[]>([]);
   const exportBarStyle = `padding-bottom: ${10 + getSafeAreaBottom()}px;`;
   const t = (key: string): string => translateFn(key, emptyI18nParams(), "");
+  const allSelected = computed((): boolean => {
+    return visibleIds.value.length > 0 && selectedIds.value.length == visibleIds.value.length;
+  });
   const selectedText = computed((): string => {
     const params = new Map<string, string | number>();
     params.set("count", selectedIds.value.length);
@@ -70,8 +91,8 @@
   });
 
   function refreshReports(): void {
-    const reports = listAndroidDiagnosticReports();
-    const byDay = new Map<string, AndroidDiagnosticReport[]>();
+    const reports = listLocalDiagnosticReports();
+    const byDay = new Map<string, LocalDiagnosticReport[]>();
     const days: string[] = [];
     const availableIds: string[] = [];
     for (const report of reports) {
@@ -91,11 +112,12 @@
     groups.value = days.map((day: string): ReportGroup => {
       return { day, reports: byDay.get(day) ?? [] } as ReportGroup;
     });
+    visibleIds.value = availableIds;
     selectedIds.value = selectedIds.value.filter((id: string): boolean => availableIds.includes(id));
   }
 
   function selectedInGroup(group: ReportGroup): number {
-    return group.reports.filter((report: AndroidDiagnosticReport): boolean => {
+    return group.reports.filter((report: LocalDiagnosticReport): boolean => {
       return selectedIds.value.includes(report.id);
     }).length;
   }
@@ -105,7 +127,7 @@
   }
 
   function toggleDay(group: ReportGroup): void {
-    const groupIds = group.reports.map((report: AndroidDiagnosticReport): string => report.id);
+    const groupIds = group.reports.map((report: LocalDiagnosticReport): string => report.id);
     const otherIds = selectedIds.value.filter((id: string): boolean => !groupIds.includes(id));
     selectedIds.value = isDaySelected(group) ? otherIds : otherIds.concat(groupIds);
   }
@@ -118,11 +140,37 @@
     }
   }
 
+  function toggleAll(): void {
+    selectedIds.value = allSelected.value ? [] : visibleIds.value.slice();
+  }
+
+  function deleteSelected(): void {
+    if (selectedIds.value.length == 0) return;
+    const ids = selectedIds.value.slice();
+    const params = new Map<string, string | number>();
+    params.set("count", ids.length);
+    uni.showModal({
+      title: t("Mobile.Common.delete"),
+      content: translateFn("Mobile.DiagnosticLogs.deleteDescription", toI18nParams(params), ""),
+      confirmText: t("Mobile.Common.delete"),
+      cancelText: t("Mobile.Common.cancel"),
+      confirmColor: "#c32942",
+      success: (result: ShowModalSuccess): void => {
+        if (!result.confirm) return;
+        const deleted = deleteLocalDiagnosticReports(ids);
+        refreshReports();
+        if (!deleted) {
+          uni.showToast({ title: t("Mobile.Common.operationFailed"), icon: "none" });
+        }
+      },
+    });
+  }
+
   function exportSelected(): void {
     if (selectedIds.value.length == 0) return;
     trackDiagnosticEvent("diagnostics.export.requested");
     const failure = t("Mobile.DiagnosticLogs.exportFailed");
-    if (!exportAndroidDiagnosticReports(selectedIds.value, t("Mobile.DiagnosticLogs.exported"), failure)) {
+    if (!exportLocalDiagnosticReports(selectedIds.value, t("Mobile.DiagnosticLogs.exported"), failure)) {
       uni.showToast({ title: failure, icon: "none" });
     }
   }
@@ -147,6 +195,17 @@
 
   .report-scroll {
     flex: 1;
+  }
+
+  .select-all {
+    min-height: 36px;
+    justify-content: center;
+    padding: 0 4px;
+  }
+
+  .select-all-text {
+    color: #5147ff;
+    font-size: 14px;
   }
 
   .empty-text {
@@ -195,6 +254,10 @@
     background-color: #5147ff;
   }
 
+  .check-glyph {
+    transform: translateX(1px) translateY(0.5px);
+  }
+
   .row-info {
     flex: 1;
     margin: 0 8px 0 10px;
@@ -209,6 +272,10 @@
   .file-title {
     color: #20222a;
     font-size: 14px;
+  }
+
+  .file-metadata {
+    align-items: flex-end;
   }
 
   .secondary-text {
@@ -232,15 +299,24 @@
     font-size: 13px;
   }
 
-  .export-button {
+  .action-button {
     margin: 0;
-    padding: 0 16px;
-    background-color: #5147ff;
-    color: #ffffff;
+    padding: 0 12px;
     font-size: 14px;
   }
 
-  .export-button--disabled {
+  .delete-button {
+    margin-right: 8px;
+    background-color: #fff0f3;
+    color: #c32942;
+  }
+
+  .export-button {
+    background-color: #5147ff;
+    color: #ffffff;
+  }
+
+  .action-button--disabled {
     background-color: #e7e8ed;
     color: #6e7280;
   }

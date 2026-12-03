@@ -21,10 +21,11 @@ class ExportDiagnosticLogsActivity : Activity() {
             return
         }
         val archive = ids.size > 1
-        val extension = if (archive) "zip" else "txt"
+        val extension = if (archive) "zip" else "log"
         val picker = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
             addCategory(Intent.CATEGORY_OPENABLE)
-            type = if (archive) "application/zip" else "text/plain"
+            // Android's document picker can replace an unknown .log extension for text/plain.
+            type = if (archive) "application/zip" else "application/octet-stream"
             putExtra(Intent.EXTRA_TITLE, "nuwax-diagnostics-${System.currentTimeMillis()}.$extension")
         }
         try {

@@ -9,9 +9,13 @@ import { backgroundTaskManager } from '@kit.BackgroundTasksKit'
 import { image } from '@kit.ImageKit'
 import { audio } from '@kit.AudioKit'
 import { media } from '@kit.MediaKit'
+import { vibrator } from '@kit.SensorServiceKit'
 import { webview } from '@kit.ArkWeb'
 import { BusinessError } from '@kit.BasicServicesKit'
 import { promptAction } from '@kit.ArkUI'
+
+/** 来电/会议邀请在震动模式下由端上循环震动，usage 与系统来电一致。 */
+const INCOMING_VIBRATION_ATTRIBUTE: vibrator.VibrateAttribute = { usage: 'ring' }
 
 export interface CallData {
   callId: string; convId: string; version: number; state: string; callerId: string; calleeId: string;
@@ -91,7 +95,7 @@ interface PendingIncoming {
 }
 interface IncomingControlDelay { callId: string; requestId: number }
 interface IncomingRingtone {
-  callId: string; player?: media.AVPlayer; closeSource?: () => void;
+  callId: string; player?: media.AVPlayer; closeSource?: () => void; vibrationTimer?: number;
 }
 interface OutgoingRingtone {
   callId: string; timer: number; player?: media.AVPlayer; closeSource?: () => void;
@@ -1140,7 +1144,13 @@ export class VoipBridge {
       if (VoipBridge.incomingRingtone !== ringtone) return
       const volume = await audio.getAudioManager().getVolumeManager().getVolumeGroupManager(audio.DEFAULT_VOLUME_GROUP_ID)
       if (VoipBridge.incomingRingtone !== ringtone) return
-      if (volume.getRingerModeSync() !== audio.AudioRingMode.RINGER_MODE_NORMAL) {
+      const ringerMode = volume.getRingerModeSync()
+      if (ringerMode === audio.AudioRingMode.RINGER_MODE_VIBRATE) {
+        // 震动模式下系统不会播放铃声；由端上循环驱动震动，否则来电/会议邀请只剩视觉提示。
+        VoipBridge.startIncomingVibration(ringtone)
+        return
+      }
+      if (ringerMode !== audio.AudioRingMode.RINGER_MODE_NORMAL) {
         VoipBridge.traceIncoming('ringtoneSuppressedByMode', ringtone.callId)
         VoipBridge.stopIncomingRingtone(callId)
         return
@@ -1252,10 +1262,41 @@ export class VoipBridge {
       VoipBridge.traceIncoming(`outgoingRingtoneReleaseFailed code=${error.code}`, ringtone.callId)
     })
   }
+  /**
+   * 震动模式下由端上循环驱动震动（与 Android 前台服务的波形一致：约 250ms 震、1000ms 停）。
+   * 系统手机 App 自己振铃，这里不依赖通知渠道，因此不会出现「只震一次」。
+   */
+  private static startIncomingVibration(ringtone: IncomingRingtone): void {
+    if (ringtone.vibrationTimer !== undefined) return
+    const pulse = (): void => {
+      if (VoipBridge.incomingRingtone !== ringtone) return
+      try {
+        vibrator.startVibration({ type: 'time', duration: 250 }, INCOMING_VIBRATION_ATTRIBUTE).catch((error: BusinessError): void => {
+          VoipBridge.traceIncoming(`vibrationFailed code=${error.code}`, ringtone.callId)
+        })
+      } catch (error) {
+        VoipBridge.traceIncoming(`vibrationFailed code=${(error as BusinessError).code}`, ringtone.callId)
+      }
+    }
+    pulse()
+    ringtone.vibrationTimer = setInterval(pulse, 1250)
+    VoipBridge.traceIncoming('ringtoneVibratingByMode', ringtone.callId)
+  }
+  private static stopIncomingVibration(ringtone: IncomingRingtone): void {
+    if (ringtone.vibrationTimer === undefined) return
+    clearInterval(ringtone.vibrationTimer)
+    ringtone.vibrationTimer = undefined
+    try {
+      vibrator.stopVibrationSync()
+    } catch (error) {
+      VoipBridge.traceIncoming(`vibrationStopFailed code=${(error as BusinessError).code}`, ringtone.callId)
+    }
+  }
   private static stopIncomingRingtone(callId?: string): void {
     const ringtone = VoipBridge.incomingRingtone
     if (!ringtone || (callId !== undefined && ringtone.callId !== callId)) return
     VoipBridge.incomingRingtone = null
+    VoipBridge.stopIncomingVibration(ringtone)
     const player = ringtone.player
     if (!player) return
     VoipBridge.ringtoneRelease = Promise.resolve().then(() => player.release()).then(() => {

@@ -12,7 +12,7 @@
 
 安装新签名包后在测试环境登录并打开 App。iPhone 沿用单聊的 PushKit 注册，由普通在线透传校验 CID 归属后，云函数才登记当前来电版本。确认原生日志 `meeting push route action=confirm registered=true` 或续期 `action=bind registered=true`。接受或拒绝时先在云函数记录邀请已处理，再通知同账号其他在线设备。
 
-入口限制在支付宝云 `nuwax-push-test`。先上传私有集合 `nuwax-meeting-push` 的 schema 和索引，再上传 `push-send-test`。设置 `NUWAX_MEETING_INVITE_ENABLED=0` 可关闭会议入口。直接调用 IM 的 PC/Web 发起方仍走实时事件。发起端的 `targetDevices` 统计长连接在线设备，`pushDevices` 统计推送网关受理设备。实际到达以手机原生回调为准。
+测试入口为支付宝云 `push-nuwax` 内的 `/push-send-test`。先上传私有集合 `nuwax-meeting-push-test` 的 schema 和索引，再上传 `push-send-test`。设置 `NUWAX_MEETING_INVITE_ENABLED=0` 可关闭会议入口。直接调用 IM 的 PC/Web 发起方仍走实时事件。发起端的 `targetDevices` 统计长连接在线设备，`pushDevices` 统计推送网关受理设备。实际到达以手机原生回调为准。
 
 真机验收分别记录前台、锁屏且 IM 长连接已断、系统回收进程、手动上划结束进程。每种状态用不同邀请验证接受和拒绝，并对照云函数受理、PushKit 回调和实际入会结果。
 

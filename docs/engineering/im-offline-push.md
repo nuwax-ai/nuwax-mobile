@@ -20,18 +20,18 @@ HMS / 鸿蒙 NEXT 厂商参数）已在 DCloud 开发者中心填好，只用于
 
 ### 1.1 测试与生产的推送配置
 
-2026-11-20 确认采用以下配置。App 登录域名决定连接哪个 IM 实例。IM 按自身部署配置选择云函数地址与发送签名，普通通知、`push-test` 和补推都沿用本环境的映射。
+App 登录域名决定连接哪个 IM 实例及会议推送函数。下表是云函数地址映射。IM 主动发送的普通通知、`push-test` 和补推沿用其当前部署配置。
 
 | 环境 | IM 入口 | 云空间与推送函数 | 发送签名 |
 | --- | --- | --- | --- |
-| 测试 | `https://testagent.xspaceagi.com` | `nuwax-push-test`（`env-00jy72x2l4nj`），`https://env-00jy72x2l4nj.dev-hz.cloudbasefunction.cn/push-send-test` | 测试空间的 `PUSH_SIGN_KEY` |
-| 生产 | 生产 IM 实例 | `push-nuwax`（`env-00jy6ydc5dxi`），现有 `push-send` | 生产空间的 `PUSH_SIGN_KEY` |
+| 测试 | `https://testagent.xspaceagi.com` | `push-nuwax`（`env-00jy6ydc5dxi`），`https://env-00jy6ydc5dxi.dev-hz.cloudbasefunction.cn/push-send-test` | `push-send-test` 的 `PUSH_SIGN_KEY` |
+| 生产 | 生产 IM 实例 | `push-nuwax`（`env-00jy6ydc5dxi`），`https://env-00jy6ydc5dxi.dev-hz.cloudbasefunction.cn/push-send` | `push-send` 的 `PUSH_SIGN_KEY` |
 
-测试 IM 分别通过 `IM_UNIPUSH_URL` 和 `IM_UNIPUSH_SIGN` 注入测试地址与密钥，由 `X-Push-Sign` 传给云函数。测试实例使用测试数据库、Redis 和消费队列，联调时确认 `IM_PUSH_OFFLINE_ENABLED` 已启用。两套实例复用已有 UniPush AppID 和厂商接入配置。
+服务端推送功能通过 `IM_UNIPUSH_URL` 和 `IM_UNIPUSH_SIGN` 读取自己的地址和密钥，由 `X-Push-Sign` 传给云函数。客户端迁移应用到会议登记和邀请。两套函数复用已有 UniPush AppID 和厂商接入配置。
 
 当前普通推送使用测试 IM 自己的设备记录选出 CID。App 继续通过 `POST /api/instant-message/devices` 上报 `pushToken` 和推送偏好。旧版独立绑定表、`pushBinding` 回执和 `PUSH_TEST_ENABLED` 已退出本轮普通推送方案。测试云函数校验发送签名，设备归属和目标范围通过 IM 查询及测试记录核对。
 
-代码在同一仓库的 `uniCloud-alipay/cloudfunctions/push-send-test/` 和 `uniCloud-alipay/cloudfunctions/push-send/`。上传测试函数前，在 HBuilderX 核对关联空间为 `env-00jy72x2l4nj`，只上传 `push-send-test`。已回读的测试空间变量为 `PUSH_SIGN_KEY` 和 `PUSH_DEBUG_MESSAGE_CONTENT`。测试函数的云端版本待回读确认。[IM 后端转发稿](im-test-push-handoff.md) · [新链路验收清单](im-test-push-acceptance-checklist.md) · [历史验收记录](voip-acceptance.md#2026-11-20-按空间配置后的回归)
+两套函数共用云空间。测试会议登记、邀请和定时清理使用私有集合 `nuwax-meeting-push-test`，生产使用 `nuwax-meeting-push`。先为测试集合应用 schema 和索引，再单独上传 `push-send-test`。[IM 部署配置](im-test-push-handoff.md) · [验收清单](im-test-push-acceptance-checklist.md) · [历史验收记录](voip-acceptance.md#2026-11-20-按空间配置后的回归)
 
 ## 2. 后端要做的事（按优先级）
 
@@ -105,9 +105,9 @@ POST /api/instant-message/devices
 判定为离线（用户所有设备均无活跃 WS 连接）时，调用本实例的 `IM_UNIPUSH_URL`。以下为测试环境示例。
 
 ```http
-POST https://env-00jy72x2l4nj.dev-hz.cloudbasefunction.cn/push-send-test
+POST https://env-00jy6ydc5dxi.dev-hz.cloudbasefunction.cn/push-send-test
 Content-Type: application/json
-X-Push-Sign: <测试空间的 PUSH_SIGN_KEY>
+X-Push-Sign: <push-send-test 的 PUSH_SIGN_KEY>
 ```
 
 ```json

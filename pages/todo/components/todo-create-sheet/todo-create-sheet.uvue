@@ -27,15 +27,18 @@
         :scroll-with-animation="true"
         :style="scrollStyle"
       >
-        <!-- 待办内容 -->
+        <!-- 待办内容：右下角叠字数，口径同 textarea show-count -->
         <text class="todo-create__label">{{ t("Mobile.Discover.todoContent") }}</text>
-        <textarea
-          class="todo-create__textarea"
-          v-model="content"
-          :maxlength="500"
-          :placeholder="t('Mobile.Discover.todoContentPlaceholder')"
-          placeholder-style="color: #c9cdd4; font-size: 15px;"
-        />
+        <view class="todo-create__textarea-wrap">
+          <textarea
+            class="todo-create__textarea"
+            v-model="content"
+            :maxlength="CONTENT_MAX_LENGTH"
+            :placeholder="t('Mobile.Discover.todoContentPlaceholder')"
+            placeholder-style="color: #c9cdd4; font-size: 15px;"
+          />
+          <text class="todo-create__textarea-count">{{ content.length }}/{{ CONTENT_MAX_LENGTH }}</text>
+        </view>
 
         <!-- 负责人：多人叠头像，单人芯片，无人时是添加入口 -->
         <view class="todo-create__label-row todo-create__label-row--spaced">
@@ -238,6 +241,7 @@
   import { apiCalendarCreate } from "@/servers/calendar/calendar.uts";
   import { CalendarEventCreateDto, CalendarExtraField, CalendarParticipantReq } from "@/types/interfaces/calendar";
   import { CalendarCategoryEnum, CalendarCompleteModeEnum, CalendarParticipantRoleEnum, CalendarRemindTypeEnum } from "@/types/enums/calendar";
+  import { localDateTimeToEpochMsText } from "@/utils/calendarTime";
   import { getCachedMyInfo } from "@/utils/im/myInfoCache";
   import { getMyUserIdSync } from "@/utils/imNoticeBar";
   import { TodoAssignee, getTodoAssignees, getTodoCompleteMode, setTodoAssignees, setTodoCompleteMode } from "../todo-assignee-draft.uts";
@@ -270,13 +274,16 @@
   const sheetHeight = ref<string>("92%");
   const scrollStyle = ref<string>("");
   const fieldScrollTop = ref<number>(0);
+  /** 待办内容最大字数（与 textarea maxlength、右下角计数一致）。 */
+  const CONTENT_MAX_LENGTH = 1000;
   const content = ref<string>("");
   const dueDate = ref<string>("");
   const dueTime = ref<string>("");
   const priority = ref<string>("mid");
   const completeMode = ref<string>("single");
   const completeRatio = ref<string>("50");
-  const remind = ref<string>("due");
+  /** 提醒策略：空=不选（不提醒），due=到期提醒，early=提前多次。可再次点选中项清除。 */
+  const remind = ref<string>("");
   /** 提前多次提醒：提前量、间隔，单位为 minute / hour。 */
   const remindLead = ref<string>("15");
   const remindLeadUnit = ref<string>("minute");
@@ -346,7 +353,7 @@
     priority.value = "mid";
     completeMode.value = "single";
     completeRatio.value = "50";
-    remind.value = "due";
+    remind.value = "";
     remindLead.value = "15";
     remindLeadUnit.value = "minute";
     remindEvery.value = "30";
@@ -691,7 +698,12 @@
     }
   }
 
+  /** 点已选项则清空，回到「不提醒」。 */
   function setRemind(value: string): void {
+    if (remind.value == value) {
+      remind.value = "";
+      return;
+    }
     remind.value = value;
   }
 
@@ -865,30 +877,41 @@
     dto.participants = buildParticipants();
     dto.inviteGroupConvIds = buildInviteGroupConvIds();
     dto.extraFields = buildExtraFields();
-    dto.remindEnabled = true;
     if (completeMode.value == "ratio") {
       const ratio = parseDigits(completeRatio.value);
       dto.completeRatio = ratio < 0 || ratio > 100 ? 50 : ratio;
     }
-    // 待办只提交截止时间 endTime，不传 startTime，也不做开始/结束先后校验
+    // 待办只提交截止时间 endTime（epoch 毫秒），不传 startTime，也不做开始/结束先后校验
     const due = dueDate.value.trim();
     if (due.length == 10) {
       const time = dueTime.value.trim();
       if (time.length >= 4) {
         dto.allDay = false;
-        dto.endTime = `${due}T${time}:00`;
+        const clock = time.length == 5 ? `${time}:00` : time;
+        const endMs = localDateTimeToEpochMsText(due, clock);
+        if (endMs.length > 0) {
+          dto.endTime = endMs;
+        }
       } else {
         dto.allDay = true;
-        dto.endTime = `${due}T23:59:59`;
+        const endMs = localDateTimeToEpochMsText(due, "23:59:59");
+        if (endMs.length > 0) {
+          dto.endTime = endMs;
+        }
       }
     }
     if (remind.value == "early") {
+      dto.remindEnabled = true;
       dto.remindType = `${CalendarRemindTypeEnum.REPEAT}`;
       dto.remindBeforeMinutes = toMinutes(remindLead.value, remindLeadUnit.value, 15);
       dto.remindIntervalMinutes = toMinutes(remindEvery.value, remindEveryUnit.value, 30);
-    } else {
+    } else if (remind.value == "due") {
+      dto.remindEnabled = true;
       dto.remindType = `${CalendarRemindTypeEnum.ONCE}`;
       dto.remindBeforeMinutes = 0;
+    } else {
+      // 未选提醒策略：不提醒，详情页展示「不提醒」
+      dto.remindEnabled = false;
     }
     return dto;
   }
@@ -1016,14 +1039,29 @@
     flex: 1;
   }
 
+  .todo-create__textarea-wrap {
+    position: relative;
+  }
+
+  /* 底 padding 留给右下角字数，避免正文盖住计数 */
   .todo-create__textarea {
     width: 100%;
-    height: 72px;
-    padding: 12px 14px;
+    height: 88px;
+    padding: 12px 14px 24px;
     background-color: #f5f6f8;
     border-radius: 12px;
     font-size: 15px;
     color: #1f2329;
+    box-sizing: border-box;
+  }
+
+  .todo-create__textarea-count {
+    position: absolute;
+    right: 14px;
+    bottom: 8px;
+    font-size: 12px;
+    line-height: 16px;
+    color: #c9cdd4;
   }
 
   .todo-create__assignee-wrap {

@@ -3,8 +3,10 @@ import { createRequire } from 'node:module';
 import { describe, expect, it, vi } from 'vitest';
 import { getMeetingInviteCloudUrl, getImPushEnvironment } from '../../constants/config.uts';
 
-const { handleMeetingRequest, readMeetingRequest } = createRequire(import.meta.url)('../../uniCloud-alipay/cloudfunctions/push-send-test/meeting.js');
-const space = 'env-00jy72x2l4nj';
+const require = createRequire(import.meta.url);
+const { handleMeetingRequest, readMeetingRequest } = require('../../uniCloud-alipay/cloudfunctions/push-send-test/meeting.js');
+const { handleMeetingRequest: handleProductionMeetingRequest } = require('../../uniCloud-alipay/cloudfunctions/push-send/meeting.js');
+const sharedSpace = 'env-00jy6ydc5dxi';
 const callee = '9223372036854775806';
 const denied = '9223372036854775807';
 const caller = '9223372036854775805';
@@ -13,6 +15,8 @@ const device = { cid: 'one-iphone', registrationId: 'cb67ff9e-54ee-44ef-a6c0-601
 
 function fixture() {
   const data = new Map<string, Record<string, unknown>>();
+  const productionData = new Map<string, Record<string, unknown>>();
+  const collections = new Map([['nuwax-meeting-push-test', data], ['nuwax-meeting-push', productionData]]);
   const key = (raw: string) => createHash('sha256').update(raw).digest('hex').slice(0, 32);
   const users = new Map<string, string>([['sender', caller], ['recipient', callee], ['uninvited', denied]]);
   const sent = vi.fn().mockResolvedValue({ errCode: 0 });
@@ -27,35 +31,41 @@ function fixture() {
     return { status: 200, data: '{"code":"0000","data":{"inviteId":"' + inviteId + '","invitedUserIds":[' +
       callee + '],"rejectedUserIds":[' + denied + '],"sentAt":' + Date.now() + ',"targetDevices":0}}' };
   });
-  const collection = {
-    doc: (key: string) => ({
-      get: async () => ({ data: data.has(key) ? [data.get(key)] : [] }),
-      set: async (row: Record<string, unknown>) => { data.set(key, structuredClone(row)); },
-      remove: async () => { data.delete(key); },
-    }),
-    where: (query: Record<string, unknown>) => ({
-      orderBy: () => ({ limit: () => ({ get: async () => ({
-        data: [...data.values()].filter(row => row.kind === query.kind && row.tenant === query.tenant && row.actor === query.actor),
-      }) }) }),
-    }),
+  const collection = (name: string) => {
+    const rows = collections.get(name);
+    if (!rows) throw new Error('Unexpected collection: ' + name);
+    return {
+      doc: (key: string) => ({
+        get: async () => ({ data: rows.has(key) ? [rows.get(key)] : [] }),
+        set: async (row: Record<string, unknown>) => { rows.set(key, structuredClone(row)); },
+        remove: async () => { rows.delete(key); },
+      }),
+      where: (query: Record<string, unknown>) => ({
+        orderBy: () => ({ limit: () => ({ get: async () => ({
+          data: [...rows.values()].filter(row => row.kind === query.kind && row.tenant === query.tenant && row.actor === query.actor),
+        }) }) }),
+      }),
+    };
   };
   const database = {
     command: { gt: (value: number) => value },
-    collection: () => collection,
-    startTransaction: async () => ({ collection: () => collection, commit: async () => {}, rollback: async () => {} }),
+    collection,
+    startTransaction: async () => ({ collection, commit: async () => {}, rollback: async () => {} }),
   };
   const provider = { request: vi.fn().mockResolvedValue({ errCode: 0 }) };
   const cloud = { httpclient: { request }, database: () => database };
-  const doRequest = (token: string, body: Record<string, unknown>, spaceId = space) =>
-    handleMeetingRequest(cloud, provider, {}, { headers: { authorization: 'Bearer ' + token } }, body, spaceId, sent);
-  return { request, doRequest, data, key, sent, provider, users };
+  const doRequest = (token: string, body: Record<string, unknown>) =>
+    handleMeetingRequest(cloud, provider, {}, { headers: { authorization: 'Bearer ' + token } }, body, sent);
+  const doProductionRequest = (token: string, body: Record<string, unknown>) =>
+    handleProductionMeetingRequest(cloud, provider, {}, { headers: { authorization: 'Bearer ' + token } }, body, sharedSpace, sent);
+  return { request, doRequest, doProductionRequest, data, productionData, key, sent, provider, users };
 }
 
 describe('App meeting invitation cloud entry', () => {
-  it('uses the test cloud only for the test origin and production for other domains', () => {
+  it('uses separate function paths on the shared cloud for test and production', () => {
     const test = 'https://testagent.xspaceagi.com';
     expect(getImPushEnvironment(test)).toBe('test');
-    expect(getMeetingInviteCloudUrl(test)).toBe('https://env-00jy72x2l4nj.dev-hz.cloudbasefunction.cn/push-send-test');
+    expect(getMeetingInviteCloudUrl(test)).toBe('https://env-00jy6ydc5dxi.dev-hz.cloudbasefunction.cn/push-send-test');
     for (const origin of ['https://agent.nuwax.com', 'https://company.example']) {
       expect(getImPushEnvironment(origin)).toBe('production');
       expect(getMeetingInviteCloudUrl(origin)).toBe('https://env-00jy6ydc5dxi.dev-hz.cloudbasefunction.cn/push-send');
@@ -63,16 +73,16 @@ describe('App meeting invitation cloud entry', () => {
     expect(getMeetingInviteCloudUrl('')).toBe('');
   });
 
-  it('requires a login and routes each cloud space to its own IM origin', async () => {
-    const { doRequest, request } = fixture();
+  it('requires a login and routes each function to its own IM origin', async () => {
+    const { doRequest, doProductionRequest, request } = fixture();
     const body = { meetingAction: 'send' };
     expect(readMeetingRequest({ httpMethod: 'POST', body: JSON.stringify(body) })).toEqual(body);
     expect(readMeetingRequest({ httpMethod: 'POST', body: '{"type":"voip"}' })).toBeNull();
     expect(readMeetingRequest({ body: JSON.stringify(body) })).toBeNull();
-    vi.stubEnv('NUWAX_IM_ORIGIN', '');
+    vi.stubEnv('NUWAX_IM_ORIGIN', 'https://agent.nuwax.com');
     try {
       expect((await doRequest('random', body)).errCode).toBe(401);
-      expect((await doRequest('random', body, 'env-00jy6ydc5dxi')).errCode).toBe(401);
+      expect((await doProductionRequest('random', body)).errCode).toBe(401);
       expect(request.mock.calls.map(([url]) => url)).toEqual([
         'https://testagent.xspaceagi.com/api/instant-message/users/me',
         'https://agent.nuwax.com/api/instant-message/users/me',
@@ -80,6 +90,19 @@ describe('App meeting invitation cloud entry', () => {
     } finally {
       vi.unstubAllEnvs();
     }
+  });
+
+  it('keeps meeting device records independent for the same tenant and CID', async () => {
+    const { doRequest, doProductionRequest, data, productionData, key } = fixture();
+    const route = { cid: 'shared-cid', platform: 'harmonyos', meetingAction: 'bind' };
+    const record = key(tenant + ':device:' + route.cid);
+    expect((await doProductionRequest('sender', route)).data.registered).toBe(true);
+    expect((await doRequest('recipient', route)).data.registered).toBe(true);
+    expect(productionData.get(record)?.actor).toBe(caller);
+    expect(data.get(record)?.actor).toBe(callee);
+    expect((await doRequest('recipient', { ...route, meetingAction: 'unbind' })).data.registered).toBe(false);
+    expect(data.has(record)).toBe(false);
+    expect(productionData.get(record)?.actor).toBe(caller);
   });
 
   it('binds the iPhone only after proof arrives through the destination CID', async () => {

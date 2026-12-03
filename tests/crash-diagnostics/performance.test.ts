@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import {
+  configureDiagnosticFrameScheduler,
   createListDiagnosticPerformance,
   finishDiagnosticTabResponse,
   startDiagnosticTabResponse,
@@ -44,8 +45,7 @@ afterEach(() => vi.restoreAllMocks());
 function listFixture(route = message) {
   let nextId = 0;
   const frames = new Map<number, (time: number) => void>();
-  const list = createListDiagnosticPerformance(
-    route,
+  configureDiagnosticFrameScheduler(
     (callback) => {
       const id = ++nextId;
       frames.set(id, callback);
@@ -53,6 +53,7 @@ function listFixture(route = message) {
     },
     (id) => { frames.delete(id); },
   );
+  const list = createListDiagnosticPerformance(route);
   return {
     list,
     frames,

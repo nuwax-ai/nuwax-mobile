@@ -5,6 +5,7 @@ import { runInNewContext } from 'node:vm';
 import { describe, expect, it, vi } from 'vitest';
 
 const latestEntry = resolve(import.meta.dirname, '../../uniCloud-alipay/cloudfunctions/push-send-test/index.js');
+const productionEntry = resolve(import.meta.dirname, '../../uniCloud-alipay/cloudfunctions/push-send/index.js');
 const backupEntry = resolve(import.meta.dirname, '../../backups/unicloud/push-send/v1.3.7/index.js');
 const entries = [backupEntry, latestEntry] as const;
 const { prepareVoip } = createRequire(latestEntry)('./voip');
@@ -48,7 +49,7 @@ const notificationOnlyTransports = [
   ['android-fcm', 'fcm'],
 ] as const;
 
-function load(entry = latestEntry, env: Record<string, string> = {}, spaceId = 'env-00jy72x2l4nj') {
+function load(entry = latestEntry, env: Record<string, string> = {}) {
   const send = vi.fn().mockResolvedValue({ errCode: 0, data: { accepted: true } });
   const request = vi.fn().mockResolvedValue({ errCode: 0, data: { accepted: true } });
   const manager = { sendMessage: send, request };
@@ -59,10 +60,9 @@ function load(entry = latestEntry, env: Record<string, string> = {}, spaceId = '
     process: { env: { PUSH_SIGN_KEY: 'fixture-only-sign', ...env } },
     uniCloud: { database, getPushManager: () => manager }, console: { log, error() {} } });
   return { send, request, manager, database, log,
-    // The deployed space decides the business environment written into native pushes.
-    call: (body: any, sign = 'fixture-only-sign') => module.exports.main(
-      { headers: { 'x-push-sign': sign }, body: JSON.stringify(body) },
-      { SPACEINFO: { spaceId } }) };
+    call: (body: any, sign = 'fixture-only-sign', header = 'x-push-sign') => module.exports.main(
+      { headers: { [header]: sign }, body: JSON.stringify(body) },
+      { SPACEINFO: { spaceId: 'env-00jy6ydc5dxi' } }) };
 }
 
 describe('native call delivery', () => {
@@ -73,6 +73,19 @@ describe('native call delivery', () => {
     push_clientid: cid, title: 'Nuwax', content: 'call',
     callRoute: { cid, platform: 'ios', transport: 'ios-voip', environment: 'development', registrationId },
     payload: { ...locator, callId: 'same-call', calleeId: 'bob', convType: 1, mediaType: 'audio', expiresAt },
+  });
+
+  it('checks each function’s own sending key in the shared space', async () => {
+    const test = load(latestEntry, { PUSH_SIGN_KEY: 'test-sign' });
+    const production = load(productionEntry, { PUSH_SIGN_KEY: 'production-sign' });
+    expect((await test.call({}, 'production-sign')).errCode).toBe(401);
+    expect((await production.call({}, 'test-sign')).errCode).toBe(401);
+    expect((await test.call({}, 'test-sign')).errCode).toBe(400);
+    expect((await test.call({}, 'test-sign', 'X-push-sign')).errCode).toBe(400);
+    expect((await test.call({}, 'test-sign', 'undefined')).errCode).toBe(401);
+    expect((await production.call({}, 'production-sign')).errCode).toBe(400);
+    expect(test.send).not.toHaveBeenCalled();
+    expect(production.send).not.toHaveBeenCalled();
   });
 
   it('uses each iOS registration from the IM batch and keeps other recipients on their existing routes', async () => {
@@ -162,7 +175,7 @@ describe('native call delivery', () => {
     expect(args.settings).not.toHaveProperty('strategy');
   });
 
-  it('sends one Huawei HarmonyOS VoIP request through the dedicated vendor channel', async () => {
+  it('uses the HarmonyOS test marker for push-send-test in the shared space', async () => {
     const { call, send, request } = load();
     const { payload, ...body } = makeBody();
     const invitation = { ...body, push_clientid: [cid],
@@ -187,8 +200,8 @@ describe('native call delivery', () => {
     expect(request.mock.calls[1][0].requestData.request_id).toBe(args.requestData.request_id);
   });
 
-  it('drops the HarmonyOS test marker outside the test space', async () => {
-    const { call, request } = load(latestEntry, {}, 'env-production-space');
+  it('omits the HarmonyOS test marker for push-send in the shared space', async () => {
+    const { call, request } = load(productionEntry);
     const { payload, ...body } = makeBody();
     await call({ ...body, push_clientid: [cid],
       callRoute: { cid, platform: 'harmonyos', transport: 'harmony-huawei' },

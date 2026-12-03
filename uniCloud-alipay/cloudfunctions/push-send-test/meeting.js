@@ -4,20 +4,13 @@ const { createHash, randomBytes } = require('crypto')
 const { androidCallRouteForCid, iosCallRouteForCid, prepareNativeVoip, withSenderAvatar } = require('./voip')
 
 const { meetingStore } = require('./meeting-store')
-const TEST_SPACE = 'env-00jy72x2l4nj'
-exports.TEST_SPACE = TEST_SPACE
-// 会议接口去调哪套 IM 必须与部署空间一致：测试空间 → 测试 IM，其它（生产）→ 生产 IM。
-// ★不能用单一测试域名：整包拷到生产空间后，生产用户的 Bearer 会被发到测试 IM。
-// NUWAX_IM_ORIGIN 可显式覆盖（企业/私有化部署时指向自己的 IM 站点）。
+// push-send-test 与 push-send 可同空间部署。测试 App 的 Bearer 只交给测试 IM。
 const TEST_IM_ORIGIN = 'https://testagent.xspaceagi.com'
-const PROD_IM_ORIGIN = 'https://agent.nuwax.com'
-const imOriginFor = spaceId => process.env.NUWAX_IM_ORIGIN ||
-  (spaceId === TEST_SPACE ? TEST_IM_ORIGIN : PROD_IM_ORIGIN)
-// APNs 业务环境：生产空间固定 production（不接受 development，dev 签名包不应连生产）；
-// 测试空间默认 development，仍可用 NUWAX_VOIP_IOS_APNS_ENVIRONMENT 覆盖（如 TestFlight 生产签名包）。
-const apnsEnvironmentFor = (config, spaceId) => spaceId === TEST_SPACE
-  ? (config.NUWAX_VOIP_IOS_APNS_ENVIRONMENT || 'development')
-  : 'production'
+const PUSH_ENVIRONMENT = 'test'
+exports.PUSH_ENVIRONMENT = PUSH_ENVIRONMENT
+// 测试函数默认用 development，TestFlight 生产签名包可通过函数环境变量覆盖。
+const apnsEnvironmentFor = config => config.NUWAX_VOIP_IOS_APNS_ENVIRONMENT || 'development'
+exports.apnsEnvironmentFor = apnsEnvironmentFor
 const INVITE_TTL = 60_000
 const BINDING_TTL = 30 * 24 * 60 * 60_000
 const id = value => typeof value === 'string' && /^[1-9][0-9]{0,18}$/.test(value) && BigInt(value) <= 9223372036854775807n
@@ -28,10 +21,6 @@ const registrationPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/
 // Devices register their own CID and are trusted after the push challenge below. iOS also
 // pins the PushKit registration/environment because APNs routing depends on it.
 const ROUTE_PLATFORMS = new Set(['ios', 'android', 'harmonyos'])
-// The deployed space decides the business environment written into native ring payloads
-// (the client drops pushes from the other one). Test space → `test`, anything else → `production`,
-// so copying this function to the production space needs no extra configuration.
-const pushEnvironmentFor = spaceId => spaceId === TEST_SPACE ? 'test' : 'production'
 const hash = value => createHash('sha256').update(value).digest('hex')
 const ok = data => ({ code: '0000', data })
 const error = (errCode, errMsg) => ({ errCode, errMsg })
@@ -311,34 +300,31 @@ async function receiveMeeting(cloud, store, tenant, actor, authorization, origin
     JSON.stringify({ inviteId: body.inviteId, roomName: invitation.roomName }))
 }
 
-exports.handleMeetingRequest = async function (cloud, push, config, event, body, spaceId, send) {
-  // 会议邀请端点默认在所有部署空间开放（测试 + 生产）。紧急关闭：NUWAX_MEETING_INVITE_ENABLED=0
-  // （环境变量改完必须重新上传函数才生效）。IM 站点按空间选择，见 imOriginFor。
+exports.handleMeetingRequest = async function (cloud, push, config, event, body, send) {
+  // 测试会议邀请默认开放，可通过 NUWAX_MEETING_INVITE_ENABLED=0 关闭。
   if (config.NUWAX_MEETING_INVITE_ENABLED === '0') return error(503, 'Meeting invitations disabled')
   if (body.meetingAction === 'capabilities') return ok({ enabled: true })
   const headers = event.headers || {}
   const authorization = headers.authorization || headers.Authorization
   if (typeof authorization !== 'string' || !/^Bearer [^\s]{1,8192}$/i.test(authorization)) return error(401, 'Authentication required')
-  const imOrigin = imOriginFor(spaceId)
   try {
-    const identity = await callIm(imOrigin, cloud, authorization, '/users/me')
+    const identity = await callIm(TEST_IM_ORIGIN, cloud, authorization, '/users/me')
     if (identity.code !== '0000') return identity
     const actor = String(identity.data?.userId ?? '')
     const tenant = String(identity.data?.tenantId ?? '')
     if (!id(actor) || !id(tenant)) return error(403, 'Invalid IM identity')
-    const environment = apnsEnvironmentFor(config, spaceId)
-    const pushEnvironment = pushEnvironmentFor(spaceId)
+    const environment = apnsEnvironmentFor(config)
     const store = meetingStore(cloud)
     switch (body.meetingAction) {
       case 'bind':
       case 'confirm':
       case 'unbind':
-        return await bindDevice(store, push, tenant, actor, body, environment, pushEnvironment)
+        return await bindDevice(store, push, tenant, actor, body, environment, PUSH_ENVIRONMENT)
       case 'send':
-        return await sendMeeting(cloud, store, tenant, actor, identity.data, authorization, imOrigin, body, send, environment, push, pushEnvironment)
+        return await sendMeeting(cloud, store, tenant, actor, identity.data, authorization, TEST_IM_ORIGIN, body, send, environment, push, PUSH_ENVIRONMENT)
       case 'lookup':
       case 'handled':
-        return await receiveMeeting(cloud, store, tenant, actor, authorization, imOrigin, body)
+        return await receiveMeeting(cloud, store, tenant, actor, authorization, TEST_IM_ORIGIN, body)
       default:
         return error(400, 'Unknown meeting action')
     }

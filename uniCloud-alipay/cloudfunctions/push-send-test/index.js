@@ -1,7 +1,7 @@
 'use strict';
 
 const crypto = require('crypto')
-const { readMeetingRequest, handleMeetingRequest, TEST_SPACE } = require('./meeting')
+const { readMeetingRequest, handleMeetingRequest, PUSH_ENVIRONMENT, apnsEnvironmentFor } = require('./meeting')
 const { meetingStore } = require('./meeting-store')
 const { MAX_PAYLOAD, callTargetCids, androidCallRouteForCid, iosCallRouteForCid, prepareVoip, prepareNativeVoip, prepareVoipScene, prepareMeetingRingInvitation, prepareMeetingSignal } = require('./voip')
 
@@ -39,9 +39,6 @@ const CALL_CATEGORY = { harmony: 'VOIP', huawei: 'VOIP' }
 //   小米 /extra.channel_id 是「小米后台申请的通知类别 id」，与端上渠道名不是一回事，
 //   单独在下面的 XIAOMI_CHANNEL 里维护（含模板 id）。
 const VOIP_CHANNEL = 'nuwax-voip-incoming-v2'
-// 业务环境与鸿蒙测试消息标记都由**部署空间**决定（测试空间 → test/带标记，生产空间 → production/不带），
-// 这样把本函数整包拷到生产空间时不需要再配任何环境变量。
-const isTestSpace = spaceId => spaceId === TEST_SPACE
 
 // ==================== 小米通知类别 + 模板（自分类） ====================
 //
@@ -54,10 +51,26 @@ const isTestSpace = spaceId => spaceId === TEST_SPACE
 //   **小米后台申请的「通知类别 id」**，不是端上 Android NotificationChannel 名称。
 // ★只作用于通知类消息：本文件里走得着的是 sendOrdinaryPush；原生来电走传输/自定义通道，不经过它。
 const XIAOMI_CHANNEL = {
-  IM_P2P: { channelId: '166613', templateId: 'P29264', kind: 'chat' },   // 单聊 ${sender}$ 发来一条消息 / ${content}$
-  IM_GROUP: { channelId: '166614', templateId: 'P29265', kind: 'chat' }, // 群聊 ${sender}$ 在群聊中发来消息 / ${content}$
-  VOIP: { channelId: '167958', templateId: 'P29266', kind: 'voip' }      // 通话 ${caller}$ 邀请你通话
+  // 单聊 ${sender}$ 发来一条消息 / ${content}$
+  IM_P2P: { channelId: '166613', templateId: 'P29264', kind: 'p2p', titleSuffix: ' 发来一条消息' },
+  // 群聊 ${sender}$ 在群聊中发来消息 / ${content}$
+  IM_GROUP: { channelId: '166614', templateId: 'P29265', kind: 'group', titleSuffix: ' 在群聊中发来消息' },
+  // 通话 ${caller}$ 邀请你通话 / 点击接听
+  VOIP: { channelId: '167958', templateId: 'P29266', kind: 'voip', titleSuffix: ' 邀请你通话' }
 }
+
+// ★小米模板不仅校验 template_params，还会对最终下发的标题/内容做结构校验：
+//   标题或内容里必须出现后台申请模板时填的固定文案，否则整条返回
+//   10042「文案与模板结构不匹配」并拒收（校验顺序：标题 → 内容）。
+//   2026-12-02 用 OpenAPI 实测：
+//     title=「测试」                                  → missing fixed segment: 发来一条消息
+//     title=「产品群」      + 群聊 channel             → missing fixed segment: 在群聊中发来消息
+//     title=「张三 邀请你通话」、content=「语音通话」 → missing fixed segment: 点击接听
+//     title=「张三 邀请你通话」、content=「点击接听」 → ok
+//   所以模板通道的文案必须由云端补齐固定片段；后端只传昵称/正文。
+// ★标题是 uni-push sendMessage 的全局参数，个推没有按厂商覆盖标题的能力，
+//   因此这里的改写会同时作用于华为/荣耀/vivo/OPPO/鸿蒙/iOS 通道。
+const VOIP_CONTENT_SEGMENT = '点击接听'
 
 /** 按消息类型选小米通知类别；会议卡片同样是「邀请你通话」的模板。 */
 function resolveXiaomiChannel(body, payload) {
@@ -70,26 +83,60 @@ function resolveXiaomiChannel(body, payload) {
   return XIAOMI_CHANNEL.IM_P2P
 }
 
-/** 小米模板变量：聊天用 sender(昵称=title) + content(正文)；通话/会议只有 caller。 */
-function buildXiaomiTemplateParams(channel, title, content) {
-  if (!channel) return null
-  if (channel.kind === 'voip') return { caller: title }
-  return { sender: title, content: content }
+/** 模板变量值：小米要求 1~128 字符、非纯空格、不支持 emoji/特殊符号（\p{So}）。 */
+function sanitizeTemplateValue(value, fallback) {
+  const s = String(value == null ? '' : value).replace(/\p{So}/gu, '').trim()
+  const clipped = Array.from(s).slice(0, 128).join('')
+  return clipped.length > 0 ? clipped : fallback
 }
 
-/** 小米通知类别 + 模板 → 个推 options.android.XM（与角标/通话渠道用 mergeOptions 合并）。 */
-function buildXiaomiChannelOptions(channel, title, content) {
+/** 小米模板变量：必须与模板预配置的变量名一致（单聊/群聊 sender+content，通话 caller）。 */
+function buildXiaomiTemplateParams(channel, sender, content) {
   if (!channel) return null
-  const params = buildXiaomiTemplateParams(channel, title, content)
-  return {
-    android: {
-      XM: {
-        '/extra/channel_id': String(channel.channelId),
-        '/extra/template_id': String(channel.templateId),
-        '/extra/template_params': JSON.stringify(params)
-      }
-    }
+  const name = sanitizeTemplateValue(sender, '用户')
+  if (channel.kind === 'voip') return { caller: name }
+  return { sender: name, content: sanitizeTemplateValue(content, '新消息') }
+}
+
+/** 小米通知类别 + 模板 → 个推 options.android.XM（与角标/通话渠道用 mergeOptions 合并）。
+ * ★键名必须是点号形式：`/extra.channel_id`、`/extra.template_id`、`/extra.template_param`。
+ *   写成斜杠路径 `/extra/channel_id` 会被当成不存在的键，值不会进小米的 extra，
+ *   结果就是小米返回 27001 invalid channel info（2026-12-02 实测踩坑）。
+ *   template_param 是单数，值是模板变量的 JSON 字符串。
+ */
+function buildXiaomiChannelOptions(channel, sender, content) {
+  if (!channel) return null
+  const xm = {
+    '/extra.channel_id': String(channel.channelId),
+    '/extra.template_id': String(channel.templateId)
   }
+  const params = buildXiaomiTemplateParams(channel, sender, content)
+  if (params != null) xm['/extra.template_param'] = JSON.stringify(params)
+  return { android: { XM: xm } }
+}
+
+/** 群聊标题原本是群名，模板变量语义是发送者；payload 没带昵称时退回原标题。 */
+function templateSenderName(body, payload, fallback) {
+  const p = payload && typeof payload === 'object' ? payload : {}
+  const raw = body && body.payload && typeof body.payload === 'object' ? body.payload : {}
+  const name = p.senderName || raw.senderName || p.displayName || raw.displayName
+  return typeof name === 'string' && name.trim() ? name.trim() : fallback
+}
+
+/** 标题尾部补模板固定文案；超长时先裁昵称，保证固定片段不被省略号吃掉。 */
+function templatedTitle(rawTitle, channel) {
+  const base = clip(rawTitle, MAX_TITLE)
+  const suffix = channel && channel.titleSuffix
+  if (!suffix || base.indexOf(suffix.trim()) >= 0) return base
+  return clip(base, Math.max(1, MAX_TITLE - Array.from(suffix).length)) + suffix
+}
+
+/** 通话模板要求内容含「点击接听」；IM 模板内容为正文，不加工。 */
+function templatedContent(rawContent, channel) {
+  const content = clip(rawContent, MAX_CONTENT)
+  if (!channel || channel.kind !== 'voip' || content.indexOf(VOIP_CONTENT_SEGMENT) >= 0) return content
+  const room = Math.max(1, MAX_CONTENT - Array.from(VOIP_CONTENT_SEGMENT).length - 1)
+  return clip(content, room) + '，' + VOIP_CONTENT_SEGMENT
 }
 
 /** 分类优先看后端信封 type：voip → VOIP，im → IM；其它类型保持原逻辑。 */
@@ -314,8 +361,8 @@ function verifySign(event) {
     return false
   }
   const headers = event.headers || {}
-  const sign = headers['x-push-sign'] || headers['X-Push-Sign'] || ''
-  if (!sign) return false
+  const sign = Object.entries(headers).find(([name]) => name.toLowerCase() === 'x-push-sign')?.[1]
+  if (typeof sign !== 'string' || !sign) return false
   const a = Buffer.from(sign)
   const b = Buffer.from(SIGN_KEY)
   return a.length === b.length && crypto.timingSafeEqual(a, b)
@@ -436,8 +483,8 @@ function meetingNoticeBody(body) {
   return { ...body, type: 'im', payload: notice, settings: { ttl: Math.max(1_000, remaining) } }
 }
 
-async function sendMeetingRing(body, route, nativeVoip, invocationId, pushEnvironment) {
-  if (route != null && nativeVoip != null) return sendNativeVoip(body, route, nativeVoip, invocationId, pushEnvironment === 'test')
+async function sendMeetingRing(body, route, nativeVoip, invocationId) {
+  if (route != null && nativeVoip != null) return sendNativeVoip(body, route, nativeVoip, invocationId)
   return sendOrdinaryPush(meetingNoticeBody(body), [body.push_clientid], null, null, invocationId)
 }
 
@@ -462,7 +509,7 @@ async function sendHuaweiRingNotice(body, cid, nativeVoip, invocationId) {
   )
 }
 
-async function sendNativeVoip(body, route, nativeVoip, invocationId, harmonyTestMessage) {
+async function sendNativeVoip(body, route, nativeVoip, invocationId) {
   const huaweiTransmission = route.transport === 'android-huawei'
   const harmony = route.transport === 'harmony-huawei'
   if ((huaweiTransmission || harmony) && typeof uniPush.request !== 'function') {
@@ -479,9 +526,7 @@ async function sendNativeVoip(body, route, nativeVoip, invocationId, harmonyTest
               payload: JSON.stringify({ extraData: JSON.stringify(nativeVoip.payload) })
             } },
             // Huawei requires the test marker while the calling entitlement is in commissioning.
-            ...(harmonyTestMessage
-              ? { options: { HW: { '/pushOptions/testMessage': true } } }
-              : {}),
+            options: { HW: { '/pushOptions/testMessage': true } },
           } }
         : { android: { ups: { transmission } } }
       // sendMessage builds ups.notification even when force_notification is false.
@@ -530,7 +575,7 @@ async function sendNativeVoip(body, route, nativeVoip, invocationId, harmonyTest
     console.log('[push-send] call transport', JSON.stringify({
       invocationId, transport: route.transport, cid: route.cid, callId: nativeVoip.payload.callId,
       requestId: nativeVoip.requestId, scene: nativeVoip.payload.scene, errCode, tasks,
-      ...(harmony ? { testMessage: harmonyTestMessage } : {}),
+      ...(harmony ? { testMessage: true } : {}),
     }))
     return { errCode, data: { requestId: nativeVoip.requestId, tasks } }
   } catch (err) {
@@ -615,7 +660,7 @@ function describeEnvelope(body, event, rawBodyLength) {
   }
 }
 
-async function handle(event, invocationId, pushEnvironment) {
+async function handle(event, invocationId) {
   if (!verifySign(event)) {
     console.error('[push-send] rejected: invalid sign')
     return { errCode: 401, errMsg: 'invalid sign' }
@@ -636,10 +681,7 @@ async function handle(event, invocationId, pushEnvironment) {
   // 顶层 type="voip" 是通话/会议的显式声明；payload.type 缺失时由云函数回填。
   body = withEnvelopeType(body)
   const iosRegistrations = body.payload?.iosVoip
-  // APNs 业务环境：生产空间固定 production；测试空间默认 development，可用环境变量覆盖。
-  const apnsEnvironment = pushEnvironment === 'test'
-    ? (process.env.NUWAX_VOIP_IOS_APNS_ENVIRONMENT || 'development')
-    : 'production'
+  const apnsEnvironment = apnsEnvironmentFor(process.env)
   const androidGetuiIds = Array.isArray(body.payload?.androidGetui)
     ? callTargetCids(body.payload.androidGetui)
     : null
@@ -697,13 +739,13 @@ async function handle(event, invocationId, pushEnvironment) {
   const harmonyRoute = body.callRoute?.transport === 'harmony-huawei'
   const harmonyMeetingEnabled = process.env.NUWAX_VOIP_HARMONY_MEETING_RING !== '0'
   const skipMeetingNativeRoute = scene?.meeting && (!meetingRinging || (harmonyRoute && !harmonyMeetingEnabled))
-  const nativeAttempt = skipMeetingNativeRoute ? null : prepareNativeVoip(body, Date.now(), pushEnvironment)
+  const nativeAttempt = skipMeetingNativeRoute ? null : prepareNativeVoip(body, Date.now(), PUSH_ENVIRONMENT)
   const nativeVoip = nativeAttempt?.error && strictCids && !harmonyRoute ? null : nativeAttempt
   if (nativeVoip) {
     if (nativeVoip.error) return { errCode: 400, errMsg: nativeVoip.error }
     if (nativeVoip.expired) return { errCode: 0, data: { skipped: true } }
     if (!body.title || !body.content) return { errCode: 400, errMsg: 'title/content required' }
-    if (!nativeVoip.notificationOnly) return sendNativeVoip(body, body.callRoute, nativeVoip, invocationId, pushEnvironment === 'test')
+    if (!nativeVoip.notificationOnly) return sendNativeVoip(body, body.callRoute, nativeVoip, invocationId)
   }
 
   const ids = strictCids
@@ -732,7 +774,7 @@ async function handle(event, invocationId, pushEnvironment) {
       if (route != null) {
         const native = prepareNativeVoip({
           ...body, push_clientid: cid, payload: invitation.payload, callRoute: route,
-        }, Date.now(), pushEnvironment)
+        }, Date.now(), PUSH_ENVIRONMENT)
         if (native?.expired) {
           results.push({ cid, transport: route.transport, skipped: true, errCode: 0 })
           continue
@@ -745,7 +787,7 @@ async function handle(event, invocationId, pushEnvironment) {
           continue
         }
         if (native != null && !native.notificationOnly) {
-          const sent = await sendNativeVoip(body, route, native, invocationId, pushEnvironment === 'test')
+          const sent = await sendNativeVoip(body, route, native, invocationId)
           results.push({ cid, delivery: 'native', transport: route.transport,
             errCode: sent.errCode, ...sent.data })
           continue
@@ -780,7 +822,7 @@ async function handle(event, invocationId, pushEnvironment) {
  *   并进补推队列（30s 起指数退避，最多 12 次）⇒ 端上就会收到同一条推送多次。
  *   所以 `[push-send] done ... ms=` 若接近或超过 3000，先怀疑超时重试，而不是云函数重发。
  */
-exports.main = async (event, context) => {
+exports.main = async event => {
   if (event?.Type === 'Timer' && event.TriggerName === 'pruneMeetingInvites') {
     try {
       await meetingStore(uniCloud).prune()
@@ -790,17 +832,15 @@ exports.main = async (event, context) => {
     }
     return
   }
-  const spaceId = context?.SPACEINFO?.spaceId
-  const pushEnvironment = isTestSpace(spaceId) ? 'test' : 'production'
   const invocationId = crypto.randomBytes(4).toString('hex')
   const startedAt = Date.now()
   let code = 'threw'
   try {
     const meeting = readMeetingRequest(event)
     const result = meeting
-      ? await handleMeetingRequest(uniCloud, uniPush, process.env, event, meeting, spaceId,
-        (body, route, native) => sendMeetingRing(body, route, native, invocationId, pushEnvironment))
-      : await handle(event, invocationId, pushEnvironment)
+      ? await handleMeetingRequest(uniCloud, uniPush, process.env, event, meeting,
+        (body, route, native) => sendMeetingRing(body, route, native, invocationId))
+      : await handle(event, invocationId)
     code = result && typeof result === 'object' ? (result.errCode ?? null) : 'invalid'
     return result
   } finally {
@@ -813,11 +853,17 @@ exports.main = async (event, context) => {
 }
 
 async function sendOrdinaryPush(body, ids, voip, meeting, invocationId) {
-  // 长度限制：厂商通道会静默截断甚至拒绝，这里先按官方上限裁好（按码点裁，不切坏 emoji）
-  const title = clip(body.title, MAX_TITLE)
-  const content = clip(body.content, MAX_CONTENT)
   // 先裁剪再塞角标：normalizePayload 超长时只保留 convId/convType，会把 badge 一起丢掉
   const payload = attachBadgeToPayload(voip?.payload ?? meeting ?? normalizePayload(body.payload), body.badge)
+  // ★小米模板通道：标题/内容必须带后台模板的固定文案，否则 10042 拒收（见 VOIP_CONTENT_SEGMENT）。
+  const xiaomiChannel = resolveXiaomiChannel(body, payload)
+  const titleSource = xiaomiChannel && xiaomiChannel.kind === 'group'
+    ? templateSenderName(body, payload, body.title)
+    : body.title
+  // 长度限制：厂商通道会静默截断甚至拒绝，先按官方上限裁好（按码点裁，不切坏 emoji）
+  // 裁剪放在模板改写内部完成，避免先裁再拼把固定片段挤掉。
+  const title = templatedTitle(titleSource, xiaomiChannel)
+  const content = templatedContent(body.content, xiaomiChannel)
   const category = ordinaryNotificationCategory(body)
   const privateInvitation = voip || payload.type === 'meeting_invite'
   // 响铃邀请的回退通知不应沿用 SDK 默认的 1 小时离线保留期。
@@ -826,11 +872,11 @@ async function sendOrdinaryPush(body, ids, voip, meeting, invocationId) {
   const vendorBadgeOptions = buildVendorBadgeOptions(body.badge)
   // 通话与会议响铃都下发电渠渠道参数；IM 消息不传 channelId。
   const channelOptions = buildChannelOptions(notificationChannel(body), category)
-  // ★小米通知类别 + 模板：缺 channel_id/template_id 会被小米 27001/10016 拒收
-  const xiaomiChannel = resolveXiaomiChannel(body, payload)
+  // ★小米通知类别 + 模板：缺 channel_id/template_id 会被小米 27001/10016 拒收；
+  //   template_param 用改写前的原始昵称/正文，变量名与模板一致。
   const sendOptions = mergeOptions(
     mergeOptions(vendorBadgeOptions, channelOptions),
-    buildXiaomiChannelOptions(xiaomiChannel, title, content)
+    buildXiaomiChannelOptions(xiaomiChannel, titleSource, body.content)
   )
 
   // 运维日志：证明「后端确实调了云函数」，并回显本次下发的关键参数

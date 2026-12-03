@@ -2,7 +2,7 @@
 
 const { createHash } = require('crypto')
 
-const COLLECTION = 'nuwax-meeting-push'
+const COLLECTION = 'nuwax-meeting-push-test'
 const documentId = key => createHash('sha256').update(key).digest('hex').slice(0, 32)
 
 function records(collection) {

@@ -18,7 +18,13 @@
         </view>
         <view v-if="people.length > 0" class="detail__people">
           <view v-for="(person, index) in people" :key="index" class="detail__person">
-            <image v-if="person.avatar.length > 0" class="detail__avatar" :src="person.avatar" mode="aspectFill" />
+            <image
+              v-if="person.avatar.length > 0"
+              class="detail__avatar"
+              :src="person.avatar"
+              mode="aspectFill"
+              @error="onPersonAvatarError(index)"
+            />
             <view v-else class="detail__avatar" :style="person.avatarStyle">
               <text class="detail__letters">{{ person.letters }}</text>
             </view>
@@ -121,7 +127,7 @@
     </view>
     <!-- 需要提交内容时，从这里打开完成弹层 -->
     <todo-complete-sheet ref="completeSheetRef" @done="onCompleteDone" />
-    <!-- 取消待办 -->
+    <!-- 更多：取消 / 删除待办 -->
     <uni-modal-popup
       ref="menuPopupRef"
       position="bottom"
@@ -135,8 +141,12 @@
     >
       <view class="menu">
         <view class="menu__group">
-          <view class="menu__item" @click="cancelTodo">
+          <view v-if="showCancelAction" class="menu__item" @click="cancelTodo">
             <text class="menu__text menu__text--danger">{{ t("Mobile.Discover.todoCancel") }}</text>
+          </view>
+          <view v-if="showCancelAction" class="menu__line"></view>
+          <view class="menu__item" @click="deleteTodo">
+            <text class="menu__text menu__text--danger">{{ t("Mobile.Discover.todoDelete") }}</text>
           </view>
         </view>
         <view class="menu__group menu__group--gap">
@@ -167,21 +177,30 @@
   // #ifndef APP
   import { openRemoteFileUrl } from "@/utils/authProtectedFileUrl.uts";
   // #endif
-  import { apiCalendarCancel, apiCalendarDetail, apiCalendarReopen } from "@/servers/calendar/calendar.uts";
-  import { apiImConvDetail, apiImSendCardMsg } from "@/servers/im.uts";
+  import { apiCalendarCancel, apiCalendarDelete, apiCalendarDetail, apiCalendarReopen } from "@/servers/calendar/calendar.uts";
+  import { apiImContacts, apiImConvDetail, apiImConvMembers, apiImSendCardMsg } from "@/servers/im.uts";
   import { generateUUID } from "@/utils/common";
   import { CalendarIdReq } from "@/types/interfaces/calendar";
   import { CalendarCompleteModeEnum, CalendarEventStatusEnum, CalendarRemindTypeEnum } from "@/types/enums/calendar";
   import { getMyUserIdSync } from "@/utils/imNoticeBar";
+  import { getCachedMyInfo } from "@/utils/im/myInfoCache";
+  import { ensureContactNameSession, getCachedContactNames } from "@/utils/im/contactNameCache";
   import TodoCompleteSheet from "./components/todo-complete-sheet/todo-complete-sheet.uvue";
   import { readTodoCompleteHint } from "./components/todo-complete-scope.uts";
   import { shortTodoFileName, todoFileIcon } from "./components/todo-file-label.uts";
 
   class TodoPerson {
+    userId: string = "";
     name: string = "";
     avatar: string = "";
     letters: string = "";
     avatarStyle: string = "";
+  }
+
+  /** 通讯录 / 群成员补全用的展示名与头像。 */
+  class PersonProfile {
+    name: string = "";
+    avatar: string = "";
   }
 
   class TodoSubmitFile {
@@ -211,6 +230,9 @@
   const spinDeg = ref<number>(0);
   let spinTimer = 0;
   let groupToken = 0;
+  let enrichToken = 0;
+  /** 详情里的创建人 userId，补全昵称时用来回写 creatorName。 */
+  let creatorUserId = "";
   const needSubmit = ref<boolean>(false);
   const requireFile = ref<boolean>(false);
   const assigneeLine = ref<string>("");
@@ -221,7 +243,7 @@
   const groupConvId = ref<string>("");
   const sendingChat = ref<boolean>(false);
   let priorityLevel = "";
-  let eventStatus = "";
+  const eventStatus = ref<string>("");
   const completeMode = ref<string>("");
   const completeScope = ref<string>("");
   const pendingNames = ref<string>("");
@@ -248,6 +270,14 @@
     return isCreator.value || isGroupAdmin.value;
   });
 
+  /** 已取消 / 已完成的待办不再展示「取消待办」。 */
+  const showCancelAction = computed((): boolean => {
+    return (
+      eventStatus.value != `${CalendarEventStatusEnum.CANCELED}` &&
+      eventStatus.value != `${CalendarEventStatusEnum.COMPLETED}`
+    );
+  });
+
   /** 只有带群会话号的待办才能发回当前群。 */
   const showSendChat = computed((): boolean => {
     return ready.value && groupConvId.value.length > 0;
@@ -270,6 +300,7 @@
     return true;
   });
 
+  /** 提交区摘要：文件数与提交人数。 */
   const submitSummary = computed((): string => {
     const fileCount = submitFiles.value.length;
     const peopleCount = submitPeople.value;
@@ -286,6 +317,7 @@
     return "";
   });
 
+  /** 底部完成按钮加载转圈样式。 */
   const spinStyle = computed((): UTSJSONObject => {
     const style = new UTSJSONObject();
     style["transform"] = `rotate(${spinDeg.value}deg)`;
@@ -295,6 +327,7 @@
     return style;
   });
 
+  /** 停止底部按钮转圈定时器。 */
   function stopSpin(): void {
     if (spinTimer != 0) {
       clearTimeout(spinTimer);
@@ -309,12 +342,18 @@
     spinTimer = setTimeout(spinTick, 800);
   };
 
+  /** 启动底部按钮转圈动画。 */
   function startSpin(): void {
     stopSpin();
     spinDeg.value = 0;
     spinTimer = setTimeout(spinTick, 16);
   }
 
+  /**
+   * 读取页面路由查询参数。
+   * @param options onLoad 入参
+   * @param key 参数名
+   */
   function readQuery(options: any | null, key: string): string {
     if (options == null) {
       return "";
@@ -327,6 +366,11 @@
     return `${raw}`.trim();
   }
 
+  /**
+   * 从 JSON 对象读字符串字段；null / undefined 字面量视为空。
+   * @param obj 源对象
+   * @param key 字段名
+   */
   function readText(obj: UTSJSONObject, key: string): string {
     const raw = obj[key];
     if (raw == null) {
@@ -339,6 +383,11 @@
     return text;
   }
 
+  /**
+   * 从 JSON 对象读布尔字段。
+   * @param obj 源对象
+   * @param key 字段名
+   */
   function readBool(obj: UTSJSONObject, key: string): boolean {
     const raw = obj[key];
     if (raw == true) {
@@ -347,6 +396,10 @@
     return raw != null && `${raw}` == "true";
   }
 
+  /**
+   * 将任意值规范为 UTSJSONObject（经 JSON 往返）。
+   * @param raw 接口 data 或嵌套对象
+   */
   function asObject(raw: any | null): UTSJSONObject | null {
     if (raw == null) {
       return null;
@@ -362,6 +415,10 @@
     }
   }
 
+  /**
+   * 同 asObject，用于参与人等嵌套行。
+   * @param raw 单行原始值
+   */
   function asJsonObject(raw: any | null): UTSJSONObject | null {
     if (raw == null) {
       return null;
@@ -428,6 +485,10 @@
     return list;
   }
 
+  /**
+   * 两位数补零。
+   * @param value 0–99 的整数
+   */
   function pad2(value: number): string {
     if (value < 10) {
       return `0${value}`;
@@ -435,10 +496,18 @@
     return `${value}`;
   }
 
+  /**
+   * 格式化为 `YYYY-MM-DD`。
+   * @param date 本地日期
+   */
   function formatDay(date: Date): string {
     return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}`;
   }
 
+  /**
+   * 从 date-time 字符串取日期段 `YYYY-MM-DD`。
+   * @param raw 接口时间字符串
+   */
   function datePart(raw: string): string {
     if (raw.length < 10) {
       return "";
@@ -446,6 +515,10 @@
     return raw.substring(0, 10);
   }
 
+  /**
+   * 从 date-time 字符串取 `HH:mm`。
+   * @param raw 接口时间字符串
+   */
   function timePart(raw: string): string {
     if (raw.length < 16) {
       return "";
@@ -457,6 +530,10 @@
     return raw.substring(11, 16);
   }
 
+  /**
+   * `YYYY-MM-DD` 转星期文案。
+   * @param day 日期字符串
+   */
   function weekdayText(day: string): string {
     const parts = day.split("-");
     if (parts.length < 3) {
@@ -491,6 +568,11 @@
     return t("Mobile.Discover.weekdaySun");
   }
 
+  /**
+   * 截止时间展示文案（今天 / 明天 / 本周星期 / 下周 / MM-DD，非全天带时分）。
+   * @param raw 接口时间
+   * @param allDay 是否全天
+   */
   function dueLabel(raw: string, allDay: boolean): string {
     const due = datePart(raw);
     if (due.length == 0) {
@@ -527,67 +609,70 @@
     return label;
   }
 
+  /** avatar 为空时，用名称首字（汉字或字母）做文字头像。 */
   function lettersOf(name: string): string {
-    let cleaned = "";
     for (let i = 0; i < name.length; i++) {
       const ch = name.charAt(i);
       if (ch != " " && ch != "\t" && ch != "　") {
-        cleaned += ch;
+        return ch;
       }
     }
-    if (cleaned.length == 0) {
-      return "#";
-    }
-    let hasCjk = false;
-    for (let i = 0; i < cleaned.length; i++) {
-      const code = cleaned.charCodeAt(i);
-      if (code != null && code > 0x2e80) {
-        hasCjk = true;
-        break;
-      }
-    }
-    if (hasCjk && cleaned.length >= 2) {
-      return cleaned.substring(cleaned.length - 2);
-    }
-    return cleaned.charAt(0);
+    return "#";
   }
 
-  function profileText(row: UTSJSONObject, key: string): string {
-    const direct = readText(row, key);
-    if (direct.length > 0) {
-      return direct;
+  /**
+   * 参与人展示名：对齐 CalendarParticipantDto（nickName / userName）。
+   */
+  function profileDisplayName(row: UTSJSONObject): string {
+    const nick = readText(row, "nickName");
+    if (nick.length > 0) {
+      return nick;
     }
-    const user = asJsonObject(row["user"]);
-    if (user == null) {
+    return readText(row, "userName");
+  }
+
+  /** 本地缓存里的展示名（通讯录备注 > 昵称索引）。 */
+  function cachedContactName(userId: string): string {
+    if (userId.length == 0) {
       return "";
     }
-    return readText(user, key);
+    ensureContactNameSession();
+    const index = getCachedContactNames();
+    if (index == null) {
+      return "";
+    }
+    const name = index.get(userId);
+    if (name == null) {
+      return "";
+    }
+    return name;
   }
 
+  /**
+   * 责任人展示名：本人显示「我」；否则 nickName → userName → 通讯录缓存 → userId。
+   * @param row 参与人行
+   * @param myId 当前用户 ID
+   */
   function displayName(row: UTSJSONObject, myId: string): string {
     const userId = readText(row, "userId");
     if (myId.length > 0 && userId == myId) {
       return t("Mobile.Discover.todoAssigneeMe");
     }
-    const name = profileText(row, "name");
-    if (name.length > 0) {
-      return name;
+    const profile = profileDisplayName(row);
+    if (profile.length > 0) {
+      return profile;
     }
-    const nick = profileText(row, "nickName");
-    if (nick.length > 0) {
-      return nick;
-    }
-    const display = profileText(row, "displayName");
-    if (display.length > 0) {
-      return display;
-    }
-    const account = profileText(row, "userName");
-    if (account.length > 0) {
-      return account;
+    const cached = cachedContactName(userId);
+    if (cached.length > 0) {
+      return cached;
     }
     return userId;
   }
 
+  /**
+   * 嵌套对象上的 name / groupName。
+   * @param raw group 或 groupConv 等嵌套值
+   */
   function nestedName(raw: any | null): string {
     const row = asJsonObject(raw);
     if (row == null) {
@@ -617,6 +702,10 @@
     return nestedName(obj["groupConv"]);
   }
 
+  /**
+   * 是否群主 / 管理员角色（兼容数字角色与枚举字符串）。
+   * @param text 角色字段
+   */
   function isAdminRole(text: string): boolean {
     return text == "2" || text == "3" || text == "ADMIN" || text == "OWNER";
   }
@@ -677,14 +766,250 @@
     }
   }
 
+  /** 参与人头像：对齐 CalendarParticipantDto 仅 avatar；缺省用首字文字头像。 */
   function displayAvatar(row: UTSJSONObject): string {
-    const avatar = profileText(row, "avatar");
-    if (avatar.length > 0) {
-      return avatar;
-    }
-    return profileText(row, "avatarUrl");
+    return readText(row, "avatar");
   }
 
+  /** 名字仍是裸 userId 时，才走通讯录 / 群成员补全展示名（不补头像）。 */
+  function needsProfileEnrich(person: TodoPerson): boolean {
+    if (person.userId.length == 0) {
+      return false;
+    }
+    const me = t("Mobile.Discover.todoAssigneeMe");
+    if (person.name == me) {
+      return false;
+    }
+    return person.name.length == 0 || person.name == person.userId;
+  }
+
+  /** 图片头像加载失败时清掉地址，回退到名称首字。 */
+  function onPersonAvatarError(index: number): void {
+    const current = people.value;
+    if (index < 0 || index >= current.length) {
+      return;
+    }
+    if (current[index].avatar.length == 0) {
+      return;
+    }
+    const next: TodoPerson[] = [];
+    for (let i = 0; i < current.length; i++) {
+      const person = new TodoPerson();
+      person.userId = current[i].userId;
+      person.name = current[i].name;
+      person.avatar = i == index ? "" : current[i].avatar;
+      person.letters = lettersOf(current[i].name);
+      person.avatarStyle = "background-image: " + avatarGradient(current[i].name) + ";";
+      next.push(person);
+    }
+    people.value = next;
+  }
+
+  /**
+   * 写入补全映射；已有有效展示名 / 头像时不覆盖。
+   * @param map userId → 资料
+   * @param userId 用户 ID
+   * @param name 展示名
+   * @param avatar 头像地址（当前补全链路可不填）
+   */
+  function putProfile(map: Map<string, PersonProfile>, userId: string, name: string, avatar: string): void {
+    if (userId.length == 0) {
+      return;
+    }
+    let row = map.get(userId);
+    if (row == null) {
+      row = new PersonProfile();
+      map.set(userId, row);
+    }
+    if (name.length > 0 && (row.name.length == 0 || row.name == userId)) {
+      row.name = name;
+    }
+    if (avatar.length > 0 && row.avatar.length == 0) {
+      row.avatar = avatar;
+    }
+  }
+
+  /**
+   * 将 IM 通讯录 items 写入补全映射（仅已互为联系人）。
+   * @param raw contacts.data.items
+   * @param map 补全映射
+   */
+  function absorbContactProfiles(raw: any | null, map: Map<string, PersonProfile>): void {
+    const rows = asRecordList(raw);
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i];
+      // IM 通讯录 status：1=已互为联系人（可用）2=对方申请待我确认（跳过）3=我已申请待对方同意（跳过）
+      const status = readText(row, "status");
+      if (status == "2" || status == "3") {
+        continue;
+      }
+      const userId = readText(row, "userId");
+      const display = readText(row, "displayName");
+      const nick = readText(row, "nickName");
+      const account = readText(row, "userName");
+      let name = display;
+      if (name.length == 0) {
+        name = nick;
+      }
+      if (name.length == 0) {
+        name = account;
+      }
+      putProfile(map, userId, name, readText(row, "avatar"));
+    }
+  }
+
+  /**
+   * 将群成员列表写入补全映射。
+   * @param raw members.data.records
+   * @param map 补全映射
+   */
+  function absorbMemberProfiles(raw: any | null, map: Map<string, PersonProfile>): void {
+    const rows = asRecordList(raw);
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i];
+      const userId = readText(row, "userId");
+      const nick = readText(row, "nickName");
+      const name = readText(row, "name");
+      const account = readText(row, "userName");
+      let display = nick;
+      if (display.length == 0) {
+        display = name;
+      }
+      if (display.length == 0) {
+        display = account;
+      }
+      putProfile(map, userId, display, readText(row, "avatar"));
+    }
+  }
+
+  /** 用补全结果刷新责任人行、创建人与完成弹窗责任人文案。 */
+  function applyEnrichedProfiles(map: Map<string, PersonProfile>): void {
+    const me = t("Mobile.Discover.todoAssigneeMe");
+    const myId = getMyUserIdSync();
+    const current = people.value;
+    const next: TodoPerson[] = [];
+    let changed = false;
+    for (let i = 0; i < current.length; i++) {
+      const person = new TodoPerson();
+      person.userId = current[i].userId;
+      person.name = current[i].name;
+      person.avatar = current[i].avatar;
+      person.letters = current[i].letters;
+      person.avatarStyle = current[i].avatarStyle;
+      const profile = map.get(person.userId);
+      if (profile != null) {
+        const keepMe = person.name == me || (myId.length > 0 && person.userId == myId);
+        // 只补展示名，不覆盖 avatar：异步补上头像地址后若加载失败，首字头像会被盖掉
+        if (!keepMe && profile.name.length > 0 && (person.name.length == 0 || person.name == person.userId)) {
+          person.name = profile.name;
+          changed = true;
+        }
+      }
+      if (person.name.length == 0 && person.userId.length > 0) {
+        person.name = person.userId;
+      }
+      person.letters = lettersOf(person.name);
+      person.avatarStyle = "background-image: " + avatarGradient(person.name) + ";";
+      next.push(person);
+    }
+    if (!changed) {
+      return;
+    }
+    people.value = next;
+    // 创建人若仍是裸 userId，用补全后的展示名替换
+    if (creatorUserId.length > 0 && creatorName.value != me) {
+      const profile = map.get(creatorUserId);
+      if (profile != null && profile.name.length > 0 && (creatorName.value.length == 0 || creatorName.value == creatorUserId)) {
+        creatorName.value = profile.name;
+      } else {
+        for (let i = 0; i < next.length; i++) {
+          if (next[i].userId == creatorUserId && next[i].name != creatorUserId && next[i].name != me) {
+            creatorName.value = next[i].name;
+            break;
+          }
+        }
+      }
+    }
+    let namesText = "";
+    for (let i = 0; i < next.length; i++) {
+      if (i > 0) {
+        namesText += "、";
+      }
+      namesText += next[i].name;
+    }
+    const params = new Map<string, string | number>();
+    params.set("names", namesText);
+    let line = translateFn("Mobile.Discover.todoCompleteAssignee", toI18nParams(params), "");
+    if (isCreator.value) {
+      line = line + " · " + t("Mobile.Discover.todoCompleteCreatorHint");
+    }
+    assigneeLine.value = line;
+  }
+
+  /**
+   * 详情接口未带齐 nickName / userName 时，用通讯录与群成员补全展示名。
+   * 头像仍只用来自详情的 avatar；缺省保持首字文字头像。
+   */
+  async function enrichAssigneeProfiles(convId: string): Promise<void> {
+    const current = people.value;
+    let need = false;
+    for (let i = 0; i < current.length; i++) {
+      if (needsProfileEnrich(current[i])) {
+        need = true;
+        break;
+      }
+    }
+    if (!need) {
+      return;
+    }
+    enrichToken = enrichToken + 1;
+    const token = enrichToken;
+    const map = new Map<string, PersonProfile>();
+    const mine = getCachedMyInfo();
+    if (mine != null && mine.userId.length > 0) {
+      putProfile(map, mine.userId, mine.displayName, "");
+    }
+    try {
+      const contactRes = await apiImContacts();
+      if (token != enrichToken) {
+        return;
+      }
+      if (apiResCode(contactRes) == SUCCESS_CODE) {
+        const dataObj = asObject(apiResData<any>(contactRes));
+        if (dataObj != null) {
+          absorbContactProfiles(dataObj["items"], map);
+        }
+      }
+    } catch (_error) {
+      // 通讯录失败时仍可尝试群成员
+    }
+    if (convId.length > 0) {
+      try {
+        const memberRes = await apiImConvMembers(convId, "");
+        if (token != enrichToken) {
+          return;
+        }
+        if (apiResCode(memberRes) == SUCCESS_CODE) {
+          const dataObj = asObject(apiResData<any>(memberRes));
+          if (dataObj != null) {
+            absorbMemberProfiles(dataObj["records"], map);
+          }
+        }
+      } catch (_error) {
+        // 群成员失败不影响已有通讯录结果
+      }
+    }
+    if (token != enrichToken) {
+      return;
+    }
+    applyEnrichedProfiles(map);
+  }
+
+  /**
+   * 从文件名或 URL 取扩展名（小写，不含点）。
+   * @param name 文件名
+   * @param url 文件地址（name 为空时回落）
+   */
   function fileExt(name: string, url: string): string {
     let source = name;
     if (source.length == 0) {
@@ -702,11 +1027,21 @@
     return source.substring(dot + 1).toLowerCase();
   }
 
+  /**
+   * 是否可走图片预览的扩展名。
+   * @param name 文件名
+   * @param url 文件地址
+   */
   function isImageFile(name: string, url: string): boolean {
     const ext = fileExt(name, url);
     return ext == "png" || ext == "jpg" || ext == "jpeg" || ext == "gif" || ext == "webp" || ext == "bmp";
   }
 
+  /**
+   * 按候选键顺序取第一个非空字段。
+   * @param row 源对象
+   * @param keys 字段名列表
+   */
   function firstField(row: UTSJSONObject, keys: string[]): string {
     for (let i = 0; i < keys.length; i++) {
       const text = readText(row, keys[i]);
@@ -717,6 +1052,10 @@
     return "";
   }
 
+  /**
+   * 是否为可解析的字节数字字符串（允许一个小数点）。
+   * @param raw 原始文本
+   */
   function isByteNumber(raw: string): boolean {
     if (raw.length == 0) {
       return false;
@@ -738,6 +1077,10 @@
     return true;
   }
 
+  /**
+   * 附件大小展示文案；数字则格式化，否则原样返回。
+   * @param row 附件行
+   */
   function fileSizeText(row: UTSJSONObject): string {
     const keys: string[] = ["fileSize", "size", "fileLength", "contentLength", "byteSize", "bytes", "length"];
     let raw = firstField(row, keys);
@@ -756,6 +1099,12 @@
     return formatFileSize(parseFloat(raw));
   }
 
+  /**
+   * 拼接提交附件副文案：提交人 · 时间 · 大小。
+   * @param owner 提交人展示名
+   * @param timeText 完成时间文案
+   * @param sizeText 文件大小文案
+   */
   function joinMeta(owner: string, timeText: string, sizeText: string): string {
     let text = owner;
     if (timeText.length > 0) {
@@ -767,6 +1116,11 @@
     return text;
   }
 
+  /**
+   * 去重追加已提交人姓名，用于提交区人数统计。
+   * @param names 已收集名单
+   * @param name 待加入姓名
+   */
   function rememberName(names: string[], name: string): void {
     if (name.length == 0) {
       return;
@@ -779,6 +1133,14 @@
     names.push(name);
   }
 
+  /**
+   * 解析 completeAttachments，追加到提交文件列表（按 URL 去重）。
+   * @param raw 附件数组
+   * @param owner 提交人展示名
+   * @param timeText 完成时间文案
+   * @param files 输出列表
+   * @param seenUrls 已收录 URL
+   */
   function appendSubmitFiles(raw: any | null, owner: string, timeText: string, files: TodoSubmitFile[], seenUrls: string[]): void {
     const rows = asRecordList(raw);
     for (let i = 0; i < rows.length; i++) {
@@ -814,6 +1176,10 @@
     }
   }
 
+  /**
+   * 预览提交附件：图片走相册，其它走文档预览页。
+   * @param file 提交文件
+   */
   function previewSubmit(file: TodoSubmitFile): void {
     if (file.url.length == 0) {
       return;
@@ -834,6 +1200,10 @@
     }
   }
 
+  /**
+   * 下载提交附件（App / H5 分支）。
+   * @param file 提交文件
+   */
   function downloadSubmit(file: TodoSubmitFile): void {
     if (file.url.length == 0) {
       return;
@@ -849,6 +1219,10 @@
     // #endif
   }
 
+  /**
+   * 重要程度文案：1 低 / 2 中 / 3 高。
+   * @param raw priority 字段
+   */
   function priorityLabel(raw: string): string {
     if (raw == "1") {
       return t("Mobile.Discover.todoPriorityLow");
@@ -862,8 +1236,64 @@
     return "";
   }
 
-  function completeLabel(raw: string): string {
+  /**
+   * 从 JSON 对象读数字；非法时返回 fallback。
+   * @param obj 源对象
+   * @param key 字段名
+   * @param fallback 默认值
+   */
+  function readNumber(obj: UTSJSONObject, key: string, fallback: number): number {
+    const raw = obj[key];
+    if (raw == null) {
+      return fallback;
+    }
+    if (typeof raw == "number") {
+      const num = raw as number;
+      if (isNaN(num)) {
+        return fallback;
+      }
+      return num;
+    }
+    const parsed = parseFloat(`${raw}`);
+    if (isNaN(parsed)) {
+      return fallback;
+    }
+    return parsed;
+  }
+
+  /** 分钟数按整小时用小时文案，否则用分钟（对齐创建时的单位选择）。 */
+  function remindDurationLabel(minutes: number): string {
+    const params = new Map<string, string | number>();
+    if (minutes > 0 && minutes % 60 == 0) {
+      params.set("n", minutes / 60);
+      return translateFn("Mobile.Discover.todoRemindDurationHour", toI18nParams(params), "");
+    }
+    params.set("n", minutes);
+    return translateFn("Mobile.Discover.todoRemindDurationMinute", toI18nParams(params), "");
+  }
+
+  /** 提前多次提醒回显：提前 1小时、每 20分钟 */
+  function earlyRemindLabel(beforeMinutes: number, intervalMinutes: number): string {
+    const before = beforeMinutes > 0 ? beforeMinutes : 15;
+    const interval = intervalMinutes > 0 ? intervalMinutes : 30;
+    const params = new Map<string, string | number>();
+    params.set("lead", remindDurationLabel(before));
+    params.set("every", remindDurationLabel(interval));
+    return translateFn("Mobile.Discover.todoRemindEarlyDetail", toI18nParams(params), "");
+  }
+
+  /**
+   * 完成模式展示文案（含按比例时的具体比值）。
+   * @param raw completeMode
+   * @param ratio completeRatio
+   */
+  function completeLabel(raw: string, ratio: number): string {
     if (raw == `${CalendarCompleteModeEnum.BY_RATIO}`) {
+      if (ratio > 0) {
+        const params = new Map<string, string | number>();
+        params.set("ratio", ratio);
+        return translateFn("Mobile.Discover.todoCompleteRatioDetail", toI18nParams(params), "");
+      }
       return t("Mobile.Discover.todoCompleteRatio");
     }
     if (raw == `${CalendarCompleteModeEnum.ALL}`) {
@@ -890,6 +1320,10 @@
     return trimmed;
   }
 
+  /**
+   * 将日历详情 data 映射到页面展示状态，并触发责任人展示名补全。
+   * @param obj CalendarEventDto 运行时对象
+   */
   function applyDetail(obj: UTSJSONObject): void {
     const myId = getMyUserIdSync();
     title.value = readText(obj, "title");
@@ -904,7 +1338,7 @@
       canComplete.value = false;
       needSubmit.value = false;
     } else if (status == `${CalendarEventStatusEnum.CANCELED}`) {
-      statusText.value = t("Mobile.Discover.todoStatusOpen");
+      statusText.value = t("Mobile.Discover.todoStatusCanceled");
       canComplete.value = false;
       needSubmit.value = false;
     } else {
@@ -917,13 +1351,18 @@
     dueText.value = dueLabel(endTime.length > 0 ? endTime : startTime, readBool(obj, "allDay"));
     priorityLevel = readText(obj, "priority");
     priorityText.value = priorityLabel(priorityLevel);
-    eventStatus = status;
-    completeText.value = completeLabel(readText(obj, "completeMode"));
+    eventStatus.value = status;
+    const modeRaw = readText(obj, "completeMode");
+    const ratioValue = Math.floor(readNumber(obj, "completeRatio", 0));
+    completeText.value = completeLabel(modeRaw, ratioValue);
     if (!readBool(obj, "remindEnabled")) {
-      remindText.value = t("Mobile.Discover.scheduleRemindNone");
-      remindMuted.value = true;
+      // 未开启提醒：详情固定展示「不提醒」
+      remindText.value = t("Mobile.Discover.todoRemindNone");
+      remindMuted.value = false;
     } else if (readText(obj, "remindType") == `${CalendarRemindTypeEnum.REPEAT}`) {
-      remindText.value = t("Mobile.Discover.todoRemindEarly");
+      const beforeMinutes = Math.floor(readNumber(obj, "remindBeforeMinutes", 0));
+      const intervalMinutes = Math.floor(readNumber(obj, "remindIntervalMinutes", 0));
+      remindText.value = earlyRemindLabel(beforeMinutes, intervalMinutes);
       remindMuted.value = false;
     } else {
       remindText.value = t("Mobile.Discover.todoRemindDue");
@@ -940,6 +1379,7 @@
     let mineDone = false;
     let mineJoined = false;
     const creatorId = readText(obj, "creatorId");
+    creatorUserId = creatorId;
     if (myId.length > 0 && creatorId == myId) {
       creator = t("Mobile.Discover.todoAssigneeMe");
     }
@@ -972,11 +1412,17 @@
         seenIds.push(userId);
       }
       const person = new TodoPerson();
+      person.userId = userId;
       person.name = displayName(row, myId);
       person.avatar = displayAvatar(row);
       person.letters = lettersOf(person.name);
       person.avatarStyle = "background-image: " + avatarGradient(person.name) + ";";
-      if (person.name.length > 0) {
+      if (person.name.length > 0 || userId.length > 0) {
+        if (person.name.length == 0) {
+          person.name = userId;
+          person.letters = lettersOf(person.name);
+          person.avatarStyle = "background-image: " + avatarGradient(person.name) + ";";
+        }
         nextPeople.push(person);
       }
       if (creator.length == 0 && userId == creatorId) {
@@ -1082,8 +1528,14 @@
     }
     assigneeLine.value = line;
     ready.value = true;
+    enrichAssigneeProfiles(groupConvId.value);
   }
 
+  /**
+   * 带单个 when 占位的 i18n 文案（群卡片截止日期等）。
+   * @param key 文案 key
+   * @param value 占位值
+   */
   function chipText(key: string, value: string): string {
     const params = new Map<string, string | number>();
     params.set("when", value);
@@ -1119,6 +1571,10 @@
     return all;
   }
 
+  /**
+   * 发到群聊的待办卡片 JSON 正文。
+   * @returns 卡片 payload 字符串
+   */
   function cardBody(): string {
     const due = dueText.value.trim();
     const dueChip = due.length > 0 ? chipText("Mobile.Discover.todoDueLabel", due) : "";
@@ -1127,13 +1583,22 @@
       priorityChip = t("Mobile.Discover.todoImportant") + " " + priorityText.value;
     }
     const completeChip = requireFile.value ? t("Mobile.Discover.todoCardSubmitChip") : "";
-    const statusChip = eventStatus == `${CalendarEventStatusEnum.COMPLETED}` ? t("Mobile.Discover.todoStatusDone") : t("Mobile.Discover.todoStatusOpen");
+    let statusChip = t("Mobile.Discover.todoStatusOpen");
+    if (eventStatus.value == `${CalendarEventStatusEnum.COMPLETED}`) {
+      statusChip = t("Mobile.Discover.todoStatusDone");
+    } else if (eventStatus.value == `${CalendarEventStatusEnum.CANCELED}`) {
+      statusChip = t("Mobile.Discover.todoStatusCanceled");
+    }
     const hot = priorityLevel == "3" ? "true" : "false";
     return (
       `{"kind":"todo","title":${JSON.stringify(title.value)},"status":${JSON.stringify(statusChip)},"due":${JSON.stringify(dueChip)},"priority":${JSON.stringify(priorityChip)},"priorityHot":${hot},"complete":${JSON.stringify(completeChip)},"assignee":${JSON.stringify(cardAssigneeText())},"actionUrl":${JSON.stringify("nuwax://todo?id=" + eventId)}}`
     );
   }
 
+  /**
+   * 所属群聊天页路由（含 convId / convType / name）。
+   * @returns navigateTo url
+   */
   function groupChatUrl(): string {
     let url = "/pages/message/chat?convId=" + groupConvId.value + "&convType=2";
     const name = sourceName.value.trim();
@@ -1143,6 +1608,10 @@
     return url;
   }
 
+  /**
+   * 从页面栈项读取会话 ID。
+   * @param page getCurrentPages 中的一页
+   */
   function stackedConvId(page: UniPage): string {
     try {
       const opts = page.options;
@@ -1211,6 +1680,7 @@
     }
   }
 
+  /** 拉取待办详情并 applyDetail。 */
   async function loadDetail(): Promise<void> {
     if (eventId.length == 0) {
       return;
@@ -1235,6 +1705,7 @@
     }
   }
 
+  /** 打开完成弹层，传入当前待办上下文。 */
   function openCompleteSheet(): void {
     const proxy = completeSheetRef.value as ComponentPublicInstance | null;
     if (proxy == null || eventId.length == 0) {
@@ -1245,10 +1716,12 @@
     proxy.$callMethod("open", payload);
   }
 
+  /** 完成弹层成功回调：刷新详情。 */
   function onCompleteDone(): void {
     loadDetail();
   }
 
+  /** 底部「确认完成」：打开完成弹层。 */
   function confirmDone(): void {
     if (eventId.length == 0 || !canComplete.value || submitting.value) {
       return;
@@ -1292,6 +1765,7 @@
     submitting.value = false;
   }
 
+  /** 底栏点击：可撤销则撤销，否则走确认完成。 */
   function onFooterTap(): void {
     if (submitting.value) {
       return;
@@ -1303,6 +1777,10 @@
     confirmDone();
   }
 
+  /**
+   * 调用更多菜单弹层方法。
+   * @param method open / close 等
+   */
   function callMenu(method: string): void {
     const proxy = menuPopupRef.value as ComponentPublicInstance | null;
     if (proxy == null) {
@@ -1311,6 +1789,7 @@
     proxy.$callMethod(method);
   }
 
+  /** 打开右上角更多菜单。 */
   function openMenu(): void {
     if (eventId.length == 0) {
       return;
@@ -1318,12 +1797,14 @@
     callMenu("open");
   }
 
+  /** 关闭右上角更多菜单。 */
   function closeMenu(): void {
     callMenu("close");
   }
 
-  async function runMenuAction(): Promise<void> {
-    if (eventId.length == 0 || menuBusy.value) {
+  /** 取消待办（创建人 / 群管理员）；已取消则不再请求。 */
+  async function cancelTodo(): Promise<void> {
+    if (eventId.length == 0 || menuBusy.value || !showCancelAction.value) {
       return;
     }
     menuBusy.value = true;
@@ -1349,18 +1830,44 @@
     menuBusy.value = false;
   }
 
-  function cancelTodo(): void {
-    runMenuAction();
+  /** 删除待办并返回上一页。 */
+  async function deleteTodo(): Promise<void> {
+    if (eventId.length == 0 || menuBusy.value) {
+      return;
+    }
+    menuBusy.value = true;
+    closeMenu();
+    try {
+      const query = new CalendarIdReq();
+      query.id = eventId;
+      const res = await apiCalendarDelete(query);
+      if (apiResCode(res) != SUCCESS_CODE) {
+        showActionMessage(apiResMessage(res));
+        menuBusy.value = false;
+        return;
+      }
+      uni.showToast({ title: t("Mobile.Discover.todoDeleted"), icon: "none" });
+      setTimeout(() => {
+        uni.navigateBack();
+      }, 400);
+      return;
+    } catch (error) {
+      showActionMessage(apiErrorMessage(error));
+    }
+    menuBusy.value = false;
   }
 
+  /** 页面入参读取 eventId 并加载详情。 */
   onLoad((options: any) => {
     eventId = readQuery(options, "id");
     loadDetail();
   });
 
+  /** 卸载时停止动画并作废进行中的群权限 / 资料补全请求。 */
   onUnmounted(() => {
     stopSpin();
     groupToken = groupToken + 1;
+    enrichToken = enrichToken + 1;
   });
 </script>
 
@@ -1390,9 +1897,8 @@
   }
 
   .detail__title {
-    font-size: 20px;
-    line-height: 28px;
-    font-weight: 600;
+    font-size: 15px;
+    line-height: 22px;
     color: #1f2329;
   }
 

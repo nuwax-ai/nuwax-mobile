@@ -3,10 +3,38 @@
  *
  * 系统来电 UI 可用时由 Telecom / LiveCommunicationKit 自己响铃；这里只覆盖
  * 应用内会议邀请横幅，以及系统来电 UI 不可用时打开的应用内接听页。
+ *
+ * ★提示必须跟随系统铃声模式（Android）：InnerAudioContext 走 STREAM_MUSIC，
+ *   振动模式只静音 STREAM_RING / STREAM_NOTIFICATION，媒体流照样出声。
+ *   华为真机上系统设为振动后横幅仍响铃就是这个原因；其它 Android 机型
+ *   媒体音量恰好为 0 才听不到。原生 VoipCallService 已按 ringerMode 分流，
+ *   JS 兜底路径必须保持一致，否则同一套提示在不同机型上表现不同。
+ *
+ * ★振动波形与后台保持一致：退后台由 VoipCallService 播放
+ *   `createWaveform(longArrayOf(0, 250, 1000), 0)`（振 250ms、停 1000ms 循环），
+ *   前台若只用 uni.vibrateShort 会是几十毫秒的一下，观感明显偏弱。
+ *   Android 前台同样用系统 Vibrator 循环播这个波形，铃声与振动才会跨前后台一致。
  */
+// #ifdef APP-ANDROID
+import AudioManager from "android.media.AudioManager";
+import AudioAttributes from "android.media.AudioAttributes";
+import Context from "android.content.Context";
+import Build from "android.os.Build";
+import VibrationEffect from "android.os.VibrationEffect";
+import Vibrator from "android.os.Vibrator";
+// #endif
+
 let audio: InnerAudioContext | null = null;
 let vibrationTimer = 0;
 let owner = "";
+let soundPlaying = false;
+let vibrating = false;
+
+// #ifdef APP-ANDROID
+let alertVibrator: Vibrator | null = null;
+/** 与 VoipCallService.startAlerts 的默认波形一致：立即振 250ms，停 1000ms，循环。 */
+const ALERT_VIBRATION_PATTERN = longArrayOf(0, 250, 1000);
+// #endif
 
 function ensureAudio(): InnerAudioContext {
   if (audio != null) return audio as InnerAudioContext;
@@ -17,10 +45,95 @@ function ensureAudio(): InnerAudioContext {
   audio = next;
   return next;
 }
+
+/**
+ * 系统当前铃声模式，取值与 Android AudioManager.RINGER_MODE_* 一致。
+ * 非 Android 平台（iOS / 鸿蒙）无法从 JS 读取，按「正常响铃」处理，
+ * 静音由平台自身策略（如 iOS obeyMuteSwitch）负责。
+ */
+function systemRingerMode(): number {
+  // #ifdef APP-ANDROID
+  try {
+    const context = UTSAndroid.getAppContext();
+    if (context != null) {
+      const manager = context!!.getSystemService(Context.AUDIO_SERVICE) as AudioManager;
+      if (manager != null) return manager.getRingerMode();
+    }
+  } catch (_error) {}
+  // #endif
+  return 2;
+}
+
 function vibrate(): void {
   try {
     uni.vibrateShort({ type: "medium", fail: (_error) => {} });
   } catch (_error) {}
+}
+
+/**
+ * 启动提示振动。Android 与后台 VoipCallService 用同一套波形循环，只需启动一次；
+ * 其它平台没有自定义波形接口，沿用短振动（由 1.4s 定时器重复触发）。
+ */
+function applyVibration(): void {
+  // #ifdef APP-ANDROID
+  if (vibrating) return;
+  try {
+    const context = UTSAndroid.getAppContext();
+    if (context != null && Build.VERSION.SDK_INT >= 26) {
+      if (alertVibrator == null) {
+        const vibrator = context!!.getSystemService(Context.VIBRATOR_SERVICE) as Vibrator;
+        if (vibrator != null && vibrator.hasVibrator()) alertVibrator = vibrator;
+      }
+      if (alertVibrator != null) {
+        const attributes = new AudioAttributes.Builder()
+          .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
+          .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+          .build();
+        (alertVibrator as Vibrator).vibrate(VibrationEffect.createWaveform(ALERT_VIBRATION_PATTERN, 0), attributes);
+        vibrating = true;
+        return;
+      }
+    }
+  } catch (_error) {}
+  // #endif
+  vibrate();
+}
+
+function stopVibration(): void {
+  vibrating = false;
+  // #ifdef APP-ANDROID
+  try {
+    if (alertVibrator != null) (alertVibrator as Vibrator).cancel();
+  } catch (_error) {}
+  // #endif
+}
+
+function setAlertSound(enabled: boolean): void {
+  if (enabled == soundPlaying) return;
+  try {
+    if (enabled) {
+      const player = ensureAudio();
+      player.seek(0);
+      player.play();
+    } else if (audio != null) {
+      (audio as InnerAudioContext).pause();
+    }
+  } catch (_error) {}
+  soundPlaying = enabled;
+}
+
+/**
+ * 按系统铃声模式分发一次提示：
+ * - 正常：铃声 + 振动
+ * - 振动：只振动（不出声）
+ * - 静音：都不提示，横幅照常展示
+ * 每 1.4 秒复查一次，用户中途切换模式时铃声/振动能立刻跟随。
+ */
+function applyForegroundCallAlert(): void {
+  const mode = systemRingerMode();
+  setAlertSound(mode == 2);
+  if (mode != 0) applyVibration();
+  else stopVibration();
 }
 
 /** 同一时刻只有一个前台来电提示；新 owner 会接管旧提示。 */
@@ -28,13 +141,9 @@ export function startForegroundCallAlert(nextOwner: string): void {
   if (nextOwner.length == 0 || owner == nextOwner) return;
   stopForegroundCallAlert();
   owner = nextOwner;
-  try {
-    const player = ensureAudio();
-    player.seek(0);
-    player.play();
-  } catch (_error) {}
-  vibrate();
-  vibrationTimer = setInterval((): void => { vibrate(); }, 1400);
+  soundPlaying = false;
+  applyForegroundCallAlert();
+  vibrationTimer = setInterval((): void => { applyForegroundCallAlert(); }, 1400);
 }
 
 /**
@@ -54,10 +163,12 @@ export function startMeetingForegroundCallAlert(inviteId: string): void {
 export function stopForegroundCallAlert(expectedOwner: string = ""): void {
   if (expectedOwner.length > 0 && owner != expectedOwner) return;
   owner = "";
+  soundPlaying = false;
   if (vibrationTimer != 0) {
     clearInterval(vibrationTimer);
     vibrationTimer = 0;
   }
+  stopVibration();
   if (audio != null) {
     try {
       const player = audio as InnerAudioContext;

@@ -5,15 +5,21 @@ import android.net.Uri
 import android.os.Build
 import android.os.Process
 import android.os.SystemClock
+import android.system.ErrnoException
+import android.system.Os
 import android.util.AtomicFile
 import java.io.File
 import java.io.IOException
 import java.io.OutputStream
-import java.io.Writer
+import java.text.ParsePosition
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
+import org.json.JSONArray
+import org.json.JSONObject
 
 object DiagnosticLogs {
     private const val MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000L
@@ -22,12 +28,16 @@ object DiagnosticLogs {
     private const val RUNTIME_FILE_BYTES = 32 * 1024
     private const val MAX_CAUSES = 6
     private const val MAX_FRAMES = 80
+    private const val MAX_ERROR_FRAMES = 16
     private const val ANTISPAM_MS = 10_000L
+    private const val MAX_RECENT_EVENTS = 128
     private val events = setOf(
         "collection_enabled", "app_ready", "app_foreground", "app_background",
-        "app_error", "http_error", "request_failed",
+        "page_load", "page_show", "page_error", "app_error", "http_error", "request_failed",
     )
     private val codeName = Regex("[A-Za-z0-9_.$<>-]{1,256}")
+    private val customEvent = Regex("custom(?:_error)?\\.[A-Za-z][A-Za-z0-9_.-]{0,63}")
+    private val pageRoute = Regex("/?(?:pages|subpackages)/[A-Za-z0-9_/-]{1,160}")
 
     private val lock = Any()
     private val handlingCrash = ThreadLocal<Boolean>()
@@ -68,17 +78,25 @@ object DiagnosticLogs {
     }
 
     @JvmStatic
-    fun record(context: Context, event: String, status: Int) {
-        if (event !in events) return
+    fun record(context: Context, event: String, status: Int, route: String, now: Long, errorSummary: String) {
+        if (event !in events && !customEvent.matches(event)) return
         if (event == "http_error" && status !in 400..599) return
         guarded {
             synchronized(lock) {
                 if (!consentFile(context).isFile) return@guarded false
-                val now = System.currentTimeMillis()
+                val page = route.takeIf { pageRoute.matches(it) }?.removePrefix("/") ?: ""
+                val key = "$event|$page|$status|${errorSummary.hashCode()}"
+                val throttle = event != "page_load" && event != "page_show"
                 val elapsed = SystemClock.elapsedRealtime()
-                val last = lastEvents[event]
-                if (last != null && elapsed - last < ANTISPAM_MS) return@guarded true
-                val day = timestamp(now).substring(0, 10)
+                if (throttle) {
+                    val last = lastEvents[key]
+                    if (last != null && elapsed - last < ANTISPAM_MS) return@guarded true
+                    if (lastEvents.size >= MAX_RECENT_EVENTS) {
+                        lastEvents.entries.removeAll { elapsed - it.value >= ANTISPAM_MS }
+                        if (lastEvents.size >= MAX_RECENT_EVENTS) return@guarded true
+                    }
+                }
+                val day = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date(now))
                 val directory = reportDirectory(context)
                 if (!directory.isDirectory && !directory.mkdirs()) return@guarded false
                 if (day != runtimeDay) {
@@ -86,41 +104,92 @@ object DiagnosticLogs {
                     runtimeDay = day
                 }
                 if (appBuild.isEmpty()) appBuild = versionCode(context).toString()
-                val current = File(directory, "runtime-$day-$appBuild.txt")
+                val current = File(directory, "runtime-$day-$appBuild-local.txt")
                 if (current.length() >= RUNTIME_FILE_BYTES) {
-                    val previous = File(directory, "runtime-$day-$appBuild-previous.txt")
+                    val previous = File(directory, "runtime-$day-$appBuild-local-previous.txt")
                     if (previous.exists() && !previous.delete()) return@guarded false
                     if (!current.renameTo(previous)) return@guarded false
                 }
                 if (!current.exists()) current.writeText(metadata(context) + "\n")
-                val code = if (event == "http_error") " status=$status" else ""
-                current.appendText("${timestamp(now)} $event$code\n")
-                lastEvents[event] = elapsed
+                val code = if (status != 0) " status=$status" else ""
+                val location = if (page.isNotEmpty()) " route=$page" else ""
+                current.appendText("${timestamp(now)} $event$code$location\n$errorSummary")
+                if (throttle) lastEvents[key] = elapsed
                 true
             }
         }
     }
 
     @JvmStatic
-    fun hasReports(context: Context): Boolean = guarded {
-        synchronized(lock) {
-            consentFile(context).isFile && prune(context, System.currentTimeMillis()).isNotEmpty()
+    fun describeError(error: Any?): String {
+        if (error == null) return ""
+        return buildString {
+            appendLine("  exception=${safeName(error.javaClass.name)}")
+            if (error is Throwable) {
+                error.stackTrace.take(MAX_ERROR_FRAMES).forEach { appendLine(formatFrame(it)) }
+            }
         }
     }
 
-    /** Stream a bounded snapshot through the system document picker. */
-    fun export(context: Context, uri: Uri): Boolean = guarded {
+    @JvmStatic
+    fun listReports(context: Context): String = guarded("[]") {
+        synchronized(lock) {
+            if (!consentFile(context).isFile) return@guarded "[]"
+            val reports = JSONArray()
+            val localFormat = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US)
+            val utc = utcFormat()
+            for (file in prune(context, System.currentTimeMillis()).asReversed()) {
+                val crash = file.name.startsWith("crash-")
+                val millis = if (crash) {
+                    file.name.removePrefix("crash-").substringBefore('-').toLongOrNull()
+                } else {
+                    runtimeStartedAt(file, utc)
+                }
+                val localTime = localFormat.format(Date(millis ?: file.lastModified()))
+                reports.put(
+                    JSONObject()
+                        .put("id", reportId(file))
+                        .put("name", file.name)
+                        .put("day", localTime.substringBefore(' '))
+                        .put("crash", crash)
+                        .put("time", localTime.substringAfter(' ')),
+                )
+            }
+            reports.toString()
+        }
+    }
+
+    /** A retained runtime file keeps its identity when rotated to -previous.txt. */
+    private fun reportId(file: File): String {
+        val info = Os.stat(file.absolutePath)
+        val logName = file.nameWithoutExtension.removeSuffix("-previous")
+        return "$logName:${info.st_dev}:${info.st_ino}"
+    }
+
+    /** Snapshot all selected files before writing to the document provider. */
+    fun export(context: Context, uri: Uri, selectedIds: List<String>): Boolean = guarded {
+        if (selectedIds.isEmpty() || selectedIds.size > MAX_CRASHES + MAX_RUNTIME_FILES) {
+            return@guarded false
+        }
+        val ids = selectedIds.toSet()
+        if (ids.size != selectedIds.size) return@guarded false
         val snapshot = synchronized(lock) {
             if (!consentFile(context).isFile) return@guarded false
-            prune(context, System.currentTimeMillis()).map { it.name to it.readBytes() }
+            val files = prune(context, System.currentTimeMillis())
+                .filter { reportId(it) in ids }
+            if (files.size != ids.size) return@guarded false
+            files.map { it.name to it.readBytes() }
         }
-        if (snapshot.isEmpty()) return@guarded false
         val destination = context.contentResolver.openOutputStream(uri, "wt") ?: return@guarded false
-        destination.use { output ->
-            output.write((metadata(context) + "\n").toByteArray())
-            for ((name, bytes) in snapshot) {
-                output.write("\n--- $name ---\n".toByteArray())
-                output.write(bytes)
+        if (snapshot.size == 1) {
+            destination.use { it.write(snapshot.single().second) }
+        } else {
+            ZipOutputStream(destination).use { output ->
+                for ((name, bytes) in snapshot) {
+                    output.putNextEntry(ZipEntry(name))
+                    output.write(bytes)
+                    output.closeEntry()
+                }
             }
         }
         true
@@ -189,15 +258,15 @@ object DiagnosticLogs {
             if (seen.any { it === current }) break
             seen.add(current)
             writer.appendLine("exception=${safeName(current.javaClass.name)}")
-            current.stackTrace.take(MAX_FRAMES).forEach { frame -> writeFrame(writer, frame) }
+            current.stackTrace.take(MAX_FRAMES).forEach { frame -> writer.appendLine(formatFrame(frame)) }
             cause = current.cause
         }
         writer.flush()
     }
 
-    private fun writeFrame(writer: Writer, frame: StackTraceElement) {
+    private fun formatFrame(frame: StackTraceElement): String {
         val location = safeName(frame.fileName)
-        writer.appendLine("  at ${safeName(frame.className)}.${safeName(frame.methodName)}($location:${frame.lineNumber})")
+        return "  at ${safeName(frame.className)}.${safeName(frame.methodName)}($location:${frame.lineNumber})"
     }
 
     private fun safeName(value: String?): String = value?.takeIf { codeName.matches(it) } ?: "unknown"
@@ -215,22 +284,33 @@ object DiagnosticLogs {
             "device=${Build.MANUFACTURER} ${Build.MODEL} android=${Build.VERSION.RELEASE}"
     }
 
-    private fun timestamp(time: Long): String =
+    /** Runtime files, including older UTC-day files, start with two metadata lines. */
+    private fun runtimeStartedAt(file: File, utc: SimpleDateFormat): Long? {
+        val firstEvent = file.bufferedReader().use { reader ->
+            reader.readLine()
+            reader.readLine()
+            reader.readLine()
+        } ?: return null
+        return utc.parse(firstEvent.substringBefore(' '), ParsePosition(0))?.time
+    }
+
+    private fun utcFormat(): SimpleDateFormat =
         SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US).apply {
             timeZone = TimeZone.getTimeZone("UTC")
-        }.format(Date(time))
+        }
+
+    private fun timestamp(time: Long): String = utcFormat().format(Date(time))
 
     /** Enforce age and file counts. The returned list is in time order for reading. */
     private fun prune(context: Context, now: Long): List<File> {
         val reports = reportDirectory(context).listFiles().orEmpty()
             .filter { it.isFile && it.extension == "txt" }
             .sortedByDescending { it.lastModified() }
-        val oldestDay = timestamp(now - MAX_AGE_MS).substring(0, 10)
         val retainedCrashes = reports.filter {
             it.name.startsWith("crash-") && now - it.lastModified() < MAX_AGE_MS
         }.take(MAX_CRASHES)
         val retainedRuntime = reports.filter {
-            it.name.startsWith("runtime-") && it.name.removePrefix("runtime-").take(10) > oldestDay
+            it.name.startsWith("runtime-") && now - it.lastModified() < MAX_AGE_MS
         }.take(MAX_RUNTIME_FILES)
         val kept = retainedCrashes + retainedRuntime
         (reports - kept.toSet()).forEach { it.delete() }
@@ -240,11 +320,15 @@ object DiagnosticLogs {
     private fun consentFile(context: Context): File = File(context.noBackupFilesDir, "diagnostic-logs-enabled")
     private fun reportDirectory(context: Context): File = File(context.noBackupFilesDir, "diagnostic-logs")
 
-    private inline fun guarded(operation: () -> Boolean): Boolean = try {
+    private inline fun guarded(operation: () -> Boolean): Boolean = guarded(false, operation)
+
+    private inline fun <T> guarded(fallback: T, operation: () -> T): T = try {
         operation()
     } catch (_: IOException) {
-        false
+        fallback
     } catch (_: RuntimeException) {
-        false
+        fallback
+    } catch (_: ErrnoException) {
+        fallback
     }
 }

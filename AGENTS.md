@@ -256,6 +256,7 @@ pnpm publish:h5            # 发行/打包 H5（Web 产物输出至 unpackage/di
 - 网络请求统一走 `servers/` 目录的 UTS 模块，不要在页面里直接写 `uni.request`
 - `unpackage/` 下仅 `unpackage/dist/build/web/` 被允许提交（用于 H5 部署），其余产物不进版本库
 - 样式变量统一放在 [uni.scss](uni.scss)
+- 业务接入本地诊断日志、性能采集和导出验收，先看 [docs/engineering/local-diagnostics.md](docs/engineering/local-diagnostics.md)，复用统一接口并遵守其中的隐私与平台边界。
 
 ## 鸿蒙会话输入框踩坑记录
 

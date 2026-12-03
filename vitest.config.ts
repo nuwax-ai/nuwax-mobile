@@ -60,6 +60,8 @@ export default defineConfig({
     alias: [
       // HBuilderX resolves uni_modules by platform. Node tests use the H5 entry.
       { find: /^@\/uni_modules\/nuwax-voip$/, replacement: path.resolve(__dirname, "uni_modules/nuwax-voip/utssdk/web/index.uts") },
+      // Portable diagnostics tests mock the native observer.
+      { find: /^@\/uni_modules\/nuwax-diagnostic-logs$/, replacement: path.resolve(__dirname, "uni_modules/nuwax-diagnostic-logs/utssdk/app-ios/index.uts") },
       { find: "@", replacement: path.resolve(__dirname) },
     ],
     // 依赖链里存在不带后缀的 `@/utils/xxx` import（.uts 文件间引用），

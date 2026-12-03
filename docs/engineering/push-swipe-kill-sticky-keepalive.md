@@ -380,12 +380,43 @@ git diff --check
 
 重打基座后分别验：普通划掉、系统强制停止、锁屏短时/长时、断网恢复；同时检查前台不重复、退出/关闭推送不展示、来电分流、通知点击跳转、角标连续递增及打开 App 后清零。记录包版本和消息标识，不能只凭进程重启判定通过。
 
+### 4.7 JobScheduler 兜底（2026-12-03 新增）
+
+**问题**：AMS 的服务重启延迟会随「同一服务短时间内被杀」的次数递增。三星 SM-G9910 实测
+`Scheduling restart of crashed service ... in ...ms` 按 **4 倍** 递增：
+
+```
+1000 → 4000 → 16000 → 64000 → 256000 → 1024000 → 4096000ms（≈68 分钟）
+```
+
+期间进程不在、离线推送与会议邀请全部收不到。触发条件只是「几分钟内连续划掉 5–7 次」，
+测试机很容易打出来；这不是 AMS 的 60s 上限，也不是我们能配置的参数。
+
+**兜底实现**（`PushReviveScheduler.kt` / `PushReviveJobService.kt` / `PushBootstrap.kt`）：
+
+| 时机 | 行为 |
+|---|---|
+| 服务以 headless 方式被拉起（划掉后） | 排 60s 后的 one-shot Job |
+| Job 执行完，App 仍不在前台 | 10 分钟后再排一次（心跳） |
+| App 回前台（`App.uvue onShow`）或登录流程前台启动锚点 | `cancel()`，前台零唤醒 |
+| 登出 / 关闭推送 / 切环境 | `clearNativePushSession` → `stopPushKeepAlive` → `cancel()` |
+
+- Job 执行期间系统给本 uid 临时放行，可以在 Job 内再次 `PushManager.initialize` + 启动个推服务；
+  Job 不启动 `PushKeepAliveService`，避免 `onStartCommand` 反复重排导致 60s 死循环。
+- Job 不创建 Activity、不发通知、不挂前台服务，界面上无感知。
+- `PushDeliverySession.isEnabled()` 是 Job 的第一道闸门；退出登录后即使 Job 触发也只会 `cancel`。
+- `onTaskRemoved` 里也排一次 60s Job，但**不能依赖它**：三星划掉时 `dumpsys activity services`
+  的 `lastActivity` 没有记录到划掉时刻，回调大概率来不及送达。真正的兜底是 headless 判断 + Job 心跳。
+- 限制：Job 时间不精确，Doze 下可能延后；目标是「把小时级静默压到分钟级」，不是替代秒级重建。
+
 ---
 
 ## 5. 风险与限制（必须向上说明）
 
 1. **AMS 重启是退避的**。首次约 1s（钉钉实测 1000ms），反复被划掉后延迟会递增（钉钉同期其他服务
-   出现 11000ms / 20047ms / 30036ms / 39972ms 的错峰值），上限约 60s。不是每次都能 1 秒回来。
+   出现 11000ms / 20047ms / 30036ms / 39972ms 的错峰值）。**「上限约 60s」不成立**：三星 SM-G9910
+   实测按 4 倍递增，可到 4096000ms（≈68 分钟），见 §4.7。兜底 Job 已覆盖这段静默，但 AMS 本身的
+   延迟仍不可配置、不可读取。
    ★本 App 实测：因 `UniPushService` 也拿到调度，出现 1000ms（锚点）与 10999ms（个推）错峰。
 2. **拉活到重连之间有断线窗口**（通常 1–5 秒）。这段时间到达的消息能否补收，**取决于个推控制台的
    「离线消息保存时长」配置**——端上改不了。上线前需要去个推控制台确认该值并记录。

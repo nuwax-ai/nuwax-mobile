@@ -1,0 +1,235 @@
+import { startDiagnosticCrashObserver, stopDiagnosticCrashObserver } from "@/uni_modules/nuwax-diagnostic-logs";
+import type { LocalDiagnosticReport } from "./types";
+// #ifdef APP-IOS
+import { diagnosticLogShareURL } from "@/uni_modules/nuwax-diagnostic-logs";
+// #endif
+
+const MAX_AGE = 7 * 24 * 60 * 60 * 1000;
+const MAX_RUNTIME_FILES = 14;
+const MAX_CRASH_FILES = 20;
+const FILE_LIMIT = 32 * 1024;
+const REPORT_NAME = /^(runtime|crash)-(\d{13})-[A-Za-z0-9_-]{1,96}\.log$/;
+let enabled = false;
+let currentName = "";
+let currentDay = "";
+let firstAllowedTime = 0;
+
+function directory(): string {
+  return `${uni.env.USER_DATA_PATH}/nuwax-diagnostics`;
+}
+
+function logPath(name: string): string {
+  return `${directory()}/${name}`;
+}
+
+function exists(path: string): boolean {
+  try {
+    const stats = uni.getFileSystemManager().statSync(path, false);
+    return stats != null && stats.length > 0;
+  } catch (_error) {
+    return false;
+  }
+}
+
+function localDay(date: Date): string {
+  return `${date.getFullYear()}-${(date.getMonth() + 1).toString().padStart(2, "0")}-${date.getDate().toString().padStart(2, "0")}`;
+}
+
+function localTime(date: Date): string {
+  return `${date.getHours().toString().padStart(2, "0")}:${date.getMinutes().toString().padStart(2, "0")}:${date.getSeconds().toString().padStart(2, "0")}`;
+}
+
+function timestamp(time: number): string {
+  const date = new Date(time);
+  const offset = -date.getTimezoneOffset();
+  const hours = Math.floor(Math.abs(offset) / 60).toString().padStart(2, "0");
+  const minutes = (Math.abs(offset) % 60).toString().padStart(2, "0");
+  const millis = date.getMilliseconds().toString().padStart(3, "0");
+  return `${localDay(date)}T${localTime(date)}.${millis}${offset >= 0 ? "+" : "-"}${hours}:${minutes}`;
+}
+
+function metadata(): string {
+  const app = uni.getAppBaseInfo();
+  const device = uni.getDeviceInfo();
+  return `appid=${app.appId} version=${app.appVersion} build=${app.appVersionCode}\ndevice=${device.deviceBrand} ${device.deviceModel} os=${device.osName} ${device.osVersion}\n`;
+}
+
+function timeFromName(name: string): number {
+  return parseInt(name.split("-")[1]);
+}
+
+function retainedReports(): string[] {
+  const fs = uni.getFileSystemManager();
+  const files = (fs.readdirSync(directory()) ?? []).filter((name: string): boolean => REPORT_NAME.test(name));
+  files.sort((first: string, second: string): number => timeFromName(second) - timeFromName(first));
+  const oldest = Date.now() - MAX_AGE;
+  const kept: string[] = [];
+  let crashes = 0;
+  let runtime = 0;
+  for (const name of files) {
+    const crash = name.startsWith("crash-");
+    if (timeFromName(name) < oldest || (crash ? crashes >= MAX_CRASH_FILES : runtime >= MAX_RUNTIME_FILES)) {
+      fs.unlinkSync(logPath(name));
+      continue;
+    }
+    kept.push(name);
+    if (crash) crashes += 1;
+    else runtime += 1;
+  }
+  return kept;
+}
+
+function recentTimeline(time: number): string {
+  const fs = uni.getFileSystemManager();
+  const timeline: string[] = [];
+  for (const name of retainedReports()) {
+    if (!name.startsWith("runtime-") || timeFromName(name) > time) continue;
+    const lines = (fs.readFileSync(logPath(name), "utf-8") as string).split("\n");
+    const before = lines.filter((line: string): boolean => {
+      const stamp = line.split(" ")[0];
+      const instant = Date.parse(stamp);
+      return !isNaN(instant) && instant <= time;
+    });
+    timeline.unshift(...before.slice(-40));
+    if (timeline.length >= 40) break;
+  }
+  return timeline.slice(-40).join("\n");
+}
+
+function saveNativeCrash(time: number, id: string, details: string): void {
+  if (!enabled || time < firstAllowedTime || time < Date.now() - MAX_AGE) return;
+  if (!/^[A-Za-z0-9_-]{1,96}$/.test(id)) return;
+  try {
+    const name = `crash-${Math.floor(time)}-${id}.log`;
+    if (deletedCrashes().includes(name)) return;
+    const path = logPath(name);
+    if (exists(path)) return;
+    const fs = uni.getFileSystemManager();
+    const history = recentTimeline(time);
+    const body = `time=${timestamp(time)} event=native_crash\n${metadata()}${details}\n`;
+    fs.writeFileSync(path, history.length > 0 ? `${body}\n[recent_events_before_crash]\n${history}\n` : body, "utf-8");
+    retainedReports();
+  } catch (_error) {}
+}
+
+function deletedCrashes(): string[] {
+  const path = logPath("deleted-crashes");
+  if (!exists(path)) return [];
+  const fs = uni.getFileSystemManager();
+  const oldest = Date.now() - MAX_AGE;
+  return (fs.readFileSync(path, "utf-8") as string).split("\n").filter((name: string): boolean => {
+    return REPORT_NAME.test(name) && timeFromName(name) >= oldest;
+  });
+}
+
+export function deletePortableDiagnosticReports(ids: string[]): boolean {
+  if (!enabled || ids.length == 0) return false;
+  try {
+    const available = retainedReports();
+    if (ids.some((id: string): boolean => !available.includes(id))) return false;
+    const fs = uni.getFileSystemManager();
+    const removedCrashes = deletedCrashes();
+    for (const name of ids) {
+      if (name.startsWith("crash-") && !removedCrashes.includes(name)) removedCrashes.push(name);
+    }
+    fs.writeFileSync(logPath("deleted-crashes"), removedCrashes.slice(-128).join("\n"), "utf-8");
+    for (const name of ids) fs.unlinkSync(logPath(name));
+    return ids.every((name: string): boolean => !exists(logPath(name)));
+  } catch (_error) {
+    return false;
+  }
+}
+
+export function refreshPortableDiagnosticLogs(): boolean {
+  const consent = logPath("enabled");
+  enabled = exists(consent);
+  if (!enabled) return false;
+  try {
+    const fs = uni.getFileSystemManager();
+    firstAllowedTime = parseInt(fs.readFileSync(consent, "utf-8") as string);
+    if (isNaN(firstAllowedTime) || firstAllowedTime <= 0) {
+      enabled = false;
+      return false;
+    }
+    retainedReports();
+    startDiagnosticCrashObserver(saveNativeCrash);
+  } catch (_error) {}
+  return true;
+}
+
+export function setPortableDiagnosticLogsEnabled(active: boolean): boolean {
+  try {
+    const fs = uni.getFileSystemManager();
+    if (active) {
+      if (!exists(directory())) fs.mkdirSync(directory(), true);
+      if (!exists(logPath("enabled"))) fs.writeFileSync(logPath("enabled"), Date.now().toString(), "utf-8");
+      return refreshPortableDiagnosticLogs();
+    }
+    enabled = false;
+    currentName = "";
+    currentDay = "";
+    if (exists(logPath("enabled"))) fs.unlinkSync(logPath("enabled"));
+    try { stopDiagnosticCrashObserver(); } catch (_error) {}
+    if (exists(directory())) fs.rmdirSync(directory(), true);
+    return true;
+  } catch (_error) {
+    return false;
+  }
+}
+
+export function canRecordPortableDiagnosticLogs(): boolean {
+  return enabled;
+}
+
+export function recordPortableDiagnosticEvent(name: string, status: number, route: string, time: number, errorSummary: string): void {
+  if (!enabled || !/^[A-Za-z][A-Za-z0-9_.-]{0,95}$/.test(name)) return;
+  const fs = uni.getFileSystemManager();
+  const day = localDay(new Date(time));
+  if (currentName.length == 0 || day != currentDay || !exists(logPath(currentName)) ||
+      fs.statSync(logPath(currentName), false)[0].stats.size >= FILE_LIMIT) {
+    currentName = `runtime-${Math.floor(time)}-events.log`;
+    currentDay = day;
+    fs.writeFileSync(logPath(currentName), metadata(), "utf-8");
+    retainedReports();
+  }
+  const page = /^\/?(?:pages|subpackages)\/[A-Za-z0-9_/-]{1,160}$/.test(route) ? ` route=${route}` : "";
+  const code = status != 0 ? ` status=${status}` : "";
+  fs.appendFileSync(logPath(currentName), `${timestamp(time)} ${name}${code}${page}\n${errorSummary}`, "utf-8");
+}
+
+export function listPortableDiagnosticReports(): LocalDiagnosticReport[] {
+  if (!enabled) return [];
+  try {
+    const fs = uni.getFileSystemManager();
+    return retainedReports().map((name: string): LocalDiagnosticReport => {
+      const date = new Date(timeFromName(name));
+      const size = fs.statSync(logPath(name), false)[0].stats.size;
+      return {
+        id: name, name, day: localDay(date), crash: name.startsWith("crash-"), time: localTime(date),
+        size: size < 1024 ? `${size} B` : `${(size / 1024).toFixed(1)} KB`,
+      } as LocalDiagnosticReport;
+    });
+  } catch (_error) {
+    return [];
+  }
+}
+
+export function exportPortableDiagnosticReports(ids: string[], failureText: string): boolean {
+  if (!enabled || ids.length == 0) return false;
+  try {
+    const available = retainedReports();
+    if (ids.some((id: string): boolean => !available.includes(id))) return false;
+    let filePaths = ids.map((id: string): string => logPath(id));
+    // #ifdef APP-IOS
+    filePaths = filePaths.map((path: string): string => diagnosticLogShareURL(path));
+    // #endif
+    uni.shareWithSystem({
+      type: "file",
+      filePaths,
+      fail: () => { uni.showToast({ title: failureText, icon: "none" }); },
+    });
+    return true;
+  } catch (_error) {
+    return false;
+  }
+}

@@ -52,7 +52,7 @@ final class ClientStateTests: XCTestCase {
         let test = "https://testagent.xspaceagi.com"
         let production = "https://agent.nuwax.com"
         let enterprise = "https://company.example"
-        let testCloud = "https://env-00jy72x2l4nj.dev-hz.cloudbasefunction.cn/push-send-test"
+        let testCloud = "https://env-00jy6ydc5dxi.dev-hz.cloudbasefunction.cn/push-send-test"
         let productionCloud = "https://env-00jy6ydc5dxi.dev-hz.cloudbasefunction.cn/push-send"
         XCTAssertEqual(NuwaxVoipClientPolicy.meetingCloudURL(origin: test, environment: "test", address: testCloud)?.absoluteString, testCloud)
         for origin in [production, enterprise] {

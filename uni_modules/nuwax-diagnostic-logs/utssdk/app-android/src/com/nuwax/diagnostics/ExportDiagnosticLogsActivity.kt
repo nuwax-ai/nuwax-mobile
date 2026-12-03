@@ -3,8 +3,6 @@ package com.nuwax.diagnostics
 import android.app.Activity
 import android.content.Intent
 import android.os.Bundle
-import android.os.Handler
-import android.os.Looper
 import android.widget.Toast
 import kotlin.concurrent.thread
 
@@ -30,20 +28,20 @@ class ExportDiagnosticLogsActivity : Activity() {
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode != SAVE_REQUEST) return
         val uri = data?.data
-        if (resultCode == RESULT_OK && uri != null) {
-            val context = applicationContext
-            val successText = intent.getStringExtra("successText").orEmpty()
-            val failureText = intent.getStringExtra("failureText").orEmpty()
-            thread(name = "nuwax-diagnostic-export") {
-                val saved = DiagnosticLogs.export(context, uri)
-                Handler(Looper.getMainLooper()).post {
-                    Toast.makeText(context, if (saved) successText else failureText, Toast.LENGTH_SHORT).show()
-                }
-            }
-        } else if (resultCode == RESULT_OK) {
-            showResult(false)
+        if (resultCode != RESULT_OK || uri == null) {
+            if (resultCode == RESULT_OK) showResult(false)
+            finish()
+            return
         }
-        finish()
+
+        // The picker grants temporary write access to this activity.
+        thread(name = "nuwax-diagnostic-export") {
+            val saved = DiagnosticLogs.export(this, uri)
+            runOnUiThread {
+                showResult(saved)
+                finish()
+            }
+        }
     }
 
     private fun showResult(success: Boolean) {

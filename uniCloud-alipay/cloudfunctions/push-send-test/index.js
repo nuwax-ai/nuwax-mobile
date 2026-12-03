@@ -1,7 +1,7 @@
 'use strict';
 
 const crypto = require('crypto')
-const { readMeetingRequest, handleMeetingRequest, TEST_SPACE } = require('./meeting')
+const { readMeetingRequest, handleMeetingRequest, PUSH_ENVIRONMENT, apnsEnvironmentFor } = require('./meeting')
 const { meetingStore } = require('./meeting-store')
 const { MAX_PAYLOAD, callTargetCids, androidCallRouteForCid, iosCallRouteForCid, prepareVoip, prepareNativeVoip, prepareVoipScene, prepareMeetingRingInvitation, prepareMeetingSignal } = require('./voip')
 
@@ -39,9 +39,6 @@ const CALL_CATEGORY = { harmony: 'VOIP', huawei: 'VOIP' }
 //   小米 /extra.channel_id 是「小米后台申请的通知类别 id」，与端上渠道名不是一回事，
 //   单独在下面的 XIAOMI_CHANNEL 里维护（含模板 id）。
 const VOIP_CHANNEL = 'nuwax-voip-incoming-v2'
-// 业务环境与鸿蒙测试消息标记都由**部署空间**决定（测试空间 → test/带标记，生产空间 → production/不带），
-// 这样把本函数整包拷到生产空间时不需要再配任何环境变量。
-const isTestSpace = spaceId => spaceId === TEST_SPACE
 
 // ==================== 小米通知类别 + 模板（自分类） ====================
 //
@@ -364,8 +361,8 @@ function verifySign(event) {
     return false
   }
   const headers = event.headers || {}
-  const sign = headers['x-push-sign'] || headers['X-Push-Sign'] || ''
-  if (!sign) return false
+  const sign = Object.entries(headers).find(([name]) => name.toLowerCase() === 'x-push-sign')?.[1]
+  if (typeof sign !== 'string' || !sign) return false
   const a = Buffer.from(sign)
   const b = Buffer.from(SIGN_KEY)
   return a.length === b.length && crypto.timingSafeEqual(a, b)
@@ -486,8 +483,8 @@ function meetingNoticeBody(body) {
   return { ...body, type: 'im', payload: notice, settings: { ttl: Math.max(1_000, remaining) } }
 }
 
-async function sendMeetingRing(body, route, nativeVoip, invocationId, pushEnvironment) {
-  if (route != null && nativeVoip != null) return sendNativeVoip(body, route, nativeVoip, invocationId, pushEnvironment === 'test')
+async function sendMeetingRing(body, route, nativeVoip, invocationId) {
+  if (route != null && nativeVoip != null) return sendNativeVoip(body, route, nativeVoip, invocationId)
   return sendOrdinaryPush(meetingNoticeBody(body), [body.push_clientid], null, null, invocationId)
 }
 
@@ -512,7 +509,7 @@ async function sendHuaweiRingNotice(body, cid, nativeVoip, invocationId) {
   )
 }
 
-async function sendNativeVoip(body, route, nativeVoip, invocationId, harmonyTestMessage) {
+async function sendNativeVoip(body, route, nativeVoip, invocationId) {
   const huaweiTransmission = route.transport === 'android-huawei'
   const harmony = route.transport === 'harmony-huawei'
   if ((huaweiTransmission || harmony) && typeof uniPush.request !== 'function') {
@@ -529,9 +526,7 @@ async function sendNativeVoip(body, route, nativeVoip, invocationId, harmonyTest
               payload: JSON.stringify({ extraData: JSON.stringify(nativeVoip.payload) })
             } },
             // Huawei requires the test marker while the calling entitlement is in commissioning.
-            ...(harmonyTestMessage
-              ? { options: { HW: { '/pushOptions/testMessage': true } } }
-              : {}),
+            options: { HW: { '/pushOptions/testMessage': true } },
           } }
         : { android: { ups: { transmission } } }
       // sendMessage builds ups.notification even when force_notification is false.
@@ -580,7 +575,7 @@ async function sendNativeVoip(body, route, nativeVoip, invocationId, harmonyTest
     console.log('[push-send] call transport', JSON.stringify({
       invocationId, transport: route.transport, cid: route.cid, callId: nativeVoip.payload.callId,
       requestId: nativeVoip.requestId, scene: nativeVoip.payload.scene, errCode, tasks,
-      ...(harmony ? { testMessage: harmonyTestMessage } : {}),
+      ...(harmony ? { testMessage: true } : {}),
     }))
     return { errCode, data: { requestId: nativeVoip.requestId, tasks } }
   } catch (err) {
@@ -665,7 +660,7 @@ function describeEnvelope(body, event, rawBodyLength) {
   }
 }
 
-async function handle(event, invocationId, pushEnvironment) {
+async function handle(event, invocationId) {
   if (!verifySign(event)) {
     console.error('[push-send] rejected: invalid sign')
     return { errCode: 401, errMsg: 'invalid sign' }
@@ -686,10 +681,7 @@ async function handle(event, invocationId, pushEnvironment) {
   // 顶层 type="voip" 是通话/会议的显式声明；payload.type 缺失时由云函数回填。
   body = withEnvelopeType(body)
   const iosRegistrations = body.payload?.iosVoip
-  // APNs 业务环境：生产空间固定 production；测试空间默认 development，可用环境变量覆盖。
-  const apnsEnvironment = pushEnvironment === 'test'
-    ? (process.env.NUWAX_VOIP_IOS_APNS_ENVIRONMENT || 'development')
-    : 'production'
+  const apnsEnvironment = apnsEnvironmentFor(process.env)
   const androidGetuiIds = Array.isArray(body.payload?.androidGetui)
     ? callTargetCids(body.payload.androidGetui)
     : null
@@ -747,13 +739,13 @@ async function handle(event, invocationId, pushEnvironment) {
   const harmonyRoute = body.callRoute?.transport === 'harmony-huawei'
   const harmonyMeetingEnabled = process.env.NUWAX_VOIP_HARMONY_MEETING_RING !== '0'
   const skipMeetingNativeRoute = scene?.meeting && (!meetingRinging || (harmonyRoute && !harmonyMeetingEnabled))
-  const nativeAttempt = skipMeetingNativeRoute ? null : prepareNativeVoip(body, Date.now(), pushEnvironment)
+  const nativeAttempt = skipMeetingNativeRoute ? null : prepareNativeVoip(body, Date.now(), PUSH_ENVIRONMENT)
   const nativeVoip = nativeAttempt?.error && strictCids && !harmonyRoute ? null : nativeAttempt
   if (nativeVoip) {
     if (nativeVoip.error) return { errCode: 400, errMsg: nativeVoip.error }
     if (nativeVoip.expired) return { errCode: 0, data: { skipped: true } }
     if (!body.title || !body.content) return { errCode: 400, errMsg: 'title/content required' }
-    if (!nativeVoip.notificationOnly) return sendNativeVoip(body, body.callRoute, nativeVoip, invocationId, pushEnvironment === 'test')
+    if (!nativeVoip.notificationOnly) return sendNativeVoip(body, body.callRoute, nativeVoip, invocationId)
   }
 
   const ids = strictCids
@@ -782,7 +774,7 @@ async function handle(event, invocationId, pushEnvironment) {
       if (route != null) {
         const native = prepareNativeVoip({
           ...body, push_clientid: cid, payload: invitation.payload, callRoute: route,
-        }, Date.now(), pushEnvironment)
+        }, Date.now(), PUSH_ENVIRONMENT)
         if (native?.expired) {
           results.push({ cid, transport: route.transport, skipped: true, errCode: 0 })
           continue
@@ -795,7 +787,7 @@ async function handle(event, invocationId, pushEnvironment) {
           continue
         }
         if (native != null && !native.notificationOnly) {
-          const sent = await sendNativeVoip(body, route, native, invocationId, pushEnvironment === 'test')
+          const sent = await sendNativeVoip(body, route, native, invocationId)
           results.push({ cid, delivery: 'native', transport: route.transport,
             errCode: sent.errCode, ...sent.data })
           continue
@@ -830,7 +822,7 @@ async function handle(event, invocationId, pushEnvironment) {
  *   并进补推队列（30s 起指数退避，最多 12 次）⇒ 端上就会收到同一条推送多次。
  *   所以 `[push-send] done ... ms=` 若接近或超过 3000，先怀疑超时重试，而不是云函数重发。
  */
-exports.main = async (event, context) => {
+exports.main = async event => {
   if (event?.Type === 'Timer' && event.TriggerName === 'pruneMeetingInvites') {
     try {
       await meetingStore(uniCloud).prune()
@@ -840,17 +832,15 @@ exports.main = async (event, context) => {
     }
     return
   }
-  const spaceId = context?.SPACEINFO?.spaceId
-  const pushEnvironment = isTestSpace(spaceId) ? 'test' : 'production'
   const invocationId = crypto.randomBytes(4).toString('hex')
   const startedAt = Date.now()
   let code = 'threw'
   try {
     const meeting = readMeetingRequest(event)
     const result = meeting
-      ? await handleMeetingRequest(uniCloud, uniPush, process.env, event, meeting, spaceId,
-        (body, route, native) => sendMeetingRing(body, route, native, invocationId, pushEnvironment))
-      : await handle(event, invocationId, pushEnvironment)
+      ? await handleMeetingRequest(uniCloud, uniPush, process.env, event, meeting,
+        (body, route, native) => sendMeetingRing(body, route, native, invocationId))
+      : await handle(event, invocationId)
     code = result && typeof result === 'object' ? (result.errCode ?? null) : 'invalid'
     return result
   } finally {

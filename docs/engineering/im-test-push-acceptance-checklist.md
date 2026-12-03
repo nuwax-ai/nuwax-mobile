@@ -1,6 +1,6 @@
 # 独立测试空间推送验收清单
 
-测试路径为 `testagent.xspaceagi.com` → 测试 IM → `nuwax-push-test`（`env-00jy72x2l4nj`）→ `push-send-test` → UniPush → vivo。发送目标由测试 IM 从本环境的设备记录选取。首轮验普通离线通知、实际路由和目标范围。
+本次客户端会议推送路径为测试 App → `push-nuwax`（`env-00jy6ydc5dxi`）的 `push-send-test` → 测试 IM 校验和会议接口 → UniPush。各厂商共用测试函数入口。下文的历史验收使用当时的 `nuwax-push-test` 空间，涉及从测试 IM 主动发起的离线通知和单聊来电。
 
 ## 2026-11-27 vivo 自启动与后台耗电实测
 

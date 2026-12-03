@@ -470,7 +470,7 @@ IM → 云函数使用 `payload.type="voip"` 和 `payload.scene="meeting"`。云
 
 #### 5.2.3 云函数连带改动
 
-普通通知按 IM 实例分别调用本空间的函数。测试域名对应测试 IM，通过 `IM_UNIPUSH_URL` 指向测试空间的 `push-send-test`，通过 `IM_UNIPUSH_SIGN` 注入该空间的发送密钥。生产实例使用现有 `push-send`。普通通知与原生来电分别验收。[空间映射和普通推送配置](../engineering/im-offline-push.md#11-测试与生产的推送配置)
+测试 App 的会议登记和邀请调用 `push-nuwax` 的 `push-send-test`，生产 App 调用同一空间的 `push-send`。IM 主动发送的普通通知按实例使用现有的 `IM_UNIPUSH_URL` 和 `IM_UNIPUSH_SIGN`。普通通知与原生来电分别验收。[空间映射和普通推送配置](../engineering/im-offline-push.md#11-测试与生产的推送配置)
 
 ##### 测试函数的原生来电候选能力
 

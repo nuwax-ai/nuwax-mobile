@@ -99,6 +99,13 @@
 	import { savePreviewImageToAlbumInApp } from '@/utils/appWebViewImagePreview.uts'
 	// #ifdef APP-ANDROID
 	import { resolveAndroidProtectedImageRedirect } from '@/utils/androidProtectedImageRedirect.uts'
+	import {
+		getImeBottomInsetDevicePx,
+		getTargetSdkVersion,
+		hasPermission,
+		openPermissionSettings,
+		requestPermissionsDetail,
+	} from '@/uni_modules/nuwax-android-permissions'
 	// #endif
 	// Android 内嵌 H5 字体放大修复：强制 webview textZoom = 100%
 	import { fixAppWebviewTextZoom } from '@/subpackages/utils/webviewTextZoom'
@@ -107,8 +114,7 @@
 	// #endif
 	// #endif
 	// #ifdef APP-HARMONY
-	// 鸿蒙专属：录音权限被永久拒绝时跳转应用权限设置页
-	import { openHarmonyMicPermissionSettings } from '@/uni_modules/nuwax-stream-pcm-player'
+	import { openHarmonyMicPermissionSettings, requestHarmonyMicPermission } from '@/uni_modules/nuwax-stream-pcm-player'
 	// #endif
 
 	const instance = getCurrentInstance()
@@ -148,6 +154,7 @@
 	let pendingChatDraftJson: string = ""
 	let pendingChatDraftConversationId: number = 0
 
+	// #ifdef APP-ANDROID
 	/**
 	 * 直接读 WindowInsets 的 IME 高度（device px → css px）。
 	 * 本环境实测：uni.onKeyboardHeightChange 恒 0、H5 innerHeight/visualViewport 不随键盘变化——
@@ -156,39 +163,18 @@
 	 */
 	function readAndroidImeHeight(): number {
 		try {
-			const activity = UTSAndroid.getUniActivity()
-			if (activity == null) {
+			const devicePx = getImeBottomInsetDevicePx()
+			if (devicePx <= 0) {
 				return 0
 			}
-			const win = activity.getWindow()
-			if (win == null) {
-				return 0
-			}
-			const decor = win.getDecorView()
-			if (decor == null) {
-				return 0
-			}
-			const insets = decor.getRootWindowInsets()
-			if (insets == null) {
-				return 0
-			}
-			// WindowInsets.Type.ime() = 1 << 3 = 8（API 30+）；返回值是 Insets，取 bottom 字段
-			const ime = insets.getInsets(8)
-			if (ime == null) {
-				return 0
-			}
-			const px = ime.bottom
-			if (px <= 0) {
-				return 0
-			}
-			// device px → css px（与 uni-app x 键盘监听一致的换算）
-			const css = UTSAndroid.devicePX2px(px)
-			return css > 0 ? css : 0
+			const pixelRatio = uni.getSystemInfoSync().pixelRatio as number
+			return pixelRatio > 0 ? devicePx / pixelRatio : 0
 		} catch (_eIme) {
 			// ignore
 		}
 		return 0
 	}
+	// #endif
 
 	/**
 	 * 读取原生底部安全区（手势条）。全平台通用；H5 env() 在鸿蒙 WebView/模拟器不可靠。
@@ -823,32 +809,32 @@
 	let iosRequestMicPermissionFn: (() => Promise<NativeMicPermissionResult>) | null = null
 	// #endif
 
-	/** 申请麦克风权限（Android 用 UTSAndroid；iOS 检查授权状态 + not-determined 主动请求）
-	 *  deniedForever=true 表示系统不会再弹授权窗，只能引导去系统设置开启 */
-	async function ensureNativeMicPermission(): Promise<NativeMicPermissionResult> {
-		// #ifdef APP-ANDROID
-		return await new Promise<NativeMicPermissionResult>((resolve) => {
-			const activity = UTSAndroid.getUniActivity()
-			if (activity == null) {
-				resolve(new NativeMicPermissionResult(false, false))
-				return
-			}
-			const permission = ["android.permission.RECORD_AUDIO"] as string[]
-			if (UTSAndroid.checkSystemPermissionGranted(activity, permission)) {
+	// #ifdef APP-ANDROID
+	function ensureAndroidPermission(permissionName: string): Promise<NativeMicPermissionResult> {
+		return new Promise<NativeMicPermissionResult>((resolve) => {
+			if (hasPermission(permissionName)) {
 				resolve(new NativeMicPermissionResult(true, false))
 				return
 			}
-			UTSAndroid.requestSystemPermission(
-				activity,
-				permission,
-				(allGranted: boolean, _granted: string[]) => {
-					resolve(new NativeMicPermissionResult(allGranted, false))
-				},
-				(doNotAskAgain: boolean, _denied: string[]) => {
-					resolve(new NativeMicPermissionResult(false, doNotAskAgain))
-				},
-			)
+			requestPermissionsDetail([permissionName] as string[], (granted: boolean, doNotAskAgain: boolean) => {
+				resolve(new NativeMicPermissionResult(granted, doNotAskAgain))
+			})
 		})
+	}
+
+	/** uni-app x 按应用的 targetSdkVersion 校验相册权限名，读取失败时沿用旧权限。 */
+	function resolveAlbumMediaPermission(): string {
+		return getTargetSdkVersion() >= 33
+			? "android.permission.READ_MEDIA_IMAGES"
+			: "android.permission.READ_EXTERNAL_STORAGE"
+	}
+	// #endif
+
+	/** 申请麦克风权限（Android 走权限插件；iOS 检查授权状态 + not-determined 主动请求）
+	 *  deniedForever=true 表示系统不会再弹授权窗，只能引导去系统设置开启 */
+	async function ensureNativeMicPermission(): Promise<NativeMicPermissionResult> {
+		// #ifdef APP-ANDROID
+		return await ensureAndroidPermission("android.permission.RECORD_AUDIO")
 		// #endif
 		// #ifdef APP-IOS
 		const authSetting = uni.getAppAuthorizeSetting()
@@ -868,18 +854,10 @@
 		return new NativeMicPermissionResult(true, false)
 		// #endif
 		// #ifdef APP-HARMONY
-		// 鸿蒙：UTSHarmony.requestSystemPermission 弹系统授权窗（已授权时不重复弹）。
-		// 无静默预检 API，直接请求；拒绝（含「不再询问」）由 fail 回调返回。
 		return await new Promise<NativeMicPermissionResult>((resolve) => {
-			UTSHarmony.requestSystemPermission(
-				["ohos.permission.MICROPHONE"] as string[],
-				(allRight: boolean, _granted: string[]) => {
-					resolve(new NativeMicPermissionResult(allRight, false))
-				},
-				(doNotAskAgain: boolean, _denied: string[]) => {
-					resolve(new NativeMicPermissionResult(false, doNotAskAgain))
-				},
-			)
+			requestHarmonyMicPermission((granted: boolean, doNotAskAgain: boolean) => {
+				resolve(new NativeMicPermissionResult(granted, doNotAskAgain))
+			})
 		})
 		// #endif
 	}
@@ -894,13 +872,7 @@
 			success: (res) => {
 				if (res.confirm == true) {
 					// #ifdef APP-ANDROID
-					const activity = UTSAndroid.getUniActivity()
-					if (activity != null) {
-						UTSAndroid.gotoSystemPermissionActivity(
-							activity,
-							[permissionName] as string[],
-						)
-					}
+					openPermissionSettings([permissionName] as string[])
 					// #endif
 					// #ifdef APP-IOS
 					uni.openAppAuthorizeSetting({})
@@ -921,102 +893,6 @@
 			t("Mobile.AgentDetail.micPermissionSystemContent"),
 			"android.permission.RECORD_AUDIO",
 		)
-	}
-
-	/** 申请相机权限（Android 用 UTSAndroid；iOS 检查授权状态）
-	 *  deniedForever=true 表示系统不会再弹授权窗，只能引导去系统设置开启 */
-	async function ensureNativeCameraPermission(): Promise<NativeMicPermissionResult> {
-		// #ifdef APP-ANDROID
-		return await new Promise<NativeMicPermissionResult>((resolve) => {
-			const activity = UTSAndroid.getUniActivity()
-			if (activity == null) {
-				resolve(new NativeMicPermissionResult(false, false))
-				return
-			}
-			const permission = ["android.permission.CAMERA"] as string[]
-			if (UTSAndroid.checkSystemPermissionGranted(activity, permission)) {
-				resolve(new NativeMicPermissionResult(true, false))
-				return
-			}
-			UTSAndroid.requestSystemPermission(
-				activity,
-				permission,
-				(allGranted: boolean, _granted: string[]) => {
-					resolve(new NativeMicPermissionResult(allGranted, false))
-				},
-				(doNotAskAgain: boolean, _denied: string[]) => {
-					resolve(new NativeMicPermissionResult(false, doNotAskAgain))
-				},
-			)
-		})
-		// #endif
-		// #ifdef APP-IOS
-		const authSetting = uni.getAppAuthorizeSetting()
-		if (authSetting.cameraAuthorized == "authorized") {
-			return new NativeMicPermissionResult(true, false)
-		}
-		if (authSetting.cameraAuthorized == "denied") {
-			// iOS 拒绝后同样无法再弹授权窗，须去系统设置开启
-			return new NativeMicPermissionResult(false, true)
-		}
-		// not determined：chooseImage 时系统才弹窗，先放行
-		return new NativeMicPermissionResult(true, false)
-		// #endif
-	}
-
-	// #ifdef APP-ANDROID
-	/** 解析相册媒体权限：targetSdk>=33 用 READ_MEDIA_IMAGES，否则用旧 READ_EXTERNAL_STORAGE。
-	 *  uni-app x 运行时对两侧都做硬校验——targetSdk<33 请求新媒体权限抛 IllegalStateException
-	 *  （本生产基座 targetSdk=32 实测），targetSdk>=33 请求旧权限抛 IllegalArgumentException，
-	 *  必须按运行时 targetSdkVersion 分流，不能固定只请求某一个。 */
-	function resolveAlbumMediaPermission(): string {
-		try {
-			const activity = UTSAndroid.getUniActivity()
-			const appInfo = activity?.getApplicationInfo()
-			if (appInfo != null && appInfo.targetSdkVersion >= 33) {
-				return "android.permission.READ_MEDIA_IMAGES"
-			}
-		} catch (_eResolve) {
-			// 读取失败按旧权限兜底（当前生产基座 targetSdk=32）
-		}
-		return "android.permission.READ_EXTERNAL_STORAGE"
-	}
-	// #endif
-
-	/** 申请相册/媒体读取权限。
-	 *  权限按运行时 targetSdkVersion 分流（见 resolveAlbumMediaPermission）：
-	 *  targetSdk>=33 请求 READ_MEDIA_IMAGES，否则 READ_EXTERNAL_STORAGE。
-	 *  临时拒绝 → 下次点击系统会再次弹授权框；永久拒绝 → 引导去系统设置。
-	 *  deniedForever=true 表示系统不会再弹授权窗，只能引导去系统设置开启 */
-	async function ensureNativeAlbumPermission(): Promise<NativeMicPermissionResult> {
-		// #ifdef APP-ANDROID
-		return await new Promise<NativeMicPermissionResult>((resolve) => {
-			const activity = UTSAndroid.getUniActivity()
-			if (activity == null) {
-				resolve(new NativeMicPermissionResult(false, false))
-				return
-			}
-			const permission = [resolveAlbumMediaPermission()] as string[]
-			if (UTSAndroid.checkSystemPermissionGranted(activity, permission)) {
-				resolve(new NativeMicPermissionResult(true, false))
-				return
-			}
-			UTSAndroid.requestSystemPermission(
-				activity,
-				permission,
-				(allGranted: boolean, _granted: string[]) => {
-					resolve(new NativeMicPermissionResult(allGranted, false))
-				},
-				(doNotAskAgain: boolean, _denied: string[]) => {
-					resolve(new NativeMicPermissionResult(false, doNotAskAgain))
-				},
-			)
-		})
-		// #endif
-		// #ifdef APP-IOS
-		// iOS 相册权限由 uni.chooseImage 内部申请（系统弹窗），无需预申请
-		return new NativeMicPermissionResult(true, false)
-		// #endif
 	}
 
 	function clearNativeRecordStartWatchdog(): void {
@@ -2037,13 +1913,14 @@
 	function nativeChooseImage(sourceType: string, maxCount: number): void {
 		// #ifdef APP-ANDROID
 		if (sourceType == "camera") {
-			ensureNativeCameraPermission().then((result: NativeMicPermissionResult) => {
+			const cameraPermission = "android.permission.CAMERA"
+			ensureAndroidPermission(cameraPermission).then((result: NativeMicPermissionResult) => {
 				if (result.granted != true) {
 					if (result.deniedForever == true) {
 						guideNativePermissionSettings(
 							t("Mobile.AgentDetail.cameraPermissionTitle"),
 							t("Mobile.AgentDetail.cameraPermissionSystemContent"),
-							"android.permission.CAMERA",
+							cameraPermission,
 						)
 					}
 					evalNativeMediaFiles(false, "chooseImage", true, "", [] as UTSJSONObject[])
@@ -2055,13 +1932,14 @@
 		}
 		// Android 相册：先申请媒体读取权限（按 targetSdkVersion 分流 READ_MEDIA_IMAGES /
 		// READ_EXTERNAL_STORAGE，见 resolveAlbumMediaPermission），否则 uni.chooseImage 未授权会直接报 UniError
-		ensureNativeAlbumPermission().then((result: NativeMicPermissionResult) => {
+		const albumPermission = resolveAlbumMediaPermission()
+		ensureAndroidPermission(albumPermission).then((result: NativeMicPermissionResult) => {
 			if (result.granted != true) {
 				if (result.deniedForever == true) {
 					guideNativePermissionSettings(
 						t("Mobile.AgentDetail.albumPermissionTitle"),
 						t("Mobile.AgentDetail.albumPermissionSystemContent"),
-						resolveAlbumMediaPermission(),
+						albumPermission,
 					)
 				}
 				// 临时拒绝：静默，下次点击系统会再次弹授权框

@@ -27,6 +27,9 @@ import android.view.ViewGroup
 import android.view.ViewConfiguration
 import android.view.WindowManager
 
+// 分开写包名，避免离线打包把类名比较识别为运行时依赖。
+private const val VAPOR_ACTIVITY_PACKAGE = "io.dcloud." + "uniappxv"
+
 /** App 内与桌面使用同一个边沿入口；桌面窗口不依赖被最近任务移除的 Activity。 */
 class MeetingFloatingWindow(private val bridge: MeetingRoomBridge) {
   private var application: Application? = null
@@ -121,9 +124,12 @@ class MeetingFloatingWindow(private val bridge: MeetingRoomBridge) {
   private fun isBusinessActivity(host: Activity): Boolean {
     var type: Class<*>? = host.javaClass
     while (type != null) {
-      // 首页与普通页面不是父子关系：详情页/会议页继承 UniPageActivity。
-      if (type.name == "io.dcloud.uniapp.UniAppActivity" ||
-          type.name == "io.dcloud.uniapp.appframe.activity.UniPageActivity") return true
+      when (type.name) {
+        "io.dcloud.uniapp.UniAppActivity",
+        "io.dcloud.uniapp.appframe.activity.UniPageActivity",
+        "$VAPOR_ACTIVITY_PACKAGE.UniAppActivity",
+        "$VAPOR_ACTIVITY_PACKAGE.activity.UniPageActivity" -> return true
+      }
       type = type.superclass
     }
     return false

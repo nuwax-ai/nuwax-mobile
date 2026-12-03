@@ -252,8 +252,7 @@
   /**
    * 成员行（ConversationMemberDto 投影）。
    * ★role 对齐服务端 ImConstants：1=普通成员 2=管理员 3=群主（缺省按 1）；
-   *   self=是否我自己（服务端算好）；
-   *   contactState=智联录关系（""=无 1=已互加 2=对方申请中 3=我已申请，见 apiImContacts）。
+   *   self=是否我自己（服务端算好）。
    */
   class GmMember {
     userId: string = "";
@@ -265,7 +264,6 @@
     role: number = 1;
     self: boolean = false;
     avatarFailed: boolean = false;
-    contactState: string = "";
     /** ★DEV-271 衔接模式：1=唤起 / 2=监听 / 0=非智能体（服务端未下发）。
      *  判「是不是智能体」只认它（>0），见 utils/im/imAgentMode.uts。 */
     agentMode: number = 0;
@@ -342,6 +340,8 @@
   const chainFailed = ref<boolean>(false);
   /** 翻页会话号：loadAll 每次自增，在途链晚归按号丢弃（重载/换群期间的旧响应）。 */
   let membersSession = 0;
+  /** 长按菜单按用户 ID 读取当前关系，覆盖已加载和后续翻页的成员。 */
+  const contactUserIds = new Set<string>();
   /** 后台链断点 cursor（空=已到末页；失败重试续拉用）。 */
   let chainCursor = "";
   /** 链累计的原始 records（含首页；全量到账后回写 @ 两入口复用的成员缓存）。 */
@@ -845,7 +845,7 @@
 
   /** 添加到智联录：非本人，且当前无任何联系人关系（已互加/申请中都不再给按钮）。 */
   function canContactOf(m: GmMember): boolean {
-    return m.self != true && m.contactState.length == 0;
+    return m.self != true && !contactUserIds.has(m.userId);
   }
 
   /** 设置群名片：与删除同口径（服务端 canManage：群主>管理员>普通成员，同级不可
@@ -1079,22 +1079,11 @@
   /** 气泡根节点吞点击：点在气泡空白区不落穿到下方行/入口。 */
   function handleRowMenuPopTap(): void {}
 
-  // ===== 智联录关系（原 markContacts 改「会话内一次拉取建表 + 逐页套用」：渐进
-  //       翻页下后续页的新行也要标，不必每页重拉整表关系）=====
-  /** 关系表（会话内缓存；null=拉取失败当无关系）。 */
-  let contactStates: Map<string, string> | null = null;
-  let contactStatesSession = -1;
-
-  /** 拉取智联录关系整表建 userId → status(1/2/3) 表（一次会话只拉一次，失败静默）。 */
-  async function ensureContactStates(session: number): Promise<void> {
-    if (contactStatesSession == session) {
-      return;
-    }
-    contactStatesSession = session;
-    contactStates = null;
+  /** 每次重载拉取一次智联录关系，只记录互加或申请中的用户。 */
+  async function loadContactUserIds(session: number): Promise<void> {
     try {
       const res = await apiImContacts();
-      if (apiResCode(res) != SUCCESS_CODE) {
+      if (session != membersSession || apiResCode(res) != SUCCESS_CODE) {
         return;
       }
       const dataRaw = apiResData<any>(res);
@@ -1107,32 +1096,20 @@
         return;
       }
       const items = itemsRaw as UTSJSONObject[];
-      const map = new Map<string, string>();
+      const loadedIds: string[] = [];
       for (let i = 0; i < items.length; i++) {
         const id = readString(items[i], "userId");
         const st = readString(items[i], "status");
         if (id.length == 0 || (st != "1" && st != "2" && st != "3")) {
           continue;
         }
-        map.set(id, st);
+        loadedIds.push(id);
       }
-      contactStates = map;
+      for (const id of loadedIds) {
+        contactUserIds.add(id);
+      }
     } catch (_error) {
       // 静默
-    }
-  }
-
-  /** 把关系表套到行上（1/2/3 之外一律当无关系；决定「添加到智联录」入口显隐）。 */
-  function applyContactStates(rows: GmMember[]): void {
-    const map = contactStates;
-    if (map == null) {
-      return;
-    }
-    for (let i = 0; i < rows.length; i++) {
-      const st = map.get(rows[i].userId);
-      if (st != null && st.length > 0) {
-        rows[i].contactState = st;
-      }
     }
   }
 
@@ -1179,16 +1156,13 @@
       }
       chainPages++;
       const rows = members.value;
-      const added: GmMember[] = [];
       for (let i = 0; i < page.records.length; i++) {
         chainRawRecords.push(page.records[i]);
         const m = parseMemberRow(page.records[i]);
         if (m != null) {
           rows.push(m);
-          added.push(m);
         }
       }
-      applyContactStates(added);
       rows.sort((a: GmMember, b: GmMember): number => b.role - a.role);
       members.value = copyMembers(rows);
       resolveRowAvatars();
@@ -1221,6 +1195,7 @@
     // 新会话：在途翻页链作废，链状态与渲染窗口复位
     membersSession++;
     const session = membersSession;
+    contactUserIds.clear();
     chainRunning.value = false;
     chainFailed.value = false;
     chainCursor = "";
@@ -1259,11 +1234,10 @@
       loading.value = false;
       inited = true;
       // 智联录关系标记（决定「添加到智联录」按钮显隐）；失败静默=当无关系处理
-      await ensureContactStates(session);
+      await loadContactUserIds(session);
       if (session != membersSession) {
         return;
       }
-      applyContactStates(out);
       // 后台串行补齐后续页（>100 人群）；链完成前搜索只覆盖已到账行。
       // 单页即全量（≤100 人群）时直接回写成员缓存（@ 两入口复用）
       if (page.nextCursor.length > 0) {
@@ -1524,13 +1498,14 @@
 
   // ===== 成员操作：添加到智联录（不传 direct：走申请/对方同意链路） =====
   async function handleContactTap(m: GmMember): Promise<void> {
-    if (m.contactState.length > 0 || contactAdding.value) {
+    if (!canContactOf(m) || contactAdding.value) {
       return;
     }
     contactAdding.value = true;
     try {
       const res = await apiImAddContact(m.userId, "");
       if (apiResCode(res) == SUCCESS_CODE) {
+        contactUserIds.add(m.userId);
         // ContactAddResult：accepted 决定文案；alreadyContact=早已是联系人
         const dataRaw = apiResData<any>(res);
         const dataObj = dataRaw != null ? (dataRaw as UTSJSONObject) : null;
@@ -1541,13 +1516,10 @@
           already = readBool(dataObj, "alreadyContact");
         }
         if (already) {
-          m.contactState = "1";
           uni.showToast({ title: t("Mobile.Message.alreadyContact"), icon: "none" });
         } else if (accepted) {
-          m.contactState = "1";
           uni.showToast({ title: t("Mobile.Message.contactAdded"), icon: "none" });
         } else {
-          m.contactState = "3";
           uni.showToast({ title: t("Mobile.Message.contactRequestSent"), icon: "none" });
         }
       } else {

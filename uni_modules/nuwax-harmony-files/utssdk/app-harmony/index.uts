@@ -1,0 +1,95 @@
+import { OpenLinkOptions, Want } from "@kit.AbilityKit";
+import { BusinessError } from "@kit.BasicServicesKit";
+import fs from "@ohos.file.fs";
+import fileUri from "@ohos.file.fileuri";
+import picker from "@ohos.file.picker";
+
+/** USER_DATA_PATH (unifile://usr) 对应的沙盒真实目录。 */
+export function getHarmonyAppFilesDir(): string {
+  return UTSHarmony.getUIAbilityContext().getApplicationContext().filesDir;
+}
+
+function sandboxPath(filePath: string): string {
+  const prefix = "unifile://usr/";
+  if (!filePath.startsWith(prefix)) {
+    return filePath;
+  }
+  const directory = getHarmonyAppFilesDir();
+  const separator = directory.endsWith("/") ? "" : "/";
+  return directory + separator + filePath.substring(prefix.length);
+}
+
+async function pickDownloadDirectory(): Promise<string | null> {
+  const options = new picker.DocumentSaveOptions();
+  options.pickerMode = picker.DocumentPickerMode.DOWNLOAD;
+  const documentPicker = new picker.DocumentViewPicker(UTSHarmony.getUIAbilityContext());
+  try {
+    const uris = await documentPicker.save(options);
+    if (uris.length == 0) {
+      throw new Error("The download picker returned no directory");
+    }
+    return uris[0];
+  } catch (e) {
+    const error = e as BusinessError;
+    if (error.code == 1001 || (error.message ?? "").toLowerCase().indexOf("cancel") >= 0) {
+      return null;
+    }
+    throw e;
+  }
+}
+
+function copyToDirectory(sourcePath: string, directoryUri: string, fileName: string): void {
+  const separator = directoryUri.endsWith("/") ? "" : "/";
+  const targetUri = directoryUri + separator + encodeURIComponent(fileName);
+  const targetPath = new fileUri.FileUri(targetUri).path;
+  const source = fs.openSync(sourcePath, fs.OpenMode.READ_ONLY);
+  try {
+    const target = fs.openSync(targetPath, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
+    try {
+      fs.copyFileSync(source.fd, target.fd);
+    } finally {
+      fs.closeSync(target);
+    }
+  } finally {
+    fs.closeSync(source);
+  }
+}
+
+/** DOWNLOAD 模式返回授权目录。取消时返回 null，失败时拒绝。 */
+export async function copyHarmonyFileToDownloads(filePath: string, fileName: string): Promise<string | null> {
+  try {
+    const sourcePath = sandboxPath(filePath);
+    const directoryUri = await pickDownloadDirectory();
+    if (directoryUri != null) {
+      copyToDirectory(sourcePath, directoryUri, fileName);
+    }
+    return directoryUri;
+  } catch (e) {
+    console.error("保存到系统下载目录失败:", e);
+    throw new Error("Failed to save to the system download directory");
+  }
+}
+
+/** 优先打开本次授权的目录，失败时再以文件管理应用的 Ability 打开。 */
+export async function openHarmonyDownloadDirectory(directoryUri: string): Promise<boolean> {
+  try {
+    const context = UTSHarmony.getUIAbilityContext();
+    const options: OpenLinkOptions = { parameters: { fileUri: directoryUri } };
+    try {
+      await context.openLink("filemanager://openDirectory", options);
+    } catch (e) {
+      console.error("按目录打开文件管理失败:", e);
+      const want: Want = {
+        bundleName: "com.huawei.hmos.files",
+        abilityName: "EntryAbility",
+        uri: directoryUri,
+        parameters: { fileUri: directoryUri },
+      };
+      await context.startAbility(want);
+    }
+    return true;
+  } catch (e) {
+    console.error("打开系统文件失败:", e);
+    return false;
+  }
+}

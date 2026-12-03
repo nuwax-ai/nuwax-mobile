@@ -58,6 +58,8 @@ function fixture(platform = "APP-ANDROID") {
     computed: (getter: () => unknown) => ({ get value() { return getter(); } }),
     installComposerObserver: vi.fn(), measureHomeInputBaseBottom: vi.fn(),
     startAndroidImePolling: vi.fn(), stopAndroidImePolling: vi.fn(), homeInputBaseBottom: -1,
+    lastHomeKeyboardHeight: 0, estimatedIosKeyboardHeight: () => 320,
+    iosKbHeightCeiling: 0, iosPendingKbHeight: 0, iosCeilingTimer: 0,
     keyboardHeight: { value: 320 }, homeKeyboardOffset: { value: 0 }, showExtraContainer: { value: false },
     quickPopupVisible: { value: true }, quickPopupMode: { value: "expert" },
     quickPopupBlurTimer: null, quickPopupFocusTimer: null, skipCloseExtraOnBlur: false,

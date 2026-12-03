@@ -20,9 +20,7 @@ import { meetingMediaSupported } from "@/utils/meeting/meetingMedia";
 import { markNativeMeetingInviteHandled } from "@/features/voip/integration";
 import { getNativeMeetingInviteState } from "@/uni_modules/nuwax-voip";
 import { hideHandledMeetingInviteBanner } from "@/utils/im/meetingInviteBanner";
-// ★勿改成 @kit.NotificationKit 具名导入：基座 JS 运行时模块表不提供 notificationManager
-//   具名导出（SyntaxError，2026-10-22 真机实锤），必须默认导入（官方 runtime 同款）。
-import notificationManager from "@ohos.notificationManager";
+import { isHarmonyNotificationEnabled, requestHarmonyNotificationPermission } from "@/uni_modules/nuwax-notification-clear";
 // #endif
 // #ifdef APP-ANDROID
 // vapor V10：纯 uts 文件禁 UTSAndroid 与 android.*（Build 等），
@@ -781,25 +779,15 @@ function iosNotifyPermissionState(): string {
  * 未开启时同样用 asked 标记区分「还没问过」与「问过被拒」。
  * ★读状态失败（技术性问题）返回 UNKNOWN，不落任何标记。
  */
-function harmonyNotifyPermissionState(): Promise<string> {
-  return new Promise<string>((resolve) => {
-    try {
-      notificationManager
-        .isNotificationEnabled()
-        .then((enabled: boolean): void => {
-          if (enabled) {
-            resolve(IM_NOTIFY_PERMISSION_GRANTED);
-            return;
-          }
-          resolve(notifyAskedBefore() ? IM_NOTIFY_PERMISSION_DENIED : IM_NOTIFY_PERMISSION_UNDETERMINED);
-        })
-        .catch((_e: any | null): void => {
-          resolve(IM_NOTIFY_PERMISSION_UNKNOWN);
-        });
-    } catch (_e) {
-      resolve(IM_NOTIFY_PERMISSION_UNKNOWN);
+async function harmonyNotifyPermissionState(): Promise<string> {
+  try {
+    if (await isHarmonyNotificationEnabled()) {
+      return IM_NOTIFY_PERMISSION_GRANTED;
     }
-  });
+    return notifyAskedBefore() ? IM_NOTIFY_PERMISSION_DENIED : IM_NOTIFY_PERMISSION_UNDETERMINED;
+  } catch (_e) {
+    return IM_NOTIFY_PERMISSION_UNKNOWN;
+  }
 }
 // #endif
 
@@ -928,43 +916,25 @@ function requestAndroidNotifyPermission(attempt: number = 0): void {
  * ★标记在 promise 落地后落：isNotificationEnabled 本身失败（读不到状态）不算「问过」，
  *   下次登录还能再试。
  */
-function requestHarmonyNotifyPermission(): void {
+async function requestHarmonyNotifyPermission(): Promise<void> {
   if (notifyAskedBefore() || notifyAskInFlight) {
     return;
   }
+  notifyAskInFlight = true;
   try {
-    const context = UTSHarmony.getUIAbilityContext();
-    notificationManager
-      .isNotificationEnabled()
-      .then((enabled: boolean): void => {
-        if (enabled) {
-          markNotifyAsked();
-          return;
-        }
-        notifyAskInFlight = true;
-        notificationManager
-          .requestEnableNotification(context)
-          .then((): void => {
-            notifyAskInFlight = false;
-            markNotifyAsked();
-            console.error("[ImPush][hm] notification granted");
-          })
-          .catch((e: any | null): void => {
-            // 用户拒绝 / 系统弹窗已用尽 / 开关被关：不阻塞使用，推送到时系统仍会静默丢弃。
-            // 调用已有明确响应，视为「已问过」，不重复打扰。
-            notifyAskInFlight = false;
-            markNotifyAsked();
-            console.error(`[ImPush][hm] notification not enabled: ${e}`);
-          });
-      })
-      .catch((_e: any | null): void => {
-        // 读不到通知状态：技术性失败，不落标记
-        notifyAskInFlight = false;
-        console.error("[ImPush][hm] isNotificationEnabled fail（下次登录再试）");
-      });
+    if (await isHarmonyNotificationEnabled()) {
+      markNotifyAsked();
+      return;
+    }
+    const granted = await requestHarmonyNotificationPermission();
+    markNotifyAsked();
+    if (granted) {
+      console.error("[ImPush][hm] notification granted");
+    }
   } catch (e) {
+    console.error("[ImPush][hm] requestHarmonyNotifyPermission failed（下次登录再试）:", e);
+  } finally {
     notifyAskInFlight = false;
-    console.error("[ImPush][hm] requestHarmonyNotifyPermission threw:", e);
   }
 }
 // #endif
@@ -991,7 +961,7 @@ export function requestImNotifyPermission(): void {
   requestAndroidNotifyPermission();
   // #endif
   // #ifdef APP-HARMONY
-  requestHarmonyNotifyPermission();
+  void requestHarmonyNotifyPermission();
   // #endif
   // #ifdef APP-IOS
   // iOS 没有独立的「申请通知权限」API：系统授权窗由 uni-push 模块在**初始化时**申请。

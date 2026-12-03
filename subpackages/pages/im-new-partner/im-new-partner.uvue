@@ -243,7 +243,7 @@
     rows: NpRecord[] = [];
   }
 
-  /** 搜索结果行（action 随通讯录刷新重算后重写字段刷新）。 */
+  /** 搜索结果行（action 随通讯录刷新）。 */
   class NpHit {
     userId: string = "";
     displayName: string = "";
@@ -443,28 +443,36 @@
     }
   }
 
-  /** 通讯录刷新后重算搜索行动作（判据是我的通讯录，不是搜索结果自己）。
-      ★须声明在 loadRecords 之前：UTS 同级函数前向引用报 error18。 */
+  function hitActionOf(userId: string): string {
+    const status = contactStatusByUserId.get(userId);
+    if (status == 1) return "added";
+    if (status == 3) return "waiting";
+    if (status == 2) return "accept";
+    return "add";
+  }
+
+  function copyHit(source: NpHit): NpHit {
+    const hit = new NpHit();
+    hit.userId = source.userId;
+    hit.displayName = source.displayName;
+    hit.avatarRaw = source.avatarRaw;
+    hit.avatarDisplay = source.avatarDisplay;
+    hit.avatarFailed = source.avatarFailed;
+    hit.action = source.action;
+    return hit;
+  }
+
+  /** 通讯录刷新后替换动作有变化的搜索行，让 Vapor 更新按钮。 */
   function refreshHitActions(): void {
-    const statusOf = (userId: string): string => {
-      const st = contactStatusByUserId.get(userId);
-      if (st == null) {
-        return "add";
-      }
-      if (st == 1) {
-        return "added";
-      }
-      if (st == 3) {
-        return "waiting";
-      }
-      if (st == 2) {
-        return "accept";
-      }
-      return "add";
-    };
     const rows = hits.value;
     for (let i = 0; i < rows.length; i++) {
-      rows[i].action = statusOf(rows[i].userId);
+      const current = rows[i];
+      const action = hitActionOf(current.userId);
+      if (current.action != action) {
+        const next = copyHit(current);
+        next.action = action;
+        rows.splice(i, 1, next);
+      }
     }
   }
 
@@ -550,8 +558,15 @@
     row.avatarFailed = true;
   }
 
-  function handleHitAvatarError(m: NpHit): void {
-    m.avatarFailed = true;
+  function handleHitAvatarError(failed: NpHit): void {
+    const rows = hits.value;
+    const index = rows.findIndex((hit: NpHit): boolean => hit.userId == failed.userId);
+    if (index < 0) return;
+    const current = rows[index];
+    if (current.avatarDisplay != failed.avatarDisplay || current.avatarFailed) return;
+    const next = copyHit(current);
+    next.avatarFailed = true;
+    rows.splice(index, 1, next);
   }
 
   // ===== 行点按：进单聊（三态全部可点，PC DEV-418 口径）=====
@@ -653,19 +668,23 @@
     hits.value = [];
   }
 
-  /** 批量解析搜索结果头像（口径同 resolveRecordAvatars）。 */
-  function resolveHitAvatars(): void {
+  /** 写回当前搜索行，保留解析期间已刷新的联系人动作。 */
+  function resolveHitAvatars(seq: number): void {
     const rows = hits.value;
     for (let i = 0; i < rows.length; i++) {
-      const row = rows[i];
-      const raw = row.avatarRaw;
+      const index = i;
+      const raw = rows[index].avatarRaw;
       if (raw.length == 0) {
         continue;
       }
       resolveImAvatarDisplay(raw, AVATAR_PX).then((resolved: string): void => {
-        if (resolved != raw && resolved != row.avatarDisplay) {
-          row.avatarDisplay = resolved;
-          row.avatarFailed = false;
+        if (seq != searchSeq) return;
+        const current = rows[index];
+        if (resolved != raw && resolved != current.avatarDisplay) {
+          const next = copyHit(current);
+          next.avatarDisplay = resolved;
+          next.avatarFailed = false;
+          rows.splice(index, 1, next);
         }
       });
     }
@@ -712,14 +731,14 @@
             hit.displayName = nickName.length > 0 ? nickName : readString(item, "userName");
             hit.avatarRaw = readString(item, "avatar");
             hit.avatarDisplay = imAvatarDisplayUrl(hit.avatarRaw, AVATAR_PX);
+            hit.action = hitActionOf(userId);
             rows.push(hit);
           }
         }
       }
       hits.value = rows;
-      refreshHitActions();
       searchLoading.value = false;
-      resolveHitAvatars();
+      resolveHitAvatars(seq);
     } catch (e) {
       if (seq == searchSeq) {
         searchLoading.value = false;

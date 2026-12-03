@@ -60,9 +60,27 @@ export NUWAX_APPID="${NUWAX_APPID:-__UNI__8BF05E4}"
 _nuwax_load_local_secrets
 unset -f _nuwax_load_local_secrets
 
+NUWAX_RENDER_MODE="$(node "$_NUWAX_LB_ENV_DIR/render-mode.mjs")" || return 1
+export NUWAX_RENDER_MODE
+_nuwax_platform_work="$NUWAX_LOCAL_BASE_ROOT"
+if [[ "$NUWAX_RENDER_MODE" == vapor ]]; then
+  export NUWAX_VAPOR=1
+  export NUWAX_ANDROID_SDK_PROJECT_NAME=xvnativeproject
+  export NUWAX_ANDROID_SDK_NAME_PREFIX=Android-uni-app-x-vapor-SDK
+  export NUWAX_ANDROID_SDK_ARCHIVE_NAME="UniAppX-Android-Vapor-$NUWAX_HX_VERSION.zip"
+  export NUWAX_IOS_SDK_NAME="UniAppXSDK-iOS-Vapor@$NUWAX_HX_VERSION"
+  _nuwax_platform_work="$NUWAX_LOCAL_BASE_ROOT/vapor"
+else
+  export NUWAX_VAPOR=0
+  export NUWAX_ANDROID_SDK_PROJECT_NAME=uniappxnativepackage
+  export NUWAX_ANDROID_SDK_NAME_PREFIX=Android-uni-app-x-SDK
+  export NUWAX_ANDROID_SDK_ARCHIVE_NAME="UniAppX-Android-$NUWAX_HX_VERSION.zip"
+  export NUWAX_IOS_SDK_NAME="UniAppX-iOS@$NUWAX_HX_VERSION"
+fi
+
 # ---------- iOS ----------
-export UNIAPPX_SDK_ROOT="${UNIAPPX_SDK_ROOT:-$NUWAX_SDK_ROOT/ios/${NUWAX_HX_VERSION}/UniAppX-iOS@${NUWAX_HX_VERSION}}"
-export IOS_ESP_BUILD_ROOT="${IOS_ESP_BUILD_ROOT:-$NUWAX_LOCAL_BASE_ROOT/ios}"
+export UNIAPPX_SDK_ROOT="${UNIAPPX_SDK_ROOT:-$NUWAX_SDK_ROOT/ios/$NUWAX_HX_VERSION/$NUWAX_IOS_SDK_NAME}"
+export IOS_ESP_BUILD_ROOT="${IOS_ESP_BUILD_ROOT:-$_nuwax_platform_work/ios}"
 export IOS_ESP_OUT="${IOS_ESP_OUT:-$IOS_ESP_BUILD_ROOT/out}"
 export IOS_ESP_FRAMEWORKS_DIR="${IOS_ESP_FRAMEWORKS_DIR:-$IOS_ESP_BUILD_ROOT/official/build/frameworks-iphoneos}"
 
@@ -70,23 +88,24 @@ export IOS_ESP_FRAMEWORKS_DIR="${IOS_ESP_FRAMEWORKS_DIR:-$IOS_ESP_BUILD_ROOT/off
 # build 号（14915/14987…）随 HX 版本变；glob 匹配 sdk/ 下实际目录，避免硬编码 14915。
 if [[ -z "${UNIAPPX_ANDROID_SDK_ROOT:-}" ]]; then
   _NUWAX_ANDROID_SDK=""
-  for _d in "$NUWAX_SDK_ROOT"/android/"${NUWAX_HX_VERSION}"/Android-uni-app-x-SDK@*-"${NUWAX_HX_VERSION}"; do
-    if [[ -d "$_d/uniappxnativepackage" ]]; then
+  for _d in "$NUWAX_SDK_ROOT/android/$NUWAX_HX_VERSION/$NUWAX_ANDROID_SDK_NAME_PREFIX"@*-"$NUWAX_HX_VERSION"; do
+    if [[ -d "$_d/$NUWAX_ANDROID_SDK_PROJECT_NAME" ]]; then
       _NUWAX_ANDROID_SDK="$_d"; break
     fi
   done
   [[ -n "$_NUWAX_ANDROID_SDK" ]] && export UNIAPPX_ANDROID_SDK_ROOT="$_NUWAX_ANDROID_SDK"
   unset _d _NUWAX_ANDROID_SDK
 fi
-export ANDROID_ESP_WORK="${ANDROID_ESP_WORK:-$NUWAX_LOCAL_BASE_ROOT/android}"
+export ANDROID_ESP_WORK="${ANDROID_ESP_WORK:-$_nuwax_platform_work/android}"
+unset _nuwax_platform_work
 # 按版本选 work 工程，避免多 checkout 共享符号链接互相污染。
 # 默认 NUWAX_HX_VERSION=5.24（与当前 HBuilderX 对齐）；回退其他版本时显式 export 覆盖。
 # glob 匹配 build 号（14915/14987…），匹配不到则回退旧的 project 符号链接。
 if [[ -z "${ANDROID_ESP_PROJECT:-}" ]]; then
   _NUWAX_PROJ_MATCH=""
-  for _d in "$NUWAX_LOCAL_BASE_ROOT"/android/Android-uni-app-x-SDK@*-"${NUWAX_HX_VERSION}"; do
-    if [[ -d "$_d/uniappxnativepackage" ]]; then
-      _NUWAX_PROJ_MATCH="$_d/uniappxnativepackage"
+  for _d in "$ANDROID_ESP_WORK/$NUWAX_ANDROID_SDK_NAME_PREFIX"@*-"$NUWAX_HX_VERSION"; do
+    if [[ -d "$_d/$NUWAX_ANDROID_SDK_PROJECT_NAME" ]]; then
+      _NUWAX_PROJ_MATCH="$_d/$NUWAX_ANDROID_SDK_PROJECT_NAME"
       break
     fi
   done
@@ -114,12 +133,13 @@ if [[ ! -d "$NUWAX_OFFLINE_SDK_HOME/sdk" && ! -d "$NUWAX_OFFLINE_SDK_HOME/archiv
 fi
 
 if [[ "${NUWAX_LOCAL_BASE_ENV_VERBOSE:-0}" == "1" ]]; then
+  echo "NUWAX_RENDER_MODE=$NUWAX_RENDER_MODE"
   echo "NUWAX_HX_VERSION=$NUWAX_HX_VERSION"
   echo "NUWAX_OFFLINE_SDK_HOME=$NUWAX_OFFLINE_SDK_HOME"
   echo "NUWAX_MAIN_ROOT=$NUWAX_MAIN_ROOT"
   echo "UNIAPPX_SDK_ROOT=$UNIAPPX_SDK_ROOT"
   echo "IOS_ESP_BUILD_ROOT=$IOS_ESP_BUILD_ROOT"
-  echo "UNIAPPX_ANDROID_SDK_ROOT=$UNIAPPX_ANDROID_SDK_ROOT"
+  echo "UNIAPPX_ANDROID_SDK_ROOT=${UNIAPPX_ANDROID_SDK_ROOT:-}"
   echo "ANDROID_ESP_WORK=$ANDROID_ESP_WORK"
   echo "HARMONY_ESP_WORK=$HARMONY_ESP_WORK"
 fi

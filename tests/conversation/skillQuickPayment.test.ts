@@ -29,6 +29,7 @@ function listFixture() {
     "return { handleSelect, pickHighlight };",
   ].join("\n"), {
     emit, completeAction, apiPublishedSkillDetail,
+    nextTick: (callback: () => void) => Promise.resolve().then(callback),
     props: { externalPayment: true }, subscriptionEnabled: true,
     toPayload: (item: unknown) => item,
     skillHighlightIndex: { value: 0 }, items: { value: [paid] },

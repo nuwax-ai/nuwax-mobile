@@ -186,7 +186,7 @@ function parseJsonc(text) {
  * 平台判定（保守近似）：#ifdef 条件含 APP / APP-ANDROID / APP-IOS / APP-HARMONY → App 参与；
  * #ifndef 条件含上述 → App 不参与。其余平台条件（H5 / MP-WEIXIN 等）→ App 不参与。
  */
-const APP_PLATFORM_RE = /\b(APP|APP-ANDROID|APP-IOS|APP-HARMONY|VUE3-VAPOR)\b/;
+const VAPOR_PLATFORMS = ['APP-ANDROID', 'APP-IOS', 'APP-HARMONY'];
 
 /**
  * 逐行找出「真」条件编译标记，返回 [{ line(1-based), kind: 'ifdef'|'ifndef'|'endif', cond }]。
@@ -228,55 +228,67 @@ function listCcMarkers(text) {
   return out;
 }
 
-/**
- * 条件编译感知：返回「App 端不参与编译」的行号集合（1-based）。
- * 平台判定（保守近似）：#ifdef 条件含 APP / APP-ANDROID / APP-IOS / APP-HARMONY / VUE3-VAPOR → App 参与；
- * #ifndef 条件含上述 → App 不参与。其余平台条件（H5 / MP-WEIXIN 等）→ App 不参与。
- */
-function computeNonAppLines(rawText) {
+function evaluateCondition(expression, symbols) {
+  const tokens = expression.match(/&&|\|\||[!()]|[\w-]+/g) || [];
+  let index = 0;
+  function atom() {
+    const token = tokens[index++];
+    if (token === '!') return !atom();
+    if (token === '(') {
+      const value = disjunction();
+      if (tokens[index] === ')') index++;
+      return value;
+    }
+    return symbols.has(token);
+  }
+  function conjunction() {
+    let value = atom();
+    while (tokens[index] === '&&') {
+      index++;
+      value = atom() && value;
+    }
+    return value;
+  }
+  function disjunction() {
+    let value = conjunction();
+    while (tokens[index] === '||') {
+      index++;
+      value = conjunction() || value;
+    }
+    return value;
+  }
+  return disjunction();
+}
+
+function inactiveVaporLines(markers, lineCount, platform) {
+  const symbols = new Set(['APP', 'UNI-APP-X', 'VUE3', 'VUE3-VAPOR', platform]);
   const excluded = new Set();
   const stack = [];
-  const markers = listCcMarkers(rawText);
-  const lines = rawText.split('\n');
   let mi = 0;
-  for (let i = 0; i < lines.length; i++) {
-    while (mi < markers.length && markers[mi].line === i + 1) {
+  for (let line = 1; line <= lineCount; line++) {
+    while (mi < markers.length && markers[mi].line === line) {
       const m = markers[mi++];
       if (m.kind === 'endif') { stack.pop(); continue; }
-      const appCond = APP_PLATFORM_RE.test(m.cond);
-      stack.push(m.kind === 'ifdef' ? appCond : !appCond);
+      const active = evaluateCondition(m.cond, symbols);
+      stack.push(m.kind === 'ifdef' ? active : !active);
     }
-    if (stack.some(s => !s)) excluded.add(i + 1);
+    if (stack.includes(false)) excluded.add(line);
   }
   return excluded;
 }
 
-/**
- * 按「Android 蒸汽模式包」求值条件编译，把不会编进该包的行抹成空行（保留换行，行号不变）。
- * V10 用来放过 `#ifdef APP-ANDROID && !VUE3-VAPOR` 里的 UTSAndroid 双模分支（VDOM 包仍要用）。
- */
+/** 三端 Vapor 都不会编入的源码行（1-based）。 */
+function computeNonAppLines(rawText) {
+  const markers = listCcMarkers(rawText);
+  if (markers.length === 0) return new Set();
+  const lineCount = rawText.split('\n').length;
+  const [first, ...rest] = VAPOR_PLATFORMS.map(platform => inactiveVaporLines(markers, lineCount, platform));
+  return new Set([...first].filter(line => rest.every(lines => lines.has(line))));
+}
+
 function maskVaporInactive(code) {
-  const evalAtom = (atom) => {
-    const a = atom.trim();
-    const neg = a.startsWith('!');
-    const name = neg ? a.slice(1).trim() : a;
-    const val = name === 'VUE3-VAPOR' || name === 'APP-ANDROID' || name === 'APP';
-    return neg ? !val : val;
-  };
-  const evalExpr = (cond) => cond.split('||').some(or => or.split('&&').every(evalAtom));
-  const markers = listCcMarkers(code);
-  const lines = code.split('\n');
-  const stack = [];
-  let mi = 0;
-  for (let i = 0; i < lines.length; i++) {
-    while (mi < markers.length && markers[mi].line === i + 1) {
-      const m = markers[mi++];
-      if (m.kind === 'endif') { stack.pop(); continue; }
-      stack.push(m.kind === 'ifdef' ? evalExpr(m.cond) : !evalExpr(m.cond));
-    }
-    if (stack.some(s => !s)) lines[i] = '';
-  }
-  return lines.join('\n');
+  const excluded = computeNonAppLines(code);
+  return code.split('\n').map((line, index) => excluded.has(index + 1) ? '' : line).join('\n');
 }
 
 /* ------------------------ .uvue 区块拆分 ------------------------ */
@@ -347,6 +359,37 @@ function hasAttr(attrs, name) {
   const esc = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   return new RegExp(`(^|\\s)${esc}(\\s|=|/|>|$)`).test(attrs);
 }
+
+function auditListReuse(file, template, baseLine) {
+  if (!template.includes('<list-item')) return;
+  const markers = listCcMarkers(template);
+  const lines = template.split('\n');
+  const seen = new Set();
+  for (const platform of VAPOR_PLATFORMS) {
+    const excluded = inactiveVaporLines(markers, lines.length, platform);
+    const active = lines.map((value, index) => excluded.has(index + 1) ? '' : value).join('\n');
+    const { tags, text } = parseTemplateTags(active);
+    const lineOf = lineIndexMap(text);
+    const listLoops = [];
+    for (const tag of tags) {
+      if (tag.name === 'list-view') {
+        if (tag.closing) listLoops.pop();
+        else if (!tag.selfClose) listLoops.push(0);
+      } else if (tag.name === 'list-item' && !tag.closing && hasAttr(tag.attrs, 'v-for')) {
+        const line = baseLine + lineOf(tag.pos);
+        const scope = listLoops.length - 1;
+        const issue = scope < 0 ? 'list-item v-for 和 list-view 不在同一个文件，无法复用'
+          : listLoops[scope] > 0 ? '同一个 list-view 的第二组起 list-item v-for 无法复用' : '';
+        if (scope >= 0) listLoops[scope]++;
+        const key = `${line}:${issue}`;
+        if (issue && !seen.has(key)) {
+          seen.add(key);
+          addViolation('V09', file, line, issue);
+        }
+      }
+    }
+  }
+}
 function getStaticClassTokens(attrs) {
   const m = attrs.match(/\bclass\s*=\s*"([^"]*)"/) || attrs.match(/\bclass\s*=\s*'([^']*)'/);
   if (!m) return [];
@@ -370,14 +413,20 @@ function auditTemplate(filePath, templateCode, baseLine, ctx) {
     if (!isPage && !filePath.startsWith('uni_modules/') && /^l-/.test(t.name)) {
       addViolation('V17', filePath, fl(t.pos), `<${t.name}> lime 组件（vapor 未实现 getDrawableContext）→ 换原生组件`);
     }
+    // 属性本身也可能有条件编译，记录属性行而不是标签的首行。
+    const attrLine = match => fl(t.pos + t.name.length + 1 + match.index + match[0].search(/\S/));
     const scrollAttr = t.attrs.match(/\s(?::|v-bind:)?scroll-([xy])\s*(=|\s|\/|>|$)/);
     if (scrollAttr) {
-      addViolation('V07', filePath, fl(t.pos), `<${t.name} scroll-${scrollAttr[1]}> → vapor 改 direction（横滚 direction="horizontal"）/ bounces`);
+      addViolation('V07', filePath, attrLine(scrollAttr), `<${t.name} scroll-${scrollAttr[1]}> → vapor 改 direction（横滚 direction="horizontal"）/ bounces`);
     }
-    if (/\s(?::|v-bind:)?rebound(\s|=|\/|>|$)/.test(t.attrs)) addViolation('V07', filePath, fl(t.pos), 'scroll-view rebound 已废弃 → bounces');
+    const reboundAttr = t.attrs.match(/\s(?::|v-bind:)?rebound(\s|=|\/|>|$)/);
+    if (reboundAttr) {
+      const replacement = t.name === 'swiper' ? 'disable-bounce' : 'bounces';
+      addViolation('V07', filePath, attrLine(reboundAttr), `<${t.name} rebound> 蒸汽模式已废弃 → ${replacement}`);
+    }
     if (t.name === 'scroll-view') {
-      if (/\stype\s*=\s*["']list["']/.test(t.attrs)) addViolation('V07', filePath, fl(t.pos), '<scroll-view type="list"> 蒸汽模式已废弃（编为普通 scroll-view）→ 去掉 type="list"');
-      if (hasAttr(t.attrs, 'rebound')) addViolation('V07', filePath, fl(t.pos), 'scroll-view rebound 已废弃 → bounces');
+      const typeAttr = t.attrs.match(/\s(?::|v-bind:)?type\s*=/);
+      if (typeAttr) addViolation('V07', filePath, attrLine(typeAttr), '<scroll-view type> 蒸汽模式已废弃，嵌套滚动由内层 associative-container 启用');
       // V18：页面级「条件编译包一层 scroll-view」（App 端页面默认可滚动，官方会出编译告警）
       if (isPage && ctx.nonAppLines && ctx.nonAppLines.has(fl(t.pos))) {
         addViolation('V18', filePath, fl(t.pos), '页面在 #ifndef APP 条件块里包了一层 scroll-view → vapor App 页面默认可滚动，去掉条件包裹（内容直接作页面根）');
@@ -598,6 +647,7 @@ function auditScriptBlocks(filePath, scriptBlocks, ctx, isUvue) {
     const codeSafe = stripJsComments(codeMasked, true);
     const codeRaw = stripJsComments(codeMasked, false);
     const lineOf = lineIndexMap(codeSafe);
+    const rawLineOf = lineIndexMap(codeRaw);
 
     if (isUvue && !isSetup && /export\s+default/.test(codeSafe)) {
       addViolation('V01', filePath, b.baseLine, '非 <script setup> 的选项式组件（export default）→ 转组合式 API');
@@ -607,29 +657,31 @@ function auditScriptBlocks(filePath, scriptBlocks, ctx, isUvue) {
     // V24：蒸汽模式下 createWebviewContext() 返回的对象没有 evalJS（5.34 实测 typeof 为 undefined），
     // 链式直调与「先存变量再 ctx.evalJS」都失效；返回值必须经 ensureWebviewContextEvalJS(ById) 补齐，
     // 或整处走元素级 UniWebViewElement.evalJS。
-    const em = codeSafe.match(/createWebviewContext\s*\([^)]*\)\s*\.\s*evalJS\s*\(/);
+    const em = codeSafe.match(/createWeb[Vv]iewContext\s*\([^)]*\)\s*\.\s*evalJS\s*\(/);
     if (em) addViolation('V24', filePath, b.baseLine + lineOf(em.index), 'createWebviewContext().evalJS 在 vapor 缺失 → 优先元素级 UniWebViewElement.evalJS，context 仅作 VDOM 回退');
-    for (const cw of codeRaw.matchAll(/(?<![\w$.])uni\s*\.\s*createWebviewContext\s*\(/g)) {
-      if (em && cw.index <= em.index && cw.index + 60 > em.index) continue; // 链式直调已按上面报过
+    for (const cw of codeRaw.matchAll(/(?<![\w$.])uni\s*\.\s*createWeb[Vv]iewContext\s*\(/g)) {
+      if (em && rawLineOf(cw.index) === lineOf(em.index)) continue;
       const before = codeRaw.slice(Math.max(0, cw.index - 80), cw.index);
       if (/ensureWebviewContextEvalJS(?:ById)?\s*\(\s*$/.test(before)) continue;
-      addViolation('V24', filePath, b.baseLine + lineOf(cw.index), '蒸汽模式 context 缺 evalJS → createWebviewContext 的返回值须用 ensureWebviewContextEvalJS(ById) 包一层（utils/webviewContextShim.uts）');
+      addViolation('V24', filePath, b.baseLine + rawLineOf(cw.index), '蒸汽模式 context 缺 evalJS → createWebviewContext 的返回值须用 ensureWebviewContextEvalJS(ById) 包一层（utils/webviewContextShim.uts）');
     }
     if (!/(^|\/)uni_modules\/[^/]+\/utssdk\//.test(filePath)) {
       // import 路径在字符串里，codeSafe 已把字符串抹空，必须用保留字符串的副本匹配
-      const NATIVE_IMPORT = /(?:\bfrom|\bimport|\brequire)\s*\(?\s*["'](java|javax|android|androidx|kotlin|kotlinx|com|io|org|platform|darwin)\.[\w.]*["']/g;
+      const NATIVE_IMPORT = /(?:\bfrom|\bimport|\brequire)\s*\(?\s*["'](java|javax|android|androidx|kotlin|kotlinx|com|io|org|platform|darwin|@kit|@ohos)\.[\w.]*["']/g;
       const seenImport = new Set();
       for (const ni of codeRaw.matchAll(NATIVE_IMPORT)) {
-        const key = `${b.baseLine + lineOf(ni.index)}:${ni[1]}`;
+        const line = b.baseLine + rawLineOf(ni.index);
+        const key = `${line}:${ni[1]}`;
         if (seenImport.has(key)) continue;
         seenImport.add(key);
-        addViolation('V10', filePath, b.baseLine + lineOf(ni.index), `原生 import "${ni[1]}." → 下沉 uts 插件（uni_modules/*/utssdk）`);
+        addViolation('V10', filePath, line, `原生 import "${ni[1]}." → 下沉 uts 插件（uni_modules/*/utssdk）`);
       }
-      const ua = codeSafe.match(/\b(UTSAndroid|UTSiOS)\b/);
-      if (ua) addViolation('V10', filePath, b.baseLine + lineOf(ua.index), `${ua[1]} 在页面/纯 uts 直接调用 → 下沉 uts 插件`);
-      // 蒸汽模式页面跑在 js 里，UniElement.getAndroidView 不存在（运行时 TypeError）；官方要求在 uts 插件内执行
-      const gv = codeSafe.match(/\.\s*getAndroidView\s*(<[^>]*>)?\s*\(/);
-      if (gv) addViolation('V10', filePath, b.baseLine + lineOf(gv.index), '页面/纯 uts 直接调 getAndroidView()（蒸汽模式 JS 侧无此方法，运行时 TypeError）→ 下沉 uts 插件');
+      for (const ua of codeSafe.matchAll(/\b(UTSAndroid|UTSiOS|UTSHarmony)\s*\./g)) {
+        addViolation('V10', filePath, b.baseLine + lineOf(ua.index), `${ua[1]} 在页面/纯 uts 直接调用 → 下沉 uts 插件`);
+      }
+      for (const gv of codeSafe.matchAll(/\.\s*(getAndroidView|getIOSView|getHarmonyController)\s*(?:<[^>]*>)?\s*\(/g)) {
+        addViolation('V10', filePath, b.baseLine + lineOf(gv.index), `页面/纯 uts 直接调 ${gv[1]}() → 下沉 uts 插件`);
+      }
     }
   }
 }
@@ -651,7 +703,10 @@ function auditVaporActivity(filePath, text) {
   const VDOM_ENTRY = ['io.dcloud', 'uniapp', 'UniAppActivity'].join('.');
   const VAPOR_ENTRY = ['io.dcloud', 'uniappxv', 'UniAppActivity'].join('.');
   const idx = text.indexOf(VDOM_ENTRY);
-  if (idx >= 0 && text.indexOf(VAPOR_ENTRY) < 0) {
+  // Kotlin 中把 Vapor 包名拆开写，供类名比较并避免引入运行时依赖。
+  const comparesVaporClass = filePath.endsWith('.kt') && /["']uniappxv["']/.test(text) &&
+    /\$\w+\.(?:UniAppActivity|activity\.UniPageActivity)["']/.test(text);
+  if (idx >= 0 && !text.includes(VAPOR_ENTRY) && !comparesVaporClass) {
     // 同一文件里两种入口类名都出现 = 已做双支持（如 push-send 按请求选择），不算违规
     addViolation('V28', filePath, lineIndexMap(text)(idx), '只引用了 VDOM 入口 ' + VDOM_ENTRY + ' → vapor 为 ' + VAPOR_ENTRY + '（华为角标 class 写错整条不生效且不报错）');
   }
@@ -997,7 +1052,7 @@ async function main() {
 
   const isCore = f => /\.(uvue|uts|scss)$/.test(f) && !/^docs\//.test(f); // docs/ 下的归档样例不参与编译
   const isActivityTarget = f =>
-    /\.(js|mjs|cjs|ts|uts|py|sh|gradle|xml|json)$/.test(f)
+    /\.(js|mjs|cjs|ts|uts|py|sh|gradle|kt|xml|json)$/.test(f)
       && !/^docs\//.test(f) && !/^unpackage\//.test(f) && !/\.lock\./.test(f)
       && !/^backups\//.test(f)   // 已部署云函数的历史归档，不参与审计
       && !/^tests\//.test(f)     // 测试断言里出现 VDOM 入口属于「缺省行为」的预期值，不算违规
@@ -1078,7 +1133,10 @@ async function main() {
       hasFontFamily: styleBlocks.some(b => /font-family/.test(b.code)) || scriptBlocks.some(b => /font-family/.test(b.code)),
       styleCodeAll: styleBlocks.map(b => b.code).join('\n'),
     };
-    for (const tb of templateBlocks) auditTemplate(f, tb.code, tb.baseLine, ctx);
+    for (const tb of templateBlocks) {
+      auditTemplate(f, tb.code, tb.baseLine, ctx);
+      auditListReuse(f, tb.code, tb.baseLine);
+    }
     auditScriptBlocks(f, scriptBlocks, ctx, true);
     for (const sb of styleBlocks) auditStyleBlock(f, sb.code, sb.baseLine);
     if (!f.startsWith('uni_modules/')) {
@@ -1170,8 +1228,8 @@ async function main() {
     V06: { severity: 'warn', source: 'A', title: '样式隔离 2.0：组件用到全局类/页面类需 defineOptions({styleIsolation})', detect: '近似' },
     V07: { severity: 'error', source: 'A', title: 'scroll-x/scroll-y 已废弃 → direction / bounces' },
     V08: { severity: 'error', source: 'A', title: '布尔属性默认值翻转 → 显式绑定 :attr="true"', detect: '人工' },
-    V09: { severity: 'error', source: 'A', title: 'list-item v-for 必须 :key（同文件；首个 v-for 才复用）', detect: '部分' },
-    V10: { severity: 'error', source: 'A', title: 'uvue/纯 uts 禁原生 API（java./android./androidx./kotlin. import、UTSAndroid/UTSiOS、getAndroidView()）→ 下沉 uts 插件' },
+    V09: { severity: 'error', source: 'A', title: 'list-item 复用要求同文件、单组 v-for 和 :key' },
+    V10: { severity: 'error', source: 'A', title: 'uvue/纯 uts 中的三端原生 import、UTS 原生 API 和控件访问 → 下沉 uts 插件' },
     V11: { severity: 'error', source: 'A', title: '禁 uts 兼容模式组件；uni-loading→loading、uni-popup→page-container', detect: '部分' },
     V12: { severity: 'error', source: 'A', title: 'manifest：vapor:true + styleIsolationVersion:"2" + vapor-render-target:"bytecode"' },
     V13: { severity: 'error', source: 'A', title: '条件编译：双模分支用 VUE3-VAPOR；#ifdef/#ifndef/#endif 必须配平', detect: '配平自动/其余人工' },
@@ -1191,7 +1249,7 @@ async function main() {
     V26: { severity: 'warn', source: 'B', title: 'iconfont 内联（组件内 font-family 内联或 defineOptions 放开）', detect: '近似' },
     // —— C 组：本次固化/补充 ——
     V27: { severity: 'error', source: 'C', title: 'swiper-item 禁止 <template v-for> 包裹（provide/inject 断链 NPE）' },
-    V28: { severity: 'error', source: 'C', title: 'vapor 入口 Activity = io.dcloud.uniappxv.UniAppActivity（push-send 华为角标）' },
+    V28: { severity: 'error', source: 'C', title: 'Android Vapor 的入口 Activity 和业务宿主识别' },
     V29: { severity: 'error', source: 'C', title: '工具链：Java 17 / minSdk 23 / targetSdk 36', detect: '人工' },
   };
 

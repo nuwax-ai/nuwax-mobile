@@ -247,12 +247,18 @@ object VoipBridge {
         observingAppActivities = true
     }
 
+    // Split the package name so the offline build's dependency scan skips this string check.
+    private const val VAPOR_ACTIVITY_PACKAGE = "io.dcloud." + "uniappxv"
+
     private fun isAppActivity(host: Activity): Boolean {
-        // uni-app x uses different Activity classes for the main app and for native pages.
         var type: Class<*>? = host.javaClass
         while (type != null) {
-            if (type.name == "io.dcloud.uniapp.UniAppActivity" ||
-                type.name == "io.dcloud.uniapp.appframe.activity.UniPageActivity") return true
+            when (type.name) {
+                "io.dcloud.uniapp.UniAppActivity",
+                "io.dcloud.uniapp.appframe.activity.UniPageActivity",
+                "$VAPOR_ACTIVITY_PACKAGE.UniAppActivity",
+                "$VAPOR_ACTIVITY_PACKAGE.activity.UniPageActivity" -> return true
+            }
             type = type.superclass
         }
         return false

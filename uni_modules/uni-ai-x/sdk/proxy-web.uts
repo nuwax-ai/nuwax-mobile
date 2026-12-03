@@ -1,5 +1,6 @@
 import utils from '@/uni_modules/uni-ai-x/sdk/utils.uts'
 import { type ComponentPublicInstance } from 'vue'
+import { ensureWebviewContextEvalJSById } from '@/utils/webviewContextShim'
 type OnMsgFn = (e : UTSJSONObject) => void
 
 /** 代理未就绪时暂存的调用 */
@@ -51,6 +52,7 @@ class ProxyWeb {
 	private safetyFlushTimer : number = 0
 	/** evalJS 主动触发 web 侧重发 DOMContentLoaded 的探测计数（上限避免无限重试） */
 	private readyProbeCount : number = 0
+	private readyProbeTimer : number = 0
 
 	constructor() {
 		// #ifdef WEB
@@ -74,7 +76,7 @@ class ProxyWeb {
 		}
 		// #ifdef APP
 		try {
-			const ctx = uni.createWebviewContext(this.webviewId, this.hostComponent)
+			const ctx = ensureWebviewContextEvalJSById(uni.createWebviewContext(this.webviewId, this.hostComponent), this.webviewId)
 			if (ctx != null) {
 				this.webviewContext = ctx
 				// 上下文刚绑定：若代理仍未就绪，主动 evalJS 触发 web 侧重发 DOMContentLoaded。
@@ -97,24 +99,27 @@ class ProxyWeb {
 	 * 有计数上限：超过 READY_PROBE_MAX 次仍未就绪则放弃（由 armSafetyFlush 8s 兜底失败回调）。
 	 */
 	requestReadySignal(): void {
-		if (this.isReady() == true) {
-			return
-		}
-		if (this.webviewContext == null) {
+		// #ifdef APP
+		if (this.isReady() || this.webviewContext == null ||
+			this.readyProbeTimer != 0 || this.readyProbeCount >= READY_PROBE_MAX) {
 			return
 		}
 		this.readyProbeCount = this.readyProbeCount + 1
-		const probe = this.readyProbeCount
-		// #ifdef APP
-		this.webviewContext!.evalJS("window.proxyWebHandler && window.proxyWebHandler.signalReady && window.proxyWebHandler.signalReady()")
-		// #endif
+		this.evalAppScript("window.proxyWebHandler && window.proxyWebHandler.signalReady && window.proxyWebHandler.signalReady()")
 		// 仍未就绪且未超上限：1.2s 后重试（web 可能刚 @load 但 JS 上下文尚未就绪）
-		if (this.isInit != true && probe < READY_PROBE_MAX) {
-			setTimeout((): void => {
-				if (this.isInit != true && this.webviewContext != null) {
-					this.requestReadySignal()
-				}
-			}, 1200)
+		if (!this.isReady() && this.readyProbeCount < READY_PROBE_MAX) {
+			this.readyProbeTimer = setTimeout((): void => {
+				this.readyProbeTimer = 0
+				this.requestReadySignal()
+			}, 1200) as number
+		}
+		// #endif
+	}
+
+	private clearReadyProbe(): void {
+		if (this.readyProbeTimer != 0) {
+			clearTimeout(this.readyProbeTimer)
+			this.readyProbeTimer = 0
 		}
 	}
 
@@ -124,12 +129,11 @@ class ProxyWeb {
 	 * 同时补绑 context（@load 时机比 onMounted 更可靠）。
 	 */
 	onProxyWebLoaded(): void {
-		this.ensureAppContext(this.webviewId)
-		if (this.isReady() == true) {
-			return
-		}
-		// 重置探测计数，给 @load 路径独立的重试预算
+		// WebView 重载后须重新握手，上一份文档的就绪状态已失效。
+		this.isInit = false
+		this.clearReadyProbe()
 		this.readyProbeCount = 0
+		this.ensureAppContext(this.webviewId)
 		this.requestReadySignal()
 	}
 
@@ -258,6 +262,29 @@ class ProxyWeb {
 		}
 	}
 
+	// #ifdef APP
+	private evalAppScript(code : string): boolean {
+		// Vapor 的握手和业务请求共用元素级投递，context 提供回退。
+		try {
+			const webEl = uni.getElementById(this.webviewId) as UniWebViewElement | null
+			if (webEl != null) {
+				webEl.evalJS(code)
+				return true
+			}
+		} catch (_elementError) {
+			// 元素不可用时继续尝试 context。
+		}
+		const context = this.webviewContext
+		if (context == null) return false
+		try {
+			context.evalJS(code)
+			return true
+		} catch (_contextError) {
+			return false
+		}
+	}
+	// #endif
+
 	private dispatchCall(param : UTSJSONObject, callback : OnMsgFn): void {
 		const requestId = Date.now() + Math.random().toString(36).substring(2, 15)
 		param["requestId"] = requestId
@@ -273,30 +300,10 @@ class ProxyWeb {
 		const code = `onMessage("${encodeURIComponent(JSON.stringify(param))}")`
 		// #endif
 
-						/* #ifdef APP */
-		// vapor 运行时缺口：createWebviewContext 返回的 context 没有 evalJS 方法
-		// （实跑报 TypeError: this.webviewContext.evalJS is not a function，setSetting/katexRender/renderMermaid 全挂）。
-		// web-view 元素（UniWebViewElement）自身 evalJS 直连原生 WebView.evaluateJavascript，可用——优先走元素，context 作 VDOM 回退。
-		const webEl = uni.getElementById(this.webviewId) as UniWebViewElement | null
-		let dispatched = false
-		if (webEl != null) {
-			try {
-				webEl.evalJS(code)
-				dispatched = true
-			} catch (e1) {
-				console.error("[proxy] element.evalJS failed", param["action"] as string, `${e1}`)
-			}
-		}
-		if (dispatched == false && this.webviewContext != null) {
-			// 非 vapor（VDOM）下 context.evalJS 可用，作回退
-			try {
-				this.webviewContext!.evalJS(code)
-				dispatched = true
-			} catch (e2) {
-				console.error("[proxy] context.evalJS failed", param["action"] as string, `${e2}`)
-			}
-		}
-		if (dispatched == false) {
+		// #ifdef APP
+		if (!this.evalAppScript(code)) {
+			this.callbackMap.delete(key)
+			this.clearCallbackTimer(key)
 			// 两条路都失败：回填原始文本，公式/图表至少以文本可见，不中断消息渲染
 			const fail = new UTSJSONObject()
 			fail["error"] = "evalJS_unavailable"
@@ -312,7 +319,7 @@ class ProxyWeb {
 			}
 			callback(fail)
 		}
-		/* #endif */
+		// #endif
 		/* #ifdef WEB */
 		;(this.webviewContext as any)?.contentWindow.eval(code)
 		/* #endif */
@@ -360,6 +367,7 @@ class ProxyWeb {
 	/** 页面卸载时重置，避免单例残留 isInit=true 但 context 已失效 */
 	reset(): void {
 		this.clearSafetyFlush()
+		this.clearReadyProbe()
 		// 清超时登记；已在途的 setTimeout 会在回调里发现 callbackMap 已空而 no-op 自清
 		this.callbackTimers.clear()
 		this.isInit = false
@@ -386,6 +394,7 @@ class ProxyWeb {
 	emitMsg(res : UTSJSONObject) {
 		if (res["action"] == "DOMContentLoaded_callback") {
 			this.isInit = true
+			this.clearReadyProbe()
 			this.readyProbeCount = 0
 			this.ensureAppContext(this.webviewId)
 			this.clearSafetyFlush()

@@ -5023,11 +5023,15 @@
   /** 成员列表到位后：已渲染消息的提及高亮需要重建（richNeeded 依赖成员 token）。 */
   function rebuildRichAll(): void {
     const rows = messages.value;
+    let rebuilt = false;
     for (let i = 0; i < rows.length; i++) {
       if (rows[i].msgType == "text") {
         applyRichToRow(rows[i]);
+        rebuilt = true;
       }
     }
+    // membersTick 只刷新系统行文案，正文和提及高亮依赖消息列表。
+    if (rebuilt) messages.value = rows.slice();
   }
 
   /** 行容器样式（code/quote/h 的块级表现，我方紫底气泡用浅色变体保对比度）。 */
@@ -5988,6 +5992,16 @@
       if (pageDisposed || !isChatCurrent()) return;
       messages.value = messages.value.slice();
     }, 50);
+  }
+
+  function findMsgById(msgId: string): ImMsgRow | null {
+    const rows = messages.value;
+    for (let i = 0; i < rows.length; i++) {
+      if (rows[i].msgId == msgId) {
+        return rows[i];
+      }
+    }
+    return null;
   }
 
   watch(voipRevision, (): void => {
@@ -6990,13 +7004,27 @@
       const stateObj = dataRaw != null ? (dataRaw as UTSJSONObject) : null;
       const newState = stateObj != null ? readString(stateObj, "state") : "";
       const newText = stateObj != null ? readString(stateObj, "text") : "";
-      const actions = msg.cardActions;
+      // 请求期间拉取快照可能已替换该行，按消息 ID 取当前行。
+      const row = findMsgById(msg.msgId);
+      if (row == null || row.revoked) return;
+      const actions = row.cardActions;
+      const nextActions: ImCardAction[] = [];
       for (let i = 0; i < actions.length; i++) {
-        if (actions[i].key == action.key || cardActionStateOf(actions[i]) == "pending") {
-          actions[i].state = newState;
-          actions[i].stateText = newText;
+        const current = actions[i];
+        if (current.key == action.key || cardActionStateOf(current) == "pending") {
+          const updated = new ImCardAction();
+          updated.key = current.key;
+          updated.label = current.label;
+          updated.style = current.style;
+          updated.state = newState;
+          updated.stateText = newText;
+          nextActions.push(updated);
+        } else {
+          nextActions.push(current);
         }
       }
+      row.cardActions = nextActions;
+      scheduleChatMediaRefresh();
     } catch (_error) {
       cardBusyKey.value = "";
       uni.showToast({ title: t("Mobile.Common.operationFailed"), icon: "none" });
@@ -7591,6 +7619,7 @@
     for (let i = 0; i < rows.length; i++) {
       if (rows[i].clientMsgId == clientMsgId) {
         rows[i].status = 2;
+        scheduleChatMediaRefresh();
         // 失败行入发件箱跨重启保留（页面所有失败路径唯一收口；convId 空不落）
         if (convId.value.length > 0) {
           upsertFailedSend(convId.value, clientMsgId, failedRowToPayload(rows[i]));
@@ -7598,6 +7627,12 @@
         return;
       }
     }
+  }
+
+  function markRowSending(row: ImMsgRow): void {
+    if (row.status == 0) return;
+    row.status = 0;
+    scheduleChatMediaRefresh();
   }
 
   /**
@@ -9572,7 +9607,7 @@
 
   /** 发送核心：占位行 → 置发送中 → 落库确认后原位替换（幂等键复用支持失败重试）。 */
   async function sendWithRow(row: ImMsgRow): Promise<void> {
-    row.status = 0;
+    markRowSending(row);
     try {
       const res = await apiImSendTextMsg(
         convId.value,
@@ -9946,7 +9981,7 @@
     localPath: string,
     displayName: string,
   ): Promise<void> {
-    row.status = 0;
+    markRowSending(row);
     try {
       const up = await uploadSingleFile(localPath, row.clientMsgId, null, displayName);
       if (!isChatCurrent()) return;
@@ -10100,7 +10135,7 @@
    * 失败整行标失败，点击气泡全量重传（clientMsgId 幂等防重，部分已上传的 URL 不缓存）。
    */
   async function sendRichTextWithRow(row: ImMsgRow, media: StagedImage[]): Promise<void> {
-    row.status = 0;
+    markRowSending(row);
     try {
       const files: UploadFileInfo[] = [];
       for (let i = 0; i < media.length; i++) {
@@ -10228,7 +10263,7 @@
    * 本地行 audioUrl 先用本地 WAV 路径（即时可播），确认替换后变远端 url。
    */
   async function sendAudioWithRow(row: ImMsgRow): Promise<void> {
-    row.status = 0;
+    markRowSending(row);
     const wavPath = row.audioUrl;
     const durationSec = row.audioDuration;
     try {
@@ -10924,6 +10959,7 @@
             setChatVideoPlaying(chatVideoKeyOf(msgId), false);
             chatVideoResolved.delete(row.videoUrl);
             row.videoPlayUrl = "";
+            scheduleChatMediaRefresh();
             preloadChatVideoRow(msgId, row.videoUrl, false);
             return;
           }
@@ -11032,7 +11068,7 @@
           return;
         }
       }
-      msg.status = 0;
+      markRowSending(msg);
       mediaSendChain = mediaSendChain.then((): Promise<void> => sendRichTextWithRow(msg, retryMedia));
       return;
     }
@@ -12231,16 +12267,6 @@
         highlightId.value = "";
       }, 1000)
     );
-  }
-
-  function findMsgById(msgId: string): ImMsgRow | null {
-    const rows = messages.value;
-    for (let i = 0; i < rows.length; i++) {
-      if (rows[i].msgId == msgId) {
-        return rows[i];
-      }
-    }
-    return null;
   }
 
   // ===== 定位等待遮罩（components/chat-locate-loading，模板零绑定）=====
@@ -15850,6 +15876,7 @@
         rows[i].revoked = true;
         rows[i].revokeById = revokeBy;
         rows[i].bodyText = "";
+        scheduleChatMediaRefresh();
         return;
       }
     }
@@ -15880,6 +15907,7 @@
           row.edited = true;
           row.revisionAt = revision;
           applyRichToRow(row);
+          scheduleChatMediaRefresh();
         }
         return;
       }

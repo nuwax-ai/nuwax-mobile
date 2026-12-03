@@ -10,6 +10,13 @@ const LONG_FRAME_MS = 34;
 
 type RequestFrame = (callback: (timestamp: number) => void) => number;
 type CancelFrame = (id: number) => void;
+type DiagnosticFrameScheduler = { request: RequestFrame; cancel: CancelFrame };
+let frameScheduler: DiagnosticFrameScheduler | null = null;
+
+/** The app entry attaches the frame API once from its uvue context. */
+export function configureDiagnosticFrameScheduler(request: RequestFrame, cancel: CancelFrame): void {
+  frameScheduler = { request, cancel } as DiagnosticFrameScheduler;
+}
 
 type ListDiagnosticPerformance = {
   start: () => void;
@@ -53,10 +60,7 @@ export function finishDiagnosticTabResponse(
   });
 }
 
-/** The page passes its frame API so iOS VDOM can schedule in the uvue context. */
-export function createListDiagnosticPerformance(
-  route: string, requestFrame: RequestFrame, cancelFrame: CancelFrame,
-): ListDiagnosticPerformance {
+export function createListDiagnosticPerformance(route: string): ListDiagnosticPerformance {
   let openedAt = 0;
   let cacheLogged = false;
   let networkLogged = false;
@@ -65,6 +69,7 @@ export function createListDiagnosticPerformance(
   let firstScrollAt = 0;
   let latestScrollAt = 0;
   let previousFrameAt = 0;
+  let activeScheduler: DiagnosticFrameScheduler | null = null;
   let sampleForeground = 0;
   let intervals = 0;
   let intervalSum = 0;
@@ -94,17 +99,21 @@ export function createListDiagnosticPerformance(
 
   function stopScroll(): void {
     const pendingFrame = frameId;
+    const scheduler = activeScheduler;
     frameId = 0;
     firstScrollAt = 0;
-    if (pendingFrame == 0) return;
+    activeScheduler = null;
+    if (pendingFrame == 0 || scheduler == null) return;
     try {
-      cancelFrame(pendingFrame);
+      scheduler.cancel(pendingFrame);
     } catch (_error) {}
   }
 
   function scheduleFrame(callback: (timestamp: number) => void): void {
+    const scheduler = activeScheduler;
+    if (scheduler == null) return;
     try {
-      frameId = requestFrame(callback);
+      frameId = scheduler.request(callback);
     } catch (_error) {
       stopScroll();
     }
@@ -146,10 +155,11 @@ export function createListDiagnosticPerformance(
       latestScrollAt = time;
       return;
     }
-    if (time < nextSampleAt) return;
+    if (time < nextSampleAt || frameScheduler == null) return;
     // Even while disabled, avoid looking up consent separately for every scroll event.
     nextSampleAt = time + 1000;
     if (!canSample()) return;
+    activeScheduler = frameScheduler;
     nextSampleAt = time + SCROLL_SAMPLE_INTERVAL_MS;
     firstScrollAt = time;
     latestScrollAt = time;

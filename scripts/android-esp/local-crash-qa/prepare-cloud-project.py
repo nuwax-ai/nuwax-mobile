@@ -23,17 +23,19 @@ if not (voip / "media.js").exists():
 client = """AndroidManifest.xml App.uvue main.uts manifest.json pages.json package.json
 platformConfig.json vite.config.mjs uni.scss index.html components constants features hooks pages
 servers static styles subpackages types uni_modules utils""".split()
-paths = subprocess.check_output(["git", "ls-files", "-z", "--", *client], cwd=repo).split(b"\0")
+paths = subprocess.check_output(
+    ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", *client],
+    cwd=repo,
+).split(b"\0")
 dest.mkdir(parents=True)
 for raw in filter(None, paths):
     path = Path(raw.decode())
-    if "uniCloud" in path.parts or path.parts[:2] in {
-        ("uni_modules", "uni-stat"), ("uni_modules", "nuwax-bugly"),
-    }:
+    source = repo / path
+    if "uniCloud" in path.parts or path.parts[:2] == ("uni_modules", "nuwax-bugly") or not source.is_file():
         continue
     target = dest / path
     target.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(repo / path, target)
+    shutil.copyfile(source, target)
 shutil.copytree(voip, dest / "static/app/voip", dirs_exist_ok=True)
 shutil.copytree(offline, dest / "static/app/offline-h5", dirs_exist_ok=True)
 shutil.copytree(qa / "cloud-plugin", dest / "uni_modules/nuwax-local-crash")
@@ -53,11 +55,6 @@ config["uniStatistics"] = {"enable": False}
 manifest.write_text(json.dumps(config, ensure_ascii=False, indent=2) + "\n")
 replace_once("constants/config.uts", 'DEFAULT_API_BASE_URL = "https://agent.nuwax.com";',
              'DEFAULT_API_BASE_URL = TEST_PUSH_API_ORIGIN;')
-# The source branch also starts Uni Statistics explicitly after privacy consent.
-(dest / "utils/androidUniStat.uts").write_text(
-    "export function startAndroidUniStat(): void {}\n"
-    "export function reportAndroidUniStat(_name: string, _options: any | null = null): void {}\n"
-)
 (dest / "utils/crashDiagnostics.uts").write_text(
     "export function isCrashDiagnosticsAvailable(): boolean { return false }\n"
     "export function isCrashDiagnosticsAllowed(): boolean { return false }\n"

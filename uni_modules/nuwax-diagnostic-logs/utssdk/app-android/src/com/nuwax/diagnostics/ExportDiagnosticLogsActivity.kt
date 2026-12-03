@@ -8,13 +8,24 @@ import kotlin.concurrent.thread
 
 @Suppress("DEPRECATION")
 class ExportDiagnosticLogsActivity : Activity() {
+    private fun selectedReportIds(): List<String> =
+        intent.getStringExtra("reportIds").orEmpty().split('\n').filter { it.isNotEmpty() }
+
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
         if (state != null) return
+        val ids = selectedReportIds()
+        if (ids.isEmpty()) {
+            showResult(false)
+            finish()
+            return
+        }
+        val archive = ids.size > 1
+        val extension = if (archive) "zip" else "txt"
         val picker = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
             addCategory(Intent.CATEGORY_OPENABLE)
-            type = "text/plain"
-            putExtra(Intent.EXTRA_TITLE, "nuwax-diagnostics-${System.currentTimeMillis()}.txt")
+            type = if (archive) "application/zip" else "text/plain"
+            putExtra(Intent.EXTRA_TITLE, "nuwax-diagnostics-${System.currentTimeMillis()}.$extension")
         }
         try {
             startActivityForResult(picker, SAVE_REQUEST)
@@ -36,7 +47,7 @@ class ExportDiagnosticLogsActivity : Activity() {
 
         // The picker grants temporary write access to this activity.
         thread(name = "nuwax-diagnostic-export") {
-            val saved = DiagnosticLogs.export(this, uri)
+            val saved = DiagnosticLogs.export(this, uri, selectedReportIds())
             runOnUiThread {
                 showResult(saved)
                 finish()

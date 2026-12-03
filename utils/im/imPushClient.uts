@@ -234,15 +234,52 @@ function meetingNativeRingCapable(): boolean {
 }
 
 /** 已确认登记成功：6 小时内不再申请（云函数侧 TTL 30 天，回前台再续期即可）；
- *  未确认（挑战推送没回来）：5 分钟后再试，避免每次取 cid 都打云函数。 */
+ *  未确认（挑战推送没回来）：5 分钟后再试，避免每次取 cid 都打云函数。
+ *  ★meetingBindStamp = 登记成功时的会话戳：节流只在同一账号内有效。
+ *    同一台手机切换账号时 cid 不变，旧写法（只比 cid）会让新账号 6 小时内不再 bind，
+ *    云函数里 `tenant:device:<cid>` 仍指向旧账号 ⇒ 旧账号被邀请时推送落到这台机。 */
 let meetingBindCid = "";
 let meetingBindAt = 0;
 let meetingBindConfirmed = false;
+let meetingBindStamp = "";
 
 function markMeetingBindResolved(cid: string): void {
   meetingBindCid = cid;
   meetingBindAt = Date.now();
   meetingBindConfirmed = true;
+  meetingBindStamp = getImSessionStamp();
+}
+
+/**
+ * 登出/切账号时把本机 CID 从当前账号的会议响铃登记里摘掉（尽力而为）。
+ *
+ * ★为什么必须在登出时做：云函数按 cid 存一条 route（actor=最后一次认领的账号），
+ *   Android/鸿蒙端没有其他机会清它 —— 切到新账号后，若 bind 因节流/挑战透传没回来
+ *   而没覆盖成功，旧账号一直持有这台机的 CID（TTL 30 天）。旧账号被人邀请开会时，
+ *   推送会落在这台已登录另一个账号的手机上（通知栏直接展示，端上拦不住）。
+ * ★调用时机：IM_SESSION_CLEARED（此刻 storage 仍是旧 token，按旧账号身份摘除）。
+ * ★本地节流无论服务端成败都清空：下次登录（含同一账号）重新 bind，不能复用旧状态。
+ */
+export async function releaseMeetingPushDevice(): Promise<void> {
+  const cid = getImPushCid();
+  meetingBindCid = "";
+  meetingBindAt = 0;
+  meetingBindConfirmed = false;
+  meetingBindStamp = "";
+  if (cid.length == 0) return;
+  if (getMeetingInviteCloudUrl(getApiBaseUrl()).length == 0) return;
+  try {
+    const result = await apiMeetingInviteCloud({
+      meetingAction: "unbind", cid: cid, platform: meetingPushPlatform(),
+    } as UTSJSONObject);
+    if (`${result["code"] ?? ""}` == "0000") {
+      console.log("[MeetingInvite] push route released on logout");
+    } else {
+      console.warn(`[MeetingInvite] push route release rejected code=${result["code"] ?? ""}`);
+    }
+  } catch (_error) {
+    // 失败保持静默：云函数侧 TTL 30 天兜底，且下次登录会重新 bind。
+  }
 }
 
 async function confirmMeetingPushDevice(cid: string, nonce: string): Promise<void> {
@@ -265,8 +302,11 @@ async function syncMeetingPushDevice(cid: string): Promise<void> {
   if (getMeetingInviteCloudUrl(getApiBaseUrl()).length == 0) return;
   // 与 iOS 同口径：用户关掉 IM 通知开关就不再登记会议响铃；恢复后回前台/下次启动重登记。
   if (hasImPushPreferenceUser() && !readImPushEnabled()) return;
+  // ★节流只在“同一个账号”内成立：切账号后 cid 不变也必须重新 bind，
+  //   否则云函数 route 仍记在旧账号名下（见 meetingBindStamp 注释）。
+  const sameAccount = meetingBindStamp.length > 0 && meetingBindStamp == getImSessionStamp();
   const hold = meetingBindConfirmed ? 6 * 60 * 60 * 1000 : 5 * 60 * 1000;
-  if (cid == meetingBindCid && Date.now() - meetingBindAt < hold) return;
+  if (sameAccount && cid == meetingBindCid && Date.now() - meetingBindAt < hold) return;
   meetingBindCid = cid;
   meetingBindAt = Date.now();
   meetingBindConfirmed = false;
@@ -279,7 +319,10 @@ async function syncMeetingPushDevice(cid: string): Promise<void> {
     // 已登记过同一设备时云函数直接回 registered=true；首次登记要等挑战推送回来 confirm。
     const data = result["data"] as UTSJSONObject | null;
     if (data != null && data["registered"] == true) markMeetingBindResolved(cid);
-  } catch (_error) { meetingBindCid = ""; }
+  } catch (_error) {
+    meetingBindCid = "";
+    meetingBindStamp = "";
+  }
 }
 // #endif
 

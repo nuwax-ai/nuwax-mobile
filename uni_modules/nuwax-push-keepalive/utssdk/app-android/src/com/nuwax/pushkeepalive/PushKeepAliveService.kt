@@ -7,7 +7,6 @@ import android.os.IBinder
 import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
-import com.igexin.sdk.PushManager
 
 /**
  * 非厂商通道的恢复入口。STICKY 只请求系统重建服务，不保证重启时间或联网。
@@ -24,16 +23,23 @@ class PushKeepAliveService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (!PushDeliverySession.isEnabled(this)) {
+            PushReviveScheduler.cancel(this)
             stopSelf()
             return START_NOT_STICKY
         }
+        // headless 恢复时补一个 60s 的 Job 兜底：AMS 的重启延迟会随连续被划掉的次数
+        // 递增（三星实测可达 68 分钟），Job 用来把这段静默压到分钟级。
+        PushReviveScheduler.onServiceStart(this, PushBootstrap.isHeadless())
         requestPushConnection(if (intent == null) "sticky-restart" else "start")
         return START_STICKY
     }
 
     // 这是任务移除回调，不是 stopService/force-stop 的通用兜底。
+    // 三星实测该回调可能来不及送达（进程直接被 kill），所以这里只当额外保险，
+    // 真正的兜底由 onStartCommand 的 headless 判断和 Job 心跳承担。
     override fun onTaskRemoved(rootIntent: Intent?) {
         super.onTaskRemoved(rootIntent)
+        PushReviveScheduler.arm(this, 60_000L)
         requestPushConnection("task-removed")
     }
 
@@ -53,10 +59,7 @@ class PushKeepAliveService : Service() {
         if (reason != "retry") retryCount = 0
         handler.removeCallbacks(retry)
         try {
-            PushRuntime.installDCloudBridge(applicationContext)
-            PushManager.getInstance().initialize(applicationContext)
-            val service = startService(Intent().setClassName(packageName, GETUI_SERVICE))
-            check(service != null) { "Getui service was not resolved" }
+            check(PushBootstrap.request(applicationContext)) { "Getui service was not resolved" }
             lastRequestedAt = now
             retryCount = 0
         } catch (error: Exception) {
@@ -71,6 +74,5 @@ class PushKeepAliveService : Service() {
 
     companion object {
         private const val TAG = "NuwaxPushKeepAlive"
-        private const val GETUI_SERVICE = "uts.sdk.modules.DCloudUniPush.UniPushService"
     }
 }

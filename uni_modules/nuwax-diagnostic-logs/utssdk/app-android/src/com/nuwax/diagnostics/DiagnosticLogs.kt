@@ -82,7 +82,7 @@ object DiagnosticLogs {
     }
 
     @JvmStatic
-    fun record(context: Context, event: String, status: Int, route: String, now: Long, errorSummary: String) {
+    fun record(context: Context, event: String, status: Int, route: String, now: Long, errorSummary: String, measurements: String) {
         if (event !in events && !customEvent.matches(event)) return
         if (event == "http_error" && status !in 400..599) return
         guarded {
@@ -117,7 +117,8 @@ object DiagnosticLogs {
                 if (!current.exists()) current.writeText(metadata(context) + "\n")
                 val code = if (status != 0) " status=$status" else ""
                 val location = if (page.isNotEmpty()) " route=$page" else ""
-                val timelineEntry = "${timestamp(now)} $event$code$location"
+                val values = if (measurements.isNotEmpty()) " $measurements" else ""
+                val timelineEntry = "${timestamp(now)} $event$code$location$values"
                 current.appendText("$timelineEntry\n$errorSummary")
                 if (crashTimeline.size == MAX_CRASH_TIMELINE_EVENTS) crashTimeline.removeFirst()
                 crashTimeline.addLast(timelineEntry)

@@ -91,10 +91,13 @@
               <svg-icon customClass="detail-file-ico" :name="fileIconOf(file.name)" size="16" unit="px" color="#5b4dff" />
             </view>
             <view class="detail__file-main">
-              <text class="detail__file-name">{{ shortName(file.name, 28) }}</text>
+              <view class="detail__file-name">
+                <text class="detail__file-name-main">{{ shortNameMain(file.name) }}</text>
+                <text v-if="shortNameExt(file.name).length > 0" class="detail__file-name-ext">{{ shortNameExt(file.name) }}</text>
+              </view>
               <text v-if="file.meta.length > 0" class="detail__file-meta text-ellipsis">{{ file.meta }}</text>
             </view>
-            <view class="detail__file-act" @click="previewSubmit(file)">
+            <view v-if="file.url.length > 0" class="detail__file-act" @click="previewSubmit(file)">
               <svg-icon name="icon-eye-open" size="18" unit="px" color="#86909c" />
             </view>
             <view class="detail__file-act" @click="downloadSubmit(file)">
@@ -113,9 +116,17 @@
     </scroll-view>
     <!-- 群待办可发到当前群；未完成时确认完成，自己已完成时撤销。群里只查阅的人不给完成 -->
     <!-- 底部用 getSafeAreaBottom，勿用 safety-zone（那是顶部状态栏高度，会把按钮顶得过高） -->
-    <view v-if="showSendChat || showFooter" class="detail__footer" :style="footerStyle">
+    <view v-if="showSendChat || showEditSubmission || showFooter" class="detail__footer" :style="footerStyle">
       <view v-if="showSendChat" class="detail__send" :class="sendingChat ? 'detail__send--busy' : ''" hover-class="detail__send--hover" @click="sendToChat">
         <text class="detail__send-text">{{ t("Mobile.Discover.todoSendToChat") }}</text>
+      </view>
+      <view
+        v-if="showEditSubmission"
+        class="detail__send"
+        hover-class="detail__send--hover"
+        @click="openSubmissionSheet"
+      >
+        <text class="detail__send-text">{{ t("Mobile.Discover.todoEditSubmission") }}</text>
       </view>
       <view v-if="reopenWhole" class="detail__send" :class="submitting ? 'detail__send--busy' : ''" hover-class="detail__send--hover" @click="onFooterTap">
         <text class="detail__send-text">{{ t("Mobile.Discover.todoRevokeDone") }}</text>
@@ -127,6 +138,8 @@
     </view>
     <!-- 需要提交内容时，从这里打开完成弹层 -->
     <todo-complete-sheet ref="completeSheetRef" @done="onCompleteDone" />
+    <!-- 修改附件与补充说明（事件级 / 自己份额） -->
+    <todo-submission-sheet ref="submissionSheetRef" @done="onSubmissionDone" />
     <!-- 更多：删除待办 -->
     <uni-modal-popup
       ref="menuPopupRef"
@@ -163,8 +176,7 @@
   import { formatFileSize } from "@/utils/imFileCard.uts";
   import { SUCCESS_CODE } from "@/constants/codes.constants";
   import { apiErrorMessage, apiResCode, apiResData, apiResMessage } from "@/utils/apiResponse";
-  import { getSafeAreaBottom, openDocPreviewLinkPage } from "@/utils/system.uts";
-  import { previewImageCompat } from "@/utils/appWebViewImagePreview.uts";
+  import { getSafeAreaBottom } from "@/utils/system.uts";
   // #ifdef APP
   import { downloadFileInApp } from "@/subpackages/utils/fileTree.uts";
   import { isAuthProtectedFileUrl, resolveAuthProtectedFileFetchUrl } from "@/utils/authProtectedFileUrl.uts";
@@ -182,8 +194,9 @@
   import { getCachedMyInfo } from "@/utils/im/myInfoCache";
   import { ensureContactNameSession, getCachedContactNames } from "@/utils/im/contactNameCache";
   import TodoCompleteSheet from "./components/todo-complete-sheet/todo-complete-sheet.uvue";
+  import TodoSubmissionSheet from "./components/todo-submission-sheet/todo-submission-sheet.uvue";
   import { readTodoCompleteHint } from "./components/todo-complete-scope.uts";
-  import { shortTodoFileName, todoFileIcon } from "./components/todo-file-label.uts";
+  import { shortTodoFileNameParts, todoFileIcon, todoFileKeyFromUrl } from "./components/todo-file-label.uts";
 
   class TodoPerson {
     userId: string = "";
@@ -213,7 +226,10 @@
   const t = (key: string): string => translateFn(key, emptyI18nParams(), "");
   /** 模板内不直接引用 import 函数，包一层本地函数。 */
   const fileIconOf = (name: string): string => todoFileIcon(name);
-  const shortName = (name: string, max: number): string => shortTodoFileName(name, max);
+  /** 主体 **** + 扩展名紧挨展示；扩展名不收缩，避免 .jpg 被裁成 .jp。 */
+  const FILE_NAME_WIDTH = 22;
+  const shortNameMain = (name: string): string => shortTodoFileNameParts(name, FILE_NAME_WIDTH).main;
+  const shortNameExt = (name: string): string => shortTodoFileNameParts(name, FILE_NAME_WIDTH).ext;
 
   /** 底部安全区（home indicator），勿用顶部状态栏高度。 */
   const safeBottomPx = ref<number>(getSafeAreaBottom());
@@ -253,6 +269,7 @@
   const completeScope = ref<string>("");
   const pendingNames = ref<string>("");
   const completeSheetRef = ref<any | null>(null);
+  const submissionSheetRef = ref<any | null>(null);
   const menuPopupRef = ref<any | null>(null);
   const menuBusy = ref<boolean>(false);
   const title = ref<string>("");
@@ -269,6 +286,11 @@
   const submitRemarks = ref<TodoSubmitRemark[]>([]);
   const submitPeople = ref<number>(0);
   let eventId = "";
+  /** 修改弹层回显：事件级 / 本人份额的附件 JSON 与备注。 */
+  let eventSubmissionFilesJson = "[]";
+  let eventSubmissionRemark = "";
+  let mineSubmissionFilesJson = "[]";
+  let mineSubmissionRemark = "";
 
   /** 更多菜单（删除）只给创建人和群管理员。普通负责人和只查阅的群成员不显示。 */
   const showMore = computed((): boolean => {
@@ -295,6 +317,17 @@
       return false;
     }
     return true;
+  });
+
+  /** 创建者可改事件级提交，参与者可改自己份额；与完成状态解耦，显示在确认按钮上方。 */
+  const showEditSubmission = computed((): boolean => {
+    if (!ready.value) {
+      return false;
+    }
+    if (eventStatus.value == `${CalendarEventStatusEnum.CANCELED}`) {
+      return false;
+    }
+    return isCreator.value || isParticipant.value;
   });
 
   /** 提交区摘要：文件数与提交人数。 */
@@ -978,38 +1011,6 @@
   }
 
   /**
-   * 从文件名或 URL 取扩展名（小写，不含点）。
-   * @param name 文件名
-   * @param url 文件地址（name 为空时回落）
-   */
-  function fileExt(name: string, url: string): string {
-    let source = name;
-    if (source.length == 0) {
-      source = url;
-    }
-    const query = source.indexOf("?");
-    if (query >= 0) {
-      source = source.substring(0, query);
-    }
-    const dot = source.lastIndexOf(".");
-    const slash = source.lastIndexOf("/");
-    if (dot < 0 || dot < slash) {
-      return "";
-    }
-    return source.substring(dot + 1).toLowerCase();
-  }
-
-  /**
-   * 是否可走图片预览的扩展名。
-   * @param name 文件名
-   * @param url 文件地址
-   */
-  function isImageFile(name: string, url: string): boolean {
-    const ext = fileExt(name, url);
-    return ext == "png" || ext == "jpg" || ext == "jpeg" || ext == "gif" || ext == "webp" || ext == "bmp";
-  }
-
-  /**
    * 按候选键顺序取第一个非空字段。
    * @param row 源对象
    * @param keys 字段名列表
@@ -1106,6 +1107,144 @@
   }
 
   /**
+   * 读取 completeFileKeys：兼容字符串（逗号拼接）、字符串数组，以及 UTS 原生列表。
+   * @param raw 详情字段
+   */
+  function readFileKeyList(raw: any | null): string[] {
+    const keys: string[] = [];
+    if (raw == null) {
+      return keys;
+    }
+    const pushKey = (value: any | null): void => {
+      if (value == null) {
+        return;
+      }
+      const key = `${value}`.trim();
+      if (key.length == 0 || key == "null" || key == "undefined") {
+        return;
+      }
+      keys.push(key);
+    };
+    // 字符串走逗号拆分；勿把 string 当数组按字符拆
+    if (typeof raw == "string") {
+      const text = `${raw}`.trim();
+      if (text.length == 0 || text == "null" || text == "undefined") {
+        return keys;
+      }
+      if (text.charAt(0) == "[") {
+        try {
+          const parsed = JSON.parse(text) as any[] | null;
+          if (parsed != null) {
+            for (let i = 0; i < parsed.length; i++) {
+              pushKey(parsed[i]);
+            }
+          }
+        } catch (_e) {
+          return keys;
+        }
+        return keys;
+      }
+      const chunks = text.split(",");
+      for (let i = 0; i < chunks.length; i++) {
+        pushKey(chunks[i]);
+      }
+      return keys;
+    }
+    // 1) 直接当数组遍历（Android 上常是原生 List，不必经 JSON）
+    try {
+      const arr = raw as any[];
+      if (arr != null && arr.length != null && arr.length >= 0) {
+        let ok = false;
+        for (let i = 0; i < arr.length; i++) {
+          pushKey(arr[i]);
+          ok = true;
+        }
+        if (ok || arr.length == 0) {
+          return keys;
+        }
+      }
+    } catch (_e) {
+      // 继续走 JSON
+    }
+    try {
+      const encoded = JSON.stringify(raw);
+      const text = encoded != null ? encoded.trim() : "";
+      if (text.length == 0 || text == "null" || text == "undefined") {
+        return keys;
+      }
+      if (text.charAt(0) == "[") {
+        const parsed = JSON.parse(text) as any[] | null;
+        if (parsed != null) {
+          for (let i = 0; i < parsed.length; i++) {
+            pushKey(parsed[i]);
+          }
+        }
+        return keys;
+      }
+      const chunks = text.split(",");
+      for (let i = 0; i < chunks.length; i++) {
+        pushKey(chunks[i]);
+      }
+    } catch (_e) {
+      return keys;
+    }
+    return keys;
+  }
+
+  /** 从附件 URL 里尽量解析 fileKey（query、s3 路径或裸 key）。 */
+  function fileKeyFromUrl(url: string): string {
+    return todoFileKeyFromUrl(url);
+  }
+
+  /**
+   * 把附件列表与 completeFileKeys 编成修改弹层可回显的 JSON。
+   * 单项含 name / fileKey / url；fileKey 优先取附件字段，否则按序号对齐 completeFileKeys。
+   */
+  function buildSubmissionFilesJson(attachmentsRaw: any | null, fileKeysRaw: any | null): string {
+    const rows = asRecordList(attachmentsRaw);
+    const keyParts = readFileKeyList(fileKeysRaw);
+    const items: string[] = [];
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i];
+      const url = readText(row, "fileUrl");
+      let name = readText(row, "fileName");
+      if (name.length == 0 && url.length > 0) {
+        const path = url.indexOf("?") >= 0 ? url.substring(0, url.indexOf("?")) : url;
+        const slash = path.lastIndexOf("/");
+        name = slash >= 0 ? path.substring(slash + 1) : path;
+      }
+      let fileKey = firstField(row, ["fileKey", "file_key", "key", "objectKey", "storageKey"]);
+      if (fileKey.length == 0 && i < keyParts.length) {
+        fileKey = keyParts[i];
+      }
+      if (fileKey.length == 0) {
+        fileKey = fileKeyFromUrl(url);
+      }
+      if (name.length == 0 && url.length == 0 && fileKey.length == 0) {
+        continue;
+      }
+      items.push(
+        `{"name":${JSON.stringify(name)},"fileKey":${JSON.stringify(fileKey)},"url":${JSON.stringify(url)}}`
+      );
+    }
+    if (items.length == 0 && keyParts.length > 0) {
+      for (let i = 0; i < keyParts.length; i++) {
+        items.push(
+          `{"name":${JSON.stringify(keyParts[i])},"fileKey":${JSON.stringify(keyParts[i])},"url":""}`
+        );
+      }
+    } else if (keyParts.length > rows.length) {
+      // 附件条数少于 keys 时，把多出的 key 也带上，避免提交丢文件
+      for (let i = rows.length; i < keyParts.length; i++) {
+        items.push(
+          `{"name":${JSON.stringify(keyParts[i])},"fileKey":${JSON.stringify(keyParts[i])},"url":""}`
+        );
+      }
+    }
+    return `[${items.join(",")}]`;
+  }
+
+  /**
    * 解析 completeAttachments，追加到提交文件列表（按 URL 去重）。
    * @param raw 附件数组
    * @param owner 提交人展示名
@@ -1149,27 +1288,22 @@
   }
 
   /**
-   * 预览提交附件：图片走相册，其它走文档预览页。
-   * @param file 提交文件
+   * 预览提交附件：统一进 file-preview-page（source=file）。
+   * 须带 fileName：待办附件 URL 常为无后缀的 object key，网关只靠路径会误判成 docx
+   *（jpg 出现 Zip headers not found）。
+   * @param file 提交文件（url 即附件 fileUrl）
    */
   function previewSubmit(file: TodoSubmitFile): void {
     if (file.url.length == 0) {
       return;
     }
-    if (isImageFile(file.name, file.url)) {
-      const urls: string[] = [];
-      const current = submitFiles.value;
-      for (let i = 0; i < current.length; i++) {
-        if (isImageFile(current[i].name, current[i].url) && current[i].url.length > 0) {
-          urls.push(current[i].url);
-        }
-      }
-      previewImageCompat(urls, file.url);
-      return;
-    }
-    if (!openDocPreviewLinkPage(file.url, file.name)) {
-      uni.showToast({ title: t("Mobile.Link.openFailed"), icon: "none" });
-    }
+    const name = file.name.length > 0 ? file.name : "file";
+    const pageUrl =
+      "/subpackages/pages/file-preview-page/file-preview-page?cId=todo&source=file&fileProxyUrl=" +
+      encodeURIComponent(file.url) +
+      "&fileName=" +
+      encodeURIComponent(name);
+    uni.navigateTo({ url: pageUrl });
   }
 
   /**
@@ -1182,9 +1316,10 @@
     }
     const name = file.name.length > 0 ? file.name : "file";
     // #ifdef APP
+    // 与 file-preview-page 同款：落盘后「打开」进系统下载目录（文件管理），不走 openDocument
     const protectedFile = isAuthProtectedFileUrl(file.url);
     const downloadUrl = protectedFile ? resolveAuthProtectedFileFetchUrl(file.url) : file.url;
-    downloadFileInApp(downloadUrl, name, protectedFile).catch((_error: any | null) => {});
+    downloadFileInApp(downloadUrl, name, protectedFile, false, false, false, true).catch((_error: any | null) => {});
     // #endif
     // #ifndef APP
     openRemoteFileUrl(file.url, name, "", true).catch((_error: any | null) => {});
@@ -1356,6 +1491,10 @@
       creator = t("Mobile.Discover.todoAssigneeMe");
     }
     const seenIds: string[] = [];
+    eventSubmissionFilesJson = "[]";
+    eventSubmissionRemark = "";
+    mineSubmissionFilesJson = "[]";
+    mineSubmissionRemark = "";
     for (let i = 0; i < participants.length; i++) {
       const row = participants[i];
       const userId = readText(row, "userId");
@@ -1369,6 +1508,8 @@
         if (readBool(row, "completed") || completedText == "1") {
           mineDone = true;
         }
+        mineSubmissionFilesJson = buildSubmissionFilesJson(row["completeAttachments"], row["completeFileKeys"]);
+        mineSubmissionRemark = readText(row, "completeRemark");
       }
       if (userId.length > 0) {
         let duplicated = false;
@@ -1414,6 +1555,8 @@
       }
     }
     const eventRemark = readText(obj, "completeRemark");
+    eventSubmissionRemark = eventRemark;
+    eventSubmissionFilesJson = buildSubmissionFilesJson(obj["completeAttachments"], obj["completeFileKeys"]);
     if (eventRemark.length > 0) {
       let duplicatedRemark = false;
       for (let i = 0; i < nextRemarks.length; i++) {
@@ -1688,8 +1831,28 @@
     proxy.$callMethod("open", payload);
   }
 
+  /** 打开修改附件与补充说明弹层（带事件级 / 本人份额回显）。 */
+  function openSubmissionSheet(): void {
+    const proxy = submissionSheetRef.value as ComponentPublicInstance | null;
+    if (proxy == null || eventId.length == 0) {
+      return;
+    }
+    if (!isCreator.value && !isParticipant.value) {
+      return;
+    }
+    const sole = people.value.length <= 1;
+    const payload =
+      `{"id":${JSON.stringify(eventId)},"title":${JSON.stringify(title.value)},"line":${JSON.stringify(assigneeLine.value)},"creator":${isCreator.value ? "true" : "false"},"participant":${isParticipant.value ? "true" : "false"},"sole":${sole ? "true" : "false"},"eventFiles":${eventSubmissionFilesJson},"eventRemark":${JSON.stringify(eventSubmissionRemark)},"mineFiles":${mineSubmissionFilesJson},"mineRemark":${JSON.stringify(mineSubmissionRemark)}}`;
+    proxy.$callMethod("open", payload);
+  }
+
   /** 完成弹层成功回调：刷新详情。 */
   function onCompleteDone(): void {
+    loadDetail();
+  }
+
+  /** 修改提交内容成功后刷新详情。 */
+  function onSubmissionDone(): void {
     loadDetail();
   }
 
@@ -2023,11 +2186,36 @@
 
   .detail__file-main {
     flex: 1;
+    width: 0;
+    min-width: 0;
     margin-left: 10px;
     margin-right: 4px;
   }
 
   .detail__file-name {
+    width: 100%;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    overflow: hidden;
+  }
+
+  /* 不 stretch：主体多宽占多宽，扩展名紧跟其后，避免后缀被顶到行尾留白 */
+  .detail__file-name-main {
+    flex-grow: 0;
+    flex-shrink: 1;
+    min-width: 0;
+    font-size: 15px;
+    line-height: 21px;
+    color: #1f2329;
+    overflow: hidden;
+    white-space: nowrap;
+    lines: 1;
+  }
+
+  .detail__file-name-ext {
+    flex-grow: 0;
+    flex-shrink: 0;
     font-size: 15px;
     line-height: 21px;
     color: #1f2329;
@@ -2148,7 +2336,8 @@
 
   /* 仅多按钮时拉开间距，避免单按钮底部多出一段空白 */
   .detail__send + .detail__send,
-  .detail__send + .detail__done {
+  .detail__send + .detail__done,
+  .detail__done + .detail__send {
     margin-top: 10px;
   }
 

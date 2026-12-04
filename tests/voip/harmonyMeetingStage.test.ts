@@ -105,6 +105,24 @@ describe('Harmony meeting native stage', () => {
     expect(plugin).toContain('export function createRemoteVideoView(_identity: string): any { return {}; }');
   });
 
+  it('parks the ArkWeb stage in the persistent minimized entry after leaving the meeting page', () => {
+    const keeper = readFileSync(new URL('../../components/harmony-meeting-media-keeper/harmony-meeting-media-keeper.uvue', import.meta.url), 'utf8');
+    const tabShell = readFileSync(new URL('../../pages/tab-shell/tab-shell.uvue', import.meta.url), 'utf8');
+    const media = readFileSync(new URL('../../utils/meeting/meetingMedia.uts', import.meta.url), 'utf8');
+
+    expect(keeper).toContain('<native-view v-if="active" class="harmony-meeting-media-keeper" @init="handleInit" />');
+    expect(keeper).toContain('active.value = meetingMediaIsMinimized() && topRoute != meetingRoute;');
+    expect(keeper).toContain('stageId = bindMeetingStage(e.detail.element);');
+    expect(keeper).toContain('releaseMeetingStage(stageId);');
+    expect(keeper).toContain('width: 1px;');
+    expect(keeper).toContain('height: 1px;');
+    expect(tabShell).toContain('<harmony-meeting-media-keeper v-if="appEntryStage == \'main\'" />');
+    expect(tabShell).toContain('import HarmonyMeetingMediaKeeper from "@/components/harmony-meeting-media-keeper/harmony-meeting-media-keeper.uvue";');
+    const presentation = media.slice(media.indexOf('function syncMeetingPresentation(): void {'), media.indexOf('export function meetingMediaSetPageVisible'));
+    expect(presentation).toContain('// #ifdef APP-HARMONY');
+    expect(presentation).toContain('livekitSetMeetingPresentation(meetingPageVisible && !minimized, appForeground);');
+  });
+
   it('enables Harmony meeting media from the plugin capability without an API-origin gate', () => {
     const media = readFileSync(new URL('../../utils/meeting/meetingMedia.uts', import.meta.url), 'utf8');
     const page = readFileSync(new URL('../../subpackages/pages/im-meeting/im-meeting-room.uvue', import.meta.url), 'utf8');

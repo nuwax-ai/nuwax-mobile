@@ -87,7 +87,7 @@ it("times the first cached and network data commit separately and ignores later 
   now = 1012;
   const cacheReceivedAt = list.startData();
   now = 1020;
-  list.dataReady("cache", 200, { startedAt: cacheStartedAt, receivedAt: cacheReceivedAt, renderedRows: 39 });
+  list.timedDataReady("cache", 200, cacheStartedAt, cacheReceivedAt, 39);
   now = 1032;
   await Promise.resolve();
   now = 1180;

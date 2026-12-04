@@ -31,6 +31,7 @@ async function fixture(abilitySource: string, qa = false, meetingBuilt = true) {
     'scripts/prepare-voip-harmony.mjs', 'scripts/prepare-voip-media.mjs', 'scripts/voip-dev/media.mjs',
     'scripts/voip-dev/media.html', 'scripts/voip-native/harmony', 'scripts/meeting-harmony', 'scripts/harmony-media-pip.mjs',
     'scripts/voip-native/harmony-voice-qa', 'scripts/voip-native/prepare-business-qa.mjs',
+    'scripts/meeting-native/harmony-audio',
     'static/voip/call-icons', 'static/images/icon-hand.svg', 'uni_modules/nuwax-voip/utssdk/app-harmony',
     'harmony-configs/entry/src/main/module.json5',
   ]) {
@@ -65,9 +66,14 @@ async function fixture(abilitySource: string, qa = false, meetingBuilt = true) {
       sourceDigest: await fingerprintBusinessQaSource(directory), preparedAt,
     }));
   }
-  const run = (voice = false) => spawnSync(process.execPath, ['scripts/prepare-voip-harmony.mjs', prefix + 'unpackage/app-harmony'], {
+  const run = (voice = false, meetingAudio = false) => spawnSync(process.execPath, ['scripts/prepare-voip-harmony.mjs', prefix + 'unpackage/app-harmony'], {
     cwd: directory, encoding: 'utf8',
-    env: { ...process.env, NUWAX_HARMONY_VOICE_LIBRARY: voice ? join(directory, 'native-voice-fixture.so') : '' },
+    env: {
+      ...process.env,
+      NUWAX_HARMONY_VOICE_LIBRARY: voice ? join(directory, 'native-voice-fixture.so') : '',
+      NUWAX_HARMONY_NATIVE_MEETING_AUDIO: meetingAudio ? '1' : '',
+      NUWAX_HARMONY_RTC_LIBRARY: meetingAudio ? join(directory, 'native-voice-fixture.so') : '',
+    },
   });
   const read = (path: string) => readFileSync(join(directory, prefix + path), 'utf8');
   return { directory, run, read, write, writeProject };
@@ -241,6 +247,40 @@ export default class EntryAbility extends UniEntryAbility {
     expect(bridge).toContain('if (config.apiBaseUrl !== VoipBridge.nativeVoiceTestOrigin) return');
     expect(bridge).toContain('if (config && config.apiBaseUrl === VoipBridge.nativeVoiceTestOrigin)');
     expect(project.run().stderr).toContain('Generated QA output contains native voice');
+  });
+
+  it('stages production native meeting audio in a standard Harmony project and is idempotent', async () => {
+    const project = await fixture('export default class EntryAbility extends UniEntryAbility {}');
+    for (let i = 0; i < 2; i++) {
+      const result = project.run(false, true);
+      expect(result.status, result.stderr).toBe(0);
+    }
+    const prepared = project.read(abilityFile);
+    expect(prepared.match(/MeetingNativeAudio\.bind\(this\.context\)/g)).toHaveLength(1);
+    expect(prepared.match(/MeetingNativeAudio\.nativeStart = HarmonyMeetingAudio\.start/g)).toHaveLength(1);
+    expect(prepared).toContain("from '@uni_modules/nuwax-livekit'");
+    expect(project.read('unpackage/app-harmony/entry/libs/arm64-v8a/libnuwax_harmony_rtc.so')).toBe('fixture');
+    const host = project.read(`${entry}/ets/meeting/HarmonyMeetingAudio.ets`);
+    expect(host).toContain('SOURCE_TYPE_VOICE_COMMUNICATION');
+    expect(host).toContain("'meeting-native:' + generation");
+    expect(host).not.toMatch(/console\.(?:info|warn|error)\([^\n]*token/);
+    const transport = project.read('scripts/voip-native/harmony-voice-qa/transport/rtc.go');
+    expect(transport).toContain('go s.mixRemote()');
+    expect(transport).toContain('publication.SetMuted(value)');
+    expect(transport).toContain('ClockRate: 48000, Channels: 2');
+    expect(project.read('unpackage/app-harmony/entry/src/main/cpp/types/libnuwax_harmony_rtc/index.d.ts'))
+      .not.toContain('seat-token');
+    expect(project.run().stderr).toContain('Generated output contains native meeting audio');
+  });
+
+  it('fails clearly when production native meeting audio is enabled without its library', async () => {
+    const project = await fixture('export default class EntryAbility extends UniEntryAbility {}');
+    const result = spawnSync(process.execPath, ['scripts/prepare-voip-harmony.mjs', 'unpackage/app-harmony'], {
+      cwd: project.directory, encoding: 'utf8',
+      env: { ...process.env, NUWAX_HARMONY_NATIVE_MEETING_AUDIO: '1', NUWAX_HARMONY_RTC_LIBRARY: '' },
+    });
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain('requires NUWAX_HARMONY_RTC_LIBRARY');
   });
 
   it('keeps an existing onNewWant body and uses the declared Want parameter', async () => {

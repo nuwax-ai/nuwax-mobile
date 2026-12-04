@@ -5,6 +5,7 @@ import JSON5 from 'json5';
 import { build } from 'esbuild';
 import { prepareVoipMedia } from './prepare-voip-media.mjs';
 import { pinVoiceQaBridge, stageVoiceQa, verifyVoiceQaTarget, wireMeetingTaskReturn } from './voip-native/harmony-voice-qa/stage.mjs';
+import { stageMeetingNativeAudio } from './meeting-native/harmony-audio/stage.mjs';
 
 function prepareEntryAbility(source) {
   const marker = '// nuwax-voip-entry-hook';
@@ -57,6 +58,11 @@ if (!['out', 'unpackage'].some(dir => relative(root, project).startsWith(dir + s
   }
 }
 const voiceQaLibrary = process.env.NUWAX_HARMONY_VOICE_LIBRARY;
+const meetingAudioEnabled = process.env.NUWAX_HARMONY_NATIVE_MEETING_AUDIO === '1';
+const meetingAudioLibrary = process.env.NUWAX_HARMONY_RTC_LIBRARY;
+if (meetingAudioEnabled && !meetingAudioLibrary) {
+  throw new Error('NUWAX_HARMONY_NATIVE_MEETING_AUDIO=1 requires NUWAX_HARMONY_RTC_LIBRARY');
+}
 if (voiceQaLibrary) await verifyVoiceQaTarget(root, project);
 const entry = `${project}/entry/src/main`;
 const modulePath = `${entry}/module.json5`;
@@ -70,6 +76,9 @@ const abilitySource = (await readFile(abilityPath, 'utf8')).replace(
 const preparedAbility = wireMeetingTaskReturn(prepareEntryAbility(abilitySource));
 if (!voiceQaLibrary && preparedAbility.includes('VoipBridge.nativeVoiceStart = HarmonyNativeVoice.start')) {
   throw new Error('Generated QA output contains native voice. Supply NUWAX_HARMONY_VOICE_LIBRARY or regenerate the standard project.');
+}
+if (!meetingAudioEnabled && preparedAbility.includes('MeetingNativeAudio.nativeStart = HarmonyMeetingAudio.start')) {
+  throw new Error('Generated output contains native meeting audio. Enable it with its RTC library or regenerate the standard project.');
 }
 const receiverOwners = config.module.abilities.filter(value => value.name !== 'EntryAbility' && value.skills?.some(skill => skill.actions?.includes('action.ohos.push.listener')));
 if (receiverOwners.length) throw new Error('Native push listener already belongs to another Ability; reconcile it before building');
@@ -148,6 +157,10 @@ for (const locale of ['base', 'en_US', 'zh_CN', 'zh_TW', 'zh_HK']) {
 if (voiceQaLibrary) {
   await stageVoiceQa(project, resolve(voiceQaLibrary), abilityPath, preparedAbility);
 } else await writeFile(abilityPath, preparedAbility);
+if (meetingAudioEnabled) {
+  const stagedAbility = await readFile(abilityPath, 'utf8');
+  await stageMeetingNativeAudio(project, resolve(meetingAudioLibrary), abilityPath, stagedAbility);
+}
 const meeting = `${entry}/resources/rawfile/nuwax-meeting`;
 await mkdir(meeting, { recursive: true });
 await build({

@@ -10,7 +10,7 @@ const env = {
   ...process.env, DEVECO_SDK_HOME: process.env.DEVECO_SDK_HOME ?? `${studio}/sdk`,
   NODE_HOME: `${studio}/tools/node`, JAVA_HOME: process.env.JAVA_HOME ?? `${studio}/jbr/Contents/Home`,
 };
-if (process.env.NUWAX_HARMONY_VOICE_LIBRARY) {
+if (process.env.NUWAX_HARMONY_VOICE_LIBRARY || process.env.NUWAX_HARMONY_NATIVE_MEETING_AUDIO === '1') {
   const install = spawnSync(`${studio}/tools/ohpm/bin/ohpm`, ['install', '--all'], { cwd: project, stdio: 'inherit', env });
   if (install.status !== 0) process.exit(install.status ?? 1);
 }

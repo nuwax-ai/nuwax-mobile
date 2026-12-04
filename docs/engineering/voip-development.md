@@ -71,7 +71,22 @@ pnpm voip:harmony:assemble "$PWD/unpackage/dist/dev/app-harmony"
 
 assemble 入口先执行准备，再用 DevEco 自带的工具编译 HAP。准备脚本只写当前 worktree 的忽略目录或 HBuilderX 已配置的鸿蒙输出目录，重复运行时复用已注册的入口。若其他 Ability 已注册 `action.ohos.push.listener`，构建会明确报错。模板源位于 `scripts/voip-native/harmony/`。
 
-**ArkWeb 能否在后台/锁屏持续双向音频必须以真机验证为准。** 30 分钟、系统应答、回收后冷启动任一未通过，鸿蒙开关保持关闭。前台两页演示不能作为替代。
+### 鸿蒙会议后台原生音频
+
+鸿蒙会议前台仍由 ArkWeb LiveKit 承载视频、共享、数据消息和音频；应用进入系统后台时，ArkWeb 麦克风会被系统静音，因此会议采用同一参会 identity 的串行接力：ArkWeb 确认离开席位后，`HarmonyMeetingAudio` 使用原生 `AudioCapturer` / `AudioRenderer` 和 Pion/LiveKit 音频传输接管；回前台则等原生席位与音频资源释放后再重连 ArkWeb。两端不得同时连接同一个 token，否则会互相顶替。
+
+正式工程显式开启并装入原生库：
+
+```bash
+pnpm meeting:harmony:audio:build
+NUWAX_HARMONY_NATIVE_MEETING_AUDIO=1 \
+NUWAX_HARMONY_RTC_LIBRARY="$PWD/out/harmony-native-audio-rtc/libnuwax_harmony_rtc.so" \
+  pnpm voip:harmony:assemble "$PWD/unpackage/dist/dev/app-harmony"
+```
+
+构建原生库需要支持 `openharmony/arm64` 的 OpenHarmony SIG Go 1.24 工具链，可用 `NUWAX_OHOS_GO` 指定；普通 Go 不能生成该 ABI。设置 `NUWAX_HARMONY_NATIVE_MEETING_AUDIO=1` 却没有提供库时，准备脚本会直接失败，避免产出看似可用但后台无声的包。凭证只保存在进程内存并作为 N-API 启动参数传递，不写日志和本地存储。
+
+真机验收必须覆盖：开麦退后台双向通话、静音退后台仍能听到对端、快速前后台切换、后台网络重连、后台直接退会，以及前台恢复后的麦克风/摄像头状态。30 分钟、系统任务回收或锁屏任一未通过时，不得把该构建作为正式后台会议能力交付。
 
 ### 鸿蒙业务测试包与挂断日志
 

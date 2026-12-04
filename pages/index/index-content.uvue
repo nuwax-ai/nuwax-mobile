@@ -1921,13 +1921,10 @@
   const props = withDefaults(defineProps<{ stagePull?: boolean; embedTab?: boolean }>(), { stagePull: false, embedTab: false });
   const emit = defineEmits<{
     "stage-close": [];
-    "stage-swipe-start": [];
-    "stage-swipe-move": [distance: number];
-    "stage-swipe-end": [distance: number, velocity: number];
-    "stage-swipe-cancel": [];
   }>();
   const stagePull = props.stagePull == true;
   const embedTab = props.embedTab == true;
+  // 产品约定：Stage 任务页只允许顶部/系统返回，上滑保留给页面内容，不再触发退回发现页。
   // page：独立任务页（iOS 从其它页面 navigateTo 过来的常驻聊天载体）
   // tab：非商业版底栏里的任务页
   // stage：商业版发现页下拉出来的任务层
@@ -1944,9 +1941,6 @@
   let edgeSwipeLocked: boolean = false;
   let edgeSwipeFired: boolean = false;
   let edgeDrawerDragStarted = false;
-  let stageSwipeTracking = false;
-  let stageSwipeDistance = 0;
-  let stageSwipeStartedAt = 0;
   /** 右滑触发阈值：窗口宽 20%，下限 56px（对齐 resident-chat-shell__edge-back） */
   function edgeSwipeMinDx(): number {
     const w = rpxToPx(750);
@@ -1958,8 +1952,6 @@
     edgeSwipeTracking = false;
     edgeSwipeLocked = false;
     edgeDrawerDragStarted = false;
-    stageSwipeTracking = false;
-    stageSwipeDistance = 0;
   }
 
   function fireEdgeSwipeOpen(): void {
@@ -1989,14 +1981,12 @@
     edgeSwipeTracking = true;
     edgeSwipeStartX = t.screenX;
     edgeSwipeStartY = t.screenY;
-    // 鸿蒙 gestureTouchSlop 为 0，1px 横漂就会锁成抽屉拖动，上滑回发现页再也抢不回来。
+    // 鸿蒙 gestureTouchSlop 为 0，1px 横漂就会误锁成抽屉拖动；Stage 宿主提高最小判定距离。
     const slop = gestureTouchSlop();
     edgeSwipeIntent.begin(stagePull && slop < 8 ? 8 : slop);
-    stageSwipeStartedAt = Date.now();
   }
 
   function onEdgeSwipeTouchCancel(): void {
-    if (stageSwipeTracking) emit("stage-swipe-cancel");
     if (edgeDrawerDragStarted) {
       const drawer = drawerRef.value as ComponentPublicInstance | null;
       if (drawer != null) drawer.$callMethod("endOpenDrag", true);
@@ -2004,43 +1994,12 @@
     resetEdgeSwipeGesture();
   }
 
-  /** 按最终上滑位移收起任务层。会话页在原生把 move 吃掉时也走这条。 */
-  function commitStageSwipeUp(distance: number): void {
-    const elapsed = Math.max(1, Date.now() - stageSwipeStartedAt);
-    if (!stageSwipeTracking) emit("stage-swipe-start");
-    emit("stage-swipe-move", distance);
-    emit("stage-swipe-end", distance, (distance * 1000) / elapsed);
-    resetEdgeSwipeGesture();
-  }
-
-  /** 模板 touchcancel。鸿蒙上滑常在这里结束，不再把后续 move 交回来。
-   *  位移已经向上就直接收起，对齐会话页 Android 的 cancel 补判。 */
-  function onStageAreaTouchCancel(e: any): void {
-    // #ifdef APP-HARMONY
-    if (stagePull && !edgeDrawerDragStarted && e != null) {
-      const event = e as UniTouchEvent;
-      let dx = 0;
-      let swipeUp = stageSwipeDistance;
-      const touches = event.changedTouches != null && event.changedTouches.length > 0 ? event.changedTouches : event.touches;
-      if (touches != null && touches.length > 0 && touches[0] != null) {
-        dx = touches[0].screenX - edgeSwipeStartX;
-        swipeUp = Math.max(swipeUp, Math.max(0, edgeSwipeStartY - touches[0].screenY));
-      }
-      if (swipeUp >= 8 && Math.abs(dx) <= swipeUp * 1.2) {
-        commitStageSwipeUp(Math.max(swipeUp, 110));
-        return;
-      }
-      if (!stageSwipeTracking) return;
-    }
-    // #endif
+  function onStageAreaTouchCancel(_e: any): void {
     onEdgeSwipeTouchCancel();
   }
 
   function onGuideScroll(): void {
     // 原生列表已经滚动，本轮不再让外层抽屉竞争触摸。
-    // 任务层上滑回发现页时，引导列表的滚动事件不能拆掉这次手势：
-    // 鸿蒙会在位移还没过上滑阈值时就派 scroll。
-    if (stagePull || stageSwipeTracking) return;
     if (!edgeSwipeLocked) resetEdgeSwipeGesture();
   }
 
@@ -2051,8 +2010,6 @@
     if (e == null) return;
     const event = e as UniTouchEvent;
     if (event.touches == null || event.touches.length != 1) {
-      // 鸿蒙偶发空 touches。上滑回发现页要留到 touchend，不能在这里拆掉手势。
-      if (stagePull) return;
       onEdgeSwipeTouchCancel();
       return;
     }
@@ -2062,38 +2019,11 @@
     }
     const dx = t.screenX - edgeSwipeStartX;
     const dy = t.screenY - edgeSwipeStartY;
-    if (stagePull) {
-      const up = Math.max(0, -dy);
-      // 已经锁成右滑时，手指明显改向上就交回 Stage，避免抽屉的 0s/0ms 过渡把上滑吃掉。
-      if (stageSwipeTracking || (up > 8 && up > Math.abs(dx) * 1.2)) {
-        if (edgeDrawerDragStarted) {
-          const drawer = drawerRef.value as ComponentPublicInstance | null;
-          if (drawer != null) drawer.$callMethod("endOpenDrag", true);
-          edgeDrawerDragStarted = false;
-        }
-        edgeSwipeLocked = false;
-        if (!stageSwipeTracking) {
-          stageSwipeTracking = true;
-          emit("stage-swipe-start");
-        }
-        stageSwipeDistance = up;
-        emit("stage-swipe-move", up);
-        // 鸿蒙上 preventDefault 会让原生把后续 move 收成 touchcancel，上滑因此断掉。
-        // 会话页也只在 Android 拦截默认滚动。
-        // #ifndef APP-HARMONY
-        event.preventDefault();
-        event.stopPropagation();
-        // #endif
-        return;
-      }
-    }
     if (edgeSwipeLocked != true) {
       const intent = edgeSwipeIntent.move(dx, dy);
       if (intent == 0) return;
       // 纵向一旦确认，本次触摸不再转成横向。
-      // 鸿蒙容差为 0 时，未过 8px 的上滑不能 reset，否则后面的 move 全部丢失。
       if (intent == -1 || dx < 0) {
-        if (stagePull && Math.abs(dx) <= Math.abs(dy) * 1.2) return;
         resetEdgeSwipeGesture();
         return;
       }
@@ -2120,27 +2050,6 @@
   }
 
   function onEdgeSwipeTouchEnd(e: any): void {
-    if (stageSwipeTracking) {
-      const elapsed = Math.max(1, Date.now() - stageSwipeStartedAt);
-      emit("stage-swipe-end", stageSwipeDistance, (stageSwipeDistance * 1000) / elapsed);
-      resetEdgeSwipeGesture();
-      return;
-    }
-    // 鸿蒙：中间 move 可能被原生吃掉，或先被误锁成抽屉。松手时按最终位移补判。
-    // #ifdef APP-HARMONY
-    if (stagePull && !edgeDrawerDragStarted && e != null) {
-      const event = e as UniTouchEvent;
-      const touches = event.changedTouches;
-      if (touches != null && touches.length > 0 && touches[0] != null) {
-        const dx = touches[0].screenX - edgeSwipeStartX;
-        const swipeUp = Math.max(0, edgeSwipeStartY - touches[0].screenY);
-        if (swipeUp >= 110 && Math.abs(dx) <= swipeUp * 1.2) {
-          commitStageSwipeUp(swipeUp);
-          return;
-        }
-      }
-    }
-    // #endif
     if (edgeDrawerDragStarted) {
       const drawer = drawerRef.value as ComponentPublicInstance | null;
       if (drawer != null) {

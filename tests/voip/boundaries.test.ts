@@ -43,6 +43,15 @@ describe('VoIP feature integration boundary', () => {
     expect(read('pages/launch/launch.uvue')).not.toMatch(/voip/i);
   });
 
+  it('closes the app call screen promptly after the call reaches its terminal state', () => {
+    const screen = read('features/voip/screens/call.uvue');
+    const delay = screen.match(/const END_SCREEN_DELAY_MS = (\d+);/);
+    expect(delay).not.toBeNull();
+    expect(Number(delay![1])).toBeLessThanOrEqual(500);
+    expect(screen).toContain('getVoipPhase() == "ended"');
+    expect(screen).toContain('getVoipSnapshot()?.callId == callId) leave();');
+  });
+
   it('keeps development-service declarations in the dedicated build support', () => {
     expect(read('scripts/android-esp/configure_app.py')).not.toMatch(/voip/i);
     expect(read('uni_modules/nuwax-voip/utssdk/app-android/AndroidManifest.xml')).not.toMatch(/VoipDevControlService|FOREGROUND_SERVICE_SPECIAL_USE/);

@@ -790,15 +790,9 @@ class MeetingRoomBridge(context: Context) {
     }
   }
 
-  /**
-   * 远端画面保持等比：手机摄像头裁切铺满格子；Web/桌面摄像头通常是横屏，完整显示并上下留黑边；
-   * 屏幕共享也必须完整显示，不能裁掉 PPT、代码或桌面边缘。
-   */
-  private fun remoteScalingMode(identity: String, screenShare: Boolean): livekit.org.webrtc.RendererCommon.ScalingType {
-    val parts = identity.split(":")
-    val platform = if (parts.size >= 3) parts[2].lowercase() else ""
-    val fit = screenShare || platform == "web"
-    return if (fit) {
+  /** 普通摄像头一律裁切铺满格子（含 PC/Web）；只有屏幕共享完整适配，避免裁掉内容。 */
+  private fun remoteScalingMode(screenShare: Boolean): livekit.org.webrtc.RendererCommon.ScalingType {
+    return if (screenShare) {
       livekit.org.webrtc.RendererCommon.ScalingType.SCALE_ASPECT_FIT
     } else {
       livekit.org.webrtc.RendererCommon.ScalingType.SCALE_ASPECT_FILL
@@ -807,7 +801,7 @@ class MeetingRoomBridge(context: Context) {
 
   private fun applyRemoteScaling(view: TextureViewRenderer, identity: String, screenShare: Boolean) {
     try {
-      val mode = remoteScalingMode(identity, screenShare)
+      val mode = remoteScalingMode(screenShare)
       (view.parent as? MeetingVideoView)?.setFit(
         mode == livekit.org.webrtc.RendererCommon.ScalingType.SCALE_ASPECT_FIT,
       )
@@ -820,7 +814,7 @@ class MeetingRoomBridge(context: Context) {
   /** PiP 小窗仍是 SurfaceViewRenderer：它挂在独立窗口里，走同一条缩放策略。 */
   private fun applyRemoteScaling(view: SurfaceViewRenderer, identity: String, screenShare: Boolean) {
     try {
-      view.setScalingType(remoteScalingMode(identity, screenShare))
+      view.setScalingType(remoteScalingMode(screenShare))
     } catch (e: Throwable) {
     }
   }

@@ -283,14 +283,26 @@ export function createMeetingMedia(post, render) {
 
 export function meetingGridGeometry(count, preferredColumns) {
   const cells = Math.max(0, count || 0);
-  const columns = cells <= 1 ? 1 : Math.max(1, Math.min(3, preferredColumns || 2, cells));
+  const columns = cells <= 1 ? 1 : Math.max(1, Math.min(2, preferredColumns || 2, cells));
   return { columns, rows: Math.max(1, Math.ceil(cells / columns)) };
 }
 
-/** 手机摄像头铺满卡片；Web/桌面横屏与屏幕共享完整显示并由黑边补齐。 */
-export function meetingVideoUsesContain(identity, source) {
-  const platform = typeof identity === 'string' ? (identity.split(':')[2] || '').toLowerCase() : '';
-  return source === Track.Source.ScreenShare || platform === 'web';
+/**
+ * 用双倍隐形列把末行居中：2 列宫格实际用 4 轨，每张卡跨 2 轨。
+ * 例如 3/5 人的最后一张都从第 2 轨开始，不会偏在左侧。
+ */
+export function meetingGridCell(count, columns, index) {
+  const safeColumns = Math.max(1, columns || 1);
+  const row = Math.floor(index / safeColumns);
+  const remainder = count % safeColumns;
+  const lastRow = Math.max(0, Math.ceil(count / safeColumns) - 1);
+  const offset = row === lastRow && remainder > 0 ? safeColumns - remainder : 0;
+  return { row: row + 1, column: (index % safeColumns) * 2 + 1 + offset, span: 2 };
+}
+
+/** 普通摄像头（含 Web/桌面端）裁切铺满；只有屏幕共享完整显示。 */
+export function meetingVideoUsesContain(_identity, source) {
+  return source === Track.Source.ScreenShare;
 }
 
 export function meetingStageLayout(presentation, cameras, shared, fullscreen) {
@@ -474,6 +486,7 @@ function mount() {
     sharedVisible = layout.sharedVisible || layout.sharedInGrid;
     const activeKeys = layout.visible;
     const visualKeys = new Set();
+    const visibleCards = new Map();
     const sharedIdentity = shared?.participant.identity;
     for (const { participant, track } of cameras) {
       const node = tracks.get(track);
@@ -483,7 +496,10 @@ function mount() {
       node.element.style.order = order;
       updateCaption(node.caption, participant.identity, participant.name, layout.details);
       updateHand(node.hand, participant.identity, layout.details, !!node.cameraSwitch);
-      if (order >= 0 && !replacedByShare) visualKeys.add(participant.identity);
+      if (order >= 0 && !replacedByShare) {
+        visualKeys.add(participant.identity);
+        visibleCards.set(participant.identity, node.element);
+      }
     }
     if (shared) {
       const node = tracks.get(shared.track);
@@ -492,7 +508,10 @@ function mount() {
         grid.append(node.element);
         node.element.hidden = order < 0;
         node.element.style.order = order;
-        if (order >= 0) visualKeys.add(sharedIdentity);
+        if (order >= 0) {
+          visualKeys.add(sharedIdentity);
+          visibleCards.set(sharedIdentity, node.element);
+        }
       } else {
         share.append(node.element);
         node.element.hidden = false;
@@ -532,6 +551,7 @@ function mount() {
       updateCaption(card.lastElementChild, identity, name, layout.details);
       updateHand(card.children[2], identity, layout.details);
       card.style.order = order;
+      visibleCards.set(identity, card);
     }
     const nextThumbSnapshot = layout.thumbs ? JSON.stringify([
       layout.main, [...layout.members], [...layout.details].map(([identity, detail]) => [identity, detail.avatar]),
@@ -562,8 +582,29 @@ function mount() {
     thumbs.hidden = !layout.thumbs;
     grid.hidden = activeKeys.length === 0;
     const geometry = meetingGridGeometry(activeKeys.length, presentation.columns);
-    grid.style.gridTemplateColumns = `repeat(${geometry.columns}, minmax(0, 1fr))`;
+    grid.style.gridTemplateColumns = `repeat(${geometry.columns * 2}, minmax(0, 1fr))`;
     grid.style.gridTemplateRows = `repeat(${geometry.rows}, minmax(0, 1fr))`;
+    for (const [index, identity] of activeKeys.entries()) {
+      const card = visibleCards.get(identity);
+      if (!card) continue;
+      const cell = meetingGridCell(activeKeys.length, geometry.columns, index);
+      card.style.gridRow = `${cell.row}`;
+      card.style.gridColumn = `${cell.column} / span ${cell.span}`;
+      card.classList.toggle('speaking', identity === presentation.activeSpeaker);
+    }
+    const balancedGrid = layout.mode === 'grid' && presentation.focused !== true && geometry.columns > 1;
+    if (balancedGrid) {
+      // 两列卡片宽度 = (容器宽 - 左右 padding 20 - 列间 gap 10) / 2；行高取同值得到正方形。
+      const rowHeight = Math.max(1, Math.floor(((grid.clientWidth || 382) - 30) / 2));
+      const verticalPadding = presentation.paged === true ? 58 : 20;
+      grid.style.flex = '0 0 auto';
+      grid.style.height = `${geometry.rows * rowHeight + (geometry.rows - 1) * 10 + verticalPadding}px`;
+      grid.style.margin = 'auto 0';
+    } else {
+      grid.style.flex = '';
+      grid.style.height = '';
+      grid.style.margin = '';
+    }
     stage.dataset.layout = layout.mode;
     share.hidden = !layout.sharedVisible;
     stage.classList.toggle('shared', layout.sharedVisible);

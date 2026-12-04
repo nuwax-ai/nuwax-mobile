@@ -1036,7 +1036,7 @@ public class MeetingRoomBridge: NSObject {
     remoteViews[identity]?.track = nil
     let view = VideoView()
     view.mirrorMode = .off
-    view.layoutMode = shouldFitRemoteVideo(identity, participant) ? .fit : .fill
+    view.layoutMode = shouldFitRemoteVideo(participant) ? .fit : .fill
     // 手机竖屏 fill 时黑底会被画面盖住；桌面横屏 fit 时上下自然露出黑边。
     view.backgroundColor = .black
     if let track = firstVideoTrack(participant) {
@@ -1143,14 +1143,9 @@ public class MeetingRoomBridge: NSObject {
     return false
   }
 
-  /**
-   * 手机摄像头裁切铺满宫格；Web/桌面摄像头通常是横屏，完整显示并上下留黑边；
-   * 屏幕共享同样必须 fit，避免裁掉桌面边缘。
-   */
-  private static func shouldFitRemoteVideo(_ identity: String, _ participant: RemoteParticipant) -> Bool {
-    let parts = identity.split(separator: ":", omittingEmptySubsequences: false)
-    let platform = parts.count >= 3 ? parts[2].lowercased() : ""
-    return hasActiveScreenShare(participant) || platform == "web"
+  /** 普通摄像头一律裁切铺满宫格（含 PC/Web）；屏幕共享保持 fit，避免裁掉桌面边缘。 */
+  private static func shouldFitRemoteVideo(_ participant: RemoteParticipant) -> Bool {
+    return hasActiveScreenShare(participant)
   }
 
   /** 已有视图在轨道晚到、摄像头切共享或共享切摄像头时，幂等补绑最新轨道。 */
@@ -1166,7 +1161,7 @@ public class MeetingRoomBridge: NSObject {
           continue
         }
         ensureVideoSubscriptions(participant)
-        view.layoutMode = shouldFitRemoteVideo(identity, participant) ? .fit : .fill
+        view.layoutMode = shouldFitRemoteVideo(participant) ? .fit : .fill
         guard let track = firstVideoTrack(participant) else {
           view.track = nil
           remoteTrackIDs.removeValue(forKey: identity)

@@ -2,8 +2,8 @@
  * 录音退后台后的系统通知：已录时长、暂停/继续、结束。
  *
  * 鸿蒙 AUDIO_RECORDING 长时任务会再挂一条系统通知，应用侧这条用来提供按钮。
- * 秒级重复 publish 会让「正在录音」闪烁，且 CONSTANT_FLAG 下反复重建 WantAgent
- * 会使按钮点了没反应。这里缓存 WantAgent，并把时长刷新降到数秒一次。
+ * WantAgent 必须缓存：每秒 publish 时若反复重建，按钮会点了没反应。
+ * 时长按秒刷新；同 id 更新 + 复用 WantAgent，避免整卡闪烁。
  *
  * 按钮通过公共事件入队，录音引擎取走后走和面板相同的暂停、继续、结束。
  */
@@ -15,8 +15,8 @@ const NOTE_ID: number = 24011;
 const PAUSE_EVENT: string = 'com.nuwax.voicenote.pause';
 const RESUME_EVENT: string = 'com.nuwax.voicenote.resume';
 const FINISH_EVENT: string = 'com.nuwax.voicenote.finish';
-/** 时长文案刷新间隔。太密会闪，太疏计数器跳变大。 */
-const ELAPSED_REFRESH_MS: number = 5000;
+/** 与 Android 一致：计时按秒跳。WantAgent 已缓存，同 id 更新不会整卡重建。 */
+const ELAPSED_REFRESH_MS: number = 1000;
 
 let shownMode: string = '';
 let shownElapsed: number = -1;
@@ -27,6 +27,12 @@ let resumeAgent: WantAgent | null = null;
 let finishAgent: WantAgent | null = null;
 let agentsReady: boolean = false;
 let agentsBusy: boolean = false;
+/** 首发成功后，后续只更新已有通知，避免重复创建带来闪烁。 */
+let publishedOnce: boolean = false;
+let publishBusy: boolean = false;
+let pendingRecording: boolean = false;
+let pendingElapsedMs: number = -1;
+let hasPendingPublish: boolean = false;
 const pending: string[] = [];
 
 function formatElapsed(elapsedMs: number): string {
@@ -87,7 +93,7 @@ async function agentFor(action: string, requestCode: number): Promise<WantAgent>
     wants: [want],
     actionType: wantAgent.OperationType.SEND_COMMON_EVENT,
     requestCode: requestCode,
-    // 固定 requestCode 时用 UPDATE，避免 CONSTANT 下反复 publish 把按钮弄失效
+    // 固定 requestCode 时用 UPDATE，避免每秒 publish 把按钮弄失效
     actionFlags: [wantAgent.WantAgentFlags.UPDATE_PRESENT_FLAG],
   };
   return await wantAgent.getWantAgent(info);
@@ -132,6 +138,7 @@ async function publish(recording: boolean, elapsedMs: number): Promise<void> {
   if (!ready || pauseAgent == null || resumeAgent == null || finishAgent == null) {
     return;
   }
+  // 复用同一组 WantAgent；仅改时长文案，暂停/结束按钮保持可点
   const primary = actionButton(recording ? '暂停' : '继续', recording ? pauseAgent : resumeAgent);
   const finish = actionButton('结束', finishAgent);
   const title = recording ? '正在录音' : '录音已暂停';
@@ -139,7 +146,6 @@ async function publish(recording: boolean, elapsedMs: number): Promise<void> {
   const normal: notificationManager.NotificationBasicContent = {
     title: title,
     text: elapsed,
-    additionalText: recording ? '录音中' : '已暂停',
   };
   const content: notificationManager.NotificationContent = {
     notificationContentType: notificationManager.ContentType.NOTIFICATION_CONTENT_BASIC_TEXT,
@@ -155,8 +161,11 @@ async function publish(recording: boolean, elapsedMs: number): Promise<void> {
     tapDismissed: false,
     showDeliveryTime: false,
     notificationSlotType: notificationManager.SlotType.SERVICE_INFORMATION,
+    // 首发后只更新：同 id 替换正文计时，减轻整卡闪烁
+    updateOnly: publishedOnce,
   };
   await notificationManager.publish(request);
+  publishedOnce = true;
 }
 
 function shouldPublish(recording: boolean, elapsedMs: number): boolean {
@@ -174,6 +183,40 @@ function shouldPublish(recording: boolean, elapsedMs: number): boolean {
   return delta >= ELAPSED_REFRESH_MS;
 }
 
+function flushPublish(recording: boolean, elapsedMs: number): void {
+  if (publishBusy) {
+    pendingRecording = recording;
+    pendingElapsedMs = elapsedMs;
+    hasPendingPublish = true;
+    return;
+  }
+  publishBusy = true;
+  shownMode = recording ? 'recording' : 'paused';
+  shownElapsed = elapsedMs;
+  publish(recording, elapsedMs).catch((e: Object) => {
+    console.warn('[voice-note] notify publish failed ' + e);
+    // 首发失败允许下次再以非 updateOnly 重试
+    if (!publishedOnce) {
+      shownMode = '';
+      shownElapsed = -1;
+    }
+  }).then(() => {
+    publishBusy = false;
+    if (!hasPendingPublish) {
+      return;
+    }
+    const nextRecording = pendingRecording;
+    const nextElapsed = pendingElapsedMs;
+    hasPendingPublish = false;
+    // 合并期间若秒数未变且模式未变，可跳过；否则发最新一帧
+    if (shouldPublish(nextRecording, nextElapsed) ||
+      (nextRecording ? 'recording' : 'paused') != shownMode ||
+      Math.floor(nextElapsed / 1000) != Math.floor(shownElapsed / 1000)) {
+      flushPublish(nextRecording, nextElapsed);
+    }
+  });
+}
+
 export class VoiceNoteNotify {
   /** 绑定 Ability 上下文，公共事件 Want 带上 bundleName。 */
   static bind(context: common.UIAbilityContext): void {
@@ -185,16 +228,15 @@ export class VoiceNoteNotify {
     if (!shouldPublish(recording, elapsedMs)) {
       return;
     }
-    shownMode = recording ? 'recording' : 'paused';
-    shownElapsed = elapsedMs;
-    publish(recording, elapsedMs).catch((e: Object) => {
-      console.warn('[voice-note] notify publish failed ' + e);
-    });
+    flushPublish(recording, elapsedMs);
   }
 
   static hide(): void {
     shownMode = '';
     shownElapsed = -1;
+    publishedOnce = false;
+    hasPendingPublish = false;
+    pendingElapsedMs = -1;
     notificationManager.cancel(NOTE_ID).catch((e: Object) => {
       console.warn('[voice-note] notify cancel failed ' + e);
     });

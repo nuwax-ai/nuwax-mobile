@@ -5,6 +5,9 @@
  * WantAgent 必须缓存：每秒 publish 时若反复重建，按钮会点了没反应。
  * 时长按秒刷新；同 id 更新 + 复用 WantAgent，避免整卡闪烁。
  *
+ * 每次 publish 必须带 isAlertOnce。SERVICE_INFORMATION 渠道默认 LEVEL_HIGH，
+ * 不带时每次更新都按原级别提醒，退后台后每秒响一声。
+ *
  * 按钮通过公共事件入队，录音引擎取走后走和面板相同的暂停、继续、结束。
  */
 import notificationManager from '@ohos.notificationManager';
@@ -15,8 +18,6 @@ const NOTE_ID: number = 24011;
 const PAUSE_EVENT: string = 'com.nuwax.voicenote.pause';
 const RESUME_EVENT: string = 'com.nuwax.voicenote.resume';
 const FINISH_EVENT: string = 'com.nuwax.voicenote.finish';
-/** 与 Android 一致：计时按秒跳。WantAgent 已缓存，同 id 更新不会整卡重建。 */
-const ELAPSED_REFRESH_MS: number = 1000;
 
 let shownMode: string = '';
 let shownElapsed: number = -1;
@@ -160,6 +161,9 @@ async function publish(recording: boolean, elapsedMs: number): Promise<void> {
     isOngoing: true,
     tapDismissed: false,
     showDeliveryTime: false,
+    // 只提醒一次：后续同 id 更新降为 LEVEL_MIN，不再每秒响提示音。
+    // SERVICE_INFORMATION 渠道默认 LEVEL_HIGH，缺了它每次 publish 都会响。
+    isAlertOnce: true,
     notificationSlotType: notificationManager.SlotType.SERVICE_INFORMATION,
     // 首发后只更新：同 id 替换正文计时，减轻整卡闪烁
     updateOnly: publishedOnce,
@@ -176,11 +180,12 @@ function shouldPublish(recording: boolean, elapsedMs: number): boolean {
   if (shownElapsed < 0) {
     return true;
   }
-  const delta = elapsedMs - shownElapsed;
-  if (delta < 0) {
+  if (elapsedMs < shownElapsed) {
     return true;
   }
-  return delta >= ELAPSED_REFRESH_MS;
+  // 与 Android 一致：整秒变化才更新。用秒数比较而不是 delta >= 1000，
+  // 避免 1000ms 定时器抖动（如 995ms）把这一帧判掉，导致计时一会儿 1 秒、一会儿 2 秒跳。
+  return Math.floor(elapsedMs / 1000) != Math.floor(shownElapsed / 1000);
 }
 
 function flushPublish(recording: boolean, elapsedMs: number): void {

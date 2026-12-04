@@ -136,7 +136,7 @@ describe('Harmony meeting native stage', () => {
   });
 
   it('reuses the same ArkWeb frame and connection after minimizing and returning', () => {
-    const { session, stages } = nativeStage();
+    const { session, stages, timers } = nativeStage();
     const initial = session.attach({});
     const frame = initial.makeNode({});
     const host = session.host;
@@ -149,6 +149,10 @@ describe('Harmony meeting native stage', () => {
     expect(session.releaseView(initial.id)).toBe(true);
     expect(initial.makeNode({})).toBeNull();
     expect(host.controller.onActive).toHaveBeenCalledOnce();
+    const retry = [...timers.values()].find(timer => timer.delay === 120);
+    expect(retry).toBeDefined();
+    retry!.callback();
+    expect(host.controller.onActive).toHaveBeenCalledTimes(2);
     expect(stages[0].dispose).not.toHaveBeenCalled();
     const restored = session.attach({});
     expect(restored.makeNode({})).toBe(frame);
@@ -383,6 +387,22 @@ describe('Harmony meeting share lease', () => {
 
 
 describe('Harmony meeting background lifecycle', () => {
+  it('keeps ArkWeb WebRTC active when the app enters the background', async () => {
+    const { session, task, timers } = connectedStage();
+    const host = session.host;
+    session.receive({ type: 'state', id: session.id, connection: 'connected', mic: true });
+    await settle();
+    expect(task.acquire).toHaveBeenCalledOnce();
+    host.controller.onActive.mockClear();
+
+    session.setAppForeground(false);
+    expect(host.controller.onActive).toHaveBeenCalledOnce();
+    const retry = [...timers.values()].find(timer => timer.delay === 120);
+    expect(retry).toBeDefined();
+    retry!.callback();
+    expect(host.controller.onActive).toHaveBeenCalledTimes(2);
+  });
+
   it('keeps a muted meeting reachable in the background throughout reconnect', async () => {
     const { session, task, mount } = connectedStage();
     const id = session.id;

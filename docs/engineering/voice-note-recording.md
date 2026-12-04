@@ -192,7 +192,7 @@ App 在后台时，面板不再刷新数字和波浪。引擎里的阶段和时�
 
 Android 9 起，后台麦克风必须挂麦克风类型的前台服务，否则系统会停掉录音。开始录音后拉起 `VoiceNoteForegroundService`，通知栏用自定义布局展示控制条（头像、标题、计时、圆形暂停/继续、「结束」），交互对齐飞书类录音条。计时与标题同色、常规字重。不用 `DecoratedCustomViewStyle` / `MediaStyle`，避免部分三星 One UI 退化成系统双图标。服务类型在 Android 14 及以上是 `microphone`。退到后台采集继续，面板同样不刷新波浪和数字。自定义布局在 `utssdk/app-android/res/layout/nuwax_voice_note_notify.xml`，改原生资源后需重打自定义基座。
 
-鸿蒙后台通知见 `VoiceNoteNotify.ets`：WantAgent 缓存复用，同通知 id 按秒更新计时文案（`updateOnly`），暂停/继续/结束按钮保持可点；不要整卡重建。
+鸿蒙后台通知见 `VoiceNoteNotify.ets`：WantAgent 缓存复用，同通知 id 按秒更新计时文案（`updateOnly`），暂停/继续/结束按钮保持可点；不要整卡重建。每次 `publish` 必须带 `isAlertOnce: true`：`SERVICE_INFORMATION` 渠道默认 `LEVEL_HIGH`，不带时退后台后每更新一次就响一声提示音。渠道级别公开接口改不了，首次发布仍会按系统渠道提醒一次。
 
 满 1 小时切段时只 `closeEncoder` 再 `openEncoder`，`AudioRecord` 不停。
 

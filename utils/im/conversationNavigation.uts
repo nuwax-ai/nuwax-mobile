@@ -1,7 +1,9 @@
+import { recordDiagnosticMeasurements } from "@/utils/diagnostics/events";
+
 const ROUTE_RETRY_DELAY_MS = 80;
 
 type ConversationNavigation = {
-  begin: () => number;
+  begin: (origin: string) => number;
   canContinue: (ticket: number) => boolean;
   open: (ticket: number, url: string) => void;
   resolveFailed: (ticket: number) => void;
@@ -9,10 +11,19 @@ type ConversationNavigation = {
 };
 
 /** One outstanding request per list, including time spent resolving a contact or space. */
-export function createConversationNavigation(isActive: () => boolean): ConversationNavigation {
+export function createConversationNavigation(source: string, isActive: () => boolean): ConversationNavigation {
   let sequence = 0;
   let pending = 0;
+  let startedAt = 0;
+  let entry = "";
   let retryTimer = 0;
+  let blockedLogged = false;
+
+  function record(stage: string, origin: string, start: number, attempt: number): void {
+    const elapsed = Math.max(0, Date.now() - start);
+    recordDiagnosticMeasurements("conversation_navigation", source,
+      `stage=${stage} entry=${origin} duration_ms=${elapsed} attempt=${attempt}`);
+  }
 
   function cancel(): void {
     if (retryTimer != 0) clearTimeout(retryTimer);
@@ -24,19 +35,33 @@ export function createConversationNavigation(isActive: () => boolean): Conversat
     return ticket != 0 && ticket == pending && isActive();
   }
 
-  function begin(): number {
-    if (!isActive() || pending != 0) return 0;
+  function begin(origin: string): number {
+    if (!isActive()) return 0;
+    if (pending != 0) {
+      if (!blockedLogged) {
+        blockedLogged = true;
+        record("blocked", origin, startedAt, 0);
+      }
+      return 0;
+    }
     pending = ++sequence;
+    startedAt = Date.now();
+    entry = origin;
+    blockedLogged = false;
     return pending;
   }
 
   function resolveFailed(ticket: number): void {
     if (!canContinue(ticket)) return;
+    record("resolve_failed", entry, startedAt, 0);
     cancel();
   }
 
   function open(ticket: number, url: string): void {
     if (!canContinue(ticket)) return;
+    const origin = entry;
+    const start = startedAt;
+    record("requested", origin, start, 1);
 
     function attemptNavigation(attempt: number): void {
       if (!canContinue(ticket)) return;
@@ -45,12 +70,14 @@ export function createConversationNavigation(isActive: () => boolean): Conversat
         if (settled || !canContinue(ticket)) return;
         settled = true;
         if (attempt == 1 && error.indexOf("locked") >= 0) {
+          record("retry", origin, start, attempt);
           retryTimer = setTimeout((): void => {
             retryTimer = 0;
             attemptNavigation(2);
           }, ROUTE_RETRY_DELAY_MS);
           return;
         }
+        record("failed", origin, start, attempt);
         cancel();
       };
 
@@ -58,7 +85,10 @@ export function createConversationNavigation(isActive: () => boolean): Conversat
         uni.navigateTo({
           url,
           success: () => {
+            if (settled) return;
             settled = true;
+            // The source page may already be hidden when success arrives.
+            record("opened", origin, start, attempt);
           },
           fail: (error) => { fail(`${error}`); },
         });

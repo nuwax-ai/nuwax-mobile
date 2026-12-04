@@ -82,8 +82,12 @@ it("does no frame sampling or reporting when local diagnostics are off", async (
 it("times the first cached and network data commit separately and ignores later refreshes", async () => {
   const { list } = listFixture(contacts);
   list.start();
+  now = 1005;
+  const cacheStartedAt = list.startData();
+  now = 1012;
+  const cacheReceivedAt = list.startData();
   now = 1020;
-  list.dataReady("cache", 40);
+  list.dataReady("cache", 200, { startedAt: cacheStartedAt, receivedAt: cacheReceivedAt, renderedRows: 39 });
   now = 1032;
   await Promise.resolve();
   now = 1180;
@@ -91,10 +95,27 @@ it("times the first cached and network data commit separately and ignores later 
   list.dataReady("network", 43);
   now = 1200;
   await Promise.resolve();
-  expect(fixture.record.mock.calls).toEqual([
-    ["list_initial_data", contacts, "source=cache rows=40 ui_commit_ms=32"],
-    ["list_initial_data", contacts, "source=network rows=42 ui_commit_ms=200"],
-  ]);
+  const [cache, network] = fixture.record.mock.calls;
+  expect(fixture.record).toHaveBeenCalledTimes(2);
+  expect(cache.slice(0, 2)).toEqual(["list_initial_data", contacts]);
+  expect(cache[2]).toContain("source=cache rows=200 ui_commit_ms=32");
+  expect(cache[2]).toContain("rendered_rows=39 source_ms=7 prepare_ms=8 flush_ms=12");
+  expect(network[2]).toContain("source=network rows=42 ui_commit_ms=200");
+  expect(network[2].match(/list_instance=\S+/)?.[0]).toBe(cache[2].match(/list_instance=\S+/)?.[0]);
+});
+
+it("distinguishes simultaneous instances of the same list route", async () => {
+  const first = listFixture().list;
+  const second = listFixture().list;
+  first.start();
+  second.start();
+  first.dataReady("cache", 50);
+  second.dataReady("network", 50);
+  await Promise.resolve();
+  const instances = fixture.record.mock.calls.map((call) => call[2].match(/list_instance=\S+/)?.[0]);
+  expect(instances).toHaveLength(2);
+  expect(instances.every(Boolean)).toBe(true);
+  expect(new Set(instances).size).toBe(2);
 });
 
 it("aggregates frame delays once per sampled scroll and rate limits the next sample", () => {
@@ -108,7 +129,7 @@ it("aggregates frame delays once per sampled scroll and rate limits the next sam
   expect(fixture.record).not.toHaveBeenCalled();
   frame(1120);
   expect(fixture.record.mock.calls).toEqual([
-    ["list_scroll", message, "window_ms=120 frame_intervals=5 avg_interval_ms=21 max_interval_ms=40 intervals_ge_34ms=1"],
+    ["list_scroll", message, expect.stringMatching(/^window_ms=120 frame_intervals=5 avg_interval_ms=21 max_interval_ms=40 intervals_ge_34ms=1 list_instance=\d+-\d+$/)],
   ]);
   list.scroll(1500);
   expect(frames.size).toBe(0);

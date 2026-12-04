@@ -25,6 +25,7 @@ object DiagnosticLogs {
     private const val MAX_CRASHES = 20
     private const val MAX_RUNTIME_FILES = 14
     private const val RUNTIME_FILE_BYTES = 32 * 1024
+    private const val MAX_EXPORT_BYTES = 8 * 1024 * 1024L
     private const val MAX_CAUSES = 6
     private const val MAX_FRAMES = 80
     private const val MAX_ERROR_FRAMES = 16
@@ -192,25 +193,51 @@ object DiagnosticLogs {
         }
     }
 
-    /** Snapshot all selected files before writing to the document provider. */
-    fun export(context: Context, uri: Uri, selectedIds: List<String>): Boolean = guarded {
+    private fun archiveCache(context: Context): File = File(context.cacheDir, "nuwax-diagnostics-export")
+
+    fun cachedArchive(context: Context, name: String): File? {
+        if (!Regex("nuwax-diagnostics--?[0-9]+\\.zip").matches(name)) return null
+        return File(archiveCache(context), name).takeIf { it.isFile && it.length() > 0L }
+    }
+
+    /** Build the archive before the system picker can create a destination file. */
+    fun prepareArchive(context: Context, selectedIds: List<String>): File? = guarded<File?>(null) {
         val snapshot = synchronized(lock) {
-            val files = selectedFiles(context, selectedIds) ?: return@guarded false
+            val files = selectedFiles(context, selectedIds) ?: return@guarded null
+            if (files.any { it.length() == 0L } || files.sumOf { it.length() } > MAX_EXPORT_BYTES) return@guarded null
             files.map { exportName(it) to it.readBytes() }
         }
-        val destination = context.contentResolver.openOutputStream(uri, "wt") ?: return@guarded false
-        if (snapshot.size == 1) {
-            destination.use { it.write(snapshot.single().second) }
-        } else {
-            ZipOutputStream(destination).use { output ->
+        val cache = archiveCache(context)
+        if (!cache.isDirectory && !cache.mkdirs() && !cache.isDirectory) return@guarded null
+        val expiry = System.currentTimeMillis() - 24 * 60 * 60 * 1000L
+        cache.listFiles().orEmpty().filter { it.isFile && it.lastModified() < expiry }.forEach { it.delete() }
+        val archive = File.createTempFile("nuwax-diagnostics-", ".zip", cache)
+        var ready = false
+        try {
+            ZipOutputStream(archive.outputStream()).use { output ->
+                output.putNextEntry(ZipEntry("nuwax-diagnostics.log"))
                 for ((name, bytes) in snapshot) {
-                    output.putNextEntry(ZipEntry(name))
+                    output.write("===== $name =====\n".toByteArray(Charsets.UTF_8))
                     output.write(bytes)
-                    output.closeEntry()
+                    output.write("\n\n".toByteArray(Charsets.UTF_8))
                 }
+                output.closeEntry()
             }
+            ready = archive.length() > 0L
+            archive.takeIf { ready }
+        } finally {
+            if (!ready) archive.delete()
         }
-        true
+    }
+
+    fun saveArchive(context: Context, uri: Uri, archive: File): Boolean = guarded {
+        if (!consentFile(context).isFile || !archive.isFile) return@guarded false
+        val expected = archive.length()
+        if (expected == 0L) return@guarded false
+        archive.inputStream().use { source ->
+            val destination = context.contentResolver.openOutputStream(uri, "wt") ?: return@guarded false
+            destination.use { source.copyTo(it) == expected }
+        }
     }
 
     /** Reinstall after framework/SDK startup while preserving the platform's exception path. */
@@ -269,6 +296,9 @@ object DiagnosticLogs {
         val writer = output.bufferedWriter(Charsets.UTF_8)
         writer.appendLine("time=${timestamp(instant)} event=uncaught_exception")
         writer.appendLine(metadata(context))
+        val runtime = Runtime.getRuntime()
+        val heapUsed = (runtime.totalMemory() - runtime.freeMemory()).coerceAtLeast(0)
+        writer.appendLine("crash_context java_heap_used_kb=${heapUsed / 1024} java_heap_limit_kb=${runtime.maxMemory() / 1024}")
         var cause: Throwable? = error
         val seen = mutableListOf<Throwable>()
         while (cause != null && seen.size < MAX_CAUSES) {

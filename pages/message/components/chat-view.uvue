@@ -2122,6 +2122,7 @@
   } from "@/utils/im/imAgentStatus";
   import { preserveImPrependAnchor, forceScrollToElement } from "@/utils/im/imPrependAnchor";
   import { isAppInBackground } from "@/utils/appLifecycle";
+  import { createListDiagnosticPerformance } from "@/utils/diagnostics/index";
   import { EVENT_TYPE } from "@/constants/event.constants";
   import { classifyKind, extOf, isValidKind, urlExtOf } from "@/utils/imChatAttachments";
   import {
@@ -2263,6 +2264,7 @@
 
   /** 历史消息单页条数（服务端上限 200，见 im-openapi LimitQueryDefault20）。 */
   const MSG_PAGE_SIZE = 20;
+  const historyDiagnostics = createListDiagnosticPerformance("/pages/message/chat");
   /** 定位直达页条数：对齐 PC `focusPinnedMessage`（`msgApi.history(convId, seq+1, 30)`）。
    *  比首屏页大一圈，目标滚动贴顶后上方还有一整屏上文可看（贴顶定位看不到被引用的上文，
    *  这正是 PC 用 `scrollIntoView({block:'center'})` 想解决的那件事）。 */
@@ -9481,8 +9483,10 @@
 
   /** 首屏 + 向上翻页共用：beforeSeq<=0 取最新一页，否则取 seq<beforeSeq 的更早一页。 */
   async function loadHistory(beforeSeq: number, preserveAnchor: string = ""): Promise<void> {
+    const dataStartedAt = beforeSeq <= 0 ? historyDiagnostics.startData() : 0;
     const res = await apiImMessages(convId.value, beforeSeq, MSG_PAGE_SIZE);
-      if (!isChatCurrent()) return;
+    const dataReceivedAt = dataStartedAt > 0 ? historyDiagnostics.startData() : 0;
+    if (!isChatCurrent()) return;
     if (apiResCode(res) != SUCCESS_CODE) {
       loadFailed.value = true;
       return;
@@ -9516,6 +9520,11 @@
     }
     reportReadAuto();
     refreshReadStatus();
+    if (dataStartedAt > 0) {
+      historyDiagnostics.dataReady("network", messages.value.length, {
+        startedAt: dataStartedAt, receivedAt: dataReceivedAt, renderedRows: messages.value.length,
+      });
+    }
   }
 
   async function handleLoadOlder(): Promise<void> {
@@ -15542,7 +15551,9 @@
     if (!isChatCurrent()) return;
     // #endif
     // 命中缓存：免网络立即渲染上次窗口并滚底，随后静默增量同步（Q3：重进不重新 load）
+    const dataStartedAt = historyDiagnostics.startData();
     const cached = getCachedChatRecords(convId.value);
+    const dataReceivedAt = historyDiagnostics.startData();
     if (cached != null) {
       loading.value = false;
       loadFailed.value = false;
@@ -15554,6 +15565,9 @@
       // 进页基线：缓存窗口里的消息都不算「离开期间来的新消息」（同步补来的另行推导）
       resetNewMsgTipForEntry();
       hasMore.value = cached.length >= MSG_PAGE_SIZE;
+      historyDiagnostics.dataReady("cache", messages.value.length, {
+        startedAt: dataStartedAt, receivedAt: dataReceivedAt, renderedRows: messages.value.length,
+      });
       // 重新进入会话始终展示最新消息，不恢复上次阅读的历史位置。
       // 未读定位模式：不滚底（保持遮蔽，定位交给 onLoad 的 locateFirstUnread）。
       // ★await 增量同步：缓存尾巴可能缺「上次离开后新到的消息」，不等同步落地就
@@ -16130,6 +16144,7 @@
   }
 
   function initFromOptions(options: any): void {
+    historyDiagnostics.start();
     convId.value = readOption(options, "convId");
     pullEntryDialog = readOption(options, "pullEntry") == "1";
     pullEntryClosing = false;
@@ -16389,6 +16404,7 @@
   }
 
   function onPageUnload(): void {
+    historyDiagnostics.dispose();
     // #ifdef APP-ANDROID
     cancelAndroidChatVideoInlineLayout();
     // #endif

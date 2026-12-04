@@ -140,28 +140,29 @@ class VoiceNoteForegroundService : Service() {
             builder.setLargeIcon(avatar)
         }
 
-        // 优先自定义布局（头像 + 大计时 + 圆形暂停 + 结束）。资源未打进包时走 MediaStyle。
+        // 优先自定义布局（头像 + 大计时 + 圆形暂停 + 「结束」）。资源未打进包时走文字 Action 兜底。
+        // 不用 DecoratedCustomViewStyle：三星 One UI 上偶发仍露出系统 Media 双图标，盖住自定义按钮。
         val custom = buildCustomViews(recording, elapsedMs)
         if (custom != null) {
             Log.i(TAG, "voice-note notify using custom layout")
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
                 builder.setCustomContentView(custom)
                 builder.setCustomBigContentView(custom)
-                builder.setStyle(Notification.DecoratedCustomViewStyle())
             } else {
                 @Suppress("DEPRECATION")
                 builder.setContent(custom)
             }
         } else {
-            Log.w(TAG, "voice-note notify custom layout missing, fallback MediaStyle")
+            Log.w(TAG, "voice-note notify custom layout missing, fallback text actions")
             applyMediaActions(builder, recording)
         }
         return builder.build()
     }
 
     /**
-     * 不依赖插件 layout 资源：大图标 + 折叠态就显示暂停/结束。
-     * 图标用系统资源，避免自定义 drawable 没打进基座时整条退化成旧样式。
+     * 自定义 layout 未打进包时的兜底。
+     * 不用 MediaStyle：三星 One UI 下 MediaStyle 紧凑态常只剩暂停/关闭两个图标，
+     * 与飞书类「圆形控制 + 结束」不一致；普通 Action 会带「暂停/继续」「结束」文案。
      */
     private fun applyMediaActions(builder: Notification.Builder, recording: Boolean) {
         val primaryIcon = if (recording) {
@@ -183,16 +184,11 @@ class VoiceNoteForegroundService : Service() {
         @Suppress("DEPRECATION")
         builder.addAction(
             Notification.Action.Builder(
-                android.R.drawable.ic_menu_close_clear_cancel,
+                0,
                 "结束",
                 broadcastPending(ACTION_FINISH, 3),
             ).build(),
         )
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-            builder.setStyle(
-                Notification.MediaStyle().setShowActionsInCompactView(0, 1),
-            )
-        }
     }
 
     private fun buildCustomViews(recording: Boolean, elapsedMs: Long): RemoteViews? {
@@ -214,6 +210,10 @@ class VoiceNoteForegroundService : Service() {
         val views = RemoteViews(packageName, layoutId)
         views.setTextViewText(titleId, if (recording) "正在录音..." else "录音已暂停")
         views.setTextViewText(elapsedId, formatElapsed(elapsedMs))
+        // 标题保持灰；计时与标题同字号，黑色常规字重（部分 ROM 会忽略 layout 属性）
+        views.setTextColor(titleId, 0xFF646A73.toInt())
+        views.setTextColor(elapsedId, 0xFF1F2329.toInt())
+        views.setTextViewTextSize(elapsedId, android.util.TypedValue.COMPLEX_UNIT_SP, 13f)
         if (avatarId != 0) {
             val bitmap = appAvatarBitmap()
             if (bitmap != null) {

@@ -295,8 +295,10 @@ export class MeetingStageSession {
   static setAppForeground(foreground: boolean): void {
     MeetingStageSession.foreground = foreground
     MeetingStageSession.host?.pip.setForeground(foreground)
+    // ArkWeb 会随宿主窗口进入后台而收到 onInactive。VOIP 长时任务只保进程，
+    // 不会自动恢复 WebRTC 的音频采集/播放；这里两种前后台切换都显式保活。
+    MeetingStageSession.host?.keepActive()
     if (foreground) {
-      MeetingStageSession.host?.keepActive()
       if (MeetingStageSession.isConnected()) MeetingStageSession.host?.readSpeaker()
       MeetingStageSession.updateBackgroundTask()
     }
@@ -319,6 +321,9 @@ export class MeetingStageSession {
     }).then((granted) => {
       if (MeetingStageSession.backgroundOwner !== owner) return
       if (granted) {
+        // startBackgroundRunning 与窗口 onInactive 存在竞态。任务真正建立后再激活一次，
+        // 否则会出现房间仍连接、但 ArkWeb 双向音频同时停掉的假在线状态。
+        MeetingStageSession.host?.keepActive()
         console.info('[MeetingStage] background task running')
       } else {
         MeetingStageSession.backgroundOwner = ''
@@ -517,6 +522,7 @@ export class MeetingStageHost {
   private leaveTimer: number = -1
   private finishLeaving: ((left: boolean) => void) | undefined
   private tasks: Promise<void> = Promise.resolve()
+  private activeRetryTimer: number = -1
 
   constructor(context: common.UIAbilityContext) {
     this.context = context
@@ -532,9 +538,17 @@ export class MeetingStageHost {
   }
 
   keepActive(): void {
-    if (this.ready) {
+    if (!this.ready) return
+    try { this.controller.onActive() } catch (_) {}
+    // NodeController.rebuild() 和应用窗口退后台会在当前回调之后才把 Web 标成 inactive。
+    // 延迟重放一次 onActive，确保长时任务持有期间 WebRTC 不因最终生命周期状态被挂起。
+    if (this.activeRetryTimer >= 0) clearTimeout(this.activeRetryTimer)
+    this.activeRetryTimer = setTimeout(() => {
+      this.activeRetryTimer = -1
+      if (MeetingStageSession.host !== this || !this.ready ||
+          (!MeetingStageSession.isConnected() && MeetingStageSession.connection !== 'connecting')) return
       try { this.controller.onActive() } catch (_) {}
-    }
+    }, 120)
   }
 
   setStagePresentation(presentation: string): void {
@@ -546,6 +560,8 @@ export class MeetingStageHost {
   }
 
   dispose(): void {
+    if (this.activeRetryTimer >= 0) clearTimeout(this.activeRetryTimer)
+    this.activeRetryTimer = -1
     this.ready = false
     this.pip.detach()
     this.stage?.dispose()

@@ -76,7 +76,7 @@ describe("mapProjectTabResponse", () => {
     expect(groups[0].projectType).toBe("UserApp");
     expect(groups[0].key).toBe("UserApp:1");
     expect(groups[0].name).toBe("全栈项目A");
-    expect(groups[0].expanded).toBe(true);
+    expect(groups[0].expanded).toBe(false);
     // 标记字段回读打标（2026-09-13 服务端化）：有值读值、缺省 false
     expect(groups[0].pinned).toBe(true);
     expect(groups[0].collected).toBe(true);

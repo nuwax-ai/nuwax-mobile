@@ -20,7 +20,8 @@
         :scroll-into-view="tabScrollInto"
         :scroll-with-animation="true"
       >
-        <view class="todo__tab-row">
+        <!-- 行宽由实测写回：鸿蒙/原生端不认 max-content，仅靠 flex 撑不出横向滚动余量 -->
+        <view class="todo__tab-row" :style="tabRowStyle">
           <view id="todo-tab-0" class="todo__tab" @click="selectTab(0)">
             <view class="todo__tab-main">
               <text class="todo__tab-label" :class="pageIndex == 0 ? 'todo__tab-label--on' : ''">{{ mineTabLabel }}</text>
@@ -286,7 +287,7 @@
 </template>
 
 <script setup lang="uts">
-  import { computed, ref, type ComponentPublicInstance } from "vue";
+  import { computed, getCurrentInstance, onMounted, ref, watch, type ComponentPublicInstance } from "vue";
   import { onLoad, onShow } from "@dcloudio/uni-app";
   import { emptyI18nParams, t as translateFn, toI18nParams } from "@/utils/i18n";
   import { SUCCESS_CODE } from "@/constants/codes.constants";
@@ -380,6 +381,21 @@
   const doneTabCount = computed((): string => (doneLoaded.value ? `${doneItems.value.length}` : ""));
   /** 对齐应用页分类 Tab：靠 scroll-into-view 把选中项滚进视野。 */
   const tabScrollInto = ref<string>("");
+  /**
+   * 群待办四个 Tab 在窄屏会超出视口。Android 老实现常能靠 flex 溢出滚动；
+   * 鸿蒙/uni-app x 原生要求内层行有明确超出视口的像素宽，否则左右滑不动
+   *（同 chat-subpage-tabs 的 measureRow、首页 categoryListStyle）。
+   */
+  const TAB_GAP = 24;
+  const pageInstance = getCurrentInstance();
+  const tabRowWidthPx = ref<number>(0);
+  const tabRowStyle = computed((): UTSJSONObject => {
+    const style = new UTSJSONObject();
+    if (tabRowWidthPx.value > 0) {
+      style["width"] = `${tabRowWidthPx.value}px`;
+    }
+    return style;
+  });
 
   const createSheetRef = ref<any | null>(null);
   const addMenuRef = ref<any | null>(null);
@@ -922,6 +938,60 @@
     doneLoaded.value = true;
   }
 
+  /**
+   * 量 Tab 行内容宽：超过滚动视口才写死宽度，scroll-view 才有横向滚动余量。
+   * 节点未布局完时重试，避免群模式刚切出第 3/4 个 Tab 时测偏。
+   */
+  function measureTabRow(attempt: number): void {
+    if (pageInstance == null || pageInstance.proxy == null) {
+      return;
+    }
+    uni.createSelectorQuery()
+      .in(pageInstance.proxy)
+      .select(".todo__tabs")
+      .boundingClientRect()
+      .selectAll(".todo__tab")
+      .boundingClientRect()
+      .exec((results: Array<any>) => {
+        const ready = results.length >= 2 && results[0] != null && Array.isArray(results[1]);
+        if (ready != true) {
+          if (attempt < 2) {
+            setTimeout((): void => {
+              measureTabRow(attempt + 1);
+            }, 120);
+          }
+          return;
+        }
+        const viewport = results[0] as NodeInfo;
+        const tabRects = results[1] as NodeInfo[];
+        const viewportWidth = viewport.width != null ? parseFloat(`${viewport.width}`) : 0;
+        if (tabRects.length == 0 || viewportWidth <= 0) {
+          if (attempt < 2) {
+            setTimeout((): void => {
+              measureTabRow(attempt + 1);
+            }, 120);
+          } else {
+            tabRowWidthPx.value = 0;
+          }
+          return;
+        }
+        let contentWidth = 0;
+        for (let i = 0; i < tabRects.length; i++) {
+          const w = tabRects[i].width != null ? parseFloat(`${tabRects[i].width}`) : 0;
+          contentWidth += w;
+        }
+        // 与 .todo__tab 的 margin-right 同值；末枚 margin 也计入，避免最后一项贴边裁切
+        contentWidth += tabRects.length * TAB_GAP;
+        tabRowWidthPx.value = contentWidth > viewportWidth + 1 ? Math.ceil(contentWidth) : 0;
+      });
+  }
+
+  function scheduleMeasureTabRow(): void {
+    setTimeout((): void => {
+      measureTabRow(0);
+    }, 120);
+  }
+
   function selectTab(index: number): void {
     if (pageIndex.value == index) {
       return;
@@ -1000,6 +1070,27 @@
     }
     groupConvId = incoming;
     groupMode.value = groupConvId.length > 0;
+  });
+
+  onMounted((): void => {
+    scheduleMeasureTabRow();
+  });
+
+  // 群模式多出「未完成 / 已完成」；数字角标出来后 Tab 变宽，都要重测
+  watch(groupMode, (_value: boolean): void => {
+    scheduleMeasureTabRow();
+  });
+  watch(mineTabCount, (_value: string): void => {
+    scheduleMeasureTabRow();
+  });
+  watch(createdTabCount, (_value: string): void => {
+    scheduleMeasureTabRow();
+  });
+  watch(openTabCount, (_value: string): void => {
+    scheduleMeasureTabRow();
+  });
+  watch(doneTabCount, (_value: string): void => {
+    scheduleMeasureTabRow();
   });
 
   onShow(() => {
@@ -1312,9 +1403,14 @@
   .todo__tabs {
     width: 100%;
     height: 46px;
+    /* uni-app x 横向 scroll-view 须显式 row，否则部分端仍按列排 */
+    flex-direction: row;
   }
 
-  /* 对齐应用页 category-scroll：item flex-shrink:0，H5 用 max-content 撑出可滚宽度 */
+  /*
+   * 对齐 chat-subpage-tabs / 首页分类：item flex-shrink:0；
+   * H5 可用 max-content；App（含鸿蒙）由 tabRowStyle 实测写回宽度。
+   */
   .todo__tab-row {
     height: 46px;
     display: flex;

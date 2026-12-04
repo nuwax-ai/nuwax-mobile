@@ -263,6 +263,12 @@
   let convRevision = 0;
   let convRefreshTimer = 0;
   let convRefreshOwed = false;
+  /** 隐藏期收到 CONTACT_UPDATE：回页消费一次（替代原「每次 onShow 无条件重拉」）。
+   *  成功回包后才清（见 loadContacts），在途/失败都保留欠账。 */
+  let contactRefreshOwed = false;
+  /** 隐藏期收到 CONV_UPDATE（群资料/成员变化）：回页补拉一次「我的群组」。
+   *  成功回包后清（见 loadGroups）。 */
+  let groupsRefreshOwed = false;
   const seenMessageIds = new Set<string>();
   const seenMessageOrder: string[] = [];
 
@@ -792,6 +798,12 @@
   // 整表重建赋值强制重渲（key 稳定元素复用，iOS/H5 无副作用）。
   let iconTableRefreshTimer = 0;
 
+  /** 本页是否真有「头像/图标异步回填」等待整表重建兜底。
+   *  ★切 tab 的 onShow 不再无条件整表拷贝：只有这里被置位时才刷。
+   *  置位点：resolveIconInto 异步回填、<image> @load、失败重试的行复位。
+   *  隐藏/后台期间只保留标记不消费（见 runIconTableRefresh），回页首刷一次。 */
+  let iconBackfillDirty = false;
+
   function copyRows<T>(rows: T[]): T[] {
     const out: T[] = [];
     for (let i = 0; i < rows.length; i++) {
@@ -803,15 +815,20 @@
   function runIconTableRefresh(): void {
     iconTableRefreshTimer = 0;
     if (messagePageDisposed) return;
+    // 无回填就不重建：原来切一次 tab 就把六张表整表拷贝一遍（联系人行是内联
+    // v-for，prop 换身份即全量重跑），数据量大时这一步就是切换卡顿的主因。
+    // 放在手势/可见性守卫之前：没有待刷内容时连「顺延重排」都不需要排。
+    if (!iconBackfillDirty) return;
     // 手势活跃窗口内重排到动画后（问题2；3s 自清兜底防永停）
     if (pageTouchActive) {
       iconTableRefreshTimer = setTimeout(() => { runIconTableRefresh(); }, 300);
       return;
     }
-    // 隐藏/后台不整表替换（问题1/3）：隐藏期异步解析的头像原地回填与「x分钟前」
-    // 相对时间，由回页 onShow 的 scheduleIconTableRefresh 兜底刷出（onShow 先置
-    // visible 再调度，此处守卫不会误伤回页首刷）
+    // 隐藏/后台不整表替换（问题1/3）：隐藏期异步解析的头像原地回填，由回页 onShow
+    // 的 scheduleIconTableRefresh 兜底刷出（onShow 先置 visible 再调度，此处守卫不会
+    // 误伤回页首刷）。★注意这里不能清 dirty，否则隐藏期的回填就丢了。
     if (!messagePageVisible || isAppInBackground()) return;
+    iconBackfillDirty = false;
     // ★会话行内容已抽 conv-row-item（按对象身份跳过重渲染）：头像回填/相对时间这类
     // 原位改字段的显示刷新必须换行身份——深克隆整表；智联录行未组件化，浅拷即可
     conversations.value = cloneConvRows(conversations.value);
@@ -890,6 +907,7 @@
           resolvedIconCache.set(rawUrl, resolved);
           apply(resolved);
           // 仅异步路径需要：同步缓存命中与整表赋值同 tick，首帧已带上
+          iconBackfillDirty = true;
           scheduleIconTableRefresh();
         }
       })
@@ -1021,6 +1039,7 @@
         row.iconFailed = false;
       }
     }
+    iconBackfillDirty = true;
     scheduleIconTableRefresh();
   }
 
@@ -1478,7 +1497,10 @@
   convLoadRetryRunner = (): void => { loadConversations(); };
 
   async function loadMoreConversations(): Promise<void> {
-    if (messagePageDisposed || convLoading.value || convHasMore.value != true || convLoadingMore.value) {
+    // ★隐藏页不翻页：隐藏面板的 scroll-view 在布局/可见性切换时可能补发
+    // scrolltolower，原来会把下一页直接追加进表，令渲染窗口越切越大。
+    if (messagePageDisposed || !messagePageVisible || isAppInBackground() ||
+        convLoading.value || convHasMore.value != true || convLoadingMore.value) {
       return;
     }
     if (nextCursor.value.length == 0) {
@@ -1555,6 +1577,7 @@
       //（Cookie 可读性不保证，口径见 loadConversations 闸门说明）
       // #ifndef H5 || WEB
       contactLoaded.value = true;
+      contactRefreshOwed = false;
       return;
       // #endif
     }
@@ -1613,6 +1636,8 @@
       assignContactFallbacks(pendingInContacts.value);
       assignContactFallbacks(pendingOutContacts.value);
       contactLoaded.value = true;
+      // 欠账在成功回包后才清：在途/失败时保留，下次回页继续补拉
+      contactRefreshOwed = false;
       // 列表缓存回写（全量 items 原文 + degraded/truncated）
       saveImContactsCache(res);
       listDiagnostics.timedDataReady("network", acceptedContacts.value.length, dataStartedAt, dataReceivedAt, visibleAcceptedContactCount());
@@ -1702,6 +1727,7 @@
       // 同 loadContacts：App / 小程序不发包，H5 放行请求由 4010 兜底
       // #ifndef H5 || WEB
       groupsLoaded.value = true;
+      groupsRefreshOwed = false;
       return;
       // #endif
     }
@@ -1719,6 +1745,8 @@
       resolveConvRowsIcons(myGroups.value);
       assignConvFallbacks(myGroups.value);
       groupsLoaded.value = true;
+      // 欠账在成功回包后才清：在途/失败时保留，下次回页继续补拉
+      groupsRefreshOwed = false;
       // 列表缓存回写（records 原文 + total）
       saveImGroupsCache(res);
     } catch (_error) {
@@ -3295,6 +3323,7 @@
       renderedIconUrls.add(conv.avatarUrl);
     }
     // Android 不追踪原地属性变更：字母底退场同样要整表重建才生效（透明底头像防重影）
+    iconBackfillDirty = true;
     scheduleIconTableRefresh();
   }
 
@@ -3304,6 +3333,7 @@
     if (contact.avatarUrl.length > 0) {
       renderedIconUrls.add(contact.avatarUrl);
     }
+    iconBackfillDirty = true;
     scheduleIconTableRefresh();
   }
 
@@ -3314,6 +3344,7 @@
     if (space.icon.length > 0) {
       renderedIconUrls.add(space.icon);
     }
+    iconBackfillDirty = true;
     scheduleIconTableRefresh();
   }
 
@@ -3447,6 +3478,21 @@
 
   function handleImMessagesSynced(_payload: any): void {
     convRevision += 1;
+    // 回前台/重连的补拉帧：断线窗口可能漏了 CONTACT_UPDATE / CONV_UPDATE。
+    // 已加载过才记欠账（冷启动首连时首拉正在跑，不必再补一发）；正可见就顺手补，
+    // 隐藏/后台只留欠账交给回页的 scheduleShowRefresh（此处不前向调用它：
+    // scheduleShowRefresh 声明在下方，UTS 前向引用会报 error18）。
+    // ★闸门 pending/未授权时不发包（首拉由 initWorkGate 放行后补跑）。
+    const visibleNow = messagePageVisible && !isAppInBackground() &&
+      !workGatePending.value && !workGateBlocked.value;
+    if (contactLoaded.value) {
+      contactRefreshOwed = true;
+      if (visibleNow) loadContacts();
+    }
+    if (groupsLoaded.value) {
+      groupsRefreshOwed = true;
+      if (visibleNow) loadGroups();
+    }
     // ★回前台重连后的首次全量补拉：立即刷，不等 500ms 去抖（断线窗口积压的消息要尽快上屏）
     refreshConvImmediately();
   }
@@ -3552,6 +3598,10 @@
     }
     convRevision += 1;
     scheduleConvRefresh();
+    // 群资料/成员变化也走这条帧（PROFILE / DISBANDED 等）：记一笔「我的群组」欠账，
+    // 由回页的 scheduleShowRefresh 合并消费（本次可见时也不当场发包，避免每帧一拉；
+    // 下次回页必刷，等价原「每次 onShow 重拉」的可见性，但不再每次切 tab 都付一次）。
+    groupsRefreshOwed = true;
     if (!messagePageVisible || isAppInBackground()) return;
     const obj = payload as UTSJSONObject;
     let reason = readString(obj, "reason");
@@ -3580,10 +3630,13 @@
     // 契约要求：收到 CONTACT_UPDATE 只重拉 GET /contacts（不提示）。联系人已随页面
     // 首拉（角标需要），去掉「已加载过」门槛让 WS 帧始终驱动角标增减；并发由
     // loadContacts 自身的 loading 守卫合并。
-    // 隐藏/后台不拉（问题3）：数据仅本页消费（列表+display 名缓存，页外零引用），
-    // 切回时 onShow 去抖刷新必补拉（contactLoaded||contactFailed 已覆盖曾 settles
-    // 的全部状态）——契约按「下次激活补拉」履行
-    if (!messagePageVisible || isAppInBackground()) return;
+    // 隐藏/后台不拉（问题3）：记一笔欠账，回页的 scheduleShowRefresh 消费一次。
+    // 这正是「WS 事件驱动」的一半；原来每次 onShow 无条件重拉，数据量大时会和
+    // 切 tab 动画抢主线程。
+    if (!messagePageVisible || isAppInBackground()) {
+      contactRefreshOwed = true;
+      return;
+    }
     loadContacts();
   }
 
@@ -3625,6 +3678,16 @@
     conversationNavigation.cancel();
     contactRenderLimit = CONTACT_LIST_BATCH_SIZE;
     convRevision += 1;
+    // 换账号/登出：欠账与待刷标记一并作废，避免旧账号的回填把新账号表刷一遍
+    contactRefreshOwed = false;
+    groupsRefreshOwed = false;
+    iconBackfillDirty = false;
+    // 数据已清空 → loaded 同步复位，新账号的首次回页按「未加载」补首拉。
+    // （不回页也由 WS MessagesSynced 记欠账兜底；不复位则旧 loaded=true 会
+    //  让新策略判成「已加载、无需刷」而一直显示空表。）
+    convLoaded.value = false;
+    contactLoaded.value = false;
+    groupsLoaded.value = false;
     conversations.value = [];
     acceptedContacts.value = [];
     pendingInContacts.value = [];
@@ -3657,10 +3720,14 @@
     eventBus.on(`${EVENT_TYPE.ImContactUpdated}`, onImContactUpdated);
   });
 
-  // ===== onShow 网络刷新去抖 + 草稿脏标记（问题1）=====
-  /** 300ms 去抖合并 onShow 的三个静默刷新：快速切 tab 时 300ms 内离开即整组取消，
-   *  HTTP 与回包落表的风暴归零；停留则合并为一次（比原直调晚 300ms，静默刷新不可
-   *  感知；列表期间显示旧数据=原网络延迟期间的表现，无新增空窗）。 */
+  // ===== onShow 补拉去抖 + 草稿脏标记（问题1）=====
+  /** 300ms 去抖合并回页补拉：快速切 tab 时 300ms 内离开即整组取消。
+   *  ★刷新策略（2026-12）：只补三种情况——首次进入（未加载）、失败态自愈、
+   *  隐藏期收到 WS 变更（contactRefreshOwed / groupsRefreshOwed / convRefreshOwed）。
+   *  数据未变的普通回页不再发三张全量表请求、也不再整表替换（原逻辑每次 onShow
+   *  无条件重拉，数据量大时和切 tab 的主线程抢帧）。
+   *  数据更新由 WS 驱动：CONTACT_UPDATE → loadContacts；CONV_UPDATE/消息类 →
+   *  scheduleConvRefresh；隐藏期只记欠账，回页在这里消费一次。 */
   let showRefreshTimer = 0;
   /** 草稿版本快照（onHide 记录；-1=无快照，回退为现状必重建）。 */
   let draftsVersionAtHide = -1;
@@ -3670,20 +3737,30 @@
     showRefreshTimer = setTimeout(() => {
       showRefreshTimer = 0;
       if (messagePageDisposed || !messagePageVisible || isAppInBackground()) return;
+      // 版本闸门未定/未授权：首拉由 initWorkGate 放行后补跑，这里不能再发请求
+      //（原逻辑「已加载过才刷」天然不会在闸门前发包，新策略的「未加载即补首拉」
+      // 必须补这道守卫，否则闸门 pending 期间切一下 tab 就会漏出 IM 请求）。
+      if (workGatePending.value || workGateBlocked.value) return;
       // 手势活跃窗口内重排到动画后（问题2），其余条件与原 onShow 直调一致
       if (pageTouchActive) {
         showRefreshTimer = setTimeout(() => { scheduleShowRefresh(); }, 300);
         return;
       }
-      if (convLoaded.value || convFailed.value) {
+      // 未加载过 / 上次失败 → 补首拉；欠账 → 补一次 WS 驱动的刷新。
+      // ★会话表：智联录不展示（isContactSurface），只由 WS 驱动按需加载，回页保持
+      //   原「已加载过才刷新」口径，不给本页凭空加首拉请求。
+      const needConversations = convLoaded.value == true || convFailed.value;
+      const needContacts = contactLoaded.value != true || contactFailed.value || contactRefreshOwed;
+      const needGroups = groupsLoaded.value != true || groupsRefreshOwed;
+      if (needConversations) {
         loadConversations();
       }
-      if (contactLoaded.value || contactFailed.value) {
+      if (needContacts) {
         loadContacts();
       }
-      // 「我自己」置顶行：静默刷新顺带补试（首拉失败场景的自愈路径；已有行早退）
+      // 「我自己」置顶行：回页顺带补试（首拉失败场景的自愈路径；已有行早退）
       ensureSelfContactRow();
-      if (groupsLoaded.value) {
+      if (needGroups) {
         loadGroups();
       }
     }, 300);
@@ -3796,11 +3873,11 @@
       // 触发重渲染——浅拷只换数组身份，行组件会跳过、草稿不上屏
       conversations.value = reorderConvRows(cloneConvRows(conversations.value));
     }
-    // 保留：兜底隐藏期异步解析的头像原地回填与相对时间刷新（50ms 后、激活首帧之外；
-    // timer 回调内有手势/隐藏守卫，见 runIconTableRefresh）
+    // 只刷「真有头像/图标异步回填」的情况（iconBackfillDirty 由回填方置位）：
+    // 无回填时 runIconTableRefresh 直接返回，不再每次切 tab 整表拷贝六张表。
     scheduleIconTableRefresh();
-    // 失败态也重载：首拉失败（含自动重试耗尽）后切回页面自愈，不必等用户手点
-    // 「点击重试」；300ms 去抖合并（快速切走即整组取消，见 scheduleShowRefresh）
+    // 补拉只覆盖「首次进入 / 失败态 / 隐藏期收到 WS 变更」三种情况，普通回页不发包；
+    // 300ms 去抖合并（快速切走即整组取消，见 scheduleShowRefresh）
     scheduleShowRefresh();
   });
 </script>

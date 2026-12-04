@@ -208,6 +208,13 @@ export function createMeetingMedia(post, render) {
       });
       return;
     }
+    if (command.type === 'handoff') {
+      if (session && session.id !== command.id) return;
+      void disconnect().then((left) => {
+        post({ type: 'handoffComplete', id: command.id, left });
+      });
+      return;
+    }
     if (!session || session.id !== command.id) return;
     if (command.type === 'prepareShare') {
       if (!session.share) {

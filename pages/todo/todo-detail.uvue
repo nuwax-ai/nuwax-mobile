@@ -107,7 +107,10 @@
           <view v-if="submitRemarks.length > 0" class="detail__extra">
             <text class="detail__extra-title">{{ t("Mobile.Discover.todoSubmitExtra") }}</text>
             <view v-for="(remark, remarkIndex) in submitRemarks" :key="remarkIndex" class="detail__extra-line">
-              <text v-if="remark.name.length > 0" class="detail__extra-name">{{ remark.name }}</text>
+              <view v-if="remark.name.length > 0 || remark.timeText.length > 0" class="detail__extra-head">
+                <text v-if="remark.name.length > 0" class="detail__extra-name">{{ remark.name }}</text>
+                <text v-if="remark.timeText.length > 0" class="detail__extra-time">{{ remark.timeText }}</text>
+              </view>
               <text class="detail__extra-body">{{ remark.text }}</text>
             </view>
           </view>
@@ -129,13 +132,32 @@
       >
         <text class="detail__send-text">{{ t("Mobile.Discover.todoEditSubmissionTitleTodo") }}</text>
       </view>
+      <!-- 创建人且唯一参与人、整单已完成：只显示「撤销完成」→ revert-complete -->
       <view v-if="reopenWhole" class="detail__send" :class="submitting ? 'detail__send--busy' : ''" hover-class="detail__send--hover" @click="onFooterTap">
         <view v-if="submitting" class="detail__spin detail__spin--dark" :style="darkSpinStyle"></view>
         <text class="detail__send-text">{{ t("Mobile.Discover.todoRevokeDone") }}</text>
       </view>
-      <view v-else-if="showFooter" class="detail__done" :class="submitting ? 'detail__done--busy' : ''" hover-class="detail__done--hover" @click="onFooterTap">
+      <!-- 确认完成 / 撤销我的完成；仅 canRevokeWhole 时不要误出「确认完成」 -->
+      <view
+        v-else-if="showFooter && (canComplete || canRevoke)"
+        class="detail__done"
+        :class="submitting ? 'detail__done--busy' : ''"
+        hover-class="detail__done--hover"
+        @click="onFooterTap"
+      >
         <view v-if="submitting" class="detail__spin" :style="spinStyle"></view>
         <text class="detail__done-text">{{ canRevoke ? t("Mobile.Discover.todoRevokeMine") : t("Mobile.Discover.todoConfirmDone") }}</text>
+      </view>
+      <!-- 创建人且多人参与、整单已完成：在「撤销我的完成」下增加「撤销整个待办」→ revert-complete -->
+      <view
+        v-if="canRevokeWhole"
+        class="detail__send"
+        :class="submitting ? 'detail__send--busy' : ''"
+        hover-class="detail__send--hover"
+        @click="revokeWhole"
+      >
+        <view v-if="submitting" class="detail__spin detail__spin--dark" :style="darkSpinStyle"></view>
+        <text class="detail__send-text">{{ t("Mobile.Discover.todoRevokeWhole") }}</text>
       </view>
     </view>
     <!-- 需要提交内容时，从这里打开完成弹层 -->
@@ -219,11 +241,22 @@
     name: string = "";
     url: string = "";
     meta: string = "";
+    /** 提交人 userId，补全展示名时用来回写 meta */
+    ownerId: string = "";
+    /** 提交人展示名，与补充说明 remark.name 同源（displayName 规则） */
+    ownerName: string = "";
+    /** 已格式化的提交时间，补全名字时保留 */
+    timeText: string = "";
+    sizeText: string = "";
   }
 
   class TodoSubmitRemark {
     name: string = "";
     text: string = "";
+    /** 提交人 userId，补全展示名时回写 */
+    ownerId: string = "";
+    /** 提交时间文案（participants.completedTime） */
+    timeText: string = "";
   }
 
   const t = (key: string): string => translateFn(key, emptyI18nParams(), "");
@@ -247,8 +280,10 @@
   const submitting = ref<boolean>(false);
   const canComplete = ref<boolean>(false);
   const canRevoke = ref<boolean>(false);
-  /** 我创建的待办已整条完成，底部显示「撤销完成」。 */
+  /** 创建人且唯一参与人、整单已完成：底部只显示「撤销完成」→ revert-complete。 */
   const reopenWhole = ref<boolean>(false);
+  /** 创建人且多人参与、且整单已完成：在「撤销我的完成」下显示「撤销整个待办」→ revert-complete。 */
+  const canRevokeWhole = ref<boolean>(false);
   const submitLocked = ref<boolean>(false);
   const sourceName = ref<string>("");
   const spinDeg = ref<number>(0);
@@ -310,7 +345,7 @@
     if (!ready.value) {
       return false;
     }
-    if (reopenWhole.value) {
+    if (reopenWhole.value || canRevokeWhole.value) {
       return true;
     }
     if (!canComplete.value && !canRevoke.value) {
@@ -649,9 +684,14 @@
   }
 
   /**
-   * 参与人展示名：对齐 CalendarParticipantDto（nickName / userName）。
+   * 参与人接口字段上的展示名：displayName → nickName → userName
+   *（对齐会议详情 / 通讯录行；displayName 服务端常已按备注合成）。
    */
   function profileDisplayName(row: UTSJSONObject): string {
+    const display = readText(row, "displayName");
+    if (display.length > 0) {
+      return display;
+    }
     const nick = readText(row, "nickName");
     if (nick.length > 0) {
       return nick;
@@ -659,7 +699,7 @@
     return readText(row, "userName");
   }
 
-  /** 本地缓存里的展示名（通讯录备注 > 昵称索引）。 */
+  /** 本地缓存里的展示名（通讯录：备注 > 昵称 > 账号）。 */
   function cachedContactName(userId: string): string {
     if (userId.length == 0) {
       return "";
@@ -677,7 +717,8 @@
   }
 
   /**
-   * 责任人展示名：本人显示「我」；否则 nickName → userName → 通讯录缓存 → userId。
+   * 责任人 / 提交人展示名：对齐会议详情与 IM
+   * 本人 →「我」；否则 通讯录 displayName（备注优先）→ 接口 displayName/nick/userName → userId。
    * @param row 参与人行
    * @param myId 当前用户 ID
    */
@@ -686,15 +727,28 @@
     if (myId.length > 0 && userId == myId) {
       return t("Mobile.Discover.todoAssigneeMe");
     }
-    const profile = profileDisplayName(row);
-    if (profile.length > 0) {
-      return profile;
-    }
     const cached = cachedContactName(userId);
     if (cached.length > 0) {
       return cached;
     }
+    const profile = profileDisplayName(row);
+    if (profile.length > 0) {
+      return profile;
+    }
     return userId;
+  }
+
+  /**
+   * 提交内容里的时间：`participants.completedTime` → 本地 `MM-DD HH:mm`。
+   * 与截止时间的「今天/明天」相对文案区分，列表里更易对照。
+   */
+  function submitTimeLabel(raw: string): string {
+    const ymd = calendarTimeToLocalYmd(raw);
+    const hm = calendarTimeToLocalHm(raw);
+    if (ymd.length < 10 || hm.length == 0) {
+      return "";
+    }
+    return ymd.substring(5) + " " + hm;
   }
 
   /**
@@ -799,18 +853,6 @@
     return readText(row, "avatar");
   }
 
-  /** 名字仍是裸 userId 时，才走通讯录 / 群成员补全展示名（不补头像）。 */
-  function needsProfileEnrich(person: TodoPerson): boolean {
-    if (person.userId.length == 0) {
-      return false;
-    }
-    const me = t("Mobile.Discover.todoAssigneeMe");
-    if (person.name == me) {
-      return false;
-    }
-    return person.name.length == 0 || person.name == person.userId;
-  }
-
   /** 图片头像加载失败时清掉地址，回退到名称首字。 */
   function onPersonAvatarError(index: number): void {
     const current = people.value;
@@ -896,10 +938,15 @@
     for (let i = 0; i < rows.length; i++) {
       const row = rows[i];
       const userId = readText(row, "userId");
+      // displayName（备注合成）> nickName > name > userName，与会议成员兜底一致
+      const displayName = readText(row, "displayName");
       const nick = readText(row, "nickName");
       const name = readText(row, "name");
       const account = readText(row, "userName");
-      let display = nick;
+      let display = displayName;
+      if (display.length == 0) {
+        display = nick;
+      }
       if (display.length == 0) {
         display = name;
       }
@@ -910,7 +957,32 @@
     }
   }
 
-  /** 用补全结果刷新责任人行、创建人与完成弹窗责任人文案。 */
+  /**
+   * 按 userId 取补全后的展示名（本人保持「我」）。
+   * 通讯录 displayName（备注优先）覆盖接口昵称，对齐会议宫格 nameByUser。
+   */
+  function resolveEnrichedName(userId: string, currentName: string, map: Map<string, PersonProfile>, myId: string, me: string): string {
+    if (myId.length > 0 && userId == myId) {
+      return me;
+    }
+    if (currentName == me) {
+      return me;
+    }
+    const profile = map.get(userId);
+    if (profile != null && profile.name.length > 0) {
+      return profile.name;
+    }
+    const cached = cachedContactName(userId);
+    if (cached.length > 0) {
+      return cached;
+    }
+    if (currentName.length > 0) {
+      return currentName;
+    }
+    return userId;
+  }
+
+  /** 用补全结果刷新责任人行、创建人、提交内容名字与完成弹窗责任人文案。 */
   function applyEnrichedProfiles(map: Map<string, PersonProfile>): void {
     const me = t("Mobile.Discover.todoAssigneeMe");
     const myId = getMyUserIdSync();
@@ -924,14 +996,10 @@
       person.avatar = current[i].avatar;
       person.letters = current[i].letters;
       person.avatarStyle = current[i].avatarStyle;
-      const profile = map.get(person.userId);
-      if (profile != null) {
-        const keepMe = person.name == me || (myId.length > 0 && person.userId == myId);
-        // 只补展示名，不覆盖 avatar：异步补上头像地址后若加载失败，首字头像会被盖掉
-        if (!keepMe && profile.name.length > 0 && (person.name.length == 0 || person.name == person.userId)) {
-          person.name = profile.name;
-          changed = true;
-        }
+      const enriched = resolveEnrichedName(person.userId, person.name, map, myId, me);
+      if (enriched.length > 0 && enriched != person.name) {
+        person.name = enriched;
+        changed = true;
       }
       if (person.name.length == 0 && person.userId.length > 0) {
         person.name = person.userId;
@@ -940,30 +1008,79 @@
       person.avatarStyle = "background-image: " + avatarGradient(person.name) + ";";
       next.push(person);
     }
-    if (!changed) {
-      return;
-    }
-    people.value = next;
-    // 创建人若仍是裸 userId，用补全后的展示名替换
-    if (creatorUserId.length > 0 && creatorName.value != me) {
-      const profile = map.get(creatorUserId);
-      if (profile != null && profile.name.length > 0 && (creatorName.value.length == 0 || creatorName.value == creatorUserId)) {
-        creatorName.value = profile.name;
-      } else {
-        for (let i = 0; i < next.length; i++) {
-          if (next[i].userId == creatorUserId && next[i].name != creatorUserId && next[i].name != me) {
-            creatorName.value = next[i].name;
-            break;
-          }
+    // 提交附件 / 补充说明用同一套 resolveEnrichedName（ownerId + 当前展示名）
+    const fileRows = submitFiles.value;
+    const nextFiles: TodoSubmitFile[] = [];
+    let filesChanged = false;
+    for (let i = 0; i < fileRows.length; i++) {
+      const src = fileRows[i];
+      const file = new TodoSubmitFile();
+      file.name = src.name;
+      file.url = src.url;
+      file.ownerId = src.ownerId;
+      file.ownerName = src.ownerName;
+      file.timeText = src.timeText;
+      file.sizeText = src.sizeText;
+      file.meta = src.meta;
+      if (file.ownerId.length > 0) {
+        const owner = resolveEnrichedName(file.ownerId, file.ownerName, map, myId, me);
+        if (owner.length > 0 && owner != file.ownerName) {
+          file.ownerName = owner;
+          filesChanged = true;
+        }
+        const meta = joinMeta(file.ownerName, file.timeText, file.sizeText);
+        if (meta != file.meta) {
+          file.meta = meta;
+          filesChanged = true;
         }
       }
+      nextFiles.push(file);
     }
+    const remarkRows = submitRemarks.value;
+    const nextRemarks: TodoSubmitRemark[] = [];
+    let remarksChanged = false;
+    for (let i = 0; i < remarkRows.length; i++) {
+      const src = remarkRows[i];
+      const note = new TodoSubmitRemark();
+      note.text = src.text;
+      note.ownerId = src.ownerId;
+      note.timeText = src.timeText;
+      note.name = src.name;
+      if (note.ownerId.length > 0) {
+        const owner = resolveEnrichedName(note.ownerId, note.name, map, myId, me);
+        if (owner.length > 0 && owner != note.name) {
+          note.name = owner;
+          remarksChanged = true;
+        }
+      }
+      nextRemarks.push(note);
+    }
+    if (!changed && !filesChanged && !remarksChanged) {
+      return;
+    }
+    if (changed) {
+      people.value = next;
+    }
+    if (filesChanged) {
+      submitFiles.value = nextFiles;
+    }
+    if (remarksChanged) {
+      submitRemarks.value = nextRemarks;
+    }
+    // 创建人：通讯录备注优先；本人保持「我」
+    if (creatorUserId.length > 0 && creatorName.value != me) {
+      const enrichedCreator = resolveEnrichedName(creatorUserId, creatorName.value, map, myId, me);
+      if (enrichedCreator.length > 0 && enrichedCreator != creatorName.value) {
+        creatorName.value = enrichedCreator;
+      }
+    }
+    const peopleForLine = changed ? next : people.value;
     let namesText = "";
-    for (let i = 0; i < next.length; i++) {
+    for (let i = 0; i < peopleForLine.length; i++) {
       if (i > 0) {
         namesText += "、";
       }
-      namesText += next[i].name;
+      namesText += peopleForLine[i].name;
     }
     const params = new Map<string, string | number>();
     params.set("names", namesText);
@@ -975,19 +1092,13 @@
   }
 
   /**
-   * 详情接口未带齐 nickName / userName 时，用通讯录与群成员补全展示名。
+   * 用通讯录与群成员刷新展示名（对齐会议：备注 > 昵称 > 账号）。
+   * 即使详情已有 nickName，也要拉通讯录，否则提交内容不会换成备注名。
    * 头像仍只用来自详情的 avatar；缺省保持首字文字头像。
    */
   async function enrichAssigneeProfiles(convId: string): Promise<void> {
     const current = people.value;
-    let need = false;
-    for (let i = 0; i < current.length; i++) {
-      if (needsProfileEnrich(current[i])) {
-        need = true;
-        break;
-      }
-    }
-    if (!need) {
+    if (current.length == 0) {
       return;
     }
     enrichToken = enrichToken + 1;
@@ -1271,11 +1382,19 @@
    * 解析 completeAttachments，追加到提交文件列表（按 URL 去重）。
    * @param raw 附件数组
    * @param owner 提交人展示名
-   * @param timeText 完成时间文案
+   * @param ownerId 提交人 userId
+   * @param timeText 完成时间文案（来自 participants.completedTime）
    * @param files 输出列表
    * @param seenUrls 已收录 URL
    */
-  function appendSubmitFiles(raw: any | null, owner: string, timeText: string, files: TodoSubmitFile[], seenUrls: string[]): void {
+  function appendSubmitFiles(
+    raw: any | null,
+    owner: string,
+    ownerId: string,
+    timeText: string,
+    files: TodoSubmitFile[],
+    seenUrls: string[],
+  ): void {
     const rows = asRecordList(raw);
     for (let i = 0; i < rows.length; i++) {
       const row = rows[i];
@@ -1302,10 +1421,15 @@
         }
         seenUrls.push(url);
       }
+      const sizeText = fileSizeText(row);
       const file = new TodoSubmitFile();
       file.name = name;
       file.url = url;
-      file.meta = joinMeta(owner, timeText, fileSizeText(row));
+      file.ownerId = ownerId;
+      file.ownerName = owner;
+      file.timeText = timeText;
+      file.sizeText = sizeText;
+      file.meta = joinMeta(owner, timeText, sizeText);
       files.push(file);
     }
   }
@@ -1504,6 +1628,8 @@
     const nextRemarks: TodoSubmitRemark[] = [];
     const seenUrls: string[] = [];
     const submittedNames: string[] = [];
+    /** userId → completedTime 原始值，提交内容时间只认参与人完成时间 */
+    const completedByUser = new Map<string, string>();
     let latestCompleted = "";
     let creator = "";
     let mineDone = false;
@@ -1518,14 +1644,32 @@
     eventSubmissionRemark = "";
     mineSubmissionFilesJson = "[]";
     mineSubmissionRemark = "";
+    // 先扫一遍完成时间，避免事件级附件落在「尚未读到某人 completedTime」时丢时间
+    for (let i = 0; i < participants.length; i++) {
+      const row = participants[i];
+      const userId = readText(row, "userId");
+      const completedAt = readText(row, "completedTime");
+      if (userId.length > 0 && completedAt.length > 0) {
+        completedByUser.set(userId, completedAt);
+        latestCompleted = completedAt;
+      }
+    }
     for (let i = 0; i < participants.length; i++) {
       const row = participants[i];
       const userId = readText(row, "userId");
       const completedText = readText(row, "completed");
-      const completedAt = readText(row, "completedTime");
-      if (completedAt.length > 0) {
-        latestCompleted = completedAt;
+      let completedAt = readText(row, "completedTime");
+      if (completedAt.length == 0 && userId.length > 0) {
+        const mapped = completedByUser.get(userId);
+        if (mapped != null) {
+          completedAt = mapped;
+        }
       }
+      // 已完成但接口未带 completedTime 时，用全局最近完成时间兜底，避免提交行缺时间
+      if (completedAt.length == 0 && (readBool(row, "completed") || completedText == "1")) {
+        completedAt = latestCompleted;
+      }
+      const timeText = submitTimeLabel(completedAt);
       if (myId.length > 0 && userId == myId) {
         mineJoined = true;
         if (readBool(row, "completed") || completedText == "1") {
@@ -1565,12 +1709,14 @@
         creator = person.name;
       }
       const beforeFiles = nextFiles.length;
-      appendSubmitFiles(row["completeAttachments"], person.name, dueLabel(completedAt, false), nextFiles, seenUrls);
+      appendSubmitFiles(row["completeAttachments"], person.name, userId, timeText, nextFiles, seenUrls);
       const remark = readText(row, "completeRemark");
       if (remark.length > 0) {
         const note = new TodoSubmitRemark();
         note.name = person.name;
         note.text = remark;
+        note.ownerId = userId;
+        note.timeText = timeText;
         nextRemarks.push(note);
       }
       if (nextFiles.length > beforeFiles || remark.length > 0) {
@@ -1580,6 +1726,17 @@
     const eventRemark = readText(obj, "completeRemark");
     eventSubmissionRemark = eventRemark;
     eventSubmissionFilesJson = buildSubmissionFilesJson(obj["completeAttachments"], obj["completeFileKeys"]);
+    let eventTimeRaw = "";
+    if (creatorId.length > 0) {
+      const creatorDone = completedByUser.get(creatorId);
+      if (creatorDone != null) {
+        eventTimeRaw = creatorDone;
+      }
+    }
+    if (eventTimeRaw.length == 0) {
+      eventTimeRaw = latestCompleted;
+    }
+    const eventTimeText = submitTimeLabel(eventTimeRaw);
     if (eventRemark.length > 0) {
       let duplicatedRemark = false;
       for (let i = 0; i < nextRemarks.length; i++) {
@@ -1592,19 +1749,25 @@
         const note = new TodoSubmitRemark();
         note.name = creator;
         note.text = eventRemark;
+        note.ownerId = creatorId;
+        note.timeText = eventTimeText;
         nextRemarks.push(note);
         rememberName(submittedNames, creator);
       }
     }
     const beforeEventFiles = nextFiles.length;
-    appendSubmitFiles(obj["completeAttachments"], creator, dueLabel(latestCompleted, false), nextFiles, seenUrls);
+    appendSubmitFiles(obj["completeAttachments"], creator, creatorId, eventTimeText, nextFiles, seenUrls);
     if (nextFiles.length > beforeEventFiles) {
       rememberName(submittedNames, creator);
     }
     creatorName.value = creator;
     let finished = "";
     if (status == `${CalendarEventStatusEnum.COMPLETED}` && latestCompleted.length > 0) {
-      finished = dueLabel(latestCompleted, false);
+      // 详情「完成时间」与提交行同口径：MM-DD HH:mm
+      finished = submitTimeLabel(latestCompleted);
+      if (finished.length == 0) {
+        finished = dueLabel(latestCompleted, false);
+      }
       if (finished.length == 0) {
         finished = latestCompleted;
       }
@@ -1617,12 +1780,20 @@
     isCreator.value = myId.length > 0 && creatorId == myId;
     isParticipant.value = mineJoined;
     reopenWhole.value = false;
+    canRevokeWhole.value = false;
+    const soleParticipant = nextPeople.length <= 1;
     if (status == `${CalendarEventStatusEnum.CANCELED}`) {
       canRevoke.value = false;
-    } else if (status == `${CalendarEventStatusEnum.COMPLETED}` && isCreator.value) {
+    } else if (status == `${CalendarEventStatusEnum.COMPLETED}` && isCreator.value && soleParticipant) {
+      // 创建人且唯一参与人：只保留「撤销完成」
       canComplete.value = false;
       canRevoke.value = true;
       reopenWhole.value = true;
+    } else if (status == `${CalendarEventStatusEnum.COMPLETED}` && isCreator.value) {
+      // 创建人 + 多人 + 整单已完成 →「撤销整个待办」；若自己也交过则另有「撤销我的完成」
+      canComplete.value = false;
+      canRevoke.value = mineDone;
+      canRevokeWhole.value = true;
     } else if (mineDone) {
       canComplete.value = false;
       canRevoke.value = true;
@@ -1903,11 +2074,15 @@
   }
 
   /**
-   * 撤销完成：整条已完成时创建人走 revert-complete（只改事件状态，保留参与人完成与附件备注）；
-   * 否则参与人走 uncomplete（附件备注保留；整体不再满足完成条件则同步回退为进行中）。
+   * 撤销我的完成：参与人 uncomplete（附件备注保留；整体不再满足完成条件则同步回退为进行中）。
+   * 唯一参与人的「撤销完成」走 reopenWhole → revokeWhole。
    */
   async function revokeMine(): Promise<void> {
     if (eventId.length == 0 || submitting.value || !canRevoke.value) {
+      return;
+    }
+    if (reopenWhole.value) {
+      await revokeWhole();
       return;
     }
     submitting.value = true;
@@ -1915,22 +2090,42 @@
     try {
       const query = new CalendarIdReq();
       query.id = eventId;
-      if (reopenWhole.value) {
-        const res = await apiCalendarRevertComplete(query);
-        if (apiResCode(res) != SUCCESS_CODE) {
-          showActionMessage(apiResMessage(res));
-        } else {
-          const obj = asObject(apiResData<any>(res));
-          if (obj != null) {
-            applyDetail(obj);
-          } else {
-            await loadDetail();
-          }
-        }
+      const res = await apiCalendarParticipantUncomplete(query);
+      if (apiResCode(res) != SUCCESS_CODE) {
+        showActionMessage(apiResMessage(res));
       } else {
-        const res = await apiCalendarParticipantUncomplete(query);
-        if (apiResCode(res) != SUCCESS_CODE) {
-          showActionMessage(apiResMessage(res));
+        await loadDetail();
+      }
+    } catch (error) {
+      showActionMessage(apiErrorMessage(error));
+    }
+    stopSpin();
+    submitting.value = false;
+  }
+
+  /**
+   * 撤销整个待办 / 唯一参与人的「撤销完成」：创建人 revert-complete。
+   * 只改事件状态为进行中，保留参与人完成标记与附件备注。
+   */
+  async function revokeWhole(): Promise<void> {
+    if (eventId.length == 0 || submitting.value) {
+      return;
+    }
+    if (!reopenWhole.value && !canRevokeWhole.value) {
+      return;
+    }
+    submitting.value = true;
+    startSpin();
+    try {
+      const query = new CalendarIdReq();
+      query.id = eventId;
+      const res = await apiCalendarRevertComplete(query);
+      if (apiResCode(res) != SUCCESS_CODE) {
+        showActionMessage(apiResMessage(res));
+      } else {
+        const obj = asObject(apiResData<any>(res));
+        if (obj != null) {
+          applyDetail(obj);
         } else {
           await loadDetail();
         }
@@ -1945,6 +2140,10 @@
   /** 底栏点击：可撤销则撤销，否则走确认完成。 */
   function onFooterTap(): void {
     if (submitting.value) {
+      return;
+    }
+    if (reopenWhole.value) {
+      revokeWhole();
       return;
     }
     if (canRevoke.value) {
@@ -2289,9 +2488,16 @@
   .detail__extra-line {
     margin-top: 6px;
     display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+  }
+
+  .detail__extra-head {
+    display: flex;
     flex-direction: row;
     flex-wrap: wrap;
-    align-items: flex-start;
+    align-items: center;
+    margin-bottom: 2px;
   }
 
   .detail__extra-name {
@@ -2302,8 +2508,14 @@
     color: #86909c;
   }
 
+  .detail__extra-time {
+    font-size: 12px;
+    line-height: 18px;
+    font-weight: 400;
+    color: #86909c;
+  }
+
   .detail__extra-body {
-    flex: 1;
     font-size: 12px;
     line-height: 18px;
     font-weight: 400;

@@ -72,6 +72,7 @@ public final class NuwaxDiagnosticCrashObserver: NSObject, MXMetricManagerSubscr
                 let stack = Self.formatStack(data)
                 let details = "source=MetricKit signal=\(crash.signal?.stringValue ?? "unknown")\n" +
                     "exception_type=\(crash.exceptionType?.stringValue ?? "unknown")\n" +
+                    "exception_code=\(crash.exceptionCode?.stringValue ?? "unknown")\n" +
                     "crash_build=\(crash.metaData.applicationBuildVersion) crash_os=\(crash.metaData.osVersion) crash_model=\(crash.metaData.deviceType)\n" +
                     stack
                 DispatchQueue.main.async { [weak self] in

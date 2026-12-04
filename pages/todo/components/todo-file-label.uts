@@ -27,13 +27,81 @@ function hasSuffix(name: string, suffix: string): boolean {
 }
 
 /**
- * 按文件名后缀选择附件图标，和完成待办时上传附件的图标一致。
- * @param name 文件名
- * @returns svg-icon 名称
+ * 从附件地址还原 fileKey。
+ * 优先 query 的 fileKey=；否则截取路径中的 s3/calendar-attachment/...；
+ * 若本身已是存储 key（无协议）则原样返回。
+ * @param url 附件 fileUrl 或已是 key 的字符串
+ * @returns fileKey；无法识别时为空串
  */
-export function todoFileIcon(name: string): string {
+export function todoFileKeyFromUrl(url: string): string {
+  const raw = url.trim();
+  if (raw.length == 0) {
+    return "";
+  }
+  const marker = "fileKey=";
+  const qIdx = raw.indexOf(marker);
+  if (qIdx >= 0) {
+    let rest = raw.substring(qIdx + marker.length);
+    const amp = rest.indexOf("&");
+    if (amp >= 0) {
+      rest = rest.substring(0, amp);
+    }
+    try {
+      const decoded = decodeURIComponent(rest);
+      if (decoded != null) {
+        const text = decoded.trim();
+        if (text.length > 0) {
+          return text;
+        }
+      }
+    } catch (_e) {
+      const text = rest.trim();
+      if (text.length > 0) {
+        return text;
+      }
+    }
+  }
+  const archive = "s3/calendar-attachment/";
+  const aIdx = raw.indexOf(archive);
+  if (aIdx >= 0) {
+    let rest = raw.substring(aIdx);
+    const q = rest.indexOf("?");
+    if (q >= 0) {
+      rest = rest.substring(0, q);
+    }
+    const hash = rest.indexOf("#");
+    if (hash >= 0) {
+      rest = rest.substring(0, hash);
+    }
+    try {
+      const decoded = decodeURIComponent(rest);
+      if (decoded != null) {
+        const text = decoded.trim();
+        if (text.length > 0) {
+          return text;
+        }
+      }
+    } catch (_e) {
+      const text = rest.trim();
+      if (text.length > 0) {
+        return text;
+      }
+    }
+  }
+  // 无协议时本身就是存储 key（如 s3/...）
+  if (raw.indexOf("://") < 0 && raw.indexOf("s3/") == 0) {
+    return raw;
+  }
+  return "";
+}
+
+/**
+ * 是否为可直接图片预览的附件（走 previewImage，不进 IM/文档网关页）。
+ * @param name 文件名或 URL
+ */
+export function todoFileIsImage(name: string): boolean {
   const lower = lowerName(name);
-  if (
+  return (
     hasSuffix(lower, ".jpg") ||
     hasSuffix(lower, ".jpeg") ||
     hasSuffix(lower, ".png") ||
@@ -41,9 +109,19 @@ export function todoFileIcon(name: string): string {
     hasSuffix(lower, ".webp") ||
     hasSuffix(lower, ".heic") ||
     hasSuffix(lower, ".bmp")
-  ) {
+  );
+}
+
+/**
+ * 按文件名后缀选择附件图标，和完成待办时上传附件的图标一致。
+ * @param name 文件名
+ * @returns svg-icon 名称
+ */
+export function todoFileIcon(name: string): string {
+  if (todoFileIsImage(name)) {
     return "icon-Image";
   }
+  const lower = lowerName(name);
   if (hasSuffix(lower, ".xls") || hasSuffix(lower, ".xlsx") || hasSuffix(lower, ".csv")) {
     return "icon-List";
   }
@@ -54,16 +132,106 @@ export function todoFileIcon(name: string): string {
 }
 
 /**
- * 文件名过长时保留开头、结尾和扩展名，中间用 **** 收起。
- * @param name 文件名
- * @param limit 展示字符上限，完成弹层小卡片用 18
- * @returns 可直接展示的文件名
+ * 单字符显示宽度：CJK / 全角按 2，其余按 1（与手机行宽估算一致）。
+ * @param ch 单个字符
  */
-export function shortTodoFileName(name: string, limit: number = 18): string {
-  if (name.length <= limit) {
-    return name;
+function charDisplayWidth(ch: string): number {
+  if (ch.length == 0) {
+    return 0;
   }
-  const mark = "****";
+  const codeRaw = ch.charCodeAt(0);
+  if (codeRaw == null) {
+    return 1;
+  }
+  const code = codeRaw as number;
+  // 常用中日韩与全角符号区间
+  if (
+    (code >= 0x1100 && code <= 0x115f) ||
+    (code >= 0x2e80 && code <= 0xa4cf) ||
+    (code >= 0xac00 && code <= 0xd7a3) ||
+    (code >= 0xf900 && code <= 0xfaff) ||
+    (code >= 0xfe10 && code <= 0xfe19) ||
+    (code >= 0xfe30 && code <= 0xfe6f) ||
+    (code >= 0xff00 && code <= 0xff60) ||
+    (code >= 0xffe0 && code <= 0xffe6)
+  ) {
+    return 2;
+  }
+  return 1;
+}
+
+/**
+ * 字符串显示宽度之和。
+ * @param text 文本
+ */
+function textDisplayWidth(text: string): number {
+  let width = 0;
+  for (let i = 0; i < text.length; i++) {
+    width += charDisplayWidth(text.charAt(i));
+  }
+  return width;
+}
+
+/**
+ * 从左侧截取，使显示宽度不超过 maxWidth。
+ * @param text 源文本
+ * @param maxWidth 最大显示宽度
+ */
+function takeDisplayPrefix(text: string, maxWidth: number): string {
+  if (maxWidth <= 0 || text.length == 0) {
+    return "";
+  }
+  let width = 0;
+  let end = 0;
+  for (let i = 0; i < text.length; i++) {
+    const w = charDisplayWidth(text.charAt(i));
+    if (width + w > maxWidth) {
+      break;
+    }
+    width += w;
+    end = i + 1;
+  }
+  return text.substring(0, end);
+}
+
+/**
+ * 从右侧截取，使显示宽度不超过 maxWidth。
+ * @param text 源文本
+ * @param maxWidth 最大显示宽度
+ */
+function takeDisplaySuffix(text: string, maxWidth: number): string {
+  if (maxWidth <= 0 || text.length == 0) {
+    return "";
+  }
+  let width = 0;
+  let start = text.length;
+  for (let i = text.length - 1; i >= 0; i--) {
+    const w = charDisplayWidth(text.charAt(i));
+    if (width + w > maxWidth) {
+      break;
+    }
+    width += w;
+    start = i;
+  }
+  return text.substring(start);
+}
+
+/** 详情行：主体可 ****，扩展名单独节点保证完整（永不裁成 .jp）。 */
+export class TodoShortFileName {
+  /** 主体（可含 ****，不含扩展名） */
+  main: string = "";
+  /** 扩展名含点，如 .jpg；没有则为空 */
+  ext: string = "";
+}
+
+/**
+ * 按显示宽度收起文件名主体，扩展名原样拆出。
+ * 详情 UI：主体与扩展名紧挨着渲染，扩展名 flex-shrink:0，禁止裁成 .jp。
+ * @param name 文件名
+ * @param limit 主体+扩展名合计显示宽度上限；详情建议 22
+ */
+export function shortTodoFileNameParts(name: string, limit: number = 18): TodoShortFileName {
+  const out = new TodoShortFileName();
   let ext = "";
   let base = name;
   const dot = name.lastIndexOf(".");
@@ -71,19 +239,64 @@ export function shortTodoFileName(name: string, limit: number = 18): string {
     ext = name.substring(dot);
     base = name.substring(0, dot);
   }
-  const room = limit - mark.length - ext.length;
+  out.ext = ext;
+  // 预留 1 格字宽误差
+  let budget = limit;
+  if (budget > 2) {
+    budget = budget - 1;
+  }
+  const extWidth = textDisplayWidth(ext);
+  let baseBudget = budget - extWidth;
+  if (baseBudget < 4) {
+    baseBudget = 4;
+  }
+  if (textDisplayWidth(base) <= baseBudget) {
+    out.main = base;
+    return out;
+  }
+  const mark = "****";
+  const markWidth = textDisplayWidth(mark);
+  let room = baseBudget - markWidth;
   if (room < 2) {
-    return name.substring(0, limit - mark.length) + mark;
+    out.main = takeDisplayPrefix(base, Math.max(1, baseBudget - markWidth)) + mark;
+    return out;
   }
-  let headCount = 0;
-  let rest = room;
-  while (rest > 1) {
-    headCount = headCount + 1;
-    rest = rest - 2;
+  let headWidth = Math.floor(room / 2);
+  if (headWidth < 1) {
+    headWidth = 1;
   }
-  const tailCount = room - headCount;
-  if (base.length <= room) {
-    return base + mark;
+  let tailWidth = room - headWidth;
+  if (tailWidth < 1) {
+    tailWidth = 1;
+    headWidth = room - 1;
+    if (headWidth < 1) {
+      headWidth = 1;
+    }
   }
-  return base.substring(0, headCount) + mark + base.substring(base.length - tailCount) + ext;
+  let head = takeDisplayPrefix(base, headWidth);
+  let tail = takeDisplaySuffix(base, tailWidth);
+  let main = head + mark + tail;
+  while (textDisplayWidth(main) > baseBudget && (head.length > 0 || tail.length > 0)) {
+    if (head.length >= tail.length && head.length > 0) {
+      head = head.substring(0, head.length - 1);
+    } else if (tail.length > 0) {
+      tail = tail.substring(1);
+    } else {
+      break;
+    }
+    main = head + mark + tail;
+  }
+  out.main = main;
+  return out;
+}
+
+/**
+ * 文件名过长时中间换 ****（单字符串，弹层小卡片用）。
+ * @param name 文件名
+ * @param limit 显示宽度上限
+ * @returns 主体 + 完整扩展名
+ */
+export function shortTodoFileName(name: string, limit: number = 18): string {
+  const parts = shortTodoFileNameParts(name, limit);
+  return parts.main + parts.ext;
 }

@@ -11,7 +11,7 @@ clang="$ndk/llvm/bin/clang"
 opus_version=1.6.1
 opus_hash=6ffcb593207be92584df15b32466ed64bbec99109f007c82205f0194572411a1
 
-# The shipping QA prototype used the OpenHarmony SIG Go 1.24 port at
+# The shared Harmony audio transport uses the OpenHarmony SIG Go 1.24 port at
 # 302a5306b6fad2f47196360b82561d1db1f954cf. Stock Linux Go cannot target this ABI.
 if [[ ! -x "$go_bin" ]] || ! "$go_bin" tool dist list | grep -Fx 'openharmony/arm64' >/dev/null; then
   echo 'Set NUWAX_OHOS_GO to the OpenHarmony Go binary with openharmony/arm64 support.' >&2
@@ -45,4 +45,4 @@ CGO_ENABLED=1 GOOS=openharmony GOARCH=arm64 GOTOOLCHAIN=local CC="$clang" \
   CGO_CFLAGS="--target=aarch64-linux-ohos --sysroot=$ndk/sysroot -I$opus/include" \
   CGO_LDFLAGS="--target=aarch64-linux-ohos --sysroot=$ndk/sysroot $opus_build/libopus.a -lace_napi.z -lm" \
   "$go_bin" build -mod=readonly -trimpath -buildmode=c-shared -o "$output" .
-printf 'QA native voice library: %s\n' "$output"
+printf 'Harmony native RTC library: %s\n' "$output"

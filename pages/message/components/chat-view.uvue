@@ -1296,10 +1296,7 @@
                 @input="handleInputTyped"
               />
               <!-- #endif -->
-              <!-- placeholder 轮播白纱（见 rotateAgentGuidePromptWithFade）：与 pill 同色盖在
-                   textarea 文字区上——盖上=旧文案淡出，幕后换文案，揭开=新文案淡入。
-                   原生 hint 无法单独做 opacity 过渡，只能遮一层。
-                   ★零绑定挂载：显隐走模块级 ref，本页模板不能再新增顶层引用（255 捕获上限） -->
+              <!-- 输入区零绑定浮层（群待办「待办」角标）：与 pill 同层右让开展开键 -->
               <chat-input-veil />
               <!-- 展开键：从底部拉起展开输入面板（飞书式大输入区 + 工具行），对角双箭头 ⤢ 贴输入框右侧。
                    单行垂直居中对齐当前行；多行随框增高钉在输入框右上角（第一行右侧） -->
@@ -2025,8 +2022,8 @@
   // #endif
   import { SUCCESS_CODE } from "@/constants/codes.constants";
   import { IM_CHAT_INPUT_METHOD } from "@/constants/common.constants";
-  import { apiTenantConfig, apiUserInfo } from "@/servers/account";
-  import { cacheDefaultAgentName, readCachedTenantConfig, readDefaultAgentPrompts, readDefaultAgentPromptsByAgentId, resolveDefaultIMAgentId, resolveDefaultIMAgentName } from "@/utils/tenantAgentConfig";
+  import { apiUserInfo } from "@/servers/account";
+  import { cacheDefaultAgentName, resolveDefaultIMAgentId, resolveDefaultIMAgentName } from "@/utils/tenantAgentConfig";
   import { chatTodoComposeOn, consumeGroupTodoCompose } from "@/utils/chatTodoCompose";
   import { AudioFile, AudioUploader } from "@/servers/audioUploader";
   import {
@@ -2189,8 +2186,6 @@
   import { setAiContentHintVisible } from "@/utils/chatAiHint.uts";
   // 定位等待遮罩（components/chat-locate-loading）显隐：同样是模板零绑定的模块级 ref
   import { setChatLocateLoadingVisible, setChatLocateLoadingInline } from "@/utils/chatLocateLoading.uts";
-  // placeholder 轮播白纱（components/chat-input-veil）：同上，零绑定 + 模块级 ref
-  import { showChatInputVeil, hideChatInputVeil, setChatInputVeilLocked } from "@/utils/chatInputVeil.uts";
   // 「N 条新消息」提示（components/chat-new-msg-tip）条数与点击回调：同样是模板零绑定
   import {
     setChatNewMsgTipCount,
@@ -2576,9 +2571,6 @@
   const peerUserIdFromDetail = ref<string>("");
   /** 智能体会话详情可能同时返回 agentId（平台原生 id，仅用于名称缓存）。 */
   const agentIdFromDetail = ref<number>(0);
-  /** 入口自带的 IM 对端 id（列表行/下拉直达入口都带）：**租户配置 defaultIMAgentConfig
-   *  的 userId 就是它**，提示语首帧按它取才命得中；每次 onLoad 无条件重写，不跨页残留。 */
-  let entryGuidePeerId = 0;
   /** 会话资料库空间 id（convDetail.spaceId 回填，int64 存字符串；空/0=还没有空间，
    *  点开资料库时再走 ensureSpace 懒建）。 */
   const convSpaceId = ref<string>("");
@@ -2942,263 +2934,7 @@
 
   // ===== 输入坞 =====
   const inputText = ref<string>("");
-  const agentGuidePrompts = ref<string[]>([]);
-  const agentGuidePromptIndex = ref<number>(0);
-  const agentGuidePromptStopped = ref<boolean>(false);
-  let agentGuidePromptTimer = 0;
-  /** placeholder 换文案的白纱（见 rotateAgentGuidePromptWithFade）：与输入 pill 同色、盖住
-   *  原生 placeholder 的文字区——盖上=旧文案淡出，幕后换下标，揭开=新文案淡入。
-   *  原生 EditText 的 hint 没法单独做 opacity 过渡，只能这样「遮一层再换」。
-   *  ★显隐走模块级 ref + 零绑定组件 components/chat-input-veil：本页模板不能再新增 setup
-   *  顶层引用（Android 渲染 lambda 255 捕获上限，见 utils/chatLocateLoading.uts 说明）。 */
-  /** 白纱「盖上后换文案」的延时句柄 */
-  let placeholderVeilSwapTimer = 0;
-  /** 白纱「换完文案后揭开」的延时句柄 */
-  let placeholderVeilLiftTimer = 0;
-  /** 白纱单程淡入淡出时长（ms）：盖 + 幕后就位 + 揭，整套约 1.1s。
-   *  ★必须与 components/chat-input-veil/chat-input-veil.uvue 的 transition 时长保持同步，
-   *  否则「还没盖严就换文案」会露出文字硬切。 */
-  const PLACEHOLDER_VEIL_FADE_MS: number = 500;
-  /** 聚焦即终结轮播：用户点进输入框后就不再自动换文案——本页后续（清空/发送/选文件、
-   *  失焦、回页）一律不再起表；只有重新进入本页（新页面实例）才恢复「进页轮播」。 */
-  let agentGuidePromptFocusStopped = false;
-  /** 远端提示语按「候选 id 列表」去重：进页（onLoad，入口 id）与详情回包（详情 id）都会
-   *  触发刷新，同一组候选只打一次；候选集合变了（如详情补上对端 id）才重拉。 */
-  let agentGuideRemoteKey = "";
-  /** 会话内智能体发送方 id 兜底：messages 接口 records 里 `senderType==2` 的 `senderId`
-   *  ——推送/深链等入口没有 peerUserId 时，靠它去 defaultIMAgentConfig 里匹配 userId。
-   *  非响应式（只在解析消息时写一次，消息装载函数前后对比后决定是否重算提示语）。 */
-  let agentSenderUserId = 0;
-
-  function pickNextAgentGuidePrompt(currentIndex: number, promptCount: number): number {
-    if (promptCount <= 1) return 0;
-    let nextIndex = Math.floor(Math.random() * promptCount);
-    if (nextIndex == currentIndex) nextIndex = (nextIndex + 1 + Math.floor(Math.random() * (promptCount - 1))) % promptCount;
-    return nextIndex;
-  }
-
-  function stopAgentGuidePromptRotation(): void {
-    if (agentGuidePromptTimer != 0) {
-      clearInterval(agentGuidePromptTimer);
-      agentGuidePromptTimer = 0;
-    }
-    // 白纱同步收掉：输入/失焦/离页时进行中的「盖→换→揭」不能继续，否则会盖住正在输入的文字
-    if (placeholderVeilSwapTimer != 0) {
-      clearTimeout(placeholderVeilSwapTimer);
-      placeholderVeilSwapTimer = 0;
-    }
-    if (placeholderVeilLiftTimer != 0) {
-      clearTimeout(placeholderVeilLiftTimer);
-      placeholderVeilLiftTimer = 0;
-    }
-    hideChatInputVeil();
-  }
-
-  /** 轮播一拍（淡入淡出）：白纱盖上（旧文案淡出）→ 幕后换下标（新文案就位）→ 揭开
-   *  （新文案淡入）。★换文案必须在白纱不透明之后，否则用户能看到文字硬切。
-   *  用户开始输入时 stopAgentGuidePromptRotation 会立刻收纱，不会挡输入。 */
-  function rotateAgentGuidePromptWithFade(): void {
-    if (pageVisible != true || placeholderVeilSwapTimer != 0 || agentGuidePrompts.value.length <= 1) return;
-    showChatInputVeil();
-    placeholderVeilSwapTimer = setTimeout((): void => {
-      placeholderVeilSwapTimer = 0;
-      if (pageVisible != true || agentGuidePromptStopped.value || agentGuidePromptFocusStopped == true
-        || inputText.value.trim().length > 0 || agentGuidePrompts.value.length <= 1) {
-        hideChatInputVeil();
-        return;
-      }
-      agentGuidePromptIndex.value = pickNextAgentGuidePrompt(agentGuidePromptIndex.value, agentGuidePrompts.value.length);
-      // 等一帧让新文案落到原生 hint 上再揭纱（同一 tick 揭开会在部分端看到旧文案残影）
-      placeholderVeilLiftTimer = setTimeout((): void => {
-        placeholderVeilLiftTimer = 0;
-        hideChatInputVeil();
-      }, 40);
-    }, PLACEHOLDER_VEIL_FADE_MS + 20);
-  }
-
-  /** 占位提示轮换：多条提示时每隔 5s 换一条、带快速淡入淡出（开始输入即停；聚焦输入框则永久停；
-   *  离页/隐藏由 onHide 停，回页由 onShow 重新起——隐藏页不该继续写响应式触发整页重渲染）。 */
-  function startAgentGuidePromptRotation(): void {
-    // 预加载的 chat-view 没有进入 onShow；隐藏实例不能启动定时器，更不能改写模块级白纱状态。
-    if (pageVisible != true) return;
-    stopAgentGuidePromptRotation();
-    if (agentGuidePrompts.value.length <= 1
-      || agentGuidePromptStopped.value == true
-      || agentGuidePromptFocusStopped == true) {
-      return;
-    }
-    agentGuidePromptTimer = setInterval((): void => {
-      if (pageVisible != true || agentGuidePromptStopped.value || agentGuidePromptFocusStopped == true
-        || inputText.value.trim().length > 0) {
-        stopAgentGuidePromptRotation();
-        return;
-      }
-      rotateAgentGuidePromptWithFade();
-    }, 5000);
-  }
-
-  /** 两组提示是否同一份（同序同值）：相同就不换数组身份、不重挑下标——
-   *  否则进页后「缓存提示 → 会话详情/远端配置」两次回包会把占位文案重挑一次，
-   *  用户看到的就是 placeholder 进页后跳一下（多花一次整页重渲染）。 */
-  function agentGuidePromptListsEqual(a: string[], b: string[]): boolean {
-    if (a.length != b.length) {
-      return false;
-    }
-    for (let i = 0; i < a.length; i++) {
-      if (a[i] != b[i]) {
-        return false;
-      }
-    }
-    return true;
-  }
-
-  /** 候选 id 入列（去重；非法/非正数跳过）。 */
-  function pushGuideCandidateId(ids: number[], id: number): void {
-    if (isNaN(id) || id <= 0) return;
-    for (let i = 0; i < ids.length; i++) {
-      if (ids[i] == id) return;
-    }
-    ids.push(id);
-  }
-
-  /** 提示语配置的候选 **IM 用户 id**（按可信度排序）：★defaultIMAgentConfig 的行键是
-   *  `userId`（IM 身份 id，与会话 peerUserId / 消息 senderId 同一值域）。
-   *  详情对端 id 最权威，入口 peerId 供首帧，消息里 senderType==2 的 senderId 兜底
-   *  （推送/深链入口前面两个都没有）。 */
-  function agentGuideCandidateUserIds(): number[] {
-    const ids: number[] = [];
-    pushGuideCandidateId(ids, parseInt(peerUserIdFromDetail.value, 10));
-    pushGuideCandidateId(ids, entryGuidePeerId);
-    pushGuideCandidateId(ids, agentSenderUserId);
-    return ids;
-  }
-
-  /** 候选 id 列表的文本形式（日志 + 远端去重键）。 */
-  function agentGuideIdsText(ids: number[]): string {
-    let key = "";
-    for (let i = 0; i < ids.length; i++) {
-      key = key.length == 0 ? `${ids[i]}` : `${key},${ids[i]}`;
-    }
-    return key;
-  }
-
-  /** 按候选 id 顺序取第一组非空提示语（不同 id 的提示语是不同配置行，不合并）。 */
-  function readGuidePromptsForUserIds(config: UTSJSONObject | null, ids: number[]): string[] {
-    for (let i = 0; i < ids.length; i++) {
-      const prompts = readDefaultAgentPrompts(config, ids[i]);
-      if (prompts.length > 0) return prompts;
-    }
-    return [];
-  }
-
-  function setAgentGuidePrompts(config: UTSJSONObject | null): void {
-    const prompts = readGuidePromptsForUserIds(config, agentGuideCandidateUserIds());
-    if (prompts.length == 0) {
-      // ★取不到不清空：调用方可能拿着「详情回的 IM 对端 id / 过期缓存」来问，把已经算好的
-      //   首帧提示语清掉会让 placeholder 退回通用文案（进页后跳一下、且不再轮播）。
-      //   真正的非智能体会话在 loadAgentGuidePromptsForChat 里显式 clearAgentGuidePrompts。
-      startAgentGuidePromptRotation();
-      return;
-    }
-    if (agentGuidePromptListsEqual(agentGuidePrompts.value, prompts)) {
-      // 同一份：保持当前下标（文案不动），只保证轮换在跑
-      startAgentGuidePromptRotation();
-      return;
-    }
-    const currentPrompt = agentGuidePrompts.value.length > 0
-      ? agentGuidePrompts.value[agentGuidePromptIndex.value % agentGuidePrompts.value.length]
-      : "";
-    agentGuidePrompts.value = prompts;
-    agentGuidePromptIndex.value = prompts.length > 1 ? Math.floor(Math.random() * prompts.length) : 0;
-    if (currentPrompt.length > 0) {
-      for (let i = 0; i < prompts.length; i++) {
-        if (prompts[i] == currentPrompt) {
-          agentGuidePromptIndex.value = i;
-          break;
-        }
-      }
-    }
-    startAgentGuidePromptRotation();
-  }
-
-  /** 清空占位提示（非智能体会话：群聊/人-人单聊不该显示智能体引导语）。 */
-  function clearAgentGuidePrompts(): void {
-    stopAgentGuidePromptRotation();
-    if (agentGuidePrompts.value.length > 0) {
-      agentGuidePrompts.value = [];
-      agentGuidePromptIndex.value = 0;
-    }
-  }
-
-  /** 入口候选 IM 用户 id（onLoad 首帧用；会话详情还没回来）：只有入口 peerId。 */
-  function entryGuideCandidateUserIds(): number[] {
-    const ids: number[] = [];
-    pushGuideCandidateId(ids, entryGuidePeerId);
-    return ids;
-  }
-
-  /** 首帧占位提示（onLoad 内、首次渲染之前调）：入口已带对端 id 时用租户配置
-   *  缓存同步定值，进页第一帧就是最终文案——否则先渲染通用「发送消息…」、等会话详情
-   *  回包再切换，placeholder 会在页面上跳一下。取不到缓存时退回入口文案（若带）。
-   *  返回是否命中了配置行（onLoad 据此决定要不要对齐远端配置）。 */
-  function seedAgentGuidePrompts(entryPrompt: string): boolean {
-    const config = readCachedTenantConfig();
-    let prompts: string[] = readGuidePromptsForUserIds(config, entryGuideCandidateUserIds());
-    // 下拉直达入口兜底：建会话回包没带 peerUserId 时，用入口平台 agentId 找同一行配置
-    if (prompts.length == 0 && agentIdFromDetail.value > 0) {
-      prompts = readDefaultAgentPromptsByAgentId(config, agentIdFromDetail.value);
-    }
-    if (prompts.length == 0) {
-      if (entryPrompt.length > 0) {
-        agentGuidePrompts.value = [entryPrompt];
-        agentGuidePromptIndex.value = 0;
-      }
-      return false;
-    }
-    let index = prompts.length > 1 ? Math.floor(Math.random() * prompts.length) : 0;
-    if (entryPrompt.length > 0) {
-      for (let i = 0; i < prompts.length; i++) {
-        if (prompts[i] == entryPrompt) {
-          index = i;
-          break;
-        }
-      }
-    }
-    agentGuidePrompts.value = prompts;
-    agentGuidePromptIndex.value = index;
-    // 这里只负责让首帧素材就位；轮播统一从 onPageShow 启动，预加载的隐藏会话不得起定时器。
-    return true;
-  }
-
-  async function loadAgentGuidePromptsForChat(): Promise<void> {
-    if (convType.value != 1) {
-      clearAgentGuidePrompts();
-      return;
-    }
-    // 候选 IM 用户 id：详情对端 id / 入口对端 id / 消息 senderType==2 的 senderId
-    //（配置 defaultIMAgentConfig 的真实行键 userId）
-    const key = agentGuideIdsText(agentGuideCandidateUserIds());
-    // 一个 id 都还没有（详情未回、入口也没带）：保留首帧提示，等详情回包再来
-    if (key.length == 0) return;
-    setAgentGuidePrompts(readCachedTenantConfig());
-    if (agentGuideRemoteKey == key) return;
-    agentGuideRemoteKey = key;
-    try {
-      const response = await apiTenantConfig();
-      const configRaw = apiResData<any>(response);
-      const config = configRaw != null ? configRaw as UTSJSONObject : null;
-      if (config != null && agentGuidePromptStopped.value != true) setAgentGuidePrompts(config);
-    } catch (_e) {
-      // Cached prompts remain available when the refresh fails.
-      // 失败允许下次（详情回包/再次进页）重试
-      if (agentGuideRemoteKey == key) agentGuideRemoteKey = "";
-    }
-  }
-
   const chatInputPlaceholder = computed<string>((): string => {
-    if (agentGuidePromptStopped.value != true && inputText.value.trim().length == 0 && agentGuidePrompts.value.length > 0) {
-      return agentGuidePrompts.value[agentGuidePromptIndex.value % agentGuidePrompts.value.length];
-    }
     return t("Mobile.Message.inputPlaceholder");
   });
 
@@ -3217,18 +2953,7 @@
     if (value.trim().length == 0) {
       chatTodoComposeOn.value = false;
     }
-    if (value.trim().length > 0) {
-      agentGuidePromptStopped.value = true;
-      stopAgentGuidePromptRotation();
-      return;
-    }
-    // 清空/发送后恢复轮播：placeholder 只有在输入框为空时才有意义
-    if (agentGuidePromptStopped.value == true) {
-      agentGuidePromptStopped.value = false;
-      startAgentGuidePromptRotation();
-    }
   });
-  onUnmounted((): void => stopAgentGuidePromptRotation());
   /** 输入方式（true=语音条）：App 三端按会话独立记忆——onLoad 拿到 convId 后读缓存覆写
    *  （渲染发生在 onLoad 后，无闪切；未记录过的会话默认键盘文本）；其余端恒键盘。 */
   const voiceMode = ref<boolean>(false);
@@ -3734,7 +3459,6 @@
   // ★回调保留 on 形参（不用零参 lambda）：零参 lambda 在 UTS 侧匹配不上一参回调。
   watch(isAgentP2p, (on: boolean) => {
     applyAiContentHint();
-    if (on) loadAgentGuidePromptsForChat();
   });
 
   /** 系统通知会话：后端 SYSTEM(type=3)，或单聊且对端为服务端合成主体 1999999999999
@@ -3890,13 +3614,6 @@
     }
     return chatMuteKindOf(convId.value, muteTick.value) != CHAT_MUTE_NONE;
   });
-
-  // placeholder 轮播白纱取色跟随 pill 底色（禁言灰底 #f2f3f5 / 常态白）：白纱是零绑定组件
-  // （components/chat-input-veil），取色经模块级 ref 传出；也只能在这里 watch——
-  // 轮播函数在 composerLocked 声明之前，直接引用会踩前向引用（error18）。
-  watch(composerLocked, (locked: boolean): void => {
-    setChatInputVeilLocked(locked);
-  }, { immediate: true });
 
   /**
    * 排「到期自动解锁」。
@@ -5527,15 +5244,6 @@
     row.seq = readNumber(obj, "seq", 0);
     row.senderId = readString(obj, "senderId");
     row.senderType = readNumber(obj, "senderType", 1);
-    // 智能体发送方 id 兜底：messages records 里 senderType==2 的 senderId 就是该智能体
-    // 在 IM 的用户 id，与租户配置 defaultIMAgentConfig.userId 同值域。推送/深链等没有
-    // peerUserId 的入口靠它匹配输入框提示语（只记第一个，之后由调用方消费）。
-    if (agentSenderUserId <= 0 && row.senderType == 2 && row.senderId.length > 0) {
-      const agentUid = parseInt(row.senderId, 10);
-      if (!isNaN(agentUid) && agentUid > 0) {
-        agentSenderUserId = agentUid;
-      }
-    }
     row.senderName = readString(obj, "senderName");
     row.senderAvatar = readString(obj, "senderAvatar");
     row.msgType = readString(obj, "msgType");
@@ -7058,14 +6766,6 @@
             const agentForName = agentIdFromDetail.value > 0 ? agentIdFromDetail.value : parseInt(peerUserIdFromDetail.value, 10);
             if (!isNaN(agentForName) && agentForName > 0) {
               cacheDefaultAgentName(agentForName, readString(dataObj, "peerName"));
-            }
-            loadAgentGuidePromptsForChat();
-          } else if (convType.value == 1) {
-            // 主体类型未知的入口：配置里按 IM 用户 id（peerUserId / senderId）命中即视为
-            // 智能体会话，重算一次提示语（只查本地缓存，不额外打接口）。
-            const peerUid = parseInt(peerUserIdFromDetail.value, 10);
-            if (agentSenderUserId > 0 || readDefaultAgentPrompts(readCachedTenantConfig(), peerUid).length > 0) {
-              loadAgentGuidePromptsForChat();
             }
           }
           // 标题兜底（推送点击入口没带 name）：用会话详情回填，否则顶部一直显示「会话」。
@@ -9377,7 +9077,6 @@
   /** 合并服务端快照：批内去重、按版本更新，保留已解析的未变消息。 */
   function mergeSyncedMessages(records: UTSJSONObject[]): boolean {
     if (!isChatCurrent()) return false;
-    const agentUidBefore = agentSenderUserId;
     const rows = messages.value.slice();
     const indices = new Map<string, number>();
     const clientIndices = new Map<string, number>();
@@ -9425,8 +9124,6 @@
       }
       changed.add(msgId);
     }
-    // 本批消息里新学到智能体发送方 id：提示语候选变了，重算一次（内部有去重）
-    if (agentSenderUserId != agentUidBefore) loadAgentGuidePromptsForChat();
     if (changed.size == 0) return false;
     // 本地未确认行 seq=0：失败行按创建锚回到发送时刻的位置（否则文件发送失败后，
     // 后续成功发送的消息会显示到失败文件上方）；发送中行仍固定末尾。键语义见 msgRowPosKey。
@@ -9499,7 +9196,6 @@
   function prependHistoryRecords(records: UTSJSONObject[]): boolean {
     if (!isChatCurrent()) return false;
     if (records.length == 0) return false;
-    const agentUidBefore = agentSenderUserId;
     const existing = new Set<string>();
     for (let i = 0; i < messages.value.length; i++) {
       existing.add(messages.value[i].msgId);
@@ -9513,8 +9209,6 @@
       existing.add(msgId);
       fresh.push(readMsgRow(record));
     }
-    // 本批消息里新学到智能体发送方 id：提示语候选变了，重算一次（内部有去重）
-    if (agentSenderUserId != agentUidBefore) loadAgentGuidePromptsForChat();
     fresh.sort((a: ImMsgRow, b: ImMsgRow): number => a.seq - b.seq);
     if (fresh.length == 0) return false;
     // 尾起逐条 unshift：表头按升序就位；local 占位行恒在尾部不受扰。
@@ -12885,9 +12579,6 @@
     // 聚焦态占位（保持 focus 标记真实，供 handleVoiceCardTap 判重）；
     // 聚焦请求记账：语音编辑卡拉键盘不走 inputFocused，靠时间戳过降沿回声门
     kbFocusReqTs = Date.now();
-    // 主坞输入框此时被编辑卡盖住：占位提示轮播一并停止（不可见还写响应式=白重渲染）
-    agentGuidePromptFocusStopped = true;
-    stopAgentGuidePromptRotation();
   }
 
   function handleVoiceDraftBlur(): void {
@@ -13868,9 +13559,6 @@
    *  升起）；失焦只复位聚焦边沿，面板不随之收（同主坞 handleInputBlur 的最小集）。 */
   function handleExpandInputFocus(): void {
     expandInputFocused.value = true;
-    // 展开面板输入框同属「输入框聚焦」：占位提示引导语就此永久停轮播（本页不再恢复）
-    agentGuidePromptFocusStopped = true;
-    stopAgentGuidePromptRotation();
     // 聚焦请求记账：降沿回声门的「真重开键盘」判据（晚于 0 落地 = 真升起）
     kbFocusReqTs = Date.now();
   }
@@ -14173,9 +13861,6 @@
     // placeholder 上跳 = 单次重设落在框架重置之前）——按拍 sweep 盖住开键盘全程
     sweepAndroidInputGravity(6);
     inputFocused.value = true;
-    // 占位提示引导语：聚焦即终结轮播（停表 + 置永久停标记，失焦/清空/发送后都不再恢复）
-    agentGuidePromptFocusStopped = true;
-    stopAgentGuidePromptRotation();
     // 聚焦请求记账：降沿回声门的「真重开键盘」判据（晚于 0 落地 = 真升起）
     kbFocusReqTs = Date.now();
     // Android 兜底：部分机型从子页返回后键盘事件不派发，聚焦期间轮询 IME insets 接管让位
@@ -16269,17 +15954,6 @@
     peerSubjectSaysAgent = convType.value == 1 && !isNaN(peerSubjectRaw) && peerSubjectRaw > 0 && peerSubjectRaw != 1;
     const entryAgentIdRaw = parseFloat(readOption(options, "agentId"));
     agentIdFromDetail.value = isNaN(entryAgentIdRaw) || entryAgentIdRaw <= 0 ? 0 : Math.floor(entryAgentIdRaw);
-    // 智能体单聊输入框占位提示：入口带来的对端 id 与租户配置 defaultIMAgentConfig 的
-    // userId 直接相等比较（同一个 IM 身份值域），已知时用缓存同步算好——进页不跳。
-    const entryPeerIdRaw = parseFloat(readOption(options, "peerId"));
-    // ★无条件写（模块级变量跨页实例存活，前一个会话的值不能带进来）
-    entryGuidePeerId = isNaN(entryPeerIdRaw) || entryPeerIdRaw <= 0 ? 0 : Math.floor(entryPeerIdRaw);
-    if (peerSubjectSaysAgent || (convType.value == 1 && entryGuidePeerId > 0)) {
-      const seeded = seedAgentGuidePrompts(readOption(options, "guidePrompt"));
-      // 提示语不等会话详情回包：进页即按缓存定值轮播；命中配置或入口已判定是智能体时，
-      // 顺带对齐一次远端配置（内部按候选 id 去重，详情回包那次不会再打一次接口）。
-      if (peerSubjectSaysAgent || seeded) loadAgentGuidePromptsForChat();
-    }
     applyAiContentHint();
     const name = readOption(options, "name");
     // ★缺 name（离线推送点击）时标题**先留空**，等 loadConvInfo 的会话详情回包再回填，
@@ -16492,7 +16166,6 @@
     // #endif
     historyDiagnostics.dispose();
     if (!chatInitialized) return;
-    stopAgentGuidePromptRotation();
     // #ifdef APP-ANDROID
     cancelAndroidChatVideoInlineLayout();
     // #endif
@@ -16666,9 +16339,6 @@
     // 正常路径两侧相等，不改写。见 syncComposerFromDraft）
     syncComposerFromDraft();
     applyGroupTodoCompose();
-    // 占位提示轮换随回页恢复（onHide 停过；隐藏期间不写响应式、不触发整页重渲染）。
-    // 已聚焦过（agentGuidePromptFocusStopped）时 start 内部自会拦掉，回页不会重新轮播
-    startAgentGuidePromptRotation();
     // 合规提示显隐回填：本页隐藏期间别的聊天页可能改写过模块级 ref（会话之间互跳），
     // 返回本页必须按本页判据重写。★无条件写（不再用齐料门控）：首次 onShow 与 onLoad
     // 的值同源同值（幂等不影响首帧）；而一旦门控把某次返回挡掉，提示就永久丢了。
@@ -16774,8 +16444,6 @@
     // #ifdef APP-ANDROID
     cancelAndroidChatVideoInlineLayout();
     // #endif
-    // 输入框占位提示轮换：离页即停（隐藏页不必每 5s 写一次响应式、白纱也不该在幕后动）
-    stopAgentGuidePromptRotation();
     cancelChatVideoFullscreenSettle();
     // 顶部页签：只摘上下文、不清链接列表（token 守卫，见 unbindChatTabsContext 注释）。
     // ★必须在下面 pageVisible=false 之前做也无所谓，它只改模块级注册。
@@ -18950,13 +18618,9 @@
     display: flex;
     flex-direction: row;
     align-items: center;
-    /* 白纱（.chat-input-veil absolute）的定位锚 */
+    /* 输入区浮层（components/chat-input-veil，群待办角标）的定位锚 */
     position: relative;
   }
-
-  /* （placeholder 轮播白纱样式在零绑定组件 components/chat-input-veil 内：
-     铺满文字区、与 pill 同色、opacity 过渡；上面 .chat-input-content 的 position:relative
-     就是它的定位锚） */
 
   .chat-input {
     position: relative;

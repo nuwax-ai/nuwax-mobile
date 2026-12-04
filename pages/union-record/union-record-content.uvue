@@ -51,6 +51,7 @@
           :pressed-row-id="pressedRowId"
           @retry="handleContactRetry"
           @scroll="handleListScroll"
+          @contact-window-change="handleContactWindowChange"
           @pane-touchstart="handlePageTouchStart"
           @pane-touchend="handlePageTouchEnd"
           @pane-touchcancel="handlePageTouchCancel"
@@ -164,6 +165,7 @@
   import { computed, getCurrentInstance, nextTick, ref, watch, type ComponentPublicInstance } from "vue";
   import { createListDiagnosticPerformance } from "@/utils/diagnostics/index";
   import { useMainTabLifecycle } from "@/hooks/useMainTabLifecycle";
+  import { createConversationNavigation } from "@/utils/im/conversationNavigation";
   import { SUCCESS_CODE } from "@/constants/codes.constants";
   import { hasLoginSession } from "@/utils/authSession";
   import { syncNativeTabBarState } from "@/utils/commonBusiness";
@@ -184,6 +186,7 @@
   import { ImConvRow, ImContactRow, ImSpaceRow, ImRowMenuAct } from "@/pages/message/components/im-row-models.uts";
   import {
     AVATAR_DISPLAY_PX,
+    CONTACT_LIST_BATCH_SIZE,
     assignContactFallbacks,
     assignConvFallbacks,
     assignSpaceFallbacks,
@@ -646,6 +649,7 @@
   const contactFailed = ref<boolean>(false);
   const contactDegraded = ref<boolean>(false);
   const contactTruncated = ref<boolean>(false);
+  let contactRenderLimit = CONTACT_LIST_BATCH_SIZE;
 
   // 「我自己」置顶行（PC 对齐：智联录联系人首位固定入口，点击进自环会话）。
   // 纯前端合成行——不进 acceptedContacts/缓存/名字索引（saveImContactsCache 存
@@ -921,6 +925,19 @@
     }
   }
 
+  function visibleAcceptedContactCount(): number {
+    return Math.min(acceptedContacts.value.length, contactRenderLimit - (selfContactRow.value != null ? 1 : 0));
+  }
+
+  function resolveVisibleContactIcons(): void {
+    resolveContactRowsIcons(acceptedContacts.value.slice(0, visibleAcceptedContactCount()));
+  }
+
+  function handleContactWindowChange(limit: number): void {
+    contactRenderLimit = limit;
+    resolveVisibleContactIcons();
+  }
+
   /** 团队行批量解析（icon 字段）。 */
   function resolveSpaceRowsIcons(rows: ImSpaceRow[]): void {
     for (let i = 0; i < rows.length; i++) {
@@ -936,7 +953,7 @@
 
   iconResolveRetryRunner = (): void => {
     resolveConvRowsIcons(conversations.value);
-    resolveContactRowsIcons(acceptedContacts.value);
+    resolveVisibleContactIcons();
     resolveContactRowsIcons(pendingInContacts.value);
     resolveContactRowsIcons(pendingOutContacts.value);
     // 「我自己」置顶行不在上述数组里，单独补一遍（与普通行同重试口径）
@@ -1510,6 +1527,23 @@
     }
   }
 
+  /** Keep unchanged row instances so silent refresh does not remount avatars. */
+  function reuseContactRows(previous: ImContactRow[], incoming: ImContactRow[]): ImContactRow[] {
+    let changed = previous.length != incoming.length;
+    for (let i = 0; i < Math.min(previous.length, incoming.length); i++) {
+      const old = previous[i];
+      const next = incoming[i];
+      if (old.userId == next.userId && old.subjectType == next.subjectType && old.status == next.status &&
+          old.displayName == next.displayName && old.avatarUrl == next.avatarUrl && old.remark == next.remark &&
+          old.applyMsg == next.applyMsg && old.time == next.time) {
+        incoming[i] = old;
+      } else {
+        changed = true;
+      }
+    }
+    return changed ? incoming : previous;
+  }
+
   async function loadContacts(): Promise<void> {
     // 工作商业版未授权：联系人请求不出（含 WS CONTACT_UPDATE 驱动的重拉）
     if (workGateBlocked.value) return;
@@ -1558,14 +1592,16 @@
           }
         }
       }
-      acceptedContacts.value = accepted;
-      pendingInContacts.value = pendingIn;
-      pendingOutContacts.value = pendingOut;
+      const nextAccepted = reuseContactRows(acceptedContacts.value, accepted);
+      const acceptedChanged = nextAccepted != acceptedContacts.value;
+      acceptedContacts.value = nextAccepted;
+      pendingInContacts.value = reuseContactRows(pendingInContacts.value, pendingIn);
+      pendingOutContacts.value = reuseContactRows(pendingOutContacts.value, pendingOut);
       // 组件化（Stage 1 起）联系人表变化不再天然触发会话行重渲染：靠整表重建会话行
       // 刷新 displayConvName（Android 方法绑定不收集依赖，displayConvName 读模块级
       // 索引）。WS 联系人推送、备注修改后刷新均走本路径；★索引没变（onShow 静默刷新
       // 名字全没动）则跳过，不多余重渲染会话 pane。
-      if (rebuildContactNameIndex(acceptedContacts.value)) {
+      if (acceptedChanged && rebuildContactNameIndex(acceptedContacts.value)) {
         // ★深克隆（非浅 copyRows）：行组件按 conv 对象身份跳过重渲染，只换数组
         // 身份标题求值不会重跑（同 runIconTableRefresh 的克隆口径）
         conversations.value = cloneConvRows(conversations.value);
@@ -1573,7 +1609,7 @@
       // 底栏「智联录」tab 角标：与顶部旧角标同一口径（status=2 待我处理的申请数），
       // 网络整表回来后写回全局（同意/拒绝后 loadContacts 重拉即即时增减）
       setContactRequestUnreadCount(pendingInContacts.value.length);
-      resolveContactRowsIcons(acceptedContacts.value);
+      resolveVisibleContactIcons();
       resolveContactRowsIcons(pendingInContacts.value);
       resolveContactRowsIcons(pendingOutContacts.value);
       assignContactFallbacks(acceptedContacts.value);
@@ -1810,7 +1846,7 @@
     if (rebuildContactNameIndex(acceptedContacts.value)) {
       conversations.value = copyRows(conversations.value);
     }
-    resolveContactRowsIcons(acceptedContacts.value);
+    resolveVisibleContactIcons();
     resolveContactRowsIcons(pendingInContacts.value);
     resolveContactRowsIcons(pendingOutContacts.value);
     assignContactFallbacks(acceptedContacts.value);
@@ -2307,7 +2343,12 @@
   /** 进入消息详情页：携带会话基础信息（名称/头像 encodeURIComponent，详情页容错解码）。
    *  unread=点击时行未读数快照（天然在清零前），>0 时详情页定位首条未读+水位清零；
    *  其余入口（通知栏/加好友等）不带该参 → 详情页走现状贴底。 */
+  const conversationNavigation = createConversationNavigation(
+    (): boolean => messagePageVisible && !messagePageDisposed && !isAppInBackground() && messagePageSession == getImSessionStamp());
+
   function openConversation(conv: ImConvRow): void {
+    const ticket = conversationNavigation.begin();
+    if (ticket == 0) return;
     // 单聊对端主体类型：从本地联系人缓存同步算好带过去，详情页首帧就能定合规提示显隐
     // （否则要等两条异步回包，文案晚到会把输入坞顶高 22px）；0=未知，详情页回落异步判定
     const peerSubject = conv.convType == 1
@@ -2322,7 +2363,7 @@
       `&unread=${conv.unreadCount}` +
       (peerSubject > 0 ? `&peerSubject=${peerSubject}` : ``) +
       (conv.convType == 1 && conv.peerUserId.length > 0 ? `&peerId=${encodeURIComponent(conv.peerUserId)}` : ``);
-    uni.navigateTo({ url: chatUrl });
+    conversationNavigation.open(ticket, chatUrl);
   }
 
   // ===== 长按行操作浮层（无蒙层：行浅灰高亮 + 行旁锚定气泡；浮层状态与 closeRowMenu/
@@ -2750,9 +2791,6 @@
 
   // ===== 智联录交互 =====
 
-  /** 联系人点击防重入：p2p 会话创建是一次网络往返，期间忽略连点。 */
-  let contactChatOpening = false;
-
   /**
    * 点击正式联系人：get-or-create 单聊（幂等，同一对人永远同一 convId）后进详情页。
    * convId 取响应原文（请求层 parseJsonKeepInt64 保证雪花号精确）；名称/头像用
@@ -2763,38 +2801,33 @@
     if (rowClickIntercept()) {
       return;
     }
-    if (contactChatOpening) {
-      return;
-    }
-    contactChatOpening = true;
+    const ticket = conversationNavigation.begin();
+    if (ticket == 0) return;
     flashRowPressed(`ct-${contact.userId}`);
     try {
       const res = await apiImCreateP2pConversation(contact.userId);
-      if (messagePageDisposed || messagePageSession != getImSessionStamp()) return;
-      contactChatOpening = false;
+      if (!conversationNavigation.canContinue(ticket)) return;
       const dataRaw = apiResData<any>(res);
       const dataObj = dataRaw != null ? (dataRaw as UTSJSONObject) : null;
       const convId = dataObj != null ? readString(dataObj, "convId") : "";
       if (apiResCode(res) != SUCCESS_CODE || convId.length == 0) {
+        conversationNavigation.resolveFailed(ticket);
         uni.showToast({ title: t("Mobile.Message.openChatFailed"), icon: "none" });
         return;
       }
-      uni.navigateTo({
-        url:
+      conversationNavigation.open(ticket,
           `/pages/message/chat?convId=${convId}&convType=1` +
           `&name=${encodeURIComponent(contact.displayName)}` +
           `&avatar=${encodeURIComponent(contact.avatarUrl)}` +
           // 联系人行自带主体类型（apiImContacts 原值）：直接带给详情页首帧定合规提示
           (contact.subjectType > 0 ? `&peerSubject=${contact.subjectType}` : ``),
-      });
+      );
     } catch (_error) {
-      contactChatOpening = false;
+      if (!conversationNavigation.canContinue(ticket)) return;
+      conversationNavigation.resolveFailed(ticket);
       uni.showToast({ title: t("Mobile.Message.openChatFailed"), icon: "none" });
     }
   }
-
-  /** 点击团队防重入：enter 是一次网络往返，期间忽略连点。 */
-  let spaceEntering = false;
 
   /**
    * 点击团队：POST spaces/{spaceId}/enter（幂等 get-or-create，同 p2p 语义）拿
@@ -2805,31 +2838,29 @@
     if (pageTapSwallowed()) {
       return;
     }
-    if (spaceEntering) {
-      return;
-    }
-    spaceEntering = true;
+    const ticket = conversationNavigation.begin();
+    if (ticket == 0) return;
     flashRowPressed(`sp-${space.spaceId}`);
     try {
       const res = await apiImSpaceEnter(space.spaceId);
-      if (messagePageDisposed || messagePageSession != getImSessionStamp()) return;
-      spaceEntering = false;
+      if (!conversationNavigation.canContinue(ticket)) return;
       const dataRaw = apiResData<any>(res);
       const dataObj = dataRaw != null ? (dataRaw as UTSJSONObject) : null;
       const convId = dataObj != null ? readString(dataObj, "convId") : "";
       if (apiResCode(res) != SUCCESS_CODE || convId.length == 0) {
+        conversationNavigation.resolveFailed(ticket);
         uni.showToast({ title: t("Mobile.Message.openChatFailed"), icon: "none" });
         return;
       }
       const convType = dataObj != null ? readNumber(dataObj, "convType", 4) : 4;
-      uni.navigateTo({
-        url:
+      conversationNavigation.open(ticket,
           `/pages/message/chat?convId=${convId}&convType=${convType}` +
           `&name=${encodeURIComponent(space.name)}` +
           `&avatar=${encodeURIComponent(space.icon)}`,
-      });
+      );
     } catch (_error) {
-      spaceEntering = false;
+      if (!conversationNavigation.canContinue(ticket)) return;
+      conversationNavigation.resolveFailed(ticket);
       uni.showToast({ title: t("Mobile.Message.openChatFailed"), icon: "none" });
     }
   }
@@ -3592,6 +3623,8 @@
   }
 
   const onImSessionCleared = (_event: any): void => {
+    conversationNavigation.cancel();
+    contactRenderLimit = CONTACT_LIST_BATCH_SIZE;
     convRevision += 1;
     conversations.value = [];
     acceptedContacts.value = [];
@@ -3658,6 +3691,7 @@
   }
 
   onUnload((): void => {
+    conversationNavigation.cancel();
     listDiagnostics.dispose();
     eventBus.off(IM_SESSION_CLEARED, onImSessionCleared);
     eventBus.off(IM_CONV_READ_LOCAL, onLocalConvRead);
@@ -3687,6 +3721,7 @@
   });
 
   onHide(() => {
+    conversationNavigation.cancel();
     listDiagnostics.stopScroll();
     // 浮层开着时切走（进后台等）：收起浮层；「+」气泡同理静默收起
     // 点底部导航切 Tab 时也在这里收起浮层。按压中途切走：长按计时一并弃。

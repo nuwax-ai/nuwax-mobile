@@ -121,7 +121,7 @@
     <!-- 底部用 getSafeAreaBottom，勿用 safety-zone（那是顶部状态栏高度，会把按钮顶得过高） -->
     <view v-if="showSendChat || showEditSubmission || showFooter" class="detail__footer" :style="footerStyle">
       <view v-if="showSendChat" class="detail__send" :class="sendingChat ? 'detail__send--busy' : ''" hover-class="detail__send--hover" @click="sendToChat">
-        <view v-if="sendingChat" class="detail__spin detail__spin--dark" :style="darkSpinStyle"></view>
+        <view v-if="sendingChat" class="detail__spin"><spin-loading size="16px" color="#1f2329" /></view>
         <text class="detail__send-text">{{ t("Mobile.Discover.todoSendToChat") }}</text>
       </view>
       <view v-if="showSendChat && showEditSubmission" class="detail__footer-spacer"></view>
@@ -134,18 +134,20 @@
         <text class="detail__send-text">{{ t("Mobile.Discover.todoEditSubmissionTitleTodo") }}</text>
       </view>
       <view v-if="(showSendChat || showEditSubmission) && showPrimaryFooter" class="detail__footer-spacer"></view>
+      <!-- 唯一参与人已完成：撤销完成（revert-complete） -->
       <view v-if="reopenWhole" class="detail__send" :class="submitting ? 'detail__send--busy' : ''" hover-class="detail__send--hover" @click="onFooterTap">
-        <view v-if="submitting" class="detail__spin detail__spin--dark" :style="darkSpinStyle"></view>
+        <view v-if="submitting" class="detail__spin"><spin-loading size="16px" color="#1f2329" /></view>
         <text class="detail__send-text">{{ t("Mobile.Discover.todoRevokeDone") }}</text>
       </view>
+      <!-- 确认完成 / 撤销我的完成。不用 v-else-if：中间有 spacer 时 uvue 可能断链导致按钮消失 -->
       <view
-        v-else-if="showFooter && (canComplete || canRevoke)"
+        v-if="!reopenWhole && showFooter && (canComplete || canRevoke)"
         class="detail__done"
         :class="submitting ? 'detail__done--busy' : ''"
         hover-class="detail__done--hover"
         @click="onFooterTap"
       >
-        <view v-if="submitting" class="detail__spin" :style="spinStyle"></view>
+        <view v-if="submitting" class="detail__spin"><spin-loading size="16px" color="#ffffff" /></view>
         <text class="detail__done-text">{{ canRevoke ? t("Mobile.Discover.todoRevokeMine") : t("Mobile.Discover.todoConfirmDone") }}</text>
       </view>
       <view v-if="(showSendChat || showEditSubmission || showPrimaryFooter) && canRevokeWhole" class="detail__footer-spacer"></view>
@@ -156,7 +158,7 @@
         hover-class="detail__send--hover"
         @click="revokeWhole"
       >
-        <view v-if="submitting" class="detail__spin detail__spin--dark" :style="darkSpinStyle"></view>
+        <view v-if="submitting" class="detail__spin"><spin-loading size="16px" color="#1f2329" /></view>
         <text class="detail__send-text">{{ t("Mobile.Discover.todoRevokeWhole") }}</text>
       </view>
     </view>
@@ -179,7 +181,7 @@
       <view class="menu" :style="menuStyle">
         <view class="menu__group">
           <view class="menu__item" :class="menuBusy ? 'menu__item--busy' : ''" @click="deleteTodo">
-            <view v-if="menuBusy" class="detail__spin detail__spin--danger" :style="dangerSpinStyle"></view>
+            <view v-if="menuBusy" class="detail__spin"><spin-loading size="16px" color="#f53f3f" /></view>
             <text class="menu__text menu__text--danger">{{ t("Mobile.Discover.todoDelete") }}</text>
           </view>
         </view>
@@ -220,6 +222,7 @@
   import { ensureContactNameSession, getCachedContactNames } from "@/utils/im/contactNameCache";
   import TodoCompleteSheet from "./components/todo-complete-sheet/todo-complete-sheet.uvue";
   import TodoSubmissionSheet from "./components/todo-submission-sheet/todo-submission-sheet.uvue";
+  import SpinLoading from "@/subpackages/components/spin-loading/spin-loading.uvue";
   import { readTodoCompleteHint } from "./components/todo-complete-scope.uts";
   import { shortTodoFileNameParts, todoFileIcon, todoFileKeyFromUrl } from "./components/todo-file-label.uts";
 
@@ -286,8 +289,6 @@
   const canRevokeWhole = ref<boolean>(false);
   const submitLocked = ref<boolean>(false);
   const sourceName = ref<string>("");
-  const spinDeg = ref<number>(0);
-  let spinTimer = 0;
   let groupToken = 0;
   let enrichToken = 0;
   /** 详情里的创建人 userId，补全昵称时用来回写 creatorName。 */
@@ -297,6 +298,8 @@
   const assigneeLine = ref<string>("");
   const isCreator = ref<boolean>(false);
   const isParticipant = ref<boolean>(false);
+  /** 我自己的待办状态是否已完成（用于「修改待办」入口，不要求整单已完成）。 */
+  const myCompleted = ref<boolean>(false);
   const isGroupAdmin = ref<boolean>(false);
   const fromGroup = ref<boolean>(false);
   const groupConvId = ref<string>("");
@@ -357,12 +360,12 @@
     return true;
   });
 
-  /** 待办已完成时：创建者可改事件级提交，参与者可改自己份额；显示在确认/撤销按钮上方。 */
+  /** 我自己已完成时：创建者可改事件级提交，参与者可改自己份额；显示在确认/撤销按钮上方。 */
   const showEditSubmission = computed((): boolean => {
     if (!ready.value) {
       return false;
     }
-    if (eventStatus.value != `${CalendarEventStatusEnum.COMPLETED}`) {
+    if (!myCompleted.value) {
       return false;
     }
     return isCreator.value || isParticipant.value;
@@ -392,58 +395,6 @@
     }
     return "";
   });
-
-  /** 深底按钮加载转圈（白边）。 */
-  const spinStyle = computed((): UTSJSONObject => {
-    const style = new UTSJSONObject();
-    style["transform"] = `rotate(${spinDeg.value}deg)`;
-    style["transitionDuration"] = "800ms";
-    style["borderTopColor"] = "#ffffff";
-    style["borderRightColor"] = "#ffffff";
-    return style;
-  });
-
-  /** 浅底按钮加载转圈（深色边）。 */
-  const darkSpinStyle = computed((): UTSJSONObject => {
-    const style = new UTSJSONObject();
-    style["transform"] = `rotate(${spinDeg.value}deg)`;
-    style["transitionDuration"] = "800ms";
-    style["borderTopColor"] = "#1f2329";
-    style["borderRightColor"] = "#1f2329";
-    return style;
-  });
-
-  /** 删除等危险操作加载转圈。 */
-  const dangerSpinStyle = computed((): UTSJSONObject => {
-    const style = new UTSJSONObject();
-    style["transform"] = `rotate(${spinDeg.value}deg)`;
-    style["transitionDuration"] = "800ms";
-    style["borderTopColor"] = "#f53f3f";
-    style["borderRightColor"] = "#f53f3f";
-    return style;
-  });
-
-  /** 停止底部按钮转圈定时器。 */
-  function stopSpin(): void {
-    if (spinTimer != 0) {
-      clearTimeout(spinTimer);
-      spinTimer = 0;
-    }
-  }
-
-  // 自递归定时器不能用函数声明（uts 报 error18「找不到名称」），改为前置变量引用。
-  let spinTick: () => void = (): void => {};
-  spinTick = (): void => {
-    spinDeg.value = spinDeg.value + 360;
-    spinTimer = setTimeout(spinTick, 800);
-  };
-
-  /** 启动底部按钮转圈动画。 */
-  function startSpin(): void {
-    stopSpin();
-    spinDeg.value = 0;
-    spinTimer = setTimeout(spinTick, 16);
-  }
 
   /**
    * 读取页面路由查询参数。
@@ -1788,6 +1739,7 @@
     submitPeople.value = submittedNames.length;
     isCreator.value = myId.length > 0 && creatorId == myId;
     isParticipant.value = mineJoined;
+    myCompleted.value = mineDone;
     reopenWhole.value = false;
     canRevokeWhole.value = false;
     const soleParticipant = nextPeople.length <= 1;
@@ -1974,7 +1926,6 @@
       return;
     }
     sendingChat.value = true;
-    startSpin();
     try {
       const res = await apiImSendCardMsg(groupConvId.value, generateUUID(), cardBody());
       if (apiResCode(res) != SUCCESS_CODE) {
@@ -1983,12 +1934,10 @@
           title: message.length > 0 ? message : t("Mobile.Discover.todoSendFailed"),
           icon: "none",
         });
-        stopSpin();
         sendingChat.value = false;
         return;
       }
       uni.showToast({ title: t("Mobile.Discover.todoSentToChat"), icon: "none" });
-      stopSpin();
       sendingChat.value = false;
       openSentGroupChat();
     } catch (error) {
@@ -1997,7 +1946,6 @@
         title: message.length > 0 ? message : t("Mobile.Discover.todoSendFailed"),
         icon: "none",
       });
-      stopSpin();
       sendingChat.value = false;
     }
   }
@@ -2038,13 +1986,13 @@
     proxy.$callMethod("open", payload);
   }
 
-  /** 打开修改待办弹层（带事件级 / 本人份额回显）；仅已完成待办可进。 */
+  /** 打开修改待办弹层（带事件级 / 本人份额回显）；仅我自己已完成时可进。 */
   function openSubmissionSheet(): void {
     const proxy = submissionSheetRef.value as ComponentPublicInstance | null;
     if (proxy == null || eventId.length == 0) {
       return;
     }
-    if (eventStatus.value != `${CalendarEventStatusEnum.COMPLETED}`) {
+    if (!myCompleted.value) {
       return;
     }
     if (!isCreator.value && !isParticipant.value) {
@@ -2095,7 +2043,6 @@
       return;
     }
     submitting.value = true;
-    startSpin();
     try {
       const query = new CalendarIdReq();
       query.id = eventId;
@@ -2113,7 +2060,6 @@
     } catch (error) {
       showActionMessage(apiErrorMessage(error));
     }
-    stopSpin();
     submitting.value = false;
   }
 
@@ -2130,7 +2076,6 @@
       return;
     }
     submitting.value = true;
-    startSpin();
     try {
       const query = new CalendarIdReq();
       query.id = eventId;
@@ -2143,7 +2088,6 @@
     } catch (error) {
       showActionMessage(apiErrorMessage(error));
     }
-    stopSpin();
     submitting.value = false;
   }
 
@@ -2197,18 +2141,15 @@
       return;
     }
     menuBusy.value = true;
-    startSpin();
     try {
       const query = new CalendarIdReq();
       query.id = eventId;
       const res = await apiCalendarDelete(query);
       if (apiResCode(res) != SUCCESS_CODE) {
         showActionMessage(apiResMessage(res));
-        stopSpin();
         menuBusy.value = false;
         return;
       }
-      stopSpin();
       menuBusy.value = false;
       callMenu("close");
       uni.showToast({ title: t("Mobile.Discover.todoDeleted"), icon: "none" });
@@ -2219,7 +2160,6 @@
     } catch (error) {
       showActionMessage(apiErrorMessage(error));
     }
-    stopSpin();
     menuBusy.value = false;
   }
 
@@ -2231,9 +2171,8 @@
     loadDetail();
   });
 
-  /** 卸载时停止动画并作废进行中的群权限 / 资料补全请求。 */
+  /** 卸载时作废进行中的群权限 / 资料补全请求。 */
   onUnmounted(() => {
-    stopSpin();
     groupToken = groupToken + 1;
     enrichToken = enrichToken + 1;
   });
@@ -2623,31 +2562,16 @@
     justify-content: center;
   }
 
+  /* loading 环统一用 spin-loading 组件（App 端 border 单边颜色 / transition 手写不可靠） */
   .detail__spin {
     width: 16px;
     height: 16px;
     margin-right: 8px;
-    border-width: 2px;
-    border-style: solid;
-    border-top-color: rgba(255, 255, 255, 0.28);
-    border-right-color: rgba(255, 255, 255, 0.28);
-    border-bottom-color: rgba(255, 255, 255, 0.28);
-    border-left-color: rgba(255, 255, 255, 0.28);
-    border-radius: 8px;
-  }
-
-  .detail__spin--dark {
-    border-top-color: rgba(31, 35, 41, 0.2);
-    border-right-color: rgba(31, 35, 41, 0.2);
-    border-bottom-color: rgba(31, 35, 41, 0.2);
-    border-left-color: rgba(31, 35, 41, 0.2);
-  }
-
-  .detail__spin--danger {
-    border-top-color: rgba(245, 63, 63, 0.2);
-    border-right-color: rgba(245, 63, 63, 0.2);
-    border-bottom-color: rgba(245, 63, 63, 0.2);
-    border-left-color: rgba(245, 63, 63, 0.2);
+    flex-shrink: 0;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
   }
 
   .detail__done--hover {

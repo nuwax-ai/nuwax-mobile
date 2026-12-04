@@ -3,6 +3,7 @@ package com.nuwax.diagnostics
 import android.content.Context
 import android.net.Uri
 import android.os.Build
+import android.os.Looper
 import android.os.Process
 import android.os.SystemClock
 import android.system.ErrnoException
@@ -40,6 +41,7 @@ object DiagnosticLogs {
     private val codeName = Regex("[A-Za-z0-9_.$<>-]{1,256}")
     private val customEvent = Regex("custom(?:_error)?\\.[A-Za-z][A-Za-z0-9_.-]{0,63}")
     private val pageRoute = Regex("/?(?:pages|subpackages)/[A-Za-z0-9_/-]{1,160}")
+    private val failedAllocation = Regex("^Failed to allocate a ([0-9]{1,18}) byte allocation(?: |$)")
 
     private val lock = Any()
     private val handlingCrash = ThreadLocal<Boolean>()
@@ -51,12 +53,14 @@ object DiagnosticLogs {
     private var crashSaved = false
     private var runtimeDay = ""
     private var appBuild = ""
+    private var appMetadata = ""
 
     @JvmStatic
     fun prepare(context: Context): Boolean = guarded {
         synchronized(lock) {
             if (!consentFile(context).isFile) return@guarded false
             installHandler(context.applicationContext)
+            cacheMetadata(context)
             prune(context, System.currentTimeMillis())
             true
         }
@@ -107,14 +111,14 @@ object DiagnosticLogs {
                     prune(context, now)
                     runtimeDay = day
                 }
-                if (appBuild.isEmpty()) appBuild = versionCode(context).toString()
+                cacheMetadata(context)
                 val current = File(directory, "runtime-$day-$appBuild.log")
                 if (current.length() >= RUNTIME_FILE_BYTES) {
                     val previous = File(directory, "runtime-$day-$appBuild-previous.log")
                     if (previous.exists() && !previous.delete()) return@guarded false
                     if (!current.renameTo(previous)) return@guarded false
                 }
-                if (!current.exists()) current.writeText(metadata(context) + "\n")
+                if (!current.exists()) current.writeText(appMetadata + "\n")
                 val code = if (status != 0) " status=$status" else ""
                 val location = if (page.isNotEmpty()) " route=$page" else ""
                 val values = if (measurements.isNotEmpty()) " $measurements" else ""
@@ -254,7 +258,7 @@ object DiagnosticLogs {
             } else {
                 handlingCrash.set(true)
                 try {
-                    saveCrash(context, error)
+                    saveCrash(context, thread, error)
                 } catch (_: Throwable) {
                     // Even a full disk or a damaged report must preserve normal crash handling.
                 } finally {
@@ -275,15 +279,18 @@ object DiagnosticLogs {
         else Process.killProcess(Process.myPid())
     }
 
-    private fun saveCrash(context: Context, error: Throwable) = synchronized(lock) {
+    private fun saveCrash(context: Context, thread: Thread, error: Throwable) = synchronized(lock) {
         if (crashSaved || !consentFile(context).isFile) return@synchronized
         val now = System.currentTimeMillis()
-        val recent = prune(context, now).filter { it.name.startsWith("crash-") }
-        recent.dropLast(MAX_CRASHES - 1).forEach { it.delete() }
+        // Startup and export also prune retained reports. Avoid sorting and deleting on a depleted heap.
+        if (error !is OutOfMemoryError) {
+            val recent = prune(context, now).filter { it.name.startsWith("crash-") }
+            recent.dropLast(MAX_CRASHES - 1).forEach { it.delete() }
+        }
         val file = AtomicFile(File(reportDirectory(context), "crash-$now-${Process.myPid()}.log"))
         val output = file.startWrite()
         try {
-            writeCrash(context, output, now, error)
+            writeCrash(context, output, now, thread, error)
             file.finishWrite(output)
             crashSaved = true
         } catch (failure: Throwable) {
@@ -292,13 +299,25 @@ object DiagnosticLogs {
         }
     }
 
-    private fun writeCrash(context: Context, output: OutputStream, instant: Long, error: Throwable) {
+    private fun writeCrash(context: Context, output: OutputStream, instant: Long, thread: Thread, error: Throwable) {
         val writer = output.bufferedWriter(Charsets.UTF_8)
         writer.appendLine("time=${timestamp(instant)} event=uncaught_exception")
-        writer.appendLine(metadata(context))
+        writer.appendLine(appMetadata.ifEmpty { "package=${context.packageName}\n${deviceMetadata()}" })
         val runtime = Runtime.getRuntime()
         val heapUsed = (runtime.totalMemory() - runtime.freeMemory()).coerceAtLeast(0)
-        writer.appendLine("crash_context java_heap_used_kb=${heapUsed / 1024} java_heap_limit_kb=${runtime.maxMemory() / 1024}")
+        val heapLimit = runtime.maxMemory()
+        val threadKind = when {
+            thread === Looper.getMainLooper()?.thread -> "main"
+            thread.name.startsWith("binder:", ignoreCase = true) -> "binder"
+            else -> "worker"
+        }
+        writer.append("crash_context thread=$threadKind java_heap_used_kb=${heapUsed / 1024} java_heap_limit_kb=${heapLimit / 1024}")
+        writer.append(" java_heap_available_kb=${(heapLimit - heapUsed).coerceAtLeast(0) / 1024}")
+        if (error is OutOfMemoryError) {
+            val bytes = error.message?.let { failedAllocation.find(it)?.groupValues?.get(1) }
+            if (bytes != null) writer.append(" oom_requested_bytes=$bytes")
+        }
+        writer.appendLine()
         var cause: Throwable? = error
         val seen = mutableListOf<Throwable>()
         while (cause != null && seen.size < MAX_CAUSES) {
@@ -324,18 +343,18 @@ object DiagnosticLogs {
 
     private fun safeName(value: String?): String = value?.takeIf { codeName.matches(it) } ?: "unknown"
 
-    private fun versionCode(context: Context): Long =
-        versionCode(context.packageManager.getPackageInfo(context.packageName, 0))
-
     @Suppress("DEPRECATION")
     private fun versionCode(info: android.content.pm.PackageInfo): Long =
         if (Build.VERSION.SDK_INT >= 28) info.longVersionCode else info.versionCode.toLong()
 
-    private fun metadata(context: Context): String {
+    private fun cacheMetadata(context: Context) {
+        if (appMetadata.isNotEmpty()) return
         val app = context.packageManager.getPackageInfo(context.packageName, 0)
-        return "package=${context.packageName} version=${app.versionName} build=${versionCode(app)}\n" +
-            "device=${Build.MANUFACTURER} ${Build.MODEL} android=${Build.VERSION.RELEASE}"
+        appBuild = versionCode(app).toString()
+        appMetadata = "package=${context.packageName} version=${app.versionName} build=$appBuild\n${deviceMetadata()}"
     }
+
+    private fun deviceMetadata(): String = "device=${Build.MANUFACTURER} ${Build.MODEL} android=${Build.VERSION.RELEASE}"
 
     private fun eventTimeFormat(): SimpleDateFormat =
         SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSSXXX", Locale.US)

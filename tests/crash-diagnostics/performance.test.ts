@@ -171,7 +171,17 @@ it("keeps only the committed bottom-tab change and separately times an active-ta
   now = 1060;
   await Promise.resolve();
   expect(fixture.record.mock.calls).toEqual([
-    ["tab_response", message, `from=${contacts} interaction=switch handler_ms=7 ui_commit_ms=37`],
-    ["tab_response", message, `from=${message} interaction=retap handler_ms=3 ui_commit_ms=15`],
+    ["tab_response", message, `from=${contacts} interaction=switch handler_ms=7 ui_commit_ms=37 queue_ms=0 coalesced=0`],
+    ["tab_response", message, `from=${message} interaction=retap handler_ms=3 ui_commit_ms=15 queue_ms=0 coalesced=0`],
   ]);
+});
+
+it("separates queue time from handler time for a coalesced tab switch", async () => {
+  const first = startDiagnosticTabResponse();
+  now = 1080;
+  finishDiagnosticTabResponse(first, message, contacts, () => contacts, 1075, 14);
+  now = 1100;
+  await Promise.resolve();
+  expect(fixture.record).toHaveBeenCalledWith("tab_response", contacts,
+    `from=${message} interaction=switch handler_ms=5 ui_commit_ms=100 queue_ms=75 coalesced=14`);
 });

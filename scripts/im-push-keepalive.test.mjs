@@ -12,6 +12,7 @@ const runtime = read('../uni_modules/nuwax-push-keepalive/utssdk/app-android/src
 const service = read('../uni_modules/nuwax-push-keepalive/utssdk/app-android/src/com/nuwax/pushkeepalive/PushKeepAliveService.kt');
 const headless = read('../uni_modules/nuwax-push-keepalive/utssdk/app-android/src/com/nuwax/pushkeepalive/ImHeadlessPush.kt');
 const bootstrap = read('../uni_modules/nuwax-push-keepalive/utssdk/app-android/src/com/nuwax/pushkeepalive/PushBootstrap.kt');
+const keepaliveConfig = read('../uni_modules/nuwax-push-keepalive/utssdk/app-android/config.json');
 function evaluate(source, globals) {
   const context = vm.createContext({ console: { log() {}, warn() {} }, ...globals });
   vm.runInContext(stripTypeScriptTypes(source.replace(/^import .*;?$/gm, '').replace(/^export /gm, '')), context);
@@ -44,7 +45,13 @@ test('DCloud receiver stays enabled and its action bridge is installed before Ge
   assert.match(runtime, /getGTCallBack/);
   assert.match(runtime, /setPushAction\(action\)/);
   assert.match(runtime, /ImHeadlessPush\.receive\(app, raw, null\)/);
-  assert.ok(bootstrap.indexOf('PushRuntime.installDCloudBridge') < bootstrap.indexOf('PushManager.getInstance().initialize'));
+  assert.ok(bootstrap.indexOf('PushRuntime.installDCloudBridge') < bootstrap.indexOf('initializeGetui'));
+  // 个推 SDK 由基座提供，编译期不能直接 import：HBuilderX 的依赖解析只认
+  // implementation 坐标，带闭包的 compileOnly 会被包成非法 Gradle 行。
+  assert.doesNotMatch(bootstrap, /^import com\.igexin/m);
+  assert.match(bootstrap, /private const val GETUI_PUSH_MANAGER = "com\.igexin\.sdk\.PushManager"/);
+  assert.match(bootstrap, /getMethod\("initialize", Context::class\.java\)/);
+  assert.deepEqual(JSON.parse(keepaliveConfig).dependencies, []);
   assert.match(service, /PushBootstrap\.request\(applicationContext\)/);
   const bind = client.slice(client.indexOf('export function bindImPushClient'), client.indexOf('/**\n * 取 cid 并上报'));
   assert.ok(bind.indexOf('preparePushReceiver()') < bind.indexOf('if (pushBound)'));

@@ -334,6 +334,28 @@ if (status.vendor != "none" || !status.manualSettingsRequired) return;
 
 桥接接口按本机 HBuilderX 5.34 / gtsdk 3.3.7.0 AAR 核对；升级 SDK 后需重新核对接口及点击行为。
 
+#### 依赖声明与编译期（2026-12-04）
+
+插件**不在** `utssdk/app-android/config.json` 里声明 `com.getui:gtsdk`，Kotlin 侧也不 `import com.igexin.*`。
+
+原因是 HBuilderX 编译 uts 插件的依赖解析只接受裸坐标：`out/index.js` 的
+`addPrefix = (t, e = "implementation") => t.includes(e) ? t : `${e} '${t}'``。任何
+`compileOnly(...) { exclude ... }` 或 `implementation(...) { transitive = false }` 这样的闭包写法，
+要么被包成非法 Gradle 行，要么在 `dependenciesFilePath` 的 `split(" ")[1]` 里只取到 `{`，
+依赖都进不了编译类路径，报 `error18 找不到名称 igexin / PushManager`。两种写法此前都试过，均无效。
+
+现在的做法：`PushBootstrap` 用反射调用
+`com.igexin.sdk.PushManager.getInstance().initialize(Context)`（签名见 gtsdk 3.3.7.0 AAR，
+`public static PushManager getInstance()` / `public void initialize(android.content.Context)`），
+与同插件 `ImHeadlessPush` 一致 —— 编译期零依赖，运行时从基座 uni-push 模块取类。
+`make base-android` 因此也不会把 gtsdk 二次打进基座，不会与 uni-push 自带的 `com.getui:gtc-dcloud` 重复类。
+
+升级 gtsdk 或 DCloud 的 uni-push 模块后，需重新核对上述两个方法签名；若 `initialize` 被改成
+`initialize(Context, PushEventListener)`，反射会静默失败，只能从 `Log.w("NuwaxPush", "getui init failed")` 看出。
+
+改动 `config.json` 后若 HBuilderX 仍报旧错误，清一次 uts 编译缓存
+（`unpackage/cache/uts_custom_android` 下对应模块目录，或 `--cleanCache true`）。
+
 ### 4.4 2026-11-25 三星真机结论
 
 | 验证项 | 结果 | 说明 |

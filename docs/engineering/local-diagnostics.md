@@ -82,7 +82,7 @@ const listDiagnostics = createListDiagnosticPerformance("/pages/example/example"
 | --- | --- |
 | `custom.perf.list_initial_data` | 消息、智联录和聊天首屏分别记录缓存与接口的首次结果。`list_instance` 区分同路由的页面实例，`rows` 是数据总数，`rendered_rows` 是首批提交给列表的行数。`source_ms` 是读取缓存或等待接口的时间，`prepare_ms` 是收到数据后的本地处理时间，`flush_ms` 是提交到 Vue 更新的时间，`ui_commit_ms` 是页面初始化到这次更新的总时间。 |
 | `custom.perf.list_scroll` | 一次采样输出一条汇总。按 `list_instance` 对应到首屏，包含平均、最大帧回调间隔以及达到 34 ms 的次数。用它排查可感知的停顿，实际渲染帧率需用设备工具测量。 |
-| `custom.perf.tab_response` | 底栏已统一记录来源与目标路由、切换或重按、点击处理 `handler_ms` 和 Vue 更新提交 `ui_commit_ms`。 |
+| `custom.perf.tab_response` | 记录已提交的底栏切换或双击定位未读。`from` 为来源路由，`queue_ms` 为合并密集点击时的等待，`handler_ms` 为切换处理时间，`ui_commit_ms` 为被采样输入到 Vue 更新提交的总时间，`coalesced` 为本次切换合并的其他待处理输入数。 |
 | `custom.perf.conversation_navigation` | `entry` 区分会话、联系人和团队。`stage` 区分发起跳转、拦截重复操作、重试、跳转成功和失败。`duration_ms` 从接收操作起算；日志不包含会话 ID 或目标 URL。 |
 | `custom.diagnostics.export.finished` | `status=1` 保存成功，`2` 用户取消，`3` 保存失败。`files` 为选中的原日志数量。 |
 
@@ -92,7 +92,7 @@ const listDiagnostics = createListDiagnosticPerformance("/pages/example/example"
 - 请求错误和部分重新登录原因。可结合前后路由、认证事件和数字状态码还原触发过程。
 - 系统可交付的原生崩溃，随独立的崩溃文件保存。业务只处理正常流程，原生崩溃由诊断模块捕获或从系统读取。日志包含设备型号、系统版本、App 版本和构建号，能关联到的崩溃前事件会附在堆栈之后。
 
-Android 的 Java/Kotlin 未捕获异常可在重启后导出，报告包含栈帧以及 Java 堆用量和上限。iOS 使用 MetricKit 读取系统后续交付的报告，保留异常类型、异常码和栈帧；定位源码行需要同一次构建中 UUID 匹配的 dSYM。鸿蒙使用 HiAppEvent，保留系统提供的进程内存、系统可用内存、进程存活时长、前后台及构建类型，并合并异常摘要和系统文件中经过筛选的栈帧。无线覆盖安装的时间需对照安装工具日志。强制结束进程等情况可能只有退出前已经写入的时间线。
+Android 的 Java/Kotlin 未捕获异常可在重启后导出，报告包含栈帧、线程类别、Java 堆用量、上限和剩余空间。系统异常说明包含申请字节数时，`OutOfMemoryError` 还会记录 `oom_requested_bytes`。iOS 使用 MetricKit 读取系统后续交付的报告，保留异常类型、异常码和栈帧；定位源码行需要同一次构建中 UUID 匹配的 dSYM。鸿蒙使用 HiAppEvent，保留系统提供的进程内存、系统可用内存、进程存活时长、前后台及构建类型，并合并异常摘要和系统文件中经过筛选的栈帧。无线覆盖安装的时间需对照安装工具日志。强制结束进程等情况可能只有退出前已经写入的时间线。
 
 Android 本地崩溃采集针对已安装处理器后发生的 Java/Kotlin 未捕获异常；C/C++ 原生崩溃、ANR、被系统杀进程和开启采集之前的崩溃不能按这条链路保证捕获。iOS/鸿蒙的系统崩溃报告是否交付及交付时间由系统决定，不能把空列表当作没有崩溃的证明。
 

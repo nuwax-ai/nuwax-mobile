@@ -22,6 +22,7 @@ function fixture() {
   let unmount = (): void => {};
   const watches: Array<() => void> = [];
   const selectMainTab = vi.fn((index: number) => { active.value = paths[index]; });
+  const record = vi.fn();
   const retap = vi.fn();
   const api = runInNewContext(compiled, {
     Date, setTimeout, clearTimeout, mainTabActivePath: active,
@@ -39,13 +40,12 @@ function fixture() {
     visibleMainTabPaths: () => paths,
     isAppInBackground: () => false,
     startDiagnosticTabResponse: () => Date.now(),
-    finishDiagnosticTabResponse: vi.fn(),
-    recordDiagnosticEvent: vi.fn(),
+    finishDiagnosticTabResponse: record,
     dispatchMainTabRetap: retap,
     selectMainTab,
   });
   return {
-    ...api, active, visible, selectMainTab, retap,
+    ...api, active, visible, selectMainTab, record, retap,
     flushWatchers: () => watches.forEach(run => run()),
     setStageFree: (value: boolean) => { stageFree = value; },
     unmount: () => unmount(),
@@ -73,6 +73,7 @@ it("coalesces a burst of alternating bottom-tab events and lands on the final ta
   vi.advanceTimersByTime(65);
   expect(tab.selectMainTab.mock.calls).toEqual([[1], [2]]);
   expect(tab.active.value).toBe(discovery);
+  expect(tab.record.mock.calls[1]).toEqual([10015, contacts, discovery, expect.any(Function), 10080, 1]);
 });
 
 it("cancels a pending switch when the active tab is requested again", () => {

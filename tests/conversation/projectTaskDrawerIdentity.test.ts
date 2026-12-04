@@ -59,11 +59,12 @@ describe("同号项目的抽屉操作定位", () => {
 
   it("折叠常规项目不会改变同号网站应用的展开状态", () => {
     const { groups, handlers } = setup();
-    handlers.toggleProjectExpand("NormalProject:3");
-    expect(groups.map(group => group.expanded)).toEqual([true, false]);
-    handlers.toggleProjectExpand("UserApp:3");
+    // 默认全部收起；只展开常规项目
     handlers.toggleProjectExpand("NormalProject:3");
     expect(groups.map(group => group.expanded)).toEqual([false, true]);
+    handlers.toggleProjectExpand("UserApp:3");
+    handlers.toggleProjectExpand("NormalProject:3");
+    expect(groups.map(group => group.expanded)).toEqual([true, false]);
   });
 
   it.each(["UserApp", "NormalProject"])("%s 的新建会话绑定自身类型、ID 和电脑", type => {

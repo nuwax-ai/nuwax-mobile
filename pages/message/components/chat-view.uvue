@@ -2889,9 +2889,35 @@
   let jumpLocating = false;
   let pageVisible = false;
   let pageDisposed = false;
+  let chatInitialized = false;
+  let chatReady = false;
   const pageSessionStamp = getImSessionStamp();
   function isChatCurrent(): boolean {
     return !pageDisposed && pageSessionStamp == getImSessionStamp();
+  }
+
+  const chatUiTimeouts = new Set<number>();
+
+  function scheduleChatUiTimeout(callback: () => void, delay: number): number {
+    if (!isChatCurrent()) return 0;
+    let timer = 0;
+    timer = setTimeout((): void => {
+      chatUiTimeouts.delete(timer);
+      if (isChatCurrent()) callback();
+    }, delay);
+    chatUiTimeouts.add(timer);
+    return timer;
+  }
+
+  function cancelChatUiTimeout(timer: number): void {
+    if (timer == 0) return;
+    clearTimeout(timer);
+    chatUiTimeouts.delete(timer);
+  }
+
+  function cancelChatUiTimeouts(): void {
+    chatUiTimeouts.forEach((timer: number): void => { clearTimeout(timer); });
+    chatUiTimeouts.clear();
   }
   const deferredMediaIds = new Set<string>();
   let settleTimer = 0;
@@ -8718,12 +8744,30 @@
   // App 端：页面内 downloadFile 薄封装（与 fetchAuthProtectedFileDisplayUrl 同鉴权头），
   // 额外拿 DownloadTask.onProgressUpdate 驱动占位卡百分比
   // #ifdef APP
+  const chatVideoDownloads = new Set<() => void>();
+
   function fetchChatVideoProtectedUrl(
     url: string,
     onProgress: ((percent: number) => void) | null,
   ): Promise<string> {
     return new Promise<string>((resolve, reject) => {
+      if (!isChatCurrent()) {
+        reject(new Error("chat closed"));
+        return;
+      }
       const fetchUrl = resolveAuthProtectedFileFetchUrl(url);
+      let download: DownloadTask | null = null;
+      let completed = false;
+      const cancel = (): void => {
+        if (completed) return;
+        completed = true;
+        // Native abort may not invoke fail during page destruction, so settle the page-owned promise here.
+        reject(new Error("chat closed"));
+        const pending = download;
+        if (pending != null) {
+          try { pending.abort(); } catch (_error) {}
+        }
+      };
       const task = uni.downloadFile({
         url: fetchUrl,
         header: buildAuthProtectedFileHeaders(),
@@ -8737,12 +8781,18 @@
           reject(new Error(translateFn("Mobile.Error.downloadStatus", objectI18nParams({ status: res.statusCode }), "")));
         },
         fail: (err) => {
-          console.error(`[ChatVideo] downloadFile fail url=${fetchUrl}`, err);
+          if (isChatCurrent()) console.error(`[ChatVideo] downloadFile fail url=${fetchUrl}`, err);
           reject(new Error(err.errMsg != null ? err.errMsg : "download fail"));
         },
+        complete: () => {
+          completed = true;
+          chatVideoDownloads.delete(cancel);
+        },
       });
+      download = task;
+      if (!completed) chatVideoDownloads.add(cancel);
       task.onProgressUpdate((res) => {
-        if (onProgress != null) {
+        if (isChatCurrent() && onProgress != null) {
           onProgress(res.progress);
         }
       });
@@ -8846,9 +8896,9 @@
       // Android 原地属性变更不触发行重渲：整表重建调度出首帧（同下方图片回填）
       scheduleChatMediaRefresh();
     } catch (_e) {
-      console.error(`[ChatVideo] 预载失败 msgId=${msgId} url=${url}`);
+      if (isChatCurrent()) console.error(`[ChatVideo] 预载失败 msgId=${msgId} url=${url}`);
     } finally {
-      if (videoLoadingId.value == msgId) {
+      if (isChatCurrent() && videoLoadingId.value == msgId) {
         videoLoadingId.value = "";
         videoLoadPercent.value = -1;
       }
@@ -8881,6 +8931,10 @@
 
   /** 卸载释放：H5 blob 统一 revoke、缓存表清空（对齐 releaseChatImages）。 */
   function releaseChatVideos(): void {
+    // #ifdef APP
+    chatVideoDownloads.forEach((cancel: () => void): void => { cancel(); });
+    chatVideoDownloads.clear();
+    // #endif
     chatVideoUrls.forEach((url) => {
       releaseDisplayImageUrl(url);
     });
@@ -8997,8 +9051,8 @@
   const harmonyAvaLoadedIds = new Set<string>();
   /** 超时仍未 load 的行（msgId）：收口成默认头像，先留白不能变成永久空框 */
   const harmonyAvaTimeoutIds = new Set<string>();
-  /** 已挂过 6s 兜底计时器的行，防重复计时 */
-  const harmonyAvaLoadWatchIds = new Set<string>();
+  /** 行头像未加载时的兜底计时器，加载成功或卸载时撤销。 */
+  const harmonyAvaLoadWatchTimers = new Map<string, number>();
   /** 进页 2s 后一律放行真图可见：@load 万一不回调也不能把真图永远摁在 opacity 0
    *  （放行后真图仍按自身加载时机出现，只是不再有淡入） */
   const harmonyAvaRevealAll = ref<boolean>(false);
@@ -9007,7 +9061,7 @@
   /** 60ms 合并刷渲染：逐行 bump tick 会把整表重渲 N 次（页面局部渲染原则） */
   function scheduleHarmonyAvaFlush(): void {
     if (harmonyAvaFlushTimer != 0) return;
-    harmonyAvaFlushTimer = setTimeout((): void => {
+    harmonyAvaFlushTimer = scheduleChatUiTimeout((): void => {
       harmonyAvaFlushTimer = 0;
       avatarResolveTick.value = avatarResolveTick.value + 1;
     }, 60);
@@ -9031,22 +9085,24 @@
   /** 行落地起 6s 内没有任何 @load → 收口默认头像（滑历史/进页都覆盖） */
   function scheduleHarmonyAvaLoadWatch(msg: ImMsgRow): void {
     const id = msg.msgId;
-    if (harmonyAvaLoadWatchIds.has(id)) return;
-    harmonyAvaLoadWatchIds.add(id);
-    setTimeout((): void => {
-      if (!isChatCurrent()) return;
-      if (harmonyAvaLoadedIds.has(id)) return;
+    if (harmonyAvaLoadWatchTimers.has(id) || harmonyAvaLoadedIds.has(id) || harmonyAvaTimeoutIds.has(id)) return;
+    const timer = scheduleChatUiTimeout((): void => {
+      harmonyAvaLoadWatchTimers.delete(id);
       if (harmonyAvaRawOf(msg).length == 0) return;
-      if (harmonyAvaTimeoutIds.has(id)) return;
       harmonyAvaTimeoutIds.add(id);
       scheduleHarmonyAvaFlush();
     }, 6000);
+    if (timer != 0) harmonyAvaLoadWatchTimers.set(id, timer);
   }
 
   /** 节点 @load：记录已加载（驱动真图淡入）并撤销超时收口。 */
   function handleHarmonyAvatarLoad(msg: ImMsgRow): void {
+    if (!isChatCurrent()) return;
     const id = msg.msgId;
     if (harmonyAvaLoadedIds.has(id)) return;
+    const timer = harmonyAvaLoadWatchTimers.get(id);
+    if (timer != null) cancelChatUiTimeout(timer);
+    harmonyAvaLoadWatchTimers.delete(id);
     harmonyAvaLoadedIds.add(id);
     harmonyAvaTimeoutIds.delete(id);
     scheduleHarmonyAvaFlush();
@@ -9062,7 +9118,7 @@
   function commitHarmonyAvatarBackfill(url: string, resolved: string, waitTick: number): void {
     if (!isChatCurrent() || avatarDisplayCache.has(url)) return;
     if (chatScrolling.value == true && waitTick < 40) {
-      setTimeout((): void => {
+      scheduleChatUiTimeout((): void => {
         commitHarmonyAvatarBackfill(url, resolved, waitTick + 1);
       }, 120);
       return;
@@ -9081,7 +9137,7 @@
     //   字母兜底且无回退链＝头像永远出不来；受保护地址走 Bearer 换 temp 文件
     //   （裁圆由 chat-ava-clip 容器兜底，同消息列表）。
     // #ifdef H5 || WEB || APP-HARMONY
-    if (url.length == 0) return;
+    if (!isChatCurrent() || url.length == 0) return;
     // #ifdef APP-HARMONY
     // 鸿蒙只解析「带不上鉴权」的地址：受保护 /api/f/ + 同源 /api/ 路径（用户头像
     // /api/user/avatar/… 实测直连必空白且无 @error，见 isHarmonyAvatarNeedsFetch）。
@@ -9096,7 +9152,7 @@
     // 看门狗：鸿蒙 downloadFile 偶发 success/fail 都不回调，promise 悬挂会让该地址永久
     // 空白（无缓存、无 @load 也无 @error，2026-10-27 探针实锤）：
     // 3s 未回调按失败处理，走同一套退避重试。
-    const avatarWatchdogTimer = setTimeout((): void => {
+    const avatarWatchdogTimer = scheduleChatUiTimeout((): void => {
       if (!isChatCurrent() || !avatarRequests.has(url)) return;
       avatarRequests.delete(url);
       const wPrev = avatarResolveRetries.get(url);
@@ -9104,7 +9160,7 @@
       if (wTries < AVATAR_RESOLVE_MAX_RETRIES) {
         avatarResolveRetries.set(url, wTries + 1);
         avatarAttemptedUrls.delete(url);
-        setTimeout((): void => {
+        scheduleChatUiTimeout((): void => {
           if (!isChatCurrent() || avatarDisplayCache.has(url)) return;
           resolveChatAvatarUrl(url);
         }, 400 * (wTries + 1));
@@ -9130,10 +9186,14 @@
     // #endif
     avatarResolveTask
       .then((resolved: string) => {
-        avatarRequests.delete(url);
         // #ifdef APP-HARMONY
-        clearTimeout(avatarWatchdogTimer);
+        cancelChatUiTimeout(avatarWatchdogTimer);
         // #endif
+        if (!isChatCurrent()) {
+          if (resolved.startsWith("blob:")) releaseDisplayImageUrl(resolved);
+          return;
+        }
+        avatarRequests.delete(url);
         // 普通地址 / 解析失败回退：保持原地址直连（真机可用，H5 交 @error 兜底字母头像）。
         // 受保护地址回退原址＝本轮解析失败（鸿蒙原址绑不上），退避重试——鸿蒙进页/滑动
         // 会并发出十几个头像下载，个别失败很常见，一次抖动不该整场停在字母兜底。
@@ -9143,7 +9203,7 @@
           if (tries < AVATAR_RESOLVE_MAX_RETRIES) {
             avatarResolveRetries.set(url, tries + 1);
             avatarAttemptedUrls.delete(url);
-            setTimeout((): void => {
+            scheduleChatUiTimeout((): void => {
               if (!isChatCurrent() || avatarDisplayCache.has(url)) return;
               resolveChatAvatarUrl(url);
             }, 400 * (tries + 1));
@@ -9156,16 +9216,11 @@
           }
           return;
         }
-        if (!isChatCurrent()) {
-          // 会话已切换：blob 立即回收防泄漏（缓存随 releaseChatImages 清空）
-          if (resolved.startsWith("blob:")) releaseDisplayImageUrl(resolved);
-          return;
-        }
         if (resolved.startsWith("blob:")) avatarBlobUrls.add(resolved);
         avatarResolveRetries.delete(url);
         // #ifdef APP-HARMONY
         // 鸿蒙挂节点时机见 commitHarmonyAvatarBackfill：独立定时器帧起手 + 滚动停稳。
-        setTimeout((): void => {
+        scheduleChatUiTimeout((): void => {
           commitHarmonyAvatarBackfill(url, resolved, 0);
         }, 60);
         // #endif
@@ -9175,17 +9230,18 @@
         // #endif
       })
       .catch((_e: any | null) => {
-        avatarRequests.delete(url);
         // #ifdef APP-HARMONY
-        clearTimeout(avatarWatchdogTimer);
+        cancelChatUiTimeout(avatarWatchdogTimer);
         // #endif
+        if (!isChatCurrent()) return;
+        avatarRequests.delete(url);
         // resolveDisplayImageUrl 内部已兜底回退原地址；异常路径同样按失败退避重试
         const prevTries = avatarResolveRetries.get(url);
         const tries: number = prevTries == null ? 0 : prevTries;
         if (tries < AVATAR_RESOLVE_MAX_RETRIES) {
           avatarResolveRetries.set(url, tries + 1);
           avatarAttemptedUrls.delete(url);
-          setTimeout((): void => {
+          scheduleChatUiTimeout((): void => {
             if (!isChatCurrent() || avatarDisplayCache.has(url)) return;
             resolveChatAvatarUrl(url);
           }, 400 * (tries + 1));
@@ -9221,8 +9277,11 @@
     harmonyAvaHeldIds.clear();
     harmonyAvaLoadedIds.clear();
     harmonyAvaTimeoutIds.clear();
-    harmonyAvaLoadWatchIds.clear();
-    harmonyAvaSettleTick.value = harmonyAvaSettleTick.value + 1;
+    harmonyAvaLoadWatchTimers.forEach((timer: number): void => { cancelChatUiTimeout(timer); });
+    harmonyAvaLoadWatchTimers.clear();
+    cancelChatUiTimeout(harmonyAvaFlushTimer);
+    harmonyAvaFlushTimer = 0;
+    if (!pageDisposed) harmonyAvaSettleTick.value = harmonyAvaSettleTick.value + 1;
     // #endif
   }
 
@@ -11595,6 +11654,7 @@
   const avaFadeOn = ref(false);
   /** 首帧渲染完成（onReady 兑现）时调用：放页签内容/真图、并释放 initHistory 落首屏。 */
   let harmonyFirstPaintResolve: (() => void) | null = null;
+  let harmonyFirstPaintTimer = 0;
 
   /** 首帧渲染完成信号。Promise 提前建好（只建一次），wait 方 await 即可；已兑现后
    *  再 wait 也立即返回，故 handleRetry 等后置调用无需特殊处理。 */
@@ -11605,6 +11665,8 @@
   });
 
   function notifyHarmonyFirstPaint(): void {
+    cancelChatUiTimeout(harmonyFirstPaintTimer);
+    harmonyFirstPaintTimer = 0;
     const resolveFn = harmonyFirstPaintResolve;
     harmonyFirstPaintResolve = null;
     if (resolveFn != null) {
@@ -11619,7 +11681,8 @@
   // 看门狗：onReady 是页面必发事件，这里只防极端情况（页面异常/onReady 丢失）下
   // 页签内容缺失、initHistory 永久挂起导致空白页——到点强制放行，退化成「图标可能
   // 不显示」而非白屏。
-  setTimeout(() => {
+  harmonyFirstPaintTimer = scheduleChatUiTimeout((): void => {
+    harmonyFirstPaintTimer = 0;
     harmonyImgOn.value = true;
     avaFadeOn.value = true;
     notifyHarmonyFirstPaint();
@@ -14053,7 +14116,7 @@
     if (tries <= 1) {
       return;
     }
-    setTimeout((): void => {
+    scheduleChatUiTimeout((): void => {
       centerAndroidInputGravityWithRetry(tries - 1);
     }, 120);
     // #endif
@@ -14069,7 +14132,7 @@
     if (times <= 1) {
       return;
     }
-    setTimeout((): void => {
+    scheduleChatUiTimeout((): void => {
       sweepAndroidInputGravity(times - 1);
     }, 240);
     // #endif
@@ -16045,7 +16108,12 @@
   }
 
   const onImSessionCleared = (_payload: any): void => {
+    cancelChatUiTimeouts();
+    // #ifdef APP-HARMONY
+    notifyHarmonyFirstPaint();
+    // #endif
     releaseChatImages();
+    releaseChatVideos();
     messages.value = [];
     readInfos.value = [];
     deferredMediaIds.clear();
@@ -16098,6 +16166,9 @@
     // 手势已断，识别结果晚到经 onLiveResult 仍会重开 editing。仅发语音在途上传不中断
     // 行照发；voiceAudioSending 防重随 editing 一并保留（上传完成路径自行收口）。
     stopVoiceWaveTimer();
+    if (toolPressedTimer != 0) clearTimeout(toolPressedTimer);
+    toolPressedTimer = 0;
+    toolPressedKey.value = "";
     if (voiceStage.value != "editing") {
       voiceStage.value = "idle";
       recordWillCancel.value = false;
@@ -16150,6 +16221,8 @@
   }
 
   function initFromOptions(options: any): void {
+    if (!isChatCurrent() || chatInitialized) return;
+    chatInitialized = true;
     historyDiagnostics.start();
     convId.value = readOption(options, "convId");
     pullEntryDialog = readOption(options, "pullEntry") == "1";
@@ -16410,7 +16483,16 @@
   }
 
   function onPageUnload(): void {
+    if (pageDisposed) return;
+    pageDisposed = true;
+    pageVisible = false;
+    cancelChatUiTimeouts();
+    // #ifdef APP-HARMONY
+    notifyHarmonyFirstPaint();
+    // #endif
     historyDiagnostics.dispose();
+    if (!chatInitialized) return;
+    stopAgentGuidePromptRotation();
     // #ifdef APP-ANDROID
     cancelAndroidChatVideoInlineLayout();
     // #endif
@@ -16462,12 +16544,10 @@
       disposeWebPasteObserver = null;
     }
     // #endif
-    pageDisposed = true;
     releaseChatImages();
     releaseChatVideos();
     // onUnload 时原生退场动画可能仍在绘制本页；保留最后一帧数据，
     // 随页面实例销毁回收，避免清空数组触发“暂无聊天消息”闪烁。
-    pageVisible = false;
     readStatusSeq += 1;
     cancelSettle();
     deferredMediaIds.clear();
@@ -16577,6 +16657,7 @@
   // 首次 onShow 与 onLoad 的首屏拉取重合，跳过避免重复请求（message.uvue 同款惯用法）
   let chatHasShownOnce = false;
   function onPageShow(): void {
+    if (!isChatCurrent() || !chatInitialized) return;
     pageVisible = true;
     // 会议子页的广播可能早于服务端状态对读可见；回到聊天页再补发一次，
     // 让仍挂载的会议邀请卡片立即重查并切成“已结束/已取消”。
@@ -16689,6 +16770,7 @@
   }
 
   function onPageHide(): void {
+    if (pageDisposed || !pageVisible) return;
     // #ifdef APP-ANDROID
     cancelAndroidChatVideoInlineLayout();
     // #endif
@@ -16752,11 +16834,13 @@
   }
 
   function onPageReady(): void {
+    if (!isChatCurrent() || !chatInitialized || chatReady) return;
+    chatReady = true;
     // 二次刷新底部安全区（iOS 首帧前 safeAreaInsets 可能为 0）
     safeBottomPx.value = readSafeBottomPx();
     // 进页静默窗：等首帧布局（含鸿蒙上晚一拍才落地的内联样式）稳定后再放开让位过渡，
     // 否则 dock 底距会从 0 缓动到终值 —— 「工具栏先贴底、再上跳一个安全距离」
-    setTimeout((): void => {
+    scheduleChatUiTimeout((): void => {
       dockEntrySettled.value = true;
     }, 400);
     // #ifdef APP-HARMONY
@@ -16765,10 +16849,10 @@
     notifyHarmonyFirstPaint();
     harmonyImgOn.value = true;
     // 挂载后一拍再开淡入：真图节点先挂稳，class 变更走 transition（见 avaFadeOn）
-    setTimeout(() => {
+    scheduleChatUiTimeout((): void => {
       avaFadeOn.value = true;
     }, 80);
-    setTimeout((): void => {
+    scheduleChatUiTimeout((): void => {
       // 兜底放行：@load 不回调时真图也得能显出来（见 harmonyAvaRevealAll）
       if (harmonyAvaRevealAll.value != true) harmonyAvaRevealAll.value = true;
     }, 2000);
@@ -16783,6 +16867,11 @@
     });
     // #endif
   }
+
+  onUnmounted((): void => {
+    onPageHide();
+    onPageUnload();
+  });
 
   // ===== 组件对外接口（页面壳与 tab-shell 转发生命周期）=====
   defineExpose({

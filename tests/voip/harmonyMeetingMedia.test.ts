@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { RoomEvent, Track } from 'livekit-client';
 import {
-  createMeetingMedia, meetingGridGeometry, meetingStageLayout, meetingVideoUsesContain,
+  createMeetingMedia, meetingGridCell, meetingGridGeometry, meetingStageLayout, meetingVideoUsesContain,
 } from '../../scripts/meeting-harmony/room.mjs';
 
 const rooms = vi.hoisted(() => [] as MockRoom[]);
@@ -69,21 +69,29 @@ describe('Harmony LiveKit room', () => {
     const page = readFileSync(new URL('../../scripts/meeting-harmony/media.html', import.meta.url), 'utf8');
     expect(page).toContain('video { position: absolute; inset: 0;');
     expect(page).toContain('object-fit: cover !important;');
-    expect(page).toContain('video.desktop-camera, video.screen-share { object-fit: contain !important; }');
+    expect(page).toContain('video.screen-share { object-fit: contain !important; }');
+    expect(page).not.toContain('video.desktop-camera, video.screen-share');
+    expect(page).toContain('#cameras > figure.speaking::after');
     expect(page).toContain('#cameras > figure { height: 100%; }');
     expect(meetingVideoUsesContain('tenant:user:android', Track.Source.Camera)).toBe(false);
     expect(meetingVideoUsesContain('tenant:user:ios', Track.Source.Camera)).toBe(false);
     expect(meetingVideoUsesContain('tenant:user:harmony', Track.Source.Camera)).toBe(false);
-    expect(meetingVideoUsesContain('tenant:user:web', Track.Source.Camera)).toBe(true);
+    expect(meetingVideoUsesContain('tenant:user:web', Track.Source.Camera)).toBe(false);
     expect(meetingVideoUsesContain('tenant:user:android', Track.Source.ScreenShare)).toBe(true);
   });
 
-  it('matches the native mobile grid geometry for two through nine participants', () => {
+  it('uses one column for two people and at most two columns afterwards', () => {
     expect(meetingGridGeometry(2, 1)).toEqual({ columns: 1, rows: 2 });
     expect(meetingGridGeometry(3, 2)).toEqual({ columns: 2, rows: 2 });
     expect(meetingGridGeometry(4, 2)).toEqual({ columns: 2, rows: 2 });
-    expect(meetingGridGeometry(5, 3)).toEqual({ columns: 3, rows: 2 });
-    expect(meetingGridGeometry(9, 3)).toEqual({ columns: 3, rows: 3 });
+    expect(meetingGridGeometry(5, 2)).toEqual({ columns: 2, rows: 3 });
+    expect(meetingGridGeometry(5, 3)).toEqual({ columns: 2, rows: 3 });
+    expect(meetingGridGeometry(6, 3)).toEqual({ columns: 2, rows: 3 });
+  });
+
+  it('centers incomplete final grid rows', () => {
+    expect(meetingGridCell(3, 2, 2)).toEqual({ row: 2, column: 2, span: 2 });
+    expect(meetingGridCell(5, 2, 4)).toEqual({ row: 3, column: 2, span: 2 });
   });
 
   it('keeps inline participant avatars in the ArkWeb layout without allowing remote image requests', () => {

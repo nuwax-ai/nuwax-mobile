@@ -268,6 +268,7 @@
   import { SUCCESS_CODE } from "@/constants/codes.constants";
   import { apiResCode, apiResData } from "@/utils/apiResponse";
   import { getCachedMyInfo, setCachedMyInfo } from "@/utils/im/myInfoCache";
+  import { imAvatarDisplayUrl, resolveImAvatarDisplay } from "@/utils/imAvatarDisplay";
   import {
     TodoAssignee,
     getTodoAssigneeGroupConvId,
@@ -279,11 +280,16 @@
 
   /** 群列表单页条数。 */
   const GROUP_PAGE_SIZE = 200;
+  /** 头像展示尺寸（rpx 提示）：列表 40px / 已选 44px，取 80 供 SVG 按尺寸出图。 */
+  const AVATAR_DISPLAY_SIZE = 80;
 
   class TodoCandidate {
     userId: string = "";
     name: string = "";
+    /** 已解析的展示地址（受保护 /api/f/、相对路径、远程 SVG 由 resolveImAvatarDisplay 处理）。 */
     avatar: string = "";
+    /** 接口原始头像地址：草稿等跨页数据必须存它，勿把 blob:/data: 展示地址带出去。 */
+    avatarRaw: string = "";
     picked: boolean = false;
     self: boolean = false;
     /** true 时 userId 是群会话 ID，仅作入口，不作为负责人写入。 */
@@ -416,10 +422,33 @@
     item.userId = source.userId;
     item.name = source.name;
     item.avatar = avatar;
+    item.avatarRaw = source.avatarRaw;
     item.picked = picked;
     item.self = source.self;
     item.group = source.group;
     return item;
+  }
+
+  /**
+   * 批量解析头像展示地址（对齐智联录「我自己」置顶行 / 其它选人页的管线）。
+   * 受保护 /api/f/、站点根相对路径、远程 SVG 直连 <image> 都会失败，必须经
+   * resolveDisplayImageUrl 换成可展示地址；Android/iOS 普通直链为透传。
+   * ★rows 须取自 ref 数组（响应式代理实例），异步写回才会触发渲染刷新。
+   */
+  function resolveCandidateAvatars(rows: TodoCandidate[]): void {
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i];
+      const raw = row.avatarRaw;
+      if (raw.length == 0) {
+        continue;
+      }
+      resolveImAvatarDisplay(raw, AVATAR_DISPLAY_SIZE).then((resolved: string) => {
+        // resolved == raw 表示透传/解析失败（含负缓存），别再绑回去反复触发 @error
+        if (resolved != raw && resolved != row.avatar) {
+          row.avatar = resolved;
+        }
+      });
+    }
   }
 
   function findCandidatePerson(userId: string): TodoCandidate | null {
@@ -441,7 +470,9 @@
       const item = new TodoAssignee();
       item.userId = list[i].userId;
       item.name = list[i].name;
-      item.avatar = list[i].avatar;
+      // 草稿存接口原始地址：已解析的展示地址可能是 blob:/data: 或本页临时文件，
+      // 跨页（新建弹层/详情页）不可复用。
+      item.avatar = list[i].avatarRaw.length > 0 ? list[i].avatarRaw : list[i].avatar;
       item.group = false;
       item.self = list[i].self || (myId.length > 0 && list[i].userId == myId);
       next.push(item);
@@ -478,6 +509,7 @@
       }
     }
     selectedPeople.value = nextSelected;
+    resolveCandidateAvatars(selectedPeople.value);
     publishSelectedPeople();
 
     const nextCandidates: TodoCandidate[] = [];
@@ -487,6 +519,7 @@
       nextCandidates.push(copyCandidate(catalog[i], same ? picked : catalog[i].picked, catalog[i].avatar));
     }
     candidates.value = nextCandidates;
+    resolveCandidateAvatars(candidates.value);
   }
 
   /** 从已选列表删除某人，并同步联系人勾选。 */
@@ -793,7 +826,9 @@
     const item = new TodoCandidate();
     item.userId = userId;
     item.name = name.length > 0 ? name : userId;
-    item.avatar = avatar;
+    item.avatarRaw = avatar;
+    // 首帧先给可同步展示的地址（普通直链立即上屏；受保护地址 H5/鸿蒙先置空，等异步解析）
+    item.avatar = imAvatarDisplayUrl(avatar, AVATAR_DISPLAY_SIZE);
     item.group = group;
     item.self = self;
     item.picked = group ? false : includesSelected(userId, false);
@@ -850,7 +885,8 @@
     const item = new TodoCandidate();
     item.userId = userId;
     item.name = displayName.length > 0 ? displayName : t("Mobile.Message.selfChatTitle");
-    item.avatar = avatar;
+    item.avatarRaw = avatar;
+    item.avatar = imAvatarDisplayUrl(avatar, AVATAR_DISPLAY_SIZE);
     item.self = true;
     item.group = false;
     item.picked = includesSelected(userId, false);
@@ -938,6 +974,7 @@
         normalized.push(copyCandidate(next[i], includesSelected(next[i].userId, false), next[i].avatar));
       }
       groupPickMembers.value = normalized;
+      resolveCandidateAvatars(groupPickMembers.value);
     } catch (_e) {
       if (token == groupPickToken) {
         groupPickFailed.value = true;
@@ -988,6 +1025,7 @@
       item.userId = members[i].userId;
       item.name = members[i].name;
       item.avatar = members[i].avatar;
+      item.avatarRaw = members[i].avatarRaw;
       item.self = members[i].self || (myId.length > 0 && members[i].userId == myId);
       item.group = false;
       item.picked = true;
@@ -995,6 +1033,7 @@
     }
 
     selectedPeople.value = nextSelected;
+    resolveCandidateAvatars(selectedPeople.value);
     publishSelectedPeople();
 
     const nextCandidates: TodoCandidate[] = [];
@@ -1008,6 +1047,7 @@
       nextCandidates.push(copyCandidate(row, includesSelected(row.userId, false), row.avatar));
     }
     candidates.value = nextCandidates;
+    resolveCandidateAvatars(candidates.value);
   }
 
   function closeGroupPick(): void {
@@ -1107,6 +1147,7 @@
       }
       syncCandidatesWithSelection(next);
       candidates.value = next;
+      resolveCandidateAvatars(candidates.value);
       loadFailed.value = records == null && !groupsOk;
     } catch (_e) {
       if (token == loadToken) {
@@ -1172,6 +1213,7 @@
       }
       syncCandidatesWithSelection(next);
       candidates.value = next;
+      resolveCandidateAvatars(candidates.value);
       loadFailed.value = !groupsOk && !contactsOk;
     } catch (_e) {
       if (token == loadToken) {

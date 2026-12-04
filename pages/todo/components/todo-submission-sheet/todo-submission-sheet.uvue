@@ -1,0 +1,1196 @@
+<template>
+  <!-- 修改附件与补充说明：创建者改事件级 / 参与人改自己份额 -->
+  <uni-modal-popup
+    ref="popupRef"
+    position="bottom"
+    height="auto"
+    :show-header="false"
+    :body-scroll="false"
+    :mask-click="true"
+    :round="true"
+    :close-on-slide-down="false"
+    :z-index="1500"
+  >
+    <view class="sheet">
+      <view class="sheet__head">
+        <text class="sheet__head-title">{{ t("Mobile.Discover.todoEditSubmissionTitle") }}</text>
+        <view class="sheet__close" @click="close">
+          <svg-icon name="icon-X" size="18" unit="px" color="#1f2329" />
+        </view>
+      </view>
+      <scroll-view class="sheet__scroll" direction="vertical" :show-scrollbar="false" :style="scrollStyle">
+        <text class="sheet__title">{{ title }}</text>
+        <text v-if="assigneeLine.length > 0" class="sheet__line">{{ assigneeLine }}</text>
+
+        <view v-if="showEventOption()" class="sheet__option sheet__option--first" :class="eventClass()" @click="selectEvent">
+          <view class="sheet__radio" :class="eventSelected ? 'sheet__radio--on' : ''">
+            <view v-if="eventSelected" class="sheet__radio-dot"></view>
+          </view>
+          <view class="sheet__option-copy">
+            <text class="sheet__option-title">{{ t("Mobile.Discover.todoEditSubmissionEvent") }}</text>
+            <text class="sheet__option-desc">{{ t("Mobile.Discover.todoEditSubmissionEventHint") }}</text>
+          </view>
+        </view>
+        <view v-if="showOwnOption()" class="sheet__option" :class="ownClass()" @click="selectOwn">
+          <view class="sheet__radio" :class="eventSelected ? '' : 'sheet__radio--on'">
+            <view v-if="!eventSelected" class="sheet__radio-dot"></view>
+          </view>
+          <view class="sheet__option-copy">
+            <text class="sheet__option-title">{{ t("Mobile.Discover.todoEditSubmissionMine") }}</text>
+            <text class="sheet__option-desc">{{ t("Mobile.Discover.todoEditSubmissionMineHint") }}</text>
+          </view>
+        </view>
+
+        <view class="sheet__label-row">
+          <text class="sheet__label">{{ t("Mobile.Discover.todoCompleteAttach") }}</text>
+          <text class="sheet__optional">{{ t("Mobile.Discover.todoCompleteOptional") }}</text>
+        </view>
+        <view class="sheet__files">
+          <view v-for="(file, index) in files" :key="index" class="sheet__tile" :class="tileEndClass(index)">
+            <view class="sheet__card" :class="file.failed ? 'sheet__card--failed' : ''">
+              <view class="sheet__file-icon">
+                <view :class="file.icon == 'icon-a-Filetext' ? 'sheet__file-shift' : ''">
+                  <svg-icon :name="file.icon" size="28" unit="px" color="#5b4dff" />
+                </view>
+              </view>
+              <text class="sheet__card-name" :class="file.failed ? 'sheet__card-name--short' : 'text-ellipsis-2'">{{ shortName(file.name) }}</text>
+              <text v-if="file.failed" class="sheet__card-fail">{{ t("Mobile.Discover.todoUploadFailed") }}</text>
+              <view v-if="file.uploading" class="sheet__card-mask">
+                <chat-staged-spinner />
+              </view>
+            </view>
+            <view class="sheet__card-remove" @click.stop="removeFile(index)">
+              <view class="sheet__x">
+                <view class="sheet__x-bar sheet__x-bar--a"></view>
+                <view class="sheet__x-bar sheet__x-bar--b"></view>
+              </view>
+            </view>
+          </view>
+          <view class="sheet__tile" :class="tileEndClass(files.length)">
+            <view class="sheet__add" @click="pickFile">
+              <svg-icon name="icon-Plus" size="22" unit="px" color="#8f959e" />
+            </view>
+          </view>
+        </view>
+
+        <view class="sheet__label-row">
+          <text class="sheet__label">{{ t("Mobile.Discover.todoCompleteRemark") }}</text>
+          <text class="sheet__optional">{{ t("Mobile.Discover.todoCompleteOptional") }}</text>
+        </view>
+        <textarea
+          class="sheet__input"
+          v-model="remark"
+          :maxlength="500"
+          :placeholder="t('Mobile.Discover.todoCompleteRemarkPlaceholder')"
+          placeholder-style="color: #c9cdd4; font-size: 14px;"
+        />
+      </scroll-view>
+      <view class="sheet__foot" :style="footStyle">
+        <view class="sheet__done" :class="doneClass()" :hover-class="doneHover()" @click="confirm">
+          <view v-if="submitting" class="sheet__spin" :style="spinStyle"></view>
+          <text class="sheet__done-text" :class="fileUploading() ? 'sheet__done-text--wait' : ''">{{ doneText() }}</text>
+        </view>
+      </view>
+    </view>
+  </uni-modal-popup>
+</template>
+
+<script setup lang="uts">
+  import { computed, onUnmounted, ref, type ComponentPublicInstance } from "vue";
+  import { emptyI18nParams, t as translateFn } from "@/utils/i18n";
+  import { SUCCESS_CODE } from "@/constants/codes.constants";
+  import { apiErrorMessage, apiResCode, apiResMessage } from "@/utils/apiResponse";
+  import {
+    apiCalendarAttachmentDelete,
+    apiCalendarAttachmentUpload,
+    apiCalendarCompleteSubmission,
+    apiCalendarParticipantSubmission,
+  } from "@/servers/calendar/calendar.uts";
+  import { CalendarSubmissionUpdateReq } from "@/types/interfaces/calendar";
+  import { getSafeAreaBottom } from "@/utils/system.uts";
+  import ChatStagedSpinner from "@/components/chat-staged-spinner/chat-staged-spinner.uvue";
+  import { shortTodoFileName, todoFileIcon, todoFileKeyFromUrl } from "../todo-file-label.uts";
+
+  const emit = defineEmits<{
+    done: [];
+  }>();
+
+  class TodoFile {
+    name: string = "";
+    path: string = "";
+    icon: string = "";
+    fileKey: string = "";
+    uploading: boolean = false;
+    failed: boolean = false;
+    /** 详情回显的已有附件；移除时不调上传删除接口。 */
+    seeded: boolean = false;
+  }
+
+  const t = (key: string): string => translateFn(key, emptyI18nParams(), "");
+  const shortName = (name: string): string => shortTodoFileName(name);
+
+  const popupRef = ref<any | null>(null);
+  const title = ref<string>("");
+  const assigneeLine = ref<string>("");
+  const remark = ref<string>("");
+  const files = ref<TodoFile[]>([]);
+  const submitting = ref<boolean>(false);
+  const spinDeg = ref<number>(0);
+  let spinTimer = 0;
+
+  const spinStyle = computed((): UTSJSONObject => {
+    const style = new UTSJSONObject();
+    style["transform"] = `rotate(${spinDeg.value}deg)`;
+    style["transitionDuration"] = "800ms";
+    style["borderTopColor"] = "#ffffff";
+    style["borderRightColor"] = "#ffffff";
+    return style;
+  });
+
+  function stopSpin(): void {
+    if (spinTimer != 0) {
+      clearTimeout(spinTimer);
+      spinTimer = 0;
+    }
+  }
+
+  let spinTick: () => void = (): void => {};
+  spinTick = (): void => {
+    spinDeg.value = spinDeg.value + 360;
+    spinTimer = setTimeout(spinTick, 800);
+  };
+
+  function startSpin(): void {
+    stopSpin();
+    spinDeg.value = 0;
+    spinTimer = setTimeout(spinTick, 16);
+  }
+
+  /** choice：可选事件级或仅自己。event：只能改事件级。own：只能改自己份额。 */
+  const editScope = ref<string>("");
+  /** true=改整个待办；false=改自己完成部分。 */
+  const eventSelected = ref<boolean>(true);
+  const scrollStyle = ref<string>("");
+  const safeBottomPx = ref<number>(getSafeAreaBottom());
+  const footStyle = computed((): string => {
+    return "padding-bottom:" + safeBottomPx.value.toString() + "px;";
+  });
+  let eventId = "";
+  /** 事件级 / 本人份额两套草稿，切换选项时互相同步回显。 */
+  let eventDraftRemark = "";
+  let mineDraftRemark = "";
+  let eventDraftFiles: TodoFile[] = [];
+  let mineDraftFiles: TodoFile[] = [];
+
+  function fileUploading(): boolean {
+    const current = files.value;
+    for (let i = 0; i < current.length; i++) {
+      if (current[i].uploading) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function fileFailed(): boolean {
+    const current = files.value;
+    for (let i = 0; i < current.length; i++) {
+      if (current[i].failed) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function showEventOption(): boolean {
+    return editScope.value == "choice" || editScope.value == "event";
+  }
+
+  function showOwnOption(): boolean {
+    return editScope.value == "choice" || editScope.value == "own";
+  }
+
+  /** 创建人且唯一参与人：无切换，直接保存到事件级。 */
+  function isSoleCreatorEdit(): boolean {
+    return editScope.value == "sole";
+  }
+
+  function eventClass(): string {
+    if (eventSelected.value) {
+      return "sheet__option--on";
+    }
+    return "";
+  }
+
+  function ownClass(): string {
+    if (!eventSelected.value) {
+      return "sheet__option--on";
+    }
+    return "";
+  }
+
+  function editingEvent(): boolean {
+    if (editScope.value == "sole" || editScope.value == "event") {
+      return true;
+    }
+    if (editScope.value == "own") {
+      return false;
+    }
+    return eventSelected.value;
+  }
+
+  function doneText(): string {
+    if (fileUploading()) {
+      return t("Mobile.Discover.todoUploadFirst");
+    }
+    if (isSoleCreatorEdit()) {
+      return t("Mobile.Discover.todoEditSubmissionSave");
+    }
+    if (editingEvent()) {
+      return t("Mobile.Discover.todoEditSubmissionEventBtn");
+    }
+    return t("Mobile.Discover.todoEditSubmissionMineBtn");
+  }
+
+  function doneHover(): string {
+    if (fileUploading() || submitting.value) {
+      return "";
+    }
+    return "sheet__done--hover";
+  }
+
+  function doneClass(): string {
+    if (fileUploading()) {
+      return "sheet__done--wait";
+    }
+    if (submitting.value) {
+      return "sheet__done--busy";
+    }
+    return "";
+  }
+
+  function callPopup(methodName: string): void {
+    const proxy = popupRef.value as ComponentPublicInstance | null;
+    if (proxy == null) {
+      return;
+    }
+    proxy.$callMethod(methodName);
+  }
+
+  function readText(obj: UTSJSONObject, key: string): string {
+    const raw = obj[key];
+    if (raw == null) {
+      return "";
+    }
+    const text = `${raw}`.trim();
+    if (text == "null" || text == "undefined") {
+      return "";
+    }
+    return text;
+  }
+
+  function fileLabel(path: string): string {
+    let name = path;
+    const slash = path.lastIndexOf("/");
+    if (slash >= 0 && slash < path.length - 1) {
+      name = path.substring(slash + 1);
+    }
+    return name;
+  }
+
+  function tileEndClass(index: number): string {
+    if (index % 3 == 2) {
+      return "sheet__tile--end";
+    }
+    return "";
+  }
+
+  function layoutScroll(): void {
+    let windowHeight = 0;
+    try {
+      const info = uni.getSystemInfoSync();
+      const raw = info.windowHeight;
+      if (raw != null && raw > 0) {
+        windowHeight = raw;
+      }
+    } catch (_e) {
+      windowHeight = 0;
+    }
+    if (windowHeight <= 0) {
+      windowHeight = 720;
+    }
+    let ratio = 0.86;
+    // #ifdef H5
+    ratio = 0.8;
+    // #endif
+    const sheetMax = Math.floor(windowHeight * ratio);
+    const safety = getSafeAreaBottom();
+    const chrome = 8 + 48 + 16 + 48 + 12 + safety;
+    let scrollMax = sheetMax - chrome;
+    if (scrollMax < 160) {
+      scrollMax = 160;
+    }
+    let content = 34;
+    if (assigneeLine.value.length > 0) {
+      content += 26;
+    }
+    if (editScope.value == "choice") {
+      content += 16 + 72 + 10 + 72;
+    } else if (editScope.value == "event" || editScope.value == "own") {
+      content += 16 + 72;
+    }
+    // sole：无切换选项，不加高度
+    content += 42 + 8 + 42 + 108 + 16;
+    const tiles = files.value.length + 1;
+    let rows = 1;
+    let left = tiles;
+    while (left > 3) {
+      rows += 1;
+      left -= 3;
+    }
+    content += rows * 128;
+    let height = content;
+    if (height > scrollMax) {
+      height = scrollMax;
+    }
+    scrollStyle.value = "height: " + height.toString() + "px;";
+  }
+
+  function clearFiles(): void {
+    const empty: TodoFile[] = [];
+    files.value = empty;
+  }
+
+  function cloneFile(source: TodoFile): TodoFile {
+    const item = new TodoFile();
+    item.name = source.name;
+    item.path = source.path;
+    item.icon = source.icon;
+    item.fileKey = source.fileKey;
+    item.uploading = source.uploading;
+    item.failed = source.failed;
+    item.seeded = source.seeded;
+    return item;
+  }
+
+  function cloneFiles(list: TodoFile[]): TodoFile[] {
+    const next: TodoFile[] = [];
+    for (let i = 0; i < list.length; i++) {
+      next.push(cloneFile(list[i]));
+    }
+    return next;
+  }
+
+  /**
+   * 把 open 入参里的附件列表收成可遍历项。
+   * 兼容真实数组、JSON 数组字符串、以及数字键对象（Android UTS 常见）。
+   */
+  function seedRowsOf(raw: any | null): any[] {
+    const items: any[] = [];
+    if (raw == null) {
+      return items;
+    }
+    if (typeof raw == "string") {
+      const text = `${raw}`.trim();
+      if (text.length == 0 || text.charAt(0) != "[") {
+        return items;
+      }
+      try {
+        const parsed = JSON.parse(text) as any[] | null;
+        if (parsed == null) {
+          return items;
+        }
+        for (let i = 0; i < parsed.length; i++) {
+          if (parsed[i] != null) {
+            items.push(parsed[i]);
+          }
+        }
+      } catch (_e) {
+        return items;
+      }
+      return items;
+    }
+    if (Array.isArray(raw)) {
+      const rows = raw as any[];
+      for (let i = 0; i < rows.length; i++) {
+        if (rows[i] != null) {
+          items.push(rows[i]);
+        }
+      }
+      return items;
+    }
+    try {
+      const text = JSON.stringify(raw);
+      if (text == null || text.length == 0) {
+        return items;
+      }
+      if (text.charAt(0) == "[") {
+        const parsed = JSON.parse(text) as any[] | null;
+        if (parsed != null) {
+          for (let i = 0; i < parsed.length; i++) {
+            if (parsed[i] != null) {
+              items.push(parsed[i]);
+            }
+          }
+        }
+        return items;
+      }
+      if (text.charAt(0) == "{") {
+        const obj = JSON.parse(text) as UTSJSONObject | null;
+        if (obj != null) {
+          const keys = UTSJSONObject.keys(obj);
+          for (let i = 0; i < keys.length; i++) {
+            const value = obj[keys[i]];
+            if (value != null) {
+              items.push(value);
+            }
+          }
+        }
+      }
+    } catch (_e) {
+      return items;
+    }
+    return items;
+  }
+
+  function parseSeedFiles(raw: any | null): TodoFile[] {
+    const next: TodoFile[] = [];
+    const rows = seedRowsOf(raw);
+    for (let i = 0; i < rows.length; i++) {
+      // 逐条 JSON 再解析，避免 Android 上强转 UTSJSONObject 丢字段
+      let row: UTSJSONObject | null = null;
+      try {
+        const rowText = JSON.stringify(rows[i]);
+        if (rowText != null && rowText.length > 0 && rowText.charAt(0) == "{") {
+          row = JSON.parse(rowText) as UTSJSONObject | null;
+        }
+      } catch (_rowErr) {
+        row = null;
+      }
+      if (row == null) {
+        continue;
+      }
+      const name = readText(row, "name");
+      let fileKey = readText(row, "fileKey");
+      const url = readText(row, "url");
+      if (fileKey.length == 0) {
+        fileKey = todoFileKeyFromUrl(url);
+      }
+      if (name.length == 0 && fileKey.length == 0 && url.length == 0) {
+        continue;
+      }
+      const file = new TodoFile();
+      file.name = name.length > 0 ? name : (fileKey.length > 0 ? fileKey : "file");
+      // 回显附件用 seed: 前缀占 path，避免 path 为空时被 replaceFile 误伤
+      if (fileKey.length > 0) {
+        file.path = "seed:" + fileKey;
+      } else if (url.length > 0) {
+        file.path = "seedurl:" + url;
+      } else {
+        file.path = "seed:" + `${i}`;
+      }
+      file.icon = todoFileIcon(file.name);
+      file.fileKey = fileKey;
+      file.uploading = false;
+      file.failed = false;
+      file.seeded = true;
+      next.push(file);
+    }
+    return next;
+  }
+
+  /** 把当前表单写回对应草稿。 */
+  function stashCurrentDraft(): void {
+    if (editingEvent()) {
+      eventDraftRemark = remark.value;
+      eventDraftFiles = cloneFiles(files.value);
+    } else {
+      mineDraftRemark = remark.value;
+      mineDraftFiles = cloneFiles(files.value);
+    }
+  }
+
+  /** 用草稿灌表单。 */
+  function applyDraft(useEvent: boolean): void {
+    if (useEvent) {
+      remark.value = eventDraftRemark;
+      files.value = cloneFiles(eventDraftFiles);
+    } else {
+      remark.value = mineDraftRemark;
+      files.value = cloneFiles(mineDraftFiles);
+    }
+  }
+
+  function selectEvent(): void {
+    if (editScope.value == "own") {
+      return;
+    }
+    if (eventSelected.value) {
+      return;
+    }
+    stashCurrentDraft();
+    eventSelected.value = true;
+    applyDraft(true);
+    layoutScroll();
+  }
+
+  function selectOwn(): void {
+    if (editScope.value == "event") {
+      return;
+    }
+    if (!eventSelected.value) {
+      return;
+    }
+    stashCurrentDraft();
+    eventSelected.value = false;
+    applyDraft(false);
+    layoutScroll();
+  }
+
+  function open(payload: string): void {
+    eventId = "";
+    editScope.value = "";
+    eventSelected.value = true;
+    title.value = "";
+    assigneeLine.value = "";
+    remark.value = "";
+    clearFiles();
+    eventDraftRemark = "";
+    mineDraftRemark = "";
+    eventDraftFiles = [];
+    mineDraftFiles = [];
+    submitting.value = false;
+    safeBottomPx.value = getSafeAreaBottom();
+    try {
+      const obj = JSON.parse(payload) as UTSJSONObject | null;
+      if (obj != null) {
+        eventId = readText(obj, "id");
+        title.value = readText(obj, "title");
+        assigneeLine.value = readText(obj, "line");
+        const creator = readText(obj, "creator") == "true";
+        const participant = readText(obj, "participant") == "true";
+        const sole = readText(obj, "sole") == "true";
+        eventDraftRemark = readText(obj, "eventRemark");
+        mineDraftRemark = readText(obj, "mineRemark");
+        eventDraftFiles = parseSeedFiles(obj["eventFiles"]);
+        mineDraftFiles = parseSeedFiles(obj["mineFiles"]);
+        // 创建人且唯一参与人：无切换，回显优先事件级；附件/备注各自空时再补本人份额
+        if (creator && participant && sole) {
+          editScope.value = "sole";
+          eventSelected.value = true;
+          if (eventDraftFiles.length == 0) {
+            eventDraftFiles = cloneFiles(mineDraftFiles);
+          }
+          if (eventDraftRemark.length == 0) {
+            eventDraftRemark = mineDraftRemark;
+          }
+        } else if (creator && participant) {
+          editScope.value = "choice";
+          eventSelected.value = true;
+        } else if (creator) {
+          editScope.value = "event";
+          eventSelected.value = true;
+        } else if (participant) {
+          editScope.value = "own";
+          eventSelected.value = false;
+        }
+      }
+    } catch (_error) {
+      eventId = "";
+    }
+    if (eventId.length == 0 || editScope.value.length == 0) {
+      return;
+    }
+    applyDraft(editingEvent());
+    layoutScroll();
+    callPopup("open");
+  }
+
+  function close(): void {
+    callPopup("close");
+  }
+
+  function appendFile(name: string, path: string): void {
+    const label = name.length > 0 ? name : fileLabel(path);
+    if (label.length == 0 || path.length == 0) {
+      return;
+    }
+    const current = files.value;
+    for (let i = 0; i < current.length; i++) {
+      if (current[i].path == path) {
+        return;
+      }
+    }
+    const next: TodoFile[] = [];
+    for (let i = 0; i < current.length; i++) {
+      next.push(cloneFile(current[i]));
+    }
+    const file = new TodoFile();
+    file.name = label;
+    file.path = path;
+    file.icon = todoFileIcon(label);
+    file.uploading = true;
+    file.seeded = false;
+    next.push(file);
+    files.value = next;
+    layoutScroll();
+  }
+
+  function hasFilePath(path: string): boolean {
+    const current = files.value;
+    for (let i = 0; i < current.length; i++) {
+      if (current[i].path == path) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function replaceFile(path: string, uploading: boolean, failed: boolean, fileKey: string): void {
+    // path 为空时绝不匹配，防止回显附件（path 曾为空）被新上传结果覆盖
+    if (path.length == 0) {
+      return;
+    }
+    const current = files.value;
+    const next: TodoFile[] = [];
+    for (let i = 0; i < current.length; i++) {
+      const item = current[i];
+      if (item.path != path) {
+        next.push(cloneFile(item));
+        continue;
+      }
+      const copy = cloneFile(item);
+      copy.fileKey = fileKey;
+      copy.uploading = uploading;
+      copy.failed = failed;
+      copy.seeded = false;
+      next.push(copy);
+    }
+    files.value = next;
+  }
+
+  function dropFilePath(path: string): void {
+    if (path.length == 0) {
+      return;
+    }
+    const current = files.value;
+    const next: TodoFile[] = [];
+    for (let i = 0; i < current.length; i++) {
+      if (current[i].path != path) {
+        next.push(cloneFile(current[i]));
+      }
+    }
+    files.value = next;
+    layoutScroll();
+  }
+
+  function showError(error: any): void {
+    const message = apiErrorMessage(error);
+    if (message.length > 0) {
+      uni.showToast({ title: message, icon: "none" });
+    }
+  }
+
+  async function uploadPicked(name: string, path: string): Promise<void> {
+    if (path.length == 0) {
+      return;
+    }
+    appendFile(name, path);
+    try {
+      const fileKey = await apiCalendarAttachmentUpload(path);
+      if (!hasFilePath(path)) {
+        await apiCalendarAttachmentDelete(fileKey);
+        return;
+      }
+      replaceFile(path, false, false, fileKey);
+    } catch (error) {
+      if (hasFilePath(path)) {
+        replaceFile(path, false, true, "");
+      }
+      showError(error);
+    }
+  }
+
+  function pickFile(): void {
+    uni.chooseFile({
+      count: 9,
+      type: "all",
+      success: (res) => {
+        const picked = res.tempFiles;
+        for (let i = 0; i < picked.length; i++) {
+          const file = picked[i];
+          let name = "";
+          if (file.name != null && `${file.name}`.length > 0) {
+            name = `${file.name}`;
+          }
+          uploadPicked(name, file.path);
+        }
+      },
+    });
+  }
+
+  async function removeFile(index: number): Promise<void> {
+    const current = files.value;
+    if (index < 0 || index >= current.length) {
+      return;
+    }
+    const removed = current[index];
+    // 仅本次新上传的附件调删除接口；回显附件只从列表去掉（最终保存时不再提交其 fileKey）
+    if (removed.fileKey.length > 0 && !removed.seeded && removed.path.length > 0) {
+      try {
+        const res = await apiCalendarAttachmentDelete(removed.fileKey);
+        if (apiResCode(res) != SUCCESS_CODE) {
+          const message = apiResMessage(res);
+          if (message.length > 0) {
+            uni.showToast({ title: message, icon: "none" });
+          }
+          return;
+        }
+      } catch (error) {
+        showError(error);
+        return;
+      }
+    }
+    if (removed.path.length > 0) {
+      dropFilePath(removed.path);
+      return;
+    }
+    const latest = files.value;
+    const next: TodoFile[] = [];
+    for (let i = 0; i < latest.length; i++) {
+      if (i != index) {
+        next.push(latest[i]);
+      }
+    }
+    files.value = next;
+    layoutScroll();
+  }
+
+  function collectFileKeys(): string[] {
+    const current = files.value;
+    const keys: string[] = [];
+    for (let i = 0; i < current.length; i++) {
+      const file = current[i];
+      if (file.failed || file.uploading) {
+        continue;
+      }
+      let key = file.fileKey;
+      // 兜底：回显附件若 fileKey 丢了，从 seed: / seedurl: 前缀的 path 还原
+      if (key.length == 0 && file.seeded) {
+        if (file.path.indexOf("seedurl:") == 0) {
+          key = todoFileKeyFromUrl(file.path.substring(8));
+        } else if (file.path.indexOf("seed:") == 0) {
+          const rest = file.path.substring(5);
+          // 排除仅用下标占位的 seed:0
+          if (rest.length > 0 && todoFileKeyFromUrl(rest).length > 0) {
+            key = todoFileKeyFromUrl(rest);
+          } else if (rest.indexOf("s3/") == 0 || rest.indexOf("/") >= 0) {
+            key = rest;
+          }
+        }
+      }
+      if (key.length == 0) {
+        continue;
+      }
+      keys.push(key);
+    }
+    return keys;
+  }
+
+  async function confirm(): Promise<void> {
+    if (submitting.value || eventId.length == 0 || fileUploading()) {
+      return;
+    }
+    if (fileFailed()) {
+      uni.showToast({ title: t("Mobile.Discover.todoUploadFailed"), icon: "none" });
+      return;
+    }
+    submitting.value = true;
+    startSpin();
+    try {
+      const query = new CalendarSubmissionUpdateReq();
+      query.id = eventId;
+      query.completeFileKeys = collectFileKeys();
+      query.completeRemark = remark.value.trim();
+      if (editingEvent()) {
+        const res = await apiCalendarCompleteSubmission(query);
+        if (apiResCode(res) == SUCCESS_CODE) {
+          close();
+          emit("done");
+        } else {
+          const message = apiResMessage(res);
+          if (message.length > 0) {
+            uni.showToast({ title: message, icon: "none" });
+          }
+        }
+      } else {
+        const res = await apiCalendarParticipantSubmission(query);
+        if (apiResCode(res) == SUCCESS_CODE) {
+          close();
+          emit("done");
+        } else {
+          const message = apiResMessage(res);
+          if (message.length > 0) {
+            uni.showToast({ title: message, icon: "none" });
+          }
+        }
+      }
+    } catch (error) {
+      const message = apiErrorMessage(error);
+      if (message.length > 0) {
+        uni.showToast({ title: message, icon: "none" });
+      }
+    } finally {
+      stopSpin();
+      submitting.value = false;
+    }
+  }
+
+  onUnmounted(() => {
+    stopSpin();
+  });
+
+  defineExpose({
+    open: open as any,
+    close: close as any,
+  });
+</script>
+
+<style scoped>
+  .sheet {
+    padding: 8px 16px 12px;
+    background-color: #ffffff;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .sheet__head {
+    height: 48px;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+    position: relative;
+    flex-shrink: 0;
+  }
+
+  .sheet__scroll {
+    flex-shrink: 0;
+  }
+
+  .sheet__foot {
+    margin-top: 16px;
+    flex-shrink: 0;
+  }
+
+  .sheet__head-title {
+    font-size: 17px;
+    font-weight: 600;
+    color: #1f2329;
+    text-align: center;
+  }
+
+  .sheet__close {
+    position: absolute;
+    right: 0;
+    top: 0;
+    width: 48px;
+    height: 48px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .sheet__title {
+    margin-top: 8px;
+    font-size: 18px;
+    line-height: 26px;
+    font-weight: 600;
+    color: #1f2329;
+  }
+
+  .sheet__line {
+    margin-top: 6px;
+    font-size: 14px;
+    line-height: 20px;
+    color: #86909c;
+  }
+
+  .sheet__option {
+    margin-top: 10px;
+    padding: 12px 14px;
+    border-radius: 12px;
+    border-width: 1px;
+    border-style: solid;
+    border-color: #e5e6eb;
+    background-color: #ffffff;
+    display: flex;
+    flex-direction: row;
+    align-items: flex-start;
+  }
+
+  .sheet__option--first {
+    margin-top: 16px;
+  }
+
+  .sheet__option--on {
+    border-color: #5b4dff;
+    background-color: #f4f2ff;
+  }
+
+  .sheet__radio {
+    width: 18px;
+    height: 18px;
+    margin-top: 2px;
+    margin-right: 10px;
+    border-radius: 9px;
+    border-width: 1px;
+    border-style: solid;
+    border-color: #c9cdd4;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+
+  .sheet__radio--on {
+    border-width: 0;
+    background-color: #5b4dff;
+  }
+
+  .sheet__radio-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 3px;
+    background-color: #ffffff;
+  }
+
+  .sheet__option-copy {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .sheet__option-title {
+    font-size: 15px;
+    line-height: 22px;
+    font-weight: 600;
+    color: #1f2329;
+  }
+
+  .sheet__option-desc {
+    margin-top: 2px;
+    font-size: 12px;
+    line-height: 18px;
+    color: #86909c;
+  }
+
+  .sheet__label-row {
+    margin-top: 22px;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .sheet__label {
+    font-size: 14px;
+    color: #86909c;
+  }
+
+  .sheet__optional {
+    margin-left: 8px;
+    font-size: 14px;
+    color: #c9cdd4;
+  }
+
+  .sheet__files {
+    margin-top: 8px;
+    display: flex;
+    flex-direction: row;
+    flex-wrap: wrap;
+  }
+
+  .sheet__tile {
+    width: 31%;
+    height: 120px;
+    margin-right: 3.5%;
+    margin-bottom: 8px;
+    position: relative;
+  }
+
+  .sheet__tile--end {
+    margin-right: 0;
+  }
+
+  .sheet__card,
+  .sheet__add {
+    position: absolute;
+    left: 0;
+    right: 10px;
+    top: 10px;
+    bottom: 0;
+    border-radius: 12px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .sheet__card {
+    background-color: #f4f5f7;
+    overflow: hidden;
+  }
+
+  .sheet__file-icon {
+    width: 28px;
+    height: 28px;
+    overflow: hidden;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .sheet__file-shift {
+    margin-left: 4px;
+  }
+
+  .sheet__card--failed {
+    background-color: #fff1f0;
+  }
+
+  .sheet__card-mask {
+    position: absolute;
+    left: 0;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    background-color: rgba(255, 255, 255, 0.72);
+  }
+
+  .sheet__card-fail {
+    margin-top: 4px;
+    font-size: 12px;
+    line-height: 16px;
+    color: #f54a45;
+    text-align: center;
+  }
+
+  .sheet__card-remove {
+    position: absolute;
+    top: 0;
+    right: 0;
+    width: 20px;
+    height: 20px;
+    border-radius: 10px;
+    background-color: #8b909a;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+    z-index: 2;
+  }
+
+  .sheet__x {
+    width: 10px;
+    height: 10px;
+    position: relative;
+  }
+
+  .sheet__x-bar {
+    position: absolute;
+    left: 4px;
+    top: 0;
+    width: 2px;
+    height: 10px;
+    background-color: #ffffff;
+    border-radius: 1px;
+  }
+
+  .sheet__x-bar--a {
+    transform: rotate(45deg);
+  }
+
+  .sheet__x-bar--b {
+    transform: rotate(-45deg);
+  }
+
+  .sheet__card-name {
+    width: 100%;
+    height: 32px;
+    margin-top: 8px;
+    padding: 0 8px;
+    font-size: 12px;
+    line-height: 16px;
+    color: #4e5969;
+    text-align: center;
+  }
+
+  .sheet__card-name--short {
+    height: 16px;
+  }
+
+  .sheet__add {
+    border-width: 1px;
+    border-style: dashed;
+    border-color: #d9dce3;
+    background-color: #ffffff;
+  }
+
+  .sheet__input {
+    width: 100%;
+    height: 96px;
+    margin-top: 12px;
+    padding: 12px;
+    border-radius: 12px;
+    background-color: #f5f6f8;
+    font-size: 14px;
+    color: #1f2329;
+  }
+
+  .sheet__done {
+    height: 48px;
+    border-radius: 12px;
+    background-color: #1f2329;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .sheet__spin {
+    width: 16px;
+    height: 16px;
+    margin-right: 8px;
+    border-width: 2px;
+    border-style: solid;
+    border-top-color: rgba(255, 255, 255, 0.28);
+    border-right-color: rgba(255, 255, 255, 0.28);
+    border-bottom-color: rgba(255, 255, 255, 0.28);
+    border-left-color: rgba(255, 255, 255, 0.28);
+    border-radius: 8px;
+  }
+
+  .sheet__done--hover {
+    background-color: #3a3a3a;
+  }
+
+  .sheet__done--busy {
+    opacity: 0.72;
+  }
+
+  .sheet__done--wait {
+    background-color: #f2f3f5;
+  }
+
+  .sheet__done-text {
+    font-size: 16px;
+    font-weight: 600;
+    color: #ffffff;
+  }
+
+  .sheet__done-text--wait {
+    font-weight: 400;
+    color: #c9cdd4;
+  }
+</style>

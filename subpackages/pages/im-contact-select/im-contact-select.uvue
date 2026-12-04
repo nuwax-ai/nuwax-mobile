@@ -1,0 +1,1322 @@
+<template>
+  <!--
+    统一选人页（通讯录）。
+
+    能力：搜索（备注 / 昵称 / 账号 / 展示名）· 单选 / 多选 · 人数上限 ·
+    已选回显与取消 · 额外注入联系人（如群成员）· 滚动分块加载。
+
+    ★数据来源与契约见 utils/im/contactPicker.uts：
+      · 调用方构造 ContactPickRequest → openContactPicker；
+      · 本页按 reqId 从内存登记表取回请求（URL 只带基础参数作降级）；
+      · 确定 / 单选即选即回时用 eventBus 回传，调用方按 requestId 过滤。
+
+    ★为什么不用 list-view：本项目要同时出 H5 / 微信小程序，list-view 只在
+      App 端是真·虚拟化，换端语义不一致；联系人接口一次返回全量（服务端上限
+      500），这里沿用会议列表的「分块渲染」——首帧只画 60 行，触底再 +40，
+      节点数被钉在可视规模，滚动手感与数据完整性都不受影响。
+  -->
+  <view class="cp-page">
+    <safety-zone />
+    <view class="cp-header">
+      <view class="cp-header__btn" hover-class="cp-header__btn--active" @click="handleClose">
+        <svg-icon name="icon-X" size="18" unit="px" color="#141416" />
+      </view>
+      <text class="cp-header__title text-ellipsis">{{ pageTitle }}</text>
+      <view class="cp-header__btn cp-header__btn--ghost" />
+    </view>
+
+    <view class="cp-search">
+      <view class="cp-search__box">
+        <svg-icon name="icon-Search" size="16" unit="px" color="#9999a3" />
+        <input
+          class="cp-search__input"
+          v-model="keyword"
+          :placeholder="searchPlaceholderText"
+          placeholder-style="color:#b0aebc"
+          confirm-type="search"
+          @confirm="hideKeyboard"
+        />
+        <view v-if="keyword.length > 0" class="cp-search__clear" hover-class="cp-search__clear--active" @click="handleClearKeyword">
+          <svg-icon name="icon-X" size="12" unit="px" color="#9999a3" />
+        </view>
+      </view>
+    </view>
+
+    <!-- 多选工具条：已选人数 + 全选 / 清空（单选模式不出现） -->
+    <view v-if="isMulti" class="cp-toolbar">
+      <text class="cp-toolbar__count">{{ selectedText }}</text>
+      <view class="cp-toolbar__space" />
+      <text class="cp-link" hover-class="cp-link--active" @click="handleSelectAll">{{ t("Mobile.Common.selectAll") }}</text>
+      <text class="cp-link" hover-class="cp-link--active" @click="handleClearAll">{{ t("Mobile.Common.clearSelection") }}</text>
+    </view>
+
+    <scroll-view
+      class="cp-list"
+      direction="vertical"
+      :show-scrollbar="false"
+      lower-threshold="80"
+      @scrolltolower="handleScrollToLower"
+    >
+      <view v-if="listState == 'loading'" class="cp-state">
+        <text class="cp-state__text">{{ t("Mobile.Common.loading") }}</text>
+      </view>
+      <view v-else-if="listState == 'failed'" class="cp-state" @click="handleRetry">
+        <text class="cp-state__text">{{ t("Mobile.ContactPick.loadFailed") }}</text>
+      </view>
+      <view v-else-if="listState == 'empty'" class="cp-state">
+        <text class="cp-state__text">{{ hasKeyword ? t("Mobile.ContactPick.empty") : t("Mobile.ContactPick.noContacts") }}</text>
+      </view>
+      <view v-else class="cp-rows">
+        <view
+          v-for="row in visibleRows"
+          :key="row.userId"
+          class="cp-row"
+          hover-class="cp-row--active"
+          @click="handleRowTap(row)"
+        >
+          <view v-if="isMulti" class="cp-check" :class="isSelected(row) ? 'cp-check--on' : ''">
+            <svg-icon v-if="isSelected(row)" name="icon-Check" size="11" unit="px" color="#ffffff" />
+          </view>
+          <!-- 真图必须套独立裁切容器：app-android 上 <image> 自身 border-radius 对
+               SVG data URL / 本地 temp 文件等渲染路径不生效，真机方形透出
+               （conv-row-item .chat-item__avatar-clip 同款处理，勿合并回 image 自身） -->
+          <view v-if="row.avatar.length > 0 && row.avatarFailed != true" class="cp-avatar-clip">
+            <image
+              class="cp-avatar-img"
+              :src="row.avatar"
+              mode="aspectFill"
+              @error="handleAvatarError(row)"
+            />
+          </view>
+          <view v-else class="cp-avatar cp-avatar--text" :style="{ backgroundImage: avatarGradient(row.displayName) }">
+            <text class="cp-avatar__letter">{{ avatarLetter(row.displayName) }}</text>
+          </view>
+          <view class="cp-body">
+            <view class="cp-name-line">
+              <text class="cp-name text-ellipsis">{{ row.displayName }}</text>
+              <text v-if="row.tag.length > 0" class="cp-tag">{{ row.tag }}</text>
+            </view>
+          </view>
+          <view v-if="!isMulti" class="cp-radio" :class="isSelected(row) ? 'cp-radio--on' : ''" />
+        </view>
+
+        <!-- 分块渲染：还有未画的行时给一条触底提示（滚动到底自动追加） -->
+        <view v-if="visibleRows.length < displayRows.length" class="cp-more">
+          <text class="cp-more__text">{{ t("Mobile.ContactPick.loadMore") }}</text>
+        </view>
+        <view v-else-if="displayRows.length > 12" class="cp-more">
+          <text class="cp-more__text">{{ t("Mobile.Common.noMoreData") }}</text>
+        </view>
+
+        <!-- 服务端撞到联系人上限（500）时如实提示，避免「我加了 600 只看到 500」 -->
+        <view v-if="truncated" class="cp-truncated">
+          <text class="cp-truncated__text">{{ truncatedText }}</text>
+        </view>
+      </view>
+      <view class="cp-tail" :style="{ height: tailHeightPx + 'px' }" />
+    </scroll-view>
+
+    <!-- 多选确定：固定底部（与发起会议页同款原因——scroll-view 的 flex:1 在
+         Android 上会把同级 footer 压扁），列表尾部留白由 cp-tail 补 -->
+    <view v-if="isMulti" class="cp-footer" :style="{ paddingBottom: footerPadPx + 'px' }">
+      <view class="cp-confirm" hover-class="cp-confirm--active" @click="handleConfirm">
+        <text class="cp-confirm__text">{{ t("Mobile.ContactPick.confirm") }}</text>
+      </view>
+    </view>
+  </view>
+</template>
+
+<script setup lang="uts">
+  import { computed, onUnmounted, ref, watch } from "vue";
+  import { onLoad, onReady } from "@dcloudio/uni-app";
+  import { SUCCESS_CODE } from "@/constants/codes.constants";
+  import {
+    apiImContacts,
+    apiImConvMembersAll,
+    apiImSearchContacts,
+  } from "@/servers/im";
+  import { apiResCode, apiResData } from "@/utils/apiResponse";
+  import {
+    ContactPickEntry,
+    emitContactPickResult,
+    takeContactPickRequest,
+  } from "@/utils/im/contactPicker";
+  import { getCachedMyInfo } from "@/utils/im/myInfoCache";
+  import { imAvatarDisplayUrl, resolveImAvatarDisplay } from "@/utils/imAvatarDisplay";
+  import { emptyI18nParams, t as translateFn, toI18nParams } from "@/utils/i18n";
+  import { getSafeAreaBottom } from "@/utils/system";
+
+  // 本地 t 包装：模板里不能直接调 import 进来的 t（Android 会报 invoke 相关错误，
+  // 见 im-group-call-select 同款注释）。
+  const t = (key: string): string => translateFn(key, emptyI18nParams(), "");
+
+  /** 带插值的词条（如「已选 {count} 人」）。 */
+  function tOf(key: string, params: Map<string, string | number>): string {
+    return translateFn(key, toI18nParams(params), "");
+  }
+
+  /** 行视图模型：比 ContactPickEntry 多出头像展示地址 / 失败标死 / 副标题。 */
+  class PickRow {
+    userId: string = "";
+    displayName: string = "";
+    remark: string = "";
+    nickName: string = "";
+    userName: string = "";
+    /** 接口原始头像地址（解析判据 / 跳转带参都用它）。 */
+    avatarRaw: string = "";
+    /** 展示地址：App 直连、H5/鸿蒙换成 Bearer temp 文件后回填。 */
+    avatar: string = "";
+    /** 图片加载失败（或解析失败）后标死字母兜底，避免反复重试空白图。 */
+    avatarFailed: boolean = false;
+    isAgent: boolean = false;
+    isContact: boolean = true;
+    /** 行尾小标签（群成员 / 智能体），已翻译，空串不画。 */
+    tag: string = "";
+  }
+
+  const AVATAR_SIZE_RPX = 88;
+
+  /** 首屏渲染行数 / 触底追加步长：联系人接口一次返回全量（上限 500），
+   *  分块渲染把节点数钉在可视规模（同 meeting-pane 的渲染闸门思路）。 */
+  const RENDER_INITIAL = 60;
+  const RENDER_STEP = 40;
+
+  // ===== 请求参数 =====
+  const requestId = ref<string>("");
+  const pageTitle = ref<string>("");
+  const mode = ref<string>("multi");
+  /** 0 = 不限制。 */
+  const maxCount = ref<number>(0);
+  const convId = ref<string>("");
+  /** 是否允许选智能体（预约会议只收真人时传 false）。 */
+  const allowAgents = ref<boolean>(true);
+  const searchHint = ref<string>("");
+  /** 调用方注入的已选（取的时候已经转成行模型）。 */
+  let presetEntries: ContactPickEntry[] = [];
+  let extraEntries: ContactPickEntry[] = [];
+  let excludeIds: string[] = [];
+  /** 已在会的智能体名字（归一后的 key）：智能体 id 跨来源不可比，名字兜底。 */
+  const excludedAgentNameKeys = new Set<string>();
+
+  // ===== 列表状态 =====
+  const pool = ref<PickRow[]>([]);
+  /** 远程搜索结果（本地没命中的平台用户补在后面）。 */
+  const remote = ref<PickRow[]>([]);
+  const selected = ref<PickRow[]>([]);
+  const keyword = ref<string>("");
+  const loading = ref<boolean>(false);
+  const failed = ref<boolean>(false);
+  /** 通讯录撞到服务端上限（500）时为 true。 */
+  const truncated = ref<boolean>(false);
+  /** 远程搜索：idle | loading | done | failed */
+  const remoteState = ref<string>("idle");
+  const renderLimit = ref<number>(RENDER_INITIAL);
+  let searchTimer = -1;
+  let searchSeq = 0;
+
+  const safeBottomPx = ref<number>(getSafeAreaBottom());
+  const FOOTER_MIN_SAFE_BOTTOM_PX = 16;
+
+  function makeCountParams(count: number): Map<string, string | number> {
+    const params = new Map<string, string | number>();
+    params.set("count", count);
+    return params;
+  }
+
+  const isMulti = computed((): boolean => mode.value == "multi");
+  const hasKeyword = computed((): boolean => keyword.value.trim().length > 0);
+  const selectedCount = computed((): number => selected.value.length);
+  const selectedText = computed((): string => tOf("Mobile.ContactPick.selected", makeCountParams(selectedCount.value)));
+  const searchPlaceholderText = computed((): string => {
+    return searchHint.value.length > 0 ? searchHint.value : t("Mobile.ContactPick.searchPlaceholder");
+  });
+  const truncatedText = computed((): string => {
+    return tOf("Mobile.ContactPick.truncated", makeCountParams(pool.value.length));
+  });
+
+  const footerPadPx = computed((): number => {
+    return 8 + Math.max(safeBottomPx.value, FOOTER_MIN_SAFE_BOTTOM_PX);
+  });
+  const tailHeightPx = computed((): number => {
+    return (isMulti.value ? 46 + footerPadPx.value : 0) + 24;
+  });
+
+  // ===== 入参读取 =====
+
+  function option(options: any, key: string): string {
+    if (options == null) {
+      return "";
+    }
+    const obj = options as UTSJSONObject;
+    const raw = obj[key];
+    if (raw == null) {
+      return "";
+    }
+    const value = `${raw}`;
+    try {
+      const decoded = decodeURIComponent(value);
+      return decoded != null ? decoded : value;
+    } catch (_e) {
+      return value;
+    }
+  }
+
+  function readString(obj: UTSJSONObject, key: string): string {
+    const raw = obj[key];
+    return raw != null ? `${raw}` : "";
+  }
+
+  function readNumber(obj: UTSJSONObject, key: string, fallback: number): number {
+    const raw = obj[key];
+    if (raw == null) {
+      return fallback;
+    }
+    const parsed = parseFloat(`${raw}`);
+    return isNaN(parsed) ? fallback : parsed;
+  }
+
+  function myUserId(): string {
+    const info = getCachedMyInfo();
+    return info != null ? info.userId : "";
+  }
+
+  function isExcluded(userId: string): boolean {
+    if (userId.length == 0) {
+      return true;
+    }
+    const self = myUserId();
+    if (self.length > 0 && userId == self) {
+      return true;
+    }
+    for (let i = 0; i < excludeIds.length; i++) {
+      if (excludeIds[i] == userId) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /** 智能体名字归一：去空白 + 小写（UTS 不用 RegExp——三端实现不一致）。 */
+  function agentNameKey(name: string): string {
+    let out = "";
+    for (let i = 0; i < name.length; i++) {
+      const code = name.charCodeAt(i);
+      if (code == null) {
+        continue;
+      }
+      // 半角空格 / tab / 换行 / 全角空格
+      if (code == 32 || code == 9 || code == 10 || code == 13 || code == 12288) {
+        continue;
+      }
+      out += name.charAt(i);
+    }
+    return out.toLowerCase();
+  }
+
+  /** 是否命中「已在会里的智能体」名字集合（只对 isAgent 行调用，避免误伤同名真人）。 */
+  function isExcludedAgentName(displayName: string, nickName: string): boolean {
+    if (excludedAgentNameKeys.size == 0) {
+      return false;
+    }
+    if (displayName.length > 0 && excludedAgentNameKeys.has(agentNameKey(displayName))) {
+      return true;
+    }
+    if (nickName.length > 0 && excludedAgentNameKeys.has(agentNameKey(nickName))) {
+      return true;
+    }
+    return false;
+  }
+
+  /** 展示名回落：备注 > 昵称 > 账号 > 用户{id}（与通讯录接口同口径）。 */
+  function displayNameOf(entry: ContactPickEntry): string {
+    if (entry.displayName.length > 0) {
+      return entry.displayName;
+    }
+    if (entry.remark.length > 0) {
+      return entry.remark;
+    }
+    if (entry.nickName.length > 0) {
+      return entry.nickName;
+    }
+    if (entry.userName.length > 0) {
+      return entry.userName;
+    }
+    return "用户" + entry.userId;
+  }
+
+  function rowFromEntry(entry: ContactPickEntry): PickRow {
+    const row = new PickRow();
+    row.userId = entry.userId;
+    row.displayName = displayNameOf(entry);
+    row.remark = entry.remark;
+    row.nickName = entry.nickName;
+    row.userName = entry.userName;
+    row.avatarRaw = entry.avatarRaw;
+    row.avatar = imAvatarDisplayUrl(entry.avatarRaw, AVATAR_SIZE_RPX);
+    row.isAgent = entry.isAgent;
+    row.isContact = entry.isContact;
+    row.tag = entry.tag;
+    return row;
+  }
+
+  /** 通讯录行 → 行模型（服务端已算好 displayName，仍带原值供搜索）。 */
+  function rowFromContact(obj: UTSJSONObject): PickRow | null {
+    const entry = new ContactPickEntry();
+    entry.userId = readString(obj, "userId");
+    if (isExcluded(entry.userId)) {
+      return null;
+    }
+    const subjectType = readNumber(obj, "subjectType", 1);
+    entry.isAgent = subjectType == 2;
+    // 不允许选智能体的场景（如预约会议）直接过滤
+    if (entry.isAgent && !allowAgents.value) {
+      return null;
+    }
+    // 人只保留已互为联系人（status=1，2/3 是待确认，邀请会被服务端拒）；智能体不过滤。
+    if (!entry.isAgent && readNumber(obj, "status", 1) != 1) {
+      return null;
+    }
+    entry.displayName = readString(obj, "displayName");
+    entry.remark = readString(obj, "remark");
+    entry.nickName = readString(obj, "nickName");
+    entry.userName = readString(obj, "userName");
+    entry.avatarRaw = readString(obj, "avatar");
+    entry.subjectType = subjectType;
+    // 智能体 id 跨来源不可比（令牌 vs subject id），已在会的按名字兜底
+    if (entry.isAgent && isExcludedAgentName(entry.displayName, entry.nickName)) {
+      return null;
+    }
+    entry.isContact = true;
+    entry.tag = entry.isAgent ? t("Mobile.ContactPick.agent") : "";
+    return rowFromEntry(entry);
+  }
+
+  /** 平台搜索命中行（ContactSearchItem 无 displayName/status/remark）。 */
+  function rowFromSearch(obj: UTSJSONObject): PickRow | null {
+    const entry = new ContactPickEntry();
+    entry.userId = readString(obj, "userId");
+    if (isExcluded(entry.userId)) {
+      return null;
+    }
+    entry.nickName = readString(obj, "nickName");
+    entry.userName = readString(obj, "userName");
+    entry.displayName = entry.nickName.length > 0 ? entry.nickName : entry.userName;
+    entry.avatarRaw = readString(obj, "avatar");
+    // 契约里 ContactSearchItem 没有 subjectType；万一平台补上了，按旧内嵌选人盒同口径识别
+    const subjectType = readNumber(obj, "subjectType", 1);
+    entry.subjectType = subjectType;
+    entry.isAgent = subjectType == 2;
+    if (entry.isAgent && !allowAgents.value) {
+      return null;
+    }
+    if (entry.isAgent && isExcludedAgentName(entry.displayName, entry.nickName)) {
+      return null;
+    }
+    entry.isContact = false;
+    if (entry.isAgent) {
+      entry.tag = t("Mobile.ContactPick.agent");
+    }
+    const row = rowFromEntry(entry);
+    return row;
+  }
+
+  // ===== 头像（全端统一解析，见 utils/imAvatarDisplay 文件头） =====
+
+  let rowsRefreshTimer = 0;
+
+  function copyRows(live: PickRow[]): PickRow[] {
+    const copy: PickRow[] = [];
+    for (let i = 0; i < live.length; i++) {
+      copy.push(live[i]);
+    }
+    return copy;
+  }
+
+  /** App-Android 不追踪 ref 数组内实例属性的原地变更：写回后整表重建强制重渲。 */
+  function scheduleRowsRefresh(): void {
+    if (rowsRefreshTimer != 0) {
+      return;
+    }
+    rowsRefreshTimer = setTimeout((): void => {
+      rowsRefreshTimer = 0;
+      pool.value = copyRows(pool.value);
+      remote.value = copyRows(remote.value);
+    }, 50);
+  }
+
+  function handleAvatarError(row: PickRow): void {
+    row.avatarFailed = true;
+    scheduleRowsRefresh();
+  }
+
+  /** ★必须在 `xxx.value = rows` 之后调用：行取自 ref 数组＝响应式代理实例，
+   *  异步写回才会触发渲染刷新（裸实例写回不刷新，见 imAvatarDisplay 文件头）。 */
+  function resolveRowAvatars(rows: PickRow[]): void {
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i];
+      const raw = row.avatarRaw;
+      if (raw.length == 0 || (row.avatar.length > 0 && row.avatar != raw)) {
+        continue;
+      }
+      resolveImAvatarDisplay(raw, AVATAR_SIZE_RPX).then((resolved: string): void => {
+        if (resolved != raw && resolved != row.avatar) {
+          row.avatar = resolved;
+          row.avatarFailed = false;
+          scheduleRowsRefresh();
+        }
+      });
+    }
+  }
+
+  // ===== 数据加载 =====
+
+  /** 群成员（convId 非空时）：排在联系人之前，标签「群成员」。 */
+  async function loadGroupMembers(): Promise<PickRow[]> {
+    const rows: PickRow[] = [];
+    if (convId.value.length == 0) {
+      return rows;
+    }
+    const records = await apiImConvMembersAll(convId.value);
+    if (records == null) {
+      return rows;
+    }
+    const list = records as UTSJSONObject[];
+    for (let i = 0; i < list.length; i++) {
+      const item = list[i];
+      const userId = readString(item, "userId");
+      if (isExcluded(userId) || readString(item, "self") == "true") {
+        continue;
+      }
+      if (readNumber(item, "memberStatus", 1) != 1) {
+        continue;
+      }
+      // 群名片 > 昵称 > 占位（与 @提及面板 / 群通话选人页同口径）；群名片不是账号，
+      // 不塞 userName，避免副标题出现「@群名片」
+      const nickName = readString(item, "nickName");
+      const alias = readString(item, "name");
+      const entry = new ContactPickEntry();
+      entry.userId = userId;
+      entry.nickName = nickName.length > 0 ? nickName : alias;
+      entry.displayName = entry.nickName;
+      entry.avatarRaw = readString(item, "avatar");
+      entry.isAgent = item["agentMode"] != null;
+      if (entry.isAgent && !allowAgents.value) {
+        continue;
+      }
+      if (entry.isAgent && isExcludedAgentName(entry.displayName, entry.nickName)) {
+        continue;
+      }
+      entry.subjectType = entry.isAgent ? 2 : 1;
+      entry.tag = t("Mobile.ContactPick.groupMember");
+      rows.push(rowFromEntry(entry));
+    }
+    return rows;
+  }
+
+  /**
+   * 拉全量联系人（服务端一次给完，上限 500）：联系人页进来就加载，
+   * 不再像旧的内嵌选人盒那样等聚焦才发请求。
+   */
+  async function loadContacts(): Promise<PickRow[] | null> {
+    const res = await apiImContacts();
+    if (apiResCode(res) != SUCCESS_CODE) {
+      return null;
+    }
+    const rows: PickRow[] = [];
+    const dataRaw = apiResData<any>(res);
+    const dataObj = dataRaw != null ? (dataRaw as UTSJSONObject) : null;
+    if (dataObj != null) {
+      const flag = dataObj["truncated"];
+      truncated.value = flag != null && `${flag}` == "true";
+      const itemsRaw = dataObj["items"];
+      if (itemsRaw != null) {
+        const items = itemsRaw as UTSJSONObject[];
+        for (let i = 0; i < items.length; i++) {
+          const row = rowFromContact(items[i]);
+          if (row != null) {
+            rows.push(row);
+          }
+        }
+      }
+    }
+    return rows;
+  }
+
+  /** 组装池：已选但不在列表里的（旧搜索选中的非联系人）→ 额外注入 → 通讯录。 */
+  function appendUnique(out: PickRow[], seen: Set<string>, row: PickRow | null): void {
+    if (row == null) {
+      return;
+    }
+    if (seen.has(row.userId)) {
+      return;
+    }
+    seen.add(row.userId);
+    out.push(row);
+  }
+
+  function buildPool(extraRows: PickRow[], contactRows: PickRow[]): PickRow[] {
+    const seen = new Set<string>();
+    const out: PickRow[] = [];
+    // 已选但两档都没有的人：不渲染出来就无法取消勾选（需求：已选要有状态且能取消）
+    for (let i = 0; i < presetEntries.length; i++) {
+      const entry = presetEntries[i];
+      if (isExcluded(entry.userId) || (entry.isAgent && !allowAgents.value)) {
+        continue;
+      }
+      if (entry.isAgent && isExcludedAgentName(entry.displayName, entry.nickName)) {
+        continue;
+      }
+      let found = false;
+      for (let j = 0; j < extraRows.length; j++) {
+        if (extraRows[j].userId == entry.userId) {
+          found = true;
+          break;
+        }
+      }
+      if (!found) {
+        for (let j = 0; j < contactRows.length; j++) {
+          if (contactRows[j].userId == entry.userId) {
+            found = true;
+            break;
+          }
+        }
+      }
+      if (!found) {
+        appendUnique(out, seen, rowFromEntry(entry));
+      }
+    }
+    for (let i = 0; i < extraRows.length; i++) {
+      appendUnique(out, seen, extraRows[i]);
+    }
+    for (let i = 0; i < contactRows.length; i++) {
+      appendUnique(out, seen, contactRows[i]);
+    }
+    return out;
+  }
+
+  /** 进页 / 重试：群成员（容错）→ 通讯录（失败才报错，除非连额外联系人都没有）。 */
+  async function loadData(): Promise<void> {
+    if (loading.value) {
+      return;
+    }
+    loading.value = true;
+    failed.value = false;
+    try {
+      // 调用方注入的额外联系人（如群成员）先落行模型；convId 非空时再从会话补一档
+      const extraRows: PickRow[] = [];
+      for (let i = 0; i < extraEntries.length; i++) {
+        const entry = extraEntries[i];
+        if (isExcluded(entry.userId) || (entry.isAgent && !allowAgents.value)) {
+          continue;
+        }
+        if (entry.isAgent && isExcludedAgentName(entry.displayName, entry.nickName)) {
+          continue;
+        }
+        extraRows.push(rowFromEntry(entry));
+      }
+      if (convId.value.length > 0) {
+        try {
+          const groupRows = await loadGroupMembers();
+          for (let i = 0; i < groupRows.length; i++) {
+            extraRows.push(groupRows[i]);
+          }
+        } catch (_e) {
+          // 群成员拉失败只少这一档，不影响通讯录主列表
+        }
+      }
+      const contactRows = await loadContacts();
+      if (contactRows == null) {
+        if (extraRows.length == 0) {
+          failed.value = true;
+          return;
+        }
+        pool.value = buildPool(extraRows, []);
+      } else {
+        pool.value = buildPool(extraRows, contactRows);
+      }
+      renderLimit.value = RENDER_INITIAL;
+      resolveRowAvatars(pool.value);
+    } catch (_e) {
+      failed.value = true;
+    } finally {
+      loading.value = false;
+    }
+  }
+
+  // ===== 搜索 =====
+
+  function matchesQuery(row: PickRow, query: string): boolean {
+    if (row.displayName.toLowerCase().indexOf(query) >= 0) {
+      return true;
+    }
+    if (row.remark.length > 0 && row.remark.toLowerCase().indexOf(query) >= 0) {
+      return true;
+    }
+    if (row.nickName.length > 0 && row.nickName.toLowerCase().indexOf(query) >= 0) {
+      return true;
+    }
+    if (row.userName.length > 0 && row.userName.toLowerCase().indexOf(query) >= 0) {
+      return true;
+    }
+    return false;
+  }
+
+  function resetRemoteSearch(): void {
+    if (searchTimer != -1) {
+      clearTimeout(searchTimer);
+      searchTimer = -1;
+    }
+    searchSeq++;
+    remoteState.value = "idle";
+    remote.value = [];
+  }
+
+  /**
+   * 远程搜索（平台用户）：本地已命中的不重复出现，只补非联系人结果。
+   * ★本地命中覆盖备注 / 昵称 / 账号；平台搜索只认账号与昵称，所以「按备注搜」
+   *   完全靠本地全量池，不依赖这个接口。
+   */
+  async function doRemoteSearch(): Promise<void> {
+    const query = keyword.value.trim();
+    if (query.length == 0) {
+      resetRemoteSearch();
+      return;
+    }
+    const seq = ++searchSeq;
+    remoteState.value = "loading";
+    try {
+      const res = await apiImSearchContacts(query, 20);
+      if (seq != searchSeq) {
+        return;
+      }
+      if (apiResCode(res) != SUCCESS_CODE) {
+        remoteState.value = "failed";
+        return;
+      }
+      const rows: PickRow[] = [];
+      const dataRaw = apiResData<any>(res);
+      const dataObj = dataRaw != null ? (dataRaw as UTSJSONObject) : null;
+      if (dataObj != null) {
+        const itemsRaw = dataObj["items"];
+        if (itemsRaw != null) {
+          const items = itemsRaw as UTSJSONObject[];
+          for (let i = 0; i < items.length; i++) {
+            const row = rowFromSearch(items[i]);
+            if (row != null) {
+              rows.push(row);
+            }
+          }
+        }
+      }
+      remote.value = rows;
+      remoteState.value = "done";
+      resolveRowAvatars(remote.value);
+    } catch (_e) {
+      if (seq == searchSeq) {
+        remoteState.value = "failed";
+      }
+    }
+  }
+
+  watch(keyword, (val: string): void => {
+    renderLimit.value = RENDER_INITIAL;
+    if (searchTimer != -1) {
+      clearTimeout(searchTimer);
+      searchTimer = -1;
+    }
+    if (val.trim().length == 0) {
+      resetRemoteSearch();
+      return;
+    }
+    // 防抖 400ms：连打只发最后一次
+    searchTimer = setTimeout((): void => {
+      searchTimer = -1;
+      doRemoteSearch();
+    }, 400);
+  });
+
+  /** 展示行：空关键字 = 全量池；有关键字 = 本地命中 + 远程补位（去重）。 */
+  const displayRows = computed((): PickRow[] => {
+    const query = keyword.value.trim().toLowerCase();
+    if (query.length == 0) {
+      return pool.value;
+    }
+    const out: PickRow[] = [];
+    const seen = new Set<string>();
+    const all = pool.value;
+    for (let i = 0; i < all.length; i++) {
+      const row = all[i];
+      if (matchesQuery(row, query)) {
+        out.push(row);
+        seen.add(row.userId);
+      }
+    }
+    // 池里已存在（哪怕是没命中的联系人）不再重复补：远程结果与通讯录是同一批人
+    const poolIds = new Set<string>();
+    for (let i = 0; i < all.length; i++) {
+      poolIds.add(all[i].userId);
+    }
+    const remoteRows = remote.value;
+    for (let i = 0; i < remoteRows.length; i++) {
+      const row = remoteRows[i];
+      if (seen.has(row.userId) || poolIds.has(row.userId)) {
+        continue;
+      }
+      seen.add(row.userId);
+      out.push(row);
+    }
+    return out;
+  });
+
+  const visibleRows = computed((): PickRow[] => displayRows.value.slice(0, renderLimit.value));
+
+  const listState = computed((): string => {
+    if (!hasKeyword.value) {
+      if (loading.value) {
+        return "loading";
+      }
+      if (failed.value) {
+        return "failed";
+      }
+      return pool.value.length == 0 ? "empty" : "ready";
+    }
+    if (displayRows.value.length > 0) {
+      return "ready";
+    }
+    if (remoteState.value == "loading" || remoteState.value == "idle") {
+      return "loading";
+    }
+    if (remoteState.value == "failed") {
+      return "failed";
+    }
+    return "empty";
+  });
+
+  function handleScrollToLower(): void {
+    if (renderLimit.value >= displayRows.value.length) {
+      return;
+    }
+    renderLimit.value = renderLimit.value + RENDER_STEP;
+  }
+
+  function hideKeyboard(): void {
+    uni.hideKeyboard({ complete: () => {} });
+  }
+
+  /** 回传（单选 / 多选确定共用一个出口）。 */
+  function handleConfirmWith(rows: PickRow[]): void {
+    const entries: ContactPickEntry[] = [];
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i];
+      const entry = new ContactPickEntry();
+      entry.userId = row.userId;
+      entry.displayName = row.displayName;
+      entry.remark = row.remark;
+      entry.nickName = row.nickName;
+      entry.userName = row.userName;
+      entry.avatarRaw = row.avatarRaw;
+      entry.isAgent = row.isAgent;
+      entry.subjectType = row.isAgent ? 2 : 1;
+      entry.tag = row.tag;
+      entry.isContact = row.isContact;
+      entries.push(entry);
+    }
+    emitContactPickResult(requestId.value, mode.value, entries);
+    hideKeyboard();
+    uni.navigateBack({ delta: 1 });
+  }
+
+  function handleConfirm(): void {
+    handleConfirmWith(selected.value);
+  }
+
+  // ===== 选择 =====
+
+  function indexOfSelected(userId: string): number {
+    const list = selected.value;
+    for (let i = 0; i < list.length; i++) {
+      if (list[i].userId == userId) {
+        return i;
+      }
+    }
+    return -1;
+  }
+
+  function isSelected(row: PickRow): boolean {
+    return indexOfSelected(row.userId) >= 0;
+  }
+
+  function handleRowTap(row: PickRow): void {
+    if (!isMulti.value) {
+      handleConfirmWith([row]);
+      return;
+    }
+    const at = indexOfSelected(row.userId);
+    if (at >= 0) {
+      selected.value.splice(at, 1);
+      return;
+    }
+    if (maxCount.value > 0 && selected.value.length >= maxCount.value) {
+      uni.showToast({ title: tOf("Mobile.ContactPick.limit", makeCountParams(maxCount.value)), icon: "none" });
+      return;
+    }
+    selected.value.push(row);
+  }
+
+  function handleSelectAll(): void {
+    const list = displayRows.value;
+    const next: PickRow[] = copyRows(selected.value);
+    let hitLimit = false;
+    for (let i = 0; i < list.length; i++) {
+      const row = list[i];
+      if (indexOfSelected(row.userId) >= 0) {
+        continue;
+      }
+      if (maxCount.value > 0 && next.length >= maxCount.value) {
+        hitLimit = true;
+        break;
+      }
+      next.push(row);
+    }
+    selected.value = next;
+    if (hitLimit) {
+      uni.showToast({ title: tOf("Mobile.ContactPick.limit", makeCountParams(maxCount.value)), icon: "none" });
+    }
+  }
+
+  function handleClearAll(): void {
+    selected.value = [];
+  }
+
+  function handleClearKeyword(): void {
+    keyword.value = "";
+  }
+
+  /** 失败态重试：搜索态重发搜索，否则重拉通讯录。 */
+  function handleRetry(): void {
+    if (hasKeyword.value) {
+      doRemoteSearch();
+      return;
+    }
+    loadData();
+  }
+
+  function handleClose(): void {
+    hideKeyboard();
+    uni.navigateBack({ delta: 1 });
+  }
+
+  // ===== 生命周期 =====
+
+  onLoad((options: any): void => {
+    requestId.value = option(options, "reqId");
+    const req = takeContactPickRequest(requestId.value);
+    pageTitle.value = option(options, "title");
+    if (pageTitle.value.length == 0) {
+      pageTitle.value = t("Mobile.ContactPick.title");
+    }
+    mode.value = option(options, "mode");
+    if (mode.value != "single") {
+      mode.value = "multi";
+    }
+    const maxParsed = parseFloat(option(options, "max"));
+    maxCount.value = isNaN(maxParsed) ? 0 : maxParsed;
+    convId.value = option(options, "convId");
+    allowAgents.value = option(options, "allowAgents") != "0";
+    searchHint.value = option(options, "searchHint");
+    if (req != null) {
+      // 登记表命中：标题 / 模式 / 上限以对象为准（URL 只是兜底副本）
+      if (req.title.length > 0) {
+        pageTitle.value = req.title;
+      }
+      mode.value = req.mode == "single" ? "single" : "multi";
+      maxCount.value = req.maxCount;
+      convId.value = req.convId;
+      allowAgents.value = req.allowAgents;
+      if (req.searchPlaceholder.length > 0) {
+        searchHint.value = req.searchPlaceholder;
+      }
+      presetEntries = req.selected;
+      extraEntries = req.extraContacts;
+      excludeIds = req.excludeUserIds;
+      // 已在会的智能体：id 跨来源不可比，预先把名字归一进排除集
+      excludedAgentNameKeys.clear();
+      for (let i = 0; i < req.excludeAgentNames.length; i++) {
+        const key = agentNameKey(req.excludeAgentNames[i]);
+        if (key.length > 0) {
+          excludedAgentNameKeys.add(key);
+        }
+      }
+    }
+    // 已选先上屏（不等接口）：进页立刻能看到勾选态
+    const presetRows: PickRow[] = [];
+    for (let i = 0; i < presetEntries.length; i++) {
+      const entry = presetEntries[i];
+      if (isExcluded(entry.userId) || (entry.isAgent && !allowAgents.value)) {
+        continue;
+      }
+      if (entry.isAgent && isExcludedAgentName(entry.displayName, entry.nickName)) {
+        continue;
+      }
+      presetRows.push(rowFromEntry(entry));
+    }
+    selected.value = presetRows;
+    loadData();
+  });
+
+  onReady((): void => {
+    safeBottomPx.value = getSafeAreaBottom();
+  });
+
+  onUnmounted((): void => {
+    if (searchTimer != -1) {
+      clearTimeout(searchTimer);
+      searchTimer = -1;
+    }
+    if (rowsRefreshTimer != 0) {
+      clearTimeout(rowsRefreshTimer);
+      rowsRefreshTimer = 0;
+    }
+    searchSeq++;
+  });
+
+  // ===== 展示工具 =====
+
+  function avatarLetter(name: string): string {
+    const trimmed = name.trim();
+    if (trimmed.length == 0) {
+      return "#";
+    }
+    return trimmed.charAt(0).toUpperCase();
+  }
+
+  const AVATAR_GRADIENTS: string[] = [
+    "linear-gradient(to bottom right, #8f9bf0, #5a67d9)",
+    "linear-gradient(to bottom right, #7fe0c8, #3fae94)",
+    "linear-gradient(to bottom right, #f0c06a, #e0942e)",
+    "linear-gradient(to bottom right, #7fb0f0, #4a7fd9)",
+    "linear-gradient(to bottom right, #f0b06a, #e08a2e)",
+  ];
+
+  function avatarGradient(name: string): string {
+    let sum = 0;
+    for (let i = 0; i < name.length; i++) {
+      const code = name.charCodeAt(i);
+      if (code == null) {
+        continue;
+      }
+      sum += code;
+    }
+    return AVATAR_GRADIENTS[sum % AVATAR_GRADIENTS.length];
+  }
+</script>
+
+<style lang="scss" scoped>
+  .cp-page {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    background-color: #ffffff;
+  }
+
+  .cp-header {
+    height: 48px;
+    padding: 0 8px;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    background-color: #ffffff;
+  }
+
+  .cp-header__btn {
+    width: 40px;
+    height: 40px;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+
+  .cp-header__btn--active {
+    opacity: 0.6;
+  }
+
+  .cp-header__btn--ghost {
+    opacity: 0;
+  }
+
+  .cp-header__title {
+    flex: 1;
+    min-width: 0;
+    text-align: center;
+    font-size: 17px;
+    line-height: 24px;
+    font-weight: 600;
+    color: #141416;
+  }
+
+  .cp-search {
+    padding: 4px 16px 8px;
+    background-color: #ffffff;
+  }
+
+  .cp-search__box {
+    height: 38px;
+    padding: 0 10px;
+    border-radius: 10px;
+    background-color: #f4f4f7;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .cp-search__input {
+    flex: 1;
+    min-width: 0;
+    margin-left: 8px;
+    height: 38px;
+    font-size: 14px;
+    color: #1c1b20;
+    /* #ifdef H5 */
+    line-height: 38px;
+    /* #endif */
+  }
+
+  .cp-search__clear {
+    width: 24px;
+    height: 24px;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .cp-search__clear--active {
+    opacity: 0.5;
+  }
+
+  .cp-toolbar {
+    height: 40px;
+    padding: 0 16px;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    background-color: #ffffff;
+    border-bottom: 1px solid #f0eff3;
+  }
+
+  .cp-toolbar__count {
+    font-size: 13px;
+    line-height: 18px;
+    color: #777481;
+  }
+
+  .cp-toolbar__space {
+    flex: 1;
+  }
+
+  .cp-link {
+    margin-left: 18px;
+    padding: 2px 0;
+    font-size: 13px;
+    line-height: 18px;
+    color: #5147ff;
+  }
+
+  .cp-link--active {
+    opacity: 0.5;
+  }
+
+  .cp-list {
+    flex: 1;
+    min-height: 0;
+    background-color: #ffffff;
+  }
+
+  .cp-rows {
+    display: flex;
+    flex-direction: column;
+  }
+
+  .cp-row {
+    padding: 10px 16px;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    border-bottom: 1px solid #f4f3f7;
+  }
+
+  .cp-row--active {
+    background-color: #f5f6fa;
+  }
+
+  .cp-check {
+    width: 20px;
+    height: 20px;
+    margin-right: 12px;
+    border-radius: 10px;
+    border: 1px solid #d3d4dc;
+    background-color: #ffffff;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+
+  .cp-check--on {
+    border-color: #5147ff;
+    background-color: #5147ff;
+  }
+
+  .cp-avatar {
+    width: 44px;
+    height: 44px;
+    border-radius: 22px;
+    flex-shrink: 0;
+  }
+
+  /* 真图裁切容器（★不能只给 image 自身写 border-radius：见模板注释） */
+  .cp-avatar-clip {
+    width: 44px;
+    height: 44px;
+    border-radius: 22px;
+    overflow: hidden;
+    flex-shrink: 0;
+  }
+
+  .cp-avatar-img {
+    width: 100%;
+    height: 100%;
+  }
+
+  .cp-avatar--text {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .cp-avatar__letter {
+    font-size: 18px;
+    line-height: 22px;
+    font-weight: 600;
+    color: #ffffff;
+  }
+
+  .cp-body {
+    flex: 1;
+    min-width: 0;
+    margin-left: 12px;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .cp-name-line {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .cp-name {
+    flex-shrink: 1;
+    font-size: 15px;
+    line-height: 21px;
+    color: #22212a;
+  }
+
+  .cp-tag {
+    margin-left: 8px;
+    padding: 1px 6px;
+    border-radius: 4px;
+    background-color: #efedff;
+    font-size: 10px;
+    line-height: 15px;
+    color: #5147ff;
+    flex-shrink: 0;
+  }
+
+  .cp-radio {
+    width: 20px;
+    height: 20px;
+    margin-left: 12px;
+    border-radius: 10px;
+    border: 1px solid #d3d4dc;
+    background-color: #ffffff;
+    flex-shrink: 0;
+  }
+
+  .cp-radio--on {
+    border-width: 6px;
+    border-color: #5147ff;
+  }
+
+  .cp-state {
+    padding: 80px 24px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+  }
+
+  .cp-state__text {
+    font-size: 14px;
+    line-height: 20px;
+    color: #9a98a5;
+  }
+
+  .cp-more {
+    padding: 14px 0;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .cp-more__text {
+    font-size: 12px;
+    line-height: 17px;
+    color: #b0aebc;
+  }
+
+  .cp-truncated {
+    padding: 8px 16px 4px;
+  }
+
+  .cp-truncated__text {
+    font-size: 11px;
+    line-height: 16px;
+    color: #b0aebc;
+  }
+
+  /* 固定底部：scroll-view 的 flex:1 在 Android 上会压扁同级 footer（发起会议页同款） */
+  .cp-footer {
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    padding: 8px 12px 8px 12px;
+    background-color: #ffffff;
+  }
+
+  .cp-confirm {
+    height: 46px;
+    border-radius: 23px;
+    background-color: #111111;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .cp-confirm--active {
+    opacity: 0.85;
+  }
+
+  .cp-confirm__text {
+    font-size: 15px;
+    line-height: 21px;
+    font-weight: 600;
+    color: #ffffff;
+  }
+</style>

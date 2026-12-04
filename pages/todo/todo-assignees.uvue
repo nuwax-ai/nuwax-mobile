@@ -134,20 +134,24 @@
           <safety-zone />
           <view class="group-pick__bar">
             <view class="group-pick__side group-pick__side--left">
-              <text class="assignee__action assignee__action--cancel" @click="closePickedList">{{ t("Mobile.Common.cancel") }}</text>
+              <view class="picked-list__back" hover-class="picked-list__back--hover" @click="closePickedList">
+                <back-chevron :size="20" color="#1f2329" />
+              </view>
             </view>
             <view class="group-pick__title">
-              <text class="group-pick__title-name text-ellipsis">{{ titleText }}</text>
+              <text class="group-pick__title-name text-ellipsis">{{ t("Mobile.Discover.todoAssigneeSelected") }}</text>
             </view>
-            <view class="group-pick__side group-pick__side--right"></view>
+            <view class="group-pick__side group-pick__side--right">
+              <text class="assignee__action" @click="confirmPickedList">{{ pickedConfirmText }}</text>
+            </view>
           </view>
         </view>
         <scroll-view class="picked-list__scroll" direction="vertical" :show-scrollbar="false">
-          <view v-if="pickedPeople.length == 0" class="group-pick__hint">
+          <view v-if="pickedDraft.length == 0" class="group-pick__hint">
             <text class="assignee__state-text">{{ t("Mobile.Discover.todoAssigneePickEmpty") }}</text>
           </view>
           <view
-            v-for="person in pickedPeople"
+            v-for="person in pickedDraft"
             :key="'s-' + person.userId"
             class="assignee__row"
           >
@@ -310,6 +314,8 @@
 
   const groupPickPopupRef = ref<any | null>(null);
   const pickedListPopupRef = ref<any | null>(null);
+  /** 已选列表弹层的本地草稿：只有点「确定」才写回 selectedPeople / 负责人草稿。 */
+  const pickedDraft = ref<TodoCandidate[]>([]);
   /** 弹层标题 / 群行用的群名（不含人数）。 */
   const groupPickName = ref<string>("");
   const groupPickAvatar = ref<string>("");
@@ -383,9 +389,16 @@
     return item.name.indexOf(keyword) >= 0;
   }
 
-  /** 已添加的负责人，用于顶部头像横滑与已选列表。 */
+  /** 已添加的负责人，用于顶部头像横滑。 */
   const pickedPeople = computed((): TodoCandidate[] => {
     return selectedPeople.value;
+  });
+
+  /** 已选列表弹层右上角「确定(N)」：N 为草稿里的人数。 */
+  const pickedConfirmText = computed((): string => {
+    const params = new Map<string, string | number>();
+    params.set("count", pickedDraft.value.length);
+    return translateFn("Mobile.Discover.todoAssigneePickConfirm", toI18nParams(params), "");
   });
 
   /**
@@ -409,14 +422,6 @@
     proxy.$callMethod(methodName);
   }
 
-  function openPickedList(): void {
-    callPickedList("open");
-  }
-
-  function closePickedList(): void {
-    callPickedList("close");
-  }
-
   function copyCandidate(source: TodoCandidate, picked: boolean, avatar: string): TodoCandidate {
     const item = new TodoCandidate();
     item.userId = source.userId;
@@ -427,6 +432,23 @@
     item.self = source.self;
     item.group = source.group;
     return item;
+  }
+
+  /** 打开已选列表：把当前已选复制成草稿，弹层内的删除只改草稿，点「确定」才生效。 */
+  function openPickedList(): void {
+    const next: TodoCandidate[] = [];
+    const list = selectedPeople.value;
+    for (let i = 0; i < list.length; i++) {
+      next.push(copyCandidate(list[i], true, list[i].avatar));
+    }
+    pickedDraft.value = next;
+    callPickedList("open");
+  }
+
+  /** 左上角返回图标：直接关闭，丢弃弹层内未确认的删除。 */
+  function closePickedList(): void {
+    pickedDraft.value = [];
+    callPickedList("close");
   }
 
   /**
@@ -522,15 +544,20 @@
     resolveCandidateAvatars(candidates.value);
   }
 
-  /** 从已选列表删除某人，并同步联系人勾选。 */
+  /** 从已选列表草稿删除某人；点「确定」后才真正生效。 */
   function removePicked(userId: string): void {
     if (userId.length == 0) {
       return;
     }
-    setPersonSelected(userId, false);
-    if (selectedPeople.value.length == 0) {
-      closePickedList();
+    const next: TodoCandidate[] = [];
+    const current = pickedDraft.value;
+    for (let i = 0; i < current.length; i++) {
+      if (current[i].userId == userId) {
+        continue;
+      }
+      next.push(copyCandidate(current[i], true, current[i].avatar));
     }
+    pickedDraft.value = next;
   }
 
   const filteredGroups = computed((): TodoCandidate[] => {
@@ -679,6 +706,36 @@
     return false;
   }
 
+  /**
+   * 已选列表点「确定」：把草稿写回已选快照、负责人草稿，并同步主列表勾选态。
+   * 未点确定直接返回时，删除不生效。
+   */
+  function confirmPickedList(): void {
+    const nextSelected: TodoCandidate[] = [];
+    const draft = pickedDraft.value;
+    for (let i = 0; i < draft.length; i++) {
+      nextSelected.push(copyCandidate(draft[i], true, draft[i].avatar));
+    }
+    selectedPeople.value = nextSelected;
+    resolveCandidateAvatars(selectedPeople.value);
+    publishSelectedPeople();
+
+    const nextCandidates: TodoCandidate[] = [];
+    const catalog = candidates.value;
+    for (let i = 0; i < catalog.length; i++) {
+      const row = catalog[i];
+      if (row.group) {
+        nextCandidates.push(copyCandidate(row, false, row.avatar));
+        continue;
+      }
+      nextCandidates.push(copyCandidate(row, includesSelected(row.userId, false), row.avatar));
+    }
+    candidates.value = nextCandidates;
+    resolveCandidateAvatars(candidates.value);
+    pickedDraft.value = [];
+    callPickedList("close");
+  }
+
   function memberDisplayName(row: UTSJSONObject): string {
     const nick = readText(row, "nickName");
     if (nick.length > 0) {
@@ -804,6 +861,14 @@
         selectedNext.push(copyCandidate(selected[i], true, same ? "" : selected[i].avatar));
       }
       selectedPeople.value = selectedNext;
+      // 已选列表弹层读的是草稿，头像加载失败也要同步清掉，避免反复触发 @error
+      const draftNext: TodoCandidate[] = [];
+      const draft = pickedDraft.value;
+      for (let i = 0; i < draft.length; i++) {
+        const same = draft[i].userId == userId;
+        draftNext.push(copyCandidate(draft[i], true, same ? "" : draft[i].avatar));
+      }
+      pickedDraft.value = draftNext;
     }
   }
 
@@ -1454,6 +1519,21 @@
   .picked-list__scroll {
     flex: 1;
     height: 0;
+  }
+
+  /* 左上角返回图标：保留 44px 点击区，视觉居中 */
+  .picked-list__back {
+    width: 32px;
+    height: 44px;
+    margin-left: -6px;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: flex-start;
+  }
+
+  .picked-list__back--hover {
+    opacity: 0.6;
   }
 
   .assignee__state {

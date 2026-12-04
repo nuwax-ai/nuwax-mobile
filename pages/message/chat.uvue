@@ -12,7 +12,7 @@
 </template>
 
 <script setup lang="uts">
-  import { nextTick, ref, type ComponentPublicInstance } from "vue";
+  import { nextTick, onUnmounted, ref, type ComponentPublicInstance } from "vue";
   import { onLoad, onReady, onShow, onHide, onUnload, onBackPress } from "@dcloudio/uni-app";
   import ChatView from "./components/chat-view.uvue";
   import MeetingInviteBanner from "@/components/meeting-invite-banner/meeting-invite-banner.uvue";
@@ -28,17 +28,27 @@
   let showPending = false;
   let hidePending = false;
   let readyPending = false;
-  let unloadPending = false;
+  let lifecycleDisposed = false;
+  let flushQueued = false;
+  let flushRetryTimer = 0;
 
   function flushLifecycle(attempt: number): void {
+    if (lifecycleDisposed) return;
     const proxy = chatRef.value as ComponentPublicInstance | null;
     if (proxy == null) {
-      if (attempt < 8) setTimeout((): void => { flushLifecycle(attempt + 1); }, 16);
+      if (attempt < 8) {
+        flushRetryTimer = setTimeout((): void => {
+          flushRetryTimer = 0;
+          flushLifecycle(attempt + 1);
+        }, 16);
+      }
       return;
     }
     if (initPending && loadOptions != null) {
+      const options = loadOptions;
       initPending = false;
-      proxy.$callMethod("initFromOptions", loadOptions);
+      loadOptions = null;
+      proxy.$callMethod("initFromOptions", options);
     }
     if (showPending) {
       showPending = false;
@@ -52,14 +62,28 @@
       hidePending = false;
       proxy.$callMethod("onPageHide");
     }
-    if (unloadPending) {
-      unloadPending = false;
-      proxy.$callMethod("onPageUnload");
-    }
   }
 
   function scheduleFlush(): void {
-    nextTick((): void => { flushLifecycle(0); });
+    if (lifecycleDisposed || flushQueued || flushRetryTimer != 0) return;
+    flushQueued = true;
+    nextTick((): void => {
+      flushQueued = false;
+      flushLifecycle(0);
+    });
+  }
+
+  function disposeLifecycle(): void {
+    if (lifecycleDisposed) return;
+    lifecycleDisposed = true;
+    if (flushRetryTimer != 0) clearTimeout(flushRetryTimer);
+    flushRetryTimer = 0;
+    loadOptions = null;
+    const proxy = chatRef.value as ComponentPublicInstance | null;
+    if (proxy != null) {
+      proxy.$callMethod("onPageHide");
+      proxy.$callMethod("onPageUnload");
+    }
   }
 
   function handleClose(): void {
@@ -89,6 +113,7 @@
   });
 
   onHide(() => {
+    showPending = false;
     const proxy = chatRef.value as ComponentPublicInstance | null;
     if (proxy != null) {
       proxy.$callMethod("onPageHide");
@@ -97,11 +122,8 @@
     }
   });
 
-  onUnload(() => {
-    hidePending = true;
-    unloadPending = true;
-    flushLifecycle(0);
-  });
+  onUnload(disposeLifecycle);
+  onUnmounted(disposeLifecycle);
 
   onBackPress((options: OnBackPressOptions): boolean => {
     const proxy = chatRef.value as ComponentPublicInstance | null;

@@ -142,6 +142,7 @@
   import { syncNativeTabBarState } from "@/utils/commonBusiness";
   import { getStatusBarHeight } from "@/utils/system.uts";
   import { readMainTabSafeArea, type MainTabSafeArea } from "@/utils/mainTabSafeArea";
+  import { isAppInBackground } from "@/utils/appLifecycle";
   import { maybePromptProfileSetup } from "@/utils/profileSetupPrompt";
   import { closeTopPopup } from "@/utils/popupBackRegistry";
   import { emptyI18nParams, t as translateFn } from "@/utils/i18n";
@@ -181,6 +182,7 @@
   const props = defineProps<{ visible: boolean; pageReady: boolean }>();
   let contentMounted = false;
   let contentReady = false;
+  let contentVisibilityRevision = 0;
 
   let pullPlatformThresholdOffsetPx = 0;
   // #ifdef APP-ANDROID
@@ -488,6 +490,11 @@
   let taskReachedTrigger = false;
   let taskHapticFired = false;
   let stageAnimationTimer = 0;
+  let pullChatInitTimer = 0;
+  let pullChatLayoutTimer = 0;
+  // #ifdef APP-ANDROID
+  let pullChatLayoutPending = false;
+  // #endif
   let stageShellEl: UniElement | null = null;
   let stageShellFadeEl: UniElement | null = null;
   let stageChatEl: UniElement | null = null;
@@ -706,11 +713,14 @@
   }
 
   function resolveStageNodes(): void {
+    if (!showCommercialTabs.value) return;
     if (stageShellEl == null) stageShellEl = uni.getElementById("partner-pull-shell") as UniElement | null;
     if (stageShellFadeEl == null) stageShellFadeEl = uni.getElementById("partner-pull-shell-fade") as UniElement | null;
-    if (stageChatEl == null) stageChatEl = uni.getElementById("partner-pull-chat") as UniElement | null;
-    if (stageTaskEl == null) stageTaskEl = uni.getElementById("partner-pull-task") as UniElement | null;
+    if (stageChatEl == null && pullChatPrepared.value) stageChatEl = uni.getElementById("partner-pull-chat") as UniElement | null;
+    if (stageTaskEl == null && pullTaskPrepared.value) stageTaskEl = uni.getElementById("partner-pull-task") as UniElement | null;
+    // #ifndef APP-HARMONY
     if (stageScrimEl == null) stageScrimEl = uni.getElementById("partner-pull-scrim") as UniElement | null;
+    // #endif
     if (stagePullHintEl == null) stagePullHintEl = uni.getElementById("partner-pull-release-hint") as UniElement | null;
     if (stageTabBarEl == null) stageTabBarEl = uni.getElementById("main-common-tab-bar") as UniElement | null;
   }
@@ -732,13 +742,17 @@
     setNodeTransition(stageTabBarEl, durationMs, "transform");
   }
 
+  // #ifndef APP-HARMONY
   function setStageHitTesting(chatVisible: boolean): void {
-    resolveStageNodes();
+    if (!showCommercialTabs.value || !pullChatPrepared.value) return;
+    if (stageShellEl == null) stageShellEl = uni.getElementById("partner-pull-shell") as UniElement | null;
+    if (stageChatEl == null) stageChatEl = uni.getElementById("partner-pull-chat") as UniElement | null;
     const shell = stageShellEl;
     const chat = stageChatEl;
     if (shell != null) shell.style.setProperty("pointer-events", chatVisible ? "none" : "auto");
     if (chat != null) chat.style.setProperty("pointer-events", chatVisible ? "auto" : "none");
   }
+  // #endif
 
   function firePullHaptic(): void {
     if (pullHapticFired) return;
@@ -900,7 +914,9 @@
     pullReachedTrigger = false;
     pullHintReached.value = false;
     pullHapticFired = false;
+    // #ifndef APP-HARMONY
     setStageHitTesting(false);
+    // #endif
     if (!pullChatActive.value) setAndroidScrollInteractionEnabled("im-chat-body", false);
     if (!pullChatActive.value) hidePreparedChat();
     if (animated) {
@@ -969,7 +985,9 @@
       pullHintReached.value = false;
       pullHapticFired = false;
       setStageTransition(0);
+      // #ifndef APP-HARMONY
       setStageHitTesting(true);
+      // #endif
       // #ifdef APP-HARMONY
       finishHarmonyStageCommit();
       // #endif
@@ -978,6 +996,13 @@
 
   function handlePullGestureStart(): void {
     if (!pullChatPrepared.value || pullChatActive.value || stageAnimating || activeIndex.value != 0) return;
+    // #ifdef APP-ANDROID
+    if (pullChatLayoutPending && pullChatLayoutTimer == 0) {
+      pullChatLayoutPending = false;
+      disableAndroidOverScroll("im-chat-body");
+      setAndroidScrollInteractionEnabled("im-chat-body", false);
+    }
+    // #endif
     invalidateShellHome();
     clearStageAnimationTimer();
     resolveStageNodes();
@@ -1527,32 +1552,54 @@
     };
   }
 
-  function initPreparedChat(attempt: number): void {
+  function isPreparedChatCurrent(key: number): boolean {
+    return contentMounted && showCommercialTabs.value && pullChatPrepared.value && key == pullChatKey.value;
+  }
+
+  function initPreparedChat(key: number, attempt: number): void {
+    if (!isPreparedChatCurrent(key)) return;
     const proxy = pullChatRef.value as ComponentPublicInstance | null;
     const options = pullChatOptions;
     if (proxy == null || options == null) {
-      if (attempt < 8 && pullChatPrepared.value) setTimeout((): void => { initPreparedChat(attempt + 1); }, 16);
+      if (attempt < 8) {
+        pullChatInitTimer = setTimeout((): void => {
+          pullChatInitTimer = 0;
+          initPreparedChat(key, attempt + 1);
+        }, 16);
+      }
       return;
     }
     proxy.$callMethod("initFromOptions", options);
     proxy.$callMethod("onPageReady");
     pullChatShown = false;
     nextTick((): void => {
-      clearStageNodes();
-      resolveStageNodes();
+      if (!isPreparedChatCurrent(key) || !props.visible || isAppInBackground() || pullChatActive.value || pullGestureActive || stageAnimating) return;
       resetPullStage(false);
     });
     // 背层会话的消息列表关掉 Android 原生 overscroll：拉伸期间 touch 坐标会在
     // 「屏幕坐标 / 内容坐标」两套基准间切换，上滑收起手势的距离值来回跳、卡片持续抖动。
     // 列表挂载需要一两拍，这里延迟一次；重复调用幂等。
-    setTimeout((): void => {
+    // #ifdef APP-ANDROID
+    pullChatLayoutPending = true;
+    pullChatLayoutTimer = setTimeout((): void => {
+      pullChatLayoutTimer = 0;
+      if (!isPreparedChatCurrent(key) || !props.visible) return;
+      pullChatLayoutPending = false;
       disableAndroidOverScroll("im-chat-body");
       // 初始化后 300ms 内若用户已经完成下拉进入，不能让这笔旧定时器把前台列表再禁用。
       if (!pullChatActive.value) setAndroidScrollInteractionEnabled("im-chat-body", false);
     }, 300);
+    // #endif
   }
 
   function unloadPreparedChat(): void {
+    if (pullChatInitTimer != 0) clearTimeout(pullChatInitTimer);
+    if (pullChatLayoutTimer != 0) clearTimeout(pullChatLayoutTimer);
+    pullChatInitTimer = 0;
+    pullChatLayoutTimer = 0;
+    // #ifdef APP-ANDROID
+    pullChatLayoutPending = false;
+    // #endif
     const proxy = pullChatRef.value as ComponentPublicInstance | null;
     if (proxy != null) {
       hidePreparedChat();
@@ -1573,8 +1620,9 @@
     pullChatShown = false;
     pullChatKey.value = pullChatKey.value + 1;
     pullChatPrepared.value = true;
-    clearStageNodes();
-    nextTick((): void => { initPreparedChat(0); });
+    stageChatEl = null;
+    const key = pullChatKey.value;
+    nextTick((): void => { initPreparedChat(key, 0); });
   }
 
   function warmPartnerVoiceSurface(): void {
@@ -1619,14 +1667,22 @@
     // #ifdef APP
     recordDiagnosticTabShow(mainTabActivePath.value);
     // #endif
-    if (pullChatPrepared.value && pullChatActive.value) {
-      setAndroidScrollInteractionEnabled("im-chat-body", true);
-      showPreparedChat();
-      nextTick((): void => { setStageHitTesting(true); });
-    } else {
-      setAndroidScrollInteractionEnabled("im-chat-body", false);
-      nextTick((): void => { setStageHitTesting(false); });
+    const hasPreparedChat = showCommercialTabs.value && pullChatPrepared.value;
+    if (hasPreparedChat) {
+      const chatVisible = pullChatActive.value;
+      setAndroidScrollInteractionEnabled("im-chat-body", chatVisible);
+      if (chatVisible) showPreparedChat();
     }
+    // 鸿蒙壳层和聊天层的 pointer-events 由过渡样式维护，恢复前台无需查节点。
+    // #ifndef APP-HARMONY
+    if (hasPreparedChat) {
+      const revision = contentVisibilityRevision;
+      nextTick((): void => {
+        if (!contentMounted || !props.visible || revision != contentVisibilityRevision || isAppInBackground() || stageAnimating) return;
+        setStageHitTesting(pullChatActive.value);
+      });
+    }
+    // #endif
     if (contentReady) promptProfileSetup();
     warmPartnerVoiceSurface();
   }
@@ -1636,15 +1692,14 @@
     contentReady = true;
     safeArea.value = readMainTabSafeArea();
     nextTick((): void => {
-      if (!contentMounted) return;
-      resolveStageNodes();
-      if (props.visible) promptProfileSetup();
+      if (contentMounted && props.visible) promptProfileSetup();
     });
   }
 
   function hideContent(): void {
+    contentVisibilityRevision += 1;
     mainTabPageVisible.value = false;
-    setAndroidScrollInteractionEnabled("im-chat-body", false);
+    if (pullChatPrepared.value) setAndroidScrollInteractionEnabled("im-chat-body", false);
     hidePreparedChat();
   }
 
@@ -1660,11 +1715,21 @@
     if (visible) showContent(); else hideContent();
   });
   watch((): boolean => props.pageReady, (_ready: boolean) => { readyContent(); });
+  watch((): boolean => showCommercialTabs.value, (commercial: boolean) => {
+    if (commercial) return;
+    if (pullChatPrepared.value) unloadPreparedChat();
+    pullChatActive.value = false;
+    pullChatPrepared.value = false;
+    pullChatUrl = "";
+    pullChatOptions = null;
+    clearStageNodes();
+  });
 
   onUnmounted(() => {
     contentMounted = false;
     hideContent();
     clearStageAnimationTimer();
+    invalidateShellHome();
     dismissPartnerVoiceDrawer();
     if (pullChatPrepared.value) unloadPreparedChat();
     clearStageNodes();
@@ -1703,22 +1768,22 @@
 
   function onPageResize(options: OnResizeOptions): void {
     safeArea.value = readMainTabSafeArea();
-    if (pullChatActive.value && !closeGestureActive) {
-      resolveStageNodes();
+    if (props.visible && showCommercialTabs.value && pullChatActive.value && !closeGestureActive) {
       // #ifdef APP-HARMONY
       harmonyShellStyle.value = "transform: translateY(" + screenHeight() + "px); pointer-events: none; " + harmonyTransition(0, "transform");
       // #endif
       // #ifndef APP-HARMONY
+      if (stageShellEl == null) stageShellEl = uni.getElementById("partner-pull-shell") as UniElement | null;
       const shell = stageShellEl;
       if (shell != null) shell.style.setProperty("transform", "translateY(" + screenHeight() + "px)");
       // #endif
     }
-    if (pullTaskActive.value && !taskCloseActive) {
-      resolveStageNodes();
+    if (props.visible && showCommercialTabs.value && pullTaskActive.value && !taskCloseActive) {
       // #ifdef APP-HARMONY
       harmonyShellStyle.value = "transform: translateY(" + screenHeight() + "px); pointer-events: none; " + harmonyTransition(0, "transform");
       // #endif
       // #ifndef APP-HARMONY
+      if (stageShellEl == null) stageShellEl = uni.getElementById("partner-pull-shell") as UniElement | null;
       const taskShell = stageShellEl;
       if (taskShell != null) taskShell.style.setProperty("transform", "translateY(" + screenHeight() + "px)");
       // #endif

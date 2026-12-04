@@ -16,10 +16,6 @@
       <index-content
         :stage-pull="true"
         @stage-close="closePullTask"
-        @stage-swipe-start="handleTaskSwipeStart"
-        @stage-swipe-move="handleTaskSwipeMove"
-        @stage-swipe-end="handleTaskSwipeEnd"
-        @stage-swipe-cancel="handleTaskSwipeCancel"
       />
     </view>
     <!-- 鸿蒙拖动期保留与 Android/iOS 一致的薄灰蒙层；提交时通过 v-if 直接卸载，
@@ -201,6 +197,12 @@
   const CLOSE_FAST_MIN_PX = 56;
   const CLOSE_FAST_VELOCITY = 900;
   const STAGE_DURATION_MS = 260;
+  /** 返回前先用一帧落下横向起点，避免从底部位移直接插值成斜向动画。 */
+  const STAGE_RETURN_SEED_MS = 16;
+  /** 横向返回略慢于普通 Stage 回弹，更贴近原生页面返回手感。 */
+  const STAGE_RETURN_DURATION_MS = 300;
+  /** 对齐原生页面返回的后页视差：消息列表从左侧约四分之一屏回到原位。 */
+  const STAGE_RETURN_PARALLAX_RATIO = 0.25;
   /** 达到阈值后松手进入会话统一稍放慢；未达阈值的取消回弹仍保持 260ms。 */
   const PULL_COMMIT_DURATION_MS = 340;
   const STAGE_EASING = "cubic-bezier(0.22, 0.78, 0.2, 1)";
@@ -554,7 +556,7 @@
     harmonyShellStyle.value = "transform: translateY(0px); pointer-events: auto; " + harmonyTransition(duration, "transform");
     harmonyShellFadeStyle.value = "opacity: 0; " + harmonyTransition(duration, "opacity");
     if (!harmonyChatHiddenForTask) {
-      harmonyChatStyle.value = "transform: translateY(0px) scale(" + PULL_CHAT_BASE_SCALE + "); opacity: 1; pointer-events: none; " + harmonyTransition(duration, "transform");
+      harmonyChatStyle.value = "z-index: 1; transform: translateY(0px) scale(" + PULL_CHAT_BASE_SCALE + "); opacity: 1; pointer-events: none; " + harmonyTransition(duration, "transform");
     }
     harmonyScrimStyle.value = "opacity: " + SCRIM_DIM_OPACITY + ";";
     harmonyPullHintStyle.value = "top: " + pullHintTopPx + "px; transform: translateY(-2px); background-color: " + PULL_HINT_BACKGROUND_COLOR + "; opacity: 0; " + harmonyTransition(duration, "opacity");
@@ -665,6 +667,7 @@
   });
 
   function screenHeight(): number { return Math.max(1, uni.getWindowInfo().windowHeight); }
+  function screenWidth(): number { return Math.max(1, uni.getWindowInfo().windowWidth); }
 
   function handleTabChange(index: number): void {
     if (pullChatActive.value || stageAnimating) return;
@@ -887,6 +890,7 @@
     }
     if (shellFade != null) shellFade.style.setProperty("opacity", "0");
     if (chat != null) {
+      chat.style.setProperty("z-index", "1");
       chat.style.setProperty("transform", "translateY(0px) scale(" + PULL_CHAT_BASE_SCALE + ")");
       chat.style.setProperty("opacity", "1");
     }
@@ -1065,6 +1069,10 @@
     // #endif
   }
 
+  /**
+   * 收起下拉会话。上拉返回交互已下线；导航栏/系统返回时，会话层向右退出，
+   * 消息页从左侧轻微回位，模拟普通页面 navigateBack 的视差。
+   */
   function finishChatClose(): void {
     clearStageAnimationTimer();
     // ★收层起点同步落盘草稿（下拉进入的默认智能体会话）：背层会话的「退页」不走页面
@@ -1077,31 +1085,52 @@
     if (chatProxy != null) chatProxy.$callMethod("flushChatDraft");
     resolveStageNodes();
     stageAnimating = true;
-    setStageTransition(STAGE_DURATION_MS);
+    setStageTransition(0);
+    const returnOffset = Math.round(screenWidth() * STAGE_RETURN_PARALLAX_RATIO);
     // #ifdef APP-HARMONY
-    harmonyShellStyle.value = "transform: translateY(0px); pointer-events: auto; " + harmonyTransition(STAGE_DURATION_MS, "transform");
-    harmonyChatStyle.value = "transform: none; opacity: 1; pointer-events: none;";
+    harmonyShellStyle.value = "transform: translateX(" + (-returnOffset) + "px); pointer-events: auto; " + harmonyTransition(0, "transform");
+    // 下拉提交时消息页上保留了 0.14 的白色淡化层；返回静态复位时必须同步清掉，
+    // 否则动画结束后 reset 再清会表现为列表图标突然亮一下。
+    harmonyShellFadeStyle.value = "opacity: 0; " + harmonyTransition(0, "opacity");
+    harmonyChatStyle.value = "z-index: 4; transform: translateX(0px) scale(1); opacity: 1; pointer-events: none; " + harmonyTransition(0, "transform");
     // #endif
     // #ifndef APP-HARMONY
     const chat = stageChatEl;
     const shell = stageShellEl;
+    const shellFade = stageShellFadeEl;
     const scrim = stageScrimEl;
+    setNodeTransition(shell, 0, "transform");
+    setNodeTransition(shellFade, 0, "opacity");
     if (chat != null) {
-      // 退出全程不缩放（与 handleChatSwipeMove 同口径），只上移淡出
-      chat.style.setProperty("transform", "translateY(" + (-screenHeight()) + "px) scale(1)");
-      chat.style.setProperty("opacity", "0");
+      chat.style.setProperty("z-index", "4");
+      chat.style.setProperty("transform", "translateX(0px) scale(1)");
+      chat.style.setProperty("opacity", "1");
     }
     if (shell != null) {
-      shell.style.setProperty("transform", "translateY(0px)");
+      shell.style.setProperty("transform", "translateX(" + (-returnOffset) + "px)");
     }
+    if (shellFade != null) shellFade.style.setProperty("opacity", "0");
     if (scrim != null) scrim.style.setProperty("opacity", "1");
     // #endif
     stageAnimationTimer = setTimeout((): void => {
       stageAnimationTimer = 0;
-      pullChatActive.value = false;
-      hidePreparedChat();
-      resetPullStage(false);
-    }, STAGE_DURATION_MS);
+      // #ifdef APP-HARMONY
+      harmonyShellStyle.value = "transform: translateX(0px); pointer-events: auto; " + harmonyTransition(STAGE_RETURN_DURATION_MS, "transform");
+      harmonyChatStyle.value = "z-index: 4; transform: translateX(" + screenWidth() + "px) scale(1); opacity: 1; pointer-events: none; " + harmonyTransition(STAGE_RETURN_DURATION_MS, "transform");
+      // #endif
+      // #ifndef APP-HARMONY
+      setNodeTransition(shell, STAGE_RETURN_DURATION_MS, "transform");
+      setNodeTransition(chat, STAGE_RETURN_DURATION_MS, "transform");
+      if (shell != null) shell.style.setProperty("transform", "translateX(0px)");
+      if (chat != null) chat.style.setProperty("transform", "translateX(" + screenWidth() + "px) scale(1)");
+      // #endif
+      stageAnimationTimer = setTimeout((): void => {
+        stageAnimationTimer = 0;
+        pullChatActive.value = false;
+        hidePreparedChat();
+        resetPullStage(false);
+      }, STAGE_RETURN_DURATION_MS);
+    }, STAGE_RETURN_SEED_MS);
   }
 
   function cancelChatClose(): void {
@@ -1148,15 +1177,8 @@
     // clearStageAnimationTimer，并从当前合成帧平滑接管。
     resolveStageNodes();
     closeGestureActive = true;
-    // #ifdef APP-HARMONY
-    harmonyShellStyle.value = "transform: translateY(" + screenHeight() + "px); pointer-events: auto; " + harmonyTransition(0, "transform");
-    // #endif
-    // #ifndef APP-HARMONY
-    const shell = stageShellEl;
-    if (shell != null) {
-      shell.style.setProperty("transform", "translateY(" + screenHeight() + "px)");
-    }
-    // #endif
+    // 当前仅保留按钮/系统返回：底层消息列表直接归位并保持静止，
+    // 避免看起来从屏幕下方重新滚上来。
     finishChatClose();
   }
 
@@ -1256,7 +1278,7 @@
     hideHarmonyChatForTask();
     harmonyShellStyle.value = "transform: translateY(0px); pointer-events: auto; " + harmonyTransition(duration, "transform");
     harmonyShellFadeStyle.value = "opacity: 0; " + harmonyTransition(duration, "opacity");
-    harmonyTaskStyle.value = "transform: translateY(0px) scale(" + PULL_CHAT_BASE_SCALE + "); opacity: 0; pointer-events: none; " + harmonyTransition(duration, "transform");
+    harmonyTaskStyle.value = "z-index: 2; transform: translateY(0px) scale(" + PULL_CHAT_BASE_SCALE + "); opacity: 0; pointer-events: none; " + harmonyTransition(duration, "transform");
     harmonyScrimStyle.value = "opacity: " + SCRIM_DIM_OPACITY + ";";
     harmonyPullHintStyle.value = "top: " + pullHintTopPx + "px; transform: translateY(-2px); background-color: " + PULL_HINT_BACKGROUND_COLOR + "; opacity: 0; " + harmonyTransition(duration, "opacity");
     harmonyTabBarStyle.value = "transform: translateY(0px); " + harmonyTransition(duration, "transform");
@@ -1281,6 +1303,7 @@
       const taskTransform = "translateY(0px) scale(" + PULL_CHAT_BASE_SCALE + ")";
       writeTaskLayerStyle("0", taskTransform, "none", duration);
       task.style.setProperty("transition-duration", duration + "ms");
+      task.style.setProperty("z-index", "2");
       task.style.setProperty("transform", taskTransform);
       task.style.setProperty("opacity", "0");
     }
@@ -1421,132 +1444,63 @@
     resetTaskStage(true);
   }
 
-  function handleTaskSwipeStart(): void {
-    if (!pullTaskActive.value || stageAnimating) return;
-    invalidateShellHome();
-    clearStageAnimationTimer();
-    resolveStageNodes();
-    taskCloseActive = true;
-    // #ifdef APP-HARMONY
-    hideHarmonyChatForTask();
-    harmonyShellStyle.value = "transform: translateY(" + screenHeight() + "px); pointer-events: auto; " + harmonyTransition(0, "transform");
-    harmonyTaskStyle.value = "transform: none; opacity: 1; pointer-events: auto;";
-    // #endif
-    // #ifndef APP-HARMONY
-    const shell = stageShellEl;
-    const task = taskBackNode();
-    setStageTransition(0);
-    setNodeTransition(task, 0, "transform, opacity");
-    if (shell != null) shell.style.setProperty("transform", "translateY(" + screenHeight() + "px)");
-    // #endif
-  }
-
-  function handleTaskSwipeMove(distanceValue: number): void {
-    if (!taskCloseActive || stageAnimating) return;
-    const height = screenHeight();
-    const distance = Math.max(0, Math.min(distanceValue, height));
-    // #ifdef APP-HARMONY
-    hideHarmonyChatForTask();
-    harmonyShellStyle.value = "transform: translateY(" + Math.max(0, height - distance * 1.35) + "px); pointer-events: auto; " + harmonyTransition(0, "transform");
-    harmonyTaskStyle.value = "transform: none; opacity: 1; pointer-events: auto;";
-    // #endif
-    // #ifndef APP-HARMONY
-    const fadeProgress = Math.max(0, Math.min(distance / (CLOSE_TRIGGER_PX * 1.6), 1));
-    const task = taskBackNode();
-    const shell = stageShellEl;
-    if (task != null) {
-      task.style.setProperty("transform", "translateY(" + (-distance) + "px) scale(1)");
-      task.style.setProperty("opacity", (1 - fadeProgress * 0.28) + "");
-    }
-    if (shell != null) {
-      shell.style.setProperty("transform", "translateY(" + Math.max(0, height - distance * 1.35) + "px)");
-    }
-    // #endif
-  }
-
-  function finishTaskClose(): void {
+  /** 顶部/系统返回任务页：复用会话返回的横向视差。 */
+  function finishTaskNavigationClose(): void {
     clearStageAnimationTimer();
     resolveStageNodes();
     stageAnimating = true;
+    const returnOffset = Math.round(screenWidth() * STAGE_RETURN_PARALLAX_RATIO);
     // #ifdef APP-HARMONY
     hideHarmonyChatForTask();
-    harmonyShellStyle.value = "transform: translateY(0px); pointer-events: auto; " + harmonyTransition(STAGE_DURATION_MS, "transform");
-    harmonyTaskStyle.value = "transform: translateY(0px) scale(" + PULL_CHAT_BASE_SCALE + "); opacity: 0; pointer-events: none; " + harmonyTransition(STAGE_DURATION_MS, "transform");
+    harmonyShellStyle.value = "transform: translateX(" + (-returnOffset) + "px); pointer-events: auto; " + harmonyTransition(0, "transform");
+    harmonyShellFadeStyle.value = "opacity: 0; " + harmonyTransition(0, "opacity");
+    harmonyTaskStyle.value = "z-index: 4; transform: translateX(0px) scale(1); opacity: 1; pointer-events: none; " + harmonyTransition(0, "transform");
     // #endif
     // #ifndef APP-HARMONY
-    setStageTransition(STAGE_DURATION_MS);
+    setStageTransition(0);
     const task = taskBackNode();
     const shell = stageShellEl;
+    const shellFade = stageShellFadeEl;
     const scrim = stageScrimEl;
-    setNodeTransition(task, STAGE_DURATION_MS, "transform, opacity");
+    setNodeTransition(task, 0, "transform");
+    setNodeTransition(shell, 0, "transform");
+    setNodeTransition(shellFade, 0, "opacity");
     if (task != null) {
-      task.style.setProperty("transform", "translateY(" + (-screenHeight()) + "px) scale(1)");
-      task.style.setProperty("opacity", "0");
+      task.style.setProperty("z-index", "4");
+      task.style.setProperty("transform", "translateX(0px) scale(1)");
+      task.style.setProperty("opacity", "1");
+      task.style.setProperty("pointer-events", "none");
     }
-    if (shell != null) shell.style.setProperty("transform", "translateY(0px)");
+    if (shell != null) shell.style.setProperty("transform", "translateX(" + (-returnOffset) + "px)");
+    if (shellFade != null) shellFade.style.setProperty("opacity", "0");
     if (scrim != null) scrim.style.setProperty("opacity", "1");
     // #endif
     stageAnimationTimer = setTimeout((): void => {
       stageAnimationTimer = 0;
-      pullTaskActive.value = false;
-      stageTaskChatHostActive.value = false;
-      resetTaskStage(false);
-    }, STAGE_DURATION_MS);
-  }
-
-  function cancelTaskClose(): void {
-    clearStageAnimationTimer();
-    stageAnimating = true;
-    // #ifdef APP-HARMONY
-    hideHarmonyChatForTask();
-    harmonyShellStyle.value = "transform: translateY(" + screenHeight() + "px); pointer-events: none; " + harmonyTransition(STAGE_DURATION_MS, "transform");
-    harmonyTaskStyle.value = "transform: none; opacity: 1; pointer-events: auto;";
-    // #endif
-    // #ifndef APP-HARMONY
-    setStageTransition(STAGE_DURATION_MS);
-    const task = taskBackNode();
-    const shell = stageShellEl;
-    setNodeTransition(task, STAGE_DURATION_MS, "transform, opacity");
-    if (task != null) {
-      task.style.setProperty("transform", "translateY(0px) scale(1)");
-      task.style.setProperty("opacity", "1");
-    }
-    if (shell != null) shell.style.setProperty("transform", "translateY(" + screenHeight() + "px)");
-    // #endif
-    stageAnimationTimer = setTimeout((): void => {
-      stageAnimationTimer = 0;
-      stageAnimating = false;
-      taskCloseActive = false;
-      // #ifndef APP-HARMONY
-      clearTaskLayerTransform();
+      // #ifdef APP-HARMONY
+      harmonyShellStyle.value = "transform: translateX(0px); pointer-events: auto; " + harmonyTransition(STAGE_RETURN_DURATION_MS, "transform");
+      harmonyTaskStyle.value = "z-index: 4; transform: translateX(" + screenWidth() + "px) scale(1); opacity: 1; pointer-events: none; " + harmonyTransition(STAGE_RETURN_DURATION_MS, "transform");
       // #endif
-    }, STAGE_DURATION_MS);
-  }
-
-  function handleTaskSwipeEnd(distance: number, velocity: number): void {
-    if (!taskCloseActive || stageAnimating) return;
-    const shouldClose = distance >= CLOSE_TRIGGER_PX || (distance >= CLOSE_FAST_MIN_PX && velocity >= CLOSE_FAST_VELOCITY);
-    if (shouldClose) finishTaskClose();
-    else cancelTaskClose();
-  }
-
-  function handleTaskSwipeCancel(): void {
-    if (!taskCloseActive || stageAnimating) return;
-    cancelTaskClose();
+      // #ifndef APP-HARMONY
+      setNodeTransition(shell, STAGE_RETURN_DURATION_MS, "transform");
+      setNodeTransition(task, STAGE_RETURN_DURATION_MS, "transform");
+      if (shell != null) shell.style.setProperty("transform", "translateX(0px)");
+      if (task != null) task.style.setProperty("transform", "translateX(" + screenWidth() + "px) scale(1)");
+      // #endif
+      stageAnimationTimer = setTimeout((): void => {
+        stageAnimationTimer = 0;
+        pullTaskActive.value = false;
+        stageTaskChatHostActive.value = false;
+        resetTaskStage(false);
+      }, STAGE_RETURN_DURATION_MS);
+    }, STAGE_RETURN_SEED_MS);
   }
 
   function closePullTask(): void {
     if (!pullTaskActive.value || stageAnimating) return;
     resolveStageNodes();
     taskCloseActive = true;
-    // #ifdef APP-HARMONY
-    harmonyShellStyle.value = "transform: translateY(" + screenHeight() + "px); pointer-events: auto; " + harmonyTransition(0, "transform");
-    // #endif
-    // #ifndef APP-HARMONY
-    const shell = stageShellEl;
-    if (shell != null) shell.style.setProperty("transform", "translateY(" + screenHeight() + "px)");
-    // #endif
-    finishTaskClose();
+    finishTaskNavigationClose();
   }
 
   function chatUrlParam(url: string, key: string): string {

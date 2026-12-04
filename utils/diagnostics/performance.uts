@@ -12,15 +12,24 @@ type RequestFrame = (callback: (timestamp: number) => void) => number;
 type CancelFrame = (id: number) => void;
 type DiagnosticFrameScheduler = { request: RequestFrame; cancel: CancelFrame };
 let frameScheduler: DiagnosticFrameScheduler | null = null;
+const processStartedAt = Date.now();
+let listInstanceSequence = 0;
 
 /** The app entry attaches the frame API once from its uvue context. */
 export function configureDiagnosticFrameScheduler(request: RequestFrame, cancel: CancelFrame): void {
   frameScheduler = { request, cancel } as DiagnosticFrameScheduler;
 }
 
+type ListDataTiming = {
+  startedAt: number;
+  receivedAt: number;
+  renderedRows: number;
+};
+
 type ListDiagnosticPerformance = {
   start: () => void;
-  dataReady: (source: string, rows: number) => void;
+  startData: () => number;
+  dataReady: (source: string, rows: number, timing?: ListDataTiming | null) => void;
   scroll: (time: number) => void;
   stopScroll: () => void;
   dispose: () => void;
@@ -61,7 +70,9 @@ export function finishDiagnosticTabResponse(
 }
 
 export function createListDiagnosticPerformance(route: string): ListDiagnosticPerformance {
+  const listInstance = `${processStartedAt}-${++listInstanceSequence}`;
   let openedAt = 0;
+  let openingRevision = 0;
   let cacheLogged = false;
   let networkLogged = false;
   let frameId = 0;
@@ -77,23 +88,37 @@ export function createListDiagnosticPerformance(route: string): ListDiagnosticPe
   let longIntervals = 0;
 
   function start(): void {
-    if (!canSample()) return;
-    openedAt = Date.now();
+    openedAt = canSample() ? Date.now() : 0;
+    openingRevision++;
+    cacheLogged = false;
+    networkLogged = false;
   }
 
-  function dataReady(source: string, rows: number): void {
+  function startData(): number {
+    return openedAt == 0 ? 0 : Date.now();
+  }
+
+  function dataReady(source: string, rows: number, timing: ListDataTiming | null = null): void {
     if (openedAt == 0 || !canSample()) return;
     const cached = source == "cache";
     if (cached ? cacheLogged : networkLogged) return;
     if (cached) cacheLogged = true;
     else networkLogged = true;
     const startedAt = openedAt;
+    const revision = openingRevision;
     const foreground = appForegroundRevision.value;
+    const preparedAt = Date.now();
+    const sourceMs = timing != null && timing.startedAt > 0 ? Math.max(0, timing.receivedAt - timing.startedAt) : 0;
+    const prepareMs = timing != null && timing.receivedAt > 0 ? Math.max(0, preparedAt - timing.receivedAt) : 0;
+    const renderedRows = timing != null ? timing.renderedRows : rows;
     nextTick((): void => {
-      if (openedAt != startedAt || foreground != appForegroundRevision.value || !canSample()) return;
-      const duration = Date.now() - startedAt;
+      if (openedAt == 0 || revision != openingRevision || foreground != appForegroundRevision.value || !canSample()) return;
+      const now = Date.now();
+      const duration = now - startedAt;
       if (duration < 0) return;
-      recordDiagnosticMeasurements("list_initial_data", route, `source=${source} rows=${rows} ui_commit_ms=${duration}`);
+      recordDiagnosticMeasurements("list_initial_data", route,
+        `source=${source} rows=${rows} ui_commit_ms=${duration} list_instance=${listInstance} rendered_rows=${renderedRows}` +
+        ` source_ms=${sourceMs} prepare_ms=${prepareMs} flush_ms=${Math.max(0, now - preparedAt)}`);
     });
   }
 
@@ -147,7 +172,7 @@ export function createListDiagnosticPerformance(route: string): ListDiagnosticPe
     if (intervals < 3 && longIntervals == 0) return;
     const average = Math.round(intervalSum / intervals);
     recordDiagnosticMeasurements("list_scroll", route,
-      `window_ms=${elapsed} frame_intervals=${intervals} avg_interval_ms=${average} max_interval_ms=${maxInterval} intervals_ge_34ms=${longIntervals}`);
+      `window_ms=${elapsed} frame_intervals=${intervals} avg_interval_ms=${average} max_interval_ms=${maxInterval} intervals_ge_34ms=${longIntervals} list_instance=${listInstance}`);
   }
 
   function scroll(time: number): void {
@@ -179,7 +204,8 @@ export function createListDiagnosticPerformance(route: string): ListDiagnosticPe
 
   return {
     start: (): void => { start(); },
-    dataReady: (source: string, rows: number): void => { dataReady(source, rows); },
+    startData: (): number => startData(),
+    dataReady: (source: string, rows: number, timing: ListDataTiming | null = null): void => { dataReady(source, rows, timing); },
     scroll: (time: number): void => { scroll(time); },
     stopScroll: (): void => { stopScroll(); },
     dispose: (): void => { dispose(); },

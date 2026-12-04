@@ -30,14 +30,23 @@ import (
 const (
 	frameBytes    = 960 * 2
 	playbackLimit = 12 * frameBytes
+	remoteLimit   = 6
 )
 
+type remoteFrame struct {
+	source uint32
+	pcm    []int16
+}
+
 type session struct {
+	id           uint32
 	room         atomic.Pointer[livekit.Room]
+	publication  atomic.Pointer[livekit.LocalTrackPublication]
 	reconnecting atomic.Bool
 	phase        atomic.Int32
 	peerSeen     atomic.Bool
 	muted        atomic.Bool
+	muteMu       sync.Mutex
 	txFrames     atomic.Uint32
 	rxFrames     atomic.Uint32
 	txWithSignal atomic.Uint32
@@ -45,6 +54,7 @@ type session struct {
 	stopped      chan struct{}
 	stopOnce     sync.Once
 	input        chan []byte
+	remote       chan remoteFrame
 	playbackMu   sync.Mutex
 	playback     []byte
 }
@@ -99,6 +109,72 @@ func hasSignal(pcm []int16) bool {
 	return false
 }
 
+func (s *session) mixRemote() {
+	ticker := time.NewTicker(20 * time.Millisecond)
+	defer ticker.Stop()
+	queues := make(map[uint32][][]int16)
+	queue := func(frame remoteFrame) {
+		frames := queues[frame.source]
+		if len(frames) >= remoteLimit {
+			frames = frames[len(frames)-remoteLimit+1:]
+		}
+		queues[frame.source] = append(frames, frame.pcm)
+	}
+	for {
+		select {
+		case <-s.stopped:
+			return
+		case frame := <-s.remote:
+			queue(frame)
+		case <-ticker.C:
+			// Drain packets already decoded for this media instant before mixing the next 20 ms.
+			for draining := true; draining; {
+				select {
+				case frame := <-s.remote:
+					queue(frame)
+				default:
+					draining = false
+				}
+			}
+			mixed := make([]int32, frameBytes/2)
+			contributors := 0
+			for source, frames := range queues {
+				if len(frames) == 0 {
+					delete(queues, source)
+					continue
+				}
+				frame := frames[0]
+				queues[source] = frames[1:]
+				contributors++
+				for i, sample := range frame {
+					mixed[i] += int32(sample)
+				}
+			}
+			if contributors == 0 {
+				continue
+			}
+			packet := make([]byte, frameBytes)
+			for i, sample := range mixed {
+				if sample > 32767 {
+					sample = 32767
+				} else if sample < -32768 {
+					sample = -32768
+				}
+				binary.LittleEndian.PutUint16(packet[i*2:], uint16(int16(sample)))
+			}
+			s.playbackMu.Lock()
+			pending := len(s.playback) + len(packet)
+			if pending > playbackLimit {
+				dropped := pending - playbackLimit
+				copy(s.playback, s.playback[dropped:])
+				s.playback = s.playback[:len(s.playback)-dropped]
+			}
+			s.playback = append(s.playback, packet...)
+			s.playbackMu.Unlock()
+		}
+	}
+}
+
 func (s *session) subscribe(track *webrtc.TrackRemote) {
 	if track.Kind() != webrtc.RTPCodecTypeAudio ||
 		!strings.EqualFold(track.Codec().MimeType, webrtc.MimeTypeOpus) {
@@ -111,7 +187,8 @@ func (s *session) subscribe(track *webrtc.TrackRemote) {
 	}
 	defer C.opus_decoder_destroy(decoder)
 	pcm := make([]int16, 5760)
-	packetBytes := make([]byte, 2*len(pcm))
+	pending := make([]int16, 0, 3*frameBytes/2)
+	source := uint32(track.SSRC())
 	for {
 		packet, _, err := track.ReadRTP()
 		if err != nil {
@@ -126,18 +203,18 @@ func (s *session) subscribe(track *webrtc.TrackRemote) {
 		if count <= 0 {
 			continue
 		}
-		for i := 0; i < count; i++ {
-			binary.LittleEndian.PutUint16(packetBytes[i*2:], uint16(pcm[i]))
+		pending = append(pending, pcm[:count]...)
+		for len(pending) >= frameBytes/2 {
+			frame := append([]int16(nil), pending[:frameBytes/2]...)
+			copy(pending, pending[frameBytes/2:])
+			pending = pending[:len(pending)-frameBytes/2]
+			select {
+			case s.remote <- remoteFrame{source: source, pcm: frame}:
+			case <-s.stopped:
+				return
+			default:
+			}
 		}
-		s.playbackMu.Lock()
-		pending := len(s.playback) + count*2
-		if pending > playbackLimit {
-			dropped := pending - playbackLimit
-			copy(s.playback, s.playback[dropped:])
-			s.playback = s.playback[:len(s.playback)-dropped]
-		}
-		s.playback = append(s.playback, packetBytes[:count*2]...)
-		s.playbackMu.Unlock()
 		s.rxFrames.Add(1)
 		if hasSignal(pcm[:count]) {
 			s.rxWithSignal.Add(1)
@@ -150,11 +227,14 @@ func (s *session) run(endpoint, token string) {
 		if s.phase.Load() >= 0 {
 			s.phase.Store(-1)
 		}
+		s.stopOnce.Do(func() { close(s.stopped) })
+		sessions.Delete(s.id)
 	}()
 	if !prepareTrust() {
 		s.phase.Store(-7)
 		return
 	}
+	go s.mixRemote()
 	callbacks := livekit.NewRoomCallback()
 	callbacks.OnTrackSubscribed = func(track *webrtc.TrackRemote, _ *livekit.RemoteTrackPublication, _ *livekit.RemoteParticipant) {
 		go s.subscribe(track)
@@ -191,6 +271,7 @@ func (s *session) run(endpoint, token string) {
 	default:
 	}
 	track, err := livekit.NewLocalSampleTrack(webrtc.RTPCodecCapability{
+		// RFC 7587 negotiates opus/48000/2 even for mono capture.
 		MimeType: webrtc.MimeTypeOpus, ClockRate: 48000, Channels: 2,
 		SDPFmtpLine: "minptime=10;useinbandfec=1",
 	})
@@ -198,11 +279,21 @@ func (s *session) run(endpoint, token string) {
 		return
 	}
 	defer track.Close()
-	if _, err = room.LocalParticipant.PublishTrack(track, &livekit.TrackPublicationOptions{
+	publication, err := room.LocalParticipant.PublishTrack(track, &livekit.TrackPublicationOptions{
 		Name: "harmony-voice", Source: protocol.TrackSource_MICROPHONE,
-	}); err != nil {
+	})
+	if err != nil {
 		return
 	}
+	s.muteMu.Lock()
+	s.publication.Store(publication)
+	publication.SetMuted(s.muted.Load())
+	s.muteMu.Unlock()
+	defer func() {
+		s.muteMu.Lock()
+		s.publication.Store(nil)
+		s.muteMu.Unlock()
+	}()
 	var result C.int
 	encoder := C.opus_encoder_create(48000, 1, C.OPUS_APPLICATION_VOIP, &result)
 	if result != 0 || encoder == nil {
@@ -251,7 +342,7 @@ func NwStart(endpoint *C.char, token *C.char) C.uint32_t {
 		return 0
 	}
 	id := nextID.Add(1)
-	s := &session{stopped: make(chan struct{}), input: make(chan []byte, 12),
+	s := &session{id: id, stopped: make(chan struct{}), input: make(chan []byte, 12), remote: make(chan remoteFrame, 64),
 		playback: make([]byte, 0, playbackLimit)}
 	sessions.Store(id, s)
 	go s.run(url, jwt)
@@ -261,7 +352,6 @@ func NwStart(endpoint *C.char, token *C.char) C.uint32_t {
 //export NwStop
 func NwStop(id C.uint32_t) {
 	if s := find(id); s != nil {
-		sessions.Delete(uint32(id))
 		s.stopOnce.Do(func() { close(s.stopped) })
 	}
 }
@@ -295,7 +385,13 @@ func NwStatus(id C.uint32_t, field C.int) C.int {
 //export NwMute
 func NwMute(id C.uint32_t, muted C.int) {
 	if s := find(id); s != nil {
-		s.muted.Store(muted != 0)
+		s.muteMu.Lock()
+		value := muted != 0
+		s.muted.Store(value)
+		if publication := s.publication.Load(); publication != nil {
+			publication.SetMuted(value)
+		}
+		s.muteMu.Unlock()
 	}
 }
 

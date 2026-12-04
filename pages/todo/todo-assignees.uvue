@@ -134,20 +134,24 @@
           <safety-zone />
           <view class="group-pick__bar">
             <view class="group-pick__side group-pick__side--left">
-              <text class="assignee__action assignee__action--cancel" @click="closePickedList">{{ t("Mobile.Common.cancel") }}</text>
+              <view class="picked-list__back" hover-class="picked-list__back--hover" @click="closePickedList">
+                <back-chevron :size="20" color="#1f2329" />
+              </view>
             </view>
             <view class="group-pick__title">
-              <text class="group-pick__title-name text-ellipsis">{{ titleText }}</text>
+              <text class="group-pick__title-name text-ellipsis">{{ t("Mobile.Discover.todoAssigneeSelected") }}</text>
             </view>
-            <view class="group-pick__side group-pick__side--right"></view>
+            <view class="group-pick__side group-pick__side--right">
+              <text class="assignee__action" @click="confirmPickedList">{{ pickedConfirmText }}</text>
+            </view>
           </view>
         </view>
         <scroll-view class="picked-list__scroll" direction="vertical" :show-scrollbar="false">
-          <view v-if="pickedPeople.length == 0" class="group-pick__hint">
+          <view v-if="pickedDraft.length == 0" class="group-pick__hint">
             <text class="assignee__state-text">{{ t("Mobile.Discover.todoAssigneePickEmpty") }}</text>
           </view>
           <view
-            v-for="person in pickedPeople"
+            v-for="person in pickedDraft"
             :key="'s-' + person.userId"
             class="assignee__row"
           >
@@ -268,6 +272,7 @@
   import { SUCCESS_CODE } from "@/constants/codes.constants";
   import { apiResCode, apiResData } from "@/utils/apiResponse";
   import { getCachedMyInfo, setCachedMyInfo } from "@/utils/im/myInfoCache";
+  import { imAvatarDisplayUrl, resolveImAvatarDisplay } from "@/utils/imAvatarDisplay";
   import {
     TodoAssignee,
     getTodoAssigneeGroupConvId,
@@ -279,11 +284,16 @@
 
   /** 群列表单页条数。 */
   const GROUP_PAGE_SIZE = 200;
+  /** 头像展示尺寸（rpx 提示）：列表 40px / 已选 44px，取 80 供 SVG 按尺寸出图。 */
+  const AVATAR_DISPLAY_SIZE = 80;
 
   class TodoCandidate {
     userId: string = "";
     name: string = "";
+    /** 已解析的展示地址（受保护 /api/f/、相对路径、远程 SVG 由 resolveImAvatarDisplay 处理）。 */
     avatar: string = "";
+    /** 接口原始头像地址：草稿等跨页数据必须存它，勿把 blob:/data: 展示地址带出去。 */
+    avatarRaw: string = "";
     picked: boolean = false;
     self: boolean = false;
     /** true 时 userId 是群会话 ID，仅作入口，不作为负责人写入。 */
@@ -304,6 +314,8 @@
 
   const groupPickPopupRef = ref<any | null>(null);
   const pickedListPopupRef = ref<any | null>(null);
+  /** 已选列表弹层的本地草稿：只有点「确定」才写回 selectedPeople / 负责人草稿。 */
+  const pickedDraft = ref<TodoCandidate[]>([]);
   /** 弹层标题 / 群行用的群名（不含人数）。 */
   const groupPickName = ref<string>("");
   const groupPickAvatar = ref<string>("");
@@ -377,9 +389,16 @@
     return item.name.indexOf(keyword) >= 0;
   }
 
-  /** 已添加的负责人，用于顶部头像横滑与已选列表。 */
+  /** 已添加的负责人，用于顶部头像横滑。 */
   const pickedPeople = computed((): TodoCandidate[] => {
     return selectedPeople.value;
+  });
+
+  /** 已选列表弹层右上角「确定(N)」：N 为草稿里的人数。 */
+  const pickedConfirmText = computed((): string => {
+    const params = new Map<string, string | number>();
+    params.set("count", pickedDraft.value.length);
+    return translateFn("Mobile.Discover.todoAssigneePickConfirm", toI18nParams(params), "");
   });
 
   /**
@@ -403,23 +422,55 @@
     proxy.$callMethod(methodName);
   }
 
-  function openPickedList(): void {
-    callPickedList("open");
-  }
-
-  function closePickedList(): void {
-    callPickedList("close");
-  }
-
   function copyCandidate(source: TodoCandidate, picked: boolean, avatar: string): TodoCandidate {
     const item = new TodoCandidate();
     item.userId = source.userId;
     item.name = source.name;
     item.avatar = avatar;
+    item.avatarRaw = source.avatarRaw;
     item.picked = picked;
     item.self = source.self;
     item.group = source.group;
     return item;
+  }
+
+  /** 打开已选列表：把当前已选复制成草稿，弹层内的删除只改草稿，点「确定」才生效。 */
+  function openPickedList(): void {
+    const next: TodoCandidate[] = [];
+    const list = selectedPeople.value;
+    for (let i = 0; i < list.length; i++) {
+      next.push(copyCandidate(list[i], true, list[i].avatar));
+    }
+    pickedDraft.value = next;
+    callPickedList("open");
+  }
+
+  /** 左上角返回图标：直接关闭，丢弃弹层内未确认的删除。 */
+  function closePickedList(): void {
+    pickedDraft.value = [];
+    callPickedList("close");
+  }
+
+  /**
+   * 批量解析头像展示地址（对齐智联录「我自己」置顶行 / 其它选人页的管线）。
+   * 受保护 /api/f/、站点根相对路径、远程 SVG 直连 <image> 都会失败，必须经
+   * resolveDisplayImageUrl 换成可展示地址；Android/iOS 普通直链为透传。
+   * ★rows 须取自 ref 数组（响应式代理实例），异步写回才会触发渲染刷新。
+   */
+  function resolveCandidateAvatars(rows: TodoCandidate[]): void {
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i];
+      const raw = row.avatarRaw;
+      if (raw.length == 0) {
+        continue;
+      }
+      resolveImAvatarDisplay(raw, AVATAR_DISPLAY_SIZE).then((resolved: string) => {
+        // resolved == raw 表示透传/解析失败（含负缓存），别再绑回去反复触发 @error
+        if (resolved != raw && resolved != row.avatar) {
+          row.avatar = resolved;
+        }
+      });
+    }
   }
 
   function findCandidatePerson(userId: string): TodoCandidate | null {
@@ -441,7 +492,9 @@
       const item = new TodoAssignee();
       item.userId = list[i].userId;
       item.name = list[i].name;
-      item.avatar = list[i].avatar;
+      // 草稿存接口原始地址：已解析的展示地址可能是 blob:/data: 或本页临时文件，
+      // 跨页（新建弹层/详情页）不可复用。
+      item.avatar = list[i].avatarRaw.length > 0 ? list[i].avatarRaw : list[i].avatar;
       item.group = false;
       item.self = list[i].self || (myId.length > 0 && list[i].userId == myId);
       next.push(item);
@@ -478,6 +531,7 @@
       }
     }
     selectedPeople.value = nextSelected;
+    resolveCandidateAvatars(selectedPeople.value);
     publishSelectedPeople();
 
     const nextCandidates: TodoCandidate[] = [];
@@ -487,17 +541,23 @@
       nextCandidates.push(copyCandidate(catalog[i], same ? picked : catalog[i].picked, catalog[i].avatar));
     }
     candidates.value = nextCandidates;
+    resolveCandidateAvatars(candidates.value);
   }
 
-  /** 从已选列表删除某人，并同步联系人勾选。 */
+  /** 从已选列表草稿删除某人；点「确定」后才真正生效。 */
   function removePicked(userId: string): void {
     if (userId.length == 0) {
       return;
     }
-    setPersonSelected(userId, false);
-    if (selectedPeople.value.length == 0) {
-      closePickedList();
+    const next: TodoCandidate[] = [];
+    const current = pickedDraft.value;
+    for (let i = 0; i < current.length; i++) {
+      if (current[i].userId == userId) {
+        continue;
+      }
+      next.push(copyCandidate(current[i], true, current[i].avatar));
     }
+    pickedDraft.value = next;
   }
 
   const filteredGroups = computed((): TodoCandidate[] => {
@@ -646,6 +706,36 @@
     return false;
   }
 
+  /**
+   * 已选列表点「确定」：把草稿写回已选快照、负责人草稿，并同步主列表勾选态。
+   * 未点确定直接返回时，删除不生效。
+   */
+  function confirmPickedList(): void {
+    const nextSelected: TodoCandidate[] = [];
+    const draft = pickedDraft.value;
+    for (let i = 0; i < draft.length; i++) {
+      nextSelected.push(copyCandidate(draft[i], true, draft[i].avatar));
+    }
+    selectedPeople.value = nextSelected;
+    resolveCandidateAvatars(selectedPeople.value);
+    publishSelectedPeople();
+
+    const nextCandidates: TodoCandidate[] = [];
+    const catalog = candidates.value;
+    for (let i = 0; i < catalog.length; i++) {
+      const row = catalog[i];
+      if (row.group) {
+        nextCandidates.push(copyCandidate(row, false, row.avatar));
+        continue;
+      }
+      nextCandidates.push(copyCandidate(row, includesSelected(row.userId, false), row.avatar));
+    }
+    candidates.value = nextCandidates;
+    resolveCandidateAvatars(candidates.value);
+    pickedDraft.value = [];
+    callPickedList("close");
+  }
+
   function memberDisplayName(row: UTSJSONObject): string {
     const nick = readText(row, "nickName");
     if (nick.length > 0) {
@@ -771,6 +861,14 @@
         selectedNext.push(copyCandidate(selected[i], true, same ? "" : selected[i].avatar));
       }
       selectedPeople.value = selectedNext;
+      // 已选列表弹层读的是草稿，头像加载失败也要同步清掉，避免反复触发 @error
+      const draftNext: TodoCandidate[] = [];
+      const draft = pickedDraft.value;
+      for (let i = 0; i < draft.length; i++) {
+        const same = draft[i].userId == userId;
+        draftNext.push(copyCandidate(draft[i], true, same ? "" : draft[i].avatar));
+      }
+      pickedDraft.value = draftNext;
     }
   }
 
@@ -793,7 +891,9 @@
     const item = new TodoCandidate();
     item.userId = userId;
     item.name = name.length > 0 ? name : userId;
-    item.avatar = avatar;
+    item.avatarRaw = avatar;
+    // 首帧先给可同步展示的地址（普通直链立即上屏；受保护地址 H5/鸿蒙先置空，等异步解析）
+    item.avatar = imAvatarDisplayUrl(avatar, AVATAR_DISPLAY_SIZE);
     item.group = group;
     item.self = self;
     item.picked = group ? false : includesSelected(userId, false);
@@ -850,7 +950,8 @@
     const item = new TodoCandidate();
     item.userId = userId;
     item.name = displayName.length > 0 ? displayName : t("Mobile.Message.selfChatTitle");
-    item.avatar = avatar;
+    item.avatarRaw = avatar;
+    item.avatar = imAvatarDisplayUrl(avatar, AVATAR_DISPLAY_SIZE);
     item.self = true;
     item.group = false;
     item.picked = includesSelected(userId, false);
@@ -938,6 +1039,7 @@
         normalized.push(copyCandidate(next[i], includesSelected(next[i].userId, false), next[i].avatar));
       }
       groupPickMembers.value = normalized;
+      resolveCandidateAvatars(groupPickMembers.value);
     } catch (_e) {
       if (token == groupPickToken) {
         groupPickFailed.value = true;
@@ -988,6 +1090,7 @@
       item.userId = members[i].userId;
       item.name = members[i].name;
       item.avatar = members[i].avatar;
+      item.avatarRaw = members[i].avatarRaw;
       item.self = members[i].self || (myId.length > 0 && members[i].userId == myId);
       item.group = false;
       item.picked = true;
@@ -995,6 +1098,7 @@
     }
 
     selectedPeople.value = nextSelected;
+    resolveCandidateAvatars(selectedPeople.value);
     publishSelectedPeople();
 
     const nextCandidates: TodoCandidate[] = [];
@@ -1008,6 +1112,7 @@
       nextCandidates.push(copyCandidate(row, includesSelected(row.userId, false), row.avatar));
     }
     candidates.value = nextCandidates;
+    resolveCandidateAvatars(candidates.value);
   }
 
   function closeGroupPick(): void {
@@ -1107,6 +1212,7 @@
       }
       syncCandidatesWithSelection(next);
       candidates.value = next;
+      resolveCandidateAvatars(candidates.value);
       loadFailed.value = records == null && !groupsOk;
     } catch (_e) {
       if (token == loadToken) {
@@ -1172,6 +1278,7 @@
       }
       syncCandidatesWithSelection(next);
       candidates.value = next;
+      resolveCandidateAvatars(candidates.value);
       loadFailed.value = !groupsOk && !contactsOk;
     } catch (_e) {
       if (token == loadToken) {
@@ -1412,6 +1519,21 @@
   .picked-list__scroll {
     flex: 1;
     height: 0;
+  }
+
+  /* 左上角返回图标：保留 44px 点击区，视觉居中 */
+  .picked-list__back {
+    width: 32px;
+    height: 44px;
+    margin-left: -6px;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: flex-start;
+  }
+
+  .picked-list__back--hover {
+    opacity: 0.6;
   }
 
   .assignee__state {

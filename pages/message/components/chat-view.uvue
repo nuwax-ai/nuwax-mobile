@@ -1198,8 +1198,8 @@
               <text class="chat-reply-preview__text text-ellipsis">{{ replyPreviewText }}</text>
             </view>
             <view class="chat-input-content">
-              <view v-if="quickCreateKind.length > 0" class="chat-create-chip" @click.stop="quickCreateKind = ''">
-                <text class="chat-create-chip__label">{{ t(quickCreateKind == 'vote' ? 'Mobile.ImCreate.vote' : 'Mobile.ImCreate.lightApp') }}</text>
+              <view v-if="quickCreateLabel.length > 0" class="chat-create-chip" @click.stop="quickCreateLabel = ''">
+                <text class="chat-create-chip__label">{{ quickCreateLabel }}</text>
                 <svg-icon name="icon-X" size="10" unit="px" color="#5949df" />
               </view>
               <!-- maxlength=-1 解除字数硬顶（超 2000 字改由发送时弹窗问是否转
@@ -1545,11 +1545,12 @@
             </view>
             <text class="chat-plus-item__text">{{ t("Mobile.Chat.file") }}</text>
           </view>
-          <im-chat-create-actions
-            :availability="creationAvailability"
-            @quick="handleQuickCreate"
-          />
         </view>
+        <im-chat-create-actions
+          :entries="creationEntries"
+          :conv-id="convId"
+          @create="handleImCreation"
+        />
       </view>
 
       <!-- 表情面板：常驻预渲染（非鸿蒙），槽位高 0↔卡片高+间距 同曲线过渡拉出/收回
@@ -2005,12 +2006,14 @@
   import { apiUserInfo } from "@/servers/account";
   import { cacheDefaultAgentName, readCachedTenantConfig, readDefaultIMAgentId, readDefaultIMAgentUserId, resolveDefaultIMAgentId, resolveDefaultIMAgentName } from "@/utils/tenantAgentConfig";
   import { ImQuickCreateRange, buildImQuickCreateDraft } from "@/utils/im/imQuickCreate";
+  import { ImCreationEntry, findImCreationEntry, imCreationEntriesFor, imCreationFormUrl } from "@/utils/im/imCreationEntries";
   import { chatTodoComposeOn, consumeGroupTodoCompose } from "@/utils/chatTodoCompose";
   import { ImCardAction, ImMessageCard, cardActionClickable, mergeImCardActionResponse, parseImMessageCard } from "@/utils/im/imMessageCard";
   import { openImCardLink } from "@/utils/im/imCardRoute";
   import { AudioFile, AudioUploader } from "@/servers/audioUploader";
   import {
     apiImContacts,
+    apiImCreateAgentConversation,
     apiImConvDetail,
     apiImConvEnsureSpace,
     apiImConvMembersAll,
@@ -2888,14 +2891,14 @@
 
   // ===== 输入坞 =====
   const inputText = ref<string>("");
-  const quickCreateKind = ref<string>("");
+  const quickCreateLabel = ref<string>("");
   const quickCreateRange = ref<ImQuickCreateRange>(new ImQuickCreateRange());
-  watch(quickCreateKind, (value: string): void => {
+  watch(quickCreateLabel, (value: string): void => {
     if (value.length == 0 && quickCreateRange.value.start >= 0) quickCreateRange.value = new ImQuickCreateRange();
   });
 
   function clearQuickCreate(): void {
-    quickCreateKind.value = "";
+    quickCreateLabel.value = "";
     quickCreateRange.value = new ImQuickCreateRange();
   }
   const chatInputPlaceholder = computed<string>((): string => {
@@ -3138,7 +3141,6 @@
   const PLUS_SLOT_CONTENT_PX = 120;
   /** 表情/加号槽总高 px：内容高 + 底部安全区（槽 paddingBottom 让开 home indicator）。 */
   const emojiSlotPx = computed<number>((): number => EMOJI_SLOT_CONTENT_PX + safeBottomPx.value);
-  const plusSlotPx = computed<number>((): number => PLUS_SLOT_CONTENT_PX + safeBottomPx.value);
   /** 表情槽展开高 px（折叠动画目标值）：卡片 268px + 下间距 6 + 安全区；收起=0。 */
   const emojiSlotOpenPx = computed<number>((): number => EMOJI_CARD_PX + 6 + safeBottomPx.value);
 
@@ -3422,19 +3424,31 @@
     return peerSubjectSaysAgent || isAgentP2p.value || agentIdFromDetail.value > 0;
   }
 
-  const showVoteCreate = computed((): boolean => convType.value == 2 || isAgentPeerConversation());
-  const creationAssistantId = ref<number>(0);
-  const creationAssistantUserId = ref<string>("");
-  const showLightAppCreate = computed((): boolean => {
+  const cachedCreationAssistant = readCachedTenantConfig();
+  const creationAssistantId = ref<number>(readDefaultIMAgentId(cachedCreationAssistant));
+  const creationAssistantUserId = ref<string>(readDefaultIMAgentUserId(cachedCreationAssistant));
+
+  const isCreationAssistant = computed((): boolean => {
     if (!isAgentPeerConversation()) return false;
     const agentId = agentIdFromDetail.value;
     if (agentId > 0) return agentId == creationAssistantId.value;
     return creationAssistantUserId.value.length > 0 && peerUserIdFromDetail.value == creationAssistantUserId.value;
   });
 
-  const creationAvailability = computed((): string => {
-    if (showLightAppCreate.value) return "voteAndLightApp";
-    return showVoteCreate.value ? "vote" : "";
+  const creationEntries = computed((): ImCreationEntry[] => {
+    const system = isSystemConvLike.value;
+    const agent = !system && isAgentPeerConversation();
+    const ordinaryPeer = convType.value == 1 && !system && !agent && !isSelfP2p.value;
+    return imCreationEntriesFor(convType.value == 2, agent, isCreationAssistant.value, ordinaryPeer);
+  });
+
+  const plusSlotPx = computed<number>((): number => {
+    const creationRows = Math.ceil(creationEntries.value.length / 4);
+    return PLUS_SLOT_CONTENT_PX + creationRows * 80 + safeBottomPx.value;
+  });
+
+  watch(plusSlotPx, (_height: number): void => {
+    if (panelMode.value == "plus") applyKeyboardHeight(0, "predict");
   });
 
   // 不加 immediate：首帧值由 onLoad 写（首帧前），这里只管「齐料后翻真」的补齐。
@@ -12662,36 +12676,114 @@
   }
 
   let quickCreatePending = false;
-  async function handleQuickCreate(kind: string): Promise<void> {
-    if (quickCreatePending || panelMode.value != "plus" || pageTapSwallowed() || rejectIfMuted()) return;
+  let launchedBotCreation = false;
+
+  function handleImCreation(kind: string, mode: string, sample: string): void {
+    if (panelMode.value != "plus" || pageTapSwallowed() || rejectIfMuted()) return;
+    const entries = creationEntries.value;
+    if (entries.findIndex((entry: ImCreationEntry): boolean => entry.kind == kind) < 0) return;
+    if (mode == "custom") {
+      const url = imCreationFormUrl(kind, convType.value == 2 ? convId.value : "");
+      if (url.length > 0) {
+        setPanel("");
+        navigateImCreation(url);
+      }
+      return;
+    }
+    if (mode != "quick") return;
+    if (kind == "bot" && !isCreationAssistant.value) {
+      openBotCreationChat();
+    } else {
+      applyImQuickCreate(kind, sample, true);
+    }
+  }
+
+  function navigateImCreation(url: string): void {
+    uni.navigateTo({
+      url,
+      fail: (): void => {
+        if (isChatCurrent()) uni.showToast({ title: t("Mobile.Link.openFailed"), icon: "none" });
+      },
+    });
+  }
+
+  async function openBotCreationChat(): Promise<void> {
+    if (quickCreatePending) return;
+    quickCreatePending = true;
+    try {
+      const agentId = await resolveDefaultIMAgentId();
+      if (!isChatActive() || panelMode.value != "plus") return;
+      if (agentId <= 0) {
+        uni.showToast({ title: t("Mobile.Message.openChatFailed"), icon: "none" });
+        return;
+      }
+      const res = await apiImCreateAgentConversation(`${agentId}`, "", true);
+      if (!isChatActive() || panelMode.value != "plus") return;
+      const raw = apiResCode(res) == SUCCESS_CODE ? apiResData<any>(res) : null;
+      const data = raw != null ? raw as UTSJSONObject : null;
+      const assistantConvId = data != null ? readString(data, "convId") : "";
+      if (assistantConvId.length == 0) {
+        uni.showToast({ title: t("Mobile.Message.openChatFailed"), icon: "none" });
+        return;
+      }
+      if (assistantConvId == convId.value) {
+        quickCreatePending = false;
+        await applyImQuickCreate("bot", "", true);
+        return;
+      }
+      const name = data != null ? readString(data, "peerName") : "";
+      const peerId = data != null ? readString(data, "peerUserId") : "";
+      setPanel("");
+      navigateImCreation("/pages/message/chat?convId=" + encodeURIComponent(assistantConvId)
+        + "&convType=1&peerSubject=2&agentId=" + agentId + "&peerId=" + encodeURIComponent(peerId)
+        + "&name=" + encodeURIComponent(name) + "&imCreate=bot");
+    } catch (_error) {
+      if (isChatActive()) uni.showToast({ title: t("Mobile.Message.openChatFailed"), icon: "none" });
+    } finally {
+      quickCreatePending = false;
+    }
+  }
+
+  async function applyLaunchedBotCreation(): Promise<void> {
+    await refreshCreationAssistant();
+    if (!isChatActive()) return;
+    if (isCreationAssistant.value) {
+      await applyImQuickCreate("bot", "", false);
+    } else {
+      uni.showToast({ title: t("Mobile.Message.openChatFailed"), icon: "none" });
+    }
+  }
+
+  async function applyImQuickCreate(kind: string, sample: string, fromPlus: boolean): Promise<void> {
+    const entry = findImCreationEntry(kind);
+    if (entry == null || quickCreatePending || rejectIfMuted()) return;
     if (editTarget.value != null || quoteTarget.value != null || stagedImages.value.length > 0) {
       uni.showToast({ title: t("Mobile.ImCreate.finishDraft"), icon: "none" });
       return;
     }
-    const isVote = kind == "vote";
-    if (isVote ? !showVoteCreate.value : kind != "lightApp" || !showLightAppCreate.value) return;
-    const inGroup = isVote && convType.value == 2;
+    const groupMention = convType.value == 2 && (kind == "vote" || kind == "todo");
+    const groupVote = groupMention && kind == "vote";
     const before = inputText.value;
     quickCreatePending = true;
     try {
-      const token = inGroup ? await quickCreateGroupToken() : "";
-      if (!isChatActive() || panelMode.value != "plus") return;
-      if (inGroup && (token.length == 0 || titleName.value.trim().length == 0)) {
+      const token = groupMention ? await quickCreateGroupToken() : "";
+      if (!isChatActive() || (fromPlus && panelMode.value != "plus")) return;
+      if (groupMention && (token.length == 0 || (groupVote && titleName.value.trim().length == 0))) {
         uni.showToast({ title: t("Mobile.ImCreate.assistantUnavailable"), icon: "none" });
         return;
       }
-      const lead = inGroup
+      const lead = sample.length > 0 ? sample : groupVote
         ? translateFn("Mobile.ImCreate.voteGroupLead", objectI18nParams({ group: titleName.value }), "")
-        : t(isVote ? "Mobile.ImCreate.voteLead" : "Mobile.ImCreate.lightAppLead");
-      const draft = buildImQuickCreateDraft(lead, "xx", token);
+        : t(entry.leadKey);
+      const draft = buildImQuickCreateDraft(lead, sample.length > 0 ? "" : "xx", token);
       if (before.trim().length > 0 && before != draft.text && !(await mayReplaceQuickCreateDraft())) return;
-      if (!isChatActive() || panelMode.value != "plus" || inputText.value != before || composerLocked.value
+      if (!isChatActive() || (fromPlus && panelMode.value != "plus") || inputText.value != before || composerLocked.value
         || editTarget.value != null || quoteTarget.value != null || stagedImages.value.length > 0) return;
       setPanel("");
       voiceMode.value = false;
       chatTodoComposeOn.value = false;
       inputText.value = draft.text;
-      quickCreateKind.value = kind;
+      quickCreateLabel.value = kind == "task" ? "" : t(entry.labelKey);
       nextTick((): void => {
         if (!isChatActive() || inputText.value != draft.text) return;
         quickCreateRange.value = draft.selection;
@@ -12704,7 +12796,6 @@
         focusChatInput();
         applyAndroidQuickCreateSelection();
       });
-      if (!isVote) uni.showToast({ title: t("Mobile.ImCreate.prefillOnly"), icon: "none" });
     } finally {
       quickCreatePending = false;
     }
@@ -15788,6 +15879,7 @@
     chatInitialized = true;
     historyDiagnostics.start();
     convId.value = readOption(options, "convId");
+    launchedBotCreation = readOption(options, "imCreate") == "bot";
     pullEntryDialog = readOption(options, "pullEntry") == "1";
     pullEntryClosing = false;
     // 「N 条新消息」提示：模块级 ref 跨页存活，本页首帧前无条件清零（条数由本页推导，
@@ -16218,6 +16310,10 @@
     // 正常路径两侧相等，不改写。见 syncComposerFromDraft）
     syncComposerFromDraft();
     applyGroupTodoCompose();
+    if (launchedBotCreation) {
+      launchedBotCreation = false;
+      applyLaunchedBotCreation();
+    }
     // 合规提示显隐回填：本页隐藏期间别的聊天页可能改写过模块级 ref（会话之间互跳），
     // 返回本页必须按本页判据重写。★无条件写（不再用齐料门控）：首次 onShow 与 onLoad
     // 的值同源同值（幂等不影响首帧）；而一旦门控把某次返回挡掉，提示就永久丢了。

@@ -75,30 +75,58 @@
       </view>
     </scroll-view>
 
-    <uni-modal-popup ref="credentialPopupRef" position="center" width="88%" :show-header="false" :body-scroll="false" @update-visible="handleCredentialVisible">
-      <view class="credential-modal">
-        <view class="credential-header">
-          <text class="credential-title">{{ credentialItem != null ? credentialItem.name : t("Mobile.CreateHub.connector") }}</text>
-          <view class="credential-close" @click="closeCredentialModal">
-            <view class="close-line close-line--left" />
-            <view class="close-line close-line--right" />
+    <uni-modal-popup
+      ref="credentialPopupRef"
+      position="bottom"
+      height="auto"
+      :show-header="false"
+      :body-scroll="false"
+      :z-index="1800"
+      @update-visible="handleCredentialVisible"
+    >
+      <view class="credential-sheet">
+        <view class="credential-sheet-handle" />
+        <view class="credential-sheet-header">
+          <view class="credential-sheet-close" :aria-label="t('Mobile.ConnectorList.credentialClose')" @click="closeCredentialModal">
+            <svg-icon name="icon-X" size="15" unit="px" color="#393941" />
           </view>
+          <text class="credential-sheet-title">{{ credentialTitle }}</text>
+          <view class="credential-sheet-header-spacer" />
         </view>
-        <text class="credential-hint">{{ t("Mobile.ConnectorList.credentialHint") }}</text>
+        <text class="credential-instructions">{{ t("Mobile.ConnectorList.credentialInstructions") }}</text>
         <scroll-view class="credential-scroll" direction="vertical" :show-scrollbar="false" :style="credentialScrollStyle">
           <view v-for="field in credentialFields" :key="field.name" class="credential-field">
             <text class="credential-label">{{ field.label }}</text>
-            <input
-              class="credential-input"
-              :password="field.secret"
-              :placeholder="field.placeholder"
-              v-model="field.value"
-            />
+            <view class="credential-input-row">
+              <input
+                v-model="field.value"
+                class="credential-input"
+                :password="field.secret && !field.revealed"
+                :placeholder="field.placeholder"
+                :maxlength="-1"
+                :disabled="credentialSubmitting || credentialConnected || credentialUncertain"
+              />
+              <view
+                v-if="field.secret && !credentialSubmitting && !credentialConnected && !credentialUncertain"
+                class="credential-eye"
+                :aria-label="field.revealed ? t('Mobile.ConnectorList.credentialHide') : t('Mobile.ConnectorList.credentialShow')"
+                @click.stop="field.revealed = !field.revealed"
+              >
+                <svg-icon :name="field.revealed ? 'icon-eye-open' : 'icon-eye-close'" size="17" unit="px" color="#777682" />
+              </view>
+            </view>
           </view>
         </scroll-view>
-        <view class="credential-submit" :class="credentialSubmitting ? 'credential-submit--disabled' : ''" @click="submitCredentials">
-          <text class="credential-submit-text">{{ credentialSubmitting ? t("Mobile.Common.loading") : t("Mobile.ConnectorList.connect") }}</text>
+        <text v-if="credentialError.length > 0" class="credential-error">{{ t(credentialError) }}</text>
+        <text class="credential-hint">{{ t("Mobile.ConnectorList.credentialHint") }}</text>
+        <view
+          class="credential-sheet-submit"
+          :class="credentialSubmitClass"
+          @click="submitCredentials"
+        >
+          <text class="credential-sheet-submit-text" :class="credentialSubmitTextClass">{{ credentialSubmitLabel }}</text>
         </view>
+        <safety-zone />
       </view>
     </uni-modal-popup>
 
@@ -147,8 +175,9 @@
   import { handleExternalLink } from "@/utils/system";
   import { encodeQr } from "@/utils/qrcode/qrcodeEncoder";
   import { qrPngDataUrl } from "@/utils/qrcode/qrPng";
-  import { t as translateFn, emptyI18nParams } from "@/utils/i18n";
+  import { t as translateFn, emptyI18nParams, toI18nParams } from "@/utils/i18n";
   import { resolveDisplayImageUrl } from "@/utils/remoteSvgImage";
+  import { buildConnectorCredentialFields, clearConnectorCredentialValues, hasConnectorCredentialValues } from "@/utils/connectorCredentials";
 
   const t = (key: string): string => translateFn(key, emptyI18nParams(), "");
   const props = withDefaults(defineProps<{
@@ -212,13 +241,47 @@
   const credentialPopupRef = ref<any | null>(null);
   const credentialItem = ref<ConnectorListItem | null>(null);
   const credentialFields = ref<ConnectorCredentialField[]>([] as ConnectorCredentialField[]);
-  /** 字段少时跟内容走；超出 320px 后在弹窗内纵向滚动，连接按钮保持可见。 */
+  const credentialSubmitting = ref<boolean>(false);
+  const credentialConnected = ref<boolean>(false);
+  const credentialUncertain = ref<boolean>(false);
+  const credentialError = ref<string>("");
+  const uncertainCredentialKeys = new Set<string>();
+  let credentialOpening = false;
+  let credentialSuccessTimer = 0;
+  let disposed = false;
+
+  const credentialTitle = computed((): string => {
+    const item = credentialItem.value;
+    if (item == null) return t("Mobile.CreateHub.connector");
+    const params = new Map<string, string | number>();
+    params.set("name", item.name);
+    return translateFn("Mobile.ConnectorList.credentialTitle", toI18nParams(params), "");
+  });
   const credentialScrollStyle = computed((): string => {
-    const content = credentialFields.value.length * 74;
-    const height = content > 320 ? 320 : content;
+    const content = credentialFields.value.length * 78;
+    const height = Math.min(content, 290, Math.max(78, uni.getWindowInfo().windowHeight * 0.42));
     return "height: " + height + "px;";
   });
-  const credentialSubmitting = ref<boolean>(false);
+  const credentialSubmitDisabled = computed((): boolean =>
+    credentialSubmitting.value || credentialConnected.value ||
+    (!credentialUncertain.value && !hasConnectorCredentialValues(credentialFields.value)),
+  );
+  const credentialSubmitClass = computed((): string => {
+    if (credentialConnected.value) return "credential-sheet-submit--connected";
+    if (credentialSubmitting.value) return "credential-sheet-submit--busy";
+    return credentialSubmitDisabled.value ? "credential-sheet-submit--disabled" : "";
+  });
+  const credentialSubmitTextClass = computed((): string => {
+    if (credentialConnected.value) return "credential-sheet-submit-text--connected";
+    return credentialSubmitDisabled.value && !credentialSubmitting.value ? "credential-sheet-submit-text--disabled" : "";
+  });
+  const credentialSubmitLabel = computed((): string => {
+    if (credentialConnected.value) return t("Mobile.ConnectorList.connected");
+    if (credentialSubmitting.value) {
+      return t(credentialUncertain.value ? "Mobile.Common.loading" : "Mobile.ConnectorList.credentialConnecting");
+    }
+    return t(credentialUncertain.value ? "Mobile.ConnectorList.credentialCheckStatus" : "Mobile.ConnectorList.connect");
+  });
 
   const devicePopupRef = ref<any | null>(null);
   const deviceItem = ref<ConnectorListItem | null>(null);
@@ -586,113 +649,129 @@
     }
   }
 
-  function buildCredentialFields(provider: UTSJSONObject): ConnectorCredentialField[] {
-    const result = [] as ConnectorCredentialField[];
-    const authType = readString(provider, "authType");
-    const authConfigRaw = provider["authConfig"];
-    const authConfig = authConfigRaw != null ? authConfigRaw as UTSJSONObject : new UTSJSONObject();
-    const fieldsRaw = authConfig["fields"];
-    if (fieldsRaw != null) {
-      const rows = fieldsRaw as any[];
-      for (let i = 0; i < rows.length; i++) {
-        const raw = rows[i] as UTSJSONObject;
-        const field = new ConnectorCredentialField();
-        field.name = readString(raw, "name");
-        field.label = readString(raw, "label");
-        if (field.label.length == 0) field.label = field.name;
-        field.placeholder = readString(raw, "placeholder");
-        field.secret = raw["secret"] != false;
-        if (field.name.length > 0) result.push(field);
-      }
-    }
-    if (result.length == 0 && authType == "api_key") {
-      const field = new ConnectorCredentialField();
-      field.name = readString(authConfig, "keyName");
-      if (field.name.length == 0) field.name = "apiKey";
-      field.label = field.name;
-      result.push(field);
-    }
-    if (result.length == 0 && authType == "bearer") {
-      const field = new ConnectorCredentialField();
-      field.name = "token";
-      field.label = "Token";
-      result.push(field);
-    }
-    return result;
-  }
-
   function callPopup(inst: any | null, method: string): void {
     if (inst != null) (inst as ComponentPublicInstance).$callMethod(method);
   }
 
   async function openCredentialModal(item: ConnectorListItem): Promise<void> {
+    if (credentialOpening || credentialSubmitting.value || credentialItem.value != null) return;
+    credentialOpening = true;
     setBusy(item.key, true);
     try {
       const provider = await providerFromDetail(item, true);
-      if (provider == null) return;
-      const fields = buildCredentialFields(provider);
+      if (disposed || provider == null) return;
+      if (provider["connected"] == true) {
+        uncertainCredentialKeys.delete(item.key);
+        updateItem(item.key, true, provider["connectionEnabled"] != false, 0);
+        return;
+      }
+      const fields = buildConnectorCredentialFields(provider);
       if (fields.length == 0) {
         uni.showToast({ title: t("Mobile.ConnectorList.credentialMissing"), icon: "none" });
         return;
       }
       credentialItem.value = item;
       credentialFields.value = fields;
+      credentialUncertain.value = uncertainCredentialKeys.has(item.key);
+      credentialError.value = credentialUncertain.value ? "Mobile.ConnectorList.credentialResultUnknown" : "";
       await nextTick();
-      callPopup(credentialPopupRef.value, "open");
+      if (!disposed) callPopup(credentialPopupRef.value, "open");
     } finally {
-      setBusy(item.key, false);
+      credentialOpening = false;
+      if (!disposed) setBusy(item.key, false);
     }
   }
 
   function closeCredentialModal(): void {
-    const item = credentialItem.value;
-    if (item != null) setBusy(item.key, false);
     callPopup(credentialPopupRef.value, "close");
   }
 
-  function handleCredentialVisible(visible: boolean): void {
-    if (!visible) {
-      const item = credentialItem.value;
-      if (item != null) setBusy(item.key, false);
-      credentialItem.value = null;
-      credentialFields.value = [] as ConnectorCredentialField[];
-      credentialSubmitting.value = false;
+  function clearCredentialPanel(): void {
+    if (credentialSuccessTimer != 0) {
+      clearTimeout(credentialSuccessTimer);
+      credentialSuccessTimer = 0;
     }
+    clearConnectorCredentialValues(credentialFields.value);
+    credentialItem.value = null;
+    credentialFields.value = [] as ConnectorCredentialField[];
+    credentialConnected.value = false;
+    credentialUncertain.value = false;
+    credentialError.value = "";
+  }
+
+  function handleCredentialVisible(visible: boolean): void {
+    if (!visible) clearCredentialPanel();
+  }
+
+  function setCredentialResultUnknown(item: ConnectorListItem): void {
+    uncertainCredentialKeys.add(item.key);
+    if (disposed || credentialItem.value == null) return;
+    credentialUncertain.value = true;
+    credentialError.value = "Mobile.ConnectorList.credentialResultUnknown";
+  }
+
+  function finishCredentialConnection(item: ConnectorListItem, enabled: boolean = true): void {
+    uncertainCredentialKeys.delete(item.key);
+    if (disposed) return;
+    updateItem(item.key, true, enabled, 0);
+    if (credentialItem.value == null) return;
+    clearConnectorCredentialValues(credentialFields.value);
+    credentialConnected.value = true;
+    credentialUncertain.value = false;
+    credentialError.value = "";
+    credentialSuccessTimer = setTimeout((): void => {
+      credentialSuccessTimer = 0;
+      closeCredentialModal();
+    }, 650);
   }
 
   async function submitCredentials(): Promise<void> {
     const item = credentialItem.value;
-    if (item == null || credentialSubmitting.value) return;
-    const fields = new UTSJSONObject();
-    for (let i = 0; i < credentialFields.value.length; i++) {
-      const field = credentialFields.value[i];
-      if (field.value.trim().length == 0) {
-        uni.showToast({ title: t("Mobile.ConnectorList.credentialRequired"), icon: "none" });
-        return;
-      }
-      fields[field.name] = field.value.trim();
-    }
-    const data = new UTSJSONObject();
-    data["providerService"] = item.rawId;
-    data["fields"] = fields;
-    const spaceId = item.spaceId > 0 ? item.spaceId : (props.type == "team" ? props.spaceId : 0);
-    if (spaceId > 0) data["spaceId"] = spaceId;
+    if (disposed || item == null || credentialSubmitDisabled.value) return;
     credentialSubmitting.value = true;
+    credentialError.value = "";
     setBusy(item.key, true);
     try {
+      if (credentialUncertain.value) {
+        // 建连请求的响应可能丢失。先查当前账号的连接状态，再允许重提。
+        const provider = await providerFromDetail(item);
+        const connected = provider != null ? provider["connected"] : null;
+        if (typeof connected != "boolean") {
+          setCredentialResultUnknown(item);
+        } else if (connected && provider != null) {
+          finishCredentialConnection(item, provider["connectionEnabled"] != false);
+        } else {
+          uncertainCredentialKeys.delete(item.key);
+          if (!disposed && credentialItem.value != null) credentialUncertain.value = false;
+        }
+        return;
+      }
+      const fields = new UTSJSONObject();
+      for (let i = 0; i < credentialFields.value.length; i++) {
+        const field = credentialFields.value[i];
+        field.revealed = false;
+        fields[field.name] = field.value.trim();
+      }
+      const data = new UTSJSONObject();
+      data["providerService"] = item.rawId;
+      data["fields"] = fields;
+      const spaceId = item.spaceId > 0 ? item.spaceId : (props.type == "team" ? props.spaceId : 0);
+      if (spaceId > 0) data["spaceId"] = spaceId;
       const res = await apiConnectorConnectionCreate(data);
-      if (apiResCode(res) == SUCCESS_CODE) {
-        closeCredentialModal();
-        updateItem(item.key, true, true, 0);
-        uni.showToast({ title: t("Mobile.ConnectorList.connectSuccess"), icon: "success" });
-      } else {
-        showApiError(res);
+      const code = apiResCode(res);
+      if (code == SUCCESS_CODE) {
+        finishCredentialConnection(item);
+      } else if (code == null || code.length == 0) {
+        setCredentialResultUnknown(item);
+      } else if (!disposed && credentialItem.value != null) {
+        // 上游原始错误可能包含凭证或请求细节，仅显示可安全重试的提示。
+        credentialError.value = "Mobile.ConnectorList.credentialConnectFailed";
       }
     } catch (_error) {
-      showApiError(_error);
+      setCredentialResultUnknown(item);
     } finally {
       credentialSubmitting.value = false;
-      setBusy(item.key, false);
+      if (!disposed) setBusy(item.key, false);
     }
   }
 
@@ -879,6 +958,8 @@
 
   onMounted(() => { load(true); });
   onUnmounted(() => {
+    disposed = true;
+    clearCredentialPanel();
     const pendingTimer = keywordTimer;
     if (pendingTimer != null) clearTimeout(pendingTimer);
     stopOauthPolling();
@@ -931,21 +1012,37 @@
   .state-box { display: flex; align-items: center; justify-content: center; min-height: 180px; }
   .state-text { color: #9999a3; font-size: 12.5px; }
   .loading-more { display: flex; align-items: center; justify-content: center; padding: 10px 0; }
-  .credential-modal, .device-modal { width: 100%; padding: 15px; border-radius: 14px; background-color: #ffffff; box-sizing: border-box; }
+  .device-modal { width: 100%; padding: 15px; border-radius: 14px; background-color: #ffffff; box-sizing: border-box; }
   .credential-header { display: flex; flex-direction: row; align-items: center; justify-content: space-between; }
   .credential-title { flex: 1; min-width: 0; color: #202028; font-size: 16px; font-weight: 700; lines: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .credential-close { position: relative; width: 26px; height: 26px; margin-left: 8px; }
   .close-line { position: absolute; left: 5px; top: 12.5px; width: 16px; height: 2px; border-radius: 999px; background-color: #8b8b96; }
   .close-line--left { transform: rotate(45deg); }
   .close-line--right { transform: rotate(-45deg); }
-  .credential-hint { margin-top: 6px; color: #90909b; font-size: 12px; line-height: 17px; }
-  .credential-scroll { width: 100%; }
-  .credential-field { margin-top: 12px; }
-  .credential-label { color: #393941; font-size: 12.5px; font-weight: 600; }
-  .credential-input { height: 39px; margin-top: 5px; padding: 0 11px; border: 1px solid #e4e4ea; border-radius: 8px; color: #202028; font-size: 13.5px; box-sizing: border-box; }
   .credential-submit { height: 39px; margin-top: 15px; border-radius: 9px; overflow: hidden; background-color: #111111; display: flex; flex-direction: row; align-items: center; justify-content: center; }
-  .credential-submit--disabled { opacity: 0.6; }
   .credential-submit-text { width: 100%; color: #ffffff; font-size: 13.5px; font-weight: 600; line-height: 39px; text-align: center; }
+  .credential-sheet { width: 100%; box-sizing: border-box; padding: 8px 20px 12px; background-color: #fff; }
+  .credential-sheet-handle { align-self: center; width: 36px; height: 4px; border-radius: 4px; background-color: #dad9e1; }
+  .credential-sheet-header { margin-top: 10px; display: flex; flex-direction: row; align-items: center; }
+  .credential-sheet-close, .credential-sheet-header-spacer { width: 34px; height: 34px; flex-shrink: 0; }
+  .credential-sheet-close { border-radius: 17px; background-color: #f0eff3; display: flex; align-items: center; justify-content: center; }
+  .credential-sheet-title { flex: 1; min-width: 0; margin: 0 8px; color: #202028; font-size: 18px; font-weight: 700; text-align: center; lines: 1; overflow: hidden; text-overflow: ellipsis; }
+  .credential-instructions { margin-top: 13px; color: #33323c; font-size: 14px; line-height: 21px; }
+  .credential-scroll { width: 100%; margin-top: 6px; }
+  .credential-field { padding-top: 8px; padding-bottom: 5px; }
+  .credential-label { color: #393941; font-size: 13px; line-height: 17px; font-weight: 600; }
+  .credential-input-row { height: 43px; margin-top: 5px; border-radius: 11px; background-color: #f2f1f4; display: flex; flex-direction: row; align-items: center; }
+  .credential-input { flex: 1; min-width: 0; height: 43px; padding: 0 12px; color: #202028; font-size: 14px; box-sizing: border-box; }
+  .credential-eye { width: 44px; height: 43px; flex-shrink: 0; display: flex; align-items: center; justify-content: center; }
+  .credential-hint { margin-top: 6px; color: #72717e; font-size: 12px; line-height: 17px; }
+  .credential-error { margin-top: 6px; color: #ba343a; font-size: 13px; line-height: 18px; }
+  .credential-sheet-submit { min-height: 46px; margin-top: 18px; border-radius: 24px; background-color: #5147ff; display: flex; flex-direction: row; align-items: center; justify-content: center; }
+  .credential-sheet-submit--disabled { background-color: #efeff3; }
+  .credential-sheet-submit--busy { background-color: #756cff; }
+  .credential-sheet-submit--connected { background-color: #e3f5ed; }
+  .credential-sheet-submit-text { padding: 8px 12px; color: #fff; font-size: 15px; font-weight: 600; text-align: center; }
+  .credential-sheet-submit-text--disabled { color: #71707e; }
+  .credential-sheet-submit-text--connected { color: #08704d; }
   .device-qr-box { height: 215px; margin-top: 12px; border-radius: 10px; overflow: hidden; background-color: #f6f6f8; display: flex; align-items: center; justify-content: center; }
   .device-qr { width: 190px; height: 190px; }
   .device-hint { height: 17px; margin-top: 10px; color: #70707b; font-size: 12px; line-height: 17px; text-align: center; }

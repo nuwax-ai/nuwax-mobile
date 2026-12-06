@@ -697,7 +697,7 @@
                      分段 text 自带长按三件套：链接/@提及段绑定 @click 是可点元素、会吞掉
                      触摸流，气泡根收不到 touchstart，长按面板必须在段上直接锚定（同下方
                      纯文本分支；与气泡根幂等——定时器重置重挂） -->
-                <view v-else-if="msg.bodyFormatted == true" class="chat-rich">
+                <view v-else-if="msg.bodyFormatted == true && msg.repoDocLinks.length == 0" class="chat-rich">
                   <view
                     v-for="(ln, li) in msg.lines"
                     :key="li"
@@ -731,7 +731,7 @@
                 <!-- 纯文本/纯链接文案：自带长按三件套（链接文案上长按同样拉底部面板，
                      不依赖 text→气泡根的事件冒泡；与气泡根处理幂等——定时器重置重挂） -->
                 <text
-                  v-else-if="msg.bodyText.length > 0"
+                  v-else-if="msg.bodyText.length > 0 && msg.repoDocLinks.length == 0"
                   class="chat-bubble__text"
                   :class="textClassOf(msg)"
                   @click="handleLinkTextTap(msg)"
@@ -743,6 +743,36 @@
                   v-if="msg.edited && msg.status == 1"
                   class="chat-edited-inline"
                 >{{ t("Mobile.Message.msgEditedTag") }}</text></text>
+                <!-- 资料库链接保留原文，接收方查到查看权限后才展示卡片。 -->
+                <view
+                  v-else-if="msg.repoDocLinks.length > 0"
+                  :id="'repo-doc-' + msg.msgId"
+                  :class="msg.repoDocPending ? 'chat-repo-doc-pending' : ''"
+                >
+                  <view
+                    v-for="link in msg.repoDocLinks"
+                    :key="link.raw"
+                    @click.stop="handleLinkTextTap(msg, link)"
+                    @touchstart="handleMsgTouchStart(msg, $event)"
+                    @touchmove="handleMsgTouchMove($event)"
+                    @touchend="handleMsgTouchEnd"
+                    @touchcancel="handleMsgTouchEnd"
+                  >
+                    <view v-if="link.title.length > 0" class="chat-file chat-repo-doc-card">
+                      <view class="chat-file__col">
+                        <text class="chat-file__name text-ellipsis-2">{{ link.title }}</text>
+                        <text v-if="link.excerpt.length > 0" class="chat-repo-doc-excerpt text-ellipsis-2">{{ link.excerpt }}</text>
+                        <text class="chat-file__meta">{{ t("Mobile.Message.chatTabLibrary") }} · {{ t("Mobile.Message.cardViewDetail") }}</text>
+                      </view>
+                      <view class="chat-file__icon-wrap">
+                        <file-type-icon v-if="link.iconFileName.length > 0" :file-name="link.iconFileName" :size="40" unit="px" />
+                        <svg-icon v-else name="icon-Folder" size="36" unit="px" color="#e0942e" />
+                      </view>
+                    </view>
+                    <text v-else class="chat-bubble__text chat-bubble__text--link chat-repo-doc-raw">{{ link.raw }}</text>
+                  </view>
+                  <text v-if="msg.edited && msg.status == 1" class="chat-edited-inline">{{ t("Mobile.Message.msgEditedTag") }}</text>
+                </view>
                 <!-- rich_text 图片附件：缩略图，点击全屏放大（loading 态同主图：att.loaded 模板直读） -->
                 <view
                   v-for="(att, attIdx) in msg.imageAtts"
@@ -2089,6 +2119,7 @@
   import { apiImMeetingInviteHandled, IM_MEETING_CHANGED_EVENT } from "@/servers/imMeeting";
   import { hideHandledMeetingInviteBanner } from "@/utils/im/meetingInviteBanner";
   import { getImSessionStamp, IM_SESSION_CLEARED } from "@/utils/im/imSessionScope";
+  import { ImRepoDocLink, loadImRepoDocPreview, parseImRepoDocLinks } from "@/utils/im/imRepoDocPreview";
   // 会话草稿（微信式）：未发文案+暂存图本地按 convId 记忆，列表「[草稿]xxx」+ 进页回显
   import { CHAT_DRAFTS_CHANGED, getChatDraft, getChatDraftMedia, getChatDraftRevision, rememberChatDraftConversation, setChatDraft } from "@/utils/im/chatDrafts";
   import { ChatStagedMedia as StagedImage, stagedMediaName, stagedMediaMime, readStagedMedia, serializeStagedMedia, ensureStagedPathDisplayable } from "@/utils/im/chatStagedMedia";
@@ -2163,6 +2194,7 @@
   import { getSafeAreaBottom, handleExternalLinkInWebview, openDocPreviewLinkPage } from "@/utils/system";
   // 会话资料库：空间 docs 页经站内 webview 打开（含商业版闸门与防重复导航）
   import { openNativeRepoLibraryPage, resolveRepoRequestOrigin } from "@/utils/repoLibraryLink";
+  import { isWorkCommercialBlockedSync } from "@/utils/workCommercial";
   import { getApiBaseUrl } from "@/constants/config";
   import { formatMeetingId } from "@/utils/meeting/meetingLink";
   // 开会/通话中不自动结束当前媒体，只提示（与 PC 会议邀请卡同口径）
@@ -2397,6 +2429,9 @@
     senderAvatar: string = "";
     msgType: string = "text";
     bodyText: string = "";
+    repoDocSource: string = "";
+    repoDocLinks: ImRepoDocLink[] = [];
+    repoDocPending: boolean = false;
     imageUrl: string = "";
     /** 主图已渲染完成（@load/@error 置位；imageUrl 被受保护解析回填时复位，重转 loading）。 */
     imageLoaded: boolean = false;
@@ -4673,6 +4708,16 @@
 
   /** 建立行的富文本渲染模型（readMsgRow / 本地占位 / 成员列表到位后重建共用）。 */
   function applyRichToRow(row: ImMsgRow): void {
+    const attachmentFreeText = (row.msgType == "text" || row.msgType == "rich_text") &&
+      row.imageAtts.length == 0 && row.linkAtts.length == 0;
+    const repoDocSource = attachmentFreeText && row.bodyText.indexOf("/repo/doc/") >= 0 ? row.bodyText : "";
+    if (row.repoDocSource != repoDocSource) {
+      row.repoDocSource = repoDocSource;
+      row.repoDocLinks = repoDocSource.length > 0
+        ? parseImRepoDocLinks(repoDocSource, resolveRepoRequestOrigin())
+        : [];
+      row.repoDocPending = row.repoDocLinks.length > 0;
+    }
     row.lines = [];
     row.bodyFormatted = false;
     if (row.bodyText.length == 0 || richNeeded(row.bodyText) != true) {
@@ -7419,6 +7464,35 @@
   let bottomFollowUntilTs = 0;
   let jumpLatestCheckTimer = 0;
 
+  function loadVisibleRepoDocPreviews(nodes: NodeInfo[], viewportTop: number, viewportBottom: number): void {
+    for (let i = 0; i < nodes.length; i++) {
+      const node = nodes[i];
+      const id = node.id;
+      if (id == null || !id.startsWith("repo-doc-") || node.top == null || node.height == null) continue;
+      const top = parseFloat(`${node.top}`);
+      if (top >= viewportBottom || top + parseFloat(`${node.height}`) <= viewportTop) continue;
+
+      const rows = messages.value;
+      const msgId = id.substring("repo-doc-".length);
+      const row = rows.find((item: ImMsgRow): boolean => item.msgId == msgId);
+      if (row == null || row.revoked || row.status != 1 || !row.repoDocPending) continue;
+      const links = row.repoDocLinks;
+      if (links.length == 0) continue;
+      row.repoDocPending = false;
+      for (let j = 0; j < links.length; j++) {
+        const link = links[j];
+        loadImRepoDocPreview(link.slug, pageSessionStamp).then((preview): void => {
+          // 编辑会换掉展示对象，旧请求只能回填原对象。退出会话后丢弃响应。
+          if (preview != null && isChatCurrent() && !isWorkCommercialBlockedSync()) {
+            link.iconFileName = preview.iconFileName;
+            link.excerpt = preview.excerpt;
+            link.title = preview.title;
+          }
+        });
+      }
+    }
+  }
+
   /** 距底探测：与 saveScrollMemo 同款 boundingClientRect 方案——scrollOffset
    *  族查询真机实测 App 端拿不到值；键盘/面板展开时视口整体平移，两组矩形同处
    *  平移后坐标系，差值仍有效，照常探测。★须定义在 scheduleJumpLatestCheck 之前
@@ -7430,6 +7504,11 @@
     const query = uni.createSelectorQuery();
     query.select(".chat-body").boundingClientRect();
     query.select("#chat-bottom").boundingClientRect();
+    if (isChatActive() &&
+        messages.value.some((row: ImMsgRow): boolean => row.repoDocPending && row.status == 1 && !row.revoked) &&
+        !isWorkCommercialBlockedSync()) {
+      query.selectAll(".chat-repo-doc-pending").boundingClientRect();
+    }
     query.exec((results: Array<any>) => {
       if (!isChatCurrent() || multiSelectMode.value) return;
       if (results.length < 2 || results[0] == null || results[1] == null) return;
@@ -7437,7 +7516,12 @@
       const endRect = results[1] as NodeInfo;
       if (bodyRect.top == null || bodyRect.height == null || endRect.top == null) return;
       // 距底余量 = 底部锚点 top（视口坐标）- 滚动区可视底缘：在读历史为正，贴底 ≈ 0
-      const distBottom = parseFloat(`${endRect.top}`) - (parseFloat(`${bodyRect.top}`) + parseFloat(`${bodyRect.height}`));
+      const bodyTop = parseFloat(`${bodyRect.top}`);
+      const bodyBottom = bodyTop + parseFloat(`${bodyRect.height}`);
+      const distBottom = parseFloat(`${endRect.top}`) - bodyBottom;
+      if (isChatActive() && results.length > 2 && results[2] != null) {
+        loadVisibleRepoDocPreviews(results[2] as NodeInfo[], bodyTop, bodyBottom);
+      }
       // 让位平移量记账：余量快照驱动 bodyShiftPx 插值（clamp），发送/翻页后探测刷新即
       // 连续重定目标——末行始终齐输入坞上缘，不满屏不触发滚动（无溢出可滚），满屏后交回
       // scroll-into-view 贴底（此时主体已全量平移，与旧刚体行为一致）。
@@ -9381,6 +9465,7 @@
           for (let i = 0; i < rows.length; i++) {
             if (rows[i].msgId == editedRow.msgId) {
               rows.splice(i, 1, editedRow);
+              if (editedRow.repoDocPending) scheduleJumpLatestCheck(120);
               break;
             }
           }
@@ -11734,8 +11819,18 @@
 
   /** 纯链接文本点击：整条即链接，直接打开（微信交互）。rowPressFired 同链接附件：
    *  长按拉面板后抬手补发的 click 必须吞掉，否则链接打开盖住面板。 */
-  function handleLinkTextTap(msg: ImMsgRow): void {
+  function handleLinkTextTap(msg: ImMsgRow, repoDocLink: ImRepoDocLink | null = null): void {
     if (rowPressFired || pageTapSwallowed() || multiSwallow()) {
+      return;
+    }
+    if (repoDocLink != null) {
+      if (msg.status == 2 && msg.local) {
+        handleBubbleTap(msg);
+        return;
+      }
+      const url = unescapeHtmlEntities(repoDocLink.raw);
+      const target = url.startsWith("/") ? resolveRepoRequestOrigin() + url : url;
+      handleExternalLinkInWebview(target, repoDocLink.title);
       return;
     }
     if (isUrlMsg(msg)) {
@@ -15642,6 +15737,7 @@
           row.edited = true;
           row.revisionAt = revision;
           applyRichToRow(row);
+          if (row.repoDocPending) scheduleJumpLatestCheck(120);
         }
         return;
       }
@@ -17488,6 +17584,24 @@
     flex-direction: row;
     align-items: center;
     justify-content: center;
+  }
+
+  .chat-repo-doc-card {
+    width: 224px;
+    max-width: 100%;
+    box-sizing: border-box;
+  }
+
+  .chat-repo-doc-excerpt {
+    margin-top: 4px;
+    font-size: 12px;
+    line-height: 17px;
+    color: #5f5d69;
+    word-break: break-all;
+  }
+
+  .chat-repo-doc-raw {
+    word-break: break-all;
   }
 
   /* ===== 文件/链接附件卡片：图标 + 文案 + 域名，点击打开链接 ===== */

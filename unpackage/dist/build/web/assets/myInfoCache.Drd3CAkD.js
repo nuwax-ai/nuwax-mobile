@@ -1,0 +1,1 @@
+import{as as s}from"./index-Vym6AtQK.js";class t{constructor(){this.userId="",this.displayName="",this.avatar=""}}let n=null,a="";function r(){a!=s()&&(n=null,a=s())}function e(s,a,e){if(r(),0==s.length)return null;const i=new t;i.userId=s,i.displayName=a,i.avatar=e,n=i}function i(){return r(),n}export{i as g,e as s};

@@ -68,7 +68,7 @@
       </view>
       <scroll-view v-else class="assignee__list" direction="vertical" :show-scrollbar="false">
         <view v-if="filteredGroups.length > 0" class="assignee__section">
-          <text class="assignee__section-text">{{ t("Mobile.Message.myGroups") }}</text>
+          <text class="assignee__section-text">{{ t("Mobile.Discover.todoAssigneeCurrentGroup") }}</text>
         </view>
         <view
           v-for="candidate in filteredGroups"
@@ -267,7 +267,7 @@
   import { emptyI18nParams, t as translateFn, toI18nParams } from "@/utils/i18n";
   import { avatarGradient } from "@/pages/message/components/im-row-helpers.uts";
   import { getMyUserIdSync } from "@/utils/imNoticeBar";
-  import { apiImContacts, apiImConvMembers, apiImMyGroups } from "@/servers/im";
+  import { apiImContacts, apiImConvDetail, apiImConvMembers } from "@/servers/im";
   import { apiUserInfo } from "@/servers/account";
   import { SUCCESS_CODE } from "@/constants/codes.constants";
   import { apiResCode, apiResData } from "@/utils/apiResponse";
@@ -282,8 +282,6 @@
 
   const t = (key: string): string => translateFn(key, emptyI18nParams(), "");
 
-  /** 群列表单页条数。 */
-  const GROUP_PAGE_SIZE = 200;
   /** 头像展示尺寸（rpx 提示）：列表 40px / 已选 44px，取 80 供 SVG 按尺寸出图。 */
   const AVATAR_DISPLAY_SIZE = 80;
 
@@ -900,19 +898,6 @@
     next.push(item);
   }
 
-  function readGroups(raw: any | null): TodoCandidate[] {
-    const next: TodoCandidate[] = [];
-    const rows = readRows(raw);
-    for (let i = 0; i < rows.length; i++) {
-      const row = rows[i];
-      if (readText(row, "status") == "2") {
-        continue;
-      }
-      pushCandidate(next, readText(row, "convId"), readText(row, "name"), readText(row, "avatar"), true, false);
-    }
-    return next;
-  }
-
   async function resolveSelfContact(): Promise<TodoCandidate | null> {
     let userId = "";
     let avatar = "";
@@ -958,17 +943,27 @@
     return item;
   }
 
-  async function loadMyGroups(next: TodoCandidate[]): Promise<boolean> {
+  /**
+   * 群待办：只按群 ID 查当前群详情，作为「点进去选群成员」的入口。
+   * 不再调用 groups 列表接口拉「我的群」，避免翻页拉全量群信息。
+   * @param next 候选人列表（写入一条 group=true 的群入口）
+   * @param convId 群会话 ID
+   */
+  async function loadCurrentGroupCandidate(next: TodoCandidate[], convId: string): Promise<boolean> {
+    if (convId.length == 0) {
+      return false;
+    }
     try {
-      const groupRes = await apiImMyGroups("", GROUP_PAGE_SIZE);
-      if (apiResCode(groupRes) != SUCCESS_CODE) {
+      const res = await apiImConvDetail(convId, "", true, true);
+      if (apiResCode(res) != SUCCESS_CODE) {
         return false;
       }
-      const dataObj = asObject(apiResData<any>(groupRes));
-      const groups = readGroups(dataObj == null ? null : dataObj["records"]);
-      for (let i = 0; i < groups.length; i++) {
-        next.push(groups[i]);
+      const dataObj = asObject(apiResData<any>(res));
+      if (dataObj == null) {
+        return false;
       }
+      const resolvedId = readText(dataObj, "convId");
+      pushCandidate(next, resolvedId.length > 0 ? resolvedId : convId, readText(dataObj, "name"), readText(dataObj, "avatar"), true, false);
       return true;
     } catch (_e) {
       return false;
@@ -1180,7 +1175,8 @@
     loadFailed.value = false;
     try {
       const next: TodoCandidate[] = [];
-      const groupsOk = await loadMyGroups(next);
+      // 只查当前群详情作为群入口；不再拉「我的群」全量列表
+      const groupInfoOk = await loadCurrentGroupCandidate(next, convId);
       if (token != loadToken) {
         return;
       }
@@ -1188,7 +1184,7 @@
       if (token != loadToken) {
         return;
       }
-      if (records == null && !groupsOk) {
+      if (records == null && !groupInfoOk) {
         loadFailed.value = true;
         return;
       }
@@ -1213,7 +1209,7 @@
       syncCandidatesWithSelection(next);
       candidates.value = next;
       resolveCandidateAvatars(candidates.value);
-      loadFailed.value = records == null && !groupsOk;
+      loadFailed.value = records == null && !groupInfoOk;
     } catch (_e) {
       if (token == loadToken) {
         loadFailed.value = true;
@@ -1232,7 +1228,7 @@
     loadFailed.value = false;
     try {
       const next: TodoCandidate[] = [];
-      const groupsOk = await loadMyGroups(next);
+      // 个人待办只能从联系人中选，不查询群信息（群列表 / 群成员都只在群待办里拉取）
       const contactRes = await apiImContacts();
       const selfRow = await resolveSelfContact();
       if (token != loadToken) {
@@ -1279,7 +1275,7 @@
       syncCandidatesWithSelection(next);
       candidates.value = next;
       resolveCandidateAvatars(candidates.value);
-      loadFailed.value = !groupsOk && !contactsOk;
+      loadFailed.value = !contactsOk;
     } catch (_e) {
       if (token == loadToken) {
         loadFailed.value = true;
@@ -1636,6 +1632,7 @@
   }
 
   .group-pick__hint {
+    flex: 1;
     padding: 24px 16px;
     display: flex;
     flex-direction: row;

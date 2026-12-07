@@ -48,6 +48,9 @@ if [[ "${NUWAX_IOS_FORMAL:-0}" == 1 ]]; then
   python3 scripts/voip-native/device/ios_push_config.py "$VOIP_APP"
 elif [[ -n "${NUWAX_IOS_QA_PROJECT:-}" || "${NUWAX_IOS_STANDALONE:-0}" == 1 ]]; then
   python3 scripts/voip-native/device/embed-ios-broadcast.py "$VOIP_APP"
+  if [[ -n "${NUWAX_IOS_ACTIVITY_TEST_APPEX:-}" ]]; then
+    python3 scripts/ios-live-activity/embed_test.py "$VOIP_APP" "$NUWAX_IOS_ACTIVITY_TEST_APPEX" "${NUWAX_IOS_ACTIVITY_TEST_DEVICE:?Set the test iPhone UDID}"
+  fi
   python3 scripts/voip-native/verify-business-qa-ios.py
 else
   codesign --verify --deep --strict "$VOIP_APP"
@@ -69,6 +72,7 @@ VOIP_IPA="$VOIP_PACKAGE_PREFIX-$(date +%Y%m%d-%H%M%S).ipa"
 (cd "$VOIP_STAGE" && zip -qry "$VOIP_IPA" Payload)
 if [[ -n "${NUWAX_IOS_QA_PROJECT:-}" || "${NUWAX_IOS_STANDALONE:-0}" == 1 ]]; then
   python3 scripts/ios-broadcast/check_package.py --ipa "$VOIP_STAGE/$VOIP_IPA"
+  if [[ -n "${NUWAX_IOS_ACTIVITY_TEST_APPEX:-}" ]]; then python3 scripts/ios-live-activity/check_package.py "$VOIP_STAGE/$VOIP_IPA"; fi
 fi
 mv "$VOIP_STAGE/$VOIP_IPA" "$VOIP_OUT/$VOIP_IPA"
 if [[ "${NUWAX_IOS_FORMAL:-0}" == 1 ]]; then

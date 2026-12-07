@@ -16,23 +16,23 @@
 | --- | --- | --- |
 | App 前台 | 应用内提示和接听；前台可启动实时活动 | App 自身状态机、媒体权限、Widget 扩展 |
 | 已有活动、App 转后台 | 更新或结束已有活动，实际执行时机受系统调度影响 | ActivityKit、本地或服务端活动更新 |
-| 邀请到达时在后台或无进程 | iOS 17.2+ 可由服务端推送启动实时活动；用户点击后打开 App，并重新校验邀请 | 活动启动令牌向个推登记、UniPush/个推 APNs 推送、Widget 扩展、点击路由 |
+| 邀请到达时在后台或无进程 | iOS 17.2+ 可由服务端推送启动实时活动；用户点击后打开 App，并重新校验邀请 | 测试包将活动启动令牌登记到测试云函数，由 APNs 沙盒发送，依赖 Widget 扩展和点击路由 |
 | 低版本、活动关闭或推送不可用 | 普通通知作为降级；送达和点击恢复需要端到端验证 | 服务端实际通知路由、用户权限、设备状态 |
 
 上述不是系统来电界面，不保证持续响铃、锁屏全屏或实时活动一定送达。无论通过哪种入口，都要验证邀请归属、有效期和当前业务状态，避免旧邀请或其他账号的邀请触发接听。
 
 ## UniPush 云函数对接
 
-现有云函数源码在 `uniCloud-alipay/cloudfunctions/push-send` 和 `push-send-test`。当前代码里的 iOS 来电仍使用 `voip` 推送和 PushKit 登记，尚未看到 ActivityKit 登记或 `liveactivity` 路由。个推文档支持客户端通过 SDK 登记活动令牌，并按 CID 发送 `type=liveactivity`；因此可沿用现有云函数，**不必预设另建 APNs 直连服务**。具体 SDK 版本、个推 APNs 凭据类型、线上云函数和设备实测仍待核对。当前检出的 IM 服务端工作区包含未提交改动，且不是已验证的线上版本；不能据此声称线上有或没有对应能力。
+现有云函数源码在 `uniCloud-alipay/cloudfunctions/push-send` 和 `push-send-test`。当前代码里的 iOS 来电仍使用 `voip` 推送和 PushKit 登记，尚未看到 ActivityKit 登记或 `liveactivity` 路由。个推文档支持活动推送，但当前测试基座缺少启动令牌登记接口。按用户确认，先在 `push-send-test` 增加仅供测试账号和 APNs 沙盒使用的直连；普通推送继续走 UniPush。生产接口及功能开关未改。当前检出的 IM 服务端工作区包含未提交改动，且不是已验证的线上版本；不能据此声称线上有或没有对应能力。
 
-1. 前台完成隐私授权与登录后，将 ActivityKit 的 push-to-start token（iOS 17.2+）和每个活动的 update token 分别交给现有个推 SDK；处理 token、CID 轮换和注册结果。个推文档对启动令牌要求 SDK 3.1.7.0+；接口返回值只是入参检查，不代表服务端登记成功。不要把令牌写日志。本机既有 `Nuwax-iOS-1.4.2-142-f8a5c619e.ipa` 的 `DCloudUTSExtAPI` 二进制有 `registerLiveActivity:activityToken:sequenceNum:`，没有搜到 `registerLiveActivity:pushToStartToken:sequenceNum:`；仅说明该历史包不具备已发现的启动令牌入口，当前及新版基座需分别核查，可能需要升级个推 SDK。
+1. 测试包在隐私授权及测试账号登录后采集 ActivityKit 的 push-to-start token（iOS 17.2+）和每个活动的 update token，并经认证和 CID 挑战绑定到 `push-send-test`。令牌使用 AES-256-GCM 加密保存，密钥、APNs p8 和令牌均不得写入仓库或日志。接口返回值只是入参检查，不代表服务端登记成功。不要把令牌写日志。本机既有 `Nuwax-iOS-1.4.2-142-f8a5c619e.ipa`、HBuilderX 5.34 标准基座及官网下载的 5.38 离线 SDK 中，`DCloudUTSExtAPI` 二进制均有 `registerLiveActivity:activityToken:sequenceNum:`，没有搜到 `registerLiveActivity:pushToStartToken:sequenceNum:`；静态检查表明现有基座不能按该方法向个推上报启动令牌。个推 API 页面称后一入口需 3.1.7.0+，但官网下载的 3.1.2.0 SDK 头文件已声明该方法，更新日志对更早版本又有不同的方法签名；应以实际二进制、回调和真机结果确认，不以文档中的单一版本号作判断。个推类被打进 DCloud 动态框架内，不能简单另行加载一份同名 SDK 当作安全升级方案。
 2. 云函数需沿用已认证用户和物理设备/CID 绑定、环境隔离与权限校验，按真实被叫、有效期和静默标记路由。个推 `type=liveactivity` 的 start 不用 `laId`，update/end 要传与客户端登记一致的 `laId`。不能把 PushKit token 当成活动 token，也不能盲信客户端提交的目标 CID。
 3. 更新和结束必须覆盖取消、超时、其他设备接听/忽略和账号切换；设备不支持、登记失败或服务端推送失败时走普通通知降级，避免重复提醒。实时活动送达/结束并非可靠业务状态来源，用户打开 App 后仍需向业务服务校验。
 4. 个推文档说明 `liveactivity` 不支持 p12 APNs 证书，需核对实际推送服务的 p8 配置；测试和生产云函数及版本必须分别核实。修改本仓源码不等于已发布云端。
 
 `NuwaxCallActivityAttributes` 是当前客户端草稿，必须在主 App 与 Widget 中使用同一份定义，服务端 JSON 字段与 Swift `Codable` 命名完全一致后才能联调。展示字段不得包含密码、访问令牌或会议密钥。
 
-当前草稿将 `laId` 定义为 `la-` 加 `SHA256(kind + ":" + identifier)` 的小写十六进制；Swift 与云函数使用同一规则。`identifier` 是校验后的业务邀请 ID，`kind` 只能是 `call` 或 `meeting`。当前的云函数辅助模块只构造候选载荷，尚未接入线上分发或处理回执；不能据此认定推送可用。
+`push-send-test` 的 `activityVersion=2` 是测试沙盒直连路径：只有配置 `NUWAX_IOS_LIVE_ACTIVITY_ENABLED=1`、设备完成 CID 证明且开发签名包登录测试环境时才可发送。云函数还需配置 `NUWAX_ACTIVITY_TOKEN_KEY`（64 位十六进制随机密钥）、`NUWAX_APNS_TEAM_ID`、`NUWAX_APNS_KEY_ID`、`NUWAX_APNS_PRIVATE_KEY`、`NUWAX_APNS_BUNDLE_ID`；各值由测试环境的安全配置注入。`activityVersion=1` 保留个推方案草稿。APNs 立即拒绝时才走普通通知，成功仅表示 APNs 受理。会议已处理时尽力发送结束，过期显示由 stale-date 提示；取消和过期自动结束、一对一通话活动及完整设备验收仍未完成。不得将本地实现或 APNs 受理等同于真机送达。
 
 ## 打包和验证
 

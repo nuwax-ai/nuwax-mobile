@@ -5,6 +5,7 @@ import { getMeetingInviteCloudUrl, getImPushEnvironment } from '../../constants/
 
 const require = createRequire(import.meta.url);
 const { handleMeetingRequest, readMeetingRequest } = require('../../uniCloud-alipay/cloudfunctions/push-send-test/meeting.js');
+const activityApns = require('../../uniCloud-alipay/cloudfunctions/push-send-test/apns-live-activity.js');
 const { handleMeetingRequest: handleProductionMeetingRequest } = require('../../uniCloud-alipay/cloudfunctions/push-send/meeting.js');
 const sharedSpace = 'env-00jy6ydc5dxi';
 const callee = '9223372036854775806';
@@ -130,7 +131,44 @@ describe('App meeting invitation cloud entry', () => {
     expect((await doRequest('recipient', activity)).data.registered).toBe(false);
     // The first challenge must not be reusable to upgrade the route.
     expect((await doRequest('recipient', { ...activity, meetingAction: 'confirm', nonce: first })).errCode).toBe(403);
-    expect((await doRequest('recipient', { ...bind, activityVersion: 2 })).errCode).toBe(400);
+    expect((await doRequest('recipient', { ...bind, activityVersion: 3 })).errCode).toBe(400);
+  });
+
+  it('binds an encrypted direct APNs token only after CID proof and routes a verified meeting to that device', async () => {
+    const { doRequest, data, key, sent, provider } = fixture();
+    const token = 'a1'.repeat(32);
+    const encryptionKey = 'b2'.repeat(32);
+    const config = { NUWAX_IOS_LIVE_ACTIVITY_ENABLED: '1', NUWAX_ACTIVITY_TOKEN_KEY: encryptionKey,
+      NUWAX_APNS_TEAM_ID: 'ABCDEFGHIJ', NUWAX_APNS_KEY_ID: '0123456789',
+      NUWAX_APNS_PRIVATE_KEY: 'fixture-key', NUWAX_APNS_BUNDLE_ID: 'com.nuwax.app' };
+    const bind = { ...device, platform: 'ios', meetingAction: 'bind', activityVersion: 2 };
+    expect((await doRequest('recipient', bind, config)).data.registered).toBe(false);
+    const nonce = JSON.parse(provider.request.mock.calls[0][0].requestData.push_message.transmission).payload.inviteId;
+    expect((await doRequest('uninvited', { ...bind, meetingAction: 'confirm', nonce, activityStartToken: token }, config)).errCode).toBe(403);
+    expect((await doRequest('recipient', { ...bind, meetingAction: 'confirm', nonce, activityStartToken: token }, config)).data.registered).toBe(true);
+    const stored = data.get(key(tenant + ':device:' + device.cid));
+    expect(JSON.stringify(stored)).not.toContain(token);
+    const scope = JSON.stringify([tenant, callee, device.cid, device.registrationId, device.environment]);
+    expect(activityApns.decryptToken(stored?.activityStartToken, encryptionKey, scope)).toBe(token);
+    const apnsSend = vi.spyOn(activityApns, 'sendActivity').mockResolvedValue({ ok: true, status: 200 });
+    try {
+      const result = await doRequest('sender', { meetingAction: 'send', userIds: [callee, denied],
+        inviteId: 'direct-apns', roomName: 'room', mediaType: 'audio' }, config);
+      expect(result.data.pushDevices).toBe(1);
+      expect(apnsSend).toHaveBeenCalledOnce();
+      expect(apnsSend.mock.calls[0][0]).toMatchObject({ token, environment: 'development',
+        aps: { event: 'start', attributes: { kind: 'meeting', identifier: result.data.inviteId } } });
+      expect(sent).not.toHaveBeenCalled();
+      const updateToken = 'c3'.repeat(32);
+      const update = { ...device, meetingAction: 'activity-update', inviteId: result.data.inviteId, activityToken: updateToken };
+      expect((await doRequest('uninvited', update, config)).errCode).toBe(404);
+      expect((await doRequest('recipient', update, config)).data.registered).toBe(true);
+      expect(JSON.stringify([...data.values()])).not.toContain(updateToken);
+      expect((await doRequest('recipient', { meetingAction: 'handled', inviteId: result.data.inviteId }, config)).code).toBe('0000');
+      expect(apnsSend).toHaveBeenCalledTimes(2);
+      expect(apnsSend.mock.calls[1][0]).toMatchObject({ token: updateToken, aps: { event: 'end' } });
+      expect((await doRequest('recipient', update, config)).errCode).toBe(404);
+    } finally { apnsSend.mockRestore(); }
   });
 
   it('uses the test-only activity route and ends it after an authorized recipient handles the invite', async () => {

@@ -143,8 +143,11 @@ def verify_business_qa(app, info, project):
         raise ValueError('Unexpected stale QA metadata in current-project host')
     if info.get('uniapp-x', {}).get('ipatype') != 2 or (app / 'Frameworks/DCloudDebugServe.framework').exists():
         raise ValueError('Standalone QA must not depend on the HBuilderX debug host')
-    if not {'audio', 'voip', 'remote-notification'}.issubset(info.get('UIBackgroundModes', [])):
+    required_modes = {'audio', 'remote-notification'} if info.get('NuwaxActivityTest') is True else {'audio', 'voip', 'remote-notification'}
+    if not required_modes.issubset(info.get('UIBackgroundModes', [])):
         raise ValueError('Missing call background modes')
+    if info.get('NuwaxActivityTest') is True and ('voip' in info.get('UIBackgroundModes', []) or info.get('NuwaxAPIOrigin') != 'https://testagent.xspaceagi.com'):
+        raise ValueError('Invalid Live Activity test host configuration')
     if not all(info.get(key) for key in ('NSMicrophoneUsageDescription', 'NSCameraUsageDescription')):
         raise ValueError('Missing call privacy descriptions')
     if info.get('NSAppTransportSecurity', {}).get('NSAllowsArbitraryLoads'):

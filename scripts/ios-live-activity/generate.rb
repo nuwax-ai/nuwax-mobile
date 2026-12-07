@@ -32,7 +32,7 @@ version = JSON.parse(File.read(File.join(root, 'manifest.json')))
 
 [
   [host, 'native/ios-broadcast/HostApp.swift'],
-  [widget, 'native/ios-live-activity/NuwaxCallActivityAttributes.swift'],
+  [widget, 'uni_modules/nuwax-voip/utssdk/app-ios/NuwaxCallActivityAttributes.swift'],
   [widget, 'native/ios-live-activity/NuwaxCallActivityWidget.swift']
 ].each do |target, source|
   destination = File.join(output, File.basename(source))

@@ -64,6 +64,15 @@ import LiveKitClient
     private var pushRegistration: NuwaxVoipApnsRegistration?
     private var getuiBindingTask: Task<Void, Never>?
     private var getuiBinding: (token: Data, cid: String)?
+    private var activityTestRoute: Any?
+    private var activityTestEnabled: Bool {
+        guard Bundle.main.object(forInfoDictionaryKey: "NuwaxActivityTest") as? Bool == true,
+              configuration["apiBaseUrl"] as? String == "https://testagent.xspaceagi.com",
+              configuration["pushBusinessEnvironment"] as? String == "test",
+              let profileURL = Bundle.main.url(forResource: "embedded", withExtension: "mobileprovision"),
+              let profile = try? Data(contentsOf: profileURL) else { return false }
+        return NuwaxVoipClientPolicy.pushEnvironment(profile: profile, explicit: nil) == "development"
+    }
     private var pushProvider: String { NuwaxVoipClientPolicy.pushProvider(info: Bundle.main.infoDictionary ?? [:]) }
     private var systemBridge: NuwaxSystemCalling?
     /// The push registry and the system bridge stay available for offline invitations.
@@ -207,6 +216,9 @@ import LiveKitClient
         if operation == "initialize" { initialize(command); return }
         if operation == "reset" { reset(); return }
         if operation == "meetingPushProof" {
+            if #available(iOS 16.1, *), let activity = activityTestRoute as? NuwaxCallActivityTestRoute,
+               let cid = command["cid"] as? String, let registrationId = command["registrationId"] as? String,
+               let nonce = command["nonce"] as? String, activity.proof(cid: cid, registrationId: registrationId, nonce: nonce) { return }
             guard let route = storedPushDevice, route.cid == command["cid"] as? String,
                   route.registrationId == command["registrationId"] as? String,
                   let nonce = command["nonce"] as? String else { return }
@@ -219,6 +231,11 @@ import LiveKitClient
                   let enabled = command["enabled"] as? Bool else { return }
             configuration["meetingInvitePushEnabled"] = enabled
             persist()
+            if #available(iOS 16.1, *), activityTestEnabled {
+                if enabled { startActivityTestRoute() }
+                else { _ = (activityTestRoute as? NuwaxCallActivityTestRoute)?.stop(); activityTestRoute = nil }
+                return
+            }
             if let device = storedPushDevice {
                 updateMeetingPushRoute(device, action: enabled ? "bind" : "unbind")
             }
@@ -323,7 +340,9 @@ import LiveKitClient
         let savedRegistration = same ? configuration["apnsRegistration"] : nil
         let savedRoutePaused = same ? configuration["pushRoutePaused"] : nil
         let savedRouteRevoked = same ? configuration["pushRouteRevoked"] : nil
+        let savedActivityRegistration = same ? configuration["activityTestRegistrationId"] : nil
         configuration = config; configuration["pushProvider"] = pushProvider
+        if configuration["activityTestRegistrationId"] == nil { configuration["activityTestRegistrationId"] = savedActivityRegistration }
         if !same {
             historyStorage = NuwaxVoipHistoryStorage(origin: base, userID: user)
             history = NuwaxVoipCallHistory(data: historyStorage?.read(), recoveringAt: Date().timeIntervalSince1970 * 1000)
@@ -355,15 +374,19 @@ import LiveKitClient
         #endif
         // The UI bootstrap attaches a new scope after native cold-start restore.
         // Keep the already-authenticated connection for the same credentials.
-        if reuseTransport { pushRegistration?.replayState() }
+        if activityTestEnabled {
+            if !reuseTransport { configurePushRegistration() }
+            pushRegistration?.stop(revoke: true); pushRegistration = nil
+            if #available(iOS 16.1, *) { startActivityTestRoute() }
+        } else if reuseTransport { pushRegistration?.replayState() }
         else { configurePushRegistration() }
         persist()
         UserDefaults.standard.set(true, forKey: "nuwax-voip-install-session")
-        if systemBridge == nil {
+        if !activityTestEnabled && systemBridge == nil {
             if #available(iOS 17.4, *) { systemBridge = NuwaxSystemCalls(owner: self) }
             else { systemBridge = NuwaxLegacySystemCalls(owner: self) }
         }
-        if pushRegistry == nil {
+        if !activityTestEnabled && pushRegistry == nil {
             let registry = PKPushRegistry(queue: .main)
             registry.delegate = self
             pushRegistry = registry
@@ -382,6 +405,25 @@ import LiveKitClient
             emit("remoteVideo", ["enabled": remoteVideo])
             emit("cameraSwitching", ["enabled": switchingCameraTrack != nil])
         }
+    }
+
+    @available(iOS 16.1, *)
+    private func startActivityTestRoute() {
+        guard activityTestEnabled, configuration["meetingInvitePushEnabled"] as? Bool == true else { return }
+        let settings = configuration
+        let request: NuwaxCallActivityTestRoute.Request = { [weak self] body in
+            guard let self else { throw VoipError.invalid }
+            return try await self.meetingCloudRequest(body, config: settings)
+        }
+        if let route = activityTestRoute as? NuwaxCallActivityTestRoute {
+            route.updateRequest(request); route.refresh(); return
+        }
+        let registration = configuration["activityTestRegistrationId"] as? String ?? UUID().uuidString.lowercased()
+        configuration["activityTestRegistrationId"] = registration
+        persist()
+        let route = NuwaxCallActivityTestRoute(registrationId: registration, request: request)
+        activityTestRoute = route
+        route.refresh()
     }
 
     private func configurePushRegistration() {
@@ -822,7 +864,7 @@ import LiveKitClient
             #if compiler(>=6.3)
             if #available(iOS 26.4, *) { supportsOptionalReports = true }
             #endif
-            let appOwnsCall = NuwaxVoipClientPolicy.prefersAppCall(business: business,
+            let appOwnsCall = activityTestEnabled || NuwaxVoipClientPolicy.prefersAppCall(business: business,
                 foreground: UIApplication.shared.applicationState == .active, outgoing: caller,
                 supportsOptionalReports: supportsOptionalReports, hasSystemInvitation: hasSystemInvitation)
             appManagedCallID = appOwnsCall ? id : nil
@@ -1231,6 +1273,9 @@ import LiveKitClient
         meetingPasscodes.removeAll()
         closeServerCall()
         let meetingRevocation = storedPushDevice.flatMap { updateMeetingPushRoute($0, action: "unbind") }
+        var activityRevocation: Task<Bool, Never>?
+        if #available(iOS 16.1, *) { activityRevocation = (activityTestRoute as? NuwaxCallActivityTestRoute)?.stop() }
+        activityTestRoute = nil
         generation += 1; imSocket?.cancel(with: .goingAway, reason: nil); imSocket = nil; stream?.cancel(); stream = nil; finish("sessionChanged")
         let revocation = pushRegistration?.stop(revoke: true); pushRegistration = nil
         getuiBindingTask?.cancel(); getuiBindingTask = nil; getuiBinding = nil
@@ -1243,11 +1288,12 @@ import LiveKitClient
         audioLifecycle?.stop(); audioLifecycle = nil; history = NuwaxVoipCallHistory(); historyStorage = nil
         UserDefaults.standard.removeObject(forKey: "nuwax-voip-install-session")
         SecItemDelete([kSecClass: kSecClassGenericPassword, kSecAttrService: service] as CFDictionary)
-        guard let meetingRevocation else { return revocation }
+        guard meetingRevocation != nil || activityRevocation != nil else { return revocation }
         return Task {
             let imReleased = await revocation?.value ?? true
-            let meetingReleased = await meetingRevocation.value
-            return imReleased && meetingReleased
+            let meetingReleased = await meetingRevocation?.value ?? true
+            let activityReleased = await activityRevocation?.value ?? true
+            return imReleased && meetingReleased && activityReleased
         }
     }
     private func removePendingPush(_ uuid: UUID) {
@@ -1498,8 +1544,9 @@ import LiveKitClient
         emit("error", ["code": "CALL_PERMISSION_REQUIRED"]); emit("openPage"); finish("permissionDenied")
     }
     private func becameActive() {
+        if #available(iOS 16.1, *) { (activityTestRoute as? NuwaxCallActivityTestRoute)?.refresh() }
         refreshGetuiPushRoute()
-        if let device = storedPushDevice, requiredPushRegistration == device.registrationId {
+        if !activityTestEnabled, let device = storedPushDevice, requiredPushRegistration == device.registrationId {
             updateMeetingPushRoute(device, action: "bind")
         }
         systemBridge?.resumePendingAnswer()
@@ -1544,6 +1591,7 @@ import LiveKitClient
         }
     }
     private func refreshGetuiPushRoute() {
+        if #available(iOS 16.1, *) { (activityTestRoute as? NuwaxCallActivityTestRoute)?.refresh() }
         if pushProvider == "unipush", let registry = pushRegistry,
            let token = registry.pushToken(for: .voIP) { updatePushToken(token, registry: registry) }
     }

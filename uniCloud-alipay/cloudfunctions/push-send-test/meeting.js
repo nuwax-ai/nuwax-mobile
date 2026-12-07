@@ -3,6 +3,7 @@
 const { createHash, randomBytes } = require('crypto')
 const { androidCallRouteForCid, iosCallRouteForCid, prepareNativeVoip, withSenderAvatar } = require('./voip')
 const { startOptions, endOptions } = require('./live-activity')
+const activityAPNS = require('./apns-live-activity')
 
 const { meetingStore } = require('./meeting-store')
 // push-send-test 与 push-send 可同空间部署。测试 App 的 Bearer 只交给测试 IM。
@@ -66,9 +67,11 @@ function readRoute(body, environment) {
   if (platform === 'ios') {
     if (typeof body.registrationId !== 'string' || !registrationPattern.test(body.registrationId) ||
         body.environment !== environment ||
-        (body.activityVersion !== undefined && body.activityVersion !== 1)) return null
+        (body.activityVersion !== undefined && ![1, 2].includes(body.activityVersion)) ||
+        (body.activityVersion === 2 && environment !== 'development')) return null
     return { cid: body.cid, platform, registrationId: body.registrationId,
-      ...(body.activityVersion === 1 ? { activityVersion: 1 } : {}) }
+      ...(body.activityVersion === 1 ? { activityVersion: 1 } : {}),
+      ...(body.activityVersion === 2 ? { activityVersion: 2, environment } : {}) }
   }
   // ★Android 的「原生来电能力位」由端上显式声明（只有基座里带
   //   VoipPushPayload signal 分支 + VoipBridge.receiveSignalMeetingInvitation 才成立）。
@@ -78,7 +81,35 @@ function readRoute(body, environment) {
   return { cid: body.cid, platform }
 }
 
-async function bindDevice(store, push, tenant, actor, body, environment, pushEnvironment) {
+function activityScope(tenant, actor, route) {
+  return JSON.stringify([tenant, actor, route.cid, route.registrationId, route.environment])
+}
+
+function activityUpdateScope(tenant, actor, route, invite) {
+  return JSON.stringify([tenant, actor, route.cid, route.registrationId, route.environment, invite, 'update'])
+}
+
+async function bindActivityUpdate(store, tenant, actor, body, environment, config) {
+  const route = readRoute({ ...body, platform: 'ios', activityVersion: 2 }, environment)
+  if (!route || !cloudId(body.inviteId)) return error(400, 'Invalid activity registration')
+  const encrypted = activityAPNS.encryptToken(body.activityToken, config.NUWAX_ACTIVITY_TOKEN_KEY,
+    activityUpdateScope(tenant, actor, route, body.inviteId))
+  if (!encrypted) return error(400, 'Invalid activity registration')
+  const result = await store.atomic(async tx => {
+    const bound = await tx.get(tenant + ':device:' + route.cid)
+    const record = await tx.get(tenant + ':invite:' + body.inviteId)
+    const handled = await tx.get(tenant + ':handled:' + body.inviteId + ':' + actor)
+    if (bound?.actor !== actor || bound.activityVersion !== 2 || bound.registrationId !== route.registrationId ||
+        bound.environment !== environment || !record?.invitation || !record.result.invitedUserIds.includes(actor) || handled) return false
+    await tx.set(tenant + ':activity:' + body.inviteId + ':' + route.cid,
+      { kind: 'activity', tenant, actor, cid: route.cid, registrationId: route.registrationId,
+        environment, activityToken: encrypted }, record.expiresAt + 60_000)
+    return true
+  })
+  return result ? ok({ registered: true }) : error(404, 'Invitation unavailable')
+}
+
+async function bindDevice(store, push, tenant, actor, body, environment, pushEnvironment, config) {
   const route = readRoute(body, environment)
   if (!route) return error(400, 'Invalid push route')
   const { cid, platform } = route
@@ -92,13 +123,24 @@ async function bindDevice(store, push, tenant, actor, body, environment, pushEnv
     const active = await tx.get(routeKey)
     const sameRoute = active?.actor === actor && (active.platform ?? 'ios') === platform &&
       (platform !== 'ios' || (active.registrationId === route.registrationId &&
-        (active.activityVersion ?? 0) === (route.activityVersion ?? 0)))
+        (active.activityVersion ?? 0) === (route.activityVersion ?? 0) &&
+        (route.activityVersion !== 2 || active.environment === environment)))
     if (body.meetingAction === 'unbind') {
       if (await tx.get(challengeKey)) await tx.remove(challengeKey)
       if (sameRoute) await tx.remove(routeKey)
       return { registered: false }
     }
     if (sameRoute) {
+      if (route.activityVersion === 2) {
+        if (body.activityStartToken != null) {
+          record.activityStartToken = activityAPNS.encryptToken(body.activityStartToken,
+            config.NUWAX_ACTIVITY_TOKEN_KEY, activityScope(tenant, actor, route))
+          if (!record.activityStartToken) return { invalidToken: true }
+        } else {
+          record.activityStartToken = active.activityStartToken
+        }
+        if (!record.activityStartToken) return { invalidToken: true }
+      }
       await tx.set(routeKey, record, Date.now() + BINDING_TTL)
       return { registered: true }
     }
@@ -114,6 +156,11 @@ async function bindDevice(store, push, tenant, actor, body, environment, pushEnv
     if (body.meetingAction === 'confirm') {
       if (typeof body.nonce !== 'string' || !/^[0-9a-f]{48}$/.test(body.nonce) ||
           challenge?.proof !== hash(body.nonce)) return { rejected: true }
+      if (route.activityVersion === 2) {
+        record.activityStartToken = activityAPNS.encryptToken(body.activityStartToken,
+          config.NUWAX_ACTIVITY_TOKEN_KEY, activityScope(tenant, actor, route))
+        if (!record.activityStartToken) return { invalidToken: true }
+      }
       await tx.set(routeKey, record, Date.now() + BINDING_TTL)
       await tx.remove(challengeKey)
       return { registered: true }
@@ -129,6 +176,7 @@ async function bindDevice(store, push, tenant, actor, body, environment, pushEnv
     registered: result.registered === true, challenge: result.sendChallenge === true,
   }))
   if (result.rejected) return error(403, 'Device proof expired')
+  if (result.invalidToken) return error(400, 'Invalid activity registration')
   if (!result.sendChallenge) return ok({ registered: result.registered })
 
   // Online-only ordinary transmission. Learning a CID from another device does not
@@ -214,7 +262,7 @@ async function routeForBinding(push, binding, environment) {
   return androidCallRouteForCid(cid, brand, detail?.phone_type) ?? getuiRoute
 }
 
-async function publishInvites(store, tenant, calleeId, invitation, send, environment, push, pushEnvironment, activityEnabled) {
+async function publishInvites(store, tenant, calleeId, invitation, send, environment, push, pushEnvironment, activityEnabled, config) {
   const handledKey = tenant + ':handled:' + invitation.inviteId + ':' + calleeId
   if (await store.get(handledKey)) return 0
   const bindings = await store.routes(tenant, calleeId)
@@ -222,6 +270,22 @@ async function publishInvites(store, tenant, calleeId, invitation, send, environ
     try {
       const { cid } = binding
       if (await store.get(handledKey)) return 0
+      if (activityEnabled && binding.platform === 'ios' && binding.activityVersion === 2) {
+        const now = Date.now()
+        const ios = startOptions({ kind: 'meeting', identifier: invitation.inviteId,
+          title: '会议邀请', subtitle: '有人邀请你加入会议', expiresAt: invitation.sentAt + INVITE_TTL }, now)
+        if (!ios) return 0
+        const token = activityAPNS.decryptToken(binding.activityStartToken, config.NUWAX_ACTIVITY_TOKEN_KEY,
+          activityScope(tenant, calleeId, binding))
+        const requestId = hash(JSON.stringify(['apns-activity-start', cid, invitation.inviteId])).slice(0, 32)
+        const result = await activityAPNS.sendActivity({ token, environment: binding.environment,
+          teamId: config.NUWAX_APNS_TEAM_ID, keyId: config.NUWAX_APNS_KEY_ID,
+          privateKey: typeof config.NUWAX_APNS_PRIVATE_KEY === 'string'
+            ? config.NUWAX_APNS_PRIVATE_KEY.replace(/\\n/g, '\n') : '',
+          bundleId: config.NUWAX_APNS_BUNDLE_ID, aps: ios.aps, requestId })
+        if (result.ok) return 1
+        return (await send(meetingRingBody(cid, null, invitation, calleeId), null, null)).errCode === 0 ? 1 : 0
+      }
       if (activityEnabled && binding.platform === 'ios' && binding.activityVersion === 1) {
         const now = Date.now()
         const ios = startOptions({ kind: 'meeting', identifier: invitation.inviteId,
@@ -239,7 +303,7 @@ async function publishInvites(store, tenant, calleeId, invitation, send, environ
       }
       // A new activity-only client must never be sent an obsolete PushKit push,
       // including when the feature flag is disabled.
-      const route = binding.platform === 'ios' && binding.activityVersion === 1
+      const route = binding.platform === 'ios' && [1, 2].includes(binding.activityVersion)
         ? null : await routeForBinding(push, binding, environment)
       // 每次邀请对每台登记设备打一行：一眼看出是「没有能力位」还是「走错路由」。
       console.log('[push-send] meeting binding', JSON.stringify({
@@ -260,7 +324,7 @@ async function publishInvites(store, tenant, calleeId, invitation, send, environ
   return sent.reduce((sum, count) => sum + count, 0)
 }
 
-async function sendMeeting(cloud, store, tenant, actor, user, authorization, origin, body, send, environment, push, pushEnvironment, activityEnabled) {
+async function sendMeeting(cloud, store, tenant, actor, user, authorization, origin, body, send, environment, push, pushEnvironment, activityEnabled, config) {
   const fields = meetingFields(body)
   if (!fields) return error(400, 'Invalid meeting invitation')
   const inviteId = 'mc-' + hash(tenant + ':' + actor + ':' + body.inviteId).slice(0, 32)
@@ -300,14 +364,14 @@ async function sendMeeting(cloud, store, tenant, actor, user, authorization, ori
   // Bound fan-out to avoid opening hundreds of parallel requests to the push provider.
   for (let i = 0; i < result.invitedUserIds.length && Date.now() < deadline; i += 8) {
     const deliveries = await Promise.all(result.invitedUserIds.slice(i, i + 8).map(callee =>
-      publishInvites(store, tenant, callee, invitation, send, environment, push, pushEnvironment, activityEnabled).catch(() => 0)))
+      publishInvites(store, tenant, callee, invitation, send, environment, push, pushEnvironment, activityEnabled, config).catch(() => 0)))
     result.pushDevices += deliveries.reduce((sum, count) => sum + count, 0)
   }
   await store.set(key, record, deadline)
   return ok(result)
 }
 
-async function receiveMeeting(cloud, store, tenant, actor, authorization, origin, body, send, activityEnabled) {
+async function receiveMeeting(cloud, store, tenant, actor, authorization, origin, body, send, activityEnabled, config) {
   if (!cloudId(body.inviteId)) return error(404, 'Invitation unavailable')
   const record = await store.get(tenant + ':invite:' + body.inviteId)
   if (!record?.invitation || !record.result.invitedUserIds.includes(actor)) return error(404, 'Invitation unavailable')
@@ -322,6 +386,23 @@ async function receiveMeeting(cloud, store, tenant, actor, authorization, origin
     JSON.stringify({ inviteId: body.inviteId, roomName: invitation.roomName }))
   if (activityEnabled) {
     const bindings = await store.routes(tenant, actor)
+    await Promise.all(bindings.filter(binding => binding.platform === 'ios' && binding.activityVersion === 2).map(async binding => {
+      try {
+        const update = await store.get(tenant + ':activity:' + invitation.inviteId + ':' + binding.cid)
+        if (!update || update.actor !== actor || update.registrationId !== binding.registrationId) return
+        const token = activityAPNS.decryptToken(update.activityToken, config.NUWAX_ACTIVITY_TOKEN_KEY,
+          activityUpdateScope(tenant, actor, binding, invitation.inviteId))
+        const ios = endOptions({ kind: 'meeting', identifier: invitation.inviteId,
+          title: '会议邀请', subtitle: '邀请已处理' })
+        if (!token || !ios) return
+        await activityAPNS.sendActivity({ token, environment: binding.environment,
+          teamId: config.NUWAX_APNS_TEAM_ID, keyId: config.NUWAX_APNS_KEY_ID,
+          privateKey: typeof config.NUWAX_APNS_PRIVATE_KEY === 'string'
+            ? config.NUWAX_APNS_PRIVATE_KEY.replace(/\\n/g, '\n') : '',
+          bundleId: config.NUWAX_APNS_BUNDLE_ID, aps: ios.aps,
+          requestId: hash(JSON.stringify(['apns-activity-end', binding.cid, invitation.inviteId])).slice(0, 32) })
+      } catch (_) { /* best effort; the business handled event remains authoritative */ }
+    }))
     await Promise.all(bindings.filter(binding => binding.platform === 'ios' && binding.activityVersion === 1).map(async binding => {
       try {
         const ios = endOptions({ kind: 'meeting', identifier: invitation.inviteId,
@@ -357,14 +438,17 @@ exports.handleMeetingRequest = async function (cloud, push, config, event, body,
       case 'bind':
       case 'confirm':
       case 'unbind':
-        return await bindDevice(store, push, tenant, actor, body, environment, PUSH_ENVIRONMENT)
+        return await bindDevice(store, push, tenant, actor, body, environment, PUSH_ENVIRONMENT, config)
+      case 'activity-update':
+        if (config.NUWAX_IOS_LIVE_ACTIVITY_ENABLED !== '1') return error(503, 'Live activities disabled')
+        return await bindActivityUpdate(store, tenant, actor, body, environment, config)
       case 'send':
         return await sendMeeting(cloud, store, tenant, actor, identity.data, authorization, TEST_IM_ORIGIN, body, send, environment, push, PUSH_ENVIRONMENT,
-          config.NUWAX_IOS_LIVE_ACTIVITY_ENABLED === '1')
+          config.NUWAX_IOS_LIVE_ACTIVITY_ENABLED === '1', config)
       case 'lookup':
       case 'handled':
         return await receiveMeeting(cloud, store, tenant, actor, authorization, TEST_IM_ORIGIN, body, send,
-          config.NUWAX_IOS_LIVE_ACTIVITY_ENABLED === '1')
+          config.NUWAX_IOS_LIVE_ACTIVITY_ENABLED === '1', config)
       default:
         return error(400, 'Unknown meeting action')
     }

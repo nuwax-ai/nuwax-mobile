@@ -1,0 +1,80 @@
+import { apiMeetingInviteCloud } from "@/servers/meetingInviteCloud";
+import { appEntryStage, hasAppEntryToken } from "@/utils/appEntryState";
+import { isAppInBackground } from "@/utils/appLifecycle";
+import eventBus from "@/utils/eventBus";
+import { IM_SESSION_CLEARED, getImSessionStamp } from "@/utils/im/imSessionScope";
+import { showMeetingInviteBanner } from "@/utils/im/meetingInviteBanner";
+import { parseMeetingLiveActivityLink } from "@/utils/meeting/liveActivityLink";
+
+let pendingId = "";
+let pendingStamp = "";
+let pendingTimer = 0;
+let pendingAttempts = 0;
+let generation = 0;
+let lastRaw = "";
+let lastAt = 0;
+
+function clearPending(): void {
+  generation += 1;
+  pendingId = "";
+  pendingStamp = "";
+  pendingAttempts = 0;
+  if (pendingTimer != 0) { clearTimeout(pendingTimer); pendingTimer = 0; }
+}
+eventBus.on(IM_SESSION_CLEARED, (_payload: any): void => { clearPending(); });
+
+function retryPending(): void {
+  if (pendingId.length == 0) return;
+  if (pendingStamp != getImSessionStamp() || !hasAppEntryToken()) { clearPending(); return; }
+  if (appEntryStage.value != "main" || isAppInBackground() || getCurrentPages().length == 0) {
+    if (pendingAttempts >= 20) { clearPending(); return; }
+    pendingAttempts += 1;
+    pendingTimer = setTimeout((): void => { pendingTimer = 0; retryPending(); }, 300);
+    return;
+  }
+  const id = pendingId;
+  const stamp = pendingStamp;
+  const current = generation;
+  apiMeetingInviteCloud({ meetingAction: "lookup", inviteId: id } as UTSJSONObject).then((result) => {
+    if (current != generation || stamp != getImSessionStamp() || `${result["code"] ?? ""}` != "0000") return;
+    const invitation = result["data"] as UTSJSONObject | null;
+    if (invitation == null || `${invitation["inviteId"] ?? ""}` != id) return;
+    const room = `${invitation["roomName"] ?? ""}`;
+    const sentAt = invitation["sentAt"];
+    if (!/^[A-Za-z0-9._-]{1,128}$/.test(room) || typeof sentAt != "number" ||
+        !Number.isSafeInteger(sentAt) || sentAt <= 0 || sentAt > Date.now() + 5000 || sentAt + 60_000 <= Date.now()) return;
+    const banner = new UTSJSONObject();
+    banner["inviteId"] = id;
+    banner["roomName"] = room;
+    banner["title"] = `${invitation["title"] ?? ""}`;
+    banner["senderName"] = `${invitation["fromName"] ?? ""}`;
+    banner["senderAvatar"] = `${invitation["fromAvatar"] ?? ""}`;
+    banner["mediaType"] = `${invitation["mediaType"] ?? "audio"}`;
+    banner["passcode"] = `${invitation["passcode"] ?? ""}`;
+    banner["expiresAt"] = sentAt + 60_000;
+    showMeetingInviteBanner(banner);
+  }).catch((_error) => {}).then(() => { if (current == generation) clearPending(); });
+}
+
+/** Open an authenticated invitation banner, never join or trust room data from a URL. */
+export function routeMeetingLiveActivity(raw: string, coldStart: boolean = false): boolean {
+  let incoming = raw;
+  if (incoming.length == 0 && coldStart) {
+    try {
+      const options = uni.getEnterOptionsSync() as UTSJSONObject;
+      incoming = `${options["appScheme"] ?? ""}`;
+    } catch (_error) { return false; }
+  }
+  const id = parseMeetingLiveActivityLink(incoming);
+  if (id.length == 0) return false;
+  const now = Date.now();
+  if (incoming == lastRaw && now - lastAt < 2000) return true;
+  lastRaw = incoming; lastAt = now;
+  clearPending();
+  // An invitation received before login must not be replayed into a different account.
+  if (!hasAppEntryToken()) return true;
+  pendingId = id;
+  pendingStamp = getImSessionStamp();
+  retryPending();
+  return true;
+}

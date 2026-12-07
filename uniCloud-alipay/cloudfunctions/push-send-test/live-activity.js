@@ -33,6 +33,7 @@ function startOptions({ kind, identifier, title, subtitle, expiresAt }, now = Da
       'attributes-type': 'NuwaxCallActivityAttributes',
       attributes: { identifier, kind },
       'content-state': { state: 'ringing', title: safeTitle, subtitle: safeSubtitle, startedAt: 0 },
+      'stale-date': Math.floor(expiresAt / 1000),
       alert: { title: safeTitle, body: safeSubtitle, sound: 'default' },
     },
   }

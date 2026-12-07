@@ -9,6 +9,8 @@ BUSINESS=os.environ.get('NUWAX_VOIP_BUSINESS_HOST')=='1'
 FORMAL=BUSINESS and os.environ.get('NUWAX_IOS_FORMAL')=='1'
 HX_DEV=BUSINESS and os.environ.get('NUWAX_IOS_HX_DEV_NATIVE')=='1'
 QA_PROJECT=Path(os.environ['NUWAX_IOS_QA_PROJECT']).resolve() if os.environ.get('NUWAX_IOS_QA_PROJECT') else None
+ACTIVITY_TEST=bool(os.environ.get('NUWAX_IOS_ACTIVITY_TEST_APPEX'))
+assert not ACTIVITY_TEST or (QA_PROJECT and not FORMAL), 'Live Activity sandbox testing requires an isolated test-origin QA project'
 STANDALONE=bool(QA_PROJECT) or (BUSINESS and os.environ.get('NUWAX_IOS_STANDALONE')=='1')
 assert not (STANDALONE and HX_DEV), 'Standalone and HX development resources must not be mixed'
 if QA_PROJECT:
@@ -122,6 +124,11 @@ if BUSINESS:
  info.update(MANIFEST.get('app-ios',{}).get('distribute',{}).get('privacyDescription',{}))
  info['NSLocalNetworkUsageDescription']=info.get('NSLocalNetworkUsageDescription') if 'NSLocalNetworkUsageDescription' in MANIFEST.get('app-ios',{}).get('distribute',{}).get('privacyDescription',{}) else '连接您配置的企业服务器及局域网设备。'
  info['NSAppTransportSecurity']={'NSAllowsLocalNetworking':True}
+if ACTIVITY_TEST:
+ info['NuwaxActivityTest']=True
+ info['NSSupportsLiveActivities']=True
+ info['UIBackgroundModes']=['audio','remote-notification']
+ info.setdefault('CFBundleURLTypes', []).append({'CFBundleTypeRole':'Editor', 'CFBundleURLName':'Nuwax Activity', 'CFBundleURLSchemes':['nuwax']})
 info.update(push_info)
 if STANDALONE:
  info['RTCAppGroupIdentifier']='group.com.nuwax.app'

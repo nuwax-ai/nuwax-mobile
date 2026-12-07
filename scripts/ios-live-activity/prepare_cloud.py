@@ -37,7 +37,9 @@ def validate_profile(profile, identifier, team=None, app_store=False):
     return teams[0]
 
 
-def stage(root, appex, host_profile, extension_profile, bundle, app_store=False):
+def stage(root, appex, host_profile, extension_profile, bundle, app_store=False, activity_test=False):
+    if app_store and activity_test:
+        raise ValueError('The APNs sandbox test route must not be enabled in App Store packages')
     extension_id = bundle + '.activity'
     info = plistlib.loads((appex / 'Info.plist').read_bytes())
     if info.get('CFBundleIdentifier') != extension_id:
@@ -76,6 +78,8 @@ def stage(root, appex, host_profile, extension_profile, bundle, app_store=False)
     plist_path = root / PLUGIN / 'Info.plist'
     host_plist = plistlib.loads(plist_path.read_bytes()) if plist_path.exists() else {}
     host_plist['NSSupportsLiveActivities'] = True
+    if activity_test:
+        host_plist['NuwaxActivityTest'] = True
     config['NuwaxCallActivity.appex'] = {
         'identifier': extension_id,
         'profile': 'NuwaxCallActivity.mobileprovision',
@@ -103,8 +107,9 @@ def main():
     parser.add_argument('--extension-profile', type=Path, required=True)
     parser.add_argument('--bundle-id', required=True)
     parser.add_argument('--app-store', action='store_true')
+    parser.add_argument('--activity-test', action='store_true', help='Enable the test-only APNs sandbox route')
     args = parser.parse_args()
-    stage(ROOT, args.appex, args.host_profile, args.extension_profile, args.bundle_id, args.app_store)
+    stage(ROOT, args.appex, args.host_profile, args.extension_profile, args.bundle_id, args.app_store, args.activity_test)
 
 
 if __name__ == '__main__':

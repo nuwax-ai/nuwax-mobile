@@ -10,7 +10,7 @@ import UIKit
 @MainActor
 final class NuwaxCallActivityController {
     typealias StartTokenHandler = (String) -> Void
-    typealias UpdateTokenHandler = (_ routeID: String, _ token: String) -> Void
+    typealias UpdateTokenHandler = (_ kind: String, _ identifier: String, _ token: String) -> Void
 
     private var startTokenTask: Task<Void, Never>?
     private var activityTask: Task<Void, Never>?
@@ -95,14 +95,15 @@ final class NuwaxCallActivityController {
 
     private func observeToken(_ activity: Activity<NuwaxCallActivityAttributes>) {
         guard tokenTasks[activity.id] == nil,
-              let routeID = Self.routeID(kind: activity.attributes.kind, identifier: activity.attributes.identifier) else { return }
+              Self.routeID(kind: activity.attributes.kind, identifier: activity.attributes.identifier) != nil else { return }
+        let kind = activity.attributes.kind, identifier = activity.attributes.identifier
         if let token = activity.pushToken {
-            onUpdateToken?(routeID, Self.hex(token))
+            onUpdateToken?(kind, identifier, Self.hex(token))
         }
         tokenTasks[activity.id] = Task { [weak self] in
             for await token in activity.pushTokenUpdates {
                 guard let self, !Task.isCancelled else { return }
-                self.onUpdateToken?(routeID, Self.hex(token))
+                self.onUpdateToken?(kind, identifier, Self.hex(token))
             }
         }
     }

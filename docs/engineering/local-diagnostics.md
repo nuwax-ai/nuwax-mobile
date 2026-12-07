@@ -82,9 +82,26 @@ const listDiagnostics = createListDiagnosticPerformance("/pages/example/example"
 | --- | --- |
 | `custom.perf.list_initial_data` | 消息、智联录和聊天首屏分别记录缓存与接口的首次结果。`list_instance` 区分同路由的页面实例，`rows` 是数据总数，`rendered_rows` 是首批提交给列表的行数。`source_ms` 是读取缓存或等待接口的时间，`prepare_ms` 是收到数据后的本地处理时间，`flush_ms` 是提交到 Vue 更新的时间，`ui_commit_ms` 是页面初始化到这次更新的总时间。 |
 | `custom.perf.list_scroll` | 一次采样输出一条汇总。按 `list_instance` 对应到首屏，包含平均、最大帧回调间隔以及达到 34 ms 的次数。用它排查可感知的停顿，实际渲染帧率需用设备工具测量。 |
+| `custom.perf.conversation_avatars` | App 消息列表头像汇总，用 `list_instance` 与首屏、滚动事件对齐。`stage` 标记列表显示、隐藏、回前台或定时汇总。记录图片层数、待加载数和峰值，加载成功、失败、取消、最长耗时，以及页面级缓存和待重试数量。 |
+| `custom.perf.im_work` | 采样预加载会话创建／重建／复用、消息列表刷新和头像地址解析／回填、聊天历史初始化／翻页／合并、已读回执、智能体标记重算和媒体刷新。每种工作每次回前台先记一笔，后续同一实例按 8 秒节流。 |
+| `app_memory_warning` | 系统交付的 App 内存告警。平台提供告警级别时用 `status` 记录。 |
 | `custom.perf.tab_response` | 记录已提交的底栏切换或双击定位未读。`from` 为来源路由，`queue_ms` 为合并密集点击时的等待，`handler_ms` 为切换处理时间，`ui_commit_ms` 为被采样输入到 Vue 更新提交的总时间，`coalesced` 为本次切换合并的其他待处理输入数。 |
 | `custom.perf.conversation_navigation` | `entry` 区分会话、联系人和团队。`stage` 区分发起跳转、拦截重复操作、重试、跳转成功和失败。`duration_ms` 从接收操作起算；日志不包含会话 ID 或目标 URL。 |
 | `custom.diagnostics.export.finished` | `status=1` 保存成功，`2` 用户取消，`3` 保存失败。`files` 为选中的原日志数量。 |
+
+头像汇总在显示或回前台时立即记录一次，约 750 ms 后再汇报首轮活动。后续头像活动按 4 秒合并，列表隐藏时结算，静置期间不持续写日志。`layers` 只统计已绑定头像地址的图片层，`load_max_ms` 从绑定图片到收到加载结果，包含网络、解码及派发等待。`image_max_px` 是期间加载事件上报的最大像素数，用于识别大图。进程 RSS/PSS 和 ArkTS 堆趋势需与同一时段的设备采样对齐。
+
+`im_work` 的 `rows` 是操作开始时的列表行数，`peak_rows` 和 `calls` 是当前采样间隔内的峰值与调用次数。`items` 和 `queued` 按 `work` 表示相关输入或队列的大小。
+
+| `work` | `items` | `queued` |
+| --- | --- | --- |
+| `pull_chat_prepare` / `pull_chat_reuse` | 预加载组件代数 | 0 |
+| `conversation_refresh` | 头像地址缓存条数 | 待刷新行数 |
+| `avatar_resolve` / `avatar_refresh` | 地址缓存条数／待刷新行数 | 待重试数 |
+| `chat_history` / `chat_agent_marks` | 已读缓存行数 | 页面持有的 UI 定时器数 |
+| `chat_prepend` / `chat_merge` | 本批输入消息条数 | 页面持有的 UI 定时器数 |
+| `chat_read_status` | 本批回执条数 | 合并前已读缓存行数 |
+| `chat_media_refresh` | 延后解析的媒体行数 | 页面持有的 UI 定时器数 |
 
 ## 自动记录的内容
 

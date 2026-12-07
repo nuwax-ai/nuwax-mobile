@@ -200,6 +200,8 @@ for p in sorted((RES/'uni_modules').iterdir()):
 spec['targets']['UniAppX']={'type':'application','platform':'iOS','sources':[{'path':str(APP),'excludes':['Info.plist','*.entitlements','uni-app-x']}],
  'dependencies':frameworks+modules,
  'settings':{'base':{'PRODUCT_BUNDLE_IDENTIFIER':'com.nuwax.app','PRODUCT_NAME':'UniAppX','SWIFT_OBJC_INTERFACE_HEADER_NAME':'UniAppX-Swift.h','SWIFT_OBJC_BRIDGING_HEADER':'App/UniAppXDemo-Bridging-Header.h','INFOPLIST_FILE':'App/Info.plist','INFOPLIST_OUTPUT_FORMAT':'binary','CODE_SIGN_ENTITLEMENTS':'App/Test.entitlements','CODE_SIGN_STYLE':'Manual','PROVISIONING_PROFILE_SPECIFIER':os.environ['IOS_PROVISIONING_PROFILE_UUID'],'OTHER_LDFLAGS':['$(inherited)','-ObjC','-lc++','-lz','-lsqlite3'],'LD_RUNPATH_SEARCH_PATHS':['$(inherited)','@executable_path/Frameworks'],'ASSETCATALOG_COMPILER_APPICON_NAME':'AppIcon','TARGETED_DEVICE_FAMILY':'1,2'}}}
+if FORMAL:
+ spec['targets']['UniAppX']['settings']['base']['TARGETED_DEVICE_FAMILY']='1'
 spec['targets']['UniAppX']['sources'] += [
  {'path':str(APP/'uni-app-x'),'type':'folder','buildPhase':'resources'},
  {'path':str(SDK/'SDK/Resources/uni-static'),'type':'folder','buildPhase':'resources'},

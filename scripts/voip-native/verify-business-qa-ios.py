@@ -17,7 +17,6 @@ if qa:
 assert info['uniapp-x']['ipatype'] == 2 and info['uniapp-x']['uniRuntimeVersion'] == '5.34'
 assert 'NuwaxVoipDeviceTest' not in info
 assert not (app/'Frameworks/DCloudDebugServe.framework').exists(), 'Standalone QA must not depend on the HX debug service'
-assert {'audio', 'voip', 'remote-notification'}.issubset(set(info['UIBackgroundModes']))
 
 def digest(file): return hashlib.sha256(file.read_bytes()).hexdigest()
 

@@ -469,6 +469,7 @@ function meetingNoticeBody(body) {
   const notice = {
     type: 'meeting_invite',
     inviteId: source.inviteId,
+    calleeId: source.calleeId,
     roomName: source.roomName,
     title: source.title,
     mediaType: source.mediaType,

@@ -54,8 +54,8 @@ function fixture() {
   };
   const provider = { request: vi.fn().mockResolvedValue({ errCode: 0 }) };
   const cloud = { httpclient: { request }, database: () => database };
-  const doRequest = (token: string, body: Record<string, unknown>) =>
-    handleMeetingRequest(cloud, provider, {}, { headers: { authorization: 'Bearer ' + token } }, body, sent);
+  const doRequest = (token: string, body: Record<string, unknown>, config: Record<string, string> = {}) =>
+    handleMeetingRequest(cloud, provider, config, { headers: { authorization: 'Bearer ' + token } }, body, sent);
   const doProductionRequest = (token: string, body: Record<string, unknown>) =>
     handleProductionMeetingRequest(cloud, provider, {}, { headers: { authorization: 'Bearer ' + token } }, body, sharedSpace, sent);
   return { request, doRequest, doProductionRequest, data, productionData, key, sent, provider, users };
@@ -118,6 +118,63 @@ describe('App meeting invitation cloud entry', () => {
     expect((await doRequest('recipient', { ...device, meetingAction: 'confirm', nonce })).data.registered).toBe(true);
     expect((await doRequest('recipient', { ...device, meetingAction: 'unbind' })).data.registered).toBe(false);
     expect((await doRequest('recipient', { ...device, meetingAction: 'confirm', nonce })).errCode).toBe(403);
+  });
+
+  it('requires a new CID challenge when switching an iPhone to Live Activities', async () => {
+    const { doRequest, provider } = fixture();
+    const bind = { ...device, meetingAction: 'bind' };
+    await doRequest('recipient', bind);
+    const first = JSON.parse(provider.request.mock.calls[0][0].requestData.push_message.transmission).payload.inviteId;
+    expect((await doRequest('recipient', { ...bind, meetingAction: 'confirm', nonce: first })).data.registered).toBe(true);
+    const activity = { ...bind, activityVersion: 1 };
+    expect((await doRequest('recipient', activity)).data.registered).toBe(false);
+    // The first challenge must not be reusable to upgrade the route.
+    expect((await doRequest('recipient', { ...activity, meetingAction: 'confirm', nonce: first })).errCode).toBe(403);
+    expect((await doRequest('recipient', { ...bind, activityVersion: 2 })).errCode).toBe(400);
+  });
+
+  it('uses the test-only activity route and ends it after an authorized recipient handles the invite', async () => {
+    const { doRequest, data, key, sent } = fixture();
+    data.set(key(tenant + ':device:' + device.cid), { ...device, activityVersion: 1, kind: 'route',
+      platform: 'ios', tenant, actor: callee, expiresAt: Date.now() + 60000 });
+    const body = { meetingAction: 'send', userIds: [callee, denied], inviteId: 'activity-test', roomName: 'private-room',
+      title: 'private-title', passcode: '1234', mediaType: 'video', groupCall: true };
+    const enabled = { NUWAX_IOS_LIVE_ACTIVITY_ENABLED: '1' };
+    const result = await doRequest('sender', body, enabled);
+    expect(result.data.pushDevices).toBe(1);
+    const [request, route, native] = sent.mock.calls[0];
+    expect(route.transport).toBe('ios-live-activity');
+    expect(native.options.ios).toMatchObject({ type: 'liveactivity', aps: {
+      event: 'start', 'attributes-type': 'NuwaxCallActivityAttributes',
+      attributes: { kind: 'meeting', identifier: result.data.inviteId },
+      'content-state': { state: 'ringing', startedAt: 0 },
+    } });
+    expect(JSON.stringify(native.options.ios)).not.toContain('private-room');
+    expect(JSON.stringify(native.options.ios)).not.toContain('1234');
+    expect(request.payload.calleeId).toBe(callee);
+    expect((await doRequest('uninvited', { meetingAction: 'handled', inviteId: result.data.inviteId }, enabled)).errCode).toBe(404);
+    expect(sent).toHaveBeenCalledTimes(1);
+    expect((await doRequest('recipient', { meetingAction: 'handled', inviteId: result.data.inviteId }, enabled)).code).toBe('0000');
+    expect(sent).toHaveBeenCalledTimes(2);
+    const end = sent.mock.calls[1][2].options.ios;
+    expect(end.aps.event).toBe('end');
+    expect(end.laId).toBe('la-' + createHash('sha256').update('meeting:' + result.data.inviteId).digest('hex'));
+  });
+
+  it('uses ordinary notices when activity delivery is disabled or immediately rejected', async () => {
+    for (const enabled of [false, true]) {
+      const { doRequest, data, key, sent } = fixture();
+      data.set(key(tenant + ':device:' + device.cid), { ...device, activityVersion: 1, kind: 'route',
+        platform: 'ios', tenant, actor: callee, expiresAt: Date.now() + 60000 });
+      if (enabled) sent.mockResolvedValueOnce({ errCode: 503 });
+      const body = { meetingAction: 'send', userIds: [callee, denied], inviteId: 'fallback-test',
+        roomName: 'room', mediaType: 'audio' };
+      await doRequest('sender', body, enabled ? { NUWAX_IOS_LIVE_ACTIVITY_ENABLED: '1' } : {});
+      expect(sent).toHaveBeenCalledTimes(enabled ? 2 : 1);
+      const fallback = sent.mock.calls.at(-1);
+      expect(fallback[1]).toBeNull();
+      expect(fallback[2]).toBeNull();
+    }
   });
 
   it('pushes only approved recipients without exposing the room and stops lookups after handling', async () => {

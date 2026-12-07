@@ -2,6 +2,7 @@
 
 const { createHash, randomBytes } = require('crypto')
 const { androidCallRouteForCid, iosCallRouteForCid, prepareNativeVoip, withSenderAvatar } = require('./voip')
+const { startOptions, endOptions } = require('./live-activity')
 
 const { meetingStore } = require('./meeting-store')
 // push-send-test 与 push-send 可同空间部署。测试 App 的 Bearer 只交给测试 IM。
@@ -64,8 +65,10 @@ function readRoute(body, environment) {
   if (!ROUTE_PLATFORMS.has(platform)) return null
   if (platform === 'ios') {
     if (typeof body.registrationId !== 'string' || !registrationPattern.test(body.registrationId) ||
-        body.environment !== environment) return null
-    return { cid: body.cid, platform, registrationId: body.registrationId }
+        body.environment !== environment ||
+        (body.activityVersion !== undefined && body.activityVersion !== 1)) return null
+    return { cid: body.cid, platform, registrationId: body.registrationId,
+      ...(body.activityVersion === 1 ? { activityVersion: 1 } : {}) }
   }
   // ★Android 的「原生来电能力位」由端上显式声明（只有基座里带
   //   VoipPushPayload signal 分支 + VoipBridge.receiveSignalMeetingInvitation 才成立）。
@@ -88,7 +91,8 @@ async function bindDevice(store, push, tenant, actor, body, environment, pushEnv
   const result = await store.atomic(async tx => {
     const active = await tx.get(routeKey)
     const sameRoute = active?.actor === actor && (active.platform ?? 'ios') === platform &&
-      (platform !== 'ios' || active.registrationId === route.registrationId)
+      (platform !== 'ios' || (active.registrationId === route.registrationId &&
+        (active.activityVersion ?? 0) === (route.activityVersion ?? 0)))
     if (body.meetingAction === 'unbind') {
       if (await tx.get(challengeKey)) await tx.remove(challengeKey)
       if (sameRoute) await tx.remove(routeKey)
@@ -210,7 +214,7 @@ async function routeForBinding(push, binding, environment) {
   return androidCallRouteForCid(cid, brand, detail?.phone_type) ?? getuiRoute
 }
 
-async function publishInvites(store, tenant, calleeId, invitation, send, environment, push, pushEnvironment) {
+async function publishInvites(store, tenant, calleeId, invitation, send, environment, push, pushEnvironment, activityEnabled) {
   const handledKey = tenant + ':handled:' + invitation.inviteId + ':' + calleeId
   if (await store.get(handledKey)) return 0
   const bindings = await store.routes(tenant, calleeId)
@@ -218,7 +222,25 @@ async function publishInvites(store, tenant, calleeId, invitation, send, environ
     try {
       const { cid } = binding
       if (await store.get(handledKey)) return 0
-      const route = await routeForBinding(push, binding, environment)
+      if (activityEnabled && binding.platform === 'ios' && binding.activityVersion === 1) {
+        const now = Date.now()
+        const ios = startOptions({ kind: 'meeting', identifier: invitation.inviteId,
+          title: '会议邀请', subtitle: '有人邀请你加入会议', expiresAt: invitation.sentAt + INVITE_TTL }, now)
+        if (!ios) return 0
+        const body = meetingRingBody(cid, null, invitation, calleeId)
+        const route = { cid, platform: 'ios', transport: 'ios-live-activity' }
+        const requestId = hash(JSON.stringify(['activity-start', cid, invitation.inviteId])).slice(0, 32)
+        const activity = { requestId, payload: { callId: invitation.inviteId, scene: 'meeting' },
+          settings: { ttl: Math.max(1, Math.min(5000, invitation.sentAt + INVITE_TTL - now)) }, options: { ios } }
+        const result = await send(body, route, activity)
+        // Sender acceptance is not delivery; only fall back on an immediate failure.
+        if (result?.errCode === 0) return 1
+        return (await send(body, null, null)).errCode === 0 ? 1 : 0
+      }
+      // A new activity-only client must never be sent an obsolete PushKit push,
+      // including when the feature flag is disabled.
+      const route = binding.platform === 'ios' && binding.activityVersion === 1
+        ? null : await routeForBinding(push, binding, environment)
       // 每次邀请对每台登记设备打一行：一眼看出是「没有能力位」还是「走错路由」。
       console.log('[push-send] meeting binding', JSON.stringify({
         cid, platform: binding.platform ?? 'ios', nativeRing: binding.nativeRing === true,
@@ -238,7 +260,7 @@ async function publishInvites(store, tenant, calleeId, invitation, send, environ
   return sent.reduce((sum, count) => sum + count, 0)
 }
 
-async function sendMeeting(cloud, store, tenant, actor, user, authorization, origin, body, send, environment, push, pushEnvironment) {
+async function sendMeeting(cloud, store, tenant, actor, user, authorization, origin, body, send, environment, push, pushEnvironment, activityEnabled) {
   const fields = meetingFields(body)
   if (!fields) return error(400, 'Invalid meeting invitation')
   const inviteId = 'mc-' + hash(tenant + ':' + actor + ':' + body.inviteId).slice(0, 32)
@@ -278,14 +300,14 @@ async function sendMeeting(cloud, store, tenant, actor, user, authorization, ori
   // Bound fan-out to avoid opening hundreds of parallel requests to the push provider.
   for (let i = 0; i < result.invitedUserIds.length && Date.now() < deadline; i += 8) {
     const deliveries = await Promise.all(result.invitedUserIds.slice(i, i + 8).map(callee =>
-      publishInvites(store, tenant, callee, invitation, send, environment, push, pushEnvironment).catch(() => 0)))
+      publishInvites(store, tenant, callee, invitation, send, environment, push, pushEnvironment, activityEnabled).catch(() => 0)))
     result.pushDevices += deliveries.reduce((sum, count) => sum + count, 0)
   }
   await store.set(key, record, deadline)
   return ok(result)
 }
 
-async function receiveMeeting(cloud, store, tenant, actor, authorization, origin, body) {
+async function receiveMeeting(cloud, store, tenant, actor, authorization, origin, body, send, activityEnabled) {
   if (!cloudId(body.inviteId)) return error(404, 'Invitation unavailable')
   const record = await store.get(tenant + ':invite:' + body.inviteId)
   if (!record?.invitation || !record.result.invitedUserIds.includes(actor)) return error(404, 'Invitation unavailable')
@@ -296,8 +318,24 @@ async function receiveMeeting(cloud, store, tenant, actor, authorization, origin
   }
   const { invitation } = record
   await store.set(handled, {}, record.expiresAt)
-  return callIm(origin, cloud, authorization, '/calls/meeting-invite-handled',
+  const result = await callIm(origin, cloud, authorization, '/calls/meeting-invite-handled',
     JSON.stringify({ inviteId: body.inviteId, roomName: invitation.roomName }))
+  if (activityEnabled) {
+    const bindings = await store.routes(tenant, actor)
+    await Promise.all(bindings.filter(binding => binding.platform === 'ios' && binding.activityVersion === 1).map(async binding => {
+      try {
+        const ios = endOptions({ kind: 'meeting', identifier: invitation.inviteId,
+          title: '会议邀请', subtitle: '邀请已处理' })
+        if (!ios) return
+        const route = { cid: binding.cid, platform: 'ios', transport: 'ios-live-activity' }
+        const requestId = hash(JSON.stringify(['activity-end', binding.cid, invitation.inviteId])).slice(0, 32)
+        const event = { requestId, payload: { callId: invitation.inviteId, scene: 'meeting' },
+          settings: { ttl: 5000 }, options: { ios } }
+        await send(meetingRingBody(binding.cid, null, invitation, actor), route, event)
+      } catch (_) { /* best effort; the business handled event remains authoritative */ }
+    }))
+  }
+  return result
 }
 
 exports.handleMeetingRequest = async function (cloud, push, config, event, body, send) {
@@ -321,10 +359,12 @@ exports.handleMeetingRequest = async function (cloud, push, config, event, body,
       case 'unbind':
         return await bindDevice(store, push, tenant, actor, body, environment, PUSH_ENVIRONMENT)
       case 'send':
-        return await sendMeeting(cloud, store, tenant, actor, identity.data, authorization, TEST_IM_ORIGIN, body, send, environment, push, PUSH_ENVIRONMENT)
+        return await sendMeeting(cloud, store, tenant, actor, identity.data, authorization, TEST_IM_ORIGIN, body, send, environment, push, PUSH_ENVIRONMENT,
+          config.NUWAX_IOS_LIVE_ACTIVITY_ENABLED === '1')
       case 'lookup':
       case 'handled':
-        return await receiveMeeting(cloud, store, tenant, actor, authorization, TEST_IM_ORIGIN, body)
+        return await receiveMeeting(cloud, store, tenant, actor, authorization, TEST_IM_ORIGIN, body, send,
+          config.NUWAX_IOS_LIVE_ACTIVITY_ENABLED === '1')
       default:
         return error(400, 'Unknown meeting action')
     }

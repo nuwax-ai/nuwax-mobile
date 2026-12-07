@@ -14,6 +14,7 @@ const BATCH_SIZE = 500                    // 单次最多 500 个 cid
 // 官方长度上限（uni-push 2.0 服务端 sendMessage 入参说明）：超长会被厂商通道截断或拒绝
 const MAX_TITLE = 19                      // 通知栏标题（官方：小于 20，留一格给省略号）
 const MAX_CONTENT = 49                    // 通知栏内容（官方：小于 50）
+const IOS_INVITATION_RINGTONE = 'nuwax_voip_ring.caf'
 // 临时联调开关：设为 1 时输出推送正文、完整 payload 与目标 cid。
 // 默认关闭，避免生产云函数日志长期留存用户私聊内容。
 const DEBUG_MESSAGE_CONTENT = process.env.PUSH_DEBUG_MESSAGE_CONTENT === '1'
@@ -466,6 +467,7 @@ function meetingNoticeBody(body) {
   const notice = {
     type: 'meeting_invite',
     inviteId: source.inviteId,
+    calleeId: source.calleeId,
     roomName: source.roomName,
     title: source.title,
     mediaType: source.mediaType,
@@ -866,6 +868,9 @@ async function sendOrdinaryPush(body, ids, voip, meeting, invocationId) {
   const content = templatedContent(body.content, xiaomiChannel)
   const category = ordinaryNotificationCategory(body)
   const privateInvitation = voip || payload.type === 'meeting_invite'
+  const iosInvitationOptions = privateInvitation && String(payload.silent) !== 'true'
+    ? { ios: { aps: { alert: { title, body: content }, sound: IOS_INVITATION_RINGTONE } } }
+    : null
   // 响铃邀请的回退通知不应沿用 SDK 默认的 1 小时离线保留期。
   const expiry = body.settings && Number.isSafeInteger(body.settings.ttl) ? body.settings.ttl : null
   // 厂商离线角标参数（App 进程不在时唯一能改桌面角标的途径）
@@ -875,7 +880,7 @@ async function sendOrdinaryPush(body, ids, voip, meeting, invocationId) {
   // ★小米通知类别 + 模板：缺 channel_id/template_id 会被小米 27001/10016 拒收；
   //   template_param 用改写前的原始昵称/正文，变量名与模板一致。
   const sendOptions = mergeOptions(
-    mergeOptions(vendorBadgeOptions, channelOptions),
+    mergeOptions(mergeOptions(vendorBadgeOptions, channelOptions), iosInvitationOptions),
     buildXiaomiChannelOptions(xiaomiChannel, titleSource, body.content)
   )
 

@@ -148,6 +148,7 @@ $CLI logcat app-ios --project nuwax-mobile
 - 编译产物输出到 `unpackage/dist/dev/app-android/`，该目录已 gitignore，不要提交
 - 编译报错与代码状态不一致时，先加 `--cleanCache true` 重试
 - 快速检查编译是否通过（不跑设备）可参考现成脚本 [scripts/run-uni-build.sh](scripts/run-uni-build.sh)，它直接调起 HBuilderX 内置的 uni 编译器并把错误摘要到终端
+- 三星手机开着「安全文件夹」时，HX 会在打印「编译成功 / ready」后**静默卡死**（`pm list packages` 被 user 150 权限拦截）。处置与补丁见 [docs/engineering/hbuilderx-secure-folder-launcher-patch.md](docs/engineering/hbuilderx-secure-folder-launcher-patch.md)；一键修复：`node scripts/patch-hx-launcher-secure-folder.mjs --apply`（HBuilderX 升级后需重打）
 - H5/微信小程序同样走 HBuilderX（菜单 运行/发行），CLI 侧重 App 端
 
 ## 本地自定义基座打包流程（含离线 SDK）

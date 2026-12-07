@@ -9,7 +9,7 @@ from pathlib import Path
 
 IOS_LAUNCH_STORYBOARD = 'LaunchScreen'
 IOS_INVITATION_RINGTONE = (Path(__file__).resolve().parents[3]
-    / 'uni_modules/nuwax-voip/utssdk/app-ios/Resources/nuwax_voip_ring.wav')
+    / 'uni_modules/nuwax-voip/utssdk/app-ios/Resources/nuwax_voip_ring.caf')
 
 
 def verify_app_call_configuration(app, info):

@@ -317,7 +317,7 @@ describe('VoIP UniPush notice isolation', () => {
     const args = send.mock.calls[0][0];
     expect(args).toMatchObject({ payload: locator, settings: { ttl: 60000 } });
     expect(stripXiaomi(args.options)).toEqual({
-      ios: { aps: { alert: { title: args.title, body: args.content }, sound: 'nuwax_voip_ring.wav' } },
+      ios: { aps: { alert: { title: args.title, body: args.content }, sound: 'nuwax_voip_ring.caf' } },
     });
   });
 });
@@ -431,7 +431,7 @@ describe('envelope type and scene-driven notification config', () => {
     expect(args.payload.type).toBe('meeting_invite');
     expect(args.category).toEqual({ harmony: 'IM', huawei: 'IM', vivo: 'IM' });
     expect(stripXiaomi(args.options)).toEqual({
-      ios: { aps: { alert: { title: args.title, body: args.content }, sound: 'nuwax_voip_ring.wav' } },
+      ios: { aps: { alert: { title: args.title, body: args.content }, sound: 'nuwax_voip_ring.caf' } },
     });
   });
 
@@ -510,7 +510,7 @@ describe('meeting ringing delivery', () => {
     ]) {
       expect(notice.payload.mediaType).toBe(mediaType);
       expect(notice.options.ios).toEqual({
-        aps: { alert: { title: notice.title, body: notice.content }, sound: 'nuwax_voip_ring.wav' },
+        aps: { alert: { title: notice.title, body: notice.content }, sound: 'nuwax_voip_ring.caf' },
       });
       expect(notice.force_notification).toBe(false);
     }
@@ -526,7 +526,7 @@ describe('meeting ringing delivery', () => {
     expect(args.category).toEqual({ harmony: 'VOIP', huawei: 'VOIP' });
     expect(args).not.toHaveProperty('settings');
     expect(stripXiaomi(args.options)).toEqual({
-      ios: { aps: { alert: { title: args.title, body: args.content }, sound: 'nuwax_voip_ring.wav' } },
+      ios: { aps: { alert: { title: args.title, body: args.content }, sound: 'nuwax_voip_ring.caf' } },
     });
   });
 
@@ -1064,7 +1064,7 @@ describe('ordinary production notifications remain compatible', () => {
     expect(latestArgs).toEqual({
       ...backupArgs,
       settings: { ttl: 60_000 },
-      options: { ios: { aps: { alert: { title: latestArgs.title, body: latestArgs.content }, sound: 'nuwax_voip_ring.wav' } } },
+      options: { ios: { aps: { alert: { title: latestArgs.title, body: latestArgs.content }, sound: 'nuwax_voip_ring.caf' } } },
     });
     expect(latest.database).not.toHaveBeenCalled();
   });

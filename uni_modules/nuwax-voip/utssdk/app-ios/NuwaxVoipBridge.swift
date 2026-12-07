@@ -86,10 +86,10 @@ import LiveKitClient
             shared.executeOnMain(command)
         }
     }
-    @objc public nonisolated static func drainEvents(_ scope: String) -> String {
+    @objc public nonisolated static func drainEvents(_: String) -> String {
         let read = { @MainActor () -> String in
-            var result = shared.events; shared.events = []
-            if let accept = shared.takePendingMeetingAccept(scope: scope) { result.append(accept) }
+            let result = shared.events
+            shared.events = []
             return String(data: (try? JSONSerialization.data(withJSONObject: result)) ?? Data("[]".utf8), encoding: .utf8) ?? "[]"
         }
         return Thread.isMainThread ? MainActor.assumeIsolated(read) : DispatchQueue.main.sync(execute: read)
@@ -178,7 +178,7 @@ import LiveKitClient
             let media = command["answerMediaType"] as? String ?? "audio"
             Task {
                 guard self.snapshot?["callId"] as? String == commandId else { return }
-                await self.action(action, answerMediaType: media)
+                _ = await self.action(action, answerMediaType: media)
             }
         case "microphone":
             let enabled = command["enabled"] as? Bool ?? false

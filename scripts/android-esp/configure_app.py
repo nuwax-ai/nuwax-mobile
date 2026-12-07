@@ -617,13 +617,13 @@ def configure_push_notification_icons() -> None:
 
     厂商通道由各厂商 SDK 渲染；没有对应厂商通道的设备（三星、Pixel 等）
     会回落到 DCloudChannelID，并按资源名读取 ``drawable/push_small`` 与
-    ``drawable/push``。离线 SDK 自带的同名资源是 Android 机器人，因此必须
-    由 App 主模块覆盖：
+    ``drawable/push``。离线 SDK 自带同名资源，因此两者都必须由 App 主模块
+    覆盖：
 
     - ``push_small``：状态栏 / 通知卡左侧小图标，使用圆形透明底的彩色
       女娲 Logo。三星 One UI 会原样显示彩色；原生 Android 会对其重新着
       色，圆形 alpha 着色后仍是一个白色圆球。
-    - ``push``：通知内容区使用的完整彩色女娲 Logo。
+    - ``push``：透明占位，阻止 DCloud 在通知内容区右侧展示大图。
 
     资源由 ``scripts/generate-android-push-icons.sh`` 生成。
     """

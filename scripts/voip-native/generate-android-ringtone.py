@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Generate native incoming-call WAVs from the shared ringtone and localize Android channels."""
-import io
 import shutil
+import struct
 import subprocess
 import sys
 import wave
@@ -21,19 +21,28 @@ frames = subprocess.check_output([
     ffmpeg, '-v', 'error', '-nostdin', '-i', str(ringtone), '-map', '0:a:0',
     '-ac', '1', '-ar', str(rate), '-c:a', 'pcm_s16le', '-f', 's16le', 'pipe:1',
 ])
-wav = io.BytesIO()
-with wave.open(wav, 'wb') as audio:
-    audio.setnchannels(1)
-    audio.setsampwidth(2)
-    audio.setframerate(rate)
-    audio.writeframes(frames)
-for relative_path in (
-    RESOURCE_PATH / 'raw/nuwax_voip_ring.wav',
-    Path('uni_modules/nuwax-voip/utssdk/app-ios/Resources/nuwax_voip_ring.wav'),
-):
+def write_ringtone(relative_path, pcm):
     target = source / relative_path
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_bytes(wav.getvalue())
+    with wave.open(str(target), 'wb') as audio:
+        audio.setnchannels(1)
+        audio.setsampwidth(2)
+        audio.setframerate(rate)
+        audio.writeframes(pcm)
+
+
+write_ringtone(RESOURCE_PATH / 'raw/nuwax_voip_ring.wav', frames)
+# iOS sends one notification sound. Six copies of the phrase must total less than 30 seconds.
+ios_frames = bytearray(frames[:(rate * 495 // 100) * 2])
+fade_frames = min(rate // 100, len(ios_frames) // 4)
+for index in range(fade_frames):
+    for offset in (index * 2, len(ios_frames) - (index + 1) * 2):
+        value, = struct.unpack_from('<h', ios_frames, offset)
+        struct.pack_into('<h', ios_frames, offset, round(value * index / fade_frames))
+write_ringtone(
+    Path('uni_modules/nuwax-voip/utssdk/app-ios/Resources/nuwax_voip_ring.wav'),
+    ios_frames * 6,
+)
 print('Generated Android and iOS incoming-call WAVs from ' + str(ringtone))
 
 for path, data in localized_labels(source).items():

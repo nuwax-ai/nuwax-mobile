@@ -68,10 +68,12 @@ function readRoute(body, environment) {
     if (typeof body.registrationId !== 'string' || !registrationPattern.test(body.registrationId) ||
         body.environment !== environment ||
         (body.activityVersion !== undefined && ![1, 2].includes(body.activityVersion)) ||
+        (body.activityDisabled !== undefined && (body.activityVersion !== 2 || body.activityDisabled !== true || body.activityStartToken != null)) ||
         (body.activityVersion === 2 && environment !== 'development')) return null
     return { cid: body.cid, platform, registrationId: body.registrationId,
       ...(body.activityVersion === 1 ? { activityVersion: 1 } : {}),
-      ...(body.activityVersion === 2 ? { activityVersion: 2, environment } : {}) }
+      ...(body.activityVersion === 2 ? { activityVersion: 2, environment } : {}),
+      ...(body.activityDisabled === true ? { activityDisabled: true } : {}) }
   }
   // ★Android 的「原生来电能力位」由端上显式声明（只有基座里带
   //   VoipPushPayload signal 分支 + VoipBridge.receiveSignalMeetingInvitation 才成立）。
@@ -99,7 +101,7 @@ async function bindActivityUpdate(store, tenant, actor, body, environment, confi
     const bound = await tx.get(tenant + ':device:' + route.cid)
     const record = await tx.get(tenant + ':invite:' + body.inviteId)
     const handled = await tx.get(tenant + ':handled:' + body.inviteId + ':' + actor)
-    if (bound?.actor !== actor || bound.activityVersion !== 2 || bound.registrationId !== route.registrationId ||
+    if (bound?.actor !== actor || bound.activityVersion !== 2 || bound.activityDisabled === true || bound.registrationId !== route.registrationId ||
         bound.environment !== environment || !record?.invitation || !record.result.invitedUserIds.includes(actor) || handled) return false
     await tx.set(tenant + ':activity:' + body.inviteId + ':' + route.cid,
       { kind: 'activity', tenant, actor, cid: route.cid, registrationId: route.registrationId,
@@ -132,7 +134,7 @@ async function bindDevice(store, push, tenant, actor, body, environment, pushEnv
       return { registered: false }
     }
     if (sameRoute) {
-      if (route.activityVersion === 2) {
+      if (route.activityVersion === 2 && route.activityDisabled !== true) {
         if (body.activityStartToken != null) {
           record.activityStartToken = activityAPNS.encryptToken(body.activityStartToken,
             config.NUWAX_ACTIVITY_TOKEN_KEY, activityScope(tenant, actor, route))
@@ -157,7 +159,7 @@ async function bindDevice(store, push, tenant, actor, body, environment, pushEnv
     if (body.meetingAction === 'confirm') {
       if (typeof body.nonce !== 'string' || !/^[0-9a-f]{48}$/.test(body.nonce) ||
           challenge?.proof !== hash(body.nonce)) return { rejected: true }
-      if (route.activityVersion === 2) {
+      if (route.activityVersion === 2 && route.activityDisabled !== true) {
         record.activityStartToken = activityAPNS.encryptToken(body.activityStartToken,
           config.NUWAX_ACTIVITY_TOKEN_KEY, activityScope(tenant, actor, route))
         if (!record.activityStartToken) return { invalidToken: true }
@@ -271,7 +273,7 @@ async function publishInvites(store, tenant, calleeId, invitation, send, environ
     try {
       const { cid } = binding
       if (await store.get(handledKey)) return 0
-      if (activityEnabled && binding.platform === 'ios' && binding.activityVersion === 2) {
+      if (activityEnabled && binding.platform === 'ios' && binding.activityVersion === 2 && binding.activityDisabled !== true) {
         const now = Date.now()
         const ios = startOptions({ kind: 'meeting', identifier: invitation.inviteId,
           title: '会议邀请', subtitle: '有人邀请你加入会议', expiresAt: invitation.sentAt + INVITE_TTL }, now)

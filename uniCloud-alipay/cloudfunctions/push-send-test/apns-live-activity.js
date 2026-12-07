@@ -51,7 +51,7 @@ function signedProviderToken(teamId, keyId, privateKey, now) {
   } catch (_) { return null }
 }
 
-async function sendActivity({ token, environment, teamId, keyId, privateKey, bundleId, aps, requestId }, connect = http2.connect) {
+async function sendActivity({ token, environment, teamId, keyId, privateKey, bundleId, aps, requestId, timeoutMs = 7000 }, connect = http2.connect) {
   const bearer = signedProviderToken(teamId, keyId, privateKey, Date.now())
   if (!bearer || !validToken(token) || !['development', 'production'].includes(environment) ||
       typeof bundleId !== 'string' || !/^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$/.test(bundleId) ||
@@ -73,7 +73,7 @@ async function sendActivity({ token, environment, teamId, keyId, privateKey, bun
     try {
       connection = connect(endpoint)
       connection.on('error', finish)
-      connection.setTimeout(7000, finish)
+      connection.setTimeout(timeoutMs, finish)
       request = connection.request({
         ':method': 'POST', ':path': '/3/device/' + token,
         authorization: 'bearer ' + bearer,

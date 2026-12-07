@@ -199,6 +199,27 @@ describe('App meeting invitation cloud entry', () => {
     expect(end.laId).toBe('la-' + createHash('sha256').update('meeting:' + result.data.inviteId).digest('hex'));
   });
 
+  it('keeps ordinary meeting notifications for an iPhone that cannot start activities', async () => {
+    const { doRequest, data, key, sent, provider } = fixture();
+    const config = { NUWAX_IOS_LIVE_ACTIVITY_ENABLED: '1', NUWAX_ACTIVITY_TOKEN_KEY: 'b2'.repeat(32) };
+    const bind = { ...device, platform: 'ios', meetingAction: 'bind', activityVersion: 2 };
+    expect((await doRequest('recipient', bind, config)).data.registered).toBe(false);
+    const nonce = JSON.parse(provider.request.mock.calls[0][0].requestData.push_message.transmission).payload.inviteId;
+    expect((await doRequest('recipient', {
+      ...bind, meetingAction: 'confirm', nonce, activityStartToken: 'a1'.repeat(32),
+    }, config)).data.registered).toBe(true);
+    expect((await doRequest('recipient', { ...bind, activityDisabled: true }, config)).data.registered).toBe(true);
+    const stored = data.get(key(tenant + ':device:' + device.cid));
+    expect(stored?.activityDisabled).toBe(true);
+    expect(stored?.activityStartToken).toBeUndefined();
+    const result = await doRequest('sender', { meetingAction: 'send', userIds: [callee, denied],
+      inviteId: 'ordinary-ios', roomName: 'room', mediaType: 'audio' }, config);
+    expect(result.data.pushDevices).toBe(1);
+    expect(sent).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      push_clientid: device.cid,
+    }), null, null);
+  });
+
   it('uses ordinary notices when activity delivery is disabled or immediately rejected', async () => {
     for (const enabled of [false, true]) {
       const { doRequest, data, key, sent } = fixture();

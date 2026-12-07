@@ -43,6 +43,11 @@ exports.meetingStore = function (cloud) {
         .orderBy('expiresAt', 'desc').limit(16).get()
       return data
     },
+    async iosActivityRoute(cid, actor) {
+      const { data } = await collection.where({ kind: 'route', cid, actor, platform: 'ios', activityVersion: 2,
+        environment: 'development', expiresAt: db.command.gt(Date.now()) }).limit(2).get()
+      return data.length === 1 ? data[0] : null
+    },
     async prune() {
       const expired = db.command.lte(Date.now())
       const { data } = await collection.where({ expiresAt: expired }).field({ _id: true }).limit(500).get()

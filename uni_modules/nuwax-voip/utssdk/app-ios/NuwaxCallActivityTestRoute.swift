@@ -1,11 +1,11 @@
+import ActivityKit
 import Foundation
 
 /// APNs sandbox registration for the explicitly enabled test host only.
 /// The start/update tokens stay in memory and are never persisted or logged.
-@available(iOS 16.1, *)
 @MainActor final class NuwaxCallActivityTestRoute {
     typealias Request = (_ body: [String: Any]) async throws -> [String: Any]
-    private let controller = NuwaxCallActivityController()
+    private var controller: Any?
     private var request: Request
     private let registrationId: String
     private var cid = ""
@@ -19,7 +19,10 @@ import Foundation
     init(registrationId: String, request: @escaping Request) {
         self.registrationId = registrationId
         self.request = request
-        controller.observe(onStartToken: { [weak self] token in
+        guard #available(iOS 17.2, *) else { return }
+        let activityController = NuwaxCallActivityController()
+        controller = activityController
+        activityController.observe(onStartToken: { [weak self] token in
             guard let self, !self.stopped else { return }
             self.startToken = token
             self.refresh()
@@ -33,8 +36,12 @@ import Foundation
     func refresh() {
         guard !stopped, let current = NuwaxVoipGetui.clientId(), NuwaxVoipApnsDevice.validCid(current) else { return }
         if cid != current { cid = current; nonce = ""; confirmed = false }
-        guard !startToken.isEmpty else { return }
         sendBind(nonce.isEmpty ? "bind" : "confirm")
+    }
+
+    private var enabledStartToken: String? {
+        guard #available(iOS 17.2, *), ActivityAuthorizationInfo().areActivitiesEnabled, !startToken.isEmpty else { return nil }
+        return startToken
     }
 
     func updateRequest(_ request: @escaping Request) { self.request = request }
@@ -55,7 +62,9 @@ import Foundation
     private func sendBind(_ action: String) {
         guard bindTask == nil else { return }
         var fields = body(action)
-        fields["activityStartToken"] = startToken
+        let submittedToken = enabledStartToken
+        if let submittedToken { fields["activityStartToken"] = submittedToken }
+        else { fields["activityDisabled"] = true }
         if action == "confirm" { fields["nonce"] = nonce }
         let routeCID = cid
         bindTask = Task { [weak self] in
@@ -69,10 +78,12 @@ import Foundation
                 _ = try? await self.request(revoke)
                 return
             }
-            guard !self.stopped, self.cid == routeCID else { return }
+            guard !self.stopped else { return }
+            if self.cid != routeCID { self.refresh(); return }
             if result?["registered"] as? Bool == true {
                 self.confirmed = true
                 self.nonce = ""
+                if submittedToken != self.enabledStartToken { self.refresh(); return }
                 self.flushUpdates()
             } else if action == "bind", !self.nonce.isEmpty {
                 // The challenge can arrive while the bind HTTP response is in flight.
@@ -84,7 +95,7 @@ import Foundation
     }
 
     private func flushUpdates() {
-        guard !stopped, confirmed else { return }
+        guard !stopped, confirmed, enabledStartToken != nil else { return }
         for (identifier, token) in pending {
             var fields = body("activity-update")
             fields["inviteId"] = identifier
@@ -106,8 +117,10 @@ import Foundation
         bindTask?.cancel(); bindTask = nil
         let fields = body("unbind"), hasCID = !cid.isEmpty
         startToken = ""; nonce = ""; pending.removeAll()
-        controller.stopObserving()
-        Task { await controller.endAll() }
+        if #available(iOS 17.2, *), let activityController = controller as? NuwaxCallActivityController {
+            activityController.stopObserving()
+            Task { await activityController.endAll() }
+        }
         guard hasCID else { return nil }
         return Task { [request] in (try? await request(fields)) != nil }
     }

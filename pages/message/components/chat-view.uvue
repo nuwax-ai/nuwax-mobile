@@ -11,7 +11,7 @@
     <safety-zone />
 
     <!-- 顶部：返回 + 会话名（对齐参考设计 50+54 双段头，App 由 safety-zone 垫高；
-         分割线由下方子页签行承担，header 恒去线）。
+         子页签行已收进「...」右侧抽屉，分割线回到 header 自身）。
          多选态：左 X 退出、标题换「已选 N 条」（飞书式工具栏替换整条头） -->
     <view v-if="multiSelectMode" class="chat-header chat-header--flush">
       <view class="chat-header__btn" hover-class="chat-header__btn--active" @click="exitMultiSelect">
@@ -45,6 +45,8 @@
         <!-- 智能体单聊合规提示：标题下小字（原先在输入坞下方，2026-10-29 移上来）。
              ★零绑定组件——模板不新增捕获参数（渲染 lambda 已顶 255 上限，见 utils/chatAiHint.uts） -->
         <chat-ai-hint />
+        <!-- 群聊副标题「群聊 · N 人」：零绑定组件读模块级 ref（同 chat-ai-hint） -->
+        <chat-group-meta />
       </view>
       <!-- 右侧：待办、语音/视频通话、会话详情。三枚按钮共用 handleHeaderAction，
            避免聊天页渲染 lambda 再多捕获一个函数（Android 255 参数上限）。
@@ -75,31 +77,6 @@
       <view v-else class="chat-header__actions chat-header__actions--ghost" />
     </view>
 
-    <!-- 子页签行（单聊与群聊共用）：默认选中「消息」展示当前消息页，Pin/文件从右侧进独立页
-         （接口均按 convId 过滤，群聊直接可用），资料库占位，行尾放大镜进本会话内搜索 -->
-    <!-- #ifdef APP-HARMONY -->
-    <!-- 鸿蒙：contentOn 由 onReady（=首帧已呈现，见 script 头注）放行，页签内容与首屏
-         消息同拍出现；条件编译双份是为了不给 Android 渲染函数新增引用（255 参数硬限） -->
-    <chat-subpage-tabs
-      class="chat-subpage-tabs"
-      :tabs="subpageTabs"
-      active="messages"
-      :show-search="true"
-      :content-on="harmonyImgOn"
-      @select="handleSubpageSelect"
-      @search="handleSearchTap"
-    />
-    <!-- #endif -->
-    <!-- #ifndef APP-HARMONY -->
-    <chat-subpage-tabs
-      class="chat-subpage-tabs"
-      :tabs="subpageTabs"
-      active="messages"
-      :show-search="true"
-      @select="handleSubpageSelect"
-      @search="handleSearchTap"
-    />
-    <!-- #endif -->
     </view>
 
     <!-- 主体区（消息列表 + 输入坞）：让位平移量按列表余量插值分配（bodyShiftPx）——满屏
@@ -1061,6 +1038,15 @@
          显隐由脚本经模块级 ref 驱动（initHistory / jumpToMsg 开，listSettled 翻转即收）。
          置于浮钮之后按 DOM 序盖住列表区（含顶部翻页胶囊） -->
     <chat-locate-loading />
+
+    <!-- 会话详情抽屉：右上角「...」打开，absolute 铺满消息内容区（本 wrap），
+         高度天然 = 列表区高度，不覆盖标题头与输入坞。tabs 复用 subpageTabs，
+         点按统一回抛给 handleMoreDrawerAction 分发（见脚本）。 -->
+    <chat-more-drawer
+      ref="moreDrawerRef"
+      :tabs="subpageTabs"
+      @action="handleMoreDrawerAction"
+    />
     </view>
 
     <!-- 多选态底部工具条：取消 + 逐条转发 + 合并转发（>50 条禁用合并，服务端上限 50 items） -->
@@ -2031,6 +2017,7 @@
   import { apiUserInfo } from "@/servers/account";
   import { cacheDefaultAgentName, resolveDefaultIMAgentId, resolveDefaultIMAgentName } from "@/utils/tenantAgentConfig";
   import { chatTodoComposeOn, consumeGroupTodoCompose } from "@/utils/chatTodoCompose";
+  import { clearChatGroupMemberCount, setChatGroupMemberCount } from "@/utils/chatGroupMeta";
   import { AudioFile, AudioUploader } from "@/servers/audioUploader";
   import {
     apiImContacts,
@@ -2076,6 +2063,7 @@
     chatCustomLinks,
     chatCustomLinksConvId,
     chatTabPrefs,
+    currentChatTabsContext,
     loadChatLinks,
     onChatCustomLinkEvent,
     releaseChatTabsForToken,
@@ -2581,6 +2569,15 @@
    *  点开资料库时再走 ensureSpace 懒建）。 */
   const convSpaceId = ref<string>("");
 
+  /** 群聊成员数（convDetail.memberCount 回填，0=不显示副标题）。
+   *  组件 chat-group-meta 零绑定，读 utils/chatGroupMeta 的模块级 ref。 */
+  const groupMemberCount = ref<number>(0);
+
+  /** 把本页群人数同步给标题副标题（单聊/未齐料一律写 0，隐藏）。 */
+  function applyGroupMemberCount(): void {
+    setChatGroupMemberCount(isGroupLike.value ? groupMemberCount.value : 0);
+  }
+
   // ===== 群聊发送者备注名（联系人备注覆写 senderName 快照） =====
   /** senderId → remark（只收设了备注的联系人）：群聊消息行昵称优先取它——senderName
    *  是发送时刻昵称快照、不含我方备注；无备注回落快照（保住「历史消息显示当时名字」
@@ -2599,9 +2596,9 @@
     return count > 99 ? "99+" : `${count}`;
   });
 
-  // ===== 子页签行（单聊标题下方：消息/Pin/资料库/文件；群聊复用同组件拼装） =====
+  // ===== 会话详情抽屉的入口集（置顶/资料库/文件 + 自定义链接）======
   /** 自定义链接页签的**默认**图标（链接没设 icon 时用；★96×96 PNG，与内置页签同规格）。
-   *  设了 icon 的链接改走 emoji 文本字形（见下方 subpageTabs 与 chat-subpage-tabs）。 */
+   *  设了 icon 的链接改走 emoji 文本字形（见下方 subpageTabs 与 chat-more-drawer）。 */
   const CUSTOM_LINK_TAB_ICON = "/static/images/icon-tab-link.png";
 
   function makeSubpageTab(id: string, labelKey: string, icon: string): ChatSubpageTab {
@@ -2636,6 +2633,19 @@
   const listSettled = ref<boolean>(false);
   let entryFollowLatest = true;
 
+  /** 会话详情抽屉的组件引用（打开/关闭走 $callMethod，模板只多一个 ref，不加可见态 prop）。
+   *  ★声明必须放在页面触摸处理之前：UTS 同作用域函数不能前向引用（边缘左滑在这里打开抽屉）。 */
+  const moreDrawerRef = ref<any | null>(null);
+
+  /** 调用抽屉的 open / close / toggle（App-Android 自定义组件 ref 用 $callMethod）。 */
+  function callMoreDrawer(method: string): void {
+    const proxy = moreDrawerRef.value as ComponentPublicInstance | null;
+    if (proxy == null) {
+      return;
+    }
+    proxy.$callMethod(method);
+  }
+
   // ===== 滑动吞击守卫 =====
   // Android 上滑动手势的 touchup 可能被判定为 click：快速滑动消息列表后手指落在
   // 底部工具键上会误拉表情/加号面板等。页面级记录触摸位移，超阈值时短暂置吞击标志，
@@ -2652,6 +2662,10 @@
   let stageSwipeStartedAt = 0;
   let pageTouchSwallowed = false;
   let pageTouchResetTimer = 0;
+  // ===== 会话详情抽屉：页面内左右滑动开关 =====
+  // 左滑（dx ≤ -60）= 拉出抽屉，右滑（dx ≥ 60）= 收起；要求横向占优，防列表纵滚误触。
+  // 判定统一放在 touchend（Android 原生列表可能吞 mid-move，最终位移仍可靠）；
+  // 抽屉自身的右滑跟手关闭仍在 chat-more-drawer 组件内。
   // ===== 长按吞击守卫 =====
   // 长按定时器触发（面板已拉起）后手指抬起，touchend 之后仍会派生一次 click：
   // 不拦的话图片消息会在面板弹出的同时又被 previewImage 全屏预览。此标志在长按
@@ -2772,6 +2786,16 @@
     const t = e.changedTouches[0];
     const dx = stagePointX(t.screenX, t.clientX) - pageTouchStartX;
     const dy = stagePointY(t.screenY, t.clientY) - pageTouchStartY;
+    // 页面内左右滑开关会话详情抽屉：横向占优且 ≥60px。左滑打开 / 右滑关闭
+    // （open/close 均幂等；Android 原生列表吞 mid-move 时靠 end 的最终位移仍可判）。
+    if (Math.abs(dx) >= 60 && Math.abs(dx) >= Math.abs(dy) * 1.2) {
+      if (dx < 0) {
+        uni.hideKeyboard({ complete: () => {} });
+        callMoreDrawer("open");
+      } else {
+        callMoreDrawer("close");
+      }
+    }
     // Android：本次手势 mid-move 可能已被原生列表吃掉（见 handlePageTouchCancel），这里拿最终
     // 位移补判。不依赖 cancel 是否来过（个别机型连 cancel 都不派）；只要「贴底判定通过 + 从未
     // 跟手 + 最终位移够」，在已贴底的列表上就只可能是一次上滑退出。
@@ -3540,7 +3564,7 @@
   });
 
   /**
-   * 子页签集（★放 members 之后：isAgentP2p 引用它，UTS→Kotlin 不允许前向引用）。
+   * 会话详情抽屉的入口集（★放 members 之后：isAgentP2p 引用它，UTS→Kotlin 不允许前向引用）。
    *
    * <h2>来源分两段，别混</h2>
    * <ol>
@@ -6826,6 +6850,9 @@
           convSpaceId.value = spaceRaw == "0" ? "" : spaceRaw;
           if (isGroupLike.value) {
             myRole.value = readNumber(dataObj, "myRole", 1);
+            // 标题下副标题「群聊 · N 人」：会话详情回程即刷新
+            groupMemberCount.value = readNumber(dataObj, "memberCount", 0);
+            applyGroupMemberCount();
             // status：1=正常 2=已解散（服务端软状态，成员查询仍返回但带 status=2）
             convDisbanded.value = readNumber(dataObj, "status", 1) == 2;
             const pinRaw = dataObj["allowMemberPin"];
@@ -14682,7 +14709,7 @@
   }
 
   /** 「...」进群设置页（群概览/公告/成员/入群申请/群管理/会话设置，飞书式；
-   *  群文件与资料库入口已移至本页子页签行）。 */
+   *  群文件与资料库入口已移至会话详情抽屉）。 */
   function handleOpenGroupInfo(): void {
     if (convId.value.length == 0) {
       return;
@@ -14692,14 +14719,36 @@
     });
   }
 
-  /** 顶栏右侧统一分发（todo=待办，call=语音/视频通话，more=会话详情）：三枚按钮共用一个函数，
+  /** 群式会话进群设置页；单聊进对端个人资料页（handleAvatarTap 同款路由与参数——name/头像
+   *  先出首帧，资料页自行解析；对端为智能体带 subject=agent 走智能体形态。对端 userId
+   *  由 convDetail 异步回填，未就绪时静默不跳）。
+   *  ★抽屉底部右侧「群管理 / 个人信息」入口即走这里（原三个点的行为）。 */
+  function openConversationInfo(): void {
+    if (isGroupLike.value) {
+      handleOpenGroupInfo();
+      return;
+    }
+    const uid = peerUserIdFromDetail.value;
+    if (uid.length == 0) {
+      return;
+    }
+    let url =
+      `/subpackages/pages/im-user-info/im-user-info?userId=${uid}` +
+      `&name=${encodeURIComponent(titleName.value)}&avatar=${encodeURIComponent(peerAvatar.value)}` +
+      `&fromConvId=${convId.value}`;
+    if (isAgentP2p.value) {
+      url += "&subject=agent";
+    }
+    uni.navigateTo({ url: url });
+  }
+
+  /** 顶栏右侧统一分发（todo=待办，call=语音/视频通话，more=会话详情抽屉）：三枚按钮共用一个函数，
    *  避免聊天页渲染 lambda 再多捕获一个函数（Android 255 参数上限）。
    *  todo：群会话带 groupConvId 进群待办，单聊进个人待办。
    *  call：单聊直拨；群聊进选人页（群内只叫被勾选的人，其余人点群卡片加入）。
    *       智能体单聊与系统通知会话没有对端人，直接提示不支持。
-   *  more：群式会话进群设置页；单聊进对端个人资料页（handleAvatarTap 同款路由与参数
-   *       ——name/头像先出首帧，资料页自行解析；对端为智能体带 subject=agent 走智能体
-   *       形态。对端 userId 由 convDetail 异步回填，未就绪时静默不跳）。 */
+   *  more：打开会话详情抽屉（置顶 / 资料库 / 文件 / 自定义链接 + 底部搜索 / 标签管理 /
+   *       群管理或个人资料）。 */
   function handleHeaderAction(kind: string): void {
     if (kind == "todo") {
       if (convId.value.length == 0) {
@@ -14748,22 +14797,9 @@
       });
       return;
     }
-    if (isGroupLike.value) {
-      handleOpenGroupInfo();
-      return;
-    }
-    const uid = peerUserIdFromDetail.value;
-    if (uid.length == 0) {
-      return;
-    }
-    let url =
-      `/subpackages/pages/im-user-info/im-user-info?userId=${uid}` +
-      `&name=${encodeURIComponent(titleName.value)}&avatar=${encodeURIComponent(peerAvatar.value)}` +
-      `&fromConvId=${convId.value}`;
-    if (isAgentP2p.value) {
-      url += "&subject=agent";
-    }
-    uni.navigateTo({ url: url });
+    // more：先收起键盘（抽屉高度=消息内容区，键盘态下会被压扁），再滑出/收起详情抽屉。
+    uni.hideKeyboard({ complete: () => {} });
+    callMoreDrawer("toggle");
   }
 
   // ===== 新群欢迎引导（空群/新群列表顶部卡片，飞书式） =====
@@ -14814,6 +14850,29 @@
     }
     uni.navigateTo({
       url: `/subpackages/pages/im-chat-search/im-chat-search?convId=${convId.value}`,
+    });
+  }
+
+  /**
+   * 抽屉底部「标签管理」入口：进 subpackages/pages/im-chat-tabs（原页签行行尾「+」的行为）。
+   * ★会话上下文（convId / 是否群聊 / 能否改链接 / 资料库可用）从 chatTabsStore 现取——
+   *   页内 onShow 已注册 provider；管理页跳转后要自己重新注册（见该页头注）。
+   */
+  function openChatTabsManager(): void {
+    const ctx = currentChatTabsContext();
+    if (ctx.convId.length == 0) {
+      return;
+    }
+    const isGroup = ctx.isGroup ? "1" : "0";
+    const isAgentP2pFlag = ctx.isAgentP2p ? "1" : "0";
+    const isSystemConvFlag = ctx.isSystemConv ? "1" : "0";
+    const canEditLinks = ctx.canEditLinks ? "1" : "0";
+    const canShowLibrary = ctx.canShowLibrary ? "1" : "0";
+    uni.navigateTo({
+      url:
+        `/subpackages/pages/im-chat-tabs/im-chat-tabs?convId=${ctx.convId}` +
+        `&isGroup=${isGroup}&isAgentP2p=${isAgentP2pFlag}&isSystemConv=${isSystemConvFlag}` +
+        `&canEditLinks=${canEditLinks}&canShowLibrary=${canShowLibrary}`,
     });
   }
 
@@ -14979,6 +15038,29 @@
       });
       return;
     }
+  }
+
+  /**
+   * 会话详情抽屉的统一分发（模板只捕获这一个函数，控制渲染 lambda 参数）：
+   * - pin / library / files / link:<id>：复用 handleSubpageSelect（同一套开页逻辑）；
+   * - search：本会话内搜索（handleSearchTap）；
+   * - tags：标签管理（openChatTabsManager，原页签行「+」）；
+   * - manage：群管理 / 个人信息（openConversationInfo，原三个点的行为）。
+   */
+  function handleMoreDrawerAction(id: string): void {
+    if (id == "search") {
+      handleSearchTap();
+      return;
+    }
+    if (id == "tags") {
+      openChatTabsManager();
+      return;
+    }
+    if (id == "manage") {
+      openConversationInfo();
+      return;
+    }
+    handleSubpageSelect(id);
   }
 
   // ===== 头像 =====
@@ -15944,6 +16026,9 @@
     newMsgTipCount = 0;
     newMsgTipBaselineSeq = 0;
     setChatNewMsgTipCount(0);
+    // 群副标题：模块级 ref 跨页存活，本页首帧前无条件清零（群人数由 loadConvInfo 回填）
+    groupMemberCount.value = 0;
+    clearChatGroupMemberCount();
     // App 三端：按会话恢复上次输入方式（仅明确记忆过"voice"才恢复语音条，未记录默认键盘文本）
     // #ifdef APP-ANDROID || APP-IOS || APP-HARMONY
     if (convId.value.length > 0) {
@@ -16370,6 +16455,8 @@
     // 返回本页必须按本页判据重写。★无条件写（不再用齐料门控）：首次 onShow 与 onLoad
     // 的值同源同值（幂等不影响首帧）；而一旦门控把某次返回挡掉，提示就永久丢了。
     applyAiContentHint();
+    // 群副标题：与合规提示同款——本页隐藏期间别的聊天页可能改写过模块级 ref，回页按本页值重写
+    applyGroupMemberCount();
     // 顶部页签：把「当前会话上下文」指回本页（叠栈返回时必须重指，见 bindChatTabsForPage）
     bindChatTabsForPage();
     // 链接列表缺失就补拉：进子页（onHide）不清列表，但首进页 / 被隐藏期间晚归的请求
@@ -16637,15 +16724,10 @@
     border-bottom: 1px solid #e5e6eb;
   }
 
-  /* 单聊：分割线由下方子页签行承担，header 自身去线（透明保高度，不跳布局） */
+  /* 页签行已收进「...」右侧抽屉：header 自身承担分割线（原先由子页签行画）。
+     类名保留（模板两处仍用 --flush 标记「头部保持原高、不跳布局」），不再去线。 */
   .chat-header--flush {
-    border-bottom: 1px solid rgba(0, 0, 0, 0);
-  }
-
-  /* 子页签行（标题下功能按钮区）整体上移约 1/3：标题行高 54px 内标题下方留白 ~15.5px +
-     .cst-bar 顶 padding 6px ≈ 21.5px 间距，负 margin 收掉 8px（组件根节点承接 class） */
-  .chat-subpage-tabs {
-    margin-top: -8px;
+    border-bottom: 1px solid #e5e6eb;
   }
 
   .chat-header__btn {

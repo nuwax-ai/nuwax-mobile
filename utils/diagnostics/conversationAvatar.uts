@@ -1,0 +1,190 @@
+import { inject, onBeforeUnmount, provide, watch } from "vue";
+import type { MainTabLifecycle } from "@/hooks/useMainTabLifecycle";
+import { appForegroundRevision, isAppInBackground } from "@/utils/appLifecycle";
+import { recordDiagnosticMeasurements } from "./events";
+import { canRecordLocalDiagnosticLogs } from "./reports";
+
+const SCOPE_KEY = "nuwaxConversationAvatarDiagnostics";
+const RESUME_SAMPLE_MS = 750;
+const ACTIVE_SAMPLE_MS = 4000;
+
+export type ConversationAvatarListSnapshot = {
+  rows: number;
+  cache: number;
+  failedCache: number;
+  retrying: number;
+};
+type CaptureList = () => ConversationAvatarListSnapshot;
+type ObserveImage = (count: number, pendingId: number, outcome: string, pixels: number) => void;
+
+export function reportedAvatarPixels(event: UniImageLoadEvent | null): number {
+  try {
+    if (event == null) return 0;
+    const pixels = event.detail.width * event.detail.height;
+    return Number.isFinite(pixels) && pixels > 0 ? Math.floor(pixels) : 0;
+  } catch (_error) {
+    return 0;
+  }
+}
+
+/** 一个消息列表实例只汇总数字。头像回调不写文件，不保留行对象或地址。 */
+class ConversationAvatarDiagnostics {
+  private listInstance: string;
+  private captureList: CaptureList;
+  private active = false;
+  private foreground = -1;
+  private timer = 0;
+  private windowStartedAt = 0;
+  private layers = 0;
+  private layerPeak = 0;
+  private pending = 0;
+  private pendingPeak = 0;
+  private started = 0;
+  private loaded = 0;
+  private failed = 0;
+  private cancelled = 0;
+  private loadMaxMs = 0;
+  private maxImagePixels = 0;
+
+  constructor(listInstance: string, captureList: CaptureList) {
+    this.listInstance = listInstance;
+    this.captureList = captureList;
+  }
+
+  show(): void {
+    const foreground = appForegroundRevision.value;
+    if (this.active && foreground == this.foreground) return;
+    if (isAppInBackground()) return;
+    try {
+      if (!canRecordLocalDiagnosticLogs()) return;
+    } catch (_error) {
+      return;
+    }
+    const stage = this.foreground >= 0 && foreground != this.foreground ? "foreground" : "show";
+    this.foreground = foreground;
+    this.active = true;
+    this.clearTimer();
+    this.flush(stage);
+    this.schedule(RESUME_SAMPLE_MS);
+  }
+
+  hide(): void {
+    this.clearTimer();
+    if (!this.active) return;
+    this.active = false;
+    this.flush("hide");
+    this.windowStartedAt = 0;
+  }
+
+  imageChanged(layerDelta: number, pendingDelta: number, started: boolean, cancelled: boolean, outcome: string, durationMs: number, pixels: number): void {
+    this.layers += layerDelta;
+    this.pending += pendingDelta;
+    if (!this.active) return;
+    this.layerPeak = Math.max(this.layerPeak, this.layers);
+    this.pendingPeak = Math.max(this.pendingPeak, this.pending);
+    if (started) this.started += 1;
+    if (cancelled) this.cancelled += 1;
+    if (outcome == "loaded") this.loaded += 1;
+    if (outcome == "failed") this.failed += 1;
+    this.loadMaxMs = Math.max(this.loadMaxMs, durationMs);
+    this.maxImagePixels = Math.max(this.maxImagePixels, pixels);
+    this.schedule(ACTIVE_SAMPLE_MS);
+  }
+
+  private schedule(delayMs: number): void {
+    if (this.timer != 0) return;
+    this.timer = setTimeout((): void => {
+      this.timer = 0;
+      if (this.active && !isAppInBackground()) this.flush("sample");
+    }, delayMs);
+  }
+
+  private clearTimer(): void {
+    if (this.timer != 0) clearTimeout(this.timer);
+    this.timer = 0;
+  }
+
+  private flush(stage: string): void {
+    const now = Date.now();
+    const windowMs = this.windowStartedAt > 0 ? Math.max(0, now - this.windowStartedAt) : 0;
+    try {
+      if (canRecordLocalDiagnosticLogs()) {
+        const list = this.captureList();
+        const layerPeak = this.windowStartedAt > 0 ? Math.max(this.layerPeak, this.layers) : this.layers;
+        const pendingPeak = this.windowStartedAt > 0 ? Math.max(this.pendingPeak, this.pending) : this.pending;
+        recordDiagnosticMeasurements("conversation_avatars", "/pages/message/message",
+          `stage=${stage} list_instance=${this.listInstance} foreground=${this.foreground} window_ms=${windowMs} rows=${list.rows}` +
+          ` layers=${this.layers} layer_peak=${layerPeak} pending=${this.pending} pending_peak=${pendingPeak}` +
+          ` started=${this.started} loaded=${this.loaded} failed=${this.failed} cancelled=${this.cancelled} load_max_ms=${this.loadMaxMs}` +
+          ` image_max_px=${this.maxImagePixels} cache=${list.cache} failed_cache=${list.failedCache} retrying=${list.retrying}`);
+      }
+    } catch (_error) {
+      // 诊断不可用时仍重置统计窗口，避免影响下一轮采样。
+    }
+    this.windowStartedAt = now;
+    this.layerPeak = this.layers;
+    this.pendingPeak = this.pending;
+    this.started = 0;
+    this.loaded = 0;
+    this.failed = 0;
+    this.cancelled = 0;
+    this.loadMaxMs = 0;
+    this.maxImagePixels = 0;
+  }
+}
+
+export function provideConversationAvatarDiagnostics(
+  lifecycle: MainTabLifecycle,
+  listInstance: string,
+  captureList: CaptureList,
+): void {
+  const diagnostics = new ConversationAvatarDiagnostics(listInstance, captureList);
+  provide(SCOPE_KEY, diagnostics);
+
+  let visible = false;
+  lifecycle.onShow((): void => {
+    visible = true;
+    diagnostics.show();
+  });
+  const stop = (): void => {
+    visible = false;
+    diagnostics.hide();
+  };
+  lifecycle.onHide(stop);
+  lifecycle.onUnload(stop);
+  watch((): number => appForegroundRevision.value, (): void => {
+    if (visible) diagnostics.show();
+  });
+}
+
+/** 以渲染器绑定的图片层为准，兼容单层常驻节点和双层换图。 */
+export function useConversationAvatarImageDiagnostics(): ObserveImage {
+  let diagnostics = inject<ConversationAvatarDiagnostics | null>(SCOPE_KEY, null);
+  let previousCount = 0;
+  let pendingId = 0;
+  let pendingStartedAt = 0;
+
+  onBeforeUnmount((): void => {
+    if (diagnostics != null && previousCount > 0) {
+      const cancelled = pendingId > 0;
+      diagnostics.imageChanged(-previousCount, cancelled ? -1 : 0, false, cancelled, "", 0, 0);
+    }
+    diagnostics = null;
+  });
+
+  return (count: number, nextPending: number, outcome: string, pixels: number): void => {
+    const activeDiagnostics = diagnostics;
+    if (activeDiagnostics == null) return;
+    if (count == previousCount && nextPending == pendingId) return;
+
+    const pendingDelta = (nextPending > 0 ? 1 : 0) - (pendingId > 0 ? 1 : 0);
+    const started = nextPending > 0 && nextPending != pendingId;
+    const cancelled = pendingId > 0 && nextPending != pendingId && outcome.length == 0;
+    const now = Date.now();
+    const durationMs = outcome.length > 0 && pendingStartedAt > 0 ? Math.max(0, now - pendingStartedAt) : 0;
+    activeDiagnostics.imageChanged(count - previousCount, pendingDelta, started, cancelled, outcome, durationMs, pixels);
+    if (nextPending != pendingId) pendingStartedAt = started ? now : 0;
+    pendingId = nextPending;
+    previousCount = count;
+  };
+}

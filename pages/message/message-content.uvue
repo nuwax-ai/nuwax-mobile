@@ -138,6 +138,8 @@
 
 <script setup lang="uts">
   import { computed, getCurrentInstance, nextTick, ref, watch, type ComponentPublicInstance } from "vue";
+  import { provideConversationAvatarDiagnostics, type ConversationAvatarListSnapshot } from "@/utils/diagnostics/conversationAvatar";
+  import { createImWorkSampler } from "@/utils/diagnostics/imWork";
   import { useMainTabLifecycle } from "@/hooks/useMainTabLifecycle";
   import { createConversationNavigation } from "@/utils/im/conversationNavigation";
   import { SUCCESS_CODE } from "@/constants/codes.constants";
@@ -207,7 +209,7 @@
     apiImWhoami,
   } from "@/servers/im";
   import { apiUserInfo } from "@/servers/account";
-  import { readCachedDefaultAgentName, readCachedTenantConfig, readDefaultAgentPrompts, readDefaultIMAgentId, resolveDefaultIMAgentId, resolveDefaultIMAgentName, cacheDefaultAgentName } from "@/utils/tenantAgentConfig";
+  import { readCachedDefaultAgentName, readCachedTenantConfig, readDefaultIMAgentId, resolveDefaultIMAgentId, resolveDefaultIMAgentName, cacheDefaultAgentName } from "@/utils/tenantAgentConfig";
   import type { RequestResponse } from "@/types/interfaces/request";
   import { apiResCode, apiResData } from "@/utils/apiResponse";
   import { refreshImUnreadBadge, scheduleTabImUnreadBadge } from "@/utils/imUnreadBadge";
@@ -245,7 +247,8 @@
   // 本地图标用 png：App 端 <image> 官方支持格式不含 svg，部分机型直接不渲染（对齐 agent-union-record 做法）
   // 头像兜底：拼名群（「用户a，用户b」式群名）无语义词可取，走默认群剪影图
 
-  const { onLoad, onShow, onHide, onUnload, onRetap } = useMainTabLifecycle("/pages/message/message");
+  const messageTabLifecycle = useMainTabLifecycle("/pages/message/message");
+  const { onLoad, onShow, onHide, onUnload, onRetap } = messageTabLifecycle;
 
   const emit = defineEmits<{
     "prepare-pull-chat": [url: string];
@@ -369,19 +372,6 @@
    *  rowTouchDuringScroll 声明处注释）。 */
   let lastScrollEventAt = 0;
 
-  /** 入口提示语（随 URL 带过去，会话页首帧即可显示）：
-   *  租户配置 defaultIMAgentConfig 的行键是 `userId`（IM 用户 id），与会话的
-   *  `peerUserId` 同一值域，直接相等比较；命中后随机取一条 prompts。
-   *  取不到（未配置/建会话回包没有 peerUserId）不拼参数，会话页自行兜底。 */
-  function guidePromptQuery(peerUserId: string): string {
-    const peerId = peerUserId.length > 0 ? parseInt(peerUserId, 10) : 0;
-    if (isNaN(peerId) || peerId <= 0) return "";
-    const prompts = readDefaultAgentPrompts(readCachedTenantConfig(), peerId);
-    if (prompts.length == 0) return "";
-    const index = prompts.length > 1 ? Math.floor(Math.random() * prompts.length) : 0;
-    return `&guidePrompt=${encodeURIComponent(prompts[index])}`;
-  }
-
   // ===== 长按行操作浮层 / 横滑切 tab 页级状态（须先于 handleListScroll 等使用方：UTS 不提升声明）=====
   /** 长按操作浮层是否展开（无蒙层：行浅灰高亮 + 行旁锚定气泡）。 */
   const rowMenuVisible = ref<boolean>(false);
@@ -438,6 +428,9 @@
   }
 
   const listDiagnostics = createListDiagnosticPerformance("/pages/message/message");
+  const sampleConversationRefresh = createImWorkSampler("/pages/message/message", "conversation_refresh", listDiagnostics.listInstance);
+  const sampleAvatarRefresh = createImWorkSampler("/pages/message/message", "avatar_refresh", listDiagnostics.listInstance);
+  const sampleAvatarResolve = createImWorkSampler("/pages/message/message", "avatar_resolve", listDiagnostics.listInstance);
 
   function handleListScroll(): void {
     lastScrollEventAt = Date.now();
@@ -702,6 +695,15 @@
   const iconLoadRetryCounts = new Map<string, number>();
   const MAX_ICON_LOAD_RETRIES = 2;
 
+  provideConversationAvatarDiagnostics(messageTabLifecycle, listDiagnostics.listInstance, (): ConversationAvatarListSnapshot => {
+    return {
+      rows: conversations.value.length,
+      cache: resolvedIconCache.size,
+      failedCache: failedIconUrls.size,
+      retrying: iconLoadRetryTimers.size,
+    } as ConversationAvatarListSnapshot;
+  });
+
   // 头像展示尺寸 AVATAR_DISPLAY_PX / 头像盒内联样式 avatarBoxStyle 已抽至
   // im-row-helpers.uts（Stage 1）；本文件模板经上方本地 const 包装使用。
 
@@ -774,6 +776,7 @@
       }
     }
 
+    sampleAvatarRefresh("commit", conversations.value.length, dirtyConvIconRowIds.size, iconLoadRetryTimers.size);
     const nextRows: ImConvRow[] = copyConvRows(conversations.value);
     let dirtyCount = 0;
     for (let i = 0; i < nextRows.length; i++) {
@@ -890,6 +893,7 @@
       apply(cached);
       return;
     }
+    sampleAvatarResolve("request", conversations.value.length, resolvedIconCache.size, iconLoadRetryTimers.size);
     resolveDisplayImageUrl(rawUrl, AVATAR_DISPLAY_PX, AVATAR_DISPLAY_PX)
       .then((resolved: string): void => {
         if (messagePageDisposed || messagePageSession != getImSessionStamp()) {
@@ -1549,6 +1553,7 @@
         scheduleConvSilentRetry();
         return;
       }
+      sampleConversationRefresh("commit", conversations.value.length, resolvedIconCache.size, dirtyConvIconRowIds.size);
       conversations.value = parseConvRecords(res);
       nextCursor.value = readConvNextCursor(res);
       assignConvFallbacks(conversations.value);
@@ -1858,11 +1863,12 @@
   const pullEntryEnabled = computed((): boolean => pullChatPrepared.value && pullEntryAgentId.value > 0);
 
   function buildAgentChatUrl(agentId: number, convId: string, convType: number, name: string, peerUserId: string): string {
+    // Stage 用完整 URL 去重，只传会话初始化实际使用的参数。
     return "/pages/message/chat?convId=" + encodeURIComponent(convId) + "&convType=" + convType +
       (name.length > 0 ? "&name=" + encodeURIComponent(name) : "") +
       "&peerSubject=2&agentId=" + agentId +
       (peerUserId.length > 0 ? "&peerId=" + encodeURIComponent(peerUserId) : "") +
-      guidePromptQuery(peerUserId) + "&pullEntry=1";
+      "&pullEntry=1";
   }
 
   function rememberPrefetchedConversation(agentId: number, data: UTSJSONObject): void {

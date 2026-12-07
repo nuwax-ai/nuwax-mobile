@@ -2,7 +2,7 @@
 """Generate isolated iOS 5.34 test or full business App hosts; never print signing material."""
 import os, json, plistlib, re, shutil, subprocess
 from pathlib import Path
-from ios_push_config import IOS_LAUNCH_STORYBOARD, selected_profile, selected_push_configuration
+from ios_push_config import IOS_INVITATION_RINGTONE, IOS_LAUNCH_STORYBOARD, selected_profile, selected_push_configuration
 ROOT=Path(__file__).resolve().parents[3]
 SDK=Path(os.environ['UNIAPPX_SDK_ROOT']).resolve()
 BUSINESS=os.environ.get('NUWAX_VOIP_BUSINESS_HOST')=='1'
@@ -205,6 +205,10 @@ spec['targets']['UniAppX']['sources'] += [
  {'path':str(SDK/'SDK/Resources/uni-static'),'type':'folder','buildPhase':'resources'},
  {'path':str(SDK/'SDK/Resources/uni-prompt.bundle'),'buildPhase':'resources'},
  {'path':str(SDK/'SDK/Resources/DCSVProgressHUD.bundle'),'buildPhase':'resources'}]
+if 'unimoduleNuwaxVoip' in spec['targets']:
+ assert IOS_INVITATION_RINGTONE.is_file(), 'Missing iOS invitation ringtone source'
+ # iOS resolves notification sounds by filename in the main App bundle.
+ spec['targets']['UniAppX']['sources'].append({'path':str(IOS_INVITATION_RINGTONE),'buildPhase':'resources'})
 (OUT/'project.json').write_text(json.dumps(spec,indent=2))
 print('Generated isolated iOS host:',OUT,'with',len(modules),'UTS modules and',len(frameworks),'SDK frameworks')
 subprocess.run(['xcodegen','generate','--spec',str(OUT/'project.json'),'--project',str(OUT)],check=True)

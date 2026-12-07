@@ -106,6 +106,7 @@ async function bindActivityUpdate(store, tenant, actor, body, environment, confi
         environment, activityToken: encrypted }, record.expiresAt + 60_000)
     return true
   })
+  console.log('[push-send] activity update registration', JSON.stringify({ registered: result }))
   return result ? ok({ registered: true }) : error(404, 'Invitation unavailable')
 }
 
@@ -283,6 +284,9 @@ async function publishInvites(store, tenant, calleeId, invitation, send, environ
           privateKey: typeof config.NUWAX_APNS_PRIVATE_KEY === 'string'
             ? config.NUWAX_APNS_PRIVATE_KEY.replace(/\\n/g, '\n') : '',
           bundleId: config.NUWAX_APNS_BUNDLE_ID, aps: ios.aps, requestId })
+        console.log('[push-send] activity start', JSON.stringify({
+          status: result.status, accepted: result.ok, tokenPresent: token !== null,
+        }))
         if (result.ok) return 1
         return (await send(meetingRingBody(cid, null, invitation, calleeId), null, null)).errCode === 0 ? 1 : 0
       }

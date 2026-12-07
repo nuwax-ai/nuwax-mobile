@@ -8,9 +8,14 @@ from pathlib import Path
 
 
 IOS_LAUNCH_STORYBOARD = 'LaunchScreen'
+IOS_INVITATION_RINGTONE = (Path(__file__).resolve().parents[3]
+    / 'uni_modules/nuwax-voip/utssdk/app-ios/Resources/nuwax_voip_ring.wav')
 
 
 def verify_app_call_configuration(app, info):
+    embedded_ringtone = app / IOS_INVITATION_RINGTONE.name
+    if not embedded_ringtone.is_file() or embedded_ringtone.read_bytes() != IOS_INVITATION_RINGTONE.read_bytes():
+        raise ValueError('Missing or stale invitation ringtone in the main iOS App bundle')
     modes = set(info.get('UIBackgroundModes', []))
     if 'voip' in modes or not {'audio', 'remote-notification'}.issubset(modes):
         raise ValueError('App must keep call audio and normal notifications without the VoIP background mode')

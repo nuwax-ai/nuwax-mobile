@@ -314,8 +314,11 @@ describe('VoIP UniPush notice isolation', () => {
     expect((await call({ ...body, payload: { ...locator, msgId: 123 } })).errCode).toBe(400);
     expect(send).not.toHaveBeenCalled();
     expect((await call({ ...body, options: { ios: { type: 'voip' } } })).errCode).toBe(0);
-    expect(send.mock.calls[0][0]).toMatchObject({ payload: locator, settings: { ttl: 60000 } });
-    expect(stripXiaomi(send.mock.calls[0][0].options)).toBeUndefined();
+    const args = send.mock.calls[0][0];
+    expect(args).toMatchObject({ payload: locator, settings: { ttl: 60000 } });
+    expect(stripXiaomi(args.options)).toEqual({
+      ios: { aps: { alert: { title: args.title, body: args.content }, sound: 'nuwax_voip_ring.wav' } },
+    });
   });
 });
 
@@ -427,7 +430,9 @@ describe('envelope type and scene-driven notification config', () => {
     const args = send.mock.calls[0][0];
     expect(args.payload.type).toBe('meeting_invite');
     expect(args.category).toEqual({ harmony: 'IM', huawei: 'IM', vivo: 'IM' });
-    expect(stripXiaomi(args.options)).toBeUndefined();
+    expect(stripXiaomi(args.options)).toEqual({
+      ios: { aps: { alert: { title: args.title, body: args.content }, sound: 'nuwax_voip_ring.wav' } },
+    });
   });
 
   it('adds the vivo IM category for a chat sent without an envelope type', async () => {
@@ -486,6 +491,33 @@ describe('meeting ringing delivery', () => {
   const registrationId = 'cb67ff9e-54ee-44ef-a6c0-601fd536cdf5';
   const ringEnv = { NUWAX_VOIP_MEETING_RING: '1' };
 
+  it.each([latestEntry, productionEntry])('applies the iOS invitation ringtone only to ringing notices (%s)', async (entry) => {
+    const { call, send } = load(entry);
+    const body = { ...envelope, push_clientid: 'fixture-cid' };
+    const payload = ringPayload();
+    for (const message of [
+      { ...body, payload: { ...locator, callId: 'audio-ring', mediaType: 'audio', expiresAt: payload.expiresAt } },
+      { ...body, payload: { ...locator, callId: 'video-ring', mediaType: 'video', expiresAt: payload.expiresAt } },
+      { ...body, payload: { ...payload, mediaType: 'audio' } },
+      { ...body, payload },
+      { ...body, payload: { ...payload, silent: true } },
+      { ...body, type: 'im', payload: { type: 'message', convId: '123' } },
+    ]) expect((await call(message)).errCode).toBe(0);
+
+    const [audioCall, videoCall, audioMeeting, videoMeeting, silentNotice, chatNotice] = send.mock.calls.map(([args]) => args);
+    for (const [notice, mediaType] of [
+      [audioCall, 'audio'], [videoCall, 'video'], [audioMeeting, 'audio'], [videoMeeting, 'video'],
+    ]) {
+      expect(notice.payload.mediaType).toBe(mediaType);
+      expect(notice.options.ios).toEqual({
+        aps: { alert: { title: notice.title, body: notice.content }, sound: 'nuwax_voip_ring.wav' },
+      });
+      expect(notice.force_notification).toBe(false);
+    }
+    expect(silentNotice.options?.ios).toBeUndefined();
+    expect(chatNotice.options?.ios).toBeUndefined();
+  });
+
   it('keeps meetings on the ordinary channel while the ringing switch is off', async () => {
     const { call, send } = load();
     await call({ ...envelope, push_clientid: 'fixture-cid', payload: ringPayload() });
@@ -493,7 +525,9 @@ describe('meeting ringing delivery', () => {
     expect(args.payload.type).toBe('meeting_invite');
     expect(args.category).toEqual({ harmony: 'VOIP', huawei: 'VOIP' });
     expect(args).not.toHaveProperty('settings');
-    expect(stripXiaomi(args.options)).toBeUndefined();
+    expect(stripXiaomi(args.options)).toEqual({
+      ios: { aps: { alert: { title: args.title, body: args.content }, sound: 'nuwax_voip_ring.wav' } },
+    });
   });
 
   it('rings through the iOS VoIP route without adding the Android call channel', async () => {
@@ -1027,7 +1061,11 @@ describe('ordinary production notifications remain compatible', () => {
     const latestArgs = JSON.parse(JSON.stringify(latest.send.mock.calls[0][0]));
     const options = stripXiaomi(latestArgs.options);
     if (options === undefined) delete latestArgs.options; else latestArgs.options = options;
-    expect(latestArgs).toEqual({ ...backupArgs, settings: { ttl: 60_000 } });
+    expect(latestArgs).toEqual({
+      ...backupArgs,
+      settings: { ttl: 60_000 },
+      options: { ios: { aps: { alert: { title: latestArgs.title, body: latestArgs.content }, sound: 'nuwax_voip_ring.wav' } } },
+    });
     expect(latest.database).not.toHaveBeenCalled();
   });
   it('retains the updated foreground notification policy and Harmony badge for messages and calls', async () => {

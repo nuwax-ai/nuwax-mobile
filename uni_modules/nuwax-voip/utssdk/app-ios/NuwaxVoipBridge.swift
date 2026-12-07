@@ -70,6 +70,18 @@ import LiveKitClient
     @objc public nonisolated static func syncGetuiPushRoute() {
         DispatchQueue.main.async { shared.revokeLegacyPushRoute() }
     }
+    @objc public nonisolated static func postMeetingInvitationNotice(_ title: String, _ body: String, _ payload: String, _ inviteId: String) {
+        let content = UNMutableNotificationContent()
+        content.title = title
+        content.body = body
+        content.sound = invitationNotificationSound()
+        // Match the UniPush local-notification envelope so onPushMessage still handles taps.
+        content.userInfo = ["payload": payload]
+        let identifier = inviteId.isEmpty ? UUID().uuidString : "meeting-invite-\(inviteId)"
+        let trigger = UNTimeIntervalNotificationTrigger(timeInterval: 1, repeats: false)
+        let request = UNNotificationRequest(identifier: identifier, content: content, trigger: trigger)
+        UNUserNotificationCenter.current().add(request)
+    }
     @objc public nonisolated static func revokeBeforeLogout(_ completion: @escaping @Sendable (Bool) -> Void) {
         DispatchQueue.main.async {
             let revocation = shared.reset()
@@ -657,12 +669,15 @@ import LiveKitClient
         }
         if (state != "ringing" || (business && caller)) && (caller || accepted == configuration["deviceId"] as? String) { connectMedia(value) }
     }
+    private nonisolated static func invitationNotificationSound() -> UNNotificationSound {
+        UNNotificationSound(named: UNNotificationSoundName(rawValue: "nuwax_voip_ring.wav"))
+    }
     private func notifyRingingCall(_ call: [String: Any]) {
         guard let id = call["callId"] as? String else { return }
         let content = UNMutableNotificationContent()
         content.title = configuration["callLabel"] as? String ?? "Nuwax"
         content.body = call["displayName"] as? String ?? ""
-        content.sound = .default
+        content.sound = Self.invitationNotificationSound()
         content.userInfo = ["callId": id]
         UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "voip-\(id)", content: content, trigger: nil))
     }

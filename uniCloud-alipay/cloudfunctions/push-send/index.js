@@ -14,7 +14,7 @@ const BATCH_SIZE = 500                    // 单次最多 500 个 cid
 // 官方长度上限（uni-push 2.0 服务端 sendMessage 入参说明）：超长会被厂商通道截断或拒绝
 const MAX_TITLE = 19                      // 通知栏标题（官方：小于 20，留一格给省略号）
 const MAX_CONTENT = 49                    // 通知栏内容（官方：小于 50）
-const IOS_INVITATION_RINGTONE = 'nuwax_voip_ring.wav'
+const IOS_INVITATION_RINGTONE = 'nuwax_voip_ring.caf'
 // 临时联调开关：设为 1 时输出推送正文、完整 payload 与目标 cid。
 // 默认关闭，避免生产云函数日志长期留存用户私聊内容。
 const DEBUG_MESSAGE_CONTENT = process.env.PUSH_DEBUG_MESSAGE_CONTENT === '1'

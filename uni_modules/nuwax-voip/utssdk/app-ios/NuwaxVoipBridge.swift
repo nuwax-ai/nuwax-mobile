@@ -670,7 +670,7 @@ import LiveKitClient
         if (state != "ringing" || (business && caller)) && (caller || accepted == configuration["deviceId"] as? String) { connectMedia(value) }
     }
     private nonisolated static func invitationNotificationSound() -> UNNotificationSound {
-        UNNotificationSound(named: UNNotificationSoundName(rawValue: "nuwax_voip_ring.wav"))
+        UNNotificationSound(named: UNNotificationSoundName(rawValue: "nuwax_voip_ring.caf"))
     }
     private func notifyRingingCall(_ call: [String: Any]) {
         guard let id = call["callId"] as? String else { return }

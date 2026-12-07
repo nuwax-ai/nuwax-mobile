@@ -14,8 +14,7 @@ import PackageDescription
 let package = Package(name: "VoipNativeCheck", platforms: [.iOS(.v15)],
   products: [.library(name: "VoipNativeCheck", type: .dynamic, targets: ["VoipNativeCheck"])],
   dependencies: [.package(url: "https://github.com/livekit/client-sdk-swift.git", exact: "2.19.0")],
-  targets: [.target(name: "VoipNativeCheck", dependencies: [.product(name: "LiveKit", package: "client-sdk-swift")],
-    linkerSettings: [.unsafeFlags(["-Xlinker", "-weak_framework", "-Xlinker", "LiveCommunicationKit"])])])
+  targets: [.target(name: "VoipNativeCheck", dependencies: [.product(name: "LiveKit", package: "client-sdk-swift")])])
 `);
 console.log('[voip] Checking Swift 6 / LiveKit 2.19.0 / iOS 15 minimum (no installation or signing)');
 const child = spawn('xcodebuild', ['-scheme', 'VoipNativeCheck', '-destination', 'generic/platform=iOS Simulator',

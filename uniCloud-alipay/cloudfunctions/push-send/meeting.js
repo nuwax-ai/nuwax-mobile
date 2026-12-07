@@ -74,6 +74,8 @@ function readRoute(body, environment) {
   const platform = body.platform === undefined ? 'ios' : body.platform
   if (!ROUTE_PLATFORMS.has(platform)) return null
   if (platform === 'ios') {
+    // iOS without system calling claims the CID via ordinary UniPush.
+    if (body.notificationOnly === true && body.registrationId === undefined) return { cid: body.cid, platform }
     if (typeof body.registrationId !== 'string' || !registrationPattern.test(body.registrationId) ||
         body.environment !== environment) return null
     return { cid: body.cid, platform, registrationId: body.registrationId }
@@ -202,7 +204,7 @@ function meetingRingBody(cid, route, invitation, calleeId) {
 async function routeForBinding(push, binding, environment) {
   const cid = binding.cid
   const platform = binding.platform ?? 'ios'
-  if (platform === 'ios') return iosCallRouteForCid(cid, { [cid]: binding }, environment)
+  if (platform === 'ios') return binding.registrationId ? iosCallRouteForCid(cid, { [cid]: binding }, environment) : null
   if (platform === 'harmonyos') return { cid, platform: 'harmonyos', transport: 'harmony-huawei' }
   const getuiRoute = binding.nativeRing === true
     ? { cid, platform: 'android', transport: 'android-getui' }

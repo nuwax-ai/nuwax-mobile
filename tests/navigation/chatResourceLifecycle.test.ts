@@ -5,6 +5,7 @@ import { afterEach, expect, it, vi } from "vitest";
 const shell = readFileSync("pages/message/chat.uvue", "utf8");
 const tabs = readFileSync("components/main-tab-content/main-tab-content.uvue", "utf8");
 const chat = readFileSync("pages/message/components/chat-view.uvue", "utf8");
+const messageList = readFileSync("pages/message/message-content.uvue", "utf8");
 
 function body(source: string, name: string): string {
   const start = source.indexOf(`  function ${name}(`);
@@ -180,6 +181,31 @@ it("does not let a retry from the old preloaded chat initialize the replacement"
   key.value = 3;
   ticks.forEach((callback) => callback());
   expect(reset).not.toHaveBeenCalled();
+});
+
+it("reuses the prepared chat when the message list returns to the same target", () => {
+  const initialize = vi.fn();
+  const unload = vi.fn();
+  let promptSelection = 0;
+  execute(`
+    let pullChatUrl = "", pullChatOptions = null, pullChatShown = false, stageChatEl = null;
+    const stageAnimating = false, pullGestureActive = false, closeGestureActive = false;
+    const pullChatPrepared = { value: false }, pullChatActive = { value: false }, pullChatKey = { value: 0 };
+    ${body(messageList, "buildAgentChatUrl")}
+    ${["chatUrlParam", "makePullChatOptions", "preparePullChat"].map((name) => body(tabs, name)).join("\n")}
+    preparePullChat(buildAgentChatUrl(10, "same-chat", 1, "Agent", "20"));
+    preparePullChat(buildAgentChatUrl(10, "same-chat", 1, "Agent", "20"));
+    preparePullChat(buildAgentChatUrl(10, "another-chat", 1, "Agent", "20"));
+  `, {
+    guidePromptQuery: () => `&guidePrompt=prompt-${++promptSelection}`,
+    nextTick: (callback: () => void) => callback(),
+    initPreparedChat: initialize,
+    unloadPreparedChat: unload,
+    samplePullChatPrepare() {},
+    samplePullChatReuse() {},
+  });
+  expect(initialize.mock.calls).toEqual([[1, 0], [2, 0]]);
+  expect(unload).toHaveBeenCalledTimes(1);
 });
 
 it("clears page-owned timers and aborts video downloads even when native abort gives no callback", async () => {

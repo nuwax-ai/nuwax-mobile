@@ -6,7 +6,7 @@
       class="chat-message-editor__input"
       :type="null"
       :read-only="readonly"
-      :placeholder="placeholder"
+      :placeholder="placeholderShown ? placeholder : ''"
       @ready="handleReady"
       @input="handleInput"
       @focus="handleFocus"
@@ -47,6 +47,36 @@
   let syncingContent = false;
   let localText = "";
   let styleRetryTimer = 0;
+  /**
+   * placeholder 是否允许上屏。Quill 自带的 `.ql-blank::before` 样式（字号/左内距）与本组件
+   * ready 后注入的目标样式不同：切换语音/键盘时 editor 重建，若让默认样式先画出来再被覆盖，
+   * 真机表现为 placeholder 左右弹一下。故默认先不显示（模板传空串），由注入脚本在样式
+   * 生效后写入 data-placeholder，这里再放行 props 值（延时兜底，避免注入异常时永不显示）。
+   */
+  const placeholderShown = ref<boolean>(false);
+  let placeholderTimer = 0;
+
+  /** placeholder 文案的 JS 字符串字面量（含引号）：注入脚本用它写 data-placeholder。
+   *  手写转义而不用 JSON.stringify——UTS 三端对基本类型 stringify 的返回类型/行为并不一致。 */
+  function placeholderJsLiteral(): string {
+    const text = props.placeholder;
+    let out = "";
+    for (let i = 0; i < text.length; i++) {
+      const ch = text.charAt(i);
+      if (ch == "\\") {
+        out += "\\\\";
+      } else if (ch == '"') {
+        out += '\\"';
+      } else if (ch == "\n") {
+        out += "\\n";
+      } else if (ch == "\r") {
+        out += "\\r";
+      } else {
+        out += ch;
+      }
+    }
+    return '"' + out + '"';
+  }
 
   function resolveEditorElement(): UniEditorElement | null {
     const current = editorRef.value;
@@ -109,7 +139,7 @@
     const editor = resolveEditorElement();
     const web = editor != null ? editor.querySelector("web-view") : null;
     if (web != null) {
-      (web as UniWebViewElement).evalJS("(function install(attempt){var root=document.querySelector('.ql-container'),input=document.querySelector('.ql-editor');if(!document.head||!root||!input){if((attempt||0)<20)setTimeout(function(){install((attempt||0)+1)},50);return;}var id='nuwax-im-chat-editor-style',style=document.getElementById(id);if(!style){style=document.createElement('style');style.id=id;document.head.appendChild(style)}style.textContent='html,body{height:100%!important;overflow:hidden!important}.ql-container{height:100%!important;min-height:0!important;max-height:100%!important;overflow:hidden!important;border:0!important}.ql-editor{height:100%!important;min-height:0!important;max-height:100%!important;box-sizing:border-box!important;overflow-y:auto!important;padding:7px 4px 7px 14px!important;font-size:16px!important;line-height:22px!important;font-weight:400!important;font-family:sans-serif!important;color:#17171a!important;-webkit-text-size-adjust:100%}.ql-editor.ql-blank::before{left:14px!important;right:4px!important;top:7px!important;font-style:normal!important;font-weight:400!important;color:#b6b5c1!important;font-size:16px!important;line-height:22px!important}.ql-editor::-webkit-scrollbar{display:block!important;width:3px!important}.ql-editor::-webkit-scrollbar-track{background:transparent!important}.ql-editor::-webkit-scrollbar-thumb{background:#c9c7d6!important;border-radius:2px!important}';input.style.setProperty('overflow-y','auto','important');})();");
+      (web as UniWebViewElement).evalJS("(function install(attempt){var root=document.querySelector('.ql-container'),input=document.querySelector('.ql-editor');if(!document.head||!root||!input){if((attempt||0)<20)setTimeout(function(){install((attempt||0)+1)},50);return;}var id='nuwax-im-chat-editor-style',style=document.getElementById(id);if(!style){style=document.createElement('style');style.id=id;document.head.appendChild(style)}style.textContent='html,body{height:100%!important;overflow:hidden!important}.ql-container{height:100%!important;min-height:0!important;max-height:100%!important;overflow:hidden!important;border:0!important}.ql-editor{height:100%!important;min-height:0!important;max-height:100%!important;box-sizing:border-box!important;overflow-y:auto!important;padding:7px 4px 7px 14px!important;font-size:16px!important;line-height:22px!important;font-weight:400!important;font-family:sans-serif!important;color:#17171a!important;-webkit-text-size-adjust:100%}.ql-editor.ql-blank::before{left:14px!important;right:4px!important;top:7px!important;font-style:normal!important;font-weight:400!important;color:#b6b5c1!important;font-size:16px!important;line-height:22px!important}.ql-editor::-webkit-scrollbar{display:block!important;width:3px!important}.ql-editor::-webkit-scrollbar-track{background:transparent!important}.ql-editor::-webkit-scrollbar-thumb{background:#c9c7d6!important;border-radius:2px!important}';input.style.setProperty('overflow-y','auto','important');input.setAttribute('data-placeholder'," + placeholderJsLiteral() + ");})();");
       return;
     }
     if (attempt < 10) {
@@ -122,6 +152,16 @@
 
   function handleReady(): void {
     if (componentInstance == null || componentInstance.proxy == null) return;
+    // 样式注入不等 createEditorContextAsync 回调（那条链路还要建上下文，慢几十 ms），
+    // ready 即注入，placeholder 才能尽快按目标样式上屏（避免重建时左右弹一下）。
+    placeholderShown.value = false;
+    injectEditorStyle(0);
+    // 放行兜底：注入异常（web-view 未建好/JS 未执行）时 placeholder 也不能永远不显示
+    if (placeholderTimer != 0) clearTimeout(placeholderTimer);
+    placeholderTimer = setTimeout((): void => {
+      placeholderTimer = 0;
+      placeholderShown.value = true;
+    }, 80) as number;
     uni.createEditorContextAsync({
       id: "chat-message-editor-input",
       component: componentInstance.proxy,
@@ -130,7 +170,6 @@
         editorReady = true;
         localText = props.modelValue;
         setPlainText(props.modelValue);
-        injectEditorStyle(0);
         if (props.focusRequest) nextTick((): void => focusEditor());
       },
       fail: (_error: UniError): void => {},
@@ -172,10 +211,23 @@
     nextTick((): void => focusEditor());
   });
 
+  /** 文案变化（切语言）：直接改 data-placeholder，不必重注入样式。 */
+  watch((): string => props.placeholder, (_value: string): void => {
+    if (editorReady != true) return;
+    const editor = resolveEditorElement();
+    const web = editor != null ? editor.querySelector("web-view") : null;
+    if (web == null) return;
+    (web as UniWebViewElement).evalJS("(function(){var input=document.querySelector('.ql-editor');if(input)input.setAttribute('data-placeholder'," + placeholderJsLiteral() + ");})();");
+  });
+
   onUnmounted((): void => {
     if (styleRetryTimer != 0) {
       clearTimeout(styleRetryTimer);
       styleRetryTimer = 0;
+    }
+    if (placeholderTimer != 0) {
+      clearTimeout(placeholderTimer);
+      placeholderTimer = 0;
     }
     editorContext = null;
     editorReady = false;

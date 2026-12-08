@@ -108,4 +108,33 @@ describe("IM row windows", () => {
     expect(window.start).toBeLessThanOrEqual(4);
     expect(window.end).toBeGreaterThan(4);
   });
+
+  it("covers each scroll position with the reduced message and directory overscan", () => {
+    const rows = new ImRowOffsets();
+    rows.replace(Array.from({ length: 1000 }, (_, index) => [24, 67, 100, 250][index % 4]));
+    const viewport = 680;
+    const total = rows.at(1000);
+    for (let offset = 0; offset <= total; offset += 37) {
+      const window = rows.range(offset, viewport);
+      expect(rows.at(window.start)).toBeLessThanOrEqual(offset);
+      expect(rows.at(window.end)).toBeGreaterThanOrEqual(Math.min(offset + viewport, total));
+      // The two boundary rows can extend past the requested pixel interval.
+      expect(rows.at(window.end) - rows.at(window.start))
+        .toBeLessThanOrEqual(2.75 * viewport + 2 * 250);
+    }
+  });
+
+  it("updates offsets after measuring out-of-order rows without replacing the history", () => {
+    const rows = new ImRowOffsets();
+    rows.replace([70, 80, 90, 100]);
+    rows.setHeight(3, 140);
+    rows.setHeight(1, 120);
+    expect(rows.indexAt(190)).toBe(2);
+    expect([0, 1, 2, 3, 4].map((index) => rows.at(index))).toEqual([0, 70, 190, 280, 420]);
+
+    rows.setHeight(2, 200);
+    rows.replace([60, 70, 120, 90, 140]);
+    expect(rows.at(5)).toBe(480);
+    expect(rows.indexAt(130)).toBe(2);
+  });
 });

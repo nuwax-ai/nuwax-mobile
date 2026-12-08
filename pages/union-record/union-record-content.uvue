@@ -34,6 +34,7 @@
           :pending-out="pendingOutContacts"
           :groups="myGroups"
           :contacts="contactRowsWithSelf"
+          :avatar-revision="contactAvatarRevision"
           :friend-count="acceptedContactCount"
           :contact-total="contactTotal"
           :space-total="spaceTotal"
@@ -652,6 +653,7 @@
   const contactTruncated = ref<boolean>(false);
   const firstContactWindow = fixedImRowWindow(100, IM_DIRECTORY_ROW_HEIGHT, uni.getWindowInfo().windowHeight, 0);
   let visibleContactRows: ImContactRow[] | null = null;
+  const contactAvatarRevision = ref<number>(0);
 
   // 「我自己」行（点击进自环会话）：纯前端合成行，并入联系人列表按首字母分组展示。
   // 不进 acceptedContacts/缓存/名字索引（saveImContactsCache 存服务端原文，天然不含）；
@@ -798,10 +800,8 @@
   // 整表重建赋值强制重渲（key 稳定元素复用，iOS/H5 无副作用）。
   let iconTableRefreshTimer = 0;
 
-  /** 本页是否真有「头像/图标异步回填」等待整表重建兜底。
-   *  ★切 tab 的 onShow 不再无条件整表拷贝：只有这里被置位时才刷。
-   *  置位点：resolveIconInto 异步回填、<image> @load、失败重试的行复位。
-   *  隐藏/后台期间只保留标记不消费（见 runIconTableRefresh），回页首刷一次。 */
+  // 联系人头像只刷新渲染窗口，保留姓名分组、索引和滚动占位。
+  let contactAvatarDirty = false;
   let iconBackfillDirty = false;
 
   function copyRows<T>(rows: T[]): T[] {
@@ -815,10 +815,7 @@
   function runIconTableRefresh(): void {
     iconTableRefreshTimer = 0;
     if (messagePageDisposed) return;
-    // 无回填就不重建：原来切一次 tab 就把六张表整表拷贝一遍（联系人行是内联
-    // v-for，prop 换身份即全量重跑），数据量大时这一步就是切换卡顿的主因。
-    // 放在手势/可见性守卫之前：没有待刷内容时连「顺延重排」都不需要排。
-    if (!iconBackfillDirty) return;
+    if (!iconBackfillDirty && !contactAvatarDirty) return;
     // 手势活跃窗口内重排到动画后（问题2；3s 自清兜底防永停）
     if (pageTouchActive) {
       iconTableRefreshTimer = setTimeout(() => { runIconTableRefresh(); }, 300);
@@ -828,11 +825,13 @@
     // 的 scheduleIconTableRefresh 兜底刷出（onShow 先置 visible 再调度，此处守卫不会
     // 误伤回页首刷）。★注意这里不能清 dirty，否则隐藏期的回填就丢了。
     if (!messagePageVisible || isAppInBackground()) return;
+    if (contactAvatarDirty) {
+      contactAvatarDirty = false;
+      contactAvatarRevision.value += 1;
+    }
+    if (!iconBackfillDirty) return;
     iconBackfillDirty = false;
-    // ★会话行内容已抽 conv-row-item（按对象身份跳过重渲染）：头像回填/相对时间这类
-    // 原位改字段的显示刷新必须换行身份——深克隆整表；智联录行未组件化，浅拷即可
     conversations.value = cloneConvRows(conversations.value);
-    acceptedContacts.value = copyRows(acceptedContacts.value);
     pendingInContacts.value = copyRows(pendingInContacts.value);
     pendingOutContacts.value = copyRows(pendingOutContacts.value);
     myGroups.value = copyRows(myGroups.value);
@@ -842,6 +841,16 @@
   function scheduleIconTableRefresh(): void {
     if (iconTableRefreshTimer != 0) return;
     iconTableRefreshTimer = setTimeout(() => { runIconTableRefresh(); }, 50);
+  }
+
+  function markIconBackfill(directoryContact: boolean): void {
+    if (directoryContact) contactAvatarDirty = true;
+    else iconBackfillDirty = true;
+    scheduleIconTableRefresh();
+  }
+
+  function isDirectoryContact(row: ImContactRow): boolean {
+    return row.status != 2 && row.status != 3;
   }
 
   function scheduleIconResolveRetry(delayMs: number = 1000): void {
@@ -880,13 +889,14 @@
    * 解析并回填单个头像/图标地址（apply 收可直接绑定给 <image> 的地址）。
    * ★rows 须取自 ref 数组（响应式代理实例），异步写入才会触发渲染刷新（chat.uvue resolveRowMedia 同款）。
    */
-  function resolveIconInto(rawUrl: string, apply: (resolved: string) => void): void {
+  function resolveIconInto(rawUrl: string, apply: (resolved: string) => void, directoryContact: boolean = false): void {
     if (rawUrl.length == 0 || failedIconUrls.has(rawUrl)) {
       return;
     }
     const cached = resolvedIconCache.get(rawUrl);
     if (cached != null) {
       apply(cached);
+      if (directoryContact) markIconBackfill(true);
       return;
     }
     resolveDisplayImageUrl(rawUrl, AVATAR_DISPLAY_PX, AVATAR_DISPLAY_PX)
@@ -906,9 +916,7 @@
         if (resolved.length > 0) {
           resolvedIconCache.set(rawUrl, resolved);
           apply(resolved);
-          // 仅异步路径需要：同步缓存命中与整表赋值同 tick，首帧已带上
-          iconBackfillDirty = true;
-          scheduleIconTableRefresh();
+          markIconBackfill(directoryContact);
         }
       })
       .catch((_e: any | null): void => {
@@ -939,7 +947,7 @@
       }
       resolveIconInto(row.avatarUrl, (resolved: string): void => {
         row.avatarDisplay = resolved;
-      });
+      }, isDirectoryContact(row));
     }
   }
 
@@ -1044,8 +1052,8 @@
         row.iconFailed = false;
       }
     }
-    iconBackfillDirty = true;
-    scheduleIconTableRefresh();
+    contactAvatarDirty = true;
+    markIconBackfill(false);
   }
 
   /** 按原始 URL 复位各行展示地址，但**不在原生事件栈里读响应式表**。
@@ -3283,8 +3291,7 @@
     if (contact.avatarLoaded && !contact.avatarFailed) return;
     contact.avatarLoaded = true;
     contact.avatarFailed = false;
-    iconBackfillDirty = true;
-    scheduleIconTableRefresh();
+    markIconBackfill(isDirectoryContact(contact));
   }
 
   /** 头像真图渲染失败：先做有限重试，连续失败后才按原始 URL 记入负缓存。 */
@@ -3297,6 +3304,7 @@
 
   function handleContactAvatarError(contact: ImContactRow): void {
     contact.avatarFailed = true;
+    markIconBackfill(isDirectoryContact(contact));
     if (contact.avatarUrl.length > 0) {
       retryIconAfterLoadError(contact.avatarUrl);
     }
@@ -3613,6 +3621,7 @@
     contactRefreshOwed = false;
     groupsRefreshOwed = false;
     iconBackfillDirty = false;
+    contactAvatarDirty = false;
     // 数据已清空 → loaded 同步复位，新账号的首次回页按「未加载」补首拉。
     // （不回页也由 WS MessagesSynced 记欠账兜底；不复位则旧 loaded=true 会
     //  让新策略判成「已加载、无需刷」而一直显示空表。）

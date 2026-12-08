@@ -106,19 +106,17 @@
       <!-- #ifdef H5 || WEB -->
       @touchmove.stop="handlePageTouchMove($event)"
       <!-- #endif -->
-      @touchend="handlePageTouchEnd($event)"
+      @touchend="handleBodyTouchEnd($event)"
       @touchcancel="handlePageTouchCancel($event, true)"
     >
-      <!-- 「没有更多了」脚注：★不跟 listSettled 走（2026-10-30）——它高 32px，若在揭幕那拍
-           才出现，内容总高在揭幕「之后」+32px，随后 scroll-into-view 落位把内容再上抬 32px，
-           就是进页「内容从下往上跳一下」。改为列表一有内容就参与布局（遮蔽期用 veiled 隐藏，
-           布局照常），首次定位即含这 32px，揭幕零位移。 -->
+      <!-- 保持顶部占位高度。到顶没有原生事件时可直接触发同一翻页入口。 -->
       <view
-        v-if="chatRows.count > 0 && hasMore != true && showGroupWelcome != true && loadingOlder != true"
+        v-if="chatRows.count > 0 && showGroupWelcome != true"
         class="chat-foot"
         :class="listSettled ? '' : 'chat-msg--veiled'"
+        @click="handleLoadOlder"
       >
-        <text class="chat-foot__text">{{ t("Mobile.Message.noMore") }}</text>
+        <text v-if="loadingOlder != true" class="chat-foot__text">{{ t(hasMore ? "Mobile.Common.loadMore" : "Mobile.Message.noMore") }}</text>
       </view>
 
       <view v-if="loading && chatRows.count == 0" class="chat-state">
@@ -447,9 +445,7 @@
                   @touchcancel="handleMsgTouchEnd"
                 />
                 <!-- #endif -->
-                <view v-if="msg.imageLoaded != true" class="chat-img-spinbox">
-                  <view class="chat-img-spin" :style="imgSpinStyle(imgSpinDeg)" />
-                </view>
+                <chat-staged-spinner v-if="msg.imageLoaded != true" :size="22" />
                 <!-- #ifdef APP-HARMONY -->
                 <!-- 鸿蒙：<image> 未挂载期间灰底留透明热区，点击按需下载后预览 -->
                 <view
@@ -787,9 +783,7 @@
                     @error="handleAttImageRenderError(att)"
                   />
                   <!-- #endif -->
-                  <view v-if="att.loaded != true" class="chat-img-spinbox">
-                    <view class="chat-img-spin" :style="imgSpinStyle(imgSpinDeg)" />
-                  </view>
+                  <chat-staged-spinner v-if="att.loaded != true" :size="22" />
                   <!-- #ifdef APP-HARMONY -->
                   <!-- 鸿蒙：<image> 未挂载期间灰底留透明热区，点击按需下载后预览 -->
                   <view
@@ -1117,7 +1111,7 @@
                 <!-- loading 转圈垫在缩略图下面：缩略图未解码 / 鸿蒙首帧未放行时它透出来，
                      图片一上屏就整块盖住——不需要 @load 记录状态（本页模板顶层引用已顶到
                      渲染 lambda 255 参数界，新增 handler 有整页 VerifyError 风险）。
-                     环自带定时器（组件内自转），不用页面的 imgSpinDeg，避免整页每 3.2s 重渲 -->
+                     环在组件内自转，避免动画重渲整页 -->
                 <chat-staged-media-thumb
                   v-if="harmonyImgOn"
                   class="chat-staged__thumb"
@@ -1968,6 +1962,7 @@
 <script setup lang="uts">
   // vapor styleIsolation 2.0 默认 isolated，放开接收全局样式（工具类/iconfont 等全局 class）
   defineOptions({ styleIsolation: 'app' });
+  import ChatStagedSpinner from "@/components/chat-staged-spinner/chat-staged-spinner.uvue";
   import { objectI18nParams } from "@/utils/i18nParams";
   import { computed, nextTick, ref, watch, onUnmounted, type ComponentPublicInstance } from "vue";
   import { ImRowOffsets, ImRowSlots, ImRowWindow } from "@/utils/im/rowWindow";
@@ -3067,11 +3062,18 @@
   let chatWindowAnchor = "";
   let chatWindowAnchorUntil = 0;
   let chatWindowLayoutTimer = 0;
+  let indexedChatRows: ImMsgRow[] | null = null;
+  let indexedChatRowCount = 0;
   let chatImageWorkers = 0;
   let chatWindowMediaRequested: (() => void) | null = null;
 
-  function rebuildChatOffsets(): void {
+  /** 列表换序或换数据后重建。原生高度测量只更新已有行的几何数据。 */
+  function syncChatWindowRows(): void {
     const rows = messages.value;
+    const count = rows.length;
+    if (rows === indexedChatRows && count == indexedChatRowCount) return;
+    indexedChatRows = rows;
+    indexedChatRowCount = count;
     const heights: number[] = [];
     chatRowIndices.clear();
     for (let i = 0; i < rows.length; i++) {
@@ -3095,22 +3097,21 @@
     if (viewport.height <= 0) return;
     chatViewport = viewport.height;
     chatRowsOrigin = Math.max(0, chatLastScrollTop + origin.getBoundingClientRect().top - viewport.top);
-    let changed = false;
     const entries = chatRows.value.entries;
     for (let i = 0; i < entries.length; i++) {
       const entry = entries[i];
       if (entry.rows.length == 0) continue;
       const msgId = entry.rows[0].msgId;
+      if (chatRowIndices.get(msgId) != entry.index) continue;
       const node = uni.getElementById("msg-" + msgId);
       if (node == null) continue;
       const height = node.getBoundingClientRect().height;
       const previous = chatMeasuredHeights.get(msgId);
       if (height > 0 && (previous == null || Math.abs(height - previous) >= 1)) {
         chatMeasuredHeights.set(msgId, height);
-        changed = true;
+        chatRowOffsets.setHeight(entry.index, height);
       }
     }
-    if (changed) rebuildChatOffsets();
   }
 
   function scheduleChatWindowMeasure(): void {
@@ -3146,17 +3147,18 @@
   function putChatAnchorInWindow(anchor: string): void {
     chatWindowAnchor = anchor;
     chatWindowAnchorUntil = Date.now() + 550;
-    rebuildChatOffsets();
+    syncChatWindowRows();
     updateChatWindow(true);
   }
 
+  // Index a same-length replacement as well as in-place history prepends and pending sends.
   watch((): ImMsgRow[] => messages.value, (): void => {
-    rebuildChatOffsets();
+    syncChatWindowRows();
     updateChatWindow(true);
   });
-  watch((): number => messages.value.length, (count: number): void => {
-    if (count == chatRowIndices.size) return;
-    rebuildChatOffsets();
+  watch((): number => messages.value.length, (): void => {
+    if (messages.value === indexedChatRows && messages.value.length == indexedChatRowCount) return;
+    syncChatWindowRows();
     updateChatWindow(true);
   });
 
@@ -6147,98 +6149,6 @@
     { immediate: true },
   );
 
-  // ===== 消息图片 loading 转圈驱动（agentClock 同款 transition 自转——App 端 CSS animation
-  // 不可靠；任一图片未加载完成时运行，全部就绪即停。deg 经模板参数传入建立响应依赖）。
-  // ★两段式：起转段=单圈短弧（800ms，进页即见旋转——4 圈长弧在进场繁忙时首段过渡
-  // 可能被丢、环静止不显眼）；稳态段=4 圈长 tick（3200ms）——JS→native 桥接降频 4 倍、
-  // 弧间接缝的定时抖动同摊薄（单圈 tick 每 800ms 一接缝，Android 定时器抖动+进页
-  // 主线程繁忙时就是「转圈卡顿」——spin-loading 防卡顿同款设计）。两段周期不同，
-  // setInterval 定周期接不上，用链式 setTimeout 自续 =====
-  const IMG_SPIN_PERIOD_MS: number = 800;
-  const IMG_SPIN_CYCLES_PER_TICK: number = 4;
-  const imgSpinDeg = ref<number>(0);
-  let imgSpinTimer = 0;
-  let imgSpinStartTimer = 0;
-  /** 当前过渡弧时长（起转 800ms / 稳态 3200ms）。非 ref：只在 tick 回调里改，
-   *  值由随后 deg 变更驱动的重渲染带上（模板对 deg 的响应依赖不变）。 */
-  let imgSpinArcMs = IMG_SPIN_PERIOD_MS;
-
-  /** 图片 loading 环 inline style：旋转角+过渡时长+高亮弧颜色。★返回 UTSJSONObject
-   *  （spin-loading 组件 boxStyle 同款）而非样式串——App-Android 串内 border 颜色解析
-   *  不可靠（解析不掉回落平台默认黑边，真机「黑色圆圈」即此），对象形态 camelCase 键
-   *  由各端归一化处理；class 内同步给 top/right 色兜底，任一通道失效都不出黑边。
-   *  色取次级文案灰 #94929c：可见但读「灰」不读「黑」。 */
-  function imgSpinStyle(deg: number): UTSJSONObject {
-    const style = new UTSJSONObject();
-    style["transform"] = `rotate(${deg}deg)`;
-    style["transitionDuration"] = `${imgSpinArcMs}ms`;
-    style["borderTopColor"] = "#94929c";
-    style["borderRightColor"] = "#94929c";
-    return style;
-  }
-
-  function clearImgSpinTimers(): void {
-    if (imgSpinTimer != 0) {
-      clearTimeout(imgSpinTimer);
-      imgSpinTimer = 0;
-    }
-    if (imgSpinStartTimer != 0) {
-      clearTimeout(imgSpinStartTimer);
-      imgSpinStartTimer = 0;
-    }
-  }
-
-  /** 稳态段自续：到点抬 4 圈角、切长弧时长并按同周期续下一段（链式 setTimeout——
-   *  延迟取当前弧长，起转段 800ms 结束的瞬间正好接上第一段长弧，无空窗）。 */
-  function scheduleImgSpinSteadyTick(): void {
-    imgSpinTimer = setTimeout(() => {
-      imgSpinArcMs = IMG_SPIN_PERIOD_MS * IMG_SPIN_CYCLES_PER_TICK;
-      imgSpinDeg.value = imgSpinDeg.value + 360 * IMG_SPIN_CYCLES_PER_TICK;
-      scheduleImgSpinSteadyTick();
-    }, imgSpinArcMs);
-  }
-
-  /** 是否有未加载完成的图片（主图+rich_text 附件图）：字段变更均伴随 scheduleChatMediaRefresh
-   *  整表重赋值（@load/@error/url 回填都调它），computed 随之重算（anyAgentProcessing 同款）。
-   *  ★暂存条缩略图的环由 chat-staged-spinner 组件内自转，不进这里的门控（进了就等于
-   *    整页每 3.2s 重渲一次——选完图接着打字时 iOS 中文组字会被打断）。 */
-  const anyImageLoading = computed((): boolean => {
-    const rows = messages.value;
-    for (let i = 0; i < rows.length; i++) {
-      const row = rows[i];
-      if (row.msgType == "image" && row.imageUrl.length > 0 && row.imageLoaded != true) {
-        return true;
-      }
-      for (let j = 0; j < row.imageAtts.length; j++) {
-        const att = row.imageAtts[j];
-        if (att.url.length > 0 && att.loaded != true) {
-          return true;
-        }
-      }
-    }
-    return false;
-  });
-
-  watch(
-    (): boolean => anyImageLoading.value,
-    (on: boolean) => {
-      clearImgSpinTimers();
-      if (on != true) {
-        return;
-      }
-      imgSpinDeg.value = 0;
-      imgSpinArcMs = IMG_SPIN_PERIOD_MS;
-      // 等节点就绪后先走单圈起转弧（首帧 transition 才会转起来——spin-loading 同款），
-      // 起转弧落定的瞬间由稳态链接手 4 圈长弧
-      imgSpinStartTimer = setTimeout(() => {
-        imgSpinStartTimer = 0;
-        imgSpinDeg.value = 360;
-        scheduleImgSpinSteadyTick();
-      }, 50);
-    },
-    { immediate: true },
-  );
-
   /** reactions 全量快照就地替换目标行（REST 响应与 WS 3008 同构：整体替换，无本地合并）。 */
   function applyReactionSnapshot(msgId: string, raw: any | null): void {
     const rows = messages.value;
@@ -6490,13 +6400,18 @@
   //   上限，见 utils/chatAiHint.uts）。
   // ★定义在多选段之前：enter/exitMultiSelect 要即时收起/恢复提示（UTS 不提升声明）。
   let newMsgTipCount = 0;
-  let newMsgTipBaselineSeq = 0;
+  const newMsgTipBaselineSeq = ref<number>(0);
 
-  /** 列表内最大 seq（本地占位行 seq=0 不参与）。 */
-  function maxSeq(): number {
+  /** 聊天滚动会重复探测贴底，最大序号只在消息变化后重新计算。 */
+  const latestMessageSeq = computed<number>((): number => {
+    const rows = messages.value;
     let seq = 0;
-    for (let i = 0; i < messages.value.length; i++) seq = Math.max(seq, messages.value[i].seq);
+    for (let i = 0; i < rows.length; i++) seq = Math.max(seq, rows[i].seq);
     return seq;
+  });
+
+  function maxSeq(): number {
+    return latestMessageSeq.value;
   }
 
   /** 本地未确认行（seq=0）在排序中的位置键哨兵：任何会话的 seq 都远到不了，
@@ -6525,8 +6440,8 @@
   /** 贴底看到最新：基线推进到当前最大 seq，提示清零。 */
   function markNewMsgTipSeen(): void {
     const seq = maxSeq();
-    if (seq > newMsgTipBaselineSeq) {
-      newMsgTipBaselineSeq = seq;
+    if (seq > newMsgTipBaselineSeq.value) {
+      newMsgTipBaselineSeq.value = seq;
     }
     newMsgTipCount = 0;
     pushNewMsgTipCount();
@@ -6551,29 +6466,29 @@
     return myUid.length > 0 && r.senderId == myUid;
   }
 
-  /** 基线之后（= 视口下方）的对方新消息条数 → 组件渲染；多选态整体隐藏（数值保留，
-   *  退出多选后恢复）。 */
-  function refreshNewMsgTipCount(): void {
-    if (!isChatCurrent()) return;
-    const base = newMsgTipBaselineSeq;
-    let count = 0;
+  // 只随消息或已读基线变化重算，位置探测读取缓存。
+  const unreadTipCount = computed<number>((): number => {
+    const base = newMsgTipBaselineSeq.value;
     const rows = messages.value;
+    let count = 0;
     for (let i = 0; i < rows.length; i++) {
-      const r = rows[i];
-      // local=本机发送/失败占位（seq=0），不是「离开期间别人发来的新消息」
-      if (r.local == true || r.seq <= base) continue;
-      // 我方行为产生的状态行（自己发的通话记录/会议卡片）也不算别人发来的新消息
-      if (isMyStateRow(r)) continue;
+      const row = rows[i];
+      if (row.local == true || row.seq <= base || isMyStateRow(row)) continue;
       count++;
     }
-    newMsgTipCount = count;
+    return count;
+  });
+
+  function refreshNewMsgTipCount(): void {
+    if (!isChatCurrent()) return;
+    newMsgTipCount = unreadTipCount.value;
     pushNewMsgTipCount();
   }
 
   /** 进会话首屏/缓存落地：已加载窗口内的消息都不是「离开期间来的新消息」，
    *  基线直接压到当前最大 seq（未读定位停在历史区时也不会把整屏算成新消息）。 */
   function resetNewMsgTipForEntry(): void {
-    newMsgTipBaselineSeq = maxSeq();
+    newMsgTipBaselineSeq.value = maxSeq();
     newMsgTipCount = 0;
     setChatNewMsgTipCount(0);
   }
@@ -8634,7 +8549,7 @@
     //  - deltaY<=0：只认朝顶位移。「回到底部」等程序向下滚动从顶部出发同样穿过小
     //    scrollTop 区；翻页锚定校正回写的位移事件（contentOffset 增大）也在此拦掉，
     //    防自动连环拉页。
-    if (listSettled.value && historyLock.value != true && e.detail.scrollTop <= 50 && e.detail.deltaY <= 0) {
+    if (listSettled.value && historyLock.value != true && chatLastScrollTop <= chatRowsOrigin + 50 && e.detail.deltaY <= 0) {
       const trigger = loadOlderHook;
       if (trigger != null) trigger();
     }
@@ -14361,10 +14276,26 @@
    * 与 dismissInputLift 之后（UTS 无提升，前向引用报 error18；handlePageTouchStart
    * 定义太早调不到收起逻辑，故由本晚定义包装函数先收再补记位移守卫）。
    */
+  let historyPullFromTop = false;
+
   function handleBodyTouchStart(eventValue: Any): void {
     chatWindowAnchorUntil = 0;
+    historyPullFromTop = listSettled.value && chatRenderWindow.value.start == 0 && chatLastScrollTop <= chatRowsOrigin + 50;
     dismissInputLift();
     handlePageTouchStart(eventValue);
+  }
+
+  function handleBodyTouchEnd(eventValue: Any): void {
+    const canLoadOlder = historyPullFromTop;
+    historyPullFromTop = false;
+    const e = eventValue as UniTouchEvent;
+    if (canLoadOlder && e.changedTouches != null && e.changedTouches.length > 0) {
+      const point = e.changedTouches[0];
+      const dx = stagePointX(point.screenX, point.clientX) - pageTouchStartX;
+      const dy = stagePointY(point.screenY, point.clientY) - pageTouchStartY;
+      if (dy >= 32 && dy > Math.abs(dx) * 1.2) handleLoadOlder();
+    }
+    handlePageTouchEnd(eventValue);
   }
 
   /**
@@ -16430,7 +16361,7 @@
     // 「N 条新消息」提示：模块级 ref 跨页存活，本页首帧前无条件清零（条数由本页推导，
     // 组件零绑定读模块 ref，见 utils/chatNewMsgTip.uts）
     newMsgTipCount = 0;
-    newMsgTipBaselineSeq = 0;
+    newMsgTipBaselineSeq.value = 0;
     setChatNewMsgTipCount(0);
     // 群副标题：模块级 ref 跨页存活，本页首帧前无条件清零（群人数由 loadConvInfo 回填）
     groupMemberCount.value = 0;
@@ -16789,7 +16720,6 @@
     eventBus.off(`${EVENT_TYPE.ImCustomEvent}`, onImCustomEvent);
     eventBus.off(`${EVENT_TYPE.ImConversationUpdated}`, onImConvUpdated);
     clearAgentClockTimers();
-    clearImgSpinTimers();
     if (readRefreshTimer != 0) {
       clearTimeout(readRefreshTimer);
       readRefreshTimer = 0;
@@ -17953,18 +17883,6 @@
     border-radius: 6px;
   }
 
-  /* loading 蒙层：图片未就绪期间盖缩略位（灰底由 box 承担），转圈环居中 */
-  .chat-img-spinbox {
-    position: absolute;
-    left: 0;
-    top: 0;
-    right: 0;
-    bottom: 0;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-  }
-
   /* 鸿蒙：受保护原址未解析/失败时 <image> 不挂载（见 harmonyImgGateOk），灰底上留一层
      透明热区，点按仍能开全屏预览（预览走按需下载，与改动前行为一致）。 */
   .chat-img-hitmask {
@@ -17998,34 +17916,6 @@
     bottom: 0;
   }
   /* #endif */
-
-  /* 转圈环：App 端 CSS animation 不可靠——旋转由 inline style 注入的 transform+
-     transition-duration 共同完成（agentClock 同款）。★四边 border 用 longhand 且
-     非高亮边 transparent，高亮弧颜色（top/right）由 imgSpinStyle 对象 inline 注入
-     （class 单边 border-color 覆盖在 App-Android 不可靠——spin-loading 组件同款）；
-     class 内仍给同色兜底：inline 通道失效时不回落平台默认黑边 */
-  .chat-img-spin {
-    width: 22px;
-    height: 22px;
-    border-radius: 100px;
-    box-sizing: border-box;
-    flex-shrink: 0;
-    border-top-width: 2px;
-    border-top-style: solid;
-    border-top-color: #94929c;
-    border-right-width: 2px;
-    border-right-style: solid;
-    border-right-color: #94929c;
-    border-bottom-width: 2px;
-    border-bottom-style: solid;
-    border-bottom-color: transparent;
-    border-left-width: 2px;
-    border-left-style: solid;
-    border-left-color: transparent;
-    transition-property: transform;
-    transition-timing-function: linear;
-    transform: rotate(0deg);
-  }
 
   /* ===== 视频消息：不进气泡，深色圆角占位卡（服务端无封面字段），点击原位换 <video>。
      固定 200×150（4:3）尺寸：占位卡 ↔ 播放器切换不引起 scroll-view 布局跳动；竖版视频 contain 黑边 ===== */

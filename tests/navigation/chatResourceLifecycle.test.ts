@@ -277,3 +277,45 @@ it("clears page-owned timers and aborts video downloads even when native abort g
   expect(task).not.toHaveBeenCalled();
   expect(progress).not.toHaveBeenCalled();
 });
+
+it("keeps message scans out of repeated chat scroll position probes", () => {
+  const probe = body(chat, "checkJumpLatest");
+  expect(probe).toContain("markNewMsgTipSeen()");
+  expect(probe).toContain("refreshNewMsgTipCount()");
+  expect(body(chat, "maxSeq")).toContain("return latestMessageSeq.value");
+  expect(body(chat, "refreshNewMsgTipCount")).toContain("newMsgTipCount = unreadTipCount.value");
+  expect(body(chat, "maxSeq")).not.toContain("messages.value");
+  expect(body(chat, "refreshNewMsgTipCount")).not.toContain("messages.value");
+});
+
+it("updates measured chat height without rebuilding the message index", () => {
+  const measure = body(chat, "measureChatWindow");
+  expect(measure).toContain("chatRowOffsets.setHeight(entry.index, height)");
+  expect(measure).not.toContain("syncChatWindowRows");
+  expect(measure).not.toContain("messages.value");
+});
+
+it("keeps image loading animation ticks out of the chat page render", () => {
+  expect(chat).toContain('<chat-staged-spinner v-if="msg.imageLoaded != true" :size="22" />');
+  expect(chat).toContain('<chat-staged-spinner v-if="att.loaded != true" :size="22" />');
+  expect(chat).not.toContain("imgSpinDeg");
+});
+
+it("loads an older page after one downward pull starting at the message boundary", () => {
+  const load = vi.fn();
+  execute(`
+    let historyPullFromTop = true;
+    ${body(chat, "handleBodyTouchEnd")}
+    const event = { changedTouches: [{ screenX: 20, screenY: 120 }] };
+    handleBodyTouchEnd(event);
+    handleBodyTouchEnd(event);
+  `, {
+    stagePointX: (value: number) => value,
+    stagePointY: (value: number) => value,
+    pageTouchStartX: 20,
+    pageTouchStartY: 70,
+    handleLoadOlder: load,
+    handlePageTouchEnd() {},
+  });
+  expect(load).toHaveBeenCalledTimes(1);
+});

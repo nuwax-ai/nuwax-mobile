@@ -190,7 +190,7 @@
           </view>
           <view v-else>
             <view v-if="peopleGroupRows.length > 0" class="people__section">
-              <text class="people__section-text">{{ t("Mobile.Message.myGroups") }}</text>
+              <text class="people__section-text">{{ t("Mobile.Discover.todoAssigneeCurrentGroup") }}</text>
             </view>
             <view v-for="(person, personIndex) in peopleGroupRows" :key="'g-' + personIndex" class="people__row" @click="onTogglePerson(person.key)">
               <image
@@ -203,13 +203,13 @@
               <view v-else class="people__avatar" :style="person.avatarStyle">
                 <text class="people__badge">{{ person.badge }}</text>
               </view>
-              <text class="people__name">{{ person.name }}</text>
+              <text class="people__name" :lines="1">{{ person.name }}</text>
               <view :class="person.picked ? 'people__check people__check--on' : 'people__check'">
                 <view v-if="person.picked" class="people__tick"></view>
               </view>
             </view>
             <view v-if="peopleContactRows.length > 0" class="people__section">
-              <text class="people__section-text">{{ t("Mobile.Message.contactsTitle") }}</text>
+              <text class="people__section-text">{{ peoplePersonTitle }}</text>
             </view>
             <view v-for="(person, personIndex) in peopleContactRows" :key="'u-' + personIndex" class="people__row" @click="onTogglePerson(person.key)">
               <image
@@ -222,7 +222,7 @@
               <view v-else class="people__avatar" :style="person.avatarStyle">
                 <text class="people__badge">{{ person.badge }}</text>
               </view>
-              <text class="people__name">{{ person.name }}</text>
+              <text class="people__name" :lines="1">{{ person.name }}</text>
               <view :class="person.picked ? 'people__check people__check--on' : 'people__check'">
                 <view v-if="person.picked" class="people__tick"></view>
               </view>
@@ -282,7 +282,8 @@
   import { editableEvent, shiftDate } from "@/utils/scheduleBoard";
   import { ScheduleEvent, appendScheduleEvent, removeScheduleEvent, saveScheduleEvent } from "@/utils/scheduleStore";
   import { avatarGradient } from "@/pages/message/components/im-row-helpers.uts";
-  import { apiImContacts, apiImMyGroups } from "@/servers/im";
+  import { imAvatarDisplayUrl, resolveImAvatarDisplay } from "@/utils/imAvatarDisplay";
+  import { apiImContacts, apiImConvDetail, apiImConvMembersAll } from "@/servers/im";
   import { apiUserInfo } from "@/servers/account";
   import { getCachedMyInfo, setCachedMyInfo } from "@/utils/im/myInfoCache";
   import { apiCalendarCreate, apiCalendarDelete, apiCalendarDetail, apiCalendarUpdate } from "@/servers/calendar/calendar.uts";
@@ -297,6 +298,9 @@
 
   /** 备注最大字数（与 textarea maxlength、右下角计数一致）。 */
   const NOTES_MAX_LENGTH = 1000;
+
+  /** 选人列表头像展示尺寸（rpx 提示）：列表 40px，取 80 供 SVG 按尺寸出图。 */
+  const PEOPLE_AVATAR_SIZE = 80;
 
   const weekdayKeys: string[] = [
     "Mobile.Discover.weekdaySun",
@@ -329,10 +333,15 @@
     key: string = "";
     name: string = "";
     badge: string = "";
+    /** 展示用头像地址（受保护地址在鸿蒙/H5 首帧为空，由 resolveImAvatarDisplay 换链后写回）。 */
     avatar: string = "";
+    /** 接口原始头像地址：勿把换链后的 blob:/data: 地址带出去。 */
+    avatarRaw: string = "";
     avatarStyle: string = "";
     picked: boolean = false;
     group: boolean = false;
+    /** 已有参与人的角色（OWNER/EDITOR/VIEWER）；空串表示新选中，提交时按 VIEWER。 */
+    role: string = "";
   }
 
   class RemindRow {
@@ -383,13 +392,16 @@
   const peopleText = ref<string>("");
   const peopleGroupRows = ref<PersonRow[]>([]);
   const peopleContactRows = ref<PersonRow[]>([]);
+  /** 选人弹层第二段标题：群日程下是「群成员」，个人日程是「联系人」。 */
+  const peoplePersonTitle = ref<string>("");
   const peopleLoading = ref<boolean>(false);
   const peopleFailed = ref<boolean>(false);
   let peopleCatalog: PersonRow[] = [];
   let pickedPeople: PersonRow[] = [];
   let draftPeople: PersonRow[] = [];
   let peopleLoadToken = 0;
-  const PEOPLE_GROUP_PAGE = 100;
+  /** 群日程的群会话 ID：来自路由参数或已有日程；空串表示个人日程。 */
+  let groupConvId = "";
   let sheetKind = "";
   let slideTime = 0;
   let slidePeople = 0;
@@ -1140,9 +1152,11 @@
     row.name = source.name;
     row.badge = source.badge;
     row.avatar = source.avatar;
+    row.avatarRaw = source.avatarRaw;
     row.avatarStyle = source.avatarStyle;
     row.picked = source.picked;
     row.group = source.group;
+    row.role = source.role;
     return row;
   }
 
@@ -1190,7 +1204,9 @@
     row.key = personKey(id, group);
     row.name = name.length > 0 ? name : id;
     row.badge = avatarLetters(row.name);
-    row.avatar = avatar;
+    row.avatarRaw = avatar;
+    // 首帧先给可同步展示的地址（普通直链立即上屏；受保护地址鸿蒙/H5 先置空，等异步解析）
+    row.avatar = imAvatarDisplayUrl(avatar, PEOPLE_AVATAR_SIZE);
     row.avatarStyle = "background-image: " + avatarGradient(row.name) + ";";
     row.group = group;
     return row;
@@ -1276,13 +1292,17 @@
           break;
         }
       }
-      next.push(match != null ? copyPerson(match) : copyPerson(pickedPeople[i]));
+      const hydrated = match != null ? copyPerson(match) : copyPerson(pickedPeople[i]);
+      // 目录只提供名字/头像，原有参与人的角色要保留（避免 EDITOR 被按 VIEWER 重新提交）。
+      hydrated.role = pickedPeople[i].role;
+      next.push(hydrated);
     }
     pickedPeople = next;
     refreshPeopleText();
   }
 
-  function refreshPeopleRows(): void {
+  /** 由目录重建选人弹层两组响应式行（不含头像异步解析）。 */
+  function rebuildPeopleRows(): void {
     const groups: PersonRow[] = [];
     const contacts: PersonRow[] = [];
     for (let i = 0; i < peopleCatalog.length; i++) {
@@ -1296,6 +1316,42 @@
     }
     peopleGroupRows.value = groups;
     peopleContactRows.value = contacts;
+  }
+
+  /**
+   * 头像换链：普通直链同步透传；受保护 /api/f/ 在鸿蒙（ArkUI 直连无 Cookie）与 H5（ORB）
+   * 会加载失败，异步换成可展示地址后写回目录并整表重建。
+   * ★负缓存命中时 resolved == raw，直接返回，避免反复触发 @error。
+   */
+  function resolvePeopleAvatars(): void {
+    for (let i = 0; i < peopleCatalog.length; i++) {
+      const row = peopleCatalog[i];
+      const raw = row.avatarRaw;
+      if (raw.length == 0 || row.avatar.length > 0) {
+        continue;
+      }
+      resolveImAvatarDisplay(raw, PEOPLE_AVATAR_SIZE).then((resolved: string): void => {
+        if (resolved.length == 0 || resolved == raw) {
+          return;
+        }
+        let changed = false;
+        for (let j = 0; j < peopleCatalog.length; j++) {
+          if (peopleCatalog[j].avatarRaw == raw && peopleCatalog[j].avatar != resolved) {
+            peopleCatalog[j].avatar = resolved;
+            changed = true;
+          }
+        }
+        if (changed) {
+          // Android/鸿蒙不追踪行对象原地改动，整表重建强制重渲。
+          rebuildPeopleRows();
+        }
+      });
+    }
+  }
+
+  function refreshPeopleRows(): void {
+    rebuildPeopleRows();
+    resolvePeopleAvatars();
   }
 
   async function resolveSelfPerson(): Promise<PersonRow | null> {
@@ -1336,6 +1392,60 @@
     return makePerson(userId, name, avatar, false);
   }
 
+  /** 群成员行里 agentMode 非空的是智能体；参与人只选真人（同新建待办选负责人）。 */
+  function isAgentMember(row: UTSJSONObject): boolean {
+    const raw = row["agentMode"];
+    if (raw == null) {
+      return false;
+    }
+    const text = `${raw}`.trim();
+    return text.length > 0 && text != "null" && text != "undefined";
+  }
+
+  /** 群成员展示名：昵称 > 名称 > 账号（群成员回包没有 displayName）。 */
+  function memberDisplayName(row: UTSJSONObject): string {
+    const nick = readPersonText(row, "nickName");
+    if (nick.length > 0) {
+      return nick;
+    }
+    const name = readPersonText(row, "name");
+    if (name.length > 0) {
+      return name;
+    }
+    return readPersonText(row, "userName");
+  }
+
+  /**
+   * 群日程：只按群 ID 查当前群详情，作为「当前群组」入口。
+   * 不再调用「我的群」列表接口，避免把无关群聊放进参与人候选（同新建待办选负责人）。
+   */
+  async function loadCurrentGroupRow(next: PersonRow[]): Promise<boolean> {
+    if (groupConvId.length == 0) {
+      return false;
+    }
+    try {
+      const res = await apiImConvDetail(groupConvId, "", true, true);
+      if (apiResCode(res) != SUCCESS_CODE) {
+        return false;
+      }
+      const dataObj = asPersonObject(apiResData<any>(res));
+      if (dataObj == null) {
+        return false;
+      }
+      const resolvedId = readPersonText(dataObj, "convId");
+      const name = readPersonText(dataObj, "name");
+      next.push(makePerson(
+        resolvedId.length > 0 ? resolvedId : groupConvId,
+        name.length > 0 ? name : groupConvId,
+        readPersonText(dataObj, "avatar"),
+        true,
+      ));
+      return true;
+    } catch (_e) {
+      return false;
+    }
+  }
+
   async function loadPeople(): Promise<void> {
     if (peopleLoading.value) {
       return;
@@ -1345,80 +1455,91 @@
     peopleLoading.value = true;
     peopleFailed.value = false;
     try {
-      const groupRes = await apiImMyGroups("", PEOPLE_GROUP_PAGE);
-      const contactRes = await apiImContacts();
-      const selfRow = await resolveSelfPerson();
-      if (token != peopleLoadToken) {
-        return;
-      }
       const next: PersonRow[] = [];
       let loaded = false;
-      if (apiResCode(groupRes) == SUCCESS_CODE) {
-        loaded = true;
-        const dataObj = asPersonObject(apiResData<any>(groupRes));
-        const rows = readPersonRows(dataObj == null ? null : dataObj["records"]);
-        for (let i = 0; i < rows.length; i++) {
-          if (readPersonText(rows[i], "status") == "2") {
-            continue;
-          }
-          const id = readPersonText(rows[i], "convId");
-          if (id.length == 0) {
-            continue;
-          }
-          let groupDup = false;
-          for (let j = 0; j < next.length; j++) {
-            if (next[j].group && next[j].id == id) {
-              groupDup = true;
-              break;
-            }
-          }
-          if (groupDup) {
-            continue;
-          }
-          const row = makePerson(id, readPersonText(rows[i], "name"), readPersonText(rows[i], "avatar"), true);
-          next.push(row);
+      if (groupConvId.length > 0) {
+        // 群日程：当前群入口 + 群成员（只真人）；不拉联系人，也不拉「我的群」全量列表。
+        const groupOk = await loadCurrentGroupRow(next);
+        const members = await apiImConvMembersAll(groupConvId);
+        if (token != peopleLoadToken) {
+          return;
         }
-      }
-      if (selfRow != null) {
-        next.push(selfRow);
-      }
-      if (apiResCode(contactRes) == SUCCESS_CODE) {
-        loaded = true;
-        const dataObj = asPersonObject(apiResData<any>(contactRes));
-        const rows = readPersonRows(dataObj == null ? null : dataObj["items"]);
-        for (let i = 0; i < rows.length; i++) {
-          const status = readPersonText(rows[i], "status");
-          if (status == "2" || status == "3") {
-            continue;
-          }
-          const id = readPersonText(rows[i], "userId");
-          if (id.length == 0) {
-            continue;
-          }
-          if (selfRow != null && id == selfRow.id) {
-            continue;
-          }
-          let duplicated = false;
-          for (let j = 0; j < next.length; j++) {
-            if (!next[j].group && next[j].id == id) {
-              duplicated = true;
-              break;
+        if (members != null) {
+          loaded = true;
+          for (let i = 0; i < members.length; i++) {
+            if (isAgentMember(members[i])) {
+              continue;
             }
+            const id = readPersonText(members[i], "userId");
+            if (id.length == 0) {
+              continue;
+            }
+            let duplicatedMember = false;
+            for (let j = 0; j < next.length; j++) {
+              if (next[j].key == personKey(id, false)) {
+                duplicatedMember = true;
+                break;
+              }
+            }
+            if (duplicatedMember) {
+              continue;
+            }
+            next.push(makePerson(id, memberDisplayName(members[i]), readPersonText(members[i], "avatar"), false));
           }
-          if (duplicated) {
-            continue;
+        }
+        loaded = loaded || groupOk;
+      } else {
+        // 个人日程：只从联系人里选真人。
+        const contactRes = await apiImContacts();
+        const selfRow = await resolveSelfPerson();
+        if (token != peopleLoadToken) {
+          return;
+        }
+        if (selfRow != null) {
+          next.push(selfRow);
+        }
+        if (apiResCode(contactRes) == SUCCESS_CODE) {
+          loaded = true;
+          const dataObj = asPersonObject(apiResData<any>(contactRes));
+          const rows = readPersonRows(dataObj == null ? null : dataObj["items"]);
+          for (let i = 0; i < rows.length; i++) {
+            const status = readPersonText(rows[i], "status");
+            if (status == "2" || status == "3") {
+              continue;
+            }
+            // subjectType：1=人，其余值是智能体；参与人只选真人。
+            if (readPersonText(rows[i], "subjectType") != "1") {
+              continue;
+            }
+            const id = readPersonText(rows[i], "userId");
+            if (id.length == 0) {
+              continue;
+            }
+            if (selfRow != null && id == selfRow.id) {
+              continue;
+            }
+            let duplicated = false;
+            for (let j = 0; j < next.length; j++) {
+              if (!next[j].group && next[j].id == id) {
+                duplicated = true;
+                break;
+              }
+            }
+            if (duplicated) {
+              continue;
+            }
+            const display = readPersonText(rows[i], "displayName");
+            const nick = readPersonText(rows[i], "nickName");
+            const account = readPersonText(rows[i], "userName");
+            let name = display;
+            if (name.length == 0) {
+              name = nick;
+            }
+            if (name.length == 0) {
+              name = account;
+            }
+            next.push(makePerson(id, name, readPersonText(rows[i], "avatar"), false));
           }
-          const display = readPersonText(rows[i], "displayName");
-          const nick = readPersonText(rows[i], "nickName");
-          const account = readPersonText(rows[i], "userName");
-          let name = display;
-          if (name.length == 0) {
-            name = nick;
-          }
-          if (name.length == 0) {
-            name = account;
-          }
-          next.push(makePerson(id, name, readPersonText(rows[i], "avatar"), false));
         }
       }
       peopleCatalog = next;
@@ -1433,6 +1554,13 @@
     if (token == peopleLoadToken) {
       peopleLoading.value = false;
     }
+  }
+
+  /** 选人弹层第二段标题随日程归属切换：群日程显示群成员，个人日程显示联系人。 */
+  function refreshPeoplePersonTitle(): void {
+    peoplePersonTitle.value = groupConvId.length > 0
+      ? t("Mobile.Message.groupMembersLabel")
+      : t("Mobile.Message.contactsTitle");
   }
 
   function onParticipants(): void {
@@ -1498,13 +1626,22 @@
     closePeople();
   }
 
+  /** 单个参与者编码：群 = g:<convId>；人 = u:<userId>[:ROLE]（角色缺省按 VIEWER 提交）。 */
+  function encodePersonToken(person: PersonRow): string {
+    if (person.group) {
+      return personKey(person.id, true);
+    }
+    const base = personKey(person.id, false);
+    return person.role.length > 0 ? base + ":" + person.role : base;
+  }
+
   function encodePeople(list: PersonRow[]): string {
     if (list.length == 0) {
       return "";
     }
-    let text = personKey(list[0].id, list[0].group);
+    let text = encodePersonToken(list[0]);
     for (let i = 1; i < list.length; i++) {
-      text = text + "," + personKey(list[i].id, list[i].group);
+      text = text + "," + encodePersonToken(list[i]);
     }
     return text;
   }
@@ -1522,16 +1659,26 @@
       }
       let group = false;
       let id = part;
+      let role = "";
       if (part.indexOf("g:") == 0) {
         group = true;
         id = part.substring(2);
       } else if (part.indexOf("u:") == 0) {
-        id = part.substring(2);
+        const tail = part.substring(2);
+        const colon = tail.indexOf(":");
+        if (colon >= 0) {
+          id = tail.substring(0, colon);
+          role = tail.substring(colon + 1);
+        } else {
+          id = tail;
+        }
       }
       if (id.length == 0) {
         continue;
       }
-      result.push(makePerson(id, "", "", group));
+      const person = makePerson(id, "", "", group);
+      person.role = role;
+      result.push(person);
     }
     return result;
   }
@@ -1603,7 +1750,8 @@
       }
       const item = new CalendarParticipantReq();
       item.userId = pickedPeople[i].id;
-      item.role = `${CalendarParticipantRoleEnum.VIEWER}`;
+      // 已有参与人保留原角色；新选中的默认只读。
+      item.role = pickedPeople[i].role.length > 0 ? pickedPeople[i].role : `${CalendarParticipantRoleEnum.VIEWER}`;
       list.push(item);
     }
     if (list.length == 0) {
@@ -1674,6 +1822,9 @@
 
   function fillCreateDto(dto: CalendarEventCreateDto): void {
     dto.category = `${CalendarCategoryEnum.WORK}`;
+    if (groupConvId.length > 0) {
+      dto.groupConvId = groupConvId;
+    }
     dto.title = title.value.trim();
     dto.description = notes.value.trim();
     dto.location = location.value.trim();
@@ -1689,6 +1840,9 @@
   function fillUpdateDto(dto: CalendarEventUpdateDto): void {
     dto.id = editingId;
     dto.category = `${CalendarCategoryEnum.WORK}`;
+    if (groupConvId.length > 0) {
+      dto.groupConvId = groupConvId;
+    }
     dto.title = title.value.trim();
     dto.description = notes.value.trim();
     dto.location = location.value.trim();
@@ -1729,6 +1883,7 @@
     event.location = location.value.trim();
     event.notes = notes.value.trim();
     event.people = encodePeople(pickedPeople);
+    event.groupConvId = groupConvId;
     return event;
   }
 
@@ -1795,6 +1950,9 @@
     title.value = event.title;
     location.value = event.location;
     notes.value = event.notes;
+    // 群日程沿用记录里的群 ID（本地草稿或服务端详情）；个人日程保持空。
+    groupConvId = event.groupConvId;
+    refreshPeoplePersonTitle();
     startDate.value = event.startDate;
     endDate.value = event.endDate.length > 0 ? event.endDate : event.startDate;
     allDay.value = event.startTime.length == 0;
@@ -1808,6 +1966,11 @@
     remind.value = event.remind.length > 0 ? event.remind : "m15";
     pickedPeople = decodePeople(event.people);
     hydratePicked();
+    // 编辑已有日程时本地只存了参与者 id：目录未加载会先回显 userId，进页就拉一次，
+    // 回包后 loadPeople 内部的 hydratePicked 会把名字换回昵称。
+    if (pickedPeople.length > 0 && peopleCatalog.length == 0) {
+      void loadPeople();
+    }
     refreshDateText();
     refreshChoiceText();
     refreshPeopleText();
@@ -1963,6 +2126,10 @@
   }
 
   onLoad((options: any) => {
+    // 群日程上下文：从群里打开时带上群会话 ID，选人弹层只列当前群与群成员。
+    const incomingGroup = readQueryText(options, "groupConvId").trim();
+    groupConvId = isDigits(incomingGroup) ? incomingGroup : "";
+    refreshPeoplePersonTitle();
     const eventId = readQueryText(options, "id");
     if (eventId.length > 0) {
       const event = editableEvent(eventId);
@@ -2471,12 +2638,19 @@
     line-height: 18px;
   }
 
+  /* 单行展示：名字后面的数字不换行，超宽省略号收尾 */
   .people__name {
     flex: 1;
+    min-width: 0;
     margin-left: 12px;
+    margin-right: 8px;
     font-size: 16px;
     color: #1f2329;
     line-height: 22px;
+    lines: 1;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   .people__check {
@@ -2520,7 +2694,7 @@
   }
 
   .remind__row {
-    height: 52px;
+    height: 44px;
     padding: 0 24px;
     display: flex;
     flex-direction: row;
@@ -2529,9 +2703,9 @@
 
   .remind__label {
     flex: 1;
-    font-size: 17px;
+    font-size: 16px;
     color: #1f2329;
-    line-height: 24px;
+    line-height: 22px;
   }
 
   .remind__mark {

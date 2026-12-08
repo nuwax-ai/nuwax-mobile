@@ -4,7 +4,14 @@
       <template #right>
         <view class="schedule__nav">
           <view class="schedule__icon" @click="openContacts">
-            <image class="schedule__add-contact" src="/static/icons/schedule-add-contact.png" mode="aspectFit" />
+            <image
+              v-if="addContactIconOk"
+              class="schedule__add-contact"
+              src="/static/icons/schedule-add-contact.png"
+              mode="aspectFit"
+              @error="onAddContactIconError"
+            />
+            <svg-icon v-else name="icon-User" size="20" unit="px" color="#141416" />
           </view>
           <view class="schedule__icon" @click="onCreate">
             <svg-icon name="icon-Plus" size="20" unit="px" color="#141416" />
@@ -178,7 +185,7 @@
 
 <script setup lang="uts">
   import { ref, type ComponentPublicInstance } from "vue";
-  import { onShow } from "@dcloudio/uni-app";
+  import { onLoad, onShow } from "@dcloudio/uni-app";
   import MonthCalendar from "@/components/month-calendar/month-calendar.uvue";
   import ScheduleGrid from "./components/schedule-grid.uvue";
   import ScheduleAgenda from "./components/schedule-agenda.uvue";
@@ -187,6 +194,7 @@
   import { ScheduleItem, dateLine as formatDateLine, shiftDate, toIso } from "@/utils/scheduleBoard";
   import { fetchCreatedScheduleItems, scheduleItemsOnDate } from "@/utils/scheduleRemote";
   import { avatarGradient } from "@/pages/message/components/im-row-helpers.uts";
+  import { imAvatarDisplayUrl, resolveImAvatarDisplay } from "@/utils/imAvatarDisplay";
   import { apiImContacts } from "@/servers/im";
   import { SUCCESS_CODE } from "@/constants/codes.constants";
   import { apiResCode, apiResData } from "@/utils/apiResponse";
@@ -194,8 +202,28 @@
   class ScheduleContact {
     userId: string = "";
     name: string = "";
+    /** 展示用头像地址（受保护地址在鸿蒙/H5 首帧为空，由 resolveImAvatarDisplay 换链后写回）。 */
     avatar: string = "";
+    /** 接口原始头像地址，勿把换链后的 blob:/data: 地址带出去。 */
+    avatarRaw: string = "";
     remark: string = "";
+  }
+
+  /** 联系人头像展示尺寸（rpx 提示）：列表 40px，取 80 供 SVG 按尺寸出图。 */
+  const CONTACT_AVATAR_SIZE = 80;
+
+  function copyContacts(rows: ScheduleContact[]): ScheduleContact[] {
+    const next: ScheduleContact[] = [];
+    for (let i = 0; i < rows.length; i++) {
+      const copy = new ScheduleContact();
+      copy.userId = rows[i].userId;
+      copy.name = rows[i].name;
+      copy.avatar = rows[i].avatar;
+      copy.avatarRaw = rows[i].avatarRaw;
+      copy.remark = rows[i].remark;
+      next.push(copy);
+    }
+    return next;
   }
 
   const t = (key: string): string => translateFn(key, emptyI18nParams(), "");
@@ -218,6 +246,12 @@
   const selectedContactId = ref<string>("");
   const selectedContactName = ref<string>("");
   const selectedContactAvatar = ref<string>("");
+  /** 选择联系人图标兜底：个别平台（鸿蒙）本地 PNG 可能缺包/加载失败，失败时改用字体图标，避免按钮整个消失。 */
+  const addContactIconOk = ref<boolean>(true);
+
+  function onAddContactIconError(): void {
+    addContactIconOk.value = false;
+  }
 
   const weekdayKeys: string[] = [
     "Mobile.Discover.weekdaySun",
@@ -328,13 +362,18 @@
     });
   }
 
+  /** 群日程上下文：从群聊/群链接进入时带 groupConvId，新建日程沿用该群。 */
+  let createGroupConvId = "";
+
   function onCreate(): void {
     const year = selectedYear.value;
     const month = selectedMonth.value;
     const day = selectedDay.value;
-    uni.navigateTo({
-      url: "/pages/schedule/schedule-create?year=" + year + "&month=" + month + "&day=" + day,
-    });
+    let url = "/pages/schedule/schedule-create?year=" + year + "&month=" + month + "&day=" + day;
+    if (createGroupConvId.length > 0) {
+      url = url + "&groupConvId=" + createGroupConvId;
+    }
+    uni.navigateTo({ url: url });
   }
 
   function callContactPopup(method: string): void {
@@ -364,6 +403,16 @@
       if (list[i].userId == userId) {
         selectedContactName.value = list[i].name;
         selectedContactAvatar.value = list[i].avatar;
+        // 列表头像尚未换链完成时补一次异步解析，对比弹层才不是字母兜底。
+        const raw = list[i].avatarRaw;
+        if (selectedContactAvatar.value.length == 0 && raw.length > 0) {
+          const pickedId = userId;
+          resolveImAvatarDisplay(raw, CONTACT_AVATAR_SIZE).then((resolved: string): void => {
+            if (resolved.length > 0 && selectedContactId.value == pickedId) {
+              selectedContactAvatar.value = resolved;
+            }
+          });
+        }
         break;
       }
     }
@@ -379,7 +428,8 @@
       return;
     }
     list[index].avatar = "";
-    contacts.value = list;
+    // 整表重建强制重渲（Android/鸿蒙不追踪 ref 数组内实例属性的原地变更）。
+    contacts.value = copyContacts(list);
   }
 
   function avatarLetters(name: string): string {
@@ -430,6 +480,29 @@
     return raw as UTSJSONObject[];
   }
 
+  /**
+   * 头像换链：普通直链同步透传；受保护地址在鸿蒙/H5 首帧为空，异步换成可展示地址后写回。
+   * ★必须在 contacts.value 赋值之后调用，行取自 ref 数组（响应式代理实例）才能触发重渲。
+   */
+  function resolveContactAvatars(): void {
+    const rows = contacts.value;
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i];
+      const raw = row.avatarRaw;
+      if (raw.length == 0 || row.avatar.length > 0) {
+        continue;
+      }
+      resolveImAvatarDisplay(raw, CONTACT_AVATAR_SIZE).then((resolved: string): void => {
+        if (resolved.length == 0 || resolved == raw || resolved == row.avatar) {
+          return;
+        }
+        row.avatar = resolved;
+        // Android/鸿蒙不追踪 ref 数组内实例属性的原地变更，整表重建强制重渲。
+        contacts.value = copyContacts(contacts.value);
+      });
+    }
+  }
+
   async function loadContacts(): Promise<void> {
     if (contactLoading.value) {
       return;
@@ -470,11 +543,13 @@
         const person = new ScheduleContact();
         person.userId = userId;
         person.name = name.length > 0 ? name : userId;
-        person.avatar = readText(row, "avatar");
+        person.avatarRaw = readText(row, "avatar");
+        person.avatar = imAvatarDisplayUrl(person.avatarRaw, CONTACT_AVATAR_SIZE);
         person.remark = readText(row, "remark");
         next.push(person);
       }
       contacts.value = next;
+      resolveContactAvatars();
     } catch (_error) {
       contactFailed.value = true;
     }
@@ -487,6 +562,27 @@
       loadContacts();
     }
   }
+
+  onLoad((options: any) => {
+    // 群会话 ID 是 int64，只取前导数字，不经过 number（避免精度丢失）。
+    let text = "";
+    if (options != null) {
+      const query = options as UTSJSONObject;
+      const raw = query["groupConvId"];
+      if (raw != null) {
+        text = `${raw}`.trim();
+      }
+    }
+    let digits = "";
+    for (let i = 0; i < text.length; i++) {
+      const ch = text.charAt(i);
+      if (ch < "0" || ch > "9") {
+        break;
+      }
+      digits += ch;
+    }
+    createGroupConvId = digits;
+  });
 
   onShow(() => {
     if (mode.value != "month") {
@@ -512,6 +608,8 @@
     display: flex;
     flex-direction: row;
     align-items: center;
+    /* 顶栏右侧三件套整体不压缩：空间紧张时先压标题，避免第一个图标被挤出可视区 */
+    flex-shrink: 0;
   }
 
   .schedule__icon {
@@ -521,6 +619,7 @@
     display: flex;
     align-items: center;
     justify-content: center;
+    flex-shrink: 0;
   }
 
   .schedule__add-contact {
@@ -537,6 +636,7 @@
     display: flex;
     align-items: center;
     justify-content: center;
+    flex-shrink: 0;
   }
 
   .contacts {

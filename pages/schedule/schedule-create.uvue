@@ -120,6 +120,7 @@
       :lazy-mount="true"
       :z-index="1200"
       @update-visible="onTimePopupVisible"
+      @afterenter="onTimeSheetEntered"
     >
       <view class="sheet__panel">
         <view class="sheet__head">
@@ -888,6 +889,16 @@
     }
   }
 
+  /**
+   * 弹层进场动画结束后再把日期条/时间格滚到选中项。
+   * 懒挂载的弹层在 open() 当帧还没有布局，提前设置 scroll-left 会被忽略，
+   * 结果日期条停在最早的 28 天前，看不到今天。
+   */
+  function onTimeSheetEntered(): void {
+    armSlotScroll();
+    armDayScroll();
+  }
+
   function onPeoplePopupVisible(visible: boolean): void {
     peopleOpen.value = visible;
   }
@@ -917,8 +928,6 @@
     rebuildSlots();
     hideOtherPopups("time");
     callPopup(timePopupRef.value, "open");
-    armSlotScroll();
-    armDayScroll();
   }
 
   function openEndSheet(): void {
@@ -938,8 +947,6 @@
     rebuildSlots();
     hideOtherPopups("time");
     callPopup(timePopupRef.value, "open");
-    armSlotScroll();
-    armDayScroll();
   }
 
   /** 开始日期可以选到结束日期之后；结束日期不能早于开始日期。 */
@@ -1702,7 +1709,8 @@
     return localDateTimeToEpochMsText(ymd, clock.length == 5 ? `${clock}:00` : clock);
   }
 
-  function remindBeforeMinutes(): number {
+  /** 「提前 X」对应的分钟数（未选提前项返回 0）。 */
+  function remindAdvanceMinutes(): number {
     if (remind.value == "m5") {
       return 5;
     }
@@ -1817,9 +1825,16 @@
     dto.description = notes.value.trim();
     dto.location = location.value.trim();
     applyEventTimes(dto);
-    dto.remindEnabled = remind.value != "none";
-    dto.remindType = `${CalendarRemindTypeEnum.ONCE}`;
-    dto.remindBeforeMinutes = remindBeforeMinutes();
+    // 提醒：remindType 跟随「重复」——不重复 ONCE，其余 REPEAT；
+    // 提前分钟数写 remindIntervalMinutes（准时/不提醒保持 null，不提交）。
+    const remindOn = remind.value != "none";
+    dto.remindEnabled = remindOn;
+    dto.remindType = repeat.value == "none"
+      ? `${CalendarRemindTypeEnum.ONCE}`
+      : `${CalendarRemindTypeEnum.REPEAT}`;
+    if (remindOn && remind.value != "start") {
+      dto.remindIntervalMinutes = remindAdvanceMinutes();
+    }
     dto.participants = participantReqs();
     dto.inviteGroupConvIds = inviteGroupIds();
     dto.extraFields = repeatFields();
@@ -1835,9 +1850,15 @@
     dto.description = notes.value.trim();
     dto.location = location.value.trim();
     applyUpdateTimes(dto);
-    dto.remindEnabled = remind.value != "none";
-    dto.remindType = `${CalendarRemindTypeEnum.ONCE}`;
-    dto.remindBeforeMinutes = remindBeforeMinutes();
+    // 同 fillCreateDto：remindType 跟「重复」走，提前分钟数写 remindIntervalMinutes。
+    const remindOn = remind.value != "none";
+    dto.remindEnabled = remindOn;
+    dto.remindType = repeat.value == "none"
+      ? `${CalendarRemindTypeEnum.ONCE}`
+      : `${CalendarRemindTypeEnum.REPEAT}`;
+    if (remindOn && remind.value != "start") {
+      dto.remindIntervalMinutes = remindAdvanceMinutes();
+    }
     const people = participantReqs();
     if (people != null) {
       dto.participants = people;
@@ -2069,28 +2090,25 @@
   }
 
   /**
-   * 新建日程的默认开始时间不早于当前时间。
-   * 选中日期已过去时改到今天；今天的 14:30 已过时，取之后最近的半点，结束时间顺延 30 分钟。
+   * 新建日程的默认时间：开始时间取不早于当前时刻的最近整点（正好在整点则取当前整点），
+   * 结束时间顺延 30 分钟；选中日期已过去时改到今天，未来日期默认 14:00–14:30。
    */
   function applyDefaultScheduleTime(year: number, month: number, day: number): void {
     const now = new Date();
     const todayIso = isoDate(now.getFullYear(), now.getMonth() + 1, now.getDate());
     let iso = isoDate(year, month, day);
-    let startMin = 14 * 60 + 30;
     if (compareIso(iso, todayIso) < 0) {
       iso = todayIso;
     }
+    let startMin = 14 * 60;
     if (compareIso(iso, todayIso) == 0) {
-      const nowMin = now.getHours() * 60 + now.getMinutes();
-      const current = now.getSeconds() > 0 ? nowMin + 1 : nowMin;
-      if (startMin < current) {
-        let snapped = Math.ceil(current / 30) * 30;
-        if (snapped >= 24 * 60) {
-          const next = shiftDate(now.getFullYear(), now.getMonth() + 1, now.getDate(), 1);
-          iso = isoDate(next[0], next[1], next[2]);
-          snapped = snapped - 24 * 60;
-        }
-        startMin = snapped;
+      // 秒数非零也算「过了这个整点」，向上取到下一个整点。
+      const passedSeconds = now.getSeconds() > 0 ? 1 : 0;
+      startMin = Math.ceil((now.getHours() * 60 + now.getMinutes() + passedSeconds) / 60) * 60;
+      if (startMin >= 24 * 60) {
+        const next = shiftDate(now.getFullYear(), now.getMonth() + 1, now.getDate(), 1);
+        iso = isoDate(next[0], next[1], next[2]);
+        startMin = 0;
       }
     }
     startDate.value = iso;

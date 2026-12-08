@@ -148,7 +148,9 @@ describe('Harmony meeting native stage', () => {
     expect(camera).toContain('meetingMediaSetCamera(next);');
     expect(page).toContain('meetingMediaSwitchCamera();');
     expect(page).not.toContain('v-if="harmonyMediaVisible && cameraOn"');
-    expect(page).toContain('meetingMediaSetSpeaker(!speakerOn.value);');
+    expect(page).toContain('meetingMediaSetSpeaker(true);');
+    expect(page).toContain('meetingMediaSetSpeaker(false);');
+    expect(page).toContain('meetingMediaSetRemoteAudioMuted(true);');
     // 主持人禁言：给「已禁言」，不要泛化的「操作失败」。
     expect(page).toContain('deviceError == "mic_denied" ? t("Mobile.Meeting.speakDisabledBadge")');
     expect(page).not.toContain('mr-harmony-roster');

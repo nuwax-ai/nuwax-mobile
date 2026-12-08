@@ -104,6 +104,7 @@ export class MeetingStageSession {
   private static restoreRequested: boolean = false
   static camera: boolean = false
   static speaker: boolean = true
+  static remoteAudioMuted: boolean = false
   static shared: boolean = false
   static sharing: boolean = false
   static awaitingCapture: boolean = false
@@ -177,6 +178,7 @@ export class MeetingStageSession {
     MeetingStageSession.audioOwner = 'web'
     MeetingStageSession.initialMicOn = micOn
     MeetingStageSession.connection = 'connecting'
+    MeetingStageSession.remoteAudioMuted = false
     const command = new Command()
     command.type = 'connect'
     command.id = MeetingStageSession.id
@@ -477,6 +479,13 @@ export class MeetingStageSession {
 
   static control(type: string, on: boolean = false): void {
     if (!MeetingStageSession.isConnected()) return
+    if (type === 'remoteAudio') {
+      MeetingStageSession.remoteAudioMuted = on
+      if (MeetingStageSession.audioOwner !== 'web') {
+        MeetingNativeAudio.setRemoteAudioMuted(on)
+        return
+      }
+    }
     if (MeetingStageSession.audioOwner !== 'web' && (type === 'mic' || type === 'camera')) {
       if (on && type === 'mic' && !MeetingStageSession.micAllowed) {
         MeetingStageSession.controlError = 'mic_denied'
@@ -609,6 +618,9 @@ export class MeetingStageSession {
       const becameConnected = event.connection === 'connected' && MeetingStageSession.connection !== 'connected'
       MeetingStageSession.connection = event.connection ?? ''
       if (returningToWeb) MeetingStageSession.audioOwner = 'web'
+      if (returningToWeb && MeetingStageSession.remoteAudioMuted) {
+        MeetingStageSession.control('remoteAudio', true)
+      }
       if (becameConnected) MeetingStageSession.host?.readSpeaker()
       if (MeetingStageSession.connection === 'disconnected') MeetingStageSession.releaseShare()
       MeetingStageSession.people = event.people ?? 0

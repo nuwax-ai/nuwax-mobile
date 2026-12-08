@@ -32,6 +32,7 @@ export class HarmonyMeetingAudio {
   private static current: MeetingAudioSession | null = null
   private static cleanup: Promise<void> | null = null
   private static lifecycle: number = 0
+  private static remoteAudioMuted: boolean = false
 
   static async start(context: common.UIAbilityContext, generation: number, endpoint: string,
     token: string, microphone: boolean, event: MeetingNativeAudioEvent): Promise<void> {
@@ -103,6 +104,7 @@ export class HarmonyMeetingAudio {
     renderer.on('writeData', (data: ArrayBuffer) => {
       if (HarmonyMeetingAudio.current !== session) return audio.AudioDataCallbackResult.INVALID
       rtc.readPcm(session.handle, data)
+      if (HarmonyMeetingAudio.remoteAudioMuted) new Int16Array(data).fill(0)
       return audio.AudioDataCallbackResult.VALID
     })
     session.playbackStartup = renderer.start()
@@ -150,6 +152,10 @@ export class HarmonyMeetingAudio {
   static mute(muted: boolean): void {
     const session = HarmonyMeetingAudio.current
     if (session) rtc.mute(session.handle, muted)
+  }
+
+  static setRemoteAudioMuted(muted: boolean): void {
+    HarmonyMeetingAudio.remoteAudioMuted = muted
   }
 
   static async stop(): Promise<void> {

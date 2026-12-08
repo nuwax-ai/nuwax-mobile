@@ -1,6 +1,6 @@
 # 本地离线自定义基座（仅出包，不安装/不唤起设备）
 # 详见 docs/engineering/custom-base-distribution-s3.md
-.PHONY: help base-env base-android base-ios-device base-ios-simulator base-all base-ship base-harmony base-publish base-promote base-fetch base-info base-list sdk-publish sdk-fetch app-resource android-tester android-release ios-tester ios-cloud-release-prepare
+.PHONY: help base-env base-android base-ios-device base-ios-simulator base-all base-ship base-harmony base-publish base-promote base-fetch base-info base-list sdk-publish sdk-fetch meeting-rtc-fetch meeting-rtc-publish app-resource android-tester android-release ios-tester ios-cloud-release-prepare
 
 ROOT := $(dir $(abspath $(lastword $(MAKEFILE_LIST))))
 HX_CLI ?= /Applications/HBuilderX.app/Contents/MacOS/cli
@@ -29,6 +29,10 @@ help:
 	@echo "离线 SDK S3 分发（版本 = NUWAX_HX_VERSION；打包 sdk/+archives，不含 work）"
 	@echo "  make sdk-publish          # 打包并上传离线 SDK"
 	@echo "  make sdk-fetch            # 同步当前分支匹配的离线 SDK"
+	@echo ""
+	@echo "鸿蒙会议原生音频库 S3 分发（版本 = harmony-rtc.lock.json）"
+	@echo "  make meeting-rtc-fetch    # 拉到 out/harmony-native-audio-rtc/（鸿蒙发行打包必需）"
+	@echo "  make meeting-rtc-publish  # 维护者：上传已验证的库（NUWAX_HARMONY_RTC_VERSION=x.y.z）"
 	@echo ""
 	@echo "base-ship 开关：SKIP_APP_RESOURCE=1 / SKIP_PUBLISH=1 / TARGETS=android,…"
 	@echo "android-tester 开关：SKIP_APP_RESOURCE=1 / DELIVER_NAME=xxx.apk"
@@ -101,6 +105,12 @@ sdk-publish:
 
 sdk-fetch:
 	@bash "$(ROOT)scripts/fetch-offline-sdk-s3.sh"
+
+meeting-rtc-fetch:
+	@bash "$(ROOT)scripts/fetch-harmony-rtc-s3.sh"
+
+meeting-rtc-publish:
+	@bash "$(ROOT)scripts/publish-harmony-rtc-s3.sh"
 
 # 生成本地打包 App 资源（iOS+Android；HX CLI，需 HBuilderX 已启动 + 项目已导入）
 app-resource:

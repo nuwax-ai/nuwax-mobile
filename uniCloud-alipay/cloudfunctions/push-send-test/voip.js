@@ -264,7 +264,9 @@ const callTransports = new Map([
   ['android-getui', { platform: 'android', transmission: true }],
   ['android-huawei', { platform: 'android', brand: 'hw', strategy: 'hw' }],
   ['android-honor', { platform: 'android', brand: 'ho' }],
-  ['android-xiaomi', { platform: 'android', brand: 'xm' }],
+  // 小米与华为/ vivo 一样需要 strategy 才会走原生投递；缺省时 prepareNativeVoip
+  // 返回 notificationOnly，调用方会退回普通通知（2026-12-07 真机定位）。
+  ['android-xiaomi', { platform: 'android', brand: 'xm', strategy: 'xm' }],
   ['android-vivo', { platform: 'android', brand: 'vv', strategy: 'vv' }],
   // Includes OnePlus and realme devices registered with domestic OPPO PUSH.
   ['android-oppo', { platform: 'android', brand: 'op' }],

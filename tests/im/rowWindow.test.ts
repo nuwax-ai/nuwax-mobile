@@ -108,4 +108,18 @@ describe("IM row windows", () => {
     expect(window.start).toBeLessThanOrEqual(4);
     expect(window.end).toBeGreaterThan(4);
   });
+
+  it("updates offsets after measuring out-of-order rows without replacing the history", () => {
+    const rows = new ImRowOffsets();
+    rows.replace([70, 80, 90, 100]);
+    rows.setHeight(3, 140);
+    rows.setHeight(1, 120);
+    expect(rows.indexAt(190)).toBe(2);
+    expect([0, 1, 2, 3, 4].map((index) => rows.at(index))).toEqual([0, 70, 190, 280, 420]);
+
+    rows.setHeight(2, 200);
+    rows.replace([60, 70, 120, 90, 140]);
+    expect(rows.at(5)).toBe(480);
+    expect(rows.indexAt(130)).toBe(2);
+  });
 });

@@ -16,7 +16,7 @@
         <input
           class="create__theme-input"
           v-model="title"
-          :maxlength="80"
+          :maxlength="200"
           :placeholder="t('Mobile.Discover.scheduleThemePlaceholder')"
           placeholder-style="color: #c8cad0; font-size: 22px;"
         />
@@ -271,7 +271,7 @@
         <text class="remind__title">{{ t("Mobile.Discover.scheduleRepeat") }}</text>
         <view class="remind__list">
           <view v-for="(row, rowIndex) in repeatRows" :key="rowIndex" class="remind__row" @click="onPickRepeat(row.key)">
-            <text class="remind__label">{{ row.label }}</text>
+            <text class="remind__label text-ellipsis">{{ row.label }}</text>
             <view v-if="row.picked" class="remind__mark">
               <svg-icon name="icon-Check" size="16" unit="px" color="#5b4dff" />
             </view>
@@ -297,7 +297,7 @@
         <text class="remind__title">{{ t("Mobile.Discover.scheduleRemind") }}</text>
         <view class="remind__list">
           <view v-for="(row, rowIndex) in remindRows" :key="rowIndex" class="remind__row" @click="onPickRemind(row.key)">
-            <text class="remind__label">{{ row.label }}</text>
+            <text class="remind__label text-ellipsis">{{ row.label }}</text>
             <view v-if="row.picked" class="remind__mark">
               <svg-icon name="icon-Check" size="16" unit="px" color="#5b4dff" />
             </view>
@@ -339,7 +339,7 @@
   import { nextTick, ref, type ComponentPublicInstance } from "vue";
   import { onBackPress, onLoad } from "@dcloudio/uni-app";
   import { emptyI18nParams, t as translateFn, toI18nParams } from "@/utils/i18n";
-  import { editableEvent, shiftDate } from "@/utils/scheduleBoard";
+  import { shiftDate } from "@/utils/scheduleBoard";
   import { ScheduleEvent, appendScheduleEvent, removeScheduleEvent, saveScheduleEvent } from "@/utils/scheduleStore";
   import { avatarGradient } from "@/pages/message/components/im-row-helpers.uts";
   import { imAvatarDisplayUrl, resolveImAvatarDisplay } from "@/utils/imAvatarDisplay";
@@ -347,9 +347,9 @@
   import { apiUserInfo } from "@/servers/account";
   import { getCachedMyInfo, setCachedMyInfo } from "@/utils/im/myInfoCache";
   import { apiCalendarCreate, apiCalendarDelete, apiCalendarDetail, apiCalendarUpdate } from "@/servers/calendar/calendar.uts";
-  import { scheduleEventFromRecord } from "@/utils/scheduleRemote";
-  import { CalendarEventCreateDto, CalendarEventUpdateDto, CalendarExtraField, CalendarIdReq, CalendarParticipantReq } from "@/types/interfaces/calendar";
-  import { CalendarCategoryEnum, CalendarParticipantRoleEnum, CalendarRemindTypeEnum } from "@/types/enums/calendar";
+  import { scheduleEventFromRecord, scheduleParticipantRecords } from "@/utils/scheduleRemote";
+  import { CalendarEventCreateDto, CalendarEventUpdateDto, CalendarIdReq, CalendarParticipantReq, CalendarRepeatDto } from "@/types/interfaces/calendar";
+  import { CalendarCategoryEnum, CalendarParticipantRoleEnum, CalendarRemindTypeEnum, CalendarRepeatFreqEnum } from "@/types/enums/calendar";
   import { localDateTimeToEpochMsText } from "@/utils/calendarTime";
   import { SUCCESS_CODE } from "@/constants/codes.constants";
   import { apiErrorMessage, apiResCode, apiResData } from "@/utils/apiResponse";
@@ -468,6 +468,8 @@
   let dayScrollReady = false;
   let dayPaging = false;
   let saving = false;
+  /** 编辑时详情尚未回包：禁止保存，避免用空表单覆盖服务端数据。 */
+  let detailLoading = false;
 
   function pad2(n: number): string {
     if (n < 10) {
@@ -537,6 +539,24 @@
     return translateFn("Mobile.Discover.scheduleRemindMinutes", toI18nParams(params), "");
   }
 
+  /** 从提醒选项解析提前分钟数：m5 / m15 / m30 / m<任意分钟>；h1、d1、start、none 返回 0。 */
+  function remindMinutesOf(key: string): number {
+    if (key.length < 2 || key.charAt(0) != "m") {
+      return 0;
+    }
+    const minutes = parseInt(key.substring(1));
+    return isNaN(minutes) || minutes <= 0 ? 0 : minutes;
+  }
+
+  function isFixedRemindKey(key: string): boolean {
+    for (let i = 0; i < remindKeys.length; i++) {
+      if (remindKeys[i] == key) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   function refreshChoiceText(): void {
     if (repeat.value == "daily") {
       repeatLabel.value = t("Mobile.Discover.scheduleRepeatDaily");
@@ -554,16 +574,14 @@
       remindLabel.value = t("Mobile.Discover.scheduleRemindNone");
     } else if (remind.value == "start") {
       remindLabel.value = t("Mobile.Discover.scheduleRemindStart");
-    } else if (remind.value == "m5") {
-      remindLabel.value = minutesText(5);
-    } else if (remind.value == "m30") {
-      remindLabel.value = minutesText(30);
     } else if (remind.value == "h1") {
       remindLabel.value = t("Mobile.Discover.scheduleRemindHour");
     } else if (remind.value == "d1") {
       remindLabel.value = t("Mobile.Discover.scheduleRemindDay");
     } else {
-      remindLabel.value = minutesText(15);
+      // m5 / m15 / m30 以及详情回显的任意提前量 m<分钟数>，都按实际分钟数展示。
+      const minutes = remindMinutesOf(remind.value);
+      remindLabel.value = minutesText(minutes > 0 ? minutes : 15);
     }
   }
 
@@ -1087,24 +1105,29 @@
     if (key == "start") {
       return t("Mobile.Discover.scheduleRemindStart");
     }
-    if (key == "m5") {
-      return minutesText(5);
-    }
-    if (key == "m30") {
-      return minutesText(30);
-    }
     if (key == "h1") {
       return t("Mobile.Discover.scheduleRemindHour");
     }
     if (key == "d1") {
       return t("Mobile.Discover.scheduleRemindDay");
     }
-    return minutesText(15);
+    // m5 / m15 / m30，以及回显的任意提前量 m<分钟数>。
+    const minutes = remindMinutesOf(key);
+    return minutesText(minutes > 0 ? minutes : 15);
   }
 
   function buildRemindRows(): void {
     const rows: RemindRow[] = [];
+    // 详情回显的提前量不在固定档位（如 m10）时，在「准时」之后插入一条当前选择，避免被显示成别的档位。
+    const hasCustom = remind.value != "none" && remind.value != "start" && !isFixedRemindKey(remind.value);
     for (let i = 0; i < remindKeys.length; i++) {
+      if (i == 1 && hasCustom) {
+        const custom = new RemindRow();
+        custom.key = remind.value;
+        custom.label = remindLabelOf(remind.value);
+        custom.picked = true;
+        rows.push(custom);
+      }
       const row = new RemindRow();
       row.key = remindKeys[i];
       row.label = remindLabelOf(remindKeys[i]);
@@ -1281,7 +1304,19 @@
           break;
         }
       }
-      const hydrated = match != null ? copyPerson(match) : copyPerson(pickedPeople[i]);
+      const hydrated = copyPerson(pickedPeople[i]);
+      // 详情回显已带昵称/头像时保持不变，目录只补缺失项，避免名字二次跳变。
+      if (match != null) {
+        if (hydrated.name.length == 0 || hydrated.name == hydrated.id) {
+          hydrated.name = match.name;
+          hydrated.badge = match.badge;
+          hydrated.avatarStyle = match.avatarStyle;
+        }
+        if (hydrated.avatar.length == 0) {
+          hydrated.avatar = match.avatar;
+          hydrated.avatarRaw = match.avatarRaw;
+        }
+      }
       // 目录只提供名字/头像，原有参与人的角色要保留（避免 EDITOR 被按 VIEWER 重新提交）。
       hydrated.role = pickedPeople[i].role;
       next.push(hydrated);
@@ -1711,12 +1746,6 @@
 
   /** 「提前 X」对应的分钟数（未选提前项返回 0）。 */
   function remindAdvanceMinutes(): number {
-    if (remind.value == "m5") {
-      return 5;
-    }
-    if (remind.value == "m30") {
-      return 30;
-    }
     if (remind.value == "h1") {
       return 60;
     }
@@ -1726,16 +1755,35 @@
     if (remind.value == "start" || remind.value == "none") {
       return 0;
     }
-    return 15;
+    // m5 / m15 / m30 以及回显的任意提前量 m<分钟数>，按实际值原样提交。
+    const minutes = remindMinutesOf(remind.value);
+    return minutes > 0 ? minutes : 15;
   }
 
-  function repeatFields(): CalendarExtraField[] {
-    const field = new CalendarExtraField();
-    field.key = "repeat";
-    field.value = repeat.value.length > 0 ? repeat.value : "none";
-    const list: CalendarExtraField[] = [];
-    list.push(field);
-    return list;
+  /**
+   * 页面重复选项映射到创建接口的 CalendarRepeatDto。
+   * 「不重复」返回 null（不提交 repeat，即普通日程）。
+   * 间隔固定 1；周 / 月 / 年按开始日期锚定：weekdays 不传时服务端取锚点日星期，
+   * 每月 / 每年按锚点日的几号重复，与页面上「每周 / 每月 / 每年」的预期一致。
+   */
+  function buildRepeatDto(): CalendarRepeatDto | null {
+    let freq = "";
+    if (repeat.value == "daily") {
+      freq = `${CalendarRepeatFreqEnum.DAILY}`;
+    } else if (repeat.value == "weekly") {
+      freq = `${CalendarRepeatFreqEnum.WEEKLY}`;
+    } else if (repeat.value == "monthly") {
+      freq = `${CalendarRepeatFreqEnum.MONTHLY}`;
+    } else if (repeat.value == "yearly") {
+      freq = `${CalendarRepeatFreqEnum.YEARLY}`;
+    }
+    if (freq.length == 0) {
+      return null;
+    }
+    const rule = new CalendarRepeatDto();
+    rule.freq = freq;
+    rule.interval = 1;
+    return rule;
   }
 
   function participantReqs(): CalendarParticipantReq[] | null {
@@ -1825,19 +1873,27 @@
     dto.description = notes.value.trim();
     dto.location = location.value.trim();
     applyEventTimes(dto);
-    // 提醒：remindType 跟随「重复」——不重复 ONCE，其余 REPEAT；
-    // 提前分钟数写 remindIntervalMinutes（准时/不提醒保持 null，不提交）。
+    // 提醒与「重复日程」无关，只看提醒选项：
+    // 不提醒 → remindEnabled=false；准时 → ONCE（到点提醒，不提前）；
+    // 提前 X 分钟 → 按文档用 REPEAT，remindBeforeMinutes 与 remindIntervalMinutes 都写 X
+    //（间隔 ≥ 提前量，只在开始前提醒一次）。
     const remindOn = remind.value != "none";
     dto.remindEnabled = remindOn;
-    dto.remindType = repeat.value == "none"
-      ? `${CalendarRemindTypeEnum.ONCE}`
-      : `${CalendarRemindTypeEnum.REPEAT}`;
     if (remindOn && remind.value != "start") {
-      dto.remindIntervalMinutes = remindAdvanceMinutes();
+      const advance = remindAdvanceMinutes();
+      dto.remindType = `${CalendarRemindTypeEnum.REPEAT}`;
+      dto.remindBeforeMinutes = advance;
+      dto.remindIntervalMinutes = advance;
+    } else {
+      dto.remindType = `${CalendarRemindTypeEnum.ONCE}`;
     }
     dto.participants = participantReqs();
     dto.inviteGroupConvIds = inviteGroupIds();
-    dto.extraFields = repeatFields();
+    // 重复规则走接口的 repeat 字段；不重复时不提交（不再塞进 extraFields）。
+    const repeatRule = buildRepeatDto();
+    if (repeatRule != null) {
+      dto.repeat = repeatRule;
+    }
   }
 
   function fillUpdateDto(dto: CalendarEventUpdateDto): void {
@@ -1850,14 +1906,16 @@
     dto.description = notes.value.trim();
     dto.location = location.value.trim();
     applyUpdateTimes(dto);
-    // 同 fillCreateDto：remindType 跟「重复」走，提前分钟数写 remindIntervalMinutes。
+    // 同 fillCreateDto：提醒只看提醒选项，与「重复日程」无关。
     const remindOn = remind.value != "none";
     dto.remindEnabled = remindOn;
-    dto.remindType = repeat.value == "none"
-      ? `${CalendarRemindTypeEnum.ONCE}`
-      : `${CalendarRemindTypeEnum.REPEAT}`;
     if (remindOn && remind.value != "start") {
-      dto.remindIntervalMinutes = remindAdvanceMinutes();
+      const advance = remindAdvanceMinutes();
+      dto.remindType = `${CalendarRemindTypeEnum.REPEAT}`;
+      dto.remindBeforeMinutes = advance;
+      dto.remindIntervalMinutes = advance;
+    } else {
+      dto.remindType = `${CalendarRemindTypeEnum.ONCE}`;
     }
     const people = participantReqs();
     if (people != null) {
@@ -1873,7 +1931,8 @@
       const emptyGroups: string[] = [];
       dto.inviteGroupConvIds = emptyGroups;
     }
-    dto.extraFields = repeatFields();
+    // 更新不改重复规则：接口的 repeat 对重复系列还牵扯 scope（THIS 会脱离系列），
+    // 页面暂无范围选择，传了反而可能误拆系列；也不再往 extraFields 里塞 repeat。
   }
 
   function localEvent(id: string): ScheduleEvent {
@@ -1904,7 +1963,7 @@
   }
 
   async function onSave(): Promise<void> {
-    if (saving) {
+    if (saving || detailLoading) {
       return;
     }
     saving = true;
@@ -1975,11 +2034,7 @@
     remind.value = event.remind.length > 0 ? event.remind : "m15";
     pickedPeople = decodePeople(event.people);
     hydratePicked();
-    // 编辑已有日程时本地只存了参与者 id：目录未加载会先回显 userId，进页就拉一次，
-    // 回包后 loadPeople 内部的 hydratePicked 会把名字换回昵称。
-    if (pickedPeople.length > 0 && peopleCatalog.length == 0) {
-      void loadPeople();
-    }
+    // 进页不拉联系人目录：详情回显已带昵称/头像，目录只在打开选人弹层时加载。
     refreshDateText();
     refreshChoiceText();
     refreshPeopleText();
@@ -2070,23 +2125,54 @@
     }, 400);
   }
 
+  /**
+   * 编辑回显只认服务端详情：重复、提醒、参与人等字段全部由详情接口映射，
+   * 读取规则与新建提交一致；不再读取本地草稿（editableEvent）或 extraFields 旧数据。
+   */
   async function loadRemoteEvent(eventId: string): Promise<void> {
     try {
       const req = new CalendarIdReq();
       req.id = eventId;
       const res = await apiCalendarDetail(req);
-      const event = apiResCode(res) == SUCCESS_CODE ? scheduleEventFromRecord(apiResData<any>(res)) : null;
+      const data = apiResData<any>(res);
+      const event = apiResCode(res) == SUCCESS_CODE ? scheduleEventFromRecord(data) : null;
       if (event == null) {
         leaveMissing();
         return;
       }
-      editingId = eventId;
-      editing.value = true;
-      pageTitle.value = t("Mobile.Discover.scheduleEdit");
+      detailLoading = false;
       applyEvent(event);
+      // 详情已带昵称/头像，立即用它填充已选参与人，避免先闪一下 userId 再换成昵称。
+      applyRemoteParticipants(data);
     } catch (_error) {
       leaveMissing();
     }
+  }
+
+  /**
+   * 用详情里的参与人昵称 / 头像直接回显，和新建选人共用同一套 pickedPeople。
+   * 不依赖联系人目录；目录只有用户主动打开选人弹层时才加载，且只补缺失信息。
+   */
+  function applyRemoteParticipants(data: any | null): void {
+    const rows = scheduleParticipantRecords(data);
+    const list: PersonRow[] = [];
+    for (let i = 0; i < rows.length; i++) {
+      const userId = readPersonText(rows[i], "userId");
+      if (userId.length == 0) {
+        continue;
+      }
+      const nick = readPersonText(rows[i], "nickName");
+      const userName = readPersonText(rows[i], "userName");
+      const person = makePerson(userId, nick.length > 0 ? nick : userName, readPersonText(rows[i], "avatar"), false);
+      person.role = readPersonText(rows[i], "role");
+      list.push(person);
+    }
+    if (list.length == 0) {
+      return;
+    }
+    pickedPeople = list;
+    hydratePicked();
+    // 昵称/头像直接来自详情；联系人目录等用户打开选人弹层时再加载。
   }
 
   /**
@@ -2132,15 +2218,12 @@
     refreshPeoplePersonTitle();
     const eventId = readQueryText(options, "id");
     if (eventId.length > 0) {
-      const event = editableEvent(eventId);
-      if (event == null) {
-        void loadRemoteEvent(eventId);
-        return;
-      }
+      // 编辑只认服务端详情回显；本地草稿（editableEvent）不再参与编辑。
       editingId = eventId;
       editing.value = true;
       pageTitle.value = t("Mobile.Discover.scheduleEdit");
-      applyEvent(event);
+      detailLoading = true;
+      void loadRemoteEvent(eventId);
       return;
     }
     const today = new Date();
@@ -2666,7 +2749,13 @@
 
   .remind__row {
     height: 44px;
+    min-height: 44px;
+    max-height: 44px;
     padding: 0 24px;
+    /* 固定行高并按自身尺寸参与布局：避免父级高度被压缩时弹层行被 flex 收缩，
+       鸿蒙端出现各行高度/间距不一致 */
+    flex-shrink: 0;
+    box-sizing: border-box;
     display: flex;
     flex-direction: row;
     align-items: center;
@@ -2674,6 +2763,8 @@
 
   .remind__label {
     flex: 1;
+    min-width: 0;
+    height: 22px;
     font-size: 16px;
     color: #1f2329;
     line-height: 22px;

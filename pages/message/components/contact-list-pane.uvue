@@ -16,9 +16,7 @@
     class="im-pane"
     :direction="menuVisible && ROW_MENU_LOCK_SCROLL ? 'none' : 'vertical'"
     :show-scrollbar="false"
-    :lower-threshold="280"
-    @scroll="emitScroll"
-    @scrolltolower="showMoreContacts"
+    @scroll="emitScroll($event)"
     @touchstart="emitPaneTouchStart($event)"
     @touchend="emitPaneTouchEnd($event)"
     @touchcancel="emitPaneTouchCancel($event)"
@@ -358,11 +356,14 @@
       <!-- 正常联系人：智能体（原「专家」标签）/ 用户 -->
       <view v-if="contacts.length > 0" class="contact-group">
         <text class="contact-group__title">{{ t("Mobile.Message.contactsTitle") }}</text>
-        <view v-for="(contact, index) in visibleContacts" :key="'ok-' + contact.userId">
+        <view id="contact-window-rows">
+        <view :style="contactWindow.beforeStyle" />
+        <view v-for="contact in visibleContacts" :key="'ok-' + contact.userId">
           <!-- 行内容（长按弹操作气泡）：发消息 / 修改备注 / 删除联系人 -->
           <view
             :id="'row-ct-' + contact.userId"
             class="chat-item"
+            :style="contactRowStyle"
             :class="[
               pressedRowId == 'ct-' + contact.userId ? 'chat-item--active' : '',
               menuVisible && menuRowId == 'ct-' + contact.userId ? 'chat-item--menu-on' : '',
@@ -387,6 +388,8 @@
             />
           </view>
         </view>
+        <view :style="contactWindow.afterStyle" />
+        </view>
       </view>
 
       <!-- 降级 / 截断提示（语义不同：缺人 vs 截断，都要读） -->
@@ -403,7 +406,7 @@
 </template>
 
 <script setup lang="uts">
-  import { computed, getCurrentInstance, ref, watch } from "vue";
+  import { computed, getCurrentInstance, nextTick, ref, watch } from "vue";
   // #ifndef H5 || WEB
   import { onShow } from "@dcloudio/uni-app";
   import { SUCCESS_CODE } from "@/constants/codes.constants";
@@ -418,7 +421,7 @@
   import iconNewPartner from "@/static/icons/new_partner.svg";
   import avatarDefaultGroup from "@/static/images/avatar-default-group.png";
   import { ImContactRow, ImConvRow, ImSpaceRow } from "./im-row-models.uts";
-  import { CONTACT_LIST_BATCH_SIZE } from "./im-row-helpers.uts";
+  import { fixedImRowWindow, IM_DIRECTORY_ROW_HEIGHT, ImRowWindow } from "@/utils/im/rowWindow";
   import ContactRowItem from "./contact-row-item.uvue";
   import {
     avatarBoxStyle as avatarBoxStyleOf,
@@ -475,7 +478,7 @@
     "contact-row-click": [contact: ImContactRow];
     "contact-row-touchend": [contact: ImContactRow, e: UniTouchEvent];
     /** 头像/icon @load/@error（页面记缓存+整表重建；群组行复用 conv 语义）。 */
-    "contact-window-change": [limit: number];
+    "contact-window-change": [start: number, end: number];
     "contact-avatar-loaded": [contact: ImContactRow];
     "contact-avatar-error": [contact: ImContactRow];
     "conv-avatar-loaded": [conv: ImConvRow];
@@ -544,31 +547,60 @@
     },
   );
 
-  const contactLimit = ref<number>(CONTACT_LIST_BATCH_SIZE);
-  const visibleContacts = computed<ImContactRow[]>((): ImContactRow[] => props.contacts.slice(0, contactLimit.value));
+  const contactRowStyle = "height: " + IM_DIRECTORY_ROW_HEIGHT + "px; box-sizing: border-box;";
+  let contactViewportHeight = uni.getWindowInfo().windowHeight;
+  const contactWindow = ref<ImRowWindow>(fixedImRowWindow(props.contacts.length, IM_DIRECTORY_ROW_HEIGHT, contactViewportHeight, 0));
+  const visibleContacts = computed<ImContactRow[]>((): ImContactRow[] =>
+    props.contacts.slice(contactWindow.value.start, contactWindow.value.end));
+  let contactScrollTop = 0;
+  let contactRowsOffset = -1;
+  let tabVisible = false;
 
-  /**
-   * 本 pane 所属 Tab 是否处于激活态。false 时不允许再扩容渲染窗口：
-   * 隐藏面板的 scroll-view 在布局/可见性切换时可能补发 scrolltolower，之前会把
-   * 窗口永久加大（每切一次 tab 多挂 40 行原生节点），之后每次切换都变贵。
-   */
-  const tabVisible = ref<boolean>(false);
-  onTabPageShow((): void => { tabVisible.value = true; });
-  onTabPageHide((): void => { tabVisible.value = false; });
+  function updateContactWindow(): void {
+    const offset = contactRowsOffset < 0 ? 0 : Math.max(0, contactScrollTop - contactRowsOffset);
+    const next = fixedImRowWindow(props.contacts.length, IM_DIRECTORY_ROW_HEIGHT, contactViewportHeight, offset);
+    const previous = contactWindow.value;
+    if (next.start == previous.start && next.end == previous.end && next.afterStyle == previous.afterStyle) return;
+    contactWindow.value = next;
+    if (tabVisible) emit("contact-window-change", next.start, next.end);
+  }
+
+  function measureContactWindow(): void {
+    if (!tabVisible || props.contacts.length == 0) return;
+    const rows = uni.getElementById("contact-window-rows");
+    const pane = uni.getElementById("partner-contact-scroll");
+    if (rows == null || pane == null) return;
+    const paneRect = pane.getBoundingClientRect();
+    if (paneRect.height <= 0) return;
+    contactViewportHeight = paneRect.height;
+    contactRowsOffset = Math.max(0, contactScrollTop + rows.getBoundingClientRect().top - paneRect.top);
+    updateContactWindow();
+  }
+
+  onTabPageShow((): void => {
+    tabVisible = true;
+    emit("contact-window-change", contactWindow.value.start, contactWindow.value.end);
+    nextTick(measureContactWindow);
+  });
+  onTabPageHide((): void => { tabVisible = false; });
 
   watch((): number => props.contacts.length, (count: number): void => {
-    if (count != 0 || contactLimit.value == CONTACT_LIST_BATCH_SIZE) return;
-    contactLimit.value = CONTACT_LIST_BATCH_SIZE;
-    emit("contact-window-change", contactLimit.value);
+    if (count == 0) {
+      contactScrollTop = 0;
+      contactRowsOffset = -1;
+    }
+    updateContactWindow();
+    nextTick(measureContactWindow);
   });
-
-  function showMoreContacts(): void {
-    // 隐藏页不扩容（见 tabVisible 注释）；同时兜住 scrolltolower 在隐藏态的误触发
-    if (!tabVisible.value) return;
-    if (contactLimit.value >= props.contacts.length) return;
-    contactLimit.value += CONTACT_LIST_BATCH_SIZE;
-    emit("contact-window-change", contactLimit.value);
-  }
+  // Sections above the contacts can change height without a scroll event.
+  watch((): string => [
+    props.pendingIn.length, props.pendingOut.length, props.spaces.length, props.groups.length,
+    props.spacesExpanded ? 1 : 0, props.groupsExpanded ? 1 : 0,
+    props.spacesLoaded ? 1 : 0, props.groupsLoaded ? 1 : 0,
+  ].join(","), (): void => {
+    contactRowsOffset = -1;
+    nextTick(measureContactWindow);
+  });
 
   const t = (key: string): string => translateFn(key, emptyI18nParams(), "");
   /**
@@ -700,7 +732,13 @@
     emit("retry");
   }
 
-  function emitScroll(): void {
+  function emitScroll(eventValue: Any): void {
+    const e = eventValue as UniScrollEvent;
+    contactScrollTop = Math.max(0, e.detail.scrollTop);
+    if (tabVisible) {
+      if (contactRowsOffset < 0) measureContactWindow();
+      else updateContactWindow();
+    }
     emit("scroll");
   }
 

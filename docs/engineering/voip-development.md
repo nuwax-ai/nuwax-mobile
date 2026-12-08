@@ -77,7 +77,22 @@ assemble 入口先执行准备，再用 DevEco 自带的工具编译 HAP。准�
 
 在 HBuilderX 选择 **发行 → App-Harmony → 本地打包 → 生成安装包**。发行脚本根据默认发行目录或 `distPathBuild` 自动启用会议音频，从源码仓库的 `out/harmony-native-audio-rtc/libnuwax_harmony_rtc.so` 取库，并在首次打包时安装本地类型依赖。构建日志中可查看 `[meeting] 已装入鸿蒙会议原生音频库`。
 
-新打包机需先将经过验证的库放入上述目录，或运行 `pnpm meeting:harmony:audio:build` 生成。缺少库会终止发行。开发调试包如需启用相同通道，可在终端执行：
+新打包机先拉取已验证的库（不再是手工拷贝）：
+
+```bash
+pnpm meeting:harmony:audio:fetch   # = make meeting-rtc-fetch
+```
+
+脚本按 [harmony-rtc.lock.json](../../harmony-rtc.lock.json) 记录的版本与 sha256，从 `s3://nuwax-packages/mobile-harmony-rtc/versions/<版本>/` 下载 `libnuwax_harmony_rtc.so.gz`，校验后解压到 `out/harmony-native-audio-rtc/libnuwax_harmony_rtc.so`。`out/` 不入库，所以缺库时发行会终止——这是预期行为，避免打出没有后台原生音频的发行包。
+
+只有需要重建库本身时才运行 `pnpm meeting:harmony:audio:build`（需要 OpenHarmony SIG Go 1.24 工具链与 DevEco NDK）。维护者重建并验证真机后：
+
+```bash
+NUWAX_HARMONY_RTC_VERSION=1.0.0 pnpm meeting:harmony:audio:publish   # = make meeting-rtc-publish
+# 然后把 harmony-rtc.lock.json 的 version / sha256 更新为该版本并提交
+```
+
+开发调试包如需启用相同通道，可在终端执行：
 
 ```bash
 NUWAX_HARMONY_NATIVE_MEETING_AUDIO=1 \

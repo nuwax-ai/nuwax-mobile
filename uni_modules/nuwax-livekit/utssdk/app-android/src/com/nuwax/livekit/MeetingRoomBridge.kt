@@ -24,6 +24,7 @@ import livekit.org.webrtc.VideoFrame
 import livekit.org.webrtc.VideoSink
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
@@ -65,6 +66,13 @@ class MeetingRoomBridge(context: Context) {
   private var lastErrorText = ""
   /** 视频渲染器（本轮只做本机摄像头预览；远端画面等事件订阅那一批一起做）。 */
   private var renderer: TextureViewRenderer? = null
+  private var localRendererContainer: MeetingVideoView? = null
+  /** 本机预览实际挂载的轨道；释放 TextureView 前必须先 removeRenderer。 */
+  private var localRendererTrack: VideoTrack? = null
+  private var mediaForeground = true
+  private var meetingPageVisible = true
+  private var videoRecoveryPending = false
+  private var cameraRecoveryJob: Job? = null
   /** 当前摄像头位置（默认前置），切摄像头时翻转。 */
   private var cameraPosition: CameraPosition = CameraPosition.FRONT
   /** 远端成员 identity → 渲染视图（同一人复用，离开会议统一释放）。 */
@@ -393,7 +401,7 @@ class MeetingRoomBridge(context: Context) {
     return refreshScreenShareState(r)
   }
 
-  fun diag(): String = "probe=android-meeting-20261130-p14 share[${screenShareDiag}] remotePub[${remoteVideoPublicationDiag()}] views[${rendererViewDiag()}] probe[${lumaProbeDiag()}] ${floatingWindow.diag()}"
+  fun diag(): String = "share[${screenShareDiag}] remotePub[${remoteVideoPublicationDiag()}] views[${rendererViewDiag()}] probe[${lumaProbeDiag()}] ${floatingWindow.diag()}"
 
   fun configureBackgroundSession(endpoint: String, token: String) { shareLease.configure(endpoint, token) }
 
@@ -424,7 +432,102 @@ class MeetingRoomBridge(context: Context) {
   fun isScreenSharePending(): Boolean = sharePending
   fun setMeetingPresentation(activity: Activity?, pageVisible: Boolean, foreground: Boolean) {
     android.os.Handler(android.os.Looper.getMainLooper()).post {
-      if (connectedFlag) floatingWindow.setPresentation(activity, pageVisible, foreground)
+      mediaForeground = foreground
+      meetingPageVisible = pageVisible
+      if (!foreground) {
+        videoRecoveryPending = true
+        cameraRecoveryJob?.cancel()
+        cameraRecoveryJob = null
+      }
+      if (!connectedFlag) return@post
+      floatingWindow.setPresentation(activity, pageVisible, foreground)
+      if (foreground && pageVisible && videoRecoveryPending) {
+        videoRecoveryPending = false
+        recoverCameraAfterForeground()
+      }
+    }
+  }
+
+  /**
+   * Android 息屏会由系统回收 Camera2 session，但 LiveKit publication 仍可能保持未静音。
+   * 这种状态下重复 setCameraEnabled(true) 是 no-op，切换前后摄像头也只会操作失效 capturer。
+   * 页面恢复并重建 native-view 后，必须销毁旧轨道并重新 publish，确保 sender、capturer 和 renderer
+   * 全部绑定到同一条新 WebRTC track；仅 restartTrack 在部分三星设备上仍会保留失效 sender。
+   */
+  private fun recoverCameraAfterForeground() {
+    val currentRoom = room ?: return
+    val currentScope = scope ?: return
+    cameraRecoveryJob?.cancel()
+    cameraRecoveryJob = currentScope.launch {
+      delay(450)
+      val power = appContext.getSystemService(Context.POWER_SERVICE) as android.os.PowerManager
+      val keyguard = appContext.getSystemService(Context.KEYGUARD_SERVICE) as android.app.KeyguardManager
+      while (room === currentRoom && connectedFlag && mediaForeground && meetingPageVisible) {
+        if (!power.isInteractive || keyguard.isKeyguardLocked) {
+          delay(150)
+          continue
+        }
+        val publication = currentRoom.localParticipant.getTrackPublication(Track.Source.CAMERA) ?: return@launch
+        if (publication.muted) return@launch
+        val oldTrack = publication.track as? LocalVideoTrack
+        val captureOptions = oldTrack?.options ?: currentRoom.localParticipant.videoTrackCaptureDefaults
+        val renderView = renderer
+        try {
+          // Samsung 息屏后 restartTrack 可能只恢复 Camera2，publication sender 仍引用旧 rtcTrack。
+          if (oldTrack != null && renderView != null) {
+            try { oldTrack.removeRenderer(renderView) } catch (_: Throwable) {}
+          }
+          localRendererTrack = null
+          if (oldTrack != null) {
+            try { currentRoom.localParticipant.unpublishTrack(oldTrack) } catch (_: Throwable) {}
+            try { oldTrack.stop() } catch (_: Throwable) {}
+            try { oldTrack.dispose() } catch (_: Throwable) {}
+          }
+          delay(350)
+          if (room !== currentRoom || !connectedFlag || !mediaForeground || !meetingPageVisible) return@launch
+          val replacement = currentRoom.localParticipant.createVideoTrack(
+            name = "camera",
+            options = captureOptions,
+            videoProcessor = null,
+          )
+          // createVideoTrack 只创建 capturer/rtcTrack，不会自动打开 Camera2；手动发布前必须启动采集。
+          replacement.startCapture()
+          val published = currentRoom.localParticipant.publishVideoTrack(
+            replacement,
+            VideoTrackPublishOptions(null, currentRoom.localParticipant.videoTrackPublishDefaults),
+          )
+          if (!published) {
+            try { replacement.stopCapture() } catch (_: Throwable) {}
+            try { replacement.stop() } catch (_: Throwable) {}
+            try { replacement.dispose() } catch (_: Throwable) {}
+            throw IllegalStateException("camera replacement publish failed")
+          }
+          var ready = false
+          for (attempt in 0 until 20) {
+            val nextPublication = currentRoom.localParticipant.getTrackPublication(Track.Source.CAMERA)
+            if (nextPublication != null && !nextPublication.muted && nextPublication.track != null) {
+              ready = true
+              break
+            }
+            delay(100)
+          }
+          if (!ready) throw IllegalStateException("camera replacement track not ready")
+          cameraPosition = replacement.options.position ?: captureOptions.position ?: cameraPosition
+          attachLocalVideo()
+        } catch (replaceError: Throwable) {
+          android.util.Log.e("MeetingBridge", "recover camera: replacement failed", replaceError)
+          try {
+            currentRoom.localParticipant.setCameraEnabled(false)
+            delay(350)
+            if (room !== currentRoom || !connectedFlag || !mediaForeground || !meetingPageVisible) return@launch
+            currentRoom.localParticipant.setCameraEnabled(true)
+            attachLocalVideo()
+          } catch (fallbackError: Throwable) {
+            android.util.Log.e("MeetingBridge", "recover camera: fallback failed", fallbackError)
+          }
+        }
+        return@launch
+      }
     }
   }
   fun consumeMeetingRestoreRequest(): Boolean {
@@ -649,49 +752,68 @@ class MeetingRoomBridge(context: Context) {
    * ★EGL 上下文独立：渲染器自己持有一份，与 SDK 的内部 EGL 不共享也不冲突。
    * ★只在 Android 走这条路；iOS 用 `VideoView`，鸿蒙暂无（见插件 app-harmony 占位）。
    */
-  fun createVideoRenderer(context: Context): TextureViewRenderer? {
+  fun createVideoRenderer(context: Context): android.view.View? {
     releaseRenderer()
     try {
       val r = room ?: return null
-      val view = TextureViewRenderer(context)
+      val container = MeetingVideoView(context)
+      val view = container.renderer
       // ★用 Room.initVideoRenderer：SDK 内部用同一个 EglBase 初始化，
       //   比自己 `EglBase.create()` 再 init 少一个版本相关的符号（官方推荐做法）
       r.initVideoRenderer(view)
       // 本机预览默认镜像（前置摄像头看起来才自然）；远端画面不需要镜像
-      view.setMirror(true)
+      view.setMirror(cameraPosition == CameraPosition.FRONT)
       applyFillScaling(view)
       // 未出画面时透出下层（否则是一块纯黑，用户看到"卡片变黑"）
       try {
         view.setBackgroundColor(Color.TRANSPARENT)
       } catch (e: Throwable) {
       }
+      localRendererContainer = container
       renderer = view
-      return view
+      return container
     } catch (e: Throwable) {
       releaseRenderer()
       return null
     }
   }
 
-  /** 把摄像头轨道挂到渲染器上（本机预览）。轨道还没发布时静默跳过，开摄像头后再调一次。 */
+  /**
+   * 把摄像头轨道挂到渲染器上（本机预览）。
+   * restartTrack 会保留 LocalVideoTrack 包装对象但替换内部 rtcTrack，不能按对象相同直接跳过；
+   * 每次都 remove/add，确保 sink 真正挂到最新的底层 WebRTC track。
+   */
   fun attachLocalVideo() {
     val r = room ?: return
     val rv = renderer ?: return
     try {
       val publication = r.localParticipant.getTrackPublication(Track.Source.CAMERA)
       val track = publication?.track as? VideoTrack
-      track?.addRenderer(rv)
+      try { localRendererTrack?.removeRenderer(rv) } catch (_: Throwable) {}
+      localRendererTrack = null
+      if (track != null) {
+        // 同一包装对象在 restartTrack 后也必须重新挂；removeRenderer 是幂等的。
+        try { track.removeRenderer(rv) } catch (_: Throwable) {}
+        track.addRenderer(rv)
+      }
+      localRendererTrack = track
     } catch (e: Throwable) {
     }
   }
 
   /** 释放渲染器（关摄像头 / 离开页面）。EglBase 由 Room 统一持有，这里只释放 View。 */
   fun releaseRenderer() {
+    val view = renderer
+    val container = localRendererContainer
+    renderer = null
+    localRendererContainer = null
     try {
-      renderer?.release()
+      if (view != null) localRendererTrack?.removeRenderer(view)
     } catch (e: Throwable) {
     }
-    renderer = null
+    localRendererTrack = null
+    try { view?.release() } catch (_: Throwable) {}
+    try { container?.removeAllViews() } catch (_: Throwable) {}
   }
 
   // ------------------------------------------------------------------ 远端视频
@@ -1028,6 +1150,11 @@ class MeetingRoomBridge(context: Context) {
 
 
   private fun disconnectInternal(notify: Boolean) {
+    cameraRecoveryJob?.cancel()
+    cameraRecoveryJob = null
+    mediaForeground = true
+    meetingPageVisible = true
+    videoRecoveryPending = false
     resumeRoom = ""
     resumeUrl = ""
     resumeToken = ""

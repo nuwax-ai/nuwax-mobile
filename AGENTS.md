@@ -233,6 +233,8 @@ pnpm base:promote          # 将指定的已发布版本切换为通道当前版
 pnpm base:ship             # 一键：appResource → 出包 → 上传 S3（维护者）
 pnpm base:help             # 列出 make 基座相关目标
 pnpm sdk:fetch             # 拉取离线 SDK（sdk/+archives/，首次/换机）
+pnpm meeting:harmony:audio:fetch    # 拉取鸿蒙会议原生音频库（鸿蒙发行打包必需，按 harmony-rtc.lock.json）
+pnpm meeting:harmony:audio:publish  # 维护者：发布已验证的鸿蒙 RTC 库到 S3（NUWAX_HARMONY_RTC_VERSION=x.y.z）
 pnpm sdk:publish           # 发布离线 SDK 到 S3（维护者）
 
 # HBuilderX CLI（需本机已开 HX；项目名默认 nuwax-mobile；可用 HX_CLI / HX_PROJECT 覆盖）

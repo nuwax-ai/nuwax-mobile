@@ -75,6 +75,32 @@ feat/nuwa-zhuoda-<YYYY.MM>[-<slug>]   →  release/nuwa-zhuoda  →  生产发�
 - push 前先 fetch 两端，保留双方已有提交；共享分支不强推、不改写同事历史。任一端失败就保留现场、补齐另一端，并回读核对两端该分支 HEAD 一致。
 - 当前跨端需求联调分支为 `feat-2026.11`，与 PC Web 同名。[docs/archive/switch-git-remote.md](docs/archive/switch-git-remote.md) 只记录当时某台机器的 remote 名称，不能当作当前本机的别名。
 
+## 提交与合并规则（PR 必经，三仓库统一）
+
+适用于所有人和所有 agent（Codex / Claude Code / ZCode / Cursor）。`nuwax-mobile`、`nuwax`、`nuwax-client` 三仓同一份，只有「受保护分支 / 目标分支 / 质量门」按仓库不同；分支命名见上文「产品线分支规范」。
+
+### 受保护分支：禁止直接提交
+
+- **禁止直接 commit / merge / push** 到 `main`、`dev`、`release/nuwa-basic`、`release/nuwa-zhuoda` 和当前跨端需求分支（形如 `feat-2026.11`、`feat-2026.12.10`）。
+- 一切改动先落到工作分支，再通过 PR 合入。agent 自建分支统一用 `codex/<type>-<slug>`（如 `codex/fix-voip-audio-route`）；人工分支按「产品线分支规范」命名，合入路径相同。
+- 不允许「先合进需求分支再补 PR」「先直接提交再说」。仅人可执行的例外：提测 / 发版脚本产生的级联 merge 与 tag、经用户当场明确授权的回滚热修。agent 不得自行执行这些例外。
+
+### PR 规则
+
+- PR 开在 GitHub，目标分支 = 当前跨端需求分支，以最近合并的 PR 为准（`gh pr list --state merged --limit 5`）。拿不准先问用户，不要猜，也不要默认 `main`。
+- 标题用 conventional commits：`type(scope): 中文描述`，type 取 `feat|fix|perf|refactor|docs|test|build|chore|revert`；修 bug 带问题或需求编号（如 `NW-572`、`BUG-2783`）。
+- 描述必须写全四项，缺一项不算开完：① 改了什么、为什么；② 怎么验证的（命令 + 结果；真机、云打包或安装包验收记录的路径）；③ 没验证的部分与风险（「真机未验」「仅静态检查」要明写）；④ 关联的 issue / 需求 / 资料库文档。
+- 一个 PR 只做一件事；修复附复现步骤或验收记录，文档与验收记录随同一个 PR 提交，不另开线程。
+- PR 开出来后把链接发给用户。**agent 不自行合并**，除非用户明确说「合并」；CI 未绿、冲突未解时不得报告「已完成」。
+- 分支推送遵守上文「Git 远程约定」：两端都推、不强推、核对两端 HEAD 一致。
+
+### 提交前自查
+
+- 只提交源码与文档。构建产物、日志、`.env*`、证书一律不提交（本仓仅 `unpackage/dist/build/web/` 允许提交）。
+- 跑覆盖改动的最小质量门，并把结果写进 PR 描述：`pnpm test`（vitest）与 `pnpm i18n:audit`。默认不跑 HBuilderX 与平台编译（见「鸿蒙会话输入框踩坑记录」末条）；真机 / 云打包验证在用户要求时做，并记录路径。
+- commit message 同 conventional 格式。
+- 已经误提交到受保护分支：不要自行 reset 或 force push，停下来告诉用户，由用户决定回退还是补 PR。
+
 ## 构建工具链（重要）
 
 **本项目没有 `uni` CLI / vite 的 npm scripts，所有平台的编译、运行、打包都必须通过 HBuilderX 完成**（本机安装版本 5.15，路径 `/Applications/HBuilderX.app`）。uni-app x 的 uts/uvue 编译依赖 HBuilderX 内置的编译器，不要尝试 `npx vite build` 或 `npm run dev` 来跑 App 端。

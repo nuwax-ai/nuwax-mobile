@@ -287,3 +287,10 @@ it("keeps message scans out of repeated chat scroll position probes", () => {
   expect(body(chat, "maxSeq")).not.toContain("messages.value");
   expect(body(chat, "refreshNewMsgTipCount")).not.toContain("messages.value");
 });
+
+it("updates measured chat height without rebuilding the message index", () => {
+  const measure = body(chat, "measureChatWindow");
+  expect(measure).toContain("chatRowOffsets.setHeight(entry.index, height)");
+  expect(measure).not.toContain("syncChatWindowRows");
+  expect(measure).not.toContain("messages.value");
+});

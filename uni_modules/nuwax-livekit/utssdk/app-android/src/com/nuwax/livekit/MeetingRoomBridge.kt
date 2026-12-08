@@ -18,6 +18,7 @@ import io.livekit.android.room.track.CameraPosition
 import io.livekit.android.room.track.LocalScreencastVideoTrack
 import io.livekit.android.room.track.LocalVideoTrack
 import io.livekit.android.room.track.RemoteTrackPublication
+import io.livekit.android.room.track.RemoteAudioTrack
 import io.livekit.android.room.track.Track
 import io.livekit.android.room.track.VideoTrack
 import livekit.org.webrtc.VideoFrame
@@ -103,6 +104,7 @@ class MeetingRoomBridge(context: Context) {
   @Volatile private var screenShareDiag = "off"
   /** 用户想要的输出路由（会议默认外放）；SDK 每次拉起音频会话都会重设，需要重放。 */
   @Volatile private var speakerWanted = true
+  @Volatile private var remoteAudioMuted = false
 
   companion object {
     @Volatile private var activeBridge: MeetingRoomBridge? = null
@@ -126,6 +128,7 @@ class MeetingRoomBridge(context: Context) {
     MeetingForegroundService.start(appContext)
     meetingMessages.clear()
     screenShareOn = false
+    remoteAudioMuted = false
     screenShareError = ""
     screenShareDiag = "off"
     lastErrorText = ""
@@ -651,7 +654,26 @@ class MeetingRoomBridge(context: Context) {
     if (!connectedFlag) {
       return 0
     }
+    if (remoteAudioMuted) applyRemoteAudioMute(r)
     return r.remoteParticipants.values.count { !isEgressParticipant(it) } + 1
+  }
+
+  fun setRemoteAudioMuted(muted: Boolean) {
+    remoteAudioMuted = muted
+    val current = room ?: return
+    applyRemoteAudioMute(current)
+  }
+
+  private fun applyRemoteAudioMute(current: Room) {
+    try {
+      for (participant in current.remoteParticipants.values) {
+        for (publication in participant.trackPublications.values) {
+          val track = publication.track as? RemoteAudioTrack ?: continue
+          track.setVolume(if (remoteAudioMuted) 0.0 else 1.0)
+        }
+      }
+    } catch (_: Throwable) {
+    }
   }
 
   /**

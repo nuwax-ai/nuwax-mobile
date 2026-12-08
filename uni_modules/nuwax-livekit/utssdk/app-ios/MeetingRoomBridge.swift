@@ -47,6 +47,7 @@ public class MeetingRoomBridge: NSObject {
   private static var videoView: VideoView?
   /// 连接状态由业务层轮询（UTS 回调类型跨到 Swift 会变成 UTSCallback，编译不过）
   private static var connectedFlag = false
+  private static var remoteAudioMuted = false
   private static var connectionGeneration = 0
   private static var lastErrorText = ""
   /// 设备层失败原因（`mic_denied` / `camera_denied` / `set_device`；空串=无错）。
@@ -76,6 +77,7 @@ public class MeetingRoomBridge: NSObject {
 
   private final class MeetingDataDelegate: NSObject, RoomDelegate, @unchecked Sendable {
     func room(_ current: Room, participant: RemoteParticipant, didSubscribeTrack publication: RemoteTrackPublication) {
+      MeetingRoomBridge.applyRemoteAudioMute(to: participant)
       MeetingRoomBridge.updatePictureInPicture()
     }
 
@@ -216,6 +218,7 @@ public class MeetingRoomBridge: NSObject {
     _ cameraOn: Bool
   ) {
     connectedFlag = false
+    remoteAudioMuted = false
     lastErrorText = ""
     deviceErrorText = ""
     onMain {
@@ -905,11 +908,32 @@ public class MeetingRoomBridge: NSObject {
 
   public static func participantCount() -> NSNumber {
     guard let room = room else { return 0 }
+    if remoteAudioMuted {
+      for participant in room.remoteParticipants.values {
+        applyRemoteAudioMute(to: participant)
+      }
+    }
     // 云端录制 Egress 也是参与者（identity 前缀 EG_），不算人；与 PC 口径一致。
     let people = room.remoteParticipants.values.filter {
       !($0.identity?.stringValue ?? "").hasPrefix("EG_")
     }.count
     return NSNumber(value: people + 1)
+  }
+
+  public static func setRemoteAudioMuted(_ muted: Bool) {
+    onMain {
+      remoteAudioMuted = muted
+      guard let current = room else { return }
+      for participant in current.remoteParticipants.values {
+        applyRemoteAudioMute(to: participant)
+      }
+    }
+  }
+
+  private static func applyRemoteAudioMute(to participant: RemoteParticipant) {
+    for publication in participant.audioTracks {
+      (publication.track as? RemoteAudioTrack)?.volume = remoteAudioMuted ? 0 : 1
+    }
   }
 
   /// 房间 metadata：服务端写入后由 LiveKit 同步，本端页面轮询读取。

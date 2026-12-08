@@ -1,23 +1,31 @@
-import { readFileSync } from 'node:fs';
-import { transformSync } from 'esbuild';
 import { expect, it, vi } from 'vitest';
+import { chatTimelineImports, loadUtsClass } from './runtimeHarness';
 
 function fixture(cached: unknown[] | null) {
-  const source = readFileSync('pages/message/chat.uvue', 'utf8');
-  const code = transformSync(source.slice(source.indexOf('  async function settleAfterSync('), source.indexOf('  function handleRetry(')), { loader: 'ts' }).code;
   const bottom = vi.fn();
   const history = vi.fn(async () => {});
   let finish: () => void = () => {};
   const sync = vi.fn(() => new Promise<void>(resolve => finish = resolve));
-  const create = new Function('getCachedChatRecords', 'scrollToBottom', 'loadHistory', 'silentSyncLatest', `
-    let entryFollowLatest = true;
-    const loading={value:false}, loadFailed={value:false}, messages={value:[]}, hasMore={value:false}, listSettled={value:false}, convId={value:'a'};
-    const MSG_PAGE_SIZE=20;
-    const resetChatAttachments=()=>{}, mergeSyncedMessages=()=>{}, collectChatAttachments=()=>{}, reportReadIfNeeded=()=>{}, refreshReadStatus=()=>{}, maxSeq=()=>100, isChatCurrent=()=>true;
-    ${code}
-    return {initHistory, userTookOver:()=>{entryFollowLatest=false;}};
-  `);
-  return { ...create(() => cached, bottom, history, sync), bottom, history, finish: () => finish() };
+  const Timeline = loadUtsClass('pages/message/components/chat-view-runtime/chat-timeline.uts', 'ChatTimeline', {
+    ...chatTimelineImports,
+    getCachedChatRecords: () => cached,
+    createListDiagnosticPerformance: () => ({ startData: () => 0, timedDataReady: vi.fn() }),
+    setChatNewMsgTipCount: vi.fn(),
+  }, 'APP-ANDROID');
+  const timeline = new Timeline({
+    session: { convId: { value: 'a' }, myUserId: { value: 'self' }, members: { value: [] }, isChatCurrent: () => true, chatUiTimerCount: () => 0 },
+    delivery: { chatOutbox: { restoreFailedRows: vi.fn() } },
+    gestures: { pullEntryDialog: false },
+    realtime: { reportReadIfNeeded: vi.fn(), refreshReadStatus: vi.fn(), readInfoCount: () => 0 },
+  });
+  timeline.mergeSyncedMessages = vi.fn();
+  timeline.scrollToBottom = bottom;
+  timeline.loadHistory = history;
+  timeline.silentSyncLatest = sync;
+  return {
+    initHistory: () => timeline.initHistory(), userTookOver: () => { timeline.entryFollowLatest = false; },
+    bottom, history, finish: () => finish(),
+  };
 }
 it('opens cached chats at the latest message, then follows fresh sync', async () => {
   const f = fixture([{msgId:'cached'}]);

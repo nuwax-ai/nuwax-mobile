@@ -1,0 +1,154 @@
+import { getApiBaseUrl } from "@/constants/config";
+import { emptyI18nParams, t } from "@/utils/i18n";
+import { ImForwardItem } from "@/utils/im/imForwardSession";
+import { ImMsgRow } from "./message-types";
+
+/** 合并快照单条 text 上限（码点；服务端拒绝不截断，构建侧必须截好）。 */
+const FORWARD_TEXT_MAX_CPS = 500;
+
+// ---- 合并转发快照构建（契约见 servers/im.uts apiImSendMergeForwardMsg 注释） ----
+
+/** 取 src 第 i 个码点的 UTF-16 长度（代理对算 1 个码点占 2 个 char）。 */
+function cpLenAt(src: string, i: number): number {
+  const code = src.charCodeAt(i) ?? -1;
+  if (code >= 0xd800 && code <= 0xdbff && i + 1 < src.length) {
+    const next = src.charCodeAt(i + 1) ?? -1;
+    if (next >= 0xdc00 && next <= 0xdfff) {
+      return 2;
+    }
+  }
+  return 1;
+}
+
+function codePointCount(src: string): number {
+  let n = 0;
+  let i = 0;
+  while (i < src.length) {
+    i += cpLenAt(src, i);
+    n++;
+  }
+  return n;
+}
+
+/** 按码点截断（代理对不劈开；超限时保留 max-1 个码点 + 「…」，输出 ≤ max，PC truncateCodePoints 同语义）。 */
+function truncateCodePoints(src: string, max: number): string {
+  if (max <= 0) {
+    return "";
+  }
+  if (codePointCount(src) <= max) {
+    return src;
+  }
+  const keep = max - 1;
+  let out = "";
+  let i = 0;
+  let n = 0;
+  while (i < src.length && n < keep) {
+    const l = cpLenAt(src, i);
+    out += src.substring(i, i + l);
+    i += l;
+    n++;
+  }
+  return out + "…";
+}
+
+/** 是否可跨设备取用的服务端地址：http(s) 绝对地址，或站内根相对路径（/api/… /static/…）。
+ *  本机地址（鸿蒙沙箱 /data/storage/…、Android /storage/…、iOS /var/ /private/…、
+ *  file://、blob:、content://）在别的端必然取不到。 */
+function isCrossDeviceMediaUrl(url: string): boolean {
+  if (url.length == 0) {
+    return false;
+  }
+  if (url.indexOf("http://") == 0 || url.indexOf("https://") == 0) {
+    // 畸形样本防线：本站域名 + 本机沙箱路径（旧版本把 /data/storage/… 当站内相对路径
+    // 补成域名后的形态）同样不可用
+    return url.indexOf("/data/storage/") < 0 && url.indexOf("/storage/emulated/") < 0;
+  }
+  if (url.indexOf("/") != 0 || url.indexOf("//") == 0) {
+    return false;
+  }
+  if (url.indexOf("/data/") == 0 || url.indexOf("/storage/") == 0 ||
+      url.indexOf("/var/") == 0 || url.indexOf("/private/") == 0) {
+    return false;
+  }
+  return true;
+}
+
+/** 快照用地址：展示地址反查原始服务端地址；查不到且本身不是服务端地址 → 空串
+ *  （这条附件不写进快照——写一条别的端永远画不出的本机路径比丢弃更糟）。 */
+function forwardMediaUrlOf(url: string, origins: Map<string, string>): string {
+  if (url.length == 0) {
+    return "";
+  }
+  const origin = origins.get(url);
+  let candidate: string = origin != null ? origin : url;
+  if (!isCrossDeviceMediaUrl(candidate)) {
+    console.error(`[Forward] 附件地址不是服务端地址，快照丢弃 url=${candidate}`);
+    return "";
+  }
+  // 站内根相对路径补成绝对地址：接收端（含 PC）不必各自猜域名
+  if (candidate.indexOf("/") == 0 && candidate.indexOf("//") != 0) {
+    const base = getApiBaseUrl();
+    if (base.length > 0) {
+      candidate = base + candidate;
+    }
+  }
+  return candidate;
+}
+
+/** 单条消息的附件快照 JSON（[{kind,url,fileName}]；url 必填非空的项才收，size 可选缺省）。 */
+function buildForwardAttachmentsJson(m: ImMsgRow, origins: Map<string, string>): string {
+  let json = "[";
+  let first = true;
+  const push = (kind: string, url: string, fileName: string): void => {
+    const serverUrl = forwardMediaUrlOf(url, origins);
+    if (serverUrl.length == 0) {
+      return;
+    }
+    if (first != true) {
+      json += ",";
+    }
+    first = false;
+    json += `{"kind":"${kind}","url":${JSON.stringify(serverUrl)},"fileName":${JSON.stringify(fileName)}}`;
+  };
+  if (m.msgType == "image" && m.imageUrl.length > 0) {
+    push("image", m.imageUrl, "");
+  }
+  // 语音快照（kind=audio）：服务端只校验 url 非空不设 kind 白名单（ImMergeForwardBodies
+  // 逐字核实），详情页按声波气泡播放；时长快照契约无字段，首播回填
+  if (m.msgType == "audio" && m.audioUrl.length > 0) {
+    push("audio", m.audioUrl, "");
+  }
+  if (m.videoUrl.length > 0) {
+    // 视频行统一 kind=video（msgType=video 新契约 + 端上按视频渲染的 file 存量行 +
+    // rich_text 内嵌视频附件）：合并快照 kind 白名单含 video，PC 合并详情按 kind
+    // 渲染播放器；按原 file 契约快照会让桌面端转发详情把视频画成文件卡片
+    push("video", m.videoUrl, m.videoFileName);
+  }
+  for (let i = 0; i < m.imageAtts.length; i++) {
+    push("image", m.imageAtts[i].url, m.imageAtts[i].fileName);
+  }
+  for (let i = 0; i < m.linkAtts.length; i++) {
+    push("file", m.linkAtts[i].url, m.linkAtts[i].fileName);
+  }
+  json += "]";
+  return json;
+}
+
+/** 一条消息 → 合并快照 item（★不带 senderId：int64 精度链路防丢；digest 仅转发页预览用）。 */
+export function buildForwardSnapshot(
+  m: ImMsgRow,
+  origins: Map<string, string>,
+  mergePreviewTextOf: (msgType: string, text: string) => string,
+): ImForwardItem {
+  const item = new ImForwardItem();
+  item.msgId = m.msgId;
+  item.msgType = m.msgType;
+  item.senderName = m.senderName.length > 0 ? m.senderName : t("Mobile.Message.imSearchUnknownUser", emptyI18nParams(), "");
+  // 头像同附件口径：快照只存服务端可跨设备地址（本机 temp 会让接收端永远画不出）
+  item.senderAvatar = forwardMediaUrlOf(m.senderAvatar, origins);
+  item.sendTime = m.sendTime;
+  item.text = truncateCodePoints(m.bodyText, FORWARD_TEXT_MAX_CPS);
+  item.attachmentsJson = buildForwardAttachmentsJson(m, origins);
+  item.digest = m.digest.length > 0 ? m.digest : mergePreviewTextOf(m.msgType, m.bodyText);
+  return item;
+}

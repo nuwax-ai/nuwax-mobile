@@ -1,0 +1,527 @@
+import { computed, ref, watch } from "vue";
+import { ImMsgAtt, ImMsgRow, ImRichLine, ImSeg } from "../chat-view-model/message-types";
+import { applyChatRichText, lineClassOf as richLineClass, segClassOf as richSegmentClass } from "../chat-view-model/message-rich-text";
+import { decodeMessageRecord } from "../chat-view-model/message-record";
+import { getVoipChatEndKey, voipRevision } from "@/features/voip/integration";
+import { IM_AGENT_STATUS_PROCESSING } from "@/utils/im/imAgentStatus";
+import { imUnreadCount } from "@/utils/imUnreadBadge";
+import { t as translateFn, toI18nParams } from "@/utils/i18n";
+import { unescapeMarkdownEscapes } from "@/utils/markdown.uts";
+import iconMd from "@/static/filetree/icon_md.svg";
+import type { ChatViewRuntime } from "./chat-view-runtime";
+import { t } from "./chat-text";
+
+/** 消息行展示、徽标、时间和加载动画。 */
+export class ChatPresentation {
+  private readonly view: ChatViewRuntime;
+
+  constructor(view: ChatViewRuntime) {
+    this.view = view;
+  }
+
+  // #ifdef H5 || WEB
+  /** md 文档卡片图标（file-tree fileIconHelper 同款取法：H5 用打包资源、App 用静态路径）。 */
+  readonly mdAttIconSrc = iconMd;
+
+  // #endif
+  // #ifndef H5 || WEB
+  readonly mdAttIconSrc = "/static/filetree/icon_md.svg";
+
+  // #endif
+  /** 返回键旁未读角标文案（飞书式：浅灰圆底黑字，>99 收敛 99+）：读全局 imUnreadCount
+   *  响应式总量（WS 新消息/已读回执/回前台均全量拉刷新），模板直接读本 computed 建立
+   *  依赖（App-Android 方法调用绑定不收集方法体内依赖，勿改成函数调用） */
+  readonly backUnreadText = computed((): string => {
+    const count = imUnreadCount.value;
+    if (count <= 0) return "";
+    return count > 99 ? "99+" : `${count}`;
+  });
+
+  /** 我方判定：本地占位恒为我方；服务端消息按 senderId 与当前用户比对。 */
+  isMine(msg: ImMsgRow): boolean {
+    if (msg.local) {
+      return true;
+    }
+    return this.view.session.myUserId.value.length > 0 && msg.senderId == this.view.session.myUserId.value;
+  }
+
+  /**
+   * 群聊消息行发送者昵称：我给发送者设的备注优先——消息接口 senderName 是发送
+   * 那一刻的昵称快照（飞书语义）不含备注；无备注回落快照（保住快照语义），快照
+   * 也空回落会话标题。★尾参 contactRemarkTick：Android 模板方法绑定不收集方法体内
+   * 依赖（readInfoOf(msg, readInfoTick) 同款配方），索引就绪/变更靠 tick 重渲。
+   */
+  groupSenderName(msg: ImMsgRow, _tick: number): string {
+    if (this.view.session.contactRemarks.size > 0) {
+      const remark = this.view.session.contactRemarks.get(msg.senderId);
+      if (remark != null && remark.length > 0) {
+        return remark;
+      }
+    }
+    return msg.senderName.length > 0 ? msg.senderName : this.view.session.titleName.value;
+  }
+
+  /**
+   * 群聊撤回行署名：操作人（revokeById，管理员撤他人时≠发送者）→ 成员表昵称
+   * （pinNameOf 同款查找）；查不到回落原发送者的备注/昵称快照（与 PC 端
+   * 「senderName撤回了一条消息」口径一致，但不回落会话标题——群名当署名会
+   * 误读成群撤的）。我的消息被未知操作人撤回时不署我的名（不是我撤的），
+   * 给空调用方走「对方撤回」兜底。
+   * ★尾参 _tick：读 members/contactRemarks 的模板方法绑定不收集方法体内依赖
+   *  （groupSenderName 同款配方），成员表/备注晚到靠 tick 重估署名。
+   * ★物理上须定义在 sysText 之前（error18：调用者前文找不到后定义的被调函数）。
+   */
+  private revokeOperatorNameOf(msg: ImMsgRow, _tick: number): string {
+    const by = msg.revokeById;
+    if (by.length > 0) {
+      const ms = this.view.session.members.value;
+      for (let i = 0; i < ms.length; i++) {
+        if (ms[i].userId == by) {
+          if (ms[i].nickName.length > 0) {
+            return ms[i].nickName;
+          }
+          if (ms[i].name.length > 0) {
+            return ms[i].name;
+          }
+          if (ms[i].token.length > 0) {
+            return ms[i].token;
+          }
+        }
+      }
+    }
+    if (this.isMine(msg) != true) {
+      if (this.view.session.contactRemarks.size > 0) {
+        const remark = this.view.session.contactRemarks.get(msg.senderId);
+        if (remark != null && remark.length > 0) {
+          return remark;
+        }
+      }
+      return msg.senderName;
+    }
+    return "";
+  }
+
+  /** 系统消息（msgType=system）文案：body.text 优先、digest 兜底、全空=空串（整行不渲染）。
+   *  对齐 PC lib/systemMsg.ts systemTextOf：判空用 trim、返回原文（digest 是会话列表
+   *  摘要，与 text 内容相近但不是渲染正源——取错字段不会报错，只在个别类型上露馅）。
+   *  ★物理上须定义在 sysText 之前（error18：调用者前文找不到后定义的被调函数）。 */
+  sysMsgTextOf(msg: ImMsgRow): string {
+    if (msg.bodyText.trim().length > 0) {
+      return msg.bodyText;
+    }
+    if (msg.digest.trim().length > 0) {
+      return msg.digest;
+    }
+    return "";
+  }
+
+  hasVoipRecordMedia(msg: ImMsgRow): boolean {
+    return msg.msgType == "voip" && !msg.revoked && (msg.voipMediaType == "audio" || msg.voipMediaType == "video");
+  }
+
+  private voipStatusTextOf(msg: ImMsgRow): string {
+    if (msg.msgType != "voip" || msg.voipCallId.length == 0 || msg.revoked || this.view.session.convType.value != 1 || !this.view.session.isChatCurrent()) return "";
+    const key = getVoipChatEndKey(this.view.session.convId.value, msg.voipCallId);
+    return key.length > 0 ? t(key) : "";
+  }
+
+  private appendVoipEndText(msg: ImMsgRow, text: string): string {
+    const statusText = this.voipStatusTextOf(msg);
+    return statusText.length > 0 ? `${text} · ${statusText}` : text;
+  }
+
+  sysText(msg: ImMsgRow, _tick: number): string {
+    if (msg.revoked) {
+      // 管理员撤他人消息：senderId 不是我但 revokeById 是我 ⇒ 也算「你撤回了一条消息」
+      const revokedByMe = this.isMine(msg) || (this.view.session.myUserId.value.length > 0 && msg.revokeById == this.view.session.myUserId.value);
+      if (revokedByMe) {
+        return t("Mobile.Message.msgRevokedByMe");
+      }
+      // 群聊带撤回人署名「XXX 撤回了一条消息」：解析得出名字才署名；解析不出
+      // （操作人已退群且发送者名缺失）维持「对方撤回了一条消息」，单聊也维持原文案
+      if (this.view.session.isGroupLike.value) {
+        const name = this.revokeOperatorNameOf(msg, _tick);
+        if (name.length > 0) {
+          const params = new Map<string, string | number>();
+          params.set("name", name);
+          return translateFn("Mobile.Message.msgRevokedByName", toI18nParams(params), "");
+        }
+      }
+      return t("Mobile.Message.msgRevokedByPeer");
+    }
+    // 系统消息（会话事件）：居中灰字条文案。撤回判定在前——被撤回的系统消息
+    // 显示撤回文案（对齐 PC：system 分支排在 revoked 之后）
+    if (msg.msgType == "system") {
+      return this.sysMsgTextOf(msg);
+    }
+    return this.appendVoipEndText(msg, msg.digest);
+  }
+
+  /**
+   * 消息外层 class：定位高亮（引用详情跳回）优先。
+   * 被 pin 的淡黄底在行节点上（见 rowCls / chat-row--pinned）。
+   * ★仅模板调用（模板绑定不受 UTS「先定义后使用」约束）。
+   */
+  msgRowClass(msg: ImMsgRow): string {
+    let cls = "";
+    if (this.view.timeline.highlightId.value == msg.msgId) {
+      cls = "chat-msg--flash";
+    }
+    // 进页定位遮蔽期：叠加 veiled（仅视觉隐藏，布局参与 scroll-into-view 定位）
+    if (this.view.timeline.listSettled.value != true) {
+      cls = cls.length > 0 ? `${cls} chat-msg--veiled` : "chat-msg--veiled";
+    }
+    return cls;
+  }
+
+  /**
+   * 消息行节点 class：我方行翻转主轴 + 被 pin 的消息行铺淡黄底（全员可见标识）。
+   * ★淡黄底挂行本体（chat-row）而非外层 chat-msg——外层会把 chat-row 的
+   * margin-bottom（18px 行距空白）一起铺底，黄块比行内容高一截；行本体
+   * 染色严格贴 [头像][气泡列] 内容。
+   * ★仅模板调用（模板绑定不受 UTS「先定义后使用」约束）。
+   */
+  rowCls(msg: ImMsgRow): string {
+    let cls = this.isMine(msg) ? "chat-row--mine" : "";
+    if (this.view.messageActions.pinInfoOf(msg) != null) {
+      cls = cls.length > 0 ? `${cls} chat-row--pinned` : "chat-row--pinned";
+    }
+    return cls;
+  }
+
+  /** 附件是 markdown 文档：URL 以 .md/.markdown 结尾（去 query/hash、忽略大小写）或 mime 为 text/markdown。 */
+  isMarkdownAtt(att: ImMsgAtt): boolean {
+    if (att.mime.toLowerCase() == "text/markdown") {
+      return true;
+    }
+    const url = att.url;
+    if (url.length == 0) {
+      return false;
+    }
+    let path = url;
+    const hashAt = path.indexOf("#");
+    if (hashAt >= 0) {
+      path = path.substring(0, hashAt);
+    }
+    const queryAt = path.indexOf("?");
+    if (queryAt >= 0) {
+      path = path.substring(0, queryAt);
+    }
+    const lower = path.toLowerCase();
+    return lower.endsWith(".md") || lower.endsWith(".markdown");
+  }
+
+  /** md 卡片标题：优先附件 fileName；否则取 URL basename（去 query/hash，比整串裸链友好）。 */
+  mdAttTitle(att: ImMsgAtt): string {
+    if (att.fileName.length > 0) {
+      return att.fileName;
+    }
+    let path = att.url;
+    const hashAt = path.indexOf("#");
+    if (hashAt >= 0) {
+      path = path.substring(0, hashAt);
+    }
+    const queryAt = path.indexOf("?");
+    if (queryAt >= 0) {
+      path = path.substring(0, queryAt);
+    }
+    const slashAt = path.lastIndexOf("/");
+    const name = slashAt >= 0 ? path.substring(slashAt + 1) : path;
+    return name.length > 0 ? name : att.url;
+  }
+
+  /** 提取链接的域名（无协议时原样截到首个 / 前止）。 */
+  hostOf(url: string): string {
+    const marker = "://";
+    const at = url.indexOf(marker);
+    let rest = at >= 0 ? url.substring(at + marker.length) : url;
+    const slash = rest.indexOf("/");
+    if (slash >= 0) {
+      rest = rest.substring(0, slash);
+    }
+    return rest;
+  }
+
+  /** 纯链接文本消息（整条就是一个 URL、无空格）：按微信同款蓝色链接字渲染。 */
+  isUrlMsg(msg: ImMsgRow): boolean {
+    if (msg.msgType != "text") {
+      return false;
+    }
+    const text = msg.bodyText.trim();
+    return (
+      (text.indexOf("http://") == 0 || text.indexOf("https://") == 0) &&
+      text.indexOf(" ") < 0
+    );
+  }
+
+  /** 引用块预览文案：撤回 > 图片 > 语音 > 视频 > 正文，兜底按文件（微信同款）。 */
+  quotePreview(msg: ImMsgRow): string {
+    if (msg.replyRevoked) {
+      return t("Mobile.Message.quoteRevoked");
+    }
+    if (msg.replyIsImage) {
+      return t("Mobile.Message.quoteImage");
+    }
+    if (msg.replyIsAudio) {
+      return t("Mobile.Message.previewAudio");
+    }
+    if (msg.replyIsVideo) {
+      return t("Mobile.Message.previewVideo");
+    }
+    if (msg.replyText.length > 0) {
+      return msg.replyText;
+    }
+    return t("Mobile.Message.quoteFile");
+  }
+
+  /** 气泡正文样式：我方白字；纯链接消息用链接蓝（我方气泡内用浅一档保对比度）。 */
+  textClassOf(msg: ImMsgRow): string {
+    if (this.isMine(msg)) {
+      return this.isUrlMsg(msg) ? "chat-bubble__text--link-mine" : "chat-bubble__text--mine";
+    }
+    return this.isUrlMsg(msg) ? "chat-bubble__text--link" : "";
+  }
+
+  /** 纯文本气泡显示文案：CommonMark 反斜杠转义还原（对齐 PC IM web 的 marked 口径，
+   *  后端日志类正文满篇转义方括号不再裸显反斜杠）。★仅显示层——发送/编辑/复制/引用
+   *  预览等保真场景仍读 msg.bodyText 原文。 */
+  displayBodyOf(msg: ImMsgRow): string {
+    return this.appendVoipEndText(msg, unescapeMarkdownEscapes(msg.bodyText));
+  }
+
+  // Android 模板需要当前组件内的具名函数，避免将导入函数编译为原生渲染参数。
+  lineClassOf(line: ImRichLine, mine: boolean): string {
+    return richLineClass(line, mine);
+  }
+
+  segClassOf(segment: ImSeg, mine: boolean, lineKind: string): string {
+    return richSegmentClass(segment, mine, lineKind);
+  }
+
+  applyRichToRow(row: ImMsgRow): void {
+    applyChatRichText(row, this.view.session.members.value);
+  }
+
+  /** 成员列表到位后：已渲染消息的提及高亮需要重建（richNeeded 依赖成员 token）。 */
+  rebuildRichAll(): void {
+    const rows = this.view.timeline.messages.value;
+    for (let i = 0; i < rows.length; i++) {
+      if (rows[i].msgType == "text") {
+        this.applyRichToRow(rows[i]);
+      }
+    }
+  }
+
+  /** MessageDto → 行（历史接口按 seq 降序返回，这里只做单行解析）。 */
+  /** reactions 快照（MessageDto.reactions / WS 3008 / REST 响应同构）→ 渲染模型数组。 */
+  readonly mergePreviewTextOf = (msgType: string, text: string): string => {
+    if (text.length > 0) {
+      return text;
+    }
+    if (msgType == "image") {
+      return t("Mobile.Message.quoteImage");
+    }
+    if (msgType == "audio") {
+      return t("Mobile.Message.previewAudio");
+    }
+    if (msgType == "video") {
+      return t("Mobile.Message.previewVideo");
+    }
+    return t("Mobile.Message.quoteFile");
+  };
+
+  readMsgRow(obj: UTSJSONObject): ImMsgRow {
+    const row = decodeMessageRecord(obj, this.view.session.members.value, this.mergePreviewTextOf);
+    // 语音转文字缓存恢复（会话级内存缓存；行被刷新/WS 整行替换时补回，离开页面即失）。
+    // 收起过的行（chatAsrHidden）恢复为 4=已转写已收起，不回弹文本
+    const cachedAsr = this.view.media.chatAsrTextCache.get(row.msgId);
+    if (cachedAsr != null && cachedAsr.length > 0) {
+      const hiddenRaw = this.view.media.chatAsrHidden.get(row.msgId);
+      row.audioAsrState = hiddenRaw == true ? 4 : 2;
+      row.audioAsrText = cachedAsr;
+    }
+    row.voipStatusText = this.voipStatusTextOf(row);
+    return row;
+  }
+
+  // ===== 长按操作 / 已读状态 共用判定 =====
+
+  /** 已被服务端确认的行（本地占位/发送中行 msgId 以 local- 开头，无服务端身份，不可 Pin/编辑/撤回/查已读）。 */
+  isConfirmedRow(msg: ImMsgRow): boolean {
+    return msg.msgId.indexOf("local-") != 0;
+  }
+
+  watchVoipState(): void {
+    watch(voipRevision, (): void => {
+      const rows = this.view.timeline.messages.value;
+      let changed = false;
+      for (let i = 0; i < rows.length; i++) {
+        if (rows[i].msgType != "voip") continue;
+        const next = this.voipStatusTextOf(rows[i]);
+        if (rows[i].voipStatusText != next) {
+          rows[i].voipStatusText = next;
+          changed = true;
+        }
+      }
+      if (changed) this.view.timeline.messages.value = rows.slice();
+    });
+  }
+
+  // ===== 智能体「处理中」转钟驱动（对齐 PC 1.6s/圈；App 端 CSS animation 不可靠，
+  // 用 transition 自转——spin-loading 同款：角度单调递增 + linear transition，
+  // 每 tick 转 4 圈把 JS→原生桥频率降为 1/4）。deg 经模板参数传入建立响应依赖（readInfoTick 同款）。 =====
+  private readonly AGENT_CLOCK_PERIOD_MS: number = 1600;
+
+  private readonly AGENT_CLOCK_CYCLES_PER_TICK: number = 4;
+
+  readonly agentClockDeg = ref<number>(0);
+
+  private agentClockTimer = 0;
+
+  private agentClockStartTimer = 0;
+
+  /** 处理中钟面 inline style：transform + 本次过渡时长（property/timing-function 落在类上）。 */
+  agentClockStyle(deg: number): string {
+    return `transform: rotate(${deg}deg);transition-duration: ${this.AGENT_CLOCK_PERIOD_MS * this.AGENT_CLOCK_CYCLES_PER_TICK}ms;`;
+  }
+
+  clearAgentClockTimers(): void {
+    if (this.agentClockTimer != 0) {
+      clearInterval(this.agentClockTimer);
+      this.agentClockTimer = 0;
+    }
+    if (this.agentClockStartTimer != 0) {
+      clearTimeout(this.agentClockStartTimer);
+      this.agentClockStartTimer = 0;
+    }
+  }
+
+  /** 是否有「处理中」行（真实 3006 状态 ∨ 单聊合成思考标记 agentP2pMark==1）：依赖 messages
+      整表重赋值（明细变更均伴随 mergeSyncedMessages/scheduleChatMediaRefresh；合成标记由
+      recomputeAgentP2pMarks 写行字段，同样借整表重建上屏——合成转钟挂同一套旋转定时器）。 */
+  private readonly anyAgentProcessing = computed((): boolean => {
+    const rows = this.view.timeline.messages.value;
+    for (let i = 0; i < rows.length; i++) {
+      if (rows[i].agentStatus == IM_AGENT_STATUS_PROCESSING) {
+        return true;
+      }
+      if (rows[i].agentP2pMark == 1) {
+        return true;
+      }
+    }
+    return false;
+  });
+
+  watchAgentClock(): void {
+    watch(
+      (): boolean => this.anyAgentProcessing.value,
+      (on: boolean) => {
+        this.clearAgentClockTimers();
+        if (on != true) {
+          return;
+        }
+        this.agentClockDeg.value = 0;
+        // 等节点就绪后先抬到整 tick 角度再起 interval（首帧 transition 才会转起来——spin-loading 同款）
+        this.agentClockStartTimer = setTimeout(() => {
+          this.agentClockStartTimer = 0;
+          this.agentClockDeg.value = 360 * this.AGENT_CLOCK_CYCLES_PER_TICK;
+          this.agentClockTimer = setInterval(() => {
+            this.agentClockDeg.value = this.agentClockDeg.value + 360 * this.AGENT_CLOCK_CYCLES_PER_TICK;
+          }, this.AGENT_CLOCK_PERIOD_MS * this.AGENT_CLOCK_CYCLES_PER_TICK);
+        }, 50);
+      },
+      { immediate: true },
+    );
+  }
+
+  /**
+   * 气泡 class：我方右贴（微信式）。★不再挂按压底色（点内容不闪，见上按压态头注）。
+   * ★字符串返回（真机对象语法 :class 不响应式更新，同行内灰角标教训）。
+   */
+  bubbleCls(msg: ImMsgRow): string {
+    let cls = this.isMine(msg) ? "chat-bubble--mine" : "";
+    if (msg.cardTodo) {
+      cls = cls.length > 0 ? cls + " chat-bubble--todo" : "chat-bubble--todo";
+    }
+    // 会议邀请卡自带白底描边（飞书同款），气泡退成透明容器，不再套灰底。
+    if (msg.msgType == "meeting_invite" && msg.meetingRoom.length > 0) {
+      cls = cls.length > 0 ? cls + " chat-bubble--meeting" : "chat-bubble--meeting";
+    }
+    return cls;
+  }
+
+  private isSameChatDay(a: Date, b: Date): boolean {
+    return a.getFullYear() == b.getFullYear() && a.getMonth() == b.getMonth() && a.getDate() == b.getDate();
+  }
+
+  private pad2(v: number): string {
+    return v < 10 ? `0${v}` : `${v}`;
+  }
+
+  /** 点消息内容展开的时间：今天 HH:mm:ss / 昨天 / 同年 M月D日 / 跨年带年（对齐列表页 formatConvTime 格式，带秒）。 */
+  formatMsgTime(ts: number): string {
+    if (ts <= 0) {
+      return "";
+    }
+    const date = new Date(ts);
+    const hms = this.pad2(date.getHours()) + ":" + this.pad2(date.getMinutes()) + ":" + this.pad2(date.getSeconds());
+    const now = new Date();
+    if (this.isSameChatDay(date, now)) {
+      return hms;
+    }
+    const yesterday = new Date(now.getTime() - 86400000);
+    if (this.isSameChatDay(date, yesterday)) {
+      return t("Mobile.Message.yesterday") + " " + hms;
+    }
+    if (date.getFullYear() == now.getFullYear()) {
+      return `${date.getMonth() + 1}月${date.getDate()}日 ${hms}`;
+    }
+    return `${date.getFullYear()}年${date.getMonth() + 1}月${date.getDate()}日 ${hms}`;
+  }
+
+  /** 时间分割线阈值：飞书同款 5 分钟。 */
+  private readonly TIME_DIVIDER_GAP_MS = 5 * 60 * 1000;
+
+  /** 时间分割线文案（飞书式分级，不带秒）：今天 HH:mm / 昨天 / 7 天内周X / 同年 M月D日 / 跨年带年。 */
+  private formatDividerTime(ts: number): string {
+    const date = new Date(ts);
+    const hm = this.pad2(date.getHours()) + ":" + this.pad2(date.getMinutes());
+    const now = new Date();
+    if (this.isSameChatDay(date, now)) {
+      return hm;
+    }
+    const yesterday = new Date(now.getTime() - 86400000);
+    if (this.isSameChatDay(date, yesterday)) {
+      return t("Mobile.Message.yesterday") + " " + hm;
+    }
+    if (now.getTime() - ts < 7 * 86400000) {
+      return t(`Mobile.Message.weekday${date.getDay()}`) + " " + hm;
+    }
+    if (date.getFullYear() == now.getFullYear()) {
+      return `${date.getMonth() + 1}月${date.getDate()}日 ${hm}`;
+    }
+    return `${date.getFullYear()}年${date.getMonth() + 1}月${date.getDate()}日 ${hm}`;
+  }
+
+  /** 行首时间分割线：首条 / 跨天 / 与上一条间隔超 5 分钟才出（上一条时间未知时保守出线锚定）。 */
+  dividerTimeOf(index: number): string {
+    const rows = this.view.timeline.messages.value;
+    if (index < 0 || index >= rows.length) {
+      return "";
+    }
+    const cur = rows[index];
+    if (cur.sendTime <= 0) {
+      return "";
+    }
+    if (index > 0) {
+      const prev = rows[index - 1];
+      if (prev.sendTime > 0) {
+        const sameDay = this.isSameChatDay(new Date(prev.sendTime), new Date(cur.sendTime));
+        if (sameDay && cur.sendTime - prev.sendTime <= this.TIME_DIVIDER_GAP_MS) {
+          return "";
+        }
+      }
+    }
+    return this.formatDividerTime(cur.sendTime);
+  }
+}

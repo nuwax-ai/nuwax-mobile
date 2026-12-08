@@ -1,10 +1,12 @@
-import { readFile, writeFile, mkdir, copyFile, cp, realpath } from 'node:fs/promises';
-import { resolve, relative, sep } from 'node:path';
+import { readFile, writeFile, mkdir, copyFile, cp, realpath, stat } from 'node:fs/promises';
+import { spawnSync } from 'node:child_process';
+import { delimiter, dirname, resolve, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import JSON5 from 'json5';
 import { build } from 'esbuild';
 import { prepareVoipMedia } from './prepare-voip-media.mjs';
 import { pinVoiceQaBridge, stageVoiceQa, verifyVoiceQaTarget, wireMeetingTaskReturn } from './voip-native/harmony-voice-qa/stage.mjs';
+import { stageMeetingNativeAudio } from './meeting-native/harmony-audio/stage.mjs';
 
 function prepareEntryAbility(source) {
   const marker = '// nuwax-voip-entry-hook';
@@ -39,24 +41,37 @@ function prepareEntryAbility(source) {
 
 const root = await realpath(fileURLToPath(new URL('../', import.meta.url)));
 const project = await realpath(resolve(process.argv[2] ?? `${root}/unpackage/dist/dev/app-harmony`));
-if (!['out', 'unpackage'].some(dir => relative(root, project).startsWith(dir + sep))) {
+let distribution = project === resolve(root, 'unpackage/dist/build/app-harmony');
+if (!distribution) {
   const launchFile = await readFile(resolve(root, '.hbuilderx/launch.json'), 'utf8').catch(error => {
     if (error.code === 'ENOENT') return '{}';
     throw error;
   });
   const configuredPaths = (JSON5.parse(launchFile).configurations ?? [])
     .filter(config => config.type === 'uni-app:app-harmony')
-    .flatMap(config => [config.distPathDev, config.distPathBuild])
-    .filter(value => typeof value === 'string' && value.length > 0);
-  const outputPaths = await Promise.all(configuredPaths.map(path => realpath(resolve(root, path)).catch(error => {
-    if (error.code === 'ENOENT') return null;
-    throw error;
+    .flatMap(config => ['distPathDev', 'distPathBuild'].map(key => ({ key, path: config[key] })))
+    .filter(output => typeof output.path === 'string' && output.path.length > 0);
+  const outputPaths = await Promise.all(configuredPaths.map(async output => ({
+    key: output.key, path: await realpath(resolve(root, output.path)).catch(error => {
+      if (error.code === 'ENOENT') return null;
+      throw error;
+    }),
   })));
-  if (!outputPaths.includes(project)) {
+  const matched = outputPaths.filter(output => output.path === project);
+  distribution = matched.some(output => output.key === 'distPathBuild');
+  if (!matched.length && !['out', 'unpackage'].some(dir => relative(root, project).startsWith(dir + sep))) {
     throw new Error('[voip] 鸿蒙工程必须位于当前项目的构建目录，或由 .hbuilderx/launch.json 的 distPathDev / distPathBuild 指定');
   }
 }
 const voiceQaLibrary = process.env.NUWAX_HARMONY_VOICE_LIBRARY;
+const meetingAudioEnabled = (!voiceQaLibrary && distribution) || process.env.NUWAX_HARMONY_NATIVE_MEETING_AUDIO === '1';
+const meetingAudioLibrary = resolve(root, process.env.NUWAX_HARMONY_RTC_LIBRARY ||
+  'out/harmony-native-audio-rtc/libnuwax_harmony_rtc.so');
+if (meetingAudioEnabled && !(await stat(meetingAudioLibrary).catch(() => null))?.isFile()) {
+  throw new Error(`[meeting] 找不到鸿蒙 RTC 库 ${meetingAudioLibrary}。` +
+    '请先运行 pnpm meeting:harmony:audio:fetch 按 harmony-rtc.lock.json 拉取已验证的库（或把已验证的库放入该路径），再重新打包。' +
+    '只有需要重新构建库本身时才运行 pnpm meeting:harmony:audio:build（依赖 OpenHarmony SIG Go 工具链）。');
+}
 if (voiceQaLibrary) await verifyVoiceQaTarget(root, project);
 const entry = `${project}/entry/src/main`;
 const modulePath = `${entry}/module.json5`;
@@ -70,6 +85,9 @@ const abilitySource = (await readFile(abilityPath, 'utf8')).replace(
 const preparedAbility = wireMeetingTaskReturn(prepareEntryAbility(abilitySource));
 if (!voiceQaLibrary && preparedAbility.includes('VoipBridge.nativeVoiceStart = HarmonyNativeVoice.start')) {
   throw new Error('Generated QA output contains native voice. Supply NUWAX_HARMONY_VOICE_LIBRARY or regenerate the standard project.');
+}
+if (!meetingAudioEnabled && preparedAbility.includes('MeetingNativeAudio.nativeStart = HarmonyMeetingAudio.start')) {
+  throw new Error('Generated output contains native meeting audio. Enable it with its RTC library or regenerate the standard project.');
 }
 const receiverOwners = config.module.abilities.filter(value => value.name !== 'EntryAbility' && value.skills?.some(skill => skill.actions?.includes('action.ohos.push.listener')));
 if (receiverOwners.length) throw new Error('Native push listener already belongs to another Ability; reconcile it before building');
@@ -148,6 +166,21 @@ for (const locale of ['base', 'en_US', 'zh_CN', 'zh_TW', 'zh_HK']) {
 if (voiceQaLibrary) {
   await stageVoiceQa(project, resolve(voiceQaLibrary), abilityPath, preparedAbility);
 } else await writeFile(abilityPath, preparedAbility);
+if (meetingAudioEnabled) {
+  const stagedAbility = await readFile(abilityPath, 'utf8');
+  await stageMeetingNativeAudio(project, meetingAudioLibrary, abilityPath, stagedAbility);
+  // HBuilderX can run ohpm before this hook adds the Entry dependency on a clean export.
+  if (distribution && !(await stat(`${project}/entry/oh_modules/libnuwax_harmony_rtc.so/index.d.ts`).catch(() => null))?.isFile()) {
+    const studio = process.env.DEVECO_HOME || '/Applications/DevEco-Studio.app/Contents';
+    const ohpm = resolve(studio, 'tools/ohpm/bin/ohpm');
+    const install = spawnSync(ohpm, ['install', '--all'], {
+      cwd: project, stdio: 'inherit', env: { ...process.env, PATH: dirname(process.execPath) + delimiter + (process.env.PATH || '') },
+    });
+    if (install.error) throw install.error;
+    if (install.status !== 0) throw new Error('[meeting] ohpm 安装鸿蒙 RTC 依赖失败');
+  }
+  console.log('[meeting] 已装入鸿蒙会议原生音频库 libnuwax_harmony_rtc.so');
+}
 const meeting = `${entry}/resources/rawfile/nuwax-meeting`;
 await mkdir(meeting, { recursive: true });
 await build({

@@ -1,38 +1,36 @@
 <template>
   <view id="main-common-tab-bar" class="common-tab-bar" :style="coverStyle">
   <uni-tab-bar class="common-tab-bar__items" style="padding-bottom: 0px; border-top-width: 0px;">
-    <uni-tab-item v-for="(item, index) in items" :key="item.path">
-      <!-- 插槽全尺寸 wrapper：**切换由本层自己落定**（touchend 主通道 + click 兜底，
-           见 activateTabAt），不再依赖 click 冒泡到 item 根由 uni-tab 派发 change——
-           那是唯一一条切页通道，一旦原生 click 没合成 / change 没派发（Android 下拉
-           回弹后偶发），整块 tabbar 就完全失灵（点击无反应、文案高亮不变），而列表行
-           因为走 touchend 主通道照常可点。加 touch 三路后与行点按同构。
-           不加 .stop：事件继续冒泡给 item 根，uni-tab 内部同索引守卫会吞掉重复切换。 -->
-      <view
-        class="common-tab-bar__hit"
-        @touchstart="handleTabTouchStart(index, $event)"
-        @touchend="handleTabTouchEnd(index, $event)"
-        @touchcancel="handleTabTouchCancel(index)"
-        @click="handleTabClick(index)"
-      >
-        <text class="common-tab-bar__label" :class="{ 'common-tab-bar__label--active': item.path == props.activePath }">{{ t(item.key) }}</text>
-        <view v-if="badgeCount(item) > 0" class="common-tab-bar__badge" :style="badgeOffsetStyle(item)">
-          <text class="common-tab-bar__badge-text">{{ badgeText(item) }}</text>
-        </view>
+    <!-- 底栏直接通过路径切换，避免合成 click 再走一条原生选项卡切换链路。 -->
+    <view
+      v-for="item in items"
+      :key="item.path"
+      class="common-tab-bar__hit"
+      @touchstart="handleTabTouchStart(item.path, $event)"
+      @touchend="handleTabTouchEnd(item.path, $event)"
+      @touchcancel="handleTabTouchCancel(item.path)"
+      @click="handleTabClick(item.path)"
+    >
+      <text class="common-tab-bar__label" :class="{ 'common-tab-bar__label--active': item.path == props.activePath }">{{ t(item.key) }}</text>
+      <view v-if="badgeCount(item) > 0" class="common-tab-bar__badge" :style="badgeOffsetStyle(item)">
+        <text class="common-tab-bar__badge-text">{{ badgeText(item) }}</text>
       </view>
-    </uni-tab-item>
+    </view>
   </uni-tab-bar>
   <view class="common-tab-bar__safe-area" :style="safeAreaStyle" />
   </view>
 </template>
 
 <script setup lang="uts">
-  import { computed } from "vue";
-  import { mainTabBarCovered, selectMainTab, visibleMainTabPaths } from "@/utils/mainTabNavigation";
+  import { computed, onUnmounted, watch } from "vue";
+  import { mainTabActivePath, mainTabPageVisible, mainTabBarCovered, selectMainTab, visibleMainTabPaths } from "@/utils/mainTabNavigation";
   import { emptyI18nParams, t as translateFn } from "@/utils/i18n";
   import { systemMessageUnreadCount } from "@/utils/notificationBadge";
   import { imTabBadgeCount, unionRecordTabBadgeCount } from "@/utils/imUnreadBadge";
   import { dispatchMainTabRetap } from "@/hooks/useMainTabLifecycle";
+  import { appForegroundRevision, isAppInBackground } from "@/utils/appLifecycle";
+  import { finishDiagnosticTabResponse, startDiagnosticTabResponse } from "@/utils/diagnostics/index";
+  import { mainTabBarSpacerHeight } from "@/utils/mainTabBarMetrics";
 
   type CommonTabItem = { path: string; key: string };
 
@@ -57,7 +55,7 @@
   });
 
   // 用路由标识选中项，高亮和角标不依赖视觉序号。
-  const props = defineProps<{ activePath: string; bottomInset: number; stageStyle: string }>();
+  const props = defineProps<{ activePath: string; bottomInset: number; stageStyle: string; canActivate: () => boolean }>();
   const t = (key: string): string => translateFn(key, emptyI18nParams(), "");
   const badgeCount = (item: CommonTabItem): number => {
     // 伙伴：会话未读；智联录：待我处理的好友申请数；我的：系统消息未读。
@@ -86,118 +84,156 @@
     const covered = mainTabBarCovered.value ? "height: 0px; visibility: hidden;" : "";
     return covered + props.stageStyle;
   });
-  // #ifdef APP-IOS || APP-HARMONY
-  /**
-   * iOS / 鸿蒙视觉对齐飞书：文字在 50px 内容区垂直居中，底部会多出 (50 − 24) / 2 = 13px
-   * 留白，整条 tabbar 因此比飞书高 13px。只从底部垫片里扣掉这段（tabbar 整体下移，
-   * 50px 内容区与点击热区不变，白底仍铺到屏幕底）。
-   */
-  const CONTENT_BOTTOM_TRIM_PX = 13;
-  // #endif
-
-  // #ifdef APP-ANDROID
-  /**
-   * 部分 Android 机型（全面屏手势）getWindowInfo().safeAreaInsets.bottom 实测为 0，
-   * 但屏幕底部实际有手势条，tabbar 会直接贴底。实测为 0 时给一个最小垫片兜底；
-   * 能读到真值（三键导航等）时仍用真值，不多加。
-   */
-  const ANDROID_MIN_BOTTOM_INSET_PX = 16;
-  // #endif
-
   const safeAreaStyle = computed((): string => {
-    // #ifdef APP-IOS || APP-HARMONY
-    return `height: ${Math.max(0, props.bottomInset - CONTENT_BOTTOM_TRIM_PX)}px;`;
-    // #endif
-    // #ifdef APP-ANDROID
-    return `height: ${Math.max(props.bottomInset, ANDROID_MIN_BOTTOM_INSET_PX)}px;`;
+    // 垫片口径统一收在 utils/mainTabBarMetrics.uts：uni-tab-content 非激活面板要把
+    // bottom 精确压到底栏上沿，两边必须用同一套算法（含 iOS/鸿蒙的 13px 留白扣减
+    // 与 Android 的最小垫片兜底）。
+    // #ifdef APP
+    return `height: ${mainTabBarSpacerHeight(props.bottomInset)}px;`;
     // #endif
     // #ifndef APP
     return "";
     // #endif
   });
 
-  // ===== 双击「伙伴」tab 定位首条未读 =====
   const MESSAGE_TAB_PATH = "/pages/message/message";
   const RETAP_WINDOW_MS = 300;
-  let lastMessageTabTapMs = 0;
-
-  // ===== 轻点判定（触摸主通道 + 合成 click 兜底）=====
-  /** 静止点按的位移阈值（px）：下拉/横滑的抬手位移必超它，不会被当成点按。 */
+  const RETAP_MIN_INTERVAL_MS = 60;
+  const TAB_SWITCH_INTERVAL_MS = 80;
   const TAB_TAP_SLOP_PX = 12;
-  /** click 去重窗：touchend 已派发后，同一次手势紧随合成的 click 一律吞掉。 */
   const TAB_CLICK_DEDUPE_MS = 500;
-  /** 各项的起手坐标/是否已记录（下标与 items 对齐）。 */
-  const tabTapStartX: Array<number> = [0, 0, 0, 0];
-  const tabTapStartY: Array<number> = [0, 0, 0, 0];
-  const tabTapArmed: Array<boolean> = [false, false, false, false];
-  /** 最近一次 touchend 主通道派发时刻（供 click 兜底去重）。
-   *  ★不复用 utils/reliableTap 的 ReliableTap：它的 500ms 防重窗连「双击伙伴定位
-   *    首条未读」的第二下（间隔 ~300ms 的 touchend）也一起吞；这里把去重只放在
-   *    click 通道，两下抬手都能正常派发。 */
-  let tabTouchEndedAt = 0;
 
-  /** 落定点击结果（切换 + 已激活项的重按语义）。切换**由本层直接写状态**，
-   *  不再依赖 uni-tab 的 change 派发（见模板注释：那条通道偶发断掉会让整块 tabbar 失灵）。 */
-  function activateTabAt(index: number): void {
-    const list = items.value;
-    if (index < 0 || index >= list.length) return;
-    const path = list[index].path;
-    if (path == MESSAGE_TAB_PATH) {
-      const now = Date.now();
-      if (lastMessageTabTapMs > 0 && now - lastMessageTabTapMs <= RETAP_WINDOW_MS) {
-        // 触发即清零：三连击只定位一次
-        lastMessageTabTapMs = 0;
-        dispatchMainTabRetap(MESSAGE_TAB_PATH);
-      } else {
-        lastMessageTabTapMs = now;
-      }
-    }
-    const target = visibleMainTabPaths().indexOf(path);
-    if (target >= 0) selectMainTab(target);
+  type PendingTabSwitch = {
+    path: string;
+    from: string;
+    requestedAt: number;
+    coalesced: number;
+  };
+  let pendingSwitch: PendingTabSwitch | null = null;
+  let switchTimer = 0;
+  let lastSwitchAt = 0;
+  let lastMessageTabTapMs = 0;
+  let touchPath = "";
+  let touchStartX = 0;
+  let touchStartY = 0;
+  const touchEndedAt = new Map<string, number>();
+
+  function canActivateTab(): boolean {
+    return mainTabPageVisible.value && !mainTabBarCovered.value && !isAppInBackground() && props.canActivate();
   }
 
-  function handleTabTouchStart(index: number, eventValue: Any): void {
-    if (index < 0 || index >= tabTapArmed.length) return;
-    const e = eventValue as UniTouchEvent;
-    // touches 优先、changedTouches 兜底（部分运行时的 touchstart touches 可能为空）
-    if (e.touches.length > 0) {
-      tabTapStartX[index] = e.touches[0].clientX;
-      tabTapStartY[index] = e.touches[0].clientY;
-      tabTapArmed[index] = true;
+  function clearPendingSwitch(): void {
+    if (switchTimer != 0) clearTimeout(switchTimer);
+    switchTimer = 0;
+    pendingSwitch = null;
+  }
+
+  function resetTabInput(): void {
+    clearPendingSwitch();
+    lastMessageTabTapMs = 0;
+    lastSwitchAt = 0;
+    touchPath = "";
+    touchEndedAt.clear();
+  }
+
+  function applyTabSwitch(request: PendingTabSwitch): void {
+    if (!canActivateTab() || request.from != mainTabActivePath.value) return;
+    const target = visibleMainTabPaths().indexOf(request.path);
+    if (target < 0) return;
+    const handlerStartedAt = startDiagnosticTabResponse();
+    lastSwitchAt = Date.now();
+    if (request.path == MESSAGE_TAB_PATH) lastMessageTabTapMs = request.requestedAt;
+    selectMainTab(target);
+    finishDiagnosticTabResponse(handlerStartedAt > 0 ? request.requestedAt : 0, request.from, request.path,
+      (): string => mainTabActivePath.value, handlerStartedAt, request.coalesced);
+  }
+
+  function flushPendingSwitch(): void {
+    const request = pendingSwitch;
+    clearPendingSwitch();
+    if (request != null) applyTabSwitch(request);
+  }
+
+  function retapMessageTab(now: number): void {
+    const elapsed = now - lastMessageTabTapMs;
+    if (lastMessageTabTapMs == 0 || elapsed > RETAP_WINDOW_MS || elapsed < 0) {
+      lastMessageTabTapMs = now;
       return;
     }
-    if (e.changedTouches != null && e.changedTouches.length > 0) {
-      tabTapStartX[index] = e.changedTouches[0].clientX;
-      tabTapStartY[index] = e.changedTouches[0].clientY;
-      tabTapArmed[index] = true;
+    if (elapsed < RETAP_MIN_INTERVAL_MS) return;
+    lastMessageTabTapMs = 0;
+    const startedAt = startDiagnosticTabResponse();
+    dispatchMainTabRetap(MESSAGE_TAB_PATH);
+    finishDiagnosticTabResponse(startedAt, MESSAGE_TAB_PATH, MESSAGE_TAB_PATH, (): string => mainTabActivePath.value);
+  }
+
+  function activateTab(path: string): void {
+    if (!canActivateTab() || visibleMainTabPaths().indexOf(path) < 0) return;
+    const from = mainTabActivePath.value;
+    const now = Date.now();
+    if (path == from) {
+      clearPendingSwitch();
+      if (path == MESSAGE_TAB_PATH) retapMessageTab(now);
+      return;
     }
+
+    lastMessageTabTapMs = 0;
+    const elapsed = now - lastSwitchAt;
+    const delay = lastSwitchAt == 0 || elapsed < 0 ? 0 : TAB_SWITCH_INTERVAL_MS - elapsed;
+    const previous = pendingSwitch;
+    pendingSwitch = {
+      path, from, requestedAt: now,
+      coalesced: previous != null && previous.from == from ? previous.coalesced + 1 : 0,
+    } as PendingTabSwitch;
+    // 首次切换立即响应，密集输入只保留最后一次意图。
+    if (delay <= 0) flushPendingSwitch();
+    else if (switchTimer == 0) switchTimer = setTimeout((): void => { flushPendingSwitch(); }, delay);
   }
 
-  /** 触摸主通道：静止点按即落定（与列表行同款「抬手派发」，click 只作兜底）。 */
-  function handleTabTouchEnd(index: number, eventValue: Any): void {
-    if (index < 0 || index >= tabTapArmed.length || !tabTapArmed[index]) return;
-    tabTapArmed[index] = false;
+  // 模板边界 $event 为 Any（UTS error17），进入后再 as UniTouchEvent。
+  function handleTabTouchStart(path: string, eventValue: Any): void {
+    touchPath = "";
     const e = eventValue as UniTouchEvent;
-    if (e.changedTouches == null || e.changedTouches.length == 0) return;
-    const tc = e.changedTouches[0];
-    if (Math.abs(tc.clientX - tabTapStartX[index]) > TAB_TAP_SLOP_PX) return;
-    if (Math.abs(tc.clientY - tabTapStartY[index]) > TAB_TAP_SLOP_PX) return;
-    tabTouchEndedAt = Date.now();
-    activateTabAt(index);
+    const touches = e.touches.length > 0 ? e.touches : e.changedTouches;
+    if (touches == null || touches.length != 1) return;
+    const touch = touches[0];
+    touchPath = path;
+    touchStartX = touch.clientX;
+    touchStartY = touch.clientY;
   }
 
-  /** 取消（手势被系统/滚动手势接管）：只弃本轮起点，不落定。 */
-  function handleTabTouchCancel(index: number): void {
-    if (index < 0 || index >= tabTapArmed.length) return;
-    tabTapArmed[index] = false;
+  function handleTabTouchEnd(path: string, eventValue: Any): void {
+    // 滑动和取消后也可能有合成 click，按路径吞掉，保留其他项的独立点击。
+    touchEndedAt.set(path, Date.now());
+    const armed = touchPath == path;
+    touchPath = "";
+    const e = eventValue as UniTouchEvent;
+    if (!armed || e.changedTouches == null || e.changedTouches.length != 1) return;
+    const touch = e.changedTouches[0];
+    if (Math.abs(touch.clientX - touchStartX) > TAB_TAP_SLOP_PX ||
+        Math.abs(touch.clientY - touchStartY) > TAB_TAP_SLOP_PX) return;
+    activateTab(path);
   }
 
-  /** click 兜底（H5 桌面无触摸；App 上紧随 touchend 的合成 click 在去重窗内被吞）。 */
-  function handleTabClick(index: number): void {
-    if (index < 0 || index >= tabTapArmed.length) return;
-    if (Date.now() - tabTouchEndedAt <= TAB_CLICK_DEDUPE_MS) return;
-    activateTabAt(index);
+  function handleTabTouchCancel(path: string): void {
+    touchEndedAt.set(path, Date.now());
+    touchPath = "";
   }
+
+  function handleTabClick(path: string): void {
+    const ended = touchEndedAt.get(path);
+    if (ended != null) {
+      const elapsed = Date.now() - ended;
+      if (elapsed >= 0 && elapsed <= TAB_CLICK_DEDUPE_MS) return;
+    }
+    activateTab(path);
+  }
+
+  watch((): boolean => mainTabPageVisible.value && !mainTabBarCovered.value, (visible: boolean): void => {
+    if (!visible) resetTabInput();
+  });
+  watch((): number => appForegroundRevision.value, resetTabInput);
+  onUnmounted(resetTabInput);
 
 </script>
 
@@ -226,7 +262,8 @@
   }
 
   .common-tab-bar__hit {
-    width: 100%;
+    flex: 1;
+    min-width: 0px;
     height: 100%;
     flex-direction: column;
     justify-content: center;

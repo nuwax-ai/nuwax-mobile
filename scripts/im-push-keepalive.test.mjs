@@ -11,6 +11,8 @@ const appManifest = read('../AndroidManifest.xml');
 const runtime = read('../uni_modules/nuwax-push-keepalive/utssdk/app-android/src/com/nuwax/pushkeepalive/PushRuntime.kt');
 const service = read('../uni_modules/nuwax-push-keepalive/utssdk/app-android/src/com/nuwax/pushkeepalive/PushKeepAliveService.kt');
 const headless = read('../uni_modules/nuwax-push-keepalive/utssdk/app-android/src/com/nuwax/pushkeepalive/ImHeadlessPush.kt');
+const bootstrap = read('../uni_modules/nuwax-push-keepalive/utssdk/app-android/src/com/nuwax/pushkeepalive/PushBootstrap.kt');
+const keepaliveConfig = read('../uni_modules/nuwax-push-keepalive/utssdk/app-android/config.json');
 function evaluate(source, globals) {
   const context = vm.createContext({ console: { log() {}, warn() {} }, ...globals });
   vm.runInContext(stripTypeScriptTypes(source.replace(/^import .*;?$/gm, '').replace(/^export /gm, '')), context);
@@ -22,8 +24,9 @@ test('missing Activity and rejected start remain retryable; only accepted reques
   let reject = true;
   let resolved = true;
   const ctx = evaluate(bridge, {
-    UTSAndroid: { getUniActivity: () => activity },
+    UTSAndroid: { getUniActivity: () => activity, getAppContext: () => ({}) },
     Intent: class { setClassName() {} },
+    PushReviveScheduler: { setForeground() {}, cancel() {} },
   });
   assert.equal(ctx.ensurePushKeepAlive(), false);
   activity = { startService() { if (reject) throw new Error('background restricted'); return resolved ? {} : null; } };
@@ -42,7 +45,14 @@ test('DCloud receiver stays enabled and its action bridge is installed before Ge
   assert.match(runtime, /getGTCallBack/);
   assert.match(runtime, /setPushAction\(action\)/);
   assert.match(runtime, /ImHeadlessPush\.receive\(app, raw, null\)/);
-  assert.ok(service.indexOf('PushRuntime.installDCloudBridge') < service.indexOf('PushManager.getInstance().initialize'));
+  assert.ok(bootstrap.indexOf('PushRuntime.installDCloudBridge') < bootstrap.indexOf('initializeGetui'));
+  // 个推 SDK 由基座提供，编译期不能直接 import：HBuilderX 的依赖解析只认
+  // implementation 坐标，带闭包的 compileOnly 会被包成非法 Gradle 行。
+  assert.doesNotMatch(bootstrap, /^import com\.igexin/m);
+  assert.match(bootstrap, /private const val GETUI_PUSH_MANAGER = "com\.igexin\.sdk\.PushManager"/);
+  assert.match(bootstrap, /getMethod\("initialize", Context::class\.java\)/);
+  assert.deepEqual(JSON.parse(keepaliveConfig).dependencies, []);
+  assert.match(service, /PushBootstrap\.request\(applicationContext\)/);
   const bind = client.slice(client.indexOf('export function bindImPushClient'), client.indexOf('/**\n * 取 cid 并上报'));
   assert.ok(bind.indexOf('preparePushReceiver()') < bind.indexOf('if (pushBound)'));
   assert.ok(bind.indexOf('preparePushReceiver()') < bind.indexOf('registerPushListener()'));
@@ -100,6 +110,9 @@ test('native session starts only after identity binding and follows the account 
     getImSessionStamp: () => storage.get('token'), UTSJSONObject: class {},
     Build: { MANUFACTURER: 'samsung', BRAND: 'samsung' }, classifyOemPushVendor: () => 'none',
     syncNativePushSession: (...args) => calls.push(args), eventBus: { emit() {} },
+    // iOS 分支的 import 会被行首 import 清理剥掉，但 #ifdef 注释不参与条件编译，
+    // 测试里需要显式提供；与本次 Job 兜底无关（该用例 2026-11-30 起就缺这个 stub）。
+    executeVoip: () => {},
     uni: { getStorageSync: key => storage.get(key), setStorageSync: (key, value) => storage.set(key, value) },
   });
   assert.equal(ctx.readImPushEnabled(), false);
@@ -141,8 +154,20 @@ test('turning off native delivery persists the gate before stopping the service'
     UTSAndroid: { getAppContext: () => app, getUniActivity: () => null },
     Intent: class { setClassName() {} },
     PushDeliverySession: { sync: () => order.push('sync'), clear: () => order.push('clear') },
+    PushReviveScheduler: { cancel: () => order.push('cancel') },
   });
   ctx.syncNativePushSession('7', 'production', false, true);
   ctx.clearNativePushSession();
-  assert.deepEqual(order, ['sync', 'stop', 'clear', 'stop']);
+  assert.deepEqual(order, ['sync', 'cancel', 'stop', 'clear', 'cancel', 'stop']);
+});
+
+test('revive job is declared and gated by the native push session', () => {
+  const manifest = read('../uni_modules/nuwax-push-keepalive/utssdk/app-android/AndroidManifest.xml');
+  const scheduler = read('../uni_modules/nuwax-push-keepalive/utssdk/app-android/src/com/nuwax/pushkeepalive/PushReviveScheduler.kt');
+  const job = read('../uni_modules/nuwax-push-keepalive/utssdk/app-android/src/com/nuwax/pushkeepalive/PushReviveJobService.kt');
+  assert.match(manifest, /com\.nuwax\.pushkeepalive\.PushReviveJobService"\s+android:permission="android\.permission\.BIND_JOB_SERVICE"/);
+  assert.match(scheduler, /PushDeliverySession\.isEnabled\(app\)/);
+  assert.match(job, /PushDeliverySession\.isEnabled\(app\)/);
+  assert.match(job, /PushBootstrap\.request\(app\)/);
+  assert.match(job, /PushReviveScheduler\.afterJob\(app\)/);
 });

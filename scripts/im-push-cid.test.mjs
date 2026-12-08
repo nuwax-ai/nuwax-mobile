@@ -18,6 +18,8 @@ for (const fails of [false, true]) {
       getImPushCid: () => '', isLoggedIn: () => true,
       uni: { setStorageSync() {} }, reportPushCid: cid => reports.push(cid),
       syncVoipPushCid: () => { syncs++; if (fails) throw new Error('plugin unavailable'); },
+      // 会议 CID 登记（#ifdef 注释不参与条件编译）：本用例只验证普通 IM CID 上报不被阻断。
+      syncMeetingPushDevice: () => {},
       console: { error: text => diagnostics.push(text) },
     });
     vm.runInContext(source, context);

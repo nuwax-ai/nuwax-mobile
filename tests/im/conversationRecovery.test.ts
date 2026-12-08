@@ -20,6 +20,7 @@ function fixture() {
     readNumber: (o: any, k: string, fallback: number) => o[k] ?? fallback,
     getImSessionStamp: () => "a", hasAccessToken: () => true, hasLoginSession: () => true,
     apiImConversations: api, apiResCode: () => "ok", parseConvRecords: (r: any) => r.rows,
+    listDiagnostics: { startData: () => 0, timedDataReady: vi.fn() },
     resolveConvRowsIcons: vi.fn(),
   };
   const code = transformSync(extract("handleImMessageReceived") + extract("loadConversations", true), { loader: "ts" }).code;

@@ -306,6 +306,18 @@ def copy_manifest(export_dir: Path, mod: Path) -> None:
         )
 
 
+def copy_android_res(export_dir: Path, mod: Path) -> None:
+    """拷贝插件 res（layout/drawable 等）。录音通知自定义布局依赖此步，漏拷会退化成系统图标。"""
+    res_src = export_dir / "res"
+    if not res_src.is_dir():
+        return
+    res_dst = mod / "src/main/res"
+    if res_dst.exists():
+        shutil.rmtree(res_dst)
+    shutil.copytree(res_src, res_dst)
+    print(f"  · res → {res_dst.relative_to(mod)}")
+
+
 def inject_one(export_dir: Path) -> str:
     plugin_name = export_dir.parents[1].name  # uni_modules/{name}
     gradle_name = f"uts-{plugin_name}"
@@ -352,6 +364,7 @@ def inject_one(export_dir: Path) -> str:
     copy_kotlin_sources(export_dir, mod)
     # 蒸汽模式：vapor 插件注入 vapor 运行时 jar（compileOnly，含 uniappxv / fnJS）
     copy_vapor_runtime(mod, uses_vapor)
+    copy_android_res(export_dir, mod)
 
     # 官方：插件 libs 的 aar/jar 也进主模块
     app_libs = PROJ / "app" / "libs"

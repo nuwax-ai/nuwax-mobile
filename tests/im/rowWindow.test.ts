@@ -1,0 +1,111 @@
+import { describe, expect, it } from "vitest";
+import { buildContactDirectory } from "@/pages/message/components/contact-directory-window.uts";
+import { ImContactRow } from "@/pages/message/components/im-row-models.uts";
+import { loadUtsClass } from "./runtimeHarness";
+
+const source = "utils/im/rowWindow.uts";
+const fixedImRowWindow = loadUtsClass(source, "fixedImRowWindow", {});
+const ImRowOffsets = loadUtsClass(source, "ImRowOffsets", {});
+const ImRowSlots = loadUtsClass(source, "ImRowSlots", {});
+
+function spacerHeight(style: string): number {
+  return Number(style.match(/height: (\d+(?:\.\d+)?)px/)?.[1]);
+}
+
+describe("IM row windows", () => {
+  it("reuses the same text slots while paging and scrolling both ways through 1,000 messages", () => {
+    const slots = new ImRowSlots();
+    const ids = Array.from({ length: 1000 }, (_, index) => String(index));
+    const totalSlots = new Set<number>();
+    let previous = new Map<string, number>();
+
+    for (const start of [...Array.from({ length: 196 }, (_, index) => 975 - index * 5), 650, 975]) {
+      const visibleText = ids.slice(start, start + 25).filter((id) => Number(id) % 5 !== 0);
+      const active = slots.assign(visibleText);
+      expect(new Set(active.keys())).toEqual(new Set(visibleText));
+      expect(new Set(active.values()).size).toBe(active.size);
+      for (const [id, slot] of active) {
+        totalSlots.add(slot);
+        if (previous.has(id)) expect(slot).toBe(previous.get(id));
+      }
+      previous = new Map(active);
+    }
+
+    expect(totalSlots.size).toBe(20);
+    expect(slots.assign([]).size).toBe(0);
+    expect([...slots.assign(["1001"]).values()].every((slot) => totalSlots.has(slot))).toBe(true);
+  });
+
+  it("keeps A-Z anchors and spacers correct when windowing 500 grouped contacts", () => {
+    const contacts = Array.from({ length: 500 }, (_, index) => {
+      const row = new ImContactRow();
+      row.userId = String(index);
+      row.displayName = ["Anna", "Ben", "张", "9"][index % 4] + String(index).padStart(3, "0");
+      return row;
+    });
+    const directory = buildContactDirectory(contacts);
+    expect(directory.letters).toEqual(["A", "B", "Z", "#"]);
+    expect(directory.entries.filter((entry) => !entry.letter)).toHaveLength(500);
+    expect(directory.offsets.at(directory.entries.length)).toBe(500 * 67 + 4 * 24);
+    for (const letter of directory.letters) {
+      const index = directory.anchors.get(letter)!;
+      const window = directory.offsets.range(directory.offsets.at(index), 700);
+      expect(directory.entries[index].letter).toBe(letter);
+      expect(window.start).toBeLessThanOrEqual(index);
+      expect(window.end).toBeGreaterThan(index);
+      expect(window.end - window.start).toBeLessThan(40);
+    }
+    const end = directory.offsets.range(100_000, 700);
+    expect(end.end).toBe(directory.entries.length);
+    expect(directory.entries[end.end - 1].showDivider).toBe(true);
+  });
+
+  it.each([500, 1000])("keeps directory row coverage and extent stable for %i records", (count) => {
+    const rowHeight = 67;
+    const viewport = 711;
+    for (let offset = 0; offset <= count * rowHeight - viewport; offset += 33) {
+      const window = fixedImRowWindow(count, rowHeight, viewport, offset);
+      expect(window.start * rowHeight).toBeLessThanOrEqual(offset);
+      expect(window.end * rowHeight).toBeGreaterThanOrEqual(offset + viewport);
+      expect(window.end - window.start).toBeLessThanOrEqual(27);
+      expect(
+        spacerHeight(window.beforeStyle) +
+        (window.end - window.start) * rowHeight +
+        spacerHeight(window.afterStyle),
+      ).toBe(count * rowHeight);
+    }
+  });
+
+  it("includes the last screen after the directory shrinks during a refresh", () => {
+    const window = fixedImRowWindow(3, 67, 700, 30_000);
+    expect(window.start).toBe(0);
+    expect(window.end).toBe(3);
+  });
+
+  it.each([500, 1000])("covers a viewport and distant anchors for %i mixed-height messages", (count) => {
+    const heights = Array.from({ length: count }, (_, i) => [44, 68, 178, 310, 80, 92][i % 6]);
+    const rows = new ImRowOffsets();
+    rows.replace(heights);
+    const total = heights.reduce((sum, height) => sum + height, 0);
+    expect(rows.at(count)).toBe(total);
+    for (const anchor of [0, 1, 19, 239, count - 3, count - 1]) {
+      const offset = rows.at(anchor);
+      const window = rows.range(offset, 640);
+      expect(window.start).toBeLessThanOrEqual(anchor);
+      expect(window.end).toBeGreaterThan(anchor);
+      expect(window.end - window.start).toBeLessThan(32);
+      expect(rows.at(window.end)).toBeGreaterThanOrEqual(Math.min(offset + 640, total));
+    }
+  });
+
+  it("updates the prefix for a history prepend and keeps an anchor addressable", () => {
+    const rows = new ImRowOffsets();
+    rows.replace([70, 140, 270, 50]);
+    const before = rows.at(2);
+    rows.replace([240, 90, 70, 140, 270, 50]);
+    expect(rows.at(4) - before).toBe(330);
+    const window = rows.range(rows.at(4), 260);
+    expect(window.start).toBeLessThanOrEqual(4);
+    expect(window.end).toBeGreaterThan(4);
+  });
+});

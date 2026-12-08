@@ -71,7 +71,37 @@ pnpm voip:harmony:assemble "$PWD/unpackage/dist/dev/app-harmony"
 
 assemble 入口先执行准备，再用 DevEco 自带的工具编译 HAP。准备脚本只写当前 worktree 的忽略目录或 HBuilderX 已配置的鸿蒙输出目录，重复运行时复用已注册的入口。若其他 Ability 已注册 `action.ohos.push.listener`，构建会明确报错。模板源位于 `scripts/voip-native/harmony/`。
 
-**ArkWeb 能否在后台/锁屏持续双向音频必须以真机验证为准。** 30 分钟、系统应答、回收后冷启动任一未通过，鸿蒙开关保持关闭。前台两页演示不能作为替代。
+### 鸿蒙会议后台原生音频
+
+鸿蒙会议前台仍由 ArkWeb LiveKit 承载视频、共享、数据消息和音频；应用进入系统后台时，ArkWeb 麦克风会被系统静音，因此会议采用同一参会 identity 的串行接力：ArkWeb 确认离开席位后，`HarmonyMeetingAudio` 使用原生 `AudioCapturer` / `AudioRenderer` 和 Pion/LiveKit 音频传输接管；回前台则等原生席位与音频资源释放后再重连 ArkWeb。两端不得同时连接同一个 token，否则会互相顶替。
+
+在 HBuilderX 选择 **发行 → App-Harmony → 本地打包 → 生成安装包**。发行脚本根据默认发行目录或 `distPathBuild` 自动启用会议音频，从源码仓库的 `out/harmony-native-audio-rtc/libnuwax_harmony_rtc.so` 取库，并在首次打包时安装本地类型依赖。构建日志中可查看 `[meeting] 已装入鸿蒙会议原生音频库`。
+
+新打包机先拉取已验证的库（不再是手工拷贝）：
+
+```bash
+pnpm meeting:harmony:audio:fetch   # = make meeting-rtc-fetch
+```
+
+脚本按 [harmony-rtc.lock.json](../../harmony-rtc.lock.json) 记录的版本与 sha256，从 `s3://nuwax-packages/mobile-harmony-rtc/versions/<版本>/` 下载 `libnuwax_harmony_rtc.so.gz`，校验后解压到 `out/harmony-native-audio-rtc/libnuwax_harmony_rtc.so`。`out/` 不入库，所以缺库时发行会终止——这是预期行为，避免打出没有后台原生音频的发行包。
+
+只有需要重建库本身时才运行 `pnpm meeting:harmony:audio:build`（需要 OpenHarmony SIG Go 1.24 工具链与 DevEco NDK）。维护者重建并验证真机后：
+
+```bash
+NUWAX_HARMONY_RTC_VERSION=1.0.0 pnpm meeting:harmony:audio:publish   # = make meeting-rtc-publish
+# 然后把 harmony-rtc.lock.json 的 version / sha256 更新为该版本并提交
+```
+
+开发调试包如需启用相同通道，可在终端执行：
+
+```bash
+NUWAX_HARMONY_NATIVE_MEETING_AUDIO=1 \
+  pnpm voip:harmony:assemble "$PWD/unpackage/dist/dev/app-harmony"
+```
+
+从源码构建原生库需要支持 `openharmony/arm64` 的 OpenHarmony SIG Go 1.24 工具链，可用 `NUWAX_OHOS_GO` 指定。构建进程可用 `NUWAX_HARMONY_RTC_LIBRARY` 覆盖默认库路径。会议凭证仅保存在进程内存中并作为 N-API 启动参数传递。
+
+真机验收必须覆盖：开麦退后台双向通话、静音退后台仍能听到对端、快速前后台切换、后台网络重连、后台直接退会，以及前台恢复后的麦克风/摄像头状态。30 分钟、系统任务回收或锁屏任一未通过时，不得把该构建作为正式后台会议能力交付。
 
 ### 鸿蒙业务测试包与挂断日志
 

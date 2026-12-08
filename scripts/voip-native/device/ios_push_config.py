@@ -7,15 +7,69 @@ import zipfile
 from pathlib import Path
 
 
-IOS_VOIP_RINGTONE = (Path(__file__).resolve().parents[3]
-    / 'uni_modules/nuwax-voip/utssdk/app-ios/Resources/nuwax_voip_ring.wav')
 IOS_LAUNCH_STORYBOARD = 'LaunchScreen'
+IOS_INVITATION_RINGTONE = (Path(__file__).resolve().parents[3]
+    / 'uni_modules/nuwax-voip/utssdk/app-ios/Resources/nuwax_voip_ring.caf')
+MACHO_MAGICS = {bytes.fromhex(magic) for magic in (
+    'feedface', 'cefaedfe', 'feedfacf', 'cffaedfe',
+    'cafebabe', 'bebafeca', 'cafebabf', 'bfbafeca',
+)}
+DCLOUD_PUSHKIT_SHIM = Path('Frameworks/DCloudUTSExtAPI.framework/DCloudUTSExtAPI')
 
 
-def verify_bundled_ringtone(app):
-    embedded = app / IOS_VOIP_RINGTONE.name
-    if not embedded.is_file() or embedded.read_bytes() != IOS_VOIP_RINGTONE.read_bytes():
-        raise ValueError('Missing or stale native VoIP ringtone in the main iOS App bundle')
+def verify_no_system_calling(app):
+    for plist in sorted(app.rglob('Info.plist')):
+        if plist.parent.suffix in ('.app', '.appex'):
+            info = plistlib.loads(plist.read_bytes())
+            if 'voip' in info.get('UIBackgroundModes', []):
+                raise ValueError(f'{plist.relative_to(app)} declares the VoIP background mode')
+
+    count = 0
+    for binary in sorted(app.rglob('*')):
+        if binary.is_symlink() or not binary.is_file():
+            continue
+        with binary.open('rb') as stream:
+            if stream.read(4) not in MACHO_MAGICS:
+                continue
+        count += 1
+        relative = binary.relative_to(app)
+        linked = subprocess.run(['otool', '-arch', 'all', '-L', str(binary)],
+                                capture_output=True, text=True, check=True).stdout
+        for line in linked.splitlines():
+            if not line.startswith('\t'):
+                continue
+            dependency = line.strip().partition(' (')[0]
+            if ('/CallKit.framework/' in dependency or '/LiveCommunicationKit.framework/' in dependency
+                    or Path(dependency).name == 'libswiftCallKit.dylib'):
+                raise ValueError(f'{relative} links {dependency}')
+            # The shared DCloud SDK has a weak, optional PushKit link.
+            if '/PushKit.framework/' in dependency and not (
+                    relative == DCLOUD_PUSHKIT_SHIM and line.rstrip().endswith(', weak)')):
+                raise ValueError(f'{relative} links {dependency}')
+    if not count:
+        raise ValueError('No Mach-O binaries found in the iOS App bundle')
+    return count
+
+
+def verify_app_call_configuration(app, info):
+    embedded_ringtone = app / IOS_INVITATION_RINGTONE.name
+    if not embedded_ringtone.is_file() or embedded_ringtone.read_bytes() != IOS_INVITATION_RINGTONE.read_bytes():
+        raise ValueError('Missing or stale invitation ringtone in the main iOS App bundle')
+    modes = set(info.get('UIBackgroundModes', []))
+    if 'voip' in modes or not {'audio', 'remote-notification'}.issubset(modes):
+        raise ValueError('App must keep call audio and normal notifications without the VoIP background mode')
+    print(f'System calling framework check passed for {verify_no_system_calling(app)} Mach-O binaries')
+
+
+def verify_review_ipa(ipa):
+    import tempfile
+    with tempfile.TemporaryDirectory(prefix='nuwax-ios-review-') as temp:
+        subprocess.run(['ditto', '-x', '-k', str(ipa), temp], check=True)
+        apps = list((Path(temp) / 'Payload').glob('*.app'))
+        if len(apps) != 1:
+            raise ValueError('Expected one main App bundle in the IPA')
+        count = verify_no_system_calling(apps[0])
+        print(f'System calling framework check passed for {count} Mach-O binaries')
 
 
 def verify_launch_storyboard(app, info):
@@ -143,8 +197,6 @@ def verify_business_qa(app, info, project):
         raise ValueError('Unexpected stale QA metadata in current-project host')
     if info.get('uniapp-x', {}).get('ipatype') != 2 or (app / 'Frameworks/DCloudDebugServe.framework').exists():
         raise ValueError('Standalone QA must not depend on the HBuilderX debug host')
-    if not {'audio', 'voip', 'remote-notification'}.issubset(info.get('UIBackgroundModes', [])):
-        raise ValueError('Missing call background modes')
     if not all(info.get(key) for key in ('NSMicrophoneUsageDescription', 'NSCameraUsageDescription')):
         raise ValueError('Missing call privacy descriptions')
     if info.get('NSAppTransportSecurity', {}).get('NSAllowsArbitraryLoads'):
@@ -167,6 +219,9 @@ def verify_business_qa(app, info, project):
 
 if __name__ == '__main__':
     import sys
+    if len(sys.argv) == 3 and sys.argv[1] == '--review-ipa':
+        verify_review_ipa(Path(sys.argv[2]))
+        sys.exit(0)
     app = Path(sys.argv[1])
     result = subprocess.run(['codesign', '-d', '--entitlements', ':-', str(app)], capture_output=True)
     if result.returncode:
@@ -174,9 +229,9 @@ if __name__ == '__main__':
     info = plistlib.loads((app / 'Info.plist').read_bytes())
     verify_signed_push(info, plistlib.loads(result.stdout))
     verify_launch_storyboard(app, info)
+    verify_app_call_configuration(app, info)
     if not info.get('NuwaxVoipDeviceTest'):
-        verify_bundled_ringtone(app)
         verify_native_launch_restore(app, info)
     if os.environ.get('NUWAX_IOS_QA_PROJECT') or os.environ.get('NUWAX_IOS_STANDALONE') == '1':
         verify_business_qa(app, info, os.environ.get('NUWAX_IOS_QA_PROJECT'))
-    print('Signed APNs VoIP metadata verified (no installation or upload)')
+    print('Signed iOS in-app calling and notification metadata verified')

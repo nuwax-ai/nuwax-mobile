@@ -16,6 +16,8 @@
 | [ios-esp-provisioning-local-base.md](engineering/ios-esp-provisioning-local-base.md) | iOS 端配网本地基座 |
 | [harmony-esp-provisioning-local-base.md](engineering/harmony-esp-provisioning-local-base.md) | 鸿蒙端（预留） |
 | [pre-release-checklist.md](engineering/pre-release-checklist.md) | 发版前清理检查单 |
+| [local-diagnostics.md](engineering/local-diagnostics.md) | 三端本地诊断日志、业务埋点、性能采集和导出验收 |
+| [asr-voice-diagnostics-runbook.md](engineering/asr-voice-diagnostics-runbook.md) | ASR 语音链路日志排查手册：事件契约、失败阶段判定、针对性修改清单 |
 | [im-longlist-performance-stages.md](engineering/im-longlist-performance-stages.md) | IM 长列表性能治理分阶段方案（会话详情 → 会话列表 → 智联录，含进度表与验收标准） |
 | [im-meeting-permissions-and-compat.md](engineering/im-meeting-permissions-and-compat.md) | IM 实时会议三端权限清单、申请时序、性能预算与兼容性差距 |
 | [ios-app-store-submission-audit.md](engineering/ios-app-store-submission-audit.md) | iOS 提审就绪审计（2026-08-17） |

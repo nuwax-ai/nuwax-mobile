@@ -10,7 +10,9 @@ import { getImSessionStamp } from "@/utils/im/imSessionScope";
 import { NOTIFY_PERMISSION_ASKED_KEY } from "@/utils/installScopedStorage";
 import { syncAppIconBadge } from "@/utils/appIconBadge";
 // #ifdef APP-IOS
-import { executeVoip, syncVoipPushCid } from "@/uni_modules/nuwax-voip";
+import { postIosMeetingInvitationNotice, syncVoipPushCid } from "@/uni_modules/nuwax-voip";
+import eventBus from "@/utils/eventBus";
+import { IM_PUSH_PREFERENCE_CHANGED } from "@/utils/im/imPushPreference";
 // #endif
 // #ifdef APP-HARMONY
 import { appEntryStage } from "@/utils/appEntryState";
@@ -37,7 +39,7 @@ import {
 import { classifyOemPushVendor } from "@/utils/push/pushBackgroundPolicy";
 import { ensurePushKeepAlive, preparePushReceiver } from "@/uni_modules/nuwax-push-keepalive";
 // #endif
-// #ifdef APP-ANDROID || APP-HARMONY
+// #ifdef APP-ANDROID || APP-IOS || APP-HARMONY
 import { apiMeetingInviteCloud } from "@/servers/meetingInviteCloud";
 import { hasImPushPreferenceUser, readImPushEnabled } from "@/utils/im/imPushPreference";
 // #endif
@@ -169,7 +171,7 @@ function readPushBadgeCount(data: UTSJSONObject): number {
  *   ⇒ 只在 iOS + App 在后台时补；前台 App 内已有 WS 消息与页内提示，再弹是重复打扰。
  *   （uni.createPushMessage 自 HBuilderX 4.18 起支持 iOS。）
  */
-function showLocalNoticeForReceive(data: UTSJSONObject | null): void {
+function showLocalNoticeForReceive(data: UTSJSONObject | null, ringMeeting: boolean = false): void {
   if (data == null || !isAppInBackground()) {
     return;
   }
@@ -195,8 +197,15 @@ function showLocalNoticeForReceive(data: UTSJSONObject | null): void {
       ? (envelopeInner as UTSJSONObject)
       : data;
   try {
+    const title = pushPayloadField(data, "title");
+    // #ifdef APP-IOS
+    if (ringMeeting) {
+      postIosMeetingInvitationNotice(title, content, JSON.stringify(localPayload), pushPayloadField(data, "inviteId"));
+      return;
+    }
+    // #endif
     uni.createPushMessage({
-      title: pushPayloadField(data, "title"),
+      title: title,
       content: content,
       payload: localPayload,
       sound: "system",
@@ -206,10 +215,10 @@ function showLocalNoticeForReceive(data: UTSJSONObject | null): void {
   }
 }
 
-// #ifdef APP-ANDROID || APP-HARMONY
+// #ifdef APP-ANDROID || APP-IOS || APP-HARMONY
 /**
- * 会议邀请「无进程也要响铃」需要云函数知道这个账号有哪些设备 CID。
- * iOS 由原生 PushKit 自登记；Android/鸿蒙把同一份设备集合登记到会议推送云函数：
+ * 会议邀请离线投递需要云函数登记收件设备 CID。
+ * iOS 登记为普通通知设备。
  * `bind` 先申请挑战 → 云函数向该 CID 推一条带 nonce 的透传 → 端上 `confirm` 证明持有该 CID。
  * 测试域名使用测试空间，其余有效域名使用正式空间。绑定失败不影响 IM 主链路。
  */
@@ -217,7 +226,10 @@ function meetingPushPlatform(): string {
   // #ifdef APP-HARMONY
   return "harmonyos";
   // #endif
-  // #ifndef APP-HARMONY
+  // #ifdef APP-IOS
+  return "ios";
+  // #endif
+  // #ifdef APP-ANDROID
   return "android";
   // #endif
 }
@@ -242,26 +254,73 @@ function meetingNativeRingCapable(): boolean {
 }
 
 /** 已确认登记成功：6 小时内不再申请（云函数侧 TTL 30 天，回前台再续期即可）；
- *  未确认（挑战推送没回来）：5 分钟后再试，避免每次取 cid 都打云函数。 */
+ *  未确认（挑战推送没回来）：5 分钟后再试，避免每次取 cid 都打云函数。
+ *  ★meetingBindStamp = 申请登记时的会话戳：节流只在同一账号内有效。
+ *    同一台手机切换账号时 cid 不变，旧写法（只比 cid）会让新账号 6 小时内不再 bind，
+ *    云函数里 `tenant:device:<cid>` 仍指向旧账号 ⇒ 旧账号被邀请时推送落到这台机。 */
 let meetingBindCid = "";
 let meetingBindAt = 0;
 let meetingBindConfirmed = false;
+let meetingBindStamp = "";
 
 function markMeetingBindResolved(cid: string): void {
   meetingBindCid = cid;
   meetingBindAt = Date.now();
   meetingBindConfirmed = true;
+  meetingBindStamp = getImSessionStamp();
+}
+
+/**
+ * 登出/切账号时把本机 CID 从当前账号的会议响铃登记里摘掉（尽力而为）。
+ *
+ * ★为什么必须在登出时做：云函数按 cid 存一条 route（actor=最后一次认领的账号），
+ *   Android/鸿蒙端没有其他机会清它 —— 切到新账号后，若 bind 因节流/挑战透传没回来
+ *   而没覆盖成功，旧账号一直持有这台机的 CID（TTL 30 天）。旧账号被人邀请开会时，
+ *   推送会落在这台已登录另一个账号的手机上（通知栏直接展示，端上拦不住）。
+ * ★调用时机：IM_SESSION_CLEARED（此刻 storage 仍是旧 token，按旧账号身份摘除）。
+ * ★本地节流无论服务端成败都清空：下次登录（含同一账号）重新 bind，不能复用旧状态。
+ */
+export async function releaseMeetingPushDevice(): Promise<void> {
+  const cid = getImPushCid();
+  meetingBindCid = "";
+  meetingBindAt = 0;
+  meetingBindConfirmed = false;
+  meetingBindStamp = "";
+  if (cid.length == 0) return;
+  if (getMeetingInviteCloudUrl(getApiBaseUrl()).length == 0) return;
+  try {
+    const body = { meetingAction: "unbind", cid: cid, platform: meetingPushPlatform() } as UTSJSONObject;
+    // #ifdef APP-IOS
+    body["notificationOnly"] = true;
+    // #endif
+    const result = await apiMeetingInviteCloud(body);
+    if (`${result["code"] ?? ""}` == "0000") {
+      console.log("[MeetingInvite] push route released on logout");
+    } else {
+      console.warn(`[MeetingInvite] push route release rejected code=${result["code"] ?? ""}`);
+    }
+  } catch (_error) {
+    // 失败保持静默：云函数侧 TTL 30 天兜底，且下次登录会重新 bind。
+  }
 }
 
 async function confirmMeetingPushDevice(cid: string, nonce: string): Promise<void> {
   if (cid.length == 0 || nonce.length == 0) return;
+  const stamp = getImSessionStamp();
   try {
-    const result = await apiMeetingInviteCloud({
+    const body = {
       meetingAction: "confirm", cid: cid, nonce: nonce, platform: meetingPushPlatform(),
       // 首次登记的路线行由 confirm 写入，能力位必须跟着一起带，否则要等下一次 bind 刷新。
       nativeRing: meetingNativeRingCapable(),
-    } as UTSJSONObject);
-    if (`${result["code"] ?? ""}` == "0000") markMeetingBindResolved(cid);
+    } as UTSJSONObject;
+    // #ifdef APP-IOS
+    if (cid != getImPushCid() || (hasImPushPreferenceUser() && !readImPushEnabled())) return;
+    body["notificationOnly"] = true;
+    // #endif
+    const result = await apiMeetingInviteCloud(body);
+    const data = result["data"] as UTSJSONObject | null;
+    if (stamp == getImSessionStamp() && cid == meetingBindCid &&
+        `${result["code"] ?? ""}` == "0000" && data != null && data["registered"] == true) markMeetingBindResolved(cid);
   } catch (_error) {}
 }
 
@@ -273,21 +332,36 @@ async function syncMeetingPushDevice(cid: string): Promise<void> {
   if (getMeetingInviteCloudUrl(getApiBaseUrl()).length == 0) return;
   // 与 iOS 同口径：用户关掉 IM 通知开关就不再登记会议响铃；恢复后回前台/下次启动重登记。
   if (hasImPushPreferenceUser() && !readImPushEnabled()) return;
+  // ★节流只在“同一个账号”内成立：切账号后 cid 不变也必须重新 bind，
+  //   否则云函数 route 仍记在旧账号名下（见 meetingBindStamp 注释）。
+  const sameAccount = meetingBindStamp.length > 0 && meetingBindStamp == getImSessionStamp();
   const hold = meetingBindConfirmed ? 6 * 60 * 60 * 1000 : 5 * 60 * 1000;
-  if (cid == meetingBindCid && Date.now() - meetingBindAt < hold) return;
+  if (sameAccount && cid == meetingBindCid && Date.now() - meetingBindAt < hold) return;
   meetingBindCid = cid;
   meetingBindAt = Date.now();
   meetingBindConfirmed = false;
+  const stamp = getImSessionStamp();
+  meetingBindStamp = stamp;
   try {
-    const result = await apiMeetingInviteCloud({
+    const body = {
       meetingAction: "bind", cid: cid, platform: meetingPushPlatform(),
       nativeRing: meetingNativeRingCapable(),
-    } as UTSJSONObject);
+    } as UTSJSONObject;
+    // #ifdef APP-IOS
+    body["notificationOnly"] = true;
+    // #endif
+    const result = await apiMeetingInviteCloud(body);
+    if (stamp != getImSessionStamp() || cid != meetingBindCid) return;
     if (`${result["code"] ?? ""}` != "0000") return;
     // 已登记过同一设备时云函数直接回 registered=true；首次登记要等挑战推送回来 confirm。
     const data = result["data"] as UTSJSONObject | null;
     if (data != null && data["registered"] == true) markMeetingBindResolved(cid);
-  } catch (_error) { meetingBindCid = ""; }
+  } catch (_error) {
+    if (stamp == getImSessionStamp() && cid == meetingBindCid) {
+      meetingBindCid = "";
+      meetingBindStamp = "";
+    }
+  }
 }
 // #endif
 
@@ -329,21 +403,20 @@ function registerPushListener(): void {
       const duplicated = eventKey == lastPushEventKey && eventNow - lastPushEventAt < 1500;
       lastPushEventKey = eventKey;
       lastPushEventAt = eventNow;
-      if (duplicated) {
-        return;
-      }
       // #ifdef APP-IOS
       registerPushListener();
       // #endif
+      if (duplicated) {
+        return;
+      }
       if (pushEnvironment.length > 0 && (!isLoggedIn() || pushEnvironment != getImPushEnvironment(getApiBaseUrl()))) return;
-      // 会议推送设备登记挑战：iOS 交给原生（要带 PushKit 版本），Android/鸿蒙在这里回执。
+      // 会议推送设备登记挑战通过 UniPush 回执。
       if (evData != null && pushPayloadField(evData, "type") == "meeting-push-bind") {
         if (res.type == "receive") {
           // #ifdef APP-IOS
-          executeVoip(JSON.stringify({
-            op: "meetingPushProof", nonce: evInviteId, cid: pushPayloadField(evData, "cid"),
-            registrationId: pushPayloadField(evData, "registrationId"),
-          }));
+          if (pushPayloadField(evData, "platform") == "ios" && pushPayloadField(evData, "registrationId").length == 0) {
+            confirmMeetingPushDevice(pushPayloadField(evData, "cid"), evInviteId);
+          }
           // #endif
           // #ifdef APP-ANDROID || APP-HARMONY
           confirmMeetingPushDevice(pushPayloadField(evData, "cid"), evInviteId);
@@ -355,18 +428,26 @@ function registerPushListener(): void {
       if (evData != null) {
         const meetingScene = pushPayloadField(evData, "scene") == "meeting";
         const meetingPush = meetingScene || pushPayloadField(evData, "type") == "meeting_invite";
-        if (meetingPush && pushPayloadField(evData, "silent") != "true" &&
-            (res.type == "click" || !isAppInBackground())) {
-          if (res.type == "click") pushClickReceived = true;
-          showIosMeetingPush(evData, getImSessionStamp());
+        if (meetingPush) {
+          if (pushPayloadField(evData, "silent") == "true") return;
+          if (res.type == "click" || !isAppInBackground()) {
+            if (res.type == "click") pushClickReceived = true;
+            showIosMeetingPush(evData, getImSessionStamp());
+          } else {
+            const callee = pushPayloadField(evData, "calleeId");
+            const expiry = pushPayloadField(evData, "expiresAt");
+            if ((callee.length == 0 || callee == getMyUserIdSync()) &&
+                /^[0-9]+$/.test(expiry) && parseFloat(expiry) > Date.now() &&
+                (!hasImPushPreferenceUser() || readImPushEnabled())) {
+              showLocalNoticeForReceive(evData, true);
+            }
+          }
           return;
         }
-        // 原生响铃载荷在后台由系统来电处理；普通通知继续沿用本地补发/打开会话的路径。
-        if (meetingScene) return;
       }
       // #endif
       // #ifndef APP-IOS
-      // 会议响铃由原生来电通道（PushKit/全屏 Intent/前台服务）展示，JS 不再创建本地通知，
+      // 会议响铃由原生来电通道展示，JS 不再创建本地通知，
       // 避免系统来电界面与普通通知重复；前台在线透传则在 App 顶部展示邀请条。
       if (evData != null && pushPayloadField(evData, "scene") == "meeting") {
         // 多端回声：推送被扇出到发起人其它端时，calleeId 不是当前账号，不展示邀请条。
@@ -415,7 +496,10 @@ function registerPushListener(): void {
       if (evData != null && (pushPayloadField(evData, "kind") == "voip.invite" ||
           (pushPayloadField(evData, "type") == "voip" && isNativeImVoipEnabled()))) {
         // #ifdef APP-ANDROID
-        if (pushPayloadField(evData, "delivery") == "android-native") return;
+        // 透传邀请已由原生 VoipBridge 接管；但「点击通知」时原生 receiveUniPush 对
+        // click 直接返回（单聊没有 Telecom 会话可恢复），这里若也 return，点通知只会
+        // 打开 App、永远进不了来电页。所以 click 必须继续走应用内邀请处理。
+        if (pushPayloadField(evData, "delivery") == "android-native" && res.type != "click") return;
         // #endif
         const expiry = pushPayloadField(evData, "expiresAt");
         if (expiry.length > 0 && !/^[0-9]+$/.test(expiry)) return;
@@ -581,6 +665,12 @@ export function bindImPushClient(): void {
   }
   pushBound = true;
   registerPushListener();
+  // #ifdef APP-IOS
+  eventBus.on(IM_PUSH_PREFERENCE_CHANGED, (_event: any): void => {
+    if (readImPushEnabled()) void syncMeetingPushDevice(getImPushCid());
+    else void releaseMeetingPushDevice();
+  });
+  // #endif
 }
 
 /**
@@ -998,10 +1088,8 @@ function applyPushCid(cid: string, forceReport: boolean = false): void {
     }
   }
   // #endif
-  // #ifdef APP-ANDROID || APP-HARMONY
-  // 会议邀请响铃：登记本机 CID（iOS 在原生侧登记，这里只处理 Android/鸿蒙）。
+  // 用 UniPush CID 登记会议邀请的投递设备。
   syncMeetingPushDevice(cid);
-  // #endif
   if (cid == previous && !forceReport) {
     return;
   }
@@ -1342,12 +1430,14 @@ function foregroundResyncPush(ignoreThrottle: boolean): void {
  *   才能恢复；而旧实现里 cid 未变就走早退，永远不发这个请求
  *   ⇒ 通知权限重新打开后仍然「设备在、但永远不会被选中」= 用户看到的现象。
  *
- * ★iOS / 鸿蒙：关闭通知不会注销设备通道，本函数为空实现；iOS 的 onPushMessage 回调还是
- *   一次性的（见 registerPushListener），更不宜回前台反复初始化。
+ * ★iOS 回前台仅刷新会议设备登记。iOS/鸿蒙关闭系统通知权限时无需重新初始化个推。
  * ★必须在登录态成立后执行（合规：未登录/首装不初始化个推 SDK）。
  * ★权限状态只用于识别「关 → 开」边沿（免节流），不作为是否重报的判据。
  */
 export function syncImPushOnForeground(): void {
+  // #ifdef APP-IOS
+  void syncMeetingPushDevice(getImPushCid());
+  // #endif
   // #ifdef APP-ANDROID
   if (!isLoggedIn()) {
     return;

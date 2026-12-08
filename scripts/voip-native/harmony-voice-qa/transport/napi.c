@@ -27,7 +27,11 @@ static napi_value start(napi_env env, napi_callback_info info) {
         napi_get_value_string_utf8(env, args[1], token, sizeof(token), &length) != napi_ok) {
         return integer(env, 0);
     }
-    return integer(env, NwStart(endpoint, token));
+    uint32_t handle = NwStart(endpoint, token);
+    // The Go entry point has copied the JWT. Do not leave another copy in this native stack frame.
+    volatile char *secret = token;
+    for (size_t index = 0; index < sizeof(token); index++) secret[index] = 0;
+    return integer(env, handle);
 }
 
 static napi_value stop(napi_env env, napi_callback_info info) {

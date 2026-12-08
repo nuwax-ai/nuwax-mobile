@@ -148,6 +148,7 @@ $CLI logcat app-ios --project nuwax-mobile
 - 编译产物输出到 `unpackage/dist/dev/app-android/`，该目录已 gitignore，不要提交
 - 编译报错与代码状态不一致时，先加 `--cleanCache true` 重试
 - 快速检查编译是否通过（不跑设备）可参考现成脚本 [scripts/run-uni-build.sh](scripts/run-uni-build.sh)，它直接调起 HBuilderX 内置的 uni 编译器并把错误摘要到终端
+- 三星手机开着「安全文件夹」时，HX 会在打印「编译成功 / ready」后**静默卡死**（`pm list packages` 被 user 150 权限拦截）。处置与补丁见 [docs/engineering/hbuilderx-secure-folder-launcher-patch.md](docs/engineering/hbuilderx-secure-folder-launcher-patch.md)；一键修复：`node scripts/patch-hx-launcher-secure-folder.mjs --apply`（HBuilderX 升级后需重打）
 - H5/微信小程序同样走 HBuilderX（菜单 运行/发行），CLI 侧重 App 端
 
 ## 本地自定义基座打包流程（含离线 SDK）
@@ -234,6 +235,8 @@ pnpm base:promote          # 将指定的已发布版本切换为通道当前版
 pnpm base:ship             # 一键：appResource → 出包 → 上传 S3（维护者）
 pnpm base:help             # 列出 make 基座相关目标
 pnpm sdk:fetch             # 拉取离线 SDK（sdk/+archives/，首次/换机）
+pnpm meeting:harmony:audio:fetch    # 拉取鸿蒙会议原生音频库（鸿蒙发行打包必需，按 harmony-rtc.lock.json）
+pnpm meeting:harmony:audio:publish  # 维护者：发布已验证的鸿蒙 RTC 库到 S3（NUWAX_HARMONY_RTC_VERSION=x.y.z）
 pnpm sdk:publish           # 发布离线 SDK 到 S3（维护者）
 
 # HBuilderX CLI（需本机已开 HX；项目名默认 nuwax-mobile；可用 HX_CLI / HX_PROJECT 覆盖）
@@ -302,6 +305,7 @@ make app-resource && make base-android        # iOS 模拟器：make base-ios-si
 - 网络请求统一走 `servers/` 目录的 UTS 模块，不要在页面里直接写 `uni.request`
 - `unpackage/` 下仅 `unpackage/dist/build/web/` 被允许提交（用于 H5 部署），其余产物不进版本库
 - 样式变量统一放在 [uni.scss](uni.scss)
+- 业务接入本地诊断日志、性能采集和导出验收，先看 [docs/engineering/local-diagnostics.md](docs/engineering/local-diagnostics.md)，复用统一接口并遵守其中的隐私与平台边界。
 
 ## 鸿蒙会话输入框踩坑记录
 

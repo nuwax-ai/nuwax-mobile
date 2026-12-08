@@ -76,6 +76,7 @@ HBuilderX 云打包选择与扩展匹配的主 App 描述文件和证书。App S
 ```bash
 # 审计实际待上传的商店 IPA
 python3 scripts/ios-broadcast/check_package.py --ipa '/实际路径/正式包.ipa'
+python3 scripts/voip-native/device/ios_push_config.py --review-ipa '/实际路径/正式包.ipa'
 # 也可以审计本地自定义基座 unpackage/debug/iOS_debug.ipa
 pnpm meeting:ios:check-base
 ```

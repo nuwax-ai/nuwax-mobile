@@ -27,6 +27,12 @@
 -keep class com.nuwax.** { *; }
 -dontwarn com.nuwax.**
 
+# ---- 个推 SDK：nuwax-push-keepalive 通过反射调用 getInstance()/initialize() ----
+# 编译期不声明 gtsdk 依赖（HBuilderX 的 uts 依赖解析不支持 compileOnly 闭包），
+# 反射不产生静态引用，R8 裁剪可能把入口方法删掉；类本身由 uni-push 模块引用，只保 public 成员即可。
+-keep class com.igexin.sdk.PushManager { public *; }
+-dontwarn com.igexin.sdk.PushManager
+
 # ---- appid 包：HX/构建期生成的 UniAppConfig / IndexKt 引导类（vapor 反射查找）----
 -keep class uni.** { *; }
 -dontwarn uni.**

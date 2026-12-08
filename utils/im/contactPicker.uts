@@ -1,0 +1,250 @@
+/**
+ * 统一选人页协议（`subpackages/pages/im-contact-select/im-contact-select`）。
+ *
+ * 页面能力：搜索（备注 / 昵称 / 账号 / 展示名）、单选 / 多选、人数上限、
+ * 已选回显与取消、额外注入联系人（如群成员）、滚动分块加载。
+ * 其余需要「选人」的页面（发起会议、预约会议、建群等）都走这里，不要再各自
+ * 手写一套 tagbox + 候选面板。
+ *
+ * ★为什么用内存登记表 + requestId，而不是把参数全塞 URL：
+ *   已选 / 额外注入是对象数组，URL 编码后可能上千字符，Android Intent 与 H5
+ *   hash 路由都可能截断；把对象留在内存、URL 只带 requestId 最稳。
+ *   URL 上仍冗余带 title / mode / max / convId：页面热重载或 H5 前进后退后
+ *   登记表可能已丢，最起码还能按 URL 恢复出「能选、能搜」的形态。
+ *
+ * ★结果回传走仓内 eventBus（utils/eventBus），不走 uni.$emit：
+ *   后者在 App-Android 的原生回调链路上有「订阅者不被调用」的历史实锤
+ *   （见 eventBus 文件头）。调用方必须按 requestId 过滤——总线是全局的，
+ *   页面栈里可能同时压着多个选人调用方。
+ *
+ * ★UTS 同级函数不支持前向引用（error18）：下方辅助函数一律定义在调用者之前。
+ */
+
+import eventBus from "@/utils/eventBus";
+import { getImSessionStamp } from "./imSessionScope";
+
+/** 一条可选联系人（页面行、调用方入参、结果回传共用同一份字段）。 */
+export class ContactPickEntry {
+  /** 不透明用户 id（真人 / 智能体同形，类型看 isAgent）。 */
+  userId: string = "";
+  /** 展示名（服务端已按 备注 > 昵称 > 账号 算好；缺省时前端按同规则回落）。 */
+  displayName: string = "";
+  /** 我给他的备注（仅通讯录行有）。 */
+  remark: string = "";
+  /** 平台昵称（智能体时是智能体名称）。 */
+  nickName: string = "";
+  /** 平台账号名（智能体恒空）。 */
+  userName: string = "";
+  /** 头像原始地址：带参跳转/再次解析都用它，不要传解析后的 blob/data 地址。 */
+  avatarRaw: string = "";
+  /** 1=人 2=智能体。 */
+  subjectType: number = 1;
+  /** 智能体标记：开会邀请据此分流（智能体走落库消息，不走 3007）。 */
+  isAgent: boolean = false;
+  /** 行尾小标签（如「群成员」）的**已翻译**文案，空串不画。 */
+  tag: string = "";
+  /** 是否在我的通讯录里：false = 平台搜索命中但不是联系人。 */
+  isContact: boolean = true;
+}
+
+/** 一次选人请求（调用方构造 → openContactPicker → 页面读取）。 */
+export class ContactPickRequest {
+  /** 本次请求唯一 id（建议 generateUUID）：结果事件按它过滤。 */
+  requestId: string = "";
+  /** 页面标题（调用方翻译好再传）。 */
+  title: string = "";
+  /** single = 点一个立即回传；multi = 勾选后点确定回传。 */
+  mode: string = "multi";
+  /** 最多可选人数：<= 0 表示不限制。 */
+  maxCount: number = 0;
+  /** 进页即勾选的已有选择（会显示选中态，可取消）。 */
+  selected: ContactPickEntry[] = [];
+  /** 额外注入的联系人（如群成员）：排在通讯录之前，按 userId 去重。 */
+  extraContacts: ContactPickEntry[] = [];
+  /** 会话 id：非空时页面自己拉该会话成员补进「群成员」档（调用方不必自己拉）。 */
+  convId: string = "";
+  /** 不展示、也不可回传的人（如已在会中的参会人）。 */
+  excludeUserIds: string[] = [];
+  /**
+   * 额外按**名字**排除的智能体（已在会里的智能体）。
+   * ★智能体的 id 跨来源不可比：通讯录是 subject id，而平台搜索/降级态可能给
+   *   `AGENT_OFFSET + agentId` 引用令牌（见 PC contactPicker 的 agentNameKey 同因），
+   *   只按 userId 会漏掉「已在会的智能体」。名字是两侧唯一共有且稳定的字段。
+   * ★只作用于 `isAgent` 行，避免误伤同名真人。
+   */
+  excludeAgentNames: string[] = [];
+  /** 是否允许选智能体：预约会议等只收真人的场景传 false（通讯录/搜索/群成员一律过滤）。 */
+  allowAgents: boolean = true;
+  /** 搜索框占位（调用方翻译好再传），空串用页面默认文案。 */
+  searchPlaceholder: string = "";
+}
+
+/** 选人结果事件：payload = { requestId, mode, items: UTSJSONObject[] }。 */
+export const CONTACT_PICK_RESULT_EVENT = "im-contact-pick-result";
+
+/** 选人页路由。 */
+export const CONTACT_PICK_PAGE = "/subpackages/pages/im-contact-select/im-contact-select";
+
+function readJsonString(obj: UTSJSONObject, key: string): string {
+  const raw = obj[key];
+  return raw == null ? "" : `${raw}`;
+}
+
+function readJsonNumber(obj: UTSJSONObject, key: string, fallback: number): number {
+  const raw = obj[key];
+  if (raw == null) {
+    return fallback;
+  }
+  const parsed = parseFloat(`${raw}`);
+  return isNaN(parsed) ? fallback : parsed;
+}
+
+function readJsonBool(obj: UTSJSONObject, key: string, fallback: boolean): boolean {
+  const raw = obj[key];
+  if (raw == null) {
+    return fallback;
+  }
+  const text = `${raw}`;
+  if (text == "true" || text == "1") {
+    return true;
+  }
+  if (text == "false" || text == "0") {
+    return false;
+  }
+  return fallback;
+}
+
+/**
+ * 待读请求登记表。
+ * ★页面 onLoad 取一次即删：选人结果只回传一次，陈旧请求不该在内存里长住。
+ * ★按 IM 会话 stamp 隔离（imForwardSession 同款）：切账号/会话后上一身份的
+ *   待读载荷必须作废，不能带进下一次选人。
+ */
+const pendingRequests = new Map<string, ContactPickRequest>();
+let requestStamp = "";
+
+function ensureRequestStamp(): void {
+  const stamp = getImSessionStamp();
+  if (stamp != requestStamp) {
+    pendingRequests.clear();
+    requestStamp = stamp;
+  }
+}
+
+/** 打开选人页（请求对象留在内存，URL 只带 id 与可独立恢复的基础参数）。 */
+export function openContactPicker(req: ContactPickRequest): void {
+  ensureRequestStamp();
+  pendingRequests.set(req.requestId, req);
+  let url =
+    CONTACT_PICK_PAGE +
+    "?reqId=" + encodeURIComponent(req.requestId) +
+    "&title=" + encodeURIComponent(req.title) +
+    "&mode=" + encodeURIComponent(req.mode) +
+    "&max=" + `${req.maxCount}` +
+    "&convId=" + encodeURIComponent(req.convId) +
+    "&allowAgents=" + (req.allowAgents ? "1" : "0");
+  if (req.searchPlaceholder.length > 0) {
+    url += "&searchHint=" + encodeURIComponent(req.searchPlaceholder);
+  }
+  uni.navigateTo({ url });
+}
+
+/** 页面按 requestId 取请求（取完即删；登记表丢失时返回 null，页面按 URL 参数降级）。 */
+export function takeContactPickRequest(requestId: string): ContactPickRequest | null {
+  ensureRequestStamp();
+  if (requestId.length == 0) {
+    return null;
+  }
+  const req = pendingRequests.get(requestId);
+  if (req == null) {
+    return null;
+  }
+  pendingRequests.delete(requestId);
+  return req;
+}
+
+/** 联系人条目 → 可跨端传递的普通对象（eventBus 载荷里不要塞类实例）。 */
+export function contactPickEntryToJson(entry: ContactPickEntry): UTSJSONObject {
+  const obj = new UTSJSONObject();
+  obj["userId"] = entry.userId;
+  obj["displayName"] = entry.displayName;
+  obj["remark"] = entry.remark;
+  obj["nickName"] = entry.nickName;
+  obj["userName"] = entry.userName;
+  obj["avatarRaw"] = entry.avatarRaw;
+  obj["subjectType"] = entry.subjectType;
+  obj["isAgent"] = entry.isAgent;
+  obj["tag"] = entry.tag;
+  obj["isContact"] = entry.isContact;
+  return obj;
+}
+
+/** 普通对象 → 联系人条目（调用方解析结果用）。 */
+export function contactPickEntryFromJson(obj: UTSJSONObject): ContactPickEntry {
+  const entry = new ContactPickEntry();
+  entry.userId = readJsonString(obj, "userId");
+  entry.displayName = readJsonString(obj, "displayName");
+  entry.remark = readJsonString(obj, "remark");
+  entry.nickName = readJsonString(obj, "nickName");
+  entry.userName = readJsonString(obj, "userName");
+  entry.avatarRaw = readJsonString(obj, "avatarRaw");
+  const isAgent = readJsonBool(obj, "isAgent", false);
+  entry.subjectType = readJsonNumber(obj, "subjectType", isAgent ? 2 : 1);
+  entry.isAgent = isAgent || entry.subjectType == 2;
+  entry.tag = readJsonString(obj, "tag");
+  entry.isContact = readJsonBool(obj, "isContact", true);
+  return entry;
+}
+
+/** 解析选人结果载荷（data 来自 eventBus 回调，类型不可信）。 */
+export function contactPickItemsFromPayload(data: any): ContactPickEntry[] {
+  const out: ContactPickEntry[] = [];
+  if (data == null) {
+    return out;
+  }
+  const obj = data as UTSJSONObject;
+  if (obj == null) {
+    return out;
+  }
+  const raw = obj["items"];
+  if (raw == null) {
+    return out;
+  }
+  const items = raw as UTSJSONObject[];
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i];
+    if (item == null) {
+      continue;
+    }
+    const entry = contactPickEntryFromJson(item);
+    if (entry.userId.length > 0) {
+      out.push(entry);
+    }
+  }
+  return out;
+}
+
+/** 取结果载荷里的 requestId（空串 = 不是本协议的事件，调用方直接忽略）。 */
+export function contactPickRequestIdOfPayload(data: any): string {
+  if (data == null) {
+    return "";
+  }
+  const obj = data as UTSJSONObject;
+  if (obj == null) {
+    return "";
+  }
+  return readJsonString(obj, "requestId");
+}
+
+/** 统一发结果（页面内部用，调用方不要直接调）。 */
+export function emitContactPickResult(requestId: string, mode: string, entries: ContactPickEntry[]): void {
+  const items: UTSJSONObject[] = [];
+  for (let i = 0; i < entries.length; i++) {
+    items.push(contactPickEntryToJson(entries[i]));
+  }
+  const payload = new UTSJSONObject();
+  payload["requestId"] = requestId;
+  payload["mode"] = mode;
+  payload["items"] = items;
+  eventBus.emit(CONTACT_PICK_RESULT_EVENT, payload);
+}

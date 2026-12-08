@@ -91,13 +91,12 @@
           placeholder-style="color: #c9cdd4; font-size: 14px;"
         />
       </scroll-view>
-      <!-- 确认完成，停在弹层底部 -->
-      <view class="sheet__foot">
+      <!-- 确认完成，停在弹层底部；底部用 getSafeAreaBottom，勿用 safety-zone（那是顶部状态栏高度） -->
+      <view class="sheet__foot" :style="footStyle">
         <view class="sheet__done" :class="doneClass()" :hover-class="doneHover()" @click="confirm">
-          <view v-if="submitting" class="sheet__spin" :style="spinStyle"></view>
+          <view v-if="submitting" class="sheet__spin"><spin-loading size="16px" color="#ffffff" /></view>
           <text class="sheet__done-text" :class="waitingUpload() ? 'sheet__done-text--wait' : ''">{{ doneText() }}</text>
         </view>
-        <safety-zone />
       </view>
     </view>
   </uni-modal-popup>
@@ -106,15 +105,16 @@
 <script setup lang="uts">
   // vapor styleIsolation 2.0 默认 isolated，放开接收全局样式（工具类/iconfont 等全局 class）
   defineOptions({ styleIsolation: 'app' });
-  import { computed, onUnmounted, ref, type ComponentPublicInstance } from "vue";
+  import { computed, ref, type ComponentPublicInstance } from "vue";
   import { emptyI18nParams, t as translateFn, toI18nParams } from "@/utils/i18n";
   import { SUCCESS_CODE } from "@/constants/codes.constants";
   import { apiErrorMessage, apiResCode, apiResMessage } from "@/utils/apiResponse";
   import { apiCalendarAttachmentDelete, apiCalendarAttachmentUpload, apiCalendarForceComplete, apiCalendarParticipantComplete } from "@/servers/calendar/calendar.uts";
-  import { CalendarIdReq, CalendarParticipantCompleteReq } from "@/types/interfaces/calendar";
+  import { CalendarParticipantCompleteReq } from "@/types/interfaces/calendar";
   import { CalendarCompleteModeEnum } from "@/types/enums/calendar";
-  import { getStatusBarHeight } from "@/utils/system.uts";
+  import { getSafeAreaBottom } from "@/utils/system.uts";
   import ChatStagedSpinner from "@/components/chat-staged-spinner/chat-staged-spinner.uvue";
+  import SpinLoading from "@/subpackages/components/spin-loading/spin-loading.uvue";
   import { shortTodoFileName, todoFileIcon } from "../todo-file-label.uts";
 
   const emit = defineEmits<{
@@ -140,37 +140,6 @@
   const remark = ref<string>("");
   const files = ref<TodoFile[]>([]);
   const submitting = ref<boolean>(false);
-  const spinDeg = ref<number>(0);
-  let spinTimer = 0;
-
-  const spinStyle = computed((): UTSJSONObject => {
-    const style = new UTSJSONObject();
-    style["transform"] = `rotate(${spinDeg.value}deg)`;
-    style["transitionDuration"] = "800ms";
-    style["borderTopColor"] = "#ffffff";
-    style["borderRightColor"] = "#ffffff";
-    return style;
-  });
-
-  function stopSpin(): void {
-    if (spinTimer != 0) {
-      clearTimeout(spinTimer);
-      spinTimer = 0;
-    }
-  }
-
-  // 自递归定时器不能用函数声明（uts 报 error18「找不到名称」），改为前置变量引用。
-  let spinTick: () => void = (): void => {};
-  spinTick = (): void => {
-    spinDeg.value = spinDeg.value + 360;
-    spinTimer = setTimeout(spinTick, 800);
-  };
-
-  function startSpin(): void {
-    stopSpin();
-    spinDeg.value = 0;
-    spinTimer = setTimeout(spinTick, 16);
-  }
   const needSubmit = ref<boolean>(false);
   /** 非创建人，且完成模式为需所有人完成。 */
   const ownPart = ref<boolean>(false);
@@ -181,6 +150,11 @@
   /** 还没完成自己份额的其他责任人。 */
   const pendingNames = ref<string>("");
   const scrollStyle = ref<string>("");
+  const safeBottomPx = ref<number>(getSafeAreaBottom());
+  /** 底部安全区：与详情页底部按钮一致，不用顶部状态栏高度。 */
+  const footStyle = computed((): string => {
+    return "padding-bottom:" + safeBottomPx.value.toString() + "px;";
+  });
   let eventId = "";
   let creator = false;
 
@@ -374,10 +348,7 @@
     ratio = 0.8;
     // #endif
     const sheetMax = Math.floor(windowHeight * ratio);
-    let safety = 0;
-    // #ifndef H5
-    safety = getStatusBarHeight();
-    // #endif
+    const safety = getSafeAreaBottom();
     const chrome = 8 + 48 + 16 + 48 + 12 + safety;
     let scrollMax = sheetMax - chrome;
     if (scrollMax < 160) {
@@ -448,6 +419,8 @@
     remark.value = "";
     clearFiles();
     submitting.value = false;
+    // 部分机型首帧 safeAreaInsets.bottom 为 0，打开时再读一次
+    safeBottomPx.value = getSafeAreaBottom();
     try {
       const obj = JSON.parse(payload) as UTSJSONObject | null;
       if (obj != null) {
@@ -559,7 +532,7 @@
     try {
       const fileKey = await apiCalendarAttachmentUpload(path);
       if (!hasFilePath(path)) {
-        await apiCalendarAttachmentDelete();
+        await apiCalendarAttachmentDelete(fileKey);
         return;
       }
       replaceFile(path, false, false, fileKey);
@@ -597,7 +570,7 @@
     const removed = current[index];
     if (removed.fileKey.length > 0) {
       try {
-        const res = await apiCalendarAttachmentDelete();
+        const res = await apiCalendarAttachmentDelete(removed.fileKey);
         if (apiResCode(res) != SUCCESS_CODE) {
           const message = apiResMessage(res);
           if (message.length > 0) {
@@ -647,7 +620,6 @@
       return;
     }
     submitting.value = true;
-    startSpin();
     try {
       const fileKeys = collectFileKeys();
       const note = remark.value.trim();
@@ -655,8 +627,15 @@
         return;
       }
       if (usesForceComplete()) {
-        const forceQuery = new CalendarIdReq();
+        // 一键完成也要带上本次上传的附件与说明，否则服务端拿不到 completeFileKeys
+        const forceQuery = new CalendarParticipantCompleteReq();
         forceQuery.id = eventId;
+        if (fileKeys.length > 0) {
+          forceQuery.completeFileKeys = fileKeys;
+        }
+        if (note.length > 0) {
+          forceQuery.completeRemark = note;
+        }
         const forceRes = await apiCalendarForceComplete(forceQuery);
         if (apiResCode(forceRes) == SUCCESS_CODE) {
           close();
@@ -693,14 +672,9 @@
         uni.showToast({ title: message, icon: "none" });
       }
     } finally {
-      stopSpin();
       submitting.value = false;
     }
   }
-
-  onUnmounted(() => {
-    stopSpin();
-  });
 
   defineExpose({
     open: open as any,
@@ -1031,17 +1005,16 @@
     justify-content: center;
   }
 
+  /* loading 环统一用 spin-loading 组件（App 端 border 单边颜色 / transition 手写不可靠） */
   .sheet__spin {
     width: 16px;
     height: 16px;
     margin-right: 8px;
-    border-width: 2px;
-    border-style: solid;
-    border-top-color: rgba(255, 255, 255, 0.28);
-    border-right-color: rgba(255, 255, 255, 0.28);
-    border-bottom-color: rgba(255, 255, 255, 0.28);
-    border-left-color: rgba(255, 255, 255, 0.28);
-    border-radius: 8px;
+    flex-shrink: 0;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
   }
 
   .sheet__done--hover {

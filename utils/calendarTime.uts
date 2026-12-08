@@ -1,7 +1,186 @@
 /**
  * 日历本地时间 ↔ epoch 毫秒。
- * 创建/更新待办与日程时，startTime / endTime 按毫秒时间戳提交。
+ * 创建/更新待办与日程时，startTime / endTime 按毫秒时间戳提交（本地时刻 → epoch）。
+ * 详情/列表展示时，接口常回 ISO-8601（多为 UTC Z）；必须先解析再按本地时区取年月日时分，
+ * 不能直接 substring，否则东八区会偏 8 小时。
+ * 无时区串（`YYYY-MM-DD[ T]HH:mm[:ss]`）统一按本地时间解释，不依赖各端 `new Date(string)`
+ * 的默认行为，保证新建待办 / 新建日程选中的时刻保存后回显一致。
  */
+
+function pad2(value: number): string {
+  if (value < 10) {
+    return `0${value}`;
+  }
+  return `${value}`;
+}
+
+function isEpochMsLiteral(text: string): boolean {
+  if (text.length < 12) {
+    return false;
+  }
+  for (let i = 0; i < text.length; i++) {
+    const ch = text.charAt(i);
+    if (ch < "0" || ch > "9") {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * 本地年月日时分秒 → epoch 毫秒。
+ * 用 UTC 分量 + 目标时刻的时区偏移换算，避免各端
+ * `new Date(y, m, d, h, mi, s)` 对本地/UTC 的解释不一致（鸿蒙曾出现整体偏移）。
+ * 偏移取两遍：先按 UTC 时刻估一次，再用得到的时刻校正，兼顾夏令时切换日。
+ */
+function localComponentsToMs(year: number, month: number, day: number, hour: number, minute: number, second: number): number {
+  const utcMs = Date.UTC(year, month - 1, day, hour, minute, second);
+  if (isNaN(utcMs)) {
+    return 0;
+  }
+  let offsetMinutes = new Date(utcMs).getTimezoneOffset();
+  let ms = utcMs + offsetMinutes * 60 * 1000;
+  offsetMinutes = new Date(ms).getTimezoneOffset();
+  ms = utcMs + offsetMinutes * 60 * 1000;
+  return ms;
+}
+
+/** 字符串是否带显式时区（末尾 Z 或日期后出现 ±HH:mm / ±HHmm）。 */
+function hasExplicitTimeZone(text: string): boolean {
+  const len = text.length;
+  if (len == 0) {
+    return false;
+  }
+  const last = text.charAt(len - 1);
+  if (last == "Z" || last == "z") {
+    return true;
+  }
+  // 日期部分（前 10 位）里的 '-' 不算时区；之后出现 +/- 视为偏移
+  for (let i = 10; i < len; i++) {
+    const ch = text.charAt(i);
+    if (ch == "+" || ch == "-") {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * 无时区的 `YYYY-MM-DD[ T]HH:mm[:ss]` 按本地时间解析。
+ * 不依赖 `new Date(string)` 的各端差异（部分端把无时区串按 UTC 解释，东八区会偏 8 小时）。
+ * @returns 毫秒；格式不匹配时返回 0
+ */
+function parseNaiveLocalMs(text: string): number {
+  const len = text.length;
+  if (len < 10) {
+    return 0;
+  }
+  if (text.charAt(4) != "-" || text.charAt(7) != "-") {
+    return 0;
+  }
+  const year = parseInt(text.substring(0, 4));
+  const month = parseInt(text.substring(5, 7));
+  const day = parseInt(text.substring(8, 10));
+  if (isNaN(year) || isNaN(month) || isNaN(day)) {
+    return 0;
+  }
+  let hour = 0;
+  let minute = 0;
+  let second = 0;
+  if (len >= 16) {
+    const sep = text.charAt(10);
+    if (sep == "T" || sep == "t" || sep == " ") {
+      const h = parseInt(text.substring(11, 13));
+      const mi = parseInt(text.substring(14, 16));
+      if (!isNaN(h) && !isNaN(mi)) {
+        hour = h;
+        minute = mi;
+      }
+      if (len >= 19 && text.charAt(16) == ":") {
+        const s = parseInt(text.substring(17, 19));
+        if (!isNaN(s)) {
+          second = s;
+        }
+      }
+    }
+  }
+  return localComponentsToMs(year, month, day, hour, minute, second);
+}
+
+/**
+ * 将接口返回的日历时间解析为 epoch 毫秒。
+ * 支持十进制毫秒时间戳，以及 ISO-8601（含 Z / ±偏移）。
+ * 无时区串（`YYYY-MM-DD[ T]HH:mm[:ss]`）统一按本地时间解析，避免各端差异。
+ * @param raw 接口 startTime / endTime / completedTime
+ * @returns 毫秒；无法解析时返回 0
+ */
+export function parseCalendarTimeToMs(raw: string): number {
+  const text = raw.trim();
+  if (text.length == 0) {
+    return 0;
+  }
+  if (isEpochMsLiteral(text)) {
+    const ms = parseFloat(text);
+    if (isNaN(ms) || ms <= 0) {
+      return 0;
+    }
+    return ms;
+  }
+  // 无时区串按本地时间解释：与新建待办/日程「选中的本地时刻」口径一致，
+  // 避免部分端把无时区串按 UTC 解析导致列表 / 日历偏移。
+  if (!hasExplicitTimeZone(text)) {
+    const naiveMs = parseNaiveLocalMs(text);
+    if (naiveMs > 0) {
+      return naiveMs;
+    }
+  }
+  const parsed = new Date(text);
+  const ms = parsed.getTime();
+  if (isNaN(ms) || ms <= 0) {
+    return 0;
+  }
+  return ms;
+}
+
+/**
+ * epoch 毫秒 → 本地 `YYYY-MM-DD`。
+ * @param ms epoch 毫秒
+ */
+export function epochMsToLocalYmd(ms: number): string {
+  if (ms <= 0) {
+    return "";
+  }
+  const date = new Date(ms);
+  return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}`;
+}
+
+/**
+ * epoch 毫秒 → 本地 `HH:mm`。
+ * @param ms epoch 毫秒
+ */
+export function epochMsToLocalHm(ms: number): string {
+  if (ms <= 0) {
+    return "";
+  }
+  const date = new Date(ms);
+  return `${pad2(date.getHours())}:${pad2(date.getMinutes())}`;
+}
+
+/**
+ * 接口时间 → 本地 `YYYY-MM-DD`（展示 / 按日归类统一入口）。
+ * @param raw 接口 startTime / endTime / completedTime
+ */
+export function calendarTimeToLocalYmd(raw: string): string {
+  return epochMsToLocalYmd(parseCalendarTimeToMs(raw));
+}
+
+/**
+ * 接口时间 → 本地 `HH:mm`（展示统一入口）。
+ * @param raw 接口 startTime / endTime / completedTime
+ */
+export function calendarTimeToLocalHm(raw: string): string {
+  return epochMsToLocalHm(parseCalendarTimeToMs(raw));
+}
 
 /**
  * 本地日历时间转 epoch 毫秒。
@@ -41,7 +220,7 @@ export function localDateTimeToEpochMs(dateYmd: string, timeHms: string = ""): n
       }
     }
   }
-  return new Date(year, month - 1, day, hour, minute, second).getTime();
+  return localComponentsToMs(year, month, day, hour, minute, second);
 }
 
 /**
@@ -56,4 +235,20 @@ export function localDateTimeToEpochMsText(dateYmd: string, timeHms: string = ""
     return "";
   }
   return `${ms}`;
+}
+
+/**
+ * 本地某日 00:00:00 的 epoch 毫秒字符串（查询窗口 beginTime）。
+ * @param dateYmd YYYY-MM-DD
+ */
+export function localDayBeginEpochMsText(dateYmd: string): string {
+  return localDateTimeToEpochMsText(dateYmd, "00:00:00");
+}
+
+/**
+ * 本地某日 23:59:59 的 epoch 毫秒字符串（查询窗口 endTime）。
+ * @param dateYmd YYYY-MM-DD
+ */
+export function localDayEndEpochMsText(dateYmd: string): string {
+  return localDateTimeToEpochMsText(dateYmd, "23:59:59");
 }

@@ -7,7 +7,7 @@
     :style="harmonyPullPaneStyle"
     :direction="(menuVisible && ROW_MENU_LOCK_SCROLL) || scrollLocked || harmonyPullSettling ? 'none' : 'vertical'"
     :show-scrollbar="false"
-    :scroll-into-view="scrollAnchor"
+    :scroll-into-view="renderedScrollAnchor"
     :lower-threshold="CONV_PREFETCH_THRESHOLD_PX"
     :bounces="false"
     :refresher-enabled="pullEntryEnabled && !menuVisible && !scrollLocked && !harmonyPullSettling"
@@ -34,7 +34,7 @@
     class="im-pane"
     :direction="menuVisible || scrollLocked || pullReboundLocked ? 'none' : 'vertical'"
     :show-scrollbar="false"
-    :scroll-into-view="scrollAnchor"
+    :scroll-into-view="renderedScrollAnchor"
     :lower-threshold="CONV_PREFETCH_THRESHOLD_PX"
     :bounces="false"
     @scroll="handlePaneScroll($event)"
@@ -53,10 +53,13 @@
         <text class="im-state__text">{{ failed ? t("Mobile.Message.loadFailed") : t("Mobile.Message.emptyMessages") }}</text>
       </view>
       <template v-else>
-        <view v-for="(conv, index) in conversations" :key="conv.convId">
+        <view :style="rowWindow.beforeStyle" />
+        <!-- 视口内按槽位复用节点。行 ID 和操作始终使用当前会话。 -->
+        <view v-for="(conv, index) in visibleConversations" :key="index">
           <view
             :id="`row-${conv.convId}`"
             class="chat-item"
+            :style="convRowStyle"
             :class="[
               pressedRowId == conv.convId ? 'chat-item--active' : '',
               menuVisible && menuRowId == conv.convId ? 'chat-item--menu-on' : '',
@@ -68,9 +71,18 @@
             @touchend="emitRowTouchEnd(conv, $event)"
             @touchcancel="emitRowTouchCancel"
           >
-            <conv-row-item :conv="conv" @avatar-loaded="emitAvatarLoaded(conv)" @avatar-error="emitAvatarError(conv)" />
+            <view class="chat-item__row">
+              <conv-row-item
+                :conv="conv"
+                :avatar-visible="true"
+                @avatar-loaded="emitAvatarLoaded(conv)"
+                @avatar-error="emitAvatarError(conv)"
+              />
+            </view>
+            <view class="chat-item__divider"></view>
           </view>
         </view>
+        <view :style="rowWindow.afterStyle" />
         <view v-if="loadingMore" class="im-foot">
           <text class="im-foot__text">{{ t("Mobile.Page.loadingMore") }}</text>
         </view>
@@ -89,7 +101,9 @@
 </template>
 
 <script setup lang="uts">
-  import { getCurrentInstance, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
+  import { computed, getCurrentInstance, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
+  import { fixedImRowWindow, IM_DIRECTORY_ROW_HEIGHT, ImRowWindow } from "@/utils/im/rowWindow";
+  import { createImWorkSampler } from "@/utils/diagnostics/imWork";
   import { emptyI18nParams, t as translateFn } from "@/utils/i18n";
   import ConvRowItem from "./conv-row-item.uvue";
   import { ImConvRow } from "./im-row-models.uts";
@@ -174,6 +188,40 @@
   /** 距列表底部约一屏前触发下一页预取；回包是否上屏由父页面的滚动空闲提交控制。 */
   const CONV_PREFETCH_THRESHOLD_PX = 800;
   let paneScrollTop = 0;
+  // 头像和内边距沿用目录行高，额外计入底部 1px 分割线。
+  const convRowHeight = IM_DIRECTORY_ROW_HEIGHT + 1;
+  const convRowStyle = "height: " + convRowHeight + "px; box-sizing: border-box;";
+  const viewportHeight = uni.getWindowInfo().windowHeight;
+  const rowWindow = ref<ImRowWindow>(fixedImRowWindow(props.conversations.length, convRowHeight, viewportHeight, 0));
+  const visibleConversations = computed<ImConvRow[]>((): ImConvRow[] =>
+    props.conversations.slice(rowWindow.value.start, rowWindow.value.end));
+  const renderedScrollAnchor = ref<string>("");
+  const sampleWindow = createImWorkSampler("/pages/message/message", "conversation_window");
+
+  function updateRowWindow(offset: number): void {
+    const count = props.conversations.length;
+    const next = fixedImRowWindow(count, convRowHeight, viewportHeight, offset);
+    const previous = rowWindow.value;
+    if (next.start == previous.start && next.end == previous.end && next.afterStyle == previous.afterStyle) return;
+    rowWindow.value = next;
+    sampleWindow("update", count, next.end - next.start, 0);
+  }
+
+  watch((): number => props.conversations.length, (): void => {
+    updateRowWindow(paneScrollTop);
+  });
+  watch((): string => props.scrollAnchor, (anchor: string): void => {
+    renderedScrollAnchor.value = "";
+    if (anchor.length == 0) return;
+    const index = props.conversations.findIndex((row: ImConvRow): boolean => "row-" + row.convId == anchor);
+    if (index < 0) return;
+    paneScrollTop = index * convRowHeight;
+    updateRowWindow(paneScrollTop);
+    nextTick((): void => {
+      if (props.scrollAnchor == anchor) renderedScrollAnchor.value = anchor;
+    });
+  });
+
   let pullCandidate = false;
   let pullDragging = false;
   let pullStartX = 0;
@@ -458,6 +506,7 @@
   function handlePaneScroll(eventValue: Any): void {
     const e = eventValue as UniScrollEvent;
     paneScrollTop = Math.max(0, e.detail.scrollTop);
+    updateRowWindow(paneScrollTop);
     emit("scroll");
   }
 
@@ -615,7 +664,12 @@
   .im-state__text { font-size: 14px; line-height: 20px; color: #94929c; }
   .im-foot { padding: 14px 0 22px; display: flex; flex-direction: row; justify-content: center; }
   .im-foot__text { font-size: 12px; line-height: 17px; color: #c0bec8; }
-  .chat-item { display: flex; flex-direction: row; align-items: center; padding: 10.5px 16px; }
+  /* 外壳纵向：行内容 + 底部分割线（行内边距下沉到 __row，分割线才能贴行底且不压头像列） */
+  .chat-item { display: flex; flex-direction: column; padding: 0; }
+  .chat-item__row { display: flex; flex-direction: row; align-items: center; padding: 10.5px 16px; }
+  /* 文案区分割线：起点=行左内边距 16 + 头像 46 + 头像右间距 14 = 76px，
+     头像列下方留白不画线（同微信/飞书会话列表） */
+  .chat-item__divider { height: 1px; margin-left: 76px; background-color: #f0f0f3; }
   .chat-item--pinned { background-color: #f7f6fb; }
   .chat-item--active { background-color: #eceaf3; }
   .chat-item--menu-on { background-color: #eceaf3; }

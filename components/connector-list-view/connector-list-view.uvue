@@ -19,14 +19,22 @@
           :key="item.key"
           class="connector-row"
           :class="{ 'connector-row--simple': variant == 'simple', 'connector-row--search': type == 'search' }"
+          @click="openDetail(item)"
         >
           <view
             class="connector-icon"
             :class="{ 'connector-icon--simple': variant == 'simple', 'connector-icon--search': type == 'search' }"
-            :style="{ backgroundColor: iconBackground(index) }"
+            :style="{ backgroundColor: item.icon.length > 0 ? 'transparent' : iconBackground(index) }"
           >
             <!-- vapor: 原尺寸变体靠 .connector-icon--simple 后代选择器（vapor 丢弃），改在元素上绑变体单类 -->
-            <image v-if="item.icon.length > 0" class="connector-icon-image" :class="{ 'connector-icon-image--simple': variant == 'simple' }" :src="item.icon" mode="aspectFit" />
+            <image
+              v-if="item.icon.length > 0"
+              class="connector-icon-image"
+              :class="{ 'connector-icon-image--simple': variant == 'simple' }"
+              :src="item.icon"
+              mode="aspectFill"
+              @error="handleIconError(item)"
+            />
             <text v-else class="connector-icon-fallback">{{ iconFallback(item.name) }}</text>
           </view>
           <view class="connector-main">
@@ -44,7 +52,7 @@
             v-if="variant == 'default' && item.connected"
             class="connector-disconnect"
             :class="isDisconnectBusy(item.key) || isBusy(item.key) ? 'connector-disconnect--disabled' : ''"
-            @tap.stop="disconnectItem(item)"
+            @click.stop="disconnectItem(item)"
           >
             <text class="connector-disconnect-text">{{ isDisconnectBusy(item.key) ? t("Mobile.Common.loading") : t("Mobile.ConnectorList.disconnect") }}</text>
           </view>
@@ -52,7 +60,7 @@
             v-if="variant == 'default'"
             class="connector-switch"
             :class="item.connected && item.connectionEnabled ? 'connector-switch--on' : ''"
-            @tap.stop="handleSwitchTap(item)"
+            @click.stop="handleSwitchTap(item)"
           >
             <view
               class="connector-switch-knob"
@@ -69,59 +77,30 @@
       </view>
     </scroll-view>
 
-    <uni-modal-popup ref="credentialPopupRef" position="center" width="88%" :show-header="false" :body-scroll="false" @update-visible="handleCredentialVisible">
-      <view class="credential-modal">
-        <view class="credential-header">
-          <text class="credential-title">{{ credentialItem != null ? credentialItem.name : t("Mobile.CreateHub.connector") }}</text>
-          <view class="credential-close" @click="closeCredentialModal">
-            <view class="close-line close-line--left" />
-            <view class="close-line close-line--right" />
-          </view>
-        </view>
-        <text class="credential-hint">{{ t("Mobile.ConnectorList.credentialHint") }}</text>
-        <scroll-view class="credential-scroll" direction="vertical" :show-scrollbar="false" :style="credentialScrollStyle">
-          <view v-for="field in credentialFields" :key="field.name" class="credential-field">
-            <text class="credential-label">{{ field.label }}</text>
-            <input
-              class="credential-input"
-              :password="field.secret"
-              :placeholder="field.placeholder"
-              v-model="field.value"
-            />
-          </view>
-        </scroll-view>
-        <view class="credential-submit" :class="credentialSubmitting ? 'credential-submit--disabled' : ''" @click="submitCredentials">
-          <text class="credential-submit-text">{{ credentialSubmitting ? t("Mobile.Common.loading") : t("Mobile.ConnectorList.connect") }}</text>
-        </view>
-      </view>
-    </uni-modal-popup>
+    <connector-connect-modal
+      ref="credentialModalRef"
+      :title="credentialItem != null ? credentialItem.name : ''"
+      :fields="credentialFields"
+      :guide-md="credentialGuideMd"
+      :submitting="credentialSubmitting"
+      @connect="submitCredentials"
+      @close="handleCredentialClose"
+    />
 
-    <uni-modal-popup ref="devicePopupRef" position="center" width="88%" :show-header="false" :body-scroll="false" @update-visible="handleDeviceVisible">
-      <view class="device-modal">
-        <view class="credential-header">
-          <text class="credential-title">{{ t("Mobile.ConnectorList.scanConnect") }}</text>
-          <view class="credential-close" @click="closeDeviceModal">
-            <view class="close-line close-line--left" />
-            <view class="close-line close-line--right" />
-          </view>
-        </view>
-        <view class="device-qr-box">
-          <image v-if="deviceQrUrl.length > 0" class="device-qr" :src="deviceQrUrl" mode="aspectFit" />
-          <text v-else class="state-text">{{ t("Mobile.Common.loading") }}</text>
-        </view>
-        <text class="device-hint">{{ t("Mobile.ConnectorList.scanHint") }}</text>
-        <text class="device-code">{{ deviceUserCode }}</text>
-        <view class="credential-submit" @click="startDeviceAuthorize">
-          <text class="credential-submit-text">{{ t("Mobile.ConnectorList.refreshQr") }}</text>
-        </view>
-      </view>
-    </uni-modal-popup>
+    <connector-device-modal
+      ref="deviceModalRef"
+      :qr-url="deviceQrUrl"
+      :user-code="deviceUserCode"
+      @refresh="startDeviceAuthorize"
+      @close="handleDeviceClose"
+    />
   </view>
 </template>
 
 <script setup lang="uts">
   import { computed, getCurrentInstance, nextTick, onMounted, onUnmounted, ref, watch, type ComponentPublicInstance } from "vue";
-  import UniModalPopup from "@/components/uni-modal-popup/uni-modal-popup.uvue";
+  import ConnectorConnectModal from "@/components/connector-connect-modal/connector-connect-modal.uvue";
+  import ConnectorDeviceModal from "@/components/connector-device-modal/connector-device-modal.uvue";
   import {
     apiConnectorConnectionCreate,
     apiConnectorConnectionDelete,
@@ -135,13 +114,19 @@
   } from "@/servers/connector";
   import { ConnectorCredentialField, ConnectorListItem, type ConnectorListSourceType, type ConnectorListVariant } from "@/types/interfaces/connector";
   import { SUCCESS_CODE } from "@/constants/codes.constants";
-  import { ACCESS_TOKEN } from "@/constants/home.constants";
-  import { getApiBaseUrl } from "@/constants/config";
+  import { EVENT_TYPE } from "@/constants/event.constants";
   import { apiResCode, apiResData, apiResMessage, apiErrorMessage } from "@/utils/apiResponse";
   import { handleExternalLink } from "@/utils/system";
-  import { encodeQr } from "@/utils/qrcode/qrcodeEncoder";
-  import { qrPngDataUrl } from "@/utils/qrcode/qrPng";
+  import { resolveConnectorDeviceQr } from "@/utils/connectorDeviceQr.uts";
+  import {
+    connectorCredentialFields,
+    connectorGuideMarkdown,
+    readConnectorNumber as readNumber,
+    readConnectorText as readString,
+  } from "@/utils/connectorProvider.uts";
+  import eventBus from "@/utils/eventBus";
   import { t as translateFn, emptyI18nParams } from "@/utils/i18n";
+  import { resolveDisplayImageUrl } from "@/utils/remoteSvgImage";
 
   const t = (key: string): string => translateFn(key, emptyI18nParams(), "");
   const props = withDefaults(defineProps<{
@@ -151,6 +136,11 @@
     category?: string;
     spaceId?: number;
     pageSize?: number;
+    /**
+     * 首次加载延迟（ms）。底部弹层滑入动画期间不要建列表：
+     * App 端 page-container 是打开时才挂载，列表首帧布局会落在动画里造成掉帧。
+     */
+    loadDelayMs?: number;
   }>(), {
     type: "system",
     variant: "default",
@@ -158,6 +148,7 @@
     category: "",
     spaceId: 0,
     pageSize: 20,
+    loadDelayMs: 0,
   });
   const emit = defineEmits<{
     (e: "loaded", type: string, count: number): void;
@@ -201,19 +192,16 @@
   let oauthPollTimer: number | null = null;
   let oauthPollCount = 0;
   let devicePollTimer: number | null = null;
+  let initialLoadTimer: number | null = null;
 
-  const credentialPopupRef = ref<any | null>(null);
+  const credentialModalRef = ref<any | null>(null);
   const credentialItem = ref<ConnectorListItem | null>(null);
   const credentialFields = ref<ConnectorCredentialField[]>([] as ConnectorCredentialField[]);
-  /** 字段少时跟内容走；超出 320px 后在弹窗内纵向滚动，连接按钮保持可见。 */
-  const credentialScrollStyle = computed((): string => {
-    const content = credentialFields.value.length * 74;
-    const height = content > 320 ? 320 : content;
-    return "height: " + height + "px;";
-  });
+  /** 连接说明（详情接口 guideMd）：弹窗内展示，避免连接前还要去别处看用法 */
+  const credentialGuideMd = ref<string>("");
   const credentialSubmitting = ref<boolean>(false);
 
-  const devicePopupRef = ref<any | null>(null);
+  const deviceModalRef = ref<any | null>(null);
   const deviceItem = ref<ConnectorListItem | null>(null);
   const deviceQrUrl = ref<string>("");
   const deviceUserCode = ref<string>("");
@@ -222,24 +210,17 @@
 
   const backgrounds = ["#f2f0ff", "#eef8ff", "#f1f8f2", "#fff4ed"] as string[];
 
-  function readString(obj: UTSJSONObject, key: string): string {
-    const raw = obj[key];
-    return raw != null ? `${raw}` : "";
-  }
-
-  function readNumber(obj: UTSJSONObject, key: string): number {
-    const raw = obj[key];
-    if (raw == null) return 0;
-    const value = parseFloat(`${raw}`);
-    return isNaN(value) ? 0 : value;
-  }
-
   function iconBackground(index: number): string {
     return props.variant == "simple" ? "transparent" : backgrounds[index % backgrounds.length];
   }
 
   function iconFallback(name: string): string {
-    return name.length > 0 ? name.substring(0, 1) : "C";
+    const normalized = name.trim();
+    return normalized.length > 0 ? normalized.substring(0, 1) : "C";
+  }
+
+  function handleIconError(item: ConnectorListItem): void {
+    item.icon = "";
   }
 
   function isBusy(key: string): boolean {
@@ -300,6 +281,13 @@
     return item;
   }
 
+  async function resolveConnectorIcon(item: ConnectorListItem): Promise<void> {
+    // 鸿蒙 <image> 不能携带请求鉴权；受保护图标先转成本地展示地址。
+    // #ifdef APP-HARMONY
+    if (item.icon.length > 0) item.icon = await resolveDisplayImageUrl(item.icon, 70, 70);
+    // #endif
+  }
+
   function responseRows(data: any | null): any[] {
     if (data == null) return [] as any[];
     if (Array.isArray(data)) return data as any[];
@@ -312,6 +300,20 @@
     if (props.type == "system") return "official";
     if (props.type == "team") return "space";
     return "";
+  }
+
+  /**
+   * 列表指纹：内容完全一致时跳过整表替换。
+   * 静默刷新（弹层每次打开都会重拉）若照常替换 items，
+   * Android 会把所有行原生节点销毁重建 —— 掉帧的主因。
+   */
+  function itemsSignature(list: ConnectorListItem[]): string {
+    let sig = "";
+    for (let i = 0; i < list.length; i++) {
+      const item = list[i];
+      sig = `${sig}|${item.key}|${item.connected ? 1 : 0}${item.connectionEnabled ? 1 : 0}${item.connectionId}|${item.name}|${item.description}|${item.icon}`;
+    }
+    return sig;
   }
 
   async function load(reset: boolean, silent: boolean = false): Promise<void> {
@@ -346,8 +348,15 @@
           next.push(item);
         }
       }
-      if (reset) items.value = next;
-      else items.value = [...items.value, ...next];
+      const iconTasks: Promise<void>[] = [] as Promise<void>[];
+      for (let i = 0; i < next.length; i++) iconTasks.push(resolveConnectorIcon(next[i]));
+      await Promise.all(iconTasks);
+      if (id != requestId) return;
+      if (reset) {
+        if (itemsSignature(items.value) != itemsSignature(next)) items.value = next;
+      } else {
+        items.value = [...items.value, ...next];
+      }
       currentPage.value = page;
       hasMore.value = props.type != "connected" && rows.length >= props.pageSize;
       if (reset) emit("loaded", props.type, next.length);
@@ -563,41 +572,6 @@
     }
   }
 
-  function buildCredentialFields(provider: UTSJSONObject): ConnectorCredentialField[] {
-    const result = [] as ConnectorCredentialField[];
-    const authType = readString(provider, "authType");
-    const authConfigRaw = provider["authConfig"];
-    const authConfig = authConfigRaw != null ? authConfigRaw as UTSJSONObject : new UTSJSONObject();
-    const fieldsRaw = authConfig["fields"];
-    if (fieldsRaw != null) {
-      const rows = fieldsRaw as any[];
-      for (let i = 0; i < rows.length; i++) {
-        const raw = rows[i] as UTSJSONObject;
-        const field = new ConnectorCredentialField();
-        field.name = readString(raw, "name");
-        field.label = readString(raw, "label");
-        if (field.label.length == 0) field.label = field.name;
-        field.placeholder = readString(raw, "placeholder");
-        field.secret = raw["secret"] != false;
-        if (field.name.length > 0) result.push(field);
-      }
-    }
-    if (result.length == 0 && authType == "api_key") {
-      const field = new ConnectorCredentialField();
-      field.name = readString(authConfig, "keyName");
-      if (field.name.length == 0) field.name = "apiKey";
-      field.label = field.name;
-      result.push(field);
-    }
-    if (result.length == 0 && authType == "bearer") {
-      const field = new ConnectorCredentialField();
-      field.name = "token";
-      field.label = "Token";
-      result.push(field);
-    }
-    return result;
-  }
-
   function callPopup(inst: any | null, method: string): void {
     if (inst != null) (inst as ComponentPublicInstance).$callMethod(method);
   }
@@ -607,15 +581,16 @@
     try {
       const provider = await providerFromDetail(item, true);
       if (provider == null) return;
-      const fields = buildCredentialFields(provider);
+      const fields = connectorCredentialFields(provider);
       if (fields.length == 0) {
         uni.showToast({ title: t("Mobile.ConnectorList.credentialMissing"), icon: "none" });
         return;
       }
       credentialItem.value = item;
       credentialFields.value = fields;
+      credentialGuideMd.value = connectorGuideMarkdown(provider);
       await nextTick();
-      callPopup(credentialPopupRef.value, "open");
+      callPopup(credentialModalRef.value, "open");
     } finally {
       setBusy(item.key, false);
     }
@@ -624,25 +599,25 @@
   function closeCredentialModal(): void {
     const item = credentialItem.value;
     if (item != null) setBusy(item.key, false);
-    callPopup(credentialPopupRef.value, "close");
+    callPopup(credentialModalRef.value, "close");
   }
 
-  function handleCredentialVisible(visible: boolean): void {
-    if (!visible) {
-      const item = credentialItem.value;
-      if (item != null) setBusy(item.key, false);
-      credentialItem.value = null;
-      credentialFields.value = [] as ConnectorCredentialField[];
-      credentialSubmitting.value = false;
-    }
+  /** 弹窗关闭（含遮罩点击）：释放条目 busy 并清空本次填报数据 */
+  function handleCredentialClose(): void {
+    const item = credentialItem.value;
+    if (item != null) setBusy(item.key, false);
+    credentialItem.value = null;
+    credentialFields.value = [] as ConnectorCredentialField[];
+    credentialGuideMd.value = "";
+    credentialSubmitting.value = false;
   }
 
-  async function submitCredentials(): Promise<void> {
+  async function submitCredentials(formFields: ConnectorCredentialField[]): Promise<void> {
     const item = credentialItem.value;
     if (item == null || credentialSubmitting.value) return;
     const fields = new UTSJSONObject();
-    for (let i = 0; i < credentialFields.value.length; i++) {
-      const field = credentialFields.value[i];
+    for (let i = 0; i < formFields.length; i++) {
+      const field = formFields[i];
       if (field.value.trim().length == 0) {
         uni.showToast({ title: t("Mobile.ConnectorList.credentialRequired"), icon: "none" });
         return;
@@ -685,7 +660,7 @@
     stopDevicePolling();
     const item = deviceItem.value;
     if (item != null) setBusy(item.key, false);
-    callPopup(devicePopupRef.value, "close");
+    callPopup(deviceModalRef.value, "close");
   }
 
   // UTS 的 setTimeout 回调必须同步（Function0<Unit>），异步轮询体拆出为具名 async 函数；
@@ -731,40 +706,11 @@
     }, deviceInterval.value * 1000);
   }
 
-  function looksLikeQrImage(url: string): boolean {
-    const lower = url.toLowerCase();
-    return lower.startsWith("data:image") || lower.includes(".png") || lower.includes(".jpg") || lower.includes(".jpeg") || lower.includes(".webp") || lower.includes(".gif");
-  }
-
-  /** 鸿蒙 image 不带登录头，远程码图会空白。图片先落到本地；授权链接则本地画码。 */
+  /** 二维码地址解析（授权链接本地画码 / 鸿蒙远程图落本地）见 utils/connectorDeviceQr */
   function applyDeviceQr(rawUrl: string): void {
-    if (rawUrl.length == 0) return;
-    let url = rawUrl;
-    if (url.indexOf("http://") != 0 && url.indexOf("https://") != 0 && url.indexOf("data:") != 0) {
-      url = `${getApiBaseUrl()}${url.startsWith("/") ? url : `/${url}`}`;
-    }
-    if (!looksLikeQrImage(url)) {
-      const encoded = encodeQr(url);
-      if (encoded != null) deviceQrUrl.value = qrPngDataUrl(encoded, 8, 2);
-      return;
-    }
-    // #ifdef APP-HARMONY
-    const header = new UTSJSONObject();
-    const tokenRaw = uni.getStorageSync(ACCESS_TOKEN);
-    const token = tokenRaw != null ? `${tokenRaw}`.trim() : "";
-    if (token.length > 0) header["Authorization"] = `Bearer ${token}`;
-    uni.downloadFile({
-      url,
-      header,
-      success: (res) => {
-        const path = res.tempFilePath != null ? `${res.tempFilePath}` : "";
-        if (res.statusCode == 200 && path.length > 0) deviceQrUrl.value = path;
-      },
+    resolveConnectorDeviceQr(rawUrl, (url: string): void => {
+      deviceQrUrl.value = url;
     });
-    // #endif
-    // #ifndef APP-HARMONY
-    deviceQrUrl.value = url;
-    // #endif
   }
 
   async function startDeviceAuthorize(): Promise<void> {
@@ -800,20 +746,19 @@
     setBusy(item.key, true);
     deviceItem.value = item;
     await nextTick();
-    callPopup(devicePopupRef.value, "open");
+    callPopup(deviceModalRef.value, "open");
     await startDeviceAuthorize();
   }
 
-  function handleDeviceVisible(visible: boolean): void {
-    if (!visible) {
-      const item = deviceItem.value;
-      if (item != null) setBusy(item.key, false);
-      stopDevicePolling();
-      deviceItem.value = null;
-      deviceQrUrl.value = "";
-      deviceUserCode.value = "";
-      deviceState.value = "";
-    }
+  /** 扫码弹窗关闭（含遮罩点击）：停轮询并清空本次授权态 */
+  function handleDeviceClose(): void {
+    const item = deviceItem.value;
+    if (item != null) setBusy(item.key, false);
+    stopDevicePolling();
+    deviceItem.value = null;
+    deviceQrUrl.value = "";
+    deviceUserCode.value = "";
+    deviceState.value = "";
   }
 
   async function connectItem(item: ConnectorListItem): Promise<void> {
@@ -840,6 +785,31 @@
     else connectItem(item);
   }
 
+  /**
+   * 行点击：进入连接器详情页（展示描述 / 连接说明 / 提示词，并在页内发起连接）。
+   * 开关与「断开」按钮用 @click.stop 拦住，不触发行级跳转。
+   */
+  function openDetail(item: ConnectorListItem): void {
+    if (props.variant != "default") return;
+    if (isBusy(item.key) || isDisconnectBusy(item.key)) return;
+    const spaceId = item.spaceId > 0 ? item.spaceId : (props.type == "team" ? props.spaceId : 0);
+    const query = `service=${encodeURIComponent(item.rawId)}&spaceId=${spaceId}&name=${encodeURIComponent(item.name)}`;
+    uni.navigateTo({ url: `/pages/connector-list/connector-detail?${query}` });
+  }
+
+  /**
+   * 详情页连接/断开成功：本列表静默重拉，并向宿主冒泡 connected-change，
+   * 让「已连接」页签显隐/回落跟着刷新（与列表内开关操作同口径）。
+   * ★回调必须单参具名函数：eventBus 单参分发，裸箭头/变参形态在 Android 绑不上。
+   */
+  function onConnectorConnectionChanged(payload: any): void {
+    load(true, true);
+    if (payload instanceof UTSJSONObject) {
+      const item = payload as UTSJSONObject;
+      emit("connected-change", item, item["connected"] == true);
+    }
+  }
+
   watch((): string => props.keyword, (value: string): void => {
     const pendingTimer = keywordTimer;
     if (pendingTimer != null) clearTimeout(pendingTimer);
@@ -854,8 +824,23 @@
     (): void => { fillViewportIfNeeded(); },
   );
 
-  onMounted(() => { load(true); });
+  onMounted(() => {
+    if (props.loadDelayMs > 0) {
+      initialLoadTimer = setTimeout(() => {
+        initialLoadTimer = null;
+        load(true);
+      }, props.loadDelayMs);
+    } else {
+      load(true);
+    }
+    eventBus.on(`${EVENT_TYPE.ConnectorConnectionChanged}`, onConnectorConnectionChanged);
+  });
   onUnmounted(() => {
+    const pendingLoad = initialLoadTimer;
+    if (pendingLoad != null) {
+      clearTimeout(pendingLoad);
+      initialLoadTimer = null;
+    }
     const pendingTimer = keywordTimer;
     if (pendingTimer != null) clearTimeout(pendingTimer);
     stopOauthPolling();
@@ -864,6 +849,7 @@
       clearInterval(spinnerTimer);
       spinnerTimer = 0;
     }
+    eventBus.off(`${EVENT_TYPE.ConnectorConnectionChanged}`, onConnectorConnectionChanged);
   });
 
   defineExpose({ refresh: (): void => { load(true); }, refreshSilent: (): void => { load(true, true); } });
@@ -874,15 +860,15 @@
   .connector-list { flex: 1; height: 100%; min-height: 0; }
   .connector-items { display: flex; flex-direction: column; padding: 0 14px 12px; }
   .connector-items--search { padding: 6px 12px 12px; }
-  .connector-row { display: flex; flex-direction: row; align-items: center; min-height: 61px; padding: 9px 0; border-bottom: 1px solid #eeeef3; box-sizing: border-box; }
+  .connector-row { display: flex; flex-direction: row; align-items: center; min-height: 54px; padding: 6px 0; border-bottom: 1px solid #eeeef3; box-sizing: border-box; }
   .connector-row--simple { min-height: 36px; padding: 5px 4px; border-bottom-width: 0; }
-  .connector-row--search { height: 56px; min-height: 0; padding: 0 6px; border-bottom: 1px solid #f1f2f5; }
-  .connector-icon { flex-shrink: 0; width: 35px; height: 35px; margin-right: 9px; border-radius: 9px; display: flex; align-items: center; justify-content: center; overflow: hidden; }
+  .connector-row--search { height: 52px; min-height: 0; padding: 0 6px; border-bottom: 1px solid #f1f2f5; }
+  .connector-icon { flex-shrink: 0; width: 33px; height: 33px; margin-right: 9px; border-radius: 9px; display: flex; align-items: center; justify-content: center; overflow: hidden; }
   .connector-icon--simple { width: 26px; height: 26px; margin-right: 8px; border-radius: 7px; }
   .connector-icon--search { width: 36px; height: 36px; margin-right: 10px; border-radius: 8px; }
-  .connector-icon-image { width: 25px; height: 25px; }
+  .connector-icon-image { width: 100%; height: 100%; }
   /* vapor: R3 变体单类（原 .connector-icon--simple 后代选择器运行时丢弃），模板已同步绑定 */
-  .connector-icon-image--simple { width: 22px; height: 22px; border-radius: 5px; }
+  .connector-icon-image--simple { border-radius: 5px; }
   .connector-icon-fallback { color: #5147ff; font-size: 15px; font-weight: 700; }
   .connector-main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
   .connector-name { color: #202028; font-size: 14.5px; font-weight: 600; line-height: 20px; lines: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -910,23 +896,4 @@
   .state-box { display: flex; align-items: center; justify-content: center; min-height: 180px; }
   .state-text { color: #9999a3; font-size: 12.5px; }
   .loading-more { display: flex; align-items: center; justify-content: center; padding: 10px 0; }
-  .credential-modal, .device-modal { width: 100%; padding: 15px; border-radius: 14px; background-color: #ffffff; box-sizing: border-box; }
-  .credential-header { display: flex; flex-direction: row; align-items: center; justify-content: space-between; }
-  .credential-title { flex: 1; min-width: 0; color: #202028; font-size: 16px; font-weight: 700; lines: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .credential-close { position: relative; width: 26px; height: 26px; margin-left: 8px; }
-  .close-line { position: absolute; left: 5px; top: 12.5px; width: 16px; height: 2px; border-radius: 999px; background-color: #8b8b96; }
-  .close-line--left { transform: rotate(45deg); }
-  .close-line--right { transform: rotate(-45deg); }
-  .credential-hint { margin-top: 6px; color: #90909b; font-size: 12px; line-height: 17px; }
-  .credential-scroll { width: 100%; }
-  .credential-field { margin-top: 12px; }
-  .credential-label { color: #393941; font-size: 12.5px; font-weight: 600; }
-  .credential-input { height: 39px; margin-top: 5px; padding: 0 11px; border: 1px solid #e4e4ea; border-radius: 8px; color: #202028; font-size: 13.5px; box-sizing: border-box; }
-  .credential-submit { height: 39px; margin-top: 15px; border-radius: 9px; overflow: hidden; background-color: #111111; display: flex; flex-direction: row; align-items: center; justify-content: center; }
-  .credential-submit--disabled { opacity: 0.6; }
-  .credential-submit-text { width: 100%; color: #ffffff; font-size: 13.5px; font-weight: 600; line-height: 39px; text-align: center; }
-  .device-qr-box { height: 215px; margin-top: 12px; border-radius: 10px; overflow: hidden; background-color: #f6f6f8; display: flex; align-items: center; justify-content: center; }
-  .device-qr { width: 190px; height: 190px; }
-  .device-hint { height: 17px; margin-top: 10px; color: #70707b; font-size: 12px; line-height: 17px; text-align: center; }
-  .device-code { height: 22px; margin-top: 6px; color: #202028; font-size: 15px; font-weight: 700; line-height: 22px; letter-spacing: 2px; text-align: center; }
 </style>

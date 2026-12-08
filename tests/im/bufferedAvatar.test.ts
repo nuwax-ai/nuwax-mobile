@@ -105,4 +105,25 @@ describe("buffered avatars", () => {
     expect(state.imageLoaded(retry.id)).toBe(true);
     expect(state.layers[0].url).toBe("display-b");
   });
+
+  it("discards the previous row's layers and callbacks when a slot is reused", () => {
+    const state = new BufferedAvatarState();
+    state.update("avatar-a", "display-a", false, "conversation-a");
+    const previous = state.layers[0];
+    state.update("avatar-b", "display-b", false, "conversation-b");
+    const current = state.layers[0];
+    expect(state.layers.map((layer: { url: string }) => layer.url)).toEqual(["display-b"]);
+    expect(state.imageLoaded(previous.id)).toBe(false);
+    expect(state.imageLoaded(current.id)).toBe(true);
+  });
+
+  it("keeps the painted layer when consecutive rows in a slot share the same avatar", () => {
+    const state = new BufferedAvatarState();
+    state.update("shared", "shared-display", false, "conversation-a");
+    const layer = state.layers[0];
+    expect(state.imageLoaded(layer.id)).toBe(true);
+    state.update("shared", "shared-display", false, "conversation-b");
+    expect(state.layers).toEqual([layer]);
+    expect(state.loading).toBe(false);
+  });
 });

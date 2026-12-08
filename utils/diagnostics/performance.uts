@@ -1,0 +1,218 @@
+import { nextTick } from "vue";
+import { appForegroundRevision, isAppInBackground } from "@/utils/appLifecycle";
+import { recordDiagnosticMeasurements } from "./events";
+import { canRecordLocalDiagnosticLogs } from "./reports";
+
+const MAX_SCROLL_SAMPLE_MS = 1500;
+const SCROLL_SAMPLE_INTERVAL_MS = 8000;
+const SCROLL_IDLE_MS = 120;
+const LONG_FRAME_MS = 34;
+
+type RequestFrame = (callback: (timestamp: number) => void) => number;
+type CancelFrame = (id: number) => void;
+type DiagnosticFrameScheduler = { request: RequestFrame; cancel: CancelFrame };
+type FlushObserver = (preparedAt: number, completedAt: number, foregroundRevision: number) => void;
+let frameScheduler: DiagnosticFrameScheduler | null = null;
+const processStartedAt = Date.now();
+let listInstanceSequence = 0;
+
+/** The app entry attaches the frame API once from its uvue context. */
+export function configureDiagnosticFrameScheduler(request: RequestFrame, cancel: CancelFrame): void {
+  frameScheduler = { request, cancel } as DiagnosticFrameScheduler;
+}
+
+type ListDiagnosticPerformance = {
+  listInstance: string;
+  start: () => void;
+  startData: () => number;
+  dataReady: (source: string, rows: number) => void;
+  timedDataReady: (source: string, rows: number, startedAt: number, receivedAt: number, renderedRows: number) => void;
+  scroll: (time: number) => void;
+  stopScroll: () => void;
+  dispose: () => void;
+};
+
+function canSample(): boolean {
+  try {
+    return !isAppInBackground() && canRecordLocalDiagnosticLogs();
+  } catch (_error) {
+    return false;
+  }
+}
+
+let tabResponseSequence = 0;
+
+export function startDiagnosticTabResponse(): number {
+  return canSample() ? Date.now() : 0;
+}
+
+/** Measures time in the input queue, the navigation handler, and the following Vue commit. */
+export function finishDiagnosticTabResponse(
+  startedAt: number, from: string, target: string, activePath: () => string,
+  handlerStartedAt: number = startedAt, coalesced: number = 0,
+): void {
+  if (startedAt == 0) return;
+  const sequence = ++tabResponseSequence;
+  const acceptedAt = Date.now();
+  const foreground = appForegroundRevision.value;
+  nextTick((): void => {
+    if (sequence != tabResponseSequence || target != activePath() ||
+        foreground != appForegroundRevision.value || !canSample()) return;
+    const commitMs = Date.now() - startedAt;
+    const queueMs = handlerStartedAt - startedAt;
+    const handlerMs = acceptedAt - handlerStartedAt;
+    if (queueMs < 0 || handlerMs < 0 || commitMs < queueMs + handlerMs) return;
+    const interaction = from == target ? "retap" : "switch";
+    recordDiagnosticMeasurements("tab_response", target,
+      `from=${from} interaction=${interaction} handler_ms=${handlerMs} ui_commit_ms=${commitMs}` +
+      ` queue_ms=${queueMs} coalesced=${coalesced}`);
+  });
+}
+
+export function createListDiagnosticPerformance(route: string, onFlush: FlushObserver | null = null): ListDiagnosticPerformance {
+  const listInstance = `${processStartedAt}-${++listInstanceSequence}`;
+  let openedAt = 0;
+  let openingRevision = 0;
+  let cacheLogged = false;
+  let networkLogged = false;
+  let frameId = 0;
+  let nextSampleAt = 0;
+  let firstScrollAt = 0;
+  let latestScrollAt = 0;
+  let previousFrameAt = 0;
+  let activeScheduler: DiagnosticFrameScheduler | null = null;
+  let sampleForeground = 0;
+  let intervals = 0;
+  let intervalSum = 0;
+  let maxInterval = 0;
+  let longIntervals = 0;
+
+  function start(): void {
+    openedAt = onFlush != null || canSample() ? Date.now() : 0;
+    openingRevision++;
+    cacheLogged = false;
+    networkLogged = false;
+  }
+
+  function startData(): number {
+    return openedAt == 0 ? 0 : Date.now();
+  }
+
+  function timedDataReady(source: string, rows: number, dataStartedAt: number, receivedAt: number, renderedRows: number): void {
+    if (openedAt == 0 || isAppInBackground() || (onFlush == null && !canSample())) return;
+    const cached = source == "cache";
+    if (cached ? cacheLogged : networkLogged) return;
+    if (cached) cacheLogged = true;
+    else networkLogged = true;
+    const startedAt = openedAt;
+    const revision = openingRevision;
+    const foreground = appForegroundRevision.value;
+    const preparedAt = Date.now();
+    const sourceMs = dataStartedAt > 0 ? Math.max(0, receivedAt - dataStartedAt) : 0;
+    const prepareMs = receivedAt > 0 ? Math.max(0, preparedAt - receivedAt) : 0;
+    nextTick((): void => {
+      if (openedAt == 0 || revision != openingRevision || foreground != appForegroundRevision.value || isAppInBackground()) return;
+      const now = Date.now();
+      const duration = now - startedAt;
+      if (duration < 0 || now < preparedAt) return;
+      if (onFlush != null) onFlush(preparedAt, now, foreground);
+      if (!canSample()) return;
+      recordDiagnosticMeasurements("list_initial_data", route,
+        `source=${source} rows=${rows} ui_commit_ms=${duration} list_instance=${listInstance} rendered_rows=${renderedRows}` +
+        ` source_ms=${sourceMs} prepare_ms=${prepareMs} flush_ms=${Math.max(0, now - preparedAt)}`);
+    });
+  }
+
+  function stopScroll(): void {
+    const pendingFrame = frameId;
+    const scheduler = activeScheduler;
+    frameId = 0;
+    firstScrollAt = 0;
+    activeScheduler = null;
+    if (pendingFrame == 0 || scheduler == null) return;
+    try {
+      scheduler.cancel(pendingFrame);
+    } catch (_error) {}
+  }
+
+  function scheduleFrame(callback: (timestamp: number) => void): void {
+    const scheduler = activeScheduler;
+    if (scheduler == null) return;
+    try {
+      frameId = scheduler.request(callback);
+    } catch (_error) {
+      stopScroll();
+    }
+  }
+
+  function sampleFrame(_timestamp: number): void {
+    frameId = 0;
+    if (firstScrollAt == 0 || isAppInBackground() || sampleForeground != appForegroundRevision.value) {
+      stopScroll();
+      return;
+    }
+    const now = Date.now();
+    const gap = previousFrameAt > 0 ? now - previousFrameAt : 0;
+    const elapsed = now - firstScrollAt;
+    if (gap < 0) {
+      stopScroll();
+      return;
+    }
+    if (gap > 0) {
+      intervals += 1;
+      intervalSum += gap;
+      maxInterval = Math.max(maxInterval, gap);
+      if (gap >= LONG_FRAME_MS) longIntervals += 1;
+    }
+    if (elapsed < MAX_SCROLL_SAMPLE_MS && now - latestScrollAt < SCROLL_IDLE_MS) {
+      previousFrameAt = now;
+      scheduleFrame((timestamp: number): void => { sampleFrame(timestamp); });
+      return;
+    }
+    stopScroll();
+    if (intervals < 3 && longIntervals == 0) return;
+    const average = Math.round(intervalSum / intervals);
+    recordDiagnosticMeasurements("list_scroll", route,
+      `window_ms=${elapsed} frame_intervals=${intervals} avg_interval_ms=${average} max_interval_ms=${maxInterval} intervals_ge_34ms=${longIntervals} list_instance=${listInstance}`);
+  }
+
+  function scroll(time: number): void {
+    if (frameId != 0) {
+      latestScrollAt = time;
+      return;
+    }
+    if (time < nextSampleAt || frameScheduler == null) return;
+    // Even while disabled, avoid looking up consent separately for every scroll event.
+    nextSampleAt = time + 1000;
+    if (!canSample()) return;
+    activeScheduler = frameScheduler;
+    nextSampleAt = time + SCROLL_SAMPLE_INTERVAL_MS;
+    firstScrollAt = time;
+    latestScrollAt = time;
+    previousFrameAt = 0;
+    sampleForeground = appForegroundRevision.value;
+    intervals = 0;
+    intervalSum = 0;
+    maxInterval = 0;
+    longIntervals = 0;
+    scheduleFrame((timestamp: number): void => { sampleFrame(timestamp); });
+  }
+
+  function dispose(): void {
+    stopScroll();
+    openedAt = 0;
+  }
+
+  return {
+    listInstance,
+    start: (): void => { start(); },
+    startData: (): number => startData(),
+    dataReady: (source: string, rows: number): void => { timedDataReady(source, rows, 0, 0, rows); },
+    timedDataReady: (source: string, rows: number, startedAt: number, receivedAt: number, renderedRows: number): void => {
+      timedDataReady(source, rows, startedAt, receivedAt, renderedRows);
+    },
+    scroll: (time: number): void => { scroll(time); },
+    stopScroll: (): void => { stopScroll(); },
+    dispose: (): void => { dispose(); },
+  } as ListDiagnosticPerformance;
+}

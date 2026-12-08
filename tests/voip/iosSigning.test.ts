@@ -101,3 +101,50 @@ print('Native launch-hook code verified without compilation or signing')
 `, resolve(import.meta.dirname, '../../scripts/voip-native/device')], { encoding: 'utf8', env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' } });
   expect(result).toContain('Native launch-hook code verified');
 });
+
+it('checks all IPA binaries and rejects CallKit in the voice-note framework', () => {
+  const result = execFileSync('python3', ['-c', `
+import plistlib, sys, tempfile
+from pathlib import Path
+from types import SimpleNamespace
+sys.path.insert(0, sys.argv[1])
+import ios_push_config as config
+
+with tempfile.TemporaryDirectory() as directory:
+    app = Path(directory)/'Fixture.app'
+    dcloud = app/config.DCLOUD_PUSHKIT_SHIM
+    recorder = app/'Frameworks/unimoduleNuwaxStreamPcmPlayer.framework/unimoduleNuwaxStreamPcmPlayer'
+    for binary in [dcloud, recorder]:
+        binary.parent.mkdir(parents=True)
+        binary.write_bytes(bytes.fromhex('cffaedfe'))
+    pushkit = '/System/Library/Frameworks/PushKit.framework/PushKit'
+    deps = {dcloud: pushkit + ' (current version 1.0.0, weak)'}
+    def run(args, **kwargs):
+        assert args[:4] == ['otool', '-arch', 'all', '-L']
+        path = Path(args[-1])
+        return SimpleNamespace(stdout=f'{path}:\\n\\t{deps.get(path, "/usr/lib/libSystem.B.dylib")}\\n')
+    config.subprocess.run = run
+    def rejects(message):
+        try:
+            config.verify_no_system_calling(app)
+        except ValueError as error:
+            assert message in str(error), str(error)
+        else:
+            raise AssertionError('Unexpected system call declaration was accepted')
+
+    assert config.verify_no_system_calling(app) == 2
+    deps[recorder] = '/System/Library/Frameworks/CallKit.framework/CallKit'
+    rejects('unimoduleNuwaxStreamPcmPlayer links')
+    deps[recorder] = '@rpath/libswiftCallKit.dylib'
+    rejects('libswiftCallKit.dylib')
+    deps[recorder] = pushkit + ' (current version 1.0.0, weak)'
+    rejects('unimoduleNuwaxStreamPcmPlayer links')
+    del deps[recorder]
+    deps[dcloud] = pushkit + ' (current version 1.0.0)'
+    rejects('DCloudUTSExtAPI links')
+    (app/'Info.plist').write_bytes(plistlib.dumps({'UIBackgroundModes':['voip']}))
+    rejects('declares the VoIP background mode')
+print('System calling dependencies verified across the App bundle')
+`, resolve(import.meta.dirname, '../../scripts/voip-native/device')], { encoding: 'utf8', env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' } });
+  expect(result).toContain('System calling dependencies verified');
+});

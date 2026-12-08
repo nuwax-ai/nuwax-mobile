@@ -13,6 +13,7 @@ import json
 import os
 import re
 import shutil
+import struct
 import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -657,6 +658,69 @@ def configure_launcher_icon() -> None:
     print("✓ Android 应用图标已注入 legacy/adaptive launcher 资源")
 
 
+def configure_push_notification_icons() -> None:
+    """把通用 UniPush 通道的推送图标注入离线 Android 宿主。
+
+    厂商通道由各厂商 SDK 渲染；没有对应厂商通道的设备（三星、Pixel 等）
+    会回落到 DCloudChannelID，并按资源名读取 ``drawable/push_small`` 与
+    ``drawable/push``。离线 SDK 自带同名资源，因此两者都必须由 App 主模块
+    覆盖：
+
+    - ``push_small``：状态栏 / 通知卡左侧小图标，使用圆形透明底的彩色
+      女娲 Logo。三星 One UI 会原样显示彩色；原生 Android 会对其重新着
+      色，圆形 alpha 着色后仍是一个白色圆球。
+    - ``push``：透明占位，阻止 DCloud 在通知内容区右侧展示大图。
+
+    资源由 ``scripts/generate-android-push-icons.sh`` 生成。
+    """
+    src_root = PROJECT_ROOT / "nativeResources/android/res"
+    res_root = PROJ / "app/src/main/res"
+    small_sizes = {
+        "ldpi": 18,
+        "mdpi": 24,
+        "hdpi": 36,
+        "xhdpi": 48,
+        "xxhdpi": 72,
+        "xxxhdpi": 96,
+    }
+    large_sizes = {
+        "ldpi": 48,
+        "mdpi": 64,
+        "hdpi": 96,
+        "xhdpi": 128,
+        "xxhdpi": 192,
+    }
+
+    for resource_name, sizes in (("push_small", small_sizes), ("push", large_sizes)):
+        for density, expected_size in sizes.items():
+            source = src_root / f"drawable-{density}/{resource_name}.png"
+            if not source.is_file():
+                die(f"缺少 Android 推送图标：{source}")
+
+            header = source.read_bytes()[:26]
+            if (
+                len(header) < 26
+                or header[:8] != b"\x89PNG\r\n\x1a\n"
+                or header[12:16] != b"IHDR"
+            ):
+                die(f"Android 推送图标不是有效 PNG：{source}")
+            width, height = struct.unpack(">II", header[16:24])
+            color_type = header[25]
+            if (width, height) != (expected_size, expected_size):
+                die(
+                    f"Android 推送图标尺寸错误：{source} "
+                    f"应为 {expected_size}x{expected_size}，实际 {width}x{height}"
+                )
+            if color_type not in (4, 6):
+                die(f"Android 推送图标必须包含 Alpha 通道：{source}")
+
+            destination_dir = res_root / f"drawable-{density}"
+            destination_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source, destination_dir / f"{resource_name}.png")
+
+    print("✓ Android 通用推送图标已注入 drawable/push_small + drawable/push")
+
+
 def find_debug_server_aar() -> Path | None:
     """在离线 SDK 中定位 debug-server-release.aar（HX 日志/资源同步依赖）。"""
     candidates = [
@@ -1102,6 +1166,7 @@ def main() -> None:
         generate_index_kt_stub()
     configure_splash_screen()
     configure_launcher_icon()
+    configure_push_notification_icons()
     enable_hx_debug_channel()
     print("完成 configure_app")
 

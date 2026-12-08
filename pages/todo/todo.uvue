@@ -18,7 +18,8 @@
         :scroll-into-view="tabScrollInto"
         :scroll-with-animation="true"
       >
-        <view class="todo__tab-row">
+        <!-- 行宽由实测写回：鸿蒙/原生端不认 max-content，仅靠 flex 撑不出横向滚动余量 -->
+        <view class="todo__tab-row" :style="tabRowStyle">
           <view id="todo-tab-0" class="todo__tab" @click="selectTab(0)">
             <view class="todo__tab-main">
               <text class="todo__tab-label" :class="pageIndex == 0 ? 'todo__tab-label--on' : ''">{{ mineTabLabel }}</text>
@@ -89,7 +90,8 @@
               </view>
               <view v-if="!item.completed && (item.dueText.length > 0 || item.important)" class="todo__tags">
                 <view v-if="item.dueText.length > 0" class="todo__tag">
-                  <text class="todo__tag-text">{{ item.dueText }}</text>
+                  <text class="todo__tag-text todo__tag-text--due-prefix">{{ t("Mobile.Discover.todoDuePrefix") }}</text>
+                  <text class="todo__tag-text todo__tag-text--due-when">{{ item.dueText }}</text>
                 </view>
                 <view v-if="item.important" class="todo__tag todo__tag--hot">
                   <text class="todo__tag-text todo__tag-text--hot">{{ t("Mobile.Discover.todoImportant") }}</text>
@@ -143,7 +145,8 @@
               </view>
               <view v-if="!item.completed && (item.dueText.length > 0 || item.important)" class="todo__tags">
                 <view v-if="item.dueText.length > 0" class="todo__tag">
-                  <text class="todo__tag-text">{{ item.dueText }}</text>
+                  <text class="todo__tag-text todo__tag-text--due-prefix">{{ t("Mobile.Discover.todoDuePrefix") }}</text>
+                  <text class="todo__tag-text todo__tag-text--due-when">{{ item.dueText }}</text>
                 </view>
                 <view v-if="item.important" class="todo__tag todo__tag--hot">
                   <text class="todo__tag-text todo__tag-text--hot">{{ t("Mobile.Discover.todoImportant") }}</text>
@@ -192,7 +195,8 @@
               <text class="todo__name text-ellipsis" :lines="1">{{ item.title }}</text>
               <view v-if="item.dueText.length > 0 || item.important" class="todo__tags">
                 <view v-if="item.dueText.length > 0" class="todo__tag">
-                  <text class="todo__tag-text">{{ item.dueText }}</text>
+                  <text class="todo__tag-text todo__tag-text--due-prefix">{{ t("Mobile.Discover.todoDuePrefix") }}</text>
+                  <text class="todo__tag-text todo__tag-text--due-when">{{ item.dueText }}</text>
                 </view>
                 <view v-if="item.important" class="todo__tag todo__tag--hot">
                   <text class="todo__tag-text todo__tag-text--hot">{{ t("Mobile.Discover.todoImportant") }}</text>
@@ -284,22 +288,24 @@
 </template>
 
 <script setup lang="uts">
-  import { computed, ref, type ComponentPublicInstance } from "vue";
-  import { onLoad, onShow } from "@dcloudio/uni-app";
+  import { computed, getCurrentInstance, onMounted, ref, watch, type ComponentPublicInstance } from "vue";
+  import { onLoad, onShow, onUnload } from "@dcloudio/uni-app";
   import { emptyI18nParams, t as translateFn, toI18nParams } from "@/utils/i18n";
   import { SUCCESS_CODE } from "@/constants/codes.constants";
   import { apiErrorMessage, apiResCode, apiResData, apiResMessage } from "@/utils/apiResponse";
-  import { apiCalendarListByGroup, apiCalendarListMyCreated, apiCalendarListMyParticipated, apiCalendarReopen } from "@/servers/calendar/calendar.uts";
+  import { apiCalendarListByGroup, apiCalendarListMyCreated, apiCalendarListMyParticipated, apiCalendarRevertComplete } from "@/servers/calendar/calendar.uts";
   import { apiImCreateAgentConversation } from "@/servers/im.uts";
   import { resolveDefaultIMAgentId, resolveDefaultIMAgentName } from "@/utils/tenantAgentConfig";
   import { armGroupTodoCompose } from "@/utils/chatTodoCompose";
   import { CalendarEventQueryReq, CalendarIdReq } from "@/types/interfaces/calendar";
   import { CalendarCategoryEnum, CalendarEventStatusEnum } from "@/types/enums/calendar";
+  import { calendarTimeToLocalHm, calendarTimeToLocalYmd } from "@/utils/calendarTime";
   import { getMyUserIdSync } from "@/utils/imNoticeBar";
   import TodoCreateSheet from "./components/todo-create-sheet/todo-create-sheet.uvue";
   import TodoDuePicker from "./components/todo-due-picker/todo-due-picker.uvue";
   import TodoCompleteSheet from "./components/todo-complete-sheet/todo-complete-sheet.uvue";
   import { readTodoCompleteHint } from "./components/todo-complete-scope.uts";
+  import { consumeTodoAssigneePickPending } from "./components/todo-assignee-draft.uts";
   import { avatarGradient } from "@/pages/message/components/im-row-helpers.uts";
 
   class TodoFace {
@@ -326,12 +332,6 @@
   }
 
   const t = (key: string): string => translateFn(key, emptyI18nParams(), "");
-
-  function dueChip(when: string): string {
-    const params = new Map<string, string | number>();
-    params.set("when", when);
-    return translateFn("Mobile.Discover.todoDueLabel", toI18nParams(params), "");
-  }
 
   /** 0=我负责的，1=我创建的，2=群未完成，3=群已完成。与 swiper 当前页一致。 */
   const pageIndex = ref<number>(0);
@@ -378,6 +378,21 @@
   const doneTabCount = computed((): string => (doneLoaded.value ? `${doneItems.value.length}` : ""));
   /** 对齐应用页分类 Tab：靠 scroll-into-view 把选中项滚进视野。 */
   const tabScrollInto = ref<string>("");
+  /**
+   * 群待办四个 Tab 在窄屏会超出视口。Android 老实现常能靠 flex 溢出滚动；
+   * 鸿蒙/uni-app x 原生要求内层行有明确超出视口的像素宽，否则左右滑不动
+   *（同 chat-subpage-tabs 的 measureRow、首页 categoryListStyle）。
+   */
+  const TAB_GAP = 24;
+  const pageInstance = getCurrentInstance();
+  const tabRowWidthPx = ref<number>(0);
+  const tabRowStyle = computed((): UTSJSONObject => {
+    const style = new UTSJSONObject();
+    if (tabRowWidthPx.value > 0) {
+      style["width"] = `${tabRowWidthPx.value}px`;
+    }
+    return style;
+  });
 
   const createSheetRef = ref<any | null>(null);
   const addMenuRef = ref<any | null>(null);
@@ -446,24 +461,6 @@
     return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}`;
   }
 
-  function datePart(raw: string): string {
-    if (raw.length < 10) {
-      return "";
-    }
-    return raw.substring(0, 10);
-  }
-
-  function timePart(raw: string): string {
-    if (raw.length < 16) {
-      return "";
-    }
-    const separator = raw.charAt(10);
-    if (separator != "T" && separator != " ") {
-      return "";
-    }
-    return raw.substring(11, 16);
-  }
-
   function weekdayText(day: string): string {
     const parts = day.split("-");
     if (parts.length < 3) {
@@ -512,7 +509,8 @@
     } else if (due > weekEndText && due <= nextWeekEndText) {
       label = t("Mobile.Discover.todoNextWeek") + weekdayText(due);
     } else if (due.length >= 10) {
-      label = due.substring(5);
+      // 超出本周/下周：完整日期含年份，如 2026-12-20
+      label = due;
     }
     if (label.length == 0) {
       return "";
@@ -520,7 +518,8 @@
     if (clock.length > 0) {
       label = label + " " + clock;
     }
-    return dueChip(label);
+    // 只返回日期部分；「截止」前缀在模板里单独着色
+    return label;
   }
 
   function asObject(raw: any | null): UTSJSONObject | null {
@@ -735,10 +734,10 @@
       const endTime = readText(record, "endTime");
       const startTime = readText(record, "startTime");
       const source = endTime.length > 0 ? endTime : startTime;
-      const due = datePart(source);
+      const due = calendarTimeToLocalYmd(source);
       let clock = "";
       if (!readBool(record, "allDay")) {
-        clock = timePart(source);
+        clock = calendarTimeToLocalHm(source);
       }
       row.dueText = dueWhen(due, clock, todayText, tomorrowText, weekStartText, weekEndText, nextWeekEndText);
       rows.push(row);
@@ -920,6 +919,60 @@
     doneLoaded.value = true;
   }
 
+  /**
+   * 量 Tab 行内容宽：超过滚动视口才写死宽度，scroll-view 才有横向滚动余量。
+   * 节点未布局完时重试，避免群模式刚切出第 3/4 个 Tab 时测偏。
+   */
+  function measureTabRow(attempt: number): void {
+    if (pageInstance == null || pageInstance.proxy == null) {
+      return;
+    }
+    uni.createSelectorQuery()
+      .in(pageInstance.proxy)
+      .select(".todo__tabs")
+      .boundingClientRect()
+      .selectAll(".todo__tab")
+      .boundingClientRect()
+      .exec((results: Array<any>) => {
+        const ready = results.length >= 2 && results[0] != null && Array.isArray(results[1]);
+        if (ready != true) {
+          if (attempt < 2) {
+            setTimeout((): void => {
+              measureTabRow(attempt + 1);
+            }, 120);
+          }
+          return;
+        }
+        const viewport = results[0] as NodeInfo;
+        const tabRects = results[1] as NodeInfo[];
+        const viewportWidth = viewport.width != null ? parseFloat(`${viewport.width}`) : 0;
+        if (tabRects.length == 0 || viewportWidth <= 0) {
+          if (attempt < 2) {
+            setTimeout((): void => {
+              measureTabRow(attempt + 1);
+            }, 120);
+          } else {
+            tabRowWidthPx.value = 0;
+          }
+          return;
+        }
+        let contentWidth = 0;
+        for (let i = 0; i < tabRects.length; i++) {
+          const w = tabRects[i].width != null ? parseFloat(`${tabRects[i].width}`) : 0;
+          contentWidth += w;
+        }
+        // 与 .todo__tab 的 margin-right 同值；末枚 margin 也计入，避免最后一项贴边裁切
+        contentWidth += tabRects.length * TAB_GAP;
+        tabRowWidthPx.value = contentWidth > viewportWidth + 1 ? Math.ceil(contentWidth) : 0;
+      });
+  }
+
+  function scheduleMeasureTabRow(): void {
+    setTimeout((): void => {
+      measureTabRow(0);
+    }, 120);
+  }
+
   function selectTab(index: number): void {
     if (pageIndex.value == index) {
       return;
@@ -1000,10 +1053,40 @@
     groupMode.value = groupConvId.length > 0;
   });
 
+  onMounted((): void => {
+    scheduleMeasureTabRow();
+  });
+
+  onUnload((): void => {
+    // 页面销毁时清掉负责人页返回标记，避免下次进入误跳过首屏列表加载
+    consumeTodoAssigneePickPending();
+  });
+
+  // 群模式多出「未完成 / 已完成」；数字角标出来后 Tab 变宽，都要重测
+  watch(groupMode, (_value: boolean): void => {
+    scheduleMeasureTabRow();
+  });
+  watch(mineTabCount, (_value: string): void => {
+    scheduleMeasureTabRow();
+  });
+  watch(createdTabCount, (_value: string): void => {
+    scheduleMeasureTabRow();
+  });
+  watch(openTabCount, (_value: string): void => {
+    scheduleMeasureTabRow();
+  });
+  watch(doneTabCount, (_value: string): void => {
+    scheduleMeasureTabRow();
+  });
+
   onShow(() => {
     const proxy = createSheetRef.value as ComponentPublicInstance | null;
     if (proxy != null) {
       proxy.$callMethod("resumeAfterAssignees");
+    }
+    // 仅从负责人页返回（给新建弹层回填人选）时跳过：待办列表数据没变，不必重复拉取
+    if (consumeTodoAssigneePickPending()) {
+      return;
     }
     reloadLists();
   });
@@ -1017,7 +1100,7 @@
 
   let reopening = false;
 
-  /** 我负责的已完成待办，创建人点勾选可重新打开。 */
+  /** 我负责的已完成待办，创建人点勾选可回退整体为进行中（保留参与人完成与附件备注）。 */
   async function reopenParticipated(id: string): Promise<void> {
     if (reopening || id.length == 0) {
       return;
@@ -1026,7 +1109,7 @@
     try {
       const query = new CalendarIdReq();
       query.id = id;
-      const res = await apiCalendarReopen(query);
+      const res = await apiCalendarRevertComplete(query);
       if (apiResCode(res) != SUCCESS_CODE) {
         const message = apiResMessage(res);
         if (message.length > 0) {
@@ -1310,9 +1393,14 @@
   .todo__tabs {
     width: 100%;
     height: 46px;
+    /* uni-app x 横向 scroll-view 须显式 row，否则部分端仍按列排 */
+    flex-direction: row;
   }
 
-  /* 对齐应用页 category-scroll：item flex-shrink:0，H5 用 max-content 撑出可滚宽度 */
+  /*
+   * 对齐 chat-subpage-tabs / 首页分类：item flex-shrink:0；
+   * H5 可用 max-content；App（含鸿蒙）由 tabRowStyle 实测写回宽度。
+   */
   .todo__tab-row {
     height: 46px;
     display: flex;
@@ -1489,7 +1577,7 @@
     margin-right: 6px;
     padding: 2px 6px;
     border-radius: 4px;
-    background-color: #f2f3f5;
+    background-color: #f4f4f7;
     display: flex;
     flex-direction: row;
     align-items: center;
@@ -1508,7 +1596,15 @@
   .todo__tag-text {
     font-size: 12px;
     line-height: 18px;
-    color: #646a73;
+    color: #6f6e79;
+  }
+
+  .todo__tag-text--due-prefix {
+    color: #a4a3ad;
+  }
+
+  .todo__tag-text--due-when {
+    margin-left: 4px;
   }
 
   .todo__tag-text--hot {

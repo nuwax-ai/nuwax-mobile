@@ -138,9 +138,13 @@
 
 <script setup lang="uts">
   import { computed, getCurrentInstance, nextTick, ref, watch, type ComponentPublicInstance } from "vue";
+  import { provideConversationAvatarDiagnostics, type ConversationAvatarListSnapshot } from "@/utils/diagnostics/conversationAvatar";
+  import { createImWorkSampler } from "@/utils/diagnostics/imWork";
   import { useMainTabLifecycle } from "@/hooks/useMainTabLifecycle";
+  import { createConversationNavigation } from "@/utils/im/conversationNavigation";
   import { SUCCESS_CODE } from "@/constants/codes.constants";
   import { hasLoginSession } from "@/utils/authSession";
+  import { createListDiagnosticPerformance } from "@/utils/diagnostics/index";
   import { syncNativeTabBarState } from "@/utils/commonBusiness";
   import {
     LOGIN_PAGE_PATH,
@@ -205,7 +209,7 @@
     apiImWhoami,
   } from "@/servers/im";
   import { apiUserInfo } from "@/servers/account";
-  import { readCachedDefaultAgentName, readCachedTenantConfig, readDefaultAgentPrompts, readDefaultIMAgentId, resolveDefaultIMAgentId, resolveDefaultIMAgentName, cacheDefaultAgentName } from "@/utils/tenantAgentConfig";
+  import { readCachedDefaultAgentName, readCachedTenantConfig, readDefaultIMAgentId, resolveDefaultIMAgentId, resolveDefaultIMAgentName, cacheDefaultAgentName } from "@/utils/tenantAgentConfig";
   import type { RequestResponse } from "@/types/interfaces/request";
   import { apiResCode, apiResData } from "@/utils/apiResponse";
   import { refreshImUnreadBadge, scheduleTabImUnreadBadge } from "@/utils/imUnreadBadge";
@@ -231,11 +235,11 @@
   import { setCachedChatRecords } from "@/utils/im/imChatCache";
   import { contactNameCacheRevision } from "@/utils/im/contactNameCache";
 
-  import { isAuthProtectedFileUrl, releaseDisplayImageUrl } from "@/utils/authProtectedFileUrl";
+  import { fetchAuthProtectedFileAkUrl, isAuthProtectedFileUrl, releaseDisplayImageUrl } from "@/utils/authProtectedFileUrl";
   import { isAppInBackground } from "@/utils/appLifecycle";
   import { EVENT_TYPE } from "@/constants/event.constants";
   import { CUSTOM_TAB_BAR_ENABLED } from "@/constants/customTabBar.constants";
-  import { emptyI18nParams, t as translateFn, toI18nParams } from "@/utils/i18n";
+  import { emptyI18nParams, getCurrentLanguage, t as translateFn, toI18nParams } from "@/utils/i18n";
   import { isRemoteSvgUrl, resolveDisplayImageUrl } from "@/utils/remoteSvgImage";
   import { setCurrentPageNavigationBarTitle } from "@/utils/system";
   import { checkPartnerAppUpdate } from "@/utils/partnerAppUpdate";
@@ -243,7 +247,8 @@
   // 本地图标用 png：App 端 <image> 官方支持格式不含 svg，部分机型直接不渲染（对齐 agent-union-record 做法）
   // 头像兜底：拼名群（「用户a，用户b」式群名）无语义词可取，走默认群剪影图
 
-  const { onLoad, onShow, onHide, onUnload, onRetap } = useMainTabLifecycle("/pages/message/message");
+  const messageTabLifecycle = useMainTabLifecycle("/pages/message/message");
+  const { onLoad, onShow, onHide, onUnload, onRetap } = messageTabLifecycle;
 
   const emit = defineEmits<{
     "prepare-pull-chat": [url: string];
@@ -367,19 +372,6 @@
    *  rowTouchDuringScroll 声明处注释）。 */
   let lastScrollEventAt = 0;
 
-  /** 入口提示语（随 URL 带过去，会话页首帧即可显示）：
-   *  租户配置 defaultIMAgentConfig 的行键是 `userId`（IM 用户 id），与会话的
-   *  `peerUserId` 同一值域，直接相等比较；命中后随机取一条 prompts。
-   *  取不到（未配置/建会话回包没有 peerUserId）不拼参数，会话页自行兜底。 */
-  function guidePromptQuery(peerUserId: string): string {
-    const peerId = peerUserId.length > 0 ? parseInt(peerUserId, 10) : 0;
-    if (isNaN(peerId) || peerId <= 0) return "";
-    const prompts = readDefaultAgentPrompts(readCachedTenantConfig(), peerId);
-    if (prompts.length == 0) return "";
-    const index = prompts.length > 1 ? Math.floor(Math.random() * prompts.length) : 0;
-    return `&guidePrompt=${encodeURIComponent(prompts[index])}`;
-  }
-
   // ===== 长按行操作浮层 / 横滑切 tab 页级状态（须先于 handleListScroll 等使用方：UTS 不提升声明）=====
   /** 长按操作浮层是否展开（无蒙层：行浅灰高亮 + 行旁锚定气泡）。 */
   const rowMenuVisible = ref<boolean>(false);
@@ -435,8 +427,14 @@
     cancelRowLongPress();
   }
 
+  const listDiagnostics = createListDiagnosticPerformance("/pages/message/message");
+  const sampleConversationRefresh = createImWorkSampler("/pages/message/message", "conversation_refresh", listDiagnostics.listInstance);
+  const sampleAvatarRefresh = createImWorkSampler("/pages/message/message", "avatar_refresh", listDiagnostics.listInstance);
+  const sampleAvatarResolve = createImWorkSampler("/pages/message/message", "avatar_resolve", listDiagnostics.listInstance);
+
   function handleListScroll(): void {
     lastScrollEventAt = Date.now();
+    if (messagePageVisible) listDiagnostics.scroll(lastScrollEventAt);
     // 滚动事件 = 手势已被原生滚动接管：立即清触摸判定态（否则抬手会被误判为
     // 点击闪灰）。Android 上子视图 touchmove 在 touchslop(≈8px) 拦截后断流，
     // 位移清除路径走不到（iOS move 持续分发故无此问题），滚动事件是兜底。
@@ -697,6 +695,15 @@
   const iconLoadRetryCounts = new Map<string, number>();
   const MAX_ICON_LOAD_RETRIES = 2;
 
+  provideConversationAvatarDiagnostics(messageTabLifecycle, listDiagnostics.listInstance, (): ConversationAvatarListSnapshot => {
+    return {
+      rows: conversations.value.length,
+      cache: resolvedIconCache.size,
+      failedCache: failedIconUrls.size,
+      retrying: iconLoadRetryTimers.size,
+    } as ConversationAvatarListSnapshot;
+  });
+
   // 头像展示尺寸 AVATAR_DISPLAY_PX / 头像盒内联样式 avatarBoxStyle 已抽至
   // im-row-helpers.uts（Stage 1）；本文件模板经上方本地 const 包装使用。
 
@@ -769,6 +776,7 @@
       }
     }
 
+    sampleAvatarRefresh("commit", conversations.value.length, dirtyConvIconRowIds.size, iconLoadRetryTimers.size);
     const nextRows: ImConvRow[] = copyConvRows(conversations.value);
     let dirtyCount = 0;
     for (let i = 0; i < nextRows.length; i++) {
@@ -793,13 +801,23 @@
     }
   }
 
-  function scheduleConvIconRowRefresh(convId: string): void {
-    if (convId.length == 0) return;
-    dirtyConvIconRowIds.add(convId);
-    if (convIconRowRefreshTimer != 0) return;
+  function scheduleDirtyConvIconRows(): void {
+    if (dirtyConvIconRowIds.size == 0 || convIconRowRefreshTimer != 0) return;
     convIconRowRefreshTimer = setTimeout(() => { runConvIconRowRefresh(); }, CONV_ICON_REFRESH_BATCH_MS);
   }
 
+  function scheduleConvIconRowRefresh(convId: string): void {
+    if (convId.length == 0) return;
+    dirtyConvIconRowIds.add(convId);
+    scheduleDirtyConvIconRows();
+  }
+
+  function conversationDisplayKey(): string {
+    const now = new Date();
+    return `${now.getFullYear()}-${now.getMonth()}-${now.getDate()}-${getCurrentLanguage()}`;
+  }
+
+  let listDisplayKey = "";
   function runIconTableRefresh(): void {
     iconTableRefreshTimer = 0;
     if (messagePageDisposed) return;
@@ -808,9 +826,7 @@
       iconTableRefreshTimer = setTimeout(() => { runIconTableRefresh(); }, 300);
       return;
     }
-    // 隐藏/后台不整表替换（问题1/3）：隐藏期异步解析的头像原地回填与「x分钟前」
-    // 相对时间，由回页 onShow 的 scheduleIconTableRefresh 兜底刷出（onShow 先置
-    // visible 再调度，此处守卫不会误伤回页首刷）
+    // 回页时先补刷变更的头像，日期或语言变化时再重算整表。
     if (!messagePageVisible || isAppInBackground()) return;
     // ★会话行内容已抽 conv-row-item（按对象身份跳过重渲染）：头像回填/相对时间这类
     // 原位改字段的显示刷新必须换行身份——深克隆整表；智联录行未组件化，浅拷即可
@@ -820,6 +836,7 @@
     }
     dirtyConvIconRowIds.clear();
     conversations.value = cloneConvRows(conversations.value);
+    listDisplayKey = conversationDisplayKey();
   }
 
   function scheduleIconTableRefresh(): void {
@@ -860,6 +877,36 @@
   }
 
   /**
+   * 行头像取址：受保护静态位图（/api/f/s3/...）优先换 ak 预签名直链（同聊天页
+   * 图片/视频策略），换链失败再回落整段下载。
+   *
+   * 为什么不像通用链那样直接下载（2026-12-08 三星真机 11 轮冷启动实测）：
+   * 直连类头像（/api/user/avatar、受保护 SVG）11/11 成功；走 downloadFile + 完整性
+   * 校验的 /api/f/s3/ 位图只成功 1~3/11，且失败后靠回页 onShow 也补不回来。下载
+   * 耗时几百毫秒，正好撞进冷启动期几次整表替换，回填结果容易被 generation 判旧丢弃。
+   * ak 换链只是一次轻量 JSON 请求，<image> 直接向对象存储取图，免落盘/免完整性校验，
+   * 大幅缩短这个窗口。
+   *
+   * 例外：
+   * - 鸿蒙 ArkUI <image> 对 ?ak= 302 静默失败且不报 @error（聊天页 useAk=false 同款），跳过；
+   * - 受保护 SVG 仍走 resolveDisplayImageUrl 的直连/改写管线，换 ak 会回归原生 1:1
+   *   光栅化裁切问题；
+   * - ak 接口不可用或动态端点换不出直链时回落原整段下载，失败重试链保持不变。
+   */
+  async function resolveConvIconUrl(rawUrl: string): Promise<string> {
+    // #ifndef APP-HARMONY
+    if (isAuthProtectedFileUrl(rawUrl) && !isRemoteSvgUrl(rawUrl)) {
+      try {
+        return await fetchAuthProtectedFileAkUrl(rawUrl);
+      } catch (_e) {
+        console.error(`[ConvIcon] ak 直链解析失败，回落整段下载 url=${rawUrl}`);
+      }
+    }
+    // #endif
+    return await resolveDisplayImageUrl(rawUrl, AVATAR_DISPLAY_PX, AVATAR_DISPLAY_PX);
+  }
+
+  /**
    * 解析并回填单个头像/图标地址（apply 收可直接绑定给 <image> 的地址）。
    * ★rows 须取自 ref 数组（响应式代理实例），异步写入才会触发渲染刷新（chat.uvue resolveRowMedia 同款）。
    */
@@ -876,7 +923,8 @@
       apply(cached);
       return;
     }
-    resolveDisplayImageUrl(rawUrl, AVATAR_DISPLAY_PX, AVATAR_DISPLAY_PX)
+    sampleAvatarResolve("request", conversations.value.length, resolvedIconCache.size, iconLoadRetryTimers.size);
+    resolveConvIconUrl(rawUrl)
       .then((resolved: string): void => {
         if (messagePageDisposed || messagePageSession != getImSessionStamp()) {
           releaseDisplayImageUrl(resolved);
@@ -1302,6 +1350,14 @@
    * 首屏头像按 convId 回填当前表中的最新行对象。头像局部刷新会替换 conversations
    * 的数组/行身份，不能继续把最初 rows 引用当作任务有效性的判断依据；否则第一批头像
    * 上屏后，后续批次会被误判成旧表任务并永久退出。
+   *
+   * ★apply（异步回填）不校验 generation（2026-12-08 三星真机实测残余缺陷）：
+   * 冷启动期至少会整表替换两次（缓存水合 / 网络首拉），每次 schedule 都 bump
+   * generation。若回填按 generation 丢弃，耗时较长的 ak 换链/下载结果回来时恰好
+   * 已被判旧 → 行保持空、缓存虽有值但没人再收集 → 个别头像永久兜底（复测 10 轮
+   * 里 taskagent1110 漏 1 次）。回填只校验「当前表里该会话还在、头像地址没变、
+   * 头像还空着」，这三个条件足以保证不会写到过期行；任务作废仍由批循环入口的
+   * generation 判断负责（不再发起新行解析）。
    */
   function resolveCurrentConvRowIcon(convId: string, generation: number): void {
     if (generation != currentConvIconResolveGeneration) return;
@@ -1309,7 +1365,6 @@
     if (row == null || row.avatarUrl.length == 0 || row.avatarDisplay.length > 0) return;
     const rawUrl = row.avatarUrl;
     resolveIconInto(rawUrl, (resolved: string): void => {
-      if (generation != currentConvIconResolveGeneration) return;
       const current = findConvRowById(convId);
       if (current == null || current.avatarUrl != rawUrl || current.avatarDisplay.length > 0) return;
       current.avatarDisplay = resolved;
@@ -1518,7 +1573,9 @@
     convLoading.value = true;
     convFailed.value = false;
     try {
+      const dataStartedAt = listDiagnostics.startData();
       const res = await apiImConversations("", CONV_PAGE_SIZE);
+      const dataReceivedAt = listDiagnostics.startData();
       // 先复位 loading 再做废弃守卫：会话戳中途变化（登录/换 token）早退时，
       // 卡死的 convLoading=true 会让后续所有刷新进 loading 守卫早退、列表永停「加载中」
       convLoading.value = false;
@@ -1533,6 +1590,7 @@
         scheduleConvSilentRetry();
         return;
       }
+      sampleConversationRefresh("commit", conversations.value.length, resolvedIconCache.size, dirtyConvIconRowIds.size);
       conversations.value = parseConvRecords(res);
       nextCursor.value = readConvNextCursor(res);
       assignConvFallbacks(conversations.value);
@@ -1544,6 +1602,7 @@
       convSilentRetryUsed = false;
       // 列表缓存回写（首页 records 原文 + nextCursor；同串跳写，翻页不写）
       saveImConvCache(res);
+      listDiagnostics.timedDataReady("network", conversations.value.length, dataStartedAt, dataReceivedAt, conversations.value.length);
     } catch (_error) {
       convLoading.value = false;
       convFailed.value = true;
@@ -1558,7 +1617,11 @@
   convLoadRetryRunner = (): void => { loadConversations(); };
 
   async function loadMoreConversations(): Promise<void> {
-    if (messagePageDisposed || convLoading.value || convHasMore.value != true || convLoadingMore.value) {
+    // ★隐藏页不翻页：隐藏面板的 scroll-view 在布局/可见性切换时可能补发
+    // scrolltolower，原来会先发请求再被 waitForConvPageCommitIdle 丢弃（白打一发，
+    // 且列表一旦被追加就永久变大，之后每次切 tab 的布局成本跟着涨）。
+    if (messagePageDisposed || !messagePageVisible || isAppInBackground() ||
+        convLoading.value || convHasMore.value != true || convLoadingMore.value) {
       return;
     }
     if (nextCursor.value.length == 0) {
@@ -1704,7 +1767,9 @@
   function hydrateConversationsFromCache(): void {
     if (messagePageDisposed || messagePageSession != getImSessionStamp()) return;
     if (convLoaded.value || conversations.value.length > 0) return;
+    const dataStartedAt = listDiagnostics.startData();
     const cached = readImConvCache();
+    const dataReceivedAt = listDiagnostics.startData();
     if (cached == null) return;
     const rows: ImConvRow[] = [];
     for (let i = 0; i < cached.records.length; i++) {
@@ -1718,6 +1783,7 @@
     convHasMore.value = cached.nextCursor.length > 0;
     convLoaded.value = true;
     scheduleCurrentConvRowsIcons(conversations.value, convRevision);
+    listDiagnostics.timedDataReady("cache", conversations.value.length, dataStartedAt, dataReceivedAt, conversations.value.length);
   }
 
   // ===== 联系人展示名索引（单聊会话行标题 / 进会话 name 入参的数据源）=====
@@ -1834,11 +1900,12 @@
   const pullEntryEnabled = computed((): boolean => pullChatPrepared.value && pullEntryAgentId.value > 0);
 
   function buildAgentChatUrl(agentId: number, convId: string, convType: number, name: string, peerUserId: string): string {
+    // Stage 用完整 URL 去重，只传会话初始化实际使用的参数。
     return "/pages/message/chat?convId=" + encodeURIComponent(convId) + "&convType=" + convType +
       (name.length > 0 ? "&name=" + encodeURIComponent(name) : "") +
       "&peerSubject=2&agentId=" + agentId +
       (peerUserId.length > 0 ? "&peerId=" + encodeURIComponent(peerUserId) : "") +
-      guidePromptQuery(peerUserId) + "&pullEntry=1";
+      "&pullEntry=1";
   }
 
   function rememberPrefetchedConversation(agentId: number, data: UTSJSONObject): void {
@@ -2316,39 +2383,18 @@
     }
   }
 
+  const conversationNavigation = createConversationNavigation("/pages/message/message",
+    (): boolean => messagePageVisible && !messagePageDisposed && !isAppInBackground() && messagePageSession == getImSessionStamp());
+
   /** 进入消息详情页：携带会话基础信息（名称/头像 encodeURIComponent，详情页容错解码）。
    *  unread=点击时行未读数快照（天然在清零前），>0 时详情页定位首条未读+水位清零；
    *  其余入口（通知栏/加好友等）不带该参 → 详情页走现状贴底。 */
-  function openChatUrl(chatUrl: string, attempt: number): void {
-    try {
-      uni.navigateTo({
-        url: chatUrl,
-        fail: (err) => {
-          const message = `${err}`;
-          if (attempt >= 1 || message.indexOf("locked") < 0) {
-            return;
-          }
-          // 横滑刚结束时路由仍锁着，下一帧再进会话。
-          setTimeout(() => {
-            openChatUrl(chatUrl, attempt + 1);
-          }, 80);
-        },
-      });
-    } catch (error) {
-      const message = `${error}`;
-      if (attempt >= 1 || message.indexOf("locked") < 0) {
-        return;
-      }
-      setTimeout(() => {
-        openChatUrl(chatUrl, attempt + 1);
-      }, 80);
-    }
-  }
-
   function openConversation(conv: ImConvRow): void {
     if (partnerVoiceDragging.value || partnerVoiceOpen.value) {
       return;
     }
+    const ticket = conversationNavigation.begin("conversation");
+    if (ticket == 0) return;
     // 单聊对端主体类型：从本地联系人缓存同步算好带过去，详情页首帧就能定合规提示显隐
     // （否则要等两条异步回包，文案晚到会把输入坞顶高 22px）；0=未知，详情页回落异步判定
     const peerSubject = conv.convType == 1
@@ -2363,7 +2409,7 @@
       `&unread=${conv.unreadCount}` +
       (peerSubject > 0 ? `&peerSubject=${peerSubject}` : ``) +
       (conv.convType == 1 && conv.peerUserId.length > 0 ? `&peerId=${encodeURIComponent(conv.peerUserId)}` : ``);
-    openChatUrl(chatUrl, 0);
+    conversationNavigation.open(ticket, chatUrl);
   }
 
   // ===== 长按行操作浮层（无蒙层：行浅灰高亮 + 行旁锚定气泡；浮层状态与 closeRowMenu/
@@ -2779,9 +2825,6 @@
 
   // ===== 智联录交互 =====
 
-  /** 联系人点击防重入：p2p 会话创建是一次网络往返，期间忽略连点。 */
-  let contactChatOpening = false;
-
   /**
    * 点击正式联系人：get-or-create 单聊（幂等，同一对人永远同一 convId）后进详情页。
    * convId 取响应原文（请求层 parseJsonKeepInt64 保证雪花号精确）；名称/头像用
@@ -2792,38 +2835,33 @@
     if (rowClickIntercept()) {
       return;
     }
-    if (contactChatOpening) {
-      return;
-    }
-    contactChatOpening = true;
+    const ticket = conversationNavigation.begin("contact");
+    if (ticket == 0) return;
     flashRowPressed(`ct-${contact.userId}`);
     try {
       const res = await apiImCreateP2pConversation(contact.userId);
-      if (messagePageDisposed || messagePageSession != getImSessionStamp()) return;
-      contactChatOpening = false;
+      if (!conversationNavigation.canContinue(ticket)) return;
       const dataRaw = apiResData<any>(res);
       const dataObj = dataRaw != null ? (dataRaw as UTSJSONObject) : null;
       const convId = dataObj != null ? readString(dataObj, "convId") : "";
       if (apiResCode(res) != SUCCESS_CODE || convId.length == 0) {
+        conversationNavigation.resolveFailed(ticket);
         uni.showToast({ title: t("Mobile.Message.openChatFailed"), icon: "none" });
         return;
       }
-      uni.navigateTo({
-        url:
+      conversationNavigation.open(ticket,
           `/pages/message/chat?convId=${convId}&convType=1` +
           `&name=${encodeURIComponent(contact.displayName)}` +
           `&avatar=${encodeURIComponent(contact.avatarUrl)}` +
           // 联系人行自带主体类型（apiImContacts 原值）：直接带给详情页首帧定合规提示
           (contact.subjectType > 0 ? `&peerSubject=${contact.subjectType}` : ``),
-      });
+      );
     } catch (_error) {
-      contactChatOpening = false;
+      if (!conversationNavigation.canContinue(ticket)) return;
+      conversationNavigation.resolveFailed(ticket);
       uni.showToast({ title: t("Mobile.Message.openChatFailed"), icon: "none" });
     }
   }
-
-  /** 点击团队防重入：enter 是一次网络往返，期间忽略连点。 */
-  let spaceEntering = false;
 
   /**
    * 点击团队：POST spaces/{spaceId}/enter（幂等 get-or-create，同 p2p 语义）拿
@@ -2834,31 +2872,29 @@
     if (pageTapSwallowed()) {
       return;
     }
-    if (spaceEntering) {
-      return;
-    }
-    spaceEntering = true;
+    const ticket = conversationNavigation.begin("space");
+    if (ticket == 0) return;
     flashRowPressed(`sp-${space.spaceId}`);
     try {
       const res = await apiImSpaceEnter(space.spaceId);
-      if (messagePageDisposed || messagePageSession != getImSessionStamp()) return;
-      spaceEntering = false;
+      if (!conversationNavigation.canContinue(ticket)) return;
       const dataRaw = apiResData<any>(res);
       const dataObj = dataRaw != null ? (dataRaw as UTSJSONObject) : null;
       const convId = dataObj != null ? readString(dataObj, "convId") : "";
       if (apiResCode(res) != SUCCESS_CODE || convId.length == 0) {
+        conversationNavigation.resolveFailed(ticket);
         uni.showToast({ title: t("Mobile.Message.openChatFailed"), icon: "none" });
         return;
       }
       const convType = dataObj != null ? readNumber(dataObj, "convType", 4) : 4;
-      uni.navigateTo({
-        url:
+      conversationNavigation.open(ticket,
           `/pages/message/chat?convId=${convId}&convType=${convType}` +
           `&name=${encodeURIComponent(space.name)}` +
           `&avatar=${encodeURIComponent(space.icon)}`,
-      });
+      );
     } catch (_error) {
-      spaceEntering = false;
+      if (!conversationNavigation.canContinue(ticket)) return;
+      conversationNavigation.resolveFailed(ticket);
       uni.showToast({ title: t("Mobile.Message.openChatFailed"), icon: "none" });
     }
   }
@@ -3598,6 +3634,7 @@
   }
 
   const onImSessionCleared = (_event: any): void => {
+    conversationNavigation.cancel();
     convRevision += 1;
     conversations.value = [];
     clearMessageUiResources();
@@ -3606,6 +3643,7 @@
   };
 
   onLoad((_options: any) => {
+    listDiagnostics.start();
     startMessagePage();
     eventBus.on(IM_SESSION_CLEARED, onImSessionCleared);
     eventBus.on(IM_CONV_READ_LOCAL, onLocalConvRead);
@@ -3676,6 +3714,8 @@
   }
 
   onUnload((): void => {
+    conversationNavigation.cancel();
+    listDiagnostics.dispose();
     eventBus.off(IM_SESSION_CLEARED, onImSessionCleared);
     eventBus.off(IM_CONV_READ_LOCAL, onLocalConvRead);
     uni.$off(CHAT_DRAFTS_CHANGED, onChatDraftsChanged);
@@ -3711,6 +3751,8 @@
   });
 
   onHide(() => {
+    conversationNavigation.cancel();
+    listDiagnostics.stopScroll();
     // 浮层开着时切走（进后台等）：收起浮层；「+」气泡同理静默收起
     // 点底部导航切 Tab 时也在这里收起浮层。按压中途切走：长按计时一并弃。
     closeRowMenu();
@@ -3761,6 +3803,7 @@
     }
     if (!hasShownOnce) {
       hasShownOnce = true;
+      listDisplayKey = conversationDisplayKey();
       // 后台检查更新：不 await，失败也不影响列表加载。只在伙伴页查一次。
       checkPartnerAppUpdate();
       return;
@@ -3787,9 +3830,9 @@
       // 草稿分支已深克隆过（标题同批重求值），这里只补「仅名字变了」的场景
       conversations.value = cloneConvRows(conversations.value);
     }
-    // 保留：兜底隐藏期异步解析的头像原地回填与相对时间刷新（50ms 后、激活首帧之外；
-    // timer 回调内有手势/隐藏守卫，见 runIconTableRefresh）
-    scheduleIconTableRefresh();
+    // 头像仍逐行补刷，日期文案在本地日期或语言变更时整表重算。
+    scheduleDirtyConvIconRows();
+    if (listDisplayKey != conversationDisplayKey()) scheduleIconTableRefresh();
     scheduleCurrentConvRowsIcons(conversations.value, convRevision);
     // 失败态也重载：首拉失败（含自动重试耗尽）后切回页面自愈，不必等用户手点
     // 「点击重试」；300ms 去抖合并（快速切走即整组取消，见 scheduleShowRefresh）

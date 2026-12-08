@@ -17,7 +17,13 @@
       <view v-if="messages.length > 0" class="message-list-content">
         <view v-for="(item, index) in messages" :key="item.id" class="message-item" :class="index === messages.length - 1 ? 'message-item--last' : ''">
           <view class="message-icon">
-            <image class="sender-avatar" :src="item.senderAvatar" mode="aspectFill" />
+            <image
+              class="sender-avatar"
+              :src="item.senderAvatar"
+              mode="aspectFill"
+              :fade-show="false"
+              @error="onAvatarError(item)"
+            />
           </view>
           <view class="message-body">
             <text class="message-sender" flatten>{{ item.senderName }}</text>
@@ -57,6 +63,7 @@
   import { formatDate } from "@/utils/system";
   import { clearSystemMessageBadge } from "@/utils/notificationBadge";
   import { useI18n, emptyI18nParams } from "@/utils/i18n";
+  import { resolveDisplayImageUrl } from "@/utils/remoteSvgImage";
   import EmptyState from "@/components/empty-state/empty-state.uvue";
   import AiMsg from "@/subpackages/components/ai-msg/ai-msg.uvue";
   import { MsgItem } from "@/types/interfaces/ai-msg";
@@ -66,11 +73,17 @@
   const t = (key: string): string => tFn(key, emptyI18nParams(), "");
   const formatDateLocal = (input: string): string => formatDate(input, "YYYY-MM-DD HH:mm");
 
+  /** 列表头像展示尺寸（与 .sender-avatar 32px 对齐，按 rpx 近似传入解析器） */
+  const AVATAR_DISPLAY_RPX = 64;
+
   class SystemMessageItem {
     id: number = 0;
     content: string = "";
     created: string = "";
     senderName: string = "";
+    /** 接口原始 avatar（多为 /api/f/ 受保护地址） */
+    senderAvatarRaw: string = "";
+    /** 可直接绑给 <image> 的地址；未解析完成前用默认图，避免灰圈闪一下 */
     senderAvatar: string = defaultAvatar;
     markdownMsg: MsgItem = new MsgItem();
 
@@ -84,17 +97,28 @@
 
       const senderRaw = obj["sender"];
       if (senderRaw != null) {
-        const sender = senderRaw as UTSJSONObject;
-        const nickName = sender["nickName"];
-        const userName = sender["userName"];
-        const avatar = sender["avatar"];
-        this.senderName = nickName != null && `${nickName}`.length > 0
-          ? `${nickName}`
-          : userName != null && `${userName}`.length > 0
-            ? `${userName}`
-            : "";
-        if (avatar != null && `${avatar}`.length > 0) {
-          this.senderAvatar = `${avatar}`;
+        // 安卓上嵌套对象偶发是 JSON 字符串，先收成 UTSJSONObject
+        let sender: UTSJSONObject | null = null;
+        if (typeof senderRaw == "string") {
+          const text = `${senderRaw}`.trim();
+          if (text.length > 0 && text.charAt(0) == "{") {
+            sender = JSON.parse(text) as UTSJSONObject | null;
+          }
+        } else {
+          sender = senderRaw as UTSJSONObject;
+        }
+        if (sender != null) {
+          const nickName = sender["nickName"];
+          const userName = sender["userName"];
+          const avatar = sender["avatar"];
+          this.senderName = nickName != null && `${nickName}`.length > 0
+            ? `${nickName}`
+            : userName != null && `${userName}`.length > 0
+              ? `${userName}`
+              : "";
+          if (avatar != null && `${avatar}`.length > 0) {
+            this.senderAvatarRaw = `${avatar}`;
+          }
         }
       }
     }
@@ -103,6 +127,9 @@
   const messages = ref<SystemMessageItem[]>([]);
   const loading = ref<boolean>(false);
   const refreshing = ref<boolean>(false);
+  /** 同 raw avatar 只解析一次，列表里大量 Platform Official 共用同一地址 */
+  const avatarResolvedCache = new Map<string, string>();
+  let avatarResolveSeq = 0;
 
   const normalizeMessages = (raw: any | null): SystemMessageItem[] => {
     const result = [] as SystemMessageItem[];
@@ -113,15 +140,69 @@
     return result;
   };
 
+  /**
+   * /api/f/ 受保护头像不能直接绑 <image>（H5 无 Bearer 会 401 只剩灰底）。
+   * 与消息列表 / 我的页一致，走 resolveDisplayImageUrl 后再回填。
+   */
+  async function resolveMessageAvatars(list: SystemMessageItem[], seq: number): Promise<void> {
+    const next = [] as SystemMessageItem[];
+    for (let i = 0; i < list.length; i++) {
+      if (seq != avatarResolveSeq) {
+        return;
+      }
+      const item = list[i];
+      const raw = item.senderAvatarRaw;
+      if (raw.length == 0) {
+        item.senderAvatar = defaultAvatar;
+        next.push(item);
+        continue;
+      }
+      const cached = avatarResolvedCache.get(raw);
+      if (cached != null && cached.length > 0) {
+        item.senderAvatar = cached;
+        next.push(item);
+        continue;
+      }
+      try {
+        const resolved = await resolveDisplayImageUrl(raw, AVATAR_DISPLAY_RPX, AVATAR_DISPLAY_RPX);
+        if (seq != avatarResolveSeq) {
+          return;
+        }
+        if (resolved.length > 0) {
+          avatarResolvedCache.set(raw, resolved);
+          item.senderAvatar = resolved;
+        } else {
+          item.senderAvatar = defaultAvatar;
+        }
+      } catch (_e) {
+        item.senderAvatar = defaultAvatar;
+      }
+      next.push(item);
+    }
+    if (seq == avatarResolveSeq) {
+      messages.value = next;
+    }
+  }
+
+  function onAvatarError(item: SystemMessageItem): void {
+    if (item.senderAvatar == defaultAvatar) {
+      return;
+    }
+    item.senderAvatar = defaultAvatar;
+  }
+
   const loadMessages = async () => {
     if (loading.value) return;
     loading.value = true;
+    const seq = ++avatarResolveSeq;
     try {
       const params = new UTSJSONObject();
       params["size"] = 100;
       const response = await apiNotifyMessageList(params);
       if (apiResCode(response) == SUCCESS_CODE) {
-        messages.value = normalizeMessages(apiResData<any>(response));
+        const list = normalizeMessages(apiResData<any>(response));
+        messages.value = list;
+        await resolveMessageAvatars(list, seq);
       }
 
       // 与 PC 保持一致：打开消息中心后将所有未读消息置为已读。
@@ -202,17 +283,19 @@
     height: 32px;
     margin-right: 10px;
     border-radius: 50%;
+    overflow: hidden;
     display: flex;
+    flex-direction: row;
     align-items: center;
     justify-content: center;
     flex-shrink: 0;
+    background-color: #f5f5f5;
   }
 
   .sender-avatar {
     width: 32px;
     height: 32px;
     border-radius: 50%;
-    background-color: #f5f5f5;
   }
 
   .message-body {

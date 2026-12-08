@@ -140,24 +140,24 @@
            就是进页「内容从下往上跳一下」。改为列表一有内容就参与布局（遮蔽期用 veiled 隐藏，
            布局照常），首次定位即含这 32px，揭幕零位移。 -->
       <view
-        v-if="messages.length > 0 && hasMore != true && showGroupWelcome != true && loadingOlder != true"
+        v-if="chatRows.count > 0 && hasMore != true && showGroupWelcome != true && loadingOlder != true"
         class="chat-foot"
         :class="listSettled ? '' : 'chat-msg--veiled'"
       >
         <text class="chat-foot__text">{{ t("Mobile.Message.noMore") }}</text>
       </view>
 
-      <view v-if="loading && messages.length == 0" class="chat-state">
+      <view v-if="loading && chatRows.count == 0" class="chat-state">
         <text class="chat-state__text">{{ t("Mobile.Page.loadingMore") }}</text>
       </view>
       <view
-        v-else-if="loadFailed && messages.length == 0"
+        v-else-if="loadFailed && chatRows.count == 0"
         class="chat-state"
         @click="handleRetry"
       >
         <text class="chat-state__text">{{ t("Mobile.Message.loadFailed") }}</text>
       </view>
-      <view v-else-if="messages.length == 0 && showGroupWelcome != true" class="chat-state">
+      <view v-else-if="chatRows.count == 0 && showGroupWelcome != true" class="chat-state">
         <text class="chat-state__text">{{ t("Mobile.Message.emptyMessages") }}</text>
       </view>
 
@@ -192,8 +192,11 @@
         </view>
       </view>
 
+      <view id="chat-window-origin" style="height: 0px; flex-shrink: 0;" />
+      <template v-for="entry in chatRows.entries" :key="entry.key">
+      <view v-if="entry.rows.length == 0" :style="entry.spacerStyle" />
       <view
-        v-for="(msg, idx) in messages"
+        v-for="msg in entry.rows"
         :key="msg.msgId"
         :id="'msg-' + msg.msgId"
         class="chat-msg"
@@ -207,11 +210,9 @@
           <text class="chat-unread-divider__text">{{ t("Mobile.Chat.unreadDivider") }}</text>
           <view class="chat-unread-divider__line"></view>
         </view>
-        <!-- 飞书式时间分割线：首条 / 跨天 / 与上一条间隔超 5 分钟出线（渲染时实时
-             比较，翻页整表重赋值与确认行原位替换都会重估）；放在本行内部首子位，
-             不动 selectAll(".chat-msg") 的按序 rect 映射与 msg-{id} 滚动锚定 -->
-        <view v-if="dividerTimeOf(idx).length > 0" class="chat-time-divider">
-          <text class="chat-time-divider__text">{{ dividerTimeOf(idx) }}</text>
+        <!-- 按原数组索引判断时间分隔线，保留窗口外相邻消息的时间。 -->
+        <view v-if="dividerTimeOf(entry.index).length > 0" class="chat-time-divider">
+          <text class="chat-time-divider__text">{{ dividerTimeOf(entry.index) }}</text>
         </view>
         <!-- 撤回 / 系统行：无正文无图无附件不进气泡（撤回的消息仍在列表里，勿过滤）；
              互动卡片（cardTitle 非空）与合并转发卡片走下方气泡渲染，不落 digest 系统行。
@@ -1008,6 +1009,7 @@
         </view>
       </view>
 
+      </template>
       <!-- 底部锚点：scroll-into-view 定位用 -->
       <view id="chat-bottom" class="chat-bottom-anchor" />
     </scroll-view>
@@ -2004,6 +2006,7 @@
 <script setup lang="uts">
   import { objectI18nParams } from "@/utils/i18nParams";
   import { computed, nextTick, ref, watch, onUnmounted, type ComponentPublicInstance } from "vue";
+  import { ImRowOffsets, ImRowWindow } from "@/utils/im/rowWindow";
   // 组件形态：页面生命周期由页面壳 / tab-shell 转发到下面的具名方法
   const emit = defineEmits<{
     /** 请求父级收起会话浮层（顶部返回 / 系统返回）。 */
@@ -2444,6 +2447,8 @@
     msgType: string = "text";
     bodyText: string = "";
     imageUrl: string = "";
+    mediaPrepared: boolean = false;
+    videoAutoAttempted: boolean = false;
     /** 主图已渲染完成（@load/@error 置位；imageUrl 被受保护解析回填时复位，重转 loading）。 */
     imageLoaded: boolean = false;
     /** 主图原始宽高（点击预览时 getImageInfo 回填并缓存，0=未知）：Android 长图分支判高宽比用。 */
@@ -2622,6 +2627,61 @@
 
   // ===== 列表状态 =====
   const messages = ref<ImMsgRow[]>([]);
+  class ChatWindowEntry {
+    key: string;
+    index: number;
+    rows: ImMsgRow[] = [];
+    spacerStyle: string = "";
+
+    constructor(key: string, index: number) {
+      this.key = key;
+      this.index = index;
+    }
+  }
+
+  class ChatWindowView {
+    count: number = 0;
+    entries: ChatWindowEntry[] = [];
+  }
+
+  const chatRowOffsets = new ImRowOffsets();
+  const chatMeasuredHeights = new Map<string, number>();
+  const chatRowIndices = new Map<string, number>();
+  const chatRenderWindow = ref<ImRowWindow>(new ImRowWindow(0, 0, 0, 0));
+  const chatPlayingVideos = ref<string[]>([]);
+  const chatRows = computed<ChatWindowView>((): ChatWindowView => {
+    const rows = messages.value;
+    const state = new ChatWindowView();
+    state.count = rows.length;
+    const range = chatRenderWindow.value;
+    const indices: number[] = [];
+    for (let i = range.start; i < Math.min(range.end, rows.length); i++) indices.push(i);
+    // Keep the same keyed node while an inline video is playing outside the window.
+    for (let i = 0; i < chatPlayingVideos.value.length; i++) {
+      const index = chatRowIndices.get(chatPlayingVideos.value[i]);
+      if (index != null && index < rows.length && (index < range.start || index >= range.end)) indices.push(index);
+    }
+    indices.sort((a: number, b: number): number => a - b);
+    let nextIndex = 0;
+    for (let i = 0; i < indices.length; i++) {
+      const index = indices[i];
+      if (index > nextIndex) {
+        const gap = new ChatWindowEntry("gap:" + rows[index].msgId, nextIndex);
+        gap.spacerStyle = "height: " + (chatRowOffsets.at(index) - chatRowOffsets.at(nextIndex)) + "px; flex-shrink: 0;";
+        state.entries.push(gap);
+      }
+      const entry = new ChatWindowEntry("row:" + rows[index].msgId, index);
+      entry.rows.push(rows[index]);
+      state.entries.push(entry);
+      nextIndex = index + 1;
+    }
+    if (nextIndex < rows.length) {
+      const gap = new ChatWindowEntry("gap:end", nextIndex);
+      gap.spacerStyle = "height: " + (chatRowOffsets.at(rows.length) - chatRowOffsets.at(nextIndex)) + "px; flex-shrink: 0;";
+      state.entries.push(gap);
+    }
+    return state;
+  });
   // 待发图片暂存条（选图后不立即发，点发送时与文案合并 rich_text / 单图直发 image）
   const stagedImages = ref<StagedImage[]>([]);
   // #ifdef H5 || WEB
@@ -2921,7 +2981,6 @@
     chatUiTimeouts.forEach((timer: number): void => { clearTimeout(timer); });
     chatUiTimeouts.clear();
   }
-  const deferredMediaIds = new Set<string>();
   let settleTimer = 0;
   let settleVersion = 0;
   let deferredAnchor = "";
@@ -2940,6 +2999,107 @@
     if (pageVisible) return "visible";
     return pullEntryDialog ? "preloaded" : "hidden";
   }
+
+  const sampleChatWindow = createImWorkSampler("/pages/message/chat", "chat_window", historyDiagnostics.listInstance);
+  let chatViewport = uni.getWindowInfo().windowHeight;
+  let chatLastScrollTop = 0;
+  let chatRowsOrigin = 0;
+  let chatWindowAnchor = "";
+  let chatWindowAnchorUntil = 0;
+  let chatWindowLayoutTimer = 0;
+  let chatImageWorkers = 0;
+  let chatWindowMediaRequested: (() => void) | null = null;
+
+  function rebuildChatOffsets(): void {
+    const rows = messages.value;
+    const heights: number[] = [];
+    chatRowIndices.clear();
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i];
+      chatRowIndices.set(row.msgId, i);
+      const measured = chatMeasuredHeights.get(row.msgId);
+      const estimate = row.imageUrl.length > 0 || row.videoUrl.length > 0 || row.imageAtts.length > 0
+        ? 200
+        : 70 + Math.min(450, Math.floor(row.bodyText.length / 24) * 18);
+      heights.push(measured != null ? measured : estimate);
+    }
+    chatRowOffsets.replace(heights);
+  }
+
+  function measureChatWindow(): void {
+    if (!isChatActive()) return;
+    const list = uni.getElementById("im-chat-body");
+    const origin = uni.getElementById("chat-window-origin");
+    if (list == null || origin == null) return;
+    const viewport = list.getBoundingClientRect();
+    if (viewport.height <= 0) return;
+    chatViewport = viewport.height;
+    chatRowsOrigin = Math.max(0, chatLastScrollTop + origin.getBoundingClientRect().top - viewport.top);
+    let changed = false;
+    const entries = chatRows.value.entries;
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i];
+      if (entry.rows.length == 0) continue;
+      const msgId = entry.rows[0].msgId;
+      const node = uni.getElementById("msg-" + msgId);
+      if (node == null) continue;
+      const height = node.getBoundingClientRect().height;
+      const previous = chatMeasuredHeights.get(msgId);
+      if (height > 0 && (previous == null || Math.abs(height - previous) >= 1)) {
+        chatMeasuredHeights.set(msgId, height);
+        changed = true;
+      }
+    }
+    if (changed) rebuildChatOffsets();
+  }
+
+  function scheduleChatWindowMeasure(): void {
+    if (chatWindowLayoutTimer != 0 || !isChatActive()) return;
+    chatWindowLayoutTimer = setTimeout((): void => {
+      chatWindowLayoutTimer = 0;
+      measureChatWindow();
+    }, 80);
+  }
+
+  function updateChatWindow(rebuilt: boolean = false): void {
+    const count = messages.value.length;
+    let offset = Math.max(0, chatLastScrollTop - chatRowsOrigin);
+    if (Date.now() < chatWindowAnchorUntil) {
+      if (chatWindowAnchor == "chat-bottom") offset = chatRowOffsets.at(count);
+      else {
+        const index = chatRowIndices.get(chatWindowAnchor.substring(4));
+        if (index != null) offset = chatRowOffsets.at(index);
+      }
+    }
+    // Keep first-page layout and entry behavior identical to the existing chat.
+    const next = count <= MSG_PAGE_SIZE
+      ? new ImRowWindow(0, count, 0, 0)
+      : chatRowOffsets.range(offset, chatViewport);
+    const previous = chatRenderWindow.value;
+    if (!rebuilt && next.start == previous.start && next.end == previous.end) return;
+    chatRenderWindow.value = next;
+    sampleChatWindow(chatWorkStage(), count, next.end - next.start + chatPlayingVideos.value.length, chatUiTimeouts.size);
+    scheduleChatWindowMeasure();
+    const refresh = chatWindowMediaRequested;
+    if (refresh != null) refresh();
+  }
+
+  function putChatAnchorInWindow(anchor: string): void {
+    chatWindowAnchor = anchor;
+    chatWindowAnchorUntil = Date.now() + 550;
+    rebuildChatOffsets();
+    updateChatWindow(true);
+  }
+
+  watch((): ImMsgRow[] => messages.value, (): void => {
+    rebuildChatOffsets();
+    updateChatWindow(true);
+  });
+  watch((): number => messages.value.length, (count: number): void => {
+    if (count == chatRowIndices.size) return;
+    rebuildChatOffsets();
+    updateChatWindow(true);
+  });
 
   // ===== 当前用户（区分我方/对方消息） =====
   const myUserId = ref<string>("");
@@ -5728,8 +5888,8 @@
   // 表情回应三写口（乐观更新 / REST+WS 权威快照 / 失败回滚）与下方受保护图片/视频异步
   // 回填 row.imageUrl / att.url / row.videoPlayUrl 全是 rows[i].xxx 原地赋值，Android 的
   // v-for 行不重渲——「点表情 chip 不出现、触碰别处才冒出」与「进页图片空白」同根。
-  // 写后去抖合并一次整表重建赋值强制重渲（key=msgId 稳定元素复用、不跳滚动，
-  // iOS/H5 无副作用）。★须定义在 applyReactionSnapshot 与媒体回填调用点之前
+  // 写后去抖刷新当前渲染窗口（key=msgId，保留已有节点和滚动位置）。
+  // ★须定义在 applyReactionSnapshot 与媒体回填调用点之前
   // （UTS 无提升，先声明后调用）。
   let chatMediaRefreshTimer = 0;
 
@@ -5738,8 +5898,8 @@
     chatMediaRefreshTimer = setTimeout(() => {
       chatMediaRefreshTimer = 0;
       if (pageDisposed || !isChatCurrent()) return;
-      sampleChatMediaRefresh(chatWorkStage(), messages.value.length, deferredMediaIds.size, chatUiTimeouts.size);
-      messages.value = messages.value.slice();
+      sampleChatMediaRefresh(chatWorkStage(), messages.value.length, chatImageWorkers, chatUiTimeouts.size);
+      updateChatWindow(true);
     }, 50);
   }
 
@@ -7699,6 +7859,7 @@
       return;
     }
     deferredAnchor = "";
+    putChatAnchorInWindow(anchorId);
     const version = settleVersion;
     scrollAnchor.value = "";
     nextTick(() => {
@@ -8176,7 +8337,8 @@
         if (r.top == null || r.height == null) {
           continue;
         }
-        if (parseFloat(`${r.top}`) + parseFloat(`${r.height}`) > bodyTop + 2) {
+        const top = parseFloat(`${r.top}`);
+        if (top < bodyBottom && top + parseFloat(`${r.height}`) > bodyTop + 2) {
           const nodeId = r.id;
           if (nodeId != null && nodeId.startsWith("msg-")) {
             anchorId = nodeId.substring(4);
@@ -8238,6 +8400,9 @@
   let loadOlderHook: (() => void) | null = null;
 
   function handleChatScroll(e: UniScrollEvent): void {
+    if (!isChatActive()) return;
+    chatLastScrollTop = Math.max(0, e.detail.scrollTop);
+    updateChatWindow();
     if (chatScrolling.value != true) {
       chatScrolling.value = true;
     }
@@ -8627,7 +8792,7 @@
       }
       for (let i = 0; i < messages.value.length; i++) {
         const row = messages.value[i];
-        if (row.msgId == msgId) {
+        if (row.msgId == msgId && row.videoUrl == url) {
           row.videoPlayUrl = src;
           break;
         }
@@ -8644,24 +8809,24 @@
     }
   }
 
-  /** 批量预载（进页合并 / 翻页 / 新消息插入后调用）：从最新往回扫，视频行且未挂载的
-   *  逐条顺序预载（顺序下载避免多视频并发抢带宽；缓存命中零成本回填）。 */
+  /** Preload one visible video at a time. Manual retry remains available on the card. */
   async function preloadChatVideos(): Promise<void> {
-    if (chatVideoPreloadBusy) {
-      return;
-    }
+    if (chatVideoPreloadBusy || !isChatActive()) return;
     chatVideoPreloadBusy = true;
     try {
-      for (let i = messages.value.length - 1; i >= 0; i--) {
-        const row = messages.value[i];
-        // videoUrl 即预载对象：msgType=video + file 视频文件 + rich_text 内嵌视频附件
-        // （readMsgRow 三形态统一落入同一字段，渲染/预载/播放器全共用）
-        if (row.videoUrl.length > 0 && row.videoPlayUrl.length == 0) {
-          if (!isChatCurrent()) {
-            return;
+      while (isChatActive()) {
+        const range = chatRenderWindow.value;
+        let pending: ImMsgRow | null = null;
+        for (let i = Math.min(messages.value.length, range.end) - 1; i >= range.start; i--) {
+          const row = messages.value[i];
+          if (row.videoUrl.length > 0 && row.videoPlayUrl.length == 0 && !row.videoAutoAttempted) {
+            pending = row;
+            break;
           }
-          await preloadChatVideoRow(row.msgId, row.videoUrl);
         }
+        if (pending == null) return;
+        pending.videoAutoAttempted = true;
+        await preloadChatVideoRow(pending.msgId, pending.videoUrl);
       }
     } finally {
       chatVideoPreloadBusy = false;
@@ -9024,94 +9189,93 @@
     // #endif
   }
 
-  /**
-   * /api/f/ 受保护媒体：<image> 带不了 Bearer（H5 会被 ORB 拦成 net::ERR_BLOCKED_BY_ORB），
-   * 经 resolveDisplayImageUrl 带 Bearer 拉取换成可展示地址（H5 blob / App 临时文件），
-   * 解析成功后原位替换；普通地址原样保留。
-   */
-  function resolveRowMedia(row: ImMsgRow, allowAk: boolean = true): void {
-    if (!isChatCurrent()) return;
+  const CHAT_IMAGE_WORKERS = 3;
+
+  function chatMediaRowIsCurrent(row: ImMsgRow): boolean {
+    if (!isChatCurrent()) return false;
+    const index = chatRowIndices.get(row.msgId);
+    return index != null && index < messages.value.length && messages.value[index] === row;
+  }
+
+  async function prepareChatRowImage(row: ImMsgRow, attachment: ImMsgAtt | null): Promise<void> {
+    const url = attachment == null ? row.imageUrl : attachment.url;
+    const resolved = await resolveChatImage(url, attachment == null ? 300 : 260);
+    if (!chatMediaRowIsCurrent(row)) return;
     if (!isChatActive()) {
-      deferredMediaIds.add(row.msgId);
+      row.mediaPrepared = false;
       return;
     }
-    deferredMediaIds.delete(row.msgId);
+    if (attachment == null ? row.imageUrl != url : attachment.url != url) return;
+    if (resolved == url && !isAuthProtectedFileUrl(url)) return;
+    if (resolved != url && resolved.indexOf("data:image/svg+xml") == 0) {
+      chatSvgDataOrigins.set(resolved, url);
+    }
+    if (attachment == null) {
+      row.imageUrl = resolved;
+      row.imageLoaded = resolved == url && (row.imageLoaded || isAuthProtectedFileUrl(url));
+    } else {
+      attachment.url = resolved;
+      attachment.loaded = resolved == url && (attachment.loaded || isAuthProtectedFileUrl(url));
+    }
+    scheduleChatMediaRefresh();
+  }
+
+  async function prepareChatRowMedia(row: ImMsgRow): Promise<void> {
     // #ifdef APP-HARMONY
-    // 滚动中落地的行先按住头像挂载，停手后再挂节点（滚动帧里新建的 <image> 补绘不到）
-    if (chatScrolling.value == true) harmonyAvaHeldIds.add(row.msgId);
-    // 行落地起 6s 内没有 @load 就收口默认头像（先留白等真图不能变成永久空框）
+    if (chatScrolling.value) harmonyAvaHeldIds.add(row.msgId);
     scheduleHarmonyAvaLoadWatch(row);
     // #endif
-    // 头像同走受保护/SVG 解析（H5 ORB / App SVG 光栅化；attempted 去重，普通地址零成本）
     resolveChatAvatarUrl(row.senderAvatar);
-    if (row.imageUrl.length > 0) {
-      const url = row.imageUrl;
-      resolveChatImage(url, 300, allowAk)
-        .then((resolved: string) => {
-          if (!isChatCurrent()) return;
-          if (resolved != url) {
-            row.imageUrl = resolved;
-            // SVG 换写为 data URL：登记原址，全屏预览按原址重出全屏尺寸那份
-            if (resolved.indexOf("data:image/svg+xml") == 0) {
-              chatSvgDataOrigins.set(resolved, url);
-            }
-            // 换地址重载：复位 loading 态（新地址未加载过）
-            row.imageLoaded = false;
-            // Android 原地属性变更不触发 v-for 行重渲：回填后整表重建调度出图
-            scheduleChatMediaRefresh();
-            return;
-          }
-          // 受保护解析失败回退原地址：不再有换址重载（原始地址 @error 已不收圈），
-          // 在此终态收圈停灰底，防转圈永不停止；Cookie 命中晚到 @load 不受影响
-          if (isAuthProtectedFileUrl(url) && row.imageLoaded != true) {
-            row.imageLoaded = true;
-            scheduleChatMediaRefresh();
-          }
-        })
-        .catch((_e: any | null) => {
-          // 失败保留原地址：交给 <image> 兜底（如平台 Cookie 命中的场景）；
-          // 同上须终态收圈（reject 后无换址重载）
-          console.error(`[ChatImg] 受保护主图解析失败保留原地址 src=${url}`);
-          if (isChatCurrent() && isAuthProtectedFileUrl(url) && row.imageLoaded != true) {
-            row.imageLoaded = true;
-            scheduleChatMediaRefresh();
-          }
-        });
-    }
+    if (row.imageUrl.length > 0) await prepareChatRowImage(row, null);
     for (let i = 0; i < row.imageAtts.length; i++) {
-      const att = row.imageAtts[i];
-      const url = att.url;
-      resolveChatImage(url, 260, allowAk)
-        .then((resolved: string) => {
-          if (!isChatCurrent()) return;
-          if (resolved != url) {
-            att.url = resolved;
-            // SVG 换写为 data URL：登记原址（同主图）
-            if (resolved.indexOf("data:image/svg+xml") == 0) {
-              chatSvgDataOrigins.set(resolved, url);
-            }
-            // 换地址重载：复位 loading 态（新地址未加载过）
-            att.loaded = false;
-            // 同上：附件图回填后同样要整表重建才在 Android 出图
-            scheduleChatMediaRefresh();
-            return;
-          }
-          // 终态收圈（语义同主图回退分支）
-          if (isAuthProtectedFileUrl(url) && att.loaded != true) {
-            att.loaded = true;
-            scheduleChatMediaRefresh();
-          }
-        })
-        .catch((_e: any | null) => {
-          // 同上
-          console.error(`[ChatImg] 受保护附件图解析失败保留原地址 src=${url}`);
-          if (isChatCurrent() && isAuthProtectedFileUrl(url) && att.loaded != true) {
-            att.loaded = true;
-            scheduleChatMediaRefresh();
-          }
-        });
+      const index = chatRowIndices.get(row.msgId);
+      const range = chatRenderWindow.value;
+      if (!isChatActive() || !chatMediaRowIsCurrent(row) || index == null || index < range.start || index >= range.end) {
+        row.mediaPrepared = false;
+        return;
+      }
+      const attachment = row.imageAtts[i];
+      if (!attachment.loaded) await prepareChatRowImage(row, attachment);
     }
   }
+
+  function resolveRowMedia(row: ImMsgRow): void {
+    if (!isChatActive() || row.mediaPrepared || chatImageWorkers >= CHAT_IMAGE_WORKERS) return;
+    const index = chatRowIndices.get(row.msgId);
+    const range = chatRenderWindow.value;
+    if (index == null || index < range.start || index >= range.end) return;
+    row.mediaPrepared = true;
+    if (row.imageUrl.length == 0 && row.imageAtts.length == 0) {
+      prepareChatRowMedia(row);
+      return;
+    }
+    chatImageWorkers += 1;
+    prepareChatRowMedia(row)
+      .catch((_error: any | null): void => {
+        if (chatMediaRowIsCurrent(row)) {
+          if (row.imageUrl.length > 0) row.imageLoaded = true;
+          for (let i = 0; i < row.imageAtts.length; i++) row.imageAtts[i].loaded = true;
+          scheduleChatMediaRefresh();
+        }
+      })
+      .finally((): void => {
+        chatImageWorkers -= 1;
+        const refresh = chatWindowMediaRequested;
+        if (refresh != null) refresh();
+      });
+  }
+
+  function refreshChatWindowMedia(): void {
+    if (!isChatActive()) return;
+    const range = chatRenderWindow.value;
+    const rows = messages.value;
+    for (let i = range.end - 1; i >= range.start && chatImageWorkers < CHAT_IMAGE_WORKERS; i--) {
+      if (i < rows.length) resolveRowMedia(rows[i]);
+    }
+    preloadChatVideos();
+  }
+
+  chatWindowMediaRequested = refreshChatWindowMedia;
 
   /** 合并服务端快照：批内去重、按版本更新，保留已解析的未变消息。 */
   function mergeSyncedMessages(records: UTSJSONObject[]): boolean {
@@ -9193,14 +9357,14 @@
   function firstVisibleRowKey(): ImMsgRow {
     const body = uni.getElementById("im-chat-body");
     if (body != null) {
-      const bodyTop = body.getBoundingClientRect().top;
-      const scan = Math.min(messages.value.length, 5);
-      for (let i = 0; i < scan; i++) {
+      const bodyRect = body.getBoundingClientRect();
+      const range = chatRenderWindow.value;
+      for (let i = range.start; i < Math.min(range.end, messages.value.length); i++) {
         const row = messages.value[i];
         const el = uni.getElementById(`msg-${row.msgId}`);
         if (el == null) continue;
         const rect = el.getBoundingClientRect();
-        if (rect.top + rect.height > bodyTop + 2) {
+        if (rect.top < bodyRect.top + bodyRect.height && rect.top + rect.height > bodyRect.top + 2) {
           return row;
         }
       }
@@ -9312,7 +9476,8 @@
         if (beforeSeq > 0) {
           // 翻页：头部原位插入，既有行引用/key 不动（锚定与 keyed DOM 复用的前提）。
           sampleChatPrepend(chatWorkStage(), messages.value.length, records.length, chatUiTimeouts.size);
-          prependHistoryRecords(records);
+          const prepended = prependHistoryRecords(records);
+          if (prepended && preserveAnchor.length > 0) putChatAnchorInWindow(preserveAnchor);
         } else {
           mergeSyncedMessages(records);
         }
@@ -10683,10 +10848,12 @@
       pauseChatVideos();
       return;
     }
+    if (!chatPlayingVideos.value.includes(msgId)) chatPlayingVideos.value = chatPlayingVideos.value.concat([msgId]);
     setChatVideoPlaying(chatVideoKeyOf(msgId), true);
   }
 
   function handleVideoPaused(msgId: string): void {
+    chatPlayingVideos.value = chatPlayingVideos.value.filter((id: string): boolean => id != msgId);
     setChatVideoPlaying(chatVideoKeyOf(msgId), false);
   }
 
@@ -10704,7 +10871,7 @@
    *  全屏态播完「停留在全屏页」——不主动 exitFullScreen（用户要求：播完不回上一页），
    *  由用户自己点返回退全屏；退全屏后内联播放器同样停在首帧。 */
   function handleVideoEnded(msgId: string): void {
-    setChatVideoPlaying(chatVideoKeyOf(msgId), false);
+    handleVideoPaused(msgId);
     const el = getChatVideoElement(msgId);
     if (el == null) {
       return;
@@ -10723,7 +10890,7 @@
         if (row.msgId == msgId) {
           if (isAuthProtectedFileUrl(row.videoUrl) && row.videoPlayUrl.length > 0) {
             videoRetryIds.add(msgId);
-            setChatVideoPlaying(chatVideoKeyOf(msgId), false);
+            handleVideoPaused(msgId);
             chatVideoResolved.delete(row.videoUrl);
             row.videoPlayUrl = "";
             preloadChatVideoRow(msgId, row.videoUrl, false);
@@ -14004,6 +14171,7 @@
    * 定义太早调不到收起逻辑，故由本晚定义包装函数先收再补记位移守卫）。
    */
   function handleBodyTouchStart(eventValue: Any): void {
+    chatWindowAnchorUntil = 0;
     dismissInputLift();
     handlePageTouchStart(eventValue);
   }
@@ -15842,8 +16010,9 @@
     releaseChatImages();
     releaseChatVideos();
     messages.value = [];
+    chatMeasuredHeights.clear();
+    chatPlayingVideos.value = [];
     readInfos.value = [];
-    deferredMediaIds.clear();
     cancelSettle();
     readStatusSeq += 1;
   };
@@ -15887,6 +16056,9 @@
 
   function clearChatUiTimers(): void {
     cancelSettle();
+    if (chatWindowLayoutTimer != 0) clearTimeout(chatWindowLayoutTimer);
+    chatWindowLayoutTimer = 0;
+    chatWindowAnchorUntil = 0;
     // 按住说话波形 timer 一并停（页面隐藏/卸载后不再跳动）。★editing 态跨 onHide 存活：
     // 熄屏/锁屏/切后台回来编辑卡还在（该态无在途 timer，草稿与 PCM 都在页面实例上，
     // 且编辑卡在 .chat-main 外不受键盘让位影响）；recording/processing 照旧复位——
@@ -16265,7 +16437,6 @@
     // 随页面实例销毁回收，避免清空数组触发“暂无聊天消息”闪烁。
     readStatusSeq += 1;
     cancelSettle();
-    deferredMediaIds.clear();
     // #ifndef H5 || WEB
     if (chatKeyboardListenerId != 0) {
       uni.offKeyboardHeightChange(chatKeyboardListenerId);
@@ -16400,10 +16571,9 @@
     scheduleJumpLatestCheck(60);
     // 从文件详情页返回：bump 文件卡片下载状态重渲（见 downloadTick 注释）
     downloadTick.value = downloadTick.value + 1;
-    for (let i = 0; i < messages.value.length; i++) {
-      const row = messages.value[i];
-      if (deferredMediaIds.has(row.msgId)) resolveRowMedia(row);
-    }
+    updateChatWindow();
+    scheduleChatWindowMeasure();
+    refreshChatWindowMedia();
     if (deferredAnchor.length > 0) scrollToAnchorWithSettle(deferredAnchor);
     reportReadAuto();
     // Android：进子页返回的 show/hide 周期里原生 gravity 可能被重置回 top，

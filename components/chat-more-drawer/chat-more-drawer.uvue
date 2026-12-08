@@ -46,13 +46,15 @@
         >
           <!-- #ifdef APP-HARMONY -->
           <!-- 鸿蒙：<image> 节点建出来即 Visibility.Hidden，只有 Image.onComplete 经
-               layoutNodeDirty 才置可见；而「离屏（面板 translateX = 屏宽）或滑入动画帧里
+               layoutNodeDirty 才置可见；而「离屏（面板 translateX = 面板宽）或滑入动画帧里
                创建的节点不会补绘」→ 永久空白（同 chat-view harmonyImgOn 头注、
                chat-subpage-tabs contentOn、docs/engineering/im-longlist-performance-stages.md §7.2）。
-               故等面板落位（contentOn）后再建图标节点；emoji 字形与图标同拍，
-               文案不闸门（本就正常，避免面板先空一拍）。 -->
-          <text v-if="contentOn && row.iconText.length > 0" class="cmd-item__emoji">{{ row.iconText }}</text>
+               故 <image> 等面板落位（contentOn）后再建；放行前用同尺寸空 view 占位，
+               文案与行高不变、图标到位也不横向位移（用户定：拉出时先占位）。
+               emoji 是字体字形（鸿蒙一直正常），不闸门、不占位。 -->
+          <text v-if="row.iconText.length > 0" class="cmd-item__emoji">{{ row.iconText }}</text>
           <image v-else-if="contentOn" class="cmd-item__icon" :src="row.icon" mode="aspectFit" />
+          <view v-else class="cmd-item__icon" />
           <!-- #endif -->
           <!-- #ifndef APP-HARMONY -->
           <text v-if="row.iconText.length > 0" class="cmd-item__emoji">{{ row.iconText }}</text>
@@ -113,6 +115,7 @@
   import { computed, onUnmounted, ref } from "vue";
   import { ChatSubpageTab } from "@/types/interfaces/chatSubpageTab";
   import { useI18n, emptyI18nParams } from "@/utils/i18n";
+  import { isChatSwipeClickSwallowed, resetChatSwipeClickGuard } from "@/utils/chatSwipeClickGuard.uts";
 
   /** 一行菜单项（页面页签模型 + 展示文案；置顶额外覆盖为「置顶」而不是页签行的 Pin）。 */
   class ChatMoreDrawerRow {
@@ -197,6 +200,8 @@
 
   let openTimer: number = 0;
   let closeTimer: number = 0;
+  /** 「下一拍再改位移」的计时器（见 schedulePanelShift）。 */
+  let slideTimer: number = 0;
 
   function clearTimers(): void {
     if (openTimer != 0) {
@@ -207,6 +212,10 @@
       clearTimeout(closeTimer);
       closeTimer = 0;
     }
+    if (slideTimer != 0) {
+      clearTimeout(slideTimer);
+      slideTimer = 0;
+    }
     // #ifdef APP-HARMONY
     if (contentTimer != 0) {
       clearTimeout(contentTimer);
@@ -215,19 +224,39 @@
     // #endif
   }
 
+  /** 带过渡地把面板移到 targetPx：**先翻回过渡时长，下一拍再改位移**。
+   *  本仓 uvue 的 :style 按对象键序应用（transform 在前、transitionDuration 在后），
+   *  同一批里「时长 + 位移」一起改时，位移会先用旧时长落地——鸿蒙上表现为瞬移，或整段
+   *  过渡从错误起点开跑（面板冲过头再回弹）。拆成两拍，与时长/位移的落地顺序无关。 */
+  function schedulePanelShift(targetPx: number): void {
+    if (slideTimer != 0) {
+      clearTimeout(slideTimer);
+      slideTimer = 0;
+    }
+    dragging.value = false;
+    slideTimer = setTimeout((): void => {
+      slideTimer = 0;
+      panelOffsetPx.value = targetPx;
+    }, 16) as number;
+  }
+
   /** 滑入落位：面板到 0、遮罩拉满；鸿蒙再放行图标节点（落位后才建 <image>）。 */
   function settleOpen(): void {
     shown.value = true;
     maskOpacity.value = "1";
-    panelOffsetPx.value = 0;
+    schedulePanelShift(0);
     // #ifdef APP-HARMONY
-    // 滑入结束（240ms 过渡）后再放行图标节点，见 template 内的注释。
+    // 图标在滑入结束（下一拍起跑 + 240ms 过渡）之后再放行，见 template 内的注释。
+    if (contentTimer != 0) {
+      clearTimeout(contentTimer);
+      contentTimer = 0;
+    }
     contentTimer = setTimeout((): void => {
       contentTimer = 0;
       if (rendered.value == true) {
         contentOn.value = true;
       }
-    }, CONTENT_GATE_MS) as number;
+    }, CONTENT_GATE_MS + 16) as number;
     // #endif
   }
 
@@ -235,31 +264,34 @@
   function close(): void {
     if (rendered.value != true) return;
     clearTimers();
-    dragging.value = false;
     dragOpening = false;
     shown.value = false;
     maskOpacity.value = "0";
-    panelOffsetPx.value = panelWidthPx;
+    schedulePanelShift(panelWidthPx);
     closeTimer = setTimeout((): void => {
       closeTimer = 0;
       rendered.value = false;
-    }, 240) as number;
+    }, 240 + 16) as number;
   }
 
-  /** 打开（供父组件 $callMethod 调用）：先挂载在屏外，下一拍滑入（幂等）。 */
+  /** 打开（供父组件 $callMethod 调用）：先挂载在屏外，落稳后滑入（幂等）。 */
   function open(): void {
-    // 已完全展开 / 已在「挂载→下一拍滑入」的 20ms 窗口内：不重播。
+    // 已完全展开 / 已在「挂载 → 落稳 → 滑入」的窗口内：不重播。
     // （页面 touchend 会因冒泡派发两次、左滑兜底也可能再调一次 open，都必须幂等。）
     if (rendered.value && shown.value) return;
     if (openTimer != 0) return;
     clearTimers();
-    dragging.value = false;
     dragOpening = false;
     // 关到一半又被要求打开：不重挂，直接接着滑回。
     if (rendered.value) {
       settleOpen();
       return;
     }
+    // ★挂载这一帧必须「无过渡」：先以跟手态（transitionDuration 0ms）把面板摆到屏外，
+    //   下一拍才翻回过渡滑入。类上也不能留 transition-duration（见 .cmd-panel 注释），
+    //   否则首次渲染的 transform 会被当成一次过渡起点——鸿蒙上表现为面板先向左多冲
+    //   一段再回弹到边沿（2026-12-08 真机反馈）。与「拖动松手」同一条收尾路径。
+    dragging.value = true;
     panelOffsetPx.value = panelWidthPx;
     maskOpacity.value = "0";
     rendered.value = true;
@@ -270,7 +302,7 @@
     openTimer = setTimeout((): void => {
       openTimer = 0;
       settleOpen();
-    }, 20) as number;
+    }, 40) as number;
   }
 
   /** 顶栏「...」点按：已展开则收起，否则打开。 */
@@ -317,7 +349,6 @@
     swallowClickUntil = Date.now() + 300;
     const revealed = panelWidthPx - panelOffsetPx.value;
     if (!cancelled && revealed >= panelWidthPx * 0.5) {
-      dragging.value = false;
       settleOpen();
     } else {
       close();
@@ -348,6 +379,11 @@
     swipeTracking = false;
     swipeMoved = false;
     dragging.value = false;
+    // 新手势起手：清掉上一轮滑动留下的吞击窗，避免紧接着的正常点按被误吞。
+    // 面板内的 scroll-view 起手带 .stop，页面根手势收不到 touchstart，故这里也要
+    // 复位模块级闸门（否则拉出面板后的第一次点按会被吞掉）。
+    swallowClickUntil = 0;
+    resetChatSwipeClickGuard();
   }
 
   function handleSwipeMove(eventValue: Any): void {
@@ -421,13 +457,17 @@
     if (panelOffsetPx.value >= threshold) {
       close();
     } else {
-      panelOffsetPx.value = 0;
+      // 回弹同样走「先翻时长、下一拍再位移」（见 schedulePanelShift）
       maskOpacity.value = "1";
+      schedulePanelShift(0);
     }
   }
 
   /** 列表 / 工具键点按：立即收起（马上要跳页，不等动画）再交给页面分发。 */
   function handleAction(id: string): void {
+    // 滑动抬手派生的 click 不算点按（否则会顺手跳去某个页签页）：
+    // swallowClickUntil 管面板内右滑收抽屉；模块级闸门管页面根手势（左滑拉抽屉/纵滑）派生。
+    if (Date.now() < swallowClickUntil || isChatSwipeClickSwallowed()) return;
     clearTimers();
     dragging.value = false;
     dragOpening = false;
@@ -507,7 +547,10 @@
     overflow: hidden;
     box-shadow: -6px 0 18px rgba(0, 0, 0, 0.12);
     transition-property: transform;
-    transition-duration: 240ms;
+    /* ★时长只由 inline 给（dragging ? 0ms : 240ms），这里不要再写 transition-duration：
+       挂载那一帧若类上已是 240ms，首个 transform（屏外位移）就会被当成一次过渡起点，
+       鸿蒙上表现为面板先冲过头再回弹（见 open() 注释）。运行时缺省时长是 0，
+       不写＝挂载时无过渡，滑入由脚本翻回时长后单独开跑。 */
     transition-timing-function: ease-out;
   }
 

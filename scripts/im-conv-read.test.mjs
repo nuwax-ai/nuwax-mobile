@@ -130,35 +130,33 @@ test('退页后服务端已读确认保留水位，队列已消费也不能被�
 
 
 test('只有会议邀请卡片的会话也立即报读；隐藏预加载不能清未读', () => {
-  const h = harness();
-  function load(name) {
-    return readFileSync(new URL(`../pages/message/components/${name}.uts`, import.meta.url), 'utf8')
-      .replace(/^import .*;\s*$/gm, '').replace(/^export class/m, 'class');
-  }
-  const reporter = load('chat-view-model/read-reporter');
-  const timeline = load('chat-view-runtime/chat-timeline');
+  const { api } = harness();
   let timers = 0;
-  const context = vm.createContext({
-    ...h.api,
-    ref: (value) => ({ value }),
+  Object.assign(api, {
+    ref: value => ({ value }),
     createListDiagnosticPerformance: () => ({}),
     setTimeout: () => ++timers,
   });
-  const code = reporter + '\n' + timeline + '\n' + `
-    const session = { pageVisible: false, convId: { value: 'conv-1' } };
-    const readReporter = new ChatReadReporter(() => session.convId.value, () => session.pageVisible, () => true);
-    const view = { session, gestures: { pullEntryDialog: true }, realtime: { reportReadIfNeeded: (seq) => readReporter.reportReadIfNeeded(seq) } };
-    const timeline = new ChatTimeline(view);
-    timeline.messages.value = [{ msgType: 'meeting_invite', seq: 50 }];
-    globalThis.reportReadAuto = () => timeline.reportReadAuto();
-    globalThis.markVisible = () => { session.pageVisible = true; };
-  `;
-  vm.runInContext(stripTypeScriptTypes(code), context);
-  context.reportReadAuto();
-  assert.equal(h.api.consumeConvReadMark(), null);
+  function load(name) {
+    const raw = readFileSync(new URL(`../pages/message/components/${name}.uts`, import.meta.url), 'utf8');
+    vm.runInContext(stripTypeScriptTypes(raw.replace(/^import .*;\s*$/gm, '').replace(/^export class/m, 'class')), api);
+  }
+  load('chat-view-model/read-reporter');
+  load('chat-view-runtime/chat-timeline');
+  const { Reporter, Timeline } = vm.runInContext('({ Reporter: ChatReadReporter, Timeline: ChatTimeline })', api);
+  const session = { pageVisible: false, convId: { value: 'conv-1' } };
+  const reporter = new Reporter(() => session.convId.value, () => session.pageVisible, () => true);
+  const timeline = new Timeline({
+    session, gestures: { pullEntryDialog: true },
+    realtime: { reportReadIfNeeded: seq => reporter.reportReadIfNeeded(seq) },
+  });
+  timeline.messages.value = [{ msgType: 'meeting_invite', seq: 50 }];
+  timeline.reportReadAuto();
+  assert.equal(api.consumeConvReadMark(), null);
   assert.equal(timers, 0);
-  context.markVisible();
-  context.reportReadAuto();
-  assert.equal(h.api.consumeConvReadMark().readSeq, 50);
+
+  session.pageVisible = true;
+  timeline.reportReadAuto();
+  assert.equal(api.consumeConvReadMark().readSeq, 50);
   assert.equal(timers, 1);
 });

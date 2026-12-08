@@ -135,6 +135,11 @@
     category?: string;
     spaceId?: number;
     pageSize?: number;
+    /**
+     * 首次加载延迟（ms）。底部弹层滑入动画期间不要建列表：
+     * App 端 page-container 是打开时才挂载，列表首帧布局会落在动画里造成掉帧。
+     */
+    loadDelayMs?: number;
   }>(), {
     type: "system",
     variant: "default",
@@ -142,6 +147,7 @@
     category: "",
     spaceId: 0,
     pageSize: 20,
+    loadDelayMs: 0,
   });
   const emit = defineEmits<{
     (e: "loaded", type: string, count: number): void;
@@ -185,6 +191,7 @@
   let oauthPollTimer: number | null = null;
   let oauthPollCount = 0;
   let devicePollTimer: number | null = null;
+  let initialLoadTimer: number | null = null;
 
   const credentialModalRef = ref<any | null>(null);
   const credentialItem = ref<ConnectorListItem | null>(null);
@@ -294,6 +301,20 @@
     return "";
   }
 
+  /**
+   * 列表指纹：内容完全一致时跳过整表替换。
+   * 静默刷新（弹层每次打开都会重拉）若照常替换 items，
+   * Android 会把所有行原生节点销毁重建 —— 掉帧的主因。
+   */
+  function itemsSignature(list: ConnectorListItem[]): string {
+    let sig = "";
+    for (let i = 0; i < list.length; i++) {
+      const item = list[i];
+      sig = `${sig}|${item.key}|${item.connected ? 1 : 0}${item.connectionEnabled ? 1 : 0}${item.connectionId}|${item.name}|${item.description}|${item.icon}`;
+    }
+    return sig;
+  }
+
   async function load(reset: boolean, silent: boolean = false): Promise<void> {
     if (loading.value && !reset) return;
     const id = requestId + 1;
@@ -330,8 +351,11 @@
       for (let i = 0; i < next.length; i++) iconTasks.push(resolveConnectorIcon(next[i]));
       await Promise.all(iconTasks);
       if (id != requestId) return;
-      if (reset) items.value = next;
-      else items.value = [...items.value, ...next];
+      if (reset) {
+        if (itemsSignature(items.value) != itemsSignature(next)) items.value = next;
+      } else {
+        items.value = [...items.value, ...next];
+      }
       currentPage.value = page;
       hasMore.value = props.type != "connected" && rows.length >= props.pageSize;
       if (reset) emit("loaded", props.type, next.length);
@@ -800,10 +824,22 @@
   );
 
   onMounted(() => {
-    load(true);
+    if (props.loadDelayMs > 0) {
+      initialLoadTimer = setTimeout(() => {
+        initialLoadTimer = null;
+        load(true);
+      }, props.loadDelayMs);
+    } else {
+      load(true);
+    }
     eventBus.on(`${EVENT_TYPE.ConnectorConnectionChanged}`, onConnectorConnectionChanged);
   });
   onUnmounted(() => {
+    const pendingLoad = initialLoadTimer;
+    if (pendingLoad != null) {
+      clearTimeout(pendingLoad);
+      initialLoadTimer = null;
+    }
     const pendingTimer = keywordTimer;
     if (pendingTimer != null) clearTimeout(pendingTimer);
     stopOauthPolling();

@@ -1,3 +1,4 @@
+import { loadUtsClass } from "./runtimeHarness";
 import { readFileSync } from "node:fs";
 import { transformSync } from "esbuild";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -52,11 +53,15 @@ function harness(platform = "android", disabled = false) {
   const toggleBody = bar.slice(bar.indexOf("  async function toggleFullscreen("), bar.indexOf("  function clampedRatio("));
   const platformToggle = platformCode(toggleBody, platform);
   const toggle = new Function("scope", `with(scope){${transformSync(platformToggle, { loader: "ts" }).code};return toggleFullscreen;}`)(scope);
-  const chatView = readFileSync("pages/message/components/chat-view.uvue", "utf8");
-  const componentBack = chatView.slice(chatView.indexOf("  function onPageBackPress("), chatView.indexOf("  function onPageUnload("));
-  const handleBack = new Function("scope", `with(scope){${transformSync(componentBack, { loader: "ts" }).code};return onPageBackPress;}`)({
-    ...control, closePullEntryDialog: () => false,
-  });
+  const platformFlag = `APP-${platform.toUpperCase()}`;
+  const Session = loadUtsClass("pages/message/components/chat-view-runtime/chat-session.uts", "ChatSession", {
+    ...control,
+    ref: (value: unknown) => ({ value }),
+    computed: (read: () => unknown) => ({ get value() { return read(); } }),
+    getImSessionStamp: () => "test-account",
+  }, platformFlag);
+  const session = new Session({ gestures: { closePullEntryDialog: () => false } });
+  const handleBack = session.onPageBackPress.bind(session);
   const chat = readFileSync("pages/message/chat.uvue", "utf8");
   const backStart = chat.indexOf("  onBackPress(");
   const backBody = chat.slice(backStart, chat.indexOf("\n  });", backStart) + 6);

@@ -1,0 +1,1734 @@
+import { objectI18nParams } from "@/utils/i18nParams";
+import { ref } from "vue";
+import { ImMsgAtt, ImMsgRow } from "../chat-view-model/message-types";
+import { ChatAudioPlayback } from "../chat-view-model/audio-playback";
+import { AudioFile, AudioUploader } from "@/servers/audioUploader";
+import { buildAuthProtectedFileHeaders, downloadAuthProtectedFileToTemp, fetchAuthProtectedFileAkUrl, fetchAuthProtectedFileDisplayUrl, isAuthProtectedFileUrl, releaseDisplayImageUrl, resolveAuthProtectedFileFetchUrl } from "@/utils/authProtectedFileUrl";
+import { previewImageCompat } from "@/utils/appWebViewImagePreview";
+import { isRemoteSvgUrl, resolveDisplayImageUrl } from "@/utils/remoteSvgImage";
+import { t as translateFn } from "@/utils/i18n";
+import { chatVideoFullscreen, confirmChatVideoFullscreen, isChatVideoPlaying, setChatVideoPlaying, updateChatVideoProgress } from "@/utils/chatVideoControl.uts";
+// #ifdef APP-ANDROID
+import { confirmAndroidChatVideoControls } from "@/utils/androidChatVideoLayout.uts";
+// #endif
+import { isVoipAudioOccupied } from "@/features/voip/audioFocus";
+import type { ChatViewRuntime } from "./chat-view-runtime";
+import { t } from "./chat-text";
+
+/** 受保护媒体、头像、视频和语音的加载与播放。 */
+export class ChatMedia {
+  private readonly view: ChatViewRuntime;
+
+  constructor(view: ChatViewRuntime) {
+    this.view = view;
+  }
+
+  /** 头像字母底色渐变板（与消息列表页同款五色系，红色已移除）。 */
+  private readonly AVATAR_GRADIENTS: string[] = [
+    "linear-gradient(to bottom right, #8f9bf0, #5a67d9)",
+    "linear-gradient(to bottom right, #7fe0c8, #3fae94)",
+    "linear-gradient(to bottom right, #f0c06a, #e0942e)",
+    "linear-gradient(to bottom right, #7fb0f0, #4a7fd9)",
+    "linear-gradient(to bottom right, #f0b06a, #e08a2e)",
+  ];
+
+  readonly deferredMediaIds = new Set<string>();
+
+  /** 已转写文本缓存（msgId → text）：行被刷新/WS 整行替换时在 readMsgRow 恢复。
+   *  ★须声明在 readMsgRow 之前（UTS 先声明后使用， Kotlin 编译报「找不到名称」）。 */
+  readonly chatAsrTextCache = new Map<string, string>();
+
+  /** 「已转写但收起」标记（msgId → true，「取消转文字」后置入）：行重建恢复时读它
+   *  决定恢复为已展示(2)还是收起(4)。与文本缓存同为会话级内存态（false=展开，不用
+   *  delete 以避开 UTS Map.delete 差异风险）。 */
+  readonly chatAsrHidden = new Map<string, boolean>();
+
+  // Android 不追踪 ref 数组内实例属性原地变更（ba6a72f18 message.uvue 同款平台缺陷）：
+  // 表情回应三写口（乐观更新 / REST+WS 权威快照 / 失败回滚）与下方受保护图片/视频异步
+  // 回填 row.imageUrl / att.url / row.videoPlayUrl 全是 rows[i].xxx 原地赋值，Android 的
+  // v-for 行不重渲——「点表情 chip 不出现、触碰别处才冒出」与「进页图片空白」同根。
+  // 写后去抖合并一次整表重建赋值强制重渲（key=msgId 稳定元素复用、不跳滚动，
+  // iOS/H5 无副作用）。★须定义在 applyReactionSnapshot 与媒体回填调用点之前
+  // （UTS 无提升，先声明后调用）。
+  chatMediaRefreshTimer = 0;
+
+  scheduleChatMediaRefresh(): void {
+    if (this.chatMediaRefreshTimer != 0) return;
+    this.chatMediaRefreshTimer = setTimeout(() => {
+      this.chatMediaRefreshTimer = 0;
+      if (this.view.session.pageDisposed || !this.view.session.isChatCurrent()) return;
+      this.view.timeline.messages.value = this.view.timeline.messages.value.slice();
+    }, 50);
+  }
+
+  /** 展示地址 → 原始服务端地址（全量，含 temp / blob / 本地乐观预览）：合并转发快照必须存
+   *  服务端地址，而 row.imageUrl / att.url 会被解析回填换写成本机 temp——真机事故：鸿蒙端
+   *  转发 → 快照写进 `/data/storage/…` 本机沙箱路径 → 接收端（Android）永远画不出图。
+   *  登记点：resolveChatImage（受保护图解析）、resolveSentImageRemote / resolveSentAttRemote
+   *  （本地优先预览 ↔ 服务端地址）；会话切换时随 releaseChatImages 清空。 */
+  readonly chatMediaOrigins = new Map<string, string>();
+
+  // #ifdef APP-HARMONY
+  /** 滚动中落地的行（msgId）：这些行的头像节点若在滚动帧里创建，ArkUI 补绘不到，
+   *  会静默显示字母兜底（无 @error、无日志）。先按住不挂，停手后统一放行挂新节点。 */
+  readonly harmonyAvaHeldIds = new Set<string>();
+
+  /** 放行版本号：停手清空按住集合后 bump，驱动模板重算（鸿蒙专属，不占 Android 参数位） */
+  readonly harmonyAvaSettleTick = ref<number>(0);
+
+  // #endif
+  private readonly chatImageUrls = new Set<string>();
+
+  private readonly chatImageRequests = new Map<string, Promise<string>>();
+
+  /** ak 直链展示地址 → 原始受保护地址：@error 自愈要按原址回落整段下载（视频有
+   *  row.videoUrl 原址字段可重解析，图片行 imageUrl 会被换写，以此表补原址）。
+   *  只登记 ak 地址（仍命中 /api/f/ 判定）；temp/blob 展示地址不走该判定，无需登记。 */
+  readonly chatImageAkOrigins = new Map<string, string>();
+
+  /** 已按「ak 渲染失败」自愈过的展示地址（每地址至多一次：过期自愈够用，坏文件不无限循环）。 */
+  private readonly chatImageAkRetried = new Set<string>();
+
+  /** SVG data URL 展示地址 → 原始地址：App 端 SVG 行 imageUrl 被换写为按气泡尺寸改写的
+   *  data URL，全屏预览要按原址重出一份全屏尺寸的（原生 previewImage 拉伸 SVG 不可用）。 */
+  readonly chatSvgDataOrigins = new Map<string, string>();
+
+  /** App 端 SVG 全屏预览展示地址（空=关闭；页面内自绘 <image> aspectFit 保比例）。 */
+  readonly svgPreviewSrc = ref<string>("");
+
+  // #ifdef APP-HARMONY
+  /** 鸿蒙受保护图解析总尝试次数（退避 400ms×n，对齐头像链 AVATAR_RESOLVE_MAX_RETRIES）。 */
+  private readonly HARMONY_IMG_RESOLVE_MAX_ATTEMPTS = 3;
+
+  // #endif
+  /** 受保护图片取址：allowAk 时首选 /api/file/ak/refresh 换 ?ak= 直链——<image> 自跟
+   *  302 到对象存储流式加载，只花一次轻量 JSON 请求，免去整段下载落盘与完整性校验
+   *  （视频 resolveChatVideo 同款策略）；接口不可用/失败回落原整段下载路径（temp/blob）。
+   *  SVG 例外：受保护 SVG 必须走「取文本→改尺寸→data URL」管线，ak 直链会让原生
+   *  1:1 光栅化裁切问题回归（resolveDisplayImageUrl 内已按平台分流）。 */
+  private async resolveChatImageProtected(url: string, size: number, allowAk: boolean): Promise<string> {
+    let useAk = allowAk;
+    // #ifdef APP-HARMONY
+    // 鸿蒙 ArkUI <image> 对 ak 直链（`?ak=` → 302 对象存储）静默失败且不报 @error
+    //（2026-10-27 真机：同一地址原生预览器能开、<image> 只留灰底），只认「Bearer
+    // 整段下载落盘的本地 temp 文件」（头像/消息列表同策略）。故此端一律跳过 ak。
+    useAk = false;
+    // #endif
+    if (useAk && isAuthProtectedFileUrl(url) && isRemoteSvgUrl(url) != true) {
+      try {
+        return await fetchAuthProtectedFileAkUrl(url);
+      } catch (_e) {
+        console.error(`[ChatImg] ak 直链解析失败，回落整段下载 url=${url}`);
+      }
+    }
+    // #ifdef APP-HARMONY
+    // 鸿蒙 downloadFile 偶发悬挂/瞬时失败（authProtectedFileUrl 内已挂看门狗 abort）：
+    // 受保护地址单发失败会回退原址，挂载闸门（harmonyImgGateOk）从此打不开——
+    // 图片永久停在灰块，点按也预览不出（2026-11-02 真机：发送图灰块+预览失败）。
+    // 对齐头像链的退避重试：至多 3 次；resolveDisplayImageUrl 失败回退原址
+    //（resolved == url，仅受保护地址此语义成立）即本轮失败。
+    if (isAuthProtectedFileUrl(url)) {
+      for (let attempt = 1; attempt <= this.HARMONY_IMG_RESOLVE_MAX_ATTEMPTS; attempt++) {
+        const resolved = await resolveDisplayImageUrl(url, size, size);
+        if (resolved != url) {
+          return resolved;
+        }
+        if (attempt < this.HARMONY_IMG_RESOLVE_MAX_ATTEMPTS) {
+          await new Promise<void>((resolve) => {
+            setTimeout((): void => {
+              resolve();
+            }, 400 * attempt);
+          });
+        }
+      }
+      return url;
+    }
+    // #endif
+    return await resolveDisplayImageUrl(url, size, size);
+  }
+
+  async resolveChatImage(url: string, size: number, allowAk: boolean = true): Promise<string> {
+    const key = `${allowAk ? "ak" : "dl"}:${size}:${url}`;
+    const existing = this.chatImageRequests.get(key);
+    if (existing != null) return await existing;
+    const task = this.resolveChatImageProtected(url, size, allowAk);
+    this.chatImageRequests.set(key, task);
+    try {
+      const resolved = await task;
+      if (!this.view.session.isChatCurrent()) {
+        releaseDisplayImageUrl(resolved);
+        return url;
+      }
+      if (resolved.startsWith("blob:")) this.chatImageUrls.add(resolved);
+      if (resolved != url) {
+        // 展示地址反查原始服务端地址（合并转发快照用，见 chatMediaOrigins 注释）
+        this.chatMediaOrigins.set(resolved, url);
+        // ak 直链仍属 /api/f/ 判定：登记原址供 @error 自愈回落整段下载（temp 地址不登记）
+        if (isAuthProtectedFileUrl(resolved)) {
+          this.chatImageAkOrigins.set(resolved, url);
+        }
+      }
+      return resolved;
+    } finally {
+      this.chatImageRequests.delete(key);
+    }
+  }
+
+  // ===== 视频预载（msgType=video：进页/增量合并后自动解析地址回填行，首帧常驻 <video>） =====
+  // /api/f/ 受保护地址 <video> src 带不了 Bearer：先经 /api/file/ak/refresh 换 ?ak= 流式
+  // 直链（302→对象存储 Range 流输出，播放器渐进拉流，10-04 起首选）；换链失败才回落
+  // 整段下载 temp（H5 blob）地址回填。
+  // msg.videoPlayUrl ⇒ 模板按行挂 <video>（controls 自带播放键点播——不做任何自动起播：
+  // iOS autoplay/延迟补调 play() 均不稳定，手点是唯一稳定路径，10-04 定稿）。
+  // ★本块必须定义在 mergeSyncedMessages / insertMessageBySeq 之前（它们尾部要调
+  //   preloadChatVideos，UTS 严格要求先定义后调用）；模板事件处理器在语音块之后。
+
+  /** 受保护地址解析中的 msgId（占位卡显示「下载中」，模板直读）。 */
+  readonly videoLoadingId = ref<string>("");
+
+  /** 解析进度百分比（-1=不确定，无进度回调的平台只显「下载中」；模板直读）。 */
+  readonly videoLoadPercent = ref<number>(-1);
+
+  /** 任一视频是否全屏（模块级 ref，与自绘控制条共用：模板 :controls 直读——行内 false
+   *  走自绘条、全屏 true 让系统条回来，系统条的左上返回是全屏里唯一的退出键）。 */
+  private readonly videoFullscreen = chatVideoFullscreen;
+
+  /** 原始 url → 已解析 src 缓存（重放免二次下载；temp 文件由 OS 回收，这里只缓存路径）。 */
+  private readonly chatVideoResolved = new Map<string, string>();
+
+  /** H5 blob 地址登记（onUnload 统一 revoke，对齐 chatImageUrls）。 */
+  private readonly chatVideoUrls = new Set<string>();
+
+  /** 在途解析去重（同 url 并发触发共享同一次下载，对齐 chatImageRequests）。 */
+  private readonly chatVideoRequests = new Map<string, Promise<string>>();
+
+  /** 批量预载防重入（在途轮次未结束时新触发直接放弃，漏行等下一轮合并/插入补扫）。 */
+  private chatVideoPreloadBusy = false;
+
+  /** 播放报错已自动重解析过的 msgId（每页会话至多一次：ak 过期自愈够用，坏文件不无限循环）。 */
+  private readonly videoRetryIds = new Set<string>();
+
+  private chatVideoFullscreenSettleTimer = 0;
+
+  cancelChatVideoFullscreenSettle(): void {
+    if (this.chatVideoFullscreenSettleTimer != 0) {
+      clearTimeout(this.chatVideoFullscreenSettleTimer);
+      this.chatVideoFullscreenSettleTimer = 0;
+    }
+  }
+
+  /** 指定行的 <video> 元素（每行独立 id：预载后多行常驻，非单实例）。 */
+  private getChatVideoElement(msgId: string): UniVideoElement | null {
+    return uni.getElementById(`chatVideoPlayer-${msgId}`) as UniVideoElement | null;
+  }
+
+  /** 播放态/进度的状态 key = 播放器元素 id（自绘控制条按同一 key 读，
+   *  见 utils/chatVideoControl.uts：进度不放页面 reactive，否则一秒数拍整列表重渲）。 */
+  private chatVideoKeyOf(msgId: string): string {
+    return `chatVideoPlayer-${msgId}`;
+  }
+
+  /** 暂停所有已挂载视频（页面隐藏 / 播语音互斥；不清 src——回来仍停在该帧）。 */
+  pauseChatVideos(): void {
+    for (let i = 0; i < this.view.timeline.messages.value.length; i++) {
+      const row = this.view.timeline.messages.value[i];
+      if (row.videoPlayUrl.length > 0) {
+        const el = this.getChatVideoElement(row.msgId);
+        if (el != null) {
+          el.pause();
+        }
+      }
+    }
+  }
+
+  // #ifdef APP
+  // App 端：页面内 downloadFile 薄封装（与 fetchAuthProtectedFileDisplayUrl 同鉴权头），
+  // 额外拿 DownloadTask.onProgressUpdate 驱动占位卡百分比
+  private readonly chatVideoDownloads = new Set<() => void>();
+
+  private fetchChatVideoProtectedUrl(
+    url: string,
+    onProgress: ((percent: number) => void) | null,
+  ): Promise<string> {
+    return new Promise<string>((resolve, reject) => {
+      if (!this.view.session.isChatCurrent()) {
+        reject(new Error("chat closed"));
+        return;
+      }
+      const fetchUrl = resolveAuthProtectedFileFetchUrl(url);
+      let download: DownloadTask | null = null;
+      let completed = false;
+      const cancel = (): void => {
+        if (completed) return;
+        completed = true;
+        // Native abort may not invoke fail during page destruction, so settle the page-owned promise here.
+        reject(new Error("chat closed"));
+        const pending = download;
+        if (pending != null) {
+          try { pending.abort(); } catch (_error) {}
+        }
+      };
+      const task = uni.downloadFile({
+        url: fetchUrl,
+        header: buildAuthProtectedFileHeaders(),
+        success: (res) => {
+          const tempPath = res.tempFilePath;
+          if (res.statusCode == 200 && tempPath != null && tempPath.length > 0) {
+            resolve(tempPath);
+            return;
+          }
+          console.error(`[ChatVideo] downloadFile statusCode=${res.statusCode} url=${fetchUrl}`);
+          reject(new Error(translateFn("Mobile.Error.downloadStatus", objectI18nParams({ status: res.statusCode }), "")));
+        },
+        fail: (err) => {
+          if (this.view.session.isChatCurrent()) console.error(`[ChatVideo] downloadFile fail url=${fetchUrl}`, err);
+          reject(new Error(err.errMsg != null ? err.errMsg : "download fail"));
+        },
+        complete: () => {
+          completed = true;
+          this.chatVideoDownloads.delete(cancel);
+        },
+      });
+      download = task;
+      if (!completed) this.chatVideoDownloads.add(cancel);
+      task.onProgressUpdate((res) => {
+        if (this.view.session.isChatCurrent() && onProgress != null) {
+          onProgress(res.progress);
+        }
+      });
+    });
+  }
+
+  // #endif
+  // #ifndef APP
+  // 非 App 端：复用通用受保护文件拉取（H5 换 blob；小程序换 temp），无进度回调
+  private fetchChatVideoProtectedUrl(
+    url: string,
+    _onProgress: ((percent: number) => void) | null,
+  ): Promise<string> {
+    return fetchAuthProtectedFileDisplayUrl(url);
+  }
+
+  // #endif
+  /** 受保护视频取址：allowAk 时首选 /api/file/ak/refresh 换流式直链（播放器自行跟
+   *  302 渐进拉流，预载只花一次轻量 JSON 请求，不再先下整段）；接口不可用/失败，
+   *  或播放报错自愈重解析（ak 已被证伪：可能过期或该端播放器不跟 302）时，
+   *  走整段下载路径（temp/blob，进度回调只在下载分支有意义）。 */
+  private async resolveChatVideoProtected(
+    url: string,
+    onProgress: ((percent: number) => void) | null,
+    allowAk: boolean,
+  ): Promise<string> {
+    if (allowAk) {
+      try {
+        return await fetchAuthProtectedFileAkUrl(url);
+      } catch (_e) {
+        console.error(`[ChatVideo] ak 直链解析失败，回落整段下载 url=${url}`);
+      }
+    }
+    return await this.fetchChatVideoProtectedUrl(url, onProgress);
+  }
+
+  /** 解析视频可播地址：CDN 直链原样返回；受保护地址先换 ak 流式直链（302→对象存储
+   *  Range 流输出，边下边播、免整段下载），换链失败回落整段下载 temp/blob
+   *  （带缓存与在途去重；ak 播放报错的自愈路径见 handleVideoError——直接走下载兜底）。 */
+  private async resolveChatVideo(
+    url: string,
+    onProgress: ((percent: number) => void) | null,
+    allowAk: boolean = true,
+  ): Promise<string> {
+    if (isAuthProtectedFileUrl(url) != true) {
+      return url;
+    }
+    const cached = this.chatVideoResolved.get(url);
+    if (cached != null) {
+      return cached;
+    }
+    const existing = this.chatVideoRequests.get(url);
+    if (existing != null) {
+      return await existing;
+    }
+    const task = this.resolveChatVideoProtected(url, onProgress, allowAk);
+    this.chatVideoRequests.set(url, task);
+    try {
+      const resolved = await task;
+      if (!this.view.session.isChatCurrent()) {
+        releaseDisplayImageUrl(resolved);
+        return url;
+      }
+      if (resolved.startsWith("blob:")) {
+        this.chatVideoUrls.add(resolved);
+      }
+      this.chatVideoResolved.set(url, resolved);
+      return resolved;
+    } finally {
+      this.chatVideoRequests.delete(url);
+    }
+  }
+
+  /** 单条视频预载：解析可播地址并回填行字段（videoPlayUrl 非空 ⇒ 模板挂 <video> 显首帧）。
+   *  ★await 期间行可能被快照整行替换：按 msgId 经 messages.value 重取代理实例再写
+   *  （insertMessageBySeq 注释同款约束：改原始对象不触发视图刷新）。失败静默（占位卡
+   *  ▶ 可再点重试）；同 url 并发由 chatVideoRequests 去重。 */
+  private async preloadChatVideoRow(
+    msgId: string,
+    url: string,
+    allowAk: boolean = true,
+  ): Promise<void> {
+    this.videoLoadingId.value = msgId;
+    this.videoLoadPercent.value = -1;
+    try {
+      const src = await this.resolveChatVideo(url, (percent: number): void => {
+        // 进度只归属于当前等待的那条（快速换点另一条时旧回调静默）
+        if (this.videoLoadingId.value == msgId) {
+          this.videoLoadPercent.value = percent;
+        }
+      }, allowAk);
+      if (!this.view.session.isChatCurrent()) {
+        return;
+      }
+      for (let i = 0; i < this.view.timeline.messages.value.length; i++) {
+        const row = this.view.timeline.messages.value[i];
+        if (row.msgId == msgId) {
+          row.videoPlayUrl = src;
+          break;
+        }
+      }
+      // Android 原地属性变更不触发行重渲：整表重建调度出首帧（同下方图片回填）
+      this.scheduleChatMediaRefresh();
+    } catch (_e) {
+      if (this.view.session.isChatCurrent()) console.error(`[ChatVideo] 预载失败 msgId=${msgId} url=${url}`);
+    } finally {
+      if (this.view.session.isChatCurrent() && this.videoLoadingId.value == msgId) {
+        this.videoLoadingId.value = "";
+        this.videoLoadPercent.value = -1;
+      }
+    }
+  }
+
+  /** 批量预载（进页合并 / 翻页 / 新消息插入后调用）：从最新往回扫，视频行且未挂载的
+   *  逐条顺序预载（顺序下载避免多视频并发抢带宽；缓存命中零成本回填）。 */
+  async preloadChatVideos(): Promise<void> {
+    if (this.chatVideoPreloadBusy) {
+      return;
+    }
+    this.chatVideoPreloadBusy = true;
+    try {
+      for (let i = this.view.timeline.messages.value.length - 1; i >= 0; i--) {
+        const row = this.view.timeline.messages.value[i];
+        // videoUrl 即预载对象：msgType=video + file 视频文件 + rich_text 内嵌视频附件
+        // （readMsgRow 三形态统一落入同一字段，渲染/预载/播放器全共用）
+        if (row.videoUrl.length > 0 && row.videoPlayUrl.length == 0) {
+          if (!this.view.session.isChatCurrent()) {
+            return;
+          }
+          await this.preloadChatVideoRow(row.msgId, row.videoUrl);
+        }
+      }
+    } finally {
+      this.chatVideoPreloadBusy = false;
+    }
+  }
+
+  /** 卸载释放：H5 blob 统一 revoke、缓存表清空（对齐 releaseChatImages）。 */
+  releaseChatVideos(): void {
+    // #ifdef APP
+    this.chatVideoDownloads.forEach((cancel: () => void): void => { cancel(); });
+    this.chatVideoDownloads.clear();
+    // #endif
+    this.chatVideoUrls.forEach((url) => {
+      releaseDisplayImageUrl(url);
+    });
+    this.chatVideoUrls.clear();
+    this.chatVideoResolved.clear();
+    this.chatVideoRequests.clear();
+    this.videoRetryIds.clear();
+  }
+
+  // ===== 头像展示地址解析（与下方 resolveRowMedia 同理由）=====
+  // /api/f/ 受保护头像与远程 SVG：<image> 带不了 Bearer（H5 被 ORB 拦成
+  // net::ERR_BLOCKED_BY_ORB），经 resolveDisplayImageUrl 带 Bearer 拉取换可展示地址
+  // （H5 blob / App 临时文件 / SVG 按尺寸 data URL），avatarSrcOf 渲染时查缓存替换；
+  // 普通地址原样保留（真机直连可出图，不产生额外请求）。
+  /** .chat-ava 展示尺寸（px，与 .chat-ava 宽高样式同步），App 端 SVG 按此出物理像素图 */
+  private readonly AVATAR_DISPLAY_PX = 38;
+
+  /** 原始地址 → 已解析展示地址（avatarSrcOf 渲染时查表） */
+  private readonly avatarDisplayCache = new Map<string, string>();
+
+  /** 已发起过解析的原始地址（含失败回退原地址的：不重试，对齐 SVG 负缓存语义） */
+  private readonly avatarAttemptedUrls = new Set<string>();
+
+  /** H5 blob 地址登记：releaseChatImages 统一 revoke */
+  private readonly avatarBlobUrls = new Set<string>();
+
+  /** 在途去重：同地址并发触发共享同一次解析 */
+  private readonly avatarRequests = new Set<string>();
+
+  /** 头像解析版本号：App-Android 方法调用绑定不收集方法体内依赖（readInfoTick 先例），
+   * 解析完成 bump 一次强制模板重算 avatarSrcOf。 */
+  readonly avatarResolveTick = ref<number>(0);
+
+  /** 解析失败退避重试计数（原始地址 → 已重试次数；成功即清）。鸿蒙进页会并发出十几
+   *  个头像下载，个别失败很常见，一次抖动不该让该发送者整场会话停在字母兜底。 */
+  private readonly avatarResolveRetries = new Map<string, number>();
+
+  private readonly AVATAR_RESOLVE_MAX_RETRIES = 3;
+
+  /** 鸿蒙「换新地址重挂」计数（渲染阶段 @error 用，见 handleAvatarError）。 */
+  private readonly avatarRemountCounts = new Map<string, number>();
+
+  private readonly AVATAR_REMOUNT_MAX = 2;
+
+  /** 鸿蒙重挂窗口内临时抑制（先卸载旧节点，再换新地址挂新节点）。 */
+  private readonly avatarSuppressedUrls = new Set<string>();
+
+  /** 鸿蒙重挂次数用尽：该地址不再挂 <image>（挂了也画不出来，只会反复 @error）。 */
+  private readonly avatarDeadUrls = new Set<string>();
+
+  /** 该行头像原始地址：行内快照优先；我方=我的头像，单聊对方=对端头像。
+   *  ★群聊里其他成员没有快照头像时**不回落群头像**（回落会让整群消息都顶着群头像，
+   *  智能体这类无 icon 的发送者永远看不出是谁），返回空串由模板走字母兜底——
+   *  与群成员页字母头像口径一致。
+   *  ★必须放在鸿蒙条件编译块外：非鸿蒙也要用（块内定义会被裁掉，调用处 error18）。 */
+  private avatarRawOfRow(msg: ImMsgRow): string {
+    if (msg.senderAvatar.length > 0) return msg.senderAvatar;
+    if (this.view.presentation.isMine(msg)) return this.view.session.myAvatar.value;
+    if (this.view.session.isGroupLike.value) return "";
+    return this.view.session.peerAvatar.value;
+  }
+
+  // #ifdef APP-HARMONY
+  /**
+   * 鸿蒙头像是否走「下载成 temp 文件」而不是 <image> 直连。
+   *
+   * ①受保护 /api/f/（带不上 Bearer）。
+   * ②同源 /api/ 路径（实测用户头像 /api/user/avatar/1/<hash>，匿名 curl 就是 200
+   *   image/jpeg，不涉鉴权）：2026-10-27 真机 `direct=20` 全是它，部分行的 <image>
+   *   节点迟迟不绘制（无 @error、无日志），而同一人 /api/f/ 那份下载成 temp 就正常。
+   *   落到本地文件后与已验证可渲染的链路一致，也顺带把挂载挪进「停稳后再挂」的拍子。
+   */
+  private isHarmonyAvatarNeedsFetch(url: string): boolean {
+    if (isAuthProtectedFileUrl(url)) return true;
+    if (url.indexOf("/api/") < 0) return false;
+    // 取 pathname（去掉 scheme+host 与 query），只认根路径开头的 /api/，避免误伤
+    // 第三方 CDN 里恰好含 /api/ 的地址
+    let path = url;
+    const schemeIdx = path.indexOf("://");
+    if (schemeIdx >= 0) {
+      const afterProto = path.substring(schemeIdx + 3);
+      const slashIdx = afterProto.indexOf("/");
+      path = slashIdx >= 0 ? afterProto.substring(slashIdx) : "/";
+    }
+    const q = path.indexOf("?");
+    if (q >= 0) path = path.substring(0, q);
+    return path.indexOf("/api/") == 0;
+  }
+
+  /** 该行头像本轮是否仍被按住（tick 尾参驱动重算）；集合与版本号声明见 chatScrolling 处 */
+  harmonyAvaHoldOf(msg: ImMsgRow, _tick: number = 0): boolean {
+    return this.harmonyAvaHeldIds.has(msg.msgId);
+  }
+
+  /**
+   * 指定行的头像延后一拍挂载（发送确认后调用）。
+   *
+   * 发送链路有两个「坏帧」：①确认回调帧里整行重建；②图片/视频/附件行的受保护地址
+   * 回填后再整表重建（scheduleChatMediaRefresh）。在这两类帧里新建的 <image> 是哑节点：
+   * 真图不绘制、@load 也不来（与 commitHarmonyAvatarBackfill 同族问题）。此时模板里
+   * 真图层挂着 opacity 0、默认头像层又因「地址正常 + 未超时」不出场 → 头像位一片空白
+   * （真机实证：单发图片后自己那条的头像不出来，单发文案正常——文案链路不触发回填重建）。
+   *
+   * 修法：先按住该行头像（节点不建），delayMs 后在定时器帧里放行重建——定时器帧是
+   * 已验证能正常补绘的拍子（头像回填 60ms 落库同款）。期间若列表滚动停稳/会话切换已
+   * 清空按住集合，定时器早退，不重复 bump。
+   */
+  deferHarmonyAvaMount(msgId: string, delayMs: number): void {
+    if (msgId.length == 0) return;
+    this.harmonyAvaHeldIds.add(msgId);
+    this.harmonyAvaSettleTick.value = this.harmonyAvaSettleTick.value + 1;
+    setTimeout((): void => {
+      if (!this.harmonyAvaHeldIds.has(msgId)) return;
+      this.harmonyAvaHeldIds.delete(msgId);
+      this.harmonyAvaSettleTick.value = this.harmonyAvaSettleTick.value + 1;
+    }, delayMs);
+  }
+
+  /** 该行头像原始地址（群聊空白见 avatarRawOfRow；鸿蒙头像挂载判定复用） */
+  private harmonyAvaRawOf(msg: ImMsgRow): string {
+    return this.avatarRawOfRow(msg);
+  }
+
+  /** 已 @load 的行（msgId）：真图淡入的判定依据（创建时 opacity 0，load 后翻 class 走 transition） */
+  private readonly harmonyAvaLoadedIds = new Set<string>();
+
+  /** 超时仍未 load 的行（msgId）：收口成默认头像，先留白不能变成永久空框 */
+  private readonly harmonyAvaTimeoutIds = new Set<string>();
+
+  /** 行头像未加载时的兜底计时器，加载成功或卸载时撤销。 */
+  private readonly harmonyAvaLoadWatchTimers = new Map<string, number>();
+
+  /** 进页 2s 后一律放行真图可见：@load 万一不回调也不能把真图永远摁在 opacity 0
+   *  （放行后真图仍按自身加载时机出现，只是不再有淡入） */
+  readonly harmonyAvaRevealAll = ref<boolean>(false);
+
+  private harmonyAvaFlushTimer = 0;
+
+  /** 60ms 合并刷渲染：逐行 bump tick 会把整表重渲 N 次（页面局部渲染原则） */
+  private scheduleHarmonyAvaFlush(): void {
+    if (this.harmonyAvaFlushTimer != 0) return;
+    this.harmonyAvaFlushTimer = this.view.session.scheduleChatUiTimeout((): void => {
+      this.harmonyAvaFlushTimer = 0;
+      this.avatarResolveTick.value = this.avatarResolveTick.value + 1;
+    }, 60);
+  }
+
+  /** 真图是否已 load（成功才淡入；未 load 前刻意留白，不显示默认头像） */
+  harmonyAvaLoadedOf(msg: ImMsgRow, _tick: number = 0): boolean {
+    return this.harmonyAvaLoadedIds.has(msg.msgId);
+  }
+
+  /** 默认头像（字母+渐变）何时出场：没有地址 / 加载失败 / 解析用尽 / 超时未 load */
+  harmonyAvaFallbackOf(msg: ImMsgRow, _tick: number = 0): boolean {
+    const raw = this.harmonyAvaRawOf(msg);
+    if (raw.length == 0) return true;
+    const failed: boolean = this.view.presentation.isMine(msg) ? this.view.session.myAvatarFailed.value : msg.avatarFailed;
+    if (failed) return true;
+    if (this.avatarDeadUrls.has(raw)) return true;
+    return this.harmonyAvaTimeoutIds.has(msg.msgId);
+  }
+
+  /** 行落地起 6s 内没有任何 @load → 收口默认头像（滑历史/进页都覆盖） */
+  private scheduleHarmonyAvaLoadWatch(msg: ImMsgRow): void {
+    const id = msg.msgId;
+    if (this.harmonyAvaLoadWatchTimers.has(id) || this.harmonyAvaLoadedIds.has(id) || this.harmonyAvaTimeoutIds.has(id)) return;
+    const timer = this.view.session.scheduleChatUiTimeout((): void => {
+      this.harmonyAvaLoadWatchTimers.delete(id);
+      if (this.harmonyAvaRawOf(msg).length == 0) return;
+      this.harmonyAvaTimeoutIds.add(id);
+      this.scheduleHarmonyAvaFlush();
+    }, 6000);
+    if (timer != 0) this.harmonyAvaLoadWatchTimers.set(id, timer);
+  }
+
+  /** 节点 @load：记录已加载（驱动真图淡入）并撤销超时收口。 */
+  handleHarmonyAvatarLoad(msg: ImMsgRow): void {
+    if (!this.view.session.isChatCurrent()) return;
+    const id = msg.msgId;
+    if (this.harmonyAvaLoadedIds.has(id)) return;
+    const timer = this.harmonyAvaLoadWatchTimers.get(id);
+    if (timer != null) this.view.session.cancelChatUiTimeout(timer);
+    this.harmonyAvaLoadWatchTimers.delete(id);
+    this.harmonyAvaLoadedIds.add(id);
+    this.harmonyAvaTimeoutIds.delete(id);
+    this.scheduleHarmonyAvaFlush();
+  }
+
+  /**
+   * 鸿蒙头像回填落库（须定义在 resolveChatAvatarUrl 之前：UTS 同级函数前向引用报 error18）。
+   *
+   * 两道延时：①网络回调帧里渲染出的 <image> 可能进不了补绘队列（静默无事件）；
+   * ②手势/滚动帧里新建的 v-if 节点同样缺补绘帧（翻页加载浮层先例），滑历史正是这个
+   * 场景——所以滚动中不落库，等 chatScrolling 变假（停手 160ms）再挂节点。
+   */
+  private commitHarmonyAvatarBackfill(url: string, resolved: string, waitTick: number): void {
+    if (!this.view.session.isChatCurrent() || this.avatarDisplayCache.has(url)) return;
+    if (this.view.timeline.chatScrolling.value == true && waitTick < 40) {
+      this.view.session.scheduleChatUiTimeout((): void => {
+        this.commitHarmonyAvatarBackfill(url, resolved, waitTick + 1);
+      }, 120);
+      return;
+    }
+    this.avatarDisplayCache.set(url, resolved);
+    this.avatarResolveTick.value = this.avatarResolveTick.value + 1;
+  }
+
+  // #endif
+  resolveChatAvatarUrl(url: string): void {
+    // ★仅浏览器 H5 与鸿蒙生效：Android/iOS <image> 原生加载器直连可用（无 ORB、
+    //   Cookie 随行），保持原地址直连，不额外下载换 temp/SVG 地址（避开 temp/SVG
+    //   渲染路径裁圆不生效的坑）。鸿蒙例外（2026-10-23 消息列表同因两轮实锤）：
+    //   ArkUI <image> 直连 /api/f/ 不带 Cookie，服务端回 200+JSON 错误包 →
+    //   "After download successful, imageObject Create fail" @error → avatarFailed
+    //   字母兜底且无回退链＝头像永远出不来；受保护地址走 Bearer 换 temp 文件
+    //   （裁圆由 chat-ava-clip 容器兜底，同消息列表）。
+    // #ifdef H5 || WEB || APP-HARMONY
+    if (!this.view.session.isChatCurrent() || url.length == 0) return;
+    // #ifdef APP-HARMONY
+    // 鸿蒙只解析「带不上鉴权」的地址：受保护 /api/f/ + 同源 /api/ 路径（用户头像
+    // /api/user/avatar/… 实测直连必空白且无 @error，见 isHarmonyAvatarNeedsFetch）。
+    // 其余普通直链位图/远程 svg 直连可正常渲染，不产生额外下载。
+    if (this.isHarmonyAvatarNeedsFetch(url) != true) return;
+    // #endif
+    if (this.avatarDisplayCache.has(url) || this.avatarAttemptedUrls.has(url)) return;
+    if (this.avatarRequests.has(url)) return;
+    this.avatarAttemptedUrls.add(url);
+    this.avatarRequests.add(url);
+    // #ifdef APP-HARMONY
+    // 看门狗：鸿蒙 downloadFile 偶发 success/fail 都不回调，promise 悬挂会让该地址永久
+    // 空白（无缓存、无 @load 也无 @error，2026-10-27 探针实锤）：
+    // 3s 未回调按失败处理，走同一套退避重试。
+    const avatarWatchdogTimer = this.view.session.scheduleChatUiTimeout((): void => {
+      if (!this.view.session.isChatCurrent() || !this.avatarRequests.has(url)) return;
+      this.avatarRequests.delete(url);
+      const wPrev = this.avatarResolveRetries.get(url);
+      const wTries: number = wPrev == null ? 0 : wPrev;
+      if (wTries < this.AVATAR_RESOLVE_MAX_RETRIES) {
+        this.avatarResolveRetries.set(url, wTries + 1);
+        this.avatarAttemptedUrls.delete(url);
+        this.view.session.scheduleChatUiTimeout((): void => {
+          if (!this.view.session.isChatCurrent() || this.avatarDisplayCache.has(url)) return;
+          this.resolveChatAvatarUrl(url);
+        }, 400 * (wTries + 1));
+      } else {
+        this.avatarDeadUrls.add(url);
+        this.avatarResolveTick.value = this.avatarResolveTick.value + 1;
+      }
+    }, 3000);
+    // #endif
+    // #ifdef APP-HARMONY
+    // 受保护 /api/f/ 走通用解析（含 H5 blob / SVG 分支）；其余同源 /api/ 路径
+    // （用户头像 /api/user/avatar/…）通用解析会直连透传，改走下载换 temp（公开地址
+    // 多带个 Authorization 也无害），见 isHarmonyAvatarNeedsFetch。
+    let avatarResolveTask: Promise<string> = Promise.resolve(url);
+    if (isAuthProtectedFileUrl(url)) {
+      avatarResolveTask = resolveDisplayImageUrl(url, this.AVATAR_DISPLAY_PX, this.AVATAR_DISPLAY_PX);
+    } else {
+      avatarResolveTask = fetchAuthProtectedFileDisplayUrl(url);
+    }
+    // #endif
+    // #ifndef APP-HARMONY
+    const avatarResolveTask = resolveDisplayImageUrl(url, this.AVATAR_DISPLAY_PX, this.AVATAR_DISPLAY_PX);
+    // #endif
+    avatarResolveTask
+      .then((resolved: string) => {
+        // #ifdef APP-HARMONY
+        this.view.session.cancelChatUiTimeout(avatarWatchdogTimer);
+        // #endif
+        if (!this.view.session.isChatCurrent()) {
+          if (resolved.startsWith("blob:")) releaseDisplayImageUrl(resolved);
+          return;
+        }
+        this.avatarRequests.delete(url);
+        // 普通地址 / 解析失败回退：保持原地址直连（真机可用，H5 交 @error 兜底字母头像）。
+        // 受保护地址回退原址＝本轮解析失败（鸿蒙原址绑不上），退避重试——鸿蒙进页/滑动
+        // 会并发出十几个头像下载，个别失败很常见，一次抖动不该整场停在字母兜底。
+        if (resolved == url) {
+          const prevTries = this.avatarResolveRetries.get(url);
+          const tries: number = prevTries == null ? 0 : prevTries;
+          if (tries < this.AVATAR_RESOLVE_MAX_RETRIES) {
+            this.avatarResolveRetries.set(url, tries + 1);
+            this.avatarAttemptedUrls.delete(url);
+            this.view.session.scheduleChatUiTimeout((): void => {
+              if (!this.view.session.isChatCurrent() || this.avatarDisplayCache.has(url)) return;
+              this.resolveChatAvatarUrl(url);
+            }, 400 * (tries + 1));
+          } else {
+            // #ifdef APP-HARMONY
+            // 一直解析不出来＝这张头像永远不会出：收口默认头像（留白不能永久空着）
+            this.avatarDeadUrls.add(url);
+            this.avatarResolveTick.value = this.avatarResolveTick.value + 1;
+            // #endif
+          }
+          return;
+        }
+        if (resolved.startsWith("blob:")) this.avatarBlobUrls.add(resolved);
+        this.avatarResolveRetries.delete(url);
+        // #ifdef APP-HARMONY
+        // 鸿蒙挂节点时机见 commitHarmonyAvatarBackfill：独立定时器帧起手 + 滚动停稳。
+        this.view.session.scheduleChatUiTimeout((): void => {
+          this.commitHarmonyAvatarBackfill(url, resolved, 0);
+        }, 60);
+        // #endif
+        // #ifndef APP-HARMONY
+        this.avatarDisplayCache.set(url, resolved);
+        this.avatarResolveTick.value = this.avatarResolveTick.value + 1;
+        // #endif
+      })
+      .catch((_e: any | null) => {
+        // #ifdef APP-HARMONY
+        this.view.session.cancelChatUiTimeout(avatarWatchdogTimer);
+        // #endif
+        if (!this.view.session.isChatCurrent()) return;
+        this.avatarRequests.delete(url);
+        // resolveDisplayImageUrl 内部已兜底回退原地址；异常路径同样按失败退避重试
+        const prevTries = this.avatarResolveRetries.get(url);
+        const tries: number = prevTries == null ? 0 : prevTries;
+        if (tries < this.AVATAR_RESOLVE_MAX_RETRIES) {
+          this.avatarResolveRetries.set(url, tries + 1);
+          this.avatarAttemptedUrls.delete(url);
+          this.view.session.scheduleChatUiTimeout((): void => {
+            if (!this.view.session.isChatCurrent() || this.avatarDisplayCache.has(url)) return;
+            this.resolveChatAvatarUrl(url);
+          }, 400 * (tries + 1));
+        } else {
+          // #ifdef APP-HARMONY
+          this.avatarDeadUrls.add(url);
+          this.avatarResolveTick.value = this.avatarResolveTick.value + 1;
+          // #endif
+        }
+      });
+    // #endif
+  }
+
+  releaseChatImages(): void {
+    this.chatImageUrls.forEach((url: string) => { releaseDisplayImageUrl(url); });
+    this.chatImageUrls.clear();
+    this.chatImageRequests.clear();
+    // ak 原址登记/自愈记账一并清空：会话切换后地址全部失效，防悬挂引用
+    this.chatImageAkOrigins.clear();
+    this.chatImageAkRetried.clear();
+    this.chatMediaOrigins.clear();
+    // 头像解析产物一并回收：会话切换/页面卸载后 blob 已失效，缓存须清空防悬挂引用
+    this.avatarBlobUrls.forEach((url: string) => { releaseDisplayImageUrl(url); });
+    this.avatarBlobUrls.clear();
+    this.avatarDisplayCache.clear();
+    this.avatarAttemptedUrls.clear();
+    this.avatarRequests.clear();
+    this.avatarResolveRetries.clear();
+    this.avatarRemountCounts.clear();
+    this.avatarSuppressedUrls.clear();
+    this.avatarDeadUrls.clear();
+    // #ifdef APP-HARMONY
+    this.harmonyAvaHeldIds.clear();
+    this.harmonyAvaLoadedIds.clear();
+    this.harmonyAvaTimeoutIds.clear();
+    this.harmonyAvaLoadWatchTimers.forEach((timer: number): void => { this.view.session.cancelChatUiTimeout(timer); });
+    this.harmonyAvaLoadWatchTimers.clear();
+    this.view.session.cancelChatUiTimeout(this.harmonyAvaFlushTimer);
+    this.harmonyAvaFlushTimer = 0;
+    if (!this.view.session.pageDisposed) this.harmonyAvaSettleTick.value = this.harmonyAvaSettleTick.value + 1;
+    // #endif
+  }
+
+  /**
+   * /api/f/ 受保护媒体：<image> 带不了 Bearer（H5 会被 ORB 拦成 net::ERR_BLOCKED_BY_ORB），
+   * 经 resolveDisplayImageUrl 带 Bearer 拉取换成可展示地址（H5 blob / App 临时文件），
+   * 解析成功后原位替换；普通地址原样保留。
+   */
+  resolveRowMedia(row: ImMsgRow, allowAk: boolean = true): void {
+    if (!this.view.session.isChatCurrent()) return;
+    if (!this.view.session.isChatActive()) {
+      this.deferredMediaIds.add(row.msgId);
+      return;
+    }
+    this.deferredMediaIds.delete(row.msgId);
+    // #ifdef APP-HARMONY
+    // 滚动中落地的行先按住头像挂载，停手后再挂节点（滚动帧里新建的 <image> 补绘不到）
+    if (this.view.timeline.chatScrolling.value == true) this.harmonyAvaHeldIds.add(row.msgId);
+    // 行落地起 6s 内没有 @load 就收口默认头像（先留白等真图不能变成永久空框）
+    this.scheduleHarmonyAvaLoadWatch(row);
+    // #endif
+    // 头像同走受保护/SVG 解析（H5 ORB / App SVG 光栅化；attempted 去重，普通地址零成本）
+    this.resolveChatAvatarUrl(row.senderAvatar);
+    if (row.imageUrl.length > 0) {
+      const url = row.imageUrl;
+      this.resolveChatImage(url, 300, allowAk)
+        .then((resolved: string) => {
+          if (!this.view.session.isChatCurrent()) return;
+          if (resolved != url) {
+            row.imageUrl = resolved;
+            // SVG 换写为 data URL：登记原址，全屏预览按原址重出全屏尺寸那份
+            if (resolved.indexOf("data:image/svg+xml") == 0) {
+              this.chatSvgDataOrigins.set(resolved, url);
+            }
+            // 换地址重载：复位 loading 态（新地址未加载过）
+            row.imageLoaded = false;
+            // Android 原地属性变更不触发 v-for 行重渲：回填后整表重建调度出图
+            this.scheduleChatMediaRefresh();
+            return;
+          }
+          // 受保护解析失败回退原地址：不再有换址重载（原始地址 @error 已不收圈），
+          // 在此终态收圈停灰底，防转圈永不停止；Cookie 命中晚到 @load 不受影响
+          if (isAuthProtectedFileUrl(url) && row.imageLoaded != true) {
+            row.imageLoaded = true;
+            this.scheduleChatMediaRefresh();
+          }
+        })
+        .catch((_e: any | null) => {
+          // 失败保留原地址：交给 <image> 兜底（如平台 Cookie 命中的场景）；
+          // 同上须终态收圈（reject 后无换址重载）
+          console.error(`[ChatImg] 受保护主图解析失败保留原地址 src=${url}`);
+          if (this.view.session.isChatCurrent() && isAuthProtectedFileUrl(url) && row.imageLoaded != true) {
+            row.imageLoaded = true;
+            this.scheduleChatMediaRefresh();
+          }
+        });
+    }
+    for (let i = 0; i < row.imageAtts.length; i++) {
+      const att = row.imageAtts[i];
+      const url = att.url;
+      this.resolveChatImage(url, 260, allowAk)
+        .then((resolved: string) => {
+          if (!this.view.session.isChatCurrent()) return;
+          if (resolved != url) {
+            att.url = resolved;
+            // SVG 换写为 data URL：登记原址（同主图）
+            if (resolved.indexOf("data:image/svg+xml") == 0) {
+              this.chatSvgDataOrigins.set(resolved, url);
+            }
+            // 换地址重载：复位 loading 态（新地址未加载过）
+            att.loaded = false;
+            // 同上：附件图回填后同样要整表重建才在 Android 出图
+            this.scheduleChatMediaRefresh();
+            return;
+          }
+          // 终态收圈（语义同主图回退分支）
+          if (isAuthProtectedFileUrl(url) && att.loaded != true) {
+            att.loaded = true;
+            this.scheduleChatMediaRefresh();
+          }
+        })
+        .catch((_e: any | null) => {
+          // 同上
+          console.error(`[ChatImg] 受保护附件图解析失败保留原地址 src=${url}`);
+          if (this.view.session.isChatCurrent() && isAuthProtectedFileUrl(url) && att.loaded != true) {
+            att.loaded = true;
+            this.scheduleChatMediaRefresh();
+          }
+        });
+    }
+  }
+
+  /** 相册图片的上传展示名：路径末段无扩展名（Android content 路径末段是纯数字 id）
+   *  时补 .jpg——uni.uploadFile 的 multipart 文件名取自物理路径末段，服务端按它嗅探
+   *  mime，无扩展名会被判成 octet-stream（相册视频补 .mp4 同理，见 handlePickImage
+   *  视频分支）。仅作上传文件名/兜底扩展名提示，不参与端上渲染。 */
+  imageSendNameOf(path: string): string {
+    let name = "";
+    const segs = path.split("/");
+    if (segs.length > 0 && segs[segs.length - 1].length > 0) {
+      name = segs[segs.length - 1];
+    }
+    if (name.indexOf(".") < 0) {
+      name = `${name}.jpg`;
+    }
+    return name;
+  }
+
+  // #ifdef APP-HARMONY
+  /** 鸿蒙 <image> 换 src 不重绘（节点挂上后只认首次那个地址）：要让新地址真正上屏，
+   *  必须先把这个地址从挂载闸门里摘掉（节点被卸载）、下一拍再按新地址重建节点。
+   *  本表登记「暂时不许挂载」的地址，由 harmonyImgGateOk 读取。 */
+  private readonly harmonyImgRebuildUrls = new Set<string>();
+
+  /** 强制重建某行主图节点并换成 nextUrl（仅鸿蒙，语义见上）。 */
+  private forceHarmonyImageRebuild(row: ImMsgRow, nextUrl: string): void {
+    const prev = row.imageUrl;
+    this.harmonyImgRebuildUrls.add(prev);
+    this.scheduleChatMediaRefresh();
+    setTimeout((): void => {
+      if (!this.view.session.isChatCurrent()) return;
+      if (row.imageUrl != prev) return;
+      row.imageUrl = nextUrl;
+      this.harmonyImgRebuildUrls.delete(prev);
+      // 新地址未加载过：复位 loading 态（转圈等新节点 onComplete）
+      row.imageLoaded = false;
+      this.scheduleChatMediaRefresh();
+    }, 140);
+  }
+
+  /** 强制重建 rich_text 附件图节点（语义同 forceHarmonyImageRebuild）。 */
+  private forceHarmonyAttRebuild(row: ImMsgRow, index: number, nextUrl: string): void {
+    if (index >= row.imageAtts.length) return;
+    const prev = row.imageAtts[index].url;
+    this.harmonyImgRebuildUrls.add(prev);
+    this.scheduleChatMediaRefresh();
+    setTimeout((): void => {
+      if (!this.view.session.isChatCurrent()) return;
+      if (index >= row.imageAtts.length) return;
+      const curAtt = row.imageAtts[index];
+      if (curAtt.url != prev) return;
+      curAtt.url = nextUrl;
+      this.harmonyImgRebuildUrls.delete(prev);
+      curAtt.loaded = false;
+      this.scheduleChatMediaRefresh();
+    }, 140);
+  }
+
+  // #endif
+  /** 可本地优先展示的发送预览地址：非空、且不是带不了鉴权的受保护原址（那种挂上去
+   *  只会灰）。相册插件落沙箱的裸路径、Android content:// 、iOS 相册临时路径，
+   *  暂存条已用同一地址渲染过 → 各端 <image> 都能直接出图。 */
+  localSendPreviewOf(localPath: string): string {
+    if (localPath.length == 0) return "";
+    if (isAuthProtectedFileUrl(localPath)) return "";
+    // #ifdef APP-HARMONY
+    // 媒体库 URI（file://media/…）ArkUI <image> 读不出（挂上节点也不显=灰块）：
+    // 不拿它做本地预览，退回受保护原址的灰底热区，等远端 temp 回来再建节点
+    if (localPath.indexOf("file://") == 0) return "";
+    // #endif
+    return localPath;
+  }
+
+  /** 发送后远端地址补齐（主图）：本地优先展示期间异步解析服务端地址，成功即换回——
+   *  重进会话/转发只认远端字段，本地沙箱文件也可能被系统清理。解析失败（回退原址）
+   *  就保持本地展示，绝不退回灰块。
+   *  task：已在途的解析任务（鸿蒙上传完就开始跑，与发送 POST 并行），传了就不再重复下载。 */
+  resolveSentImageRemote(
+    row: ImMsgRow,
+    localPreview: string,
+    remoteUrl: string,
+    task: Promise<string> | null = null,
+  ): void {
+    // 本地优先态：本地预览路径 ↔ 服务端地址先记下来（此刻转发就是要按服务端地址入快照，
+    // 见 chatMediaOrigins）；远端补齐成功后 resolveChatImage 内还会补登记 temp 那一段
+    if (localPreview.length > 0 && remoteUrl.length > 0) {
+      this.chatMediaOrigins.set(localPreview, remoteUrl);
+    }
+    const pending: Promise<string> = task != null ? task : this.resolveChatImage(remoteUrl, 300, true);
+    pending
+      .then((resolved: string) => {
+        if (!this.view.session.isChatCurrent()) return;
+        if (resolved == remoteUrl) return;
+        // 期间已被别的链路（WS 合并/刷新）换过地址：勿覆盖
+        if (row.imageUrl != localPreview) return;
+        // #ifdef APP-HARMONY
+        // 本地图始终没 load（没上屏）：ArkUI 不会因换 src 重绘，必须摘节点重建
+        if (row.imageLoaded != true) {
+          this.forceHarmonyImageRebuild(row, resolved);
+          return;
+        }
+        // #endif
+        row.imageUrl = resolved;
+        // 不重置 imageLoaded：本地图已上屏且内容相同，重置会让转圈再闪一遍
+        this.scheduleChatMediaRefresh();
+      })
+      .catch((_e: any | null) => {});
+  }
+
+  /** 发送后远端地址补齐（rich_text 附件图）：语义同 resolveSentImageRemote。 */
+  resolveSentAttRemote(
+    row: ImMsgRow,
+    index: number,
+    localPreview: string,
+    remoteUrl: string,
+  ): void {
+    // 本地预览 ↔ 服务端地址登记（同 resolveSentImageRemote）
+    if (localPreview.length > 0 && remoteUrl.length > 0) {
+      this.chatMediaOrigins.set(localPreview, remoteUrl);
+    }
+    this.resolveChatImage(remoteUrl, 260, true)
+      .then((resolved: string) => {
+        if (!this.view.session.isChatCurrent()) return;
+        if (resolved == remoteUrl) return;
+        if (index >= row.imageAtts.length) return;
+        const att = row.imageAtts[index];
+        if (att.url != localPreview) return;
+        // #ifdef APP-HARMONY
+        // 本地图没上屏：摘节点重建（语义同主图，见 forceHarmonyImageRebuild）
+        if (att.loaded != true) {
+          this.forceHarmonyAttRebuild(row, index, resolved);
+          return;
+        }
+        // #endif
+        att.url = resolved;
+        // 同上：不重置 loaded，避免整条消息重渲时图片区闪一下
+        this.scheduleChatMediaRefresh();
+      })
+      .catch((_e: any | null) => {});
+  }
+
+  readonly playingAudioId = ref<string>("");
+
+  /** 时长文案：秒 → N"（<=0 不展示，等首播回填）。 */
+  audioDurationLabelOf(msg: ImMsgRow): string {
+    if (msg.audioDuration <= 0) {
+      return "";
+    }
+    return `${Math.round(msg.audioDuration)}"`;
+  }
+
+  /** 首播回填时长：body 无 duration 的消息，播放器拿到真实时长后写回行
+   * （UTS class 就地赋值不触发视图，须 splice 整行替换）。 */
+  private backfillAudioDuration(sec: number): void {
+    const id = this.playingAudioId.value;
+    if (id.length == 0 || sec <= 0 || sec > 36000) {
+      return;
+    }
+    const rows = this.view.timeline.messages.value;
+    for (let i = 0; i < rows.length; i++) {
+      if (rows[i].msgId == id && rows[i].audioDuration <= 0) {
+        const row = rows[i];
+        row.audioDuration = Math.round(sec);
+        rows.splice(i, 1, row);
+        return;
+      }
+    }
+  }
+
+  readonly chatAudio = new ChatAudioPlayback(
+    this.playingAudioId,
+    (sec: number): void => this.backfillAudioDuration(sec),
+    (): boolean => this.view.session.isChatCurrent(),
+  );
+
+  /** 停播入口也供视频、暂存媒体预览和通话占用音频时调用。 */
+  stopChatAudio(): void {
+    this.chatAudio.stop();
+  }
+
+  // ===== 视频消息模板事件处理器（预载状态与函数见本页前段「视频预载」块） =====
+  // 按 msgId 寻址各自 <video>（每行常驻实例）；置于语音块之后：点按互斥需 stopChatAudio。
+
+  /** 播放状态回写（video @play/@pause）：轻触切播放/暂停的方向依据，同时驱动
+   *  自绘控制条的 ▶/❚❚（状态在 utils/chatVideoControl.uts，跨页/跨行共用一份）。 */
+  handleVideoPlaying(msgId: string): void {
+    if (isVoipAudioOccupied()) {
+      this.pauseChatVideos();
+      return;
+    }
+    setChatVideoPlaying(this.chatVideoKeyOf(msgId), true);
+  }
+
+  handleVideoPaused(msgId: string): void {
+    setChatVideoPlaying(this.chatVideoKeyOf(msgId), false);
+  }
+
+  /** 播放进度回写（video @timeupdate，单位秒）：喂给控制条的时间文案/进度条。
+   *  只写模块级 ref，不进页面 reactive——timeupdate 一秒数拍，写页面会把整条消息
+   *  列表重渲（渲染局部性原则）。 */
+  handleVideoTimeUpdate(msgId: string, eventValue: Any): void {
+    // 模板侧带额外参数时 $event 推断为 Any（UTS error17），入参显式收窄
+    const event = eventValue as UniVideoTimeUpdateEvent;
+    const detail = event.detail;
+    updateChatVideoProgress(this.chatVideoKeyOf(msgId), detail.currentTime, detail.duration);
+  }
+
+  /** 播放结束：seek(0) 定格首帧当封面（自绘控制条的 ▶ 可直接重播）。
+   *  全屏态播完「停留在全屏页」——不主动 exitFullScreen（用户要求：播完不回上一页），
+   *  由用户自己点返回退全屏；退全屏后内联播放器同样停在首帧。 */
+  handleVideoEnded(msgId: string): void {
+    setChatVideoPlaying(this.chatVideoKeyOf(msgId), false);
+    const el = this.getChatVideoElement(msgId);
+    if (el == null) {
+      return;
+    }
+    el.seek(0);
+  }
+
+  /** 播放器报错：ak 流式直链可能过期（页面停留久了再点播）或该端播放器不跟 302——
+   *  作废该行解析缓存并自动重解析一次，且直接走整段下载兜底（重换 ak 无意义）；
+   *  已重试过或非受保护行维持日志 + toast（保持挂载，系统播放键自带重试）。 */
+  handleVideoError(msgId: string): void {
+    console.error(`[ChatVideo] 播放器报错 msgId=${msgId}`);
+    if (!this.videoRetryIds.has(msgId)) {
+      for (let i = 0; i < this.view.timeline.messages.value.length; i++) {
+        const row = this.view.timeline.messages.value[i];
+        if (row.msgId == msgId) {
+          if (isAuthProtectedFileUrl(row.videoUrl) && row.videoPlayUrl.length > 0) {
+            this.videoRetryIds.add(msgId);
+            setChatVideoPlaying(this.chatVideoKeyOf(msgId), false);
+            this.chatVideoResolved.delete(row.videoUrl);
+            row.videoPlayUrl = "";
+            this.preloadChatVideoRow(msgId, row.videoUrl, false);
+            return;
+          }
+          break;
+        }
+      }
+    }
+    uni.showToast({ title: t("Mobile.Message.videoPlayFailed"), icon: "none" });
+  }
+
+  /** 原生全屏状态回写；Android 返回布局由全屏前安装的原生绘制守卫处理。 */
+  handleVideoFullscreenChange(msgId: string, eventValue: Any): void {
+    const event = eventValue as UniVideoFullScreenChangeEvent;
+    const fullscreen = event.detail.fullScreen;
+    const playerId = this.chatVideoKeyOf(msgId);
+    confirmChatVideoFullscreen(fullscreen, playerId);
+    // #ifdef APP-ANDROID
+    confirmAndroidChatVideoControls(playerId, fullscreen);
+    // #endif
+    this.cancelChatVideoFullscreenSettle();
+    this.chatVideoFullscreenSettleTimer = setTimeout((): void => {
+      this.chatVideoFullscreenSettleTimer = 0;
+      if (!this.view.session.isChatActive() || chatVideoFullscreen.value != fullscreen) {
+        return;
+      }
+      const el = this.getChatVideoElement(msgId);
+      if (el == null) return;
+      try {
+        if (fullscreen) {
+          if (!isChatVideoPlaying(playerId)) {
+            el.play();
+          }
+        }
+      } catch (_error) {}
+    }, 300) as number;
+  }
+
+  /** 视频区点按：已挂载=轻触整面切换播放/暂停（原生中央播放键只覆盖中心小区域，
+   *  表面其余区域 5.13+ 基座不拦截触摸、会冒泡到本层——补齐微信同款整面轻触切换；
+   *  中央键/控制条仍归原生，各自消费各自的触摸不会双触发）；未挂载=占位卡 ▶ 手动预载。 */
+  handleVideoMsgTap(msg: ImMsgRow): void {
+    if (this.view.gestures.rowPressFired || this.view.gestures.pageTapSwallowed()) {
+      return;
+    }
+    if (this.view.messageActions.multiGuard(msg)) {
+      return;
+    }
+    // 失败行优先重发（否则点按会播本地占位视频而非重试）
+    if (msg.status == 2 && msg.local) {
+      this.view.delivery.retrySendRow(msg);
+      return;
+    }
+    if (msg.videoUrl.length == 0) {
+      return;
+    }
+    if (msg.videoPlayUrl.length > 0) {
+      // 全屏态不接管：点按留给原生播放器弹左上角标题+返回顶栏（真机实测全屏触摸
+      // 仍会冒泡到本层，我们再 play/pause 会把顶栏弹出时机顶掉，只剩播放/暂停）
+      if (this.videoFullscreen.value) {
+        return;
+      }
+      const el = this.getChatVideoElement(msg.msgId);
+      if (el == null) {
+        return;
+      }
+      // 音视频互斥（语音侧见 handleAudioMsgTap 开头）
+      this.stopChatAudio();
+      if (isChatVideoPlaying(this.chatVideoKeyOf(msg.msgId))) {
+        el.pause();
+      } else {
+        el.play();
+      }
+      return;
+    }
+    if (msg.msgId == this.videoLoadingId.value) {
+      return;
+    }
+    // 音视频互斥（语音侧见 handleAudioMsgTap 开头）
+    this.stopChatAudio();
+    this.preloadChatVideoRow(msg.msgId, msg.videoUrl);
+  }
+
+  // ===== 语音转文字（长按「转文字」：客户端闭环 /api/audio/stt，不落库不漫游） =====
+
+  /** 转写状态「版本号」：App-Android 模板绑定不收集方法体内依赖（readInfoTick 先例），
+   * 行状态 splice 后必须 bump，模板经 voiceAsrStateOf(msg, asrTick) 才会即时重渲染
+   * （2026-10-13 真机实锤：只 splice 不 bump 时，转写完成要再点一下页面才出文本）。 */
+  readonly asrTick = ref<number>(0);
+
+  private bumpAsrTick(): void {
+    this.asrTick.value = this.asrTick.value + 1;
+  }
+
+  /** 模板用：读行转写态（★尾参 _tick 只为建立响应依赖，见 asrTick 注释）。 */
+  voiceAsrStateOf(msg: ImMsgRow, _tick: number): number {
+    return msg.audioAsrState;
+  }
+
+  /** 模板用：读转写文本（同上，尾参 tick 建立依赖）。 */
+  voiceAsrTextOf(msg: ImMsgRow, _tick: number): string {
+    return msg.audioAsrText;
+  }
+
+  /** 三点 loading 动画帧 tick（350ms +1，模板直读 asrAnimTick 取 % 3 点亮对应圆点；
+   *  uvue 无 @keyframes 可用，同 voice-wave-bars 的 timer 驱动手法）。 */
+  readonly asrAnimTick = ref<number>(0);
+
+  private asrAnimTimer = 0;
+
+  private startAsrAnimTimer(): void {
+    if (this.asrAnimTimer != 0) {
+      return;
+    }
+    this.asrAnimTimer = setInterval((): void => {
+      this.asrAnimTick.value = this.asrAnimTick.value + 1;
+    }, 350);
+  }
+
+  stopAsrAnimTimer(): void {
+    if (this.asrAnimTimer != 0) {
+      clearInterval(this.asrAnimTimer);
+      this.asrAnimTimer = 0;
+    }
+  }
+
+  /** 是否还有行在转写中（状态收口后判停动画 timer；多条并行转写共用一个 timer）。 */
+  private anyRowTranscribing(): boolean {
+    const rows = this.view.timeline.messages.value;
+    for (let i = 0; i < rows.length; i++) {
+      if (rows[i].audioAsrState == 1) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /** 转写状态回写（UTS class 就地赋值不触发视图，splice 整行替换——同 backfillAudioDuration；
+   *  随后 bump asrTick 让模板立即重渲染，并按是否还有转写中的行启停三点动画 timer）。 */
+  private setRowAsrState(msgId: string, state: number, text: string): void {
+    const rows = this.view.timeline.messages.value;
+    for (let i = 0; i < rows.length; i++) {
+      if (rows[i].msgId == msgId) {
+        const row = rows[i];
+        row.audioAsrState = state;
+        row.audioAsrText = text;
+        rows.splice(i, 1, row);
+        break;
+      }
+    }
+    this.bumpAsrTick();
+    if (state == 1) {
+      this.startAsrAnimTimer();
+    } else if (this.anyRowTranscribing() != true) {
+      this.stopAsrAnimTimer();
+    }
+  }
+
+  /**
+   * STT 取本地音频文件（仅服务端地址走这里）：
+   * · 受保护 /api/f/** → downloadAuthProtectedFileToTemp（鸿蒙 ak 直链 + 三级兜底）。
+   *   ★不能复用 fetchChatVideoProtectedUrl：那是裸 downloadFile + Bearer，鸿蒙跟随
+   *   302 到对象存储时会把 Bearer 原样转发，S3 判非法签名回 400（2026-11-02 实证，
+   *   本次「鸿蒙转文字报 400」即此路径）；视频侧早就 ak 优先，语音这条一直没接上。
+   * · 非受保护（第三方 CDN 直链等）→ 裸头整段下载。
+   */
+  private downloadAudioForStt(url: string): Promise<string> {
+    // #ifdef APP
+    if (isAuthProtectedFileUrl(url)) {
+      return downloadAuthProtectedFileToTemp(url);
+    }
+    return new Promise<string>((resolve, reject) => {
+      uni.downloadFile({
+        url: resolveAuthProtectedFileFetchUrl(url),
+        header: {} as UTSJSONObject,
+        success: (res) => {
+          const tempPath = res.tempFilePath;
+          if (res.statusCode == 200 && tempPath != null && tempPath.length > 0) {
+            resolve(tempPath);
+            return;
+          }
+          reject(new Error(translateFn("Mobile.Error.downloadStatus", objectI18nParams({ status: res.statusCode }), "")));
+        },
+        fail: (err) => {
+          reject(new Error(err.errMsg != null ? err.errMsg : "download fail"));
+        },
+      });
+    });
+    // #endif
+    // #ifndef APP
+    return Promise.resolve(url);
+    // #endif
+  }
+
+  /** STT 按文件扩展名识别格式（平台靠后缀认格式）：已是已知音频后缀则原样用，
+   *  无后缀/未知后缀才补拷一份 .wav（失败回落原路径试传）。 */
+  private ensureWavSuffixForStt(path: string, msgId: string): string {
+    // #ifdef APP
+    if (path.length == 0) {
+      return path;
+    }
+    const lower = path.toLowerCase();
+    const knownAudioExts = [".wav", ".mp3", ".m4a", ".aac", ".ogg", ".webm", ".amr", ".flac"];
+    for (let i = 0; i < knownAudioExts.length; i++) {
+      const ext = knownAudioExts[i];
+      if (lower.length > ext.length && lower.substring(lower.length - ext.length) == ext) {
+        return path;
+      }
+    }
+    const target = `${uni.env.USER_DATA_PATH}/asr-${msgId}.wav`;
+    try {
+      const fsm = uni.getFileSystemManager();
+      fsm.copyFileSync(path, target);
+      return target;
+    } catch (_e) {
+      console.error("[ChatAudio] copy wav for stt failed, fallback origin path");
+      return path;
+    }
+    // #endif
+    // #ifndef APP
+    return path;
+    // #endif
+  }
+
+  /**
+   * 长按「转文字」（仅 App，动作项在 buildActionsFor 收敛）：本地占位行直传 wav /
+   * 远端行整段下载（受保护 /api/f/ 走 downloadAudioForStt：鸿蒙 ak 直链，其余端 Bearer）→ 上传
+   * /api/audio/stt → 文本落在语音条下方。转写中行内小白块三点 loading（audioAsrState=1
+   * 同时抑制菜单项，防重入）；结果仅存 chatAsrTextCache，IM 消息体无文本字段不落库。
+   * 已收起（state=4）再点=直接展开缓存文本，不重新转写。
+   */
+  async handleActionVoiceToText(msg: ImMsgRow): Promise<void> {
+    // #ifdef APP
+    const msgId = msg.msgId;
+    if (msgId.length == 0 || msg.audioUrl.length == 0 || msg.audioAsrState == 1) {
+      return;
+    }
+    // 已转写后被「取消转文字」收起（state=4）：文本缓存还在，直接展开，免重复下载/上传
+    if (msg.audioAsrState == 4) {
+      const cached = this.chatAsrTextCache.get(msgId);
+      if (cached != null && cached.length > 0) {
+        this.chatAsrHidden.set(msgId, false);
+        this.setRowAsrState(msgId, 2, cached);
+        return;
+      }
+    }
+    this.setRowAsrState(msgId, 1, "");
+    let uploadPath = "";
+    try {
+      const audioUrl = msg.audioUrl;
+      // ★先按地址形态分流，不能只问 localFileReadable：iOS 上它对 https 地址恒判
+      // 「可读」（accessSync 失败不抛异常），会把远程地址当 filePath 交给 uploadFile。
+      const isRemote = audioUrl.indexOf("http://") == 0 ||
+        audioUrl.indexOf("https://") == 0 ||
+        isAuthProtectedFileUrl(audioUrl);
+      if (isRemote) {
+        // 服务端地址：整段下载到临时文件（受保护地址按端选链路，见 downloadAudioForStt）
+        uploadPath = await this.downloadAudioForStt(audioUrl);
+      } else if (this.view.delivery.localFileReadable(audioUrl)) {
+        // 本地占位行（刚录的 wav 直传）或已落盘缓存：文件就在，免下载
+        uploadPath = audioUrl;
+      } else {
+        // 既不是服务端地址、本地文件也已失效（重启后临时目录被清）
+        throw new Error(t("Mobile.Message.sendFileExpired"));
+      }
+      uploadPath = this.ensureWavSuffixForStt(uploadPath, msgId);
+      const audio = new AudioFile(uploadPath, msg.audioDuration, 0, "wav");
+      const result = await new AudioUploader().uploadAudio(audio, null);
+      const text = result.text.trim();
+      if (result.success != true || text.length == 0) {
+        throw new Error(result.error.length > 0 ? result.error : t("Mobile.AudioUploader.noTextRecognized"));
+      }
+      this.chatAsrTextCache.set(msgId, text);
+      this.chatAsrHidden.set(msgId, false);
+      this.setRowAsrState(msgId, 2, text);
+    } catch (error: any) {
+      // 原始原因（下载/网络/平台错误码）只进日志：后端 message 与系统异常文案对用户
+      // 没有可操作性，界面统一一句「转写失败，请稍后重试」。
+      console.error("[ChatAudio] voice to text failed msgId=" + msgId, error);
+      this.setRowAsrState(msgId, 3, "");
+      uni.showToast({ title: t("Mobile.Message.voiceTranscribeFailed"), icon: "none" });
+    }
+    // #endif
+  }
+
+  /** 长按「取消转文字」：收起语音下方文案（state=4；文本与缓存保留——再点「转文字」
+   *  直接展开，无需重新转写。行重建后由 readMsgRow 按 chatAsrHidden 恢复收起态）。 */
+  handleActionVoiceToTextHide(msg: ImMsgRow): void {
+    const msgId = msg.msgId;
+    if (msgId.length == 0 || msg.audioAsrText.length == 0) {
+      return;
+    }
+    this.chatAsrHidden.set(msgId, true);
+    this.setRowAsrState(msgId, 4, msg.audioAsrText);
+  }
+
+  /** 视频和语音互斥；通话占用音频时不启动聊天语音。 */
+  async handleAudioMsgTap(msg: ImMsgRow): Promise<void> {
+    if (isVoipAudioOccupied()) return;
+    this.pauseChatVideos();
+    await this.chatAudio.toggle(msg.msgId, msg.audioUrl);
+  }
+
+  // #ifdef APP-HARMONY
+  // ===== 鸿蒙：<image> 首帧不显示的对策（读 runtime 源码实证，非旧记忆推测） =====
+  // 现象只落在 <image>（PNG/位图）上，同一行的 svg-icon（字体字形）、view/text 全都正常
+  // ——用户反馈「复制/转发/多选有 icon，回复/pin/撤回没有」正是这条分界。
+  // 依据（unpackage/dist/dev/app-harmony/libs/runtime.har 解出的 .ets）：
+  //   · dom/UniImageElement.ets：节点建出来就是 Visibility.Hidden，只有 Image 的
+  //     onComplete 派发 loadingStatus===0 且 ratio 变化时，才置 Visibility.Visible；
+  //     而 @load 走 loadingStatus===1 的另一条分支 → 「事件照常回调、图就是不显示」；
+  //   · dom/UniDocument.ets requestRenderQueue：这个可见化回调（经 layoutNodeDirty）
+  //     要等 isAfterFrame===true 才 apply，首帧呈现前只能 20ms 轮询；
+  //   · dom/UniDocument.ets applyRenderQueue → postFrameCallback → onReadyCallback：
+  //     **document.onReady 就是「首帧已呈现」**（UniNativePage.ets 再 setTimeout(0) 后
+  //     才 emit 页面 onReady）。所以不需要任何固定长延时（旧版 1.2s/900ms/300ms 都是
+  //     拿时间猜窗口），用 onReady 这个真实首帧完成信号即可，图标不会「晚 1~2 秒」。
+  // 实现：首帧只画骨架（页签不渲染内容、消息不落地），onReady 同一批放行页签内容 +
+  // 首屏数据 + 头像真图 → 页签与内容、图标与文案同拍出现。
+  /** 聊天图片挂载闸门（仅鸿蒙模板分支引用，不占 Android 渲染 lambda 255 位）：
+   *  受保护 /api/f/ 原址带不了 Bearer 必加载失败，而鸿蒙已挂节点换新 src 不重绘
+   *  （[[harmony-avatar-load-refresh-loop]]）→ 未解析出本地 temp 前干脆不挂 <image>，
+   *  等回填后由 v-for key/条件变化新建节点才出图；灰底与转圈仍由 box/spinbox 承担。
+   *  非受保护直链、本地 temp（/data/storage/…）照常挂载。 */
+  harmonyImgGateOk(url: string): boolean {
+    return url.length > 0 && isAuthProtectedFileUrl(url) != true && this.harmonyImgRebuildUrls.has(url) != true;
+  }
+
+  /** 鸿蒙「灰底热区」点击（<image> 未挂载期间的兜底）：先按需整段下载成 temp 再预览，
+   *  别把带不了 Bearer 的原址直接丢给预览器（那里同样是空白）；重试后仍回退原址＝
+   *  下载终态失败，原址预览只会得到空白页（用户视角「预览失败」），明确 toast 收场。 */
+  handleHarmonyPendingImageTap(url: string): void {
+    if (this.view.gestures.pageTapSwallowed()) return;
+    if (url.length == 0) return;
+    if (this.harmonyImgGateOk(url) == true) return;
+    this.resolveChatImage(url, 260, false)
+      .then((resolved: string) => {
+        if (!this.view.session.isChatCurrent()) return;
+        if (resolved == url) {
+          uni.showToast({ title: t("Mobile.Intervention.McpAsk.previewImageFailed"), icon: "none" });
+          return;
+        }
+        previewImageCompat([resolved], resolved);
+      })
+      .catch((_e: any | null) => {
+        if (!this.view.session.isChatCurrent()) return;
+        uni.showToast({ title: t("Mobile.Intervention.McpAsk.previewImageFailed"), icon: "none" });
+      });
+  }
+
+  readonly harmonyImgOn = ref(false);
+
+  /** 真图淡入拍（仅头像用；仅鸿蒙模板分支引用，不占 Android 渲染 lambda 255 位）：
+   *  挂载后隔约 3 帧再翻，让真图节点先以 opacity 0 挂稳、由 class 变更驱动
+   *  transition 淡入（ArkUI 无 @keyframes，transition 须有属性变更才动）。晚于本拍
+   *  才解析回填的头像挂载即 --shown 直出（个别行硬切，可接受）。 */
+  readonly avaFadeOn = ref(false);
+
+  /** 首帧渲染完成（onReady 兑现）时调用：放页签内容/真图、并释放 initHistory 落首屏。 */
+  private harmonyFirstPaintResolve: (() => void) | null = null;
+
+  private harmonyFirstPaintTimer = 0;
+
+  /** 首帧渲染完成信号。Promise 提前建好（只建一次），wait 方 await 即可；已兑现后
+   *  再 wait 也立即返回，故 handleRetry 等后置调用无需特殊处理。 */
+  private readonly harmonyFirstPaintTask: Promise<void> = new Promise<void>((resolve) => {
+    this.harmonyFirstPaintResolve = () => {
+      resolve();
+    };
+  });
+
+  notifyHarmonyFirstPaint(): void {
+    this.view.session.cancelChatUiTimeout(this.harmonyFirstPaintTimer);
+    this.harmonyFirstPaintTimer = 0;
+    const resolveFn = this.harmonyFirstPaintResolve;
+    this.harmonyFirstPaintResolve = null;
+    if (resolveFn != null) {
+      resolveFn();
+    }
+  }
+
+  waitHarmonyFirstPaint(): Promise<void> {
+    return this.harmonyFirstPaintTask;
+  }
+
+  // 看门狗：onReady 是页面必发事件，这里只防极端情况（页面异常/onReady 丢失）下
+  // 页签内容缺失、initHistory 永久挂起导致空白页——到点强制放行，退化成「图标可能
+  // 不显示」而非白屏。
+  watchHarmonyMediaVisibility(): void {
+    this.harmonyFirstPaintTimer = this.view.session.scheduleChatUiTimeout((): void => {
+      this.harmonyFirstPaintTimer = 0;
+      this.harmonyImgOn.value = true;
+      this.avaFadeOn.value = true;
+      this.notifyHarmonyFirstPaint();
+    }, 2000);
+  }
+
+  // #endif
+  /** 图片渲染失败诊断（Q4：Android 不出图排查——logcat 抓 [ChatImg] 定位失败 src）。 */
+  /** 主图渲染完成：收 loading 态。字段+整表刷新（App-Android 原地属性变更不触发
+   * v-for 行重渲，videoPlayUrl 回填同款）。 */
+  handleImageRenderLoaded(msg: ImMsgRow): void {
+    if (msg.imageLoaded) return;
+    msg.imageLoaded = true;
+    this.scheduleChatMediaRefresh();
+  }
+
+  handleImageRenderError(msg: ImMsgRow): void {
+    if (msg.imageLoaded) return;
+    // 受保护地址（/api/f/）分两态：原始地址渲染失败是常态（<image> 带不了 Bearer），
+    // resolveRowMedia 正在解析、成功后换地址重载——不收圈，转圈贯穿解析等待期；
+    // 已换的 ak 直链展示地址失败（ak 过期/该端 <image> 不跟 302）则按原址回落
+    // 整段下载自愈一次（视频 handleVideoError 同款），下载也失败才终态收圈停灰底。
+    if (isAuthProtectedFileUrl(msg.imageUrl)) {
+      const origin = this.chatImageAkOrigins.get(msg.imageUrl);
+      if (origin != null && this.chatImageAkRetried.has(msg.imageUrl) != true) {
+        this.chatImageAkRetried.add(msg.imageUrl);
+        console.error(`[ChatImg] 主图 ak 直链渲染失败，回落整段下载 msgId=${msg.msgId} src=${msg.imageUrl}`);
+        this.resolveChatImage(origin, 300, false)
+          .then((resolved: string) => {
+            if (!this.view.session.isChatCurrent()) return;
+            if (resolved != origin) {
+              msg.imageUrl = resolved;
+              // 换地址重载：复位 loading 态（新地址未加载过）
+              msg.imageLoaded = false;
+              this.scheduleChatMediaRefresh();
+              return;
+            }
+            // 下载兜底也失败（回退原地址）：终态收圈（resolveRowMedia 回退分支同口径）
+            if (msg.imageLoaded != true) {
+              msg.imageLoaded = true;
+              this.scheduleChatMediaRefresh();
+            }
+          })
+          .catch((_e: any | null) => {
+            if (this.view.session.isChatCurrent() && msg.imageLoaded != true) {
+              msg.imageLoaded = true;
+              this.scheduleChatMediaRefresh();
+            }
+          });
+        return;
+      }
+      console.error(`[ChatImg] 主图原始地址渲染失败（解析换址在途，保持转圈） msgId=${msg.msgId} src=${msg.imageUrl}`);
+      return;
+    }
+    msg.imageLoaded = true;
+    this.scheduleChatMediaRefresh();
+    console.error(`[ChatImg] 主图渲染失败 msgId=${msg.msgId} src=${msg.imageUrl}`);
+  }
+
+  /** 附件图渲染完成：收 loading 态（机制同主图）。 */
+  handleAttImageRenderLoaded(att: ImMsgAtt): void {
+    if (att.loaded) return;
+    att.loaded = true;
+    this.scheduleChatMediaRefresh();
+  }
+
+  handleAttImageRenderError(att: ImMsgAtt): void {
+    if (att.loaded) return;
+    // 语义同主图：原始受保护地址失败=解析换址在途，保持转圈；ak 直链展示地址失败
+    // 按原址回落整段下载自愈一次；终态失败才收圈
+    if (isAuthProtectedFileUrl(att.url)) {
+      const origin = this.chatImageAkOrigins.get(att.url);
+      if (origin != null && this.chatImageAkRetried.has(att.url) != true) {
+        this.chatImageAkRetried.add(att.url);
+        console.error(`[ChatImg] 附件图 ak 直链渲染失败，回落整段下载 src=${att.url}`);
+        this.resolveChatImage(origin, 260, false)
+          .then((resolved: string) => {
+            if (!this.view.session.isChatCurrent()) return;
+            if (resolved != origin) {
+              att.url = resolved;
+              att.loaded = false;
+              this.scheduleChatMediaRefresh();
+              return;
+            }
+            if (att.loaded != true) {
+              att.loaded = true;
+              this.scheduleChatMediaRefresh();
+            }
+          })
+          .catch((_e: any | null) => {
+            if (this.view.session.isChatCurrent() && att.loaded != true) {
+              att.loaded = true;
+              this.scheduleChatMediaRefresh();
+            }
+          });
+        return;
+      }
+      console.error(`[ChatImg] 附件图原始地址渲染失败（解析换址在途，保持转圈） src=${att.url}`);
+      return;
+    }
+    att.loaded = true;
+    this.scheduleChatMediaRefresh();
+    console.error(`[ChatImg] 附件图渲染失败 src=${att.url}`);
+  }
+
+  // ===== 头像 =====
+  /** H5/鸿蒙：未解析的受保护地址先藏图（返回空）——H5 裸 <img> 请求必被 ORB 拦；
+   * 鸿蒙 ArkUI 无 Cookie 直连必败（200+JSON → Create fail），@error 还会把字母兜底
+   * 标死（avatarFailed 无复位链），解析完成前先出字母、temp 回填后 tick 换真图。
+   * Android/iOS 原生加载器直连可用，恒原样返回。 */
+  private h5HideUnresolvedProtected(url: string): string {
+    // #ifdef H5 || WEB || APP-HARMONY
+    if (isAuthProtectedFileUrl(url)) return "";
+    // #endif
+    // #ifdef APP-HARMONY
+    // 重挂窗口内（旧节点先卸载）与重挂次数用尽（再挂也画不出，只会反复 @error）都不挂。
+    if (this.avatarSuppressedUrls.has(url) || this.avatarDeadUrls.has(url)) return "";
+    // 同源 /api/ 路径（用户头像 /api/user/avatar/…）鸿蒙直连不上鉴权：未解析前不挂节点，
+    // 等 Bearer 下载换 temp 回填（挂着必失败，还会把字母兜底标死）。
+    if (this.isHarmonyAvatarNeedsFetch(url)) return "";
+    // 站点根相对地址在 App <image> 里按「本地文件」解析必失败（H5 按页面源解析故正常，
+    // 正是「H5 对、鸿蒙错」的分端差异）：其余 /static/ 等补全再绑。
+    // 只补这两种前缀——沙箱绝对路径（/data/storage/…）本身就是可展示地址，不能动。
+    if (url.indexOf("/api/") == 0 || url.indexOf("/static/") == 0) {
+      return resolveAuthProtectedFileFetchUrl(url);
+    }
+    // #endif
+    return url;
+  }
+
+  /** ★尾参 tick（App-Android 方法调用绑定不收集方法体内依赖，readInfoTick 先例）：
+   * 头像异步解析完成后 bump avatarResolveTick 强制本绑定重算，换上可展示地址。 */
+  avatarSrcOf(msg: ImMsgRow, _tick: number = 0): string {
+    const raw = this.avatarRawOfRow(msg);
+    if (raw.length > 0) {
+      const hit = this.avatarDisplayCache.get(raw);
+      if (hit != null) return hit;
+      return this.h5HideUnresolvedProtected(raw);
+    }
+    return raw;
+  }
+
+  /** 是否落字母兜底：我方看真实加载失败；对方行原先恒 false —— 加载失败的
+   *  <image> 节点会一直留在空渲染上（群聊智能体这类无可用头像的发送者=永远空白），
+   *  现在对方行也认 @error 标记，解析成功（缓存命中）时优先让真图回来。 */
+  avatarFailedOf(msg: ImMsgRow): boolean {
+    if (this.view.presentation.isMine(msg)) return this.view.session.myAvatarFailed.value;
+    const raw = this.avatarRawOfRow(msg);
+    if (raw.length > 0) {
+      if (this.avatarDisplayCache.has(raw)) return false;
+      if (this.avatarDeadUrls.has(raw)) return true;
+    }
+    return msg.avatarFailed;
+  }
+
+  handleAvatarError(msg: ImMsgRow): void {
+    // #ifdef APP-HARMONY
+    // 鸿蒙「已挂节点换新 src 不重绘，只有新挂载的节点才绘制」：加载失败若只置失败标记，
+    // 原节点会一直停在空白（字母层露出来＝用户看到「默认头像」，且永不恢复）。这里做
+    // 有限次真实「卸载旧节点 → 换新地址 → 挂新节点」：受保护图清缓存重解析（整段下载
+    // 天然得到新 temp 路径），远程直链追加一次性 ?_r= 强制换地址。次数用尽落
+    // avatarDeadUrls，不再挂必失败的节点（与改动前一样显示字母兜底）。
+    const raw = this.avatarRawOfRow(msg);
+    if (raw.length > 0) {
+      // 同一发送者的多个头像行共用同一地址：本轮已在重挂（抑制期）就直接返回，
+      // 否则每行的重复 @error 会各计一次，两次就把重挂次数耗尽。
+      if (this.avatarSuppressedUrls.has(raw)) return;
+      const prev = this.avatarRemountCounts.get(raw);
+      const tries: number = prev == null ? 0 : prev;
+      if (tries < this.AVATAR_REMOUNT_MAX) {
+        this.avatarRemountCounts.set(raw, tries + 1);
+        this.avatarDisplayCache.delete(raw);
+        this.avatarAttemptedUrls.delete(raw);
+        this.avatarSuppressedUrls.add(raw);
+        // 先重渲一次让旧 <image> 卸载（鸿蒙不重绘已存在节点）；此拍 v-if 因抑制而为假
+        this.avatarResolveTick.value = this.avatarResolveTick.value + 1;
+        setTimeout((): void => {
+          if (!this.view.session.isChatCurrent()) return;
+          this.avatarSuppressedUrls.delete(raw);
+          if (this.isHarmonyAvatarNeedsFetch(raw)) {
+            this.resolveChatAvatarUrl(raw);
+            return;
+          }
+          const sep = raw.indexOf("?") >= 0 ? "&" : "?";
+          // 站点根相对路径先补成绝对地址（App <image> 把它当本地文件，必失败）
+          const absRaw = (raw.indexOf("/") == 0 && raw.indexOf("//") != 0) ? resolveAuthProtectedFileFetchUrl(raw) : raw;
+          this.avatarDisplayCache.set(raw, `${absRaw}${sep}_r=${Date.now()}`);
+          this.avatarResolveTick.value = this.avatarResolveTick.value + 1;
+        }, 260);
+        return;
+      }
+      this.avatarDeadUrls.add(raw);
+    }
+    // #endif
+    if (this.view.presentation.isMine(msg)) {
+      this.view.session.myAvatarFailed.value = true;
+    } else {
+      msg.avatarFailed = true;
+    }
+    // App-Android 方法绑定不收集依赖：bump 通知上方 v-if 重算，切到字母渐变兜底
+    this.avatarResolveTick.value = this.avatarResolveTick.value + 1;
+  }
+
+  avatarLetter(name: string): string {
+    const trimmed = name.trim();
+    if (trimmed.length == 0) {
+      return "#";
+    }
+    return trimmed.charAt(0).toUpperCase();
+  }
+
+  avatarGradient(name: string): string {
+    let sum = 0;
+    for (let i = 0; i < name.length; i++) {
+      const code = name.charCodeAt(i);
+      if (code == null) continue;
+      sum += code;
+    }
+    return this.AVATAR_GRADIENTS[sum % this.AVATAR_GRADIENTS.length];
+  }
+}

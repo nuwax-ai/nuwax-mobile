@@ -1,0 +1,934 @@
+import { ImMsgAtt, ImMsgRow } from "../chat-view-model/message-types";
+import { buildConfirmedRow } from "../chat-view-model/message-record";
+import { ChatOutbox } from "../chat-view-model/outbox";
+// #ifdef APP-ANDROID
+import Uri from "android.net.Uri";
+// #endif
+import { SUCCESS_CODE } from "@/constants/codes.constants";
+import { apiImSendMediaMsg, apiImSendRichTextMsg, apiImSendTextMsg } from "@/servers/im";
+import type { RequestResponse } from "@/types/interfaces/request";
+import { chatMuteRejectText } from "@/utils/im/chatMuteState";
+import { apiResCode, apiResData, apiResMessage } from "@/utils/apiResponse";
+import { ChatStagedMedia as StagedImage, stagedMediaName, stagedMediaMime } from "@/utils/im/chatStagedMedia";
+import { classifyKind } from "@/utils/imChatAttachments";
+import { generateUUID } from "@/utils/common";
+import { uploadSingleFile } from "@/utils/fileUploader";
+import { UploadFileInfo } from "@/types/interfaces/common.uts";
+// #ifdef APP-IOS
+import { iosLocalFileExists } from "@/uni_modules/nuwax-ios-file-picker";
+// #endif
+import type { ChatViewRuntime } from "./chat-view-runtime";
+import { t, tLongText } from "./chat-text";
+
+/** 发送队列、乐观行、服务端确认及重试。 */
+export class ChatDelivery {
+  private readonly view: ChatViewRuntime;
+
+  constructor(view: ChatViewRuntime) {
+    this.view = view;
+    this.chatOutbox = new ChatOutbox(this.view.session.convId, this.view.timeline.messages);
+  }
+
+  /** 失败行 → 发件箱字段包（chatFailedSends 持久化用）：只存重发与回显需要的
+   *  字段白名单——渲染模型（lines/富文本标记）不存，恢复时 applyRichToRow 重算；
+   *  媒体只存本地路径（确认替换只发生在成功后，失败行里恒为本地值）。 */
+  readonly chatOutbox: ChatOutbox;
+
+  /**
+   * 禁言拒发（IM_30002 我被禁言 / IM_30003 全员禁言中）：乐观行直接 splice 移除，
+   * 不落失败态——失败态引导「点击重试」，禁言重试必再失败，留在列表里只会误导
+   * （且服务端本就没落库，重进会话后也看不到这条）；toast 服务端消息说明原因。
+   * 返回 true=已按禁言处理（调用方直接 return，勿再 markRowFailed）。
+   */
+  private handleMuteRejection(res: RequestResponse<any> | null, clientMsgId: string): boolean {
+    const code = apiResCode(res);
+    if (code != "IM_30002" && code != "IM_30003") {
+      return false;
+    }
+    const rows = this.view.timeline.messages.value;
+    for (let i = 0; i < rows.length; i++) {
+      if (rows[i].clientMsgId == clientMsgId) {
+        rows.splice(i, 1);
+        break;
+      }
+    }
+    // 行移除同步出箱（可能是重试撞禁言：箱里留着会跨重启复活成孤儿失败行）
+    this.chatOutbox.discard(clientMsgId);
+    // ★文案自己写（判据只认错误码；服务端 message 是给日志看的机器话，
+    //   改一次就全失效）。服务端没给对应码时退回通用失败文案。
+    const message = chatMuteRejectText(code);
+    uni.showToast({ title: message.length > 0 ? message : t("Mobile.Message.sendFailed"), icon: "none" });
+    // ★被拒 = 本地快照已过期（别处刚把我禁了 / 群主刚开全员禁言 / 我刚到期而库里没到）。
+    //   重拉详情让提示条与输入框立刻跟上；不 await，失败的发送流程不等它。
+    this.view.session.loadConvInfo();
+    return true;
+  }
+
+  /** 发送核心：占位行 → 置发送中 → 落库确认后原位替换（幂等键复用支持失败重试）。 */
+  async sendWithRow(row: ImMsgRow): Promise<void> {
+    row.status = 0;
+    try {
+      const res = await apiImSendTextMsg(
+        this.view.session.convId.value,
+        row.bodyText,
+        row.clientMsgId,
+        row.mentionIds.length > 0 ? row.mentionIds : null,
+        row.mentionAll,
+        row.replyId.length > 0 ? row.replyId : "",
+      );
+      if (!this.view.session.isChatCurrent()) return;
+      if (apiResCode(res) == SUCCESS_CODE) {
+        const dataRaw = apiResData<any>(res);
+        const dataObj = dataRaw != null ? (dataRaw as UTSJSONObject) : null;
+        this.chatOutbox.replaceByClientMsgId(buildConfirmedRow(dataObj, row));
+        this.view.composer.quoteTarget.value = null;
+        this.view.composer.resetQuoteMentionSnapshot();
+        this.view.realtime.reportReadIfNeeded(this.view.timeline.maxSeq());
+        this.view.realtime.refreshReadStatus();
+        this.view.timeline.scrollToBottom();
+      } else {
+        // 禁言拒发：乐观行移除（不留失败态），handleMuteRejection 内已 toast
+        if (this.handleMuteRejection(res, row.clientMsgId)) return;
+        this.chatOutbox.markRowFailed(row.clientMsgId);
+        // 群已解散被服务端拒（IM_20105）：切换输入坞为已解散灰条，提示用禁发文案
+        if (apiResCode(res) == "IM_20105") {
+          this.view.session.convDisbanded.value = true;
+          uni.showToast({ title: t("Mobile.Message.groupDisbandedSendTip"), icon: "none" });
+          return;
+        }
+        const message = apiResMessage(res);
+        uni.showToast({ title: message.length > 0 ? message : t("Mobile.Message.sendFailed"), icon: "none" });
+      }
+    } catch (_error) {
+      this.chatOutbox.markRowFailed(row.clientMsgId);
+      uni.showToast({ title: t("Mobile.Message.sendFailed"), icon: "none" });
+    }
+  }
+
+  /**
+   * 媒体发送核心（与 PC 端 sendAttachment 单附件链路对齐）：
+   * uploadSingleFile 拿远端 url/size/mime → 定 msgType（保留相册选择的图片/视频类型，
+   * 文件入口按上传 mime 归类）→ apiImSendMediaMsg → 确认行按真实类型重建媒体字段后原位替换。
+   */
+  private async sendMediaWithRow(
+    row: ImMsgRow,
+    localPath: string,
+    displayName: string,
+  ): Promise<void> {
+    row.status = 0;
+    try {
+      const up = await uploadSingleFile(localPath, row.clientMsgId, null, displayName);
+      if (!this.view.session.isChatCurrent()) return;
+      if (up.success != true || up.file == null) {
+        this.chatOutbox.markRowFailed(row.clientMsgId);
+        const reason = up.error != null ? `${up.error}` : "";
+        uni.showToast({
+          title: reason.length > 0 ? reason : t("Mobile.Message.sendFailed"),
+          icon: "none",
+        });
+        return;
+      }
+      const file = up.file;
+      // 本地预览路径 ↔ 服务端地址登记：发送确认前的乐观窗口里 row.imageUrl / videoUrl
+      // 还是本机路径，此刻转发必须按服务端地址入快照（见 chatMediaOrigins）
+      if (localPath.length > 0 && file.url.length > 0 && localPath != file.url) {
+        this.view.media.chatMediaOrigins.set(localPath, file.url);
+      }
+      // 鸿蒙：上传一拿到远端地址就并行把它换成本地 temp（与下面的发送 POST 同时跑），
+      // 本地预览不可用（媒体库 URI / 受保护原址）时确认行直接拿它起手，省掉
+      // 「先灰块、等 1~2s 再出图」。earlyPreview 只当「已就绪」快照用，不 await：
+      // 没赶上就退回原址（闸门关着=不建节点，解析回来自然新建节点上屏）。
+      let earlyImageTask: Promise<string> | null = null;
+      let earlyPreview = "";
+      // 入队时确定的相册类型优先于上传服务的 MIME 嗅探结果：
+      // 入队时已判定的图片行不被服务端 mime 嗅探失败（octet-stream——上传物理文件
+      // 无扩展名的形态）降级成文件消息；视频按 mime/扩展名升格 kind=video——PC 单附件
+      // 渲染只认 msgType、无 mime 兜底（MessageBubble singleKind），恒发 file 会让
+      // 桌面端把视频画成文件卡片；其余文件入口（H5）按返回 mime 归类（可升格 image）
+      let kind = "file";
+      if (row.msgType == "image") {
+        kind = "image";
+      } else if (row.videoUrl.length > 0) {
+        kind = "video";
+      } else if (file.type.indexOf("image/") == 0) {
+        kind = "image";
+      } else if (file.type.indexOf("video/") == 0 || classifyKind("", file.name) == "video") {
+        kind = "video";
+      }
+      let mediaMime = file.type;
+      if (kind == "video") {
+        const video = new StagedImage();
+        video.kind = "video";
+        video.localPath = displayName.length > 0 ? displayName : localPath;
+        mediaMime = stagedMediaMime(video, file.type);
+      }
+      // #ifdef APP-HARMONY
+      if (kind == "image") {
+        earlyImageTask = this.view.media.resolveChatImage(file.url, 300, true).then((p: string): string => {
+          if (p.length > 0 && p != file.url) {
+            earlyPreview = p;
+          }
+          return p;
+        });
+      }
+      // #endif
+      const res = await apiImSendMediaMsg(
+        this.view.session.convId.value,
+        kind,
+        file.url,
+        file.name,
+        file.size,
+        mediaMime,
+        row.clientMsgId,
+        row.replyId.length > 0 ? row.replyId : "",
+      );
+      if (!this.view.session.isChatCurrent()) return;
+      if (apiResCode(res) == SUCCESS_CODE) {
+        const dataRaw = apiResData<any>(res);
+        const dataObj = dataRaw != null ? (dataRaw as UTSJSONObject) : null;
+        const confirmed = buildConfirmedRow(dataObj, row);
+        confirmed.msgType = kind;
+        // 本地优先（对齐微信）：确认行先用刚选的本地文件展示——此前这里直接换成
+        // 服务端 /api/f/ 受保护地址，鸿蒙 <image> 对它加载不出即灰块（2026-11-02 真机：
+        // 发送成功后灰块、点按预览也失败），而同一本地路径暂存条一直是正常显示的。
+        // 远端地址由 resolveSentImageRemote 异步补齐（成功后换回，失败保持本地）。
+        const localPreview = this.view.media.localSendPreviewOf(localPath);
+        // 确认行起手地址：本地优先（fail-open 到服务端地址）。
+        // startFromLocal：是否仍在「本地优先」态（远端要异步补齐）；已是远端 temp 则不用补。
+        let imageStartUrl = localPreview.length > 0 ? localPreview : file.url;
+        const startFromLocal = localPreview.length > 0;
+        if (kind == "image") {
+          // #ifdef APP-HARMONY
+          // 本地预览不可用（媒体库 URI / 受保护原址）且并行解析已就绪：直接拿远端 temp
+          // 起手。没赶上就退回原址——闸门对受保护原址是关的（不建节点），解析回来
+          // 由 resolveRowMedia 换址新建节点，不会留下「换 src 不重绘」的灰块。
+          if (startFromLocal != true && earlyPreview.length > 0) {
+            imageStartUrl = earlyPreview;
+          }
+          // #endif
+          confirmed.imageUrl = imageStartUrl;
+          confirmed.linkAtts = [];
+        } else if (kind == "video") {
+          // 视频文件：确认行转视频渲染（readMsgRow 同口径，发送契约 kind=video），
+          // 随后 preloadChatVideos 换 ak 直链挂播放器。服务端 mime 嗅探失败
+          // （octet-stream，如相册视频物理文件无扩展名上传的形态）时按文件名扩展名兜底
+          confirmed.imageUrl = "";
+          confirmed.linkAtts = [];
+          confirmed.videoUrl = file.url;
+          confirmed.videoFileName = file.name;
+          confirmed.videoSize = file.size;
+        } else {
+          const att = new ImMsgAtt();
+          att.url = file.url;
+          att.fileName = file.name;
+          att.mime = file.type;
+          confirmed.imageUrl = "";
+          confirmed.linkAtts = [att];
+        }
+        this.chatOutbox.replaceByClientMsgId(confirmed);
+        this.view.composer.quoteTarget.value = null;
+        // #ifdef APP-HARMONY
+        // 头像避开发送链路的两个坏帧（确认回调帧 / 媒体回填重建帧），见 deferHarmonyAvaMount。
+        // 260ms ≈ scheduleChatMediaRefresh 的 50ms 合并窗 + 一次回填落库拍，仍在人眼可接受范围
+        this.view.media.deferHarmonyAvaMount(confirmed.msgId, 260);
+        // #endif
+        // /api/f/ 受保护地址解析：拿替换进列表后的代理实例改属性才会触发刷新
+        const proxied = this.chatOutbox.findRowByClientMsgId(confirmed.clientMsgId);
+        if (proxied != null) {
+          this.view.media.resolveRowMedia(proxied);
+          // 本地优先展示的图：服务端地址异步补齐（失败保持本地，不发灰块）。
+          // 起手已经是远端 temp 时不补（同址换址会白白摘节点重建，闪一下）。
+          if (kind == "image" && startFromLocal) {
+            this.view.media.resolveSentImageRemote(proxied, imageStartUrl, file.url, earlyImageTask);
+          }
+        }
+        // 视频确认行预载（原占位是本地播放，确认后换远端地址重挂播放器）
+        this.view.media.preloadChatVideos();
+        this.view.realtime.reportReadIfNeeded(this.view.timeline.maxSeq());
+        this.view.realtime.refreshReadStatus();
+        this.view.timeline.scrollToBottom();
+      } else {
+        // 禁言拒发：乐观行移除（不留失败态），handleMuteRejection 内已 toast
+        if (this.handleMuteRejection(res, row.clientMsgId)) return;
+        this.chatOutbox.markRowFailed(row.clientMsgId);
+        const message = apiResMessage(res);
+        uni.showToast({
+          title: message.length > 0 ? message : t("Mobile.Message.sendFailed"),
+          icon: "none",
+        });
+      }
+    } catch (_error) {
+      this.chatOutbox.markRowFailed(row.clientMsgId);
+      uni.showToast({ title: t("Mobile.Message.sendFailed"), icon: "none" });
+    }
+  }
+
+  /**
+   * 文字与图片/视频混排发送（对齐 PC sendComposed 的 rich_text 契约）：
+   * 串行上传 → 拼 attachments JSON → apiImSendRichTextMsg → 按类型重建确认行。
+   * 失败整行标失败，点击气泡全量重传（clientMsgId 幂等防重，部分已上传的 URL 不缓存）。
+   */
+  private async sendRichTextWithRow(row: ImMsgRow, media: StagedImage[]): Promise<void> {
+    row.status = 0;
+    try {
+      const files: UploadFileInfo[] = [];
+      for (let i = 0; i < media.length; i++) {
+        // 保留选择器的类型，无扩展名本地 URI 也能按正确媒体类型上传。
+        const up = await uploadSingleFile(media[i].localPath, `${row.clientMsgId}-${i}`, null, stagedMediaName(media[i]));
+        if (!this.view.session.isChatCurrent()) return;
+        if (up.success != true || up.file == null) {
+          this.chatOutbox.markRowFailed(row.clientMsgId);
+          const reason = up.error != null ? `${up.error}` : "";
+          uni.showToast({
+            title: reason.length > 0 ? reason : t("Mobile.Message.sendFailed"),
+            icon: "none",
+          });
+          return;
+        }
+        const file = up.file;
+        files.push(file);
+      }
+      // attachments JSON：url/fileName/mime 含用户可控字符，一律 JSON.stringify 转义
+      // （buildMergeItemsJson 同款手法）；kind 按选择器的媒体类型保留。
+      let attsJson = "[";
+      for (let i = 0; i < files.length; i++) {
+        if (i > 0) {
+          attsJson += ",";
+        }
+        const urlJson = JSON.stringify(files[i].url);
+        const nameJson = JSON.stringify(files[i].name);
+        const mimeJson = JSON.stringify(stagedMediaMime(media[i], files[i].type));
+        attsJson += `{"kind":"${media[i].kind}","url":${urlJson},"fileName":${nameJson},"size":${files[i].size},"mime":${mimeJson}}`;
+      }
+      attsJson += "]";
+      const res = await apiImSendRichTextMsg(
+        this.view.session.convId.value,
+        row.bodyText,
+        attsJson,
+        row.clientMsgId,
+        row.mentionIds.length > 0 ? row.mentionIds : null,
+        row.mentionAll,
+        row.replyId.length > 0 ? row.replyId : "",
+      );
+      if (!this.view.session.isChatCurrent()) return;
+      if (apiResCode(res) == SUCCESS_CODE) {
+        const dataRaw = apiResData<any>(res);
+        const dataObj = dataRaw != null ? (dataRaw as UTSJSONObject) : null;
+        const confirmed = buildConfirmedRow(dataObj, row);
+        confirmed.msgType = "rich_text";
+        confirmed.imageUrl = "";
+        confirmed.linkAtts = [];
+        confirmed.videoUrl = "";
+        confirmed.videoPlayUrl = "";
+        // 本地优先（同 sendMediaWithRow）：每张先用本地文件展示，远端地址随后异步补齐；
+        // 鸿蒙 <image> 对 /api/f/ 受保护地址加载不出，直接换远端会整片灰块。
+        const localPreviews: string[] = [];
+        confirmed.imageAtts = [];
+        for (let i = 0; i < files.length; i++) {
+          const localPreview = this.view.media.localSendPreviewOf(media[i].localPath);
+          localPreviews.push(localPreview);
+          const att = new ImMsgAtt();
+          att.url = localPreview.length > 0 ? localPreview : files[i].url;
+          att.fileName = files[i].name;
+          att.mime = stagedMediaMime(media[i], files[i].type);
+          if (media[i].kind == "image") {
+            confirmed.imageAtts.push(att);
+          } else if (confirmed.videoUrl.length == 0) {
+            confirmed.videoUrl = files[i].url;
+            confirmed.videoPlayUrl = localPreview;
+            confirmed.videoFileName = files[i].name;
+            confirmed.videoSize = files[i].size;
+          } else {
+            att.url = files[i].url;
+            confirmed.linkAtts.push(att);
+          }
+        }
+        this.chatOutbox.replaceByClientMsgId(confirmed);
+        this.view.composer.quoteTarget.value = null;
+        this.view.composer.resetQuoteMentionSnapshot();
+        // #ifdef APP-HARMONY
+        // 图文混排同上：附件图回填会整表重建，头像节点须避开（见 deferHarmonyAvaMount）
+        this.view.media.deferHarmonyAvaMount(confirmed.msgId, 260);
+        // #endif
+        // /api/f/ 受保护地址解析：拿替换进列表后的代理实例改属性才会触发刷新
+        const proxied = this.chatOutbox.findRowByClientMsgId(confirmed.clientMsgId);
+        if (proxied != null) {
+          this.view.media.resolveRowMedia(proxied);
+          let imageIndex = 0;
+          for (let i = 0; i < files.length; i++) {
+            if (media[i].kind != "image") continue;
+            if (localPreviews[i].length > 0) {
+              this.view.media.resolveSentAttRemote(proxied, imageIndex, localPreviews[i], files[i].url);
+            }
+            imageIndex++;
+          }
+        }
+        this.view.media.preloadChatVideos();
+        this.view.realtime.reportReadIfNeeded(this.view.timeline.maxSeq());
+        this.view.realtime.refreshReadStatus();
+        this.view.timeline.scrollToBottom();
+      } else {
+        // 禁言拒发：乐观行移除（不留失败态），handleMuteRejection 内已 toast
+        if (this.handleMuteRejection(res, row.clientMsgId)) return;
+        this.chatOutbox.markRowFailed(row.clientMsgId);
+        // 群已解散被服务端拒（IM_20105）：切换输入坞为已解散灰条（sendWithRow 同款）
+        if (apiResCode(res) == "IM_20105") {
+          this.view.session.convDisbanded.value = true;
+          uni.showToast({ title: t("Mobile.Message.groupDisbandedSendTip"), icon: "none" });
+          return;
+        }
+        const message = apiResMessage(res);
+        uni.showToast({
+          title: message.length > 0 ? message : t("Mobile.Message.sendFailed"),
+          icon: "none",
+        });
+      }
+    } catch (_error) {
+      this.chatOutbox.markRowFailed(row.clientMsgId);
+      uni.showToast({ title: t("Mobile.Message.sendFailed"), icon: "none" });
+    }
+  }
+
+  /**
+   * 仅发语音发送核心（对齐 sendMediaWithRow 模式；首发与失败重发共用——重发走
+   * retrySendRow 进来，row.audioUrl 仍是本地 WAV 路径。不并入 sendMediaWithRow：
+   * 其 kind 只有 image/file，audio 需带 duration 秒）：
+   * 上传 WAV → audio 消息（body 带 duration 秒）→ 确认行替换（audioUrl 换服务端 url）。
+   * 本地行 audioUrl 先用本地 WAV 路径（即时可播），确认替换后变远端 url。
+   */
+  async sendAudioWithRow(row: ImMsgRow): Promise<void> {
+    row.status = 0;
+    const wavPath = row.audioUrl;
+    const durationSec = row.audioDuration;
+    try {
+      const up = await uploadSingleFile(wavPath, row.clientMsgId, null, `voice-${row.clientMsgId}.wav`);
+      if (!this.view.session.isChatCurrent()) return;
+      if (up.success != true || up.file == null) {
+        this.chatOutbox.markRowFailed(row.clientMsgId);
+        const reason = up.error != null ? `${up.error}` : "";
+        uni.showToast({
+          title: reason.length > 0 ? reason : t("Mobile.Message.sendFailed"),
+          icon: "none",
+        });
+        return;
+      }
+      const file = up.file;
+      // 本机 WAV ↔ 服务端地址登记（乐观窗口内转发按服务端地址入快照，见 chatMediaOrigins）
+      if (wavPath.length > 0 && file.url.length > 0 && wavPath != file.url) {
+        this.view.media.chatMediaOrigins.set(wavPath, file.url);
+      }
+      const res = await apiImSendMediaMsg(
+        this.view.session.convId.value,
+        "audio",
+        file.url,
+        file.name,
+        file.size,
+        file.type,
+        row.clientMsgId,
+        row.replyId.length > 0 ? row.replyId : "",
+        durationSec,
+      );
+      if (!this.view.session.isChatCurrent()) return;
+      if (apiResCode(res) == SUCCESS_CODE) {
+        const dataRaw = apiResData<any>(res);
+        const dataObj = dataRaw != null ? (dataRaw as UTSJSONObject) : null;
+        const confirmed = buildConfirmedRow(dataObj, row);
+        // readMsgRow 口径：audio 行读 body.url + body.duration（秒）；
+        // 确认行显式回填（服务端 body 原样带回，双保险）
+        confirmed.msgType = "audio";
+        confirmed.audioUrl = file.url;
+        confirmed.audioDuration = durationSec;
+        confirmed.linkAtts = [];
+        this.chatOutbox.replaceByClientMsgId(confirmed);
+        this.view.realtime.reportReadIfNeeded(this.view.timeline.maxSeq());
+        this.view.realtime.refreshReadStatus();
+        this.view.timeline.scrollToBottom();
+      } else {
+        // 禁言拒发：乐观行移除（不留失败态），handleMuteRejection 内已 toast
+        if (this.handleMuteRejection(res, row.clientMsgId)) return;
+        this.chatOutbox.markRowFailed(row.clientMsgId);
+        const message = apiResMessage(res);
+        uni.showToast({
+          title: message.length > 0 ? message : t("Mobile.Message.sendFailed"),
+          icon: "none",
+        });
+      }
+    } catch (_error) {
+      if (this.view.session.isChatCurrent() == true) {
+        this.chatOutbox.markRowFailed(row.clientMsgId);
+        uni.showToast({ title: t("Mobile.Message.sendFailed"), icon: "none" });
+      }
+    }
+  }
+
+  /** 媒体发送串行链（多选文件/图片逐条排队，PC sendComposed 同款背压：并发多文件
+   *  上传会撞服务端限流，表现为「有时能发成功、有时失败」）。各发送核心自身
+   *  catch-all 永不 reject，链尾再兜一层 catch 保证不断链。 */
+  private mediaSendChain: Promise<void> = Promise.resolve();
+
+  /**
+   * 媒体消息入队：先以本地内容乐观渲染（图片直接显本地路径，文件先出卡片占位），
+   * 再走上传+发送。isImage：相册图片/拍照为 true，相册视频为 false；
+   * H5 文件入口传 false，上传后按返回 mime 判定最终类型。
+   * 发送按入队顺序串行（mediaSendChain，见其头注）。
+   */
+  queueMediaRow(localPath: string, displayName: string, isImage: boolean, isVideo: boolean = false): void {
+    if (this.view.session.convId.value.length == 0 || localPath.length == 0) {
+      return;
+    }
+    const clientMsgId = generateUUID();
+    const row = new ImMsgRow();
+    row.msgId = `local-${clientMsgId}`;
+    row.clientMsgId = clientMsgId;
+    row.local = true;
+    row.localPath = localPath;
+    row.sendTime = Date.now();
+    row.status = 0;
+    row.anchorSeq = this.view.timeline.maxSeq();
+    if (isImage) {
+      row.msgType = "image";
+      row.imageUrl = localPath;
+    } else if (isVideo || classifyKind("", displayName) == "video") {
+      // 视频入队（相册混选视频 displayName 已保 .mp4 等扩展名）：本地路径直接挂
+      // 播放器即时预览（videoPlayUrl=localPath），确认后换远端地址重新预载
+      row.msgType = "file";
+      row.videoUrl = localPath;
+      row.videoPlayUrl = localPath;
+      row.videoFileName = displayName;
+    } else {
+      row.msgType = "file";
+      const att = new ImMsgAtt();
+      att.url = "";
+      att.fileName = displayName;
+      row.linkAtts = [att];
+    }
+    this.view.composer.applyQuoteToRow(row);
+    // 多选媒体逐张入队：引用只挂在第一张上（飞书同款），随即消费掉
+    this.view.composer.quoteTarget.value = null;
+    this.view.composer.resetQuoteMentionSnapshot();
+    this.view.timeline.messages.value.push(row);
+    this.chatOutbox.journalOutgoingRow(row);
+    this.view.timeline.scrollToBottom();
+    this.mediaSendChain = this.mediaSendChain
+      .then((): Promise<void> => this.sendMediaWithRow(row, localPath, displayName))
+      .catch((_e: any | null): void => {});
+  }
+
+  /**
+   * 暂存媒体合成一条 rich_text 发送（文案 + 附件 / 无文案多图共用）：
+   * 乐观行与串行上传见 sendRichTextWithRow。
+   * ★单行只承载一个内联视频（row.videoUrl 单字段），第 2+ 个视频附件在收发两端
+   * 都会被降级成文件卡片（只剩文件名 + 未下载文案）；无文案的多选视频不走这里，
+   * 由 dispatchStagedSend 逐条拆成独立视频消息。
+   */
+  private sendStagedRichTextWithRow(text: string, media: StagedImage[]): void {
+    const richBody = this.view.composer.applyActiveMarks(text);
+    this.view.composer.inputText.value = "";
+    const clientMsgId = generateUUID();
+    const row = new ImMsgRow();
+    row.msgId = `local-${clientMsgId}`;
+    row.clientMsgId = clientMsgId;
+    row.local = true;
+    row.msgType = "rich_text";
+    row.bodyText = richBody;
+    const scan = this.view.composer.scanMentions(richBody);
+    row.mentionIds = scan.ids;
+    row.mentionAll = scan.all;
+    this.view.presentation.applyRichToRow(row);
+    this.view.composer.applyQuoteToRow(row);
+    row.outgoingMedia = media;
+    for (let i = 0; i < media.length; i++) {
+      const att = new ImMsgAtt();
+      att.url = media[i].localPath;
+      att.fileName = stagedMediaName(media[i]);
+      att.mime = stagedMediaMime(media[i], "");
+      if (media[i].kind == "image") {
+        row.imageAtts.push(att);
+      } else if (row.videoUrl.length == 0) {
+        row.videoUrl = media[i].localPath;
+        row.videoPlayUrl = media[i].localPath;
+        row.videoFileName = att.fileName;
+      } else {
+        row.linkAtts.push(att);
+      }
+    }
+    row.sendTime = Date.now();
+    row.status = 0;
+    row.anchorSeq = this.view.timeline.maxSeq();
+    this.view.timeline.messages.value.push(row);
+    this.chatOutbox.journalOutgoingRow(row);
+    this.view.timeline.scrollToBottom();
+    this.mediaSendChain = this.mediaSendChain.then((): Promise<void> => this.sendRichTextWithRow(row, media));
+  }
+
+  /**
+   * 暂存媒体消费（发送统一出口）：形态判定对齐 PC chooseMessageShape——
+   * 单附件无文字 → image/video；有文字或多附件 → 一条 rich_text。
+   * ★例外：无文案的多选视频不进 rich_text，逐个拆成独立视频消息（见下方注释）。
+   * 文字发送键（handleSend）与语音识别（handleVoiceStop）共用：
+   * 语音模式下说完自动发送时，同样带上已选暂存图一起发。
+   * @return true = 本次消费了暂存图并已发起发送（调用方直接 return）；
+   *         false = 无暂存图，调用方走自己的纯文本路径
+   */
+  dispatchStagedSend(text: string): boolean {
+    if (this.view.attachments.stagedImages.value.length == 0) {
+      return false;
+    }
+    const media = this.view.attachments.stagedImages.value;
+    this.view.attachments.stagedImages.value = [];
+    if (text.length == 0 && media.length == 1) {
+      // 单附件走既有媒体队列，保留图片/视频类型；清掉残留的纯空白输入。
+      this.view.composer.inputText.value = "";
+      this.queueMediaRow(media[0].localPath, stagedMediaName(media[0]), media[0].kind == "image", media[0].kind == "video");
+      return true;
+    }
+    if (text.length == 0) {
+      // 无文案多附件：视频逐个独立成消息。rich_text 行只有一个 videoUrl 字段，
+      // 第 2+ 个视频附件会被降级成文件卡片（真机表现=多选视频一起发时只有第一个
+      // 有预览，其余只剩文件名 + 未下载）；拆条后各自走视频消息管线内联预览/播放
+      // （PC 的多视频网格点播在移动端没有对应控件，微信/企微移动端同样逐条发送）。
+      // 图片按连续段合并：单张 → image 消息，多张 → 一条 rich_text 多图网格（原行为）。
+      this.view.composer.inputText.value = "";
+      let images: StagedImage[] = [];
+      for (let i = 0; i < media.length; i++) {
+        const item = media[i];
+        if (item.kind == "video") {
+          if (images.length == 1) {
+            this.queueMediaRow(images[0].localPath, stagedMediaName(images[0]), true, false);
+          } else if (images.length > 1) {
+            this.sendStagedRichTextWithRow("", images);
+          }
+          images = [] as StagedImage[];
+          this.queueMediaRow(item.localPath, stagedMediaName(item), false, true);
+        } else {
+          images.push(item);
+        }
+      }
+      if (images.length == 1) {
+        this.queueMediaRow(images[0].localPath, stagedMediaName(images[0]), true, false);
+      } else if (images.length > 1) {
+        this.sendStagedRichTextWithRow("", images);
+      }
+      return true;
+    }
+    // 有文案/图文混排：合成一条 rich_text（PC sendComposed 契约不变）。其中第 2+ 个
+    // 视频附件在单行数据模型里无处安放（同样会降级成文件卡片），拆出来紧跟其后
+    // 作为独立视频消息发送——首个视频仍留在 rich_text 内联播放，顺序与选择一致。
+    const richMedia: StagedImage[] = [];
+    const extraVideos: StagedImage[] = [];
+    let videoTaken = false;
+    for (let i = 0; i < media.length; i++) {
+      if (media[i].kind == "video") {
+        if (videoTaken) {
+          extraVideos.push(media[i]);
+          continue;
+        }
+        videoTaken = true;
+      }
+      richMedia.push(media[i]);
+    }
+    this.sendStagedRichTextWithRow(text, richMedia);
+    for (let i = 0; i < extraVideos.length; i++) {
+      this.queueMediaRow(extraVideos[i].localPath, stagedMediaName(extraVideos[i]), false, true);
+    }
+    return true;
+  }
+
+  /** 超长文案转文件的字数阈值（企微同款口径：会话消息超长即询问转文档发出）。 */
+  private readonly LONG_TEXT_AS_FILE_THRESHOLD = 2000;
+
+  /** 纯文本直发：handleSend 尾段抽函数——超长弹窗的「直接发送 / 回落」分支复用同一路径。 */
+  private sendPlainTextNow(text: string): void {
+    const body = this.view.composer.applyActiveMarks(text);
+    this.view.composer.inputText.value = "";
+    const clientMsgId = generateUUID();
+    const row = new ImMsgRow();
+    row.msgId = `local-${clientMsgId}`;
+    row.clientMsgId = clientMsgId;
+    row.local = true;
+    row.bodyText = body;
+    const scan = this.view.composer.scanMentions(body);
+    row.mentionIds = scan.ids;
+    row.mentionAll = scan.all;
+    this.view.presentation.applyRichToRow(row);
+    this.view.composer.applyQuoteToRow(row);
+    row.sendTime = Date.now();
+    row.status = 0;
+    row.anchorSeq = this.view.timeline.maxSeq();
+    this.view.timeline.messages.value.push(row);
+    this.chatOutbox.journalOutgoingRow(row);
+    this.view.timeline.scrollToBottom();
+    this.sendWithRow(row);
+  }
+
+  private fallbackLongTextToPlain(text: string): void {
+    uni.showToast({ title: t("Mobile.Message.longTextFileFail"), icon: "none" });
+    this.sendPlainTextNow(text);
+  }
+
+  /** 转文件展示名：正文首个非空行取前 16 字（过滤路径非法字符、防截半个代理对），截不出则用兜底名。 */
+  private longTextFileName(text: string): string {
+    const lines = text.split("\n");
+    for (let i = 0; i < lines.length; i++) {
+      let head = lines[i].trim();
+      if (head.length == 0) {
+        continue;
+      }
+      // 先判长再截：Kotlin substring 越界会抛异常，不能像 JS 直接 substring(0, 16)
+      if (head.length > 16) {
+        head = head.substring(0, 16);
+      }
+      // 尾字符是高位代理（emoji 被截半）则丢弃，避免落出无效码元
+      const lastCode = head.charCodeAt(head.length - 1) ?? 0;
+      if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+        head = head.substring(0, head.length - 1);
+      }
+      // App 端 RegExp 替换不稳定（i18n fillTemplate 同款教训），手扫替换路径非法字符
+      let safe = "";
+      for (let j = 0; j < head.length; j++) {
+        const ch = head.charAt(j);
+        if ("/\\:*?\"<>|".indexOf(ch) >= 0) {
+          safe += " ";
+        } else {
+          safe += ch;
+        }
+      }
+      safe = safe.trim();
+      if (safe.length > 0) {
+        return `${safe}.txt`;
+      }
+    }
+    return `${t("Mobile.Message.longTextFileFallbackName")}.txt`;
+  }
+
+  /**
+   * 超长文案转 .txt 文件发送：正文原样落盘（不走 applyActiveMarks——加粗等
+   * 编辑态标记是气泡富文本语法，进纯文本文件反而露码），写盘成功走文件管线；
+   * 失败 toast 后回落纯文本直发。USER_DATA_PATH 沙盒内文件，写入先例 pcmToWav/qrImageSave。
+   * ★须定义在 queueMediaRow / longTextFileName / fallbackLongTextToPlain 之后（UTS→Kotlin 先用后定义报错）。
+   */
+  private sendLongTextAsTxtFile(text: string): void {
+    const filePath = `${uni.env.USER_DATA_PATH}/long-text-${Date.now()}.txt`;
+    try {
+      uni.getFileSystemManager().writeFile({
+        filePath: filePath,
+        data: text,
+        // 合法值是带连字符的 "utf-8"（WriteFileOptions 枚举：ascii/base64/utf-8），
+        // 写成 "utf8" Android 运行时写盘失败 → 回落纯文本发送
+        encoding: "utf-8",
+        success: (_res): void => {
+          this.view.composer.inputText.value = "";
+          this.queueMediaRow(filePath, this.longTextFileName(text), false);
+        },
+        fail: (err): void => {
+          const errMsg = err != null ? `${err.errMsg ?? ""}` : "";
+          console.error(`[chat] long text -> txt write failed: ${errMsg}`);
+          this.fallbackLongTextToPlain(text);
+        },
+      });
+    } catch (error) {
+      console.error("[chat] long text -> txt write threw:", error);
+      this.fallbackLongTextToPlain(text);
+    }
+  }
+
+  /**
+   * 超长文案发送（企微同款弹窗）：App 端询问「转文本文件发送 / 直接发送文本」。
+   * 确认 → 正文原样落盘 .txt，走文件消息管线 queueMediaRow（乐观行/上传/引用全复用）；
+   * 取消或模态异常 → 回落纯文本直发，不吞消息。H5/小程序端无落盘能力，
+   * 不弹窗直接按文本发送（维持纯文本）。
+   * ★须定义在 sendPlainTextNow / sendLongTextAsTxtFile 之后（UTS→Kotlin 先用后定义报错）。
+   */
+  private promptLongTextAsFile(text: string): void {
+    // #ifdef APP-ANDROID || APP-IOS || APP-HARMONY
+    // 输入框 hold-keyboard：iOS 弹窗前键盘不收，会盖住 showModal 下半部（Android 无此问题）。
+    // 先收键盘再弹（收起沿的让位插值由键盘 hide 事件自行驱动，无需 predict 抢跑）
+    uni.hideKeyboard({ complete: () => {} });
+    uni.showModal({
+      title: t("Mobile.Message.longTextFileTitle"),
+      content: tLongText("Mobile.Message.longTextFileContent", text.length, this.LONG_TEXT_AS_FILE_THRESHOLD),
+      confirmText: t("Mobile.Message.longTextFileConfirm"),
+      cancelText: t("Mobile.Message.longTextFileCancel"),
+      success: (res): void => {
+        if (res.confirm) {
+          this.sendLongTextAsTxtFile(text);
+        } else {
+          this.sendPlainTextNow(text);
+        }
+      },
+      fail: (_err): void => {
+        this.sendPlainTextNow(text);
+      },
+    });
+    return;
+    // #endif
+    // #ifndef APP-ANDROID || APP-IOS || APP-HARMONY
+    this.sendPlainTextNow(text);
+    // #endif
+  }
+
+  handleSend(): void {
+    if (this.view.gestures.pageTapSwallowed()) {
+      return;
+    }
+    // 群已解散：入口禁发（服务端 IM_20105 兜底，这里挡住误触）
+    if (this.view.session.convDisbanded.value) {
+      uni.showToast({ title: t("Mobile.Message.groupDisbandedSendTip"), icon: "none" });
+      return;
+    }
+    // 被禁言：所有发送入口（主坞/加号面板/展开面板/重试）统一在此拦下
+    //（发送键已置灰，这里兜住键盘回车等旁路；服务端 IM_30002/30003 仍兜底）
+    if (this.view.composer.rejectIfMuted()) {
+      return;
+    }
+    const text = this.view.composer.inputText.value.trim();
+    // 图文合并发送后：文案与暂存图均空才无内容可发
+    if ((text.length == 0 && this.view.attachments.stagedImages.value.length == 0) || this.view.session.convId.value.length == 0) {
+      return;
+    }
+    // 编辑态：正文原样提交（submitEdit 内不走 applyActiveMarks，见其注释）；
+    // 编辑不带图——暂存条保留不动，退出编辑态后仍可图文一起发
+    if (this.view.composer.editTarget.value != null) {
+      this.view.composer.submitEdit(text);
+      return;
+    }
+    // ===== 暂存图分支（语音/文字键共用的发送统一出口，见 dispatchStagedSend） =====
+    if (this.dispatchStagedSend(text)) {
+      return;
+    }
+    // 超长文案（企微同款）：纯文本超阈值改走弹窗问「转 .txt 文件还是直接发文本」；
+    // 编辑态与暂存图分支不进此闸（改消息 / rich_text 各维持原样）
+    if (text.length > this.LONG_TEXT_AS_FILE_THRESHOLD) {
+      this.promptLongTextAsFile(text);
+      return;
+    }
+    this.sendPlainTextNow(text);
+  }
+
+  /** 本地文件可读探测（失败行重发前置检查）：
+   *  H5 的 blob: 展示地址跨页/重载必失效；App/小程序用 fs access 探测真实文件
+   *  （临时目录重启后可能被系统清理）。探测失败≠删行——行保留失败态，重发时提示。 */
+  localFileReadable(path: string): boolean {
+    if (path.length == 0) {
+      return false;
+    }
+    // ★远程地址恒不是本地文件：iOS 的 accessSync 失败只打 log 不抛异常（见下方分支），
+    //  https:// 地址会一路被判「可读」→ 直接喂给 uni.uploadFile → 「request system error」。
+    //  （2026-11-24 已发送语音「转文字」iOS 必失败即此因）
+    if (path.indexOf("http://") == 0 || path.indexOf("https://") == 0) {
+      return false;
+    }
+    // #ifdef H5
+    return path.indexOf("blob:") != 0;
+    // #endif
+    // #ifdef APP-ANDROID
+    // 相册选图/选文件常态是 content:// URI（fs.accessSync 不认，上传侧走
+    // ContentResolver——prepareUploadFilePath 同款），可读性也须问 ContentResolver
+    if (path.indexOf("content://") == 0) {
+      try {
+        const context = UTSAndroid.getAppContext();
+        if (context == null) {
+          return false;
+        }
+        const stream = context.getContentResolver().openInputStream(Uri.parse(path));
+        if (stream == null) {
+          return false;
+        }
+        stream.close();
+        return true;
+      } catch (_e) {
+        return false;
+      }
+    }
+    // #endif
+    // #ifdef APP-IOS
+    // ★iOS 上 accessSync 失败只打 log 不抛异常（1300002），下面 try/catch 恒判 true，
+    // 已失效的沙盒临时件会被放行到 uploadFile 才报 "Illegal file"。真实绝对路径问原生。
+    if (path.indexOf("/") == 0) {
+      return iosLocalFileExists(path);
+    }
+    // #endif
+    // #ifndef H5
+    try {
+      let fsPath = path;
+      if (fsPath.indexOf("file://") == 0) {
+        fsPath = fsPath.substring("file://".length);
+      }
+      const fsm = uni.getFileSystemManager();
+      fsm.accessSync(fsPath);
+      return true;
+    } catch (_e) {
+      return false;
+    }
+    // #endif
+  }
+
+  /** 失败行重发（气泡/图片区/视频区/失败文案共用出口）：复用同一 clientMsgId，
+   *  服务端幂等保证不会发重（媒体行走上传重发）。本地文件已失效（重启后临时
+   *  文件被系统清理 / H5 blob 跨页失效）时保持失败态并提示重选，不空跑上传。 */
+  retrySendRow(msg: ImMsgRow): void {
+    if (msg.status != 2 || msg.local != true) {
+      return;
+    }
+    // 图文混排行重试：imageAtts 里仍是本地路径（确认替换只发生在成功后），
+    // 全量重传（部分已上传的 URL 不缓存；clientMsgId 幂等保证不会发重）
+    if (msg.msgType == "rich_text" && (msg.outgoingMedia.length > 0 || msg.imageAtts.length > 0)) {
+      const retryMedia = msg.outgoingMedia;
+      // 旧版发件箱只有图片附件，兼容升级前未发成功的图文。
+      if (retryMedia.length == 0) {
+        for (let i = 0; i < msg.imageAtts.length; i++) {
+          const item = new StagedImage();
+          item.localPath = msg.imageAtts[i].url;
+          retryMedia.push(item);
+        }
+      }
+      for (let i = 0; i < retryMedia.length; i++) {
+        if (this.localFileReadable(retryMedia[i].localPath) != true) {
+          uni.showToast({ title: t("Mobile.Message.sendFileExpired"), icon: "none" });
+          return;
+        }
+      }
+      msg.status = 0;
+      this.mediaSendChain = this.mediaSendChain.then((): Promise<void> => this.sendRichTextWithRow(msg, retryMedia));
+      return;
+    }
+    // 语音行：audioUrl 在失败期间恒为本地 WAV 路径（确认替换只发生在成功后），
+    // 走音频专用发送核保时长；localPath 不占位（媒体占位语义是待上传附件）
+    if (msg.msgType == "audio") {
+      if (this.localFileReadable(msg.audioUrl) != true) {
+        uni.showToast({ title: t("Mobile.Message.sendFileExpired"), icon: "none" });
+        return;
+      }
+      this.sendAudioWithRow(msg);
+      return;
+    }
+    if (msg.localPath.length > 0) {
+      if (this.localFileReadable(msg.localPath) != true) {
+        uni.showToast({ title: t("Mobile.Message.sendFileExpired"), icon: "none" });
+        return;
+      }
+      // 视频占位行无 linkAtts，展示名从 videoFileName 取（重传保原文件名）；
+      // 图片行两处皆空，按 localPath 末段补 .jpg（与首次入队同款，保 mime 可嗅探）
+      let retryName = "";
+      if (msg.linkAtts.length > 0) {
+        retryName = msg.linkAtts[0].fileName;
+      } else if (msg.msgType == "image") {
+        retryName = this.view.media.imageSendNameOf(msg.localPath);
+      } else {
+        retryName = msg.videoFileName;
+      }
+      this.sendMediaWithRow(msg, msg.localPath, retryName);
+      return;
+    }
+    this.sendWithRow(msg);
+  }
+
+  /** 仅模板用：点「发送失败，点击重试」文案 → 重发（微信点红叹号语义）。
+   *  守卫与 handleAgentFailTap 同款：只查滑动吞击（文案无长按语义，无补发 click 之忧）。 */
+  handleSendFailTap(msg: ImMsgRow): void {
+    if (this.view.gestures.pageTapSwallowed()) {
+      return;
+    }
+    this.retrySendRow(msg);
+  }
+}

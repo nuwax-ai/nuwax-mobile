@@ -1,0 +1,1012 @@
+import { computed, nextTick, ref, watch, type ComponentPublicInstance } from "vue";
+// #ifdef APP-ANDROID
+import AppCompatEditText from "androidx.appcompat.widget.AppCompatEditText";
+import Gravity from "android.view.Gravity";
+import Layout from "android.text.Layout";
+// #endif
+import { chatTodoComposeOn } from "@/utils/chatTodoCompose";
+import { getSafeAreaBottom } from "@/utils/system";
+import type { ChatViewRuntime } from "./chat-view-runtime";
+
+/** 输入法高度、焦点与原生输入框适配。 */
+export class ChatKeyboard {
+  private readonly view: ChatViewRuntime;
+
+  constructor(view: ChatViewRuntime) {
+    this.view = view;
+  }
+
+  // 底部安全区（home indicator）：iOS 初始化阶段可能取不到 safeAreaInsets
+  // （同 getStatusBarHeight 的坑），onReady 再刷新一次。
+  // 非有限值归零：个别 Android 机型取值会返回 NaN，直接进 emojiSlotPx/liftPx 会得到
+  // NaN，让位节点高度/transform 全部失效（真机症状：表情面板盖住输入坞、页面不顶上去）。
+  readonly readSafeBottomPx = (): number => {
+    const value = getSafeAreaBottom();
+    return isNaN(value) ? 0 : value;
+  };
+
+  readonly safeBottomPx = ref<number>(this.readSafeBottomPx());
+
+  /**
+   * 系统键盘高度 px（App 三端/小程序监听；H5 不支持该 API 恒 0，浏览器自理）。
+   * 配合 textarea adjust-position=false：让位由 liftPx 承担——主体按余量插值平移
+   * bodyShiftPx（满屏=全量刚体平移，视口尺寸不变贴底保位；不满一屏只顶「让位高−留白」，
+   * 末行恰齐输入坞上缘），编辑条+输入坞恒升满 liftPx，键盘盖住列表底部空白。dock 不再垫高。
+   */
+  readonly keyboardHeight = ref<number>(0);
+
+  /** 上次真实键盘高度缓存（NUWAX_KB_LAST_H；iOS/鸿蒙 focus 预测预抬用，Android 不共享，见 applyKeyboardHeight）。 */
+  kbLastHCache = 0;
+
+  /** 预测看门狗定时器（0=无）：iOS/鸿蒙 focus 预抬后 500ms 无真值回调则回落 0。 */
+  kbWatchdogTimer = 0;
+
+  /** 看门狗标记：预抬后是否已有真值落地（任何 applyKeyboardHeight 均置 true）。 */
+  kbPredictConfirmed = false;
+
+  /** 键盘高度最近一次落地前的值 + 落地时间戳（含 predict 预抬）：判定升降沿方向与
+   *  动画窗（回声门 isKbEdgeEcho / scheduleIosKbApply 降沿门 / 余量快照写入门共用）。 */
+  kbPrevLanded = 0;
+
+  kbLandedTs = 0;
+
+  /** 最近一次输入框聚焦请求时间戳（主坞/展开面板/语音编辑卡三处 @focus 同步）：降沿
+   *  回声门的「真重开键盘」判据——真升起必先经聚焦（时间戳晚于 0 落地），聚焦先于
+   *  0 落地则是收起沿回声。★须声明在 isKbEdgeEcho/scheduleIosKbApply 之前（error18）。 */
+  kbFocusReqTs = 0;
+
+  /**
+   * 面板互斥期间被「回声门」拦下的最近一次真实正高度 + 时间戳（0=没有）。
+   * 鸿蒙 editor 已聚焦时再点输入框不会再派发 @focus，键盘升起的真值会命中
+   * applyKeyboardHeight 面板守卫的第三条（kbFocusReqTs < panelSwitchTs）被整笔丢掉，
+   * keyboardHeight 停在 0；用户随后键入时靠这里记下的读数把让位接回来
+   * （真机症状：表情面板选完表情、点光标到表情后面再删除，页面下落、键盘盖住输入框）。
+   */
+  kbSuppressedHeight = 0;
+
+  kbSuppressedTs = 0;
+
+  /** onKeyboardHeightChange 监听 id（onLoad 注册、onUnload 按注销，防误伤全局其他监听）。 */
+  chatKeyboardListenerId = 0;
+
+  clearKbWatchdog(): void {
+    if (this.kbWatchdogTimer != 0) {
+      clearTimeout(this.kbWatchdogTimer);
+      this.kbWatchdogTimer = 0;
+    }
+    this.kbPredictConfirmed = true;
+  }
+
+  /** iOS 键盘事件去抖定时器（0=无）：收敛升起/收起沿的多次派发到终值一次落地。 */
+  private iosKbDebounceTimer = 0;
+
+  cancelIosKbDebounce(): void {
+    if (this.iosKbDebounceTimer != 0) {
+      clearTimeout(this.iosKbDebounceTimer);
+      this.iosKbDebounceTimer = 0;
+    }
+  }
+
+  /** iOS 较矮中间值的缓落地定时器（0=无）：见 scheduleIosKbApply 两段派发注释。 */
+  private iosKbShortHoldTimer = 0;
+
+  cancelIosKbShortHold(): void {
+    if (this.iosKbShortHoldTimer != 0) {
+      clearTimeout(this.iosKbShortHoldTimer);
+      this.iosKbShortHoldTimer = 0;
+    }
+  }
+
+  // #ifdef APP-ANDROID || APP-HARMONY
+  /**
+   * 底部输入 pill 是否随内容自动增高。Android 上 auto-height 会让原生 EditText
+   * 自身测高（实测 352px）远超固定 44px 输入坞可视区（141px，当时 88rpx 基座实测），文字/光标被画进
+   * 裁剪区域——表现为"能打字能发送但看不见内容"（Mate60P+/HarmonyOS 4.x 实测，
+   * iOS/H5/展开大输入区均正常）。Android 关闭 auto-height 改固定高度+框内滚动。
+   * 鸿蒙真机同病（2026-09-29 实测：auto-height 下 pill 下半被第二行工具栏遮住），
+   * 与 Android 共用固定高度方案（.chat-input-box / .chat-input 的平台块）。
+   */
+  readonly chatInputAutoHeight = false;
+
+  // #endif
+  // #ifndef APP-ANDROID || APP-HARMONY
+  readonly chatInputAutoHeight = true;
+
+  // #endif
+  /** 估算行数（全平台共用：展开键贴行判断 + Android/鸿蒙高度同步兜底）：
+   *  逐 \n 段加权宽折行，CJK 全宽 16px / 其余半宽 8px。
+   *  单行可用宽随窗口（输入区为通栏拉伸类）：窗口宽 − 207px —— 坞左右内距 8×2 +
+   *  左切换键 36 + 表情/发送/加号三个 36px 槽 + 框右内距 5 + 展开键 28 + 文字左内距 14。
+   *  发送键只在有内容时出现，而本估算也只在有内容时走到，故按最宽（含发送键）计。 */
+  private estimateChatInputLines(text: string): number {
+    if (text.length == 0) {
+      return 1;
+    }
+    const contentWidthPx = this.view.composer.chatWindowWidth() - 207;
+    const segments = text.split("\n");
+    let lines = 0;
+    for (let sIdx = 0; sIdx < segments.length; sIdx++) {
+      const seg = segments[sIdx];
+      let widthPx = 0;
+      for (let cIdx = 0; cIdx < seg.length; cIdx++) {
+        // UTS charCodeAt 返回 number|null（越界为 null）：先落局部判空再比较，
+        // 否则 Kotlin 报「Operator call is prohibited on a nullable receiver」
+        const codeRaw = seg.charCodeAt(cIdx);
+        if (codeRaw != null && codeRaw > 0x2e80) {
+          widthPx += 16;
+        } else {
+          widthPx += 8;
+        }
+      }
+      lines += Math.max(1, Math.ceil(widthPx / contentWidthPx));
+    }
+    return lines;
+  }
+
+  /** 是否多行：展开键「贴输入框右上角」与「单行垂直居中」的切换依据（三端一致）。 */
+  readonly chatInputMultiLine = computed(
+    (): boolean => this.estimateChatInputLines(this.view.composer.inputText.value) > 1,
+  );
+
+  // #ifdef APP-ANDROID || APP-HARMONY
+  /**
+   * Android/鸿蒙固定高度方案下的输入框高度自适应（替代被禁用的 auto-height）：
+   * 按内容行数以 JS 驱动 textarea/box 高度。Android 走原生 AppCompatEditText
+   * .getLineCount() 精确取行（与 centerAndroidInputGravity 同款取视图）；
+   * 鸿蒙无 getAndroidView 类 API，用上方估算折行。行高 22px、单行盒 36px
+   * （= 固定方案 CSS 基线）、盒上下合 8px（box 44 − textarea 36），上限 4 行
+   * （对齐 CSS max-height 110px，封顶后框内滚动）。
+   * Android 另有「贴内容」微调：聚焦/键盘开合链路框架会把 gravity 异步重置回 top
+   * （真机 3-5px 上跳，sweep 只能事后纠正、瞬态可见）；盒高收到与内容等高后
+   * top 与 CENTER_VERTICAL 同位，重置不可见——单行内容高由原生实测、px 直写
+   * （见 applyAndroidInputFitHeight），box 阶梯（44/66/88/110）、居中交给
+   * .chat-input-box 的 align-items:center。
+   */
+  private readonly CHAT_INPUT_LINE_PX = 22;
+
+  // 行高收紧后补回 3px，保持单行 textarea 36px、外层 pill 44px 不变。
+  private readonly CHAT_INPUT_BASE_PX = 14;
+
+  private readonly CHAT_INPUT_PAD_PX = 8;
+
+  private readonly CHAT_INPUT_MAX_LINES = 4;
+
+  // #ifdef APP-ANDROID
+  /** Android 单行内容真实高（css px，0=未量得走 rpx 老基线）：由
+   *  applyAndroidInputFitHeight 用原生 Layout.getHeight()+上下 padding 实测，
+   *  贴内容根除聚焦 placeholder 上跳（slack≈0 → top/center 同位），px 直写
+   *  免 rpx 往返取整残差。 */
+  /** 模块级缓存：跨页面实例记住上次实测单行内容高（同机同字体稳定）。
+   *  进页首帧直接按贴合高度渲染——否则首帧 gravity 还是原生默认 top、
+   *  高度走回落基线，onReady 重试链设 CENTER+落高后 placeholder 会从盒顶
+   *  瞬间下坠到中心（2026-10-16 真机反馈）。字体缩放变更导致的陈旧值
+   *  会被下次量测静默校正（差异仅数 px、一帧过渡不可见）。 */
+  private cachedAndroidInputFitCss = 0;
+
+  private readonly androidInputFitCss = ref<number>(this.cachedAndroidInputFitCss);
+
+  // #endif
+  /** 当前输入行数（1 起步；模板 :style 消费）。 */
+  private readonly chatInputLines = ref<number>(1);
+
+  /** 群待办预填时把正文让开左侧「待办」角标。 */
+  private todoComposePad(): string {
+    if (chatTodoComposeOn.value) {
+      return ";padding-left:62px";
+    }
+    return "";
+  }
+
+  readonly chatInputHeightStyle = computed(
+    (): string => {
+      // #ifdef APP-ANDROID
+      if (this.androidInputFitCss.value > 0) {
+        // 贴内容：单行 = 实测内容高，多行按 22px 行距追加（内容填满盒、gravity 无感）
+        const lineCss = this.CHAT_INPUT_LINE_PX;
+        return `height: ${Math.round(this.androidInputFitCss.value + lineCss * (this.chatInputLines.value - 1))}px${this.todoComposePad()}`;
+      }
+      // Android 无量测（冷启动首帧）回落基线 29px（行高22+上下余量7）而非 36px：
+      // 贴近内容高 → top 与 CENTER 同位，进页首帧 placeholder 不从盒顶下坠
+      return `height: ${this.CHAT_INPUT_LINE_PX * this.chatInputLines.value + 7}px${this.todoComposePad()}`;
+      // #endif
+      // #ifdef APP-HARMONY
+      return `height: ${this.CHAT_INPUT_LINE_PX * this.chatInputLines.value + this.CHAT_INPUT_BASE_PX}px${this.todoComposePad()}`;
+      // #endif
+    },
+  );
+
+  readonly chatInputBoxHeightStyle = computed(
+    (): string =>
+      `height: ${this.CHAT_INPUT_LINE_PX * this.chatInputLines.value + this.CHAT_INPUT_BASE_PX + this.CHAT_INPUT_PAD_PX}px`,
+  );
+
+  /** Android 精确行数：原生 EditText 行数（视图未挂/非 EditText 返回 0 走估算）。 */
+  private readAndroidChatInputLineCount(): number {
+    // #ifdef APP-ANDROID
+    const el = uni.getElementById("chat-input-textarea");
+    if (el == null) {
+      return 0;
+    }
+    const host = el.getAndroidView();
+    if (host instanceof AppCompatEditText) {
+      return (host as AppCompatEditText).getLineCount();
+    }
+    // #endif
+    return 0;
+  }
+
+  /** Android 原生垂直滚动条开关：只在钳制态（真实行数超上限、框内滚动）开启；
+   *  ≤上限时关闭——换行增高的过渡窗口（内容暂高于旧高度）不再闪原生滚动条。 */
+  private setAndroidInputScrollBar(enabled: boolean): void {
+    // #ifdef APP-ANDROID
+    const el = uni.getElementById("chat-input-textarea");
+    if (el == null) {
+      return;
+    }
+    const host = el.getAndroidView();
+    if (host instanceof AppCompatEditText) {
+      (host as AppCompatEditText).setVerticalScrollBarEnabled(enabled);
+    }
+    // #endif
+  }
+
+  /** 行数回写（钳 1..4）+ 滚动条开关：Android 精确值优先，取不到用估算。 */
+  private syncChatInputLines(): void {
+    let rawLines = this.readAndroidChatInputLineCount();
+    if (rawLines <= 0) {
+      rawLines = this.estimateChatInputLines(this.view.composer.inputText.value);
+    }
+    // 滚动条按「未钳制前的真实行数」判断：>上限才开（框内滚动需要它）
+    this.setAndroidInputScrollBar(rawLines > this.CHAT_INPUT_MAX_LINES);
+    let lines = rawLines;
+    if (lines < 1) {
+      lines = 1;
+    }
+    if (lines > this.CHAT_INPUT_MAX_LINES) {
+      lines = this.CHAT_INPUT_MAX_LINES;
+    }
+    this.chatInputLines.value = lines;
+  }
+
+  /** 高度同步去抖定时器（0=无待同步）。 */
+  private chatInputSyncTimer = 0;
+
+  // 所有 inputText 写入（键入/草稿恢复/插入@/发送清空）统一驱动；延一拍等原生值
+  // 同步与折行布局完成再量（Android getLineCount 才准）
+  watchNativeInputHeight(): void {
+    watch(this.view.composer.inputText, (_val: string) => {
+      if (this.chatInputSyncTimer != 0) {
+        clearTimeout(this.chatInputSyncTimer);
+      }
+      this.chatInputSyncTimer = setTimeout((): void => {
+        this.chatInputSyncTimer = 0;
+        this.syncChatInputLines();
+      }, 50) as number;
+    });
+  }
+
+  // #endif
+  // #ifndef APP-ANDROID || APP-HARMONY
+  // iOS/H5 原生 auto-height 生效：box 侧空串占位保证模板 :style 绑定可编译。
+  // iOS 行高分态（2026-10-01 真机）：单行 20px 是垂直居中 hack（25 会按
+  // 「首行上方加 leading」处理：光标下沉、placeholder 按自然行高画，一低一高
+  // 错位），但多行内容下 20px 行间距贴字——多行切回 22px，与 Android
+  // 及微信输入框的紧凑视觉接近；多行时无 placeholder，首行微沉无副作用。
+  // 多行同时补上下内边距：shrink 盒纵向 padding 为 0（单行居中需要），
+  // 多行时文字会贴 pill 上下缘（5px ≈ Android 盒侧 4+textarea 2 的视觉）。
+  // H5 公共块本就 22px + 上下 5px，此覆盖无变化。
+  readonly chatInputHeightStyle = computed(
+    (): string => {
+      const pad = chatTodoComposeOn.value ? "padding-left:62px;" : "";
+      if (this.chatInputMultiLine.value) {
+        return pad + "line-height: 22px; padding-top: 5px; padding-bottom: 5px";
+      }
+      return pad;
+    },
+  );
+
+  readonly chatInputBoxHeightStyle = "";
+
+  // #endif
+  // ===== Aa 键聚焦驱动 =====
+
+  /** 主输入框原生失焦：Android textarea / 鸿蒙 editor 分平台调用。 */
+  private blurMainChatInput(): void {
+    // #ifdef APP-ANDROID
+    const raw = uni.getElementById("chat-input-textarea");
+    if (raw != null) {
+      (raw as UniTextareaElement).blur();
+    }
+    // #endif
+    // #ifdef APP-HARMONY
+    const proxy = this.view.composer.chatMessageEditorRef.value as ComponentPublicInstance | null;
+    if (proxy != null) proxy.$callMethod("blur");
+    // #endif
+    this.view.composer.focusRequest.value = false;
+  }
+
+  /**
+   * 部分 Android / 鸿蒙键盘的系统收起键只把 IME 高度降为 0，不会让输入控件失焦，
+   * 结果是键盘已经消失但光标仍持续闪烁。真实收起沿补一次原生 blur；切表情/加号面板
+   * 时保留原焦点，避免破坏面板与输入框之间的既有切换逻辑。
+   */
+  blurMainChatInputAfterKeyboardClosed(): void {
+    if (this.view.composer.inputFocused.value != true) return;
+    if (this.view.composer.panelMode.value == "emoji" || this.view.composer.panelMode.value == "plus") return;
+    this.blurMainChatInput();
+  }
+
+  /**
+   * 键盘被系统收起但输入框没失焦（Android 键盘右上「下三角」/ 鸿蒙收起箭头）时强制重开：
+   * 原生控件仍持焦点、光标还在闪，`focus` 属性对已聚焦控件是空操作，键盘唤不回。
+   * 处置=先真正断一次焦（Android textarea 走元素 blur；鸿蒙 editor 走 EditorContext.blur），
+   * 等 @blur 派发完再把 focus 属性推成 true，由框架走完整聚焦流程把软键盘拉起来。
+   * 见 conversation-input 的 scheduleAndroidEditorDefocus（同类「焦点悬挂」结论）。
+   */
+  private reopenChatInputKeyboard(): void {
+    this.blurMainChatInput();
+    // 等原生 @blur 派发完再推 focus（handleInputBlur 会把 focusRequest 复位 false，
+    // 抢在它前面写 true 会被立刻踩掉，原生已聚焦又收不到 new focus）。
+    setTimeout((): void => {
+      this.view.composer.focusRequest.value = true;
+      // #ifdef APP-HARMONY
+      nextTick((): void => {
+        const editor = uni.getElementById("chat-message-editor-input");
+        if (editor != null) {
+          (editor as UniEditorElement).focus();
+        }
+      });
+      // #endif
+    }, 80);
+  }
+
+  /** 拉起键盘：focus 属性 false→true 变化触发（blur 已复位 false）。
+   *  Aa 键、引用/编辑/长按头像 @提及等程序化入口共用；格式横条 icon 一律不动键盘态。 */
+  focusChatInput(): void {
+    // 已聚焦但键盘实际不在（光标在闪、IME 被系统收掉）：Android/鸿蒙不会因此失焦，
+    // 单靠下面的 focus 属性推不动键盘，先断焦再重聚焦（iOS 由系统保证收起即失焦，不触达）。
+    // #ifdef APP-ANDROID || APP-HARMONY
+    if (this.view.composer.inputFocused.value && this.keyboardHeight.value <= 0) {
+      this.reopenChatInputKeyboard();
+      return;
+    }
+    // #endif
+    if (this.view.composer.inputFocused.value) {
+      return;
+    }
+    this.view.composer.focusRequest.value = false;
+    nextTick(() => {
+      this.view.composer.focusRequest.value = true;
+      // #ifdef APP-HARMONY
+      // 鸿蒙主输入框使用 editor，直接聚焦 UniEditorElement。
+      nextTick((): void => {
+        const editor = uni.getElementById("chat-message-editor-input");
+        if (editor != null) {
+          (editor as UniEditorElement).focus();
+        }
+      });
+      // #endif
+    });
+  }
+
+  /**
+   * 主体刚体平移量 px：键盘 > 内嵌面板 > 0（多选态归零）。键盘与面板共用同一让位源，
+   * 互切时 liftPx 单值过渡即为「键盘↔面板」连续动画（无二段跳变）。
+   * （声明在 multiSelectMode 之后：UTS→Kotlin 闭包前向引用规避）
+   */
+  readonly liftPx = computed<number>((): number => {
+    if (this.view.messageActions.multiSelectMode.value) {
+      return 0;
+    }
+    if (this.keyboardHeight.value > 0) {
+      return this.keyboardHeight.value;
+    }
+    if (this.view.composer.panelMode.value == "emoji") {
+      return this.view.composer.emojiSlotPx.value;
+    }
+    if (this.view.composer.panelMode.value == "plus") {
+      return this.view.composer.plusSlotPx.value;
+    }
+    return 0;
+  });
+
+  /**
+   * ===== 让位平移量分配（飞书式，按列表余量连续插值） =====
+   * 列表距底余量快照 px（checkJumpLatest 探测时刷新；-9999=未测/空列表，视作大量富余）：
+   * 内容末锚点底缘 − 滚动区可视底缘——≤0 不满一屏（顶部对齐留白），>0 可滚动（满屏）。
+   * 平移不变量：两组矩形同处平移后坐标系，差值不受让位/动画中途影响，快照跨升降沿有效。
+   */
+  readonly bodySlackPx = ref<number>(-9999);
+
+  /**
+   * 主体平移量 = clamp(liftPx + 余量, 0, liftPx)：满屏（余量 ≥ 0）= liftPx 全量刚体平移
+   * （视口不变贴底保位——原真机验证路径，transform 值与旧实现完全一致）；不满一屏只平移
+   * 「让位高 − 底部留白」，留白被键盘盖住、消息原地可见且末行恰齐输入坞上缘（无大段空白，
+   * 也不会被压进被盖区）；余量 ≥ 让位高则主体完全不动（纯覆盖，键盘盖住列表底部空白）。
+   * dock 恒升满 liftPx（相对主体再补 liftPx − 主体平移量），同曲线同拍，合位移恒 = liftPx。
+   * 余量随发送/翻页变化时平移量连续重定目标（CSS 过渡自然衔接，无模式翻转抖动）。
+   * （声明在 kbTransDuration/dockLiftTransform 之前：UTS→Kotlin 闭包前向引用规避） */
+  readonly bodyShiftPx = computed<number>((): number => {
+    const lift = this.liftPx.value;
+    if (lift <= 0) {
+      return 0;
+    }
+    const shift = lift + this.bodySlackPx.value;
+    if (shift <= 0) {
+      return 0;
+    }
+    if (shift >= lift) {
+      return lift;
+    }
+    return shift;
+  });
+
+  /**
+   * Android 逐帧同步态：IME insets 轮询检测到键盘动画进行中（连续读数被采纳，见
+   * pollAndroidImeHeight 的 streak）时置位——让位平移/填充带直接贴实时高度，transition
+   * 内联置 0ms（键盘高度即唯一位置驱动源，不叠第二套追赶动画，消「键盘先动、页面后动」）；
+   * 读数稳定/链自停/面板互切回落 250ms 过渡（面板与「终值一次性落地」机型靠它平滑）。
+   * 仅 Android 轮询链会置位，iOS/鸿蒙恒 false（平台无逐帧事件，预抬+过渡即最优近似）。
+   * ★须声明在引用它的 kbTransDuration 之前（UTS 先声明后使用）。
+   */
+  private readonly kbFrameMode = ref<boolean>(false);
+
+  /**
+   * 进页静默窗（onReady 后一拍放开）：进页首帧的让位内联样式（dock 底距 padding 等）
+   * 在鸿蒙上晚于首帧布局才落地，此时若过渡已生效，底距会从 0 缓动到终值 —— 用户看到的
+   * 「工具栏先贴底、再上跳一个安全距离」。静默窗内过渡时长按 0ms：值一次到位，
+   * 没有可视位移；窗后恢复 250ms，键盘/面板的升降过渡不受影响。
+   */
+  readonly dockEntrySettled = ref<boolean>(false);
+
+  /** 让位过渡时长（内联恒接管各让位节点的 transition-duration，值与类定义一致）：
+   *  逐帧同步 0ms（高度即位置），否则 250ms（升降/面板过渡承担动画）。 */
+  readonly kbTransDuration = computed<string>((): string => (this.kbFrameMode.value || !this.dockEntrySettled.value ? "0ms" : "250ms"));
+
+  /** 输入坞/编辑条相对主体的补足平移：主体平移 + 此平移 ≡ liftPx，dock 恒齐键盘/面板上缘。 */
+  readonly dockLiftTransform = computed<string>((): string => {
+    if (this.liftPx.value <= 0) {
+      return "translateY(0px)";
+    }
+    return "translateY(-" + (this.liftPx.value - this.bodyShiftPx.value) + "px)";
+  });
+
+  /**
+   * dock 底距：升起态（键盘/面板占住屏底）只留基础间距——安全区由键盘/填充带接管；
+   * 静止态垫底部安全区+基础间距。34px 差随同曲线过渡（非让位机制，仅收安全区）。
+   */
+  readonly dockPadBottomPx = computed<number>((): number => (this.liftPx.value > 0 ? 6 : 6 + this.safeBottomPx.value));
+
+  // ===== Android 键盘高度通道（WindowInsets 轮询：逐帧同步 + 事件丢失兜底） =====
+  // 双角色：① 键盘动画期间 IME insets 逐帧更新（API 30+），快节拍走 requestAnimationFrame
+  //（帧首读数、让位同帧落地，节拍与键盘动画帧同源）逐帧驱动让位（kbFrameMode：transition
+  // 置 0ms，高度即位置）——页面与键盘同拍移动，消「键盘先动、页面后动」；② 部分 Android
+  // 机型/自定义基座从子页（如 @ 成员选择）返回后 uni.onKeyboardHeightChange 不再派发
+  //（conversation-input / agent-detail 同款已知问题）：键盘弹出但输入坞不让位被盖住——
+  // 稳定态 100ms 定时器慢节拍轮询兜底，读数归零即视为键盘已收（BACK 只收 IME 不失焦场景），
+  // 与事件回调互为冗余、幂等无害。
+
+  /** Android IME 轮询定时器（0=无待执行；非 Android 平台不启动）。 */
+  androidImePollTimer: number = 0;
+
+  /** Android IME 逐帧回调 id（0=无待执行；快节拍走 requestAnimationFrame 与渲染帧对齐，
+   *  帧首读 insets → 同帧内落地让位，节拍与键盘动画帧天然同源）。 */
+  androidImeRafId: number = 0;
+
+  /** 直读 IME insets 高度（CSS px）；仅 APP-ANDROID 有实现，其余平台恒 0。 */
+  private readAndroidImeHeight(): number {
+    // #ifdef APP-ANDROID
+    try {
+      const activity = UTSAndroid.getUniActivity();
+      if (activity == null) return 0;
+      const win = activity.getWindow();
+      if (win == null) return 0;
+      const decor = win.getDecorView();
+      if (decor == null) return 0;
+      const insets = decor.getRootWindowInsets();
+      if (insets == null) return 0;
+      const ime = insets.getInsets(8);
+      if (ime == null || ime.bottom <= 0) return 0;
+      const height = UTSAndroid.devicePX2px(ime.bottom);
+      return height > 0 ? height : 0;
+    } catch (_error) {
+      return 0;
+    }
+    // #endif
+    return 0;
+  }
+
+  /** 面板开启时间戳（setPanel 开面板时记录）：区分键盘收起动画的过渡高度与真升起。 */
+  panelSwitchTs = 0;
+
+  /** 展开面板内嵌面板开启时间戳（setExpandPanel 记录）：同上，拦 sheet 内开表情后
+   *  收起沿迟到的中间正高度（sheet 的 textarea 聚焦态独立跟踪，不共用 inputFocused）。 */
+  expandPanelSwitchTs = 0;
+
+  /**
+   * 键盘高度落地（onKeyboardHeightChange / Android 轮询 / 预测驱动共用）：
+   * 刚体平移让位（liftPx）+ 互斥面板切回键盘态。source："event"=系统回调/轮询真值
+   * （iOS/鸿蒙回写缓存），"predict"=focus/blur/setPanel 等抢先落地（不回写，真值到达即校正）。
+   */
+  applyKeyboardHeight(height: number, source: string): void {
+    // 键盘收起沿的过渡高度拦截：键盘开着点表情/加号键（setPanel 恒 hideKeyboard 收键盘）
+    // 后，收起动画期间事件/轮询迟到的中间正高度一旦落地，会走下方 h>0 分支把刚开的
+    // 互斥面板误清——真机症状：键盘收了、面板没开。真键盘升起必先经输入框聚焦
+    // （inputFocused 先于高度回调置位）且距面板开启远超动画窗，据此放行；满足任一
+    // 过渡特征（面板开启 700ms 动画窗内 / 输入框已失焦 / 开面板后无新聚焦请求）即整体
+    // 丢弃该读数：高度与面板都不动，动画结束的 0 幂等，轮询下一拍自校正。预测驱动不拦
+    // （抢先落地本意）。★第三条因果判定（2026-10-22）：700ms 窗只罩得住正常收起动画，
+    // hideKeyboard 失败 / 低端机折叠屏收起慢时正高度迟到超窗、inputFocused 又未失焦，
+    // 前两条全失效 → 面板被迟到读数清掉（真机症状：点表情键面板拉不起/刚拉出又缩回）；
+    // 无新聚焦请求（kbFocusReqTs < panelSwitchTs）的正高度必是收起沿残留，时间无关恒拦。
+    if (height > 0 && source == "event") {
+      const now = Date.now();
+      // 主坞互斥面板（emoji/plus）开着：满足过渡特征即丢弃（见函数头注释）。font 格式
+      // 横条与键盘共存不 hideKeyboard、h>0 分支也不清它，无收起沿可拦，放行免真升起被窗误吞。
+      if (
+        this.view.composer.panelMode.value.length > 0 &&
+        this.view.composer.panelMode.value != "font" &&
+        (now - this.panelSwitchTs < 700 ||
+          this.view.composer.inputFocused.value != true ||
+          this.kbFocusReqTs < this.panelSwitchTs)
+      ) {
+        // 记下被拦下的读数：鸿蒙「面板开着、editor 已聚焦，用户再点输入框回键盘」时
+        // 不会有新的 @focus，这一笔真值会被无条件拦掉；用户一旦键入（面板清空前）
+        // 用它把让位接上，见 handleInputTyped。
+        this.kbSuppressedHeight = height;
+        this.kbSuppressedTs = now;
+        return;
+      }
+      // 展开面板内嵌表情同款（setExpandPanel("emoji") 恒 hideKeyboard，有收起沿）：
+      // 过渡特征=开面板 700ms 动画窗内 / sheet textarea 已失焦（expandInputFocused）；
+      // font 横条共存不 hideKeyboard，直接放行。
+      if (
+        this.view.composer.expandPanel.value == "emoji" &&
+        (now - this.expandPanelSwitchTs < 700 || this.view.composer.expandInputFocused.value != true)
+      ) {
+        return;
+      }
+    }
+    this.kbPrevLanded = this.keyboardHeight.value;
+    this.keyboardHeight.value = height;
+    this.kbLandedTs = Date.now();
+    this.clearKbWatchdog();
+    if (height > 0) {
+      // 键盘升起覆盖面板（飞书式）：清互斥面板让 liftPx 立即切到键盘高度，表情/加号槽
+      // 留在平移层底缘之下被键盘盖住而非卸载。格式横条与键盘共存不清（主坞与展开面板同口径）。
+      if (this.view.composer.panelMode.value != "font") {
+        this.view.composer.panelMode.value = "";
+      }
+      if (this.view.composer.expandPanel.value.length > 0 && this.view.composer.expandPanel.value != "font") {
+        this.view.composer.expandPanel.value = "";
+      }
+      // 仅 iOS/鸿蒙回写缓存（agent-detail/resident-shell 的 Android 写入方会叠加 safeBottom，
+      // 语义不一致不跨平台共享；Android 让位由 insets 轮询兜底已足够快）
+      // #ifdef APP-IOS || APP-HARMONY
+      if (source == "event") {
+        this.kbLastHCache = height;
+        try {
+          // 存原值不取整：取整会让缓存与真值恒差零头，预抬后必触发一次校正微跳
+          uni.setStorageSync("NUWAX_KB_LAST_H", height);
+        } catch (_e) {
+          // ignore
+        }
+      }
+      // #endif
+    }
+  }
+
+  /* ★armKbWatchdog / scheduleIosKbApply 声明在 applyKeyboardHeight 之后（UTS 不提升
+     声明，error18）：两者回调体引用它；其调用点（focus 预测预抬 / iOS 键盘事件分发）
+     均在本处之后，定义下移不影响绑定。 */
+
+  /**
+   * 键盘升降动画沿的「回声高度」判定（事件/轮询真值通道用；predict 先行预抬不受限，
+   * focus 预测本意就是抢跑）。键盘动画期间事件/轮询会派发中间高度，与已落地的终值
+   * 方向相反，逐次落地 = 让位反复改向（2026-10-19 真机症状：拉起/收起键盘消息区抖动）：
+   * - 升沿回声：本次落地来自升高（当前值 > 上次落地值）且窗内来值比当前矮 → 动画中间
+   *   矮值（终值已落地），丢弃防「升到顶→跌回→再爬」；
+   * - 降沿回声：已落地 0（blur 预测/收起真值）且窗内来正高度、且 0 落地之后无新的聚焦
+   *   请求（kbFocusReqTs < kbLandedTs）→ 收起动画迟到的中间值，丢弃防「下落→回弹→
+   *   再下落」。真重开键盘必先经输入框聚焦（时间戳晚于 0 落地），快速重聚焦不误伤。
+   * 窗 800ms > 键盘动画（~300ms）+ 轮询节拍（100ms）+ 事件派发延迟余量；轮询驱动的
+   * 下降沿（BACK 收 IME 不失焦）逐值落地会滚动刷新时间戳，方向判定保证单调下降不受拦。
+   * 窗内快速切更矮键盘类型（如字母→表情）会被误拦一次，窗过后首事件自然校正，可接受。
+   */
+  isKbEdgeEcho(height: number): boolean {
+    if (Date.now() - this.kbLandedTs >= 800) {
+      return false;
+    }
+    if (height > 0 && this.keyboardHeight.value == 0) {
+      return this.kbFocusReqTs < this.kbLandedTs;
+    }
+    if (height > 0 && height < this.keyboardHeight.value && this.keyboardHeight.value > this.kbPrevLanded) {
+      return true;
+    }
+    return false;
+  }
+
+  private armKbWatchdog(): void {
+    this.kbPredictConfirmed = false;
+    if (this.kbWatchdogTimer != 0) {
+      clearTimeout(this.kbWatchdogTimer);
+    }
+    this.kbWatchdogTimer = setTimeout((): void => {
+      this.kbWatchdogTimer = 0;
+      if (this.kbPredictConfirmed != true && this.keyboardHeight.value > 0) {
+        // 预抬落空（外接键盘/焦点被抢且无键盘回调）：回落让位防幽灵空白。
+        // 窗口须 > 真实事件延迟：iOS 终值事件实测在 focus-predict 后 +515~524ms 才派发
+        //（含键盘动画+派发排队），500ms 会在终值前 20ms 抢跑回落 → 让位先落后弹（2026-10-01
+        // 诊断浮屏实测）；取 900ms 留余量，外接键盘幽灵回落最多多等 400ms，可接受
+        this.applyKeyboardHeight(0, "predict");
+      }
+    }, 900);
+  }
+
+  /**
+   * iOS 键盘高度事件 70ms 尾随去抖：iOS 端 onKeyboardHeightChange 在动画沿可能逐次派发
+   * 中间高度+终值（2026-10-01 真机实测「拉起后页面抖动一下」），逐次落地会让平移反复改向；
+   * 收敛到终值一次性落地（起步同步由 focus 预测预抬承担，不受此延迟影响）。
+   *
+   * 升起沿还有「两段派发」：键盘动画早期帧的假高度先到（真机实测仅 75px），动画结束的
+   * 终值后到，间隔可达 370ms——远超 70ms 去抖窗。预测预抬已按上次终值抬高，较矮中间值
+   * 若直接落地 = 让位先落（下滚）再被终值抬回（上滚），真机「顶上去后下滚再上滚、
+   * 终值正确」即此（2026-10-01 诊断浮屏实测：hold 260ms 到期落地 75，39ms 后终值 345 才到）。
+   * 处置：升起态（双方均>0）收到比当前矮的值视为动画中间帧，缓 500ms 落地（>实测 370ms
+   * 间隔留余量）；期间终值到达自然取代（相等值在事件入口去重分支撤缓、更高值走主路径
+   * 撤缓）；缓期结束仍停在上次终值才落地矮值（键盘确实更矮，如切了键盘类型），单次平滑
+   * 校正。真实事件到达即证明键盘存在：进缓时同步清预测看门狗（否则预测落地后到终值
+   * 到达前无任何 apply，看门狗会把让位整个打回 0，反而制造更大弹跳）。
+   */
+  scheduleIosKbApply(height: number): void {
+    if (this.iosKbDebounceTimer != 0) {
+      clearTimeout(this.iosKbDebounceTimer);
+    }
+    this.iosKbDebounceTimer = setTimeout((): void => {
+      this.iosKbDebounceTimer = 0;
+      // 收起沿回声：blur 预测已落 0（下落与收起动画同步起步），收起动画迟到的中间正高度
+      // 不再重抬让位——否则「下落→回弹→终值 0 再落」＝收起抖动（short-hold 只护升沿）。
+      // 真重开键盘必先经输入框聚焦（kbFocusReqTs 晚于 0 落地 + predict 先抬），不误伤。
+      if (
+        height > 0 &&
+        this.keyboardHeight.value == 0 &&
+        this.kbFocusReqTs < this.kbLandedTs &&
+        Date.now() - this.kbLandedTs < 800
+      ) {
+        return;
+      }
+      if (height > 0 && this.keyboardHeight.value > 0 && height < this.keyboardHeight.value) {
+        this.cancelIosKbShortHold();
+        this.clearKbWatchdog();
+        this.iosKbShortHoldTimer = setTimeout((): void => {
+          this.iosKbShortHoldTimer = 0;
+          // 仍高于缓存矮值 = 期间无终值落地（键盘确实只有这么矮）：此刻才落地
+          if (this.keyboardHeight.value > height) {
+            this.applyKeyboardHeight(height, "event");
+          }
+        }, 500);
+        return;
+      }
+      this.cancelIosKbShortHold();
+      if (height != this.keyboardHeight.value) {
+        this.applyKeyboardHeight(height, "event");
+      } else {
+        this.clearKbWatchdog();
+      }
+    }, 70);
+  }
+
+  /** IME 轮询「连续被采纳的变化」计数：≥2 = insets 逐拍在变 = 键盘动画进行中 → 切逐帧
+   *  同步（kbFrameMode + rAF 快节拍）；无变化按拍衰减而非清零（动画尾部读数隔拍才变，
+   *  衰减留迟滞防 frameMode 抖动翻转）。★须声明在 stopAndroidImePolling 之前（error18）。
+   *  仅服务「收起沿」（含轮询驱动下降）；弹起沿走 kbRiseArmed 立即武装，不等 streak。 */
+  private imeReadStreak = 0;
+
+  /**
+   * 弹起沿立即武装（弹起/收起两套独立状态机，勿强行统一）：focus 即置位——transition
+   * 立即 0ms（kbFrameMode 即刻为 true，不等连续变化判定；keyboardHeight 保持真实值
+   * 不预抬），首笔 h>0 到达直接落地（无 debounce/过渡），后续 rAF 持续跟随；连稳 3 拍
+   *（≈50ms 读数不变）解除武装交回 streak 判定，聚焦窗（600ms）内仍无键盘也解除（外接
+   * 键盘/焦点被抢）。blur 立即解除（收起沿由 streak 接管，已验证同步）。
+   * 仅 Android（startAndroidImePolling #ifdef 内置位），iOS/鸿蒙不触达。
+   */
+  private kbRiseArmed = false;
+
+  private kbRiseStableTicks = 0;
+
+  stopAndroidImePolling(): void {
+    if (this.androidImePollTimer != 0) {
+      clearTimeout(this.androidImePollTimer);
+      this.androidImePollTimer = 0;
+    }
+    if (this.androidImeRafId != 0) {
+      cancelAnimationFrame(this.androidImeRafId);
+      this.androidImeRafId = 0;
+    }
+    // 逐帧同步态随链终止复位（transition 回落 250ms），重启链重新判定
+    this.kbFrameMode.value = false;
+    this.imeReadStreak = 0;
+    this.kbRiseArmed = false;
+    this.kbRiseStableTicks = 0;
+  }
+
+  private pollAndroidImeHeight(): void {
+    this.androidImePollTimer = 0;
+    const height = this.readAndroidImeHeight();
+    const previousHeight = this.keyboardHeight.value;
+    // 与事件回调读数一致时不动（事件正常的机型零开销）；不一致 = 事件丢了，轮询接管；
+    // 升降动画沿的中间回声值拦下（isKbEdgeEcho：升沿矮回声/降沿正回声），终值/归零放行
+    let applied = false;
+    if (height != this.keyboardHeight.value && !this.isKbEdgeEcho(height)) {
+      this.applyKeyboardHeight(height, "event");
+      applied = true;
+    }
+    // 部分机型收起键盘不派发 blur，且键盘高度事件也可能丢失；轮询确认从正高度归零后
+    // 主动断开输入框焦点，避免键盘消失后光标仍闪烁。
+    if (applied && height <= 0 && previousHeight > 0) {
+      this.blurMainChatInputAfterKeyboardClosed();
+    }
+    if (applied) {
+      this.imeReadStreak = this.imeReadStreak + 1;
+    } else {
+      this.imeReadStreak = this.imeReadStreak > 0 ? this.imeReadStreak - 1 : 0;
+    }
+    // 弹起沿武装生命周期：已落地正高度后连稳 3 拍解除（收起沿独立交回 streak 判定）；
+    // 聚焦窗内始终无键盘也解除
+    if (this.kbRiseArmed) {
+      if (height <= 0 && Date.now() - this.kbFocusReqTs >= 600) {
+        this.kbRiseArmed = false;
+      } else if (this.keyboardHeight.value > 0) {
+        if (this.imeReadStreak > 0) {
+          this.kbRiseStableTicks = 0;
+        } else {
+          this.kbRiseStableTicks = this.kbRiseStableTicks + 1;
+          if (this.kbRiseStableTicks >= 3) {
+            this.kbRiseArmed = false;
+          }
+        }
+      }
+    }
+    // 逐帧同步态 = 弹起武装（立即）或连续变化（收起沿，已验证路径）
+    this.kbFrameMode.value = this.kbRiseArmed || this.imeReadStreak >= 2;
+    // 输入坞聚焦 / 展开面板开着 / 键盘 believed 开着（blur 后收起动画中）才持续轮询；
+    // 快节拍走 requestAnimationFrame（与渲染帧/键盘动画帧同源对齐：帧首读 insets，
+    // 让位同帧落地，无 33ms 定时器的相位漂移）——弹起武装/动画进行中（streak>0）或聚焦
+    // 起步窗；稳定态回落 100ms 定时器慢节拍兜底，归零且无聚焦自停
+    if (this.view.composer.inputFocused.value || this.view.composer.expanded.value || this.keyboardHeight.value > 0) {
+      if (this.kbRiseArmed || this.imeReadStreak > 0 || Date.now() - this.kbFocusReqTs < 600) {
+        this.androidImeRafId = requestAnimationFrame((): void => {
+          this.androidImeRafId = 0;
+          this.pollAndroidImeHeight();
+        });
+      } else {
+        this.androidImePollTimer = setTimeout((): void => {
+          this.pollAndroidImeHeight();
+        }, 100);
+      }
+    } else {
+      this.kbFrameMode.value = false;
+      this.imeReadStreak = 0;
+    }
+  }
+
+  startAndroidImePolling(): void {
+    // #ifdef APP-ANDROID
+    this.stopAndroidImePolling();
+    // 弹起沿立即武装：transition 即刻 0ms（首笔真实高度到达直接落地，不等连续变化判定）；
+    // keyboardHeight 保持真实值不预抬。武装解除见 pollAndroidImeHeight（连稳 3 拍/无键盘）
+    this.kbRiseArmed = true;
+    this.kbRiseStableTicks = 0;
+    // 聚焦瞬间先校准：IME 实际未开而残留旧值时清零，避免输入坞跳到上一轮高度
+    if (this.keyboardHeight.value > 0 && this.readAndroidImeHeight() <= 0) {
+      this.applyKeyboardHeight(0, "event");
+    }
+    // 首拍走 rAF：下一渲染帧即捕获 IME insets 动画起步，让位与键盘同拍起步
+    this.androidImeRafId = requestAnimationFrame((): void => {
+      this.androidImeRafId = 0;
+      this.pollAndroidImeHeight();
+    });
+    // #endif
+  }
+
+  /** onShow 让位校准定时器（0=无待执行；仅 Android 使用）。 */
+  androidImeCalibTimer: number = 0;
+
+  /**
+   * Android 从子页返回后的残留让位校准（onShow 调，其余平台空实现）：
+   * 点 @ 键走 hideKeyboard + navigateTo，blur 已停轮询，而收起沿的
+   * onKeyboardHeightChange 在部分机型不派发（见上），keyboardHeight 残留旧值
+   * 会让输入坞下方留出一块「键盘空白」。直读 insets：IME 实际已收则清零让位；
+   * 仍在收起动画（读数 >0）时延迟一拍再校，读数归零即自终止。
+   */
+  calibrateAndroidImeAfterShow(): void {
+    // #ifdef APP-ANDROID
+    // 已聚焦/展开面板时轮询链路接管让位，校准退位（@ 选完返回自动拉键盘场景防双驱）
+    if (this.view.session.pageVisible != true || this.keyboardHeight.value <= 0 || this.view.composer.inputFocused.value || this.view.composer.expanded.value) {
+      return;
+    }
+    if (this.readAndroidImeHeight() <= 0) {
+      this.applyKeyboardHeight(0, "event");
+      return;
+    }
+    if (this.androidImeCalibTimer == 0) {
+      this.androidImeCalibTimer = setTimeout((): void => {
+        this.androidImeCalibTimer = 0;
+        this.calibrateAndroidImeAfterShow();
+      }, 350);
+    }
+    // #endif
+  }
+
+  // #ifdef APP-ANDROID
+  // ===== Android 输入框原生 gravity 垂直居中 =====
+  // 多行 EditText 原生 gravity 默认 top：单行时文字/placeholder/光标都贴控件上沿，
+  // CSS 够不到（placeholder-style 的 line-height 在 App 端也不生效）。textarea 挂在
+  // v-if（语音态/解散态）下会重建原生视图，故 onReady/onShow 与每次聚焦都兜底重设。
+  // 返回是否已生效（原生视图未挂载时拿不到 AppCompatEditText，返回 false 供重试判断）。
+
+  /** Android 盒高贴内容（根除聚焦 placeholder 上跳的瞬态）：框架在聚焦/键盘开合
+   *  链路会把 gravity 异步重置回 top，sweep 按拍纠正之间（≤240ms）top 态肉眼可见
+   *  （2026-10-01 真机 3-5px）。盒高收到与内容等高（slack=0）后 top 与
+   *  CENTER_VERTICAL 渲染同位，重置本身不可见。内容高不猜 CSS（padding/行高到
+   *  原生的映射不透明），量「已布局文本」的真实高：Layout.getHeight() 含行距/
+   *  includeFontPadding 等一切（getLineHeight() 只是理论行高，首版残差跳动即
+   *  两者之差）+ 上下 padding，device px → css px 直存（px 直写免 rpx 往返取整）；
+   *  异常量测（字体未就绪/布局未建等）不落地，维持 rpx 老基线。 */
+  private applyAndroidInputFitHeight(edit: AppCompatEditText): void {
+    const layout: Layout | null = edit.getLayout();
+    if (layout == null) {
+      return;
+    }
+    const fitDevicePx = layout.getHeight() + edit.getPaddingTop() + edit.getPaddingBottom();
+    const fitCssPx = UTSAndroid.devicePX2px(fitDevicePx);
+    // 单行内容合理区间（30px ≈ 行高 22 + 上下 padding 8 的基线 ×0.5~2.5），
+    // 兼容系统字体缩放；出界视为坏量测（基线已 px 化，不再随屏宽放大）
+    const fitBaseCss = this.CHAT_INPUT_LINE_PX + 8;
+    if (fitCssPx >= fitBaseCss * 0.5 && fitCssPx <= fitBaseCss * 2.5 && Math.abs(fitCssPx - this.androidInputFitCss.value) >= 0.5) {
+      this.androidInputFitCss.value = fitCssPx;
+      // 模块级回写：下次进页首帧即用贴合高度（见 cachedAndroidInputFitCss 注释）
+      this.cachedAndroidInputFitCss = fitCssPx;
+    }
+  }
+
+  // #endif
+  private centerAndroidInputGravity(): boolean {
+    // #ifdef APP-ANDROID
+    const el = uni.getElementById("chat-input-textarea");
+    if (el == null) {
+      return false;
+    }
+    const host = el.getAndroidView();
+    if (host instanceof AppCompatEditText) {
+      // 只给垂直位：水平回落默认 leading（左），与现有左对齐一致
+      (host as AppCompatEditText).setGravity(Gravity.CENTER_VERTICAL);
+      this.applyAndroidInputFitHeight(host as AppCompatEditText);
+      // 顺带做一次行数/滚动条同步：挂载首拍就把原生垂直滚动条按行数关好
+      // （默认开启会让 ≤4 行换行的增高过渡窗口闪滚动条），草稿多行高度也在此对齐
+      this.syncChatInputLines();
+      return true;
+    }
+    // #endif
+    return false;
+  }
+
+  /** 带重试的 gravity 居中：进页首帧原生视图可能晚于 onReady 挂载（单次调用静默
+   *  空转 → 进页未聚焦时 placeholder 偏上），约 120ms 一拍直至成功、上限约 1s。 */
+  centerAndroidInputGravityWithRetry(tries: number): void {
+    // #ifdef APP-ANDROID
+    if (this.centerAndroidInputGravity()) {
+      return;
+    }
+    if (tries <= 1) {
+      return;
+    }
+    this.view.session.scheduleChatUiTimeout((): void => {
+      this.centerAndroidInputGravityWithRetry(tries - 1);
+    }, 120);
+    // #endif
+  }
+
+  /** 失焦后按拍强制重设 gravity（不「成功即停」）：blur/收键盘链路里框架会把
+   *  gravity 异步重置回 top（真机 2026-09-30：点输入框再点别处，placeholder 复
+   *  偏上），重试版会停在被重置之前，须按拍覆盖收起动画与其后的重置窗口（~1.2s）。
+   *  视图已卸载时逐拍安全空转。 */
+  sweepAndroidInputGravity(times: number): void {
+    // #ifdef APP-ANDROID
+    this.centerAndroidInputGravity();
+    if (times <= 1) {
+      return;
+    }
+    this.view.session.scheduleChatUiTimeout((): void => {
+      this.sweepAndroidInputGravity(times - 1);
+    }, 240);
+    // #endif
+  }
+
+  // 语音态 v-if 卸载 textarea、切回文字态重建：原生 gravity 随重建回默认 top，
+  // 聚焦兜底要等用户点输入框才触发，这里切回即带重试重设（watch 回调先于重渲染，
+  // 首拍多在挂载前，靠重试链兜住）
+  watchInputMethod(): void {
+    watch(this.view.composer.voiceMode, (val: boolean) => {
+      if (!val) {
+        this.centerAndroidInputGravityWithRetry(8);
+      }
+    });
+  }
+
+  /**
+   * 点输入框：聚焦拉起系统键盘。App 端面板不清——飞书式键盘升起覆盖住表情面板，
+   * 面板卸载在键盘高度回调里与让位同帧做；H5 无键盘高度回调，focus 即收互斥面板。
+   * 格式横条（font）与键盘共存：聚焦不清。
+   */
+  handleInputFocus(): void {
+    // Android：textarea 随 v-if 重建后 gravity 回默认 top；聚焦链路框架同样会把
+    // gravity 异步重置回 top（与收起链路同源，2026-10-01 真机：拉起键盘瞬间
+    // placeholder 上跳 = 单次重设落在框架重置之前）——按拍 sweep 盖住开键盘全程
+    this.sweepAndroidInputGravity(6);
+    this.view.composer.inputFocused.value = true;
+    // 聚焦请求记账：降沿回声门的「真重开键盘」判据（晚于 0 落地 = 真升起）
+    this.kbFocusReqTs = Date.now();
+    // Android 兜底：部分机型从子页返回后键盘事件不派发，聚焦期间轮询 IME insets 接管让位
+    this.startAndroidImePolling();
+    // #ifdef APP-IOS || APP-HARMONY
+    // 微信式预抬：聚焦瞬间用上次真实键盘高度先行让位（与键盘动画同帧起步），真值回调
+    // 到达即校正；500ms 无任何真值则看门狗回落（外接键盘/焦点被抢防幽灵让位）
+    if (this.keyboardHeight.value <= 0 && this.kbLastHCache > 0) {
+      this.applyKeyboardHeight(this.kbLastHCache, "predict");
+      this.armKbWatchdog();
+    }
+    // #endif
+    // #ifdef H5 || WEB
+    if (this.view.composer.panelMode.value == "emoji" || this.view.composer.panelMode.value == "plus") {
+      this.view.composer.panelMode.value = "";
+    }
+    // #endif
+  }
+
+  /** 失焦（键盘收起）：复位聚焦态与 focus 驱动位，Aa 键才能再次拉起键盘。 */
+  handleInputBlur(): void {
+    this.view.composer.inputFocused.value = false;
+    this.view.composer.focusRequest.value = false;
+    // blur 即宣告降沿：解除升沿方向标记（kbPrevLanded 对齐当前值），放行收起动画的
+    // 下降中间值追逐——否则快速点输入框又立刻失焦时，回声门会把下降值拦到 800ms 窗
+    // 过期，坞悬空（键盘已收、让位还挂着）
+    this.kbPrevLanded = this.keyboardHeight.value;
+    // 弹起武装同步解除：收起沿由 streak 判定接管（已验证同步的独立链路）
+    this.kbRiseArmed = false;
+    // #ifdef APP-IOS
+    // iOS blur 必收键盘：预测性先落 0 让让位下落与收起动画同步起步，事件到达幂等确认
+    if (this.keyboardHeight.value > 0) {
+      this.applyKeyboardHeight(0, "predict");
+    }
+    // #endif
+    // Android：blur/收键盘链路框架会把 gravity 异步重置回 top（点输入框再点别处
+    // placeholder 复偏上），按拍强制重设盖住重置窗口；鸿蒙走 CSS padding 不受影响
+    this.sweepAndroidInputGravity(6);
+    // 键盘还 believed 开着（收起动画中）不立停轮询：部分机型收起沿事件不派发，
+    // 轮询直读 insets 归零是唯一清让位的链路；轮询条件含 keyboardHeight>0，
+    // 归零后下一拍自停；键盘已收（height=0）则照常立停
+    if (this.keyboardHeight.value <= 0) {
+      this.stopAndroidImePolling();
+    }
+  }
+
+  /**
+   * 收输入坞（面板/键盘一起收）：面板清空 + 键盘预测落 0 + hideKeyboard（幂等，
+   * 任意路径可重入）。展开面板（expanded）开着时消息区在其蒙层之下收不到触摸，
+   * 防御性跳过（那条路径收起走 closeExpandSheet）。
+   */
+  dismissInputLift(): void {
+    if (this.view.composer.expanded.value) {
+      return;
+    }
+    // 预测性先落 0（让位下落与键盘收起同步起步），事件/轮询到达幂等确认
+    if (this.view.composer.panelMode.value.length > 0) {
+      this.view.composer.panelMode.value = "";
+    }
+    if (this.keyboardHeight.value > 0) {
+      this.applyKeyboardHeight(0, "predict");
+    }
+    uni.hideKeyboard({ complete: () => {} });
+  }
+}

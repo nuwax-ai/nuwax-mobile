@@ -1,0 +1,1350 @@
+import { computed, ref, watch } from "vue";
+import { ImMember } from "../chat-view-model/message-types";
+import { readBool, readNumber, readString } from "../chat-view-model/message-record";
+import { SUCCESS_CODE } from "@/constants/codes.constants";
+import { apiUserInfo } from "@/servers/account";
+import { cacheDefaultAgentName } from "@/utils/tenantAgentConfig";
+import { clearChatGroupMemberCount, setChatGroupMemberCount } from "@/utils/chatGroupMeta";
+import { apiImContacts, apiImConvDetail, apiImConvMembersAll, apiImWhoami, IM_AT_PICK_EVENT, IM_CHAT_JUMP_EVENT, IM_PEER_REMARK_EVENT } from "@/servers/im";
+import { chatCustomLinksConvId, loadChatLinks, releaseChatTabsForToken, unbindChatTabsContext } from "@/utils/im/chatTabsStore";
+import { bindChatMuteState, chatMyMuteEnd, resetChatMuteState } from "@/utils/im/chatMuteState";
+import { apiResCode, apiResData } from "@/utils/apiResponse";
+import eventBus from "@/utils/eventBus";
+import { IM_MEETING_CHANGED_EVENT } from "@/servers/imMeeting";
+import { getImSessionStamp, IM_SESSION_CLEARED } from "@/utils/im/imSessionScope";
+import { getChatDraft, getChatDraftMedia, rememberChatDraftConversation } from "@/utils/im/chatDrafts";
+import { ChatStagedMedia as StagedImage } from "@/utils/im/chatStagedMedia";
+import { isAppInBackground } from "@/utils/appLifecycle";
+import { EVENT_TYPE } from "@/constants/event.constants";
+import { getCachedMyInfo, setCachedMyInfo } from "@/utils/im/myInfoCache";
+import { getMyUserIdSync } from "@/utils/imNoticeBar";
+import { getCachedConvMembers, setCachedConvMembers } from "@/utils/im/convMembersCache";
+import { getCachedContactRemarks, setCachedContactRemarks } from "@/utils/im/contactRemarkCache";
+import { generateUUID } from "@/utils/common";
+import { setAiContentHintVisible } from "@/utils/chatAiHint.uts";
+import { setChatNewMsgTipCount, setChatNewMsgTipJumpHandler, clearChatNewMsgTipJumpHandler } from "@/utils/chatNewMsgTip.uts";
+import { setChatVideoFullscreen, exitChatVideoFullscreenOnBack } from "@/utils/chatVideoControl.uts";
+// #ifdef APP-ANDROID
+import { cancelAndroidChatVideoInlineLayout } from "@/utils/androidChatVideoLayout.uts";
+// #endif
+import { VOIP_AUDIO_CLAIM } from "@/features/voip/audioFocus";
+// #ifdef H5 || WEB
+import { observeChatInputPaste } from "@/utils/webClipboardImage.uts";
+// #endif
+import type { ChatViewRuntime } from "./chat-view-runtime";
+
+/** 页面生命周期与会话身份。两个宿主共用此实例。 */
+export class ChatSession {
+  private readonly view: ChatViewRuntime;
+
+  constructor(view: ChatViewRuntime) {
+    this.view = view;
+  }
+
+  // ===== 页面入参（由消息列表携带） =====
+  readonly convId = ref<string>("");
+
+  readonly convType = ref<number>(1);
+
+  /** 群式会话：2=群聊 4=团队（空间会话，enter 进入）——群信息入口/发送者名/@提及按同一套渲染。 */
+  readonly isGroupLike = computed((): boolean => {
+    return this.convType.value == 2 || this.convType.value == 4;
+  });
+
+  readonly titleName = ref<string>("");
+
+  /** 顶部标题是否由入口参数给定（列表 / 搜索 / 智联录等入口都会带 name）。
+   *  false = 推送点击进来（云函数 payload 只带 convId/convType，没有 name/avatar）：
+   *  先落「会话」占位，进页后由 loadConvInfo 用会话详情回填（见该函数内标题兜底）。 */
+  private titleFromEntry = false;
+
+  readonly peerAvatar = ref<string>("");
+
+  /** 单聊对端 userId（convDetail.peerUserId 回填，int64 存字符串）：识别智能体单聊用。 */
+  readonly peerUserIdFromDetail = ref<string>("");
+
+  /** 智能体会话详情可能同时返回 agentId（平台原生 id，仅用于名称缓存）。 */
+  private readonly agentIdFromDetail = ref<number>(0);
+
+  /** 会话资料库空间 id（convDetail.spaceId 回填，int64 存字符串；空/0=还没有空间，
+   *  点开资料库时再走 ensureSpace 懒建）。 */
+  readonly convSpaceId = ref<string>("");
+
+  /** 群聊成员数（convDetail.memberCount 回填，0=不显示副标题）。
+   *  组件 chat-group-meta 零绑定，读 utils/chatGroupMeta 的模块级 ref。 */
+  private readonly groupMemberCount = ref<number>(0);
+
+  /** 把本页群人数同步给标题副标题（单聊/未齐料一律写 0，隐藏）。 */
+  private applyGroupMemberCount(): void {
+    setChatGroupMemberCount(this.isGroupLike.value ? this.groupMemberCount.value : 0);
+  }
+
+  // ===== 群聊发送者备注名（联系人备注覆写 senderName 快照） =====
+  /** senderId → remark（只收设了备注的联系人）：群聊消息行昵称优先取它——senderName
+   *  是发送时刻昵称快照、不含我方备注；无备注回落快照（保住「历史消息显示当时名字」
+   *  的快照语义）。非响应式 Map + tick 版本号驱动。 */
+  contactRemarks = new Map<string, string>();
+
+  /** 索引就绪/变更版本号：Android 模板方法绑定不收集方法体内依赖（本页 readInfoTick
+   *  同款配方），groupSenderName(msg, contactRemarkTick) 靠尾参变化触发已渲染行重渲。 */
+  readonly contactRemarkTick = ref<number>(0);
+
+  // #ifdef H5 || WEB
+  private disposeWebPasteObserver: (() => void) | null = null;
+
+  // #endif
+  pageVisible = false;
+
+  pageDisposed = false;
+
+  private chatInitialized = false;
+
+  private chatReady = false;
+
+  readonly pageSessionStamp = getImSessionStamp();
+
+  isChatCurrent(): boolean {
+    return !this.pageDisposed && this.pageSessionStamp == getImSessionStamp();
+  }
+
+  private readonly chatUiTimeouts = new Set<number>();
+
+  scheduleChatUiTimeout(callback: () => void, delay: number): number {
+    if (!this.isChatCurrent()) return 0;
+    let timer = 0;
+    timer = setTimeout((): void => {
+      this.chatUiTimeouts.delete(timer);
+      if (this.isChatCurrent()) callback();
+    }, delay);
+    this.chatUiTimeouts.add(timer);
+    return timer;
+  }
+
+  cancelChatUiTimeout(timer: number): void {
+    if (timer == 0) return;
+    clearTimeout(timer);
+    this.chatUiTimeouts.delete(timer);
+  }
+
+  cancelChatUiTimeouts(): void {
+    this.chatUiTimeouts.forEach((timer: number): void => { clearTimeout(timer); });
+    this.chatUiTimeouts.clear();
+  }
+
+  isChatActive(): boolean {
+    return this.isChatCurrent() && this.pageVisible && !isAppInBackground();
+  }
+
+  // ===== 当前用户（区分我方/对方消息） =====
+  readonly myUserId = ref<string>("");
+
+  readonly myDisplayName = ref<string>("");
+
+  readonly myAvatar = ref<string>("");
+
+  readonly myAvatarFailed = ref<boolean>(false);
+
+  // ===== @提及（提及高亮 / 发送反扫的数据源；选择交互已独立成 at-select 页）=====
+  readonly members = ref<ImMember[]>([]);
+
+  private membersLoaded = false;
+
+  /** 成员表版本号：成员晚到/缓存重同步时驱动撤回行署名等模板方法绑定重估（contactRemarkTick 同款）。 */
+  readonly membersTick = ref<number>(0);
+
+  /** 对端是否智能体（仅单聊有意义，对齐 PC DEV-311 需求⑪ hiddenInAgentP2p）：单聊且
+      对端 userId 在联系人（members 单聊来源=apiImContacts）里命中 subjectType!=1。
+      ★fail-open 宁多显不误藏——对端不在联系人（未互加/数据未就绪）时按普通单聊显示
+      页签，误藏会让真单聊丢资料库；点开由服务端 ensureSpace 权威拦截（IM_90001
+      不可重试），两层判据同源不冲突。 */
+  readonly isAgentP2p = computed((): boolean => {
+    if (this.convType.value != 1 || this.peerUserIdFromDetail.value.length == 0) {
+      return false;
+    }
+    const list = this.members.value;
+    for (let i = 0; i < list.length; i++) {
+      if (list[i].userId == this.peerUserIdFromDetail.value) {
+        return list[i].subjectType != 1;
+      }
+    }
+    return false;
+  });
+
+  // 合规提示（chat-ai-hint 组件）显隐：模板零绑定，状态经模块级 ref 传递。
+  // ★不要改回模板内 v-if——本页渲染 lambda 捕获参数已顶 255 上限，多一个符号即
+  //   Android VerifyError 整页加载失败（详见 utils/chatAiHint.uts 顶部说明）。
+  //
+  // 判据 =「入口带来的 peerSubject」OR「联系人齐料后的 isAgentP2p」，任一为真即显示：
+  // peerSubject 是列表/智联录同步算好的权威值；而 isAgentP2p 依赖对端出现在联系人列表
+  // （status=1）里——智能体常常不在，异步判定会把它判成 false。单用 isAgentP2p 回填会
+  // 把入口的权威判定反向清掉（返回本页后提示消失），故只做 OR，绝不因 isAgentP2p=false 清
+  // 真值；只有两者都为假才会写 false（缺参入口的常态，异步翻真后再补显示）。
+  private peerSubjectSaysAgent = false;
+
+  /** 按本页判据重写模块级 ref（幂等；写着「本页当前该不该显示」）。 */
+  private applyAiContentHint(): void {
+    setAiContentHintVisible(this.peerSubjectSaysAgent || this.isAgentP2p.value);
+  }
+
+  /** 通话入口的「对端是智能体」判据：与合规提示 / 顶栏按钮档位同源——入口带来的
+   *  peerSubject、联系人反查 isAgentP2p、会话详情 agentId 任一命中即算。
+   *  ★PC 端只有联系人反查一路（fail-open）；移动端入口带来的 peerSubject 是列表/智联录
+   *  同步算好的权威值，且智能体常常不在通讯录里，单用 isAgentP2p 会把智能体会话漏判成
+   *  普通单聊、把「视频通话」放出去（代理侧没有视频，拨过去只会是永远没画面的通话）。 */
+  isAgentPeerConversation(): boolean {
+    if (this.convType.value != 1) {
+      return false;
+    }
+    return this.peerSubjectSaysAgent || this.isAgentP2p.value || this.agentIdFromDetail.value > 0;
+  }
+
+  // 不加 immediate：首帧值由 onLoad 写（首帧前），这里只管「齐料后翻真」的补齐。
+  // ★回调保留 on 形参（不用零参 lambda）：零参 lambda 在 UTS 侧匹配不上一参回调。
+  watchAgentPeer(): void {
+    watch(this.isAgentP2p, (on: boolean) => {
+      this.applyAiContentHint();
+    });
+  }
+
+  /** 系统通知会话：后端 SYSTEM(type=3)，或单聊且对端为服务端合成主体 1999999999999
+   *  （message-content SYSTEM_NOTIFY_SUBJECT_ID 同值，DEV-197-b 实际形态）——通知会话
+   *  没有资料库（后端 ensureSpace 对系统会话/合成主体拒建，IM_90001），页签不显示。 */
+  readonly isSystemConvLike = computed((): boolean => {
+    if (this.convType.value == 3) {
+      return true;
+    }
+    return this.convType.value == 1 && this.peerUserIdFromDetail.value == "1999999999999";
+  });
+
+  /** 自环会话（单聊且对端就是我自己）：智联录「我自己」置顶行点进来的「我与自己」
+   *  会话。对齐 PC DEV-323 ③b 的 isSelfConv——用户口径「隐藏与我自己对话里的
+   *  『资料库』」（后端也不为自环会话懒建 DM 空间，点开必然无内容）。
+   *  ★与 isAgentP2p 正交、不是它的特例：那个判「对端主体类型」，这个判「对端是我」
+   *     ——两个问题可以在不同会话上各自为真，别再合并。
+   *  ★myUserId 未就绪时同步回落 getMyUserIdSync（storage 水合，不发请求）：
+   *    详情回程早于 apiUserInfo 的间隙帧不能把页签先画出来；两边都空 =
+   *    fail-open 按普通单聊显示，不误藏。 */
+  private readonly isSelfP2p = computed((): boolean => {
+    if (this.convType.value != 1 || this.peerUserIdFromDetail.value.length == 0) {
+      return false;
+    }
+    const uid = this.myUserId.value.length > 0 ? this.myUserId.value : getMyUserIdSync();
+    return uid.length > 0 && this.peerUserIdFromDetail.value == uid;
+  });
+
+  /** header 右上角按钮档位（沿用原符号，模板不再新增捕获）：
+   *  0 系统通知：不出「...」也不出待办，ghost 占位保标题居中；
+   *  1 个人单聊（含与自己）：只出「...」进资料页；
+   *  2 群/团队，或智能体单聊：待办 +「...」。
+   *  智能体：入口 peerSubject、联系人主体类型、会话详情 agentId 任一命中即可。 */
+  readonly showHeaderMore = computed((): number => {
+    if (this.isGroupLike.value) {
+      return 2;
+    }
+    if (this.convType.value != 1 || this.isSystemConvLike.value) {
+      return 0;
+    }
+    if (this.peerSubjectSaysAgent || this.isAgentP2p.value || this.agentIdFromDetail.value > 0) {
+      return 2;
+    }
+    return 1;
+  });
+
+  /** 单聊智能体判定是否齐料（详情 peerUserId 与联系人都已回程，成败皆算）：资料库页签
+      在此之前不渲染——否则智能体单聊进页页签先按「非智能体」显示、数据到位再隐藏，
+      先显后隐闪动。群式会话无此判定，页签立即可见。 */
+  private readonly p2pAgentCheckSettled = ref<boolean>(false);
+
+  private p2pAgentCheckPending = 2;
+
+  private settleP2pAgentCheck(): void {
+    this.p2pAgentCheckPending = this.p2pAgentCheckPending - 1;
+    if (this.p2pAgentCheckPending <= 0) {
+      this.p2pAgentCheckSettled.value = true;
+      // 合规提示：缺 peerSubject 的入口在此补齐（有 peerSubject 的按 OR 保持，不会被清）。
+      this.applyAiContentHint();
+    }
+  }
+
+  /** 资料库页签可见性：群式=立即可见；智能体单聊/系统通知/自环单聊=不显示；普通单聊=
+      等判定齐料（判定依赖异步请求，期间隐藏——齐料后普通单聊出现、另三类永不出现，
+      不闪；系统/自环判定同理：对端 id 要等详情回程，正好落在齐料之后）。 */
+  readonly showLibraryTab = computed((): boolean => {
+    if (this.isGroupLike.value) {
+      return true;
+    }
+    if (this.isAgentP2p.value || this.isSystemConvLike.value || this.isSelfP2p.value) {
+      return false;
+    }
+    return this.p2pAgentCheckSettled.value;
+  });
+
+  /** 已上报的已读水位（单调递增，避免重复上报）。 */
+
+  // ===== 群禁言：我此刻能不能发言（对齐 PC nuwax-im-web DEV-313 需求5） =====
+
+  /** 到期重算刻度：只在「我的禁言恰好到期」那一刻写一次（不是每秒 → 不整页重渲）。 */
+  readonly muteTick = ref<number>(Date.now());
+
+  /** 我的禁言到期定时器（null = 没在等）。 */
+  private muteExpiryTimer: number | null = null;
+
+  /**
+   * 群已解散（convDetail.status=2）：输入区折叠为「该群已解散」，禁发消息（权威校验在服务端 IM_20105）。
+   * ★声明必须排在本段之前：rejectIfMuted 要用它（UTS 不提升声明，前向引用报 error18）。
+   */
+  readonly convDisbanded = ref<boolean>(false);
+
+  /**
+   * 排「到期自动解锁」。
+   *
+   * ★到点那一刻**没有任何数据变化**来推动重渲：不主动排的话，被禁 10 分钟的人
+   *   在第 10 分 01 秒依然打不出字（只能重进会话），而他会认定「禁言没解除」。
+   * ★分段排（每次最多 1 小时）：服务端禁言上限 30 天，而 setTimeout 的延迟上限约
+   *   24.8 天，一次排到底会在超长时长上被运行时夹成「立刻触发」。
+   */
+  private scheduleMuteExpiry(): void {
+    const pending = this.muteExpiryTimer;
+    if (pending != null) {
+      clearTimeout(pending);
+      this.muteExpiryTimer = null;
+    }
+    const remain = chatMyMuteEnd.value - Date.now();
+    if (remain <= 0) {
+      // 已到期 / 本来没禁言：把刻度推到现在，让 composerLocked 立刻按真实时间重算
+      this.muteTick.value = Date.now();
+      return;
+    }
+    const wait = remain > 3600000 ? 3600000 : remain + 50;
+    this.muteExpiryTimer = setTimeout((): void => {
+      this.muteExpiryTimer = null;
+      this.scheduleMuteExpiry();
+    }, wait);
+  }
+
+  // ===== 会话能力（长按菜单显隐 / 已读 icon 门控；权限权威永远在服务端，这里只做入口 UX） =====
+  /** 我的角色：1=普通成员 2=管理员 3=群主（convDetail.myRole；管理权限 = >=2）。 */
+  readonly myRole = ref<number>(1);
+
+  /** 群设置：允许普通成员置顶消息（缺省 true；群主/管理员不受限，p2p 无此约束）。 */
+  allowMemberPin = true;
+
+  /** 群设置：已读回执开关（关闭 ⇒ 我发的消息不渲染已读 icon；单聊无此开关恒显示）。 */
+  readonly readReceiptOn = ref<boolean>(true);
+
+  /** 撤回时限秒数（whoami.revokeWindowSec 下发，缺省 24h）。 */
+  revokeWindowSec = 86400;
+
+  private isHexChar(charValue: string): boolean {
+    return "0123456789abcdefABCDEF".indexOf(charValue) >= 0;
+  }
+
+  /** decodeURIComponent 在 Android UTS 会把非法 % 转义抛成 Java IllegalArgumentException，
+   *  该异常不能稳定被 JS catch 截住。路由层可能已经解码过一次，因此调用前逐字符确认
+   *  每个 % 后都有两个十六进制字符；不合法说明已经是明文，直接返回。 */
+  private hasValidPercentEncoding(value: string): boolean {
+    let index = 0;
+    while (index < value.length) {
+      if (value.charAt(index) != "%") {
+        index += 1;
+        continue;
+      }
+      if (index + 2 >= value.length) return false;
+      if (!this.isHexChar(value.charAt(index + 1)) || !this.isHexChar(value.charAt(index + 2))) return false;
+      index += 3;
+    }
+    return true;
+  }
+
+  /** URL 入参读取（列表页 encodeURIComponent 写入；路由层已解码时直接使用明文）。 */
+  private readOption(options: any | null, key: string): string {
+    if (options == null) {
+      return "";
+    }
+    const obj = options as UTSJSONObject;
+    const raw = obj[key];
+    if (raw == null) {
+      return "";
+    }
+    const value = `${raw}`;
+    if (value.indexOf("%") < 0 || !this.hasValidPercentEncoding(value)) {
+      return value;
+    }
+    try {
+      const decoded = decodeURIComponent(value);
+      return decoded != null ? decoded : value;
+    } catch (_e) {
+      return value;
+    }
+  }
+
+  /**
+   * 拉通讯录建备注索引（仅群聊/团队：单聊不显示发送者昵称，标题已走
+   * IM_PEER_REMARK_EVENT 即时更新）。先同步回填模块缓存（消息页刷新联系人时会写，
+   * 命中则首帧即备注名，免二次换名），再静默拉取整表替换——值未变时 diff 无可见
+   * 变化，仅一轮轻量重渲。失败完全静默（保留缓存/快照名渲染，下次 onShow 再试）。
+   */
+  private async loadContactRemarks(): Promise<void> {
+    if (this.isGroupLike.value != true || this.convId.value.length == 0) {
+      return;
+    }
+    const cached = getCachedContactRemarks();
+    if (cached != null && cached.size > 0 && this.contactRemarks.size == 0) {
+      this.contactRemarks = cached;
+      this.contactRemarkTick.value += 1;
+    }
+    try {
+      const res = await apiImContacts();
+      if (!this.isChatCurrent()) return;
+      if (apiResCode(res) != SUCCESS_CODE) {
+        return;
+      }
+      const dataRaw = apiResData<any>(res);
+      const dataObj = dataRaw != null ? (dataRaw as UTSJSONObject) : null;
+      const itemsRaw = dataObj == null ? null : dataObj["items"];
+      if (itemsRaw == null) {
+        return;
+      }
+      const items = itemsRaw as UTSJSONObject[];
+      const fresh = new Map<string, string>();
+      for (let i = 0; i < items.length; i++) {
+        // 只收正式联系人（status=1）且设了备注的：申请流转中无备注语义；★存纯备注
+        // 而非 displayName（备注>昵称>账号 合并值）——无备注联系人的昵称会盖过
+        // 群页的群卡片，破坏「备注 > 群卡片 > 昵称」优先级（缓存模块注释同因）
+        if (readNumber(items[i], "status", 1) != 1) {
+          continue;
+        }
+        const uid = readString(items[i], "userId");
+        const remark = readString(items[i], "remark");
+        if (uid.length > 0 && remark.length > 0) {
+          fresh.set(uid, remark);
+        }
+      }
+      if (fresh.size == 0) {
+        return;
+      }
+      setCachedContactRemarks(fresh);
+      this.contactRemarks = fresh;
+      this.contactRemarkTick.value += 1;
+    } catch (_error) {
+      // 静默：保留缓存/快照名
+    }
+  }
+
+  // ===== @提及（面板 / 插入 / 发送反扫） =====
+
+  /** ConversationMemberDto → @ 成员行（token=群卡片>平台昵称>占位，不含备注——
+   *  与 at-select 同口径；userId 空返回 null）。loadMembers/缓存重同步共用。 */
+  private parseImMember(record: UTSJSONObject): ImMember | null {
+    const m = new ImMember();
+    m.userId = readString(record, "userId");
+    if (m.userId.length == 0) {
+      return null;
+    }
+    m.name = readString(record, "name");
+    m.nickName = readString(record, "nickName");
+    m.avatar = readString(record, "avatar");
+    m.token = m.nickName.length > 0
+      ? m.nickName
+      : m.name.length > 0
+        ? m.name
+        : `用户${m.userId}`;
+    return m;
+  }
+
+  /**
+   * @面板数据源加载（提及反扫/高亮同依据）：群聊/团队拉会话成员，单聊拉联系人
+   * （@ 某人，飞书式；displayName 服务端已按备注>昵称>账号算好直接做 token）。
+   * 群聊缓存优先（@ 两入口一份数据；群成员页全量到账也会回写保鲜）。失败静默：
+   * 面板显示空态可重试。
+   */
+  async loadMembers(): Promise<void> {
+    if (this.convId.value.length == 0 || this.membersLoaded) {
+      return;
+    }
+    try {
+      const out: ImMember[] = [];
+      if (this.isGroupLike.value) {
+        const cachedRecords = getCachedConvMembers(this.convId.value);
+        let records: UTSJSONObject[] | null = cachedRecords;
+        if (records == null) {
+          records = await apiImConvMembersAll(this.convId.value);
+      if (!this.isChatCurrent()) return;
+          if (records != null) {
+            setCachedConvMembers(this.convId.value, records);
+          }
+        }
+        if (records == null) {
+          return;
+        }
+        for (let i = 0; i < records.length; i++) {
+          const m = this.parseImMember(records[i]);
+          if (m != null) {
+            out.push(m);
+          }
+        }
+      } else {
+        // 单聊：@ 某人 → 联系人（status=1 已互为联系人，申请中的不进面板）
+        const res = await apiImContacts();
+      if (!this.isChatCurrent()) return;
+        if (apiResCode(res) != SUCCESS_CODE) {
+          return;
+        }
+        const dataRaw = apiResData<any>(res);
+        const dataObj = dataRaw != null ? (dataRaw as UTSJSONObject) : null;
+        if (dataObj == null) {
+          return;
+        }
+        const itemsRaw = dataObj["items"];
+        if (itemsRaw != null) {
+          const items = itemsRaw as UTSJSONObject[];
+          for (let i = 0; i < items.length; i++) {
+            const m = new ImMember();
+            m.userId = readString(items[i], "userId");
+            m.token = readString(items[i], "displayName");
+            m.avatar = readString(items[i], "avatar");
+            // 主体类型随联系人带回（1=人，其余=智能体）：资料库页签按对端是否智能体显隐
+            m.subjectType = readNumber(items[i], "subjectType", 1);
+            if (readNumber(items[i], "status", 1) == 1 && m.userId.length > 0 && m.token.length > 0) {
+              out.push(m);
+            }
+          }
+        }
+      }
+      this.members.value = out;
+      this.membersLoaded = true;
+      this.membersTick.value += 1;
+      // 已渲染消息的 @提及高亮依赖成员 token，补扫一次
+      this.view.presentation.rebuildRichAll();
+    } catch (_error) {
+      // 静默：面板空态可再点开重试
+    }
+  }
+
+  /** 群聊返回时从全量成员缓存零请求重同步 @ 数据源：群设置/群成员页的加删人、
+   *  改名片等操作已把缓存刷新（回写新快照）或失效，回到本页时对齐到最新快照——
+   *  本表是引用@/长按头像@/发送提及反扫的依据，进页拉一次不再刷新是旧行为，这里
+   *  借缓存补上。缓存未命中（被失效）保持原表，@ 选择页自会重拉并回写。 */
+  private resyncMembersFromCache(): void {
+    if (this.membersLoaded != true || this.convId.value.length == 0) {
+      return;
+    }
+    const records = getCachedConvMembers(this.convId.value);
+    if (records == null) {
+      return;
+    }
+    const out: ImMember[] = [];
+    for (let i = 0; i < records.length; i++) {
+      const m = this.parseImMember(records[i]);
+      if (m != null) {
+        out.push(m);
+      }
+    }
+    if (out.length > 0) {
+      this.members.value = out;
+      this.membersTick.value += 1;
+      // 提及高亮 token 可能随新快照变化（改名片），补扫一次
+      this.view.presentation.rebuildRichAll();
+    }
+  }
+
+  // ===== 会话能力加载（convDetail / pins / whoami；失败静默保留默认值） =====
+
+  /** 拉会话详情：群聊取 myRole 与治理开关（键缺省/null = 不限制）；单聊取对端 userId
+   *  （识别智能体单聊）——两类会话都取 spaceId（已绑资料库空间的会话点开零网络）。
+   *
+   *  forceTitle：从子页返回（群设置改过群名）时要**覆盖入口快照**的标题。
+   *  默认 false —— 列表/搜索入口带过来的名字是"当时的快照"，进页不重拉覆盖，
+   *  否则群名一改，历史入口的标题会与本页不一致（老行为保留）。
+   *  但用户改完群名回到本页，看到的仍是旧名 = 明显 bug，所以 onShow 显式传 true。 */
+  async loadConvInfo(forceTitle: boolean = false): Promise<void> {
+    if (this.convId.value.length == 0) {
+      return;
+    }
+    try {
+      const res = await apiImConvDetail(this.convId.value);
+      if (!this.isChatCurrent()) return;
+      if (apiResCode(res) == SUCCESS_CODE) {
+        const dataRaw = apiResData<any>(res);
+        const dataObj = dataRaw != null ? (dataRaw as UTSJSONObject) : null;
+        if (dataObj != null) {
+          // 单聊对端/空间 id：int64 存字符串（peerUserId 供智能体判定，spaceId 供资料库直开）
+          this.peerUserIdFromDetail.value = readString(dataObj, "peerUserId");
+          const detailAgentId = readNumber(dataObj, "agentId", 0);
+          if (detailAgentId > 0) this.agentIdFromDetail.value = detailAgentId;
+          // 智能体会话名称回写缓存：伙伴页下拉提示语「进入{name}会话」用
+          //（首次下拉只有 agentId 没有名字，建会话/会话详情回包后才补上）
+          if (this.peerSubjectSaysAgent || this.isAgentP2p.value) {
+            const agentForName = this.agentIdFromDetail.value > 0 ? this.agentIdFromDetail.value : parseInt(this.peerUserIdFromDetail.value, 10);
+            if (!isNaN(agentForName) && agentForName > 0) {
+              cacheDefaultAgentName(agentForName, readString(dataObj, "peerName"));
+            }
+          }
+          // 标题兜底（推送点击入口没带 name）：用会话详情回填，否则顶部一直显示「会话」。
+          // 群聊=群名 name；单聊=我方备注 > 对端昵称 peerName（详情 name 对单聊为空）。
+          // ★只在入口没给名时动手，列表/搜索等入口的标题（含当时快照）不被覆盖；
+          //   例外是 forceTitle（子页返回，群名可能刚被改过，见函数注释）。
+          if (!this.titleFromEntry || forceTitle) {
+            let resolvedTitle = "";
+            if (this.isGroupLike.value) {
+              resolvedTitle = readString(dataObj, "name");
+            } else {
+              const remarkMap = getCachedContactRemarks();
+              const peerUid = this.peerUserIdFromDetail.value;
+              if (remarkMap != null && peerUid.length > 0) {
+                const remark = remarkMap.get(peerUid);
+                if (remark != null && remark.length > 0) {
+                  resolvedTitle = remark;
+                }
+              }
+              if (resolvedTitle.length == 0) {
+                const peerName = readString(dataObj, "peerName");
+                resolvedTitle = peerName.length > 0 ? peerName : readString(dataObj, "name");
+              }
+            }
+            if (resolvedTitle.length > 0) {
+              this.titleName.value = resolvedTitle;
+              this.titleFromEntry = true;
+            }
+          }
+          const spaceRaw = readString(dataObj, "spaceId");
+          this.convSpaceId.value = spaceRaw == "0" ? "" : spaceRaw;
+          if (this.isGroupLike.value) {
+            this.myRole.value = readNumber(dataObj, "myRole", 1);
+            // 标题下副标题「群聊 · N 人」：会话详情回程即刷新
+            this.groupMemberCount.value = readNumber(dataObj, "memberCount", 0);
+            this.applyGroupMemberCount();
+            // status：1=正常 2=已解散（服务端软状态，成员查询仍返回但带 status=2）
+            this.convDisbanded.value = readNumber(dataObj, "status", 1) == 2;
+            const pinRaw = dataObj["allowMemberPin"];
+            this.allowMemberPin = pinRaw == null ? true : `${pinRaw}` == "true";
+            const receiptRaw = dataObj["readReceiptOn"];
+            this.readReceiptOn.value = receiptRaw == null ? true : `${receiptRaw}` == "true";
+            // 禁言（对齐 PC DEV-313）：全员开关 + 我的到期时刻（详情里都有，
+            // 见 ImConversationDtoAssembler.assemble 的 muteAll / muteEndTime）。
+            // ★覆盖写不做合并：详情是权威快照；6000 帧只是"通知"，收到后靠 onShow 重拉。
+            bindChatMuteState(
+              this.convId.value,
+              readBool(dataObj, "muteAll"),
+              readNumber(dataObj, "muteEndTime", 0),
+              this.myRole.value,
+            );
+            // 排一次「到期自动解锁」（个人禁言才有确定的到期时刻）
+            this.scheduleMuteExpiry();
+          }
+        }
+      }
+    } catch (_error) {
+      // 静默：拿不到就按默认能力渲染，服务端仍兜底校验权限
+    }
+  }
+
+  /** 拉撤回时限（whoami.revokeWindowSec；失败保留默认 24h）。 */
+  private async loadRevokeWindow(): Promise<void> {
+    try {
+      const res = await apiImWhoami();
+      if (!this.isChatCurrent()) return;
+      if (apiResCode(res) == SUCCESS_CODE) {
+        const dataRaw = apiResData<any>(res);
+        const dataObj = dataRaw != null ? (dataRaw as UTSJSONObject) : null;
+        if (dataObj != null) {
+          const windowSec = readNumber(dataObj, "revokeWindowSec", 0);
+          if (windowSec > 0) {
+            this.revokeWindowSec = windowSec;
+          }
+        }
+      }
+    } catch (_error) {
+      // 静默：保留默认窗口
+    }
+  }
+
+  /** 当前用户信息：区分我方/对方消息 + 我方头像昵称（IM senderId 即平台用户 id）。 */
+  private async loadMyInfo(): Promise<void> {
+    // ★先同步回填上次拉取的用户信息（会话戳失效，不串账号）：首屏消息缓存免网络
+    //   立即渲染，若 myUserId 仍空，我方消息会先按对方侧渲染、接口返回后再翻到
+    //   右侧（约一个网络往返的用户可感闪动）。resolveChatAvatarUrl 幂等可重复调
+    const cachedInfo = getCachedMyInfo();
+    if (cachedInfo != null && this.myUserId.value.length == 0) {
+      this.myUserId.value = cachedInfo.userId;
+      this.myDisplayName.value = cachedInfo.displayName;
+      this.myAvatar.value = cachedInfo.avatar;
+      this.view.media.resolveChatAvatarUrl(this.myAvatar.value);
+    }
+    try {
+      const res = await apiUserInfo();
+      if (!this.isChatCurrent()) return;
+      if (apiResCode(res) == SUCCESS_CODE) {
+        const dataRaw = apiResData<any>(res);
+        const dataObj = dataRaw != null ? (dataRaw as UTSJSONObject) : null;
+        if (dataObj != null) {
+          this.myUserId.value = readString(dataObj, "id");
+          const nickName = readString(dataObj, "nickName");
+          const userName = readString(dataObj, "userName");
+          this.myDisplayName.value = nickName.length > 0 ? nickName : userName;
+          this.myAvatar.value = readString(dataObj, "avatar");
+          this.view.media.resolveChatAvatarUrl(this.myAvatar.value);
+          setCachedMyInfo(this.myUserId.value, this.myDisplayName.value, this.myAvatar.value);
+        }
+      }
+    } catch (_error) {
+      // 拉取失败时 myUserId 为空：全部按对方侧渲染，不影响收发
+    }
+  }
+
+  /**
+   * 子页改备注通知（im-user-info 发，payload { convId, userId, name }，name 为
+   * 服务端按 备注>昵称>账号 重算的 displayName）。单聊：顶部标题是 onLoad 入参
+   * 快照、返回 onShow 不重拉，这里即时换新。群聊/团队：标题=群名与备注无关，
+   * 但消息行发送者昵称走联系人索引覆写——把索引里该行即时换新并 tick 重渲。
+   * 改自己备注（理论上不可达，服务端联系人域不含自己）忽略。
+   */
+  private readonly onPeerRemarkUpdated = (data: any): void => {
+    const obj = data == null ? null : (data as UTSJSONObject);
+    if (obj == null) {
+      return;
+    }
+    if (readString(obj, "convId") != this.convId.value) {
+      return;
+    }
+    const uid = readString(obj, "userId");
+    if (this.myUserId.value.length > 0 && uid == this.myUserId.value) {
+      return;
+    }
+    const name = readString(obj, "name");
+    if (name.length == 0) {
+      return;
+    }
+    if (this.isGroupLike.value) {
+      // 群聊：改备注 → 索引换新并 tick 重渲消息行；清备注 → 摘除回落快照名
+      const remark = readString(obj, "remark");
+      if (remark.length > 0) {
+        this.contactRemarks.set(uid, remark);
+      } else {
+        this.contactRemarks.delete(uid);
+      }
+      this.contactRemarkTick.value += 1;
+      return;
+    }
+    this.titleName.value = name;
+  };
+
+  private clearChatUiTimers(): void {
+    this.view.timeline.cancelSettle();
+    // 按住说话波形 timer 一并停（页面隐藏/卸载后不再跳动）。★editing 态跨 onHide 存活：
+    // 熄屏/锁屏/切后台回来编辑卡还在（该态无在途 timer，草稿与 PCM 都在页面实例上，
+    // 且编辑卡在 .chat-main 外不受键盘让位影响）；recording/processing 照旧复位——
+    // 手势已断，识别结果晚到经 onLiveResult 仍会重开 editing。仅发语音在途上传不中断
+    // 行照发；voiceAudioSending 防重随 editing 一并保留（上传完成路径自行收口）。
+    this.view.voiceInput.stopVoiceWaveTimer();
+    if (this.view.composer.toolPressedTimer != 0) clearTimeout(this.view.composer.toolPressedTimer);
+    this.view.composer.toolPressedTimer = 0;
+    this.view.composer.toolPressedKey.value = "";
+    if (this.view.voiceInput.voiceStage.value != "editing") {
+      this.view.voiceInput.voiceStage.value = "idle";
+      this.view.voiceInput.recordWillCancel.value = false;
+      this.view.voiceInput.voiceAudioSending.value = false;
+    }
+    this.view.realtime.readReporter.clearTimer();
+    if (this.view.timeline.chatScrollIdleTimer != 0) clearTimeout(this.view.timeline.chatScrollIdleTimer);
+    if (this.view.gestures.pressTouchTimer != 0) clearTimeout(this.view.gestures.pressTouchTimer);
+    if (this.view.gestures.pageTouchResetTimer != 0) clearTimeout(this.view.gestures.pageTouchResetTimer);
+    if (this.view.timeline.jumpLatestCheckTimer != 0) clearTimeout(this.view.timeline.jumpLatestCheckTimer);
+    this.view.timeline.chatScrollIdleTimer = 0;
+    this.view.gestures.pressTouchTimer = 0;
+    this.view.gestures.pageTouchResetTimer = 0;
+    this.view.timeline.jumpLatestCheckTimer = 0;
+  }
+
+  initFromOptions(options: any): void {
+    if (!this.isChatCurrent() || this.chatInitialized) return;
+    this.chatInitialized = true;
+    this.view.timeline.historyDiagnostics.start();
+    this.convId.value = this.readOption(options, "convId");
+    this.view.gestures.pullEntryDialog = this.readOption(options, "pullEntry") == "1";
+    this.view.gestures.pullEntryClosing = false;
+    // 「N 条新消息」提示：模块级 ref 跨页存活，本页首帧前无条件清零（条数由本页推导，
+    // 组件零绑定读模块 ref，见 utils/chatNewMsgTip.uts）
+    this.view.timeline.newMsgTipCount = 0;
+    this.view.timeline.newMsgTipBaselineSeq = 0;
+    setChatNewMsgTipCount(0);
+    // 群副标题：模块级 ref 跨页存活，本页首帧前无条件清零（群人数由 loadConvInfo 回填）
+    this.groupMemberCount.value = 0;
+    clearChatGroupMemberCount();
+    // App 三端：按会话恢复上次输入方式（仅明确记忆过"voice"才恢复语音条，未记录默认键盘文本）
+    // #ifdef APP-ANDROID || APP-IOS || APP-HARMONY
+    if (this.convId.value.length > 0) {
+      this.view.composer.voiceMode.value = uni.getStorageSync(this.view.composer.inputMethodKey()) == "voice";
+    }
+    // #endif
+    // 草稿回显（微信式）：恢复上次未发文案与暂存图（App 端相册临时文件跨页面实例可读；
+    // 被系统清理的极端情形恢复出裂图，可手删重选）；输入框高度适配由 inputText watch 统一驱动
+    if (this.convId.value.length > 0) {
+      const draft = getChatDraft(this.convId.value);
+      if (draft.length > 0) {
+        this.view.composer.inputText.value = draft;
+      }
+      const draftMedia = getChatDraftMedia(this.convId.value);
+      if (draftMedia.length > 0) {
+        const restored: StagedImage[] = [];
+        for (let i = 0; i < draftMedia.length && restored.length < this.view.attachments.STAGED_IMAGE_MAX; i++) {
+          const staged = draftMedia[i];
+          staged.id = generateUUID();
+          restored.push(staged);
+        }
+        this.view.attachments.stagedImages.value = restored;
+      }
+      // 记下本实例的起点修订号：之后退页 flush 时据此判断草稿是否已被别的实例改过
+      this.view.composer.noteDraftRev();
+    }
+    const convTypeRaw = this.readOption(options, "convType");
+    const parsedType = parseFloat(convTypeRaw);
+    this.convType.value = isNaN(parsedType) ? 1 : parsedType;
+    // 合规提示首帧判定：列表/智联录入口已把对端主体类型同步算好带过来（peerSubject，
+    // 1=人其余=智能体；0/缺参=未知）。在这里（首帧前）就定死，布局不跳；
+    // 缺参的入口先按「不显示」，异步判定齐料后由 applyAiContentHint 补齐。
+    // ★必须无条件写：模块 ref 跨页实例存活，前一个会话的值不能带进来。
+    const peerSubjectRaw = parseFloat(this.readOption(options, "peerSubject"));
+    this.peerSubjectSaysAgent = this.convType.value == 1 && !isNaN(peerSubjectRaw) && peerSubjectRaw > 0 && peerSubjectRaw != 1;
+    const entryAgentIdRaw = parseFloat(this.readOption(options, "agentId"));
+    this.agentIdFromDetail.value = isNaN(entryAgentIdRaw) || entryAgentIdRaw <= 0 ? 0 : Math.floor(entryAgentIdRaw);
+    this.applyAiContentHint();
+    const name = this.readOption(options, "name");
+    // ★缺 name（离线推送点击）时标题**先留空**，等 loadConvInfo 的会话详情回包再回填，
+    //   不写「会话」占位（否则先闪一下通用文案再变真名）；有 name 的入口（列表/搜索）
+    //   保持原状，不再多余请求覆盖。titleFromEntry=false 是回填的开关。
+    this.titleFromEntry = name.length > 0;
+    this.titleName.value = name;
+    this.peerAvatar.value = this.readOption(options, "avatar");
+    rememberChatDraftConversation(
+      this.convId.value,
+      this.convType.value,
+      this.titleName.value,
+      this.peerAvatar.value,
+      this.readOption(options, "peerId"),
+    );
+    this.view.media.resolveChatAvatarUrl(this.peerAvatar.value);
+    // 搜索页带来的定位消息：历史首屏就绪后翻页查找并滚动高亮（onShow 兜底应用）
+    const jumpMsgId = this.readOption(options, "jumpMsgId");
+    // 列表行带来的未读数快照（点击时天然在清零前）：>0 进「定位首条未读」定位模式；
+    // jumpMsgId 抢占（跳转=已读，走现状贴底）。只驱动定位与分隔线，不再门控报读——
+    // 报读对齐 PC：首屏（缓存路径/loadHistory 尾）即报 maxSeq 进会话全清。
+    const unreadRaw = this.readOption(options, "unread");
+    const parsedUnread = parseFloat(unreadRaw);
+    this.view.timeline.entryUnreadSnapshot = isNaN(parsedUnread) || parsedUnread <= 0 ? 0 : Math.floor(parsedUnread);
+    this.view.timeline.unreadViewportRead = this.view.timeline.entryUnreadSnapshot > 0 && jumpMsgId.length == 0;
+    if (this.convId.value.length > 0) {
+      this.view.timeline.myInfoPending = this.loadMyInfo();
+      // 进页即拉 @ 数据源（群聊=群成员 / 单聊=联系人；@面板与提及高亮依据，不阻塞首屏）
+      //（回程回调 settleP2pAgentCheck：单聊智能体判定齐料后资料库页签才定显隐，防先显后隐闪动）
+      this.loadMembers().then((): void => this.settleP2pAgentCheck());
+      // 群聊发送者备注名索引（先回填模块缓存再静默刷新；单聊内部空转，不阻塞首屏）
+      this.loadContactRemarks();
+      // 长按操作的能力依据（群治理开关/我的角色、置顶集、撤回时限），不阻塞首屏
+      //（同上：详情回程也计一次判定齐料——peerUserId 来自这里）
+      this.loadConvInfo().then((): void => {
+        this.settleP2pAgentCheck();
+        // isAgentP2p 齐料可能翻转：合成标记随之启用/清零（此前事件已按非智能体口径算过）
+        this.view.realtime.recomputeAgentP2pMarks();
+        this.view.media.scheduleChatMediaRefresh();
+      });
+      this.view.navigation.loadPinnedIds();
+      this.loadRevokeWindow();
+      // 常用表情预热（长按面板第一行数据源；用户级资源，失败回落默认组，不阻塞首屏）
+      this.view.messageActions.loadRecentEmojis();
+      // 定位目标先落 pendingJumpId 再 initHistory：initHistory 据此不贴底揭幕
+      //（veiled 直达，对齐未读定位的遮蔽语义）；seq 供 fetchJumpWindow 一发直达。
+      const parsedJumpSeq = parseFloat(this.readOption(options, "jumpSeq"));
+      const jumpSeqNum = isNaN(parsedJumpSeq) || parsedJumpSeq <= 0 ? 0 : Math.floor(parsedJumpSeq);
+      if (jumpMsgId.length > 0) {
+        this.view.timeline.pendingJumpId = jumpMsgId;
+        // 进页参数路径自带 seq 且由 initHistory 直接驱动定位，不走 onShow 重放分支
+        this.view.timeline.pendingJumpSeq = jumpSeqNum;
+        this.view.timeline.pendingJumpAwaitShow = false;
+      }
+      this.view.timeline.initHistory().then((): void => {
+        if (jumpMsgId.length > 0) {
+          this.view.timeline.jumpToMsg(jumpMsgId, jumpSeqNum);
+        } else if (this.view.timeline.unreadViewportRead) {
+          this.view.timeline.locateFirstUnread();
+        }
+      });
+    } else {
+      this.view.timeline.loadFailed.value = true;
+    }
+    // 引用详情页「定位到聊天位置」：跳回本页后滚动定位并闪烁高亮目标消息
+    uni.$on(IM_CHAT_JUMP_EVENT, this.view.timeline.onJumpEvent);
+    // at-select 页 @成员选完：回填 "@token " 到输入框（可连选多个）
+    uni.$on(IM_AT_PICK_EVENT, this.view.composer.onAtPickEvent);
+    // 子页（im-user-info）改完备注：单聊顶部标题即时换新（onLoad 入参快照不重拉）
+    uni.$on(IM_PEER_REMARK_EVENT, this.onPeerRemarkUpdated);
+    eventBus.on(IM_SESSION_CLEARED, this.view.realtime.onImSessionCleared);
+    eventBus.on(VOIP_AUDIO_CLAIM, this.view.realtime.interruptChatMediaForVoip);
+    // 订阅 IM WS 实时下行事件（按 convId 过滤；消息去重+按 seq 插入由 handleImMessageReceived 处理）
+    eventBus.on(`${EVENT_TYPE.ImMessagesSynced}`, this.view.realtime.onImMessagesSynced);
+    eventBus.on(`${EVENT_TYPE.ImMessageReceived}`, this.view.realtime.onImMessageReceived);
+    eventBus.on(`${EVENT_TYPE.ImMessageRevoked}`, this.view.realtime.onImMessageRevoked);
+    eventBus.on(`${EVENT_TYPE.ImMessageEdited}`, this.view.realtime.onImMessageEdited);
+    // 已读回执实时更新（4001 单聊本地推/群聊去抖重查；4002 聚合补丁）+ 重连补查
+    eventBus.on(`${EVENT_TYPE.ImReadNotified}`, this.view.realtime.onImReadNotified);
+    eventBus.on(`${EVENT_TYPE.ImConnectionState}`, this.view.realtime.onImConnectionState);
+    // 同账号其他端（PC）读本会话 ⇒ 4001 按 userId 排除本人收不到，借 6001 触发重查
+    eventBus.on(`${EVENT_TYPE.ImConversationUnread}`, this.view.realtime.onImConvUnread);
+    // 表情回复实时同步（op 3008 全量快照，本会话内按 msgId 就地替换）
+    eventBus.on(`${EVENT_TYPE.ImMessageReaction}`, this.view.realtime.onImMessageReaction);
+    // 智能体处理状态实时推进（op 3006：处理中转钟 → 终态蓝勾/红叹，仅发送者收到）
+    eventBus.on(`${EVENT_TYPE.ImAgentStatus}`, this.view.realtime.onImAgentStatus);
+    // 会话自定义链接变更（op 3007 custom_link.changed）：只认本会话，收到就重拉列表
+    eventBus.on(`${EVENT_TYPE.ImCustomEvent}`, this.view.realtime.onImCustomEvent);
+    // 会话资料/治理变更（CONV_UPDATE 6000：改群名、全员禁言、解散…）：只认本会话，
+    // 收到就重拉详情 —— 禁言状态是"我的视角"字段，帧里没有，只能靠重拉
+    eventBus.on(`${EVENT_TYPE.ImConversationUpdated}`, this.view.realtime.onImConvUpdated);
+    // ★链接列表的首拉放在 onShow（见 bindChatTabsForPage 上面那段），这里不重复请求。
+    // #ifndef H5 || WEB
+    // 键盘高度监听（App 三端/小程序；H5 不支持该 API）：驱动 liftPx 刚体平移让位。
+    // 保存监听 id 精确注销（无参 off 会清掉全局所有监听，殃及 conversation-input 等组件）；
+    // Android 上事件可能不派发（子页返回后），由 startAndroidImePolling 轮询兜底
+    this.view.keyboard.chatKeyboardListenerId = uni.onKeyboardHeightChange((res) => {
+      const keyboardWasVisible = this.view.keyboard.keyboardHeight.value > 0;
+      const keyboardWasConfirmed = this.view.keyboard.kbPredictConfirmed;
+      // 相同高度的重复回调忽略（收起时可能补发多次 0），避免无谓重排；
+      // 但预抬后同高回调 = 真值确认，须清看门狗防误回落；同高确认也证明当前值即终值，
+      // 必须同时撤销缓落地的矮中间值（否则 500ms 后落地矮值 = 让位先落后弹）
+      if (res.height == this.view.keyboard.keyboardHeight.value) {
+        this.view.keyboard.clearKbWatchdog();
+        this.view.keyboard.cancelIosKbShortHold();
+        return;
+      }
+      // ★本页不可见（被子页盖着 / 切后台）时收到的键盘事件一律不理（2026-10-29）：
+      // 该监听是 activity 级的——会话内搜索页/引用详情等子页的输入框一聚焦，本页也会收到
+      // 同高度读数，照着落地就会把隐藏中的本页顶起 liftPx；等返回时子页键盘已收、而
+      // 「收起 0」又常丢，底部就永久留一片键盘高的空白（真机症状：搜索页点输入框→点结果
+      // →回聊天页，页面下方空白）。真键盘只可能属于本页聚焦中的输入框，隐藏期间必然不是，
+      // 直接丢；回页由 onShow 的轮询 / calibrateAndroidImeAfterShow 按 insets 重新对齐。
+      if (!this.isChatActive()) {
+        this.view.keyboard.clearKbWatchdog();
+        return;
+      }
+      // #ifdef APP-ANDROID
+      // 「窗口重排的假键盘高度」拦截（2026-10-28）：Android 端该事件的高度不是 IME insets，
+      // 而是 uni-keyboard 模块 OnKeyBoardChangedListener 的差值测量——
+      // rootView 高 − getWindowVisibleDisplayFrame().height() − 系统栏（状态栏+导航栏）。
+      // 从相册/文件选择器返回、窗口重新可见并重排的那一拍，可见帧与系统栏读数尚未就绪，
+      // 差出来的那段会被当成键盘高度派发过来；而事件通道本身不启 IME 轮询（轮询只在聚焦
+      // 时 start），这一笔没人再清回 0，让位就永久残留——真机症状：群聊点图片键→相册选图
+      // →发送后，输入坞下那行灰色工具栏整体上抬，底下留出一片空白（键盘并不存在）。
+      // 判据：真键盘升起必先经本页某个输入控件聚焦（inputFocused / 展开面板 / 语音编辑卡，
+      // 见 applyKeyboardHeight 头注与 handleVoiceDraftFocus 注释）；三者全否 ⇒ 键盘不可能
+      // 真升起，直接丢弃该读数（不落高度、不清面板）。
+      // ★2026-10-29 去掉「本页 IME insets 直读复核」这道通行证：从子页（会话内搜索页等）
+      //   返回的那一拍，子页键盘还没收完，insets 确实 >0，复核会把子页键盘的高度放行进来。
+      //   漏掉的这一笔由聚焦时 startAndroidImePolling 的 rAF 首拍按 insets 重新落地（兜底不变）。
+      if (
+        res.height > 0 &&
+        this.view.composer.inputFocused.value != true &&
+        this.view.composer.expanded.value != true &&
+        this.view.voiceInput.voiceDraftFocus.value != true
+      ) {
+        this.view.keyboard.clearKbWatchdog();
+        return;
+      }
+      // #endif
+      // #ifdef APP-IOS
+      // iOS 动画沿多次派发（中间高度+终值），去抖收敛到终值一次落地防抖动
+      this.view.keyboard.scheduleIosKbApply(res.height);
+      // #endif
+      // #ifndef APP-IOS
+      // 升降沿回声拦截（iOS 走 scheduleIosKbApply 自有去抖/缓落地，不在此拦）：
+      // 事件到达即证明键盘存在，丢弃同时撤预测看门狗防误回落（鸿蒙 predict 同款）
+      if (this.view.keyboard.isKbEdgeEcho(res.height)) {
+        this.view.keyboard.clearKbWatchdog();
+        return;
+      }
+      this.view.keyboard.applyKeyboardHeight(res.height, "event");
+      // #ifdef APP-ANDROID
+      if (res.height <= 0 && keyboardWasVisible) {
+        this.view.keyboard.blurMainChatInputAfterKeyboardClosed();
+      }
+      // #endif
+      // #ifdef APP-HARMONY
+      // 鸿蒙聚焦时可能先按缓存预抬；只有真实键盘高度已确认后再收到 0 才算收起，
+      // 防止键盘刚拉起时的初始 0 回调误把 editor 断焦。
+      if (res.height <= 0 && keyboardWasVisible && keyboardWasConfirmed) {
+        this.view.keyboard.blurMainChatInputAfterKeyboardClosed();
+      }
+      // #endif
+      // #ifdef APP-ANDROID
+      // 残留让位自愈网：事件通道不启轮询，这一笔正高度之后真实的「收起 0」若丢失
+      // （相册/文件选择器、系统权限弹窗返回后这类机型常见），没人再按 insets 把它清回 0，
+      // 让位就永久挂在半空（输入坞下方留白）。正高度落地后确保 IME 轮询链在跑：它按
+      // insets 归零自愈；链已在跑时不重入（重入是状态重置，动画沿无谓抖动）。
+      // 仅本页可见时补启（隐藏态下同一 activity 的 insets 会被子页键盘污染，见 onHide）。
+      if (res.height > 0 && this.pageVisible == true && this.view.keyboard.androidImePollTimer == 0 && this.view.keyboard.androidImeRafId == 0) {
+        this.view.keyboard.startAndroidImePolling();
+      }
+      // #endif
+      // #endif
+    });
+    // #endif
+    // #ifdef APP-IOS || APP-HARMONY
+    // 上次真实键盘高度缓存（与 agent-detail/resident-shell 同 key；iOS/鸿蒙写入方为裸
+    // 事件高度语义一致）：focus 预测预抬用（仅聚焦时采信，防「幽灵空白」）
+    try {
+      const rawKb = uni.getStorageSync("NUWAX_KB_LAST_H");
+      if (rawKb != null) {
+        const cachedKb = parseFloat(`${rawKb}`);
+        if (!isNaN(cachedKb) && cachedKb > 60 && cachedKb < 800) {
+          this.view.keyboard.kbLastHCache = cachedKb;
+        }
+      }
+    } catch (_eKb) {
+      // ignore
+    }
+    // #endif
+  }
+
+  onPageBackPress(_options: OnBackPressOptions): boolean {
+    if (exitChatVideoFullscreenOnBack()) return true;
+    // Stage 背层由父级收起；普通详情页交回系统默认页面栈返回。
+    if (this.view.gestures.closePullEntryDialog("system-back")) return true;
+    return false;
+  }
+
+  onPageUnload(): void {
+    if (this.pageDisposed) return;
+    this.pageDisposed = true;
+    this.pageVisible = false;
+    this.cancelChatUiTimeouts();
+    // #ifdef APP-HARMONY
+    this.view.media.notifyHarmonyFirstPaint();
+    // #endif
+    this.view.timeline.historyDiagnostics.dispose();
+    if (!this.chatInitialized) return;
+    // #ifdef APP-ANDROID
+    cancelAndroidChatVideoInlineLayout();
+    // #endif
+    this.view.media.cancelChatVideoFullscreenSettle();
+    // 顶部页签：解除本页对模块级 store 的注册（清链接列表与「打开链接」回调）。
+    // ★只在这里清、不在 onHide 清：进子页（Pin/文件/资料库）会走 onHide，那时清掉
+    //   就等于每次返回都重拉一遍，标签行还会先空一帧。串会话由 convId 守卫兜住。
+    releaseChatTabsForToken(this.convId.value);
+    // 群禁言：清模块级快照 + 到期定时器（convId 守卫；不清的话下个聊天页首帧会
+    // 按本页的禁言状态先把输入框锁住 —— 「零绑定组件模块 ref 跨页残留」那一课）
+    const muteTimer = this.muteExpiryTimer;
+    if (muteTimer != null) {
+      clearTimeout(muteTimer);
+      this.muteExpiryTimer = null;
+    }
+    resetChatMuteState(this.convId.value);
+    // 「N 条新消息」：解除点击回调注册（按会话 id token，只清自己的；条数不复位——
+    // 退页后由下一个聊天页 onLoad 首帧前清零，避免误伤 navigateBack 后被返回页 onShow
+    // 刚写回的值，同下方合规提示的先后坑）
+    clearChatNewMsgTipJumpHandler(this.convId.value);
+    // 合规提示不复位：模块 ref 的值就是「本页该不该显示」，退页后由下一个聊天页的
+    // onLoad（首帧前）无条件重写。★这里写 false 会误伤——navigateBack 时被返回页的
+    // onShow 可能先跑、本页 onUnload 后跑，等于把返回页刚回填的值清掉。
+    // 定位等待遮罩复位（同上；幂等，兜底清安全定时器）
+    this.view.timeline.endLocateLoading();
+    // 全屏态复位（模块级 ref 跨页存活：残留 true 会让下个聊天页行内就挂系统控制条）
+    setChatVideoFullscreen(false);
+    this.view.timeline.releasePrependAnchor();
+    // #ifdef APP-IOS
+    this.view.timeline.releaseHistoryLock("unload");
+    // #endif
+    this.clearChatUiTimers();
+    // navigateBack 兜底：onHide 已补发则水位持平空转；个别链路丢 onHide 时不漏报
+    this.view.realtime.readReporter.flushReadReportOnLeave();
+    // 草稿即时落盘（退页兜底；发送清空经 watch 已清，此处幂等）
+    this.view.composer.flushChatDraft();
+    if (this.view.media.chatMediaRefreshTimer != 0) {
+      clearTimeout(this.view.media.chatMediaRefreshTimer);
+      this.view.media.chatMediaRefreshTimer = 0;
+    }
+    this.view.media.chatAudio.destroy();
+    this.view.media.stopAsrAnimTimer();
+    eventBus.off(IM_SESSION_CLEARED, this.view.realtime.onImSessionCleared);
+    eventBus.off(VOIP_AUDIO_CLAIM, this.view.realtime.interruptChatMediaForVoip);
+    // #ifdef H5 || WEB
+    if (this.disposeWebPasteObserver != null) {
+      this.disposeWebPasteObserver!();
+      this.disposeWebPasteObserver = null;
+    }
+    // #endif
+    this.view.media.releaseChatImages();
+    this.view.media.releaseChatVideos();
+    // onUnload 时原生退场动画可能仍在绘制本页；保留最后一帧数据，
+    // 随页面实例销毁回收，避免清空数组触发“暂无聊天消息”闪烁。
+    this.view.realtime.readStatusSeq += 1;
+    this.view.timeline.cancelSettle();
+    this.view.media.deferredMediaIds.clear();
+    // #ifndef H5 || WEB
+    if (this.view.keyboard.chatKeyboardListenerId != 0) {
+      uni.offKeyboardHeightChange(this.view.keyboard.chatKeyboardListenerId);
+      this.view.keyboard.chatKeyboardListenerId = 0;
+    }
+    // #endif
+    this.view.keyboard.stopAndroidImePolling();
+    if (this.view.keyboard.androidImeCalibTimer != 0) {
+      clearTimeout(this.view.keyboard.androidImeCalibTimer);
+      this.view.keyboard.androidImeCalibTimer = 0;
+    }
+    if (this.view.keyboard.kbWatchdogTimer != 0) {
+      clearTimeout(this.view.keyboard.kbWatchdogTimer);
+      this.view.keyboard.kbWatchdogTimer = 0;
+    }
+    this.view.keyboard.cancelIosKbDebounce();
+    this.view.keyboard.cancelIosKbShortHold();
+    if (this.view.timeline.scrollMemoSaveTimer != 0) {
+      clearTimeout(this.view.timeline.scrollMemoSaveTimer);
+      this.view.timeline.scrollMemoSaveTimer = 0;
+    }
+    if (this.view.gestures.rowPressTimer != 0) {
+      clearTimeout(this.view.gestures.rowPressTimer);
+      this.view.gestures.rowPressTimer = 0;
+      this.view.gestures.rowPressTarget = null;
+    }
+    if (this.view.gestures.avatarPressTimer != 0) {
+      clearTimeout(this.view.gestures.avatarPressTimer);
+      this.view.gestures.avatarPressTimer = 0;
+      this.view.gestures.avatarPressTarget = null;
+    }
+    uni.$off(IM_CHAT_JUMP_EVENT, this.view.timeline.onJumpEvent);
+    uni.$off(IM_AT_PICK_EVENT, this.view.composer.onAtPickEvent);
+    uni.$off(IM_PEER_REMARK_EVENT, this.onPeerRemarkUpdated);
+    // 注销 IM WS 事件订阅
+    eventBus.off(`${EVENT_TYPE.ImMessagesSynced}`, this.view.realtime.onImMessagesSynced);
+    eventBus.off(`${EVENT_TYPE.ImMessageReceived}`, this.view.realtime.onImMessageReceived);
+    eventBus.off(`${EVENT_TYPE.ImMessageRevoked}`, this.view.realtime.onImMessageRevoked);
+    eventBus.off(`${EVENT_TYPE.ImMessageEdited}`, this.view.realtime.onImMessageEdited);
+    eventBus.off(`${EVENT_TYPE.ImReadNotified}`, this.view.realtime.onImReadNotified);
+    eventBus.off(`${EVENT_TYPE.ImConnectionState}`, this.view.realtime.onImConnectionState);
+    eventBus.off(`${EVENT_TYPE.ImConversationUnread}`, this.view.realtime.onImConvUnread);
+    eventBus.off(`${EVENT_TYPE.ImMessageReaction}`, this.view.realtime.onImMessageReaction);
+    eventBus.off(`${EVENT_TYPE.ImAgentStatus}`, this.view.realtime.onImAgentStatus);
+    eventBus.off(`${EVENT_TYPE.ImCustomEvent}`, this.view.realtime.onImCustomEvent);
+    eventBus.off(`${EVENT_TYPE.ImConversationUpdated}`, this.view.realtime.onImConvUpdated);
+    this.view.presentation.clearAgentClockTimers();
+    this.view.presentation.clearImgSpinTimers();
+    if (this.view.realtime.readRefreshTimer != 0) {
+      clearTimeout(this.view.realtime.readRefreshTimer);
+      this.view.realtime.readRefreshTimer = 0;
+    }
+    if (this.view.realtime.readSettleTimer != 0) {
+      clearTimeout(this.view.realtime.readSettleTimer);
+      this.view.realtime.readSettleTimer = 0;
+    }
+    this.view.timeline.clearFlashTimers();
+  }
+
+  // 首次 onShow 与 onLoad 的首屏拉取重合，跳过避免重复请求（message.uvue 同款惯用法）
+  private chatHasShownOnce = false;
+
+  onPageShow(): void {
+    if (!this.isChatCurrent() || !this.chatInitialized) return;
+    this.pageVisible = true;
+    // 会议子页的广播可能早于服务端状态对读可见；回到聊天页再补发一次，
+    // 让仍挂载的会议邀请卡片立即重查并切成“已结束/已取消”。
+    eventBus.emit(IM_MEETING_CHANGED_EVENT, {});
+    // 输入框与草稿对齐（背层 Stage 实例跨进入复用，别的实例可能已改过草稿；
+    // 正常路径两侧相等，不改写。见 syncComposerFromDraft）
+    this.view.composer.syncComposerFromDraft();
+    this.view.composer.applyGroupTodoCompose();
+    // 合规提示显隐回填：本页隐藏期间别的聊天页可能改写过模块级 ref（会话之间互跳），
+    // 返回本页必须按本页判据重写。★无条件写（不再用齐料门控）：首次 onShow 与 onLoad
+    // 的值同源同值（幂等不影响首帧）；而一旦门控把某次返回挡掉，提示就永久丢了。
+    this.applyAiContentHint();
+    // 群副标题：与合规提示同款——本页隐藏期间别的聊天页可能改写过模块级 ref，回页按本页值重写
+    this.applyGroupMemberCount();
+    // 顶部页签：把「当前会话上下文」指回本页（叠栈返回时必须重指，见 bindChatTabsForPage）
+    this.view.navigation.bindChatTabsForPage();
+    // 链接列表缺失就补拉：进子页（onHide）不清列表，但首进页 / 被隐藏期间晚归的请求
+    // 被守卫丢弃时，这里会把列表补回来（已加载过就不会重复请求）
+    if (chatCustomLinksConvId.value != this.convId.value) {
+      loadChatLinks(this.convId.value, false);
+    }
+    // 「N 条新消息」：回前台/回页重新注册点击回调，并按当前行重算提示——息屏/锁屏/
+    // 退后台期间到达的消息可能刚由 WS 补拉或下面的静默同步落地（贴底探测随后校准
+    // 基线：仍在底部则基线推进、提示清零，否则亮出「N 条新消息」）。
+    setChatNewMsgTipJumpHandler(this.convId.value, this.view.timeline.onNewMsgTipJump);
+    setChatNewMsgTipCount(this.view.messageActions.multiSelectMode.value ? 0 : this.view.timeline.newMsgTipCount);
+    this.view.timeline.scheduleJumpLatestCheck(60);
+    // 从文件详情页返回：bump 文件卡片下载状态重渲（见 downloadTick 注释）
+    this.view.preview.downloadTick.value = this.view.preview.downloadTick.value + 1;
+    for (let i = 0; i < this.view.timeline.messages.value.length; i++) {
+      const row = this.view.timeline.messages.value[i];
+      if (this.view.media.deferredMediaIds.has(row.msgId)) this.view.media.resolveRowMedia(row);
+    }
+    if (this.view.timeline.deferredAnchor.length > 0) this.view.timeline.scrollToAnchorWithSettle(this.view.timeline.deferredAnchor);
+    this.view.timeline.reportReadAuto();
+    // Android：进子页返回的 show/hide 周期里原生 gravity 可能被重置回 top，
+    // 未重新聚焦前 placeholder 会贴上沿，返回时按拍兜底重设（textarea 卸载时逐拍空转）
+    this.view.keyboard.sweepAndroidInputGravity(6);
+    // 从子页（@ 成员选择等）回来：若键盘本就开着（部分机型事件已哑），轮询立即接管；
+    // 否则校准残留让位（键盘已收但收起事件丢失时，输入坞下方不留「键盘空白」）
+    if (this.view.composer.inputFocused.value || this.view.composer.expanded.value) {
+      this.view.keyboard.startAndroidImePolling();
+    } else {
+      // #ifdef APP-ANDROID
+      // 本页没有任何输入控件在聚焦：键盘高度只可能是子页残留（子页键盘事件是 activity 级，
+      // 已在键盘监听里按「本页不可见即丢」拦住；万一漏进一笔）——直接清 0，不绕 insets 复核：
+      // 子页键盘收得慢的机型上 insets 读数滞后，复核会让「底部一片键盘高的空白」多挂几百毫秒
+      // 甚至挂死（真机症状：会话内搜索页点输入框→点结果→回聊天页，下方空白）。
+      if (this.view.keyboard.keyboardHeight.value > 0) {
+        this.view.keyboard.applyKeyboardHeight(0, "event");
+      }
+      // #endif
+      this.view.keyboard.calibrateAndroidImeAfterShow();
+    }
+    // @ 成员选择页选完返回：等页面切换动画收尾再聚焦拉键盘（太早窗口未就绪不生效）
+    if (this.view.composer.pendingFocusAfterAtPick) {
+      this.view.composer.pendingFocusAfterAtPick = false;
+      if (this.view.composer.voiceMode.value != true && this.convDisbanded.value != true) {
+        setTimeout((): void => {
+          if (this.pageVisible == true) {
+            this.view.keyboard.focusChatInput();
+          }
+        }, 300);
+      }
+    }
+    // 从别的页面回来：置顶集与已读计数是多人共享状态，重拉自我纠正
+    this.view.navigation.loadPinnedIds();
+    this.view.realtime.refreshReadStatus();
+    // 群聊返回（群设置→成员→资料页改备注等无事件路径）：联系人索引静默自我纠正
+    // （首次 onShow 与 onLoad 拉取重合，跳过避免重复请求——下方 silentSyncLatest 同款守卫）
+    if (this.chatHasShownOnce && this.isGroupLike.value) {
+      this.loadContactRemarks();
+      // 成员表零请求对齐最新缓存快照（群设置/成员页的加删人、改名片在此生效）
+      this.resyncMembersFromCache();
+      // 群资料（名称/头像）可能刚在群设置页改过：标题是进页时的入口快照，
+      // 不重拉会一直停在旧名（用户实测：改完群名返回，顶部标题不变）⇒ 覆盖式回填。
+      // ★静默失败（catch 保留旧标题），不阻塞回页。
+      this.loadConvInfo(true);
+    }
+    // 静默同步最新消息（离开期间其他端新发的消息兜底；不打断滚动）
+    if (this.chatHasShownOnce && this.convId.value.length > 0 && this.view.timeline.messages.value.length > 0) {
+      this.view.timeline.silentSyncLatest();
+    }
+    this.chatHasShownOnce = true;
+    if (this.view.timeline.pendingJumpId.length == 0) {
+      return;
+    }
+    // 目标行不在当前窗口（会话内搜索命中远早于已加载窗口的常态）：在这一拍就把白底遮罩挂上，
+    // 让回页首帧即为「白屏 + 正在定位消息」——jumpToMsg 还要等下面 100ms 的切换档期，
+    // 期间旧视口位置会被看见，之后底下又会连滚好几屏（取页插入 + 长距离 scroll-into-view），
+    // 用户的观感就是「点完搜索结果，内容区域自己不断滚动」。
+    // ★搜索来源必挂（与 jumpToMsg 同判据，否则会先白屏再降级成胶囊/直接露列表）；
+    //   其余只在「目标行不在窗口内」时预挂——已在窗口内的只滚一小段，jumpToMsg 会切成
+    //   轻量胶囊，预挂白底反而闪。
+    if (this.view.timeline.pendingJumpAwaitShow && (this.view.timeline.pendingJumpForceCover || this.view.timeline.findMsgById(this.view.timeline.pendingJumpId) == null)) {
+      this.view.timeline.beginLocateLoading(true);
+    }
+    // 从 quote-detail / 会话内搜索 / Pin 页返回本页后再取页定位并闪烁（延迟一拍等页面切换完成）
+    setTimeout(() => {
+      if (!this.isChatActive()) return;
+      if (this.view.timeline.pendingJumpAwaitShow) {
+        // onJumpEvent 登记的目标：此刻页面才真正可见，跑完整定位（直达取页 + 滚动）
+        this.view.timeline.pendingJumpAwaitShow = false;
+        this.view.timeline.jumpToMsg(this.view.timeline.pendingJumpId, this.view.timeline.pendingJumpSeq);
+        return;
+      }
+      this.view.timeline.applyPendingJump();
+    }, 100);
+  }
+
+  onPageHide(): void {
+    if (this.pageDisposed || !this.pageVisible) return;
+    // #ifdef APP-ANDROID
+    cancelAndroidChatVideoInlineLayout();
+    // #endif
+    this.view.media.cancelChatVideoFullscreenSettle();
+    // 顶部页签：只摘上下文、不清链接列表（token 守卫，见 unbindChatTabsContext 注释）。
+    // ★必须在下面 pageVisible=false 之前做也无所谓，它只改模块级注册。
+    unbindChatTabsContext(this.convId.value);
+    // 合规提示不复位（见 applyAiContentHint / onShow / onUnload 注释）：这里写 false 会让
+    // 「进子页再返回本页」丢提示，而复位本身挡不住任何真实泄漏——每个聊天页 onLoad 都在
+    // 首帧前无条件写自己的值。
+    // 定位等待遮罩同上：模块级 ref 跨页存活，不复位会让下一个聊天页首帧先画遮罩
+    this.view.timeline.endLocateLoading();
+    // 全屏态一并复位（同上：模块级 ref 跨页存活，进子页时全屏早已退出）
+    setChatVideoFullscreen(false);
+    this.view.timeline.releasePrependAnchor();
+    // #ifdef APP-IOS
+    this.view.timeline.releaseHistoryLock("hide");
+    // #endif
+    // 「N 条新消息」：解除点击回调注册（条数保留——息屏/锁屏/退后台期间到达的新消息
+    // 要在回页时还能看到提示；onShow 重新注册）。token 比对只清自己的，多聊天页堆叠安全。
+    clearChatNewMsgTipJumpHandler(this.convId.value);
+    this.pageVisible = false;
+    // 离页基线快照：贴底时把基线压到当前最大 seq，此后（后台/子页期间）到达的消息
+    // 全部计入提示。★这是「熄屏期间来消息」的主路径：后台列表不滚（isChatActive 为假），
+    // 新行直接落到视口下方，只靠几何探测的话，几十像素内的几条会被 NEAR_BOTTOM_PX 的
+    // 宽容差当成「还在底部」而漏计。在读历史（不贴底）时不压基线，已有的待计数保留。
+    // ★放在 pageVisible=false 之后：本页已不可见，只改本地状态、不写模块 ref
+    //   （否则叠在另一个聊天页下面时会把条数串上去；回页由 onShow 回填）。
+    if (this.view.timeline.lastDistBottomPx <= this.view.timeline.NEW_MSG_TIP_AT_BOTTOM_PX || Date.now() < this.view.timeline.bottomFollowUntilTs) {
+      this.view.timeline.markNewMsgTipSeen();
+    }
+    // 离页作废在途定位核验（回来时由新一轮 jumpToMsg 重新核验）
+    this.view.timeline.locateVerifyVersion += 1;
+    // 进子页停语音/视频播放（微信同款：离开聊天即停；视频只暂停不清首帧）；
+    // 息屏/锁屏/切后台不停语音——判后台放行续播，见 ChatAudioPlayback.onHide
+    this.view.media.chatAudio.onHide();
+    this.view.media.pauseChatVideos();
+    if (!this.view.timeline.listSettled.value && this.view.timeline.scrollAnchor.value.length > 0) this.view.timeline.deferredAnchor = this.view.timeline.scrollAnchor.value;
+    this.clearChatUiTimers();
+    this.view.timeline.cancelSettle();
+    // 去抖窗口内的挂起 read 上报立即补发，不再随 timer 丢弃
+    this.view.realtime.readReporter.flushReadReportOnLeave();
+    this.view.realtime.readStatusSeq += 1;
+    if (this.view.realtime.readRefreshTimer != 0) {
+      clearTimeout(this.view.realtime.readRefreshTimer);
+      this.view.realtime.readRefreshTimer = 0;
+    }
+    this.view.realtime.readRefreshOwed = false;
+    // 进子页/切后台停轮询：避免读到子页（如成员选择搜索框）的键盘高度误驱动本页让位
+    this.view.keyboard.stopAndroidImePolling();
+    // 预抬看门狗一并清（离开页面后预测必失效，防切后台期间误回落）
+    this.view.keyboard.clearKbWatchdog();
+    this.view.keyboard.cancelIosKbDebounce();
+    this.view.keyboard.cancelIosKbShortHold();
+    // 返回/进子页/切后台时记忆阅读位置（下次进页恢复）
+    this.view.timeline.saveScrollMemo();
+    // 草稿即时落盘（进子页/切后台同款兜底，去抖窗内的最后一次输入不丢）
+    this.view.composer.flushChatDraft();
+  }
+
+  onPageReady(): void {
+    if (!this.isChatCurrent() || !this.chatInitialized || this.chatReady) return;
+    this.chatReady = true;
+    // 二次刷新底部安全区（iOS 首帧前 safeAreaInsets 可能为 0）
+    this.view.keyboard.safeBottomPx.value = this.view.keyboard.readSafeBottomPx();
+    // 进页静默窗：等首帧布局（含鸿蒙上晚一拍才落地的内联样式）稳定后再放开让位过渡，
+    // 否则 dock 底距会从 0 缓动到终值 —— 「工具栏先贴底、再上跳一个安全距离」
+    this.scheduleChatUiTimeout((): void => {
+      this.view.keyboard.dockEntrySettled.value = true;
+    }, 400);
+    // #ifdef APP-HARMONY
+    // 首帧已呈现（框架语义，见 script 头注）：同一批放行页签内容、头像真图，并释放
+    // initHistory 落地首屏数据——页签与内容、图标与文案同拍出现，无「先文案后图标」。
+    this.view.media.notifyHarmonyFirstPaint();
+    this.view.media.harmonyImgOn.value = true;
+    // 挂载后一拍再开淡入：真图节点先挂稳，class 变更走 transition（见 avaFadeOn）
+    this.scheduleChatUiTimeout((): void => {
+      this.view.media.avaFadeOn.value = true;
+    }, 80);
+    this.scheduleChatUiTimeout((): void => {
+      // 兜底放行：@load 不回调时真图也得能显出来（见 harmonyAvaRevealAll）
+      if (this.view.media.harmonyAvaRevealAll.value != true) this.view.media.harmonyAvaRevealAll.value = true;
+    }, 2000);
+    // #endif
+    // Android：输入框已挂载时把原生 gravity 设为垂直居中；进页首帧原生视图可能
+    // 晚于 onReady 挂载（单次调用会静默空转，未聚焦时 placeholder 偏上），带重试兜到挂载
+    this.view.keyboard.centerAndroidInputGravityWithRetry(8);
+    // #ifdef H5 || WEB
+    // 桌面 Web：textarea paste 事件直取 clipboardData.files（Ctrl+V 图文混贴，免浏览器确认弹窗）
+    this.disposeWebPasteObserver = observeChatInputPaste("chat-input-textarea", (url: string) => {
+      this.view.attachments.pushClipboardStagedImage(url);
+    });
+    // #endif
+  }
+}

@@ -1,0 +1,499 @@
+<template>
+  <!-- 会话详情抽屉（聊天页右上角「...」）：
+       从消息内容区右侧滑出的矩形浮窗，高度 == 消息内容区高度（本组件必须挂在
+       .chat-body-wrap 内，靠 absolute 撑满该层，不覆盖标题头与输入坞）。
+       列表项 = 置顶 / 资料库 / 文件 + 会话自定义链接标签；底部工具条左起搜索、
+       标签管理，右侧群管理 / 个人信息入口。
+       ★组件零路由逻辑：所有点按只向外发 action（见 handleAction），由 chat-view 统一
+         复用既有 handleSubpageSelect / handleSearchTap / openChatTabsManager /
+         openConversationInfo 分发。 -->
+  <view
+    v-if="rendered"
+    class="cmd-layer"
+    @click="handleMaskTap"
+    @touchstart="handleSwipeStart($event)"
+    @touchmove="handleSwipeMove($event)"
+    @touchend="handleSwipeEnd($event)"
+    @touchcancel="handleSwipeEnd($event)"
+  >
+    <!-- 遮罩：与浮窗同层同高（只盖消息内容区），点击关闭 -->
+    <view class="cmd-mask" :class="shown ? 'cmd-mask--on' : ''" />
+    <!-- 面板：右侧贴边，33% 屏宽，transform 滑入/滑出（px 位移，uvue 不用百分比 transform） -->
+    <view
+      class="cmd-panel"
+      :style="{ transform: 'translateX(' + panelOffsetPx + 'px)', transitionDuration: dragging ? '0ms' : '240ms' }"
+      @click.stop
+    >
+      <scroll-view
+        class="cmd-list"
+        direction="vertical"
+        :show-scrollbar="false"
+        @touchstart.stop="handleSwipeStart($event)"
+        @touchmove.stop="handleSwipeMove($event)"
+        @touchend.stop="handleSwipeEnd($event)"
+        @touchcancel.stop="handleSwipeEnd($event)"
+      >
+        <view
+          v-for="row in rows"
+          :key="row.id"
+          class="cmd-item"
+          hover-class="cmd-item--hover"
+          :hover-stay-time="80"
+          @click="handleAction(row.id)"
+        >
+          <text v-if="row.iconText.length > 0" class="cmd-item__emoji">{{ row.iconText }}</text>
+          <image v-else class="cmd-item__icon" :src="row.icon" mode="aspectFit" />
+          <text class="cmd-item__label">{{ row.label }}</text>
+        </view>
+      </scroll-view>
+
+      <!-- 分割线：不占满面板宽（左右留白，同设计稿） -->
+      <view class="cmd-divider" />
+      <!-- 底部工具条：三键等分（搜索 / 标签管理 / 群管理·个人信息） -->
+      <view class="cmd-foot">
+        <view
+          class="cmd-tool"
+          hover-class="cmd-tool--hover"
+          :hover-stay-time="80"
+          @click="handleAction('search')"
+        >
+          <svg-icon name="icon-Search" size="18" unit="px" color="#6b6878" />
+        </view>
+        <view
+          class="cmd-tool"
+          hover-class="cmd-tool--hover"
+          :hover-stay-time="80"
+          @click="handleAction('tags')"
+        >
+          <!-- 标签管理：按设计稿自绘「圆点 + 横线」列表图标（不用 iconfont，避免字形差异） -->
+          <view class="cmd-listglyph">
+            <view class="cmd-listglyph__row">
+              <view class="cmd-listglyph__dot" />
+              <view class="cmd-listglyph__line" />
+            </view>
+            <view class="cmd-listglyph__row">
+              <view class="cmd-listglyph__dot" />
+              <view class="cmd-listglyph__line" />
+            </view>
+            <view class="cmd-listglyph__row">
+              <view class="cmd-listglyph__dot" />
+              <view class="cmd-listglyph__line" />
+            </view>
+          </view>
+        </view>
+        <view
+          class="cmd-tool"
+          hover-class="cmd-tool--hover"
+          :hover-stay-time="80"
+          @click="handleAction('manage')"
+        >
+          <svg-icon name="icon-Info" size="18" unit="px" color="#6b6878" />
+        </view>
+      </view>
+    </view>
+  </view>
+</template>
+
+<script setup lang="uts">
+  import { computed, onUnmounted, ref } from "vue";
+  import { ChatSubpageTab } from "@/types/interfaces/chatSubpageTab";
+  import { useI18n, emptyI18nParams } from "@/utils/i18n";
+
+  /** 一行菜单项（页面页签模型 + 展示文案；置顶额外覆盖为「置顶」而不是页签行的 Pin）。 */
+  class ChatMoreDrawerRow {
+    id: string = "";
+    label: string = "";
+    icon: string = "";
+    iconText: string = "";
+  }
+
+  const { t: tFn } = useI18n();
+  const t = (key: string): string => tFn(key, emptyI18nParams(), "");
+
+  const props = withDefaults(
+    defineProps<{
+      /** 当前会话的页签集（含 "messages"，本组件自行过滤；顺序即渲染顺序）。 */
+      tabs?: ChatSubpageTab[];
+    }>(),
+    {
+      tabs: () => [] as ChatSubpageTab[],
+    },
+  );
+
+  const emit = defineEmits<{
+    /** 点按一个入口（列表 id / "search" / "tags" / "manage"），由页面分发路由。 */
+    (e: "action", id: string): void;
+  }>();
+
+  /** 列表行：去掉当前页「消息」，内置置顶用「置顶」文案。 */
+  const rows = computed((): ChatMoreDrawerRow[] => {
+    const out: ChatMoreDrawerRow[] = [];
+    const list = props.tabs;
+    for (let i = 0; i < list.length; i++) {
+      const tab = list[i];
+      if (tab.id == "messages") {
+        continue;
+      }
+      const row = new ChatMoreDrawerRow();
+      row.id = tab.id;
+      row.icon = tab.icon;
+      row.iconText = tab.iconText;
+      row.label = tab.id == "pin" ? t("Mobile.Conversation.pin") : tab.label;
+      out.push(row);
+    }
+    return out;
+  });
+
+  /** 是否挂载（关闭动画结束后才卸掉整棵子树）。 */
+  const rendered = ref<boolean>(false);
+  /** 是否处于展开态（驱动遮罩透明度）。 */
+  const shown = ref<boolean>(false);
+  /** 面板横向位移 px（≥窗口宽 = 完全在屏外；0 = 展开到位）。
+   *  ★不用 translateX(100%)：uvue 对百分比 transform 支持不稳（lime-popup 里已被注释掉）。 */
+  let windowWidthPx = 400;
+  const winInfo = uni.getWindowInfo();
+  if (winInfo.windowWidth > 0) {
+    windowWidthPx = winInfo.windowWidth;
+  }
+  const panelOffsetPx = ref<number>(windowWidthPx);
+  let openTimer: number = 0;
+  let closeTimer: number = 0;
+
+  function clearTimers(): void {
+    if (openTimer != 0) {
+      clearTimeout(openTimer);
+      openTimer = 0;
+    }
+    if (closeTimer != 0) {
+      clearTimeout(closeTimer);
+      closeTimer = 0;
+    }
+  }
+
+  /** 关闭：播滑出动画后卸载。 */
+  function close(): void {
+    clearTimers();
+    shown.value = false;
+    panelOffsetPx.value = windowWidthPx;
+    closeTimer = setTimeout((): void => {
+      closeTimer = 0;
+      rendered.value = false;
+    }, 240) as number;
+  }
+
+  /** 打开（供父组件 $callMethod 调用）：先挂载在屏外，下一拍滑入（幂等）。 */
+  function open(): void {
+    clearTimers();
+    panelOffsetPx.value = windowWidthPx;
+    rendered.value = true;
+    openTimer = setTimeout((): void => {
+      openTimer = 0;
+      shown.value = true;
+      panelOffsetPx.value = 0;
+    }, 20) as number;
+  }
+
+  /** 顶栏「...」点按：已展开则收起，否则打开。 */
+  function toggle(): void {
+    if (rendered.value && shown.value) {
+      close();
+      return;
+    }
+    open();
+  }
+
+  // ===== 右滑关闭（左滑拉出由页面根的边缘手势负责）=====
+
+  /** 跟手拖动中：inline transitionDuration 置 0，松手才走 240ms 过渡。 */
+  const dragging = ref<boolean>(false);
+  let swipeStartX = 0;
+  let swipeStartY = 0;
+  let swipeTracking = false;
+  let swipeMoved = false;
+  /** 手势后短窗吞掉合成 click（防右滑回弹后误触发遮罩关闭）。 */
+  let swallowClickUntil = 0;
+
+  function handleSwipeStart(eventValue: Any): void {
+    const e = eventValue as UniTouchEvent;
+    if (e.touches.length == 0) {
+      return;
+    }
+    const t = e.touches[0];
+    let x: number = t.screenX;
+    let y: number = t.screenY;
+    // #ifdef H5 || WEB
+    x = t.clientX;
+    y = t.clientY;
+    // #endif
+    swipeStartX = x;
+    swipeStartY = y;
+    swipeTracking = false;
+    swipeMoved = false;
+    dragging.value = false;
+  }
+
+  function handleSwipeMove(eventValue: Any): void {
+    if (rendered.value != true || shown.value != true) {
+      return;
+    }
+    const e = eventValue as UniTouchEvent;
+    if (e.touches.length == 0) {
+      return;
+    }
+    const t = e.touches[0];
+    let x: number = t.screenX;
+    let y: number = t.screenY;
+    // #ifdef H5 || WEB
+    x = t.clientX;
+    y = t.clientY;
+    // #endif
+    const dx = x - swipeStartX;
+    const dy = y - swipeStartY;
+    if (!swipeTracking) {
+      // 只认明显的右滑（dx>10 且横向占优），纵向滚动列表不受影响
+      if (dx > 10 && dx > Math.abs(dy) * 1.2) {
+        swipeTracking = true;
+        swipeMoved = true;
+        dragging.value = true;
+      } else {
+        return;
+      }
+    }
+    panelOffsetPx.value = Math.max(0, dx);
+  }
+
+  function handleSwipeEnd(eventValue: Any): void {
+    // ★不依赖 move：Android 原生 scroll-view 可能吞掉 mid-move，用 touchend 的
+    //   最终位移补判（与页面根手势同一口径：右滑 ≥60px 且横向占优即关闭）。
+    const e = eventValue as UniTouchEvent;
+    let endDx: number = 0;
+    let endDy: number = 0;
+    if (e.changedTouches != null && e.changedTouches.length > 0) {
+      const ct = e.changedTouches[0];
+      let x: number = ct.screenX;
+      let y: number = ct.screenY;
+      // #ifdef H5 || WEB
+      x = ct.clientX;
+      y = ct.clientY;
+      // #endif
+      endDx = x - swipeStartX;
+      endDy = y - swipeStartY;
+    }
+    const endRightSwipe = endDx >= 60 && Math.abs(endDx) >= Math.abs(endDy) * 1.2;
+    if (swipeMoved || endRightSwipe) {
+      swallowClickUntil = Date.now() + 300;
+      swipeMoved = false;
+    }
+    if (!swipeTracking) {
+      dragging.value = false;
+      if (endRightSwipe) {
+        close();
+      }
+      return;
+    }
+    swipeTracking = false;
+    dragging.value = false;
+    // 面板宽的 35%（上限 110px）即关闭，否则回弹
+    const threshold = Math.min(110, windowWidthPx * 0.33 * 0.35);
+    if (panelOffsetPx.value >= threshold) {
+      close();
+    } else {
+      panelOffsetPx.value = 0;
+    }
+  }
+
+  /** 列表 / 工具键点按：立即收起（马上要跳页，不等动画）再交给页面分发。 */
+  function handleAction(id: string): void {
+    clearTimers();
+    shown.value = false;
+    panelOffsetPx.value = windowWidthPx;
+    rendered.value = false;
+    emit("action", id);
+  }
+
+  function handleMaskTap(): void {
+    if (Date.now() < swallowClickUntil) {
+      return;
+    }
+    close();
+  }
+
+  onUnmounted((): void => {
+    clearTimers();
+  });
+
+  defineExpose({
+    open: open as any,
+    close: close as any,
+    toggle: toggle as any,
+  });
+</script>
+
+<style lang="scss" scoped>
+  /* 整层：铺满父级 .chat-body-wrap（= 消息内容区），不占布局 */
+  .cmd-layer {
+    position: absolute;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    left: 0;
+    z-index: 30;
+    display: flex;
+    flex-direction: row;
+    align-items: stretch;
+    justify-content: flex-end;
+  }
+
+  .cmd-mask {
+    position: absolute;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    left: 0;
+    background-color: rgba(0, 0, 0, 0.45);
+    opacity: 0;
+    transition-property: opacity;
+    transition-duration: 220ms;
+    transition-timing-function: ease-out;
+  }
+
+  .cmd-mask--on {
+    opacity: 1;
+  }
+
+  /* 矩形浮窗：右侧贴边，左下/左上圆角，滑入滑出（用户定：33% 屏宽） */
+  .cmd-panel {
+    position: absolute;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    width: 33%;
+    background-color: #ffffff;
+    display: flex;
+    flex-direction: column;
+    border-top-left-radius: 16px;
+    border-bottom-left-radius: 16px;
+    overflow: hidden;
+    box-shadow: -6px 0 18px rgba(0, 0, 0, 0.12);
+    transition-property: transform;
+    transition-duration: 240ms;
+    transition-timing-function: ease-out;
+  }
+
+  /* 列表超出面板高度时垂直滚动：flex 列里必须可收缩（height:0 + flex:1） */
+  .cmd-list {
+    flex: 1;
+    height: 0;
+    min-height: 0;
+    padding-top: 8px;
+  }
+
+  /* 菜单行：图标 + 文案（33% 窄面板，内距与字号同步收紧） */
+  .cmd-item {
+    height: 52px;
+    padding: 0 12px;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    flex-shrink: 0;
+    background-color: #ffffff;
+  }
+
+  .cmd-item--hover {
+    background-color: #f5f6f8;
+  }
+
+  .cmd-item__icon {
+    width: 20px;
+    height: 20px;
+    margin-right: 10px;
+    flex-shrink: 0;
+  }
+
+  /* 自定义链接的 emoji 图标：与 PNG 同占位，系统 emoji 字体渲染（勿指定 font-family） */
+  .cmd-item__emoji {
+    width: 20px;
+    height: 20px;
+    margin-right: 10px;
+    font-size: 16px;
+    line-height: 20px;
+    text-align: center;
+    flex-shrink: 0;
+  }
+
+  .cmd-item__label {
+    font-size: 15px;
+    line-height: 20px;
+    color: #141416;
+    flex: 1;
+    min-width: 0;
+    lines: 1;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+  }
+
+  /* 工具条上方的分割线：左右留白，不占满面板宽（用户要求） */
+  .cmd-divider {
+    height: 1px;
+    margin: 0 14px;
+    background-color: #e5e6eb;
+    flex-shrink: 0;
+  }
+
+  /* 底部工具条：三个键等分（间距相等） */
+  .cmd-foot {
+    flex-shrink: 0;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    padding: 8px 4px;
+    background-color: #ffffff;
+  }
+
+  .cmd-tool {
+    flex: 1;
+    height: 30px;
+    border-radius: 15px;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .cmd-tool--hover {
+    background-color: rgba(0, 0, 0, 0.06);
+  }
+
+  /* ===== 标签管理自绘图标：三行「空心圆点 + 横线」（整体 15×13，线条更细）===== */
+  .cmd-listglyph {
+    width: 15px;
+    height: 13px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+  }
+
+  .cmd-listglyph__row {
+    height: 3px;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .cmd-listglyph__dot {
+    width: 3px;
+    height: 3px;
+    border-radius: 1.5px;
+    border: 1px solid #6b6878;
+    box-sizing: border-box;
+    margin-right: 3px;
+  }
+
+  .cmd-listglyph__line {
+    width: 9px;
+    height: 1.5px;
+    border-radius: 1px;
+    background-color: #6b6878;
+  }
+</style>

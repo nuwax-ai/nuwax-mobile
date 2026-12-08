@@ -15,8 +15,10 @@ export type VoipPermissionStep = {
 
 // #ifdef APP-ANDROID
 import Build from "android.os.Build";
+import Intent from "android.content.Intent";
 import { getVoipPresentationStatus } from "@/uni_modules/nuwax-voip";
-import { readBackgroundRestricted } from "@/utils/push/pushBackgroundStatus";
+import { readBackgroundRestricted, readBatteryOptimization } from "@/utils/push/pushBackgroundStatus";
+import { classifyOemPushVendor } from "@/utils/push/pushBackgroundPolicy";
 import { isVendorCallManaged, readVendorCallSettingsReview, vendorCallMergedDescription } from "@/utils/push/vendorCallPermissionPolicy";
 
 export function readAndroidCallPresentation(): UTSJSONObject | null {
@@ -62,6 +64,7 @@ export function androidCallAlertSteps(status: UTSJSONObject | null): VoipPermiss
   if (status != null) {
     const manufacturer = `${status["manufacturer"] ?? ""}`;
     const brand = `${status["brand"] ?? ""}`;
+    const vendor = classifyOemPushVendor(manufacturer, brand);
     // 厂商两项（后台弹出界面 / 锁屏显示）都读不到系统状态，合并成一项，避免重复文案和两次手动确认。
     if (isVendorCallManaged(manufacturer, brand)) {
       const review = readVendorCallSettingsReview(status);
@@ -74,7 +77,43 @@ export function androidCallAlertSteps(status: UTSJSONObject | null): VoipPermiss
         group: "enhanced",
       } as VoipPermissionStep);
     }
+    // 小米：MIUI 的省电策略与自启动决定 App 退后台后个推长连接是否存活。
+    // 省电策略可用电池优化白名单自动检测（"无限制"会写入 Doze 白名单）；
+    // 自启动没有公开读取接口（MIUIOP 10022 需原生反射），沿用厂商项的手动核对。
+    if (vendor == "xiaomi") {
+      const battery = readBatteryOptimization();
+      steps.push({
+        id: "battery",
+        title: "Mobile.Voip.setupBatteryTitle",
+        description: "Mobile.Voip.setupBattery",
+        ready: battery.supported ? battery.ignored : null,
+        group: "enhanced",
+      } as VoipPermissionStep);
+      steps.push({
+        id: "startup",
+        title: "Mobile.Voip.setupStartupTitle",
+        description: "Mobile.Voip.setupStartup",
+        ready: readVendorCallSettingsReview(status)["vendorStartup"] == true,
+        manual: true,
+        group: "enhanced",
+      } as VoipPermissionStep);
+    }
   }
   return steps;
+}
+
+/** 小米自启动管理页（MIUI 安全中心）。失败返回 false，由调用方回落到权限编辑页。 */
+export function openVendorStartupSettings(): boolean {
+  const activity = UTSAndroid.getUniActivity();
+  if (activity == null) return false;
+  try {
+    const intent = new Intent("miui.intent.action.OP_AUTO_START");
+    intent.setPackage("com.miui.securitycenter");
+    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+    activity!!.startActivity(intent);
+    return true;
+  } catch (_e) {
+    return false;
+  }
 }
 // #endif

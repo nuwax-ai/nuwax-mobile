@@ -7,15 +7,23 @@ import zipfile
 from pathlib import Path
 
 
-IOS_VOIP_RINGTONE = (Path(__file__).resolve().parents[3]
-    / 'uni_modules/nuwax-voip/utssdk/app-ios/Resources/nuwax_voip_ring.wav')
 IOS_LAUNCH_STORYBOARD = 'LaunchScreen'
+IOS_INVITATION_RINGTONE = (Path(__file__).resolve().parents[3]
+    / 'uni_modules/nuwax-voip/utssdk/app-ios/Resources/nuwax_voip_ring.caf')
 
 
-def verify_bundled_ringtone(app):
-    embedded = app / IOS_VOIP_RINGTONE.name
-    if not embedded.is_file() or embedded.read_bytes() != IOS_VOIP_RINGTONE.read_bytes():
-        raise ValueError('Missing or stale native VoIP ringtone in the main iOS App bundle')
+def verify_app_call_configuration(app, info):
+    embedded_ringtone = app / IOS_INVITATION_RINGTONE.name
+    if not embedded_ringtone.is_file() or embedded_ringtone.read_bytes() != IOS_INVITATION_RINGTONE.read_bytes():
+        raise ValueError('Missing or stale invitation ringtone in the main iOS App bundle')
+    modes = set(info.get('UIBackgroundModes', []))
+    if 'voip' in modes or not {'audio', 'remote-notification'}.issubset(modes):
+        raise ValueError('App must keep call audio and normal notifications without the VoIP background mode')
+    # The voice-note plugin separately observes other apps' calls for recording interruptions.
+    bridge = app / 'Frameworks/unimoduleNuwaxVoip.framework/unimoduleNuwaxVoip'
+    linked = subprocess.run(['otool', '-L', str(bridge)], capture_output=True, text=True, check=True).stdout
+    if any(f'/{name}.framework/' in linked for name in ('CallKit', 'LiveCommunicationKit', 'PushKit')):
+        raise ValueError('The iOS in-app calling module still links a system calling framework')
 
 
 def verify_launch_storyboard(app, info):
@@ -143,8 +151,6 @@ def verify_business_qa(app, info, project):
         raise ValueError('Unexpected stale QA metadata in current-project host')
     if info.get('uniapp-x', {}).get('ipatype') != 2 or (app / 'Frameworks/DCloudDebugServe.framework').exists():
         raise ValueError('Standalone QA must not depend on the HBuilderX debug host')
-    if not {'audio', 'voip', 'remote-notification'}.issubset(info.get('UIBackgroundModes', [])):
-        raise ValueError('Missing call background modes')
     if not all(info.get(key) for key in ('NSMicrophoneUsageDescription', 'NSCameraUsageDescription')):
         raise ValueError('Missing call privacy descriptions')
     if info.get('NSAppTransportSecurity', {}).get('NSAllowsArbitraryLoads'):
@@ -174,9 +180,9 @@ if __name__ == '__main__':
     info = plistlib.loads((app / 'Info.plist').read_bytes())
     verify_signed_push(info, plistlib.loads(result.stdout))
     verify_launch_storyboard(app, info)
+    verify_app_call_configuration(app, info)
     if not info.get('NuwaxVoipDeviceTest'):
-        verify_bundled_ringtone(app)
         verify_native_launch_restore(app, info)
     if os.environ.get('NUWAX_IOS_QA_PROJECT') or os.environ.get('NUWAX_IOS_STANDALONE') == '1':
         verify_business_qa(app, info, os.environ.get('NUWAX_IOS_QA_PROJECT'))
-    print('Signed APNs VoIP metadata verified (no installation or upload)')
+    print('Signed iOS in-app calling and notification metadata verified')

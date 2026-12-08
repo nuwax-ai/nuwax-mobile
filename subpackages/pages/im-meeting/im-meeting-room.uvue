@@ -92,7 +92,12 @@
       <!-- 原生视频视图（Android TextureViewRenderer / iOS LiveKit VideoView）：
            独自一人 + 开摄像头 + 已连上时挂载，init 里把原生 View 绑到 native-view 上。
            鸿蒙使用独立的 ArkWeb 舞台。 -->
+      <!-- #ifdef APP-ANDROID -->
+      <native-view v-if="showSelfVideo && androidVideoViewsMounted" :key="androidVideoViewVersion" class="mr-stage__video" @init="handleVideoInit" />
+      <!-- #endif -->
+      <!-- #ifdef APP-IOS -->
       <native-view v-if="showSelfVideo" class="mr-stage__video" @init="handleVideoInit" />
+      <!-- #endif -->
       <!-- #endif -->
 
       <!-- 视频层左上角：切换前后摄像头（默认前置） -->
@@ -107,6 +112,7 @@
           class="mr-avatar-big__img"
           :src="myStageAvatar"
           mode="aspectFill"
+          :fade-show="false"
           @error="handleMyAvatarError"
         />
         <text v-else class="mr-avatar-big__text">{{ myInitial }}</text>
@@ -156,11 +162,21 @@
             >
               <!-- #ifdef APP-ANDROID || APP-IOS -->
               <!-- 远端已订阅到视频：格子里用原生画面盖住头像 -->
+              <!-- #ifdef APP-ANDROID -->
+              <native-view
+                v-if="tile.hasVideo && androidVideoViewsMounted"
+                :key="androidVideoViewVersion"
+                class="mr-tile__video"
+                @init="handleTileVideoInit($event, tile)"
+              />
+              <!-- #endif -->
+              <!-- #ifdef APP-IOS -->
               <native-view
                 v-if="tile.hasVideo"
                 class="mr-tile__video"
                 @init="handleTileVideoInit($event, tile)"
               />
+              <!-- #endif -->
               <!-- #endif -->
               <!-- 有视频时**不渲染头像**：否则头像会盖在画面上（用户反馈"视频中间又出头像"） -->
               <!-- SVG 头像在 Android 上不能只靠 image 自身的 border-radius 裁圆，
@@ -174,6 +190,7 @@
                   class="mr-tile__img"
                   :src="tile.avatar"
                   mode="aspectFill"
+                  :fade-show="false"
                   @error="handleTileAvatarError(tile, tile.avatar)"
                 />
               </view>
@@ -274,6 +291,7 @@
               class="mr-thumb__img"
               :src="tile.avatar"
               mode="aspectFill"
+              :fade-show="false"
               @error="handleTileAvatarError(tile, tile.avatar)"
             />
             <text v-else class="mr-thumb__initial">{{ tile.initial }}</text>
@@ -301,6 +319,7 @@
               class="mr-thumb__img"
               :src="tile.avatar"
               mode="aspectFill"
+              :fade-show="false"
               @error="handleTileAvatarError(tile, tile.avatar)"
             />
             <text v-else class="mr-thumb__initial">{{ tile.initial }}</text>
@@ -352,7 +371,12 @@
     <!-- 共享全屏：点任意处退出；宫格此时已卸载，原生视图重新绑定到这一格 -->
     <view v-if="shareFullKey.length > 0" class="mr-fs" @click="closeShareFullscreen">
       <!-- #ifdef APP-ANDROID || APP-IOS -->
+      <!-- #ifdef APP-ANDROID -->
+      <native-view v-if="videoBridgeReady && androidVideoViewsMounted" :key="androidVideoViewVersion" class="mr-fs__video" @init="handleFullscreenVideoInit" />
+      <!-- #endif -->
+      <!-- #ifdef APP-IOS -->
       <native-view v-if="videoBridgeReady" class="mr-fs__video" @init="handleFullscreenVideoInit" />
+      <!-- #endif -->
       <!-- #endif -->
       <view class="mr-fs__bar">
         <text class="mr-fs__name">{{ shareFullName }}</text>
@@ -602,7 +626,7 @@
               <view v-for="tile in tiles" :key="tile.key" class="mr-member mr-member--tile">
                 <view class="mr-member__line">
                   <view v-if="tile.avatar.length > 0 && tile.avatarFailed != true" class="mr-avatar">
-                    <image class="mr-avatar__img" :src="tile.avatar" mode="aspectFill" @error="handleTileAvatarError(tile, tile.avatar)" />
+                    <image class="mr-avatar__img" :src="tile.avatar" mode="aspectFill" :fade-show="false" @error="handleTileAvatarError(tile, tile.avatar)" />
                   </view>
                   <view v-else class="mr-avatar">
                     <text class="mr-avatar__text">{{ tile.initial }}</text>
@@ -916,6 +940,12 @@
   /** 联系人展示名（服务端已按 备注>昵称>账号 算好）：参与者接口的名字可能只是「用户+id」。 */
   let nameByUser = new Map<string, string>();
   let avatarLoaded = false;
+  /**
+   * 本页已确认加载失败的展示地址。成员列表每 3 秒会重建 StageTile；不在页面级记忆的话，
+   * 行内 avatarFailed 会随旧对象丢失，失败头像就会「图片→首字→图片」循环闪动。
+   * 地址真正变化后自然是新 key，可正常再尝试一次。
+   */
+  const failedParticipantAvatarUrls = new Set<string>();
   /** 在线成员轮询：只在已连接时跑（3 秒一次，成员进出更跟手；单人房请求量可忽略）。 */
   let peopleTimer = -1;
   /** 请求序号：并发时只认最后一次回包，避免旧列表盖掉新列表。 */
@@ -1011,6 +1041,11 @@
   const cameraOn = ref<boolean>(false);
   /** 旧 iOS 基座还把 UIView 返回给页面，不能挂载原生预览。 */
   const videoBridgeReady = ref<boolean>(true);
+  // #ifdef APP-ANDROID
+  // 息屏后 TextureView 的 Surface 可能已失效；回到页面必须重新触发 native-view init。
+  const androidVideoViewVersion = ref<number>(0);
+  const androidVideoViewsMounted = ref<boolean>(true);
+  // #endif
   const speakerOn = ref<boolean>(true);
   /** 「已进行」的时钟：只在进行中每 10s 推一次，避免整页每秒重渲染。 */
   const nowMs = ref<number>(0);
@@ -3078,9 +3113,11 @@
     for (let i = 0; i < list.length; i++) {
       const tile = list[i];
       if (tile.key == key && tile.avatarRaw == raw) {
-        if (tile.avatar != resolved || tile.avatarFailed) {
+        const failed = failedParticipantAvatarUrls.has(resolved);
+        if (tile.avatar != resolved || tile.avatarFailed != failed) {
           tile.avatar = resolved;
-          tile.avatarFailed = false;
+          // 解析回原地址不代表图片已经可用；继承该展示地址的真实加载失败状态。
+          tile.avatarFailed = failed;
           changed = true;
         }
       }
@@ -3158,6 +3195,7 @@
       if (t.avatarRaw.length > 0 && t.avatar.length == 0) {
         t.avatar = imAvatarDisplayUrl(t.avatarRaw, 96);
       }
+      t.avatarFailed = t.avatar.length > 0 && failedParticipantAvatarUrls.has(t.avatar);
       // 联系人表可能比成员列表后到：补上展示名（含把「用户+id」换成人名）
       const contactName = t.userId.length > 0 ? nameByUser.get(t.userId) : null;
       if (contactName != null && contactName.length > 0) {
@@ -3232,6 +3270,9 @@
   function handleTileAvatarError(tile: StageTile, failedAvatar: string): void {
     const key = tile.key;
     const raw = tile.avatarRaw;
+    if (failedAvatar.length > 0) {
+      failedParticipantAvatarUrls.add(failedAvatar);
+    }
     setTimeout(() => {
       const list = tiles.value;
       const next: StageTile[] = [];
@@ -3634,6 +3675,13 @@
       const list = data as UTSJSONObject[];
       const mine = getCachedMyInfo();
       const myUserId = mine != null ? mine.userId : "";
+      // 轮询快照只负责更新实时状态；头像补全属于 best-effort，某一轮缺字段时沿用上轮，
+      // 避免平台资料接口短暂降级造成「真图/首字」每 3 秒来回切换。
+      const previousByKey = new Map<string, StageTile>();
+      const previousTiles = tiles.value;
+      for (let i = 0; i < previousTiles.length; i++) {
+        previousByKey.set(previousTiles[i].key, previousTiles[i]);
+      }
       let foundLocal = false;
       let localCanPublishMic = localMicPublishAllowed.value;
       // 哪些远端已经订阅到视频（原生层查询；空数组=没人开视频）
@@ -3793,8 +3841,19 @@
           const fromMap = avatarByUser.get(uid);
           avatarRaw = fromMap != null ? fromMap : "";
         }
+        const previousTile = previousByKey.get(tile.key);
+        if (avatarRaw.length == 0 && previousTile != null && previousTile.avatarRaw.length > 0) {
+          avatarRaw = previousTile.avatarRaw;
+        }
         tile.avatarRaw = avatarRaw;
-        tile.avatar = imAvatarDisplayUrl(tile.avatarRaw, 96);
+        // 同一原始地址优先沿用上一轮已经解析好的 blob/temp/data 地址，避免每轮先退回
+        // 原地址再异步升级；首次出现或地址真正变化时才走同步缓存入口。
+        if (previousTile != null && previousTile.avatarRaw == tile.avatarRaw && previousTile.avatar.length > 0) {
+          tile.avatar = previousTile.avatar;
+        } else {
+          tile.avatar = imAvatarDisplayUrl(tile.avatarRaw, 96);
+        }
+        tile.avatarFailed = tile.avatar.length > 0 && failedParticipantAvatarUrls.has(tile.avatar);
         // 视频格：自己看本机预览（开摄像头才有）；远端还要同时校验成员接口里的
         // CAMERA 轨道未静音。iOS/Android 关闭摄像头后原生层可能仍保留已订阅的
         // identity，仅看 videoIds 会让 native-view 一直显示关闭前的最后一帧。
@@ -4924,6 +4983,19 @@
       return;
     }
     meetingMediaReconcile();
+    // #ifdef APP-ANDROID
+    // Android 息屏只保证 App.onHide/onShow，不保证页面 onHide 成对触发。
+    // key 在 uni-app x 的 native-view 上不会可靠触发 @init；必须先 v-if 卸载，再延迟挂载。
+    androidVideoViewsMounted.value = false;
+    meetingMediaReleasePageViews();
+    androidVideoViewVersion.value += 1;
+    setTimeout(() => {
+      if (pageUnmounted || meetingClosing || meetingMediaActiveRoom() != roomRaw.value) return;
+      androidVideoViewsMounted.value = true;
+    }, 50);
+    // #endif
+    // Android 必须先释放息屏前失效的 TextureView，再通知原生层页面已恢复；
+    // 原生收到可见状态后会重建 Camera2 capturer，新 native-view 随后绑定新画面。
     meetingMediaSetPageVisible(true);
     meetingMediaConfirmPageVisible(roomRaw.value);
     refreshMediaState();

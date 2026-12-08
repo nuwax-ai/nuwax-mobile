@@ -1,0 +1,1195 @@
+import { computed, ref, type ComponentPublicInstance } from "vue";
+import { ImCardAction, ImMsgRow, ImReaction, ImReactionChip } from "../chat-view-model/message-types";
+import { plainBodyForCopy } from "../chat-view-model/message-rich-text";
+import { parseReactions, readString } from "../chat-view-model/message-record";
+import { buildForwardSnapshot } from "../chat-view-model/forward-snapshot";
+import { SUCCESS_CODE } from "@/constants/codes.constants";
+import { apiImDeleteMsg, apiImMsgAddReaction, apiImRecentEmojis, apiImRecordEmojiUsage, apiImMsgRemoveReaction, apiImMsgRunAction, apiImPinMsg, apiImRevokeMsg, apiImUnpinMsg } from "@/servers/im";
+import { MsgActionItem } from "@/types/interfaces/msgActionItem";
+import { apiResCode, apiResData, apiResMessage } from "@/utils/apiResponse";
+// #ifdef APP-HARMONY
+import { markNativeMeetingInviteHandled } from "@/features/voip/integration";
+// #endif
+import { apiImMeetingInviteHandled } from "@/servers/imMeeting";
+import { hideHandledMeetingInviteBanner } from "@/utils/im/meetingInviteBanner";
+// #ifdef APP
+import { saveVideoToAlbumInApp } from "@/utils/appWebViewImagePreview";
+// #endif
+import { ImForwardItem, ImForwardSession, openImForward } from "@/utils/im/imForwardSession";
+import { meetingBusyKey } from "@/utils/meeting/meetingMediaBusy";
+import { t as translateFn, toI18nParams } from "@/utils/i18n";
+import { setChatNewMsgTipCount } from "@/utils/chatNewMsgTip.uts";
+import type { ChatViewRuntime } from "./chat-view-runtime";
+import { ImPinInfo } from "./chat-navigation";
+import { t, tCount } from "./chat-text";
+
+/** 消息菜单、回复、表情、选中和转发。 */
+export class ChatMessageActions {
+  private readonly view: ChatViewRuntime;
+
+  constructor(view: ChatViewRuntime) {
+    this.view = view;
+  }
+
+  /**
+   * 表情面板字表（与 PC 端 nuwax-im-web lib/emoji.ts 的 EMOJIS 完全一致，
+   * 两端面板同步维护）。11 行 × 8 列，飞书网格 12.5% 宽自适应。
+   */
+  readonly EMOJIS: string[] = [
+    "😀", "😃", "😄", "😁", "😆", "😅", "🤣", "😂",
+    "🙂", "🙃", "😉", "😊", "😇", "🥰", "😍", "🤩",
+    "😘", "😗", "😋", "😛", "😜", "🤪", "🤗", "🤭",
+    "🤫", "🤔", "🤐", "😐", "😑", "😶", "😏", "😒",
+    "🙄", "😬", "😌", "😔", "😪", "😴", "😷", "🤒",
+    "🤕", "🤢", "🥵", "🥶", "😵", "🤯", "🤠", "🥳",
+    "😎", "🤓", "🧐", "😕", "😟", "🙁", "😮", "😲",
+    "😳", "🥺", "😢", "😭", "😱", "😖", "😞", "😩",
+    "😫", "😤", "😡", "🤬", "👍", "👎", "👌", "🙏",
+    "👏", "🙌", "🤝", "💪", "✌️", "🤞", "❤️", "💔",
+    "💯", "🎉", "✨", "🔥", "⭐", "✅", "❌", "⚠️",
+  ];
+
+  /** 表情网格列数（= PC 端 8 列同款；面板常用行的截断也用它——恒一行）。 */
+  private readonly EMOJI_COLS = 8;
+
+  /**
+   * 平铺字表按列数切二维行表：模板按行渲染（行内不换行），不再依赖 flex-wrap——
+   * App 端 12.5% 宽的亚像素取整误差会把第 8 个 cell 挤到下一行（一排只显 7 个
+   * 的根因）；分行后宽度余差由 cell 的 flex-shrink 吸收。
+   */
+  private chunkEmojiRows(src: string[], cols: number): string[][] {
+    const rows: string[][] = [];
+    for (let i = 0; i < src.length; i += cols) {
+      const end = Math.min(i + cols, src.length);
+      const row: string[] = [];
+      for (let j = i; j < end; j++) {
+        row.push(src[j]);
+      }
+      rows.push(row);
+    }
+    return rows;
+  }
+
+  /** 表情面板行表（EMOJIS 静态预切，88 个 = 11 行 × 8 列；模板嵌套 v-for 渲染）。 */
+  readonly EMOJI_ROWS: string[][] = this.chunkEmojiRows(this.EMOJIS, this.EMOJI_COLS);
+
+  /**
+   * 长按弹窗顶部表情快选条默认组（飞书同款一排；与 EMOJIS 全量表共存，展开键弹出
+   * 完整网格）。★DEV-318 起快选条第一行 = 我的常用表情（GET /emojis/recent，服务端
+   * 序不重排），本组降级为「兜底/补齐」：常用不足一排时依次补齐（跳过已出现），
+   * 新用户（常用为空）完整显示本组——避免"刚进来一排空"以为功能坏了（对齐 PC
+   * lib/emojiUsage quickEmojis 拍板）。条内出现过的 emoji 会高亮为已选。
+   */
+  private readonly QUICK_EMOJIS: string[] = ["👍", "❤️", "😂", "😮", "😢", "🙏", "🎉"];
+
+  // ===== 长按消息操作弹窗 =====
+  /** 当前操作目标，弹窗关闭后清空。 */
+  private readonly selectedId = ref<string>("");
+
+  /** 弹窗动作列表（buildActionsFor 按消息状态/角色算好传入）。 */
+  readonly sheetActions = ref<MsgActionItem[]>([]);
+
+  readonly actionSheetRef = ref<any | null>(null);
+
+  /** 选择复制弹层（长按面板「选择复制」动作）：正文剥标记后的纯文本 + 弹层实例。 */
+  readonly selectCopyRef = ref<any | null>(null);
+
+  readonly selectCopyText = ref<string>("");
+
+  // 表情快选条数据（sheetQuickEmojis computed 定义在「表情回复 + 多选转发」
+  // 块：依赖 canReactMsg，UTS→Kotlin 须先定义后引用）
+
+  // ===== 删除消息二次确认（confirm-modal 全页一个实例；打开时记 pendingDeleteMsg，
+  //       确认回调取它执行——同 message.uvue 确认弹窗模式） =====
+  readonly confirmModalRef = ref<any | null>(null);
+
+  /** 待删除消息（null=确认弹窗未挂着任何操作）。 */
+  private pendingDeleteMsg: ImMsgRow | null = null;
+
+  /** 消息当前置顶信息（命中返回 ImPinInfo，未置顶返回 null）。 */
+  pinInfoOf(msg: ImMsgRow): ImPinInfo | null {
+    const pins = this.view.navigation.pinnedPins.value;
+    for (let i = 0; i < pins.length; i++) {
+      if (pins[i].msgId == msg.msgId) {
+        return pins[i];
+      }
+    }
+    return null;
+  }
+
+  private isPinnedMsg(msg: ImMsgRow): boolean {
+    return this.pinInfoOf(msg) != null;
+  }
+
+  /**
+   * pin 操作人署名：成员表 → 我 → p2p 对方 → 兜底「有人」。
+   * ★仅模板调用（读 members/pinnedPins，成员表晚到时自动重渲染补正署名）。
+   */
+  private pinNameOf(pin: ImPinInfo): string {
+    const by = pin.pinBy;
+    if (by.length > 0) {
+      if (this.view.session.myUserId.value.length > 0 && by == this.view.session.myUserId.value) {
+        const mine = this.view.session.myDisplayName.value;
+        if (mine.length > 0) {
+          return mine;
+        }
+      }
+      const ms = this.view.session.members.value;
+      for (let i = 0; i < ms.length; i++) {
+        if (ms[i].userId == by) {
+          const nick = ms[i].nickName;
+          if (nick.length > 0) {
+            return nick;
+          }
+          if (ms[i].name.length > 0) {
+            return ms[i].name;
+          }
+        }
+      }
+      if (this.view.session.isGroupLike.value != true && this.view.session.myUserId.value.length > 0 && by != this.view.session.myUserId.value) {
+        const peer = this.view.session.titleName.value;
+        if (peer.length > 0 && peer != t("Mobile.Common.conversations")) {
+          return peer;
+        }
+      }
+    }
+    return t("Mobile.Message.pinnedByFallback");
+  }
+
+  /** Pin 署名行文案：群=「…对所有群成员可见」，p2p=短版。 */
+  pinInfoTextOf(msg: ImMsgRow): string {
+    const pin = this.pinInfoOf(msg);
+    if (pin == null) {
+      return "";
+    }
+    const params = new Map<string, string | number>();
+    params.set("name", this.pinNameOf(pin));
+    const key = this.view.session.isGroupLike.value ? "Mobile.Message.msgPinnedByGroup" : "Mobile.Message.msgPinnedByP2p";
+    return translateFn(key, toI18nParams(params), "");
+  }
+
+  // ===== 多选态总开关（表情 chip 的多选吞击要用，先于各分区声明） =====
+  readonly multiSelectMode = ref<boolean>(false);
+
+  /** 多选态静默吞点击（气泡内子元素的入口用：点击会冒泡到气泡层由 multiGuard 统一切换，
+   *  这里再切一次会双 toggle 抵消）。 */
+  multiSwallow(): boolean {
+    return this.multiSelectMode.value;
+  }
+
+  // ===== 表情回复（长按弹窗快选条 + 气泡下 chips；协议/快照语义见 servers/im.uts 表情回复域） =====
+
+  /** 可加表情：正常态、已确认的消息（撤回行/发送中行不可加；类型不限，权限权威在服务端）。 */
+  private canReactMsg(msg: ImMsgRow): boolean {
+    return msg.revoked != true && msg.status == 1 && this.view.presentation.isConfirmedRow(msg) && msg.sendTime > 0;
+  }
+
+  /** 当前用户已在消息上用过的 emoji 集合（快选条高亮用）。 */
+  private myEmojisOf(msg: ImMsgRow): string[] {
+    const out: string[] = [];
+    const rs = msg.reactions;
+    for (let i = 0; i < rs.length; i++) {
+      if (rs[i].userId == this.view.session.myUserId.value && out.indexOf(rs[i].emoji) < 0) {
+        out.push(rs[i].emoji);
+      }
+    }
+    return out;
+  }
+
+  /** 单条 reaction 的展示名：userName 空兜底「未知用户」（与搜索页同文案键）。 */
+  private reactionNameOf(r: ImReaction): string {
+    return r.userName.length > 0 ? r.userName : t("Mobile.Message.imSearchUnknownUser");
+  }
+
+  /** 内容区末行 chips：按 emoji 首次出现顺序聚合（emoji + 用户名空格拼接 + 是否含我）。 */
+  reactionChipsOf(msg: ImMsgRow): ImReactionChip[] {
+    const chips: ImReactionChip[] = [];
+    const rs = msg.reactions;
+    for (let i = 0; i < rs.length; i++) {
+      const r = rs[i];
+      let hit: ImReactionChip | null = null;
+      for (let j = 0; j < chips.length; j++) {
+        if (chips[j].emoji == r.emoji) {
+          hit = chips[j];
+          break;
+        }
+      }
+      if (hit == null) {
+        const c = new ImReactionChip();
+        c.emoji = r.emoji;
+        c.namesText = this.reactionNameOf(r);
+        c.mine = r.userId == this.view.session.myUserId.value;
+        chips.push(c);
+      } else {
+        hit.namesText = `${hit.namesText} ${this.reactionNameOf(r)}`;
+        if (r.userId == this.view.session.myUserId.value) {
+          hit.mine = true;
+        }
+      }
+    }
+    return chips;
+  }
+
+  /** reactions 全量快照就地替换目标行（REST 响应与 WS 3008 同构：整体替换，无本地合并）。 */
+  applyReactionSnapshot(msgId: string, raw: any | null): void {
+    const rows = this.view.timeline.messages.value;
+    for (let i = 0; i < rows.length; i++) {
+      if (rows[i].msgId == msgId) {
+        rows[i].reactions = parseReactions(raw);
+        this.view.media.scheduleChatMediaRefresh();
+        return;
+      }
+    }
+  }
+
+  /**
+   * 乐观更新：点表情瞬间按预期结果本地增删我的 reaction（换新数组触发渲染）。
+   * 返回点击前快照（原数组不动，供失败回滚）；行未找到返回 null（未应用，无需回滚）。
+   */
+  private applyOptimisticReaction(msgId: string, add: boolean, emoji: string): ImReaction[] | null {
+    const rows = this.view.timeline.messages.value;
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i];
+      if (row.msgId != msgId) {
+        continue;
+      }
+      const before = row.reactions;
+      const next: ImReaction[] = [];
+      const rs = row.reactions;
+      for (let k = 0; k < rs.length; k++) {
+        // 我的该 emoji 条目始终跳过：取消=删除；添加=防重（toggle 语义下正常不重）
+        if (rs[k].userId == this.view.session.myUserId.value && rs[k].emoji == emoji) {
+          continue;
+        }
+        next.push(rs[k]);
+      }
+      if (add == true) {
+        const mine = new ImReaction();
+        mine.emoji = emoji;
+        mine.userId = this.view.session.myUserId.value;
+        mine.userName = this.view.session.myDisplayName.value;
+        next.push(mine);
+      }
+      row.reactions = next;
+      this.view.media.scheduleChatMediaRefresh();
+      return before;
+    }
+    return null;
+  }
+
+  /** 乐观更新失败回滚：恢复点击前快照（REST 失败路径；成功路径由权威快照覆盖）。 */
+  private rollbackReaction(msgId: string, before: ImReaction[] | null): void {
+    const snap = before;
+    if (snap == null) {
+      return;
+    }
+    const rows = this.view.timeline.messages.value;
+    for (let i = 0; i < rows.length; i++) {
+      if (rows[i].msgId == msgId) {
+        rows[i].reactions = snap;
+        this.view.media.scheduleChatMediaRefresh();
+        return;
+      }
+    }
+  }
+
+  // ===== 常用表情（DEV-318 对齐 PC：长按面板第一行数据源 + 点表情记账） =====
+
+  /** 常用表情上限（= 服务端 USER_EMOJI_RECENT_MAX=24：接口无分页，24 就是返回量上界）。 */
+  private readonly RECENT_EMOJI_MAX = 24;
+
+  /** 我的常用表情（GET /emojis/recent 归一后的 emoji 串，服务端序：useCount 降 →
+   *  lastUseTime 降 → id 降，★不重排；空 = 新用户或未拉到，快选条回落默认组）。
+   *  用户级资源与会话无关：切会话不重拉不清空（无实时帧，跨端刚用的靠面板拉起时刷新）。 */
+  readonly recentEmojis = ref<string[]>([]);
+
+  /** /emojis/recent 的 data 归一（对齐 PC normalizeRecentEmojis）：丢 emoji 空行、
+   *  按 emoji 去重保留首次、截 RECENT_EMOJI_MAX 防上限变更撑爆面板。 */
+  private parseRecentEmojis(dataRaw: any | null): string[] {
+    const out: string[] = [];
+    if (dataRaw == null || Array.isArray(dataRaw) != true) {
+      return out;
+    }
+    const rows = dataRaw as UTSJSONObject[];
+    for (let i = 0; i < rows.length; i++) {
+      if (out.length >= this.RECENT_EMOJI_MAX) {
+        break;
+      }
+      const emoji = readString(rows[i], "emoji").trim();
+      if (emoji.length > 0 && out.indexOf(emoji) < 0) {
+        out.push(emoji);
+      }
+    }
+    return out;
+  }
+
+  /** 拉常用表情（进页预热 + 每次长按面板拉起时刷新，PC 开面板重拉同款）。★失败静默
+   *  保留旧值：写空会把"没拉到"伪装成"没有常用"，快选条闪回默认组。 */
+  async loadRecentEmojis(): Promise<void> {
+    try {
+      const res = await apiImRecentEmojis();
+      if (!this.view.session.isChatCurrent()) return;
+      if (apiResCode(res) == SUCCESS_CODE) {
+        this.recentEmojis.value = this.parseRecentEmojis(apiResData<any>(res));
+      }
+    } catch (_error) {
+      // 静默：回落默认组，下次长按再试
+    }
+  }
+
+  /** 面板常用行（输入坞表情面板 + 展开面板共用的首行）：截一行 8 个【真实历史】，
+   *  不补默认组（对齐 PC 带标题常用行的纪律——不掺假数据；空则整段隐藏不渲染）。 */
+  readonly panelRecentEmojis = computed((): string[] => {
+    const out: string[] = [];
+    const recent = this.recentEmojis.value;
+    for (let i = 0; i < recent.length && out.length < this.EMOJI_COLS; i++) {
+      out.push(recent[i]);
+    }
+    return out;
+  });
+
+  /** 快选条列表：我的常用在前（服务端序）+ QUICK_EMOJIS 依次补齐至满排（跳过已出现；
+   *  常用已满排则不补不截——条可横滚，24 条以内整排展示）。 */
+  private buildQuickEmojis(): string[] {
+    const out: string[] = [];
+    const recent = this.recentEmojis.value;
+    for (let i = 0; i < recent.length; i++) {
+      if (out.indexOf(recent[i]) < 0) {
+        out.push(recent[i]);
+      }
+    }
+    for (let i = 0; i < this.QUICK_EMOJIS.length && out.length < this.QUICK_EMOJIS.length; i++) {
+      if (out.indexOf(this.QUICK_EMOJIS[i]) < 0) {
+        out.push(this.QUICK_EMOJIS[i]);
+      }
+    }
+    return out;
+  }
+
+  /** 记一次「我用了这个表情」（POST /emojis/usage，PC 两入口同款：回应点选 +
+   *  输入面板插入）。★计数器不幂等不重试；失败静默（服务端写失败也只回 data=false
+   *  ——记账是附属动作，永不拖挂主流程）。 */
+  async recordEmojiUsage(emoji: string): Promise<void> {
+    const clean = emoji.trim();
+    if (clean.length == 0) {
+      return;
+    }
+    try {
+      await apiImRecordEmojiUsage(clean);
+    } catch (_error) {
+      // fire-and-forget：不弹错、不重试（重试一次=用户多用一次）
+    }
+  }
+
+  /** 加/取消表情：我加过该 emoji ⇒ 取消，否则添加。点下瞬间先乐观本地增删（chips 即时变化，
+      不等 REST 往返），REST 响应 / WS 3008 的全量快照随后权威覆盖；失败回滚并 toast。 */
+  private async handleActionReact(msg: ImMsgRow, emoji: string): Promise<void> {
+    if (this.view.session.convId.value.length == 0) {
+      return;
+    }
+    // 记一次常用表情（PC doReact 同款落点：快选条/展开网格/chip 三入口都收敛到这里，
+    // 点选即记账——与 toggle 方向、回应成败无关；不 await 不影响回应时序）
+    this.recordEmojiUsage(emoji);
+    const mine = this.myEmojisOf(msg).indexOf(emoji) >= 0;
+    const before = this.applyOptimisticReaction(msg.msgId, mine != true, emoji);
+    try {
+      const res = mine
+        ? await apiImMsgRemoveReaction(this.view.session.convId.value, msg.msgId, emoji)
+        : await apiImMsgAddReaction(this.view.session.convId.value, msg.msgId, emoji);
+      if (!this.view.session.isChatCurrent()) return;
+      if (apiResCode(res) == SUCCESS_CODE) {
+        const dataRaw = apiResData<any>(res);
+        const dataObj = dataRaw != null ? (dataRaw as UTSJSONObject) : null;
+        this.applyReactionSnapshot(msg.msgId, dataObj == null ? null : dataObj["reactions"]);
+      } else {
+        this.rollbackReaction(msg.msgId, before);
+        const message = apiResMessage(res);
+        uni.showToast({ title: message.length > 0 ? message : t("Mobile.Common.operationFailed"), icon: "none" });
+      }
+    } catch (_error) {
+      this.rollbackReaction(msg.msgId, before);
+      uni.showToast({ title: t("Mobile.Common.operationFailed"), icon: "none" });
+    }
+  }
+
+  /** 点气泡下 chip：同 handleActionReact 的 toggle 语义（多选态吞掉，点气泡本体去选中）。 */
+  handleReactionChipTap(msg: ImMsgRow, chip: ImReactionChip): void {
+    // rowPressFired：长按拉面板后抬手补发的 click 吞掉（三星等端长按抬手仍合成
+    // click，不吞会反向 toggle 表情；同 handleBubbleTap 的守卫口径）
+    if (this.view.gestures.rowPressFired || this.view.gestures.pageTapSwallowed() || this.multiSwallow()) {
+      return;
+    }
+    this.handleActionReact(msg, chip.emoji);
+  }
+
+  /** 表情快选条：可回复的正常消息才显示（撤回/发送中行不可加表情）；第一行 = 我的
+   *  常用表情（buildQuickEmojis：常用在前 + 默认组补齐）。 */
+  readonly sheetQuickEmojis = computed((): string[] => {
+    const id = this.selectedId.value;
+    if (id.length == 0) {
+      return [] as string[];
+    }
+    const rows = this.view.timeline.messages.value;
+    for (let i = 0; i < rows.length; i++) {
+      if (rows[i].msgId == id) {
+        return this.canReactMsg(rows[i]) ? this.buildQuickEmojis() : ([] as string[]);
+      }
+    }
+    return [] as string[];
+  });
+
+  // ===== 多选 + 转发（飞书式：长按「多选」进选择态，底部工具条逐条/合并转发） =====
+
+  /** 合并转发 items 上限（服务端 ImMergeForwardBodies MAX_ITEMS=50，超限拒绝不截断）。 */
+  readonly MULTI_MERGE_MAX = 50;
+
+  /** 可转发的六型白名单（PC lib/forward.ts FORWARDABLE_TYPES 同源；merge_forward 禁嵌套）。 */
+  private readonly FORWARDABLE_TYPES: string[] = ["text", "rich_text", "image", "file", "audio", "video"];
+
+  /** 已选消息 msgId 集合（渲染按 messages 顺序，与点选顺序无关）。 */
+  readonly multiSelectedIds = ref<string[]>([]);
+
+  /** 可转发：六型白名单 + 正常态 + 已确认 + 有服务端时间戳（合并快照 sendTime 必填）。 */
+  private canForwardMsg(msg: ImMsgRow): boolean {
+    if (msg.revoked || msg.status != 1 || this.view.presentation.isConfirmedRow(msg) != true || msg.sendTime <= 0) {
+      return false;
+    }
+    return this.FORWARDABLE_TYPES.indexOf(msg.msgType) >= 0;
+  }
+
+  isMultiSelected(msg: ImMsgRow): boolean {
+    return this.multiSelectedIds.value.indexOf(msg.msgId) >= 0;
+  }
+
+  /** 多选态勾选框样式：选中=主题色实心，可转未选=空心，不可转发=置灰。 */
+  multiCheckCls(msg: ImMsgRow): string {
+    if (this.canForwardMsg(msg) != true) {
+      return "chat-check--ban";
+    }
+    return this.isMultiSelected(msg) ? "chat-check--on" : "";
+  }
+
+  /** 进多选态：收键盘/面板（closeExpandSheet 体内联——其定义在后方，UTS 先用后定义会炸）；
+   *  长按起点消息可转发则预选（微信/飞书同款）。 */
+  private enterMultiSelect(msg: ImMsgRow): void {
+    if (this.view.composer.expanded.value) {
+      this.view.composer.expanded.value = false;
+      this.view.composer.expandPanel.value = "";
+      this.view.composer.expandFocusRequest.value = false;
+    }
+    if (this.view.composer.panelMode.value.length > 0) {
+      this.view.composer.panelMode.value = "";
+    }
+    uni.hideKeyboard({ complete: () => {} });
+    const ids: string[] = [];
+    if (this.canForwardMsg(msg)) {
+      ids.push(msg.msgId);
+    }
+    this.multiSelectedIds.value = ids;
+    this.multiSelectMode.value = true;
+    // 多选工具条占底部，提示一并收起（数值保留，退出多选再恢复）
+    setChatNewMsgTipCount(0);
+  }
+
+  exitMultiSelect(): void {
+    this.multiSelectMode.value = false;
+    this.multiSelectedIds.value = [];
+    // 多选期间的阅读位置没变，按现有行/基线恢复「N 条新消息」
+    this.view.timeline.refreshNewMsgTipCount();
+  }
+
+  /** 多选态点行/点勾选框：切选中；不可转发的行提示后忽略（系统行不渲染勾选框，气泡行仍可点）。 */
+  toggleMultiSelect(msg: ImMsgRow): void {
+    if (this.canForwardMsg(msg) != true) {
+      uni.showToast({ title: t("Mobile.Message.multiNotForwardable"), icon: "none" });
+      return;
+    }
+    const ids = this.multiSelectedIds.value;
+    const idx = ids.indexOf(msg.msgId);
+    if (idx >= 0) {
+      ids.splice(idx, 1);
+      this.multiSelectedIds.value = ids;
+    } else {
+      ids.push(msg.msgId);
+      this.multiSelectedIds.value = ids;
+    }
+  }
+
+  /** 多选态吞内容点击并切选中（气泡/图片消息等无父级 click 兜底的入口用；true=已处理）。 */
+  multiGuard(msg: ImMsgRow): boolean {
+    if (this.multiSelectMode.value != true) {
+      return false;
+    }
+    this.toggleMultiSelect(msg);
+    return true;
+  }
+
+  private buildForwardItemOf(message: ImMsgRow): ImForwardItem {
+    return buildForwardSnapshot(message, this.view.media.chatMediaOrigins, this.view.presentation.mergePreviewTextOf);
+  }
+
+  /** 按列表顺序（seq 升序）构建已选消息快照；空选中返回空数组。 */
+  private buildForwardItems(): ImForwardItem[] {
+    const items: ImForwardItem[] = [];
+    const rows = this.view.timeline.messages.value;
+    for (let i = 0; i < rows.length; i++) {
+      if (this.multiSelectedIds.value.indexOf(rows[i].msgId) < 0) {
+        continue;
+      }
+      if (this.canForwardMsg(rows[i]) != true) {
+        continue;
+      }
+      items.push(this.buildForwardItemOf(rows[i]));
+    }
+    return items;
+  }
+
+  /** 多选工具条转发：mode="single" 逐条 / "merge" 合并；载荷走 imForwardSession 暂存跳转发页。 */
+  handleMultiForward(mode: string): void {
+    if (this.view.gestures.pageTapSwallowed()) return;
+    const items = this.buildForwardItems();
+    if (items.length == 0) {
+      return;
+    }
+    if (mode == "merge" && items.length > this.MULTI_MERGE_MAX) {
+      uni.showToast({ title: tCount("Mobile.Message.multiMergeLimit", this.MULTI_MERGE_MAX), icon: "none" });
+      return;
+    }
+    const s = new ImForwardSession();
+    s.mode = mode;
+    s.sourceConvId = this.view.session.convId.value;
+    s.items = items;
+    this.exitMultiSelect();
+    openImForward(s);
+  }
+
+  /** 长按单条「转发」：单消息逐条转发（目标多选/搜索在转发页）。 */
+  private handleActionForward(msg: ImMsgRow): void {
+    const s = new ImForwardSession();
+    s.mode = "single";
+    s.sourceConvId = this.view.session.convId.value;
+    const item = this.buildForwardItemOf(msg);
+    const items: ImForwardItem[] = [item];
+    s.items = items;
+    openImForward(s);
+  }
+
+  // ===== 互动卡片（msgType=card）动作按钮：状态判据 + 点击执行（判据对齐 PC lib/card.ts，有单测钉住）=====
+
+  /** 服务端已定义的四个动作状态（openapi CardActionState.state）。 */
+  private readonly KNOWN_CARD_STATES: string[] = ["pending", "done", "stale", "forbidden"];
+
+  /** 正在执行的卡片动作 key（防连点；★只存 key：按钮状态由消息 body 驱动，本地另存一份会出现两个真源）。 */
+  private readonly cardBusyKey = ref<string>("");
+
+  /**
+   * 动作当前状态：state 缺失 ⇒ pending（可点——历史/纯展示卡服务端不回填，最常见，
+   * 读成"不许点"会让线上所有按钮一夜变灰）；有值但不认识 ⇒ unknown（fail-closed
+   * 不可点：给一个点了必报错的按钮是 UI 缺陷）。缺失=服务端没意见，未知=没听懂。
+   */
+  private cardActionStateOf(action: ImCardAction): string {
+    if (action.state.length == 0) {
+      return "pending";
+    }
+    return this.KNOWN_CARD_STATES.indexOf(action.state) >= 0 ? action.state : "unknown";
+  }
+
+  /** 只有 pending 能点（done/stale/forbidden/unknown 一律置灰；★别拿它猜业务，"过没过"只有服务端知道）。 */
+  cardActionClickable(action: ImCardAction): boolean {
+    return this.cardActionStateOf(action) == "pending";
+  }
+
+  /**
+   * 按钮区可见集：★整卡全部不可点（单据终态/失效/无权——服务端按单据给同卡
+   * 按钮回填同一状态与文案）时只显示第一个，避免并排两个相同文案的置灰按钮；
+   * 只要有按钮可点（含点击请求在途：另一按钮仍 pending）就全量展示。
+   */
+  cardVisibleActions(msg: ImMsgRow): ImCardAction[] {
+    const actions = msg.cardActions;
+    if (actions.length == 0) {
+      return actions;
+    }
+    let anyClickable = false;
+    for (let i = 0; i < actions.length; i++) {
+      if (this.cardActionClickable(actions[i])) {
+        anyClickable = true;
+        break;
+      }
+    }
+    if (anyClickable) {
+      return actions;
+    }
+    return [actions[0]];
+  }
+
+  /**
+   * 按钮文字：pending=label（不看 stateText，万一有值也不能顶掉按钮名字）；
+   * 其余优先服务端给定的 stateText（服务端改口径前端不发版），缺失按状态回落固定文案。
+   */
+  cardActionText(action: ImCardAction): string {
+    const state = this.cardActionStateOf(action);
+    if (state == "pending") {
+      return action.label;
+    }
+    const given = action.stateText.trim();
+    if (given.length > 0) {
+      return given;
+    }
+    if (state == "done") {
+      return t("Mobile.Message.cardStateDone");
+    }
+    if (state == "stale") {
+      return t("Mobile.Message.cardStateStale");
+    }
+    if (state == "forbidden") {
+      return t("Mobile.Message.cardStateForbidden");
+    }
+    return t("Mobile.Message.cardStateUnknown");
+  }
+
+  /** 按钮配色：style 只影响配色不影响语义；未知取值按 default 画（服务端加配色不打挂老客户端）。 */
+  cardBtnClass(msg: ImMsgRow, action: ImCardAction): string {
+    let cls = "";
+    // 执行中（防连点）与不可点同用置灰观感，文字仍是 label（读作"处理中"）
+    if (this.cardBusyKey.value == action.key || this.cardActionClickable(action) != true) {
+      cls = "chat-card__btn chat-card__btn--disabled";
+    } else if (action.style == "primary") {
+      cls = "chat-card__btn chat-card__btn--primary";
+    } else if (action.style == "danger") {
+      cls = "chat-card__btn chat-card__btn--danger";
+    } else {
+      cls = "chat-card__btn chat-card__btn--default";
+    }
+    // 按压中给按压反馈（触摸自驱，替代 hover-class）
+    if (this.view.gestures.pressTouchId.value == `c-${msg.msgId}-${action.key}`) {
+      cls += " chat-card__btn--active";
+    }
+    return cls;
+  }
+
+  cardBtnTextClass(action: ImCardAction): string {
+    if (this.cardBusyKey.value == action.key || this.cardActionClickable(action) != true) {
+      return "chat-card__btn-text chat-card__btn-text--disabled";
+    }
+    if (action.style == "primary") {
+      return "chat-card__btn-text chat-card__btn-text--on";
+    }
+    return "chat-card__btn-text";
+  }
+
+  /**
+   * 点击卡片动作按钮：POST msgRunAction（只回传 key；★不弹二次确认——卡片的存在
+   * 意义就是"在通知里一步办完"，照微信/钉钉群邀请卡）。返回 CardActionState 就地
+   * 合并回该按钮（不必重拉整条消息）；★forbidden/stale 是状态不是错误（HTTP 仍
+   * 200），就地置灰不弹错——弹红条反而像"系统坏了"。成功也不 toast：按钮就地
+   * 变成「已通过/已拒绝」本身就是最好的反馈。
+   */
+  async handleCardActionTap(msg: ImMsgRow, action: ImCardAction): Promise<void> {
+    if (this.view.gestures.pageTapSwallowed() || this.cardActionClickable(action) != true) {
+      return;
+    }
+    if (this.cardBusyKey.value.length > 0 || this.view.presentation.isConfirmedRow(msg) != true) {
+      return;
+    }
+    this.cardBusyKey.value = action.key;
+    try {
+      const res = await apiImMsgRunAction(msg.msgId, this.view.session.convId.value, action.key);
+      if (!this.view.session.isChatCurrent()) return;
+      this.cardBusyKey.value = "";
+      if (apiResCode(res) != SUCCESS_CODE) {
+        // 真失败（消息没了/不是卡片/网络）：与 PC 失败口径一致，toast 提示
+        uni.showToast({ title: t("Mobile.Common.operationFailed"), icon: "none" });
+        return;
+      }
+      // 200：就地合并新状态到被点按钮，并联动同卡其余 pending 按钮（服务端未给
+      // state 字段时按空串存 ⇒ 判据回落 pending）。★联动的口径与读路径一致：
+      // 服务端回填是按单据状态给整张卡的按钮同一终态文案（单子终态后同意/
+      // 拒绝都显示「已通过该入群申请」），点击瞬间就地模拟同一结果——否则
+      // 「点完同意拒绝还亮着」，用户再点虽被服务端幂等挡住无副作用，但界面该收口。
+      const dataRaw = apiResData<any>(res);
+      const stateObj = dataRaw != null ? (dataRaw as UTSJSONObject) : null;
+      const newState = stateObj != null ? readString(stateObj, "state") : "";
+      const newText = stateObj != null ? readString(stateObj, "text") : "";
+      const actions = msg.cardActions;
+      for (let i = 0; i < actions.length; i++) {
+        if (actions[i].key == action.key || this.cardActionStateOf(actions[i]) == "pending") {
+          actions[i].state = newState;
+          actions[i].stateText = newText;
+        }
+      }
+    } catch (_error) {
+      this.cardBusyKey.value = "";
+      uni.showToast({ title: t("Mobile.Common.operationFailed"), icon: "none" });
+    }
+  }
+
+  /** 气泡点按：失败行重发优先（先于语音播放/卡片详情——微信同款，失败行点哪都是重发）；
+   *  其余按类型分派。 */
+  handleBubbleTap(msg: ImMsgRow): void {
+    if (this.view.gestures.rowPressFired || this.view.gestures.pageTapSwallowed()) {
+      return;
+    }
+    if (this.multiGuard(msg)) {
+      return;
+    }
+    if (msg.status == 2 && msg.local) {
+      this.view.delivery.retrySendRow(msg);
+      return;
+    }
+    if (msg.msgType == "voip") {
+      this.view.navigation.redialVoipRecord(msg);
+      return;
+    }
+    // 语音消息：点按=播放/停止（微信同款；不出时间行）
+    if (msg.msgType == "audio" && msg.audioUrl.length > 0) {
+      this.view.media.handleAudioMsgTap(msg);
+      return;
+    }
+    // 合并转发卡片：点卡片拉起聊天记录详情侧栏（气泡内仅前 2 条预览）
+    if (msg.msgType == "merge_forward" && msg.mergeItems.length > 0) {
+      this.view.navigation.openMergeDetail(msg);
+      return;
+    }
+    // 会议邀请：上报已处理（其它端摘掉该邀请并停铃）+ 入会（create=false，绝不凭空建房）
+    if (msg.msgType == "meeting_invite" && msg.meetingRoom.length > 0) {
+      // ★整颗气泡都可点，不能只靠卡片里的按钮拦截：通话/会议中直接点气泡同样只提示，
+      //   不自动挂断当前通话（与 PC 会议邀请卡一致）。
+      if (meetingBusyKey().length > 0) {
+        uni.showToast({ title: t("Mobile.Meeting.finishCurrentMediaFirst"), icon: "none" });
+        return;
+      }
+      apiImMeetingInviteHandled(this.view.session.convId.value, msg.msgId, msg.meetingInviteId, msg.meetingRoom, true);
+      // 从聊天卡片进会也算「已处理」：收起全局邀请条并停铃，同一条邀请不再重复弹。
+      hideHandledMeetingInviteBanner(msg.msgId, msg.meetingInviteId);
+      // #ifdef APP-HARMONY
+      // 系统卡片可能还挂着同一条邀请，一并交给原生收起。
+      markNativeMeetingInviteHandled(msg.msgId);
+      // #endif
+      // 邀请入会同样默认静音、关摄像头，不再带 call/video 自动开设备。
+      uni.navigateTo({
+        url:
+          `/subpackages/pages/im-meeting/im-meeting-room?room=${encodeURIComponent(msg.meetingRoom)}` +
+          `&title=${encodeURIComponent(msg.meetingTitle)}&status=1&host=0` +
+          // 群里的会议/群通话卡片带群会话 id：会中「邀请参会人」据此把群成员排在最前
+          (this.view.session.isGroupLike.value ? `&convId=${this.view.session.convId.value}` : "") +
+          (msg.meetingPasscode.length > 0 ? `&pc=${encodeURIComponent(msg.meetingPasscode)}` : ""),
+      });
+      return;
+    }
+    // 微信同款：点消息内容切换显示/隐藏这条消息的时间（失败重发路径除外——那一下的重心是重发）
+    this.view.gestures.timeRevealedId.value = this.view.gestures.timeRevealedId.value == msg.msgId ? "" : msg.msgId;
+  }
+
+  // ===== 长按消息操作（动态显隐规则全在此；服务端永远是权限权威，这里只做入口 UX） =====
+
+  /** 消息有可引用的内容（文本/图片/视频/附件任一非空）。 */
+  private hasQuotableBody(msg: ImMsgRow): boolean {
+    return (
+      msg.bodyText.length > 0 || msg.imageUrl.length > 0 || msg.videoUrl.length > 0 ||
+      msg.imageAtts.length > 0 || msg.linkAtts.length > 0
+    );
+  }
+
+  /** 置顶入口：p2p 恒可；群聊默认全员可，allowMemberPin=false 后仅群主/管理员（myRole>=2）。 */
+  private canPinMsg(): boolean {
+    return this.view.session.isGroupLike.value != true || this.view.session.allowMemberPin || this.view.session.myRole.value >= 2;
+  }
+
+  /**
+   * 编辑入口：仅本人、已确认、正常态的纯文本消息（rich_text 带附件不可编辑），
+   * 且在编辑窗口内（服务端 EDIT_WINDOW_SEC_DEFAULT=300s，超窗 IM_40003——
+   * 客户端只做显隐预判，权威在服务端）。
+   */
+  private canEditMsg(msg: ImMsgRow): boolean {
+    if (this.view.presentation.isMine(msg) != true || msg.revoked || msg.status != 1 || this.view.presentation.isConfirmedRow(msg) != true) {
+      return false;
+    }
+    const textLike =
+      msg.msgType == "text" || (msg.msgType == "rich_text" && msg.imageAtts.length == 0 && msg.linkAtts.length == 0);
+    if (textLike != true) {
+      return false;
+    }
+    return Date.now() - msg.sendTime <= 300 * 1000;
+  }
+
+  /** 撤回入口：本人消息，或群聊管理员/群主撤他人；时限 whoami.revokeWindowSec（默认 24h）。 */
+  private canRevokeMsg(msg: ImMsgRow): boolean {
+    if (msg.revoked || msg.status != 1 || this.view.presentation.isConfirmedRow(msg) != true) {
+      return false;
+    }
+    const governor = this.view.presentation.isMine(msg) || (this.view.session.isGroupLike.value && this.view.session.myRole.value >= 2);
+    if (governor != true) {
+      return false;
+    }
+    return Date.now() - msg.sendTime <= this.view.session.revokeWindowSec * 1000;
+  }
+
+  /** 删除入口：本人已确认消息（本地占位行无服务端身份，删无可删）。
+   *  按人删除仅收敛自己的可见范围，无时限无权限差异，服务端幂等。 */
+  private canDeleteMsg(msg: ImMsgRow): boolean {
+    // 发送失败的本地行也可删（服务端从未落库 → 纯本机移除，handleActionDelete 本地分支）；
+    // 发送中（status=0）不可删——等出结果再操作
+    return this.view.presentation.isMine(msg) && (this.view.presentation.isConfirmedRow(msg) || msg.status == 2);
+  }
+
+  /** 动作列表；撤回=红色破坏性操作。 */
+  /**
+   * 长按面板图标地址（**兜底路径**）：面板实际按 key 走 iconfont 字形渲染（引用/PIN/
+   * 撤回/下载/转文字已于 2026-10-27 并入 iconfont.ttf，源图形即下列 SVG），因为鸿蒙
+   * 弹层里的 <image> 在二次打开等时机不上屏；这里保留 image 地址只为「新增动作且暂无
+   * 字形」时仍能出图。微信小程序 image 对 SVG 支持不稳，退回同名 PNG 位图。
+   */
+  private msgActionIcon(name: string): string {
+    // #ifdef MP-WEIXIN
+    return "/static/images/" + name + ".png";
+    // #endif
+    // #ifndef MP-WEIXIN
+    return "/static/images/" + name + ".svg";
+    // #endif
+  }
+
+  private buildActionsFor(msg: ImMsgRow): MsgActionItem[] {
+    const acts: MsgActionItem[] = [];
+    if (msg.revoked) {
+      return acts;
+    }
+    if (msg.bodyText.length > 0) {
+      // 选择复制：二级弹层 textarea 系统选择手柄局部复制（框架不支持气泡内选择，见组件头注释）；
+      // 原「复制」直达按钮已去——整段复制由弹层内「全选复制」按钮承接
+      const selectCopy = new MsgActionItem();
+      selectCopy.key = "selectCopy";
+      selectCopy.label = t("Mobile.Message.actionSelectCopy");
+      acts.push(selectCopy);
+    }
+    if (this.hasQuotableBody(msg)) {
+      const quote = new MsgActionItem();
+      quote.key = "quote";
+      quote.label = t("Mobile.Message.actionQuote");
+      quote.icon = this.msgActionIcon("icon-msg-quote-action");
+      acts.push(quote);
+    }
+    // 转发 / 多选：六型白名单内正常消息（merge_forward 禁嵌套不出现这两项）
+    if (this.canForwardMsg(msg)) {
+      const forward = new MsgActionItem();
+      forward.key = "forward";
+      forward.label = t("Mobile.Message.actionForward");
+      acts.push(forward);
+      const multi = new MsgActionItem();
+      multi.key = "multi";
+      multi.label = t("Mobile.Message.actionMultiSelect");
+      acts.push(multi);
+    }
+    // #ifdef APP
+    // 语音专属：转文字（远端语音须整段下载再上传 /api/audio/stt，受保护地址带鉴权头，
+    // 同「下载视频」仅 App；H5/小程序解析产物是 blob/temp，上传链路未验先收敛）。
+    // 转写中不出现（行内 loading 态防重复触发）；已出文本=「取消转文字」收起文案；
+    // 未转/失败/已收起=「转文字」（收起态再点直接展开缓存，不重转）。
+    if (msg.msgType == "audio" && msg.audioUrl.length > 0 && msg.audioAsrState != 1) {
+      const asr = new MsgActionItem();
+      if (msg.audioAsrState == 2 && msg.audioAsrText.length > 0) {
+        asr.key = "voiceToTextOff";
+        asr.label = t("Mobile.Message.actionVoiceToTextOff");
+        asr.icon = this.msgActionIcon("icon-msg-voice-text-off-action");
+      } else {
+        asr.key = "voiceToText";
+        asr.label = t("Mobile.Message.actionVoiceToText");
+        asr.icon = this.msgActionIcon("icon-msg-voice-text-action");
+      }
+      acts.push(asr);
+    }
+    // #endif
+    // #ifdef APP
+    // 视频专属：保存到系统相册（saveVideoToPhotosAlbum 仅 App 有意义；
+    // H5 走浏览器另存、小程序保存需另行声明相册权限，均不出现该项）。
+    // videoUrl 三形态统一：msgType=video / file 视频文件 / rich_text 内嵌视频附件
+    if (msg.videoUrl.length > 0) {
+      const download = new MsgActionItem();
+      download.key = "download";
+      download.label = t("Mobile.Message.actionDownloadVideo");
+      download.icon = this.msgActionIcon("icon-msg-download-action");
+      acts.push(download);
+    }
+    // #endif
+    if (this.canPinMsg()) {
+      const pin = new MsgActionItem();
+      pin.key = this.isPinnedMsg(msg) ? "unpin" : "pin";
+      // IM 消息面板用专属 key（PIN/取消PIN）；Mobile.Conversation.pin 是 AI 会话列表的「置顶」，勿共用
+      pin.label = this.isPinnedMsg(msg) ? t("Mobile.Message.actionUnpin") : t("Mobile.Message.actionPin");
+      pin.icon = this.msgActionIcon("icon-msg-pin-action");
+      acts.push(pin);
+    }
+    if (this.canEditMsg(msg)) {
+      const edit = new MsgActionItem();
+      edit.key = "edit";
+      edit.label = t("Mobile.Message.actionEdit");
+      edit.icon = "/static/images/icon-msg-edit.png";
+      acts.push(edit);
+    }
+    if (this.canRevokeMsg(msg)) {
+      const revoke = new MsgActionItem();
+      revoke.key = "revoke";
+      revoke.label = t("Mobile.Message.actionRevoke");
+      revoke.icon = this.msgActionIcon("icon-msg-revoke-action");
+      acts.push(revoke);
+    }
+    // 删除（红色破坏性，置底同撤回）：仅自己的可见范围，二次确认在 handleSheetSelect
+    if (this.canDeleteMsg(msg)) {
+      const del = new MsgActionItem();
+      del.key = "delete";
+      del.label = t("Mobile.Message.actionDelete");
+      del.danger = true;
+      acts.push(del);
+    }
+    return acts;
+  }
+
+  /** 长按：撤回行及纯摘要系统行不响应；普通消息即使带 digest 也保留操作入口；
+   *  合并转发卡片（mergeItems 非空）有 PIN 等入口，不算系统行；多选态长按吞掉。 */
+  handleMsgLongPress(msg: ImMsgRow): void {
+    if (this.multiSelectMode.value) {
+      return;
+    }
+    // 系统消息（msgType=system）是「会话里发生的一件事」不是谁说的话：不响应长按
+    // （对齐 PC DEV-196 无右键菜单——不出引用/转发/多选等入口）；撤回态下方 systemRow 已拦
+    if (msg.msgType == "system") {
+      return;
+    }
+    const hasBody = msg.bodyText.length > 0 || msg.imageUrl.length > 0 ||
+      msg.audioUrl.length > 0 || msg.videoUrl.length > 0 ||
+      msg.imageAtts.length > 0 || msg.linkAtts.length > 0;
+    const systemRow = msg.mergeItems.length > 0 ? false : msg.revoked || (hasBody != true && msg.digest.length > 0);
+    if (systemRow) {
+      return;
+    }
+    if (this.hasQuotableBody(msg) != true && this.canPinMsg() != true && this.canEditMsg(msg) != true && this.canRevokeMsg(msg) != true && this.canDeleteMsg(msg) != true && this.canReactMsg(msg) != true && this.canForwardMsg(msg) != true) {
+      return;
+    }
+    const acts = this.buildActionsFor(msg);
+    if (acts.length == 0) {
+      return;
+    }
+    if (this.view.composer.expanded.value) {
+      this.view.composer.closeExpandSheet();
+    }
+    if (this.view.composer.panelMode.value.length > 0) {
+      this.view.composer.panelMode.value = "";
+    }
+    uni.hideKeyboard({ complete: () => {} });
+    this.selectedId.value = msg.msgId;
+    this.sheetActions.value = acts;
+    // 面板拉起即重拉常用表情（PC 开面板重拉同款：常用无实时帧，跨端/别处刚用的
+    // 表情要靠这次 GET 才可见；面板先按旧值渲染，返回后第一行就地刷新，无闪烁态）
+    this.loadRecentEmojis();
+    const proxy = this.actionSheetRef.value as ComponentPublicInstance | null;
+    if (proxy != null) {
+      proxy.$callMethod("open");
+    }
+  }
+
+  // ===== 气泡触摸 = 消息内容触摸 =====
+  // 长按检测从整行下移到消息内容元素（气泡/图片消息）：按住气泡外的行内空白
+  // （发送者名、气泡右侧空白、行尾状态列等）不再拉起长按弹窗。
+  // ★只驱动长按弹窗，不再点亮按压底色（点消息内容不闪，见按压态头注）。
+  // ★模板直接绑 handleMsgTouch*：本页模板引用数已顶 Android 渲染 lambda 的 255 参数硬限
+  // （越界即 VerifyError 整页加载失败），三个纯转发壳不能留（见 utils/im/stageSwipeConfig.uts）。
+
+  /** 面板完全收起后清理当前操作目标。 */
+  handleSheetClosed(): void {
+    this.selectedId.value = "";
+  }
+
+  /** 选择复制弹层收起：清承接文本（弹层内 textarea 是本地副本，不受影响）。 */
+  handleSelectCopyClosed(): void {
+    this.selectCopyText.value = "";
+  }
+
+  /** 置顶 / 取消置顶：幂等；成功后重拉 Pin 集（多人共享状态自我纠正）。 */
+  private async handleActionPin(msg: ImMsgRow, pin: boolean): Promise<void> {
+    if (this.view.session.convId.value.length == 0) {
+      return;
+    }
+    try {
+      const res = pin ? await apiImPinMsg(this.view.session.convId.value, msg.msgId) : await apiImUnpinMsg(this.view.session.convId.value, msg.msgId);
+      if (!this.view.session.isChatCurrent()) return;
+      if (apiResCode(res) == SUCCESS_CODE) {
+        // 成功不 toast：气泡上 PIN 徽标 + Pin 面板即时刷新即反馈；失败仍提示
+        this.view.navigation.loadPinnedIds();
+      } else {
+        const message = apiResMessage(res);
+        uni.showToast({ title: message.length > 0 ? message : t("Mobile.Common.operationFailed"), icon: "none" });
+      }
+    } catch (_error) {
+      uni.showToast({ title: t("Mobile.Common.operationFailed"), icon: "none" });
+    }
+  }
+
+  /** 撤回：返回撤回后的 MessageDto 原位替换（body 清空 ⇒ 渲染为系统行）；撤回联动删 Pin 需重拉。 */
+  private async handleActionRevoke(msg: ImMsgRow): Promise<void> {
+    if (this.view.session.convId.value.length == 0) {
+      return;
+    }
+    try {
+      const res = await apiImRevokeMsg(msg.msgId, this.view.session.convId.value);
+      if (!this.view.session.isChatCurrent()) return;
+      if (apiResCode(res) == SUCCESS_CODE) {
+        const dataRaw = apiResData<any>(res);
+        const dataObj = dataRaw != null ? (dataRaw as UTSJSONObject) : null;
+        if (dataObj != null) {
+          const revokedRow = this.view.presentation.readMsgRow(dataObj);
+          const rows = this.view.timeline.messages.value;
+          for (let i = 0; i < rows.length; i++) {
+            if (rows[i].msgId == revokedRow.msgId) {
+              rows.splice(i, 1, revokedRow);
+              break;
+            }
+          }
+        }
+        this.view.navigation.loadPinnedIds();
+      } else {
+        const message = apiResMessage(res);
+        uni.showToast({ title: message.length > 0 ? message : t("Mobile.Common.operationFailed"), icon: "none" });
+      }
+    } catch (_error) {
+      uni.showToast({ title: t("Mobile.Common.operationFailed"), icon: "none" });
+    }
+  }
+
+  /** 失败行本机移除（长按「删除」本地分支）：列表 splice + 失败发件箱同步出箱
+   *  （箱里留着会跨重启复活成孤儿失败行，handleMuteRejection 同款收口）。 */
+  private removeLocalFailedRow(msg: ImMsgRow): void {
+    if (msg.clientMsgId.length == 0) {
+      return;
+    }
+    const rows = this.view.timeline.messages.value;
+    for (let i = 0; i < rows.length; i++) {
+      if (rows[i].clientMsgId == msg.clientMsgId) {
+        rows.splice(i, 1);
+        break;
+      }
+    }
+    this.view.delivery.chatOutbox.discard(msg.clientMsgId);
+  }
+
+  /** 长按「删除」：弹紧凑确认（已确认行=按人删除语义；失败本地行=本机移除语义），确认后 handleActionDelete。 */
+  private openDeleteConfirm(msg: ImMsgRow): void {
+    this.pendingDeleteMsg = msg;
+    const proxy = this.confirmModalRef.value as ComponentPublicInstance | null;
+    if (proxy != null) {
+      const tip = this.view.presentation.isConfirmedRow(msg)
+        ? t("Mobile.Message.deleteMsgTip")
+        : t("Mobile.Message.deleteLocalMsgTip");
+      proxy.$callMethod("open", t("Mobile.Message.deleteMsgTitle"), tip, t("Mobile.Common.delete"));
+    }
+  }
+
+  /** 删除（按人删除，仅自己的可见范围）：成功后本地行直接移除（服务端历史对我已
+   *  过滤，重拉也不再出现）；幂等——data=false 仍是成功码，同码处理不区分。
+   *  发送失败的本地行走本机移除分支（服务端从未落库，无服务端对象可删）。 */
+  private async handleActionDelete(msg: ImMsgRow): Promise<void> {
+    if (!this.view.presentation.isConfirmedRow(msg)) {
+      this.removeLocalFailedRow(msg);
+      return;
+    }
+    if (this.view.session.convId.value.length == 0) {
+      return;
+    }
+    try {
+      const res = await apiImDeleteMsg(msg.msgId, this.view.session.convId.value);
+      if (!this.view.session.isChatCurrent()) return;
+      if (apiResCode(res) == SUCCESS_CODE) {
+        // 成功不 toast：行消失即反馈；失败仍提示
+        const rows = this.view.timeline.messages.value;
+        for (let i = 0; i < rows.length; i++) {
+          if (rows[i].msgId == msg.msgId) {
+            rows.splice(i, 1);
+            break;
+          }
+        }
+      } else {
+        const message = apiResMessage(res);
+        uni.showToast({ title: message.length > 0 ? message : t("Mobile.Common.operationFailed"), icon: "none" });
+      }
+    } catch (_error) {
+      uni.showToast({ title: t("Mobile.Common.operationFailed"), icon: "none" });
+    }
+  }
+
+  /** 删除确认-确认：按打开时记下的消息执行（弹窗组件负责关闭自身）。 */
+  handleDeleteConfirmOk(): void {
+    const msg = this.pendingDeleteMsg;
+    this.pendingDeleteMsg = null;
+    if (msg != null) {
+      this.handleActionDelete(msg);
+    }
+  }
+
+  /** 删除确认-取消/点遮罩：清待删消息（不产生副作用）。 */
+  handleDeleteConfirmCancel(): void {
+    this.pendingDeleteMsg = null;
+  }
+
+  /** 长按「下载视频」：下载并保存到系统相册（仅 App——动作项在 buildActionsFor 内 #ifdef APP 收敛）。
+   *  传原始 videoUrl（可能 /api/f/ 相对路径）而非解析产物：temp file:// 不能再 downloadFile，
+   *  原始地址才能正确决定鉴权头（同源带 Bearer，CDN 直链不带）。 */
+  private handleActionVideoDownload(msg: ImMsgRow): void {
+    // #ifdef APP
+    if (msg.videoUrl.length == 0) {
+      return;
+    }
+    saveVideoToAlbumInApp(msg.videoUrl).catch((_e: any | null): void => {
+      // 失败 toast 已在 saveVideoToAlbumInApp 内部，这里只吞未处理拒绝
+    });
+    // #endif
+  }
+
+  /** 弹窗点行动作分发；先取出消息对象，再清空弹窗操作目标。 */
+  handleSheetSelect(key: string): void {
+    const msg = this.view.timeline.findMsgById(this.selectedId.value);
+    this.selectedId.value = "";
+    // 兜底再关一次面板：组件侧 handleSelect 已自带 close，但个别安卓运行时（鸿蒙系
+    // 手机装 Android 版）原生弹层内 $callMethod 偶发不生效，点选后面板不收起。
+    // uni-modal-popup.close 内有 visible 门卫，幂等，重复调用无副作用。
+    const sheetProxy = this.actionSheetRef.value as ComponentPublicInstance | null;
+    if (sheetProxy != null) {
+      sheetProxy.$callMethod("close");
+    }
+    if (msg == null) {
+      return;
+    }
+    if (key == "quote") {
+      this.view.composer.enterQuoteMode(msg);
+    } else if (key == "selectCopy") {
+      // 选择复制弹层：纯文本进 textarea，系统选择手柄局部复制（复制动作由系统菜单完成）；
+      // 文案随 open 入参直传（$callMethod 同步执行，props.text 此刻可能尚未随赋值落地）
+      const selectPlain = plainBodyForCopy(msg.bodyText, this.view.session.members.value);
+      this.selectCopyText.value = selectPlain.length > 0 ? selectPlain : msg.bodyText;
+      const selectProxy = this.selectCopyRef.value as ComponentPublicInstance | null;
+      if (selectProxy != null) {
+        selectProxy.$callMethod("open", this.selectCopyText.value);
+      }
+    } else if (key == "pin") {
+      this.handleActionPin(msg, true);
+    } else if (key == "unpin") {
+      this.handleActionPin(msg, false);
+    } else if (key == "edit") {
+      this.view.composer.enterEditMode(msg);
+    } else if (key == "revoke") {
+      this.handleActionRevoke(msg);
+    } else if (key == "delete") {
+      this.openDeleteConfirm(msg);
+    } else if (key == "forward") {
+      this.handleActionForward(msg);
+    } else if (key == "multi") {
+      this.enterMultiSelect(msg);
+    } else if (key == "voiceToText") {
+      this.view.media.handleActionVoiceToText(msg);
+    } else if (key == "voiceToTextOff") {
+      this.view.media.handleActionVoiceToTextHide(msg);
+    } else if (key == "download") {
+      this.handleActionVideoDownload(msg);
+    } else if (key.indexOf("react:") == 0) {
+      // 表情快选条：key = "react:" + emoji（toggle 语义在 handleActionReact）
+      this.handleActionReact(msg, key.substring("react:".length));
+    }
+  }
+}

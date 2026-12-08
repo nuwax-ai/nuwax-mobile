@@ -1,0 +1,702 @@
+import { ref, type ComponentPublicInstance } from "vue";
+import { ImMsgRow } from "../chat-view-model/message-types";
+import { markChatSwipeClickSwallowed, resetChatSwipeClickGuard } from "@/utils/chatSwipeClickGuard.uts";
+import { exitChatVideoFullscreenOnBack, startChatVideoBackSwipe, finishChatVideoBackSwipe } from "@/utils/chatVideoControl.uts";
+import type { ChatViewRuntime } from "./chat-view-runtime";
+
+/** 触摸跟踪、Stage 手势和消息长按的实例状态。 */
+export class ChatGestures {
+  private readonly view: ChatViewRuntime;
+
+  constructor(view: ChatViewRuntime) {
+    this.view = view;
+  }
+
+  /** 会话详情抽屉的组件引用（打开/关闭走 $callMethod，模板只多一个 ref，不加可见态 prop）。
+   *  ★声明必须放在页面触摸处理之前：UTS 同作用域函数不能前向引用（边缘左滑在这里打开抽屉）。 */
+  readonly moreDrawerRef = ref<any | null>(null);
+
+  /** 调用抽屉的 open / close / toggle / 跟手三件套（App-Android 自定义组件 ref 用 $callMethod）。 */
+  callMoreDrawer(method: string): void {
+    const proxy = this.moreDrawerRef.value as ComponentPublicInstance | null;
+    if (proxy == null) {
+      return;
+    }
+    proxy.$callMethod(method);
+  }
+
+  /** 带一个数字参数的抽屉方法调用（跟手位移 updateOpenDrag）。 */
+  private callMoreDrawerWithNumber(method: string, arg: number): void {
+    const proxy = this.moreDrawerRef.value as ComponentPublicInstance | null;
+    if (proxy == null) {
+      return;
+    }
+    proxy.$callMethod(method, arg);
+  }
+
+  /** 带一个布尔参数的抽屉方法调用（endOpenDrag(cancelled)）。 */
+  private callMoreDrawerWithFlag(method: string, arg: boolean): void {
+    const proxy = this.moreDrawerRef.value as ComponentPublicInstance | null;
+    if (proxy == null) {
+      return;
+    }
+    proxy.$callMethod(method, arg);
+  }
+
+  // ===== 滑动吞击守卫 =====
+  // Android 上滑动手势的 touchup 可能被判定为 click：快速滑动消息列表后手指落在
+  // 底部工具键上会误拉表情/加号面板等。页面级记录触摸位移，超阈值时短暂置吞击标志，
+  // 面板入口的 click 处理器首行用 pageTapSwallowed() 拦截（50ms 后自动失效，不影响后续正常点击）。
+  private pageTouchStartX = 0;
+
+  private pageTouchStartY = 0;
+
+  /** 本组件是否作为伙伴页双屏 Stage 的背层会话。 */
+  pullEntryDialog = false;
+
+  pullEntryClosing = false;
+
+  // 上滑收起手势已下线，stageSwipe* 仅作为遗留状态清理（不会被置为候选态）。
+  private stageSwipeCandidate = false;
+
+  private stageSwipeTracking = false;
+
+  private stageSwipeDistance = 0;
+
+  private stageSwipeStartedAt = 0;
+
+  pageTouchSwallowed = false;
+
+  pageTouchResetTimer = 0;
+
+  // ===== 会话详情抽屉：页面内左右滑动开关 =====
+  // 左滑：起手判定为横向左滑后立刻让抽屉跟手拉出（begin/update/end 三件套，1:1 跟手），
+  // 松手按露出比例提交展开/回弹；右滑（dx ≥ 60）= 收起（抽屉自身也有一段跟手关闭）。
+  // 判定统一用横向占优，防列表纵滚误触；Android 原生列表可能吞 mid-move，
+  // touchend 再用最终位移补喂一帧。
+  /** 本轮手势已判定为左滑，抽屉正在跟手拉出。 */
+  private moreDrawerDragging = false;
+
+  /** 本轮手势已排除（纵向滚动 / 右滑收抽屉），不再改判为左滑。 */
+  private moreDrawerDragRejected = false;
+
+  /** 本轮手势已由跟手通道收尾（touchend 可能因冒泡被派发两次：别再走 60px 兜底改判）。 */
+  private moreDrawerDragHandled = false;
+
+  // ===== 长按吞击守卫 =====
+  // 长按定时器触发（面板已拉起）后手指抬起，touchend 之后仍会派生一次 click：
+  // 不拦的话图片消息会在面板弹出的同时又被 previewImage 全屏预览。此标志在长按
+  // 真正触发时置位、下一次 touchstart（新手势）复位；★勿在 touchend 复位——
+  // click 在 touchend 之后才派生，先复位就拦不住了。
+  rowPressFired = false;
+
+  resetStageSwipe(): void {
+    this.stageSwipeCandidate = false;
+    this.stageSwipeTracking = false;
+    this.stageSwipeDistance = 0;
+    this.stageSwipeStartedAt = 0;
+  }
+
+  /** 顶部返回 / 系统返回交给 Stage 播放统一收起动画。 */
+  closePullEntryDialog(source: string): boolean {
+    if (!this.pullEntryDialog || this.pullEntryClosing) return false;
+    this.pullEntryClosing = true;
+    uni.hideKeyboard({ complete: () => {} });
+    this.view.emitClose();
+    setTimeout((): void => { this.pullEntryClosing = false; }, 320);
+    return true;
+  }
+
+  /** H5 的 Touch.screenX 在 uni 事件里经常是 0，列表下拉用的是 client。
+   *  App 必须用 screen：滚动容器会改写 client，两套坐标会让收回来回跳。 */
+  private stagePointX(screen: number, client: number): number {
+    let value = screen;
+    // #ifdef H5 || WEB
+    value = client;
+    // #endif
+    return value;
+  }
+
+  private stagePointY(screen: number, client: number): number {
+    let value = screen;
+    // #ifdef H5 || WEB
+    value = client;
+    // #endif
+    return value;
+  }
+
+  /** 会话详情抽屉左滑跟手：起手只判一次（横向左滑占优），之后整轮手势只喂位移。
+   *  返回 true = 本轮手势已由抽屉接管（调用方跳过上滑/Stage 处理）。
+   *  ★不要等到 touchend 才判定——那样只能播一段 240ms 滑入动画，看起来「松手后才出来」。 */
+  private followMoreDrawerDrag(dx: number, dy: number): boolean {
+    if (this.moreDrawerDragRejected) return false;
+    if (!this.moreDrawerDragging) {
+      // 纵向意图优先留给列表滚动（保留原有纵滚体验）
+      if (Math.abs(dy) > 8 && Math.abs(dy) >= Math.abs(dx)) {
+        this.moreDrawerDragRejected = true;
+        return false;
+      }
+      // 横向右滑 = 收起抽屉（组件内跟手），页面这边不接管
+      if (dx > 10 && Math.abs(dx) > Math.abs(dy) * 1.2) {
+        this.moreDrawerDragRejected = true;
+        return false;
+      }
+      // 与抽屉内右滑关闭同一阈值口径（10px + 横向占优），避免纵滚起手轻微横漂误拉面板
+      if (dx <= -10 && Math.abs(dx) > Math.abs(dy) * 1.2) {
+        this.moreDrawerDragging = true;
+        uni.hideKeyboard({ complete: () => {} });
+        this.callMoreDrawer("beginOpenDrag");
+      } else {
+        return false;
+      }
+    }
+    if (!this.moreDrawerDragging) return false;
+    this.callMoreDrawerWithNumber("updateOpenDrag", -dx);
+    return true;
+  }
+
+  handlePageTouchStart(eventValue: Any): void {
+    startChatVideoBackSwipe(eventValue);
+    this.view.timeline.entryFollowLatest = false;
+    // 背层会话实例会跨多次下拉复用。每轮新触摸先清掉上一轮可能因原生
+    // scroll-view cancel / 空 changedTouches 而未收尾的 Stage 状态。
+    this.resetStageSwipe();
+    // 上一轮手势若没等到 touchend/cancel（原生吞事件），抽屉会停在半开跟手态：
+    // 新手势起手先按「取消」收尾，避免半开面板冻住不动。
+    if (this.moreDrawerDragging) {
+      this.callMoreDrawerWithFlag("endOpenDrag", true);
+    }
+    this.moreDrawerDragging = false;
+    this.moreDrawerDragRejected = false;
+    this.moreDrawerDragHandled = false;
+    // 新手势起手复位「滑动派生 click」闸门（click 在 touchend 之后才派生，只能在这里复位）
+    resetChatSwipeClickGuard();
+    const e = eventValue as UniTouchEvent;
+    if (e.touches.length == 0) {
+      return;
+    }
+    // Stage 会在手势过程中直接平移整棵会话树。Android 原生渲染下 clientX/clientY
+    // 偶尔会按当前节点（已被 transform）的局部坐标回传，页面一移动，下一帧坐标基准也
+    // 跟着变，形成轻微的正反馈抖动。screenX/screenY 始终以物理屏幕为基准，手势全程
+    // 统一使用它；iOS/H5 同一根触点内也保持等价。
+    this.pageTouchStartX = this.stagePointX(e.touches[0].screenX, e.touches[0].clientX);
+    this.pageTouchStartY = this.stagePointY(e.touches[0].screenY, e.touches[0].clientY);
+    this.stageSwipeStartedAt = Date.now();
+    // ★「上滑收起」手势已下线（产品要求）：起手不再进入 stageSwipeCandidate，上滑只用于
+    //   滚动消息列表，不会退出到消息列表页。收起仍走顶部返回键 / 系统返回（closePullEntryDialog）。
+  }
+
+  handlePageTouchMove(eventValue: Any): void {
+    const e = eventValue as UniTouchEvent;
+    if (e.touches.length == 0) return;
+    const touch = e.touches[0];
+    const dx = this.stagePointX(touch.screenX, touch.clientX) - this.pageTouchStartX;
+    const dy = this.stagePointY(touch.screenY, touch.clientY) - this.pageTouchStartY;
+    // 会话详情抽屉：横向左滑一起手就跟手拉出（先于上滑/Stage 判定）
+    if (this.followMoreDrawerDrag(dx, dy)) return;
+    if (!this.stageSwipeCandidate) return;
+    // 横向判据只用来在**起手前**筛掉误滑，且只 return 不 reset：
+    //  · Android 起手的第一个 move 常是 dx=0/dy=0（实测偶发），紧接着原生列表就派 cancel；
+    //    清掉 candidate 等于把 cancel→touchend 的补判一起废掉。
+    //  · 一旦已经跟手（tracking=true）就不再因横滑作废——卡片已经跟着手指走了，手势意图
+    //    已明确，手指自然漂移（实测 dx=51/dy=-62）不该把整次手势 reset 回弹；是否收起
+    //    统一交给 touchend 的 end 判据（同一横向口径）。
+    //  · 纵向回落（dy ≥ 0）把位移钳到 0 继续跟手，视觉上就是卡片跟手指回原位。
+    // 局部常量：本组件 setup 顶层已顶 Android 渲染 lambda 的 255 参数硬限（越界即
+    // VerifyError 整页加载失败），常量一律走函数内，不进 setup。
+    const HORIZONTAL_RATIO = 1.2;
+    if (!this.stageSwipeTracking && Math.abs(dx) > Math.abs(dy) * HORIZONTAL_RATIO) {
+      return;
+    }
+    const distance = Math.max(0, -dy);
+    // #ifdef APP-ANDROID
+    // 已在列表底部且纵向上滑意图成立时，Stage 接管本轮手势；阻止原生 scroll-view
+    // 继续尝试滚动/派生 overscroll。否则列表与外层 Stage 会在同一帧各改一次视觉位置，
+    // 即使 overscroll mode 已关闭也会留下细小抖动。
+    if (distance > 0 && Math.abs(dx) <= distance * HORIZONTAL_RATIO) {
+      e.preventDefault();
+    }
+    // #endif
+    // ★异常样本过滤：screenY 已避免 transform/滚动造成的局部坐标漂移；仍保留大跳变
+    // 防线，兼容少数设备在原生手势接管边界回传的陈旧触点。单帧位移不可能超过 100px
+    // （实测异常幅度 145~198px），超出就忽略这一帧。
+    if (this.stageSwipeTracking && Math.abs(distance - this.stageSwipeDistance) > 100) {
+      return;
+    }
+    if (!this.stageSwipeTracking) {
+      if (distance < 8 || distance <= Math.abs(dx) * 1.25) return;
+      this.stageSwipeTracking = true;
+      this.view.emitSwipeStart();
+    }
+    // #ifdef H5 || WEB
+    // 跟手之后不再交给列表。H5 在未严格贴底时会把 touchmove 停在 scroll-view 上。
+    e.preventDefault();
+    // #endif
+    this.stageSwipeDistance = distance;
+    this.view.emitSwipeMove(distance);
+  }
+
+  handlePageTouchEnd(eventValue: Any): void {
+    finishChatVideoBackSwipe(eventValue);
+    const e = eventValue as UniTouchEvent;
+    if (e.changedTouches == null || e.changedTouches.length == 0) {
+      // 空 changedTouches 的 touchend 也要把跟手态收尾（按最后一帧位移提交），
+      // 否则面板会停在半开跟手态。
+      if (this.moreDrawerDragging) {
+        this.moreDrawerDragging = false;
+        this.moreDrawerDragHandled = true;
+        this.callMoreDrawerWithFlag("endOpenDrag", false);
+      }
+      return;
+    }
+    const t = e.changedTouches[0];
+    const dx = this.stagePointX(t.screenX, t.clientX) - this.pageTouchStartX;
+    const dy = this.stagePointY(t.screenY, t.clientY) - this.pageTouchStartY;
+    // 会话详情抽屉：跟手中松手 → 补最后一帧位移后按露出比例提交展开/回弹
+    // （Android 原生列表吞 mid-move 时靠 end 的最终位移仍可判）。
+    if (this.moreDrawerDragging) {
+      this.callMoreDrawerWithNumber("updateOpenDrag", -dx);
+      this.callMoreDrawerWithFlag("endOpenDrag", false);
+      this.moreDrawerDragging = false;
+      this.moreDrawerDragRejected = false;
+      this.moreDrawerDragHandled = true;
+      // 跟手拉抽屉后抬手派生的 click 不能再落到气泡内子组件（会议邀请卡等）上
+      markChatSwipeClickSwallowed();
+    } else if (!this.moreDrawerDragHandled && Math.abs(dx) >= 60 && Math.abs(dx) >= Math.abs(dy) * 1.2) {
+      // 兜底（mid-move 全被原生吞掉的设备）：仍按最终位移直接开/合（幂等）
+      if (dx < 0) {
+        uni.hideKeyboard({ complete: () => {} });
+        this.callMoreDrawer("open");
+      } else {
+        this.callMoreDrawer("close");
+      }
+    }
+    // Android：本次手势 mid-move 可能已被原生列表吃掉（见 handlePageTouchCancel），这里拿最终
+    // 位移补判。不依赖 cancel 是否来过（个别机型连 cancel 都不派）；只要「贴底判定通过 + 从未
+    // 跟手 + 最终位移够」，在已贴底的列表上就只可能是一次上滑退出。
+    // 直接走返回键同一条关闭通道（closePullEntryDialog）：不经合成层手势，避免一帧跃迁再滑出。
+    // #ifdef APP-ANDROID || H5 || WEB
+    if (!this.stageSwipeTracking && this.pullEntryDialog && this.stageSwipeCandidate) {
+      const swipeUp = Math.max(0, -dy);
+      // 110 = 与 tab-shell 的 CLOSE_TRIGGER_PX 同值；1.2 = 与 move 里同一横向口径
+      if (swipeUp >= 110 && Math.abs(dx) <= swipeUp * 1.2) {
+        this.resetStageSwipe();
+        this.closePullEntryDialog("swipe-up");
+        this.pageTouchSwallowed = true;
+        if (this.pageTouchResetTimer != 0) clearTimeout(this.pageTouchResetTimer);
+        this.pageTouchResetTimer = setTimeout((): void => {
+          this.pageTouchResetTimer = 0;
+          this.pageTouchSwallowed = false;
+        }, 80);
+        return;
+      }
+    }
+    // #endif
+    if (this.stageSwipeTracking) {
+      const distance = Math.max(this.stageSwipeDistance, Math.max(0, -dy));
+      const elapsed = Math.max(1, Date.now() - this.stageSwipeStartedAt);
+      this.view.emitSwipeEnd(distance, (distance * 1000) / elapsed);
+      this.resetStageSwipe();
+      this.pageTouchSwallowed = true;
+      if (this.pageTouchResetTimer != 0) clearTimeout(this.pageTouchResetTimer);
+      this.pageTouchResetTimer = setTimeout((): void => {
+        this.pageTouchResetTimer = 0;
+        this.pageTouchSwallowed = false;
+      }, 80);
+      return;
+    }
+    this.resetStageSwipe();
+    if (Math.abs(dx) <= 10 && Math.abs(dy) <= 10) {
+      return;
+    }
+    this.pageTouchSwallowed = true;
+    // 子组件（会议邀请卡自绘的「会议详情」入口等）不查 pageTapSwallowed，走模块级闸门；
+    // 本通道复位靠下一次 touchstart，不受下面 50ms 定时器影响（click 可能晚到）。
+    markChatSwipeClickSwallowed();
+    if (this.pageTouchResetTimer != 0) {
+      clearTimeout(this.pageTouchResetTimer);
+    }
+    this.pageTouchResetTimer = setTimeout(() => {
+      this.pageTouchResetTimer = 0;
+      this.pageTouchSwallowed = false;
+    }, 50);
+  }
+
+  /** touchcancel 统一入口（模板只允许一个符号：渲染 lambda 已顶 255 参数硬限）。
+   *  fromBody=true = 事件来自消息 scroll-view（Android 原生滚动接管），此时**只**结束
+   *  视频返回手势，绝不动 Stage 手势状态——根节点仍在同一轮手势里持续收 move/end，
+   *  提前 emit stage-swipe-cancel 会让父层进回弹动画并屏蔽后续 move（按住上滑持续抖动）。 */
+  handlePageTouchCancel(eventValue: Any, fromBody: boolean): void {
+    finishChatVideoBackSwipe(eventValue);
+    if (fromBody) return;
+    // 抽屉跟手中被系统取消（原生列表接管等）：先按当前露出比例收尾，避免卡半开。
+    // ★不置 moreDrawerDragHandled：取消之后通常还会来一个 touchend，若最终位移够大
+    //   仍允许走 60px 兜底把抽屉打开（部分机型 mid-move 被吞只剩这一手可用）。
+    if (this.moreDrawerDragging) {
+      this.moreDrawerDragging = false;
+      this.moreDrawerDragRejected = false;
+      this.callMoreDrawerWithFlag("endOpenDrag", false);
+    }
+    // #ifdef APP-ANDROID
+    // Android 的原生 scroll-view 即使列表已贴底也会截获上滑手势（约 7px 就派
+    // touchcancel），之后 mid-move / touchend 的 move 全被原生层吃掉。若有跟手
+    // 位移够线就按 cancel 提交；否则只置待定，由 touchend 的最终位移补判
+    // （见 handlePageTouchEnd 的 APP-ANDROID 分支）。
+    if (this.pullEntryDialog && (this.stageSwipeCandidate || this.stageSwipeTracking)) {
+      const e = eventValue as UniTouchEvent;
+      let distance = this.stageSwipeDistance;
+      if (e.changedTouches != null && e.changedTouches.length > 0) {
+        distance = Math.max(distance, Math.max(0, this.pageTouchStartY - e.changedTouches[0].screenY));
+      } else if (e.touches.length > 0) {
+        distance = Math.max(distance, Math.max(0, this.pageTouchStartY - e.touches[0].screenY));
+      }
+      if (distance >= 8) {
+        if (!this.stageSwipeTracking) this.view.emitSwipeStart();
+        this.view.emitSwipeMove(distance);
+        const elapsed = Math.max(1, Date.now() - this.stageSwipeStartedAt);
+        this.view.emitSwipeEnd(Math.max(distance, 110), (distance * 1000) / elapsed);
+        this.resetStageSwipe();
+        this.pageTouchSwallowed = true;
+        if (this.pageTouchResetTimer != 0) clearTimeout(this.pageTouchResetTimer);
+        this.pageTouchResetTimer = setTimeout((): void => {
+          this.pageTouchResetTimer = 0;
+          this.pageTouchSwallowed = false;
+        }, 80);
+        return;
+      }
+      // 位移还不够判（cancel 的 changedTouches 坐标实测恒等于起点，量不出来）：
+      // ★不能就地 resetStageSwipe——它会把 candidate 一起清掉，随后的 touchend 就只剩
+      //   一次「吞击」处理，这就是「到底后上滑偶发拉不起」的成因。留待 touchend 判定。
+      // ★已跟手（tracking=true）时更不能在这里 emit stage-swipe-cancel：实测 cancel 之后
+      //   touchend 一定会到，而 emit cancel 会让父层进 260ms 回弹动画并屏蔽后续 move，
+      //   按住上滑时表现就是「卡片抖一下、拉不动」的持续抖动。跟手态统一交给 touchend
+      //   的 stage-swipe-end（带真实距离与速度）判定。
+      return;
+    }
+    // #endif
+    if (this.stageSwipeTracking) this.view.emitSwipeCancel();
+    this.resetStageSwipe();
+  }
+
+  /** 面板/工具键 click 入口守卫：true=本次 click 由滑动 touchup 派生，应吞掉。 */
+  pageTapSwallowed(): boolean {
+    return this.pageTouchSwallowed;
+  }
+
+  // ===== 消息区按压态（触摸自驱，替代 hover-class；message.uvue 行按压同方案）=====
+  // Android 上 hover-class 被滚动接管后按压底色粘住不灭：按住消息上下滑、松手后底色
+  // 残留（值改 'none' 也清不掉已激活样式）。改为触摸自驱：按下 50ms 后仍在原位才点亮
+  // （对齐 hover 默认延迟）、位移超 10px 立即熄灭、抬手/取消必灭。pressTouchId 是通用
+  // 按压键：`c-${msgId}-${key}`=卡片按钮 / `r-${msgId}`=已读徽标。
+  // ★消息内容本身（气泡/文件卡）不再参与按压态（2026-10-27 用户要求）：点一下内容会
+  // 先亮后灭地闪一下，且 pressTouchId 是页面级 ref——每行 bubbleCls 都读它，点一次
+  // 内容=整表重渲两次（按下一次、抬手一次），本身就是一次可见的内容区闪烁。
+  readonly pressTouchId = ref<string>("");
+
+  private pressTouchPending = "";
+
+  pressTouchTimer = 0;
+
+  private pressTouchStartX = 0;
+
+  private pressTouchStartY = 0;
+
+  /** 点消息内容展开的时间行：当前展开时间的消息 msgId（空串=全收起；一次只展开一条，微信同款）。 */
+  readonly timeRevealedId = ref<string>("");
+
+  /** 清按压态（点亮与待点亮一起清，任何触摸结束路径都调它，杜绝粘滞）。 */
+  private clearPressTouch(): void {
+    this.pressTouchPending = "";
+    if (this.pressTouchTimer != 0) {
+      clearTimeout(this.pressTouchTimer);
+      this.pressTouchTimer = 0;
+    }
+    if (this.pressTouchId.value.length > 0) {
+      this.pressTouchId.value = "";
+    }
+  }
+
+  /** 已读徽标按压 class（群聊可点徽标的点按反馈）。 */
+  pressedReadCls(msgId: string): string {
+    return this.pressTouchId.value == `r-${msgId}` ? "chat-read--active" : "";
+  }
+
+  // ===== 消息区按压触摸处理（状态与 class 函数在 cardBusyKey 后；此处引用 chatScrolling）=====
+  /** 按压触摸三合一（0=start 1=move 2=end/cancel）。
+   *  start：空 pressId（不可点元素）不点亮；50ms 后仍在原位且不在滚动中才点亮。
+   *  move：位移超 10px = 滑动（滚动/长按拖动），立即熄灭按压底色。
+   *  end：抬起/被滚动接管触发 cancel，按压底色必灭。
+   *  ★合并而非三个符号：本页模板引用数已顶 Android 渲染 lambda 的 255 参数硬限
+   *  （越界即 VerifyError 整页加载失败），同组 touch 三件套只留一个（见 stageSwipeConfig.uts）。 */
+  handlePressTouch(phase: number, pressId: string, eventValue: Any): void {
+    if (phase == 2) {
+      this.clearPressTouch();
+      return;
+    }
+    if (phase == 0) {
+      if (pressId.length == 0) {
+        return;
+      }
+      const e = eventValue as UniTouchEvent;
+      if (e.touches.length == 0) {
+        return;
+      }
+      this.pressTouchStartX = e.touches[0].clientX;
+      this.pressTouchStartY = e.touches[0].clientY;
+      this.pressTouchPending = pressId;
+      if (this.pressTouchTimer != 0) {
+        clearTimeout(this.pressTouchTimer);
+      }
+      this.pressTouchTimer = setTimeout(() => {
+        this.pressTouchTimer = 0;
+        if (this.pressTouchPending.length > 0 && this.view.timeline.chatScrolling.value != true) {
+          this.pressTouchId.value = this.pressTouchPending;
+        }
+      }, 50);
+      return;
+    }
+    if (this.pressTouchPending.length == 0 && this.pressTouchId.value.length == 0) {
+      return;
+    }
+    const e = eventValue as UniTouchEvent;
+    if (e.touches.length == 0) {
+      return;
+    }
+    const dx = e.touches[0].clientX - this.pressTouchStartX;
+    const dy = e.touches[0].clientY - this.pressTouchStartY;
+    if (Math.abs(dx) > 10 || Math.abs(dy) > 10) {
+      this.clearPressTouch();
+    }
+  }
+
+  // ===== 消息行长按：定时器直接绑定消息行，不再按固定平均行高猜测命中消息。 =====
+  rowPressTimer = 0;
+
+  private rowPressStartX = 0;
+
+  private rowPressStartY = 0;
+
+  rowPressTarget: ImMsgRow | null = null;
+
+  avatarPressTimer = 0;
+
+  private avatarPressStartX = 0;
+
+  private avatarPressStartY = 0;
+
+  avatarPressTarget: ImMsgRow | null = null;
+
+  // 点按开资料页与长按 @提及 的手势区分：按下时间戳 + 是否滑动取消（click 兜底判据）
+  private avatarPressStartMs = 0;
+
+  private avatarPressMoved = false;
+
+  // UTS→Kotlin 要求先定义后使用：须位于 handleAvatarPress 的闭包调用之前（勿移到其后）
+  private async mentionMessageSender(msg: ImMsgRow): Promise<void> {
+    if (msg.senderId.length == 0) {
+      return;
+    }
+    await this.view.session.loadMembers();
+    const all = this.view.session.members.value;
+    for (let i = 0; i < all.length; i++) {
+      if (all[i].userId == msg.senderId && all[i].token.length > 0) {
+        if (this.view.composer.expanded.value) {
+          this.view.composer.closeExpandSheet();
+        }
+        if (this.view.composer.voiceMode.value) {
+          this.view.composer.voiceMode.value = false;
+        }
+        this.view.composer.panelMode.value = "";
+        this.view.composer.appendMentionText(all[i].token);
+        this.view.keyboard.focusChatInput();
+        return;
+      }
+    }
+  }
+
+  /** 头像长按 @提及三合一（0=start 1=move 2=end/cancel）。
+   *  ★合并而非三个符号：本页模板引用数已顶 Android 渲染 lambda 的 255 参数硬限
+   *  （越界即 VerifyError 整页加载失败），同组 touch 三件套只留一个（见 stageSwipeConfig.uts）。 */
+  handleAvatarPress(phase: number, msg: ImMsgRow, eventValue: Any): void {
+    if (phase == 2) {
+      if (this.avatarPressTimer != 0) {
+        clearTimeout(this.avatarPressTimer);
+        this.avatarPressTimer = 0;
+        this.avatarPressTarget = null;
+      }
+      return;
+    }
+    if (phase == 0) {
+      const e = eventValue as UniTouchEvent;
+      if (e.touches.length == 0) {
+        return;
+      }
+      if (this.avatarPressTimer != 0) {
+        clearTimeout(this.avatarPressTimer);
+      }
+      this.avatarPressStartX = e.touches[0].clientX;
+      this.avatarPressStartY = e.touches[0].clientY;
+      this.avatarPressTarget = msg;
+      this.avatarPressStartMs = Date.now();
+      this.avatarPressMoved = false;
+      this.avatarPressTimer = setTimeout((): void => {
+        this.avatarPressTimer = 0;
+        const target = this.avatarPressTarget;
+        this.avatarPressTarget = null;
+        if (target != null) {
+          this.mentionMessageSender(target);
+        }
+      }, 500);
+      return;
+    }
+    if (this.avatarPressTimer == 0) {
+      return;
+    }
+    const e = eventValue as UniTouchEvent;
+    if (e.touches.length == 0) {
+      return;
+    }
+    const dx = e.touches[0].clientX - this.avatarPressStartX;
+    const dy = e.touches[0].clientY - this.avatarPressStartY;
+    if (Math.abs(dx) > 10 || Math.abs(dy) > 10) {
+      clearTimeout(this.avatarPressTimer);
+      this.avatarPressTimer = 0;
+      this.avatarPressTarget = null;
+      this.avatarPressMoved = true;
+    }
+  }
+
+  /** 点按头像开用户资料页（微信式，人/智能体共用一页）。长按 @提及（>=500ms）或滑动
+   *  取消后的 click 不触发（时长 >=400ms 略低于提及阈值防抖动 / moved 置位）；H5 桌面
+   *  鼠标点击无 touchstart（avatarPressStartMs==0）须放行。头像传原始地址，资料页自行
+   *  解析受保护/SVG 图。senderType!=1 = 智能体发送方（实证：拦截期智能体头像无反应即
+   *  此判据命中），带 subject=agent 让资料页走智能体形态（简介行 + 智能体搜索回落）。 */
+  handleAvatarTap(msg: ImMsgRow): void {
+    if (this.avatarPressMoved) {
+      return;
+    }
+    if (this.avatarPressStartMs > 0 && Date.now() - this.avatarPressStartMs >= 400) {
+      return;
+    }
+    const mine = this.view.presentation.isMine(msg);
+    let uid = "";
+    let agentSender = false;
+    if (mine) {
+      uid = this.view.session.myUserId.value;
+    } else {
+      // 系统通知合成主体（message-content SYSTEM_NOTIFY_SUBJECT_ID 同值）不出资料页
+      if (msg.senderId.length == 0 || msg.senderId == "1999999999999") {
+        return;
+      }
+      uid = msg.senderId;
+      agentSender = msg.senderType != 1;
+    }
+    if (uid.length == 0) {
+      return;
+    }
+    const displayName = mine
+      ? this.view.session.myDisplayName.value
+      : msg.senderName.length > 0
+        ? msg.senderName
+        : this.view.session.titleName.value;
+    const rawAva = mine
+      ? this.view.session.myAvatar.value
+      : msg.senderAvatar.length > 0
+        ? msg.senderAvatar
+        : this.view.session.peerAvatar.value;
+    let url =
+      `/subpackages/pages/im-user-info/im-user-info?userId=${uid}` +
+      `&name=${encodeURIComponent(displayName)}&avatar=${encodeURIComponent(rawAva)}` +
+      `&fromConvId=${this.view.session.convId.value}`;
+    if (agentSender) {
+      url += "&subject=agent";
+    }
+    uni.navigateTo({ url: url });
+  }
+
+  handleMsgTouchStart(msg: ImMsgRow, eventValue: Any): void {
+    const e = eventValue as UniTouchEvent;
+    if (e.touches.length == 0) {
+      return;
+    }
+    this.rowPressStartX = e.touches[0].clientX;
+    this.rowPressStartY = e.touches[0].clientY;
+    this.rowPressFired = false;
+    if (this.rowPressTimer != 0) {
+      clearTimeout(this.rowPressTimer);
+    }
+    this.rowPressTarget = msg;
+    this.rowPressTimer = setTimeout((): void => {
+      this.rowPressTimer = 0;
+      const target = this.rowPressTarget;
+      this.rowPressTarget = null;
+      if (target != null) {
+        this.rowPressFired = true;
+        this.view.messageActions.handleMsgLongPress(target);
+      }
+    }, 500);
+  }
+
+  handleMsgTouchMove(eventValue: Any): void {
+    if (this.rowPressTimer == 0) {
+      return;
+    }
+    const e = eventValue as UniTouchEvent;
+    if (e.touches.length == 0) {
+      return;
+    }
+    const dx = e.touches[0].clientX - this.rowPressStartX;
+    const dy = e.touches[0].clientY - this.rowPressStartY;
+    if (Math.abs(dx) > 10 || Math.abs(dy) > 10) {
+      clearTimeout(this.rowPressTimer);
+      this.rowPressTimer = 0;
+      this.rowPressTarget = null;
+    }
+  }
+
+  handleMsgTouchEnd(): void {
+    if (this.rowPressTimer != 0) {
+      clearTimeout(this.rowPressTimer);
+      this.rowPressTimer = 0;
+      this.rowPressTarget = null;
+    }
+  }
+
+  /**
+   * 消息区触摸起手：滑/触即收输入坞（微信式）。★收起挂 touchstart 而非 click——
+   * App 端 scroll-view 内容区的 click 合成对子视图（气泡/图片/文本）派发不稳，
+   * 真机点按常到不了 handleBodyTap；touchstart 起手必达（上方滑动吞击守卫同通道，
+   * 真机已验证），轻触与滑动一视同仁、起手即收。★本函数须定义在 handlePageTouchStart
+   * 与 dismissInputLift 之后（UTS 无提升，前向引用报 error18；handlePageTouchStart
+   * 定义太早调不到收起逻辑，故由本晚定义包装函数先收再补记位移守卫）。
+   */
+  handleBodyTouchStart(eventValue: Any): void {
+    this.view.keyboard.dismissInputLift();
+    this.handlePageTouchStart(eventValue);
+  }
+
+  /**
+   * 点消息区任意处（H5 桌面鼠标通道/兜底）：展开面板开着先收面板；否则收面板+收键盘
+   * （飞书式，面板无独立收起键，点聊天区即收）。App 端触摸已由 handleBodyTouchStart
+   * 起手即收，本通道多为幂等重入；滑动派生的 click 由吞击守卫拦截。
+   */
+  handleBodyTap(): void {
+    if (this.pageTapSwallowed()) {
+      return;
+    }
+    if (this.view.composer.expanded.value) {
+      this.view.composer.closeExpandSheet();
+      return;
+    }
+    this.view.keyboard.dismissInputLift();
+  }
+
+  handleBack(): void {
+    // 左滑拉抽屉的抬手 click 不能当返回（顶栏在抽屉层之上，滑动起点可能就是返回键）
+    if (this.pageTapSwallowed()) return;
+    if (exitChatVideoFullscreenOnBack()) return;
+    if (this.closePullEntryDialog("header-back")) return;
+    // 浮层形态：不涉及页面栈，直接请求父级收起。
+    this.view.emitClose();
+  }
+}

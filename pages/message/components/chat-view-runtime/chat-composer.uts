@@ -1,0 +1,1370 @@
+import { computed, nextTick, ref, watch, type ComponentPublicInstance } from "vue";
+import { ImMentionScan, ImMsgRow, MENTION_ALL_TOKEN } from "../chat-view-model/message-types";
+import { olPrefixLen, ulPrefixLen } from "../chat-view-model/message-rich-text";
+import { readString } from "../chat-view-model/message-record";
+import { SUCCESS_CODE } from "@/constants/codes.constants";
+import { IM_CHAT_INPUT_METHOD } from "@/constants/common.constants";
+import { resolveDefaultIMAgentId, resolveDefaultIMAgentName } from "@/utils/tenantAgentConfig";
+import { chatTodoComposeOn, consumeGroupTodoCompose } from "@/utils/chatTodoCompose";
+import { apiImEditMsg } from "@/servers/im";
+import { chatMuteKindOf, chatMuteRejectText, CHAT_MUTE_ALL, CHAT_MUTE_NONE } from "@/utils/im/chatMuteState";
+import { apiResCode, apiResData, apiResMessage } from "@/utils/apiResponse";
+import { CHAT_DRAFTS_CHANGED, getChatDraft, getChatDraftRevision, setChatDraft } from "@/utils/im/chatDrafts";
+import { ChatStagedMedia as StagedImage } from "@/utils/im/chatStagedMedia";
+import { isWorkCommercialBlockedSync } from "@/utils/workCommercial";
+import type { ChatViewRuntime } from "./chat-view-runtime";
+import { t } from "./chat-text";
+
+/** 加号面板一格（数据驱动：分页/显隐都基于同一份列表，模板不再逐格静态写死）。 */
+export class ChatPlusTile {
+  /** 分派给 handlePlusPanelTile 的动作名（album/camera/call/file/library/todo）。 */
+  action: string = "";
+  /** 文案 i18n key。 */
+  labelKey: string = "";
+  /** iconfont 名（img 为空时才用）。 */
+  icon: string = "";
+  /** 位图图标路径（非空优先；电话听筒只有 PNG）。 */
+  img: string = "";
+  /** 图标光学右移 px（按设计图逐格微调：各 iconfont 墨迹重心不同，白磁贴里看着偏左）。 */
+  glyphOffset: number = 0;
+}
+
+// ===== 引用 / 编辑（输入坞上方的 compose 条，两者互斥） =====
+/** 引用目标（占位行乐观渲染引用块用；发送成功后消费清除）。 */
+export class QuoteTargetInfo {
+  msgId: string = "";
+  senderName: string = "";
+  preview: string = "";
+  isImage: boolean = false;
+}
+
+/** 编辑目标（正文回填输入框，发送键变更为「保存」语义）。 */
+export class EditTargetInfo {
+  msgId: string = "";
+  originText: string = "";
+}
+
+/** 输入文字、编辑格式、引用、草稿和工具面板。 */
+export class ChatComposer {
+  private readonly view: ChatViewRuntime;
+
+  constructor(view: ChatViewRuntime) {
+    this.view = view;
+  }
+
+  // ===== 输入坞 =====
+  readonly inputText = ref<string>("");
+
+  readonly chatInputPlaceholder = computed<string>((): string => {
+    return t("Mobile.Message.inputPlaceholder");
+  });
+
+  /** 展开输入框仍为 textarea：鸿蒙原生 hint 置空，由下层普通 text 自绘；
+   *  主输入框已改用 chat-message-editor，不消费此值。 */
+  readonly nativeChatInputPlaceholder = computed<string>((): string => {
+    // #ifdef APP-HARMONY
+    return "";
+    // #endif
+    // #ifndef APP-HARMONY
+    return this.chatInputPlaceholder.value;
+    // #endif
+  });
+
+  watchEmptyComposer(): void {
+    watch(this.inputText, (value: string): void => {
+      if (value.trim().length == 0) {
+        chatTodoComposeOn.value = false;
+      }
+    });
+  }
+
+  /** 输入方式（true=语音条）：App 三端按会话独立记忆——onLoad 拿到 convId 后读缓存覆写
+   *  （渲染发生在 onLoad 后，无闪切；未记录过的会话默认键盘文本）；其余端恒键盘。 */
+  readonly voiceMode = ref<boolean>(false);
+
+  /** 会话级输入方式缓存键：每个会话各自记忆语音/键盘，互不影响。 */
+  inputMethodKey(): string {
+    return `${IM_CHAT_INPUT_METHOD}_${this.view.session.convId.value}`;
+  }
+
+  // ===== 会话草稿（微信式）：键入去抖落盘，退页/切后台即时补存（flushChatDraft）=====
+  // 发送清空 inputText/stagedImages 也会经此清除草稿；纯空白文案且无暂存图不算草稿
+  // （setChatDraft 内判）。指纹含暂存图路径：选图/删图与键入同样触发去抖落盘。
+  private chatDraftSaveTimer = 0;
+
+  /** 本实例上次与草稿同步时的会话修订号（-1=还没同步过）。见 chatDrafts.getChatDraftRevision：
+   *  同一会话可能有两个输入框实例（普通会话页 + tab-shell 背层实例），谁最后一次改的草稿，
+   *  两边进来都得用那份；本实例手里的文案一旦被别人改过就作废，绝不再写回去。
+   *  ★必须定义在下面的 watch 之前（UTS 无提升，先用后定义报 error18）。 */
+  private draftRevSynced = -1;
+
+  noteDraftRev(): void {
+    this.draftRevSynced = getChatDraftRevision(this.view.session.convId.value);
+  }
+
+  /** 把输入框切成草稿当前值（草稿被别的实例改过时用：本实例残留的文案已作废）。 */
+  private adoptStoredDraft(): void {
+    const draft = getChatDraft(this.view.session.convId.value);
+    if (draft != this.inputText.value) {
+      this.inputText.value = draft;
+    }
+    this.noteDraftRev();
+  }
+
+  /** 草稿要记忆的暂存图路径；H5 相册是 blob: URL，页面卸载即失效，不入草稿。 */
+  private stagedDraftMedia(): StagedImage[] {
+    // #ifdef H5
+    return [] as StagedImage[];
+    // #endif
+    // #ifndef H5
+    return this.view.attachments.stagedImages.value;
+    // #endif
+  }
+
+  private stagedDraftFingerprint(): string {
+    let fp = this.inputText.value;
+    const staged = this.view.attachments.stagedImages.value;
+    for (let i = 0; i < staged.length; i++) {
+      fp = `${fp}\u0001${staged[i].kind}:${staged[i].localPath}`;
+    }
+    return fp;
+  }
+
+  watchDraft(): void {
+    watch((): string => this.stagedDraftFingerprint(), (_val: string) => {
+      if (this.view.session.convId.value.length == 0) {
+        return;
+      }
+      if (this.chatDraftSaveTimer != 0) {
+        clearTimeout(this.chatDraftSaveTimer);
+      }
+      this.chatDraftSaveTimer = setTimeout((): void => {
+        this.chatDraftSaveTimer = 0;
+        if (this.view.session.isChatActive()) {
+          setChatDraft(this.view.session.convId.value, this.inputText.value, [], this.stagedDraftMedia());
+          this.noteDraftRev();
+        }
+      }, 600) as number;
+    });
+  }
+
+  /** 草稿即时落盘（onHide/onUnload 补存去抖窗内的最后一次输入；清定时器防迟写）。 */
+  flushChatDraft(): void {
+    if (this.chatDraftSaveTimer != 0) {
+      clearTimeout(this.chatDraftSaveTimer);
+      this.chatDraftSaveTimer = 0;
+    }
+    if (this.view.session.convId.value.length == 0) {
+      return;
+    }
+    // 草稿已被别的实例改写/清空（比如在普通会话页里把文案删掉了）⇒ 以草稿为准，
+    // 不能把本实例手里的残留文案写回去——否则删掉的文案会被背层实例的退页补存复活。
+    if (this.draftRevSynced >= 0 && getChatDraftRevision(this.view.session.convId.value) != this.draftRevSynced) {
+      this.adoptStoredDraft();
+      return;
+    }
+    setChatDraft(this.view.session.convId.value, this.inputText.value, [], this.stagedDraftMedia());
+    this.noteDraftRev();
+    // 草稿落定：通知可见中的消息页刷新行摘要（背层 Stage 会话都不经过 onShow）。
+    // ★只在这里发、不在逐键入的去抖写盘里发——行摘要是整表重建，不能跟着敲字跑。
+    uni.$emit(CHAT_DRAFTS_CHANGED);
+  }
+
+  /** 回页时把输入框与本地草稿对齐一次。
+   *  普通聊天页每次进入都是新实例，草稿在 initFromOptions 里回显一次就够；但**背层
+   *  Stage 实例（tab-shell 下拉进入的默认智能体会话）是跨「进入/退出」复用的**，只在
+   *  prepare 时读过一次草稿，之后输入框一直留着上次的文案——在普通会话页里把草稿删掉
+   *  后，再下拉回到背层实例，删掉的文案又被带回来了。
+   *  退页路径都会 flushChatDraft（草稿 == 进框），所以正常场景下这里两侧相等、不改写；
+   *  只在别的实例动过草稿时才以草稿为准。★去抖窗内还有待写输入时不动，防覆盖刚敲的内容。 */
+  syncComposerFromDraft(): void {
+    const draft = this.view.session.convId.value.length > 0 ? getChatDraft(this.view.session.convId.value) : "";
+    if (this.view.session.convId.value.length == 0 || this.chatDraftSaveTimer != 0) {
+      return;
+    }
+    if (draft != this.inputText.value) {
+      this.inputText.value = draft;
+    }
+    this.noteDraftRev();
+  }
+
+  /** 面板态（飞书式）：“”=无 / "emoji"=表情 / "plus"=加号（两者与键盘互斥）；
+   *  "font"=格式横条（B/I/S/U + 列表）——与系统键盘【共存】，Aa 键即聚焦拉键盘。 */
+  readonly panelMode = ref<string>("");
+
+  /** 输入框当前聚焦态（@focus/@blur 维护，Aa 键在未聚焦时主动拉起键盘；横条 icon 键盘态不动）。 */
+  readonly inputFocused = ref<boolean>(false);
+
+  /** textarea focus 属性驱动：false→true 变化触发聚焦（blur 后复位，可重复触发）。 */
+  readonly focusRequest = ref<boolean>(false);
+
+  /** 鸿蒙主输入框组件实例：程序化插入 @ 后显式恢复 Quill 光标。 */
+  readonly chatMessageEditorRef = ref<any | null>(null);
+
+  /**
+   * iOS 主输入框 cursor 属性（仅 APP-IOS 模板绑定）：程序化改写正文后原生 UITextView 的
+   * selectedRange 会复位到 0，须把光标位置重新指到末尾。-1 = 不干预（默认值，与
+   * chat-input-phone 同口径：写 -1 是空操作，不会挪动用户自己的光标）。
+   */
+  readonly inputCaret = ref<number>(-1);
+
+  /** @ 成员选择页选完待聚焦：事件先于 navigateBack 到达（本页仍隐藏），延迟到 onShow 后拉键盘。 */
+  pendingFocusAfterAtPick = false;
+
+  /** 格式横条样式态（B/I/S/U 点击切背景，不插标记）：激活的样式在发送时按行包装正文，
+   *  气泡按 Markdown 渲染出对应效果（textarea 控件无法在输入过程实时显示富文本样式）。 */
+  readonly markBold = ref<boolean>(false);
+
+  readonly markItalic = ref<boolean>(false);
+
+  readonly markStrike = ref<boolean>(false);
+
+  readonly markUnderline = ref<boolean>(false);
+
+  /** 格式横条列表态（互斥）：""=无 / "ol"=有序 / "ul"=无序——与输入末行的列表前缀同步。 */
+  readonly listKind = ref<string>("");
+
+  /** 当前窗口 css 宽（px）：行数估算的可用内容宽随窗口算（折叠/展开即时生效），
+   *  逐次直读不做缓存（原生轻量调用，换缓存反要处理折展开后缓存过期）。 */
+  chatWindowWidth(): number {
+    const w = uni.getWindowInfo().windowWidth;
+    return w != null ? w : 375;
+  }
+
+  /** 表情卡片边框盒高 px（构成见 .chat-panel 样式注释；px 化后宽屏不再放大）。 */
+  private readonly EMOJI_CARD_PX = 268;
+
+  /** 表情槽内容高 px：卡片 268 + 下间距 6 + 取整余量。 */
+  private readonly EMOJI_SLOT_CONTENT_PX = this.EMOJI_CARD_PX + 6;
+
+  /** 加号面板单行磁贴高 px（磁贴 52 + 文 6+17 + 上下内距 20）。★改磁贴尺寸/行距同步此值，
+   *  否则填充带高度对不上——面板会被裁（overflow hidden）或下方露灰。 */
+  private readonly PLUS_ITEM_ROW_PX = 95;
+
+  /** 加号面板除网格区外的固定高 px：面板上内距 10 + 页签圆点行 14 + 底部间距 6。
+   *  圆点行常驻占位（只有一页时不画点），保证翻页与否面板高度一致。 */
+  private readonly PLUS_PANEL_CHROME_PX = 30;
+
+  /** 表情槽总高 px：内容高 + 底部安全区（槽 paddingBottom 让开 home indicator）。 */
+  readonly emojiSlotPx = computed<number>((): number => this.EMOJI_SLOT_CONTENT_PX + this.view.keyboard.safeBottomPx.value);
+
+  /** 表情槽展开高 px（折叠动画目标值）：卡片 268px + 下间距 6 + 安全区；收起=0。 */
+  readonly emojiSlotOpenPx = computed<number>((): number => this.EMOJI_CARD_PX + 6 + this.view.keyboard.safeBottomPx.value);
+
+  // #ifdef APP-HARMONY
+  /**
+   * 表情面板是否常驻预渲染（键盘↔面板切换时内容即时就绪，避免重渲闪烁）。
+   * 鸿蒙上 absolute 槽位随平移显隐此前由 height 折叠承担时失效（漏表情，
+   * 2026-09-29 真机实测），保守起见仍走 v-if 按需渲染（直出直收，正确性优先）。
+   */
+  readonly emojiPanelAlwaysRender = false;
+
+  // #endif
+  // #ifndef APP-HARMONY
+  readonly emojiPanelAlwaysRender = true;
+
+  // #endif
+  // ===== 展开输入面板（⤢ 从底部拉起）=====
+  readonly expanded = ref<boolean>(false);
+
+  /** 展开面板内嵌面板：“”=无 / "emoji"=表情网格（与键盘互斥，开即收键盘） / "font"=格式行
+   *  （与键盘共存，同主坞 Aa 键交互：开不收键盘、键盘已收则拉回、敲入不清横条）。 */
+  readonly expandPanel = ref<string>("");
+
+  /** 展开面板 textarea focus 驱动（false→true 变化触发聚焦，收起复位可重复触发）。 */
+  readonly expandFocusRequest = ref<boolean>(false);
+
+  /** 展开面板 textarea 聚焦态（供键盘拉回的边沿驱动判重 + 过渡高度守卫区分真假升起）。 */
+  readonly expandInputFocused = ref<boolean>(false);
+
+  /** 展开面板底部让位：键盘弹起=贴键盘正上方；平时=底部安全区（机制与主体 liftPx 独立，本面板自有 padding 让位）。 */
+  readonly expandBottomPx = computed<number>(
+    (): number => (this.view.keyboard.keyboardHeight.value > 0 ? this.view.keyboard.keyboardHeight.value : this.view.keyboard.safeBottomPx.value),
+  );
+
+  /** 面板下滑收起手势：跟手下移位移 px（上移钳 0，松手超阈值收面板、不足弹回）。 */
+  readonly sheetDragPx = ref<number>(0);
+
+  /** 拖拽进行中：transform 不带过渡跟手即时，松手后由 snap 过渡弹回。 */
+  readonly sheetDragging = ref<boolean>(false);
+
+  private sheetStartY = 0;
+
+  private makePlusTile(
+    action: string,
+    labelKey: string,
+    icon: string,
+    img: string,
+    glyphOffset: number,
+  ): ChatPlusTile {
+    const tile = new ChatPlusTile();
+    tile.action = action;
+    tile.labelKey = labelKey;
+    tile.icon = icon;
+    tile.img = img;
+    tile.glyphOffset = glyphOffset;
+    return tile;
+  }
+
+  /**
+   * 加号面板全量格：相册 / 拍摄 / 视频通话 / 文件 / 资料 / 待办。
+   * 视频通话格 H5 端不渲染（H5 无原生通话），系统通知会话也不渲染（无对端人）；
+   * 点击复用原顶栏摄像头的底部动作单，智能体单聊里该动作单只给「语音通话」
+   * （代理侧只发布 LocalAudioTrack，视频邀请会被 CALL_UNSUPPORTED_MEDIA 拒）；
+   * 资料格改为「任务页同款资料库选择弹窗」后不再依赖当前会话有没有资料库空间，
+   * 只跟随工作商业版闸门（与任务页加号面板一致：未授权时整行不出现）。
+   */
+  private readonly plusPanelTiles = computed<ChatPlusTile[]>((): ChatPlusTile[] => {
+    const tiles: ChatPlusTile[] = [];
+    tiles.push(this.makePlusTile("album", "Mobile.Chat.album", "icon-Image", "", 0));
+    tiles.push(this.makePlusTile("camera", "Mobile.Chat.shoot", "icon-Camera", "", 1));
+    // #ifndef H5 || WEB
+    // 系统通知会话没有对端人，不展示；智能体单聊保留入口（动作单里只有「语音通话」，
+    // 代理侧没有视频轨），与顶栏旧口径一致
+    if (!this.view.session.isSystemConvLike.value) {
+      tiles.push(this.makePlusTile("call", "Mobile.Chat.videoCall", "icon-VideoCamera", "", 0));
+    }
+    // #endif
+    tiles.push(this.makePlusTile("file", "Mobile.Chat.file", "icon-Folder", "", 1));
+    if (!isWorkCommercialBlockedSync()) {
+      tiles.push(this.makePlusTile("library", "Mobile.Chat.material", "icon-book", "", 2));
+    }
+    tiles.push(this.makePlusTile("todo", "Mobile.Discover.todo", "icon-task", "", 1));
+    return tiles;
+  });
+
+  /** 加号面板每页最多 8 格（设计图 4 列 × 2 行），超出横向翻页。 */
+  private readonly PLUS_PANEL_PAGE_SIZE = 8;
+
+  /** 加号面板分页：每页一个 4×2 网格（左右滑动切换，底部圆点做页签指示）。 */
+  readonly plusPanelPages = computed<ChatPlusTile[][]>((): ChatPlusTile[][] => {
+    const pages: ChatPlusTile[][] = [];
+    const all = this.plusPanelTiles.value;
+    for (let i = 0; i < all.length; i = i + this.PLUS_PANEL_PAGE_SIZE) {
+      const page: ChatPlusTile[] = [];
+      for (let j = i; j < all.length && j < i + this.PLUS_PANEL_PAGE_SIZE; j++) {
+        page.push(all[j]);
+      }
+      pages.push(page);
+    }
+    return pages;
+  });
+
+  /** 当前页（swiper 受控 current；翻页回调回写）。 */
+  readonly plusPanelPage = ref<number>(0);
+
+  /** 资料库底部弹窗显隐（加号面板「资料」打开，复用任务页 knowledge-select-sheet）。 */
+  readonly knowledgeSheetVisible = ref<boolean>(false);
+
+  /** 加号面板行数（单页最多 8 格 ⇒ 最多两行；四列一行，.chat-plus-item 宽 25%）。 */
+  private readonly plusPanelRows = computed((): number => {
+    const page = this.plusPanelPages.value;
+    let maxCount = 0;
+    for (let i = 0; i < page.length; i++) {
+      if (page[i].length > maxCount) {
+        maxCount = page[i].length;
+      }
+    }
+    return Math.min(2, Math.ceil(maxCount / 4));
+  });
+
+  /** 单页网格区高 px（swiper 必须定高；多页时各页同高，取最大页高） */
+  readonly plusPanelBodyPx = computed((): number => this.plusPanelRows.value * this.PLUS_ITEM_ROW_PX);
+
+  /** 加号槽总高 px：网格区 + 固定内距（上内距 + 圆点行）+ 底部安全区。 */
+  readonly plusSlotPx = computed((): number => {
+    return this.plusPanelBodyPx.value + this.PLUS_PANEL_CHROME_PX + this.view.keyboard.safeBottomPx.value;
+  });
+
+  /**
+   * 我此刻被禁言（个人禁言 / 全员禁言且我不是群主/管理员）。
+   *
+   * ★判据整条在 utils/im/chatMuteState（单聊恒 none；先判个人再判全员；
+   *   全员对 myRole>=2 豁免，与服务端发消息链路同款），这里一条都不重写。
+   * ★`convType` 参与判断：单聊没有禁言这个概念（服务端对这俩端点直接报参数错）。
+   */
+  readonly composerLocked = computed((): boolean => {
+    if (this.view.session.convType.value != 2 && this.view.session.convType.value != 4) {
+      return false;
+    }
+    return chatMuteKindOf(this.view.session.convId.value, this.view.session.muteTick.value) != CHAT_MUTE_NONE;
+  });
+
+  /**
+   * 被禁言时统一拦下「发送类」动作并说明原因，返回 true = 拦下了。
+   *
+   * ★发送键已置灰，但语音条、加号面板、展开面板、表情、@ 等入口都通向同一个发送链路，
+   *   不拦的话用户会先录一段语音/挑半天图，最后被服务端 IM_30002/30003 拒掉。
+   * ★群已解散有自己的灰条与文案，这里不抢它的提示。
+   */
+  rejectIfMuted(): boolean {
+    if (this.view.session.convDisbanded.value || !this.composerLocked.value) {
+      return false;
+    }
+    const kind = chatMuteKindOf(this.view.session.convId.value, Date.now());
+    const code = kind == CHAT_MUTE_ALL ? "IM_30003" : "IM_30002";
+    uni.showToast({ title: chatMuteRejectText(code), icon: "none" });
+    return true;
+  }
+
+  // 有文案或有暂存图即可发（图文合并发送后，纯图也能点亮发送键）；
+  // ★被禁言时恒灰（canSend 驱动发送键的蓝色/灰色与点击态）
+  readonly canSend = computed(
+    (): boolean => (this.inputText.value.trim().length > 0 || this.view.attachments.stagedImages.value.length > 0) && !this.composerLocked.value,
+  );
+
+  readonly quoteTarget = ref<QuoteTargetInfo | null>(null);
+
+  /** 引用态自动带入的 @提及快照：取消引用且用户未再输入时回退输入框，防孤儿提及文本。 */
+  private quoteMentionBefore = "";
+
+  private quoteMentionAfter = "";
+
+  resetQuoteMentionSnapshot(): void {
+    this.quoteMentionBefore = "";
+    this.quoteMentionAfter = "";
+  }
+
+  readonly editTarget = ref<EditTargetInfo | null>(null);
+
+  readonly composePreviewText = computed((): string => {
+    const editing = this.editTarget.value;
+    if (editing != null) {
+      return editing.originText;
+    }
+    const quoting = this.quoteTarget.value;
+    if (quoting != null) {
+      return quoting.preview;
+    }
+    return "";
+  });
+
+  /** 引用条整行文案：「回复 xx：引用内容」（前缀/冒号走 i18n，整行同色同字号）。 */
+  readonly replyPreviewText = computed((): string => {
+    const quoting = this.quoteTarget.value;
+    if (quoting == null) {
+      return "";
+    }
+    return t("Mobile.Message.replyBarPrefix") + quoting.senderName + t("Mobile.Message.replyBarSep") + quoting.preview;
+  });
+
+  /**
+   * iOS 专用：程序化改写正文（@提及追加 / 编辑回填）后把原生光标钉到正文末尾。
+   * iOS 的 UITextView 被整体重写后 selectedRange 复位到 0（Android 框架自己会把光标
+   * 带去末尾，鸿蒙走 setTextAndSelection）。真机症状：输入框空着、光标在里面时长按
+   * 头像，@xxx 出现在光标后面，继续输入会插到 @xxx 之前；编辑回填同款。
+   * 修法=下一帧单独发一次 cursor（与 value 分两轮推送，确保落在正文改写之后），再补一次
+   * 元素聚焦兜住「cursor 只在聚焦流程里落地」的端（已聚焦时幂等）；60ms 后写回 -1
+   * （-1 = 不干预，不会动后续用户光标）。未聚焦时不处理：那次聚焦由 focusChatInput 走。
+   */
+  private pinIosInputCaretAtEnd(text: string): void {
+    // #ifdef APP-IOS
+    if (this.inputFocused.value) {
+      // 两拍：第一拍等正文 value 渲染落地，第二拍推 cursor（属性更新可能即时生效，
+      // 也可能只在聚焦流程里落地）再补一次元素聚焦——两条链路都覆盖，已聚焦时聚焦幂等。
+      nextTick((): void => {
+        this.inputCaret.value = text.length;
+        nextTick((): void => {
+          const el = uni.getElementById("chat-input-textarea");
+          if (el != null) {
+            (el as UniTextareaElement).focus();
+          }
+          setTimeout((): void => {
+            this.inputCaret.value = -1;
+          }, 60);
+        });
+      });
+    }
+    // #endif
+  }
+
+  /** 提及文本追加到输入末尾：前缀无空白时补一个空格（与既有正文隔开，PC replaceBeforeCaret 同语义）。 */
+  appendMentionText(token: string): void {
+    const text = this.inputText.value;
+    const needsSpace = text.length > 0 && text.charAt(text.length - 1) != " " && text.charAt(text.length - 1) != "\n";
+    const insert = `${needsSpace ? " " : ""}@${token} `;
+    const nextText = text + insert;
+    this.inputText.value = nextText;
+    // #ifdef APP-HARMONY
+    // editor.setContents 后鸿蒙 Quill 会把 selection 复位到正文前部；等 v-model 同步后
+    // 在组件内部同一编辑器实例上重写内容并把光标钉到 @token 尾部。
+    nextTick((): void => {
+      const proxy = this.chatMessageEditorRef.value as ComponentPublicInstance | null;
+      if (proxy != null) proxy.$callMethod("setTextAndSelection", nextText, nextText.length);
+    });
+    // #endif
+    this.pinIosInputCaretAtEnd(nextText);
+  }
+
+  /** 键盘敲 @ 检测用的输入快照：watch 跟随一切改写（发送清空/表情/提及回填/编辑等），
+   *  input 事件里据此判「相对快照恰好多出一个尾部 @」；删除回退与编程改写不满足 +1 差值，不误触发。
+   *  watch 为 pre-flush（input 处理器之后才跑），处理器内读到的恒是事件前值。 */
+  private inputSnapshot = "";
+
+  watchMentionText(): void {
+    watch(this.inputText, (val: string) => {
+      this.inputSnapshot = val;
+    });
+  }
+
+  /**
+   * 键盘直接敲 @（打开键盘后从符号面板选择 @）：识别「恰好多出一个尾部 @」
+   * （App 无程序化光标，同列表前缀只认末尾口径），命中则回退刚敲的 @ 并返回 true
+   * （选中后由 appendMentionText 统一重插 "@token "，不留裸 @），调用方走 @ 键同款成员选择页。
+   * 500ms 防重入：Android 原生 textarea 在程序化回写后可能重投一次 input，避免连续进两页。
+   * ★须定义在 handleExpandInputTyped/handleInputTyped 之前（UTS→Kotlin 先用后定义会报「找不到名称」）。
+   */
+  private typedAtConsumedMs = 0;
+
+  private consumeTypedAt(): boolean {
+    const now = Date.now();
+    const text = this.inputText.value;
+    if (
+      now - this.typedAtConsumedMs < 500 ||
+      text.length != this.inputSnapshot.length + 1 ||
+      text.charAt(text.length - 1) != "@"
+    ) {
+      return false;
+    }
+    this.typedAtConsumedMs = now;
+    this.inputText.value = text.substring(0, text.length - 1);
+    return true;
+  }
+
+  /**
+   * at-select 页选完回填事件（payload 为 { convId, tokens: string[] }，token 不带 @ 前缀）：
+   * 逐个追加到输入框（多选按勾选顺序插入），与旧内嵌面板点选同语义。
+   * ★只认发起页：uni.$on 是全局广播，页面栈里可能同时压着多个 chat 页（会话之间
+   *  互跳：智能体会话 → 成员资料 → 发消息进入另一会话 → @）。不按 convId 过滤时，
+   *  隐藏中的那个 chat 页也会 append "@xxx "，它再次 onShow 时就带着这句文案，
+   *  被 onHide/onUnload 的 flushChatDraft 落成自己的草稿（消息列表那行出现草稿、
+   *  再进页输入框回显 @xxx）。旧版发布端 payload 无 convId，此时保持原行为不拦。
+   */
+  readonly onAtPickEvent = (data: any): void => {
+    const obj = data == null ? null : (data as UTSJSONObject);
+    if (obj == null) {
+      return;
+    }
+    const targetConvId = readString(obj, "convId");
+    if (targetConvId.length > 0 && targetConvId != this.view.session.convId.value) {
+      return;
+    }
+    const raw = obj["tokens"];
+    if (raw == null) {
+      return;
+    }
+    const tokens = raw as string[];
+    for (let i = 0; i < tokens.length; i++) {
+      const token = tokens[i] == null ? "" : `${tokens[i]}`;
+      if (token.length > 0) {
+        this.appendMentionText(token);
+      }
+    }
+    // 选完即续写：标记待聚焦，返回本页 onShow 后拉起键盘（此刻页面还压在子页下，
+    // 直接 focus 不生效；取消返回不置位，不打扰）
+    if (tokens.length > 0) {
+      this.pendingFocusAfterAtPick = true;
+    }
+  };
+
+  /**
+   * 发送前提及反扫（PC ChatWindow onSend 同契约）：正文含 "@昵称" → mentionUserIds，
+   * 含 "@所有人" → mentionAll。token 与面板插入字节一致才命中。
+   */
+  scanMentions(text: string): ImMentionScan {
+    const scan = new ImMentionScan();
+    if (this.view.session.isGroupLike.value != true) {
+      return scan;
+    }
+    if (text.indexOf(MENTION_ALL_TOKEN) >= 0) {
+      scan.all = true;
+    }
+    const all = this.view.session.members.value;
+    for (let i = 0; i < all.length; i++) {
+      const token = all[i].token;
+      if (token.length > 0 && text.indexOf(`@${token}`) >= 0 && scan.ids.indexOf(all[i].userId) < 0) {
+        scan.ids.push(all[i].userId);
+      }
+    }
+    return scan;
+  }
+
+  /**
+   * 发送正文按格式横条激活的样式态逐行包装 Markdown 标记（B/I/S/U 点选后输入即属该样式；
+   * textarea 无法在输入过程实时显示富文本，发送后气泡渲染出效果）。列表前缀不参与包装。
+   * ★须定义在 handleSend 之前（UTS→Kotlin 先用后定义会报「找不到名称」）。
+   */
+  applyActiveMarks(text: string): string {
+    if (this.markBold.value != true && this.markItalic.value != true && this.markStrike.value != true && this.markUnderline.value != true) {
+      return text;
+    }
+    const lines = text.split("\n");
+    for (let i = 0; i < lines.length; i++) {
+      const rawLine = lines[i];
+      if (rawLine.trim().length == 0) {
+        continue;
+      }
+      const olCut = olPrefixLen(rawLine);
+      const ulCut = ulPrefixLen(rawLine);
+      const cut = olCut > 0 ? olCut : ulCut;
+      const prefix = rawLine.substring(0, cut);
+      let l = rawLine.substring(cut);
+      if (this.markUnderline.value) {
+        l = `<u>${l}</u>`;
+      }
+      if (this.markStrike.value) {
+        l = `~~${l}~~`;
+      }
+      if (this.markItalic.value) {
+        l = `*${l}*`;
+      }
+      if (this.markBold.value) {
+        l = `**${l}**`;
+      }
+      lines[i] = prefix + l;
+    }
+    return lines.join("\n");
+  }
+
+  // ===== 引用 / 编辑（compose 条目标管理；两者互斥，进入一方清另一方） =====
+
+  /** 消息自身内容预览（引用条/占位行引用块用）：图片 > 视频 > 正文 > 文件，换行折叠为空格。 */
+  private msgSelfPreview(msg: ImMsgRow): string {
+    if (msg.msgType == "image" || msg.imageAtts.length > 0) {
+      return t("Mobile.Message.quoteImage");
+    }
+    if (msg.msgType == "video" && msg.videoUrl.length > 0) {
+      return t("Mobile.Message.previewVideo");
+    }
+    if (msg.bodyText.length > 0) {
+      return msg.bodyText.split("\n").join(" ");
+    }
+    return t("Mobile.Message.quoteFile");
+  }
+
+  /** 引用回复自动 @被回复人（非自己时）：@昵称 追加到输入末尾，随正文携带提及发送。
+   *  群聊优先取成员 token（与发送前提及反扫字节一致，确保 mentionUserIds 命中）；
+   *  单聊/成员未命中（接口失败、已退群）退回引用条显示名，正文保留 @提及文案。 */
+  private async autoMentionQuotedSender(msg: ImMsgRow): Promise<void> {
+    if (this.view.presentation.isMine(msg) || msg.senderId.length == 0) {
+      return;
+    }
+    await this.view.session.loadMembers();
+    let token = "";
+    const all = this.view.session.members.value;
+    for (let i = 0; i < all.length; i++) {
+      const member = all[i];
+      if (member.userId == msg.senderId && member.token.length > 0) {
+        token = member.token;
+        break;
+      }
+    }
+    if (token.length == 0) {
+      const quoting = this.quoteTarget.value;
+      token = quoting != null ? quoting.senderName : "";
+    }
+    // 已含同一 @时不重复追加（连续引用同一人的回复场景）
+    if (token.length > 0 && this.inputText.value.indexOf(`@${token}`) < 0) {
+      this.quoteMentionBefore = this.inputText.value;
+      this.appendMentionText(token);
+      this.quoteMentionAfter = this.inputText.value;
+    }
+  }
+
+  /** 长按「引用」：记录目标并聚焦输入框（发送时随请求带 replyToMsgId）。 */
+  enterQuoteMode(msg: ImMsgRow): void {
+    const target = new QuoteTargetInfo();
+    target.msgId = msg.msgId;
+    target.isImage = (msg.msgType == "image" && msg.imageUrl.length > 0) || msg.imageAtts.length > 0;
+    target.senderName = this.view.presentation.isMine(msg)
+      ? this.view.session.myDisplayName.value
+      : msg.senderName.length > 0
+        ? msg.senderName
+        : this.view.session.titleName.value;
+    target.preview = this.msgSelfPreview(msg);
+    this.editTarget.value = null;
+    this.quoteTarget.value = target;
+    this.resetQuoteMentionSnapshot();
+    // 自动 @被回复人仅群聊需要；单聊双方上下文明确，@ 冗余（产品要求不自动填）
+    if (this.view.session.isGroupLike.value) {
+      this.autoMentionQuotedSender(msg);
+    }
+    this.view.keyboard.focusChatInput();
+  }
+
+  /** 长按「编辑」：原始正文（含既有 Markdown 标记）回填输入框，聚焦到末尾继续改。 */
+  enterEditMode(msg: ImMsgRow): void {
+    const target = new EditTargetInfo();
+    target.msgId = msg.msgId;
+    target.originText = msg.bodyText;
+    this.quoteTarget.value = null;
+    this.resetQuoteMentionSnapshot();
+    this.editTarget.value = target;
+    this.inputText.value = msg.bodyText;
+    // iOS：整体重写正文后原生光标会复位到 0，不钉到末尾就成了「从头继续改」
+    this.pinIosInputCaretAtEnd(msg.bodyText);
+    this.view.keyboard.focusChatInput();
+  }
+
+  /** compose 条 X：退出当前态（编辑态同时清空输入框，引用态保留已输入内容）。 */
+  handleComposeBarClose(): void {
+    if (this.editTarget.value != null) {
+      this.inputText.value = "";
+    }
+    // 引用态：自动带入的 @提及若用户未再输入则一并回退，避免遗留孤儿提及
+    if (this.quoteTarget.value != null && this.quoteMentionAfter.length > 0 && this.inputText.value == this.quoteMentionAfter) {
+      this.inputText.value = this.quoteMentionBefore;
+    }
+    this.editTarget.value = null;
+    this.quoteTarget.value = null;
+    this.resetQuoteMentionSnapshot();
+  }
+
+  /** 引用元数据写进占位行（乐观渲染引用块；确认行经 buildConfirmedRow 透传）。 */
+  applyQuoteToRow(row: ImMsgRow): void {
+    const quoting = this.quoteTarget.value;
+    if (quoting == null) {
+      return;
+    }
+    row.replyId = quoting.msgId;
+    row.replySenderName = quoting.senderName;
+    row.replyIsImage = quoting.isImage;
+    row.replyText = quoting.preview;
+  }
+
+  /**
+   * 编辑保存（PUT /messages/{msgId}）：正文原样提交——★不走 applyActiveMarks
+   * （回显正文已含 Markdown 标记，再包装会二次加粗/斜体）；返回编辑后的
+   * MessageDto 按 msgId 原位替换（editTime 非空 ⇒ 自动带出「已编辑」）。
+   */
+  async submitEdit(text: string): Promise<void> {
+    const target = this.editTarget.value;
+    if (target == null || this.view.session.convId.value.length == 0) {
+      return;
+    }
+    if (text == target.originText.trim()) {
+      // 未改动：直接退出编辑态（不发请求）
+      this.editTarget.value = null;
+      this.inputText.value = "";
+      return;
+    }
+    try {
+      const res = await apiImEditMsg(target.msgId, this.view.session.convId.value, text);
+      if (!this.view.session.isChatCurrent()) return;
+      if (apiResCode(res) == SUCCESS_CODE) {
+        const dataRaw = apiResData<any>(res);
+        const dataObj = dataRaw != null ? (dataRaw as UTSJSONObject) : null;
+        if (dataObj != null) {
+          const editedRow = this.view.presentation.readMsgRow(dataObj);
+          const rows = this.view.timeline.messages.value;
+          for (let i = 0; i < rows.length; i++) {
+            if (rows[i].msgId == editedRow.msgId) {
+              rows.splice(i, 1, editedRow);
+              break;
+            }
+          }
+        }
+        this.editTarget.value = null;
+        this.inputText.value = "";
+      } else {
+        const message = apiResMessage(res);
+        uni.showToast({ title: message.length > 0 ? message : t("Mobile.Common.operationFailed"), icon: "none" });
+      }
+    } catch (_error) {
+      uni.showToast({ title: t("Mobile.Common.operationFailed"), icon: "none" });
+    }
+  }
+
+  // ===== 飞书式内嵌面板（表情 / 加号），与系统键盘互斥 =====
+
+  // ===== 工具键按压蓝色反馈（@/话筒/相册/Aa/加号/表情）=====
+  // uvue App 端不支持后代选择器，父级 hover-class 改不了子图标内联色——图标级
+  // 按压蓝由本状态驱动：touchstart 记键名 → 图标/字符/PNG 变蓝，release 延迟
+  // ~250ms 回灰（click 紧随 touchend，蓝态覆盖跳转/面板切换的起始转场段）。
+  readonly toolPressedKey = ref<string>("");
+
+  toolPressedTimer = 0;
+
+  /** 工具键按下：记键名点亮蓝色（清待回灰计时，同键连按保持点亮）。 */
+  pressTool(key: string): void {
+    this.toolPressedKey.value = key;
+    if (this.toolPressedTimer != 0) {
+      clearTimeout(this.toolPressedTimer);
+      this.toolPressedTimer = 0;
+    }
+  }
+
+  /** 工具键抬起/取消：延迟回灰（蓝色可见一小段再落回；跳转类键转场期间仍亮）。 */
+  releaseTool(): void {
+    if (this.toolPressedTimer != 0) {
+      clearTimeout(this.toolPressedTimer);
+    }
+    this.toolPressedTimer = setTimeout(() => {
+      this.toolPressedTimer = 0;
+      this.toolPressedKey.value = "";
+    }, 250);
+  }
+
+  /** 开面板先收键盘（H5 上 hideKeyboard 可能被拒绝，complete 兜底防未处理 Promise）。 */
+  private setPanel(mode: string): void {
+    this.panelMode.value = mode;
+    if (mode.length > 0) {
+      // 记开启时间戳：applyKeyboardHeight 据此拦收起动画迟到的过渡正高度（见其注释）
+      this.view.keyboard.panelSwitchTs = Date.now();
+      uni.hideKeyboard({ complete: () => {} });
+      // 键盘→面板一步直切：不等收起事件，liftPx 立即从键盘高切到面板高（单过渡动画）；
+      // 事件/轮询晚到的 0 幂等；Android 若 hideKeyboard 失败由轮询把真实高度改回（单次回弹可接受）
+      this.view.keyboard.applyKeyboardHeight(0, "predict");
+    }
+  }
+
+  /** 表情键：恒开表情面板（不切换收起）；收面板只能靠点输入框换回系统键盘。 */
+  toggleEmojiPanel(): void {
+    if (this.view.gestures.pageTapSwallowed()) {
+      return;
+    }
+    if (this.voiceMode.value) {
+      this.voiceMode.value = false;
+    }
+    // 首开刷新常用行（已开重复点不重拉）；失败静默保留旧值（loadRecentEmojis 内部）
+    if (this.panelMode.value != "emoji") {
+      this.view.messageActions.loadRecentEmojis();
+    }
+    this.setPanel("emoji");
+  }
+
+  togglePlusPanel(): void {
+    if (this.view.gestures.pageTapSwallowed()) {
+      return;
+    }
+    // 被禁言：不展开加号面板（文件/相册挑完也发不出去）；收起方向始终放行
+    if (this.panelMode.value != "plus" && this.rejectIfMuted()) {
+      return;
+    }
+    if (this.voiceMode.value) {
+      this.voiceMode.value = false;
+    }
+    // 每次新开面板回第一页（多页时避免停在上次翻到的末页）
+    if (this.panelMode.value != "plus") {
+      this.plusPanelPage.value = 0;
+    }
+    this.setPanel(this.panelMode.value == "plus" ? "" : "plus");
+  }
+
+  /**
+   * @键（主坞/长文页工具栏共用）：收面板/语音/键盘，进全屏成员选择页
+   * （飞书式新页；选中经 IM_AT_PICK_EVENT 回填输入框，单聊=当前用户+对方，群聊=群成员）。
+   */
+  private handleMentionKeyTap(): void {
+    if (this.view.gestures.pageTapSwallowed()) {
+      return;
+    }
+    // 被禁言：@ 选人只会往输入框塞 token，最终仍发不出去 —— 入口直接拦
+    if (this.rejectIfMuted()) {
+      return;
+    }
+    if (this.voiceMode.value) {
+      this.voiceMode.value = false;
+    }
+    if (this.panelMode.value.length > 0) {
+      this.panelMode.value = "";
+    }
+    uni.hideKeyboard({ complete: () => {} });
+    uni.navigateTo({
+      url:
+        `/pages/message/at-select?convId=${this.view.session.convId.value}&convType=${this.view.session.convType.value}` +
+        `&name=${encodeURIComponent(this.view.session.titleName.value)}&avatar=${encodeURIComponent(this.view.session.peerAvatar.value)}`,
+    });
+  }
+
+  /**
+   * Aa 键：开格式横条（与键盘共存，不走 setPanel 的收键盘路径）；
+   * 已开时再点收起（键盘保留）。未聚焦则聚焦拉起系统键盘。
+   */
+  private handleAaKeyTap(): void {
+    if (this.view.gestures.pageTapSwallowed()) {
+      return;
+    }
+    if (this.voiceMode.value) {
+      this.voiceMode.value = false;
+    }
+    if (this.panelMode.value == "font") {
+      this.panelMode.value = "";
+      return;
+    }
+    // emoji/plus 与键盘互斥，切横条前先收（panelMode 单值本身互斥，这里直接赋值）
+    this.panelMode.value = "font";
+    this.view.keyboard.focusChatInput();
+  }
+
+  /** 横条右端蓝色下箭头：收横条（键盘保留，用户多半还在输入）。 */
+  collapseFontBar(): void {
+    this.panelMode.value = "";
+  }
+
+  /** 收起展开面板：卸载大输入区并收键盘（焦点随 textarea 卸载自然丢失）。 */
+  closeExpandSheet(): void {
+    this.expanded.value = false;
+    this.expandPanel.value = "";
+    this.expandFocusRequest.value = false;
+    // 聚焦态同步复位（blur 事件万一未派发也不滞留真值，防削弱下次开面板的过渡守卫）
+    this.expandInputFocused.value = false;
+    uni.hideKeyboard({ complete: () => {} });
+  }
+
+  /**
+   * ⤢ 展开键（输入框右侧 / 面板右上收起键）：从底部拉起展开输入面板
+   * （大输入区 + 工具行，与输入坞共享 inputText）；已开时收起。
+   * 开面板先收坞上面板/语音/键盘，焦点移入大输入区。
+   */
+  toggleExpandPanel(): void {
+    if (this.view.gestures.pageTapSwallowed()) {
+      return;
+    }
+    if (this.expanded.value) {
+      this.closeExpandSheet();
+      return;
+    }
+    // 被禁言：不打开大输入面板（打开也是"能打字、发不出去"；收起分支在上面已放行，
+    // 避免把人困在展开态里出不来 —— 同 PC 的展开态陷阱裁定）
+    if (this.rejectIfMuted()) {
+      return;
+    }
+    if (this.voiceMode.value) {
+      this.voiceMode.value = false;
+    }
+    if (this.panelMode.value.length > 0) {
+      this.panelMode.value = "";
+    }
+    uni.hideKeyboard({ complete: () => {} });
+    this.expanded.value = true;
+    this.expandPanel.value = "";
+    this.expandFocusRequest.value = false;
+    nextTick(() => {
+      this.expandFocusRequest.value = true;
+    });
+    // 展开面板开着即轮询（Android 键盘事件兜底同链路；textarea 的 focus 回调仅作聚焦
+    // 态跟踪，高度事件仍不可靠）
+    this.view.keyboard.startAndroidImePolling();
+  }
+
+  /** 展开面板发送：走统一 handleSend（格式态包装/提及反扫/滚动同链路），发完收面板。 */
+  handleExpandSend(): void {
+    if (this.view.gestures.pageTapSwallowed()) return;
+    if (this.canSend.value != true) {
+      // 被禁言时 canSend 恒 false：把"发不出去"的原因说出来（否则点了完全没反应）
+      this.rejectIfMuted();
+      return;
+    }
+    this.view.delivery.handleSend();
+    this.closeExpandSheet();
+  }
+
+  /** 展开面板 textarea 聚焦/失焦：聚焦态跟踪（供键盘拉回判重 + 过渡高度守卫区分真假
+   *  升起）；失焦只复位聚焦边沿，面板不随之收（同主坞 handleInputBlur 的最小集）。 */
+  handleExpandInputFocus(): void {
+    this.expandInputFocused.value = true;
+    // 聚焦请求记账：降沿回声门的「真重开键盘」判据（晚于 0 落地 = 真升起）
+    this.view.keyboard.kbFocusReqTs = Date.now();
+  }
+
+  // #ifdef APP-HARMONY
+  /** 鸿蒙空输入框用透明命中层接点击；命中层卸载后一帧再聚焦真实 textarea。 */
+  focusExpandedInput(): void {
+    if (this.expandInputFocused.value) return;
+    this.expandFocusRequest.value = false;
+    nextTick((): void => {
+      this.expandFocusRequest.value = true;
+      nextTick((): void => {
+        const textarea = uni.getElementById("chat-expand-textarea");
+        if (textarea != null) {
+          (textarea as UniTextareaElement).focus();
+        }
+      });
+    });
+  }
+
+  // #endif
+  handleExpandInputBlur(): void {
+    this.expandInputFocused.value = false;
+    this.expandFocusRequest.value = false;
+    // blur 即宣告降沿：解除升沿方向标记，放行收起动画的下降中间值（同 handleInputBlur）
+    this.view.keyboard.kbPrevLanded = this.view.keyboard.keyboardHeight.value;
+  }
+
+  /**
+   * 展开面板内嵌面板：emoji 表情网格与键盘互斥（开即收键盘，再点收起）；font 格式行
+   * 与键盘共存（同主坞 Aa 键交互：开不收键盘，键盘已收则由 toggleExpandFont 拉回）。
+   * 开面板记时间戳：applyKeyboardHeight 据此拦收起动画迟到的过渡正高度（同 setPanel）。
+   */
+  private setExpandPanel(mode: string): void {
+    this.expandPanel.value = mode;
+    if (mode.length > 0) {
+      this.view.keyboard.expandPanelSwitchTs = Date.now();
+    }
+    if (mode == "emoji") {
+      uni.hideKeyboard({ complete: () => {} });
+    }
+  }
+
+  toggleExpandEmoji(): void {
+    // 首开刷新常用行（已开重复点不重拉），同 toggleEmojiPanel
+    if (this.expandPanel.value != "emoji") {
+      this.view.messageActions.loadRecentEmojis();
+    }
+    this.setExpandPanel("emoji");
+  }
+
+  toggleExpandFont(): void {
+    this.setExpandPanel(this.expandPanel.value == "font" ? "" : "font");
+    // 开格式行时键盘已被表情面板收掉（或本就收起）：边沿驱动拉回与横条共存（同主坞
+    // toggleFontBar 的 focusChatInput）；已聚焦/键盘在位则不动。收横条不动键盘。
+    if (this.expandPanel.value == "font" && this.view.keyboard.keyboardHeight.value <= 0) {
+      this.expandFocusRequest.value = false;
+      nextTick(() => {
+        this.expandFocusRequest.value = true;
+      });
+    }
+  }
+
+  /** 大输入区输入即回键盘态：收内嵌表情面板（键盘回调异常时的兜底）；font 格式行与
+   *  键盘共存不清（主坞 handleInputTyped 同口径）。键盘敲入尾部 @ 时收面板回坞走主坞
+   *  @ 链路（同 handleExpandMentionTap，进全屏成员选择页）。 */
+  handleExpandInputTyped(): void {
+    if (this.expandPanel.value == "emoji") {
+      this.expandPanel.value = "";
+    }
+    if (this.consumeTypedAt()) {
+      this.closeExpandSheet();
+      this.handleMentionKeyTap();
+    }
+  }
+
+  /** 展开面板话筒键：收面板回坞后进语音态（同主坞话筒键交互，语音条替换输入 pill）。 */
+  handleExpandVoiceTap(): void {
+    this.closeExpandSheet();
+    this.view.voiceInput.toggleVoiceMode();
+  }
+
+  /**
+   * 面板下滑收起手势：跟手下移（上移钳 0），松手位移超 ~90px 判定收面板、不足弹回。
+   * 处理器只挂头部与工具行两个热区（不挂 sheet 根）：大输入区 textarea 原生自消费触摸，
+   * 内嵌表情面板是滚动区——挂根会经冒泡被滚动带走（App 端 scroll-view 触摸派发对 vdom
+   * 冒泡不可靠，早退标记拦不住），结构性隔离=子树上无处理器。
+   */
+  /** 面板下滑收起手势（0=start 1=move 2=end/cancel）。
+   *  ★三合一：本页模板引用数已顶 Android 渲染 lambda 的 255 参数硬限（越界即
+   *  VerifyError 整页加载失败），同组 touch 三件套合并成一个符号（见 stageSwipeConfig.uts）。 */
+  handleSheetTouch(phase: number, eventValue: Any): void {
+    if (phase == 0) {
+      const e = eventValue as UniTouchEvent;
+      if (e.touches.length == 0) return;
+      this.sheetStartY = e.touches[0].clientY;
+      this.sheetDragging.value = true;
+      return;
+    }
+    if (phase == 1) {
+      const e = eventValue as UniTouchEvent;
+      if (e.touches.length == 0) return;
+      const dy = e.touches[0].clientY - this.sheetStartY;
+      this.sheetDragPx.value = dy > 0 ? dy : 0;
+      return;
+    }
+    const dragged = this.sheetDragPx.value;
+    this.sheetDragging.value = false;
+    this.sheetDragPx.value = 0;
+    if (dragged > 90) {
+      this.closeExpandSheet();
+    }
+  }
+
+  /** B/I/S/U 样式态切换：icon 背景亮/灭，输入框不插入标记；激活样式在发送时逐行包装。
+   *  键盘态不动：textarea 已设 hold-keyboard，点横条 icon 不触发失焦收键盘，也不主动拉起。 */
+  handleMarkToggle(kind: string): void {
+    if (kind == "bold") {
+      this.markBold.value = !this.markBold.value;
+    } else if (kind == "italic") {
+      this.markItalic.value = !this.markItalic.value;
+    } else if (kind == "strike") {
+      this.markStrike.value = !this.markStrike.value;
+    } else {
+      this.markUnderline.value = !this.markUnderline.value;
+    }
+  }
+
+  /** 列表态高亮与输入末行的前缀同步（手动删/改前缀后修正横条高亮）。★定义在 handleListTap 前。 */
+  private syncListKind(): void {
+    const lines = this.inputText.value.split("\n");
+    const tail = lines.length > 0 ? lines[lines.length - 1] : "";
+    if (olPrefixLen(tail) > 0) {
+      this.listKind.value = "ol";
+    } else if (ulPrefixLen(tail) > 0) {
+      this.listKind.value = "ul";
+    } else {
+      this.listKind.value = "";
+    }
+  }
+
+  /**
+   * 格式横条列表键（作用于输入末行；App 无程序化光标，统一按末行处理）：
+   * 有序——末行有序号则移除，否则替换既有前缀为递增序号 "N. "（N=上文连续列表行数+1）；
+   * 无序——末行有 "- " 则移除，否则替换为 "- "。两种前缀互斥，listKind 同步高亮。
+   *  键盘态不动（hold-keyboard 下点 icon 不失焦；亦不主动拉起）。
+   */
+  handleListTap(kind: string): void {
+    const lines = this.inputText.value.split("\n");
+    const last = lines.length - 1;
+    const line = lines[last];
+    const olCut = olPrefixLen(line);
+    const ulCut = ulPrefixLen(line);
+    const cut = olCut > 0 ? olCut : ulCut;
+    const rest = cut > 0 ? line.substring(cut) : line;
+    if (kind == "ol") {
+      if (olCut > 0) {
+        // 已有序号：移除
+        lines[last] = rest;
+      } else {
+        let n = 0;
+        for (let i = last - 1; i >= 0; i--) {
+          if (olPrefixLen(lines[i]) > 0 || ulPrefixLen(lines[i]) > 0) {
+            n++;
+          } else {
+            break;
+          }
+        }
+        lines[last] = `${n + 1}. ${rest}`;
+      }
+    } else {
+      if (ulCut > 0) {
+        // 已有圆点：移除
+        lines[last] = rest;
+      } else {
+        lines[last] = `- ${rest}`;
+      }
+    }
+    this.inputText.value = lines.join("\n");
+    this.syncListKind();
+  }
+
+  /** Android textarea 焦点常驻时 focus 可能不再触发：输入即视为回到键盘态（兜底，横条除外）；
+   *  同时同步格式横条列表态高亮（手动删改末行前缀时修正）；键盘敲入尾部 @ 时走 @ 键
+   *  同款成员选择页（consumeTypedAt 已回退该 @，选中后统一重插 "@token "）。 */
+  handleInputTyped(): void {
+    if (this.panelMode.value == "emoji" || this.panelMode.value == "plus") {
+      // #ifdef APP-HARMONY
+      // 面板还开着就收到用户键入 = 键盘真的在：鸿蒙 editor 已聚焦时再点输入框只抬 IME、
+      // 不派发 @focus，键盘升起的真值被 applyKeyboardHeight 面板守卫整笔拦下，
+      // keyboardHeight 仍是 0。此时若直接清面板，liftPx 会从面板高塌到 0——真机症状：
+      // 表情面板选完表情、点光标到表情后面再删除，页面下落、键盘盖住输入框。
+      // 清面板前先用被拦下的真值（近 5s 内）或缓存高度把让位接上，后续真事件幂等校正。
+      if (this.view.keyboard.keyboardHeight.value <= 0) {
+        const estimate = this.view.keyboard.kbSuppressedHeight > 0 && Date.now() - this.view.keyboard.kbSuppressedTs < 5000
+          ? this.view.keyboard.kbSuppressedHeight
+          : this.view.keyboard.kbLastHCache;
+        if (estimate > 0) {
+          this.view.keyboard.applyKeyboardHeight(estimate, "predict");
+        }
+      }
+      // #endif
+      this.panelMode.value = "";
+    }
+    this.syncListKind();
+    if (this.consumeTypedAt()) {
+      this.handleMentionKeyTap();
+    }
+  }
+
+  /** 面板悬浮退格键可用态：输入框有任意字符（含空格）即可删——canSend 的 trim 口径
+   *  在此不适用（空格也退得掉）。禁用仅视觉置灰，点击由退格函数空串早退兜底。 */
+  readonly emojiBackEnabled = computed<boolean>((): boolean => this.inputText.value.length > 0);
+
+  /** 表情点选：追加到输入末尾（输入框已无字数硬顶，不截断）。
+   *  顺带记一次常用表情（PC onUseEmoji 同款第二入口：面板点选插入即记账）。 */
+  handleEmojiTap(emo: string): void {
+    this.view.messageActions.recordEmojiUsage(emo);
+    this.inputText.value = this.inputText.value + emo;
+  }
+
+  /**
+   * 表情退格：按码点成对删，避免删半个 emoji。三类尾巴逐层剥离：
+   * 变体选择符 U+FE0F（❤️/✌️/⚠️）→ 代理对高低位（😀 等）→ 基础字符；
+   * 若剥完还剩 ZWJ（U+200D，👨‍👩‍👧 组合序列），连带再剥前一个码点。
+   */
+  handleEmojiBackspace(): void {
+    const text = this.inputText.value;
+    if (text.length == 0) {
+      return;
+    }
+    let cut = text.length;
+    // 吞掉结尾的变体选择符
+    if (cut > 0 && text.charCodeAt(cut - 1) == 0xfe0f) {
+      cut--;
+    }
+    // 低位代理结尾：连带其高位代理（一个码点两个单元）
+    if (cut > 0) {
+      const tail = text.charCodeAt(cut - 1) ?? 0;
+      if (tail >= 0xdc00 && tail <= 0xdfff && cut > 1) {
+        const prev = text.charCodeAt(cut - 2) ?? 0;
+        if (prev >= 0xd800 && prev <= 0xdbff) {
+          cut--;
+        }
+      }
+    }
+    cut--;
+    // ZWJ 结尾：组合 emoji 的连接符，连带再剥掉前一个码点（同样先吞 FE0F/代理对）
+    if (cut > 0 && (text.charCodeAt(cut - 1) ?? -1) == 0x200d) {
+      cut--;
+      if (cut > 0 && (text.charCodeAt(cut - 1) ?? -1) == 0xfe0f) {
+        cut--;
+      }
+      if (cut > 0) {
+        const tail2 = text.charCodeAt(cut - 1) ?? 0;
+        if (tail2 >= 0xdc00 && tail2 <= 0xdfff && cut > 1) {
+          const prev2 = text.charCodeAt(cut - 2) ?? 0;
+          if (prev2 >= 0xd800 && prev2 <= 0xdbff) {
+            cut--;
+          }
+        }
+      }
+      cut--;
+    }
+    if (cut < 0) {
+      cut = 0;
+    }
+    this.inputText.value = text.substring(0, cut);
+  }
+
+  /**
+   * 展开面板 @ 键：收面板回坞后走主坞 @ 链路（进全屏成员选择页，选中回填共享输入框）。
+   * ★须定义在 closeExpandSheet/handleMentionKeyTap 之后（UTS→Kotlin 先用后定义会报「找不到名称」）。
+   */
+  handleExpandMentionTap(): void {
+    this.closeExpandSheet();
+    this.handleMentionKeyTap();
+  }
+
+  /**
+   * 展开面板相册键：收面板回坞后走主坞图片键链路（拍摄/相册二选一 action sheet）。
+   * ★须定义在 closeExpandSheet/handleImageToolTap 之后（UTS→Kotlin 先用后定义会报「找不到名称」）。
+   */
+  handleExpandImageTap(): void {
+    this.closeExpandSheet();
+    this.view.attachments.handleImageToolTap();
+  }
+
+  /**
+   * 加号面板磁贴统一入口（模板只捕获本函数，不逐格捕获各业务函数）：
+   * 先收面板/键盘，再按格分派到原链路——相册/拍摄走 handlePickImage，文件走
+   * handlePickFile，视频通话复用原顶栏摄像头的动作单（handleHeaderAction('call')），
+   * 资料打开任务页同款资料库弹窗（★面板保持展开，选完回填 @文档名），待办复用
+   * handleHeaderAction('todo')（群会话带 groupConvId）。
+   * ★须定义在以上各函数之后（UTS→Kotlin 先用后定义会报「找不到名称」）。
+   */
+  handlePlusPanelTile(kind: string): void {
+    if (this.view.gestures.pageTapSwallowed()) {
+      return;
+    }
+    // 资料：面板先不收（弹窗盖在上面，选完还能继续挑），也不收键盘
+    if (kind == "library") {
+      this.knowledgeSheetVisible.value = true;
+      return;
+    }
+    // 其它格：挑文件/相册前先把面板收掉，免得系统选择器回来还停在面板上；
+    // 待办/通话是页面跳转，同样先收，避免返回时面板还开着。
+    this.setPanel("");
+    uni.hideKeyboard({ complete: () => {} });
+    if (kind == "album") {
+      this.view.attachments.handlePickImage("album");
+      return;
+    }
+    if (kind == "camera") {
+      this.view.attachments.handlePickImage("camera");
+      return;
+    }
+    if (kind == "file") {
+      this.view.attachments.handlePickFile();
+      return;
+    }
+    if (kind == "call") {
+      // 复用原顶栏摄像头的点击弹窗（底部动作单：语音通话 / 视频通话）
+      this.view.navigation.handleHeaderAction("call");
+      return;
+    }
+    if (kind == "todo") {
+      this.view.navigation.handleHeaderAction("todo");
+    }
+  }
+
+  /** 加号面板横向翻页：swiper 受控 current 回写（底部页签圆点高亮，页数上界兜底）。 */
+  handlePlusPanelSwipe(e: UniSwiperChangeEvent): void {
+    const next = e.detail.current;
+    if (next >= 0 && next < this.plusPanelPages.value.length) {
+      this.plusPanelPage.value = next;
+    }
+  }
+
+  /**
+   * 资料库弹窗选中一篇资料：与任务页同款回填 —— 在聊天输入框里插入「@文档名」。
+   * 聊天输入只有纯文本，没有任务页 editor 的 chip 结构，所以直接落 @名称 文本；
+   * 同名已存在不重复插。★不主动聚焦、不收加号面板：选完仍可继续挑或点输入框再输入。
+   */
+  handleKnowledgeSelect(item: UTSJSONObject): void {
+    this.knowledgeSheetVisible.value = false;
+    const name = item["name"] != null ? `${item["name"]}` : "";
+    if (name.length == 0) {
+      return;
+    }
+    const token = `@${name}`;
+    const current = this.inputText.value;
+    if (current.indexOf(token) >= 0) {
+      return;
+    }
+    // 与正文之间留一个空格；尾部再留一个空格，方便接着输入
+    const sep = current.length > 0 && current.substring(current.length - 1) != " " ? " " : "";
+    this.inputText.value = current + sep + token + " ";
+  }
+
+  /**
+   * 群待办快速创建回到本页：输入框左侧亮「待办」，正文预填 @女娲 新建待办：。
+   * 成员名片能对上默认智能体时用成员 token，发送时提及反扫才能带上对方。
+   */
+  async applyGroupTodoCompose(): Promise<void> {
+    if (!consumeGroupTodoCompose(this.view.session.convId.value)) {
+      return;
+    }
+    if (this.view.session.isGroupLike.value != true || this.view.session.convDisbanded.value) {
+      return;
+    }
+    if (this.view.session.members.value.length == 0) {
+      await this.view.session.loadMembers();
+    }
+    let agentName = "";
+    const agentId = await resolveDefaultIMAgentId();
+    agentName = await resolveDefaultIMAgentName(agentId);
+    if (agentName.length == 0) {
+      agentName = t("Mobile.Share.appName");
+    }
+    let token = "";
+    const all = this.view.session.members.value;
+    for (let i = 0; i < all.length; i++) {
+      const member = all[i];
+      if (member.token == agentName || member.name == agentName || member.nickName == agentName) {
+        token = member.token;
+        break;
+      }
+    }
+    if (token.length == 0) {
+      token = agentName;
+    }
+    this.inputText.value = "@" + token + " " + t("Mobile.Discover.todoQuickComposeLead");
+    chatTodoComposeOn.value = true;
+    if (this.voiceMode.value) {
+      this.voiceMode.value = false;
+    }
+    setTimeout((): void => {
+      if (this.view.session.pageVisible == true) {
+        this.view.keyboard.focusChatInput();
+      }
+    }, 300);
+  }
+}

@@ -214,15 +214,16 @@
               <text class="people__section-text">{{ t("Mobile.Discover.todoAssigneeCurrentGroup") }}</text>
             </view>
             <view v-for="(person, personIndex) in peopleGroupRows" :key="'g-' + personIndex" class="people__row" @click="onTogglePerson(person.key)">
-              <image
-                v-if="person.avatar.length > 0"
-                class="people__avatar"
-                :src="person.avatar"
-                mode="aspectFill"
-                @error="clearPeopleAvatar(person.key)"
-              />
-              <view v-else class="people__avatar" :style="person.avatarStyle">
+              <!-- 与 IM 消息页头像一致：渐变字母底常驻，图片覆盖其上，加载中/失败都不空白 -->
+              <view class="people__avatar" :style="person.avatarStyle">
                 <text class="people__badge">{{ person.badge }}</text>
+                <image
+                  v-if="person.avatar.length > 0 && person.avatarFailed != true"
+                  class="people__avatar-img"
+                  :src="person.avatar"
+                  mode="aspectFill"
+                  @error="onPeopleAvatarError(person.key)"
+                />
               </view>
               <text class="people__name" :lines="1">{{ person.name }}</text>
               <view :class="person.picked ? 'people__check people__check--on' : 'people__check'">
@@ -234,15 +235,16 @@
               <text class="people__section-text">{{ peoplePersonTitle }}</text>
             </view>
             <view v-for="(person, personIndex) in peopleContactRows" :key="'u-' + personIndex" class="people__row" @click="onTogglePerson(person.key)">
-              <image
-                v-if="person.avatar.length > 0"
-                class="people__avatar"
-                :src="person.avatar"
-                mode="aspectFill"
-                @error="clearPeopleAvatar(person.key)"
-              />
-              <view v-else class="people__avatar" :style="person.avatarStyle">
+              <!-- 与 IM 消息页头像一致：渐变字母底常驻，图片覆盖其上，加载中/失败都不空白 -->
+              <view class="people__avatar" :style="person.avatarStyle">
                 <text class="people__badge">{{ person.badge }}</text>
+                <image
+                  v-if="person.avatar.length > 0 && person.avatarFailed != true"
+                  class="people__avatar-img"
+                  :src="person.avatar"
+                  mode="aspectFill"
+                  @error="onPeopleAvatarError(person.key)"
+                />
               </view>
               <text class="people__name" :lines="1">{{ person.name }}</text>
               <view :class="person.picked ? 'people__check people__check--on' : 'people__check'">
@@ -398,6 +400,8 @@
     /** 接口原始头像地址：勿把换链后的 blob:/data: 地址带出去。 */
     avatarRaw: string = "";
     avatarStyle: string = "";
+    /** 展示地址加载失败：保留渐变字母底，不清空地址（与 IM 消息页头像一致）。 */
+    avatarFailed: boolean = false;
     picked: boolean = false;
     group: boolean = false;
     /** 已有参与人的角色（OWNER/EDITOR/VIEWER）；空串表示新选中，提交时按 VIEWER。 */
@@ -1166,6 +1170,7 @@
     row.avatar = source.avatar;
     row.avatarRaw = source.avatarRaw;
     row.avatarStyle = source.avatarStyle;
+    row.avatarFailed = source.avatarFailed;
     row.picked = source.picked;
     row.group = source.group;
     row.role = source.role;
@@ -1312,9 +1317,10 @@
           hydrated.badge = match.badge;
           hydrated.avatarStyle = match.avatarStyle;
         }
-        if (hydrated.avatar.length == 0) {
+        if (hydrated.avatar.length == 0 || hydrated.avatarFailed == true) {
           hydrated.avatar = match.avatar;
           hydrated.avatarRaw = match.avatarRaw;
+          hydrated.avatarFailed = false;
         }
       }
       // 目录只提供名字/头像，原有参与人的角色要保留（避免 EDITOR 被按 VIEWER 重新提交）。
@@ -1351,7 +1357,8 @@
     for (let i = 0; i < peopleCatalog.length; i++) {
       const row = peopleCatalog[i];
       const raw = row.avatarRaw;
-      if (raw.length == 0 || row.avatar.length > 0) {
+      // 受保护地址首帧为空，或直连失败（avatarFailed）后需要换链重试。
+      if (raw.length == 0 || (row.avatar.length > 0 && row.avatarFailed != true)) {
         continue;
       }
       resolveImAvatarDisplay(raw, PEOPLE_AVATAR_SIZE).then((resolved: string): void => {
@@ -1362,6 +1369,7 @@
         for (let j = 0; j < peopleCatalog.length; j++) {
           if (peopleCatalog[j].avatarRaw == raw && peopleCatalog[j].avatar != resolved) {
             peopleCatalog[j].avatar = resolved;
+            peopleCatalog[j].avatarFailed = false;
             changed = true;
           }
         }
@@ -1628,13 +1636,35 @@
     refreshPeopleRows();
   }
 
-  function clearPeopleAvatar(key: string): void {
-    for (let i = 0; i < peopleCatalog.length; i++) {
-      if (peopleCatalog[i].key == key) {
-        peopleCatalog[i].avatar = "";
-      }
+  /**
+   * 与 IM 消息页一致：加载失败只标记失败、保留地址，字母渐变底常驻，避免空白格。
+   * <image> 的 @error 在 Android 由原生图片栈回调，不在这一栈里读/写响应式表：
+   * 先收集失败 key，延时一拍再统一标记并整表刷新（IM scheduleRowsRefresh 同款）。
+   */
+  let pendingPeopleAvatarFailures: string[] = [];
+  let peopleRowsRefreshTimer = 0;
+
+  function onPeopleAvatarError(key: string): void {
+    if (key.length == 0) {
+      return;
     }
-    refreshPeopleRows();
+    pendingPeopleAvatarFailures.push(key);
+    if (peopleRowsRefreshTimer != 0) {
+      return;
+    }
+    peopleRowsRefreshTimer = setTimeout((): void => {
+      peopleRowsRefreshTimer = 0;
+      const failed = pendingPeopleAvatarFailures;
+      pendingPeopleAvatarFailures = [];
+      for (let i = 0; i < peopleCatalog.length; i++) {
+        for (let j = 0; j < failed.length; j++) {
+          if (peopleCatalog[i].key == failed[j] && peopleCatalog[i].avatarFailed != true) {
+            peopleCatalog[i].avatarFailed = true;
+          }
+        }
+      }
+      refreshPeopleRows();
+    }, 50);
   }
 
   function closePeople(): void {
@@ -2126,32 +2156,9 @@
   }
 
   /**
-   * 编辑回显只认服务端详情：重复、提醒、参与人等字段全部由详情接口映射，
-   * 读取规则与新建提交一致；不再读取本地草稿（editableEvent）或 extraFields 旧数据。
-   */
-  async function loadRemoteEvent(eventId: string): Promise<void> {
-    try {
-      const req = new CalendarIdReq();
-      req.id = eventId;
-      const res = await apiCalendarDetail(req);
-      const data = apiResData<any>(res);
-      const event = apiResCode(res) == SUCCESS_CODE ? scheduleEventFromRecord(data) : null;
-      if (event == null) {
-        leaveMissing();
-        return;
-      }
-      detailLoading = false;
-      applyEvent(event);
-      // 详情已带昵称/头像，立即用它填充已选参与人，避免先闪一下 userId 再换成昵称。
-      applyRemoteParticipants(data);
-    } catch (_error) {
-      leaveMissing();
-    }
-  }
-
-  /**
    * 用详情里的参与人昵称 / 头像直接回显，和新建选人共用同一套 pickedPeople。
    * 不依赖联系人目录；目录只有用户主动打开选人弹层时才加载，且只补缺失信息。
+   * ★UTS/Kotlin 局部函数必须先声明后引用，本函数放在 loadRemoteEvent 之前。
    */
   function applyRemoteParticipants(data: any | null): void {
     const rows = scheduleParticipantRecords(data);
@@ -2173,6 +2180,30 @@
     pickedPeople = list;
     hydratePicked();
     // 昵称/头像直接来自详情；联系人目录等用户打开选人弹层时再加载。
+  }
+
+  /**
+   * 编辑回显只认服务端详情：重复、提醒、参与人等字段全部由详情接口映射，
+   * 读取规则与新建提交一致；不再读取本地草稿（editableEvent）或 extraFields 旧数据。
+   */
+  async function loadRemoteEvent(eventId: string): Promise<void> {
+    try {
+      const req = new CalendarIdReq();
+      req.id = eventId;
+      const res = await apiCalendarDetail(req);
+      const data = apiResData<any>(res);
+      const event = apiResCode(res) == SUCCESS_CODE ? scheduleEventFromRecord(data) : null;
+      if (event == null) {
+        leaveMissing();
+        return;
+      }
+      detailLoading = false;
+      applyEvent(event);
+      // 详情已带昵称/头像，立即用它填充已选参与人，避免先闪一下 userId 再换成昵称。
+      applyRemoteParticipants(data);
+    } catch (_error) {
+      leaveMissing();
+    }
   }
 
   /**
@@ -2669,6 +2700,7 @@
   }
 
   .people__avatar {
+    position: relative;
     width: 36px;
     height: 36px;
     border-radius: 18px;
@@ -2677,6 +2709,15 @@
     justify-content: center;
     overflow: hidden;
     flex-shrink: 0;
+  }
+
+  /* 与 IM 消息页一致：图片覆盖在渐变字母底之上，加载中/失败时露出字母 */
+  .people__avatar-img {
+    position: absolute;
+    left: 0;
+    top: 0;
+    width: 36px;
+    height: 36px;
   }
 
   .people__badge {

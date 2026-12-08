@@ -1390,6 +1390,8 @@ async function main() {
     // —— D 组：官方兼容表 / 类型注解里「VDOM 可用、蒸汽为 x」（2026-12-08 逐条复核补出）——
     V34: { severity: 'error', source: 'D', title: 'flatten 拍平元素限制：不绑事件；z-index / background-image / pointer-events / visibility / text-decoration / lines / fixed 不生效；view 带非拍平子元素时 transform / overflow / display / opacity 不生效', detect: '近似（transition / box-shadow spread 人工）' },
     V35: { severity: 'info', source: 'D', title: '官方兼容表蒸汽为 x 的 API / 钩子 / 字段（人工对账，无替代的登记为平台限制）', detect: '人工（doc-vapor-x.mjs --usage 清点）' },
+    // —— C 组补：2026-12-08 chat-view 拆分搬移时补出 ——
+    V36: { severity: 'info', source: 'C', title: '变体 / 状态规则必须排在基础规则之后（拍平后同优先级靠源序，否则声明静默失效）', detect: '独立脚本（check-compiled-css.mjs 源序复核，命中即失败）' },
   };
 
   // docs/ 下的归档样例不参与编译；第三方 uni_modules（非 nuwax-* 前缀）不在改造范围，单列不计入业务

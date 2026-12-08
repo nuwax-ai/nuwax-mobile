@@ -469,12 +469,12 @@ const data = (event as UniWebViewMessageEvent).detail.data;
 | `subpackages/pages/chat-conversation-component/styles/index.scss` | `.scroll-to-bottom--show`（opacity / pointer-events）、`.msg-list-item--last`（padding-bottom） | 蒸汽线 hoist 造成：**「回到底部」按钮在蒸汽包上一直不显示** |
 | `components/agent-intervention/acp-permission-card/acp-permission-card.uvue` | `.option-index-active`、`.option-index-text-active`、`.option-label-active`（color / background-color） | 蒸汽线 R3 原位拍平：权限卡选中态不生效 |
 | `subpackages/pages/terminal/components/terminal-device-settings/terminal-device-settings.scss` | `.switch-on`（background-color）、`.tool-status-on`（color，模板已不用的死规则） | 蒸汽线 hoist 造成：语音播报开关轨道不变色 |
-| `components/audio-transcript-player/audio-transcript-player.uvue` | `.atp__seg-text--active`（color） | 蒸汽线 hoist 造成：转写当前段文字不变色 |
+| `components/audio-transcript-player/audio-transcript-player.uvue` | `.atp__seg-text--active`（color） | 蒸汽线 R3 原位拍平（主线 `.atp__seg--active .atp__seg-text` 写在 `.atp__seg-text` 前面）：转写当前段文字不变色 |
 | `subpackages/pages/im-meeting/im-meeting-room.uvue` | `.mr-badge--muted`、`.mr-badge__text--muted` | 主线同源：静音角标与主持人角标同色 |
 | `pages/message/components/chat-view-styles/messages.scss` | `.chat-video__player--local`、`.chat-video__poster--local`（width / height） | 主线同源：本地行视频小卡尺寸 |
 | `components/conversation-input/conversation-input.uvue` | `.input-card-bottom-text--space`（max-width） | 主线同源 |
 
-「主线同源」的四条主线自己也是失效的（单类写法、顺序相同），蒸汽线修了；要不要回流主线由主线自己定（蒸汽改动默认不回流）。这些状态样式此前在蒸汽包上从未生效，实机回归时按 ④ 第 15 条逐个看。
+「主线同源」的 7 条主线自己也是失效的（单类写法、顺序相同），蒸汽线修了；要不要回流主线由主线自己定（蒸汽改动默认不回流）。这些状态样式此前在蒸汽包上从未生效，实机回归时按 ④ 第 15 条逐个看。
 
 ### D 组 · 官方兼容表里「VDOM 可用、蒸汽为 x」
 
@@ -555,6 +555,7 @@ const data = (event as UniWebViewMessageEvent).detail.data;
     - `node scripts/vapor/find-row-writes.mjs --since <合并前蒸汽 tip>` 清点 V25 候选后人工判定（量超过百条可以按目录切给只读子代理并行过，再逐条回查子代理报的风险点）。
     - `node scripts/vapor/doc-vapor-x.mjs --usage`：官方兼容表 + 类型注解里「VDOM 可用、蒸汽为 x」的条目对业务代码（V35）。命中里有注入脚本字符串、H5 分支的噪声，按 V35 小节的口径逐条定性；拿得到运行时的先拿运行时核实。
     - 带平台分支的新写法重点看两处：`main.uts` 有没有新的全局注册（V02，12-08 的 `app.mixin` 就是这里漏的）；带 `flatten` 的元素有没有新增（V34）。
+    - 重构 / 拆分类合并（主线把一个文件拆成多个，冲突数会骗人——被拆走的脚本 / 样式带走的是主线版本，蒸汽适配全在「没冲突」的新文件里）：`node scripts/vapor/port-check.mjs <上次合并点> <合并前蒸汽 tip> --in <适配落地的新目录,...> -- <旧文件>`，旧适配 patch 逐行核对到「新增行缺失 0 / 删除行复活 0」才算搬全；再拿主线新模块与蒸汽模块做一次标识符计数差，差值应当恰好是适配本身。主线自己在合并冲突解决里写出的新函数（两边历史版本都没有）另列出来过一遍规则。
 15. 全部完成后：`make app-resource` 重导资源（V16），`pnpm uni:build` 编译核对「Invalid selector」归零，再跑本脚本 `--worktree --summary` 复扫，单测用 `scripts/vapor/vitest-diff.mjs` 对主线 tip / 合并前蒸汽 tip 两个基线做差（新增失败 0），最后按 vapor-mainline-sync-notes.md §四回归。
 
 不建议：跳过 3/4 直接改样式（无法编译验证）；用脚本批量改 SCSS（V19 明确禁止）。

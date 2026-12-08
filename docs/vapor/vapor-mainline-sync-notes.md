@@ -85,7 +85,7 @@ vapor 线从主线（`36603849` / 合入点 `b327d594`）分叉后已独立演�
 
 ## 六、2026-12-08 合入 feat-2026.12.10 主线
 
-**范围**：源分支 `fix/nuwa-zhuoda-2026.12-im-scroll-memory`，分叉点 `5796d9a85`（12-03 的 feat-2026.11）。源分支当天被并行会话持续推进，蒸汽线跟了四次（都不强推）：
+**范围**：源分支 `fix/nuwa-zhuoda-2026.12-im-scroll-memory`，分叉点 `5796d9a85`（12-03 的 feat-2026.11）。源分支当天被并行会话持续推进，蒸汽线跟了六次（都不强推）：
 
 | 合并提交 | 合入的当前分支 tip | 内容 |
 |---|---|---|
@@ -93,10 +93,14 @@ vapor 线从主线（`36603849` / 合入点 `b327d594`）分叉后已独立演�
 | `82dad152e` | `63b89e7ad` | 聊天与添加伙伴的性能诊断，8 个文件，无冲突 |
 | `6d47cdc8c` | `f03df4293` | IM 长列表渲染窗口、群聊历史到顶翻页；2 个文件冲突 |
 | `5030f6102` | `774647421` | 当前分支把 `feat-2026.12.10@52746124f` 合了进来：会话详情抽屉左滑跟手 + 首开后常驻缓存、输入坞语音/键盘切换图标、资料库弹窗首开掉帧治理、版本号 1.4.6、鸿蒙 VoIP 后台接听与 rtc 返回类型；19 个文件，1 个文件 2 处冲突 |
+| `3111ae7b4` | `14ab37ad7` | 当前分支把 `feat-2026.12.10@298b65319` 合了进来：PR #48 把 `chat-view.uvue` 拆成门面 + 16 个 runtime 模块 + 9 个 model 模块 + 4 个 scss，PR #49 / #50 的工作流与钩子脚本；另有会议音频输出选择（弹层 + 播放静音 + 选中图标）、鸿蒙 VoIP WebRTC 音频路由。70 个文件，2 个文件冲突 |
+| `f47fcb538` | `81252fbc6` | 历史消息窗口的 flush 观测（纯诊断逻辑 + 两份单测）。4 个文件，无冲突、无需适配 |
 
-**没有合进来的**：`feat-2026.12.10` 在 `52746124f` 之后还有 4 个提交（`b49cdaa0e`…`f83c2b348`，会议音频输出选择 + 鸿蒙 VoIP WebRTC 音频路由），不在当前分支上。这次按「只合当前分支」没动，要跟主线得再合一次。
+**`feat-2026.12.10` 已跟平**：`52746124f` 之后的 4 个提交（`b49cdaa0e`…`f83c2b348`）随 `14ab37ad7` 进来了。12-08 晚核对两端：`feat-2026.12.10` 在 origin（GitHub）与 gitlab 都是 `298b65319`，当前分支 `fix/nuwa-zhuoda-2026.12-im-scroll-memory` 两端都是 `81252fbc6`，蒸汽线都已包含。
 
 **冲突**：第一轮 18 个文件 30 处，按「蒸汽侧结构、主线侧功能」解决，明细见合并提交说明。后两轮的冲突都是 `defineOptions({ styleIsolation: 'app' })` 与主线新增 import 相邻（保留两者）和 `knowledge-select-sheet` 的页签挂载策略（主线把「打开即挂相邻页」改成「只挂当前页、滑动预览时再挂」，取主线结构，`visited` 的写入保留蒸汽侧的替换数组项写法）。
+
+**第五次的冲突只有 2 个文件，但真正的工作量不在冲突上**：`chat-view.uvue` 主线把脚本和样式整体搬走，冲突块取主线结构（模板里自动合并进来的蒸汽 hunk 保留），脚本 / 样式里的 39 处蒸汽适配逐条搬进新模块（见下「蒸汽对齐」第 4 轮）；`tests/im/runtimeHarness.ts` 两边都给 `loadUtsClass` 加了第 4 个参数（蒸汽是 deps、主线是 platform），合成 `platform?` + `deps`，`tests/im/prependAnchor.test.ts` 的调用跟着改。
 
 **自动合并但语义会坏的一处（下次合并照这个查）**：蒸汽侧 12 月把 `.mr-more-row` 当死规则删了，主线这次新做的会议「更多」弹窗又用上了它，git 不报冲突、规则静默消失。查法：把合并结果与主线做「模板在用、主线有规则、合并结果没规则」的类名对账。
 
@@ -120,14 +124,31 @@ vapor 线从主线（`36603849` / 合入点 `b327d594`）分叉后已独立演�
    - **`flatten` 元素用了不支持的样式**：`chat-conversation-component` 附件卡片文件信息块（8 月旧蒸汽线加的 `flatten`）靠 `lines: 1` 做单行省略，拍平元素不支持 `lines`，长文件名会折行顶破卡片。去掉 3 个 `flatten`（回到主线写法）。新增审计 V34。
    - **鸿蒙蒸汽 `onResize` 不带 `size` 字段**：`login-form` 读 `res.size.windowWidth`，取不到就回读 `uni.getWindowInfo()`。
    - 顺手：`WebviewContext` 的 `reload` / `back` / `forward` / `stop`（Android 蒸汽 x）由 `webviewContextShim.uts` 一并转发到元素（webview 页、文件预览页的「刷新」用到）；`knowledge-select-sheet` 主线新写的 `refreshVersion += 1` 改回替换数组项（V25）；`find-row-writes.mjs` 之前漏了 `+=` / `++` 形态的行字段写。
+4. `741523b0f`（第五次合并后：`chat-view` 拆分搬移 + 新增规约 V36）
+   - **旧适配搬进新模块**（蒸汽侧在旧 `chat-view.uvue` 上的 39 处适配 hunk，逐条搬）：
+     - V10：`chat-keyboard.uts`（行数 / 滚动条 / IME insets / 贴合高度 / gravity → `nuwax-android-permissions`、`nuwax-android-view`）、`chat-delivery.uts`（content:// 探测 → `nuwax-android-downloads`）、`media-permissions.uts`（权限桥；targetSdk 分流维持「本线固定 36、恒取新权限」）
+     - V21：`editedTagOf`（`chat-presentation.uts` + 门面代理）
+     - V25：`markRowSending` / `markRowFailed` 两个收口各补一次整表刷新；卡片动作、视频出错回填、撤回、编辑 4 处行字段写补 `scheduleChatMediaRefresh`。剩下 5 处 `row.status = 0` 都是新行入表前的构造写，不用刷新
+     - V03 / V05：`--first` / `--sendslot` / `--fontbar` / `--paneled` 四条变体单类（`composer.scss`、`messages.scss`），都排在基础规则之后
+     - V06：门面保留 `defineOptions({ styleIsolation: 'app' })`
+   - **搬移完整性用三种互不依赖的口径证明「当前 = 旧蒸汽 + （主线新 − 上次合并点）」**：① 样式声明三方对账——上次合并点 / 合并前蒸汽 / 主线 / 当前各 1530 条声明，主线拆分是纯搬移（增 0 删 0），蒸汽样式适配只有那 4 条改名，当前与期望零偏差；② 旧适配 patch 逐行核对（已固化成 `scripts/vapor/port-check.mjs`）：39 个 hunk、+118 / −103 行，缺失 0 / 复活 0，反向验证只看门面时报 74 行缺失；③ 标识符计数差——蒸汽模块相对主线模块只多出适配本身（`scheduleChatMediaRefresh` +6、`markRowSending` +6、`editedTagOf` +1，原生 API 全部归零）
+   - `im-meeting-room.uvue` 新增的音频输出面板：`:last-child` → `--last`、`.mr-audio-option--selected .mr-audio-option__label` → `.mr-audio-option__label--selected`（模板同步；后者必须挪到 `.mr-audio-option__label` 之后，否则被基础色盖掉——这一处直接催生了 V36）
+   - **新增规约 V36**（变体 / 状态规则必须排在基础规则之后）：`check-compiled-css.mjs` 加源序复核（命名关联 + 模板同元素关联），全仓 331 个页面清出 16 条从未生效的状态声明，分 7 个文件，全部把变体规则挪到基础规则之后。其中蒸汽线自己造成的 9 条（回到底部浮钮、最后一条消息下间距、权限卡选中态、语音播报开关、转写当前段文字），主线同源的 7 条（静音角标、本地视频小卡、空间选择文案宽度；这四条主线自己也是失效的），明细见 `vapor-rules.md` V36
+   - **主线自己的冲突解决也是新代码**：PR #48 合回修复分支时（`0d1ec31e1`）在模块里写了一批两边历史版本都没有的函数（`chat-timeline` 的 `watchChatWindow` / `setChatVideoPinned` / `shouldPullHistoryFromTop`、`chat-gestures` 的到顶下拉翻页、视频预载按 msgId 重取行），单独过了一遍：纯 JS 逻辑，行字段写后有刷新，`chatPlayingVideos` 整表换引用，无新增适配
+   - 其余增量：`livekit` / `voip` 原生改动都在 `utssdk/` 里（V10 豁免，业务插件没有 `VUE3-VAPOR` 分支要同步）；`meetingMedia.uts` 新增 `meetingMediaSetRemoteAudioMuted` 三端都有导出；`.codex/hooks*`、`.claude/settings.json`、`.sdlc.json` 只对 Codex / Claude Code 生效，ZCode 不读
+   - 测试：`chatStagedMedia` 的 view 替身补 `scheduleChatMediaRefresh`（蒸汽模块的失败 / 发送中收口会调，否则对主线新增 2 个失败）
 
 **教训**：
 
 - 审计为 0 不等于适配完，逐条过完规约也不等于完。12-02 的 33 条是从蒸汽总览页和旧线实践整理的，官方对每个属性 / API 另有兼容性标注，总览页不列。`app.mixin` 那处在第一轮合入时就进来了，两轮审计 0、一轮逐条复核都没碰到，直到对着官方标注全量清点才出来。以后同步主线把 `doc-vapor-x.mjs --usage` 当固定步骤。
 - 官方文档标 x 不等于运行时没有，反过来「非拍平元素不支持」的表也很容易被读成「蒸汽全面不支持」。`z-index` / `pointer-events` / `transition` 的蒸汽不支持说的是**拍平元素**；`createEditorContextAsync` 文档写 Android / iOS 蒸汽 x，iOS 运行时却有完整实现。拿得到运行时就拿运行时核实，再下结论。
 - 主线改动把「靠卸载保证不挡点击」换成「常驻 + `pointer-events: none`」这类写法（`chat-more-drawer`），VDOM 上没问题，蒸汽里要单独确认 `pointer-events` 生效——确认前不要把它当已适配。
+- **重构类合并的冲突数会骗人**：`chat-view` 拆分只报 2 个冲突文件，风险在「没冲突、但被搬走的是主线版本」——旧适配全在冲突块之外的新文件里。这类合并的完成口径不是「冲突解完 + 审计 0」，而是「旧适配逐条在新结构里找到落点」，并且要用与审计无关的口径证明没丢（`port-check.mjs` 逐行、样式声明三方对账、标识符计数差）。
+- **主线自己的冲突解决也是「新代码」**：PR 合回目标分支时写出的新函数不在任何一边的历史版本里，patch 对账对不上，要单独列出来过规则（`git diff <PR 合并后> <目标分支 tip> -- 新目录`）。
+- **拍平后的源序（V36）**：旧蒸汽线 hoist `&--x` 时把子规则放在父规则前面，R3 原位拍平时保留了「基础规则在后」的老位置——16 条状态声明从上线起就没生效过，「回到底部」浮钮因此一直不显示。审计 V03 / V04 / V05 只看选择器形态，看不出这种失效；现在 `check-compiled-css.mjs` 比对源序，命中即失败。以后拍平 / hoist 出一条变体就问一句：基础规则里有没有同名声明，有就排到它后面。
+- 主线同源的同类问题蒸汽线修了但不回流（默认约定），记在 `vapor-rules.md` V36 的表里供主线自己决定。
 
-**单测**（1498 个用例，本机依赖已齐）：合并结果失败 99 个，主线 `774647421` 基线 102 个、合并前蒸汽 tip `2d970c37a` 99 个；**对两个基线新增失败都是 0**。剩余 99 个在主线上同样失败（`vendorCallPermissionPolicy`、`pushSend`、`qaBuild` 等，主线改了实现没更新测试）。做差用 `scripts/vapor/vitest-diff.mjs`。
+**单测**（最终 1505 个用例，本机依赖已齐）：合并结果失败 76 个；对主线 `81252fbc6`（79 个）、合并前蒸汽 tip `aae7abab3`（1498 例、99 个）两个基线**新增失败都是 0**。剩余 76 个在主线上同样失败（`vendorCallPermissionPolicy`、`pushSend`、`qaBuild` 等，主线改了实现没更新测试）。做差用 `scripts/vapor/vitest-diff.mjs`；基线快照用 `git archive` 导出到临时目录跑，不另建 worktree（AGENTS.md：最多 1 个临时 worktree）。`pnpm i18n:audit`、`pnpm test:i18n-audit` 通过；审计业务 error=0 / warn=0；`check-compiled-css.mjs` 编译失败 0、非单类选择器 0、源序倒置 0；`doc-vapor-x.mjs --usage` 命中 101 与上一轮相同；227 个蒸汽适配页面对主线做类名对账 9 处命中，逐条看过都是 hoist / R3 搬移后的空壳类或 `#ifndef APP` 的 `:deep`。
 
 **本次没做**：未编译、未上模拟器 / 真机（按约定只做静态检查）。下次编译 / 冒烟时重点看（按风险排序）：
 
@@ -143,4 +164,8 @@ vapor 线从主线（`36603849` / 合入点 `b327d594`）分叉后已独立演�
 - [ ] 会议「更多」弹窗的按压态（touchstart/touchend 驱动 `--pressed`），三端表现
 - [ ] `utils/diagnostics/*` 的帧调度 / 性能采集在蒸汽包的可用性
 - [ ] `custom-nav-bar` 的 `centerTitle`：`pointer-events: none` 与 `z-index` 在蒸汽包是否生效
+- [ ] **V36 修复的 7 处状态样式**（此前在蒸汽包上从未生效）：AI 会话「回到底部」浮钮的显隐与点击、权限卡选中态、终端设备设置的语音播报开关、转写当前段文字颜色、会中静音角标配色、发送中视频小卡尺寸、最后一条消息的下间距
+- [ ] **`chat-view` 门面在蒸汽下的响应式**：门面用 `const titleName = chat.session.titleName` 这类「从类实例取出的 ref」喂模板，5.34 蒸汽编译器里走 `_ctx.titleName`（proxyRefs 解包），按源码判断可用；首屏、输入框双向绑定、列表滚动要实机确认
+- [ ] **会议音频输出选择**：`livekit` / `voip` 的原生改动（Android `MeetingRoomBridge.kt`、iOS `.swift`、鸿蒙 `.ets`）要重打自定义蒸汽基座才生效；弹层的选中态 / 末项分隔线 / 播放静音三端各验一遍
+- [ ] **合入的 agent 钩子**：`.codex/hooks.json`、`.claude/settings.json`（`guard-paths` 拦 `.env` / `credential` 等路径、`deploy-gate` 拦部署命令）在蒸汽分支上也会生效（Codex / Claude Code），ZCode 不读
 - [ ] §四 的回归清单仍然适用

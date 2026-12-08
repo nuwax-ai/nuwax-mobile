@@ -10,7 +10,7 @@
  *   node scripts/vapor/check-compiled-css.mjs                  # 全部业务 .uvue（App.uvue + pages/subpackages/components/features）
  *   node scripts/vapor/check-compiled-css.mjs --paths 'pages/message/**,components/connector-list-view/**'
  *   node scripts/vapor/check-compiled-css.mjs --values        # 额外列出取值约束与同名选择器重复定义（仅供参考）
- *   node scripts/vapor/check-compiled-css.mjs --order-only     # 只跑「变体规则排在基础规则之前」
+ *   node scripts/vapor/check-compiled-css.mjs --order-only     # 只跑源序复核（变体 / 状态规则排在基础规则之前）
  *
  * 依赖：HBuilderX 内置的 dart-sass（plugins/compile-dart-sass/node_modules/sass），找不到时退出码 2。
  * 退出码：有编译失败或非单类选择器 → 1；否则 0。

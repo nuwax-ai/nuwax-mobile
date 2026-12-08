@@ -1180,8 +1180,18 @@
             class="chat-dock__toggle"
             @click="toggleVoiceMode"
           >
-            <svg-icon v-if="voiceMode" name="icon-keyboard" size="22" unit="px" color="#4a4a52" />
-            <svg-icon v-else name="icon-Mic" size="22" unit="px" color="#4a4a52" />
+            <!-- 图标语义＝「当前正在用的输入方式」（用户定）：
+                 文字态=键盘图标 ↔ 右侧输入框；语音态=话筒图标 ↔ 右侧按住说话。
+                 与微信/飞书「显示可切到的目标」相反，勿擅自对调。
+                 ★单节点切 name（同右端表情键口径），不要写成 v-if/v-else 两个 svg-icon：
+                 同类组件按位置置换在 App 端会复用实例、图标停在旧值。表达式只引用
+                 voiceMode，不新增模板捕获参数（本页渲染 lambda 已顶 255 硬限）。 -->
+            <svg-icon
+              :name="voiceMode ? 'icon-Mic' : 'icon-keyboard'"
+              size="22"
+              unit="px"
+              color="#4a4a52"
+            />
           </view>
           <voice-recorder-button
             v-if="voiceMode && !convDisbanded"
@@ -2171,6 +2181,8 @@
     setChatNewMsgTipJumpHandler,
     clearChatNewMsgTipJumpHandler,
   } from "@/utils/chatNewMsgTip.uts";
+  // 滑动抬手派生 click 的吞击闸门：气泡内子组件（会议邀请卡等）的 click 入口共用
+  import { markChatSwipeClickSwallowed, resetChatSwipeClickGuard } from "@/utils/chatSwipeClickGuard.uts";
   // 视频播放态/进度/全屏态（模块级 ref）：自绘控制条 components/chat-video-bar 与页面事件共用
   import {
     chatVideoFullscreen,
@@ -2709,13 +2721,31 @@
    *  ★声明必须放在页面触摸处理之前：UTS 同作用域函数不能前向引用（边缘左滑在这里打开抽屉）。 */
   const moreDrawerRef = ref<any | null>(null);
 
-  /** 调用抽屉的 open / close / toggle（App-Android 自定义组件 ref 用 $callMethod）。 */
+  /** 调用抽屉的 open / close / toggle / 跟手三件套（App-Android 自定义组件 ref 用 $callMethod）。 */
   function callMoreDrawer(method: string): void {
     const proxy = moreDrawerRef.value as ComponentPublicInstance | null;
     if (proxy == null) {
       return;
     }
     proxy.$callMethod(method);
+  }
+
+  /** 带一个数字参数的抽屉方法调用（跟手位移 updateOpenDrag）。 */
+  function callMoreDrawerWithNumber(method: string, arg: number): void {
+    const proxy = moreDrawerRef.value as ComponentPublicInstance | null;
+    if (proxy == null) {
+      return;
+    }
+    proxy.$callMethod(method, arg);
+  }
+
+  /** 带一个布尔参数的抽屉方法调用（endOpenDrag(cancelled)）。 */
+  function callMoreDrawerWithFlag(method: string, arg: boolean): void {
+    const proxy = moreDrawerRef.value as ComponentPublicInstance | null;
+    if (proxy == null) {
+      return;
+    }
+    proxy.$callMethod(method, arg);
   }
 
   // ===== 滑动吞击守卫 =====
@@ -2735,9 +2765,16 @@
   let pageTouchSwallowed = false;
   let pageTouchResetTimer = 0;
   // ===== 会话详情抽屉：页面内左右滑动开关 =====
-  // 左滑（dx ≤ -60）= 拉出抽屉，右滑（dx ≥ 60）= 收起；要求横向占优，防列表纵滚误触。
-  // 判定统一放在 touchend（Android 原生列表可能吞 mid-move，最终位移仍可靠）；
-  // 抽屉自身的右滑跟手关闭仍在 chat-more-drawer 组件内。
+  // 左滑：起手判定为横向左滑后立刻让抽屉跟手拉出（begin/update/end 三件套，1:1 跟手），
+  // 松手按露出比例提交展开/回弹；右滑（dx ≥ 60）= 收起（抽屉自身也有一段跟手关闭）。
+  // 判定统一用横向占优，防列表纵滚误触；Android 原生列表可能吞 mid-move，
+  // touchend 再用最终位移补喂一帧。
+  /** 本轮手势已判定为左滑，抽屉正在跟手拉出。 */
+  let moreDrawerDragging = false;
+  /** 本轮手势已排除（纵向滚动 / 右滑收抽屉），不再改判为左滑。 */
+  let moreDrawerDragRejected = false;
+  /** 本轮手势已由跟手通道收尾（touchend 可能因冒泡被派发两次：别再走 60px 兜底改判）。 */
+  let moreDrawerDragHandled = false;
   // ===== 长按吞击守卫 =====
   // 长按定时器触发（面板已拉起）后手指抬起，touchend 之后仍会派生一次 click：
   // 不拦的话图片消息会在面板弹出的同时又被 previewImage 全屏预览。此标志在长按
@@ -2780,12 +2817,52 @@
     return value;
   }
 
+  /** 会话详情抽屉左滑跟手：起手只判一次（横向左滑占优），之后整轮手势只喂位移。
+   *  返回 true = 本轮手势已由抽屉接管（调用方跳过上滑/Stage 处理）。
+   *  ★不要等到 touchend 才判定——那样只能播一段 240ms 滑入动画，看起来「松手后才出来」。 */
+  function followMoreDrawerDrag(dx: number, dy: number): boolean {
+    if (moreDrawerDragRejected) return false;
+    if (!moreDrawerDragging) {
+      // 纵向意图优先留给列表滚动（保留原有纵滚体验）
+      if (Math.abs(dy) > 8 && Math.abs(dy) >= Math.abs(dx)) {
+        moreDrawerDragRejected = true;
+        return false;
+      }
+      // 横向右滑 = 收起抽屉（组件内跟手），页面这边不接管
+      if (dx > 10 && Math.abs(dx) > Math.abs(dy) * 1.2) {
+        moreDrawerDragRejected = true;
+        return false;
+      }
+      // 与抽屉内右滑关闭同一阈值口径（10px + 横向占优），避免纵滚起手轻微横漂误拉面板
+      if (dx <= -10 && Math.abs(dx) > Math.abs(dy) * 1.2) {
+        moreDrawerDragging = true;
+        uni.hideKeyboard({ complete: () => {} });
+        callMoreDrawer("beginOpenDrag");
+      } else {
+        return false;
+      }
+    }
+    if (!moreDrawerDragging) return false;
+    callMoreDrawerWithNumber("updateOpenDrag", -dx);
+    return true;
+  }
+
   function handlePageTouchStart(eventValue: Any): void {
     startChatVideoBackSwipe(eventValue);
     entryFollowLatest = false;
     // 背层会话实例会跨多次下拉复用。每轮新触摸先清掉上一轮可能因原生
     // scroll-view cancel / 空 changedTouches 而未收尾的 Stage 状态。
     resetStageSwipe();
+    // 上一轮手势若没等到 touchend/cancel（原生吞事件），抽屉会停在半开跟手态：
+    // 新手势起手先按「取消」收尾，避免半开面板冻住不动。
+    if (moreDrawerDragging) {
+      callMoreDrawerWithFlag("endOpenDrag", true);
+    }
+    moreDrawerDragging = false;
+    moreDrawerDragRejected = false;
+    moreDrawerDragHandled = false;
+    // 新手势起手复位「滑动派生 click」闸门（click 在 touchend 之后才派生，只能在这里复位）
+    resetChatSwipeClickGuard();
     const e = eventValue as UniTouchEvent;
     if (e.touches.length == 0) {
       return;
@@ -2802,12 +2879,14 @@
   }
 
   function handlePageTouchMove(eventValue: Any): void {
-    if (!stageSwipeCandidate) return;
     const e = eventValue as UniTouchEvent;
     if (e.touches.length == 0) return;
     const touch = e.touches[0];
     const dx = stagePointX(touch.screenX, touch.clientX) - pageTouchStartX;
     const dy = stagePointY(touch.screenY, touch.clientY) - pageTouchStartY;
+    // 会话详情抽屉：横向左滑一起手就跟手拉出（先于上滑/Stage 判定）
+    if (followMoreDrawerDrag(dx, dy)) return;
+    if (!stageSwipeCandidate) return;
     // 横向判据只用来在**起手前**筛掉误滑，且只 return 不 reset：
     //  · Android 起手的第一个 move 常是 dx=0/dy=0（实测偶发），紧接着原生列表就派 cancel；
     //    清掉 candidate 等于把 cancel→touchend 的补判一起废掉。
@@ -2853,14 +2932,30 @@
     finishChatVideoBackSwipe(eventValue);
     const e = eventValue as UniTouchEvent;
     if (e.changedTouches == null || e.changedTouches.length == 0) {
+      // 空 changedTouches 的 touchend 也要把跟手态收尾（按最后一帧位移提交），
+      // 否则面板会停在半开跟手态。
+      if (moreDrawerDragging) {
+        moreDrawerDragging = false;
+        moreDrawerDragHandled = true;
+        callMoreDrawerWithFlag("endOpenDrag", false);
+      }
       return;
     }
     const t = e.changedTouches[0];
     const dx = stagePointX(t.screenX, t.clientX) - pageTouchStartX;
     const dy = stagePointY(t.screenY, t.clientY) - pageTouchStartY;
-    // 页面内左右滑开关会话详情抽屉：横向占优且 ≥60px。左滑打开 / 右滑关闭
-    // （open/close 均幂等；Android 原生列表吞 mid-move 时靠 end 的最终位移仍可判）。
-    if (Math.abs(dx) >= 60 && Math.abs(dx) >= Math.abs(dy) * 1.2) {
+    // 会话详情抽屉：跟手中松手 → 补最后一帧位移后按露出比例提交展开/回弹
+    // （Android 原生列表吞 mid-move 时靠 end 的最终位移仍可判）。
+    if (moreDrawerDragging) {
+      callMoreDrawerWithNumber("updateOpenDrag", -dx);
+      callMoreDrawerWithFlag("endOpenDrag", false);
+      moreDrawerDragging = false;
+      moreDrawerDragRejected = false;
+      moreDrawerDragHandled = true;
+      // 跟手拉抽屉后抬手派生的 click 不能再落到气泡内子组件（会议邀请卡等）上
+      markChatSwipeClickSwallowed();
+    } else if (!moreDrawerDragHandled && Math.abs(dx) >= 60 && Math.abs(dx) >= Math.abs(dy) * 1.2) {
+      // 兜底（mid-move 全被原生吞掉的设备）：仍按最终位移直接开/合（幂等）
       if (dx < 0) {
         uni.hideKeyboard({ complete: () => {} });
         callMoreDrawer("open");
@@ -2907,6 +3002,9 @@
       return;
     }
     pageTouchSwallowed = true;
+    // 子组件（会议邀请卡自绘的「会议详情」入口等）不查 pageTapSwallowed，走模块级闸门；
+    // 本通道复位靠下一次 touchstart，不受下面 50ms 定时器影响（click 可能晚到）。
+    markChatSwipeClickSwallowed();
     if (pageTouchResetTimer != 0) {
       clearTimeout(pageTouchResetTimer);
     }
@@ -2923,6 +3021,14 @@
   function handlePageTouchCancel(eventValue: Any, fromBody: boolean): void {
     finishChatVideoBackSwipe(eventValue);
     if (fromBody) return;
+    // 抽屉跟手中被系统取消（原生列表接管等）：先按当前露出比例收尾，避免卡半开。
+    // ★不置 moreDrawerDragHandled：取消之后通常还会来一个 touchend，若最终位移够大
+    //   仍允许走 60px 兜底把抽屉打开（部分机型 mid-move 被吞只剩这一手可用）。
+    if (moreDrawerDragging) {
+      moreDrawerDragging = false;
+      moreDrawerDragRejected = false;
+      callMoreDrawerWithFlag("endOpenDrag", false);
+    }
     // #ifdef APP-ANDROID
     // Android 的原生 scroll-view 即使列表已贴底也会截获上滑手势（约 7px 就派
     // touchcancel），之后 mid-move / touchend 的 move 全被原生层吃掉。若有跟手
@@ -6335,7 +6441,7 @@
   function handleReactionChipTap(msg: ImMsgRow, chip: ImReactionChip): void {
     // rowPressFired：长按拉面板后抬手补发的 click 吞掉（三星等端长按抬手仍合成
     // click，不吞会反向 toggle 表情；同 handleBubbleTap 的守卫口径）
-    if (rowPressFired || multiSwallow()) {
+    if (rowPressFired || pageTapSwallowed() || multiSwallow()) {
       return;
     }
     handleActionReact(msg, chip.emoji);
@@ -6716,6 +6822,7 @@
 
   /** 多选工具条转发：mode="single" 逐条 / "merge" 合并；载荷走 imForwardSession 暂存跳转发页。 */
   function handleMultiForward(mode: string): void {
+    if (pageTapSwallowed()) return;
     const items = buildForwardItems();
     if (items.length == 0) {
       return;
@@ -11642,6 +11749,7 @@
    *  别把带不了 Bearer 的原址直接丢给预览器（那里同样是空白）；重试后仍回退原址＝
    *  下载终态失败，原址预览只会得到空白页（用户视角「预览失败」），明确 toast 收场。 */
   function handleHarmonyPendingImageTap(url: string): void {
+    if (pageTapSwallowed()) return;
     if (url.length == 0) return;
     if (harmonyImgGateOk(url) == true) return;
     resolveChatImage(url, 260, false)
@@ -13859,6 +13967,7 @@
 
   /** 展开面板发送：走统一 handleSend（格式态包装/提及反扫/滚动同链路），发完收面板。 */
   function handleExpandSend(): void {
+    if (pageTapSwallowed()) return;
     if (canSend.value != true) {
       // 被禁言时 canSend 恒 false：把"发不出去"的原因说出来（否则点了完全没反应）
       rejectIfMuted();
@@ -14433,6 +14542,9 @@
 
   /** 暂存缩略图点击：系统查看器预览（可滑到其余暂存张，微信同款）。 */
   function handleStagedImageTap(current: string): void {
+    if (pageTapSwallowed()) {
+      return;
+    }
     const urls = [] as string[];
     for (let i = 0; i < stagedImages.value.length; i++) {
       const media = stagedImages.value[i];
@@ -14956,6 +15068,8 @@
   }
 
   function handleBack(): void {
+    // 左滑拉抽屉的抬手 click 不能当返回（顶栏在抽屉层之上，滑动起点可能就是返回键）
+    if (pageTapSwallowed()) return;
     if (exitChatVideoFullscreenOnBack()) return;
     if (closePullEntryDialog("header-back")) return;
     // 浮层形态：不涉及页面栈，直接请求父级收起。
@@ -15004,6 +15118,8 @@
    *  more：打开会话详情抽屉（置顶 / 资料库 / 文件 / 自定义链接 + 底部搜索 / 标签管理 /
    *       群管理或个人资料）。 */
   function handleHeaderAction(kind: string): void {
+    // 同上：左滑松手不能误触「...」把刚拉出的抽屉又 toggle 回去
+    if (pageTapSwallowed()) return;
     if (kind == "todo") {
       if (convId.value.length == 0) {
         return;
@@ -15087,14 +15203,17 @@
   }
 
   function openWelcomeNotice(): void {
+    if (pageTapSwallowed()) return;
     navGroupWelcome("notice");
   }
 
   function openWelcomeManage(): void {
+    if (pageTapSwallowed()) return;
     navGroupWelcome("settings");
   }
 
   function openWelcomeMembers(): void {
+    if (pageTapSwallowed()) return;
     navGroupWelcome("members");
   }
 
@@ -17083,10 +17202,10 @@
     background-color: rgba(81, 71, 255, 0.06);
   }
 
-  /* 右侧「待办 + 通话 + 详情」三枚按钮：固定 108px（三枚 36px），左侧返回组同宽，
-     标题基准才保持在正中（与 chat-header__left 的 108px 成对，改一处必改另一处） */
+  /* 右侧「详情」单枚按钮（待办 / 通话入口已取消）：固定 36px，左侧返回组同宽，
+     标题基准才保持在正中（与 chat-header__left 的 36px 成对，改一处必改另一处） */
   .chat-header__actions {
-    width: 108px;
+    width: 36px;
     display: flex;
     flex-direction: row;
     align-items: center;
@@ -17129,9 +17248,9 @@
   /* 返回键 + 未读角标横排组：占原返回键槽位（角标进布局流，不越按钮盒——App 原生
      渲染裁剪越界子元素）；标题居中基准随左组加宽右移半角标宽（飞书同样不保绝对居中） */
   .chat-header__left {
-    /* 与右侧 .chat-header__actions 同宽 108px：标题保持居中。用 min-width 不用 width ——
+    /* 与右侧 .chat-header__actions 同宽 36px：标题保持居中。用 min-width 不用 width ——
        未读角标进布局流会把左组撑宽（App 原生裁剪越界子元素，定宽会切角标） */
-    min-width: 108px;
+    min-width: 36px;
     display: flex;
     flex-direction: row;
     align-items: center;
@@ -17174,12 +17293,14 @@
 
   .chat-header__title {
     /* ★必须显式定宽 + text-align：只给 max-width 时，Android/iOS 的 text 对 nowrap
-       长文本不按 210 收窄（按内容宽撑开），在 align-items:center 的标题列里居中溢出，
+       长文本不按上限收窄（按内容宽撑开），在 align-items:center 的标题列里居中溢出，
        长会话名看着像「整体居中且左端被裁」；鸿蒙端会按 max-width 截断所以表现正常。
-       width:100% 把盒子钉在标题列宽度上（宽屏再由 210 上限收口），短名靠 text-align
-       仍居中，长名从左侧起排、尾部省略号，三端一致。 */
+       width:100% 把盒子钉在标题列宽度上（宽屏再由 320 上限收口），短名靠 text-align
+       仍居中，长名从左侧起排、尾部省略号，三端一致。
+       上限 320：右侧只剩「详情」一枚 36px 按钮、左组同宽 36px 后，标题列宽 = 屏宽 − 92
+       （390→298、414→322），常规手机全部吃满列宽，只有平板/超宽屏才由上限收口。 */
     width: 100%;
-    max-width: 210px;
+    max-width: 320px;
     text-align: center;
     font-size: 16.5px;
     line-height: 23px;

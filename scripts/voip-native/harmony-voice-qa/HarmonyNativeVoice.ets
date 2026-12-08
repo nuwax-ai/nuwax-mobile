@@ -38,22 +38,45 @@ export class HarmonyNativeVoice {
   static async start(context: common.UIAbilityContext, callId: string, endpoint: string,
     token: string, microphone: boolean): Promise<void> {
     if (HarmonyNativeVoice.cleanup) await HarmonyNativeVoice.cleanup
-    if (VoipBridge.current?.callId !== callId) return
-    if (HarmonyNativeVoice.current) throw new Error('CALL_NATIVE_AUDIO_BUSY')
-    const handle = rtc.start(endpoint, token)
-    if (!handle) throw new Error('CALL_NATIVE_AUDIO_START_FAILED')
+    if (VoipBridge.current?.callId !== callId || VoipBridge.nativeVoiceCallId !== callId) return
+    const owner = 'voice:' + callId
+    const taskOwned = await EntryVoipBackgroundTask.acquire(owner, context, () =>
+      VoipBridge.current?.callId === callId && VoipBridge.nativeVoiceCallId === callId)
+    if (!taskOwned) return
+    if (VoipBridge.current?.callId !== callId || VoipBridge.nativeVoiceCallId !== callId) {
+      await EntryVoipBackgroundTask.release(owner)
+      return
+    }
+    const active = HarmonyNativeVoice.current
+    if (active) {
+      if (active.callId === callId) return
+      await EntryVoipBackgroundTask.release(owner)
+      throw new Error('CALL_NATIVE_AUDIO_BUSY')
+    }
+    VoipBridge.traceIncoming('nativeVoiceBackgroundRunning', callId)
+    let handle = 0
+    try { handle = rtc.start(endpoint, token) } catch (error) {
+      await EntryVoipBackgroundTask.release(owner)
+      throw error as Error
+    }
+    if (!handle) {
+      await EntryVoipBackgroundTask.release(owner)
+      throw new Error('CALL_NATIVE_AUDIO_START_FAILED')
+    }
     const session = new VoiceSession(context, callId, handle)
+    session.backgroundTask = true
+    session.taskStartup = Promise.resolve()
     HarmonyNativeVoice.current = session
-    rtc.mute(handle, !microphone)
-    VoipBridge.traceIncoming('nativeVoiceStart', callId)
     try {
+      rtc.mute(handle, !microphone)
+      VoipBridge.traceIncoming('nativeVoiceStart', callId)
       const audioStartup = HarmonyNativeVoice.startAudio(session)
       session.audioStartup = audioStartup
       await audioStartup
     } catch (error) {
       if (HarmonyNativeVoice.current !== session) return
       VoipBridge.traceIncoming(`nativeVoiceAudioFailed code=${(error as BusinessError).code}`, callId)
-      HarmonyNativeVoice.stop()
+      await HarmonyNativeVoice.stop()
       throw new Error('CALL_NATIVE_AUDIO_FAILED')
     }
   }
@@ -104,21 +127,6 @@ export class HarmonyNativeVoice {
     if (HarmonyNativeVoice.current !== session) return
     VoipBridge.traceIncoming('nativeVoiceAudioRunning', callId)
     session.pollTimer = setInterval(() => HarmonyNativeVoice.poll(session), 120)
-    session.taskStartup = HarmonyNativeVoice.startTask(session)
-  }
-
-  static async startTask(session: VoiceSession): Promise<void> {
-    try {
-      session.backgroundTask = await EntryVoipBackgroundTask.acquire(
-        'voice:' + session.callId, session.context, () => HarmonyNativeVoice.current === session)
-      if (session.backgroundTask && HarmonyNativeVoice.current === session) {
-        VoipBridge.traceIncoming('nativeVoiceBackgroundRunning', session.callId)
-      }
-    } catch (error) {
-      if (HarmonyNativeVoice.current === session) {
-        VoipBridge.traceIncoming(`nativeVoiceBackgroundFailed code=${(error as BusinessError).code}`, session.callId)
-      }
-    }
   }
 
   static event(session: VoiceSession, type: string): void {
@@ -127,7 +135,7 @@ export class HarmonyNativeVoice {
 
   static poll(session: VoiceSession): void {
     if (HarmonyNativeVoice.current !== session) return
-    const phase = rtc.status(session.handle, 0)
+    const phase = rtc.status(session.handle, 0) as number
     if (phase < 0) {
       VoipBridge.traceIncoming(`nativeVoiceRoomFailed phase=${phase}`, session.callId)
       HarmonyNativeVoice.event(session, 'disconnected')
@@ -163,17 +171,26 @@ export class HarmonyNativeVoice {
     if (session) rtc.mute(session.handle, muted)
   }
 
-  static stop(): void {
+  static stop(): Promise<void> {
     const session = HarmonyNativeVoice.current
-    if (!session) return
+    if (!session) return HarmonyNativeVoice.cleanup ?? Promise.resolve()
     HarmonyNativeVoice.current = null
     if (session.pollTimer >= 0) clearInterval(session.pollTimer)
-    rtc.stop(session.handle)
-    const cleanup = HarmonyNativeVoice.release(session)
+    let stopFailure: Error | null = null
+    try { rtc.stop(session.handle) } catch (error) {
+      stopFailure = error as Error
+      VoipBridge.traceIncoming(`nativeVoiceStopFailed code=${(stopFailure as BusinessError).code}`, session.callId)
+    }
+    const cleanup = HarmonyNativeVoice.release(session).then(() => {
+      if (stopFailure) throw stopFailure
+    })
     HarmonyNativeVoice.cleanup = cleanup
-    cleanup.finally(() => {
+    cleanup.then(() => {
+      if (HarmonyNativeVoice.cleanup === cleanup) HarmonyNativeVoice.cleanup = null
+    }, () => {
       if (HarmonyNativeVoice.cleanup === cleanup) HarmonyNativeVoice.cleanup = null
     })
+    return cleanup
   }
 
   static async release(session: VoiceSession): Promise<void> {

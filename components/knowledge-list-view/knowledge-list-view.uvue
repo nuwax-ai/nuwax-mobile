@@ -72,6 +72,8 @@
     spaceId?: number;
     pageSize?: number;
     refreshVersion?: number;
+    /** 首次挂载延迟加载（ms）：底部弹层滑入动画期间不要建列表行，见 onMounted。 */
+    loadDelayMs?: number;
   }>(), {
     type: "recent",
     variant: "default",
@@ -79,6 +81,7 @@
     spaceId: 0,
     pageSize: 20,
     refreshVersion: 0,
+    loadDelayMs: 0,
   });
   const emit = defineEmits<{
     (e: "select", item: UTSJSONObject): void;
@@ -95,6 +98,8 @@
   const componentInstance = getCurrentInstance();
   let requestId: number = 0;
   let keywordTimer: number | null = null;
+  /** 首次挂载延迟加载定时器（0=无） */
+  let initialLoadTimer: number = 0;
 
   function readString(obj: UTSJSONObject, key: string): string {
     const raw = obj[key];
@@ -158,10 +163,32 @@
     return result;
   }
 
+  /**
+   * 列表指纹：内容完全一致时跳过整表替换。
+   * 资料库弹层每次打开都会 bump refresh-version 触发静默刷新；若照常把 items 换成新数组，
+   * App 端（Android/鸿蒙同病）会把所有行原生节点销毁重建——正好落在弹层滑入动画里，
+   * 真机表现就是「弹出来卡一下」。连接器弹层已按同口径修过（connector-list-view），
+   * 这里补齐。字段覆盖行内展示内容，任一变化仍会正常替换。
+   */
+  function itemsSignature(list: KnowledgeListItem[]): string {
+    let sig = "";
+    for (let i = 0; i < list.length; i++) {
+      const item = list[i];
+      sig = `${sig}|${item.key}|${item.name}|${item.usedTime}|${item.pageType}|${item.fileType}`;
+    }
+    return sig;
+  }
+
+  /** 统一写回 items：指纹一致时保持原数组引用，避免原生行节点无谓重建。 */
+  function setItems(next: KnowledgeListItem[]): void {
+    if (itemsSignature(items.value) == itemsSignature(next)) return;
+    items.value = next;
+  }
+
   function applyPage(page: number): void {
     const filtered = filteredItems();
     const end = Math.min(page * props.pageSize, filtered.length);
-    items.value = filtered.slice(0, end);
+    setItems(filtered.slice(0, end));
     currentPage.value = page;
     hasMore.value = end < filtered.length;
   }
@@ -191,7 +218,7 @@
     const id = requestId + 1;
     requestId = id;
     loading.value = true;
-    if (reset == true && !silent) items.value = [] as KnowledgeListItem[];
+    if (reset == true && !silent) setItems([] as KnowledgeListItem[]);
     try {
       const keyword = props.keyword.trim();
       let res: any;
@@ -207,14 +234,14 @@
         // 最近访问缺 slugId 的行无法深链，过滤（对齐 PC 只在无关键词分支过滤）
         if (item.rawId > 0 && item.name.length > 0 && !(keyword.length == 0 && item.slugId.length == 0)) next.push(item);
       }
-      items.value = reset == true ? next : appendItemsDedup(items.value, next);
+      setItems(reset == true ? next : appendItemsDedup(items.value, next));
       fromCursor.value = from + props.pageSize;
       hasMore.value = rows.length >= props.pageSize;
       emit("loaded", props.type, items.value.length);
     } catch (_error) {
       if (id == requestId) {
         if (!silent) {
-          if (reset == true) items.value = [] as KnowledgeListItem[];
+          if (reset == true) setItems([] as KnowledgeListItem[]);
           hasMore.value = false;
           emit("loaded", props.type, items.value.length);
         }
@@ -238,14 +265,14 @@
     }
     if (props.type == "space" && props.spaceId <= 0) {
       allItems.value = [] as KnowledgeListItem[];
-      items.value = [] as KnowledgeListItem[];
+      setItems([] as KnowledgeListItem[]);
       emit("loaded", props.type, 0);
       return;
     }
     const id = requestId + 1;
     requestId = id;
     loading.value = true;
-    if (!silent) items.value = [] as KnowledgeListItem[];
+    if (!silent) setItems([] as KnowledgeListItem[]);
     try {
       let res: any;
       if (props.type == "space") {
@@ -274,7 +301,7 @@
       if (id == requestId) {
         if (!silent) {
           allItems.value = [] as KnowledgeListItem[];
-          items.value = [] as KnowledgeListItem[];
+          setItems([] as KnowledgeListItem[]);
           hasMore.value = false;
           emit("loaded", props.type, 0);
         }
@@ -372,8 +399,23 @@
     (): string => `${items.value.length}|${loading.value}|${hasMore.value}`,
     (): void => { fillViewportIfNeeded(); },
   );
-  onMounted(() => { load(true); });
+  onMounted(() => {
+    // 首次挂载延迟加载：App 端（Android/鸿蒙）page-container 打开才挂载，
+    // 列表首帧拉数据+建行会落进弹层滑入动画里造成掉帧（同 connector-list-view 口径）。
+    if (props.loadDelayMs > 0) {
+      initialLoadTimer = setTimeout(() => {
+        initialLoadTimer = 0;
+        load(true);
+      }, props.loadDelayMs) as number;
+    } else {
+      load(true);
+    }
+  });
   onUnmounted(() => {
+    if (initialLoadTimer != 0) {
+      clearTimeout(initialLoadTimer);
+      initialLoadTimer = 0;
+    }
     const timer = keywordTimer;
     if (timer != null) clearTimeout(timer);
     requestId += 1;

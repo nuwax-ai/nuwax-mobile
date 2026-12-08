@@ -39,15 +39,15 @@
         </view>
       </view>
 
-      <directional-pager class="sheet-list" :current="activePagerIndex" :count="spaces.length + 1" :enabled="visible" @change="applyPagerIndex">
+      <directional-pager class="sheet-list" :current="activePagerIndex" :count="spaces.length + 1" :enabled="visible" @preview="preparePagerIndex" @change="applyPagerIndex">
         <swiper-item>
           <view class="sheet-list-pane">
-            <knowledge-list-view class="sheet-list-inner" type="recent" variant="default" :space-id="0" :keyword="keyword" :page-size="20" :refresh-version="recentRefreshVersion" @loaded="handleLoaded" @select="handleSelect" />
+            <knowledge-list-view class="sheet-list-inner" type="recent" variant="default" :space-id="0" :keyword="keyword" :page-size="20" :refresh-version="recentRefreshVersion" :load-delay-ms="opening ? 360 : 0" @loaded="handleLoaded" @select="handleSelect" />
           </view>
         </swiper-item>
         <swiper-item v-for="space in spaces" :key="'knowledge-pane-' + space.id">
           <view v-if="space.visited" class="sheet-list-pane">
-            <knowledge-list-view class="sheet-list-inner" type="space" variant="default" :space-id="space.id" :keyword="keyword" :page-size="20" :refresh-version="space.refreshVersion" @loaded="handleLoaded" @select="handleSelect" />
+            <knowledge-list-view class="sheet-list-inner" type="space" variant="default" :space-id="space.id" :keyword="keyword" :page-size="20" :refresh-version="space.refreshVersion" :load-delay-ms="opening ? 360 : 0" @loaded="handleLoaded" @select="handleSelect" />
           </view>
         </swiper-item>
       </directional-pager>
@@ -56,7 +56,7 @@
 </template>
 
 <script setup lang="uts">
-  import { computed, getCurrentInstance, nextTick, ref, watch, type ComponentPublicInstance } from "vue";
+  import { computed, getCurrentInstance, nextTick, onMounted, onUnmounted, ref, watch, type ComponentPublicInstance } from "vue";
   import DirectionalPager from "@/components/directional-pager/directional-pager.uvue";
   import UniModalPopup from "@/components/uni-modal-popup/uni-modal-popup.uvue";
   import KnowledgeListView from "@/components/knowledge-list-view/knowledge-list-view.uvue";
@@ -197,17 +197,31 @@
     else if (index > 0 && index <= spaces.value.length) selectSpace(spaces.value[index - 1].id);
   }
 
-  // 只预加载当前页两侧，空间较多时不同时发起所有请求；已挂载页持续保留。
-  function prepareAdjacentPanes(): void {
+  /**
+   * 挂载指定页（index=0 是常驻的「最近访问」页，无需标记）。
+   * 打开时只挂当前页：原来连相邻页一起挂载，首次打开要在弹层首帧里同时建两份列表，
+   * 是鸿蒙首次打开卡的主因之一。相邻页改为滑动手势预览时再挂（@preview），
+   * 已挂载页持续保留（与 connector-source-panel 同口径）。
+   */
+  function preparePaneAt(index: number): void {
     if (!props.visible) return;
-    const current = activePagerIndex.value;
-    for (let i = 0; i < spaces.value.length; i++) {
-      if (Math.abs(i + 1 - current) <= 1) markSpaceVisited(i);
-    }
+    if (index <= 0 || index > spaces.value.length) return;
+    // 蒸汽模式：原位改 space.visited 不触发重渲染（docs/vapor/vapor-rules.md V25），走替换数组项
+    markSpaceVisited(index - 1);
   }
-  watch((): number => activePagerIndex.value, (): void => prepareAdjacentPanes());
-  watch((): number => spaces.value.length, (): void => prepareAdjacentPanes());
-  watch((): boolean => props.visible, (): void => prepareAdjacentPanes());
+
+  function preparePagerIndex(index: number): void {
+    preparePaneAt(index);
+  }
+
+  function prepareCurrentPane(): void {
+    preparePaneAt(activePagerIndex.value);
+  }
+
+  watch((): number => activePagerIndex.value, (): void => prepareCurrentPane());
+  watch((): boolean => props.visible, (value: boolean): void => {
+    if (value) prepareCurrentPane();
+  });
 
   function measureTabsRow(attempt: number): void {
     if (componentInstance == null || componentInstance.proxy == null) return;
@@ -258,7 +272,10 @@
       }
       spaces.value = [...personal, ...others];
       if (selectedSpaceId.value <= 0 && spaces.value.length > 0) selectedSpaceId.value = spaces.value[0].id;
-      nextTick((): void => measureTabsRow(0));
+      // 弹层未打开时不做测量：隐藏态（鸿蒙隐藏子树不布局）量不到，且重试链会白白占用主线程
+      if (props.visible == true) {
+        nextTick((): void => measureTabsRow(0));
+      }
     } catch (_error) {
       spacesLoaded = false;
     }
@@ -274,22 +291,66 @@
   }
 
 
+  /**
+   * 本次打开是否处于弹层滑入动画窗口（约 300ms）。两处都要避开这段窗口：
+   * ① 首次打开时弹层内容才挂载（App 端 page-container 打开才建），列表若立即
+   *    拉数据 + 建行，首帧布局会落进动画里掉帧 → 模板按 opening 传 loadDelayMs；
+   * ② 每次打开都会静默刷新当前页签，整表替换同样会重建行 → 动画结束后再刷新。
+   * 连接器弹层已按同口径修过（connector-select-sheet / connector-list-view），这里补齐；
+   * 列表侧另有指纹跳过无变化替换（knowledge-list-view.setItems）。
+   */
+  const OPENING_WINDOW_MS = 360;
+  const opening = ref<boolean>(false);
+  let openingTimer = 0;
+
+  function stopOpeningTimer(): void {
+    if (openingTimer != 0) {
+      clearTimeout(openingTimer);
+      openingTimer = 0;
+    }
+    opening.value = false;
+  }
+
+  /** 静默刷新当前页签数据（打开时延后到滑入动画结束再调）。 */
+  function bumpVisibleSource(): void {
+    if (source.value == "recent") {
+      recentRefreshVersion.value += 1;
+      return;
+    }
+    for (let i = 0; i < spaces.value.length; i++) {
+      if (spaces.value[i].id == selectedSpaceId.value && spaces.value[i].visited) spaces.value[i].refreshVersion += 1;
+    }
+  }
+
   watch((): boolean => props.visible, (value: boolean): void => {
+    stopOpeningTimer();
     if (value) {
       loadSpaces();
-      if (source.value == "recent") recentRefreshVersion.value += 1;
-      else {
-        for (let i = 0; i < spaces.value.length; i++) {
-          const space = spaces.value[i];
-          if (space.id == selectedSpaceId.value && space.visited) {
-            replaceVisitedSpace(i, space.refreshVersion + 1);
-          }
-        }
-      }
       callPopup("open");
-      nextTick((): void => measureTabsRow(0));
+      opening.value = true;
+      openingTimer = setTimeout((): void => {
+        openingTimer = 0;
+        opening.value = false;
+        // 窗口内又关了：这次打开不再刷新，下次打开会重新排期
+        if (props.visible != true) return;
+        // 页签测量也放到动画后：selectorQuery 在鸿蒙上是跨线程调用，
+        // 首次打开时和弹层首帧构建叠在一起会额外掉帧（宽屏自适应本来也不急）
+        measureTabsRow(0);
+        bumpVisibleSource();
+      }, OPENING_WINDOW_MS) as number;
+    } else {
+      callPopup("close");
     }
-    else callPopup("close");
+  });
+
+  // 空间列表提前取好：原来在首次打开时才请求，回调里的 v-for 建页签节点正好落在
+  // 弹层首帧/滑入动画上（鸿蒙首次打开卡的主因之一）。挂载即预取，打开时直接有数据。
+  onMounted((): void => {
+    loadSpaces();
+  });
+
+  onUnmounted((): void => {
+    stopOpeningTimer();
   });
 </script>
 

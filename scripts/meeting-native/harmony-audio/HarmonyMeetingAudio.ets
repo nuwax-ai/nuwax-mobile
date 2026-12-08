@@ -50,7 +50,7 @@ export class HarmonyMeetingAudio {
       throw new Error('MEETING_NATIVE_AUDIO_CANCELLED')
     }
 
-    const handle = rtc.start(endpoint, token)
+    const handle = rtc.start(endpoint, token) as number
     if (!handle) {
       await EntryVoipBackgroundTask.release(owner)
       throw new Error('MEETING_NATIVE_AUDIO_START_FAILED')
@@ -117,7 +117,7 @@ export class HarmonyMeetingAudio {
           reject(new Error('MEETING_NATIVE_AUDIO_CANCELLED'))
           return
         }
-        const phase = rtc.status(session.handle, 0)
+        const phase = rtc.status(session.handle, 0) as number
         if (phase === 1) {
           session.connected = true
           if (session.connectDeadlineTimer >= 0) clearTimeout(session.connectDeadlineTimer)

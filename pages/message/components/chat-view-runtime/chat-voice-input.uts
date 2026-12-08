@@ -1,0 +1,403 @@
+import { computed, ref } from "vue";
+import { ImMsgRow } from "../chat-view-model/message-types";
+import { ChatVoiceMaskModel } from "@/components/chat-voice-mask/chatVoiceMask.uts";
+import { generateUUID } from "@/utils/common";
+import { pcmToWavFile, PcmToWavResult } from "@/utils/voice/pcmToWav";
+import type { ChatViewRuntime } from "./chat-view-runtime";
+import { t } from "./chat-text";
+
+/** 波形条（高 px）；150ms 全量重算=跳动，App 端无 height 过渡，跳动即动画 */
+export class ChatWaveformBar {
+  height: number;
+  constructor(height: number) {
+    this.height = height;
+  }
+}
+
+/** 录音、实时转写和语音编辑。 */
+export class ChatVoiceInput {
+  private readonly view: ChatViewRuntime;
+
+  constructor(view: ChatViewRuntime) {
+    this.view = view;
+  }
+
+  // ===== 按住说话全屏蒙层（liveAsr 三阶段状态机）=====
+  // idle=无 / recording=按住中（波形，蒙层不拦截触摸）/ processing=松手识别中 /
+  // editing=识别完成可编辑（卡片+三按钮，蒙层拦截触摸）。
+  // 显隐起点跟随 voice-recorder-button 的 onVisualActive（权限门控在子组件内）；
+  // liveAsr 松手后流程由 onLiveProcessing/onLiveResult/onError 接管（onVisualActive(false)
+  // 只结束 recording 态，不关 processing/editing——组件在等 asr_result 期间已复位视觉）。
+  readonly voiceStage = ref<string>("idle");
+
+  readonly recordWillCancel = ref<boolean>(false);
+
+  private readonly recordOverlayHint = computed((): string => {
+    if (this.recordWillCancel.value == true) {
+      return t("Mobile.CreateHub.releaseToCancel");
+    }
+    return t("Mobile.Voice.releaseToTranscribe");
+  });
+
+  /** editing：识别文本草稿（可编辑后发文本；空文本确认键置灰） */
+  private readonly voiceDraftText = ref<string>("");
+
+  /** editing：轻触卡片才拉键盘（voiceDraftFocus 置 true 触发 textarea 聚焦） */
+  readonly voiceDraftFocus = ref<boolean>(false);
+
+  /** editing：本轮录音 PCM 文件（仅发语音用；路径空=元数据丢失，按钮隐藏） */
+  private readonly voicePcmPath = ref<string>("");
+
+  private readonly voicePcmDurationMs = ref<number>(0);
+
+  private readonly voicePcmFileSize = ref<number>(0);
+
+  /** 仅发语音上传中（防重复点击；确认键同步置灰） */
+  readonly voiceAudioSending = ref<boolean>(false);
+
+  private readonly waveformBars = ref<ChatWaveformBar[]>([] as ChatWaveformBar[]);
+
+  /** 蒙层视图模型：模板只捕获这一个对象，阶段/波形/草稿不再各自占渲染参数。 */
+  readonly voiceMaskView = computed((): ChatVoiceMaskModel => {
+    const bars = this.waveformBars.value;
+    const heights: number[] = [];
+    for (let i = 0; i < bars.length; i++) {
+      heights.push(bars[i].height);
+    }
+    const draft = this.voiceDraftText.value;
+    return new ChatVoiceMaskModel(
+      this.voiceStage.value,
+      this.recordWillCancel.value == true,
+      this.recordOverlayHint.value,
+      heights,
+      draft,
+      this.voiceDraftFocus.value == true,
+      this.voicePcmPath.value.length > 0,
+      draft.trim().length > 0 && this.voiceAudioSending.value != true,
+    );
+  });
+
+  private voiceWaveTimer = 0;
+
+  /** 波形包络：中间高两侧低（1-dist²）叠随机抖动模拟音量起伏（参考实现同款参数）。 */
+  private computeWaveBarHeight(index: number, numBars: number): number {
+    const mid = (numBars - 1) / 2;
+    const dist = Math.abs(index - mid) / mid;
+    const envelope = 1 - dist * dist;
+    const base = 4 + envelope * 26;
+    const jitter = Math.random() * (4 + envelope * 8);
+    return base + jitter;
+  }
+
+  private initWaveform(): void {
+    const numBars = 42;
+    const arr = [] as ChatWaveformBar[];
+    for (let index = 0; index < numBars; index++) {
+      arr.push(new ChatWaveformBar(this.computeWaveBarHeight(index, numBars)));
+    }
+    this.waveformBars.value = arr;
+  }
+
+  private updateWaveform(): void {
+    const total = this.waveformBars.value.length;
+    const arr = [] as ChatWaveformBar[];
+    for (let index = 0; index < total; index++) {
+      arr.push(new ChatWaveformBar(this.computeWaveBarHeight(index, total)));
+    }
+    this.waveformBars.value = arr;
+  }
+
+  private startVoiceWaveTimer(): void {
+    if (this.voiceWaveTimer != 0) {
+      clearInterval(this.voiceWaveTimer);
+    }
+    this.voiceWaveTimer = setInterval((): void => {
+      this.updateWaveform();
+    }, 150);
+  }
+
+  stopVoiceWaveTimer(): void {
+    if (this.voiceWaveTimer != 0) {
+      clearInterval(this.voiceWaveTimer);
+      this.voiceWaveTimer = 0;
+    }
+  }
+
+  /** 按钮视觉激活态（按下且权限通过）：蒙层淡入进 recording + 波形起跳。
+   *  active=false 只把 recording 收回 idle（轻触/上滑取消/权限失败）；
+   *  processing/editing 不受影响——那是 liveAsr 松手后的流程态，收口事件是
+   *  onLiveResult / onError。 */
+  handleVoiceVisualActive(active: boolean): void {
+    if (active == true) {
+      if (this.voiceStage.value == "idle") {
+        this.voiceStage.value = "recording";
+        if (this.waveformBars.value.length == 0) {
+          this.initWaveform();
+        }
+        this.startVoiceWaveTimer();
+      }
+      return;
+    }
+    if (this.voiceStage.value == "recording") {
+      this.voiceStage.value = "idle";
+      this.recordWillCancel.value = false;
+      this.stopVoiceWaveTimer();
+    }
+  }
+
+  /** 上滑进/出取消区：文案切「松开取消」（蒙层不变红，气泡自身转红）。 */
+  handleVoiceCancelZone(active: boolean): void {
+    this.recordWillCancel.value = active;
+  }
+
+  /** liveAsr 松手：蒙层保持，切「识别中」（结果经 onLiveResult / onError 收口）。 */
+  handleVoiceProcessing(): void {
+    if (this.voiceStage.value == "recording") {
+      this.voiceStage.value = "processing";
+      this.recordWillCancel.value = false;
+      this.stopVoiceWaveTimer();
+    }
+  }
+
+  /** liveAsr 识别完成：文本入编辑卡，录音文件暂存（仅发语音用）。 */
+  handleVoiceLiveResult(text: string, pcmFilePath: string, durationMs: number, fileSize: number): void {
+    this.voiceDraftText.value = text;
+    this.voicePcmPath.value = pcmFilePath;
+    this.voicePcmDurationMs.value = durationMs;
+    this.voicePcmFileSize.value = fileSize;
+    this.voiceStage.value = "editing";
+    this.stopVoiceWaveTimer();
+  }
+
+  /** editing 收尾复位（取消/两路发送成功后调用）。 */
+  private closeVoiceEdit(): void {
+    uni.hideKeyboard({ complete: () => {} });
+    this.voiceDraftFocus.value = false;
+    this.voiceStage.value = "idle";
+    this.recordWillCancel.value = false;
+    this.voiceDraftText.value = "";
+    this.voicePcmPath.value = "";
+    this.voicePcmDurationMs.value = 0;
+    this.voicePcmFileSize.value = 0;
+    this.voiceAudioSending.value = false;
+    this.stopVoiceWaveTimer();
+  }
+
+  /** 轻触编辑卡：拉键盘聚焦（首帧不自动聚焦，键盘不抢出场动画）。 */
+  private handleVoiceCardTap(): void {
+    if (this.voiceDraftFocus.value == true) {
+      return;
+    }
+    // 先回 false 再下一帧置 true：focus 属性需要变化才触发聚焦
+    this.voiceDraftFocus.value = false;
+    setTimeout((): void => {
+      if (this.voiceStage.value == "editing") {
+        this.voiceDraftFocus.value = true;
+      }
+    }, 50);
+  }
+
+  private handleVoiceDraftFocus(): void {
+    // 聚焦态占位（保持 focus 标记真实，供 handleVoiceCardTap 判重）；
+    // 聚焦请求记账：语音编辑卡拉键盘不走 inputFocused，靠时间戳过降沿回声门
+    this.view.keyboard.kbFocusReqTs = Date.now();
+  }
+
+  private handleVoiceDraftBlur(): void {
+    this.voiceDraftFocus.value = false;
+    // blur 即宣告降沿：解除升沿方向标记，放行收起动画的下降中间值（同 handleInputBlur）
+    this.view.keyboard.kbPrevLanded = this.view.keyboard.keyboardHeight.value;
+  }
+
+  /** editing 取消：丢弃本轮识别文本与录音。 */
+  private handleVoiceEditCancel(): void {
+    if (this.view.gestures.pageTapSwallowed()) {
+      return;
+    }
+    if (this.voiceAudioSending.value == true) {
+      return;
+    }
+    this.closeVoiceEdit();
+  }
+
+  /** 仅发语音入口：建本地乐观行（audioUrl=本地 WAV 即时可播）后走发送核心。 */
+  private async sendVoiceAudioWithWav(wav: PcmToWavResult): Promise<void> {
+    const clientMsgId = generateUUID();
+    const row = new ImMsgRow();
+    row.msgId = `local-${clientMsgId}`;
+    row.clientMsgId = clientMsgId;
+    row.local = true;
+    row.msgType = "audio";
+    row.audioUrl = wav.wavPath;
+    row.audioDuration = wav.durationSec;
+    row.sendTime = Date.now();
+    row.status = 0;
+    row.anchorSeq = this.view.timeline.maxSeq();
+    this.view.composer.applyQuoteToRow(row);
+    this.view.composer.quoteTarget.value = null;
+    this.view.composer.resetQuoteMentionSnapshot();
+    this.view.timeline.messages.value.push(row);
+    this.view.delivery.chatOutbox.journalOutgoingRow(row);
+    this.view.timeline.scrollToBottom();
+    this.closeVoiceEdit();
+    await this.view.delivery.sendAudioWithRow(row);
+  }
+
+  /** editing 仅发语音（🎤）：PCM→WAV→上传→audio 消息（不转文案，原生语音条可播）。
+   *  位置须在 sendVoiceAudioWithWav 之后（UTS 先声明后使用）。 */
+  private handleVoiceSendAudio(): void {
+    if (this.view.gestures.pageTapSwallowed()) {
+      return;
+    }
+    if (this.voiceAudioSending.value == true) {
+      return;
+    }
+    const pcmPath = this.voicePcmPath.value;
+    if (pcmPath.length == 0 || this.view.session.convId.value.length == 0) {
+      return;
+    }
+    this.voiceAudioSending.value = true;
+    pcmToWavFile(pcmPath, (wav: PcmToWavResult): void => {
+      if (this.view.session.isChatCurrent() != true) {
+        // 会话已切走/页面销毁：本页编辑卡随会话作废，收口复位防按钮卡在防重态
+        this.closeVoiceEdit();
+        return;
+      }
+      if (wav.ok != true) {
+        this.voiceAudioSending.value = false;
+        uni.showToast({ title: t("Mobile.Voice.recordFailed"), icon: "none" });
+        return;
+      }
+      this.sendVoiceAudioWithWav(wav);
+    });
+  }
+
+  /** 语音/键盘切换：进语音态时收面板与键盘（语音条与面板互斥；
+   *  hold-keyboard 后点话筒键不再自然失焦收键盘，需显式收）。
+   *  App 三端按会话记忆本次选择，下次进该会话沿用（面板/长文等临时收语音不走这里，不改记忆）。 */
+  toggleVoiceMode(): void {
+    if (this.view.gestures.pageTapSwallowed()) {
+      return;
+    }
+    // 被禁言：不进语音态（否则会录完整段、松手才被拒 —— 与发送键置灰不一致）
+    if (this.view.composer.voiceMode.value != true && this.view.composer.rejectIfMuted()) {
+      return;
+    }
+    if (this.view.composer.voiceMode.value != true) {
+      if (this.view.composer.panelMode.value.length > 0) {
+        this.view.composer.panelMode.value = "";
+      }
+      uni.hideKeyboard({ complete: () => {} });
+    }
+    this.view.composer.voiceMode.value = this.view.composer.voiceMode.value != true;
+    // #ifdef APP-ANDROID || APP-IOS || APP-HARMONY
+    if (this.view.session.convId.value.length > 0) {
+      uni.setStorageSync(this.view.composer.inputMethodKey(), this.view.composer.voiceMode.value ? "voice" : "input");
+    }
+    // #endif
+  }
+
+  /**
+   * 语音识别文本发送（两个入口共用）：
+   * ① liveAsr 编辑确认（handleVoiceEditConfirm）：蒙层编辑卡里改完的文本；
+   * ② 非 live 端（H5/小程序/原生桥）onRecordStop 自动发送（无编辑环节）。
+   * 有暂存图时与图合并发送（单图直发 image / 图文一条 rich_text，判定同 handleSend）。
+   */
+  handleVoiceStop(result: string): void {
+    // 被禁言兜底：toggleVoiceMode 已挡住"进语音态"，但已在语音态时被管理员禁言
+    // （或从子页回来）仍可能录完 —— 这里再拦一次，不让识别结果白跑一趟发送链路
+    if (this.view.composer.rejectIfMuted()) {
+      return;
+    }
+    const text = result.trim();
+    if (text.length == 0 || this.view.session.convId.value.length == 0) {
+      return;
+    }
+    // 语音说完自动发送：带上已选暂存图一起发（识别文本即文案；无暂存图走原纯文本路径）
+    if (this.view.delivery.dispatchStagedSend(text)) {
+      return;
+    }
+    const clientMsgId = generateUUID();
+    const row = new ImMsgRow();
+    row.msgId = `local-${clientMsgId}`;
+    row.clientMsgId = clientMsgId;
+    row.local = true;
+    row.bodyText = text;
+    const scan = this.view.composer.scanMentions(text);
+    row.mentionIds = scan.ids;
+    row.mentionAll = scan.all;
+    this.view.presentation.applyRichToRow(row);
+    this.view.composer.applyQuoteToRow(row);
+    row.sendTime = Date.now();
+    row.status = 0;
+    row.anchorSeq = this.view.timeline.maxSeq();
+    this.view.timeline.messages.value.push(row);
+    this.view.timeline.scrollToBottom();
+    this.view.delivery.sendWithRow(row);
+  }
+
+  /** editing 确认（✓）：编辑后的文本按语音发送路径发出（暂存图合并同旧口径）。
+   *  位置须在 handleVoiceStop 之后（UTS 先声明后使用）。 */
+  private handleVoiceEditConfirm(): void {
+    if (this.view.gestures.pageTapSwallowed()) {
+      return;
+    }
+    if (this.voiceAudioSending.value == true) {
+      return;
+    }
+    const text = this.voiceDraftText.value.trim();
+    if (text.length == 0 || this.view.session.convId.value.length == 0) {
+      return;
+    }
+    this.closeVoiceEdit();
+    this.handleVoiceStop(text);
+  }
+
+  /** 蒙层子组件的动作（UTS 先声明后使用：须在各 handleVoice* 之后）。 */
+  handleVoiceMaskAction(kind: string): void {
+    if (kind == "focus") {
+      this.handleVoiceDraftFocus();
+      return;
+    }
+    if (kind == "blur") {
+      this.handleVoiceDraftBlur();
+      return;
+    }
+    if (kind == "cardtap") {
+      this.handleVoiceCardTap();
+      return;
+    }
+    if (kind == "cancel") {
+      this.handleVoiceEditCancel();
+      return;
+    }
+    if (kind == "sendAudio") {
+      this.handleVoiceSendAudio();
+      return;
+    }
+    if (kind == "confirm") {
+      this.handleVoiceEditConfirm();
+    }
+  }
+
+  handleVoiceMaskDraft(value: string): void {
+    this.voiceDraftText.value = value;
+  }
+
+  handleVoiceError(error: any): void {
+    // 识别失败收口：关蒙层（含 processing/editing 态——如按住中链路错误松手提示）
+    if (this.voiceStage.value == "processing" || this.voiceStage.value == "editing") {
+      this.closeVoiceEdit();
+    }
+    let message = "";
+    try {
+      const err = error as Error;
+      if (err != null && err.message != null) {
+        message = err.message;
+      }
+    } catch (_e) {
+      // ignore
+    }
+    uni.showToast({ title: message.length > 0 ? message : t("Mobile.Message.sendFailed"), icon: "none" });
+  }
+}

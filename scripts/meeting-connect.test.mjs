@@ -859,10 +859,10 @@ test('会议结束返回聊天页时邀请卡片会立即重查状态', () => {
   assert.match(card, /onMeetingChanged[^=]*=.+loadRoomStatus\(\)/s,
     '会议变更回调必须重新查询服务端房间状态');
 
-  const chat = readFileSync(new URL('../pages/message/components/chat-view.uvue', import.meta.url), 'utf8');
-  const showStart = chat.indexOf('  function onPageShow(): void {');
+  const chat = readFileSync(new URL('../pages/message/components/chat-view-runtime/chat-session.uts', import.meta.url), 'utf8');
+  const showStart = chat.indexOf('  onPageShow(): void {');
   assert.notEqual(showStart, -1);
-  const showEnd = chat.indexOf('\n  function onPageHide(): void {', showStart);
+  const showEnd = chat.indexOf('\n  onPageHide(): void {', showStart);
   assert.notEqual(showEnd, -1);
   assert.match(chat.slice(showStart, showEnd), /eventBus\.emit\(IM_MEETING_CHANGED_EVENT, \{\}\)/,
     '返回聊天页必须补发会议变更，覆盖服务端状态延迟可见');

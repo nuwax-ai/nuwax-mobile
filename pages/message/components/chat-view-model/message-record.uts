@@ -1,0 +1,430 @@
+import { ImMergeItem, ImMergeMedia } from "@/types/interfaces/imMergeItem";
+import { ImAgentStatusItem, aggregateAgentStatus, mergeAgentStatusItems, parseAgentStatusDetail } from "@/utils/im/imAgentStatus";
+import { classifyKind, isValidKind } from "@/utils/imChatAttachments";
+import { formatMeetingId } from "@/utils/meeting/meetingLink";
+import { applyChatRichText } from "./message-rich-text";
+import { ImCardAction, ImCardField, ImMember, ImMergePreview, ImMsgAtt, ImMsgRow, ImReaction } from "./message-types";
+
+export function readString(obj: UTSJSONObject, key: string): string {
+  const raw = obj[key];
+  return raw != null ? `${raw}` : "";
+}
+
+export function readNumber(obj: UTSJSONObject, key: string, fallback: number): number {
+  const raw = obj[key];
+  if (raw == null) {
+    return fallback;
+  }
+  const parsed = parseFloat(`${raw}`);
+  return isNaN(parsed) ? fallback : parsed;
+}
+
+export function readBool(obj: UTSJSONObject, key: string): boolean {
+  const raw = obj[key];
+  return raw != null && `${raw}` == "true";
+}
+
+/** URL 是否指向图片（按扩展名兜底，mime 缺失时用）。 */
+export function isImageUrl(url: string): boolean {
+  const lower = url.toLowerCase();
+  return (
+    lower.indexOf(".png") > 0 ||
+    lower.indexOf(".jpg") > 0 ||
+    lower.indexOf(".jpeg") > 0 ||
+    lower.indexOf(".gif") > 0 ||
+    lower.indexOf(".webp") > 0 ||
+    lower.indexOf(".bmp") > 0
+  );
+}
+
+/** 附件是图片：mime 以 image/ 开头，或 URL 是图片扩展名（与引用详情页同规则）。 */
+export function isImageAtt(att: ImMsgAtt): boolean {
+  if (att.mime.indexOf("image/") == 0) {
+    return true;
+  }
+  return att.url.length > 0 && isImageUrl(att.url);
+}
+
+export function parseReactions(raw: any | null): ImReaction[] {
+  const list: ImReaction[] = [];
+  if (raw == null) {
+    return list;
+  }
+  const arr = raw as any[];
+  for (let i = 0; i < arr.length; i++) {
+    const itemRaw = arr[i];
+    if (itemRaw == null) {
+      continue;
+    }
+    const item = itemRaw as UTSJSONObject;
+    const r = new ImReaction();
+    r.emoji = readString(item, "emoji");
+    // userId int64：Android 经 `${raw}` 保精度转字符串（同 mentionIds 拼法）
+    const uidRaw = item["userId"];
+    if (uidRaw != null) {
+      r.userId = `${uidRaw}`;
+    }
+    r.userName = readString(item, "userName");
+    if (r.emoji.length > 0) {
+      list.push(r);
+    }
+  }
+  return list;
+}
+
+/** 合并转发条目摘要：纯媒体消息按类型给占位（与引用预览同文案）。 */
+/** 按行内明细重算聚合标记态（明细/sendTime 变化后调用；HUNG 投影随当前时刻走）。 */
+export function applyAgentStatusToRow(row: ImMsgRow): void {
+  const view = aggregateAgentStatus(row.agentDetail, Date.now(), row.sendTime);
+  row.agentStatus = view.has ? view.status : 0;
+}
+
+/**
+ * 智能体状态明细单调并入目标行（3006 帧与 HTTP 快照共口）。
+ * 返回是否引起聚合态变化（调用方据此决定是否触发重渲）。
+ */
+export function mergeRowAgentDetail(row: ImMsgRow, incoming: ImAgentStatusItem[]): boolean {
+  if (incoming.length == 0) {
+    return false;
+  }
+  const before = row.agentStatus;
+  const merged = mergeAgentStatusItems(row.agentDetail, incoming);
+  if (merged == null) {
+    return false;
+  }
+  row.agentDetail = merged;
+  applyAgentStatusToRow(row);
+  return row.agentStatus != before;
+}
+
+export function decodeMessageRecord(
+  obj: UTSJSONObject,
+  members: ImMember[],
+  mergePreviewTextOf: (msgType: string, text: string) => string,
+): ImMsgRow {
+  const row = new ImMsgRow();
+  row.msgId = readString(obj, "msgId");
+  row.clientMsgId = readString(obj, "clientMsgId");
+  row.seq = readNumber(obj, "seq", 0);
+  row.senderId = readString(obj, "senderId");
+  row.senderType = readNumber(obj, "senderType", 1);
+  row.senderName = readString(obj, "senderName");
+  row.senderAvatar = readString(obj, "senderAvatar");
+  row.msgType = readString(obj, "msgType");
+  // body=null（撤回/审核拦截）不出气泡；text 读 body.text，image 读 body.url，
+  // rich_text 读 body.text + body.attachments（图片附件与文件/链接附件分开存）
+  const bodyRaw = obj["body"];
+  if (row.msgType == "voip" && typeof bodyRaw == "string") {
+    try {
+      const body = JSON.parse<UTSJSONObject>(bodyRaw);
+      if (body != null) {
+        row.voipCallId = readString(body, "callId");
+        row.voipMediaType = readString(body, "mediaType").toLowerCase();
+      }
+    } catch (_e) { /* 历史消息仍可显示摘要。 */ }
+  } else if (bodyRaw != null) {
+    const body = bodyRaw as UTSJSONObject;
+    row.bodyText = readString(body, "text");
+    if (row.msgType == "voip") {
+      row.voipCallId = readString(body, "callId");
+      row.voipMediaType = readString(body, "mediaType").toLowerCase();
+    } else if (row.msgType == "image") {
+      row.imageUrl = readString(body, "url");
+    } else if (row.msgType == "file") {
+      // 文件消息按链接卡片渲染（与 rich_text 附件同款，可点击打开=下载+系统查看器；
+      // 不再落 digest 系统行）。视频文件（mime video/* 或视频扩展名）例外：转入视频消息
+      // 渲染管线（内联 <video> + ak 直链预载，与 msgType=video 同款）——卡片点开只是下载
+      // 兜底，内联播放体验更优。发送契约仍是 kind=file（PC 同款），只改端上渲染形态
+      const fileUrl = readString(body, "url");
+      const fileName = readString(body, "fileName");
+      const fileMime = readString(body, "mime");
+      if (fileUrl.length > 0 && classifyKind(fileMime, fileUrl) == "video") {
+        row.videoUrl = fileUrl;
+        row.videoFileName = fileName;
+        row.videoSize = readNumber(body, "size", 0);
+      } else {
+        const att = new ImMsgAtt();
+        att.url = fileUrl;
+        att.fileName = fileName;
+        att.mime = fileMime;
+        att.size = readNumber(body, "size", 0);
+        if (att.url.length > 0) {
+          row.linkAtts.push(att);
+        }
+      }
+    } else if (row.msgType == "meeting_invite") {
+      // 会议邀请按「复制邀请」的完整内容渲染；推送冷启动进聊天时不能退化成摘要行。
+      row.meetingInviteId = readString(body, "inviteId");
+      row.meetingRoom = readString(body, "roomName");
+      row.meetingRoomDisplay = formatMeetingId(row.meetingRoom);
+      row.meetingTitle = readString(body, "title");
+      row.meetingMedia = readString(body, "mediaType") == "video" ? "video" : "audio";
+      row.meetingPasscode = readString(body, "passcode");
+    } else if (row.msgType == "audio") {
+      // 语音消息：body.url 即播放地址；duration 秒可缺省（>3600 按 ms 误传换算回秒，
+      // 超出合理语音时长不展示，首播后由播放器回填真值）
+      row.audioUrl = readString(body, "url");
+      const dur = readNumber(body, "duration", 0);
+      if (dur > 0 && dur <= 3600) {
+        row.audioDuration = dur;
+      } else if (dur > 3600 && dur <= 3600000) {
+        row.audioDuration = Math.round(dur / 1000);
+      }
+    } else if (row.msgType == "video") {
+      // 视频消息：body 顶层 {url, fileName, size, mime}（读取先例 utils/imChatAttachments.uts）；
+      // url 空 = 坏行，videoUrl 留空 → 模板条件不命中，回落 digest 系统行（同 audio 口径）。
+      // /api/f/ 受保护地址不在此解析（视频大，不做整页预解析），点击播放时懒解析（见 handleVideoMsgTap）
+      row.videoUrl = readString(body, "url");
+      row.videoFileName = readString(body, "fileName");
+      row.videoSize = readNumber(body, "size", 0);
+    } else if (row.msgType == "card") {
+      // 互动卡片：title 必填（服务端结构化校验），缺失即数据坏——回落 digest 系统行，
+      // 不渲染残卡（渲染一张没标题的卡比降级更糟）。actions 逐项过滤：缺 key 或缺
+      // label 的按钮丢弃（点了必然 IM_10404 / 空白按钮），不让一条坏动作打挂整张卡。
+      row.cardTitle = readString(body, "title");
+      const desc = readString(body, "desc");
+      row.cardDesc = desc.length > 0 ? desc : readString(body, "subtitle");
+      const fieldsRaw = body["fields"];
+      if (fieldsRaw != null) {
+        const fields = fieldsRaw as UTSJSONObject[];
+        for (let i = 0; i < fields.length; i++) {
+          const label = readString(fields[i], "label");
+          const value = readString(fields[i], "value");
+          if (label.length > 0 || value.length > 0) {
+            const f = new ImCardField();
+            f.label = label;
+            f.value = value;
+            row.cardFields.push(f);
+          }
+        }
+      }
+      const actionsRaw = body["actions"];
+      if (actionsRaw != null) {
+        const actions = actionsRaw as UTSJSONObject[];
+        for (let i = 0; i < actions.length; i++) {
+          const key = readString(actions[i], "key");
+          const label = readString(actions[i], "label");
+          if (key.length == 0 || label.length == 0) {
+            continue;
+          }
+          const a = new ImCardAction();
+          a.key = key;
+          a.label = label;
+          a.style = readString(actions[i], "style");
+          // state 整个对象可缺失（历史消息/纯展示卡服务端不回填）⇒ 按 pending（可点）
+          const stateRaw = actions[i]["state"];
+          if (stateRaw != null) {
+            const stateObj = stateRaw as UTSJSONObject;
+            a.state = readString(stateObj, "state");
+            a.stateText = readString(stateObj, "text");
+          }
+          row.cardActions.push(a);
+        }
+      }
+      // 跳转链接：展示卡（无 actions）靠它落「查看详情」；交互卡也可同时携带
+      row.cardActionUrl = readString(body, "actionUrl");
+      if (readString(body, "kind") == "todo") {
+        row.cardTodo = true;
+        row.cardTodoStatus = readString(body, "status");
+        row.cardTodoDue = readString(body, "due");
+        row.cardTodoPriority = readString(body, "priority");
+        row.cardTodoPriorityHot = readBool(body, "priorityHot");
+        row.cardTodoComplete = readString(body, "complete");
+        row.cardTodoAssignee = readString(body, "assignee");
+      }
+    } else if (row.msgType == "merge_forward") {
+      // 合并转发卡片：title 可缺省（渲染回落「聊天记录」）；预览只取前 2 条，
+      // 其余收进「共 N 条」尾行（items 总数用 body.items 原始长度）
+      row.mergeTitle = readString(body, "title");
+      const itemsRaw = body["items"];
+      if (itemsRaw != null) {
+        const items = itemsRaw as UTSJSONObject[];
+        row.mergeTotal = items.length;
+        for (let i = 0; i < items.length && i < 2; i++) {
+          const p = new ImMergePreview();
+          p.senderName = readString(items[i], "senderName");
+          p.preview = mergePreviewTextOf(readString(items[i], "msgType"), readString(items[i], "text"));
+          row.mergeItems.push(p);
+        }
+        // 全量条目给详情页（sendTime 快照给行首时间；text 存原文、preview 只作无媒体
+        // 时的占位兜底——有附件的条目详情页直接渲染缩略图/视频/语音/文件卡片，不再
+        // 显示 [图片] 类占位文案；attachments 契约同发送侧快照 {kind,url,fileName}）
+        for (let i = 0; i < items.length; i++) {
+          const it = new ImMergeItem();
+          it.senderName = readString(items[i], "senderName");
+          it.senderAvatar = readString(items[i], "senderAvatar");
+          it.sendTime = readNumber(items[i], "sendTime", 0);
+          it.text = readString(items[i], "text");
+          it.preview = mergePreviewTextOf(readString(items[i], "msgType"), it.text);
+          const mAttsRaw = items[i]["attachments"];
+          if (mAttsRaw != null) {
+            const mAtts = mAttsRaw as UTSJSONObject[];
+            for (let j = 0; j < mAtts.length; j++) {
+              const url = readString(mAtts[j], "url");
+              if (url.length == 0) {
+                continue;
+              }
+              const media = new ImMergeMedia();
+              media.url = url;
+              media.fileName = readString(mAtts[j], "fileName");
+              media.size = readNumber(mAtts[j], "size", 0);
+              // kind 缺省/认不出（老客户端快照、手改库回灌）按后缀重分类——PC
+              // refineAttachmentKind 同口径（DEV-430）；否则快照里的图片会落成文件卡片，
+              // 详情页既出不了图也预览不了（2026-11-13 反馈的「图不显示」隐患）。
+              // 后缀线索优先取 fileName（受保护 /api/f/{id} 的 URL 段没有后缀）
+              const declaredKind = readString(mAtts[j], "kind");
+              const extHint = media.fileName.length > 0 ? media.fileName : url;
+              let kind = isValidKind(declaredKind) ? declaredKind : classifyKind("", extHint);
+              // kind=file 但后缀是媒体型（文件消息视频/图片端上按媒体渲染，readMsgRow
+              // 同款 classifyKind 重判）：详情页走内联 <video>/缩略图，不落文件卡片
+              if (kind == "file") {
+                const inferred = classifyKind("", extHint);
+                if (inferred != "file") {
+                  kind = inferred;
+                }
+              }
+              media.kind = kind;
+              if (media.kind == "image") {
+                it.images.push(media);
+              } else if (media.kind == "audio") {
+                it.audios.push(media);
+              } else if (media.kind == "video") {
+                it.videos.push(media);
+              } else {
+                it.files.push(media);
+              }
+            }
+          }
+          row.mergeAllItems.push(it);
+        }
+      }
+    }
+    const attsRaw = body["attachments"];
+    if (attsRaw != null) {
+      const atts = attsRaw as UTSJSONObject[];
+      for (let i = 0; i < atts.length; i++) {
+        const att = new ImMsgAtt();
+        att.url = readString(atts[i], "url");
+        att.fileName = readString(atts[i], "fileName");
+        att.mime = readString(atts[i], "mime");
+        att.size = readNumber(atts[i], "size", 0);
+        if (att.url.length == 0) {
+          continue;
+        }
+        if (isImageAtt(att)) {
+          row.imageAtts.push(att);
+        } else if (row.videoUrl.length == 0 && classifyKind(att.mime, att.url) == "video") {
+          // 内嵌视频附件（kind=video，PC 发送形态）：气泡内联播放（同 file 视频的
+          // conversation-not-found 坑，不走链接卡片）；单行只承载一个播放器，
+          // 第 2+ 条视频附件仍落链接卡片（点击走下载兜底，见 handleLinkAttTap）
+          row.videoUrl = att.url;
+          row.videoFileName = att.fileName;
+          row.videoSize = readNumber(atts[i], "size", 0);
+        } else {
+          row.linkAtts.push(att);
+        }
+      }
+    }
+  }
+  // 引用消息：服务端在 replyTo 里展开原消息（最多一层）
+  row.replyId = readString(obj, "replyToMsgId");
+  const replyRaw = obj["replyTo"];
+  if (replyRaw != null) {
+    const reply = replyRaw as UTSJSONObject;
+    row.replySenderName = readString(reply, "senderName");
+    row.replyRevoked = readNumber(reply, "msgStatus", 1) == 2;
+    const replyType = readString(reply, "msgType");
+    if (replyType == "image") {
+      row.replyIsImage = true;
+    } else if (replyType == "audio") {
+      row.replyIsAudio = true;
+    } else if (replyType == "video") {
+      row.replyIsVideo = true;
+    }
+    const replyBodyRaw = reply["body"];
+    if (replyBodyRaw != null) {
+      const replyBody = replyBodyRaw as UTSJSONObject;
+      row.replyText = readString(replyBody, "text");
+    }
+  }
+  row.digest = readString(obj, "digest");
+  row.revoked = readNumber(obj, "msgStatus", 1) == 2;
+  row.edited = readNumber(obj, "editTime", 0) > 0;
+  row.revisionAt = Math.max(readNumber(obj, "editTime", 0), readNumber(obj, "revokeTime", 0));
+  row.revokeById = readString(obj, "revokeBy");
+  // @提及元数据（int64 数组经 `${raw}` 保精度转字符串）
+  const mentionIdsRaw = obj["mentionUserIds"];
+  if (mentionIdsRaw != null) {
+    const ids = mentionIdsRaw as any[];
+    for (let i = 0; i < ids.length; i++) {
+      if (ids[i] != null) {
+        row.mentionIds.push(`${ids[i]}`);
+      }
+    }
+  }
+  row.mentionAll = readBool(obj, "mentionAll");
+  // 表情回复快照（服务端只在非空时带 reactions 键；撤回消息 body 清空但 reactions 可能残留——
+  // 撤回行不进气泡，chips 也就不渲染，无需在此过滤）
+  row.reactions = parseReactions(obj["reactions"]);
+  applyChatRichText(row, members);
+  row.sendTime = readNumber(obj, "sendTime", 0);
+  row.status = 1;
+  // 智能体处理状态明细（读路径投影：仅发送者本人且衔接了智能体才有键；缺键=回落已读环）。
+  // ★须在 sendTime 赋值后：HUNG 挂起投影以它作 updateTime 缺失时的时间锚
+  row.agentDetail = parseAgentStatusDetail(obj["agentStatusDetail"]);
+  applyAgentStatusToRow(row);
+  return row;
+}
+
+/** SendMessageResult → 确认行（保留占位行的文本与 clientMsgId）。 */
+export function buildConfirmedRow(dataObj: UTSJSONObject | null, placeholder: ImMsgRow): ImMsgRow {
+  const row = new ImMsgRow();
+  if (dataObj != null) {
+    row.msgId = readString(dataObj, "msgId");
+    row.seq = readNumber(dataObj, "seq", 0);
+    row.sendTime = readNumber(dataObj, "sendTime", placeholder.sendTime);
+  } else {
+    row.msgId = placeholder.msgId;
+    row.seq = placeholder.seq;
+    row.sendTime = placeholder.sendTime;
+  }
+  row.senderId = placeholder.senderId;
+  row.senderType = 1;
+  row.bodyText = placeholder.bodyText;
+  // 提及元数据与富文本渲染模型随占位行带过来（确认响应不含 body 明细）
+  row.mentionIds = placeholder.mentionIds;
+  row.mentionAll = placeholder.mentionAll;
+  row.bodyFormatted = placeholder.bodyFormatted;
+  row.lines = placeholder.lines;
+  // 媒体占位行的类型与内容带过来（文本消息这些字段本就是默认值）
+  row.msgType = placeholder.msgType;
+  row.imageUrl = placeholder.imageUrl;
+  row.imageAtts = placeholder.imageAtts;
+  row.linkAtts = placeholder.linkAtts;
+  // 引用元数据随占位行带过来（确认响应不含 replyTo 明细，不透传确认瞬间引用块会闪没）
+  row.replyId = placeholder.replyId;
+  row.replySenderName = placeholder.replySenderName;
+  row.replyRevoked = placeholder.replyRevoked;
+  row.replyIsImage = placeholder.replyIsImage;
+  row.replyText = placeholder.replyText;
+  row.sendTime = row.sendTime > 0 ? row.sendTime : placeholder.sendTime;
+  row.status = 1;
+  row.clientMsgId = placeholder.clientMsgId;
+  row.local = true;
+  return row;
+}
+
+/** 本地未确认行（seq=0）在排序中的位置键哨兵：任何会话的 seq 都远到不了，
+ *  发送中行/无锚行恒排末尾（保持既有「乐观行贴尾」观感）。 */
+const LOCAL_ROW_TAIL_SEQ = 1000000000000000;
+
+/** 行排序位置键：已确认行（seq>0，含 local=true 的确认行）按真实 seq；失败行
+ *  （status=2）按创建锚 anchorSeq 回到发送时刻的位置——原先「local 行一律压末尾」
+ *  会把失败文件行扫到所有后续成功消息之下（后发消息显示在失败文件上方）；
+ *  发送中行与无锚行（旧发件箱包 anchorSeq=-1）仍固定末尾。 */
+export function msgRowPosKey(r: ImMsgRow): number {
+  if (r.local == true && r.seq <= 0) {
+    return r.status == 2 && r.anchorSeq >= 0 ? r.anchorSeq : LOCAL_ROW_TAIL_SEQ;
+  }
+  return r.seq;
+}

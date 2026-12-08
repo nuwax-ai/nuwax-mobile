@@ -1,0 +1,559 @@
+import { ref } from "vue";
+import { ImMsgAtt, ImMsgRow, ImSeg } from "../chat-view-model/message-types";
+import { unescapeHtmlEntities } from "../chat-view-model/message-rich-text";
+import { extOf, urlExtOf } from "@/utils/imChatAttachments";
+import { extractFileNameFromUrl, isAuthProtectedFileUrl, openAuthProtectedLinkUrl, openRemoteFileUrl, resolveAuthProtectedFileFetchUrl } from "@/utils/authProtectedFileUrl";
+import { openProtectedTextLink } from "@/utils/imProtectedTextLink";
+import { openImFileOnTap } from "@/utils/imFileAction";
+import { previewImageCompat } from "@/utils/appWebViewImagePreview";
+// #ifdef APP-ANDROID
+import { openNativeImageViewer } from "@/uni_modules/nuwax-image-viewer";
+// #endif
+import { formatFileSize, isFileCardAtt } from "@/utils/imFileCard";
+// #ifdef APP
+import { downloadFileInApp, isImFileDownloadedNow } from "@/subpackages/utils/fileTree";
+import { downloadPreviewImageToTemp, savePreviewImageToAlbumInApp } from "@/utils/appWebViewImagePreview";
+// #endif
+import { isRemoteSvgUrl, resolveAppSvgUrl } from "@/utils/remoteSvgImage";
+import { handleExternalLinkInWebview, openDocPreviewLinkPage, openNativeHomeChatLink, openNativeMeetingInviteLink, openNativeSpaceInviteLink } from "@/utils/system";
+import { getApiBaseUrl } from "@/constants/config";
+import type { ChatViewRuntime } from "./chat-view-runtime";
+import { t } from "./chat-text";
+
+/** 消息图片、链接与附件的预览和打开。 */
+export class ChatMediaPreview {
+  private readonly view: ChatViewRuntime;
+
+  constructor(view: ChatViewRuntime) {
+    this.view = view;
+  }
+
+  /** 文件卡片下载状态重渲 tick（readInfoTick 同款机制）：从文件详情页返回（onShow）
+   *  时 bump，驱动气泡内「已下载/未下载」文案重估。 */
+  readonly downloadTick = ref<number>(0);
+
+  /** App 端 SVG 展示地址（改写后的 data URL / 解析失败回退的远链）：原生 previewImage
+   *  把 SVG 按视图拉伸（正方形被拉成竖椭圆），剔除出连播列表，点击走页面内自绘预览。
+   *  H5 浏览器 / 鸿蒙 ArkUI 都能正确缩放 SVG，维持原预览路径。 */
+  private isChatSvgDisplayUrl(url: string): boolean {
+    // #ifdef APP-ANDROID || APP-IOS
+    return url.indexOf("data:image/svg+xml") == 0 || isRemoteSvgUrl(url);
+    // #endif
+    // #ifndef APP-ANDROID || APP-IOS
+    return false;
+    // #endif
+  }
+
+  /** App 端 SVG 全屏预览：按屏幕尺寸从原址重出 data URL（行内那份是 150px 气泡尺寸，
+   *  模块缓存按「宽x高|URL」分键互不干扰），页面内 <image> aspectFit 渲染比例恒正。 */
+  private async openChatSvgPreview(displayUrl: string): Promise<void> {
+    const originRaw = this.view.media.chatSvgDataOrigins.get(displayUrl);
+    const origin = originRaw != null ? originRaw : displayUrl;
+    const sys = uni.getSystemInfoSync();
+    const windowWidth = sys.windowWidth > 0 ? sys.windowWidth : 375;
+    const windowHeight = sys.windowHeight > 0 ? sys.windowHeight : 667;
+    const screenHRpx = Math.round((windowHeight * 750) / windowWidth);
+    this.view.media.svgPreviewSrc.value = await resolveAppSvgUrl(origin, 750, screenHRpx);
+  }
+
+  closeSvgPreview(): void {
+    this.view.media.svgPreviewSrc.value = "";
+  }
+
+  /** 图片可入滑动预览列表：ak 直链（带临时签名免鉴权）与 temp/blob 展示地址可入；
+   *  空地址、未解析的 /api/f/ 受保护直链（带不了 Bearer，进系统查看器必然空白）与
+   *  SVG 展示地址（App 端原生预览器拉伸变形）剔除。 */
+  private isPreviewableChatImage(url: string): boolean {
+    if (url.length == 0) return false;
+    // SVG 展示地址剔除：App 端原生预览器 FIT_XY 拉伸，点击改走 openChatSvgPreview 自绘层
+    if (this.isChatSvgDisplayUrl(url)) return false;
+    // ak 直链（已带临时签名，免鉴权可载）可预览；temp/blob 展示地址可预览；
+    // 仍剔除未解析的原始受保护地址（预览器带不了 Bearer）
+    if (this.view.media.chatImageAkOrigins.has(url)) return true;
+    return isAuthProtectedFileUrl(url) != true;
+  }
+
+  /** 会话内全部可预览图片（升序遍历 messages = 视觉顺序，含向上翻页加载的更早消息）：
+   *  image 主图 + rich_text 的 imageAtts。被剔除的受保护未解析图由点击处回落单张预览（与旧行为一致）。 */
+  private collectChatPreviewImages(): string[] {
+    const urls: string[] = [];
+    const rows = this.view.timeline.messages.value;
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i];
+      if (row.msgType == "image" && this.isPreviewableChatImage(row.imageUrl)) {
+        urls.push(row.imageUrl);
+      }
+      for (let j = 0; j < row.imageAtts.length; j++) {
+        if (this.isPreviewableChatImage(row.imageAtts[j].url)) {
+          urls.push(row.imageAtts[j].url);
+        }
+      }
+    }
+    return urls;
+  }
+
+  // #ifdef APP-ANDROID
+  /** 原生查看器取图（Android）。
+   *  命中 Fresco 主磁盘缓存（缩略图刚由 <image> 加载过同一 URL）的快速路径在原生侧做
+   *  （见 nuwax-image-viewer 的 FrescoCacheAdapter），这里只兜底：
+   *  1) 行上本身就是本地文件（ak 换链失败回落整段下载后的 temp 路径）→ 直接给；
+   *  2) 否则 uni.downloadFile 走 App 同一网络栈与鉴权（同源带 Bearer/X-Client-Type，
+   *     CDN 直链裸下——S3 带 JWT 会 400），落临时文件后交原生分块解码。 */
+  private readonly fetchNativeViewerFile = (
+    url: string,
+    onOk: (path: string) => void,
+    onFail: (message: string) => void,
+  ): void => {
+    if (
+      url.indexOf("file://") == 0 ||
+      url.indexOf("content://") == 0 ||
+      url.indexOf("/storage/") == 0 ||
+      url.indexOf("/data/user/") == 0 ||
+      url.indexOf("/data/data/") == 0
+    ) {
+      onOk(url);
+      return;
+    }
+    downloadPreviewImageToTemp(url, onOk, onFail);
+  };
+
+  /** Android 图片预览入口（本函数仅 Android 分流调用）：全会话图集 + 起点下标 + 缩略图落点。
+   *  原生 previewImage 长图按一屏元素解码必糊；改走 UTS 原生查看器（SubsamplingScaleImageView
+   *  分块按需解码，长图/巨图/内存一并解决）。GIF 分块解码只出首帧，回落系统预览可播动画。
+   *  落点只用于关闭转场；当前固定传 0（不缩回缩略图，原生退化为整层淡出，见 openAndroidImgPreviewMeasured）。 */
+  private openAndroidImgPreviewAt(url: string, originX: number, originY: number, originW: number, originH: number): void {
+    const purls = this.collectChatPreviewImages();
+    const pidx = purls.indexOf(url);
+    const urls = pidx >= 0 ? purls : [url];
+    if (url.split("?")[0].toLowerCase().endsWith(".gif")) {
+      previewImageCompat(urls, url);
+      return;
+    }
+    const opened = openNativeImageViewer(
+      urls,
+      pidx >= 0 ? pidx : 0,
+      originX,
+      originY,
+      originW,
+      originH,
+      this.fetchNativeViewerFile,
+      (imgUrl: string): void => {
+        // 长按即上报（原生侧已无确认弹窗）：这里弹 uni.showActionSheet——与 uni.previewImage 长按
+        // 菜单同款组件（dialogPage 为独立 Activity 窗口，Z 序在原生查看器之上）；确认后再鉴权存相册
+        uni.showActionSheet({
+          itemList: [t("Mobile.ImagePreview.saveImage")],
+          cancelText: t("Mobile.Common.cancel"),
+          success: (res): void => {
+            if (res.tapIndex == 0) {
+              // toastAboveDialog=true：此时原生查看器 Dialog 仍开着，页面层 toast/loading
+              // 会被盖住；反馈走系统级 Toast（position 分支），保存成功出「已保存至相册」
+              savePreviewImageToAlbumInApp(imgUrl, true).then((): void => {}, (_e: any | null): void => {});
+            }
+          },
+        });
+      },
+    );
+    // 原生查看器没起来（基座未打进分块解码 aar，如标准基座调试）：回退系统预览，别让点图没反应
+    if (!opened) {
+      previewImageCompat(urls, url);
+    }
+  }
+
+  /** 打开原生查看器（点击→直接打开，不量落点）。
+   *  关闭转场统一走整层快速淡出：原生侧落点宽高 <= 0 时退化为 fadeOutAndClose
+   *  （手势返回/返回键 110ms、单击 160ms），不再回缩定位到缩略图，避免贴到落点末尾那一下闪动。
+   *  该行为只取决于传参，不需要改原生插件、不需要重打基座。 */
+  private openAndroidImgPreviewMeasured(url: string): void {
+    this.openAndroidImgPreviewAt(url, 0, 0, 0, 0);
+  }
+
+  // #endif
+  /** 图片消息点击：全屏放大预览（长按拉起面板后的那次 click 吞掉，不预览）。
+   *  以本张为起点收集全会话图片走 previewImageCompat——App 各端查看器均支持左右滑动浏览其余图片。 */
+  handleImageMsgTap(msg: ImMsgRow): void {
+    if (this.view.gestures.rowPressFired || this.view.gestures.pageTapSwallowed()) {
+      return;
+    }
+    if (this.view.messageActions.multiGuard(msg)) {
+      return;
+    }
+    // 失败行优先重发（否则点按会开本地大图预览而非重试）
+    if (msg.status == 2 && msg.local) {
+      this.view.delivery.retrySendRow(msg);
+      return;
+    }
+    if (msg.imageUrl.length == 0) {
+      return;
+    }
+    // SVG 走页面内自绘全屏预览（原生 previewImage 按视图拉伸，正方形会变竖椭圆）
+    if (this.isChatSvgDisplayUrl(msg.imageUrl)) {
+      this.openChatSvgPreview(msg.imageUrl);
+      return;
+    }
+    // #ifdef APP-ANDROID
+    // Android 图片预览全量走原生分块解码查看器（含缩放/连播/长按保存）：原生 previewImage
+    // 长图按一屏元素解码必糊（5.26 官方修复也不覆盖预览器）；尺寸由查看器自行解码，无需预取
+    // 关闭转场=整层淡出（不量缩略图落点，见 openAndroidImgPreviewMeasured）
+    this.openAndroidImgPreviewMeasured(msg.imageUrl);
+    return;
+    // #endif
+    const urls = this.collectChatPreviewImages();
+    if (urls.indexOf(msg.imageUrl) >= 0) {
+      previewImageCompat(urls, msg.imageUrl);
+    } else {
+      // 本张是被剔除的未解析受保护图（缩略图本身也多在解析中/失败）：维持单张旧路径不劣化
+      previewImageCompat([msg.imageUrl], msg.imageUrl);
+    }
+  }
+
+  /** rich_text 图片附件点击：全屏放大预览（同主图：长按后的 click 吞掉；同样支持全会话多图滑动）。 */
+  handleAttImageTap(msg: ImMsgRow, att: ImMsgAtt, attIdx: number): void {
+    if (this.view.gestures.rowPressFired || this.view.gestures.pageTapSwallowed() || this.view.messageActions.multiSwallow()) {
+      return;
+    }
+    if (att.url.length == 0) {
+      return;
+    }
+    // SVG 走页面内自绘全屏预览（同主图：原生预览器拉伸变形）
+    if (this.isChatSvgDisplayUrl(att.url)) {
+      this.openChatSvgPreview(att.url);
+      return;
+    }
+    // #ifdef APP-ANDROID
+    // 同主图：Android 全量走原生查看器（尺寸由查看器自行解码）；关闭转场=整层淡出
+    this.openAndroidImgPreviewMeasured(att.url);
+    return;
+    // #endif
+    const urls = this.collectChatPreviewImages();
+    if (urls.indexOf(att.url) >= 0) {
+      previewImageCompat(urls, att.url);
+    } else {
+      previewImageCompat([att.url], att.url);
+    }
+  }
+
+  /** 无预览意义、PC 端点击即下载的二进制扩展名（小写）。tmp = 服务端未能识别类型的
+   *  原始流（mime application/tmp）：预览页/查看器都无从渲染，只能下载。 */
+  private readonly DOWNLOAD_ONLY_EXTS: string[] = [
+    "zip", "rar", "7z", "tar", "gz", "bz2", "xz",
+    "apk", "ipa", "exe", "msi", "dmg", "pkg", "iso", "jar",
+    "tmp",
+  ];
+
+  /** 文件名与 URL 任一命中下载扩展名即下载：服务端把未识别文件存成 .tmp（URL 是
+   *  事实口径），文件名却可能保留 .pdf 等展示后缀——只看文件名会漏判。 */
+  private isDownloadOnlyAttachment(fileName: string, url: string): boolean {
+    const fileExt = extOf(fileName);
+    if (fileExt.length > 0 && this.DOWNLOAD_ONLY_EXTS.indexOf(fileExt) >= 0) {
+      return true;
+    }
+    const remoteExt = urlExtOf(url);
+    return remoteExt.length > 0 && this.DOWNLOAD_ONLY_EXTS.indexOf(remoteExt) >= 0;
+  }
+
+  /** 网页类后缀：URL 带后缀但仍是网页地址（webview 可直接渲染），点击走外链打开而非下载。 */
+  private readonly WEB_PAGE_EXTS: string[] = ["html", "htm", "xhtml"];
+
+  /** 链接地址本身带文件后缀（且非 html 等网页类）＝指向一个文件而非网页：文档类
+   *  （pdf/docx…，含 zip/apk 与视频音频后缀；md/markdown 例外走预览页，见
+   *  isMarkdownUrl）webview 打不开、文件预览页 shareKey 又不认 IM convId
+   *  （conversation not found 白屏），点击统一直接下载（App 存 Download 目录
+   *  +「打开」确认；H5 带 Bearer 拉 blob 下载），对齐 PC 点击即下载。 */
+  private isFileUrlByExt(url: string): boolean {
+    const ext = urlExtOf(url);
+    return ext.length > 0 && this.WEB_PAGE_EXTS.indexOf(ext) < 0;
+  }
+
+  /** markdown 后缀（小写）：纯文本文档，系统查看器/下载后「打开」都渲染不了——
+   *  受保护链接（/api/f/）走文件预览页渲染，外部地址走 webview（github blob 页
+   *  站点自带渲染、raw 链接按纯文本展示），一律不进下载。 */
+  private readonly MARKDOWN_EXTS: string[] = ["md", "markdown"];
+
+  private isMarkdownUrl(url: string): boolean {
+    const ext = urlExtOf(url);
+    return ext.length > 0 && this.MARKDOWN_EXTS.indexOf(ext) >= 0;
+  }
+
+  /** 正文链接「点击即下载」的后缀白名单：文档 / 压缩包 / 安装包 / 音视频。
+   *  ★与附件卡片不同，正文里的链接绝大多数是网页：旧实现是「凡带后缀且非 html 就
+   *  下载」，把 /v1.2.0 这类版本号、.php/.aspx/.txt/.json 这类正常网页地址也判成
+   *  文件，点一下直接落盘（2026-10-29 反馈的「点链接直接触发下载」）。
+   *  图片后缀也不在名单内（链接里的图 webview 直接打开即可）；
+   *  附件卡片仍走 isFileUrlByExt——那边 URL 指向的事实上就是文件。 */
+  private readonly LINK_DOWNLOAD_EXTS: string[] = [
+    // 文档（pdf/docx/xlsx/pptx 先试预览网关，见 openDocPreviewLinkPage；网关拉不到
+    // ——第三方域名的文档跨域 (CORS) 拿不到——才落到这里的下载。doc/xls/ppt 老
+    // 二进制格式网关归一后必然报错，直接下载；csv/odt 等网关不渲染，同样下载）
+    "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "csv", "rtf",
+    "odt", "ods", "odp", "pages", "numbers", "key", "wps", "et", "dps",
+    // 压缩包 / 安装包
+    "zip", "rar", "7z", "tar", "gz", "bz2", "xz",
+    "apk", "ipa", "exe", "msi", "dmg", "pkg", "iso", "jar",
+    // 音视频（webview 内不保证能播，系统级下载后打开更稳）
+    "mp4", "mov", "m4v", "webm", "mkv", "avi", "wmv", "flv", "mpeg", "mpg", "3gp",
+    "mp3", "wav", "m4a", "aac", "flac", "ogg", "opus", "wma", "amr", "aiff",
+    // 服务端未识别类型的原始流
+    "tmp",
+  ];
+
+  /** 正文链接是否指向一个「只能下载」的文件（白名单口径，见上）。 */
+  private isDownloadableFileLinkUrl(url: string): boolean {
+    const ext = urlExtOf(url);
+    return ext.length > 0 && this.LINK_DOWNLOAD_EXTS.indexOf(ext) >= 0;
+  }
+
+  /**
+   * 无可预览二进制（附件卡片与正文裸链共用，对齐 PC 点击即下载）：App 走 downloadFileInApp
+   * （Android 拷入公共 Download 目录并弹「打开」确认；受保护 /api/f/ 带 Bearer、
+   * s3p 裸直链不带——对象存储会把 Authorization 头当非法签名解析），H5/小程序走
+   * openRemoteFileUrl（blob 下载/系统查看器）。不进文件预览页——预览页
+   * shareKey 走智能体域 /api/agent/conversation/share，IM convId 会报
+   * conversation not found；且 zip/apk 本就无可预览内容。
+   */
+  private handleBinaryUrlDownload(url: string, fileName: string): void {
+    const name = fileName.length > 0 ? fileName : extractFileNameFromUrl(url);
+    // #ifdef APP
+    const protectedFile = isAuthProtectedFileUrl(url);
+    const downloadUrl = protectedFile ? resolveAuthProtectedFileFetchUrl(url) : url;
+    downloadFileInApp(downloadUrl, name, protectedFile).catch((_e: any | null): void => {
+      // downloadFileInApp 内部已 toast 失败原因，这里只吞未处理拒绝
+    });
+    // #endif
+    // #ifndef APP
+    openRemoteFileUrl(url, name).catch((_e: any | null): void => {
+      uni.showToast({ title: t("Mobile.Message.loadFailed"), icon: "none" });
+    });
+    // #endif
+  }
+
+  /** 文件卡片判定（本地包装：uvue 模板只能调本组件声明的函数，直接调 import 函数报 error18）。 */
+  isFileCardAttOf(att: ImMsgAtt): boolean {
+    return isFileCardAtt(att.fileName, att.url);
+  }
+
+  /** 文件卡片展示名（fileName 优先，缺省从 URL 提取）。 */
+  fileAttNameOf(att: ImMsgAtt): string {
+    return att.fileName.length > 0 ? att.fileName : extractFileNameFromUrl(att.url);
+  }
+
+  /** 文件卡片次行：大小 ·（仅 APP）已下载/未下载；H5 只显示大小（浏览器接管下载）。
+   *  ★tick 必须作参进模板表达式（readInfoTick 同款：方法体内读注册表不建依赖）。 */
+  fileAttMetaOf(att: ImMsgAtt, tick: number): string {
+    const sizeText = formatFileSize(att.size);
+    // #ifdef APP
+    const downloaded = isImFileDownloadedNow(att.fileName, att.url);
+    const status = downloaded ? t("Mobile.Message.fileDownloaded") : t("Mobile.Message.fileNotDownloaded");
+    return sizeText.length > 0 ? `${sizeText} · ${status}` : status;
+    // #endif
+    // #ifndef APP
+    return sizeText;
+    // #endif
+  }
+
+  /** 文件卡片点击：按顶部「文件」页签同一套分流——能预览的进预览网关 webview，
+   *  预览不了的走真下载（App 下完交系统查看器）。不再进文件详情页；
+   *  quote-detail / 合并转发详情同款（utils/imFileAction）。
+   *  rowPressFired 守卫同 handleLinkAttTap（长按拉面板后抬手补发的 click 吞掉）。 */
+  handleFileAttCardTap(att: ImMsgAtt): void {
+    if (this.view.gestures.rowPressFired || this.view.gestures.pageTapSwallowed() || this.view.messageActions.multiSwallow()) {
+      return;
+    }
+    if (att.url.length == 0) {
+      return;
+    }
+    // 本页文件卡片没有行内「下载中」态：下载分支要弹全局 loading；
+    // 下完 bump 刻度，卡片次行「已下载/未下载」立即重估（不再依赖从详情页返回的 onShow）
+    openImFileOnTap(att.url, this.fileAttNameOf(att), true, (): void => {
+      this.downloadTick.value = this.downloadTick.value + 1;
+    });
+  }
+
+  /** 文件/链接附件点击：站内受保护上传件（/api/f/…，含 md、无后缀文件等链接行形态）
+   *  一律按顶部「文件」页签的分流处理（能预览 → 预览网关，预览不了 → 真下载）；
+   *  非站内地址保留原链接路由（md → web-view 直读，带文件后缀 → 下载，其余外链）。
+   *  rowPressFired：长按拉起面板后抬手补发的 click 吞掉——三星等端长按抬手仍合成 click，
+   *  不吞会当场打开链接/预览页，webview 盖住刚弹的面板（真机表现即「长按链接拉不起菜单」）。 */
+  handleLinkAttTap(att: ImMsgAtt): void {
+    if (this.view.gestures.rowPressFired || this.view.gestures.pageTapSwallowed() || this.view.messageActions.multiSwallow()) {
+      return;
+    }
+    if (att.url.length == 0) {
+      return;
+    }
+    // ★附件行（rich_text attachments / msgType=file）背后都是上传附件，与顶部
+    //   「文件」页签是同一批文件；站内上传件 URL 恒为受保护 /api/f/…。不管这里
+    //   展示成文件卡片还是链接行（md、无后缀文件等会落链接行），点击一律按
+    //   「文件」页签的分流：能预览 → 预览网关，预览不了 → 真下载。
+    //   旧的「受保护直开预览页 / 纯文本 web-view / 下载兜底」路由就此退役——
+    //   那条链路真机上常无可见反馈，md 还只会显示未渲染源码（用户反馈的「点了没
+    //   生效」）。
+    if (isAuthProtectedFileUrl(att.url)) {
+      openImFileOnTap(att.url, this.fileAttNameOf(att), true);
+      return;
+    }
+    // 非站内地址（外部网页 / 外部 md / 第三方文件）：保留原链接路由
+    if (this.isMarkdownUrl(att.url)) {
+      if (openProtectedTextLink(att.url, att.fileName)) {
+        return;
+      }
+      handleExternalLinkInWebview(att.url, att.fileName);
+      return;
+    }
+    // 外部地址且带文件后缀（pdf/zip/mp4…）：文档类 webview 无出路，直接下载
+    if (this.isFileUrlByExt(att.url)) {
+      this.handleBinaryUrlDownload(att.url, att.fileName);
+      return;
+    }
+    handleExternalLinkInWebview(att.url, att.fileName);
+  }
+
+  /**
+   * 富文本段点击：链接段打开链接（.stop 断气泡冒泡）。路由顺序：zip/apk/tmp 等
+   * 只能下载的二进制 → 下载；md → 预览页/外链；自己的 pdf/docx/xlsx/pptx →
+   * 预览网关 webview；其余明确文件后缀（含第三方域名文档）→ 下载；/api/f/ 受保护
+   * 无后缀 → 预览页；剩下的都按网页走 webview。非链接段转交气泡点按，保住时间
+   * 显示/失败重发语义。
+   */
+  handleSegTap(msg: ImMsgRow, sg: ImSeg): void {
+    // rowPressFired：长按拉面板后抬手补发的 click 吞掉（链接段尤其关键：不吞则当场
+    // 打开链接盖住面板；非链接段交由下方 handleBubbleTap 的同款守卫，双保险）
+    if (this.view.gestures.rowPressFired || this.view.gestures.pageTapSwallowed() || this.view.messageActions.multiSwallow()) {
+      return;
+    }
+    if (sg.link && sg.url.length > 0) {
+      let url = sg.url;
+      // 后端下发的链接可能带 HTML 实体（&amp; 等）：还原后才是真实地址，否则 403/404
+      url = unescapeHtmlEntities(url);
+      // 站内相对路径（系统通知的 /home/... 链接）：web-view/外链页只认完整地址，
+      // 点击时补域名（与卡片 actionUrl 同款补全；PC 端也是渲染时才补域名）
+      const base = getApiBaseUrl();
+      if (url.indexOf("/") == 0 && url.indexOf("//") != 0 && base.length > 0) {
+        url = base + url;
+      }
+      // zip/apk/.tmp 等无可预览二进制：与附件卡片同款直接下载（App 存 Download 目录
+      // +「打开」确认）。原路径受保护 zip 走 openDocument 打不开、非受保护 s3p 直链
+      // 走外链 webview 白屏，都无出路。
+      if (this.isDownloadOnlyAttachment(sg.text, url)) {
+        this.handleBinaryUrlDownload(url, sg.text);
+        return;
+      }
+      // md/markdown 纯文本：同附件卡片——受保护链接（/api/f/）走站内 web-view 直接渲染
+      // （保住 ?ak=，见 utils/imProtectedTextLink.uts），外部 md 地址走 webview
+      // （网页/纯文本可读），都不下载
+      if (this.isMarkdownUrl(url)) {
+        if (openProtectedTextLink(url, sg.text)) {
+          return;
+        }
+        handleExternalLinkInWebview(url, sg.text);
+        return;
+      }
+      // 自己的文档类链接（pdf/docx/xlsx/pptx）：平台预览网关在 webview 里渲染（会
+      // 话文件页「预览」按钮同一条通路，实现见 utils/system.uts），受保护地址先换
+      // ak 直链——比「点了就落盘」更贴用户对「点链接」的预期；第三方域名的文档
+      // 网关跨域 fetch 不到，该函数返回 false，落到下面下载
+      if (openDocPreviewLinkPage(url, sg.text)) {
+        return;
+      }
+      // 明确的文件后缀（doc/xls/zip/mp4…，见 LINK_DOWNLOAD_EXTS）：同附件卡片直接
+      // 下载——doc/xls 老格式网关渲不了、zip/apk 无内容可看、音视频下载后交系统播放器。
+      // ★白名单口径：其余带点后缀（版本号 /v1.2.0、.php、.txt、.json…）仍是网页，
+      // 按网页打开，否则「点链接直接下载」（2026-10-29 反馈）
+      if (this.isDownloadableFileLinkUrl(url)) {
+        this.handleBinaryUrlDownload(url, sg.text);
+        return;
+      }
+      if (isAuthProtectedFileUrl(url)) {
+        // 可读纯文本（txt/log/json/csv/yaml…）：站内 web-view 直接开原地址，保留 ?ak=
+        // 短时签名（预览页 source=im 只接 pathname，会剥掉 query → 401）
+        if (openProtectedTextLink(url, sg.text)) {
+          return;
+        }
+        // 同附件点击：带 convId 跳预览页（URL 附 source=im，预览端只预览不调 share 接口）
+        openAuthProtectedLinkUrl(url, sg.text, this.view.session.convId.value).catch((_e: any | null) => {
+          uni.showToast({ title: t("Mobile.Message.loadFailed"), icon: "none" });
+        });
+        return;
+      }
+      handleExternalLinkInWebview(url, sg.text);
+      return;
+    }
+    this.view.messageActions.handleBubbleTap(msg);
+  }
+
+  /** 卡片跳转链接（actionUrl）点击：飞书式——应用内 webview 页直接加载原始链接。
+      web-view 里的页面若需登录，在 webview 里登录一次即可（cookie 留存，之后直达），
+      应用侧不代填任何登录态（站内页不认 _ticket，拼了也无用）。
+      受保护文件链接仍走「打开页面」预览流（webview/浏览器无 Bearer 打不开）。 */
+  handleCardLinkTap(msg: ImMsgRow): void {
+    if (this.view.gestures.rowPressFired || this.view.gestures.pageTapSwallowed() || this.view.messageActions.multiSwallow()) {
+      return;
+    }
+    let url = msg.cardActionUrl.trim();
+    if (url.length == 0) {
+      return;
+    }
+    const todoMark = "nuwax://todo?id=";
+    if (url.indexOf(todoMark) == 0) {
+      const todoId = url.substring(todoMark.length);
+      let todoDigits = true;
+      if (todoId.length == 0) {
+        todoDigits = false;
+      }
+      for (let i = 0; i < todoId.length; i++) {
+        const ch = todoId.charAt(i);
+        if (ch < "0" || ch > "9") {
+          todoDigits = false;
+          break;
+        }
+      }
+      if (todoDigits) {
+        uni.navigateTo({ url: "/pages/todo/todo-detail?id=" + todoId });
+      }
+      return;
+    }
+    // 消息体的 actionUrl 可能是站内相对路径（如 /repo/doc/xxx，PC 端渲染时才补域名），
+    // web-view 只能加载完整地址，不补全就是白屏（此前 iPhone 白屏的根因）
+    const base = getApiBaseUrl();
+    if (url.indexOf("/") == 0 && url.indexOf("//") != 0 && base.length > 0) {
+      url = base + url;
+    }
+    if (openNativeSpaceInviteLink(url)) return;
+    // 会议邀请链接：App 内直接进会（设了密码的先填密码），不开 webview
+    if (openNativeMeetingInviteLink(url)) return;
+    // 站内会话详情链接直接跳原生 agent-detail（Android/鸿蒙；与链接段点击同理由）
+    if (openNativeHomeChatLink(url)) {
+      return;
+    }
+    if (isAuthProtectedFileUrl(url)) {
+      openAuthProtectedLinkUrl(url).catch((_e: any | null) => {
+        uni.showToast({ title: t("Mobile.Message.loadFailed"), icon: "none" });
+      });
+      return;
+    }
+    if (!url.startsWith("https://") && !url.startsWith("http://")) {
+      // 非 http(s) 协议（mailto: 等）内嵌页加载不了，交外链逻辑兜底
+      handleExternalLinkInWebview(url, t("Mobile.Message.cardViewDetail"));
+      return;
+    }
+    uni.navigateTo({
+      url:
+        `/subpackages/pages/webview/webview?url=${encodeURIComponent(url)}`,
+    });
+  }
+
+  /** 纯链接文本点击：整条即链接，直接打开（微信交互）。rowPressFired 同链接附件：
+   *  长按拉面板后抬手补发的 click 必须吞掉，否则链接打开盖住面板。 */
+  handleLinkTextTap(msg: ImMsgRow): void {
+    if (this.view.gestures.rowPressFired || this.view.gestures.pageTapSwallowed() || this.view.messageActions.multiSwallow()) {
+      return;
+    }
+    if (this.view.presentation.isUrlMsg(msg)) {
+      const url = msg.bodyText.trim();
+      // 与富文本链接同路由：自己的 pdf/docx/xlsx/pptx 走预览网关，不落盘
+      if (openDocPreviewLinkPage(url, "")) {
+        return;
+      }
+      handleExternalLinkInWebview(url, "");
+    }
+  }
+}

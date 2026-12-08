@@ -1,24 +1,10 @@
+import { loadUtsClass, utsForPlatform } from "./runtimeHarness";
 import { readFileSync } from "node:fs";
 import { transformSync } from "esbuild";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-// 按平台执行真实 UTS 函数；原生播放器和页面栈由 mock 提供，不替代真机验证。
-function platformCode(source: string, platform: string): string {
-  const active = new Set(["APP", `APP-${platform.toUpperCase()}`]);
-  const stack = [true];
-  return source.split("\n").filter(line => {
-    const directive = line.match(/^\s*\/\/ #(ifdef|ifndef) (.+)$/);
-    if (directive) {
-      const matched = directive[2].split("||").some(name => active.has(name.trim()));
-      stack.push(stack[stack.length - 1] && (directive[1] == "ifdef" ? matched : !matched));
-      return false;
-    }
-    if (/^\s*\/\/ #endif/.test(line)) { stack.pop(); return false; }
-    return stack[stack.length - 1];
-  }).join("\n");
-}
-
 function harness(platform = "android", disabled = false) {
+  const platformFlag = `APP-${platform.toUpperCase()}`;
   const player = { requestFullScreen: vi.fn(), exitFullScreen: vi.fn(), play: vi.fn(), pause: vi.fn(), seek: vi.fn() };
   const style: Record<string, unknown> = { disableSwipeBack: disabled };
   const page = {
@@ -31,14 +17,11 @@ function harness(platform = "android", disabled = false) {
     getCurrentPages: () => [page],
     uni: { getElementById: vi.fn(() => player), navigateTo: vi.fn(), navigateBack: vi.fn() },
   };
-  const source = platformCode(readFileSync("utils/chatVideoControl.uts", "utf8"), platform)
-    .replace(/^import .+;$/gm, "").replace(/\bexport /g, "");
-  const js = transformSync(source, { loader: "ts" }).code;
   const confirmedControlsState = ["ios", "harmony"].includes(platform) ? ",confirmedChatVideoControlsPlayerId,fullscreenChatVideoHiddenBarPlayerId" : "";
-  const control = new Function("scope", `with(scope){${js};return {
+  const control = loadUtsClass("utils/chatVideoControl.uts", `({
     beginChatVideoFullscreen,confirmChatVideoFullscreen,setChatVideoFullscreen,isChatVideoFullscreen,
     exitChatVideoFullscreenOnBack,startChatVideoBackSwipe,finishChatVideoBackSwipe${confirmedControlsState}
-  };}`)(scope);
+  })`, scope, platformFlag);
   Object.assign(scope, control, {
     fullscreenRequestPending: false, barDisposed: false,
     props: { playerId: "chatVideoPlayer-42" },
@@ -50,13 +33,16 @@ function harness(platform = "android", disabled = false) {
   });
   const bar = readFileSync("components/chat-video-bar/chat-video-bar.uvue", "utf8");
   const toggleBody = bar.slice(bar.indexOf("  async function toggleFullscreen("), bar.indexOf("  function clampedRatio("));
-  const platformToggle = platformCode(toggleBody, platform);
+  const platformToggle = utsForPlatform(toggleBody, platformFlag);
   const toggle = new Function("scope", `with(scope){${transformSync(platformToggle, { loader: "ts" }).code};return toggleFullscreen;}`)(scope);
-  const chatView = readFileSync("pages/message/components/chat-view.uvue", "utf8");
-  const componentBack = chatView.slice(chatView.indexOf("  function onPageBackPress("), chatView.indexOf("  function onPageUnload("));
-  const handleBack = new Function("scope", `with(scope){${transformSync(componentBack, { loader: "ts" }).code};return onPageBackPress;}`)({
-    ...control, closePullEntryDialog: () => false,
-  });
+  const Session = loadUtsClass("pages/message/components/chat-view-runtime/chat-session.uts", "ChatSession", {
+    ...control,
+    ref: (value: unknown) => ({ value }),
+    computed: (read: () => unknown) => ({ get value() { return read(); } }),
+    getImSessionStamp: () => "test-account",
+  }, platformFlag);
+  const session = new Session({ gestures: { closePullEntryDialog: () => false } });
+  const handleBack = session.onPageBackPress.bind(session);
   const chat = readFileSync("pages/message/chat.uvue", "utf8");
   const backStart = chat.indexOf("  onBackPress(");
   const backBody = chat.slice(backStart, chat.indexOf("\n  });", backStart) + 6);

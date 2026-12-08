@@ -300,3 +300,22 @@ it("keeps image loading animation ticks out of the chat page render", () => {
   expect(chat).toContain('<chat-staged-spinner v-if="att.loaded != true" :size="22" />');
   expect(chat).not.toContain("imgSpinDeg");
 });
+
+it("loads an older page after one downward pull starting at the message boundary", () => {
+  const load = vi.fn();
+  execute(`
+    let historyPullFromTop = true;
+    ${body(chat, "handleBodyTouchEnd")}
+    const event = { changedTouches: [{ screenX: 20, screenY: 120 }] };
+    handleBodyTouchEnd(event);
+    handleBodyTouchEnd(event);
+  `, {
+    stagePointX: (value: number) => value,
+    stagePointY: (value: number) => value,
+    pageTouchStartX: 20,
+    pageTouchStartY: 70,
+    handleLoadOlder: load,
+    handlePageTouchEnd() {},
+  });
+  expect(load).toHaveBeenCalledTimes(1);
+});

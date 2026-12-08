@@ -26,10 +26,24 @@ func icon(_ name: String, _ c: CGContext) {
         c.addCurve(to: CGPoint(x: 18, y: 12), control1: CGPoint(x: 6, y: 20), control2: CGPoint(x: 18, y: 20))
         c.addLine(to: CGPoint(x: 18, y: 10)); c.strokePath()
         line(c, 12, 18, 12, 21); line(c, 9, 21, 15, 21)
-    case "speaker", "speaker-off":
+    case "speaker", "speaker-off", "speaker-muted":
         path(c, [CGPoint(x: 11, y: 4), CGPoint(x: 6, y: 8), CGPoint(x: 3, y: 8), CGPoint(x: 3, y: 16), CGPoint(x: 6, y: 16), CGPoint(x: 11, y: 20), CGPoint(x: 11, y: 4)])
+        if name == "speaker-muted" {
+            line(c, 16, 9, 22, 15); line(c, 22, 9, 16, 15)
+            break
+        }
         c.move(to: CGPoint(x: 15, y: 8)); c.addCurve(to: CGPoint(x: 15, y: 16), control1: CGPoint(x: 18, y: 10), control2: CGPoint(x: 18, y: 14)); c.strokePath()
         c.move(to: CGPoint(x: 18, y: 4.5)); c.addCurve(to: CGPoint(x: 18, y: 19.5), control1: CGPoint(x: 23, y: 8), control2: CGPoint(x: 23, y: 16)); c.strokePath()
+    case "ear":
+        c.move(to: CGPoint(x: 5, y: 10))
+        c.addCurve(to: CGPoint(x: 19, y: 9), control1: CGPoint(x: 4, y: 0), control2: CGPoint(x: 19, y: 0))
+        c.addCurve(to: CGPoint(x: 15, y: 16), control1: CGPoint(x: 19, y: 13), control2: CGPoint(x: 16, y: 13))
+        c.addCurve(to: CGPoint(x: 10, y: 21), control1: CGPoint(x: 14, y: 19), control2: CGPoint(x: 14, y: 21))
+        c.addCurve(to: CGPoint(x: 6, y: 18), control1: CGPoint(x: 8, y: 21), control2: CGPoint(x: 6, y: 20)); c.strokePath()
+        c.move(to: CGPoint(x: 9, y: 10))
+        c.addCurve(to: CGPoint(x: 15, y: 9), control1: CGPoint(x: 8, y: 5), control2: CGPoint(x: 15, y: 5))
+        c.addCurve(to: CGPoint(x: 12, y: 12), control1: CGPoint(x: 15, y: 11), control2: CGPoint(x: 13, y: 11))
+        c.addLine(to: CGPoint(x: 11, y: 15)); c.strokePath()
     case "video", "video-off":
         rounded(c, CGRect(x: 2.5, y: 6, width: 13, height: 12), 2.5)
         path(c, [CGPoint(x: 15.5, y: 10), CGPoint(x: 21.5, y: 6.5), CGPoint(x: 21.5, y: 17.5), CGPoint(x: 15.5, y: 14)])
@@ -64,8 +78,13 @@ func icon(_ name: String, _ c: CGContext) {
     }
 }
 
-for name in ["microphone", "microphone-off", "speaker", "speaker-off", "earpiece", "video", "video-off", "switch-camera", "minimize", "hangup", "phone", "close"] {
+// Optional icon names allow adding assets without rewriting existing shared resources.
+let requested = Set(CommandLine.arguments.dropFirst())
+for name in ["microphone", "microphone-off", "speaker", "speaker-off", "earpiece", "ear", "speaker-muted", "video", "video-off", "switch-camera", "minimize", "hangup", "phone", "close"] {
+    if !requested.isEmpty && !requested.contains(name) { continue }
+    let meetingOnly = name == "ear" || name == "speaker-muted"
     for (variant, color) in [("white", NSColor.white), ("ink", NSColor(calibratedRed: 0.12, green: 0.16, blue: 0.15, alpha: 1))] {
+        if meetingOnly && variant == "white" { continue }
         let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 96, pixelsHigh: 96, bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
         let graphics = NSGraphicsContext(bitmapImageRep: bitmap)!
         let context = graphics.cgContext

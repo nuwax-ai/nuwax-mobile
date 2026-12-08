@@ -1,10 +1,38 @@
 import { readFileSync } from "node:fs";
 import { transformSync } from "esbuild";
 
-export function loadUtsClass(path: string, className: string, scope: Record<string, unknown>) {
+export function utsForPlatform(source: string, platform: string): string {
+  const flags = new Set([platform]);
+  if (platform.startsWith("APP-")) flags.add("APP");
+  if (platform === "H5") flags.add("WEB");
+  const active = [true];
+  return source.split("\n").filter((line) => {
+    const directive = line.match(/^\s*\/\/\s*#(ifdef|ifndef|endif)\s*(.*)$/);
+    if (!directive) return active.at(-1);
+    const [, kind, condition] = directive;
+    if (kind === "endif") {
+      active.pop();
+    } else {
+      const matches = condition.split("||").some((flag) => flags.has(flag.trim()));
+      active.push(Boolean(active.at(-1)) && (kind === "ifdef" ? matches : !matches));
+    }
+    return false;
+  }).join("\n");
+}
+
+export function loadUtsClass(path: string, className: string, scope: Record<string, unknown>, platform?: string) {
   const source = readFileSync(path, "utf8")
     .replace(/^import[\s\S]*?from\s+["'][^"']+["'];\s*$/gm, "")
     .replace(/^export /gm, "");
-  const code = transformSync(source, { loader: "ts" }).code;
+  const code = transformSync(platform ? utsForPlatform(source, platform) : source, { loader: "ts" }).code;
   return new Function(...Object.keys(scope), `${code}; return ${className};`)(...Object.values(scope));
 }
+
+export const chatTimelineImports = {
+  ...loadUtsClass("utils/im/rowWindow.uts", "({ ImRowOffsets, ImRowSlots, ImRowWindow })", {}),
+  computed: (read: () => unknown) => ({ get value() { return read(); } }),
+  ref: (value: unknown) => ({ value }),
+  uni: { getWindowInfo: () => ({ windowHeight: 800 }) },
+  ChatPerformance: class {},
+  createImWorkSampler: () => () => {},
+};

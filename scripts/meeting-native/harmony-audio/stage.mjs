@@ -10,6 +10,7 @@ const hooks = [
   '    MeetingNativeAudio.nativeStart = HarmonyMeetingAudio.start',
   '    MeetingNativeAudio.nativeStop = HarmonyMeetingAudio.stop',
   '    MeetingNativeAudio.nativeMute = HarmonyMeetingAudio.mute',
+  '    MeetingNativeAudio.nativeRemoteAudioMute = HarmonyMeetingAudio.setRemoteAudioMuted',
   '    VoipBridge.nativeVoiceStart = HarmonyNativeVoice.start',
   '    VoipBridge.nativeVoiceStop = HarmonyNativeVoice.stop',
   '    VoipBridge.nativeVoiceMute = HarmonyNativeVoice.mute',

@@ -1,14 +1,16 @@
 import { readFileSync } from "node:fs";
 import { transformSync } from "esbuild";
 import { afterEach, expect, it, vi } from "vitest";
+import { loadUtsClass } from "../im/runtimeHarness";
 
 const shell = readFileSync("pages/message/chat.uvue", "utf8");
 const tabs = readFileSync("components/main-tab-content/main-tab-content.uvue", "utf8");
 const chat = readFileSync("pages/message/components/chat-view.uvue", "utf8");
+const timeline = readFileSync("pages/message/components/chat-view-runtime/chat-timeline.uts", "utf8");
 const messageList = readFileSync("pages/message/message-content.uvue", "utf8");
 
 function body(source: string, name: string): string {
-  const start = source.indexOf(`  function ${name}(`);
+  const start = source.search(new RegExp(`^  (?:(?:private|async|function) )*${name}\\(`, "m"));
   if (start < 0) throw new Error(`Missing ${name}`);
   return source.slice(start, source.indexOf("\n  }", start) + 4);
 }
@@ -249,26 +251,32 @@ it("clears page-owned timers and aborts video downloads even when native abort g
   const abort = vi.fn();
   const onProgressUpdate = vi.fn();
   const downloadFile = vi.fn(() => ({ abort, onProgressUpdate }));
-  const source = ["scheduleChatUiTimeout", "cancelChatUiTimeouts", "fetchChatVideoProtectedUrl", "releaseChatVideos"]
-    .map((name) => body(chat, name)).join("\n");
-  const api = execute(`
-    let disposed = false;
-    const chatUiTimeouts = new Set<number>(), chatVideoDownloads = new Set<() => void>();
-    const chatVideoUrls = new Set<string>(), chatVideoResolved = new Map(), chatVideoRequests = new Map(), videoRetryIds = new Set<string>();
-    function isChatCurrent() { return !disposed; }
-    ${source}
-    return { scheduleChatUiTimeout, fetchChatVideoProtectedUrl, dispose: () => {
-      disposed = true;
-      cancelChatUiTimeouts();
-      releaseChatVideos();
-    } };
-  `, { uni: { downloadFile }, resolveAuthProtectedFileFetchUrl: (url: string) => url, buildAuthProtectedFileHeaders: () => ({}) });
+  const scope = {
+    ref: (value: unknown) => ({ value }),
+    computed: (read: () => unknown) => ({ get value() { return read(); } }),
+    getImSessionStamp: () => "test-account",
+    chatVideoFullscreen: { value: false }, ChatAudioPlayback: class {},
+    createImWorkSampler: () => vi.fn(),
+    uni: { downloadFile }, resolveAuthProtectedFileFetchUrl: (url: string) => url,
+    buildAuthProtectedFileHeaders: () => ({}), releaseDisplayImageUrl: vi.fn(),
+  };
+  const Session = loadUtsClass("pages/message/components/chat-view-runtime/chat-session.uts", "ChatSession", scope, "APP-ANDROID");
+  const Media = loadUtsClass("pages/message/components/chat-view-runtime/chat-media.uts", "ChatMedia", scope, "APP-ANDROID");
+  const view = { session: null as any, timeline: { historyDiagnostics: { listInstance: "test" } } };
+  const session = new Session(view);
+  view.session = session;
+  const media = new Media(view);
+  const dispose = () => {
+    session.pageDisposed = true;
+    session.cancelChatUiTimeouts();
+    media.releaseChatVideos();
+  };
   const task = vi.fn();
   const progress = vi.fn();
-  api.scheduleChatUiTimeout(task, 6000);
-  const result = expect(api.fetchChatVideoProtectedUrl("https://example.test/video", progress)).rejects.toThrow("chat closed");
-  api.dispose();
-  api.dispose();
+  session.scheduleChatUiTimeout(task, 6000);
+  const result = expect(media.fetchChatVideoProtectedUrl("https://example.test/video", progress)).rejects.toThrow("chat closed");
+  dispose();
+  dispose();
   const emitProgress = onProgressUpdate.mock.calls[0] as unknown as [(value: { progress: number }) => void];
   emitProgress[0]({ progress: 80 });
   vi.runAllTimers();
@@ -279,17 +287,17 @@ it("clears page-owned timers and aborts video downloads even when native abort g
 });
 
 it("keeps message scans out of repeated chat scroll position probes", () => {
-  const probe = body(chat, "checkJumpLatest");
+  const probe = body(timeline, "checkJumpLatest");
   expect(probe).toContain("markNewMsgTipSeen()");
   expect(probe).toContain("refreshNewMsgTipCount()");
-  expect(body(chat, "maxSeq")).toContain("return latestMessageSeq.value");
-  expect(body(chat, "refreshNewMsgTipCount")).toContain("newMsgTipCount = unreadTipCount.value");
-  expect(body(chat, "maxSeq")).not.toContain("messages.value");
-  expect(body(chat, "refreshNewMsgTipCount")).not.toContain("messages.value");
+  expect(body(timeline, "maxSeq")).toContain("return this.latestMessageSeq.value");
+  expect(body(timeline, "refreshNewMsgTipCount")).toContain("newMsgTipCount = this.unreadTipCount.value");
+  expect(body(timeline, "maxSeq")).not.toContain("messages.value");
+  expect(body(timeline, "refreshNewMsgTipCount")).not.toContain("messages.value");
 });
 
 it("updates measured chat height without rebuilding the message index", () => {
-  const measure = body(chat, "measureChatWindow");
+  const measure = body(timeline, "measureChatWindow");
   expect(measure).toContain("chatRowOffsets.setHeight(entry.index, height)");
   expect(measure).not.toContain("syncChatWindowRows");
   expect(measure).not.toContain("messages.value");
@@ -303,19 +311,19 @@ it("keeps image loading animation ticks out of the chat page render", () => {
 
 it("loads an older page after one downward pull starting at the message boundary", () => {
   const load = vi.fn();
-  execute(`
-    let historyPullFromTop = true;
-    ${body(chat, "handleBodyTouchEnd")}
-    const event = { changedTouches: [{ screenX: 20, screenY: 120 }] };
-    handleBodyTouchEnd(event);
-    handleBodyTouchEnd(event);
-  `, {
-    stagePointX: (value: number) => value,
-    stagePointY: (value: number) => value,
-    pageTouchStartX: 20,
-    pageTouchStartY: 70,
-    handleLoadOlder: load,
-    handlePageTouchEnd() {},
+  const Gestures = loadUtsClass("pages/message/components/chat-view-runtime/chat-gestures.uts", "ChatGestures", {
+    ref: (value: unknown) => ({ value }),
+    resetChatSwipeClickGuard: vi.fn(),
+    startChatVideoBackSwipe: vi.fn(),
+  }, "APP-ANDROID");
+  const gestures = new Gestures({
+    timeline: { shouldPullHistoryFromTop: () => true, handleLoadOlder: load },
+    keyboard: { dismissInputLift() {} },
   });
+  gestures.handlePageTouchEnd = vi.fn();
+  gestures.handleBodyTouchStart({ touches: [{ screenX: 20, screenY: 70 }] });
+  const event = { changedTouches: [{ screenX: 20, screenY: 120 }] };
+  gestures.handleBodyTouchEnd(event);
+  gestures.handleBodyTouchEnd(event);
   expect(load).toHaveBeenCalledTimes(1);
 });

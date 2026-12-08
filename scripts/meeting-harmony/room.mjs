@@ -57,6 +57,7 @@ export function createMeetingMedia(post, render) {
       share?.track && !share.isMuted ? { participant: shared, track: share.track } : undefined,
       audioPublications.flatMap((publication) => publication.track ? [publication.track] : []),
       awaitingCapture ? session.share : undefined,
+      session.remoteAudioMuted === true,
     );
     post({
       type: 'state', id: session.id, connection: room.state,
@@ -96,7 +97,7 @@ export function createMeetingMedia(post, render) {
 
   async function connect(command) {
     void disconnect();
-    const session = { id: command.id, room: new Room({ adaptiveStream: true, dynacast: true }), operations: Promise.resolve() };
+    const session = { id: command.id, room: new Room({ adaptiveStream: true, dynacast: true }), operations: Promise.resolve(), remoteAudioMuted: false };
     current = session;
     const { room } = session;
     const refresh = () => update(session);
@@ -220,6 +221,11 @@ export function createMeetingMedia(post, render) {
       if (!session.share) {
         session.share = { id: session.id, shareId: command.shareId, label: command.text, cancel: command.name };
       }
+      update(session);
+      return;
+    }
+    if (command.type === 'remoteAudio') {
+      session.remoteAudioMuted = command.on === true;
       update(session);
       return;
     }
@@ -438,7 +444,7 @@ function mount() {
     initial.hidden = true;
   }
 
-  function render(nextCameras, nextShared, audio, request) {
+  function render(nextCameras, nextShared, audio, request, remoteAudioMuted = false) {
     cameras = nextCameras;
     shared = nextShared;
     if (!shared) fullscreen = false;
@@ -460,6 +466,7 @@ function mount() {
         const media = document.createElement(participant ? 'video' : 'audio');
         media.autoplay = true;
         media.playsInline = true;
+        if (!participant) media.muted = remoteAudioMuted;
         media.classList.toggle('screen-share', track.source === Track.Source.ScreenShare);
         media.classList.toggle('desktop-camera', participant &&
           meetingVideoUsesContain(participant.identity, track.source));
@@ -484,6 +491,10 @@ function mount() {
     cameras.forEach(({ participant, track }) => attach(track, grid, participant));
     if (shared) attach(shared.track, share, shared.participant);
     audio.forEach((track) => attach(track, stage, undefined));
+    for (const track of audio) {
+      const node = tracks.get(track);
+      if (node) node.media.muted = remoteAudioMuted;
+    }
     renderLayout();
   }
 

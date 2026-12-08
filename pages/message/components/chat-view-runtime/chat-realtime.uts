@@ -1,0 +1,852 @@
+import { createImWorkSampler } from "@/utils/diagnostics/imWork";
+import { ref } from "vue";
+import { ImMsgRow } from "../chat-view-model/message-types";
+import { mergeRowAgentDetail, readBool, readNumber, readString } from "../chat-view-model/message-record";
+import { ChatReadReporter } from "../chat-view-model/read-reporter";
+import { SUCCESS_CODE } from "@/constants/codes.constants";
+import { apiImReadStatus } from "@/servers/im";
+import { onChatCustomLinkEvent } from "@/utils/im/chatTabsStore";
+import { apiResCode, apiResData } from "@/utils/apiResponse";
+import { getImSessionStamp } from "@/utils/im/imSessionScope";
+import { ImAgentStatusItem, IM_AGENT_STATUS_DONE, IM_AGENT_STATUS_PROCESSING, aggregateAgentStatus, parseAgentStatusObject } from "@/utils/im/imAgentStatus";
+import type { ChatViewRuntime } from "./chat-view-runtime";
+import { t } from "./chat-text";
+
+// ===== 已读状态（我发的消息：群=计数圆点可点，单聊=已读圆点不可点） =====
+export class ImReadInfo {
+  msgId: string = "";
+  readCount: number = 0;
+  eligibleCount: number = 0;
+  readAll: boolean = false;
+}
+
+/** 当前会话的实时事件、已读状态和智能体处理状态。 */
+export class ChatRealtime {
+  private readonly view: ChatViewRuntime;
+
+  constructor(view: ChatViewRuntime) {
+    this.view = view;
+    this.sampleChatMarks = createImWorkSampler("/pages/message/chat", "chat_agent_marks", view.timeline.historyDiagnostics.listInstance);
+    this.sampleChatReadStatus = createImWorkSampler("/pages/message/chat", "chat_read_status", view.timeline.historyDiagnostics.listInstance);
+  }
+
+  private readonly readInfos = ref<ImReadInfo[]>([]);
+  private readonly sampleChatMarks: (stage: string, rows: number, infos: number, timers: number) => void;
+  private readonly sampleChatReadStatus: (stage: string, rows: number, received: number, infos: number) => void;
+
+  readInfoCount(): number {
+    return this.readInfos.value.length;
+  }
+
+  /**
+   * 已读数据「版本号」。★App-Android 的模板绑定不穿透方法体收集依赖：模板里
+   * readInfoOf(msg) 这类方法调用绑定，重算时机只看表达式直接读到的响应式数据，
+   * 方法内部读 readInfos 不算数——数据已更新、icon 停旧值（2026-09-29 Android 群
+   * 已读不实时实锤，push/splice 均不触发；web 端 Vue3 深代理无此问题）。修法：
+   * 绑定表达式把本 ref 作尾参显式传入（模板自动解包读值 → 建立依赖），
+   * readInfos 每次变更后 bump 一次，触发全部已读绑定重算。
+   */
+  readonly readInfoTick = ref<number>(0);
+
+  /** readInfos 变更统一收口：bump 版本号（见 readInfoTick 注释）。 */
+  private bumpReadInfoTick(): void {
+    this.readInfoTick.value = this.readInfoTick.value + 1;
+  }
+
+  /** 已读计数请求序号（旧响应晚归丢弃，防竞态覆盖新数据）。 */
+  readStatusSeq = 0;
+
+  // ===== 已读状态（read-status 批量查询，只查自己发的消息） =====
+  private findReadInfo(msgId: string): ImReadInfo | null {
+    // Android 端对 ref 数组的 push/splice 可能不会让 computed Map 失效；
+    // 直接读取当前数组，配合模板尾参 readInfoTick 保证新消息拿到最新已读值。
+    const infos = this.readInfos.value;
+    for (let i = 0; i < infos.length; i++) {
+      if (infos[i].msgId == msgId) {
+        return infos[i];
+      }
+    }
+    return null;
+  }
+
+  /** 按 msgId 对齐合并（结果可能少于请求——别人的消息静默消失，顺序不保证，勿按下标）。
+   *  ★已有条目用 splice 整体替换、绝不就地改属性：App-Android 对 UTS class 实例的
+   *  属性赋值不触发视图更新（web 端靠 ref 深代理才有响应）——2026-09-29 Android 群
+   *  已读不更新实锤：merge 已拿到 readCount=1、icon 停旧值；push/ splice 数组变异
+   *  才触发重渲染（同 messages.value 的 replaceByClientMsgId 口径）。
+   *  ★★但数组变异只救「直接属性绑定」——已读 icon 的模板绑定是方法调用，App-Android
+   *  连数组变异都不触发（同日实锤），变更后必须再 bumpReadInfoTick()（见 readInfoTick
+   *  声明处注释），否则数据换新、视图照旧冻结。 */
+  private mergeReadInfo(obj: UTSJSONObject): void {
+    const msgId = readString(obj, "msgId");
+    if (msgId.length == 0) {
+      return;
+    }
+    const readCount = readNumber(obj, "readCount", 0);
+    const eligibleCount = readNumber(obj, "eligibleCount", 0);
+    const readAll = readBool(obj, "readAll");
+    const infos = this.readInfos.value;
+    for (let i = 0; i < infos.length; i++) {
+      if (infos[i].msgId == msgId) {
+        // ★单调护栏（2026-10-26 智能体单聊已读态丢失实锤）：发送确认直调的 read-status
+        // 查询在途时，WS 4001 水位帧可先把 readAll 置真（绿点/思考转钟出现），该响应带着
+        // 「服务端尚未聚合」的 readAll=false 晚归且请求序号仍最新——readStatusSeq 只防
+        // 请求间乱序，防不住 WS 先真/HTTP 后假。已读在服务端只前进不回退（4001 分支本就
+        // 单调 max），此处同口径：readAll 只真化、readCount/eligibleCount 只取更大，
+        // 晚到的旧值作废。
+        const old = infos[i];
+        const updated = new ImReadInfo();
+        updated.msgId = msgId;
+        updated.readCount = old.readCount < readCount ? readCount : old.readCount;
+        updated.eligibleCount = old.eligibleCount < eligibleCount ? eligibleCount : old.eligibleCount;
+        updated.readAll = old.readAll || readAll;
+        infos.splice(i, 1, updated);
+        this.bumpReadInfoTick();
+        return;
+      }
+    }
+    const info = new ImReadInfo();
+    info.msgId = msgId;
+    info.readCount = readCount;
+    info.eligibleCount = eligibleCount;
+    info.readAll = readAll;
+    this.readInfos.value.push(info);
+    this.bumpReadInfoTick();
+  }
+
+  /**
+   * 该行是否渲染已读 icon：仅我发的、已确认、未撤回的正式消息；
+   * 群聊关闭「已读回执」后不展示（单聊无此开关）。★「没查到」≠「未读」——
+   * 无数据不渲染 icon（宁缺勿错），别拿 0/0 误导用户。
+   * ★尾参 _tick（模板传 readInfoTick，脚本调用传 0，函数体不用）：只为让模板
+   * 绑定表达式直接读响应式 ref 建立依赖，见 readInfoTick 声明处注释。
+   */
+  readInfoOf(msg: ImMsgRow, _tick: number): ImReadInfo | null {
+    if (this.view.presentation.isMine(msg) != true || msg.status != 1 || msg.revoked || this.view.presentation.isConfirmedRow(msg) != true) {
+      return null;
+    }
+    if (this.view.session.isGroupLike.value && this.view.session.readReceiptOn.value != true) {
+      return null;
+    }
+    return this.findReadInfo(msg.msgId);
+  }
+
+  /** 仅模板用：圆点实心判定（群=readAll；单聊同一语义，对方已读即 readAll）。 */
+  readAllOf(msg: ImMsgRow, _tick: number): boolean {
+    const info = this.readInfoOf(msg, 0);
+    return info != null && info.readAll;
+  }
+
+  /** 仅模板用：已读人数（单聊已读判定 readCount >= 1）。 */
+  readCountOf(msg: ImMsgRow, _tick: number): number {
+    const info = this.readInfoOf(msg, 0);
+    return info == null ? 0 : info.readCount;
+  }
+
+  /** 仅模板用：已读扇形度数（0~360，扇形面积=已读占比动态计算）。 */
+  private readPieDegOf(msg: ImMsgRow, _tick: number): number {
+    const info = this.readInfoOf(msg, 0);
+    if (info == null || info.eligibleCount <= 0) {
+      return 0;
+    }
+    const deg = Math.floor((360 * info.readCount) / info.eligibleCount);
+    if (deg < 0) {
+      return 0;
+    }
+    return deg > 360 ? 360 : deg;
+  }
+
+  /** 仅模板用：绿勾显隐（readAll 翻转走 :style——结构性 v-if 创建后不重估，见模板 ★★ 注）。 */
+  readTickStyleOf(msg: ImMsgRow, _tick: number): string {
+    const info = this.readInfoOf(msg, 0);
+    return info != null && info.readAll ? "opacity: 1;" : "opacity: 0;";
+  }
+
+  /** 仅模板用：右半扇形样式（0~180° 顺时针，>180 固定满半）。deg=0 时填充盘几何上藏于
+   * 遮罩外本就不可见，无数据/readAll 再显式 opacity 兜底（原 v-if 门控已拆，见模板 ★★ 注）。 */
+  private pieStyle(opacity: string, deg: number): UTSJSONObject {
+    const style = new UTSJSONObject();
+    style["opacity"] = opacity;
+    style["transform"] = `rotate(${deg}deg)`;
+    return style;
+  }
+
+  pieRightStyleOf(msg: ImMsgRow, _tick: number): UTSJSONObject {
+    const info = this.readInfoOf(msg, 0);
+    if (info == null || info.readAll) {
+      return this.pieStyle("0", 0);
+    }
+    const deg = this.readPieDegOf(msg, 0);
+    if (deg <= 0) {
+      return this.pieStyle("0", 0);
+    }
+    const rot = deg > 180 ? 180 : deg;
+    return this.pieStyle("1", rot);
+  }
+
+  /** 仅模板用：左半扇形样式（180° 起续转补足）；未过半/无数据/readAll 一律隐藏。 */
+  pieLeftStyleOf(msg: ImMsgRow, _tick: number): UTSJSONObject {
+    const info = this.readInfoOf(msg, 0);
+    if (info == null || info.readAll) {
+      return this.pieStyle("0", 0);
+    }
+    const deg = this.readPieDegOf(msg, 0);
+    if (deg <= 180) {
+      return this.pieStyle("0", 0);
+    }
+    return this.pieStyle("1", deg - 180);
+  }
+
+  /** 仅模板用：群聊点击已读计数 → 「消息阅读状态」页（单聊圆点不可点）。 */
+  handleReadTap(msg: ImMsgRow): void {
+    if (this.view.gestures.pageTapSwallowed()) {
+      return;
+    }
+    const info = this.readInfoOf(msg, 0);
+    if (info == null || this.view.session.isGroupLike.value != true || this.view.session.convId.value.length == 0) {
+      return;
+    }
+    uni.navigateTo({
+      url:
+        `/subpackages/pages/im-msg-read-status/im-msg-read-status?convId=${this.view.session.convId.value}` +
+        `&msgId=${msg.msgId}&seq=${msg.seq}` +
+        `&readCount=${info.readCount}&eligibleCount=${info.eligibleCount}`,
+    });
+  }
+
+  /** 仅模板用：点智能体失败红圈 → 弹窗展示失败原因（PC 端走 title 的移动端对齐；
+   *  toast 有行数上限会截断长原因，用 modal 保完整）。
+   *  守卫与 handleReadTap 同款（状态列小 icon 先例）：只查滑动吞击，不查
+   *  rowPressFired——本元素不绑长按三件套，不会产生长按抬手补发 click。
+   *  原因不落行字段，点击时重跑聚合（HUNG 投影 failReason 恒空 → 超时文案兜底）。 */
+  handleAgentFailTap(msg: ImMsgRow): void {
+    if (this.view.gestures.pageTapSwallowed()) {
+      return;
+    }
+    const view = aggregateAgentStatus(msg.agentDetail, Date.now(), msg.sendTime);
+    const reason = view.failReason;
+    uni.showModal({
+      title: t("Mobile.Message.agentProcessFailed"),
+      content:
+        reason.length > 0
+          ? reason
+          : view.failCode == "HUNG"
+            ? t("Mobile.Message.agentProcessHung")
+            : "",
+      showCancel: false,
+      confirmText: t("Mobile.Common.ok"),
+    });
+  }
+
+  /**
+   * 单聊智能体合成标记重算（用户拍板 2026-10-26：绿点出现=已读=智能体开始思考）。
+   * 后端 3006 要等智能体首条回复才推「处理中」（非流式智能体≈思考结束），思考期转钟
+   * 等不来帧，只能客户端合成：智能体单聊（isAgentP2p）里我发的行、agentStatus<=1
+   * （无真实处理中/终态）时——已读且对端尚无 seq≥本行的回复 ⇒ 1=思考转钟；已读且已有
+   * ⇒ 2=完成蓝勾；其余 0（未读灰环；人-人单聊恒 0=已读绿点照旧）。真实 2/3/4 帧经
+   * agentStatus 压过合成态，本函数遇 agentStatus>1 即清零。
+   * ★纯行字段写入（模板零新增顶层引用——render lambda 255 参数硬限），行内字段变更须
+   * 伴随 messages 整表重赋值/scheduleChatMediaRefresh 才上屏；anyAgentProcessing 扫
+   * agentP2pMark==1 驱动转钟定时器。调用点：已读合并（查询/READ_NOTIFY）、回复落地、
+   * 3006 帧合并、窗口重建（merge/reset/settle）、智能体判定齐料后。
+   */
+  recomputeAgentP2pMarks(): void {
+    const rows = this.view.timeline.messages.value;
+    this.sampleChatMarks(this.view.timeline.chatWorkStage(), rows.length,
+      this.readInfos.value.length, this.view.session.chatUiTimerCount());
+    if (this.view.session.isAgentP2p.value != true || this.view.session.isGroupLike.value == true) {
+      for (let i = 0; i < rows.length; i++) {
+        if (rows[i].agentP2pMark != 0) {
+          rows[i].agentP2pMark = 0;
+        }
+      }
+      return;
+    }
+    // 对端最新已确认回复 seq（合成分界：思考中=尚无对端回复落在本行之后）
+    let peerMaxSeq = 0;
+    for (let i = 0; i < rows.length; i++) {
+      const r = rows[i];
+      if (this.view.presentation.isMine(r) != true && r.seq > peerMaxSeq) {
+        peerMaxSeq = r.seq;
+      }
+    }
+    const infos = this.readInfos.value;
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i];
+      if (this.view.presentation.isMine(row) != true || row.status != 1 || row.revoked || this.view.presentation.isConfirmedRow(row) != true || row.agentStatus > 1) {
+        row.agentP2pMark = 0;
+        continue;
+      }
+      let read = false;
+      for (let j = 0; j < infos.length; j++) {
+        if (infos[j].msgId == row.msgId) {
+          read = infos[j].readAll || infos[j].readCount > 0;
+          break;
+        }
+      }
+      if (read != true) {
+        row.agentP2pMark = 0;
+        continue;
+      }
+      row.agentP2pMark = row.seq > peerMaxSeq ? 1 : 2;
+    }
+  }
+
+  /**
+   * 批量刷新我发消息的已读计数（msgIds ≤200/批，超限服务端直接抛错不截断）：
+   * 只查「无缓存 || 未 readAll」的增量集，按 seq 降序取最新 200——更早的行不渲染
+   * icon（见 readInfoOf 注释），不做多批循环；请求序号防旧响应覆盖新数据。
+   */
+  async refreshReadStatus(): Promise<void> {
+    if (!this.view.session.isChatActive()) return;
+    if (this.view.session.convId.value.length == 0 || this.view.session.myUserId.value.length == 0 || this.view.timeline.messages.value.length == 0) {
+      return;
+    }
+    const candidates: ImMsgRow[] = [];
+    const rows = this.view.timeline.messages.value;
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i];
+      if (this.view.presentation.isMine(row) != true || row.status != 1 || row.revoked || this.view.presentation.isConfirmedRow(row) != true) {
+        continue;
+      }
+      if (this.view.session.isGroupLike.value && this.view.session.readReceiptOn.value != true) {
+        continue;
+      }
+      const cached = this.findReadInfo(row.msgId);
+      if (cached != null && cached.readAll) {
+        continue;
+      }
+      candidates.push(row);
+    }
+    if (candidates.length == 0) {
+      return;
+    }
+    // rows 本身按时间升序：从尾部往前取即 seq 降序的最新 200 条
+    const picked: string[] = [];
+    for (let i = candidates.length - 1; i >= 0 && picked.length < 200; i--) {
+      picked.push(candidates[i].msgId);
+    }
+    const seq = ++this.readStatusSeq;
+    try {
+      const res = await apiImReadStatus(this.view.session.convId.value, picked);
+      if (!this.view.session.isChatCurrent()) return;
+      if (!this.view.session.isChatCurrent() || seq != this.readStatusSeq) {
+        return;
+      }
+      if (apiResCode(res) == SUCCESS_CODE) {
+        const dataRaw = apiResData<any>(res);
+        const arr = dataRaw != null ? (dataRaw as UTSJSONObject[]) : null;
+        if (arr != null) {
+          this.sampleChatReadStatus(this.view.timeline.chatWorkStage(), rows.length, arr.length, this.readInfos.value.length);
+          for (let i = 0; i < arr.length; i++) {
+            this.mergeReadInfo(arr[i]);
+          }
+          // ★App-Android 已读 icon/扇形对 readInfoTick 的 bump 不重渲（2026-10-14
+          // 真机日志实锤：merge 值 0→2→4→5 在变、UI 冻结），splice+bump 链对已读列
+          // 无效——去抖整表重建强制重渲（表情回复/媒体回填同款，key 稳定不跳滚动）。
+          this.recomputeAgentP2pMarks();
+          this.view.media.scheduleChatMediaRefresh();
+        }
+      }
+    } catch (_error) {
+      // 静默：onShow/下次发送确认会再试
+    }
+  }
+
+  /** READ_NOTIFY 帧触发的已读重查去抖定时器 + 「窗口期又来帧」尾随标记。 */
+  readRefreshTimer = 0;
+
+  readRefreshOwed = false;
+
+  /**
+   * 已读回执帧 → 去抖重查（PC lib/readRefreshScheduler.ts 同款：前沿 300ms 窗口 +
+   * 尾随一轮）。群里每有一个人读到新位置就发一帧，「大家都读了」会连着来好几帧 ——
+   * 逐帧都查一次 read-status 是把 O(1) 的界面更新放大成 O(人数) 的请求；窗口内
+   * 只留一次，窗口期来过新帧则到点后补一轮（保证最后一帧之后必有一次为它发起的查询）。
+   */
+  scheduleReadRefresh(): void {
+    if (!this.view.session.isChatActive()) {
+      return;
+    }
+    if (this.readRefreshTimer != 0) {
+      this.readRefreshOwed = true;
+      return;
+    }
+    this.readRefreshTimer = setTimeout(() => {
+      this.readRefreshTimer = 0;
+      const owed = this.readRefreshOwed;
+      this.readRefreshOwed = false;
+      this.refreshReadStatus();
+      if (owed) {
+        this.scheduleReadRefresh();
+      }
+    }, 300);
+  }
+
+  /** 「落定」重查定时器（见 scheduleReadSettle 注释）。 */
+  readSettleTimer = 0;
+
+  /**
+   * 已读回执「落定」重查兜底（2026-09-29 Android 群已读不实时排查期新增；根因实为
+   * 模板绑定不收集方法体内依赖，已由 readInfoTick 修复，本重查保留为兜底）：4001 帧
+   * 无存储转发，防抖尾随只覆盖「窗口期来帧」——若最后一次真实阅读发生在防抖查询之后
+   * 且再无新帧（如读者侧聚合滞后），icon 会停旧值。READ_NOTIFY 后 1.5s 补一次重查；
+   * 已有落定查询在途则不叠加（阅读帧 ms 级连发共享一次即可），onUnload 与防抖
+   * 定时器一并清理。单聊走本地水位直推（无查询无滞后），不经此路径。
+   */
+  private scheduleReadSettle(): void {
+    if (this.readSettleTimer != 0) {
+      return;
+    }
+    this.readSettleTimer = setTimeout(() => {
+      this.readSettleTimer = 0;
+      this.refreshReadStatus();
+    }, 1500);
+  }
+
+  readonly readReporter = new ChatReadReporter(
+    (): string => this.view.session.convId.value,
+    (): boolean => this.view.session.isChatActive(),
+    (): boolean => this.view.session.pageSessionStamp == getImSessionStamp(),
+  );
+
+  reportReadIfNeeded(seq: number): void {
+    this.readReporter.reportReadIfNeeded(seq);
+  }
+
+  private handleImMessagesSynced(payload: any): void {
+    if (!this.view.session.isChatCurrent() || payload == null) {
+      return;
+    }
+    const obj = payload as UTSJSONObject;
+    const records = obj["records"];
+    if (records != null && Array.isArray(records)) {
+      if (this.view.timeline.mergeSyncedMessages(records as UTSJSONObject[])) {
+        this.scheduleReadRefresh();
+        // 断线重连补拉（退后台/锁屏回来）落地的消息：重算「N 条新消息」与浮钮
+        this.view.timeline.scheduleJumpLatestCheck(120);
+      }
+    }
+  }
+
+  /**
+   * 智能体回复落地 ⇒ 该智能体的「处理中」行就地推到「完成」（乐观收口）。
+   *
+   * 依据后端时序（ImAgentChatService.settleAndForward）：⑥整批 settle（终态落库
+   * + 推 3006 帧）严格先于 ⑦代发回复——回复消息能到达 ⟹ 库里已是 DONE。但 3006 走
+   * 按发送者路由的广播管道、回复走消息扇出管道，两条管道延迟不同：回复都渲染了
+   * 转钟还在转的窗口就是 3006 晚到/乱序。这里不等帧，回复落地立即收口。
+   * - 代发消息 senderId == agentSubjectId（sendAgentReply 的 runAs 上下文），按它精确匹配；
+   * - 只动该发送者 status==2 的明细：1=未读属于下一轮排队（回复对应的是已开跑的批），
+   *   动了会把紧跟着发的新消息误标完成；
+   * - 单调合并保证随后真 3006(4) 帧幂等；失败轮不代发（回复存在 ⟹ outcome.isOk），
+   *   不会有 3 跟在回复后面被 4 挡掉。
+   */
+  private settleAgentProcessingOnReply(senderId: string): void {
+    if (senderId.length == 0) {
+      return;
+    }
+    const rows = this.view.timeline.messages.value;
+    let touched = false;
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i];
+      if (row.agentStatus != IM_AGENT_STATUS_PROCESSING) {
+        continue;
+      }
+      const detail = row.agentDetail;
+      for (let j = 0; j < detail.length; j++) {
+        if (
+          detail[j].agentSubjectId == senderId &&
+          detail[j].status == IM_AGENT_STATUS_PROCESSING
+        ) {
+          const done = new ImAgentStatusItem();
+          done.agentSubjectId = senderId;
+          done.status = IM_AGENT_STATUS_DONE;
+          done.updateTime = Date.now();
+          const incoming: ImAgentStatusItem[] = [done];
+          if (mergeRowAgentDetail(row, incoming)) {
+            touched = true;
+          }
+          break;
+        }
+      }
+    }
+    if (touched) {
+      this.view.media.scheduleChatMediaRefresh();
+    }
+  }
+
+  private handleImMessageReceived(payload: any): void {
+    if (!this.view.session.isChatCurrent() || payload == null) {
+      return;
+    }
+    // any 参数不能 .property 访问（Kotlin 后端）：转 UTSJSONObject 走 bracket 访问
+    const obj = payload as UTSJSONObject;
+    // HTTP 同步由批次事件消费，不能再次按实时消息触发滚动/已读。
+    if (readString(obj, "reqId") == "sync-fallback") {
+      return;
+    }
+    const msgConvId = readString(obj, "convId");
+    if (msgConvId.length == 0 || msgConvId != this.view.session.convId.value) {
+      return;
+    }
+    const raw = obj["raw"];
+    if (raw == null || typeof raw !== "object") {
+      return;
+    }
+    // 复用现有 readMsgRow（line 1801）从 MessageDto 构造 ImMsgRow
+    const row = this.view.presentation.readMsgRow(raw as UTSJSONObject);
+    if (row.msgId.length == 0) {
+      return;
+    }
+    this.view.timeline.insertMessageBySeq(row, true);
+    // 多端同步：同一账号在 PC 等其他端发的我方消息 ⇒ 落地即排一次已读查询，
+    // icon 不必等 onShow/本端下次发送（refreshReadStatus 内部自筛候选，非我方消息空转）
+    if (this.view.presentation.isMine(row)) {
+      this.scheduleReadRefresh();
+    } else {
+      // 对方消息落地即乐观收口智能体转钟（人类 senderId 匹配不到任何明细，天然空转）
+      this.settleAgentProcessingOnReply(row.senderId);
+      // 合成标记随回复落地翻转（思考中→完成）；行内字段变更须整表重建上屏
+      //（insertMessageBySeq 只追新行，不改存量行渲染）
+      this.recomputeAgentP2pMarks();
+      this.view.media.scheduleChatMediaRefresh();
+      // 智能体回复落地 ⟹ 读取必然已发生：4001 推帧丢失（服务端 Pub/Sub 至多一次）或
+      // 已读态曾被旧响应打回时，补拉一次已读态自愈——mergeReadInfo 已单调，此查只升不
+      // 降；全部已读时候选为空，refreshReadStatus 直接返回不发包。仅智能体单聊。
+      if (this.view.session.isAgentP2p.value == true) {
+        this.scheduleReadRefresh();
+      }
+    }
+  }
+
+  /**
+   * READ_NOTIFY 实时已读回执（语义对齐 PC store/chat.ts 的 onReadNotify/onReadNotifyAgg）：
+   * - 4001 逐人帧 {userId, readSeq}：单聊读者只有对方 ⇒ readSeq 水位即答案，本地直推（即时）；
+   *   群聊这帧推不出「几个人读了」⇒ 不猜数字，去抖后问服务端要真值。
+   * - 4002 聚合帧（>500 人群）{counts:[{msgId,readCount}]}：命中缓存的就地补 readCount，
+   *   无缓存（拿不到分母 eligibleCount）只能去抖重查。
+   */
+  private handleImReadNotified(payload: any): void {
+    if (!this.view.session.isChatCurrent() || payload == null) {
+      return;
+    }
+    const obj = payload as UTSJSONObject;
+    const frameConvId = readString(obj, "convId");
+    if (frameConvId.length == 0 || frameConvId != this.view.session.convId.value) {
+      return;
+    }
+    if (readBool(obj, "aggregated")) {
+      const countsRaw = obj["counts"];
+      if (countsRaw == null) {
+        return;
+      }
+      const counts = countsRaw as UTSJSONObject[];
+      let miss = false;
+      const infos = this.readInfos.value;
+      for (let i = 0; i < counts.length; i++) {
+        const one = counts[i];
+        const msgId = readString(one, "msgId");
+        if (msgId.length == 0) {
+          continue;
+        }
+        let foundIdx = -1;
+        for (let j = 0; j < infos.length; j++) {
+          if (infos[j].msgId == msgId) {
+            foundIdx = j;
+            break;
+          }
+        }
+        if (foundIdx < 0) {
+          miss = true;
+          continue;
+        }
+        // ★App-Android 就地改属性不触发视图（见 mergeReadInfo 注释）：splice 整体替换
+        const old = infos[foundIdx];
+        const readCount = readNumber(one, "readCount", old.readCount);
+        const updated = new ImReadInfo();
+        updated.msgId = msgId;
+        updated.readCount = readCount;
+        updated.eligibleCount = old.eligibleCount;
+        updated.readAll = old.eligibleCount > 0 && readCount >= old.eligibleCount;
+        infos.splice(foundIdx, 1, updated);
+        this.bumpReadInfoTick();
+      }
+      // ★同 refreshReadStatus：已读数据变更后整表去抖重建强制重渲（Android tick 链无效）
+      this.view.media.scheduleChatMediaRefresh();
+      if (miss) {
+        this.scheduleReadRefresh();
+        this.scheduleReadSettle();
+      }
+      return;
+    }
+    if (this.view.session.isGroupLike.value) {
+      this.scheduleReadRefresh();
+      this.scheduleReadSettle();
+      return;
+    }
+    const readSeq = readNumber(obj, "readSeq", 0);
+    if (readSeq <= 0) {
+      return;
+    }
+    // 单聊本地推水位：我发的、已确认、未撤回且 seq ≤ readSeq 的行全部已读
+    const rows = this.view.timeline.messages.value;
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i];
+      if (this.view.presentation.isMine(row) != true || row.status != 1 || row.revoked || this.view.presentation.isConfirmedRow(row) != true) {
+        continue;
+      }
+      if (row.seq > readSeq) {
+        continue;
+      }
+      const infos = this.readInfos.value;
+      let foundIdx = -1;
+      for (let j = 0; j < infos.length; j++) {
+        if (infos[j].msgId == row.msgId) {
+          foundIdx = j;
+          break;
+        }
+      }
+      if (foundIdx < 0) {
+        const added = new ImReadInfo();
+        added.msgId = row.msgId;
+        added.readCount = 1;
+        added.eligibleCount = 1;
+        added.readAll = true;
+        this.readInfos.value.push(added);
+        this.bumpReadInfoTick();
+      } else {
+        // ★App-Android 就地改属性不触发视图（见 mergeReadInfo 注释）：splice 整体替换
+        const old = infos[foundIdx];
+        const updated = new ImReadInfo();
+        updated.msgId = row.msgId;
+        updated.readCount = old.readCount < 1 ? 1 : old.readCount;
+        updated.eligibleCount = old.eligibleCount < 1 ? 1 : old.eligibleCount;
+        updated.readAll = true;
+        infos.splice(foundIdx, 1, updated);
+        this.bumpReadInfoTick();
+      }
+    }
+    // ★同 refreshReadStatus：已读数据变更后整表去抖重建强制重渲（Android tick 链无效）
+    this.recomputeAgentP2pMarks();
+    this.view.media.scheduleChatMediaRefresh();
+  }
+
+  /**
+   * WS 重连补查（PC DEV-292 D4 同款）：断线期间的 READ_NOTIFY 帧不会补投（WS 无存储转发），
+   * 重连成功后对当前会话排一次已读查询自愈，否则 icon 停在断线前的旧值。
+   */
+  private handleImConnectionState(payload: any): void {
+    if (!this.view.session.isChatCurrent() || payload == null) {
+      return;
+    }
+    const obj = payload as UTSJSONObject;
+    if (readString(obj, "state") == "open") {
+      this.scheduleReadRefresh();
+    }
+  }
+
+  /**
+   * CONV_UNREAD(6001)：同账号其他端（PC）读了本会话 ⇒ 后端给「自己的其他端」清未读并
+   * 同步 readSeq。★READ_NOTIFY(4001) 的扇出按 userId 排除读者本人 ⇒ 同账号多端场景
+   * 手机端收不到已读帧，只能借这条帧感知「我方账号在别处读到了新位置」——排一次
+   * 已读重查（自己的阅读也计入 readCount，真值以服务端为准；PC 端正是靠进会话时的
+   * 同一查询拿到的新值）。⑥号帧发自己全部设备−源端，收到即代表别端读过，无需水位判断。
+   */
+  private handleImConvUnread(payload: any): void {
+    if (!this.view.session.isChatCurrent() || payload == null) {
+      return;
+    }
+    const obj = payload as UTSJSONObject;
+    const frameConvId = readString(obj, "convId");
+    if (frameConvId.length == 0 || frameConvId != this.view.session.convId.value) {
+      return;
+    }
+    this.scheduleReadRefresh();
+    this.scheduleReadSettle();
+  }
+
+  /** MSG_REACTION(3008)：reactions 全量快照就地替换目标行（增/删同推；操作端
+   *  自己也收——REST 响应已替换过一次，重复替换幂等无害）。 */
+  private handleImMessageReaction(payload: any): void {
+    if (!this.view.session.isChatCurrent() || payload == null) {
+      return;
+    }
+    const obj = payload as UTSJSONObject;
+    const frameConvId = readString(obj, "convId");
+    if (frameConvId.length == 0 || frameConvId != this.view.session.convId.value) {
+      return;
+    }
+    this.view.messageActions.applyReactionSnapshot(readString(obj, "msgId"), obj["reactions"]);
+  }
+
+  private handleImMessageRevoked(payload: any): void {
+    if (!this.view.session.isChatCurrent() || payload == null) {
+      return;
+    }
+    const obj = payload as UTSJSONObject;
+    const msgConvId = readString(obj, "convId");
+    if (msgConvId.length == 0 || msgConvId != this.view.session.convId.value) {
+      return;
+    }
+    const msgId = readString(obj, "msgId");
+    if (msgId.length == 0) {
+      return;
+    }
+    const revokeBy = readString(obj, "revokeBy");
+    const rows = this.view.timeline.messages.value;
+    for (let i = 0; i < rows.length; i++) {
+      if (rows[i].msgId == msgId) {
+        rows[i].revisionAt = Math.max(rows[i].revisionAt, readNumber(obj, "revokeTime", 0));
+        rows[i].revoked = true;
+        rows[i].revokeById = revokeBy;
+        rows[i].bodyText = "";
+        return;
+      }
+    }
+  }
+
+  private handleImMessageEdited(payload: any): void {
+    if (!this.view.session.isChatCurrent() || payload == null) {
+      return;
+    }
+    const obj = payload as UTSJSONObject;
+    const msgConvId = readString(obj, "convId");
+    if (msgConvId.length == 0 || msgConvId != this.view.session.convId.value) {
+      return;
+    }
+    const msgId = readString(obj, "msgId");
+    if (msgId.length == 0) {
+      return;
+    }
+    const rows = this.view.timeline.messages.value;
+    for (let i = 0; i < rows.length; i++) {
+      if (rows[i].msgId == msgId) {
+        const row = rows[i];
+        const revision = readNumber(obj, "editTime", 0);
+        if (row.revoked || revision < row.revisionAt) return;
+        const bodyRaw = obj["body"];
+        if (bodyRaw != null) {
+          row.bodyText = readString(bodyRaw as UTSJSONObject, "text");
+          row.edited = true;
+          row.revisionAt = revision;
+          this.view.presentation.applyRichToRow(row);
+        }
+        return;
+      }
+    }
+  }
+
+  /**
+   * MSG_AGENT_STATUS(3006)：智能体对某条消息的处理状态推进（仅发送者本人收到；
+   * 后端仅「处理中/终态」推帧——未读建行不推，PC 同款链路）。
+   * P1 帧可丢可重可乱序 ⇒ 单调并入；行不在当前窗口（历史翻走了）= 安全忽略。
+   */
+  private handleImAgentStatus(payload: any): void {
+    if (!this.view.session.isChatCurrent() || payload == null) {
+      return;
+    }
+    const obj = payload as UTSJSONObject;
+    const frameConvId = readString(obj, "convId");
+    if (frameConvId.length == 0 || frameConvId != this.view.session.convId.value) {
+      return;
+    }
+    const msgId = readString(obj, "msgId");
+    if (msgId.length == 0) {
+      return;
+    }
+    const item = parseAgentStatusObject(obj);
+    if (item == null) {
+      return;
+    }
+    const rows = this.view.timeline.messages.value;
+    for (let i = 0; i < rows.length; i++) {
+      if (rows[i].msgId == msgId) {
+        const row = rows[i];
+        // 迟到「处理中」帧——按行状态判（时钟比对版已撤：updateTime/sendTime 服务端语义
+        // 不可比，真机实证丢弃从未生效）：该行已有对端更新回复落地（合成完成态）且尚无
+        // 真实状态 ⟹ 批次早已 settle（⑥先于⑦），收下只会在回复渲染后再闪一轮转钟。丢弃，
+        // 真相由随后终态帧补；3/4 帧不丢（失败轮真相要进来）。排队下一轮的行已在合成完成
+        // 态，其 2 帧同被丢弃——代价=该轮少转一会儿钟，终点仍由 4 帧收敛。
+        if (item.status == IM_AGENT_STATUS_PROCESSING && row.agentStatus <= 1 && row.agentP2pMark == 2) {
+          return;
+        }
+        const incoming: ImAgentStatusItem[] = [item];
+        if (mergeRowAgentDetail(row, incoming)) {
+          // Android 不追踪行内原地变更：整表去抖重建触发 v-for 重渲（表情回应同款）；
+          // 真实状态落地后合成标记按新 agentStatus 清零重算
+          this.recomputeAgentP2pMarks();
+          this.view.media.scheduleChatMediaRefresh();
+        }
+        return;
+      }
+    }
+  }
+
+  /**
+   * 会话变更（CONV_UPDATE 6000）：群名/头像、全员禁言、解散状态都可能变。
+   *
+   * ★帧体对全体成员**字节相同**，装不下"我个人"的 muteEndTime/角色，
+   *   所以帧只是「通知」—— 收到就重拉详情（权威快照）。
+   * ★forceTitle：群资料变更时标题要跟着换（同 onShow 的理由）。
+   * ★别在这里直接按帧里的字段改本地状态：帧不带个人视角字段，
+   *   猜出来的值会让"我还能不能说话"判错（PC 同款裁定，见其 store/chat.ts 注释）。
+   */
+  private handleImConvUpdated(payload: any): void {
+    if (payload == null) {
+      return;
+    }
+    const obj = payload as UTSJSONObject;
+    const changedConvId = readString(obj, "convId");
+    if (changedConvId.length > 0 && changedConvId != this.view.session.convId.value) {
+      return;
+    }
+    this.view.session.loadConvInfo(true);
+  }
+
+  // ★App-Android(UTS→Kotlin) 裸函数引用传 eventBus.on 绑不上回调（订阅静默失效，
+  // 聊天页不实时的直接原因；须箭头包装）；on/off 同一引用故存具名 const
+  readonly onImMessagesSynced = (payload: any): void => { this.handleImMessagesSynced(payload); };
+
+  readonly onImMessageReceived = (payload: any): void => { this.handleImMessageReceived(payload); };
+
+  readonly onImMessageRevoked = (payload: any): void => { this.handleImMessageRevoked(payload); };
+
+  readonly onImMessageEdited = (payload: any): void => { this.handleImMessageEdited(payload); };
+
+  readonly onImReadNotified = (payload: any): void => { this.handleImReadNotified(payload); };
+
+  readonly onImConnectionState = (payload: any): void => { this.handleImConnectionState(payload); };
+
+  readonly onImConvUnread = (payload: any): void => { this.handleImConvUnread(payload); };
+
+  readonly onImMessageReaction = (payload: any): void => { this.handleImMessageReaction(payload); };
+
+  readonly onImAgentStatus = (payload: any): void => { this.handleImAgentStatus(payload); };
+
+  readonly onImConvUpdated = (payload: any): void => { this.handleImConvUpdated(payload); };
+
+  readonly onImSessionCleared = (_payload: any): void => {
+    this.view.session.cancelChatUiTimeouts();
+    // #ifdef APP-HARMONY
+    this.view.media.notifyHarmonyFirstPaint();
+    // #endif
+    this.view.media.releaseChatImages();
+    this.view.media.releaseChatVideos();
+    this.view.timeline.messages.value = [];
+    this.readInfos.value = [];
+    this.view.timeline.resetChatWindow();
+    this.view.timeline.cancelSettle();
+    this.readStatusSeq += 1;
+  };
+
+  /** WS 3007（custom_link.changed）：只认本会话，收到就重拉（不拿 payload 拼增量）。 */
+  readonly onImCustomEvent = (payload: any): void => {
+    onChatCustomLinkEvent(payload);
+  };
+
+  readonly interruptChatMediaForVoip = (_payload: any): void => {
+    this.view.media.stopChatAudio();
+    this.view.media.pauseChatVideos();
+  };
+}

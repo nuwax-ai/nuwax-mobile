@@ -1,0 +1,239 @@
+import { type Ref } from "vue";
+import { EVENT_TYPE } from "@/constants/event.constants";
+import eventBus from "@/utils/eventBus";
+import { getFailedSends, removeFailedSend, upsertFailedSend } from "@/utils/im/chatFailedSends";
+import { readStagedMedia, serializeStagedMedia } from "@/utils/im/chatStagedMedia";
+import { msgRowPosKey, readBool, readNumber, readString } from "./message-record";
+import { applyChatRichText } from "./message-rich-text";
+import { ImMember, ImMsgAtt, ImMsgRow } from "./message-types";
+
+export function failedRowToPayload(row: ImMsgRow): UTSJSONObject {
+  const p = new UTSJSONObject();
+  p["msgId"] = row.msgId;
+  p["clientMsgId"] = row.clientMsgId;
+  p["sendTime"] = row.sendTime;
+  // 位置锚随包持久化：重进会话恢复失败行时回到发送时刻的位置（缺失=旧包，按末尾）
+  p["anchorSeq"] = row.anchorSeq;
+  p["msgType"] = row.msgType;
+  p["bodyText"] = row.bodyText;
+  p["mentionAll"] = row.mentionAll;
+  const mentionIds: string[] = [];
+  for (let i = 0; i < row.mentionIds.length; i++) {
+    mentionIds.push(row.mentionIds[i]);
+  }
+  p["mentionIds"] = mentionIds;
+  p["replyId"] = row.replyId;
+  p["replySenderName"] = row.replySenderName;
+  p["replyRevoked"] = row.replyRevoked;
+  p["replyIsImage"] = row.replyIsImage;
+  p["replyIsAudio"] = row.replyIsAudio;
+  p["replyIsVideo"] = row.replyIsVideo;
+  p["replyText"] = row.replyText;
+  p["localPath"] = row.localPath;
+  p["imageUrl"] = row.imageUrl;
+  p["audioUrl"] = row.audioUrl;
+  p["audioDuration"] = row.audioDuration;
+  p["videoUrl"] = row.videoUrl;
+  p["videoPlayUrl"] = row.videoPlayUrl;
+  p["videoFileName"] = row.videoFileName;
+  p["videoSize"] = row.videoSize;
+  p["outgoingMedia"] = serializeStagedMedia(row.outgoingMedia);
+  const imageAtts: UTSJSONObject[] = [];
+  for (let i = 0; i < row.imageAtts.length; i++) {
+    const att = new UTSJSONObject();
+    att["url"] = row.imageAtts[i].url;
+    att["fileName"] = row.imageAtts[i].fileName;
+    att["mime"] = row.imageAtts[i].mime;
+    imageAtts.push(att);
+  }
+  p["imageAtts"] = imageAtts;
+  const linkAtts: UTSJSONObject[] = [];
+  for (let i = 0; i < row.linkAtts.length; i++) {
+    const att = new UTSJSONObject();
+    att["url"] = row.linkAtts[i].url;
+    att["fileName"] = row.linkAtts[i].fileName;
+    att["mime"] = row.linkAtts[i].mime;
+    linkAtts.push(att);
+  }
+  p["linkAtts"] = linkAtts;
+  return p;
+}
+
+/** 发件箱字段包 → 失败行（回显用）：强制 status=2/local=true；富文本渲染模型
+ *  由 applyChatRichText 按存文重算；坏包（无 clientMsgId）返回 null 丢弃。 */
+export function failedPayloadToRow(p: UTSJSONObject, members: ImMember[]): ImMsgRow | null {
+  const clientMsgId = readString(p, "clientMsgId");
+  if (clientMsgId.length == 0) {
+    return null;
+  }
+  const row = new ImMsgRow();
+  row.msgId = readString(p, "msgId");
+  row.clientMsgId = clientMsgId;
+  row.sendTime = readNumber(p, "sendTime", 0);
+  row.anchorSeq = readNumber(p, "anchorSeq", -1);
+  row.msgType = readString(p, "msgType");
+  row.bodyText = readString(p, "bodyText");
+  row.mentionAll = readBool(p, "mentionAll");
+  const idsRaw = p["mentionIds"];
+  if (idsRaw != null && Array.isArray(idsRaw)) {
+    const ids = idsRaw as any[];
+    for (let i = 0; i < ids.length; i++) {
+      row.mentionIds.push(`${ids[i]}`);
+    }
+  }
+  row.replyId = readString(p, "replyId");
+  row.replySenderName = readString(p, "replySenderName");
+  row.replyRevoked = readBool(p, "replyRevoked");
+  row.replyIsImage = readBool(p, "replyIsImage");
+  row.replyIsAudio = readBool(p, "replyIsAudio");
+  row.replyIsVideo = readBool(p, "replyIsVideo");
+  row.replyText = readString(p, "replyText");
+  row.localPath = readString(p, "localPath");
+  row.imageUrl = readString(p, "imageUrl");
+  row.audioUrl = readString(p, "audioUrl");
+  row.audioDuration = readNumber(p, "audioDuration", 0);
+  row.videoUrl = readString(p, "videoUrl");
+  row.videoPlayUrl = readString(p, "videoPlayUrl");
+  row.videoFileName = readString(p, "videoFileName");
+  row.videoSize = readNumber(p, "videoSize", 0);
+  row.outgoingMedia = readStagedMedia(p["outgoingMedia"]);
+  const imageAttsRaw = p["imageAtts"];
+  if (imageAttsRaw != null && Array.isArray(imageAttsRaw)) {
+    const atts = imageAttsRaw as any[];
+    for (let i = 0; i < atts.length; i++) {
+      const item = atts[i] as UTSJSONObject;
+      const att = new ImMsgAtt();
+      att.url = readString(item, "url");
+      att.fileName = readString(item, "fileName");
+      att.mime = readString(item, "mime");
+      row.imageAtts.push(att);
+    }
+  }
+  const linkAttsRaw = p["linkAtts"];
+  if (linkAttsRaw != null && Array.isArray(linkAttsRaw)) {
+    const atts = linkAttsRaw as any[];
+    for (let i = 0; i < atts.length; i++) {
+      const item = atts[i] as UTSJSONObject;
+      const att = new ImMsgAtt();
+      att.url = readString(item, "url");
+      att.fileName = readString(item, "fileName");
+      att.mime = readString(item, "mime");
+      row.linkAtts.push(att);
+    }
+  }
+  row.status = 2;
+  row.local = true;
+  applyChatRichText(row, members);
+  return row;
+}
+
+/** 管理乐观发送的确认、失败与恢复。队列调度和页面交互由调用者负责。 */
+export class ChatOutbox {
+  private convId: Ref<string>;
+  private messages: Ref<ImMsgRow[]>;
+
+  constructor(convId: Ref<string>, messages: Ref<ImMsgRow[]>) {
+    this.convId = convId;
+    this.messages = messages;
+  }
+
+  replaceByClientMsgId(confirmed: ImMsgRow): void {
+    // ★本端发送成功要广播给会话列表：服务端 MSG_RECV 只发给对端，不回推发送端，
+    // 消息页那行的 lastMsgDigest/lastMsgAt 只有重拉 /conversations 才会变成刚发的
+    // 这条（否则从会话页返回后列表摘要一直停在对方上一条，切换 tab 才刷新）。
+    // 收口在本函数（文本/媒体/语音/重发成功的确认都经此），消息页侧 500ms 去抖 +
+    // 隐藏期只记欠账、回页立即拉（见 message-content 订阅处）。
+    const sent = new UTSJSONObject();
+    sent["convId"] = this.convId.value;
+    sent["msgId"] = confirmed.msgId;
+    sent["sendTime"] = confirmed.sendTime;
+    eventBus.emit(`${EVENT_TYPE.ImMessageSent}`, sent);
+    const rows = this.messages.value;
+    for (let i = 0; i < rows.length; i++) {
+      if (rows[i].clientMsgId.length > 0 && rows[i].clientMsgId == confirmed.clientMsgId) {
+        rows.splice(i, 1, confirmed);
+        // 重发成功即出箱（平时是无记录的空调用，零成本）
+        removeFailedSend(this.convId.value, confirmed.clientMsgId);
+        return;
+      }
+    }
+    // 占位已被清掉（如刷新重载）：幂等重放时补插，避免消息丢失
+    rows.push(confirmed);
+    removeFailedSend(this.convId.value, confirmed.clientMsgId);
+  }
+
+  /** 派发即入发件箱（微信式防丢，乐观行 push 后调用）：发送链各 await 后的
+   *  isChatCurrent 守卫会在离开页面后直接掐断后续（上传完成也不发 POST），
+   *  发送到后端期间强退=消息确定性丢失。入箱后：确认（replaceByClientMsgId
+   *  出箱）/失败（markRowFailed 覆盖）自动收口；强退则重进会话由
+   *  restoreFailedRows 回显为可重发失败行（clientMsgId 不变重发，服务端幂等不重）。 */
+  journalOutgoingRow(row: ImMsgRow): void {
+    if (this.convId.value.length == 0 || row.clientMsgId.length == 0) {
+      return;
+    }
+    upsertFailedSend(this.convId.value, row.clientMsgId, failedRowToPayload(row));
+  }
+
+  markRowFailed(clientMsgId: string): void {
+    const rows = this.messages.value;
+    for (let i = 0; i < rows.length; i++) {
+      if (rows[i].clientMsgId == clientMsgId) {
+        rows[i].status = 2;
+        // 失败行入发件箱跨重启保留（页面所有失败路径唯一收口；convId 空不落）
+        if (this.convId.value.length > 0) {
+          upsertFailedSend(this.convId.value, clientMsgId, failedRowToPayload(rows[i]));
+        }
+        return;
+      }
+    }
+  }
+
+  findRowByClientMsgId(clientMsgId: string): ImMsgRow | null {
+    const rows = this.messages.value;
+    for (let i = 0; i < rows.length; i++) {
+      if (rows[i].clientMsgId == clientMsgId) {
+        return rows[i];
+      }
+    }
+    return null;
+  }
+
+  /** 发件箱恢复（幂等，可在任意列表重建后调）：按 clientMsgId 查重后回显，并按
+   *  创建锚插回发送时刻的位置（键语义见 msgRowPosKey）。媒体的本地文件重启后
+   *  可能已被清理：行照常回显（图裂灰底），重发时 localFileReadable 提示。 */
+  restoreFailedRows(members: ImMember[]): void {
+    if (this.convId.value.length == 0) {
+      return;
+    }
+    const payloads = getFailedSends(this.convId.value);
+    let appended = false;
+    for (let i = 0; i < payloads.length; i++) {
+      const row = failedPayloadToRow(payloads[i], members);
+      if (row == null) {
+        continue;
+      }
+      // 幂等：已在列表（本窗口发过/已恢复过）的 clientMsgId 不重复回显
+      if (this.findRowByClientMsgId(row.clientMsgId) != null) {
+        continue;
+      }
+      this.messages.value.push(row);
+      appended = true;
+    }
+    if (appended) {
+      // 失败行按创建锚回到发送时刻的位置（不再一律追加末尾——那会让重进会话后
+      // 后续成功消息全部显示到失败文件上方）；服务端行已按 seq 升序，重排稳定无扰动。
+      const rows = this.messages.value.slice();
+      rows.sort((a: ImMsgRow, b: ImMsgRow): number => {
+        const ka = msgRowPosKey(a);
+        const kb = msgRowPosKey(b);
+        if (ka != kb) return ka - kb;
+        return a.sendTime - b.sendTime;
+      });
+      this.messages.value = rows;
+    }
+  }
+
+  discard(clientMsgId: string): void {
+    removeFailedSend(this.convId.value, clientMsgId);
+  }
+}

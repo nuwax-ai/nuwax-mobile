@@ -132,23 +132,29 @@ test('退页后服务端已读确认保留水位，队列已消费也不能被�
 test('只有会议邀请卡片的会话也立即报读；隐藏预加载不能清未读', () => {
   const h = harness();
   const raw = readFileSync(new URL('../pages/message/components/chat-view.uvue', import.meta.url), 'utf8');
-  function source(start, end) { return raw.slice(raw.indexOf(start), raw.indexOf(end, raw.indexOf(start))); }
-  let active = true;
+  function source(name) {
+    const start = raw.indexOf(`  function ${name}(`);
+    assert.notEqual(start, -1, `Missing ${name} in chat-view`);
+    const end = raw.indexOf('\n  }', start);
+    assert.notEqual(end, -1, `Missing end of ${name} in chat-view`);
+    return raw.slice(start, end + 4) + '\n';
+  }
+  const reporter = readFileSync(new URL('../pages/message/components/chat-view-model/read-reporter.uts', import.meta.url), 'utf8')
+    .replace(/^import .*;\s*$/gm, '').replace(/^export class/m, 'class');
+  let timers = 0;
   const context = vm.createContext({
     ...h.api, messages: { value: [{ msgType: 'meeting_invite', seq: 50 }] },
-    convId: { value: 'conv-1' }, isChatActive: () => active,
-    reportedReadSeq: 0, wantedReadSeq: 0, readReportRunning: false, readReportTimer: 0,
-    pullEntryDialog: false, pageVisible: true, setTimeout: () => 1,
+    convId: { value: 'conv-1' }, pullEntryDialog: true, pageVisible: false,
+    setTimeout: () => ++timers,
   });
-  const code = source('  function maxSeq():', '  /** 本地未确认行') +
-    source('  function reportReadIfNeeded(', '  // ===== 未读定位') +
-    source('  function reportReadAuto()', '  /** 距底余量阈值');
+  const code = reporter + '\n' + `const readReporter = new ChatReadReporter(() => convId.value, () => pageVisible, () => true);\n` +
+    source('maxSeq') + source('reportReadIfNeeded') + source('reportReadAuto');
   vm.runInContext(stripTypeScriptTypes(code), context);
-  active = false;
   context.reportReadAuto();
   assert.equal(h.api.consumeConvReadMark(), null);
-  active = true;
+  assert.equal(timers, 0);
+  context.pageVisible = true;
   context.reportReadAuto();
   assert.equal(h.api.consumeConvReadMark().readSeq, 50);
-  assert.equal(context.wantedReadSeq, 50);
+  assert.equal(timers, 1);
 });

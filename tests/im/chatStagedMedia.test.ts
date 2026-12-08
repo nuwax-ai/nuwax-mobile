@@ -3,31 +3,41 @@ import { transformSync } from "esbuild";
 import { describe, expect, it, vi } from "vitest";
 import { ChatStagedMedia, readStagedMedia, serializeStagedMedia, stagedMediaMime, stagedMediaName } from "../../utils/im/chatStagedMedia.uts";
 import { loadUtsClass } from "./runtimeHarness";
+import { classifyKind, extOf, urlExtOf } from "../../utils/imChatAttachments.uts";
 
-const source = readFileSync("pages/message/chat.uvue", "utf8");
-function section(from: string, to: string) {
-  return source.slice(source.indexOf(from), source.indexOf(to));
+const source = readFileSync("pages/message/components/chat-view.uvue", "utf8");
+function androidFunction(name: string) {
+  const start = source.search(new RegExp(`^  (?:async )?function ${name}\\(`, "m"));
+  if (start < 0) throw new Error(`Missing ${name} in chat-view`);
+  const end = source.indexOf("\n  }", start);
+  if (end < 0) throw new Error(`Missing end of ${name} in chat-view`);
+  const active = [true];
+  return source.slice(start, end + 4).split("\n").filter((line) => {
+    const directive = line.match(/^\s*\/\/\s*#(ifdef|ifndef|endif)\s*(.*)$/);
+    if (!directive) return active.at(-1);
+    if (directive[1] === "endif") active.pop();
+    else {
+      const match = directive[2].split("||").some((flag) => ["APP", "APP-ANDROID"].includes(flag.trim()));
+      active.push(Boolean(active.at(-1)) && (directive[1] === "ifdef" ? match : !match));
+    }
+    return false;
+  }).join("\n");
 }
+const { ImMsgRow: Row, ImMsgAtt } = loadUtsClass(
+  "pages/message/components/chat-view-model/message-types.uts", "({ ImMsgRow, ImMsgAtt })", {},
+);
 function media(path: string, kind = "image") {
   const item = new ChatStagedMedia();
   item.localPath = path;
   item.kind = kind;
   return item;
 }
-class Row {
-  outgoingMedia = [];
-  imageAtts = [];
-  linkAtts = [];
-  videoUrl = "";
-  videoPlayUrl = "";
-  replyId = "";
-  mentionIds = [];
-  status = 0;
-}
 function chatHarness() {
   let id = 0;
   const scope: Record<string, any> = {
-    StagedImage: ChatStagedMedia, ImMsgRow: Row, ImMsgAtt: class {},
+    StagedImage: ChatStagedMedia, ImMsgRow: Row, ImMsgAtt, UTSJSONObject: class {},
+    classifyKind, extOf, urlExtOf, pageTapSwallowed: () => false,
+    chatMediaOrigins: new Map(),
     stagedMediaName, stagedMediaMime, serializeStagedMedia, readStagedMedia,
     stagedImages: { value: [] }, inputText: { value: "" }, messages: { value: [] },
     convId: { value: "42" }, quoteTarget: { value: null }, convDisbanded: { value: false },
@@ -58,19 +68,20 @@ function chatHarness() {
     markRowFailed: vi.fn(() => { scope.messages.value[0].status = 2; }),
     localFileReadable: () => true, sendAudioWithRow: vi.fn(), sendMediaWithRow: vi.fn(), sendWithRow: vi.fn(),
   };
+  scope.chatOutbox = {
+    journalOutgoingRow: scope.journalOutgoingRow, markRowFailed: scope.markRowFailed,
+    replaceByClientMsgId: scope.replaceByClientMsgId, findRowByClientMsgId: scope.findRowByClientMsgId,
+  };
+  const codec = loadUtsClass("pages/message/components/chat-view-model/outbox.uts", "({ failedRowToPayload, failedPayloadToRow })", {
+    ...scope, applyChatRichText: scope.applyRichToRow,
+  });
   const code = [
-    section("  async function sendMediaWithRow(", "  async function sendRichTextWithRow("),
-    section("  async function sendRichTextWithRow(", "  async function sendAudioWithRow("),
-    section("  function dispatchStagedSend(", "  const LONG_TEXT_AS_FILE_THRESHOLD"),
-    section("  function retrySendRow(", "  function handleSendFailTap("),
-    section("  function handleStagedImageTap(", "  class MediaPermissionResult"),
-    section("  function stagePickedAlbumFiles(", "  function handlePickImage("),
-    section("  function failedRowToPayload(", "  function replaceByClientMsgId("),
-    section("  function failedPayloadToRow(", "  function restoreFailedRows("),
-  ].join("\n");
+    "sendMediaWithRow", "sendRichTextWithRow", "sendStagedRichTextWithRow", "dispatchStagedSend",
+    "retrySendRow", "handleStagedImageTap", "enqueueStagedMedia", "stagePickedAlbumFiles",
+  ].map(androidFunction).join("\n");
   const js = transformSync(code, { loader: "ts" }).code;
-  const api = new Function("scope", `with(scope){${js};return {stagePickedAlbumFiles,dispatchStagedSend,handleStagedImageTap,retrySendRow,failedRowToPayload,failedPayloadToRow,sendMediaWithRow};}`)(scope);
-  return { ...api, scope };
+  const api = new Function("scope", `with(scope){${js};return {stagePickedAlbumFiles,dispatchStagedSend,handleStagedImageTap,retrySendRow,sendMediaWithRow};}`)(scope);
+  return { ...api, scope, failedRowToPayload: codec.failedRowToPayload, failedPayloadToRow: (payload: unknown) => codec.failedPayloadToRow(payload, []) };
 }
 
 describe("album video staging", () => {
@@ -170,6 +181,7 @@ describe("media drafts", () => {
   function drafts(storage: Map<string, unknown>) {
     return loadUtsClass("utils/im/chatDrafts.uts", "({getChatDraftMedia,getChatDraftImages,setChatDraft,chatDraftHasContent})", {
       ACCESS_TOKEN: "token", ACCESS_TOKEN_ORIGIN: "origin", ChatStagedMedia, readStagedMedia, serializeStagedMedia,
+      readStorageString: (key: string) => `${storage.get(key) ?? ""}`, UTSJSONObject: class {},
       uni: { getStorageSync: (key: string) => storage.get(key) ?? "", setStorageSync: (key: string, value: unknown) => storage.set(key, value) },
     });
   }

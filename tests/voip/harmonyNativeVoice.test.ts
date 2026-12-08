@@ -4,7 +4,7 @@ import vm from 'node:vm';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const kits = vi.hoisted(() => ({
-  bridge: { current: { callId: 'voice-call' }, nativeVoiceCallId: 'voice-call', traceIncoming: vi.fn(), mediaEvent: vi.fn() },
+  bridge: { current: { callId: 'voice-call' }, nativeVoiceCallId: 'voice-call', mediaEvent: vi.fn() },
   createCapturer: vi.fn(),
   createRenderer: vi.fn(),
   startBackground: vi.fn(),
@@ -101,7 +101,6 @@ describe('Harmony native voice hangup', () => {
     await startCall();
     try {
       const active = HarmonyNativeVoice.current!;
-      expect(active.playedBytes).toBe(0);
       HarmonyNativeVoice.poll(active);
       expect(kits.bridge.mediaEvent).toHaveBeenCalledWith(JSON.stringify({ type: 'connected', callId: 'voice-call' }));
       expect(kits.bridge.mediaEvent).toHaveBeenCalledWith(JSON.stringify({ type: 'peerMediaReady', callId: 'voice-call' }));
@@ -132,8 +131,6 @@ describe('Harmony native voice hangup', () => {
       await vi.waitFor(() => expect(kits.createRenderer).toHaveBeenCalledOnce());
       HarmonyNativeVoice.stop();
       await vi.waitFor(() => expect(capturer.release).toHaveBeenCalledOnce());
-      expect(kits.bridge.traceIncoming).toHaveBeenCalledWith('nativeVoiceResourceReleased resource=capturer', 'voice-call');
-      expect(kits.bridge.traceIncoming).not.toHaveBeenCalledWith('nativeVoiceReleased', 'voice-call');
     } finally {
       const cleanup = HarmonyNativeVoice.cleanup;
       creatingRenderer.resolve(renderer);
@@ -144,7 +141,6 @@ describe('Harmony native voice hangup', () => {
     expect(renderer.start).not.toHaveBeenCalled();
     expect(renderer.release).toHaveBeenCalledOnce();
     expect(kits.startBackground).toHaveBeenCalledOnce();
-    expect(kits.bridge.traceIncoming).toHaveBeenCalledWith('nativeVoiceReleased', 'voice-call');
   });
 
   it('cancels a call while the background task is starting without opening audio', async () => {
@@ -165,14 +161,13 @@ describe('Harmony native voice hangup', () => {
     expect(kits.createCapturer).not.toHaveBeenCalled();
   });
 
-  it('reports the failed resource instead of confirming the whole call released', async () => {
+  it('finishes cleanup when releasing the background task fails', async () => {
     kits.stopBackground.mockRejectedValueOnce({ code: 801 });
     await startCall();
     HarmonyNativeVoice.stop();
     await HarmonyNativeVoice.cleanup;
-    expect(kits.bridge.traceIncoming).toHaveBeenCalledWith('nativeVoiceResourceReleaseFailed resource=backgroundTask code=801', 'voice-call');
-    expect(kits.bridge.traceIncoming).toHaveBeenCalledWith('nativeVoiceReleaseFailed', 'voice-call');
-    expect(kits.bridge.traceIncoming).not.toHaveBeenCalledWith('nativeVoiceReleased', 'voice-call');
+    expect(kits.stopBackground).toHaveBeenCalledExactlyOnceWith(context);
+    expect(HarmonyNativeVoice.current).toBeNull();
   });
 });
 
@@ -187,7 +182,6 @@ describe('Harmony EntryAbility VOIP task ownership', () => {
       HarmonyNativeVoice.stop();
       await HarmonyNativeVoice.cleanup;
       expect(kits.stopBackground).not.toHaveBeenCalled();
-      expect(kits.bridge.traceIncoming).toHaveBeenCalledWith('nativeVoiceReleased', 'voice-call');
     } finally {
       HarmonyNativeVoice.stop();
       await HarmonyNativeVoice.cleanup;

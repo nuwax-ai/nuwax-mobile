@@ -46,6 +46,9 @@ interface CallAudioRouting {
   callId: string
   session: audio.AudioSessionManager
   previousDevice: audio.DeviceType
+  previousMediaDevice?: audio.AudioDeviceDescriptor
+  enhanced?: audio.AudioDeviceEnhanceManager
+  enhancedSelected: boolean
   ownsSession: boolean
   currentDevice?: audio.DeviceType
   listener: (event: audio.CurrentOutputDeviceChangedEvent) => void
@@ -326,7 +329,6 @@ export class VoipBridge {
     const firstBytes = VoipBridge.sessionSecretBytes - 1
     const remaining = Math.ceil(Math.max(0, bytes.length - firstBytes) / VoipBridge.sessionLabelBytes)
     if (remaining > VoipBridge.sessionLabels.length) {
-      VoipBridge.traceIncoming(`sessionTooLarge bytes=${bytes.length}`)
       VoipBridge.emit('error', 'CALL_SECURE_STORAGE_FAILED')
       return
     }
@@ -345,9 +347,7 @@ export class VoipBridge {
     }
     try {
       asset.addSync(attributes)
-      VoipBridge.traceIncoming(`sessionSaved bytes=${bytes.length}`)
     } catch (error) {
-      VoipBridge.traceIncoming(`sessionSaveFailed code=${(error as BusinessError).code} bytes=${bytes.length}`)
       VoipBridge.emit('error', 'CALL_SECURE_STORAGE_FAILED')
     }
   }
@@ -360,7 +360,6 @@ export class VoipBridge {
     } catch (error) {
       const reason = error as BusinessError
       if (reason.code === 24000002) return null
-      VoipBridge.traceIncoming(`sessionReadFailed code=${reason.code}`)
       throw new Error('CALL_SECURE_STORAGE_FAILED')
     }
     const secret = item?.get(asset.Tag.SECRET) as Uint8Array | undefined
@@ -386,11 +385,8 @@ export class VoipBridge {
       const config = VoipBridge.readSession(true) ?? VoipBridge.readSession(false)
       if (config) {
         VoipBridge.initialize(config, true)
-        VoipBridge.traceIncoming('sessionRestored')
-      } else {
-        VoipBridge.traceIncoming('sessionUnavailable')
       }
-    } catch (error) { VoipBridge.traceIncoming(`sessionRestoreFailed code=${(error as BusinessError).code}`) }
+    } catch (_) {}
   }
   /** Called synchronously at EntryAbility.onCreate, before any await or other push receiver. */
   static bindPush(ability: UIAbility): void {
@@ -398,14 +394,11 @@ export class VoipBridge {
     VoipBridge.context = ability.context
     try {
       pushService.receiveMessage('VoIP', ability, payload => {
-        VoipBridge.traceIncoming('pushCallback')
         const info = payload as pushCommon.VoIPInfo
         VoipBridge.incoming(info).catch(() => VoipBridge.emit('error', 'CALL_INVITATION_FAILED'))
       })
       VoipBridge.ability = ability
-      VoipBridge.traceIncoming('pushListenerBound')
     } catch (error) {
-      VoipBridge.traceIncoming(`pushListenerFailed code=${(error as BusinessError).code}`)
       VoipBridge.emit('error', 'CALL_PUSH_REGISTRATION_FAILED')
     }
     VoipBridge.restore()
@@ -420,24 +413,15 @@ export class VoipBridge {
         header: { 'Authorization': `Bearer ${config.accessToken}`, 'X-Call-Device-Id': config.deviceId, 'Content-Type': 'application/json' },
         extraData: body, connectTimeout: 4000, readTimeout: 4000, expectDataType: http.HttpDataType.STRING,
       })
-      if (path.includes('/meetings/rtc/rooms/') || path === '/api/instant-message/messages') {
-        VoipBridge.traceIncoming(`apiResponse http=${response.responseCode}`, VoipBridge.current?.callId ?? '')
-      }
       if (captured === null && run === VoipBridge.generation && config.accessToken === VoipBridge.configuration?.accessToken && VoipBusinessPolicy.isAuthenticationFailure(response.responseCode)) {
         const event: CallEvent = { type: 'localEnded', scope: config.scope, callId: VoipBridge.current?.callId, reason: 'sessionExpired' }
         VoipBridge.reset(); VoipBridge.queue.push(event)
         throw new Error('CALL_SESSION_EXPIRED')
       }
       const envelope = JSON.parse((response.result as string).replace(/("(?:convId|msgId|senderId|userId|peerUserId)"\s*:\s*)([0-9]{16,})(?=[,}\s])/g, '$1"$2"')) as Envelope
-      if (path.includes('/meetings/rtc/rooms/') || path === '/api/instant-message/messages') {
-        VoipBridge.traceIncoming(`apiEnvelope code=${envelope.code} dataPresent=${envelope.data != null}`, VoipBridge.current?.callId ?? '')
-      }
       if ((captured === null && run !== VoipBridge.generation) || response.responseCode !== 200 || envelope.code !== '0000') throw new Error('CALL_ACTION_FAILED')
       return envelope.data
     } catch (error) {
-      if (path.includes('/meetings/rtc/rooms/') || path === '/api/instant-message/messages') {
-        VoipBridge.traceIncoming(`apiRequestFailed code=${(error as BusinessError).code ?? 'unknown'}`, VoipBridge.current?.callId ?? '')
-      }
       throw new Error((error as BusinessError).message ?? 'CALL_ACTION_FAILED')
     } finally { connection.destroy() }
   }
@@ -632,9 +616,7 @@ export class VoipBridge {
     if (!call || !config) return
     if (call.callerId === config.userId) {
       const invitation: InvitationBody = { callId: call.callId, roomName: call.roomName ?? '', mediaType: call.mediaType }
-      VoipBridge.traceIncoming('inviteSendStarting', call.callId)
       const result = await VoipBridge.request('/api/instant-message/messages', JSON.stringify({ convId: call.convId, deviceId: config.deviceId, clientMsgId: call.callId, msgType: 'voip', body: invitation }), true, config)
-      VoipBridge.traceIncoming(`inviteSendSucceeded msgIdPresent=${(result.msgId ?? '').length > 0}`, call.callId)
       if (VoipBridge.generation !== run || VoipBridge.current?.callId !== call.callId) { call.msgId = result.msgId; VoipBridge.notifyBusinessEnd(call, 'cancel', config); return }
       const next = VoipBridge.parse(JSON.stringify(VoipBridge.current)); next.msgId = result.msgId; next.version++
       const now = Date.now(); next.expiresAt = VoipBusinessPolicy.ringDeadline(result.sendTime, now)
@@ -645,7 +627,6 @@ export class VoipBridge {
         await VoipBridge.request('/answered', JSON.stringify({ convId: call.convId, msgId: call.msgId, callId: call.callId, roomName: call.roomName }))
       } catch (error) {
         if (run === VoipBridge.generation && VoipBridge.current?.callId === call.callId) {
-          VoipBridge.traceIncoming(`answerReportFailed code=${(error as BusinessError).code}`, call.callId)
           VoipBridge.emit('controlWarning', 'CALL_ANSWER_REPORT_FAILED')
         }
       }
@@ -721,7 +702,6 @@ export class VoipBridge {
         // The system answer opens the media Ability. Audio capture and routing also need its foreground window.
         if (VoipBridge.pendingSystemAnswer?.callId !== call.callId) {
           VoipBridge.pendingSystemAnswer = { callId: call.callId, mediaType }
-          VoipBridge.traceIncoming(`systemAnswerWaitingForWindow media=${mediaType}`, call.callId)
         }
         return
       }
@@ -732,7 +712,6 @@ export class VoipBridge {
         if (allowed && mediaType === 'video' && !nativeAnswer && run === VoipBridge.generation && VoipBridge.current?.callId === call.callId &&
           VoipBridge.current.state === 'ringing') await VoipBridge.ensurePermissions('video')
         if (run !== VoipBridge.generation || VoipBridge.current?.callId !== call.callId || VoipBridge.current.state !== 'ringing') return
-        if (systemAnswer) VoipBridge.traceIncoming(`systemAccept media=${mediaType} permission=${allowed}`, call.callId)
         if (!allowed) {
           VoipBridge.emit('error', 'CALL_PERMISSION_REQUIRED')
           if (systemAnswer) VoipBridge.finish('permissionRequired', false)
@@ -787,7 +766,6 @@ export class VoipBridge {
     VoipBridge.nativeVoiceStartup = null
     try { await VoipBridge.nativeVoiceStop?.() } catch (error) {
       if (VoipBridge.current?.callId === id) {
-        VoipBridge.traceIncoming(`nativeVoiceHandoffFailed code=${(error as BusinessError).code}`, id)
         VoipBridge.finish('mediaFailed')
       }
       return
@@ -803,19 +781,15 @@ export class VoipBridge {
     if (!context) return false
     const permissions: Permissions[] = ['ohos.permission.MICROPHONE']
     if (mediaType === 'video') permissions.push('ohos.permission.CAMERA')
-    const id = VoipBridge.current?.callId ?? ''
     try {
       const manager = abilityAccessCtrl.createAtManager()
       const token = context.applicationInfo.accessTokenId
       const missing = permissions.filter(permission => manager.checkAccessTokenSync(token, permission) !== 0)
       if (!missing.length) return true
-      VoipBridge.traceIncoming(`permissionRequest media=${mediaType}`, id)
       const result = await manager.requestPermissionsFromUser(context, missing)
       const allowed = result.authResults.length === missing.length && result.authResults.every(value => value === 0)
-      VoipBridge.traceIncoming(`permissionResult media=${mediaType} allowed=${allowed} dialog=${result.dialogShownResults?.includes(true) === true}`, id)
       return allowed
     } catch (error) {
-      VoipBridge.traceIncoming(`permissionRequestFailed media=${mediaType} code=${(error as BusinessError).code}`, id)
       return false
     }
   }
@@ -839,9 +813,8 @@ export class VoipBridge {
   }
   static startMedia(call: CallData): void {
     const run = VoipBridge.generation
-    VoipBridge.connect(call).catch((error: BusinessError) => {
+    VoipBridge.connect(call).catch(() => {
       if (run !== VoipBridge.generation || VoipBridge.current?.callId !== call.callId) return
-      VoipBridge.traceIncoming(`mediaConnectFailed code=${error.code}`, call.callId)
       VoipBridge.finish('mediaFailed')
     })
   }
@@ -852,14 +825,12 @@ export class VoipBridge {
     if (!handoff) { VoipBridge.connected = false; VoipBridge.peerReady = false; VoipBridge.readySent = false }
     if (call.mediaType !== 'video') VoipBridge.camera = false
     const run = VoipBridge.generation
-    VoipBridge.traceIncoming('mediaCredentialsStarting', call.callId)
     const credentials = VoipBridge.business() ? await VoipBridge.request(`/api/instant-message/meetings/rtc/rooms/${encodeURIComponent(call.roomName ?? '')}/tokens`, JSON.stringify({ platform: 'harmonyos', deviceId: VoipBridge.configuration?.deviceId, displayName: VoipBridge.configuration?.userId }), true) : await VoipBridge.request(`/${call.callId}/credentials`, '{}')
     if (VoipBridge.business()) { credentials.serverUrl = credentials.wsUrl; credentials.participantToken = credentials.token }
     if (run !== VoipBridge.generation || VoipBridge.current?.callId !== call.callId || VoipBridge.terminal.has(call.callId)) return
     const signal = credentials.serverUrl ?? ''
     if (!signal.startsWith('wss://') && !(VoipBridge.configuration?.development && signal.startsWith('ws://'))) throw new Error('CALL_INSECURE_MEDIA_URL')
     VoipBridge.speaker(VoipBridge.current?.mediaType === 'video', false)
-    VoipBridge.traceIncoming('mediaEndpointReady', call.callId)
     if (VoipBridge.nativeVoiceCallId === call.callId) {
       const context = VoipBridge.context, start = VoipBridge.nativeVoiceStart
       const token = credentials.participantToken
@@ -872,7 +843,6 @@ export class VoipBridge {
     }
     const peerId = call.callerId === VoipBridge.configuration?.userId ? call.calleeId : call.callerId
     VoipBridge.media(JSON.stringify({ op: 'connect', protocol: call.protocol, callId: call.callId, peerId, serverUrl: credentials.serverUrl, participantToken: credentials.participantToken, mediaType: call.mediaType, microphoneEnabled: VoipBridge.microphone, cameraEnabled: VoipBridge.camera }))
-    VoipBridge.traceIncoming('mediaConnectCommandSent', call.callId)
     if (!VoipBridge.mediaForeground) VoipBridge.showMedia()
   }
   static showMedia(): void {
@@ -880,11 +850,8 @@ export class VoipBridge {
     if (!call || !context) return
     const bundleName = context.abilityInfo.bundleName
     const moduleName = context.abilityInfo.moduleName
-    context.startAbility({ bundleName, moduleName, abilityName: 'NuwaxVoipMediaAbility' }).then(() => {
-      VoipBridge.traceIncoming('mediaAbilityStarted', call.callId)
-    }).catch((error: BusinessError) => {
+    context.startAbility({ bundleName, moduleName, abilityName: 'NuwaxVoipMediaAbility' }).catch(() => {
       if (VoipBridge.current?.callId !== call.callId) return
-      VoipBridge.traceIncoming(`mediaAbilityFailed code=${error.code}`, call.callId)
       VoipBridge.emit('error', 'CALL_MEDIA_HOST_FAILED')
     })
   }
@@ -896,8 +863,7 @@ export class VoipBridge {
         VoipBridge.nativeVoiceCallId = ''
         VoipBridge.nativeVoiceStartup = null
         const stop = VoipBridge.nativeVoiceStop
-        if (stop) stop().catch((error: BusinessError) =>
-          VoipBridge.traceIncoming(`nativeVoiceStopFailed code=${error.code}`, command.callId ?? ''))
+        if (stop) stop().catch(() => {})
       }
       return
     }
@@ -915,16 +881,10 @@ export class VoipBridge {
   static mediaEvent(raw: string): void {
     try {
       const event = JSON.parse(raw) as MediaEvent
-      if (event.callId && ['connected', 'peerMediaReady', 'peerParticipantConnected', 'peerParticipantDisconnected',
-        'peerTrackSubscribed', 'connectionState', 'reconnecting', 'disconnected', 'error'].includes(event.type)) {
-        VoipBridge.traceIncoming(`mediaEvent=${event.type} code=${event.code ?? ''} fatal=${event.fatal ?? ''}`, event.callId)
-      }
       if (event.type === 'disconnected' && event.released === true) {
-        if (event.callId) VoipBridge.traceIncoming('mediaWebReleased', event.callId)
         return
       }
       if (event.type === 'webReady') {
-        if (VoipBridge.current) VoipBridge.traceIncoming('mediaWebReady', VoipBridge.current.callId)
         VoipBridge.mediaReady = true; const pending = VoipBridge.commands; VoipBridge.commands = []
         pending.forEach(command => VoipBridge.media(command)); return
       }
@@ -944,9 +904,8 @@ export class VoipBridge {
         else VoipBridge.refreshAudioRoute()
         if (VoipBridge.nativeVoiceCallId !== call.callId) VoipBridge.startTask()
         const id = call.callId, run = VoipBridge.generation
-        if (firstConnection && VoipBridge.business()) VoipBridge.mediaJoined().catch((error: BusinessError) => {
+        if (firstConnection && VoipBridge.business()) VoipBridge.mediaJoined().catch(() => {
           if (run === VoipBridge.generation && VoipBridge.current?.callId === id) {
-            VoipBridge.traceIncoming(`mediaJoinedFailed code=${error.code}`, id)
             VoipBridge.finish('mediaFailed')
           }
         })
@@ -986,14 +945,12 @@ export class VoipBridge {
       const result = await voipCall.reportOutgoingCall({ callId: id, voipCallType: call.mediaType === 'video' ? voipCall.VoipCallType.VOIP_CALL_VIDEO : voipCall.VoipCallType.VOIP_CALL_VOICE,
         userName: call.calleeDisplayName ?? call.calleeId, userProfile: picture, abilityName: 'NuwaxVoipMediaAbility',
         voipCallState: voipCall.VoipCallState.VOIP_CALL_STATE_DIALING, isConferenceCall: false })
-      VoipBridge.traceIncoming(`systemOutgoingReport result=${result}`, call.callId)
       if (run !== VoipBridge.generation || VoipBridge.current?.callId !== call.callId) {
         await voipCall.reportCallStateChange(id, voipCall.VoipCallState.VOIP_CALL_STATE_DISCONNECTED); return
       }
       if (result !== voipCall.ErrorReason.ERROR_NONE) VoipBridge.finish('systemFailed')
     } catch (error) {
       if (run === VoipBridge.generation && VoipBridge.current?.callId === call.callId) {
-        VoipBridge.traceIncoming(`systemOutgoingReportFailed code=${(error as BusinessError).code ?? 'unknown'}`, call.callId)
         VoipBridge.finish('systemFailed')
       }
     }
@@ -1009,7 +966,6 @@ export class VoipBridge {
       return { callId: info.callId, data: '' }
     }
     if (info.callId) return { callId: info.callId, data: info.data }
-    VoipBridge.traceIncoming(`pushEnvelope sdkData=${typeof info.data} envelopeId=${typeof envelope?.callId} envelopeData=${typeof envelope?.data} header=${typeof envelope?.header}`)
     return null
   }
   static pushInvitation(raw: string): PushInvitation | null {
@@ -1199,7 +1155,6 @@ export class VoipBridge {
     VoipBridge.incomingRingtone = ringtone
     const fail = (error: BusinessError): void => {
       if (VoipBridge.incomingRingtone !== ringtone) return
-      VoipBridge.traceIncoming(`ringtoneFailed code=${error.code}`, ringtone.callId)
       VoipBridge.stopIncomingRingtone(callId)
     }
     try {
@@ -1214,7 +1169,6 @@ export class VoipBridge {
         return
       }
       if (ringerMode !== audio.AudioRingMode.RINGER_MODE_NORMAL) {
-        VoipBridge.traceIncoming('ringtoneSuppressedByMode', ringtone.callId)
         VoipBridge.stopIncomingRingtone(callId)
         return
       }
@@ -1238,8 +1192,6 @@ export class VoipBridge {
             }
             player.loop = true
             player.play().catch(fail)
-          } else if (state === 'playing') {
-            VoipBridge.traceIncoming('ringtonePlaying', ringtone.callId)
           }
         } catch (error) { fail(error as BusinessError) }
       })
@@ -1277,7 +1229,6 @@ export class VoipBridge {
     const fail = (error: BusinessError): void => {
       if (VoipBridge.outgoingRingtone !== ringtone) return
       console.warn(`[NuwaxVoip] outgoing ringtone failed: ${error.code}`)
-      VoipBridge.traceIncoming(`outgoingRingtoneFailed code=${error.code}`, id)
       VoipBridge.stopOutgoingRingtone(id)
     }
     ringtone.timer = setTimeout(() => VoipBridge.stopOutgoingRingtone(id), 95000)
@@ -1302,8 +1253,6 @@ export class VoipBridge {
             if (call.expiresAt <= Date.now()) { VoipBridge.stopOutgoingRingtone(id); return }
             player.loop = true
             player.play().catch(fail)
-          } else if (state === 'playing') {
-            console.info('[NuwaxVoip] outgoing ringtone playing')
           }
         } catch (error) { fail(error as BusinessError) }
       })
@@ -1321,9 +1270,7 @@ export class VoipBridge {
     if (!player) { ringtone.closeSource?.(); return }
     VoipBridge.outgoingRingtoneRelease = Promise.resolve().then(() => player.release()).finally(() => {
       ringtone.closeSource?.()
-    }).catch((error: BusinessError): void => {
-      VoipBridge.traceIncoming(`outgoingRingtoneReleaseFailed code=${error.code}`, ringtone.callId)
-    })
+    }).catch(() => {})
   }
   /**
    * 震动模式下由端上循环驱动震动（与 Android 前台服务的波形一致：约 250ms 震、1000ms 停）。
@@ -1334,26 +1281,17 @@ export class VoipBridge {
     const pulse = (): void => {
       if (VoipBridge.incomingRingtone !== ringtone) return
       try {
-        vibrator.startVibration({ type: 'time', duration: 250 }, INCOMING_VIBRATION_ATTRIBUTE).catch((error: BusinessError): void => {
-          VoipBridge.traceIncoming(`vibrationFailed code=${error.code}`, ringtone.callId)
-        })
-      } catch (error) {
-        VoipBridge.traceIncoming(`vibrationFailed code=${(error as BusinessError).code}`, ringtone.callId)
-      }
+        vibrator.startVibration({ type: 'time', duration: 250 }, INCOMING_VIBRATION_ATTRIBUTE).catch(() => {})
+      } catch (_) {}
     }
     pulse()
     ringtone.vibrationTimer = setInterval(pulse, 1250)
-    VoipBridge.traceIncoming('ringtoneVibratingByMode', ringtone.callId)
   }
   private static stopIncomingVibration(ringtone: IncomingRingtone): void {
     if (ringtone.vibrationTimer === undefined) return
     clearInterval(ringtone.vibrationTimer)
     ringtone.vibrationTimer = undefined
-    try {
-      vibrator.stopVibrationSync()
-    } catch (error) {
-      VoipBridge.traceIncoming(`vibrationStopFailed code=${(error as BusinessError).code}`, ringtone.callId)
-    }
+    try { vibrator.stopVibrationSync() } catch (_) {}
   }
   private static stopIncomingRingtone(callId?: string): void {
     const ringtone = VoipBridge.incomingRingtone
@@ -1362,11 +1300,8 @@ export class VoipBridge {
     VoipBridge.stopIncomingVibration(ringtone)
     const player = ringtone.player
     if (!player) return
-    VoipBridge.ringtoneRelease = Promise.resolve().then(() => player.release()).then(() => {
-      VoipBridge.traceIncoming('ringtoneReleased', ringtone.callId)
-    }).finally(() => ringtone.closeSource?.()).catch((error: BusinessError): void => {
-      VoipBridge.traceIncoming(`ringtoneReleaseFailed code=${error.code}`, ringtone.callId)
-    })
+    VoipBridge.ringtoneRelease = Promise.resolve().then(() => player.release())
+      .finally(() => ringtone.closeSource?.()).catch(() => {})
   }
   static clearPendingIncoming(): void {
     const pending = VoipBridge.pendingIncoming
@@ -1431,14 +1366,11 @@ export class VoipBridge {
           VoipBridge.releaseIncomingControl(callId)
         })
         VoipBridge.incomingControlDelay = { callId, requestId: delay.requestId }
-        VoipBridge.traceIncoming('incomingControlDelayStarted', callId)
-      } catch (error) {
-        VoipBridge.traceIncoming(`incomingControlDelayUnavailable code=${(error as BusinessError).code ?? 'unknown'}`, callId)
-      }
+      } catch (_) {}
     }
     if (!VoipBridge.socket || Date.now() > VoipBridge.imControlDeadline) {
       try { VoipBridge.startStream() }
-      catch (error) { VoipBridge.traceIncoming(`incomingControlReconnectFailed code=${(error as BusinessError).code ?? 'unknown'}`, callId) }
+      catch (_) {}
     }
   }
   private static releaseIncomingControl(callId?: string): void {
@@ -1468,7 +1400,6 @@ export class VoipBridge {
     VoipBridge.restore()
     const delivery = VoipBridge.pushDelivery(info)
     if (!delivery) {
-      VoipBridge.traceIncoming('pushMissingCallId')
       return
     }
     const id = delivery.callId
@@ -1477,13 +1408,11 @@ export class VoipBridge {
     if (pending && pending.invite.expiresAt <= Date.now()) VoipBridge.expirePendingIncoming(pending)
     const livePending = VoipBridge.pendingIncoming
     if (livePending && id === livePending.nativeId) {
-      VoipBridge.traceIncoming('pushAlreadyPending', livePending.invite.callId)
       return
     }
     const invite = VoipBridge.pushInvitation(delivery.data)
     if (!invite) {
       if (id === VoipBridge.nativeId) return
-      VoipBridge.traceIncoming(VoipBridge.configuration ? 'pushInvalidInvitation' : 'pushNoSession')
       await voipCall.reportIncomingCallError(id, voipCall.VoipCallFailureCause.OTHER)
       return
     }
@@ -1499,12 +1428,10 @@ export class VoipBridge {
       VoipBridge.backfillCallerAvatar(current, VoipBridge.avatarReference(invite.senderAvatar))
     }
     if (id === VoipBridge.nativeId) {
-      VoipBridge.traceIncoming('pushAlreadyReported', invite.callId)
       return
     }
     if (VoipBridge.pendingIncoming || VoipBridge.nativeId || VoipBridge.reportedInvitations.has(invite.callId) ||
       (current && (invite.scene === 'meeting' || current.callId !== invite.callId || current.state !== 'ringing'))) {
-      VoipBridge.traceIncoming(`pushBusy pending=${VoipBridge.pendingIncoming != null} native=${!!VoipBridge.nativeId} state=${current?.state ?? 'none'}`, invite.callId)
       await voipCall.reportIncomingCallError(id, voipCall.VoipCallFailureCause.ROUTE_BUSY); return
     }
     await VoipBridge.presentIncoming(invite, id)
@@ -1515,7 +1442,6 @@ export class VoipBridge {
       timer: -1 }
     pending.timer = setTimeout(() => VoipBridge.expirePendingIncoming(pending), invite.expiresAt - Date.now())
     VoipBridge.pendingIncoming = pending
-    VoipBridge.traceIncoming(verifiedCall ? 'onlineInvitation' : 'received', invite.callId)
     VoipBridge.keepIncomingControl(invite.callId)
     try {
       const verification = verifiedCall ? Promise.resolve<ResolvedIncoming | null>({ call: verifiedCall, callerAvatar: verifiedCall.callerAvatar }) :
@@ -1536,7 +1462,6 @@ export class VoipBridge {
           voipCallState: voipCall.VoipCallState.VOIP_CALL_STATE_RINGING, showBannerForIncomingCall: true, isConferenceCall: meeting,
           isVoiceAnswerSupported: true, isUserMuteRingToneAllowed: true })
         if (result !== voipCall.ErrorReason.ERROR_NONE) {
-          VoipBridge.traceIncoming(`systemRingRejected code=${result}`, invite.callId)
           throw new Error('CALL_SYSTEM_UNAVAILABLE')
         }
       } finally { picture.release() }
@@ -1547,15 +1472,12 @@ export class VoipBridge {
       // The system identifier and business identifier represent the same call in different APIs.
       VoipBridge.nativeId = id
       VoipBridge.rememberCallId(VoipBridge.reportedInvitations, invite.callId)
-      VoipBridge.traceIncoming('systemRinging', invite.callId)
-      VoipBridge.traceIncoming(avatar ? 'systemAvatar=profile' : 'systemAvatar=fallback', invite.callId)
       const resolved = await verification
       if (VoipBridge.pendingIncoming !== pending) return
       if (!resolved || invite.expiresAt <= Date.now() || VoipBridge.terminal.has(invite.callId)) {
         VoipBridge.dismissPendingIncoming()
         return
       }
-      VoipBridge.traceIncoming('verified', invite.callId)
       if (resolved.meeting) {
         pending.meeting = resolved.meeting
         if (!pending.action && !pending.ringtoneMuted) VoipBridge.startIncomingRingtone(invite.callId, invite.expiresAt)
@@ -1578,7 +1500,6 @@ export class VoipBridge {
       }
     } catch (error) {
       if (VoipBridge.pendingIncoming !== pending) return
-      VoipBridge.traceIncoming(`incomingFailed code=${(error as BusinessError).code}`, invite.callId)
       if (!verifiedCall && VoipBridge.nativeId !== id) voipCall.reportIncomingCallError(id, voipCall.VoipCallFailureCause.OTHER).catch(() => {})
       VoipBridge.dismissPendingIncoming()
       if (verifiedCall) VoipBridge.adopt(verifiedCall)
@@ -1590,7 +1511,6 @@ export class VoipBridge {
     if (!pending && info.callId !== VoipBridge.nativeId) return
     const event = info.voipCallUiEvent
     const callId = pending?.invite.callId ?? VoipBridge.current?.callId ?? ''
-    VoipBridge.traceIncoming(`systemUiEvent=${event}`, callId)
     if (event === voipCall.VoipCallUiEvent.VOIP_CALL_EVENT_VOICE_ANSWER || event === voipCall.VoipCallUiEvent.VOIP_CALL_EVENT_VIDEO_ANSWER) {
       const media = event === voipCall.VoipCallUiEvent.VOIP_CALL_EVENT_VIDEO_ANSWER ? 'video' : 'audio'
       if (pending && pending.action) return
@@ -1630,9 +1550,7 @@ export class VoipBridge {
     const report = mediaType
       ? voipCall.reportCallStateChange(id, state, mediaType === 'video' ? voipCall.VoipCallType.VOIP_CALL_VIDEO : voipCall.VoipCallType.VOIP_CALL_VOICE)
       : voipCall.reportCallStateChange(id, state)
-    report.then(() => {
-      if (callId) VoipBridge.traceIncoming(`systemState=${state}`, callId)
-    }).catch(() => {})
+    report.catch(() => {})
   }
   static refreshAudioRoute(): void {
     const call = VoipBridge.current
@@ -1641,8 +1559,8 @@ export class VoipBridge {
     try {
       const routing = audio.getAudioManager().getRoutingManager()
       const devices = routing.getPreferredOutputDeviceForRendererInfoSync({
-        usage: call.mediaType === 'video' ? audio.StreamUsage.STREAM_USAGE_VIDEO_COMMUNICATION :
-          audio.StreamUsage.STREAM_USAGE_VOICE_COMMUNICATION,
+        usage: VoipBridge.nativeVoiceCallId === call.callId ? audio.StreamUsage.STREAM_USAGE_VOICE_COMMUNICATION :
+          audio.StreamUsage.STREAM_USAGE_MUSIC,
         rendererFlags: 0,
       })
       const callAudio = VoipBridge.callAudioRouting
@@ -1659,15 +1577,20 @@ export class VoipBridge {
     VoipBridge.emit('audioRoute')
     VoipBridge.emit('speaker', '', undefined, '', VoipBridge.speakerEnabled)
   }
-  /**
-   * ArkWeb/WebRTC 的远端音频属于 VoIP 播放流。鸿蒙已废弃的
-   * AudioRoutingManager.setCommunicationDevice 只会改变通信设备标记，不能切换这类流的
-   * 实际出口；语音和视频都必须通过 VOICE_COMMUNICATION AudioSession 选择默认设备。
-   */
+  /** ArkWeb's remote WebRTC renderer uses the music route on HarmonyOS. */
   private static async setCallAudioDevice(id: string, enabled: boolean): Promise<void> {
     let routing = VoipBridge.callAudioRouting
     if (!routing) {
-      const session = audio.getAudioManager().getSessionManager()
+      const manager = audio.getAudioManager()
+      const session = manager.getSessionManager()
+      const devices = manager.getRoutingManager().getPreferredOutputDeviceForRendererInfoSync({
+        usage: audio.StreamUsage.STREAM_USAGE_MUSIC, rendererFlags: 0,
+      })
+      let enhanced: audio.AudioDeviceEnhanceManager | undefined
+      try {
+        const available = manager.getDeviceEnhanceManager?.()
+        if (available?.isEnhancedRoutingSupported()) enhanced = available
+      } catch (_) {}
       const listener = (event: audio.CurrentOutputDeviceChangedEvent): void => {
         const active = VoipBridge.callAudioRouting
         if (!active || active.callId !== id || VoipBridge.current?.callId !== id) return
@@ -1675,7 +1598,8 @@ export class VoipBridge {
         VoipBridge.refreshAudioRoute()
       }
       routing = {
-        callId: id, session, listener, ownsSession: false,
+        callId: id, session, listener, ownsSession: false, enhancedSelected: false,
+        previousMediaDevice: devices[0], enhanced,
         previousDevice: session.isAudioSessionActivated() ? session.getDefaultOutputDevice() : audio.DeviceType.DEFAULT,
       }
       session.on('currentOutputDeviceChanged', listener)
@@ -1689,6 +1613,15 @@ export class VoipBridge {
     }
     if (VoipBridge.current?.callId !== id) return
     await session.setDefaultOutputDevice(enabled ? audio.DeviceType.SPEAKER : audio.DeviceType.EARPIECE)
+    if (VoipBridge.current?.callId !== id) return
+    if (routing.enhanced) {
+      const target = enabled ? audio.DeviceType.SPEAKER : audio.DeviceType.EARPIECE
+      const device = audio.getAudioManager().getRoutingManager()
+        .getAvailableDevices(audio.DeviceUsage.CALL_OUTPUT_DEVICES).find(item => item.deviceType === target)
+      if (!device) throw new Error('CALL_AUDIO_OUTPUT_UNAVAILABLE')
+      await routing.enhanced.selectOutputDevice(device)
+      routing.enhancedSelected = true
+    }
   }
   private static restoreCallAudioDevice(id: string): void {
     VoipBridge.audioRouteWork = VoipBridge.audioRouteWork.then(async () => {
@@ -1698,13 +1631,14 @@ export class VoipBridge {
       const session = routing.session
       try { session.off('currentOutputDeviceChanged', routing.listener) } catch (_) {}
       try {
+        if (routing.enhancedSelected && routing.previousMediaDevice) {
+          try { await routing.enhanced?.selectOutputDevice(routing.previousMediaDevice) } catch (_) {}
+        }
         await session.setDefaultOutputDevice(routing.previousDevice)
       } finally {
         if (routing.ownsSession && session.isAudioSessionActivated()) await session.deactivateAudioSession()
       }
-    }).catch((error: BusinessError) => {
-      VoipBridge.traceIncoming(`callAudioRestoreFailed code=${error.code}`, id)
-    })
+    }).catch(() => {})
   }
   static speaker(enabled: boolean, manual: boolean = true, reportSystem: boolean = true): void {
     const call = VoipBridge.current, id = call?.callId, run = VoipBridge.generation
@@ -1718,19 +1652,15 @@ export class VoipBridge {
     VoipBridge.audioRouteWork = VoipBridge.audioRouteWork.then(async () => {
       if (!live()) return
       VoipBridge.refreshAudioRoute()
-      if (!manual && call?.mediaType !== 'video' &&
-        (VoipBridge.audioRoute === 'bluetooth' || VoipBridge.audioRoute === 'headset')) return
+      if (!manual && (VoipBridge.audioRoute === 'bluetooth' || VoipBridge.audioRoute === 'headset')) return
       await VoipBridge.setCallAudioDevice(id, enabled)
       if (live() && manual && reportSystem && VoipBridge.nativeId) {
         try {
           await voipCall.reportCallAudioEventChange(VoipBridge.nativeId, enabled ?
             voipCall.CallAudioEvent.AUDIO_EVENT_SPEAKER_ON : voipCall.CallAudioEvent.AUDIO_EVENT_SPEAKER_OFF)
-        } catch (error) {
-          VoipBridge.traceIncoming(`systemAudioRouteReportFailed code=${(error as BusinessError).code}`, id)
-        }
+        } catch (_) {}
       }
-    }).catch((error: BusinessError) => {
-      if (live()) VoipBridge.traceIncoming(`audioRouteFailed code=${error.code}`, id)
+    }).catch(() => {
       if (live() && manual) VoipBridge.emit('error', 'CALL_AUDIO_ROUTE_FAILED')
     }).finally(() => {
       if (!live()) return
@@ -1750,7 +1680,6 @@ export class VoipBridge {
       await backgroundTaskManager.startBackgroundRunning(context, backgroundTaskManager.BackgroundMode.VOIP, agent)
       VoipBridge.taskCallId = id
       VoipBridge.taskContext = context
-      VoipBridge.traceIncoming('mediaBackgroundRunning', id)
     }).catch(() => {
       if (run !== VoipBridge.generation || VoipBridge.current?.callId !== id) return
       VoipBridge.emit('error', 'CALL_BACKGROUND_UNAVAILABLE')
@@ -1766,10 +1695,7 @@ export class VoipBridge {
       VoipBridge.taskContext = null
       try {
         await backgroundTaskManager.stopBackgroundRunning(context)
-        VoipBridge.traceIncoming('mediaBackgroundReleased', id)
-      } catch (error) {
-        VoipBridge.traceIncoming(`mediaBackgroundReleaseFailed code=${(error as BusinessError).code}`, id)
-      }
+      } catch (_) {}
     })
   }
   static finish(reason: string = '', notifyRemote: boolean = true): void {
@@ -1780,7 +1706,6 @@ export class VoipBridge {
     VoipBridge.pendingSystemAnswer = null
     VoipBridge.nativeHandoffCallId = ''
     const call = VoipBridge.current
-    if (call) VoipBridge.traceIncoming(`finish reason=${reason || 'unspecified'} state=${call.state} notifyRemote=${notifyRemote}`, call.callId)
     if (notifyRemote && call && VoipBridge.business()) VoipBridge.notifyBusinessEnd(call, reason)
     if (notifyRemote && !VoipBridge.business() && call && reason && reason !== 'answeredElsewhere' && reason !== 'sessionChanged') {
       const action = call.state === 'ringing' ? (call.calleeId === VoipBridge.configuration?.userId ? 'reject' : 'cancel') : 'end'
@@ -1801,9 +1726,6 @@ export class VoipBridge {
     VoipBridge.cameraSwitching = false; VoipBridge.remoteVideo = false; VoipBridge.audioRoutePending = false
     VoipBridge.mediaIssues.clear()
     VoipBridge.listeners.forEach(callback => callback())
-  }
-  static traceIncoming(stage: string, callId: string = ''): void {
-    if (BuildProfile.DEBUG) console.info(`[NuwaxVoip] ${stage}${callId ? ' callId=' + callId : ''}`)
   }
   static rememberCallId(ids: Set<string>, id: string): void {
     ids.add(id)

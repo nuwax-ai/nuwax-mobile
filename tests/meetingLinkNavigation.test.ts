@@ -7,6 +7,8 @@ describe("App meeting link navigation", () => {
   const end = system.indexOf("/**", start);
   const helper = system.slice(start, end);
   const chat = readFileSync("pages/message/components/chat-view.uvue", "utf8");
+  const preview = readFileSync("pages/message/components/chat-view-runtime/chat-media-preview.uts", "utf8");
+  const actions = readFileSync("pages/message/components/chat-view-runtime/chat-message-actions.uts", "utf8");
 
   it("routes Harmony meeting links to the native join page", () => {
     expect(helper).toContain("// #ifdef APP-ANDROID || APP-IOS || APP-HARMONY");
@@ -16,9 +18,9 @@ describe("App meeting link navigation", () => {
   });
 
   it("uses the meeting-link interceptor for message links and action cards", () => {
-    expect(chat).toContain("handleExternalLinkInWebview(url, \"\")");
-    expect(chat).toContain("if (openNativeMeetingInviteLink(url)) return;");
+    expect(preview).toContain("handleExternalLinkInWebview(url, \"\")");
+    expect(preview).toContain("if (openNativeMeetingInviteLink(url)) return;");
     expect(chat).toContain("@join=\"handleBubbleTap(msg)\"");
-    expect(chat).toContain("/subpackages/pages/im-meeting/im-meeting-room?room=");
+    expect(actions).toContain("/subpackages/pages/im-meeting/im-meeting-room?room=");
   });
 });

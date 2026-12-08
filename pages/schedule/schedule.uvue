@@ -162,15 +162,16 @@
             class="contacts__row"
             @click="pickContact(person.userId)"
           >
-            <image
-              v-if="person.avatar.length > 0"
-              class="contacts__avatar"
-              :src="person.avatar"
-              mode="aspectFill"
-              @error="clearContactAvatar(index)"
-            />
-            <view v-else class="contacts__avatar" :style="avatarStyle(person.name)">
+            <!-- 字母渐变底常驻，图片覆盖其上：加载中 / 加载失败都不会出现空白格 -->
+            <view class="contacts__avatar" :style="avatarStyle(person.name)">
               <text class="contacts__letters">{{ avatarLetters(person.name) }}</text>
+              <image
+                v-if="person.avatar.length > 0 && person.avatarFailed != true"
+                class="contacts__avatar-img"
+                :src="person.avatar"
+                mode="aspectFill"
+                @error="onContactAvatarError(person.userId)"
+              />
             </view>
             <view class="contacts__main">
               <text class="contacts__name" :lines="1">{{ person.name }}</text>
@@ -210,6 +211,8 @@
     avatar: string = "";
     /** 接口原始头像地址，勿把换链后的 blob:/data: 地址带出去。 */
     avatarRaw: string = "";
+    /** 当前展示地址加载失败：保留字母渐变底，不清空地址（换链成功后可复位重试）。 */
+    avatarFailed: boolean = false;
     remark: string = "";
   }
 
@@ -224,6 +227,7 @@
       copy.name = rows[i].name;
       copy.avatar = rows[i].avatar;
       copy.avatarRaw = rows[i].avatarRaw;
+      copy.avatarFailed = rows[i].avatarFailed;
       copy.remark = rows[i].remark;
       next.push(copy);
     }
@@ -406,13 +410,13 @@
     for (let i = 0; i < list.length; i++) {
       if (list[i].userId == userId) {
         selectedContactName.value = list[i].name;
-        selectedContactAvatar.value = list[i].avatar;
-        // 列表头像尚未换链完成时补一次异步解析，对比弹层才不是字母兜底。
+        selectedContactAvatar.value = list[i].avatarFailed == true ? "" : list[i].avatar;
+        // 列表头像尚未换链完成 / 直连失败时补一次异步解析，对比弹层才不是字母兜底。
         const raw = list[i].avatarRaw;
         if (selectedContactAvatar.value.length == 0 && raw.length > 0) {
           const pickedId = userId;
           resolveImAvatarDisplay(raw, CONTACT_AVATAR_SIZE).then((resolved: string): void => {
-            if (resolved.length > 0 && selectedContactId.value == pickedId) {
+            if (resolved.length > 0 && resolved != raw && selectedContactId.value == pickedId) {
               selectedContactAvatar.value = resolved;
             }
           });
@@ -426,14 +430,45 @@
     }, 30);
   }
 
-  function clearContactAvatar(index: number): void {
-    const list = contacts.value;
-    if (index < 0 || index >= list.length) {
+  /**
+   * 与 IM 消息页一致：失败只标记、保留地址，字母渐变底常驻。
+   * @error 在 Android 由原生图片栈回调，不在这一栈里读响应式表：
+   * 先收集失败用户，延时一拍再统一标记并整表刷新（IM scheduleRowsRefresh 同款）。
+   */
+  let pendingContactAvatarFailures: string[] = [];
+  let contactRowsRefreshTimer = 0;
+
+  function onContactAvatarError(userId: string): void {
+    if (userId.length == 0) {
       return;
     }
-    list[index].avatar = "";
-    // 整表重建强制重渲（Android/鸿蒙不追踪 ref 数组内实例属性的原地变更）。
-    contacts.value = copyContacts(list);
+    pendingContactAvatarFailures.push(userId);
+    if (contactRowsRefreshTimer != 0) {
+      return;
+    }
+    contactRowsRefreshTimer = setTimeout((): void => {
+      contactRowsRefreshTimer = 0;
+      const failed = pendingContactAvatarFailures;
+      pendingContactAvatarFailures = [];
+      const list = contacts.value;
+      let changed = false;
+      for (let i = 0; i < list.length; i++) {
+        if (list[i].avatarFailed) {
+          continue;
+        }
+        for (let j = 0; j < failed.length; j++) {
+          if (list[i].userId == failed[j]) {
+            list[i].avatarFailed = true;
+            changed = true;
+            break;
+          }
+        }
+      }
+      if (changed) {
+        // 整表重建强制重渲（Android/鸿蒙不追踪 ref 数组内实例属性的原地变更）。
+        contacts.value = copyContacts(list);
+      }
+    }, 50);
   }
 
   function avatarLetters(name: string): string {
@@ -493,7 +528,8 @@
     for (let i = 0; i < rows.length; i++) {
       const row = rows[i];
       const raw = row.avatarRaw;
-      if (raw.length == 0 || row.avatar.length > 0) {
+      // 受保护地址首帧为空，或直连失败（avatarFailed）后需要换链重试。
+      if (raw.length == 0 || (row.avatar.length > 0 && row.avatarFailed != true)) {
         continue;
       }
       resolveImAvatarDisplay(raw, CONTACT_AVATAR_SIZE).then((resolved: string): void => {
@@ -501,6 +537,7 @@
           return;
         }
         row.avatar = resolved;
+        row.avatarFailed = false;
         // Android/鸿蒙不追踪 ref 数组内实例属性的原地变更，整表重建强制重渲。
         contacts.value = copyContacts(contacts.value);
       });
@@ -717,6 +754,7 @@
   }
 
   .contacts__avatar {
+    position: relative;
     width: 44px;
     height: 44px;
     border-radius: 22px;
@@ -725,6 +763,15 @@
     justify-content: center;
     overflow: hidden;
     flex-shrink: 0;
+  }
+
+  /* 图片覆盖在字母底之上：加载中/失败时露出渐变字母，不出现空白格 */
+  .contacts__avatar-img {
+    position: absolute;
+    left: 0;
+    top: 0;
+    width: 44px;
+    height: 44px;
   }
 
   .contacts__letters {

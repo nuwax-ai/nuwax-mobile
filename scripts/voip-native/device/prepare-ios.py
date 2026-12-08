@@ -2,7 +2,7 @@
 """Generate isolated iOS 5.34 test or full business App hosts; never print signing material."""
 import os, json, plistlib, re, shutil, subprocess
 from pathlib import Path
-from ios_push_config import IOS_LAUNCH_STORYBOARD, IOS_VOIP_RINGTONE, selected_profile, selected_push_configuration
+from ios_push_config import IOS_INVITATION_RINGTONE, IOS_LAUNCH_STORYBOARD, selected_profile, selected_push_configuration
 ROOT=Path(__file__).resolve().parents[3]
 SDK=Path(os.environ['UNIAPPX_SDK_ROOT']).resolve()
 BUSINESS=os.environ.get('NUWAX_VOIP_BUSINESS_HOST')=='1'
@@ -101,7 +101,7 @@ info.update(CFBundleIdentifier='$(PRODUCT_BUNDLE_IDENTIFIER)',CFBundleExecutable
  NSCameraUsageDescription='用于您主动拨打或接听视频通话后的前台画面采集。',
  NSLocalNetworkUsageDescription='连接您指定的局域网 VoIP 测试服务，验证两台手机之间的语音和视频通话。',
  UILaunchStoryboardName='LaunchScreen',
- UIBackgroundModes=['audio','voip','remote-notification'])
+ UIBackgroundModes=['audio','remote-notification'])
 info['uniapp-x']={'appid':'__UNI__8BF05E4','uniRuntimeVersion':'5.34','ipatype':2,'dcloud_appkey':os.environ['DCLOUD_APPKEY']}
 info['NSAppTransportSecurity']={'NSAllowsLocalNetworking':True,'NSAllowsArbitraryLoads':True}
 # UIKit uses the launch storyboard declaration to size the app on older iPhones.
@@ -188,7 +188,8 @@ for p in sorted((RES/'uni_modules').iterdir()):
   if config.get('dependencies-pods'): pods[module]=config['dependencies-pods']
   pod_sources.update(config.get('dependencies-pod-sources', []))
  if p.name=='nuwax-voip':
-  deps += [{'sdk':'LiveCommunicationKit.framework','weak':True},{'sdk':'CallKit.framework'},{'sdk':'PushKit.framework'},{'sdk':'AVFoundation.framework'},{'sdk':'Security.framework'},{'sdk':'UserNotifications.framework'}]
+  voip_config=json.loads((ROOT/'uni_modules/nuwax-voip/utssdk/app-ios/config.json').read_text())
+  deps += [{'sdk':name} for name in voip_config['frameworks']]
   if BUSINESS:
    pods[module]=livekit_config['dependencies-pods']
    pod_sources.update(livekit_config['dependencies-pod-sources'])
@@ -199,15 +200,17 @@ for p in sorted((RES/'uni_modules').iterdir()):
 spec['targets']['UniAppX']={'type':'application','platform':'iOS','sources':[{'path':str(APP),'excludes':['Info.plist','*.entitlements','uni-app-x']}],
  'dependencies':frameworks+modules,
  'settings':{'base':{'PRODUCT_BUNDLE_IDENTIFIER':'com.nuwax.app','PRODUCT_NAME':'UniAppX','SWIFT_OBJC_INTERFACE_HEADER_NAME':'UniAppX-Swift.h','SWIFT_OBJC_BRIDGING_HEADER':'App/UniAppXDemo-Bridging-Header.h','INFOPLIST_FILE':'App/Info.plist','INFOPLIST_OUTPUT_FORMAT':'binary','CODE_SIGN_ENTITLEMENTS':'App/Test.entitlements','CODE_SIGN_STYLE':'Manual','PROVISIONING_PROFILE_SPECIFIER':os.environ['IOS_PROVISIONING_PROFILE_UUID'],'OTHER_LDFLAGS':['$(inherited)','-ObjC','-lc++','-lz','-lsqlite3'],'LD_RUNPATH_SEARCH_PATHS':['$(inherited)','@executable_path/Frameworks'],'ASSETCATALOG_COMPILER_APPICON_NAME':'AppIcon','TARGETED_DEVICE_FAMILY':'1,2'}}}
+if FORMAL:
+ spec['targets']['UniAppX']['settings']['base']['TARGETED_DEVICE_FAMILY']='1'
 spec['targets']['UniAppX']['sources'] += [
  {'path':str(APP/'uni-app-x'),'type':'folder','buildPhase':'resources'},
  {'path':str(SDK/'SDK/Resources/uni-static'),'type':'folder','buildPhase':'resources'},
  {'path':str(SDK/'SDK/Resources/uni-prompt.bundle'),'buildPhase':'resources'},
  {'path':str(SDK/'SDK/Resources/DCSVProgressHUD.bundle'),'buildPhase':'resources'}]
 if 'unimoduleNuwaxVoip' in spec['targets']:
- assert IOS_VOIP_RINGTONE.is_file(), 'Missing native iOS VoIP ringtone source'
- # CallKit and LiveCommunicationKit resolve the sound by name in the host App bundle.
- spec['targets']['UniAppX']['sources'].append({'path':str(IOS_VOIP_RINGTONE),'buildPhase':'resources'})
+ assert IOS_INVITATION_RINGTONE.is_file(), 'Missing iOS invitation ringtone source'
+ # iOS resolves notification sounds by filename in the main App bundle.
+ spec['targets']['UniAppX']['sources'].append({'path':str(IOS_INVITATION_RINGTONE),'buildPhase':'resources'})
 (OUT/'project.json').write_text(json.dumps(spec,indent=2))
 print('Generated isolated iOS host:',OUT,'with',len(modules),'UTS modules and',len(frameworks),'SDK frameworks')
 subprocess.run(['xcodegen','generate','--spec',str(OUT/'project.json'),'--project',str(OUT)],check=True)

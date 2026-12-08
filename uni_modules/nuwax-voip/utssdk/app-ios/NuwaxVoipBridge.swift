@@ -1,11 +1,8 @@
 import Foundation
 import UIKit
 import AVFoundation
-import CallKit
-import PushKit
 import Security
 import UserNotifications
-@preconcurrency import LiveCommunicationKit
 #if canImport(LiveKit)
 import LiveKit
 #else
@@ -32,7 +29,7 @@ import LiveKitClient
     private var reconnectTask: Task<Void, Never>?
     private var reconnectWindow = NuwaxVoipReconnectWindow()
     private var audioLifecycle: NuwaxVoipAudioLifecycle?
-    private var systemPaused = false, audioInterrupted = false
+    private var audioInterrupted = false
     private var history = NuwaxVoipCallHistory()
     private var historyStorage: NuwaxVoipHistoryStorage?
     private var room: Room?
@@ -48,31 +45,7 @@ import LiveKitClient
     private var audioRouteChosen = false
     private var defaultAudioRoutePending = false
     private var visibleCallPageID: String?
-    private var pushRegistry: PKPushRegistry?
-    private var callUUIDs: [String: UUID] = [:]
-    private struct PendingPush { let invitation: NuwaxVoipPushInvitation; var declined = false }
-    private var pendingPushes: [UUID: PendingPush] = [:]
-    /// Meeting ringing is a locator only: it never enters the 1:1 snapshot state machine.
-    private var meetingPushUUIDs = Set<UUID>()
-    private var meetingValidatedUUIDs = Set<UUID>()
-    private var meetingInvites: [UUID: NuwaxVoipPushInvitation] = [:]
-    private var meetingPasscodes: [UUID: String] = [:]
-    private var pendingMeetingAccept: (uuid: UUID, invitation: NuwaxVoipPushInvitation, passcode: String)?
-    private var meetingAcceptExpiry: Task<Void, Never>?
-    private var pendingPushExpiry: [UUID: Task<Void, Never>] = [:]
-    private var pushWork: [UUID: NuwaxVoipPushWork] = [:]
-    private var pushRegistration: NuwaxVoipApnsRegistration?
-    private var getuiBindingTask: Task<Void, Never>?
-    private var getuiBinding: (token: Data, cid: String)?
-    private var pushProvider: String { NuwaxVoipClientPolicy.pushProvider(info: Bundle.main.infoDictionary ?? [:]) }
-    private var systemBridge: NuwaxSystemCalling?
-    /// The push registry and the system bridge stay available for offline invitations.
-    private var appManagedCallID: String?
-    private var callSystem: NuwaxSystemCalling? { appManagedCallID == nil ? systemBridge : nil }
-    private var pendingAppAnswerMedia: String?
-    #if DEBUG
-    private var systemDiagnostics: NuwaxVoipSystemDiagnostics?
-    #endif
+    private var legacyRouteRevocation: Task<Bool, Never>?
     private var views: [WeakVideoView] = []
     private let prefix = "/api/instant-message/calls"
     private let service = "com.nuwax.voip.session"
@@ -95,14 +68,26 @@ import LiveKitClient
         if Thread.isMainThread { MainActor.assumeIsolated { shared.restore() } } else { DispatchQueue.main.sync { shared.restore() } }
     }
     @objc public nonisolated static func syncGetuiPushRoute() {
-        DispatchQueue.main.async { shared.refreshGetuiPushRoute() }
+        DispatchQueue.main.async { shared.revokeLegacyPushRoute() }
+    }
+    @objc public nonisolated static func postMeetingInvitationNotice(_ title: String, _ body: String, _ payload: String, _ inviteId: String) {
+        let content = UNMutableNotificationContent()
+        content.title = title
+        content.body = body
+        content.sound = invitationNotificationSound()
+        // Match the UniPush local-notification envelope so onPushMessage still handles taps.
+        content.userInfo = ["payload": payload]
+        let identifier = inviteId.isEmpty ? UUID().uuidString : "meeting-invite-\(inviteId)"
+        let trigger = UNTimeIntervalNotificationTrigger(timeInterval: 1, repeats: false)
+        let request = UNNotificationRequest(identifier: identifier, content: content, trigger: trigger)
+        UNUserNotificationCenter.current().add(request)
     }
     @objc public nonisolated static func revokeBeforeLogout(_ completion: @escaping @Sendable (Bool) -> Void) {
         DispatchQueue.main.async {
             let revocation = shared.reset()
             Task { @MainActor in
                 let released = await revocation?.value ?? true
-                shared.trace("PushKit logout revoke acknowledged=\(released)")
+                shared.trace("Legacy push logout revoke acknowledged=\(released)")
                 completion(released)
             }
         }
@@ -113,10 +98,10 @@ import LiveKitClient
             shared.executeOnMain(command)
         }
     }
-    @objc public nonisolated static func drainEvents(_ scope: String) -> String {
+    @objc public nonisolated static func drainEvents(_: String) -> String {
         let read = { @MainActor () -> String in
-            var result = shared.events; shared.events = []
-            if let accept = shared.takePendingMeetingAccept(scope: scope) { result.append(accept) }
+            let result = shared.events
+            shared.events = []
             return String(data: (try? JSONSerialization.data(withJSONObject: result)) ?? Data("[]".utf8), encoding: .utf8) ?? "[]"
         }
         return Thread.isMainThread ? MainActor.assumeIsolated(read) : DispatchQueue.main.sync(execute: read)
@@ -157,73 +142,14 @@ import LiveKitClient
         events.append(event); if events.count > 256 { events.removeFirst(events.count - 256) }
     }
     private func emitSnapshot(_ value: [String: Any]) {
-        var nativeIncoming = false
-        var foregroundIncomingPage = false
-        var systemRingingOnly = false
-        let state = value["state"] as? String
-        if let system = callSystem,
-           value["calleeId"] as? String == configuration["userId"] as? String,
-           state != "ended", let id = value["callId"] as? String {
-            let presented = system.isPresented(uuid: uuid(id))
-            // A failed system report must not open an ended-only incoming page.
-            guard state != "ringing" || presented else { return }
-            nativeIncoming = state == "ringing" && presented
-            systemRingingOnly = nativeIncoming && system is NuwaxLegacySystemCalls
-            foregroundIncomingPage = presented && !systemRingingOnly
-        } else if appManagedCallID != nil, state == "ringing",
-                  value["calleeId"] as? String == configuration["userId"] as? String {
-            foregroundIncomingPage = true
-        }
-        // The App can also open the call after the system UI has already answered it.
-        emit("snapshot", ["snapshot": value, "nativeIncomingUI": nativeIncoming,
-                          "foregroundIncomingPage": foregroundIncomingPage, "systemRingingOnly": systemRingingOnly])
-    }
-    fileprivate func systemIncomingReady(_ uuid: UUID) {
-        // Meeting invites have no business snapshot; they open the meeting page from the
-        // accepted/rejected events instead.
-        if meetingPushUUIDs.contains(uuid) { trace("meeting incoming ready"); return }
-        guard validatedSystemUUID(uuid), let value = snapshot else { return }
-        if value["state"] as? String == "ringing", let name = NuwaxVoipPushInvitation.systemCallerName(value) {
-            systemBridge?.updateIncomingCallerName(name, uuid: uuid)
-        }
-        emitSnapshot(value)
-        if let media = pendingAppAnswerMedia, value["state"] as? String == "ringing" {
-            pendingAppAnswerMedia = nil
-            systemBridge?.requestAnswer(uuid: uuid, mediaType: media)
-        }
-    }
-    fileprivate func systemIncomingFailed(_ uuid: UUID, error: Error) {
-        if meetingPushUUIDs.contains(uuid) {
-            trace("meeting system report failed")
-            clearMeeting(uuid)
-            return
-        }
-        guard validatedSystemUUID(uuid) else { return }
-        let failure = NuwaxVoipIncomingFailure(error)
-        emit("error", ["code": failure.code]); finish(failure.reason)
+        let incoming = value["state"] as? String == "ringing"
+            && value["calleeId"] as? String == configuration["userId"] as? String
+        emit("snapshot", ["snapshot": value, "foregroundIncomingPage": incoming])
     }
     private func executeOnMain(_ command: [String: Any]) {
         let operation = command["op"] as? String ?? ""
         if operation == "initialize" { initialize(command); return }
         if operation == "reset" { reset(); return }
-        if operation == "meetingPushProof" {
-            guard let route = storedPushDevice, route.cid == command["cid"] as? String,
-                  route.registrationId == command["registrationId"] as? String,
-                  let nonce = command["nonce"] as? String else { return }
-            updateMeetingPushRoute(route, action: "confirm", nonce: nonce)
-            return
-        }
-        if operation == "meetingPushPreference" {
-            guard command["userId"] as? String == configuration["userId"] as? String,
-                  command["apiBaseUrl"] as? String == configuration["apiBaseUrl"] as? String,
-                  let enabled = command["enabled"] as? Bool else { return }
-            configuration["meetingInvitePushEnabled"] = enabled
-            persist()
-            if let device = storedPushDevice {
-                updateMeetingPushRoute(device, action: enabled ? "bind" : "unbind")
-            }
-            return
-        }
         guard command["scope"] as? String == configuration["scope"] as? String else { return }
         let commandId = command["callId"] as? String ?? ""
         if ["action", "microphone", "camera", "speaker", "audioRoute", "switchCamera"].contains(operation), commandId != snapshot?["callId"] as? String { return }
@@ -246,15 +172,12 @@ import LiveKitClient
                                                  senderAvatar: NuwaxVoipPushInvitation.avatarReference(command["senderAvatar"]))
                 }
             }
-        case "dismissMeetingInvite":
-            dismissMeetingInvite(roomName: command["roomName"] as? String ?? "")
         case "meetingInviteHandled":
             receiveSignal(["eventType": "meeting:invite-handled", "payload": ["inviteId": command["inviteId"] as? String ?? ""]])
         case "watch":
             if let value = command["snapshot"] as? [String: Any] {
                 let id = value["callId"] as? String ?? ""
-                let pending = pendingPushes.values.filter { !$0.declined }.map { $0.invitation.callId }
-                guard NuwaxVoipCallPolicy.mayWatch(callID: id, currentID: snapshot?["callId"] as? String, pendingIDs: pending) else {
+                guard NuwaxVoipCallPolicy.mayWatch(callID: id, currentID: snapshot?["callId"] as? String, pendingIDs: []) else {
                     events.append(["type": "localEnded", "scope": configuration["scope"] as? String ?? "", "callId": id, "reason": "busy"])
                     if events.count > 256 { events.removeFirst(events.count - 256) }
                     if let current = snapshot { emitSnapshot(current) }
@@ -267,19 +190,14 @@ import LiveKitClient
             let media = command["answerMediaType"] as? String ?? "audio"
             Task {
                 guard self.snapshot?["callId"] as? String == commandId else { return }
-                if action == "accept", let system = self.callSystem {
-                    guard self.snapshot?["state"] as? String == "ringing" else { return }
-                    let uuid = self.uuid(commandId)
-                    if system.isPresented(uuid: uuid) { system.requestAnswer(uuid: uuid, mediaType: media) }
-                    else { self.pendingAppAnswerMedia = media }
-                } else {
-                    await self.action(action, answerMediaType: media)
-                }
+                _ = await self.action(action, answerMediaType: media)
             }
         case "microphone":
             let enabled = command["enabled"] as? Bool ?? false
-            if let system = callSystem { system.requestMute(uuid: uuid(commandId), muted: !enabled) }
-            else { Task { guard self.snapshot?["callId"] as? String == commandId else { return }; await self.setMicrophone(enabled) } }
+            Task {
+                guard self.snapshot?["callId"] as? String == commandId else { return }
+                await self.setMicrophone(enabled)
+            }
         case "camera": Task { guard self.snapshot?["callId"] as? String == commandId else { return }; await self.setCamera(command["enabled"] as? Bool ?? false) }
         case "audioRoute":
             selectAudioRoute(command["route"] as? String ?? "")
@@ -318,20 +236,18 @@ import LiveKitClient
         }
         trace("initialize accepted")
         let same = configuration["userId"] as? String == user && configuration["apiBaseUrl"] as? String == base && configuration["deviceId"] as? String == config["deviceId"] as? String
-        let reuseTransport = pushRegistration != nil && NuwaxVoipClientPolicy.sharesTransport(configuration, config)
+        let reuseTransport = NuwaxVoipClientPolicy.sharesTransport(configuration, config)
         if !same && !configuration.isEmpty { reset() }
         let savedRegistration = same ? configuration["apnsRegistration"] : nil
-        let savedRoutePaused = same ? configuration["pushRoutePaused"] : nil
-        let savedRouteRevoked = same ? configuration["pushRouteRevoked"] : nil
-        configuration = config; configuration["pushProvider"] = pushProvider
+        configuration = config
         if !same {
             historyStorage = NuwaxVoipHistoryStorage(origin: base, userID: user)
             history = NuwaxVoipCallHistory(data: historyStorage?.read(), recoveringAt: Date().timeIntervalSince1970 * 1000)
         }
         if configuration["apnsRegistration"] == nil { configuration["apnsRegistration"] = savedRegistration }
-        if configuration["pushRoutePaused"] == nil { configuration["pushRoutePaused"] = savedRoutePaused }
-        if configuration["pushRouteRevoked"] == nil { configuration["pushRouteRevoked"] = savedRouteRevoked }
-        if let mapping = config["systemUUIDs"] as? [String: String] { for (key, value) in mapping { if let id = UUID(uuidString: value) { callUUIDs[key] = id } } }
+        configuration.removeValue(forKey: "pushRoutePaused")
+        configuration.removeValue(forKey: "pushRouteRevoked")
+        configuration.removeValue(forKey: "systemUUIDs")
         terminalOrder = NuwaxVoipCallPolicy.terminalHistory((config["terminalCallIds"] as? [String] ?? []) + terminalOrder)
         terminal = Set(terminalOrder)
         if !same {
@@ -345,32 +261,9 @@ import LiveKitClient
                 foreground: { [weak self] in self?.becameActive() },
                 background: { [weak self] in self?.enteredBackground() })
         }
-        #if DEBUG
-        if systemDiagnostics == nil {
-            systemDiagnostics = NuwaxVoipSystemDiagnostics(ownedUUIDs: { [weak self] in
-                guard let self else { return [] }
-                return Set(self.callUUIDs.values)
-            })
-        } else { systemDiagnostics?.report() }
-        #endif
-        // The UI bootstrap attaches a new scope after native cold-start restore.
-        // Keep the already-authenticated connection for the same credentials.
-        if reuseTransport { pushRegistration?.replayState() }
-        else { configurePushRegistration() }
         persist()
         UserDefaults.standard.set(true, forKey: "nuwax-voip-install-session")
-        if systemBridge == nil {
-            if #available(iOS 17.4, *) { systemBridge = NuwaxSystemCalls(owner: self) }
-            else { systemBridge = NuwaxLegacySystemCalls(owner: self) }
-        }
-        if pushRegistry == nil {
-            let registry = PKPushRegistry(queue: .main)
-            registry.delegate = self
-            pushRegistry = registry
-            registry.desiredPushTypes = [.voIP]
-        }
-        if (!reuseTransport || getuiBindingTask == nil), let registry = pushRegistry,
-           let token = registry.pushToken(for: .voIP) { updatePushToken(token, registry: registry) }
+        revokeLegacyPushRoute()
         if !reuseTransport { startStream() }
         if let value = snapshot {
             emitSnapshot(value)
@@ -382,33 +275,6 @@ import LiveKitClient
             emit("remoteVideo", ["enabled": remoteVideo])
             emit("cameraSwitching", ["enabled": switchingCameraTrack != nil])
         }
-    }
-
-    private func configurePushRegistration() {
-        pushRegistration?.stop(revoke: false)
-        let run = generation, settings = configuration, provider = pushProvider
-        let restored = (settings["apnsRegistration"] as? [String: Any]).flatMap { NuwaxVoipApnsDevice(stored: $0) }
-        let transport: NuwaxVoipApnsRegistration.Transport = { [weak self] body in
-            guard let self else { throw VoipError.invalid }
-            if body["iosVoip"] != nil {
-                return try await self.request("/api/instant-message/devices", body: body, absolute: true, captured: settings)
-            }
-            return try await self.request("/devices", body: body, captured: settings)
-        }
-        if let restored, restored.provider != provider {
-            NuwaxVoipApnsRegistration(restored: restored, transport: transport, changed: { _, _ in }).stop(revoke: true)
-            configuration.removeValue(forKey: "apnsRegistration")
-            configuration.removeValue(forKey: "pushRoutePaused")
-            configuration.removeValue(forKey: "pushRouteRevoked")
-        }
-        pushRegistration = NuwaxVoipApnsRegistration(restored: restored?.provider == provider ? restored : nil, transport: transport, changed: { [weak self] state, ready in
-            guard let self, run == self.generation else { return }
-            self.trace("PushKit registration state=\(state) senderReady=\(ready)")
-            self.emit("pushRegistration", ["provider": provider, "state": state, "nativePush": ready])
-            if ready, UIApplication.shared.applicationState == .active, let device = self.storedPushDevice {
-                self.updateMeetingPushRoute(device, action: "bind")
-            }
-        })
     }
 
     private func meetingCloudRequest(_ body: [String: Any], config: [String: Any]) async throws -> [String: Any] {
@@ -429,32 +295,42 @@ import LiveKitClient
         return fields
     }
 
-    @discardableResult private func updateMeetingPushRoute(_ device: NuwaxVoipApnsDevice, action: String, nonce: String = "") -> Task<Bool, Never>? {
-        guard let cid = device.cid, let endpoint = configuration["meetingInviteCloudUrl"] as? String,
-              !endpoint.isEmpty, action == "unbind" || configuration["meetingInvitePushEnabled"] as? Bool == true else { return nil }
+    /// Revoke the old registration ID without unregistering the normal IM push CID.
+    @discardableResult private func revokeLegacyPushRoute() -> Task<Bool, Never>? {
+        if let legacyRouteRevocation { return legacyRouteRevocation }
+        guard let stored = configuration["apnsRegistration"] as? [String: Any],
+              let device = NuwaxVoipApnsDevice(stored: stored) else { return nil }
         let settings = configuration
         let run = generation
-        let body = ["meetingAction": action, "cid": cid, "registrationId": device.registrationId,
-                    "environment": device.environment, "nonce": nonce]
-        return Task { @MainActor in
-            if action != "unbind", (generation != run || storedPushDevice != device) { return false }
-            do {
-                let result = try await meetingCloudRequest(body, config: settings)
-                let registered = result["registered"] as? Bool == true
-                trace("meeting push route action=\(action) registered=\(registered)")
-                if action != "unbind", registered,
-                   generation != run || configuration["meetingInvitePushEnabled"] as? Bool != true {
-                    var revoke = body
-                    revoke["meetingAction"] = "unbind"
-                    _ = try? await meetingCloudRequest(revoke, config: settings)
-                    return false
-                }
-                return action == "unbind" ? !registered : registered
-            } catch {
-                trace("meeting push route action=\(action) unavailable")
-                return false
+        let transport: NuwaxVoipApnsRegistration.Transport = { [weak self] body in
+            guard let self else { throw VoipError.invalid }
+            if body["iosVoip"] != nil {
+                return try await self.request("/api/instant-message/devices", body: body, absolute: true, captured: settings)
             }
+            return try await self.request("/devices", body: body, captured: settings)
         }
+        let lease = NuwaxVoipApnsRegistration(restored: device, transport: transport, changed: { _, _ in })
+        let imRevocation = lease.stop(revoke: true)
+        let revocation = Task { @MainActor in
+            defer { if generation == run { legacyRouteRevocation = nil } }
+            var meetingReleased = true
+            if let cid = device.cid, let endpoint = settings["meetingInviteCloudUrl"] as? String, !endpoint.isEmpty {
+                let body = ["meetingAction": "unbind", "cid": cid, "registrationId": device.registrationId,
+                            "environment": device.environment]
+                let response = try? await meetingCloudRequest(body, config: settings)
+                meetingReleased = response?["registered"] as? Bool == false
+            }
+            let imReleased = await imRevocation?.value ?? true
+            let released = imReleased && meetingReleased
+            if released, generation == run {
+                configuration.removeValue(forKey: "apnsRegistration")
+                persist()
+            }
+            trace("legacy push route released=\(released)")
+            return released
+        }
+        legacyRouteRevocation = revocation
+        return revocation
     }
     private func request(_ path: String, body: [String: Any]? = nil, absolute: Bool = false, captured: [String: Any]? = nil) async throws -> [String: Any] {
         let run = generation; let config = captured ?? configuration
@@ -558,12 +434,10 @@ import LiveKitClient
                             }
                             socket.cancel(with: .normalClosure, reason: nil)
                         case 3002:
-                            let type = body["msgType"] as? String
-                            if type == "voip" || (type == "meeting_invite" && UIApplication.shared.applicationState == .background) {
+                            if body["msgType"] as? String == "voip" {
                                 try await socket.send(.string(self.frame(3003, ["convId": self.wireString(body["convId"]), "seq": body["seq"] ?? 0])))
                                 guard run == self.generation, self.imSocket === socket else { break receive }
-                                if type == "meeting_invite" { self.receiveBackgroundMeeting(body) }
-                                else { await self.receiveInvitation(body) }
+                                await self.receiveInvitation(body)
                             }
                         case 3007: self.receiveSignal(body)
                         default: break
@@ -577,25 +451,6 @@ import LiveKitClient
                 try? await Task.sleep(nanoseconds: retry); retry = min(30_000_000_000, retry * 2)
             }
         }
-    }
-    private func receiveBackgroundMeeting(_ message: [String: Any]) {
-        guard UIApplication.shared.applicationState == .background,
-              let invitation = NuwaxVoipPushInvitation(meetingMessage: message, userId: wireString(configuration["userId"]),
-                  now: Date().timeIntervalSince1970 * 1000) else { return }
-        presentBackgroundMeeting(invitation, passcode: (message["body"] as? [String: Any])?["passcode"] as? String ?? "")
-    }
-    private func presentBackgroundMeeting(_ invitation: NuwaxVoipPushInvitation, passcode: String) {
-        guard snapshot == nil, let system = systemBridge,
-              !terminal.contains(invitation.systemKey) else { return }
-        let systemUUID = uuid(invitation.systemKey)
-        guard meetingInvites[systemUUID] == nil, pendingPushes[systemUUID] == nil else { return }
-        meetingPushUUIDs.insert(systemUUID)
-        meetingInvites[systemUUID] = invitation
-        meetingValidatedUUIDs.insert(systemUUID)
-        meetingPasscodes[systemUUID] = passcode
-        expirePendingPush(systemUUID, invitation: invitation)
-        trace("background meeting invitation received from IM")
-        system.register(invitation.report(labels: configuration["labels"] as? [String: Any] ?? [:]), uuid: systemUUID, incoming: true)
     }
     private func receiveInvitation(_ message: [String: Any], notificationCallID: String = "", notificationExpiry: Double = 0,
                                    senderAvatar: String? = nil) async {
@@ -628,13 +483,8 @@ import LiveKitClient
         let next: [String: Any] = ["protocol": "im-voip-v1", "callId": id, "roomName": roomName, "msgId": wireString(message["msgId"]), "convId": conv, "version": 1, "state": "ringing", "callerId": sender, "calleeId": configuration["userId"] as? String ?? "", "callerDeviceId": "", "acceptedDeviceId": "", "mediaType": media, "displayName": name, "callerDisplayName": name, "calleeDisplayName": configuration["userId"] as? String ?? "", "callerAvatar": callerAvatar, "expiresAt": sent + 60000]
         return next
     }
-    private func adoptBusinessInvitation(_ invitation: [String: Any]) {
-        guard let id = invitation["callId"] as? String, !terminal.contains(id) else { return }
-        var next = invitation
-        if let uuid = callUUIDs[id], let pending = pendingPushes[uuid], !pending.declined,
-           let updated = pending.invitation.backfillCallerAvatar(next, now: Date().timeIntervalSince1970 * 1000) {
-            next = updated
-        }
+    private func adoptBusinessInvitation(_ next: [String: Any]) {
+        guard let id = next["callId"] as? String, !terminal.contains(id) else { return }
         if let current = snapshot {
             if current["callId"] as? String != id {
                 emit("busyIncoming", ["callerName": next["callerDisplayName"] as? String ?? "",
@@ -653,7 +503,7 @@ import LiveKitClient
               NuwaxVoipClientPolicy.avatarURL(next["callerAvatar"]) == nil,
               let caller = next["callerId"] as? String else { return }
 
-        // Resolve App UI artwork after reporting the call. The system Handle has no avatar field.
+        // Resolve artwork without delaying the incoming page.
         let run = generation, settings = configuration
         Task { @MainActor [weak self] in
             guard let self, run == self.generation,
@@ -671,25 +521,12 @@ import LiveKitClient
         if type == "meeting:invite" {
             guard let invitation = NuwaxVoipPushInvitation(meetingSignal: payload, userId: wireString(configuration["userId"]),
                       now: Date().timeIntervalSince1970 * 1000), !terminal.contains(invitation.systemKey) else { return }
-            if UIApplication.shared.applicationState == .background {
-                presentBackgroundMeeting(invitation, passcode: payload["passcode"] as? String ?? "")
-            } else if meetingInvites[uuid(invitation.systemKey)] == nil {
-                emit("meetingInviteSignal", ["event": event])
-            }
+            emit("meetingInviteSignal", ["event": event])
             return
         }
         if type == "meeting:invite-handled" {
-            let msg = wireString(payload["msgId"]), invite = wireString(payload["inviteId"])
+            let invite = wireString(payload["inviteId"])
             if !invite.isEmpty { rememberTerminal(NuwaxVoipPushInvitation.meetingSystemKey(invite)) }
-            let matches = meetingInvites.compactMap { uuid, value -> UUID? in
-                if !msg.isEmpty && value.msgId == msg { return uuid }
-                if !invite.isEmpty && value.inviteId == invite { return uuid }
-                return nil
-            }
-            for uuid in matches {
-                if let value = meetingInvites[uuid] { rememberTerminal(value.systemKey) }
-                clearMeeting(uuid); removePendingPush(uuid); systemBridge?.end(uuid: uuid)
-            }
             emit("meetingInviteSignal", ["event": event])
             return
         }
@@ -718,20 +555,8 @@ import LiveKitClient
             return
         }
         guard snapshot?["callId"] as? String != id, !isAnswer || answeredByCurrentUser else { return }
-        let matchingPushes = pendingPushes.filter { _, pending in
-            pending.invitation.matchesCallSignal(callID: id, conversationID: conv, messageID: msg)
-        }
-        for (key, pending) in matchingPushes {
-            trace("control signal matched pending push type=\(type)")
-            rememberTerminal(pending.invitation.callId)
-            removePendingPush(key)
-            systemBridge?.end(uuid: key)
-        }
-        if matchingPushes.isEmpty {
-            trace("control signal unmatched type=\(type)")
-            // A signal can precede the invitation. Do not mark a known UUID from a different conversation as ended.
-            if !id.isEmpty && !pendingPushes.values.contains(where: { $0.invitation.callId == id }) { rememberTerminal(id) }
-        }
+        // A terminal signal may arrive before the invitation itself.
+        if !id.isEmpty { rememberTerminal(id) }
     }
     private func project(_ state: String, media: String? = nil) {
         guard var call = snapshot else { return }
@@ -817,19 +642,9 @@ import LiveKitClient
         if let previous = snapshot, previous["callId"] as? String == id, let oldRank = ranks.firstIndex(of: previous["state"] as? String ?? ""), rank < oldRank { return }
         let caller = value["callerId"] as? String == user && value["callerDeviceId"] as? String == configuration["deviceId"] as? String
         if snapshot?["callId"] as? String != id {
-            let hasSystemInvitation = callUUIDs[id].map { pendingPushes[$0] != nil } ?? false
-            var supportsOptionalReports = false
-            #if compiler(>=6.3)
-            if #available(iOS 26.4, *) { supportsOptionalReports = true }
-            #endif
-            let appOwnsCall = NuwaxVoipClientPolicy.prefersAppCall(business: business,
-                foreground: UIApplication.shared.applicationState == .active, outgoing: caller,
-                supportsOptionalReports: supportsOptionalReports, hasSystemInvitation: hasSystemInvitation)
-            appManagedCallID = appOwnsCall ? id : nil
-            trace(appOwnsCall ? "single call owned by app" : "single call uses system presentation")
             microphone = true; camera = value["mediaType"] as? String == "video"
             mediaIssues.removeAll()
-            systemPaused = false; audioInterrupted = false; audioRouteChosen = false; defaultAudioRoutePending = false
+            audioInterrupted = false; audioRouteChosen = false; defaultAudioRoutePending = false
         }
         snapshot = value; observeHistory(value); emitSnapshot(value)
         updateProximity()
@@ -849,18 +664,24 @@ import LiveKitClient
         }
         let accepted = value["acceptedDeviceId"] as? String ?? ""
         if value["calleeId"] as? String == user && !accepted.isEmpty && accepted != configuration["deviceId"] as? String { finish("answeredElsewhere"); return }
-        if state == "ringing" {
-            if let system = callSystem {
-                system.register(value, uuid: uuid(id), incoming: !caller)
-            } else if !caller && UIApplication.shared.applicationState != .active {
-                let content = UNMutableNotificationContent(); content.title = "Nuwax"; content.body = value["displayName"] as? String ?? ""; content.sound = .default
-                content.userInfo = ["callId": id]
-                UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "voip-\(id)", content: content, trigger: nil))
-            }
+        if state == "ringing", !caller, UIApplication.shared.applicationState == .background {
+            notifyRingingCall(value)
         }
         if (state != "ringing" || (business && caller)) && (caller || accepted == configuration["deviceId"] as? String) { connectMedia(value) }
     }
-    fileprivate func action(_ action: String, answerMediaType: String = "audio") async -> Bool {
+    private nonisolated static func invitationNotificationSound() -> UNNotificationSound {
+        UNNotificationSound(named: UNNotificationSoundName(rawValue: "nuwax_voip_ring.caf"))
+    }
+    private func notifyRingingCall(_ call: [String: Any]) {
+        guard let id = call["callId"] as? String else { return }
+        let content = UNMutableNotificationContent()
+        content.title = configuration["callLabel"] as? String ?? "Nuwax"
+        content.body = call["displayName"] as? String ?? ""
+        content.sound = Self.invitationNotificationSound()
+        content.userInfo = ["callId": id]
+        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "voip-\(id)", content: content, trigger: nil))
+    }
+    private func action(_ action: String, answerMediaType: String = "audio") async -> Bool {
         guard let value = snapshot, let id = value["callId"] as? String else { return false }
         let run = generation, token = configuration["accessToken"] as? String
         if business { return await businessAction(action, media: answerMediaType) }
@@ -898,33 +719,18 @@ import LiveKitClient
                 guard signal.hasPrefix("wss://") || (self.configuration["development"] as? Bool == true && signal.hasPrefix("ws://")) else { throw VoipError.invalid }
                 self.acquireCallAudio()
                 if !self.audioRouteChosen { AudioManager.shared.isSpeakerOutputPreferred = preferSpeaker }
-                let keepCameraPublication = preferSpeaker && self.appManagedCallID == id
                 // LiveKit's default background suspension mutes the publication for the peer.
-                let next = Room(delegate: self, roomOptions: RoomOptions(suspendLocalVideoTracksInBackground: !keepCameraPublication))
+                let next = Room(delegate: self, roomOptions: RoomOptions(suspendLocalVideoTracksInBackground: !preferSpeaker))
                 self.room = next
                 failureStage = "connect"
                 try await next.connect(url: credentials["serverUrl"] as? String ?? "", token: credentials["participantToken"] as? String ?? "")
                 guard !Task.isCancelled, self.room === next, run == self.generation, self.snapshot?["callId"] as? String == id, !self.terminal.contains(id) else { await next.disconnect(); return }
                 self.observeRemotePresence(next)
-                if let system = self.callSystem {
-                    system.mediaConnected(uuid: self.uuid(id))
-                    for _ in 0..<100 {
-                        if self.audioActive || Task.isCancelled { break }
-                        try await Task.sleep(nanoseconds: 50_000_000)
-                    }
-                    if !self.audioActive && !Task.isCancelled && run == self.generation && self.room === next && self.snapshot?["callId"] as? String == id {
-                        self.trace("system audio activation timed out")
-                        self.emit("error", ["code": "CALL_AUDIO_ROUTE_UNAVAILABLE"])
-                        self.finish("systemUnavailable")
-                        return
-                    }
-                } else {
-                    failureStage = "audioSession"
-                    try self.configureCallAudioSession()
-                    try AVAudioSession.sharedInstance().setActive(true)
-                    self.audioActive = true; self.updateAudioEngine()
-                    self.trace("app call audio activated")
-                }
+                failureStage = "audioSession"
+                try self.configureCallAudioSession()
+                try AVAudioSession.sharedInstance().setActive(true)
+                self.audioActive = true; self.updateAudioEngine()
+                self.trace("app call audio activated")
                 guard !Task.isCancelled, self.room === next, run == self.generation, self.snapshot?["callId"] as? String == id else { await next.disconnect(); return }
                 self.applyDefaultAudioRoute(preferSpeaker: preferSpeaker)
                 self.connected = true; self.emit("connected"); self.emitAudioRoutes(); self.refreshViews(); self.announceMediaReady()
@@ -942,7 +748,7 @@ import LiveKitClient
                         try? await Task.sleep(nanoseconds: 300_000_000)
                         guard run == self.generation, self.snapshot?["callId"] as? String == id,
                               self.room === next, !self.terminal.contains(id) else { return }
-                        // Starting media can change the route after the system activates the audio session.
+                        // Starting media can change the route after audio session activation.
                         self.applyDefaultAudioRoute(preferSpeaker: preferSpeaker)
                         self.emitAudioRoutes()
                         self.defaultAudioRoutePending = false
@@ -975,7 +781,6 @@ import LiveKitClient
     private func maybeReady() {
         if connected && peerReady && !readySent, let id = snapshot?["callId"] as? String {
             readySent = true; let run = generation
-            if let system = callSystem { system.peerMediaReady(uuid: uuid(id)) }
             Task { guard run == self.generation, self.snapshot?["callId"] as? String == id else { return }; _ = await self.action("ready") }
         }
     }
@@ -1048,7 +853,7 @@ import LiveKitClient
         else if enabled && target != nil && audioActive && !AVAudioSession.sharedInstance().isInputAvailable { issue = "missing" }
         else {
             do {
-                if enabled && priorIssue != nil && audioActive && !audioInterrupted && !systemPaused {
+                if enabled && priorIssue != nil && audioActive && !audioInterrupted {
                     try AudioManager.shared.setEngineAvailability(.default)
                 }
                 let publication = try await target?.localParticipant.setMicrophone(enabled: enabled)
@@ -1071,18 +876,16 @@ import LiveKitClient
     private func setCamera(_ enabled: Bool) async {
         guard snapshot?["mediaType"] as? String == "video" else { return }
         let target = room, id = snapshot?["callId"] as? String, run = generation
-        let keepCameraPublication = appManagedCallID != nil
         var issue = ""
         do {
             if enabled && AVCaptureDevice.authorizationStatus(for: .video) != .authorized { issue = "denied" }
             else if let update = NuwaxVoipClientPolicy.cameraPublicationUpdate(enabled: enabled,
-                foreground: UIApplication.shared.applicationState == .active, keepWhenBackgrounded: keepCameraPublication),
+                foreground: UIApplication.shared.applicationState == .active, keepWhenBackgrounded: true),
                 let target {
                 try await updateCameraPublication(update, in: target)
             }
         } catch { issue = captureIssue(.video, error: error) }
-        if run != generation || snapshot?["callId"] as? String != id || room !== target ||
-            (!keepCameraPublication && UIApplication.shared.applicationState != .active) {
+        if run != generation || snapshot?["callId"] as? String != id || room !== target {
             try? await target?.localParticipant.setCamera(enabled: false)
         }
         guard !Task.isCancelled, run == generation, snapshot?["callId"] as? String == id, room === target else { return }
@@ -1099,7 +902,7 @@ import LiveKitClient
             _ = await pending?.result
             guard let self, let target, self.room === target, !Task.isCancelled else { return }
             if enabled && UIApplication.shared.applicationState != .active { return }
-            guard enabled, self.appManagedCallID != nil,
+            guard enabled,
                   target.localParticipant.firstCameraPublication == nil else {
                 try await target.localParticipant.setCamera(enabled: enabled)
                 return
@@ -1162,7 +965,7 @@ import LiveKitClient
     }
 
     private func refreshVideoPictureInPicture(remoteTrack: VideoTrack?) {
-        guard room != nil, let id = appManagedCallID, snapshot?["callId"] as? String == id,
+        guard room != nil, let id = snapshot?["callId"] as? String,
               snapshot?["mediaType"] as? String == "video" else {
             videoPictureInPicture.stop()
             return
@@ -1171,20 +974,14 @@ import LiveKitClient
         videoPictureInPicture.update(source: source, track: remoteTrack)
     }
 
-    private func releaseMedia() async {
-        cameraPublicationTask?.cancel(); cameraPublicationTask = nil
-        let old = room; room = nil; switchingCameraTrack = nil; refreshViews()
-        connected = false; peerReady = false; await old?.disconnect()
-    }
     fileprivate func finish(_ reason: String = "", notifyRemote: Bool = true) {
         trace("call ending reason=\(reason.isEmpty ? "remoteState" : reason)")
         if notifyRemote && !reason.isEmpty && reason != "answeredElsewhere" && reason != "sessionChanged" { closeServerCall(reason) }
         if let id = snapshot?["callId"] as? String {
             history.end(callID: id, reason: reason.isEmpty ? (snapshot?["reason"] as? String ?? "ended") : reason, now: Date().timeIntervalSince1970 * 1000); saveHistory()
             rememberTerminal(id)
-            if let system = callSystem { system.end(uuid: uuid(id)) }
-            UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: ["voip-\(id)", "voip-permission-\(id)"])
-            UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: ["voip-\(id)", "voip-permission-\(id)"])
+            UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: ["voip-\(id)"])
+            UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: ["voip-\(id)"])
         }
         expiryTask?.cancel(); expiryTask = nil
         mediaTask?.cancel(); mediaTask = nil; mediaId = ""
@@ -1192,16 +989,15 @@ import LiveKitClient
         reconnectTask?.cancel(); reconnectTask = nil; reconnectWindow.cancel()
         cancelRemoteLeft(); everHadRemote = false
         let old = room; room = nil; switchingCameraTrack = nil; refreshViews()
-        audioActive = false; systemPaused = false; audioInterrupted = false; defaultAudioRoutePending = false
+        audioActive = false; audioInterrupted = false; defaultAudioRoutePending = false
         let hadCallAudio = ownsCallAudio
-        let managesAudioSession = callSystem == nil
         ownsCallAudio = false
         if hadCallAudio { try? AudioManager.shared.setEngineAvailability(.none) }
         let run = generation
         Task {
             await old?.disconnect()
             guard hadCallAudio, !self.ownsCallAudio else { return }
-            if managesAudioSession, run == self.generation, self.snapshot == nil, self.room == nil {
+            if run == self.generation, self.snapshot == nil, self.room == nil {
                 try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
             }
             // LiveKit's audio engine is shared with meetings in this process.
@@ -1209,7 +1005,7 @@ import LiveKitClient
             try? AudioManager.shared.setEngineAvailability(.default)
         }
         if !reason.isEmpty { emit("localEnded", ["reason": reason]) }
-        snapshot = nil; appManagedCallID = nil; pendingAppAnswerMedia = nil
+        snapshot = nil
         connected = false; peerReady = false; readySent = false
         visibleCallPageID = nil
         updateProximity()
@@ -1227,303 +1023,30 @@ import LiveKitClient
         }
     }
     @discardableResult private func reset() -> Task<Bool, Never>? {
-        clearPendingMeetingAccept(endCall: false)
-        meetingPasscodes.removeAll()
+        let revocation = revokeLegacyPushRoute()
+        legacyRouteRevocation = nil
         closeServerCall()
-        let meetingRevocation = storedPushDevice.flatMap { updateMeetingPushRoute($0, action: "unbind") }
         generation += 1; imSocket?.cancel(with: .goingAway, reason: nil); imSocket = nil; stream?.cancel(); stream = nil; finish("sessionChanged")
-        let revocation = pushRegistration?.stop(revoke: true); pushRegistration = nil
-        getuiBindingTask?.cancel(); getuiBindingTask = nil; getuiBinding = nil
-        for work in Array(pushWork.values) { work.cancel() }; pushWork = [:]
-        for task in pendingPushExpiry.values { task.cancel() }; pendingPushExpiry = [:]; pendingPushes = [:]
-        meetingPushUUIDs.removeAll(); meetingValidatedUUIDs.removeAll(); meetingInvites.removeAll()
-        pushRegistry?.desiredPushTypes = []; pushRegistry = nil
-        systemBridge?.invalidate()
-        systemBridge = nil; configuration = [:]; events = []; terminal = []; terminalOrder = []; callUUIDs = [:]
+        configuration = [:]; events = []; terminal = []; terminalOrder = []
         audioLifecycle?.stop(); audioLifecycle = nil; history = NuwaxVoipCallHistory(); historyStorage = nil
         UserDefaults.standard.removeObject(forKey: "nuwax-voip-install-session")
         SecItemDelete([kSecClass: kSecClassGenericPassword, kSecAttrService: service] as CFDictionary)
-        guard let meetingRevocation else { return revocation }
-        return Task {
-            let imReleased = await revocation?.value ?? true
-            let meetingReleased = await meetingRevocation.value
-            return imReleased && meetingReleased
-        }
-    }
-    private func removePendingPush(_ uuid: UUID) {
-        pendingPushes.removeValue(forKey: uuid)
-        if meetingInvites[uuid] == nil { pendingPushExpiry.removeValue(forKey: uuid)?.cancel() }
-    }
-    private func expirePendingPush(_ uuid: UUID, invitation: NuwaxVoipPushInvitation) {
-        let run = generation
-        pendingPushExpiry[uuid] = Task { @MainActor in
-            let wait = max(0, invitation.expiresAt - Date().timeIntervalSince1970 * 1000)
-            do { try await Task.sleep(nanoseconds: UInt64(wait * 1_000_000)) } catch { return }
-            guard run == self.generation else { return }
-            // Meeting invites leave pendingPushes after validation; keep the ringing
-            // window alive through meetingInvites and close it with a timeout event.
-            if let meeting = self.meetingInvites[uuid] {
-                let verified = self.meetingValidatedUUIDs.contains(uuid)
-                self.rememberTerminal(invitation.systemKey)
-                self.clearMeeting(uuid)
-                if verified {
-                    self.emit("meetingInvite", ["action": "timeout",
-                        "inviteId": meeting.inviteId ?? "", "roomName": meeting.roomName ?? "",
-                        "convId": meeting.convId ?? "", "msgId": meeting.msgId ?? ""])
-                }
-                self.systemBridge?.end(uuid: uuid)
-                return
-            }
-            guard self.pendingPushes[uuid] != nil, !self.validatedSystemUUID(uuid) else { return }
-            self.rememberTerminal(invitation.systemKey)
-            self.removePendingPush(uuid)
-            self.systemBridge?.end(uuid: uuid)
-        }
-    }
-    fileprivate func uuid(_ id: String) -> UUID { if let existing = callUUIDs[id] { return existing }; let result = UUID(); callUUIDs[id] = result; if !configuration.isEmpty { persist() }; return result }
-    fileprivate func ownsSystemUUID(_ uuid: UUID) -> Bool {
-        meetingPushUUIDs.contains(uuid) || validatedSystemUUID(uuid) || (pendingPushes[uuid] != nil && pendingPushes[uuid]?.declined == false)
-    }
-    fileprivate func validatedSystemUUID(_ uuid: UUID) -> Bool {
-        if pendingMeetingAccept?.uuid == uuid { return true }
-        // A verified IM message or a server event on the authenticated socket can authorize the handoff.
-        if meetingPushUUIDs.contains(uuid) { return meetingValidatedUUIDs.contains(uuid) }
-        guard appManagedCallID == nil, let id = snapshot?["callId"] as? String else { return false }; return callUUIDs[id] == uuid
-    }
-    fileprivate func isMeetingSystemCall(_ uuid: UUID) -> Bool { meetingInvites[uuid] != nil }
-
-    private func clearMeeting(_ uuid: UUID) {
-        pendingPushExpiry.removeValue(forKey: uuid)?.cancel()
-        meetingPasscodes.removeValue(forKey: uuid)
-        meetingPushUUIDs.remove(uuid)
-        meetingValidatedUUIDs.remove(uuid)
-        meetingInvites.removeValue(forKey: uuid)
-    }
-
-    /// 业务页已经进入同一房间时，立即关闭 CallKit 会议来电及其系统铃声。
-    private func dismissMeetingInvite(roomName: String) {
-        guard !roomName.isEmpty else { return }
-        let matches = meetingInvites.compactMap { uuid, invitation in
-            invitation.roomName == roomName ? uuid : nil
-        }
-        for uuid in matches {
-            if let invitation = meetingInvites[uuid] { rememberTerminal(invitation.systemKey) }
-            clearMeeting(uuid)
-            systemBridge?.end(uuid: uuid)
-        }
-        if pendingMeetingAccept?.invitation.roomName == roomName { clearPendingMeetingAccept(endCall: true) }
-        events.removeAll { event in
-            event["type"] as? String == "meetingInvite" && event["roomName"] as? String == roomName
-        }
-    }
-
-    /// Meeting answer/reject never enters the 1:1 call state machine. The JS layer
-    /// opens the meeting room or reports `meeting-invite-handled`.
-    fileprivate func meetingAccepted(_ uuid: UUID) {
-        guard meetingValidatedUUIDs.contains(uuid), let invitation = meetingInvites[uuid] else { return }
-        let passcode = meetingPasscodes[uuid] ?? ""
-        rememberTerminal(invitation.systemKey)
-        clearMeeting(uuid)
-        clearPendingMeetingAccept(endCall: true)
-        pendingMeetingAccept = (uuid, invitation, passcode)
-        postSignalMeetingHandled(invitation)
-        trace("meeting answer waiting for app")
-        meetingAcceptExpiry = Task { @MainActor [weak self] in
-            do { try await Task.sleep(nanoseconds: 60_000_000_000) } catch { return }
-            self?.clearPendingMeetingAccept(endCall: true)
-        }
-    }
-
-    private func clearPendingMeetingAccept(endCall: Bool) {
-        let uuid = pendingMeetingAccept?.uuid
-        pendingMeetingAccept = nil
-        meetingAcceptExpiry?.cancel()
-        meetingAcceptExpiry = nil
-        if endCall, let uuid { systemBridge?.end(uuid: uuid) }
-    }
-
-    /// Let the system finish unlocking into the App before removing its call UI.
-    private func takePendingMeetingAccept(scope: String) -> [String: Any]? {
-        guard UIApplication.shared.applicationState == .active, UIApplication.shared.isProtectedDataAvailable,
-              !scope.isEmpty, scope == configuration["scope"] as? String,
-              let pending = pendingMeetingAccept else { return nil }
-        let invitation = pending.invitation
-        clearPendingMeetingAccept(endCall: true)
-        trace("meeting answer delivered to app")
-        return ["type": "meetingInvite", "scope": scope, "action": "accept", "callId": invitation.callId,
-                "inviteId": invitation.inviteId ?? "", "roomName": invitation.roomName ?? "",
-                "title": invitation.title ?? "", "mediaType": invitation.mediaType, "passcode": pending.passcode,
-                "convId": invitation.convId ?? "", "msgId": invitation.msgId ?? ""]
-    }
-
-    fileprivate func endSystemCall(_ uuid: UUID) {
-        if pendingMeetingAccept?.uuid == uuid {
-            clearPendingMeetingAccept(endCall: false)
-            return
-        }
-        if let invitation = meetingInvites[uuid] {
-            if !meetingValidatedUUIDs.contains(uuid), var pending = pendingPushes[uuid] {
-                // The system can dismiss the UI before the authenticated lookup finishes.
-                pending.declined = true
-                pendingPushes[uuid] = pending
-                systemBridge?.end(uuid: uuid)
-            } else {
-                rejectVerifiedMeeting(invitation, uuid: uuid)
-            }
-            return
-        }
-        if var pending = pendingPushes[uuid], !validatedSystemUUID(uuid) {
-            pending.declined = true; pendingPushes[uuid] = pending; rememberTerminal(pending.invitation.callId)
-            systemBridge?.end(uuid: uuid)
-            return // Send decline only after the authenticated invitation has been verified.
-        }
-        guard validatedSystemUUID(uuid), let call = snapshot else { return }
-        trace("system requested call end")
-        finish(NuwaxVoipCallPolicy.endReason(action: "end", state: wireString(call["state"]), callee: call["calleeId"] as? String == configuration["userId"] as? String))
-    }
-
-    private func rejectVerifiedMeeting(_ invitation: NuwaxVoipPushInvitation, uuid: UUID) {
-        rememberTerminal(invitation.systemKey)
-        clearMeeting(uuid)
-        emit("meetingInvite", ["action": "reject", "inviteId": invitation.inviteId ?? "",
-            "roomName": invitation.roomName ?? "", "convId": invitation.convId ?? "", "msgId": invitation.msgId ?? ""])
-        postSignalMeetingHandled(invitation)
-        systemBridge?.end(uuid: uuid)
-    }
-
-    private func postSignalMeetingHandled(_ invitation: NuwaxVoipPushInvitation) {
-        // A cold-start system action may have no UTS listener yet.
-        guard invitation.msgId == nil, let inviteId = invitation.inviteId, let room = invitation.roomName else { return }
-        let run = generation
-        let background = UIApplication.shared.beginBackgroundTask(withName: "NuwaxMeetingHandled", expirationHandler: nil)
-        Task { @MainActor [weak self] in
-            defer { if background != .invalid { UIApplication.shared.endBackgroundTask(background) } }
-            guard let self, run == self.generation else { return }
-            if inviteId.hasPrefix("mc-") {
-                for delay in [0, 300, 700] {
-                    if delay > 0 { try? await Task.sleep(nanoseconds: UInt64(delay) * 1_000_000) }
-                    guard run == self.generation else { return }
-                    if (try? await self.meetingCloudRequest(["meetingAction": "handled", "inviteId": inviteId], config: self.configuration)) != nil { return }
-                }
-            }
-            _ = try? await self.request("/api/instant-message/calls/meeting-invite-handled",
-                                        body: ["inviteId": inviteId, "roomName": room], absolute: true)
-        }
-    }
-    fileprivate func systemReset() {
-        clearPendingMeetingAccept(endCall: false)
-        meetingPasscodes.removeAll()
-        for pending in pendingPushes.values { rememberTerminal(pending.invitation.systemKey) }
-        for task in pendingPushExpiry.values { task.cancel() }; pendingPushExpiry = [:]; pendingPushes = [:]
-        meetingPushUUIDs.removeAll(); meetingValidatedUUIDs.removeAll(); meetingInvites.removeAll()
-        if appManagedCallID == nil { finish("systemReset") }
-    }
-    fileprivate func ownsSystemManager(_ manager: AnyObject) -> Bool {
-        guard let current = systemBridge else { return false }
-        return current === manager
-    }
-    fileprivate func prepareSystemAudio() -> Bool {
-        // Set the category before fulfilling the system action. Starting audio remains
-        // the system's responsibility and the media engine waits for didActivate.
-        do {
-            try configureCallAudioSession()
-            acquireCallAudio()
-            trace("system audio session configured")
-            return true
-        } catch {
-            let failure = error as NSError
-            trace("system audio configuration failed domain=\(failure.domain) code=\(failure.code)")
-            emit("error", ["code": "CALL_AUDIO_ROUTE_UNAVAILABLE"])
-            return false
-        }
+        return revocation
     }
     private func configureCallAudioSession() throws {
         try AVAudioSession.sharedInstance().setCategory(.playAndRecord, mode: .voiceChat, options: [.allowBluetooth])
     }
-    fileprivate func audioActivated(_ active: Bool) {
-        guard ownsCallAudio, callSystem != nil else { return }
-        let id = snapshot?["callId"] as? String ?? ""
-        let outgoing = snapshot?["callerId"] as? String == configuration["userId"] as? String
-            && snapshot?["callerDeviceId"] as? String == configuration["deviceId"] as? String
-        if active && !NuwaxVoipCallPolicy.mayActivateAudio(state: snapshot?["state"] as? String, outgoing: outgoing, terminal: id.isEmpty || terminal.contains(id)) {
-            audioActive = false; updateAudioEngine(); return
-        }
-        audioActive = active
-        trace(active ? "system call audio activated" : "system call audio deactivated")
-        if active {
-            // A competing audio session can change the category while the call's audio is paused.
-            restoreCallAudioCategoryIfNeeded()
-            audioInterrupted = false
-        }
-        updateAudioEngine(); emitAudioRoutes()
-    }
-    private func restoreCallAudioCategoryIfNeeded() {
-        let session = AVAudioSession.sharedInstance()
-        guard session.category != .playAndRecord || session.mode != .voiceChat else { return }
-        do { try configureCallAudioSession() }
-        catch { trace("system call audio category restore failed code=\((error as NSError).code)") }
-    }
-    fileprivate func incomingAnswerMediaType(_ requested: String?) -> String {
-        NuwaxVoipCallPolicy.answerMediaType(invited: snapshot?["mediaType"] as? String, requested: requested)
-    }
-    fileprivate func permissionPlan(_ media: String) -> NuwaxVoipPermissionPlan {
-        func status(_ type: AVMediaType) -> NuwaxVoipPermission {
-            switch AVCaptureDevice.authorizationStatus(for: type) {
-            case .authorized: return .authorized
-            case .notDetermined: return .notDetermined
-            default: return .denied
-            }
-        }
-        let camera = status(.video)
-        return NuwaxVoipClientPolicy.permissionPlan(microphone: status(.audio), camera: camera,
-            video: media == "video" && camera != .denied, foreground: UIApplication.shared.applicationState == .active)
-    }
-    fileprivate func mediaControlFailed() { emit("error", ["code": "CALL_MEDIA_FAILED"]) }
-    fileprivate func permissionPending(mediaType: String) {
-        guard let id = snapshot?["callId"] as? String else { return }
-        emit("permissionPending")
-        if UIApplication.shared.applicationState == .active { emit("openPage"); return }
-        let content = UNMutableNotificationContent()
-        let labels = configuration["labels"] as? [String: String] ?? [:]
-        content.title = configuration["callLabel"] as? String ?? "Nuwax"
-        if mediaType == "video" {
-            content.body = labels["permissionRequired"] ?? "Open Nuwax to grant microphone and camera access and answer."
-        } else {
-            content.body = labels["permissionForeground"] ?? "Open Nuwax to grant microphone access and answer."
-        }
-        // Default notification action opens the App. UniPush retains delegate ownership.
-        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "voip-permission-\(id)", content: content, trigger: nil))
-    }
-    fileprivate func permissionFailed() {
-        emit("error", ["code": "CALL_PERMISSION_REQUIRED"]); emit("openPage"); finish("permissionDenied")
-    }
     private func becameActive() {
-        refreshGetuiPushRoute()
-        if let device = storedPushDevice, requiredPushRegistration == device.registrationId {
-            updateMeetingPushRoute(device, action: "bind")
-        }
-        systemBridge?.resumePendingAnswer()
+        revokeLegacyPushRoute()
         guard snapshot != nil else { return }
         videoPictureInPicture.returnedToForeground()
         emitAudioRoutes()
         refreshCallAfterVisibilityChange()
     }
-    private func switchRingingCallToSystem() -> [String: Any]? {
-        guard let id = appManagedCallID, var call = snapshot,
-              call["callId"] as? String == id, call["state"] as? String == "ringing",
-              call["calleeId"] as? String == configuration["userId"] as? String,
-              (call["expiresAt"] as? Double ?? 0) > Date().timeIntervalSince1970 * 1000 else { return nil }
-        appManagedCallID = nil
-        // The UI has already seen the app-owned snapshot, so the system update needs a new version.
-        call["version"] = (call["version"] as? Int ?? 0) + 1
-        snapshot = call
-        trace("ringing app call handed to system")
-        return call
-    }
     private func enteredBackground() {
-        if UIApplication.shared.applicationState == .background, let system = systemBridge,
-           let call = switchRingingCallToSystem(), let id = call["callId"] as? String {
-            system.register(call, uuid: uuid(id), incoming: true)
+        if let call = snapshot, call["state"] as? String == "ringing",
+           call["calleeId"] as? String == configuration["userId"] as? String {
+            notifyRingingCall(call)
         }
         refreshCallAfterVisibilityChange()
     }
@@ -1536,21 +1059,12 @@ import LiveKitClient
         Task {
             guard self.room === target else { return }
             if let update = NuwaxVoipClientPolicy.cameraPublicationUpdate(enabled: self.camera,
-                foreground: UIApplication.shared.applicationState == .active, keepWhenBackgrounded: self.appManagedCallID != nil) {
+                foreground: UIApplication.shared.applicationState == .active, keepWhenBackgrounded: true) {
                 if update { await self.setCamera(true) }
                 else { try? await self.updateCameraPublication(false, in: target) }
             }
             if self.room === target { self.refreshViews() }
         }
-    }
-    private func refreshGetuiPushRoute() {
-        if pushProvider == "unipush", let registry = pushRegistry,
-           let token = registry.pushToken(for: .voIP) { updatePushToken(token, registry: registry) }
-    }
-    fileprivate func pauseAudio(_ paused: Bool) {
-        guard callSystem != nil else { return }
-        systemPaused = paused
-        updateAudioEngine()
     }
     private func handleInterruption(began: Bool, resume: Bool, reason: UInt?) {
         guard ownsCallAudio, snapshot != nil else { return }
@@ -1558,19 +1072,14 @@ import LiveKitClient
         if began {
             audioInterrupted = true
         } else if resume {
-            if callSystem != nil {
-                // CallKit and LiveCommunicationKit each own activation of their audio session.
-                if audioActive { restoreCallAudioCategoryIfNeeded(); audioInterrupted = false }
-            } else {
-                do {
-                    try configureCallAudioSession()
-                    try AVAudioSession.sharedInstance().setActive(true)
-                    audioActive = true
-                    audioInterrupted = false
-                } catch {
-                    audioActive = false
-                    trace("call audio session reactivation failed code=\((error as NSError).code)")
-                }
+            do {
+                try configureCallAudioSession()
+                try AVAudioSession.sharedInstance().setActive(true)
+                audioActive = true
+                audioInterrupted = false
+            } catch {
+                audioActive = false
+                trace("call audio session reactivation failed code=\((error as NSError).code)")
             }
         }
         updateAudioEngine()
@@ -1588,7 +1097,7 @@ import LiveKitClient
         let outgoing = snapshot?["callerId"] as? String == configuration["userId"] as? String
             && snapshot?["callerDeviceId"] as? String == configuration["deviceId"] as? String
         let enabled = NuwaxVoipClientPolicy.canRunAudio(state: snapshot?["state"] as? String, outgoing: outgoing,
-            terminal: id.isEmpty || terminal.contains(id), active: audioActive, paused: systemPaused, interrupted: audioInterrupted)
+            terminal: id.isEmpty || terminal.contains(id), active: audioActive, paused: false, interrupted: audioInterrupted)
         let availability = AudioEngineAvailability(isInputAvailable: enabled && mediaIssues["localMicIssue"] == nil,
                                                   isOutputAvailable: enabled)
         do { try AudioManager.shared.setEngineAvailability(availability) }
@@ -1596,7 +1105,7 @@ import LiveKitClient
             trace("call audio engine transition failed enabled=\(enabled) code=\((error as NSError).code)")
             emit("error", ["code": "CALL_AUDIO_ROUTE_UNAVAILABLE"])
         }
-        if reportState { emit("audioInterrupted", ["enabled": systemPaused || audioInterrupted || !audioActive]) }
+        if reportState { emit("audioInterrupted", ["enabled": audioInterrupted || !audioActive]) }
         updateProximity()
     }
     private func applyDefaultAudioRoute(preferSpeaker: Bool) {
@@ -1635,7 +1144,7 @@ import LiveKitClient
         let id = snapshot?["callId"] as? String
         let shouldMonitor = pageForeground && UIApplication.shared.applicationState == .active &&
             id != nil && visibleCallPageID == id && (phase == "connecting" || phase == "active") &&
-            snapshot?["mediaType"] as? String == "audio" && audioActive && !systemPaused && !audioInterrupted &&
+            snapshot?["mediaType"] as? String == "audio" && audioActive && !audioInterrupted &&
             AVAudioSession.sharedInstance().currentRoute.outputs.contains { $0.portType == .builtInReceiver }
         let device = UIDevice.current
         if device.isProximityMonitoringEnabled != shouldMonitor {
@@ -1695,15 +1204,13 @@ import LiveKitClient
         }
     }
     private func persist() {
-        var stored = configuration; stored["systemUUIDs"] = callUUIDs.mapValues { $0.uuidString }
+        var stored = configuration
         stored["terminalCallIds"] = terminalOrder
         guard let data = try? JSONSerialization.data(withJSONObject: stored) else { return }
         if !NuwaxVoipSessionStorage.write(data, service: service) { emit("error", ["code": "CALL_SECURE_STORAGE_FAILED"]) }
     }
     private func rememberTerminal(_ id: String) {
-        let previous = terminal
         terminalOrder = NuwaxVoipCallPolicy.terminalHistory(terminalOrder + [id]); terminal = Set(terminalOrder)
-        for removed in previous.subtracting(terminal) { callUUIDs.removeValue(forKey: removed) }
         if !configuration.isEmpty { persist() }
     }
     private func restore() {
@@ -1773,881 +1280,8 @@ extension NuwaxVoipBridge: RoomDelegate {
         }
     }
 }
-extension NuwaxVoipBridge: @preconcurrency PKPushRegistryDelegate {
-    private func updatePushToken(_ data: Data, registry: PKPushRegistry) {
-        guard registry === pushRegistry, !configuration.isEmpty else { return }
-        getuiBindingTask?.cancel(); getuiBindingTask = nil
-        if data.isEmpty {
-            if let device = storedPushDevice { updateMeetingPushRoute(device, action: "unbind") }
-            getuiBinding = nil
-            pushRegistration?.stop(revoke: true)
-            configuration.removeValue(forKey: "apnsRegistration")
-            configuration.removeValue(forKey: "pushRoutePaused")
-            configuration.removeValue(forKey: "pushRouteRevoked")
-            persist(); return
-        }
-        if pushProvider == "unipush" {
-            if let previous = storedPushDevice, !previous.hasToken(data) { pausePushRoute() }
-            let run = generation
-            getuiBindingTask = Task { @MainActor [weak self] in
-                guard let self else { return }
-                defer { if !Task.isCancelled { self.getuiBindingTask = nil } }
-                for attempt in 0..<5 {
-                    if attempt > 0 {
-                        do { try await Task.sleep(nanoseconds: UInt64(attempt) * 1_000_000_000) } catch { return }
-                    }
-                    guard !Task.isCancelled, run == self.generation, registry === self.pushRegistry else { return }
-                    guard let cid = NuwaxVoipGetui.clientId(), NuwaxVoipApnsDevice.validCid(cid) else { continue }
-                    if let previous = self.storedPushDevice, previous.cid != cid { self.pausePushRoute() }
-                    if self.getuiBinding?.token != data || self.getuiBinding?.cid != cid {
-                        guard NuwaxVoipGetui.bind(data) else { continue }
-                        self.getuiBinding = (data, cid)
-                        self.trace("Getui accepted PushKit token argument")
-                    }
-                    self.registerPushDevice(data, cid: cid)
-                    return
-                }
-                if self.configuration["pushRoutePaused"] as? Bool == true {
-                    self.pushRegistration?.stop(revoke: true)
-                    self.configuration["pushRouteRevoked"] = true
-                    self.persist()
-                }
-                self.emit("pushRegistration", ["provider": "unipush", "state": "unavailable", "nativePush": false])
-            }
-            return
-        }
-        registerPushDevice(data, cid: nil)
-    }
-
-    private var storedPushDevice: NuwaxVoipApnsDevice? {
-        (configuration["apnsRegistration"] as? [String: Any]).flatMap { NuwaxVoipApnsDevice(stored: $0) }
-    }
-
-    private var requiredPushRegistration: String? {
-        guard pushProvider == "unipush" else { return nil }
-        if configuration["pushRoutePaused"] as? Bool == true { return "" }
-        return storedPushDevice?.registrationId ?? ""
-    }
-
-    private func pausePushRoute() {
-        guard configuration["pushRoutePaused"] as? Bool != true else { return }
-        if let device = storedPushDevice { updateMeetingPushRoute(device, action: "unbind") }
-        pushRegistration?.stop(revoke: false)
-        configuration["pushRoutePaused"] = true
-        persist()
-    }
-
-    private func registerPushDevice(_ data: Data, cid: String?) {
-        let config = configuration
-        // The signed host owns APNs environment. Never infer it from DEBUG or the API domain.
-        let profileURL = Bundle.main.url(forResource: "embedded", withExtension: "mobileprovision")
-        let profile = profileURL.flatMap { try? Data(contentsOf: $0) }
-        let environment = profileURL != nil && profile == nil ? "" :
-            (NuwaxVoipClientPolicy.pushEnvironment(profile: profile,
-                explicit: Bundle.main.object(forInfoDictionaryKey: "NuwaxVoipAPNSEnvironment") as? String) ?? "")
-        let bundle = Bundle.main.bundleIdentifier ?? "", device = config["deviceId"] as? String ?? ""
-        guard let candidate = NuwaxVoipApnsDevice(token: data, bundleId: bundle, environment: environment,
-                                                 deviceId: device, cid: cid), candidate.provider == pushProvider else {
-            emit("pushRegistration", ["provider": pushProvider, "state": "configurationMissing", "nativePush": false]); return
-        }
-        let registration = candidate.replacing(storedPushDevice, forceNew: configuration["pushRouteRevoked"] as? Bool == true)
-        configuration["apnsRegistration"] = registration.stored
-        configuration.removeValue(forKey: "pushRoutePaused")
-        configuration.removeValue(forKey: "pushRouteRevoked")
-        persist()
-        pushRegistration?.register(registration)
-    }
-    public func pushRegistry(_ registry: PKPushRegistry, didUpdate pushCredentials: PKPushCredentials, for type: PKPushType) {
-        guard type == .voIP else { return }
-        updatePushToken(pushCredentials.token, registry: registry)
-    }
-    public func pushRegistry(_ registry: PKPushRegistry, didInvalidatePushTokenFor type: PKPushType) {
-        guard type == .voIP else { return }
-        updatePushToken(Data(), registry: registry)
-    }
-    public func pushRegistry(_ registry: PKPushRegistry, didReceiveIncomingPushWith payload: PKPushPayload,
-                             for type: PKPushType, completion: @escaping @Sendable () -> Void) {
-        guard type == .voIP else { completion(); return }
-        // The registry delivers on .main. CallKit on older iOS requires the
-        // report to start on this callback's run loop, before a Swift task hop.
-        receiveVoipPush(payload, mustReport: true, completion: completion)
-    }
-    #if compiler(>=6.3)
-    @available(iOS 26.4, *)
-    public func pushRegistry(_ registry: PKPushRegistry, didReceiveIncomingVoIPPushWith payload: PKPushPayload, metadata: PKVoIPPushMetadata) async {
-        await withCheckedContinuation { continuation in
-            receiveVoipPush(payload, mustReport: metadata.mustReport) { continuation.resume() }
-        }
-    }
-    #endif
-    private func receiveVoipPush(_ payload: PKPushPayload, mustReport: Bool, completion: @escaping @Sendable () -> Void) {
-        restore()
-        let run = generation
-        let route = requiredPushRegistration
-        let invitation = NuwaxVoipPushInvitation(payload.dictionaryPayload, userId: configuration["userId"] as? String ?? "",
-            business: business, now: Date().timeIntervalSince1970 * 1000, requiredRegistrationId: route,
-            pushBusinessEnvironment: configuration["pushBusinessEnvironment"] as? String)
-        // Foreground invitations use the existing IM banner. Older PushKit callbacks
-        // still require a system report if a VoIP push reaches an active app.
-        if !mustReport, invitation?.scene == "meeting", UIApplication.shared.applicationState == .active {
-            refreshForegroundMeetingFromPush(invitation, run: run, route: route)
-            trace("PushKit meeting report skipped in foreground")
-            completion()
-            return
-        }
-        if !mustReport, let invitation, invitation.scene == "call", business, UIApplication.shared.applicationState == .active {
-            if invitation.callId != appManagedCallID { refreshForegroundCallFromPush(invitation, run: run, route: route) }
-            if pushProvider == "unipush" {
-                let raw = payload.dictionaryPayload
-                Task { @MainActor in NuwaxVoipGetui.recordReceipt(raw) }
-            }
-            completion()
-            return
-        }
-        let trackedInvitation: NuwaxVoipPushInvitation?
-        let promotedRingingCall: Bool
-        if let invitation, invitation.scene == "call", invitation.callId == appManagedCallID {
-            // A ringing call can still be presented by the system. Once App audio has
-            // been accepted, report any mandatory duplicate under a separate UUID.
-            promotedRingingCall = invitation.convId == snapshot?["convId"] as? String &&
-                invitation.msgId == snapshot?["msgId"] as? String &&
-                invitation.mediaType == snapshot?["mediaType"] as? String &&
-                switchRingingCallToSystem() != nil
-            trackedInvitation = promotedRingingCall ? invitation : nil
-        } else {
-            promotedRingingCall = false
-            trackedInvitation = invitation
-        }
-        if trackedInvitation == nil && !mustReport {
-            trace("PushKit skipped optional untracked invitation")
-            completion()
-            return
-        }
-        let systemUUID = trackedInvitation.map { uuid($0.systemKey) } ?? UUID()
-        trace("PushKit received callId=\(trackedInvitation?.callId ?? "untracked") systemUUID=\(systemUUID.uuidString)")
-        let system: NuwaxSystemCalling
-        if let current = systemBridge { system = current }
-        else if #available(iOS 17.4, *) { system = NuwaxSystemCalls(owner: self); systemBridge = system }
-        else { system = NuwaxLegacySystemCalls(owner: self); systemBridge = system }
-        let duplicate = pendingPushes[systemUUID] != nil
-        if let invitation = trackedInvitation, !terminal.contains(invitation.systemKey), !duplicate, !validatedSystemUUID(systemUUID) {
-            pendingPushes[systemUUID] = PendingPush(invitation: invitation)
-            expirePendingPush(systemUUID, invitation: invitation)
-        }
-        // Mark the meeting UUID before report so an early answer still routes to the
-        // meeting flow instead of the 1:1 call state machine.
-        if let invitation = trackedInvitation, invitation.scene == "meeting", snapshot == nil, meetingInvites[systemUUID] == nil,
-           !terminal.contains(invitation.systemKey) {
-            meetingPushUUIDs.insert(systemUUID)
-            meetingInvites[systemUUID] = invitation
-        }
-        let workID = UUID()
-        var backgroundID = UIBackgroundTaskIdentifier.invalid
-        let work = NuwaxVoipPushWork(finished: { [weak self] in
-            if backgroundID != .invalid {
-                UIApplication.shared.endBackgroundTask(backgroundID); backgroundID = .invalid
-            }
-            self?.pushWork.removeValue(forKey: workID)
-        })
-        pushWork[workID] = work
-        backgroundID = UIApplication.shared.beginBackgroundTask(withName: "NuwaxVoipInvitation") { [weak self, weak work] in
-            Task { @MainActor in
-                work?.cancel()
-                guard let self, run == self.generation, !self.validatedSystemUUID(systemUUID) else { return }
-                self.trace("PushKit validation background time expired systemUUID=\(systemUUID.uuidString)")
-                if let invitation = trackedInvitation {
-                    self.rememberTerminal(invitation.systemKey)
-                    if invitation.scene == "meeting" { self.clearMeeting(systemUUID) }
-                }
-                self.removePendingPush(systemUUID); system.end(uuid: systemUUID)
-            }
-        }
-        let report = invitation?.report(labels: configuration["labels"] as? [String: Any] ?? [:])
-            ?? ["displayName": "Nuwax", "mediaType": "audio"]
-        work.reportThenValidate(report: { finished in
-            system.reportIncoming(report, uuid: systemUUID, requiredByPushKit: mustReport, completion: finished)
-        }, validate: { [weak self] in
-            guard let self, run == self.generation, let invitation = trackedInvitation, !self.configuration.isEmpty else { system.end(uuid: systemUUID); return }
-            await self.validatePush(invitation, systemUUID: systemUUID, system: system, run: run, duplicate: duplicate, route: route)
-        }, completion: { [weak self] result in
-            defer { completion() }
-            guard let self else { return }
-            switch result {
-            case .success:
-                self.trace("PushKit report completed systemUUID=\(systemUUID.uuidString)")
-                if self.pushProvider == "unipush", invitation != nil {
-                    let raw = payload.dictionaryPayload
-                    Task { @MainActor in NuwaxVoipGetui.recordReceipt(raw) }
-                }
-            case .failure(let error):
-                system.end(uuid: systemUUID)
-                if run == self.generation {
-                    if trackedInvitation?.scene == "meeting" { self.clearMeeting(systemUUID) }
-                    self.removePendingPush(systemUUID)
-                    if promotedRingingCall, self.validatedSystemUUID(systemUUID) {
-                        self.systemIncomingFailed(systemUUID, error: error)
-                        return
-                    }
-                    if let invitation = trackedInvitation {
-                        self.rememberTerminal(invitation.systemKey)
-                        if self.snapshot == nil { self.emit("error", ["code": NuwaxVoipIncomingFailure(error).code]) }
-                    }
-                }
-            }
-        })
-    }
-
-    private func refreshForegroundCallFromPush(_ invitation: NuwaxVoipPushInvitation, run: Int, route: String?) {
-        guard let conv = invitation.convId, let msg = invitation.msgId else { return }
-        Task { @MainActor [weak self] in
-            guard let self, run == self.generation, route == self.requiredPushRegistration,
-                  !self.terminal.contains(invitation.callId),
-                  let message = try? await self.request("/api/instant-message/messages/\(msg)?convId=\(conv)", absolute: true),
-                  run == self.generation, route == self.requiredPushRegistration,
-                  invitation.matches(message, now: Date().timeIntervalSince1970 * 1000),
-                  var call = await self.businessInvitation(message, senderAvatar: invitation.senderAvatar),
-                  run == self.generation, route == self.requiredPushRegistration,
-                  invitation.expiresAt > Date().timeIntervalSince1970 * 1000 else { return }
-            call["expiresAt"] = invitation.expiresAt
-            self.adoptBusinessInvitation(call)
-        }
-    }
-
-    private func refreshForegroundMeetingFromPush(_ invitation: NuwaxVoipPushInvitation?, run: Int, route: String?) {
-        guard let invitation, invitation.isSignalPush, !terminal.contains(invitation.systemKey) else { return }
-        Task { @MainActor [weak self] in
-            guard let self, let (verified, signal) = try? await self.lookupSignalMeeting(invitation),
-                  run == self.generation, route == self.requiredPushRegistration,
-                  !self.terminal.contains(invitation.systemKey) else { return }
-            if UIApplication.shared.applicationState == .background {
-                self.presentBackgroundMeeting(verified, passcode: signal["passcode"] as? String ?? "")
-            } else {
-                self.emit("meetingInviteSignal", ["event": ["eventType": "meeting:invite", "payload": signal]])
-            }
-        }
-    }
-
-    private func lookupSignalMeeting(_ invitation: NuwaxVoipPushInvitation) async throws -> (NuwaxVoipPushInvitation, [String: Any]) {
-        guard let id = invitation.inviteId else { throw VoipError.invalid }
-        let signal = try await meetingCloudRequest(["meetingAction": "lookup", "inviteId": id], config: configuration)
-        guard let verified = invitation.verifiedMeetingSignal(signal, now: Date().timeIntervalSince1970 * 1000) else {
-            throw VoipError.invalid
-        }
-        return (verified, signal)
-    }
-
-    private func validatePush(_ invitation: NuwaxVoipPushInvitation, systemUUID: UUID, system: NuwaxSystemCalling, run: Int, duplicate: Bool, route: String?) async {
-        // The online path may have independently validated this same call while
-        // HTTP was pending. Cancelling redundant push work must not end it.
-        let endIfUnverified = {
-            if run != self.generation || !self.validatedSystemUUID(systemUUID) { system.end(uuid: systemUUID) }
-        }
-        guard !Task.isCancelled, run == generation, route == requiredPushRegistration else { endIfUnverified(); return }
-        if duplicate && pendingPushes[systemUUID]?.declined == true { system.end(uuid: systemUUID); return }
-        if validatedSystemUUID(systemUUID) {
-            if let current = snapshot,
-               let updated = invitation.backfillCallerAvatar(current, now: Date().timeIntervalSince1970 * 1000) {
-                snapshot = updated
-                emitSnapshot(updated)
-            }
-            if !duplicate { removePendingPush(systemUUID) }
-            return
-        }
-        if duplicate { return }
-        guard pendingPushes[systemUUID] != nil, !terminal.contains(invitation.systemKey) || pendingPushes[systemUUID]?.declined == true else { removePendingPush(systemUUID); endIfUnverified(); return }
-        defer { if run == generation { removePendingPush(systemUUID) } }
-        if invitation.scene == "meeting" {
-            // Busy: keep the chat card only, never interrupt an active call.
-            guard snapshot == nil else { system.end(uuid: systemUUID); return }
-            do {
-                let verified: NuwaxVoipPushInvitation
-                let fields: [String: Any]
-                if invitation.isSignalPush {
-                    (verified, fields) = try await lookupSignalMeeting(invitation)
-                } else {
-                    guard let conv = invitation.convId, let msg = invitation.msgId else { throw VoipError.invalid }
-                    let message = try await request("/api/instant-message/messages/\(msg)?convId=\(conv)", absolute: true)
-                    guard invitation.matches(message, now: Date().timeIntervalSince1970 * 1000) else { throw VoipError.invalid }
-                    verified = invitation
-                    fields = message["body"] as? [String: Any] ?? [:]
-                }
-                guard !Task.isCancelled, run == generation, route == requiredPushRegistration,
-                      !terminal.contains(invitation.systemKey), meetingInvites[systemUUID] != nil,
-                      let pending = pendingPushes[systemUUID], snapshot == nil else { throw VoipError.invalid }
-                if pending.declined {
-                    rejectVerifiedMeeting(verified, uuid: systemUUID)
-                    return
-                }
-                meetingInvites[systemUUID] = verified
-                meetingValidatedUUIDs.insert(systemUUID)
-                meetingPasscodes[systemUUID] = fields["passcode"] as? String ?? ""
-                system.invitationReady(uuid: systemUUID)
-                if invitation.isSignalPush, meetingInvites[systemUUID] != nil {
-                    if UIApplication.shared.applicationState == .active {
-                        // Older PushKit delegates require a report even in the foreground.
-                        // Once verified, return presentation to the app if the user hasn't answered it.
-                        clearMeeting(systemUUID)
-                        system.end(uuid: systemUUID)
-                        emit("meetingInviteSignal", ["event": ["eventType": "meeting:invite", "payload": fields]])
-                    } else if let name = verified.report(labels: configuration["labels"] as? [String: Any] ?? [:])["displayName"] as? String {
-                        system.updateIncomingCallerName(name, uuid: systemUUID)
-                    }
-                }
-            } catch {
-                if run == generation, !validatedSystemUUID(systemUUID) { clearMeeting(systemUUID) }
-                endIfUnverified()
-            }
-            return
-        }
-        do {
-            if business, let conv = invitation.convId, let msg = invitation.msgId {
-                let message = try await request("/api/instant-message/messages/\(msg)?convId=\(conv)", absolute: true)
-                guard !Task.isCancelled, run == generation, route == requiredPushRegistration,
-                      invitation.matches(message, now: Date().timeIntervalSince1970 * 1000),
-                      var next = await businessInvitation(message, senderAvatar: invitation.senderAvatar), run == generation,
-                      !Task.isCancelled, route == requiredPushRegistration, let pending = pendingPushes[systemUUID] else { endIfUnverified(); return }
-                next["expiresAt"] = invitation.expiresAt
-                if pending.declined { notifyBusinessEnd(next, reason: "rejected"); system.end(uuid: systemUUID); return }
-                guard !terminal.contains(invitation.callId) else { system.end(uuid: systemUUID); return }
-                adoptBusinessInvitation(next)
-            } else {
-                let value = try await request("/\(invitation.callId)")
-                guard !Task.isCancelled, run == generation, let pending = pendingPushes[systemUUID] else { endIfUnverified(); return }
-                if pending.declined {
-                    _ = try? await request("/\(invitation.callId)/actions", body: ["action": "reject", "actionId": UUID().uuidString])
-                    system.end(uuid: systemUUID); return
-                }
-                adopt(value)
-            }
-            if validatedSystemUUID(systemUUID) {
-                trace("PushKit invitation verified callId=\(invitation.callId) systemUUID=\(systemUUID.uuidString)")
-                system.invitationReady(uuid: systemUUID)
-            }
-            else { system.end(uuid: systemUUID) }
-        } catch {
-            endIfUnverified()
-            if run == generation, !validatedSystemUUID(systemUUID) { emit("error", ["code": "CALL_INVITATION_FAILED"]) }
-        }
-    }
-}
 private final class WeakVideoView {
     weak var view: VideoView?; let local: Bool
     init(_ view: VideoView, local: Bool) { self.view = view; self.local = local }
 }
 private enum VoipError: Error { case invalid }
-
-@MainActor private protocol NuwaxSystemCalling: AnyObject {
-    func reportIncoming(_ payload: [AnyHashable: Any], uuid: UUID, requiredByPushKit: Bool,
-                        completion: @escaping NuwaxVoipPushWork.ReportCompletion)
-    func register(_ snapshot: [String: Any], uuid: UUID, incoming: Bool)
-    func updateIncomingCallerName(_ name: String, uuid: UUID)
-    func isPresented(uuid: UUID) -> Bool
-    func requestAnswer(uuid: UUID, mediaType: String)
-    func requestMute(uuid: UUID, muted: Bool)
-    func mediaConnected(uuid: UUID)
-    func peerMediaReady(uuid: UUID)
-    func end(uuid: UUID)
-    func invalidate()
-    func invitationReady(uuid: UUID)
-    func resumePendingAnswer()
-}
-
-/** iOS 15–17.3 使用 CallKit；17.4+ 由下方 LiveCommunicationKit 实现接管。 */
-@MainActor private final class NuwaxLegacySystemCalls: NSObject, NuwaxSystemCalling, @preconcurrency CXProviderDelegate {
-    private weak var owner: NuwaxVoipBridge?
-    private let provider: CXProvider
-    private let controller = CXCallController()
-    private var registry = NuwaxVoipSystemCallRegistry()
-    private var answers: [UUID: CXAnswerCallAction] = [:]
-    private var answerModes: [UUID: String] = [:]
-    private var permissionRequests = Set<UUID>()
-    private var permissionWaiting = Set<UUID>()
-
-    init(owner: NuwaxVoipBridge) {
-        self.owner = owner
-        let configuration = CXProviderConfiguration(localizedName: "Nuwax")
-        configuration.maximumCallGroups = 1
-        configuration.maximumCallsPerCallGroup = 1
-        configuration.supportsVideo = true
-        configuration.supportedHandleTypes = [.generic]
-        configuration.includesCallsInRecents = false
-        configuration.ringtoneSound = "nuwax_voip_ring.wav"
-        provider = CXProvider(configuration: configuration)
-        super.init()
-        provider.setDelegate(self, queue: nil)
-    }
-
-    func reportIncoming(_ payload: [AnyHashable: Any], uuid: UUID, requiredByPushKit: Bool,
-                        completion: @escaping NuwaxVoipPushWork.ReportCompletion) {
-        if !requiredByPushKit && registry.isReported(uuid) {
-            if registry.hasEnded(uuid) { end(uuid: uuid) }
-            else { owner?.systemIncomingReady(uuid) }
-            completion(.success(()))
-            return
-        }
-        guard let run = registry.beginIncomingReport(uuid, requiredByPushKit: requiredByPushKit) else {
-            completion(.success(()))
-            return
-        }
-        let update = CXCallUpdate()
-        let name = NuwaxVoipPushInvitation.systemCallerName(payload) ?? "Nuwax"
-        update.remoteHandle = CXHandle(type: .generic, value: payload["handle"] as? String ?? name)
-        update.localizedCallerName = name
-        update.hasVideo = payload["mediaType"] as? String == "video"
-        provider.reportNewIncomingCall(with: uuid, update: update) { error in
-            Task { @MainActor in
-                if let error, !self.isDuplicateReport(error, uuid: uuid, requiredByPushKit: requiredByPushKit) {
-                    self.registry.registrationFailed(uuid, generation: run)
-                    completion(.failure(error))
-                    return
-                }
-                guard run == self.registry.generation, self.owner?.ownsSystemManager(self) == true else {
-                    self.provider.reportCall(with: uuid, endedAt: Date(), reason: .remoteEnded)
-                    completion(.success(()))
-                    return
-                }
-                self.registry.registrationReported(uuid, generation: run)
-                if self.registry.hasEnded(uuid) { self.end(uuid: uuid) }
-                else { self.owner?.systemIncomingReady(uuid) }
-                completion(.success(()))
-            }
-        }
-    }
-
-    private func isDuplicateReport(_ error: Error, uuid: UUID, requiredByPushKit: Bool) -> Bool {
-        requiredByPushKit && NuwaxVoipCallPolicy.isDuplicateIncomingReport(error) &&
-            (registry.isReported(uuid) || controller.callObserver.calls.contains { $0.uuid == uuid && !$0.hasEnded })
-    }
-
-    func register(_ snapshot: [String: Any], uuid: UUID, incoming: Bool) {
-        if incoming {
-            reportIncoming(snapshot, uuid: uuid, requiredByPushKit: false) { [weak self] result in
-                if case .failure(let error) = result, self?.owner?.ownsSystemUUID(uuid) == true {
-                    self?.owner?.systemIncomingFailed(uuid, error: error)
-                }
-            }
-            return
-        }
-        guard let run = registry.beginRegistration(uuid) else { return }
-        let handle = CXHandle(type: .generic, value: snapshot["calleeId"] as? String ?? uuid.uuidString)
-        let action = CXStartCallAction(call: uuid, handle: handle)
-        action.isVideo = snapshot["mediaType"] as? String == "video"
-        controller.request(CXTransaction(action: action)) { [weak self] error in
-            Task { @MainActor in
-                guard let self else { return }
-                if error == nil, self.registry.registrationIsCurrent(uuid, generation: run) {
-                    self.registry.registrationReported(uuid, generation: run)
-                } else if self.owner?.ownsSystemUUID(uuid) == true { self.owner?.finish("systemUnavailable") }
-            }
-        }
-    }
-
-    func isPresented(uuid: UUID) -> Bool { registry.isReported(uuid) && !registry.hasEnded(uuid) }
-
-    func updateIncomingCallerName(_ name: String, uuid: UUID) {
-        guard isPresented(uuid: uuid) else { return }
-        let update = CXCallUpdate()
-        update.remoteHandle = CXHandle(type: .generic, value: name)
-        update.localizedCallerName = name
-        if owner?.isMeetingSystemCall(uuid) == true { update.hasVideo = true }
-        provider.reportCall(with: uuid, updated: update)
-    }
-
-    func requestAnswer(uuid: UUID, mediaType: String) {
-        guard owner?.validatedSystemUUID(uuid) == true, !registry.hasEnded(uuid), answers[uuid] == nil else { return }
-        answerModes[uuid] = mediaType
-        controller.request(CXTransaction(action: CXAnswerCallAction(call: uuid))) { [weak self] error in
-            Task { @MainActor in
-                if error != nil, self?.owner?.validatedSystemUUID(uuid) == true { self?.owner?.finish("systemUnavailable") }
-            }
-        }
-    }
-
-    func requestMute(uuid: UUID, muted: Bool) {
-        guard owner?.validatedSystemUUID(uuid) == true, isPresented(uuid: uuid) else { return }
-        controller.request(CXTransaction(action: CXSetMutedCallAction(call: uuid, muted: muted))) { [weak self] error in
-            Task { @MainActor in if error != nil { self?.owner?.mediaControlFailed() } }
-        }
-    }
-
-    func mediaConnected(uuid: UUID) { provider.reportOutgoingCall(with: uuid, startedConnectingAt: Date()) }
-    func peerMediaReady(uuid: UUID) { provider.reportOutgoingCall(with: uuid, connectedAt: Date()) }
-
-    func end(uuid: UUID) {
-        registry.markEnded(uuid)
-        answers.removeValue(forKey: uuid)?.fail()
-        answerModes.removeValue(forKey: uuid)
-        permissionRequests.remove(uuid)
-        permissionWaiting.remove(uuid)
-        guard registry.isReported(uuid) else { return }
-        controller.request(CXTransaction(action: CXEndCallAction(call: uuid))) { [weak self] error in
-            Task { @MainActor in
-                guard let self, error != nil else { return }
-                self.provider.reportCall(with: uuid, endedAt: Date(), reason: .remoteEnded)
-                self.registry.systemEnded(uuid)
-            }
-        }
-    }
-
-    func invalidate() {
-        registry.reset()
-        for action in answers.values { action.fail() }
-        answers = [:]; answerModes = [:]; permissionRequests = []; permissionWaiting = []
-        provider.invalidate()
-    }
-
-    func invitationReady(uuid: UUID) {
-        guard let owner, owner.ownsSystemManager(self), owner.validatedSystemUUID(uuid),
-              answers[uuid] != nil, !registry.hasEnded(uuid), !permissionRequests.contains(uuid) else { return }
-        if owner.isMeetingSystemCall(uuid) {
-            answers.removeValue(forKey: uuid)?.fulfill()
-            answerModes.removeValue(forKey: uuid)
-            owner.meetingAccepted(uuid)
-            return
-        }
-        let media = owner.incomingAnswerMediaType(answerModes[uuid])
-        switch owner.permissionPlan(media) {
-        case .foreground: permissionWaiting.insert(uuid); owner.permissionPending(mediaType: media); return
-        case .settings: owner.permissionFailed(); return
-        case .request:
-            permissionRequests.insert(uuid); permissionWaiting.insert(uuid); owner.permissionPending(mediaType: media)
-            NuwaxVoipBridge.requestPermissions(media) { [weak self] granted in
-                Task { @MainActor in
-                    guard let self else { return }
-                    self.permissionRequests.remove(uuid)
-                    guard self.owner?.ownsSystemManager(self) == true, self.owner?.validatedSystemUUID(uuid) == true, self.answers[uuid] != nil, !self.registry.hasEnded(uuid) else { return }
-                    if granted || self.owner?.permissionPlan(media) == .ready { self.invitationReady(uuid: uuid) }
-                    else { self.owner?.permissionFailed() }
-                }
-            }
-            return
-        case .ready: break
-        }
-        permissionWaiting.remove(uuid)
-        Task {
-            guard owner.validatedSystemUUID(uuid) else { answers.removeValue(forKey: uuid)?.fail(); return }
-            guard owner.prepareSystemAudio() else {
-                answers.removeValue(forKey: uuid)?.fail()
-                owner.finish("systemUnavailable")
-                return
-            }
-            if await owner.action("accept", answerMediaType: media) {
-                answers.removeValue(forKey: uuid)?.fulfill()
-            } else {
-                answers.removeValue(forKey: uuid)?.fail()
-                if owner.validatedSystemUUID(uuid) { owner.finish("actionFailed") }
-            }
-        }
-    }
-
-    func resumePendingAnswer() { for uuid in Array(answers.keys) { invitationReady(uuid: uuid) } }
-
-    func provider(_ provider: CXProvider, perform action: CXStartCallAction) {
-        guard let owner, owner.ownsSystemManager(self), owner.ownsSystemUUID(action.callUUID), !registry.hasEnded(action.callUUID) else { action.fail(); return }
-        guard owner.prepareSystemAudio() else { action.fail(); owner.finish("systemUnavailable"); return }
-        action.fulfill(); provider.reportOutgoingCall(with: action.callUUID, startedConnectingAt: Date())
-    }
-    func provider(_ provider: CXProvider, perform action: CXAnswerCallAction) {
-        guard owner?.ownsSystemUUID(action.callUUID) == true, !registry.hasEnded(action.callUUID), answers[action.callUUID] == nil else { action.fail(); return }
-        answers[action.callUUID] = action
-        invitationReady(uuid: action.callUUID)
-    }
-    func provider(_ provider: CXProvider, perform action: CXEndCallAction) {
-        registry.markEnded(action.callUUID); registry.systemEnded(action.callUUID); action.fulfill()
-        if owner?.ownsSystemUUID(action.callUUID) == true { owner?.endSystemCall(action.callUUID) }
-    }
-    func provider(_ provider: CXProvider, perform action: CXSetMutedCallAction) {
-        Task {
-            if await owner?.setMicrophone(!action.isMuted) == true { action.fulfill() }
-            else { action.fail() }
-        }
-    }
-    func providerDidReset(_ provider: CXProvider) { if owner?.ownsSystemManager(self) == true { owner?.systemReset() } }
-    func provider(_ provider: CXProvider, didActivate audioSession: AVAudioSession) { if owner?.ownsSystemManager(self) == true { owner?.audioActivated(true) } }
-    func provider(_ provider: CXProvider, didDeactivate audioSession: AVAudioSession) { if owner?.ownsSystemManager(self) == true { owner?.audioActivated(false) } }
-    func provider(_ provider: CXProvider, timedOutPerforming action: CXAction) {
-        action.fail()
-        if let call = action as? CXCallAction, owner?.ownsSystemUUID(call.callUUID) == true {
-            answers.removeValue(forKey: call.callUUID)
-            owner?.finish(permissionWaiting.remove(call.callUUID) != nil ? "permissionRequired" : "systemUnavailable")
-        }
-    }
-}
-
-@available(iOS 17.4, *)
-@MainActor private final class NuwaxSystemCalls: NSObject, NuwaxSystemCalling, @preconcurrency ConversationManagerDelegate {
-    private weak var owner: NuwaxVoipBridge?
-    private let manager: ConversationManager
-    private var registry = NuwaxVoipSystemCallRegistry()
-    private var ending: [UUID: Task<Void, Never>] = [:]
-    private var joining: [UUID: JoinConversationAction] = [:]
-    private var answering = Set<UUID>()
-    private var answerRequested = Set<UUID>()
-    private var answerModes: [UUID: String] = [:]
-    private var permissionRequests = Set<UUID>()
-    private var permissionWaiting = Set<UUID>()
-    init(owner: NuwaxVoipBridge) {
-        self.owner = owner
-        manager = ConversationManager(configuration: .init(ringtoneName: "nuwax_voip_ring.wav", iconTemplateImageData: nil,
-            maximumConversationGroups: 1, maximumConversationsPerConversationGroup: 1,
-            includesConversationInRecents: false, supportsVideo: true, supportedHandleTypes: [.generic]))
-        super.init(); manager.delegate = self
-    }
-    func reportIncoming(_ payload: [AnyHashable: Any], uuid: UUID, requiredByPushKit: Bool,
-                        completion: @escaping NuwaxVoipPushWork.ReportCompletion) {
-        Task { @MainActor in
-            do {
-                try await reportIncoming(payload, uuid: uuid, requiredByPushKit: requiredByPushKit)
-                completion(.success(()))
-            } catch {
-                completion(.failure(error))
-            }
-        }
-    }
-
-    private func reportIncoming(_ payload: [AnyHashable: Any], uuid: UUID, requiredByPushKit: Bool = false) async throws {
-        if !requiredByPushKit && registry.isReported(uuid) {
-            if registry.hasEnded(uuid) { end(uuid: uuid) }
-            else { owner?.systemIncomingReady(uuid) }
-            return
-        }
-        let run = registry.beginIncomingReport(uuid, requiredByPushKit: requiredByPushKit)
-        // A late PushKit delivery still requires a system reporting attempt;
-        // the tombstone prevents media/registration revival and closes it again.
-        guard run != nil || (requiredByPushKit && registry.hasEnded(uuid)) else { return }
-        if !requiredByPushKit && manager.conversations.contains(where: { $0.uuid == uuid }) {
-            registry.registrationReported(uuid, generation: registry.generation)
-            if registry.hasEnded(uuid) { end(uuid: uuid) }
-            else { owner?.systemIncomingReady(uuid) }
-            return
-        }
-        let name = NuwaxVoipPushInvitation.systemCallerName(payload) ?? "Nuwax"
-        let handle = Handle(type: .generic, value: payload["handle"] as? String ?? name, displayName: name)
-        trace("incoming report requested")
-        do {
-            try await manager.reportNewIncomingConversation(uuid: uuid, update: .init(members: [handle], capabilities: payload["mediaType"] as? String == "video" ? [.video, .pausing] : [.pausing]))
-            registry.registrationReported(uuid, generation: run ?? registry.generation)
-            trace("incoming report accepted")
-            if run.map({ registry.registrationIsCurrent(uuid, generation: $0) }) != true || owner?.ownsSystemManager(self) != true { end(uuid: uuid) }
-            else { owner?.systemIncomingReady(uuid) }
-        } catch {
-            // The required reporting attempt may legitimately return "UUID
-            // exists" after the online path won. It must not end that call.
-            if requiredByPushKit && NuwaxVoipCallPolicy.isDuplicateIncomingReport(error)
-                && (registry.isReported(uuid) || manager.conversations.contains(where: { $0.uuid == uuid })) {
-                registry.registrationReported(uuid, generation: run ?? registry.generation)
-                if registry.hasEnded(uuid) { end(uuid: uuid) }
-                else { owner?.systemIncomingReady(uuid) }
-                return
-            }
-            traceFailure("incoming report failed", error: error)
-            if let run { registry.registrationFailed(uuid, generation: run) }
-            throw error
-        }
-    }
-    func register(_ snapshot: [String: Any], uuid: UUID, incoming: Bool) {
-        let run = incoming ? nil : registry.beginRegistration(uuid)
-        if !incoming && run == nil { return }
-        Task {
-            do {
-                if incoming { try await reportIncoming(snapshot, uuid: uuid) }
-                else if let run {
-                    guard registry.registrationIsCurrent(uuid, generation: run), owner?.ownsSystemUUID(uuid) == true else { end(uuid: uuid); return }
-                    let handle = Handle(type: .generic, value: snapshot["callId"] as? String ?? uuid.uuidString, displayName: snapshot["calleeDisplayName"] as? String ?? "Nuwax")
-                    try await manager.perform([StartConversationAction(conversationUUID: uuid, handles: [handle], isVideo: snapshot["mediaType"] as? String == "video")])
-                    registry.registrationReported(uuid, generation: run)
-                    if !registry.registrationIsCurrent(uuid, generation: run) || owner?.ownsSystemUUID(uuid) != true { end(uuid: uuid) }
-                }
-            } catch {
-                if owner?.ownsSystemManager(self) == true && owner?.ownsSystemUUID(uuid) == true {
-                    if incoming { owner?.systemIncomingFailed(uuid, error: error) }
-                    else { owner?.finish("systemUnavailable") }
-                }
-            }
-        }
-    }
-    func isPresented(uuid: UUID) -> Bool { registry.isReported(uuid) && !registry.hasEnded(uuid) }
-
-    func updateIncomingCallerName(_ name: String, uuid: UUID) {
-        guard isPresented(uuid: uuid),
-              let conversation = manager.conversations.first(where: { $0.uuid == uuid }),
-              conversation.state != .left else { return }
-        let handle = Handle(type: .generic, value: name, displayName: name)
-        let capabilities: Conversation.Capabilities? = owner?.isMeetingSystemCall(uuid) == true ? [.video, .pausing] : nil
-        manager.reportConversationEvent(.conversationUpdated(.init(members: [handle], capabilities: capabilities)), for: conversation)
-    }
-    func requestAnswer(uuid: UUID, mediaType: String) {
-        guard owner?.validatedSystemUUID(uuid) == true, !registry.hasEnded(uuid), joining[uuid] == nil, !answering.contains(uuid), answerRequested.insert(uuid).inserted else { return }
-        answerModes[uuid] = mediaType
-        Task {
-            do { try await manager.perform([JoinConversationAction(conversationUUID: uuid)]) }
-            catch {
-                answerRequested.remove(uuid)
-                if owner?.ownsSystemManager(self) == true && owner?.validatedSystemUUID(uuid) == true { owner?.finish("systemUnavailable") }
-            }
-        }
-    }
-    func requestMute(uuid: UUID, muted: Bool) {
-        guard owner?.validatedSystemUUID(uuid) == true, isPresented(uuid: uuid) else { return }
-        Task {
-            do { try await manager.perform([MuteConversationAction(conversationUUID: uuid, isMuted: muted)]) }
-            catch { if owner?.validatedSystemUUID(uuid) == true { owner?.mediaControlFailed() } }
-        }
-    }
-    func mediaConnected(uuid: UUID) {
-        trace("media connected")
-        joining.removeValue(forKey: uuid)?.fulfill(dateConnected: Date())
-        if let conversation = manager.conversations.first(where: { $0.uuid == uuid }) { manager.reportConversationEvent(.conversationStartedConnecting(Date()), for: conversation) }
-    }
-    func peerMediaReady(uuid: UUID) {
-        guard owner?.validatedSystemUUID(uuid) == true, !registry.hasEnded(uuid) else { return }
-        if let conversation = manager.conversations.first(where: { $0.uuid == uuid }) { manager.reportConversationEvent(.conversationConnected(Date()), for: conversation) }
-    }
-    func end(uuid: UUID) {
-        registry.markEnded(uuid)
-        joining.removeValue(forKey: uuid)?.fail()
-        answering.remove(uuid); answerRequested.remove(uuid); answerModes.removeValue(forKey: uuid); permissionRequests.remove(uuid); permissionWaiting.remove(uuid)
-        // Filtered/failed incoming reports have no system call to end. Keep the
-        // tombstone so a pending successful report will close on completion.
-        guard registry.isReported(uuid) else { trace("end tombstoned before report"); return }
-        guard ending[uuid] == nil else { return }
-        let run = registry.generation
-        ending[uuid] = Task { @MainActor [weak self] in
-            guard let self, self.registry.generation == run else { return }
-            defer { if self.registry.generation == run { self.ending.removeValue(forKey: uuid) } }
-            if self.manager.conversations.first(where: { $0.uuid == uuid })?.state == .left { self.registry.systemEnded(uuid); return }
-            do { try await self.manager.perform([EndConversationAction(conversationUUID: uuid)]) }
-            catch {
-                if let conversation = self.manager.conversations.first(where: { $0.uuid == uuid }), conversation.state != .left {
-                    self.manager.reportConversationEvent(.conversationEnded(Date(), .remoteEnded), for: conversation)
-                }
-                self.traceFailure("end action rejected", error: error)
-                self.registry.systemEnded(uuid)
-            }
-        }
-        // perform + typed fulfill is the primary route. Reporting ended before
-        // the transaction completed removed the UUID and rejected that action.
-        trace("end reported")
-    }
-    func invalidate() {
-        registry.reset()
-        for task in ending.values { task.cancel() }; ending = [:]
-        for action in joining.values { action.fail() }; manager.invalidate(); joining = [:]; answerModes = [:]; answering = []; answerRequested = []; permissionRequests = []; permissionWaiting = []
-    }
-    private func trace(_ stage: String) {
-        #if DEBUG
-        NSLog("[NuwaxVoipSystem] %@ active=%ld total=%ld", stage, manager.conversations.filter { $0.state != .left }.count, manager.conversations.count)
-        #endif
-    }
-    private func traceFailure(_ stage: String, error: Error) {
-        #if DEBUG
-        // Only structured error identifiers: localized descriptions can include
-        // peer data or request details and must not enter diagnostic logs.
-        let failure = error as NSError
-        NSLog("[NuwaxVoipSystem] %@ domain=%@ code=%ld", stage, failure.domain, failure.code)
-        #endif
-    }
-    private func reconcileSystemConversations() {
-        let run = registry.generation
-        Task { @MainActor [weak self] in
-            guard let self, self.registry.generation == run, self.owner?.ownsSystemManager(self) == true else { return }
-            for conversation in self.manager.conversations where conversation.state != .left && conversation.state != .leaving {
-                if self.registry.hasEnded(conversation.uuid) || self.owner?.ownsSystemUUID(conversation.uuid) != true {
-                    if !self.registry.hasEnded(conversation.uuid) { self.registry.registrationReported(conversation.uuid, generation: run) }
-                    self.end(uuid: conversation.uuid)
-                }
-            }
-            self.trace("system conversations reconciled")
-        }
-    }
-    func invitationReady(uuid: UUID) {
-        guard let owner, owner.ownsSystemManager(self), owner.validatedSystemUUID(uuid),
-              let join = joining[uuid], !registry.hasEnded(uuid), !answering.contains(uuid), !permissionRequests.contains(uuid) else { return }
-        guard join.timeoutDate > Date() else { owner.finish("permissionRequired"); return }
-        if owner.isMeetingSystemCall(uuid) {
-            // Meeting answer opens the meeting page; it does not start a 1:1 call.
-            answering.insert(uuid); permissionWaiting.remove(uuid); answerModes.removeValue(forKey: uuid)
-            joining.removeValue(forKey: uuid)?.fulfill(dateConnected: Date())
-            owner.meetingAccepted(uuid)
-            return
-        }
-        let media = owner.incomingAnswerMediaType(answerModes[uuid])
-        switch owner.permissionPlan(media) {
-        case .foreground: permissionWaiting.insert(uuid); owner.permissionPending(mediaType: media); return
-        case .settings: owner.permissionFailed(); return
-        case .request:
-            permissionRequests.insert(uuid); permissionWaiting.insert(uuid); owner.permissionPending(mediaType: media)
-            NuwaxVoipBridge.requestPermissions(media) { [weak self] granted in
-                Task { @MainActor in
-                    guard let self else { return }
-                    self.permissionRequests.remove(uuid)
-                    guard self.owner?.ownsSystemManager(self) == true, self.owner?.validatedSystemUUID(uuid) == true, self.joining[uuid] != nil, !self.registry.hasEnded(uuid) else { return }
-                    if granted || self.owner?.permissionPlan(media) == .ready { self.invitationReady(uuid: uuid) }
-                    else { self.owner?.permissionFailed() }
-                }
-            }
-            return
-        case .ready: break
-        }
-        answering.insert(uuid); permissionWaiting.remove(uuid)
-        answerModes.removeValue(forKey: uuid)
-        Task {
-            guard owner.validatedSystemUUID(uuid) else { joining.removeValue(forKey: uuid)?.fail(); answering.remove(uuid); return }
-            guard owner.prepareSystemAudio() else {
-                joining.removeValue(forKey: uuid)?.fail()
-                owner.finish("systemUnavailable")
-                return
-            }
-            if await owner.action("accept", answerMediaType: media) != true {
-                joining.removeValue(forKey: uuid)?.fail(); answering.remove(uuid); answerRequested.remove(uuid)
-                if owner.validatedSystemUUID(uuid) { owner.finish("actionFailed") }
-            }
-        }
-    }
-    func resumePendingAnswer() { for uuid in Array(joining.keys) { invitationReady(uuid: uuid) } }
-    func conversationManager(_ manager: ConversationManager, perform action: ConversationAction) {
-        if let end = action as? EndConversationAction {
-            trace("end action received")
-            registry.markEnded(end.conversationUUID)
-            registry.systemEnded(end.conversationUUID)
-            // Complete the OS action before any business/network work.
-            end.fulfill(dateEnded: Date())
-            trace("end action fulfilled")
-            if owner?.ownsSystemManager(self) == true && owner?.ownsSystemUUID(end.conversationUUID) == true {
-                owner?.endSystemCall(end.conversationUUID)
-            }
-            return
-        }
-        guard owner?.ownsSystemManager(self) == true, owner?.ownsSystemUUID(action.conversationUUID) == true, !registry.hasEnded(action.conversationUUID) else { action.fail(); return }
-        if let join = action as? JoinConversationAction {
-            trace("join action received")
-            answerRequested.remove(join.conversationUUID)
-            guard joining[join.conversationUUID] == nil, !answering.contains(join.conversationUUID) else { action.fail(); return }
-            joining[join.conversationUUID] = join
-            invitationReady(uuid: join.conversationUUID)
-        } else if let start = action as? StartConversationAction {
-            guard let owner, owner.prepareSystemAudio() else { start.fail(); owner?.finish("systemUnavailable"); return }
-            start.fulfill(dateStarted: Date())
-        }
-        else if let mute = action as? MuteConversationAction { Task {
-            guard owner?.ownsSystemUUID(action.conversationUUID) == true else { action.fail(); return }
-            if await owner?.setMicrophone(!mute.isMuted) == true { action.fulfill() } else { action.fail() }
-        } }
-        else if let pause = action as? PauseConversationAction { owner?.pauseAudio(pause.isPaused); pause.fulfill() }
-        else { action.fail() }
-    }
-    func conversationManager(_ manager: ConversationManager, conversationChanged conversation: Conversation) {
-        trace("conversation changed")
-        reconcileSystemConversations()
-    }
-    func conversationManagerDidBegin(_ manager: ConversationManager) { trace("system manager began"); reconcileSystemConversations() }
-    func conversationManagerDidReset(_ manager: ConversationManager) { if owner?.ownsSystemManager(self) == true { owner?.systemReset() } }
-    func conversationManager(_ manager: ConversationManager, timedOutPerforming action: ConversationAction) {
-        let needsPermission = permissionWaiting.remove(action.conversationUUID) != nil
-        action.fail(); joining.removeValue(forKey: action.conversationUUID)
-        answering.remove(action.conversationUUID); answerRequested.remove(action.conversationUUID)
-        if owner?.ownsSystemManager(self) == true && owner?.ownsSystemUUID(action.conversationUUID) == true { owner?.finish(needsPermission ? "permissionRequired" : "systemUnavailable") }
-    }
-    func conversationManager(_ manager: ConversationManager, didActivate audioSession: AVAudioSession) { if owner?.ownsSystemManager(self) == true { trace("audio activated"); owner?.audioActivated(true) } }
-    func conversationManager(_ manager: ConversationManager, didDeactivate audioSession: AVAudioSession) { if owner?.ownsSystemManager(self) == true { trace("audio deactivated"); owner?.audioActivated(false) } }
-}

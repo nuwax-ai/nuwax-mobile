@@ -1,0 +1,87 @@
+/**
+ * Markdown 文档解析（连接器 guideMd「连接说明」等静态文档）。
+ *
+ * 走仓库会话正文同一条链路：uni-cmark（`md2json`）解析 → `treeToList` 把每个
+ * 顶层块拍平成叶子 token 行，交给 `uni-ai-text-md` 渲染，因此标题 / 加粗 /
+ * 行内代码 / 链接 / 列表编号等语义与实际聊天正文一致。
+ *
+ * 只有文本解析能力、没有流式增量：说明文档是一次性静态内容，不需要打字机状态机。
+ */
+import { initCmark, isCmarkReady, md2json } from "@/uni_modules/uni-cmark";
+import type { MarkdownToken } from "@/uni_modules/uni-cmark/utssdk/interface.uts";
+import treeToListSdk from "@/uni_modules/uni-ai-x/sdk/treeToList.uts";
+
+/** 一个顶层块：type 即 cmark 的块类型（paragraph / heading / list / code_block…）。 */
+export class MarkdownDocBlock {
+  /** cmark 块类型，同时作为 uni-ai-text-md 的 itemType */
+  type: string = "";
+  /** 代码块 / 表格 / HTML 块的原始文本（这几类不走 text-md 渲染） */
+  text: string = "";
+  /** 叶子 token 行：每行交给一个 uni-ai-text-md 渲染（列表/引用可能有多行） */
+  rows: MarkdownToken[][] = [] as MarkdownToken[][];
+}
+
+/** 读取 token 的字符串内容（code_block 在有的端是 text，有的是 raw）。 */
+function tokenPlainText(token: MarkdownToken): string {
+  if (token.text != null && `${token.text}`.length > 0) return `${token.text}`;
+  if (token.raw != null) return `${token.raw}`;
+  return "";
+}
+
+/**
+ * 解析 Markdown 文档为可渲染块列表。
+ * @param source Markdown 原文（空串返回空数组）
+ */
+export async function parseMarkdownDoc(source: string): Promise<MarkdownDocBlock[]> {
+  const blocks = [] as MarkdownDocBlock[];
+  if (source.trim().length == 0) return blocks;
+
+  // H5 / 小程序需要先加载 cmark WASM；App 端为空实现
+  if (!isCmarkReady()) {
+    try {
+      await initCmark();
+    } catch (_error) {
+      // 初始化失败时下面 md2json 会返回 errorMsg，按空文档处理
+    }
+  }
+
+  const parsed = md2json(source);
+  const tokens = parsed.data;
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i];
+    const type = token.type != null ? `${token.type}` : "";
+    // space 只是块间空行，不需要渲染
+    if (type.length == 0 || type == "space") continue;
+
+    const block = new MarkdownDocBlock();
+    block.type = type;
+    block.text = tokenPlainText(token);
+
+    // 代码块 / 表格 / HTML：自己渲染（text-md 没有对应排版）；分隔线由渲染层画线
+    if (type == "code_block" || type == "table" || type == "html" || type == "thematic_break" || type == "hr") {
+      blocks.push(block);
+      continue;
+    }
+
+    // 其余块（段落 / 标题 / 列表 / 引用）拍平为叶子行
+    block.rows = treeToListSdk.markTreeToList(token);
+
+    // 标题级别：cmark 只给 depth 字段，补进 className 才能命中
+    // uni-ai-text-md 的 uni-ai-text-md-heading-box-depth-N 字号样式
+    if (type == "heading" && token.depth != null) {
+      const depth = parseInt(`${token.depth}`);
+      if (depth >= 1 && depth <= 6) {
+        for (let r = 0; r < block.rows.length; r++) {
+          const row = block.rows[r];
+          for (let c = 0; c < row.length; c++) {
+            const leaf = row[c];
+            const rawClass = leaf.className != null ? `${leaf.className}` : "";
+            leaf.className = `${rawClass} depth-${depth}`;
+          }
+        }
+      }
+    }
+    blocks.push(block);
+  }
+  return blocks;
+}

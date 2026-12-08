@@ -28,8 +28,8 @@
 | V04 | 复合选择器 `.a.b`、`&.x` 同样整条丢弃 → BEM 变体单类（R3） | A | ✅ | 自动（error） |
 | V05 | 伪类/伪元素（`:hover/:active/:last-child/:focus-within/::before`…）整条丢弃 → 条件状态类 / hover-class / unicode 直显；`:hover/:active` 可接受丢弃 | A | ✅（修法 🔧） | 自动（error） |
 | V06 | 样式隔离 2.0：组件默认 `isolated`，依赖全局样式的组件必须 `defineOptions({ styleIsolation: 'app' })` | A | ✅ | 近似（warn） |
-| V07 | `scroll-x`/`scroll-y` 已废弃，vapor 被忽略 → 用 `direction`（横滚 `direction="horizontal"`）与 `bounces` | A | ✅ | 自动（error） |
-| V08 | scroll-view/swiper 等布尔属性默认值 true→false 翻转，一律显式 `:attr="true"` | A | ⏳（官方无明细清单） | 人工 |
+| V07 | `scroll-x`/`scroll-y`/`rebound`/`type` 已废弃，vapor 被忽略 → 用 `direction`（横滚 `direction="horizontal"`）与 `bounces`；官方兼容表里「VDOM 可用、蒸汽为 x」的其它属性（slider 的 `block-size`/`activeColor`/`backgroundColor` 等）→ class 定制，VDOM 属性用 `#ifndef VUE3-VAPOR` 隔离 | A | ✅ | 自动（error） |
+| V08 | 官方称蒸汽下布尔属性默认值统一为 false、要求显式绑定；**5.34 运行时实证**：JS 定义的内置组件（input/textarea `adjust-position`、video `controls` 系列、page-container `overlay`…）默认值仍是 true，真正消失的是 V07 里被废弃的属性；只剩 scroll-view（原生元素）的 `bounces`/`show-scrollbar` 默认值待实机确认 | A | ⏳（仅 scroll-view 待确认） | 人工 |
 | V09 | `list-item` 的 v-for 必须带 `:key`；list-item/list-view 同文件；仅第一个带 `:key` 的 v-for 复用，其余降级 view | A | ✅ | 部分（`:key` 自动） |
 | V10 | uvue 页面/纯 uts 文件禁 `java.*`/`android.*`/`UTSAndroid`/`UTSiOS` → 下沉 uts 插件（`uni_modules/*/utssdk/` 内不受限） | A | ✅ | 自动（error） |
 | V11 | uts 兼容模式组件不再支持；`uni-loading`→内置 `loading`、`uni-popup`→`page-container` | A | ✅ | 部分（标签自动） |
@@ -42,11 +42,11 @@
 | V18 | vapor App 端页面默认可滚动（与 web/小程序拉齐）：删掉旧「条件编译包一层 scroll-view」写法 | A | ✅ | 人工 |
 | V19 | SCSS 反嵌套按 R1–R6 细则手动逐文件执行（不上批量脚本）；违规由 V03/V04 检出 | B | 🔧 | 方法论（人工） |
 | V20 | 多行属性 `v-if="` 换行写条件 vapor 不求值（整段不渲染）→ 压单行或抽 script 函数 | B | 🔧（5.34 待复验） | 自动（error） |
-| V21 | `<text>` 内嵌 `<text v-if>` 丢外层文本 → 内联表达式或拆兄弟节点 | B | 🔧（5.34 部分修复，仍规避） | 自动（error） |
+| V21 | `<text>` 内嵌 `<text v-if>` 丢外层文本 → 内联表达式或拆兄弟节点；嵌套 `<text v-for>`（分段行内排版）无等价改写，登记为 V21F 待实机复验 | B | 🔧（5.34 记有修复，仍规避） | 自动（error）/ V21F info |
 | V22 | 薄壳页（模板仅一个子组件作页面根）：组件根在 APP 分支加 `flex: 1` | B | 🔧 | 人工 |
 | V23 | 页面根显式 `background-color: #ffffff`（vapor 默认页背景非白） | B | 🔧 | 人工 |
 | V24 | web-view：蒸汽包 `createWebviewContext()` 返回的 context **没有 evalJS**（5.34 复验仍在）→ 返回值一律经 `ensureWebviewContextEvalJS(ById)` 补齐，或元素级 `UniWebViewElement.evalJS` | B | ✅（12-02 实证） | 自动（error） |
-| V25 | reactive 数组元素属性修改不触发重渲染 → `splice(0, len, next)` 整体替换 | B | 🔧 | 人工 |
+| V25 | reactive 数组元素属性修改不触发重渲染 → `arr.value = arr.value.slice()` / `splice(0, len, next)` 整体替换；事件回调、异步回填里改行字段后必须补刷新 | B | 🔧 | 人工（`find-row-writes.mjs` 清点候选） |
 | V26 | iconfont：组件内 `<text class="iconfont">` 必须 `font-family` 内联（或 defineOptions 放开全局） | B | 🔧 | 近似（warn） |
 | V27 | `<swiper-item>` 禁止被 `<template v-for>` 包裹（断 provide/inject → 启动期 NPE）；v-for 直接上 swiper-item | C | 🔧 | 自动（error） |
 | V28 | vapor Android 入口 Activity 是 `io.dcloud.uniappxv.UniAppActivity`（VDOM 为 `io.dcloud.uniapp.UniAppActivity`）；影响 push-send 华为角标 `class` 等 | C | 🔧 | 自动（error） |
@@ -165,9 +165,57 @@ vapor 下 `scroll-x`/`scroll-y` 被忽略（编译告警 `Property 'scroll-y' is
 
 竖向用默认 `direction="vertical"`；回弹用 `bounces`。旧线落地见 vapor-tech-debt.md §9.3(c)（块级公式横滚）。
 
+**2026-12-08 增补（官方兼容表里蒸汽为 x 的其它属性）**。把 HBuilderX 5.34 内置文档 `component/*.md` 的属性表按「VDOM 有版本号、Vapor 列为 x」过了一遍，业务代码实际命中的只有 `<slider>`；审计脚本已把这些属性并入 V07：
+
+| 组件 | 蒸汽不支持的属性 | 蒸汽写法 |
+|---|---|---|
+| `slider` | `block-size`、`activeBackgroundColor`、`backgroundColor`、`foreColor`、`activeColor`、`block-color` | `thumb-class` / `track-active-class` / `track-class`（运行时声明为 externalClasses，类名写死在属性里，规则写在用它的页面/组件样式里） |
+| `scroll-view` | `custom-nested-scroll`、`nested-scroll-child`、`@startnestedscroll/@nestedprescroll/@stopnestedscroll` | 无替代（Android 蒸汽不支持嵌套滚动协商） |
+| `text` | `space`、`decode` | 已废弃 |
+| `sticky-header` / `sticky-section` | `padding` | 无替代 |
+| `swiper` | `indicator-color`、`indicator-active-color`（仅鸿蒙蒸汽为 x） | `indicator-style` / `indicator-active-style` |
+
+slider 的双模写法（VDOM 属性留给非蒸汽构建，蒸汽走 class；样板 `subpackages/pages/im-meeting/im-meeting-detail.uvue`、`components/voice-note-player/voice-note-player.uvue`）：
+
+```html
+<slider
+  <!-- #ifndef VUE3-VAPOR -->
+  :block-size="12" activeColor="#17171a" backgroundColor="#ebe9f0"
+  <!-- #endif -->
+  <!-- #ifdef VUE3-VAPOR -->
+  track-class="player__slider-track" track-active-class="player__slider-track-active" thumb-class="player__slider-thumb"
+  <!-- #endif -->
+/>
+```
+
+```scss
+/* #ifdef VUE3-VAPOR */
+.player__slider-track { background-color: #ebe9f0; }
+.player__slider-track-active { background-color: #17171a; }
+.player__slider-thumb { width: 12px; height: 12px; }
+/* #endif */
+```
+
+这条不在最初 33 条里，是 12-08 逐条复核时从官方文档补出来的：业务代码 5 处 slider（会议回放、语音播放器两个、终端设备设置两个）都带 VDOM 的取值，蒸汽下属性被忽略、退回默认样式（滑块 28px、主题蓝）。滑块尺寸靠 class 覆盖的效果**待实机目检**。
+
 #### V08 布尔属性默认值翻转（人工）
 
-官方原文：「布尔属性规范化。scroll-view、swiper等部分组件布尔属性默认值从true改为false」，**未公布明细清单**。工程约定：App 端 scroll-view/swiper/list-view 的滚动、回弹、指示点、autoplay、circular 等布尔属性一律显式绑定 `:attr="true"`，不依赖默认值。旧线实例：notice-bar 重写时显式 `:scroll-x="true"`（后被 V07 direction 取代）。待编译验证：以 5.34 编译告警为准逐个确认。
+官方原文有两处：`app-vapor.md`「布尔属性规范化。scroll-view、swiper等部分组件布尔属性默认值从true改为false」；`uniappvsuniappx.md`「uni-app x 蒸汽模式的组件规范…所有布尔属性默认值都是false」。`vue/README.md` 的适配提示词第 12 条据此要求「不要依赖旧默认值，按页面实际需要显式补齐 true 或 false」。**官方没有公布明细清单。**
+
+**2026-12-08 运行时实证**（HBuilderX 5.34 自带的 iOS 蒸汽基座框架 `launcher-x-vapor-ios-simulator/…/DCloudUniappRuntime.bundle/uni-app-x-framework-vapor.js`，内置组件的 props 定义带默认值）：
+
+| 组件 | 默认值 | 结论 |
+|---|---|---|
+| `input` / `textarea` | `adjustPosition: true` | 与 VDOM 一致 |
+| `video` | `controls / showProgress / showFullscreenBtn / showPlayBtn / showCenterPlayBtn / showLoading / enableProgressGesture / vslideGestureInFullscreen: true` | 与 VDOM 一致 |
+| `page-container` | `overlay: true` | 一致 |
+| `list-view` / `waterflow` | `bounces / showScrollbar / enableBackToTop: true` | 一致；`scroll-y` 属性不存在 |
+| `swiper` | `disableBounce: false`；没有 `rebound` 属性 | 回弹默认开，与 VDOM 的 `rebound=true` 等效 |
+| `scroll-view` | 原生元素（不在 JS 框架里），`scroll-x/y`、`rebound` 字符串在框架里不存在 | `bounces` / `show-scrollbar` 的默认值**没能从运行时确认** |
+
+也就是说「所有布尔属性默认值都是 false」在 5.34 运行时里并不成立，真正变化的是被废弃的属性（V07）。文档默认值为 true 的属性（上表）不需要补显式绑定；主线 `<video>` 本来就逐端显式绑了 controls 系列，不受影响。Android 蒸汽框架在基座 apk 里是 V8 snapshot（`assets/uni-app-x-framework-vapor-arm64.snapshot`），读不出源码，以上按 iOS 框架为准、三端共用同一套组件定义。
+
+仍需实机确认的只有一处：Android/iOS 蒸汽下 `<scroll-view>` 不写 `bounces` / `show-scrollbar` 时是否回弹、是否显示滚动条（业务里 `show-scrollbar` 基本都显式写了，`bounces` 多数吃默认值；两者都是视觉项）。确认前不批量补绑定，避免给 130 处 scroll-view 增加无依据的改动和后续合并冲突。
 
 #### V09 list-view/list-item 复用约束
 
@@ -252,6 +300,8 @@ R1 hoist 顶层单类（默认，模板零改动）/ R2 融合 amp 拍平（`&__
 
 `<text>{{label}}<text v-if="required">*</text></text>` 在 vapor 下外层文本丢失。修法：内联表达式 `<text>{{ label }}{{ required ? '*' : '' }}</text>`，或拆成 view 下平级两个 text。⏳ 官方 5.34 release note 已有「text 嵌套 text 上使用 v-if/v-for 可能无法显示」的修复记录，**但 5.34 实机行为待复验**，规约仍以规避为准。主线预扫 4 文件 8 处（含 ai-msg），合并时统一改。
 
+**v-for 形态（V21F，审计 info 级）**：`<text>` 里嵌 `<text v-for>` 渲染一段一段的行内富文本（链接/提及高亮的分段），是 uni-app x 里唯一能做行内接排的写法——拆成兄弟节点会丢行内换行语义，改 `<rich-text>` 又绑不了分段点击，没有等价改写。业务里 5 处（`chat-view.uvue`、`merge-forward-detail.uvue`、`im-chat-search.uvue`、`im-search.uvue`×2），依赖 5.34 的修复（#32539），**实机待复验**；官方原文修的正是 v-if/v-for 两种。
+
 #### V22 薄壳页 flex:1
 
 页面模板只有一个子组件（如 `<published-agent-list />`）时，vapor/APP 下组件 host 不带高度 → 塌成内容高。组件根类在 `#ifdef MP-WEIXIN || APP` 分支补 `flex: 1`（页面默认 flex column，flex 子项不依赖 host 高度）。样板：`published-agent-list.uvue`（vapor-tech-debt.md §9.2）。人工检查 pages.json 注册页里模板为单组件的页面。
@@ -289,6 +339,14 @@ if (dispatched == false && this.webviewContext != null) {
 #### V25 reactive 数组元素属性修改不重渲染
 
 `token.href = imageDataURL` 这类**直接改 reactive 数组元素属性**在 vapor bytecode 下不触发重渲染（下游 prop 永远停在旧值）。两个可靠出路：解析期就把值备好（列表赋值时带值）；或 `arr.splice(0, len, next)` 整体替换（vapor 唯一可靠触发方式）。样板：`uni-ai-msg-code.uvue` mermaid 回填（vapor-tech-debt.md §9.3(b)）。无法静态可靠检测 → 人工：合并后对「数组元素属性赋值」code review 一遍，重点 watch/回调里改元素属性的场景。
+
+**2026-12-08 逐条复核的经验**（12.10 主线增量 453 个候选全过了一遍，真实风险 6 处，全是「头像 / 图标」这一类）：
+
+- 主线 IM 的行刷新自己就有显式机制（整表重建 `copyRows`、窗口对象 `rowWindow / contactWindow` 整体赋值、`avatarRevision` 计数 → watch 里 `updateContactWindow(true)`），这些在蒸汽下闭环，不用动。
+- 漏网的固定是两种写法：① 模板事件回传的行对象上直接改字段——`@error="handleIconError(item)"` 里 `item.icon = ""`；② 列表整体赋值**之后**在异步回调里回填——`resolveImAvatarDisplay(...).then(row.avatar = resolved)`。两处都没有后续刷新。
+- 修法按仓库既有先例：单个事件补一句 `list.value = list.value.slice()`；多行异步回填用 50ms 合并的 `scheduleXxxRefresh()`（同 `im-contact-select` 的 `scheduleRowsRefresh`），卸载时 `clearTimeout`。
+- 本轮修的 6 处：`connector-list-view`（图标失败回退）、`model-select-sheet`（供应商图标失败回退）、`team-list`（团队图标异步换链 + 失败回退）、`system-messages`（头像失败回退）、`todo-assignees`（三张候选表头像异步换链）。新页面 / 新组件合入时，重点看有没有沿用别的页面的「原位回填」姿势却没带刷新。
+- 清点工具：`node scripts/vapor/find-row-writes.mjs --since <合并前蒸汽 tip>` 把新增行里的成员赋值列出来、滤掉整体替换和刚构造的局部对象，剩下的人工按文件头的三步判定。
 
 #### V26 iconfont 内联
 
@@ -400,7 +458,12 @@ const data = (event as UniWebViewMessageEvent).detail.data;
 11. **V06/V26 defineOptions 与 iconfont 内联**（27 + 14 个组件，批量补丁；App.uvue 与纯模板组件跳过）。
 12. **V07 direction 改写**（21 处）。
 13. **V22/V23 薄壳页与页面背景**（人工走查新页面清单）。
-14. 全部完成后：`make app-resource` 重导资源（V16），`pnpm uni:build` 编译核对「Invalid selector」归零，再跑本脚本 `--worktree --summary` 复扫，最后按 vapor-mainline-sync-notes.md §四回归。
+14. **审计为 0 不等于适配完**：审计覆盖不到的规则（V06 的页面类透传、V08、V18、V22/V23、V25、V30–V33）和近似规则要逐条人工过主线增量；自动检测的规则再做一遍独立复核（不共用审计的实现）：
+    - `node scripts/vapor/check-compiled-css.mjs --values`：dart-sass 真实编译全部业务样式后判选择器（抓 mixin / @include 生成的后代选择器这类源码扫描的盲区）。
+    - 类名对账：合并结果里「模板在用、主线有规则、蒸汽编译产物里没有」的类名（vapor-mainline-sync-notes.md §六 的做法，上次 `.mr-more-row` 就是这样丢的）；主线 App 产物里的功能性伪类规则（`:last-child` 等）逐条确认蒸汽侧有状态类替代。
+    - `node scripts/vapor/find-row-writes.mjs --since <合并前蒸汽 tip>` 清点 V25 候选后人工判定（量超过百条可以按目录切给只读子代理并行过，再逐条回查子代理报的风险点）。
+    - 官方文档 `component/*.md`、`api/*.md` 属性表里「VDOM 有版本号、Vapor 列为 x」的行，对照增量里用到的组件属性（V07 增补就是这么补出来的）。
+15. 全部完成后：`make app-resource` 重导资源（V16），`pnpm uni:build` 编译核对「Invalid selector」归零，再跑本脚本 `--worktree --summary` 复扫，单测用 `scripts/vapor/vitest-diff.mjs` 对主线 tip / 合并前蒸汽 tip 两个基线做差（新增失败 0），最后按 vapor-mainline-sync-notes.md §四回归。
 
 不建议：跳过 3/4 直接改样式（无法编译验证）；用脚本批量改 SCSS（V19 明确禁止）。
 
@@ -408,9 +471,9 @@ const data = (event as UniWebViewMessageEvent).detail.data;
 
 ## ④ 待验证清单（批量修复前先跑一轮确认）
 
-1. **V08 布尔属性明细**：5.34 编译 scroll-view/swiper 页面，收集告警清单，固化成显式绑定白名单。
+1. **V08 布尔属性明细**：12-08 已从 5.34 运行时读到 JS 定义组件的默认值（见 V08 小节，与 VDOM 一致）；只剩 scroll-view（原生元素）的 `bounces` / `show-scrollbar` 默认值要实机确认。
 2. **V20 多行 v-if**：5.34 下复验是否已修（官方无修复记录，按规约仍压单行）。
-3. **V21 text 嵌套 text v-if**：5.34 release note 已记修复（`#32539`），复验后可降级该规约。
+3. **V21 text 嵌套 text**：5.34 release note 已记修复（`#32539`），复验后可降级该规约；v-for 形态（V21F，业务 5 处分段富文本）没有等价改写，只能靠这次复验。
 4. **V28 livekit 插件 AndroidManifest**：确认 uts 插件自带 manifest 的 activity class 在 vapor 打包链路是否被 `configure_app.py` 覆盖，决定是否纳入修复范围。
 5. **V05 `:focus-within` 5.34 行为**：确认仍丢弃（旧线 5.23 验证过）；若官方已支持则登录页可回退部分状态类。
 6. **V17 lime v4**：上游若公开 vapor 兼容版源码，重评禁令。
@@ -436,6 +499,14 @@ node scripts/vapor/audit-vapor-rules.mjs --ref feat-2026.11 --paths 'pages/**,co
 ```
 
 退出码：有 error 级违规 → 1（warn 级默认不影响；`--strict` 时也 → 1）。
+
+配套的独立复核脚本（与审计脚本不共用实现，用法见各自文件头）：
+
+| 脚本 | 作用 | 退出码 |
+|---|---|---|
+| `check-compiled-css.mjs` | dart-sass 真实编译业务样式后判选择器（V03/V04/V05 的编译产物口径）；`--values` 附带取值约束与同名选择器重复定义 | 编译失败或非单类选择器 → 1 |
+| `find-row-writes.mjs` | 清点 V25 候选（`X.y = …` 形态的成员赋值，`--since <ref>` 只看新增行） | 恒 0（清点工具） |
+| `vitest-diff.mjs` | 两份 vitest JSON 做差（单测三基线） | 相对基线有新增失败 → 1 |
 
 **2026-12-02 实测对比**（同一脚本，文件集：.uvue/.uts/.scss + manifest/pages.json + 工程文件）：
 

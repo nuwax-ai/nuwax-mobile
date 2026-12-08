@@ -331,6 +331,26 @@ function addViolation(rule, file, line, detail) {
 
 /* ---------------------- 模板扫描（V06/V07/V09/V11/V17/V20/V21/V26/V27） ---------------------- */
 
+/**
+ * V07 增补：官方兼容表里 Android/iOS/鸿蒙 蒸汽列为 x（VDOM 可用）的内置组件属性。
+ * 值为蒸汽下的替代写法。来源：HBuilderX 5.34 内置文档 component/{scroll-view,slider,text,sticky-*}.md。
+ */
+const UNSUPPORTED_VAPOR_ATTRS = {
+  'scroll-view': {
+    'custom-nested-scroll': '', 'nested-scroll-child': '',
+    '@startnestedscroll': '', '@nestedprescroll': '', '@stopnestedscroll': '',
+  },
+  slider: {
+    'block-size': 'thumb-class', foreColor: 'thumb-class', 'block-color': 'thumb-class',
+    activeBackgroundColor: 'track-active-class', activeColor: 'track-active-class',
+    backgroundColor: 'track-class',
+  },
+  text: { space: '', decode: '' },
+  'sticky-header': { padding: '' },
+  'sticky-section': { padding: '' },
+  swiper: { 'indicator-color': 'indicator-style', 'indicator-active-color': 'indicator-active-style' },
+};
+
 const GLOBAL_UTIL_CLASSES = new Set([
   'h-full', 'w-full', 'flex', 'flex-1', 'flex-row', 'flex-col', 'flex-wrap',
   'items-center', 'items-start', 'items-end', 'justify-center', 'justify-between', 'justify-start', 'justify-end',
@@ -424,6 +444,15 @@ function auditTemplate(filePath, templateCode, baseLine, ctx) {
       const replacement = t.name === 'swiper' ? 'disable-bounce' : 'bounces';
       addViolation('V07', filePath, attrLine(reboundAttr), `<${t.name} rebound> 蒸汽模式已废弃 → ${replacement}`);
     }
+    // 官方兼容表里「VDOM 支持、蒸汽不支持」的属性（HBuilderX 5.34 内置文档 component/*.md，2026-12-08 增补）
+    const unsupported = UNSUPPORTED_VAPOR_ATTRS[t.name];
+    if (unsupported) {
+      for (const [attr, instead] of Object.entries(unsupported)) {
+        const esc = attr.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const m = t.attrs.match(new RegExp(`\\s(?::|v-bind:)?${esc}(\\s|=|/|>|$)`));
+        if (m) addViolation('V07', filePath, attrLine(m), `<${t.name} ${attr}> 蒸汽模式不支持${instead ? ` → ${instead}` : ''}`);
+      }
+    }
     if (t.name === 'scroll-view') {
       const typeAttr = t.attrs.match(/\s(?::|v-bind:)?type\s*=/);
       if (typeAttr) addViolation('V07', filePath, attrLine(typeAttr), '<scroll-view type> 蒸汽模式已废弃，嵌套滚动由内层 associative-container 启用');
@@ -441,10 +470,14 @@ function auditTemplate(filePath, templateCode, baseLine, ctx) {
     if (t.name === 'swiper-item' && stack.some(s => s.name === 'template' && hasAttr(s.attrs, 'v-for'))) {
       addViolation('V27', filePath, fl(t.pos), '<swiper-item> 被 <template v-for> 包裹（断 provide/inject → 启动 NPE）→ v-for 直接上 swiper-item');
     }
-    if (t.name === 'text'
-      && (hasAttr(t.attrs, 'v-if') || hasAttr(t.attrs, 'v-else-if') || hasAttr(t.attrs, 'v-else') || hasAttr(t.attrs, 'v-show'))
-      && stack.some(s => s.name === 'text')) {
-      addViolation('V21', filePath, fl(t.pos), '<text v-if> 嵌套在 <text> 内 → 外层文本丢失；改内联表达式或拆兄弟节点');
+    if (t.name === 'text' && stack.some(s => s.name === 'text')) {
+      if (hasAttr(t.attrs, 'v-if') || hasAttr(t.attrs, 'v-else-if') || hasAttr(t.attrs, 'v-else') || hasAttr(t.attrs, 'v-show')) {
+        addViolation('V21', filePath, fl(t.pos), '<text v-if> 嵌套在 <text> 内 → 外层文本丢失；改内联表达式或拆兄弟节点');
+      } else if (hasAttr(t.attrs, 'v-for')) {
+        // 官方 5.34 release note #32539 记的是「text 嵌套 text 上使用 v-if/v-for」，v-for 形态（分段富文本的行内排版）
+        // 没有等价改写，只登记待实机复验
+        addViolation('V21F', filePath, fl(t.pos), '<text v-for> 嵌套在 <text> 内（分段行内排版，无等价改写）→ 5.34 记有修复，实机待复验');
+      }
     }
     if (!t.selfClose) stack.push({ name: t.name, attrs: t.attrs });
   }
@@ -1244,6 +1277,7 @@ async function main() {
     V19: { severity: 'error', source: 'B', title: 'SCSS 反嵌套执行细则（R1 hoist/R2 融合 amp/R3 撞色 BEM/R4 keyframes/R5 media/R6 伪类登记）', detect: '括号配平自动/其余人工' },
     V20: { severity: 'error', source: 'B', title: '多行属性 v-if 不求值 → 压单行 / 抽 script 函数' },
     V21: { severity: 'error', source: 'B', title: '<text> 内嵌 <text v-if> 丢外层文本 → 内联表达式 / 拆兄弟' },
+    V21F: { severity: 'info', source: 'B', title: '<text> 内嵌 <text v-for>（分段行内排版，无等价改写；5.34 记有修复，实机待复验）', detect: '待复验' },
     V22: { severity: 'warn', source: 'B', title: '薄壳页（组件作页面根）组件根 APP 分支需 flex:1', detect: '近似' },
     V23: { severity: 'warn', source: 'B', title: '页面根显式背景白色（vapor 默认页背景非白）', detect: '近似' },
     V24: { severity: 'error', source: 'B', title: 'web-view evalJS：context.evalJS 缺失 → 元素级 UniWebViewElement.evalJS 兜底' },

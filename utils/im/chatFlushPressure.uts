@@ -1,0 +1,28 @@
+import { ref } from "vue";
+import { recordDiagnosticMeasurements } from "@/utils/diagnostics/events";
+
+const SLOW_FLUSH_MS = 500;
+const CONSECUTIVE_WINDOW_MS = 15_000;
+
+export const pullChatWarmupPaused = ref<boolean>(false);
+let lastSlowFlushAt = 0;
+let lastFlushRevision = -1;
+
+export function observeChatFlush(preparedAt: number, completedAt: number, foregroundRevision: number): void {
+  if (pullChatWarmupPaused.value) return;
+  if (foregroundRevision != lastFlushRevision) lastSlowFlushAt = 0;
+  lastFlushRevision = foregroundRevision;
+  // Several chat instances can observe the same Vue flush. Overlapping samples count once.
+  if (preparedAt < lastSlowFlushAt) return;
+  const flushMs = completedAt - preparedAt;
+  if (flushMs <= SLOW_FLUSH_MS) {
+    lastSlowFlushAt = 0;
+    return;
+  }
+  if (lastSlowFlushAt > 0 && completedAt - lastSlowFlushAt <= CONSECUTIVE_WINDOW_MS) {
+    pullChatWarmupPaused.value = true;
+    recordDiagnosticMeasurements("chat_flush_degraded", "/pages/message/chat",
+      `flush_ms=${flushMs} threshold_ms=${SLOW_FLUSH_MS} consecutive=2 action=pause_pull_chat_warmup`);
+  }
+  lastSlowFlushAt = completedAt;
+}

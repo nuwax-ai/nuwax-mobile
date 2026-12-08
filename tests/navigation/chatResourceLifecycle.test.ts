@@ -201,11 +201,47 @@ it("reuses the prepared chat when the message list returns to the same target", 
     nextTick: (callback: () => void) => callback(),
     initPreparedChat: initialize,
     unloadPreparedChat: unload,
+    pullChatWarmupPaused: { value: false },
     samplePullChatPrepare() {},
     samplePullChatReuse() {},
   });
   expect(initialize.mock.calls).toEqual([[1, 0], [2, 0]]);
   expect(unload).toHaveBeenCalledTimes(1);
+});
+
+it("releases a hidden pull chat after degradation and cold-opens only after a confirmed pull", () => {
+  const navigateTo = vi.fn();
+  const unload = vi.fn();
+  const initialize = vi.fn();
+  const stage = execute(`
+    let pullChatUrl = "", pullChatOptions = null, stageChatEl = null;
+    let stageAnimating = false, pullGestureActive = false, closeGestureActive = false, pullReachedTrigger = false;
+    const pullChatPrepared = { value: true }, pullChatActive = { value: false }, activeIndex = { value: 0 };
+    const PULL_TRIGGER_PX = 182, PULL_FAST_MIN_PX = 142, PULL_FAST_VELOCITY = 900;
+    ${["releasePausedPullChat", "preparePullChat", "handlePullGestureStart", "handlePullGestureMove", "handlePullGestureEnd", "handlePullGestureCancel"]
+      .map((name) => body(forPlatform(tabs, "APP-ANDROID"), name)).join("\n")}
+    return { releasePausedPullChat, preparePullChat, handlePullGestureStart, handlePullGestureMove,
+      handlePullGestureEnd, handlePullGestureCancel, pullChatActive };
+  `, {
+    uni: { navigateTo }, unloadPreparedChat: unload, initPreparedChat: initialize, pullChatWarmupPaused: { value: true },
+  });
+  stage.pullChatActive.value = true;
+  stage.releasePausedPullChat();
+  expect(unload).not.toHaveBeenCalled();
+  stage.pullChatActive.value = false;
+  stage.releasePausedPullChat();
+  stage.preparePullChat("/pages/message/chat?convId=42&pullEntry=1");
+  expect(unload).toHaveBeenCalledTimes(1);
+  expect(initialize).not.toHaveBeenCalled();
+  stage.handlePullGestureStart();
+  stage.handlePullGestureMove(210);
+  stage.handlePullGestureEnd(155, 1600);
+  stage.handlePullGestureStart();
+  stage.handlePullGestureCancel();
+  expect(navigateTo).not.toHaveBeenCalled();
+  stage.handlePullGestureStart();
+  stage.handlePullGestureEnd(200, 1000);
+  expect(navigateTo).toHaveBeenCalledExactlyOnceWith({ url: "/pages/message/chat?convId=42" });
 });
 
 it("clears page-owned timers and aborts video downloads even when native abort gives no callback", async () => {

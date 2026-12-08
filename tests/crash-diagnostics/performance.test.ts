@@ -15,6 +15,7 @@ const fixture = vi.hoisted(() => ({
 
 vi.mock("vue", () => ({
   nextTick: (callback: () => void) => Promise.resolve().then(callback),
+  ref: (value: unknown) => ({ value }),
 }));
 vi.mock("@/utils/appLifecycle", () => ({
   isAppInBackground: () => fixture.background,
@@ -77,6 +78,37 @@ it("does no frame sampling or reporting when local diagnostics are off", async (
   expect(frames.size).toBe(0);
   await Promise.resolve();
   expect(fixture.record).not.toHaveBeenCalled();
+});
+
+it("keeps local chat pressure observation active without logging consent", async () => {
+  fixture.enabled = false;
+  const onFlush = vi.fn();
+  const list = createListDiagnosticPerformance("/pages/message/chat", onFlush);
+  list.start();
+  list.dataReady("cache", 20);
+  now += 727;
+  await Promise.resolve();
+  expect(onFlush).toHaveBeenCalledExactlyOnceWith(1000, 1727, 0);
+  expect(fixture.record).not.toHaveBeenCalled();
+});
+
+it("pauses warmup only after two consecutive independent slow flushes in the same foreground", async () => {
+  vi.resetModules();
+  const { observeChatFlush, pullChatWarmupPaused } = await import("@/utils/im/chatFlushPressure.uts");
+  observeChatFlush(1000, 1727, 1);
+  observeChatFlush(1100, 1728, 1); // Same update batch.
+  expect(pullChatWarmupPaused.value).toBe(false);
+  observeChatFlush(2000, 2500, 1); // Exactly at the threshold is healthy.
+  observeChatFlush(2600, 3300, 1);
+  observeChatFlush(3500, 4200, 2); // A different foreground session.
+  observeChatFlush(20000, 20750, 2); // Previous slow sample aged out.
+  expect(pullChatWarmupPaused.value).toBe(false);
+  expect(fixture.record).not.toHaveBeenCalled();
+  observeChatFlush(20800, 21527, 2);
+  expect(pullChatWarmupPaused.value).toBe(true);
+  observeChatFlush(21600, 22327, 2);
+  expect(fixture.record).toHaveBeenCalledExactlyOnceWith("chat_flush_degraded", "/pages/message/chat",
+    "flush_ms=727 threshold_ms=500 consecutive=2 action=pause_pull_chat_warmup");
 });
 
 it("times the first cached and network data commit separately and ignores later refreshes", async () => {

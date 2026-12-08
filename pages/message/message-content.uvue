@@ -233,7 +233,7 @@
   import { setCachedChatRecords } from "@/utils/im/imChatCache";
   import { contactNameCacheRevision } from "@/utils/im/contactNameCache";
 
-  import { isAuthProtectedFileUrl, releaseDisplayImageUrl } from "@/utils/authProtectedFileUrl";
+  import { fetchAuthProtectedFileAkUrl, isAuthProtectedFileUrl, releaseDisplayImageUrl } from "@/utils/authProtectedFileUrl";
   import { isAppInBackground } from "@/utils/appLifecycle";
   import { EVENT_TYPE } from "@/constants/event.constants";
   import { CUSTOM_TAB_BAR_ENABLED } from "@/constants/customTabBar.constants";
@@ -874,6 +874,36 @@
   }
 
   /**
+   * 行头像取址：受保护静态位图（/api/f/s3/...）优先换 ak 预签名直链（同聊天页
+   * 图片/视频策略），换链失败再回落整段下载。
+   *
+   * 为什么不像通用链那样直接下载（2026-12-08 三星真机 11 轮冷启动实测）：
+   * 直连类头像（/api/user/avatar、受保护 SVG）11/11 成功；走 downloadFile + 完整性
+   * 校验的 /api/f/s3/ 位图只成功 1~3/11，且失败后靠回页 onShow 也补不回来。下载
+   * 耗时几百毫秒，正好撞进冷启动期几次整表替换，回填结果容易被 generation 判旧丢弃。
+   * ak 换链只是一次轻量 JSON 请求，<image> 直接向对象存储取图，免落盘/免完整性校验，
+   * 大幅缩短这个窗口。
+   *
+   * 例外：
+   * - 鸿蒙 ArkUI <image> 对 ?ak= 302 静默失败且不报 @error（聊天页 useAk=false 同款），跳过；
+   * - 受保护 SVG 仍走 resolveDisplayImageUrl 的直连/改写管线，换 ak 会回归原生 1:1
+   *   光栅化裁切问题；
+   * - ak 接口不可用或动态端点换不出直链时回落原整段下载，失败重试链保持不变。
+   */
+  async function resolveConvIconUrl(rawUrl: string): Promise<string> {
+    // #ifndef APP-HARMONY
+    if (isAuthProtectedFileUrl(rawUrl) && !isRemoteSvgUrl(rawUrl)) {
+      try {
+        return await fetchAuthProtectedFileAkUrl(rawUrl);
+      } catch (_e) {
+        console.error(`[ConvIcon] ak 直链解析失败，回落整段下载 url=${rawUrl}`);
+      }
+    }
+    // #endif
+    return await resolveDisplayImageUrl(rawUrl, AVATAR_DISPLAY_PX, AVATAR_DISPLAY_PX);
+  }
+
+  /**
    * 解析并回填单个头像/图标地址（apply 收可直接绑定给 <image> 的地址）。
    * ★rows 须取自 ref 数组（响应式代理实例），异步写入才会触发渲染刷新（chat.uvue resolveRowMedia 同款）。
    */
@@ -890,7 +920,7 @@
       apply(cached);
       return;
     }
-    resolveDisplayImageUrl(rawUrl, AVATAR_DISPLAY_PX, AVATAR_DISPLAY_PX)
+    resolveConvIconUrl(rawUrl)
       .then((resolved: string): void => {
         if (messagePageDisposed || messagePageSession != getImSessionStamp()) {
           releaseDisplayImageUrl(resolved);
@@ -1316,6 +1346,14 @@
    * 首屏头像按 convId 回填当前表中的最新行对象。头像局部刷新会替换 conversations
    * 的数组/行身份，不能继续把最初 rows 引用当作任务有效性的判断依据；否则第一批头像
    * 上屏后，后续批次会被误判成旧表任务并永久退出。
+   *
+   * ★apply（异步回填）不校验 generation（2026-12-08 三星真机实测残余缺陷）：
+   * 冷启动期至少会整表替换两次（缓存水合 / 网络首拉），每次 schedule 都 bump
+   * generation。若回填按 generation 丢弃，耗时较长的 ak 换链/下载结果回来时恰好
+   * 已被判旧 → 行保持空、缓存虽有值但没人再收集 → 个别头像永久兜底（复测 10 轮
+   * 里 taskagent1110 漏 1 次）。回填只校验「当前表里该会话还在、头像地址没变、
+   * 头像还空着」，这三个条件足以保证不会写到过期行；任务作废仍由批循环入口的
+   * generation 判断负责（不再发起新行解析）。
    */
   function resolveCurrentConvRowIcon(convId: string, generation: number): void {
     if (generation != currentConvIconResolveGeneration) return;
@@ -1323,7 +1361,6 @@
     if (row == null || row.avatarUrl.length == 0 || row.avatarDisplay.length > 0) return;
     const rawUrl = row.avatarUrl;
     resolveIconInto(rawUrl, (resolved: string): void => {
-      if (generation != currentConvIconResolveGeneration) return;
       const current = findConvRowById(convId);
       if (current == null || current.avatarUrl != rawUrl || current.avatarDisplay.length > 0) return;
       current.avatarDisplay = resolved;

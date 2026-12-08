@@ -81,10 +81,9 @@ feat/nuwa-zhuoda-<YYYY.MM>[-<slug>]   →  release/nuwa-zhuoda  →  生产发�
 
 ### 受保护分支：禁止直接提交
 
-- **禁止直接 commit / merge / push** 到 `main`、`master`、`dev`、`release/*` 和当前跨端需求分支（匹配 `feat-YYYY.MM` / `feat-YYYY.MM.DD`，策略见 `.codex/protected-branches.json`）。
-- 硬护栏已接入：`.codex/hooks.json` 与 `.claude/settings.json` 会在执行前拦截对受保护分支的直接 `commit / merge / cherry-pick / push`；首次检出后运行 `pnpm hooks:install` 启用本机 `.git/hooks/pre-push` 硬拦截。
+- **禁止直接 commit / merge / push** 到 `main`、`master`、`dev`、`release/*` 和当前跨端需求分支（形如 `feat-YYYY.MM` / `feat-YYYY.MM.DD`）。
 - 一切改动先落到工作分支，再通过 PR 合入。agent 自建分支统一用 `codex/<type>-<slug>`（如 `codex/fix-voip-audio-route`）；人工分支按「产品线分支规范」命名，合入路径相同。
-- 不允许「先合进需求分支再补 PR」「先直接提交再说」。仅人可执行的例外：提测 / 发版脚本产生的级联 merge 与 tag、经用户当场明确授权的回滚热修（人工在宿主终端设置 `NUWAX_ALLOW_PROTECTED_PUSH=1` / `NUWAX_ALLOW_PROTECTED_GIT=1` 放行）。agent 不得自行执行这些例外。
+- 不允许「先合进需求分支再补 PR」「先直接提交再说」。仅人可执行的例外：提测 / 发版脚本产生的级联 merge 与 tag、经用户当场明确授权的回滚热修、以及把已在 GitHub 合入的提交同步到内网远端。agent 不得自行执行这些例外。
 
 ### Worktree 与 HBuilderX 纪律
 

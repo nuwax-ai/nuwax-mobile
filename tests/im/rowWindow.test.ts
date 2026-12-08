@@ -109,6 +109,21 @@ describe("IM row windows", () => {
     expect(window.end).toBeGreaterThan(4);
   });
 
+  it("covers each scroll position with the reduced message and directory overscan", () => {
+    const rows = new ImRowOffsets();
+    rows.replace(Array.from({ length: 1000 }, (_, index) => [24, 67, 100, 250][index % 4]));
+    const viewport = 680;
+    const total = rows.at(1000);
+    for (let offset = 0; offset <= total; offset += 37) {
+      const window = rows.range(offset, viewport);
+      expect(rows.at(window.start)).toBeLessThanOrEqual(offset);
+      expect(rows.at(window.end)).toBeGreaterThanOrEqual(Math.min(offset + viewport, total));
+      // The two boundary rows can extend past the requested pixel interval.
+      expect(rows.at(window.end) - rows.at(window.start))
+        .toBeLessThanOrEqual(2.75 * viewport + 2 * 250);
+    }
+  });
+
   it("updates offsets after measuring out-of-order rows without replacing the history", () => {
     const rows = new ImRowOffsets();
     rows.replace([70, 80, 90, 100]);

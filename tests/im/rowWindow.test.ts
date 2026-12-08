@@ -1,4 +1,6 @@
 import { describe, expect, it } from "vitest";
+import { buildContactDirectory } from "@/pages/message/components/contact-directory-window.uts";
+import { ImContactRow } from "@/pages/message/components/im-row-models.uts";
 import { loadUtsClass } from "./runtimeHarness";
 
 const source = "utils/im/rowWindow.uts";
@@ -10,6 +12,30 @@ function spacerHeight(style: string): number {
 }
 
 describe("IM row windows", () => {
+  it("keeps A-Z anchors and spacers correct when windowing 500 grouped contacts", () => {
+    const contacts = Array.from({ length: 500 }, (_, index) => {
+      const row = new ImContactRow();
+      row.userId = String(index);
+      row.displayName = ["Anna", "Ben", "张", "9"][index % 4] + String(index).padStart(3, "0");
+      return row;
+    });
+    const directory = buildContactDirectory(contacts);
+    expect(directory.letters).toEqual(["A", "B", "Z", "#"]);
+    expect(directory.entries.filter((entry) => !entry.letter)).toHaveLength(500);
+    expect(directory.offsets.at(directory.entries.length)).toBe(500 * 67 + 4 * 24);
+    for (const letter of directory.letters) {
+      const index = directory.anchors.get(letter)!;
+      const window = directory.offsets.range(directory.offsets.at(index), 700);
+      expect(directory.entries[index].letter).toBe(letter);
+      expect(window.start).toBeLessThanOrEqual(index);
+      expect(window.end).toBeGreaterThan(index);
+      expect(window.end - window.start).toBeLessThan(40);
+    }
+    const end = directory.offsets.range(100_000, 700);
+    expect(end.end).toBe(directory.entries.length);
+    expect(directory.entries[end.end - 1].showDivider).toBe(true);
+  });
+
   it.each([500, 1000])("keeps directory row coverage and extent stable for %i records", (count) => {
     const rowHeight = 67;
     const viewport = 711;

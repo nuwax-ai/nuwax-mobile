@@ -133,7 +133,8 @@ function main() {
         if (added && !added.has(ln)) continue;
         const l = lines[i];
         if (/^\s*(const|let|var|export|import|type|interface|class|function|return)/.test(l)) continue;
-        const m = l.match(/(?:^|[^=!<>+\-*\/%&|^])\b([A-Za-z_$][\w$]*)((?:\.[A-Za-z_$][\w$]*|\[[^\]]*\])+)\s*=[^=>]/);
+        // 赋值含复合形式（+= / ++ 等）：主线 knowledge-select-sheet 的 `spaces.value[i].refreshVersion += 1` 就是漏网的那种
+        const m = l.match(/(?:^|[^=!<>+\-*\/%&|^])\b([A-Za-z_$][\w$]*)((?:\.[A-Za-z_$][\w$]*|\[[^\]]*\])+)\s*(?:\+\+|--|(?:[-+*/%&|^]|<<|>>|\?\?)?\s*=[^=>])/);
         if (!m) continue;
         const obj = m[1], rest = m[2], lhs = rest.split('=')[0].trim(), target = `${obj}${lhs}`;
         if (/\.value$/.test(lhs)) { skipped.ref整体替换++; continue; } // xxx.value = …

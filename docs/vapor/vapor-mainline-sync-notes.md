@@ -85,30 +85,62 @@ vapor 线从主线（`36603849` / 合入点 `b327d594`）分叉后已独立演�
 
 ## 六、2026-12-08 合入 feat-2026.12.10 主线
 
-**范围**：`fix/nuwa-zhuoda-2026.12-im-scroll-memory@5c69baaf2`（基于 `feat-2026.12.10@3ac1978f1`），分叉点 `5796d9a85`（12-03 的 feat-2026.11）。源文件 280 个（101 个新增），合并提交 `55d59880d`。主线这次带来新的三端原生插件 `nuwax-diagnostic-logs`，以及 `nuwax-push-keepalive`（Android JobService）、`nuwax-livekit`（鸿蒙音频）、`nuwax-voip`（iOS 去个推）的原生改动——都只在自定义基座里生效。
+**范围**：源分支 `fix/nuwa-zhuoda-2026.12-im-scroll-memory`，分叉点 `5796d9a85`（12-03 的 feat-2026.11）。源分支当天被并行会话持续推进，蒸汽线跟了四次（都不强推）：
 
-**增量**：合并期间当前分支又前进一个提交 `63b89e7ad`（补齐聊天与添加伙伴的性能诊断，8 个文件），已一并合入：无冲突，审计仍为 0，单测 1485 个、失败数不变。当前分支仍在被并行会话推进，这之后的提交需要再同步。
+| 合并提交 | 合入的当前分支 tip | 内容 |
+|---|---|---|
+| `55d59880d` | `5c69baaf2`（基于 `feat-2026.12.10@3ac1978f1`） | 源文件 280 个（101 个新增）；带来三端原生插件 `nuwax-diagnostic-logs`，以及 `nuwax-push-keepalive`（Android JobService）、`nuwax-livekit`（鸿蒙音频）、`nuwax-voip`（iOS 去个推）的原生改动——都只在自定义基座里生效 |
+| `82dad152e` | `63b89e7ad` | 聊天与添加伙伴的性能诊断，8 个文件，无冲突 |
+| `6d47cdc8c` | `f03df4293` | IM 长列表渲染窗口、群聊历史到顶翻页；2 个文件冲突 |
+| `5030f6102` | `774647421` | 当前分支把 `feat-2026.12.10@52746124f` 合了进来：会话详情抽屉左滑跟手 + 首开后常驻缓存、输入坞语音/键盘切换图标、资料库弹窗首开掉帧治理、版本号 1.4.6、鸿蒙 VoIP 后台接听与 rtc 返回类型；19 个文件，1 个文件 2 处冲突 |
 
-**冲突**：18 个文件 30 处，按「蒸汽侧结构、主线侧功能」解决，明细见合并提交说明。
+**没有合进来的**：`feat-2026.12.10` 在 `52746124f` 之后还有 4 个提交（`b49cdaa0e`…`f83c2b348`，会议音频输出选择 + 鸿蒙 VoIP WebRTC 音频路由），不在当前分支上。这次按「只合当前分支」没动，要跟主线得再合一次。
+
+**冲突**：第一轮 18 个文件 30 处，按「蒸汽侧结构、主线侧功能」解决，明细见合并提交说明。后两轮的冲突都是 `defineOptions({ styleIsolation: 'app' })` 与主线新增 import 相邻（保留两者）和 `knowledge-select-sheet` 的页签挂载策略（主线把「打开即挂相邻页」改成「只挂当前页、滑动预览时再挂」，取主线结构，`visited` 的写入保留蒸汽侧的替换数组项写法）。
 
 **自动合并但语义会坏的一处（下次合并照这个查）**：蒸汽侧 12 月把 `.mr-more-row` 当死规则删了，主线这次新做的会议「更多」弹窗又用上了它，git 不报冲突、规则静默消失。查法：把合并结果与主线做「模板在用、主线有规则、合并结果没规则」的类名对账。
 
-**蒸汽对齐**（审计业务 16 处 → 0）：
+**蒸汽对齐**分三轮，各自单独提交：
 
-- V10：`utils/im/foregroundCallAlert.uts`（铃声模式、来电波形振动）下沉 `nuwax-android-device-env`；`openVendorStartupSettings`（小米自启动页）下沉 `nuwax-android-permissions`
-- V03：`permission-guide.uvue` 紧凑行的后代选择器 → `--compact` 变体单类
-- V06：`contact-row-item`、`todo-create-sheet`、`todo-submission-sheet` 补 `defineOptions`
-- V07：`todo-assignees` 已选头像横滑去掉 `scroll-x/y`
-- V32：`system-messages.uvue` 的 `JSON.parse` 补 try/catch
-- 审计脚本：`utssdk/` 目录一律按 uts 插件源码看待（打包脚本里暂存的云插件源码不再误报 V10）
+1. `9f49bfe42`（审计业务 16 处 → 0）
+   - V10：`utils/im/foregroundCallAlert.uts`（铃声模式、来电波形振动）下沉 `nuwax-android-device-env`；`openVendorStartupSettings`（小米自启动页）下沉 `nuwax-android-permissions`
+   - V03：`permission-guide.uvue` 紧凑行的后代选择器 → `--compact` 变体单类
+   - V06：`contact-row-item`、`todo-create-sheet`、`todo-submission-sheet` 补 `defineOptions`
+   - V07：`todo-assignees` 已选头像横滑去掉 `scroll-x/y`
+   - V32：`system-messages.uvue` 的 `JSON.parse` 补 try/catch
+   - 审计脚本：`utssdk/` 目录一律按 uts 插件源码看待
+2. `2d970c37a`（审计 0 之后按 V01–V33 逐条独立复核，规约见 `vapor-rules.md` 各条的「2026-12-08」增补）
+   - V07：5 处 `<slider>` 的 `block-size` / `activeColor` / `backgroundColor` 蒸汽不支持 → `thumb-class` / `track-class` / `track-active-class`（会议回放、语音播放器两个、终端设备设置两个）
+   - V25：行字段原位写后补整表换引用 6 处（`connector-list-view`、`model-select-sheet`、`team-list` 两处、`system-messages`、`todo-assignees`），全是头像 / 图标的失败回退与异步换链
+   - V08：从 5.34 蒸汽运行时读到 JS 定义组件的布尔默认值仍是 true，不批量补绑定
+   - V21：嵌套 `<text v-for>` 无等价改写，登记 V21F（info）5 处
+   - 工具：`check-compiled-css.mjs`、`find-row-writes.mjs`、`vitest-diff.mjs`
+3. 第三轮（本次）：审计 0、逐条也过了之后，拿官方兼容表和类型注解做全量对账（`node scripts/vapor/doc-vapor-x.mjs --usage`，新增规约 V34 / V35），补出三处真问题：
+   - **`main.uts` 的全局混入**：主线用 `defineMixin` + `app.mixin` 给所有页面挂 `onShow` 诊断打点，蒸汽里 `app.mixin` 是空操作（iOS 5.34 运行时实证），打点静默失效。改成蒸汽下挂 `uni.onAppRoute`（三端蒸汽 5.25+），非蒸汽保留 mixin。审计 V02 只认组件 `mixins:`，这次漏过，已扩到 `defineMixin` / `app.mixin` / `app.use` / `globalProperties` / `$forceUpdate`。
+   - **`flatten` 元素用了不支持的样式**：`chat-conversation-component` 附件卡片文件信息块（8 月旧蒸汽线加的 `flatten`）靠 `lines: 1` 做单行省略，拍平元素不支持 `lines`，长文件名会折行顶破卡片。去掉 3 个 `flatten`（回到主线写法）。新增审计 V34。
+   - **鸿蒙蒸汽 `onResize` 不带 `size` 字段**：`login-form` 读 `res.size.windowWidth`，取不到就回读 `uni.getWindowInfo()`。
+   - 顺手：`WebviewContext` 的 `reload` / `back` / `forward` / `stop`（Android 蒸汽 x）由 `webviewContextShim.uts` 一并转发到元素（webview 页、文件预览页的「刷新」用到）；`knowledge-select-sheet` 主线新写的 `refreshVersion += 1` 改回替换数组项（V25）；`find-row-writes.mjs` 之前漏了 `+=` / `++` 形态的行字段写。
 
-**单测**（1482 个用例，本机依赖已齐）：合并结果失败 99 个，主线基线 102 个、合并前蒸汽 tip 97 个（共 1422）；**合并新增失败 0**。剩余 99 个在主线上同样失败（`vendorCallPermissionPolicy`、`pushSend`、`qaBuild` 等，主线改了实现没更新测试）。顺手修了蒸汽线自己原有的 17 个（`voxAudioAvailability` 缺 `defineOptions` 桩、`conversationTitleBootstrap` 缺 `streamDisplayPacing` / `streamBurstDetector` 桩）。
+**教训**：
 
-**本次没做**：未编译、未上模拟器 / 真机（按约定只做静态检查）。下次编译 / 冒烟时重点看：
+- 审计为 0 不等于适配完，逐条过完规约也不等于完。12-02 的 33 条是从蒸汽总览页和旧线实践整理的，官方对每个属性 / API 另有兼容性标注，总览页不列。`app.mixin` 那处在第一轮合入时就进来了，两轮审计 0、一轮逐条复核都没碰到，直到对着官方标注全量清点才出来。以后同步主线把 `doc-vapor-x.mjs --usage` 当固定步骤。
+- 官方文档标 x 不等于运行时没有，反过来「非拍平元素不支持」的表也很容易被读成「蒸汽全面不支持」。`z-index` / `pointer-events` / `transition` 的蒸汽不支持说的是**拍平元素**；`createEditorContextAsync` 文档写 Android / iOS 蒸汽 x，iOS 运行时却有完整实现。拿得到运行时就拿运行时核实，再下结论。
+- 主线改动把「靠卸载保证不挡点击」换成「常驻 + `pointer-events: none`」这类写法（`chat-more-drawer`），VDOM 上没问题，蒸汽里要单独确认 `pointer-events` 生效——确认前不要把它当已适配。
 
-- [ ] V08：`scroll-view` / `swiper` 布尔属性默认值是否翻转（看编译警告）
-- [ ] `chat-more-drawer`（主线新「会话右侧抽屉」）靠 inline `transform: translateX(...)` 做拖拽位移，蒸汽包是否生效
-- [ ] 会议「更多」弹窗的按压态改成 touchstart/touchend 驱动 `--pressed`（原后代选择器），三端表现
+**单测**（1498 个用例，本机依赖已齐）：合并结果失败 99 个，主线 `774647421` 基线 102 个、合并前蒸汽 tip `2d970c37a` 99 个；**对两个基线新增失败都是 0**。剩余 99 个在主线上同样失败（`vendorCallPermissionPolicy`、`pushSend`、`qaBuild` 等，主线改了实现没更新测试）。做差用 `scripts/vapor/vitest-diff.mjs`。
+
+**本次没做**：未编译、未上模拟器 / 真机（按约定只做静态检查）。下次编译 / 冒烟时重点看（按风险排序）：
+
+- [ ] **Android 蒸汽会话输入框**：`uni.createEditorContextAsync` 拿上下文（文档与类型注解标 Android / iOS 蒸汽 x；iOS 5.34 运行时有实现，Android 是 V8 snapshot 读不到）。拿不到就改走元素级 `UniEditorElement`
+- [ ] **Android 蒸汽 `main.uts` 启动**：`uni.onAppRoute` 注册后路由 / tab 切换有 `page_show` 诊断事件；从后台回前台不记（与 VDOM 的差别）
+- [ ] **鸿蒙蒸汽是否在范围内**：tabBar 角标 / 藏底栏 / 切语言文案、程序化聚焦（`UniElement.focus()`）、CSS `animation*` / `transition*` 在鸿蒙蒸汽都不支持，需要产品决策
+- [ ] V08：`scroll-view` 不写 `bounces` / `show-scrollbar` 时是否回弹、是否显示滚动条
+- [ ] slider 改 class 定制后的滑块尺寸（12 / 14 / 16px）
+- [ ] Android 蒸汽底栏：pages.json 的 `spacing` 不支持，无图标时文字位置
+- [ ] webview 页 / 文件预览页「刷新」：`ctx.reload()` 经 shim 转发到元素
+- [ ] `chat-more-drawer`（会话详情抽屉）：inline `transform` / `transitionDuration` / `pointer-events` 在蒸汽包是否生效——首次打开后常驻不卸载，关闭态靠 `pointer-events: none` 放行消息区点击，不生效就是消息区被挡
+- [ ] 嵌套 `<text v-for>` 5 处（V21F，分段富文本）
+- [ ] 会议「更多」弹窗的按压态（touchstart/touchend 驱动 `--pressed`），三端表现
 - [ ] `utils/diagnostics/*` 的帧调度 / 性能采集在蒸汽包的可用性
 - [ ] `custom-nav-bar` 的 `centerTitle`：`pointer-events: none` 与 `z-index` 在蒸汽包是否生效
 - [ ] §四 的回归清单仍然适用

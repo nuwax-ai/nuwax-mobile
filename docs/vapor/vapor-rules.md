@@ -4,11 +4,12 @@
 > 配套审计脚本：[scripts/vapor/audit-vapor-rules.mjs](../../scripts/vapor/audit-vapor-rules.mjs)（规则编号一一对应）。
 > 上一代规约（仍有效，本文引用不重复展开）：[vapor-scss-flatten-rules.md](vapor-scss-flatten-rules.md)、[vapor-known-issues.md](vapor-known-issues.md)、[vapor-tech-debt.md](vapor-tech-debt.md)。
 
-**三个来源**（每条规则均已标注）：
+**四个来源**（每条规则均已标注）：
 
-- **A 官方蒸汽模式规则**：权威依据。本地知识库 `HBuilderX/plugins/hbuilderx-ai-chat/uni-agent/knowledges/uni-app-x/docs/app-vapor.md`（与在线 https://doc.dcloud.net.cn/uni-app-x/app-vapor.html 同源）、`css/common/selector.md`、`css/common/style-isolation.md`、`page.md`、`collocation/manifest.md`、`component/scroll-view.md`、`component/swiper.md`、`release.md`；迁移 skill `skills/migrate-uniappx-vdom-to-vapor/SKILL.md`。本机 HBuilderX 5.34.2026102909；旧 vapor 线改造时为 5.23/5.24。
+- **A 官方蒸汽模式规则**：权威依据。本地知识库 `HBuilderX/plugins/hbuilderx-ai-chat/uni-agent/knowledges/uni-app-x/docs/app-vapor.md`（与在线 https://doc.dcloud.net.cn/uni-app-x/app-vapor.html 同源）、`css/common/selector.md`、`css/common/style-isolation.md`、`page.md`、`collocation/manifest.md`、`component/scroll-view.md`、`component/swiper.md`、`release.md`；每个属性 / API 的兼容性表（`css/README.md`「不支持拍平的 CSS 属性」、`component/common.md#flatten`、各 `api/*.md`）；类型声明里的 `@uniPlatform` 注解（`unixVer` = VDOM、`unixVaporVer` = 蒸汽，路径见 `doc-vapor-x.mjs` 文件头）；迁移 skill `skills/migrate-uniappx-vdom-to-vapor/SKILL.md`。本机 HBuilderX 5.34.2026102909；旧 vapor 线改造时为 5.23/5.24。
 - **B 旧 vapor 线已定规约**：`feat/nuwa-zhuoda-2026.07-vapor` 2026-08 改造沉淀，出处为上列 docs/vapor 文档与配套提交。
 - **C 本次固化/补充**：本次梳理从旧线提交抽样固化、对主线预扫发现的新模式、以及工程约束。
+- **D 官方兼容表里「VDOM 可用、蒸汽为 x」的条目**：12-08 逐条复核时补出。A 组是官方蒸汽总览页 + 迁移 skill 列的规则，覆盖不到兼容性表的全量条目（`main.uts` 的 `app.mixin`、带 `flatten` 的 `<text>` 用 `lines` 都是审计 0 而实际有问题）。
 
 **确定程度**：
 
@@ -23,7 +24,7 @@
 | 编号 | 一句话规则 | 来源 | 确定程度 | 自动检测 |
 |---|---|---|---|---|
 | V01 | 页面/组件只用组合式 API（`<script setup>`），禁选项式 `export default` | A | ✅ | 自动（error） |
-| V02 | 禁 `mixins`，抽成 composable 合并进 setup | A | ✅ | 自动（error） |
+| V02 | 禁 `mixins`，抽成 composable 合并进 setup；全局混入同属此类——`defineMixin` + `app.mixin`（蒸汽里是空操作）、`app.use`、`globalProperties`、`$forceUpdate` 都不支持 | A | ✅（运行时实证） | 自动（error） |
 | V03 | 选择器只认单 class 与分组：后代/子代/兄弟/标签/id/属性选择器运行时**整条静默丢弃** → BEM/hoist | A | ✅ | 自动（error） |
 | V04 | 复合选择器 `.a.b`、`&.x` 同样整条丢弃 → BEM 变体单类（R3） | A | ✅ | 自动（error） |
 | V05 | 伪类/伪元素（`:hover/:active/:last-child/:focus-within/::before`…）整条丢弃 → 条件状态类 / hover-class / unicode 直显；`:hover/:active` 可接受丢弃 | A | ✅（修法 🔧） | 自动（error） |
@@ -45,7 +46,7 @@
 | V21 | `<text>` 内嵌 `<text v-if>` 丢外层文本 → 内联表达式或拆兄弟节点；嵌套 `<text v-for>`（分段行内排版）无等价改写，登记为 V21F 待实机复验 | B | 🔧（5.34 记有修复，仍规避） | 自动（error）/ V21F info |
 | V22 | 薄壳页（模板仅一个子组件作页面根）：组件根在 APP 分支加 `flex: 1` | B | 🔧 | 人工 |
 | V23 | 页面根显式 `background-color: #ffffff`（vapor 默认页背景非白） | B | 🔧 | 人工 |
-| V24 | web-view：蒸汽包 `createWebviewContext()` 返回的 context **没有 evalJS**（5.34 复验仍在）→ 返回值一律经 `ensureWebviewContextEvalJS(ById)` 补齐，或元素级 `UniWebViewElement.evalJS` | B | ✅（12-02 实证） | 自动（error） |
+| V24 | web-view：蒸汽包 `createWebviewContext()` 返回的 context **没有 evalJS**（5.34 复验仍在）→ 返回值一律经 `ensureWebviewContextEvalJS(ById)` 补齐，或元素级 `UniWebViewElement.evalJS`；context 的 `reload` / `back` / `forward` / `stop` 同样缺，由同一个 shim 转发到元素 | B | ✅（12-02 实证） | 自动（error） |
 | V25 | reactive 数组元素属性修改不触发重渲染 → `arr.value = arr.value.slice()` / `splice(0, len, next)` 整体替换；事件回调、异步回填里改行字段后必须补刷新 | B | 🔧 | 人工（`find-row-writes.mjs` 清点候选） |
 | V26 | iconfont：组件内 `<text class="iconfont">` 必须 `font-family` 内联（或 defineOptions 放开全局） | B | 🔧 | 近似（warn） |
 | V27 | `<swiper-item>` 禁止被 `<template v-for>` 包裹（断 provide/inject → 启动期 NPE）；v-for 直接上 swiper-item | C | 🔧 | 自动（error） |
@@ -55,6 +56,8 @@
 | V31 | `:style` 对象不写值为 undefined 的键（蒸汽运行时逐键报 `invalid value`）→ 条件写入 | C | ✅ | 人工 |
 | V32 | `JSON.parse` 无效/空输入会抛异常（页面是 JS 引擎语义，不是 UTS 的静默失败）→ 包 try/catch 或先校验 | C | ✅ | 人工 |
 | V33 | 元素级 `addEventListener` 收到的 uts 组件自定义事件（如 `<editor>` 内层 web-view 的 `message`）不带 `detail` → 读 `detail.*` 前判空；模板 `@message` 绑定不受影响 | C | ✅（模拟器实证） | 人工 |
+| V34 | `flatten`（拍平）元素不创建独立元素、画在父级上：不能绑事件；`z-index` / `background-image` / `background-clip` / `pointer-events` / `visibility` / `text-decoration` / `lines` / `position: fixed` 不生效；view 带非拍平子元素时 `transform` / `overflow` / `display` / `opacity` 对子元素不生效 → 用了这些的元素不要拍平。**非拍平元素不受限** | D | ✅ | 自动（error，近似） |
+| V35 | 官方兼容表 / 类型注解里「VDOM 可用、蒸汽为 x」的 API、钩子、字段：逐项对账，能换的换（页面 `onShow` 全局钩子 → `uni.onAppRoute`；`onResize` 的 `size` → 回读 `uni.getWindowInfo()`），没有替代的登记为平台限制（鸿蒙蒸汽的 tabBar 动态 API 等） | D | ✅（文档 x ≠ 运行时没有，要拿运行时核实） | 人工（`doc-vapor-x.mjs --usage` 清点） |
 
 ---
 
@@ -89,6 +92,10 @@ const sizeNum = ref<number>(32)
 #### V02 禁 mixin
 
 `mixins: [...]` 直接去掉，把 mixin 的 data/computed/watch/methods/生命周期合并进当前组件组合式代码，或抽普通 composable。`uniCloud.mixinDatacom` 改组合式：`defineProps({...uniCloud.datacomProps})` + `uniCloud.useDatacom(props)`（HX 5.32+）。
+
+**全局混入也算**（12-08 漏过一次）：主线合入的 `main.uts` 用 `defineMixin({ onShow() { recordDiagnosticPageShow() } })` + `app.mixin(...)` 给所有页面挂诊断打点。蒸汽里 `app.mixin` 是空操作（5.34 iOS 蒸汽运行时 `mixin(d){return p}`），打点静默失效。审计当时只认组件的 `mixins:` 选项，现在 `defineMixin(`、`app.mixin(`、`app.use(`、`globalProperties`、`$forceUpdate(` 一起报。
+
+蒸汽下的改法：全局页面钩子没有 mixin 可用，改挂**应用路由事件**——`uni.onAppRoute` 在目标页 `onShow` 之后触发，三端蒸汽 5.25+ 支持（类型注解 `unixVaporVer: "5.25"`）。和 mixin 的差别：从后台回到前台、路由没变时不会触发。`main.uts` 里两套写法用 `#ifndef VUE3-VAPOR` / `#ifdef VUE3-VAPOR` 分开。
 
 #### V03 关系选择器整条丢弃（BEM/hoist）
 
@@ -336,6 +343,8 @@ if (dispatched == false && this.webviewContext != null) {
 - 实证：补齐后 `typeof` 为 `function`、调用不抛错，`PAGE_READY` 每个容器只发 1 次即停。
 - 子代理在 agent-detail 里写的元素兜底用了不存在的 id `agent-detail-webview`（实际是 `offline-h5-webview`），蒸汽包里永远 `return false`——盲写的兜底要逐个核 id。
 
+**2026-12-08 增补**：类型注解里 `WebviewContext` 的 `reload` / `back` / `forward` / `stop` / `loadData` / `getContentHeight` 与 `evalJS` 一样标「Android 蒸汽 x」，元素级 `UniWebViewElement` 的同名方法没有蒸汽限制。业务里 `ctx.reload()` 有两处（通用 webview 页、文件预览页的「刷新」，外层有 try/catch 兜到重设地址）。shim 现在把这四个无参方法一并补齐（缺才补），调用方不用改。
+
 #### V25 reactive 数组元素属性修改不重渲染
 
 `token.href = imageDataURL` 这类**直接改 reactive 数组元素属性**在 vapor bytecode 下不触发重渲染（下游 prop 永远停在旧值）。两个可靠出路：解析期就把值备好（列表赋值时带值）；或 `arr.splice(0, len, next)` 整体替换（vapor 唯一可靠触发方式）。样板：`uni-ai-msg-code.uvue` mermaid 回填（vapor-tech-debt.md §9.3(b)）。无法静态可靠检测 → 人工：合并后对「数组元素属性赋值」code review 一遍，重点 watch/回调里改元素属性的场景。
@@ -439,6 +448,60 @@ const data = (event as UniWebViewMessageEvent).detail.data;
 
 改法优先级：先找同一信息的其它通道（该例的编辑器布局本就随 `<editor>` 的 `input` 事件 `delta.__nuwaxComposer.layout` 送达，多行增长实测正常），元素级监听只做判空兜底；不要为了拿 detail 去改用轮询 evalJS。
 
+### D 组 · 官方兼容表里「VDOM 可用、蒸汽为 x」
+
+#### V34 flatten 拍平元素限制
+
+`flatten` 是蒸汽新增的属性（只有 `view` / `text` / `image` 支持，初始化属性、不能动态改；单根节点是这三者的自定义组件会把它透传给根节点）。拍平 = 不创建独立元素、直接画在父级上。`css/README.md`「不支持拍平的 CSS 属性」总表和 `component/common.md#flatten` 列的限制**只针对拍平元素**：`z-index`、`pointer-events`、`visibility`、`background-image`、`background-clip`、`text-decoration`、`lines`、`overflow`（Android）、`animation` / `transition`（鸿蒙）在总表里都是 x，很容易被读成「蒸汽里全面不支持」——不是，release note 里蒸汽模式修 `z-index`、`pointer-events` 的条目一直在发，非拍平元素照常可用。
+
+限制（官方原文整理）：
+
+- 拍平元素收不到事件（click / touch）；不支持截图 `takeSnapshot`。
+- 样式：`z-index`、`background-image`、`background-clip`、`pointer-events` 不支持；`box-shadow` 不支持 `inset` 与 spread；`position: fixed` 时盖不住其它非 fixed 元素；`transition` 对渲染类属性（如 `background-color`）不过渡；`visibility: hidden` 在 Android / iOS 上子元素不一定跟着隐藏，鸿蒙不支持。
+- `view` 拍平后：有子元素时 `transform`、`overflow`、`display`、`opacity` 对**非拍平**子元素不生效；`hover-*` 属性无效。
+- `text` 拍平后：`hover-*`、`user-select`、`selectable` 无效。
+- `image` 拍平后：gif / webp 动画只显示第一帧。
+
+本仓业务里带 `flatten` 的只有两处文件、5 个元素（8 月旧蒸汽线 `3749a6f54` 加的，主线上没有）：`system-messages` 的发送人 / 时间两个 `<text>`（只有 color / font-size / margin，没问题）；`chat-conversation-component` 附件卡片文件信息块的 `<view>` + 两个 `<text>`——文件名和大小靠 `lines: 1` + `overflow: hidden` 做单行省略，拍平下 `lines` 不支持、Android 上 `overflow` 也不支持，长文件名会折行顶破卡片。已去掉这三个 `flatten`（改回主线写法，不留差异）。要不要为了性能换一种截断方式再拍平，等实机看过再说。
+
+审计按近似规则判：带 `flatten` 的元素上有事件绑定、`hover-*` / `selectable` / `user-select`，或其静态类名的声明（本文件 style + 一层 `@import`，条件编译按蒸汽包求值）里出现上列属性即报；view 只在含非拍平子元素时才报后一组。`transition` 与 `box-shadow` 的 spread 判不了，人工看。
+
+#### V35 官方兼容表蒸汽为 x 的 API / 钩子 / 字段（人工对账）
+
+官方对每个 API / 方法 / 字段 / 属性都有兼容性标注，蒸汽不支持的标 `x`。两条来源都在本机 HBuilderX 里，版本跟着 HX 走：
+
+1. 内置文档的兼容性表：列形态 `Android(Vapor) | iOS(Vapor) | HarmonyOS(Vapor)`，单元格形态 `Android(Vapor): x`。5.34 下 css 79 行、component 61、api 93、vue 29、page 16、collocation 15、uts 306（`UTSActivityCallback`，即 V10）。
+2. 类型声明的 `@uniPlatform` 注解：`unixVer` 是 VDOM 版本、`unixVaporVer` 是蒸汽版本（`x` = 不支持、缺省 = 没有单独限制）。5.34 下 146 个注解块：DrawableContext 与 `IUniElement` 的 DOM 操作（V17 / 本组）、`uni.getPerformance`、`uni.createWorker`、`uni.createEditorContextAsync`、鸿蒙蒸汽的 tabBar / navigationBar / 下拉刷新 API、页面钩子参数等。
+
+清点命令：`node scripts/vapor/doc-vapor-x.mjs`（总数）、`--list <关键字>`（明细）、`--usage`（拿业务代码可能用到的那部分对账，每条带处置结论）。
+
+**判定口径**（三条，缺一条就会误判）：
+
+- 先看它是不是「只在拍平元素上不支持」（V34）。
+- **文档标 x 不等于运行时没有**。`uni.createEditorContextAsync` 文档与类型注解都写 Android / iOS 蒸汽 x，但 5.34 iOS 蒸汽运行时里有完整实现（`id` / `component` / `success` / `fail` / `complete` 全都走）；会话输入框靠它拿 editor 上下文，按文档判就是「输入框不可用」，实际不是。拿不到运行时的（Android 是 V8 snapshot）才按文档登记待实机复验。
+- 没有替代写法的登记为**平台限制**，写进同步记录的待验证清单，不硬改。
+
+**2026-12-08 对账结论**（业务代码 864 个文件，`--usage` 命中 101 处，逐条看过）：
+
+| 条目 | 业务使用 | 结论 |
+|---|---|---|
+| `defineMixin` + `app.mixin` | `main.uts` 诊断打点 | 已改 `uni.onAppRoute`（V02） |
+| `WebviewContext.reload` 等 | 2 处 | shim 补齐（V24） |
+| `onResize` 的 `size.*`（鸿蒙蒸汽 x） | 12 处注册，只有 `login-form` 读字段 | 已改取不到时回读 `uni.getWindowInfo()` |
+| `UniElement` DOM 操作、`getAttribute` / `setAttribute`、`updateStyle`、`innerHTML` | 命中都在 evalJS 注入的网页脚本或 `#ifdef H5` 的 `document` 里；`updateStyle` 只在 iOS 分支 | 无真实使用 |
+| `keep-alive`、`v-memo`、渲染函数、`v-html`、`uni.getPerformance`、`createWorker` | 0（命中的是「push keepalive」服务名、注释） | — |
+| `uni.createEditorContextAsync`（Android / iOS 蒸汽 x） | 会话输入框 + 鸿蒙 editor | iOS 运行时有实现，照常用；Android 蒸汽待实机复验（**输入框主链路，优先级最高**） |
+| tabBar 动态 API（鸿蒙蒸汽 x）：`setTabBarBadge` / `removeTabBarBadge` / `hideTabBar` / `showTabBar` / `setTabBarItem` | 14 处（消息 tab 未读角标、弹层打开时藏底栏、切语言改文案） | 无替代，**鸿蒙蒸汽平台限制** |
+| `UniElement.focus()` / `blur()`（鸿蒙蒸汽 x） | 聊天输入框、搜索页等十几处程序化聚焦 | 无替代，**鸿蒙蒸汽待实机确认** |
+| 小程序专属页面钩子 `onShareAppMessage` / `onAddToFavorites` / `onShareTimeline` | 13 处 | Android / iOS 的 VDOM 也是 x，App 上一直是空注册，照常保留 |
+| `onTabItemTap` 的参数（鸿蒙蒸汽 x） | 1 处，回调不取参 | 无影响 |
+| `image` 的 `lazy-load`（鸿蒙蒸汽 x） | 1 处 | 鸿蒙蒸汽不懒加载，可接受 |
+| `video` 的 `title` 等（鸿蒙蒸汽 x） | `title` 在 `#ifdef APP-HARMONY` 分支 | 鸿蒙蒸汽全屏无标题，可接受；`show-*` 系列只在 Android 分支绑 |
+| `scroll-view` 嵌套滚动属性、`list-view.associative-container`、slider 六个属性、`text` 的 `space` / `decode` | 见 V07 增补 | V07 |
+| pages.json tabBar 的 `spacing`（Android 蒸汽 x） | `"spacing": "0px"`（底栏无图标） | 待实机看 Android 蒸汽底栏文字位置 |
+
+这张表里真正需要产品决策的是鸿蒙：tabBar 角标 / 藏底栏 / 程序化聚焦 / CSS 动画与过渡（`animation*`、`transition*` 鸿蒙蒸汽全 x）在鸿蒙蒸汽上都不可用。Android / iOS 蒸汽的缺口只有 `createEditorContextAsync` 一项待复验。
+
 ---
 
 ## ③ 本次批量修复的执行顺序
@@ -462,7 +525,8 @@ const data = (event as UniWebViewMessageEvent).detail.data;
     - `node scripts/vapor/check-compiled-css.mjs --values`：dart-sass 真实编译全部业务样式后判选择器（抓 mixin / @include 生成的后代选择器这类源码扫描的盲区）。
     - 类名对账：合并结果里「模板在用、主线有规则、蒸汽编译产物里没有」的类名（vapor-mainline-sync-notes.md §六 的做法，上次 `.mr-more-row` 就是这样丢的）；主线 App 产物里的功能性伪类规则（`:last-child` 等）逐条确认蒸汽侧有状态类替代。
     - `node scripts/vapor/find-row-writes.mjs --since <合并前蒸汽 tip>` 清点 V25 候选后人工判定（量超过百条可以按目录切给只读子代理并行过，再逐条回查子代理报的风险点）。
-    - 官方文档 `component/*.md`、`api/*.md` 属性表里「VDOM 有版本号、Vapor 列为 x」的行，对照增量里用到的组件属性（V07 增补就是这么补出来的）。
+    - `node scripts/vapor/doc-vapor-x.mjs --usage`：官方兼容表 + 类型注解里「VDOM 可用、蒸汽为 x」的条目对业务代码（V35）。命中里有注入脚本字符串、H5 分支的噪声，按 V35 小节的口径逐条定性；拿得到运行时的先拿运行时核实。
+    - 带平台分支的新写法重点看两处：`main.uts` 有没有新的全局注册（V02，12-08 的 `app.mixin` 就是这里漏的）；带 `flatten` 的元素有没有新增（V34）。
 15. 全部完成后：`make app-resource` 重导资源（V16），`pnpm uni:build` 编译核对「Invalid selector」归零，再跑本脚本 `--worktree --summary` 复扫，单测用 `scripts/vapor/vitest-diff.mjs` 对主线 tip / 合并前蒸汽 tip 两个基线做差（新增失败 0），最后按 vapor-mainline-sync-notes.md §四回归。
 
 不建议：跳过 3/4 直接改样式（无法编译验证）；用脚本批量改 SCSS（V19 明确禁止）。
@@ -478,9 +542,13 @@ const data = (event as UniWebViewMessageEvent).detail.data;
 5. **V05 `:focus-within` 5.34 行为**：确认仍丢弃（旧线 5.23 验证过）；若官方已支持则登录页可回退部分状态类。
 6. **V17 lime v4**：上游若公开 vapor 兼容版源码，重评禁令。
 7. **uni-icons / uni-scss 三方件**：确认新版是否支持样式隔离 2.0 与 vapor（官方建议选支持的组件版本）。
-8. **鸿蒙 vapor**：本线未覆盖（历史只做 Android/iOS）；合并引入的 harmony 分支差异需单独验证 V12/V14。
+8. **鸿蒙 vapor**：本线未做实机验证（历史只做 Android/iOS）；合并引入的 harmony 分支差异需单独验证 V12/V14，平台限制见第 10 条。
 9. **V30 发行包**：资源进 assets 后 www 根变为 `/android_asset/apps/<appid>/www/`，按反编译应同样走透传；打出自定义基座后复验离线 H5。
-10. **标准基座跑不了原生插件链路**：标准调试基座不含 `androidx.core:core-telecom`，登录后 `nuwax-voip` 的 `VoipBridge.finish` 抛 `NoClassDefFoundError`、进程 3s 后被杀；voip / livekit / esp / pay 相关验证必须用自定义基座（见 V29 工具链）。
+10. **鸿蒙蒸汽的平台限制**（V35 对账结论）：tabBar 角标 / 藏底栏 / 切语言文案、`UniElement.focus()` 程序化聚焦、CSS `animation*` / `transition*` 在鸿蒙蒸汽都不支持。要不要让鸿蒙上蒸汽是产品决策；上之前先在鸿蒙蒸汽基座把这几项各验一遍。
+11. **Android 蒸汽 `createEditorContextAsync`**（文档与类型注解标 x，iOS 运行时有实现）：会话输入框主链路，拿自定义蒸汽基座第一时间验；拿不到上下文就改走元素级 `UniEditorElement`。
+12. **slider 改 class 定制后的滑块尺寸**（V07 增补）：`thumb-class` 能否把滑块压到 12 / 14 / 16px，实机目检。
+13. **Android 蒸汽 tabBar `spacing`**（类型注解标 x）：底栏无图标，看文字是否仍垂直居中。
+14. **标准基座跑不了原生插件链路**：标准调试基座不含 `androidx.core:core-telecom`，登录后 `nuwax-voip` 的 `VoipBridge.finish` 抛 `NoClassDefFoundError`、进程 3s 后被杀；voip / livekit / esp / pay 相关验证必须用自定义基座（见 V29 工具链）。
 
 ---
 
@@ -507,6 +575,7 @@ node scripts/vapor/audit-vapor-rules.mjs --ref feat-2026.11 --paths 'pages/**,co
 | `check-compiled-css.mjs` | dart-sass 真实编译业务样式后判选择器（V03/V04/V05 的编译产物口径）；`--values` 附带取值约束与同名选择器重复定义 | 编译失败或非单类选择器 → 1 |
 | `find-row-writes.mjs` | 清点 V25 候选（`X.y = …` 形态的成员赋值，`--since <ref>` 只看新增行） | 恒 0（清点工具） |
 | `vitest-diff.mjs` | 两份 vitest JSON 做差（单测三基线） | 相对基线有新增失败 → 1 |
+| `doc-vapor-x.mjs` | 官方兼容表 + 类型注解里「VDOM 可用、蒸汽为 x」的条目清点（V35）；`--usage` 拿业务代码对账 | 恒 0（清点工具） |
 
 **2026-12-02 实测对比**（同一脚本，文件集：.uvue/.uts/.scss + manifest/pages.json + 工程文件）：
 

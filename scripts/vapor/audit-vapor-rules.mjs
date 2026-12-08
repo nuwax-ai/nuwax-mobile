@@ -497,6 +497,91 @@ function auditTemplate(filePath, templateCode, baseLine, ctx) {
   }
 
   // V06（样式隔离 2.0）需要全局类集合与页面→组件关系图，在 auditStyleIsolation() 里统一评估
+
+  auditFlattenElements(filePath, templateCode, baseLine, ctx);
+}
+
+/* ---------------------- 拍平元素限制（V34） ---------------------- */
+
+/**
+ * V34：带 flatten 属性的元素「不创建独立元素、画在父级上」（官方 component/common.md#flatten、
+ * css/README.md「不支持拍平的 CSS 属性」）。拍平元素上这些样式不生效；view 有非拍平子元素时，
+ * transform / overflow / display / opacity 对子元素也不生效。官方文档总表只列属性，不强调「仅拍平元素」，
+ * 很容易被读成 z-index / pointer-events 在蒸汽里全面失效——不是，非拍平元素照常支持。
+ * transition（渲染类属性不过渡）与 box-shadow 的 spread 半径没法静态判，留给人工。
+ */
+const FLAT_UNSUPPORTED_CSS = [
+  ['z-index', /\bz-index\s*:/],
+  ['background-image', /\bbackground(?:-image)?\s*:[^;]*(?:url\(|gradient\()/],
+  ['background-clip', /\bbackground-clip\s*:/],
+  ['pointer-events', /\bpointer-events\s*:/],
+  ['visibility', /\bvisibility\s*:/],
+  ['text-decoration', /\btext-decoration(?:-line|-style|-thickness|-color)?\s*:/],
+  ['lines', /\blines\s*:/],
+  ['position: fixed', /\bposition\s*:\s*fixed\b/],
+  ['box-shadow: inset', /\bbox-shadow\s*:[^;]*\binset\b/],
+];
+const FLAT_VIEW_CHILD_CSS = ['transform', 'overflow', 'display', 'opacity'];
+
+/** 单类选择器 → 声明文本（本文件 style 块 + 一层 @import；条件编译按蒸汽包求值） */
+function collectClassDecls(styleText) {
+  const css = stripCssComments(maskVaporInactive(styleText));
+  const map = new Map();
+  for (const m of css.matchAll(/([^{}]*)\{([^{}]*)\}/g)) {
+    const selectors = m[1].split(';').pop();
+    for (const sel of splitTopLevel(selectors, ',')) {
+      const hit = sel.trim().match(/^\.([A-Za-z_][\w-]*)$/);
+      if (hit) map.set(hit[1], `${map.get(hit[1]) || ''}\n${m[2]}`);
+    }
+  }
+  return map;
+}
+
+function auditFlattenElements(filePath, templateCode, baseLine, ctx) {
+  if (!hasAttr(templateCode, 'flatten')) return;
+  const { tags, text } = parseTemplateTags(templateCode);
+  const lineOf = lineIndexMap(text);
+  const fl = pos => baseLine + lineOf(pos);
+  const classDecls = collectClassDecls(ctx.flatStyleText || '');
+  const open = [];
+  const flats = [];
+  for (const t of tags) {
+    if (t.closing) {
+      for (let k = open.length - 1; k >= 0; k--) {
+        if (open[k].name === t.name) { open.length = k; break; }
+      }
+      continue;
+    }
+    const flat = hasAttr(t.attrs, 'flatten');
+    if (!flat && !t.selfClose) {
+      for (const o of open) if (o.flat && o.name === 'view') o.childNotFlat = true;
+    }
+    if (flat) flats.push({ ...t, childNotFlat: false });
+    if (!t.selfClose) open.push({ name: t.name, flat });
+  }
+  for (const t of flats) {
+    const flatAttr = t.attrs.match(/(\s|^)flatten(\s|=|\/|>|$)/);
+    const line = fl(t.pos + t.name.length + 1 + flatAttr.index + flatAttr[0].search(/\S/)); // flatten 属性所在行
+    if (ctx.nonAppLines && ctx.nonAppLines.has(line)) continue; // flatten 自己在非蒸汽分支里
+    const ev = t.attrs.match(/\s(@|v-on:)[A-Za-z][\w:.-]*/);
+    if (ev) addViolation('V34', filePath, line, `<${t.name} flatten> 上绑了 ${ev[0].trim()}：拍平元素不创建独立元素，收不到事件`);
+    const badAttrs = ['hover-class', 'hover-stop-propagation', 'hover-start-time', 'hover-stay-time'].filter(a => hasAttr(t.attrs, a));
+    if (t.name === 'text') badAttrs.push(...['selectable', 'user-select'].filter(a => hasAttr(t.attrs, a)));
+    if (badAttrs.length) addViolation('V34', filePath, line, `<${t.name} flatten> 上 ${badAttrs.join(' / ')} 无效`);
+    let decls = '';
+    for (const cls of getStaticClassTokens(t.attrs)) decls += classDecls.get(cls) || '';
+    if (!decls) continue;
+    for (const [prop, re] of FLAT_UNSUPPORTED_CSS) {
+      if (re.test(decls)) addViolation('V34', filePath, line, `<${t.name} flatten> 的样式用了 ${prop}：拍平元素不支持 → 去掉 flatten`);
+    }
+    if (t.name === 'view' && t.childNotFlat) {
+      for (const prop of FLAT_VIEW_CHILD_CSS) {
+        if (new RegExp(`\\b${prop}(?:-x|-y|-top|-right|-bottom|-left)?\\s*:`).test(decls)) {
+          addViolation('V34', filePath, line, `<view flatten> 的样式用了 ${prop}，且含有非拍平子元素：对子元素不生效 → 去掉 flatten`);
+        }
+      }
+    }
+  }
 }
 
 /* ---------------------- 样式扫描（V03/V04/V05） ---------------------- */
@@ -687,6 +772,11 @@ function auditScriptBlocks(filePath, scriptBlocks, ctx, isUvue) {
     }
     const mm = codeSafe.match(/\bmixins\s*:/);
     if (mm) addViolation('V02', filePath, b.baseLine + lineOf(mm.index), 'mixins 不再支持 → 抽 composable 合并进 setup');
+    // 全局混入同属 mixin：defineMixin / app.mixin 在蒸汽里不生效（5.34 iOS 运行时里 app.mixin 是空操作），
+    // app.use / globalProperties / $forceUpdate 官方兼容表也标 x。12-08 主线合入的 main.uts 就带了一处，当时漏过。
+    for (const gm of codeSafe.matchAll(/\bdefineMixin\s*\(|\.\s*!?\s*mixin\s*\(|\bapp\s*\.\s*use\s*\(|\bglobalProperties\b|\$forceUpdate\s*\(/g)) {
+      addViolation('V02', filePath, b.baseLine + lineOf(gm.index), `「${gm[0].replace(/\s+/g, '')}」蒸汽模式不支持 → 抽 composable；页面级钩子改 uni.onAppRoute 等受支持的 API，或用 #ifndef VUE3-VAPOR 隔离`);
+    }
     // V24：蒸汽模式下 createWebviewContext() 返回的对象没有 evalJS（5.34 实测 typeof 为 undefined），
     // 链式直调与「先存变量再 ctx.evalJS」都失效；返回值必须经 ensureWebviewContextEvalJS(ById) 补齐，
     // 或整处走元素级 UniWebViewElement.evalJS。
@@ -1161,12 +1251,22 @@ async function main() {
     const scriptBlocks = blocks.filter(b => b.type === 'script');
     const styleBlocks = blocks.filter(b => b.type === 'style');
     const templateBlocks = blocks.filter(b => b.type === 'template');
+    // V34（拍平元素限制）要查元素类名的声明：本文件 style 块 + 一层 @import；只有模板里出现 flatten 才去解析 import
+    const styleCodeJoined = styleBlocks.map(b => b.code).join('\n');
+    let flatImportedStyle = '';
+    if (templateBlocks.some(b => hasAttr(b.code, 'flatten'))) {
+      for (const spec of scanStyleClasses(styleCodeJoined).imports) {
+        const p = resolveStyleImport(spec, f, fileSet);
+        if (p) flatImportedStyle += `\n${getContent(p) || ''}`;
+      }
+    }
     const ctx = {
       pageSet,
       nonAppLines: nonAppLinesByFile.get(f),
       hasDefineOptions: scriptBlocks.some(b => /\bdefineOptions\s*\(/.test(b.code)),
       hasFontFamily: styleBlocks.some(b => /font-family/.test(b.code)) || scriptBlocks.some(b => /font-family/.test(b.code)),
-      styleCodeAll: styleBlocks.map(b => b.code).join('\n'),
+      styleCodeAll: styleCodeJoined,
+      flatStyleText: styleCodeJoined + flatImportedStyle,
     };
     for (const tb of templateBlocks) {
       auditTemplate(f, tb.code, tb.baseLine, ctx);
@@ -1255,7 +1355,7 @@ async function main() {
   const rulesMeta = {
     // —— A 组：官方蒸汽模式规则 ——
     V01: { severity: 'error', source: 'A', title: '仅组合式 API：禁选项式 export default' },
-    V02: { severity: 'error', source: 'A', title: '禁 mixin（抽 composable）' },
+    V02: { severity: 'error', source: 'A', title: '禁 mixin（组件 mixins、defineMixin + app.mixin、app.use、globalProperties、$forceUpdate）', detect: '自动' },
     V03: { severity: 'error', source: 'A', title: '仅单 class/分组选择器（后代/子代/兄弟/标签/id/属性整条丢弃 → BEM）' },
     V04: { severity: 'error', source: 'A', title: '复合选择器 .a.b / &.x 整条丢弃（→ BEM 变体单类）' },
     V05: { severity: 'error', source: 'A', title: '伪类/伪元素整条丢弃（→ 条件状态类 / hover-class / unicode 直显）' },
@@ -1287,6 +1387,9 @@ async function main() {
     V27: { severity: 'error', source: 'C', title: 'swiper-item 禁止 <template v-for> 包裹（provide/inject 断链 NPE）' },
     V28: { severity: 'error', source: 'C', title: 'Android Vapor 的入口 Activity 和业务宿主识别' },
     V29: { severity: 'error', source: 'C', title: '工具链：Java 17 / minSdk 23 / targetSdk 36', detect: '人工' },
+    // —— D 组：官方兼容表 / 类型注解里「VDOM 可用、蒸汽为 x」（2026-12-08 逐条复核补出）——
+    V34: { severity: 'error', source: 'D', title: 'flatten 拍平元素限制：不绑事件；z-index / background-image / pointer-events / visibility / text-decoration / lines / fixed 不生效；view 带非拍平子元素时 transform / overflow / display / opacity 不生效', detect: '近似（transition / box-shadow spread 人工）' },
+    V35: { severity: 'info', source: 'D', title: '官方兼容表蒸汽为 x 的 API / 钩子 / 字段（人工对账，无替代的登记为平台限制）', detect: '人工（doc-vapor-x.mjs --usage 清点）' },
   };
 
   // docs/ 下的归档样例不参与编译；第三方 uni_modules（非 nuwax-* 前缀）不在改造范围，单列不计入业务

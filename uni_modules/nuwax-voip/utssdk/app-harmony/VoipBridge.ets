@@ -641,8 +641,14 @@ export class VoipBridge {
       if (next.state === 'ringing' && next.expiresAt <= now) { VoipBridge.current = next; VoipBridge.finish('timeout'); return }
       VoipBridge.adopt(next)
     } else {
-      try { await VoipBridge.request('/answered', JSON.stringify({ convId: call.convId, msgId: call.msgId, callId: call.callId, roomName: call.roomName })) }
-      catch (_) { if (run === VoipBridge.generation && VoipBridge.current?.callId === call.callId) VoipBridge.emit('controlWarning', 'CALL_ANSWER_REPORT_FAILED') }
+      try {
+        await VoipBridge.request('/answered', JSON.stringify({ convId: call.convId, msgId: call.msgId, callId: call.callId, roomName: call.roomName }))
+      } catch (error) {
+        if (run === VoipBridge.generation && VoipBridge.current?.callId === call.callId) {
+          VoipBridge.traceIncoming(`answerReportFailed code=${(error as BusinessError).code}`, call.callId)
+          VoipBridge.emit('controlWarning', 'CALL_ANSWER_REPORT_FAILED')
+        }
+      }
     }
   }
   static notifyBusinessEnd(call: CallData, reason: string, captured: Configuration | null = null): void {
@@ -1608,7 +1614,9 @@ export class VoipBridge {
     else if (event === voipCall.VoipCallUiEvent.VOIP_CALL_EVENT_MUTED || event === voipCall.VoipCallUiEvent.VOIP_CALL_EVENT_UNMUTED) {
       VoipBridge.microphone = event === voipCall.VoipCallUiEvent.VOIP_CALL_EVENT_UNMUTED
       VoipBridge.media(JSON.stringify({ op: 'microphone', enabled: VoipBridge.microphone })); VoipBridge.emit('microphone', '', undefined, '', VoipBridge.microphone)
-    } else if (event === voipCall.VoipCallUiEvent.VOIP_CALL_EVENT_SPEAKER_ON || event === voipCall.VoipCallUiEvent.VOIP_CALL_EVENT_SPEAKER_OFF) VoipBridge.speaker(event === voipCall.VoipCallUiEvent.VOIP_CALL_EVENT_SPEAKER_ON)
+    } else if (event === voipCall.VoipCallUiEvent.VOIP_CALL_EVENT_SPEAKER_ON || event === voipCall.VoipCallUiEvent.VOIP_CALL_EVENT_SPEAKER_OFF) {
+      VoipBridge.speaker(event === voipCall.VoipCallUiEvent.VOIP_CALL_EVENT_SPEAKER_ON, true, false)
+    }
   }
   static reportState(state: voipCall.VoipCallState, id: string = VoipBridge.nativeId, mediaType: string = ''): void {
     if (!id) return
@@ -1631,17 +1639,14 @@ export class VoipBridge {
     if (!call) return
     let route = ''
     try {
+      const routing = audio.getAudioManager().getRoutingManager()
+      const devices = routing.getPreferredOutputDeviceForRendererInfoSync({
+        usage: call.mediaType === 'video' ? audio.StreamUsage.STREAM_USAGE_VIDEO_COMMUNICATION :
+          audio.StreamUsage.STREAM_USAGE_VOICE_COMMUNICATION,
+        rendererFlags: 0,
+      })
       const callAudio = VoipBridge.callAudioRouting
-      let type = callAudio?.callId === call.callId ? callAudio.currentDevice : undefined
-      if (type === undefined) {
-        const routing = audio.getAudioManager().getRoutingManager()
-        const devices = routing.getPreferredOutputDeviceForRendererInfoSync({
-          usage: call.mediaType === 'video' ? audio.StreamUsage.STREAM_USAGE_VIDEO_COMMUNICATION :
-            audio.StreamUsage.STREAM_USAGE_VOICE_COMMUNICATION,
-          rendererFlags: 0,
-        })
-        type = devices[0]?.deviceType
-      }
+      const type = devices[0]?.deviceType ?? (callAudio?.callId === call.callId ? callAudio.currentDevice : undefined)
       if (type === audio.DeviceType.SPEAKER) route = 'speaker'
       else if (type === audio.DeviceType.EARPIECE) route = 'earpiece'
       else if (type === audio.DeviceType.BLUETOOTH_SCO || type === audio.DeviceType.BLUETOOTH_A2DP) route = 'bluetooth'
@@ -1701,7 +1706,7 @@ export class VoipBridge {
       VoipBridge.traceIncoming(`callAudioRestoreFailed code=${error.code}`, id)
     })
   }
-  static speaker(enabled: boolean, manual: boolean = true): void {
+  static speaker(enabled: boolean, manual: boolean = true, reportSystem: boolean = true): void {
     const call = VoipBridge.current, id = call?.callId, run = VoipBridge.generation
     if (!id || (!manual && VoipBridge.audioRouteChosen)) return
     if (manual) VoipBridge.audioRouteChosen = true
@@ -1716,6 +1721,14 @@ export class VoipBridge {
       if (!manual && call?.mediaType !== 'video' &&
         (VoipBridge.audioRoute === 'bluetooth' || VoipBridge.audioRoute === 'headset')) return
       await VoipBridge.setCallAudioDevice(id, enabled)
+      if (live() && manual && reportSystem && VoipBridge.nativeId) {
+        try {
+          await voipCall.reportCallAudioEventChange(VoipBridge.nativeId, enabled ?
+            voipCall.CallAudioEvent.AUDIO_EVENT_SPEAKER_ON : voipCall.CallAudioEvent.AUDIO_EVENT_SPEAKER_OFF)
+        } catch (error) {
+          VoipBridge.traceIncoming(`systemAudioRouteReportFailed code=${(error as BusinessError).code}`, id)
+        }
+      }
     }).catch((error: BusinessError) => {
       if (live()) VoipBridge.traceIncoming(`audioRouteFailed code=${error.code}`, id)
       if (live() && manual) VoipBridge.emit('error', 'CALL_AUDIO_ROUTE_FAILED')

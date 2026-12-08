@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 const token = vi.hoisted(() => ({ get: vi.fn() }));
 const transport = vi.hoisted(() => ({ request: vi.fn(), destroy: vi.fn() }));
 const kits = vi.hoisted(() => ({
-  receive: vi.fn(), loadAsset: vi.fn(), report: vi.fn(), reportError: vi.fn(), reportState: vi.fn(), reportOutgoing: vi.fn(),
+  receive: vi.fn(), loadAsset: vi.fn(), report: vi.fn(), reportError: vi.fn(), reportState: vi.fn(), reportOutgoing: vi.fn(), reportAudio: vi.fn(),
   onCall: vi.fn(), createPicture: vi.fn(), createImageSource: vi.fn(), createCallId: vi.fn(),
   getOutputDevices: vi.fn(), getAvailableDevices: vi.fn(), setCommunicationDevice: vi.fn(),
   setDefaultOutputDevice: vi.fn(), getDefaultOutputDevice: vi.fn(), isAudioSessionActivated: vi.fn(),
@@ -42,16 +42,18 @@ vi.mock('@kit.AssetStoreKit', () => ({ asset: {
 vi.mock('@kit.PushKit', () => ({ pushService: { getToken: token.get, receiveMessage: kits.receive } }));
 vi.mock('@kit.CallServiceKit', () => ({ voipCall: {
   on: kits.onCall, reportIncomingCall: kits.report, reportIncomingCallError: kits.reportError, reportCallStateChange: kits.reportState,
-  reportOutgoingCall: kits.reportOutgoing,
+  reportOutgoingCall: kits.reportOutgoing, reportCallAudioEventChange: kits.reportAudio,
   ErrorReason: { ERROR_NONE: 0 },
   VoipCallType: { VOIP_CALL_VOICE: 'voice', VOIP_CALL_VIDEO: 'video' },
+  CallAudioEvent: { AUDIO_EVENT_SPEAKER_ON: 'speaker-on', AUDIO_EVENT_SPEAKER_OFF: 'speaker-off' },
   VoipCallFailureCause: { OTHER: 'other', ROUTE_BUSY: 'busy' },
   VoipCallState: {
     VOIP_CALL_STATE_DIALING: 'dialing', VOIP_CALL_STATE_RINGING: 'ringing', VOIP_CALL_STATE_ANSWERED: 'answered',
     VOIP_CALL_STATE_ACTIVE: 'active', VOIP_CALL_STATE_DISCONNECTED: 'disconnected',
   },
   VoipCallUiEvent: { VOIP_CALL_EVENT_VOICE_ANSWER: 'answer-voice', VOIP_CALL_EVENT_VIDEO_ANSWER: 'answer-video',
-    VOIP_CALL_EVENT_REJECT: 'reject', VOIP_CALL_EVENT_HANGUP: 'hangup', VOIP_CALL_EVENT_MUTE_RINGTONE: 'mute-ringtone' },
+    VOIP_CALL_EVENT_REJECT: 'reject', VOIP_CALL_EVENT_HANGUP: 'hangup', VOIP_CALL_EVENT_MUTE_RINGTONE: 'mute-ringtone',
+    VOIP_CALL_EVENT_SPEAKER_ON: 'speaker-on', VOIP_CALL_EVENT_SPEAKER_OFF: 'speaker-off' },
 } }));
 vi.mock('@kit.BackgroundTasksKit', () => ({ backgroundTaskManager: {
   requestSuspendDelay: kits.requestSuspendDelay, cancelSuspendDelay: kits.cancelSuspendDelay,
@@ -137,6 +139,7 @@ beforeEach(() => {
   kits.reportError.mockReset().mockResolvedValue(undefined);
   kits.reportState.mockReset().mockResolvedValue(undefined);
   kits.reportOutgoing.mockReset().mockResolvedValue(0);
+  kits.reportAudio.mockReset().mockResolvedValue(undefined);
   kits.createPicture.mockReset().mockResolvedValue({ release: vi.fn() });
   kits.createImageSource.mockReset();
   kits.createCallId.mockReset().mockReturnValue('local-system-call');
@@ -151,6 +154,7 @@ beforeEach(() => {
   kits.setDefaultOutputDevice.mockReset().mockImplementation(async deviceType => {
     const preferred = kits.getOutputDevices();
     const hasAccessory = ['sco', 'wired'].includes(preferred[0]?.deviceType);
+    if (!hasAccessory) kits.getOutputDevices.mockReturnValue([{ deviceType }]);
     kits.onOutputDeviceChange.mock.lastCall?.[1]({ devices: hasAccessory ? preferred : [{ deviceType }] });
   });
   kits.checkAccessToken.mockReset().mockReturnValue(-1);
@@ -547,6 +551,30 @@ describe('Harmony system call cold start', () => {
       expect(kits.offOutputDeviceChange).toHaveBeenCalledExactlyOnceWith('currentOutputDeviceChanged', kits.onOutputDeviceChange.mock.lastCall?.[1]);
     },
   );
+
+  it('lets the app turn off a speaker enabled in the system call UI', async () => {
+    setup();
+    VoipBridge.adopt(ringingCall('audio'));
+    VoipBridge.nativeId = systemId;
+    let preferred = 'earpiece';
+    kits.getOutputDevices.mockImplementation(() => [{ deviceType: preferred }]);
+    kits.setDefaultOutputDevice.mockImplementation(async deviceType => { preferred = deviceType; });
+
+    VoipBridge.systemEvent({ callId: systemId, voipCallUiEvent: 'speaker-on' } as any);
+    await vi.waitFor(() => expect(VoipBridge.audioRoutePending).toBe(false));
+    expect(VoipBridge.audioRoute).toBe('speaker');
+    expect(kits.reportAudio).not.toHaveBeenCalled();
+
+    VoipBridge.execute(JSON.stringify({ op: 'speaker', enabled: false, scope: config.scope, callId }));
+    await vi.waitFor(() => expect(VoipBridge.audioRoutePending).toBe(false));
+    expect(kits.setDefaultOutputDevice).toHaveBeenLastCalledWith('earpiece');
+    expect(kits.reportAudio).toHaveBeenCalledExactlyOnceWith(systemId, 'speaker-off');
+    expect(VoipBridge.audioRoute).toBe('earpiece');
+    expect(VoipBridge.speakerEnabled).toBe(false);
+
+    kits.onOutputDeviceChange.mock.lastCall?.[1]({ devices: [{ deviceType: 'speaker' }] });
+    expect(VoipBridge.audioRoute).toBe('earpiece');
+  });
 
   it.each([['sco', 'bluetooth'], ['wired', 'headset']])(
     'keeps the connected %s device when the video default is applied',

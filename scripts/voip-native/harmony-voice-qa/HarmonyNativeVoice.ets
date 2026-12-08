@@ -146,7 +146,8 @@ export class HarmonyNativeVoice {
       VoipBridge.traceIncoming('nativeVoiceRoomJoined', session.callId)
       HarmonyNativeVoice.event(session, 'connected')
     }
-    if (session.connected && !session.peerReady && session.playedBytes > 0 && rtc.status(session.handle, 2) > 0) {
+    // A muted or unpublished remote microphone must not hold the answered call in connecting.
+    if (session.connected && !session.peerReady && rtc.status(session.handle, 2) > 0) {
       session.peerReady = true
       HarmonyNativeVoice.event(session, 'peerMediaReady')
     }

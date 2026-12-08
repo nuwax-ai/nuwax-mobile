@@ -28,7 +28,7 @@ function fixture() {
   const preserve = loadUtsClass("utils/im/imPrependAnchor.uts", "preserveImPrependAnchor", {
     uni: { getElementById: (id: string) => id === 'body' ? body : anchor },
     ViewPager2: { OnPageChangeCallback: class {}, SCROLL_STATE_IDLE: 0 },
-  }, ["uni_modules/nuwax-android-view/utssdk/app-android/index.uts"]);
+  }, undefined, ["uni_modules/nuwax-android-view/utssdk/app-android/index.uts"]);
   const cancel = preserve('body', 'anchor');
   return { body, observer, view, cancel, draw: () => listener.onPreDraw(), prepend: (height: number) => contentTop += height };
 }

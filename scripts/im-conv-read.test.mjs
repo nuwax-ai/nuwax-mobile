@@ -130,25 +130,33 @@ test('退页后服务端已读确认保留水位，队列已消费也不能被�
 
 
 test('只有会议邀请卡片的会话也立即报读；隐藏预加载不能清未读', () => {
-  const h = harness();
-  const raw = readFileSync(new URL('../pages/message/components/chat-view.uvue', import.meta.url), 'utf8');
-  function source(start, end) { return raw.slice(raw.indexOf(start), raw.indexOf(end, raw.indexOf(start))); }
-  let active = true;
-  const context = vm.createContext({
-    ...h.api, messages: { value: [{ msgType: 'meeting_invite', seq: 50 }] },
-    convId: { value: 'conv-1' }, isChatActive: () => active,
-    reportedReadSeq: 0, wantedReadSeq: 0, readReportRunning: false, readReportTimer: 0,
-    pullEntryDialog: false, pageVisible: true, setTimeout: () => 1,
+  const { api } = harness();
+  let timers = 0;
+  Object.assign(api, {
+    ref: value => ({ value }),
+    createListDiagnosticPerformance: () => ({}),
+    setTimeout: () => ++timers,
   });
-  const code = source('  function maxSeq():', '  /** 本地未确认行') +
-    source('  function reportReadIfNeeded(', '  // ===== 未读定位') +
-    source('  function reportReadAuto()', '  /** 距底余量阈值');
-  vm.runInContext(stripTypeScriptTypes(code), context);
-  active = false;
-  context.reportReadAuto();
-  assert.equal(h.api.consumeConvReadMark(), null);
-  active = true;
-  context.reportReadAuto();
-  assert.equal(h.api.consumeConvReadMark().readSeq, 50);
-  assert.equal(context.wantedReadSeq, 50);
+  function load(name) {
+    const raw = readFileSync(new URL(`../pages/message/components/${name}.uts`, import.meta.url), 'utf8');
+    vm.runInContext(stripTypeScriptTypes(raw.replace(/^import .*;\s*$/gm, '').replace(/^export class/m, 'class')), api);
+  }
+  load('chat-view-model/read-reporter');
+  load('chat-view-runtime/chat-timeline');
+  const { Reporter, Timeline } = vm.runInContext('({ Reporter: ChatReadReporter, Timeline: ChatTimeline })', api);
+  const session = { pageVisible: false, convId: { value: 'conv-1' } };
+  const reporter = new Reporter(() => session.convId.value, () => session.pageVisible, () => true);
+  const timeline = new Timeline({
+    session, gestures: { pullEntryDialog: true },
+    realtime: { reportReadIfNeeded: seq => reporter.reportReadIfNeeded(seq) },
+  });
+  timeline.messages.value = [{ msgType: 'meeting_invite', seq: 50 }];
+  timeline.reportReadAuto();
+  assert.equal(api.consumeConvReadMark(), null);
+  assert.equal(timers, 0);
+
+  session.pageVisible = true;
+  timeline.reportReadAuto();
+  assert.equal(api.consumeConvReadMark().readSeq, 50);
+  assert.equal(timers, 1);
 });

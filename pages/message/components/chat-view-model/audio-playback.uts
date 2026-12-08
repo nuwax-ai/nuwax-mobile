@@ -1,0 +1,269 @@
+import { type Ref } from "vue";
+import { isAppInBackground } from "@/utils/appLifecycle";
+import { fetchAuthProtectedFileDisplayUrl, isAuthProtectedFileUrl, releaseDisplayImageUrl } from "@/utils/authProtectedFileUrl";
+import { emptyI18nParams, t as translate } from "@/utils/i18n";
+
+function t(key: string): string {
+  return translate(key, emptyI18nParams(), "");
+}
+
+/** 聊天视图实例的语音播放。声波动画由绑定播放 ID 的子组件独立渲染。 */
+export class ChatAudioPlayback {
+  private playingAudioId: Ref<string>;
+  private onDuration: (seconds: number) => void;
+  private isCurrent: () => boolean;
+
+  constructor(playingAudioId: Ref<string>, onDuration: (seconds: number) => void, isCurrent: () => boolean) {
+    this.playingAudioId = playingAudioId;
+    this.onDuration = onDuration;
+    this.isCurrent = isCurrent;
+  }
+
+  private chatAudioCtx: InnerAudioContext | null = null;
+  // #ifdef APP-IOS
+  // iOS 语音播放走 BackgroundAudioManager：真机 A/B 实证 InnerAudioContext 全局
+  // setInnerAudioOption({obeyMuteSwitch:false})（切 .playback 类别）后播放只剩听筒级
+  // 微弱声音（录音残留 playAndRecord/听筒路由，其 configureAudioSession 里
+  // overrideOutputAudioPort 对非 playAndRecord 类别不合法，会话激活/路由不可靠）；
+  // 基线 soloAmbient 有声但锁屏/后台即停。BackgroundAudioManager 实现干净（每次 play 前
+  // .playback+setActive，无 override 破坏链），配合基座已带的 UIBackgroundModes=audio
+  // 锁屏/切后台续播。应用级单例，仅接线一次。
+  // 注意：SDK≤5.24 的离线基座未注册该 API（调用同步抛异常）→ ensureChatBgaCtx 判空回落
+  // InnerAudioContext（有声、无续播），换 ≥5.26 基座后自动启用，无需改代码。
+  private chatBgaCtx: BackgroundAudioManager | null = null;
+  private chatBgaUnavailable = false;
+  // #endif
+  private ensureChatAudioCtx(): InnerAudioContext {
+    const existed = this.chatAudioCtx;
+    if (existed != null) {
+      return existed;
+    }
+    const ctx = uni.createInnerAudioContext();
+    ctx.onEnded(() => {
+      this.playingAudioId.value = "";
+    });
+    ctx.onError((err) => {
+      console.error("[ChatAudio] play failed", err);
+      this.playingAudioId.value = "";
+      uni.showToast({ title: t("Mobile.Message.audioPlayFailed"), icon: "none" });
+    });
+    ctx.onTimeUpdate(() => {
+      if (this.playingAudioId.value.length == 0) {
+        return;
+      }
+      const dur = ctx.duration;
+      if (dur > 0) {
+        this.onDuration(dur);
+      }
+    });
+    this.chatAudioCtx = ctx;
+    return ctx;
+  }
+
+  // #ifdef APP-IOS
+  /** iOS 播放器接线（BackgroundAudioManager 单例，见 this.chatBgaCtx 声明处注释）。
+   * 基座未注册该 API 时返回 null，调用方回落 InnerAudioContext。 */
+  private ensureChatBgaCtx(): BackgroundAudioManager | null {
+    if (this.chatBgaUnavailable) {
+      return null;
+    }
+    const existed = this.chatBgaCtx;
+    if (existed != null) {
+      return existed;
+    }
+    let bga: BackgroundAudioManager;
+    try {
+      bga = uni.getBackgroundAudioManager();
+    } catch (e) {
+      this.chatBgaUnavailable = true;
+      return null;
+    }
+    bga.title = t("Mobile.Message.voiceMsgLockTitle");
+    bga.onEnded(() => {
+      this.playingAudioId.value = "";
+    });
+    bga.onError((err) => {
+      console.error("[ChatAudio] bga play failed", err);
+      this.playingAudioId.value = "";
+      uni.showToast({ title: t("Mobile.Message.audioPlayFailed"), icon: "none" });
+    });
+    bga.onTimeUpdate(() => {
+      if (this.playingAudioId.value.length == 0) {
+        return;
+      }
+      const dur = bga.duration;
+      if (dur > 0) {
+        this.onDuration(dur);
+      }
+    });
+    this.chatBgaCtx = bga;
+    return bga;
+  }
+  // #endif
+
+  /** 停止当前播放（复位到头；播放态收起，声波跳动 timer 随子组件 playing prop 翻转自停）。 */
+  stop(): void {
+    // #ifdef APP-IOS
+    const bga = this.chatBgaCtx;
+    if (bga != null) {
+      bga.stop();
+    } else {
+      const ctx = this.chatAudioCtx;
+      if (ctx != null) {
+        ctx.stop();
+      }
+    }
+    // #endif
+    // #ifndef APP-IOS
+    const ctx = this.chatAudioCtx;
+    if (ctx != null) {
+      ctx.stop();
+    }
+    // #endif
+    this.playingAudioId.value = "";
+  }
+
+  /** 页面卸载销毁（InnerAudioContext 用完必须 destroy 释放资源；iOS BGA 为应用级单例，仅停不销毁）。 */
+  destroy(): void {
+    this.clearHideTimer();
+    // #ifdef APP-IOS
+    const bga = this.chatBgaCtx;
+    if (bga != null) {
+      bga.stop();
+    } else {
+      const ctx = this.chatAudioCtx;
+      if (ctx != null) {
+        ctx.stop();
+        ctx.destroy();
+        this.chatAudioCtx = null;
+      }
+    }
+    // #endif
+    // #ifndef APP-IOS
+    const ctx = this.chatAudioCtx;
+    if (ctx != null) {
+      ctx.stop();
+      ctx.destroy();
+      this.chatAudioCtx = null;
+    }
+    // #endif
+    this.playingAudioId.value = "";
+  }
+
+  /** onHide 停语音判后台延迟复检定时器（见 stopChatAudioOnHideIfNeeded）。 */
+  private stopAudioOnHideTimer = 0;
+
+  /** onHide 停语音前的后台判别：息屏/锁屏/切后台不打断播放（继续播完）；只有进子页
+   *  （应用仍前台）才停。App.onHide 与 Page.onHide 触发先后不稳：先即查一次，不能
+   *  定论再延迟 400ms 复检——届时 App.onHide 已落后台标记则放行续播。 */
+  onHide(): void {
+    if (this.playingAudioId.value.length == 0) {
+      return;
+    }
+    // 已后台：息屏/锁屏/切后台 → 继续播完，不停
+    if (isAppInBackground()) {
+      return;
+    }
+    const playingId = this.playingAudioId.value;
+    if (this.stopAudioOnHideTimer != 0) {
+      clearTimeout(this.stopAudioOnHideTimer);
+    }
+    this.stopAudioOnHideTimer = setTimeout((): void => {
+      this.stopAudioOnHideTimer = 0;
+      // 会话没换（未被手动停/换条）且届时仍前台 = 真导航进子页 → 停（微信同款）
+      if (this.playingAudioId.value == playingId && isAppInBackground() != true) {
+        this.stop();
+      }
+    }, 400);
+  }
+
+  /** 清判后台复检定时器（onUnload 用：销毁后不得再触发 stopChatAudio）。 */
+  private clearHideTimer(): void {
+    if (this.stopAudioOnHideTimer != 0) {
+      clearTimeout(this.stopAudioOnHideTimer);
+      this.stopAudioOnHideTimer = 0;
+    }
+  }
+
+  // 受保护语音地址（/api/f/ 需 Bearer）解析：缓存 + 在途去重，机制同 resolveChatVideo。
+  // iOS InnerAudioContext 裸播受保护地址不带鉴权头必失败（用户真机反馈「语音播放失败」），
+  // 须先换 App tempPath / H5 blob 再喂 src；本地乐观行路径与非保护直链原样透传。
+  private chatAudioResolved = new Map<string, string>();
+  private chatAudioRequests = new Map<string, Promise<string>>();
+
+  private async resolveUrl(url: string): Promise<string> {
+    if (isAuthProtectedFileUrl(url) != true) {
+      return url;
+    }
+    const cached = this.chatAudioResolved.get(url);
+    if (cached != null) {
+      return cached;
+    }
+    const existing = this.chatAudioRequests.get(url);
+    if (existing != null) {
+      return await existing;
+    }
+    const task = fetchAuthProtectedFileDisplayUrl(url);
+    this.chatAudioRequests.set(url, task);
+    try {
+      const resolved = await task;
+      if (!this.isCurrent()) {
+        releaseDisplayImageUrl(resolved);
+        return url;
+      }
+      this.chatAudioResolved.set(url, resolved);
+      return resolved;
+    } finally {
+      this.chatAudioRequests.delete(url);
+    }
+  }
+
+  /** 语音气泡点按：播放/停止（微信同款——再点停止复位，换条从头播；播视频先停视频，音视频互斥）。
+   *  受保护地址先解析（见 resolveChatAudioUrl）：解析期间即显播放态，期间再点同条=停止，
+   *  resolve 回来发现已停/换条则丢弃，不抢播。 */
+  async toggle(msgId: string, audioUrl: string): Promise<void> {
+    if (msgId == this.playingAudioId.value) {
+      this.stop();
+      return;
+    }
+    // #ifndef APP-IOS
+    const ctx = this.ensureChatAudioCtx();
+    ctx.stop();
+    // #endif
+    // #ifdef APP-IOS
+    const bga = this.ensureChatBgaCtx();
+    if (bga != null) {
+      bga.stop();
+    } else {
+      this.ensureChatAudioCtx().stop();
+    }
+    // #endif
+    this.playingAudioId.value = msgId;
+    let src = audioUrl;
+    try {
+      src = await this.resolveUrl(audioUrl);
+    } catch (_e) {
+      console.error(`[ChatAudio] resolve failed url=${audioUrl}`);
+      this.stop();
+      uni.showToast({ title: t("Mobile.Message.audioPlayFailed"), icon: "none" });
+      return;
+    }
+    if (msgId != this.playingAudioId.value || !this.isCurrent()) {
+      return;
+    }
+    // #ifdef APP-IOS
+    if (bga != null) {
+      bga.src = src; // 新 src 设上即自动起播
+      bga.play(); // 同 src 复播兜底（stop 已归零；已在播时 play 幂等）
+    } else {
+      const ctx = this.ensureChatAudioCtx();
+      ctx.src = src;
+      ctx.play();
+    }
+    // #endif
+    // #ifndef APP-IOS
+    ctx.src = src;
+    ctx.play();
+    // #endif
+  }
+}

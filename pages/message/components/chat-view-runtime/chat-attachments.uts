@@ -1,0 +1,414 @@
+import { computed, ref, watch } from "vue";
+import { MediaPermissionResult, ensureAlbumMediaPermission, ensureCameraPermission, guideCameraPermissionSettings, guideImageAlbumPermissionSettings, guideMixAlbumPermissionSettings, isPermissionDeniedError } from "../chat-view-model/media-permissions";
+import { ChatStagedMedia as StagedImage, ensureStagedPathDisplayable } from "@/utils/im/chatStagedMedia";
+import { generateUUID } from "@/utils/common";
+import { enforceUploadSizeLimit } from "@/utils/fileUploader";
+// #ifdef APP-HARMONY
+import { pickHarmonyAlbumMedia } from "@/uni_modules/nuwax-harmony-album-picker";
+// #endif
+import type { ChatViewRuntime } from "./chat-view-runtime";
+import { tCount, t } from "./chat-text";
+
+/** 附件暂存、选择和输入区预览。 */
+export class ChatAttachments {
+  private readonly view: ChatViewRuntime;
+
+  constructor(view: ChatViewRuntime) {
+    this.view = view;
+  }
+
+  // 待发图片暂存条（选图后不立即发，点发送时与文案合并 rich_text / 单图直发 image）
+  readonly stagedImages = ref<StagedImage[]>([]);
+
+  /** 暂存图片张数上限（含已暂存量，与既有相册多选 count 同值）。 */
+  readonly STAGED_IMAGE_MAX = 9;
+
+  /** H5 桌面端粘贴图片入暂存条（与选图/拍照同构，可与文案合并 rich_text 发送）。 */
+  pushClipboardStagedImage(path: string): boolean {
+    if (path.length == 0 || this.stagedImages.value.length >= this.STAGED_IMAGE_MAX) {
+      return false;
+    }
+    const staged = new StagedImage();
+    staged.id = generateUUID();
+    staged.localPath = path;
+    this.stagedImages.value.push(staged);
+    return true;
+  }
+
+  /** 暂存条删除单张（按 id 过滤重建数组，响应式安全）。 */
+  removeStagedImage(id: string): void {
+    const kept = [] as StagedImage[];
+    for (let i = 0; i < this.stagedImages.value.length; i++) {
+      if (this.stagedImages.value[i].id != id) {
+        kept.push(this.stagedImages.value[i]);
+      }
+    }
+    this.stagedImages.value = kept;
+  }
+
+  // ===== 暂存条行宽实测写回（chat-upload-image / shared-home-tools 同款配方）=====
+  // App 原生端内容 flex 行会被压成视口宽：scroll-view 开了横向却 0 滚动余量，
+  // flex-shrink:0 的缩略图溢出行盒被裁掉（滚不动的根因）。逐项实测总宽，
+  // 超宽时显式写回行宽内联样式制造滚动余量；未超宽走自然布局（0 = 不写 width）。
+  private readonly stagedRowWidthPx = ref<number>(0);
+
+  readonly stagedRowStyle = computed((): UTSJSONObject => {
+    const style = new UTSJSONObject();
+    if (this.stagedRowWidthPx.value > 0) {
+      style["width"] = `${this.stagedRowWidthPx.value}px`;
+    }
+    return style;
+  });
+
+  /** 缩略图逐项实测（含 margin-right 8px 与行左右 padding 2px，已 px 化），总宽超滚动视口才写回行宽。 */
+  private measureStagedRow(attempt: number): void {
+    const query = uni.createSelectorQuery();
+    query.select(".chat-staged__scroll").boundingClientRect();
+    query.selectAll(".chat-staged__item").boundingClientRect();
+    query.exec((results: Array<any>) => {
+      const ready = results.length >= 2 && results[0] != null && results[1] != null && Array.isArray(results[1]);
+      if (ready != true) {
+        if (attempt < 2) setTimeout((): void => this.measureStagedRow(attempt + 1), 180);
+        return;
+      }
+      const viewport = results[0] as NodeInfo;
+      const boxes = results[1] as NodeInfo[];
+      const viewportWidth = viewport.width != null ? parseFloat(`${viewport.width}`) : 0;
+      let contentWidth = 0;
+      for (let i = 0; i < boxes.length; i++) {
+        const box = boxes[i];
+        contentWidth += box.width != null ? parseFloat(`${box.width}`) : 0;
+      }
+      contentWidth += boxes.length * 8;
+      contentWidth += 2 + 2;
+      this.stagedRowWidthPx.value = contentWidth > viewportWidth + 1
+        ? Math.ceil(contentWidth) + 2
+        : 0;
+    });
+  }
+
+  // 暂存增删即重量（盒宽固定，上传状态不影响宽度）；v-if 首现也由 0→n 驱动，延迟等渲染
+  watchStagedMedia(): void {
+    watch((): number => this.stagedImages.value.length, (_count: number) => {
+      setTimeout((): void => this.measureStagedRow(0), 120);
+    });
+  }
+
+  /** 暂存缩略图点击：系统查看器预览（可滑到其余暂存张，微信同款）。 */
+  handleStagedImageTap(current: string): void {
+    if (this.view.gestures.pageTapSwallowed()) {
+      return;
+    }
+    const urls = [] as string[];
+    for (let i = 0; i < this.stagedImages.value.length; i++) {
+      const media = this.stagedImages.value[i];
+      if (media.kind == "video") {
+        if (media.localPath == current) {
+          this.view.media.stopChatAudio();
+          this.view.media.pauseChatVideos();
+          uni.navigateTo({ url: `/subpackages/pages/im-video-preview/im-video-preview?src=${encodeURIComponent(current)}` });
+          return;
+        }
+      } else {
+        urls.push(media.localPath);
+      }
+    }
+    if (urls.length > 0) uni.previewImage({ urls, current });
+  }
+
+  // #ifdef APP-HARMONY
+  /**
+   * 选择器返回的本地路径逐个转成「可展示路径」。
+   *
+   * ★鸿蒙相册插件落盘名 = 媒体库 URI 末段（未解码），磁盘文件带 `%E5%B9%B4` 这类
+   * 字面量：文件读得到，但 <image>/预览解码 %XX 后找不到文件（2026-11-09 真机实证
+   * @error + 预览打不开）。ensureStagedPathDisplayable 解码后复制一份安全名副本，
+   * 缩略图/预览/上传统一用副本路径。非编码路径（绝大多数）零开销直返。
+   */
+  private async toDisplayableStagedPaths(paths: string[]): Promise<string[]> {
+    const out: string[] = [];
+    for (let i = 0; i < paths.length; i++) {
+      out.push(await ensureStagedPathDisplayable(paths[i]));
+    }
+    return out;
+  }
+
+  // #endif
+  /** 入队（路径已可展示）。 */
+  private enqueueStagedMedia(paths: string[], isVideos: boolean[], room: number, posters: string[]): void {
+    let stagedCount = 0;
+    let overflow = 0;
+    for (let i = 0; i < paths.length; i++) {
+      const path = paths[i];
+      if (path.length == 0) {
+        continue;
+      }
+      if (stagedCount < room && this.stagedImages.value.length < this.STAGED_IMAGE_MAX) {
+        const staged = new StagedImage();
+        staged.id = generateUUID();
+        staged.localPath = path;
+        staged.kind = isVideos[i] == true ? "video" : "image";
+        staged.poster = i < posters.length ? posters[i] : "";
+        this.stagedImages.value.push(staged);
+        stagedCount++;
+      } else {
+        overflow++;
+      }
+    }
+    if (overflow > 0) {
+      uni.showToast({
+        title: tCount("Mobile.Chat.mediaMaxSelect", this.STAGED_IMAGE_MAX),
+        icon: "none",
+      });
+    }
+  }
+
+  /**
+   * 相册选择结果入链（uni.chooseMedia 与鸿蒙 nuwax-harmony-album-picker 的共用出口）：
+   * 图/视频均只进入暂存条，点击发送后才上传。类型独立于本地路径保留，
+   * Android content 路径与鸿蒙媒体库 URI 的末段可能无扩展名。
+   * paths 与 isVideos 等长一一对应，混选共用暂存上限。
+   */
+  private stagePickedAlbumFiles(paths: string[], isVideos: boolean[], room: number, posters: string[] = [] as string[]): void {
+    // #ifdef APP-HARMONY
+    // 鸿蒙：相册插件落盘名是 URL 编码的媒体库 URI 末段，<image>/预览解码 %XX 后找不到文件，
+    // 入队前先换成解码后的安全名副本（见 ensureStagedPathDisplayable）
+    this.toDisplayableStagedPaths(paths).then((displayPaths: string[]): void => {
+      this.enqueueStagedMedia(displayPaths, isVideos, room, posters);
+    });
+    return;
+    // #endif
+    // #ifndef APP-HARMONY
+    // 其它端：临时路径不含 %XX，保持同步入队时序
+    this.enqueueStagedMedia(paths, isVideos, room, posters);
+    // #endif
+  }
+
+  /**
+   * 相册 / 拍摄（图片键 action sheet）：拍摄走 chooseImage 仅出图；
+   * 相册（安卓/iOS/小程序）走 chooseMedia 图+视频混选；鸿蒙走 nuwax-harmony-album-picker
+   * 直开系统相册选择器——运行时 chooseMedia 对混选 mediaType 无视 sourceType，会先弹
+   * 自家「拍摄/从相册选择」sheet 与本处二选一弹窗叠成双层——图片和视频均先入暂存条，
+   * 可与输入框文案合并 rich_text，形态判定见 dispatchStagedSend。
+   * 相册/相机权限先于 choose* 显式申请（首次被拒后运行时不再代弹授权框，
+   * 此后每次点击都静默失败）；
+   * Android13+ 混选须同时申请 READ_MEDIA_IMAGES + READ_MEDIA_VIDEO（见 mix 分支）。
+   * ★本函数须定义在上方权限 helpers、queueMediaRow 与 stagePickedAlbumFiles
+   * 之后（UTS 先声明后使用）。
+   */
+  handlePickImage(source: string): void {
+    // 被禁言：不许选图/拍视频（选完暂存也发不出去；统一在入口拦，比让用户白选好）
+    if (this.view.composer.rejectIfMuted()) {
+      return;
+    }
+    const sourceTypes =
+      source == "camera"
+        ? (["camera"] as ("album" | "camera")[])
+        : (["album"] as ("album" | "camera")[]);
+    const room = this.STAGED_IMAGE_MAX - this.stagedImages.value.length;
+    if (room <= 0) {
+      uni.showToast({ title: tCount("Mobile.Chat.mediaMaxSelect", this.STAGED_IMAGE_MAX), icon: "none" });
+      return;
+    }
+    const isCamera = source == "camera";
+    const ensureTask = isCamera
+      ? ensureCameraPermission()
+      : ensureAlbumMediaPermission("mix");
+    ensureTask.then((result: MediaPermissionResult) => {
+      if (result.granted != true) {
+        // 永久拒绝：弹窗引导去系统设置；临时拒绝：静默返回（下次点击重申请，系统会再弹窗）
+        if (result.deniedForever == true) {
+          if (isCamera) {
+            guideCameraPermissionSettings();
+          } else {
+            guideMixAlbumPermissionSettings();
+          }
+        }
+        return;
+      }
+      // ===== 相册：鸿蒙走自研插件直开系统相册选择器；安卓/iOS/小程序走 chooseMedia 图+视频混选 =====
+      // #ifdef APP-HARMONY
+      if (isCamera != true) {
+        pickHarmonyAlbumMedia(
+          room,
+          (paths: string[], isVideos: boolean[], posters: string[]): void => {
+            this.stagePickedAlbumFiles(paths, isVideos, room, posters);
+          },
+          (_code: string, _message: string): void => {
+            // 取消/失败均静默（对齐 chooseMedia fail 的非权限路径；
+            // 系统相册选择器为安全控件，无权限被拒场景）
+          },
+        );
+        return;
+      }
+      // #endif
+      // #ifdef APP-ANDROID || APP-IOS || MP-WEIXIN
+      if (isCamera != true) {
+        uni.chooseMedia({
+          sourceType: ["album"],
+          mediaType: ["image", "video"],
+          count: room,
+          success: (res) => {
+            const files = res.tempFiles;
+            if (files == null) {
+              return;
+            }
+            if (files.length == 0) {
+              // iOS chooseMedia 对个别老视频（相册可正常播放）导出失败时仍报 success
+              // 且 tempFiles 为空——PhotoKit loadFileRepresentation 对部分旧资产的已知
+              // 行为（2026-10-15 真机实测：完整播放一次后仍为空，非 iCloud 未下载）；
+              // 非用户取消——取消走 fail 1101001：显式提示 + 指引复制资产后重选
+              uni.showToast({ title: t("Mobile.Chat.albumImportEmpty"), icon: "none" });
+              return;
+            }
+            const paths = [] as string[];
+            const isVideos = [] as boolean[];
+            const posters = [] as string[];
+            for (let i = 0; i < files.length; i++) {
+              const f = files[i];
+              if (f == null || f.tempFilePath == null || `${f.tempFilePath}`.length == 0) {
+                continue;
+              }
+              paths.push(`${f.tempFilePath}`);
+              isVideos.push(f.fileType == "video");
+              posters.push(f.thumbTempFilePath != null ? `${f.thumbTempFilePath}` : "");
+            }
+            this.stagePickedAlbumFiles(paths, isVideos, room, posters);
+          },
+          fail: (err) => {
+            // 权限被拒（errCode 1101005）：引导去系统设置；用户取消（1101001）与其他失败保持静默
+            const message = err.errMsg != null ? err.errMsg : "";
+            if (err.errCode == 1101005 || isPermissionDeniedError(message)) {
+              guideMixAlbumPermissionSettings();
+            }
+          },
+        });
+        return;
+      }
+      // #endif
+      // chooseImage：拍摄（全平台）+ H5 相册（uni-app x web 无 chooseMedia，维持纯图片）。
+      // 路径读取与 conversation-input 同款：tempFilePaths 优先、tempFiles.path 兜底。
+      uni.chooseImage({
+        sourceType: sourceTypes,
+        sizeType: ["compressed"],
+        count: isCamera ? 1 : room,
+        success: (res) => {
+          const pathList = [] as string[];
+          const pathsFromApi = res.tempFilePaths;
+          if (pathsFromApi != null) {
+            for (let pi = 0; pi < pathsFromApi.length; pi++) {
+              const p = pathsFromApi[pi];
+              if (p != null && `${p}`.length > 0) {
+                pathList.push(`${p}`);
+              }
+            }
+          }
+          const tempFiles = res.tempFiles;
+          if (pathList.length == 0 && tempFiles != null) {
+            for (let fi = 0; fi < tempFiles.length; fi++) {
+              const f = tempFiles[fi];
+              if (f != null && f.path != null && `${f.path}`.length > 0) {
+                pathList.push(`${f.path}`);
+              }
+            }
+          }
+          // 拍摄产物若是媒体库 URI（file://media/…），不再在业务侧改编排：localSendPreviewOf
+          // 对它返回空（ArkUI <image> 渲染不出），确认行改用并行的远端 temp 起手，见
+          // sendMediaWithRow 的 earlyImageTask。不在插件侧落副本是为了免重打自定义基座。
+          // 逐张入暂存条（点发送时与文案合并 rich_text / 单图直发 image）
+          for (let i = 0; i < pathList.length && i < room; i++) {
+            const staged = new StagedImage();
+            staged.id = generateUUID();
+            staged.localPath = pathList[i];
+            this.stagedImages.value.push(staged);
+          }
+          if (pathList.length > room) {
+            uni.showToast({
+              title: tCount("Mobile.Chat.mediaMaxSelect", this.STAGED_IMAGE_MAX),
+              icon: "none",
+            });
+          }
+        },
+        fail: (err) => {
+          // 权限被拒：引导去系统设置；用户取消与其他失败保持静默（原行为）
+          const message = err.errMsg != null ? err.errMsg : "";
+          if (isPermissionDeniedError(message)) {
+            if (isCamera) {
+              guideCameraPermissionSettings();
+            } else {
+              guideImageAlbumPermissionSettings();
+            }
+          }
+        },
+      });
+    });
+  }
+
+  /**
+   * 图片键（主坞/长文页工具栏）：飞书式二选一——拍摄或从相册选择
+   * （相册支持图+视频混选，见 handlePickImage；加号面板只剩文件入口，
+   * 相册与拍摄的唯一入口在此）。
+   * ★须定义在 handlePickImage 之后（UTS→Kotlin 先用后定义会报「找不到名称」）。
+   */
+  handleImageToolTap(): void {
+    if (this.view.gestures.pageTapSwallowed()) {
+      return;
+    }
+    if (this.view.composer.panelMode.value.length > 0) {
+      this.view.composer.panelMode.value = "";
+    }
+    uni.hideKeyboard({ complete: () => {} });
+    uni.showActionSheet({
+      itemList: [t("Mobile.Chat.takePhoto"), t("Mobile.Chat.album")],
+      cancelText: t("Mobile.Common.cancel"),
+      success: (res) => {
+        this.handlePickImage(res.tapIndex == 0 ? "camera" : "album");
+      },
+    });
+  }
+
+  /**
+   * 文件入口（加号面板）：全端走 uni.chooseFile。iOS 旧结论「无 Swift 实现、走
+   * nuwax-ios-file-picker 插件」已被 5.26 基座实测推翻（agent-detail 同款调用上传成功）；
+   * 且 iOS uploadFile 只认 chooseFile 返回的托管路径，插件物化的裸 /tmp 绝对路径会被
+   * 判 Illegal file——选中即用，勿再加工路径。选中文件按文件链路逐个上传发送。
+   * ★须定义在 queueMediaRow 之后（UTS→Kotlin 先用后定义会报「找不到名称」）。
+   */
+  handlePickFile(): void {
+    // #ifdef H5 || WEB || APP-ANDROID || APP-HARMONY || APP-IOS
+    uni.chooseFile({
+      type: "file",
+      count: 5,
+      success: (res) => {
+        const tempFiles = res.tempFiles;
+        if (tempFiles == null) {
+          return;
+        }
+        for (let i = 0; i < tempFiles.length; i++) {
+          const f = tempFiles[i];
+          if (f == null || f.path == null || `${f.path}`.length == 0) {
+            continue;
+          }
+          let resolvedName = "";
+          if (f.name != null && `${f.name}`.length > 0) {
+            resolvedName = `${f.name}`;
+          } else {
+            const pathParts = `${f.path}`.split("/");
+            if (pathParts.length > 0) {
+              resolvedName = pathParts[pathParts.length - 1];
+            }
+          }
+          // ChooseFileTempFile.size（B）；异常平台给 0 时闸门 fail-open 放行
+          if (!enforceUploadSizeLimit(resolvedName, f.size)) {
+            continue;
+          }
+          this.view.delivery.queueMediaRow(`${f.path}`, resolvedName, false);
+        }
+      },
+      fail: (_err) => {
+        // 用户取消选择：无需提示
+      },
+    });
+    // #endif
+  }
+}

@@ -1,37 +1,43 @@
-import { readFileSync } from "node:fs";
-import { transformSync } from "esbuild";
 import { describe, expect, it, vi } from "vitest";
+import { chatTimelineImports, loadUtsClass } from "./runtimeHarness";
 
-// 执行页面中的真实处理函数，隔离 uni/UI 副作用；不复制合并算法。
-const source = readFileSync("pages/message/chat.uvue", "utf8");
-function functionSource(name: string): string {
-  const start = source.indexOf(`  function ${name}(`);
-  if (start < 0) throw new Error(`Missing ${name}`);
-  const end = source.indexOf("\n  }", start);
-  return source.slice(start, end + 4);
-}
 function fixture() {
-  const messages = { value: [{ msgId: "old", convId: "a", seq: 1, clientMsgId: "", local: false, revisionAt: 0, revoked: false }] };
+  const initial = { msgId: "old", convId: "a", seq: 1, clientMsgId: "", local: false, revisionAt: 0, revoked: false };
   const reportReadIfNeeded = vi.fn();
-  const resolveRowMedia = vi.fn();
+  const scheduleChatMediaRefresh = vi.fn();
   const scheduleReadRefresh = vi.fn();
   const scrollToBottom = vi.fn();
-  const scope = {
-    messages, convId: { value: "a" }, reportReadIfNeeded, resolveRowMedia,
-    scheduleReadRefresh, scrollToBottom,
-    readString: (obj: any, key: string) => `${obj[key] ?? ""}`,
-    readNumber: (obj: any, key: string, fallback: number) => Number(obj[key] ?? fallback),
-    readMsgRow: (obj: any) => ({ clientMsgId: "", local: false, revisionAt: Math.max(obj.editTime ?? 0, obj.revokeTime ?? 0), revoked: obj.msgStatus == 2, ...obj }),
-    maxSeq: () => messages.value[messages.value.length - 1]?.seq ?? 0,
-    isMine: () => false,
-    isChatActive: () => true,
-    isChatCurrent: () => true,
+  const record = loadUtsClass("pages/message/components/chat-view-model/message-record.uts", "({ readString, readNumber, msgRowPosKey })", {});
+  const { IM_AGENT_STATUS_PROCESSING } = loadUtsClass("utils/im/imAgentStatus.uts", "({ IM_AGENT_STATUS_PROCESSING })", {});
+  const imports = {
+    ...chatTimelineImports, ...record, IM_AGENT_STATUS_PROCESSING,
+    createListDiagnosticPerformance: () => ({}),
+    parseAgentStatusDetail: () => [], mergeAgentStatusItems: () => null,
+    ChatReadReporter: class {},
   };
-  const code = transformSync([
-    "mergeSyncedMessages", "handleImMessagesSynced", "insertMessageBySeq", "handleImMessageReceived",
-  ].map(functionSource).join("\n"), { loader: "ts" }).code;
-  const handlers = new Function(...Object.keys(scope), `${code}; return { handleImMessagesSynced, handleImMessageReceived };`)(...Object.values(scope));
-  return { ...scope, ...handlers };
+  const Timeline = loadUtsClass("pages/message/components/chat-view-runtime/chat-timeline.uts", "ChatTimeline", imports, "APP-ANDROID");
+  const Realtime = loadUtsClass("pages/message/components/chat-view-runtime/chat-realtime.uts", "ChatRealtime", imports, "APP-ANDROID");
+  const view = {
+    timeline: null as any, realtime: null as any, gestures: { pullEntryDialog: false },
+    session: { convId: { value: "a" }, isChatActive: () => true, isChatCurrent: () => true, isAgentP2p: { value: false }, chatUiTimerCount: () => 0 },
+    media: { scheduleChatMediaRefresh },
+    presentation: {
+      isMine: () => false,
+      readMsgRow: (obj: any) => ({ clientMsgId: "", senderId: "peer", local: false, revisionAt: Math.max(obj.editTime ?? 0, obj.revokeTime ?? 0), revoked: obj.msgStatus === 2, ...obj }),
+    },
+  };
+  view.timeline = new Timeline(view);
+  view.timeline.messages.value = [initial];
+  view.timeline.scrollToBottom = scrollToBottom;
+  view.timeline.scheduleJumpLatestCheck = vi.fn();
+  view.realtime = new Realtime(view);
+  view.realtime.reportReadIfNeeded = reportReadIfNeeded;
+  view.realtime.scheduleReadRefresh = scheduleReadRefresh;
+  view.realtime.recomputeAgentP2pMarks = vi.fn();
+  return {
+    messages: view.timeline.messages, reportReadIfNeeded, scheduleChatMediaRefresh, scheduleReadRefresh, scrollToBottom,
+    handleImMessagesSynced: view.realtime.onImMessagesSynced, handleImMessageReceived: view.realtime.onImMessageReceived,
+  };
 }
 const record = (seq: number, convId = "a") => ({ msgId: `m${seq}`, convId, seq });
 
@@ -44,12 +50,12 @@ describe("IM recovery batch side effects", () => {
     expect(f.messages.value.map((m: any) => m.seq)).toEqual(Array.from({ length: 101 }, (_, i) => i + 1));
     expect(f.reportReadIfNeeded.mock.calls).toEqual([[101]]);
     expect(f.scheduleReadRefresh).toHaveBeenCalledTimes(1);
-    expect(f.resolveRowMedia).toHaveBeenCalledTimes(100);
+    expect(f.scheduleChatMediaRefresh).toHaveBeenCalledTimes(1);
     expect(f.scrollToBottom).not.toHaveBeenCalled();
     f.handleImMessagesSynced({ records });
     expect(f.reportReadIfNeeded).toHaveBeenCalledTimes(1);
     expect(f.scheduleReadRefresh).toHaveBeenCalledTimes(1);
-    expect(f.resolveRowMedia).toHaveBeenCalledTimes(100);
+    expect(f.scheduleChatMediaRefresh).toHaveBeenCalledTimes(1);
   });
   it("filters other conversations and duplicate/empty IDs within a batch", () => {
     const f = fixture();

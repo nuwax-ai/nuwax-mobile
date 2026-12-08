@@ -165,6 +165,16 @@ describe('Harmony LiveKit room', () => {
     expect(post).toHaveBeenCalledWith(expect.objectContaining({ type: 'message', message: expect.objectContaining({ self: true }) }));
   });
 
+  it('mutes remote playback without changing the local microphone', async () => {
+    const { media, room, render } = connection();
+    await waitForOperations();
+    media.dispatch({ id: 1, type: 'remoteAudio', on: true });
+    expect(render).toHaveBeenLastCalledWith(expect.any(Array), undefined, expect.any(Array), undefined, true);
+    expect(room.localParticipant.setMicrophoneEnabled).not.toHaveBeenCalled();
+    media.dispatch({ id: 1, type: 'remoteAudio', on: false });
+    expect(render).toHaveBeenLastCalledWith(expect.any(Array), undefined, expect.any(Array), undefined, false);
+  });
+
   it('checks microphone and camera publication rights before opening local tracks', async () => {
     const { media, room, post } = connection();
     await waitForOperations();
@@ -271,7 +281,7 @@ describe('Harmony LiveKit room', () => {
     room.remoteParticipants.set(participant.identity, participant);
     room.metadata = JSON.stringify({ shareHolder: participant.identity });
     room.emit(RoomEvent.TrackSubscribed);
-    expect(render).toHaveBeenLastCalledWith([{ participant, track: camera }], { participant, track: screen }, [voice], undefined);
+    expect(render).toHaveBeenLastCalledWith([{ participant, track: camera }], { participant, track: screen }, [voice], undefined, false);
     room.emit(RoomEvent.DataReceived,
       new TextEncoder().encode(JSON.stringify({ text: '弹幕', name: '假名', identity: 'fake' })),
       participant, undefined, 'danmaku');
@@ -280,7 +290,7 @@ describe('Harmony LiveKit room', () => {
     }) }));
     room.metadata = '{}';
     room.emit(RoomEvent.RoomMetadataChanged);
-    expect(render).toHaveBeenLastCalledWith([{ participant, track: camera }], undefined, [voice], undefined);
+    expect(render).toHaveBeenLastCalledWith([{ participant, track: camera }], undefined, [voice], undefined, false);
   });
 
   it('waits for both ownership and publication permission before capture, then stops on takeover', async () => {

@@ -135,6 +135,7 @@
   import MineContent from "@/pages/mine/mine-content.uvue";
   import { mainTabActivePath, mainTabEdition, mainTabPageVisible, setMainTabEdition, stageTaskChatHostActive, syncMainTabLocation, visibleMainTabPaths } from "@/utils/mainTabNavigation";
   import { createImWorkSampler } from "@/utils/diagnostics/imWork";
+  import { pullChatWarmupPaused } from "@/utils/im/chatFlushPressure";
   // #ifdef APP
   import { recordDiagnosticTabShow } from "@/utils/diagnostics/index";
   // #endif
@@ -908,6 +909,33 @@
     if (durationMs <= 0) scheduleClearShellTransform();
   }
 
+  function unloadPreparedChat(): void {
+    if (pullChatInitTimer != 0) clearTimeout(pullChatInitTimer);
+    if (pullChatLayoutTimer != 0) clearTimeout(pullChatLayoutTimer);
+    pullChatInitTimer = 0;
+    pullChatLayoutTimer = 0;
+    // #ifdef APP-ANDROID
+    pullChatLayoutPending = false;
+    // #endif
+    const proxy = pullChatRef.value as ComponentPublicInstance | null;
+    if (proxy != null) {
+      hidePreparedChat();
+      proxy.$callMethod("onPageUnload");
+    }
+    pullChatShown = false;
+  }
+
+  function releasePausedPullChat(): void {
+    if (!pullChatWarmupPaused.value || !pullChatPrepared.value || pullChatActive.value ||
+        stageAnimating || pullGestureActive || closeGestureActive) return;
+    unloadPreparedChat();
+    pullChatPrepared.value = false;
+    pullChatOptions = null;
+    stageChatEl = null;
+  }
+
+  watch((): boolean => pullChatWarmupPaused.value, (): void => { releasePausedPullChat(); });
+
   function resetPullStage(animated: boolean): void {
     clearStageAnimationTimer();
     stageAnimating = animated;
@@ -959,9 +987,11 @@
         // #ifndef APP-HARMONY
         clearShellTransform();
         // #endif
+        releasePausedPullChat();
       }, STAGE_DURATION_MS);
     } else {
       stageAnimating = false;
+      releasePausedPullChat();
     }
   }
 
@@ -1024,7 +1054,12 @@
   }
 
   function handlePullGestureStart(): void {
-    if (!pullChatPrepared.value || pullChatActive.value || stageAnimating || activeIndex.value != 0) return;
+    if (pullChatActive.value || stageAnimating || activeIndex.value != 0) return;
+    if (!pullChatPrepared.value) {
+      pullGestureActive = pullChatWarmupPaused.value && pullChatUrl.length > 0;
+      pullReachedTrigger = false;
+      return;
+    }
     // #ifdef APP-ANDROID
     if (pullChatLayoutPending && pullChatLayoutTimer == 0) {
       pullChatLayoutPending = false;
@@ -1050,6 +1085,10 @@
 
   function handlePullGestureMove(distance: number): void {
     if (!pullGestureActive || stageAnimating) return;
+    if (!pullChatPrepared.value) {
+      if (distance >= PULL_TRIGGER_PX) pullReachedTrigger = true;
+      return;
+    }
     applyPullFrame(distance);
   }
 
@@ -1062,6 +1101,11 @@
       distance >= PULL_TRIGGER_PX ||
       (distance >= PULL_FAST_MIN_PX && velocity >= PULL_FAST_VELOCITY)
     );
+    if (!pullChatPrepared.value) {
+      pullGestureActive = false;
+      if (shouldCommit) uni.navigateTo({ url: pullChatUrl.replace(/&pullEntry=1$/, "") });
+      return;
+    }
     if (shouldCommit) {
       firePullHaptic();
       commitPullStage();
@@ -1072,6 +1116,10 @@
 
   function handlePullGestureCancel(): void {
     if (!pullGestureActive || stageAnimating) return;
+    if (!pullChatPrepared.value) {
+      pullGestureActive = false;
+      return;
+    }
     resetPullStage(true);
   }
 
@@ -1620,24 +1668,12 @@
     // #endif
   }
 
-  function unloadPreparedChat(): void {
-    if (pullChatInitTimer != 0) clearTimeout(pullChatInitTimer);
-    if (pullChatLayoutTimer != 0) clearTimeout(pullChatLayoutTimer);
-    pullChatInitTimer = 0;
-    pullChatLayoutTimer = 0;
-    // #ifdef APP-ANDROID
-    pullChatLayoutPending = false;
-    // #endif
-    const proxy = pullChatRef.value as ComponentPublicInstance | null;
-    if (proxy != null) {
-      hidePreparedChat();
-      proxy.$callMethod("onPageUnload");
-    }
-    pullChatShown = false;
-  }
-
   function preparePullChat(url: string): void {
     if (url.length == 0) return;
+    if (pullChatWarmupPaused.value) {
+      pullChatUrl = url;
+      return;
+    }
     if (url == pullChatUrl) {
       samplePullChatReuse("reuse", 0, pullChatKey.value, 0);
       return;

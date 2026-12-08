@@ -93,6 +93,36 @@ it("keeps local chat pressure observation active without logging consent", async
   expect(fixture.record).not.toHaveBeenCalled();
 });
 
+it("observes two independent history window flushes and ignores duplicate or hidden work", async () => {
+  vi.resetModules();
+  const { observeChatFlush, pullChatWarmupPaused } = await import("@/utils/im/chatFlushPressure.uts");
+  const onFlush = vi.fn(observeChatFlush);
+  const list = createListDiagnosticPerformance("/pages/message/chat", onFlush);
+  fixture.enabled = false;
+  list.start();
+  list.setStage("visible");
+  list.observeWindowFlush(now);
+  list.observeWindowFlush(now + 1);
+  now += 730;
+  await Promise.resolve();
+  expect(onFlush).toHaveBeenCalledTimes(1);
+  expect(pullChatWarmupPaused.value).toBe(false);
+
+  list.observeWindowFlush(now);
+  list.setStage("hidden");
+  now += 730;
+  await Promise.resolve();
+  expect(onFlush).toHaveBeenCalledTimes(1);
+  expect(pullChatWarmupPaused.value).toBe(false);
+
+  list.setStage("visible");
+  list.observeWindowFlush(now);
+  now += 730;
+  await Promise.resolve();
+  expect(onFlush).toHaveBeenCalledTimes(2);
+  expect(pullChatWarmupPaused.value).toBe(true);
+});
+
 it("pauses warmup only after two consecutive independent slow flushes in the same foreground", async () => {
   vi.resetModules();
   const { observeChatFlush, pullChatWarmupPaused } = await import("@/utils/im/chatFlushPressure.uts");

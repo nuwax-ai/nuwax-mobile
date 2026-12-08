@@ -46,3 +46,35 @@ it('opens uncached chats at the latest page', async () => {
   expect(f.history).toHaveBeenCalledWith(0);
   expect(f.bottom).toHaveBeenCalledOnce();
 });
+
+it('keeps the live history window bounded and tracks only actual window updates', () => {
+  const observeWindowFlush = vi.fn();
+  const Timeline = loadUtsClass('pages/message/components/chat-view-runtime/chat-timeline.uts', 'ChatTimeline', {
+    ...chatTimelineImports,
+    createListDiagnosticPerformance: () => ({ observeWindowFlush }),
+    pullChatWarmupPaused: { value: false },
+    setTimeout: vi.fn(() => 1),
+  }, 'APP-HARMONY');
+  const timeline = new Timeline({
+    session: { isChatActive: () => true },
+    media: { refreshChatWindowMedia: vi.fn() },
+  });
+  timeline.messages.value = Array.from({ length: 1000 }, (_, index) => ({
+    msgId: String(index + 1), msgType: 'text', status: 1, bodyText: 'hello', replyId: '',
+    imageUrl: '', imageAtts: [], linkAtts: [], audioUrl: '', videoUrl: '',
+  }));
+  const visible = () => timeline.chatRows.value.entries.flatMap((entry: { rows: { msgId: string }[] }) => entry.rows);
+  timeline.putChatAnchorInWindow('chat-bottom');
+  expect(visible().at(-1)?.msgId).toBe('1000');
+  expect(visible().length).toBeLessThan(40);
+  expect(observeWindowFlush).toHaveBeenCalledTimes(1);
+
+  timeline.updateChatWindow();
+  expect(observeWindowFlush).toHaveBeenCalledTimes(1);
+
+  timeline.putChatAnchorInWindow('msg-1');
+  expect(visible()[0]?.msgId).toBe('1');
+  expect(visible().length).toBeLessThan(40);
+  expect(timeline.chatRows.value.count).toBe(1000);
+  expect(observeWindowFlush).toHaveBeenCalledTimes(2);
+});

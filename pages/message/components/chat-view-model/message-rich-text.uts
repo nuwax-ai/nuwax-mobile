@@ -1,0 +1,598 @@
+import { findCjkAutolinkBoundary, isCjkTextCharacter } from "@/utils/markdownAutolink.uts";
+import { unescapeMarkdownEscapes } from "@/utils/markdown.uts";
+import { ImMember, ImMsgRow, ImRichLine, ImSeg, MENTION_ALL_TOKEN } from "./message-types";
+
+// ===== 富文本渲染模型（PC 端 Markdown 存储格式的移动端渲染，嵌套 text 分段） =====
+
+/** token 是否命中已知成员昵称（提及高亮判定；成员列表未加载则恒 false）。 */
+function isKnownMentionToken(token: string, members: ImMember[]): boolean {
+  const all = members;
+  for (let i = 0; i < all.length; i++) {
+    if (all[i].token == token) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function pushSeg(out: ImSeg[], text: string, bold: boolean, italic: boolean, strike: boolean, underline: boolean, code: boolean, mention: boolean): void {
+  if (text.length == 0) {
+    return;
+  }
+  const seg = new ImSeg();
+  seg.text = text;
+  seg.bold = bold;
+  seg.italic = italic;
+  seg.strike = strike;
+  seg.underline = underline;
+  seg.code = code;
+  seg.mention = mention;
+  out.push(seg);
+}
+
+/**
+ * 行内 Markdown 标记解析（**粗** / *斜* / ~~删~~ / `码` / <u>下划</u>）。
+ * 取最早出现且能闭合的标记对，前缀按当前样式入列、内部递归（可嵌套）、余下续扫；
+ * 找不到完整标记对时整段按当前样式入列——与纯文本渲染结果一致，无副作用。
+ */
+function parseInline(text: string, bold: boolean, italic: boolean, strike: boolean, underline: boolean, code: boolean, out: ImSeg[]): void {
+  if (text.length == 0) {
+    return;
+  }
+  // 各标记 [open, close]，同位置时长标记（**）优先
+  const opens: string[] = ["**", "*", "~~", "`", "<u>"];
+  const closes: string[] = ["**", "*", "~~", "`", "</u>"];
+  let bestAt = -1;
+  let bestIdx = -1;
+  for (let i = 0; i < opens.length; i++) {
+    const at = text.indexOf(opens[i]);
+    if (at >= 0 && (bestAt < 0 || at < bestAt)) {
+      bestAt = at;
+      bestIdx = i;
+    } else if (at >= 0 && at == bestAt && opens[i].length > opens[bestIdx].length) {
+      // 同一起始位置：** 应压过 *（indexOf("*") ≤ indexOf("**")，补这一支防漏）
+      bestIdx = i;
+    }
+  }
+  if (bestIdx < 0) {
+    pushSeg(out, text, bold, italic, strike, underline, code, false);
+    return;
+  }
+  const open = opens[bestIdx];
+  const close = closes[bestIdx];
+  const innerAt = text.indexOf(close, bestAt + open.length);
+  if (innerAt < 0 || innerAt == bestAt + open.length) {
+    // 无闭合或空内容：这个 open 当普通字符——前缀连同 open 一次入列，从 open 右侧续扫
+    // ★不能递归 substring(0, bestAt+open.length)：那段仍以 open 结尾，会再次命中同一 open 无限递归
+    pushSeg(out, text.substring(0, bestAt + open.length), bold, italic, strike, underline, code, false);
+    parseInline(text.substring(bestAt + open.length), bold, italic, strike, underline, code, out);
+    return;
+  }
+  const inner = text.substring(bestAt + open.length, innerAt);
+  parseInline(text.substring(0, bestAt), bold, italic, strike, underline, code, out);
+  // 标记索引：0=** 粗 1=* 斜 2=~~ 删 3=` 行内码 4=<u> 下划（与 opens 数组一一对应）
+  parseInline(inner, bold || bestIdx == 0, italic || bestIdx == 1, strike || bestIdx == 2, underline || bestIdx == 4, code || bestIdx == 3, out);
+  parseInline(text.substring(innerAt + close.length), bold, italic, strike, underline, code, out);
+}
+
+/**
+ * [标题](url) 链接拆分：命中整段按链接渲染（text=标题、url=地址，段内不再解析标记/提及）；
+ * 接受非空标题 + http(s):// 完整地址或站内相对路径（"/"开头），未闭合/不合法的 "[" 按普通字符从其后续扫。
+ */
+function splitLinkSegs(text: string): ImSeg[] {
+  const out: ImSeg[] = [];
+  let plainStart = 0;
+  let i = 0;
+  while (i < text.length) {
+    const openAt = text.indexOf("[", i);
+    if (openAt < 0) {
+      break;
+    }
+    const closeAt = text.indexOf("]", openAt + 1);
+    if (closeAt < 0 || closeAt == openAt + 1) {
+      i = openAt + 1;
+      continue;
+    }
+    if (closeAt + 1 >= text.length || text.charAt(closeAt + 1) != "(") {
+      i = openAt + 1;
+      continue;
+    }
+    const urlEnd = text.indexOf(")", closeAt + 2);
+    if (urlEnd < 0) {
+      i = openAt + 1;
+      continue;
+    }
+    const url = text.substring(closeAt + 2, urlEnd);
+    // http(s) 完整地址，或站内相对路径（"/"开头且非协议相对 "//"）——系统通知
+    // 下发 /home/... 相对链接；点击时 handleSegTap 再用 getApiBaseUrl 补全域名
+    const isHttp = url.indexOf("http://") == 0 || url.indexOf("https://") == 0;
+    const isSiteRelative = url.indexOf("/") == 0 && url.indexOf("//") != 0;
+    if (url.length == 0 || (!isHttp && !isSiteRelative)) {
+      i = openAt + 1;
+      continue;
+    }
+    pushSeg(out, text.substring(plainStart, openAt), false, false, false, false, false, false);
+    const linkSeg = new ImSeg();
+    linkSeg.text = text.substring(openAt + 1, closeAt);
+    linkSeg.link = true;
+    linkSeg.url = url;
+    out.push(linkSeg);
+    i = urlEnd + 1;
+    plainStart = i;
+  }
+  pushSeg(out, text.substring(plainStart), false, false, false, false, false, false);
+  return out;
+}
+
+/** 裸链接字符口径：ASCII 可见字符沿用原规则；另允许 CJK 进入候选串，再由
+ *  findCjkAutolinkBoundary 区分查询参数里的地点名和链接后的普通正文。 */
+function isBareUrlChar(code: number | null): boolean {
+  if (code == null || code <= 0x20) {
+    return false;
+  }
+  if (code >= 0x7f) {
+    return isCjkTextCharacter(String.fromCharCode(code));
+  }
+  if (code == 0x22 || code == 0x3c || code == 0x60 || code == 0x7b ||
+      code == 0x7d || code == 0x7c || code == 0x5c || code == 0x5e) {
+    return false;
+  }
+  return true;
+}
+
+/** 常见 HTML 实体还原（后端 body 里的 URL 常被转义成 &amp; 等，直接打开会 403/404）。 */
+export function unescapeHtmlEntities(s: string): string {
+  if (s.indexOf("&") < 0) {
+    return s;
+  }
+  let out = s.split("&amp;").join("&");
+  out = out.split("&lt;").join("<");
+  out = out.split("&gt;").join(">");
+  out = out.split("&quot;").join("\"");
+  out = out.split("&#39;").join("'");
+  return out;
+}
+
+/**
+ * 裸超链接拆分：正文中无 [标题](url) 包装的 http(s):// 完整地址整段按链接渲染
+ * （text=url=还原实体后的地址）。从协议头起吃 URL 字符，遇空白/引尖括号截断；
+ * 查询参数中「坐标,中文地点名」保留为 URL，其余链接后 CJK 正文仍截断；
+ * 末尾孤立标点（.,;:!?)]}'"）回退给正文；协议头后无主机字符不算链接。
+ */
+function splitBareUrls(text: string): ImSeg[] {
+  const out: ImSeg[] = [];
+  let plainStart = 0;
+  let i = 0;
+  while (i < text.length) {
+    const httpAt = text.indexOf("http://", i);
+    const httpsAt = text.indexOf("https://", i);
+    let start = -1;
+    if (httpAt >= 0 && (httpsAt < 0 || httpAt <= httpsAt)) {
+      start = httpAt;
+    } else if (httpsAt >= 0) {
+      start = httpsAt;
+    }
+    if (start < 0) {
+      break;
+    }
+    const protoLen = text.charAt(start + 4) == "s" ? 8 : 7;
+    let end = start;
+    while (end < text.length) {
+      if (!isBareUrlChar(text.charCodeAt(end))) {
+        break;
+      }
+      end++;
+    }
+    const cjkBoundary = findCjkAutolinkBoundary(text.substring(start, end));
+    if (cjkBoundary > 0) {
+      end = start + cjkBoundary;
+    }
+    while (end > start + protoLen) {
+      const tail = text.charAt(end - 1);
+      if (tail == "." || tail == "," || tail == ";" || tail == ":" || tail == "!" ||
+          tail == "?" || tail == ")" || tail == "]" || tail == "}" || tail == "'" || tail == "\"") {
+        end--;
+      } else {
+        break;
+      }
+    }
+    if (end <= start + protoLen) {
+      i = start + 1;
+      continue;
+    }
+    pushSeg(out, text.substring(plainStart, start), false, false, false, false, false, false);
+    const clean = unescapeHtmlEntities(text.substring(start, end));
+    const linkSeg = new ImSeg();
+    linkSeg.text = clean;
+    linkSeg.link = true;
+    linkSeg.url = clean;
+    out.push(linkSeg);
+    i = end;
+    plainStart = i;
+  }
+  pushSeg(out, text.substring(plainStart), false, false, false, false, false, false);
+  return out;
+}
+
+/**
+ * 提及拆分 + 行内解析：先扫 "@token"（连续非空白非@字符，≤32，同 PC MENTION_RE 口径），
+ * 命中已知成员/@所有人 的整段高亮（段内不再解析标记）；其余段交 parseInline。
+ */
+function parseSegsInto(text: string, out: ImSeg[], members: ImMember[]): void {
+  const raw: ImSeg[] = [];
+  let i = 0;
+  let plainStart = 0;
+  while (i < text.length) {
+    if (text.charAt(i) != "@") {
+      i++;
+      continue;
+    }
+    let j = i + 1;
+    while (j < text.length && j - i <= 32) {
+      const ch = text.charAt(j);
+      if (ch == " " || ch == "@" || ch == "\n" || ch == "\t") {
+        break;
+      }
+      j++;
+    }
+    const token = text.substring(i + 1, j);
+    const hit = token.length > 0 && (token == "所有人" || isKnownMentionToken(token, members));
+    if (hit) {
+      pushSeg(raw, text.substring(plainStart, i), false, false, false, false, false, false);
+      pushSeg(raw, text.substring(i, j), false, false, false, false, false, true);
+      i = j;
+      plainStart = i;
+    } else {
+      i++;
+    }
+  }
+  pushSeg(raw, text.substring(plainStart), false, false, false, false, false, false);
+  for (let k = 0; k < raw.length; k++) {
+    const seg = raw[k];
+    if (seg.mention) {
+      out.push(seg);
+    } else {
+      parseInline(seg.text, false, false, false, false, false, out);
+    }
+  }
+}
+
+/** 行内段总入口：先拆 [标题](url) 链接段，再拆裸 http(s) 链接段（整段按链接渲染），
+    其余文本走 提及+行内标记 管线。 */
+function parseSegs(text: string, members: ImMember[]): ImSeg[] {
+  const out: ImSeg[] = [];
+  const chunks = splitLinkSegs(text);
+  for (let k = 0; k < chunks.length; k++) {
+    const chunk = chunks[k];
+    if (chunk.link) {
+      out.push(chunk);
+      continue;
+    }
+    const bareChunks = splitBareUrls(chunk.text);
+    for (let m = 0; m < bareChunks.length; m++) {
+      const bare = bareChunks[m];
+      if (bare.link) {
+        out.push(bare);
+      } else {
+        parseSegsInto(bare.text, out, members);
+      }
+    }
+  }
+  return out;
+}
+
+/** 行首有序列表前缀长度（"N. "，N 为 1~2 位数字；0=无）。渲染与格式横条编辑共用。 */
+export function olPrefixLen(line: string): number {
+  let i = 0;
+  while (i < line.length && i < 3 && line.charAt(i) >= "0" && line.charAt(i) <= "9") {
+    i++;
+  }
+  if (i > 0 && i + 1 < line.length && line.charAt(i) == "." && line.charAt(i + 1) == " ") {
+    return i + 2;
+  }
+  return 0;
+}
+
+/** 行首无序列表前缀长度（"- "）。 */
+export function ulPrefixLen(line: string): number {
+  if (line.length >= 2 && line.charAt(0) == "-" && line.charAt(1) == " ") {
+    return 2;
+  }
+  return 0;
+}
+
+/** 单行解析：# 标题 / > 引用 / - * + 无序列表（蓝色圆点前缀）/ N. 有序列表（蓝色序号前缀）。 */
+function parseLine(raw: string, members: ImMember[]): ImRichLine {
+  const line = new ImRichLine();
+  const t = raw.trim();
+  if (t.length == 0) {
+    return line;
+  }
+  let body = raw;
+  if (t.charAt(0) == "#") {
+    let level = 0;
+    while (level < t.length && t.charAt(level) == "#" && level < 3) {
+      level++;
+    }
+    if (level > 0 && t.length > level && t.charAt(level) == " ") {
+      line.kind = `h${level}`;
+      body = t.substring(level + 1);
+    }
+  } else if (t.charAt(0) == ">") {
+    line.kind = "quote";
+    body = t.substring(1);
+    if (body.length > 0 && body.charAt(0) == " ") {
+      body = body.substring(1);
+    }
+    body = body.trim();
+  } else if (t.length > 2 && (t.charAt(0) == "-" || t.charAt(0) == "*" || t.charAt(0) == "+") && t.charAt(1) == " ") {
+    // 无序列表：kind=ul，行首独立蓝色圆点前缀段（* 转掉避免与斜体标记打架）
+    line.kind = "ul";
+    line.listMarkText = "· ";
+    body = t.substring(2);
+  } else if (olPrefixLen(t) > 0 && t.length > olPrefixLen(t)) {
+    // 有序列表：kind=ol，行首独立蓝色序号前缀段（保留原文 "N. "）
+    line.kind = "ol";
+    const cut = olPrefixLen(t);
+    line.listMarkText = t.substring(0, cut);
+    body = t.substring(cut);
+  }
+  line.segs = parseSegs(body, members);
+  // 列表行的前缀独立成段（蓝色渲染，不参与行内标记解析）
+  if (line.kind == "ul" || line.kind == "ol") {
+    const mark = new ImSeg();
+    mark.text = line.listMarkText;
+    mark.listMark = true;
+    line.segs.unshift(mark);
+  }
+  return line;
+}
+
+/** 整文 → 行模型：``` 围栏代码块合并为单行 kind=code（text 存多行原文）；空行跳过。 */
+function parseRichLines(text: string, members: ImMember[]): ImRichLine[] {
+  const out: ImRichLine[] = [];
+  const rawLines = text.split("\n");
+  let codeBuf: string[] | null = null;
+  for (let i = 0; i < rawLines.length; i++) {
+    const raw = rawLines[i];
+    const t = raw.trim();
+    if (codeBuf != null) {
+      if (t.indexOf("```") == 0) {
+        const code = new ImRichLine();
+        code.kind = "code";
+        code.text = codeBuf.join("\n");
+        if (code.text.length > 0) {
+          out.push(code);
+        }
+        codeBuf = null;
+      } else {
+        codeBuf.push(raw);
+      }
+      continue;
+    }
+    if (t.indexOf("```") == 0) {
+      codeBuf = [];
+      continue;
+    }
+    if (t.length == 0) {
+      continue;
+    }
+    out.push(parseLine(raw, members));
+  }
+  if (codeBuf != null) {
+    // 未闭合的围栏：按代码块收尾
+    const code = new ImRichLine();
+    code.kind = "code";
+    code.text = codeBuf.join("\n");
+    if (code.text.length > 0) {
+      out.push(code);
+    }
+  }
+  return out;
+}
+
+/** 正文是否含富文本特征（无特征不建模型，纯文本路径零回归）。 */
+function richNeeded(text: string, members: ImMember[]): boolean {
+  if (
+    text.indexOf("**") >= 0 ||
+    text.indexOf("*") >= 0 ||
+    text.indexOf("~~") >= 0 ||
+    text.indexOf("`") >= 0 ||
+    text.indexOf("<u>") >= 0 ||
+    text.indexOf("```") >= 0 ||
+    // markdown 链接 [标题](url)："](" 是其必要特征（命中后 splitLinkSegs 再严格校验）
+    text.indexOf("](") >= 0 ||
+    // 裸超链接：http(s):// 完整地址（splitBareUrls 再严格校验，AI 回复常直接贴地址）
+    text.indexOf("http://") >= 0 ||
+    text.indexOf("https://") >= 0
+  ) {
+    return true;
+  }
+  // 行首块级标记（#/>/-/*/+）
+  const rawLines = text.split("\n");
+  for (let i = 0; i < rawLines.length; i++) {
+    const t = rawLines[i].trim();
+    if (t.length == 0) {
+      continue;
+    }
+    const c0 = t.charAt(0);
+    if (c0 == "#" || c0 == ">" || ((c0 == "-" || c0 == "+" || c0 == "*") && t.length > 1 && t.charAt(1) == " ")) {
+      return true;
+    }
+    // 有序列表行首 "N. "（蓝色序号前缀渲染）
+    if (olPrefixLen(t) > 0 && t.length > olPrefixLen(t)) {
+      return true;
+    }
+  }
+  // 提及 token（群聊=群成员 / 单聊=联系人，与 @面板同数据源）
+  if (text.indexOf("@") >= 0 && members.length > 0) {
+    if (text.indexOf(MENTION_ALL_TOKEN) >= 0) {
+      return true;
+    }
+    const all = members;
+    for (let i = 0; i < all.length; i++) {
+      if (all[i].token.length > 0 && text.indexOf(`@${all[i].token}`) >= 0) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/** 显示层 CommonMark 反斜杠转义还原（PC marked 口径）：仅普通文本段还原——
+ *  行内码段/代码块行/链接/提及/列表前缀段保真（marked 同样不在这些结构内还原转义）。
+ *  只作用渲染模型；复制走 plainBodyForCopy 独立解析原文，不受影响。 */
+function unescapeLinesForDisplay(lines: ImRichLine[]): void {
+  for (let i = 0; i < lines.length; i++) {
+    const ln = lines[i];
+    if (ln.kind == "code") {
+      continue;
+    }
+    for (let k = 0; k < ln.segs.length; k++) {
+      const seg = ln.segs[k];
+      if (seg.code || seg.link || seg.mention || seg.listMark) {
+        continue;
+      }
+      seg.text = unescapeMarkdownEscapes(seg.text);
+    }
+  }
+}
+
+/** 建立行的富文本渲染模型（readMsgRow / 本地占位 / 成员列表到位后重建共用）。 */
+export function applyChatRichText(row: ImMsgRow, members: ImMember[]): void {
+  row.lines = [];
+  row.bodyFormatted = false;
+  if (row.bodyText.length == 0 || richNeeded(row.bodyText, members) != true) {
+    return;
+  }
+  row.lines = parseRichLines(row.bodyText, members);
+  unescapeLinesForDisplay(row.lines);
+  row.bodyFormatted = row.lines.length > 0;
+}
+
+// ===== 复制用纯文本提取（整段「复制」与「选择复制」弹层共用）=====
+// bodyText 存的是带 Markdown 标记的原文（applyActiveMarks 发送时包装），
+// 复制给用户看/选的应是气泡显示口径的纯文本（微信同款），此处复用渲染管线剥标记。
+
+/** 行内剥标记：走 parseSegs 同一管线——链接段取标题（裸链接 text 即还原实体后的地址）、
+ *  其余段取原文（粗体、斜体、删除线、下划线、行内码的标记字符不出现在段 text 里）。
+ *  转义还原与气泡显示同口径（unescapeLinesForDisplay）：普通文本段还原，码/链接/提及段保真。 */
+function plainInlineForCopy(text: string, members: ImMember[]): string {
+  if (text.length == 0) {
+    return "";
+  }
+  const segs = parseSegs(text, members);
+  const parts: string[] = [];
+  for (let i = 0; i < segs.length; i++) {
+    const seg = segs[i];
+    parts.push(seg.code || seg.link || seg.mention ? seg.text : unescapeMarkdownEscapes(seg.text));
+  }
+  return parts.join("");
+}
+
+/** 单行剥标记：块级前缀判定与 parseLine 一一对应（# 标题/> 引用去前缀；无序列表
+ *  "- * +" 按显示口径转 "· "，有序 "N. " 原样；空行原样保留不折叠）。 */
+function plainLineForCopy(raw: string, members: ImMember[]): string {
+  const t = raw.trim();
+  if (t.length == 0) {
+    return raw;
+  }
+  let body = raw;
+  let prefix = "";
+  if (t.charAt(0) == "#") {
+    let level = 0;
+    while (level < t.length && t.charAt(level) == "#" && level < 3) {
+      level++;
+    }
+    if (level > 0 && t.length > level && t.charAt(level) == " ") {
+      body = t.substring(level + 1);
+    }
+  } else if (t.charAt(0) == ">") {
+    body = t.substring(1);
+    if (body.length > 0 && body.charAt(0) == " ") {
+      body = body.substring(1);
+    }
+    body = body.trim();
+  } else if (t.length > 2 && (t.charAt(0) == "-" || t.charAt(0) == "*" || t.charAt(0) == "+") && t.charAt(1) == " ") {
+    prefix = "· ";
+    body = t.substring(2);
+  } else if (olPrefixLen(t) > 0 && t.length > olPrefixLen(t)) {
+    const cut = olPrefixLen(t);
+    prefix = t.substring(0, cut);
+    body = t.substring(cut);
+  }
+  return prefix + plainInlineForCopy(body, members);
+}
+
+/** 整文剥标记：``` 围栏行本身不出文案（内容原样保留、不再剥行内标记，未闭合围栏吃到尾）；
+ *  无富文本特征（richNeeded 同口径）只做转义还原（与纯文本气泡显示同口径）。 */
+export function plainBodyForCopy(text: string, members: ImMember[]): string {
+  if (text.length == 0 || richNeeded(text, members) != true) {
+    return unescapeMarkdownEscapes(text);
+  }
+  const rawLines = text.split("\n");
+  const out: string[] = [];
+  let inCode = false;
+  for (let i = 0; i < rawLines.length; i++) {
+    const raw = rawLines[i];
+    const trimmed = raw.trim();
+    if (trimmed.indexOf("```") == 0) {
+      inCode = !inCode;
+      continue;
+    }
+    if (inCode) {
+      out.push(raw);
+      continue;
+    }
+    out.push(plainLineForCopy(raw, members));
+  }
+  return out.join("\n");
+}
+
+/** 行容器样式（code/quote/h 的块级表现，我方紫底气泡用浅色变体保对比度）。 */
+export function lineClassOf(ln: ImRichLine, mine: boolean): string {
+  if (ln.kind == "code") {
+    return mine ? "chat-rl chat-rl--code chat-rl--code-mine" : "chat-rl chat-rl--code";
+  }
+  if (ln.kind == "quote") {
+    return mine ? "chat-rl chat-rl--quote chat-rl--quote-mine" : "chat-rl chat-rl--quote";
+  }
+  if (ln.kind == "h1" || ln.kind == "h2" || ln.kind == "h3") {
+    const size = ln.kind == "h1" ? "chat-rl--h1" : ln.kind == "h2" ? "chat-rl--h2" : "chat-rl--h3";
+    return `chat-rl ${size}`;
+  }
+  return "chat-rl";
+}
+
+/** 行内段样式：标记组合类 + 标题字号 + 提及蓝（我方气泡内浅一档）。 */
+export function segClassOf(sg: ImSeg, mine: boolean, lineKind: string): string {
+  let cls = "chat-md";
+  if (lineKind == "h1" || lineKind == "h2" || lineKind == "h3") {
+    cls += lineKind == "h1" ? " chat-md--h1" : lineKind == "h2" ? " chat-md--h2" : " chat-md--h3";
+  }
+  if (sg.bold) {
+    cls += " chat-md--b";
+  }
+  if (sg.italic) {
+    cls += " chat-md--i";
+  }
+  if (sg.strike) {
+    cls += " chat-md--s";
+  }
+  if (sg.underline) {
+    cls += " chat-md--u";
+  }
+  if (sg.code) {
+    cls += mine ? " chat-md--c chat-md--c-mine" : " chat-md--c";
+  }
+  if (sg.mention) {
+    cls += mine ? " chat-md--at-mine" : " chat-md--at";
+  }
+  if (sg.link) {
+    cls += " chat-md--link";
+  }
+  if (sg.listMark) {
+    cls += " chat-md--listmark";
+  }
+  return cls;
+}

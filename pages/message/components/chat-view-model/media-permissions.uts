@@ -1,4 +1,8 @@
 import { emptyI18nParams, t as translate } from "@/utils/i18n";
+// #ifdef APP-ANDROID
+// vapor：原生权限桥收拢进 nuwax-android-permissions（docs/vapor/vapor-rules.md V10）
+import { hasPermission, openPermissionSettings, requestPermissionsDetail } from "@/uni_modules/nuwax-android-permissions";
+// #endif
 
 function t(key: string): string {
   return translate(key, emptyI18nParams(), "");
@@ -15,30 +19,23 @@ export class MediaPermissionResult {
 }
 
 /**
- * 解析相册媒体权限（返回值仅 Android 消费）：targetSdk>=33 取 READ_MEDIA_IMAGES
- * （mix=图+视频混选再加 READ_MEDIA_VIDEO），否则旧 READ_EXTERNAL_STORAGE。
- * uni-app x 运行时对两侧都做硬校验——targetSdk<33 请求新媒体权限抛
- * IllegalStateException，targetSdk>=33 请求旧权限抛 IllegalArgumentException，
- * 必须按运行时 targetSdkVersion 分流（同款实现见 resident-chat-shell 的
- * resolveAlbumMediaPermission）。
+ * 解析相册媒体权限（返回值仅 Android 消费）：取 READ_MEDIA_IMAGES
+ * （mix=图+视频混选再加 READ_MEDIA_VIDEO）。
+ * uni-app x 运行时按 targetSdkVersion 硬校验权限名（targetSdk<33 请求新媒体权限抛
+ * IllegalStateException，>=33 请求旧权限抛 IllegalArgumentException）。原实现按运行时
+ * targetSdkVersion 分流；vapor 页面读不到 targetSdkVersion（V10 下沉后无此出口），
+ * 本线（vapor）targetSdk 固定 36 ≥ 33，恒取新权限；如需兼容旧 targetSdk=32 基座，
+ * 须先在 nuwax-android-permissions 补 targetSdk 出口再恢复分流。
  */
 function resolveAlbumMediaPermission(mediaType: string): string[] {
   // #ifdef APP-ANDROID
-  try {
-    const activity = UTSAndroid.getUniActivity();
-    const appInfo = activity?.getApplicationInfo();
-    if (appInfo != null && appInfo.targetSdkVersion >= 33) {
-      if (mediaType == "mix") {
-        return [
-          "android.permission.READ_MEDIA_IMAGES",
-          "android.permission.READ_MEDIA_VIDEO",
-        ] as string[];
-      }
-      return ["android.permission.READ_MEDIA_IMAGES"] as string[];
-    }
-  } catch (_eResolve) {
-    // 读取失败按旧权限兜底（当前生产基座 targetSdk=32）
+  if (mediaType == "mix") {
+    return [
+      "android.permission.READ_MEDIA_IMAGES",
+      "android.permission.READ_MEDIA_VIDEO",
+    ] as string[];
   }
+  return ["android.permission.READ_MEDIA_IMAGES"] as string[];
   // #endif
   return ["android.permission.READ_EXTERNAL_STORAGE"] as string[];
 }
@@ -52,27 +49,24 @@ function resolveAlbumMediaPermission(mediaType: string): string[] {
  */
 export async function ensureAlbumMediaPermission(mediaType: string): Promise<MediaPermissionResult> {
   // #ifdef APP-ANDROID
+  // vapor：原生权限桥收拢进 nuwax-android-permissions（V10）；requestPermissionsDetail
+  // 保留 doNotAskAgain 语义，activity 未就绪由插件判空兜底（callback(false, false)）
   return await new Promise<MediaPermissionResult>((resolve) => {
-    const activity = UTSAndroid.getUniActivity();
-    if (activity == null) {
-      resolve(new MediaPermissionResult(false, false));
-      return;
-    }
     const permission = resolveAlbumMediaPermission(mediaType);
-    if (UTSAndroid.checkSystemPermissionGranted(activity, permission)) {
+    let allGranted = true;
+    for (let i = 0; i < permission.length; i++) {
+      if (hasPermission(permission[i]) == false) {
+        allGranted = false;
+        break;
+      }
+    }
+    if (allGranted) {
       resolve(new MediaPermissionResult(true, false));
       return;
     }
-    UTSAndroid.requestSystemPermission(
-      activity,
-      permission,
-      (allGranted: boolean, _granted: string[]) => {
-        resolve(new MediaPermissionResult(allGranted, false));
-      },
-      (doNotAskAgain: boolean, _denied: string[]) => {
-        resolve(new MediaPermissionResult(false, doNotAskAgain));
-      },
-    );
+    requestPermissionsDetail(permission, (granted: boolean, doNotAskAgain: boolean) => {
+      resolve(new MediaPermissionResult(granted, doNotAskAgain));
+    });
   });
   // #endif
   // #ifdef APP-IOS
@@ -100,27 +94,17 @@ export async function ensureAlbumMediaPermission(mediaType: string): Promise<Med
  */
 export async function ensureCameraPermission(): Promise<MediaPermissionResult> {
   // #ifdef APP-ANDROID
+  // vapor：原生权限桥收拢进 nuwax-android-permissions（V10）；requestPermissionsDetail
+  // 保留 doNotAskAgain 语义，activity 未就绪由插件判空兜底（callback(false, false)）
   return await new Promise<MediaPermissionResult>((resolve) => {
-    const activity = UTSAndroid.getUniActivity();
-    if (activity == null) {
-      resolve(new MediaPermissionResult(false, false));
-      return;
-    }
     const permission = ["android.permission.CAMERA"] as string[];
-    if (UTSAndroid.checkSystemPermissionGranted(activity, permission)) {
+    if (hasPermission(permission[0])) {
       resolve(new MediaPermissionResult(true, false));
       return;
     }
-    UTSAndroid.requestSystemPermission(
-      activity,
-      permission,
-      (allGranted: boolean, _granted: string[]) => {
-        resolve(new MediaPermissionResult(allGranted, false));
-      },
-      (doNotAskAgain: boolean, _denied: string[]) => {
-        resolve(new MediaPermissionResult(false, doNotAskAgain));
-      },
-    );
+    requestPermissionsDetail(permission, (granted: boolean, doNotAskAgain: boolean) => {
+      resolve(new MediaPermissionResult(granted, doNotAskAgain));
+    });
   });
   // #endif
   // #ifdef APP-IOS
@@ -150,12 +134,9 @@ function guideMediaPermissionSettings(title: string, content: string, permission
     success: (res) => {
       if (res.confirm == true) {
         // #ifdef APP-ANDROID
-        const activity = UTSAndroid.getUniActivity();
-        if (activity != null && permissionNames.length > 0) {
-          UTSAndroid.gotoSystemPermissionActivity(
-            activity,
-            permissionNames,
-          );
+        // vapor：gotoSystemPermissionActivity 收拢进插件（openPermissionSettings，V10）
+        if (permissionNames.length > 0) {
+          openPermissionSettings(permissionNames);
         }
         // #endif
         // #ifdef APP-IOS

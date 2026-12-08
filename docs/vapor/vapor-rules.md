@@ -25,7 +25,7 @@
 |---|---|---|---|---|
 | V01 | 页面/组件只用组合式 API（`<script setup>`），禁选项式 `export default` | A | ✅ | 自动（error） |
 | V02 | 禁 `mixins`，抽成 composable 合并进 setup；全局混入同属此类——`defineMixin` + `app.mixin`（蒸汽里是空操作）、`app.use`、`globalProperties`、`$forceUpdate` 都不支持 | A | ✅（运行时实证） | 自动（error） |
-| V03 | 选择器只认单 class 与分组：后代/子代/兄弟/标签/id/属性选择器运行时**整条静默丢弃** → BEM/hoist | A | ✅ | 自动（error） |
+| V03 | 选择器只认单 class 与分组：后代/子代/兄弟/标签/id/属性选择器运行时**整条静默丢弃** → BEM/hoist；拍平后的源序约束见 V36 | A | ✅ | 自动（error）+ 编译产物源序复核（V36） |
 | V04 | 复合选择器 `.a.b`、`&.x` 同样整条丢弃 → BEM 变体单类（R3） | A | ✅ | 自动（error） |
 | V05 | 伪类/伪元素（`:hover/:active/:last-child/:focus-within/::before`…）整条丢弃 → 条件状态类 / hover-class / unicode 直显；`:hover/:active` 可接受丢弃 | A | ✅（修法 🔧） | 自动（error） |
 | V06 | 样式隔离 2.0：组件默认 `isolated`，依赖全局样式的组件必须 `defineOptions({ styleIsolation: 'app' })` | A | ✅ | 近似（warn） |
@@ -58,6 +58,7 @@
 | V33 | 元素级 `addEventListener` 收到的 uts 组件自定义事件（如 `<editor>` 内层 web-view 的 `message`）不带 `detail` → 读 `detail.*` 前判空；模板 `@message` 绑定不受影响 | C | ✅（模拟器实证） | 人工 |
 | V34 | `flatten`（拍平）元素不创建独立元素、画在父级上：不能绑事件；`z-index` / `background-image` / `background-clip` / `pointer-events` / `visibility` / `text-decoration` / `lines` / `position: fixed` 不生效；view 带非拍平子元素时 `transform` / `overflow` / `display` / `opacity` 对子元素不生效 → 用了这些的元素不要拍平。**非拍平元素不受限** | D | ✅ | 自动（error，近似） |
 | V35 | 官方兼容表 / 类型注解里「VDOM 可用、蒸汽为 x」的 API、钩子、字段：逐项对账，能换的换（页面 `onShow` 全局钩子 → `uni.onAppRoute`；`onResize` 的 `size` → 回读 `uni.getWindowInfo()`），没有替代的登记为平台限制（鸿蒙蒸汽的 tabBar 动态 API 等） | D | ✅（文档 x ≠ 运行时没有，要拿运行时核实） | 人工（`doc-vapor-x.mjs --usage` 清点） |
+| V36 | 后代 / 复合选择器拍平成单类后优先级从 (0,2,0) 掉到 (0,1,0)，原来靠优先级取胜的状态样式只能靠源序：变体 / 状态规则（`.a--x`、`.a__b--x`、`.a-active`、`xxx-on`）必须排在基础规则之后；hoist `&--x` 不能把子规则放到父规则前面——否则声明静默失效，不报错 | C | ✅（12-08 全仓清出 16 条） | 自动（`check-compiled-css.mjs` 源序复核，error） |
 
 ---
 
@@ -101,7 +102,7 @@ const sizeNum = ref<number>(32)
 
 运行时只认 **单 class 选择器** 与 **分组选择器**（`.a, .b`）。以下全部**整条静默丢弃**（不是告警，是直接失效）：后代 `.a .b`、子代 `.a > .b`、兄弟 `.a + .b` / `.a ~ .b`、标签 `view`、id `#x`、属性 `[type=text]`（`page` 选择器除外，全平台支持）。SCSS 是编译期方案本身可用，但嵌套编出的就是后代选择器 → 照丢。
 
-修复按 R1–R6（V19）执行：同名唯一就 hoist 顶层单类（R1，默认策略，模板零改动）；融合 amp `&__x` 展开即单类、合规（R2）；同名撞色才 BEM 改名并同步模板（R3）。
+修复按 R1–R6（V19）执行：同名唯一就 hoist 顶层单类（R1，默认策略，模板零改动）；融合 amp `&__x` 展开即单类、合规（R2）；同名撞色才 BEM 改名并同步模板（R3）。**hoist / 拍平出来的变体与状态规则要排在基础规则之后**（优先级变了，见 V36）。
 
 反例（主线 `subpackages/pages/login/components/login-form/login-form.uvue`，审计 1107–1202 行一片嵌套）：
 
@@ -297,7 +298,7 @@ vapor App 端页面默认可滚动（与 web/小程序拉齐，HX 5.12+）：删
 
 #### V19 SCSS 反嵌套执行细则（方法论）
 
-R1 hoist 顶层单类（默认，模板零改动）/ R2 融合 amp 拍平（`&__x` 本就合规，仅整洁）/ R3 撞色 BEM 改名+改模板（唯一动模板的情形）/ R4 `@keyframes` 原样保留（from/to 不是关系选择器）/ R5 `@media` 保留包裹内部再拍平 / R6 伪类逐文件登记（转条件类或接受丢弃）。**手动逐文件改，不上批量脚本**（历史上脚本改挂过 `@keyframes` 与 hoist 丢子选择器两个 bug）。每文件自检 4 条与 dart-sass 编译命令见 [vapor-scss-flatten-rules.md](vapor-scss-flatten-rules.md) §三。
+R1 hoist 顶层单类（默认，模板零改动）/ R2 融合 amp 拍平（`&__x` 本就合规，仅整洁；子规则必须落在父规则之后，V36）/ R3 撞色 BEM 改名+改模板（唯一动模板的情形；改名后排在基础规则之后，V36）/ R4 `@keyframes` 原样保留（from/to 不是关系选择器）/ R5 `@media` 保留包裹内部再拍平 / R6 伪类逐文件登记（转条件类或接受丢弃）。**手动逐文件改，不上批量脚本**（历史上脚本改挂过 `@keyframes` 与 hoist 丢子选择器两个 bug）。每文件自检 4 条与 dart-sass 编译命令见 [vapor-scss-flatten-rules.md](vapor-scss-flatten-rules.md) §三。
 
 #### V20 多行属性 v-if 不求值
 
@@ -448,6 +449,33 @@ const data = (event as UniWebViewMessageEvent).detail.data;
 
 改法优先级：先找同一信息的其它通道（该例的编辑器布局本就随 `<editor>` 的 `input` 事件 `delta.__nuwaxComposer.layout` 送达，多行增长实测正常），元素级监听只做判空兜底；不要为了拿 detail 去改用轮询 evalJS。
 
+#### V36 变体 / 状态规则必须排在基础规则之后（拍平后同优先级靠源序）
+
+后代 `.a--x .b`、复合 `.b.x` 拍平成单类变体 `.b--x` 之后，选择器优先级从 (0,2,0) 掉到 (0,1,0)，和基础类 `.b` 一样。CSS 同优先级看源序：基础规则排在后面，变体里的同名声明就被盖掉——**不报错，审计与编译产物检查也看不出选择器有问题**，只是那段状态样式从来没生效过。
+
+两种踩法（12-08 全仓清出 16 条声明、7 个文件）：
+
+- **hoist 把子规则放到父规则前面**：主线 `.a { …; &--x { color: … } }`（`&--x` 在父块内部，编出来在父规则之后）。旧蒸汽线的反嵌套产出先吐子规则、再吐父规则，`.a--x` 就排到了 `.a` 前面。
+- **后代选择器原位拍平**：主线 `.list--active .item-title {…}` 写在 `.item-title {…}` 前面，靠优先级取胜；拍平时在原位改成 `.item-title--active`，优先级没了、位置还是老的。本次 `im-meeting-room.uvue` 的 `.mr-audio-option--selected .mr-audio-option__label` 就是这么踩的。
+
+规则：每拍平 / hoist 出一条变体或状态规则，看它声明的属性在基础规则里有没有同名声明（简写 `border` / `padding` / `background` 与长属性算同名），有就把变体规则挪到基础规则**之后**。状态类不按 BEM 命名（`xxx-active`、`switch-on`）同样适用。官方迁移 skill（`migrate-uniappx-vdom-to-vapor`）的原话：修改选择器时保持作用范围、优先级和状态样式，不能只删除祖先选择器。
+
+检测：`node scripts/vapor/check-compiled-css.mjs`（dart-sass 按三端蒸汽目标真实编译后比对源序，命中即退出码 1；`--order-only` 只跑这一项）。两条关联：① 命名——`.a--x` / `.a__b--x` / `.a-active` 去掉后缀找基础类；② 模板——同一元素上 `:class` 里的条件类与 `class` 里的静态类。同一选择器重复定义时按「最后一次」比。脚本判不了的：类名由 script 函数拼出来且不带状态后缀的、基础类在别的文件（App.uvue / uni.scss）里的。
+
+12-08 清出的 16 条（修复 = 把变体规则挪到基础规则之后，声明不动）：
+
+| 文件 | 规则（属性） | 来源 |
+|---|---|---|
+| `subpackages/pages/chat-conversation-component/styles/index.scss` | `.scroll-to-bottom--show`（opacity / pointer-events）、`.msg-list-item--last`（padding-bottom） | 蒸汽线 hoist 造成：**「回到底部」按钮在蒸汽包上一直不显示** |
+| `components/agent-intervention/acp-permission-card/acp-permission-card.uvue` | `.option-index-active`、`.option-index-text-active`、`.option-label-active`（color / background-color） | 蒸汽线 R3 原位拍平：权限卡选中态不生效 |
+| `subpackages/pages/terminal/components/terminal-device-settings/terminal-device-settings.scss` | `.switch-on`（background-color）、`.tool-status-on`（color，模板已不用的死规则） | 蒸汽线 hoist 造成：语音播报开关轨道不变色 |
+| `components/audio-transcript-player/audio-transcript-player.uvue` | `.atp__seg-text--active`（color） | 蒸汽线 hoist 造成：转写当前段文字不变色 |
+| `subpackages/pages/im-meeting/im-meeting-room.uvue` | `.mr-badge--muted`、`.mr-badge__text--muted` | 主线同源：静音角标与主持人角标同色 |
+| `pages/message/components/chat-view-styles/messages.scss` | `.chat-video__player--local`、`.chat-video__poster--local`（width / height） | 主线同源：本地行视频小卡尺寸 |
+| `components/conversation-input/conversation-input.uvue` | `.input-card-bottom-text--space`（max-width） | 主线同源 |
+
+「主线同源」的四条主线自己也是失效的（单类写法、顺序相同），蒸汽线修了；要不要回流主线由主线自己定（蒸汽改动默认不回流）。这些状态样式此前在蒸汽包上从未生效，实机回归时按 ④ 第 15 条逐个看。
+
 ### D 组 · 官方兼容表里「VDOM 可用、蒸汽为 x」
 
 #### V34 flatten 拍平元素限制
@@ -522,7 +550,7 @@ const data = (event as UniWebViewMessageEvent).detail.data;
 12. **V07 direction 改写**（21 处）。
 13. **V22/V23 薄壳页与页面背景**（人工走查新页面清单）。
 14. **审计为 0 不等于适配完**：审计覆盖不到的规则（V06 的页面类透传、V08、V18、V22/V23、V25、V30–V33）和近似规则要逐条人工过主线增量；自动检测的规则再做一遍独立复核（不共用审计的实现）：
-    - `node scripts/vapor/check-compiled-css.mjs --values`：dart-sass 真实编译全部业务样式后判选择器（抓 mixin / @include 生成的后代选择器这类源码扫描的盲区）。
+    - `node scripts/vapor/check-compiled-css.mjs --values`：dart-sass 真实编译全部业务样式后判选择器（抓 mixin / @include 生成的后代选择器这类源码扫描的盲区），并比对变体 / 状态规则与基础规则的源序（V36）。
     - 类名对账：合并结果里「模板在用、主线有规则、蒸汽编译产物里没有」的类名（vapor-mainline-sync-notes.md §六 的做法，上次 `.mr-more-row` 就是这样丢的）；主线 App 产物里的功能性伪类规则（`:last-child` 等）逐条确认蒸汽侧有状态类替代。
     - `node scripts/vapor/find-row-writes.mjs --since <合并前蒸汽 tip>` 清点 V25 候选后人工判定（量超过百条可以按目录切给只读子代理并行过，再逐条回查子代理报的风险点）。
     - `node scripts/vapor/doc-vapor-x.mjs --usage`：官方兼容表 + 类型注解里「VDOM 可用、蒸汽为 x」的条目对业务代码（V35）。命中里有注入脚本字符串、H5 分支的噪声，按 V35 小节的口径逐条定性；拿得到运行时的先拿运行时核实。
@@ -549,6 +577,8 @@ const data = (event as UniWebViewMessageEvent).detail.data;
 12. **slider 改 class 定制后的滑块尺寸**（V07 增补）：`thumb-class` 能否把滑块压到 12 / 14 / 16px，实机目检。
 13. **Android 蒸汽 tabBar `spacing`**（类型注解标 x）：底栏无图标，看文字是否仍垂直居中。
 14. **标准基座跑不了原生插件链路**：标准调试基座不含 `androidx.core:core-telecom`，登录后 `nuwax-voip` 的 `VoipBridge.finish` 抛 `NoClassDefFoundError`、进程 3s 后被杀；voip / livekit / esp / pay 相关验证必须用自定义基座（见 V29 工具链）。
+15. **V36 修复的状态样式**（此前在蒸汽包上从未生效，12-08 才排到基础规则之后）：AI 会话「回到底部」浮钮显隐与点击、权限卡选中态、终端设备设置的语音播报开关、转写当前段文字颜色、会中静音角标配色、发送中视频小卡尺寸、最后一条消息的下间距——拿到蒸汽基座后逐个目检。
+16. **chat-view 拆分后的门面写法在蒸汽下的响应式**：`<script setup>` 里 `const titleName = chat.session.titleName` 这类「从类实例取出的 ref」在编译产物里走 `_ctx.titleName`（proxyRefs 解包），按 5.34 蒸汽编译器源码判断可用；未编译未上设备，首屏与输入框绑定要实机确认。
 
 ---
 

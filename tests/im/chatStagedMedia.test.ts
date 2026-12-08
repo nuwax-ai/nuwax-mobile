@@ -21,6 +21,8 @@ function chatHarness() {
   const media = {
     stopChatAudio: vi.fn(), pauseChatVideos: vi.fn(), chatMediaOrigins: new Map(),
     resolveRowMedia() {}, resolveSentAttRemote: vi.fn(), preloadChatVideos() {},
+    // vapor：行状态原位写后要补整表刷新（vapor-rules.md V25），ChatDelivery 的 markRowSending / markRowFailed 会调它
+    scheduleChatMediaRefresh: vi.fn(),
     localSendPreviewOf: (path: string) => path,
   };
   const view = {

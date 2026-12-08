@@ -2,7 +2,8 @@ import { ImMsgAtt, ImMsgRow } from "../chat-view-model/message-types";
 import { buildConfirmedRow } from "../chat-view-model/message-record";
 import { ChatOutbox } from "../chat-view-model/outbox";
 // #ifdef APP-ANDROID
-import Uri from "android.net.Uri";
+// vapor：ContentResolver 探测收拢进 nuwax-android-downloads（docs/vapor/vapor-rules.md V10）
+import { canOpenContentUri } from "@/uni_modules/nuwax-android-downloads";
 // #endif
 import { SUCCESS_CODE } from "@/constants/codes.constants";
 import { apiImSendMediaMsg, apiImSendRichTextMsg, apiImSendTextMsg } from "@/servers/im";
@@ -33,6 +34,20 @@ export class ChatDelivery {
    *  字段白名单——渲染模型（lines/富文本标记）不存，恢复时 applyRichToRow 重算；
    *  媒体只存本地路径（确认替换只发生在成功后，失败行里恒为本地值）。 */
   readonly chatOutbox: ChatOutbox;
+
+  /** 置发送中（status=0 原位写）：蒸汽模式下原位改行字段不触发重渲染（docs/vapor/vapor-rules.md
+   *  V25），补一次窗口刷新，否则「发送中」态不上屏。 */
+  private markRowSending(row: ImMsgRow): void {
+    if (row.status == 0) return;
+    row.status = 0;
+    this.view.media.scheduleChatMediaRefresh();
+  }
+
+  /** 发送失败收口：发件箱标记（status=2 原位写）后同样补刷新（V25），否则失败态要等别处刷新才出现。 */
+  private markRowFailed(clientMsgId: string): void {
+    this.chatOutbox.markRowFailed(clientMsgId);
+    this.view.media.scheduleChatMediaRefresh();
+  }
 
   /**
    * 禁言拒发（IM_30002 我被禁言 / IM_30003 全员禁言中）：乐观行直接 splice 移除，
@@ -66,7 +81,7 @@ export class ChatDelivery {
 
   /** 发送核心：占位行 → 置发送中 → 落库确认后原位替换（幂等键复用支持失败重试）。 */
   async sendWithRow(row: ImMsgRow): Promise<void> {
-    row.status = 0;
+    this.markRowSending(row);
     try {
       const res = await apiImSendTextMsg(
         this.view.session.convId.value,
@@ -89,7 +104,7 @@ export class ChatDelivery {
       } else {
         // 禁言拒发：乐观行移除（不留失败态），handleMuteRejection 内已 toast
         if (this.handleMuteRejection(res, row.clientMsgId)) return;
-        this.chatOutbox.markRowFailed(row.clientMsgId);
+        this.markRowFailed(row.clientMsgId);
         // 群已解散被服务端拒（IM_20105）：切换输入坞为已解散灰条，提示用禁发文案
         if (apiResCode(res) == "IM_20105") {
           this.view.session.convDisbanded.value = true;
@@ -100,7 +115,7 @@ export class ChatDelivery {
         uni.showToast({ title: message.length > 0 ? message : t("Mobile.Message.sendFailed"), icon: "none" });
       }
     } catch (_error) {
-      this.chatOutbox.markRowFailed(row.clientMsgId);
+      this.markRowFailed(row.clientMsgId);
       uni.showToast({ title: t("Mobile.Message.sendFailed"), icon: "none" });
     }
   }
@@ -115,12 +130,12 @@ export class ChatDelivery {
     localPath: string,
     displayName: string,
   ): Promise<void> {
-    row.status = 0;
+    this.markRowSending(row);
     try {
       const up = await uploadSingleFile(localPath, row.clientMsgId, null, displayName);
       if (!this.view.session.isChatCurrent()) return;
       if (up.success != true || up.file == null) {
-        this.chatOutbox.markRowFailed(row.clientMsgId);
+        this.markRowFailed(row.clientMsgId);
         const reason = up.error != null ? `${up.error}` : "";
         uni.showToast({
           title: reason.length > 0 ? reason : t("Mobile.Message.sendFailed"),
@@ -250,7 +265,7 @@ export class ChatDelivery {
       } else {
         // 禁言拒发：乐观行移除（不留失败态），handleMuteRejection 内已 toast
         if (this.handleMuteRejection(res, row.clientMsgId)) return;
-        this.chatOutbox.markRowFailed(row.clientMsgId);
+        this.markRowFailed(row.clientMsgId);
         const message = apiResMessage(res);
         uni.showToast({
           title: message.length > 0 ? message : t("Mobile.Message.sendFailed"),
@@ -258,7 +273,7 @@ export class ChatDelivery {
         });
       }
     } catch (_error) {
-      this.chatOutbox.markRowFailed(row.clientMsgId);
+      this.markRowFailed(row.clientMsgId);
       uni.showToast({ title: t("Mobile.Message.sendFailed"), icon: "none" });
     }
   }
@@ -269,7 +284,7 @@ export class ChatDelivery {
    * 失败整行标失败，点击气泡全量重传（clientMsgId 幂等防重，部分已上传的 URL 不缓存）。
    */
   private async sendRichTextWithRow(row: ImMsgRow, media: StagedImage[]): Promise<void> {
-    row.status = 0;
+    this.markRowSending(row);
     try {
       const files: UploadFileInfo[] = [];
       for (let i = 0; i < media.length; i++) {
@@ -277,7 +292,7 @@ export class ChatDelivery {
         const up = await uploadSingleFile(media[i].localPath, `${row.clientMsgId}-${i}`, null, stagedMediaName(media[i]));
         if (!this.view.session.isChatCurrent()) return;
         if (up.success != true || up.file == null) {
-          this.chatOutbox.markRowFailed(row.clientMsgId);
+          this.markRowFailed(row.clientMsgId);
           const reason = up.error != null ? `${up.error}` : "";
           uni.showToast({
             title: reason.length > 0 ? reason : t("Mobile.Message.sendFailed"),
@@ -370,7 +385,7 @@ export class ChatDelivery {
       } else {
         // 禁言拒发：乐观行移除（不留失败态），handleMuteRejection 内已 toast
         if (this.handleMuteRejection(res, row.clientMsgId)) return;
-        this.chatOutbox.markRowFailed(row.clientMsgId);
+        this.markRowFailed(row.clientMsgId);
         // 群已解散被服务端拒（IM_20105）：切换输入坞为已解散灰条（sendWithRow 同款）
         if (apiResCode(res) == "IM_20105") {
           this.view.session.convDisbanded.value = true;
@@ -384,7 +399,7 @@ export class ChatDelivery {
         });
       }
     } catch (_error) {
-      this.chatOutbox.markRowFailed(row.clientMsgId);
+      this.markRowFailed(row.clientMsgId);
       uni.showToast({ title: t("Mobile.Message.sendFailed"), icon: "none" });
     }
   }
@@ -397,14 +412,14 @@ export class ChatDelivery {
    * 本地行 audioUrl 先用本地 WAV 路径（即时可播），确认替换后变远端 url。
    */
   async sendAudioWithRow(row: ImMsgRow): Promise<void> {
-    row.status = 0;
+    this.markRowSending(row);
     const wavPath = row.audioUrl;
     const durationSec = row.audioDuration;
     try {
       const up = await uploadSingleFile(wavPath, row.clientMsgId, null, `voice-${row.clientMsgId}.wav`);
       if (!this.view.session.isChatCurrent()) return;
       if (up.success != true || up.file == null) {
-        this.chatOutbox.markRowFailed(row.clientMsgId);
+        this.markRowFailed(row.clientMsgId);
         const reason = up.error != null ? `${up.error}` : "";
         uni.showToast({
           title: reason.length > 0 ? reason : t("Mobile.Message.sendFailed"),
@@ -446,7 +461,7 @@ export class ChatDelivery {
       } else {
         // 禁言拒发：乐观行移除（不留失败态），handleMuteRejection 内已 toast
         if (this.handleMuteRejection(res, row.clientMsgId)) return;
-        this.chatOutbox.markRowFailed(row.clientMsgId);
+        this.markRowFailed(row.clientMsgId);
         const message = apiResMessage(res);
         uni.showToast({
           title: message.length > 0 ? message : t("Mobile.Message.sendFailed"),
@@ -455,7 +470,7 @@ export class ChatDelivery {
       }
     } catch (_error) {
       if (this.view.session.isChatCurrent() == true) {
-        this.chatOutbox.markRowFailed(row.clientMsgId);
+        this.markRowFailed(row.clientMsgId);
         uni.showToast({ title: t("Mobile.Message.sendFailed"), icon: "none" });
       }
     }
@@ -825,20 +840,7 @@ export class ChatDelivery {
     // 相册选图/选文件常态是 content:// URI（fs.accessSync 不认，上传侧走
     // ContentResolver——prepareUploadFilePath 同款），可读性也须问 ContentResolver
     if (path.indexOf("content://") == 0) {
-      try {
-        const context = UTSAndroid.getAppContext();
-        if (context == null) {
-          return false;
-        }
-        const stream = context.getContentResolver().openInputStream(Uri.parse(path));
-        if (stream == null) {
-          return false;
-        }
-        stream.close();
-        return true;
-      } catch (_e) {
-        return false;
-      }
+      return canOpenContentUri(path);
     }
     // #endif
     // #ifdef APP-IOS
@@ -888,7 +890,7 @@ export class ChatDelivery {
           return;
         }
       }
-      msg.status = 0;
+      this.markRowSending(msg);
       this.mediaSendChain = this.mediaSendChain.then((): Promise<void> => this.sendRichTextWithRow(msg, retryMedia));
       return;
     }

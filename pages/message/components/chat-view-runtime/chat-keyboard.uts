@@ -1,8 +1,13 @@
 import { computed, nextTick, ref, watch, type ComponentPublicInstance } from "vue";
 // #ifdef APP-ANDROID
-import AppCompatEditText from "androidx.appcompat.widget.AppCompatEditText";
-import Gravity from "android.view.Gravity";
-import Layout from "android.text.Layout";
+// vapor：原生接口（原生桥调用与 android.* / androidx.* import）收拢进 uts 插件（docs/vapor/vapor-rules.md V10），
+// 页面只传 Element，原生视图操作在插件内执行 getAndroidView
+import {
+  getImeBottomInsetDevicePx,
+  measureEditTextFitHeightDevicePx,
+  centerEditTextGravity,
+} from "@/uni_modules/nuwax-android-permissions";
+import { getEditTextLineCount, setEditTextVerticalScrollBarEnabled } from "@/uni_modules/nuwax-android-view";
 // #endif
 import { chatTodoComposeOn } from "@/utils/chatTodoCompose";
 import { getSafeAreaBottom } from "@/utils/system";
@@ -223,30 +228,18 @@ export class ChatKeyboard {
   /** Android 精确行数：原生 EditText 行数（视图未挂/非 EditText 返回 0 走估算）。 */
   private readAndroidChatInputLineCount(): number {
     // #ifdef APP-ANDROID
-    const el = uni.getElementById("chat-input-textarea");
-    if (el == null) {
-      return 0;
-    }
-    const host = el.getAndroidView();
-    if (host instanceof AppCompatEditText) {
-      return (host as AppCompatEditText).getLineCount();
-    }
+    return getEditTextLineCount(uni.getElementById("chat-input-textarea"));
     // #endif
+    // #ifndef APP-ANDROID
     return 0;
+    // #endif
   }
 
   /** Android 原生垂直滚动条开关：只在钳制态（真实行数超上限、框内滚动）开启；
    *  ≤上限时关闭——换行增高的过渡窗口（内容暂高于旧高度）不再闪原生滚动条。 */
   private setAndroidInputScrollBar(enabled: boolean): void {
     // #ifdef APP-ANDROID
-    const el = uni.getElementById("chat-input-textarea");
-    if (el == null) {
-      return;
-    }
-    const host = el.getAndroidView();
-    if (host instanceof AppCompatEditText) {
-      (host as AppCompatEditText).setVerticalScrollBarEnabled(enabled);
-    }
+    setEditTextVerticalScrollBarEnabled(uni.getElementById("chat-input-textarea"), enabled);
     // #endif
   }
 
@@ -496,18 +489,14 @@ export class ChatKeyboard {
   /** 直读 IME insets 高度（CSS px）；仅 APP-ANDROID 有实现，其余平台恒 0。 */
   private readAndroidImeHeight(): number {
     // #ifdef APP-ANDROID
+    // vapor：WindowInsets 读数收拢进 nuwax-android-permissions（getImeBottomInsetDevicePx），
+    // 设备 px → css px 页面侧换算（等价原原生桥的 devicePX2px）
     try {
-      const activity = UTSAndroid.getUniActivity();
-      if (activity == null) return 0;
-      const win = activity.getWindow();
-      if (win == null) return 0;
-      const decor = win.getDecorView();
-      if (decor == null) return 0;
-      const insets = decor.getRootWindowInsets();
-      if (insets == null) return 0;
-      const ime = insets.getInsets(8);
-      if (ime == null || ime.bottom <= 0) return 0;
-      const height = UTSAndroid.devicePX2px(ime.bottom);
+      const devicePx = getImeBottomInsetDevicePx();
+      if (devicePx <= 0) {
+        return 0;
+      }
+      const height = devicePx / (uni.getSystemInfoSync().pixelRatio as number);
       return height > 0 ? height : 0;
     } catch (_error) {
       return 0;
@@ -853,13 +842,14 @@ export class ChatKeyboard {
    *  includeFontPadding 等一切（getLineHeight() 只是理论行高，首版残差跳动即
    *  两者之差）+ 上下 padding，device px → css px 直存（px 直写免 rpx 往返取整）；
    *  异常量测（字体未就绪/布局未建等）不落地，维持 rpx 老基线。 */
-  private applyAndroidInputFitHeight(edit: AppCompatEditText): void {
-    const layout: Layout | null = edit.getLayout();
-    if (layout == null) {
+  private applyAndroidInputFitHeight(edit: UniElement | null): void {
+    // vapor：原生 Layout.getHeight()+padding 量测收拢进 nuwax-android-permissions
+    //（measureEditTextFitHeightDevicePx；未挂载/未布局返回 0，不落地维持 rpx 老基线）
+    const fitDevicePx = measureEditTextFitHeightDevicePx(edit);
+    if (fitDevicePx <= 0) {
       return;
     }
-    const fitDevicePx = layout.getHeight() + edit.getPaddingTop() + edit.getPaddingBottom();
-    const fitCssPx = UTSAndroid.devicePX2px(fitDevicePx);
+    const fitCssPx = fitDevicePx / (uni.getSystemInfoSync().pixelRatio as number);
     // 单行内容合理区间（30px ≈ 行高 22 + 上下 padding 8 的基线 ×0.5~2.5），
     // 兼容系统字体缩放；出界视为坏量测（基线已 px 化，不再随屏宽放大）
     const fitBaseCss = this.CHAT_INPUT_LINE_PX + 8;
@@ -873,15 +863,15 @@ export class ChatKeyboard {
   // #endif
   private centerAndroidInputGravity(): boolean {
     // #ifdef APP-ANDROID
+    // vapor：原生 setGravity(CENTER_VERTICAL) 收拢进插件（centerEditTextGravity），
+    // 页面只传 Element，getAndroidView 在插件内执行
     const el = uni.getElementById("chat-input-textarea");
     if (el == null) {
       return false;
     }
-    const host = el.getAndroidView();
-    if (host instanceof AppCompatEditText) {
+    if (centerEditTextGravity(el)) {
       // 只给垂直位：水平回落默认 leading（左），与现有左对齐一致
-      (host as AppCompatEditText).setGravity(Gravity.CENTER_VERTICAL);
-      this.applyAndroidInputFitHeight(host as AppCompatEditText);
+      this.applyAndroidInputFitHeight(el);
       // 顺带做一次行数/滚动条同步：挂载首拍就把原生垂直滚动条按行数关好
       // （默认开启会让 ≤4 行换行的增高过渡窗口闪滚动条），草稿多行高度也在此对齐
       this.syncChatInputLines();

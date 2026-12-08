@@ -10,12 +10,18 @@
  *   node scripts/vapor/check-compiled-css.mjs                  # 全部业务 .uvue（App.uvue + pages/subpackages/components/features）
  *   node scripts/vapor/check-compiled-css.mjs --paths 'pages/message/**,components/connector-list-view/**'
  *   node scripts/vapor/check-compiled-css.mjs --values        # 额外列出取值约束与同名选择器重复定义（仅供参考）
+ *   node scripts/vapor/check-compiled-css.mjs --order-only     # 只跑「变体规则排在基础规则之前」
  *
  * 依赖：HBuilderX 内置的 dart-sass（plugins/compile-dart-sass/node_modules/sass），找不到时退出码 2。
  * 退出码：有编译失败或非单类选择器 → 1；否则 0。
  *
  * 判定口径（docs/vapor/vapor-rules.md V03/V04/V05）：编译产物里每条选择器只能是 `.class`、`.a, .b` 或 `page`；
  * @keyframes 内部的 from/to/百分比不是选择器，跳过。
+ *
+ * 源序复核（V03 / R3 的收尾，12-08 补）：后代 / 复合选择器拍平成单类后优先级从 (0,2,0) 掉到 (0,1,0)，
+ * 原来靠优先级取胜的声明只能靠源序——变体规则（`.a--x` / `.a__b--x`）里与基础规则（`.a` / `.a__b`）同名的属性，
+ * 如果基础规则在源码里排在它后面，运行时基础规则胜出，变体里的那条声明等于没写（不报错、静默失效）。
+ * 简写属性按常用展开表折成长属性比对（border ↔ border-bottom-width 这类也判得出）。
  */
 import { readFileSync, existsSync, statSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
@@ -30,12 +36,13 @@ const REPO_ROOT = path.resolve(SCRIPT_DIR, '..', '..');
 /* ----------------------------- CLI ----------------------------- */
 
 function parseArgs(argv) {
-  const opts = { paths: [], values: false };
+  const opts = { paths: [], values: false, orderOnly: false };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--paths') opts.paths.push(...argv[++i].split(',').map(s => s.trim()).filter(Boolean));
     else if (a === '--values') opts.values = true;
-    else { console.error(`未知参数：${a}（--paths <glob,...> | --values）`); process.exit(2); }
+    else if (a === '--order-only') opts.orderOnly = true;
+    else { console.error(`未知参数：${a}（--paths <glob,...> | --values | --order-only）`); process.exit(2); }
   }
   return opts;
 }
@@ -152,6 +159,145 @@ function parseRules(css) {
 
 const OK_SEL = /^(page|\.[A-Za-z_][A-Za-z0-9_-]*)$/;
 
+/* ------------------------ 源序复核：变体规则 vs 基础规则 ------------------------ */
+
+const SIDES = ['top', 'right', 'bottom', 'left'];
+const CORNERS = ['top-left', 'top-right', 'bottom-right', 'bottom-left'];
+/** 常用简写 → 长属性名列表（只取会影响比对的子属性；值为按空格切分后的片段或 undefined=透传） */
+const SHORTHAND = {
+  border: [...SIDES.flatMap(s => [`border-${s}-width`, `border-${s}-style`, `border-${s}-color`]), 'border-width', 'border-style', 'border-color'],
+  'border-top': ['border-top-width', 'border-top-style', 'border-top-color'],
+  'border-right': ['border-right-width', 'border-right-style', 'border-right-color'],
+  'border-bottom': ['border-bottom-width', 'border-bottom-style', 'border-bottom-color'],
+  'border-left': ['border-left-width', 'border-left-style', 'border-left-color'],
+  'border-width': SIDES.map(s => `border-${s}-width`),
+  'border-style': SIDES.map(s => `border-${s}-style`),
+  'border-color': SIDES.map(s => `border-${s}-color`),
+  'border-radius': CORNERS.map(c => `border-${c}-radius`),
+  padding: SIDES.map(s => `padding-${s}`),
+  margin: SIDES.map(s => `margin-${s}`),
+  inset: SIDES,
+  background: ['background-color', 'background-image', 'background-repeat', 'background-position', 'background-size'],
+  font: ['font-style', 'font-weight', 'font-size', 'line-height', 'font-family'],
+  flex: ['flex-grow', 'flex-shrink', 'flex-basis'],
+  gap: ['row-gap', 'column-gap'],
+  overflow: ['overflow-x', 'overflow-y'],
+  transition: ['transition-property', 'transition-duration', 'transition-timing-function', 'transition-delay'],
+  animation: ['animation-name', 'animation-duration', 'animation-timing-function', 'animation-delay', 'animation-fill-mode', 'animation-direction'],
+  'flex-flow': ['flex-direction', 'flex-wrap'],
+  'place-items': ['align-items', 'justify-items'],
+  'place-content': ['align-content', 'justify-content'],
+  outline: ['outline-width', 'outline-style', 'outline-color'],
+};
+
+/** 把一条声明折成 [{prop}]（简写展开；值按位置粗配，配不上就整值透传——比对只看属性名） */
+function declProps(prop, value) {
+  const parts = value.split(/\s+(?![^()]*\))/).filter(Boolean);
+  const long = SHORTHAND[prop];
+  if (!long) return [prop];
+  // 带斜杠语法的简写（font: style weight size/line-height family；gap: row col）不做精确配位，整值透传
+  return long.map(p => p);
+}
+
+/** 状态后缀（BEM 的 `--x` 之外，老代码里 `xxx-active` / `xxx-on` 这类单横线状态类也按变体对待） */
+const STATE_SUFFIXES = ['active', 'on', 'off', 'selected', 'disabled', 'show', 'hidden', 'open', 'opened', 'close', 'closed', 'checked', 'focus', 'focused', 'hover', 'pressed', 'expanded', 'current', 'enabled', 'visible', 'muted', 'compact', 'last', 'first', 'local', 'failed', 'success', 'done', 'running', 'playing', 'read', 'unread', 'mine', 'self', 'reverse'];
+
+/** 选择器 `.name` 的基础选择器候选：每个 `--` 之前的前缀 + 去掉状态后缀（`-x` / `--x`）后的前缀 */
+function baseCandidates(sel) {
+  const name = sel.slice(1);
+  const bases = [];
+  let from = 0;
+  for (;;) { const at = name.indexOf('--', from); if (at < 0) break; if (at > 0) bases.push(`.${name.slice(0, at)}`); from = at + 2; }
+  for (const suf of STATE_SUFFIXES) for (const sep of ['--', '-']) {
+    if (name.endsWith(sep + suf) && name.length > suf.length + sep.length) bases.push(`.${name.slice(0, -(suf.length + sep.length))}`);
+  }
+  return bases;
+}
+
+/** 编译产物里每个 (选择器, 属性) 的最后一条声明位置：Map<sel, Map<prop, {idx, val}>>
+ *  同一选择器可能重复定义（分段兜底）：级联看的是「最后一次」，所以每个 (选择器, 属性) 只留最后一条 */
+function lastDecls(css) {
+  const last = new Map();
+  parseRules(css).forEach((r, idx) => {
+    if (r.stack.some(s => /keyframes/.test(s))) return;
+    for (const sel of r.selector.split(',').map(s => s.trim()).filter(Boolean)) {
+      if (!OK_SEL.test(sel) || sel === 'page') continue;
+      for (const d of r.body.split(';')) {
+        const k = d.indexOf(':'); if (k < 0) continue;
+        const prop = d.slice(0, k).trim().toLowerCase(), val = d.slice(k + 1).trim();
+        if (!prop || /!important/.test(val)) continue;
+        for (const p of declProps(prop, val)) {
+          if (!last.has(sel)) last.set(sel, new Map());
+          last.get(sel).set(p, { idx, val });
+        }
+      }
+    }
+  });
+  return last;
+}
+
+/** 极简标签属性扫描（条件编译已掩码的模板）：返回 [{name, stat:[静态类], cond:[(:class 里的字面量类)], line}] */
+function templateClasses(tpl) {
+  const noComment = tpl.replace(/<!--[\s\S]*?-->/g, m => m.replace(/[^\n]/g, ' '));
+  const lineOf = pos => noComment.slice(0, pos).split('\n').length;
+  const tags = [];
+  const re = /<(\/?)([A-Za-z][A-Za-z0-9_.:-]*)((?:"[^"]*"|'[^']*'|`[^`]*`|[^>"'`])*?)(\/?)>/g;
+  let m;
+  while ((m = re.exec(noComment)) !== null) {
+    if (m[1] === '/') continue;
+    const stat = [], cond = [];
+    for (const a of (m[3] || '').matchAll(/(?:^|\s)(:class|class)\s*=\s*("([^"]*)"|'([^']*)')/g)) {
+      const value = a[3] ?? a[4] ?? '';
+      if (a[1] === 'class') for (const tok of value.split(/\s+/)) if (/^[\w-]+$/.test(tok)) stat.push(tok);
+      else for (const lit of value.matchAll(/(['"])([\w-]+)\1/g)) cond.push(lit[2]);
+    }
+    if (stat.length || cond.length) tags.push({ name: m[2], stat, cond, line: lineOf(m.index) });
+  }
+  return tags;
+}
+
+/** 「变体 / 状态规则在前、基础规则在后」命中，返回去重后的描述行
+ *  @param css            组件编译产物（三端蒸汽目标）
+ *  @param tplWithBase    [模板源码（已掩码）, 模板首行在文件里的行号]；缺省只做命名关联 */
+export function orderHits(css, tplWithBase) {
+  const last = lastDecls(css);
+  const hits = [];
+  const seen = new Set();
+  const push = (key, text) => { if (seen.has(key)) return; seen.add(key); hits.push(text); };
+  // ① 命名关联：`.a--x` / `.a__b--x` / `.a-active` 这类变体，基础规则是去掉后缀的那个
+  for (const [sel, props] of last) {
+    for (const base of baseCandidates(sel)) {
+      const baseProps = last.get(base);
+      if (!baseProps) continue;
+      for (const [prop, v] of props) {
+        const b = baseProps.get(prop);
+        if (!b || b.idx <= v.idx) continue;
+        push(`${sel}|${base}|${prop}`, `${sel}\t${prop}: ${v.val.slice(0, 50)}\t基础规则 ${base} 的 ${prop} 排在它后面`);
+      }
+    }
+  }
+  // ② 模板关联：同一元素上「条件类」（:class 里的字面量）与「静态类」（class 属性）各自有规则且属性同名，
+  //    条件类的规则排在静态类之前 —— 状态类不按 BEM 命名时靠这一步兜住
+  if (tplWithBase) {
+    const [tpl, baseLine] = tplWithBase;
+    for (const t of templateClasses(tpl)) {
+      for (const c of t.cond) {
+        if (t.stat.includes(c)) continue;
+        const rc = last.get(`.${c}`); if (!rc) continue;
+        for (const sName of t.stat) {
+          const rs = last.get(`.${sName}`); if (!rs) continue;
+          for (const [prop, v] of rc) {
+            const b = rs.get(prop);
+            if (!b || b.idx <= v.idx) continue;
+            push(`${c}|${sName}|${prop}`, `.${c}\t${prop}: ${v.val.slice(0, 50)}\t排在同元素静态类 .${sName} 的 ${prop} 之前（模板行 ${baseLine + t.line - 1}）`);
+          }
+        }
+      }
+    }
+  }
+  return hits;
+}
+
 /* ------------------------ sass 与 @import 解析 ------------------------ */
 
 function loadSass() {
@@ -190,7 +336,7 @@ export function main() {
     return dst;
   };
 
-  const errors = [], unsupported = [], values = [], dup = [];
+  const errors = [], unsupported = [], values = [], dup = [], order = [];
   for (const f of files) {
     const abs = path.join(REPO_ROOT, f);
     const text = readFileSync(abs, 'utf8');
@@ -213,6 +359,14 @@ export function main() {
       } }).css.toString();
     } catch (e) { errors.push(`${f}  ${String(e.message).split('\n')[0]}`); continue; }
 
+    // 模板区（首个 <template> 到其后的首个顶层 <script>/<style>；嵌套 <template v-if> 的闭合标签会让按块切分提前截断）
+    const tplStart = text.search(/<template\b/);
+    let tplEnd = text.length;
+    for (const b of text.matchAll(/<(script|style)\b/g)) if (b.index > tplStart) { tplEnd = b.index; break; }
+    const tplBase = tplStart <= 0 ? 1 : text.slice(0, tplStart).split('\n').length;
+    const tpl = maskBlock(text.slice(tplStart, tplEnd), tplBase, excluded);
+    for (const h of orderHits(css, [tpl, tplBase])) order.push(`${f}\t${h}`);
+    if (opts.orderOnly) continue;
     const seen = new Map();
     for (const r of parseRules(css)) {
       if (r.stack.some(s => /keyframes/.test(s))) continue; // 关键帧里的 from/to/百分比不是选择器
@@ -247,12 +401,16 @@ export function main() {
   rmSync(MIRROR, { recursive: true, force: true });
 
   const show = (title, arr) => { console.log(`\n## ${title}（${arr.length}）`); if (arr.length) console.log(arr.join('\n')); };
-  console.log(`# 蒸汽样式编译产物复核（业务 .uvue ${files.length} 个，三端蒸汽目标）`);
-  show('编译失败', errors);
-  show('非单类选择器（运行时整条丢弃）', unsupported);
+  console.log(`# 蒸汽样式编译产物复核（业务 .uvue ${files.length} 个，三端蒸汽目标${opts.orderOnly ? '，仅源序' : ''}）`);
+  if (!opts.orderOnly) {
+    show('编译失败', errors);
+    show('非单类选择器（运行时整条丢弃）', unsupported);
+  }
   if (opts.values) { show('取值约束（参考）', values); show('同名选择器重复定义（R3 撞色候选，参考）', dup); }
-  console.log(`\n结论：编译失败 ${errors.length}，非单类选择器 ${unsupported.length}`);
-  if (errors.length || unsupported.length) process.exit(1);
+  show('变体 / 状态规则排在基础规则之前（同优先级后者胜，变体里的声明静默失效）', order);
+  if (!opts.orderOnly) console.log(`\n结论：编译失败 ${errors.length}，非单类选择器 ${unsupported.length}，源序倒置 ${order.length}`);
+  else console.log(`\n结论：源序倒置 ${order.length}`);
+  if (errors.length || unsupported.length || order.length) process.exit(1);
 }
 
 main();

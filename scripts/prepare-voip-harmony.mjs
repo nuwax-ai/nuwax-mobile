@@ -64,9 +64,11 @@ if (!distribution) {
   }
 }
 const voiceQaLibrary = process.env.NUWAX_HARMONY_VOICE_LIBRARY;
-const meetingAudioEnabled = (!voiceQaLibrary && distribution) || process.env.NUWAX_HARMONY_NATIVE_MEETING_AUDIO === '1';
 const meetingAudioLibrary = resolve(root, process.env.NUWAX_HARMONY_RTC_LIBRARY ||
   'out/harmony-native-audio-rtc/libnuwax_harmony_rtc.so');
+const meetingAudioEnabled = !voiceQaLibrary && (distribution ||
+  process.env.NUWAX_HARMONY_NATIVE_MEETING_AUDIO === '1' ||
+  (await stat(meetingAudioLibrary).catch(() => null))?.isFile() === true);
 if (meetingAudioEnabled && !(await stat(meetingAudioLibrary).catch(() => null))?.isFile()) {
   throw new Error(`[meeting] 找不到鸿蒙 RTC 库 ${meetingAudioLibrary}。` +
     '请先运行 pnpm meeting:harmony:audio:fetch 按 harmony-rtc.lock.json 拉取已验证的库（或把已验证的库放入该路径），再重新打包。' +
@@ -83,7 +85,7 @@ if (!relative(entry, abilityPath).startsWith('ets' + sep)) throw new Error('Entr
 const abilitySource = (await readFile(abilityPath, 'utf8')).replace(
   "from '../../../../../uni_modules/nuwax-voip/utssdk/app-harmony/VoipBridge'", "from '@uni_modules/nuwax-voip'");
 const preparedAbility = wireMeetingTaskReturn(prepareEntryAbility(abilitySource));
-if (!voiceQaLibrary && preparedAbility.includes('VoipBridge.nativeVoiceStart = HarmonyNativeVoice.start')) {
+if (!voiceQaLibrary && preparedAbility.includes('// nuwax-voice-qa-hook')) {
   throw new Error('Generated QA output contains native voice. Supply NUWAX_HARMONY_VOICE_LIBRARY or regenerate the standard project.');
 }
 if (!meetingAudioEnabled && preparedAbility.includes('MeetingNativeAudio.nativeStart = HarmonyMeetingAudio.start')) {
@@ -103,6 +105,8 @@ if (!callAbility) {
   callAbility = overlay.module.abilities.find(value => value.name === 'NuwaxVoipMediaAbility');
   config.module.abilities.push(callAbility);
 }
+// The system call UI launches this Ability after answer; it must be externally launchable.
+callAbility.exported = true;
 // 通话 Ability 是独立的全屏页。沿用主 Ability 的白色启动窗 + 图标，每次拨号都会先闪一下白屏；
 // 改成通话页底色作启动窗背景，图标换成 1×1 透明图（Harmony schema 要求 startWindowIcon 必填），
 // 这样启动窗只剩与通话页同色的底，进入拨打/接听界面不再白闪。

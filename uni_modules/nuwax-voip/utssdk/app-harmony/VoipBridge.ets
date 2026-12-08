@@ -93,6 +93,7 @@ interface PendingIncoming {
   invite: PushInvitation; nativeId: string; timer: number; action: string; answerMediaType: string;
   meeting?: MeetingInvitation; ringtoneMuted?: boolean; meetingStatusTimer?: number;
 }
+interface PendingSystemAnswer { callId: string; mediaType: string }
 interface IncomingControlDelay { callId: string; requestId: number }
 interface IncomingRingtone {
   callId: string; player?: media.AVPlayer; closeSource?: () => void; vibrationTimer?: number;
@@ -107,12 +108,16 @@ export class VoipBridge {
   static mediaContext: common.UIAbilityContext | null = null
   static mediaForeground = false
   static mediaContentLoaded = false
-  private static pendingVideoAnswer = ''
+  private static pendingSystemAnswer: PendingSystemAnswer | null = null
   static nativeVoiceStart: ((context: common.UIAbilityContext, callId: string,
     endpoint: string, token: string, microphone: boolean) => Promise<void>) | null = null
-  static nativeVoiceStop: (() => void) | null = null
+  static nativeVoiceStop: (() => Promise<void>) | null = null
   static nativeVoiceMute: ((muted: boolean) => void) | null = null
   static nativeVoiceCallId = ''
+  private static nativeVoiceStartup: Promise<void> | null = null
+  private static nativeVoiceHandoff: Promise<void> | null = null
+  private static nativeVoiceHandoffId = ''
+  private static nativeHandoffCallId = ''
   static readonly nativeVoiceTestOrigin = 'https://testagent.xspaceagi.com'
   static configuration: Configuration | null = null
   static current: CallData | null = null
@@ -704,17 +709,21 @@ export class VoipBridge {
     const call = VoipBridge.current, run = VoipBridge.generation, token = VoipBridge.configuration?.accessToken; if (!call) return
     if (action === 'accept') {
       if (call.state !== 'ringing' || call.calleeId !== VoipBridge.configuration?.userId || VoipBridge.answering === call.callId || !['audio', 'video'].includes(mediaType) || (mediaType === 'video' && call.mediaType !== 'video')) return
-      if (systemAnswer && mediaType === 'video' && (!VoipBridge.mediaForeground || !VoipBridge.mediaContentLoaded)) {
-        // The system video answer opens the media Ability. Its window must be ready before asking for permission.
-        VoipBridge.pendingVideoAnswer = call.callId
-        VoipBridge.traceIncoming('systemVideoWaitingForWindow', call.callId)
+      const nativeAnswer = systemAnswer && VoipBridge.nativeVoiceStart != null && VoipBridge.business() &&
+        (!VoipBridge.mediaForeground || !VoipBridge.mediaContentLoaded)
+      if (systemAnswer && !nativeAnswer && (!VoipBridge.mediaForeground || !VoipBridge.mediaContentLoaded)) {
+        // The system answer opens the media Ability. Audio capture and routing also need its foreground window.
+        if (VoipBridge.pendingSystemAnswer?.callId !== call.callId) {
+          VoipBridge.pendingSystemAnswer = { callId: call.callId, mediaType }
+          VoipBridge.traceIncoming(`systemAnswerWaitingForWindow media=${mediaType}`, call.callId)
+        }
         return
       }
-      VoipBridge.pendingVideoAnswer = ''
+      VoipBridge.pendingSystemAnswer = null
       VoipBridge.answering = call.callId
       try {
         const allowed = await VoipBridge.ensurePermissions('audio')
-        if (allowed && mediaType === 'video' && run === VoipBridge.generation && VoipBridge.current?.callId === call.callId &&
+        if (allowed && mediaType === 'video' && !nativeAnswer && run === VoipBridge.generation && VoipBridge.current?.callId === call.callId &&
           VoipBridge.current.state === 'ringing') await VoipBridge.ensurePermissions('video')
         if (run !== VoipBridge.generation || VoipBridge.current?.callId !== call.callId || VoipBridge.current.state !== 'ringing') return
         if (systemAnswer) VoipBridge.traceIncoming(`systemAccept media=${mediaType} permission=${allowed}`, call.callId)
@@ -723,8 +732,7 @@ export class VoipBridge {
           if (systemAnswer) VoipBridge.finish('permissionRequired', false)
           return
         }
-        if (systemAnswer && mediaType === 'audio' && VoipBridge.nativeVoiceStart &&
-          VoipBridge.configuration?.apiBaseUrl === VoipBridge.nativeVoiceTestOrigin && VoipBridge.business()) {
+        if (nativeAnswer) {
           VoipBridge.nativeVoiceCallId = call.callId
         }
       } finally { if (run === VoipBridge.generation && VoipBridge.answering === call.callId) VoipBridge.answering = '' }
@@ -738,11 +746,51 @@ export class VoipBridge {
       if (VoipBridge.current?.callId === call.callId) VoipBridge.adopt(next)
     } catch (_) { if (run !== VoipBridge.generation || token !== VoipBridge.configuration?.accessToken || VoipBridge.current?.callId !== call.callId) return; if (action !== 'ready') VoipBridge.finish('failed'); VoipBridge.emit('error', 'CALL_ACTION_FAILED') }
   }
-  static resumeSystemVideoAnswer(): void {
-    const id = VoipBridge.pendingVideoAnswer
-    if (!id || !VoipBridge.mediaForeground || !VoipBridge.mediaContentLoaded || VoipBridge.current?.callId !== id) return
-    VoipBridge.pendingVideoAnswer = ''
-    VoipBridge.action('accept', 'video', true)
+  static resumeSystemAnswer(): void {
+    const pending = VoipBridge.pendingSystemAnswer
+    if (!pending || !VoipBridge.mediaForeground || !VoipBridge.mediaContentLoaded ||
+      VoipBridge.current?.callId !== pending.callId) return
+    VoipBridge.pendingSystemAnswer = null
+    VoipBridge.action('accept', pending.mediaType, true)
+  }
+  static async resumeNativeMedia(): Promise<void> {
+    const id = VoipBridge.nativeVoiceCallId
+    const call = VoipBridge.current
+    const startup = VoipBridge.nativeVoiceStartup
+    if (!id || !startup || (VoipBridge.nativeVoiceHandoff && VoipBridge.nativeVoiceHandoffId === id) || call?.callId !== id ||
+      !VoipBridge.mediaForeground || !VoipBridge.mediaContentLoaded) return
+    const handoff = VoipBridge.handoffNativeMedia(id, call, startup)
+    VoipBridge.nativeVoiceHandoff = handoff
+    VoipBridge.nativeVoiceHandoffId = id
+    try { await handoff } finally {
+      if (VoipBridge.nativeVoiceHandoff === handoff) {
+        VoipBridge.nativeVoiceHandoff = null
+        VoipBridge.nativeVoiceHandoffId = ''
+      }
+    }
+  }
+  private static async handoffNativeMedia(id: string, call: CallData, startup: Promise<void>): Promise<void> {
+    try { await startup } catch (_) { return }
+    if (VoipBridge.nativeVoiceCallId !== id || VoipBridge.current?.callId !== id || !VoipBridge.mediaForeground) return
+    if (call.mediaType === 'video' && !await VoipBridge.ensurePermissions('video')) {
+      VoipBridge.camera = false
+      VoipBridge.emit('camera', '', undefined, '', false)
+    }
+    if (VoipBridge.nativeVoiceCallId !== id || VoipBridge.current?.callId !== id || !VoipBridge.mediaForeground) return
+    VoipBridge.nativeVoiceCallId = ''
+    VoipBridge.nativeVoiceStartup = null
+    try { await VoipBridge.nativeVoiceStop?.() } catch (error) {
+      if (VoipBridge.current?.callId === id) {
+        VoipBridge.traceIncoming(`nativeVoiceHandoffFailed code=${(error as BusinessError).code}`, id)
+        VoipBridge.finish('mediaFailed')
+      }
+      return
+    }
+    if (VoipBridge.current?.callId === id) {
+      if (!VoipBridge.mediaForeground) VoipBridge.nativeVoiceCallId = id
+      VoipBridge.nativeHandoffCallId = id
+      VoipBridge.startMedia(call)
+    }
   }
   static async ensurePermissions(mediaType: string): Promise<boolean> {
     const context = VoipBridge.mediaForeground ? (VoipBridge.mediaContext ?? VoipBridge.context) : VoipBridge.context
@@ -792,7 +840,10 @@ export class VoipBridge {
     })
   }
   static async connect(call: CallData): Promise<void> {
-    VoipBridge.mediaId = call.callId; VoipBridge.connected = false; VoipBridge.peerReady = false; VoipBridge.readySent = false
+    const handoff = VoipBridge.nativeHandoffCallId === call.callId
+    VoipBridge.nativeHandoffCallId = ''
+    VoipBridge.mediaId = call.callId
+    if (!handoff) { VoipBridge.connected = false; VoipBridge.peerReady = false; VoipBridge.readySent = false }
     if (call.mediaType !== 'video') VoipBridge.camera = false
     const run = VoipBridge.generation
     VoipBridge.traceIncoming('mediaCredentialsStarting', call.callId)
@@ -807,7 +858,10 @@ export class VoipBridge {
       const context = VoipBridge.context, start = VoipBridge.nativeVoiceStart
       const token = credentials.participantToken
       if (!context || !start || !token) throw new Error('CALL_NATIVE_AUDIO_UNAVAILABLE')
-      await start(context, call.callId, signal, token, VoipBridge.microphone)
+      const startup = start(context, call.callId, signal, token, VoipBridge.microphone)
+      VoipBridge.nativeVoiceStartup = startup
+      await startup
+      if (VoipBridge.mediaForeground && VoipBridge.mediaContentLoaded) VoipBridge.resumeNativeMedia()
       return
     }
     const peerId = call.callerId === VoipBridge.configuration?.userId ? call.calleeId : call.callerId
@@ -834,7 +888,10 @@ export class VoipBridge {
       if (command.op === 'microphone') VoipBridge.nativeVoiceMute?.(command.enabled !== true)
       if (command.op === 'disconnect') {
         VoipBridge.nativeVoiceCallId = ''
-        VoipBridge.nativeVoiceStop?.()
+        VoipBridge.nativeVoiceStartup = null
+        const stop = VoipBridge.nativeVoiceStop
+        if (stop) stop().catch((error: BusinessError) =>
+          VoipBridge.traceIncoming(`nativeVoiceStopFailed code=${error.code}`, command.callId ?? ''))
       }
       return
     }
@@ -1707,7 +1764,8 @@ export class VoipBridge {
     VoipBridge.releaseIncomingControl()
     VoipBridge.stopIncomingRingtone()
     VoipBridge.stopOutgoingRingtone()
-    VoipBridge.pendingVideoAnswer = ''
+    VoipBridge.pendingSystemAnswer = null
+    VoipBridge.nativeHandoffCallId = ''
     const call = VoipBridge.current
     if (call) VoipBridge.traceIncoming(`finish reason=${reason || 'unspecified'} state=${call.state} notifyRemote=${notifyRemote}`, call.callId)
     if (notifyRemote && call && VoipBridge.business()) VoipBridge.notifyBusinessEnd(call, reason)

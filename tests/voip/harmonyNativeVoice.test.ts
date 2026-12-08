@@ -4,7 +4,7 @@ import vm from 'node:vm';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const kits = vi.hoisted(() => ({
-  bridge: { current: { callId: 'voice-call' }, traceIncoming: vi.fn(), mediaEvent: vi.fn() },
+  bridge: { current: { callId: 'voice-call' }, nativeVoiceCallId: 'voice-call', traceIncoming: vi.fn(), mediaEvent: vi.fn() },
   createCapturer: vi.fn(),
   createRenderer: vi.fn(),
   startBackground: vi.fn(),
@@ -84,6 +84,8 @@ const capturer = audioResource(), renderer = audioResource();
 
 beforeEach(() => {
   vi.clearAllMocks();
+  kits.bridge.current = { callId: 'voice-call' };
+  kits.bridge.nativeVoiceCallId = 'voice-call';
   kits.makeId.mockReset().mockReturnValue('491a4fb1-fdde-4d52-bb37-767044110e00');
   kits.createCapturer.mockReset().mockResolvedValue(capturer);
   kits.createRenderer.mockReset().mockResolvedValue(renderer);
@@ -92,6 +94,18 @@ beforeEach(() => {
 });
 
 describe('Harmony native voice hangup', () => {
+  it('keeps the background task when duplicate starts race for one call', async () => {
+    await Promise.all([startCall(), startCall()]);
+    try {
+      expect(kits.startBackground).toHaveBeenCalledOnce();
+      expect(kits.createCapturer).toHaveBeenCalledOnce();
+      expect(kits.stopBackground).not.toHaveBeenCalled();
+    } finally {
+      await HarmonyNativeVoice.stop();
+    }
+    expect(kits.stopBackground).toHaveBeenCalledExactlyOnceWith(context);
+  });
+
   it('releases the microphone while renderer creation is pending and releases its late result', async () => {
     const creatingRenderer = deferred<typeof renderer>();
     kits.createRenderer.mockReturnValueOnce(creatingRenderer.promise);
@@ -111,31 +125,26 @@ describe('Harmony native voice hangup', () => {
     }
     expect(renderer.start).not.toHaveBeenCalled();
     expect(renderer.release).toHaveBeenCalledOnce();
-    expect(kits.startBackground).not.toHaveBeenCalled();
+    expect(kits.startBackground).toHaveBeenCalledOnce();
     expect(kits.bridge.traceIncoming).toHaveBeenCalledWith('nativeVoiceReleased', 'voice-call');
   });
 
-  it('confirms each audio resource before it can confirm a pending background task stop', async () => {
+  it('cancels a call while the background task is starting without opening audio', async () => {
     const startingTask = deferred<void>();
     kits.startBackground.mockReturnValueOnce(startingTask.promise);
-    await startCall();
+    const opening = startCall();
     try {
       await vi.waitFor(() => expect(kits.startBackground).toHaveBeenCalledOnce());
-      HarmonyNativeVoice.stop();
-      await vi.waitFor(() => {
-        expect(capturer.release).toHaveBeenCalledOnce();
-        expect(renderer.release).toHaveBeenCalledOnce();
-      });
+      expect(kits.createCapturer).not.toHaveBeenCalled();
+      kits.bridge.nativeVoiceCallId = '';
+      await HarmonyNativeVoice.stop();
       expect(kits.stopBackground).not.toHaveBeenCalled();
-      expect(kits.bridge.traceIncoming).not.toHaveBeenCalledWith('nativeVoiceReleased', 'voice-call');
     } finally {
       startingTask.resolve();
-      HarmonyNativeVoice.stop();
-      await HarmonyNativeVoice.cleanup;
+      await opening;
     }
     expect(kits.stopBackground).toHaveBeenCalledExactlyOnceWith(context);
-    expect(kits.bridge.traceIncoming).toHaveBeenCalledWith('nativeVoiceResourceReleased resource=backgroundTask', 'voice-call');
-    expect(kits.bridge.traceIncoming).toHaveBeenCalledWith('nativeVoiceReleased', 'voice-call');
+    expect(kits.createCapturer).not.toHaveBeenCalled();
   });
 
   it('reports the failed resource instead of confirming the whole call released', async () => {

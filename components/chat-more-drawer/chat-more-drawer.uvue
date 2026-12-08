@@ -12,6 +12,7 @@
   <view
     v-if="rendered"
     class="cmd-layer"
+    :style="layerHitStyle"
     @click="handleMaskTap"
     @touchstart="handleSwipeStart($event)"
     @touchmove="handleSwipeMove($event)"
@@ -20,11 +21,16 @@
   >
     <!-- 遮罩：与浮窗同层同高（只盖消息内容区），点击关闭。
          不透明度改走 inline：左滑拉出时随面板露出比例实时渐显，开/合动画期走 220ms 过渡 -->
-    <view class="cmd-mask" :style="{ opacity: maskOpacity, transitionDuration: dragging ? '0ms' : '220ms' }" />
+    <!-- pointer-events 同时落在遮罩与面板：原生端 pointer-events 不保证像 H5 那样继承，
+         关闭态若只关根层，全屏遮罩仍可能拦住消息列表的点击。 -->
+    <view
+      class="cmd-mask"
+      :style="{ opacity: maskOpacity, transitionDuration: dragging ? '0ms' : '220ms', 'pointer-events': layerActive ? 'auto' : 'none' }"
+    />
     <!-- 面板：右侧贴边，33% 屏宽，transform 滑入/滑出（px 位移，uvue 不用百分比 transform） -->
     <view
       class="cmd-panel"
-      :style="{ transform: 'translateX(' + panelOffsetPx + 'px)', transitionDuration: dragging ? '0ms' : '240ms' }"
+      :style="{ transform: 'translateX(' + panelOffsetPx + 'px)', transitionDuration: dragging ? '0ms' : '240ms', 'pointer-events': layerActive ? 'auto' : 'none' }"
       @click.stop
     >
       <scroll-view
@@ -162,10 +168,16 @@
     return out;
   });
 
-  /** 是否挂载（关闭动画结束后才卸掉整棵子树）。 */
+  /** 是否挂载：首次打开建立，之后**永不卸载**（浮窗内容只渲染一次，后续开合复用同一棵子树）。 */
   const rendered = ref<boolean>(false);
   /** 是否处于展开态（= 面板已落位或正在落位；驱动遮罩与手势守卫）。 */
   const shown = ref<boolean>(false);
+  /** 整层是否接收触摸：展开/开合动画期间为 true；关闭态整层 pointer-events:none，
+   *  常驻在旁边也不会挡住消息列表的点击（不卸载子树 = 不再重复渲染浮窗）。 */
+  const layerActive = ref<boolean>(false);
+  /** 触摸闸门的内联样式（每次翻转只重算这一个字符串）。 */
+  const layerHitStyle = computed((): string =>
+    layerActive.value == true ? "pointer-events: auto;" : "pointer-events: none;");
   // #ifdef APP-HARMONY
   /** 图标节点放行闸门（见模板内注释）：面板滑入落位后才创建 <image>。
    *  鸿蒙上在离屏 / 动画帧里诞生的图片节点不会补绘，会永久空白；本仓既有口径见
@@ -184,7 +196,7 @@
   /** 面板实际宽度（= .cmd-panel 的 33% 屏宽）。
    *  ★隐藏位移与「左滑跟手」都以它为基准：面板完全在屏外只需要右移自身宽度，
    *    用窗口宽会多走 2/3 空路程，跟手时手指要滑很远面板才露头。 */
-  const panelWidthPx = windowWidthPx * 0.33;
+  let panelWidthPx = windowWidthPx * 0.33;
   /** 面板横向位移 px（= 面板宽 = 完全在屏外；0 = 展开到位）。
    *  ★不用 translateX(100%)：uvue 对百分比 transform 支持不稳（lime-popup 里已被注释掉）。 */
   const panelOffsetPx = ref<number>(panelWidthPx);
@@ -202,6 +214,20 @@
   let closeTimer: number = 0;
   /** 「下一拍再改位移」的计时器（见 schedulePanelShift）。 */
   let slideTimer: number = 0;
+
+  /** 子树常驻后不再每次打开重新 setup：窗口尺寸若在常驻期间变化（旋转 / 分屏），
+   *  开合前刷新屏宽与位移基准，否则左滑跟手的 1:1 映射会按旧屏宽走。 */
+  function refreshPanelMetrics(): void {
+    const info = uni.getWindowInfo();
+    if (info.windowWidth > 0 && info.windowWidth != windowWidthPx) {
+      windowWidthPx = info.windowWidth;
+      panelWidthPx = windowWidthPx * 0.33;
+      if (shown.value != true) {
+        // 关闭态面板不可见，直接落到新的屏外位移（无过渡需求）。
+        panelOffsetPx.value = panelWidthPx;
+      }
+    }
+  }
 
   function clearTimers(): void {
     if (openTimer != 0) {
@@ -247,20 +273,25 @@
     schedulePanelShift(0);
     // #ifdef APP-HARMONY
     // 图标在滑入结束（下一拍起跑 + 240ms 过渡）之后再放行，见 template 内的注释。
-    if (contentTimer != 0) {
-      clearTimeout(contentTimer);
-      contentTimer = 0;
-    }
-    contentTimer = setTimeout((): void => {
-      contentTimer = 0;
-      if (rendered.value == true) {
-        contentOn.value = true;
+    // 只在首次挂载那一轮放行：子树常驻缓存后图标节点已建好，后续开合不再重建。
+    if (contentOn.value != true) {
+      if (contentTimer != 0) {
+        clearTimeout(contentTimer);
+        contentTimer = 0;
       }
-    }, CONTENT_GATE_MS + 16) as number;
+      contentTimer = setTimeout((): void => {
+        contentTimer = 0;
+        // 已关闭就不再放行：鸿蒙在离屏 / 关闭动画帧里建的图片节点不会补绘，
+        // 等下一次打开仍在展开态时再建（contentOn 保持 false）。
+        if (rendered.value == true && shown.value == true) {
+          contentOn.value = true;
+        }
+      }, CONTENT_GATE_MS + 16) as number;
+    }
     // #endif
   }
 
-  /** 关闭：播滑出动画后卸载。 */
+  /** 关闭：播滑出动画，落位后把整层降为不可触摸（面板与内容常驻缓存，不卸载子树）。 */
   function close(): void {
     if (rendered.value != true) return;
     clearTimers();
@@ -270,7 +301,7 @@
     schedulePanelShift(panelWidthPx);
     closeTimer = setTimeout((): void => {
       closeTimer = 0;
-      rendered.value = false;
+      layerActive.value = false;
     }, 240 + 16) as number;
   }
 
@@ -281,6 +312,11 @@
     if (rendered.value && shown.value) return;
     if (openTimer != 0) return;
     clearTimers();
+    refreshPanelMetrics();
+    layerActive.value = true;
+    // 子树常驻后不再靠卸载复位脚本状态：新一次打开不应继承上一轮的「吞点击」窗口，
+    // 否则关闭后 300ms 内重开并点第一行会被误吞。
+    swallowClickUntil = 0;
     dragOpening = false;
     // 关到一半又被要求打开：不重挂，直接接着滑回。
     if (rendered.value) {
@@ -296,8 +332,8 @@
     maskOpacity.value = "0";
     rendered.value = true;
     // #ifdef APP-HARMONY
-    // 每次打开都从「无图标」重建一次：即便某次节点状态异常，重开即自愈。
-    contentOn.value = false;
+    // 首次挂载从「无图标」起（contentOn 初值即 false，见 settleOpen 的放行闸门）；
+    // 子树常驻后不复位，避免每次开合都重建图标。
     // #endif
     openTimer = setTimeout((): void => {
       openTimer = 0;
@@ -321,15 +357,15 @@
     // 已展开（含按钮打开中）：不接管，页面后续 update/end 由 dragOpening 闸门空放。
     if (rendered.value && shown.value) return;
     clearTimers();
+    refreshPanelMetrics();
+    layerActive.value = true;
     panelOffsetPx.value = panelWidthPx;
     maskOpacity.value = "0";
     rendered.value = true;
     shown.value = true;
     dragging.value = true;
     dragOpening = true;
-    // #ifdef APP-HARMONY
-    contentOn.value = false;
-    // #endif
+    // 鸿蒙图标闸门同样不复位：常驻面板的图标节点已建好，重建只会多一次空白闪烁。
   }
 
   /** 跟手位移：leftDistance = 手指相对起点的左移量（px）；面板宽即拉满（1:1 映射）。 */
@@ -469,12 +505,12 @@
     // swallowClickUntil 管面板内右滑收抽屉；模块级闸门管页面根手势（左滑拉抽屉/纵滑）派生。
     if (Date.now() < swallowClickUntil || isChatSwipeClickSwallowed()) return;
     clearTimers();
+    layerActive.value = false;
     dragging.value = false;
     dragOpening = false;
     shown.value = false;
     maskOpacity.value = "0";
     panelOffsetPx.value = panelWidthPx;
-    rendered.value = false;
     emit("action", id);
   }
 

@@ -277,3 +277,13 @@ it("clears page-owned timers and aborts video downloads even when native abort g
   expect(task).not.toHaveBeenCalled();
   expect(progress).not.toHaveBeenCalled();
 });
+
+it("keeps message scans out of repeated chat scroll position probes", () => {
+  const probe = body(chat, "checkJumpLatest");
+  expect(probe).toContain("markNewMsgTipSeen()");
+  expect(probe).toContain("refreshNewMsgTipCount()");
+  expect(body(chat, "maxSeq")).toContain("return latestMessageSeq.value");
+  expect(body(chat, "refreshNewMsgTipCount")).toContain("newMsgTipCount = unreadTipCount.value");
+  expect(body(chat, "maxSeq")).not.toContain("messages.value");
+  expect(body(chat, "refreshNewMsgTipCount")).not.toContain("messages.value");
+});

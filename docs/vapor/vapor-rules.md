@@ -178,7 +178,7 @@ vapor 下 `scroll-x`/`scroll-y` 被忽略（编译告警 `Property 'scroll-y' is
 
 #### V10 uvue/纯 uts 禁原生 API
 
-vapor 用 js 引擎驱动页面，uvue 页面与纯 uts 文件**不能** `import` `java.*`/`android.*`/`androidx.*`/`kotlin.*`，也不能直接用 `UTSAndroid`/`UTSiOS`；相关能力收敛进 uts 插件（`uni_modules/*/utssdk/app-android/` 内不受限）。主线预扫 16 个文件命中（conversation-input、chat-view、utils/imPushClient.uts、utils/fileUploader.uts 等），是合并的最大改造面之一。旧线样板：下载进公共目录恢复时新增 `uni_modules/nuwax-android-downloads` 插件封装 MediaStore（commit `bc3c200f`）。
+vapor 用 js 引擎驱动页面，uvue 页面与纯 uts 文件**不能** `import` `java.*`/`android.*`/`androidx.*`/`kotlin.*`，也不能直接用 `UTSAndroid`/`UTSiOS`；相关能力收敛进 uts 插件（`uni_modules/*/utssdk/app-android/` 内不受限；审计对任意路径下的 `utssdk/` 目录都按插件源码豁免，包括打包脚本里暂存、打包时再拷进 uni_modules 的云插件源码）。主线预扫 16 个文件命中（conversation-input、chat-view、utils/imPushClient.uts、utils/fileUploader.uts 等），是合并的最大改造面之一。旧线样板：下载进公共目录恢复时新增 `uni_modules/nuwax-android-downloads` 插件封装 MediaStore（commit `bc3c200f`）。
 
 审计脚本的两条教训（2026-12-02）：
 

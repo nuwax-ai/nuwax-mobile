@@ -1,4 +1,6 @@
 import ActivityManager from 'android.app.ActivityManager';
+import AudioManager from 'android.media.AudioManager';
+import AudioAttributes from 'android.media.AudioAttributes';
 import BluetoothAdapter from 'android.bluetooth.BluetoothAdapter';
 import Context from 'android.content.Context';
 import Intent from 'android.content.Intent';
@@ -6,6 +8,8 @@ import PackageInfo from 'android.content.pm.PackageInfo';
 import LocationManager from 'android.location.LocationManager';
 import Build from 'android.os.Build';
 import PowerManager from 'android.os.PowerManager';
+import VibrationEffect from 'android.os.VibrationEffect';
+import Vibrator from 'android.os.Vibrator';
 import Settings from 'android.provider.Settings';
 import Uri from 'android.net.Uri';
 
@@ -18,6 +22,7 @@ import Uri from 'android.net.Uri';
  * 服务对象（调用方导出签名与语义保持不变）：
  * - utils/provisioning/androidBleEnvironment.uts —— 蓝牙开关 / 定位开关 / 机型信息 / 蓝牙与定位设置页
  * - utils/push/pushBackgroundStatus.uts —— FCM 可用性 / 电池优化忽略 / 后台限制 / 应用详情设置页
+ * - utils/im/foregroundCallAlert.uts —— 铃声模式 / 来电波形振动
  *
  * 约定（与下沉前业务层的 try/catch 口径一致）：
  * - 所有函数都不向调用方抛异常，失败一律走返回值兜底；
@@ -212,4 +217,65 @@ export function openAppDetailsSettings(): boolean {
   } catch (_e) {
     return false;
   }
+}
+
+// ===== 来电提示（utils/im/foregroundCallAlert.uts） =====
+
+/** 来电波形振动器；首次成功启动后复用，供 stopRingtoneVibration 取消。 */
+let ringtoneVibrator: Vibrator | null = null;
+
+/**
+ * 系统铃声模式。返回 "normal" | "vibrate" | "silent"。
+ *
+ * 取不到 context / AudioManager 或原生调用抛错时返回 "normal"（与前台来电提示
+ * 「读不到就按正常响铃」的兜底口径一致）。
+ */
+export function getRingerModeState(): string {
+  try {
+    const context = UTSAndroid.getAppContext();
+    if (context == null) return "normal";
+    const manager = context!!.getSystemService(Context.AUDIO_SERVICE) as AudioManager;
+    if (manager == null) return "normal";
+    const mode = manager.getRingerMode();
+    if (mode == AudioManager.RINGER_MODE_SILENT) return "silent";
+    if (mode == AudioManager.RINGER_MODE_VIBRATE) return "vibrate";
+    return "normal";
+  } catch (_e) {
+    return "normal";
+  }
+}
+
+/**
+ * 按来电铃声波形启动循环振动（与后台 VoipCallService.startAlerts 同一波形：立即振 250ms、停 1000ms、循环），
+ * 返回是否已启动。
+ *
+ * API 26+ 才有带 AudioAttributes 的波形振动；SDK_INT < 26、设备无振动器或原生调用抛错时返回 false，
+ * 调用方回落到短振动。
+ */
+export function startRingtoneVibration(): boolean {
+  try {
+    if (Build.VERSION.SDK_INT < 26) return false;
+    const context = UTSAndroid.getAppContext();
+    if (context == null) return false;
+    if (ringtoneVibrator == null) {
+      const vibrator = context!!.getSystemService(Context.VIBRATOR_SERVICE) as Vibrator;
+      if (vibrator == null || !vibrator.hasVibrator()) return false;
+      ringtoneVibrator = vibrator;
+    }
+    const attributes = new AudioAttributes.Builder()
+      .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
+      .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+      .build();
+    (ringtoneVibrator as Vibrator).vibrate(VibrationEffect.createWaveform(longArrayOf(0, 250, 1000), 0), attributes);
+    return true;
+  } catch (_e) {
+    return false;
+  }
+}
+
+/** 停止 startRingtoneVibration 启动的循环振动；未启动过时无操作。 */
+export function stopRingtoneVibration(): void {
+  try {
+    if (ringtoneVibrator != null) (ringtoneVibrator as Vibrator).cancel();
+  } catch (_e) {}
 }

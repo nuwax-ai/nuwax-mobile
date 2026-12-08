@@ -61,7 +61,11 @@ function streamService() {
     chatSuggestList: { value: [] }, streamingAssistantText: { value: "" }, streamingAssistantMessageId: { value: "" },
     conversationInfo: { value: unnamed }, conversationId: { value: 11 }, needUpdateTopicRef: { value: false },
     messageList: { value: unnamed.messageList },
+    // 蒸汽线：handleConversation 发起时会重置流式节奏 / 重排标记（ref）并重置 burst 探测器
+    streamDisplayPacing: { value: false }, streamContentMayRelayout: { value: true },
   };
+  // 只抽了方法文本拼类，没有字段初始化器，探测器需要手动补上
+  service.streamBurstDetector = { reset: vi.fn(), record: () => false };
   service.streamGeneration = 0;
   service.endStreamListDraft = vi.fn();
   service.handleChangeMessageList = vi.fn();

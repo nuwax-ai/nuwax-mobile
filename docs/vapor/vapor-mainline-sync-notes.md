@@ -2,6 +2,7 @@
 
 > 更新时间：2026-08-19 · vapor 线：`feat/nuwa-zhuoda-2026.07-vapor`（HEAD `a57e2e96`）
 > 主线：`origin/feat/nuwa-zhuoda-2026.07`（已前进至 `fc5ce807`）
+> 2026-12-08：已合入 feat-2026.12.10 主线，本次记录见 [§六](#六2026-12-08-合入-feat-20261210-主线)；§二 的差异清单以 §六 为准
 
 ## 一、为什么要继续同步主分支
 
@@ -81,3 +82,31 @@ vapor 线从主线（`36603849` / 合入点 `b327d594`）分叉后已独立演�
 
 - `pages/test-webview-crash/`（iOS26 崩溃最小复现页，未注册 pages.json，验证通过后删除）
 - `agent-detail` 内 `[AgentDetailWebView]` / webview 页 `[WebViewDiag]` 诊断日志（问题稳定后可降噪）
+
+## 六、2026-12-08 合入 feat-2026.12.10 主线
+
+**范围**：`fix/nuwa-zhuoda-2026.12-im-scroll-memory@5c69baaf2`（基于 `feat-2026.12.10@3ac1978f1`），分叉点 `5796d9a85`（12-03 的 feat-2026.11）。源文件 280 个（101 个新增），合并提交 `55d59880d`。主线这次带来新的三端原生插件 `nuwax-diagnostic-logs`，以及 `nuwax-push-keepalive`（Android JobService）、`nuwax-livekit`（鸿蒙音频）、`nuwax-voip`（iOS 去个推）的原生改动——都只在自定义基座里生效。
+
+**冲突**：18 个文件 30 处，按「蒸汽侧结构、主线侧功能」解决，明细见合并提交说明。
+
+**自动合并但语义会坏的一处（下次合并照这个查）**：蒸汽侧 12 月把 `.mr-more-row` 当死规则删了，主线这次新做的会议「更多」弹窗又用上了它，git 不报冲突、规则静默消失。查法：把合并结果与主线做「模板在用、主线有规则、合并结果没规则」的类名对账。
+
+**蒸汽对齐**（审计业务 16 处 → 0）：
+
+- V10：`utils/im/foregroundCallAlert.uts`（铃声模式、来电波形振动）下沉 `nuwax-android-device-env`；`openVendorStartupSettings`（小米自启动页）下沉 `nuwax-android-permissions`
+- V03：`permission-guide.uvue` 紧凑行的后代选择器 → `--compact` 变体单类
+- V06：`contact-row-item`、`todo-create-sheet`、`todo-submission-sheet` 补 `defineOptions`
+- V07：`todo-assignees` 已选头像横滑去掉 `scroll-x/y`
+- V32：`system-messages.uvue` 的 `JSON.parse` 补 try/catch
+- 审计脚本：`utssdk/` 目录一律按 uts 插件源码看待（打包脚本里暂存的云插件源码不再误报 V10）
+
+**单测**（1482 个用例，本机依赖已齐）：合并结果失败 99 个，主线基线 102 个、合并前蒸汽 tip 97 个（共 1422）；**合并新增失败 0**。剩余 99 个在主线上同样失败（`vendorCallPermissionPolicy`、`pushSend`、`qaBuild` 等，主线改了实现没更新测试）。顺手修了蒸汽线自己原有的 17 个（`voxAudioAvailability` 缺 `defineOptions` 桩、`conversationTitleBootstrap` 缺 `streamDisplayPacing` / `streamBurstDetector` 桩）。
+
+**本次没做**：未编译、未上模拟器 / 真机（按约定只做静态检查）。下次编译 / 冒烟时重点看：
+
+- [ ] V08：`scroll-view` / `swiper` 布尔属性默认值是否翻转（看编译警告）
+- [ ] `chat-more-drawer`（主线新「会话右侧抽屉」）靠 inline `transform: translateX(...)` 做拖拽位移，蒸汽包是否生效
+- [ ] 会议「更多」弹窗的按压态改成 touchstart/touchend 驱动 `--pressed`（原后代选择器），三端表现
+- [ ] `utils/diagnostics/*` 的帧调度 / 性能采集在蒸汽包的可用性
+- [ ] `custom-nav-bar` 的 `centerTitle`：`pointer-events: none` 与 `z-index` 在蒸汽包是否生效
+- [ ] §四 的回归清单仍然适用

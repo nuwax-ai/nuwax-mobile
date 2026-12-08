@@ -665,7 +665,9 @@ function auditScriptBlocks(filePath, scriptBlocks, ctx, isUvue) {
       if (/ensureWebviewContextEvalJS(?:ById)?\s*\(\s*$/.test(before)) continue;
       addViolation('V24', filePath, b.baseLine + rawLineOf(cw.index), '蒸汽模式 context 缺 evalJS → createWebviewContext 的返回值须用 ensureWebviewContextEvalJS(ById) 包一层（utils/webviewContextShim.uts）');
     }
-    if (!/(^|\/)uni_modules\/[^/]+\/utssdk\//.test(filePath)) {
+    // uts 插件源码目录内不受限：uni_modules/<插件>/utssdk/，以及打包脚本里暂存、打包时再拷进 uni_modules 的
+    // 插件源码（如 scripts/android-esp/local-crash-qa/cloud-plugin/utssdk/）——凡是 utssdk/ 目录都按插件源码看待
+    if (!/(^|\/)utssdk\//.test(filePath)) {
       // import 路径在字符串里，codeSafe 已把字符串抹空，必须用保留字符串的副本匹配
       const NATIVE_IMPORT = /(?:\bfrom|\bimport|\brequire)\s*\(?\s*["'](java|javax|android|androidx|kotlin|kotlinx|com|io|org|platform|darwin|@kit|@ohos)\.[\w.]*["']/g;
       const seenImport = new Set();

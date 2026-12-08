@@ -13,6 +13,8 @@ function executeSetup(source: string, context: Record<string, unknown>, expose: 
   const script = source.match(/<script setup lang="uts">([\s\S]*?)<\/script>/)![1]
     .replace(/^\s*import .+;\s*$/gm, '');
   return runInNewContext(transformSync(`${script}\n;({${expose}});`, { loader: 'ts' }).code, {
+    // vapor：组件按规约 V06 带 defineOptions({ styleIsolation })，这里只跑 setup 逻辑，给个空实现
+    defineOptions: () => {},
     ref, computed, watch: vi.fn(), onLoad: vi.fn(), onMounted: vi.fn(), onUnmounted: vi.fn(),
     emptyI18nParams: () => ({}), translateFn: (key: string) => key,
     apiResCode: (res: { code: string }) => res.code,

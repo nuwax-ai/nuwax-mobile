@@ -2,7 +2,7 @@
  * 日程页列表数据。按窗口调用我创建的日程接口，再折成现有卡片用的条目。
  */
 import { SUCCESS_CODE } from "@/constants/codes.constants";
-import { CalendarCategoryEnum, CalendarEventStatusEnum } from "@/types/enums/calendar";
+import { CalendarCategoryEnum, CalendarEventStatusEnum, CalendarRemindTypeEnum, CalendarRepeatFreqEnum } from "@/types/enums/calendar";
 import { CalendarEventQueryReq } from "@/types/interfaces/calendar";
 import { apiCalendarListMyCreated } from "@/servers/calendar/calendar.uts";
 import { apiResCode, apiResData } from "@/utils/apiResponse";
@@ -49,28 +49,55 @@ function asObject(raw: any | null): UTSJSONObject | null {
   }
 }
 
+/**
+ * 兼容真实数组，以及 JSON 解析后变成数字键对象的列表（participants 在部分平台会这样返回）。
+ * 与 todo-detail 的 participants 解析保持一致，避免嵌套数组被当成「非数组」丢掉。
+ */
 function asRecordList(raw: any | null): UTSJSONObject[] {
   const list: UTSJSONObject[] = [];
   if (raw == null) {
     return list;
   }
-  try {
-    const text = JSON.stringify(raw);
-    if (text == null || text.length == 0 || text.charAt(0) != "[") {
-      return list;
-    }
-    const parsed = JSON.parse(text) as UTSJSONObject[] | null;
-    if (parsed == null) {
-      return list;
-    }
-    for (let i = 0; i < parsed.length; i++) {
-      const row = parsed[i];
-      if (row != null) {
-        list.push(row);
+  const items: any[] = [];
+  if (Array.isArray(raw)) {
+    const rows = raw as any[];
+    for (let i = 0; i < rows.length; i++) {
+      if (rows[i] != null) {
+        items.push(rows[i]);
       }
     }
-  } catch (_error) {
-    return list;
+  } else {
+    try {
+      const text = JSON.stringify(raw);
+      if (text != null && text.length > 0) {
+        const parsed = JSON.parse(text);
+        if (Array.isArray(parsed)) {
+          const rows = parsed as any[];
+          for (let i = 0; i < rows.length; i++) {
+            if (rows[i] != null) {
+              items.push(rows[i]);
+            }
+          }
+        } else if (parsed != null) {
+          const obj = parsed as UTSJSONObject;
+          const keys = UTSJSONObject.keys(obj);
+          for (let i = 0; i < keys.length; i++) {
+            const value = obj[keys[i]];
+            if (value != null) {
+              items.push(value);
+            }
+          }
+        }
+      }
+    } catch (_error) {
+      return list;
+    }
+  }
+  for (let i = 0; i < items.length; i++) {
+    const row = asObject(items[i]);
+    if (row != null) {
+      list.push(row);
+    }
   }
   return list;
 }
@@ -99,45 +126,34 @@ function nextDate(iso: string): string {
   return toIso(next[0], next[1], next[2]);
 }
 
-function extraValue(obj: UTSJSONObject, key: string): string {
-  const fields = asRecordList(obj["extraFields"]);
-  for (let i = 0; i < fields.length; i++) {
-    if (readText(fields[i], "key") == key) {
-      return readText(fields[i], "value");
-    }
-  }
-  return "";
-}
-
+/**
+ * 服务端提醒字段映射回页面选项，规则与新建提交一致：
+ * remindEnabled=false → none；ONCE → start（准时提醒，不提前）；
+ * REPEAT → 「m<分钟数>」，原样保留服务端的提前量，不截断到固定档位。
+ * 固定档位（m5/m15/m30/h1/d1）由页面自行格式化展示。
+ */
 function remindKey(obj: UTSJSONObject): string {
   if (!readBool(obj, "remindEnabled")) {
     return "none";
   }
-  // 提前分钟数按 remindIntervalMinutes 存：>0 用它；为 0/缺失时兜底读老的
-  // remindBeforeMinutes（老数据/其它端写入的记录）；都为 0 视为「准时」。
-  let minutes = parseInt(readText(obj, "remindIntervalMinutes"));
+  if (readText(obj, "remindType") == `${CalendarRemindTypeEnum.ONCE}`) {
+    return "start";
+  }
+  let minutes = parseInt(readText(obj, "remindBeforeMinutes"));
   if (isNaN(minutes) || minutes <= 0) {
-    minutes = parseInt(readText(obj, "remindBeforeMinutes"));
+    minutes = parseInt(readText(obj, "remindIntervalMinutes"));
   }
   if (isNaN(minutes) || minutes <= 0) {
     return "start";
   }
-  if (minutes == 5) {
-    return "m5";
-  }
-  if (minutes == 15) {
-    return "m15";
-  }
-  if (minutes == 30) {
-    return "m30";
-  }
+  // 60 / 1440 复用页面的「1 小时 / 1 天」档位，数值不变；其余原样返回 m<分钟数>。
   if (minutes == 60) {
     return "h1";
   }
   if (minutes == 1440) {
     return "d1";
   }
-  return "m15";
+  return "m" + minutes;
 }
 
 function noteFailure(): void {
@@ -275,6 +291,44 @@ export function scheduleItemsOnDate(items: ScheduleItem[], iso: string): Schedul
 }
 
 /**
+ * 服务端 repeat（CalendarRepeatDto）映射回页面用的 key（none / daily / weekly / monthly / yearly）。
+ * 只认结构化 repeat 字段；历史上塞进 extraFields 的 repeat 不再读取。
+ */
+function repeatKey(obj: UTSJSONObject): string {
+  const rule = asObject(obj["repeat"]);
+  if (rule == null) {
+    return "none";
+  }
+  const freq = readText(rule, "freq");
+  if (freq == `${CalendarRepeatFreqEnum.DAILY}`) {
+    return "daily";
+  }
+  if (freq == `${CalendarRepeatFreqEnum.WEEKLY}`) {
+    return "weekly";
+  }
+  if (freq == `${CalendarRepeatFreqEnum.MONTHLY}`) {
+    return "monthly";
+  }
+  if (freq == `${CalendarRepeatFreqEnum.YEARLY}`) {
+    return "yearly";
+  }
+  return "none";
+}
+
+/**
+ * 详情记录里的参与人原始列表（含 nickName / userName / avatar / role）。
+ * 编辑页用它直接回显昵称和头像，不必先显示 userId 再等联系人目录回填。
+ */
+export function scheduleParticipantRecords(raw: any | null): UTSJSONObject[] {
+  const list: UTSJSONObject[] = [];
+  const obj = asObject(raw);
+  if (obj == null) {
+    return list;
+  }
+  return asRecordList(obj["participants"]);
+}
+
+/**
  * 详情接口记录转成编辑页用的本地结构。读不到 id 或开始日期时返回 null。
  */
 export function scheduleEventFromRecord(raw: any | null): ScheduleEvent | null {
@@ -301,22 +355,21 @@ export function scheduleEventFromRecord(raw: any | null): ScheduleEvent | null {
   event.location = readText(obj, "location");
   event.notes = readText(obj, "description");
   event.groupConvId = readText(obj, "groupConvId");
-  // 参与人只带 userId（名字/头像由联系人目录回填）；创建者 OWNER 不放进选择，避免更新时被重新邀请。
-  // 编码沿用 u:<userId>[:ROLE]，更新时保留 EDITOR/VIEWER 原角色。
+  // 参与人只带 userId（名字/头像由联系人目录回填），创建者 OWNER 也要回显。
+  // 编码沿用 u:<userId>[:ROLE]，更新时按原角色提交（OWNER 由创建者持有，服务端不会重复邀请）。
   const participants = asRecordList(obj["participants"]);
   let people = "";
   for (let i = 0; i < participants.length; i++) {
     const userId = readText(participants[i], "userId");
     const role = readText(participants[i], "role");
-    if (userId.length == 0 || role == "OWNER") {
+    if (userId.length == 0) {
       continue;
     }
     const token = role.length > 0 ? "u:" + userId + ":" + role : "u:" + userId;
     people = people.length == 0 ? token : people + "," + token;
   }
   event.people = people;
-  const repeat = extraValue(obj, "repeat");
-  event.repeat = repeat.length > 0 ? repeat : "none";
+  event.repeat = repeatKey(obj);
   event.remind = remindKey(obj);
   return event;
 }

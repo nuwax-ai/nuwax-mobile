@@ -7,6 +7,8 @@
 
 /**
  * 只按事件 ID 操作的入参，如重新打开、参与人回退完成、创建者回退整体、一键完成、日程详情、删除、取消。
+ * 服务端 CalendarIdReq 另有 scope（THIS / FOLLOWING / ALL，仅 /delete、/cancel 对重复系列生效，
+ * 默认 THIS；/reopen、/detail、/repeat/detail 忽略），本端尚未启用，请求体仍只写 id。
  * 后续取消、完成等接口若同样只传 id，继续复用这个类型。
  */
 export class CalendarIdReq {
@@ -33,9 +35,9 @@ export class CalendarParticipantOpReq {
 
 /** 邀请时的单个参与人。userId 按十进制字符串提交，避免 int64 丢精度。 */
 export class CalendarParticipantReq {
-  /** 用户 ID（int64 十进制字符串） */
+  /** 参与人用户 ID（int64 十进制字符串；须存在且同租户） */
   userId: string | null = null;
-  /** 角色，可用值 OWNER、EDITOR、VIEWER。null 表示不提交。 */
+  /** 角色，可用值 EDITOR-可编辑 / VIEWER-仅查看（缺省 VIEWER；创建者恒为 OWNER）。null 表示不提交。 */
   role: string | null = null;
 }
 
@@ -82,23 +84,22 @@ export class CalendarSubmissionUpdateReq {
 
 /**
  * 我的日程 / 待办查询入参（CalendarEventQueryReq）。
- * 用于 list-my-created / list-my-participated / list/my / list-by-group 等列表接口。
- * 同时传 beginTime、endTime 时按日历窗口查询；
- * 都不传时，服务端返回未完成的全部，以及前后 90 天内已完成的日程。
+ * 用于 list-my-created / list-my-participated / list/my / list-by-group 等列表接口；请求体可省略。
+ * beginTime 含、endTime 不含；两者都不传时为默认视图：未完成全量 + 已结束前后 90 天。
  * 字段为 null 时不提交。
  */
 export class CalendarEventQueryReq {
-  /** 窗口开始时间（epoch 毫秒十进制字符串）。null 表示不提交。 */
+  /** 查询开始时间（含，epoch 毫秒十进制字符串）。null 表示不提交。 */
   beginTime: string | null = null;
-  /** 窗口结束时间（epoch 毫秒十进制字符串）。null 表示不提交。 */
+  /** 查询结束时间（不含，epoch 毫秒十进制字符串）。null 表示不提交。 */
   endTime: string | null = null;
-  /** 分类，可用值 TODO、WORK。null 表示不提交。 */
+  /** 分类过滤，可用值 TODO、WORK。null 表示不提交。 */
   category: string | null = null;
-  /** 状态列表，可用值 ACTIVE、COMPLETED、CANCELED。null 表示不提交。 */
+  /** 状态过滤，可用值 ACTIVE、COMPLETED、CANCELED；不传表示全部。null 表示不提交。 */
   statuses: string[] | null = null;
-  /** 关键词。null 表示不提交。 */
+  /** 标题 / 描述关键字。null 表示不提交。 */
   keyword: string | null = null;
-  /** 群会话 ID（int64 十进制字符串，请求体按原始数字写出）。null 表示不按群过滤。 */
+  /** 按来源群过滤（群待办标签；/list-by-group 必填）。int64 十进制字符串，请求体按原始数字写出。null 表示不按群过滤。 */
   groupConvId: string | null = null;
 }
 
@@ -159,61 +160,94 @@ export class CalendarExtraField {
 export interface CalendarAttachmentDto {
   /** 文件名 */
   fileName: string;
-  /** 文件地址 */
+  /** 文件 URL（已加 AK，可直接访问） */
   fileUrl: string;
 }
 
 /**
+ * 重复规则。指日程本身的重复，与 remindType=REPEAT「多次提醒」无关。
+ * 创建时 freq 必填，不传 untilDate 表示永不截止（按 365 天滚动生成）。
+ * 修改时 null 表示不变；weekdays 传空数组表示改回按几号重复；untilDate 传空字符串表示清除截止日期。
+ */
+export class CalendarRepeatDto {
+  /** 重复频率，可用值 DAILY、WEEKLY、MONTHLY、YEARLY。创建时必填；修改时 null 表示不变。 */
+  freq: string | null = null;
+  /** 重复间隔（每 N 天/周/月/年，1-365，默认 1）。null 表示不变。 */
+  interval: number | null = null;
+  /**
+   * 星期几，ISO 1=周一..7=周日。
+   * WEEKLY 如 [1,3,5]，不传时按锚点日星期；MONTHLY/YEARLY 且传了 setPos 时必须且只能传一个。
+   * 修改时传空数组表示不再按「第几个星期几」重复、改回按几号。null 表示不变。
+   */
+  weekdays: number[] | null = null;
+  /** 仅 MONTHLY/YEARLY：第几个星期几（1~5，-1=最后一个）。null 表示不变。 */
+  setPos: number | null = null;
+  /** 结束日期 yyyy-MM-dd（含）。null 表示不变；空字符串表示清除截止日期（改回永不截止）。 */
+  untilDate: string | null = null;
+}
+
+/**
  * 创建日程 / 待办入参。
- * 字段为 null 时不提交。participants 按人邀请，inviteGroupConvIds 按群整体邀请。
+ * 字段为 null 时不提交。participants 按人邀请（至少 1 人、可含创建者），
+ * inviteGroupConvIds 按群整体邀请（展开群成员为 VIEWER）。
+ * 新加的参与人收通知（创建者除外）；到点由平台自动发提醒，不需要另配定时任务。
  */
 export class CalendarEventCreateDto {
-  /** 分类，可用值 TODO、WORK。null 表示不提交。 */
+  /** 分类，可用值 TODO、WORK（必填）。null 表示不提交。 */
   category: string | null = null;
-  /** 群会话 ID（int64 十进制字符串）。null 表示不提交。 */
+  /** 来源群会话 ID（int64 十进制字符串；群待办标签，Agent 在群里创建时传当前群 convId）。null 表示不提交。 */
   groupConvId: string | null = null;
-  /** 标题。null 表示不提交。 */
+  /** 标题（必填，≤1024 字）。null 表示不提交。 */
   title: string | null = null;
-  /** 描述。null 表示不提交。 */
+  /** 描述（可选，≤2048 字）。null 表示不提交。 */
   description: string | null = null;
-  /** 地点。null 表示不提交。 */
+  /** 地点（可选，≤255 字）。null 表示不提交。 */
   location: string | null = null;
-  /** 是否全天。null 表示不提交。 */
+  /** 是否全天（默认 false）。null 表示不提交。 */
   allDay: boolean | null = null;
-  /** 开始时间，epoch 毫秒时间戳（十进制字符串）。null 表示不提交。 */
+  /** 开始时间（WORK 必填、TODO 可选），epoch 毫秒时间戳（十进制字符串）。null 表示不提交。 */
   startTime: string | null = null;
-  /** 结束时间，epoch 毫秒时间戳（十进制字符串）。null 表示不提交。 */
+  /** 结束 / 截止时间（必填，须晚于 startTime），epoch 毫秒时间戳（十进制字符串）。null 表示不提交。 */
   endTime: string | null = null;
-  /** 重要程度。null 表示不提交。 */
+  /** 优先级：1-低 2-中 3-高（默认 2）。null 表示不提交。 */
   priority: number | null = null;
-  /** 是否开启提醒。null 表示不提交。 */
+  /** 是否开启提醒（默认 true）。null 表示不提交。 */
   remindEnabled: boolean | null = null;
-  /** 提前多少分钟开始提醒。null 表示不提交。 */
+  /** REPEAT 策略的起始提前分钟数（默认 10；ONCE 不使用）。null 表示不提交。 */
   remindBeforeMinutes: number | null = null;
-  /** 提醒方式，可用值 ONCE、REPEAT。null 表示不提交。 */
+  /** 提醒策略，可用值 ONCE-到期提醒（默认，不提前）/ REPEAT-多次提醒。null 表示不提交。 */
   remindType: string | null = null;
-  /** 重复提醒间隔（分钟）。null 表示不提交。 */
+  /** REPEAT 策略的重复间隔分钟数（REPEAT 必填，≥1；从提前量开始每隔一次直到开始 / 截止时间）。null 表示不提交。 */
   remindIntervalMinutes: number | null = null;
-  /** 按人邀请的参与人。null 表示不提交。 */
+  /** 按人邀请的参与人（至少 1 人、可含创建者；role 缺省 VIEWER）。null 表示不提交。 */
   participants: CalendarParticipantReq[] | null = null;
-  /** 按群邀请的会话 ID（int64 十进制字符串）。null 表示不提交。 */
+  /** 按群邀请的会话 ID（int64 十进制字符串；展开群全体成员为 VIEWER 参与人）。null 表示不提交。 */
   inviteGroupConvIds: string[] | null = null;
-  /** 完成模式，可用值 ANY_ONE、BY_RATIO、ALL。null 表示不提交。 */
+  /** 多人待办完成模式，可用值 ANY_ONE、BY_RATIO、ALL（默认 ALL；仅带参与人时生效，WORK 不适用）。null 表示不提交。 */
   completeMode: string | null = null;
-  /** 按比例完成的阈值（0-100）。null 表示不提交。 */
+  /** BY_RATIO 模式的完成百分比（1-100，BY_RATIO 必填；如 50 = 过半即完成）。null 表示不提交。 */
   completeRatio: number | null = null;
-  /** 完成时是否必须提交内容。null 表示不提交。 */
+  /** 多人待办完成时是否需提交文件（true 时参与人完成须带附件，预存附件也算）。null 表示不提交。 */
   requireSubmit: boolean | null = null;
-  /** 完成时是否需要确认。null 表示不提交。 */
+  /**
+   * 是否需参与人确认（默认 false：参与人直接已接受，收「把你加进了」告知通知；
+   * true：参与人待处理，收「邀请你参加」通知并回复接受 / 待定 / 拒绝；创建者自己不收）。null 表示不提交。
+   */
   requireConfirmation: boolean | null = null;
-  /** 自定义字段。null 表示不提交。 */
+  /** 自定义字段（key-value）。null 表示不提交。 */
   extraFields: CalendarExtraField[] | null = null;
+  /** 重复规则（日程本身的重复，与 remindType=REPEAT「多次提醒」无关）。null 表示不重复。 */
+  repeat: CalendarRepeatDto | null = null;
 }
 
 /**
  * 更新日程 / 待办入参。创建者或可编辑参与人可调用。
  * 字段为 null 表示不修改；服务端收到 null 会保持原值。
  * 修改 startTime 或 endTime 时，服务端会按新时间重算提醒。
+ * participants 与 inviteGroupConvIds 一起构成整体替换的参与人名单；
+ * 只传 inviteGroupConvIds 时，不在群里的原有参与人也会被移除；两者都不传则名单不动。
+ * 仅创建者、仅进行中可改参与人；只动参与人名单时，原有参与人不收通知。
+ * 重复日程按 scope 生效（默认 THIS）。
  */
 export class CalendarEventUpdateDto {
   /** 事件 ID（int64 十进制字符串）。更新必填。 */
@@ -232,32 +266,45 @@ export class CalendarEventUpdateDto {
   startTime: string | null = null;
   /** 结束时间，epoch 毫秒时间戳（十进制字符串）。null 表示不修改。 */
   endTime: string | null = null;
-  /** 重要程度。null 表示不修改。 */
+  /** 重要程度：1-低 2-中 3-高。null 表示不修改。 */
   priority: number | null = null;
   /** 是否开启提醒。null 表示不修改。 */
   remindEnabled: boolean | null = null;
-  /** 提前多少分钟开始提醒。null 表示不修改。 */
+  /** REPEAT 起始提前分钟数（ONCE 不使用）。null 表示不修改。 */
   remindBeforeMinutes: number | null = null;
-  /** 提醒方式，可用值 ONCE、REPEAT。null 表示不修改。 */
+  /** 提醒策略，可用值 ONCE、REPEAT。null 表示不修改。 */
   remindType: string | null = null;
-  /** 重复提醒间隔（分钟）。null 表示不修改。 */
+  /** REPEAT 重复间隔（分钟，REPEAT 时 ≥1）。null 表示不修改。 */
   remindIntervalMinutes: number | null = null;
   /** 完成模式，可用值 ANY_ONE、BY_RATIO、ALL。null 表示不修改。 */
   completeMode: string | null = null;
-  /** 按比例完成的阈值（0-100）。null 表示不修改。 */
+  /** 按比例完成的阈值（1-100）。null 表示不修改。 */
   completeRatio: number | null = null;
   /** 完成时是否必须提交内容。null 表示不修改。 */
   requireSubmit: boolean | null = null;
   /** 完成时是否需要确认。null 表示不修改。 */
   requireConfirmation: boolean | null = null;
-  /** 按人邀请的参与人。null 表示不修改。 */
+  /** 参与人（与 inviteGroupConvIds 一起构成整体替换的名单）。null 表示不修改名单。 */
   participants: CalendarParticipantReq[] | null = null;
-  /** 按群邀请的会话 ID（int64 十进制字符串）。null 表示不修改。 */
+  /** 按群邀请的会话 ID（int64 十进制字符串），与 participants 一起构成替换名单。null 表示不修改。 */
   inviteGroupConvIds: string[] | null = null;
   /** 群会话 ID（int64 十进制字符串）。null 表示不修改。 */
   groupConvId: string | null = null;
   /** 自定义字段。null 表示不修改；传空数组表示清空。 */
   extraFields: CalendarExtraField[] | null = null;
+  /**
+   * 修改范围（日程属于重复系列时生效）。null 表示不提交，服务端按 THIS 处理。
+   * THIS-仅此日程（改完脱离系列）/ FOLLOWING-此日程及后续（拆成新系列）/ ALL-所有日程。
+   * FOLLOWING、ALL 仅创建者可用；此时 startTime/endTime 只取时刻（HH:mm），各实例保留自己的日期。
+   */
+  scope: string | null = null;
+  /** 重复规则（日程本身的重复，与 remindType=REPEAT 无关）。null 表示不变。 */
+  repeat: CalendarRepeatDto | null = null;
+  /**
+   * 停止重复（仅 ALL/FOLLOWING）：true 删除未来实例并结束系列，已有实例不受影响。
+   * null 表示不变；与 repeat 同时提交时以 stopRepeat 为准。
+   */
+  stopRepeat: boolean | null = null;
 }
 
 /**
@@ -265,40 +312,40 @@ export class CalendarEventUpdateDto {
  * 对齐 list-my-created / detail 等接口返回的 CalendarParticipantDto。
  */
 export interface CalendarParticipantDto {
-  /** 用户 ID（int64） */
+  /** 参与人用户 ID（int64） */
   userId: string;
   /** 昵称 */
   nickName: string;
   /** 用户名 */
   userName: string;
-  /** 头像地址 */
+  /** 头像 URL（已加 AK，可直接访问） */
   avatar: string;
-  /** 角色，可用值 OWNER、EDITOR、VIEWER */
+  /** 角色：OWNER-创建者 / EDITOR-可编辑 / VIEWER-仅查看 */
   role: string;
-  /** 回复状态，可用值 NEED_ACTION、ACCEPTED、TENTATIVE、REFUSED */
+  /** 回复状态：NEED_ACTION-待处理 / ACCEPTED-已接受 / TENTATIVE-待定 / REFUSED-已拒绝 */
   replyStatus: string;
-  /** 该参与人是否已完成 */
+  /** 该参与人是否已完成自己的份额（多人待办） */
   completed: boolean;
-  /** 参与人完成时间，date-time */
+  /** 该参与人完成时间，date-time */
   completedTime: string;
-  /** 完成时提交的附件 */
+  /** 该参与人完成时提交的附件（fileUrl 已加 AK，可直接访问） */
   completeAttachments: CalendarAttachmentDto[];
-  /** 完成时提交的文件 key，多份用英文逗号拼接 */
+  /** 该参与人完成时提交的文件 key（内部传递用，返回前端前转换） */
   completeFileKeys: string;
-  /** 完成时的补充说明 */
+  /** 该参与人完成时的补充说明 */
   completeRemark: string;
 }
 
 /**
- * 更新成功后的日程 / 待办。
- * 运行时为 UTSJSONObject，用下标读取；id、creatorId、参与人 userId 按字符串取。
+ * 日程 / 待办（列表、详情与更新接口共用）。
+ * 运行时为 UTSJSONObject，用下标读取；id、creatorId、groupConvId、seriesId、参与人 userId 按字符串取。
  */
 export interface CalendarEventDto {
-  /** 事件 ID（int64） */
+  /** 日程 ID（int64） */
   id: string;
-  /** 分类，可用值 TODO、WORK */
+  /** 分类：TODO-待办 / WORK-工作日程 */
   category: string;
-  /** 群会话 ID（int64）。无群时为空字符串 */
+  /** 来源群会话 ID（int64；null 或空串=非群待办） */
   groupConvId: string;
   /** 标题 */
   title: string;
@@ -308,48 +355,91 @@ export interface CalendarEventDto {
   location: string;
   /** 是否全天 */
   allDay: boolean;
-  /** 开始时间，date-time */
-  startTime: string;
-  /** 结束时间，date-time */
+  /** 开始时间，date-time（TODO 可为 null） */
+  startTime: string | null;
+  /** 结束 / 截止时间，date-time */
   endTime: string;
-  /** 重要程度 */
+  /** 优先级：1-低 2-中 3-高 */
   priority: number;
-  /** 状态，可用值 ACTIVE、COMPLETED、CANCELED */
+  /** 状态：ACTIVE-进行中 / COMPLETED-已完成 / CANCELED-已取消（WORK 到结束时间由平台自动置 COMPLETED，待办不自动） */
   status: string;
+  /** 整体完成时间，date-time（未完成或已回退为 null） */
+  completedTime: string | null;
   /** 是否开启提醒 */
   remindEnabled: boolean;
-  /** 提前多少分钟开始提醒 */
-  remindBeforeMinutes: number;
-  /** 提醒方式，可用值 ONCE、REPEAT */
+  /** REPEAT 起始提前分钟数（ONCE 为 null） */
+  remindBeforeMinutes: number | null;
+  /** 提醒策略：ONCE-到期提醒 / REPEAT-多次提醒 */
   remindType: string;
-  /** 重复提醒间隔（分钟） */
+  /** REPEAT 策略的重复间隔分钟数 */
   remindIntervalMinutes: number;
-  /** 下一次提醒时间，date-time */
-  nextRemindTime: string;
+  /** 计划提醒时间，date-time（提醒关闭或已提醒为 null） */
+  nextRemindTime: string | null;
   /** 创建者用户 ID（int64） */
   creatorId: string;
   /** 创建时间，date-time */
   created: string;
-  /** 参与人 */
+  /** 参与人视图 */
   participants: CalendarParticipantDto[];
-  /** 完成模式，可用值 ANY_ONE、BY_RATIO、ALL */
+  /** 多人待办完成模式，可用值 ANY_ONE、BY_RATIO、ALL */
   completeMode: string;
-  /** 整条待办的完成时间，date-time */
-  completedTime: string;
-  /** 按比例完成的阈值 */
+  /** BY_RATIO 模式的完成百分比 */
   completeRatio: number;
-  /** 完成时是否必须提交内容 */
+  /** 多人待办完成时是否需提交文件 */
   requireSubmit: boolean;
-  /** 自定义字段 */
+  /** 扩展字段（key-value） */
   extraFields: CalendarExtraField[];
-  /** 整条待办的完成说明 */
+  /** 整体完成时的补充说明（创建者一键完成提交的） */
   completeRemark: string;
-  /** 整条待办的完成附件 */
+  /** 待办附件（fileUrl 已加 AK，可直接访问） */
   completeAttachments: CalendarAttachmentDto[];
-  /** 整条待办的完成文件 key，多份用英文逗号拼接 */
+  /** 完成时提交的文件 key（内部传递用，返回前端前会被转换为 completeAttachments 并置空） */
   completeFileKeys: string;
-  /** 完成时是否需要确认 */
+  /** 是否需参与人确认 */
   requireConfirmation: boolean;
+  /** 重复系列 ID（int64）；null=非重复日程 */
+  seriesId: string | null;
+  /** 是否已脱离系列（被单独修改过：后续「所有 / 此及后续」的内容修改、改规则、停止重复都不再动它；按范围删除 / 取消仍会一并处理） */
+  detached: boolean;
+  /** 重复规则（日程本身的重复，与 remindType=REPEAT「多次提醒」无关）；非重复日程为 null */
+  repeat: CalendarRepeatDto | null;
+  /** 系列状态（仅 /detail 返回）：ACTIVE-进行中 / ENDED-已结束 / CANCELED-已整体取消 */
+  seriesStatus: string | null;
+}
+
+/**
+ * 重复系列中的单个实例（Occurrence）。
+ * id 为 int64，按十进制字符串读取，可直接用于 /update、/delete、/cancel、/detail。
+ */
+export interface CalendarOccurrenceDto {
+  /** 实例（日程）ID（int64） */
+  id: string;
+  /** 实例日期 yyyy-MM-dd */
+  occurrenceDate: string;
+  /** 开始时间，date-time；待办可为 null */
+  startTime: string | null;
+  /** 结束/截止时间，date-time */
+  endTime: string;
+  /** 实例状态，可用值 ACTIVE、COMPLETED、CANCELED */
+  status: string;
+  /** 是否已脱离系列（被单独修改过，后续「所有 / 此及后续」不再改它） */
+  detached: boolean;
+}
+
+/**
+ * 重复系列详情（/api/calendar/repeat/detail）。
+ * 用任一实例 ID 查询；非重复日程返回 data=null。可见性同 /api/calendar/detail。
+ * seriesId 为 int64，按十进制字符串读取。
+ */
+export interface CalendarRepeatDetailDto {
+  /** 系列 ID（int64） */
+  seriesId: string;
+  /** 系列状态：ACTIVE-进行中（还会继续生成未来实例）/ ENDED-已结束 / CANCELED-已整体取消 */
+  status: string;
+  /** 重复规则 */
+  repeat: CalendarRepeatDto;
+  /** 系列内全部已生成实例 */
+  occurrences: CalendarOccurrenceDto[];
 }
 
 /**

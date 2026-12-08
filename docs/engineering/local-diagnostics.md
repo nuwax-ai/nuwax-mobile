@@ -80,17 +80,23 @@ const listDiagnostics = createListDiagnosticPerformance("/pages/example/example"
 
 | 日志事件 | 读取方式 |
 | --- | --- |
-| `custom.perf.list_initial_data` | 消息、智联录和聊天首屏分别记录缓存与接口的首次结果。`list_instance` 区分同路由的页面实例，`rows` 是数据总数，`rendered_rows` 是首批提交给列表的行数。`source_ms` 是读取缓存或等待接口的时间，`prepare_ms` 是收到数据后的本地处理时间，`flush_ms` 是提交到 Vue 更新的时间，`ui_commit_ms` 是页面初始化到这次更新的总时间。 |
-| `custom.perf.chat_flush_degraded` | 同一次前台会话中，15 秒内两次独立的聊天首屏 Vue 更新连续超过 500 ms 时记录一次。进程内停止挂载消息页背后的预热聊天，用户触发下拉入口时按需打开会话。保护逻辑在本地运行，日志遵循原有诊断开关。 |
+| `custom.perf.list_initial_data` | 消息、智联录和聊天首屏分别记录缓存与接口的首次结果。`list_instance` 区分同路由的页面实例，`rows` 是数据总数，`rendered_rows` 是首批提交给列表的行数。`source_ms` 是读取缓存或等待接口的时间，`prepare_ms` 是收到数据后的本地处理时间，`flush_ms` 是提交到 Vue 更新的时间，`ui_commit_ms` 是页面初始化到这次更新的总时间。按 `foreground` 区分回前台轮次，聊天首屏的 `stage` 表示提交前是可见、预热还是隐藏。 |
+| `custom.perf.chat_flush_degraded` | 同一次前台会话中，15 秒内两次独立的聊天首屏 Vue 更新连续超过 500 ms 时记录一次。进程内停止挂载消息页背后的预热聊天，用户触发下拉入口时按需打开会话。保护逻辑在本地运行，日志遵循原有诊断开关。用 `list_instance` 和 `foreground` 查触发保护的首屏记录。 |
 | `custom.perf.list_scroll` | 一次采样输出一条汇总。按 `list_instance` 对应到首屏，包含平均、最大帧回调间隔以及达到 34 ms 的次数。用它排查可感知的停顿，实际渲染帧率需用设备工具测量。 |
 | `custom.perf.conversation_avatars` | App 消息列表头像汇总，用 `list_instance` 与首屏、滚动事件对齐。`stage` 标记列表显示、隐藏、回前台或定时汇总。记录图片层数、待加载数和峰值，加载成功、失败、取消、最长耗时，以及页面级缓存和待重试数量。 |
 | `custom.perf.im_work` | 采样预加载会话创建／重建／复用、消息列表刷新和头像地址解析／回填、聊天历史初始化／翻页／合并、已读回执、智能体标记重算和媒体刷新。每种工作每次回前台先记一笔，后续同一实例按 8 秒节流。 |
+| `custom.perf.chat_lifecycle` | 按 `list_instance` 关联会话初始化、显示、隐藏、回前台和销毁。预热入口用 `generation` 对应 `pull_chat_prepare` 或 `pull_chat_reuse` 的 `items`。可对照 `rows` 和 `live` 观察单实例的数据量与当前已初始化的实例数。 |
+| `custom.perf.chat_window` | 按实例汇总消息行渲染窗口。记录当前行数和采样窗口峰值，以及行键新增、移除、复用换绑的次数。每 8 秒随列表更新汇总，隐藏或销毁时结算。 |
+| `custom.perf.chat_history_page` | 历史翻页的请求等待 `source_ms`、本地插入与定位准备耗时 `apply_ms`，以及返回条数和结果。正常页每 8 秒抽样。失败或本地准备至少 500ms 时立即记录。 |
+| `custom.perf.im_add_buddy` | 添加伙伴页记录搜索与提交，包含用户或智能体页签、结果类型、结果条数、耗时和回前台轮次。 |
 | `app_memory_warning` | 系统交付的 App 内存告警。平台提供告警级别时用 `status` 记录。 |
 | `custom.perf.tab_response` | 记录已提交的底栏切换或双击定位未读。`from` 为来源路由，`queue_ms` 为合并密集点击时的等待，`handler_ms` 为切换处理时间，`ui_commit_ms` 为被采样输入到 Vue 更新提交的总时间，`coalesced` 为本次切换合并的其他待处理输入数。 |
 | `custom.perf.conversation_navigation` | `entry` 区分会话、联系人和团队。`stage` 区分发起跳转、拦截重复操作、重试、跳转成功和失败。`duration_ms` 从接收操作起算；日志不包含会话 ID 或目标 URL。 |
 | `custom.diagnostics.export.finished` | `status=1` 保存成功，`2` 用户取消，`3` 保存失败。`files` 为选中的原日志数量。 |
 
 头像汇总在显示或回前台时立即记录一次，约 750 ms 后再汇报首轮活动。后续头像活动按 4 秒合并，列表隐藏时结算，静置期间不持续写日志。`layers` 只统计已绑定头像地址的图片层，`load_max_ms` 从绑定图片到收到加载结果，包含网络、解码及派发等待。`image_max_px` 是期间加载事件上报的最大像素数，用于识别大图。进程 RSS/PSS 和 ArkTS 堆趋势需与同一时段的设备采样对齐。
+
+`chat_window` 的计数来自模板的消息行键。原生节点释放以及堆和共享映射的内存使用量，以同一进程、同一时间段的设备采样为准。鸿蒙可记录 `hidumper --mem <PID>`，Android 可记录 `adb -s <设备> shell dumpsys meminfo <包名>`。复测时在进入会话、到最早消息、快速回到最新、退出后静置这四个时点记录采样时间和 PID，再按日志中的 `list_instance` 和 `foreground` 对齐。
 
 `im_work` 的 `rows` 是操作开始时的列表行数，`peak_rows` 和 `calls` 是当前采样间隔内的峰值与调用次数。`items` 和 `queued` 按 `work` 表示相关输入或队列的大小。
 

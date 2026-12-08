@@ -2098,10 +2098,12 @@
     parseAgentStatusObject,
   } from "@/utils/im/imAgentStatus";
   import { preserveImPrependAnchor, forceScrollToElement } from "@/utils/im/imPrependAnchor";
-  import { isAppInBackground } from "@/utils/appLifecycle";
+  import { appForegroundRevision, isAppInBackground } from "@/utils/appLifecycle";
   import { createListDiagnosticPerformance } from "@/utils/diagnostics/index";
   import { observeChatFlush } from "@/utils/im/chatFlushPressure";
   import { createImWorkSampler } from "@/utils/diagnostics/imWork";
+  import { ChatPerformance } from "@/utils/diagnostics/chatPerformance";
+  import { canRecordLocalDiagnosticLogs } from "@/utils/diagnostics/reports";
   import { EVENT_TYPE } from "@/constants/event.constants";
   import { classifyKind, extOf, isValidKind, urlExtOf } from "@/utils/imChatAttachments";
   import { findCjkAutolinkBoundary, isCjkTextCharacter } from "@/utils/markdownAutolink.uts";
@@ -2245,9 +2247,10 @@
   /** 历史消息单页条数（服务端上限 200，见 im-openapi LimitQueryDefault20）。 */
   const MSG_PAGE_SIZE = 20;
   const historyDiagnostics = createListDiagnosticPerformance("/pages/message/chat",
-    (preparedAt: number, completedAt: number, foregroundRevision: number): void => {
-      observeChatFlush(preparedAt, completedAt, foregroundRevision);
+    (preparedAt: number, completedAt: number, foregroundRevision: number, listInstance: string, stage: string): void => {
+      observeChatFlush(preparedAt, completedAt, foregroundRevision, listInstance, stage);
     });
+  const chatPerformance = new ChatPerformance(historyDiagnostics.listInstance);
   const sampleChatHistory = createImWorkSampler("/pages/message/chat", "chat_history", historyDiagnostics.listInstance);
   const sampleChatPrepend = createImWorkSampler("/pages/message/chat", "chat_prepend", historyDiagnostics.listInstance);
   const sampleChatMerge = createImWorkSampler("/pages/message/chat", "chat_merge", historyDiagnostics.listInstance);
@@ -3034,7 +3037,30 @@
     return pullEntryDialog ? "preloaded" : "hidden";
   }
 
-  const sampleChatWindow = createImWorkSampler("/pages/message/chat", "chat_window", historyDiagnostics.listInstance);
+  const captureChatWindow = ref<boolean>(false);
+
+  function recordChatLifecycle(event: string): void {
+    const stage = chatWorkStage();
+    historyDiagnostics.setStage(stage);
+    if (event == "init" || event == "show" || event == "resume") {
+      captureChatWindow.value = canRecordLocalDiagnosticLogs();
+    }
+    chatPerformance.lifecycle(event, stage, messages.value.length);
+  }
+
+  watch((): number => appForegroundRevision.value, (): void => {
+    if (isChatCurrent() && chatInitialized) recordChatLifecycle("resume");
+  });
+  watch((): ChatWindowView | null => captureChatWindow.value ? chatRows.value : null,
+    (window: ChatWindowView | null): void => {
+      if (window == null || !isChatCurrent()) return;
+      const keys = new Map<string, string>();
+      for (let i = 0; i < window.entries.length; i++) {
+        const entry = window.entries[i];
+        if (entry.rows.length > 0) keys.set(entry.key, entry.rows[0].msgId);
+      }
+      chatPerformance.window(chatWorkStage(), window.count, keys);
+    }, { flush: "post" });
   let chatViewport = uni.getWindowInfo().windowHeight;
   let chatLastScrollTop = 0;
   let chatRowsOrigin = 0;
@@ -3112,7 +3138,6 @@
     const previous = chatRenderWindow.value;
     if (!rebuilt && next.start == previous.start && next.end == previous.end) return;
     chatRenderWindow.value = next;
-    sampleChatWindow(chatWorkStage(), count, next.end - next.start + chatPlayingVideos.value.length, chatUiTimeouts.size);
     scheduleChatWindowMeasure();
     const refresh = chatWindowMediaRequested;
     if (refresh != null) refresh();
@@ -8570,6 +8595,7 @@
   function handleChatScroll(e: UniScrollEvent): void {
     if (!isChatActive()) return;
     chatLastScrollTop = Math.max(0, e.detail.scrollTop);
+    historyDiagnostics.scroll(Date.now());
     updateChatWindow();
     if (chatScrolling.value != true) {
       chatScrolling.value = true;
@@ -9619,21 +9645,33 @@
   /** 首屏 + 向上翻页共用：beforeSeq<=0 取最新一页，否则取 seq<beforeSeq 的更早一页。 */
   async function loadHistory(beforeSeq: number, preserveAnchor: string = ""): Promise<void> {
     const dataStartedAt = beforeSeq <= 0 ? historyDiagnostics.startData() : 0;
-    const res = await apiImMessages(convId.value, beforeSeq, MSG_PAGE_SIZE);
+    const pageStartedAt = beforeSeq > 0 && canRecordLocalDiagnosticLogs() ? Date.now() : 0;
+    let res: RequestResponse<any>;
+    try {
+      res = await apiImMessages(convId.value, beforeSeq, MSG_PAGE_SIZE);
+    } catch (error) {
+      const failedAt = pageStartedAt > 0 ? Date.now() : 0;
+      if (isChatCurrent()) chatPerformance.historyPage(chatWorkStage(), messages.value.length, 0, pageStartedAt, failedAt, false);
+      throw error;
+    }
+    const pageReceivedAt = pageStartedAt > 0 ? Date.now() : 0;
     const dataReceivedAt = dataStartedAt > 0 ? historyDiagnostics.startData() : 0;
     if (!isChatCurrent()) return;
     if (apiResCode(res) != SUCCESS_CODE) {
+      chatPerformance.historyPage(chatWorkStage(), messages.value.length, 0, pageStartedAt, pageReceivedAt, false);
       loadFailed.value = true;
       return;
     }
     const dataRaw = apiResData<any>(res);
     const dataObj = dataRaw != null ? (dataRaw as UTSJSONObject) : null;
 
+    let recordCount = 0;
     if (dataObj != null) {
       hasMore.value = readBool(dataObj, "hasMore");
       const recordsRaw = dataObj["records"];
       if (recordsRaw != null) {
         const records = recordsRaw as UTSJSONObject[];
+        recordCount = records.length;
         // 翻页的消息与锚点同批提交，不能先渲染新增的顶部消息，再 nextTick 拉回。
         // 守卫：Android 原生 preDraw 补偿 / iOS·H5 rAF 轮询（精确回位）；鸿蒙元素滚动 API
         // 缺口 + 模板捕获顶限（255 硬限）不可绑 scroll-top，走 scroll-into-view 兜底——
@@ -9655,6 +9693,7 @@
         }
       }
     }
+    chatPerformance.historyPage(chatWorkStage(), messages.value.length, recordCount, pageStartedAt, pageReceivedAt, dataObj != null);
     reportReadAuto();
     refreshReadStatus();
     if (dataStartedAt > 0) {
@@ -16384,6 +16423,9 @@
     historyDiagnostics.start();
     convId.value = readOption(options, "convId");
     pullEntryDialog = readOption(options, "pullEntry") == "1";
+    const generation = parseInt(readOption(options, "pullGeneration"));
+    chatPerformance.start(pullEntryDialog, Number.isFinite(generation) && generation > 0 ? generation : 0);
+    recordChatLifecycle("init");
     pullEntryClosing = false;
     // 「N 条新消息」提示：模块级 ref 跨页存活，本页首帧前无条件清零（条数由本页推导，
     // 组件零绑定读模块 ref，见 utils/chatNewMsgTip.uts）
@@ -16634,6 +16676,7 @@
 
   function onPageUnload(): void {
     if (pageDisposed) return;
+    recordChatLifecycle("dispose");
     pageDisposed = true;
     pageVisible = false;
     cancelChatUiTimeouts();
@@ -16807,6 +16850,7 @@
   function onPageShow(): void {
     if (!isChatCurrent() || !chatInitialized) return;
     pageVisible = true;
+    recordChatLifecycle("show");
     // 会议子页的广播可能早于服务端状态对读可见；回到聊天页再补发一次，
     // 让仍挂载的会议邀请卡片立即重查并切成“已结束/已取消”。
     eventBus.emit(IM_MEETING_CHANGED_EVENT, {});
@@ -16939,6 +16983,8 @@
     // 要在回页时还能看到提示；onShow 重新注册）。token 比对只清自己的，多聊天页堆叠安全。
     clearChatNewMsgTipJumpHandler(convId.value);
     pageVisible = false;
+    historyDiagnostics.stopScroll();
+    recordChatLifecycle("hide");
     // 离页基线快照：贴底时把基线压到当前最大 seq，此后（后台/子页期间）到达的消息
     // 全部计入提示。★这是「熄屏期间来消息」的主路径：后台列表不滚（isChatActive 为假），
     // 新行直接落到视口下方，只靠几何探测的话，几十像素内的几条会被 NEAR_BOTTOM_PX 的

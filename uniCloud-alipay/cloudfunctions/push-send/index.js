@@ -556,11 +556,19 @@ async function sendNativeVoip(body, route, nativeVoip, invocationId, harmonyTest
       }
     } else {
       const ios = route.platform === 'ios'
-      const nativeOptions = ios ? mergeOptions(nativeVoip.options, buildChannelOptions(notificationChannel(body))) : nativeVoip.options
+      // 小米通道强制校验通知类别/模板与模板文案结构（27001 / 10016 / 10042），
+      // 与普通通知路径保持同一套改写；其它 Android 通道不受影响。
+      const xiaomiChannel = route.transport === 'android-xiaomi'
+        ? resolveXiaomiChannel(body, nativeVoip.payload) : null
+      const titleSource = xiaomiChannel != null && xiaomiChannel.kind === 'group'
+        ? templateSenderName(body, nativeVoip.payload, body.title) : body.title
+      const nativeOptions = ios
+        ? mergeOptions(nativeVoip.options, buildChannelOptions(notificationChannel(body)))
+        : mergeOptions(nativeVoip.options, buildXiaomiChannelOptions(xiaomiChannel, titleSource, body.content))
       result = await uniPush.sendMessage({
         push_clientid: [route.cid],
-        title: clip(body.title, MAX_TITLE),
-        content: clip(body.content, MAX_CONTENT),
+        title: xiaomiChannel != null ? templatedTitle(titleSource, xiaomiChannel) : clip(body.title, MAX_TITLE),
+        content: xiaomiChannel != null ? templatedContent(body.content, xiaomiChannel) : clip(body.content, MAX_CONTENT),
         payload: nativeVoip.payload,
         settings: nativeVoip.settings,
         ...(ios ? { category: notificationCategory(body) } : {}),

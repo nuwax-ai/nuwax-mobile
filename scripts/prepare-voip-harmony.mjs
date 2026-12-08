@@ -68,7 +68,9 @@ const meetingAudioEnabled = (!voiceQaLibrary && distribution) || process.env.NUW
 const meetingAudioLibrary = resolve(root, process.env.NUWAX_HARMONY_RTC_LIBRARY ||
   'out/harmony-native-audio-rtc/libnuwax_harmony_rtc.so');
 if (meetingAudioEnabled && !(await stat(meetingAudioLibrary).catch(() => null))?.isFile()) {
-  throw new Error(`[meeting] 找不到鸿蒙 RTC 库 ${meetingAudioLibrary}。请放入已验证的库，或运行 pnpm meeting:harmony:audio:build 后重新打包。`);
+  throw new Error(`[meeting] 找不到鸿蒙 RTC 库 ${meetingAudioLibrary}。` +
+    '请先运行 pnpm meeting:harmony:audio:fetch 按 harmony-rtc.lock.json 拉取已验证的库（或把已验证的库放入该路径），再重新打包。' +
+    '只有需要重新构建库本身时才运行 pnpm meeting:harmony:audio:build（依赖 OpenHarmony SIG Go 工具链）。');
 }
 if (voiceQaLibrary) await verifyVoiceQaTarget(root, project);
 const entry = `${project}/entry/src/main`;

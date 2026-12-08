@@ -1,0 +1,874 @@
+<template>
+  <!-- 连接器详情：连接说明 + 试试这样用（提示词）+ 页内连接 -->
+  <view class="cd">
+    <custom-nav-bar :title="navTitle" className="border-b" hasSafetyZone :show-back="true" />
+
+    <view v-if="loading" class="cd__state">
+      <text class="cd__state-text">{{ t("Mobile.Common.loading") }}</text>
+    </view>
+    <view v-else-if="loadFailed" class="cd__state">
+      <text class="cd__state-text">{{ t("Mobile.ConnectorList.detailMissing") }}</text>
+    </view>
+
+    <scroll-view v-else class="cd__scroll" direction="vertical" :show-scrollbar="false">
+      <!-- 头部：女娲 ··· 连接器 双 logo + 名称 + 描述 + 连接状态 -->
+      <view class="cd__hero">
+        <view class="cd__logos">
+          <image class="cd__logo" src="/static/logo.png" mode="aspectFit" />
+          <text class="cd__dots">···</text>
+          <view class="cd__logo cd__logo--connector" :style="icon.length > 0 ? 'background-color: transparent;' : 'background-color: #f2f0ff;'">
+            <image v-if="icon.length > 0" class="cd__logo-image" :src="icon" mode="aspectFill" @error="handleIconError" />
+            <text v-else class="cd__logo-fallback">{{ iconFallback }}</text>
+          </view>
+        </view>
+        <text class="cd__title">{{ displayName }}</text>
+        <text v-if="description.length > 0" class="cd__desc">{{ description }}</text>
+        <view class="cd__status">
+          <view class="cd__status-dot" :class="connected ? 'cd__status-dot--on' : ''" />
+          <text class="cd__status-text" :class="connected ? 'cd__status-text--on' : ''">
+            {{ connected ? t("Mobile.ConnectorList.connected") : t("Mobile.ConnectorList.disconnected") }}
+          </text>
+        </view>
+      </view>
+
+      <!-- 试试这样用：详情接口 prompts，逐条可复制 -->
+      <view v-if="prompts.length > 0" class="cd__section">
+        <view class="cd__section-title">
+          <view class="cd__section-title-icon">
+            <!-- 灯泡：对齐 PC ConnectorInfoModal 的「试试这样用」语义（原 Filetext 是文件，语义不对） -->
+            <svg-icon name="icon-BulbOutlined" size="15" unit="px" color="#5147ff" />
+          </view>
+          <text class="cd__section-title-text">{{ t("Mobile.ConnectorList.promptsTitle") }}</text>
+        </view>
+        <view v-for="(prompt, index) in prompts" :key="index" class="cd__prompt" @click="copyPrompt(prompt)">
+          <text class="cd__prompt-text">“{{ prompt }}”</text>
+          <view class="cd__prompt-copy">
+            <svg-icon name="icon-Copy" size="15" unit="px" color="#90909b" />
+          </view>
+        </view>
+      </view>
+
+      <!-- 固定底栏留白：高度 = 底栏总高，保证最后一条提示词能滚出按钮 -->
+      <view class="cd__tail" :style="tailStyle" />
+    </scroll-view>
+
+    <!-- 底部操作：未连接 → 连接；已连接 → 断开 / 已连接（禁用态）。
+         ★必须 position: fixed：uvue Android 下「scroll-view flex:1 + footer 兄弟节点」会把
+         footer 压成几十像素（按钮看起来又矮又贴屏），CSS 高度/间距怎么调都不生效。
+         先例：subpackages/pages/im-meeting/im-meeting-create.uvue 的 .mc-footer / .mc-tail。 -->
+    <view v-if="!loading && !loadFailed" class="cd__footer" :style="footerStyle">
+      <view v-if="connected" class="cd__footer-row">
+        <view class="cd__btn cd__btn--flex cd__btn--ghost" :class="disconnecting ? 'cd__btn--disabled' : ''" @click="handleDisconnect">
+          <text class="cd__btn-text cd__btn-text--ghost">{{ disconnecting ? t("Mobile.Common.loading") : t("Mobile.ConnectorList.disconnect") }}</text>
+        </view>
+        <view class="cd__btn cd__btn--flex cd__btn--disabled">
+          <text class="cd__btn-text">{{ t("Mobile.ConnectorList.connected") }}</text>
+        </view>
+      </view>
+      <view v-else class="cd__btn" :class="connecting ? 'cd__btn--disabled' : ''" @click="handleConnect">
+        <text class="cd__btn-text">{{ connecting ? t("Mobile.Common.loading") : t("Mobile.ConnectorList.connect") }}</text>
+      </view>
+    </view>
+
+    <connector-connect-modal
+      ref="credentialModalRef"
+      :title="displayName"
+      :fields="credentialFields"
+      :guide-md="guideMd"
+      :submitting="credentialSubmitting"
+      @connect="submitCredentials"
+      @close="handleCredentialClose"
+    />
+
+    <connector-device-modal
+      ref="deviceModalRef"
+      :qr-url="deviceQrUrl"
+      :user-code="deviceUserCode"
+      @refresh="startDeviceAuthorize"
+      @close="handleDeviceClose"
+    />
+  </view>
+</template>
+
+<script setup lang="uts">
+  import { computed, nextTick, onUnmounted, ref, type ComponentPublicInstance } from "vue";
+  import { onLoad, onReady } from "@dcloudio/uni-app";
+  import ConnectorConnectModal from "@/components/connector-connect-modal/connector-connect-modal.uvue";
+  import ConnectorDeviceModal from "@/components/connector-device-modal/connector-device-modal.uvue";
+    import {
+    apiConnectorConnectionCreate,
+    apiConnectorConnectionDelete,
+    apiConnectorConnectionList,
+    apiConnectorDeviceAuthorize,
+    apiConnectorDevicePoll,
+    apiConnectorOauthAuthorize,
+    apiConnectorProviderDetail,
+  } from "@/servers/connector";
+  import { ConnectorCredentialField } from "@/types/interfaces/connector";
+  import { SUCCESS_CODE } from "@/constants/codes.constants";
+  import { EVENT_TYPE } from "@/constants/event.constants";
+  import { apiErrorMessage, apiResCode, apiResData, apiResMessage } from "@/utils/apiResponse";
+  import { connectorCredentialFields, connectorGuideMarkdown, connectorPrompts, connectorProviderOf, readConnectorBoolean, readConnectorNumber, readConnectorText } from "@/utils/connectorProvider.uts";
+  import { resolveConnectorDeviceQr } from "@/utils/connectorDeviceQr.uts";
+  import eventBus from "@/utils/eventBus";
+  import { getSafeAreaBottom, handleExternalLink } from "@/utils/system";
+  import { emptyI18nParams, t as translateFn } from "@/utils/i18n";
+  import { resolveDisplayImageUrl } from "@/utils/remoteSvgImage";
+
+  /**
+   * 连接器详情页（列表行点击进入）：
+   * 头部双 logo + 名称 + 描述 + 连接态，「试试这样用」提示词可复制，连接说明按
+   * Markdown 展示；底部按钮在页内走完连接流程（免鉴权直连 / 凭证弹窗 / OAuth
+   * 跳转 / 设备码扫码），成功后通过事件总线通知列表静默重拉。
+   */
+  const t = (key: string): string => translateFn(key, emptyI18nParams(), "");
+  const callPopup = (inst: any | null, method: string): void => {
+    if (inst != null) (inst as ComponentPublicInstance).$callMethod(method);
+  };
+
+  const loading = ref<boolean>(true);
+  const loadFailed = ref<boolean>(false);
+  const service = ref<string>("");
+  /** 详情/连接请求的空间维度（0 = 不带；列表侧已按页签解析好） */
+  const spaceId = ref<number>(0);
+  /** 列表带过来的名称：详情未返回前先占位导航栏标题 */
+  const queryName = ref<string>("");
+
+  /** 详情 provider 原始对象；只读，不参与渲染（字段已摊到下面的响应式变量） */
+  let provider: UTSJSONObject | null = null;
+
+  const displayName = ref<string>("");
+  const description = ref<string>("");
+  const icon = ref<string>("");
+  const authType = ref<string>("");
+  const connected = ref<boolean>(false);
+  const connectionId = ref<number>(0);
+  const prompts = ref<string[]>([] as string[]);
+  const guideMd = ref<string>("");
+
+  const connecting = ref<boolean>(false);
+  const disconnecting = ref<boolean>(false);
+  const credentialFields = ref<ConnectorCredentialField[]>([] as ConnectorCredentialField[]);
+  const credentialSubmitting = ref<boolean>(false);
+  const credentialModalRef = ref<any | null>(null);
+
+  const deviceModalRef = ref<any | null>(null);
+  const deviceQrUrl = ref<string>("");
+  const deviceUserCode = ref<string>("");
+  const deviceState = ref<string>("");
+  const deviceInterval = ref<number>(5);
+  let devicePollTimer: number | null = null;
+  let oauthPollTimer: number | null = null;
+  let oauthPollCount = 0;
+
+  // ── 底部固定操作区尺寸（footer / 滚动留白共用同一组数值）──
+  /** 主按钮高度：对齐会议页固定底栏主按钮（im-meeting-create .mc-primary = 46px） */
+  const FOOTER_BUTTON_HEIGHT = 46;
+  /** 底栏上内边距 */
+  const FOOTER_TOP_PAD = 12;
+  /** 按钮与底部安全区之间的基础间距 */
+  const FOOTER_BOTTOM_GAP = 12;
+  /**
+   * 读不到安全区时的最小保底：手势导航的 Android 系统 insets 底部就是 0
+   * （手势条悬浮绘制），只按读数走按钮会贴屏幕物理底边。
+   */
+  const FOOTER_MIN_SAFE_BOTTOM_PX = 16;
+  const safeBottomPx = ref<number>(getSafeAreaBottom());
+  /** 底栏实际底距 = 基础间距 + max(安全区, 保底) */
+  const footerBottomPadPx = computed((): number => FOOTER_BOTTOM_GAP + Math.max(safeBottomPx.value, FOOTER_MIN_SAFE_BOTTOM_PX));
+
+  const navTitle = computed((): string => displayName.value.length > 0 ? displayName.value : queryName.value);
+  const iconFallback = computed((): string => {
+    const source = displayName.value.trim().length > 0 ? displayName.value.trim() : queryName.value.trim();
+    return source.length > 0 ? source.substring(0, 1) : "C";
+  });
+  const footerStyle = computed((): string => `padding-bottom: ${footerBottomPadPx.value}px;`);
+  /** 滚动区末尾留白 = 底栏总高 + 12px 呼吸间距 */
+  const tailStyle = computed((): string => `height: ${FOOTER_TOP_PAD + FOOTER_BUTTON_HEIGHT + footerBottomPadPx.value + 12}px;`);
+
+  function showApiError(res: any | null): void {
+    let serverMessage = "";
+    if (res instanceof UTSJSONObject) serverMessage = apiResMessage(res as UTSJSONObject);
+    if (serverMessage.length == 0) serverMessage = apiErrorMessage(res);
+    uni.showToast({
+      title: serverMessage.length > 0 ? serverMessage : t("Mobile.Common.operationFailed"),
+      icon: "none",
+    });
+  }
+
+  /**
+   * 详情/连接请求的 spaceId：列表已按「条目自身 spaceId 优先、团队页签回落空间 ID」
+   * 解析好并随路由传入，这里原样透传（0 = 不带，走官方/聚合维度）。
+   */
+  function requestSpaceId(): number {
+    return spaceId.value;
+  }
+
+  /** 鸿蒙 <image> 不带鉴权头：受保护图标先转成本地展示地址（须定义在 applyProvider 之前） */
+  async function resolveIcon(): Promise<void> {
+    // #ifdef APP-HARMONY
+    if (icon.value.length > 0) {
+      const url = await resolveDisplayImageUrl(icon.value, 96, 96);
+      if (url.length > 0) icon.value = url;
+    }
+    // #endif
+  }
+
+  /** 详情字段摊到响应式变量（provider 本身不做响应式，避免 UTSJSONObject 代理问题） */
+  async function applyProvider(raw: UTSJSONObject): Promise<void> {
+    provider = raw;
+    const name = readConnectorText(raw, "displayName");
+    displayName.value = name.length > 0 ? name : readConnectorText(raw, "service");
+    description.value = readConnectorText(raw, "description");
+    icon.value = readConnectorText(raw, "icon");
+    authType.value = readConnectorText(raw, "authType");
+    connected.value = readConnectorBoolean(raw, "connected");
+    connectionId.value = readConnectorNumber(raw, "connectionId");
+    prompts.value = connectorPrompts(raw);
+    guideMd.value = connectorGuideMarkdown(raw);
+    await resolveIcon();
+  }
+
+  function handleIconError(): void {
+    icon.value = "";
+  }
+
+  async function loadDetail(): Promise<void> {
+    loading.value = true;
+    loadFailed.value = false;
+    try {
+      const res = await apiConnectorProviderDetail(service.value, requestSpaceId());
+      if (apiResCode(res) != SUCCESS_CODE) {
+        loadFailed.value = true;
+        return;
+      }
+      const data = apiResData<any>(res);
+      const raw = connectorProviderOf(data);
+      if (raw == null) {
+        loadFailed.value = true;
+        return;
+      }
+      await applyProvider(raw);
+    } catch (_error) {
+      loadFailed.value = true;
+    } finally {
+      loading.value = false;
+    }
+  }
+
+  /** 连接态变化后通知列表（静默重拉，保持开关与页签口径一致） */
+  function notifyConnectionChanged(): void {
+    const payload = new UTSJSONObject();
+    payload["service"] = service.value;
+    payload["connected"] = connected.value;
+    eventBus.emit(`${EVENT_TYPE.ConnectorConnectionChanged}`, payload);
+  }
+
+  function copyPrompt(prompt: string): void {
+    uni.setClipboardData({
+      data: prompt,
+      success: (_res) => {
+        uni.showToast({ title: t("Mobile.Common.copySuccess"), icon: "none" });
+      },
+    });
+  }
+
+  // ── 连接流程 ──────────────────────────────────────────────
+
+  async function connectNoAuth(): Promise<void> {
+    const data = new UTSJSONObject();
+    data["providerService"] = service.value;
+    const scopeSpaceId = spaceId.value > 0 ? spaceId.value : 0;
+    if (scopeSpaceId > 0) data["spaceId"] = scopeSpaceId;
+    connecting.value = true;
+    try {
+      const res = await apiConnectorConnectionCreate(data);
+      if (apiResCode(res) != SUCCESS_CODE) {
+        showApiError(res);
+        return;
+      }
+      connected.value = true;
+      uni.showToast({ title: t("Mobile.ConnectorList.connectSuccess"), icon: "success" });
+      notifyConnectionChanged();
+    } catch (_error) {
+      showApiError(_error);
+    } finally {
+      connecting.value = false;
+    }
+  }
+
+  async function openCredentialModal(): Promise<void> {
+    if (provider == null) return;
+    const fields = connectorCredentialFields(provider!);
+    if (fields.length == 0) {
+      uni.showToast({ title: t("Mobile.ConnectorList.credentialMissing"), icon: "none" });
+      return;
+    }
+    credentialFields.value = fields;
+    credentialSubmitting.value = false;
+    await nextTick();
+    callPopup(credentialModalRef.value, "open");
+  }
+
+  function handleCredentialClose(): void {
+    credentialFields.value = [] as ConnectorCredentialField[];
+    credentialSubmitting.value = false;
+    connecting.value = false;
+  }
+
+  async function submitCredentials(formFields: ConnectorCredentialField[]): Promise<void> {
+    if (credentialSubmitting.value) return;
+    const fieldsJson = new UTSJSONObject();
+    for (let i = 0; i < formFields.length; i++) {
+      const field = formFields[i];
+      if (field.value.trim().length == 0) {
+        uni.showToast({ title: t("Mobile.ConnectorList.credentialRequired"), icon: "none" });
+        return;
+      }
+      fieldsJson[field.name] = field.value.trim();
+    }
+    const data = new UTSJSONObject();
+    data["providerService"] = service.value;
+    data["fields"] = fieldsJson;
+    if (spaceId.value > 0) data["spaceId"] = spaceId.value;
+    credentialSubmitting.value = true;
+    try {
+      const res = await apiConnectorConnectionCreate(data);
+      if (apiResCode(res) != SUCCESS_CODE) {
+        showApiError(res);
+        return;
+      }
+      callPopup(credentialModalRef.value, "close");
+      connected.value = true;
+      uni.showToast({ title: t("Mobile.ConnectorList.connectSuccess"), icon: "success" });
+      notifyConnectionChanged();
+    } catch (_error) {
+      showApiError(_error);
+    } finally {
+      credentialSubmitting.value = false;
+    }
+  }
+
+  function stopOauthPolling(): void {
+    const timer = oauthPollTimer;
+    if (timer != null) {
+      clearInterval(timer);
+      oauthPollTimer = null;
+    }
+    oauthPollCount = 0;
+  }
+
+  /**
+   * 轮询一次授权结果（须定义在 startOauthPolling 之前：UTS 局部函数禁止前向引用）。
+   * 外部浏览器完成授权后，详情接口的 connected 才会变 true。
+   */
+  async function checkOauthConnected(): Promise<void> {
+    try {
+      const res = await apiConnectorProviderDetail(service.value, requestSpaceId());
+      if (apiResCode(res) != SUCCESS_CODE) return;
+      const raw = connectorProviderOf(apiResData<any>(res));
+      if (raw == null || !readConnectorBoolean(raw, "connected")) return;
+      stopOauthPolling();
+      connecting.value = false;
+      await applyProvider(raw!);
+      uni.showToast({ title: t("Mobile.ConnectorList.connectSuccess"), icon: "success" });
+      notifyConnectionChanged();
+    } catch (_error) {
+      // 授权尚未完成时接口偶发失败：继续轮询，超时由轮询计数兜底
+    }
+  }
+
+  /** OAuth 授权是外部浏览器完成的，页内轮询详情直到 connected（约 2 分钟后放弃） */
+  function startOauthPolling(): void {
+    stopOauthPolling();
+    oauthPollTimer = setInterval(() => {
+      oauthPollCount = oauthPollCount + 1;
+      checkOauthConnected();
+      if (oauthPollCount >= 80) {
+        stopOauthPolling();
+        connecting.value = false;
+      }
+    }, 1500);
+  }
+
+  async function connectOauth(): Promise<void> {
+    connecting.value = true;
+    try {
+      const res = await apiConnectorOauthAuthorize(service.value, requestSpaceId());
+      if (apiResCode(res) != SUCCESS_CODE) {
+        connecting.value = false;
+        showApiError(res);
+        return;
+      }
+      const dataRaw = apiResData<any>(res);
+      const data = dataRaw != null ? dataRaw as UTSJSONObject : new UTSJSONObject();
+      const authorizeUrl = readConnectorText(data, "authorizeUrl");
+      if (authorizeUrl.length == 0) {
+        connecting.value = false;
+        showApiError(res);
+        return;
+      }
+      handleExternalLink(authorizeUrl, navTitle.value);
+      startOauthPolling();
+    } catch (_error) {
+      connecting.value = false;
+      showApiError(_error);
+    }
+  }
+
+  function stopDevicePolling(): void {
+    const timer = devicePollTimer;
+    if (timer != null) {
+      clearTimeout(timer);
+      devicePollTimer = null;
+    }
+  }
+
+  // UTS 的 setTimeout 回调必须同步，异步轮询体拆成具名 async 函数；局部函数禁止前向引用
+  async function pollDeviceOnce(): Promise<void> {
+    if (deviceState.value.length == 0) return;
+    try {
+      const res = await apiConnectorDevicePoll(deviceState.value, deviceInterval.value);
+      if (apiResCode(res) != SUCCESS_CODE) {
+        stopDevicePolling();
+        connecting.value = false;
+        showApiError(res);
+        return;
+      }
+      const dataRaw = apiResData<any>(res);
+      const data = dataRaw != null ? dataRaw as UTSJSONObject : new UTSJSONObject();
+      const status = readConnectorText(data, "status");
+      if (status == "authorized" || status == "already_completed") {
+        stopDevicePolling();
+        connecting.value = false;
+        callPopup(deviceModalRef.value, "close");
+        connected.value = true;
+        uni.showToast({ title: t("Mobile.ConnectorList.connectSuccess"), icon: "success" });
+        notifyConnectionChanged();
+        return;
+      }
+      stopDevicePolling();
+      devicePollTimer = setTimeout(() => { pollDeviceOnce(); }, deviceInterval.value * 1000);
+    } catch (_error) {
+      stopDevicePolling();
+      connecting.value = false;
+      showApiError(_error);
+    }
+  }
+
+  function pollDevice(): void {
+    stopDevicePolling();
+    if (deviceState.value.length == 0) return;
+    devicePollTimer = setTimeout(() => {
+      pollDeviceOnce();
+    }, deviceInterval.value * 1000);
+  }
+
+  async function startDeviceAuthorize(): Promise<void> {
+    deviceQrUrl.value = "";
+    stopDevicePolling();
+    connecting.value = true;
+    try {
+      const res = await apiConnectorDeviceAuthorize(service.value, requestSpaceId());
+      if (apiResCode(res) != SUCCESS_CODE) {
+        connecting.value = false;
+        showApiError(res);
+        return;
+      }
+      const dataRaw = apiResData<any>(res);
+      const data = dataRaw != null ? dataRaw as UTSJSONObject : new UTSJSONObject();
+      deviceState.value = readConnectorText(data, "state");
+      deviceUserCode.value = readConnectorText(data, "userCode");
+      if (deviceUserCode.value.length == 0) deviceUserCode.value = readConnectorText(data, "verificationCode");
+      const interval = readConnectorNumber(data, "interval");
+      deviceInterval.value = interval > 0 ? interval : 5;
+      const qrUrl = readConnectorText(data, "qrUrl");
+      resolveConnectorDeviceQr(qrUrl, (url: string): void => {
+        deviceQrUrl.value = url;
+      });
+      pollDevice();
+    } catch (_error) {
+      connecting.value = false;
+      showApiError(_error);
+    }
+  }
+
+  async function openDeviceModal(): Promise<void> {
+    connecting.value = true;
+    deviceState.value = "";
+    deviceUserCode.value = "";
+    await nextTick();
+    callPopup(deviceModalRef.value, "open");
+    await startDeviceAuthorize();
+  }
+
+  function handleDeviceClose(): void {
+    stopDevicePolling();
+    connecting.value = false;
+    deviceQrUrl.value = "";
+    deviceUserCode.value = "";
+    deviceState.value = "";
+  }
+
+  /** 连接主入口：按 authType 分流（与列表开关同一口径） */
+  async function handleConnect(): Promise<void> {
+    if (connecting.value || connected.value) return;
+    if (authType.value == "no_auth") {
+      await connectNoAuth();
+      return;
+    }
+    if (authType.value == "oauth2") {
+      await connectOauth();
+      return;
+    }
+    if (authType.value == "oauth2_device") {
+      await openDeviceModal();
+      return;
+    }
+    await openCredentialModal();
+  }
+
+  /** 连接 id ≠ 连接器 id：详情没带 connectionId 时按 providerService 兜底寻址 */
+  async function resolveConnectionId(): Promise<number> {
+    if (connectionId.value > 0) return connectionId.value;
+    try {
+      const res = await apiConnectorConnectionList(requestSpaceId());
+      if (apiResCode(res) != SUCCESS_CODE) {
+        showApiError(res);
+        return -1;
+      }
+      const data = apiResData<any>(res);
+      let rows = [] as any[];
+      if (data != null && Array.isArray(data)) {
+        rows = data as any[];
+      } else if (data != null && data instanceof UTSJSONObject) {
+        const records = (data as UTSJSONObject)["records"];
+        if (records != null && Array.isArray(records)) rows = records as any[];
+      }
+      for (let i = 0; i < rows.length; i++) {
+        const row = rows[i];
+        if (!(row instanceof UTSJSONObject)) continue;
+        const obj = row as UTSJSONObject;
+        const rowService = readConnectorText(obj, "providerService").length > 0 ? readConnectorText(obj, "providerService") : readConnectorText(obj, "service");
+        if (rowService == service.value) return readConnectorNumber(obj, "id");
+      }
+      return 0;
+    } catch (_error) {
+      showApiError(_error);
+      return -1;
+    }
+  }
+
+  async function handleDisconnect(): Promise<void> {
+    if (disconnecting.value || !connected.value) return;
+    disconnecting.value = true;
+    try {
+      const id = await resolveConnectionId();
+      if (id < 0) return;
+      if (id == 0) {
+        uni.showToast({ title: t("Mobile.ConnectorList.disconnectMissing"), icon: "none" });
+        return;
+      }
+      const res = await apiConnectorConnectionDelete(id);
+      if (apiResCode(res) != SUCCESS_CODE) {
+        showApiError(res);
+        return;
+      }
+      connected.value = false;
+      connectionId.value = 0;
+      uni.showToast({ title: t("Mobile.ConnectorList.disconnectSuccess"), icon: "success" });
+      notifyConnectionChanged();
+    } catch (_error) {
+      showApiError(_error);
+    } finally {
+      disconnecting.value = false;
+    }
+  }
+
+  function readQuery(options: any | null, key: string): string {
+    if (options == null) return "";
+    const obj = options as UTSJSONObject;
+    const raw = obj[key];
+    return raw != null ? `${raw}`.trim() : "";
+  }
+
+  /** 路由参数可能已被运行时解码；再解一次失败（含裸 % 的名称）就保留原值 */
+  function decodeQueryValue(value: string): string {
+    if (value.indexOf("%") < 0) return value;
+    try {
+      // UTS 里 decodeURIComponent 返回 String?（解码失败为 null），需显式判空
+      const decoded = decodeURIComponent(value);
+      return decoded != null ? decoded : value;
+    } catch (_error) {
+      return value;
+    }
+  }
+
+  onLoad((options: any) => {
+    service.value = readQuery(options, "service");
+    const rawSpaceId = readQuery(options, "spaceId");
+    spaceId.value = rawSpaceId.length > 0 ? parseInt(rawSpaceId) : 0;
+    if (isNaN(spaceId.value)) spaceId.value = 0;
+    queryName.value = decodeQueryValue(readQuery(options, "name"));
+    if (service.value.length == 0) {
+      loading.value = false;
+      loadFailed.value = true;
+      return;
+    }
+    loadDetail();
+  });
+
+  // 鸿蒙 / 个别机型 setup 期 safeAreaInsets 读 0，页面就绪后再补一次真值
+  onReady(() => {
+    safeBottomPx.value = getSafeAreaBottom();
+  });
+
+  onUnmounted(() => {
+    stopOauthPolling();
+    stopDevicePolling();
+  });
+</script>
+
+<style scoped>
+  .cd {
+    flex: 1;
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+    background-color: #ffffff;
+  }
+
+  .cd__state {
+    flex: 1;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .cd__state-text {
+    color: #9999a3;
+    font-size: 12.5px;
+  }
+
+  .cd__scroll {
+    flex: 1;
+    height: 0;
+    min-height: 0;
+  }
+
+  .cd__hero {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    padding: 24px 20px 18px;
+  }
+
+  .cd__logos {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .cd__logo {
+    width: 62px;
+    height: 62px;
+    border-radius: 16px;
+    overflow: hidden;
+  }
+
+  .cd__logo--connector {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .cd__logo-image {
+    width: 100%;
+    height: 100%;
+  }
+
+  .cd__logo-fallback {
+    color: #5147ff;
+    font-size: 24px;
+    font-weight: 700;
+  }
+
+  .cd__dots {
+    margin: 0 12px;
+    color: #c8c8d0;
+    font-size: 20px;
+    line-height: 22px;
+    letter-spacing: 2px;
+  }
+
+  .cd__title {
+    margin-top: 15px;
+    color: #17171d;
+    font-size: 19px;
+    font-weight: 700;
+    line-height: 26px;
+    text-align: center;
+  }
+
+  .cd__desc {
+    width: 100%;
+    margin-top: 7px;
+    color: #70707b;
+    font-size: 13px;
+    line-height: 20px;
+    text-align: left;
+  }
+
+  .cd__status {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    margin-top: 10px;
+    padding: 3px 9px;
+    border-radius: 999px;
+    background-color: #f5f5f8;
+  }
+
+  .cd__status-dot {
+    width: 6px;
+    height: 6px;
+    margin-right: 5px;
+    border-radius: 999px;
+    background-color: #b1b1ba;
+  }
+
+  .cd__status-dot--on {
+    background-color: #23a56a;
+  }
+
+  .cd__status-text {
+    color: #90909b;
+    font-size: 11.5px;
+    line-height: 16px;
+  }
+
+  .cd__status-text--on {
+    color: #23a56a;
+  }
+
+  .cd__section {
+    margin-top: 6px;
+    padding: 14px 16px 4px;
+    border-top-width: 8px;
+    border-top-style: solid;
+    border-top-color: #f7f7f9;
+  }
+
+  .cd__section-title {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    margin-bottom: 9px;
+  }
+
+  .cd__section-title-icon {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 16px;
+    height: 16px;
+    margin-right: 6px;
+  }
+
+  .cd__section-title-text {
+    color: #202028;
+    font-size: 14px;
+    font-weight: 600;
+    line-height: 20px;
+  }
+
+  .cd__prompt {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    margin-bottom: 8px;
+    padding: 11px 12px;
+    border-radius: 10px;
+    background-color: #f6f6f8;
+  }
+
+  .cd__prompt-text {
+    flex: 1;
+    min-width: 0;
+    color: #45454f;
+    font-size: 13px;
+    line-height: 20px;
+  }
+
+  .cd__prompt-copy {
+    flex-shrink: 0;
+    margin-left: 9px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 22px;
+    height: 22px;
+  }
+
+  /* 固定底栏：脱离父 flex 流，避免被 scroll-view 压扁；padding-bottom 由行内 style 叠加安全区 */
+  .cd__footer {
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    padding: 12px 16px 0;
+    display: flex;
+    flex-direction: column;
+    background-color: #ffffff;
+    border-top-width: 1px;
+    border-top-style: solid;
+    border-top-color: #f1f1f4;
+  }
+
+  /* 高由行内 style 给（= 固定底栏总高） */
+  .cd__tail {
+    width: 100%;
+    height: 0;
+  }
+
+  .cd__footer-row {
+    display: flex;
+    flex-direction: row;
+  }
+
+  /* ★不要在这里写 flex:1：底部 footer 是纵向 flex，flex-basis:0 会把 height 压成一行文字高 */
+  .cd__btn {
+    height: 46px;
+    border-radius: 12px;
+    background-color: #111111;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  /* 只在「断开 + 已连接」横向并排时等分宽度 */
+  .cd__btn--flex {
+    flex: 1;
+  }
+
+  .cd__btn--ghost {
+    margin-right: 10px;
+    background-color: #f5f5f8;
+  }
+
+  .cd__btn--disabled {
+    opacity: 0.4;
+  }
+
+  .cd__btn-text {
+    color: #ffffff;
+    font-size: 15px;
+    font-weight: 600;
+    line-height: 20px;
+  }
+
+  .cd__btn-text--ghost {
+    color: #d94b4b;
+  }
+</style>

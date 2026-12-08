@@ -120,6 +120,32 @@ describe('App meeting invitation cloud entry', () => {
     expect((await doRequest('recipient', { ...device, meetingAction: 'confirm', nonce })).errCode).toBe(403);
   });
 
+  it.each(['test', 'production'])('migrates the %s iPhone route to ordinary meeting notifications after CID proof', async environment => {
+    const { doRequest, doProductionRequest, data, productionData, key, sent, provider } = fixture();
+    const routeRequest = environment === 'test' ? doRequest : doProductionRequest;
+    const rows = environment === 'test' ? data : productionData;
+    const record = key(tenant + ':device:' + device.cid);
+    const legacy = { ...device, environment: environment === 'test' ? 'development' : 'production' };
+    rows.set(record, { ...legacy, platform: 'ios', actor: callee, tenant, kind: 'route', expiresAt: Date.now() + 60_000 });
+    const route = { cid: device.cid, platform: 'ios', notificationOnly: true };
+    expect((await routeRequest('recipient', { ...route, meetingAction: 'bind' })).data.registered).toBe(false);
+    const nonce = JSON.parse(provider.request.mock.calls[0][0].requestData.push_message.transmission).payload.inviteId;
+    expect((await routeRequest('uninvited', { ...route, meetingAction: 'confirm', nonce })).errCode).toBe(403);
+    expect((await routeRequest('recipient', { ...route, meetingAction: 'confirm', nonce })).data.registered).toBe(true);
+    expect(rows.get(record)).not.toHaveProperty('registrationId');
+    // Legacy cleanup can finish after the new CID claim without taking it offline.
+    expect((await routeRequest('recipient', { ...legacy, meetingAction: 'unbind' })).data.registered).toBe(false);
+    expect(rows.has(record)).toBe(true);
+    expect((await routeRequest('sender', {
+      meetingAction: 'send', userIds: [callee, denied], inviteId: 'normal-ios', roomName: 'room-ios', mediaType: 'audio',
+    })).data.pushDevices).toBe(1);
+    expect(sent).toHaveBeenCalledWith(expect.objectContaining({
+      push_clientid: device.cid, payload: expect.objectContaining({ calleeId: callee, roomName: 'room-ios' }),
+    }), null, null);
+    await routeRequest('recipient', { ...route, meetingAction: 'unbind' });
+    expect(rows.has(record)).toBe(false);
+  });
+
   it('pushes only approved recipients without exposing the room and stops lookups after handling', async () => {
     const { doRequest, sent, request, data, key, users } = fixture();
     const registeredRoute = { ...device, kind: 'route', tenant, expiresAt: Date.now() + 60000 };

@@ -109,9 +109,15 @@ describe('VoIP feature integration boundary', () => {
     expect(harmony).toContain('clientMsgId: call.callId');
   });
 
-  it('skips iOS system presentation for foreground meetings only when PushKit permits it', () => {
-    const bridge = read('uni_modules/nuwax-voip/utssdk/app-ios/NuwaxVoipBridge.swift');
-    expect(bridge).toContain('receiveVoipPush(payload, mustReport: true, completion: completion)');
-    expect(bridge).toMatch(/if !mustReport, invitation\?\.scene == "meeting", UIApplication\.shared\.applicationState == \.active \{[^}]+completion\(\)\s+return/);
+  it('keeps iOS calls in the app and leaves ordinary notifications enabled', () => {
+    const base = 'uni_modules/nuwax-voip/utssdk/app-ios';
+    const bridge = read(base + '/NuwaxVoipBridge.swift');
+    expect(bridge).not.toMatch(/import (CallKit|PushKit|LiveCommunicationKit)|reportNewIncomingCall|PKPushRegistry/);
+    expect(bridge).toContain('"foregroundIncomingPage": incoming');
+    expect(bridge).toContain('emit("meetingInviteSignal", ["event": event])');
+    expect(bridge).toContain('AVAudioSession.sharedInstance().setActive(true)');
+    expect(read(base + '/config.json')).not.toMatch(/(CallKit|PushKit|LiveCommunicationKit)\.framework/);
+    expect(read(base + '/Info.plist')).toContain('<string>remote-notification</string>');
+    expect(read(base + '/Info.plist')).not.toContain('<string>voip</string>');
   });
 });

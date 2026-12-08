@@ -294,3 +294,9 @@ it("updates measured chat height without rebuilding the message index", () => {
   expect(measure).not.toContain("syncChatWindowRows");
   expect(measure).not.toContain("messages.value");
 });
+
+it("keeps image loading animation ticks out of the chat page render", () => {
+  expect(chat).toContain('<chat-staged-spinner v-if="msg.imageLoaded != true" :size="22" />');
+  expect(chat).toContain('<chat-staged-spinner v-if="att.loaded != true" :size="22" />');
+  expect(chat).not.toContain("imgSpinDeg");
+});

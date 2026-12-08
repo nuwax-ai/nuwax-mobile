@@ -32,17 +32,15 @@
           ref="contactPaneRef"
           :pending-in="pendingInContacts"
           :pending-out="pendingOutContacts"
-          :spaces="mySpaces"
           :groups="myGroups"
           :contacts="contactRowsWithSelf"
+          :friend-count="acceptedContactCount"
           :contact-total="contactTotal"
           :space-total="spaceTotal"
           :group-total="groupTotal"
           :loading="contactLoading"
           :failed="contactFailed"
-          :spaces-loaded="spacesLoaded"
           :groups-loaded="groupsLoaded"
-          :spaces-expanded="spacesExpanded"
           :groups-expanded="groupsExpanded"
           :degraded="contactDegraded"
           :truncated="contactTruncated"
@@ -66,12 +64,10 @@
           @pending-out-touchend="handlePendingOutRowTouchEnd"
           @new-partner-click="handleNewPartnerRowClick"
           @new-partner-touchend="handleNewPartnerRowTouchEnd"
-          @spaces-head-click="handleSpacesHeadClick"
-          @spaces-head-touchend="handleSpacesHeadTouchEnd"
-          @space-row-click="handleSpaceRowClick"
-          @space-row-touchend="handleSpaceRowTouchEnd"
+          @spaces-entry-click="handleSpacesEntryClick"
           @groups-head-click="handleGroupsHeadClick"
           @groups-head-touchend="handleGroupsHeadTouchEnd"
+          @bot-entry-click="handleBotEntryClick"
           @group-row-click="handleConvRowClick"
           @group-row-touchend="handleConvRowTouchEnd"
           @contact-row-click="handleContactRowClick"
@@ -80,8 +76,6 @@
           @contact-avatar-error="handleContactAvatarError"
           @conv-avatar-loaded="handleConvAvatarLoaded"
           @conv-avatar-error="handleConvAvatarError"
-          @space-icon-loaded="handleSpaceIconLoaded"
-          @space-icon-error="handleSpaceIconError"
           @row-rect="onPaneRowRectMeasured"
         />
     </view>
@@ -212,7 +206,6 @@
     apiImGroupDisband,
     apiImGroupLeave,
     apiImMyGroups,
-    apiImSpaceEnter,
     apiImSpaces,
     apiImWhoami,
   } from "@/servers/im";
@@ -657,16 +650,16 @@
   const contactTruncated = ref<boolean>(false);
   let contactRenderLimit = CONTACT_LIST_BATCH_SIZE;
 
-  // 「我自己」置顶行（PC 对齐：智联录联系人首位固定入口，点击进自环会话）。
-  // 纯前端合成行——不进 acceptedContacts/缓存/名字索引（saveImContactsCache 存
-  // 服务端原文，天然不含）；整表替换后靠 contactRowsWithSelf computed 自动重前置。
+  // 「我自己」行（点击进自环会话）：纯前端合成行，并入联系人列表按首字母分组展示。
+  // 不进 acceptedContacts/缓存/名字索引（saveImContactsCache 存服务端原文，天然不含）；
+  // 整表替换后靠 contactRowsWithSelf computed 自动补回。
   const selfContactRow = ref<ImContactRow | null>(null);
   let selfRowEnsuring = false;
 
   // 联系人展示名索引已抽至 im-row-helpers.uts（模块级私有 Map + rebuildContactNameIndex
   // /displayConvName 导出，Stage 1）；loadContacts 成功路径负责重建+联动整表刷新。
 
-  /** 智联录「联系人」展示表：self 行恒在首位（myUserId 未就绪时无此行）。 */
+  /** 智联录「联系人」展示表：self 行并入列表，由 pane 按首字母分组（myUserId 未就绪时无此行）。 */
   const contactRowsWithSelf = computed<ImContactRow[]>((): ImContactRow[] => {
     const self = selfContactRow.value;
     if (self == null) {
@@ -690,6 +683,9 @@
       (selfContactRow.value != null ? 1 : 0),
   );
 
+  /** 已接受联系人总数（不含「我自己」/申请中；列表底部「N 个朋友」提示用）。 */
+  const acceptedContactCount = computed<number>((): number => acceptedContacts.value.length);
+
   // ===== 我的群组状态（智联录内折叠分类，与通讯录同生命周期）=====
   const myGroups = ref<ImConvRow[]>([]);
   const groupTotal = ref<number>(0);
@@ -697,12 +693,13 @@
   const groupsLoading = ref<boolean>(false);
   const groupsLoaded = ref<boolean>(false);
 
-  // ===== 我的团队状态（智联录内折叠分类，置于我的群组上方）=====
+  // ===== 我的团队状态（智联录入口行 + 独立团队列表页）=====
   const mySpaces = ref<ImSpaceRow[]>([]);
   const spaceTotal = ref<number>(0);
-  const spacesExpanded = ref<boolean>(false);
   const spacesLoading = ref<boolean>(false);
   const spacesLoaded = ref<boolean>(false);
+  /** 本次回页前打开过团队列表：回来静默刷新团队数量（可能新建了团队）。 */
+  let spacesEntryOpened = false;
 
   // ===== 右上角「+」锚定气泡 / 创建群组・加入群组・添加伙伴子包页 + 扫一扫 =====
   const pageInstance = getCurrentInstance();
@@ -2116,13 +2113,13 @@
     groupsExpanded.value = !groupsExpanded.value;
   }
 
-  /** 展开/折叠我的团队（默认折叠，交互同我的群组）。 */
-  function toggleSpaces(): void {
+  /** 我的团队入口：跳转团队列表页（不再在智联录内展开）。 */
+  function handleSpacesEntryClick(): void {
     if (pageTapSwallowed()) {
       return;
     }
-    flashRowPressed("sp-head");
-    spacesExpanded.value = !spacesExpanded.value;
+    spacesEntryOpened = true;
+    uni.navigateTo({ url: "/subpackages/pages/team-list/team-list" });
   }
 
   function handleConvScrollLower(): void {
@@ -2664,7 +2661,7 @@
   }
 
   /** 联系人行 touchstart（含已申请行）：公共判定 + 装填长按——已申请（status=3）=
-   *  撤回申请；正式联系（status=1）= 发消息/备注/删除。「我自己」置顶行不装填
+   *  撤回申请；正式联系（status=1）= 发消息/备注/删除。「我自己」不装填
    *  （发消息走点按；备注/删除联系人对自环会话无意义）。 */
   function handleContactRowTouchStart(contact: ImContactRow, eventValue: Any): void {
     handleRowTouchStart(`ct-${contact.userId}`, eventValue);
@@ -2856,42 +2853,6 @@
     }
   }
 
-  /**
-   * 点击团队：POST spaces/{spaceId}/enter（幂等 get-or-create，同 p2p 语义）拿
-   * convId 后进聊天页；convType 从响应取（团队会话=4），convId 雪花号经请求层
-   * 防精度解析保持精确。名称/头像用团队行的展示值，与联系人入口参数结构一致。
-   */
-  async function handleSpaceTap(space: ImSpaceRow): Promise<void> {
-    if (pageTapSwallowed()) {
-      return;
-    }
-    const ticket = conversationNavigation.begin("space");
-    if (ticket == 0) return;
-    flashRowPressed(`sp-${space.spaceId}`);
-    try {
-      const res = await apiImSpaceEnter(space.spaceId);
-      if (!conversationNavigation.canContinue(ticket)) return;
-      const dataRaw = apiResData<any>(res);
-      const dataObj = dataRaw != null ? (dataRaw as UTSJSONObject) : null;
-      const convId = dataObj != null ? readString(dataObj, "convId") : "";
-      if (apiResCode(res) != SUCCESS_CODE || convId.length == 0) {
-        conversationNavigation.resolveFailed(ticket);
-        uni.showToast({ title: t("Mobile.Message.openChatFailed"), icon: "none" });
-        return;
-      }
-      const convType = dataObj != null ? readNumber(dataObj, "convType", 4) : 4;
-      conversationNavigation.open(ticket,
-          `/pages/message/chat?convId=${convId}&convType=${convType}` +
-          `&name=${encodeURIComponent(space.name)}` +
-          `&avatar=${encodeURIComponent(space.icon)}`,
-      );
-    } catch (_error) {
-      if (!conversationNavigation.canContinue(ticket)) return;
-      conversationNavigation.resolveFailed(ticket);
-      uni.showToast({ title: t("Mobile.Message.openChatFailed"), icon: "none" });
-    }
-  }
-
   /** 申请已处理（同意/拒绝由详情卡片调接口）：整表刷新，pendingIn/角标自动重算。 */
   function handleContactRequestResolved(): void {
     loadContacts();
@@ -2999,32 +2960,6 @@
     }
   }
 
-  /** 我的团队折叠头：展开/折叠。 */
-  function handleSpacesHeadTouchEnd(eventValue: Any): void {
-    if (settleRowTouchEnd(eventValue) && !rowClickIntercept()) {
-      toggleSpaces();
-    }
-  }
-
-  function handleSpacesHeadClick(): void {
-    if (rowTapGuard.clickFallback()) {
-      toggleSpaces();
-    }
-  }
-
-  /** 团队行：点按进团队对话。 */
-  function handleSpaceRowTouchEnd(space: ImSpaceRow, eventValue: Any): void {
-    if (settleRowTouchEnd(eventValue) && !rowClickIntercept()) {
-      handleSpaceTap(space);
-    }
-  }
-
-  function handleSpaceRowClick(space: ImSpaceRow): void {
-    if (rowTapGuard.clickFallback()) {
-      handleSpaceTap(space);
-    }
-  }
-
   /** 我的群组折叠头：展开/折叠。 */
   function handleGroupsHeadTouchEnd(eventValue: Any): void {
     if (settleRowTouchEnd(eventValue) && !rowClickIntercept()) {
@@ -3036,6 +2971,11 @@
     if (rowTapGuard.clickFallback()) {
       toggleGroups();
     }
+  }
+
+  /** 我的 Bot 入口：本版只提示，不展开列表。 */
+  function handleBotEntryClick(): void {
+    uni.showToast({ title: t("Mobile.Common.comingSoon"), icon: "none" });
   }
 
   /** 联系人行：点按 get-or-create 单聊后进详情页。 */
@@ -3337,17 +3277,6 @@
     scheduleIconTableRefresh();
   }
 
-  /** 团队 icon 渲染成功（@load）：字母退场 + 记已渲染缓存（语义同头像）。 */
-  function handleSpaceIconLoaded(space: ImSpaceRow): void {
-    space.iconLoaded = true;
-    markIconLoaded(space.icon);
-    if (space.icon.length > 0) {
-      renderedIconUrls.add(space.icon);
-    }
-    iconBackfillDirty = true;
-    scheduleIconTableRefresh();
-  }
-
   /** 头像真图渲染失败：先做有限重试，连续失败后才按原始 URL 记入负缓存。 */
   function handleConvAvatarError(conv: ImConvRow): void {
     conv.avatarFailed = true;
@@ -3360,14 +3289,6 @@
     contact.avatarFailed = true;
     if (contact.avatarUrl.length > 0) {
       retryIconAfterLoadError(contact.avatarUrl);
-    }
-  }
-
-  /** 团队 icon 加载失败：先做有限重试，连续失败后回落字母渐变底。 */
-  function handleSpaceIconError(space: ImSpaceRow): void {
-    space.iconFailed = true;
-    if (space.icon.length > 0) {
-      retryIconAfterLoadError(space.icon);
     }
   }
 
@@ -3828,6 +3749,11 @@
   onShow(() => {
     syncNativeTabBarState();
     messagePageVisible = true;
+    // 从团队列表页返回：静默刷新团队数量（该页可能刚创建了团队）
+    if (spacesEntryOpened) {
+      spacesEntryOpened = false;
+      loadSpaces();
+    }
     setCurrentPageNavigationBarTitle();
     scheduleTabImUnreadBadge();
     // 本端刚读过的会话：read 回包 unreadCleared 本地清行角标（不等 300ms 去抖全量刷新）

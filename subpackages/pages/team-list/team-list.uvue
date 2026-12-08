@@ -1,0 +1,729 @@
+<template>
+  <view class="team-page">
+    <custom-nav-bar
+      :title="t('Mobile.Message.myTeams')"
+      className="border-b"
+      hasSafetyZone
+      :showBack="true"
+      :centerTitle="true"
+    >
+      <template v-slot:right>
+        <view class="team-add" @click="openCreateSheet">
+          <svg-icon name="icon-a-Pluscircle" size="22" unit="px" color="#1c1b20" />
+        </view>
+      </template>
+    </custom-nav-bar>
+
+    <!-- 搜索：接口只回团队名称/描述，不提供成员搜索 -->
+    <view class="team-search">
+      <view class="team-search__box">
+        <svg-icon name="icon-Search" size="16" unit="px" color="#9999a3" />
+        <input
+          class="team-search__input"
+          v-model="query"
+          :placeholder="t('Mobile.Message.teamSearchPlaceholder')"
+          placeholder-style="color:#b0aebc"
+        />
+        <view v-if="query.length > 0" class="team-search__clear" @click="clearQuery">
+          <svg-icon name="icon-X" size="12" unit="px" color="#9999a3" />
+        </view>
+      </view>
+    </view>
+
+    <view class="team-body">
+      <scroll-view class="team-scroll" direction="vertical" :show-scrollbar="false">
+        <view v-if="loading" class="team-state">
+          <text class="team-state__text">{{ t("Mobile.Page.loadingMore") }}</text>
+        </view>
+        <view v-else-if="loadFailed" class="team-state" @click="loadTeams">
+          <text class="team-state__text">{{ t("Mobile.Message.loadFailed") }}</text>
+        </view>
+        <view v-else-if="filteredTeams.length == 0" class="team-state">
+          <text class="team-state__text">{{ t("Mobile.Message.teamEmpty") }}</text>
+        </view>
+        <template v-else>
+          <view
+            v-for="team in filteredTeams"
+            :key="team.spaceId"
+            class="team-card"
+            hover-class="team-card--active"
+            @click="handleTeamClick(team)"
+          >
+            <view class="team-card__icon-wrap">
+              <view
+                v-if="team.iconDisplay.length == 0 || team.iconFailed"
+                class="team-card__icon"
+                :style="{ backgroundImage: avatarGradient(team.name) }"
+              >
+                <text class="team-card__icon-text">{{ teamIconLetter(team) }}</text>
+              </view>
+              <view
+                v-if="team.iconDisplay.length > 0 && team.iconFailed != true"
+                class="team-card__icon-clip"
+              >
+                <image
+                  class="team-card__icon-img"
+                  :src="team.iconDisplay"
+                  mode="aspectFill"
+                  :fade-show="false"
+                  @load="handleIconLoaded(team)"
+                  @error="handleIconError(team)"
+                />
+              </view>
+            </view>
+            <view class="team-card__body">
+              <view class="team-card__title-row">
+                <text class="team-card__name text-ellipsis">{{ teamDisplayName(team) }}</text>
+                <view :class="spaceRoleTagClass(team)">
+                  <text :class="spaceRoleTextClass(team)">{{ spaceRoleText(team) }}</text>
+                </view>
+              </view>
+              <text
+                v-if="team.description.length > 0"
+                class="team-card__desc text-ellipsis"
+              >{{ team.description }}</text>
+            </view>
+            <text class="team-card__arrow">›</text>
+          </view>
+          <view class="team-tail" />
+        </template>
+      </scroll-view>
+    </view>
+
+    <!-- 创建团队底部弹层（统一弹窗组件） -->
+    <uni-modal-popup
+      ref="createPopupRef"
+      position="bottom"
+      height="auto"
+      :show-header="false"
+      :body-scroll="false"
+      :enable-swipe-close="false"
+      :mask-click="creating != true"
+    >
+      <view class="team-sheet">
+        <view class="team-sheet__handle" />
+        <text class="team-sheet__title">{{ t("Mobile.Message.createTeamTitle") }}</text>
+        <text class="team-sheet__tip">{{ t("Mobile.Message.createTeamTip") }}</text>
+
+        <view class="team-sheet__field">
+          <text class="team-sheet__label">{{ t("Mobile.Message.teamNameLabel") }}</text>
+          <input
+            class="team-sheet__input"
+            v-model="createName"
+            :maxlength="50"
+            :placeholder="t('Mobile.Message.teamNamePlaceholder')"
+            placeholder-style="color:#b0aebc"
+          />
+        </view>
+
+        <view class="team-sheet__field">
+          <text class="team-sheet__label">{{ t("Mobile.Message.teamDescLabel") }}</text>
+          <input
+            class="team-sheet__input"
+            v-model="createDesc"
+            :maxlength="100"
+            :placeholder="t('Mobile.Message.teamDescPlaceholder')"
+            placeholder-style="color:#b0aebc"
+          />
+        </view>
+
+        <view class="team-sheet__actions">
+          <view
+            class="team-sheet__btn team-sheet__btn--cancel"
+            hover-class="team-sheet__btn--active"
+            @click="closeCreateSheet"
+          >
+            <text class="team-sheet__btn-text team-sheet__btn-text--cancel">{{ t("Mobile.Common.cancel") }}</text>
+          </view>
+          <view
+            class="team-sheet__btn team-sheet__btn--ok"
+            :class="{ 'team-sheet__btn--disabled': createDisabled }"
+            hover-class="team-sheet__btn--active"
+            @click="submitCreate"
+          >
+            <text class="team-sheet__btn-text team-sheet__btn-text--ok">{{ t("Mobile.Message.createTeamAction") }}</text>
+          </view>
+        </view>
+      </view>
+    </uni-modal-popup>
+  </view>
+</template>
+
+<script setup lang="uts">
+  import { computed, ref, type ComponentPublicInstance } from "vue";
+  import { onLoad, onUnload } from "@dcloudio/uni-app";
+  import UniModalPopup from "@/components/uni-modal-popup/uni-modal-popup.uvue";
+  import { SUCCESS_CODE } from "@/constants/codes.constants";
+  import { apiImSpaces, apiImSpaceEnter } from "@/servers/im";
+  import { apiCreateSpaceTeam } from "@/servers/space";
+  import { apiResCode, apiResData, apiResMessage } from "@/utils/apiResponse";
+  import { readNumber, readString } from "@/utils/imChatAttachments";
+  import { imAvatarDisplayUrl, resolveImAvatarDisplay } from "@/utils/imAvatarDisplay";
+  import { createConversationNavigation } from "@/utils/im/conversationNavigation";
+  import { emptyI18nParams, t as translateFn } from "@/utils/i18n";
+  import { ImSpaceRow } from "@/pages/message/components/im-row-models.uts";
+  import {
+    avatarGradient as avatarGradientOf,
+    spaceRoleTagClass as spaceRoleTagClassOf,
+    spaceRoleText as spaceRoleTextOf,
+    spaceRoleTextClass as spaceRoleTextClassOf,
+  } from "@/pages/message/components/im-row-helpers.uts";
+
+  const t = (key: string): string => translateFn(key, emptyI18nParams(), "");
+
+  const teams = ref<ImSpaceRow[]>([]);
+  const loading = ref<boolean>(false);
+  const loadFailed = ref<boolean>(false);
+  const query = ref<string>("");
+
+  /** 创建团队弹窗（统一 uni-modal-popup；Android 经 $callMethod 调用 open/close） */
+  const createPopupRef = ref<any | null>(null);
+  const createName = ref<string>("");
+  const createDesc = ref<string>("");
+  const creating = ref<boolean>(false);
+  const createDisabled = computed<boolean>((): boolean => creating.value || createName.value.trim().length == 0);
+
+  function callCreatePopupMethod(methodName: string): void {
+    const inst = createPopupRef.value;
+    if (inst == null) {
+      return;
+    }
+    const proxy = inst as ComponentPublicInstance;
+    proxy.$callMethod(methodName);
+  }
+
+  let pageDisposed = false;
+  const conversationNavigation = createConversationNavigation(
+    "/subpackages/pages/team-list/team-list",
+    (): boolean => !pageDisposed,
+  );
+
+  function teamDisplayName(team: ImSpaceRow): string {
+    return team.name.length > 0 ? team.name : t("Mobile.Message.unnamedTeam");
+  }
+
+  /** 团队图标兜底取字：参考稿为单字，取展示名首字符。 */
+  function teamIconLetter(team: ImSpaceRow): string {
+    const name = teamDisplayName(team).trim();
+    if (name.length == 0) {
+      return "#";
+    }
+    return name.charAt(0).toUpperCase();
+  }
+
+  const filteredTeams = computed<ImSpaceRow[]>((): ImSpaceRow[] => {
+    const q = query.value.trim().toLowerCase();
+    if (q.length == 0) {
+      return teams.value;
+    }
+    const out: ImSpaceRow[] = [] as ImSpaceRow[];
+    const list = teams.value;
+    for (let i = 0; i < list.length; i++) {
+      if (teamDisplayName(list[i]).toLowerCase().indexOf(q) >= 0) {
+        out.push(list[i]);
+      }
+    }
+    return out;
+  });
+
+  // ★uvue 模板不能直接调用导入函数——本地 const 包装
+  const avatarGradient = (name: string): string => avatarGradientOf(name);
+  const spaceRoleTagClass = (space: ImSpaceRow): string => spaceRoleTagClassOf(space);
+  const spaceRoleText = (space: ImSpaceRow): string => spaceRoleTextOf(space);
+  const spaceRoleTextClass = (space: ImSpaceRow): string => spaceRoleTextClassOf(space);
+
+  function readSpaceRow(obj: UTSJSONObject): ImSpaceRow {
+    const row = new ImSpaceRow();
+    row.spaceId = readString(obj, "spaceId");
+    row.name = readString(obj, "name");
+    row.description = readString(obj, "description");
+    row.icon = readString(obj, "icon");
+    row.type = readString(obj, "type");
+    row.currentUserRole = readString(obj, "currentUserRole");
+    return row;
+  }
+
+  /** 团队图标：同步取首帧地址，H5/鸿蒙受保护地址再异步换链。 */
+  function resolveTeamIcons(): void {
+    const rows = teams.value;
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i];
+      if (row.icon.length == 0) {
+        continue;
+      }
+      row.iconDisplay = imAvatarDisplayUrl(row.icon, 96);
+      resolveImAvatarDisplay(row.icon, 96).then((display: string): void => {
+        if (pageDisposed) {
+          return;
+        }
+        if (display.length > 0 && display != row.iconDisplay) {
+          row.iconDisplay = display;
+          row.iconFailed = false;
+        }
+      });
+    }
+  }
+
+  async function loadTeams(): Promise<void> {
+    if (loading.value) {
+      return;
+    }
+    loading.value = true;
+    loadFailed.value = false;
+    try {
+      const res = await apiImSpaces();
+      if (pageDisposed) {
+        return;
+      }
+      loading.value = false;
+      if (apiResCode(res) != SUCCESS_CODE) {
+        loadFailed.value = true;
+        return;
+      }
+      const dataRaw = apiResData<any>(res);
+      const dataObj = dataRaw != null ? (dataRaw as UTSJSONObject) : null;
+      const itemsRaw = dataObj != null ? dataObj["items"] : null;
+      const rows: ImSpaceRow[] = [] as ImSpaceRow[];
+      if (itemsRaw != null) {
+        const items = itemsRaw as UTSJSONObject[];
+        for (let i = 0; i < items.length; i++) {
+          const row = readSpaceRow(items[i]);
+          if (row.spaceId.length > 0) {
+            rows.push(row);
+          }
+        }
+      }
+      teams.value = rows;
+      resolveTeamIcons();
+    } catch (_error) {
+      if (pageDisposed) {
+        return;
+      }
+      loading.value = false;
+      loadFailed.value = true;
+    }
+  }
+
+  function clearQuery(): void {
+    query.value = "";
+  }
+
+  function handleIconLoaded(team: ImSpaceRow): void {
+    team.iconLoaded = true;
+  }
+
+  function handleIconError(team: ImSpaceRow): void {
+    team.iconFailed = true;
+  }
+
+  /** 点击团队：进入团队会话（幂等 get-or-create），失败提示稍后重试。 */
+  async function openTeam(team: ImSpaceRow): Promise<void> {
+    const ticket = conversationNavigation.begin("space");
+    if (ticket == 0) {
+      return;
+    }
+    try {
+      const res = await apiImSpaceEnter(team.spaceId);
+      if (!conversationNavigation.canContinue(ticket)) {
+        return;
+      }
+      const dataRaw = apiResData<any>(res);
+      const dataObj = dataRaw != null ? (dataRaw as UTSJSONObject) : null;
+      const convId = dataObj != null ? readString(dataObj, "convId") : "";
+      if (apiResCode(res) != SUCCESS_CODE || convId.length == 0) {
+        conversationNavigation.resolveFailed(ticket);
+        uni.showToast({ title: t("Mobile.Message.openChatFailed"), icon: "none" });
+        return;
+      }
+      const convType = dataObj != null ? readNumber(dataObj, "convType", 4) : 4;
+      conversationNavigation.open(
+        ticket,
+        `/pages/message/chat?convId=${convId}&convType=${convType}` +
+          `&name=${encodeURIComponent(team.name)}` +
+          `&avatar=${encodeURIComponent(team.icon)}`,
+      );
+    } catch (_error) {
+      if (!conversationNavigation.canContinue(ticket)) {
+        return;
+      }
+      conversationNavigation.resolveFailed(ticket);
+      uni.showToast({ title: t("Mobile.Message.openChatFailed"), icon: "none" });
+    }
+  }
+
+  function handleTeamClick(team: ImSpaceRow): void {
+    openTeam(team);
+  }
+
+  function openCreateSheet(): void {
+    createName.value = "";
+    createDesc.value = "";
+    callCreatePopupMethod("open");
+  }
+
+  function closeCreateSheet(): void {
+    if (creating.value) {
+      return;
+    }
+    callCreatePopupMethod("close");
+  }
+
+  async function submitCreate(): Promise<void> {
+    const name = createName.value.trim();
+    if (name.length == 0) {
+      uni.showToast({ title: t("Mobile.Message.teamNameRequired"), icon: "none" });
+      return;
+    }
+    if (creating.value) {
+      return;
+    }
+    creating.value = true;
+    try {
+      const res = await apiCreateSpaceTeam(name, createDesc.value.trim(), "");
+      if (pageDisposed) {
+        return;
+      }
+      if (apiResCode(res) == SUCCESS_CODE) {
+        uni.showToast({ title: t("Mobile.Message.teamCreateSuccess"), icon: "none" });
+        callCreatePopupMethod("close");
+        createName.value = "";
+        createDesc.value = "";
+        loadTeams();
+      } else {
+        const message = apiResMessage(res);
+        uni.showToast({
+          title: message.length > 0 ? message : t("Mobile.Common.operationFailed"),
+          icon: "none",
+        });
+      }
+    } catch (_error) {
+      if (!pageDisposed) {
+        uni.showToast({ title: t("Mobile.Common.operationFailed"), icon: "none" });
+      }
+    } finally {
+      creating.value = false;
+    }
+  }
+
+  onLoad((_options: any) => {
+    loadTeams();
+  });
+
+  onUnload(() => {
+    pageDisposed = true;
+    conversationNavigation.cancel();
+  });
+</script>
+
+<style lang="scss" scoped>
+  .team-page {
+    display: flex;
+    flex-direction: column;
+    height: 100%;
+    background-color: #f7f7f8;
+  }
+
+  .team-add {
+    width: 44px;
+    height: 44px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .team-search {
+    padding: 8px 16px 12px;
+    background-color: #ffffff;
+  }
+
+  .team-search__box {
+    height: 38px;
+    padding: 0 12px;
+    border-radius: 10px;
+    background-color: #f4f4f6;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .team-search__input {
+    flex: 1;
+    min-width: 0;
+    margin-left: 8px;
+    font-size: 14px;
+    color: #141416;
+  }
+
+  .team-search__clear {
+    width: 24px;
+    height: 24px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .team-body {
+    flex: 1;
+    min-height: 0;
+  }
+
+  .team-scroll {
+    height: 100%;
+  }
+
+  .team-state {
+    padding: 80px 24px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+  }
+
+  .team-state__text {
+    font-size: 14px;
+    line-height: 20px;
+    color: #94929c;
+  }
+
+  .team-card {
+    margin: 10px 12px 0;
+    padding: 14px;
+    border-radius: 12px;
+    background-color: #ffffff;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .team-card--active {
+    background-color: #f2f1f6;
+  }
+
+  .team-card__icon-wrap {
+    position: relative;
+    width: 48px;
+    height: 48px;
+    flex-shrink: 0;
+  }
+
+  .team-card__icon {
+    width: 100%;
+    height: 100%;
+    border-radius: 12px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .team-card__icon-text {
+    font-size: 18px;
+    line-height: 22px;
+    font-weight: 600;
+    color: #ffffff;
+  }
+
+  .team-card__icon-clip {
+    position: absolute;
+    left: 0;
+    top: 0;
+    width: 100%;
+    height: 100%;
+    border-radius: 12px;
+    overflow: hidden;
+  }
+
+  .team-card__icon-img {
+    width: 100%;
+    height: 100%;
+  }
+
+  .team-card__body {
+    flex: 1;
+    min-width: 0;
+    margin-left: 12px;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .team-card__title-row {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .team-card__name {
+    flex: 1;
+    font-size: 16px;
+    line-height: 22px;
+    font-weight: 600;
+    color: #141416;
+  }
+
+  .team-card__desc {
+    margin-top: 4px;
+    font-size: 13px;
+    line-height: 18px;
+    color: #8f959e;
+  }
+
+  .team-card__arrow {
+    margin-left: 8px;
+    font-size: 22px;
+    line-height: 22px;
+    color: #c9cdd4;
+  }
+
+  /* 角色徽章（Owner/Admin/User，同智联录团队行色板） */
+  .contact-tag {
+    margin-left: 8px;
+    padding: 2px 8px;
+    border-radius: 5px;
+    flex-shrink: 0;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .contact-tag__text {
+    font-size: 11px;
+    line-height: 15px;
+  }
+
+  .contact-tag--owner {
+    background-color: #eef0ff;
+  }
+
+  .contact-tag__text--owner {
+    color: #5a67d9;
+  }
+
+  .contact-tag--warn {
+    background-color: #fff3e9;
+  }
+
+  .contact-tag__text--warn {
+    color: #e0942e;
+  }
+
+  .contact-tag--muted {
+    background-color: #f0eff4;
+  }
+
+  .contact-tag__text--muted {
+    color: #94929c;
+  }
+
+  .team-tail {
+    height: 24px;
+  }
+
+  /* ===== 创建团队底部弹层（内容区，容器由 uni-modal-popup 提供） ===== */
+  .team-sheet {
+    padding: 8px 16px calc(24px + env(safe-area-inset-bottom));
+    background-color: #ffffff;
+  }
+
+  .team-sheet__handle {
+    width: 36px;
+    height: 4px;
+    margin: 4px auto 14px;
+    border-radius: 2px;
+    background-color: #e5e6eb;
+  }
+
+  .team-sheet__title {
+    font-size: 18px;
+    line-height: 25px;
+    font-weight: 600;
+    color: #141416;
+  }
+
+  .team-sheet__tip {
+    margin-top: 6px;
+    font-size: 12px;
+    line-height: 17px;
+    color: #94929c;
+  }
+
+  .team-sheet__field {
+    margin-top: 16px;
+  }
+
+  .team-sheet__label {
+    font-size: 13px;
+    line-height: 18px;
+    color: #646a73;
+  }
+
+  .team-sheet__input {
+    height: 42px;
+    margin-top: 8px;
+    padding: 0 12px;
+    border-radius: 10px;
+    background-color: #f5f5f7;
+    font-size: 14px;
+    color: #141416;
+  }
+
+  .team-sheet__actions {
+    margin-top: 24px;
+    display: flex;
+    flex-direction: row;
+  }
+
+  .team-sheet__btn {
+    flex: 1;
+    height: 44px;
+    border-radius: 12px;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .team-sheet__btn--cancel {
+    margin-right: 12px;
+    background-color: #f2f3f5;
+  }
+
+  .team-sheet__btn--ok {
+    background-color: #111111;
+  }
+
+  .team-sheet__btn--disabled {
+    opacity: 0.4;
+  }
+
+  .team-sheet__btn--active {
+    opacity: 0.85;
+  }
+
+  .team-sheet__btn-text {
+    font-size: 15px;
+    line-height: 21px;
+    font-weight: 500;
+  }
+
+  .team-sheet__btn-text--cancel {
+    color: #141416;
+  }
+
+  .team-sheet__btn-text--ok {
+    color: #ffffff;
+  }
+</style>
+
+<!-- H5：禁止页面级滚动，仅列表内部滚动 -->
+<style lang="scss">
+  /* #ifdef H5 */
+  page {
+    height: 100%;
+    overflow: hidden;
+  }
+  uni-page-body {
+    height: 100%;
+    overflow: hidden;
+  }
+  /* #endif */
+</style>

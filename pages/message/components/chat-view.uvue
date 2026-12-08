@@ -167,11 +167,11 @@
       </view>
 
       <view id="chat-window-origin" style="height: 0px; flex-shrink: 0;" />
-      <template v-for="entry in chatRows.entries" :key="entry.key">
-      <view v-if="entry.rows.length == 0" :style="entry.spacerStyle" />
+      <!-- A concrete host lets the renderer move a recycled slot without moving a fragment. -->
+      <view v-for="entry in chatRows.entries" :key="entry.key" :style="entry.spacerStyle">
       <view
         v-for="msg in entry.rows"
-        :key="msg.msgId"
+        :key="entry.key"
         :id="'msg-' + msg.msgId"
         class="chat-msg"
         :class="msgRowClass(msg)"
@@ -244,6 +244,7 @@
             </view>
             <view
               v-if="harmonyImgOn && harmonyAvaHoldOf(msg, harmonyAvaSettleTick) != true && avatarSrcOf(msg, avatarResolveTick).length > 0 && avatarFailedOf(msg) != true"
+              :key="avatarSrcOf(msg, avatarResolveTick)"
               class="chat-ava-clip chat-ava-clip--overlay"
               :class="(avaFadeOn && (harmonyAvaLoadedOf(msg, avatarResolveTick) || harmonyAvaRevealAll)) ? 'chat-ava-clip--shown' : ''"
             >
@@ -259,6 +260,7 @@
             <!-- #ifndef APP-HARMONY -->
             <view
               v-if="avatarSrcOf(msg, avatarResolveTick).length > 0 && avatarFailedOf(msg) != true"
+              :key="avatarSrcOf(msg, avatarResolveTick)"
               class="chat-ava-clip"
             >
               <image
@@ -983,7 +985,7 @@
         </view>
       </view>
 
-      </template>
+      </view>
       <!-- 底部锚点：scroll-into-view 定位用 -->
       <view id="chat-bottom" class="chat-bottom-anchor" />
     </scroll-view>
@@ -1965,7 +1967,7 @@
 <script setup lang="uts">
   import { objectI18nParams } from "@/utils/i18nParams";
   import { computed, nextTick, ref, watch, onUnmounted, type ComponentPublicInstance } from "vue";
-  import { ImRowOffsets, ImRowWindow } from "@/utils/im/rowWindow";
+  import { ImRowOffsets, ImRowSlots, ImRowWindow } from "@/utils/im/rowWindow";
   // 组件形态：页面生命周期由页面壳 / tab-shell 转发到下面的具名方法
   const emit = defineEmits<{
     /** 请求父级收起会话浮层（顶部返回 / 系统返回）。 */
@@ -2625,6 +2627,15 @@
   const chatRowIndices = new Map<string, number>();
   const chatRenderWindow = ref<ImRowWindow>(new ImRowWindow(0, 0, 0, 0));
   const chatPlayingVideos = ref<string[]>([]);
+  const chatTextSlots = new ImRowSlots();
+
+  function canReuseChatTextRow(row: ImMsgRow): boolean {
+    return row.msgType == "text" && row.status == 1 && !row.local && !row.revoked &&
+      row.bodyText.length > 0 && !row.bodyFormatted && row.replyId.length == 0 &&
+      row.imageUrl.length == 0 && row.imageAtts.length == 0 && row.linkAtts.length == 0 &&
+      row.audioUrl.length == 0 && row.videoUrl.length == 0;
+  }
+
   const chatRows = computed<ChatWindowView>((): ChatWindowView => {
     const rows = messages.value;
     const state = new ChatWindowView();
@@ -2638,16 +2649,25 @@
       if (index != null && index < rows.length && (index < range.start || index >= range.end)) indices.push(index);
     }
     indices.sort((a: number, b: number): number => a - b);
+    const reusableIds: string[] = [];
+    for (let i = 0; i < indices.length; i++) {
+      const row = rows[indices[i]];
+      if (canReuseChatTextRow(row)) reusableIds.push(row.msgId);
+    }
+    // The slot is only the view identity. Anchors, geometry and events use the current msgId.
+    const slots = chatTextSlots.assign(reusableIds);
     let nextIndex = 0;
     for (let i = 0; i < indices.length; i++) {
       const index = indices[i];
       if (index > nextIndex) {
-        const gap = new ChatWindowEntry("gap:" + rows[index].msgId, nextIndex);
+        const gap = new ChatWindowEntry(nextIndex == 0 ? "gap:start" : "gap:" + rows[index].msgId, nextIndex);
         gap.spacerStyle = "height: " + (chatRowOffsets.at(index) - chatRowOffsets.at(nextIndex)) + "px; flex-shrink: 0;";
         state.entries.push(gap);
       }
-      const entry = new ChatWindowEntry("row:" + rows[index].msgId, index);
-      entry.rows.push(rows[index]);
+      const row = rows[index];
+      const slot = slots.get(row.msgId);
+      const entry = new ChatWindowEntry(slot == null ? "row:" + row.msgId : "text-slot:" + slot, index);
+      entry.rows.push(row);
       state.entries.push(entry);
       nextIndex = index + 1;
     }
@@ -5989,7 +6009,7 @@
   // 表情回应三写口（乐观更新 / REST+WS 权威快照 / 失败回滚）与下方受保护图片/视频异步
   // 回填 row.imageUrl / att.url / row.videoPlayUrl 全是 rows[i].xxx 原地赋值，Android 的
   // v-for 行不重渲——「点表情 chip 不出现、触碰别处才冒出」与「进页图片空白」同根。
-  // 写后去抖刷新当前渲染窗口（key=msgId，保留已有节点和滚动位置）。
+  // 写后去抖刷新当前渲染窗口，保留已有节点和滚动位置。
   // ★须定义在 applyReactionSnapshot 与媒体回填调用点之前
   // （UTS 无提升，先声明后调用）。
   let chatMediaRefreshTimer = 0;

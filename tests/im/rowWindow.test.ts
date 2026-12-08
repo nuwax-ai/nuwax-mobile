@@ -6,12 +6,36 @@ import { loadUtsClass } from "./runtimeHarness";
 const source = "utils/im/rowWindow.uts";
 const fixedImRowWindow = loadUtsClass(source, "fixedImRowWindow", {});
 const ImRowOffsets = loadUtsClass(source, "ImRowOffsets", {});
+const ImRowSlots = loadUtsClass(source, "ImRowSlots", {});
 
 function spacerHeight(style: string): number {
   return Number(style.match(/height: (\d+(?:\.\d+)?)px/)?.[1]);
 }
 
 describe("IM row windows", () => {
+  it("reuses the same text slots while paging and scrolling both ways through 1,000 messages", () => {
+    const slots = new ImRowSlots();
+    const ids = Array.from({ length: 1000 }, (_, index) => String(index));
+    const totalSlots = new Set<number>();
+    let previous = new Map<string, number>();
+
+    for (const start of [...Array.from({ length: 196 }, (_, index) => 975 - index * 5), 650, 975]) {
+      const visibleText = ids.slice(start, start + 25).filter((id) => Number(id) % 5 !== 0);
+      const active = slots.assign(visibleText);
+      expect(new Set(active.keys())).toEqual(new Set(visibleText));
+      expect(new Set(active.values()).size).toBe(active.size);
+      for (const [id, slot] of active) {
+        totalSlots.add(slot);
+        if (previous.has(id)) expect(slot).toBe(previous.get(id));
+      }
+      previous = new Map(active);
+    }
+
+    expect(totalSlots.size).toBe(20);
+    expect(slots.assign([]).size).toBe(0);
+    expect([...slots.assign(["1001"]).values()].every((slot) => totalSlots.has(slot))).toBe(true);
+  });
+
   it("keeps A-Z anchors and spacers correct when windowing 500 grouped contacts", () => {
     const contacts = Array.from({ length: 500 }, (_, index) => {
       const row = new ImContactRow();

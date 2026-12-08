@@ -8,7 +8,8 @@ export default class NuwaxVoipMediaAbility extends UIAbility {
     stage.loadContent('pages/NuwaxVoipMedia').then(() => {
       if (VoipBridge.mediaContext !== this.context) return
       VoipBridge.mediaContentLoaded = true
-      VoipBridge.resumeSystemVideoAnswer()
+      VoipBridge.resumeSystemAnswer()
+      VoipBridge.resumeNativeMedia()
       stage.getMainWindow().then(mainWindow => mainWindow.setWindowSystemBarProperties({
         statusBarColor: '#00000000', statusBarContentColor: '#FFFFFF',
         navigationBarColor: '#00000000', navigationBarContentColor: '#FFFFFF'
@@ -26,7 +27,8 @@ export default class NuwaxVoipMediaAbility extends UIAbility {
     VoipBridge.syncOutgoingRingtone()
     VoipBridge.listeners.forEach(callback => callback())
     this.updateMediaVisibility(true)
-    VoipBridge.resumeSystemVideoAnswer()
+    VoipBridge.resumeSystemAnswer()
+    VoipBridge.resumeNativeMedia()
   }
   private updateMediaVisibility(foreground: boolean): void {
     if (VoipBridge.mediaVisibilityChanged) VoipBridge.mediaVisibilityChanged(foreground)

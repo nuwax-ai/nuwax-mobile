@@ -5,6 +5,7 @@ import { fingerprintBusinessQaSource, testOrigin } from '../prepare-business-qa.
 
 const libraryName = 'libnuwax_harmony_rtc.so';
 const source = new URL('./', import.meta.url);
+const qaMarker = '// nuwax-voice-qa-hook';
 const voiceHooks = [
   '    VoipBridge.nativeVoiceStart = HarmonyNativeVoice.start',
   '    VoipBridge.nativeVoiceStop = HarmonyNativeVoice.stop',
@@ -103,8 +104,8 @@ export async function stageVoiceQa(project, library, entryAbility, abilitySource
     throw new Error('Native Harmony voice conflicts with the generated QA entry configuration');
   }
 
-  const unhooked = abilitySource.replace(importHook, '').replace('\n' + voiceHooks, '');
-  const prepared = unhooked.replace(anchor, anchor + '\n' + voiceHooks);
+  const unhooked = abilitySource.replace(qaMarker + '\n', '').replace(importHook, '').replace('\n' + voiceHooks, '');
+  const prepared = qaMarker + '\n' + unhooked.replace(anchor, anchor + '\n' + voiceHooks);
   await mkdir(dirname(nativeLibrary), { recursive: true });
   await mkdir(types, { recursive: true });
   if (library !== nativeLibrary) await copyFile(library, nativeLibrary);

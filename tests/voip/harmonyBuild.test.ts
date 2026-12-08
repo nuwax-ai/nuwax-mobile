@@ -151,7 +151,7 @@ describe('Harmony generated VoIP host', () => {
     expect(abilities[0].skills).toContainEqual({ actions: [listener] });
     expect(abilities[0].backgroundModes).toEqual(['audioPlayback', 'audioRecording', 'voip']);
     expect(abilities[1]).toMatchObject({
-      name: 'NuwaxVoipMediaAbility', backgroundModes: ['voip'], orientation: 'portrait', exported: false,
+      name: 'NuwaxVoipMediaAbility', backgroundModes: ['voip'], orientation: 'portrait', exported: true,
     });
     const signing = '{"app":{"signingConfigs":[]}}';
     writeProject('unpackage/app-harmony/build-profile.json5', signing);
@@ -198,7 +198,7 @@ describe('Harmony generated VoIP host', () => {
 
     write('out/harmony-native-audio-rtc/libnuwax_harmony_rtc.so', 'release-fixture');
     applyBuildHook(project, studio);
-    expect(existsSync(join(project, 'entry/libs/arm64-v8a/libnuwax_harmony_rtc.so'))).toBe(outputKey === 'distPathBuild');
+    expect(existsSync(join(project, 'entry/libs/arm64-v8a/libnuwax_harmony_rtc.so'))).toBe(true);
     expect(readFileSync(join(project, 'build-profile.json5'), 'utf8')).toBe(signing);
     expect(readFileSync(join(project, 'entry/src/main/module.json5'), 'utf8')).toContain(listener);
     expect(readFileSync(join(project, 'entry/src/main/resources/rawfile/voip/media.js'), 'utf8')).toContain('nuwax.voip.media-ready.v1');
@@ -225,7 +225,7 @@ export default class EntryAbility extends UniEntryAbility {
     const { abilities, requestPermissions } = JSON.parse(project.read(moduleFile)).module;
     expect(abilities[0].skills).toEqual([{ actions: ['action.system.home'] }, { actions: [listener] }]);
     expect(abilities[1]).toMatchObject({
-      name: 'NuwaxVoipMediaAbility', orientation: 'portrait', backgroundModes: ['voip'], exported: false,
+      name: 'NuwaxVoipMediaAbility', orientation: 'portrait', backgroundModes: ['voip'], exported: true,
     });
     expect(requestPermissions.map((permission: { name: string }) => permission.name)).toContain('ohos.permission.MICROPHONE');
     expect(requestPermissions.map((permission: { name: string }) => permission.name)).toContain('ohos.permission.RUNNING_LOCK');
@@ -289,6 +289,7 @@ export default class EntryAbility extends UniEntryAbility {
     const prepared = project.read(abilityFile);
     expect(prepared.match(/MeetingNativeAudio\.bind\(this\.context\)/g)).toHaveLength(1);
     expect(prepared.match(/MeetingNativeAudio\.nativeStart = HarmonyMeetingAudio\.start/g)).toHaveLength(1);
+    expect(prepared.match(/VoipBridge\.nativeVoiceStart = HarmonyNativeVoice\.start/g)).toHaveLength(1);
     expect(prepared).toContain("from '@uni_modules/nuwax-livekit'");
     expect(project.read('unpackage/app-harmony/entry/libs/arm64-v8a/libnuwax_harmony_rtc.so')).toBe('fixture');
     const host = project.read(`${entry}/ets/meeting/HarmonyMeetingAudio.ets`);

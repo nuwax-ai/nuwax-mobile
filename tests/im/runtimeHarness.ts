@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import { transformSync } from "esbuild";
+import { pictureContentHeight } from "@/pages/message/components/chat-view-model/picture-layout.uts";
 
 export function utsForPlatform(source: string, platform: string): string {
   const flags = new Set([platform]);
@@ -35,6 +36,7 @@ export const chatTimelineImports = {
   toRaw: (value: unknown) => value,
   uni: { getWindowInfo: () => ({ windowHeight: 800 }) },
   ChatPerformance: class {},
+  pictureContentHeight,
   chatForegroundPressure: { value: false },
   isFileCardAtt: (name: string, _url: string) => name.length > 0,
   createImWorkSampler: () => () => {},

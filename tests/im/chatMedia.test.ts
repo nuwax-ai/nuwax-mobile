@@ -64,8 +64,8 @@ it.each(["APP-HARMONY", "APP-ANDROID", "APP-IOS"])("prepares protected chat imag
 
   await vi.waitFor(() => {
     if (platform === "APP-HARMONY") {
-      expect(image.imageUrl).toBe("/tmp/api/f/image.png");
-      expect(attachment.url).toBe("/tmp/api/f/attachment.png");
+      expect(image.imageUrl).toBe("/api/f/image.png");
+      expect(attachment.url).toBe("/api/f/attachment.png");
       expect(image.imageThumbnailUrl).toBe("/tmp/api/f/image.png.thumbnail.png");
       expect(attachment.thumbnailUrl).toBe("/tmp/api/f/attachment.png.thumbnail.png");
       expect(prepareChatImageThumbnail).toHaveBeenCalledWith("/tmp/api/f/image.png", 448);
@@ -79,6 +79,23 @@ it.each(["APP-HARMONY", "APP-ANDROID", "APP-IOS"])("prepares protected chat imag
   });
   expect(image.imageLoaded).toBe(false);
   expect(attachment.loaded).toBe(false);
+  if (platform === "APP-HARMONY") {
+    const rehydrated = Object.assign(new ImMsgRow(), {
+      msgId: image.msgId, imageUrl: image.imageUrl, senderAvatar: image.senderAvatar,
+    });
+    vi.spyOn(media, "avatarSrcOf").mockImplementation((row: ImMsgRow) => row.senderAvatar);
+    media.handleHarmonyAvatarLoad(image);
+    expect(media.harmonyAvaLoadedOf(image)).toBe(true);
+    media.releaseChatWindowRow(image);
+    media.harmonyAvaHeldIds.add(rehydrated.msgId);
+    expect(media.harmonyAvaLoadedOf(rehydrated)).toBe(true);
+    expect(media.harmonyAvaHoldOf(rehydrated)).toBe(false);
+    media.view.timeline.messages.value[0] = rehydrated;
+    media.resolveRowMedia(rehydrated);
+    await vi.waitFor(() => expect(rehydrated.imageThumbnailUrl).toBe("/tmp/api/f/image.png.thumbnail.png"));
+    expect(resolveDisplayImageUrl.mock.calls.filter(([url]) => url === image.imageUrl)).toHaveLength(1);
+    expect(prepareChatImageThumbnail.mock.calls.filter(([url]) => url === "/tmp/api/f/image.png")).toHaveLength(1);
+  }
 });
 
 it("drops an image resolution that returns after its visible media was parked", async () => {
@@ -148,4 +165,39 @@ it("reserves capacity before starting a decode and deduplicates requests at the 
   await held;
   expect(cache.estimatedBytes()).toBe(0);
   await expect(cache.resolve("second", 10, async () => "/thumb.png", release, 2, 400)).resolves.toBe("/thumb.png");
+});
+
+it("shows a terminal picture failure and retries only the clicked attachment", async () => {
+  const row = Object.assign(new ImMsgRow(), { msgId: "photo", imageUrl: "https://example.com/main.png", imageLoaded: true });
+  const attachment = Object.assign(new ImMsgAtt(), { url: "https://example.com/attachment.png" });
+  row.imageAtts.push(attachment);
+  const ref = <T>(value: T) => ({ value });
+  const Media = loadUtsClass("pages/message/components/chat-view-runtime/chat-media.uts", "ChatMedia", {
+    ref, ChatAudioPlayback: class {}, chatVideoFullscreen: ref(false),
+    createImWorkSampler: () => () => {},
+    isAuthProtectedFileUrl: () => false,
+  }, "APP-ANDROID");
+  const media = new Media({
+    session: { isChatCurrent: () => true, isChatActive: () => true, isGroupLike: ref(false), peerAvatar: ref("") },
+    presentation: { isMine: () => false },
+    timeline: {
+      messages: ref([row]), chatRowIndices: new Map([[row.msgId, 0]]), chatRenderWindow: ref({ start: 0, end: 1 }),
+      chatRenderProtected: ref(false), isChatRowDetailed: () => true,
+      chatScrolling: ref(false), historyDiagnostics: { listInstance: "test" },
+    },
+  });
+  vi.spyOn(media, "scheduleChatMediaRefresh").mockImplementation(() => {});
+  vi.spyOn(media, "preloadChatVideos").mockImplementation(() => {});
+  const decode = vi.spyOn(media, "resolveChatImage").mockImplementation(async (url: string) => url);
+  media.handleAttImageRenderError(row, attachment);
+  expect(attachment.imageFailed).toBe(true);
+  expect(attachment.loaded).toBe(true);
+  media.retryChatPicture(row, attachment);
+  expect(attachment.imageFailed).toBe(false);
+  expect(attachment.loaded).toBe(false);
+  await vi.waitFor(() => expect(decode).toHaveBeenCalledExactlyOnceWith(attachment.url, 260, false));
+  media.handleAttImageRenderLoaded(row, attachment);
+  expect(attachment.loaded).toBe(true);
+  expect(row.imageRetry).toBe(0);
+  expect(row.imageLoaded).toBe(true);
 });

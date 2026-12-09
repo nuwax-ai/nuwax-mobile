@@ -13,7 +13,7 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-WT_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+WT_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 export APP_RESOURCES_DIR="${APP_RESOURCES_DIR:-$WT_ROOT/unpackage/resources/app-android}"
 RESOURCE_MANIFEST="$APP_RESOURCES_DIR/${APPID:-${NUWAX_APPID:-__UNI__8BF05E4}}/www/manifest.json"
 [[ -f "$RESOURCE_MANIFEST" ]] || {
@@ -27,8 +27,8 @@ if [[ -n "${NUWAX_HX_VERSION:-}" && "$NUWAX_HX_VERSION" != "$RESOURCE_COMPILER_V
   exit 1
 fi
 export NUWAX_HX_VERSION="$RESOURCE_COMPILER_VERSION"
-# shellcheck source=../local-base-env.sh
-source "$SCRIPT_DIR/../local-base-env.sh"
+# shellcheck source=../../local-base-env.sh
+source "$SCRIPT_DIR/../../local-base-env.sh"
 # 三条 Android 构建链默认统一使用团队正式证书；需要临时排障时可显式覆盖为 debug。
 export ANDROID_SIGNING_MODE="${ANDROID_SIGNING_MODE:-release}"
 MAIN_ROOT="${NUWAX_MAIN_ROOT}"

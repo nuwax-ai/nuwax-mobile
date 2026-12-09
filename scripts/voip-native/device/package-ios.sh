@@ -7,8 +7,8 @@ if [[ -n "${NUWAX_SIGNING_ENV:-}" ]]; then
   source "$NUWAX_SIGNING_ENV"
   set +a
 fi
-export UNIAPPX_SDK_ROOT="${UNIAPPX_SDK_ROOT:-$VOIP_REPO_ROOT/out/voip-native-work/ios-sdk/UniAppX-iOS@5.34}"
-python3 "$VOIP_REPO_ROOT/scripts/voip-native/device/prepare-ios.py"
+export UNIAPPX_SDK_ROOT="${UNIAPPX_SDK_ROOT:-$VOIP_REPO_ROOT/out/ios-sdk/UniAppX-iOS@5.34}"
+python3 "$VOIP_REPO_ROOT/scripts/packaging/ios/prepare-ios.py"
 xcodebuild -project "$VOIP_REPO_ROOT/out/voip-device-ios/VoipDeviceTest.xcodeproj" -scheme UniAppX -configuration Debug -destination 'generic/platform=iOS' -derivedDataPath "$VOIP_REPO_ROOT/out/voip-device-ios-derived" -clonedSourcePackagesDirPath "$VOIP_REPO_ROOT/out/voip-native-ios-derived/SourcePackages" build
 VOIP_APP="$VOIP_REPO_ROOT/out/voip-device-ios-derived/Build/Products/Debug-iphoneos/UniAppX.app"
 codesign --verify --deep --strict "$VOIP_APP"

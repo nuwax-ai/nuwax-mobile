@@ -18,12 +18,12 @@ import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from local_base_paths import default_android_esp_work
 
 WORK = Path(os.environ.get("ANDROID_ESP_WORK", default_android_esp_work()))
 PROJ = Path(os.environ.get("ANDROID_ESP_PROJECT", str(WORK / "project")))
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
+PROJECT_ROOT = Path(__file__).resolve().parents[3]
 APP_MANIFEST = json.loads((PROJECT_ROOT / "manifest.json").read_text())
 APPID = os.environ.get("APPID", "__UNI__8BF05E4")
 BUNDLE = os.environ.get("ANDROID_BUNDLE_ID", "com.nuwax.app")

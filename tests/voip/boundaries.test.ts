@@ -53,7 +53,7 @@ describe('VoIP feature integration boundary', () => {
   });
 
   it('keeps development-service declarations in the dedicated build support', () => {
-    expect(read('scripts/android-esp/configure_app.py')).not.toMatch(/voip/i);
+    expect(read('scripts/packaging/android/configure_app.py')).not.toMatch(/voip/i);
     expect(read('uni_modules/nuwax-voip/utssdk/app-android/AndroidManifest.xml')).not.toMatch(/VoipDevControlService|FOREGROUND_SERVICE_SPECIAL_USE/);
     expect(read('scripts/voip-native/device/configure-android.py')).toContain('VoipDevControlService');
   });

@@ -19,7 +19,7 @@
 #
 # 用法：
 #   make android-tester          # 或：pnpm android:tester
-#   bash scripts/android-esp/build_tester_release_apk.sh
+#   bash scripts/packaging/android/build_tester_release_apk.sh
 #
 # 开关：
 #   SKIP_APP_RESOURCE=1   跳过步骤 1（业务未改、资源已是最新时）
@@ -29,7 +29,7 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ROOT_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
+ROOT_DIR="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 
 SKIP_APP_RESOURCE="${SKIP_APP_RESOURCE:-0}"
 SKIP_DELIVER_COPY="${SKIP_DELIVER_COPY:-0}"
@@ -97,7 +97,7 @@ if [[ "$SKIP_APP_RESOURCE" == "1" ]]; then
 else
   step 1 4 "HX：生成本地打包 App 资源（含当前业务代码）"
   echo "提示：等价菜单「发行 → 原生App-本地打包 → 生成本地打包App资源」"
-  bash "$SCRIPT_DIR/../hx-cli.sh" publish app-android \
+  bash "$SCRIPT_DIR/../../hx-cli.sh" publish app-android \
     --type appResource \
     --project "$ROOT_DIR" \
     ${CLEAN_CACHE:+--cleanCache true}

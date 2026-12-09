@@ -7,7 +7,7 @@
 ```sh
 pnpm offline-h5:prepare
 node scripts/prepare-voip-media.mjs
-python3 scripts/android-esp/local-crash-qa/prepare-cloud-project.py ../Nuwax-Samsung-QA
+python3 scripts/packaging/android/local-crash-qa/prepare-cloud-project.py ../Nuwax-Samsung-QA
 ```
 
 在 HBuilderX 中导入生成的工程，选择「发行 → App-Android/iOS-云打包」，仅选 Android 普通发行 APK。核对测试 AppID `__UNI__D0EE411` 和独立包名 `com.nuwax.qa.samsungcrash`，使用该包的测试签名。云端若提示包名、证书或服务未绑定，应先核对测试应用的配置。后续更新沿用同一签名，保留设备上的崩溃记录。

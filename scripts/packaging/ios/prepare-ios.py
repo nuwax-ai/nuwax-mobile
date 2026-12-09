@@ -5,7 +5,8 @@ from pathlib import Path
 from ios_push_config import IOS_INVITATION_RINGTONE, IOS_LAUNCH_STORYBOARD, selected_profile, selected_push_configuration
 ROOT=Path(__file__).resolve().parents[3]
 SDK=Path(os.environ['UNIAPPX_SDK_ROOT']).resolve()
-BUSINESS=os.environ.get('NUWAX_VOIP_BUSINESS_HOST')=='1'
+# NUWAX_VOIP_BUSINESS_HOST 是改名前的旧名，保留为兼容别名；两个都设时以新名为准。
+BUSINESS=(os.environ.get('NUWAX_IOS_FULL_APP_HOST') or os.environ.get('NUWAX_VOIP_BUSINESS_HOST'))=='1'
 FORMAL=BUSINESS and os.environ.get('NUWAX_IOS_FORMAL')=='1'
 HX_DEV=BUSINESS and os.environ.get('NUWAX_IOS_HX_DEV_NATIVE')=='1'
 QA_PROJECT=Path(os.environ['NUWAX_IOS_QA_PROJECT']).resolve() if os.environ.get('NUWAX_IOS_QA_PROJECT') else None
@@ -16,8 +17,8 @@ if QA_PROJECT:
  qa=json.loads((QA_PROJECT/'nuwax-local-qa.json').read_text())
  assert qa['flavor']=='voip-business-qa' and qa['apiOrigin']=='https://testagent.xspaceagi.com', 'Invalid QA source variant'
 HX_DEV_ROOT=ROOT/'unpackage/dist/dev/app-ios'
-PROJECT='VoipBusiness' if BUSINESS else 'VoipDeviceTest'
-OUT=ROOT/('out/voip-business-production-ios' if FORMAL else 'out/voip-business-qa-ios' if STANDALONE else 'out/voip-business-ios' if BUSINESS else 'out/voip-device-ios')
+PROJECT='NuwaxApp' if BUSINESS else 'VoipDeviceTest'
+OUT=ROOT/('out/ios-host-production' if FORMAL else 'out/ios-host-tester' if STANDALONE else 'out/ios-host' if BUSINESS else 'out/voip-device-ios')
 RES=ROOT/('unpackage/resources/app-ios' if BUSINESS else 'out/voip-device-project/unpackage/resources/app-ios')
 if QA_PROJECT: RES=QA_PROJECT/'unpackage/resources/app-ios'
 MANIFEST=json.loads((ROOT/'manifest.json').read_text())

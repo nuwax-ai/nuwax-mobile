@@ -135,7 +135,8 @@ def selected_profile():
 
 def selected_push_configuration(bundle_id):
     decoded = selected_profile()
-    provider = os.environ.get('NUWAX_IOS_VOIP_PUSH_PROVIDER', 'apns')
+    # NUWAX_IOS_VOIP_PUSH_PROVIDER 是改名前的旧名，保留为兼容别名；两个都设时以新名为准。
+    provider = os.environ.get('NUWAX_IOS_PUSH_PROVIDER') or os.environ.get('NUWAX_IOS_VOIP_PUSH_PROVIDER') or 'apns'
     info, entitlements = push_configuration(decoded.get('Entitlements', {}), bundle_id,
                                            os.environ['IOS_DEVELOPMENT_TEAM'], provider)
     if provider == 'unipush':

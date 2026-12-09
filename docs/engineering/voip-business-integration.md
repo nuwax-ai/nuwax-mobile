@@ -49,7 +49,7 @@ IM 在测试环境按被叫当前账号的 `platform=harmonyos` 设备记录选�
 
 ## 本地 HBuilderX 基座
 
-HBuilderX 与离线 SDK 均使用 **5.34**。脚本只修改此 worktree 的 `out/`，产物写 `out/voip-business-packages/` 及本 worktree `unpackage/debug/`，不安装、不上传。签名和 uni-push 配置仅通过受控本地路径传入，不提交。
+HBuilderX 与离线 SDK 均使用 **5.34**。脚本只修改此 worktree 的 `out/`，产物写 `out/ios-packages/` 及本 worktree `unpackage/debug/`，不安装、不上传。签名和 uni-push 配置仅通过受控本地路径传入，不提交。
 
 ```bash
 # HBuilderX 已启动。从当前检出目录执行。
@@ -95,7 +95,7 @@ node scripts/packaging/ios/register-ios-host-cache.mjs
 
 ```bash
 xcrun devicectl device install app --device <iPhone序列号> \
-  out/voip-business-ios-derived/Build/Products/Debug-iphoneos/UniAppX.app
+  out/ios-host-derived/Build/Products/Debug-iphoneos/UniAppX.app
 xcrun devicectl device copy to --device <iPhone序列号> \
   --domain-type appDataContainer --domain-identifier com.nuwax.app \
   --source unpackage/dist/dev/app-ios \

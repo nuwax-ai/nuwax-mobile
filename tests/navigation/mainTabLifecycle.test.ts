@@ -10,9 +10,10 @@ function compile(path: string, exports: string[], ios = false) {
   return transformSync(`${source}\n({ ${exports.join(",")} });`, { loader: "ts" }).code;
 }
 
-function navigation(custom = true, routes = ["pages/tab-shell/tab-shell"], ios = false) {
+function navigation(custom = true, routes = ["pages/tab-shell/tab-shell"], ios = false, tenantConfig = "") {
   const nextTicks: (() => void)[] = [];
   const success = (options: any) => options.success?.({ errMsg: "navigate:ok" });
+  const storage: Record<string, unknown> = { TENANT_CONFIG_INFO: tenantConfig };
   const context = {
     CUSTOM_TAB_BAR_ENABLED: custom,
     ref: <T>(value: T) => ({ value }),
@@ -21,10 +22,14 @@ function navigation(custom = true, routes = ["pages/tab-shell/tab-shell"], ios =
     activateAppEntryMain: vi.fn(),
     isAppEntryLogin: () => false,
     getCurrentPages: () => routes.map(route => ({ route })),
-    uni: { switchTab: vi.fn(), navigateBack: vi.fn(success), reLaunch: vi.fn(success) },
+    TENANT_CONFIG_INFO: "TENANT_CONFIG_INFO",
+    uni: { switchTab: vi.fn(), navigateBack: vi.fn(success), reLaunch: vi.fn(success), getStorageSync: (name: string) => storage[name] },
   };
+  // 底栏版本在模块加载时读租户配置缓存（applyCachedMainTabEdition），缓存读取用真实实现。
+  Object.assign(context, runInNewContext(compile("utils/workCommercial.uts", ["readCachedWorkCommercialEdition"]), context));
   const api = runInNewContext(compile("utils/mainTabNavigation.uts", [
-    "MAIN_TAB_PATHS", "mainTabActivePath", "mainTabPageVisible", "switchMainTab", "resolveMainTabPagePath",
+    "MAIN_TAB_PATHS", "PERSONAL_MAIN_TAB_PATHS", "mainTabEdition", "mainTabActivePath", "mainTabPageVisible",
+    "visibleMainTabPaths", "isMainTabPath", "switchMainTab", "resolveMainTabPagePath",
   ], ios), context);
   return { ...context, ...api, settle: () => nextTicks.splice(0).forEach(callback => callback()) };
 }
@@ -61,7 +66,7 @@ describe("常驻主界面路由", () => {
     expect(page.uni.switchTab).not.toHaveBeenCalled();
   });
 
-  it("小程序仍走原生 Tab API，回调保持透传", () => {
+  it("关闭自定义底栏时仍走原生 Tab API，回调保持透传", () => {
     const page = navigation(false);
     const options = { url: "/pages/union-record/union-record", success: vi.fn() };
     page.switchMainTab(options);
@@ -86,6 +91,36 @@ describe("常驻主界面路由", () => {
     expect(success).not.toHaveBeenCalled();
     expect(fail).toHaveBeenCalledWith(error);
     expect(complete).toHaveBeenCalledWith(expect.objectContaining({ errMsg: error.errMsg }));
+  });
+});
+
+describe("商业版 / 个人版底栏", () => {
+  it("缓存判定为个人版时，模块加载即用个人版底栏；消息等溢出页仍在常驻容器里切换", () => {
+    const page = navigation(true, ["pages/tab-shell/tab-shell"], false, "{\"workCommercialEdition\":false}");
+    expect(page.mainTabEdition.value).toBe("personal");
+    expect(page.visibleMainTabPaths()).toEqual([...page.PERSONAL_MAIN_TAB_PATHS]);
+    expect(page.mainTabActivePath.value).toBe("/pages/index/index");
+    expect(page.isMainTabPath("/pages/index/index")).toBe(true);
+    expect(page.isMainTabPath("/pages/app-dev/app-dev")).toBe(true);
+    page.switchMainTab({ url: "/pages/message/message" });
+    expect(page.uni.switchTab).not.toHaveBeenCalled();
+    expect(page.uni.reLaunch).not.toHaveBeenCalled();
+    expect(page.mainTabActivePath.value).toBe("/pages/message/message");
+    page.switchMainTab({ url: "/pages/message/chat?id=1" });
+    expect(page.uni.switchTab).toHaveBeenCalledOnce();
+    expect(page.mainTabActivePath.value).toBe("/pages/message/message");
+  });
+
+  it.each([
+    ["明确为商业版", "{\"workCommercialEdition\":true}", "commercial"],
+    ["缺键", "{}", "pending"],
+    ["损坏", "not-json", "pending"],
+  ])("缓存%s时按商业版底栏起步，个人版首页不算底栏", (_label, tenantConfig, edition) => {
+    const page = navigation(true, ["pages/tab-shell/tab-shell"], false, tenantConfig);
+    expect(page.mainTabEdition.value).toBe(edition);
+    expect(page.mainTabActivePath.value).toBe("/pages/message/message");
+    expect(page.isMainTabPath("/pages/index/index")).toBe(false);
+    expect(page.isMainTabPath("/pages/mine/mine")).toBe(true);
   });
 });
 

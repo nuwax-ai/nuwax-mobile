@@ -124,6 +124,16 @@ describe("IM row windows", () => {
     }
   });
 
+  it("retains a mounted window only while it still covers the viewport and scroll margin", () => {
+    const rows = new ImRowOffsets();
+    rows.replace(Array.from({ length: 100 }, () => 100));
+    const window = rows.range(1000, 400);
+    expect(rows.coversViewport(window, 1000, 400)).toBe(true);
+    expect(rows.coversViewport(window, 1200, 400)).toBe(true);
+    expect(rows.coversViewport(window, 1650, 400)).toBe(false);
+    expect(rows.coversViewport(window, 750, 400)).toBe(false);
+  });
+
   it("updates offsets after measuring out-of-order rows without replacing the history", () => {
     const rows = new ImRowOffsets();
     rows.replace([70, 80, 90, 100]);

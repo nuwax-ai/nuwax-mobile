@@ -35,11 +35,26 @@ function fixture() {
   view.realtime.scheduleReadRefresh = scheduleReadRefresh;
   view.realtime.recomputeAgentP2pMarks = vi.fn();
   return {
+    timeline: view.timeline,
     messages: view.timeline.messages, reportReadIfNeeded, scheduleChatMediaRefresh, scheduleReadRefresh, scrollToBottom,
     handleImMessagesSynced: view.realtime.onImMessagesSynced, handleImMessageReceived: view.realtime.onImMessageReceived,
   };
 }
 const record = (seq: number, convId = "a") => ({ msgId: `m${seq}`, convId, seq });
+
+it("prepends one sorted history page without shifting existing row references", () => {
+  const f = fixture();
+  const previous = f.messages.value;
+  Object.freeze(previous);
+  const original = previous[0];
+
+  expect(f.timeline.prependHistoryRecords([
+    record(0), record(-1), record(-1), record(-2, "other"), { ...record(1), msgId: "old" },
+  ])).toBe(true);
+  expect(previous).toEqual([original]);
+  expect(f.messages.value.map((row: { seq: number }) => row.seq)).toEqual([-1, 0, 1]);
+  expect(f.messages.value[2]).toBe(original);
+});
 
 describe("IM recovery batch side effects", () => {
   it("merges 100 unordered messages with one read report and no scrolling", () => {

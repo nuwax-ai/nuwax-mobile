@@ -17,6 +17,7 @@ const fixture = vi.hoisted(() => ({
 vi.mock("vue", () => ({
   nextTick: (callback: () => void) => Promise.resolve().then(callback),
   ref: (value: unknown) => ({ value }),
+  computed: (read: () => unknown) => ({ get value() { return read(); } }),
 }));
 vi.mock("@/utils/appLifecycle", () => ({
   isAppInBackground: () => fixture.background,
@@ -95,7 +96,7 @@ it("keeps local chat pressure observation active without logging consent", async
 
 it("observes two independent history window flushes and ignores duplicate or hidden work", async () => {
   vi.resetModules();
-  const { observeChatFlush, pullChatWarmupPaused } = await import("@/utils/im/chatFlushPressure.uts");
+  const { chatForegroundPressure, observeChatFlush, pullChatWarmupPaused } = await import("@/utils/im/chatFlushPressure.uts");
   const onFlush = vi.fn(observeChatFlush);
   const list = createListDiagnosticPerformance("/pages/message/chat", onFlush);
   fixture.enabled = false;
@@ -121,6 +122,7 @@ it("observes two independent history window flushes and ignores duplicate or hid
   await Promise.resolve();
   expect(onFlush).toHaveBeenCalledTimes(2);
   expect(pullChatWarmupPaused.value).toBe(true);
+  expect(chatForegroundPressure.value).toBe(true);
 });
 
 it("pauses warmup only after two consecutive independent slow flushes in the same foreground", async () => {

@@ -29,7 +29,7 @@
 
 ## 相关脚本还在别处
 
-- `scripts/local-base-env.sh`：统一的 `NUWAX_*` 环境变量，`android/` 下的脚本都会 source 它。
+- `scripts/local-base-env.sh`：统一的 `NUWAX_*` 环境变量。`android/` 下用到这些变量的 shell 脚本都 source 它（测试包、正式包两条流水线经 `package_custom_base.sh`、`setup_sdk.sh` 间接用到）；Python 脚本通过 `scripts/local_base_paths.py` 取同一套默认值。
 - `scripts/hx-cli.sh`：HBuilderX CLI 的薄封装，`make app-resource` 用它导出本地打包 App 资源。
 - `scripts/package-custom-bases.sh`、`scripts/ship-custom-bases.sh`：`make base-all` 和 `make base-ship`。
 - `scripts/ios-esp/`：iOS 模拟器基座（`make base-ios-simulator`）和旧一代真机基座链路。

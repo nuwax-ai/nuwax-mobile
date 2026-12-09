@@ -150,7 +150,14 @@ vapor 线从主线（`36603849` / 合入点 `b327d594`）分叉后已独立演�
 
 **单测**（最终 1505 个用例，本机依赖已齐）：合并结果失败 76 个；对主线 `81252fbc6`（79 个）、合并前蒸汽 tip `aae7abab3`（1498 例、99 个）两个基线**新增失败都是 0**。剩余 76 个在主线上同样失败（`vendorCallPermissionPolicy`、`pushSend`、`qaBuild` 等，主线改了实现没更新测试）。做差用 `scripts/vapor/vitest-diff.mjs`；基线快照用 `git archive` 导出到临时目录跑，不另建 worktree（AGENTS.md：最多 1 个临时 worktree）。`pnpm i18n:audit`、`pnpm test:i18n-audit` 通过；审计业务 error=0 / warn=0；`check-compiled-css.mjs` 编译失败 0、非单类选择器 0、源序倒置 0；`doc-vapor-x.mjs --usage` 命中 101 与上一轮相同；227 个蒸汽适配页面对主线做类名对账 9 处命中，逐条看过都是 hoist / R3 搬移后的空壳类或 `#ifndef APP` 的 `:deep`。
 
-**本次没做**：未编译、未上模拟器 / 真机（按约定只做静态检查）。下次编译 / 冒烟时重点看（按风险排序）：
+**编译 / 模拟器（2026-12-09 补做，`e69b27835`，HBuilderX 5.34 标准蒸汽基座 5.34.101387，AVD `vapor_37` / Android 17）**：
+
+- 编译：**通过**。日志出现「蒸汽模式 / 视图层编译目标：字节码」，109 个页面，全量 5 分 25 秒，第二次 28 秒；worktree 的 `unpackage/dist/dev/app-android`（38M）。
+- 运行：**启动 → 隐私弹窗 → 登录页 通过**。入口 `io.dcloud.uniappxv.UniAppActivity`，进程 5 分钟以上无异常；弹窗三段说明、协议链接行、「同意 / 不同意」、登录页两个页签、两个输入框占位、「登录」「企业版登录」「Powered by nuwax」全部读得到（uiautomator 在蒸汽下不带文案，用本机 OCR 核的）。
+- 运行：**登录后链路 阻塞**。设备上留着登录态时，启动 1.5 秒就走到 `VoipBridge.initialize`，标准基座没有 `androidx.core:core-telecom`，抛 `NoClassDefFoundError`，3 秒后进程 `SIG: 9`。下面整张清单都在登录后，**全部未执行**，要自定义蒸汽基座（V29）。
+- 编译日志里的非阻塞问题（都不挡编译，先不在蒸汽侧改）：15 条 `[plugin:uni:app-uvue-css] ERROR` 取值不支持——`max-width` / `max-height` / `min-width` 的百分比、`height: 50vh`、`align-items: baseline`、`word-break: break-word`、`max-height: none`，分布在 `todo.uvue`、`todo-detail.uvue`、`uni-modal-popup`、`im-meeting-detail`、`im-meeting-room`、chat-view 样式（3 处）、`plan-trace-row`、`file-tree`、`chat-voice-mask`，主工作区 VDOM 编译报的是同一批，声明在两代渲染器都被丢弃，属于主线同源；`aapt2Link 编译失败: <manifest> must have a 'package' attribute`（`nuwax-voip` 的 AndroidManifest，主线同文件同内容）。
+
+下面这张清单出自定义蒸汽基座后按风险排序看：
 
 - [ ] **Android 蒸汽会话输入框**：`uni.createEditorContextAsync` 拿上下文（文档与类型注解标 Android / iOS 蒸汽 x；iOS 5.34 运行时有实现，Android 是 V8 snapshot 读不到）。拿不到就改走元素级 `UniEditorElement`
 - [ ] **Android 蒸汽 `main.uts` 启动**：`uni.onAppRoute` 注册后路由 / tab 切换有 `page_show` 诊断事件；从后台回前台不记（与 VDOM 的差别）

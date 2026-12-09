@@ -403,7 +403,15 @@ const HW_LAUNCHER_ACTIVITY = 'io.dcloud.uniappxv.UniAppActivity'
 
 vapor 运行时 jar 是 JVM 17 字节码（`Cannot inline bytecode built with JVM target 17`），uts 插件 gradle 模块 `jvmTarget 17`（`scripts/android-esp/inject_all_uts_modules.py` 已落地）；minSdk 23（Android 6.0+）、targetSdk 36（V14）。新插件入库时核对其 build.gradle 不被降到 17 以下；本地打包 JAVA_HOME 用 Android Studio JBR。
 
-HBuilderX CLI 调试备注（5.34，2026-12-02）：`cli launch app-android --project <worktree 绝对路径> --vaporRenderTarget bytecode --deviceId <序列号> --playground standard` 全量编译约 100s（105 页面）。launch 后挂着的**差量编译（watch）在本工程两次都以 `编译器内存溢出`（node 堆 5GB OOM）收场**，改文件后不要指望热同步，停掉旧的 launch 重新全量跑。uts 插件新增导出函数后，增量链路报 `xxx is not exported by …uts-proxy` 且 `--cleanCache true` 清不掉，要手删 `unpackage/cache/vapor/uts_standard_android/app-android/uts/uni_modules/<插件>` 再编。
+HBuilderX CLI 调试备注（5.34，2026-12-02；12-09 修订）：`cli launch app-android --project <已导入项目的绝对路径> --vaporRenderTarget bytecode --deviceId <序列号> --playground standard`。三条前提：
+
+- **项目必须先导入**：`cli project open --path <绝对路径>`（路径会被规范化）；跑完 `cli project close --path <绝对路径>` 移出，模拟器上的应用照常运行。
+- **`launch` 按字符串前缀解析 `--project`**：目录在主工作区路径下面（`…/nuwax-mobile-worktrees/…`）或目录名以 `nuwax-mobile` 开头时，即使自己已经导入，也会静默选中主工作区、按 VDOM 去编它（`base info` / `logcat` 是精确匹配，验不出来）。所以蒸汽 worktree 放在 `~/workspace/nuwax-vapor-worktrees/nuwax-vapor`。启动后几秒内用 `ps eww -p <编译进程 pid>` 核对 `UNI_INPUT_DIR`；停进程只按 PID，不要 `pkill -f uni.js`（会误伤别的会话的编译）。
+- **看日志头两行**：必须是「项目 nuwax-vapor」「蒸汽模式」；出现「VDOM模式」就是编错了对象，立刻停。
+
+全量编译约 5 分半（12-09：109 个页面，uts 插件在开发态也会编成 Kotlin 并拉 livekit / voip / uni-math / downloads 的三方依赖），第二次 28s。launch 后挂着的**差量编译（watch）在本工程两次都以 `编译器内存溢出`（node 堆 5GB OOM）收场**，改文件后不要指望热同步，停掉旧的 launch 重新全量跑。uts 插件新增导出函数后，增量链路报 `xxx is not exported by …uts-proxy` 且 `--cleanCache true` 清不掉，要手删 `unpackage/cache/vapor/uts_standard_android/app-android/uts/uni_modules/<插件>` 再编。
+
+蒸汽下 `uiautomator dump` 的文本节点不带 text（全是 `android.view.View`），要用文字核界面时走本机 OCR（macOS Vision 读 `adb exec-out screencap` 的截图），只判白屏可以算像素颜色种类。
 
 #### V30 web-view 本地 src 带长 query/hash 改传绝对路径
 
@@ -577,9 +585,10 @@ const data = (event as UniWebViewMessageEvent).detail.data;
 11. **Android 蒸汽 `createEditorContextAsync`**（文档与类型注解标 x，iOS 运行时有实现）：会话输入框主链路，拿自定义蒸汽基座第一时间验；拿不到上下文就改走元素级 `UniEditorElement`。
 12. **slider 改 class 定制后的滑块尺寸**（V07 增补）：`thumb-class` 能否把滑块压到 12 / 14 / 16px，实机目检。
 13. **Android 蒸汽 tabBar `spacing`**（类型注解标 x）：底栏无图标，看文字是否仍垂直居中。
-14. **标准基座跑不了原生插件链路**：标准调试基座不含 `androidx.core:core-telecom`，登录后 `nuwax-voip` 的 `VoipBridge.finish` 抛 `NoClassDefFoundError`、进程 3s 后被杀；voip / livekit / esp / pay 相关验证必须用自定义基座（见 V29 工具链）。
+14. **标准基座跑不了原生插件链路**：标准调试基座不含 `androidx.core:core-telecom`，登录后 `nuwax-voip` 的 `VoipBridge.finish` 抛 `NoClassDefFoundError`、进程 3s 后被杀；voip / livekit / esp / pay 相关验证必须用自定义基座（见 V29 工具链）。12-09 补：设备上留着登录态时，启动 1.5s 就在网络请求完成回调里走到 `VoipBridge.initialize`，同样 3s 后被杀；未登录状态下启动 → 隐私弹窗 → 登录页正常。标准基座也没有 `SmartRefreshLayout`（`NuwaxPullAction` 只告警）。Android 17 的 16KB 镜像会对标准基座弹系统兼容提示，点掉即可。
 15. **V36 修复的状态样式**（此前在蒸汽包上从未生效，12-08 才排到基础规则之后）：AI 会话「回到底部」浮钮显隐与点击、权限卡选中态、终端设备设置的语音播报开关、转写当前段文字颜色、会中静音角标配色、发送中视频小卡尺寸、最后一条消息的下间距——拿到蒸汽基座后逐个目检。
-16. **chat-view 拆分后的门面写法在蒸汽下的响应式**：`<script setup>` 里 `const titleName = chat.session.titleName` 这类「从类实例取出的 ref」在编译产物里走 `_ctx.titleName`（proxyRefs 解包），按 5.34 蒸汽编译器源码判断可用；未编译未上设备，首屏与输入框绑定要实机确认。
+16. **chat-view 拆分后的门面写法在蒸汽下的响应式**：`<script setup>` 里 `const titleName = chat.session.titleName` 这类「从类实例取出的 ref」在编译产物里走 `_ctx.titleName`（proxyRefs 解包），按 5.34 蒸汽编译器源码判断可用；12-09 蒸汽编译通过，但首屏与输入框绑定在登录后，标准基座上到不了，仍要实机确认。
+17. **编译日志里 15 条 `[plugin:uni:app-uvue-css] ERROR`（取值不支持，不挡编译）**：`max-width` / `max-height` / `min-width` 的百分比、`height: 50vh`、`align-items: baseline`、`word-break: break-word`、`max-height: none`，清单见 sync-notes §六。主工作区 VDOM 编译报的是同一批，声明在两代渲染器都被丢弃，属于主线同源；怎么替换（去掉、换 px、换布局）由主线定，蒸汽侧先不改。`check-compiled-css.mjs --values` 只把这类列为参考，不算失败。
 
 ---
 

@@ -29,7 +29,7 @@ it.each(["APP-HARMONY", "APP-ANDROID", "APP-IOS"])("prepares protected chat imag
       prepareChatImageThumbnail,
       releaseChatImageThumbnail: vi.fn(),
       ChatThumbnailCache,
-      chatForegroundPressure: ref(false),
+      applyChatForegroundPressure: vi.fn(),
     },
     platform,
   );
@@ -47,6 +47,7 @@ it.each(["APP-HARMONY", "APP-ANDROID", "APP-IOS"])("prepares protected chat imag
       chatRowIndices: new Map([[image.msgId, 0], [richText.msgId, 1]]),
       chatRenderWindow: ref({ start: 0, end: 2 }),
       chatScrolling,
+      chatRenderProtected: ref(false),
       historyDiagnostics: { listInstance: "test" },
       isChatRowDetailed: () => true,
     },
@@ -80,6 +81,38 @@ it.each(["APP-HARMONY", "APP-ANDROID", "APP-IOS"])("prepares protected chat imag
   expect(attachment.loaded).toBe(false);
 });
 
+it("drops an image resolution that returns after its visible media was parked", async () => {
+  const ref = <T>(value: T) => ({ value });
+  const image = Object.assign(new ImMsgRow(), { msgId: "photo", imageUrl: "/api/f/photo.png" });
+  let finish!: (value: string) => void;
+  const waiting = new Promise<string>(resolve => { finish = resolve; });
+  const Media = loadUtsClass("pages/message/components/chat-view-runtime/chat-media.uts", "ChatMedia", {
+    ref, ChatAudioPlayback: class {}, chatVideoFullscreen: ref(false),
+    createImWorkSampler: () => () => {},
+  }, "APP-ANDROID");
+  const chatRenderProtected = ref(false);
+  const media = new Media({
+    session: { isChatActive: () => true, isChatCurrent: () => true, isGroupLike: ref(true), peerAvatar: ref("") },
+    presentation: { isMine: () => false },
+    timeline: {
+      messages: ref([image]), chatRowIndices: new Map([["photo", 0]]),
+      chatRenderWindow: ref({ start: 0, end: 1 }), chatScrolling: ref(false), chatRenderProtected,
+      historyDiagnostics: { listInstance: "test" }, isChatRowDetailed: () => true,
+    },
+  });
+  vi.spyOn(media, "resolveChatImage").mockReturnValue(waiting);
+  media.resolveRowMedia(image);
+  expect(media.activeChatImageWorkers()).toBe(1);
+  chatRenderProtected.value = true;
+  media.pauseChatWindowMedia();
+  finish("/tmp/photo.png");
+
+  await vi.waitFor(() => expect(media.activeChatImageWorkers()).toBe(0));
+  expect(image.imageUrl).toBe("/api/f/photo.png");
+  expect(image.mediaPrepared).toBe(false);
+  expect(media.isChatMediaBelowLowWater()).toBe(true);
+});
+
 it("evicts only cold thumbnails and releases decodes that finish after disposal", async () => {
   const cache = new ChatThumbnailCache();
   const release = vi.fn();
@@ -89,8 +122,8 @@ it("evicts only cold thumbnails and releases decodes that finish after disposal"
   await load("recent");
   let finish!: (path: string) => void;
   const loading = cache.resolve("pending", 10, () => new Promise(resolve => { finish = resolve; }), release);
-  expect(cache.trim(new Set(["pinned.png"]), 3, 800, release)).toBe(1);
-  expect(cache.estimatedBytes()).toBe(800);
+  expect(cache.trim(new Set(["pinned.png"]), 3, 1200, release)).toBe(1);
+  expect(cache.estimatedBytes()).toBe(1200);
   expect(release.mock.calls).toEqual([["old.png"]]);
   cache.clear(release);
   finish("pending.png");
@@ -98,4 +131,21 @@ it("evicts only cold thumbnails and releases decodes that finish after disposal"
   expect(release.mock.calls.map(([path]) => path)).toEqual(["old.png", "pinned.png", "recent.png", "pending.png"]);
   expect(cache.size()).toBe(0);
   expect(cache.estimatedBytes()).toBe(0);
+});
+
+it("reserves capacity before starting a decode and deduplicates requests at the limit", async () => {
+  const cache = new ChatThumbnailCache();
+  let complete!: (path: string) => void;
+  const decode = vi.fn(() => new Promise<string>(resolve => { complete = resolve; }));
+  const release = vi.fn();
+
+  const held = cache.resolve("first", 10, decode, release, 2, 400);
+  expect(cache.estimatedBytes()).toBe(400);
+  expect(cache.resolve("first", 10, decode, release, 2, 400)).toBe(held);
+  await expect(cache.resolve("second", 10, decode, release, 2, 400)).resolves.toBe("");
+  expect(decode).toHaveBeenCalledTimes(1);
+  complete("");
+  await held;
+  expect(cache.estimatedBytes()).toBe(0);
+  await expect(cache.resolve("second", 10, async () => "/thumb.png", release, 2, 400)).resolves.toBe("/thumb.png");
 });

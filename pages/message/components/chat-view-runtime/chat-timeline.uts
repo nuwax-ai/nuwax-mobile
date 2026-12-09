@@ -1,6 +1,6 @@
 import { ImRowOffsets, ImRowSlots, ImRowWindow } from "@/utils/im/rowWindow";
 import { appForegroundRevision } from "@/utils/appLifecycle";
-import { chatForegroundPressure, observeChatFlush } from "@/utils/im/chatFlushPressure";
+import { applyChatForegroundPressure, canCheckChatPressureRecovery, chatForegroundPressure, observeChatFlush, recoverChatPressureAtLowWater } from "@/utils/im/chatFlushPressure";
 import { createImWorkSampler } from "@/utils/diagnostics/imWork";
 import { ChatPerformance } from "@/utils/diagnostics/chatPerformance";
 import { canRecordLocalDiagnosticLogs } from "@/utils/diagnostics/reports";
@@ -23,6 +23,10 @@ import type { ChatViewRuntime } from "./chat-view-runtime";
 import { t } from "./chat-text";
 
 const CHAT_MESSAGE_ROW_STYLE = new UTSJSONObject();
+const CHAT_DETAIL_IDLE_MS = 700;
+// Bound cumulative rich row and image mounts as well as the number of rows on screen.
+// The native display cache can retain those mounts for the life of the history view.
+const CHAT_HISTORY_ROW_ADMISSION_LIMIT = 72;
 
 export class ChatWindowEntry {
   key: string;
@@ -88,6 +92,11 @@ export class ChatTimeline {
   private readonly chatDeferredRowsRef = ref<string[]>([]);
   private chatDetailTimer = 0;
   private chatWindowScrollTimer = 0;
+  private chatPressureTimer = 0;
+  private chatRowsAdmitted = 0;
+  private readonly historyRenderLimited = ref<boolean>(false);
+  readonly chatRenderProtected = computed<boolean>((): boolean =>
+    this.historyRenderLimited.value || chatForegroundPressure.value);
 
   private chatRowSlotKind(row: ImMsgRow): string {
     if (row.status != 1 || row.local || row.revoked || row.replyId.length > 0 || row.cardTitle.length > 0 ||
@@ -103,49 +112,98 @@ export class ChatTimeline {
     return row.bodyFormatted ? "rich" : "text";
   }
 
-  private chatRowCanDefer(row: ImMsgRow): boolean {
-    const kind = this.chatRowSlotKind(row);
-    return kind == "rich" || kind == "image" || kind == "file";
+  private chatRowCanDefer(row: ImMsgRow, protectedRender: boolean): boolean {
+    if (row.local || row.revoked || row.status != 1 || row.audioUrl.length > 0 ||
+        row.videoUrl.length > 0 || row.msgType == "meeting_invite" || row.cardActions.length > 0 ||
+        row.cardActionUrl.length > 0 || row.linkAtts.length > 1) return false;
+    return row.bodyFormatted || row.imageUrl.length > 0 || row.imageAtts.length > 0 ||
+      row.linkAtts.length > 0 || row.mergeItems.length > 0 || row.cardTitle.length > 0 ||
+      (protectedRender && (row.msgType == "text" || row.msgType == "rich_text"));
   }
 
   isChatRowDetailed(msgId: string): boolean {
     return !this.chatDeferredRows.has(msgId);
   }
 
+  private discardChatRichBody(row: ImMsgRow): void {
+    if (row.bodyFormatted && row.lines.length > 0) row.lines = [];
+  }
+
+  private restoreChatRichBody(row: ImMsgRow): void {
+    if (row.bodyFormatted && row.lines.length == 0) this.view.presentation.applyRichToRow(row);
+  }
+
+  private scheduleChatPressureCheck(): void {
+    if (this.chatPressureTimer != 0 || !canCheckChatPressureRecovery() || this.historyRenderLimited.value ||
+        !this.view.session.isChatActive()) return;
+    this.chatPressureTimer = setTimeout((): void => {
+      this.chatPressureTimer = 0;
+      if (!this.view.session.isChatActive()) return;
+      if (!this.chatScrolling.value && Date.now() - this.chatLastScrollAt >= CHAT_DETAIL_IDLE_MS &&
+          this.view.media.isChatMediaBelowLowWater()) recoverChatPressureAtLowWater();
+      this.scheduleChatPressureCheck();
+    }, 2000);
+  }
+
   private scheduleChatDetailRestore(): void {
     if (this.chatDetailTimer != 0 || this.chatDeferredRows.size == 0 || this.chatScrolling.value ||
-        !this.view.session.isChatActive()) return;
+        this.chatRenderProtected.value || !this.view.session.isChatActive()) return;
+    const delay = Math.max(32, CHAT_DETAIL_IDLE_MS - (Date.now() - this.chatLastScrollAt));
     this.chatDetailTimer = setTimeout((): void => {
       this.chatDetailTimer = 0;
-      if (this.chatScrolling.value || !this.view.session.isChatActive()) return;
-      const limit = chatForegroundPressure.value ? 2 : 4;
+      if (this.chatScrolling.value || this.chatRenderProtected.value || !this.view.session.isChatActive()) return;
+      if (Date.now() - this.chatLastScrollAt < CHAT_DETAIL_IDLE_MS) {
+        this.scheduleChatDetailRestore();
+        return;
+      }
       const batch: string[] = [];
       this.chatDeferredRows.forEach((msgId: string): void => {
-        if (batch.length < limit) batch.push(msgId);
+        if (batch.length < 4) batch.push(msgId);
       });
-      for (let i = 0; i < batch.length; i++) this.chatDeferredRows.delete(batch[i]);
+      for (let i = 0; i < batch.length; i++) {
+        const id = batch[i];
+        const row = this.chatWindowMembers.get(id);
+        if (row != null) this.restoreChatRichBody(row);
+        this.chatDeferredRows.delete(id);
+      }
       const preparedAt = Date.now();
       this.chatDeferredRowsRef.value = Array.from(this.chatDeferredRows) as string[];
       this.historyDiagnostics.observeWindowFlush(preparedAt);
       this.view.media.refreshChatWindowMedia();
       this.scheduleChatWindowMeasure();
       this.scheduleChatDetailRestore();
-    }, chatForegroundPressure.value ? 80 : 32);
+    }, delay);
   }
 
   private retainChatWindow(next: ImRowWindow): void {
     const members = new Map<string, ImMsgRow>();
     const rows = this.messages.value;
-    const defer = !this.isInitialChatWindow() && (this.chatScrolling.value || chatForegroundPressure.value);
-    for (let i = next.start; i < next.end && i < rows.length; i++) {
+    const end = Math.min(next.end, rows.length);
+    if (!this.chatRenderProtected.value && this.view.session.isChatActive()) {
+      for (let i = next.start; i < end; i++) {
+        const row = rows[i];
+        if (!this.chatWindowMembers.has(row.msgId)) this.chatRowsAdmitted++;
+      }
+      if (rows.length > this.MSG_PAGE_SIZE * 3 && this.chatRowsAdmitted >= CHAT_HISTORY_ROW_ADMISSION_LIMIT) {
+        this.historyRenderLimited.value = true;
+        applyChatForegroundPressure("history_render_budget");
+      }
+    }
+    const protectedRender = this.chatRenderProtected.value;
+    const deferNew = !this.isInitialChatWindow() &&
+      (this.chatScrolling.value || Date.now() - this.chatLastScrollAt < CHAT_DETAIL_IDLE_MS);
+    for (let i = next.start; i < end; i++) {
       const row = rows[i];
       members.set(row.msgId, row);
-      if (!this.chatRowCanDefer(row)) this.chatDeferredRows.delete(row.msgId);
-      else if (defer && !this.chatWindowMembers.has(row.msgId)) this.chatDeferredRows.add(row.msgId);
+      if (!this.chatRowCanDefer(row, protectedRender)) this.chatDeferredRows.delete(row.msgId);
+      else if (protectedRender || (deferNew && !this.chatWindowMembers.has(row.msgId))) this.chatDeferredRows.add(row.msgId);
+      if (this.chatDeferredRows.has(row.msgId)) this.discardChatRichBody(row);
+      else this.restoreChatRichBody(row);
     }
     this.chatWindowMembers.forEach((row: ImMsgRow, id: string): void => {
       if (!members.has(id)) {
         this.chatDeferredRows.delete(id);
+        this.discardChatRichBody(row);
         this.view.gestures.cancelChatRowPress(id);
         this.view.media.releaseChatWindowRow(row);
       } else if (members.get(id) !== row) {
@@ -239,6 +297,10 @@ export class ChatTimeline {
     this.historyDiagnostics.setStage(stage);
     if (event == "init" || event == "show" || event == "resume") {
       this.captureChatWindow.value = canRecordLocalDiagnosticLogs();
+      this.scheduleChatPressureCheck();
+    } else if (event == "hide" || event == "dispose") {
+      if (this.chatPressureTimer != 0) clearTimeout(this.chatPressureTimer);
+      this.chatPressureTimer = 0;
     }
     this.chatPerformance.lifecycle(event, stage, this.messages.value.length);
   }
@@ -351,8 +413,16 @@ export class ChatTimeline {
 
 
   watchChatWindow(): void {
-    watch((): boolean => chatForegroundPressure.value, (active: boolean): void => {
-      if (active && this.view.session.isChatCurrent()) this.view.media.scheduleChatMediaTrim();
+    watch((): boolean => this.chatRenderProtected.value, (active: boolean): void => {
+      if (!this.view.session.isChatCurrent()) return;
+      if (active) {
+        this.view.media.pauseChatWindowMedia();
+        this.updateChatWindow(true);
+        this.scheduleChatPressureCheck();
+      } else {
+        this.scheduleChatDetailRestore();
+        this.view.media.refreshChatWindowMedia();
+      }
     });
     watch((): number => appForegroundRevision.value, (): void => {
       if (this.view.session.isChatCurrent() && this.view.session.chatInitialized) this.recordChatLifecycle("resume");
@@ -405,6 +475,8 @@ export class ChatTimeline {
     this.chatDeferredRows.clear();
     this.chatDeferredRowsRef.value = [];
     this.chatPlayingVideos.value = [];
+    this.chatRowsAdmitted = 0;
+    this.historyRenderLimited.value = false;
   }
 
   shouldPullHistoryFromTop(): boolean {
@@ -986,7 +1058,7 @@ export class ChatTimeline {
           }
           continue;
         }
-        const fresh = this.view.presentation.readMsgRow(record);
+        const fresh = this.view.presentation.readMsgRow(record, true);
         // 本地已并入的 3006 帧状态可能领先 HTTP 快照：单调并入防回退（同 PC mergeAgentDetailList）
         const agentKeep = mergeAgentStatusItems(fresh.agentDetail, previous.agentDetail);
         if (agentKeep != null) {
@@ -997,7 +1069,7 @@ export class ChatTimeline {
         indices.set(msgId, index);
       } else {
         indices.set(msgId, rows.length);
-        const row = this.view.presentation.readMsgRow(record);
+        const row = this.view.presentation.readMsgRow(record, true);
         if (row.clientMsgId.length > 0) clientIndices.set(row.clientMsgId, rows.length);
         rows.push(row);
       }
@@ -1078,7 +1150,7 @@ export class ChatTimeline {
       const msgId = readString(record, "msgId");
       if (msgId.length == 0 || existing.has(msgId)) continue;
       existing.add(msgId);
-      fresh.push(this.view.presentation.readMsgRow(record));
+      fresh.push(this.view.presentation.readMsgRow(record, true));
     }
     fresh.sort((a: ImMsgRow, b: ImMsgRow): number => a.seq - b.seq);
     if (fresh.length == 0) return false;

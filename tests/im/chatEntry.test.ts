@@ -1,3 +1,4 @@
+import { ImMsgRow } from "../../pages/message/components/chat-view-model/message-types.uts";
 import { expect, it, vi } from 'vitest';
 import { chatTimelineImports, loadUtsClass } from './runtimeHarness';
 
@@ -60,7 +61,7 @@ it('keeps the live history window bounded and tracks only actual window updates'
     gestures: { cancelChatRowPress: vi.fn() },
     media: { refreshChatWindowMedia: vi.fn(), releaseChatWindowRow: vi.fn() },
   });
-  timeline.messages.value = Array.from({ length: 1000 }, (_, index) => ({
+  timeline.messages.value = Array.from({ length: 1000 }, (_, index) => Object.assign(new ImMsgRow(), {
     msgId: String(index + 1), msgType: 'text', status: 1, bodyText: 'hello', replyId: '',
     imageUrl: '', imageAtts: [], linkAtts: [], audioUrl: '', videoUrl: '',
     cardTitle: '', mergeItems: [], voipMediaType: '',
@@ -96,7 +97,7 @@ it("rebinds image and file slots during a fling, then restores detail in batches
     gestures: { cancelChatRowPress },
     media: { refreshChatWindowMedia: vi.fn(), releaseChatWindowRow },
   });
-  timeline.messages.value = Array.from({ length: 150 }, (_, index) => ({
+  timeline.messages.value = Array.from({ length: 150 }, (_, index) => Object.assign(new ImMsgRow(), {
     msgId: String(index + 1), msgType: index % 2 === 0 ? "image" : "file", status: 1,
     bodyText: "", replyId: "", imageUrl: index % 2 === 0 ? "/test-image" : "",
     imageAtts: [], linkAtts: index % 2 === 0 ? [] : [{ fileName: "test.pdf", url: "/test-file" }],
@@ -117,4 +118,35 @@ it("rebinds image and file slots during a fling, then restores detail in batches
   timeline.scheduleChatDetailRestore();
   timers.at(-1)?.();
   expect(rows().filter((entry: { previewHeight: number }) => entry.previewHeight > 0)).toHaveLength(before - 4);
+});
+
+it("stops new rich mounts in a long history and keeps the current message anchor", () => {
+  const pressure = { value: false };
+  const signal = vi.fn();
+  const Timeline = loadUtsClass("pages/message/components/chat-view-runtime/chat-timeline.uts", "ChatTimeline", {
+    ...chatTimelineImports,
+    chatForegroundPressure: pressure,
+    applyChatForegroundPressure: signal,
+    createListDiagnosticPerformance: () => ({ observeWindowFlush: vi.fn() }),
+    setTimeout: vi.fn(() => 1),
+  }, "APP-ANDROID");
+  const timeline = new Timeline({
+    session: { isChatActive: () => true },
+    gestures: { cancelChatRowPress: vi.fn() },
+    media: { refreshChatWindowMedia: vi.fn(), releaseChatWindowRow: vi.fn() },
+    presentation: { applyRichToRow: vi.fn() },
+  });
+  timeline.messages.value = Array.from({ length: 500 }, (_, index) => Object.assign(new ImMsgRow(), {
+    msgId: String(index + 1), msgType: "image", imageUrl: "/test-image",
+  }));
+  for (let index = 1; index < 500 && !timeline.chatRenderProtected.value; index += 24) {
+    timeline.putChatAnchorInWindow("msg-" + index);
+  }
+  expect(timeline.chatRenderProtected.value).toBe(true);
+  expect(signal).toHaveBeenCalledExactlyOnceWith("history_render_budget");
+  timeline.putChatAnchorInWindow("msg-400");
+  const visible = timeline.chatRows.value.entries.filter((entry: { message: ImMsgRow | null }) => entry.message != null);
+  expect(visible.some((entry: { message: ImMsgRow }) => entry.message.msgId === "400")).toBe(true);
+  expect(visible.every((entry: { previewHeight: number }) => entry.previewHeight > 0)).toBe(true);
+  expect(timeline.messages.value).toHaveLength(500);
 });

@@ -40,3 +40,13 @@ it("keeps short rich text and link targets after resetting a previous preview", 
     expect.objectContaining({ text: "Example", link: true, url: "https://example.com" }),
   ]));
 });
+
+it("retains rich text source but delays allocating segments until a row is displayed", () => {
+  const row = Object.assign(new ImMsgRow(), { bodyText: "**Bold** [Example](https://example.com)" });
+  applyChatRichText(row, [], true);
+  expect(row.bodyFormatted).toBe(true);
+  expect(row.lines).toHaveLength(0);
+
+  applyChatRichText(row, []);
+  expect(row.lines[0].segs.some(segment => segment.link && segment.url === "https://example.com")).toBe(true);
+});

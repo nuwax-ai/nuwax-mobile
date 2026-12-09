@@ -33,7 +33,7 @@ pnpm voip:ios:check  # Xcode 原生桥编译；不安装、不签名
 
 ## HBuilderX 与隔离
 
-本次本机 HX 为 **5.34.2026102909**。`scripts/local-base-env.sh` 旧默认 5.24 不适用，必须显式指定 5.34。所有 SDK 工作副本、资源、DerivedData、调试包放当前 worktree 的 `out/` 或 `unpackage/`；不能修改主 checkout 的 `unpackage/debug` 或共享 SDK 的 work 工程。
+本次本机 HX 为 **5.34.2026102909**。`scripts/local-base-env.sh` 没有显式设置时取 `custom-base.lock.json` 的 `sdkVersion`（当前 5.34），不再是旧的固定默认值。所有 SDK 工作副本、资源、DerivedData、调试包放当前 worktree 的 `out/` 或 `unpackage/`；不能修改主 checkout 的 `unpackage/debug` 或共享 SDK 的 work 工程。
 
 ```bash
 export NUWAX_HX_VERSION=5.34

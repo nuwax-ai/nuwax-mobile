@@ -6,7 +6,7 @@
 #   - 默认桶 nuwax-packages，前缀 mobile-offline-sdk
 #
 # 版本策略：
-#   - 版本 = NUWAX_HX_VERSION（默认 5.24）
+#   - 版本 = --version / NUWAX_HX_VERSION；都没给时取 custom-base.lock.json 的 sdkVersion（当前 5.34）
 #   - 同版本重复发布 = 覆盖；latest.json 每次指向该版本（同事不指定版本即拉最新）
 #
 # 打包内容：$NUWAX_OFFLINE_SDK_HOME/{sdk,archives}（work/ 不打包，跨机不可用）
@@ -66,7 +66,7 @@ if [[ -f "$ROOT_DIR/custom-base.lock.json" && -f "$SCRIPT_DIR/resolve-package-pr
     NO_PROMOTE="${NO_PROMOTE:-1}"
   fi
 fi
-VERSION="${VERSION:-5.24}"
+VERSION="${VERSION:-5.34}"
 NO_PROMOTE="${NO_PROMOTE:-0}"
 SDK_HOME="${NUWAX_OFFLINE_SDK_HOME:-${profile_home:-$HOME/workspace/nuwax-mobile-offline-sdk}}"
 [[ -d "$SDK_HOME/sdk" || -d "$SDK_HOME/archives" ]] \

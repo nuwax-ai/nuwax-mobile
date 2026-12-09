@@ -16,7 +16,7 @@
 
 | 官方要求 | 本仓实现 | 状态 |
 |---------|---------|------|
-| SDK 5.15 与 HX 同版 | `Android-uni-app-x-SDK@14915-5.15` | 已对齐 |
+| SDK 与 HX 同版（本表按 5.15 对齐；现行版本见 `custom-base.lock.json` 的 `sdkVersion`，当前 5.34） | `Android-uni-app-x-SDK@14915-5.15`，现行构建号见 `official/setup_sdk.sh` | 已对齐 |
 | 示例宿主 `uniappxnativepackage` | 工作副本 `$ANDROID_ESP_WORK/project` | 已对齐 |
 | `uniappx` + `io.dcloud.uts.kotlin` | 沿用官方示例 | 已对齐 |
 | UTS 插件 Android Library | `uts-nuwax-esp-provisioning` | 已对齐 |
@@ -38,7 +38,7 @@ source scripts/local-base-env.sh      # 自动派生下列变量
 
 脚本自动设置（无需手动 export）：`UNIAPPX_ANDROID_SDK_ROOT`、`ANDROID_ESP_WORK`、`ANDROID_BUNDLE_ID`（=com.nuwax.app）、`ANDROID_COMPILE_SDK`（=36）、`DCLOUD_APPKEY`。
 
-> ⚠️ SDK 路径已迁移到 `$NUWAX_OFFLINE_SDK_HOME/sdk/android/5.15/...`，**旧的 `/Users/.../UniAppX-Android-5.15` 已作废**。
+> ⚠️ SDK 路径已迁移到 `$NUWAX_OFFLINE_SDK_HOME/sdk/android/<版本>/...`，**旧的 `/Users/.../UniAppX-Android-5.15` 已作废**。
 
 唯一按本机设置的是 Android SDK（Android Studio 安装位置）：
 
@@ -46,7 +46,7 @@ source scripts/local-base-env.sh      # 自动派生下列变量
 export ANDROID_HOME=${ANDROID_HOME:-$HOME/Library/Android/sdk}   # macOS 默认，按实际改
 ```
 
-- HBuilderX **5.15**  
+- HBuilderX **5.34**（与 `custom-base.lock.json` 的 `sdkVersion` 同版；本文初版按 5.15 写）
 - Android Studio JBR / JDK 17+、`platforms;android-36`、`build-tools;35.0.0`  
 - 插件本地依赖已在仓：`esp-idf-provisioning` + EventBus AAR（**无远程 Maven 拉乐鑫**）
 

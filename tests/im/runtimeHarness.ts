@@ -32,7 +32,10 @@ export const chatTimelineImports = {
   ...loadUtsClass("utils/im/rowWindow.uts", "({ ImRowOffsets, ImRowSlots, ImRowWindow })", {}),
   computed: (read: () => unknown) => ({ get value() { return read(); } }),
   ref: (value: unknown) => ({ value }),
+  toRaw: (value: unknown) => value,
   uni: { getWindowInfo: () => ({ windowHeight: 800 }) },
   ChatPerformance: class {},
+  chatForegroundPressure: { value: false },
+  isFileCardAtt: (name: string, _url: string) => name.length > 0,
   createImWorkSampler: () => () => {},
 };

@@ -1,17 +1,36 @@
-import { ref } from "vue";
+import { computed, ref } from "vue";
 import { recordDiagnosticMeasurements } from "@/utils/diagnostics/events";
 
 const SLOW_FLUSH_MS = 500;
 const CONSECUTIVE_WINDOW_MS = 15_000;
 
+const FOREGROUND_COOLDOWN_MS = 8000;
+
+export const chatForegroundPressure = ref<boolean>(false);
+let recoveryTimer = 0;
+
+export function applyChatForegroundPressure(reason: string): void {
+  if (!chatForegroundPressure.value) {
+    chatForegroundPressure.value = true;
+    recordDiagnosticMeasurements("chat_foreground_pressure", "/pages/message/chat", "state=active reason=" + reason);
+  }
+  if (recoveryTimer != 0) clearTimeout(recoveryTimer);
+  recoveryTimer = setTimeout((): void => {
+    recoveryTimer = 0;
+    chatForegroundPressure.value = false;
+    recordDiagnosticMeasurements("chat_foreground_pressure", "/pages/message/chat", "state=recovered");
+  }, FOREGROUND_COOLDOWN_MS);
+}
+
 export const pullChatWarmupPaused = ref<boolean>(false);
+export const chatWarmupBlocked = computed<boolean>((): boolean =>
+  pullChatWarmupPaused.value || chatForegroundPressure.value);
 let lastSlowFlushAt = 0;
 let lastFlushRevision = -1;
 
 export function observeChatFlush(
   preparedAt: number, completedAt: number, foregroundRevision: number, listInstance: string, stage: string,
 ): void {
-  if (pullChatWarmupPaused.value) return;
   if (foregroundRevision != lastFlushRevision) lastSlowFlushAt = 0;
   lastFlushRevision = foregroundRevision;
   // Several chat instances can observe the same Vue flush. Overlapping samples count once.
@@ -22,10 +41,13 @@ export function observeChatFlush(
     return;
   }
   if (lastSlowFlushAt > 0 && completedAt - lastSlowFlushAt <= CONSECUTIVE_WINDOW_MS) {
-    pullChatWarmupPaused.value = true;
-    recordDiagnosticMeasurements("chat_flush_degraded", "/pages/message/chat",
-      `flush_ms=${flushMs} threshold_ms=${SLOW_FLUSH_MS} consecutive=2 action=pause_pull_chat_warmup` +
-      ` foreground=${foregroundRevision} list_instance=${listInstance} stage=${stage}`);
+    if (stage == "visible") applyChatForegroundPressure("slow_flush");
+    if (!pullChatWarmupPaused.value) {
+      pullChatWarmupPaused.value = true;
+      recordDiagnosticMeasurements("chat_flush_degraded", "/pages/message/chat",
+        `flush_ms=${flushMs} threshold_ms=${SLOW_FLUSH_MS} consecutive=2 action=pause_pull_chat_warmup` +
+        ` foreground=${foregroundRevision} list_instance=${listInstance} stage=${stage}`);
+    }
   }
   lastSlowFlushAt = completedAt;
 }

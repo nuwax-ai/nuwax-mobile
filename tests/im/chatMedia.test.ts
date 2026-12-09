@@ -1,5 +1,6 @@
 import { expect, it, vi } from "vitest";
 import { ImMsgAtt, ImMsgRow } from "../../pages/message/components/chat-view-model/message-types.uts";
+import { ChatThumbnailCache } from "../../utils/im/chatThumbnailCache.uts";
 import { loadUtsClass } from "./runtimeHarness";
 
 it.each(["APP-HARMONY", "APP-ANDROID", "APP-IOS"])("prepares protected chat images on %s", async (platform) => {
@@ -26,6 +27,9 @@ it.each(["APP-HARMONY", "APP-ANDROID", "APP-IOS"])("prepares protected chat imag
       resolveDisplayImageUrl,
       fetchAuthProtectedFileAkUrl,
       prepareChatImageThumbnail,
+      releaseChatImageThumbnail: vi.fn(),
+      ChatThumbnailCache,
+      chatForegroundPressure: ref(false),
     },
     platform,
   );
@@ -44,9 +48,11 @@ it.each(["APP-HARMONY", "APP-ANDROID", "APP-IOS"])("prepares protected chat imag
       chatRenderWindow: ref({ start: 0, end: 2 }),
       chatScrolling,
       historyDiagnostics: { listInstance: "test" },
+      isChatRowDetailed: () => true,
     },
   });
   vi.spyOn(media, "scheduleChatMediaRefresh").mockImplementation(() => {});
+  vi.spyOn(media, "scheduleChatMediaTrim").mockImplementation(() => {});
   vi.spyOn(media, "preloadChatVideos").mockImplementation(() => {});
 
   media.refreshChatWindowMedia();
@@ -72,4 +78,24 @@ it.each(["APP-HARMONY", "APP-ANDROID", "APP-IOS"])("prepares protected chat imag
   });
   expect(image.imageLoaded).toBe(false);
   expect(attachment.loaded).toBe(false);
+});
+
+it("evicts only cold thumbnails and releases decodes that finish after disposal", async () => {
+  const cache = new ChatThumbnailCache();
+  const release = vi.fn();
+  const load = (key: string) => cache.resolve(key, 10, async () => key + ".png", release);
+  await load("old");
+  await load("pinned");
+  await load("recent");
+  let finish!: (path: string) => void;
+  const loading = cache.resolve("pending", 10, () => new Promise(resolve => { finish = resolve; }), release);
+  expect(cache.trim(new Set(["pinned.png"]), 3, 800, release)).toBe(1);
+  expect(cache.estimatedBytes()).toBe(800);
+  expect(release.mock.calls).toEqual([["old.png"]]);
+  cache.clear(release);
+  finish("pending.png");
+  await expect(loading).resolves.toBe("");
+  expect(release.mock.calls.map(([path]) => path)).toEqual(["old.png", "pinned.png", "recent.png", "pending.png"]);
+  expect(cache.size()).toBe(0);
+  expect(cache.estimatedBytes()).toBe(0);
 });

@@ -81,7 +81,7 @@ const listDiagnostics = createListDiagnosticPerformance("/pages/example/example"
 | 日志事件 | 读取方式 |
 | --- | --- |
 | `custom.perf.list_initial_data` | 消息、智联录和聊天首屏分别记录缓存与接口的首次结果。`list_instance` 区分同路由的页面实例，`rows` 是数据总数，`rendered_rows` 是首批提交给列表的行数。`source_ms` 是读取缓存或等待接口的时间，`prepare_ms` 是收到数据后的本地处理时间，`flush_ms` 是提交到 Vue 更新的时间，`ui_commit_ms` 是页面初始化到这次更新的总时间。按 `foreground` 区分回前台轮次，聊天首屏的 `stage` 表示提交前是可见、预热还是隐藏。 |
-| `custom.perf.chat_flush_degraded` | 同一次前台会话中，15 秒内两次独立的聊天首屏 Vue 更新连续超过 500 ms 时记录一次。进程内停止挂载消息页背后的预热聊天，用户触发下拉入口时按需打开会话。保护逻辑在本地运行，日志遵循原有诊断开关。用 `list_instance` 和 `foreground` 查触发保护的首屏记录。 |
+| `custom.perf.chat_flush_degraded` | 同一次前台会话中，15 秒内连续两次独立的聊天 Vue 更新超过 500 ms 时记录一次，覆盖首屏与历史窗口更新。进程内停止挂载消息页背后的预热聊天，用户触发下拉入口时按需打开会话。保护逻辑在本地运行，日志遵循原有诊断开关。用 `list_instance` 和 `foreground` 关联聊天首屏和窗口日志。 |
 | `custom.perf.list_scroll` | 一次采样输出一条汇总。按 `list_instance` 对应到首屏，包含平均、最大帧回调间隔以及达到 34 ms 的次数。用它排查可感知的停顿，实际渲染帧率需用设备工具测量。 |
 | `custom.perf.conversation_avatars` | App 消息列表头像汇总，用 `list_instance` 与首屏、滚动事件对齐。`stage` 标记列表显示、隐藏、回前台或定时汇总。记录图片层数、待加载数和峰值，加载成功、失败、取消、最长耗时，以及页面级缓存和待重试数量。 |
 | `custom.perf.im_work` | 采样预加载会话创建／重建／复用、消息列表刷新和头像地址解析／回填、聊天历史初始化／翻页／合并、已读回执、智能体标记重算和媒体刷新。每种工作每次回前台先记一笔，后续同一实例按 8 秒节流。 |
@@ -130,6 +130,8 @@ Android 本地崩溃采集针对已安装处理器后发生的 Java/Kotlin 未�
 日志最长保留 7 天。列表可以手动删除所选文件。关闭本地诊断后会停止采集，并清除 App 内保存的诊断日志。已经导出到系统文件目录的副本由用户在该目录管理。
 
 ### IM 组合压测
+
+Android、鸿蒙和 iOS 的日常执行按 [IM 三端性能与崩溃回归标准](im-performance-acceptance.md)，使用测试环境已有数据和「测试专用空间」群。下面的 500 项组合用于对照此前的模拟数据压测。
 
 在同一登录会话和同一进程里连续操作，测试中间保持应用进程存活。每轮使用 500 个会话、500 位智联录联系人和一个含 500 条混合类型历史消息的群聊。
 

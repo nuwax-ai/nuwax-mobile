@@ -6,6 +6,8 @@ import { loadUtsClass } from "../im/runtimeHarness";
 const shell = readFileSync("pages/message/chat.uvue", "utf8");
 const tabs = readFileSync("components/main-tab-content/main-tab-content.uvue", "utf8");
 const chat = readFileSync("pages/message/components/chat-view.uvue", "utf8");
+const chatMessageList = readFileSync("pages/message/components/chat-message-list.uvue", "utf8");
+const chatMessageRow = readFileSync("pages/message/components/chat-message-row.uvue", "utf8");
 const timeline = readFileSync("pages/message/components/chat-view-runtime/chat-timeline.uts", "utf8");
 const messageList = readFileSync("pages/message/message-content.uvue", "utf8");
 
@@ -203,7 +205,7 @@ it("reuses the prepared chat when the message list returns to the same target", 
     nextTick: (callback: () => void) => callback(),
     initPreparedChat: initialize,
     unloadPreparedChat: unload,
-    pullChatWarmupPaused: { value: false },
+    chatWarmupBlocked: { value: false },
     samplePullChatPrepare() {},
     samplePullChatReuse() {},
   });
@@ -215,6 +217,7 @@ it("releases a hidden pull chat after degradation and cold-opens only after a co
   const navigateTo = vi.fn();
   const unload = vi.fn();
   const initialize = vi.fn();
+  const chatWarmupBlocked = { value: true };
   const stage = execute(`
     let pullChatUrl = "", pullChatOptions = null, stageChatEl = null;
     let stageAnimating = false, pullGestureActive = false, closeGestureActive = false, pullReachedTrigger = false;
@@ -225,7 +228,7 @@ it("releases a hidden pull chat after degradation and cold-opens only after a co
     return { releasePausedPullChat, preparePullChat, handlePullGestureStart, handlePullGestureMove,
       handlePullGestureEnd, handlePullGestureCancel, pullChatActive };
   `, {
-    uni: { navigateTo }, unloadPreparedChat: unload, initPreparedChat: initialize, pullChatWarmupPaused: { value: true },
+    uni: { navigateTo }, unloadPreparedChat: unload, initPreparedChat: initialize, chatWarmupBlocked,
   });
   stage.pullChatActive.value = true;
   stage.releasePausedPullChat();
@@ -241,6 +244,7 @@ it("releases a hidden pull chat after degradation and cold-opens only after a co
   stage.handlePullGestureStart();
   stage.handlePullGestureCancel();
   expect(navigateTo).not.toHaveBeenCalled();
+  chatWarmupBlocked.value = false;
   stage.handlePullGestureStart();
   stage.handlePullGestureEnd(200, 1000);
   expect(navigateTo).toHaveBeenCalledExactlyOnceWith({ url: "/pages/message/chat?convId=42" });
@@ -304,8 +308,11 @@ it("updates measured chat height without rebuilding the message index", () => {
 });
 
 it("keeps image loading animation ticks out of the chat page render", () => {
-  expect(chat).toContain('<chat-staged-spinner v-if="msg.imageLoaded != true" :size="22" />');
-  expect(chat).toContain('<chat-staged-spinner v-if="att.loaded != true" :size="22" />');
+  expect(chat).toContain('<chat-message-list :runtime="chat" />');
+  expect(chatMessageList).toContain("<chat-message-row");
+  expect(chatMessageRow).toContain('<chat-staged-spinner v-if="msg.imageLoaded != true" :size="22" />');
+  expect(chatMessageRow).toContain('<chat-staged-spinner v-if="att.loaded != true" :size="22" />');
+  expect(chatMessageRow).not.toContain("imgSpinDeg");
   expect(chat).not.toContain("imgSpinDeg");
 });
 

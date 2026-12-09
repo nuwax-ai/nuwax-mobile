@@ -1,5 +1,7 @@
 # Android 本地打包脚本
 
+本地打包脚本的总览和 iOS 部分见 [../README.md](../README.md)。
+
 配合 [docs/engineering/android-esp-provisioning-local-base.md](../../../docs/engineering/android-esp-provisioning-local-base.md)  
 维护规范：[docs/engineering/local-custom-base-maintenance.md](../../../docs/engineering/local-custom-base-maintenance.md)
 

@@ -24,6 +24,10 @@ export function loadUtsClass(path: string, className: string, scope: Record<stri
   const source = readFileSync(path, "utf8")
     .replace(/^import[\s\S]*?from\s+["'][^"']+["'];\s*$/gm, "")
     .replace(/^export /gm, "");
-  const code = transformSync(platform ? utsForPlatform(source, platform) : source, { loader: "ts" }).code;
-  return new Function(...Object.keys(scope), `${code}; return ${className};`)(...Object.values(scope));
+  return evaluateUts(platform ? utsForPlatform(source, platform) : source, className, scope);
+}
+
+export function evaluateUts(source: string, result: string, scope: Record<string, unknown>) {
+  const code = transformSync(source, { loader: "ts" }).code;
+  return new Function(...Object.keys(scope), `${code}; return ${result};`)(...Object.values(scope));
 }

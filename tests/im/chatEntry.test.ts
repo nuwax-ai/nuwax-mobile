@@ -46,3 +46,17 @@ it('opens uncached chats at the latest page', async () => {
   expect(f.history).toHaveBeenCalledWith(0);
   expect(f.bottom).toHaveBeenCalledOnce();
 });
+
+it("limits message windows and discards old-account data", () => {
+  let stamp = "a";
+  const api = loadUtsClass("utils/im/imChatCache.uts", "({getCachedChatRecords, setCachedChatRecords, getCachedChatScroll, setCachedChatScroll})", { getImSessionStamp: () => stamp });
+  api.setCachedChatRecords("1", Array.from({ length: 100 }, (_, i) => ({ msgId: String(i) })));
+  expect(api.getCachedChatRecords("1")).toHaveLength(20);
+  api.setCachedChatScroll("1", { anchorId: "10", distBottom: 1000 });
+  stamp = "b";
+  expect(api.getCachedChatRecords("1")).toBeNull();
+  expect(api.getCachedChatScroll("1")).toBeFalsy();
+  for (let i = 0; i < 4; i++) api.setCachedChatRecords(String(i), [{ msgId: String(i) }]);
+  expect(api.getCachedChatRecords("0")).toBeNull();
+  expect(api.getCachedChatRecords("3")).toHaveLength(1);
+});

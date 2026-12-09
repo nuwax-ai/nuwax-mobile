@@ -7,7 +7,7 @@ import subprocess
 from pathlib import Path
 
 qa = Path(__file__).resolve().parent
-repo = qa.parents[2]
+repo = qa.parents[3]
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("destination", type=Path, help="new project directory outside the repository")
 args = parser.parse_args()

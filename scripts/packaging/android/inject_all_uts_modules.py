@@ -14,7 +14,7 @@ import shutil
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from local_base_paths import default_android_esp_work
 
 WORK = Path(os.environ.get("ANDROID_ESP_WORK", default_android_esp_work()))
@@ -22,7 +22,7 @@ PROJ = Path(os.environ.get("ANDROID_ESP_PROJECT", str(WORK / "project")))
 WT = Path(
     os.environ.get(
         "WT_ROOT",
-        str(Path(__file__).resolve().parents[2]),
+        str(Path(__file__).resolve().parents[3]),
     )
 )
 APP_RES = Path(

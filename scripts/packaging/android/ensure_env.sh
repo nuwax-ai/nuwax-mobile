@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # 统一导出 Android 离线编译环境（JAVA_HOME / ANDROID_HOME / wrapper jar）
-# 由 setup_sdk.sh / build_device_base.sh 调用，也可: source scripts/android-esp/ensure_env.sh
+# 由 setup_sdk.sh / build_device_base.sh 调用，也可: source scripts/packaging/android/ensure_env.sh
 set -euo pipefail
 
 # Android Gradle 工具链固定使用 JDK 17；不要继承系统里可能更新到 21/26 的 JAVA_HOME。

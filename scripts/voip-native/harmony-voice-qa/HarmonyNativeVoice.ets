@@ -37,7 +37,7 @@ export class HarmonyNativeVoice {
     const owner = 'voice:' + callId
     const taskOwned = await EntryVoipBackgroundTask.acquire(owner, context, () =>
       VoipBridge.current?.callId === callId && VoipBridge.nativeVoiceCallId === callId)
-    if (!taskOwned) return
+    if (!taskOwned) throw new Error('CALL_NATIVE_AUDIO_BACKGROUND_DENIED')
     if (VoipBridge.current?.callId !== callId || VoipBridge.nativeVoiceCallId !== callId) {
       await EntryVoipBackgroundTask.release(owner)
       return

@@ -3,7 +3,7 @@
 import hashlib, json, os, plistlib, subprocess
 from pathlib import Path
 
-root = Path(__file__).resolve().parents[2]
+root = Path(__file__).resolve().parents[3]
 app = root/'out/voip-business-qa-ios-derived/Build/Products/Debug-iphoneos/UniAppX.app'
 qa = Path(os.environ['NUWAX_IOS_QA_PROJECT']) if os.environ.get('NUWAX_IOS_QA_PROJECT') else None
 export = (qa or root)/'unpackage/resources/app-ios/__UNI__8BF05E4/www'
@@ -37,7 +37,7 @@ for file in (root/'uni_modules/nuwax-voip/utssdk/app-ios').glob('*.swift'):
     native[file.name] = digest(file)
 
 subprocess.run(['codesign', '--verify', '--deep', '--strict', str(app)], check=True)
-subprocess.run(['python3', str(root/'scripts/voip-native/device/ios_push_config.py'), str(app)], check=True)
+subprocess.run(['python3', str(root/'scripts/packaging/ios/ios_push_config.py'), str(app)], check=True)
 result = {'bundleId': info['CFBundleIdentifier'], 'version': info['CFBundleShortVersionString'], 'build': info['CFBundleVersion'],
           'flavor': info.get('NuwaxBuildFlavor', 'current-project'), 'apiOrigin': info.get('NuwaxAPIOrigin'), 'ipatype': 2,
           'hxRuntime': '5.34', 'embeddedResourceFiles': len(files), 'nativeSources': native,

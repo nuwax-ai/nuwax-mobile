@@ -4,7 +4,7 @@ import { readFile, readdir, copyFile, mkdir, rename, stat, cp, rm, symlink } fro
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-const root = fileURLToPath(new URL('../../', import.meta.url)).replace(/\/$/, '');
+const root = fileURLToPath(new URL('../../../', import.meta.url)).replace(/\/$/, '');
 const hx = '/Applications/HBuilderX.app/Contents/HBuilderX';
 const require = createRequire(import.meta.url);
 const sdk = require(`${hx}/plugins/uniapp-uts-v1/node_modules/@dcloudio/uni-uts-v1/dist/manifest/index.js`);

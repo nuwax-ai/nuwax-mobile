@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # 完整 Nuwax App iOS 本地包：独立安装包或 HX 基座。不安装、不上传。
 set -euo pipefail
-VOIP_REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+VOIP_REPO_ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
 cd "$VOIP_REPO_ROOT"
 NUWAX_SIGNING_ENV="${NUWAX_SIGNING_ENV:-${NUWAX_SIGNING_HOME:-$HOME/workspace/nuwax-signing}/local-secrets.env}"
 if [[ -f "$NUWAX_SIGNING_ENV" ]]; then
@@ -30,7 +30,7 @@ if [[ "$NUWAX_IOS_VOIP_PUSH_PROVIDER" == unipush ]]; then
   : "${NUWAX_IOS_UNIPUSH_CLIENT_IPA:?Set NUWAX_IOS_UNIPUSH_CLIENT_IPA to a trusted base for com.nuwax.app}"
 fi
 if [[ -z "${UNIAPPX_SDK_ROOT:-}" ]]; then
-  bash scripts/voip-native/device/fetch-ios-sdk.sh
+  bash scripts/packaging/ios/fetch-ios-sdk.sh
   export UNIAPPX_SDK_ROOT="$VOIP_REPO_ROOT/out/voip-native-work/ios-sdk/UniAppX-iOS@5.34"
 fi
 export NUWAX_VOIP_BUSINESS_HOST=1
@@ -40,18 +40,18 @@ if [[ "${NUWAX_IOS_FORMAL:-0}" == 1 ]]; then
 elif [[ -n "${NUWAX_IOS_QA_PROJECT:-}" || "${NUWAX_IOS_STANDALONE:-0}" == 1 ]]; then
   VOIP_BUILD_DIR="$VOIP_REPO_ROOT/out/voip-business-qa-ios"
 fi
-python3 scripts/voip-native/device/prepare-ios.py
+python3 scripts/packaging/ios/prepare-ios.py
 xcodebuild -workspace "$VOIP_BUILD_DIR/VoipBusiness.xcworkspace" -scheme UniAppX -configuration "$VOIP_CONFIGURATION" -destination 'generic/platform=iOS' -derivedDataPath "$VOIP_BUILD_DIR-derived" "CODE_SIGN_IDENTITY=$VOIP_CODE_SIGN_IDENTITY" build
 VOIP_APP="$VOIP_BUILD_DIR-derived/Build/Products/$VOIP_CONFIGURATION-iphoneos/UniAppX.app"
 if [[ "${NUWAX_IOS_FORMAL:-0}" == 1 ]]; then
-  python3 scripts/voip-native/device/embed-ios-broadcast.py "$VOIP_APP"
-  python3 scripts/voip-native/device/ios_push_config.py "$VOIP_APP"
+  python3 scripts/packaging/ios/embed-ios-broadcast.py "$VOIP_APP"
+  python3 scripts/packaging/ios/ios_push_config.py "$VOIP_APP"
 elif [[ -n "${NUWAX_IOS_QA_PROJECT:-}" || "${NUWAX_IOS_STANDALONE:-0}" == 1 ]]; then
-  python3 scripts/voip-native/device/embed-ios-broadcast.py "$VOIP_APP"
-  python3 scripts/voip-native/verify-business-qa-ios.py
+  python3 scripts/packaging/ios/embed-ios-broadcast.py "$VOIP_APP"
+  python3 scripts/packaging/ios/verify-ios-tester.py
 else
   codesign --verify --deep --strict "$VOIP_APP"
-  python3 scripts/voip-native/device/ios_push_config.py "$VOIP_APP"
+  python3 scripts/packaging/ios/ios_push_config.py "$VOIP_APP"
 fi
 VOIP_OUT="$VOIP_REPO_ROOT/out/voip-business-packages"
 mkdir -p "$VOIP_OUT"

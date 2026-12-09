@@ -2,7 +2,7 @@
 
 当前分支的 SDK 选择、独立的本地目录及维护者预演命令见 [分支打包手册](./branch-packaging.md)。以下历史默认路径及 latest 行为适用于独立下载入口和未配置分支 SDK 的 checkout。
 
-> 把 `nuwax-mobile-offline-sdk`（DCloud uni-app x 5.15 SDK + 乐鑫配网依赖的官方源材料）放到 Nuwax S3（MinIO），团队成员一条命令拉取，避免"每人各自找 SDK / 路径写死本机"。
+> 把 `nuwax-mobile-offline-sdk`（DCloud uni-app x SDK + 乐鑫配网依赖的官方源材料）放到 Nuwax S3（MinIO），团队成员一条命令拉取，避免"每人各自找 SDK / 路径写死本机"。
 >
 > 与自定义基座分发同构：[custom-base-distribution-s3.md](./custom-base-distribution-s3.md)。维护规范：[local-custom-base-maintenance.md](./local-custom-base-maintenance.md)。
 
@@ -10,7 +10,7 @@
 
 | 目录 | 是否打包 | 说明 |
 |------|----------|------|
-| `sdk/`     | ✅ | 各平台解压好的 uni-app x SDK（`{ios,android,harmony}/5.15/...`） |
+| `sdk/`     | ✅ | 各平台解压好的 uni-app x SDK（`{ios,android,harmony}/<版本>/...`） |
 | `archives/`| ✅ | 官方原始 zip（版本溯源 / 重钉） |
 | iOS ESP 源码（`work/ios/{src/SwiftProtobuf,src/ESPProvision,SwiftProtobuf,ESPProvision}`） | ✅ | **非派生输入**；iOS 从源码编 ESPProvision/SwiftProtobuf framework 必需，否则打不出 iOS 模拟器基座 |
 | `work/` 派生产物（`build/` `out/` DerivedData） | ❌ | 跨机不可用（DerivedData 绑绝对路径/签名），由各机构建脚本按需生成 |
@@ -29,7 +29,7 @@ make sdk-publish
 ```
 
 - 凭证只走环境变量 / `~/.aws` profile：`NUWAX_S3_ACCESS_KEY_ID` / `NUWAX_S3_SECRET_ACCESS_KEY`（或 `AWS_*`）；自签证书 `NUWAX_S3_NO_VERIFY_SSL=1`。
-- 版本 = `NUWAX_HX_VERSION`（默认 5.15）；同版本覆盖；每次更新 `latest.json`。
+- 版本 = `NUWAX_HX_VERSION`（没给时取 `custom-base.lock.json` 当前分支的 `sdkVersion`，当前 5.34）；同版本覆盖；每次更新 `latest.json`。
 - 产物：`s3://nuwax-packages/mobile-offline-sdk/versions/<ver>/nuwax-mobile-offline-sdk-<ver>.tar.gz` + `manifest.json`（含 sha256）+ `latest.json` + 引导 `fetch-offline-sdk-s3.sh`。
 
 ## 拉取（所有人）

@@ -106,6 +106,19 @@ describe("vendor checks in the Android call alert list", () => {
     const unmanaged = loadPermissionSettings({ brand: "Galaxy", batteryIgnored: false });
     expect(manualSteps(unmanaged, unmanaged.readAndroidCallPresentation())).toEqual([]);
   });
+
+  // The Android bridge reports both Xiaomi switches (vendorPopup / vendorLockScreen), and that reading
+  // used to decide this step instead of asking the user. The settings page no longer reads it, so this
+  // guard stays here as a known failure until the reading is restored or dropped on purpose.
+  it.fails("lets a Xiaomi system reading of the vendor switches decide the merged check without a manual confirmation", () => {
+    const reading = (vendorPopup: boolean, vendorLockScreen: boolean) => ({
+      manufacturer: "Xiaomi", brand: "Redmi", sdk: 36, vendorPopup, vendorLockScreen,
+    }) as unknown as UTSJSONObject;
+    setVendorCallSettingReviewed(xiaomi, "vendorPopup", true);
+    setVendorCallSettingReviewed(xiaomi, "vendorLockScreen", true);
+    expect(step(settings, reading(false, true), "vendor")).toMatchObject({ ready: false, manual: false });
+    expect(step(settings, reading(true, true), "vendor")).toMatchObject({ ready: true, manual: false });
+  });
 });
 
 describe("manual vendor setting confirmations", () => {

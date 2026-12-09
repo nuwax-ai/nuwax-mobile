@@ -75,7 +75,7 @@ APNs VoIP 是苹果的电话投递机制，不意味着要另部署一个 APNs �
 
 ### 2026-11-18 客户端和云函数提交范围
 
-- iOS 在签名宿主选择 `NUWAX_IOS_VOIP_PUSH_PROVIDER=unipush` 时，调用 App 已有的 `GeTuiSdk` 绑定 PushKit token。原生在 token、CID 到达和回前台时同步登记。SDK 接受参数后仍须等待 IM 确认当前版本。原始 token 只交给厂商 SDK 并保存在本机加密会话，IM 只收到 CID 与电话路由字段。当前构建默认 provider 仍为 `apns`，需要测试包显式选择 UniPush。
+- iOS 在签名宿主选择 `NUWAX_IOS_VOIP_PUSH_PROVIDER=unipush` 时，调用 App 已有的 `GeTuiSdk` 绑定 PushKit token。原生在 token、CID 到达和回前台时同步登记。SDK 接受参数后仍须等待 IM 确认当前版本。原始 token 只交给厂商 SDK 并保存在本机加密会话，IM 只收到 CID 与电话路由字段。当前构建默认 provider 仍为 `apns`，需要测试包显式选择 UniPush。（2026-12-09 注：这个变量已改名 `NUWAX_IOS_PUSH_PROVIDER`，旧名仍可用；`package-ios.sh` 的默认值从 2026-11-21 起也改成了 `unipush`。）
 - Android 用既有原生接收器接收厂商回调。专用邀请在访问 IM 前校验被叫账号和截止时间，再比对鉴权接口返回的消息、会话、callId 和媒体类型。核对当前会话后才报告 Telecom，普通通知点击入口不会处理这类专用邀请。对后续发行构建提供 `NUWAX_ANDROID_VOIP_RELEASE_ORIGIN` HTTPS 精确匹配入口，缺省关闭。测试包和发行构建走同一个原生接收器。
 - `push-send` 仍复用原 HTTP 鉴权。服务端通过 `callRoute` 指定一个设备，函数只构造固定字段、最长 5 秒的投递 TTL 和稳定防重请求号。iOS 使用 `options.ios.type=voip`，Android 华为、荣耀使用 UniPush 的厂商路由策略；本地测试验证请求参数与回调后的校验链路。Android 策略本身无法确认厂商会在无进程时调用原生接收器。
 

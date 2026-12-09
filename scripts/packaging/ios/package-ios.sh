@@ -1,0 +1,88 @@
+#!/usr/bin/env bash
+# 完整 Nuwax App iOS 本地包：独立安装包或 HX 基座。不安装、不上传。
+set -euo pipefail
+repo_root="$(cd "$(dirname "$0")/../../.." && pwd)"
+cd "$repo_root"
+NUWAX_SIGNING_ENV="${NUWAX_SIGNING_ENV:-${NUWAX_SIGNING_HOME:-$HOME/workspace/nuwax-signing}/local-secrets.env}"
+if [[ -f "$NUWAX_SIGNING_ENV" ]]; then
+  set -a
+  source "$NUWAX_SIGNING_ENV"
+  set +a
+fi
+configuration=Debug
+code_sign_identity="Apple Development"
+if [[ "${NUWAX_IOS_FORMAL:-0}" == 1 ]]; then
+  [[ -z "${NUWAX_IOS_QA_PROJECT:-}" ]] || { echo '正式包不能使用 QA 源码副本' >&2; exit 1; }
+  signing_home="${NUWAX_SIGNING_HOME:-$HOME/workspace/nuwax-signing}"
+  export IOS_PROVISIONING_PROFILE_PATH="${NUWAX_IOS_DISTRIBUTION_PROFILE:-$signing_home/ios-app/NuwaxAppProfileDistribution.mobileprovision}"
+  export IOS_PROVISIONING_PROFILE_UUID
+  IOS_PROVISIONING_PROFILE_UUID="$(security cms -D -i "$IOS_PROVISIONING_PROFILE_PATH" | plutil -extract UUID raw -)"
+  export NUWAX_IOS_BROADCAST_APPEX="${NUWAX_IOS_DISTRIBUTION_BROADCAST_APPEX:-$signing_home/ios-app/AppStore/MeetingBroadcast.appex}"
+  export NUWAX_IOS_STANDALONE=1
+  configuration=Release
+  code_sign_identity="Apple Distribution"
+fi
+: "${DCLOUD_APPKEY:?Configure DCLOUD_APPKEY in the local signing environment}"
+: "${IOS_DEVELOPMENT_TEAM:?Configure IOS_DEVELOPMENT_TEAM in the local signing environment}"
+: "${IOS_PROVISIONING_PROFILE_UUID:?Configure IOS_PROVISIONING_PROFILE_UUID in the local signing environment}"
+# NUWAX_IOS_VOIP_PUSH_PROVIDER 是改名前的旧名，保留为兼容别名；两个都设时以新名为准。
+export NUWAX_IOS_PUSH_PROVIDER="${NUWAX_IOS_PUSH_PROVIDER:-${NUWAX_IOS_VOIP_PUSH_PROVIDER:-unipush}}"
+if [[ "$NUWAX_IOS_PUSH_PROVIDER" == unipush ]]; then
+  : "${NUWAX_IOS_UNIPUSH_CLIENT_IPA:?Set NUWAX_IOS_UNIPUSH_CLIENT_IPA to a trusted base for com.nuwax.app}"
+fi
+if [[ -z "${UNIAPPX_SDK_ROOT:-}" ]]; then
+  bash scripts/packaging/ios/fetch-ios-sdk.sh
+  export UNIAPPX_SDK_ROOT="$repo_root/out/ios-sdk/UniAppX-iOS@5.34"
+fi
+export NUWAX_IOS_FULL_APP_HOST=1
+host_dir="$repo_root/out/ios-host"
+if [[ "${NUWAX_IOS_FORMAL:-0}" == 1 ]]; then
+  host_dir="$repo_root/out/ios-host-production"
+elif [[ -n "${NUWAX_IOS_QA_PROJECT:-}" || "${NUWAX_IOS_STANDALONE:-0}" == 1 ]]; then
+  host_dir="$repo_root/out/ios-host-tester"
+fi
+python3 scripts/packaging/ios/prepare-ios.py
+xcodebuild -workspace "$host_dir/NuwaxApp.xcworkspace" -scheme UniAppX -configuration "$configuration" -destination 'generic/platform=iOS' -derivedDataPath "$host_dir-derived" "CODE_SIGN_IDENTITY=$code_sign_identity" build
+host_app="$host_dir-derived/Build/Products/$configuration-iphoneos/UniAppX.app"
+if [[ "${NUWAX_IOS_FORMAL:-0}" == 1 ]]; then
+  python3 scripts/packaging/ios/embed-ios-broadcast.py "$host_app"
+  python3 scripts/packaging/ios/ios_push_config.py "$host_app"
+elif [[ -n "${NUWAX_IOS_QA_PROJECT:-}" || "${NUWAX_IOS_STANDALONE:-0}" == 1 ]]; then
+  python3 scripts/packaging/ios/embed-ios-broadcast.py "$host_app"
+  python3 scripts/packaging/ios/verify-ios-tester.py
+else
+  codesign --verify --deep --strict "$host_app"
+  python3 scripts/packaging/ios/ios_push_config.py "$host_app"
+fi
+package_dir="$repo_root/out/ios-packages"
+mkdir -p "$package_dir"
+stage_dir="$(mktemp -d "$package_dir/.ios-package.XXXXXXXX")"
+trap 'rm -rf "$stage_dir"' EXIT
+mkdir "$stage_dir/Payload"
+cp -R "$host_app" "$stage_dir/Payload/UniAppX.app"
+package_prefix="iOS_debug"
+if [[ "${NUWAX_IOS_FORMAL:-0}" == 1 ]]; then
+  package_prefix="Nuwax-iOS-AppStore"
+elif [[ -n "${NUWAX_IOS_QA_PROJECT:-}" || "${NUWAX_IOS_STANDALONE:-0}" == 1 ]]; then
+  package_prefix="Nuwax-iOS-Test"
+fi
+ipa_name="$package_prefix-$(date +%Y%m%d-%H%M%S).ipa"
+(cd "$stage_dir" && zip -qry "$ipa_name" Payload)
+if [[ -n "${NUWAX_IOS_QA_PROJECT:-}" || "${NUWAX_IOS_STANDALONE:-0}" == 1 ]]; then
+  python3 scripts/ios-broadcast/check_package.py --ipa "$stage_dir/$ipa_name"
+fi
+mv "$stage_dir/$ipa_name" "$package_dir/$ipa_name"
+if [[ "${NUWAX_IOS_FORMAL:-0}" == 1 ]]; then
+  ln -sfn "$ipa_name" "$package_dir/Nuwax-iOS-AppStore-latest.ipa"
+elif [[ -n "${NUWAX_IOS_QA_PROJECT:-}" || "${NUWAX_IOS_STANDALONE:-0}" == 1 ]]; then
+  if [[ -n "${NUWAX_IOS_QA_PROJECT:-}" ]]; then
+    cp "$NUWAX_IOS_QA_PROJECT/nuwax-local-qa.json" "$package_dir/$ipa_name.json"
+  fi
+  ln -sfn "$ipa_name" "$package_dir/Nuwax-iOS-Test-latest.ipa"
+else
+  mkdir -p "$repo_root/unpackage/debug"
+  ln -sfn "$ipa_name" "$package_dir/iOS_debug-latest.ipa"
+  cp "$package_dir/$ipa_name" "$repo_root/unpackage/debug/iOS_debug.ipa"
+fi
+shasum -a 256 "$package_dir/$ipa_name" > "$package_dir/$ipa_name.sha256"
+echo "Signed full Nuwax App: $package_dir/$ipa_name (not installed or uploaded)"

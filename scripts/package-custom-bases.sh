@@ -24,7 +24,7 @@ echo ""
 
 if want android; then
   echo "######## Android → android_debug.apk ########"
-  "$SCRIPT_DIR/android-esp/package_custom_base.sh"
+  "$SCRIPT_DIR/packaging/android/package_custom_base.sh"
   echo ""
 fi
 

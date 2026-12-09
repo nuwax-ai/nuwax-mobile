@@ -3,9 +3,9 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-WT_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
-# shellcheck source=../../local-base-env.sh
-source "$SCRIPT_DIR/../../local-base-env.sh"
+WT_ROOT="$(cd "$SCRIPT_DIR/../../../.." && pwd)"
+# shellcheck source=../../../local-base-env.sh
+source "$SCRIPT_DIR/../../../local-base-env.sh"
 
 SDK_BUILD="${ANDROID_SDK_BUILD:-}"
 if [[ -z "$SDK_BUILD" ]]; then
@@ -80,5 +80,5 @@ ensure_gradle_wrapper_jar "$PROJ"
 write_local_properties "$PROJ"
 
 echo "✓ 官方示例工程与 uts-kotlin 插件就绪"
-echo "下一步: python3 $WT_ROOT/scripts/android-esp/configure_app.py"
-echo "        $WT_ROOT/scripts/android-esp/inject_esp_module.sh"
+echo "下一步: python3 $WT_ROOT/scripts/packaging/android/configure_app.py"
+echo "        $WT_ROOT/scripts/packaging/android/inject_all_uts_modules.py"

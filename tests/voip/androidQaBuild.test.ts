@@ -9,7 +9,7 @@ it('changes the Android login default without merging the push environments', ()
   try {
     const sourceDir = resolve(directory, 'uniappx/app-android/src');
     const source = resolve(sourceDir, 'index.kt');
-    const script = resolve(import.meta.dirname, '../../scripts/android-esp/set_app_resource_api_env.py');
+    const script = resolve(import.meta.dirname, '../../scripts/packaging/android/set_app_resource_api_env.py');
     const production = 'https://agent.nuwax.com';
     const test = 'https://testagent.xspaceagi.com';
     const generate = (origin: string) => [

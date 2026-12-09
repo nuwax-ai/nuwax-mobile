@@ -20,4 +20,4 @@ fi
 export APP_RESOURCES_DIR="$VOIP_REPO_ROOT/out/voip-device-project/unpackage/resources/app-android"
 export ANDROID_CUSTOM_BASE_OUT="$VOIP_REPO_ROOT/out/voip-device-packages"
 export NUWAX_VOIP_DEVICE_TEST=1 APP_NAME='Nuwax VoIP Test' ENABLE_HX_DEBUG=0 ANDROID_BUILD_TYPE=debug
-bash "$VOIP_REPO_ROOT/scripts/android-esp/package_custom_base.sh"
+bash "$VOIP_REPO_ROOT/scripts/packaging/android/package_custom_base.sh"

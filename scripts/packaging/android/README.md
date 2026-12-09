@@ -1,18 +1,17 @@
-# Android ESP 本地自定义基座（官方对齐）
+# Android 本地打包脚本
 
-配合 [docs/engineering/android-esp-provisioning-local-base.md](../../docs/engineering/android-esp-provisioning-local-base.md)  
-维护规范：[docs/engineering/local-custom-base-maintenance.md](../../docs/engineering/local-custom-base-maintenance.md)
+配合 [docs/engineering/android-esp-provisioning-local-base.md](../../../docs/engineering/android-esp-provisioning-local-base.md)  
+维护规范：[docs/engineering/local-custom-base-maintenance.md](../../../docs/engineering/local-custom-base-maintenance.md)
 
 ## 脚本
 
 | 脚本 | 阶段 | 作用 |
 |------|------|------|
-| `../local-base-env.sh` | * | 统一 `NUWAX_*` / 兼容旧变量 |
+| `../../../local-base-env.sh` | * | 统一 `NUWAX_*` / 兼容旧变量 |
 | `official/setup_sdk.sh` | A | 下载/校验 SDK，同步工作副本 + gradle-wrapper + local.properties |
 | `ensure_env.sh` | * | JAVA_HOME / ANDROID_HOME |
 | `configure_app.py` | A | 包名 / appid / AppKey / 精简示例与可选远程依赖；默认打入 HX `debug-server`（`ENABLE_HX_DEBUG`） |
 | `inject_all_uts_modules.py` | B | 注入 HX 导出的全部 UTS 插件 |
-| `inject_esp_module.sh` | B | 兼容入口 → `inject_all_uts_modules.py` |
 | `sync_local_pack_resources.sh` | B | 同步 HX www + **整目录替换** kt + 注入插件 |
 | `setup_as.sh` | C | 打开 Android Studio / 打印联调路径 |
 | `build_device_base.sh` | D | `assembleDebug`/`assembleRelease` → `android_debug.apk` / `android_release.apk` |

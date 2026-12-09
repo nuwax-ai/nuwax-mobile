@@ -696,8 +696,8 @@ export class VoipBridge {
     const call = VoipBridge.current, run = VoipBridge.generation, token = VoipBridge.configuration?.accessToken; if (!call) return
     if (action === 'accept') {
       if (call.state !== 'ringing' || call.calleeId !== VoipBridge.configuration?.userId || VoipBridge.answering === call.callId || !['audio', 'video'].includes(mediaType) || (mediaType === 'video' && call.mediaType !== 'video')) return
-      const nativeAnswer = systemAnswer && VoipBridge.nativeVoiceStart != null && VoipBridge.business() &&
-        (!VoipBridge.mediaForeground || !VoipBridge.mediaContentLoaded)
+      const nativeAnswer = VoipBridge.nativeVoiceStart != null && VoipBridge.business() &&
+        (mediaType === 'audio' || (systemAnswer && (!VoipBridge.mediaForeground || !VoipBridge.mediaContentLoaded)))
       if (systemAnswer && !nativeAnswer && (!VoipBridge.mediaForeground || !VoipBridge.mediaContentLoaded)) {
         // The system answer opens the media Ability. Audio capture and routing also need its foreground window.
         if (VoipBridge.pendingSystemAnswer?.callId !== call.callId) {
@@ -742,6 +742,8 @@ export class VoipBridge {
     const id = VoipBridge.nativeVoiceCallId
     const call = VoipBridge.current
     const startup = VoipBridge.nativeVoiceStartup
+    // Voice calls keep one native RTC owner across window and app lifecycle changes.
+    if (call?.mediaType === 'audio') return
     if (!id || !startup || (VoipBridge.nativeVoiceHandoff && VoipBridge.nativeVoiceHandoffId === id) || call?.callId !== id ||
       !VoipBridge.mediaForeground || !VoipBridge.mediaContentLoaded) return
     const handoff = VoipBridge.handoffNativeMedia(id, call, startup)
@@ -830,6 +832,9 @@ export class VoipBridge {
     if (run !== VoipBridge.generation || VoipBridge.current?.callId !== call.callId || VoipBridge.terminal.has(call.callId)) return
     const signal = credentials.serverUrl ?? ''
     if (!signal.startsWith('wss://') && !(VoipBridge.configuration?.development && signal.startsWith('ws://'))) throw new Error('CALL_INSECURE_MEDIA_URL')
+    if (call.mediaType === 'audio' && VoipBridge.business() && VoipBridge.nativeVoiceStart != null) {
+      VoipBridge.nativeVoiceCallId = call.callId
+    }
     VoipBridge.speaker(VoipBridge.current?.mediaType === 'video', false)
     if (VoipBridge.nativeVoiceCallId === call.callId) {
       const context = VoipBridge.context, start = VoipBridge.nativeVoiceStart
@@ -838,7 +843,7 @@ export class VoipBridge {
       const startup = start(context, call.callId, signal, token, VoipBridge.microphone)
       VoipBridge.nativeVoiceStartup = startup
       await startup
-      if (VoipBridge.mediaForeground && VoipBridge.mediaContentLoaded) VoipBridge.resumeNativeMedia()
+      if (call.mediaType !== 'audio' && VoipBridge.mediaForeground && VoipBridge.mediaContentLoaded) VoipBridge.resumeNativeMedia()
       return
     }
     const peerId = call.callerId === VoipBridge.configuration?.userId ? call.calleeId : call.callerId

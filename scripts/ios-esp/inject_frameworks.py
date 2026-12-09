@@ -37,7 +37,7 @@ def main() -> int:
 
     if not os.path.isfile(pbx_path):
         print(f"✗ 找不到 pbxproj: {pbx_path}", file=sys.stderr)
-        print("  请先解压 UniAppX-iOS@5.15，或设置 UNIAPPX_DEMO_PBXPROJ", file=sys.stderr)
+        print("  请先解压与 NUWAX_HX_VERSION 同版本的 UniAppX-iOS SDK（当前 5.34），或设置 UNIAPPX_DEMO_PBXPROJ", file=sys.stderr)
         return 1
 
     src = open(pbx_path, encoding="utf-8").read()

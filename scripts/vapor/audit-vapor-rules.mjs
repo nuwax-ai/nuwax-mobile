@@ -1392,6 +1392,10 @@ async function main() {
     V35: { severity: 'info', source: 'D', title: '官方兼容表蒸汽为 x 的 API / 钩子 / 字段（人工对账，无替代的登记为平台限制）', detect: '人工（doc-vapor-x.mjs --usage 清点）' },
     // —— C 组补：2026-12-08 chat-view 拆分搬移时补出 ——
     V36: { severity: 'info', source: 'C', title: '变体 / 状态规则必须排在基础规则之后（拍平后同优先级靠源序，否则声明静默失效）', detect: '独立脚本（check-compiled-css.mjs 源序复核，命中即失败）' },
+    // —— C 组补：2026-12-09 标准基座回归补出（人工规则，脚本不检测，只登记） ——
+    V37: { severity: 'info', source: 'C', title: '浮层（fixed / z-index 覆盖层）里的 scroll-view 不开原生下拉刷新，改用 touch 事件自己做', detect: '人工' },
+    V38: { severity: 'info', source: 'C', title: 'Android 蒸汽上不直接用 page-container 做弹层（运行时上弹出层时序不稳），弹层一律走 uni-modal-popup', detect: '人工' },
+    V39: { severity: 'info', source: 'C', title: '自绘浮层的面板（要能点的子树根）不挂 CSS transition / animation，也不在它上面改 transform / opacity（再打开点不到、开合几次后不绘制），淡入淡出放蒙层', detect: '人工' },
   };
 
   // docs/ 下的归档样例不参与编译；第三方 uni_modules（非 nuwax-* 前缀）不在改造范围，单列不计入业务

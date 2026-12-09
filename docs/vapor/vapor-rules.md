@@ -59,6 +59,9 @@
 | V34 | `flatten`（拍平）元素不创建独立元素、画在父级上：不能绑事件；`z-index` / `background-image` / `background-clip` / `pointer-events` / `visibility` / `text-decoration` / `lines` / `position: fixed` 不生效；view 带非拍平子元素时 `transform` / `overflow` / `display` / `opacity` 对子元素不生效 → 用了这些的元素不要拍平。**非拍平元素不受限** | D | ✅ | 自动（error，近似） |
 | V35 | 官方兼容表 / 类型注解里「VDOM 可用、蒸汽为 x」的 API、钩子、字段：逐项对账，能换的换（页面 `onShow` 全局钩子 → `uni.onAppRoute`；`onResize` 的 `size` → 回读 `uni.getWindowInfo()`），没有替代的登记为平台限制（鸿蒙蒸汽的 tabBar 动态 API 等） | D | ✅（文档 x ≠ 运行时没有，要拿运行时核实） | 人工（`doc-vapor-x.mjs --usage` 清点） |
 | V36 | 后代 / 复合选择器拍平成单类后优先级从 (0,2,0) 掉到 (0,1,0)，原来靠优先级取胜的状态样式只能靠源序：变体 / 状态规则（`.a--x`、`.a__b--x`、`.a-active`、`xxx-on`）必须排在基础规则之后；hoist `&--x` 不能把子规则放到父规则前面——否则声明静默失效，不报错 | C | ✅（12-08 全仓清出 16 条） | 自动（`check-compiled-css.mjs` 源序复核，error） |
+| V37 | 浮层（`position: fixed` / z-index 覆盖层）里的 `scroll-view` 不开原生下拉刷新：蒸汽 Android 的触摸分发认不出被刷新容器包住的 scroll-view，列表滑不动、点击正常（页面级列表不受影响）→ 关掉 `refresher-enabled`，用列表上的 touch 事件自己做下拉刷新 | C | ✅（12-09 模拟器实证，抽屉已改） | 人工 |
+| V38 | Android 蒸汽上不直接用官方 `page-container` 做弹层：它每次打开才动态创建 fixed 弹出层，5.34 运行时上时序不稳（同一个底部弹层重复打开十次只出来两三次）；弹层一律走 `uni-modal-popup`（蒸汽 Android 分支是自绘覆盖层：常驻挂载的 fixed 全屏层、只切显隐，内容首次打开、层显示出来后再建） | C | ✅（12-09 模拟器实证） | 人工 |
+| V39 | 自绘浮层的面板（浮层里要能点的那棵子树的根）不挂 CSS `transition` / `animation`，也不在它上面改 `transform` / `opacity`：挂了 `transition` 的弹层关掉再打开就点不到，挂 `animation` 的开合几次后面板不再绘制；淡入淡出放在没有交互的蒙层上 | C | ✅（12-09 模拟器对照实证，`uni-modal-popup` 已改） | 人工 |
 
 ---
 
@@ -484,6 +487,36 @@ const data = (event as UniWebViewMessageEvent).detail.data;
 
 「主线同源」的 7 条主线自己也是失效的（单类写法、顺序相同），蒸汽线修了；要不要回流主线由主线自己定（蒸汽改动默认不回流）。这些状态样式此前在蒸汽包上从未生效，实机回归时按 ④ 第 15 条逐个看。
 
+#### V37 浮层里的 scroll-view 不开原生下拉刷新（蒸汽 Android）
+
+**现象**（12-09 标准基座回归，Android 17 模拟器）：首页项目 / 任务抽屉里的列表滑不动，点行展开、左滑关闭、JS 的 `touchstart` / `touchmove` 都正常。
+
+**条件**：`scroll-view` 开着 `refresher-enabled`，并且放在 `position: fixed` / z-index 覆盖层里。两个条件缺一个都没事——同一个包里通讯录、待办、系统消息这些页面级列表都开着下拉刷新，滑动正常；抽屉列表只把 `refresher-enabled` 关掉就能滑。
+
+**原因**：蒸汽 Android 的触摸由页面根节点统一分发（先在 JS 侧做命中测试，再决定要不要转给原生视图）。运行时只把 `nativeView.androidView` 是 `UniNestedScrollView` 的元素当滚动容器；开了原生刷新后 scroll-view 的原生视图被刷新容器包了一层，认不出来，浮层里的手势就不再转给原生。反编译依据和没确认的部分见 `vapor-known-issues.md` H1。
+
+**规约**：浮层里要下拉刷新的列表，Android 蒸汽分支关掉原生刷新（`refresher-enabled` 为 false），用列表自己的 `touchstart` / `touchmove` / `touchend` 判「在顶部 + 单指纵向下拉够距离」，松手后调原来的刷新入口。样板：`components/project-task-drawer/project-task-drawer.uvue` 的 `beginPullTrack` / `movePullTrack` / `endPullTrack`。其它平台的分支照旧用原生下拉刷新。
+
+**检测**：人工。先清点 `grep -rn "refresher-enabled" --include='*.uvue' pages subpackages components`，逐个看这个 scroll-view 是不是在 fixed / z-index 覆盖层或 `page-container` 里。
+
+#### V38 Android 蒸汽上不直接用 page-container 做弹层
+
+**现象**（12-09 标准基座回归，Android 17 模拟器）：`uni-modal-popup` 打开后，面板经常不出来——只有蒙层、或什么都不出，点蒙层关不掉，返回键能关。干净进程里重复打开技能选择弹层 10 次，面板只出来 2 次；首页「+」菜单最轻，基本都能出来。
+
+**原因**：官方 `page-container` 每次打开才动态创建 fixed 的弹出层（先在屏外，隔两帧加类滑进来），5.34 标准基座的 Android 蒸汽运行时上这一步不稳，内容越重越容易丢。业务侧 `open` → `beforeenter` → `enter` → `afterenter` 每次都正常触发，原生视图树里面板子树没挂上或被置成 GONE，没有任何异常日志。细节见 `vapor-known-issues.md` H2。
+
+**规约**：弹层一律用 `components/uni-modal-popup`。它在 `APP-ANDROID && VUE3-VAPOR` 下是自绘覆盖层（常驻挂载的 fixed 全屏层 + 自绘蒙层 + 面板，只有蒙层做淡入淡出），其余平台仍是 `page-container`。新代码不要绕过它直接写 `<page-container>`（现存唯一一处是 `expert-quick-popup` 的 iOS 分支）。要自绘浮层时照项目抽屉 / 这里的做法：层常驻挂载、只切显隐，不要在打开的那一刻才创建 fixed 元素；面板不要挂动画（V39）。
+
+**检测**：人工。`grep -rn "<page-container" --include='*.uvue' pages subpackages components | grep -v components/uni-modal-popup/` 应只剩 `expert-quick-popup` 的 iOS 分支。
+
+#### V39 自绘浮层的面板不挂 transition / animation（蒸汽 Android）
+
+**现象**（12-09 标准基座回归，Android 17 模拟器）：`uni-modal-popup` 换成自绘层之后，面板上只要跑过一次 CSS `transition`，这个弹层关掉再打开就点不到——点面板里的菜单项被当成点了空白；面板上的 `transform` 位移、`opacity` 淡入都一样。换成关键帧 `animation`，再打开能点了，但同一个弹层开合几次后面板不再绘制（视图树里 VISIBLE、位置正确，就是不画），这个实例之后也恢复不了。对照实验表见 `vapor-known-issues.md` H3。
+
+**规约**：浮层里要能点的那棵子树的根节点（面板）不挂 `transition` / `animation`，也不要在它上面改 `transform` / `opacity`。淡入淡出放在没有交互的蒙层上。业务里自己画的浮层只有首页项目 / 任务抽屉（`components/project-task-drawer`）一处，它的面板用行内 `transform` + `transition` 做跟手，目前实测没出问题，动它时要回归「关掉再打开后还能不能点」。
+
+**检测**：人工。`grep -rnE "position: fixed" --include='*.uvue' pages subpackages components` 找出浮层，看它们的面板 / 面板的行内样式上有没有 `transition` / `animation` / `transform`。
+
 ### D 组 · 官方兼容表里「VDOM 可用、蒸汽为 x」
 
 #### V34 flatten 拍平元素限制
@@ -572,7 +605,7 @@ const data = (event as UniWebViewMessageEvent).detail.data;
 
 ## ④ 待验证清单（批量修复前先跑一轮确认）
 
-1. **V08 布尔属性明细**：12-08 已从 5.34 运行时读到 JS 定义组件的默认值（见 V08 小节，与 VDOM 一致）；只剩 scroll-view（原生元素）的 `bounces` / `show-scrollbar` 默认值要实机确认。
+1. **V08 布尔属性明细**：12-08 已从 5.34 运行时读到 JS 定义组件的默认值（见 V08 小节，与 VDOM 一致）。scroll-view（原生元素）的 `bounces` / `show-scrollbar`：12-09 模拟器上看了系统消息页（scroll-view 不带这两个属性）——滚动时出滚动条、停手后自动隐藏，顶部没有回弹位移；只是目检，最终包上没有复看。
 2. **V20 多行 v-if**：5.34 下复验是否已修（官方无修复记录，按规约仍压单行）。
 3. **V21 text 嵌套 text**：5.34 release note 已记修复（`#32539`），复验后可降级该规约；v-for 形态（V21F，业务 5 处分段富文本）没有等价改写，只能靠这次复验。
 4. **V28 livekit 插件 AndroidManifest**：确认 uts 插件自带 manifest 的 activity class 在 vapor 打包链路是否被 `configure_app.py` 覆盖，决定是否纳入修复范围。
@@ -582,12 +615,15 @@ const data = (event as UniWebViewMessageEvent).detail.data;
 8. **鸿蒙 vapor**：本线未做实机验证（历史只做 Android/iOS）；合并引入的 harmony 分支差异需单独验证 V12/V14，平台限制见第 10 条。
 9. **V30 发行包**：资源进 assets 后 www 根变为 `/android_asset/apps/<appid>/www/`，按反编译应同样走透传；打出自定义基座后复验离线 H5。
 10. **鸿蒙蒸汽的平台限制**（V35 对账结论）：tabBar 角标 / 藏底栏 / 切语言文案、`UniElement.focus()` 程序化聚焦、CSS `animation*` / `transition*` 在鸿蒙蒸汽都不支持。要不要让鸿蒙上蒸汽是产品决策；上之前先在鸿蒙蒸汽基座把这几项各验一遍。
-11. **Android 蒸汽 `createEditorContextAsync`**（文档与类型注解标 x，iOS 运行时有实现）：会话输入框主链路，拿自定义蒸汽基座第一时间验；拿不到上下文就改走元素级 `UniEditorElement`。
+11. ✅ **Android 蒸汽 `createEditorContextAsync`**（文档与类型注解标 x，iOS 运行时有实现）：12-09 标准蒸汽基座上会话输入框链路实测正常（发送、草稿、高度联动）。
 12. **slider 改 class 定制后的滑块尺寸**（V07 增补）：`thumb-class` 能否把滑块压到 12 / 14 / 16px，实机目检。
-13. **Android 蒸汽 tabBar `spacing`**（类型注解标 x）：底栏无图标，看文字是否仍垂直居中。
-14. **标准基座跑不了原生插件链路**：voip / livekit / esp / pay 相关验证必须用自定义基座（见 V29 工具链）。标准调试基座不带插件的三方 AAR：12-09 之前登录后会被 `NoClassDefFoundError` 3s 杀进程（voip），HBuilderX 同步重启应用后任意 Activity 一停也必崩（Android 17 没有 `-CC` 伴生类）。现在已按 `vapor-known-issues.md` G1 / G2 做了降级（voip 三个 Telecom 入口探测 + 协程兜底、公式渲染 QuickJS 后端能接住 Error、voip / livekit 的 `ActivityLifecycleCallbacks` 补空覆写；清点用 `scripts/vapor/standard-base-missing-classes.mjs`），自定义基座行为不变。已实测：启动 → 隐私弹窗 → 登录页，回桌面 / 回应用 / 熄屏亮屏三轮不崩。**待验证：登录那一刻的链路**（`adopt` / `initialize` 带有效 token，需要真登录）。标准基座上通话 / 会议 / ESP 配网仍不可用；基座自身还引用着 250 个 `-CC` / `-EL` 类型，走到 androidx.camera 等路径仍会崩。Android 17 的 16KB 镜像会对标准基座弹系统兼容提示，点掉即可。
+13. ✅ **Android 蒸汽 tabBar `spacing`**（类型注解标 x）：12-09 模拟器上底栏文字垂直居中，四个 tab 位置正常。
+14. **标准基座跑不了原生插件链路**：voip / livekit / esp / pay 相关验证必须用自定义基座（见 V29 工具链）。标准调试基座不带插件的三方 AAR：12-09 之前登录后会被 `NoClassDefFoundError` 3s 杀进程（voip），HBuilderX 同步重启应用后任意 Activity 一停也必崩（Android 17 没有 `-CC` 伴生类）。现在已按 `vapor-known-issues.md` G1 / G2 做了降级（voip 三个 Telecom 入口探测 + 协程兜底、公式渲染 QuickJS 后端能接住 Error、voip / livekit 的 `ActivityLifecycleCallbacks` 补空覆写；清点用 `scripts/vapor/standard-base-missing-classes.mjs`），自定义基座行为不变。已实测：启动 → 隐私弹窗 → 登录页，回桌面 / 回应用 / 熄屏亮屏三轮不崩。✅ 12-09 真登录后复验：登录那一刻不再被杀，登录态下 Activity 销毁重建、回桌面拉起、熄屏亮屏、冷启动都正常。标准基座上通话 / 会议 / ESP 配网仍不可用；基座自身还引用着 250 个 `-CC` / `-EL` 类型，走到 androidx.camera 等路径仍会崩。Android 17 的 16KB 镜像会对标准基座弹系统兼容提示，点掉即可。
 15. **V36 修复的状态样式**（此前在蒸汽包上从未生效，12-08 才排到基础规则之后）：AI 会话「回到底部」浮钮显隐与点击、权限卡选中态、终端设备设置的语音播报开关、转写当前段文字颜色、会中静音角标配色、发送中视频小卡尺寸、最后一条消息的下间距——拿到蒸汽基座后逐个目检。
-16. **chat-view 拆分后的门面写法在蒸汽下的响应式**：`<script setup>` 里 `const titleName = chat.session.titleName` 这类「从类实例取出的 ref」在编译产物里走 `_ctx.titleName`（proxyRefs 解包），按 5.34 蒸汽编译器源码判断可用；12-09 蒸汽编译通过，但首屏与输入框绑定在登录后，标准基座上到不了，仍要实机确认。
+16. **chat-view 拆分后的门面写法在蒸汽下的响应式**：`<script setup>` 里 `const titleName = chat.session.titleName` 这类「从类实例取出的 ref」在编译产物里走 `_ctx.titleName`（proxyRefs 解包），按 5.34 蒸汽编译器源码判断可用；✅ 12-09 标准基座上登录后实测：会话页首屏与输入框绑定正常。
+18. **弹层（V38 / V39）**：12-09 中间版本上「+」菜单、技能、专家、连接器、资料库弹层各开关 10 次全过，蒙层点击、面板内点击不误关、弹层内列表滚动正常。**待验证**：最终版（面板不做动画）的首页弹层 ×10、下滑关闭、居中弹窗、左右抽屉——验到一半登录态被同账号互踢下线，只来得及在登录页的语言弹层上验首次打开 / 再打开可点、蒙层可关、连续打开 15 次可见。
+19. **消息列表 / 发现页的下拉入口**：12-09 标准基座上**阻塞**——`NuwaxPullAction: attach failed`，标准基座缺 `com.scwang.smart.refresh.layout.SmartRefreshLayout`，下拉刷新挂不上；要自定义基座才能验。
+
 17. **编译日志里 15 条 `[plugin:uni:app-uvue-css] ERROR`（取值不支持，不挡编译）**：`max-width` / `max-height` / `min-width` 的百分比、`height: 50vh`、`align-items: baseline`、`word-break: break-word`、`max-height: none`，清单见 sync-notes §六。主工作区 VDOM 编译报的是同一批，声明在两代渲染器都被丢弃，属于主线同源；怎么替换（去掉、换 px、换布局）由主线定，蒸汽侧先不改。`check-compiled-css.mjs --values` 只把这类列为参考，不算失败。
 
 ---

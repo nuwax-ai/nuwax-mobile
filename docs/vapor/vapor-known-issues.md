@@ -110,6 +110,10 @@
 6. **幽灵报错行号对不上** → CLI×UI 缓存竞争（A3），以 UI 为准。
 7. **标准基座上一登录 / 一用某功能就 `NoClassDefFoundError` 被 3 秒杀** → 缺三方 AAR（G1），跑 `scripts/vapor/standard-base-missing-classes.mjs`。
 8. **`NoClassDefFoundError: …$-CC` / `…$-EL`，任意 Activity 一停就崩** → Android 17 去掉了脱糖伴生类（G2）。
+9. **浮层里的列表滑不动、点击正常** → 开了原生下拉刷新的 scroll-view（H1）。
+10. **弹层时有时无，只出蒙层或什么都不出，没报错** → Android 蒸汽上直接用了官方 `page-container`（H2），换成 `uni-modal-popup`。
+11. **浮层关掉再打开后里面的东西点不到，或者开合几次后面板不绘制** → 面板上挂了 CSS `transition` / `animation`（H3），去掉。
+12. **「无响应」弹窗反复出现、点击被吃** → 先看是不是出过 ANR 的旧进程（I1），重启应用成新进程。
 
 ---
 
@@ -144,3 +148,56 @@
 - **根因**：匿名对象没有覆写接口的默认方法（`ActivityLifecycleCallbacks` 在 API 29 加了 14 个 `onActivityPre*` / `onActivityPost*`），kotlinc 为它们生成桥接，去调 D8 放在框架命名空间下的伴生类 `…$-CC`。Android 17（API 37）的 `framework.jar` / `core-oj.jar` 里已经没有 `-CC` / `-EL` 类（旧的按 `Comparator$-CC` 调 `sortedBy` 比较器的桥接同理，只是没人回调到它）。
 - **修法**：实现了带默认方法的框架接口的类，把默认方法**全部显式覆写**（空的也写）。已落地：`VoipBridge.appActivityLifecycle`、`MeetingFloatingWindow.lifecycle`（各补 14 个空覆写）。检查办法：清点脚本会把 `-CC` / `-EL` 引用单列出来（加 `--boot <从设备 $BOOTCLASSPATH 拉下来的 jar 目录>` 可核对目标设备）。
 - **遗留**：HBuilderX 5.34 标准基座自己还引用着 250 个 `-CC` / `-EL` 类型（androidx.camera 等），走到那些路径同样会崩，要等 DCloud 换新版编译器重出基座；主线同样是这份插件代码，Android 17 正式版落地前需要同步修。
+
+---
+
+## H. 触摸与滚动（2026-12-09，HBuilderX 5.34 标准蒸汽基座，Android 17 模拟器）
+
+### H1. 浮层里开着原生下拉刷新的 scroll-view 滑不动
+- **症状**：首页项目 / 任务抽屉（`components/project-task-drawer`，`position: fixed` + `z-index: 999` 的覆盖层）里的列表，手指上滑 / 下滑都不动；点行展开、左滑关抽屉、JS 的 `touchstart` / `touchmove` 都正常。
+- **定位**：只把列表上的 `:refresher-enabled` 关掉就能滑，别的不动；同一个包里通讯录、待办、系统消息这些页面级列表都开着下拉刷新，滑动正常。所以条件是「原生下拉刷新 + 浮层」同时成立，单独哪一个都没事。
+- **原因**（反编译标准基座的运行时，加上 jdb 看触摸命中的结果）：蒸汽的触摸由页面根节点统一分发，先在 JS 侧做命中测试，再决定要不要把事件转给原生视图。它只认一种滚动容器：元素的 `nativeView.androidView` 是 `UniNestedScrollView`（`io.dcloud.uniappxv.ui.scrollview.b`）。`refresher-enabled` 打开后，scroll-view 的原生视图外面多一层刷新容器（`io.dcloud.uniappxv.ui.refresh.a`，里面才是滚动视图），运行时就认不出它是 scroll-view。页面级列表里事件照样顺着原生视图树传下去，所以能滑；浮层里不再转给原生，手势落空。浮层里具体卡在哪一步没有逐指令确认，以现象和对照实验为准。
+- **修法**（已落地）：蒸汽 Android 上抽屉列表关掉原生刷新，用列表上已有的 `touchstart` / `touchmove` / `touchend` 自己做「顶部下拉、松手刷新」：列表在顶部（`scrollTop <= 0`）单指下拉，纵向位移到约 140rpx、且横向位移不超过纵向，松手触发 `handleRefresh()`；刷新完成前不重复触发。VDOM、iOS、鸿蒙分支不变。
+- **取舍**：没有原生子刷新的跟手阻尼和刷新动画，下拉时列表不跟着手指走，触发后以 toast「刷新」提示。
+- **没验的**：iOS / 鸿蒙蒸汽没有验证过这个运行时结构；`page-container` 弹层里的列表见 H2。
+
+### H2. `page-container` 弹层时有时无：只出蒙层或什么都不出，点蒙层关不掉
+- **症状**：`uni-modal-popup`（全 App 47 个文件、54 处）打开后面板经常不出来。干净进程里重复「首页输入框 + → 使用／选择技能」10 次，面板只出来 2 次：有的只有 40% 黑蒙层、面板不显示，点蒙层没反应（返回键能关）；有的连蒙层都没有。首页「+」菜单、模型选择也有失败。没有任何异常日志。
+- **现象细节**：在 `uni-modal-popup` 里加日志，`open` → `beforeenter` → `enter` → `afterenter` 每次都按序触发，业务侧状态完全正常。`adb shell dumpsys activity top` 看原生视图树：成功时页面根节点下多出一棵弹出层子树（蒙层 + 面板）；失败时要么只有全屏蒙层、面板子树被置成 GONE（关掉以后还留在树里），要么两个都没挂上。
+- **原因**：官方 `page-container` 在蒸汽上每次 `show` 变 true 才动态创建 fixed 的弹出层，起始态在屏外（`translateY(100%)`），隔两帧再加 `uni-page-container-popup-enter` 类滑进来。5.34 标准基座的 Android 蒸汽运行时上这一步不稳，内容越重越容易丢：首页「+」菜单最轻，基本都能出来；技能选择最重，十次丢八次。丢在运行时哪一步没有查到（JS 侧看不到异常），根治要等 DCloud。
+- **修法**（已落地）：`uni-modal-popup` 在 `APP-ANDROID && VUE3-VAPOR` 下不用 `page-container`，换成自绘覆盖层：
+  - 组件一挂载就建好一个 `position: fixed` 的全屏层，藏着；打开只切显隐。
+  - 蒙层、host、面板这些内容等首次打开、层显示出来之后隔一帧再建（隐藏的层里建出来的节点不一定会显示），之后一直留着，不再销毁。
+  - 只有蒙层做淡入淡出（opacity 过渡）；面板不做任何动画，原因见 H3。
+  - 空白处点击走 host / 层的 `@tap`。原版那块近透明全屏 `tap-mask`（三星上接管 page-container 原生遮罩触摸用的）不保留：自绘层用不着它，而且它是每次打开都重新创建的全屏可点节点，放在 host 外面会盖住整个 host（第一版实测首次打开面板里的东西就点不到）。
+  - `beforeenter` / `enter` / `afterenter` / `beforeleave` / `leave` / `afterleave` / `update-visible` 的时机与原来一致。返回键仍走 `popupBackRegistry`（页面 `onBackPress` 里 `closeTopPopup`），和原来一样：只有接了 `onBackPress` 的页面（`pages/index`、`pages/tab-shell` 等）才会用返回键关弹层。
+- **和 page-container 的差别**：没有滑入滑出动画（蒙层照常淡入淡出）；圆角不走 `round` 属性，由面板自己的样式决定；`custom-style` 不再生效（全仓没有调用方在用）；下滑关闭不跟手，判定偏保守——朝关闭方向、明显压过另一个方向、位移超过 120px 且速度超过 0.3px/ms 才关，面板里的列表不会被普通滚动误关。
+- **实测**（12-09，标准蒸汽基座，emulator-5556）：
+  - 面板还带关键帧动画的中间版本：同一进程里「+」菜单、技能、专家、连接器、资料库弹层各开关 10 次，全部可见、返回后全部消失；点蒙层关闭、点面板内非交互区不关闭、弹层里列表滚动都正常。
+  - 最终版（面板不做动画）：登录页的语言选择弹层上验了首次打开 / 关掉再打开都能点、点蒙层能关、连续打开 15 次都可见。首页那几个弹层在最终版上**还没复验**（验到一半登录态被同账号互踢下线，见 I4）。
+- **清点**：直接用 `<page-container>` 的业务文件只有 `expert-quick-popup` 一处，且在 `#ifdef APP-IOS` 里，Android 蒸汽不受影响。新代码不要在 Android 蒸汽上直接用 `page-container`（规约 V38）。
+
+### H3. 自绘浮层的面板不能挂 CSS `transition` / `animation`
+- **症状**（12-09 标准基座，Android 17 模拟器；改 `uni-modal-popup` 时逐个对照出来的）：
+  1. 面板用 `transition` 做进场位移（`transform: translateY(100%)` → 去掉）：同一个页面上第一次打开时面板里的东西能点，关掉再打开就点不到——点菜单项被当成点了空白，弹层直接关掉。只过渡 `opacity` 也一样：再打开时触摸能进面板，但合不成点击。
+  2. 面板改用关键帧动画（`animation`）做进出：再打开能点了，但首页模型选择弹层开关 5 次后，第 6 次起面板不再绘制——`dumpsys activity top` 里层、蒙层、host、面板都是 VISIBLE、面板位置正确，截图取样蒙层在（整屏亮度 255 → 153），面板区域还是暗的；同一个页面上别的弹层正常；这个实例之后换任何类都恢复不了。
+- **对照实验**（同一个包里用开关切，每项都在新页面实例上验「首次打开 / 关掉再打开，点面板里的菜单项」）：
+
+| 面板的动画写法 | 关掉再打开后点菜单项 |
+|---|---|
+| `transform` 位移 + `transition` | ✗ 触摸落在面板外（只有 host 收到 touchstart） |
+| `opacity` 淡入 + `transition` | ✗ 面板收到 touchstart，点击合不成 |
+| `transform` 位移、不加 `transition` | ✓ |
+| 关键帧 `animation` | ✓ 能点，但开合几次后面板不再绘制（症状 2） |
+| 不做任何动画 | ✓ |
+
+  动画结束后加 1px 外边距逼一次重新布局，救不回来，所以不是布局坐标没刷新。运行时里卡在哪一步没有逐指令确认。
+- **规约**：自绘浮层的面板（浮层里要能点的那棵子树的根）不挂 `transition` / `animation`，也不要在它上面改 `transform` / `opacity`；淡入淡出放在没有交互的蒙层上。`components/project-task-drawer`（首页项目 / 任务抽屉）的面板用行内 `transform: translateX(...)` + `transition` 做跟手，目前实测没出问题（它的 `transform` 一直在、只是数值变），但属于同一类写法，动它的时候要回归「关掉再打开后还能不能点」。
+- **没验的**：iOS / 鸿蒙蒸汽；页面普通元素（不在浮层里）带 `transition` 的节点有没有同样的问题没有测——业务里这类写法很多、日常在用，暂时只当浮层面板的限制。
+
+## I. 标准基座模拟器回归的注意事项（2026-12-09，都是环境问题，不是应用代码）
+
+1. **出过一次 ANR 的进程会反复弹「无响应」**：系统事件日志（`logcat -b events | grep am_anr`）里只有一条，但之后每次点击后约 5 秒都可能再弹一次，并吃掉下一次点击。统计前先看有没有 `am_anr`；有就把应用重启成新进程再测。本次那条 ANR 是宿主机负载高、启动时主线程卡在存储的 `fdatasync` 上造成的。
+2. **`com.google.android.nfc` 崩溃循环**（镜像没有 NFC HAL）：每 3 秒重启一次、刷大量日志，把 logcat 主缓冲区 2 分钟就冲掉，还占 CPU。自己专用的模拟器上可以 `adb root` 后 `pm disable-user --user 0 com.google.android.nfc`（用完 `pm enable com.google.android.nfc` 恢复）。
+3. **宿主机负载高时整机卡顿**：load 到 30–50 时模拟器里 system_server 也掉帧，应用启动会出真的 ANR。HBuilderX 启动也更容易卡在「手机无响应？」，重跑一次同步即可。
+4. **同一个测试账号只能一处登录**：别的会话用同账号在别的包 / 模拟器上登录，会把这边踢下线（启动后事件轮询报 `code=4010`，回到登录页）。并行会话别共用账号，也别往别人的模拟器上装包。

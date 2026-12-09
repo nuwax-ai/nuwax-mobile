@@ -75,7 +75,7 @@ node scripts/voip-native/prepare-device-project.mjs
 # NUWAX_SIGNING_ENV 仅为本机受控配置路径，不把密码写入命令、仓库或日志。
 NUWAX_SIGNING_ENV=/path/to/local-secrets.env bash scripts/voip-native/device/package-android.sh
 
-bash scripts/voip-native/device/fetch-ios-sdk.sh
+bash scripts/packaging/ios/fetch-ios-sdk.sh
 # 需要 Xcode、xcodegen，以及证书私钥和包含目标 iPhone 的开发描述文件。
 NUWAX_SIGNING_ENV=/path/to/local-secrets.env bash scripts/voip-native/device/package-ios.sh
 ```

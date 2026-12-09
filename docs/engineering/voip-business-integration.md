@@ -82,11 +82,11 @@ iOS 完整宿主包含完整业务资源、所有导出 UTS 模块、模块声�
 
 ### HBuilderX 5.34 的 iOS 原生复用
 
-本机 HBuilderX 动态 SPM 编译遇到 Xcode 索引目录参数错误；完整原生工程使用同一份 Swift 源码，并由会议和通话模块共用 CocoaPods 锁定的 LiveKit 版本。需要原生调试包装信息时，先让 HX 生成开发 Swift，再以 `NUWAX_IOS_HX_DEV_NATIVE=1` 执行 `make base-ios-device`。`register-business-ios-cache.mjs` 核对 HX 版本、LiveKit 锁定版本、原生源文件、生成 Swift、构建时序及宿主签名，再登记已构建的缓存，将已通过校验的 HX 原生补丁签名进宿主。`--verify-only` 用于单独校验。
+本机 HBuilderX 动态 SPM 编译遇到 Xcode 索引目录参数错误；完整原生工程使用同一份 Swift 源码，并由会议和通话模块共用 CocoaPods 锁定的 LiveKit 版本。需要原生调试包装信息时，先让 HX 生成开发 Swift，再以 `NUWAX_IOS_HX_DEV_NATIVE=1` 执行 `make base-ios-device`。`scripts/packaging/ios/register-ios-host-cache.mjs` 核对 HX 版本、LiveKit 锁定版本、原生源文件、生成 Swift、构建时序及宿主签名，再登记已构建的缓存，将已通过校验的 HX 原生补丁签名进宿主。`--verify-only` 用于单独校验。
 
 ```bash
 NUWAX_IOS_HX_DEV_NATIVE=1 make base-ios-device
-node scripts/voip-native/register-business-ios-cache.mjs
+node scripts/packaging/ios/register-ios-host-cache.mjs
 ```
 
 开发宿主必须先有一次完整成功的 HBuilderX iOS 编译，再以 `NUWAX_IOS_HX_DEV_NATIVE=1` 重建。缺少 `unpackage/dist/dev/app-ios/app-service.js` 时脚本现在直接报错；不能回退到 `appResource` 导出的发行资源，否则默认服务域名和功能闸门会与开发目标不同。

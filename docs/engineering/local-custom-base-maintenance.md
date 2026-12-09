@@ -28,7 +28,7 @@ nuwax-mobile/                          # Git
 
 nuwax-mobile-offline-sdk/              # 本机统一入口
 ├── README.md
-├── sdk/ios/5.15/…  sdk/android/5.15/…
+├── sdk/ios/<版本>/…  sdk/android/<版本>/…
 ├── work/ios/  work/android/  work/harmony/
 └── archives/*.zip
 ```
@@ -46,7 +46,7 @@ nuwax-mobile-offline-sdk/              # 本机统一入口
 | `NUWAX_OFFLINE_SDK_HOME` | `…/nuwax-mobile-offline-sdk` | 离线目录根 |
 | `NUWAX_SDK_ROOT` | `$HOME/…/sdk` | 官方 SDK |
 | `NUWAX_LOCAL_BASE_ROOT` | `$HOME/…/work` | 工作副本 |
-| `NUWAX_HX_VERSION` | `5.15` | 与 HBuilderX 对齐 |
+| `NUWAX_HX_VERSION` | `custom-base.lock.json` 当前分支的 `sdkVersion`，当前 `5.34` | 与 HBuilderX 同版本；显式 export 可覆盖 |
 | `NUWAX_MAIN_ROOT` | 业务仓根 | 同步 `unpackage/debug` |
 
 兼容旧名：`UNIAPPX_SDK_ROOT`、`IOS_ESP_BUILD_ROOT`、`ANDROID_ESP_WORK` 等仍可覆盖。

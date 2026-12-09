@@ -107,6 +107,12 @@ object VoipBridge {
     private var telecomCleanup: Job? = null
     private var control: CallControlScope? = null
     private var calls: CallsManager? = null
+    /** 宿主没带 core-telecom（HBuilderX 标准调试基座只加载插件自己的 classes.dex）时通话能力整体不可用：
+     *  这时不注册 Telecom，来电走「系统通话不可用」失败路径，不能让 NoClassDefFoundError 冲出协程拖垮宿主应用
+     *  （登录后其余功能照常可用）。自定义基座里这个类一定在，行为不变。 */
+    private val telecomAvailable: Boolean by lazy {
+        runCatching { Class.forName("androidx.core.telecom.CallsManager") }.isSuccess
+    }
     private var room: Room? = null
     private var mediaId = ""
     private var peerReady = false
@@ -966,7 +972,7 @@ object VoipBridge {
         trace(if (business()) "business session accepted" else "development session accepted")
         hidden = activity.get() == null || value.optBoolean("background")
         saveConfig()
-        if (calls == null) {
+        if (calls == null && telecomAvailable) {
             calls = CallsManager(context!!)
             calls!!.registerAppWithTelecom(CallsManager.CAPABILITY_BASELINE or CallsManager.CAPABILITY_SUPPORTS_VIDEO_CALLING)
         }
@@ -1520,6 +1526,11 @@ object VoipBridge {
         val uid = config.optString("userId")
         if (snapshot.optString("callerId") != uid && snapshot.optString("calleeId") != uid) return
         if (snapshot.optString("callerId") == uid && snapshot.optString("callerDeviceId") != config.optString("deviceId")) return
+        // 缺 core-telecom 的宿主接不了系统通话：在碰任何 Telecom / CallAttributes 类之前就按系统不可用失败，避免 Error 冲出协程。
+        if (!telecomAvailable) {
+            emit("error", "code", "CALL_SYSTEM_UNAVAILABLE")
+            return
+        }
         val old = current
         fun rank(state: String) = listOf("ringing", "connecting", "active", "ended").indexOf(state)
         if (rank(snapshot.optString("state")) < 0 || snapshot.optLong("version") < 1) return

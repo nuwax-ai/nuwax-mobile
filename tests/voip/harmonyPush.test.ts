@@ -819,8 +819,61 @@ describe('Harmony system call cold start', () => {
     expect(VoipBridge.current).toBeNull();
   });
 
-  it.each([['audio', 'voice'], ['video', 'video']] as const)(
-    'starts native audio for a background %s system answer and hands it to the call window once', async (mediaType, event) => {
+  it('keeps a background voice answer on native audio after its window opens and backgrounds again', async () => {
+      const mediaType = 'audio', event = 'voice';
+      setup();
+      const authenticated = message();
+      authenticated.body.mediaType = 'audio';
+      vi.mocked(VoipBridge.request).mockResolvedValueOnce(authenticated as any).mockResolvedValueOnce(detail as any)
+        .mockResolvedValue({ wsUrl: 'wss://rtc.example.test', token: 'participant-token' } as any);
+      vi.spyOn(VoipBridge, 'ensurePermissions').mockResolvedValue(true);
+      const nativeStart = vi.fn().mockResolvedValue(undefined);
+      const nativeStop = vi.fn().mockResolvedValue(undefined);
+      VoipBridge.nativeVoiceStart = nativeStart;
+      VoipBridge.nativeVoiceStop = nativeStop;
+      await VoipBridge.incoming(push({ mediaType }));
+      VoipBridge.context = { applicationInfo: { accessTokenId: 1 } } as any;
+      VoipBridge.systemEvent({ callId: systemId, voipCallUiEvent: `answer-${event}` } as any);
+      await vi.waitFor(() => expect(VoipBridge.current?.state).toBe('connecting'));
+      expect(VoipBridge.nativeVoiceCallId).toBe(callId);
+      await vi.waitFor(() => expect(nativeStart).toHaveBeenCalledOnce());
+
+      VoipBridge.mediaForeground = true;
+      VoipBridge.mediaContentLoaded = true;
+      await VoipBridge.resumeNativeMedia();
+      VoipBridge.mediaForeground = false;
+      VoipBridge.mediaForeground = true;
+      await VoipBridge.resumeNativeMedia();
+      expect(VoipBridge.nativeVoiceCallId).toBe(callId);
+      expect(nativeStop).not.toHaveBeenCalled();
+      expect(VoipBridge.commands.some(command => command.includes('"op":"connect"'))).toBe(false);
+    });
+
+  it('starts native audio for a foreground voice answer and retains it in the background', async () => {
+    setup();
+    const authenticated = message();
+    authenticated.body.mediaType = 'audio';
+    vi.mocked(VoipBridge.request).mockResolvedValueOnce(authenticated as any).mockResolvedValueOnce(detail as any)
+      .mockResolvedValue({ wsUrl: 'wss://rtc.example.test', token: 'participant-token' } as any);
+    vi.spyOn(VoipBridge, 'ensurePermissions').mockResolvedValue(true);
+    const nativeStart = vi.fn().mockResolvedValue(undefined);
+    const nativeStop = vi.fn().mockResolvedValue(undefined);
+    VoipBridge.nativeVoiceStart = nativeStart;
+    VoipBridge.nativeVoiceStop = nativeStop;
+    await VoipBridge.incoming(push({ mediaType: 'audio' }));
+    VoipBridge.context = { applicationInfo: { accessTokenId: 1 } } as any;
+    VoipBridge.mediaForeground = true;
+    VoipBridge.mediaContentLoaded = true;
+    await VoipBridge.action('accept', 'audio');
+    await vi.waitFor(() => expect(nativeStart).toHaveBeenCalledOnce());
+    VoipBridge.mediaForeground = false;
+    expect(VoipBridge.nativeVoiceCallId).toBe(callId);
+    expect(nativeStop).not.toHaveBeenCalled();
+    expect(VoipBridge.commands.some(command => command.includes('"op":"connect"'))).toBe(false);
+  });
+
+  it('starts native audio for a background video system answer and hands it to the call window once', async () => {
+      const mediaType = 'video', event = 'video';
       setup();
       const authenticated = message();
       authenticated.body.mediaType = mediaType;
@@ -862,9 +915,8 @@ describe('Harmony system call cold start', () => {
       VoipBridge.mediaEvent(JSON.stringify({ type: 'connected', callId }));
       expect(joined).toHaveBeenCalledOnce();
       expect(VoipBridge.current?.state).toBe('active');
-      expect(permissions.mock.calls).toEqual(mediaType === 'video' ? [['audio'], ['video']] : [['audio']]);
-    },
-  );
+      expect(permissions.mock.calls).toEqual([['audio'], ['video']]);
+    });
 
   it('does not reopen media when a background answer is cancelled during native startup', async () => {
     setup();
@@ -1207,6 +1259,22 @@ describe('PC-aligned business lifecycle', () => {
   const outgoing = () => ({ callId: 'c1', convId: 'chat', version: 1, state: 'ringing',
     callerId: 'alice', callerDeviceId: 'fixture-device', calleeId: 'bob', acceptedDeviceId: '',
     msgId: '', roomName: 'call-c1', mediaType: 'audio', expiresAt: Date.now() + 60000, connectedAt: 0 } as any);
+  it('uses the native owner for an outgoing voice call when available', async () => {
+    setup();
+    const call = outgoing();
+    VoipBridge.current = call;
+    VoipBridge.context = { applicationInfo: { accessTokenId: 1 } } as any;
+    const nativeStart = vi.fn().mockResolvedValue(undefined);
+    VoipBridge.nativeVoiceStart = nativeStart;
+    vi.mocked(VoipBridge.request).mockResolvedValue({ wsUrl: 'wss://rtc.example.test', token: 'participant-token' } as any);
+
+    await VoipBridge.connect(call);
+
+    expect(nativeStart).toHaveBeenCalledExactlyOnceWith(VoipBridge.context, call.callId,
+      'wss://rtc.example.test', 'participant-token', true);
+    expect(VoipBridge.nativeVoiceCallId).toBe(call.callId);
+    expect(VoipBridge.commands.some(command => command.includes('"op":"connect"'))).toBe(false);
+  });
   it('treats a remote participant joining as media-ready for peers that never send the private ready packet', () => {
     setup(); VoipBridge.current = outgoing(); VoipBridge.mediaId = 'c1'; VoipBridge.connected = true;
 

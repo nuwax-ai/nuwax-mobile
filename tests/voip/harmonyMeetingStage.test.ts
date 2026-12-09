@@ -21,6 +21,7 @@ function nativeStage() {
       _event: (generation: number, event: string) => void) => {}),
     stop: vi.fn(async () => {}),
     mute: vi.fn((_muted: boolean) => {}),
+    setRemoteAudioMuted: vi.fn((_muted: boolean) => {}),
   };
   const permissions = {
     checkAccessTokenSync: vi.fn((_token: number, _permission: string) => -1),
@@ -57,6 +58,7 @@ function nativeStage() {
   }
   class MockController {
     onActive = vi.fn();
+    refresh = vi.fn();
     runJavaScript = vi.fn().mockResolvedValue('1');
   }
   const context = vm.createContext({
@@ -416,6 +418,27 @@ describe('Harmony meeting share lease', () => {
 
 
 describe('Harmony meeting background lifecycle', () => {
+  it('keeps remote playback muted when the meeting moves to native audio', async () => {
+    const { session, nativeAudio } = connectedStage();
+    const host = session.host;
+    const id = session.id;
+    nativeAudio.enabled = true;
+    session.control('remoteAudio', true);
+    await settle();
+    expect(host.controller.runJavaScript.mock.lastCall?.[0]).toContain('"type":"remoteAudio"');
+
+    session.setAppForeground(false);
+    await settle();
+    host.postMessage(JSON.stringify({ type: 'handoffComplete', id, left: true }));
+    await settle();
+    expect(nativeAudio.setRemoteAudioMuted).toHaveBeenCalledWith(true);
+    expect(nativeAudio.setRemoteAudioMuted.mock.invocationCallOrder.at(-1)).toBeLessThan(
+      nativeAudio.start.mock.invocationCallOrder[0]);
+
+    session.control('remoteAudio', false);
+    expect(nativeAudio.setRemoteAudioMuted).toHaveBeenLastCalledWith(false);
+  });
+
   it('hands the same meeting seat to native audio in background and restores ArkWeb in foreground', async () => {
     const { session, nativeAudio } = connectedStage();
     const host = session.host;
@@ -448,7 +471,7 @@ describe('Harmony meeting background lifecycle', () => {
     expect(commands.some((command: string) => command.includes('"type":"camera"') && command.includes('"on":true'))).toBe(true);
   });
 
-  it('rolls back to ArkWeb when native audio cannot take over', async () => {
+  it('waits for foreground before restoring ArkWeb after native audio fails in the background', async () => {
     const { session, nativeAudio } = connectedStage();
     const host = session.host;
     const id = session.id;
@@ -462,8 +485,82 @@ describe('Harmony meeting background lifecycle', () => {
     await settle();
     await settle();
     expect(session.controlError).toBe('native_audio');
+    expect(host.controller.runJavaScript.mock.lastCall?.[0]).not.toContain('"type":"connect"');
+    expect(session.isConnected()).toBe(true);
+
+    session.setAppForeground(true);
+    await settle();
     expect(host.controller.runJavaScript.mock.lastCall?.[0]).toContain('"type":"connect"');
     expect(session.isConnected()).toBe(true);
+  });
+
+  it('preserves native meeting audio when ArkWeb exits in the background and reloads it on return', async () => {
+    const { session, nativeAudio } = connectedStage();
+    const host = session.host;
+    const id = session.id;
+    nativeAudio.enabled = true;
+    session.setAppForeground(false);
+    await settle();
+    host.postMessage(JSON.stringify({ type: 'handoffComplete', id, left: true }));
+    await settle();
+    host.controller.runJavaScript.mockClear();
+    nativeAudio.stop.mockClear();
+
+    host.rendererExited();
+    expect(session.isConnected()).toBe(true);
+    expect(nativeAudio.stop).not.toHaveBeenCalled();
+    expect(host.controller.refresh).not.toHaveBeenCalled();
+
+    session.setAppForeground(true);
+    await settle();
+    expect(host.controller.refresh).toHaveBeenCalledOnce();
+    expect(host.controller.runJavaScript).not.toHaveBeenCalled();
+    host.loaded('https://nuwax-meeting.invalid/media.html');
+    await settle();
+    expect(host.controller.runJavaScript.mock.calls.some((call: string[]) =>
+      call[0].includes('"type":"connect"'))).toBe(true);
+  });
+
+  it('keeps the meeting connected when the foreground ArkWeb renderer is recreated', async () => {
+    const { session } = connectedStage();
+    const host = session.host;
+    const id = session.id;
+    host.controller.runJavaScript.mockClear();
+
+    host.rendererExited();
+    expect(session.isConnected()).toBe(true);
+    expect(session.error).toBe('');
+    expect(host.controller.refresh).toHaveBeenCalledOnce();
+
+    host.loaded('https://nuwax-meeting.invalid/media.html');
+    await settle();
+    expect(host.controller.runJavaScript.mock.calls.some((call: string[]) =>
+      call[0].includes('"type":"connect"') && call[0].includes(`"id":${id}`))).toBe(true);
+  });
+
+  it('retries a failed ArkWeb return without ending the meeting', async () => {
+    const { session, nativeAudio, timers } = connectedStage();
+    const host = session.host;
+    const id = session.id;
+    nativeAudio.enabled = true;
+    session.setAppForeground(false);
+    await settle();
+    host.postMessage(JSON.stringify({ type: 'handoffComplete', id, left: true }));
+    await settle();
+    session.setAppForeground(true);
+    await settle();
+    host.controller.runJavaScript.mockClear();
+
+    session.receive({ type: 'error', id, error: 'connect' });
+    expect(session.error).toBe('');
+    expect(session.isConnected()).toBe(true);
+    const retry = [...timers.values()].find(timer => timer.delay === 1500);
+    expect(retry).toBeDefined();
+    retry!.callback();
+    await settle();
+    expect(host.controller.runJavaScript.mock.lastCall?.[0]).toContain('"type":"connect"');
+    session.receive({ type: 'state', id, connection: 'connected' });
+    expect(session.error).toBe('');
   });
 
   it('applies mute directly to the native owner without sending an ArkWeb command', async () => {

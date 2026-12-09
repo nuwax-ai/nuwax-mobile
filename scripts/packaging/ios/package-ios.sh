@@ -25,23 +25,24 @@ fi
 : "${DCLOUD_APPKEY:?Configure DCLOUD_APPKEY in the local signing environment}"
 : "${IOS_DEVELOPMENT_TEAM:?Configure IOS_DEVELOPMENT_TEAM in the local signing environment}"
 : "${IOS_PROVISIONING_PROFILE_UUID:?Configure IOS_PROVISIONING_PROFILE_UUID in the local signing environment}"
-export NUWAX_IOS_VOIP_PUSH_PROVIDER="${NUWAX_IOS_VOIP_PUSH_PROVIDER:-unipush}"
-if [[ "$NUWAX_IOS_VOIP_PUSH_PROVIDER" == unipush ]]; then
+# NUWAX_IOS_VOIP_PUSH_PROVIDER 是改名前的旧名，保留为兼容别名；两个都设时以新名为准。
+export NUWAX_IOS_PUSH_PROVIDER="${NUWAX_IOS_PUSH_PROVIDER:-${NUWAX_IOS_VOIP_PUSH_PROVIDER:-unipush}}"
+if [[ "$NUWAX_IOS_PUSH_PROVIDER" == unipush ]]; then
   : "${NUWAX_IOS_UNIPUSH_CLIENT_IPA:?Set NUWAX_IOS_UNIPUSH_CLIENT_IPA to a trusted base for com.nuwax.app}"
 fi
 if [[ -z "${UNIAPPX_SDK_ROOT:-}" ]]; then
   bash scripts/packaging/ios/fetch-ios-sdk.sh
-  export UNIAPPX_SDK_ROOT="$VOIP_REPO_ROOT/out/voip-native-work/ios-sdk/UniAppX-iOS@5.34"
+  export UNIAPPX_SDK_ROOT="$VOIP_REPO_ROOT/out/ios-sdk/UniAppX-iOS@5.34"
 fi
-export NUWAX_VOIP_BUSINESS_HOST=1
-VOIP_BUILD_DIR="$VOIP_REPO_ROOT/out/voip-business-ios"
+export NUWAX_IOS_FULL_APP_HOST=1
+VOIP_BUILD_DIR="$VOIP_REPO_ROOT/out/ios-host"
 if [[ "${NUWAX_IOS_FORMAL:-0}" == 1 ]]; then
-  VOIP_BUILD_DIR="$VOIP_REPO_ROOT/out/voip-business-production-ios"
+  VOIP_BUILD_DIR="$VOIP_REPO_ROOT/out/ios-host-production"
 elif [[ -n "${NUWAX_IOS_QA_PROJECT:-}" || "${NUWAX_IOS_STANDALONE:-0}" == 1 ]]; then
-  VOIP_BUILD_DIR="$VOIP_REPO_ROOT/out/voip-business-qa-ios"
+  VOIP_BUILD_DIR="$VOIP_REPO_ROOT/out/ios-host-tester"
 fi
 python3 scripts/packaging/ios/prepare-ios.py
-xcodebuild -workspace "$VOIP_BUILD_DIR/VoipBusiness.xcworkspace" -scheme UniAppX -configuration "$VOIP_CONFIGURATION" -destination 'generic/platform=iOS' -derivedDataPath "$VOIP_BUILD_DIR-derived" "CODE_SIGN_IDENTITY=$VOIP_CODE_SIGN_IDENTITY" build
+xcodebuild -workspace "$VOIP_BUILD_DIR/NuwaxApp.xcworkspace" -scheme UniAppX -configuration "$VOIP_CONFIGURATION" -destination 'generic/platform=iOS' -derivedDataPath "$VOIP_BUILD_DIR-derived" "CODE_SIGN_IDENTITY=$VOIP_CODE_SIGN_IDENTITY" build
 VOIP_APP="$VOIP_BUILD_DIR-derived/Build/Products/$VOIP_CONFIGURATION-iphoneos/UniAppX.app"
 if [[ "${NUWAX_IOS_FORMAL:-0}" == 1 ]]; then
   python3 scripts/packaging/ios/embed-ios-broadcast.py "$VOIP_APP"
@@ -53,7 +54,7 @@ else
   codesign --verify --deep --strict "$VOIP_APP"
   python3 scripts/packaging/ios/ios_push_config.py "$VOIP_APP"
 fi
-VOIP_OUT="$VOIP_REPO_ROOT/out/voip-business-packages"
+VOIP_OUT="$VOIP_REPO_ROOT/out/ios-packages"
 mkdir -p "$VOIP_OUT"
 VOIP_STAGE="$(mktemp -d "$VOIP_OUT/.ios-package.XXXXXXXX")"
 trap 'rm -rf "$VOIP_STAGE"' EXIT

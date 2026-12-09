@@ -36,6 +36,22 @@
 - `scripts/ios-broadcast/`：会议屏幕共享扩展的签名准备与验包，`make ios-cloud-release-prepare`。
 - `scripts/voip-native/`：VoIP、会议专用脚本。其中 `device/configure-android.py`、`device/configure_unipush.py`、`device/android_resources.py` 是 Android 打包每次都会调用的宿主配置钩子，由 VoIP 功能维护。
 
-## 名字还没改的地方
+## iOS 的产物目录和开关
 
-iOS 的产物目录（`out/voip-business-*`）、宿主工程名 `VoipBusiness` 和两个环境变量（`NUWAX_VOIP_BUSINESS_HOST`、`NUWAX_IOS_VOIP_PUSH_PROVIDER`）还带着历史叫法。它们打的是完整 App，和 VoIP 无关，改名另行处理。
+`ios/` 下的脚本把宿主工程生成在仓库的 `out/` 下，三种包各用一个目录，编译中间产物在同名加 `-derived` 的目录里：
+
+| | 调试基座（`make base-ios-device`） | 测试包（`make ios-tester`） | 正式包（`NUWAX_IOS_FORMAL=1`） |
+|---|---|---|---|
+| 宿主工程，`NuwaxApp.xcworkspace` | `out/ios-host/` | `out/ios-host-tester/` | `out/ios-host-production/` |
+| 安装包 | `out/ios-packages/iOS_debug-<时间>.ipa`，并复制到 `unpackage/debug/iOS_debug.ipa` | `out/ios-packages/Nuwax-iOS-Test-<时间>.ipa` | `out/ios-packages/Nuwax-iOS-AppStore-<时间>.ipa` |
+
+每种包在 `out/ios-packages/` 下另有一个 `-latest.ipa` 软链指向最新的一份。iOS 离线 SDK 默认下载到 `out/ios-sdk/`；已经设置 `UNIAPPX_SDK_ROOT` 时用它指向的目录。
+
+| 环境变量 | 作用 | 默认值 |
+|---|---|---|
+| `NUWAX_IOS_PUSH_PROVIDER` | 推送通道，`apns` 或 `unipush` | `package-ios.sh` 里是 `unipush`；绕过它直接调 `ios_push_config.py`（VoIP 设备测试包）时是 `apns` |
+| `NUWAX_IOS_FULL_APP_HOST` | `package-ios.sh` 调 `prepare-ios.py` 之前设为 1，生成完整 App 的宿主。不设时生成 VoIP 设备测试宿主，调用方是 `scripts/voip-native/device/package-ios.sh` | 不设 |
+
+这两个变量改名前分别叫 `NUWAX_IOS_VOIP_PUSH_PROVIDER`、`NUWAX_VOIP_BUSINESS_HOST`。旧名仍然可用，两个都设时以新名为准。
+
+QA 变体标识仍然叫 `voip-business-qa`：`scripts/voip-native/prepare-business-qa.mjs` 把它写进 `nuwax-local-qa.json`，`prepare-ios.py` 再写进 Info.plist 的 `NuwaxBuildFlavor`。Android、鸿蒙的 VoIP 专用脚本也按这个值校验，要改得一起改。

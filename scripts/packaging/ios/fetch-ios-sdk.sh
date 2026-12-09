@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 VOIP_REPO_ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
-VOIP_SDK_DIR="$VOIP_REPO_ROOT/out/voip-native-work/ios-sdk"
+VOIP_SDK_DIR="$VOIP_REPO_ROOT/out/ios-sdk"
 mkdir -p "$VOIP_SDK_DIR"
 if [[ -d "$VOIP_SDK_DIR/UniAppX-iOS@5.34/SDK/Libs" ]]; then
   echo "iOS 5.34 SDK already present in isolated work directory"

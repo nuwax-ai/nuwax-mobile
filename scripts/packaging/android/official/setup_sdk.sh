@@ -81,4 +81,4 @@ write_local_properties "$PROJ"
 
 echo "✓ 官方示例工程与 uts-kotlin 插件就绪"
 echo "下一步: python3 $WT_ROOT/scripts/packaging/android/configure_app.py"
-echo "        $WT_ROOT/scripts/packaging/android/inject_all_uts_modules.py"
+echo "        python3 $WT_ROOT/scripts/packaging/android/inject_all_uts_modules.py"

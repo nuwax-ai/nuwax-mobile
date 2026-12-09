@@ -1,12 +1,11 @@
 import { ImRowOffsets, ImRowSlots, ImRowWindow } from "@/utils/im/rowWindow";
 import { appForegroundRevision } from "@/utils/appLifecycle";
-import { applyChatForegroundPressure, canCheckChatPressureRecovery, chatForegroundPressure, observeChatFlush, recoverChatPressureAtLowWater } from "@/utils/im/chatFlushPressure";
+import { canCheckChatPressureRecovery, chatForegroundPressure, observeChatFlush, pauseChatWarmupForHistory, recoverChatPressureAtLowWater } from "@/utils/im/chatFlushPressure";
 import { createImWorkSampler } from "@/utils/diagnostics/imWork";
 import { ChatPerformance } from "@/utils/diagnostics/chatPerformance";
 import { canRecordLocalDiagnosticLogs } from "@/utils/diagnostics/reports";
 import type { RequestResponse } from "@/types/interfaces/request";
 import { computed, nextTick, ref, toRaw, watch } from "vue";
-import { isFileCardAtt } from "@/utils/imFileCard";
 import { ImMsgRow } from "../chat-view-model/message-types";
 import { pictureContentHeight } from "../chat-view-model/picture-layout";
 import { applyAgentStatusToRow, mergeRowAgentDetail, msgRowPosKey, readBool, readNumber, readString } from "../chat-view-model/message-record";
@@ -21,6 +20,7 @@ import { getMyUserIdSync } from "@/utils/imNoticeBar";
 import { setChatLocateLoadingVisible, setChatLocateLoadingInline } from "@/utils/chatLocateLoading.uts";
 import { setChatNewMsgTipCount } from "@/utils/chatNewMsgTip.uts";
 import type { ChatViewRuntime } from "./chat-view-runtime";
+import { ChatHistoryCache } from "./chat-history-cache";
 import { t } from "./chat-text";
 
 const CHAT_MESSAGE_ROW_STYLE = new UTSJSONObject();
@@ -33,7 +33,7 @@ export class ChatWindowEntry {
   key: string;
   index: number;
   message: ImMsgRow | null = null;
-  previewHeight: number = 0;
+  historyPending: boolean = false;
   spacerStyle: UTSJSONObject = CHAT_MESSAGE_ROW_STYLE;
 
   constructor(key: string, index: number) {
@@ -50,9 +50,11 @@ export class ChatWindowView {
 /** 消息列表、历史分页、定位与滚动。 */
 export class ChatTimeline {
   private readonly view: ChatViewRuntime;
+  readonly historyCache: ChatHistoryCache;
 
   constructor(view: ChatViewRuntime) {
     this.view = view;
+    this.historyCache = new ChatHistoryCache(view, this.MSG_PAGE_SIZE);
   }
 
   /** 历史消息单页条数（服务端上限 200，见 im-openapi LimitQueryDefault20）。 */
@@ -83,47 +85,48 @@ export class ChatTimeline {
   readonly chatRowIndices = new Map<string, number>();
   readonly chatRenderWindow = ref<ImRowWindow>(new ImRowWindow(0, 0, 0, 0));
   private readonly chatPlayingVideos = ref<string[]>([]);
-  private readonly chatTextSlots = new ImRowSlots();
-  private readonly chatFormattedTextSlots = new ImRowSlots();
-
-  private readonly chatImageSlots = new ImRowSlots();
-  private readonly chatFileSlots = new ImRowSlots();
+  private readonly chatRowPools = new Map<string, ImRowSlots>();
   private chatWindowMembers = new Map<string, ImMsgRow>();
-  private readonly chatDeferredRows = new Set<string>();
-  private readonly chatDeferredRowsRef = ref<string[]>([]);
-  private chatDetailTimer = 0;
   private chatWindowScrollTimer = 0;
   private chatPressureTimer = 0;
   private chatRowsAdmitted = 0;
-  private readonly historyRenderLimited = ref<boolean>(false);
-  readonly chatRenderProtected = computed<boolean>((): boolean =>
-    this.historyRenderLimited.value || chatForegroundPressure.value);
+  private historyWarmupPaused = false;
+  readonly chatRenderProtected = chatForegroundPressure;
 
+  /** Keep overlapping bindings and only recycle rows with a compatible content tree. */
   private chatRowSlotKind(row: ImMsgRow): string {
-    if (row.status != 1 || row.local || row.revoked || row.replyId.length > 0 || row.cardTitle.length > 0 ||
-        row.mergeItems.length > 0 || row.audioUrl.length > 0 || row.videoUrl.length > 0 || row.voipMediaType.length > 0) return "";
-    if (row.msgType == "image" && row.imageUrl.length > 0 && row.imageAtts.length == 0 && row.linkAtts.length == 0) return "image";
-    if (row.imageUrl.length > 0 || row.imageAtts.length > 0) return "";
-    const isText = row.msgType == "text" || row.msgType == "rich_text";
-    if ((isText || row.msgType == "file") && row.linkAtts.length == 1) {
-      const attachment = row.linkAtts[0];
-      if (isFileCardAtt(attachment.fileName, attachment.url)) return "file";
-    }
-    if (!isText || row.linkAtts.length > 0 || row.bodyText.length == 0) return "";
-    return row.bodyFormatted ? "rich" : "text";
+    if (row.local || row.status != 1 || row.audioUrl.length > 0 || row.videoUrl.length > 0) return "";
+    if (row.msgType == "image" && row.imageUrl.length > 0) return "picture";
+    if (row.imageAtts.length > 0) return row.bodyFormatted ? "rich-pictures" : "pictures";
+    if (row.bodyFormatted) return "rich";
+    if (row.mergeItems.length > 0) return "forward";
+    if (row.cardTitle.length > 0) return "card";
+    if (row.linkAtts.length > 0) return "attachment";
+    if (row.msgType == "system" || row.bodyText.length == 0) return "system";
+    return "text";
   }
 
-  private chatRowCanDefer(row: ImMsgRow, protectedRender: boolean): boolean {
-    if (row.local || row.revoked || row.status != 1 || row.audioUrl.length > 0 ||
-        row.videoUrl.length > 0 || row.msgType == "meeting_invite" || row.cardActions.length > 0 ||
-        row.cardActionUrl.length > 0 || row.linkAtts.length > 1) return false;
-    return row.bodyFormatted || row.imageUrl.length > 0 || row.imageAtts.length > 0 ||
-      row.linkAtts.length > 0 || row.mergeItems.length > 0 || row.cardTitle.length > 0 ||
-      (protectedRender && (row.msgType == "text" || row.msgType == "rich_text"));
+  private assignChatRowSlots(rows: ImMsgRow[], indices: number[]): Map<string, string> {
+    const idsByKind = new Map<string, string[]>();
+    for (let i = 0; i < indices.length; i++) {
+      const row = rows[indices[i]];
+      const kind = this.chatRowSlotKind(row);
+      if (kind.length == 0) continue;
+      const ids = idsByKind.get(kind) ?? [];
+      ids.push(row.msgId);
+      idsByKind.set(kind, ids);
+      if (!this.chatRowPools.has(kind)) this.chatRowPools.set(kind, new ImRowSlots());
+    }
+    const keys = new Map<string, string>();
+    this.chatRowPools.forEach((pool: ImRowSlots, kind: string): void => {
+      const slots = pool.assign(idsByKind.get(kind) ?? []);
+      slots.forEach((slot: number, id: string): void => { keys.set(id, "message-slot:" + kind + ":" + slot); });
+    });
+    return keys;
   }
 
   isChatRowDetailed(msgId: string): boolean {
-    return !this.chatDeferredRows.has(msgId);
+    return this.chatWindowMembers.has(msgId);
   }
 
   private discardChatRichBody(row: ImMsgRow): void {
@@ -135,7 +138,7 @@ export class ChatTimeline {
   }
 
   private scheduleChatPressureCheck(): void {
-    if (this.chatPressureTimer != 0 || !canCheckChatPressureRecovery() || this.historyRenderLimited.value ||
+    if (this.chatPressureTimer != 0 || !canCheckChatPressureRecovery() ||
         !this.view.session.isChatActive()) return;
     this.chatPressureTimer = setTimeout((): void => {
       this.chatPressureTimer = 0;
@@ -146,64 +149,28 @@ export class ChatTimeline {
     }, 2000);
   }
 
-  private scheduleChatDetailRestore(): void {
-    if (this.chatDetailTimer != 0 || this.chatDeferredRows.size == 0 || this.chatScrolling.value ||
-        this.chatRenderProtected.value || !this.view.session.isChatActive()) return;
-    const delay = Math.max(32, CHAT_DETAIL_IDLE_MS - (Date.now() - this.chatLastScrollAt));
-    this.chatDetailTimer = setTimeout((): void => {
-      this.chatDetailTimer = 0;
-      if (this.chatScrolling.value || this.chatRenderProtected.value || !this.view.session.isChatActive()) return;
-      if (Date.now() - this.chatLastScrollAt < CHAT_DETAIL_IDLE_MS) {
-        this.scheduleChatDetailRestore();
-        return;
-      }
-      const batch: string[] = [];
-      this.chatDeferredRows.forEach((msgId: string): void => {
-        if (batch.length < 4) batch.push(msgId);
-      });
-      for (let i = 0; i < batch.length; i++) {
-        const id = batch[i];
-        const row = this.chatWindowMembers.get(id);
-        if (row != null) this.restoreChatRichBody(row);
-        this.chatDeferredRows.delete(id);
-      }
-      const preparedAt = Date.now();
-      this.chatDeferredRowsRef.value = Array.from(this.chatDeferredRows) as string[];
-      this.historyDiagnostics.observeWindowFlush(preparedAt);
-      this.view.media.refreshChatWindowMedia();
-      this.scheduleChatWindowMeasure();
-      this.scheduleChatDetailRestore();
-    }, delay);
-  }
-
-  private retainChatWindow(next: ImRowWindow): void {
+  private retainChatWindow(next: ImRowWindow, active: boolean): void {
     const members = new Map<string, ImMsgRow>();
     const rows = this.messages.value;
     const end = Math.min(next.end, rows.length);
-    if (!this.chatRenderProtected.value && this.view.session.isChatActive()) {
+    if (!this.historyWarmupPaused && active) {
       for (let i = next.start; i < end; i++) {
         const row = rows[i];
-        if (!this.chatWindowMembers.has(row.msgId)) this.chatRowsAdmitted++;
+        if (row.historyReservedHeight <= 0 && !this.chatWindowMembers.has(row.msgId)) this.chatRowsAdmitted++;
       }
       if (rows.length > this.MSG_PAGE_SIZE * 3 && this.chatRowsAdmitted >= CHAT_HISTORY_ROW_ADMISSION_LIMIT) {
-        this.historyRenderLimited.value = true;
-        applyChatForegroundPressure("history_render_budget");
+        this.historyWarmupPaused = true;
+        pauseChatWarmupForHistory();
       }
     }
-    const protectedRender = this.chatRenderProtected.value;
-    const deferNew = !this.isInitialChatWindow() &&
-      (this.chatScrolling.value || Date.now() - this.chatLastScrollAt < CHAT_DETAIL_IDLE_MS);
     for (let i = next.start; i < end; i++) {
       const row = rows[i];
+      if (row.historyReservedHeight > 0) continue;
       members.set(row.msgId, row);
-      if (!this.chatRowCanDefer(row, protectedRender)) this.chatDeferredRows.delete(row.msgId);
-      else if (protectedRender || (deferNew && !this.chatWindowMembers.has(row.msgId))) this.chatDeferredRows.add(row.msgId);
-      if (this.chatDeferredRows.has(row.msgId)) this.discardChatRichBody(row);
-      else this.restoreChatRichBody(row);
+      this.restoreChatRichBody(row);
     }
     this.chatWindowMembers.forEach((row: ImMsgRow, id: string): void => {
       if (!members.has(id)) {
-        this.chatDeferredRows.delete(id);
         this.discardChatRichBody(row);
         this.view.gestures.cancelChatRowPress(id);
         this.view.media.releaseChatWindowRow(row);
@@ -212,7 +179,24 @@ export class ChatTimeline {
       }
     });
     this.chatWindowMembers = members;
-    this.chatDeferredRowsRef.value = Array.from(this.chatDeferredRows) as string[];
+  }
+
+  /** Cached pages replace bodies at the same indices and retain the measured geometry. */
+  applyHistoryRowBodies(changes: Map<number, ImMsgRow>): void {
+    const rows = this.messages.value;
+    const window = this.chatRenderWindow.value;
+    let visibleChanged = false;
+    const startedAt = Date.now();
+    changes.forEach((row: ImMsgRow, index: number): void => {
+      if (index >= rows.length || rows[index].msgId != row.msgId) return;
+      rows[index] = row;
+      if (index >= window.start && index < window.end) visibleChanged = true;
+    });
+    if (!visibleChanged || !this.view.session.isChatActive()) return;
+    this.retainChatWindow(window, true);
+    this.historyDiagnostics.observeWindowFlush(startedAt);
+    if (!this.chatScrolling.value) this.scheduleChatWindowMeasure();
+    this.view.media.refreshChatWindowMedia();
   }
 
   private chatSpacerStyle(from: number, to: number): UTSJSONObject {
@@ -222,68 +206,50 @@ export class ChatTimeline {
     } as UTSJSONObject;
   }
 
+  private appendChatGap(entries: ChatWindowEntry[], from: number, to: number, range: ImRowWindow): void {
+    const start = Math.max(from, Math.min(to, range.start));
+    const end = Math.max(start, Math.min(to, range.end));
+    const stops: number[] = [from, start, end, to];
+    for (let i = 0; i < stops.length - 1; i++) {
+      if (stops[i] >= stops[i + 1]) continue;
+      let key = "gap:" + stops[i];
+      if (i == 0 && from == 0) key = "gap:before";
+      else if (i == 2 && to == this.messages.value.length) key = "gap:after";
+      const entry = new ChatWindowEntry(key, stops[i]);
+      entry.spacerStyle = this.chatSpacerStyle(stops[i], stops[i + 1]);
+      entry.historyPending = i == 1;
+      entries.push(entry);
+    }
+  }
+
   readonly chatRows = computed<ChatWindowView>((): ChatWindowView => {
-    const deferredRows = this.chatDeferredRowsRef.value;
     const rows = this.messages.value;
     const state = new ChatWindowView();
     state.count = rows.length;
     const range = this.chatRenderWindow.value;
     const indices: number[] = [];
-    for (let i = range.start; i < Math.min(range.end, rows.length); i++) indices.push(i);
+    for (let i = range.start; i < Math.min(range.end, rows.length); i++) {
+      if (rows[i].historyReservedHeight <= 0) indices.push(i);
+    }
     // Keep the same keyed node while an inline video is playing outside the window.
     for (let i = 0; i < this.chatPlayingVideos.value.length; i++) {
       const index = this.chatRowIndices.get(this.chatPlayingVideos.value[i]);
       if (index != null && index < rows.length && (index < range.start || index >= range.end)) indices.push(index);
     }
     indices.sort((a: number, b: number): number => a - b);
-    const reusableIds: string[] = [];
-    const formattedIds: string[] = [];
-    const imageIds: string[] = [];
-    const fileIds: string[] = [];
-    for (let i = 0; i < indices.length; i++) {
-      const row = rows[indices[i]];
-      const kind = this.chatRowSlotKind(row);
-      if (kind == "text") reusableIds.push(row.msgId);
-      else if (kind == "rich") formattedIds.push(row.msgId);
-      else if (kind == "image") imageIds.push(row.msgId);
-      else if (kind == "file") fileIds.push(row.msgId);
-    }
-    // The slot is only the view identity. Anchors, geometry and events use the current msgId.
-    const slots = this.chatTextSlots.assign(reusableIds);
-    const formattedSlots = this.chatFormattedTextSlots.assign(formattedIds);
-    const images = this.chatImageSlots.assign(imageIds);
-    const files = this.chatFileSlots.assign(fileIds);
+    const slots = this.assignChatRowSlots(rows, indices);
     let nextIndex = 0;
     for (let i = 0; i < indices.length; i++) {
       const index = indices[i];
-      if (index > nextIndex) {
-        const gap = new ChatWindowEntry(nextIndex == 0 ? "gap:start" : "gap:" + rows[index].msgId, nextIndex);
-        gap.spacerStyle = this.chatSpacerStyle(nextIndex, index);
-        state.entries.push(gap);
-      }
+      if (index > nextIndex) this.appendChatGap(state.entries, nextIndex, index, range);
       const row = rows[index];
-      const slot = slots.get(row.msgId);
-      const richSlot = formattedSlots.get(row.msgId);
-      const imageSlot = images.get(row.msgId);
-      const fileSlot = files.get(row.msgId);
-      let key = "row:" + row.msgId;
-      if (slot != null) key = "text-slot:" + slot;
-      else if (richSlot != null) key = "rich-slot:" + richSlot;
-      else if (imageSlot != null) key = "image-slot:" + imageSlot;
-      else if (fileSlot != null) key = "file-slot:" + fileSlot;
+      const key = slots.get(row.msgId) ?? "row:" + row.msgId;
       const entry = new ChatWindowEntry(key, index);
       entry.message = row;
-      if (deferredRows.includes(row.msgId)) {
-        entry.previewHeight = this.chatRowOffsets.at(index + 1) - this.chatRowOffsets.at(index);
-      }
       state.entries.push(entry);
       nextIndex = index + 1;
     }
-    if (nextIndex < rows.length) {
-      const gap = new ChatWindowEntry("gap:end", nextIndex);
-      gap.spacerStyle = this.chatSpacerStyle(nextIndex, rows.length);
-      state.entries.push(gap);
-    }
+    if (nextIndex < rows.length) this.appendChatGap(state.entries, nextIndex, rows.length, range);
     return state;
   });
   chatWorkStage(): string {
@@ -302,6 +268,7 @@ export class ChatTimeline {
     } else if (event == "hide" || event == "dispose") {
       if (this.chatPressureTimer != 0) clearTimeout(this.chatPressureTimer);
       this.chatPressureTimer = 0;
+      if (event == "dispose") this.historyCache.reset();
     }
     this.chatPerformance.lifecycle(event, stage, this.messages.value.length);
   }
@@ -314,6 +281,12 @@ export class ChatTimeline {
   private chatWindowLayoutTimer = 0;
   private indexedChatRows: ImMsgRow[] | null = null;
   private indexedChatRowCount = 0;
+
+  rememberHistoryRowHeight(index: number, msgId: string): number {
+    const height = this.chatRowOffsets.at(index + 1) - this.chatRowOffsets.at(index);
+    this.chatMeasuredHeights.set(msgId, height);
+    return height;
+  }
 
   private estimateChatRowHeight(row: ImMsgRow, index: number): number {
     const textHeight = 70 + Math.min(450, Math.floor(row.bodyText.length / 24) * 18);
@@ -361,7 +334,7 @@ export class ChatTimeline {
     for (let i = 0; i < entries.length; i++) {
       const entry = entries[i];
       const message = entry.message;
-      if (message == null || entry.previewHeight > 0) continue;
+      if (message == null) continue;
       const msgId = message.msgId;
       if (this.chatRowIndices.get(msgId) != entry.index) continue;
       const node = uni.getElementById("msg-" + msgId);
@@ -399,7 +372,6 @@ export class ChatTimeline {
     }
     const previous = this.chatRenderWindow.value;
     if (!rebuilt && this.chatRowOffsets.coversViewport(previous, offset, this.chatViewport)) {
-      this.scheduleChatDetailRestore();
       return;
     }
     // Keep first-page layout and entry behavior identical to the existing chat.
@@ -407,10 +379,11 @@ export class ChatTimeline {
       ? new ImRowWindow(0, count, 0, 0)
       : this.chatRowOffsets.range(offset, this.chatViewport);
     if (!rebuilt && next.start == previous.start && next.end == previous.end) return;
-    const preparedAt = count > 0 && this.view.session.isChatActive() ? Date.now() : 0;
-    this.retainChatWindow(next);
+    const active = count > 0 && this.view.session.isChatActive();
+    const preparedAt = active ? Date.now() : 0;
+    this.retainChatWindow(next, active);
     this.chatRenderWindow.value = next;
-    this.scheduleChatDetailRestore();
+    if (active) this.historyCache.update(next);
     if (preparedAt > 0) this.historyDiagnostics.observeWindowFlush(preparedAt);
     if (!this.chatScrolling.value) this.scheduleChatWindowMeasure();
     this.view.media.refreshChatWindowMedia();
@@ -432,7 +405,6 @@ export class ChatTimeline {
         this.updateChatWindow(true);
         this.scheduleChatPressureCheck();
       } else {
-        this.scheduleChatDetailRestore();
         this.view.media.refreshChatWindowMedia();
       }
     });
@@ -443,15 +415,14 @@ export class ChatTimeline {
       (window: ChatWindowView | null): void => {
         if (window == null || !this.view.session.isChatCurrent()) return;
         const keys = new Map<string, string>();
-        let previewRows = 0;
         for (let i = 0; i < window.entries.length; i++) {
           const entry = window.entries[i];
           const message = entry.message;
           if (message != null) keys.set(entry.key, message.msgId);
-          if (entry.previewHeight > 0) previewRows += 1;
         }
         this.chatPerformance.window(this.chatWorkStage(), window.count, keys,
-          this.view.media.activeChatImageWorkers(), this.view.media.chatThumbnailCacheSize(), previewRows);
+          this.view.media.activeChatImageWorkers(), this.view.media.chatThumbnailCacheSize(), 0,
+          this.historyCache.measurements(), this.chatRowOffsets.indexAt(Math.max(0, this.chatLastScrollTop - this.chatRowsOrigin)));
       }, { flush: "post" });
 
     // Index a same-length replacement as well as in-place history prepends and pending sends.
@@ -481,14 +452,17 @@ export class ChatTimeline {
     }
   }
 
+  isChatVideoPinned(msgId: string): boolean {
+    return this.chatPlayingVideos.value.includes(msgId);
+  }
+
   resetChatWindow(): void {
+    this.historyCache.reset();
     this.chatMeasuredHeights.clear();
     this.chatWindowMembers.clear();
-    this.chatDeferredRows.clear();
-    this.chatDeferredRowsRef.value = [];
     this.chatPlayingVideos.value = [];
     this.chatRowsAdmitted = 0;
-    this.historyRenderLimited.value = false;
+    this.historyWarmupPaused = false;
   }
 
   shouldPullHistoryFromTop(): boolean {
@@ -971,7 +945,7 @@ export class ChatTimeline {
       }
       this.chatScrolling.value = false;
       this.updateChatWindow();
-      this.scheduleChatDetailRestore();
+      this.historyCache.update(this.chatRenderWindow.value);
       // #ifdef APP-HARMONY
       if (this.view.media.harmonyAvaHeldIds.size > 0) {
         this.view.media.harmonyAvaHeldIds.clear();
@@ -983,6 +957,8 @@ export class ChatTimeline {
       this.scrollMemoSaveTimer = setTimeout((): void => {
         this.scrollMemoSaveTimer = 0;
         this.saveScrollMemo();
+        this.chatPerformance.historyAnchor(this.chatWorkStage(), this.messages.value.length,
+          this.chatRowOffsets.indexAt(Math.max(0, this.chatLastScrollTop - this.chatRowsOrigin)), this.historyCache.measurements());
       }, 340);
     }, delay);
   }
@@ -991,11 +967,9 @@ export class ChatTimeline {
     if (this.chatScrollIdleTimer != 0) clearTimeout(this.chatScrollIdleTimer);
     if (this.scrollMemoSaveTimer != 0) clearTimeout(this.scrollMemoSaveTimer);
     if (this.chatWindowScrollTimer != 0) clearTimeout(this.chatWindowScrollTimer);
-    if (this.chatDetailTimer != 0) clearTimeout(this.chatDetailTimer);
     this.chatScrollIdleTimer = 0;
     this.scrollMemoSaveTimer = 0;
     this.chatWindowScrollTimer = 0;
-    this.chatDetailTimer = 0;
     this.chatScrolling.value = false;
   }
 
@@ -1040,6 +1014,7 @@ export class ChatTimeline {
   mergeSyncedMessages(records: UTSJSONObject[]): boolean {
     this.sampleChatMerge(this.chatWorkStage(), this.messages.value.length, records.length, this.view.session.chatUiTimerCount());
     if (!this.view.session.isChatCurrent()) return false;
+    this.historyCache.rememberRecords(records);
     const rows = this.messages.value.slice();
     const indices = new Map<string, number>();
     const clientIndices = new Map<string, number>();
@@ -1061,7 +1036,9 @@ export class ChatTimeline {
         const previous = rows[index];
         // 撤回不可复活；较旧 HTTP 快照不可覆盖已收到的编辑事件。
         if (previous.revoked && !revoked) continue;
-        if (!previous.local && !(revoked && !previous.revoked) && revision <= previous.revisionAt) {
+        const cold = previous.historyReservedHeight > 0;
+        if (cold && revision < previous.revisionAt) continue;
+        if (!cold && !previous.local && !(revoked && !previous.revoked) && revision <= previous.revisionAt) {
           // 版本守卫挡掉整行替换，但智能体明细是另一条时间线（读路径投影）：单调并入，
           // 旧 HTTP 快照才不会把 3006 帧推来的新状态盖回去
           const agentIncoming = parseAgentStatusDetail(record["agentStatusDetail"]);
@@ -1125,7 +1102,7 @@ export class ChatTimeline {
   }
 
   /** 定位直达取页器（fetchJumpWindow 用）：apiImMessages 封装，非成功码/异常 → null。 */
-  private chatHistoryFetcher(convIdArg: string, beforeSeq: number, limit: number): Promise<UTSJSONObject | null> {
+  chatHistoryFetcher(convIdArg: string, beforeSeq: number, limit: number): Promise<UTSJSONObject | null> {
     return new Promise<UTSJSONObject | null>((resolve) => {
       apiImMessages(convIdArg, beforeSeq, limit).then((res): void => {
         if (apiResCode(res) != SUCCESS_CODE) {
@@ -1152,6 +1129,7 @@ export class ChatTimeline {
   private prependHistoryRecords(records: UTSJSONObject[]): boolean {
     if (!this.view.session.isChatCurrent()) return false;
     if (records.length == 0) return false;
+    this.historyCache.rememberRecords(records);
     const rows = toRaw<ImMsgRow[]>(this.messages.value);
     const existing = new Set<string>();
     for (let i = 0; i < rows.length; i++) existing.add(rows[i].msgId);
@@ -1269,6 +1247,10 @@ export class ChatTimeline {
     // beforeSeq = 当前列表最小 seq（翻页游标，仍取列表首行）；
     // 锚点行=视口内第一条可见行（微信式：守卫保持用户正在看的行，而非列表首行）
     const anchorRow = this.firstVisibleRowKey();
+    if (anchorRow.historyReservedHeight > 0) {
+      this.historyCache.retry();
+      return;
+    }
     const firstKey = anchorRow.msgId;
     const oldestSeq = this.messages.value[0].seq;
     this.entryFollowLatest = false;
@@ -1345,7 +1327,7 @@ export class ChatTimeline {
   findMsgById(msgId: string): ImMsgRow | null {
     const rows = this.messages.value;
     for (let i = 0; i < rows.length; i++) {
-      if (rows[i].msgId == msgId) {
+      if (rows[i].msgId == msgId && rows[i].historyReservedHeight <= 0) {
         return rows[i];
       }
     }

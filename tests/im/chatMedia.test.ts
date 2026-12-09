@@ -84,11 +84,14 @@ it.each(["APP-HARMONY", "APP-ANDROID", "APP-IOS"])("prepares protected chat imag
       msgId: image.msgId, imageUrl: image.imageUrl, senderAvatar: image.senderAvatar,
     });
     vi.spyOn(media, "avatarSrcOf").mockImplementation((row: ImMsgRow) => row.senderAvatar);
-    media.handleHarmonyAvatarLoad(image);
-    expect(media.harmonyAvaLoadedOf(image)).toBe(true);
+    media.handleAvatarLoad(image, "/obsolete-avatar.png");
+    expect(media.avatarLoadedOf("/obsolete-avatar.png")).toBe(false);
+    expect(media.avatarLoadedOf(image.senderAvatar)).toBe(false);
+    media.handleAvatarLoad(image, image.senderAvatar);
+    expect(media.avatarLoadedOf(image.senderAvatar)).toBe(true);
     media.releaseChatWindowRow(image);
     media.harmonyAvaHeldIds.add(rehydrated.msgId);
-    expect(media.harmonyAvaLoadedOf(rehydrated)).toBe(true);
+    expect(media.avatarLoadedOf(rehydrated.senderAvatar)).toBe(true);
     expect(media.harmonyAvaHoldOf(rehydrated)).toBe(false);
     media.view.timeline.messages.value[0] = rehydrated;
     media.resolveRowMedia(rehydrated);

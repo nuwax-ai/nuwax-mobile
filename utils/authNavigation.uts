@@ -2,7 +2,13 @@ import { getCurrentPageFullPath } from "@/utils/common";
 import { isAppWebViewEmbedded } from "@/utils/appWebViewDetect";
 import { showAppEntryLogin } from "@/utils/appEntryState";
 import { mobileLoginDestination } from "@/utils/authIdp";
-import { trackDiagnostic } from "@/utils/diagnostics/index";
+import {
+  AUTH_TRACE_LOGIN_REDIRECT,
+  AUTH_TRACE_LOGIN_REDIRECT_SKIPPED,
+  trackAuthLifecycle,
+  trackDiagnostic,
+} from "@/utils/diagnostics/index";
+import type { DiagnosticDetails } from "@/utils/diagnostics/types";
 
 /** 普通登录页路径（App / H5） */
 export const LOGIN_PAGE_PATH = "/subpackages/pages/login/login";
@@ -102,15 +108,23 @@ function rootLoginReturn(url: string, requestedReturn: string): string {
 /**
  * 去重跳转登录页。
  * @param url 目标登录页地址（可带 redirect 参数）
+ * @param requestedReturn 登录成功后要回跳的地址
+ * @param source 触发来源标记（如 `api` 表示接口统一请求层踢登录），只进日志的 via 字段
  * @returns 是否真正发起了跳转
  */
-export function redirectToLoginOnce(url: string = LOGIN_PAGE_PATH, requestedReturn: string = ""): boolean {
+export function redirectToLoginOnce(url: string = LOGIN_PAGE_PATH, requestedReturn: string = "", source: string = ""): boolean {
+  // 来源是代码里的固定字面量，白名单校验兜底防止误传用户数据。
+  const traceFields = /^[a-z][a-z0-9_]{0,20}$/.test(source) ? `via=${source}` : "";
   // #ifdef H5 || WEB
   if (canRequestNativeLogin()) {
     const now = Date.now();
-    if (loginRedirecting && now - lastLoginRedirectAt < LOGIN_REDIRECT_DEDUPE_MS) return false;
+    if (loginRedirecting && now - lastLoginRedirectAt < LOGIN_REDIRECT_DEDUPE_MS) {
+      trackAuthLifecycle(AUTH_TRACE_LOGIN_REDIRECT_SKIPPED, 2, traceFields);
+      return false;
+    }
     loginRedirecting = true;
     lastLoginRedirectAt = now;
+    trackAuthLifecycle(AUTH_TRACE_LOGIN_REDIRECT, 3, traceFields);
     requestNativeLogin();
     return true;
   }
@@ -120,16 +134,20 @@ export function redirectToLoginOnce(url: string = LOGIN_PAGE_PATH, requestedRetu
       url.split("?")[0] == LOGIN_PAGE_PATH &&
       showAppEntryLogin(rootLoginReturn(url, requestedReturn))) {
     loginRedirecting = false;
+    trackAuthLifecycle(AUTH_TRACE_LOGIN_REDIRECT, 2, traceFields);
     trackDiagnostic("auth.login.opened_in_shell");
     return true;
   }
   // #endif
   if (isOnLoginPage()) {
     loginRedirecting = false;
+    // 已在登录页仍被要求跳登录：说明还有接口在返回鉴权码，需要结合上方 auth.exit.* 定位来源。
+    trackAuthLifecycle(AUTH_TRACE_LOGIN_REDIRECT_SKIPPED, 1, traceFields);
     return false;
   }
   const now = Date.now();
   if (loginRedirecting && now - lastLoginRedirectAt < LOGIN_REDIRECT_DEDUPE_MS) {
+    trackAuthLifecycle(AUTH_TRACE_LOGIN_REDIRECT_SKIPPED, 2, traceFields);
     return false;
   }
   loginRedirecting = true;
@@ -139,6 +157,7 @@ export function redirectToLoginOnce(url: string = LOGIN_PAGE_PATH, requestedRetu
   const currentReturn = requestedReturn.length > 0 ? requestedReturn : getCurrentPageFullPath();
   loginUrl = mobileLoginDestination(url, currentReturn, window.location.origin);
   // #endif
+  trackAuthLifecycle(AUTH_TRACE_LOGIN_REDIRECT, 1, traceFields);
   uni.reLaunch({
     url: loginUrl,
     success: () => { trackDiagnostic("auth.login.relaunch_succeeded"); },
@@ -171,7 +190,8 @@ export function goToLogin(reLaunch: boolean = false): void {
     ? LOGIN_PAGE_PATH
     : LOGIN_PAGE_PATH + "?redirect=" + encodeURIComponent(currentUrl);
 
-  trackDiagnostic("auth.login.requested_by_page");
+  // status: 1=reLaunch（清栈整页跳转，会销毁当前页面） 2=navigateTo（保留当前页面）
+  trackDiagnostic("auth.login.requested_by_page", { status: reLaunch ? 1 : 2 } as DiagnosticDetails);
   if (reLaunch) {
     // #ifdef APP
     redirectToLoginOnce(targetUrl);

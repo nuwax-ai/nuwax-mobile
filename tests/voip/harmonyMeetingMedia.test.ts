@@ -175,6 +175,27 @@ describe('Harmony LiveKit room', () => {
     expect(render).toHaveBeenLastCalledWith(expect.any(Array), undefined, expect.any(Array), undefined, false);
   });
 
+  it('restores remote mute before playback on a new ArkWeb connection', async () => {
+    const render = vi.fn();
+    const media = createMeetingMedia(vi.fn(), render);
+    media.dispatch({ id: 1, type: 'connect', url: 'wss://room.test', token: 'room-token', remoteAudioMuted: true });
+    await waitForOperations();
+    expect(render).toHaveBeenLastCalledWith(expect.any(Array), undefined, expect.any(Array), undefined, true);
+  });
+
+  it('waits for the previous room to leave before reconnecting the same identity', async () => {
+    const { media, room } = connection();
+    await waitForOperations();
+    let release!: () => void;
+    room.disconnect.mockImplementationOnce(() => new Promise<void>(resolve => { release = resolve; }));
+    media.dispatch({ id: 2, type: 'connect', url: 'wss://room.test', token: 'room-token' });
+    const next = rooms.at(-1)!;
+    expect(next.connect).not.toHaveBeenCalled();
+    release();
+    await waitForOperations();
+    expect(next.connect).toHaveBeenCalledOnce();
+  });
+
   it('checks microphone and camera publication rights before opening local tracks', async () => {
     const { media, room, post } = connection();
     await waitForOperations();

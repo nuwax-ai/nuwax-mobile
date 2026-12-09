@@ -96,6 +96,15 @@ beforeEach(() => {
 });
 
 describe('Harmony native voice hangup', () => {
+  it('fails startup when the background VoIP task is denied', async () => {
+    const acquire = vi.spyOn(EntryVoipBackgroundTask, 'acquire').mockResolvedValueOnce(false);
+    try {
+      await expect(startCall()).rejects.toThrow('CALL_NATIVE_AUDIO_BACKGROUND_DENIED');
+      expect(HarmonyNativeVoice.current).toBeNull();
+      expect(kits.createCapturer).not.toHaveBeenCalled();
+    } finally { acquire.mockRestore(); }
+  });
+
   it('marks an answered call ready after publishing local audio even when remote audio is silent', async () => {
     kits.rtcStatus.mockImplementation((_handle, field) => field === 0 || field === 2 ? 1 : 0);
     await startCall();

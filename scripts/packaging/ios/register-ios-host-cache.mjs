@@ -60,14 +60,14 @@ const exec = (cmd, args, options = {}) => {
   if (res.status !== 0) throw Error(`${cmd} failed: ${res.stderr?.slice(0, 200)}`);
   return res.stdout;
 };
-await mkdir(`${root}/out/voip-hx`, { recursive: true });
+await mkdir(`${root}/out/ios-hx`, { recursive: true });
 if (frames.length) {
   for (const file of frames) {
     await stat(`${app}/Frameworks/${file}`);
     const deps = exec('otool', ['-L', `${patches}/${file}/${file.slice(0, -10)}`]);
     for (const match of deps.matchAll(/@rpath\/([^/]+)\.framework\//g)) await stat(`${app}/Frameworks/${match[1]}.framework`);
   }
-  const prefix = `${root}/out/voip-hx/host-public-cert-`;
+  const prefix = `${root}/out/ios-hx/host-public-cert-`;
   exec('codesign', ['-d', `--extract-certificates=${prefix}`, app]);
   const identity = createHash('sha1').update(await readFile(prefix + '0')).digest('hex').toUpperCase();
   for (const file of frames) {
@@ -94,9 +94,9 @@ await cp(`${cacheDir}/app-ios/uts`, `${root}/unpackage/cache/uts_custom_ios/app-
 for (const file of await readdir(patches).catch(() => [])) {
   if (file.endsWith('.framework')) await stat(`${app}/Frameworks/${file}`);
 }
-await mkdir(`${root}/out/voip-hx`, { recursive: true });
-await rename(patches, `${root}/out/voip-hx/absorbed-native-patches-${Date.now()}`).catch(e => { if (e.code !== 'ENOENT') throw e; });
-const stage = `${root}/out/voip-hx/ipa-stage`;
+await mkdir(`${root}/out/ios-hx`, { recursive: true });
+await rename(patches, `${root}/out/ios-hx/absorbed-native-patches-${Date.now()}`).catch(e => { if (e.code !== 'ENOENT') throw e; });
+const stage = `${root}/out/ios-hx/ipa-stage`;
 await rm(stage, { recursive: true, force: true });
 await mkdir(`${stage}/Payload`, { recursive: true });
 await cp(app, `${stage}/Payload/UniAppX.app`, { recursive: true, dereference: false });

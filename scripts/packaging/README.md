@@ -24,7 +24,7 @@
   - `fetch-ios-sdk.sh`：从 DCloud 官方地址下载 iOS 离线 SDK。
   - `embed-ios-broadcast.py`、`ios_push_config.py`：嵌入屏幕共享扩展并重签；签名与推送配置，以及上架前的审核校验。
   - `verify-ios-tester.py`：tester 出包后逐文件核对资源和原生源码。
-  - `register-ios-host-cache.mjs`：`NUWAX_IOS_HX_DEV_NATIVE=1` 流程里登记原生宿主缓存。
+  - `register-ios-host-cache.mjs`：`NUWAX_IOS_HX_DEV_NATIVE=1` 流程里登记原生宿主缓存；从宿主里提取的签名证书、并进宿主的原生补丁转存到 `out/ios-hx/`。
   - `install-nuwax-ios.sh`：用 devicectl 安装并回读版本。
 
 ## 相关脚本还在别处

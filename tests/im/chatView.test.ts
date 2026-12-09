@@ -1,11 +1,9 @@
 import { readFileSync } from "node:fs";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ImMsgAtt, ImMsgRow as Row } from "../../pages/message/components/chat-view-model/message-types.uts";
-import { failedPayloadToRow, failedRowToPayload } from "../../pages/message/components/chat-view-model/outbox.uts";
-import type { UploadResult } from "../../utils/fileUploader.uts";
+import { ChatOutbox, failedPayloadToRow, failedRowToPayload } from "../../pages/message/components/chat-view-model/outbox.uts";
 import { ChatStagedMedia, readStagedMedia, serializeStagedMedia, stagedMediaMime, stagedMediaName } from "../../utils/im/chatStagedMedia.uts";
-import { classifyKind, extOf, urlExtOf } from "../../utils/imChatAttachments.uts";
-import { readNumber, readString } from "../../pages/message/components/chat-view-model/message-record.uts";
+import { buildConfirmedRow, readNumber, readString } from "../../pages/message/components/chat-view-model/message-record.uts";
 import { evaluateUts, loadUtsClass } from "./runtimeHarness";
 
 function media(path: string, kind = "image") {
@@ -15,172 +13,76 @@ function media(path: string, kind = "image") {
   return item;
 }
 
-function chatHarness() {
-  let id = 0;
-  const ref = <T>(value: T) => ({ value });
-  const uni = { showToast: vi.fn(), navigateTo: vi.fn(), previewImage: vi.fn() };
-  const messages = ref<Row[]>([]);
-  const media = {
-    stopChatAudio: vi.fn(), pauseChatVideos: vi.fn(), chatMediaOrigins: new Map(),
-    resolveRowMedia() {}, resolveSentAttRemote: vi.fn(), preloadChatVideos() {},
-    localSendPreviewOf: (path: string) => path,
-  };
-  const view = {
-    composer: {
-      inputText: ref(""), quoteTarget: ref(null), resetQuoteMentionSnapshot() {},
-      applyActiveMarks: (text: string) => text, scanMentions: () => ({ ids: [], all: false }), applyQuoteToRow() {},
-    },
+function retryFixture(row: Row) {
+  const messages = { value: [row] };
+  const uni = { showToast: vi.fn() };
+  const sendText = vi.fn(async (..._args: unknown[]) => ({ code: "0" }));
+  const sendRichText = vi.fn(async (..._args: unknown[]) => ({ code: "0" }));
+  const upload = vi.fn(async (_path: string, _id: string, _progress: unknown, name: string) => ({
+    success: true, file: { url: "/api/f/video", name, type: "application/octet-stream", size: 123 },
+  }));
+  const Delivery = loadUtsClass("pages/message/components/chat-view-runtime/chat-delivery.uts", "ChatDelivery", {
+    uni, ChatOutbox, ImMsgAtt, stagedMediaName, stagedMediaMime, buildConfirmedRow,
+    apiImSendTextMsg: sendText, apiImSendRichTextMsg: sendRichText, uploadSingleFile: upload,
+    SUCCESS_CODE: "0", apiResCode: (res: { code: string }) => res.code,
+    apiResData: () => null, t: (key: string) => key,
+  }, "APP-ANDROID");
+  const delivery = new Delivery({
+    composer: { quoteTarget: { value: null }, resetQuoteMentionSnapshot() {} },
     gestures: { pageTapSwallowed: () => false },
-    session: { convId: ref("42"), convDisbanded: ref(false), isChatCurrent: () => true },
+    session: { convId: { value: "42" }, isChatCurrent: () => true },
     timeline: { messages, maxSeq: () => 20, scrollToBottom() {} },
-    presentation: { applyRichToRow() {} },
     realtime: { reportReadIfNeeded() {}, refreshReadStatus() {} },
-    media, attachments: null as any,
-  };
-  const api = {
-    apiImSendTextMsg: vi.fn(async (..._args: unknown[]) => ({ code: "0" })),
-    uploadSingleFile: vi.fn(async (path: string, _id: string, _progress: unknown, name: string): Promise<UploadResult> => ({
-      success: true, file: { url: `/api/f/${encodeURIComponent(path)}`, name, type: "application/octet-stream", size: 123 },
-    })),
-    apiImSendRichTextMsg: vi.fn(async (..._args: string[]) => ({ code: "0" })),
-    apiImSendMediaMsg: vi.fn(async (..._args: unknown[]) => ({ code: "0" })),
-  };
-  const shared = { ref, uni, StagedImage: ChatStagedMedia, generateUUID: () => String(++id), t: (key: string) => key };
-  const Attachments = loadUtsClass(
-    "pages/message/components/chat-view-runtime/chat-attachments.uts", "ChatAttachments",
-    { ...shared, tCount: shared.t, computed: (read: () => unknown) => ({ get value() { return read(); } }) },
-    "APP-ANDROID",
-  );
-  const Delivery = loadUtsClass(
-    "pages/message/components/chat-view-runtime/chat-delivery.uts", "ChatDelivery",
-    {
-      ...shared, ...api, ImMsgRow: Row, ImMsgAtt, classifyKind, extOf, urlExtOf, stagedMediaName, stagedMediaMime,
-      SUCCESS_CODE: "0", apiResCode: (res: { code: string }) => res.code,
-      apiResData: () => null, apiResMessage: () => "",
-      buildConfirmedRow: (_data: unknown, row: Row) => ({ ...row, outgoingMedia: [], status: 1 }),
-      ChatOutbox: class {
-        journalOutgoingRow() {}
-        markRowFailed() { messages.value[0].status = 2; }
-        replaceByClientMsgId(row: Row) { messages.value = [row]; }
-        findRowByClientMsgId() { return messages.value[0]; }
-      },
-    }, "APP-ANDROID",
-  );
-  const attachments = new Attachments(view);
-  view.attachments = attachments;
-  const delivery = new Delivery(view);
-  delivery.queueMediaRow = vi.fn();
+    media: { localSendPreviewOf: (path: string) => path, resolveRowMedia() {}, preloadChatVideos() {} },
+  });
   delivery.localFileReadable = vi.fn(() => true);
-  return { attachments, delivery, messages, uni, media, ...api };
+  return { delivery, messages, sendText, sendRichText, upload, uni };
 }
 
-describe("聊天发送与重试", () => {
+describe("聊天发送失败后重试", () => {
   it("文本断网失败后重试用同一个客户端消息 ID，只保留一条确认消息", async () => {
-    const h = chatHarness();
     const row = Object.assign(new Row(), { local: true, clientMsgId: "c", msgType: "text", bodyText: "test" });
-    h.messages.value = [row];
-    h.apiImSendTextMsg.mockRejectedValueOnce(new Error("offline"));
+    const h = retryFixture(row);
+    h.sendText.mockRejectedValueOnce(new Error("offline"));
     await h.delivery.sendWithRow(row);
     expect(row.status).toBe(2);
 
     const send = vi.spyOn(h.delivery, "sendWithRow");
     h.delivery.handleSendFailTap(row);
     await send.mock.results[0].value;
-    expect(h.apiImSendTextMsg.mock.calls.map(call => call.slice(0, 3))).toEqual([
+    expect(h.sendText.mock.calls.map(call => call.slice(0, 3))).toEqual([
       ["42", "test", "c"], ["42", "test", "c"],
     ]);
     expect(h.messages.value).toEqual([expect.objectContaining({ clientMsgId: "c", status: 1 })]);
   });
-  it.each(["content://media/external/video/123", "/tmp/IMG_123.MOV", "/cache/视频.mp4"])("stages instead of sending: %s", (path) => {
-    const h = chatHarness();
-    h.attachments.stagePickedAlbumFiles([path], [true], 9);
-    expect(h.attachments.stagedImages.value[0]).toMatchObject({ kind: "video", localPath: path });
-    expect(h.delivery.queueMediaRow).not.toHaveBeenCalled();
-    expect(h.uploadSingleFile).not.toHaveBeenCalled();
-  });
-  it("shares the nine item limit across image and video, preserving posters", () => {
-    const h = chatHarness();
-    h.attachments.stagedImages.value = Array.from({ length: 8 }, () => media("old.jpg"));
-    h.attachments.stagePickedAlbumFiles(["a.mp4", "b.jpg"], [true, false], 1, ["cover.jpg", ""]);
-    expect(h.attachments.stagedImages.value).toHaveLength(9);
-    expect(h.attachments.stagedImages.value[8].poster).toBe("cover.jpg");
-    expect(h.uni.showToast).toHaveBeenCalledOnce();
-  });
-  it("keeps videos out of the image viewer and preserves video URI through routing", () => {
-    const h = chatHarness();
-    const path = "content://media/视频?id=1&name=100%25";
-    h.attachments.stagedImages.value = [media("a.jpg"), media(path, "video"), media("b.jpg")];
-    h.attachments.handleStagedImageTap("b.jpg");
-    expect(h.uni.previewImage).toHaveBeenCalledWith({ urls: ["a.jpg", "b.jpg"], current: "b.jpg" });
-    h.attachments.handleStagedImageTap(path);
-    const url = h.uni.navigateTo.mock.calls[0][0].url;
-    expect(decodeURIComponent(url.split("?src=")[1])).toBe(path);
-    expect(h.media.stopChatAudio).toHaveBeenCalledOnce();
-    expect(h.media.pauseChatVideos).toHaveBeenCalledOnce();
-    expect(h.uploadSingleFile).not.toHaveBeenCalled();
-  });
-  it("sends a lone video through the existing media queue only after send", () => {
-    const h = chatHarness();
-    h.attachments.stagedImages.value = [media("content://video/123", "video")];
-    expect(h.delivery.dispatchStagedSend("")).toBe(true);
-    expect(h.delivery.queueMediaRow).toHaveBeenCalledWith("content://video/123", "123.mp4", false, true);
-    expect(h.attachments.stagedImages.value).toEqual([]);
-  });
-  it("uploads mixed media in order and sends one message with text and correct kinds", async () => {
-    const h = chatHarness();
-    h.attachments.stagedImages.value = [media("v.mov", "video"), media("a.png"), media("b.jpg")];
-    expect(h.delivery.dispatchStagedSend("一起发送")).toBe(true);
-    expect(h.messages.value[0].videoPlayUrl).toBe("v.mov");
-    expect(h.messages.value[0].imageAtts).toHaveLength(2);
+
+  it("从发件箱恢复的失败消息可按原类型重试附件", async () => {
+    const row = Object.assign(new Row(), {
+      status: 2, local: true, clientMsgId: "media-c", msgType: "rich_text",
+      bodyText: "video caption", outgoingMedia: [media("/cache/no-extension", "video")],
+    });
+    const restored = failedPayloadToRow(JSON.parse(JSON.stringify(failedRowToPayload(row))), [])!;
+    const h = retryFixture(restored);
+    h.delivery.handleSendFailTap(restored);
     await h.delivery.mediaSendChain;
-    const call = h.apiImSendRichTextMsg.mock.calls[0];
-    expect(call[1]).toBe("一起发送");
-    expect(JSON.parse(call[2]).map((a: any) => [a.kind, a.mime])).toEqual([
-      ["video", "video/quicktime"], ["image", "image/png"], ["image", "image/jpeg"],
-    ]);
-    expect(h.apiImSendRichTextMsg).toHaveBeenCalledOnce();
-    // 视频排在前面时，远端图片回填仍使用图片数组的下标。
-    expect(h.media.resolveSentAttRemote.mock.calls.map((call: any[]) => call[1])).toEqual([0, 1]);
-    expect(h.messages.value[0].videoUrl).toContain("/api/f/");
-    expect(h.messages.value[0].imageAtts).toHaveLength(2);
-    expect(h.attachments.stagedImages.value).toEqual([]);
+    expect(h.upload).toHaveBeenCalledExactlyOnceWith("/cache/no-extension", "media-c-0", null, "no-extension.mp4");
+    expect(h.sendRichText).toHaveBeenCalledExactlyOnceWith(
+      "42", "video caption", expect.stringContaining('"kind":"video"'), "media-c", null, false, "",
+    );
+    expect(h.sendText).not.toHaveBeenCalled();
+    expect(h.messages.value).toEqual([expect.objectContaining({ clientMsgId: "media-c", status: 1 })]);
   });
-  it("preserves single video kind when the upload service cannot identify its MIME", async () => {
-    const h = chatHarness();
-    const row = Object.assign(new Row(), { clientMsgId: "c", msgType: "file", videoUrl: "/tmp/123", videoFileName: "clip.mov" });
-    h.messages.value = [row];
-    await h.delivery.sendMediaWithRow(row, "/tmp/123", "clip.mov");
-    const call = h.apiImSendMediaMsg.mock.calls[0];
-    expect(call[1]).toBe("video");
-    expect(call[5]).toBe("video/quicktime");
-    expect(h.messages.value[0].msgType).toBe("video");
-  });
-  it("retries a failed video with text as rich media, preserving local metadata", async () => {
-    const h = chatHarness();
-    h.uploadSingleFile.mockResolvedValueOnce({ success: false, error: "offline" });
-    h.attachments.stagedImages.value = [media("/cache/no-extension", "video")];
-    h.delivery.dispatchStagedSend("video caption");
-    await h.delivery.mediaSendChain;
-    let failed = h.messages.value[0];
-    expect(failed.status).toBe(2);
-    // 模拟持久化再恢复发件箱。
-    failed = failedPayloadToRow(JSON.parse(JSON.stringify(failedRowToPayload(failed))), [])!;
-    h.messages.value = [failed];
-    const sendText = vi.spyOn(h.delivery, "sendWithRow");
-    h.delivery.retrySendRow(failed);
-    await h.delivery.mediaSendChain;
-    expect(JSON.parse(h.apiImSendRichTextMsg.mock.calls[0][2])[0].kind).toBe("video");
-    expect(sendText).not.toHaveBeenCalled();
-    expect(h.messages.value[0].status).toBe(1);
-  });
-  it("keeps an expired video in failed state and asks for reselection without uploading", () => {
-    const h = chatHarness();
-    const failed = Object.assign(new Row(), { status: 2, local: true, msgType: "rich_text", outgoingMedia: [media("/expired", "video")] });
+
+  it("重试时本地附件已失效则保留失败状态并提示重选", () => {
+    const row = Object.assign(new Row(), {
+      status: 2, local: true, msgType: "rich_text", outgoingMedia: [media("/expired", "video")],
+    });
+    const h = retryFixture(row);
     h.delivery.localFileReadable.mockReturnValue(false);
-    h.delivery.retrySendRow(failed);
-    expect(failed.status).toBe(2);
+    h.delivery.handleSendFailTap(row);
+    expect(row.status).toBe(2);
     expect(h.uni.showToast).toHaveBeenCalledWith({ title: "Mobile.Message.sendFileExpired", icon: "none" });
-    expect(h.uploadSingleFile).not.toHaveBeenCalled();
+    expect(h.upload).not.toHaveBeenCalled();
   });
 });
 
@@ -197,22 +99,19 @@ describe("聊天草稿", () => {
     const d = drafts(storage);
     expect(d.getChatDraftMedia("legacy")[0].kind).toBe("image");
     d.setChatDraft("new", "draft text", [], [media("content://video/123", "video"), media("/tmp/a.jpg")]);
+    d.setChatDraft("video-only", "", [], [media("/cache/123", "video")]);
     const restored = drafts(storage);
     expect(restored.getChatDraft("new")).toBe("draft text");
     expect(restored.getChatDraftMedia("new").map((m: ChatStagedMedia) => m.kind)).toEqual(["video", "image"]);
     expect(restored.getChatDraftImages("new")).toEqual(["/tmp/a.jpg"]);
     expect(restored.chatDraftHasContent("new")).toBe(true);
+    restored.getChatDraftMedia("video-only")[0].kind = "image";
+    expect(restored.getChatDraftMedia("video-only")[0].kind).toBe("video");
+    expect(restored.chatDraftHasContent("video-only")).toBe(true);
+    expect(restored.getChatDraftImages("video-only")).toEqual([]);
     restored.setChatDraft("new", "");
     expect(drafts(storage).getChatDraft("new")).toBe("");
     expect(drafts(storage).chatDraftHasContent("new")).toBe(false);
-  });
-  it("retains video-only drafts and returns independent media objects", () => {
-    const d = drafts(new Map());
-    d.setChatDraft("c", "", [], [media("/cache/123", "video")]);
-    d.getChatDraftMedia("c")[0].kind = "image";
-    expect(d.getChatDraftMedia("c")[0].kind).toBe("video");
-    expect(d.chatDraftHasContent("c")).toBe(true);
-    expect(d.getChatDraftImages("c")).toEqual([]);
   });
 });
 

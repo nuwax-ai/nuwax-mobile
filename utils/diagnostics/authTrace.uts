@@ -1,0 +1,93 @@
+import { trackDiagnostic } from "./events";
+import type { DiagnosticDetails } from "./types";
+
+/**
+ * 登录 / 退出链路统一埋点。
+ *
+ * 目标：用户反馈「不知道怎么就退出登录了、自动回到登录页」时，能按时间线还原
+ * 「谁在什么页面、因为什么原因清了登录态 / 跳了登录页」。所有事件名固定，
+ * 日志里检索 `custom.auth.` 即可看到一条完整链路：
+ *
+ *   custom.auth.exit.*                清登录态或退出 App 的具体原因
+ *   custom.auth.login.*               跳到登录页的动作与去重结果
+ *
+ * 约束（与 docs/engineering/local-diagnostics.md 一致）：事件名固定、只记数字状态码和
+ * 脱敏后的 key=value 字段；不记录 token、账号、完整 URL、请求体与响应体。
+ */
+
+/** 连按返回键退出（App.uvue onLastPageBackPress）。status: 1=首次提示 2=确认退出 3=未同意隐私直接退出 */
+export const AUTH_TRACE_APP_BACK_PRESS = "auth.exit.app_back_press";
+/** 进程退出回调（App.uvue onExit；被系统杀进程时不一定触发）。 */
+export const AUTH_TRACE_APP_EXIT = "auth.exit.app_exit";
+/** 用户主动退出登录。status: 1=确认发起 2=本地登录态已清 3=已跳登录页 */
+export const AUTH_TRACE_MANUAL_LOGOUT = "auth.exit.manual_logout";
+/** 注销账号。status: 1=接口成功 2=本地登录态已清 */
+export const AUTH_TRACE_ACCOUNT_DELETED = "auth.exit.account_deleted";
+/** 任意主站接口返回 4010（未登录 / token 失效）。status=HTTP 状态码 */
+export const AUTH_TRACE_SERVER_4010 = "auth.exit.server_4010";
+/** IM 网关返回 IM_10401（token 无效或过期）。status=HTTP 状态码 */
+export const AUTH_TRACE_IM_10401 = "auth.exit.im_10401";
+/** 任意主站接口返回 4011（要求跳转登录）。status=HTTP 状态码 */
+export const AUTH_TRACE_SERVER_4011 = "auth.exit.server_4011";
+/** IM 网关返回 IM_10402（要求跳转登录）。status=HTTP 状态码 */
+export const AUTH_TRACE_IM_10402 = "auth.exit.im_10402";
+/** IM WebSocket 鉴权失效。status: 1=CONNECT_REJECT 2=KICK(stopReconnect) */
+export const AUTH_TRACE_IM_AUTH_INVALID = "auth.exit.im_auth_invalid";
+/** 登录页切换服务域名导致清登录态。fields: had_token */
+export const AUTH_TRACE_SITE_SWITCHED = "auth.exit.site_switched";
+/** 扫码登录接口判定未登录。fields: had_token */
+export const AUTH_TRACE_QR_LOGIN = "auth.exit.qr_login_unauthorized";
+
+/** 统一跳登录页动作。status: 1=reLaunch 2=壳内切登录 3=原生宿主登录 */
+export const AUTH_TRACE_LOGIN_REDIRECT = "auth.login.redirect";
+/** 跳登录页被跳过。status: 1=已在登录页 2=去重窗口内 */
+export const AUTH_TRACE_LOGIN_REDIRECT_SKIPPED = "auth.login.redirect_skipped";
+const FIELD_VALUE_PATTERN = /^[A-Za-z0-9_.:-]{1,60}$/;
+
+/** 只保留接口路径，去掉域名、query、hash，并把纯数字段替换成 :id。 */
+export function diagnosticApiPath(url: string): string {
+  let path = url;
+  const queryAt = path.indexOf("?");
+  if (queryAt >= 0) path = path.substring(0, queryAt);
+  const hashAt = path.indexOf("#");
+  if (hashAt >= 0) path = path.substring(0, hashAt);
+  const schemeAt = path.indexOf("://");
+  if (schemeAt >= 0) {
+    const hostEnd = path.indexOf("/", schemeAt + 3);
+    path = hostEnd >= 0 ? path.substring(hostEnd) : "";
+  }
+  const segments = path.split("/");
+  const safe: string[] = [];
+  for (let i = 0; i < segments.length; i++) {
+    const segment = segments[i];
+    if (segment.length == 0) continue;
+    if (/^[0-9]+$/.test(segment)) {
+      safe.push(":id");
+      continue;
+    }
+    safe.push(/^[A-Za-z0-9_.-]{1,80}$/.test(segment) ? segment : ":arg");
+  }
+  let result = `/${safe.join("/")}`;
+  if (result.length > 120) result = result.substring(0, 120);
+  return result;
+}
+
+/** 拼装脱敏字段；非法字符的值直接丢弃，避免用户数据进入日志。 */
+export function authTraceFields(hadToken: boolean, api: string = "", via: string = ""): string {
+  const parts: string[] = [];
+  parts.push(hadToken ? "had_token=1" : "had_token=0");
+  const path = diagnosticApiPath(api);
+  if (path.length > 1) parts.push(`api=${path}`);
+  if (FIELD_VALUE_PATTERN.test(via)) parts.push(`via=${via}`);
+  return parts.join(" ");
+}
+
+/**
+ * 记录一条登录 / 退出链路事件。
+ * @param event 固定事件名（本文件内的常量）
+ * @param status 数字状态码，含义见各事件注释
+ * @param fields 脱敏后的 key=value，建议用 authTraceFields 生成
+ */
+export function trackAuthLifecycle(event: string, status: number = 0, fields: string = ""): void {
+  trackDiagnostic(event, { status: status, fields: fields } as DiagnosticDetails);
+}

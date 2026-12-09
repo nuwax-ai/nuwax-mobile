@@ -35,6 +35,8 @@ beforeEach(() => {
   state.storage.set('ACCESS_TOKEN', 'old-session');
   state.storage.set('ACCESS_TOKEN_ORIGIN', state.base);
   vi.stubGlobal('UTSJSONObject', WebUTSJSONObject);
+  // 请求层在 H5/WEB 分支会读 window.location（bootstrap token、fragment），node 环境需补一份最小实现。
+  vi.stubGlobal('window', { location: { hash: '#/', search: '', origin: 'https://tenant.example', href: 'https://tenant.example/m/' } });
   vi.stubGlobal('uni', {
     getStorageSync: (key: string) => state.storage.get(key) ?? '',
     setStorageSync: (key: string, value: unknown) => state.storage.set(key, value),
@@ -73,6 +75,7 @@ describe('H5 联合登录真实请求层', () => {
       expect(state.redirect).toHaveBeenCalledExactlyOnceWith(
         code === '4010' ? '/subpackages/pages/login/login' : '/subpackages/pages/login/login?local=1',
         '/subpackages/pages/space-invite/space-invite?code=school%26code',
+        'api',
       );
     }
   });
@@ -126,7 +129,7 @@ describe('IM 承接的真实请求层鉴权隔离', () => {
     const result = apiImSpaceEnter('1140', target);
     respond('4010');await result;
     expect(state.clear).toHaveBeenCalledOnce();
-    expect(state.redirect).toHaveBeenCalledExactlyOnceWith('/subpackages/pages/login/login', target);
+    expect(state.redirect).toHaveBeenCalledExactlyOnceWith('/subpackages/pages/login/login', target, 'api');
   });
   it.each([[apiImCreateP2pConversation, 'targetUserId'], [apiImCreateAgentConversation, 'agentId']])('直达请求体保留雪花ID的原始数字字面量', async (api, key) => {
     const result = api('9007199254740993', '', true, true);

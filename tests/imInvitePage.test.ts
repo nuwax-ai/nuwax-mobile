@@ -33,6 +33,7 @@ function setup(options: { app?: boolean; token?: string; search?: string; outer?
     apiResMessage: (response: any) => response?.message ?? "",
     SUCCESS_CODE:"0000",USER_NO_LOGIN:"4010",REDIRECT_LOGIN:"4011",IM_TOKEN_INVALID:"IM_10401",IM_AUTH_REDIRECT:"IM_10402",
     ACCESS_TOKEN:"ACCESS_TOKEN",getImSessionStamp:()=>scope.stamp,getApiBaseUrl:()=>scope.origin,clearStoragePreservingApiBaseUrl:clear,
+    AUTH_TRACE_IM_10401:"auth.exit.im_10401",AUTH_TRACE_IM_10402:"auth.exit.im_10402",AUTH_TRACE_SERVER_4010:"auth.exit.server_4010",AUTH_TRACE_SERVER_4011:"auth.exit.server_4011",trackAuthLifecycle:vi.fn(),
     redirectToLoginOnce:login,LOGIN_PAGE_PATH:"/subpackages/pages/login/login",imInviteReturnPath,planImInvite,
     useI18n:()=>({t:(key:string)=>key}),emptyI18nParams:()=>({}),isNativeAppWebView:()=>options.embedded??false,
     ensureAppWebViewNavigationReady:sdk,navigateViaWebViewSdk:native,

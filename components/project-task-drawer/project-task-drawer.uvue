@@ -10,6 +10,8 @@
     项目列表为完整接口（2026-09-21 契约，对齐 PC toProjectItem）：回包行自带
     conversations 直接映射子会话，展开/收起为纯本地切换，无逐项目会话补拉。
   -->
+  <!-- 单根：H5 选择器 querySelf 沿组件根遍历兄弟节点，多根会踩空白文本节点抛错。 -->
+  <view class="drawer-root">
   <view v-show="drawerPresented" :id="drawerOverlayDomId" class="drawer-overlay" @touchmove.stop="keepDrawerScroll">
     <view :id="drawerMaskDomId" class="drawer-mask" :style="drawerMaskStyle" @click="handleMaskClick" />
     <view :id="drawerPanelDomId" class="drawer-panel" :style="drawerPanelStyle">
@@ -17,6 +19,37 @@
       class="drawer-wrap"
       :style="drawerTopPaddingStyle"
     >
+      <!-- 发现页侧边栏顶部快捷入口（参考稿）：品牌 + 搜索，新建任务 / 专家 / 技能，
+           divider 后接项目区；任务页复用同一抽屉但不展示本块，保留原项目头搜索。 -->
+      <view
+        v-if="showQuickActions"
+        class="drawer-quick"
+        @touchstart="onDrawerSwipeTouchStart"
+        @touchmove="onDrawerSwipeTouchMove"
+        @touchend="onDrawerSwipeTouchEnd"
+        @touchcancel="onDrawerSwipeTouchCancel"
+      >
+        <view class="drawer-quick__header">
+          <text class="drawer-quick__brand">{{ t("Mobile.Share.appName") }}</text>
+          <view class="drawer-quick__search" @click.stop="handleSearch">
+            <svg-icon name="icon-Search" size="20" unit="px" color="#1c1b20" />
+          </view>
+        </view>
+        <view class="drawer-quick__item" @click="handleQuickNewTask">
+          <svg-icon name="icon-Edit" size="20" unit="px" color="#1f2329" />
+          <text class="drawer-quick__item-text">{{ t("Mobile.Nav.newTask") }}</text>
+        </view>
+        <view class="drawer-quick__item" @click="handleQuickExperts">
+          <svg-icon name="icon-User" size="20" unit="px" color="#1f2329" />
+          <text class="drawer-quick__item-text">{{ t("Mobile.Nav.expert") }}</text>
+        </view>
+        <view class="drawer-quick__item" @click="handleQuickSkills">
+          <svg-icon name="icon-skill" size="20" unit="px" color="#1f2329" />
+          <text class="drawer-quick__item-text">{{ t("Mobile.Nav.skill") }}</text>
+        </view>
+        <view class="drawer-quick__divider" />
+      </view>
+
       <!-- 两区共用一个滚动容器。展开项目只增删固定高度的扁平行，避免原生 sticky-section 错排。 -->
       <view class="section-header" @click="toggleProjectSection"
         @touchstart="onDrawerSwipeTouchStart" @touchmove="onDrawerSwipeTouchMove"
@@ -38,7 +71,7 @@
             </view>
           </view>
         </view>
-        <view class="header-search-btn" @click.stop="handleSearch">
+        <view v-if="!showQuickActions" class="header-search-btn" @click.stop="handleSearch">
           <svg-icon name="icon-Search" size="20" unit="px" color="#939397" />
         </view>
       </view>
@@ -178,6 +211,34 @@
     </view>
     </view>
   </view>
+
+    <!-- 侧边栏「专家 / 技能」：与输入框 + 面板同款选择弹层，直接开在当前页上方。
+         放在抽屉遮罩外层（同属本组件唯一根节点）：抽屉收起不会把弹层/订购弹窗一起隐藏。
+         H5 的 querySelf 需要组件根是普通元素，故外层 drawer-root 只做单根包裹。 -->
+    <expert-select-sheet
+      :visible="quickExpertSheetVisible"
+      :avoid-tab-bar="true"
+      @close="handleQuickExpertSheetClose"
+      @select="handleQuickExpertSelected"
+      @payment-required="handleQuickExpertPaymentRequired"
+    />
+    <skill-select-sheet
+      :visible="quickSkillSheetVisible"
+      :avoid-tab-bar="true"
+      @close="handleQuickSkillSheetClose"
+      @select="handleQuickSkillSelected"
+      @payment-required="handleQuickSkillPaymentRequired"
+    />
+    <!-- 专家/技能订购弹窗：列表里点到需要订阅的项时打开，订阅成功后回填选择 -->
+    <expert-payment-modal
+      ref="quickExpertPaymentModalRef"
+      @summon="handleQuickExpertPaymentSelected"
+    />
+    <skill-payment-modal
+      ref="quickSkillPaymentModalRef"
+      @select="handleQuickSkillPaymentSelected"
+    />
+  </view>
 </template>
 
 <script setup lang="uts">
@@ -191,11 +252,15 @@
   } from "@/utils/drawerListWindow";
   import { registerPopupClose, unregisterPopupClose } from "@/utils/popupBackRegistry";
   import ConversationHistoryList from "@/components/conversation-history-list/conversation-history-list.uvue";
+  import ExpertSelectSheet from "@/components/conversation-input/expert-select-sheet/expert-select-sheet.uvue";
+  import SkillSelectSheet from "@/components/conversation-input/skill-select-sheet/skill-select-sheet.uvue";
+  import ExpertPaymentModal from "@/components/expert-list-view/expert-payment-modal/expert-payment-modal.uvue";
+  import SkillPaymentModal from "@/components/skill-list-view/skill-payment-modal/skill-payment-modal.uvue";
   import { SUCCESS_CODE } from "@/constants/codes.constants.uts";
   import eventBus from "@/utils/eventBus";
   import { EVENT_TYPE } from "@/constants/event.constants";
   import { onTabPageShow, onTabPageHide } from "@/hooks/useMainTabLifecycle";
-  import { mainTabBarCovered } from "@/utils/mainTabNavigation";
+  import { mainTabBarCovered, isShellHostedTab, selectMainTabPath } from "@/utils/mainTabNavigation";
   import { DRAWER_TITLE_CHANGED, captureDrawerTitleContext, publishDrawerTitleChange } from "@/utils/drawerTitleSync";
   import { beginDrawerTitleRead, resolveDrawerTitle } from "@/utils/drawerTitleState";
   import { ensureConversationTitleFromDetail, readDefinedConversationTitle } from "@/utils/conversationTitleBootstrap";
@@ -264,8 +329,11 @@
     isLoggedIn: boolean;
     /** 发现页下拉露出的任务层。当前 Tab 仍是发现页，不能等任务 Tab 的 onShow 才拉列表。 */
     stageHost: boolean | null;
+    /** 发现页侧边栏顶部快捷入口（新建任务/专家/技能）；任务页不传，保持原项目头搜索。 */
+    showQuickActions?: boolean;
   }
   const props = defineProps<ProjectTaskDrawerProps>();
+  const showQuickActions = computed((): boolean => props.showQuickActions == true);
   // 任务页与发现页会同时挂上抽屉。节点 id 按实例区分，避免跟手时写到另一份面板。
   const drawerDomKey = `${Date.now()}-${Math.floor(Math.random() * 1000000)}`;
   const drawerOverlayDomId = "project-drawer-overlay-" + drawerDomKey;
@@ -275,9 +343,20 @@
   const emit = defineEmits<{
     (e: "conversation-click", item: any): void;
     (e: "pin-project", project: PinnedProjectInfo): void;
+    /** 侧边栏「专家 / 技能」选择结果上抛（宿主页决定应用到输入框或转到任务页）。 */
+    (e: "quick-expert-select", item: UTSJSONObject): void;
+    (e: "quick-skill-select", item: UTSJSONObject): void;
   }>();
 
   const drawerPresented = ref<boolean>(false);
+  /** 侧边栏「专家 / 技能」选择弹层（与输入框 + 面板同款 sheet）。 */
+  const quickExpertSheetVisible = ref<boolean>(false);
+  const quickSkillSheetVisible = ref<boolean>(false);
+  /** 专家列表点到需订阅项：等列表收层后再开订购弹窗（同输入框 + 面板流程）。 */
+  const quickExpertPaymentModalRef = ref<any | null>(null);
+  const pendingQuickExpertPayment = ref<UTSJSONObject | null>(null);
+  const quickSkillPaymentModalRef = ref<any | null>(null);
+  const pendingQuickSkillPayment = ref<UTSJSONObject | null>(null);
   const drawerWidth = ref<number>(uni.getWindowInfo().windowWidth * 0.85);
   const drawerViewportHeight = ref<number>(uni.getWindowInfo().windowHeight);
   const drawerScrollBand = ref<number>(0);
@@ -870,6 +949,8 @@
    */
   function dismissWithoutAnimation(): void {
     if (!drawerPresented.value) return;
+    quickExpertSheetVisible.value = false;
+    quickSkillSheetVisible.value = false;
     clearDrawerAnimation();
     drawerOpeningDrag = false;
     resetDrawerSwipe();
@@ -894,6 +975,109 @@
     setTimeout((): void => {
       dismissWithoutAnimation();
     }, 360);
+  }
+
+  /** 快捷入口跳转：底栏内页面切内容，独立页才 navigateTo（任务页在个人版是底栏页）。 */
+  function openQuickMainTab(path: string): void {
+    if (isShellHostedTab(path)) {
+      selectMainTabPath(path);
+    } else {
+      uni.navigateTo({ url: path });
+    }
+  }
+
+  function handleQuickNewTask(): void {
+    // 已在任务页：只收抽屉，不再 navigateTo 自己造成重复页。
+    if (getCurrentPagePath().indexOf("/pages/index/index") >= 0) {
+      dismissWithoutAnimation();
+      return;
+    }
+    openQuickMainTab("/pages/index/index");
+    scheduleDismissAfterNavigation();
+  }
+
+  /** 专家：直接开输入框「+」面板同款「召唤专家」选择弹层，不跳任务页。 */
+  function handleQuickExperts(): void {
+    drawerSuppressClickUntil = Date.now() + 600;
+    quickSkillSheetVisible.value = false;
+    quickExpertSheetVisible.value = true;
+  }
+
+  /** 技能：直接开输入框「+」面板同款「选择技能」弹层，不跳任务页。 */
+  function handleQuickSkills(): void {
+    drawerSuppressClickUntil = Date.now() + 600;
+    quickExpertSheetVisible.value = false;
+    quickSkillSheetVisible.value = true;
+  }
+
+  function handleQuickExpertSelected(item: UTSJSONObject): void {
+    quickExpertSheetVisible.value = false;
+    dismissWithoutAnimation();
+    emit("quick-expert-select", item);
+  }
+
+  function handleQuickSkillSelected(item: UTSJSONObject): void {
+    quickSkillSheetVisible.value = false;
+    dismissWithoutAnimation();
+    emit("quick-skill-select", item);
+  }
+
+  /** 专家列表点到需订阅项：先记下待支付项，等列表收层后再开订购弹窗。 */
+  function handleQuickExpertPaymentRequired(item: UTSJSONObject): void {
+    drawerSuppressClickUntil = Date.now() + 800;
+    pendingQuickExpertPayment.value = item;
+    quickExpertSheetVisible.value = false;
+  }
+
+  function handleQuickExpertSheetClose(): void {
+    quickExpertSheetVisible.value = false;
+    const paymentItem = pendingQuickExpertPayment.value;
+    if (paymentItem == null) {
+      // 普通关闭（X / 蒙层）也要收起抽屉：否则抽屉留在打开态，H5 的右滑手势会被
+      // hasOpenPopup 拦截，表现为「关掉列表后再也滑不出侧边栏」。
+      dismissWithoutAnimation();
+      return;
+    }
+    pendingQuickExpertPayment.value = null;
+    // 订购弹窗在遮罩外层，先收抽屉，保证取消订阅后回到页面时右滑可再次唤起。
+    dismissWithoutAnimation();
+    nextTick((): void => {
+      const modal = quickExpertPaymentModalRef.value;
+      if (modal != null) (modal as ComponentPublicInstance).$callMethod("open", paymentItem);
+    });
+  }
+
+  function handleQuickExpertPaymentSelected(item: UTSJSONObject): void {
+    dismissWithoutAnimation();
+    emit("quick-expert-select", item);
+  }
+
+  /** 技能列表点到需订阅项：先收列表，再开技能订购弹窗。 */
+  function handleQuickSkillPaymentRequired(item: UTSJSONObject): void {
+    drawerSuppressClickUntil = Date.now() + 800;
+    pendingQuickSkillPayment.value = item;
+    quickSkillSheetVisible.value = false;
+  }
+
+  function handleQuickSkillSheetClose(): void {
+    quickSkillSheetVisible.value = false;
+    const paymentItem = pendingQuickSkillPayment.value;
+    if (paymentItem == null) {
+      // 同专家：普通关闭后收起抽屉，恢复发现页的右滑唤起。
+      dismissWithoutAnimation();
+      return;
+    }
+    pendingQuickSkillPayment.value = null;
+    dismissWithoutAnimation();
+    nextTick((): void => {
+      const modal = quickSkillPaymentModalRef.value;
+      if (modal != null) (modal as ComponentPublicInstance).$callMethod("open", paymentItem);
+    });
+  }
+
+  function handleQuickSkillPaymentSelected(item: UTSJSONObject): void {
+    dismissWithoutAnimation();
+    emit("quick-skill-select", item);
   }
 
   /** 第一次展开才挂上列表。之后保持挂载，只改位移。 */
@@ -1982,6 +2166,13 @@
 </script>
 
 <style lang="scss" scoped>
+  /* 单根外壳：H5 用 contents 不产生布局盒，避免影响遮罩和 page-container 的定位。 */
+  .drawer-root {
+    /* #ifdef H5 || WEB */
+    display: contents;
+    /* #endif */
+  }
+
   .drawer-overlay { position: fixed; top: 0; right: 0; bottom: 0; left: 0; z-index: 999; overflow: hidden; pointer-events: none; }
   .drawer-mask { position: absolute; top: 0; right: 0; bottom: 0; left: 0; background-color: rgba(0, 0, 0, 0.4); transition-property: opacity; transition-timing-function: ease-out; }
   .drawer-panel { position: absolute; top: 0; bottom: 0; left: 0; display: flex; flex-direction: column; background-color: #ffffff; border-top-right-radius: 10px; border-bottom-right-radius: 10px; overflow: hidden; transition-property: transform; transition-timing-function: ease-out; }
@@ -1999,6 +2190,59 @@
     /* 抽屉面板 fixed 锚到物理屏底（含 home 指示条区域），底部内容留出安全区 */
     padding-bottom: env(safe-area-inset-bottom);
     /* #endif */
+  }
+
+  /* ===== 发现页侧边栏顶部快捷入口 ===== */
+  .drawer-quick {
+    flex-shrink: 0;
+    padding: 4px 16px 0;
+    background-color: #ffffff;
+  }
+
+  .drawer-quick__header {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+    padding: 8px 0 10px;
+  }
+
+  .drawer-quick__brand {
+    font-size: 18px;
+    line-height: 24px;
+    font-weight: 600;
+    color: #141416;
+    letter-spacing: 0.2px;
+  }
+
+  .drawer-quick__search {
+    width: 32px;
+    height: 32px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    margin-right: -6px;
+  }
+
+  .drawer-quick__item {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    padding: 10px 0;
+  }
+
+  .drawer-quick__item-text {
+    margin-left: 12px;
+    font-size: 16px;
+    line-height: 22px;
+    font-weight: 500;
+    color: #1f2023;
+  }
+
+  .drawer-quick__divider {
+    height: 1px;
+    margin: 8px 0 4px;
+    background-color: #f0f0f1;
   }
 
   .drawer-scroll {

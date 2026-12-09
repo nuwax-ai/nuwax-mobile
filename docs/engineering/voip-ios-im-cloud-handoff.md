@@ -43,7 +43,7 @@
 
 | 位置 | 最小改动 |
 | --- | --- |
-| iOS 打包 | 在 [prepare-ios.py](../../scripts/voip-native/device/prepare-ios.py) 生成业务宿主 Info.plist 时，从受控的客户端配置注入 `getui.appid`、`getui.appKey`、`getui.appSecret`。在 [ios_push_config.py](../../scripts/voip-native/device/ios_push_config.py) 检查最终签名包的三项值非空、无模板文字、AppID 匹配预期个推应用；沿用现有签名环境校验。UniPush 打包通过 `NUWAX_IOS_UNIPUSH_CLIENT_IPA` 指定经过确认的同 bundle iOS 基座，签名校验会将实际包的三项配置与该基座逐项比对。 |
+| iOS 打包 | 在 [prepare-ios.py](../../scripts/packaging/ios/prepare-ios.py) 生成业务宿主 Info.plist 时，从受控的客户端配置注入 `getui.appid`、`getui.appKey`、`getui.appSecret`。在 [ios_push_config.py](../../scripts/packaging/ios/ios_push_config.py) 检查最终签名包的三项值非空、无模板文字、AppID 匹配预期个推应用；沿用现有签名环境校验。UniPush 打包通过 `NUWAX_IOS_UNIPUSH_CLIENT_IPA` 指定经过确认的同 bundle iOS 基座，签名校验会将实际包的三项配置与该基座逐项比对。 |
 | iPhone 原生 | 复用 [登记与撤销](../../uni_modules/nuwax-voip/utssdk/app-ios/NuwaxVoipApnsRegistration.swift) 和 [到达版本校验](../../uni_modules/nuwax-voip/utssdk/app-ios/NuwaxVoipPushInvitation.swift)。端上生成 UUID，与当前 CID 一起登记；推送中的 `routeRegistrationId` 必须匹配。首轮使用的固定值只存在于调试脚本。 |
 | 测试云函数 | 在 [push-send-test/index.js](../../uniCloud-alipay/cloudfunctions/push-send-test/index.js) 的逐 CID 循环内读取原始签名请求的 `payload.iosVoip[cid]`，核验登记字段并构造内部 `callRoute`。把当前设备与业务载荷交给已有的 [prepareNativeVoip](../../uniCloud-alipay/cloudfunctions/push-send-test/voip.js) 和 `sendNativeVoip`，沿用其他设备的选路。 |
 | 回归 | 在 [pushSend.test.ts](../../tests/voip/pushSend.test.ts) 覆盖无新字段、含多个设备的映射、旧版本、过期邀请、静默会议，以及其他设备看不到 iOS 登记映射。用新打的包查一次个推设备档案，确认当前 CID 属于预期个推应用。 |

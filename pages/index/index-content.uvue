@@ -174,6 +174,7 @@
         :has-permission="true"
         :manual-components="activeManualComponents"
         :default-selected-components="selectedToolComponents"
+        :quick-skill="pendingQuerySkill"
         @onSendMessage="handleSendMessage"
         @onModelChange="handleModelChange"
         @onComputerChange="handleComputerChange"
@@ -187,6 +188,7 @@
         @onClearPinnedProject="handleClearPinnedProject"
         @onOpenWorkspaceDirPicker="openHomeWorkspaceDirMenu"
         @onOpenSpaceSelector="spaceSheetVisible = showSpaceSelector"
+        @onQuickSkillConsumed="handleQuickSkillConsumed"
       />
     </view>
 
@@ -225,8 +227,11 @@
       ref="drawerRef"
       :is-logged-in="isLoggedIn"
       :stage-host="stagePull"
+      :show-quick-actions="true"
       @conversation-click="handleConversationClick"
       @pin-project="applyPinnedProject"
+      @quick-expert-select="handleQuickExpertSelect"
+      @quick-skill-select="handleQuickSkillSelect"
     />
 
     <!-- iOS 常驻聊天壳 + 打开/换会话白遮罩（仅 iOS；Android / 鸿蒙走 zhuoda 独立页，不使用本壳） -->
@@ -796,10 +801,15 @@
   // ════════════════ 5. 函数（声明顺序即依赖顺序，勿前向引用）════════════════
 
   /** conversation-input expose 方法调用（Android Gen* 须走 $callMethod） */
-  function callInputRef(method: string): void {
+  function callInputRef(method: string, arg: any | null = null): void {
     const inst = chatInputRef.value;
     if (inst == null) return;
-    (inst as ComponentPublicInstance).$callMethod(method);
+    const proxy = inst as ComponentPublicInstance;
+    if (arg != null) {
+      proxy.$callMethod(method, arg);
+    } else {
+      proxy.$callMethod(method);
+    }
   }
 
   /** 提示问题只填入草稿，不自动发送；页面/链接沿用现有移动端跳转。 */
@@ -2255,6 +2265,22 @@
     if (recommendWidthMeasureTimer != 0) clearTimeout(recommendWidthMeasureTimer);
   });
 
+  /** 发现页侧边栏跳转任务页时随 URL 下发的专家/技能选择（避免跨页共享态被其它实例抢消费）。 */
+  const pendingQueryExpert = ref<UTSJSONObject | null>(null);
+  const pendingQuerySkill = ref<UTSJSONObject | null>(null);
+
+  function decodeQuickQuery(raw: any | null): string {
+    const text = raw != null ? `${raw}` : "";
+    if (text.length == 0 || text.indexOf("%") < 0) return text;
+    try {
+      // UTS 的 decodeURIComponent 返回 String?：非法编码/解码失败时回落原文
+      const decoded = decodeURIComponent(text);
+      return decoded != null ? decoded : text;
+    } catch (_error) {
+      return text;
+    }
+  }
+
   onLoad((options: any) => {
     // #ifdef MP-WEIXIN
     if (options?.cId && options?.fileProxyUrl) {
@@ -2264,6 +2290,25 @@
       return;
     }
     // #endif
+
+    // options 是 any：显式收成 UTSJSONObject 再按下标取，避免 UTS 把它当 String 解析出 String.get(index)
+    if (options != null) {
+      const query = options as UTSJSONObject;
+      const queryExpertId = numFromAny(query["quickExpertId"], 0);
+      if (queryExpertId > 0) {
+        const item = {} as UTSJSONObject;
+        item["targetId"] = queryExpertId;
+        item["name"] = decodeQuickQuery(query["quickExpertName"]);
+        pendingQueryExpert.value = item;
+      }
+      const querySkillId = numFromAny(query["quickSkillId"], 0);
+      if (querySkillId > 0) {
+        const item = {} as UTSJSONObject;
+        item["targetId"] = querySkillId;
+        item["name"] = decodeQuickQuery(query["quickSkillName"]);
+        pendingQuerySkill.value = item;
+      }
+    }
 
     setCurrentPageNavigationBarTitle();
     setCurrentShareTitle();
@@ -2278,7 +2323,48 @@
     uni.navigateBack({ delta: 1 });
   }
 
+  /** 侧边栏「专家」选择：与输入框 + 面板「使用 @ 召唤专家」同一流程。 */
+  function handleQuickExpertSelect(item: UTSJSONObject): void {
+    handleExpertAgentSelect(item);
+  }
+
+  /** 侧边栏「技能」选择：交给输入框 prop 自行消费（编辑器就绪后写入）。 */
+  function handleQuickSkillSelect(item: UTSJSONObject): void {
+    // 只保留输入框实际消费的字段，避免把整条技能数据继续往下传。
+    const pendingItem = {} as UTSJSONObject;
+    pendingItem["targetId"] = numFromAny(item["targetId"], 0);
+    pendingItem["name"] = item["name"] != null ? `${item["name"]}` : "";
+    pendingQuerySkill.value = pendingItem;
+  }
+
+  function handleQuickSkillConsumed(): void {
+    pendingQuerySkill.value = null;
+  }
+
+  /** 发现页侧边栏专家/技能选择结果回任务页：onShow 一次性消费。 */
+  function consumePendingHomeQuickSelection(): void {
+    // 商业版 navigateTo 任务页：专家走 URL 参数；技能已由 onLoad 落到 pendingQuerySkill，
+    // 输入框通过 prop 自行消费，无需在此处理。
+    const queryExpert = pendingQueryExpert.value;
+    if (queryExpert != null) {
+      pendingQueryExpert.value = null;
+      handleQuickExpertSelect(queryExpert);
+    }
+    // 个人版切底栏没有新页面：专家消费共享态；技能转成输入框 prop 消费。
+    const expert = appGlobalState.pendingHomeExpertSelect;
+    if (expert != null) {
+      appGlobalState.pendingHomeExpertSelect = null;
+      handleQuickExpertSelect(expert);
+    }
+    const skill = appGlobalState.pendingHomeSkillSelect;
+    if (skill != null) {
+      appGlobalState.pendingHomeSkillSelect = null;
+      pendingQuerySkill.value = skill;
+    }
+  }
+
   onShow(() => {
+    consumePendingHomeQuickSelection();
     if (stagePull) {
       taskBackVisible.value = true;
       scheduleRecommendWidthMeasure(0);

@@ -830,6 +830,8 @@
   const editorMaxHeightPx = ref<number>(120);
   let requestEditorLayout: (() => void) | null = null;
   const componentInstance = getCurrentInstance();
+  /** H5 卸载后组件根变注释节点，选择器 querySelf 读 classList 会抛错；异步测量前先判。 */
+  let componentUnmounted = false;
   let lastEditorText: string = "";
   let lastEditorRawText: string = "";
   let syncingEditorContent: boolean = false;
@@ -1327,6 +1329,8 @@
       scene?: string;
       /** 仅复用首页输入卡布局与工具入口，不改变会话页的发送/专家语义。 */
       homeLayout?: boolean;
+      /** 侧边栏技能选择：父页面传入后由输入框在编辑器就绪时写入；消费后 emit onQuickSkillConsumed。 */
+      quickSkill?: UTSJSONObject | null;
       currentComputerName?: string;
       /** 智能体详情中的版本管理默认值；用户配置未建立时使用。 */
       agentEnableVersionControl?: number;
@@ -1384,6 +1388,7 @@
       enableVoice: true,
       scene: "conversation",
       homeLayout: false,
+      quickSkill: null,
       currentComputerName: "",
       agentEnableVersionControl: 0,
       summonedExpertId: 0,
@@ -1451,7 +1456,7 @@
   }
 
   function measureHomeInputBaseBottom(): void {
-    if (!isHomeScene.value || componentInstance == null || componentInstance.proxy == null) return;
+    if (componentUnmounted || !isHomeScene.value || componentInstance == null || componentInstance.proxy == null) return;
     const proxy = componentInstance.proxy;
     uni.createSelectorQuery()
       .in(proxy)
@@ -1799,7 +1804,6 @@
     return selectedComponents.value;
   };
 
-
   const updateAgentModeByProps = (): void => {
     if (props.initialAgentMode == "ask" || props.initialAgentMode == "yolo") {
       agentMode.value = props.initialAgentMode as AgentMode;
@@ -1877,6 +1881,8 @@
     (e: 'onClearExpert'): void;
     (e: 'onClearSelectedTag'): void;
     (e: 'onSelectedComponentsChange', components: AgentSelectedComponentInfo[]): void;
+    /** 侧边栏技能已消费（父页面据此清空 quickSkill，允许下一次选择）。 */
+    (e: 'onQuickSkillConsumed'): void;
   }>();
 
   // 首页的工具栏由页面承载，不能只移动输入卡。把实测键盘避让量交给页面，
@@ -2248,6 +2254,7 @@
 
   // 组件卸载时清理资源
   onUnmounted(() => {
+    componentUnmounted = true;
     const placeholderRetryTimer = nativePlaceholderStyleRetryTimer;
     if (placeholderRetryTimer != null) {
       clearTimeout(placeholderRetryTimer);
@@ -2535,7 +2542,7 @@
    * scroll-view 看似开启却没有可滚动余量。
    */
   function measureSharedHomeToolsRow(attempt: number): void {
-    if (usesHomeLayout.value != true || componentInstance == null || componentInstance.proxy == null) return;
+    if (componentUnmounted || usesHomeLayout.value != true || componentInstance == null || componentInstance.proxy == null) return;
     uni.createSelectorQuery()
       .in(componentInstance.proxy)
       .select(".shared-home-tools__scroll")
@@ -3329,7 +3336,9 @@
 
   function injectNativePlaceholderStyle(web: UniWebViewElement): void {
     // editor 的独立 WebView 可能晚于 EditorContext 就绪；在其内部等待 Quill 挂载。
-    web.evalJS("(function(){var id='nuwax-composer-placeholder-style';function apply(){if(!document.head||!document.querySelector('.ql-editor'))return false;var style=document.getElementById(id);if(!style){style=document.createElement('style');style.id=id;document.head.appendChild(style)}style.textContent='.ql-editor.ql-blank::before{font-style:normal!important;font-weight:400!important;color:#b6b5c1!important;font-size:16px!important}';return true}if(apply())return;if(window.__nuwaxPlaceholderStyleTimer)return;var attempts=0;window.__nuwaxPlaceholderStyleTimer=setInterval(function(){if(apply()||++attempts>=20){clearInterval(window.__nuwaxPlaceholderStyleTimer);window.__nuwaxPlaceholderStyleTimer=null}},100)})();");
+    // 同一份注入样式里带两件事：placeholder 颜色/字号；技能 mention（data-id=skill|<id>）固定 14px。
+    // insertMention 没有字号参数，mention 字号只能继承编辑器正文，因此在编辑器内部按 data-id 命中。
+    web.evalJS("(function(){var id='nuwax-composer-placeholder-style';function apply(){if(!document.head||!document.querySelector('.ql-editor'))return false;var style=document.getElementById(id);if(!style){style=document.createElement('style');style.id=id;document.head.appendChild(style)}style.textContent='.ql-editor.ql-blank::before{font-style:normal!important;font-weight:400!important;color:#b6b5c1!important;font-size:16px!important}.ql-editor .mention[data-id^=\"skill|\"]{font-size:14px!important}';return true}if(apply())return;if(window.__nuwaxPlaceholderStyleTimer)return;var attempts=0;window.__nuwaxPlaceholderStyleTimer=setInterval(function(){if(apply()||++attempts>=20){clearInterval(window.__nuwaxPlaceholderStyleTimer);window.__nuwaxPlaceholderStyleTimer=null}},100)})();");
     injectHarmonyCaretLeftStyle(web);
   }
 
@@ -3401,7 +3410,6 @@
     });
   });
 
-
   /** Delta 的文本坐标：embed 统一占一位，与 Quill 的选区索引一致。 */
   function indexedEditorText(deltaRaw: any | null): string {
     if (deltaRaw == null) return "";
@@ -3417,7 +3425,6 @@
     // 剔除会让后续替换错位。展示/发送用的纯文本走 editorPlainTextFromDelta（已剔除）。
     return result.endsWith("\n") ? result.substring(0, result.length - 1) : result;
   }
-
 
   /** 四端共用：将删除、插入、恢复选区合并为一次局部编辑。 */
   function replaceQuickTriggerAtomically(mode: string, mention: UTSJSONObject | null, done: (() => void) | null): void {
@@ -4279,6 +4286,64 @@
     handleSkillSelect(skill);
   };
 
+  function applySkillWhenEditorReady(skill: SkillInfoForAt, attempt: number): void {
+    // #ifdef MP
+    // 小程序没有 EditorContext，走 textarea 的 @技能 文本插入分支。
+    handleSkillSelect(skill);
+    emit("onQuickSkillConsumed");
+    return;
+    // #endif
+    // #ifndef MP
+    // 任务页首帧加载智能体详情时编辑器是只读的，insertMention 会被静默丢弃；等可用再插。
+    if (editorContext == null || editorReady.value != true || editorReadonlyVal.value == true) {
+      if (attempt < 100) {
+        setTimeout((): void => { applySkillWhenEditorReady(skill, attempt + 1); }, 100);
+      }
+      return;
+    }
+    // 跨页选择时编辑器从未聚焦过，Quill 也可能刚挂载；先聚焦、等布局稳定再插入 mention。
+    focusChatInput();
+    setTimeout((): void => {
+      // 等待期间页面可能进入智能体详情加载（编辑器再次只读），插入前复检一次。
+      if (editorReadonlyVal.value == true || editorContext == null || editorReady.value != true) {
+        if (attempt < 100) {
+          setTimeout((): void => { applySkillWhenEditorReady(skill, attempt + 1); }, 100);
+        }
+        return;
+      }
+      handleSkillSelect(skill);
+      emit("onQuickSkillConsumed");
+    }, 300);
+    // #endif
+  }
+
+  /** 侧边栏选技能：任务页可能刚挂载、EditorContext 尚未 ready；ready 后再写入，避免选择丢失。 */
+  function addSkillFromSheet(item: UTSJSONObject): void {
+    const targetIdRaw = item["targetId"];
+    const targetId = targetIdRaw != null ? parseInt(`${targetIdRaw}`) : 0;
+    if (targetId <= 0) return;
+    const skill = new SkillInfoForAt();
+    skill.id = targetId;
+    skill.targetId = targetId;
+    skill.name = item["name"] != null ? `${item["name"]}` : "";
+    // 先把技能加入已选，编辑器 ready 后再补 mention；等待期间也能看到已选效果。
+    if (isSkillAlreadySelected(selectedSkills.value, skill.id) == false) {
+      selectedSkills.value = [...selectedSkills.value, skill];
+    }
+    applySkillWhenEditorReady(skill, 0);
+  }
+
+  // 父页面通过 prop 下发侧边栏技能：输入框自己等编辑器就绪再写入，避免跨页 ref 时序问题。
+  // 消费信号在真正写入后发出：任务页加载中若输入框重挂载，新实例仍能从 prop 重新消费。
+  watch(
+    (): UTSJSONObject | null => props.quickSkill != null ? props.quickSkill : null,
+    (item: UTSJSONObject | null): void => {
+      if (item == null) return;
+      addSkillFromSheet(item);
+    },
+    { immediate: true },
+  );
+
   const handleQuickSkillPaymentRequired = (item: UTSJSONObject): void => {
     // 先卸载 z-index=2000 的快捷列表，避免点击穿到付费框后面的技能行。
     closeQuickPopup();
@@ -4936,6 +5001,8 @@
     selectedComponents,
     getFiles,
     getSelectedComponents,
+    /** 侧边栏技能选择：等 EditorContext ready 后写入输入框。 */
+    addSkillFromSheet,
     /** 发送台账恢复：重进会话恢复未送达草稿；输入框非空时拒绝（返回 false）。 */
     restoreSendDraft,
     /** 首页提示问题：一次替换草稿，清技能/资料，不触发发送且保留当前智能体。语音态先切回输入再聚焦。 */
@@ -5037,7 +5104,6 @@
     &.container--recording {
       background-color: transparent;
     }
-
 
 
     &.container--quick-popup {
@@ -5759,6 +5825,13 @@
         font-weight: 400 !important;
         color: #b6b5c1 !important;
         font-size: 16px !important;
+      }
+
+      /* 技能 mention 固定 14px，资料 mention（context-file|）仍继承正文 16px。
+         editor 的 insertMention 只支持 id/name/color/background/radius，没有字号参数，
+         字号只能继承编辑器正文；这里按插入时写入的 data-id（skill|<id>）精确命中。 */
+      :deep(.rich-input .ql-editor .mention[data-id^="skill|"]) {
+        font-size: 14px !important;
       }
       /* #endif */
 

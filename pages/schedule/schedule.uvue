@@ -55,7 +55,10 @@
           <text class="schedule__date">{{ dateLine }}</text>
           <text v-if="showingToday" class="schedule__date-today">{{ t("Mobile.Discover.scheduleToday") }}</text>
         </view>
-        <view v-if="monthItems.length == 0" class="schedule__empty">
+        <view v-if="monthLoading && monthItems.length == 0" class="schedule__loading">
+          <text class="schedule__loading-text">{{ t("Mobile.Page.loadingMore") }}</text>
+        </view>
+        <view v-else-if="monthItems.length == 0" class="schedule__empty">
           <view class="schedule__empty-icon">
             <!-- iconfont 的日历字形右侧自带约 10% 空白，圆底内需右移补偿，视觉才居中 -->
             <view class="schedule__empty-glyph">
@@ -91,6 +94,7 @@
       :day="selectedDay"
       :single="false"
       :mark-version="markVersion"
+      :group-conv-id="createGroupConvId"
       @shift="onShift"
       @pick="onSelect"
       @open="onOpen"
@@ -102,6 +106,7 @@
       :day="selectedDay"
       :single="true"
       :mark-version="markVersion"
+      :group-conv-id="createGroupConvId"
       @shift="onShift"
       @pick="onSelect"
       @open="onOpen"
@@ -112,6 +117,7 @@
       :month="selectedMonth"
       :day="selectedDay"
       :mark-version="markVersion"
+      :group-conv-id="createGroupConvId"
       @pick="onSelect"
       @open="onOpen"
     />
@@ -136,7 +142,9 @@
       :mask-click="true"
       :round="true"
       :close-on-slide-down="false"
+      :lazy-mount="true"
       :z-index="1800"
+      @afterenter="onContactsEntered"
     >
       <view class="contacts">
         <view class="contacts__bar">
@@ -197,7 +205,7 @@
   import ScheduleContactDay from "./components/schedule-contact-day.uvue";
   import { emptyI18nParams, t as translateFn } from "@/utils/i18n";
   import { ScheduleItem, dateLine as formatDateLine, shiftDate, toIso } from "@/utils/scheduleBoard";
-  import { fetchCreatedScheduleItems, scheduleItemsOnDate } from "@/utils/scheduleRemote";
+  import { fetchMyScheduleItems, scheduleItemsOnDate } from "@/utils/scheduleRemote";
   import { avatarGradient } from "@/pages/message/components/im-row-helpers.uts";
   import { imAvatarDisplayUrl, resolveImAvatarDisplay } from "@/utils/imAvatarDisplay";
   import { apiImContacts } from "@/servers/im";
@@ -245,12 +253,22 @@
   const showingToday = ref<boolean>(false);
   const monthItems = ref<ScheduleItem[]>([]);
   const calendarItems = ref<ScheduleItem[]>([]);
+  /** 月视图窗口数据加载中：下面还没有可展示的日程时用加载态顶住，避免先闪「暂无日程 + 新建日程」。 */
+  const monthLoading = ref<boolean>(true);
   const markVersion = ref<number>(0);
   const contactPopupRef = ref<any | null>(null);
   const compareRef = ref<any | null>(null);
   const contacts = ref<ScheduleContact[]>([]);
   const contactLoading = ref<boolean>(false);
   const contactFailed = ref<boolean>(false);
+  /**
+   * 鸿蒙 page-container 隐藏后再显示，旧 <image> 节点可能不再重绘（首次打开正常、再次打开只剩字母底）。
+   * 每次打开弹层在可见后重建一次头像节点：afterenter 触发优先，700ms 超时兜底。
+   */
+  let contactsAvatarRebindTimer = 0;
+  let contactsAvatarRebindDone = false;
+  /** 联系人体弹窗打开次数：首次打开节点本来就是新建的，只有再次打开才需要卸载重挂。 */
+  let contactsPopupOpenCount = 0;
   const selectedContactId = ref<string>("");
   const selectedContactName = ref<string>("");
   const selectedContactAvatar = ref<string>("");
@@ -273,6 +291,9 @@
 
   let monthLoadToken = 0;
   let loadedMonthKey = "";
+  /** 群日程上下文：从群聊/群链接进入时带 groupConvId，列表按来源群过滤，新建日程沿用该群。
+   *  必须声明在 refreshMonthLine 之前：UTS 编译到 Kotlin 后函数里引用不到后面才声明的局部量。 */
+  const createGroupConvId = ref<string>("");
 
   /** 当前月历格子覆盖的起止日期。只含这一页，不含左右预加载的月份。 */
   function monthGridBounds(year: number, month: number): string[] {
@@ -302,8 +323,10 @@
     const month = selectedMonth.value;
     const iso = toIso(year, month, selectedDay.value);
     const bounds = monthGridBounds(year, month);
-    const rangeKey = bounds[0] + "|" + bounds[1];
+    // 群上下文参与缓存键：从群进入时按来源群过滤，换了群不能复用旧窗口的数据。
+    const rangeKey = bounds[0] + "|" + bounds[1] + "|" + createGroupConvId.value;
     if (!force && rangeKey == loadedMonthKey) {
+      monthLoading.value = false;
       monthItems.value = scheduleItemsOnDate(calendarItems.value, iso);
       return;
     }
@@ -313,8 +336,17 @@
       monthItems.value = [] as ScheduleItem[];
       calendarItems.value = [] as ScheduleItem[];
     }
-    const items = await fetchCreatedScheduleItems(bounds[0], bounds[1]);
-    if (token != monthLoadToken || items == null) {
+    // 首屏或跨月窗口还没有数据：先显示加载态，避免「暂无日程 + 新建日程」闪一下。
+    // 同窗口的强制刷新（onShow）保留已有列表，只有空列表时才顶加载态。
+    if (monthItems.value.length == 0) {
+      monthLoading.value = true;
+    }
+    const items = await fetchMyScheduleItems(bounds[0], bounds[1], createGroupConvId.value);
+    if (token != monthLoadToken) {
+      return;
+    }
+    monthLoading.value = false;
+    if (items == null) {
       return;
     }
     loadedMonthKey = rangeKey;
@@ -370,16 +402,13 @@
     });
   }
 
-  /** 群日程上下文：从群聊/群链接进入时带 groupConvId，新建日程沿用该群。 */
-  let createGroupConvId = "";
-
   function onCreate(): void {
     const year = selectedYear.value;
     const month = selectedMonth.value;
     const day = selectedDay.value;
     let url = "/pages/schedule/schedule-create?year=" + year + "&month=" + month + "&day=" + day;
-    if (createGroupConvId.length > 0) {
-      url = url + "&groupConvId=" + createGroupConvId;
+    if (createGroupConvId.value.length > 0) {
+      url = url + "&groupConvId=" + createGroupConvId.value;
     }
     uni.navigateTo({ url: url });
   }
@@ -393,6 +422,11 @@
   }
 
   function closeContacts(): void {
+    if (contactsAvatarRebindTimer != 0) {
+      clearTimeout(contactsAvatarRebindTimer);
+      contactsAvatarRebindTimer = 0;
+    }
+    contactsAvatarRebindDone = false;
     callContactPopup("close");
   }
 
@@ -544,6 +578,59 @@
     }
   }
 
+  /**
+   * 弹层完全展开后重建头像节点（鸿蒙专项）。
+   * 鸿蒙隐藏过的 page-container 里旧 <image> 节点再次显示时常不再重绘：
+   * 把展示地址复位成同步可展示值并整表换引用，让节点在「弹层已可见」这一帧重新创建；
+   * 受保护地址随后由 resolveContactAvatars 异步换链再回填。
+   */
+  function rebindContactsAvatars(): void {
+    if (contactsAvatarRebindDone) {
+      return;
+    }
+    contactsAvatarRebindDone = true;
+    if (contactsAvatarRebindTimer != 0) {
+      clearTimeout(contactsAvatarRebindTimer);
+      contactsAvatarRebindTimer = 0;
+    }
+    // #ifdef APP-HARMONY
+    // 首次打开：节点随弹窗首挂创建，本身可正常绘制，无需动。
+    if (contactsPopupOpenCount <= 1) {
+      return;
+    }
+    const rows = contacts.value;
+    if (rows.length == 0) {
+      return;
+    }
+    // 鸿蒙已存在的 <image> 节点换/复用同一 src 都不会重绘（apply-detail-sheet 同因实锤）：
+    // 先把展示地址全部清空让节点卸载，稍后按同步地址回填，新节点才会在弹层可见后绘制。
+    const blank = copyContacts(rows);
+    for (let i = 0; i < blank.length; i++) {
+      blank[i].avatar = "";
+      blank[i].avatarFailed = false;
+    }
+    contacts.value = blank;
+    setTimeout((): void => {
+      const live = contacts.value;
+      if (live.length == 0) {
+        return;
+      }
+      const restored = copyContacts(live);
+      for (let i = 0; i < restored.length; i++) {
+        restored[i].avatar = imAvatarDisplayUrl(restored[i].avatarRaw, CONTACT_AVATAR_SIZE);
+        restored[i].avatarFailed = false;
+      }
+      contacts.value = restored;
+      // 未同步换到展示地址的受保护头像，继续异步换链回填
+      resolveContactAvatars();
+    }, 100);
+    // #endif
+  }
+
+  function onContactsEntered(): void {
+    rebindContactsAvatars();
+  }
+
   async function loadContacts(): Promise<void> {
     if (contactLoading.value) {
       return;
@@ -603,6 +690,17 @@
   }
 
   function openContacts(): void {
+    contactsPopupOpenCount++;
+    // 每次打开都允许在弹层可见后重建一次头像节点；afterenter 不派发时用 700ms 兜底。
+    contactsAvatarRebindDone = false;
+    if (contactsAvatarRebindTimer != 0) {
+      clearTimeout(contactsAvatarRebindTimer);
+      contactsAvatarRebindTimer = 0;
+    }
+    contactsAvatarRebindTimer = setTimeout((): void => {
+      contactsAvatarRebindTimer = 0;
+      rebindContactsAvatars();
+    }, 700);
     callContactPopup("open");
     if (contacts.value.length == 0) {
       loadContacts();
@@ -627,7 +725,7 @@
       }
       digits += ch;
     }
-    createGroupConvId = digits;
+    createGroupConvId.value = digits;
   });
 
   onShow(() => {
@@ -899,6 +997,22 @@
     font-size: 12px;
     font-weight: 400;
     color: #9a99a3;
+  }
+
+  /* 数据未回来时占住列表区：只显示加载文案，不显示空态和「新建日程」按钮 */
+  .schedule__loading {
+    margin: 0 16px 24px;
+    padding: 28px 16px 24px;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .schedule__loading-text {
+    font-size: 14px;
+    color: #86909c;
+    line-height: 20px;
   }
 
   .schedule__empty {

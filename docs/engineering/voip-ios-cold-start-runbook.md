@@ -134,7 +134,7 @@ make ios-tester
 
 默认使用统一签名配置，在本机生成 `Nuwax-iOS-Test-<时间>.ipa`。它从当前 App 源码生成测试环境资源并内置完整业务页面，bundle ID 为 `com.nuwax.app`。
 
-- [ ] 回读包内原生实现、启动 hook、签名、环境和资源摘要；在 `out/voip-business-packages/` 记录 IPA 实体文件、SHA-256 和配套构建元数据。
+- [ ] 回读包内原生实现、启动 hook、签名、环境和资源摘要；在 `out/ios-packages/` 记录 IPA 实体文件、SHA-256 和配套构建元数据。
 - [ ] 同签名覆盖安装到 iPhone 16，不卸载清数据。确认真实测试环境账号、不同主叫账号；生产账号遗留身份不可直接复用。完整说明见 [测试包手册](voip-ios-qa-package.md)。
 - [ ] 退出 HBuilderX／Xcode 的自动运行与热更干扰，确认没有调试守护自动重启 App。后续只读日志观察不要主动启动被叫 App。
 

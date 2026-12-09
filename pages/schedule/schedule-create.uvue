@@ -256,29 +256,38 @@
       </view>
     </uni-modal-popup>
 
+    <!-- 选择重复：整页选择页（返回 + 居中标题 + 选项列表），选项按开始日期动态生成 -->
     <uni-modal-popup
       ref="repeatPopupRef"
       position="bottom"
-      height="auto"
+      height="100%"
       :show-header="false"
       :body-scroll="false"
-      :mask-click="true"
+      :mask-click="false"
+      :round="false"
       :close-on-slide-down="false"
       :lazy-mount="true"
       :z-index="1200"
       @update-visible="onRepeatPopupVisible"
     >
-      <view class="sheet__panel">
-        <view class="sheet__handle"></view>
-        <text class="remind__title">{{ t("Mobile.Discover.scheduleRepeat") }}</text>
-        <view class="remind__list">
-          <view v-for="(row, rowIndex) in repeatRows" :key="rowIndex" class="remind__row" @click="onPickRepeat(row.key)">
-            <text class="remind__label text-ellipsis">{{ row.label }}</text>
-            <view v-if="row.picked" class="remind__mark">
-              <svg-icon name="icon-Check" size="16" unit="px" color="#5b4dff" />
+      <view class="repeat">
+        <custom-nav-bar
+          :title="t('Mobile.Discover.scheduleRepeatTitle')"
+          hasSafetyZone
+          :show-back="true"
+          @back="closeRepeat"
+        />
+        <scroll-view class="repeat__scroll" direction="vertical" :show-scrollbar="false">
+          <!-- 行高、行距、勾选尺寸与提醒弹窗共用 remind__* 样式，保证两处列表完全一致 -->
+          <view class="remind__list">
+            <view v-for="(row, rowIndex) in repeatRows" :key="rowIndex" class="remind__row" @click="onPickRepeat(row.key)">
+              <text :class="row.picked ? 'remind__label remind__label--on text-ellipsis' : 'remind__label text-ellipsis'">{{ row.label }}</text>
+              <view v-if="row.picked" class="remind__mark">
+                <svg-icon name="icon-Check" size="16" unit="px" color="#3370ff" />
+              </view>
             </view>
           </view>
-        </view>
+        </scroll-view>
       </view>
     </uni-modal-popup>
 
@@ -334,6 +343,36 @@
         </view>
       </view>
     </uni-modal-popup>
+
+    <!-- 重复日程保存 / 删除范围选择（仿系统 action sheet：分组白卡 + 独立取消） -->
+    <uni-modal-popup
+      ref="scopePopupRef"
+      position="bottom"
+      height="auto"
+      :show-header="false"
+      :body-scroll="false"
+      :mask-click="true"
+      :close-on-slide-down="false"
+      :lazy-mount="true"
+      :z-index="1300"
+      @update-visible="onScopePopupVisible"
+    >
+      <view class="scope" :style="scopeStyle">
+        <view class="scope__group">
+          <view
+            v-for="(row, rowIndex) in scopeRows"
+            :key="rowIndex"
+            :class="rowIndex < scopeRows.length - 1 ? 'scope__action scope__action--line' : 'scope__action'"
+            @click="onPickScope(row.key)"
+          >
+            <text class="scope__action-text">{{ row.label }}</text>
+          </view>
+        </view>
+        <view class="scope__cancel" @click="closeScope">
+          <text class="scope__action-text">{{ t("Mobile.Common.cancel") }}</text>
+        </view>
+      </view>
+    </uni-modal-popup>
   </view>
 </template>
 
@@ -350,8 +389,9 @@
   import { getCachedMyInfo, setCachedMyInfo } from "@/utils/im/myInfoCache";
   import { apiCalendarCreate, apiCalendarDelete, apiCalendarDetail, apiCalendarUpdate } from "@/servers/calendar/calendar.uts";
   import { scheduleEventFromRecord, scheduleParticipantRecords } from "@/utils/scheduleRemote";
-  import { CalendarEventCreateDto, CalendarEventUpdateDto, CalendarIdReq, CalendarParticipantReq, CalendarRepeatDto } from "@/types/interfaces/calendar";
-  import { CalendarCategoryEnum, CalendarParticipantRoleEnum, CalendarRemindTypeEnum, CalendarRepeatFreqEnum } from "@/types/enums/calendar";
+  import { CalendarEventCreateDto, CalendarEventUpdateDto, CalendarIdReq, CalendarParticipantReq } from "@/types/interfaces/calendar";
+  import { CalendarCategoryEnum, CalendarParticipantRoleEnum, CalendarRemindTypeEnum, CalendarScopeEnum } from "@/types/enums/calendar";
+  import { REPEAT_MODE_NONE, scheduleRepeatDto, scheduleRepeatLabel, scheduleRepeatModes } from "@/utils/scheduleRepeat";
   import { localDateTimeToEpochMsText } from "@/utils/calendarTime";
   import { SUCCESS_CODE } from "@/constants/codes.constants";
   import { apiErrorMessage, apiResCode, apiResData } from "@/utils/apiResponse";
@@ -374,7 +414,6 @@
     "Mobile.Discover.weekdaySat",
   ];
 
-  const repeatKeys: string[] = ["none", "daily", "weekly", "monthly", "yearly"];
   const remindKeys: string[] = ["none", "start", "m5", "m15", "m30", "h1", "d1"];
 
   class SheetDay {
@@ -417,11 +456,29 @@
   const pageTitle = ref<string>(t("Mobile.Discover.scheduleCreate"));
   const editing = ref<boolean>(false);
   let editingId = "";
+  /** 编辑中的日程是否属于重复系列（详情回显时写入）：只有重复日程保存 / 删除时才弹范围选择。 */
+  let editingRepeating = false;
   const title = ref<string>("");
   /** 已选参与者数量（pickedPeople 是普通数组，用 ref 驱动保存按钮状态）。 */
   const pickedCount = ref<number>(0);
   /** 保存按钮可用条件：主题非空且至少一位参与者。 */
   const canSave = computed((): boolean => title.value.trim().length > 0 && pickedCount.value > 0);
+  /**
+   * 范围 action sheet 的底部安全距离：App 端样式表 env(safe-area-inset-bottom) 不可靠，
+   * 内联 8px 基础 + 系统安全区（px）；H5/小程序走样式表 env()。
+   */
+  const scopeStyle = computed((): string => {
+    let style = "";
+    // #ifdef APP
+    try {
+      const win = uni.getWindowInfo();
+      style = `padding-bottom: ${8 + win.safeAreaInsets.bottom}px;`;
+    } catch (_e) {
+      style = "";
+    }
+    // #endif
+    return style;
+  });
   const location = ref<string>("");
   const notes = ref<string>("");
   const startDate = ref<string>("");
@@ -456,8 +513,13 @@
   const repeatPopupRef = ref<any | null>(null);
   const remindPopupRef = ref<any | null>(null);
   const deletePopupRef = ref<any | null>(null);
+  const scopePopupRef = ref<any | null>(null);
   const remindRows = ref<RemindRow[]>([]);
   const repeatRows = ref<RemindRow[]>([]);
+  const scopeOpen = ref<boolean>(false);
+  const scopeRows = ref<RemindRow[]>([]);
+  /** 范围弹窗的用途：save-保存 / delete-删除。 */
+  let scopeAction = "";
   const peopleText = ref<string>("");
   const peopleGroupRows = ref<PersonRow[]>([]);
   const peopleContactRows = ref<PersonRow[]>([]);
@@ -566,17 +628,8 @@
   }
 
   function refreshChoiceText(): void {
-    if (repeat.value == "daily") {
-      repeatLabel.value = t("Mobile.Discover.scheduleRepeatDaily");
-    } else if (repeat.value == "weekly") {
-      repeatLabel.value = t("Mobile.Discover.scheduleRepeatWeekly");
-    } else if (repeat.value == "monthly") {
-      repeatLabel.value = t("Mobile.Discover.scheduleRepeatMonthly");
-    } else if (repeat.value == "yearly") {
-      repeatLabel.value = t("Mobile.Discover.scheduleRepeatYearly");
-    } else {
-      repeatLabel.value = t("Mobile.Discover.scheduleRepeatNone");
-    }
+    // 重复文案按开始日期动态生成（每周三 / 每月第二个周三 / 每月9日 …），与选择页一致。
+    repeatLabel.value = scheduleRepeatLabel(repeat.value, startDate.value);
 
     if (remind.value == "none") {
       remindLabel.value = t("Mobile.Discover.scheduleRemindNone");
@@ -905,6 +958,9 @@
     if (except != "delete") {
       callPopup(deletePopupRef.value, "close");
     }
+    if (except != "scope") {
+      callPopup(scopePopupRef.value, "close");
+    }
   }
 
   /** 弹层可见态回写（供返回键判断），不参与渲染。 */
@@ -939,6 +995,13 @@
 
   function onDeletePopupVisible(visible: boolean): void {
     deleteOpen.value = visible;
+  }
+
+  function onScopePopupVisible(visible: boolean): void {
+    scopeOpen.value = visible;
+    if (!visible) {
+      scopeAction = "";
+    }
   }
 
   function openStartSheet(): void {
@@ -1053,6 +1116,8 @@
         keepEndAfterStart();
       }
       refreshDateText();
+      // 开始日期变了，重复文案跟着换（每周X / 每月第N个X / 每月D日 / 每年M月D日）。
+      refreshChoiceText();
     } else if (sheetKind == "end") {
       endDate.value = draftDate.value;
       endTime.value = draftTime.value;
@@ -1062,29 +1127,15 @@
     closeSheet();
   }
 
-  function repeatLabelOf(key: string): string {
-    if (key == "daily") {
-      return t("Mobile.Discover.scheduleRepeatDaily");
-    }
-    if (key == "weekly") {
-      return t("Mobile.Discover.scheduleRepeatWeekly");
-    }
-    if (key == "monthly") {
-      return t("Mobile.Discover.scheduleRepeatMonthly");
-    }
-    if (key == "yearly") {
-      return t("Mobile.Discover.scheduleRepeatYearly");
-    }
-    return t("Mobile.Discover.scheduleRepeatNone");
-  }
-
   function buildRepeatRows(): void {
     const rows: RemindRow[] = [];
-    for (let i = 0; i < repeatKeys.length; i++) {
+    const keys = scheduleRepeatModes();
+    for (let i = 0; i < keys.length; i++) {
       const row = new RemindRow();
-      row.key = repeatKeys[i];
-      row.label = repeatLabelOf(repeatKeys[i]);
-      row.picked = repeatKeys[i] == repeat.value;
+      row.key = keys[i];
+      // 选项随开始日期变化：每周三 / 每月第二个周三 / 每月9日 / 每年12月9日。
+      row.label = scheduleRepeatLabel(keys[i], startDate.value);
+      row.picked = keys[i] == repeat.value;
       rows.push(row);
     }
     repeatRows.value = rows;
@@ -1796,32 +1847,6 @@
     return minutes > 0 ? minutes : 15;
   }
 
-  /**
-   * 页面重复选项映射到创建接口的 CalendarRepeatDto。
-   * 「不重复」返回 null（不提交 repeat，即普通日程）。
-   * 间隔固定 1；周 / 月 / 年按开始日期锚定：weekdays 不传时服务端取锚点日星期，
-   * 每月 / 每年按锚点日的几号重复，与页面上「每周 / 每月 / 每年」的预期一致。
-   */
-  function buildRepeatDto(): CalendarRepeatDto | null {
-    let freq = "";
-    if (repeat.value == "daily") {
-      freq = `${CalendarRepeatFreqEnum.DAILY}`;
-    } else if (repeat.value == "weekly") {
-      freq = `${CalendarRepeatFreqEnum.WEEKLY}`;
-    } else if (repeat.value == "monthly") {
-      freq = `${CalendarRepeatFreqEnum.MONTHLY}`;
-    } else if (repeat.value == "yearly") {
-      freq = `${CalendarRepeatFreqEnum.YEARLY}`;
-    }
-    if (freq.length == 0) {
-      return null;
-    }
-    const rule = new CalendarRepeatDto();
-    rule.freq = freq;
-    rule.interval = 1;
-    return rule;
-  }
-
   function participantReqs(): CalendarParticipantReq[] | null {
     const list: CalendarParticipantReq[] = [];
     for (let i = 0; i < pickedPeople.length; i++) {
@@ -1926,13 +1951,14 @@
     dto.participants = participantReqs();
     dto.inviteGroupConvIds = inviteGroupIds();
     // 重复规则走接口的 repeat 字段；不重复时不提交（不再塞进 extraFields）。
-    const repeatRule = buildRepeatDto();
+    // 周 / 月 / 年的具体星期、第几个星期几、几号都由开始日期锚定，见 utils/scheduleRepeat。
+    const repeatRule = scheduleRepeatDto(repeat.value, startDate.value);
     if (repeatRule != null) {
       dto.repeat = repeatRule;
     }
   }
 
-  function fillUpdateDto(dto: CalendarEventUpdateDto): void {
+  function fillUpdateDto(dto: CalendarEventUpdateDto, scope: string): void {
     dto.id = editingId;
     dto.category = `${CalendarCategoryEnum.WORK}`;
     if (groupConvId.length > 0) {
@@ -1967,8 +1993,11 @@
       const emptyGroups: string[] = [];
       dto.inviteGroupConvIds = emptyGroups;
     }
-    // 更新不改重复规则：接口的 repeat 对重复系列还牵扯 scope（THIS 会脱离系列），
-    // 页面暂无范围选择，传了反而可能误拆系列；也不再往 extraFields 里塞 repeat。
+    // 更新不改重复规则（repeat 牵扯系列规则变更，页面暂不提供）；
+    // 重复日程的修改范围由范围弹窗选择后写入 scope，非重复日程不提交 scope。
+    if (scope.length > 0) {
+      dto.scope = scope;
+    }
   }
 
   function localEvent(id: string): ScheduleEvent {
@@ -2002,7 +2031,50 @@
     }, 400);
   }
 
-  async function onSave(): Promise<void> {
+  /** 重复日程保存 / 删除范围选项文案。 */
+  function scopeLabelOf(key: string, action: string): string {
+    const deleting = action == "delete";
+    if (key == `${CalendarScopeEnum.THIS}`) {
+      return deleting ? t("Mobile.Discover.scheduleScopeDeleteThis") : t("Mobile.Discover.scheduleScopeEditThis");
+    }
+    if (key == `${CalendarScopeEnum.FOLLOWING}`) {
+      return deleting ? t("Mobile.Discover.scheduleScopeDeleteFollowing") : t("Mobile.Discover.scheduleScopeEditFollowing");
+    }
+    return deleting ? t("Mobile.Discover.scheduleScopeDeleteAll") : t("Mobile.Discover.scheduleScopeEditAll");
+  }
+
+  function buildScopeRows(action: string): void {
+    const keys: string[] = [`${CalendarScopeEnum.THIS}`, `${CalendarScopeEnum.FOLLOWING}`, `${CalendarScopeEnum.ALL}`];
+    const rows: RemindRow[] = [];
+    for (let i = 0; i < keys.length; i++) {
+      const row = new RemindRow();
+      row.key = keys[i];
+      row.label = scopeLabelOf(keys[i], action);
+      rows.push(row);
+    }
+    scopeRows.value = rows;
+  }
+
+  /**
+   * 打开保存 / 删除范围弹窗。只在编辑重复日程时调用：
+   * THIS-仅此日程 / FOLLOWING-此及后续 / ALL-所有日程。
+   */
+  function openScopeSheet(action: string): void {
+    if (scopeOpen.value) {
+      return;
+    }
+    scopeAction = action;
+    buildScopeRows(action);
+    hideOtherPopups("scope");
+    callPopup(scopePopupRef.value, "open");
+  }
+
+  function closeScope(): void {
+    callPopup(scopePopupRef.value, "close");
+  }
+
+  /** 保存。scope 只在编辑重复日程时由范围弹窗传入；新建 / 非重复日程传空串。 */
+  async function performSave(scope: string): Promise<void> {
     if (saving || detailLoading || !canSave.value) {
       return;
     }
@@ -2012,7 +2084,7 @@
     try {
       if (editingId.length > 0) {
         const dto = new CalendarEventUpdateDto();
-        fillUpdateDto(dto);
+        fillUpdateDto(dto, scope);
         const res = await apiCalendarUpdate(dto);
         if (apiResCode(res) != SUCCESS_CODE) {
           saving = false;
@@ -2048,6 +2120,60 @@
     }
   }
 
+  /** 删除。scope 只在删除重复日程时由范围弹窗传入；非重复日程传空串，请求体不带 scope。 */
+  async function performDelete(scope: string): Promise<void> {
+    if (saving || editingId.length == 0) {
+      return;
+    }
+    saving = true;
+    try {
+      const req = new CalendarIdReq();
+      req.id = editingId;
+      if (scope.length > 0) {
+        req.scope = scope;
+      }
+      const res = await apiCalendarDelete(req);
+      if (apiResCode(res) != SUCCESS_CODE) {
+        saving = false;
+        return;
+      }
+      removeScheduleEvent(editingId);
+      uni.showToast({ title: t("Mobile.Discover.scheduleDeleted"), icon: "none" });
+      setTimeout(() => {
+        uni.navigateBack();
+      }, 400);
+    } catch (error) {
+      saving = false;
+      const message = apiErrorMessage(error);
+      uni.showToast({
+        title: message.length > 0 ? message : t("Mobile.Discover.scheduleDelete"),
+        icon: "none",
+      });
+    }
+  }
+
+  function onPickScope(key: string): void {
+    const action = scopeAction;
+    closeScope();
+    if (action == "delete") {
+      void performDelete(key);
+    } else {
+      void performSave(key);
+    }
+  }
+
+  async function onSave(): Promise<void> {
+    if (saving || detailLoading || !canSave.value) {
+      return;
+    }
+    // 编辑重复日程：先选修改范围再提交；新建与非重复日程保持原保存逻辑。
+    if (editingId.length > 0 && editingRepeating) {
+      openScopeSheet("save");
+      return;
+    }
+    await performSave("");
+  }
+
   function readQueryText(options: any, key: string): string {
     if (options == null) {
       return "";
@@ -2076,7 +2202,9 @@
     if (event.endTime.length > 0) {
       endTime.value = event.endTime;
     }
-    repeat.value = event.repeat.length > 0 ? event.repeat : "none";
+    repeat.value = event.repeat.length > 0 ? event.repeat : REPEAT_MODE_NONE;
+    // 详情回显时记录是否属于重复系列：保存 / 删除需要弹范围选择（非重复日程保持原逻辑）。
+    editingRepeating = repeat.value != REPEAT_MODE_NONE;
     remind.value = event.remind.length > 0 ? event.remind : "m15";
     pickedPeople = decodePeople(event.people);
     hydratePicked();
@@ -2087,7 +2215,13 @@
   }
 
   function onDelete(): void {
-    if (saving || editingId.length == 0 || deleteOpen.value) {
+    // 详情未回包前不删：此时还不知道是否重复系列，无法决定要不要弹范围选择。
+    if (saving || detailLoading || editingId.length == 0 || deleteOpen.value || scopeOpen.value) {
+      return;
+    }
+    // 重复日程：先选删除范围并直接执行；非重复日程保持原确认弹窗。
+    if (editingRepeating) {
+      openScopeSheet("delete");
       return;
     }
     const name = title.value.trim();
@@ -2111,6 +2245,10 @@
   onBackPress((options: OnBackPressOptions): boolean => {
     if (options.from == "navigateBack") {
       return false;
+    }
+    if (scopeOpen.value) {
+      closeScope();
+      return true;
     }
     if (deleteOpen.value) {
       closeDelete();
@@ -2136,32 +2274,9 @@
   });
   // #endif
 
+  /** 非重复日程：确认删除弹窗点「删除」后走这里，不提交 scope。 */
   async function confirmDelete(): Promise<void> {
-    if (saving || editingId.length == 0) {
-      return;
-    }
-    saving = true;
-    try {
-      const req = new CalendarIdReq();
-      req.id = editingId;
-      const res = await apiCalendarDelete(req);
-      if (apiResCode(res) != SUCCESS_CODE) {
-        saving = false;
-        return;
-      }
-      removeScheduleEvent(editingId);
-      uni.showToast({ title: t("Mobile.Discover.scheduleDeleted"), icon: "none" });
-      setTimeout(() => {
-        uni.navigateBack();
-      }, 400);
-    } catch (error) {
-      saving = false;
-      const message = apiErrorMessage(error);
-      uni.showToast({
-        title: message.length > 0 ? message : t("Mobile.Discover.scheduleDelete"),
-        icon: "none",
-      });
-    }
+    await performDelete("");
   }
 
   function leaveMissing(): void {
@@ -2793,6 +2908,19 @@
     transform: rotate(45deg);
   }
 
+  /* 选择重复：整页列表，返回键在左、标题居中，选中行蓝色文字 + 右侧蓝色勾 */
+  .repeat {
+    height: 100%;
+    background-color: #ffffff;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .repeat__scroll {
+    flex: 1;
+    min-height: 0;
+  }
+
   .remind__title {
     margin-top: 8px;
     margin-bottom: 8px;
@@ -2830,6 +2958,11 @@
     font-size: 16px;
     color: #1f2329;
     line-height: 22px;
+  }
+
+  /* 选择重复的选中项：文字高亮（行高、间距与提醒弹窗一致） */
+  .remind__label--on {
+    color: #3370ff;
   }
 
   /* 勾选用固定尺寸图标盒：不再依赖 rotate 的 CSS 勾，避免各端行盒高度不一致 */
@@ -2907,5 +3040,58 @@
 
   .del__btn-text--danger {
     color: #ffffff;
+  }
+
+  /* 重复日程保存 / 删除范围：系统 action sheet 样式（浅灰分组底 + 白色圆角分组 + 独立取消） */
+  .scope {
+    background-color: #f2f3f5;
+    padding: 8px;
+    /* #ifndef APP */
+    padding-bottom: calc(8px + env(safe-area-inset-bottom));
+    /* #endif */
+    display: flex;
+    flex-direction: column;
+  }
+
+  .scope__group {
+    background-color: #ffffff;
+    border-radius: 12px;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .scope__action {
+    height: 56px;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+    box-sizing: border-box;
+  }
+
+  /* 分组内分隔线：末项不画 */
+  .scope__action--line {
+    border-bottom-width: 1px;
+    border-bottom-style: solid;
+    border-bottom-color: #ebedf0;
+  }
+
+  .scope__action-text {
+    font-size: 17px;
+    color: #1f2329;
+    line-height: 24px;
+    text-align: center;
+  }
+
+  .scope__cancel {
+    margin-top: 8px;
+    height: 56px;
+    border-radius: 12px;
+    background-color: #ffffff;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
   }
 </style>

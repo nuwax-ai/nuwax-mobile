@@ -48,13 +48,13 @@
         class="drawer-scroll"
         direction="vertical"
         :show-scrollbar="false"
-        :refresher-enabled="true"
+        :refresher-enabled="nativeRefresherEnabled"
         :refresher-triggered="refreshing"
         <!-- #ifndef APP-IOS -->
-        @touchstart="onDrawerSwipeTouchStart"
-        @touchmove="onDrawerSwipeTouchMove"
-        @touchend="onDrawerSwipeTouchEnd"
-        @touchcancel="onDrawerSwipeTouchCancel"
+        @touchstart="onDrawerListTouchStart"
+        @touchmove="onDrawerListTouchMove"
+        @touchend="onDrawerListTouchEnd"
+        @touchcancel="onDrawerListTouchCancel"
         <!-- #endif -->
         @scroll="handleStickyScroll"
         @scrolltolower="handleScrollTolower"
@@ -1019,6 +1019,86 @@
     } else resetDrawerSwipe();
   }
 
+  // #ifdef APP-ANDROID && VUE3-VAPOR
+  /** 蒸汽 Android 上开着原生下拉刷新时，scroll-view 会被包进一层刷新容器，运行时的触摸分发
+   *  就认不出这个 scroll-view，列表滑不动（docs/vapor/vapor-known-issues.md H1）。这里关掉原生
+   *  刷新，复用列表上的触摸事件自己做「顶部下拉、松手刷新」。 */
+  const nativeRefresherEnabled = false;
+  /** 触发距离约 140rpx，和原生子刷新的量级一致。 */
+  const PULL_REFRESH_TRIGGER_PX = Math.max(56, Math.round(uni.getWindowInfo().windowWidth * 140 / 750));
+  let pullTracking = false;
+  let pullStartX = 0;
+  let pullStartY = 0;
+  let pullInFlight = false;
+  /** 列表当前滚动位置，由 handleStickyScroll 回写；顶部为 0。 */
+  let pullScrollTop = 0;
+  /** 刷新入口 handleRefresh 声明在后面（UTS 不提升），在这里先用变量接住。 */
+  let pullRefreshRunner: (() => void) | null = null;
+
+  function beginPullTrack(x: number, y: number): void {
+    pullTracking = drawerVisible.value && !pullInFlight && pullScrollTop <= 0;
+    pullStartX = x;
+    pullStartY = y;
+  }
+
+  function movePullTrack(x: number, y: number): void {
+    if (!pullTracking) return;
+    const dx = x - pullStartX;
+    const dy = y - pullStartY;
+    // 上滑、横滑或列表已离开顶部：这一手势不是下拉刷新。
+    if (dy <= 0 || Math.abs(dx) > dy || pullScrollTop > 0) pullTracking = false;
+  }
+
+  function cancelPullTrack(): void {
+    pullTracking = false;
+  }
+
+  function endPullTrack(releaseY: number): void {
+    const fire = pullTracking && releaseY - pullStartY >= PULL_REFRESH_TRIGGER_PX;
+    cancelPullTrack();
+    if (!fire) return;
+    pullInFlight = true;
+    uni.showToast({ title: t("Mobile.Share.refresh"), icon: "none", duration: 800 });
+    pullRefreshRunner?.();
+  }
+
+  function onDrawerListTouchStart(e: UniTouchEvent): void {
+    if (e.touches.length == 1) beginPullTrack(e.touches[0].screenX, e.touches[0].screenY);
+    onDrawerSwipeTouchStart(e);
+  }
+
+  function onDrawerListTouchMove(e: UniTouchEvent): void {
+    if (e.touches.length == 1) movePullTrack(e.touches[0].screenX, e.touches[0].screenY);
+    onDrawerSwipeTouchMove(e);
+  }
+
+  function onDrawerListTouchEnd(e: UniTouchEvent): void {
+    if (e.changedTouches.length > 0) endPullTrack(e.changedTouches[0].screenY);
+    else cancelPullTrack();
+    onDrawerSwipeTouchEnd(e);
+  }
+
+  function onDrawerListTouchCancel(e: UniTouchEvent): void {
+    cancelPullTrack();
+    onDrawerSwipeTouchCancel();
+  }
+  // #endif
+  // #ifndef APP-ANDROID && VUE3-VAPOR
+  const nativeRefresherEnabled = true;
+  function onDrawerListTouchStart(e: UniTouchEvent): void {
+    onDrawerSwipeTouchStart(e);
+  }
+  function onDrawerListTouchMove(e: UniTouchEvent): void {
+    onDrawerSwipeTouchMove(e);
+  }
+  function onDrawerListTouchEnd(e: UniTouchEvent): void {
+    onDrawerSwipeTouchEnd(e);
+  }
+  function onDrawerListTouchCancel(_e: UniTouchEvent): void {
+    onDrawerSwipeTouchCancel();
+  }
+  // #endif
+
 
   /** 项目「＋」新建会话：上框到首页（对齐 PC ProjectPanel pin → /home）；PageApp 不上框。 */
   function handleAddConversation(groupKey: string): void {
@@ -1533,6 +1613,9 @@
     // 仅在列表确实开始纵向移动时交出未锁定的触点。横向锁定后保留收尾事件。
     if (!drawerSwipeLocked && Math.abs(st - stickyLastScrollTop) > STICKY_TRIGGER_EPS) resetDrawerSwipe();
     stickyLastScrollTop = st;
+    // #ifdef APP-ANDROID && VUE3-VAPOR
+    pullScrollTop = st;
+    // #endif
     drawerScrollBand.value = Math.floor(st / DRAWER_SCROLL_STEP) * DRAWER_SCROLL_STEP;
     const wasAllowed = allowSilentRefresh.value;
     allowSilentRefresh.value = st <= STICKY_TRIGGER_EPS && !refreshInFlight && !drawerSwipeLocked;
@@ -1747,6 +1830,9 @@
       console.error("performRefresh error:", error);
     } finally {
       refreshInFlight = false;
+      // #ifdef APP-ANDROID && VUE3-VAPOR
+      pullInFlight = false;
+      // #endif
       refreshing.value = false;
       allowSilentRefresh.value = stickyLastScrollTop <= STICKY_TRIGGER_EPS;
     }
@@ -1759,6 +1845,13 @@
     allowSilentRefresh.value = false;
     performRefresh();
   }
+
+  // #ifdef APP-ANDROID && VUE3-VAPOR
+  // 手势处理器在上方声明，下拉刷新的入口到这里才拿得到，接上。
+  pullRefreshRunner = (): void => {
+    handleRefresh();
+  };
+  // #endif
 
   /** 触底加载项目下一页（对齐 PC loadData 翻页语义：拉一页、去重追加、保留展开态不重置）。
    *  追加页默认收起：子会话随列表回包后一页 10 个项目展开会新增大量行，

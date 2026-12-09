@@ -1,4 +1,4 @@
-package com.nuwax.pushkeepalive
+package com.nuwax.pushbridge
 
 import android.content.Context
 import android.util.Log
@@ -12,7 +12,7 @@ object PushDeliverySession {
         val accepted = user.isNotEmpty() && (environment == "test" || environment == "production")
         if (!saved.edit().putString("user", user).putString("environment", environment)
             .putBoolean("enabled", accepted && enabled).putBoolean("fallback", fallback).commit()) {
-            Log.w("NuwaxPushKeepAlive", "native session persistence failed")
+            Log.w("NuwaxPushBridge", "native session persistence failed")
         }
     }
 
@@ -20,13 +20,6 @@ object PushDeliverySession {
         // 保留设备能力标记，退出后到达的普通透传由原生直接忽略。
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
             .remove("user").remove("environment").putBoolean("enabled", false).commit()
-    }
-
-    fun canRestoreReceiver(context: Context): Boolean {
-        val saved = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        val environment = saved.getString("environment", null)
-        return !saved.getString("user", null).isNullOrEmpty() &&
-            (environment == "test" || environment == "production")
     }
 
     @JvmStatic fun isEnabled(context: Context): Boolean {

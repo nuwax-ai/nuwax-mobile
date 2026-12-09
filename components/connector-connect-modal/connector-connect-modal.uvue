@@ -1,6 +1,6 @@
 <template>
   <!-- 连接器「连接设置」弹窗：连接说明（guideMd）+ 动态凭证字段 -->
-  <uni-modal-popup ref="popupRef" position="center" width="88%" :show-header="false" :body-scroll="false" @update-visible="handleVisible">
+  <uni-modal-popup ref="popupRef" position="center" width="88%" :show-header="false" :body-scroll="false" :host-bottom-inset="hostBottomInset" @update-visible="handleVisible">
     <view class="connect-modal">
       <view class="connect-modal__header">
         <text class="connect-modal__title">{{ title.length > 0 ? title : t("Mobile.CreateHub.connector") }}</text>
@@ -11,17 +11,25 @@
       </view>
       <text class="connect-modal__hint">{{ t("Mobile.ConnectorList.credentialHint") }}</text>
       <view class="connect-modal__body">
-        <!-- 连接说明：详情接口 guideMd（Markdown），放在凭证字段之前 -->
-        <view v-if="hasGuide" class="connect-modal__guide">
+        <!-- 连接说明：详情接口 guideMd（Markdown），放在凭证字段之前。
+             键盘弹起后可用高度不够时 guideBoxHeight 会被压小甚至归零（归零即整块隐藏）。 -->
+        <view v-if="guideVisible" class="connect-modal__guide">
           <text class="connect-modal__guide-title">{{ t("Mobile.ConnectorList.guideTitle") }}</text>
-          <scroll-view class="connect-modal__guide-box" direction="vertical" :show-scrollbar="true">
+          <scroll-view class="connect-modal__guide-box" direction="vertical" :show-scrollbar="true" :style="guideBoxStyle">
             <markdown-doc :text="guideMd" />
           </scroll-view>
         </view>
         <scroll-view class="connect-modal__fields" direction="vertical" :show-scrollbar="false" :style="fieldsStyle">
           <view v-for="field in localFields" :key="field.name" class="connect-modal__field">
             <text class="connect-modal__label">{{ field.label }}</text>
-            <input class="connect-modal__input" :password="field.secret" :placeholder="field.placeholder" v-model="field.value" />
+            <input
+              class="connect-modal__input"
+              :password="field.secret"
+              :placeholder="field.placeholder"
+              :adjust-position="inputAdjustPosition"
+              v-model="field.value"
+              @keyboardheightchange="onFieldKeyboardHeightChange"
+            />
           </view>
         </scroll-view>
       </view>
@@ -33,7 +41,7 @@
 </template>
 
 <script setup lang="uts">
-  import { computed, ref, type ComponentPublicInstance } from "vue";
+  import { computed, onMounted, onUnmounted, ref, type ComponentPublicInstance } from "vue";
   import UniModalPopup from "@/components/uni-modal-popup/uni-modal-popup.uvue";
   import MarkdownDoc from "@/components/markdown-doc/markdown-doc.uvue";
   import { ConnectorCredentialField } from "@/types/interfaces/connector";
@@ -73,16 +81,161 @@
   const localFields = ref<ConnectorCredentialField[]>([] as ConnectorCredentialField[]);
   const hasGuide = computed((): boolean => props.guideMd.trim().length > 0);
 
+  /** 说明区高度上限（px） */
+  const GUIDE_BOX_HEIGHT = 220;
+  /** 居中面板高度上限（px），与 uni-modal-popup 的 .uni-modal-popup__panel--center max-height 同值 */
+  const PANEL_MAX_HEIGHT = 480;
+  /** 面板固定高度（px）：padding 30 + 头部 26 + 提示 23 + 说明标题区 33 + 提交按钮 54 */
+  const PANEL_BASE_CHROME = 166;
+  /** 面板与屏幕上下边的最小留白（px） */
+  const PANEL_EDGE_GAP = 12;
+  /** 键盘高度过滤门限（px）：小抖动不当成键盘弹起 */
+  const KEYBOARD_MIN_HEIGHT = 60;
+
   /**
-   * 字段区高度：内容少时跟内容走；有连接说明时上限收紧到 250px
-   * （说明区固定 180px），保证「说明 + 字段 + 连接按钮」在弹窗内一屏可见。
+   * iOS 键盘高度（px）。page-container 是原生层，iOS 键盘弹起时不做自动避让
+   * （既不 resize 也不 pan），居中面板会被键盘盖住下半截——表现就是连接说明还在、
+   * 下面的凭证输入框看不见。这里读键盘高度，交给 uni-modal-popup 做宿主底部预留。
+   * 非 iOS 恒为 0，不注册监听，系统避让保持原样。
+   */
+  const keyboardHeight = ref<number>(0);
+
+  const keyboardOpen = computed((): boolean => keyboardHeight.value >= KEYBOARD_MIN_HEIGHT);
+
+  /** 宿主底部预留高度：等于键盘高度，居中面板整体落在键盘上方 */
+  const hostBottomInset = computed((): number => keyboardOpen.value ? keyboardHeight.value : 0);
+
+  /**
+   * iOS 关闭 input 默认上推策略：系统默认优先滚 scroll-view、无滚动区则 transform 上移页面，
+   * 会与手动底部预留叠加成二次位移。其余平台保持默认（系统避让本身就是对的）。
+   */
+  const inputAdjustPosition = computed((): boolean => {
+    let adjust = true;
+    // #ifdef APP-IOS
+    adjust = false;
+    // #endif
+    return adjust;
+  });
+
+  /** 字段区内容高度（每个字段 = 上间距 12 + 标签 + input 39 + 间距 5） */
+  const fieldsContentHeight = computed((): number => localFields.value.length * 74);
+
+  /** 字段区高度上限：有连接说明时收紧，给说明留位置 */
+  const fieldsMaxHeight = computed((): number => hasGuide.value ? 250 : 360);
+
+  /**
+   * 键盘态下面板超出可用高度的像素数（<= 0 表示一屏放得下，不压缩）。
+   * 可用高度 = min(面板上限, 窗口高 - 键盘高 - 上下留白)。
+   */
+  const panelOverflow = computed((): number => {
+    if (!keyboardOpen.value) {
+      return 0;
+    }
+    let winHeight = 0;
+    try {
+      winHeight = uni.getWindowInfo().windowHeight;
+    } catch (_eWin) {
+      winHeight = 0;
+    }
+    if (winHeight <= 0) {
+      return 0;
+    }
+    const available = Math.min(PANEL_MAX_HEIGHT, winHeight - keyboardHeight.value - PANEL_EDGE_GAP * 2);
+    const content = PANEL_BASE_CHROME +
+      (hasGuide.value ? GUIDE_BOX_HEIGHT : 0) +
+      Math.min(fieldsContentHeight.value, fieldsMaxHeight.value);
+    return content - available;
+  });
+
+  /**
+   * 说明区高度：键盘态放不下时先压说明（说明本身可滚动，压缩不丢内容）；
+   * 压到 0 就整块隐藏，再由字段区继续让位。
+   */
+  const guideBoxHeight = computed((): number => {
+    if (!hasGuide.value) {
+      return 0;
+    }
+    const overflow = panelOverflow.value;
+    if (overflow <= 0) {
+      return GUIDE_BOX_HEIGHT;
+    }
+    const height = GUIDE_BOX_HEIGHT - overflow;
+    return height > 0 ? height : 0;
+  });
+
+  const guideVisible = computed((): boolean => hasGuide.value && guideBoxHeight.value > 0);
+
+  const guideBoxStyle = computed((): string => "height: " + guideBoxHeight.value + "px;");
+
+  /**
+   * 字段区高度：内容少时跟内容走；有连接说明时上限收紧到 250px。
+   * 键盘态说明区已经被压到底仍放不下时，再压字段区（字段区内部可滚动）。
    */
   const fieldsStyle = computed((): string => {
-    const content = localFields.value.length * 74;
-    const maxHeight = hasGuide.value ? 250 : 360;
-    const height = content > maxHeight ? maxHeight : content;
+    const content = fieldsContentHeight.value;
+    const maxHeight = fieldsMaxHeight.value;
+    let height = content > maxHeight ? maxHeight : content;
+    const overflow = panelOverflow.value;
+    if (overflow > 0) {
+      // 说明区最多只能吸收 GUIDE_BOX_HEIGHT，剩余缺口从字段区扣
+      const guideBase = hasGuide.value ? GUIDE_BOX_HEIGHT : 0;
+      const rest = overflow - guideBase;
+      if (rest > 0) {
+        height = height - rest;
+      }
+    }
+    // 兜底保留一个字段的高度：再挤也不能把输入框压没（横屏等极窄场景宁可让面板略超出可用高度）
+    if (localFields.value.length > 0 && height < 74) {
+      height = 74;
+    }
     return "height: " + height + "px;";
   });
+
+  // ===== iOS 键盘监听（非 iOS 不注册，避免影响系统自带避让） =====
+  // #ifdef APP-IOS
+  /** uni.onKeyboardHeightChange 监听 id（0 = 未注册） */
+  let keyboardListenerId: number = 0;
+
+  /** 全局键盘高度 → 底部预留 + 说明/字段区压缩的唯一驱动源 */
+  const onKeyboardHeightChangeHandler = (res: any): void => {
+    let height = 0;
+    try {
+      const obj = res as UTSJSONObject;
+      const raw = obj["height"];
+      if (raw != null) {
+        const n = parseFloat(`${raw}`);
+        if (!isNaN(n) && n > 0) {
+          height = n;
+        }
+      }
+    } catch (_eObj) {
+      // ignore
+    }
+    keyboardHeight.value = height;
+  };
+
+  onMounted(() => {
+    keyboardListenerId = uni.onKeyboardHeightChange(onKeyboardHeightChangeHandler);
+  });
+
+  onUnmounted(() => {
+    if (keyboardListenerId != 0) {
+      uni.offKeyboardHeightChange(keyboardListenerId);
+      keyboardListenerId = 0;
+    }
+  });
+  // #endif
+
+  /**
+   * 输入框自带的键盘高度事件（iOS 兜底）：全局监听没回调时，聚焦/收起的首帧也能拿到高度。
+   * 其他平台不写入，避免与系统避让叠加。
+   */
+  const onFieldKeyboardHeightChange = (res: UniInputKeyboardHeightChangeEvent): void => {
+    // #ifdef APP-IOS
+    const height = res.detail.height;
+    keyboardHeight.value = height > 0 ? height : 0;
+    // #endif
+  };
 
   function callPopup(inst: any | null, method: string): void {
     if (inst != null) (inst as ComponentPublicInstance).$callMethod(method);
@@ -206,6 +359,7 @@
   }
 
   .connect-modal__guide-box {
+    /* 常态 220px 由 guideBoxStyle 内联下发（键盘态会压缩），这里只作兜底 */
     height: 220px;
     margin-top: 5px;
     padding: 7px 9px;

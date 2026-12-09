@@ -9,7 +9,7 @@
 
 | 脚本 | 阶段 | 作用 |
 |------|------|------|
-| `../../../local-base-env.sh` | * | 统一 `NUWAX_*` / 兼容旧变量 |
+| `../../local-base-env.sh` | * | 统一 `NUWAX_*` / 兼容旧变量 |
 | `official/setup_sdk.sh` | A | 下载/校验 SDK，同步工作副本 + gradle-wrapper + local.properties |
 | `ensure_env.sh` | * | JAVA_HOME / ANDROID_HOME |
 | `configure_app.py` | A | 包名 / appid / AppKey / 精简示例与可选远程依赖；默认打入 HX `debug-server`（`ENABLE_HX_DEBUG`） |

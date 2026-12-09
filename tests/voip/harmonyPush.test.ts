@@ -6,7 +6,6 @@ const kits = vi.hoisted(() => ({
   receive: vi.fn(), loadAsset: vi.fn(), report: vi.fn(), reportError: vi.fn(), reportState: vi.fn(), reportOutgoing: vi.fn(), reportAudio: vi.fn(),
   onCall: vi.fn(), createPicture: vi.fn(), createImageSource: vi.fn(), createCallId: vi.fn(),
   getOutputDevices: vi.fn(), getAvailableDevices: vi.fn(), setCommunicationDevice: vi.fn(),
-  isEnhancedRoutingSupported: vi.fn(), selectOutputDevice: vi.fn(),
   setDefaultOutputDevice: vi.fn(), getDefaultOutputDevice: vi.fn(), isAudioSessionActivated: vi.fn(),
   activateAudioSession: vi.fn(), deactivateAudioSession: vi.fn(), setAudioSessionScene: vi.fn(),
   onOutputDeviceChange: vi.fn(), offOutputDeviceChange: vi.fn(),
@@ -72,12 +71,7 @@ vi.mock('@kit.AudioKit', () => ({ audio: {
     getRoutingManager: () => ({
       getPreferredOutputDeviceForRendererInfoSync: kits.getOutputDevices,
       getDevicesSync: kits.getAvailableDevices,
-      getAvailableDevices: kits.getAvailableDevices,
       setCommunicationDevice: kits.setCommunicationDevice,
-    }),
-    getDeviceEnhanceManager: () => ({
-      isEnhancedRoutingSupported: kits.isEnhancedRoutingSupported,
-      selectOutputDevice: kits.selectOutputDevice,
     }),
     getSessionManager: () => ({
       isAudioSessionActivated: kits.isAudioSessionActivated,
@@ -93,7 +87,6 @@ vi.mock('@kit.AudioKit', () => ({ audio: {
   AudioSessionScene: { AUDIO_SESSION_SCENE_VOICE_COMMUNICATION: 'call' },
   AudioConcurrencyMode: { CONCURRENCY_MIX_WITH_OTHERS: 'mix' },
   StreamUsage: { STREAM_USAGE_VIDEO_COMMUNICATION: 'video', STREAM_USAGE_VOICE_COMMUNICATION: 'voice', STREAM_USAGE_MUSIC: 'music', STREAM_USAGE_RINGTONE: 'ringtone' },
-  DeviceUsage: { CALL_OUTPUT_DEVICES: 'call-output' },
   CommunicationDeviceType: { SPEAKER: 'speaker' },
   DeviceFlag: { OUTPUT_DEVICES_FLAG: 'output' },
   DeviceType: {
@@ -152,8 +145,6 @@ beforeEach(() => {
   kits.createCallId.mockReset().mockReturnValue('local-system-call');
   kits.getOutputDevices.mockReset().mockReturnValue([{ deviceType: 'earpiece' }]);
   kits.getAvailableDevices.mockReset().mockReturnValue([{ deviceType: 'earpiece' }, { deviceType: 'speaker' }]);
-  kits.isEnhancedRoutingSupported.mockReset().mockReturnValue(true);
-  kits.selectOutputDevice.mockReset().mockResolvedValue(undefined);
   kits.getDefaultOutputDevice.mockReset().mockReturnValue('default');
   kits.isAudioSessionActivated.mockReset().mockReturnValue(false);
   kits.setAudioSessionScene.mockReset();
@@ -554,7 +545,6 @@ describe('Harmony system call cold start', () => {
         expect(kits.setDefaultOutputDevice.mock.calls).toEqual([['earpiece'], ['speaker']]);
       }
       expect(kits.activateAudioSession).toHaveBeenCalledOnce();
-      expect(kits.selectOutputDevice).toHaveBeenCalledWith(expect.objectContaining({ deviceType: route }));
       VoipBridge.finish('ended', false);
       await vi.waitFor(() => expect(kits.deactivateAudioSession).toHaveBeenCalledOnce());
       expect(kits.setDefaultOutputDevice).toHaveBeenLastCalledWith('default');
@@ -586,23 +576,23 @@ describe('Harmony system call cold start', () => {
     expect(VoipBridge.audioRoute).toBe('earpiece');
   });
 
-  it('routes ArkWeb music audio to the earpiece instead of only changing the call session', async () => {
+  it('reports the actual ArkWeb output when the system changes only the call session', async () => {
     setup();
     VoipBridge.adopt(ringingCall('audio'));
     let voiceDevice = 'speaker';
-    let mediaDevice = 'speaker';
-    kits.getOutputDevices.mockImplementation(({ usage }) => [{ deviceType: usage === 'music' ? mediaDevice : voiceDevice }]);
+    kits.isAudioSessionActivated.mockReturnValue(true);
+    kits.getDefaultOutputDevice.mockReturnValue('speaker');
+    kits.getOutputDevices.mockImplementation(({ usage }) => [{ deviceType: usage === 'music' ? 'speaker' : voiceDevice }]);
     kits.setDefaultOutputDevice.mockImplementation(async device => { voiceDevice = device; });
-    kits.selectOutputDevice.mockImplementation(async device => { mediaDevice = device.deviceType; });
 
     VoipBridge.speaker(false);
     await vi.waitFor(() => expect(VoipBridge.audioRoutePending).toBe(false));
     expect(voiceDevice).toBe('earpiece');
-    expect(mediaDevice).toBe('earpiece');
-    expect(VoipBridge.audioRoute).toBe('earpiece');
+    expect(VoipBridge.audioRoute).toBe('speaker');
 
     VoipBridge.finish('ended', false);
-    await vi.waitFor(() => expect(mediaDevice).toBe('speaker'));
+    await vi.waitFor(() => expect(voiceDevice).toBe('speaker'));
+    expect(kits.deactivateAudioSession).not.toHaveBeenCalled();
   });
 
   it.each([['sco', 'bluetooth'], ['wired', 'headset']])(
@@ -614,7 +604,7 @@ describe('Harmony system call cold start', () => {
       VoipBridge.speaker(true, false);
       await vi.waitFor(() => expect(VoipBridge.audioRoutePending).toBe(false));
       expect(kits.setCommunicationDevice).not.toHaveBeenCalled();
-      expect(kits.selectOutputDevice).not.toHaveBeenCalled();
+      expect(kits.setDefaultOutputDevice).not.toHaveBeenCalled();
       expect(VoipBridge.queue).toContainEqual(expect.objectContaining({ type: 'audioRoute', selected: route }));
       VoipBridge.finish('ended', false);
       expect(kits.deactivateAudioSession).not.toHaveBeenCalled();

@@ -46,9 +46,6 @@ interface CallAudioRouting {
   callId: string
   session: audio.AudioSessionManager
   previousDevice: audio.DeviceType
-  previousMediaDevice?: audio.AudioDeviceDescriptor
-  enhanced?: audio.AudioDeviceEnhanceManager
-  enhancedSelected: boolean
   ownsSession: boolean
   currentDevice?: audio.DeviceType
   listener: (event: audio.CurrentOutputDeviceChangedEvent) => void
@@ -1582,20 +1579,11 @@ export class VoipBridge {
     VoipBridge.emit('audioRoute')
     VoipBridge.emit('speaker', '', undefined, '', VoipBridge.speakerEnabled)
   }
-  /** ArkWeb's remote WebRTC renderer uses the music route on HarmonyOS. */
+  /** 切换系统通话会话，界面仍按实际渲染器的输出设备回报路由。 */
   private static async setCallAudioDevice(id: string, enabled: boolean): Promise<void> {
     let routing = VoipBridge.callAudioRouting
     if (!routing) {
-      const manager = audio.getAudioManager()
-      const session = manager.getSessionManager()
-      const devices = manager.getRoutingManager().getPreferredOutputDeviceForRendererInfoSync({
-        usage: audio.StreamUsage.STREAM_USAGE_MUSIC, rendererFlags: 0,
-      })
-      let enhanced: audio.AudioDeviceEnhanceManager | undefined
-      try {
-        const available = manager.getDeviceEnhanceManager?.()
-        if (available?.isEnhancedRoutingSupported()) enhanced = available
-      } catch (_) {}
+      const session = audio.getAudioManager().getSessionManager()
       const listener = (event: audio.CurrentOutputDeviceChangedEvent): void => {
         const active = VoipBridge.callAudioRouting
         if (!active || active.callId !== id || VoipBridge.current?.callId !== id) return
@@ -1603,8 +1591,7 @@ export class VoipBridge {
         VoipBridge.refreshAudioRoute()
       }
       routing = {
-        callId: id, session, listener, ownsSession: false, enhancedSelected: false,
-        previousMediaDevice: devices[0], enhanced,
+        callId: id, session, listener, ownsSession: false,
         previousDevice: session.isAudioSessionActivated() ? session.getDefaultOutputDevice() : audio.DeviceType.DEFAULT,
       }
       session.on('currentOutputDeviceChanged', listener)
@@ -1618,15 +1605,6 @@ export class VoipBridge {
     }
     if (VoipBridge.current?.callId !== id) return
     await session.setDefaultOutputDevice(enabled ? audio.DeviceType.SPEAKER : audio.DeviceType.EARPIECE)
-    if (VoipBridge.current?.callId !== id) return
-    if (routing.enhanced) {
-      const target = enabled ? audio.DeviceType.SPEAKER : audio.DeviceType.EARPIECE
-      const device = audio.getAudioManager().getRoutingManager()
-        .getAvailableDevices(audio.DeviceUsage.CALL_OUTPUT_DEVICES).find(item => item.deviceType === target)
-      if (!device) throw new Error('CALL_AUDIO_OUTPUT_UNAVAILABLE')
-      await routing.enhanced.selectOutputDevice(device)
-      routing.enhancedSelected = true
-    }
   }
   private static restoreCallAudioDevice(id: string): void {
     VoipBridge.audioRouteWork = VoipBridge.audioRouteWork.then(async () => {
@@ -1636,9 +1614,6 @@ export class VoipBridge {
       const session = routing.session
       try { session.off('currentOutputDeviceChanged', routing.listener) } catch (_) {}
       try {
-        if (routing.enhancedSelected && routing.previousMediaDevice) {
-          try { await routing.enhanced?.selectOutputDevice(routing.previousMediaDevice) } catch (_) {}
-        }
         await session.setDefaultOutputDevice(routing.previousDevice)
       } finally {
         if (routing.ownsSession && session.isAudioSessionActivated()) await session.deactivateAudioSession()

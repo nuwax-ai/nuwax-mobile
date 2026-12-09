@@ -5,8 +5,8 @@
       按天分组（今天/昨天/前天/N天前/M月D日/跨年带年/时间未知）
     - 搜索框是模式切换不是过滤：有关键词 = 搜平台用户直加（searchContacts），
       清空 = 回看记录（记录里的人都已在通讯录里，过滤他们没有意义）
-    - 三态行整行点按进单聊（createP2p 幂等，PC DEV-418 口径：未通过的行也响应，
-      宁可进去被闸住也不能点了没反应）；incoming 行附「同意/拒绝」按钮（直接调接口）
+    - 已互加（status=1）的行整行点按进单聊；未添加的请求行（status=2/3）点整行不建会话，
+      动作收敛到行内「同意/拒绝」按钮（直接调接口）
     - 搜索结果行四态：添加 / 同意 / 等待验证 / 已添加——判据是我的通讯录 status，
       不是搜索结果自己（搜到已申请过我的人要给「同意」，给「添加」会两边对着等）；
       整行点按同样进单聊（按钮 .stop 防冒泡）
@@ -166,21 +166,30 @@
                     <text v-if="row.status == 3" class="np-row__state">{{ t("Mobile.Message.newPartnerWaiting") }}</text>
                     <text v-else-if="row.status == 1" class="np-row__state">{{ t("Mobile.Message.newPartnerAdded") }}</text>
                   </view>
-                  <!-- 副标题即 applyMsg：超过一行折叠显示「…」，行尾「展开」点开看全文 -->
-                  <view v-if="row.subtitle.length > 0" class="np-row__subtitle-row">
+                  <!-- 副标题即 applyMsg：超过一行折叠显示「…」，行尾「展开」点开看全文。
+                       展开后换用纵向容器（文本占满宽度才会自动换行，横向 flex 在 H5 会撑成一行）。 -->
+                  <view
+                    v-if="row.subtitle.length > 0"
+                    :class="row.subtitleExpanded ? 'np-row__subtitle-block' : 'np-row__subtitle-row'"
+                  >
                     <text
                       v-if="row.subtitleExpanded"
-                      class="np-row__subtitle"
+                      class="np-row__subtitle np-row__subtitle--expanded"
                     >{{ row.subtitle }}</text>
                     <text
                       v-else
                       class="np-row__subtitle np-row__subtitle--collapsed text-ellipsis"
                     >{{ row.subtitle }}</text>
-                    <text
+                    <!-- 展开入口用 view 承接点击（App-Android 上 text 的点击会冒泡到整行），并加内边距扩点击热区；
+                         touchstart 落位记守卫，兜住 Android 端子节点 .stop 失效时误触整行进会话 -->
+                    <view
                       v-if="row.subtitleOverflow && !row.subtitleExpanded"
                       class="np-row__expand"
+                      @touchstart="markExpandTouch(row)"
                       @click.stop="expandSubtitle(row)"
-                    >{{ t("Mobile.Message.newPartnerExpand") }}</text>
+                    >
+                      <text class="np-row__expand-text">{{ t("Mobile.Message.newPartnerExpand") }}</text>
+                    </view>
                   </view>
                   <!-- 隐藏测量节点：宽度跟随主列，量它是否超过一行（见 measureRowSubtitles） -->
                   <view
@@ -191,10 +200,11 @@
                   </view>
                 </view>
               </view>
-              <!-- incoming 的同意/拒绝：单独一行不挤名字右侧（中文长名会被压剩两三字） -->
-              <view v-if="row.status == 2" class="np-row__actions">
+              <!-- incoming 的同意/拒绝：单独一行放内容下方、靠右；
+                   容器 touchstart 记守卫，同款兜住 Android 端 .stop 失效 -->
+              <view v-if="row.status == 2" class="np-row__actions" @touchstart="markActionsTouch">
                 <view
-                  class="np-btn"
+                  class="np-btn np-btn--first"
                   :class="{ 'np-btn--disabled': busyUserId == row.userId }"
                   hover-class="np-btn--ghost-active"
                   @click.stop="handleReject(row)"
@@ -454,8 +464,60 @@
     }
   }
 
+  // App-Android 不追踪 ref 数组内实例属性的原地变更（team-list 同款平台缺陷）：
+  // subtitleExpanded / subtitleOverflow 置位后 v-for 行不重渲，展开点了没反应——
+  // 写回去抖合并一次整表重建赋值强制重渲（key 稳定，H5/iOS 无副作用）。
+  let rowsRefreshTimer = 0;
+
+  function scheduleRowsRefresh(): void {
+    if (rowsRefreshTimer != 0) {
+      return;
+    }
+    rowsRefreshTimer = setTimeout((): void => {
+      rowsRefreshTimer = 0;
+      if (pageDisposed) {
+        return;
+      }
+      const live = dayGroups.value;
+      const copy: NpDayGroup[] = [] as NpDayGroup[];
+      for (let i = 0; i < live.length; i++) {
+        const group = new NpDayGroup();
+        group.label = live[i].label;
+        const rows: NpRecord[] = [] as NpRecord[];
+        for (let j = 0; j < live[i].rows.length; j++) {
+          rows.push(live[i].rows[j]);
+        }
+        group.rows = rows;
+        copy.push(group);
+      }
+      dayGroups.value = copy;
+    }, 30);
+  }
+
   /** 副标题行高（.np-row__subtitle 的 line-height，px）。 */
   const SUBTITLE_LINE_HEIGHT = 19;
+
+  /**
+   * 副标题是否放不下一行的粗略估算（选择器量不到高度时的兜底，部分平台隐藏节点不参与测量）。
+   * 12px 字号下 CJK/全角约 12px 宽，其余约 6.5px；可用宽度 = 屏宽 - 行内边距 16×2 - 头像 40 - 间距 12。
+   */
+  function subtitleWidthOverflows(text: string): boolean {
+    let width = 0;
+    for (let i = 0; i < text.length; i++) {
+      const code = text.charCodeAt(i);
+      if (code == null) {
+        continue;
+      }
+      width += code > 0x2E80 ? 12 : 6.5;
+    }
+    let windowWidth = 375;
+    try {
+      windowWidth = uni.getWindowInfo().windowWidth;
+    } catch (_e) {
+      windowWidth = 375;
+    }
+    return width > windowWidth - 84;
+  }
 
   /**
    * 量副标题（applyMsg）是否超过一行。模板里为每条未测量记录挂了一个隐藏文本节点
@@ -501,7 +563,14 @@
         if (list.length != pending.length) {
           if (attempt < 3) {
             setTimeout((): void => measureRowSubtitles(attempt + 1), 150);
+            return;
           }
+          // 节点没被选择器查到（部分平台隐藏节点不参与查询）：按字符宽度粗估兜底
+          for (let i = 0; i < pending.length; i++) {
+            pending[i].subtitleOverflow = subtitleWidthOverflows(pending[i].subtitle);
+            pending[i].subtitleMeasured = true;
+          }
+          scheduleRowsRefresh();
           return;
         }
         // 高度全是 0 = 渲染/布局还没就绪（节点刚挂上），退回重试，避免误判成「只有一行」
@@ -512,8 +581,17 @@
             laidOut++;
           }
         }
-        if (laidOut == 0 && attempt < 3) {
-          setTimeout((): void => measureRowSubtitles(attempt + 1), 150);
+        if (laidOut == 0) {
+          if (attempt < 3) {
+            setTimeout((): void => measureRowSubtitles(attempt + 1), 150);
+            return;
+          }
+          // 重试后仍量不到高度（例如 Android 端隐藏节点不参与测量）：按字符宽度粗估，保证「展开」能出来
+          for (let i = 0; i < pending.length; i++) {
+            pending[i].subtitleOverflow = subtitleWidthOverflows(pending[i].subtitle);
+            pending[i].subtitleMeasured = true;
+          }
+          scheduleRowsRefresh();
           return;
         }
         for (let i = 0; i < pending.length; i++) {
@@ -522,12 +600,34 @@
           pending[i].subtitleOverflow = height > SUBTITLE_LINE_HEIGHT * 1.5;
           pending[i].subtitleMeasured = true;
         }
+        scheduleRowsRefresh();
       });
   }
 
-  /** 展开副标题全文（超过一行的 applyMsg）。与参考稿一致只做单向展开，暂不提供「收起」。 */
+  /** 展开副标题全文（超过一行的 applyMsg）。与参考稿一致只做单向展开，暂不提供「收起」。
+   *  Android 不追踪实例属性原地变更，置位后须整表重建一次才会上屏。 */
   function expandSubtitle(row: NpRecord): void {
     row.subtitleExpanded = true;
+    scheduleRowsRefresh();
+  }
+
+  // ===== 行内控件抬手守卫 =====
+  // Android 端个别场景子节点 @click.stop 不生效（同 im-group-members 模式按钮），
+  // 抬手后整行 onClick 仍会触发并跳会话。行内控件 touchstart 落位记短时效守卫，
+  // handleRowTap 据此吞掉整行点击；「展开」还会兜底执行一次展开（子节点 click 可能没触发）。
+  let innerTouchGuardUntil = 0;
+  let expandTouchRowId = "";
+
+  /** 按在「展开」上：记守卫 + 记住行，供行点击兜底展开。 */
+  function markExpandTouch(row: NpRecord): void {
+    expandTouchRowId = row.userId;
+    innerTouchGuardUntil = Date.now() + 600;
+  }
+
+  /** 按在「同意/拒绝」按钮区：只记守卫（按钮自身 click 负责动作）。 */
+  function markActionsTouch(): void {
+    expandTouchRowId = "";
+    innerTouchGuardUntil = Date.now() + 600;
   }
 
   /** 通讯录刷新后重算搜索行动作（判据是我的通讯录，不是搜索结果自己）。
@@ -597,6 +697,11 @@
             row.fallbackLine1 = avatarLetter(row.displayName);
             // 备注（副标题）只来自 applyMsg；没有就不展示，不再回落账号/默认申请文案
             row.subtitle = row.applyMsg.trim();
+            // #ifdef APP-ANDROID
+            // Android 端选择器量不到隐藏文本节点的高度（「展开」不出现），直接按字符宽度估算
+            row.subtitleOverflow = row.subtitle.length > 0 && subtitleWidthOverflows(row.subtitle);
+            row.subtitleMeasured = true;
+            // #endif
             row.avatarDisplay = imAvatarDisplayUrl(row.avatarRaw, AVATAR_PX);
             rows.push(row);
             contactStatusByUserId.set(row.userId, row.status);
@@ -644,7 +749,7 @@
     m.avatarFailed = true;
   }
 
-  // ===== 行点按：进单聊（三态全部可点，PC DEV-418 口径）=====
+  // ===== 行点按：仅已互加（status=1）进单聊；未添加的请求行不建会话 =====
 
   /** 开单聊并跳会话页（记录行/搜索行共用）。redirectTo 替换本页：从会话返回直达
       消息列表（与 im-add-buddy 发消息同栈序）；navigating 拦连点双跳。 */
@@ -678,8 +783,23 @@
     }
   }
 
-  /** 记录行整行点按进单聊（三态全部可点，PC DEV-418 口径）。 */
+  /** 记录行整行点按：已互加进单聊；未添加的请求行忽略（不调 createP2p）。 */
   async function handleRowTap(row: NpRecord): Promise<void> {
+    // 行内控件（展开/同意/拒绝）刚被按过：Android 端 .stop 可能失效，这里吞掉整行点击
+    if (Date.now() <= innerTouchGuardUntil) {
+      const expandRowId = expandTouchRowId;
+      expandTouchRowId = "";
+      innerTouchGuardUntil = 0;
+      if (expandRowId == row.userId) {
+        expandSubtitle(row); // 子节点 click 未触发时兜底展开
+      }
+      return;
+    }
+    // 未添加的伙伴请求（对方申请我 / 我发出待验证）不建会话：点整行不再调 createP2p，
+    // 动作收敛到行内「同意/拒绝」按钮，避免对未通过的关系先开会话。
+    if (row.status != 1) {
+      return;
+    }
     await openP2pChat(row.userId, row.displayName, row.avatarRaw);
   }
 
@@ -916,6 +1036,10 @@
 
   onUnmounted(() => {
     pageDisposed = true;
+    if (rowsRefreshTimer != 0) {
+      clearTimeout(rowsRefreshTimer);
+      rowsRefreshTimer = 0;
+    }
     if (searchDebounceTimer != -1) {
       clearTimeout(searchDebounceTimer);
       searchDebounceTimer = -1;
@@ -1083,6 +1207,8 @@
   }
 
   .np-row__line {
+    flex: 1;
+    min-width: 0;
     display: flex;
     flex-direction: row;
     align-items: center;
@@ -1157,8 +1283,20 @@
     align-items: flex-start;
   }
 
+  /* 展开态：纵向容器 + 文本占满宽度，长附注才会自动换行（横向 flex 会把文本撑成一行） */
+  .np-row__subtitle-block {
+    margin-top: 4px;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .np-row__subtitle--expanded {
+    width: 100%;
+    word-break: break-all;
+  }
+
   .np-row__subtitle {
-    font-size: 13.5px;
+    font-size: 12px;
     line-height: 19px;
     color: #8f959e;
   }
@@ -1169,27 +1307,35 @@
     min-width: 0;
   }
 
-  /* 行尾「展开」：蓝色链接样式，不参与省略号计算 */
+  /* 行尾「展开」：view 承接点击（热区略大于文字），文字样式下沉到内层 text */
   .np-row__expand {
     margin-left: 6px;
     flex-shrink: 0;
-    font-size: 13.5px;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    padding: 0 2px;
+  }
+
+  .np-row__expand-text {
+    font-size: 12px;
     line-height: 19px;
     color: #337eff;
   }
 
-  /* 隐藏测量节点：绝对定位不占位、visibility:hidden 不绘制也不接收触摸，
-     但仍参与布局，选择器能量到内部文本换行后的真实高度 */
+  /* 隐藏测量节点：绝对定位不占位、opacity:0 不可见但仍参与布局与选择器量高
+     （Android 端 visibility:hidden 的节点选择器量不到，展开入口会消失）。
+     每行测完即卸载，不会长期覆盖可点区域。 */
   .np-row__measure {
     position: absolute;
     left: 0;
     top: 0;
     width: 100%;
-    visibility: hidden;
+    opacity: 0;
   }
 
   .np-row__measure-text {
-    font-size: 13.5px;
+    font-size: 12px;
     line-height: 19px;
   }
 
@@ -1201,14 +1347,13 @@
     color: #8f959e;
   }
 
-  /* incoming 行的同意/拒绝：内容行下方单独一排，右侧对齐不挤名字 */
+  /* incoming 行的同意/拒绝：单独一行放内容下方、靠右 */
   .np-row__actions {
     display: flex;
     flex-direction: row;
     align-items: center;
     justify-content: flex-end;
-    /* 与昵称起始位置对齐：行内边距 16 + 头像 40 + 间距 12 */
-    padding-left: 68px;
+    margin-top: 8px;
   }
 
   /* ===== 按钮 ===== */
@@ -1222,6 +1367,11 @@
     flex-direction: row;
     align-items: center;
     justify-content: center;
+  }
+
+  /* 拒绝按钮左侧不留 margin（紧贴内容列，热区让给行内「展开」） */
+  .np-btn--first {
+    margin-left: 0;
   }
 
   .np-btn--primary {

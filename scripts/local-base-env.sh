@@ -41,7 +41,7 @@ if [[ -f "$_NUWAX_REPO_ROOT/custom-base.lock.json" && -f "$_NUWAX_LB_ENV_DIR/res
   _nuwax_profile="$(node "$_NUWAX_LB_ENV_DIR/resolve-package-profile.mjs" sdk "${NUWAX_HX_VERSION:-}")" || return 1
 fi
 IFS=$'\t' read -r _nuwax_sdk_version _nuwax_sdk_home <<< "$_nuwax_profile"
-export NUWAX_HX_VERSION="${NUWAX_HX_VERSION:-${_nuwax_sdk_version:-5.24}}"
+export NUWAX_HX_VERSION="${NUWAX_HX_VERSION:-${_nuwax_sdk_version:-5.34}}"
 export NUWAX_WORKSPACE_ROOT="${NUWAX_WORKSPACE_ROOT:-$HOME/workspace}"
 export NUWAX_OFFLINE_SDK_HOME="${NUWAX_OFFLINE_SDK_HOME:-${_nuwax_sdk_home:-$NUWAX_WORKSPACE_ROOT/nuwax-mobile-offline-sdk}}"
 unset _nuwax_profile _nuwax_sdk_version _nuwax_sdk_home
@@ -76,7 +76,7 @@ if [[ -z "${UNIAPPX_ANDROID_SDK_ROOT:-}" ]]; then
 fi
 export ANDROID_ESP_WORK="${ANDROID_ESP_WORK:-$NUWAX_LOCAL_BASE_ROOT/android}"
 # 按版本选 work 工程，避免多 checkout 共享符号链接互相污染。
-# 默认 NUWAX_HX_VERSION=5.24（与当前 HBuilderX 对齐）；回退其他版本时显式 export 覆盖。
+# NUWAX_HX_VERSION 默认取 custom-base.lock.json 的 sdkVersion（当前 5.34）；换其他版本时显式 export 覆盖。
 # glob 匹配 build 号（14915/14987…），匹配不到则回退旧的 project 符号链接。
 if [[ -z "${ANDROID_ESP_PROJECT:-}" ]]; then
   _NUWAX_PROJ_MATCH=""

@@ -50,7 +50,7 @@
 | 环境变量 | 作用 | 默认值 |
 |---|---|---|
 | `NUWAX_IOS_PUSH_PROVIDER` | 推送通道，`apns` 或 `unipush` | `package-ios.sh` 里是 `unipush`；绕过它直接调 `ios_push_config.py`（VoIP 设备测试包）时是 `apns` |
-| `NUWAX_IOS_FULL_APP_HOST` | `package-ios.sh` 调 `prepare-ios.py` 之前设为 1，生成完整 App 的宿主。不设时生成 VoIP 设备测试宿主，调用方是 `scripts/voip-native/device/package-ios.sh` | 不设 |
+| `NUWAX_IOS_FULL_APP_HOST` | `package-ios.sh` 调 `prepare-ios.py` 之前设为 1，生成完整 App 的宿主。不设时生成 VoIP 设备测试宿主，调用方是 `scripts/voip-native/device/package-ios.sh`；它调 `prepare-ios.py` 之前会先清掉环境里残留的这个开关（含旧名）和 `NUWAX_IOS_QA_PROJECT` | 不设 |
 
 这两个变量改名前分别叫 `NUWAX_IOS_VOIP_PUSH_PROVIDER`、`NUWAX_VOIP_BUSINESS_HOST`。旧名仍然可用，两个都设时以新名为准。
 

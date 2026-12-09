@@ -176,3 +176,50 @@ vapor 线从主线（`36603849` / 合入点 `b327d594`）分叉后已独立演�
 - [ ] **会议音频输出选择**：`livekit` / `voip` 的原生改动（Android `MeetingRoomBridge.kt`、iOS `.swift`、鸿蒙 `.ets`）要重打自定义蒸汽基座才生效；弹层的选中态 / 末项分隔线 / 播放静音三端各验一遍
 - [ ] **合入的 agent 钩子**：`.codex/hooks.json`、`.claude/settings.json`（`guard-paths` 拦 `.env` / `credential` 等路径、`deploy-gate` 拦部署命令）在蒸汽分支上也会生效（Codex / Claude Code），ZCode 不读
 - [ ] §四 的回归清单仍然适用
+
+## 七、2026-12-09 合入 fix 分支 `26f682661`（团队 / 群组 / 日程增量）
+
+**范围**：`fix/nuwa-zhuoda-2026.12-im-scroll-memory@26f682661`（它合了 `feat-2026.12.10@8a1a3ac0b`）。相对蒸汽线已含的 `81252fbc6` 是 6 个非合并提交、35 个文件（+3013 / −590）：
+
+- 新增页面：`subpackages/pages/group-list/group-list.uvue`（我的群组）、`subpackages/pages/team-detail/team-detail.uvue`（团队详情）；`team-list.uvue` 改写（点团队进详情、建团弹层）
+- 日程：`schedule` / `schedule-create` / `schedule-contact-day` / `schedule-agenda`——头像改成「渐变字母底常驻、失败只标记 + 延时整表刷新」，重复规则走接口的 `repeat` 字段，提醒支持任意分钟数，保存按钮按「主题非空且至少一位参与者」置灰，编辑只认服务端详情
+- `custom-nav-bar` 新增 `titleInset`（`centerTitle` 模式下标题层左右安全区，默认 60px）
+- `contact-list-pane` / `union-record-content`：「我的群组」「我的团队」入口改跳独立页
+- 鸿蒙会议媒体恢复（`MeetingStage.ets`、`VoipBridge.ets`、`im-meeting-room` 的 `#ifdef APP-HARMONY` 段）
+
+合并提交 `a74184142`（只含冲突解决）。
+
+**冲突 4 个文件**（蒸汽侧结构、主线侧功能）：
+
+- `custom-nav-bar`：模板保留蒸汽侧的 `:class` 数组（`logo-wrap-center-title` 变体单类），并入主线的 `:style="logoWrapStyle"`；`.logo-wrap-center-title` 补上主线的 `padding-left / padding-right: 60px` 和 `box-sizing`
+- `schedule` / `schedule-create`：头像结构取主线新版。蒸汽侧原先为 V25 改写的 `clearContactAvatar(index, person)` / `clearPeopleAvatar(person)` 随之作废——主线改成「`@error` 只收集 userId / key，延时一拍统一标记 `avatarFailed` 再整表换引用」，本身满足 V25
+- `team-list`：取主线新加的 `scheduleRowsRefresh`，删掉蒸汽侧同作用的 `scheduleTeamsRefresh`；主线新版不再用 `conversationNavigation`，`onUnload` 里的 `cancel()` 一并去掉
+
+**逐条规则**：这一轮增量不需要适配改动（两个新页面在主线上就是顶层单类 + BEM 变体的写法）。证据：
+
+| 规则 | 复核方式 | 结果 |
+|---|---|---|
+| V03 / V04 / V05 / V19 / V36 | `check-compiled-css.mjs` 全量 333 个文件（dart-sass 实编 + 源序） | 编译失败 0、非单类选择器 0、源序倒置 0 |
+| 类名 ↔ 规则 | 增量 11 个 uvue 对账 + 对主线做 lostcss | 模板用到但无规则的只有动态拼接的类名片段和空壳类（`td-notice`、`mr-audio-option--selected`、`mr-grid--topThumbs` / `--sideThumbs`，主线同样没有规则）；lostcss 1 处命中 `custom-nav-bar` 的 `layout`（主线是 `.layout { .nav-bar {…} }` 嵌套，蒸汽 hoist 成 `.nav-bar`，声明都在） |
+| V25 | `find-row-writes.mjs --since ff2fdf282` | 26 条候选逐个判定：2 处直接下标写（`schedule-create:1667`、`schedule:460`）后接整表重建；`group-list` / `team-detail` 的别名写后接 `scheduleRowsRefresh` / `scheduleMembersRefresh`；其余是刚构造的局部对象、DTO 字段和 ref 本身 |
+| V35 | `doc-vapor-x.mjs --usage` | 命中 101，与上一轮相同；增量文件 0 命中 |
+| V06 | 独立脚本 | 增量没有新组件；`custom-nav-bar` 已是 `app`；`schedule-contact-day` 的 4 个无规则变体类是旧的 |
+| V08 | 独立脚本 | 新页面 `team-detail` 的 `scroll-view` 与既有页面一样不写 `bounces`，待验证项不变 |
+| V20 | 独立脚本 | 跨多行的属性都是 `:class`，没有跨行的 `v-if` |
+| V31 | 独立脚本 | `:style` 对象字面量 6 处，`avatarGradient()` 恒返回字符串；`logoWrapStyle` 只在 `titleInset > 0` 时写入三个有值的键 |
+| V32 | 人工 | 新增的 `JSON.parse`（`scheduleRemote.asRecordList`）在 try/catch 里 |
+| V13 / V18 / V22 / V23 / V26 / V27 / V30 / V33 / V34 | 人工 | 增量没有触碰：鸿蒙 `#ifdef APP-HARMONY` 段配平；新页面根节点显式背景、`height: 100%` + 内层 `scroll-view`；图标用 `svg-icon`；没有 `flatten` / `web-view` / `swiper` |
+| 审计（V01 / V02 / V07 / V09–V12 / V17 / V21 / V24–V28） | `audit-vapor-rules.mjs` | 业务 error=0 / warn=0 / 接受丢弃 5 |
+
+**单测**（1514 个用例）：合并结果失败 77 个；对主线 `26f682661`（80 个）**新增失败 0**（消失 3 个：`expertPaymentKeyboard` 的 3 个 iOS 用例，蒸汽侧适配后通过）；对合并前蒸汽 tip `ff2fdf282`（76 个）多 1 个——`tests/voip/harmonyBuild.test.ts` 对生成的鸿蒙宿主脚本片段的断言，主线这次改了 `scripts/meeting-harmony/room.mjs`，主线自己也失败，属于主线同源。`pnpm i18n:audit`、`pnpm test:i18n-audit` 通过。
+
+**编译 / 运行（HBuilderX 5.34 标准蒸汽基座，AVD `vapor_37`）**：合并结果编译通过（111 个页面，带 voip 重编的增量 55 秒），编译日志的 15 条取值 ERROR 与 §六 相同（新页面没有新增）；应用启动到登录页稳定。
+
+**voip 降级保护（同一次运行里加的，`VoipBridge.kt`）**：§六 记的「带登录态启动 3 秒被杀」在 12-09 实际发生了——登录成功后 `VoipBridge.initialize` 走到 `CallsManager(context!!)`，标准基座没有 `androidx.core.telecom.*`，`NoClassDefFoundError` 冲出协程，3 秒后进程 `SIG: 9`。改法：`telecomAvailable`（`Class.forName` 惰性探测）为 false 时不注册 Telecom，`adopt()` 在碰任何 Telecom / `CallAttributes` 类之前按 `CALL_SYSTEM_UNAVAILABLE` 失败。自定义基座里这个类一定在，行为不变；标准基座上通话 / 会议仍然不可用（livekit 等库同样缺失）。保护已编进 dex，**登录后不再被杀这一条还没在设备上复验**——需要在设备上真登录一次（阿里云滑块验证代替不了）。
+
+这一轮新增的待验证项（接 §六 的清单）：
+
+- [ ] 标准基座上登录后不再被杀（voip 降级保护）；登录后如果还有别的原生库缺失（`nuwax-uni-math` 的 QuickJS、`nuwax-image-viewer`、livekit），按同样方式处理或出自定义基座
+- [ ] 新页面目检：群组列表 / 团队列表 / 团队详情——头像兜底层与真图叠放、创建弹层、`hover-class` 按压态、`text-ellipsis`
+- [ ] `custom-nav-bar` 的 `titleInset`：日程页 `centerTitle` + `titleInset=150`，长标题不压右侧按钮，标题仍居中
+- [ ] 日程页头像「失败只标记 + 延时整表刷新」在蒸汽下确实重渲（渐变字母底露出）

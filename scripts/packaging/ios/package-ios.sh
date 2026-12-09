@@ -1,26 +1,26 @@
 #!/usr/bin/env bash
 # 完整 Nuwax App iOS 本地包：独立安装包或 HX 基座。不安装、不上传。
 set -euo pipefail
-VOIP_REPO_ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
-cd "$VOIP_REPO_ROOT"
+repo_root="$(cd "$(dirname "$0")/../../.." && pwd)"
+cd "$repo_root"
 NUWAX_SIGNING_ENV="${NUWAX_SIGNING_ENV:-${NUWAX_SIGNING_HOME:-$HOME/workspace/nuwax-signing}/local-secrets.env}"
 if [[ -f "$NUWAX_SIGNING_ENV" ]]; then
   set -a
   source "$NUWAX_SIGNING_ENV"
   set +a
 fi
-VOIP_CONFIGURATION=Debug
-VOIP_CODE_SIGN_IDENTITY="Apple Development"
+configuration=Debug
+code_sign_identity="Apple Development"
 if [[ "${NUWAX_IOS_FORMAL:-0}" == 1 ]]; then
   [[ -z "${NUWAX_IOS_QA_PROJECT:-}" ]] || { echo '正式包不能使用 QA 源码副本' >&2; exit 1; }
-  VOIP_SIGNING_HOME="${NUWAX_SIGNING_HOME:-$HOME/workspace/nuwax-signing}"
-  export IOS_PROVISIONING_PROFILE_PATH="${NUWAX_IOS_DISTRIBUTION_PROFILE:-$VOIP_SIGNING_HOME/ios-app/NuwaxAppProfileDistribution.mobileprovision}"
+  signing_home="${NUWAX_SIGNING_HOME:-$HOME/workspace/nuwax-signing}"
+  export IOS_PROVISIONING_PROFILE_PATH="${NUWAX_IOS_DISTRIBUTION_PROFILE:-$signing_home/ios-app/NuwaxAppProfileDistribution.mobileprovision}"
   export IOS_PROVISIONING_PROFILE_UUID
   IOS_PROVISIONING_PROFILE_UUID="$(security cms -D -i "$IOS_PROVISIONING_PROFILE_PATH" | plutil -extract UUID raw -)"
-  export NUWAX_IOS_BROADCAST_APPEX="${NUWAX_IOS_DISTRIBUTION_BROADCAST_APPEX:-$VOIP_SIGNING_HOME/ios-app/AppStore/MeetingBroadcast.appex}"
+  export NUWAX_IOS_BROADCAST_APPEX="${NUWAX_IOS_DISTRIBUTION_BROADCAST_APPEX:-$signing_home/ios-app/AppStore/MeetingBroadcast.appex}"
   export NUWAX_IOS_STANDALONE=1
-  VOIP_CONFIGURATION=Release
-  VOIP_CODE_SIGN_IDENTITY="Apple Distribution"
+  configuration=Release
+  code_sign_identity="Apple Distribution"
 fi
 : "${DCLOUD_APPKEY:?Configure DCLOUD_APPKEY in the local signing environment}"
 : "${IOS_DEVELOPMENT_TEAM:?Configure IOS_DEVELOPMENT_TEAM in the local signing environment}"
@@ -32,57 +32,57 @@ if [[ "$NUWAX_IOS_PUSH_PROVIDER" == unipush ]]; then
 fi
 if [[ -z "${UNIAPPX_SDK_ROOT:-}" ]]; then
   bash scripts/packaging/ios/fetch-ios-sdk.sh
-  export UNIAPPX_SDK_ROOT="$VOIP_REPO_ROOT/out/ios-sdk/UniAppX-iOS@5.34"
+  export UNIAPPX_SDK_ROOT="$repo_root/out/ios-sdk/UniAppX-iOS@5.34"
 fi
 export NUWAX_IOS_FULL_APP_HOST=1
-VOIP_BUILD_DIR="$VOIP_REPO_ROOT/out/ios-host"
+host_dir="$repo_root/out/ios-host"
 if [[ "${NUWAX_IOS_FORMAL:-0}" == 1 ]]; then
-  VOIP_BUILD_DIR="$VOIP_REPO_ROOT/out/ios-host-production"
+  host_dir="$repo_root/out/ios-host-production"
 elif [[ -n "${NUWAX_IOS_QA_PROJECT:-}" || "${NUWAX_IOS_STANDALONE:-0}" == 1 ]]; then
-  VOIP_BUILD_DIR="$VOIP_REPO_ROOT/out/ios-host-tester"
+  host_dir="$repo_root/out/ios-host-tester"
 fi
 python3 scripts/packaging/ios/prepare-ios.py
-xcodebuild -workspace "$VOIP_BUILD_DIR/NuwaxApp.xcworkspace" -scheme UniAppX -configuration "$VOIP_CONFIGURATION" -destination 'generic/platform=iOS' -derivedDataPath "$VOIP_BUILD_DIR-derived" "CODE_SIGN_IDENTITY=$VOIP_CODE_SIGN_IDENTITY" build
-VOIP_APP="$VOIP_BUILD_DIR-derived/Build/Products/$VOIP_CONFIGURATION-iphoneos/UniAppX.app"
+xcodebuild -workspace "$host_dir/NuwaxApp.xcworkspace" -scheme UniAppX -configuration "$configuration" -destination 'generic/platform=iOS' -derivedDataPath "$host_dir-derived" "CODE_SIGN_IDENTITY=$code_sign_identity" build
+host_app="$host_dir-derived/Build/Products/$configuration-iphoneos/UniAppX.app"
 if [[ "${NUWAX_IOS_FORMAL:-0}" == 1 ]]; then
-  python3 scripts/packaging/ios/embed-ios-broadcast.py "$VOIP_APP"
-  python3 scripts/packaging/ios/ios_push_config.py "$VOIP_APP"
+  python3 scripts/packaging/ios/embed-ios-broadcast.py "$host_app"
+  python3 scripts/packaging/ios/ios_push_config.py "$host_app"
 elif [[ -n "${NUWAX_IOS_QA_PROJECT:-}" || "${NUWAX_IOS_STANDALONE:-0}" == 1 ]]; then
-  python3 scripts/packaging/ios/embed-ios-broadcast.py "$VOIP_APP"
+  python3 scripts/packaging/ios/embed-ios-broadcast.py "$host_app"
   python3 scripts/packaging/ios/verify-ios-tester.py
 else
-  codesign --verify --deep --strict "$VOIP_APP"
-  python3 scripts/packaging/ios/ios_push_config.py "$VOIP_APP"
+  codesign --verify --deep --strict "$host_app"
+  python3 scripts/packaging/ios/ios_push_config.py "$host_app"
 fi
-VOIP_OUT="$VOIP_REPO_ROOT/out/ios-packages"
-mkdir -p "$VOIP_OUT"
-VOIP_STAGE="$(mktemp -d "$VOIP_OUT/.ios-package.XXXXXXXX")"
-trap 'rm -rf "$VOIP_STAGE"' EXIT
-mkdir "$VOIP_STAGE/Payload"
-cp -R "$VOIP_APP" "$VOIP_STAGE/Payload/UniAppX.app"
-VOIP_PACKAGE_PREFIX="iOS_debug"
+package_dir="$repo_root/out/ios-packages"
+mkdir -p "$package_dir"
+stage_dir="$(mktemp -d "$package_dir/.ios-package.XXXXXXXX")"
+trap 'rm -rf "$stage_dir"' EXIT
+mkdir "$stage_dir/Payload"
+cp -R "$host_app" "$stage_dir/Payload/UniAppX.app"
+package_prefix="iOS_debug"
 if [[ "${NUWAX_IOS_FORMAL:-0}" == 1 ]]; then
-  VOIP_PACKAGE_PREFIX="Nuwax-iOS-AppStore"
+  package_prefix="Nuwax-iOS-AppStore"
 elif [[ -n "${NUWAX_IOS_QA_PROJECT:-}" || "${NUWAX_IOS_STANDALONE:-0}" == 1 ]]; then
-  VOIP_PACKAGE_PREFIX="Nuwax-iOS-Test"
+  package_prefix="Nuwax-iOS-Test"
 fi
-VOIP_IPA="$VOIP_PACKAGE_PREFIX-$(date +%Y%m%d-%H%M%S).ipa"
-(cd "$VOIP_STAGE" && zip -qry "$VOIP_IPA" Payload)
+ipa_name="$package_prefix-$(date +%Y%m%d-%H%M%S).ipa"
+(cd "$stage_dir" && zip -qry "$ipa_name" Payload)
 if [[ -n "${NUWAX_IOS_QA_PROJECT:-}" || "${NUWAX_IOS_STANDALONE:-0}" == 1 ]]; then
-  python3 scripts/ios-broadcast/check_package.py --ipa "$VOIP_STAGE/$VOIP_IPA"
+  python3 scripts/ios-broadcast/check_package.py --ipa "$stage_dir/$ipa_name"
 fi
-mv "$VOIP_STAGE/$VOIP_IPA" "$VOIP_OUT/$VOIP_IPA"
+mv "$stage_dir/$ipa_name" "$package_dir/$ipa_name"
 if [[ "${NUWAX_IOS_FORMAL:-0}" == 1 ]]; then
-  ln -sfn "$VOIP_IPA" "$VOIP_OUT/Nuwax-iOS-AppStore-latest.ipa"
+  ln -sfn "$ipa_name" "$package_dir/Nuwax-iOS-AppStore-latest.ipa"
 elif [[ -n "${NUWAX_IOS_QA_PROJECT:-}" || "${NUWAX_IOS_STANDALONE:-0}" == 1 ]]; then
   if [[ -n "${NUWAX_IOS_QA_PROJECT:-}" ]]; then
-    cp "$NUWAX_IOS_QA_PROJECT/nuwax-local-qa.json" "$VOIP_OUT/$VOIP_IPA.json"
+    cp "$NUWAX_IOS_QA_PROJECT/nuwax-local-qa.json" "$package_dir/$ipa_name.json"
   fi
-  ln -sfn "$VOIP_IPA" "$VOIP_OUT/Nuwax-iOS-Test-latest.ipa"
+  ln -sfn "$ipa_name" "$package_dir/Nuwax-iOS-Test-latest.ipa"
 else
-  mkdir -p "$VOIP_REPO_ROOT/unpackage/debug"
-  ln -sfn "$VOIP_IPA" "$VOIP_OUT/iOS_debug-latest.ipa"
-  cp "$VOIP_OUT/$VOIP_IPA" "$VOIP_REPO_ROOT/unpackage/debug/iOS_debug.ipa"
+  mkdir -p "$repo_root/unpackage/debug"
+  ln -sfn "$ipa_name" "$package_dir/iOS_debug-latest.ipa"
+  cp "$package_dir/$ipa_name" "$repo_root/unpackage/debug/iOS_debug.ipa"
 fi
-shasum -a 256 "$VOIP_OUT/$VOIP_IPA" > "$VOIP_OUT/$VOIP_IPA.sha256"
-echo "Signed full Nuwax App: $VOIP_OUT/$VOIP_IPA (not installed or uploaded)"
+shasum -a 256 "$package_dir/$ipa_name" > "$package_dir/$ipa_name.sha256"
+echo "Signed full Nuwax App: $package_dir/$ipa_name (not installed or uploaded)"

@@ -20,7 +20,7 @@ assert not (app/'Frameworks/DCloudDebugServe.framework').exists(), 'Standalone Q
 
 def digest(file): return hashlib.sha256(file.read_bytes()).hexdigest()
 
-# Xcode drops Finder metadata when copying exported business resources.
+# Xcode drops Finder metadata when copying exported full-App resources.
 files = [file for file in export.rglob('*') if file.is_file() and file.name != '.DS_Store']
 assert export.is_dir() and files, 'Fresh HX exported QA resources are required for verification'
 for file in files:

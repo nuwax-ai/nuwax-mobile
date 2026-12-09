@@ -86,7 +86,95 @@
   </page-container>
   <!-- #endif -->
 
-  <!-- #ifndef MP-WEIXIN -->
+  <!-- #ifdef APP-ANDROID && VUE3-VAPOR -->
+  <!--
+    蒸汽 Android：不用 page-container，换成自绘覆盖层。
+    官方 page-container 在 5.34 蒸汽运行时上每次打开才动态创建 fixed 弹出层，时序不稳：
+    同一个底部弹层重复打开十次，面板只出来两三次，其余只出蒙层或什么都不出
+    （docs/vapor/vapor-known-issues.md H2）。这里换成和项目抽屉同一套路的 fixed 全屏层：
+    组件挂载时就把层建好（隐藏），打开只切显隐；蒙层和面板等内容首次打开、层显示出来
+    之后再建（隐藏的层下面建出来的节点不一定会显示）。只有蒙层做淡入淡出；面板不做任何
+    动画（H3：面板上跑过 transition / animation 之后，弹层会点不到或者不再绘制）。
+    返回键仍走 popupBackRegistry（页面 onBackPress 里 closeTopPopup）。
+    原版那块近透明全屏 tap-mask（三星上接管 page-container 原生遮罩触摸用的）不保留：
+    自绘层的空白处点击本来就走 host / 层的 @tap；它又是每次打开都重新创建的全屏可点节点，
+    放在 host 外面会盖住整个 host（首次打开面板里的东西就点不到，模拟器实证）。
+    左右抽屉的内部遮罩（internal-side-overlay）全仓没有调用方，统一由蒙层画。
+  -->
+  <view
+    v-show="layerShown"
+    class="uni-modal-popup__layer"
+    :style="layerInlineStyle"
+    @touchstart="onLayerTouchStart"
+    @touchmove="onLayerTouchMove"
+    @touchend="onLayerTouchEnd"
+    @touchcancel="onLayerTouchCancel"
+    @tap="onClickOverlay"
+  >
+    <view v-if="renderPageContainer" class="uni-modal-popup__content">
+      <view
+        v-if="overlay"
+        class="uni-modal-popup__mask"
+        :class="maskClassName"
+        :style="maskInlineStyle"
+      />
+      <view
+        class="uni-modal-popup__host"
+        :class="hostClassName"
+        @touchstart="onHostTouchStart"
+        @tap.stop="onClickOverlay"
+      >
+        <view
+          class="uni-modal-popup__panel"
+          :class="panelClassName"
+          :style="ownPanelStyle"
+          @tap.stop="onPanelTap"
+        >
+          <view class="uni-modal-popup__head" v-if="showHeader">
+            <view class="uni-modal-popup__title">
+              <text class="uni-modal-popup__title-text" :lines="1">{{ displayTitle }}</text>
+            </view>
+            <slot name="header-extra"></slot>
+            <view
+              class="uni-modal-popup__close"
+              v-if="showCloseBtn"
+              @tap="onCloseTapFallback"
+              @touchstart="onCloseTouchStart($event)"
+              @touchend="onCloseTouchEnd($event)"
+              @touchcancel="onCloseTouchEnd($event)"
+            >
+              <svg-icon name="icon-X" size="16" unit="px" />
+            </view>
+          </view>
+          <!-- #ifdef H5 -->
+          <view class="uni-modal-popup__body">
+            <slot></slot>
+          </view>
+          <!-- #endif -->
+          <!-- #ifndef H5 -->
+          <scroll-view
+            v-if="bodyScroll"
+            class="uni-modal-popup__body uni-modal-popup__body--scroll"
+            direction="vertical"
+            :show-scrollbar="false"
+          >
+            <slot></slot>
+          </scroll-view>
+          <view
+            v-else
+            class="uni-modal-popup__body"
+            :class="hugContent ? 'uni-modal-popup__body--hug' : 'uni-modal-popup__body--static'"
+          >
+            <slot></slot>
+          </view>
+          <!-- #endif -->
+        </view>
+      </view>
+    </view>
+  </view>
+  <!-- #endif -->
+
+  <!-- #ifndef MP-WEIXIN || APP-ANDROID && VUE3-VAPOR -->
   <page-container
     v-if="renderPageContainer"
     :show="visible"
@@ -185,7 +273,7 @@
   // vapor styleIsolation 2.0 默认 isolated，放开接收全局样式（工具类/iconfont 等全局 class）
   defineOptions({ styleIsolation: 'app' });
 
-  import { ref, computed, watch, onUnmounted } from "vue";
+  import { ref, computed, watch, onUnmounted, nextTick } from "vue";
   import { translateText } from "@/utils/i18n";
   import { ReliableTap } from "@/utils/reliableTap.uts";
   import {
@@ -472,6 +560,133 @@
     return "width: 100%; height: " + h + ";";
   });
 
+  // ===== 蒸汽 Android 自绘覆盖层（模板里 APP-ANDROID && VUE3-VAPOR 分支）=====
+  // #ifdef APP-ANDROID && VUE3-VAPOR
+  /** 覆盖层是否显示。关闭时 visible 先置 false，蒙层淡出放完才把它藏掉。 */
+  const layerShown = ref(false);
+  /** pre：进场起始态（蒙层透明）；in：显示中；out：退场态（蒙层淡出）。只作用在蒙层上。 */
+  const layerPhase = ref<string>("pre");
+  let phaseTimer = 0;
+  let phaseFrame = 0;
+  let slideTracking = false;
+  let slideDragging = false;
+  let slideMaxOffset = 0;
+  let slideStartX = 0;
+  let slideStartY = 0;
+  let slideStartTime = 0;
+
+  const isPrePhase = computed((): boolean => layerPhase.value == "pre");
+  const isOutPhase = computed((): boolean => layerPhase.value == "out");
+  const maskClassName = computed((): string => {
+    if (isPrePhase.value) return "uni-modal-popup__mask--pre";
+    if (isOutPhase.value) return "uni-modal-popup__mask--out";
+    return "";
+  });
+  const layerInlineStyle = computed((): string => "z-index: " + props.zIndex + ";");
+  const maskInlineStyle = computed((): string => {
+    return props.overlayStyle + "transition-duration: " + props.duration + "ms;";
+  });
+  /**
+   * 面板只带方向类和尺寸：这个运行时上面板不能做动画（docs/vapor/vapor-known-issues.md H3）。
+   * 左右抽屉的宽度要落在面板上（page-container 分支是由容器定宽的）。
+   */
+  const ownPanelStyle = computed((): string => {
+    const pos = resolvedPosition.value;
+    if (pos == "left" || pos == "right") {
+      return "width: " + props.width + "; height: 100%;";
+    }
+    return panelInlineStyle.value;
+  });
+
+  function clearPhaseTimers(): void {
+    if (phaseTimer != 0) {
+      clearTimeout(phaseTimer);
+      phaseTimer = 0;
+    }
+    if (phaseFrame != 0) {
+      cancelAnimationFrame(phaseFrame);
+      phaseFrame = 0;
+    }
+  }
+
+  /** 打开入口：内容挂过就直接显示；首次打开先把空层显示出来，隔一帧再建内容。 */
+  function openOwnPopup(): void {
+    if (renderPageContainer.value) {
+      openOwnLayer();
+      return;
+    }
+    clearPhaseTimers();
+    slideTracking = false;
+    layerPhase.value = "pre";
+    layerShown.value = true;
+    nextTick((): void => {
+      if (!visible.value) return;
+      requestAnimationFrame((): void => {
+        if (!visible.value) return;
+        renderPageContainer.value = true;
+        openOwnLayer();
+      });
+    });
+  }
+
+  function openOwnLayer(): void {
+    clearPhaseTimers();
+    slideTracking = false;
+    layerPhase.value = "pre";
+    layerShown.value = true;
+    emit("beforeenter");
+    nextTick((): void => {
+      emit("enter");
+      // 蒙层的透明起始态先上一帧再切过来，过渡才触发；没触发也只是没有淡入。
+      phaseFrame = requestAnimationFrame((): void => {
+        phaseFrame = requestAnimationFrame((): void => {
+          phaseFrame = 0;
+          if (!visible.value) return;
+          layerPhase.value = "in";
+          if (props.duration <= 0) {
+            emit("afterenter");
+            return;
+          }
+          phaseTimer = setTimeout((): void => {
+            phaseTimer = 0;
+            if (visible.value) emit("afterenter");
+          }, props.duration);
+        });
+      });
+    });
+  }
+
+  function finishOwnLayerLeave(): void {
+    phaseTimer = 0;
+    layerShown.value = false;
+    layerPhase.value = "in";
+    emit("afterleave");
+    emit("update-visible", false);
+  }
+
+  function closeOwnLayer(): void {
+    clearPhaseTimers();
+    slideTracking = false;
+    emit("beforeleave");
+    if (!layerShown.value) {
+      // 层还没显示就被关掉：不用退场动画。
+      finishOwnLayerLeave();
+      return;
+    }
+    layerPhase.value = "out";
+    nextTick((): void => {
+      emit("leave");
+    });
+    if (props.duration <= 0) {
+      finishOwnLayerLeave();
+      return;
+    }
+    phaseTimer = setTimeout((): void => {
+      finishOwnLayerLeave();
+    }, props.duration + 32);
+  }
+  // #endif
+
   // UTS 不提升 const 函数：open/close 须定义在调用方之前
   const open = (): void => {
     openedAtMs = Date.now();
@@ -484,9 +699,14 @@
     }
     // 新开清关闭键防重窗：上一轮收面板手势的防重态不再吞本轮首点
     closeTap.reset();
-    renderPageContainer.value = true;
     visible.value = true;
     emit("update-visible", true);
+    // #ifdef APP-ANDROID && VUE3-VAPOR
+    openOwnPopup();
+    // #endif
+    // #ifndef APP-ANDROID && VUE3-VAPOR
+    renderPageContainer.value = true;
+    // #endif
   };
 
   const close = (): void => {
@@ -497,6 +717,9 @@
     hostTouchStarted = false;
     // 立即同步父级；勿只等 afterleave（iOS 上可能延迟或丢失）
     emit("update-visible", false);
+    // #ifdef APP-ANDROID && VUE3-VAPOR
+    closeOwnLayer();
+    // #endif
     // #ifdef APP-IOS
     if (iosUnmountTimer != 0) {
       clearTimeout(iosUnmountTimer);
@@ -556,6 +779,9 @@
       clearTimeout(iosUnmountTimer);
       iosUnmountTimer = 0;
     }
+    // #ifdef APP-ANDROID && VUE3-VAPOR
+    clearPhaseTimers();
+    // #endif
     if (popupRegistryId != 0) {
       unregisterPopupClose(popupRegistryId);
       popupRegistryId = 0;
@@ -583,6 +809,65 @@
   const onHostTouchStart = (): void => {
     hostTouchStarted = true;
   };
+
+  // ===== 蒸汽 Android 自绘层：下滑 / 上滑 / 侧滑关闭 =====
+  // 只做判定，不让面板跟手：面板上不能写 transform（vapor-known-issues.md H3）。
+  // 判定比原生保守：要「朝关闭方向、明显压过另一个方向、够快」的一下滑才关，免得面板里
+  // 的列表往下滚一下就被当成关闭手势。
+  // #ifdef APP-ANDROID && VUE3-VAPOR
+  function onLayerTouchStart(e: UniTouchEvent): void {
+    hostTouchStarted = true;
+    slideTracking = resolvedCloseOnSlideDown.value && visible.value && e.touches.length == 1;
+    slideDragging = false;
+    slideMaxOffset = 0;
+    if (!slideTracking) return;
+    slideStartX = e.touches[0].clientX;
+    slideStartY = e.touches[0].clientY;
+    slideStartTime = Date.now();
+  }
+
+  /** 关闭方向上的位移：bottom 往下、top 往上、left 往左、right 往右；其它方向返回 0。 */
+  function slideAxisOffset(dx: number, dy: number): number {
+    const pos = resolvedPosition.value;
+    if (pos == "bottom") return dy > 0 ? dy : 0;
+    if (pos == "top") return dy < 0 ? -dy : 0;
+    if (pos == "left") return dx < 0 ? -dx : 0;
+    if (pos == "right") return dx > 0 ? dx : 0;
+    return 0;
+  }
+
+  function onLayerTouchMove(e: UniTouchEvent): void {
+    if (!slideTracking || e.touches.length != 1) return;
+    const dx = e.touches[0].clientX - slideStartX;
+    const dy = e.touches[0].clientY - slideStartY;
+    // 参数换个位置、正负各算一次，另一个方向上的位移绝对值就出来了
+    const across = slideAxisOffset(dy, dx) + slideAxisOffset(-dy, -dx);
+    const along = slideAxisOffset(dx, dy);
+    if (across > 24 && across > along) {
+      // 是横向（或反方向）的手势，不再当关闭手势看
+      slideTracking = false;
+      return;
+    }
+    if (along > slideMaxOffset) slideMaxOffset = along;
+    if (along > 24) slideDragging = true;
+  }
+
+  function onLayerTouchEnd(): void {
+    if (!slideTracking) return;
+    slideTracking = false;
+    if (!slideDragging) return;
+    slideDragging = false;
+    const distance = slideMaxOffset;
+    const elapsed = Date.now() - slideStartTime;
+    const speed = elapsed > 0 ? distance / elapsed : 0;
+    if (distance > 120 && speed > 0.3) close();
+  }
+
+  function onLayerTouchCancel(): void {
+    slideTracking = false;
+    slideDragging = false;
+  }
+  // #endif
 
   const onClickOverlay = (): void => {
     // 时间窗内视为旧点击链的尾事件（无完整按下-抬起），吞掉

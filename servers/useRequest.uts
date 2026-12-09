@@ -42,7 +42,16 @@ import { applyXClientTypeHeader } from "@/utils/appWebViewDetect";
 import { getLocalFallback } from "@/constants/i18n.local.constants";
 import { hasAppPrivacyConsent } from "@/utils/appPrivacyConsent";
 // #ifdef APP
-import { captureDiagnosticRoute, recordDiagnosticEvent } from "@/utils/diagnostics/index";
+import {
+  AUTH_TRACE_IM_10401,
+  AUTH_TRACE_IM_10402,
+  AUTH_TRACE_SERVER_4010,
+  AUTH_TRACE_SERVER_4011,
+  authTraceFields,
+  captureDiagnosticRoute,
+  recordDiagnosticEvent,
+  trackAuthLifecycle,
+} from "@/utils/diagnostics/index";
 // #endif
 import { localText } from "@/utils/i18nLocalText";
 // #ifdef APP-ANDROID || APP-IOS || APP-HARMONY
@@ -132,6 +141,7 @@ export default function request(options: any): Promise<any> {
   const accessTokenOrigin = accessTokenOriginRaw != null ? `${accessTokenOriginRaw}` : "";
   // 兼容升级前没有 origin 标记的旧 Token；新登录均会写入该标记。
   const tokenMatchesOrigin = accessTokenOrigin.length == 0 || accessTokenOrigin == baseUrl;
+  const hadAccessToken = accessToken != null && `${accessToken}`.length > 0;
   const _rawLang = uni.getStorageSync(I18N_LANG_STORAGE_KEY);
   let currentLang = (_rawLang != null ? _rawLang : DEFAULT_LANG) as string;
   currentLang = (currentLang != null ? currentLang : DEFAULT_LANG).toLowerCase();
@@ -297,6 +307,12 @@ export default function request(options: any): Promise<any> {
         } else if ((code == USER_NO_LOGIN || code == IM_TOKEN_INVALID) && !isVoxUrl) {
           // #ifdef APP
           recordDiagnosticEvent(code == IM_TOKEN_INVALID ? "auth_request_im_10401" : "auth_request_4010", res.statusCode, diagnosticRequestRoute);
+          // 记录触发掉登录的具体接口（已脱敏：只保留路径，数字段换成 :id）。
+          trackAuthLifecycle(
+            code == IM_TOKEN_INVALID ? AUTH_TRACE_IM_10401 : AUTH_TRACE_SERVER_4010,
+            res.statusCode,
+            authTraceFields(hadAccessToken, url),
+          );
           // #endif
           // 用户未登录（4010）或 IM 网关判 token 无效/过期（IM_10401，HTTP 401），跳转到登录页。
           // ★IM_10401 与 4010 同语义：重新登录是唯一解。聊天页初始化链全是 IM 接口
@@ -306,8 +322,7 @@ export default function request(options: any): Promise<any> {
           // 仅在本地确实存有登录态时才清缓存：游客冷启动时多个接口都会返回 4010，
           // 无条件 clearStorage 会把 i18n 文案与租户配置缓存一并清掉，登录页文案/站点名
           // 先落默认值再被接口刷新，直观表现就是闪烁。
-          const hadToken = accessToken != null && `${accessToken}`.length > 0;
-          if (hadToken) {
+          if (hadAccessToken) {
             // #ifdef APP-ANDROID || APP-IOS || APP-HARMONY
             // 解绑推送并清通知。不 await：失败或未完成都不拦住下面的清态和跳登录页。
             runAuthKickSideEffect();
@@ -318,19 +333,24 @@ export default function request(options: any): Promise<any> {
           // 并发/连续多个接口返回 4010 时，跳转由 redirectToLoginOnce 去重，
           // 已在登录页则完全不再 reLaunch，避免登录页被反复重建。
           // #ifdef H5 || WEB || APP
-          redirectToLoginOnce(LOGIN_PAGE_PATH, authReturnUrl);
+          redirectToLoginOnce(LOGIN_PAGE_PATH, authReturnUrl, "api");
           // #endif
           // #ifdef MP-WEIXIN
-          redirectToLoginOnce(LOGIN_WEIXIN_PAGE_PATH);
+          redirectToLoginOnce(LOGIN_WEIXIN_PAGE_PATH, "", "api");
           // #endif
           resolve(resolvedResponseData);
         } else if (code == REDIRECT_LOGIN || code == IM_AUTH_REDIRECT) {
           // #ifdef APP
           recordDiagnosticEvent(code == IM_AUTH_REDIRECT ? "auth_request_im_10402" : "auth_request_4011", res.statusCode, diagnosticRequestRoute);
+          trackAuthLifecycle(
+            code == IM_AUTH_REDIRECT ? AUTH_TRACE_IM_10402 : AUTH_TRACE_SERVER_4011,
+            res.statusCode,
+            authTraceFields(hadAccessToken, url),
+          );
           // #endif
           // 重定向到登录页（4011 或 IM 网关 IM_10402：平台要求跳 message 指定地址登录）
           // 与 4010 分支同理：本地没有登录态时不清缓存（否则会连带清掉 i18n/租户配置缓存）
-          if (accessToken != null && `${accessToken}`.length > 0) {
+          if (hadAccessToken) {
             // #ifdef APP-ANDROID || APP-IOS || APP-HARMONY
             // 同 4010：只发起解绑，不根据结果决定是否跳登录页。
             runAuthKickSideEffect();
@@ -352,7 +372,7 @@ export default function request(options: any): Promise<any> {
                 "/login",
                 LOGIN_PAGE_PATH,
               );
-              redirectToLoginOnce(redirectUrl, authReturnUrl);
+              redirectToLoginOnce(redirectUrl, authReturnUrl, "api");
             }
             // #endif
 
@@ -368,12 +388,16 @@ export default function request(options: any): Promise<any> {
                     encodeURIComponent(
                       "/subpackages/pages/webview/webview?url=" + otherQueryStr,
                     ),
+                  "",
+                  "api",
                 );
               } else {
                 redirectToLoginOnce(
                   LOGIN_WEIXIN_PAGE_PATH +
                     "?redirect=" +
                     encodeURIComponent(currentUrl),
+                  "",
+                  "api",
                 );
               }
             }
@@ -381,7 +405,7 @@ export default function request(options: any): Promise<any> {
           } else {
             // #ifdef H5 || WEB
             if (canRequestNativeLogin()) {
-              redirectToLoginOnce(LOGIN_PAGE_PATH);
+              redirectToLoginOnce(LOGIN_PAGE_PATH, "", "api");
             } else {
               window.location.href = errorMessage;
             }
@@ -392,7 +416,7 @@ export default function request(options: any): Promise<any> {
             // #ifdef APP
             // APP 端无法也无需跳 H5 登录 URL：登录态已在上方清理，
             // 这里必须回到原生登录页，否则用户停留在已清态的页面上（无任何跳转）。
-            redirectToLoginOnce(LOGIN_PAGE_PATH, authReturnUrl);
+            redirectToLoginOnce(LOGIN_PAGE_PATH, authReturnUrl, "api");
             // #endif
           }
           if (!resolvedEarly) {

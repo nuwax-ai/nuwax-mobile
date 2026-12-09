@@ -318,6 +318,12 @@ export class MeetingStageSession {
     return state === 'connected' || state === 'reconnecting' || state === 'signalReconnecting'
   }
 
+  /** A foreground ArkWeb reconnect temporarily reports `connecting` while retaining the same seat. */
+  static hasActiveSession(): boolean {
+    return MeetingStageSession.credential != null && MeetingStageSession.error !== 'connect' &&
+      MeetingStageSession.connection !== 'disconnected'
+  }
+
   static handleBackgroundWant(want: Want): void {
     if (MeetingStageSession.isConnected() && EntryVoipBackgroundTask.acceptsNotification(want)) {
       MeetingStageSession.restoreRequested = true

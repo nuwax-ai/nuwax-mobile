@@ -471,6 +471,20 @@ describe('Harmony meeting background lifecycle', () => {
     expect(commands.some((command: string) => command.includes('"type":"camera"') && command.includes('"on":true'))).toBe(true);
   });
 
+  it('keeps the retained meeting active while ArkWeb reconnects in the foreground', () => {
+    const { session } = connectedStage();
+    const id = session.id;
+    session.setAppForeground(false);
+    session.setAppForeground(true);
+    session.receive({ type: 'state', id, connection: 'connecting' });
+
+    expect(session.isConnected()).toBe(false);
+    expect(session.hasActiveSession()).toBe(true);
+
+    session.receive({ type: 'state', id, connection: 'connected' });
+    expect(session.hasActiveSession()).toBe(true);
+  });
+
   it('waits for foreground before restoring ArkWeb after native audio fails in the background', async () => {
     const { session, nativeAudio } = connectedStage();
     const host = session.host;

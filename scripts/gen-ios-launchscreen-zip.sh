@@ -5,7 +5,7 @@
 #
 # 产物同时供：
 #   - HBuilderX 云打包（manifest.json app-ios.distribute.splashScreens.storyboard）
-#   - 本地离线基座（scripts/voip-native/device/prepare-ios.py 注入宿主工程）
+#   - 本地离线基座（scripts/packaging/ios/prepare-ios.py 注入宿主工程）
 #
 # 用法：bash scripts/gen-ios-launchscreen-zip.sh [输出 zip 路径]
 set -euo pipefail

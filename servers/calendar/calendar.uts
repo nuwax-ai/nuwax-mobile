@@ -3,11 +3,17 @@
  * 本目录承接 /api/calendar/*，后续创建、查询等接口也加在这里。
  *
  * 创建：POST /api/calendar/create。可带 groupConvId，也可同时按人邀请和按群邀请。
+ * 参与人至少 1 人、可含创建者；新加的参与人收通知（创建者除外）；到点由平台自动发提醒。
  * requireSubmit 表示完成时必须提交内容，requireConfirmation 表示完成时需要确认。
+ * repeat 为日程自身的重复规则（与 remindType=REPEAT「多次提醒」无关）。
  *
  * 更新契约：POST /api/calendar/update。
  * 创建者或可编辑参与人可调用。请求里为 null 的字段服务端保持原值；
  * 修改开始或结束时间时，服务端按新时间重算提醒。
+ * participants 与 inviteGroupConvIds 一起构成整体替换的参与人名单，仅创建者、仅进行中可改；
+ * 只动参与人名单时原有参与人不收通知。
+ * 重复日程按 scope 生效：THIS-仅此日程（默认，改完脱离系列）/ FOLLOWING-此及后续（拆成新系列）/
+ * ALL-所有日程；可带 repeat 改规则、stopRepeat 停止重复。
  *
  * 重新打开：POST /api/calendar/reopen。请求体为 CalendarIdReq，只传 id。
  *
@@ -21,7 +27,12 @@
  * 请求体与参与人完成相同：id、completeFileKeys、completeRemark。服务端直接把整条待办置为完成，不等参与人逐人完成。
  *
  * 日程详情：POST /api/calendar/detail。请求体为 CalendarIdReq，只传 id。
- * 返回整条日程，含参与人列表与回复状态，以及 completeRemark、completeAttachments、completeFileKeys、requireConfirmation。
+ * 可见范围：本人、未拒绝的参与人、联系人的工作日程。返回整条日程，含参与人列表与回复状态，
+ * 以及 completeRemark、completeAttachments、completeFileKeys、requireConfirmation；
+ * 重复日程另带 repeat 规则与 seriesStatus。
+ *
+ * 重复系列详情：POST /api/calendar/repeat/detail。请求体为 CalendarIdReq，传任一实例 ID。
+ * 返回系列状态、重复规则与全部已生成实例（含 detached 标记）；非重复日程 data 为 null。可见性同 /detail。
  *
  * 删除日程：POST /api/calendar/delete。请求体为 CalendarIdReq，只传 id。
  *
@@ -56,10 +67,12 @@
  * 我的日程列表：POST /api/calendar/list/my。
  * 传 beginTime、endTime 时按日历窗口查询；都不传时返回未完成全量，以及前后 90 天内已完成的日程。
  *
- * 我创建的日程 / 待办列表：POST /api/calendar/list-my-created（application/json）。
- * 请求体 CalendarEventQueryReq：beginTime / endTime（epoch 毫秒）、category（TODO|WORK）、
- * statuses（string[]）、keyword、groupConvId（int64）。只返回当前用户创建的记录。
- * 响应 data 为 CalendarEventDto[]（含 participants.nickName / userName / avatar 等）。
+ * 我创建的日程 / 待办列表：POST /api/calendar/list-my-created（application/json）。管理视图，只返回当前用户创建的记录。
+ * 请求体 CalendarEventQueryReq（可省略）：beginTime（含）/ endTime（不含）按 epoch 毫秒、
+ * category（TODO|WORK）、statuses（string[]）、keyword、groupConvId（int64）。
+ * 不传时间范围时为默认视图：未完成全量 + 已结束前后 90 天。
+ * 响应 data 为 CalendarEventDto[]（含 participants.nickName / userName / avatar，以及
+ * seriesId / detached / repeat / seriesStatus 系列字段）。
  *
  * 我参与的日程 / 待办列表：POST /api/calendar/list-my-participated。
  * 请求体同样是 CalendarEventQueryReq。我创建但参与人里没有自己的记录不在其中。
@@ -87,8 +100,8 @@ import { applyXClientTypeHeader } from "@/utils/appWebViewDetect";
 import { localText } from "@/utils/i18nLocalText";
 import request from "@/servers/useRequest";
 import type { RequestResponse } from "@/types/interfaces/request";
-import type { CalendarBusySlotDto, CalendarEventDto, CalendarInvitationDto, CalendarParticipantDto } from "@/types/interfaces/calendar";
-import { CalendarBusyQueryReq, CalendarContactQueryReq, CalendarEventCreateDto, CalendarEventQueryReq, CalendarEventUpdateDto, CalendarExtraField, CalendarIdReq, CalendarInviteReq, CalendarParticipantCompleteReq, CalendarParticipantOpReq, CalendarParticipantReq, CalendarSubmissionUpdateReq } from "@/types/interfaces/calendar";
+import type { CalendarBusySlotDto, CalendarEventDto, CalendarInvitationDto, CalendarParticipantDto, CalendarRepeatDetailDto } from "@/types/interfaces/calendar";
+import { CalendarBusyQueryReq, CalendarContactQueryReq, CalendarEventCreateDto, CalendarEventQueryReq, CalendarEventUpdateDto, CalendarExtraField, CalendarIdReq, CalendarInviteReq, CalendarParticipantCompleteReq, CalendarParticipantOpReq, CalendarParticipantReq, CalendarRepeatDto, CalendarSubmissionUpdateReq } from "@/types/interfaces/calendar";
 
 function isUnsignedIntLiteral(value: string): boolean {
   if (value.length == 0) {
@@ -187,6 +200,36 @@ function int64ListJson(ids: string[] | null): string | null {
   return `[${literals.join(",")}]`;
 }
 
+/** 整数数组按 JSON 数字数组写出。空数组原样写出：修改重复规则时 [] 表示改回按几号。 */
+function pushJsonIntList(parts: string[], key: string, values: number[] | null): void {
+  if (values == null) {
+    return;
+  }
+  const literals: string[] = [];
+  for (let i = 0; i < values.length; i++) {
+    literals.push(`${values[i]}`);
+  }
+  parts.push(`"${key}":[${literals.join(",")}]`);
+}
+
+/**
+ * 重复规则按 JSON 对象写出。
+ * 修改语义与创建不同：weekdays 的空数组、untilDate 的空字符串都有含义
+ * （[] 表示改回按几号，"" 表示清除截止日期），必须原样写出，不能当作未填跳过。
+ */
+function repeatJson(rule: CalendarRepeatDto | null): string | null {
+  if (rule == null) {
+    return null;
+  }
+  const fields: string[] = [];
+  pushJsonString(fields, "freq", rule.freq);
+  pushJsonInt(fields, "interval", rule.interval);
+  pushJsonIntList(fields, "weekdays", rule.weekdays);
+  pushJsonInt(fields, "setPos", rule.setPos);
+  pushJsonString(fields, "untilDate", rule.untilDate);
+  return `{${fields.join(",")}}`;
+}
+
 /**
  * 只写出非 null 字段。null 不进请求体，避免把「不修改」误写成空字符串。
  * id 单独按数字字面量拼接。
@@ -225,6 +268,12 @@ function buildCalendarEventUpdateBody(data: CalendarEventUpdateDto): string {
   if (extraFields != null) {
     parts.push(`"extraFields":${extraFields}`);
   }
+  pushJsonString(parts, "scope", data.scope);
+  const repeatBody = repeatJson(data.repeat);
+  if (repeatBody != null) {
+    parts.push(`"repeat":${repeatBody}`);
+  }
+  pushJsonBool(parts, "stopRepeat", data.stopRepeat);
   return `{${parts.join(",")}}`;
 }
 
@@ -282,6 +331,10 @@ function buildCalendarEventCreateBody(data: CalendarEventCreateDto): string {
   const extraFields = extraFieldsJson(data.extraFields);
   if (extraFields != null) {
     parts.push(`"extraFields":${extraFields}`);
+  }
+  const repeatBody = repeatJson(data.repeat);
+  if (repeatBody != null) {
+    parts.push(`"repeat":${repeatBody}`);
   }
   return `{${parts.join(",")}}`;
 }
@@ -361,9 +414,11 @@ function buildCalendarParticipantOpBody(data: CalendarParticipantOpReq): string 
 
 /**
  * 创建日程 / 待办。可带群会话，也可同时按人邀请和按群邀请。
- * requireConfirmation 为 true 时，完成需要确认。
+ * 参与人至少 1 人、可含创建者；新加的参与人收通知（创建者除外）；到点由平台自动发提醒。
+ * requireConfirmation 为 true 时参与人待处理并收邀请通知，false 时直接已接受并收告知通知。
+ * repeat 传重复规则即创建重复日程；不传 untilDate 表示永不截止（按 365 天滚动生成）。
  * @param data 要创建的字段；不需要的字段保持 null
- * @returns 创建后的日程。业务成功码为 0000。id、creatorId、groupConvId 按字符串读取
+ * @returns 创建后的日程。业务成功码为 0000。id、creatorId、groupConvId、seriesId 按字符串读取
  */
 export async function apiCalendarCreate(data: CalendarEventCreateDto): Promise<RequestResponse<CalendarEventDto>> {
   return await request({
@@ -376,7 +431,11 @@ export async function apiCalendarCreate(data: CalendarEventCreateDto): Promise<R
 /**
  * 更新日程 / 待办。创建者或可编辑参与人可调用。
  * null 字段不提交，服务端保持原值。改期后服务端按新时间重算提醒。
- * participants 按人更新参与人，inviteGroupConvIds 按群邀请。
+ * participants 与 inviteGroupConvIds 一起构成整体替换的参与人名单，仅创建者、仅进行中可改；
+ * 只动参与人名单时，原有参与人不收通知。
+ * 重复日程按 scope 生效：THIS-仅此日程（默认，改完脱离系列）/ FOLLOWING-此及后续（拆成新系列）/
+ * ALL-所有日程。FOLLOWING、ALL 仅创建者可用，此时 startTime/endTime 只取时刻（HH:mm），
+ * 各实例保留自己的日期。可带 repeat 改重复规则、stopRepeat 停止重复（与 repeat 同传时以 stopRepeat 为准）。
  * @param data 只填需要修改的字段；其余保持 null
  * @returns 更新后的日程。业务成功码为 0000。id、creatorId、groupConvId 按字符串读取
  */
@@ -442,14 +501,32 @@ export async function apiCalendarForceComplete(data: CalendarParticipantComplete
 }
 
 /**
- * 日程详情。请求体只传 id，按十进制数字写出。
- * data 为整条日程：参与人带回复状态，并含完成说明、完成附件、completeFileKeys、requireConfirmation。
+ * 日程 / 待办详情。请求体只传 id，按十进制数字写出；scope 对该接口不生效。
+ * 可见范围：本人、未拒绝的参与人、联系人的工作日程（服务端校验）。
+ * data 为整条日程：参与人带回复状态，含完成说明、完成附件、completeFileKeys、requireConfirmation；
+ * 重复日程另带 repeat 规则与 seriesStatus（ACTIVE / ENDED / CANCELED），非重复日程 seriesId 为 null。
  * @param data 事件 ID（int64 十进制字符串）
- * @returns 日程详情。业务成功码为 0000。id、creatorId、groupConvId、参与人 userId 按字符串读取
+ * @returns 日程详情。业务成功码为 0000。id、creatorId、groupConvId、seriesId、参与人 userId 按字符串读取
  */
 export async function apiCalendarDetail(data: CalendarIdReq): Promise<RequestResponse<CalendarEventDto>> {
   return await request({
     url: "/api/calendar/detail",
+    method: "POST",
+    data: buildCalendarIdBody(data.id),
+  });
+}
+
+/**
+ * 重复系列详情。传任一实例 ID 均可查，可见性同 /api/calendar/detail。
+ * 返回系列状态（ACTIVE / ENDED / CANCELED）、重复规则与全部已生成实例；
+ * 实例带 detached 标记（被单独修改过、后续「所有 / 此及后续」不再改它）。
+ * 非重复日程返回 data=null，调用方需判空。
+ * @param data 任一实例 ID（int64 十进制字符串）
+ * @returns 系列详情；非重复日程 data 为 null。seriesId 与实例 id 按字符串读取
+ */
+export async function apiCalendarRepeatDetail(data: CalendarIdReq): Promise<RequestResponse<CalendarRepeatDetailDto>> {
+  return await request({
+    url: "/api/calendar/repeat/detail",
     method: "POST",
     data: buildCalendarIdBody(data.id),
   });
@@ -718,13 +795,15 @@ export async function apiCalendarListMy(data: CalendarEventQueryReq): Promise<Re
 }
 
 /**
- * 我创建的日程 / 待办列表。
+ * 我创建的日程 / 待办列表（管理视图）。
  * POST /api/calendar/list-my-created，Content-Type: application/json。
  * 只返回当前用户创建的记录；可按时间窗、分类、状态、关键词、群会话过滤。
+ * 请求体可省略；beginTime 含、endTime 不含，两者都不传时为默认视图（未完成全量 + 已结束前后 90 天）。
+ * 响应条目含 seriesId / detached / repeat / seriesStatus，可据此判断是否属于重复系列。
  * @param data CalendarEventQueryReq。beginTime / endTime 为 epoch 毫秒；category 为 TODO|WORK；
  *   statuses 为状态数组；groupConvId 为 int64 十进制字符串。不需要的字段保持 null
  * @returns ReqResultListCalendarEventDto。业务成功码为 0000；
- *   data 为 CalendarEventDto[]，id / creatorId / groupConvId / participants.userId 按字符串读取
+ *   data 为 CalendarEventDto[]，id / creatorId / groupConvId / seriesId / participants.userId 按字符串读取
  */
 export async function apiCalendarListMyCreated(data: CalendarEventQueryReq): Promise<RequestResponse<CalendarEventDto[]>> {
   return await request({
@@ -736,8 +815,10 @@ export async function apiCalendarListMyCreated(data: CalendarEventQueryReq): Pro
 
 /**
  * 我参与的日程 / 待办列表。我创建但参与人里没有自己的记录不返回。
+ * 请求体可省略；beginTime 含、endTime 不含，两者都不传时返回默认视图（未完成全量 + 已结束前后 90 天）。
+ * 响应条目含 seriesId / detached / repeat / seriesStatus，可据此判断是否属于重复系列。
  * @param data 时间范围、分类、状态、关键词、群会话 ID。不需要的字段保持 null
- * @returns data 为日程列表。业务成功码为 0000，id、creatorId、groupConvId 按字符串读取
+ * @returns data 为日程列表。业务成功码为 0000；id、creatorId、groupConvId、seriesId 按字符串读取
  */
 export async function apiCalendarListMyParticipated(data: CalendarEventQueryReq): Promise<RequestResponse<CalendarEventDto[]>> {
   return await request({

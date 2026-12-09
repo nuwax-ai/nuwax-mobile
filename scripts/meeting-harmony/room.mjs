@@ -96,8 +96,9 @@ export function createMeetingMedia(post, render) {
   }
 
   async function connect(command) {
-    void disconnect();
-    const session = { id: command.id, room: new Room({ adaptiveStream: true, dynacast: true }), operations: Promise.resolve(), remoteAudioMuted: false };
+    const previous = disconnect();
+    const session = { id: command.id, room: new Room({ adaptiveStream: true, dynacast: true }),
+      operations: Promise.resolve(), remoteAudioMuted: command.remoteAudioMuted === true };
     current = session;
     const { room } = session;
     const refresh = () => update(session);
@@ -117,6 +118,8 @@ export function createMeetingMedia(post, render) {
     room.on(RoomEvent.Disconnected, refresh);
     try {
       if (!command.url.startsWith('wss://')) throw new Error('insecure endpoint');
+      await previous;
+      if (!active(session)) return;
       await room.connect(command.url, command.token);
       if (!active(session)) {
         await room.disconnect();

@@ -24,7 +24,8 @@ describe('UniPush native call adapter packaging', () => {
     expect(provider).toContain('android:exported="false"');
     expect(provider).not.toContain('android:process');
     expect(bootstrap).toContain('PushDeliverySession.canRestoreReceiver(app) && PushRuntime.installDCloudBridge(app)');
-    expect(config.dependencies[0].source).toContain("compileOnly('com.getui:gtsdk:3.3.7.0')");
+    // Getui is reached through reflection at runtime; a declared dependency breaks the UTS build.
+    expect(config.dependencies).toEqual([]);
     expect(config.project.repositories.join(' ')).toContain('mvn.getui.com');
     expect(headless).toContain('Class.forName(PUSH_MESSAGE)');
     expect(headless).not.toContain('import uts.sdk.modules.DCloudUniPush');

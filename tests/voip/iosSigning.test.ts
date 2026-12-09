@@ -122,6 +122,43 @@ it.each([
   expect(failure?.stdout).toContain(`provider=${expected}`);
 });
 
+// The VoIP device-test script always generates the device-test host, so the switches that make
+// prepare-ios.py generate another host must not reach it, whether a caller's shell or the signing
+// file sets them. The script stops at its first python3 call; the stub answers as the host
+// generator would (any non-empty switch counts) and lists what it actually received below that.
+it.each([
+  ['set in the caller environment', { NUWAX_IOS_FULL_APP_HOST: '1', NUWAX_IOS_QA_PROJECT: '/tmp/qa-copy' }, ''],
+  ['set in the caller environment under the former name', { NUWAX_VOIP_BUSINESS_HOST: '1' }, ''],
+  ['set in the signing environment file', {}, 'NUWAX_IOS_FULL_APP_HOST=1\nNUWAX_VOIP_BUSINESS_HOST=1\nNUWAX_IOS_QA_PROJECT=/tmp/qa-copy\n'],
+] as const)('the VoIP device-test script drops host switches %s', (_case, switches, signingLines) => {
+  const stub = mkdtempSync(join(tmpdir(), 'voip-device-host-'));
+  const signing = join(stub, 'signing.env');
+  writeFileSync(signing, `DCLOUD_APPKEY=fixture\n${signingLines}`);
+  writeFileSync(join(stub, 'python3'), [
+    '#!/bin/sh',
+    'host=device; qa=unset',
+    '[ -z "${NUWAX_IOS_FULL_APP_HOST:-}" ] && [ -z "${NUWAX_VOIP_BUSINESS_HOST:-}" ] || host=full',
+    '[ -z "${NUWAX_IOS_QA_PROJECT:-}" ] || qa=set',
+    'printf "host=%s qa=%s appkey=%s\\n" "$host" "$qa" "${DCLOUD_APPKEY-unset}"',
+    'env | grep -E "^NUWAX_(IOS_FULL_APP_HOST|VOIP_BUSINESS_HOST|IOS_QA_PROJECT)=" || true',
+    'exit 3',
+  ].join('\n') + '\n', { mode: 0o755 });
+  let failure: { status?: number; stdout: string; stderr?: string } | undefined;
+  try {
+    execFileSync('bash', [resolve(import.meta.dirname, '../../scripts/voip-native/device/package-ios.sh')], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: { PATH: `${stub}:${process.env.PATH ?? ''}`, HOME: stub, NUWAX_SIGNING_ENV: signing, ...switches },
+    });
+  } catch (error) {
+    failure = error as typeof failure;
+  } finally {
+    rmSync(stub, { recursive: true, force: true });
+  }
+  expect(failure?.status, failure?.stderr).toBe(3);
+  expect(failure?.stdout.split('\n')[0], failure?.stdout).toBe('host=device qa=unset appkey=fixture');
+});
+
 // The entry script, the host generator and the scripts that read the result name the same
 // places; a directory renamed on one side only shows up here instead of mid-build.
 it('keeps the iOS host directories, project name and shared locations in step across the packaging scripts', () => {

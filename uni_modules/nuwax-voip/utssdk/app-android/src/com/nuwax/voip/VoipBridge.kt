@@ -85,7 +85,13 @@ object VoipBridge {
         if ((ctx.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) == 0) return false
         return runCatching { ctx.packageManager.getApplicationInfo(ctx.packageName, PackageManager.GET_META_DATA).metaData?.getBoolean("nuwax.voip.deviceTest", false) == true }.getOrDefault(false)
     }
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate + CoroutineExceptionHandler { _, error ->
+        // 宿主缺原生依赖（HBuilderX 标准调试基座没有 core-telecom / LiveKit / okhttp3 的 Kotlin 扩展）时，
+        // 后台协程里的 NoClassDefFoundError 只说明通话能力不可用：按失败事件收口。其它异常照常走未捕获处理。
+        if (error !is LinkageError) throw error
+        trace("native dependency unavailable: ${error::class.java.simpleName}")
+        emit("error", "code", "CALL_SYSTEM_UNAVAILABLE")
+    })
     private val queue = ConcurrentLinkedQueue<JSONObject>()
     private val http = OkHttpClient.Builder().callTimeout(4, TimeUnit.SECONDS).build()
     private val streamHttp = OkHttpClient.Builder().readTimeout(0, TimeUnit.MILLISECONDS).build()
@@ -108,8 +114,8 @@ object VoipBridge {
     private var control: CallControlScope? = null
     private var calls: CallsManager? = null
     /** 宿主没带 core-telecom（HBuilderX 标准调试基座只加载插件自己的 classes.dex）时通话能力整体不可用：
-     *  这时不注册 Telecom，来电走「系统通话不可用」失败路径，不能让 NoClassDefFoundError 冲出协程拖垮宿主应用
-     *  （登录后其余功能照常可用）。自定义基座里这个类一定在，行为不变。 */
+     *  这时不注册 Telecom、不起 Telecom 清理协程，来电走「系统通话不可用」失败路径，不能让 NoClassDefFoundError
+     *  冲出协程拖垮宿主应用（登录后其余功能照常可用）。自定义基座里这个类一定在，行为不变。 */
     private val telecomAvailable: Boolean by lazy {
         runCatching { Class.forName("androidx.core.telecom.CallsManager") }.isSuccess
     }
@@ -174,6 +180,23 @@ object VoipBridge {
         }
         override fun onActivitySaveInstanceState(host: Activity, state: Bundle) {}
         override fun onActivityDestroyed(host: Activity) {}
+        // 下面 14 个是 API 29 的接口默认方法，必须显式覆写成空实现：不写的话 kotlinc 会生成桥接方法去调
+        // Application$ActivityLifecycleCallbacks$-CC（D8 的脱糖伴生类），Android 17 已经把它从启动类路径里拿掉，
+        // 框架逐个回调 onActivityPreStopped 等方法时就会抛 NoClassDefFoundError（任意 Activity 一停就崩）。
+        override fun onActivityPreCreated(host: Activity, state: Bundle?) {}
+        override fun onActivityPostCreated(host: Activity, state: Bundle?) {}
+        override fun onActivityPreStarted(host: Activity) {}
+        override fun onActivityPostStarted(host: Activity) {}
+        override fun onActivityPreResumed(host: Activity) {}
+        override fun onActivityPostResumed(host: Activity) {}
+        override fun onActivityPrePaused(host: Activity) {}
+        override fun onActivityPostPaused(host: Activity) {}
+        override fun onActivityPreStopped(host: Activity) {}
+        override fun onActivityPostStopped(host: Activity) {}
+        override fun onActivityPreSaveInstanceState(host: Activity, state: Bundle) {}
+        override fun onActivityPostSaveInstanceState(host: Activity, state: Bundle) {}
+        override fun onActivityPreDestroyed(host: Activity) {}
+        override fun onActivityPostDestroyed(host: Activity) {}
     }
     private const val PREFIX = "/api/instant-message/calls"
     /**
@@ -2289,16 +2312,18 @@ object VoipBridge {
         currentEndpointType.value = null; availableCallEndpoints.value = emptyList()
         val job = telecomJob; telecomJob = null
         val ready = telecomReady; telecomReady = null
-        val cleanup = scope.launch(start = CoroutineStart.LAZY) {
+        // 缺 core-telecom 的宿主里 control / telecomReady 必为空，清理协程里的 check-cast 仍会去解析 CallControlScope
+        //（ART 先解析类再看空值，null 也抛 NoClassDefFoundError），所以这种宿主直接不起协程。
+        val cleanup = if (telecomAvailable) scope.launch(start = CoroutineStart.LAZY) {
             try {
                 val closing = c ?: withTimeoutOrNull(7000) { ready?.await() }
                 withTimeoutOrNull(3000) { closing?.disconnect(DisconnectCause(DisconnectCause.REMOTE)) }
             } catch (cancelled: CancellationException) { throw cancelled }
             catch (_: Exception) { /* Already-disconnected Telecom scopes still need their owner job released. */ }
             finally { job?.cancel() }
-        }
+        } else { job?.cancel(); null }
         telecomCleanup = cleanup
-        cleanup.start()
+        cleanup?.start()
         incomingNotifications.reset()
         VoipCallService.removeNotification()
         context?.stopService(Intent(context, VoipCallService::class.java))

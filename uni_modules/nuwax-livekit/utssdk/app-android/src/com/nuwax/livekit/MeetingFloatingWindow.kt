@@ -81,6 +81,23 @@ class MeetingFloatingWindow(private val bridge: MeetingRoomBridge) {
       scheduleBackground()
     }
     override fun onActivitySaveInstanceState(host: Activity, state: Bundle) {}
+    // API 29 的接口默认方法要显式覆写成空实现：否则 kotlinc 生成的桥接会去调
+    // Application$ActivityLifecycleCallbacks$-CC（D8 脱糖伴生类），Android 17 的启动类路径里已经没有它，
+    // 框架回调 onActivityPreStopped 等方法时会抛 NoClassDefFoundError。同 VoipBridge.appActivityLifecycle。
+    override fun onActivityPreCreated(host: Activity, state: Bundle?) {}
+    override fun onActivityPostCreated(host: Activity, state: Bundle?) {}
+    override fun onActivityPreStarted(host: Activity) {}
+    override fun onActivityPostStarted(host: Activity) {}
+    override fun onActivityPreResumed(host: Activity) {}
+    override fun onActivityPostResumed(host: Activity) {}
+    override fun onActivityPrePaused(host: Activity) {}
+    override fun onActivityPostPaused(host: Activity) {}
+    override fun onActivityPreStopped(host: Activity) {}
+    override fun onActivityPostStopped(host: Activity) {}
+    override fun onActivityPreSaveInstanceState(host: Activity, state: Bundle) {}
+    override fun onActivityPostSaveInstanceState(host: Activity, state: Bundle) {}
+    override fun onActivityPreDestroyed(host: Activity) {}
+    override fun onActivityPostDestroyed(host: Activity) {}
   }
   private val parentLayoutListener = View.OnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> layout() }
   private val refresh = object : Runnable {

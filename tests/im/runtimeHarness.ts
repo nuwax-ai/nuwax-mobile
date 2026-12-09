@@ -36,8 +36,15 @@ export const chatTimelineImports = {
   toRaw: (value: unknown) => value,
   uni: { getWindowInfo: () => ({ windowHeight: 800 }) },
   ChatPerformance: class {},
-  pictureContentHeight,
+  ChatHistoryCache: class {
+    update() {}
+    reset() {}
+    rememberRecords() {}
+    forgetRecord() {}
+  },
   chatForegroundPressure: { value: false },
+  pictureContentHeight,
+  pauseChatWarmupForHistory: () => {},
   isFileCardAtt: (name: string, _url: string) => name.length > 0,
   createImWorkSampler: () => () => {},
 };

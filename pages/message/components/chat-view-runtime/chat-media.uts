@@ -152,7 +152,6 @@ export class ChatMedia {
     const rows = timeline.messages.value;
     for (let i = range.start; i < Math.min(range.end, rows.length); i++) {
       rows[i].mediaPrepared = false;
-      this.releaseChatWindowRow(rows[i]);
     }
     const previewId = this.autoRenderedVideoId;
     if (previewId.length > 0 && !isChatVideoPlaying(this.chatVideoKeyOf(previewId))) {
@@ -557,6 +556,29 @@ export class ChatMedia {
   /** 原始地址 → 已解析展示地址（avatarSrcOf 渲染时查表） */
   private readonly avatarDisplayCache = new Map<string, string>();
 
+  private readonly avatarPaintedSources = new Set<string>();
+  private avatarPaintTimer = 0;
+
+  avatarLoadedOf(source: string, _tick: number = 0): boolean {
+    return this.avatarPaintedSources.has(source);
+  }
+
+  handleAvatarLoad(row: ImMsgRow, source: string): void {
+    if (source.length == 0 || !this.chatMediaRowIsCurrent(row) || this.avatarSrcOf(row) != source ||
+        this.avatarPaintedSources.has(source)) return;
+    if (this.avatarPaintedSources.size >= 160) {
+      let oldest = "";
+      this.avatarPaintedSources.forEach((value: string): void => { if (oldest.length == 0) oldest = value; });
+      this.avatarPaintedSources.delete(oldest);
+    }
+    this.avatarPaintedSources.add(source);
+    if (this.avatarPaintTimer != 0) return;
+    this.avatarPaintTimer = this.view.session.scheduleChatUiTimeout((): void => {
+      this.avatarPaintTimer = 0;
+      this.avatarResolveTick.value = this.avatarResolveTick.value + 1;
+    }, 60);
+  }
+
   /** 已发起过解析的原始地址（含失败回退原地址的：不重试，对齐 SVG 负缓存语义） */
   private readonly avatarAttemptedUrls = new Set<string>();
 
@@ -567,7 +589,7 @@ export class ChatMedia {
     const range = timeline.chatRenderWindow.value;
     const rows = timeline.messages.value;
     const pressured = timeline.chatRenderProtected.value;
-    for (let i = range.start; !pressured && i < range.end && i < rows.length; i++) {
+    for (let i = range.start; i < range.end && i < rows.length; i++) {
       const row = rows[i];
       if (row.imageThumbnailUrl.length > 0) pinned.add(row.imageThumbnailUrl);
       for (let j = 0; j < row.imageAtts.length; j++) {
@@ -591,7 +613,7 @@ export class ChatMedia {
         this.avatarAttemptedUrls.delete(raw);
       });
       released.forEach((path: string): void => {
-        this.harmonyAvaReadySources.delete(path);
+        this.avatarPaintedSources.delete(path);
         releaseChatImageThumbnail(path);
       });
     }
@@ -693,22 +715,10 @@ export class ChatMedia {
 
   /** 该行头像本轮是否仍被按住（tick 尾参驱动重算）；集合与版本号声明见 chatScrolling 处 */
   harmonyAvaHoldOf(msg: ImMsgRow, _tick: number = 0): boolean {
-    return this.harmonyAvaHeldIds.has(msg.msgId) && !this.harmonyAvaLoadedOf(msg);
+    return this.harmonyAvaHeldIds.has(msg.msgId) && !this.avatarLoadedOf(this.avatarSrcOf(msg));
   }
 
-  /**
-   * 指定行的头像延后一拍挂载（发送确认后调用）。
-   *
-   * 发送链路有两个「坏帧」：①确认回调帧里整行重建；②图片/视频/附件行的受保护地址
-   * 回填后再整表重建（scheduleChatMediaRefresh）。在这两类帧里新建的 <image> 是哑节点：
-   * 真图不绘制、@load 也不来（与 commitHarmonyAvatarBackfill 同族问题）。此时模板里
-   * 真图层挂着 opacity 0、默认头像层又因「地址正常 + 未超时」不出场 → 头像位一片空白
-   * （真机实证：单发图片后自己那条的头像不出来，单发文案正常——文案链路不触发回填重建）。
-   *
-   * 修法：先按住该行头像（节点不建），delayMs 后在定时器帧里放行重建——定时器帧是
-   * 已验证能正常补绘的拍子（头像回填 60ms 落库同款）。期间若列表滚动停稳/会话切换已
-   * 清空按住集合，定时器早退，不重复 bump。
-   */
+  /** 发送确认和媒体回填后延后一拍挂载，避开鸿蒙原生 image 不补绘的时机。 */
   deferHarmonyAvaMount(msgId: string, delayMs: number): void {
     if (msgId.length == 0) return;
     this.harmonyAvaHeldIds.add(msgId);
@@ -718,37 +728,6 @@ export class ChatMedia {
       this.harmonyAvaHeldIds.delete(msgId);
       this.harmonyAvaSettleTick.value = this.harmonyAvaSettleTick.value + 1;
     }, delayMs);
-  }
-
-  /** Readiness follows the resolved image source even when the message row is recycled. */
-  private readonly harmonyAvaReadySources = new Set<string>();
-
-  /** 进页 2s 后一律放行真图可见：@load 万一不回调也不能把真图永远摁在 opacity 0
-   *  （放行后真图仍按自身加载时机出现，只是不再有淡入） */
-  readonly harmonyAvaRevealAll = ref<boolean>(false);
-
-  private harmonyAvaFlushTimer = 0;
-
-  /** 60ms 合并刷渲染：逐行 bump tick 会把整表重渲 N 次（页面局部渲染原则） */
-  private scheduleHarmonyAvaFlush(): void {
-    if (this.harmonyAvaFlushTimer != 0) return;
-    this.harmonyAvaFlushTimer = this.view.session.scheduleChatUiTimeout((): void => {
-      this.harmonyAvaFlushTimer = 0;
-      this.avatarResolveTick.value = this.avatarResolveTick.value + 1;
-    }, 60);
-  }
-
-  harmonyAvaLoadedOf(msg: ImMsgRow, _tick: number = 0): boolean {
-    return this.harmonyAvaReadySources.has(this.avatarSrcOf(msg));
-  }
-
-  handleHarmonyAvatarLoad(msg: ImMsgRow): void {
-    if (!this.chatMediaRowIsCurrent(msg)) return;
-    const source = this.avatarSrcOf(msg);
-    if (source.length == 0 || this.harmonyAvaReadySources.has(source)) return;
-    if (this.harmonyAvaReadySources.size >= 160) this.harmonyAvaReadySources.clear();
-    this.harmonyAvaReadySources.add(source);
-    this.scheduleHarmonyAvaFlush();
   }
 
   /**
@@ -940,15 +919,15 @@ export class ChatMedia {
     this.avatarRemountCounts.clear();
     this.avatarSuppressedUrls.clear();
     this.avatarDeadUrls.clear();
+    this.avatarPaintedSources.clear();
+    this.view.session.cancelChatUiTimeout(this.avatarPaintTimer);
+    this.avatarPaintTimer = 0;
     // #ifdef APP-HARMONY
     if (this.chatThumbnailTrimTimer != 0) clearTimeout(this.chatThumbnailTrimTimer);
     this.chatThumbnailTrimTimer = 0;
     this.pendingAvatarThumbnails.clear();
     this.chatThumbnails.clear(releaseChatImageThumbnail);
     this.harmonyAvaHeldIds.clear();
-    this.harmonyAvaReadySources.clear();
-    this.view.session.cancelChatUiTimeout(this.harmonyAvaFlushTimer);
-    this.harmonyAvaFlushTimer = 0;
     if (!this.view.session.pageDisposed) this.harmonyAvaSettleTick.value = this.harmonyAvaSettleTick.value + 1;
     // #endif
   }
@@ -1671,12 +1650,6 @@ export class ChatMedia {
 
   readonly harmonyImgOn = ref(false);
 
-  /** 真图淡入拍（仅头像用；仅鸿蒙模板分支引用，不占 Android 渲染 lambda 255 位）：
-   *  挂载后隔约 3 帧再翻，让真图节点先以 opacity 0 挂稳、由 class 变更驱动
-   *  transition 淡入（ArkUI 无 @keyframes，transition 须有属性变更才动）。晚于本拍
-   *  才解析回填的头像挂载即 --shown 直出（个别行硬切，可接受）。 */
-  readonly avaFadeOn = ref(false);
-
   /** 首帧渲染完成（onReady 兑现）时调用：放页签内容/真图、并释放 initHistory 落首屏。 */
   private harmonyFirstPaintResolve: (() => void) | null = null;
 
@@ -1711,7 +1684,6 @@ export class ChatMedia {
     this.harmonyFirstPaintTimer = this.view.session.scheduleChatUiTimeout((): void => {
       this.harmonyFirstPaintTimer = 0;
       this.harmonyImgOn.value = true;
-      this.avaFadeOn.value = true;
       this.notifyHarmonyFirstPaint();
     }, 2000);
   }
@@ -1819,7 +1791,9 @@ export class ChatMedia {
     return msg.avatarFailed;
   }
 
-  handleAvatarError(msg: ImMsgRow): void {
+  handleAvatarError(msg: ImMsgRow, source: string): void {
+    if (source.length == 0 || !this.chatMediaRowIsCurrent(msg) || this.avatarSrcOf(msg) != source) return;
+    this.avatarPaintedSources.delete(source);
     // #ifdef APP-HARMONY
     // 鸿蒙「已挂节点换新 src 不重绘，只有新挂载的节点才绘制」：加载失败若只置失败标记，
     // 原节点会一直停在空白（字母层露出来＝用户看到「默认头像」，且永不恢复）。这里做

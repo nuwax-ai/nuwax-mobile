@@ -1,4 +1,4 @@
-import { ImMsgRow } from "../../pages/message/components/chat-view-model/message-types.uts";
+import { ImMsgAtt, ImMsgRow } from "../../pages/message/components/chat-view-model/message-types.uts";
 import { expect, it, vi } from 'vitest';
 import { chatTimelineImports, loadUtsClass } from './runtimeHarness';
 
@@ -82,7 +82,7 @@ it('keeps the live history window bounded and tracks only actual window updates'
   expect(observeWindowFlush).toHaveBeenCalledTimes(2);
 });
 
-it("rebinds image and file slots during a fling, then restores detail in batches", () => {
+it("reuses compatible media slots and preserves overlapping messages and playback", () => {
   const timers: (() => void)[] = [];
   const Timeline = loadUtsClass("pages/message/components/chat-view-runtime/chat-timeline.uts", "ChatTimeline", {
     ...chatTimelineImports,
@@ -93,60 +93,74 @@ it("rebinds image and file slots during a fling, then restores detail in batches
   const releaseChatWindowRow = vi.fn();
   const cancelChatRowPress = vi.fn();
   const timeline = new Timeline({
-    session: { isChatActive: () => true },
+    session: { isChatActive: () => true, isGroupLike: { value: false } },
+    presentation: { dividerTimeOf: () => "" },
     gestures: { cancelChatRowPress },
     media: { refreshChatWindowMedia: vi.fn(), releaseChatWindowRow },
   });
+  const imageAttachment = Object.assign(new ImMsgAtt(), { url: "/attachment.png" });
   timeline.messages.value = Array.from({ length: 150 }, (_, index) => Object.assign(new ImMsgRow(), {
-    msgId: String(index + 1), msgType: index % 2 === 0 ? "image" : "file", status: 1,
-    bodyText: "", replyId: "", imageUrl: index % 2 === 0 ? "/test-image" : "",
-    imageAtts: [], linkAtts: index % 2 === 0 ? [] : [{ fileName: "test.pdf", url: "/test-file" }],
-    audioUrl: "", videoUrl: "", cardTitle: "", mergeItems: [], voipMediaType: "",
+    msgId: String(index + 1),
+    msgType: index === 149 ? "video" : index % 2 === 0 ? "image" : "rich_text",
+    status: 1, bodyText: "text " + index, senderAvatar: "/avatar/" + index,
+    imageUrl: index % 2 === 0 ? "/test-image/" + index : "",
+    imageAtts: index % 2 !== 0 ? [imageAttachment] : [],
+    videoUrl: index === 149 ? "/test-video" : "",
   }));
   const rows = () => timeline.chatRows.value.entries.filter((entry: { message: unknown }) => entry.message);
+  const keyPrefix = "message-slot:";
+  const slotRows = (): { key: string; message: ImMsgRow }[] =>
+    rows().filter((entry: { key: string }) => entry.key.startsWith(keyPrefix));
   timeline.putChatAnchorInWindow("chat-bottom");
-  const lastKeys = rows().map((entry: { key: string }) => entry.key);
-  expect(lastKeys).toEqual(expect.arrayContaining([expect.stringMatching(/^file-slot:/), expect.stringMatching(/^image-slot:/)]));
+  expect(rows().at(-1)?.key).toBe("row:150");
+  const lastSlots = slotRows().map(({ key, message }) => [key, message.msgId]);
   timeline.chatScrolling.value = true;
   timeline.putChatAnchorInWindow("msg-1");
-  expect(rows().some((entry: { key: string }) => lastKeys.includes(entry.key))).toBe(true);
-  expect(rows().every((entry: { previewHeight: number }) => entry.previewHeight > 0)).toBe(true);
+  const firstSlots = slotRows();
+  const shared = Math.min(firstSlots.length, lastSlots.length);
+  expect(shared).toBeGreaterThan(1);
+  const oldKeys = new Set(lastSlots.map(([key]) => key));
+  expect(firstSlots.some(({ key }) => key.startsWith("message-slot:picture:") && oldKeys.has(key))).toBe(true);
+  expect(firstSlots.some(({ key }) => key.startsWith("message-slot:pictures:") && oldKeys.has(key))).toBe(true);
+  expect(firstSlots[0].message).toMatchObject({ msgId: "1", imageUrl: "/test-image/0", senderAvatar: "/avatar/0" });
+  expect(firstSlots[1].message).toMatchObject({ msgId: "2", bodyText: "text 1", imageAtts: [imageAttachment] });
+  expect(rows().every((entry: { message: ImMsgRow }) => timeline.isChatRowDetailed(entry.message.msgId))).toBe(true);
   expect(releaseChatWindowRow).toHaveBeenCalled();
   expect(cancelChatRowPress).toHaveBeenCalledWith("150");
-  const before = rows().length;
-  timeline.chatScrolling.value = false;
-  timeline.scheduleChatDetailRestore();
-  timers.at(-1)?.();
-  expect(rows().filter((entry: { previewHeight: number }) => entry.previewHeight > 0)).toHaveLength(before - 4);
+  const before = new Map(firstSlots.map(({ key, message }) => [message.msgId, key]));
+  timeline.putChatAnchorInWindow("msg-4");
+  const overlap = slotRows().filter(({ message }) => before.has(message.msgId));
+  expect(overlap.length).toBeGreaterThan(0);
+  expect(overlap.every(({ key, message }) => before.get(message.msgId) === key)).toBe(true);
 });
 
-it("stops new rich mounts in a long history and keeps the current message anchor", () => {
+it("pauses hidden warm-up in a long history while visible rows stay complete", () => {
   const pressure = { value: false };
   const signal = vi.fn();
   const Timeline = loadUtsClass("pages/message/components/chat-view-runtime/chat-timeline.uts", "ChatTimeline", {
     ...chatTimelineImports,
     chatForegroundPressure: pressure,
-    applyChatForegroundPressure: signal,
+    pauseChatWarmupForHistory: signal,
     createListDiagnosticPerformance: () => ({ observeWindowFlush: vi.fn() }),
     setTimeout: vi.fn(() => 1),
   }, "APP-ANDROID");
   const timeline = new Timeline({
-    session: { isChatActive: () => true },
+    session: { isChatActive: () => true, isGroupLike: { value: false } },
     gestures: { cancelChatRowPress: vi.fn() },
     media: { refreshChatWindowMedia: vi.fn(), releaseChatWindowRow: vi.fn() },
-    presentation: { applyRichToRow: vi.fn() },
+    presentation: { applyRichToRow: vi.fn(), dividerTimeOf: () => "" },
   });
   timeline.messages.value = Array.from({ length: 500 }, (_, index) => Object.assign(new ImMsgRow(), {
     msgId: String(index + 1), msgType: "image", imageUrl: "/test-image",
   }));
-  for (let index = 1; index < 500 && !timeline.chatRenderProtected.value; index += 24) {
+  for (let index = 1; index < 500 && signal.mock.calls.length === 0; index += 24) {
     timeline.putChatAnchorInWindow("msg-" + index);
   }
-  expect(timeline.chatRenderProtected.value).toBe(true);
-  expect(signal).toHaveBeenCalledExactlyOnceWith("history_render_budget");
+  expect(timeline.chatRenderProtected.value).toBe(false);
+  expect(signal).toHaveBeenCalledOnce();
   timeline.putChatAnchorInWindow("msg-400");
   const visible = timeline.chatRows.value.entries.filter((entry: { message: ImMsgRow | null }) => entry.message != null);
   expect(visible.some((entry: { message: ImMsgRow }) => entry.message.msgId === "400")).toBe(true);
-  expect(visible.every((entry: { previewHeight: number }) => entry.previewHeight > 0)).toBe(true);
+  expect(visible.every((entry: { message: ImMsgRow }) => timeline.isChatRowDetailed(entry.message.msgId))).toBe(true);
   expect(timeline.messages.value).toHaveLength(500);
 });

@@ -213,13 +213,19 @@ vapor 线从主线（`36603849` / 合入点 `b327d594`）分叉后已独立演�
 
 **单测**（1514 个用例）：合并结果失败 77 个；对主线 `26f682661`（80 个）**新增失败 0**（消失 3 个：`expertPaymentKeyboard` 的 3 个 iOS 用例，蒸汽侧适配后通过）；对合并前蒸汽 tip `ff2fdf282`（76 个）多 1 个——`tests/voip/harmonyBuild.test.ts` 对生成的鸿蒙宿主脚本片段的断言，主线这次改了 `scripts/meeting-harmony/room.mjs`，主线自己也失败，属于主线同源。`pnpm i18n:audit`、`pnpm test:i18n-audit` 通过。
 
-**编译 / 运行（HBuilderX 5.34 标准蒸汽基座，AVD `vapor_37`）**：合并结果编译通过（111 个页面，带 voip 重编的增量 55 秒），编译日志的 15 条取值 ERROR 与 §六 相同（新页面没有新增）；应用启动到登录页稳定。
+**编译 / 运行（HBuilderX 5.34 标准蒸汽基座，AVD `vapor_37` = Android 17 / API 37）**：合并结果编译通过（111 个页面；增量 32 秒，清空产物后的全量 197 秒），编译日志的 15 条取值 ERROR 与 §六 相同（新页面没有新增）；应用启动到登录页，回桌面 / 回应用 / 熄屏亮屏三轮后进程不变（12:34，pid 9697）。
 
-**voip 降级保护（同一次运行里加的，`VoipBridge.kt`）**：§六 记的「带登录态启动 3 秒被杀」在 12-09 实际发生了——登录成功后 `VoipBridge.initialize` 走到 `CallsManager(context!!)`，标准基座没有 `androidx.core.telecom.*`，`NoClassDefFoundError` 冲出协程，3 秒后进程 `SIG: 9`。改法：`telecomAvailable`（`Class.forName` 惰性探测）为 false 时不注册 Telecom，`adopt()` 在碰任何 Telecom / `CallAttributes` 类之前按 `CALL_SYSTEM_UNAVAILABLE` 失败。自定义基座里这个类一定在，行为不变；标准基座上通话 / 会议仍然不可用（livekit 等库同样缺失）。保护已编进 dex，**登录后不再被杀这一条还没在设备上复验**——需要在设备上真登录一次（阿里云滑块验证代替不了）。
+**标准基座上会崩的三处（同一次运行里修的；原因与清点办法见 `vapor-known-issues.md` G1 / G2）**。§六 记的「3 秒被杀」在 12-09 登录时实际发生了。标准基座只加载各插件自己的 `classes.dex`，用 `scripts/vapor/standard-base-missing-classes.mjs` 按「插件 dex 引用了、但基座 APK + 框架里没有的类」清点：`nuwax-voip` 缺 `androidx.core.telecom` 6 个、`io.livekit` 43 个、`okhttp3` 的 3 个 Kotlin Companion；`nuwax-uni-math` 缺 QuickJS 4 个、MathView 3 个；`nuwax-android-pull-action` 缺 SmartRefreshLayout 8 个；esp / image-viewer / livekit 插件各缺自己那套。改动都只在「类不在」时生效，自定义基座行为不变：
+
+- **voip**（登录后 `adopt` / `reset → finish` / `initialize` 都会碰到 Telecom 类）：`telecomAvailable`（`Class.forName` 惰性探测）为 false 时 `initialize` 不注册 Telecom、`adopt` 在碰 Telecom 类之前按 `CALL_SYSTEM_UNAVAILABLE` 失败、`finish` 不起 Telecom 清理协程——那条协程里的 `check-cast CallControlScope` 在 ART 上先解析类再看空值，**值是 null 也抛 `NoClassDefFoundError`**（Android 17 模拟器实测）。协程作用域另加只收 `LinkageError` 的 `CoroutineExceptionHandler`（回 `CALL_SYSTEM_UNAVAILABLE` 事件），兜住其余后台协程。
+- **公式渲染**：标准基座没有 ratex 的 `.so`，按设计回退 QuickJS 后端，而 `MathSvgEngine` 的 `catch (e: Exception)` 接不住 `NoClassDefFoundError`，会冲出 executor 线程。四处改成不带类型的 `catch (e)`（UTS 编出来是 `catch (e: Throwable)`），按原设计回 `{ error }` 再兜底 proxy。下拉刷新、图片预览两个插件本来就为标准基座做了 `catch Throwable` + 回退，没动。
+- **Activity 生命周期回调**（与缺类无关，Android 17 的新问题，主线同样存在）：`VoipBridge.appActivityLifecycle` 和 `MeetingFloatingWindow.lifecycle` 没有覆写 API 29 的 14 个 `onActivityPre*` / `onActivityPost*` 默认方法，kotlinc 生成的桥接会去调 `Application$ActivityLifecycleCallbacks$-CC`（D8 脱糖伴生类），而 Android 17 的启动类路径里已经没有 `-CC` / `-EL` 类。voip 的回调在第一次 `executeVoip` 时就注册，之后任意 Activity 一停（跳系统页面、回桌面、HBuilderX 同步后重启应用）必崩——12:22 带着前两处修复的包就是这样启动即崩的。两处补上空覆写后，上面三轮 Activity 停止实测不崩。标准基座自身还引用着 250 个 `-CC` / `-EL` 类型（androidx.camera 等），要等 DCloud 换新编译器重出基座。
+
+标准基座上通话、会议、ESP 配网仍然不可用，其余功能应照常。
 
 这一轮新增的待验证项（接 §六 的清单）：
 
-- [ ] 标准基座上登录后不再被杀（voip 降级保护）；登录后如果还有别的原生库缺失（`nuwax-uni-math` 的 QuickJS、`nuwax-image-viewer`、livekit），按同样方式处理或出自定义基座
+- [ ] 标准基座上登录后不再被杀：voip 的三个 Telecom 入口和生命周期回调都已保护并编进当前调试包，启动到登录页、三轮 Activity 停止已实测；但登录那一刻的链路（`adopt` / `initialize` 带有效 token）还没复验——模拟器停在登录页，需要真登录一次（阿里云滑块验证代替不了）。登录后若再缺别的原生库，按 `vapor-known-issues.md` G1 清点处理或出自定义基座
 - [ ] 新页面目检：群组列表 / 团队列表 / 团队详情——头像兜底层与真图叠放、创建弹层、`hover-class` 按压态、`text-ellipsis`
 - [ ] `custom-nav-bar` 的 `titleInset`：日程页 `centerTitle` + `titleInset=150`，长标题不压右侧按钮，标题仍居中
 - [ ] 日程页头像「失败只标记 + 延时整表刷新」在蒸汽下确实重渲（渐变字母底露出）

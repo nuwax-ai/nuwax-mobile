@@ -108,6 +108,8 @@
 4. **编译 unmatched }** → BEM stray `}`（C3）。
 5. **uts 插件 uniappxv/fnJS** → libVapor 注入（A2）。
 6. **幽灵报错行号对不上** → CLI×UI 缓存竞争（A3），以 UI 为准。
+7. **标准基座上一登录 / 一用某功能就 `NoClassDefFoundError` 被 3 秒杀** → 缺三方 AAR（G1），跑 `scripts/vapor/standard-base-missing-classes.mjs`。
+8. **`NoClassDefFoundError: …$-CC` / `…$-EL`，任意 Activity 一停就崩** → Android 17 去掉了脱糖伴生类（G2）。
 
 ---
 
@@ -118,3 +120,27 @@
 - manifest：`uni-app-x: { vapor:true, styleIsolationVersion:"2", vapor-render-target:"bytecode" }`
 - 打包：`make app-resource`（HX）→ `make base-android`（gradle 离线基座）；vapor 业务编成 `app-service.js` 字节码，业务不落 .kt
 - 自定义基座 S3 分发：`make base-publish --flavor vapor --no-latest`（详见 `docs/custom-base-distribution-s3.md` / 记忆 `vapor-custom-base-s3-flavor`）
+
+---
+
+## G. 标准调试基座上运行（2026-12-09，HBuilderX 5.34）
+
+蒸汽自定义基座出到当前版本之前，页面层的验证只能跑 HBuilderX 标准基座。标准基座和自定义基座的差别是：**只加载各 uts 插件自己的 `classes.dex`，插件 `config.json` / `libs` 里声明的三方 AAR 一个都不带**。下面两条都是这个差别引出来的，与蒸汽模式本身无关（VDOM 标准基座同理）。
+
+### G1. 缺三方 AAR → `NoClassDefFoundError` 冲出协程 / 工作线程，3 秒后进程 `SIG: 9`
+- **症状**：启动或登录后应用闪退；设备日志里是 `[ERROR][___Connect_…___]---BEGIN:EXCEPTION---java.lang.NoClassDefFoundError: Failed resolution of: Landroidx/core/telecom/CallControlScope;`，3 秒后 `Sending signal. PID: … SIG: 9`（`dumpsys dropbox` 里没有记录，别去找 crash 条目）。
+- **根因**：`NoClassDefFoundError` 是 `Error`，Kotlin / UTS 的 `catch (e: Exception)` 接不住；冲出 `scope.launch` 的协程或 executor 线程后走未捕获异常处理，进程被杀。几个容易误判的点：
+  - **ART 上 `check-cast` / `instance-of` 指向缺失类时，值是 null 也抛**（Android 17 模拟器实测）——「字段是 null 就不会走到」不成立。`sget` / `iget` 和只出现在方法签名里的类型不会触发解析。
+  - UTS 里不带类型的 `catch (e) {` 编出来是 `catch (e: Throwable)`，能接住；写了 `: Exception` 的接不住。
+- **清点**：`adb shell pm path io.dcloud.uniappx` → pull `base.apk`，跑 `node scripts/vapor/standard-base-missing-classes.mjs <base.apk>`（列出每个插件引用了但基座 / 框架里没有的类）；加 `--methods <插件名> --class <简单类名>[:<方法名>]` 看某个方法里哪些指令执行到就会触发解析。当前结果：`nuwax-voip` 缺 `androidx.core.telecom` 6 个、`io.livekit` 43 个、`okhttp3` 的 3 个 Kotlin Companion；`nuwax-uni-math` 缺 QuickJS 4 个、MathView 3 个；`nuwax-android-pull-action` 缺 SmartRefreshLayout 8 个；`nuwax-esp-provisioning` / `nuwax-image-viewer` / `nuwax-livekit` 各缺自己那套。
+- **修法**（已落地，都只在「类不在」时生效，自定义基座行为不变）：
+  - `VoipBridge.kt`：`telecomAvailable`（`Class.forName` 惰性探测）为 false 时 `initialize` 不注册 Telecom、`adopt` 在碰 Telecom 类之前按 `CALL_SYSTEM_UNAVAILABLE` 失败、`finish` 不起 Telecom 清理协程；协程作用域加只收 `LinkageError` 的 `CoroutineExceptionHandler`，兜住其余后台协程。
+  - `nuwax-uni-math/utssdk/app-android/index.uts`：`MathSvgEngine` 的四处 `catch (e: Exception)` 改成不带类型的 `catch (e)`，缺 QuickJS 时按原设计回 `{ error }` 再兜底 proxy。
+  - `nuwax-android-pull-action`、`nuwax-image-viewer` 原本就在 Kotlin 侧 `catch (error: Throwable)` 后回退系统方案，没动。
+- **排查信号**：`NuwaxVoip` 的 trace 停在 `initialize requested` / 系统日志里有 `Unable to start service …/com.nuwax.voip.VoipCallService: not found`，随后 `NoClassDefFoundError`。标准基座上通话、会议、ESP 配网仍然不可用，其余功能应照常。
+
+### G2. Android 17 启动类路径里没有 `-CC` / `-EL` 脱糖伴生类
+- **症状**：`FATAL EXCEPTION: main java.lang.NoClassDefFoundError: Failed resolution of: Landroid/app/Application$ActivityLifecycleCallbacks$-CC;` at `…$appActivityLifecycle$1.onActivityPreStopped`。只要注册过 `ActivityLifecycleCallbacks`，之后任意 Activity 一 stop（跳系统页面、回桌面、HBuilderX 同步后重启应用）必崩；停在登录页不动反而没事。
+- **根因**：匿名对象没有覆写接口的默认方法（`ActivityLifecycleCallbacks` 在 API 29 加了 14 个 `onActivityPre*` / `onActivityPost*`），kotlinc 为它们生成桥接，去调 D8 放在框架命名空间下的伴生类 `…$-CC`。Android 17（API 37）的 `framework.jar` / `core-oj.jar` 里已经没有 `-CC` / `-EL` 类（旧的按 `Comparator$-CC` 调 `sortedBy` 比较器的桥接同理，只是没人回调到它）。
+- **修法**：实现了带默认方法的框架接口的类，把默认方法**全部显式覆写**（空的也写）。已落地：`VoipBridge.appActivityLifecycle`、`MeetingFloatingWindow.lifecycle`（各补 14 个空覆写）。检查办法：清点脚本会把 `-CC` / `-EL` 引用单列出来（加 `--boot <从设备 $BOOTCLASSPATH 拉下来的 jar 目录>` 可核对目标设备）。
+- **遗留**：HBuilderX 5.34 标准基座自己还引用着 250 个 `-CC` / `-EL` 类型（androidx.camera 等），走到那些路径同样会崩，要等 DCloud 换新版编译器重出基座；主线同样是这份插件代码，Android 17 正式版落地前需要同步修。

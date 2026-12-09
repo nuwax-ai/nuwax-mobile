@@ -125,6 +125,26 @@ it("observes two independent history window flushes and ignores duplicate or hid
   expect(chatForegroundPressure.value).toBe(true);
 });
 
+it("keeps pressure active until the chat confirms low water and keeps a system warning latched", async () => {
+  vi.resetModules();
+  const { applyChatForegroundPressure, chatForegroundPressure, recoverChatPressureAtLowWater } =
+    await import("@/utils/im/chatFlushPressure.uts");
+
+  applyChatForegroundPressure("thumbnail_budget");
+  now += 1000;
+  recoverChatPressureAtLowWater();
+  expect(chatForegroundPressure.value).toBe(true);
+  now += 10_000;
+  expect(chatForegroundPressure.value).toBe(true);
+  recoverChatPressureAtLowWater();
+  expect(chatForegroundPressure.value).toBe(false);
+
+  applyChatForegroundPressure("system_memory_warning");
+  now += 10_000;
+  recoverChatPressureAtLowWater();
+  expect(chatForegroundPressure.value).toBe(true);
+});
+
 it("pauses warmup only after two consecutive independent slow flushes in the same foreground", async () => {
   vi.resetModules();
   const { observeChatFlush, pullChatWarmupPaused } = await import("@/utils/im/chatFlushPressure.uts");

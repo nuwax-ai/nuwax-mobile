@@ -11,17 +11,22 @@ class ChatThumbnailEntry {
 /** Page-owned thumbnails. Active paths and in-flight decodes are excluded from cold eviction. */
 export class ChatThumbnailCache {
   private readonly entries = new Map<string, ChatThumbnailEntry>();
-  private readyBytes = 0;
+  private reservedBytes = 0;
 
   size(): number {
     return this.entries.size;
   }
 
   estimatedBytes(): number {
-    return this.readyBytes;
+    return this.reservedBytes;
   }
 
-  resolve(key: string, edge: number, create: () => Promise<string>, release: (path: string) => void): Promise<string> {
+  canResolve(key: string, edge: number, maxEntries: number, maxBytes: number): boolean {
+    return this.entries.has(key) || (this.entries.size < maxEntries && this.reservedBytes + edge * edge * 4 <= maxBytes);
+  }
+
+  resolve(key: string, edge: number, create: () => Promise<string>, release: (path: string) => void,
+    maxEntries: number = 48, maxBytes: number = 24 * 1024 * 1024): Promise<string> {
     const hit = this.entries.get(key);
     if (hit != null) {
       this.entries.delete(key);
@@ -31,8 +36,10 @@ export class ChatThumbnailCache {
       return Promise.resolve(hit.path);
     }
 
+    if (!this.canResolve(key, edge, maxEntries, maxBytes)) return Promise.resolve("");
     const entry = new ChatThumbnailEntry(edge);
     this.entries.set(key, entry);
+    this.reservedBytes += entry.bytes;
     const task = create().then((path: string): string => {
       if (this.entries.get(key) !== entry) {
         if (path.length > 0) release(path);
@@ -40,14 +47,17 @@ export class ChatThumbnailCache {
       }
       if (path.length == 0) {
         this.entries.delete(key);
+        this.reservedBytes -= entry.bytes;
         return "";
       }
       entry.task = null;
       entry.path = path;
-      this.readyBytes += entry.bytes;
       return path;
     }).catch((_error: any | null): string => {
-      if (this.entries.get(key) === entry) this.entries.delete(key);
+      if (this.entries.get(key) === entry) {
+        this.entries.delete(key);
+        this.reservedBytes -= entry.bytes;
+      }
       return "";
     });
     entry.task = task;
@@ -57,10 +67,10 @@ export class ChatThumbnailCache {
   trim(pinnedPaths: Set<string>, maxEntries: number, maxBytes: number, release: (path: string) => void): number {
     let removed = 0;
     this.entries.forEach((entry: ChatThumbnailEntry, key: string): void => {
-      if ((this.entries.size <= maxEntries && this.readyBytes <= maxBytes) ||
+      if ((this.entries.size <= maxEntries && this.reservedBytes <= maxBytes) ||
           entry.task != null || pinnedPaths.has(entry.path)) return;
       this.entries.delete(key);
-      this.readyBytes -= entry.bytes;
+      this.reservedBytes -= entry.bytes;
       release(entry.path);
       removed += 1;
     });
@@ -72,6 +82,6 @@ export class ChatThumbnailCache {
       if (entry.path.length > 0) release(entry.path);
     });
     this.entries.clear();
-    this.readyBytes = 0;
+    this.reservedBytes = 0;
   }
 }

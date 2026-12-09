@@ -44,7 +44,7 @@ with tempfile.TemporaryDirectory() as directory:
     os.environ['IOS_PROVISIONING_PROFILE_UUID'] = 'different-id'
     rejects(lambda: config.selected_push_configuration('com.nuwax.app'))
 print('APNs signing metadata verified without signing or installing')
-`, resolve(import.meta.dirname, '../../scripts/voip-native/device')], { encoding: 'utf8', env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' } });
+`, resolve(import.meta.dirname, '../../scripts/packaging/ios')], { encoding: 'utf8', env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' } });
   expect(result).toContain('APNs signing metadata verified');
 });
 
@@ -55,7 +55,7 @@ from pathlib import Path
 source = Path(sys.argv[1])
 with tempfile.TemporaryDirectory() as directory:
     root = Path(directory)
-    scripts = root/'scripts/voip-native/device'; scripts.mkdir(parents=True)
+    scripts = root/'scripts/packaging/ios'; scripts.mkdir(parents=True)
     for name in ['prepare-ios.py', 'ios_push_config.py']:
         shutil.copy2(source/name, scripts/name)
     (root/'manifest.json').write_text('{}')
@@ -69,7 +69,7 @@ with tempfile.TemporaryDirectory() as directory:
     assert 'HX development resources missing' in run.stderr
     assert not (root/'out/voip-business-ios/App').exists()
 print('Incomplete development resources rejected without copying release resources')
-`, resolve(import.meta.dirname, '../../scripts/voip-native/device')], { encoding: 'utf8', env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' } });
+`, resolve(import.meta.dirname, '../../scripts/packaging/ios')], { encoding: 'utf8', env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' } });
   expect(result).toContain('Incomplete development resources rejected');
 });
 
@@ -98,7 +98,7 @@ with tempfile.TemporaryDirectory() as directory:
     config.verify_native_launch_restore(app, {'CFBundleExecutable':'UniAppX'})
     assert seen[-1][-1].endswith('UniAppX.debug.dylib')
 print('Native launch-hook code verified without compilation or signing')
-`, resolve(import.meta.dirname, '../../scripts/voip-native/device')], { encoding: 'utf8', env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' } });
+`, resolve(import.meta.dirname, '../../scripts/packaging/ios')], { encoding: 'utf8', env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' } });
   expect(result).toContain('Native launch-hook code verified');
 });
 
@@ -145,6 +145,6 @@ with tempfile.TemporaryDirectory() as directory:
     (app/'Info.plist').write_bytes(plistlib.dumps({'UIBackgroundModes':['voip']}))
     rejects('declares the VoIP background mode')
 print('System calling dependencies verified across the App bundle')
-`, resolve(import.meta.dirname, '../../scripts/voip-native/device')], { encoding: 'utf8', env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' } });
+`, resolve(import.meta.dirname, '../../scripts/packaging/ios')], { encoding: 'utf8', env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' } });
   expect(result).toContain('System calling dependencies verified');
 });

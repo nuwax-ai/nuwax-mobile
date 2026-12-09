@@ -53,10 +53,10 @@ android-release:
 	@bash "$(ROOT)scripts/packaging/android/build_store_release.sh"
 
 base-ios-device:
-	@bash "$(ROOT)scripts/voip-native/package-business-ios.sh"
+	@bash "$(ROOT)scripts/packaging/ios/package-ios.sh"
 
 ios-tester:
-	@HX_CLI="$(HX_CLI)" bash "$(ROOT)scripts/voip-native/package-business-qa-ios.sh"
+	@HX_CLI="$(HX_CLI)" bash "$(ROOT)scripts/packaging/ios/package-ios-tester.sh"
 
 ios-cloud-release-prepare:
 	@signing_dir="$${NUWAX_SIGNING_HOME:-$$HOME/workspace/nuwax-signing}/ios-app"; \

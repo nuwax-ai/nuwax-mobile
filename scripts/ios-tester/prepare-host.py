@@ -157,7 +157,9 @@ def sdk_frameworks():
     libraries = {p.stem: p for p in (SDK / "SDK/Libs").glob("*.xcframework")}
     libraries["DCloudUTSExtAPI"] = SDK / "TemporarySampleFramework/DCloudUTSExtAPI.xcframework"
     base = ["DCloudUniappRuntime", "DCloudUTSFoundation", "DCloudUTSExtAPI"]
-    pending = base + ["DCloudPermissionMicrophone", "DCloudPermissionCamera", "DCloudPermissionPush"]
+    # The runtime reads each permission through a DCloudPermission<Name>Provider class; without
+    # the album library albumAuthorized is always "config error".
+    pending = base + ["DCloudPermissionMicrophone", "DCloudPermissionCamera", "DCloudPermissionPush", "DCloudPermissionAlbum"]
     dependencies = set()
     while pending:
         name = pending.pop()

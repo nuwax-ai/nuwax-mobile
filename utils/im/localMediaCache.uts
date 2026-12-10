@@ -11,9 +11,15 @@ const MAX_BYTES = 256 * 1024 * 1024;
 const MAX_FILE_BYTES = 64 * 1024 * 1024;
 const FRESH_MS = 6 * 60 * 60 * 1000;
 const INDEX_FILE = "index-v1.json";
+const SLOT_A = "index-v2-a.json";
+const SLOT_B = "index-v2-b.json";
 const OWNED_PREFIX = "nuwax-cache-v1-";
 let indexLoaded = false;
 let indexAvailable = true;
+let indexWritable = true;
+let activeSlot = "";
+let indexGeneration = 0;
+const occupiedNames = new Set<string>();
 let index = new LocalMediaIndex();
 // Unindexed legacy files cannot safely be identified as disposable. Count them instead.
 let unindexedBytes = 0;
@@ -22,6 +28,7 @@ let serial = 0;
 let reservedBytes = 0;
 let reservedEntries = 0;
 const pending = new Map<string, Promise<string>>();
+const invalidationVersions = new Map<string, number>();
 let hits = 0;
 let misses = 0;
 let writes = 0;
@@ -65,17 +72,97 @@ function isOwnedPath(path: string): boolean {
   return /^[0-9]+-[0-9]+\.[a-z0-9]{1,8}$/.test(name) || isRecoverableName(name);
 }
 
+class IndexSnapshot {
+  generation: number = 0;
+  entries: LocalMediaEntry[] = [];
+}
+
+// Deterministic checksum over UTF-16 code units; detects torn and altered snapshots.
+function indexChecksum(text: string): string {
+  let a = 1;
+  let b = 0;
+  for (let i = 0; i < text.length; i++) {
+    a = (a + (text.charCodeAt(i) ?? 0)) % 65521;
+    b = (b + a) % 65521;
+  }
+  return `${a}:${b}`;
+}
+
+function parseEntries(raw: string): LocalMediaEntry[] | null {
+  try {
+    const root = JSON.parse<UTSJSONObject>(raw);
+    if (root == null || root["entries"] == null || !Array.isArray(root["entries"])) return null;
+    const rows = root["entries"] as UTSJSONObject[];
+    if (rows.length > MAX_ENTRIES) return null;
+    const result: LocalMediaEntry[] = [];
+    const paths = new Set<string>();
+    const keys = new Set<string>();
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i];
+      if (row == null || typeof row["key"] != "string" || typeof row["path"] != "string") return null;
+      const entry = new LocalMediaEntry();
+      entry.key = `${row["key"]}`;
+      entry.path = `${row["path"]}`;
+      entry.kind = row["kind"] != null ? `${row["kind"]}` : "";
+      entry.bytes = row["bytes"] != null ? parseFloat(`${row["bytes"]}`) : 0;
+      entry.storedAt = row["storedAt"] != null ? parseFloat(`${row["storedAt"]}`) : 0;
+      if (row["conversations"] != null) {
+        if (!Array.isArray(row["conversations"])) return null;
+        entry.conversations = row["conversations"] as string[];
+        for (let j = 0; j < entry.conversations.length; j++) if (typeof entry.conversations[j] != "string") return null;
+      }
+      if (row["uses"] != null) {
+        if (!Array.isArray(row["uses"])) return null;
+        entry.uses = row["uses"] as string[];
+        for (let j = 0; j < entry.uses.length; j++) if (typeof entry.uses[j] != "string") return null;
+      }
+      if (entry.bytes <= 0 || !Number.isFinite(entry.bytes) || !Number.isFinite(entry.storedAt) ||
+          entry.storedAt <= 0 || !isOwnedPath(entry.path) || paths.has(entry.path) ||
+          (entry.key.length > 0 && keys.has(entry.key))) return null;
+      paths.add(entry.path);
+      if (entry.key.length > 0) keys.add(entry.key);
+      result.push(entry);
+    }
+    return result;
+  } catch (_error) { return null; }
+}
+
+function readSlot(name: string): IndexSnapshot | null {
+  try {
+    const raw = uni.getFileSystemManager().readFileSync(`${cacheDirectory()}/${name}`, "utf-8");
+    const root = JSON.parse<UTSJSONObject>(`${raw}`);
+    if (root == null || `${root["version"]}` != "2" || root["generation"] == null ||
+        typeof root["payload"] != "string" || typeof root["checksum"] != "string") return null;
+    const generation = parseFloat(`${root["generation"]}`);
+    if (!Number.isFinite(generation) || generation < 1 || generation > 9007199254740990 || Math.floor(generation) != generation) return null;
+    const payload = `${root["payload"]}`;
+    if (`${root["checksum"]}` != indexChecksum(`2|${generation}|${payload}`)) return null;
+    const entries = parseEntries(payload);
+    if (entries == null) return null;
+    const snapshot = new IndexSnapshot();
+    snapshot.generation = generation;
+    snapshot.entries = entries;
+    return snapshot;
+  } catch (_error) { return null; }
+}
+
 function saveIndex(): boolean {
-  if (!indexAvailable) return false;
+  if (!indexAvailable || !indexWritable || indexGeneration >= 9007199254740990) return false;
   try {
     ensureDirectory();
+    const target = activeSlot == SLOT_A ? SLOT_B : SLOT_A;
+    const generation = indexGeneration + 1;
+    const payload = JSON.stringify({ entries: index.entries });
+    const checksum = indexChecksum(`2|${generation}|${payload}`);
+    const data = JSON.stringify({ version: 2, generation: generation, payload: payload, checksum: checksum });
     const fs = uni.getFileSystemManager();
-    const path = `${cacheDirectory()}/${INDEX_FILE}`;
-    const temp = `${path}.new`;
-    fs.writeFileSync(temp, JSON.stringify({ entries: index.entries }), "utf-8");
-    fs.renameSync(temp, path);
+    fs.writeFileSync(`${cacheDirectory()}/${target}`, data, "utf-8");
+    const readback = fs.readFileSync(`${cacheDirectory()}/${target}`, "utf-8");
+    if (`${readback}` != data || readSlot(target) == null) { indexWritable = false; return false; }
+    activeSlot = target;
+    indexGeneration = generation;
     return true;
-  } catch (_error) { return false; }
+  } catch (_error) { indexWritable = false; return false; }
 }
 
 function loadIndex(): void {
@@ -84,79 +171,124 @@ function loadIndex(): void {
   try {
     ensureDirectory();
     const fs = uni.getFileSystemManager();
-    const path = `${cacheDirectory()}/${INDEX_FILE}`;
-    let hasIndex = true;
-    try { fs.accessSync(path); } catch (_missing) { hasIndex = false; }
-    let stored: UTSJSONObject[] = [];
-    if (hasIndex) {
-      const raw = fs.readFileSync(path, "utf-8");
-      if (raw == null || `${raw}`.length == 0) { indexAvailable = false; return; }
-      const root = JSON.parse<UTSJSONObject>(`${raw}`);
-      if (root == null || root["entries"] == null || !Array.isArray(root["entries"])) { indexAvailable = false; return; }
-      stored = root["entries"] as UTSJSONObject[];
-      if (stored.length > MAX_ENTRIES) { indexAvailable = false; return; }
-    }
-    const indexedPaths = new Set<string>();
-    for (let i = 0; i < stored.length; i++) {
-      const row = stored[i];
-      if (row == null || row["key"] == null || row["path"] == null) { indexAvailable = false; return; }
-      const entry = new LocalMediaEntry();
-      entry.key = `${row["key"]}`;
-      entry.path = `${row["path"]}`;
-      entry.kind = row["kind"] != null ? `${row["kind"]}` : "";
-      entry.bytes = row["bytes"] != null ? parseFloat(`${row["bytes"]}`) : 0;
-      entry.storedAt = row["storedAt"] != null ? parseFloat(`${row["storedAt"]}`) : 0;
-      if (row["conversations"] != null) entry.conversations = row["conversations"] as string[];
-      if (row["uses"] != null) entry.uses = row["uses"] as string[];
-      if (entry.bytes <= 0 || !Number.isFinite(entry.bytes) || !Number.isFinite(entry.storedAt) ||
-          entry.storedAt <= 0 || !isOwnedPath(entry.path) || indexedPaths.has(entry.path)) { indexAvailable = false; return; }
-      indexedPaths.add(entry.path);
-      index.entries.push(entry);
-    }
-    // No files are removed before the complete index is validated. Reconcile only
-    // at startup, before any cache path has been handed to a caller in this process.
     const names = fs.readdirSync(cacheDirectory());
     if (names == null) { indexAvailable = false; return; }
-    let changed = false;
-    const removedPaths = new Set<string>();
-    for (let i = index.entries.length - 1; i >= 0; i--) {
+    for (let i = 0; i < names.length; i++) occupiedNames.add(names[i]);
+    const hasA = occupiedNames.has(SLOT_A);
+    const hasB = occupiedNames.has(SLOT_B);
+    const hasLegacy = occupiedNames.has(INDEX_FILE);
+    const hasLegacyNew = occupiedNames.has(`${INDEX_FILE}.new`);
+    const a = hasA ? readSlot(SLOT_A) : null;
+    const b = hasB ? readSlot(SLOT_B) : null;
+    // An invalid slot might be the newest interrupted commit. Never overwrite or
+    // delete anything in this uncertain state, even if the other slot is readable.
+    const uncertain = (hasA && a == null) || (hasB && b == null) ||
+      (a != null && b != null && Math.abs(a.generation - b.generation) != 1);
+    if (a == null && b == null && (hasA || hasB)) { indexAvailable = false; return; }
+    if (a != null && b != null && a.generation == b.generation) { indexAvailable = false; return; }
+    let selected: IndexSnapshot | null = null;
+    if (a != null && (b == null || a.generation > b.generation)) { selected = a; activeSlot = SLOT_A; }
+    else if (b != null) { selected = b; activeSlot = SLOT_B; }
+    if (selected != null) {
+      indexGeneration = selected.generation;
+      for (let i = 0; i < selected.entries.length; i++) index.entries.push(selected.entries[i]);
+      // A missing slot might have held a later committed version. Preserve its
+      // possible files and recover reads only until the state is resolved.
+      if (uncertain || !hasA || !hasB) indexWritable = false;
+    } else if (hasLegacy) {
+      const raw = fs.readFileSync(`${cacheDirectory()}/${INDEX_FILE}`, "utf-8");
+      const entries = parseEntries(`${raw}`);
+      if (entries == null) { indexAvailable = false; return; }
+      for (let i = 0; i < entries.length; i++) index.entries.push(entries[i]);
+    } else if (hasLegacyNew) {
+      // A legacy candidate without the committed index cannot prove ownership.
+      indexAvailable = false;
+      return;
+    }
+    const indexedPaths = new Set<string>();
+    for (let i = 0; i < index.entries.length; i++) {
       const entry = index.entries[i];
       const stats = fs.statSync(entry.path, false);
       if (stats.length == 0 || !Number.isFinite(stats[0].stats.size) || stats[0].stats.size <= 0) { indexAvailable = false; return; }
-      const actualSize = stats[0].stats.size;
-      if (entry.bytes != actualSize) { entry.bytes = actualSize; changed = true; }
+      entry.bytes = stats[0].stats.size;
+      indexedPaths.add(entry.path);
     }
-    for (let i = index.entries.length - 1; i >= 0; i--) {
-      const entry = index.entries[i];
-      if (entry.key.length > 0 && index.isFresh(entry, Date.now(), FRESH_MS)) continue;
-      try {
-        fs.unlinkSync(entry.path);
-        indexedPaths.delete(entry.path);
-        removedPaths.add(entry.path);
-        index.entries.splice(i, 1);
-        changed = true;
-      } catch (_error) { /* Keep failed deletions counted. */ }
-    }
+    // Count every cache-shaped file not in the selected snapshot, including files
+    // protected by the older slot, legacy index, pending legacy .new and orphans.
     for (let i = 0; i < names.length; i++) {
-      const name = names[i];
-      const filePath = `${cacheDirectory()}/${name}`;
-      if (!isOwnedPath(filePath) || indexedPaths.has(filePath) || removedPaths.has(filePath)) continue;
-      // A missing index is ambiguous; preserve all files in that case. Legacy
-      // names are also ambiguous even with an index, so never delete them here.
-      if (hasIndex && isRecoverableName(name)) {
-        try { fs.unlinkSync(filePath); continue; } catch (_error) {}
-      }
-      const stats = fs.statSync(filePath, false);
+      const path = `${cacheDirectory()}/${names[i]}`;
+      if (!isOwnedPath(path) || indexedPaths.has(path)) continue;
+      const stats = fs.statSync(path, false);
       if (stats.length == 0 || !Number.isFinite(stats[0].stats.size) || stats[0].stats.size < 0) { indexAvailable = false; return; }
       unindexedBytes += stats[0].stats.size;
       unindexedEntries++;
     }
-    // Never replace a missing index when cache-shaped files already exist: the
-    // lost ownership records cannot be reconstructed from their names alone.
-    if (!hasIndex && unindexedEntries > 0) { indexAvailable = false; return; }
-    // Establish ownership before the first copy, so an interrupted first write
-    // can be reconciled as an orphan on the next launch.
-    if ((!hasIndex || changed) && !saveIndex()) indexAvailable = false;
+    if (selected == null && !hasLegacy && unindexedEntries > 0) { indexAvailable = false; return; }
+    // Establish two verified slots before any first copy or migration cleanup.
+    // Old index files are retained while migration creates verified snapshots.
+    if (indexWritable && !hasA && !hasB) {
+      if (!saveIndex() || !saveIndex()) { indexAvailable = false; return; }
+    }
+    if (!indexWritable) return;
+    // A previous interrupted commit may still reference files. Protect those
+    // files, but don't disable all future expiry cleanup for a valid .new.
+    const legacyPendingPaths = new Set<string>();
+    if (hasLegacyNew) {
+      const pendingRaw = fs.readFileSync(`${cacheDirectory()}/${INDEX_FILE}.new`, "utf-8");
+      const pendingEntries = parseEntries(`${pendingRaw}`);
+      if (pendingEntries == null) return;
+      for (let i = 0; i < pendingEntries.length; i++) legacyPendingPaths.add(pendingEntries[i].path);
+    }
+    if (hasLegacy) {
+      const legacyRaw = fs.readFileSync(`${cacheDirectory()}/${INDEX_FILE}`, "utf-8");
+      if (parseEntries(`${legacyRaw}`) == null) return;
+    }
+    // Before deleting expired entries, commit their removal to BOTH slots.
+    const retired: LocalMediaEntry[] = [];
+    for (let i = index.entries.length - 1; i >= 0; i--) {
+      const entry = index.entries[i];
+      if (entry.key.length > 0 && index.isFresh(entry, Date.now(), FRESH_MS)) continue;
+      retired.push(entry);
+      index.entries.splice(i, 1);
+    }
+    const failedRetiredPaths = new Set<string>();
+    if (retired.length > 0) {
+      if (!saveIndex() || !saveIndex()) { indexAvailable = false; return; }
+      for (let i = 0; i < retired.length; i++) {
+        const entry = retired[i];
+        if (legacyPendingPaths.has(entry.path)) {
+          unindexedBytes += entry.bytes; unindexedEntries++; failedRetiredPaths.add(entry.path);
+          continue;
+        }
+        try { fs.unlinkSync(entry.path); occupiedNames.delete(entry.path.substring(cacheDirectory().length + 1)); }
+        catch (_error) { unindexedBytes += entry.bytes; unindexedEntries++; failedRetiredPaths.add(entry.path); }
+      }
+    }
+    // Remove only new-format orphans absent from BOTH snapshots. At this point
+    // the snapshots have been validated; use the original slot path sets unless
+    // both slots were just replaced by the retired-entry transaction.
+    const protectedPaths = new Set<string>();
+    if (retired.length == 0) {
+      if (a != null) for (let i = 0; i < a.entries.length; i++) protectedPaths.add(a.entries[i].path);
+      if (b != null) for (let i = 0; i < b.entries.length; i++) protectedPaths.add(b.entries[i].path);
+    }
+    for (let i = 0; i < index.entries.length; i++) protectedPaths.add(index.entries[i].path);
+    legacyPendingPaths.forEach((path: string): void => { protectedPaths.add(path); });
+    const refreshedNames = fs.readdirSync(cacheDirectory());
+    if (refreshedNames == null) { indexAvailable = false; return; }
+    for (let i = 0; i < refreshedNames.length; i++) {
+      const name = refreshedNames[i];
+      const path = `${cacheDirectory()}/${name}`;
+      if (!isRecoverableName(name) || protectedPaths.has(path) || failedRetiredPaths.has(path)) continue;
+      const stats = fs.statSync(path, false);
+      if (stats.length == 0 || !Number.isFinite(stats[0].stats.size) || stats[0].stats.size < 0) { indexAvailable = false; return; }
+      try {
+        fs.unlinkSync(path);
+        occupiedNames.delete(name);
+        // Already-counted unindexed files are released; retired files were not.
+        if (!indexedPaths.has(path)) { unindexedBytes -= stats[0].stats.size; unindexedEntries--; }
+      } catch (_error) { /* Failed deletes remain counted. */ }
+    }
   } catch (_error) { indexAvailable = false; }
 }
 
@@ -191,6 +323,29 @@ function safeExtension(key: string): string {
 }
 // #endif
 
+/** Forget a failed resource without deleting a file that a mounted view may still use. */
+export function invalidateLocalMediaFile(url: string): void {
+  // #ifdef APP
+  const scope = accountScope();
+  const resource = localMediaResourceKey(url, getApiBaseUrl());
+  if (scope.length == 0 || resource.length == 0) return;
+  const key = `${scope}\n${resource}`;
+  invalidationVersions.set(key, (invalidationVersions.get(key) ?? 0) + 1);
+  loadIndex();
+  if (!indexAvailable) return;
+  if (!indexWritable) { indexAvailable = false; return; }
+  const entry = index.find(key);
+  if (entry == null) return;
+  entry.key = "";
+  if (!saveIndex()) {
+    entry.key = key;
+    // A failed commit is ambiguous; prevent the stale entry from being reused
+    // in this process and leave both the file and snapshots for recovery.
+    indexAvailable = false;
+  }
+  // #endif
+}
+
 /** A cache-only lookup lets streaming players reuse completed files without triggering a download. */
 export async function lookupLocalMediaFile(url: string, kind: string, conversation: string): Promise<string> {
   // #ifdef APP
@@ -199,11 +354,12 @@ export async function lookupLocalMediaFile(url: string, kind: string, conversati
   if (scope.length == 0 || resource.length == 0) return "";
   const key = `${scope}\n${resource}`;
   const stamp = getImSessionStamp();
+  const version = invalidationVersions.get(key) ?? 0;
   loadIndex();
   if (!indexAvailable) return "";
   const entry = index.find(key);
   if (entry == null || !index.isFresh(entry, Date.now(), FRESH_MS) || await fileSize(entry.path) <= 0) return "";
-  if (scope != accountScope() || stamp != getImSessionStamp()) return "";
+  if (scope != accountScope() || stamp != getImSessionStamp() || (invalidationVersions.get(key) ?? 0) != version) return "";
   const oldLength = entry.conversations.length + entry.uses.length;
   index.addReference(entry, conversation, kind);
   if (oldLength != entry.conversations.length + entry.uses.length) saveIndex();
@@ -227,41 +383,47 @@ export async function resolveLocalMediaFile(url: string, kind: string, conversat
   if (scope.length == 0 || resource.length == 0) return await fetchFile();
   const key = `${scope}\n${resource}`;
   const stamp = getImSessionStamp();
+  const version = invalidationVersions.get(key) ?? 0;
   loadIndex();
   if (!indexAvailable) return await fetchFile();
   const cached = await lookupLocalMediaFile(url, kind, conversation);
+  if ((invalidationVersions.get(key) ?? 0) != version) return "";
   if (cached.length > 0) return cached;
   if (scope != accountScope() || stamp != getImSessionStamp()) return "";
+  if (!indexWritable) return await fetchFile();
   const entry = index.find(key);
   misses++; scheduleReport();
   // Token/epoch changes, including re-login as the same user, must not share old in-flight work.
-  const pendingKey = `${stamp}|${key}`;
+  const pendingKey = `${stamp}|${version}|${key}`;
   const existing = pending.get(pendingKey);
   if (existing != null) {
     const result = await existing;
-    if (scope == accountScope() && stamp == getImSessionStamp()) {
+    if (scope == accountScope() && stamp == getImSessionStamp() && (invalidationVersions.get(key) ?? 0) == version) {
       const shared = index.find(key);
       if (shared != null && shared.path == result) { index.addReference(shared, conversation, kind); saveIndex(); }
     }
-    return result;
+    return (invalidationVersions.get(key) ?? 0) == version ? result : "";
   }
   const task = (async (): Promise<string> => {
     const source = await fetchFile();
+    if (scope != accountScope() || stamp != getImSessionStamp() || (invalidationVersions.get(key) ?? 0) != version) return "";
     if (source.length == 0 || source.startsWith("http:") || source.startsWith("https:") || source.startsWith("blob:")) return source;
-    if (scope != accountScope() || stamp != getImSessionStamp()) return "";
     const size = await fileSize(source);
-    if (scope != accountScope() || stamp != getImSessionStamp()) return "";
+    if (scope != accountScope() || stamp != getImSessionStamp() || (invalidationVersions.get(key) ?? 0) != version) return "";
     if (size <= 0 || size > MAX_FILE_BYTES || index.entries.length + unindexedEntries + reservedEntries >= MAX_ENTRIES || index.bytes() + unindexedBytes + reservedBytes + size > MAX_BYTES) return source;
     reservedBytes += size;
     reservedEntries++;
-    const path = `${cacheDirectory()}/${OWNED_PREFIX}${Date.now()}-${serial++}.${safeExtension(resource)}`;
+    let name = `${OWNED_PREFIX}${Date.now()}-${serial++}.${safeExtension(resource)}`;
+    while (occupiedNames.has(name)) name = `${OWNED_PREFIX}${Date.now()}-${serial++}.${safeExtension(resource)}`;
+    occupiedNames.add(name);
+    const path = `${cacheDirectory()}/${name}`;
     try {
       if (!await copyIntoCache(source, path)) {
         // A failed copy may have left a partial file; stop writes until startup reconciliation.
         indexAvailable = false;
         return source;
       }
-      if (scope != accountScope() || stamp != getImSessionStamp()) {
+      if (scope != accountScope() || stamp != getImSessionStamp() || (invalidationVersions.get(key) ?? 0) != version) {
         try { uni.getFileSystemManager().unlinkSync(path); } catch (_e) { indexAvailable = false; }
         return "";
       }
@@ -278,7 +440,7 @@ export async function resolveLocalMediaFile(url: string, kind: string, conversat
         if (entry != null) entry.key = key;
         // Do not keep writing after a failed index commit, even if cleanup succeeds.
         indexAvailable = false;
-        try { uni.getFileSystemManager().unlinkSync(path); } catch (_e) {}
+        // Commit outcome is ambiguous: retain the file for restart reconciliation.
         return source;
       }
       writes++; bytesWritten += size; scheduleReport();

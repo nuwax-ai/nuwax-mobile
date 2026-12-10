@@ -356,6 +356,9 @@ func NwStop(id C.uint32_t) {
 	}
 }
 
+//export NwRemotePresenceContractV1
+func NwRemotePresenceContractV1() C.int { return 1 }
+
 //export NwStatus
 func NwStatus(id C.uint32_t, field C.int) C.int {
 	s := find(id)
@@ -377,6 +380,14 @@ func NwStatus(id C.uint32_t, field C.int) C.int {
 			return 1
 		}
 		return 0
+	case 7:
+		// Values 2 and 3 distinguish this capability from older libraries,
+		// which return the local connection phase for unknown fields.
+		room := s.room.Load()
+		if room != nil && len(room.GetRemoteParticipants()) > 0 {
+			return 3
+		}
+		return 2
 	default:
 		return C.int(s.phase.Load())
 	}

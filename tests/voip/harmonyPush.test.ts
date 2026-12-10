@@ -1259,6 +1259,19 @@ describe('PC-aligned business lifecycle', () => {
   const outgoing = () => ({ callId: 'c1', convId: 'chat', version: 1, state: 'ringing',
     callerId: 'alice', callerDeviceId: 'fixture-device', calleeId: 'bob', acceptedDeviceId: '',
     msgId: '', roomName: 'call-c1', mediaType: 'audio', expiresAt: Date.now() + 60000, connectedAt: 0 } as any);
+  it('cancels the remote invitation when hanging up before the peer joins', () => {
+    setup();
+    VoipBridge.current = { ...outgoing(), msgId: 'm1' };
+    VoipBridge.mediaId = 'c1';
+    VoipBridge.connected = true;
+    VoipBridge.mediaEvent(JSON.stringify({ type: 'microphone', callId: 'c1', enabled: true }));
+    expect(VoipBridge.current?.state).toBe('ringing');
+    expect(VoipBridge.readySent).toBe(false);
+    vi.mocked(VoipBridge.finish).mockImplementation(actualFinish);
+    VoipBridge.businessAction('cancel', 'audio');
+    expect(VoipBridge.request).toHaveBeenCalledWith('/ended', expect.stringContaining('"reason":"cancel"'), false, expect.any(Object));
+    expect(VoipBridge.current).toBeNull();
+  });
   it('uses the native owner for an outgoing voice call when available', async () => {
     setup();
     const call = outgoing();

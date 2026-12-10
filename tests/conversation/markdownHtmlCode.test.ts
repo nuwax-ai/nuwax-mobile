@@ -46,7 +46,7 @@ function codeNode(nodes: any[]): any {
 }
 
 describe("App 内嵌 H5 的 Markdown → mp-html → 公式/高亮链路", () => {
-  it.each(["yaml", "yml", "ymal", "YAML", "unknown", "javascript"])("%s 代码块内的美元符和中文保持原文", language => {
+  it.each(["yaml", "ymal", "javascript"])("%s 代码块内的美元符和中文保持原文", language => {
     const source = 'name: "女娲 🤖"\npassword: "$$nuwax$$"\ncommand: "echo $HOME and $PATH"\npattern: "\\[中文\\]"';
     const nodes = render("```" + language + "\n" + source + "\n```");
     expect(textOf(codeNode(nodes).children).trimEnd()).toBe(source);

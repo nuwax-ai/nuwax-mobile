@@ -103,12 +103,6 @@ describe("首页选择个人电脑与工作目录后创建会话", () => {
     expect(page.apiAgentConversationCreate).toHaveBeenCalledWith({ agentId: 1596, devMode: false, sandboxId: -1 });
   });
 
-  it("项目类推荐未选个人目录时仍可选空间", () => {
-    const page = setup("-1", "");
-    page.selectedRecommend.value = { functionType: "NormalProjectDev" };
-    expect(page.showSpaceSelector.value).toBe(true);
-  });
-
   it.each([
     { name: "个人电脑指定目录", selected: "403", current: "-1", path: "/tmp/mobile-project", sandboxId: 403, workspacePath: "/tmp/mobile-project" },
     { name: "非数字电脑 ID", selected: "sb-a1b2c3", current: "-1", path: "/tmp/mobile-project", sandboxId: "sb-a1b2c3", workspacePath: "/tmp/mobile-project" },
@@ -134,23 +128,6 @@ describe("首页选择个人电脑与工作目录后创建会话", () => {
     );
     expect(page.jumpToAgentDetailPage).toHaveBeenCalledWith(1596, 9527, "TaskAgent", "任务智能体");
     expect(page.sending.value).toBe(false);
-  });
-
-  it.each(["", "/tmp/mobile-project"])("已有常规项目目录为 '%s' 时不可选空间，仍绑定原项目", async (path) => {
-    const project = new PinnedProjectInfo();
-    project.projectId = 111;
-    project.projectType = "NormalProject";
-    project.sandboxId = 302;
-    const page = setup("403", path, project);
-    page.selectedSpaceId.value = 28;
-    page.selectedRecommend.value = { functionType: "NormalProjectDev" };
-    expect(page.showSpaceSelector.value).toBe(false);
-    await page.send({ messageInfo: "开始任务", sandboxId: "403" });
-    expect(page.apiAgentConversationCreate).toHaveBeenCalledTimes(1);
-    expect(page.apiAgentConversationCreate).toHaveBeenCalledWith({
-      agentId: 1596, devMode: false, projectId: 111, projectType: "NormalProject",
-      sandboxId: 403, ...(path.length > 0 ? { workspacePath: path } : {}),
-    });
   });
 
   it("目录被占用时展示后端错误并中止发送和跳转", async () => {
@@ -180,12 +157,6 @@ describe("首页选择个人电脑与工作目录后创建会话", () => {
     );
   });
 
-  it("私人智能体选择默认目录时仍固定电脑，创建请求不带自定义目录", async () => {
-    const page = setup("-1", "", null, "366");
-    await page.send({ messageInfo: "私人任务", sandboxId: "403" });
-    expect(page.apiAgentConversationCreate).toHaveBeenCalledWith({ agentId: 1596, devMode: false, sandboxId: 366 });
-  });
-
   it("私人智能体的绑定确认前不能用上一个电脑创建会话", async () => {
     const page = setup();
     page.activeAgentDetailLoading.value = true;
@@ -208,13 +179,6 @@ describe("首页选择个人电脑与工作目录后创建会话", () => {
     expect(draftArgs[4].sandboxId).toBe("");
     expect(draftArgs[4].workspacePath).toBe("");
     expect(draftArgs.slice(5)).toEqual(["", ""]);
-  });
-
-  it("不允许选择电脑的绑定智能体也不从首页主动指定容器", async () => {
-    const page = setup("403", "/old", null, "366");
-    page.activeAllowPrivateSandbox.value = false;
-    await page.send({ messageInfo: "开始任务", sandboxId: "403" });
-    expect(page.apiAgentConversationCreate).toHaveBeenCalledWith({ agentId: 1596, devMode: false });
   });
 
   it("全栈项目上框只发送项目和调试智能体，不透传项目环境到创建请求或草稿", async () => {

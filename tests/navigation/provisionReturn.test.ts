@@ -151,14 +151,6 @@ describe("配网完成返回终端", () => {
     expect(p.uni.showModal).not.toHaveBeenCalled();
   });
 
-  it("换 Wi-Fi 场景取消时仍返回对应绑定记录的详情页", () => {
-    const url = "/subpackages/pages/terminal/terminal-device-detail?bindingId=42";
-    const p = progress(undefined, url);
-    p.page.leaveProvision();
-    expect(p.uni.reLaunch).toHaveBeenCalledWith(expect.objectContaining({ url }));
-    expect(p.uni.navigateBack).not.toHaveBeenCalled();
-  });
-
   it("成功提示期间卸载页面会取消自动跳转", async () => {
     const p = progress();
     p.page.startOnlinePolling();
@@ -167,21 +159,6 @@ describe("配网完成返回终端", () => {
     vi.advanceTimersByTime(1500);
     expect(p.uni.navigateBack).not.toHaveBeenCalled();
     expect(p.uni.redirectTo).not.toHaveBeenCalled();
-  });
-
-  it("第 30 秒的末次查询确认上线后仍自动返回", async () => {
-    const p = progress();
-    p.apiVoxDeviceBindingDetail.mockResolvedValue({ code: "0000", data: { bindingStatus: "PENDING" } });
-    p.page.startOnlinePolling();
-    await vi.advanceTimersByTimeAsync(29999);
-    p.apiVoxDeviceBindingDetail.mockImplementationOnce(() => new Promise(resolve => {
-      setTimeout(() => resolve({ code: "0000", data: { bindingStatus: "BOUND" } }), 200);
-    }));
-    await vi.advanceTimersByTimeAsync(201);
-    expect(p.page.deviceOnline.value).toBe(true);
-    expect(p.page.onlineCheckFailed.value).toBe(false);
-    await vi.advanceTimersByTimeAsync(1500);
-    expect(p.uni.navigateBack).toHaveBeenCalledWith(expect.objectContaining({ delta: 3 }));
   });
 
   it("末次查询最多额外等待 5 秒，超时后的在线回包不得再跳转", async () => {

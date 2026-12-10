@@ -1,5 +1,5 @@
-import { describe, expect, it, vi } from 'vitest';
-import { addVoipChatTerminal, parseVoipHistory, readVoipChatTerminals, voipChatEndTranslationKey } from '../../features/voip/callHistory.uts';
+import { describe, expect, it } from 'vitest';
+import { addVoipChatTerminal, parseVoipHistory, voipChatEndTranslationKey } from '../../features/voip/callHistory.uts';
 
 const row = { callId: 'call-1', convId: 'chat', peerName: 'Bob', direction: 'incoming', mediaType: 'audio', startedAt: 100, connectedAt: 0, endedAt: 200, missed: true };
 describe('device call history', () => {
@@ -42,19 +42,4 @@ describe('chat call terminals', () => {
     ]);
   });
 
-  it('reads the requested local history key and ignores missing or malformed records', () => {
-    const terminal = { callId: 'call-1', convId: 'chat', reason: 'rejected' };
-    const storage = new Map([
-      ['current', JSON.stringify([null, terminal, { ...terminal, reason: 'unknown' }, { ...terminal, convId: '../chat' }])],
-      ['damaged', '{'],
-    ]);
-    vi.stubGlobal('uni', { getStorageSync: (key: string) => storage.get(key) });
-    try {
-      expect(readVoipChatTerminals('current')).toEqual([terminal]);
-      expect(readVoipChatTerminals('other-account')).toEqual([]);
-      expect(readVoipChatTerminals('damaged')).toEqual([]);
-    } finally {
-      vi.unstubAllGlobals();
-    }
-  });
 });

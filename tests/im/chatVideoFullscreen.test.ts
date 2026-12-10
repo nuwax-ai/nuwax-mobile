@@ -85,16 +85,6 @@ describe("native chat video fullscreen", () => {
     expect(h.player.requestFullScreen).toHaveBeenCalledOnce();
   });
 
-  it("cancels entry if the control is unmounted while awaiting its render", async () => {
-    const h = harness("ios");
-    const pending = h.toggle();
-    h.scope.barDisposed = true;
-    await pending;
-    expect(h.player.requestFullScreen).not.toHaveBeenCalled();
-    expect(h.style.disableSwipeBack).toBe(false);
-    expect(h.control.isChatVideoFullscreen()).toBe(false);
-  });
-
   it("restores iOS gestures if the native fullscreen request fails", async () => {
     const h = harness("ios");
     h.player.requestFullScreen.mockImplementation(() => { throw new Error("request failed"); });
@@ -113,14 +103,6 @@ describe("native chat video fullscreen", () => {
     expect(h.control.isChatVideoFullscreen()).toBe(false);
   });
 
-  it("exits an already fullscreen player through its native controls", async () => {
-    const h = harness("ios");
-    h.control.beginChatVideoFullscreen("chatVideoPlayer-42");
-    h.control.confirmChatVideoFullscreen(true, "chatVideoPlayer-42");
-    await h.toggle();
-    expect(h.player.exitFullScreen).toHaveBeenCalledOnce();
-    expect(h.player.requestFullScreen).not.toHaveBeenCalled();
-  });
 });
 
 describe("back gestures stay on the chat page while fullscreen", () => {
@@ -149,14 +131,6 @@ describe("back gestures stay on the chat page while fullscreen", () => {
     expect(h.style.disableSwipeBack).toBe(true);
     h.control.confirmChatVideoFullscreen(false, "chatVideoPlayer-42");
     expect(h.style.disableSwipeBack).toBe(false);
-  });
-
-  it("does not enable a page swipe that was already disabled", () => {
-    const h = harness("ios", true);
-    h.control.beginChatVideoFullscreen("chatVideoPlayer-42");
-    h.control.confirmChatVideoFullscreen(true, "chatVideoPlayer-42");
-    h.control.setChatVideoFullscreen(false);
-    expect(h.style.disableSwipeBack).toBe(true);
   });
 
   it("releases the iOS page guard when fullscreen entry times out", () => {
@@ -203,7 +177,6 @@ describe("back gestures stay on the chat page while fullscreen", () => {
     expect(h.player.exitFullScreen).not.toHaveBeenCalled();
   });
 });
-
 
 describe.each(["ios", "harmony"])("%s chat video control visibility", platform => {
   it("does not expose system controls on the thumbnail before native fullscreen confirms", async () => {

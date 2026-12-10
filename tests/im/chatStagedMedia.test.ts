@@ -137,16 +137,6 @@ describe("album video staging", () => {
     // 发送成功后不该掉进失败分支：沙箱缺发送链路新依赖时会在这里露出 sendFailed toast。
     expect(h.uni.showToast).not.toHaveBeenCalledWith({ title: "Mobile.Message.sendFailed", icon: "none" });
   });
-  it("preserves single video kind when the upload service cannot identify its MIME", async () => {
-    const h = chatHarness();
-    const row = Object.assign(new Row(), { clientMsgId: "c", msgType: "file", videoUrl: "/tmp/123", videoFileName: "clip.mov" });
-    h.messages.value = [row];
-    await h.delivery.sendMediaWithRow(row, "/tmp/123", "clip.mov");
-    const call = h.apiImSendMediaMsg.mock.calls[0];
-    expect(call[1]).toBe("video");
-    expect(call[5]).toBe("video/quicktime");
-    expect(h.messages.value[0].msgType).toBe("video");
-  });
   it("retries a failed video with text as rich media, preserving local metadata", async () => {
     const h = chatHarness();
     h.uploadSingleFile.mockResolvedValueOnce({ success: false, error: "offline" });

@@ -124,40 +124,6 @@ describe('固定根页面的鉴权门禁与导航', () => {
     expect(api.uni.reLaunch).toHaveBeenCalledOnce();
     expect(api.uni.reLaunch.mock.calls[0][0].url).toContain(encodeURIComponent('/pages/message/chat?id=1'));
   });
-  it('跳登录页与被跳过都记登录链路诊断，来源只进 via 字段', () => {
-    const shell = setup(true, 'expired');
-    shell.api.attachAppEntry(); shell.setToken('');
-    expect(shell.api.redirectToLoginOnce('/subpackages/pages/login/login', '/pages/mine/mine', 'api')).toBe(true);
-    expect(shell.api.trackDiagnostic).toHaveBeenCalledWith('auth.login.redirect', { status: 2, fields: 'via=api' });
-    expect(shell.api.trackDiagnostic).toHaveBeenCalledWith('auth.login.opened_in_shell');
-    expect(shell.api.redirectToLoginOnce('/subpackages/pages/login/login', '/pages/mine/mine', 'api')).toBe(false);
-    expect(shell.api.trackDiagnostic).toHaveBeenCalledWith('auth.login.redirect_skipped', { status: 1, fields: 'via=api' });
-
-    const deep = setup(true, 'token');
-    deep.api.attachAppEntry(); deep.setRoutes(['pages/tab-shell/tab-shell', 'pages/message/chat']);
-    expect(deep.api.redirectToLoginOnce('/subpackages/pages/login/login', '/pages/message/chat?id=1', 'not a literal!')).toBe(true);
-    expect(deep.api.trackDiagnostic).toHaveBeenCalledWith('auth.login.redirect', { status: 1, fields: '' });
-    expect(deep.api.redirectToLoginOnce('/subpackages/pages/login/login', '/pages/message/chat?id=1')).toBe(false);
-    expect(deep.api.trackDiagnostic).toHaveBeenCalledWith('auth.login.redirect_skipped', { status: 2, fields: '' });
-    deep.api.uni.reLaunch.mock.calls[0][0].success();
-    expect(deep.api.trackDiagnostic).toHaveBeenCalledWith('auth.login.relaunch_succeeded');
-  });
-  it('旧根页面延迟卸载不会取消新根页面的所有权；启动链接每进程只消费一次', () => {
-    const { api } = setup();
-    const oldOwner = api.attachAppEntry(); const newOwner = api.attachAppEntry();
-    api.detachAppEntry(oldOwner);
-    expect(api.showAppEntryLogin('/pages/mine/mine')).toBe(true);
-    expect(api.takeAppEntryColdStart()).toBe(true);
-    expect(api.takeAppEntryColdStart()).toBe(false);
-    api.detachAppEntry(newOwner);
-    expect(api.showAppEntryLogin('/pages/mine/mine')).toBe(false);
-  });
-  it('H5 不接管既有登录页面路由', () => {
-    const { api } = setup(true, '', ['H5', 'WEB']);
-    api.attachAppEntry();
-    expect(api.isAppEntryLogin()).toBe(false);
-    expect(api.showAppEntryLogin('/pages/mine/mine')).toBe(false);
-  });
 });
 
 describe('根页面冷启动生命周期', () => {

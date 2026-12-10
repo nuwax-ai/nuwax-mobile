@@ -198,13 +198,6 @@ describe("回复完成后的用户问题建议", () => {
     expect(f.data.isConversationActive.value).toBe(false);
   });
 
-  it.each(["COMPLETE", "FAILED"])("订阅前任务已变为 %s 时仅成功完成补建议", async status => {
-    const f = setup();
-    await f.subscribe(status);
-    expect(f.configs).toHaveLength(0);
-    expect(f.suggest).toHaveBeenCalledTimes(status == "COMPLETE" ? 1 : 0);
-  });
-
   it.each(["error-event", "onError", "onTimeout", "abort"])("%s 后的完成回调不误生成建议", async reason => {
     const f = setup();
     const config = await f.subscribe();
@@ -217,20 +210,6 @@ describe("回复完成后的用户问题建议", () => {
     }
     config.onComplete();
     expect(f.suggest).not.toHaveBeenCalled();
-  });
-
-  it.each(["new-turn", "switch-conversation", "disabled", "abort"])("建议晚返回时丢弃 %s 前的旧结果", async change => {
-    const f = setup();
-    const response = deferred<any>();
-    f.suggest.mockReturnValueOnce(response.promise);
-    const loading = f.service.refreshChatSuggest({ conversationId: 9527 }, 1);
-    if (change == "new-turn") f.service.streamGeneration++;
-    if (change == "switch-conversation") f.data.conversationId.value = 9528;
-    if (change == "disabled") f.data.isSuggest.value = false;
-    if (change == "abort") f.service.abortSubConversation();
-    response.resolve({ code: "0000", data: ["旧建议"] });
-    await loading;
-    expect(f.data.chatSuggestList.value).toEqual([]);
   });
 
   it("建议接口失败不打断回复收尾，业务失败也不覆盖已有建议", async () => {

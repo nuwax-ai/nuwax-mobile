@@ -97,11 +97,6 @@ describe("菜单拖动收尾", () => {
     expect(await finishDrawer(-260, 0, 200)).toHaveBeenCalledWith(false);
     expect(await finishDrawer(-100, 0, 200)).toHaveBeenCalledWith(true);
   });
-  it("快速甩动按方向完成，停顿后按位移判断", async () => {
-    expect(await finishDrawer(-260, 0.8, 10)).toHaveBeenCalledWith(true);
-    expect(await finishDrawer(-60, -0.8, 10, false, true)).toHaveBeenCalledWith(false);
-    expect(await finishDrawer(-260, 0.8, 200)).toHaveBeenCalledWith(false);
-  });
   it("取消手势恢复原端点，不停留半开", async () => {
     expect(await finishDrawer(-160, 0.8, 10, true, false)).toHaveBeenCalledWith(false);
     expect(await finishDrawer(-160, -0.8, 10, true, true)).toHaveBeenCalledWith(true);

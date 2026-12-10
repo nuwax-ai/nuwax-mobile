@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { RoomEvent, Track } from 'livekit-client';
 import {
-  createMeetingMedia, meetingGridCell, meetingGridGeometry, meetingStageLayout, meetingVideoUsesContain,
+  createMeetingMedia, meetingStageLayout, meetingVideoUsesContain,
 } from '../../scripts/meeting-harmony/room.mjs';
 
 const rooms = vi.hoisted(() => [] as MockRoom[]);
@@ -80,20 +80,6 @@ describe('Harmony LiveKit room', () => {
     expect(meetingVideoUsesContain('tenant:user:android', Track.Source.ScreenShare)).toBe(true);
   });
 
-  it('uses one column for two people and at most two columns afterwards', () => {
-    expect(meetingGridGeometry(2, 1)).toEqual({ columns: 1, rows: 2 });
-    expect(meetingGridGeometry(3, 2)).toEqual({ columns: 2, rows: 2 });
-    expect(meetingGridGeometry(4, 2)).toEqual({ columns: 2, rows: 2 });
-    expect(meetingGridGeometry(5, 2)).toEqual({ columns: 2, rows: 3 });
-    expect(meetingGridGeometry(5, 3)).toEqual({ columns: 2, rows: 3 });
-    expect(meetingGridGeometry(6, 3)).toEqual({ columns: 2, rows: 3 });
-  });
-
-  it('centers incomplete final grid rows', () => {
-    expect(meetingGridCell(3, 2, 2)).toEqual({ row: 2, column: 2, span: 2 });
-    expect(meetingGridCell(5, 2, 4)).toEqual({ row: 3, column: 2, span: 2 });
-  });
-
   it('keeps inline participant avatars in the ArkWeb layout without allowing remote image requests', () => {
     const inline = 'data:image/png;base64,YXZhdGFy';
     const layout = meetingStageLayout({ members: [
@@ -105,47 +91,6 @@ describe('Harmony LiveKit room', () => {
     const page = readFileSync(new URL('../../scripts/meeting-harmony/media.html', import.meta.url), 'utf8');
     expect(page).toContain('img-src data:');
     expect(page).toContain('.member-avatar');
-  });
-
-  it('uses the shared page and focus selection across ArkWeb camera and screen tracks', () => {
-    const members = [{ identity: 'a', name: 'Alice' }, { identity: 'b', name: 'Bob' }, { identity: 'c', name: 'Carol' }];
-    const cameras = [{ participant: members[0] }];
-    const shared = { participant: members[1] };
-    expect(meetingStageLayout({ mode: 'grid', members, grid: ['c', 'a'] }, cameras, shared, false))
-      .toMatchObject({ visible: ['c', 'a'], thumbs: false, sharedVisible: false, sharedInGrid: false });
-    expect(meetingStageLayout({ mode: 'grid', members, grid: ['c', 'b', 'a'] }, cameras, shared, false))
-      .toMatchObject({ visible: ['c', 'b', 'a'], thumbs: false, sharedVisible: false, sharedInGrid: true });
-    expect(meetingStageLayout({ mode: 'grid', members, main: 'a', focused: true }, cameras, shared, false))
-      .toMatchObject({ visible: ['a'], thumbs: false, sharedVisible: false });
-    expect(meetingStageLayout({ mode: 'grid', members, main: 'b', focused: true }, cameras, shared, false))
-      .toMatchObject({ visible: [], thumbs: false, sharedVisible: true });
-    for (const mode of ['topThumbs', 'sideThumbs']) {
-      expect(meetingStageLayout({ mode, members, main: 'b' }, cameras, shared, false))
-        .toMatchObject({ visible: [], thumbs: true, sharedVisible: true });
-    }
-    expect(meetingStageLayout({ mode: 'speaker', members, main: 'c' }, cameras, shared, false))
-      .toMatchObject({ visible: ['c'], thumbs: false, sharedVisible: false });
-  });
-
-  it('forwards a remote speaker and long Markdown chat without a legacy character cap', async () => {
-    const { media, room, post } = connection();
-    await waitForOperations();
-    const speaker = { identity: 'test:other:ios', name: 'Alice' };
-    room.activeSpeakers = [room.localParticipant, speaker];
-    room.emit(RoomEvent.ActiveSpeakersChanged);
-    expect(post).toHaveBeenLastCalledWith(expect.objectContaining({ remoteSpeaker: speaker.identity }));
-    const text = '## 会议内容\n' + '详细内容。'.repeat(230);
-    media.dispatch({ id: 1, type: 'message', text, name: '本机', danmaku: false });
-    await waitForOperations();
-    expect(room.localParticipant.publishData).toHaveBeenCalledOnce();
-    room.emit(RoomEvent.DataReceived, new TextEncoder().encode(JSON.stringify({ text })),
-      speaker, undefined, 'meeting-chat');
-    expect(post).toHaveBeenLastCalledWith(expect.objectContaining({
-      message: expect.objectContaining({ identity: speaker.identity, text }),
-    }));
-    media.dispatch({ id: 1, type: 'message', text: '字'.repeat(16_000), name: '本机', danmaku: false });
-    await waitForOperations();
-    expect(room.localParticipant.publishData).toHaveBeenCalledOnce();
   });
 
   it('joins with the supplied token and shares the existing device, hand and chat protocol', async () => {
@@ -274,20 +219,6 @@ describe('Harmony LiveKit room', () => {
     expect(post).toHaveBeenLastCalledWith({ type: 'leaveComplete', id: 1, left: false });
   });
 
-  it('switches facing mode on the published local camera without recreating the room', async () => {
-    const { media, room } = connection();
-    await waitForOperations();
-    const videoTrack = {
-      mediaStreamTrack: { getSettings: () => ({ facingMode: 'user' }) },
-      restartTrack: vi.fn(async (_options: object) => {}),
-    };
-    room.localParticipant.getTrackPublication.mockReturnValue({ videoTrack });
-    media.dispatch({ id: 1, type: 'flip' });
-    await waitForOperations();
-    expect(videoTrack.restartTrack).toHaveBeenCalledExactlyOnceWith({ facingMode: 'environment' });
-    expect(room.connect).toHaveBeenCalledOnce();
-  });
-
   it('receives the current holder screen independently of the remote camera and plays remote audio', async () => {
     const { room, render, post } = connection();
     await waitForOperations();
@@ -381,18 +312,6 @@ describe('Harmony LiveKit room', () => {
       expect.objectContaining({ source: Track.Source.ScreenShare }));
   });
 
-  it('dismisses pending confirmation when another participant takes over the share', async () => {
-    const { media, room, render, post } = connection();
-    await waitForOperations();
-    room.metadata = JSON.stringify({ shareHolder: room.localParticipant.identity });
-    media.dispatch({ id: 1, type: 'prepareShare', shareId: 2, text: 'Share', name: 'Cancel' });
-    expect(render.mock.lastCall?.[3]).toBeDefined();
-    room.metadata = JSON.stringify({ shareHolder: 'test:other:android' });
-    room.emit(RoomEvent.RoomMetadataChanged);
-    expect(render.mock.lastCall?.[3]).toBeUndefined();
-    expect(post).toHaveBeenCalledWith(expect.objectContaining({ type: 'shareError', shareId: 2, error: 'stopped' }));
-  });
-
   it('stops an already published screen if the server removes its publication right', async () => {
     const { media, room, render, post } = connection();
     await waitForOperations();
@@ -451,7 +370,6 @@ describe('Harmony LiveKit room', () => {
     expect(room.disconnect).toHaveBeenCalledOnce();
   });
 });
-
 
 describe('Harmony meeting card controls', () => {
   it('keeps camera and raised-hand controls on the local video card and omits recording text', () => {

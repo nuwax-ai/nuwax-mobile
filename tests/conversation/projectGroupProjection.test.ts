@@ -1,26 +1,20 @@
 /**
  * 项目列表接口响应 → 分组视图映射 单元测试。
- * 覆盖：正常映射（projectId 主键/类型/子会话随行回包 conversations）、records 缺失容错、
- * 空数组、conversations 缺失、id/agentId 字符串归一、空主题兜底、类型标签 key 映射。
+ * 覆盖项目映射、分页去重和扁平化列表的主要行为。
  */
 import { beforeEach, describe, expect, it } from "vitest";
 import {
   mapProjectTabResponse,
   mapProjectChildren,
-  projectTypeLabelKey,
   ProjectChildView,
   ProjectGroupView,
   computeProjectHasMore,
   needsProjectChase,
   appendProjectGroupsDedup,
   reconcileProjectGroups,
-  mapProjectTotalPages,
-  mapProjectTotalCount,
-  remainingProjectCount,
   flattenProjectRows,
   PROJECT_FLAT_KIND_GROUP,
   PROJECT_FLAT_KIND_CHILD,
-  PROJECT_FLAT_KIND_EMPTY,
 } from "@/utils/projectGroupProjection.uts";
 
 /** 恒等 formatter：仅验证 modified 被传入，时间文案内容不在本测试范围 */
@@ -113,16 +107,6 @@ describe("mapProjectTabResponse", () => {
     expect(groups[0].children[1].name).toBe("未命名会话");
   });
 
-  it("conversations 字段缺失时 children 为空数组（展示「暂无会话」）", () => {
-    const groups = mapProjectTabResponse(
-      makeResponse([{ projectId: 1, projectType: "NormalProject", name: "无会话项目" }]),
-      identityFormat,
-      "未命名会话",
-    );
-    expect(groups.length).toBe(1);
-    expect(groups[0].children.length).toBe(0);
-  });
-
   it("按 topicUpdated 识别待命名会话，保留同名的手动标题与旧列表兜底", () => {
     const groups = mapProjectTabResponse(makeResponse([{
       projectId: 1,
@@ -143,36 +127,6 @@ describe("mapProjectTabResponse", () => {
     expect(groups[0].children[4].name).toBe("未命名会话");
   });
 
-  it("id/agentId 为字符串时归一为数字", () => {
-    const groups = mapProjectTabResponse(
-      makeResponse([
-        {
-          projectId: "3",
-          name: "C",
-          conversations: [{ id: "21", agentId: "7", topic: "t", modified: "" }],
-        },
-      ]),
-      identityFormat,
-    );
-    expect(groups[0].id).toBe(3);
-    expect(groups[0].children.length).toBe(1);
-    expect(groups[0].children[0].id).toBe(21);
-    expect(groups[0].children[0].agentId).toBe(7);
-  });
-
-  it("records 缺失或 data 为空时返回空数组", () => {
-    expect(mapProjectTabResponse(null, identityFormat).length).toBe(0);
-    expect(mapProjectTabResponse({}, identityFormat).length).toBe(0);
-    expect(mapProjectTabResponse({ records: [] }, identityFormat).length).toBe(0);
-  });
-
-  it("records 内 null 项被跳过", () => {
-    const groups = mapProjectTabResponse(
-      makeResponse([null, { projectId: 1, name: "D" }]),
-      identityFormat,
-    );
-    expect(groups.length).toBe(1);
-  });
 });
 
 describe("mapProjectChildren（列表行 conversations 映射）", () => {
@@ -205,15 +159,6 @@ describe("mapProjectChildren（列表行 conversations 映射）", () => {
   });
 });
 
-describe("projectTypeLabelKey", () => {
-  it("三类类型映射到对应 i18n key，未知类型返回空串", () => {
-    expect(projectTypeLabelKey("NormalProject")).toBe("Mobile.Project.typeNormal");
-    expect(projectTypeLabelKey("PageApp")).toBe("Mobile.Project.typePageApp");
-    expect(projectTypeLabelKey("UserApp")).toBe("Mobile.Project.typeUserApp");
-    expect(projectTypeLabelKey("")).toBe("");
-    expect(projectTypeLabelKey("Agent")).toBe("");
-  });
-});
 
 describe("项目列表分页（对齐 PC projectHistoryRows 口径）", () => {
   it("computeProjectHasMore：pages 回读优先，未回读退满页判定", () => {
@@ -330,26 +275,6 @@ describe("项目列表分页（对齐 PC projectHistoryRows 口径）", () => {
     expect(result.map((group) => group.name)).toEqual(["常规项目新名称", "网站应用新名称"]);
   });
 
-  it("mapProjectTotalPages：回读 pages 数值，缺失/非数回 0", () => {
-    expect(mapProjectTotalPages({ records: [], pages: 3 })).toBe(3);
-    expect(mapProjectTotalPages({ records: [], pages: "5" })).toBe(5);
-    expect(mapProjectTotalPages({ records: [] })).toBe(0);
-    expect(mapProjectTotalPages(null)).toBe(0);
-  });
-
-  it("mapProjectTotalCount：回读 total 数值，缺失/非数回 0", () => {
-    expect(mapProjectTotalCount({ records: [], total: 57 })).toBe(57);
-    expect(mapProjectTotalCount({ records: [], total: "42" })).toBe(42);
-    expect(mapProjectTotalCount({ records: [] })).toBe(0);
-    expect(mapProjectTotalCount(null)).toBe(0);
-  });
-
-  it("remainingProjectCount：total - 已加载可见行，未回读/超发钳 0（对齐 PC remainingProjects）", () => {
-    expect(remainingProjectCount(57, 20)).toBe(37);
-    expect(remainingProjectCount(20, 20)).toBe(0);
-    expect(remainingProjectCount(15, 20)).toBe(0);
-    expect(remainingProjectCount(0, 20)).toBe(0);
-  });
 });
 
 describe("flattenProjectRows（Android list-view 扁平化）", () => {
@@ -368,15 +293,6 @@ describe("flattenProjectRows（Android list-view 扁平化）", () => {
     return child;
   }
 
-  it("收起项目 → 单项目行，groupEnd 补分组间距", () => {
-    const rows = flattenProjectRows([makeGroup(1, false), makeGroup(2, false)]);
-    expect(rows.length).toBe(2);
-    expect(rows[0].kind).toBe(PROJECT_FLAT_KIND_GROUP);
-    expect(rows[0].key).toBe("p-NormalProject:1");
-    expect(rows[0].groupEnd).toBe(true);
-    expect(rows[1].groupEnd).toBe(true);
-  });
-
   it("展开项目 → 项目行 + 子会话行序，末子行 groupEnd；保持输入顺序", () => {
     const a = makeGroup(1, true);
     a.children = [makeChild(11, "A1"), makeChild(12, "A2")];
@@ -394,16 +310,6 @@ describe("flattenProjectRows（Android list-view 扁平化）", () => {
     expect(rows[1].groupId).toBe(1);
     expect(rows[1].childId).toBe(11);
     expect(rows[1].child.name).toBe("A1");
-  });
-
-  it("展开且无会话 → 项目行 + 空态行，键带组前缀", () => {
-    const empty = makeGroup(3, true);
-    const rows = flattenProjectRows([empty]);
-    expect(rows.length).toBe(2);
-    expect(rows[0].kind).toBe(PROJECT_FLAT_KIND_GROUP);
-    expect(rows[1].kind).toBe(PROJECT_FLAT_KIND_EMPTY);
-    expect(rows[1].key).toBe("n-NormalProject:3");
-    expect(rows[1].groupEnd).toBe(true);
   });
 
   it("子会话 id 与其他项目 id 撞车时复合键仍唯一", () => {

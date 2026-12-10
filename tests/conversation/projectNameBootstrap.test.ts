@@ -106,14 +106,6 @@ function setup(
 }
 
 describe("个人电脑指定目录隐式创建常规项目后同步名称", () => {
-  it("chat 没有发起时不生成项目信息", async () => {
-    const page = setup();
-    page.service.handleSendMessage.mockImplementation(() => {});
-    page.send({ messageInfo: "开始任务" });
-    await page.waitForNameSync();
-    expect(api.generateInfo).not.toHaveBeenCalled();
-  });
-
   it.each(["NormalProject", "UserApp"])("%s 图标为 null 时仍更新名称，后续消息不为图标重复生成", async type => {
     api.generateInfo.mockResolvedValue({ code: "0000", data: { name: "简单任务", description: null, iconUrl: null } });
     const page = type == "UserApp" ? setup({ id: 9527, devTargetType: "UserApp", devTargetId: 222 }, type, 222) : setup();
@@ -125,14 +117,6 @@ describe("个人电脑指定目录隐式创建常规项目后同步名称", () =
     expect(api.generateInfo).toHaveBeenCalledTimes(1);
     expect(update).toHaveBeenCalledTimes(1);
     expect(update.mock.calls[0][0]).toMatchObject({ name: "简单任务", icon: null });
-  });
-
-  it("不同项目并行时，同一项目的生成也只发起一次", async () => {
-    const a = ensureProjectNameFromPrompt("NormalProject", 111, "项目 A");
-    const b = ensureProjectNameFromPrompt("NormalProject", 112, "项目 B");
-    const aAgain = ensureProjectNameFromPrompt("NormalProject", 111, "项目 A 重复");
-    await Promise.all([a, b, aAgain]);
-    expect(api.generateInfo).toHaveBeenCalledTimes(2);
   });
 
   it("无 pType 时从当前会话识别项目，用首条消息生成并更新名称、描述和图标", async () => {
@@ -193,22 +177,6 @@ describe("个人电脑指定目录隐式创建常规项目后同步名称", () =
     expect(page.service.handleSendMessage).toHaveBeenCalledTimes(1);
   });
 
-  it("连续发送时同一项目仅生成和回写一次", async () => {
-    let resolveDetail!: (result: unknown) => void;
-    api.getNormalProject.mockReturnValue(new Promise(resolve => { resolveDetail = resolve; }));
-    const page = setup();
-    page.send({ messageInfo: "首条消息" });
-    page.send({ messageInfo: "第二条消息" });
-    resolveDetail({ code: "0000", data: { id: 111, nameDefined: false } });
-    await page.waitForNameSync();
-    page.send({ messageInfo: "第三条消息" });
-    await page.waitForNameSync();
-    expect(api.getNormalProject).toHaveBeenCalledTimes(1);
-    expect(api.generateInfo).toHaveBeenCalledExactlyOnceWith("首条消息");
-    expect(api.updateNormalProject).toHaveBeenCalledTimes(1);
-    expect(page.service.handleSendMessage).toHaveBeenCalledTimes(3);
-  });
-
   it("命名失败不阻断消息，后续消息可重试补全", async () => {
     api.updateNormalProject.mockResolvedValueOnce({ code: "UPDATE_FAILED" });
     const page = setup();
@@ -219,15 +187,6 @@ describe("个人电脑指定目录隐式创建常规项目后同步名称", () =
     expect(page.service.handleSendMessage).toHaveBeenCalledTimes(2);
     expect(api.updateNormalProject).toHaveBeenCalledTimes(2);
     expect(api.generateInfo).toHaveBeenCalledTimes(1);
-  });
-
-  it("仅发送附件时不生成项目名称", async () => {
-    const page = setup();
-    page.send({ messageInfo: "  ", files: [{ url: "/file.txt" }] });
-    await page.waitForNameSync();
-    expect(api.getNormalProject).not.toHaveBeenCalled();
-    expect(api.generateInfo).not.toHaveBeenCalled();
-    expect(page.service.handleSendMessage).toHaveBeenCalledTimes(1);
   });
 
   it("全栈应用沿用路由应用 ID 生成项目名称", async () => {

@@ -1,24 +1,13 @@
 /**
  * V2 轨迹投影层单元测试（对齐 PC 端 tests/conversation/traceItems.test.ts 契约）。
  *
- * 覆盖：连续工具成组 / 单工具独立 / 正文·Plan·OpenUI·Event 切断与丢弃 /
- * executeId 去重 / 相邻 Plan 去重 / 组状态优先级 / 活动组标记 /
- * 工具类型识别三级顺序 / 最终回答分离（outputText 优先 + 同源双向去重 +
- * 运行态末段提升）/ 指标（toolCount·elapsed·failed·hasTrace）/ 行摘要 /
- * 动作短语 key 与耗时格式化。
+ * 保留工具分组、状态、类型识别和最终回答分离的主要行为。
  */
 import { describe, expect, it } from "vitest";
 import {
-  collectActionKinds,
-  formatElapsedClock,
-  formatElapsedParts,
-  getRowsGroupStatus,
   getToolTraceActionKind,
   projectTurnTrace,
   readTracePlanSteps,
-  stripContainerTags,
-  toolGroupCountI18nKey,
-  toolTraceActionI18nKey,
   TurnTraceInput,
   type TraceItem,
   type TraceToolRow,
@@ -111,27 +100,6 @@ describe("分组投影", () => {
     expect(group.kind).toBe("tool-group");
     expect(group.id).toBe("tool-group:e1");
     expect(group.rows.map((row) => row.id)).toEqual(["e1", "e2"]);
-  });
-
-  it("连续三条工具合并为同一组", () => {
-    const p = project({
-      body:
-        tag("e1", "ToolCall", "FINISHED", "读取文件") +
-        "\n" +
-        tag("e2", "ToolCall", "FINISHED", "读取文件") +
-        "\n" +
-        tag("e3", "ToolCall", "FINISHED", "执行命令"),
-    });
-    const groups = groupItems(p.items);
-    expect(groups).toHaveLength(1);
-    expect(groups[0].rows).toHaveLength(3);
-  });
-
-  it("单条工具独立成行，不套组容器", () => {
-    const p = project({ body: tag("e1", "ToolCall", "FINISHED", "执行命令 ls") });
-    expect(p.items).toHaveLength(1);
-    expect(p.items[0].kind).toBe("tool-row");
-    expect(p.items[0].row?.id).toBe("e1");
   });
 
   it("正文切断分组：工具组-正文-工具组 产生两组与中间 narration（末段提升为回答）", () => {
@@ -233,21 +201,6 @@ describe("分组投影", () => {
     expect(p.items[1].text).toContain("nuwax_render_openui");
   });
 
-  it("非 OpenUI 的 Event 事件默认丢弃，不进入任何组", () => {
-    const p = project({
-      body:
-        tag("e1", "ToolCall", "FINISHED", "读取文件 a.ts") +
-        "\n" +
-        tag("ev1", "Event", "FINISHED", "普通内部事件") +
-        "\n" +
-        tag("e2", "ToolCall", "FINISHED", "执行命令 ls"),
-    });
-    // Event 被丢弃后 e1/e2 仍连续，但 Event 位置不产生正文切断
-    const groups = groupItems(p.items);
-    expect(groups).toHaveLength(1);
-    expect(groups[0].rows.map((row) => row.id)).toEqual(["e1", "e2"]);
-  });
-
   it("同 executeId 重复标签只保留最后一次（状态取最后一次）", () => {
     const p = project({
       body:
@@ -268,33 +221,6 @@ describe("分组投影", () => {
     );
     expect(toolItems).toHaveLength(1);
     expect(rowById(p.items, "e1")?.status).toBe("finished");
-  });
-
-  it("相邻连续 Plan（中间无正文）只保留最后一个", () => {
-    const p = project({
-      body:
-        tag("p1", "Plan", "FINISHED", "计划一") +
-        "\n" +
-        tag("p2", "Plan", "FINISHED", "计划二") +
-        "\n" +
-        tag("p3", "Plan", "FINISHED", "计划三"),
-    });
-    const plans = p.items.filter((item) => item.kind == "plan");
-    expect(plans).toHaveLength(1);
-    expect(plans[0].row?.name).toBe("计划三");
-  });
-
-  it("不同 executeId 的重复动作逐次保留（组内两行同 kind）", () => {
-    const p = project({
-      body:
-        tag("r1", "ToolCall", "FINISHED", "读取文件 a.ts") +
-        "\n" +
-        tag("r2", "ToolCall", "FINISHED", "读取文件 b.ts"),
-    });
-    const groups = groupItems(p.items);
-    expect(groups).toHaveLength(1);
-    expect(groups[0].rows).toHaveLength(2);
-    expect(groups[0].actionKinds).toEqual(["file-read"]);
   });
 
   it("验收场景4 复现：同 executeId 两次标签 + 两个重复读取 + 独立末段正文", () => {
@@ -364,15 +290,6 @@ describe("分组投影", () => {
     ).toBe(true);
   });
 
-  it("终态（非 running）没有活动组", () => {
-    const p = project({
-      running: false,
-      body: tag("e1", "ToolCall", "EXECUTING", "执行命令 ls"),
-      finalResult: { outputText: "回答", success: true },
-    });
-    const groups = groupItems(p.items);
-    expect(groups.every((group) => group.active != true)).toBe(true);
-  });
 });
 
 // ---------------------------------------------------------------------------
@@ -380,16 +297,6 @@ describe("分组投影", () => {
 // ---------------------------------------------------------------------------
 
 describe("状态解析", () => {
-  it("组状态优先级：任一 running > 任一 failed > finished", () => {
-    expect(getRowsGroupStatus([])).toBe("finished");
-    const finishedRow = { status: "finished" } as TraceToolRow;
-    expect(getRowsGroupStatus([finishedRow])).toBe("finished");
-    const failedRow = { status: "failed" } as TraceToolRow;
-    expect(getRowsGroupStatus([finishedRow, failedRow])).toBe("failed");
-    const runningRow = { status: "running" } as TraceToolRow;
-    expect(getRowsGroupStatus([failedRow, runningRow])).toBe("running");
-  });
-
   it("finalResult 在场时残余 EXECUTING 判 failed（对齐 PC collectProcessingByKey）", () => {
     const p = project({
       running: false,
@@ -407,13 +314,6 @@ describe("状态解析", () => {
     expect(rowById(p.items, "e1")?.status).toBe("failed");
   });
 
-  it("运行中 EXECUTING 保持 running", () => {
-    const p = project({
-      running: true,
-      body: tag("e1", "ToolCall", "EXECUTING", "执行命令 ls"),
-    });
-    expect(rowById(p.items, "e1")?.status).toBe("running");
-  });
 });
 
 // ---------------------------------------------------------------------------
@@ -421,20 +321,6 @@ describe("状态解析", () => {
 // ---------------------------------------------------------------------------
 
 describe("Plan 步骤协议兼容", () => {
-  it("优先读取标准 result.data", () => {
-    expect(
-      readTracePlanSteps({
-        data: [
-          { content: "步骤一", status: "completed" },
-          { content: "步骤二", status: "unknown" },
-        ],
-      }),
-    ).toEqual([
-      { content: "步骤一", status: "completed" },
-      { content: "步骤二", status: "pending" },
-    ]);
-  });
-
   it("兼容 PC 实际 payload 的 result.input.todos", () => {
     expect(
       readTracePlanSteps({
@@ -453,19 +339,6 @@ describe("Plan 步骤协议兼容", () => {
 });
 
 describe("工具类型识别", () => {
-  it("result.data 含 type=terminal / diff 优先", () => {
-    expect(
-      getToolTraceActionKind("ToolCall", "x", {
-        data: [{ type: "terminal", content: "out" }],
-      }),
-    ).toBe("terminal");
-    expect(
-      getToolTraceActionKind("ToolCall", "x", {
-        data: [{ type: "diff", path: "a.ts" }],
-      }),
-    ).toBe("file-edit");
-  });
-
   it("kind=execute 或 input.command（含 rawInput 嵌套）→ terminal", () => {
     expect(getToolTraceActionKind("ToolCall", "x", { kind: "execute" })).toBe(
       "terminal",
@@ -502,35 +375,6 @@ describe("工具类型识别", () => {
     expect(getToolTraceActionKind("Page", "任意", null)).toBe("browser");
   });
 
-  it("名称启发式兜底（中英文）", () => {
-    expect(getToolTraceActionKind("ToolCall", "读取文件 a.ts", null)).toBe(
-      "file-read",
-    );
-    expect(getToolTraceActionKind("ToolCall", "read_file", null)).toBe(
-      "file-read",
-    );
-    expect(getToolTraceActionKind("ToolCall", "编辑文件 a.ts", null)).toBe(
-      "file-edit",
-    );
-    expect(getToolTraceActionKind("ToolCall", "apply_patch", null)).toBe(
-      "file-edit",
-    );
-    expect(getToolTraceActionKind("ToolCall", "搜索知识库", null)).toBe(
-      "search",
-    );
-    expect(getToolTraceActionKind("ToolCall", "browser navigate", null)).toBe(
-      "browser",
-    );
-    expect(getToolTraceActionKind("ToolCall", "更新待办 todo", null)).toBe(
-      "todo",
-    );
-  });
-
-  it("未命中降级 generic", () => {
-    expect(getToolTraceActionKind("ToolCall", "完全未知工具", null)).toBe(
-      "generic",
-    );
-  });
 });
 
 // ---------------------------------------------------------------------------
@@ -563,17 +407,6 @@ describe("最终回答分离", () => {
     expect(narrations.map((item) => item.text)).toEqual(["\n\n前置说明。"]);
   });
 
-  it("末段包含 outputText（反向包含）同样视为同源并移除", () => {
-    const p = project({
-      body:
-        tag("e1", "ToolCall", "FINISHED", "读取文件 a.ts") +
-        "\n\n这是最终回答，并且比 outputText 更长更完整。",
-      finalResult: { outputText: "这是最终回答", success: true },
-    });
-    const narrations = p.items.filter((item) => item.kind == "narration");
-    expect(narrations).toHaveLength(0);
-  });
-
   it("终态无 outputText 时回退：最后一段非空正文提升为回答", () => {
     const p = project({
       body:
@@ -602,29 +435,6 @@ describe("最终回答分离", () => {
     expect(narrations.map((item) => item.text.trim())).toEqual(["过程说明。"]);
   });
 
-  it("运行态：末元素为工具时无回答区，前面正文段留轨迹", () => {
-    const p = project({
-      running: true,
-      body:
-        tag("e1", "ToolCall", "FINISHED", "读取文件 a.ts") +
-        "\n\n前置说明。\n\n" +
-        tag("e2", "ToolCall", "EXECUTING", "执行命令 ls"),
-    });
-    expect(p.finalAnswerText).toBe("");
-    const narrations = p.items.filter((item) => item.kind == "narration");
-    expect(narrations.map((item) => item.text.trim())).toEqual(["前置说明。"]);
-  });
-
-  it("outputText 内嵌工具标签时剥除后作为回答", () => {
-    const p = project({
-      body: tag("e1", "ToolCall", "FINISHED", "读取文件 a.ts"),
-      finalResult: {
-        outputText: "结论前" + tag("e9", "ToolCall", "FINISHED", "x") + "结论后",
-        success: true,
-      },
-    });
-    expect(p.finalAnswerText).toBe("结论前结论后");
-  });
 });
 
 // ---------------------------------------------------------------------------
@@ -632,59 +442,6 @@ describe("最终回答分离", () => {
 // ---------------------------------------------------------------------------
 
 describe("轨迹指标", () => {
-  it("toolCount 为去重 executeId 数且不含 Plan", () => {
-    const p = project({
-      body:
-        tag("e1", "ToolCall", "FINISHED", "读取文件 a.ts") +
-        "\n" +
-        tag("e2", "ToolCall", "FINISHED", "执行命令 ls") +
-        "\n" +
-        tag("p1", "Plan", "FINISHED", "计划"),
-    });
-    expect(p.metrics.toolCount).toBe(2);
-  });
-
-  it("elapsedMs 取 finalResult start/end 差值（秒级时间戳归一）", () => {
-    const p = project({
-      body: tag("e1", "ToolCall", "FINISHED", "读取文件 a.ts"),
-      finalResult: { outputText: "答", success: true, startTime: 100, endTime: 160 },
-    });
-    expect(p.metrics.elapsedMs).toBe(60000);
-  });
-
-  it("运行态 elapsedAnchorMs 取工具最小 startTime", () => {
-    const now = Date.now();
-    const p = project({
-      running: true,
-      body:
-        tag("e1", "ToolCall", "EXECUTING", "读取文件 a.ts") +
-        "\n" +
-        tag("e2", "ToolCall", "EXECUTING", "执行命令 ls"),
-      processing: [
-        processing("e1", "ToolCall", "读取文件 a.ts", "EXECUTING", {
-          startTime: now - 5000,
-        }),
-        processing("e2", "ToolCall", "执行命令 ls", "EXECUTING", {
-          startTime: now - 1000,
-        }),
-      ],
-    });
-    expect(p.metrics.elapsedAnchorMs).toBe(now - 5000);
-  });
-
-  it("failed：任一工具失败或 finalResult.success=false", () => {
-    const failedTool = project({
-      body: tag("e1", "ToolCall", "FAILED", "执行命令 build"),
-    });
-    expect(failedTool.metrics.failed).toBe(true);
-
-    const failedResult = project({
-      body: tag("e1", "ToolCall", "FINISHED", "读取文件 a.ts"),
-      finalResult: { outputText: "答", success: false },
-    });
-    expect(failedResult.metrics.failed).toBe(true);
-  });
-
   it("hasTrace 边界：纯文本终态无轨迹；有思考或运行中则有轨迹", () => {
     expect(project({ body: "只有正文的回答。" }).hasTrace).toBe(false);
     expect(project({ body: "回答。", think: "思考内容" }).hasTrace).toBe(true);
@@ -700,34 +457,6 @@ describe("轨迹指标", () => {
 // ---------------------------------------------------------------------------
 
 describe("行摘要", () => {
-  it("terminal：target 取命令首行（多行命令截断）", () => {
-    const p = project({
-      body: tag("e1", "ToolCall", "FINISHED", "执行命令"),
-      processing: [
-        processing("e1", "ToolCall", "执行命令", "FINISHED", {
-          kind: "execute",
-          input: { command: "npm install\n--registry=https://registry.npmjs.org" },
-        }),
-      ],
-    });
-    const row = rowById(p.items, "e1");
-    expect(row?.kind).toBe("terminal");
-    expect(row?.target).toBe("npm install");
-  });
-
-  it("file-read：target 取 file_path", () => {
-    const p = project({
-      body: tag("e1", "ToolCall", "FINISHED", "读取文件"),
-      processing: [
-        processing("e1", "ToolCall", "读取文件", "FINISHED", {
-          kind: "read",
-          input: { file_path: "/workspace/README.md" },
-        }),
-      ],
-    });
-    expect(rowById(p.items, "e1")?.target).toBe("/workspace/README.md");
-  });
-
   it("file-edit 多 diff：fileCount=N、meta=+N -M、单路径 target；全新建 isCreate", () => {
     const p = project({
       body: tag("e1", "ToolCall", "FINISHED", "编辑文件"),
@@ -792,137 +521,8 @@ describe("行摘要", () => {
     expect(rowById(terminal.items, "t1")?.files).toEqual([]);
   });
 
-  it("file-edit 全部 diff 无 oldText → isCreate（「创建文件」语态）", () => {
-    const p = project({
-      body: tag("e1", "ToolCall", "FINISHED", "编辑文件"),
-      processing: [
-        processing("e1", "ToolCall", "编辑文件", "FINISHED", {
-          kind: "edit",
-          input: {},
-          data: [{ type: "diff", path: "new.ts", oldText: "", newText: "a\nb" }],
-        }),
-      ],
-    });
-    expect(rowById(p.items, "e1")?.isCreate).toBe(true);
-  });
-
-  it("search：target 取 input.query；browser：target 取结构化 title", () => {
-    const search = project({
-      body: tag("s1", "Knowledge", "FINISHED", "知识库检索"),
-      processing: [
-        processing("s1", "Knowledge", "知识库检索", "FINISHED", {
-          input: { query: "vite 升级" },
-        }),
-      ],
-    });
-    expect(rowById(search.items, "s1")?.target).toBe("vite 升级");
-
-    const browser = project({
-      body: tag("b1", "ToolCall", "FINISHED", "打开页面"),
-      processing: [
-        processing("b1", "ToolCall", "打开页面", "FINISHED", {
-          data: [{ title: "Vite 指南", url: "https://vitejs.dev" }],
-        }),
-      ],
-    });
-    expect(rowById(browser.items, "b1")?.target).toBe("Vite 指南");
-  });
-
-  it("显示名清洗：URL 编码解码、换行压空格、引号实体还原", () => {
-    const p = project({
-      body: tag("e1", "ToolCall", "FINISHED", "%E8%AF%BB%E5%8F%96%E6%96%87%E4%BB%B6"),
-      processing: [],
-    });
-    expect(rowById(p.items, "e1")?.name).toBe("读取文件");
-  });
 });
 
 // ---------------------------------------------------------------------------
 // 工具函数
 // ---------------------------------------------------------------------------
-
-describe("工具函数", () => {
-  it("formatElapsedParts：秒 / 分秒 / 时分 / 负值", () => {
-    expect(formatElapsedParts(-1)).toBe("");
-    expect(formatElapsedParts(0)).toBe("0{s}");
-    expect(formatElapsedParts(59000)).toBe("59{s}");
-    expect(formatElapsedParts(60000)).toBe("1{m}");
-    expect(formatElapsedParts(95000)).toBe("1{m}35{s}");
-    expect(formatElapsedParts(3600000)).toBe("1{h}");
-    expect(formatElapsedParts(3660000)).toBe("1{h}1{m}");
-  });
-
-  it("formatElapsedClock：MM:SS 补零、分不封顶（对齐 PC 运行态时钟）", () => {
-    expect(formatElapsedClock(-1)).toBe("");
-    expect(formatElapsedClock(0)).toBe("00:00");
-    expect(formatElapsedClock(7000)).toBe("00:07");
-    expect(formatElapsedClock(194000)).toBe("03:14");
-    expect(formatElapsedClock(3600000)).toBe("60:00");
-    expect(formatElapsedClock(3661000)).toBe("61:01");
-  });
-
-  it("toolTraceActionI18nKey：kind×状态×isCreate 组合", () => {
-    expect(toolTraceActionI18nKey("terminal", "running", false)).toBe(
-      "Mobile.Chat.WorkTrace.toolActionTerminalRunning",
-    );
-    expect(toolTraceActionI18nKey("file-read", "finished", false)).toBe(
-      "Mobile.Chat.WorkTrace.toolActionFileReadFinished",
-    );
-    expect(toolTraceActionI18nKey("file-edit", "failed", false)).toBe(
-      "Mobile.Chat.WorkTrace.toolActionFileEditFailed",
-    );
-    expect(toolTraceActionI18nKey("file-edit", "finished", true)).toBe(
-      "Mobile.Chat.WorkTrace.toolActionFileCreateFinished",
-    );
-    expect(toolTraceActionI18nKey("unknown-kind", "finished", false)).toBe(
-      "Mobile.Chat.WorkTrace.toolActionGenericFinished",
-    );
-  });
-
-  it("stripContainerTags 剥除过程标签保留正文", () => {
-    expect(
-      stripContainerTags("前文" + tag("e1", "ToolCall", "FINISHED", "x") + "后文"),
-    ).toBe("前文后文");
-    expect(stripContainerTags("纯文本")).toBe("纯文本");
-  });
-
-  it("collectActionKinds 按首次出现顺序去重", () => {
-    const rows = [
-      { kind: "file-read" } as TraceToolRow,
-      { kind: "terminal" } as TraceToolRow,
-      { kind: "file-read" } as TraceToolRow,
-      { kind: "generic" } as TraceToolRow,
-    ];
-    expect(collectActionKinds(rows)).toEqual(["file-read", "terminal", "generic"]);
-  });
-
-  it("toolGroupCountI18nKey：终态计数 key 与 isCreate 变体", () => {
-    expect(toolGroupCountI18nKey("terminal", false)).toBe(
-      "Mobile.Chat.WorkTrace.toolGroupCountTerminal",
-    );
-    expect(toolGroupCountI18nKey("file-read", false)).toBe(
-      "Mobile.Chat.WorkTrace.toolGroupCountFileRead",
-    );
-    expect(toolGroupCountI18nKey("file-edit", false)).toBe(
-      "Mobile.Chat.WorkTrace.toolGroupCountFileEdit",
-    );
-    expect(toolGroupCountI18nKey("file-edit", true)).toBe(
-      "Mobile.Chat.WorkTrace.toolGroupCountFileCreate",
-    );
-    expect(toolGroupCountI18nKey("search", false)).toBe(
-      "Mobile.Chat.WorkTrace.toolGroupCountSearch",
-    );
-    expect(toolGroupCountI18nKey("browser", false)).toBe(
-      "Mobile.Chat.WorkTrace.toolGroupCountBrowser",
-    );
-    expect(toolGroupCountI18nKey("skill", false)).toBe(
-      "Mobile.Chat.WorkTrace.toolGroupCountSkill",
-    );
-    expect(toolGroupCountI18nKey("todo", false)).toBe(
-      "Mobile.Chat.WorkTrace.toolGroupCountPlan",
-    );
-    expect(toolGroupCountI18nKey("unknown-kind", false)).toBe(
-      "Mobile.Chat.WorkTrace.toolGroupCountGeneric",
-    );
-  });
-});

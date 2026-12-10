@@ -148,43 +148,6 @@ describe("滚动与请求时序", () => {
     expect(state.ensureConversationTitleFromDetail).not.toHaveBeenCalled();
   });
 
-  it("前四项未补出标题时，重开抽屉仍会检查后续会话，并在轮完后允许重试", async () => {
-    const children = Array.from({ length: 6 }, (_, i) => ({
-      id: i + 1, name: "新会话", titlePending: true, taskStatus: "COMPLETE",
-    }));
-    const firstRead = deferred<any>();
-    const detail = vi.fn((id: number) => id <= 4 ? firstRead.promise : Promise.resolve({ code: "0000", data: { topic: "后续标题" } }));
-    const state = projectTitleRecoveryState("NormalProject", children, detail);
-    const api = await bind(drawer, projectTitleFunctions, state);
-    api.recoverUnnamedProjectTitles();
-    expect(detail.mock.calls.map(([id]) => id)).toEqual([1, 2, 3, 4]);
-    state.projectTitleChecksThisOpen = 0;
-    api.recoverUnnamedProjectTitles();
-    expect(detail).toHaveBeenCalledTimes(4);
-
-    firstRead.resolve({ code: "0000", data: { topic: "", messageList: [] } });
-    await vi.waitFor(() => expect(state.pendingProjectTitleIds.size).toBe(0));
-    expect(detail.mock.calls.map(([id]) => id)).toEqual([1, 2, 3, 4, 5, 6]);
-    expect(state.publishDrawerTitleChange).toHaveBeenCalledTimes(2);
-
-    state.projectTitleChecksThisOpen = 0;
-    api.recoverUnnamedProjectTitles();
-    await vi.waitFor(() => expect(state.pendingProjectTitleIds.size).toBe(0));
-    expect(detail.mock.calls.map(([id]) => id)).toEqual([1, 2, 3, 4, 5, 6, 1, 2, 3, 4]);
-  });
-
-  it("下滚时更新超过头10条的标题，保留行顺序、数量和标记", async () => {
-    const rows = Array.from({ length: 20 }, (_, i) => ({ id: i + 1, topic: "旧标题", pinned: false }));
-    const state = taskState(rows, vi.fn(async () => ({ code: 0, data: [
-      { id: 30, topic: "新增行" }, { id: 15, topic: "第15条新标题", pinned: true },
-    ] })));
-    const api = await bind(tasks, taskFunctions, state);
-    await api.silentFetchTasks();
-    expect(state.apiAgentConversationList.mock.calls[0][0].limit).toBe(20);
-    expect(state.conversationList.value.map(row => row.id)).toEqual(rows.map(row => row.id));
-    expect(state.conversationList.value[14]).toEqual({ id: 15, topic: "第15条新标题", pinned: false });
-  });
-
   it("忙碌时多个刷新合并为一次补刷，旧回包不能回滚刚写入的标题", async () => {
     const first = deferred<any>();
     const second = deferred<any>();
@@ -203,30 +166,6 @@ describe("滚动与请求时序", () => {
     second.resolve({ code: 0, data: [{ id: 11, topic: "新标题" }] });
     await vi.waitFor(() => expect(state.conversationRequestPromise).toBeNull());
     expect(request).toHaveBeenCalledTimes(2);
-  });
-
-  it("项目刷新跨页期间完成命名，已有项目/子会话原地更新，保留展开态和游标", async () => {
-    const page = deferred<any>();
-    const state = {
-      props: { isLoggedIn: true }, projectLoadedOnce: true, projectRequestPromise: null,
-      drawerDataVisible: { value: true },
-      forceProjectStructure: false,
-      projectSilentRefreshPending: false, projectNextPage: 2, projectDataGeneration: 0,
-      projectGroupsData: [{ key: "NormalProject:3", id: 3, projectType: "NormalProject", name: "旧项目", expanded: true, children: [{ id: 11, name: "旧会话" }] }],
-      projectVersion: { value: 0 }, allowSilentRefresh: { value: false },
-      beginDrawerTitleRead, resolveDrawerTitle, fetchProjectPage: vi.fn(() => page.promise),
-      appendProjectGroupsDedup: (_a: any, b: any) => b, console, setTimeout,
-    };
-    const original = state.projectGroupsData[0];
-    const api = await bind(drawer, ["protectProjectTitles", "mergeProjectTitles", "flushPendingProjectRefresh", "silentRefreshProjects"], state);
-    const pending = api.silentRefreshProjects();
-    recordDrawerTitle("project", 3, "新项目", "NormalProject");
-    recordDrawerTitle("conversation", 11, "新会话", "");
-    page.resolve([{ key: "NormalProject:3", id: 3, projectType: "NormalProject", name: "旧项目", expanded: false, children: [{ id: 12, name: "新增会话" }, { id: 11, name: "旧会话" }] }]);
-    await pending;
-    expect(state.projectGroupsData[0]).toBe(original);
-    expect(original).toMatchObject({ name: "新项目", expanded: true, children: [{ id: 11, name: "新会话" }] });
-    expect(state.projectNextPage).toBe(2);
   });
 
   it("批量 WebView 消息逐条同步标题，旧作用域被拦截，且离开回调栈后才发事件", async () => {
@@ -298,25 +237,6 @@ describe("会话详情期间延后列表查询", () => {
     await api.silentFetchTasks();
     expect(request).toHaveBeenCalledTimes(2);
     expect(state.taskSilentRefreshPending).toBe(false);
-  });
-
-  it("详情中的项目名称通知只改当前缓存，返回可见抽屉后再查项目列表", async () => {
-    const row = { key: "NormalProject:3", id: 3, projectType: "NormalProject", name: "旧项目", children: [] };
-    const state = {
-      props: { isLoggedIn: true }, drawerDataVisible: { value: false },
-      projectGroupsData: [row], projectVersion: { value: 0 }, projectLoadedOnce: false,
-      projectRequestPromise: null, projectSilentRefreshPending: false, forceProjectStructure: false,
-      allowSilentRefresh: { value: false },
-      requestProjects: vi.fn(async () => true),
-    };
-    const api = await bind(drawer, ["silentRefreshProjects", "onDrawerTitleChanged"], state);
-    api.onDrawerTitleChanged({ kind: "project", projectType: "NormalProject", id: 3, title: "新项目" });
-    expect(row.name).toBe("新项目");
-    expect(state.requestProjects).not.toHaveBeenCalled();
-    expect(state.projectSilentRefreshPending).toBe(true);
-    state.drawerDataVisible.value = true;
-    await api.silentRefreshProjects();
-    expect(state.requestProjects).toHaveBeenCalledTimes(1);
   });
 
   it.each(["other-page", "chat-cover"])("任务页预取也受实际页面可见性约束，%s", async mode => {

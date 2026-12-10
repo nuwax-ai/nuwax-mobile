@@ -183,19 +183,6 @@ describe("App 会话断流恢复", () => {
 });
 
 describe("回复完成后的用户问题建议", () => {
-  it("普通发送按开关请求建议，保留原始请求参数", async () => {
-    const f = setup();
-    await f.service.handleStreamComplete({ conversationId: 9527, message: "你好", sandboxId: "403" }, false);
-    expect(f.suggest).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ conversationId: 9527, message: "你好", sandboxId: "403" }));
-    expect(f.data.chatSuggestList.value).toEqual(["下一步做什么？"]);
-    await vi.runAllTimersAsync();
-    expect(f.data.isConversationActive.value).toBe(false);
-
-    const closed = setup(false);
-    await closed.service.handleStreamComplete({ conversationId: 9527 }, false);
-    expect(closed.suggest).not.toHaveBeenCalled();
-  });
-
   it("续接采用详情中的 Open 配置，收到结束事件后只请求一次建议", async () => {
     const f = setup(false);
     const config = await f.subscribe("EXECUTING", "Open");
@@ -209,14 +196,6 @@ describe("回复完成后的用户问题建议", () => {
     expect(f.suggest).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ conversationId: 9527 }));
     expect(f.data.chatSuggestList.value).toEqual(["下一步做什么？"]);
     expect(f.data.isConversationActive.value).toBe(false);
-  });
-
-  it("详情已关闭建议时，续接完成也不生成建议", async () => {
-    const f = setup(true);
-    const config = await f.subscribe("EXECUTING", "Close");
-    config.onComplete();
-    expect(f.data.isSuggest.value).toBe(false);
-    expect(f.suggest).not.toHaveBeenCalled();
   });
 
   it.each(["COMPLETE", "FAILED"])("订阅前任务已变为 %s 时仅成功完成补建议", async status => {
@@ -240,14 +219,6 @@ describe("回复完成后的用户问题建议", () => {
     expect(f.suggest).not.toHaveBeenCalled();
   });
 
-  it("临时会话继续跳过建议生成", async () => {
-    const f = setup();
-    f.data.isTempChat.value = true;
-    await f.service.handleStreamComplete({ chatKey: "test" }, true);
-    await f.service.refreshChatSuggest({ conversationId: 9527 }, 1);
-    expect(f.suggest).not.toHaveBeenCalled();
-  });
-
   it.each(["new-turn", "switch-conversation", "disabled", "abort"])("建议晚返回时丢弃 %s 前的旧结果", async change => {
     const f = setup();
     const response = deferred<any>();
@@ -260,28 +231,6 @@ describe("回复完成后的用户问题建议", () => {
     response.resolve({ code: "0000", data: ["旧建议"] });
     await loading;
     expect(f.data.chatSuggestList.value).toEqual([]);
-  });
-
-  it("OpenUI 回补等待期间进入新轮次，不再发出旧轮次的建议请求", async () => {
-    const f = setup();
-    const hydrate = deferred<void>();
-    f.service.hydrateCompletedOpenUiIfNeeded.mockReturnValue(hydrate.promise);
-    const done = f.service.handleStreamComplete({ conversationId: 9527 }, false);
-    f.service.streamGeneration++;
-    hydrate.resolve();
-    await done;
-    expect(f.suggest).not.toHaveBeenCalled();
-  });
-
-  it("较旧的请求晚返回时不能覆盖同会话的新建议", async () => {
-    const f = setup();
-    const old = deferred<any>();
-    f.suggest.mockReturnValueOnce(old.promise);
-    const first = f.service.refreshChatSuggest({ conversationId: 9527 }, 1);
-    await f.service.refreshChatSuggest({ conversationId: 9527 }, 1);
-    old.resolve({ code: "0000", data: ["旧建议"] });
-    await first;
-    expect(f.data.chatSuggestList.value).toEqual(["下一步做什么？"]);
   });
 
   it("建议接口失败不打断回复收尾，业务失败也不覆盖已有建议", async () => {

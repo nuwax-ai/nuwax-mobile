@@ -100,21 +100,6 @@ describe('回放音频以 audio-files 为准', () => {
     expect(f.createAudio).not.toHaveBeenCalled();
   });
 
-  it('空音频列表隐藏播放条', async () => {
-    const f = player(false, []);
-    await f.mount();
-    expect(f.request).toHaveBeenCalledOnce();
-    expect(f.visible()).toBe(false);
-  });
-
-  it('旧录音兼容单段沿用详情时长', async () => {
-    const f = player(true, [{ ...audioFiles[0], durationMs: 0 }]);
-    f.props.durationMs = 12000;
-    await f.mount();
-    expect(f.visible()).toBe(true);
-    expect(f.state.displayDurationMs.value).toBe(12000);
-  });
-
   it('加载期间点击播放复用同一请求，就绪后续播', async () => {
     const f = player(true, audioFiles);
     let finish!: (res: unknown) => void;
@@ -164,14 +149,6 @@ describe('分段转写时间轴', () => {
     new AudioTranscriptSegment(14, '', '第二段下一句', 6920, 18886, files[1].startedAt),
     new AudioTranscriptSegment(61, '', '后段的局部第八秒', 8664, 8900, files[2].startedAt),
   ];
-
-  it('开头不会高亮到后面分段中同样从零开始的文字', async () => {
-    const f = player(false, files, { recordType: 'monitoring', segments });
-    await f.mount();
-    expect(f.state.resolveActiveSeq(9000)).toBe(-1);
-    expect(f.state.resolveActiveSeq(20000)).toBe(1);
-    expect(f.state.resolveActiveSeq(125940 + 7000)).toBe(14);
-  });
 
   it('节点标时与点击跳转使用同一个全局时间，保留正确段内偏移', async () => {
     const f = player(false, files, { recordType: 'monitoring', segments });

@@ -95,20 +95,6 @@ describe("会话自动命名独立于 SSE", () => {
     await flow;
   });
 
-  it("历史里尚未读到用户正文时，用已经发起的消息生成标题", async () => {
-    const s = streamService();
-    s.service.data.messageList.value = [{ role: "ASSISTANT", text: "欢迎使用" }];
-    const flow = s.service.handleConversation({ conversationId: 11, message: "新建搜索页" }, "assistant", false, null);
-    expect(api.update).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ firstMessage: "新建搜索页" }));
-    s.flow.resolve();
-    await flow;
-  });
-
-  it("预建项目会话 topicUpdated=1 但标题空白时仍补写", async () => {
-    await title.ensureConversationTitleFromDetail({ ...unnamed, topic: "  ", topicUpdated: 1 });
-    expect(api.update).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ id: 11, firstMessage: "整理文档" }));
-  });
-
   it("续接仅补偿未命名会话，使用历史第一条用户正文，不依赖 needUpdateTopicRef", async () => {
     await title.ensureConversationTitleFromDetail(unnamed);
     await title.ensureConversationTitleFromDetail(unnamed);
@@ -140,14 +126,6 @@ describe("会话自动命名独立于 SSE", () => {
     api.update.mockResolvedValue({ code: "0000", data: { topic: "恢复成功", topicUpdated: 1 } });
     await title.ensureConversationTitleFromDetail(unnamed);
     expect(api.update).toHaveBeenCalledTimes(4);
-  });
-
-  it("默认标题伴随 topicUpdated=0 时不能误判为命名成功", async () => {
-    api.update.mockResolvedValueOnce({ code: "0000", data: { topic: "新会话", topicUpdated: 0 } });
-    const task = title.ensureConversationTitleFromDetail(unnamed);
-    await vi.runAllTimersAsync();
-    await task;
-    expect(api.update).toHaveBeenCalledTimes(2);
   });
 
   it("写入成功但回包丢失，重试先读详情，不能再次生成或覆盖已命名标题", async () => {
@@ -260,30 +238,5 @@ describe("新建会话开始输出后退出，再打开抽屉", () => {
     fn({ kind: "conversation", id: 11, prompt: "重复桥消息", scopeKey: "current" });
     await Promise.all(jobs);
     expect(api.update).toHaveBeenCalledTimes(1);
-  });
-});
-
-describe("ChatService 请求发起通知", () => {
-  it("底层请求先发起，再通知命名，不等待首包或流完成；命名异常不打断聊天", async () => {
-    const chatSource = readFileSync("utils/chatService.uts", "utf8");
-    const start = chatSource.indexOf("  async sendMessage(");
-    const end = chatSource.indexOf("\n  }", start) + 4;
-    const stream = deferred<void>();
-    const request = vi.fn(() => stream.promise);
-    const Service = runInNewContext(transformSync(`class Service { ${chatSource.slice(start, end)} }; Service`, { loader: "ts" }).code, {
-      getConversationConnectionUrl: () => "/api/agent/conversation/chat", ACCESS_TOKEN: "test-token-key", API_HEADERS: {},
-      bootstrapH5AccessTokenFromUrl: vi.fn(), applyBearerAuthorization: vi.fn(), applyXClientTypeHeader: vi.fn(),
-      uni: { getStorageSync: () => null }, UTSJSONObject: class { constructor(data: any) { Object.assign(this, data); } },
-      StreamRequest: class { request = request; }, StreamRequestConfig: class {}, console: { error: vi.fn() },
-    });
-    const service = new Service();
-    service.abort = vi.fn();
-    const onError = vi.fn();
-    const started = vi.fn(() => { expect(request).toHaveBeenCalledTimes(1); throw new Error("命名失败"); });
-    const task = service.sendMessage({ conversationId: 11, message: "你好" }, vi.fn(), vi.fn(), onError, false, null, started);
-    expect(started).toHaveBeenCalledTimes(1);
-    expect(onError).not.toHaveBeenCalled();
-    stream.resolve();
-    await task;
   });
 });

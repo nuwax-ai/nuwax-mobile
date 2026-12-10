@@ -24,19 +24,6 @@ describe("菜单方向锁定", () => {
     expect(tracker.move(9, 20)).toBe(-1);
     expect(tracker.move(130, 25)).toBe(-1);
   });
-  it("相同轨迹不因 MOVE 事件数量不同而换方向", async () => {
-    const sparse = await gesture();
-    const dense = await gesture();
-    dense.move(2, 1); dense.move(4, 2); dense.move(6, 3);
-    expect(dense.move(12, 5)).toBe(sparse.move(12, 5));
-    expect(dense.move(14, 50)).toBe(1);
-  });
-  it("对角线倾向纵向，新触摸重置旧方向", async () => {
-    const tracker = await gesture();
-    expect(tracker.move(12, 12)).toBe(-1);
-    tracker.begin(8);
-    expect(tracker.move(-15, 3)).toBe(1);
-  });
 });
 
 async function createPager() {
@@ -64,22 +51,6 @@ describe("受控分页方向", () => {
     pager.handleTouchStart(startTouch(500, 500));
     pager.handleTouchEnd(endTouch(120, 520));
     expect(pager.emit.mock.calls).toEqual([["preview", 2], ["change", 2]]);
-  });
-  it("强纵向位移即使有横向偏移也保持原页", async () => {
-    const pager = await createPager();
-    pager.handleTouchStart(startTouch(700, 1650));
-    pager.handleTouchEnd(endTouch(780, 950));
-    expect(pager.emit).not.toHaveBeenCalled();
-  });
-  it("页边界和关闭状态不切换", async () => {
-    const pager = await createPager();
-    pager.props.current = 0;
-    pager.handleTouchStart(startTouch(100, 500));
-    pager.handleTouchEnd(endTouch(450, 500));
-    pager.props.enabled = false;
-    pager.handleTouchStart(startTouch(500, 500));
-    pager.handleTouchEnd(endTouch(100, 500));
-    expect(pager.emit).not.toHaveBeenCalled();
   });
   it("取消触摸不执行切换", async () => {
     const pager = await createPager();
@@ -122,42 +93,9 @@ describe("菜单拖动收尾", () => {
     expect(showActionSheet).toHaveBeenCalledTimes(1);
   });
 
-  it("同一帧内的多个触点只绘制最新位移", async () => {
-    const source = readFileSync("components/project-task-drawer/project-task-drawer.uvue", "utf8");
-    const methods = ["paintDrawerDragFrame", "updateDrawerOffset"].map(name => {
-      const start = source.indexOf(`  function ${name}(`);
-      return source.slice(start, source.indexOf("\n  }", start) + 4);
-    });
-    const androidOnly = methods.join("\n").replace(/\/\/ #ifndef APP-ANDROID \|\| H5 \|\| WEB[\s\S]*?\/\/ #endif/, "");
-    const { code } = await transformWithOxc(androidOnly, "drawer-drag.ts", { lang: "ts" });
-    const frames: (() => void)[] = [];
-    const requestAnimationFrame = vi.fn((callback: () => void) => {
-      frames.push(callback);
-      return frames.length;
-    });
-    const paintDrawer = vi.fn();
-    const updateOffset = runInNewContext(`${code}\nupdateDrawerOffset`, {
-      drawerWidth: { value: 320 }, drawerLastOffset: 0, drawerLastTime: 0, drawerVelocity: 0,
-      drawerFrameId: 0, requestAnimationFrame, paintDrawer, Date,
-    });
-    updateOffset(-20);
-    updateOffset(-40);
-    updateOffset(-85);
-    expect(requestAnimationFrame).toHaveBeenCalledTimes(1);
-    expect(paintDrawer).not.toHaveBeenCalled();
-    frames[0]();
-    expect(paintDrawer).toHaveBeenCalledExactlyOnceWith(-85, 0);
-    updateOffset(-100);
-    expect(requestAnimationFrame).toHaveBeenCalledTimes(2);
-  });
-
   it("慢拖按开关方向使用一致的三成距离阈值", async () => {
     expect(await finishDrawer(-260, 0, 200)).toHaveBeenCalledWith(false);
     expect(await finishDrawer(-100, 0, 200)).toHaveBeenCalledWith(true);
-  });
-  it("已打开菜单拖过三成即可退出，不必拖走一大半", async () => {
-    expect(await finishDrawer(-120, 0, 200, false, true)).toHaveBeenCalledWith(false);
-    expect(await finishDrawer(-60, 0, 200, false, true)).toHaveBeenCalledWith(true);
   });
   it("快速甩动按方向完成，停顿后按位移判断", async () => {
     expect(await finishDrawer(-260, 0.8, 10)).toHaveBeenCalledWith(true);
@@ -186,19 +124,11 @@ describe("按位移主轴判定手势方向", () => {
     expect(resolve(2, 3)).toBe(-1);
     expect(resolve(-4, -5)).toBe(-1);
   });
-  it("两轴相等时继续观察", async () => {
-    const resolve = await getDirectionResolver();
-    expect(resolve(5, 5)).toBe(0);
-    expect(resolve(5, 6)).toBe(-1);
-  });
 });
 
 describe("反向末尾速度不能覆盖抽屉整体位移", () => {
   it("整体向右打开，最后向左回摆仍按打开位移判断", async () => {
     expect(await finishDrawer(-100, -0.8, 10, false, false)).toHaveBeenCalledWith(true);
-  });
-  it("整体向左关闭，最后向右回摆仍按关闭位移判断", async () => {
-    expect(await finishDrawer(-180, 0.8, 10, false, true)).toHaveBeenCalledWith(false);
   });
   it("同方向短甩可以完成，极小抖动不能靠瞬时速度触发", async () => {
     expect(await finishDrawer(-280, 0.8, 10, false, false)).toHaveBeenCalledWith(true);

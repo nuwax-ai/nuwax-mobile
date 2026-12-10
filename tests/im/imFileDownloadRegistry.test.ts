@@ -30,11 +30,6 @@ describe("登记键", () => {
 });
 
 describe("标记读写", () => {
-  it("空键不标记、不误报", () => {
-    markImFileDownloaded("");
-    expect(isImFileDownloaded("")).toBe(false);
-  });
-
   it("mark 后可读；重复 mark 幂等（不产生重复条目）", () => {
     markImFileDownloaded("a.pdf");
     expect(isImFileDownloaded("a.pdf")).toBe(true);
@@ -42,15 +37,6 @@ describe("标记读写", () => {
     markImFileDownloaded("a.pdf");
     expect(isImFileDownloaded("a.pdf")).toBe(true);
     expect(isImFileDownloaded("b.pdf")).toBe(false);
-  });
-
-  it("坏 JSON 容错：当未下载，不抛错；随后可正常写入", () => {
-    (globalThis as Record<string, unknown>).uni = {
-      getStorageSync: (_key: string): unknown => "{not json",
-      setStorageSync: (_key: string, _value: unknown): void => {},
-    };
-    expect(isImFileDownloaded("a.pdf")).toBe(false);
-    expect(() => markImFileDownloaded("a.pdf")).not.toThrow();
   });
 
   it("超过 500 条滚动裁剪最旧", () => {

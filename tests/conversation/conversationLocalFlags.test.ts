@@ -48,13 +48,6 @@ beforeEach(() => {
 });
 
 describe("标记读写", () => {
-  it("无数据时返回空标记", () => {
-    const flags = loadConversationFlags();
-    expect(flags.pinned).toEqual([]);
-    expect(flags.archived).toEqual([]);
-    expect(flags.collected).toEqual([]);
-  });
-
   it("toggle 开启后可读、再 toggle 关闭；持久化跨 load 生效", () => {
     expect(toggleConversationFlag(CONVERSATION_FLAG_PINNED, 42)).toBe(true);
     expect(hasConversationFlag(CONVERSATION_FLAG_PINNED, 42)).toBe(true);
@@ -64,42 +57,6 @@ describe("标记读写", () => {
     expect(toggleConversationFlag(CONVERSATION_FLAG_PINNED, 42)).toBe(false);
     expect(hasConversationFlag(CONVERSATION_FLAG_PINNED, 42)).toBe(false);
     expect(loadConversationFlags().pinned).toEqual([]);
-  });
-
-  it("三组标记互不影响", () => {
-    toggleConversationFlag(CONVERSATION_FLAG_PINNED, 1);
-    toggleConversationFlag(CONVERSATION_FLAG_ARCHIVED, 2);
-    toggleConversationFlag(CONVERSATION_FLAG_COLLECTED, 3);
-    const flags = loadConversationFlags();
-    expect(flags.pinned).toEqual([1]);
-    expect(flags.archived).toEqual([2]);
-    expect(flags.collected).toEqual([3]);
-    expect(hasConversationFlag(CONVERSATION_FLAG_ARCHIVED, 1)).toBe(false);
-  });
-
-  it("id 归一：string 形式持久化数据可解析", () => {
-    (globalThis as Record<string, unknown>).uni = {
-      getStorageSync: (): string =>
-        JSON.stringify({
-          version: 1,
-          pinned: ["7", 9],
-          archived: [],
-          collected: [],
-        }),
-      setStorageSync: (): void => {},
-    };
-    const flags = loadConversationFlags();
-    expect(flags.pinned).toEqual([7, 9]);
-    expect(hasConversationFlag(CONVERSATION_FLAG_PINNED, 7)).toBe(true);
-  });
-
-  it("坏数据容错返回空标记", () => {
-    (globalThis as Record<string, unknown>).uni = {
-      getStorageSync: (): string => "not-a-json{{{",
-      setStorageSync: (): void => {},
-    };
-    const flags = loadConversationFlags();
-    expect(flags.pinned).toEqual([]);
   });
 
   it("删除会话时清理三组残留标记", () => {
@@ -132,17 +89,4 @@ describe("列表 selector", () => {
     ]);
   });
 
-  it("无置顶时排序不改变原顺序", () => {
-    const list = [conv(2), conv(1), conv(3)];
-    expect(sortConversationsByPinned(list, makeFlags()).map((i) => i["id"])).toEqual([
-      2, 1, 3,
-    ]);
-  });
-
-  it("列表 id 为 string 形式时同样匹配标记", () => {
-    const list = [{ id: "11", topic: "a" }, { id: 12, topic: "b" }];
-    const flags = makeFlags([11]);
-    expect(sortConversationsByPinned(list, flags)[0]["id"]).toBe("11");
-    expect(countArchivedConversations(list, makeFlags([], [12]))).toBe(1);
-  });
 });

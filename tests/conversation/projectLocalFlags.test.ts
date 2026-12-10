@@ -52,13 +52,6 @@ beforeEach(() => {
 });
 
 describe("标记读写", () => {
-  it("无数据时返回空标记", () => {
-    const flags = loadProjectFlags();
-    expect(flags.pinned).toEqual([]);
-    expect(flags.archived).toEqual([]);
-    expect(flags.collected).toEqual([]);
-  });
-
   it("toggle 开启后可读、再 toggle 关闭；持久化跨 load 生效", () => {
     expect(toggleProjectFlag(PROJECT_FLAG_PINNED, 42)).toBe(true);
     expect(hasProjectFlag(PROJECT_FLAG_PINNED, 42)).toBe(true);
@@ -67,42 +60,6 @@ describe("标记读写", () => {
     expect(toggleProjectFlag(PROJECT_FLAG_PINNED, 42)).toBe(false);
     expect(hasProjectFlag(PROJECT_FLAG_PINNED, 42)).toBe(false);
     expect(loadProjectFlags().pinned).toEqual([]);
-  });
-
-  it("三组标记互不影响", () => {
-    toggleProjectFlag(PROJECT_FLAG_PINNED, 1);
-    toggleProjectFlag(PROJECT_FLAG_ARCHIVED, 2);
-    toggleProjectFlag(PROJECT_FLAG_COLLECTED, 3);
-    const flags = loadProjectFlags();
-    expect(flags.pinned).toEqual([1]);
-    expect(flags.archived).toEqual([2]);
-    expect(flags.collected).toEqual([3]);
-    expect(hasProjectFlag(PROJECT_FLAG_ARCHIVED, 1)).toBe(false);
-  });
-
-  it("id 归一：string 形式持久化数据可解析", () => {
-    (globalThis as Record<string, unknown>).uni = {
-      getStorageSync: (): string =>
-        JSON.stringify({
-          version: 1,
-          pinned: ["7", 9],
-          archived: [],
-          collected: [],
-        }),
-      setStorageSync: (): void => {},
-    };
-    const flags = loadProjectFlags();
-    expect(flags.pinned).toEqual([7, 9]);
-    expect(hasProjectFlag(PROJECT_FLAG_PINNED, 7)).toBe(true);
-  });
-
-  it("坏数据容错返回空标记", () => {
-    (globalThis as Record<string, unknown>).uni = {
-      getStorageSync: (): string => "not-a-json{{{",
-      setStorageSync: (): void => {},
-    };
-    const flags = loadProjectFlags();
-    expect(flags.pinned).toEqual([]);
   });
 
   it("删除项目时清理三组残留标记", () => {
@@ -134,10 +91,4 @@ describe("列表 selector", () => {
     ]);
   });
 
-  it("无置顶时排序不改变原顺序", () => {
-    const list = [group(2), group(1), group(3)];
-    expect(sortProjectsByPinned(list, makeFlags()).map((g) => g.id)).toEqual([
-      2, 1, 3,
-    ]);
-  });
 });

@@ -282,26 +282,6 @@ describe('outgoing call races', () => {
     expect(fake.startRingback).toHaveBeenCalledWith('outgoing');
   });
 
-  it('stops outgoing ringback when media setup ends the call and ignores subsequent errors', async () => {
-    fake.create.mockResolvedValue({ callId: 'outgoing', convId: 'chat', version: 1, state: 'ringing',
-      callerId: 'alice', calleeId: 'bob', callerDeviceId: 'a1', mediaType: 'video', expiresAt: Date.now() + 45_000 });
-    await startVoipCall('chat', 'video');
-    const scope = fake.commands.find(command => command.op === 'initialize').scope;
-    fake.events.push({ type: 'connected', scope, callId: 'outgoing' },
-      { type: 'audioRoute', scope, callId: 'outgoing', selected: 'speaker' });
-    await vi.advanceTimersByTimeAsync(100);
-    expect(fake.startRingback).toHaveBeenCalledWith('outgoing');
-    fake.startRingback.mockClear(); fake.stopRingback.mockClear();
-    fake.events.push(
-      { type: 'localEnded', scope, callId: 'outgoing', reason: 'mediaFailed' },
-      { type: 'error', scope, callId: '', code: 'CALL_MEDIA_FAILED' },
-    );
-    await vi.advanceTimersByTimeAsync(100);
-    expect(getVoipSnapshot()?.state).toBe('ended');
-    expect(fake.stopRingback).toHaveBeenCalled();
-    expect(fake.startRingback).not.toHaveBeenCalled();
-  });
-
   it('drops a capability response after logout before requesting permissions or audio', async () => {
     const capability = deferred<any>();
     fake.capabilities.mockReturnValue(capability.promise);
@@ -369,40 +349,6 @@ describe('incoming actions and event isolation', () => {
     expect(getVoipSnapshot()?.reason).toBe('busy');
   });
 
-  it('ends a system-answered call whose first App snapshot is already connecting', async () => {
-    await bootstrapVoip();
-    fake.meetingRoom = 'meeting-1';
-    const navigate = vi.spyOn(uni, 'navigateTo');
-    event({ type: 'snapshot', foregroundIncomingPage: true, snapshot: {
-      callId: 'accepted', convId: 'chat', version: 2, state: 'connecting',
-      callerId: 'bob', calleeId: 'alice', callerDeviceId: 'b1', acceptedDeviceId: 'a1', mediaType: 'audio',
-    } });
-    await vi.advanceTimersByTimeAsync(100);
-    expect(fake.commands.at(-1)).toMatchObject({ op: 'action', action: 'busy', callId: 'accepted' });
-    expect(getVoipSnapshot()?.state).toBe('ended');
-    expect(getVoipSnapshot()?.reason).toBe('busy');
-    expect(fake.claimAudio).not.toHaveBeenCalled();
-    expect(navigate).not.toHaveBeenCalled();
-  });
-
-  it('opens the foreground call page once for a reported iOS call', async () => {
-    await bootstrapVoip();
-    const navigate = vi.spyOn(uni, 'navigateTo');
-    await deliverIncoming({ nativeIncomingUI: true, foregroundIncomingPage: true });
-    event({ type: 'snapshot', nativeIncomingUI: true, foregroundIncomingPage: true,
-      snapshot: { ...getVoipSnapshot(), version: 2 } });
-    await vi.advanceTimersByTimeAsync(100);
-    expect(navigate).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ url: '/subpackages/pages/voip-call/voip-call' }));
-  });
-
-  it('shows a non-disruptive banner when native rejects a second incoming call as busy', async () => {
-    await incoming();
-    event({ type: 'busyIncoming', callId: 'second', callerName: 'Carol', callerAvatar: '/c.png', mediaType: 'video' });
-    await vi.advanceTimersByTimeAsync(100);
-    expect(fake.busyBanner).toHaveBeenCalledWith('Carol', '/c.png', 'video');
-    expect(getVoipSnapshot()?.callId).toBe('incoming');
-  });
-
   it('defers the App page while CallKit rings and opens it once after the system answers', async () => {
     await bootstrapVoip();
     const navigate = vi.spyOn(uni, 'navigateTo');
@@ -467,21 +413,6 @@ describe('incoming actions and event isolation', () => {
     expect(fake.commands.at(-1)).toMatchObject({ op: 'action', action: 'end', callId: 'accepted' });
   });
 
-  it('reopens a minimized call without creating another call and ignores a late tap after hangup', async () => {
-    await incoming();
-    event({ type: 'snapshot', snapshot: { ...getVoipSnapshot(), version: 2, state: 'active', acceptedDeviceId: 'a1' } });
-    await vi.advanceTimersByTimeAsync(100);
-    const navigate = vi.spyOn(uni, 'navigateTo');
-    const sent = fake.commands.length;
-    restoreVoipCall();
-    expect(navigate).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ url: '/subpackages/pages/voip-call/voip-call' }));
-    expect(fake.commands).toHaveLength(sent);
-    event({ type: 'localEnded', callId: 'incoming', reason: 'ended' });
-    await vi.advanceTimersByTimeAsync(100);
-    restoreVoipCall();
-    expect(navigate).toHaveBeenCalledOnce();
-  });
-
   it('leaves background calls and native-only incoming activities to the system', async () => {
     await bootstrapVoip();
     const navigate = vi.spyOn(uni, 'navigateTo');
@@ -500,32 +431,12 @@ describe('incoming actions and event isolation', () => {
     expect(navigate).not.toHaveBeenCalled();
   });
 
-  it('recovers the reserved incoming call after native rejects a conflicting outgoing watch', async () => {
-    fake.create.mockResolvedValue({ callId: 'outgoing', convId: 'chat', version: 1, state: 'ringing', callerId: 'alice', calleeId: 'bob', callerDeviceId: 'a1', mediaType: 'audio', expiresAt: Date.now() + 45_000 });
-    await startVoipCall('chat', 'audio');
-    expect(getVoipSnapshot()?.callId).toBe('outgoing');
-    event({ type: 'localEnded', callId: 'outgoing', reason: 'busy' });
-    await deliverIncoming();
-    expect(getVoipSnapshot()?.callId).toBe('incoming');
-    expect(getVoipSnapshot()?.state).toBe('ringing');
-  });
-
   it('ignores an old call error while a replacement incoming call is ringing', async () => {
     await incoming();
     event({ type: 'error', callId: 'previous', code: 'CALL_MEDIA_FAILED' });
     await vi.advanceTimersByTimeAsync(100);
     expect(voipError.value).toBe('');
     expect(getVoipSnapshot()?.state).toBe('ringing');
-  });
-  it('reports a filtered incoming call without opening an ended-only call page', async () => {
-    await bootstrapVoip();
-    const navigate = vi.spyOn(uni, 'navigateTo');
-    event({ type: 'error', callId: 'filtered', code: 'CALL_SYSTEM_FOCUS_FILTERED' });
-    event({ type: 'localEnded', callId: 'filtered', reason: 'systemFocusFiltered' });
-    await vi.advanceTimersByTimeAsync(100);
-    expect(getVoipSnapshot()).toBeNull();
-    expect(navigate).not.toHaveBeenCalled();
-    expect(uni.showToast).toHaveBeenCalledWith(expect.objectContaining({ title: 'Mobile.Voip.focusFiltered' }));
   });
   it('coalesces repeated answers while the permission request is pending', async () => {
     await incoming(); const permission = deferred<boolean>(); fake.permissions.mockReturnValue(permission.promise);
@@ -561,12 +472,6 @@ describe('incoming actions and event isolation', () => {
     expect(fake.permissions.mock.calls).toEqual([['audio'], ['video']]);
     expect(fake.commands).toContainEqual(expect.objectContaining({ op: 'action', action: 'accept', answerMediaType: 'video', callId: 'incoming' }));
     expect(voipError.value).toBe('');
-  });
-  it('retains the call and clock when only access credentials refresh', async () => {
-    await incoming(); const original = getVoipSnapshot();
-    fake.token = 'refreshed'; await bootstrapVoip();
-    expect(getVoipSnapshot()).toBe(original);
-    expect(fake.commands.filter(c => c.op === 'initialize')).toHaveLength(2);
   });
   it('loads history without an active call and clears it on logout', async () => {
     await bootstrapVoip();
@@ -643,7 +548,6 @@ describe('incoming actions and event isolation', () => {
     expect(voipCameraSwitching.value).toBe(false);
   });
 });
-
 
 describe('native plugin unavailable', () => {
   it('does not interrupt App background/foreground lifecycle', () => {

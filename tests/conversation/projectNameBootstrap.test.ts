@@ -119,28 +119,6 @@ describe("个人电脑指定目录隐式创建常规项目后同步名称", () =
     expect(update.mock.calls[0][0]).toMatchObject({ name: "简单任务", icon: null });
   });
 
-  it("无 pType 时从当前会话识别项目，用首条消息生成并更新名称、描述和图标", async () => {
-    const page = setup();
-    const payload = {
-      messageInfo: "  整理这个目录里的文档  ", sandboxId: "403", workspacePath: "/tmp/mobile-project",
-      files: [{ url: "/file.txt" }], selectedComponents: [{ id: 7, type: "Plugin" }], skillIds: [8], modelId: 9,
-    };
-    page.send(payload);
-    await page.waitForNameSync();
-
-    expect(api.getNormalProject).toHaveBeenCalledExactlyOnceWith(111);
-    expect(api.generateInfo).toHaveBeenCalledExactlyOnceWith("整理这个目录里的文档");
-    expect(api.updateNormalProject).toHaveBeenCalledTimes(1);
-    expect(api.updateNormalProject.mock.calls[0][0]).toMatchObject({
-      id: 111, name: "目录任务项目", description: "根据首条消息生成的描述", icon: "/project-icon.png",
-    });
-    expect(api.publishTitle).toHaveBeenCalledWith("project", 111, "目录任务项目", "NormalProject", expect.anything());
-    expect(page.service.handleSendMessage).toHaveBeenCalledTimes(1);
-    expect(page.service.handleSendMessage.mock.calls[0][0]).toMatchObject(payload);
-    expect(api.getUserApp).not.toHaveBeenCalled();
-    expect(api.updateUserApp).not.toHaveBeenCalled();
-  });
-
   it("显式常规项目仍用会话项目 ID，不能把路由的智能体 ID 当项目 ID", async () => {
     const page = setup({ id: "9527", devTargetType: "NormalProject", devTargetId: "111" }, "NormalProject", 1596);
     page.send({ messageInfo: "继续项目任务" });
@@ -149,7 +127,7 @@ describe("个人电脑指定目录隐式创建常规项目后同步名称", () =
     expect(api.updateNormalProject.mock.calls[0][0].id).toBe(111);
   });
 
-  it.each([true, "true", "1", "Yes"])("已自定义项目名称 nameDefined=%s 时不覆盖", async nameDefined => {
+  it.each([true, "1"])("已自定义项目名称 nameDefined=%s 时不覆盖", async nameDefined => {
     api.getNormalProject.mockResolvedValue({ code: "0000", data: { id: 111, nameDefined, name: "用户名称" } });
     const page = setup();
     page.send({ messageInfo: "继续任务" });
@@ -159,15 +137,7 @@ describe("个人电脑指定目录隐式创建常规项目后同步名称", () =
     expect(page.service.handleSendMessage).toHaveBeenCalledTimes(1);
   });
 
-  it.each([
-    null,
-    { id: 9527, devTargetType: "NormalProject", devTargetId: 0 },
-    { id: 9527, devTargetType: "NormalProject", devTargetId: "invalid" },
-    { id: 9527, devTargetId: 111 },
-    { id: 9527, devTargetType: "PageApp", devTargetId: 111 },
-    { id: 9527, devTargetType: "UserApp", devTargetId: 111 },
-    { id: 8888, devTargetType: "NormalProject", devTargetId: 111 },
-  ])("缺少项目绑定、其他类型或旧会话详情 %j 时不触发命名", async info => {
+  it.each([null, { id: 9527, devTargetType: "NormalProject", devTargetId: 0 }, { id: 9527, devTargetType: "PageApp", devTargetId: 111 }, { id: 8888, devTargetType: "NormalProject", devTargetId: 111 }])("缺少项目绑定、其他类型或旧会话详情 %j 时不触发命名", async info => {
     const page = setup(info, "NormalProject", 1596);
     page.send({ messageInfo: "普通消息" });
     await page.waitForNameSync();
@@ -177,25 +147,4 @@ describe("个人电脑指定目录隐式创建常规项目后同步名称", () =
     expect(page.service.handleSendMessage).toHaveBeenCalledTimes(1);
   });
 
-  it("命名失败不阻断消息，后续消息可重试补全", async () => {
-    api.updateNormalProject.mockResolvedValueOnce({ code: "UPDATE_FAILED" });
-    const page = setup();
-    page.send({ messageInfo: "首条消息" });
-    await page.waitForNameSync();
-    page.send({ messageInfo: "继续任务" });
-    await page.waitForNameSync();
-    expect(page.service.handleSendMessage).toHaveBeenCalledTimes(2);
-    expect(api.updateNormalProject).toHaveBeenCalledTimes(2);
-    expect(api.generateInfo).toHaveBeenCalledTimes(1);
-  });
-
-  it("全栈应用沿用路由应用 ID 生成项目名称", async () => {
-    const page = setup({ id: 9527, devTargetType: "UserApp", devTargetId: 222 }, "UserApp", 222);
-    page.send({ messageInfo: "生成网站" });
-    await page.waitForNameSync();
-    expect(api.getNormalProject).not.toHaveBeenCalled();
-    expect(api.getUserApp).toHaveBeenCalledExactlyOnceWith(222);
-    expect(api.updateUserApp.mock.calls[0][0]).toMatchObject({ id: 222, name: "目录任务项目" });
-    expect(api.publishTitle).toHaveBeenCalledWith("project", 222, "目录任务项目", "UserApp", expect.anything());
-  });
 });

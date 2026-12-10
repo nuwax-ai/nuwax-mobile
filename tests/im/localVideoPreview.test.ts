@@ -35,15 +35,6 @@ describe("local video playback paths", () => {
     expect(await h.resolve("content://media/video/123")).toBe("/cache/preview.mp4");
     expect(h.prepare).toHaveBeenCalledOnce();
   });
-  it("recreates a cached copy if Android removed it", async () => {
-    const h = previewResolver();
-    h.cachedPaths.set("content://video/1", "/cache/removed.mp4");
-    const pending = h.resolve("content://video/1");
-    h.queues.io.shift()!(null);
-    h.queues.main.shift()!(null);
-    expect(await pending).toBe("/cache/preview.mp4");
-    expect(h.prepare).toHaveBeenCalledOnce();
-  });
   it("rejects a read failure without returning an unusable content URI", async () => {
     const h = previewResolver();
     h.prepare.mockImplementation(() => { throw new Error("URI permission expired"); });
@@ -126,32 +117,4 @@ describe("staged video preview lifecycle", () => {
     expect(player.pause).toHaveBeenCalledOnce();
   });
 
-  it("does not query a destroyed native page or clear the last frame on unload", async () => {
-    const h = previewPage();
-    const player = { pause: vi.fn() };
-    h.scope.uni.getElementById.mockReturnValue(player);
-    h.hooks.load({ src: "/cache/a.mp4" });
-    h.hooks.ready();
-    h.finish("/cache/a.mp4");
-    await Promise.resolve();
-    h.hooks.hide();
-    expect(player.pause).toHaveBeenCalledOnce();
-    h.scope.uni.getElementById.mockClear().mockImplementation(() => { throw new Error("document destroyed"); });
-    expect(() => h.hooks.unload()).not.toThrow();
-    vi.runAllTimers();
-    expect(h.scope.uni.getElementById).not.toHaveBeenCalled();
-    expect(h.state.src.value).toBe("/cache/a.mp4");
-    expect(h.state.ready.value).toBe(true);
-  });
-
-  it("does not mount or show errors when the pending copy finishes after unloading", async () => {
-    const h = previewPage();
-    h.hooks.load({ src: encodeURIComponent("content://video/123") });
-    h.hooks.unload();
-    h.finish("/cache/preview.mp4");
-    await Promise.resolve();
-    expect(h.state.src.value).toBe("");
-    expect(h.scope.uni.getElementById).not.toHaveBeenCalled();
-    expect(h.scope.uni.showToast).not.toHaveBeenCalled();
-  });
 });

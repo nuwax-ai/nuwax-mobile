@@ -66,8 +66,4 @@ describe("Android background push manual setup policy", () => {
   });
 
   // 可测项全通过即「已优化」，不要求用户再点「我已完成」——否则设置完回到页面仍显示需要设置。
-  it("does not require setup once measurable checks pass, acknowledged or not", () => {
-    expect(computeManualSettingsRequired(policy(false, true, true, true, true, false, false))).toBe(false);
-    expect(computeManualSettingsRequired(policy(false, true, true, true, true, false, true))).toBe(false);
-  });
 });

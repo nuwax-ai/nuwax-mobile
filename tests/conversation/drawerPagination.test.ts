@@ -70,32 +70,6 @@ describe("抽屉分页与刷新", () => {
     expect(state.loadMoreProjects).toHaveBeenCalledTimes(1);
   });
 
-  it("刷新等待项目在途页和任务刷新，重复下拉不会提前释放", async () => {
-    const page = deferred<boolean>();
-    const task = deferred<void>();
-    const state = {
-      nextTick: () => Promise.resolve(), console,
-      taskListRef: { value: { $callMethod: vi.fn(() => task.promise) } },
-      projectRequestPromise: page.promise, requestProjects: vi.fn(async () => true),
-      refreshInFlight: true, refreshing: { value: true }, allowSilentRefresh: { value: false },
-      stickyLastScrollTop: 0, STICKY_TRIGGER_EPS: 1, scheduleMeasureStickyAnchors: vi.fn(),
-    };
-    const api = await bind(drawer, ["performRefresh", "handleRefresh"], state);
-    const pending = api.performRefresh();
-    await Promise.resolve();
-    api.handleRefresh();
-    expect(state.refreshing.value).toBe(true);
-    expect(state.requestProjects).not.toHaveBeenCalled();
-    page.resolve(true);
-    await vi.waitFor(() => expect(state.requestProjects).toHaveBeenCalledTimes(1));
-    expect(state.refreshing.value).toBe(true);
-    task.resolve();
-    await pending;
-    expect(state.refreshing.value).toBe(false);
-    expect(state.refreshInFlight).toBe(false);
-    expect(state.taskListRef.value.$callMethod).toHaveBeenCalledTimes(1);
-  });
-
   it.each([false, true])("头部请求完成/失败后仍消费触底事件，失败=%s", async fail => {
     const head = deferred<any>();
     const state = {

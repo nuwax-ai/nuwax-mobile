@@ -225,6 +225,7 @@ it("shows a terminal picture failure and retries only the clicked attachment", a
   const attachment = Object.assign(new ImMsgAtt(), { url: "https://example.com/attachment.png" });
   row.imageAtts.push(attachment);
   const ref = <T>(value: T) => ({ value });
+  const pressure = ref(false);
   const Media = loadUtsClass("pages/message/components/chat-view-runtime/chat-media.uts", "ChatMedia", {
     ref, ChatAudioPlayback: class {}, chatVideoFullscreen: ref(false),
     createImWorkSampler: () => () => {},
@@ -235,7 +236,7 @@ it("shows a terminal picture failure and retries only the clicked attachment", a
     presentation: { isMine: () => false },
     timeline: {
       messages: ref([row]), chatRowIndices: new Map([[row.msgId, 0]]), chatRenderWindow: ref({ start: 0, end: 1 }),
-      chatRenderProtected: ref(false), chatRowBindingOf: () => 1,
+      chatRenderProtected: pressure, chatRowBindingOf: () => 1,
       chatScrolling: ref(false), historyDiagnostics: { listInstance: "test" },
     },
   });
@@ -245,6 +246,7 @@ it("shows a terminal picture failure and retries only the clicked attachment", a
   media.handleAttImageRenderError(row, attachment);
   expect(attachment.imageFailed).toBe(true);
   expect(attachment.loaded).toBe(true);
+  pressure.value = true;
   media.retryChatPicture(row, attachment);
   expect(attachment.imageFailed).toBe(false);
   expect(attachment.loaded).toBe(false);

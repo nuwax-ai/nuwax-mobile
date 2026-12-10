@@ -1,0 +1,513 @@
+<template>
+  <!--
+    头像选择底部弹窗（登录引导第一页 / 第二页选助理头像共用）：
+    - 内置头像来自 static/images/bot-avatars + avatars.json（文件、名称、人物/动物分组）
+    - 选中内置头像：通知调用方（kind=builtin），由调用方在保存时上传换 URL
+    - 「上传」：走个人设置页同款 chooseImage + /api uploadFile，成功直接回传 URL（kind=upload）
+    - 弹窗内不做提交；点选即回传并关闭
+  -->
+  <uni-modal-popup
+    ref="popupRef"
+    position="bottom"
+    height="88%"
+    :show-header="false"
+    :show-close-btn="false"
+    :body-scroll="false"
+    round
+    :z-index="10100"
+    :enable-swipe-close="false"
+    overlay-style="background-color: rgba(0, 0, 0, 0.45);"
+    @update-visible="handleUpdateVisible"
+  >
+    <view class="avatar-sheet">
+      <view class="avatar-sheet__head">
+        <view class="avatar-sheet__upload" @tap="handleUpload">
+          <svg-icon name="icon-a-Arrowup" size="16" unit="px" color="#5b5bd6" />
+          <text class="avatar-sheet__upload-text">{{ t("Mobile.LoginGuide.avatarUpload") }}</text>
+        </view>
+        <text class="avatar-sheet__title">{{ titleText }}</text>
+        <view class="avatar-sheet__close" @tap="handleClose">
+          <svg-icon name="icon-X" size="18" unit="px" color="#9a9aa2" />
+        </view>
+      </view>
+
+      <view class="avatar-sheet__tabs">
+        <view
+          class="avatar-sheet__tab"
+          :class="{ 'avatar-sheet__tab--on': activeGroup == 'people' }"
+          @tap="switchGroup('people')"
+        >
+          <text class="avatar-sheet__tab-text" :class="{ 'avatar-sheet__tab-text--on': activeGroup == 'people' }">{{ t("Mobile.LoginGuide.avatarPeople") }}</text>
+        </view>
+        <view
+          class="avatar-sheet__tab"
+          :class="{ 'avatar-sheet__tab--on': activeGroup == 'animal' }"
+          @tap="switchGroup('animal')"
+        >
+          <text class="avatar-sheet__tab-text" :class="{ 'avatar-sheet__tab-text--on': activeGroup == 'animal' }">{{ t("Mobile.LoginGuide.avatarAnimal") }}</text>
+        </view>
+      </view>
+
+      <scroll-view class="avatar-sheet__scroll" direction="vertical" :show-scrollbar="false">
+        <view class="avatar-grid">
+          <view
+            v-for="item in visibleItems"
+            :key="item.file"
+            class="avatar-cell"
+            @tap="handlePick(item)"
+          >
+            <view class="avatar-cell__ring" :class="{ 'avatar-cell__ring--on': isSelected(item) }">
+              <image class="avatar-cell__img" :src="item.localPath" mode="aspectFill" />
+              <view v-if="isSelected(item)" class="avatar-cell__check">
+                <svg-icon name="icon-Check" size="12" unit="px" color="#ffffff" />
+              </view>
+            </view>
+            <text class="avatar-cell__name" :class="{ 'avatar-cell__name--on': isSelected(item) }">{{ item.name }}</text>
+          </view>
+        </view>
+        <view class="avatar-sheet__safe"></view>
+      </scroll-view>
+    </view>
+  </uni-modal-popup>
+</template>
+
+<script setup lang="uts">
+  import { computed, ref, watch, type ComponentPublicInstance } from "vue";
+  import UniModalPopup from "@/components/uni-modal-popup/uni-modal-popup.uvue";
+  import { SUCCESS_CODE } from "@/constants/codes.constants";
+  import { emptyI18nParams, t as translateFn } from "@/utils/i18n";
+  import { apiResCode, apiResData } from "@/utils/apiResponse";
+  import { getUploadFileAction } from "@/constants/common.constants";
+  import { ACCESS_TOKEN } from "@/constants/home.constants";
+  import { applyBearerAuthorization } from "@/utils/authSession";
+  import { applyXClientTypeHeader } from "@/utils/appWebViewDetect";
+  // Android / 鸿蒙不支持 JSON import（同 lime-icon 的处理），走运行时 readFile
+  // #ifndef APP-ANDROID || APP-HARMONY
+  import avatarCatalogJson from "@/static/images/bot-avatars/avatars.json";
+  // #endif
+
+  const t = (key: string): string => translateFn(key, emptyI18nParams(), "");
+
+  /** 内置头像条目（avatars.json 的 file/name/group + 静态路径）。 */
+  class AvatarEntry {
+    file: string = "";
+    name: string = "";
+    group: string = "";
+    localPath: string = "";
+  }
+
+  const props = defineProps<{
+    visible: boolean;
+    /** 当前选中的内置头像文件名（上传得到的远程头像不在此列，弹窗不显示勾选） */
+    selectedFile: string;
+    /** 弹窗标题，缺省「选择头像」 */
+    title?: string;
+  }>();
+
+  const emit = defineEmits<{
+    (e: "close"): void;
+    /** 选中内置头像：{ kind: 'builtin', file, name }；上传成功：{ kind: 'upload', url } */
+    (e: "select", payload: UTSJSONObject): void;
+  }>();
+
+  const popupRef = ref<any | null>(null);
+  const activeGroup = ref<string>("people");
+
+  /** 解析 avatars.json：分组、文件、名称；静态路径统一在这里拼，页面不关心资源布局。 */
+  function parseCatalog(raw: any): AvatarEntry[] {
+    const list: AvatarEntry[] = [] as AvatarEntry[];
+    if (raw == null || !Array.isArray(raw)) {
+      return list;
+    }
+    const items = raw as any[];
+    for (let i = 0; i < items.length; i++) {
+      const itemRaw = items[i];
+      if (itemRaw == null) {
+        continue;
+      }
+      const item = itemRaw as UTSJSONObject;
+      const entry = new AvatarEntry();
+      entry.file = item["file"] != null ? `${item["file"]}` : "";
+      entry.name = item["name"] != null ? `${item["name"]}` : "";
+      entry.group = item["group"] != null ? `${item["group"]}` : "";
+      entry.localPath = `/static/images/bot-avatars/${entry.file}`;
+      if (entry.file.length > 0) {
+        list.push(entry);
+      }
+    }
+    return list;
+  }
+
+  const catalog = ref<AvatarEntry[]>([] as AvatarEntry[]);
+
+  // 非 Android / 鸿蒙：编译期直接拿到 JSON 内容
+  // #ifndef APP-ANDROID || APP-HARMONY
+  catalog.value = parseCatalog(avatarCatalogJson);
+  // #endif
+
+  // Android / 鸿蒙：static 资源不进 JS 包，运行时读文件（路径写法同 lime-icon）
+  // #ifdef APP-ANDROID || APP-HARMONY
+  uni.getFileSystemManager().readFile({
+    // #ifdef APP-HARMONY
+    filePath: "/static/images/bot-avatars/avatars.json",
+    // #endif
+    // #ifndef APP-HARMONY
+    filePath: "static/images/bot-avatars/avatars.json",
+    // #endif
+    encoding: "utf-8",
+    success: (res) => {
+      try {
+        catalog.value = parseCatalog(JSON.parse(res.data as string));
+      } catch (error) {
+        console.error("[AvatarPickerSheet] parse avatars.json failed");
+      }
+    },
+    fail: (_err) => {
+      console.error("[AvatarPickerSheet] read avatars.json failed");
+    },
+  } as ReadFileOptions);
+  // #endif
+
+  const visibleItems = computed((): AvatarEntry[] => {
+    const all = catalog.value;
+    const group = activeGroup.value;
+    const out: AvatarEntry[] = [] as AvatarEntry[];
+    for (let i = 0; i < all.length; i++) {
+      if (all[i].group == group) {
+        out.push(all[i]);
+      }
+    }
+    return out;
+  });
+
+  const titleText = computed((): string => {
+    const custom = props.title;
+    return custom != null && custom.length > 0 ? custom : t("Mobile.LoginGuide.avatarSheetTitle");
+  });
+
+  function isSelected(item: AvatarEntry): boolean {
+    const sel = props.selectedFile;
+    return sel != null && sel.length > 0 && item.file == sel;
+  }
+
+  // ===== 弹层显隐（同 radio-list-drawer：Android 用 $callMethod 避免 ref 强转） =====
+
+  function callPopupMethod(methodName: string): void {
+    const refVal = popupRef.value as any | null;
+    if (refVal == null) {
+      return;
+    }
+    try {
+      const proxy = refVal as ComponentPublicInstance;
+      proxy.$callMethod(methodName);
+    } catch (_e) {
+      // ignore
+    }
+  }
+
+  watch(
+    (): boolean => props.visible,
+    (newVal: boolean): void => {
+      if (newVal) {
+        callPopupMethod("open");
+      } else {
+        callPopupMethod("close");
+      }
+    },
+  );
+
+  function handleUpdateVisible(val: boolean): void {
+    if (val != true) {
+      emit("close");
+    }
+  }
+
+  function handleClose(): void {
+    emit("close");
+  }
+
+  function switchGroup(group: string): void {
+    if (activeGroup.value == group) return;
+    activeGroup.value = group;
+  }
+
+  // ===== 选择内置头像 =====
+
+  function handlePick(item: AvatarEntry): void {
+    const payload = new UTSJSONObject();
+    payload["kind"] = "builtin";
+    payload["file"] = item.file;
+    payload["name"] = item.name;
+    emit("select", payload);
+    emit("close");
+  }
+
+  // ===== 上传头像（同个人设置页：chooseImage → uploadFile → URL） =====
+
+  const isUploading = ref<boolean>(false);
+
+  function isAvatarImage(type: string, fileName: string): boolean {
+    if (type == "image/jpeg" || type == "image/jpg" || type == "image/png" || type == "image/svg+xml") return true;
+    const lowerName = fileName.toLowerCase().split("?")[0];
+    return lowerName.endsWith(".jpg") || lowerName.endsWith(".jpeg") || lowerName.endsWith(".png") || lowerName.endsWith(".svg");
+  }
+
+  function uploadAvatarFile(filePath: string): Promise<string> {
+    const header = new UTSJSONObject();
+    const token = uni.getStorageSync(ACCESS_TOKEN);
+    applyBearerAuthorization(header, token != null ? `${token}` : null);
+    applyXClientTypeHeader(header);
+
+    return new Promise<string>((resolve, reject) => {
+      uni.uploadFile({
+        url: getUploadFileAction(),
+        filePath,
+        name: "file",
+        header,
+        formData: { type: "tmp" },
+        success: (res) => {
+          try {
+            const response = JSON.parse(res.data) as UTSJSONObject;
+            if (apiResCode(response) != SUCCESS_CODE) {
+              reject(new Error(t("Mobile.Error.avatarUploadFailed")));
+              return;
+            }
+            const data = apiResData<any>(response);
+            if (data == null) {
+              reject(new Error(t("Mobile.Error.avatarUrlMissing")));
+              return;
+            }
+            const urlValue = (data as UTSJSONObject)["url"];
+            const url = urlValue != null ? `${urlValue}` : "";
+            if (url.length == 0) {
+              reject(new Error(t("Mobile.Error.avatarUrlMissing")));
+              return;
+            }
+            resolve(url);
+          } catch (error) {
+            reject(error);
+          }
+        },
+        fail: (error) => reject(error),
+      });
+    });
+  }
+
+  function handleUpload(): void {
+    if (isUploading.value) return;
+    uni.chooseImage({
+      count: 1,
+      sizeType: ["compressed"],
+      sourceType: ["album", "camera"],
+      success: (res) => {
+        const file = res.tempFiles.length > 0 ? res.tempFiles[0] : null;
+        if (file == null) return;
+        const fileType = file.type != null ? `${file.type}`.toLowerCase() : "";
+        const fileName = file.name != null && file.name.length > 0 ? file.name : file.path;
+        if (!isAvatarImage(fileType, fileName)) {
+          uni.showToast({ title: t("Mobile.Profile.avatarInvalidType"), icon: "none" });
+          return;
+        }
+        if (file.size >= 2 * 1024 * 1024) {
+          uni.showToast({ title: t("Mobile.Profile.avatarTooLarge"), icon: "none" });
+          return;
+        }
+        isUploading.value = true;
+        uni.showLoading({ title: t("Mobile.Common.loading") });
+        uploadAvatarFile(file.path)
+          .then((url: string): void => {
+            const payload = new UTSJSONObject();
+            payload["kind"] = "upload";
+            payload["url"] = url;
+            payload["name"] = "";
+            payload["file"] = "";
+            emit("select", payload);
+            emit("close");
+          })
+          .catch((_e: any | null): void => {
+            console.error("[AvatarPickerSheet] avatar upload failed");
+            uni.showToast({ title: t("Mobile.Profile.avatarUploadFailed"), icon: "none" });
+          })
+          .finally((): void => {
+            uni.hideLoading();
+            isUploading.value = false;
+          });
+      },
+    });
+  }
+</script>
+
+<style lang="scss" scoped>
+  .avatar-sheet {
+    width: 100%;
+    height: 100%;
+    background-color: #ffffff;
+    border-radius: 16px 16px 0 0;
+    display: flex;
+    flex-direction: column;
+    box-sizing: border-box;
+  }
+
+  .avatar-sheet__head {
+    position: relative;
+    height: 56px;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+
+  .avatar-sheet__upload {
+    position: absolute;
+    left: 20px;
+    top: 0;
+    height: 56px;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .avatar-sheet__upload-text {
+    margin-left: 2px;
+    font-size: 15px;
+    line-height: 21px;
+    color: #5b5bd6;
+  }
+
+  .avatar-sheet__title {
+    font-size: 17px;
+    line-height: 24px;
+    font-weight: 600;
+    color: #111111;
+  }
+
+  .avatar-sheet__close {
+    position: absolute;
+    right: 16px;
+    top: 0;
+    height: 56px;
+    width: 32px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .avatar-sheet__tabs {
+    margin: 4px 16px 0;
+    height: 44px;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    background-color: #f4f4f7;
+    border-radius: 12px;
+    padding: 4px;
+    box-sizing: border-box;
+    flex-shrink: 0;
+  }
+
+  .avatar-sheet__tab {
+    flex: 1;
+    height: 36px;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+    border-radius: 9px;
+  }
+
+  .avatar-sheet__tab--on {
+    background-color: #ffffff;
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.06);
+  }
+
+  .avatar-sheet__tab-text {
+    font-size: 15px;
+    line-height: 21px;
+    color: #8a8a93;
+  }
+
+  .avatar-sheet__tab-text--on {
+    color: #111111;
+    font-weight: 600;
+  }
+
+  .avatar-sheet__scroll {
+    flex: 1;
+    min-height: 0;
+    margin-top: 8px;
+  }
+
+  .avatar-grid {
+    display: flex;
+    flex-direction: row;
+    flex-wrap: wrap;
+    padding: 0 8px;
+  }
+
+  .avatar-cell {
+    width: 25%;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    padding: 10px 0;
+    box-sizing: border-box;
+  }
+
+  .avatar-cell__ring {
+    width: 64px;
+    height: 64px;
+    border-radius: 50%;
+    border-width: 2px;
+    border-style: solid;
+    border-color: transparent;
+    padding: 2px;
+    box-sizing: border-box;
+    position: relative;
+  }
+
+  .avatar-cell__ring--on {
+    border-color: #5147ff;
+  }
+
+  .avatar-cell__img {
+    width: 100%;
+    height: 100%;
+    border-radius: 50%;
+  }
+
+  .avatar-cell__check {
+    position: absolute;
+    right: -4px;
+    bottom: -2px;
+    width: 20px;
+    height: 20px;
+    border-radius: 50%;
+    background-color: #5147ff;
+    border-width: 2px;
+    border-style: solid;
+    border-color: #ffffff;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    box-sizing: border-box;
+  }
+
+  .avatar-cell__name {
+    margin-top: 6px;
+    font-size: 12px;
+    line-height: 17px;
+    color: #6b6b74;
+  }
+
+  .avatar-cell__name--on {
+    color: #5147ff;
+  }
+
+  .avatar-sheet__safe {
+    height: 12px;
+    /* #ifdef H5 || MP-WEIXIN */
+    height: calc(12px + env(safe-area-inset-bottom));
+    /* #endif */
+  }
+</style>

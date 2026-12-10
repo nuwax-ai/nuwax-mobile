@@ -30,6 +30,15 @@ describe('actual IM backend adapter', () => {
     expect((await createImVoipCall(conv, 'video', 'c1')).calleeAvatar).toBe('/api/f/profile.png');
     expect((await createImVoipCall(conv, 'audio', 'c2')).calleeAvatar).toBe('/api/f/contact.png');
   });
+  it('uses the contact remark as the outbound call display name', async () => {
+    f.contacts.mockResolvedValue({ code: '0000', data: { items: [{ userId: peer, subjectType: 1, remark: '我的备注' }] } });
+    expect(await imVoipCapabilities(conv)).toMatchObject({ peerName: '我的备注' });
+    expect(await createImVoipCall(conv, 'audio', 'c1')).toMatchObject({ calleeDisplayName: '我的备注' });
+  });
+  it('falls back to the conversation peer name when the contact remark is empty', async () => {
+    f.contacts.mockResolvedValue({ code: '0000', data: { items: [{ userId: peer, subjectType: 1, remark: '  ' }] } });
+    expect(await imVoipCapabilities(conv)).toMatchObject({ peerName: 'Peer' });
+  });
   it.each([2, 4])('does not enable group/space conversations (%s)', async convType => {
     f.detail.mockResolvedValue({ code: '0000', data: { convType, peerUserId: peer } });
     expect((await imVoipCapabilities(conv)).enabled).toBe(false);

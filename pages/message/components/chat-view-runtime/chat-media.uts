@@ -7,12 +7,19 @@ import { ChatAudioPlayback } from "../chat-view-model/audio-playback";
 import { AudioFile, AudioUploader } from "@/servers/audioUploader";
 import { buildAuthProtectedFileHeaders, downloadAuthProtectedFileToTemp, fetchAuthProtectedFileAkUrl, fetchAuthProtectedFileDisplayUrl, isAuthProtectedFileUrl, releaseDisplayImageUrl, resolveAuthProtectedFileFetchUrl } from "@/utils/authProtectedFileUrl";
 import { isRemoteSvgUrl, resolveDisplayImageUrl } from "@/utils/remoteSvgImage";
+import { IMAGE_AVATAR_WIDTH, IMAGE_CHAT_WIDTH, imageWidthVariant } from "@/utils/im/imageWidthVariant";
 // #ifdef APP-HARMONY
 import { ChatThumbnailCache } from "@/utils/im/chatThumbnailCache";
 import { prepareChatImageThumbnail, releaseChatImageThumbnail } from "@/utils/im/chatImageThumbnail";
 // #endif
 import { t as translateFn } from "@/utils/i18n";
 import { chatVideoFullscreen, confirmChatVideoFullscreen, isChatVideoPlaying, setChatVideoPlaying, updateChatVideoProgress } from "@/utils/chatVideoControl.uts";
+// #ifdef APP
+import { lookupLocalMediaFile, resolveLocalMediaFile } from "@/utils/im/localMediaCache";
+import { localMediaResourceKey } from "@/utils/im/localMediaIndex";
+import { getImSessionStamp } from "@/utils/im/imSessionScope";
+import { getApiBaseUrl } from "@/constants/config";
+// #endif
 // #ifdef APP-ANDROID
 import { confirmAndroidChatVideoControls } from "@/utils/androidChatVideoLayout.uts";
 // #endif
@@ -91,8 +98,8 @@ export class ChatMedia {
 
   // #ifdef APP-HARMONY
   private readonly chatThumbnails = new ChatThumbnailCache();
-  private readonly CHAT_ATTACHMENT_THUMBNAIL_EDGE = 448;
-  private readonly CHAT_AVATAR_THUMBNAIL_EDGE = 192;
+  private readonly CHAT_ATTACHMENT_THUMBNAIL_EDGE = IMAGE_CHAT_WIDTH;
+  private readonly CHAT_AVATAR_THUMBNAIL_EDGE = IMAGE_AVATAR_WIDTH;
   private readonly CHAT_THUMBNAIL_MAX_ENTRIES = 48;
   private readonly CHAT_THUMBNAIL_MAX_BYTES = 24 * 1024 * 1024;
   private chatThumbnailTrimTimer = 0;
@@ -102,7 +109,6 @@ export class ChatMedia {
 
   private resolveChatThumbnail(url: string, edge: number, retry: number = 0, resolveSource: (() => Promise<string>) | null = null,
     userInitiated: boolean = false): Promise<string> {
-    if (this.view.timeline.chatRenderProtected.value && !userInitiated) return Promise.resolve("");
     const key = retry == 0 ? `${edge}:${url}` : `${edge}:retry-${retry}:${url}`;
     if (!this.chatThumbnails.canResolve(key, edge, this.CHAT_THUMBNAIL_MAX_ENTRIES, this.CHAT_THUMBNAIL_MAX_BYTES)) {
       this.trimChatThumbnailCache(1, edge * edge * 4);
@@ -224,7 +230,7 @@ export class ChatMedia {
     //（resolved == url，仅受保护地址此语义成立）即本轮失败。
     if (isAuthProtectedFileUrl(url)) {
       for (let attempt = 1; attempt <= this.HARMONY_IMG_RESOLVE_MAX_ATTEMPTS; attempt++) {
-        const resolved = await resolveDisplayImageUrl(url, size, size);
+        const resolved = await resolveDisplayImageUrl(url, size, size, "image", this.view.session.convId.value);
         if (resolved != url) {
           return resolved;
         }
@@ -239,7 +245,7 @@ export class ChatMedia {
       return url;
     }
     // #endif
-    return await resolveDisplayImageUrl(url, size, size);
+    return await resolveDisplayImageUrl(url, size, size, "image", this.view.session.convId.value);
   }
 
   async resolveChatImage(url: string, size: number, allowAk: boolean = true): Promise<string> {
@@ -341,10 +347,15 @@ export class ChatMedia {
   // App 端：页面内 downloadFile 薄封装（与 fetchAuthProtectedFileDisplayUrl 同鉴权头），
   // 额外拿 DownloadTask.onProgressUpdate 驱动占位卡百分比
   private readonly chatVideoDownloads = new Set<() => void>();
+  private readonly chatVideoCacheAttempts = new Set<string>();
+  private chatVideoCacheBusy = false;
+  private chatVideoCacheGeneration = 0;
 
   private fetchChatVideoProtectedUrl(
     url: string,
     onProgress: ((percent: number) => void) | null,
+    maxBytes: number = 0,
+    signed: boolean = false,
   ): Promise<string> {
     return new Promise<string>((resolve, reject) => {
       if (!this.view.session.isChatCurrent()) {
@@ -352,11 +363,16 @@ export class ChatMedia {
         return;
       }
       const fetchUrl = resolveAuthProtectedFileFetchUrl(url);
+      const logUrl = signed ? "[signed video]" : fetchUrl;
       let download: DownloadTask | null = null;
       let completed = false;
+      let timeout = 0;
+      const stamp = getImSessionStamp();
       const cancel = (): void => {
         if (completed) return;
         completed = true;
+        if (timeout != 0) clearTimeout(timeout);
+        this.chatVideoDownloads.delete(cancel);
         // Native abort may not invoke fail during page destruction, so settle the page-owned promise here.
         reject(new Error(CHAT_VIDEO_CLOSED_REASON));
         const pending = download;
@@ -366,32 +382,68 @@ export class ChatMedia {
       };
       const task = uni.downloadFile({
         url: fetchUrl,
-        header: buildAuthProtectedFileHeaders(),
+        header: signed ? {} as UTSJSONObject : buildAuthProtectedFileHeaders(),
         success: (res) => {
+          if (completed) return;
           const tempPath = res.tempFilePath;
           if (res.statusCode == 200 && tempPath != null && tempPath.length > 0) {
             resolve(tempPath);
             return;
           }
-          console.error(`[ChatVideo] downloadFile statusCode=${res.statusCode} url=${fetchUrl}`);
+          console.error(`[ChatVideo] downloadFile statusCode=${res.statusCode} url=${logUrl}`);
           reject(new Error(translateFn("Mobile.Error.downloadStatus", objectI18nParams({ status: res.statusCode }), "")));
         },
         fail: (err) => {
-          if (this.view.session.isChatCurrent()) console.error(`[ChatVideo] downloadFile fail url=${fetchUrl}`, err);
+          if (completed) return;
+          if (this.view.session.isChatCurrent()) console.error(`[ChatVideo] downloadFile fail url=${logUrl}`, err);
           reject(new Error(err.errMsg != null ? err.errMsg : "download fail"));
         },
         complete: () => {
           completed = true;
+          if (timeout != 0) clearTimeout(timeout);
           this.chatVideoDownloads.delete(cancel);
         },
       });
       download = task;
       if (!completed) this.chatVideoDownloads.add(cancel);
+      if (!completed && maxBytes > 0) timeout = setTimeout(cancel, 120000);
       task.onProgressUpdate((res) => {
+        if (maxBytes > 0 && (res.totalBytesWritten > maxBytes || res.totalBytesExpectedToWrite > maxBytes ||
+            stamp != getImSessionStamp() || !this.view.session.isChatCurrent())) {
+          cancel();
+          return;
+        }
         if (this.view.session.isChatCurrent() && onProgress != null) {
           onProgress(res.progress);
         }
       });
+    });
+  }
+
+  /** Only cache a user-started, known-size video; playback never waits for this work. */
+  private cacheChatVideoAfterPlay(row: ImMsgRow): void {
+    const url = row.videoUrl;
+    const limit = 64 * 1024 * 1024;
+    if (this.chatVideoCacheBusy || this.chatVideoCacheAttempts.has(url) || row.videoSize <= 0 ||
+        row.videoSize > limit || !this.view.session.isChatCurrent() ||
+        localMediaResourceKey(url, getApiBaseUrl()).length == 0) return;
+    const stamp = getImSessionStamp();
+    const generation = this.chatVideoCacheGeneration;
+    const conversation = this.view.session.convId.value;
+    this.chatVideoCacheAttempts.add(url);
+    this.chatVideoCacheBusy = true;
+    resolveLocalMediaFile(url, "video", conversation, async (): Promise<string> => {
+      if (stamp != getImSessionStamp() || generation != this.chatVideoCacheGeneration || !this.view.session.isChatCurrent()) {
+        return "";
+      }
+      // Never forward Bearer across the proxy's 302 to S3 (Harmony rejects it with HTTP 400).
+      const signedUrl = await fetchAuthProtectedFileAkUrl(url, true);
+      if (stamp != getImSessionStamp() || generation != this.chatVideoCacheGeneration || !this.view.session.isChatCurrent()) {
+        return "";
+      }
+      return await this.fetchChatVideoProtectedUrl(signedUrl, null, limit, true);
+    }).catch((_error): string => "").finally((): void => {
+      if (generation == this.chatVideoCacheGeneration) this.chatVideoCacheBusy = false;
     });
   }
 
@@ -433,6 +485,12 @@ export class ChatMedia {
     onProgress: ((percent: number) => void) | null,
     allowAk: boolean = true,
   ): Promise<string> {
+    // #ifdef APP
+    const stamp = getImSessionStamp();
+    const local = allowAk ? await lookupLocalMediaFile(url, "video", this.view.session.convId.value) : "";
+    if (stamp != getImSessionStamp() || !this.view.session.isChatCurrent()) return "";
+    if (local.length > 0) return local;
+    // #endif
     if (isAuthProtectedFileUrl(url) != true) {
       return url;
     }
@@ -536,6 +594,9 @@ export class ChatMedia {
   releaseChatVideos(): void {
     this.chatVideoPreviewPrepared = false;
     // #ifdef APP
+    this.chatVideoCacheGeneration++;
+    this.chatVideoCacheBusy = false;
+    this.chatVideoCacheAttempts.clear();
     this.chatVideoDownloads.forEach((cancel: () => void): void => { cancel(); });
     this.chatVideoDownloads.clear();
     // #endif
@@ -707,12 +768,13 @@ export class ChatMedia {
 
   private resolveHarmonyAvatarThumbnail(url: string): Promise<string> {
     const retry = this.avatarRemountCounts.get(url) ?? 0;
+    const requestUrl = imageWidthVariant(url, this.CHAT_AVATAR_THUMBNAIL_EDGE);
     return this.resolveChatThumbnail(url, this.CHAT_AVATAR_THUMBNAIL_EDGE, retry, (): Promise<string> => {
       if (isAuthProtectedFileUrl(url) || isRemoteSvgUrl(url)) {
-        return resolveDisplayImageUrl(url, this.AVATAR_DISPLAY_PX, this.AVATAR_DISPLAY_PX);
+        return resolveDisplayImageUrl(requestUrl, this.AVATAR_DISPLAY_PX, this.AVATAR_DISPLAY_PX, "avatar", this.view.session.convId.value);
       }
-      if (this.isHarmonyAvatarNeedsFetch(url)) return fetchAuthProtectedFileDisplayUrl(url);
-      return Promise.resolve(url.startsWith("/static/") ? resolveAuthProtectedFileFetchUrl(url) : url);
+      if (this.isHarmonyAvatarNeedsFetch(url)) return fetchAuthProtectedFileDisplayUrl(url, "avatar", this.view.session.convId.value);
+      return Promise.resolve(url.startsWith("/static/") ? resolveAuthProtectedFileFetchUrl(url) : requestUrl);
     });
   }
 
@@ -742,7 +804,7 @@ export class ChatMedia {
    */
   private commitHarmonyAvatarBackfill(url: string, resolved: string, waitTick: number, epoch: number): void {
     if (!this.view.session.isChatCurrent()) return;
-    if (epoch != this.chatWindowMediaEpoch || this.view.timeline.chatRenderProtected.value) {
+    if (epoch != this.chatWindowMediaEpoch) {
       this.pendingAvatarThumbnails.delete(url);
       this.avatarAttemptedUrls.delete(url);
       this.scheduleChatMediaTrim();
@@ -774,7 +836,10 @@ export class ChatMedia {
     //   字母兜底且无回退链＝头像永远出不来；受保护地址走 Bearer 换 temp 文件
     //   （裁圆由 chat-ava-clip 容器兜底，同消息列表）。
     // #ifdef H5 || WEB || APP-HARMONY
-    if (!this.view.session.isChatCurrent() || url.length == 0 || this.view.timeline.chatRenderProtected.value) return;
+    if (!this.view.session.isChatCurrent() || url.length == 0) return;
+    // Under pressure, keep only one avatar request in flight and do not load for a hidden chat.
+    if (this.view.timeline.chatRenderProtected.value &&
+        (!this.view.session.isChatActive() || this.view.timeline.chatScrolling.value || this.avatarRequests.size > 0)) return;
     const epoch = this.chatWindowMediaEpoch;
     // #ifdef APP-HARMONY
     if (!this.harmonyAvatarNeedsThumbnail(url)) return;
@@ -790,7 +855,7 @@ export class ChatMedia {
     const avatarWatchdogTimer = this.view.session.scheduleChatUiTimeout((): void => {
       if (!this.view.session.isChatCurrent() || !this.avatarRequests.has(url)) return;
       this.avatarRequests.delete(url);
-      if (epoch != this.chatWindowMediaEpoch || this.view.timeline.chatRenderProtected.value) {
+      if (epoch != this.chatWindowMediaEpoch) {
         this.avatarAttemptedUrls.delete(url);
         return;
       }
@@ -813,7 +878,7 @@ export class ChatMedia {
     const avatarResolveTask = this.resolveHarmonyAvatarThumbnail(url);
     // #endif
     // #ifndef APP-HARMONY
-    const avatarResolveTask = resolveDisplayImageUrl(url, this.AVATAR_DISPLAY_PX, this.AVATAR_DISPLAY_PX);
+    const avatarResolveTask = resolveDisplayImageUrl(imageWidthVariant(url, IMAGE_AVATAR_WIDTH), this.AVATAR_DISPLAY_PX, this.AVATAR_DISPLAY_PX, "avatar", this.view.session.convId.value);
     // #endif
     avatarResolveTask
       .then((resolved: string) => {
@@ -825,7 +890,7 @@ export class ChatMedia {
           return;
         }
         this.avatarRequests.delete(url);
-        if (epoch != this.chatWindowMediaEpoch || this.view.timeline.chatRenderProtected.value) {
+        if (epoch != this.chatWindowMediaEpoch) {
           this.avatarAttemptedUrls.delete(url);
           if (resolved.startsWith("blob:")) releaseDisplayImageUrl(resolved);
           this.scheduleChatMediaTrim();
@@ -879,7 +944,7 @@ export class ChatMedia {
         // #endif
         if (!this.view.session.isChatCurrent()) return;
         this.avatarRequests.delete(url);
-        if (epoch != this.chatWindowMediaEpoch || this.view.timeline.chatRenderProtected.value) {
+        if (epoch != this.chatWindowMediaEpoch) {
           this.avatarAttemptedUrls.delete(url);
           return;
         }
@@ -899,6 +964,10 @@ export class ChatMedia {
           this.avatarResolveTick.value = this.avatarResolveTick.value + 1;
           // #endif
         }
+      }).finally((): void => {
+        // Continue the bounded visible-window queue after an avatar completes.
+        // A failed request awaiting its backoff must not be retried immediately by the pump.
+        if (this.view.timeline.chatRenderProtected.value && this.avatarAttemptedUrls.has(url)) this.refreshChatWindowMedia();
       });
     // #endif
   }
@@ -990,7 +1059,6 @@ export class ChatMedia {
 
   private canPrepareChatRowMedia(row: ImMsgRow, epoch: number, binding: number, userInitiated: boolean = false): boolean {
     return binding > 0 && epoch == this.chatWindowMediaEpoch && row.historyReservedHeight <= 0 &&
-      (!this.view.timeline.chatRenderProtected.value || userInitiated) &&
       this.chatMediaRowInWindow(row) && this.view.timeline.chatRowBindingOf(row) == binding;
   }
 
@@ -1044,8 +1112,9 @@ export class ChatMedia {
     // #ifdef APP-HARMONY
     // The original URL is stable when the same message is hydrated or the temporary download path changes.
     const original = this.chatMediaOrigins.get(url) ?? url;
+    const requestUrl = imageWidthVariant(original, this.CHAT_ATTACHMENT_THUMBNAIL_EDGE);
     const thumbnail = await this.resolveChatThumbnail(original, this.CHAT_ATTACHMENT_THUMBNAIL_EDGE, retry,
-      (): Promise<string> => this.resolveChatImage(original, edge, retry == 0), userInitiated);
+      (): Promise<string> => this.resolveChatImage(requestUrl, edge, retry == 0), userInitiated);
     if (!this.canPrepareChatRowMedia(row, epoch, binding, userInitiated)) return;
     if (!this.chatPictureBindingMatches(row, attachment, url, retry)) return;
     if (thumbnail.length == 0) {
@@ -1062,13 +1131,19 @@ export class ChatMedia {
     // #endif
     // #ifndef APP-HARMONY
     if (this.chatMediaOrigins.has(url)) return;
-    const resolved = await this.resolveChatImage(url, edge, retry == 0);
+    const requestUrl = imageWidthVariant(url, IMAGE_CHAT_WIDTH);
+    const resolved = await this.resolveChatImage(requestUrl, edge, retry == 0);
     if (!this.canPrepareChatRowMedia(row, epoch, binding, userInitiated)) return;
     if (!this.chatPictureBindingMatches(row, attachment, url, retry)) return;
+    if (resolved == requestUrl && isAuthProtectedFileUrl(url)) {
+      this.setChatPictureResult(row, attachment, true);
+      return;
+    }
     if (resolved == url) {
       if (isAuthProtectedFileUrl(url)) this.setChatPictureResult(row, attachment, true);
       return;
     }
+    this.chatMediaOrigins.set(resolved, url);
     if (resolved.indexOf("data:image/svg+xml") == 0) this.chatSvgDataOrigins.set(resolved, url);
     if (attachment == null) {
       row.imageUrl = resolved;
@@ -1087,12 +1162,10 @@ export class ChatMedia {
       await this.prepareChatRowImage(row, retryAttachment, epoch, binding, true);
       return;
     }
-    if (!this.view.timeline.chatRenderProtected.value) {
-      // #ifdef APP-HARMONY
-      if (this.view.timeline.chatScrolling.value) this.harmonyAvaHeldIds.add(row.msgId);
-      // #endif
-      this.resolveChatAvatarUrl(this.avatarRawOfRow(row));
-    }
+    // #ifdef APP-HARMONY
+    if (this.view.timeline.chatScrolling.value) this.harmonyAvaHeldIds.add(row.msgId);
+    // #endif
+    this.resolveChatAvatarUrl(this.avatarRawOfRow(row));
     if (row.imageUrl.length > 0 && !row.imageFailed && !row.imageLoaded) {
       await this.prepareChatRowImage(row, null, epoch, binding, userInitiated);
     }
@@ -1110,7 +1183,8 @@ export class ChatMedia {
   }
 
   resolveRowMedia(row: ImMsgRow, userInitiated: boolean = false, retryAttachment: ImMsgAtt | null = null): void {
-    if (row.mediaPrepared || this.chatImageWorkers >= this.CHAT_IMAGE_WORKERS + (userInitiated ? 1 : 0)) return;
+    const workerLimit = this.view.timeline.chatRenderProtected.value ? 1 : this.CHAT_IMAGE_WORKERS;
+    if (row.mediaPrepared || this.chatImageWorkers >= workerLimit + (userInitiated ? 1 : 0)) return;
     if (this.view.timeline.chatScrolling.value && !row.local && !userInitiated) return;
     const epoch = this.chatWindowMediaEpoch;
     const binding = this.view.timeline.chatRowBindingOf(row);
@@ -1145,8 +1219,12 @@ export class ChatMedia {
     if (!this.view.session.isChatActive() || this.view.timeline.chatScrolling.value) return;
     const range = this.view.timeline.chatRenderWindow.value;
     const rows = this.view.timeline.messages.value;
-    for (let i = range.end - 1; i >= range.start && this.chatImageWorkers < this.CHAT_IMAGE_WORKERS; i--) {
-      if (i < rows.length) this.resolveRowMedia(rows[i]);
+    const workerLimit = this.view.timeline.chatRenderProtected.value ? 1 : this.CHAT_IMAGE_WORKERS;
+    for (let i = range.end - 1; i >= range.start; i--) {
+      if (i >= rows.length) continue;
+      // A row may already be prepared while its avatar waited for the pressure queue.
+      if (this.view.timeline.chatRenderProtected.value) this.resolveChatAvatarUrl(this.avatarRawOfRow(rows[i]));
+      if (this.chatImageWorkers < workerLimit) this.resolveRowMedia(rows[i]);
     }
     this.preloadChatVideos();
   }
@@ -1298,6 +1376,14 @@ export class ChatMedia {
     }
     this.view.timeline.setChatVideoPinned(msgId, true);
     setChatVideoPlaying(this.chatVideoKeyOf(msgId), true);
+    // #ifdef APP
+    // Native controls can start playback without passing through the message-card tap handler.
+    const rowIndex = this.view.timeline.chatRowIndices.get(msgId);
+    const rows = this.view.timeline.messages.value;
+    if (rowIndex != null && rowIndex >= 0 && rowIndex < rows.length && rows[rowIndex].msgId == msgId) {
+      this.cacheChatVideoAfterPlay(rows[rowIndex]);
+    }
+    // #endif
   }
 
   handleVideoPaused(msgId: string): void {
@@ -1412,6 +1498,9 @@ export class ChatMedia {
         el.pause();
       } else {
         el.play();
+        // #ifdef APP
+        this.cacheChatVideoAfterPlay(msg);
+        // #endif
       }
       return;
     }
@@ -1784,7 +1873,7 @@ export class ChatMedia {
     if (raw.length > 0) {
       const hit = this.avatarDisplayCache.get(raw);
       if (hit != null) return hit;
-      return this.h5HideUnresolvedProtected(raw);
+      return imageWidthVariant(this.h5HideUnresolvedProtected(raw), IMAGE_AVATAR_WIDTH);
     }
     return raw;
   }

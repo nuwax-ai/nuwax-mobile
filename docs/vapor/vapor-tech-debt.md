@@ -1,6 +1,6 @@
 # vapor（蒸汽模式）正式上线交接手册
 
-> **目标产物**：一个**干净、纯粹、可正式上线**的 vapor Android 包（最终走 `scripts/android-esp/build_store_release.sh`，正式签名 + aab/apk + 生产环境 API）。
+> **目标产物**：一个**干净、纯粹、可正式上线**的 vapor Android 包（最终走 `scripts/packaging/android/build_store_release.sh`，正式签名 + aab/apk + 生产环境 API）。
 > **读者**：接手这些任务的工程师 / agent。
 > **当前状态（2026-08-06 复核）**：Android vapor 离线打包**主体已完成**，能稳定出 debug/release 内测包（release APK 148M，今日 12:34 实测出包）。多数原列技术债已闭环，仅剩正式签名上线、uni-stat 产品确认、iOS vapor 三项。下面各节已标注实际进度。
 >
@@ -40,10 +40,10 @@ export PATH="$JAVA_HOME/bin:$PATH"
 source scripts/local-base-env.sh        # 优先 source $NUWAX_SIGNING_HOME/local-secrets.env
 
 # 内测包（debug 签名，test 环境，快速验证）
-SKIP_APP_RESOURCE=1 bash scripts/android-esp/build_tester_release_apk.sh
+SKIP_APP_RESOURCE=1 bash scripts/packaging/android/build_tester_release_apk.sh
 
 # 正式包（release 签名 nuwax-release.jks，production 环境，出 apk+aab）—— 上线用这个
-bash scripts/android-esp/build_store_release.sh
+bash scripts/packaging/android/build_store_release.sh
 ```
 
 **两条出包流水线**（理解结构再动手）：
@@ -138,7 +138,7 @@ unzip -l unpackage/debug/android_release.apk | grep -iE "native-view|HelloUniApp
 前置全部完成后：
 1. 确认 `$NUWAX_SIGNING_HOME/local-secrets.env` 的 `ANDROID_RELEASE_*` 指向正式 jks（默认 `$NUWAX_SIGNING_HOME/android/nuwax-release.jks`，alias `nuwax-release`）。
 2. 切到 `release/nuwa-zhuoda` 分支（或 `ALLOW_NON_RELEASE_BRANCH=1` 仅验包）。
-3. `bash scripts/android-esp/build_store_release.sh` → 出 `unpackage/release/` 下 **正式签名** apk + aab（production API）。
+3. `bash scripts/packaging/android/build_store_release.sh` → 出 `unpackage/release/` 下 **正式签名** apk + aab（production API）。
 4. 按 `docs/pre-release-checklist.md` 做发布前清理（确认无密钥/调试残留）。
 
 ---
@@ -169,7 +169,7 @@ cd ~/workspace/nuwax-mobile-offline-sdk/work/android/Android-uni-app-x-SDK@14987
 ./gradlew :uts-nuwax-esp-provisioning:compileReleaseKotlin --console=plain
 
 # 统计当前编译丢弃的 CSS 规则数
-SKIP_APP_RESOURCE=0 bash scripts/android-esp/build_tester_release_apk.sh 2>&1 | grep -c "Invalid selector"
+SKIP_APP_RESOURCE=0 bash scripts/packaging/android/build_tester_release_apk.sh 2>&1 | grep -c "Invalid selector"
 
 # 查 APK 包名/版本
 ~/workspace/Android/sdk/build-tools/*/aapt dump badging unpackage/debug/android_release.apk | grep -E "package:|versionName"

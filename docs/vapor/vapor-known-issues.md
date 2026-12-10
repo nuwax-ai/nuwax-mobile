@@ -15,7 +15,7 @@
 ### A2. vapor 运行时缺失（uts 插件报 uniappxv / fnJS / JVM17）
 - **症状**：uts 插件（esp/pay/cmark）`compileReleaseKotlin` 连环报 `Unresolved reference 'uniappxv'` / `'fnJS'` / `Cannot inline bytecode built with JVM target 17`。
 - **根因**：vapor 运行时（`io.dcloud.uniappxv.runtime.*` + `fnJS`）**只在 HBuilderX 的 `plugins/uniapp-runextension/libVapor/*.jar`**，离线 SDK 的 `SDK/libs/*.aar` 是旧版（无 uniappxv）。vapor jar 是 JVM17 字节码。
-- **修法**（已落地 `scripts/android-esp/inject_all_uts_modules.py`，commit `2f659fe4`）：`plugin_uses_vapor()` 检测插件引用 uniappxv → 拷 libVapor 四件套进 `uts-{name}/vapor-libs/` + `compileOnly fileTree(vapor-libs)` + 排除 SDK/libs 旧版 `app-runtime/uts-runtime-release.aar`（376 类重叠防 Duplicate）+ 插件 `jvmTarget 17`。
+- **修法**（已落地 `scripts/packaging/android/inject_all_uts_modules.py`，commit `2f659fe4`）：`plugin_uses_vapor()` 检测插件引用 uniappxv → 拷 libVapor 四件套进 `uts-{name}/vapor-libs/` + `compileOnly fileTree(vapor-libs)` + 排除 SDK/libs 旧版 `app-runtime/uts-runtime-release.aar`（376 类重叠防 Duplicate）+ 插件 `jvmTarget 17`。
 - **排查信号**：编译错含 `uniappxv` / `fnJS` / `JVM target 17`。
 
 ### A3. CLI × UI 并发编译缓存竞争

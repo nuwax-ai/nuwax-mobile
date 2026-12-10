@@ -62,6 +62,7 @@
 | V37 | 浮层（`position: fixed` / z-index 覆盖层）里的 `scroll-view` 不开原生下拉刷新：蒸汽 Android 的触摸分发认不出被刷新容器包住的 scroll-view，列表滑不动、点击正常（页面级列表不受影响）→ 关掉 `refresher-enabled`，用列表上的 touch 事件自己做下拉刷新 | C | ✅（12-09 模拟器实证，抽屉已改） | 人工 |
 | V38 | Android 蒸汽上不直接用官方 `page-container` 做弹层：它每次打开才动态创建 fixed 弹出层，5.34 运行时上时序不稳（同一个底部弹层重复打开十次只出来两三次）；弹层一律走 `uni-modal-popup`（蒸汽 Android 分支是自绘覆盖层：常驻挂载的 fixed 全屏层、只切显隐，内容首次打开、层显示出来后再建） | C | ✅（12-09 模拟器实证） | 人工 |
 | V39 | 自绘浮层的面板（浮层里要能点的那棵子树的根）不挂 CSS `transition` / `animation`，也不在它上面改 `transform` / `opacity`：挂了 `transition` 的弹层关掉再打开就点不到，挂 `animation` 的开合几次后面板不再绘制；淡入淡出放在没有交互的蒙层上 | C | ✅（12-09 模拟器对照实证，`uni-modal-popup` 已改） | 人工 |
+| V40 | 蒸汽 Android 上弹层不再自带「盖住一切」：`uni-modal-popup` 的自绘覆盖层和抽屉、其它 fixed 浮层在同一个层叠上下文里，要盖在它们上面的弹层必须显式给更高的 `z-index`（主线靠 `page-container` 是原生层，不写 z-index；同为 999 时上下只靠挂载先后） | C | 🔧（12-10 静态处理，待模拟器目检） | 人工 |
 
 ---
 
@@ -359,6 +360,14 @@ if (dispatched == false && this.webviewContext != null) {
 - 漏网的固定是两种写法：① 模板事件回传的行对象上直接改字段——`@error="handleIconError(item)"` 里 `item.icon = ""`；② 列表整体赋值**之后**在异步回调里回填——`resolveImAvatarDisplay(...).then(row.avatar = resolved)`。两处都没有后续刷新。
 - 修法按仓库既有先例：单个事件补一句 `list.value = list.value.slice()`；多行异步回填用 50ms 合并的 `scheduleXxxRefresh()`（同 `im-contact-select` 的 `scheduleRowsRefresh`），卸载时 `clearTimeout`。
 - 本轮修的 6 处：`connector-list-view`（图标失败回退）、`model-select-sheet`（供应商图标失败回退）、`team-list`（团队图标异步换链 + 失败回退）、`system-messages`（头像失败回退）、`todo-assignees`（三张候选表头像异步换链）。新页面 / 新组件合入时，重点看有没有沿用别的页面的「原位回填」姿势却没带刷新。
+
+**2026-12-10 增补**（合入主线「IM 搜索」增量时发现同型漏网）：主线有一类页面靠「行取自 ref 数组（响应式代理实例），异步写回就会触发渲染」工作（`imAvatarDisplay` 接入姿势的注释），VDOM 上成立，蒸汽下 `@error` 里 `row.avatarFailed = true` 不重渲——图挂了以后 `<image>` 不卸载、字母兜底不出来。这次按两种形态全仓扫了一遍（`@error` 处理函数里给行参数写字段、`resolveImAvatarDisplay(...).then` 里给行字段赋值），补了 7 个文件：
+
+- 单表的直接 `list.value = list.value.slice()`：`im-forward`、`im-add-buddy`、`quote-detail`（图片附件换链）
+- 多张表的用 50ms 合并的 `scheduleAvatarRefresh()`（同 `todo-assignees`）：`im-create-group`、`add-buddy-sheet`（各四张表）、`im-search`（三张结果表 + 会话摘要映射，主线这次新写的）
+- 表里嵌表的走页面已有的 `scheduleRowsRefresh()`：`im-new-partner`（记录行在 `dayGroups[i].rows` 里）
+
+以后合入主线时，新增 / 改动的页面只要出现 `<image @error="fn(row)">` 或 `resolveImAvatarDisplay` / `resolveDisplayImageUrl`，就去看写入之后有没有整表换引用。12-08 那轮没清到，是因为当时只按 `find-row-writes.mjs` 的候选逐条判「是不是 reactive 行」，没有按「图片事件 → 行标记」这条链路反查。
 - 清点工具：`node scripts/vapor/find-row-writes.mjs --since <合并前蒸汽 tip>` 把新增行里的成员赋值列出来、滤掉整体替换和刚构造的局部对象，剩下的人工按文件头的三步判定。
 
 #### V26 iconfont 内联
@@ -404,7 +413,7 @@ const HW_LAUNCHER_ACTIVITY = 'io.dcloud.uniappxv.UniAppActivity'
 
 #### V29 工具链：Java 17 / minSdk 23 / targetSdk 36
 
-vapor 运行时 jar 是 JVM 17 字节码（`Cannot inline bytecode built with JVM target 17`），uts 插件 gradle 模块 `jvmTarget 17`（`scripts/android-esp/inject_all_uts_modules.py` 已落地）；minSdk 23（Android 6.0+）、targetSdk 36（V14）。新插件入库时核对其 build.gradle 不被降到 17 以下；本地打包 JAVA_HOME 用 Android Studio JBR。
+vapor 运行时 jar 是 JVM 17 字节码（`Cannot inline bytecode built with JVM target 17`），uts 插件 gradle 模块 `jvmTarget 17`（`scripts/packaging/android/inject_all_uts_modules.py` 已落地；12-10 主线把 `scripts/android-esp/` 整体挪到 `scripts/packaging/android/`，蒸汽侧在该脚本里的适配都跟过去了）；minSdk 23（Android 6.0+）、targetSdk 36（V14）。新插件入库时核对其 build.gradle 不被降到 17 以下；本地打包 JAVA_HOME 用 Android Studio JBR。
 
 HBuilderX CLI 调试备注（5.34，2026-12-02；12-09 修订）：`cli launch app-android --project <已导入项目的绝对路径> --vaporRenderTarget bytecode --deviceId <序列号> --playground standard`。三条前提：
 
@@ -507,15 +516,29 @@ const data = (event as UniWebViewMessageEvent).detail.data;
 
 **规约**：弹层一律用 `components/uni-modal-popup`。它在 `APP-ANDROID && VUE3-VAPOR` 下是自绘覆盖层（常驻挂载的 fixed 全屏层 + 自绘蒙层 + 面板，只有蒙层做淡入淡出），其余平台仍是 `page-container`。新代码不要绕过它直接写 `<page-container>`（现存唯一一处是 `expert-quick-popup` 的 iOS 分支）。要自绘浮层时照项目抽屉 / 这里的做法：层常驻挂载、只切显隐，不要在打开的那一刻才创建 fixed 元素；面板不要挂动画（V39）。
 
+**2026-12-10 补充（这条管到哪）**：实证出问题的是 `page-container` 那套「打开才创建 fixed 层、先摆在屏外、隔两帧加类滑入」的时序。业务里自己画的 fixed 浮层另有二十来处是 `v-if` 打开即建的（确认弹窗、扫码弹层、行菜单、消息页 / 智联录的「+」抽屉、会议页的「更多」和音频选择遮罩、群成员菜单、日程删除确认条、终端下单弹窗等），12-09 回归没有专门验它们，也没有看到失败——先不动，列入 ④ 第 23 条按清单目检。新合进来的自绘浮层按规约处理：12-10 主线在会议首页加的录音层（`im-meeting-home` 的 `.mh-voice`，`v-if` 创建、内容是整块 `voice-record-panel`）在蒸汽 Android 分支改成常驻层 `v-show` + 面板下一帧再建（同 `uni-modal-popup` 的顺序），其余平台保持主线的 `v-if`；待自定义基座验证（④ 第 21 条）。
+
 **检测**：人工。`grep -rn "<page-container" --include='*.uvue' pages subpackages components | grep -v components/uni-modal-popup/` 应只剩 `expert-quick-popup` 的 iOS 分支。
 
 #### V39 自绘浮层的面板不挂 transition / animation（蒸汽 Android）
 
 **现象**（12-09 标准基座回归，Android 17 模拟器）：`uni-modal-popup` 换成自绘层之后，面板上只要跑过一次 CSS `transition`，这个弹层关掉再打开就点不到——点面板里的菜单项被当成点了空白；面板上的 `transform` 位移、`opacity` 淡入都一样。换成关键帧 `animation`，再打开能点了，但同一个弹层开合几次后面板不再绘制（视图树里 VISIBLE、位置正确，就是不画），这个实例之后也恢复不了。对照实验表见 `vapor-known-issues.md` H3。
 
-**规约**：浮层里要能点的那棵子树的根节点（面板）不挂 `transition` / `animation`，也不要在它上面改 `transform` / `opacity`。淡入淡出放在没有交互的蒙层上。业务里自己画的浮层只有首页项目 / 任务抽屉（`components/project-task-drawer`）一处，它的面板用行内 `transform` + `transition` 做跟手，目前实测没出问题，动它时要回归「关掉再打开后还能不能点」。
+**规约**：浮层里要能点的那棵子树的根节点（面板）不挂 `transition` / `animation`，也不要在它上面改 `transform` / `opacity`。淡入淡出放在没有交互的蒙层上。项目 / 任务抽屉（`components/project-task-drawer`）的面板用行内 `transform` + `transition` 做跟手，目前实测没出问题，动它时要回归「关掉再打开后还能不能点」。
+
+（12-09 记的「业务里自己画的浮层只有抽屉一处」写少了：12-10 清点全仓有 65 处 fixed 元素，其中带交互的自绘浮层约 20 处，见 V38 的补充。这些浮层自己的规则里都没有 `transition` / `animation`，带动画的只有抽屉面板。）
 
 **检测**：人工。`grep -rnE "position: fixed" --include='*.uvue' pages subpackages components` 找出浮层，看它们的面板 / 面板的行内样式上有没有 `transition` / `animation` / `transform`。
+
+#### V40 盖在浮层上的弹层要显式抬高 z-index（蒸汽 Android）
+
+**背景**：主线上弹层是 `page-container`（原生层），天然盖住页面里的一切，包括首页 / 发现页的项目任务抽屉（`position: fixed; z-index: 999`）。所以主线让抽屉侧边栏的「专家 / 技能」弹层开在抽屉打开期间（抽屉要等弹层关闭才收），不写 z-index。
+
+**问题**：蒸汽 Android 上 `uni-modal-popup` 换成自绘覆盖层（V38）之后，弹层和抽屉在同一个层叠上下文里，默认 `z-index` 都是 999——谁在上面只看挂载先后，运行时实际怎么排没有实证。
+
+**规约**：要盖在抽屉或别的 fixed 浮层上的弹层，调用处显式给更高的 `z-index`（`uni-modal-popup` 有 `zIndex` prop；中间包了一层的弹层组件要把 prop 透出来）。`expert-select-sheet` / `skill-select-sheet` 已加 `zIndex` prop（默认 999，其它平台行为不变），抽屉里在 `APP-ANDROID && VUE3-VAPOR` 分支传 1000（与 `confirm-modal` 等居中弹窗同级）。vapor 之外的平台不需要，用条件编译隔离。
+
+**检测**：人工。合并主线时找「某个浮层开着的时候又打开 `uni-modal-popup`」的新写法，看被盖的浮层 z-index 是多少、弹层有没有显式传更高的值。
 
 ### D 组 · 官方兼容表里「VDOM 可用、蒸汽为 x」
 
@@ -596,6 +619,8 @@ const data = (event as UniWebViewMessageEvent).detail.data;
     - `node scripts/vapor/find-row-writes.mjs --since <合并前蒸汽 tip>` 清点 V25 候选后人工判定（量超过百条可以按目录切给只读子代理并行过，再逐条回查子代理报的风险点）。
     - `node scripts/vapor/doc-vapor-x.mjs --usage`：官方兼容表 + 类型注解里「VDOM 可用、蒸汽为 x」的条目对业务代码（V35）。命中里有注入脚本字符串、H5 分支的噪声，按 V35 小节的口径逐条定性；拿得到运行时的先拿运行时核实。
     - 带平台分支的新写法重点看两处：`main.uts` 有没有新的全局注册（V02，12-08 的 `app.mixin` 就是这里漏的）；带 `flatten` 的元素有没有新增（V34）。
+    - 合并交互造成的断引用：`node scripts/vapor/merge-ref-check.mjs --pre <合并前蒸汽 tip> --main <主线 tip>`。不编译，整工程用 TypeScript 只收「找不到名字 / 模块没有这个导出 / 找不到模块」，再把模板里的标识符对 `<script setup>` 顶层绑定对账；新增 =（合并结果 − 合并前蒸汽）− 主线，有新增即退出码 1（12-10 新增；拿这轮自己的适配改动做过反向验证，能抓到）。
+    - 主线挪了目录（`git diff --name-status` 里的 `R`）：蒸汽侧在旧路径上的适配要逐对核对跟到了新路径——「合并基 → 合并前蒸汽 tip」在旧路径上的新增行，新路径文件里要都在；删除行不能复活。`port-check.mjs` 只认 `.uts/.uvue/.scss/.ts`，shell / python 脚本另做（12-10：`scripts/android-esp/*` → `scripts/packaging/android/*` 8 对，缺失 0 / 复活 0）。搬完再全仓 grep 旧路径，蒸汽自己的文档和脚本里的引用跟着改。
     - 重构 / 拆分类合并（主线把一个文件拆成多个，冲突数会骗人——被拆走的脚本 / 样式带走的是主线版本，蒸汽适配全在「没冲突」的新文件里）：`node scripts/vapor/port-check.mjs <上次合并点> <合并前蒸汽 tip> --in <适配落地的新目录,...> -- <旧文件>`，旧适配 patch 逐行核对到「新增行缺失 0 / 删除行复活 0」才算搬全；再拿主线新模块与蒸汽模块做一次标识符计数差，差值应当恰好是适配本身。主线自己在合并冲突解决里写出的新函数（两边历史版本都没有）另列出来过一遍规则。
 15. 全部完成后：`make app-resource` 重导资源（V16），`pnpm uni:build` 编译核对「Invalid selector」归零，再跑本脚本 `--worktree --summary` 复扫，单测用 `scripts/vapor/vitest-diff.mjs` 对主线 tip / 合并前蒸汽 tip 两个基线做差（新增失败 0），最后按 vapor-mainline-sync-notes.md §四回归。
 
@@ -623,6 +648,10 @@ const data = (event as UniWebViewMessageEvent).detail.data;
 16. **chat-view 拆分后的门面写法在蒸汽下的响应式**：`<script setup>` 里 `const titleName = chat.session.titleName` 这类「从类实例取出的 ref」在编译产物里走 `_ctx.titleName`（proxyRefs 解包），按 5.34 蒸汽编译器源码判断可用；✅ 12-09 标准基座上登录后实测：会话页首屏与输入框绑定正常。
 18. **弹层（V38 / V39）**：12-09 中间版本上「+」菜单、技能、专家、连接器、资料库弹层各开关 10 次全过，蒙层点击、面板内点击不误关、弹层内列表滚动正常。**待验证**：最终版（面板不做动画）的首页弹层 ×10、下滑关闭、居中弹窗、左右抽屉——验到一半登录态被同账号互踢下线，只来得及在登录页的语言弹层上验首次打开 / 再打开可点、蒙层可关、连续打开 15 次可见。
 19. **消息列表 / 发现页的下拉入口**：12-09 标准基座上**阻塞**——`NuwaxPullAction: attach failed`，标准基座缺 `com.scwang.smart.refresh.layout.SmartRefreshLayout`，下拉刷新挂不上；要自定义基座才能验。
+20. **抽屉侧边栏的「专家 / 技能」快捷入口**（12-10 主线新功能，首页与发现页都有）：蒸汽 Android 上弹层要盖在打开着的抽屉上面（V40，显式 z-index 1000）；选中或关闭后抽屉收起，订购弹窗在抽屉收起后打开。同时看抽屉组件新的单根包裹（主线为 H5 的 `querySelf` 加了 `drawer-root`，App 上是个零高度的普通 view）不影响抽屉的定位和点击。12-10 只做了静态处理，没上模拟器。
+21. **会议首页录音层**（12-10 主线新功能）：蒸汽 Android 改成常驻层 + 下一帧建面板（V38），要看面板能开、能关、返回键先收层、再打开正常；录音引擎是原生插件，要自定义基座。
+22. **头像失败回退与异步换链在蒸汽下重渲**（V25，12-10 补的 7 个文件）：IM 搜索、转发、添加伙伴、建群、伙伴页、引用详情、加伙伴弹层——受保护头像 `/api/f/` 直连失败后切到字母 / 渐变兜底，换链成功后显示真图。
+23. **自绘 fixed 浮层逐个目检**（12-10 清点，约 20 处 `v-if` 打开即建，见 V38 的补充）：都按「打开出得来、里面点得到、关得掉、关掉再打开还正常」看，出问题的按 V38 的做法改常驻层。
 
 17. **编译日志里 15 条 `[plugin:uni:app-uvue-css] ERROR`（取值不支持，不挡编译）**：`max-width` / `max-height` / `min-width` 的百分比、`height: 50vh`、`align-items: baseline`、`word-break: break-word`、`max-height: none`，清单见 sync-notes §六。主工作区 VDOM 编译报的是同一批，声明在两代渲染器都被丢弃，属于主线同源；怎么替换（去掉、换 px、换布局）由主线定，蒸汽侧先不改。`check-compiled-css.mjs --values` 只把这类列为参考，不算失败。
 
@@ -652,6 +681,7 @@ node scripts/vapor/audit-vapor-rules.mjs --ref feat-2026.11 --paths 'pages/**,co
 | `find-row-writes.mjs` | 清点 V25 候选（`X.y = …` 形态的成员赋值，`--since <ref>` 只看新增行） | 恒 0（清点工具） |
 | `vitest-diff.mjs` | 两份 vitest JSON 做差（单测三基线） | 相对基线有新增失败 → 1 |
 | `doc-vapor-x.mjs` | 官方兼容表 + 类型注解里「VDOM 可用、蒸汽为 x」的条目清点（V35）；`--usage` 拿业务代码对账 | 恒 0（清点工具） |
+| `merge-ref-check.mjs` | 合并后的引用对账：找不到名字 / 模块没有这个导出 / 模板未绑定标识符，三棵树做差只留合并新增的 | 有新增断引用 → 1 |
 
 **2026-12-02 实测对比**（同一脚本，文件集：.uvue/.uts/.scss + manifest/pages.json + 工程文件）：
 

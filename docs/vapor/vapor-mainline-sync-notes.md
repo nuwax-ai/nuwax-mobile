@@ -265,3 +265,64 @@ vapor 线从主线（`36603849` / 合入点 `b327d594`）分叉后已独立演�
 **测试数据**：回归时用这个账号建了一个测试会话（conversationId=1696977），没有发消息。
 
 **看到但不像是蒸汽特有的现象**（要回主线核对，没改）：`[ProtectedFile] downloadFile fail`（ENOENT / connection closed）偶发一次；内嵌 H5 的界面语言跟随系统而不是 App 语言；H5 会话内容不满一屏时也有「回到底部」按钮；模拟器网络不稳时 `[ImWs] onError` 和 `ApiReq … 602`。
+
+---
+
+## 九、2026-12-10 合入 feat-2026.12.10 主线增量（`fc2a03fe1`）
+
+**范围**：源分支 `origin/feat-2026.12.10`（GitHub 与 gitlab 两端一致），合并基 `8a1a3ac0b`（§七 那次随修复分支带进来的位置）。70 个提交（51 个非合并），源文件 175 个（+4964 / −2058），另有 410 个是 H5 构建产物。合并提交两个：`8dcf3e69e`（合 `6a722fd0e`，10 个文件冲突）和 `3f39bd852`（合并途中主线又进了一个提交 `c69c2aec3`，提交前 `ls-remote` 复核发现，补合，无冲突）。适配提交 `f4349af07`。
+
+**主线这一轮带了什么**：发现页 / 首页抽屉侧边栏的快捷入口（新建任务 / 专家 / 技能，抽屉组件因此改成单根）；会议首页的录音入口；日程重复规则（保存 / 删除范围、任意分钟提醒、编辑权限）；IM 全局搜索补齐团队空间 / 会话 / 会议三栏；新伙伴副标题「展开」；输入框技能提及样式与组件卸载处理；连接器连接设置弹窗的 iOS 键盘避让（`uni-modal-popup` 新增 `host-bottom-inset`）；小米厂商开关读系统状态；登录态丢失 / 退出链路的诊断埋点（`utils/diagnostics/authTrace.uts`）；团队详情页删除；打包脚本整理（`scripts/android-esp/` → `scripts/packaging/android/`，`scripts/voip-native/` → `scripts/packaging/ios/`）；CI 加 vitest 工作流；版本 1.4.6 (146) → 1.4.7 (147)；AGENTS.md 取消 PR 必经。
+
+**冲突 10 个文件**（蒸汽侧结构、主线侧功能）：
+
+- `chat-upload-image` / `conversation-input` / `skill-tags-bar`：保留 `defineOptions({ styleIsolation: 'app' })` 和拍平后的顶层单类规则，并入主线新增的技能 mention 样式（14px，放在 `#ifdef H5 || WEB` 里，与资料 mention 的区分只在 H5 生效）
+- `union-record-content`：头像尺寸取 `CONTACT_AVATAR_DISPLAY_PX`（主线已删 `contactRenderLimit`）
+- `im-new-partner`：保留蒸汽侧「动作有变化的行换新实例」（V25），并入主线的副标题展开逻辑；主线的 `scheduleRowsRefresh` 本身满足 V25
+- `configure_app.py`：随主线挪到 `scripts/packaging/android/`，保留 `hx_version` 导入，路径层数按主线
+- `vendorCallPermissionPolicy.test.ts`：桩补 `getBuildBrand` / `openMiuiAutoStartSettings`（`permissionSettings.uts` 是蒸汽侧下沉后的写法）
+- `skillQuickPayment.test.ts` 取主线（两边已一致）；两份 engineering 文档取主线（没有蒸汽专属内容）
+
+**逐条规则**：
+
+| 规则 | 复核方式 | 结果 |
+|---|---|---|
+| V03 / V04 / V05 / V19 / V36 | `check-compiled-css.mjs` 全量 332 个文件（dart-sass 实编 + 源序） | 编译失败 0、非单类选择器 0、源序倒置 0 |
+| V01 / V02 / V09 / V11 / V12 / V17 / V20 / V21 / V27 / V34 | 审计 + 主线新增行扫描（`export default {`、`mixins` / `defineMixin` / `app.mixin`、`flatten`、lime） | 业务 0；manifest 三件套在；`main.uts` 的混入仍在 `#ifndef VUE3-VAPOR` 里 |
+| V06 | 独立脚本：组件里「模板在用、本文件没有规则」的类名，对合并前做差 | 新增 0 |
+| 类名 ↔ 规则 | 增量 uvue 对账，并与主线比 | 合并结果与主线逐个一致（`schedule-create`、`my-orders`、`system-messages`、`im-search` 里对不上的类名主线同样对不上，不是合并造成的） |
+| 引用对账 | `merge-ref-check.mjs`（本轮新增，见「教训」） | 新增断引用 script 0 / template 0 |
+| V07 / V08 | 主线新增行扫描 | 没有 `scroll-x/y`；新增 2 个 scroll-view 都显式写了 `show-scrollbar` |
+| V10 / V24 / V28 | 审计 + 主线新增行扫描 | 业务 0；`uni.createWebviewContext(` 10 处都经 shim；新增的原生代码只在 `utssdk/` 与鸿蒙分支里 |
+| V13 | 审计配平（业务 0）+ 本轮自己加的条件编译块逐个看 | 配平 |
+| V14 / V15 / V16 / V29 | 人工 | 没有触碰；搬移后的打包脚本 `bash -n` / `ast.parse` / `node --check` 32 个全过，`local_base_paths` 的导出齐全 |
+| V18 / V22 / V23 | 脚本比对合并前后 113 → 112 个页面的根节点与背景 | 0 变化（少了团队详情页，没有新页面） |
+| V25 | `find-row-writes.mjs --since c8a412c35`（22 条候选逐个判）+ 按「图片事件 → 行标记」「异步换链回填」两条链路全仓扫 | 新代码 1 个文件、既有漏网 6 个文件，都已补整表刷新 |
+| V26 | 审计 warn 0 | 图标都走 `svg-icon` |
+| V30 / V31 / V32 / V33 | 主线新增行扫描 | 没有本地 web-view src；`:style` 对象两处的值恒为字符串；新增的 `JSON.parse` 在 try/catch 里；没有元素级 `message` 监听 |
+| V35 | `doc-vapor-x.mjs --usage` | 891 个业务文件命中 101，与 12-09 的结果去掉行号后逐条相同 |
+| V37 | 主线新增行没有 `refresher-enabled`；全仓 fixed 元素清点 63 → 65 | 无新增命中 |
+| V38 | 主线新增 1 处自绘 fixed 浮层 | 会议首页录音层已改常驻层 |
+| V39 | 新增 fixed 元素的规则里没有 `transition` / `animation`；纠正规约里「自绘浮层只有抽屉一处」的错记 | 通过 |
+| V40（本轮新增） | 人工 | 抽屉里两个弹层显式传 z-index |
+| 审计 | `audit-vapor-rules.mjs --worktree --summary` | 业务 error=0 / warn=0 / 接受丢弃 5；第三方 919 处 / 31 文件 |
+
+**蒸汽适配**（`f4349af07`，都不回流主线）：
+
+- **V38 会议首页录音层**：主线用 `v-if` 在打开那一刻创建 fixed 全屏层，里面是整块 `voice-record-panel`。蒸汽 Android 分支改成常驻层 `v-show`，面板等层显示出来后的下一帧再建（`nextTick` + `requestAnimationFrame`，同 `uni-modal-popup` 的顺序），关闭即销毁面板、清掉待建帧。其它平台保持主线的 `v-if`。
+- **V40（新规约）弹层层级**：抽屉侧边栏的「专家 / 技能」弹层开在抽屉打开期间。主线靠 `page-container` 是原生层盖在最上；蒸汽 Android 换成自绘覆盖层后，弹层和抽屉（`z-index: 999`）在同一个层叠上下文里，默认同为 999。`expert-select-sheet` / `skill-select-sheet` 加 `zIndex` prop（默认 999，其它平台行为不变），抽屉里在蒸汽 Android 分支传 1000。
+- **V25 整表刷新 7 个文件**：`im-search`（主线这次新写的：三个 `@error` 处理 + 四处异步回填）、`im-forward`、`im-add-buddy`、`im-create-group`、`add-buddy-sheet`、`im-new-partner`（记录行）、`quote-detail`（图片附件换链）。后 6 个是既有漏网，修法同 `todo-assignees`。
+- `uni-modal-popup` 蒸汽分支的 host 补上主线的 `:style="hostInlineStyle"`（键盘避让预留，非 iOS 恒为空串）。
+- 蒸汽文档里指向 `scripts/android-esp/` 的路径跟着主线改到 `scripts/packaging/android/`。
+
+**单测**（合并结果 1560 个用例全过）：对主线 `fc2a03fe1`（1535 个、失败 8）新增失败 0、消失 8；对合并前蒸汽 tip `c8a412c35`（1514 个、失败 78）新增失败 0、消失 78——主线这次自己修了 `tests/voip` 之外的 35 个既有失败用例。注意 vitest 按条件编译的 H5 语义求值，`VUE3-VAPOR` 分支里的适配（录音层、z-index）单测覆盖不到。`pnpm i18n:audit`、`pnpm test:i18n-audit` 通过；`git diff --check` 干净（合并提交里带进来的 2 处行尾空格是主线 markdown 的硬换行，未动）。
+
+**编译 / 运行**：这一轮按要求**没有编译、没有上模拟器和真机**，所有适配都只是静态处理。上一轮的待验证项（④ 第 18、19 条）照旧，这一轮新增第 20–23 条。
+
+**教训**：
+
+- **按链路扫，别只按候选判**。12-08 那轮 V25 是拿 `find-row-writes.mjs` 的候选逐条判「是不是 reactive 行」，判漏了 6 个文件——它们和修过的 6 处是同一种写法（`@error` 里给行参数标失败、`resolveImAvatarDisplay(...).then` 里回填行字段）。这次反过来从链路扫：「模板里 `<image @error="fn(row)">` → `fn` 里写了行字段 → 后面有没有整表换引用」「`.then` 里给非 `.value` 的成员赋值 → 有没有刷新」，全仓一次清干净。
+- **弹层换了实现，主线的默认假设就不成立了**。V38 把 `page-container` 换成自绘层之后，「弹层天然盖住一切」这条不再成立，主线不加 z-index 的写法在蒸汽上变成了不确定。规约补了 V40；以后 `uni-modal-popup` 的实现再动，要把依赖它旧行为的主线写法列一遍。
+- **合并提交之前要再 `ls-remote` 一次**。合并做到一半主线又进了一个提交（这次只改一个文件），补了第二个合并提交才跟上「最新」。提交前核一遍两端 tip，既防主线漏合，也防蒸汽分支被别人动过。
+- **主线挪目录时，冲突数说明不了适配有没有跟过去**。8 对脚本里只有 `configure_app.py` 报了冲突，其余 7 对是「主线重命名 + 两边各改几行」的自动合并，靠逐对核对新增 / 删除行确认缺失 0 / 复活 0。`port-check.mjs` 只认 `.uts/.uvue/.scss/.ts`，shell / python 要另做，已写进规约 ③ 第 14 步。
+- **复核工具先拿自己验一遍**。`merge-ref-check.mjs` 第一次跑就抓到了本轮自己的两处改动（帧回调全局名没进白名单、`defineProps` 写在变量初始化里没收集到），修完归零；提交前又人为植入了「引用不存在的名字」「模板用没定义的绑定」，两条都能抓到。

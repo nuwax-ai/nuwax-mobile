@@ -290,13 +290,15 @@ it("aggregates added, removed and rebound row keys before disposal without recor
   chat.lifecycle("init", "preloaded", 0);
   chat.window("visible", 40, new Map([["slot:0", "private-id-a"], ["media:a", "private-id-b"]]));
   now = 1050;
-  chat.window("visible", 60, new Map([["slot:0", "private-id-c"], ["slot:1", "private-id-d"]]));
+  chat.window("visible", 1000, new Map([["slot:0", "private-id-c"], ["slot:1", "private-id-d"]]), 3, 48, 975, 12345);
   chat.lifecycle("hide", "preloaded", 60);
   chat.lifecycle("dispose", "preloaded", 60);
   const [init, firstWindow, lastWindow, hide, disposal] = fixture.record.mock.calls;
   expect(init[2]).toContain("entry=pull generation=6 stage=preloaded event=init rows=0 live=1");
   expect(firstWindow[2]).toContain("active_rows=2 peak_active_rows=2 updates=1 added_keys=2");
   expect(lastWindow[2]).toContain("updates=1 added_keys=1 removed_keys=1 rebound_keys=1");
+  expect(lastWindow[2]).toContain("first_visible_index=975 retired_rows_total=12345");
+  expect(lastWindow[2]).toMatch(/^[a-z0-9_.=/ -]{1,360}$/);
   expect(hide[2]).toContain("event=hide rows=60 live=1");
   expect(disposal[2]).toContain("event=dispose rows=60 live=0");
   expect(JSON.stringify(fixture.record.mock.calls)).not.toContain("private-id");

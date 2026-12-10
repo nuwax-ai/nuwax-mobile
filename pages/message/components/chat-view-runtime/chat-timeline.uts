@@ -47,6 +47,16 @@ export class ChatWindowView {
   entries: ChatWindowEntry[] = [];
 }
 
+class ChatWindowBinding {
+  readonly row: ImMsgRow;
+  readonly revision: number;
+
+  constructor(row: ImMsgRow, revision: number) {
+    this.row = row;
+    this.revision = revision;
+  }
+}
+
 /** 消息列表、历史分页、定位与滚动。 */
 export class ChatTimeline {
   private readonly view: ChatViewRuntime;
@@ -86,7 +96,10 @@ export class ChatTimeline {
   readonly chatRenderWindow = ref<ImRowWindow>(new ImRowWindow(0, 0, 0, 0));
   private readonly chatPlayingVideos = ref<string[]>([]);
   private readonly chatRowPools = new Map<string, ImRowSlots>();
-  private chatWindowMembers = new Map<string, ImMsgRow>();
+  private chatWindowMembers = new Map<string, ChatWindowBinding>();
+  private chatBindingRevision = 0;
+  private chatRowsRetired = 0;
+  private chatWindowCompact = false;
   private chatWindowScrollTimer = 0;
   private chatPressureTimer = 0;
   private chatRowsAdmitted = 0;
@@ -129,6 +142,11 @@ export class ChatTimeline {
     return this.chatWindowMembers.has(msgId);
   }
 
+  chatRowBindingOf(row: ImMsgRow): number {
+    const binding = this.chatWindowMembers.get(row.msgId);
+    return binding != null && binding.row === row ? binding.revision : 0;
+  }
+
   private discardChatRichBody(row: ImMsgRow): void {
     if (row.bodyFormatted && row.lines.length > 0) row.lines = [];
   }
@@ -150,7 +168,7 @@ export class ChatTimeline {
   }
 
   private retainChatWindow(next: ImRowWindow, active: boolean): void {
-    const members = new Map<string, ImMsgRow>();
+    const members = new Map<string, ChatWindowBinding>();
     const rows = this.messages.value;
     const end = Math.min(next.end, rows.length);
     if (!this.historyWarmupPaused && active) {
@@ -166,19 +184,23 @@ export class ChatTimeline {
     for (let i = next.start; i < end; i++) {
       const row = rows[i];
       if (row.historyReservedHeight > 0) continue;
-      members.set(row.msgId, row);
-      this.restoreChatRichBody(row);
+      const previous = this.chatWindowMembers.get(row.msgId);
+      members.set(row.msgId, previous != null && previous.row === row
+        ? previous : new ChatWindowBinding(row, ++this.chatBindingRevision));
     }
-    this.chatWindowMembers.forEach((row: ImMsgRow, id: string): void => {
-      if (!members.has(id)) {
-        this.discardChatRichBody(row);
-        this.view.gestures.cancelChatRowPress(id);
-        this.view.media.releaseChatWindowRow(row);
-      } else if (members.get(id) !== row) {
-        this.view.gestures.cancelChatRowPress(id);
-      }
-    });
+    const previousMembers = this.chatWindowMembers;
     this.chatWindowMembers = members;
+    previousMembers.forEach((binding: ChatWindowBinding, id: string): void => {
+      if (members.get(id) === binding) return;
+      this.chatRowsRetired++;
+      this.discardChatRichBody(binding.row);
+      this.view.gestures.cancelChatRowPress(id);
+      this.view.media.releaseChatWindowRow(binding.row);
+    });
+    members.forEach((binding: ChatWindowBinding, id: string): void => {
+      this.restoreChatRichBody(binding.row);
+      if (previousMembers.get(id) !== binding) this.view.media.restoreCachedChatWindowRow(binding.row);
+    });
   }
 
   /** Cached pages replace bodies at the same indices and retain the measured geometry. */
@@ -328,8 +350,10 @@ export class ChatTimeline {
     if (list == null || origin == null) return;
     const viewport = list.getBoundingClientRect();
     if (viewport.height <= 0) return;
+    const rowOrigin = Math.max(0, this.chatLastScrollTop + origin.getBoundingClientRect().top - viewport.top);
+    let geometryChanged = this.chatViewport != viewport.height || this.chatRowsOrigin != rowOrigin;
     this.chatViewport = viewport.height;
-    this.chatRowsOrigin = Math.max(0, this.chatLastScrollTop + origin.getBoundingClientRect().top - viewport.top);
+    this.chatRowsOrigin = rowOrigin;
     const entries = this.chatRows.value.entries;
     for (let i = 0; i < entries.length; i++) {
       const entry = entries[i];
@@ -344,8 +368,11 @@ export class ChatTimeline {
       if (height > 0 && (previous == null || Math.abs(height - previous) >= 1)) {
         this.chatMeasuredHeights.set(msgId, height);
         this.chatRowOffsets.setHeight(entry.index, height);
+        geometryChanged = true;
       }
     }
+    // Shorter measured rows can shrink a compact window below the actual viewport.
+    if (geometryChanged && this.chatWindowCompact && !this.chatScrolling.value) this.updateChatWindow();
   }
 
   scheduleChatWindowMeasure(): void {
@@ -363,21 +390,25 @@ export class ChatTimeline {
   updateChatWindow(rebuilt: boolean = false): void {
     const count = this.messages.value.length;
     let offset = Math.max(0, this.chatLastScrollTop - this.chatRowsOrigin);
-    if (Date.now() < this.chatWindowAnchorUntil) {
+    const anchoring = Date.now() < this.chatWindowAnchorUntil;
+    if (anchoring) {
       if (this.chatWindowAnchor == "chat-bottom") offset = this.chatRowOffsets.at(count);
       else {
         const index = this.chatRowIndices.get(this.chatWindowAnchor.substring(4));
         if (index != null) offset = this.chatRowOffsets.at(index);
       }
     }
+    const compact = !anchoring && !this.chatScrolling.value && !this.historyLock.value;
     const previous = this.chatRenderWindow.value;
-    if (!rebuilt && this.chatRowOffsets.coversViewport(previous, offset, this.chatViewport)) {
+    if (!rebuilt && (!compact || this.chatWindowCompact) &&
+        this.chatRowOffsets.coversViewport(previous, offset, this.chatViewport)) {
       return;
     }
     // Keep first-page layout and entry behavior identical to the existing chat.
     const next = this.isInitialChatWindow()
       ? new ImRowWindow(0, count, 0, 0)
-      : this.chatRowOffsets.range(offset, this.chatViewport);
+      : this.chatRowOffsets.range(offset, this.chatViewport, compact);
+    this.chatWindowCompact = compact;
     if (!rebuilt && next.start == previous.start && next.end == previous.end) return;
     const active = count > 0 && this.view.session.isChatActive();
     const preparedAt = active ? Date.now() : 0;
@@ -421,8 +452,9 @@ export class ChatTimeline {
           if (message != null) keys.set(entry.key, message.msgId);
         }
         this.chatPerformance.window(this.chatWorkStage(), window.count, keys,
-          this.view.media.activeChatImageWorkers(), this.view.media.chatThumbnailCacheSize(), 0,
-          this.historyCache.measurements(), this.chatRowOffsets.indexAt(Math.max(0, this.chatLastScrollTop - this.chatRowsOrigin)));
+          this.view.media.activeChatImageWorkers(), this.view.media.chatThumbnailCacheSize(),
+          this.chatRowOffsets.indexAt(Math.max(0, this.chatLastScrollTop - this.chatRowsOrigin)),
+          this.chatRowsRetired);
       }, { flush: "post" });
 
     // Index a same-length replacement as well as in-place history prepends and pending sends.
@@ -1188,7 +1220,7 @@ export class ChatTimeline {
     if (!this.view.session.isChatCurrent()) return;
     if (apiResCode(res) != SUCCESS_CODE) {
       this.chatPerformance.historyPage(this.chatWorkStage(), this.messages.value.length, 0, pageStartedAt, pageReceivedAt, false);
-      this.loadFailed.value = true;
+      if (beforeSeq <= 0) this.loadFailed.value = true;
       return;
     }
     const dataRaw = apiResData<any>(res);

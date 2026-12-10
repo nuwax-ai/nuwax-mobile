@@ -1,0 +1,121 @@
+import { hasLoginSession } from "@/utils/authSession";
+import { apiUserInfo } from "@/servers/account";
+import { apiPersonalAgentList, PA_TYPE_ASSISTANT } from "@/servers/personalAgent";
+import { SUCCESS_CODE } from "@/constants/codes.constants";
+import { apiResCode, apiResData } from "@/utils/apiResponse";
+import { peekLoginCheckPending } from "@/utils/profileSetupGate";
+
+/**
+ * 「登录后引导」判定（2026-12-10 产品口径，替换原「弹窗/独立页设置昵称」逻辑）。
+ *
+ * 口径：
+ * - 昵称为空：
+ *   - 已有个人助理（paType=assistant）→ 只展示第一页（设昵称），保存后回首页；
+ *   - 没有个人助理 → 第一页 → 第二页（创建云端助理）。
+ * - 昵称不为空：
+ *   - 已有个人助理 → 直接进首页（不引导）；
+ *   - 没有个人助理 → 直接展示第二页。
+ * - 第一页「跳过」与「下一步」都往下走（有第二页时进第二页，没有则回首页）。
+ *
+ * 触发时机沿用原 gate：只有登录页真实调了登录接口（新 token 落下）才判定一次；
+ * 冷启动（持久登录态）不判定，避免杀 App 重开又弹。本模块只判定不清标记，
+ * 由调用方在跳转成功 / 确认无需引导后清除（接口失败保留标记，下次 onShow 重试）。
+ */
+
+/** 无需引导（判定成功：已设昵称且已有个人助理）。 */
+export const LOGIN_GUIDE_NONE = 0;
+/** 判定失败（未拿到用户信息 / 接口异常）：调用方保留标记，下次再判。 */
+export const LOGIN_GUIDE_FAILED = -1;
+/** 只有第一页：昵称为空，但已有个人助理。 */
+export const LOGIN_GUIDE_NICKNAME_ONLY = 1;
+/** 第一页 → 第二页：昵称为空且没有个人助理。 */
+export const LOGIN_GUIDE_NICKNAME_AND_ASSISTANT = 2;
+/** 直接第二页：昵称已设置且没有个人助理。 */
+export const LOGIN_GUIDE_ASSISTANT = 3;
+
+/** 资料保存完成事件（「我的」等常驻 tab 监听刷新；沿用旧事件名，避免漏改监听方）。 */
+export const LOGIN_GUIDE_COMPLETED_EVENT = "profile_setup_completed";
+
+let inFlight = false;
+
+function readText(value: any): string {
+  return value != null ? `${value}`.trim() : "";
+}
+
+/** 响应 data 中是否存在 paType=assistant 的条目（元素为 UTSJSONObject，键缺失安全回落）。 */
+export function hasAssistantAgent(dataRaw: any): boolean {
+  if (dataRaw == null || !Array.isArray(dataRaw)) {
+    return false;
+  }
+  const list = dataRaw as any[];
+  for (let i = 0; i < list.length; i++) {
+    const item = list[i];
+    if (item == null) {
+      continue;
+    }
+    const obj = item as UTSJSONObject;
+    if (readText(obj["paType"]) == PA_TYPE_ASSISTANT) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** 查当前用户是否已有个人助理；接口失败返回 -1（未知）。 */
+async function queryAssistantState(): Promise<number> {
+  try {
+    const paRes = await apiPersonalAgentList(PA_TYPE_ASSISTANT);
+    if (apiResCode(paRes) != SUCCESS_CODE) {
+      return -1;
+    }
+    return hasAssistantAgent(apiResData<any>(paRes)) ? 1 : 0;
+  } catch (_e) {
+    return -1;
+  }
+}
+
+/**
+ * 解析本次登录应展示的引导步骤（只读判定，不消费标记）。
+ * 返回 LOGIN_GUIDE_*；失败返回 LOGIN_GUIDE_FAILED，调用方保留标记等下次 onShow 重试。
+ */
+export async function resolveLoginGuideStep(): Promise<number> {
+  if (inFlight) {
+    // 已有一次判定在途：本次不算判定结果，调用方别据此清标记
+    return LOGIN_GUIDE_FAILED;
+  }
+  if (peekLoginCheckPending() != true) {
+    return LOGIN_GUIDE_NONE;
+  }
+  if (hasLoginSession() != true) {
+    return LOGIN_GUIDE_NONE;
+  }
+  inFlight = true;
+  try {
+    let userRaw: UTSJSONObject | null = null;
+    try {
+      const userRes = await apiUserInfo();
+      if (apiResCode(userRes) == SUCCESS_CODE) {
+        const data = apiResData<any>(userRes);
+        userRaw = data != null ? (data as UTSJSONObject) : null;
+      }
+    } catch (_e) {
+      // 静默：引导是增强体验，接口异常不该打扰
+    }
+    if (userRaw == null) {
+      return LOGIN_GUIDE_FAILED;
+    }
+    const nickName = readText(userRaw["nickName"]);
+    const assistantState = await queryAssistantState();
+    if (assistantState < 0) {
+      // 助理状态未知：不引导也不错判，保留标记下次重试
+      return LOGIN_GUIDE_FAILED;
+    }
+    const hasAssistant = assistantState == 1;
+    if (nickName.length == 0) {
+      return hasAssistant ? LOGIN_GUIDE_NICKNAME_ONLY : LOGIN_GUIDE_NICKNAME_AND_ASSISTANT;
+    }
+    return hasAssistant ? LOGIN_GUIDE_NONE : LOGIN_GUIDE_ASSISTANT;
+  } finally {
+    inFlight = false;
+  }
+}

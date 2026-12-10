@@ -2,8 +2,12 @@
   <!--
     统一选人页（通讯录）。
 
-    能力：搜索（备注 / 昵称 / 账号 / 展示名）· 单选 / 多选 · 人数上限 ·
+    能力：搜索（备注 / 昵称 / 账号 / 展示名 / 拼音）· 单选 / 多选 · 人数上限 ·
     已选回显与取消 · 额外注入联系人（如群成员）· 滚动分块加载。
+
+    ★拼音搜索只在本地池生效（通讯录 + 注入的群成员）：全拼 zhangsan 与首字母
+      zs 都能命中张三，多音字姓氏（单 / 曾 / 解 / 查…）额外认姓氏读音。平台
+      搜索接口只认账号与昵称，补不进来的人自然搜不到，与本改动无关。
 
     ★数据来源与契约见 utils/im/contactPicker.uts：
       · 调用方构造 ContactPickRequest → openContactPicker；
@@ -141,6 +145,7 @@
     emitContactPickResult,
     takeContactPickRequest,
   } from "@/utils/im/contactPicker";
+  import { cnHasHanzi, cnPinyinFull, cnPinyinFullSurname, cnPinyinInitials, cnPinyinInitialsSurname } from "@/utils/cn-pinyin";
   import { getCachedMyInfo } from "@/utils/im/myInfoCache";
   import { imAvatarDisplayUrl, resolveImAvatarDisplay } from "@/utils/imAvatarDisplay";
   import { emptyI18nParams, t as translateFn, toI18nParams } from "@/utils/i18n";
@@ -172,6 +177,10 @@
     isContact: boolean = true;
     /** 行尾小标签（群成员 / 智能体），已翻译，空串不画。 */
     tag: string = "";
+    /** 拼音搜索键（小写、去符号）：全拼串，多字段以 | 分隔；无汉字时为空。 */
+    searchFull: string = "";
+    /** 拼音搜索键：首字母串（zs），多字段以 | 分隔；无汉字时为空。 */
+    searchInitials: string = "";
   }
 
   const AVATAR_SIZE_RPX = 88;
@@ -344,6 +353,47 @@
     return "用户" + entry.userId;
   }
 
+  /**
+   * 预算拼音搜索键（全拼 / 首字母）。
+   * ★建行时算一次、挂在行上，搜索只做 indexOf：通讯录一次可到 500 行，若每次
+   *   输入都现转拼音，键盘连打会把过滤延迟堆到几十毫秒（列表是同步 computed）。
+   * ★多字段（展示名 / 备注 / 昵称 / 账号）用 | 分隔，避免两段拼接产生跨字段的
+   *   伪读音（备注「李」+ 昵称「安」不该被 "lian" 命中）。
+   * ★只在含汉字时生成：纯英文名 / 账号原有 indexOf 已覆盖，不必再存一份小写串。
+   */
+  function buildPinyinSearchKeys(row: PickRow): void {
+    const texts: string[] = [row.displayName, row.remark, row.nickName, row.userName];
+    const seen = new Set<string>();
+    const fulls: string[] = [];
+    const inits: string[] = [];
+    for (let i = 0; i < texts.length; i++) {
+      const text = texts[i];
+      if (text.length == 0 || seen.has(text) || !cnHasHanzi(text)) {
+        continue;
+      }
+      seen.add(text);
+      const full = cnPinyinFull(text);
+      const initials = cnPinyinInitials(text);
+      if (full.length > 0) {
+        fulls.push(full);
+      }
+      if (initials.length > 0) {
+        inits.push(initials);
+      }
+      // 多音字姓氏（单 / 曾 / 解 / 查…）：首字按姓氏读音再补一份，两种读音都能搜到
+      const fullAlt = cnPinyinFullSurname(text);
+      const initialsAlt = cnPinyinInitialsSurname(text);
+      if (fullAlt.length > 0 && fullAlt != full) {
+        fulls.push(fullAlt);
+      }
+      if (initialsAlt.length > 0 && initialsAlt != initials) {
+        inits.push(initialsAlt);
+      }
+    }
+    row.searchFull = fulls.join("|");
+    row.searchInitials = inits.join("|");
+  }
+
   function rowFromEntry(entry: ContactPickEntry): PickRow {
     const row = new PickRow();
     row.userId = entry.userId;
@@ -356,6 +406,7 @@
     row.isAgent = entry.isAgent;
     row.isContact = entry.isContact;
     row.tag = entry.tag;
+    buildPinyinSearchKeys(row);
     return row;
   }
 
@@ -645,6 +696,26 @@
 
   // ===== 搜索 =====
 
+  /**
+   * 拼音查询归一：只在「纯小写字母 + 空格」时返回去空格的串，否则返回空串。
+   * ★含中文 / 数字 / 符号的查询（中文名、账号、手机号）一律不走拼音，
+   *   避免把这类精确查询当成拼音去捞一批不相干的人。
+   */
+  function pinyinQueryOf(query: string): string {
+    let out = "";
+    for (let i = 0; i < query.length; i++) {
+      const cp = query.charCodeAt(i) ?? 0;
+      if (cp == 0x20) {
+        continue;
+      }
+      if (cp < 0x61 || cp > 0x7a) {
+        return "";
+      }
+      out += query.charAt(i);
+    }
+    return out;
+  }
+
   function matchesQuery(row: PickRow, query: string): boolean {
     if (row.displayName.toLowerCase().indexOf(query) >= 0) {
       return true;
@@ -657,6 +728,16 @@
     }
     if (row.userName.length > 0 && row.userName.toLowerCase().indexOf(query) >= 0) {
       return true;
+    }
+    // 拼音：全拼 zhangsan / 拼音首字母 zs 都能命中「张三」
+    const pyQuery = pinyinQueryOf(query);
+    if (pyQuery.length > 0) {
+      if (row.searchFull.length > 0 && row.searchFull.indexOf(pyQuery) >= 0) {
+        return true;
+      }
+      if (row.searchInitials.length > 0 && row.searchInitials.indexOf(pyQuery) >= 0) {
+        return true;
+      }
     }
     return false;
   }

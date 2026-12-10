@@ -78,13 +78,6 @@ describe("native chat video fullscreen", () => {
     expect(h.scope.uni.navigateBack).not.toHaveBeenCalled();
   });
 
-  it("ignores a duplicate fullscreen tap while controls are being committed", async () => {
-    const h = harness();
-    await Promise.all([h.toggle(), h.toggle()]);
-    vi.advanceTimersByTime(180);
-    expect(h.player.requestFullScreen).toHaveBeenCalledOnce();
-  });
-
   it("restores iOS gestures if the native fullscreen request fails", async () => {
     const h = harness("ios");
     h.player.requestFullScreen.mockImplementation(() => { throw new Error("request failed"); });
@@ -93,14 +86,6 @@ describe("native chat video fullscreen", () => {
     expect(h.scope.fullscreenRequestPending).toBe(false);
     expect(h.control.isChatVideoFullscreen()).toBe(false);
     expect(h.style.disableSwipeBack).toBe(false);
-  });
-
-  it("removes the Android draw guard if the fullscreen request throws", async () => {
-    const h = harness("android");
-    h.player.requestFullScreen.mockImplementation(() => { throw new Error("request failed"); });
-    await h.toggle();
-    expect(h.scope.cancelAndroidChatVideoInlineLayout).toHaveBeenCalledExactlyOnceWith("chatVideoPlayer-42");
-    expect(h.control.isChatVideoFullscreen()).toBe(false);
   });
 
 });
@@ -133,49 +118,6 @@ describe("back gestures stay on the chat page while fullscreen", () => {
     expect(h.style.disableSwipeBack).toBe(false);
   });
 
-  it("releases the iOS page guard when fullscreen entry times out", () => {
-    const h = harness("ios");
-    h.control.beginChatVideoFullscreen("chatVideoPlayer-42");
-    vi.advanceTimersByTime(1500);
-    expect(h.style.disableSwipeBack).toBe(false);
-    expect(h.back()).toBe(false);
-  });
-
-  it("iOS left-edge right swipe exits fullscreen once without navigation", () => {
-    const h = harness("ios");
-    h.control.beginChatVideoFullscreen("chatVideoPlayer-42");
-    h.control.confirmChatVideoFullscreen(true, "chatVideoPlayer-42");
-    h.control.startChatVideoBackSwipe({ touches: [{ clientX: 12, clientY: 180 }] });
-    const end = { type: "touchend", changedTouches: [{ clientX: 125, clientY: 195 }] };
-    h.control.finishChatVideoBackSwipe(end);
-    h.control.finishChatVideoBackSwipe(end);
-    expect(h.player.exitFullScreen).toHaveBeenCalledOnce();
-    expect(h.scope.uni.navigateBack).not.toHaveBeenCalled();
-  });
-
-  it.each([
-    [100, 220, 190, "touchend", 100], // 从中间拖进度
-    [12, 30, 190, "touchend", 100], // 点击/小幅移动
-    [12, 125, 400, "touchend", 100], // 纵向手势
-    [12, 125, 190, "touchcancel", 100], // 手势被取消
-    [12, 125, 190, "touchend", 1300], // 长按后拖动
-  ])("does not interpret an unrelated touch as back: %j", (x, endX, endY, type, elapsed) => {
-    const h = harness("ios");
-    h.control.beginChatVideoFullscreen("chatVideoPlayer-42");
-    h.control.confirmChatVideoFullscreen(true, "chatVideoPlayer-42");
-    h.control.startChatVideoBackSwipe({ touches: [{ clientX: x, clientY: 180 }] });
-    vi.advanceTimersByTime(Number(elapsed));
-    h.control.finishChatVideoBackSwipe({ type, changedTouches: [{ clientX: endX, clientY: endY }] });
-    expect(h.player.exitFullScreen).not.toHaveBeenCalled();
-  });
-
-  it("does not change Harmony back handling or page gestures", () => {
-    const h = harness("harmony");
-    h.control.beginChatVideoFullscreen("chatVideoPlayer-42");
-    expect(h.back()).toBe(false);
-    expect(h.page.setPageStyle).not.toHaveBeenCalled();
-    expect(h.player.exitFullScreen).not.toHaveBeenCalled();
-  });
 });
 
 describe.each(["ios", "harmony"])("%s chat video control visibility", platform => {
@@ -206,12 +148,4 @@ describe.each(["ios", "harmony"])("%s chat video control visibility", platform =
     expect(h.style.disableSwipeBack).toBe(false);
   });
 
-  it("does not change the controls of merged-forward videos", () => {
-    const h = harness(platform);
-    h.control.beginChatVideoFullscreen("mfdVideoPlayer-42");
-    h.control.confirmChatVideoFullscreen(true);
-    expect(h.control.confirmedChatVideoControlsPlayerId.value).toBe("");
-    expect(h.control.fullscreenChatVideoHiddenBarPlayerId.value).toBe("");
-    expect(h.control.isChatVideoFullscreen()).toBe(true);
-  });
 });

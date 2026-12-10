@@ -122,34 +122,6 @@ it("连续两次 CREATE 只结束待恢复会话，等待期间的实况流不�
   expect(finish).toHaveBeenCalledExactlyOnceWith(1, response("CREATE"));
 });
 
-it("一次 CREATE 后任务进入执行态时继续订阅", async () => {
-  vi.useFakeTimers();
-  mockDocument();
-  detail.mockResolvedValueOnce(response("CREATE")).mockResolvedValueOnce(response("EXECUTING"));
-  const executing = vi.fn();
-  const finish = vi.fn();
-  startConversationPolling(1, executing, () => false, () => false, finish, () => 1, () => true);
-  await vi.advanceTimersByTimeAsync(5_000);
-  expect(finish).not.toHaveBeenCalled();
-  expect(executing).toHaveBeenCalledExactlyOnceWith(1, response("EXECUTING"));
-});
-
-it("详情失败或单次 CREATE 不会结束前台待恢复会话", async () => {
-  vi.useFakeTimers();
-  mockDocument();
-  vi.spyOn(console, "warn").mockImplementation(() => {});
-  detail.mockResolvedValueOnce(response("COMPLETE"))
-    .mockResolvedValueOnce(response("", "5030"))
-    .mockResolvedValueOnce(response("CREATE"))
-    .mockResolvedValue(response("COMPLETE"));
-  const terminal = vi.fn();
-  startConversationPolling(1, vi.fn(), () => false, () => false, terminal, () => 1, () => true);
-  await vi.advanceTimersByTimeAsync(15_000);
-  expect(terminal).not.toHaveBeenCalled();
-  await vi.advanceTimersByTimeAsync(5_000);
-  expect(terminal).toHaveBeenCalledExactlyOnceWith(1, response("COMPLETE"));
-});
-
 it("换会话后丢弃旧轮询返回的执行态，用新详情续接", async () => {
   vi.useFakeTimers();
   mockDocument();

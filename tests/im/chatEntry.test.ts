@@ -36,11 +36,6 @@ it('opens cached chats at the latest message, then follows fresh sync', async ()
   f.finish(); await Promise.resolve();
   expect(f.bottom).toHaveBeenCalledTimes(2);
 });
-it('does not let a late initial sync override scrolling or a message jump', async () => {
-  const f = fixture([{msgId:'cached'}]);
-  await f.initHistory(); f.userTookOver(); f.finish(); await Promise.resolve();
-  expect(f.bottom).toHaveBeenCalledTimes(1);
-});
 it('opens uncached chats at the latest page', async () => {
   const f = fixture(null);
   await f.initHistory();

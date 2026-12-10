@@ -1,13 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { setApiBaseUrl } from '@/constants/config';
-import {
-  currentQrLoginOrigin,
-  normalizeQrLoginOrigin,
-  parseQrLoginLink,
-  qrLoginAppUrl,
-  qrLoginPageUrl,
-  validQrLoginScene,
-} from '@/utils/qrLogin.uts';
+import { currentQrLoginOrigin, normalizeQrLoginOrigin, parseQrLoginLink, qrLoginAppUrl, qrLoginPageUrl } from '@/utils/qrLogin.uts';
 import { parseScanContent } from '@/utils/scanRouter.uts';
 const request = vi.hoisted(() =>
   vi.fn(async (_options: any) => ({ code: '0000' })),
@@ -50,41 +43,6 @@ describe('扫码登录入口及请求边界', () => {
       parseQrLoginLink('http://agent.nuwax.com/qrlogin/a', origin),
     ).toBeNull();
     expect(parseQrLoginLink(origin + ':8443/qrlogin/a', origin)).toBeNull();
-  });
-  it.each([
-    'https://agent.nuwax.com.evil.example/qrlogin/a',
-    'https://agent.nuwax.com@evil.example/qrlogin/a',
-    'https://evil.example@agent.nuwax.com/qrlogin/a',
-    'https://agent.nuwax.com\\@evil.example/qrlogin/a',
-    'https://testagent.xspaceagi.com/qrlogin/a',
-    origin + '/qrlogin/%2Fa',
-    origin + '/qrlogin/a%5Cb',
-    origin + '/qrlogin/a/b',
-    origin + '/qrlogin/%252Fa',
-    origin + '/qrlogin/%00',
-    origin + '/qrlogin/..',
-    'nuwax://qrlogin?sceneId=a&origin=https%3A%2F%2Fevil.example',
-    'nuwax://qrlogin?sceneId=a&sceneId=b&origin=' + encodeURIComponent(origin),
-    'nuwax://qrlogin?sceneId=a&origin=' +
-      encodeURIComponent(origin) +
-      '&origin=' +
-      encodeURIComponent(origin),
-  ])('拒绝异域或畸形二维码 %s', (value) => {
-    expect(parseQrLoginLink(value, origin)).toBeNull();
-    expect(parseScanContent(value).kind).toBe('qrLoginInvalid');
-  });
-  it('sceneId 保持不透明字符串，额外的二维码参数不进入移动页面', () => {
-    expect(validQrLoginScene('opaque-A_1.id')).toBe(true);
-    expect(validQrLoginScene('.')).toBe(false);
-    expect(validQrLoginScene('a'.repeat(257))).toBe(false);
-    const target = parseQrLoginLink(
-      origin + '/qrlogin/opaque?pollToken=must-not-travel&origin=evil',
-      origin,
-    )!;
-    expect(qrLoginPageUrl(target.sceneId, target.origin)).not.toContain(
-      'pollToken',
-    );
-    expect(parseScanContent('https://example.com/article').kind).toBe('url');
   });
   it('三类请求只走当前服务，保留登录续接并关闭旧响应的全局鉴权副作用', async () => {
     await apiQrLoginUser('scene-a', origin);

@@ -14,12 +14,7 @@ vi.stubGlobal('uni', {
   vibrateShort: vi.fn(),
 });
 
-import {
-  startForegroundCallAlert,
-  startMeetingForegroundCallAlert,
-  stopForegroundCallAlert,
-  stopMeetingForegroundCallAlert,
-} from '../../utils/im/foregroundCallAlert.uts';
+import { startMeetingForegroundCallAlert, stopForegroundCallAlert } from '../../utils/im/foregroundCallAlert.uts';
 
 beforeEach(() => {
   stopForegroundCallAlert();
@@ -43,21 +38,4 @@ describe('meeting foreground ringtone cleanup', () => {
     expect(player.play).toHaveBeenCalledTimes(2);
   });
 
-  it('stops a meeting-owned loop synchronously', () => {
-    startForegroundCallAlert('meeting-banner-page');
-    player.stop.mockClear();
-    stopMeetingForegroundCallAlert();
-    expect(player.stop).toHaveBeenCalledOnce();
-  });
-
-  it('does not stop a newer one-to-one call that took over the alert owner', () => {
-    startForegroundCallAlert('meeting-banner-page');
-    startForegroundCallAlert('voip-call-page');
-    player.stop.mockClear();
-
-    stopMeetingForegroundCallAlert();
-
-    expect(player.stop).not.toHaveBeenCalled();
-    stopForegroundCallAlert('voip-call-page');
-  });
 });

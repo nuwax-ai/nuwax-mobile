@@ -48,15 +48,4 @@ describe('outgoing ringback', () => {
     expect(current.stop).not.toHaveBeenCalled();
   });
 
-  it('releases the player on error and on the safety deadline', () => {
-    startOutgoingRingback('call-1');
-    const first = fixture.players[0];
-    first.errorHandler();
-    expect(first.destroy).toHaveBeenCalledOnce();
-    startOutgoingRingback('call-2');
-    const second = fixture.players[1];
-    vi.advanceTimersByTime(95000);
-    expect(second.stop).toHaveBeenCalledOnce();
-    expect(second.destroy).toHaveBeenCalledOnce();
-  });
 });

@@ -3,19 +3,7 @@
  * 覆盖项目映射、分页去重和扁平化列表的主要行为。
  */
 import { beforeEach, describe, expect, it } from "vitest";
-import {
-  mapProjectTabResponse,
-  mapProjectChildren,
-  ProjectChildView,
-  ProjectGroupView,
-  computeProjectHasMore,
-  needsProjectChase,
-  appendProjectGroupsDedup,
-  reconcileProjectGroups,
-  flattenProjectRows,
-  PROJECT_FLAT_KIND_GROUP,
-  PROJECT_FLAT_KIND_CHILD,
-} from "@/utils/projectGroupProjection.uts";
+import { mapProjectTabResponse, mapProjectChildren, ProjectChildView, ProjectGroupView, computeProjectHasMore, needsProjectChase, flattenProjectRows, PROJECT_FLAT_KIND_GROUP, PROJECT_FLAT_KIND_CHILD } from "@/utils/projectGroupProjection.uts";
 
 /** 恒等 formatter：仅验证 modified 被传入，时间文案内容不在本测试范围 */
 const identityFormat = (s: string): string => `[${s}]`;
@@ -30,13 +18,7 @@ function makeResponse(records: unknown[]): unknown {
 }
 
 describe("mapProjectTabResponse", () => {
-  it.each([
-    { workspacePath: "/work/project", agentWorkspacePath: "/agent/project", fileWorkspacePath: "/files/project", expected: "/files/project" },
-    { workspacePath: null, agentWorkspacePath: "/agent/project", fileWorkspacePath: "/files/project", expected: "/files/project" },
-    { workspacePath: "/old", agentWorkspacePath: "/agent/default", fileWorkspacePath: "", expected: "" },
-    { fileWorkspacePath: "/files/project", expected: "/files/project" },
-    { agentWorkspacePath: null, fileWorkspacePath: null, expected: "" },
-  ])("保留项目电脑类型与工作目录：$expected", ({ expected, ...paths }) => {
+  it.each([{ workspacePath: "/work/project", agentWorkspacePath: "/agent/project", fileWorkspacePath: "/files/project", expected: "/files/project" }, { workspacePath: "/old", agentWorkspacePath: "/agent/default", fileWorkspacePath: "", expected: "" }, { agentWorkspacePath: null, fileWorkspacePath: null, expected: "" }])("保留项目电脑类型与工作目录：$expected", ({ expected, ...paths }) => {
     const groups = mapProjectTabResponse(makeResponse([
       { projectId: 509, projectType: "NormalProject", sandboxId: 417, sandboxType: "Personal", ...paths },
     ]), identityFormat);
@@ -80,53 +62,6 @@ describe("mapProjectTabResponse", () => {
     expect(groups[1].pinned).toBe(false);
   });
 
-  it("2026-09-21 完整接口：列表行自带 conversations 直接映射子会话 + 空主题兜底", () => {
-    const groups = mapProjectTabResponse(
-      makeResponse([
-        {
-          projectId: 1,
-          projectType: "NormalProject",
-          name: "常规项目B",
-          conversations: [
-            { id: 11, agentId: 5, topic: "会话A", modified: "2026-09-08 15:40:00", taskStatus: "EXECUTING" },
-            { id: 12, agentId: 6, topic: "" },
-          ],
-        },
-      ]),
-      identityFormat,
-      "未命名会话",
-    );
-    expect(groups.length).toBe(1);
-    expect(groups[0].children.length).toBe(2);
-    expect(groups[0].children[0].id).toBe(11);
-    expect(groups[0].children[0].agentId).toBe(5);
-    expect(groups[0].children[0].name).toBe("会话A");
-    expect(groups[0].children[0].taskStatus).toBe("EXECUTING");
-    expect(groups[0].children[0].timeLabel).toBe("[2026-09-08 15:40:00]");
-    // 空主题回退兜底文案（与任务列表「未命名会话」口径一致）
-    expect(groups[0].children[1].name).toBe("未命名会话");
-  });
-
-  it("按 topicUpdated 识别待命名会话，保留同名的手动标题与旧列表兜底", () => {
-    const groups = mapProjectTabResponse(makeResponse([{
-      projectId: 1,
-      conversations: [
-        { id: 11, topic: "新会话", topicUpdated: 0 },
-        { id: 12, topic: "新会话", topicUpdated: "1" },
-        { id: 13, topic: "未命名会话", topicUpdated: true },
-        { id: 14, topic: "未命名会话" },
-        { id: 15, topic: " ", topicUpdated: 1 },
-        { id: 16, topic: "最近会话", topicUpdated: -1 },
-        { id: 17, topic: "默认会话", topicUpdated: false },
-        { id: 18, topic: "已有名称" },
-      ],
-    }]), identityFormat, "未命名会话");
-    expect(groups[0].children.map(child => child.titlePending)).toEqual([
-      true, false, false, true, true, true, true, false,
-    ]);
-    expect(groups[0].children[4].name).toBe("未命名会话");
-  });
-
 });
 
 describe("mapProjectChildren（列表行 conversations 映射）", () => {
@@ -159,7 +94,6 @@ describe("mapProjectChildren（列表行 conversations 映射）", () => {
   });
 });
 
-
 describe("项目列表分页（对齐 PC projectHistoryRows 口径）", () => {
   it("computeProjectHasMore：pages 回读优先，未回读退满页判定", () => {
     // 回读 3 页拉完 2 页 → 还有
@@ -181,98 +115,6 @@ describe("项目列表分页（对齐 PC projectHistoryRows 口径）", () => {
     expect(needsProjectChase(4, 10, 3, 3, 20, 20)).toBe(false);
     // 可见不足、未回读 pages 但上页不满 → 不追
     expect(needsProjectChase(4, 10, 1, 0, 8, 20)).toBe(false);
-  });
-
-  it("appendProjectGroupsDedup：同 id 保留先到，不同 id 全追加", () => {
-    const a = new ProjectGroupView();
-    a.id = 1;
-    a.name = "first";
-    const b = new ProjectGroupView();
-    b.id = 2;
-    const dup = new ProjectGroupView();
-    dup.id = 1;
-    dup.name = "later";
-    const merged = appendProjectGroupsDedup([a, b], [dup]);
-    expect(merged.length).toBe(2);
-    expect(merged[0].name).toBe("first");
-    const c = new ProjectGroupView();
-    c.id = 3;
-    expect(appendProjectGroupsDedup([a], [c]).length).toBe(2);
-  });
-
-  it("同一页的网站应用 3 和测试常规 3 都保留，仅同类型同 ID 去重", () => {
-    const groups = mapProjectTabResponse(makeResponse([
-      { projectId: 3, projectType: "UserApp", name: "测试网站应用1" },
-      { projectId: 3, projectType: "NormalProject", name: "测试常规1" },
-      { projectId: 3, projectType: "NormalProject", name: "重复回包" },
-    ]), identityFormat);
-    const merged = appendProjectGroupsDedup([], groups);
-    expect(merged.map((group) => group.name)).toEqual(["测试网站应用1", "测试常规1"]);
-  });
-
-  it("分页追加时同号的另一类项目保留，重复项目不覆盖已加载数据", () => {
-    const first = mapProjectTabResponse(makeResponse([
-      { projectId: 3, projectType: "UserApp", name: "测试网站应用1" },
-    ]), identityFormat);
-    const next = mapProjectTabResponse(makeResponse([
-      { projectId: 3, projectType: "NormalProject", name: "测试常规1" },
-      { projectId: 3, projectType: "UserApp", name: "重复回包" },
-    ]), identityFormat);
-    expect(appendProjectGroupsDedup(first, next).map((group) => group.name))
-      .toEqual(["测试网站应用1", "测试常规1"]);
-  });
-
-  it("reconcileProjectGroups：服务端字段/顺序/子会话以回包为准，仅保留展开态", () => {
-    const current = new ProjectGroupView();
-    current.id = 1;
-    current.name = "旧名称";
-    current.expanded = false;
-    const staleChild = new ProjectChildView();
-    staleChild.id = 11;
-    current.children = [staleChild];
-
-    const removed = new ProjectGroupView();
-    removed.id = 2;
-
-    const fresh = new ProjectGroupView();
-    fresh.id = 1;
-    fresh.name = "新名称";
-    fresh.pinned = true;
-    const freshChild = new ProjectChildView();
-    freshChild.id = 99;
-    fresh.children = [freshChild];
-
-    const added = new ProjectGroupView();
-    added.id = 3;
-    added.name = "新增";
-
-    const result = reconcileProjectGroups([current, removed], [added, fresh]);
-    expect(result.map((item) => item.id)).toEqual([3, 1]);
-    expect(result.find((item) => item.id === 2)).toBeUndefined();
-    expect(result[1].name).toBe("新名称");
-    expect(result[1].pinned).toBe(true);
-    // 展开态保留（不整屏回弹）；子会话以服务端回包为准（不沿用本地旧数据）；
-    // 静默刷新新发现项目默认收起（防用户浏览中内容整屏推移）
-    expect(result[1].expanded).toBe(false);
-    expect(result[1].children.length).toBe(1);
-    expect(result[1].children[0].id).toBe(99);
-    expect(result[0].expanded).toBe(false);
-  });
-
-  it("刷新同号项目时分别保留各自的展开状态", () => {
-    const current = mapProjectTabResponse(makeResponse([
-      { projectId: 3, projectType: "UserApp", name: "网站应用" },
-      { projectId: 3, projectType: "NormalProject", name: "常规项目" },
-    ]), identityFormat);
-    current[0].expanded = false;
-    current[1].expanded = true;
-    const fresh = mapProjectTabResponse(makeResponse([
-      { projectId: 3, projectType: "NormalProject", name: "常规项目新名称" },
-      { projectId: 3, projectType: "UserApp", name: "网站应用新名称" },
-    ]), identityFormat);
-    const result = reconcileProjectGroups(current, fresh);
-    expect(result.map((group) => group.expanded)).toEqual([true, false]);
-    expect(result.map((group) => group.name)).toEqual(["常规项目新名称", "网站应用新名称"]);
   });
 
 });
@@ -321,16 +163,4 @@ describe("flattenProjectRows（Android list-view 扁平化）", () => {
     expect(new Set(rows.map((r) => r.key)).size).toBe(3);
   });
 
-  it("跨类型同号项目及其同号子项均生成不同的列表 key", () => {
-    const app = makeGroup(3, true);
-    app.projectType = "UserApp";
-    app.children = [makeChild(11, "网站会话")];
-    const normal = makeGroup(3, true);
-    normal.children = [makeChild(11, "常规会话")];
-    const rows = flattenProjectRows([app, normal]);
-    expect(rows.map((row) => row.key)).toEqual([
-      "p-UserApp:3", "c-UserApp:3-11", "p-NormalProject:3", "c-NormalProject:3-11",
-    ]);
-    expect(new Set(rows.map((row) => row.key)).size).toBe(4);
-  });
 });

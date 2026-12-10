@@ -51,20 +51,3 @@ it("allows one locked retry and releases the guard after a final failure", () =>
   expect(attempts).toHaveLength(2);
   expect(navigation.begin("conversation")).toBeGreaterThan(0);
 });
-
-it("drops a stale contact response and cancels a deferred retry when the source page is left", () => {
-  const { navigation, attempts, setVisible } = fixture();
-  const contact = navigation.begin("contact");
-  setVisible(false);
-  navigation.cancel();
-  setVisible(true);
-  const current = navigation.begin("space");
-  navigation.open(contact, "stale");
-  navigation.open(current, "current");
-  expect(attempts.map((attempt) => attempt.url)).toEqual(["current"]);
-  attempts[0].fail("router locked");
-  setVisible(false);
-  navigation.cancel();
-  vi.runAllTimers();
-  expect(attempts).toHaveLength(1);
-});

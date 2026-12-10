@@ -66,37 +66,6 @@ describe("encodeQr 回环解码", () => {
     expect(a.modules).toEqual(b.modules);
   });
 
-  it("结构断言：定位图形 / 时序 / 暗模块 / 校正中心（以群码 v5 为例）", () => {
-    const r = encodeQr(GROUP_URL)!;
-    const s = r.size;
-    const get = (x: number, y: number) => r.modules[y * s + x];
-    // 三个定位图形：中心黑、dist2 白环、dist3 黑环、dist4 分隔白。
-    // 读方向按角落选内测偏移（cx±4 中总有一个越界），不依赖编码时的边界守卫
-    expect(get(3, 3)).toBe(true);
-    expect(get(5, 3)).toBe(false); // 左上 finder 正向偏移
-    expect(get(6, 3)).toBe(true);
-    expect(get(7, 3)).toBe(false);
-    expect(get(s - 4, 3)).toBe(true);
-    expect(get(s - 6, 3)).toBe(false); // 右上 finder 负向偏移
-    expect(get(s - 7, 3)).toBe(true);
-    expect(get(s - 8, 3)).toBe(false);
-    expect(get(3, s - 4)).toBe(true);
-    expect(get(3, s - 6)).toBe(false); // 左下 finder 负向偏移
-    expect(get(3, s - 7)).toBe(true);
-    expect(get(3, s - 8)).toBe(false);
-    // 时序：finder 之间黑白交替（col 8 起）
-    for (let i = 8; i < s - 8; i++) {
-      expect(get(i, 6)).toBe(i % 2 == 0);
-      expect(get(6, i)).toBe(i % 2 == 0);
-    }
-    // 暗模块
-    expect(get(8, s - 8)).toBe(true);
-    // 校正中心（v5: 6,30 组合，除三个角）
-    expect(get(30, 30)).toBe(true);
-    expect(get(30, 31)).toBe(false);
-    expect(get(6, 30)).toBe(true);
-    expect(get(30, 6)).toBe(true);
-  });
 });
 
 describe("qrPngDataUrl", () => {

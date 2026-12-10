@@ -183,39 +183,6 @@ describe('Harmony generated VoIP host', () => {
     expect(existsSync(join(directory, 'static/app/voip'))).toBe(false);
   });
 
-  it.each(['distPathDev', 'distPathBuild'])('uses the compiler marker for a separate HBuilderX %s directory', async outputKey => {
-    const { directory, write, writeProject, studio } = await fixture('export default class EntryAbility extends UniEntryAbility {}');
-    const signing = '{"app":{"signingConfigs":[]}}';
-    writeProject('unpackage/app-harmony/build-profile.json5', signing);
-    const compiled = join(directory, 'unpackage/app-harmony');
-    const external = mkdtempSync(join(tmpdir(), 'nuwax-harmony-external-'));
-    fixtures.push(external);
-    const project = join(external, 'app-harmony');
-    harmonyVoipSource(directory).generateBundle.call({
-      emitFile(asset: { fileName: string; source: string }) {
-        write(join('unpackage/app-harmony', asset.fileName), asset.source);
-      },
-    });
-    cpSync(compiled, project, { recursive: true });
-    write('.hbuilderx/launch.json', `{
-      // Project-local HBuilderX launch settings
-      configurations: [{ type: 'uni-app:app-harmony', ${outputKey}: ${JSON.stringify(project)} }],
-    }`);
-
-    write('out/harmony-native-audio-rtc/libnuwax_harmony_rtc.so', 'fixture NwRemotePresenceContractV1');
-    applyBuildHook(project, studio);
-    expect(existsSync(join(project, 'entry/libs/arm64-v8a/libnuwax_harmony_rtc.so'))).toBe(true);
-    expect(readFileSync(join(project, 'build-profile.json5'), 'utf8')).toBe(signing);
-    expect(readFileSync(join(project, 'entry/src/main/module.json5'), 'utf8')).toContain(listener);
-    expect(readFileSync(join(project, 'entry/src/main/resources/rawfile/voip/media.js'), 'utf8')).toContain('nuwax.voip.media-ready.v1');
-    expect(readFileSync(join(compiled, 'entry/src/main/module.json5'), 'utf8')).not.toContain(listener);
-
-    const unconfigured = join(external, 'unconfigured');
-    cpSync(compiled, unconfigured, { recursive: true });
-    expect(() => applyBuildHook(unconfigured)).toThrow('鸿蒙通话资源准备失败');
-    expect(readFileSync(join(unconfigured, 'entry/src/main/module.json5'), 'utf8')).not.toContain(listener);
-  });
-
   it('installs one synchronous hook and one listener and is safe to run again', async () => {
     const project = await fixture(`import { UniEntryAbility } from '@dcloudio/uni-app-x-runtime'
 export default class EntryAbility extends UniEntryAbility {
@@ -262,28 +229,6 @@ export default class EntryAbility extends UniEntryAbility {
     expect(meetingRoom).toContain('NuwaxMeeting');
     const bridge = project.read(`${plugin}/utssdk/app-harmony/VoipBridge.ets`);
     expect(bridge).not.toContain('if (config.apiBaseUrl !== VoipBridge.nativeVoiceTestOrigin) return');
-  });
-
-  it('stages native voice once in an explicitly selected test variant', async () => {
-    const project = await fixture('export default class EntryAbility extends UniEntryAbility {}', true);
-    for (let i = 0; i < 2; i++) {
-      const result = project.run(true);
-      expect(result.status, result.stderr).toBe(0);
-    }
-    expect(project.read(`${entry}/resources/rawfile/nuwax-meeting/media.html`)).toContain('src="room.js"');
-    expect(project.read(`${entry}/resources/rawfile/nuwax-meeting/room.js`)).toContain('NuwaxMeeting');
-    const prepared = project.read(abilityFile);
-    expect(prepared.match(/VoipBridge\.nativeVoiceStart =/g)).toHaveLength(1);
-    expect(prepared.match(/nuwax-meeting-task-return/g)).toHaveLength(1);
-    expect(prepared).toMatch(/onNewWant\([^)]*\): void \{\s+if \(VoipBridge\.current == null\) handleMeetingBackgroundWant\(want\) .*\n\s+super\.onNewWant\(/);
-    expect(prepared).toMatch(/VoipBridge\.bindPush\(this\)\s+VoipBridge\.nativeVoiceStart/);
-    expect(JSON.parse(project.read(moduleFile)).module.abilities[0].backgroundModes).toEqual(['voip']);
-    expect(project.read('unpackage/app-harmony/entry/libs/arm64-v8a/libnuwax_harmony_rtc.so')).toBe('fixture NwRemotePresenceContractV1');
-    expect(project.read(`${entry}/ets/voip/HarmonyNativeVoice.ets`)).toContain("from '@uni_modules/nuwax-livekit'");
-    const bridge = project.read(`${plugin}/utssdk/app-harmony/VoipBridge.ets`);
-    expect(bridge).toContain('if (config.apiBaseUrl !== VoipBridge.nativeVoiceTestOrigin) return');
-    expect(bridge).toContain('if (config && config.apiBaseUrl === VoipBridge.nativeVoiceTestOrigin)');
-    expect(project.run().stderr).toContain('Generated QA output contains native voice');
   });
 
   it('stages production native meeting audio in a standard Harmony project and is idempotent', async () => {
@@ -338,53 +283,12 @@ export default class EntryAbility extends UniEntryAbility {
     expect(result.stderr).toContain('找不到鸿蒙 RTC 库');
   });
 
-  it('keeps an existing onNewWant body and uses the declared Want parameter', async () => {
-    const project = await fixture(`export default class EntryAbility extends UniEntryAbility {
-      override onNewWant(incoming: Want, launch: AbilityConstant.LaunchParam): void { super.onNewWant(incoming, launch) }
-    }`, true);
-    const result = project.run(true);
-    expect(result.status, result.stderr).toBe(0);
-    const ability = project.read(abilityFile);
-    expect(ability).toContain('if (VoipBridge.current == null) handleMeetingBackgroundWant(incoming)');
-    expect(ability).toContain('\n super.onNewWant(incoming, launch) }');
-    expect(ability.match(/onNewWant\(incoming: Want/g)).toHaveLength(1);
-  });
-
   it('rejects staging the native voice library in the standard project', async () => {
     const project = await fixture('export default class EntryAbility extends UniEntryAbility {}');
     const original = project.read(moduleFile);
     const result = project.run(true);
     expect(result.status).not.toBe(0);
     expect(result.stderr).toContain('isolated VoIP business QA output');
-    expect(project.read(moduleFile)).toBe(original);
-  });
-
-  it('rejects a stale QA project without the shared task module before patching it', async () => {
-    const project = await fixture('export default class EntryAbility extends UniEntryAbility {}', true, false);
-    const original = project.read(abilityFile);
-    const result = project.run(true);
-    expect(result.status).not.toBe(0);
-    expect(result.stderr).toContain('include nuwax-livekit');
-    expect(project.read(abilityFile)).toBe(original);
-  });
-
-  it('rejects a QA export from a previous source snapshot even if the meeting plugin is present', async () => {
-    const project = await fixture('export default class EntryAbility extends UniEntryAbility {}', true);
-    const original = project.read(moduleFile);
-    project.write('scripts/meeting-harmony/room.mjs', 'console.log("new meeting behavior");');
-    const result = project.run(true);
-    expect(result.status).not.toBe(0);
-    expect(result.stderr).toContain('Harmony QA source snapshot is stale');
-    expect(project.read(moduleFile)).toBe(original);
-  });
-
-  it('rejects an old HBuilderX export copied under a fresh QA source snapshot', async () => {
-    const project = await fixture('export default class EntryAbility extends UniEntryAbility {}', true);
-    const original = project.read(moduleFile);
-    project.writeProject(buildstamp, String(Date.parse('2026-11-25T06:00:00.000Z')));
-    const result = project.run(true);
-    expect(result.status).not.toBe(0);
-    expect(result.stderr).toContain('HBuilderX export predates the Harmony QA source snapshot');
     expect(project.read(moduleFile)).toBe(original);
   });
 

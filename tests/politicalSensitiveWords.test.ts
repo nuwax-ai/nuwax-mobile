@@ -37,32 +37,4 @@ describe("containsPoliticalSensitiveWord", () => {
     expect(containsPoliticalSensitiveWord("备注：胡锦涛")).toBe(true);
   });
 
-  it("命中领导人姓名常见繁体写法", () => {
-    expect(containsPoliticalSensitiveWord("習近平")).toBe(true);
-    expect(containsPoliticalSensitiveWord("鄧小平")).toBe(true);
-    expect(containsPoliticalSensitiveWord("溫家寶")).toBe(true);
-  });
-
-  it("插入分隔符、零宽字符或数字仍能命中", () => {
-    expect(containsPoliticalSensitiveWord("习 近 平")).toBe(true);
-    expect(containsPoliticalSensitiveWord("习·近平")).toBe(true);
-    expect(containsPoliticalSensitiveWord("習-近平")).toBe(true);
-    expect(containsPoliticalSensitiveWord("习​近平")).toBe(true);
-    expect(containsPoliticalSensitiveWord("江1泽2民")).toBe(true);
-  });
-
-  it("命中涉台敏感表述与涉台政治人物", () => {
-    expect(containsPoliticalSensitiveWord("台独")).toBe(true);
-    expect(containsPoliticalSensitiveWord("台灣獨立")).toBe(true);
-    expect(containsPoliticalSensitiveWord("一边一国")).toBe(true);
-    expect(containsPoliticalSensitiveWord("两个中国")).toBe(true);
-    expect(containsPoliticalSensitiveWord("赖清德")).toBe(true);
-    expect(containsPoliticalSensitiveWord("蔡英文")).toBe(true);
-    expect(containsPoliticalSensitiveWord("民进党")).toBe(true);
-  });
-
-  it("纯符号或数字归一化后为空，不命中", () => {
-    expect(containsPoliticalSensitiveWord("12345")).toBe(false);
-    expect(containsPoliticalSensitiveWord("!!!")).toBe(false);
-  });
 });

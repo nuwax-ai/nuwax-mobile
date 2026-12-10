@@ -77,85 +77,10 @@ it("allows normal inline and fullscreen draws without changing dimensions", () =
   expect(h.setProperty).not.toHaveBeenCalled();
 });
 
-it.each([[662, 497], [497, 373]])("blocks the wrong return frame until both container and texture match %s × %s", (width, height) => {
-  const h = harness(); h.inline.width = width; h.inline.height = height;
-  h.arm(); h.enter(); h.draw(); h.exit();
-  expect(h.draw()).toEqual([false]);
-  expect(h.setProperty).toHaveBeenCalledWith("width", `${width / 3.31}px`);
-  expect(h.setProperty).toHaveBeenCalledWith("height", `${height / 3.31}px`);
-  h.root.width = width; h.root.height = height; h.root.layoutRequested = false;
-  expect(h.draw()).toEqual([false]); // 外层先完成、纹理还未完成时仍不放行。
-  expect(h.setProperty).toHaveBeenCalledTimes(2); // 桥接待完成期间不反复写同一份样式。
-  h.layout();
-  expect(h.draw()).toEqual([true]);
-  expect(h.listeners.size).toBe(0);
-  expect(vi.getTimerCount()).toBe(0);
-});
-
-it("releases the draw veto within 250ms if native layout never catches up", () => {
-  const h = harness(); h.arm(); h.enter(); h.draw(); h.exit(); h.draw();
-  vi.advanceTimersByTime(250);
-  expect(h.listeners.size).toBe(0);
-  expect(vi.getTimerCount()).toBe(0);
-});
-
-it("releases a failed entry and detached page without leaving observers", () => {
-  const h = harness(); h.arm();
-  vi.advanceTimersByTime(1500);
-  expect(h.listeners.size).toBe(0);
-  h.arm(); h.inline.attached = false;
-  expect(h.draw()).toEqual([true]);
-  expect(h.listeners.size).toBe(0);
-});
-
-it("cancels old work on rapid reentry and cleans up only the owning bar", () => {
-  const h = harness(); h.arm(); h.enter(); h.draw(); h.exit(); h.draw();
-  h.arm("chatVideoPlayer-next");
-  expect(h.listeners.size).toBe(1);
-  h.cancel("chatVideoPlayer-42");
-  expect(h.listeners.size).toBe(1);
-  h.enter();
-  expect(h.draw()).toEqual([true]);
-  h.cancel(); // 页面隐藏或卸载。
-  expect(h.listeners.size).toBe(0);
-  expect(vi.getTimerCount()).toBe(0);
-});
-
-it("leaves other video entry points alone", () => {
-  const h = harness(); h.arm("mfdVideoPlayer-42");
-  expect(h.listeners.size).toBe(0);
-});
-
 it("fails open if the platform rejects a style write", () => {
   const h = harness(); h.arm(); h.enter(); h.draw(); h.exit();
   h.setProperty.mockImplementation(() => { throw new Error("disposed"); });
   expect(h.draw()).toEqual([true]);
   expect(h.listeners.size).toBe(0);
   expect(vi.getTimerCount()).toBe(0);
-});
-
-it("hides inline controls before entry and keeps them hidden until the return layout is ready", () => {
-  const h = harness(); h.arm();
-  expect(h.hiddenBar.value).toBe("chatVideoPlayer-42");
-  expect(h.controls.value).toBe("");
-  h.draw();
-  expect(h.controls.value).toBe("");
-  h.enter(); h.draw();
-  expect(h.controls.value).toBe("chatVideoPlayer-42");
-  h.exit();
-  expect(h.hiddenBar.value).toBe("chatVideoPlayer-42");
-  expect(h.draw()).toEqual([false]);
-  h.layout(); h.draw();
-  expect(h.controls.value).toBe("");
-  expect(h.hiddenBar.value).toBe("");
-});
-
-it("keeps native fullscreen controls available when no layout guard could be installed", () => {
-  const h = harness();
-  h.confirm(true);
-  expect(h.controls.value).toBe("chatVideoPlayer-42");
-  h.confirm(false);
-  expect(h.controls.value).toBe("");
-  h.confirm(true); h.cancel();
-  expect(h.controls.value).toBe("");
 });

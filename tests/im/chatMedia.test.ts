@@ -256,3 +256,32 @@ it("shows a terminal picture failure and retries only the clicked attachment", a
   expect(row.imageRetry).toBe(0);
   expect(row.imageLoaded).toBe(true);
 });
+
+it("retries a failed Harmony thumbnail and renders the recovered attachment", async () => {
+  const attachment = Object.assign(new ImMsgAtt(), { url: "https://example.com/attachment.png" });
+  const row = Object.assign(new ImMsgRow(), { msgId: "photo", imageAtts: [attachment] });
+  const ref = <T>(value: T) => ({ value });
+  const Media = loadUtsClass("pages/message/components/chat-view-runtime/chat-media.uts", "ChatMedia", {
+    ref, ChatAudioPlayback: class {}, chatVideoFullscreen: ref(false),
+    createImWorkSampler: () => () => {}, isAuthProtectedFileUrl: () => false, ChatThumbnailCache,
+  }, "APP-HARMONY");
+  const media = new Media({
+    session: { isChatCurrent: () => true, isChatActive: () => true, isGroupLike: ref(false), peerAvatar: ref("") },
+    presentation: { isMine: () => false },
+    timeline: {
+      messages: ref([row]), chatRowIndices: new Map([[row.msgId, 0]]), chatRenderWindow: ref({ start: 0, end: 1 }),
+      chatRenderProtected: ref(false), chatRowBindingOf: () => 1, chatScrolling: ref(false),
+      historyDiagnostics: { listInstance: "test" },
+    },
+  });
+  vi.spyOn(media, "scheduleChatMediaRefresh").mockImplementation(() => {});
+  vi.spyOn(media, "refreshChatWindowMedia").mockImplementation(() => {});
+  vi.spyOn(media, "resolveChatThumbnail").mockResolvedValueOnce("").mockResolvedValueOnce("/tmp/recovered.png");
+  await media.prepareChatRowImage(row, attachment, media.chatWindowMediaEpoch, 1, false);
+  expect(attachment.imageFailed).toBe(true);
+  media.retryChatPicture(row, attachment);
+  await vi.waitFor(() => expect(attachment.thumbnailUrl).toBe("/tmp/recovered.png"));
+  expect(attachment.imageFailed).toBe(false);
+  media.handleAttImageRenderLoaded(row, attachment);
+  expect(attachment.loaded).toBe(true);
+});

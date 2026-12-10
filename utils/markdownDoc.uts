@@ -21,11 +21,260 @@ export class MarkdownDocBlock {
   rows: MarkdownToken[][] = [] as MarkdownToken[][];
 }
 
+/**
+ * treeToList 会把整个列表拍平成一行：项与项之间只有 className=list-item-br 的换行
+ * token，而嵌套 <text> 里的 \n 在 App 端不换行，导致所有列表项挤成一行。
+ * 这里按 list-item-br 再切成「每项一行」，交给渲染层逐行渲染。
+ */
+function splitListRows(rows: MarkdownToken[][]): MarkdownToken[][] {
+  const out = [] as MarkdownToken[][];
+  for (let r = 0; r < rows.length; r++) {
+    const row = rows[r];
+    let current = [] as MarkdownToken[];
+    for (let i = 0; i < row.length; i++) {
+      const token = row[i];
+      const className = token.className != null ? `${token.className}` : "";
+      if (className == "list-item-br") {
+        if (current.length > 0) {
+          out.push(current);
+          current = [] as MarkdownToken[];
+        }
+        continue;
+      }
+      current.push(token);
+    }
+    if (current.length > 0) {
+      out.push(current);
+    }
+  }
+  return out;
+}
+
 /** 读取 token 的字符串内容（code_block 在有的端是 text，有的是 raw）。 */
 function tokenPlainText(token: MarkdownToken): string {
   if (token.text != null && `${token.text}`.length > 0) return `${token.text}`;
   if (token.raw != null) return `${token.raw}`;
   return "";
+}
+
+/** 去掉 HTML 标签，保留可见文本（链接文案里可能夹 <span> 等）。 */
+function stripHtmlTags(html: string): string {
+  return html.replace(/<[^>]*>/g, "").trim();
+}
+
+/** 从 `<a ... href="...">` 的开标签里取 href；没有返回空串。 */
+function anchorHref(html: string): string {
+  const lower = html.toLowerCase();
+  const hrefKey = lower.indexOf("href=");
+  if (hrefKey < 0) {
+    return "";
+  }
+  const quoteStart = hrefKey + 5;
+  if (quoteStart >= html.length) {
+    return "";
+  }
+  const quote = html.charAt(quoteStart);
+  if (quote != "\"" && quote != "'") {
+    return "";
+  }
+  const valueStart = quoteStart + 1;
+  const valueEnd = html.indexOf(quote, valueStart);
+  if (valueEnd < 0) {
+    return "";
+  }
+  return html.substring(valueStart, valueEnd).trim();
+}
+
+/** 构造纯文本 token。 */
+function makeTextToken(text: string): MarkdownToken {
+  const token: MarkdownToken = {
+    type: "text",
+    text: text,
+  };
+  return token;
+}
+
+/** 构造 link token（叶子文本 + href，交给 text-md 渲染成可点击链接）。 */
+function makeLinkToken(href: string, text: string): MarkdownToken {
+  const textToken: MarkdownToken = {
+    type: "text",
+    text: text.length > 0 ? text : href,
+  };
+  const tokens = [] as MarkdownToken[];
+  tokens.push(textToken);
+  const link: MarkdownToken = {
+    type: "link",
+    href: href,
+    tokens: tokens,
+  };
+  return link;
+}
+
+/** 单个 html_inline 里就是完整 `<a ...>文案</a>` 时直接转 link；否则返回 null。 */
+function anchorLinkToken(html: string): MarkdownToken | null {
+  const lower = html.toLowerCase();
+  if (lower.indexOf("<a") < 0) {
+    return null;
+  }
+  const href = anchorHref(html);
+  if (href.length == 0) {
+    return null;
+  }
+  const tagEnd = html.indexOf(">", lower.indexOf("href="));
+  if (tagEnd < 0) {
+    return null;
+  }
+  const closeIdx = lower.indexOf("</a>", tagEnd);
+  if (closeIdx < 0) {
+    return null;
+  }
+  const label = stripHtmlTags(html.substring(tagEnd + 1, closeIdx));
+  return makeLinkToken(href, label);
+}
+
+/** `<br>` 等换行标签转成文本换行（text-md 按 text 原样输出）。 */
+function isBreakTag(html: string): boolean {
+  const compact = html.toLowerCase().replace(/\s/g, "");
+  return compact == "<br>" || compact == "<br/>";
+}
+
+/**
+ * 把一段 HTML 片段拆成 text / link token（块级 HTML 用：cmark 输出 html_block 原文）。
+ * 只识别 `<a href>`，其余标签剥掉保留文本。
+ */
+function htmlToInlineTokens(html: string): MarkdownToken[] {
+  const out = [] as MarkdownToken[];
+  // 块级结束标签转成换行，避免多段文字粘连
+  let rest = html.replace(/<\/(p|div|li|h[1-6])>/gi, "\n");
+  while (rest.length > 0) {
+    const lower = rest.toLowerCase();
+    const aStart = lower.indexOf("<a");
+    if (aStart < 0) {
+      const raw = rest;
+      const text = stripHtmlTags(raw);
+      if (text.length > 0) {
+        if (raw.indexOf("\n") >= 0 && out.length > 0) {
+          out.push(makeTextToken("\n"));
+        }
+        out.push(makeTextToken(text));
+      }
+      break;
+    }
+    const beforeRaw = rest.substring(0, aStart);
+    const before = stripHtmlTags(beforeRaw);
+    if (before.length > 0) {
+      if (beforeRaw.indexOf("\n") >= 0 && out.length > 0) {
+        out.push(makeTextToken("\n"));
+      }
+      out.push(makeTextToken(before));
+    }
+    const closePos = lower.indexOf("</a>", aStart);
+    if (closePos < 0) {
+      const tailRaw = rest.substring(aStart);
+      const tail = stripHtmlTags(tailRaw);
+      if (tail.length > 0) {
+        if (tailRaw.indexOf("\n") >= 0 && out.length > 0) {
+          out.push(makeTextToken("\n"));
+        }
+        out.push(makeTextToken(tail));
+      }
+      break;
+    }
+    const anchorHtml = rest.substring(aStart, closePos + 4);
+    const href = anchorHref(anchorHtml);
+    const tagEnd = anchorHtml.indexOf(">");
+    const label = tagEnd >= 0
+      ? stripHtmlTags(anchorHtml.substring(tagEnd + 1, anchorHtml.toLowerCase().indexOf("</a>")))
+      : "";
+    if (href.length > 0) {
+      out.push(makeLinkToken(href, label));
+    } else if (label.length > 0) {
+      out.push(makeTextToken(label));
+    }
+    rest = rest.substring(closePos + 4);
+  }
+  return out;
+}
+
+/**
+ * 归一化行内 HTML（必须在 treeToList 之前递归处理，href 才能按原有规则继承到叶子）。
+ *
+ * cmark 默认保留 HTML，输出 type=html_inline、内容在 html 字段（无 text/href），
+ * uni-ai-text-md 只渲染 text/href —— 不处理的话 `<a href>` 整段显示为空。
+ * 带内层标签的链接会被 cmark 拆成多个 html_inline（开标签 / 内层 / 闭标签），
+ * 这里按顺序向后归并到 `</a>` 为止，合成一个 link token。
+ */
+function normalizeInlineHtml(nodes: MarkdownToken[]): MarkdownToken[] {
+  const out = [] as MarkdownToken[];
+  let i = 0;
+  while (i < nodes.length) {
+    const node = nodes[i];
+    const type = node.type != null ? `${node.type}` : "";
+    if (type == "html_inline") {
+      const html = node.html != null ? `${node.html}` : "";
+      const lower = html.toLowerCase();
+      const isOpenAnchor = lower.indexOf("<a") >= 0 && lower.indexOf("</a>") < 0;
+      if (isOpenAnchor) {
+        const href = anchorHref(html);
+        if (href.length > 0) {
+          // 向后收集文案，直到遇到含 </a> 的片段
+          let label = "";
+          let j = i + 1;
+          let closeIndex = -1;
+          while (j < nodes.length) {
+            const next = nodes[j];
+            const nextType = next.type != null ? `${next.type}` : "";
+            if (nextType == "html_inline") {
+              const nextHtml = next.html != null ? `${next.html}` : "";
+              const closePos = nextHtml.toLowerCase().indexOf("</a>");
+              if (closePos >= 0) {
+                label = label + stripHtmlTags(nextHtml.substring(0, closePos));
+                closeIndex = j;
+                break;
+              }
+              label = label + stripHtmlTags(nextHtml);
+            } else {
+              label = label + tokenPlainText(next);
+            }
+            j++;
+          }
+          if (closeIndex >= 0) {
+            out.push(makeLinkToken(href, label.trim()));
+            i = closeIndex + 1;
+            continue;
+          }
+        }
+      }
+      const single = anchorLinkToken(html);
+      if (single != null) {
+        out.push(single);
+        i++;
+        continue;
+      }
+      if (isBreakTag(html)) {
+        out.push(makeTextToken("\n"));
+        i++;
+        continue;
+      }
+      const plain = stripHtmlTags(html);
+      if (plain.length > 0) {
+        out.push(makeTextToken(plain));
+      }
+      i++;
+      continue;
+    }
+    const children = node.tokens;
+    if (children != null && children.length > 0) {
+      node.tokens = normalizeInlineHtml(children);
+    }
+    const items = node.items;
+    if (items != null && items.length > 0) {
+      node.items = normalizeInlineHtml(items);
+    }
+    out.push(node);
+    i++;
+  }
+  return out;
 }
 
 /**
@@ -63,6 +312,9 @@ export async function parseMarkdownDoc(source: string): Promise<MarkdownDocBlock
     console.error("[markdownDoc] md2json failed:", _error);
     return blocks;
   }
+  // 行内 HTML 归一化（<a href> → link token），否则 text-md 渲染为空
+  tokens = normalizeInlineHtml(tokens);
+
   for (let i = 0; i < tokens.length; i++) {
     const token = tokens[i];
     const type = token.type != null ? `${token.type}` : "";
@@ -73,6 +325,19 @@ export async function parseMarkdownDoc(source: string): Promise<MarkdownDocBlock
     block.type = type;
     block.text = tokenPlainText(token);
 
+    // 块级 HTML（如 <p>…<a>…</a></p>）：拆成 text / link token 按段落渲染
+    if (type == "html_block") {
+      const inline = htmlToInlineTokens(tokenPlainText(token));
+      if (inline.length > 0) {
+        const rows = [] as MarkdownToken[][];
+        rows.push(inline);
+        block.rows = rows;
+        block.type = "paragraph";
+        blocks.push(block);
+      }
+      continue;
+    }
+
     // 代码块 / 表格 / HTML：自己渲染（text-md 没有对应排版）；分隔线由渲染层画线
     if (type == "code_block" || type == "table" || type == "html" || type == "thematic_break" || type == "hr") {
       blocks.push(block);
@@ -81,6 +346,10 @@ export async function parseMarkdownDoc(source: string): Promise<MarkdownDocBlock
 
     // 其余块（段落 / 标题 / 列表 / 引用）拍平为叶子行
     block.rows = treeToListSdk.markTreeToList(token);
+    // 列表：按项切行，否则所有项挤在一行（list-item-br 的 \n 在嵌套 text 里不换行）
+    if (type == "list") {
+      block.rows = splitListRows(block.rows);
+    }
 
     // 标题级别：cmark 只给 depth 字段，补进 className 才能命中
     // uni-ai-text-md 的 uni-ai-text-md-heading-box-depth-N 字号样式

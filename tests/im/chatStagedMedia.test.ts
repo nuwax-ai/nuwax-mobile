@@ -29,11 +29,11 @@ function chatHarness() {
       applyActiveMarks: (text: string) => text, scanMentions: () => ({ ids: [], all: false }), applyQuoteToRow() {},
     },
     gestures: { pageTapSwallowed: () => false },
+    // 发送成功后的资料库授权会读这几个会话字段（取值随意，断言里原样核对）。
     session: {
-      convId: ref("42"), convDisbanded: ref(false), isChatCurrent: () => true,
-      // 发送成功后的资料库链接自动授权会读这几个会话字段（ChatDelivery.grantRepoDocAccessFor）。
-      convType: ref(1), convSpaceId: ref(""), peerUserIdFromDetail: ref(""),
+      convId: ref("42"), convType: ref(2), convSpaceId: ref("7"), peerUserIdFromDetail: ref("peer-1"),
       isAgentPeerConversation: () => false, isSystemConvLike: ref(false),
+      convDisbanded: ref(false), isChatCurrent: () => true,
     },
     timeline: { messages, maxSeq: () => 20, scrollToBottom() {} },
     presentation: { applyRichToRow() {} },
@@ -46,6 +46,9 @@ function chatHarness() {
     })),
     apiImSendRichTextMsg: vi.fn(async (..._args: string[]) => ({ code: "0" })),
     apiImSendMediaMsg: vi.fn(async (..._args: unknown[]) => ({ code: "0" })),
+    // 这个桩不能省：loadUtsClass 去掉 import 后依赖全靠 scope 提供，缺了它发送函数会在
+    // 服务端已确认之后抛 ReferenceError，被 catch 当成发送失败。
+    grantRepoDocAccessAfterSend: vi.fn(),
   };
   const shared = { ref, uni, StagedImage: ChatStagedMedia, generateUUID: () => String(++id), t: (key: string) => key };
   const Attachments = loadUtsClass(
@@ -57,7 +60,6 @@ function chatHarness() {
     "pages/message/components/chat-view-runtime/chat-delivery.uts", "ChatDelivery",
     {
       ...shared, ...api, ImMsgRow: Row, ImMsgAtt, classifyKind, extOf, urlExtOf, stagedMediaName, stagedMediaMime,
-      grantRepoDocAccessAfterSend: vi.fn(),
       SUCCESS_CODE: "0", apiResCode: (res: { code: string }) => res.code,
       apiResData: () => null, apiResMessage: () => "",
       buildConfirmedRow: (_data: unknown, row: Row) => ({ ...row, outgoingMedia: [], status: 1 }),
@@ -160,7 +162,8 @@ describe("album video staging", () => {
     await h.delivery.mediaSendChain;
     expect(JSON.parse(h.apiImSendRichTextMsg.mock.calls[0][2])[0].kind).toBe("video");
     expect(h.delivery.sendWithRow).not.toHaveBeenCalled();
-    expect(h.uni.showToast).not.toHaveBeenCalledWith({ title: "Mobile.Message.sendFailed", icon: "none" });
+    // 授权是发送成功后的副作用：首发失败那次不授，重发成功后带正文和会话上下文调一次。
+    expect(h.grantRepoDocAccessAfterSend.mock.calls).toEqual([["video caption", "42", 2, "7", "peer-1", false, false]]);
     expect(h.messages.value[0].status).toBe(1);
   });
   it("keeps an expired video in failed state and asks for reselection without uploading", () => {

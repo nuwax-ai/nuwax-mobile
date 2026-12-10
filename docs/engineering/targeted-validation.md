@@ -2,6 +2,8 @@
 
 从仓库根目录执行。下表是选择测试的起点，不是固定测试包，也不代表对整个功能的覆盖。先根据改动文件、调用方和实际风险选择；同一个任务只运行相关文件，跨模块或修改共享逻辑时再扩大范围。不要为了让无匹配测试通过而使用 `--passWithNoTests`。
 
+`pnpm test:related` 默认读取相对 `HEAD` 的已暂存、未暂存和未跟踪文件；也可用 `pnpm test:related -- pages/message/components/chat-view-runtime/chat-attachments.uts` 指定路径，用 `pnpm test:related -- --plan 路径` 查看动态引用命中与保守纳入的测试。命令结合 Vitest 静态依赖和测试源码中的字面量文件引用；文件读取或子进程路径无法静态判定时，会保守加入对应测试。无测试时返回非零，普通文档变更除外。隐私政策等 `docs/legal/` 构建输入不会按普通文档忽略。
+
 | 改动范围 | 可先检查的测试 | 说明 |
 | --- | --- | --- |
 | Agent 会话断流 / 恢复 | `pnpm exec vitest run tests/conversation/conversationStreamRecovery.test.ts` | 按实际改动检查续接、前后台和网络异常。 |
@@ -19,6 +21,6 @@
 | i18n 审计脚本和文案 | `pnpm test:i18n-audit`，`pnpm i18n:audit` | 两项都是仓库提交前质量门；失败要区分现存问题和本次改动。 |
 | MCP Ask / OpenUI 契约 | `pnpm verify:mcp-ask` 或 `pnpm verify:openui` | 根据改动选择对应契约检查。 |
 
-可用 `rg -n '相关模块名或函数名' tests scripts --glob '*test*'` 查找现有测试；文件名、直接导入、读取源码及测试夹具都可能建立关联。`vitest --changed` 等依赖图筛选可能漏掉条件编译、动态加载或读取源码的依赖，不能单独当作完整覆盖依据。
+可用 `rg -n '相关模块名或函数名' tests scripts --glob '*test*'` 查找现有测试；文件名、直接导入、读取源码及测试夹具都可能建立关联。裸 `vitest related` / `--changed` 只依赖静态图，可能漏掉读取源码等动态关联。`test:related` 补充已识别的动态读取并对不确定的测试保守处理，但无法证明覆盖所有运行时依赖；改动原生桥接、平台构建、动态路径或共享逻辑时仍应人工核对并补充测试。
 
-提交前按根目录 `AGENTS.md` 执行 `git diff --check`、两项 i18n 检查和与改动相关的 Vitest 用例。需要完整回归时才执行 `pnpm test`；CI 的全量任务按仓库现有配置运行。除非用户明确要求，不运行 HBuilderX 或平台编译。Vitest 在 Node 下的结果不等于原生编译、安装、真机或发布验收。
+提交前按根目录 `AGENTS.md` 执行 `git diff --check`、两项 i18n 检查和与改动相关的 Vitest 用例。需要完整回归时才执行 `pnpm test`；CI 对普通文档变更保留检查状态并跳过重测试，对代码、隐私政策等构建输入、变更无法判定或 API 失败则执行完整检查。除非用户明确要求，不运行 HBuilderX 或平台编译。Vitest 在 Node 下的结果不等于原生编译、安装、真机或发布验收。

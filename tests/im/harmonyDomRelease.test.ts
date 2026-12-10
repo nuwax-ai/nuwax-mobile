@@ -695,7 +695,9 @@ describe("useReleaseDetachedDom on Harmony", () => {
 
     unmount(row);
     harmony.hooks.unmounted();
-    runAll(page.renders);
+    page.frame();
+    expect(events).toEqual([]);
+    page.frame();
     expect(events).toEqual([
       "measure:avatar",
       "dispose:avatar",

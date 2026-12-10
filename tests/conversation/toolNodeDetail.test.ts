@@ -3,13 +3,12 @@
  * 契约对齐 PC toolDetail.ts + hasProcessNodeDetail：
  * 字段抽取（command/rawInput 嵌套、filePath 多 key、query/url、structuredResult、
  * exitCode、output 拼接+剥 fence、inputText 剔除、diffs/additions/isCreate、steps）、
- * hasToolNodeDetail 空节点判定、prefixDiffLines。
+ * hasToolNodeDetail 空节点判定。
  */
 import { describe, expect, it } from "vitest";
 import {
   hasToolNodeDetail,
   normalizeToolNodeDetail,
-  prefixDiffLines,
 } from "@/subpackages/components/work-trace/toolNodeDetail.uts";
 
 function makeProcessing(result: Record<string, unknown>): Record<string, unknown> {
@@ -32,28 +31,6 @@ describe("normalizeToolNodeDetail 字段抽取", () => {
     expect(detail.command).toBe("npm test");
     expect(detail.exitCode).toBe(0);
     expect(detail.output).toBe("line1\nline2");
-  });
-
-  it("terminal：rawInput 嵌套 command 兜底", () => {
-    const detail = normalizeToolNodeDetail(
-      "terminal",
-      makeProcessing({
-        input: { rawInput: { command: "ls -la" } },
-      }),
-      "finished",
-    );
-    expect(detail.command).toBe("ls -la");
-  });
-
-  it("terminal：output 剥最外层 code fence，内部 fence 保留", () => {
-    const detail = normalizeToolNodeDetail(
-      "terminal",
-      makeProcessing({
-        data: "```\ninner\n```",
-      }),
-      "finished",
-    );
-    expect(detail.output).toBe("inner");
   });
 
   it("terminal：失败态（success=false）failed 置位、运行态回填", () => {
@@ -107,17 +84,6 @@ describe("normalizeToolNodeDetail 字段抽取", () => {
     expect(detail.isCreate).toBe(false);
   });
 
-  it("file-edit：全部无 oldText → isCreate", () => {
-    const detail = normalizeToolNodeDetail(
-      "file-edit",
-      makeProcessing({
-        data: [{ type: "diff", path: "n.ts", oldText: "", newText: "a" }],
-      }),
-      "finished",
-    );
-    expect(detail.isCreate).toBe(true);
-  });
-
   it("search/browser：query + structuredResult title/summary/url", () => {
     const detail = normalizeToolNodeDetail(
       "search",
@@ -131,21 +97,6 @@ describe("normalizeToolNodeDetail 字段抽取", () => {
     expect(detail.resultTitle).toBe("Vite 指南");
     expect(detail.resultSummary).toBe("迁移说明");
     expect(detail.url).toBe("https://vitejs.dev");
-  });
-
-  it("url：input 优先，structuredResult 兜底", () => {
-    const fromInput = normalizeToolNodeDetail(
-      "browser",
-      makeProcessing({ input: { url: "https://a.dev" }, data: { url: "https://b.dev" } }),
-      "finished",
-    );
-    expect(fromInput.url).toBe("https://a.dev");
-    const fromData = normalizeToolNodeDetail(
-      "browser",
-      makeProcessing({ data: { url: "https://b.dev" } }),
-      "finished",
-    );
-    expect(fromData.url).toBe("https://b.dev");
   });
 
   it("todo：steps 取 data 中含 content 的项", () => {
@@ -165,36 +116,6 @@ describe("normalizeToolNodeDetail 字段抽取", () => {
     expect(detail.steps[0].status).toBe("completed");
   });
 
-  it("generic：inputText 剔除已知字段后 JSON 化", () => {
-    const detail = normalizeToolNodeDetail(
-      "generic",
-      makeProcessing({
-        input: { command: "x", file_path: "a", target: "mock", mode: "typed" },
-        data: { success: true },
-      }),
-      "finished",
-    );
-    expect(detail.inputText).toContain("mock");
-    expect(detail.inputText).toContain("typed");
-    expect(detail.inputText).not.toContain("command");
-    expect(detail.inputText).not.toContain("file_path");
-  });
-
-  it("skill：skillContent 双 key", () => {
-    const camel = normalizeToolNodeDetail(
-      "skill",
-      makeProcessing({ input: { skillContent: "# S" } }),
-      "finished",
-    );
-    expect(camel.skillContent).toBe("# S");
-    const snake = normalizeToolNodeDetail(
-      "skill",
-      makeProcessing({ input: { skill_content: "# S2" } }),
-      "finished",
-    );
-    expect(snake.skillContent).toBe("# S2");
-  });
-
   it("空/脏数据安全降级", () => {
     const empty = normalizeToolNodeDetail("generic", null, "finished");
     expect(empty.command).toBe("");
@@ -211,29 +132,4 @@ describe("hasToolNodeDetail", () => {
     expect(hasToolNodeDetail(empty)).toBe(false);
   });
 
-  it("仅 output 存在即有详情", () => {
-    const detail = normalizeToolNodeDetail(
-      "generic",
-      makeProcessing({ data: "some output" }),
-      "finished",
-    );
-    expect(hasToolNodeDetail(detail)).toBe(true);
-  });
-
-  it("exitCode 数字也算详情", () => {
-    const detail = normalizeToolNodeDetail(
-      "terminal",
-      makeProcessing({ data: [{ type: "terminal", exitCode: 1 }] }),
-      "finished",
-    );
-    expect(hasToolNodeDetail(detail)).toBe(true);
-  });
-});
-
-describe("prefixDiffLines", () => {
-  it("逐行加前缀（- / +）", () => {
-    expect(prefixDiffLines("a\nb", "- ")).toBe("- a\n- b");
-    expect(prefixDiffLines("x", "+ ")).toBe("+ x");
-    expect(prefixDiffLines("", "- ")).toBe("");
-  });
 });

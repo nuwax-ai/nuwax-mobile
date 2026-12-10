@@ -6,8 +6,8 @@
 |------|------|------|
 | **维护规范** | [local-custom-base-maintenance.md](./local-custom-base-maintenance.md) | `scripts/local-base-env.sh` + 根目录 `Makefile` |
 | **S3 分发** | [custom-base-distribution-s3.md](./custom-base-distribution-s3.md) | `make base-publish` / `make base-fetch` |
-| iOS | [ios-esp-provisioning-local-base.md](./ios-esp-provisioning-local-base.md) | `scripts/ios-esp/` |
-| Android | [android-esp-provisioning-local-base.md](./android-esp-provisioning-local-base.md) | `scripts/android-esp/` |
+| iOS | [ios-esp-provisioning-local-base.md](./ios-esp-provisioning-local-base.md) | `scripts/ios-esp/`（模拟器基座、旧一代真机链路）；真机基座和测试包在 `scripts/packaging/ios/` |
+| Android | [android-esp-provisioning-local-base.md](./android-esp-provisioning-local-base.md) | `scripts/packaging/android/` |
 | 鸿蒙 | [harmony-esp-provisioning-local-base.md](./harmony-esp-provisioning-local-base.md) | `scripts/harmony-esp/`（预留） |
 
 共性：

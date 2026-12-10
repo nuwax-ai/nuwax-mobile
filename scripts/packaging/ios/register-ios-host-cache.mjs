@@ -4,7 +4,7 @@ import { readFile, readdir, copyFile, mkdir, rename, stat, cp, rm, symlink } fro
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-const root = fileURLToPath(new URL('../../', import.meta.url)).replace(/\/$/, '');
+const root = fileURLToPath(new URL('../../../', import.meta.url)).replace(/\/$/, '');
 const hx = '/Applications/HBuilderX.app/Contents/HBuilderX';
 const require = createRequire(import.meta.url);
 const sdk = require(`${hx}/plugins/uniapp-uts-v1/node_modules/@dcloudio/uni-uts-v1/dist/manifest/index.js`);
@@ -13,14 +13,14 @@ const env = { vapor: false, compilerVersion: '5.34' };
 const verifyOnly = process.argv.includes('--verify-only');
 const cacheDir = `${root}/unpackage/cache/uts_custom_sdk_ios`;
 const outputDir = `${root}/unpackage/dist/dev/app-ios`;
-const app = `${root}/out/voip-business-ios-derived/Build/Products/Debug-iphoneos/UniAppX.app`;
+const app = `${root}/out/ios-host-derived/Build/Products/Debug-iphoneos/UniAppX.app`;
 if (spawnSync('codesign', ['--verify', '--deep', '--strict', app]).status !== 0) throw Error('Native host signature invalid');
-const spec = JSON.parse(await readFile(`${root}/out/voip-business-ios/project.json`, 'utf8'));
-const podLock = await readFile(`${root}/out/voip-business-ios/Podfile.lock`, 'utf8');
+const spec = JSON.parse(await readFile(`${root}/out/ios-host/project.json`, 'utf8'));
+const podLock = await readFile(`${root}/out/ios-host/Podfile.lock`, 'utf8');
 if (!/^ {2}- LiveKitClient \(2\.19\.0\):?$/m.test(podLock)) throw Error('Unexpected LiveKit version');
 const digest = async p => createHash('sha256').update(await readFile(p)).digest('hex');
 const modules = [];
-for (const dir of await readdir(`${root}/out/voip-business-ios/Modules`, { withFileTypes: true })) {
+for (const dir of await readdir(`${root}/out/ios-host/Modules`, { withFileTypes: true })) {
   if (!dir.isDirectory()) continue;
   const name = dir.name;
   const dep = spec.targets.UniAppX.dependencies.find(x => x.target === name);
@@ -28,7 +28,7 @@ for (const dir of await readdir(`${root}/out/voip-business-ios/Modules`, { withF
   const plugin = (await readdir(`${outputDir}/uni_modules`)).find(id => `unimodule${id.split('-').map(p => p[0].toUpperCase() + p.slice(1)).join('')}` === name);
   if (!plugin) throw Error(`Missing HX native source for ${name}`);
   const source = `${outputDir}/uni_modules/${plugin}/utssdk/app-ios`;
-  const built = `${root}/out/voip-business-ios/Modules/${name}`;
+  const built = `${root}/out/ios-host/Modules/${name}`;
   const binaryTime = (await stat(`${app}/Frameworks/${name}.framework/${name}`)).mtimeMs;
   if ((await stat(`${built}/index.swift`)).mtimeMs > binaryTime) throw Error(`Host must be rebuilt after generated Swift changed: ${plugin}`);
   if ((await stat(`${root}/uni_modules/${plugin}/utssdk/app-ios/index.uts`)).mtimeMs > (await stat(`${built}/index.swift`)).mtimeMs) throw Error(`Native index changed since host generation: ${plugin}`);
@@ -43,7 +43,7 @@ for (const dir of await readdir(`${root}/out/voip-business-ios/Modules`, { withF
   }
   for (const file of await readdir(source)) {
     if (!/\.(swift|mm?|h|cpp)$/.test(file)) continue;
-    if (await digest(`${source}/${file}`) !== await digest(`${root}/out/voip-business-ios/Modules/${name}/${file}`)) throw Error(`Native source changed after host build: ${plugin}/${file}`);
+    if (await digest(`${source}/${file}`) !== await digest(`${root}/out/ios-host/Modules/${name}/${file}`)) throw Error(`Native source changed after host build: ${plugin}/${file}`);
     if (file !== 'index.swift' && await digest(`${source}/${file}`) !== await digest(`${root}/uni_modules/${plugin}/utssdk/app-ios/${file}`)) throw Error(`HX source is stale: ${plugin}/${file}`);
   }
   const generated = await stat(`${source}/index.swift`);
@@ -60,14 +60,14 @@ const exec = (cmd, args, options = {}) => {
   if (res.status !== 0) throw Error(`${cmd} failed: ${res.stderr?.slice(0, 200)}`);
   return res.stdout;
 };
-await mkdir(`${root}/out/voip-hx`, { recursive: true });
+await mkdir(`${root}/out/ios-hx`, { recursive: true });
 if (frames.length) {
   for (const file of frames) {
     await stat(`${app}/Frameworks/${file}`);
     const deps = exec('otool', ['-L', `${patches}/${file}/${file.slice(0, -10)}`]);
     for (const match of deps.matchAll(/@rpath\/([^/]+)\.framework\//g)) await stat(`${app}/Frameworks/${match[1]}.framework`);
   }
-  const prefix = `${root}/out/voip-hx/host-public-cert-`;
+  const prefix = `${root}/out/ios-hx/host-public-cert-`;
   exec('codesign', ['-d', `--extract-certificates=${prefix}`, app]);
   const identity = createHash('sha1').update(await readFile(prefix + '0')).digest('hex').toUpperCase();
   for (const file of frames) {
@@ -94,17 +94,17 @@ await cp(`${cacheDir}/app-ios/uts`, `${root}/unpackage/cache/uts_custom_ios/app-
 for (const file of await readdir(patches).catch(() => [])) {
   if (file.endsWith('.framework')) await stat(`${app}/Frameworks/${file}`);
 }
-await mkdir(`${root}/out/voip-hx`, { recursive: true });
-await rename(patches, `${root}/out/voip-hx/absorbed-native-patches-${Date.now()}`).catch(e => { if (e.code !== 'ENOENT') throw e; });
-const stage = `${root}/out/voip-hx/ipa-stage`;
+await mkdir(`${root}/out/ios-hx`, { recursive: true });
+await rename(patches, `${root}/out/ios-hx/absorbed-native-patches-${Date.now()}`).catch(e => { if (e.code !== 'ENOENT') throw e; });
+const stage = `${root}/out/ios-hx/ipa-stage`;
 await rm(stage, { recursive: true, force: true });
 await mkdir(`${stage}/Payload`, { recursive: true });
 await cp(app, `${stage}/Payload/UniAppX.app`, { recursive: true, dereference: false });
-const ipa = `${root}/out/voip-business-packages/iOS_debug-hx-${Date.now()}.ipa`;
+const ipa = `${root}/out/ios-packages/iOS_debug-hx-${Date.now()}.ipa`;
 // zip keeps explicit Payload/App directory records required by HX's IPA parser.
 exec('zip', ['-qr', ipa, 'Payload'], { cwd: stage });
 await rm(stage, { recursive: true });
-await rm(`${root}/out/voip-business-packages/iOS_debug-latest.ipa`, { force: true });
-await symlink(ipa.split('/').at(-1), `${root}/out/voip-business-packages/iOS_debug-latest.ipa`);
+await rm(`${root}/out/ios-packages/iOS_debug-latest.ipa`, { force: true });
+await symlink(ipa.split('/').at(-1), `${root}/out/ios-packages/iOS_debug-latest.ipa`);
 await copyFile(ipa, `${root}/unpackage/debug/iOS_debug.ipa`);
 console.log(`Registered ${modules.length} source-verified native modules already compiled into the signed HX host`);

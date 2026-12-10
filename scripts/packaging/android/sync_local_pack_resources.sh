@@ -7,10 +7,10 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-WT_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+WT_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 export WT_ROOT
-# shellcheck source=../local-base-env.sh
-source "$SCRIPT_DIR/../local-base-env.sh"
+# shellcheck source=../../local-base-env.sh
+source "$SCRIPT_DIR/../../local-base-env.sh"
 ANDROID_ESP_WORK="${ANDROID_ESP_WORK}"
 PROJ="${ANDROID_ESP_PROJECT:-$ANDROID_ESP_WORK/project}"
 APP_RESOURCES_DIR="${APP_RESOURCES_DIR:-$WT_ROOT/unpackage/resources/app-android}"

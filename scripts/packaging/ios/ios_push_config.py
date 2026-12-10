@@ -135,7 +135,8 @@ def selected_profile():
 
 def selected_push_configuration(bundle_id):
     decoded = selected_profile()
-    provider = os.environ.get('NUWAX_IOS_VOIP_PUSH_PROVIDER', 'apns')
+    # NUWAX_IOS_VOIP_PUSH_PROVIDER 是改名前的旧名，保留为兼容别名；两个都设时以新名为准。
+    provider = os.environ.get('NUWAX_IOS_PUSH_PROVIDER') or os.environ.get('NUWAX_IOS_VOIP_PUSH_PROVIDER') or 'apns'
     info, entitlements = push_configuration(decoded.get('Entitlements', {}), bundle_id,
                                            os.environ['IOS_DEVELOPMENT_TEAM'], provider)
     if provider == 'unipush':
@@ -181,16 +182,16 @@ def verify_native_launch_restore(app, info):
                               capture_output=True, text=True, check=True).stdout
         if has_native_launch_restore(code):
             return
-    raise ValueError('Signed business AppDelegate does not call the native VoIP launch restore hook')
+    raise ValueError('Signed full App AppDelegate does not call the native VoIP launch restore hook')
 
 
-def verify_business_qa(app, info, project):
+def verify_standalone_qa(app, info, project):
     import json
     metadata = json.loads((Path(project) / 'nuwax-local-qa.json').read_text()) if project else None
     if metadata and (metadata.get('flavor') != 'voip-business-qa' or metadata.get('apiOrigin') != 'https://testagent.xspaceagi.com'):
         raise ValueError('Unexpected QA source metadata')
     if info.get('CFBundleIdentifier') != 'com.nuwax.app' or info.get('NuwaxVoipDeviceTest'):
-        raise ValueError('QA must package the real business App')
+        raise ValueError('QA must package the full App')
     if metadata and (info.get('NuwaxBuildFlavor') != metadata['flavor'] or info.get('NuwaxAPIOrigin') != metadata['apiOrigin'] or info.get('NuwaxSourceDigest') != metadata['sourceDigest']):
         raise ValueError('QA host and compiled source metadata differ')
     if not metadata and any(key in info for key in ('NuwaxBuildFlavor', 'NuwaxAPIOrigin', 'NuwaxSourceDigest')):
@@ -200,7 +201,7 @@ def verify_business_qa(app, info, project):
     if not all(info.get(key) for key in ('NSMicrophoneUsageDescription', 'NSCameraUsageDescription')):
         raise ValueError('Missing call privacy descriptions')
     if info.get('NSAppTransportSecurity', {}).get('NSAllowsArbitraryLoads'):
-        raise ValueError('Real business QA must retain secure transport defaults')
+        raise ValueError('Real full-App QA must retain secure transport defaults')
     for file in app.rglob('*'):
         if file.is_file() and (file.suffix.lower() in ('.p8', '.p12', '.jks', '.pem') or file.name == 'local-secrets.env'):
             raise ValueError('Signing secret found in client payload')
@@ -213,7 +214,7 @@ def verify_business_qa(app, info, project):
     www = app / 'uni-app-x/apps/__UNI__8BF05E4/www'
     script = (www / 'app-service.js').read_text()
     if not all(route in script for route in ('subpackages/pages/voip-call/voip-call', 'subpackages/pages/voip-history/voip-history', 'pages/message/chat')):
-        raise ValueError('Missing real App business resources')
+        raise ValueError('Missing full App resources')
     print('Standalone real App verified: embedded resources, signing profile and no private signing material')
 
 
@@ -233,5 +234,5 @@ if __name__ == '__main__':
     if not info.get('NuwaxVoipDeviceTest'):
         verify_native_launch_restore(app, info)
     if os.environ.get('NUWAX_IOS_QA_PROJECT') or os.environ.get('NUWAX_IOS_STANDALONE') == '1':
-        verify_business_qa(app, info, os.environ.get('NUWAX_IOS_QA_PROJECT'))
+        verify_standalone_qa(app, info, os.environ.get('NUWAX_IOS_QA_PROJECT'))
     print('Signed iOS in-app calling and notification metadata verified')

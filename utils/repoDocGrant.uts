@@ -1,0 +1,312 @@
+/**
+ * 资料库文档链接的「发出去就授权」（对齐 PC `nuwax-im-web/src/lib/repoDocGrant.ts`）。
+ *
+ * <h2>这一页回答什么</h2>
+ *
+ * 用户在会话里发了一条含 `/repo/doc/{slugId}` 链接的消息 ⇒ 对方点开时本来就该能看。
+ * 但资料库是按「人 / 空间」授权的，链接本身不带权限 ⇒ 接收方点开就是「没有权限」。
+ * 于是**发送成功后**补一次授权，口径按会话类型分两条：
+ *
+ * <ul>
+ *   <li><b>单聊（非智能体、非自环、非系统通知）</b> ⇒
+ *       `POST /api/repo/pages/{pageId}/mentions/grant { userIds: [对端 userId] }`
+ *       —— 与正文里 @ 一个人走的是**同一个接口**，后端按「可查看 + 评论」写入；</li>
+ *   <li><b>群聊 / 团队群（convType 2 / 4）</b> ⇒
+ *       `POST /api/repo/pages/{pageId}/shares/spaces`
+ *       `{ targetSpaceIds: [会话 spaceId], permBits: 17 }`，即「可查看 + 可分享」（不含评论）。
+ *       ★文档所在空间与**会话空间相同**时跳过：那个空间本来就有权限，
+ *       再写一条只会让「授权管理」里凭空多出一行。</li>
+ * </ul>
+ *
+ * <h2>★★为什么整条链路都必须"静默失败"</h2>
+ *
+ * <p>它是**发送成功之后的副作用**，不是发送本身。用户此刻已经看到消息发出去了，
+ * 任何弹窗/红点都只能让他困惑（"消息到底发没发出去"）。而且失败是常态：
+ *
+ * <ul>
+ *   <li>发送者对这份文档**只有只读权限** ⇒ 后端 `requireViewable` 之后会直接拒；</li>
+ *   <li>链接是别人给的、早已删除 ⇒ `/api/repo/s/{slugId}` 404；</li>
+ *   <li>对端是智能体 ⇒ 那条链路上根本没有"平台用户"可授权。</li>
+ * </ul>
+ *
+ * <h2>★判据来源都在 chat-session，本模块只消费</h2>
+ *
+ * <p>convType / spaceId / peerUserId / isAgentP2p 全部由调用方（chat-delivery）从
+ * [chat-session.uts](pages/message/components/chat-view-runtime/chat-session.uts) 取出传入。
+ * 单聊"对端是不是智能体"只认 `subjectType`（本仓硬纪律：智能体 id 段位阈值可调，
+ * 任何"大于某个数就是智能体"的写法都会在阈值调整后静默失效），且 **fail-open**：
+ * 联系人没加载时按真人处理，宁可多发一次注定被拒的请求，也不要把正常单聊的授权吞掉。
+ *
+ * <h2>★spaceId / peerUserId 可能是"还没回程"</h2>
+ *
+ * <p>会话详情（convDetail）是异步拉的，用户进页立刻发消息时这两个字段都可能为空。
+ * 群聊没有 spaceId 就无法授权、单聊没有 peerUserId 同样不行 ⇒ 这里**兜底再拉一次
+ * 会话详情**（静默、失败即放弃），而不是当成"不需要授权"悄悄跳过。
+ */
+import {
+  apiRepoGrantMentionAccess,
+  apiRepoPageBySlug,
+  apiRepoShareToSpaces,
+} from "@/servers/repo";
+import { apiImConvDetail } from "@/servers/im";
+import { apiResData, isApiSuccess } from "@/utils/apiResponse";
+import { getMyUserIdSync } from "@/utils/imNoticeBar";
+
+/** 文档链接的路径标记（`/repo/doc/{slugId}`）。 */
+const REPO_DOC_MARKER = "/repo/doc/";
+
+/** 一条消息里最多处理几个文档链接：刷屏式贴链接不该触发几十次请求（与 PC 同值）。 */
+export const REPO_DOC_MAX_PER_MESSAGE = 5;
+
+/**
+ * 群聊分享的权限位：可查看(1) + 可分享(16) = 17（**不含评论**，与 PC / 后端逐位对齐）。
+ * ★写死成数字是有意的：它是**跨仓库契约**，改这里等于改接口语义。
+ */
+export const REPO_DOC_GROUP_PERM_BITS = 17;
+
+/** slug 的合法字符集（与 PC 正则 `[A-Za-z0-9_-]{4,64}` 一致）。 */
+function isSlugChar(ch: string): boolean {
+  if (ch.length == 0) return false;
+  // UTS: charCodeAt 返回 Number?，需先解包（同 mathFormulaDiskCache 的 hashString）
+  const codeRaw = ch.charCodeAt(0);
+  const c = codeRaw != null ? codeRaw : 0;
+  return (
+    (c >= 48 && c <= 57) || // 0-9
+    (c >= 65 && c <= 90) || // A-Z
+    (c >= 97 && c <= 122) || // a-z
+    c == 95 || // _
+    c == 45 // -
+  );
+}
+
+/**
+ * 正文里的资料库文档 slug（去重、按出现顺序、最多 {@link REPO_DOC_MAX_PER_MESSAGE} 条）。
+ *
+ * <p>★手写逐字符扫描而不是正则：UTS 跨端正则行为差异大（Android/iOS/鸿蒙各自实现），
+ * 这里只需要"找到 `/repo/doc/` 后取一段合法字符"，手写更可预期，也能顺便把
+ * `?query` / `#hash` / 行尾标点天然截断。
+ * 裸路径、带域名绝对地址、带 `?query`/`#hash` 的链接都能命中。
+ */
+export function extractRepoDocSlugs(text: string): string[] {
+  const out: string[] = [];
+  if (text.length == 0) return out;
+  let from = 0;
+  while (out.length < REPO_DOC_MAX_PER_MESSAGE) {
+    const at = text.indexOf(REPO_DOC_MARKER, from);
+    if (at < 0) break;
+    const start = at + REPO_DOC_MARKER.length;
+    let end = start;
+    while (end < text.length && isSlugChar(text.charAt(end))) {
+      end++;
+    }
+    const slug = text.substring(start, end);
+    // 先把游标推到 slug 末尾：slug 太短/太长时不能原地打转
+    from = end > at ? end : start;
+    if (slug.length < 4 || slug.length > 64) continue;
+    let dup = false;
+    for (let i = 0; i < out.length; i++) {
+      if (out[i] == slug) {
+        dup = true;
+        break;
+      }
+    }
+    if (!dup) out.push(slug);
+  }
+  return out;
+}
+
+/** 非空且不是 0 / "null" 的 id（0 在服务端契约上等同"没有"）。 */
+function usableId(value: string): boolean {
+  const v = value.trim();
+  return v.length > 0 && v != "0" && v != "null" && v != "undefined";
+}
+
+/** 这次该授给谁；kind 为空串 = 这条会话不该做自动授权。 */
+class RepoDocGrantTarget {
+  /** "user" = 单聊对端；"space" = 群/团队会话空间；"" = 不授权 */
+  kind: string = "";
+  userId: string = "";
+  spaceId: string = "";
+}
+
+/** `/api/repo/s/{slug}` 里我们只关心这两个字段。 */
+class RepoDocLookup {
+  /** 资料页 ID（数字文本，原样拼 URL，避免 number 精度损失） */
+  pageId: string = "";
+  /** 文档所在空间 ID（数字文本；空串 = 服务端没给） */
+  spaceId: string = "";
+}
+
+/** 会话详情里补授权需要的两个字段（详情回程前的兜底拉取）。 */
+class ConvGrantInfo {
+  peerUserId: string = "";
+  spaceId: string = "";
+}
+
+/**
+ * 读会话详情补 peerUserId / spaceId；失败返回**字段全空**的实例（静默）。
+ *
+ * ★不用 `Promise<Class | null>`：可空自定义类型在 UTS 跨端生成上写法更保守，
+ *   全空实例 = "没拿到"，语义一样且没有可空类型转换的坑。
+ */
+async function fetchConvGrantInfo(convId: string): Promise<ConvGrantInfo> {
+  const info = new ConvGrantInfo();
+  try {
+    // 参数：authReturnUrl 空、suppressErrorToast=true、suppressAuthRedirect=true
+    const res = await apiImConvDetail(convId, "", true, true);
+    if (isApiSuccess(res) != true) return info;
+    const dataRaw = apiResData<any>(res);
+    if (dataRaw == null) return info;
+    const dataObj = dataRaw as UTSJSONObject;
+    const peerRaw = dataObj["peerUserId"];
+    info.peerUserId = peerRaw != null ? `${peerRaw}` : "";
+    const spaceRaw = dataObj["spaceId"];
+    info.spaceId = spaceRaw != null ? `${spaceRaw}` : "";
+    return info;
+  } catch (_error) {
+    return info;
+  }
+}
+
+/**
+ * 按会话类型决定授权对象。永不抛错；返回 kind 为空串 = 这条会话不该做自动授权。
+ *
+ * ★判"是不是群"用 convType 2/4 显式列举（团队群 convType=4 不能漏，
+ *   写成 `== 2` 会把团队群静默当成单聊 —— PC 端 DEV-242 的老坑）。
+ */
+async function resolveGrantTarget(
+  convId: string,
+  convType: number,
+  knownSpaceId: string,
+  knownPeerUserId: string,
+  peerIsAgent: boolean,
+): Promise<RepoDocGrantTarget> {
+  const target = new RepoDocGrantTarget();
+  if (convType == 2 || convType == 4) {
+    target.spaceId = usableId(knownSpaceId) ? knownSpaceId : "";
+    if (target.spaceId.length == 0) {
+      // 会话详情还没回程（用户进页立刻发）：兜底拉一次，拿不到就放弃
+      const info = await fetchConvGrantInfo(convId);
+      if (usableId(info.spaceId)) {
+        target.spaceId = info.spaceId;
+      }
+    }
+    if (target.spaceId.length > 0) {
+      target.kind = "space";
+    }
+    return target;
+  }
+  if (convType != 1) return target;
+  // 智能体单聊：链路上没有"平台用户"可授权（PC 同口径，fail-open 由调用方保证）
+  if (peerIsAgent) return target;
+  target.userId = usableId(knownPeerUserId) ? knownPeerUserId : "";
+  if (target.userId.length == 0) {
+    const info = await fetchConvGrantInfo(convId);
+    if (usableId(info.peerUserId)) {
+      target.userId = info.peerUserId;
+    }
+  }
+  if (target.userId.length == 0) return target;
+  // 自环会话（"我与自己"）：授给自己没有意义，也避免在授权管理里多一行
+  const mine = getMyUserIdSync();
+  if (mine.length > 0 && mine == target.userId) return target;
+  target.kind = "user";
+  return target;
+}
+
+/** 按 slug 查文档 id / 空间 id；查不到（无权限、已删除、网络错误）返回 pageId 空串。 */
+async function lookupRepoDocPage(slug: string): Promise<RepoDocLookup> {
+  const page = new RepoDocLookup();
+  try {
+    // 静默：这条链路是发送成功后的副作用，任何失败都不该弹 toast
+    const res = await apiRepoPageBySlug(slug, "", true);
+    if (isApiSuccess(res) != true) return page;
+    const dataRaw = apiResData<any>(res);
+    if (dataRaw == null) return page;
+    const dataObj = dataRaw as UTSJSONObject;
+    const idRaw = dataObj["id"];
+    if (idRaw == null) return page;
+    const pageId = `${idRaw}`;
+    if (!usableId(pageId)) return page;
+    page.pageId = pageId;
+    const spaceRaw = dataObj["spaceId"];
+    const spaceText = spaceRaw != null ? `${spaceRaw}` : "";
+    page.spaceId = usableId(spaceText) ? spaceText : "";
+    return page;
+  } catch (_error) {
+    return page;
+  }
+}
+
+/** 授权主流程。**永不抛错**，也永不向用户提示（见文件头「静默失败」）。 */
+async function runRepoDocGrant(
+  slugs: string[],
+  convId: string,
+  convType: number,
+  knownSpaceId: string,
+  knownPeerUserId: string,
+  peerIsAgent: boolean,
+): Promise<void> {
+  try {
+    const target = await resolveGrantTarget(
+      convId,
+      convType,
+      knownSpaceId,
+      knownPeerUserId,
+      peerIsAgent,
+    );
+    if (target.kind.length == 0) return;
+    for (let i = 0; i < slugs.length; i++) {
+      try {
+        const page = await lookupRepoDocPage(slugs[i]);
+        if (page.pageId.length == 0) continue;
+        if (target.kind == "user") {
+          await apiRepoGrantMentionAccess(page.pageId, target.userId);
+          continue;
+        }
+        // 文档就在这个群里 ⇒ 群成员本身就有权限，再写一条分享只会在授权管理里多一行
+        if (page.spaceId.length > 0 && page.spaceId == target.spaceId) continue;
+        await apiRepoShareToSpaces(page.pageId, target.spaceId, REPO_DOC_GROUP_PERM_BITS);
+      } catch (_error) {
+        // 单个链接失败不影响同一消息里的其它链接
+      }
+    }
+  } catch (_error) {
+    // 整条链路静默
+  }
+}
+
+/**
+ * 发送成功后补授权（对齐 PC `grantRepoDocAccessAfterSend`）。
+ *
+ * ★调用方**不要 await**：它是消息已发出之后的副作用，不能反过来拖慢或打扰发送流程。
+ *
+ * @param text              已发出的正文（纯文本 / rich_text 的 text 部分）
+ * @param convId            当前会话 ID
+ * @param convType          1=单聊 2=群聊 4=团队群；其余类型（3=系统通知等）直接忽略
+ * @param knownSpaceId      会话资料库空间 ID（chat-session.convSpaceId，可能为空）
+ * @param knownPeerUserId   单聊对端 userId（chat-session.peerUserIdFromDetail，可能为空）
+ * @param peerIsAgent       对端是否智能体（chat-session.isAgentP2p 同源判定）
+ * @param systemConv        是否系统通知会话（没有资料库，与 convType=3 等价）
+ */
+export function grantRepoDocAccessAfterSend(
+  text: string,
+  convId: string,
+  convType: number,
+  knownSpaceId: string,
+  knownPeerUserId: string,
+  peerIsAgent: boolean,
+  systemConv: boolean,
+): void {
+  try {
+    if (systemConv) return;
+    if (convId.length == 0) return;
+    if (convType != 1 && convType != 2 && convType != 4) return;
+    const slugs = extractRepoDocSlugs(text);
+    if (slugs.length == 0) return;
+    // 不 await：后台跑，失败静默（runRepoDocGrant 内部已全兜住）
+    runRepoDocGrant(slugs, convId, convType, knownSpaceId, knownPeerUserId, peerIsAgent);
+  } catch (_error) {
+    // 扫描本身出错也不能影响发送流程
+  }
+}

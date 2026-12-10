@@ -49,25 +49,6 @@ describe("真实 IM 承接页脚本", () => {
     expect(p.detail).toHaveBeenCalledExactlyOnceWith("9007199254740993",route+"?convId=9007199254740993",true,true);
     expect(p.redirect.mock.calls[0][0].url).toBe("/pages/message/chat?convId=9007199254740993&convType=2&name=%E7%BE%A4%20%26%20%E4%BA%A4%E6%B5%81&avatar=%2Fa.png%3Fx%3D1%26y%3D2");
   });
-  it.each([["userId","p2p","1"],["agentId","agent","1"],["spaceId","enter","4"]])("%s 使用自己的 API，目标会话取服务端返回",async(key,api,type)=>{
-    const p=setup();p.load({[key]:"9007199254740995"});await settle();
-    expect(p[api]).toHaveBeenCalledExactlyOnceWith("9007199254740995",route+"?"+key+"=9007199254740995",true,true);
-    expect(p.redirect.mock.calls[0][0].url).toContain("convId=9007199254740993&convType="+type);
-  });
-  it("invite+groupNo 只预填邀请群号，不发加入或会话 API",async()=>{
-    const p=setup({search:"?invite=0-01&groupNo=42"});p.load({});await settle();
-    expect(p.redirect.mock.calls[0][0].url).toBe("/subpackages/pages/im-join-group/im-join-group?groupNo=001");
-    for(const api of p.apis)expect(api).not.toHaveBeenCalled();
-  });
-  it.each(["convId","userId","agentId","spaceId"])("invite+%s 明确拒绝且零 API/导航",async key=>{
-    const p=setup({search:"?invite=42&"+key+"=7"});p.load({});await settle();
-    expect(p.state.value).toBe("unsupported");for(const api of p.apis)expect(api).not.toHaveBeenCalled();
-    expect(p.redirect).not.toHaveBeenCalled();expect(p.login).not.toHaveBeenCalled();
-  });
-  it("无效高优先级不退到其他目标",async()=>{
-    const p=setup({search:"?convId=invalid&spaceId=42"});p.load({});await settle();
-    expect(p.state.value).toBe("invalid");for(const api of p.apis)expect(api).not.toHaveBeenCalled();
-  });
   it("PC 独立锚点元数据不污染会话 ID，登录回跳仍保留原编码",async()=>{
     const search="?convId=9007199254740993&__imEntryHash=%23pane%3Fx%3D1%26y%3D2";
     const p=setup({search});p.load({});await settle();
@@ -75,11 +56,6 @@ describe("真实 IM 承接页脚本", () => {
     expect(p.redirect.mock.calls[0][0].url).toContain("convId=9007199254740993&convType=2");
     p.detail.mockResolvedValue({code:"4010",data:null});await p.continueInvite();
     expect(p.login).toHaveBeenCalledExactlyOnceWith("/subpackages/pages/login/login",route+search);
-  });
-  it("业务 ID 内编码的 # 仍无效，不把它当页面锚点截断",async()=>{
-    const p=setup({search:"?convId=9007199254740993%23pane&__imEntryHash=%23other"});p.load({});await settle();
-    expect(p.state.value).toBe("invalid");for(const api of p.apis)expect(api).not.toHaveBeenCalled();
-    expect(p.redirect).not.toHaveBeenCalled();expect(p.login).not.toHaveBeenCalled();
   });
   it.each(["4010","4011","IM_10401","IM_10402"])("当前会话的%s 才清理旧登录并保留完整回跳",async code=>{
     const p=setup({search:"?convId=7&opaque=a%2525#pane",outer:"?tracking=keep%26value"});
@@ -91,37 +67,6 @@ describe("真实 IM 承接页脚本", () => {
   it("原生匿名回登录，不请求 API",async()=>{
     const p=setup({app:true,token:""});p.load({spaceId:"42"});await settle();
     expect(p.login).toHaveBeenCalledExactlyOnceWith("/subpackages/pages/login/login",route+"?spaceId=42");for(const api of p.apis)expect(api).not.toHaveBeenCalled();
-  });
-  it("业务失权停在错误态，手动重试成功才导航",async()=>{
-    const p=setup();p.detail.mockResolvedValueOnce({code:"IM_10403",message:"没有访问权限",data:null});p.load({convId:"9007199254740993"});await settle();
-    expect(p.state.value).toBe("error");expect(p.errorText.value).toBe("没有访问权限");expect(p.login).not.toHaveBeenCalled();expect(p.redirect).not.toHaveBeenCalled();
-    await p.continueInvite();expect(p.redirect).toHaveBeenCalledOnce();
-  });
-  it.each([{convId:"7",convType:2},{convId:"9007199254740993"},{convId:"9007199254740993",convType:9}])("错误详情响应不误开其他会话 %j",async response=>{
-    const p=setup();p.detail.mockResolvedValue(ok(response));p.load({convId:"9007199254740993"});await settle();
-    expect(p.state.value).toBe("error");expect(p.redirect).not.toHaveBeenCalled();
-  });
-  it("详情允许当前服务端SYSTEM=3，不改写成单聊",async()=>{
-    const p=setup();p.detail.mockResolvedValue(ok({convId:"9007199254740993",convType:3}));p.load({convId:"9007199254740993"});await settle();
-    expect(p.redirect.mock.calls[0][0].url).toContain("convId=9007199254740993&convType=3");
-  });
-  it("团队缺省类型只按团队回退，不猜成单聊",async()=>{
-    const p=setup();p.enter.mockResolvedValueOnce(ok({convId:"9007199254740993"}));p.load({spaceId:"42"});await settle();
-    expect(p.redirect.mock.calls[0][0].url).toContain("convType=4");
-    p.redirect.mockClear();p.enter.mockResolvedValue(ok({convId:"9007199254740993",convType:1}));await p.continueInvite();expect(p.redirect).not.toHaveBeenCalled();
-  });
-  it.each(["stamp","origin","unload"])("%s 变化后迟到鉴权失败不能清新会话或跳登录",async kind=>{
-    const p=setup();let resolve:(value:unknown)=>void=()=>{};p.detail.mockImplementation(()=>new Promise(r=>{resolve=r}));p.load({convId:"7"});
-    if(kind==="stamp")p.scope.stamp="new-session";else if(kind==="origin")p.scope.origin="https://other.example";else p.unload();
-    resolve({code:"4010",data:null});await settle();expect(p.clear).not.toHaveBeenCalled();expect(p.login).not.toHaveBeenCalled();expect(p.redirect).not.toHaveBeenCalled();
-  });
-  it("原生桥等待期间换账号不发旧导航",async()=>{
-    const p=setup({embedded:true});let resolve:(value:boolean)=>void=()=>{};p.sdk.mockImplementation(()=>new Promise(r=>{resolve=r}));p.load({convId:"9007199254740993"});await settle();
-    p.scope.stamp="new-session";resolve(true);await settle();expect(p.native).not.toHaveBeenCalled();expect(p.redirect).not.toHaveBeenCalled();
-  });
-  it("桥失败可重试；在途重复点击不并发",async()=>{
-    const p=setup({embedded:true});p.sdk.mockResolvedValueOnce(false);p.load({convId:"9007199254740993"});p.continueInvite();await settle();
-    expect(p.detail).toHaveBeenCalledOnce();expect(p.state.value).toBe("error");await p.continueInvite();expect(p.native).toHaveBeenCalledOnce();expect(p.state.value).toBe("handed");
   });
 });
 

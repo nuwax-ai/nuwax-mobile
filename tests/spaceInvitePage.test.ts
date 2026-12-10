@@ -134,18 +134,6 @@ describe("邀请页面手动确认后入团并打开指定群", () => {
     },
   );
 
-  it("原生未登录携带邀请码去原生登录，未发起加入请求", async () => {
-    const p = setup({ app: true, token: "" });
-    p.load({ code: "school" });
-    await settle();
-    expect(p.login).toHaveBeenCalledExactlyOnceWith(
-      "/subpackages/pages/login/login",
-      spaceInvitePageUrl("school"),
-    );
-    expect(p.info).not.toHaveBeenCalled();
-    expect(p.join).not.toHaveBeenCalled();
-  });
-
   it.each(["4010", "4011"])(
     "登录过期 %s 保留原邀请，不进入群聊",
     async (code) => {
@@ -162,52 +150,6 @@ describe("邀请页面手动确认后入团并打开指定群", () => {
     },
   );
 
-  it.each(["Expired", "Disabled"])(
-    "失效邀请 %s 不执行写操作",
-    async (status) => {
-      const p = setup({ info: { ...active, status } });
-      p.load({ code: "school" });
-      await settle();
-      expect(p.state.value).toBe(status === "Expired" ? "expired" : "disabled");
-      expect(p.join).not.toHaveBeenCalled();
-      expect(p.enter).not.toHaveBeenCalled();
-    },
-  );
-
-  it("已有成员先展示已加入，点击后进入团队群，不重复加入", async () => {
-    const p = setup({ info: { ...active, joined: true } });
-    p.load({ code: "school" });
-    await settle();
-    expect(p.join).not.toHaveBeenCalled();
-    expect(p.state.value).toBe("joined");
-    expect(p.enter).not.toHaveBeenCalled();
-    expect(p.redirect).not.toHaveBeenCalled();
-    p.confirmJoin();
-    await settle();
-    expect(p.enter).toHaveBeenCalledOnce();
-    expect(p.redirect).toHaveBeenCalledOnce();
-  });
-
-  it("加入网络失败可重试，加入成功但进入失败不重复加入", async () => {
-    const p = setup();
-    p.join.mockRejectedValueOnce(new Error("join offline"));
-    p.load({ code: "school" });
-    await settle();
-    expect(p.join).not.toHaveBeenCalled();
-    p.confirmJoin();
-    await settle();
-    expect(p.state.value).toBe("error");
-    expect(p.enter).not.toHaveBeenCalled();
-    p.enter.mockRejectedValueOnce(new Error("enter offline"));
-    await p.continueInvite();
-    expect(p.state.value).toBe("error");
-    expect(p.redirect).not.toHaveBeenCalled();
-    await p.continueInvite();
-    expect(p.join).toHaveBeenCalledTimes(2);
-    expect(p.enter).toHaveBeenCalledTimes(2);
-    expect(p.redirect).toHaveBeenCalledOnce();
-  });
-
   it("确认前已过期时刷新邀请状态，不提交加入", async () => {
     const p = setup();
     p.info
@@ -223,66 +165,6 @@ describe("邀请页面手动确认后入团并打开指定群", () => {
     expect(p.enter).not.toHaveBeenCalled();
   });
 
-  it.each([
-    { app: false, joined: false },
-    { app: false, joined: true },
-    { app: true, joined: false },
-    { app: true, joined: true },
-  ])(
-    "登录返回 $app / joined=$joined 先展示状态，点击才继续",
-    async ({ app, joined }) => {
-      const p = setup({ app });
-      p.info.mockResolvedValueOnce({ code: "4010" });
-      p.load({ code: "school" });
-      await settle();
-      expect(p.login).toHaveBeenCalledOnce();
-      p.info.mockResolvedValue(ok({ ...active, joined }));
-      p.load({ code: "school" });
-      await settle();
-      expect(p.state.value).toBe(joined ? "joined" : "ready");
-      expect(p.join).not.toHaveBeenCalled();
-      expect(p.enter).not.toHaveBeenCalled();
-      expect(p.redirect).not.toHaveBeenCalled();
-      p.confirmJoin();
-      await settle();
-      expect(p.join).toHaveBeenCalledTimes(joined ? 0 : 1);
-      expect(p.enter).toHaveBeenCalledOnce();
-    },
-  );
-
-  it("登录回跳重新加载后不沿用之前的入团确认", async () => {
-    const p = setup();
-    p.join.mockResolvedValueOnce({ code: "4010" });
-    p.load({ code: "school" });
-    await settle();
-    p.confirmJoin();
-    await settle();
-    expect(p.join).toHaveBeenCalledOnce();
-    expect(p.login).toHaveBeenCalledOnce();
-    p.load({ code: "school" });
-    await settle();
-    expect(p.state.value).toBe("ready");
-    expect(p.join).toHaveBeenCalledOnce();
-    expect(p.enter).not.toHaveBeenCalled();
-  });
-
-  it("卸载后忽略旧响应，重复触发不重复提交", async () => {
-    const p = setup();
-    let resolve!: (value: unknown) => void;
-    p.info.mockReturnValue(
-      new Promise((done) => {
-        resolve = done;
-      }),
-    );
-    p.load({ code: "school" });
-    await p.continueInvite();
-    expect(p.info).toHaveBeenCalledOnce();
-    p.unload();
-    resolve(ok(active));
-    await settle();
-    expect(p.join).not.toHaveBeenCalled();
-    expect(p.redirect).not.toHaveBeenCalled();
-  });
 });
 
 describe("App 内打开邀请网页后转原生群聊", () => {

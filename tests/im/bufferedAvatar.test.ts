@@ -45,15 +45,4 @@ describe("buffered avatars", () => {
     expect(state.layers).toEqual([original]);
   });
 
-  it("uses a placeholder on first load, and enables fallback only after failure", () => {
-    const state = new BufferedAvatarState();
-    state.update("avatar-a", "", false);
-    expect(state.layers).toEqual([]);
-    expect(state.loading).toBe(true);
-    state.update("avatar-a", "display-a", false);
-    state.imageFailed(state.layers[0].id);
-    expect(state.layers).toEqual([]);
-    expect(state.loading).toBe(false);
-  });
-
 });

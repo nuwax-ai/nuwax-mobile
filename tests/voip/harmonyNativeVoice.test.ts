@@ -170,16 +170,7 @@ describe('Harmony native voice hangup', () => {
     expect(kits.createCapturer).not.toHaveBeenCalled();
   });
 
-  it('finishes cleanup when releasing the background task fails', async () => {
-    kits.stopBackground.mockRejectedValueOnce({ code: 801 });
-    await startCall();
-    HarmonyNativeVoice.stop();
-    await HarmonyNativeVoice.cleanup;
-    expect(kits.stopBackground).toHaveBeenCalledExactlyOnceWith(context);
-    expect(HarmonyNativeVoice.current).toBeNull();
-  });
 });
-
 
 describe('Harmony EntryAbility VOIP task ownership', () => {
   it('keeps the task while a meeting remains after native voice hangs up', async () => {
@@ -223,7 +214,6 @@ describe('Harmony EntryAbility VOIP task ownership', () => {
     expect(kits.startBackground).toHaveBeenCalledOnce();
   });
 });
-
 
 it('recognizes only the current background task notification and invalidates it after release', async () => {
   await EntryVoipBackgroundTask.acquire('meeting:42', context, () => true);

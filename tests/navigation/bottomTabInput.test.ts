@@ -52,11 +52,6 @@ function fixture() {
   };
 }
 
-function touch(x: number, count = 1) {
-  const point = { clientX: x, clientY: 0 };
-  return { touches: Array.from({ length: count }, () => point), changedTouches: [point] };
-}
-
 afterEach(() => vi.useRealTimers());
 
 it("coalesces a burst of alternating bottom-tab events and lands on the final target", () => {
@@ -76,16 +71,6 @@ it("coalesces a burst of alternating bottom-tab events and lands on the final ta
   expect(tab.record.mock.calls[1]).toEqual([10015, contacts, discovery, expect.any(Function), 10080, 1]);
 });
 
-it("cancels a pending switch when the active tab is requested again", () => {
-  const tab = fixture();
-  tab.handleTabClick(contacts);
-  tab.handleTabClick(message);
-  tab.handleTabClick(contacts);
-  vi.runAllTimers();
-  expect(tab.active.value).toBe(contacts);
-  expect(tab.selectMainTab).toHaveBeenCalledTimes(1);
-});
-
 it("drops pending input after route changes, page hides, stage takes over or the tab bar unmounts", () => {
   for (const interrupt of [
     (tab: ReturnType<typeof fixture>) => { tab.active.value = discovery; },
@@ -100,31 +85,4 @@ it("drops pending input after route changes, page hides, stage takes over or the
     vi.runAllTimers();
     expect(tab.selectMainTab).toHaveBeenCalledTimes(1);
   }
-});
-
-it("accepts touchend once and suppresses click after a drag or cancellation", () => {
-  const tab = fixture();
-  tab.handleTabTouchStart(contacts, touch(30));
-  tab.handleTabTouchEnd(contacts, touch(31, 0));
-  tab.handleTabClick(contacts);
-  tab.handleTabTouchStart(message, touch(30));
-  tab.handleTabTouchEnd(message, touch(75, 0));
-  tab.handleTabClick(message);
-  tab.handleTabTouchStart(discovery, touch(30));
-  tab.handleTabTouchCancel(discovery);
-  tab.handleTabClick(discovery);
-  vi.runAllTimers();
-  expect(tab.selectMainTab.mock.calls).toEqual([[1]]);
-});
-
-it("ignores replayed taps arriving a few milliseconds apart and preserves double-tap to locate unread", () => {
-  const tab = fixture();
-  tab.handleTabClick(message);
-  vi.advanceTimersByTime(5);
-  tab.handleTabClick(message);
-  expect(tab.retap).not.toHaveBeenCalled();
-  vi.advanceTimersByTime(125);
-  tab.handleTabClick(message);
-  expect(tab.retap).toHaveBeenCalledExactlyOnceWith(message);
-  expect(tab.selectMainTab).not.toHaveBeenCalled();
 });

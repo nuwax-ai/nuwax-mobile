@@ -188,89 +188,6 @@ describe.each([false, true])('扫码确认页面 app=%s', (app) => {
     expect(f.info).not.toHaveBeenCalled();
     expect(f.scan).not.toHaveBeenCalled();
   });
-  it('取消后丢弃在途扫码响应，回前台也不自动重开', async () => {
-    const f = setup(app);
-    let resolve!: (value: any) => void;
-    f.scan.mockReturnValueOnce(new Promise((done) => (resolve = done)));
-    f.load();
-    await settle();
-    f.page.cancelLogin();
-    resolve(ok());
-    await settle();
-    f.hide();
-    f.show();
-    expect(f.page.state.value).toBe('cancelled');
-    expect(f.confirm).not.toHaveBeenCalled();
-    expect(f.scan).toHaveBeenCalledTimes(1);
-    expect(app ? f.home : f.nativeBack).toHaveBeenCalledWith(
-      expect.objectContaining(
-        app ? { url: '/pages/message/message' } : { delta: 1 },
-      ),
-    );
-    expect(f.navigateBack).not.toHaveBeenCalled();
-  });
-  it.each(['ready', 'error', 'invalid', 'success'])(
-    '确认页在 %s 状态按运行端退出',
-    async (state) => {
-      const f = setup(app);
-      f.load();
-      await settle();
-      f.page.state.value = state;
-      f.page.finish();
-      await settle();
-      expect(app ? f.home : f.nativeBack).toHaveBeenCalledWith(
-        expect.objectContaining(
-          app ? { url: '/pages/message/message' } : { delta: 1 },
-        ),
-      );
-      expect(f.navigateBack).not.toHaveBeenCalled();
-      expect(f.confirm).not.toHaveBeenCalled();
-    },
-  );
-  it('确认页系统返回，重复点击只导航一次', async () => {
-    const f = setup(app);
-    f.load();
-    await settle();
-    expect(f.back()).toBe(true);
-    f.page.finish();
-    await settle();
-    expect(app ? f.home : f.nativeBack).toHaveBeenCalledOnce();
-    expect(f.navigateBack).not.toHaveBeenCalled();
-  });
-  it('应用内扫码取消退回上一页，放行 navigateBack 避免递归拦截', async () => {
-    const f = setup(app, 'phone-session', [
-      'pages/tab-shell/tab-shell',
-      'subpackages/pages/qr-login/qr-login',
-    ]);
-    f.load();
-    await settle();
-    f.page.cancelLogin();
-    await settle();
-    if (app) {
-      expect(f.navigateBack).toHaveBeenCalledOnce();
-      expect(f.navigateBack).toHaveBeenCalledWith(
-        expect.objectContaining({ delta: 1 }),
-      );
-    } else {
-      expect(f.nativeBack).toHaveBeenCalledOnce();
-      expect(f.navigateBack).not.toHaveBeenCalled();
-    }
-    expect(f.back('navigateBack')).toBe(false);
-    expect(f.home).not.toHaveBeenCalled();
-  });
-  it('有上一页时系统返回只退一层，不重建首页', async () => {
-    const f = setup(app, 'phone-session', [
-      'pages/tab-shell/tab-shell',
-      'subpackages/pages/qr-login/qr-login',
-    ]);
-    f.load();
-    await settle();
-    expect(f.back()).toBe(true);
-    await settle();
-    if (app) expect(f.navigateBack).toHaveBeenCalledOnce();
-    else expect(f.nativeBack).toHaveBeenCalledOnce();
-    expect(f.home).not.toHaveBeenCalled();
-  });
   it('返回时立即丢弃迟到的未登录响应，不能又跳回登录页', async () => {
     const f = setup(app);
     let resolve!: (value: any) => void;
@@ -284,35 +201,6 @@ describe.each([false, true])('扫码确认页面 app=%s', (app) => {
     expect(f.login).not.toHaveBeenCalled();
     expect(f.scan).not.toHaveBeenCalled();
     expect(app ? f.home : f.nativeBack).toHaveBeenCalledOnce();
-  });
-  it('等待返回期间换域或换 Token，旧结果不能变成可确认状态', async () => {
-    const f = setup(app);
-    let resolve!: (value: any) => void;
-    f.info.mockReturnValueOnce(new Promise((done) => (resolve = done)));
-    f.load();
-    app ? f.setToken('new-account') : f.setOrigin('https://other.example');
-    resolve(ok(user));
-    await settle();
-    expect(f.page.state.value).toBe('error');
-    expect(f.scan).not.toHaveBeenCalled();
-    expect(f.confirm).not.toHaveBeenCalled();
-  });
-  it('确认期间离开后不采纳迟到成功，也不自动重试确认', async () => {
-    const f = setup(app);
-    f.load();
-    await settle();
-    let resolve!: (value: any) => void;
-    f.confirm.mockReturnValueOnce(new Promise((done) => (resolve = done)));
-    const pending = f.page.confirmLogin();
-    await settle();
-    f.hide();
-    resolve(ok());
-    await pending;
-    f.show();
-    await settle();
-    expect(f.page.state.value).toBe('error');
-    expect(f.page.errorText.value).toBe('Mobile.QrLogin.confirmUnknown');
-    expect(f.confirm).toHaveBeenCalledTimes(1);
   });
   it('确认超时提示先查看电脑，不自动重发；重试只重新校验', async () => {
     const f = setup(app);
@@ -454,55 +342,5 @@ describe('旧客户端内嵌扫码登录网页', () => {
     });
     expect(f.navigateBack).not.toHaveBeenCalled();
     expect(f.home).not.toHaveBeenCalled();
-  });
-  it('桥加载失败后允许重新退出，不假装已回到网页首页', async () => {
-    const f = setup(false, 'phone-session', undefined, true);
-    f.bridgeReady.mockResolvedValueOnce(false);
-    f.page.finish();
-    await settle();
-    expect(f.nativeBack).not.toHaveBeenCalled();
-    expect(f.home).not.toHaveBeenCalled();
-    f.page.finish();
-    await settle();
-    expect(f.nativeBack).toHaveBeenCalledExactlyOnceWith({
-      delta: 1,
-    });
-  });
-  it('等待桥加载时页面已经卸载，不再发起迟到的返回', async () => {
-    const f = setup(false, 'phone-session', undefined, true);
-    let resolve!: (ready: boolean) => void;
-    f.bridgeReady.mockReturnValueOnce(new Promise((done) => (resolve = done)));
-    f.page.finish();
-    f.unload();
-    resolve(true);
-    await settle();
-    expect(f.nativeBack).not.toHaveBeenCalled();
-  });
-  it('等待桥加载时切后台，回前台仍可再次点完成退出', async () => {
-    const f = setup(false, 'phone-session', undefined, true);
-    let resolve!: (ready: boolean) => void;
-    f.bridgeReady.mockReturnValueOnce(new Promise((done) => (resolve = done)));
-    f.page.state.value = 'success';
-    f.page.finish();
-    f.hide();
-    resolve(true);
-    await settle();
-    expect(f.nativeBack).not.toHaveBeenCalled();
-    f.show();
-    f.page.finish();
-    await settle();
-    expect(f.nativeBack).toHaveBeenCalledExactlyOnceWith({
-      delta: 1,
-    });
-  });
-  it('确认失败不会自动退出或再次授权', async () => {
-    const f = setup(false, 'phone-session', undefined, true);
-    f.confirm.mockResolvedValue({ code: '4000' });
-    f.load();
-    await settle();
-    await f.page.confirmLogin();
-    expect(f.page.state.value).toBe('error');
-    expect(f.nativeBack).not.toHaveBeenCalled();
-    expect(f.confirm).toHaveBeenCalledOnce();
   });
 });

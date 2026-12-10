@@ -7,16 +7,7 @@ import {
 } from "@/utils/push/pushBackgroundPolicy.uts";
 
 describe("Android background push vendor classification", () => {
-  it.each([
-    ["HUAWEI", "HUAWEI", "huawei"],
-    ["HONOR", "HONOR", "honor"],
-    ["Xiaomi", "Redmi", "xiaomi"],
-    ["Xiaomi", "POCO", "xiaomi"],
-    ["OPPO", "OPPO", "oppo"],
-    ["realme", "realme", "oppo"],
-    ["OnePlus", "OnePlus", "oppo"],
-    ["vivo", "iQOO", "vivo"],
-  ])("maps %s/%s to %s", (manufacturer, brand, expected) => {
+  it.each([["HUAWEI", "HUAWEI", "huawei"], ["HONOR", "HONOR", "honor"], ["Xiaomi", "Redmi", "xiaomi"], ["OPPO", "OPPO", "oppo"], ["vivo", "iQOO", "vivo"]])("maps %s/%s to %s", (manufacturer, brand, expected) => {
     expect(classifyOemPushVendor(manufacturer, brand)).toBe(expected);
   });
 

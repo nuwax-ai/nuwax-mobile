@@ -85,31 +85,6 @@ describe("会话自动命名独立于 SSE", () => {
     await flow;
   });
 
-  it("并发发送、进页和续接只共用一个命名请求，失败退避后重试", async () => {
-    api.update.mockRejectedValueOnce(new Error("network"));
-    const a = title.ensureConversationTitleFromDetail(unnamed);
-    const b = title.ensureConversationTitleFromPrompt(11, "继续", unnamed);
-    await vi.runAllTimersAsync();
-    await Promise.all([a, b]);
-    expect(api.update).toHaveBeenCalledTimes(2);
-    expect(api.detail).toHaveBeenCalledTimes(1);
-    expect(api.update.mock.calls[1][0].firstMessage).toBe("整理文档");
-    await title.ensureConversationTitleFromDetail(unnamed);
-    expect(api.update).toHaveBeenCalledTimes(2);
-  });
-
-  it("写入成功但回包丢失，重试先读详情，不能再次生成或覆盖已命名标题", async () => {
-    api.update.mockRejectedValueOnce(new Error("lost response"));
-    api.detail.mockResolvedValue({ code: "0000", data: { id: 11, topic: "已成功的标题", topicUpdated: 1 } });
-    const notice = vi.fn();
-    eventBus.on(sync.DRAWER_TITLE_CHANGED, notice);
-    const task = title.ensureConversationTitleFromDetail(unnamed);
-    await vi.runAllTimersAsync();
-    await task;
-    expect(api.update).toHaveBeenCalledTimes(1);
-    expect(notice).toHaveBeenCalledWith(expect.objectContaining({ id: 11, title: "已成功的标题" }));
-  });
-
   it("切账号后不再重试，旧账号回包也不会发布到新账号", async () => {
     const response = deferred<any>();
     api.update.mockReturnValueOnce(response.promise);

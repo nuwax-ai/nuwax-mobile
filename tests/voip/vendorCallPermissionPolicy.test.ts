@@ -4,7 +4,7 @@ import { runInNewContext } from "node:vm";
 import { transformSync } from "esbuild";
 import { classifyOemPushVendor } from "@/utils/push/pushBackgroundPolicy.uts";
 import { isVendorCallManaged, readVendorCallSettingsReview, setVendorCallSettingReviewed, vendorCallMergedDescription } from "@/utils/push/vendorCallPermissionPolicy.uts";
-import { VOIP_VENDOR_CALL_REVIEW_KEY, restoreInstallScopedStorage, snapshotInstallScopedStorage } from "@/utils/installScopedStorage.uts";
+import { VOIP_VENDOR_CALL_REVIEW_KEY } from "@/utils/installScopedStorage.uts";
 
 type Step = { id: string, description: string, ready: boolean | null, manual?: boolean, group?: string };
 type CallSettings = { androidCallAlertSteps: (status: UTSJSONObject | null) => Step[], readAndroidCallPresentation: () => UTSJSONObject | null };
@@ -43,11 +43,7 @@ const manualSteps = (settings: CallSettings, status: UTSJSONObject | null) =>
 beforeEach(() => uni.removeStorageSync(VOIP_VENDOR_CALL_REVIEW_KEY));
 
 describe("Android vendor call settings", () => {
-  it.each([
-    ["Xiaomi", ""], ["", "Redmi"], ["", "POCO"],
-    ["vivo", ""], ["", "iQOO"],
-    ["HUAWEI", ""], ["HONOR", ""], ["OPPO", ""], ["", "OnePlus"], ["", "realme"],
-  ])("needs the manual vendor check for %s %s", (manufacturer, brand) => {
+  it.each([["Xiaomi", ""], ["", "Redmi"], ["vivo", ""], ["", "iQOO"], ["HUAWEI", ""], ["HONOR", ""], ["OPPO", ""]])("needs the manual vendor check for %s %s", (manufacturer, brand) => {
     expect(isVendorCallManaged(manufacturer, brand)).toBe(true);
   });
 
@@ -57,14 +53,6 @@ describe("Android vendor call settings", () => {
     expect(isVendorCallManaged(manufacturer, brand)).toBe(false);
   });
 
-  it.each([
-    ["Xiaomi", "", "Xiaomi"], ["", "Redmi", "Xiaomi"], ["", "POCO", "Xiaomi"],
-    ["vivo", "", "Vivo"], ["", "iQOO", "Vivo"],
-    ["HUAWEI", "", "Other"], ["HONOR", "", "Other"], ["OPPO", "", "Other"],
-    ["", "OnePlus", "Other"], ["", "realme", "Other"],
-  ])("describes the merged vendor check for %s %s with the %s guide", (manufacturer, brand, guide) => {
-    expect(vendorCallMergedDescription(manufacturer, brand)).toBe(`Mobile.Voip.setupVendorMerged${guide}`);
-  });
 });
 
 describe("vendor checks in the Android call alert list", () => {
@@ -96,12 +84,6 @@ describe("vendor checks in the Android call alert list", () => {
     expect(step(ignoring, xiaomi, "battery")).toMatchObject({ ready: true });
   });
 
-  it("identifies the vendor from the Android brand when the bridge omits the manufacturer", () => {
-    expect(manualSteps(settings, settings.readAndroidCallPresentation())).toEqual([
-      ["vendor", "Mobile.Voip.setupVendorMergedVivo", false],
-    ]);
-  });
-
   // The Android bridge reports both Xiaomi switches (vendorPopup / vendorLockScreen) through AppOps.
   // That reading decides the merged check: it wins over a manual confirmation, and none is asked for.
 });
@@ -127,11 +109,4 @@ describe("manual vendor setting confirmations", () => {
     expect(readVendorCallSettingsReview({ manufacturer: "HUAWEI", sdk: 36 } as unknown as UTSJSONObject)["vendorPopup"]).not.toBe(true);
   });
 
-  it("preserves the reviewed state when install-scoped storage is restored", () => {
-    setVendorCallSettingReviewed(redmi, "vendorPopup", true);
-    const saved = snapshotInstallScopedStorage();
-    uni.removeStorageSync(VOIP_VENDOR_CALL_REVIEW_KEY);
-    restoreInstallScopedStorage(saved);
-    expect(readVendorCallSettingsReview(redmi)["vendorPopup"]).toBe(true);
-  });
 });

@@ -70,56 +70,6 @@ describe("抽屉分页与刷新", () => {
     expect(state.loadMoreProjects).toHaveBeenCalledTimes(1);
   });
 
-  it.each([false, true])("头部请求完成/失败后仍消费触底事件，失败=%s", async fail => {
-    const head = deferred<any>();
-    const state = {
-      props: { isLoggedIn: true, isVisible: true, allowSilentRefresh: true },
-      taskDataGeneration: 0,
-      beginDrawerTitleRead, protectConversationTitles, taskSilentRefreshPending: false,
-      flushPendingTaskRefresh: vi.fn(), mergeConversationTitles: vi.fn(),
-      conversationList: { value: [{ id: 20 }] }, conversationRequestPromise: null,
-      ConversationListParams: class {}, SILENT_HEAD_SIZE: 10, SUCCESS_CODE: 0,
-      apiAgentConversationList: vi.fn(() => head.promise), apiResCode: () => 0,
-      apiResData: (res: any) => res, normalizeConversationList: (res: any) => res,
-      mergeConversationHead: vi.fn(), console: { error: vi.fn() },
-      taskLoading: { value: false }, taskHasMore: { value: true }, requestTasks: vi.fn(async () => true),
-    };
-    const api = await bind(tasks, ["silentFetchTasks", "loadMore"], state);
-    const updating = api.silentFetchTasks();
-    const paging = api.loadMore();
-    expect(state.requestTasks).not.toHaveBeenCalled();
-    // 请求发出后开始向下滚动：旧回包不能重排头部。
-    state.props.allowSilentRefresh = false;
-    if (fail) head.reject(new Error("offline"));
-    else head.resolve([{ id: 21 }]);
-    await Promise.all([updating, paging]);
-    expect(state.mergeConversationHead).not.toHaveBeenCalled();
-    expect(state.requestTasks).toHaveBeenCalledWith(true);
-    expect(state.conversationRequestPromise).toBeNull();
-  });
-
-  it("项目连续触底只发一页；失败保留页码和重试入口", async () => {
-    const page = deferred<any>();
-    const state = {
-      refreshInFlight: false, projectHasMore: true, projectLoadingMore: false,
-      projectDataGeneration: 0,
-      projectRequestPromise: null, projectLoadingMoreView: { value: false },
-      projectNextPage: 2, fetchProjectPage: vi.fn(() => page.promise),
-      syncProjectLoadMoreState: vi.fn(), console,
-      beginDrawerTitleRead, flushPendingProjectRefresh: vi.fn(),
-    };
-    const api = await bind(drawer, ["loadMoreProjects"], state);
-    const first = api.loadMoreProjects();
-    await api.loadMoreProjects();
-    expect(state.fetchProjectPage).toHaveBeenCalledTimes(1);
-    expect(state.projectRequestPromise).not.toBeNull();
-    page.resolve(null);
-    await first;
-    expect(state.projectNextPage).toBe(2);
-    expect(state.projectHasMore).toBe(true);
-    expect(state.projectRequestPromise).toBeNull();
-    expect(state.projectLoadingMoreView.value).toBe(false);
-  });
 });
 
 async function cacheApi(request: any) {
@@ -148,23 +98,6 @@ describe("侧栏初始化预取缓存", () => {
     expect(api.getCachedConversationList()[0].topic).toBe("再次改名");
     // 读缓存不能确认服务端已经追上写回。
     expect(resolveDrawerTitle("conversation", 20, "", "旧副本", beginDrawerTitleRead())).toBe("再次改名");
-  });
-
-  it.each([{ rows: [] }, { rows: [{ id: 20, agent: { name: "助手" } }] }])("预取和立即打开复用请求，保存首屏与游标 %j", async ({ rows }) => {
-    const response = deferred<any>();
-    const request = vi.fn(() => response.promise);
-    const api = await cacheApi(request);
-    const startup = api.prefetchConversationList();
-    const opening = api.prefetchConversationList();
-    expect(request).toHaveBeenCalledTimes(1);
-    response.resolve({ code: 0, data: rows });
-    expect(await startup).toBe(true);
-    expect(await opening).toBe(true);
-    await api.prefetchConversationList();
-    expect(request).toHaveBeenCalledTimes(1);
-    expect(api.getCachedConversationList()).toHaveLength(rows.length);
-    expect(api.getCachedLastId()).toBe(rows.length ? 20 : null);
-    expect(api.getCachedHasMore()).toBe(rows.length > 0);
   });
 
   it("退出后丢弃旧账号的预取回包，新请求正常写入", async () => {

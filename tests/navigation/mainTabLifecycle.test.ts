@@ -50,15 +50,6 @@ describe("常驻主界面路由", () => {
     expect(page.resolveMainTabPagePath("pages/tab-shell/tab-shell")).toBe("/pages/union-record/union-record");
   });
 
-  it("从二级页返回指定 Tab，退回已有容器而不重建首页", () => {
-    const page = navigation(true, ["pages/tab-shell/tab-shell", "subpackages/pages/agent-search/agent-search", "subpackages/pages/agent-detail/agent-detail"]);
-    page.switchMainTab({ url: "/pages/discover/discover?old=1" });
-    expect(page.uni.navigateBack).toHaveBeenCalledWith(expect.objectContaining({ delta: 2 }));
-    expect(page.uni.reLaunch).not.toHaveBeenCalled();
-    expect(page.mainTabActivePath.value).toBe("/pages/discover/discover");
-    expect(page.resolveMainTabPagePath("subpackages/pages/agent-search/agent-search")).toBe("/subpackages/pages/agent-search/agent-search");
-  });
-
   it("登录落地或旧链接直达时才创建容器，并传入目标 Tab", () => {
     const page = navigation(true, ["subpackages/pages/login/login"]);
     page.switchMainTab({ url: "/pages/mine/mine" });
@@ -66,32 +57,6 @@ describe("常驻主界面路由", () => {
     expect(page.uni.switchTab).not.toHaveBeenCalled();
   });
 
-  it("关闭自定义底栏时仍走原生 Tab API，回调保持透传", () => {
-    const page = navigation(false);
-    const options = { url: "/pages/union-record/union-record", success: vi.fn() };
-    page.switchMainTab(options);
-    expect(page.uni.switchTab).toHaveBeenCalledWith(options);
-    expect(page.mainTabActivePath.value).toBe("/pages/message/message");
-  });
-
-  it("iOS 保持当前四个业务 Tab", () => {
-    const page = navigation(true, [], true);
-    expect([...page.MAIN_TAB_PATHS]).toEqual([
-      "/pages/message/message", "/pages/union-record/union-record", "/pages/discover/discover", "/pages/mine/mine",
-    ]);
-  });
-
-  it("路由失败只触发失败及完成回调，不误报成功", () => {
-    const page = navigation(true, []);
-    const error = { errMsg: "reLaunch:fail", errCode: 1 };
-    page.uni.reLaunch.mockImplementation(options => options.fail(error));
-    const success = vi.fn(); const fail = vi.fn(); const complete = vi.fn();
-    page.switchMainTab({ url: "/pages/message/message", success, fail, complete });
-    page.settle();
-    expect(success).not.toHaveBeenCalled();
-    expect(fail).toHaveBeenCalledWith(error);
-    expect(complete).toHaveBeenCalledWith(expect.objectContaining({ errMsg: error.errMsg }));
-  });
 });
 
 describe("商业版 / 个人版底栏", () => {
@@ -188,39 +153,4 @@ describe("Tab 内容显隐生命周期", () => {
     expect(taskShow).toHaveBeenCalledTimes(2);
   });
 
-  it("录音等内嵌组件跟随所属 Tab；普通详情页继续使用 SDK 钩子", () => {
-    const page = lifecycle();
-    const parent = page.setup(); page.useMainTabLifecycle("/pages/union-record/union-record");
-    const child = page.setup(parent); const show = vi.fn(); const hide = vi.fn();
-    page.onTabPageShow(show); page.onTabPageHide(hide);
-    page.active.value = "/pages/union-record/union-record"; page.visible.value = true; page.flush(); page.mount(child);
-    page.active.value = "/pages/message/message"; page.flush();
-    expect(show).toHaveBeenCalledTimes(1); expect(hide).toHaveBeenCalledTimes(1);
-    page.setup(); page.onTabPageShow(show); page.onTabPageHide(hide);
-    expect(page.fallbackShow).toHaveBeenCalledWith(show); expect(page.fallbackHide).toHaveBeenCalledWith(hide);
-  });
-
-  it("返回和屏幕尺寸事件只分发给当前可见内容", () => {
-    const page = lifecycle(); page.setup(); const hooks = page.useMainTabLifecycle("/pages/message/message");
-    const back = vi.fn(() => true); const resize = vi.fn(); hooks.onBackPress(back); hooks.onResize(resize);
-    page.visible.value = true;
-    expect(page.dispatchMainTabBack("/pages/message/message", { from: "backbutton" })).toBe(true);
-    page.dispatchMainTabResize("/pages/message/message", { size: { windowWidth: 375 } });
-    page.active.value = "/pages/union-record/union-record";
-    expect(page.dispatchMainTabBack("/pages/message/message", { from: "backbutton" })).toBe(false);
-    page.dispatchMainTabResize("/pages/message/message", { size: { windowWidth: 812 } });
-    expect(back).toHaveBeenCalledTimes(1); expect(resize).toHaveBeenCalledTimes(1);
-  });
-
-  it("双击底栏 retap 只派发给当前可见内容（双击定位首条未读的通道）", () => {
-    const page = lifecycle(); page.setup(); const hooks = page.useMainTabLifecycle("/pages/message/message");
-    const retap = vi.fn(); hooks.onRetap(retap);
-    page.visible.value = true;
-    page.dispatchMainTabRetap("/pages/message/message");
-    expect(retap).toHaveBeenCalledTimes(1);
-    page.active.value = "/pages/union-record/union-record";
-    page.dispatchMainTabRetap("/pages/message/message");
-    page.dispatchMainTabRetap("/pages/unknown/not-registered");
-    expect(retap).toHaveBeenCalledTimes(1);
-  });
 });

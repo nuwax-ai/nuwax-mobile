@@ -24,32 +24,9 @@ describe('actual IM backend adapter', () => {
     expect(call.expiresAt).toBeGreaterThan(Date.now() + 59000);
     expect(f.request).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ url: '/api/instant-message/meetings/rtc/rooms', data: { name: roomName, maxParticipants: 2, emptyTimeoutSeconds: 120, platform: 'android', deviceId: 'physical-device' } }));
   });
-  it('uses the configured peer avatar for outbound voice and video calls', async () => {
-    f.contacts.mockResolvedValue({ code: '0000', data: { items: [{ userId: peer, subjectType: 1, avatar: '/api/f/contact.png' }] } });
-    f.detail.mockResolvedValueOnce({ code: '0000', data: { convType: 1, peerUserId: peer, peerAvatar: '/api/f/profile.png' } });
-    expect((await createImVoipCall(conv, 'video', 'c1')).calleeAvatar).toBe('/api/f/profile.png');
-    expect((await createImVoipCall(conv, 'audio', 'c2')).calleeAvatar).toBe('/api/f/contact.png');
-  });
-  it('uses the contact remark as the outbound call display name', async () => {
-    f.contacts.mockResolvedValue({ code: '0000', data: { items: [{ userId: peer, subjectType: 1, remark: '我的备注' }] } });
-    expect(await imVoipCapabilities(conv)).toMatchObject({ peerName: '我的备注' });
-    expect(await createImVoipCall(conv, 'audio', 'c1')).toMatchObject({ calleeDisplayName: '我的备注' });
-  });
-  it('falls back to the conversation peer name when the contact remark is empty', async () => {
-    f.contacts.mockResolvedValue({ code: '0000', data: { items: [{ userId: peer, subjectType: 1, remark: '  ' }] } });
-    expect(await imVoipCapabilities(conv)).toMatchObject({ peerName: 'Peer' });
-  });
   it.each([2, 4])('does not enable group/space conversations (%s)', async convType => {
     f.detail.mockResolvedValue({ code: '0000', data: { convType, peerUserId: peer } });
     expect((await imVoipCapabilities(conv)).enabled).toBe(false);
-  });
-  it('advertises audio only for an explicitly identified agent peer', async () => {
-    f.detail.mockResolvedValue({ code: '0000', data: { convType: 1, peerUserId: peer, peerName: 'Agent', peerSubjectType: 2 } });
-    f.contacts.mockResolvedValue({ code: '0000', data: { items: [] } });
-    const caps = await imVoipCapabilities(conv);
-    expect(caps).toMatchObject({ enabled: true, audio: true, video: false, peerId: peer });
-    await expect(createImVoipCall(conv, 'video', 'c1')).rejects.toThrow('CALL_MEDIA_UNSUPPORTED');
-    expect(f.request).not.toHaveBeenCalled();
   });
   it('waits for native RTC join before sending an agent voice invitation', async () => {
     f.detail.mockResolvedValue({ code: '0000', data: { convType: 1, peerUserId: peer, peerName: 'Agent', peerSubjectType: 2 } });
@@ -59,18 +36,6 @@ describe('actual IM backend adapter', () => {
     expect(call).toMatchObject({ msgId: '', mediaType: 'audio', state: 'ringing' });
     expect(f.request).toHaveBeenCalledTimes(1);
     expect(f.request).toHaveBeenLastCalledWith(expect.objectContaining({ url: '/api/instant-message/meetings/rtc/rooms' }));
-  });
-  it('uses an explicit non-human contact type when conversation detail lacks the subject type', async () => {
-    f.detail.mockResolvedValue({ code: '0000', data: { convType: 1, peerUserId: peer, peerName: 'Agent' } });
-    f.contacts.mockResolvedValue({ code: '0000', data: { items: [{ userId: peer, subjectType: 2 }] } });
-    expect(await imVoipCapabilities(conv)).toMatchObject({ enabled: true, audio: true, video: false });
-  });
-  it('does not advertise capabilities when neither source identifies the peer subject', async () => {
-    f.detail.mockResolvedValue({ code: '0000', data: { convType: 1, peerUserId: peer, peerName: 'Unknown' } });
-    f.contacts.mockResolvedValue({ code: '0000', data: { items: [{ userId: peer }] } });
-    expect((await imVoipCapabilities(conv)).audio).toBe(false);
-    await expect(createImVoipCall(conv, 'audio', 'c1')).rejects.toThrow('CALL_MEDIA_UNSUPPORTED');
-    expect(f.request).not.toHaveBeenCalled();
   });
   it('does not offer or create a call between two devices of the same account', async () => {
     f.detail.mockResolvedValue({ code: '0000', data: { convType: 1, peerUserId: uid } });

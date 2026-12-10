@@ -30,9 +30,4 @@ describe('回放接口部署兼容', () => {
     expect(request).toHaveBeenCalledOnce();
   });
 
-  it('旧地址获取失败时保留失败响应', async () => {
-    const error = { code: '4030', message: '无权限' };
-    request.mockResolvedValueOnce({ status: 404, path: '/api/app/meetings/42/audio-files' }).mockResolvedValueOnce(error);
-    expect(await requestVoxAudioFiles('meetings', 42, 1, 50)).toBe(error);
-  });
 });

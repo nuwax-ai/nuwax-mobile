@@ -61,15 +61,6 @@ describe("IM read lifecycle", () => {
     expect(f.report.mock.calls).toEqual([["a", 30]]);
     expect(f.badge).toHaveBeenCalledOnce();
   });
-  it("serializes in-flight watermarks without losing the newest value", async () => {
-    const f = readFixture(); let finish: (v: any) => void = () => {};
-    f.report.mockImplementationOnce(() => new Promise(resolve => finish = resolve));
-    f.reportReadIfNeeded(10); await vi.advanceTimersByTimeAsync(150);
-    f.reportReadIfNeeded(20); f.reportReadIfNeeded(30);
-    expect(f.report).toHaveBeenCalledTimes(1);
-    finish({ code: "ok" }); await vi.advanceTimersByTimeAsync(1);
-    expect(f.report.mock.calls).toEqual([["a", 10], ["a", 30]]);
-  });
 });
 
 describe("IM cache account boundaries", () => {

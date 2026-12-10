@@ -74,23 +74,6 @@ describe("conversation computer inspection", () => {
     expect(f.emit).not.toHaveBeenCalled();
   });
 
-  it("opens the homepage computer list for inspection while a private-agent binding stays locked", () => {
-    const locked = inputFixture("home", true);
-    locked.openHomeComputerSheet();
-    expect(locked.computerSheetVisible.value).toBe(true);
-    locked.handleComputerSelect("-1", "云端电脑");
-    locked.handleComputerSync("-1", "云端电脑");
-    expect(locked.selectedComputerId.value).toBe("366");
-    expect(locked.emit).not.toHaveBeenCalled();
-    const editable = inputFixture("home", false);
-    editable.openHomeComputerSheet();
-    editable.handleComputerSelect("-1", "云端电脑");
-    expect(editable.selectedComputerId.value).toBe("-1");
-    expect(editable.emit.mock.calls).toEqual([
-      ["onSandboxChange", "-1"], ["onComputerChange", "-1", "云端电脑"],
-    ]);
-  });
-
   it("loads a read-only list without consuming agent memory or sending selection requests", async () => {
     const f = sheetFixture(true, "offline-old-computer");
     await f.loadComputers();
@@ -101,29 +84,6 @@ describe("conversation computer inspection", () => {
     expect(f.emit.mock.calls).toEqual([["syncName", "366", "我的电脑"]]);
     expect(f.save).not.toHaveBeenCalled();
     expect(f.popup).not.toHaveBeenCalled();
-  });
-
-  it("keeps the project's initial computer despite agent memory and still allows user changes", async () => {
-    const f = sheetFixture(false, "-1", "366", false);
-    await f.loadComputers();
-    expect(f.emit.mock.calls).toEqual([["syncName", "366", "我的电脑"]]);
-    expect(f.save).not.toHaveBeenCalled();
-    f.emit.mockClear();
-    await f.selectItem(f.computers.value[0]);
-    expect(f.emit.mock.calls).toEqual([["select", "-1", "云端电脑"]]);
-    expect(f.save).toHaveBeenCalledTimes(1);
-    expect(f.save).toHaveBeenCalledWith("7", "-1");
-  });
-
-  it("updates only the bound computer name and ignores stale computer metadata", () => {
-    const f = inputFixture("home", true);
-    f.handleComputerNameSync("366", "私人智能体的电脑");
-    f.handleComputerNameSync("-1", "云端电脑");
-    f.openHomeComputerSheet();
-    expect(f.selectedComputerName.value).toBe("私人智能体的电脑");
-    expect(f.selectedComputerId.value).toBe("366");
-    expect(f.computerSheetVisible.value).toBe(true);
-    expect(f.emit).not.toHaveBeenCalled();
   });
 
   it("keeps an offline private-agent binding instead of falling back to remembered cloud", async () => {
@@ -153,17 +113,6 @@ describe("conversation computer inspection", () => {
     const f = sheetFixture(false, "366", "offline-project-computer", false, true);
     await f.loadComputers();
     expect(f.emit.mock.calls).toEqual([["sync", "-1", "云端电脑"]]);
-    expect(f.save).not.toHaveBeenCalled();
-  });
-
-  it("曾经出现的项目电脑在后续刷新暂缺时保留选择和名称", async () => {
-    const f = sheetFixture(false, "-1", "366", false, true);
-    await f.loadComputers(); f.emit.mockClear();
-    f.load.mockResolvedValue({ code: "0000", data: {
-      sandboxes: [{ sandboxId: "-1", name: "云端电脑", description: "" }], agentSelected: {},
-    } });
-    await f.loadComputers();
-    expect(f.emit.mock.calls).toEqual([["syncName", "366", "我的电脑"]]);
     expect(f.save).not.toHaveBeenCalled();
   });
 

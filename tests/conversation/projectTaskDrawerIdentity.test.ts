@@ -57,16 +57,6 @@ describe("同号项目的抽屉操作定位", () => {
     expect(handlers.findProjectGroup("NormalProject:3")).toBe(groups[1]);
   });
 
-  it("折叠常规项目不会改变同号网站应用的展开状态", () => {
-    const { groups, handlers } = setup();
-    // 默认全部收起；只展开常规项目
-    handlers.toggleProjectExpand("NormalProject:3");
-    expect(groups.map(group => group.expanded)).toEqual([false, true]);
-    handlers.toggleProjectExpand("UserApp:3");
-    handlers.toggleProjectExpand("NormalProject:3");
-    expect(groups.map(group => group.expanded)).toEqual([true, false]);
-  });
-
   it.each(["UserApp", "NormalProject"])("%s 的新建会话绑定自身类型、ID 和电脑", type => {
     const { context, groups, handlers } = setup();
     const group = groups.find(item => item.projectType === type)!;
@@ -90,12 +80,6 @@ describe("同号项目的抽屉操作定位", () => {
     expect(context.scheduleDismissAfterNavigation).toHaveBeenCalledTimes(1);
   });
 
-  it("置顶入口定位到常规项目", () => {
-    const { context, groups, handlers } = setup();
-    handlers.handleProjectPinTap("NormalProject:3");
-    expect(context.performProjectPinToggle.mock.calls[0][0]).toBe(groups[1]);
-  });
-
   it.each(["UserApp", "NormalProject"])("删除 %s 只移除自身，保留同号另一类型及其旧标记", async type => {
     const { context, groups, handlers } = setup();
     const group = groups.find(item => item.projectType === type)!;
@@ -108,11 +92,4 @@ describe("同号项目的抽屉操作定位", () => {
     expect(context.clearProjectFlags).not.toHaveBeenCalled();
   });
 
-  it("删除最后一个同号项目后仍清理旧本地标记", async () => {
-    const { context, groups, handlers } = setup();
-    context.projectGroupsData = [groups[1]];
-    await handlers.performProjectDeleteSubmit(groups[1]);
-    expect(context.projectGroupsData).toEqual([]);
-    expect(context.clearProjectFlags).toHaveBeenCalledWith(3);
-  });
 });

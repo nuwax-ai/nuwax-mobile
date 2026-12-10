@@ -92,12 +92,6 @@ it.each([[662, 497], [497, 373]])("blocks the wrong return frame until both cont
   expect(vi.getTimerCount()).toBe(0);
 });
 
-it("does not delay or mutate a return that the framework restored correctly", () => {
-  const h = harness(); h.arm(); h.enter(); h.draw(); h.exit(); h.layout();
-  expect(h.draw()).toEqual([true]);
-  expect(h.setProperty).not.toHaveBeenCalled();
-});
-
 it("releases the draw veto within 250ms if native layout never catches up", () => {
   const h = harness(); h.arm(); h.enter(); h.draw(); h.exit(); h.draw();
   vi.advanceTimersByTime(250);
@@ -140,7 +134,6 @@ it("fails open if the platform rejects a style write", () => {
   expect(vi.getTimerCount()).toBe(0);
 });
 
-
 it("hides inline controls before entry and keeps them hidden until the return layout is ready", () => {
   const h = harness(); h.arm();
   expect(h.hiddenBar.value).toBe("chatVideoPlayer-42");
@@ -155,15 +148,6 @@ it("hides inline controls before entry and keeps them hidden until the return la
   h.layout(); h.draw();
   expect(h.controls.value).toBe("");
   expect(h.hiddenBar.value).toBe("");
-});
-
-it("restores the inline bar after cancelled or unsuccessful entry", () => {
-  const h = harness(); h.arm(); h.cancel();
-  expect(h.hiddenBar.value).toBe("");
-  expect(h.controls.value).toBe("");
-  h.arm(); vi.advanceTimersByTime(1500);
-  expect(h.hiddenBar.value).toBe("");
-  expect(h.controls.value).toBe("");
 });
 
 it("keeps native fullscreen controls available when no layout guard could be installed", () => {

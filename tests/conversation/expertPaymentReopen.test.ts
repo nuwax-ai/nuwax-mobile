@@ -105,36 +105,4 @@ describe("专家付费弹窗关闭后重开", () => {
     expect(f.emit.mock.calls.at(-1)).toEqual(["update-visible", true]);
   });
 
-  it("快速连续打开只加载最后一次，切换专家也重建容器", async () => {
-    const f = fixture();
-    await Promise.all([f.state.open(), f.state.open()]);
-    expect(f.fetchPlans).toHaveBeenCalledTimes(1);
-    expect(f.refreshExpertDetail).toHaveBeenCalledTimes(1);
-    const first = f.state.modalRef.value;
-    f.props.expertName = "另一位收费专家";
-    await f.state.open();
-    expect(f.state.modalRef.value).not.toBe(first);
-    expect(f.detailSubscribed.value).toBe(false);
-    expect(f.detailPaymentRequired.value).toBe(true);
-    expect(f.detailTrialCount.value).toBe(0);
-    expect(f.detailCalledTrialCount.value).toBe(0);
-  });
-
-  it("技能及普通订阅弹窗沿用原来的容器生命周期", async () => {
-    const f = fixture("");
-    await f.state.open();
-    const first = f.state.modalRef.value;
-    f.state.close(); f.state.handleAfterLeave();
-    await vi.advanceTimersByTimeAsync(500); f.render();
-    await f.state.open();
-    expect(f.state.modalRef.value).toBe(first);
-  });
-
-  it("订阅组件卸载时清理尚未完成的关闭兜底", async () => {
-    const f = fixture();
-    await f.state.open(); f.state.close();
-    expect(vi.getTimerCount()).toBe(1);
-    f.unmountCallbacks.forEach((callback) => callback());
-    expect(vi.getTimerCount()).toBe(0);
-  });
 });

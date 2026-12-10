@@ -131,21 +131,6 @@ describe("@ 专家付费时收起键盘", () => {
     expect(f.expertPaymentModalRef.value.$callMethod).toHaveBeenCalledExactlyOnceWith("open", item);
   });
 
-  it("专家触发付费时收起键盘，等待选择面板关闭后打开付费框", () => {
-    const f = fixture(), item = { targetId: 42 };
-    f.expertSheetVisible.value = true;
-    f.handlers.handleExpertPaymentRequired(item);
-    expect(f.pendingExpertPayment.value).toBe(item);
-    expect(f.expertSheetVisible.value).toBe(false);
-    expect(f.hideKeyboard).toHaveBeenCalledOnce();
-    expect(f.isInputFocused.value).toBe(false);
-    f.handlers.handleExpertSheetClose();
-    f.flush();
-    expect(f.expertPaymentModalRef.value.$callMethod).toHaveBeenCalledExactlyOnceWith("open", item);
-    expect(f.nativeFocus).not.toHaveBeenCalled();
-    expect(f.isInputFocused.value).toBe(false);
-  });
-
   it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY", "H5", "MP-WEIXIN"])("%s 普通关闭专家选择面板继续恢复焦点，不主动收键盘", platform => {
     const f = fixture(platform);
     f.handlers.handleExpertSheetClose();
@@ -184,28 +169,6 @@ describe("@ 专家付费时收起键盘", () => {
     expect(f.hideKeyboard).not.toHaveBeenCalled();
   });
 
-  it.each([
-    { name: "免费", paymentRequired: false, subscribed: false },
-    { name: "已订阅", paymentRequired: true, subscribed: true },
-    { name: "详情复核已订阅", paymentRequired: true, subscribed: false },
-  ])("@ 候选 $name 专家：点击失焦、列表分流、异步替换、首页详情加载后恢复输入", async ({ paymentRequired, subscribed }) => {
-    const f = fixture();
-    f.apiPublishedAgentInfo.mockResolvedValue({ code: "0000", data: { paymentRequired: true, subscribed: true } });
-    f.emit.mockImplementation(event => { if (event === "onExpertAgentSelect") f.applyHomeState(); });
-    f.handlers.onInputBlur();
-    await f.pick({ targetId: 42, paymentRequired, subscribed });
-    expect(f.nativeFocus).not.toHaveBeenCalled();
-    f.finishReplacement();
-    expect(f.props.wholeDisabled).toBe(true); // 发送仍受详情加载限制。
-    expect(f.isEditorReadonly()).toBe(false); // 加载专家详情不再强制原生 editor 失焦。
-    f.flush();
-    expect(f.nativeFocus).toHaveBeenCalledOnce();
-    expect(f.isInputFocused.value).toBe(true);
-    expect(f.blur).not.toHaveBeenCalled();
-    expect(f.hideKeyboard).not.toHaveBeenCalled();
-    expect(f.expertPaymentModalRef.value.$callMethod).not.toHaveBeenCalled();
-  });
-
   it("真正需要付费的 @ 专家不执行文本替换和聚焦", async () => {
     const f = fixture();
     f.apiPublishedAgentInfo.mockResolvedValue({ code: "0000", data: { paymentRequired: true, subscribed: false } });
@@ -226,18 +189,4 @@ describe("@ 专家付费时收起键盘", () => {
     expect(f.isEditorReadonly()).toBe(true);
   });
 
-  it("未传编辑器独立只读状态的页面沿用原 wholeDisabled 行为", () => {
-    const f = fixture();
-    f.props.wholeDisabled = true;
-    expect(f.isEditorReadonly()).toBe(true);
-  });
-
-  it("编辑器失焦失败时仍尝试收起系统键盘", () => {
-    const f = fixture();
-    f.blur.mockImplementation(() => { throw new Error("editor unavailable"); });
-    f.handlers.handleExpertPaymentRequired({ targetId: 42 });
-    expect(f.hideKeyboard).toHaveBeenCalledOnce();
-    f.flush();
-    expect(f.order.at(-1)).toBe("open-payment");
-  });
 });

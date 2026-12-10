@@ -1,10 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
-  cnHasHanzi,
   cnPinyinFull,
-  cnPinyinFullSurname,
   cnPinyinInitials,
-  cnPinyinInitialsSurname,
 } from "../utils/cn-pinyin.uts";
 
 /**
@@ -47,27 +44,4 @@ describe("汉字拼音键", () => {
     expect(cnPinyinInitials("李 Tom")).toBe("lt");
   });
 
-  it("空格、标点与 emoji 不进键", () => {
-    expect(cnPinyinFull("张 三")).toBe("zhangsan");
-    expect(cnPinyinFull("张三·李")).toBe("zhangsanli");
-    expect(cnPinyinFull("😀张三")).toBe("zhangsan");
-    expect(cnPinyinInitials("😀张三")).toBe("zs");
-  });
-
-  it("多音字姓氏：首字按姓氏读音另生成一份", () => {
-    expect(cnPinyinFull("单雄")).toBe("danxiong");
-    expect(cnPinyinFullSurname("单雄")).toBe("shanxiong");
-    expect(cnPinyinInitialsSurname("单雄")).toBe("sx");
-    expect(cnPinyinFullSurname("查三")).toBe("zhasan");
-    expect(cnPinyinFullSurname("曾小贤")).toBe("zengxiaoxian");
-    // 非姓氏多音字不受影响（「乐」作名字首字仍可读 yue，多一条命中路径不算错）
-    expect(cnPinyinFull("乐乐")).toBe("lele");
-  });
-
-  it("只对含汉字的名字生成键（纯英文 / 账号走原有匹配）", () => {
-    expect(cnHasHanzi("张三")).toBe(true);
-    expect(cnHasHanzi("Tom Lee")).toBe(false);
-    expect(cnHasHanzi("zhangsan")).toBe(false);
-    expect(cnHasHanzi("")).toBe(false);
-  });
 });

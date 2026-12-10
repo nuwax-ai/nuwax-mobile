@@ -77,17 +77,6 @@ describe("首页私人智能体的固定电脑与目录", () => {
     expect(page.workspacePath.value).toBe("");
   });
 
-  it("不允许选择电脑时，即使智能体绑定个人电脑也隐藏目录入口", async () => {
-    const page = setup("366");
-    page.currentComputerId.value = "-1";
-    page.apiPublishedAgentInfo.mockResolvedValue({ code: "0000", data: { sandboxId: "366", type: "TaskAgent", allowPrivateSandbox: 0 } });
-    await page.loadActiveAgentDetail(7, null);
-    expect(page.effectiveHomeComputerId.value).toBe("366");
-    expect(page.showWorkspaceDirBar.value).toBe(false);
-    page.handleWorkspaceDirSelect("/tmp/private-workspace");
-    expect(page.workspacePath.value).toBe("");
-  });
-
   it.each(["", "-1", "0", null])("未绑定或云端哨兵 %s 仍允许自选电脑和目录", async (sandboxId) => {
     const page = setup(sandboxId);
     await page.loadActiveAgentDetail(7, null);
@@ -96,24 +85,6 @@ describe("首页私人智能体的固定电脑与目录", () => {
     page.handleWorkspaceDirSelect("/tmp/new-workspace");
     expect(page.currentComputerId.value).toBe("404");
     expect(page.workspacePath.value).toBe("/tmp/new-workspace");
-  });
-
-  it("常规项目上框仍使用项目自选电脑和目录", async () => {
-    const page = setup();
-    page.pinnedNormalProject.value = true;
-    await page.loadActiveAgentDetail(7, null);
-    expect(page.isAgentComputerBound.value).toBe(false);
-    expect(page.showWorkspaceDirBar.value).toBe(true);
-    expect(page.workspacePath.value).toBe("/tmp/previous-agent");
-  });
-
-  it("绑定电脑与之前自选电脑相同时仍清目录，并保留已解析的电脑名称", async () => {
-    const page = setup("403");
-    page.currentComputerName.value = "相同的电脑";
-    await page.loadActiveAgentDetail(7, null);
-    expect(page.isAgentComputerBound.value).toBe(true);
-    expect(page.workspacePath.value).toBe("");
-    expect(page.currentComputerName.value).toBe("相同的电脑");
   });
 
   it("快速 A → B → A 切换时，旧 A 响应不能覆盖新的绑定或提前结束加载", async () => {

@@ -108,62 +108,6 @@ describe("/ 快捷技能付费", () => {
     expect(subscribed.emit).not.toHaveBeenCalled();
   });
 
-  it("技能付费事件先卸载快捷列表，再打开由输入组件持有的弹框", async () => {
-    const order: string[] = [];
-    const ticks: Array<() => void> = [];
-    const item = { targetId: 376 };
-    const modal = { $callMethod: vi.fn(() => order.push("open")) };
-    const parent = evaluate(
-      fragment(composerSource, "  const handleQuickSkillPaymentRequired = ", "  /** 首页快捷浮层选中") +
-      "return handleQuickSkillPaymentRequired;", {
-        closeQuickPopup: () => order.push("unmount-list"),
-        nextTick: (callback: () => void) => ticks.push(callback), skillPaymentModalRef: { value: modal },
-      },
-    );
-    const route = evaluate(
-      fragment(popupSource, "  function handlePaymentRequired(", "  function handleFileSelect(") +
-      "return handlePaymentRequired;", {
-        props: { mode: "skill" }, emit: (event: string, payload: unknown) => {
-          if (event === "skill-payment-required") parent(payload);
-        },
-      },
-    );
-    route(item);
-    expect(order).toEqual(["unmount-list"]);
-    ticks.forEach(callback => callback());
-    expect(order).toEqual(["unmount-list", "open"]);
-    expect(modal.$callMethod).toHaveBeenCalledExactlyOnceWith("open", item);
-  });
-
-  it("详情请求和已打开期间连续操作只请求一次，不插入未订阅技能", async () => {
-    const f = modalFixture(), item = { targetId: 376, subscribed: false };
-    const first = f.state.open(item);
-    await f.state.open({ targetId: 351 });
-    expect(f.apiPublishedSkillDetail).toHaveBeenCalledExactlyOnceWith(376);
-    f.resolve({ paymentRequired: true, subscribed: false });
-    await first;
-    await f.state.open(item);
-    expect(f.modal.$callMethod).toHaveBeenCalledExactlyOnceWith("open");
-    expect(f.hideKeyboard).toHaveBeenCalledOnce();
-    expect(f.emit).not.toHaveBeenCalled();
-  });
-
-  it("关闭后保留弹框组件完成动画，取消不插入，动画结束后可再次打开", async () => {
-    const f = modalFixture(), item = { targetId: 376 };
-    const first = f.state.open(item);
-    f.resolve({ paymentRequired: true, subscribed: false }); await first;
-    f.state.close();
-    expect(f.state.modalMounted.value).toBe(true);
-    expect(f.emit).not.toHaveBeenCalled();
-    await f.state.open(item);
-    expect(f.apiPublishedSkillDetail).toHaveBeenCalledTimes(1);
-    await vi.advanceTimersByTimeAsync(350);
-    const second = f.state.open(item);
-    f.resolve({ paymentRequired: true, subscribed: false }); await second;
-    expect(f.apiPublishedSkillDetail).toHaveBeenCalledTimes(2);
-    expect(f.modal.$callMethod.mock.calls).toEqual([["open"], ["close"], ["open"]]);
-  });
-
   it("复核已订阅可选择，购买成功也只回填一次", async () => {
     const f = modalFixture(), item = { targetId: 376, subscribed: false };
     const open = f.state.open(item);

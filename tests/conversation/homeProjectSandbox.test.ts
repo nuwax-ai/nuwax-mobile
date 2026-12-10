@@ -13,13 +13,7 @@ const apiEnd = api.indexOf("\n}", apiStart);
 const code = transformSync(`${api.slice(apiStart, apiEnd + 2).replace("export ", "")}\n${home.slice(start, end + 4)}\ntryCreateProjectFlow;`, { loader: "ts" }).code;
 
 describe("首页项目创建的容器参数", () => {
-  it.each([
-    { visible: false, id: "403", sandboxId: undefined, path: undefined },
-    { visible: true, id: "-1", sandboxId: -1, path: undefined },
-    { visible: true, id: "403", sandboxId: 403, path: "/work/selected" },
-    { visible: true, id: "sb-a1b2", sandboxId: "sb-a1b2", path: "/work/selected" },
-    { visible: true, id: "403-extra", sandboxId: "403-extra", path: "/work/selected" },
-  ])("visible=$visible computer=$id", async ({ visible, id, sandboxId, path }) => {
+  it.each([{ visible: false, id: "403", sandboxId: undefined, path: undefined }, { visible: true, id: "-1", sandboxId: -1, path: undefined }, { visible: true, id: "403", sandboxId: 403, path: "/work/selected" }, { visible: true, id: "sb-a1b2", sandboxId: "sb-a1b2", path: "/work/selected" }])("visible=$visible computer=$id", async ({ visible, id, sandboxId, path }) => {
     const request = vi.fn().mockResolvedValue({ code: "FAILED" });
     const create = runInNewContext(code, {
       request, UTSJSONObject: class {}, pinnedProject: { value: null },

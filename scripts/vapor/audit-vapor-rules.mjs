@@ -789,7 +789,7 @@ function auditScriptBlocks(filePath, scriptBlocks, ctx, isUvue) {
       addViolation('V24', filePath, b.baseLine + rawLineOf(cw.index), '蒸汽模式 context 缺 evalJS → createWebviewContext 的返回值须用 ensureWebviewContextEvalJS(ById) 包一层（utils/webviewContextShim.uts）');
     }
     // uts 插件源码目录内不受限：uni_modules/<插件>/utssdk/，以及打包脚本里暂存、打包时再拷进 uni_modules 的
-    // 插件源码（如 scripts/android-esp/local-crash-qa/cloud-plugin/utssdk/）——凡是 utssdk/ 目录都按插件源码看待
+    // 插件源码（如 scripts/packaging/android/local-crash-qa/cloud-plugin/utssdk/）——凡是 utssdk/ 目录都按插件源码看待
     if (!/(^|\/)utssdk\//.test(filePath)) {
       // import 路径在字符串里，codeSafe 已把字符串抹空，必须用保留字符串的副本匹配
       const NATIVE_IMPORT = /(?:\bfrom|\bimport|\brequire)\s*\(?\s*["'](java|javax|android|androidx|kotlin|kotlinx|com|io|org|platform|darwin|@kit|@ohos)\.[\w.]*["']/g;
@@ -1396,6 +1396,8 @@ async function main() {
     V37: { severity: 'info', source: 'C', title: '浮层（fixed / z-index 覆盖层）里的 scroll-view 不开原生下拉刷新，改用 touch 事件自己做', detect: '人工' },
     V38: { severity: 'info', source: 'C', title: 'Android 蒸汽上不直接用 page-container 做弹层（运行时上弹出层时序不稳），弹层一律走 uni-modal-popup', detect: '人工' },
     V39: { severity: 'info', source: 'C', title: '自绘浮层的面板（要能点的子树根）不挂 CSS transition / animation，也不在它上面改 transform / opacity（再打开点不到、开合几次后不绘制），淡入淡出放蒙层', detect: '人工' },
+    // —— C 组补：2026-12-10 合入主线「侧边栏快捷入口」时补出 ——
+    V40: { severity: 'info', source: 'C', title: '蒸汽 Android 上弹层不再自带「盖住一切」：要盖在抽屉 / 其它 fixed 浮层上面的弹层，显式给更高的 z-index（主线靠 page-container 是原生层，不写 z-index）', detect: '人工' },
   };
 
   // docs/ 下的归档样例不参与编译；第三方 uni_modules（非 nuwax-* 前缀）不在改造范围，单列不计入业务

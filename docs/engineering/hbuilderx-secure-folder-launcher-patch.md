@@ -160,6 +160,6 @@ node scripts/patch-hx-launcher-secure-folder.mjs --apply
 
 ## 9. 相关文档
 
-- 仓库根 `AGENTS.md` / `CLAUDE.md` 的「Android 调试（HBuilderX CLI）」段
+- [HBuilderX 构建与调试](hbuilderx-build-and-debug.md)的「Android 调试（HBuilderX CLI）」段
 - [本地离线自定义基座维护](./local-custom-base-maintenance.md)
 - [自定义基座 S3 分发](./custom-base-distribution-s3.md)

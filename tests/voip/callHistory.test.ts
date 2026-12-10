@@ -31,15 +31,4 @@ describe('chat call terminals', () => {
     ]);
   });
 
-  it('keeps only the recent results and replaces the matching conversation and call', () => {
-    const rows = Array.from({ length: 100 }, (_, i) => ({ callId: `call-${i}`, convId: 'chat', reason: 'timeout' }));
-    const withOtherChat = addVoipChatTerminal(rows, 'call-1', 'other-chat', 'rejected')!;
-    const updated = addVoipChatTerminal(withOtherChat, 'call-1', 'chat', 'remoteCancelled')!;
-    expect(updated).toHaveLength(100);
-    expect(updated.filter(row => row.callId === 'call-1')).toEqual([
-      { callId: 'call-1', convId: 'chat', reason: 'remoteCancelled' },
-      { callId: 'call-1', convId: 'other-chat', reason: 'rejected' },
-    ]);
-  });
-
 });

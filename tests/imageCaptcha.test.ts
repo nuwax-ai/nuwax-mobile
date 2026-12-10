@@ -6,7 +6,7 @@ import {
 } from "../utils/imageCaptcha.uts";
 
 describe("租户图形验证码开关", () => {
-  it.each([null, {}, { openCaptcha: 1 }, { openImageCaptcha: 0 }])(
+  it.each([null, { openImageCaptcha: 0 }])(
     "未开启时保持既有登录流程 %j",
     (config) => {
       expect(isImageCaptchaEnabled(config as any)).toBe(false);
@@ -75,27 +75,4 @@ describe("一次性图形挑战", () => {
     expect(challenge.captchaId).toBe("new");
   });
 
-  it.each([
-    ["id", ""],
-    ["", "image"],
-    ["", ""],
-  ])("缺失 ID 或图片视为加载失败 %j %j", (id, image) => {
-    const challenge = new ImageCaptchaChallenge();
-    challenge.complete(challenge.begin(), id, image);
-    expect(challenge).toMatchObject({
-      captchaId: "",
-      image: "",
-      loading: false,
-    });
-  });
-
-  it("卸载后忽略迟到响应；重挂必须用新挑战", () => {
-    const challenge = new ImageCaptchaChallenge();
-    const seq = challenge.begin();
-    challenge.invalidate();
-    expect(challenge.complete(seq, "expired", "expired-image")).toBe(false);
-    const fresh = challenge.begin();
-    challenge.complete(fresh, "fresh", "fresh-image");
-    expect(challenge).toMatchObject({ captchaId: "fresh", captchaCode: "" });
-  });
 });

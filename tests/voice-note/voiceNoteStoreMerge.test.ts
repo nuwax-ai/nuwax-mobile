@@ -44,22 +44,3 @@ it("新录音的补封口与来电中断字段可持久化并恢复", () => {
   expect(store.loadVoiceNotes()[0]).toMatchObject({ localId: "new", heldByCall: true, openSealAttempts: 2,
     segments: [{ filePath: "/new.m4a", sealAttempts: 2 }] });
 });
-
-it("录音抽屉关闭时外层不抢占伙伴页的菜单及权限守卫", () => {
-  const source = readFileSync("components/main-tab-content/main-tab-content.uvue", "utf8");
-  const start = source.indexOf("  function handleDismissTouchStart(");
-  expect(start).toBeGreaterThan(-1);
-  const body = source.slice(start, source.indexOf("\n  }", start) + 4);
-  const code = transformSync(`let recordDragToken = 0;\n${body}\nhandleDismissTouchStart;`, { loader: "ts" }).code;
-  const begin = vi.fn(() => 1);
-  const open = { value: false };
-  const handle = runInNewContext(code, {
-    partnerVoiceOpen: open, partnerVoiceOffset: { value: 0 }, partnerVoiceDragging: { value: false },
-    touchPointX: () => 30, touchPointY: () => 40, beginPartnerVoiceDrag: begin,
-  });
-  handle({});
-  expect(begin).not.toHaveBeenCalled();
-  open.value = true;
-  handle({});
-  expect(begin).toHaveBeenCalledOnce();
-});

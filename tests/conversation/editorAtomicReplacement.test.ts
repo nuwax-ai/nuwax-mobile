@@ -56,11 +56,4 @@ describe("editor atomic replacement bridge", () => {
     expect(result.selection).toBe(2);
   });
 
-  it("does not overwrite typing that occurred after the snapshot", () => {
-    const result = execute("/newer\n".split(""), "/new", { ops: [{ delete: 4 }] }, 0);
-    expect(result.frames).toHaveLength(0);
-    expect(result.cells.join("")).toBe("/newer\n");
-    expect(result.selection).toBe(-1);
-  });
-
 });

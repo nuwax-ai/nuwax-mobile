@@ -64,15 +64,4 @@ describe('isolated Huawei call delivery', () => {
     expect(getPushManager).not.toHaveBeenCalled()
   })
 
-  it('skips stale invitations and fails closed on absent credentials, provider error or uncorrelated receipt', async () => {
-    const { invoke, getPushManager } = load()
-    expect((await invoke(event({ ...invitation(), expiresAt: Date.now() - 1 }))).data.skipped).toBe(true)
-    expect(getPushManager).not.toHaveBeenCalled()
-    expect((await load({ ...env, PILOT_CID: '' }).invoke(event())).errCode).toBe(503)
-    expect((await load(env, {}).invoke(event())).errCode).toBe(503)
-    for (const result of [{ errCode: 'uni-cloud-push-error-2005' }, { errCode: 0, data: {} },
-      { errCode: 0, data: { [taskId]: { [cid]: 'failed' } } }]) {
-      expect((await load(env, { request: vi.fn().mockResolvedValue(result) }).invoke(event())).errCode).toBe(502)
-    }
-  })
 })

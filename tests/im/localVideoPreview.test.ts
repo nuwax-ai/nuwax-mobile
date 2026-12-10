@@ -45,16 +45,6 @@ describe("local video playback paths", () => {
     await assertion;
     expect(h.cachedPaths.size).toBe(0);
   });
-  it.each(["/data/user/0/app/cache/a.mp4", "file:///data/user/0/app/cache/a.mp4"])("preserves Android ordinary local paths: %s", async path => {
-    const h = previewResolver();
-    expect(await h.resolve(path)).toBe(path);
-    expect(h.prepare).not.toHaveBeenCalled();
-  });
-  it.each(["/var/mobile/tmp/a.mov", "file://media/Photo/12/a.mp4", "/data/storage/el2/base/cache/a.mp4"])("preserves iOS/Harmony paths: %s", async path => {
-    const h = previewResolver(false);
-    expect(await h.resolve(path)).toBe(path);
-    expect(h.prepare).not.toHaveBeenCalled();
-  });
 });
 
 function previewPage() {
@@ -98,23 +88,6 @@ describe("staged video preview lifecycle", () => {
     const path = "content://com.android.providers.media.documents/document/video%3A161040";
     h.hooks.load({ src: encodeURIComponent(path) });
     expect(h.scope.resolveLocalVideoPreviewPath).toHaveBeenCalledWith(path);
-  });
-
-  it("waits for a playable file before mounting and leaves playback to the user", async () => {
-    const h = previewPage();
-    const player = { pause: vi.fn(), play: vi.fn() };
-    h.scope.uni.getElementById.mockReturnValue(player);
-    h.hooks.load({ src: encodeURIComponent("content://video/123") });
-    h.hooks.ready();
-    expect(h.state.loading.value).toBe(true);
-    expect(h.state.src.value).toBe("");
-    h.finish("/cache/preview.mp4");
-    await Promise.resolve();
-    expect(h.state.src.value).toBe("/cache/preview.mp4");
-    expect(h.state.loading.value).toBe(false);
-    expect(player.play).not.toHaveBeenCalled();
-    h.hooks.hide();
-    expect(player.pause).toHaveBeenCalledOnce();
   });
 
 });

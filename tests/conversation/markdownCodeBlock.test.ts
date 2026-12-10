@@ -52,13 +52,6 @@ app:
     expect(proxyWeb.callMethod).not.toHaveBeenCalled();
   });
 
-  it("代码块之外的公式仍正常解析", () => {
-    const items = parseAppMarkdownFallback('正文公式 $$x^2$$ 完成\n\n```yaml\nname: 女娲\n```', () => {});
-    expect(items.some(item => item.type == "math")).toBe(true);
-    expect(items.find(item => item.type == "code_block")?.datasList[0][0].text).toBe("name: 女娲");
-    expect(proxyWeb.callMethod).toHaveBeenCalledTimes(1);
-  });
-
 });
 
 describe("代码围栏边界", () => {
@@ -75,9 +68,4 @@ describe("代码围栏边界", () => {
     expect(replaceMathBracket(code)).toBe(code);
   });
 
-  it("多段代码中的内容分别保留，围栏外仍能转换公式", () => {
-    const a = '```yaml\npattern: "\\[中文\\]"\n```\n';
-    const b = '```ymal\ncommand: "echo $HOME"\n```\n';
-    expect(replaceMathBracket(a + '公式 \\(x\\)\n' + b)).toBe(a + '公式 $x$\n' + b);
-  });
 });

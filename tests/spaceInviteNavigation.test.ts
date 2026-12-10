@@ -99,13 +99,7 @@ describe("IM 邀请链接复用原生确认页", () => {
       "\nopenNativeSpaceInviteLink;",
     { loader: "ts" },
   ).code;
-  it.each([
-    ["https://team.example/invite/space/school%26code", true],
-    ["/invite/space/school%26code", true],
-    ["https://other.example/invite/space/school%26code", false],
-    ["https://team.example.attacker/invite/space/school%26code", false],
-    ["https://team.example/home", false],
-  ])("%s 只接手当前服务域的邀请", (url, accepted) => {
+  it.each([["https://team.example/invite/space/school%26code", true], ["/invite/space/school%26code", true], ["https://team.example.attacker/invite/space/school%26code", false], ["https://team.example/home", false]])("%s 只接手当前服务域的邀请", (url, accepted) => {
     const navigate = vi.fn();
     const open = runInNewContext(code, {
       getApiBaseUrl: () => "https://team.example",

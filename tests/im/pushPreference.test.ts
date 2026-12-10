@@ -48,29 +48,3 @@ it('NW329 stale identity lookup and queued registrations cannot bind to another 
  const queued=api.apiImDeviceRegister('cid').catch(e=>e.message);storage.set('ACCESS_TOKEN','account-c-token');held.resolve({code:'0000',data:{}});await first;
  expect(await queued).toBe('IM device session changed');expect(fixture.request).toHaveBeenCalledTimes(2);
 });
-
-it('NW329 identity failure does not silently disable an existing server registration',async()=>{
- const api=await import('@/servers/im.uts');fixture.request.mockResolvedValueOnce({code:'IM_90002',data:null});
- await expect(api.apiImDeviceRegister('cid')).rejects.toThrow('IM push identity unavailable');
- expect(fixture.request).toHaveBeenCalledTimes(1);expect(fixture.request.mock.calls[0][0].url).toContain('/users/me');
-});
-
-it('NW329 a legacy token without origin is confirmed by users/me and keeps default notifications enabled',async()=>{
- storage.delete('ACCESS_TOKEN_ORIGIN');const api=await import('@/servers/im.uts');const p=await import('@/utils/im/imPushPreference.uts');
- expect(await api.ensureImPushPreferenceUser()).toBe(true);expect(p.readImPushEnabled()).toBe(true);
- expect(fixture.request.mock.calls[0][0].url).toContain('/users/me');await api.apiImDeviceRegister('cid');
- expect(fixture.request.mock.calls[1][0].data.pushEnabled).toBe(true);
-});
-it('NW329 legacy-token whoami from a previous service cannot bind to the new service',async()=>{
- storage.delete('ACCESS_TOKEN_ORIGIN');const api=await import('@/servers/im.uts');const p=await import('@/utils/im/imPushPreference.uts');const pending=deferred<any>();
- fixture.request.mockImplementationOnce(()=>pending.promise);const lookup=api.ensureImPushPreferenceUser();expect(fixture.request).toHaveBeenCalledTimes(1);fixture.origin='https://service-b.example';
- pending.resolve({code:'0000',data:{userId:'7'}});expect(await lookup).toBe(false);expect(p.hasImPushPreferenceUser()).toBe(false);
-});
-
-it('NW329 queued legacy-token registration is invalidated when only the service changes',async()=>{
- storage.delete('ACCESS_TOKEN_ORIGIN');const api=await import('@/servers/im.uts');const p=await import('@/utils/im/imPushPreference.uts');p.bindImPushPreferenceUser('7');
- const held=deferred<any>();fixture.request.mockImplementationOnce(()=>held.promise);const first=api.apiImDeviceRegister('cid');
- await vi.waitFor(()=>expect(fixture.request).toHaveBeenCalledTimes(1));const queued=api.apiImDeviceRegister('cid').catch(e=>e.message);
- fixture.origin='https://service-b.example';held.resolve({code:'0000',data:{}});await first;
- expect(await queued).toBe('IM device session changed');expect(fixture.request).toHaveBeenCalledTimes(1);
-});

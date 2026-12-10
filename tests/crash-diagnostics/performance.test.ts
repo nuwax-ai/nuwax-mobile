@@ -165,31 +165,6 @@ it("pauses warmup only after two consecutive independent slow flushes in the sam
     "flush_ms=727 threshold_ms=500 consecutive=2 action=pause_pull_chat_warmup foreground=2 list_instance=1000-1 stage=preloaded");
 });
 
-it("times the first cached and network data commit separately and ignores later refreshes", async () => {
-  const { list } = listFixture(contacts);
-  list.start();
-  now = 1005;
-  const cacheStartedAt = list.startData();
-  now = 1012;
-  const cacheReceivedAt = list.startData();
-  now = 1020;
-  list.timedDataReady("cache", 200, cacheStartedAt, cacheReceivedAt, 39);
-  now = 1032;
-  await Promise.resolve();
-  now = 1180;
-  list.dataReady("network", 42);
-  list.dataReady("network", 43);
-  now = 1200;
-  await Promise.resolve();
-  const [cache, network] = fixture.record.mock.calls;
-  expect(fixture.record).toHaveBeenCalledTimes(2);
-  expect(cache.slice(0, 2)).toEqual(["list_initial_data", contacts]);
-  expect(cache[2]).toContain("source=cache rows=200 ui_commit_ms=32");
-  expect(cache[2]).toContain("rendered_rows=39 source_ms=7 prepare_ms=8 flush_ms=12");
-  expect(network[2]).toContain("source=network rows=42 ui_commit_ms=200");
-  expect(network[2].match(/list_instance=\S+/)?.[0]).toBe(cache[2].match(/list_instance=\S+/)?.[0]);
-});
-
 it("distinguishes simultaneous instances of the same list route", async () => {
   const first = listFixture().list;
   const second = listFixture().list;

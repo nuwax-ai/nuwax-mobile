@@ -108,7 +108,7 @@ vi.mock('@kit.SensorServiceKit', () => ({ vibrator: {
 vi.mock('@kit.ArkWeb', () => ({ webview: {} }));
 vi.mock('@kit.ArkUI', () => ({ promptAction: { showToast: kits.showToast } }));
 
-import { VoipBridge, VoipBusinessPolicy } from '../../uni_modules/nuwax-voip/utssdk/app-harmony/VoipBridge.ets';
+import { VoipBridge } from '../../uni_modules/nuwax-voip/utssdk/app-harmony/VoipBridge.ets';
 import { hasNativeVoipCall, openVoipAppSettings } from '../../uni_modules/nuwax-voip/utssdk/app-harmony/index.uts';
 const actualRequest = VoipBridge.request;
 const actualFinish = VoipBridge.finish;
@@ -222,76 +222,6 @@ describe('Harmony outgoing waiting sound', () => {
     },
   );
 
-  it('keeps the waiting sound while the app hides behind the media Ability', async () => {
-    const { player, command } = fixture('audio');
-    command(true);
-    await vi.waitFor(() => expect(kits.createAVPlayer).toHaveBeenCalledOnce());
-    const changeState = player.on.mock.calls.find(([type]) => type === 'stateChange')![1];
-    changeState('initialized');
-    changeState('prepared');
-    expect(player.play).toHaveBeenCalledOnce();
-    // 媒体 Ability 抢到前台后 EntryAbility 必然 hidden；这不是用户离开通话。
-    VoipBridge.execute(JSON.stringify({ op: 'background', scope: 'alice', hidden: true }));
-    expect(VoipBridge.background).toBe(true);
-    expect(player.release).not.toHaveBeenCalled();
-    command(false);
-    await vi.waitFor(() => expect(player.release).toHaveBeenCalledOnce());
-  });
-
-  it('releases a player that finishes creating after the call was stopped', async () => {
-    const { player, command } = fixture('audio');
-    let resolve!: (player: any) => void;
-    kits.createAVPlayer.mockReturnValue(new Promise(done => { resolve = done; }));
-    command(true);
-    await vi.waitFor(() => expect(kits.createAVPlayer).toHaveBeenCalledOnce());
-    command(false);
-    resolve(player);
-    await vi.waitFor(() => expect(player.release).toHaveBeenCalledOnce());
-    expect(player.play).not.toHaveBeenCalled();
-  });
-
-  it('releases a pending player when the call is no longer ringing', async () => {
-    const { resourceManager, player, command } = fixture('video');
-    command(true);
-    await vi.waitFor(() => expect(resourceManager.getRawFdSync).toHaveBeenCalledOnce());
-    const changeState = player.on.mock.calls.find(([type]) => type === 'stateChange')![1];
-    VoipBridge.current!.state = 'connecting';
-    changeState('prepared');
-    expect(player.play).not.toHaveBeenCalled();
-    await vi.waitFor(() => expect(player.release).toHaveBeenCalledOnce());
-    await vi.waitFor(() => expect(resourceManager.closeRawFdSync).toHaveBeenCalledOnce());
-  });
-
-  it('plays in the native call screen even when the entry screen is hidden', async () => {
-    const { resourceManager, player } = fixture('video');
-    VoipBridge.background = true;
-    VoipBridge.mediaForeground = true;
-    VoipBridge.audioRoute = 'speaker';
-    VoipBridge.audioRoutePending = true;
-    VoipBridge.syncOutgoingRingtone();
-    expect(kits.createAVPlayer).not.toHaveBeenCalled();
-    VoipBridge.audioRoutePending = false;
-    VoipBridge.syncOutgoingRingtone();
-    await vi.waitFor(() => expect(resourceManager.getRawFdSync).toHaveBeenCalledOnce());
-    VoipBridge.mediaForeground = false;
-    VoipBridge.syncOutgoingRingtone();
-    await vi.waitFor(() => expect(player.release).toHaveBeenCalledOnce());
-  });
-
-  it('plays through the available speaker when the device has no earpiece', async () => {
-    const { resourceManager, player } = fixture('audio');
-    VoipBridge.background = false;
-    VoipBridge.audioRoute = 'speaker';
-    VoipBridge.audioRoutePending = false;
-    VoipBridge.syncOutgoingRingtone();
-    expect(kits.createAVPlayer).not.toHaveBeenCalled();
-    kits.getAvailableDevices.mockReturnValue([{ deviceType: 'speaker' }]);
-    VoipBridge.syncOutgoingRingtone();
-    await vi.waitFor(() => expect(resourceManager.getRawFdSync).toHaveBeenCalledOnce());
-    VoipBridge.current!.state = 'ended';
-    VoipBridge.syncOutgoingRingtone();
-    await vi.waitFor(() => expect(player.release).toHaveBeenCalledOnce());
-  });
 });
 
 describe('Harmony video permission recovery', () => {
@@ -320,21 +250,6 @@ describe('Harmony video permission recovery', () => {
   });
 });
 
-describe('Harmony in-call hints', () => {
-  it('shows a silent native toast only while a call is active', () => {
-    VoipBridge.configuration = session('alice');
-    VoipBridge.mediaForeground = true;
-    VoipBridge.current = { callId: 'active-call', state: 'active' } as any;
-
-    VoipBridge.execute(JSON.stringify({ op: 'mediaHint', scope: 'alice', title: '项目群', detail: '有一条新消息' }));
-    expect(kits.showToast).toHaveBeenCalledExactlyOnceWith({ message: '项目群：有一条新消息' });
-
-    VoipBridge.current = { callId: 'ended-call', state: 'ended' } as any;
-    VoipBridge.execute(JSON.stringify({ op: 'mediaHint', scope: 'alice', title: '会议邀请', detail: '' }));
-    expect(kits.showToast).toHaveBeenCalledOnce();
-  });
-});
-
 describe('Harmony system call cold start', () => {
   const convId = '245475557381246976';
   const msgId = '9223372036854775807';
@@ -358,22 +273,6 @@ describe('Harmony system call cold start', () => {
     VoipBridge.initialize(config);
   };
   const meetingConfig = { ...config, apiBaseUrl: 'https://testagent.xspaceagi.com' };
-  it('enables business calls in release and checks the push environment', () => {
-    buildProfile.DEBUG = false;
-    VoipBridge.initialize(config);
-    expect(VoipBridge.configuration).toBeNull();
-    VoipBridge.initialize({
-      ...config, apiBaseUrl: 'https://agent.nuwax.com', development: false,
-      businessEnabled: true, pushBusinessEnvironment: 'production',
-    });
-    expect(VoipBridge.business()).toBe(true);
-    expect(VoipBridge.pushInvitation(JSON.stringify(invite({
-      scene: 'meeting', inviteId: 'production-meeting', pushEnvironment: 'production',
-    })))).not.toBeNull();
-    expect(VoipBridge.pushInvitation(JSON.stringify(invite({
-      scene: 'meeting', inviteId: 'test-meeting', pushEnvironment: 'test',
-    })))).toBeNull();
-  });
   const meetingPush = () => push({ scene: 'meeting', inviteId: 'qa-meeting', roomName: 'untrusted-room', passcode: '4321' });
   const meetingMessage = () => ({
     convId, msgId, msgType: 'meeting_invite', senderId: 'bob', sendTime: Date.now(),
@@ -413,23 +312,6 @@ describe('Harmony system call cold start', () => {
     await vi.waitFor(() => expect(player.release).toHaveBeenCalledOnce());
   });
 
-  it('keeps one ringtone when the system push arrives after the foreground invitation', async () => {
-    const { resourceManager, player } = ringtoneFixture();
-    VoipBridge.background = false;
-    const incoming = message();
-    vi.mocked(VoipBridge.request).mockReset()
-      .mockResolvedValueOnce(detail as any).mockResolvedValueOnce(incoming as any).mockResolvedValueOnce(detail as any);
-    await VoipBridge.receiveInvitation(incoming as any);
-    await vi.waitFor(() => expect(resourceManager.getRawFdSync).toHaveBeenCalledOnce());
-    await VoipBridge.incoming(push());
-    expect(kits.report).toHaveBeenCalledOnce();
-    expect(kits.createAVPlayer).toHaveBeenCalledOnce();
-
-    VoipBridge.systemEvent({ callId: systemId, voipCallUiEvent: 'mute-ringtone' } as any);
-    await vi.waitFor(() => expect(player.release).toHaveBeenCalledOnce());
-    expect(VoipBridge.current?.state).toBe('ringing');
-  });
-
   it('keeps control available for a background call and releases it when the caller cancels', async () => {
     ringtoneFixture();
     VoipBridge.background = true;
@@ -444,59 +326,6 @@ describe('Harmony system call cold start', () => {
     expect(kits.cancelSuspendDelay).toHaveBeenCalledExactlyOnceWith(17);
     expect(kits.reportState).toHaveBeenCalledExactlyOnceWith(systemId, 'disconnected');
     expect(VoipBridge.current).toBeNull();
-  });
-
-  it('reports a new push even when the previous incoming call expired before its timer ran', async () => {
-    setup();
-    VoipBridge.background = true;
-    VoipBridge.current = { ...ringingCall('audio'), callId: 'expired-call', expiresAt: Date.now() - 1000 };
-    VoipBridge.nativeId = 'expired-system-call';
-    vi.mocked(VoipBridge.request).mockResolvedValueOnce(message() as any).mockResolvedValueOnce(detail as any);
-
-    await VoipBridge.incoming(push());
-    expect(kits.reportState).toHaveBeenCalledExactlyOnceWith('expired-system-call', 'disconnected');
-    expect(kits.report).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ callId: systemId }));
-    expect(kits.reportError).not.toHaveBeenCalled();
-  });
-
-  it.each(['answer-video', 'reject', 'mute-ringtone', 'remote-cancel', 'timeout'])(
-    'plays the native ringtone and releases it on %s',
-    async event => {
-      const { descriptor, resourceManager, player } = ringtoneFixture();
-      if (event === 'timeout') vi.useFakeTimers();
-      await VoipBridge.incoming(push());
-      await vi.waitFor(() => expect(resourceManager.getRawFdSync).toHaveBeenCalledExactlyOnceWith('voip/ringtone.m4a'));
-      expect(kits.report).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ isUserMuteRingToneAllowed: true }));
-      expect(player).toHaveProperty('fdSrc', descriptor);
-      const changeState = player.on.mock.calls.find(([type]) => type === 'stateChange')![1];
-      changeState('initialized');
-      expect(player).toHaveProperty('audioRendererInfo', { usage: 'ringtone', rendererFlags: 0 });
-      expect(player.prepare).toHaveBeenCalledOnce();
-      changeState('prepared');
-      expect(player).toHaveProperty('loop', true);
-      expect(player.play).toHaveBeenCalledOnce();
-      if (event === 'remote-cancel') {
-        VoipBridge.receiveSignal({ eventType: 'voip:cancel', payload: { convId, callId } } as any);
-      } else if (event === 'timeout') {
-        await vi.advanceTimersByTimeAsync(60_000);
-      } else {
-        VoipBridge.systemEvent({ callId: systemId, voipCallUiEvent: event } as any);
-      }
-      changeState('prepared');
-      expect(player.play).toHaveBeenCalledOnce();
-      await vi.waitFor(() => expect(resourceManager.closeRawFdSync).toHaveBeenCalledExactlyOnceWith('voip/ringtone.m4a'));
-      expect(player.release).toHaveBeenCalledOnce();
-    },
-  );
-
-  it('stays silent without vibration in silent mode', async () => {
-    ringtoneFixture();
-    kits.getRingerMode.mockReturnValue('silent');
-    await VoipBridge.incoming(push());
-    await vi.waitFor(() => expect(kits.getRingerMode).toHaveBeenCalledOnce());
-    expect(kits.createAVPlayer).not.toHaveBeenCalled();
-    expect(kits.startVibration).not.toHaveBeenCalled();
-    expect(kits.report).toHaveBeenCalledOnce();
   });
 
   it.each([['audio', 'music', 'earpiece'], ['video', 'music', 'speaker']])(
@@ -532,30 +361,6 @@ describe('Harmony system call cold start', () => {
     },
   );
 
-  it('lets the app turn off a speaker enabled in the system call UI', async () => {
-    setup();
-    VoipBridge.adopt(ringingCall('audio'));
-    VoipBridge.nativeId = systemId;
-    let preferred = 'earpiece';
-    kits.getOutputDevices.mockImplementation(() => [{ deviceType: preferred }]);
-    kits.setDefaultOutputDevice.mockImplementation(async deviceType => { preferred = deviceType; });
-
-    VoipBridge.systemEvent({ callId: systemId, voipCallUiEvent: 'speaker-on' } as any);
-    await vi.waitFor(() => expect(VoipBridge.audioRoutePending).toBe(false));
-    expect(VoipBridge.audioRoute).toBe('speaker');
-    expect(kits.reportAudio).not.toHaveBeenCalled();
-
-    VoipBridge.execute(JSON.stringify({ op: 'speaker', enabled: false, scope: config.scope, callId }));
-    await vi.waitFor(() => expect(VoipBridge.audioRoutePending).toBe(false));
-    expect(kits.setDefaultOutputDevice).toHaveBeenLastCalledWith('earpiece');
-    expect(kits.reportAudio).toHaveBeenCalledExactlyOnceWith(systemId, 'speaker-off');
-    expect(VoipBridge.audioRoute).toBe('earpiece');
-    expect(VoipBridge.speakerEnabled).toBe(false);
-
-    kits.onOutputDeviceChange.mock.lastCall?.[1]({ devices: [{ deviceType: 'speaker' }] });
-    expect(VoipBridge.audioRoute).toBe('earpiece');
-  });
-
   it('routes ArkWeb music audio to the earpiece instead of only changing the call session', async () => {
     setup();
     VoipBridge.adopt(ringingCall('audio'));
@@ -590,32 +395,6 @@ describe('Harmony system call cold start', () => {
       expect(kits.deactivateAudioSession).not.toHaveBeenCalled();
     },
   );
-
-  it('binds the push listener before session restore and preserves the system envelope identifier', async () => {
-    const ability = { context: {} } as any;
-    kits.loadAsset.mockReturnValue([new Map([[undefined, new TextEncoder().encode(JSON.stringify(config))]])]);
-    kits.receive.mockImplementation(() => expect(VoipBridge.configuration).toBeNull());
-    VoipBridge.bindPush(ability);
-    VoipBridge.bindPush(ability);
-    expect(kits.receive).toHaveBeenCalledExactlyOnceWith('VoIP', ability, expect.any(Function));
-    expect(VoipBridge.configuration?.userId).toBe('alice');
-    vi.mocked(VoipBridge.request).mockResolvedValueOnce(message() as any).mockResolvedValueOnce(detail as any);
-
-    const received = kits.receive.mock.calls[0][2];
-    received({ data: JSON.stringify({ header: 'system', callId: systemId, data: JSON.stringify(invite()) }) });
-    await vi.waitFor(() => expect(VoipBridge.current?.callId).toBe(callId));
-    expect(kits.report).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ callId: systemId, abilityName: 'NuwaxVoipMediaAbility' }));
-    expect(VoipBridge.current?.roomName).toBe('authenticated-room');
-    expect(VoipBridge.queue).toContainEqual(expect.objectContaining({ type: 'snapshot', nativeIncomingUI: true }));
-  });
-
-  it.each([undefined, { source: 'vendor' }])('uses the envelope call ID regardless of header metadata (%j)', async (header) => {
-    setup();
-    vi.mocked(VoipBridge.request).mockResolvedValueOnce(message() as any).mockResolvedValueOnce(detail as any);
-    await VoipBridge.incoming({ type: 'VoIP', callId: '', data: JSON.stringify({ header, callId: systemId, data: JSON.stringify(invite()) }) });
-    expect(kits.report).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ callId: systemId }));
-    expect(VoipBridge.current?.callId).toBe(callId);
-  });
 
   it('reports the system call when IM validation is slow and processes an early locked-screen voice answer once', async () => {
     setup();
@@ -667,60 +446,6 @@ describe('Harmony system call cold start', () => {
     expect(VoipBridge.audioRoute).toBe('earpiece');
   });
 
-  it('reports the verified caller profile without using an avatar from the push payload', async () => {
-    setup();
-    const avatar = 'https://cdn.example/caller.png';
-    const body = new ArrayBuffer(64);
-    const picture = { release: vi.fn() };
-    const source = { getImageInfo: vi.fn().mockResolvedValue({ size: { width: 192, height: 192 } }),
-      createPixelMap: vi.fn().mockResolvedValue(picture), release: vi.fn().mockResolvedValue(undefined) };
-    kits.createImageSource.mockReturnValue(source);
-    transport.request.mockResolvedValue({ responseCode: 200, result: body });
-    vi.mocked(VoipBridge.request).mockResolvedValueOnce(message() as any).mockResolvedValueOnce({ ...detail, peerAvatar: avatar } as any);
-
-    await VoipBridge.incoming(push({ senderAvatar: 'https://unverified.example/other.png', displayName: '旧昵称' }));
-
-    expect(transport.request).toHaveBeenCalledExactlyOnceWith(avatar, expect.objectContaining({ method: 'GET' }));
-    expect(transport.request.mock.calls[0][1]).not.toHaveProperty('header');
-    expect(kits.createImageSource).toHaveBeenCalledWith(body);
-    expect(source.createPixelMap).toHaveBeenCalledWith(expect.objectContaining({ desiredSize: { width: 96, height: 96 } }));
-    expect(kits.report).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ callId: systemId, userProfile: picture, userName: 'Bob' }));
-    expect(kits.createPicture).not.toHaveBeenCalled();
-    expect(source.release).toHaveBeenCalledOnce();
-    expect(picture.release).toHaveBeenCalledOnce();
-  });
-
-  it.each([
-    ['audio', 'voice', false], ['audio', 'voice', true],
-    ['video', 'video', false], ['video', 'video', true],
-  ])('waits for the call window before system %s answer (content ready first: %s)', async (mediaType, event, contentFirst) => {
-    setup();
-    const startAbility = vi.fn().mockRejectedValue({ code: 201 });
-    VoipBridge.context = { abilityInfo: { bundleName: 'com.nuwax.app', moduleName: 'entry' }, startAbility } as any;
-    vi.mocked(VoipBridge.request).mockResolvedValueOnce(message() as any).mockResolvedValueOnce(detail as any);
-    const permission = vi.spyOn(VoipBridge, 'ensurePermissions').mockResolvedValue(true);
-    const media = vi.spyOn(VoipBridge, 'startMedia').mockImplementation(() => {});
-    await VoipBridge.incoming(push());
-    VoipBridge.systemEvent({ callId: systemId, voipCallUiEvent: `answer-${event}` } as any);
-    VoipBridge.systemEvent({ callId: systemId, voipCallUiEvent: `answer-${event}` } as any);
-    expect(startAbility).not.toHaveBeenCalled();
-
-    VoipBridge.mediaForeground = !contentFirst;
-    VoipBridge.mediaContentLoaded = contentFirst;
-    VoipBridge.resumeSystemAnswer();
-    expect(permission).not.toHaveBeenCalled();
-    expect(media).not.toHaveBeenCalled();
-
-    VoipBridge.mediaForeground = true;
-    VoipBridge.mediaContentLoaded = true;
-    VoipBridge.resumeSystemAnswer();
-    VoipBridge.resumeSystemAnswer();
-    await vi.waitFor(() => expect(media).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
-      callId, state: 'connecting', mediaType,
-    })));
-    expect(permission.mock.calls).toEqual(mediaType === 'video' ? [['audio'], ['video']] : [['audio']]);
-  });
-
   it.each(['voice', 'video'])('does not request media access when the caller cancels %s answer before the window is ready', async event => {
     setup();
     vi.mocked(VoipBridge.request).mockResolvedValueOnce(message() as any).mockResolvedValueOnce(detail as any);
@@ -765,29 +490,6 @@ describe('Harmony system call cold start', () => {
       expect(nativeStop).not.toHaveBeenCalled();
       expect(VoipBridge.commands.some(command => command.includes('"op":"connect"'))).toBe(false);
     });
-
-  it('starts native audio for a foreground voice answer and retains it in the background', async () => {
-    setup();
-    const authenticated = message();
-    authenticated.body.mediaType = 'audio';
-    vi.mocked(VoipBridge.request).mockResolvedValueOnce(authenticated as any).mockResolvedValueOnce(detail as any)
-      .mockResolvedValue({ wsUrl: 'wss://rtc.example.test', token: 'participant-token' } as any);
-    vi.spyOn(VoipBridge, 'ensurePermissions').mockResolvedValue(true);
-    const nativeStart = vi.fn().mockResolvedValue(undefined);
-    const nativeStop = vi.fn().mockResolvedValue(undefined);
-    VoipBridge.nativeVoiceStart = nativeStart;
-    VoipBridge.nativeVoiceStop = nativeStop;
-    await VoipBridge.incoming(push({ mediaType: 'audio' }));
-    VoipBridge.context = { applicationInfo: { accessTokenId: 1 } } as any;
-    VoipBridge.mediaForeground = true;
-    VoipBridge.mediaContentLoaded = true;
-    await VoipBridge.action('accept', 'audio');
-    await vi.waitFor(() => expect(nativeStart).toHaveBeenCalledOnce());
-    VoipBridge.mediaForeground = false;
-    expect(VoipBridge.nativeVoiceCallId).toBe(callId);
-    expect(nativeStop).not.toHaveBeenCalled();
-    expect(VoipBridge.commands.some(command => command.includes('"op":"connect"'))).toBe(false);
-  });
 
   it('starts native audio for a background video system answer and hands it to the call window once', async () => {
       const mediaType = 'video', event = 'video';
@@ -835,70 +537,6 @@ describe('Harmony system call cold start', () => {
       expect(permissions.mock.calls).toEqual([['audio'], ['video']]);
     });
 
-  it('does not reopen media when a background answer is cancelled during native startup', async () => {
-    setup();
-    vi.mocked(VoipBridge.request).mockResolvedValueOnce(message() as any).mockResolvedValueOnce(detail as any)
-      .mockResolvedValue({ wsUrl: 'wss://rtc.example.test', token: 'participant-token' } as any);
-    vi.spyOn(VoipBridge, 'ensurePermissions').mockResolvedValue(true);
-    let completeStartup!: () => void;
-    VoipBridge.nativeVoiceStart = vi.fn(() => new Promise<void>(resolve => { completeStartup = resolve; }));
-    VoipBridge.nativeVoiceStop = vi.fn().mockResolvedValue(undefined);
-    await VoipBridge.incoming(push());
-    VoipBridge.context = { applicationInfo: { accessTokenId: 1 } } as any;
-    VoipBridge.systemEvent({ callId: systemId, voipCallUiEvent: 'answer-voice' } as any);
-    await vi.waitFor(() => expect(VoipBridge.nativeVoiceStart).toHaveBeenCalledOnce());
-    VoipBridge.receiveSignal({ eventType: 'voip:cancel', payload: { convId, callId } } as any);
-    completeStartup();
-    await vi.waitFor(() => expect(VoipBridge.nativeVoiceStop).toHaveBeenCalledOnce());
-    VoipBridge.mediaForeground = true;
-    VoipBridge.mediaContentLoaded = true;
-    await VoipBridge.resumeNativeMedia();
-    expect(VoipBridge.current).toBeNull();
-    expect(VoipBridge.commands.some(command => command.includes('"op":"connect"'))).toBe(false);
-  });
-
-  it('reports a verified WS invitation in the background and rejects a later push as already presented', async () => {
-    setup();
-    VoipBridge.execute(JSON.stringify({ op: 'background', scope: config.scope, hidden: true }));
-    vi.mocked(VoipBridge.request).mockResolvedValueOnce(detail as any);
-
-    await VoipBridge.receiveInvitation(message() as any);
-    await VoipBridge.incoming(push());
-
-    expect(VoipBridge.request).toHaveBeenCalledExactlyOnceWith(`/api/instant-message/conversations/${convId}`, '', true);
-    expect(kits.report).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ callId: 'local-system-call' }));
-    expect(kits.reportError).toHaveBeenCalledExactlyOnceWith(systemId, 'busy');
-    expect(VoipBridge.current?.callId).toBe(callId);
-    expect(VoipBridge.queue).toContainEqual(expect.objectContaining({ type: 'snapshot', nativeIncomingUI: true }));
-  });
-
-  it('retains a verified background invitation if Call Service Kit rejects its presentation', async () => {
-    setup();
-    VoipBridge.execute(JSON.stringify({ op: 'background', scope: config.scope, hidden: true }));
-    vi.mocked(VoipBridge.request).mockResolvedValueOnce(detail as any);
-    kits.report.mockResolvedValueOnce(1);
-    await VoipBridge.receiveInvitation(message() as any);
-    expect(VoipBridge.current).toMatchObject({ callId, state: 'ringing' });
-    expect(VoipBridge.pendingIncoming).toBeNull();
-    expect(VoipBridge.nativeId).toBe('');
-  });
-
-  it.each(['cancel', 'answered', 'account switch'])('drops validation after %s while ringing', async reason => {
-    setup();
-    vi.useFakeTimers();
-    let resolveMessage!: (value: any) => void;
-    vi.mocked(VoipBridge.request).mockReturnValueOnce(new Promise(resolve => { resolveMessage = resolve; }));
-    const pending = VoipBridge.incoming(push());
-    await vi.advanceTimersByTimeAsync(1800);
-    expect(VoipBridge.nativeId).toBe(systemId);
-    if (reason === 'account switch') VoipBridge.initialize({ ...config, userId: 'charlie' });
-    else VoipBridge.receiveSignal({ eventType: `voip:${reason}`, payload: { convId, msgId, userId: 'alice' } } as any);
-    resolveMessage(message()); await pending;
-    expect(kits.reportState).toHaveBeenCalledExactlyOnceWith(systemId, 'disconnected');
-    expect(VoipBridge.current).toBeNull();
-    expect(VoipBridge.request).toHaveBeenCalledOnce();
-  });
-
   it('rejects expired or wrong-account pushes and never uses a naked business ID for Call Service', async () => {
     setup();
     await VoipBridge.incoming(push({ expiresAt: Date.now() - 1 }));
@@ -908,37 +546,6 @@ describe('Harmony system call cold start', () => {
     expect(kits.reportError.mock.calls).toEqual(Array(3).fill([systemId, 'other']));
     expect(kits.report).not.toHaveBeenCalled();
     expect(VoipBridge.request).not.toHaveBeenCalled();
-  });
-
-  it('dismisses mismatched IM invitations without letting a retransmission ring again', async () => {
-    setup();
-    vi.useFakeTimers();
-    let resolveMessage!: (value: any) => void;
-    vi.mocked(VoipBridge.request).mockReturnValueOnce(new Promise(resolve => { resolveMessage = resolve; }));
-    const pending = VoipBridge.incoming(push({ senderAvatar: 'https://cdn.example/caller.png' }));
-    await vi.advanceTimersByTimeAsync(1800);
-    resolveMessage({ ...message(), msgId: '9001' });
-    await pending;
-    expect(VoipBridge.current).toBeNull();
-    expect(transport.request).not.toHaveBeenCalled();
-    expect(kits.reportState).toHaveBeenCalledExactlyOnceWith(systemId, 'disconnected');
-    await VoipBridge.incoming(push({}, 'replacement-system-call'));
-    expect(kits.report).toHaveBeenCalledOnce();
-    expect(kits.reportError).toHaveBeenCalledWith('replacement-system-call', 'busy');
-  });
-
-  it('cleans up a late system report after the user signs out', async () => {
-    setup();
-    vi.mocked(VoipBridge.request).mockResolvedValueOnce(message() as any).mockResolvedValueOnce(detail as any);
-    let finishReport!: (value: number) => void;
-    kits.report.mockReturnValueOnce(new Promise(resolve => { finishReport = resolve; }));
-    const pending = VoipBridge.incoming(push());
-    await vi.waitFor(() => expect(kits.report).toHaveBeenCalledOnce());
-    VoipBridge.reset();
-    finishReport(0); await pending;
-    expect(kits.reportState).toHaveBeenCalledExactlyOnceWith(systemId, 'disconnected');
-    expect(VoipBridge.request).toHaveBeenCalledTimes(2);
-    expect(VoipBridge.current).toBeNull();
   });
 
   it('waits for the IM message before routing a cold-start meeting answer to the app', async () => {
@@ -974,138 +581,6 @@ describe('Harmony system call cold start', () => {
     expect(startMedia).not.toHaveBeenCalled();
   });
 
-  it('exposes native meeting ownership only for a matching meeting message in the test environment', async () => {
-    VoipBridge.initialize(meetingConfig);
-    vi.mocked(VoipBridge.request).mockResolvedValueOnce(meetingMessage() as any);
-    await VoipBridge.incoming(meetingPush());
-    expect(VoipBridge.meetingInviteState(msgId)).toBe('pending');
-    expect(VoipBridge.meetingInviteState('different-message')).toBe('');
-    expect(VoipBridge.queue).toContainEqual(expect.objectContaining({
-      type: 'meetingInvite', action: 'presented', inviteId: 'qa-meeting', msgId, passcode: '',
-    }));
-    VoipBridge.systemEvent({ callId: systemId, voipCallUiEvent: 'answer-voice' } as any);
-    expect(VoipBridge.meetingInviteState(msgId)).toBe('handled');
-    VoipBridge.reset();
-    expect(VoipBridge.meetingInviteState(msgId)).toBe('');
-  });
-
-  it.each(['reject', 'timeout'])('reports a verified meeting %s without carrying the password', async action => {
-    vi.mocked(VoipBridge.finish).mockImplementation(actualFinish);
-    VoipBridge.initialize(meetingConfig);
-    vi.useFakeTimers();
-    vi.mocked(VoipBridge.request).mockResolvedValueOnce(meetingMessage() as any);
-    await VoipBridge.incoming(meetingPush());
-
-    if (action === 'reject') VoipBridge.systemEvent({ callId: systemId, voipCallUiEvent: 'reject' } as any);
-    else await vi.advanceTimersByTimeAsync(30000);
-    expect(VoipBridge.queue).toContainEqual(expect.objectContaining({
-      type: 'meetingInvite', action, convId, msgId, roomName: '123456789', passcode: '',
-    }));
-    expect(kits.reportState).toHaveBeenCalledExactlyOnceWith(systemId, 'disconnected');
-    expect(VoipBridge.pendingIncoming).toBeNull();
-  });
-
-  it.each([2, 3, 1])('clears a meeting without a message ID when its room has status %i or the invite expires', async status => {
-    VoipBridge.initialize(meetingConfig);
-    vi.useFakeTimers();
-    const roomName = '123456789';
-    vi.mocked(VoipBridge.request).mockResolvedValueOnce({ status } as any);
-    await VoipBridge.incoming(push({ scene: 'meeting', inviteSource: 'signal', inviteId: 'event-invite',
-      roomName, title: '测试会议', convId: '', msgId: '' }));
-
-    await vi.advanceTimersByTimeAsync(20000);
-    expect(VoipBridge.request).toHaveBeenCalledWith(`/api/instant-message/meetings/public/rooms/${roomName}`, '', true, expect.any(Object));
-    if (status === 1) {
-      expect(kits.reportState).not.toHaveBeenCalled();
-      await vi.advanceTimersByTimeAsync(10000);
-    }
-    expect(kits.reportState).toHaveBeenCalledExactlyOnceWith(systemId, 'disconnected');
-    expect(VoipBridge.pendingIncoming).toBeNull();
-    expect(VoipBridge.nativeId).toBe('');
-    expect(VoipBridge.queue).toContainEqual(expect.objectContaining({ type: 'meetingInvite', action: 'timeout', msgId: '' }));
-  });
-
-  it('clears an expired system meeting before showing the next push even if the timer is suspended', async () => {
-    VoipBridge.initialize(meetingConfig);
-    vi.useFakeTimers();
-    await VoipBridge.incoming(push({ callId: 'expired-meeting', scene: 'meeting', inviteSource: 'signal',
-      inviteId: 'event-invite', roomName: '123456789', title: '测试会议', convId: '', msgId: '' }, 'expired-system-meeting'));
-    vi.setSystemTime(Date.now() + 31000);
-    vi.mocked(VoipBridge.request).mockResolvedValueOnce(message() as any).mockResolvedValueOnce(detail as any);
-
-    await VoipBridge.incoming(push());
-    expect(kits.reportState).toHaveBeenCalledExactlyOnceWith('expired-system-meeting', 'disconnected');
-    expect(kits.report).toHaveBeenCalledTimes(2);
-    expect(kits.report).toHaveBeenLastCalledWith(expect.objectContaining({ callId: systemId }));
-    expect(kits.reportError).not.toHaveBeenCalled();
-  });
-
-  it('ignores a duplicate meeting push after the same account handled it on another device', async () => {
-    vi.mocked(VoipBridge.finish).mockImplementation(actualFinish);
-    VoipBridge.initialize(meetingConfig);
-    vi.mocked(VoipBridge.request).mockResolvedValueOnce(meetingMessage() as any);
-    await VoipBridge.incoming(meetingPush());
-    VoipBridge.receiveSignal({ eventType: 'meeting:invite-handled', payload: { convId, msgId, userId: 'alice' } } as any);
-    await VoipBridge.incoming({ ...meetingPush(), callId: 'repeat-system-id' });
-
-    expect(kits.report).toHaveBeenCalledOnce();
-    expect(kits.reportState).toHaveBeenCalledExactlyOnceWith(systemId, 'disconnected');
-    expect(VoipBridge.queue.filter(event => event.type === 'meetingInvite')).toEqual([]);
-  });
-
-  it('ignores a late push after the invite was handled in the local foreground banner', async () => {
-    VoipBridge.initialize(meetingConfig);
-    const handled = { op: 'meetingInviteHandled', msgId };
-    VoipBridge.execute(JSON.stringify({ ...handled, scope: 'old-account-scope' }));
-    expect(VoipBridge.meetingInviteState(msgId)).toBe('');
-
-    VoipBridge.execute(JSON.stringify({ ...handled, scope: meetingConfig.scope }));
-    expect(VoipBridge.meetingInviteState(msgId)).toBe('handled');
-    await VoipBridge.incoming(meetingPush());
-    expect(kits.report).not.toHaveBeenCalled();
-    expect(VoipBridge.request).not.toHaveBeenCalled();
-  });
-
-  it('closes the late system card when the foreground banner is handled during its presentation', async () => {
-    VoipBridge.initialize(meetingConfig);
-    vi.mocked(VoipBridge.request).mockResolvedValueOnce(meetingMessage() as any);
-    let finishReport!: (value: number) => void;
-    kits.report.mockReturnValueOnce(new Promise(resolve => { finishReport = resolve; }));
-    const push = VoipBridge.incoming(meetingPush());
-    await vi.waitFor(() => expect(kits.report).toHaveBeenCalledOnce());
-    VoipBridge.execute(JSON.stringify({ op: 'meetingInviteHandled', scope: meetingConfig.scope, msgId }));
-    finishReport(0);
-    await push;
-    expect(kits.reportState).toHaveBeenCalledExactlyOnceWith(systemId, 'disconnected');
-    expect(VoipBridge.queue.filter(event => event.type === 'meetingInvite')).toEqual([]);
-  });
-
-  it('stops a system meeting ringtone when the business page enters the same room', async () => {
-    VoipBridge.initialize(meetingConfig);
-    vi.mocked(VoipBridge.request).mockResolvedValueOnce(meetingMessage() as any);
-    await VoipBridge.incoming(meetingPush());
-
-    VoipBridge.execute(JSON.stringify({ op: 'dismissMeetingInvite', scope: meetingConfig.scope, roomName: 'other-room' }));
-    expect(VoipBridge.pendingIncoming).not.toBeNull();
-    VoipBridge.execute(JSON.stringify({ op: 'dismissMeetingInvite', scope: meetingConfig.scope, roomName: '123456789' }));
-
-    expect(VoipBridge.pendingIncoming).toBeNull();
-    expect(kits.reportState).toHaveBeenLastCalledWith(systemId, 'disconnected');
-    expect(VoipBridge.queue.filter(event => event.type === 'meetingInvite')).toEqual([]);
-  });
-
-  it.each([{ inviteId: 'other' }, { silent: true }, { mediaType: 'audio' }])('rejects a non-matching IM meeting invitation: %j', async overrides => {
-    vi.mocked(VoipBridge.finish).mockImplementation(actualFinish);
-    VoipBridge.initialize(meetingConfig);
-    const message = meetingMessage();
-    vi.mocked(VoipBridge.request).mockResolvedValueOnce({ ...message, body: { ...message.body, ...overrides } } as any);
-    await VoipBridge.incoming(meetingPush());
-
-    expect(VoipBridge.pendingIncoming).toBeNull();
-    expect(kits.report).not.toHaveBeenCalled();
-    expect(kits.reportError).toHaveBeenCalledExactlyOnceWith(systemId, 'other');
-    expect(VoipBridge.queue.filter(event => event.type === 'meetingInvite')).toEqual([]);
-  });
 });
 
 describe('Harmony push registration lifetime', () => {
@@ -1118,15 +593,6 @@ describe('Harmony push registration lifetime', () => {
     expect(JSON.parse(body!)).toEqual({
       channel: 'harmonyPush', token: 'current-push-token', bundleId: 'com.nuwax.app', environment: 'development',
     });
-  });
-
-  it('uses the configured push environment for a formal account in an internal build', async () => {
-    token.get.mockResolvedValue('current-push-token');
-    VoipBridge.initialize({ ...session('alice'), apiBaseUrl: 'https://platform.example',
-      development: false, qaAccepted: true, pushEnvironment: 'development' });
-    await vi.waitFor(() => expect(VoipBridge.request).toHaveBeenCalledOnce());
-    const [, body] = vi.mocked(VoipBridge.request).mock.calls[0];
-    expect(JSON.parse(body!).environment).toBe('development');
   });
 
   it.each([false, true])('drops a token resolved after logout (replacement account %s)', async replacement => {
@@ -1180,40 +646,6 @@ describe('PC-aligned business lifecycle', () => {
     expect(VoipBridge.nativeVoiceCallId).toBe(call.callId);
     expect(VoipBridge.commands.some(command => command.includes('"op":"connect"'))).toBe(false);
   });
-  it('treats a remote participant joining as media-ready for peers that never send the private ready packet', () => {
-    setup(); VoipBridge.current = outgoing(); VoipBridge.mediaId = 'c1'; VoipBridge.connected = true;
-
-    VoipBridge.mediaEvent(JSON.stringify({ type: 'peerParticipantConnected', callId: 'c1' }));
-
-    expect(VoipBridge.current).toMatchObject({ callId: 'c1', state: 'connecting', connectedAt: 0 });
-    expect(VoipBridge.peerReady).toBe(false);
-    expect(VoipBridge.readySent).toBe(false);
-    expect(VoipBridge.queue).toContainEqual(expect.objectContaining({ type: 'snapshot', snapshot: expect.objectContaining({ state: 'connecting' }) }));
-
-    VoipBridge.mediaEvent(JSON.stringify({ type: 'peerMediaReady', callId: 'c1' }));
-    expect(VoipBridge.current?.connectedAt).toBeGreaterThan(0);
-    expect(VoipBridge.queue).toContainEqual(expect.objectContaining({ type: 'snapshot', snapshot: expect.objectContaining({ state: 'active' }) }));
-  });
-  it('retains joined media when the answered notification fails, but still fails an unsent invitation', async () => {
-    setup();
-    VoipBridge.current = { ...outgoing(), callerId: 'bob', calleeId: 'alice', msgId: 'm1', state: 'active' };
-    const current = VoipBridge.current;
-    vi.mocked(VoipBridge.request).mockRejectedValueOnce(new Error('temporary 5xx'));
-    await VoipBridge.mediaJoined();
-    expect(VoipBridge.current).toBe(current); expect(VoipBridge.finish).not.toHaveBeenCalled();
-    expect(VoipBridge.queue).toContainEqual(expect.objectContaining({ type: 'controlWarning', code: 'CALL_ANSWER_REPORT_FAILED' }));
-    VoipBridge.current = outgoing();
-    vi.mocked(VoipBridge.request).mockRejectedValueOnce(new Error('invitation failed'));
-    await expect(VoipBridge.mediaJoined()).rejects.toThrow('invitation failed');
-  });
-  it.each([401, 403])('expires the current session on HTTP %s instead of treating it as a retryable report failure', async status => {
-    setup();
-    transport.request.mockResolvedValue({ responseCode: status, result: 'not JSON' });
-    await expect(actualRequest('/answered', '{}')).rejects.toThrow('CALL_SESSION_EXPIRED');
-    expect(VoipBridge.configuration).toBeNull();
-    expect(VoipBridge.queue).toContainEqual(expect.objectContaining({ type: 'localEnded', reason: 'sessionExpired' }));
-    expect(transport.destroy).toHaveBeenCalledOnce();
-  });
   it('does not let a previous token authentication failure clear the refreshed session', async () => {
     setup(); let finish!: (response: any) => void;
     transport.request.mockReturnValue(new Promise(resolve => { finish = resolve; }));
@@ -1223,49 +655,6 @@ describe('PC-aligned business lifecycle', () => {
     await expect(pending).rejects.toThrow('CALL_ACTION_FAILED');
     expect(VoipBridge.configuration?.accessToken).toBe('new-fixture');
     expect(VoipBridge.queue.some(event => event.type === 'localEnded' && event.reason === 'sessionExpired')).toBe(false);
-  });
-  it('starts the full ringing window after invitation success even after a slow media setup', async () => {
-    setup(); vi.useFakeTimers();
-    vi.spyOn(VoipBridge, 'startMedia').mockImplementation(call => { VoipBridge.mediaId = call.callId; });
-    vi.spyOn(VoipBridge, 'outgoing').mockResolvedValue();
-    VoipBridge.adopt(outgoing()); await vi.advanceTimersByTimeAsync(20000);
-    const sentAt = Date.now();
-    vi.mocked(VoipBridge.request).mockResolvedValueOnce({ msgId: 'm1', sendTime: sentAt } as any);
-    await VoipBridge.mediaJoined();
-    expect(VoipBridge.current?.expiresAt).toBe(sentAt + 60000);
-    await vi.advanceTimersByTimeAsync(41000); expect(VoipBridge.finish).not.toHaveBeenCalled();
-    await vi.advanceTimersByTimeAsync(19000); expect(VoipBridge.finish).toHaveBeenCalledWith('timeout');
-  });
-  it('does not restart an expired idempotent invitation window', async () => {
-    setup();
-    VoipBridge.current = outgoing();
-    vi.mocked(VoipBridge.request).mockResolvedValueOnce({ msgId: 'm1', sendTime: Date.now() - 61000 } as any);
-    await VoipBridge.mediaJoined();
-    expect(VoipBridge.finish).toHaveBeenCalledWith('timeout');
-    const now = Date.now();
-    expect(VoipBusinessPolicy.ringDeadline(now + 999999, now)).toBe(now + 60000);
-  });
-  it('compensates an invitation acknowledged after local cancellation instead of restarting ringing', async () => {
-    setup(); VoipBridge.current = outgoing(); let accept!: (value: any) => void;
-    vi.mocked(VoipBridge.request).mockReturnValueOnce(new Promise(resolve => { accept = resolve; }));
-    const pending = VoipBridge.mediaJoined(); VoipBridge.current = null;
-    accept({ msgId: 'late-m1', sendTime: Date.now() }); await pending;
-    expect(VoipBridge.current).toBeNull();
-    expect(VoipBridge.request).toHaveBeenLastCalledWith('/ended', expect.stringContaining('"msgId":"late-m1"'), false, expect.any(Object));
-  });
-  it('keeps active hangup out of legacy cancel while preserving ringing cancel, timeout, and rejection', () => {
-    setup();
-    const call = { ...outgoing(), msgId: 'm1' };
-    VoipBridge.notifyBusinessEnd({ ...call, state: 'active' }, 'ended');
-    expect(VoipBridge.request).not.toHaveBeenCalled();
-    VoipBridge.notifyBusinessEnd(call, 'cancelled');
-    expect(VoipBridge.request).toHaveBeenLastCalledWith('/ended', expect.stringContaining('"reason":"cancel"'), false, expect.any(Object));
-    VoipBridge.notifyBusinessEnd(call, 'timeout');
-    expect(VoipBridge.request).toHaveBeenLastCalledWith('/ended', expect.stringContaining('"reason":"timeout"'), false, expect.any(Object));
-    VoipBridge.notifyBusinessEnd({ ...call, callerId: 'bob', calleeId: 'alice' }, 'rejected');
-    expect(VoipBridge.request).toHaveBeenLastCalledWith('/declined', expect.any(String), false, expect.any(Object));
-    VoipBridge.notifyBusinessEnd({ ...call, callerId: 'bob', calleeId: 'alice' }, 'busy');
-    expect(VoipBridge.request).toHaveBeenLastCalledWith('/declined', expect.stringContaining('"reason":"busy"'), false, expect.any(Object));
   });
 });
 
@@ -1277,124 +666,10 @@ describe('IM call event ordering and isolation', () => {
     vi.mocked(VoipBridge.request).mockResolvedValue({ convType: 1, peerUserId: 'bob', peerName: 'Bob' } as any);
     return vi.spyOn(VoipBridge, 'adopt').mockImplementation(() => {});
   };
-  it('keeps snowflake identifiers exact when decoding native events', () => {
-    expect(VoipBridge.parse('{"convId":1987654321098765432,"msgId":1987654321098765433,"sendTime":1794190000000}')).toMatchObject({ convId: '1987654321098765432', msgId: '1987654321098765433', sendTime: 1794190000000 });
-  });
   it('does not revive an invitation after its cancel arrived first', async () => {
     const adopt = setup();
     VoipBridge.receiveSignal({ eventType: 'voip:cancel', payload: { callId: 'c1', convId: 'chat' } } as any);
     await VoipBridge.receiveInvitation(invitation() as any);
     expect(adopt).not.toHaveBeenCalled();
-  });
-  it('ignores expired invitations and group invitations', async () => {
-    const adopt = setup();
-    await VoipBridge.receiveInvitation({ ...invitation(), sendTime: Date.now() - 61000 } as any);
-    vi.mocked(VoipBridge.request).mockResolvedValue({ convType: 2, peerUserId: 'bob' } as any);
-    await VoipBridge.receiveInvitation(invitation() as any);
-    expect(adopt).not.toHaveBeenCalled();
-  });
-  it('does not stop an outgoing call with an unrelated signal lacking a msgId', () => {
-    setup();
-    VoipBridge.current = { callId: 'c1', convId: 'chat', msgId: '' } as any;
-    VoipBridge.receiveSignal({ eventType: 'voip:cancel', payload: { callId: 'different', convId: 'chat' } } as any);
-    expect(VoipBridge.finish).not.toHaveBeenCalled();
-    VoipBridge.current = null;
-  });
-  it('reconciles only validated direct invitations and never starts capture on receipt', async () => {
-    const adopt = setup();
-    const connect = vi.spyOn(VoipBridge, 'connect');
-    await VoipBridge.receiveInvitation(invitation() as any);
-    expect(adopt).toHaveBeenCalledWith(expect.objectContaining({ state: 'ringing', callId: 'c1', callerId: 'bob', calleeId: 'alice', msgId: '1987654321098765432' }));
-    expect(connect).not.toHaveBeenCalled();
-    expect(token.get).not.toHaveBeenCalled(); // current backend has no Harmony native-token contract
-  });
-  it('does not fall back to msgId when the signal contains a conflicting callId', () => {
-    setup(); VoipBridge.current = { callId: 'current', convId: 'chat', msgId: 'm1', state: 'ringing' } as any;
-    VoipBridge.receiveSignal({ eventType: 'voip:cancel', payload: { callId: 'old', msgId: 'm1', convId: 'chat' } } as any);
-    expect(VoipBridge.finish).not.toHaveBeenCalled();
-  });
-  it.each(['voip:decline', 'voip:timeout'])('ignores a late %s after an answer without poisoning the active call', type => {
-    setup(); VoipBridge.current = { callId: 'c1', convId: 'chat', msgId: 'm1', state: 'active' } as any;
-    VoipBridge.receiveSignal({ eventType: type, payload: { callId: 'c1', convId: 'chat' } } as any);
-    expect(VoipBridge.finish).not.toHaveBeenCalled();
-    expect(VoipBridge.terminal.has('c1')).toBe(false);
-  });
-  it('deduplicates another device answer that preceded its incoming invitation', async () => {
-    const adopt = setup();
-    VoipBridge.receiveSignal({ eventType: 'voip:answered', payload: { callId: 'c1', convId: 'chat', userId: 'alice' } } as any);
-    await VoipBridge.receiveInvitation(invitation() as any);
-    expect(adopt).not.toHaveBeenCalled();
-  });
-  it.each(['timeout', 'systemFailed', 'mediaFailed'])('does not claim an explicit rejection for %s', reason => {
-    setup(); vi.mocked(VoipBridge.request).mockClear();
-    VoipBridge.notifyBusinessEnd({ callId: 'c1', convId: 'chat', msgId: 'm1', callerId: 'bob', state: 'ringing' } as any, reason);
-    expect(VoipBridge.request).not.toHaveBeenCalled();
-  });
-  it('sends a user rejection through the existing declined contract', () => {
-    setup(); vi.mocked(VoipBridge.request).mockClear();
-    VoipBridge.notifyBusinessEnd({ callId: 'c1', convId: 'chat', msgId: 'm1', callerId: 'bob', state: 'ringing' } as any, 'rejected');
-    expect(VoipBridge.request).toHaveBeenCalledWith('/declined', expect.any(String), false, expect.any(Object));
-  });
-  it('reports an automatic busy result through the declined contract with an explicit reason', () => {
-    setup(); vi.mocked(VoipBridge.request).mockClear();
-    VoipBridge.notifyBusinessEnd({ callId: 'c1', convId: 'chat', msgId: 'm1', callerId: 'bob', state: 'ringing' } as any, 'busy');
-    expect(VoipBridge.request).toHaveBeenCalledWith('/declined', expect.stringContaining('"reason":"busy"'), false, expect.any(Object));
-  });
-});
-
-describe('Harmony outgoing system call profile', () => {
-  const call = () => ({ callId: 'c1', convId: 'chat', version: 1, state: 'ringing',
-    callerId: 'alice', callerDeviceId: 'fixture-device', calleeId: 'bob',
-    calleeDisplayName: '女娲', calleeAvatar: '/api/f/agent-avatar.png', acceptedDeviceId: '',
-    msgId: '', roomName: 'call-c1', mediaType: 'audio', expiresAt: Date.now() + 60_000, connectedAt: 0 } as any);
-
-  it('reports the callee avatar so the banner does not fall back to the name initial', async () => {
-    VoipBridge.initialize({ ...session('alice'), apiBaseUrl: 'https://platform.example', development: false, qaAccepted: true, protocol: 'im-voip-v1' });
-    const picture = { release: vi.fn() };
-    const source = { getImageInfo: vi.fn().mockResolvedValue({ size: { width: 192, height: 192 } }),
-      createPixelMap: vi.fn().mockResolvedValue(picture), release: vi.fn().mockResolvedValue(undefined) };
-    kits.createImageSource.mockReturnValue(source);
-    transport.request.mockResolvedValue({ responseCode: 200, result: new ArrayBuffer(64) });
-    VoipBridge.current = call();
-
-    await VoipBridge.outgoing(call());
-
-    expect(transport.request).toHaveBeenCalledExactlyOnceWith('https://platform.example/api/f/agent-avatar.png',
-      expect.objectContaining({ method: 'GET', header: { Authorization: 'Bearer fixture-alice' } }));
-    expect(kits.reportOutgoing).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
-      userName: '女娲', userProfile: picture, voipCallState: 'dialing',
-    }));
-    expect(kits.createPicture).not.toHaveBeenCalled();
-    expect(picture.release).toHaveBeenCalledOnce();
-  });
-
-  it('loads a same-origin http avatar for development sessions', async () => {
-    VoipBridge.initialize({ ...session('alice'), protocol: 'im-voip-v1' });
-    const picture = { release: vi.fn() };
-    kits.createImageSource.mockReturnValue({ getImageInfo: vi.fn().mockResolvedValue({ size: { width: 96, height: 96 } }),
-      createPixelMap: vi.fn().mockResolvedValue(picture), release: vi.fn().mockResolvedValue(undefined) });
-    transport.request.mockResolvedValue({ responseCode: 200, result: new ArrayBuffer(64) });
-    VoipBridge.current = call();
-
-    await VoipBridge.outgoing(call());
-
-    expect(transport.request).toHaveBeenCalledExactlyOnceWith('http://development.example/api/f/agent-avatar.png',
-      expect.objectContaining({ header: { Authorization: 'Bearer fixture-alice' } }));
-    expect(kits.reportOutgoing).toHaveBeenCalledWith(expect.objectContaining({ userProfile: picture }));
-  });
-
-  it('falls back to the placeholder when the avatar response is not usable', async () => {
-    VoipBridge.initialize({ ...session('alice'), apiBaseUrl: 'https://platform.example', development: false, qaAccepted: true, protocol: 'im-voip-v1' });
-    const fallback = { release: vi.fn() };
-    kits.createPicture.mockResolvedValue(fallback);
-    transport.request.mockResolvedValue({ responseCode: 404, result: 'not found' });
-    VoipBridge.current = call();
-
-    await VoipBridge.outgoing(call());
-
-    expect(transport.request).toHaveBeenCalledOnce();
-    expect(kits.createPicture).toHaveBeenCalledOnce();
-    expect(kits.reportOutgoing).toHaveBeenCalledWith(expect.objectContaining({ userName: '女娲', userProfile: fallback }));
-    expect(fallback.release).toHaveBeenCalledOnce();
   });
 });

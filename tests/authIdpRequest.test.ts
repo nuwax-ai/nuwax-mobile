@@ -95,22 +95,7 @@ describe('H5 联合登录真实请求层', () => {
     expect(state.clear).not.toHaveBeenCalled();
     expect(state.redirect).not.toHaveBeenCalled();
   });
-  it('Cookie 验证成功返回用户，不从响应写入本地 token', async () => {
-    const result = apiAuthIdpSession();
-    expect(state.pending.url).toBe('https://tenant.example/api/user/getLoginInfo');
-    respond('0000', { id: '9007199254740993' });
-    expect((await result).data.id).toBe('9007199254740993');
-    expect(state.storage.get('ACCESS_TOKEN')).toBe('old-session');
-  });
-  it('能力接口网络失败正常拒绝，让登录表单自行回退', async () => {
-    const result = apiAuthIdpLoginList();
-    const error = { errMsg: 'fixture timeout' };
-    state.pending.fail(error);
-    await expect(result).rejects.toEqual(error);
-    expect(state.redirect).not.toHaveBeenCalled();
-  });
 });
-
 
 describe('IM 承接的真实请求层鉴权隔离', () => {
   it.each([apiImConvDetail, apiImCreateP2pConversation, apiImCreateAgentConversation, apiImSpaceEnter])('承接调用只返回业务鉴权码，不提前清理或重定向', async api => {

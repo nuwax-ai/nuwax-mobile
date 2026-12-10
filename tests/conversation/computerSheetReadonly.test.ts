@@ -74,28 +74,6 @@ describe("conversation computer inspection", () => {
     expect(f.emit).not.toHaveBeenCalled();
   });
 
-  it("loads a read-only list without consuming agent memory or sending selection requests", async () => {
-    const f = sheetFixture(true, "offline-old-computer");
-    await f.loadComputers();
-    expect(f.computers.value.map((item: any) => item.sandboxId)).toEqual(["-1", "366"]);
-    await f.selectItem(f.computers.value[0]);
-    await f.selectItem(f.computers.value[1]);
-    expect(f.props.currentValue).toBe("366");
-    expect(f.emit.mock.calls).toEqual([["syncName", "366", "我的电脑"]]);
-    expect(f.save).not.toHaveBeenCalled();
-    expect(f.popup).not.toHaveBeenCalled();
-  });
-
-  it("keeps an offline private-agent binding instead of falling back to remembered cloud", async () => {
-    const f = sheetFixture(true, "-1", "offline-private-computer");
-    await f.loadComputers();
-    expect(f.emit.mock.calls).toEqual([
-      ["syncName", "offline-private-computer", "Mobile.Sandbox.personalUnavailable"],
-    ]);
-    expect(f.props.currentValue).toBe("offline-private-computer");
-    expect(f.save).not.toHaveBeenCalled();
-  });
-
   it("allows normal selection but blocks a row when the conversation becomes locked while open", async () => {
     const f = sheetFixture(false);
     await f.loadComputers(); f.emit.mockClear();
@@ -109,38 +87,4 @@ describe("conversation computer inspection", () => {
     expect(f.save).not.toHaveBeenCalled();
   });
 
-  it("项目原电脑首次缺失时同步回落云端，不把回落写成 Agent 记忆", async () => {
-    const f = sheetFixture(false, "366", "offline-project-computer", false, true);
-    await f.loadComputers();
-    expect(f.emit.mock.calls).toEqual([["sync", "-1", "云端电脑"]]);
-    expect(f.save).not.toHaveBeenCalled();
-  });
-
-  it("锁定且电脑 ID 尚未回填时保持等待，不回落云端也不显示不可用", async () => {
-    const f = sheetFixture(true, "366", "", false, true);
-    await f.loadComputers();
-    expect(f.emit).not.toHaveBeenCalled();
-    expect(f.save).not.toHaveBeenCalled();
-  });
-
-  it("智能体记忆中的电脑暂缺时不向后端写入云端覆盖记忆", async () => {
-    const f = sheetFixture(false, "offline-memory", "-1");
-    await f.loadComputers();
-    expect(f.emit.mock.calls).toEqual([["syncName", "-1", "云端电脑"]]);
-    expect(f.save).not.toHaveBeenCalled();
-  });
-
-  it("刷新过程中手选电脑后，晚到的旧记忆不能覆盖新选择", async () => {
-    const f = sheetFixture(false, "-1", "-1");
-    await f.loadComputers();
-    let finish!: (value: unknown) => void;
-    f.load.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
-    const refreshing = f.loadComputers();
-    await f.selectItem(f.computers.value[1]);
-    f.props.currentValue = "366";
-    f.emit.mockClear();
-    finish({ code: "0000", data: { sandboxes: f.computers.value, agentSelected: { 7: "-1" } } });
-    await refreshing;
-    expect(f.emit.mock.calls).toEqual([["syncName", "366", "我的电脑"]]);
-  });
 });

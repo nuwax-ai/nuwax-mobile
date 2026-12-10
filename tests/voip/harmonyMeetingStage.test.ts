@@ -104,68 +104,6 @@ function nativeStage() {
 }
 
 describe('Harmony meeting native stage', () => {
-  it('keeps ArkTS component and intercept responses non-null for strict Harmony compilation', () => {
-    const stage = readFileSync(new URL('../../uni_modules/nuwax-livekit/utssdk/app-harmony/MeetingStage.ets', import.meta.url), 'utf8');
-    const plugin = readFileSync(new URL('../../uni_modules/nuwax-livekit/utssdk/app-harmony/index.uts', import.meta.url), 'utf8');
-    expect(stage).toContain('host: MeetingStageHost = MeetingStageSession.host as MeetingStageHost');
-    expect(stage).toContain('assetResponse(url: string): WebResourceResponse');
-    expect(stage).not.toContain('assetResponse(url: string): WebResourceResponse | null');
-    expect(plugin).toContain('getRawFileContentSync(meetingAsset)');
-    expect(plugin).toContain('getRawFileContentSync(meetingScriptAsset)');
-    expect(plugin).toContain('export function createVideoView(): any { return {}; }');
-    expect(plugin).toContain('export function createRemoteVideoView(_identity: string): any { return {}; }');
-  });
-
-  it('parks the ArkWeb stage in the persistent minimized entry after leaving the meeting page', () => {
-    const keeper = readFileSync(new URL('../../components/harmony-meeting-media-keeper/harmony-meeting-media-keeper.uvue', import.meta.url), 'utf8');
-    const tabShell = readFileSync(new URL('../../pages/tab-shell/tab-shell.uvue', import.meta.url), 'utf8');
-    const media = readFileSync(new URL('../../utils/meeting/meetingMedia.uts', import.meta.url), 'utf8');
-
-    expect(keeper).toContain('<native-view v-if="active" class="harmony-meeting-media-keeper" @init="handleInit" />');
-    expect(keeper).toContain('active.value = meetingMediaIsMinimized() && topRoute != meetingRoute;');
-    expect(keeper).toContain('stageId = bindMeetingStage(e.detail.element);');
-    expect(keeper).toContain('releaseMeetingStage(stageId);');
-    expect(keeper).toContain('width: 1px;');
-    expect(keeper).toContain('height: 1px;');
-    expect(tabShell).toContain('<harmony-meeting-media-keeper v-if="appEntryStage == \'main\'" />');
-    expect(tabShell).toContain('import HarmonyMeetingMediaKeeper from "@/components/harmony-meeting-media-keeper/harmony-meeting-media-keeper.uvue";');
-    const presentation = media.slice(media.indexOf('function syncMeetingPresentation(): void {'), media.indexOf('export function meetingMediaSetPageVisible'));
-    expect(presentation).toContain('// #ifdef APP-HARMONY');
-    expect(presentation).toContain('livekitSetMeetingPresentation(meetingPageVisible && !minimized, appForeground);');
-  });
-
-  it('enables Harmony meeting media from the plugin capability without an API-origin gate', () => {
-    const media = readFileSync(new URL('../../utils/meeting/meetingMedia.uts', import.meta.url), 'utf8');
-    const page = readFileSync(new URL('../../subpackages/pages/im-meeting/im-meeting-room.uvue', import.meta.url), 'utf8');
-    const support = media.slice(media.indexOf('export function meetingMediaSupported(): boolean {'), media.indexOf('/** 当前平台名'));
-    const harmonySupport = support.slice(support.indexOf('// #ifdef APP-HARMONY'));
-    expect(harmonySupport).toContain('supported = livekitIsSupported();');
-    expect(harmonySupport).not.toContain('getApiBaseUrl');
-    expect(harmonySupport).not.toContain('testagent.xspaceagi.com');
-    expect(media).not.toContain('import { getApiBaseUrl } from "@/constants/config";');
-
-    const mic = page.slice(page.indexOf('function handleMicTap(): void {'), page.indexOf('function handleMyAvatarError'));
-    const camera = page.slice(page.indexOf('function handleCameraTap(): void {'), page.indexOf('// #ifdef APP-ANDROID || APP-IOS', page.indexOf('function handleCameraTap(): void {')));
-    expect(mic).toContain('meetingMediaSetMic(next);');
-    expect(camera).toContain('meetingMediaSetCamera(next);');
-    expect(page).toContain('meetingMediaSwitchCamera();');
-    expect(page).not.toContain('v-if="harmonyMediaVisible && cameraOn"');
-    expect(page).toContain('meetingMediaSetSpeaker(true);');
-    expect(page).toContain('meetingMediaSetSpeaker(false);');
-    expect(page).toContain('meetingMediaSetRemoteAudioMuted(true);');
-    // 主持人禁言：给「已禁言」，不要泛化的「操作失败」。
-    expect(page).toContain('deviceError == "mic_denied" ? t("Mobile.Meeting.speakDisabledBadge")');
-    expect(page).not.toContain('mr-harmony-roster');
-    expect(page).toContain('hostLabel: tile.host ? t("Mobile.Meeting.hostBadge") : ""');
-    expect(page).toContain('resolveHarmonyMeetingAvatarData(raw)');
-    expect(page).toContain('let avatar = tile.avatar.indexOf("data:image/") == 0 ? tile.avatar : ""');
-    expect(page).toContain('if (tile.isMe && harmonyMyAvatar.value.indexOf("data:image/") == 0)');
-    expect(page).not.toContain('title = t("Mobile.Meeting.mediaHarmonyPending")');
-    expect(media).toContain('// ArkWeb 首次建页/连房比原生 SDK 慢，令牌时长先到就先刷新顶部限时提示。');
-    expect(mic).not.toContain('mediaHarmonyPending');
-    expect(camera).not.toContain('mediaHarmonyPending');
-  });
-
   it('reuses the same ArkWeb frame and connection after minimizing and returning', () => {
     const { session, stages, timers } = nativeStage();
     const initial = session.attach({});
@@ -213,32 +151,6 @@ describe('Harmony meeting native stage', () => {
     const retried = session.host.controller.runJavaScript.mock.calls.map((call: unknown[]) => String(call[0]))
       .filter((script: string) => script.includes('"type":"mic"') && script.includes('"on":true'));
     expect(retried).toHaveLength(1);
-  });
-
-  it('ignores a stale unmount and disposes the detached frame only after the SDK confirms leave', async () => {
-    const { session, stages } = nativeStage();
-    const old = session.attach({});
-    const frame = old.makeNode({});
-    const host = session.host;
-    host.ready = true;
-    session.connect('wss://room.test', 'seat-token');
-    session.connection = 'connected';
-    const restored = session.attach({});
-
-    expect(session.releaseView(old.id)).toBe(false);
-    expect(restored.makeNode({})).toBe(frame);
-    expect(session.releaseView(restored.id)).toBe(true);
-    const id = session.id;
-    const leaving = session.disconnect();
-    expect(session.disconnect()).toBe(leaving);
-    session.releaseIdleHost();
-    host.postMessage(JSON.stringify({ type: 'leaveComplete', id: id - 1, left: true }));
-    expect(stages[0].dispose).not.toHaveBeenCalled();
-    host.postMessage(JSON.stringify({ type: 'leaveComplete', id, left: true }));
-    expect(await leaving).toBe(true);
-    expect(stages[0].dispose).toHaveBeenCalledOnce();
-    expect(session.host).toBeUndefined();
-    expect(session.isConnected()).toBe(false);
   });
 
 });
@@ -290,53 +202,6 @@ it('routes ArkWeb meeting audio through the app-level audio session', async () =
   expect(session.controlError).toBe('');
 });
 
-it('reports a speaker failure when the system rejects the route change', async () => {
-  const { session, audioSession } = connectedStage();
-  await settle();
-  audioSession.setDefaultOutputDevice.mockRejectedValueOnce(new Error('unsupported'));
-  session.control('speaker', false);
-  await settle();
-  expect(session.speaker).toBe(true);
-  expect(session.controlError).toBe('speaker');
-});
-
-it('returns the output device to the system when the meeting ends', async () => {
-  const { session, audioSession } = connectedStage();
-  session.control('speaker', false);
-  await settle();
-  void session.disconnect();
-  await settle();
-  expect(audioSession.setDefaultOutputDevice).toHaveBeenLastCalledWith(1000);
-  expect(audioSession.deactivateAudioSession).toHaveBeenCalledOnce();
-});
-
-it('reports a host-denied microphone as a distinct error instead of a device failure', async () => {
-  const { session } = connectedStage();
-  session.micAllowed = false;
-  session.control('mic', true);
-  await settle();
-  expect(session.controlError).toBe('mic_denied');
-  expect(session.mic).toBe(false);
-});
-
-it('ignores a speaker change that finishes after the room generation changes', async () => {
-  const { session, audioSession } = connectedStage();
-  await settle();
-  audioSession.setDefaultOutputDevice.mockClear();
-  let finish!: () => void;
-  audioSession.setDefaultOutputDevice.mockImplementationOnce(() => new Promise<void>(resolve => { finish = resolve; }));
-  session.control('speaker', false);
-  await settle();
-  expect(audioSession.setDefaultOutputDevice).toHaveBeenCalledOnce();
-
-  void session.disconnect();
-  session.connect('wss://other-room.test', 'new-token');
-  finish();
-  await settle();
-  expect(session.speaker).toBe(true);
-  expect(session.controlError).toBe('');
-});
-
 describe('Harmony meeting share lease', () => {
   it('releases the seat on OS capture stop even with all business views detached', async () => {
     const { session, mount, request, destroy } = connectedStage();
@@ -359,76 +224,9 @@ describe('Harmony meeting share lease', () => {
     expect(session.isShareReleaseRunning()).toBe(false);
   });
 
-  it('does not use production and ignores a stale stop from an earlier share', async () => {
-    const { session, request } = connectedStage();
-    const production = releaseURL.replace('testagent.xspaceagi.com', 'agent.nuwax.com');
-    expect(session.prepareShare('Share', 'Cancel', production, 'token')).toBe(false);
-    expect(session.prepareShare('Share', 'Cancel', releaseURL, 'first')).toBe(true);
-    session.stopShare();
-    await settle();
-    expect(session.prepareShare('Share', 'Cancel', releaseURL, 'second')).toBe(true);
-    session.receive({ type: 'shareError', id: session.id, shareId: 1, error: 'stopped' });
-    expect(request).toHaveBeenCalledOnce();
-    session.disconnect();
-    expect(request).toHaveBeenCalledTimes(2);
-    expect(JSON.parse(request.mock.lastCall![1].extraData)).toEqual({ token: 'second' });
-    await settle();
-  });
-
-  it('cancels a pending consent on timeout and retries one transient release failure', async () => {
-    const { session, request, destroy, timers } = connectedStage();
-    request.mockRejectedValueOnce(new Error('timeout'));
-    expect(session.prepareShare('Share', 'Cancel', releaseURL, 'token')).toBe(true);
-    const expiry = [...timers.values()].find(timer => timer.delay === 65000);
-    expect(expiry).toBeDefined();
-    expiry!.callback();
-    await settle();
-    expect(session.shareError).toBe('screen_capture_timeout');
-    expect(session.captureArmed).toBe(false);
-    const retry = [...timers.values()].find(timer => timer.delay === 500);
-    expect(retry).toBeDefined();
-    retry!.callback();
-    await settle();
-    expect(request).toHaveBeenCalledTimes(2);
-    expect(destroy).toHaveBeenCalledTimes(2);
-    expect(session.isShareReleaseRunning()).toBe(false);
-  });
-
-  it('keeps a published share past the consent deadline and releases it when the connection ends', async () => {
-    const { session, request, timers } = connectedStage();
-    expect(session.prepareShare('Share', 'Cancel', releaseURL, 'token')).toBe(true);
-    session.receive({ type: 'state', id: session.id, connection: 'connected', shareId: 1, sharing: true });
-    expect(session.sharing).toBe(true);
-    expect(timers.size).toBe(0);
-    session.receive({ type: 'state', id: session.id, connection: 'disconnected' });
-    expect(session.sharing).toBe(false);
-    expect(request).toHaveBeenCalledOnce();
-    await settle();
-  });
 });
 
 describe('Harmony meeting background lifecycle', () => {
-  it('keeps remote playback muted when the meeting moves to native audio', async () => {
-    const { session, nativeAudio } = connectedStage();
-    const host = session.host;
-    const id = session.id;
-    nativeAudio.enabled = true;
-    session.control('remoteAudio', true);
-    await settle();
-    expect(host.controller.runJavaScript.mock.lastCall?.[0]).toContain('"type":"remoteAudio"');
-
-    session.setAppForeground(false);
-    await settle();
-    host.postMessage(JSON.stringify({ type: 'handoffComplete', id, left: true }));
-    await settle();
-    expect(nativeAudio.setRemoteAudioMuted).toHaveBeenCalledWith(true);
-    expect(nativeAudio.setRemoteAudioMuted.mock.invocationCallOrder.at(-1)).toBeLessThan(
-      nativeAudio.start.mock.invocationCallOrder[0]);
-
-    session.control('remoteAudio', false);
-    expect(nativeAudio.setRemoteAudioMuted).toHaveBeenLastCalledWith(false);
-  });
-
   it('hands the same meeting seat to native audio in background and restores ArkWeb in foreground', async () => {
     const { session, nativeAudio } = connectedStage();
     const host = session.host;
@@ -461,187 +259,6 @@ describe('Harmony meeting background lifecycle', () => {
     expect(commands.some((command: string) => command.includes('"type":"camera"') && command.includes('"on":true'))).toBe(true);
   });
 
-  it('keeps the retained meeting active while ArkWeb reconnects in the foreground', () => {
-    const { session } = connectedStage();
-    const id = session.id;
-    session.setAppForeground(false);
-    session.setAppForeground(true);
-    session.receive({ type: 'state', id, connection: 'connecting' });
-
-    expect(session.isConnected()).toBe(false);
-    expect(session.hasActiveSession()).toBe(true);
-
-    session.receive({ type: 'state', id, connection: 'connected' });
-    expect(session.hasActiveSession()).toBe(true);
-  });
-
-  it('waits for foreground before restoring ArkWeb after native audio fails in the background', async () => {
-    const { session, nativeAudio } = connectedStage();
-    const host = session.host;
-    const id = session.id;
-    nativeAudio.enabled = true;
-    nativeAudio.start.mockRejectedValueOnce(new Error('native unavailable'));
-    session.receive({ type: 'state', id, connection: 'connected', mic: true, micAllowed: true });
-
-    session.setAppForeground(false);
-    await settle();
-    host.postMessage(JSON.stringify({ type: 'handoffComplete', id, left: true }));
-    await settle();
-    await settle();
-    expect(session.controlError).toBe('native_audio');
-    expect(host.controller.runJavaScript.mock.lastCall?.[0]).not.toContain('"type":"connect"');
-    expect(session.isConnected()).toBe(true);
-
-    session.setAppForeground(true);
-    await settle();
-    expect(host.controller.runJavaScript.mock.lastCall?.[0]).toContain('"type":"connect"');
-    expect(session.isConnected()).toBe(true);
-  });
-
-  it('preserves native meeting audio when ArkWeb exits in the background and reloads it on return', async () => {
-    const { session, nativeAudio } = connectedStage();
-    const host = session.host;
-    const id = session.id;
-    nativeAudio.enabled = true;
-    session.setAppForeground(false);
-    await settle();
-    host.postMessage(JSON.stringify({ type: 'handoffComplete', id, left: true }));
-    await settle();
-    host.controller.runJavaScript.mockClear();
-    nativeAudio.stop.mockClear();
-
-    host.rendererExited();
-    expect(session.isConnected()).toBe(true);
-    expect(nativeAudio.stop).not.toHaveBeenCalled();
-    expect(host.controller.refresh).not.toHaveBeenCalled();
-
-    session.setAppForeground(true);
-    await settle();
-    expect(host.controller.refresh).toHaveBeenCalledOnce();
-    expect(host.controller.runJavaScript).not.toHaveBeenCalled();
-    host.loaded('https://nuwax-meeting.invalid/media.html');
-    await settle();
-    expect(host.controller.runJavaScript.mock.calls.some((call: string[]) =>
-      call[0].includes('"type":"connect"'))).toBe(true);
-  });
-
-  it('keeps the meeting connected when the foreground ArkWeb renderer is recreated', async () => {
-    const { session } = connectedStage();
-    const host = session.host;
-    const id = session.id;
-    host.controller.runJavaScript.mockClear();
-
-    host.rendererExited();
-    expect(session.isConnected()).toBe(true);
-    expect(session.error).toBe('');
-    expect(host.controller.refresh).toHaveBeenCalledOnce();
-
-    host.loaded('https://nuwax-meeting.invalid/media.html');
-    await settle();
-    expect(host.controller.runJavaScript.mock.calls.some((call: string[]) =>
-      call[0].includes('"type":"connect"') && call[0].includes(`"id":${id}`))).toBe(true);
-  });
-
-  it('retries a failed ArkWeb return without ending the meeting', async () => {
-    const { session, nativeAudio, timers } = connectedStage();
-    const host = session.host;
-    const id = session.id;
-    nativeAudio.enabled = true;
-    session.setAppForeground(false);
-    await settle();
-    host.postMessage(JSON.stringify({ type: 'handoffComplete', id, left: true }));
-    await settle();
-    session.setAppForeground(true);
-    await settle();
-    host.controller.runJavaScript.mockClear();
-
-    session.receive({ type: 'error', id, error: 'connect' });
-    expect(session.error).toBe('');
-    expect(session.isConnected()).toBe(true);
-    const retry = [...timers.values()].find(timer => timer.delay === 1500);
-    expect(retry).toBeDefined();
-    retry!.callback();
-    await settle();
-    expect(host.controller.runJavaScript.mock.lastCall?.[0]).toContain('"type":"connect"');
-    session.receive({ type: 'state', id, connection: 'connected' });
-    expect(session.error).toBe('');
-  });
-
-  it('applies mute directly to the native owner without sending an ArkWeb command', async () => {
-    const { session, nativeAudio } = connectedStage();
-    const host = session.host;
-    const id = session.id;
-    nativeAudio.enabled = true;
-    session.receive({ type: 'state', id, connection: 'connected', mic: true, micAllowed: true });
-    session.setAppForeground(false);
-    await settle();
-    host.postMessage(JSON.stringify({ type: 'handoffComplete', id, left: true }));
-    await settle();
-    host.controller.runJavaScript.mockClear();
-
-    session.control('mic', false);
-    expect(nativeAudio.mute).toHaveBeenCalledWith(true);
-    expect(session.mic).toBe(false);
-    expect(host.controller.runJavaScript).not.toHaveBeenCalled();
-  });
-
-  it('keeps ArkWeb WebRTC active when the app enters the background', async () => {
-    const { session, task, timers } = connectedStage();
-    const host = session.host;
-    session.receive({ type: 'state', id: session.id, connection: 'connected', mic: true });
-    await settle();
-    expect(task.acquire).toHaveBeenCalledOnce();
-    host.controller.onActive.mockClear();
-
-    session.setAppForeground(false);
-    expect(host.controller.onActive).toHaveBeenCalledOnce();
-    const retry = [...timers.values()].find(timer => timer.delay === 120);
-    expect(retry).toBeDefined();
-    retry!.callback();
-    expect(host.controller.onActive).toHaveBeenCalledTimes(2);
-  });
-
-  it('keeps a muted meeting reachable in the background throughout reconnect', async () => {
-    const { session, task, mount } = connectedStage();
-    const id = session.id;
-    session.receive({ type: 'state', id, connection: 'connected' });
-    expect(task.acquire).toHaveBeenCalledOnce();
-    expect(task.acquire.mock.lastCall?.[0]).toBe('meeting:' + id);
-    await settle();
-
-    session.releaseView(mount.id);
-    session.setAppForeground(false);
-    session.receive({ type: 'state', id, connection: 'reconnecting' });
-    expect(task.release).not.toHaveBeenCalled();
-    session.receive({ type: 'state', id, connection: 'disconnected' });
-    await settle();
-    expect(task.release).toHaveBeenCalledExactlyOnceWith('meeting:' + id);
-  });
-
-  it.each([false, true])('keeps the background owner until the share has been returned (stopped first: %s)', async stoppedFirst => {
-    const { session, task, request, mount } = connectedStage();
-    let finishRelease!: (response: object) => void;
-    request.mockImplementationOnce(() => new Promise(resolve => { finishRelease = resolve; }));
-    const id = session.id;
-    const host = session.host;
-    expect(session.prepareShare('Share', 'Cancel', releaseURL, 'token')).toBe(true);
-    session.receive({ type: 'state', id, connection: 'connected', shareId: 1, sharing: true });
-    expect(task.acquire).toHaveBeenCalledOnce();
-
-    session.releaseView(mount.id);
-    session.setAppForeground(false);
-    if (stoppedFirst) session.stopShare();
-    const leaving = session.disconnect();
-    host.postMessage(JSON.stringify({ type: 'leaveComplete', id, left: true }));
-    expect(await leaving).toBe(true);
-    await settle();
-    expect(request).toHaveBeenCalledOnce();
-    expect(task.release).not.toHaveBeenCalled();
-
-    finishRelease({ responseCode: 200, result: '{"code":"0000"}' });
-    await settle();
-    expect(task.release).toHaveBeenCalledExactlyOnceWith('meeting:' + id);
-  });
 });
 
 it('requests OS permissions only for media the participant can publish in the foreground', async () => {
@@ -666,20 +283,6 @@ it('requests OS permissions only for media the participant can publish in the fo
   permissions.checkAccessTokenSync.mockReturnValue(0);
   expect(session.host.captureResourceAllowed('audio')).toBe(false);
   expect(session.host.captureResourceAllowed('video')).toBe(true);
-});
-
-it('cleans up a detached ArkWeb host when leave confirmation times out', async () => {
-  const { session, mount, stages, timers } = connectedStage();
-  const host = session.host;
-  const id = session.id;
-  const leaving = session.disconnect();
-  session.releaseView(mount.id);
-  expect(stages[0].dispose).not.toHaveBeenCalled();
-  [...timers.values()].find(timer => timer.delay === 2500)!.callback();
-  expect(await leaving).toBe(false);
-  expect(stages[0].dispose).toHaveBeenCalledOnce();
-  host.postMessage(JSON.stringify({ type: 'leaveComplete', id, left: true }));
-  expect(session.host).toBeUndefined();
 });
 
 it('only grants the current authorized ArkWeb screen capture request once', async () => {

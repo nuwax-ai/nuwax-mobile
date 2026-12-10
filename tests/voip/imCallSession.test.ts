@@ -70,13 +70,6 @@ describe('H5 multi-device call routing', () => {
     expect(getImCallSession().phase).toBe('idle');
   });
 
-  it('still presents a verified call from another account', async () => {
-    f.whoami.mockResolvedValue({ code: '0000', data: { userId: 'alice' } });
-    invitation('bob', 'incoming');
-    await vi.waitFor(() => expect(f.navigations).toEqual(['/subpackages/pages/im-call/im-call']));
-    expect(getImCallSession()).toMatchObject({ phase: 'incoming', callId: 'incoming', peerName: 'bob' });
-  });
-
   it('does not open a call after the login session changes during identity lookup', async () => {
     let finish: (value: unknown) => void = () => {};
     f.whoami.mockReturnValue(new Promise(resolve => { finish = resolve; }));

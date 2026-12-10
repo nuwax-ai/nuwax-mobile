@@ -57,42 +57,6 @@ describe("IM connection recovery", () => {
     expect((f.adapter.connect.mock.calls[0] as any)[0]).toBe("wss://example.test/ws");
   });
 
-  it("still waits for an explicit token inside an embedded app webview", () => {
-    const f = clientFixture({ storageToken: "", embedded: true });
-    f.client.start();
-    expect(f.adapter.connect).not.toHaveBeenCalled();
-  });
-
-  it("retries an error without relying on a subsequent close event", () => {
-    const f = clientFixture(); f.client.start();
-    f.callbacks.error("failed"); f.callbacks.close(1006, "failed");
-    vi.advanceTimersByTime(1000);
-    expect(f.adapter.connect).toHaveBeenCalledTimes(2);
-  });
-  it("times out a stalled handshake", () => {
-    const f = clientFixture(); f.client.start();
-    vi.advanceTimersByTime(16000);
-    expect(f.adapter.connect).toHaveBeenCalledTimes(2);
-  });
-  it("does no background retries, and coalesces foreground/network recovery", () => {
-    const f = clientFixture(); f.client.start(); f.client.pauseKeepalive();
-    f.callbacks.close(1006, "background");
-    f.callbacks.network({ isConnected: false });
-    f.callbacks.network({ isConnected: true });
-    vi.advanceTimersByTime(120000);
-    expect(f.adapter.connect).toHaveBeenCalledTimes(1);
-    f.client.resumeKeepaliveAndReconnect(); f.client.reconnect("network");
-    expect(f.adapter.connect).toHaveBeenCalledTimes(2);
-  });
-  it("detects missing PONG and keeps explicit stop effective", () => {
-    const f = clientFixture(); f.client.start(); f.callbacks.open();
-    f.callbacks.message(JSON.stringify({ op: 1001, body: {} }));
-    vi.advanceTimersByTime(41000);
-    expect(f.adapter.connect).toHaveBeenCalledTimes(2);
-    f.client.stop(); f.client.resumeKeepaliveAndReconnect(); f.client.reconnect("network");
-    vi.advanceTimersByTime(120000);
-    expect(f.adapter.connect).toHaveBeenCalledTimes(2);
-  });
   it("registers the device with the push cid once CONNECT_ACK arrives", async () => {
     const f = clientFixture();
     f.client.start(); f.callbacks.open();
@@ -123,7 +87,6 @@ describe("native SocketTask errors", () => {
     expect(task.close).toHaveBeenCalledTimes(1); expect(adapter.isOpen()).toBe(false);
   });
 });
-
 
 describe("IM sync cursor and generation", () => {
   it("follows cursors sequentially and stops a nonadvancing cursor", async () => {

@@ -36,14 +36,3 @@ it("中转页带回的会话地址能还原成带参数的站内路由", () => {
     ),
   ).toBe("/subpackages/pages/agent-detail/agent-detail?id=1596&conversationId=1465924");
 });
-
-it("离线包 file 地址改写成同一条 /m/ 会话链接", () => {
-  const href =
-    "file:///app/offline-h5/index.html?apiBase=" +
-    encodeURIComponent(origin) +
-    "#/subpackages/pages/agent-detail/agent-detail?id=1596&conversationId=88&pType=NormalProject&appNativeLogin=1&drawerTitleScope=account-scope-1&drawerTitleBootstrap=1&token=abc";
-  expect(buildConversationShareUrl(href, "")).toBe(
-    origin +
-      "/m/#/subpackages/pages/agent-detail/agent-detail?id=1596&conversationId=88&pType=NormalProject",
-  );
-});

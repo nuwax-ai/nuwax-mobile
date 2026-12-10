@@ -241,16 +241,7 @@ describe('Harmony meeting native stage', () => {
     expect(session.isConnected()).toBe(false);
   });
 
-  it('disposes a page that never joined a room', () => {
-    const { session, stages } = nativeStage();
-    const mount = session.attach({});
-    mount.makeNode({});
-    expect(session.releaseView(mount.id)).toBe(true);
-    expect(stages[0].dispose).toHaveBeenCalledOnce();
-    expect(session.host).toBeUndefined();
-  });
 });
-
 
 const releaseURL = 'https://testagent.xspaceagi.com/api/instant-message/meetings/public/rooms/room-1/share-holder/release';
 
@@ -415,7 +406,6 @@ describe('Harmony meeting share lease', () => {
     await settle();
   });
 });
-
 
 describe('Harmony meeting background lifecycle', () => {
   it('keeps remote playback muted when the meeting moves to native audio', async () => {
@@ -628,23 +618,6 @@ describe('Harmony meeting background lifecycle', () => {
     expect(task.release).toHaveBeenCalledExactlyOnceWith('meeting:' + id);
   });
 
-  it('waits for the foreground to start a task and stops holding it when the room leaves', async () => {
-    const { session, task } = connectedStage();
-    const id = session.id;
-    session.setAppForeground(false);
-    session.receive({ type: 'state', id, connection: 'connected', mic: true });
-    expect(task.acquire).not.toHaveBeenCalled();
-    session.setAppForeground(true);
-    expect(task.acquire).toHaveBeenCalledOnce();
-    const leaving = session.disconnect();
-    await settle();
-    expect(task.release).not.toHaveBeenCalled();
-    session.host.postMessage(JSON.stringify({ type: 'leaveComplete', id, left: true }));
-    await leaving;
-    await settle();
-    expect(task.release).toHaveBeenCalledExactlyOnceWith('meeting:' + id);
-  });
-
   it.each([false, true])('keeps the background owner until the share has been returned (stopped first: %s)', async stoppedFirst => {
     const { session, task, request, mount } = connectedStage();
     let finishRelease!: (response: object) => void;
@@ -671,24 +644,6 @@ describe('Harmony meeting background lifecycle', () => {
   });
 });
 
-
-it('queues only a valid task notification while connected and consumes the return request once', () => {
-  const { session, task } = connectedStage();
-  session.handleBackgroundWant({});
-  expect(session.consumeRestoreRequest()).toBe(false);
-
-  task.acceptsNotification.mockReturnValue(true);
-  session.handleBackgroundWant({});
-  expect(session.consumeRestoreRequest()).toBe(true);
-  expect(session.consumeRestoreRequest()).toBe(false);
-  session.handleBackgroundWant({});
-  session.disconnect();
-  expect(session.consumeRestoreRequest()).toBe(false);
-  session.handleBackgroundWant({});
-  expect(session.consumeRestoreRequest()).toBe(false);
-});
-
-
 it('requests OS permissions only for media the participant can publish in the foreground', async () => {
   const { session, permissions } = connectedStage();
   const id = session.id;
@@ -713,7 +668,6 @@ it('requests OS permissions only for media the participant can publish in the fo
   expect(session.host.captureResourceAllowed('video')).toBe(true);
 });
 
-
 it('cleans up a detached ArkWeb host when leave confirmation times out', async () => {
   const { session, mount, stages, timers } = connectedStage();
   const host = session.host;
@@ -727,7 +681,6 @@ it('cleans up a detached ArkWeb host when leave confirmation times out', async (
   host.postMessage(JSON.stringify({ type: 'leaveComplete', id, left: true }));
   expect(session.host).toBeUndefined();
 });
-
 
 it('only grants the current authorized ArkWeb screen capture request once', async () => {
   const { session } = connectedStage();

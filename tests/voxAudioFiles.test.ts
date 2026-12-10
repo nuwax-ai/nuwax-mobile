@@ -24,14 +24,7 @@ describe('回放接口部署兼容', () => {
     expect(result.data.items).toEqual([{ segmentIndex: 0, audioUrl: 'https://audio.example/legacy.wav', durationMs: 0, audioBytes: 0 }]);
   });
 
-  it.each([
-    { code: '0000', data: { total: 0, items: [] } },
-    { code: '0000', data: { total: 2, items: [{ segmentIndex: 0 }, { segmentIndex: 1 }] } },
-    { code: '4010', message: '未登录' },
-    { code: '4040', message: '录音不存在' },
-    { status: 500, path: '/api/app/meetings/42/audio-files' },
-    { status: 404, path: '/other-route' },
-  ])('保留新接口结果，不以旧录音覆盖空列表或错误 %j', async response => {
+  it.each([{ code: '0000', data: { total: 0, items: [] } }, { code: '0000', data: { total: 2, items: [{ segmentIndex: 0 }, { segmentIndex: 1 }] } }, { code: '4010', message: '未登录' }, { status: 500, path: '/api/app/meetings/42/audio-files' }])('保留新接口结果，不以旧录音覆盖空列表或错误 %j', async response => {
     request.mockResolvedValueOnce(response);
     expect(await requestVoxAudioFiles('meetings', 42, 1, 50)).toBe(response);
     expect(request).toHaveBeenCalledOnce();

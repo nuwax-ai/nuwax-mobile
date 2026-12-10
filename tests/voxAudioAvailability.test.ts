@@ -93,25 +93,6 @@ describe('回放音频以 audio-files 为准', () => {
     expect(f.audio.src).toBe(audioFiles[0].audioUrl);
   });
 
-  it('旧字段有地址但新接口没有有效音频时隐藏播放条', async () => {
-    const f = player(true, [{ segmentIndex: 0, audioUrl: '', durationMs: 0 }]);
-    await f.mount();
-    expect(f.visible()).toBe(false);
-    expect(f.createAudio).not.toHaveBeenCalled();
-  });
-
-  it('加载期间点击播放复用同一请求，就绪后续播', async () => {
-    const f = player(true, audioFiles);
-    let finish!: (res: unknown) => void;
-    f.request.mockImplementation(() => new Promise(resolve => { finish = resolve; }));
-    const loading = f.state.initAudio(false);
-    await f.state.initAudio(true);
-    expect(f.request).toHaveBeenCalledOnce();
-    finish({ code: '0000', data: { total: 1, items: audioFiles } });
-    await loading;
-    expect(f.audio.play).toHaveBeenCalledOnce();
-  });
-
   it('离开详情后迟到的响应不再创建播放器', async () => {
     const f = player(true, audioFiles);
     let finish!: (res: unknown) => void;

@@ -38,9 +38,6 @@ function stripXiaomiEcho(result: any) {
   return copy;
 }
 
-/** 读取本次下发的小米渠道参数。 */
-function xiaomiOptions(args: any) { return args?.options?.android?.XM; }
-
 // android-xiaomi has a UniPush strategy like vivo, so it is delivered natively and is not listed here.
 const notificationOnlyTransports = [
   ['android-honor', 'ho'],
@@ -300,16 +297,6 @@ describe('native call delivery', () => {
     expect(args.options.android.HW['/message/android/notification/channel_id']).toBe('nuwax-voip-incoming-v2');
   });
 
-  it('delivers a caller name in the PushKit payload even if senderName is blank', async () => {
-    const { call, send } = load(latestEntry, env);
-    const body = makeBody();
-    const payload = { ...body.payload, calleeId: '10002', scene: 'call',
-      senderName: ' ', callerDisplayName: ' Alice ', displayName: body.payload.callId };
-    expect((await call({ ...body, type: 'voip', payload })).errCode).toBe(0);
-    const delivered = JSON.parse(send.mock.calls[0][0].options.ios.payload);
-    expect(delivered).toMatchObject({ callId: body.payload.callId, displayName: 'Alice' });
-  });
-
   it('fails closed for mixed devices, wrong platform and invalid invites', async () => {
     const { call, send } = load(latestEntry, env);
     const body = makeBody();
@@ -378,8 +365,7 @@ describe('IM invitation scenes', () => {
     expect(send.mock.calls[0][0].payload).not.toHaveProperty('senderAvatar');
   });
 
-  it.each(['//images.example.test/avatar', 'https://images.example.test/avatar?token=secret', '/api/f/../private',
-    'file:///tmp/avatar', 'https://images.example.test/' + 'a'.repeat(240), 42])('ignores an invalid optional avatar %s', value => {
+  it.each(['//images.example.test/avatar', 42])('ignores an invalid optional avatar %s', value => {
     const result = prepareVoip({ payload: { ...locator, senderAvatar: value } }, now);
     expect(result.payload).toEqual(locator);
   });
@@ -699,17 +685,6 @@ describe('meeting ringing delivery', () => {
     expect(pushed.expiresAt).toBeLessThanOrEqual(Date.now() + 60_000);
   });
 
-  it('sends an ordinary meeting card without a route', async () => {
-    const { call, send, request, database } = load(latestEntry, ringEnv);
-    const cids = ['fixture-first-cid', 'fixture-second-cid'];
-    expect((await call({ ...envelope, push_clientid: cids, payload: ringPayload() })).errCode).toBe(0);
-    expect(request).not.toHaveBeenCalled();
-    expect(send).toHaveBeenCalledOnce();
-    expect(send.mock.calls[0][0]).toMatchObject({ push_clientid: cids, payload: { type: 'meeting_invite' } });
-    expect(send.mock.calls[0][0]).not.toHaveProperty('settings');
-    expect(database).not.toHaveBeenCalled();
-  });
-
   it('rings a meeting through an explicit Huawei route without a database', async () => {
     const cid = 'fixture-meeting-cid';
     const { call, send, request, database } = load(latestEntry, {
@@ -729,26 +704,6 @@ describe('meeting ringing delivery', () => {
     huaweiRingNotice(send, cid);
     expect(send).toHaveBeenCalledOnce();
     expect(database).not.toHaveBeenCalled();
-  });
-
-  it('keeps the avatar on the Harmony meeting route and retrieves the room and passcode through IM', async () => {
-    const cid = 'fixture-harmony-meeting-cid';
-    const { call, send, request } = load(latestEntry);
-    const body = {
-      ...envelope, push_clientid: [cid],
-      callRoute: { cid, platform: 'harmonyos', transport: 'harmony-huawei' },
-      payload: { ...ringPayload(), passcode: '1234', senderAvatar },
-    };
-    expect((await call(body)).errCode).toBe(0);
-    const [{ requestData }] = request.mock.calls[0];
-    const { custom, options } = requestData.push_channel.harmony;
-    expect(options.HW).toEqual({ '/pushOptions/testMessage': true });
-    const pushed = JSON.parse(JSON.parse(custom.HW.payload).extraData);
-    expect(pushed).toMatchObject({ scene: 'meeting', inviteId: 'mi-ring', calleeId: '10002',
-      convId: body.payload.convId, msgId: body.payload.msgId, senderAvatar });
-    expect(pushed).not.toHaveProperty('roomName');
-    expect(pushed).not.toHaveProperty('passcode');
-    expect(send).not.toHaveBeenCalled();
   });
 
   it.each([

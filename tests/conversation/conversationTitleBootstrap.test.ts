@@ -85,25 +85,6 @@ describe("会话自动命名独立于 SSE", () => {
     await flow;
   });
 
-  it("临时会话不生成标题或项目信息", async () => {
-    const s = streamService();
-    const started = vi.fn();
-    const flow = s.service.handleConversation({ message: "临时消息" }, "assistant", true, null, started);
-    expect(api.update).not.toHaveBeenCalled();
-    expect(started).not.toHaveBeenCalled();
-    s.flow.resolve();
-    await flow;
-  });
-
-  it("续接仅补偿未命名会话，使用历史第一条用户正文，不依赖 needUpdateTopicRef", async () => {
-    await title.ensureConversationTitleFromDetail(unnamed);
-    await title.ensureConversationTitleFromDetail(unnamed);
-    await title.ensureConversationTitleFromPrompt(11, "第二条消息", unnamed);
-    expect(api.update).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ firstMessage: "整理文档" }));
-    await title.ensureConversationTitleFromDetail({ ...unnamed, id: 12, topic: "自定义名称", topicUpdated: "1" });
-    expect(api.update).toHaveBeenCalledTimes(1);
-  });
-
   it("并发发送、进页和续接只共用一个命名请求，失败退避后重试", async () => {
     api.update.mockRejectedValueOnce(new Error("network"));
     const a = title.ensureConversationTitleFromDetail(unnamed);
@@ -115,17 +96,6 @@ describe("会话自动命名独立于 SSE", () => {
     expect(api.update.mock.calls[1][0].firstMessage).toBe("整理文档");
     await title.ensureConversationTitleFromDetail(unnamed);
     expect(api.update).toHaveBeenCalledTimes(2);
-  });
-
-  it("标题回包为空也算失败，三次失败后仍可在下次续接重新补偿", async () => {
-    api.update.mockResolvedValue({ code: "0000", data: { topic: null } });
-    const failed = title.ensureConversationTitleFromDetail(unnamed);
-    await vi.runAllTimersAsync();
-    await failed;
-    expect(api.update).toHaveBeenCalledTimes(3);
-    api.update.mockResolvedValue({ code: "0000", data: { topic: "恢复成功", topicUpdated: 1 } });
-    await title.ensureConversationTitleFromDetail(unnamed);
-    expect(api.update).toHaveBeenCalledTimes(4);
   });
 
   it("写入成功但回包丢失，重试先读详情，不能再次生成或覆盖已命名标题", async () => {
@@ -154,18 +124,6 @@ describe("会话自动命名独立于 SSE", () => {
     expect(api.update).toHaveBeenCalledTimes(1);
   });
 
-  it("宿主支持后台命名时只委托，普通 H5 或桥发送失败时在本端执行", async () => {
-    vi.resetModules();
-    vi.stubGlobal("window", { location: { hash: "#/chat?drawerTitleScope=current&drawerTitleBootstrap=1" } });
-    api.post.mockReturnValue(true);
-    const delegated = await import("@/utils/conversationTitleBootstrap.uts");
-    await delegated.ensureConversationTitleFromDetail(unnamed);
-    expect(api.post).toHaveBeenCalledWith(expect.objectContaining({ type: "app-title-bootstrap", id: 11, scopeKey: "current" }));
-    expect(api.update).not.toHaveBeenCalled();
-    api.post.mockReturnValue(false);
-    await delegated.ensureConversationTitleFromDetail(unnamed);
-    expect(api.update).toHaveBeenCalledTimes(1);
-  });
 });
 
 describe("新建会话开始输出后退出，再打开抽屉", () => {

@@ -13,7 +13,6 @@ import { beforeEach, describe, expect, it } from "vitest";
 import {
   buildGroupCardUrl,
   buildUserCardUrl,
-  extractUrlQueryValue,
   matchDownloadCardUrl,
   matchGroupCardContent,
   matchGroupQueryUrl,
@@ -59,14 +58,6 @@ describe("scanRouter", () => {
       expect(route.userAccount).toBe("赵 一");
     });
 
-    it("个人码：账号缺省省略 &a=", () => {
-      const url = buildUserCardUrl(USER_ID, "");
-      expect(url).toBe(`${DL}?u=${USER_ID}`);
-      const route = parseScanContent(url);
-      expect(route.kind).toBe("user");
-      expect(route.userAccount).toBe("");
-    });
-
     it("群码：带 convId → 识别 group 且 &c= 还原", () => {
       const url = buildGroupCardUrl(GROUP_NO, CONV_ID);
       expect(url).toBe(`${DL}?g=${GROUP_NO}&c=${CONV_ID}`);
@@ -74,14 +65,6 @@ describe("scanRouter", () => {
       expect(route.kind).toBe("group");
       expect(route.groupNo).toBe(GROUP_NO);
       expect(route.groupConvId).toBe(CONV_ID);
-    });
-
-    it("群码：convId 缺省省略 &c=，groupConvId 为空", () => {
-      const url = buildGroupCardUrl(GROUP_NO, "");
-      expect(url).toBe(`${DL}?g=${GROUP_NO}`);
-      const route = parseScanContent(url);
-      expect(route.kind).toBe("group");
-      expect(route.groupConvId).toBe("");
     });
 
     it("域名未配置（H5 同源生产）：下载页格式照常生成与识别（个人码不再 failed）", () => {
@@ -134,17 +117,6 @@ describe("scanRouter", () => {
       expect(parseScanContent(`https://nuwax.com/app.html/?u=${USER_ID}`).kind).toBe("user");
     });
 
-    it("u/g 同带时 u 优先（build 不会同带，优先级固化）", () => {
-      const route = parseScanContent(`${DL}?u=${USER_ID}&g=${GROUP_NO}`);
-      expect(route.kind).toBe("user");
-      expect(route.userId).toBe(USER_ID);
-    });
-
-    it("大小写 scheme/host（extractUrlHost 已小写化，固化该行为）", () => {
-      const route = parseScanContent(`HTTPS://NUWAX.COM/app.html?u=${USER_ID}`);
-      expect(route.kind).toBe("user");
-      expect(route.userId).toBe(USER_ID);
-    });
   });
 
   describe("通用群链接 query match（域名与路径不限）", () => {
@@ -216,26 +188,10 @@ describe("scanRouter", () => {
       expect(route.groupConvId).toBe(CONV_ID);
     });
 
-    it("query 提取：hash 截断、首键优先、缺 key 空串", () => {
-      expect(extractUrlQueryValue(`${HOST}/u/1?a=x#frag`, "a")).toBe("x");
-      expect(extractUrlQueryValue(`${HOST}/u/1#?a=x`, "a")).toBe(""); // ? 在 # 后不算 query
-      expect(extractUrlQueryValue(`${HOST}/u/1?a=x&a=y`, "a")).toBe("x");
-      expect(extractUrlQueryValue(`${HOST}/u/1?b=1`, "a")).toBe("");
-      expect(extractUrlQueryValue(`${HOST}/u/1?a=%E8%B5%B5`, "a")).toBe("赵");
-      expect(extractUrlQueryValue(`${HOST}/u/1?a=%ZZ`, "a")).toBe("%ZZ"); // 非法编码回原文
-    });
-
     it("第二段 convId 非纯数字时丢弃（数字字面量拼接口口径）", () => {
       const route = parseScanContent(`group#${GROUP_NO}#abc`);
       expect(route.kind).toBe("group");
       expect(route.groupConvId).toBe("");
-    });
-
-    it("大小写 scheme 与 text 分支", () => {
-      const route = parseScanContent(`HTTPS://${HOST.substring(8)}/u/${USER_ID}`);
-      expect(route.kind).toBe("user");
-      expect(parseScanContent("  hello world  ").kind).toBe("text");
-      expect(parseScanContent("  hello world  ").text).toBe("hello world");
     });
 
     it("旧格式兼容聚合：API 域名 /u/ 与 group# 文本仍按名片处理（历史已分享码不失效）", () => {

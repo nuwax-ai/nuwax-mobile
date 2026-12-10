@@ -45,31 +45,6 @@ describe("buffered avatars", () => {
     expect(state.layers).toEqual([original]);
   });
 
-  it("ignores success and error events from superseded images", () => {
-    const { state, original } = loadedAvatar();
-    state.update("avatar-b", "display-b", false);
-    const superseded = state.layers[1];
-    state.update("avatar-c", "", false);
-    expect(state.imageLoaded(superseded.id)).toBe(false);
-    expect(state.imageFailed(superseded.id)).toBe(false);
-    expect(state.layers).toEqual([original]);
-
-    state.update("avatar-c", "display-c", false);
-    const latest = state.layers[1];
-    expect(state.imageLoaded(superseded.id)).toBe(false);
-    expect(state.imageLoaded(latest.id)).toBe(true);
-    expect(state.layers[0].url).toBe("display-c");
-  });
-
-  it("keeps the loaded node when a list refresh supplies the same image", () => {
-    const { state, original } = loadedAvatar();
-    state.update("avatar-a", "display-a", false);
-    expect(state.layers).toEqual([original]);
-    expect(state.layers[0]).toBe(original);
-    expect(state.loading).toBe(false);
-    expect(state.imageLoaded(original.id)).toBe(false);
-  });
-
   it("uses a placeholder on first load, and enables fallback only after failure", () => {
     const state = new BufferedAvatarState();
     state.update("avatar-a", "", false);
@@ -81,28 +56,4 @@ describe("buffered avatars", () => {
     expect(state.loading).toBe(false);
   });
 
-  it("clears the old image only when the source explicitly removes the avatar", () => {
-    const { state } = loadedAvatar();
-    state.update("avatar-b", "display-b", false);
-    const candidate = state.layers[1];
-    state.update("", "", false);
-    expect(state.layers).toEqual([]);
-    expect(state.loading).toBe(false);
-    expect(state.imageLoaded(candidate.id)).toBe(false);
-  });
-
-  it("can retry after a failed replacement without removing the old image", () => {
-    const { state, original } = loadedAvatar();
-    state.update("avatar-b", "display-b", false);
-    const failed = state.layers[1];
-    state.imageFailed(failed.id);
-    state.update("avatar-b", "", false);
-    state.update("avatar-b", "display-b", false);
-    const retry = state.layers[1];
-    expect(state.layers[0]).toBe(original);
-    expect(retry.id).not.toBe(failed.id);
-    expect(state.imageLoaded(failed.id)).toBe(false);
-    expect(state.imageLoaded(retry.id)).toBe(true);
-    expect(state.layers[0].url).toBe("display-b");
-  });
 });

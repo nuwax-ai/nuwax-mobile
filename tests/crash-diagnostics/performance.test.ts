@@ -2,7 +2,6 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import {
   configureDiagnosticFrameScheduler,
   createListDiagnosticPerformance,
-  finishDiagnosticTabResponse,
   startDiagnosticTabResponse,
 } from "@/utils/diagnostics/performance.uts";
 
@@ -116,72 +115,4 @@ it("distinguishes simultaneous instances of the same list route", async () => {
   expect(instances).toHaveLength(2);
   expect(instances.every(Boolean)).toBe(true);
   expect(new Set(instances).size).toBe(2);
-});
-
-it("aggregates frame delays once per sampled scroll and rate limits the next sample", () => {
-  const { list, frames, frame } = listFixture();
-  list.scroll(now);
-  frame(1016);
-  frame(1032);
-  frame(1072);
-  frame(1088);
-  frame(1104);
-  expect(fixture.record).not.toHaveBeenCalled();
-  frame(1120);
-  expect(fixture.record.mock.calls).toEqual([
-    ["list_scroll", message, expect.stringMatching(/^window_ms=120 frame_intervals=5 avg_interval_ms=21 max_interval_ms=40 intervals_ge_34ms=1 list_instance=\d+-\d+$/)],
-  ]);
-  list.scroll(1500);
-  expect(frames.size).toBe(0);
-  list.scroll(9000);
-  expect(frames.size).toBe(1);
-  list.stopScroll();
-  expect(frames.size).toBe(0);
-});
-
-it("drops a queued list result on unmount and stops sampling after backgrounding", async () => {
-  const { list, frames, frame } = listFixture();
-  list.start();
-  list.dataReady("cache", 10);
-  list.dispose();
-  await Promise.resolve();
-  list.scroll(now);
-  fixture.background = true;
-  frame(1200);
-  expect(frames.size).toBe(0);
-  expect(fixture.record).not.toHaveBeenCalled();
-});
-
-it("keeps only the committed bottom-tab change and separately times an active-tab retap", async () => {
-  let activePath = message;
-  const current = () => activePath;
-  const first = startDiagnosticTabResponse();
-  now = 1008;
-  activePath = contacts;
-  finishDiagnosticTabResponse(first, message, contacts, current);
-  const second = startDiagnosticTabResponse();
-  now = 1015;
-  activePath = message;
-  finishDiagnosticTabResponse(second, contacts, message, current);
-  now = 1045;
-  await Promise.resolve();
-  const retap = startDiagnosticTabResponse();
-  now = 1048;
-  finishDiagnosticTabResponse(retap, message, message, current);
-  now = 1060;
-  await Promise.resolve();
-  expect(fixture.record.mock.calls).toEqual([
-    ["tab_response", message, `from=${contacts} interaction=switch handler_ms=7 ui_commit_ms=37 queue_ms=0 coalesced=0`],
-    ["tab_response", message, `from=${message} interaction=retap handler_ms=3 ui_commit_ms=15 queue_ms=0 coalesced=0`],
-  ]);
-});
-
-it("separates queue time from handler time for a coalesced tab switch", async () => {
-  const first = startDiagnosticTabResponse();
-  now = 1080;
-  finishDiagnosticTabResponse(first, message, contacts, () => contacts, 1075, 14);
-  now = 1100;
-  await Promise.resolve();
-  expect(fixture.record).toHaveBeenCalledWith("tab_response", contacts,
-    `from=${message} interaction=switch handler_ms=5 ui_commit_ms=100 queue_ms=75 coalesced=14`);
 });

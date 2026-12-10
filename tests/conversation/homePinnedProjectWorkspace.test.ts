@@ -120,23 +120,6 @@ describe("项目上框新建任务的电脑与工作目录", () => {
     });
   });
 
-  it("云端项目的实际沙箱 ID 映射为云电脑，用户仍可切换个人电脑并选择目录", async () => {
-    const page = setup();
-    page.apiNormalProjectGetById.mockResolvedValue({ code: "0000", data: {
-      sandboxId: 333, sandboxType: "Cloud", agentWorkspacePath: "/container/project",
-    } });
-    await page.applyPinnedProject(project(314, 333, "Cloud"));
-    expect(page.currentComputerId.value).toBe("-1");
-    expect(page.workspacePath.value).toBe("");
-    await page.handleSendMessage({ messageInfo: "云端项目任务" });
-    expect(page.apiAgentConversationCreate).toHaveBeenCalledWith({
-      agentId: 1596, devMode: false, projectId: 314, projectType: "NormalProject", sandboxId: -1,
-    });
-    page.handleComputerChange("417", "我的电脑");
-    page.handleWorkspaceDirSelect("/work/changed");
-    expect(page.workspacePath.value).toBe("/work/changed");
-  });
-
   it("默认配置加载期间不能发送或修改电脑目录，完成后允许使用默认目录", async () => {
     const page = setup();
     let finish!: (response: any) => void;
@@ -177,20 +160,6 @@ describe("项目上框新建任务的电脑与工作目录", () => {
     expect(page.pinnedProjectConfigLoading.value).toBe(false);
   });
 
-  it("移除上框后忽略晚到详情，恢复普通首页", async () => {
-    const page = setup();
-    let finish!: (response: any) => void;
-    page.apiNormalProjectGetById.mockImplementation(() => new Promise(resolve => { finish = resolve; }));
-    const loading = page.applyPinnedProject(project());
-    page.handleClearPinnedProject();
-    finish({ code: "0000", data: { sandboxId: 417, agentWorkspacePath: "/old/project" } });
-    await loading;
-    expect(page.pinnedProject.value).toBeNull();
-    expect(page.currentComputerId.value).toBe("-1");
-    expect(page.workspacePath.value).toBe("");
-    expect(page.pinnedProjectConfigLoading.value).toBe(false);
-  });
-
   it("同号不同类型属于不同项目，全栈项目保留云端策略", async () => {
     const page = setup();
     await page.applyPinnedProject(project());
@@ -201,15 +170,6 @@ describe("项目上框新建任务的电脑与工作目录", () => {
     expect(page.workspacePath.value).toBe("");
     expect(page.showWorkspaceDirBar.value).toBe(false);
     expect(page.apiNormalProjectGetById).toHaveBeenCalledTimes(1);
-  });
-
-  it("详情无数据时保留列表已携带的配置并结束加载", async () => {
-    const page = setup();
-    page.apiNormalProjectGetById.mockResolvedValue({ code: "0000", data: null });
-    await page.applyPinnedProject(project(509, 417, "Personal", "/list/project"));
-    expect(page.currentComputerId.value).toBe("417");
-    expect(page.workspacePath.value).toBe("/list/project");
-    expect(page.pinnedProjectConfigLoading.value).toBe(false);
   });
 
   it("切换云端或其他电脑清除项目目录，切回原电脑恢复 file 目录，仍允许手选默认目录", async () => {

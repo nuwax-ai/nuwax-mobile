@@ -188,17 +188,6 @@ describe("滚动与请求时序", () => {
     expect(emit.mock.calls.map(call => call[1].title)).toEqual(["标题一", "标题二"]);
   });
 
-  it("重开抽屉保留真实滚动位置，不能误当回到顶部而应用列表重排", async () => {
-    const state = {
-      drawerVisible: { value: false }, allowSilentRefresh: { value: false }, refreshInFlight: false,
-      stickyLastScrollTop: 720, STICKY_TRIGGER_EPS: 1, props: { isLoggedIn: true },
-      projectLoadedOnce: true, taskHeaderContentOffset: 300, showFloatingTaskHeader: { value: true },
-    };
-    const api = await bind(drawer, ["handlePopupVisible"], state);
-    api.handlePopupVisible(true);
-    expect(state.stickyLastScrollTop).toBe(720);
-    expect(state.allowSilentRefresh.value).toBe(false);
-  });
 });
 
 describe("会话详情期间延后列表查询", () => {

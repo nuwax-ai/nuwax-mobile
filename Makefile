@@ -42,21 +42,21 @@ base-env:
 	@NUWAX_LOCAL_BASE_ENV_VERBOSE=1 bash -c 'source "$(ROOT)scripts/local-base-env.sh"'
 
 base-android:
-	@bash "$(ROOT)scripts/android-esp/package_custom_base.sh"
+	@bash "$(ROOT)scripts/packaging/android/package_custom_base.sh"
 
 # 发给测试同学：流程化打接近发行性能的完整 APK（非上架证书）
 android-tester:
-	@bash "$(ROOT)scripts/android-esp/build_tester_release_apk.sh"
+	@bash "$(ROOT)scripts/packaging/android/build_tester_release_apk.sh"
 
 # 应用市场正式包：生产配置、正式证书、APK+AAB，并执行签名/版本验收
 android-release:
-	@bash "$(ROOT)scripts/android-esp/build_store_release.sh"
+	@bash "$(ROOT)scripts/packaging/android/build_store_release.sh"
 
 base-ios-device:
-	@bash "$(ROOT)scripts/voip-native/package-business-ios.sh"
+	@bash "$(ROOT)scripts/packaging/ios/package-ios.sh"
 
 ios-tester:
-	@HX_CLI="$(HX_CLI)" bash "$(ROOT)scripts/voip-native/package-business-qa-ios.sh"
+	@HX_CLI="$(HX_CLI)" bash "$(ROOT)scripts/packaging/ios/package-ios-tester.sh"
 
 ios-cloud-release-prepare:
 	@signing_dir="$${NUWAX_SIGNING_HOME:-$$HOME/workspace/nuwax-signing}/ios-app"; \

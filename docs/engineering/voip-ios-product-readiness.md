@@ -15,7 +15,7 @@
 | `servers/voip.uts`、`servers/voipIm.uts` | 能力、建房、测试与业务协议分流、后端实际契约 |
 | `uni_modules/nuwax-voip/utssdk/app-ios` | PushKit、LCK、LiveKit、音频/视频、权限、系统动作、加密持久化 |
 | `App.uvue`、`features/voip/integration.uts`、`utils/im/imPushClient.uts` | 登录/退出、显示/隐藏、普通推送与电话接入边界 |
-| 插件 `Info.plist`、`config.json`、`scripts/voip-native/device/prepare-ios.py`、`ios_push_config.py` | 后台模式、最低版本、原生启动、签名环境元数据、可重复生成 |
+| 插件 `Info.plist`、`config.json`、`scripts/packaging/ios/prepare-ios.py`、`ios_push_config.py` | 后台模式、最低版本、原生启动、签名环境元数据、可重复生成 |
 | `tests/voip` | 业务生命周期、媒体异步隔离、PushKit 载荷、APNs 注册、系统登记与终态策略 |
 
 实现继续归聚于 VoIP 功能目录与原生插件。普通消息使用 UniPush；iOS 电话邀请使用独立 APNs VoIP。后端代码仅作契约只读参考；本轮不修改后端、生产配置或手机设置。用户追加授权后，本地生成供两台 iPhone 使用的独立测试 IPA，不上传、不部署、不自动安装。

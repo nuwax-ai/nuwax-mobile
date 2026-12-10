@@ -9,7 +9,7 @@ it('changes the Android login default without merging the push environments', ()
   try {
     const sourceDir = resolve(directory, 'uniappx/app-android/src');
     const source = resolve(sourceDir, 'index.kt');
-    const script = resolve(import.meta.dirname, '../../scripts/android-esp/set_app_resource_api_env.py');
+    const script = resolve(import.meta.dirname, '../../scripts/packaging/android/set_app_resource_api_env.py');
     const production = 'https://agent.nuwax.com';
     const test = 'https://testagent.xspaceagi.com';
     const generate = (origin: string) => [
@@ -76,21 +76,35 @@ print('QA host origin isolation verified')
 
 it('packages a playable bundled ringtone and four localized channel names, and rejects stale translations', () => {
   const result = execFileSync('python3', ['-c', `
-import array, math, shutil, sys, tempfile, wave
+import array, math, shutil, struct, sys, tempfile, wave
 from pathlib import Path
 import xml.etree.ElementTree as ET
 sys.path.insert(0, sys.argv[1])
 from android_resources import RESOURCE_PATH, LOCALES, configure_resources, localized_labels
 source = Path(sys.argv[2])
 ringtone = source/RESOURCE_PATH/'raw/nuwax_voip_ring.wav'
-ios_ringtone = source/'uni_modules/nuwax-voip/utssdk/app-ios/Resources/nuwax_voip_ring.wav'
-assert ringtone.read_bytes() == ios_ringtone.read_bytes()
 with wave.open(str(ringtone)) as audio:
     assert (audio.getnchannels(), audio.getsampwidth(), audio.getframerate(), audio.getnframes()) == (1, 2, 22050, 110250)
     samples = array.array('h', audio.readframes(audio.getnframes()))
     if sys.byteorder != 'little': samples.byteswap()
     assert max(map(abs, samples)) < 32767
     assert math.sqrt(sum(sample*sample for sample in samples)/len(samples)) > 500
+# iOS ships the same phrase as one IMA4 CAF repeated six times, which must stay under 30 seconds.
+caf = (source/'uni_modules/nuwax-voip/utssdk/app-ios/Resources/nuwax_voip_ring.caf').read_bytes()
+assert caf[:4] == b'caff'
+chunks = {}; offset = 8
+while offset < len(caf):
+    kind = caf[offset:offset+4]
+    size, = struct.unpack('>q', caf[offset+4:offset+12])
+    assert size >= 0
+    chunks[kind] = caf[offset+12:offset+12+size]
+    offset += 12 + size
+rate, = struct.unpack('>d', chunks[b'desc'][:8])
+assert chunks[b'desc'][8:12] == b'ima4'
+bytes_per_packet, frames_per_packet, channels = struct.unpack('>III', chunks[b'desc'][16:28])
+assert (channels, bytes_per_packet, frames_per_packet) == (1, 34, 64)
+seconds = (len(chunks[b'data']) - 4)//bytes_per_packet*frames_per_packet/rate
+assert 6*4.95 <= seconds < 30
 with tempfile.TemporaryDirectory() as directory:
     root = Path(directory); project = root/'build'; fixture = root/'source'
     (project/'uts-nuwax-voip/src/main').mkdir(parents=True)

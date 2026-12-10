@@ -23,7 +23,8 @@
 nuwax-mobile/                          # Git
 ├── docs/engineering/local-custom-base-maintenance.md
 ├── scripts/local-base-env.sh
-├── scripts/{ios,android,harmony}-esp/
+├── scripts/packaging/{android,ios}/        # 调试基座、测试包、正式包
+├── scripts/{ios,harmony}-esp/              # 模拟器基座、ESP 配网链路
 └── Makefile
 
 nuwax-mobile-offline-sdk/              # 本机统一入口
@@ -130,7 +131,7 @@ make base-fetch   # 按 App 版本系列匹配并下载
 
 ```bash
 rm -rf "$NUWAX_OFFLINE_SDK_HOME/work/android"
-FORCE_BOOTSTRAP=1 ./scripts/android-esp/official/setup_sdk.sh
+FORCE_BOOTSTRAP=1 ./scripts/packaging/android/official/setup_sdk.sh
 make base-android
 
 rm -rf "$NUWAX_OFFLINE_SDK_HOME/work/ios"

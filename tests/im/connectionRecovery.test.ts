@@ -12,12 +12,12 @@ function clientFixture(options: { storageToken?: unknown; embedded?: boolean } =
   };
   const emit = vi.fn();
   const sync = vi.fn(async () => ({ data: { messages: [], conversations: [] } }));
+  const register = vi.fn(async () => ({ code: "0000" }));
   const storageToken = options.storageToken === undefined ? "user-a" : options.storageToken;
   const scope = {
     ACCESS_TOKEN: "token",
     uni: { getStorageSync: () => storageToken, onNetworkStatusChange: (f: Function) => callbacks.network = f },
     getApiBaseUrl: () => "https://example.test", isAppWebViewEmbedded: () => options.embedded !== false,
-    isWorkCommercialBlockedSync: () => false,
     applyBearerAuthorization: () => {}, createImWsSocketAdapter: () => adapter,
     getImDeviceId: () => "device", apiImSync: sync, apiResData: (r: any) => r.data,
     apiResCode: () => "0000", SUCCESS_CODE: "0000",
@@ -29,9 +29,14 @@ function clientFixture(options: { storageToken?: unknown; embedded?: boolean } =
     imSafeJsonParse: JSON.parse, imParseEnvelope: (o: any) => o,
     imStringifyEnvelope: JSON.stringify, imClampHeartbeatInterval: () => 30,
     newImReqId: () => "req", imFormatId: String, isRetryableRejectCode: () => true,
+    // imWsClient 加载即注册踢登录附加动作（App 段），连接恢复用例不触发它
+    setAuthKickSideEffect: vi.fn(),
+    // 握手 CONNECT 帧和 CONNECT_ACK 后的设备注册要用到
+    imDevicePlatform: () => "android", getImPushCid: () => "push-cid",
+    apiImDeviceRegister: register, apiResMessage: () => "",
   };
   const Client = loadUtsClass("utils/im/imWsClient.uts", "ImWsClientImpl", scope);
-  return { client: new Client(), callbacks, adapter, sync, emit };
+  return { client: new Client(), callbacks, adapter, sync, emit, register };
 }
 
 beforeEach(() => vi.useFakeTimers());
@@ -87,6 +92,14 @@ describe("IM connection recovery", () => {
     f.client.stop(); f.client.resumeKeepaliveAndReconnect(); f.client.reconnect("network");
     vi.advanceTimersByTime(120000);
     expect(f.adapter.connect).toHaveBeenCalledTimes(2);
+  });
+  it("registers the device with the push cid once CONNECT_ACK arrives", async () => {
+    const f = clientFixture();
+    f.client.start(); f.callbacks.open();
+    expect(f.register).not.toHaveBeenCalled();
+    f.callbacks.message(JSON.stringify({ op: 1001, body: {} }));
+    await vi.advanceTimersByTimeAsync(1);
+    expect(f.register).toHaveBeenCalledExactlyOnceWith("push-cid");
   });
 });
 

@@ -1,0 +1,187 @@
+#!/usr/bin/env node
+/**
+ * Select tests through Vitest's module graph plus source files read by test
+ * harnesses. Unresolvable filesystem/process inputs are included conservatively.
+ */
+import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import path from 'node:path';
+import { spawn, spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+
+const require = createRequire(import.meta.url);
+const { parsers } = require('prettier/plugins/babel');
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const ioCalls = new Set(['readFileSync', 'readFile', 'readdirSync', 'readdir', 'loadUtsClass', 'spawnSync', 'spawn', 'execFileSync', 'execFile']);
+const processCalls = new Set(['spawnSync', 'spawn', 'execFileSync', 'execFile']);
+
+function walk(node, visit) {
+  if (!node || typeof node !== 'object') return;
+  visit(node);
+  for (const [key, value] of Object.entries(node)) {
+    if (['loc', 'extra', 'tokens', 'comments', 'leadingComments', 'trailingComments', 'innerComments'].includes(key)) continue;
+    if (Array.isArray(value)) value.forEach(child => walk(child, visit));
+    else if (value && typeof value === 'object') walk(value, visit);
+  }
+}
+
+function literal(node) {
+  if (node?.type === 'StringLiteral') return node.value;
+  if (node?.type === 'TemplateLiteral' && node.expressions.length === 0) return node.quasis[0].value.cooked ?? null;
+  return null;
+}
+
+function staticReadArgument(node) {
+  if (literal(node) !== null) return true;
+  const base = node?.arguments?.[1];
+  return node?.type === 'NewExpression' && node.callee.type === 'Identifier' && node.callee.name === 'URL' &&
+    literal(node.arguments[0]) !== null && base?.type === 'MemberExpression' && !base.computed &&
+    base.property.name === 'url' && base.object?.type === 'MetaProperty' &&
+    base.object.meta.name === 'import' && base.object.property.name === 'meta';
+}
+
+function normalized(rootDir, value) {
+  const absolute = path.resolve(rootDir, value);
+  const relative = path.relative(rootDir, absolute);
+  if (relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) throw new Error(`路径不在仓库内：${value}`);
+  return relative.split(path.sep).join('/');
+}
+
+function collectTests(directory) {
+  if (!existsSync(directory)) return [];
+  return readdirSync(directory, { withFileTypes: true }).flatMap(entry => {
+    const file = path.join(directory, entry.name);
+    return entry.isDirectory() ? collectTests(file) : entry.isFile() && /\.test\.ts$/.test(entry.name) ? [file] : [];
+  });
+}
+
+function resolveHelper(rootDir, importer, specifier) {
+  const candidate = specifier.startsWith('@/') ? path.resolve(rootDir, specifier.slice(2)) :
+    specifier.startsWith('.') ? path.resolve(path.dirname(importer), specifier) : null;
+  if (!candidate) return null;
+  const testsDir = path.join(rootDir, 'tests') + path.sep;
+  for (const file of [candidate, `${candidate}.ts`, `${candidate}.mjs`, `${candidate}.js`, path.join(candidate, 'index.ts')]) {
+    if (file.startsWith(testsDir) && existsSync(file) && statSync(file).isFile() && /\.(?:ts|mjs|js)$/.test(file)) return file;
+  }
+  return null;
+}
+
+function analyzeFile(rootDir, file, cache) {
+  if (cache.has(file)) return cache.get(file);
+  const code = readFileSync(file, 'utf8');
+  const ast = parsers['babel-ts'].parse(code, { filepath: file });
+  const info = { literals: [], helpers: [], uncertain: false };
+  cache.set(file, info);
+  const aliases = new Map();
+  for (const item of ast.program.body) {
+    if (item.type !== 'ImportDeclaration') continue;
+    const helper = resolveHelper(rootDir, file, item.source.value);
+    if (helper) info.helpers.push(helper);
+    for (const specifier of item.specifiers) {
+      if (specifier.type === 'ImportSpecifier' && ioCalls.has(specifier.imported.name)) aliases.set(specifier.local.name, specifier.imported.name);
+    }
+  }
+  walk(ast, node => {
+    const text = literal(node);
+    if (typeof text === 'string' && text.length < 1024 && (text.includes('/') || /\.[a-z0-9]+$/i.test(text))) info.literals.push(text);
+    if (node.type !== 'CallExpression' && node.type !== 'OptionalCallExpression') return;
+    const callee = node.callee;
+    if (callee?.type === 'Identifier' && callee.name === 'require') {
+      const specifier = literal(node.arguments[0]);
+      const helper = typeof specifier === 'string' ? resolveHelper(rootDir, file, specifier) : null;
+      if (helper) info.helpers.push(helper);
+    }
+    const name = callee?.type === 'Identifier' ? (aliases.get(callee.name) || callee.name) :
+      callee?.type === 'MemberExpression' && !callee.computed ? callee.property.name : '';
+    if (!ioCalls.has(name)) return;
+    if (processCalls.has(name) || !staticReadArgument(node.arguments[0])) info.uncertain = true;
+  });
+  return info;
+}
+
+function literalMatches(rootDir, importer, value, changed) {
+  if (/^(?:https?:|data:|content:|file:)/i.test(value) || value.includes('${') || value.includes('\n')) return false;
+  const candidates = value.startsWith('@/') ? [path.resolve(rootDir, value.slice(2))] :
+    [path.resolve(rootDir, value), path.resolve(path.dirname(importer), value)];
+  return candidates.some(candidate => {
+    const relative = path.relative(rootDir, candidate);
+    if (relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) return false;
+    const key = relative.split(path.sep).join('/');
+    return changed.has(key) || (existsSync(candidate) && statSync(candidate).isDirectory() && [...changed].some(item => item.startsWith(`${key}/`)));
+  });
+}
+
+/** Build a conservative supplement to Vitest's static import graph. */
+export function planRelated(rootDir, inputPaths) {
+  const changedFiles = [...new Set(inputPaths.map(value => normalized(rootDir, value)))];
+  // docs/legal 的 Markdown 是打包脚本输入，不能按普通文档忽略。
+  const isDocumentation = value => (/^docs\/(?!legal\/).*\.md$/i.test(value) || /^(?:AGENTS|CLAUDE|README|CONTRIBUTING|CHANGELOG)\.md$/i.test(value));
+  const relevant = changedFiles.filter(value => !isDocumentation(value));
+  if (!relevant.length) return { changedFiles, relevantFiles: [], dynamicTests: [], conservativeTests: [] };
+  const sources = new Set(relevant);
+  const hasSourceChange = relevant.some(value => !/^tests\/.*\.test\.ts$/.test(value));
+  const cache = new Map();
+  const dynamicTests = [], conservativeTests = [];
+  for (const testFile of collectTests(path.join(rootDir, 'tests'))) {
+    const queue = [testFile], seen = new Set();
+    let matches = false, uncertain = false;
+    while (queue.length) {
+      const current = queue.pop();
+      if (seen.has(current)) continue;
+      seen.add(current);
+      const info = analyzeFile(rootDir, current, cache);
+      if (info.literals.some(value => literalMatches(rootDir, current, value, sources))) matches = true;
+      if (info.uncertain) uncertain = true;
+      queue.push(...info.helpers);
+    }
+    const relative = normalized(rootDir, testFile);
+    if (matches) dynamicTests.push(relative);
+    else if (uncertain && hasSourceChange) conservativeTests.push(relative);
+  }
+  return { changedFiles, relevantFiles: relevant, dynamicTests: dynamicTests.sort(), conservativeTests: conservativeTests.sort() };
+}
+
+function gitPaths(rootDir, args) {
+  const result = spawnSync('git', args, { cwd: rootDir, encoding: 'utf8' });
+  if (result.status !== 0) throw new Error(result.stderr.trim() || '无法读取 Git 变更');
+  return result.stdout.split('\0').filter(Boolean);
+}
+
+export function changedFromGit(rootDir) {
+  return [...new Set([
+    ...gitPaths(rootDir, ['diff', '--name-only', '--no-renames', '-z', 'HEAD', '--']),
+    ...gitPaths(rootDir, ['ls-files', '--others', '--exclude-standard', '-z']),
+  ])];
+}
+
+async function main() {
+  const args = process.argv.slice(2).filter(value => value !== '--');
+  const planOnly = args.includes('--plan');
+  const input = args.filter(value => value !== '--plan');
+  if (input.some(value => value.startsWith('-'))) throw new Error('只接受仓库内文件路径；使用 --plan 查看选测计划。');
+  const plan = planRelated(root, input.length ? input : changedFromGit(root));
+  if (planOnly) { console.log(JSON.stringify(plan, null, 2)); return; }
+  if (!plan.relevantFiles.length) { console.log('没有需要 Vitest 的变更；提交前其他质量门仍需执行。'); return; }
+  const selected = [...new Set([...plan.relevantFiles, ...plan.dynamicTests, ...plan.conservativeTests])];
+  console.log(`变更 ${plan.relevantFiles.length} 项，动态引用命中 ${plan.dynamicTests.length} 个测试，无法静态判定时保守加入 ${plan.conservativeTests.length} 个测试；Vitest 还会检查静态依赖。`);
+  const vitest = path.join(root, 'node_modules', 'vitest', 'vitest.mjs');
+  if (!existsSync(vitest)) throw new Error('找不到 Vitest，请先安装项目依赖。');
+  let noTests = false, outputTail = '';
+  const child = spawn(process.execPath, [vitest, 'related', ...selected, '--run'], { cwd: root, stdio: ['ignore', 'pipe', 'pipe'] });
+  for (const stream of [child.stdout, child.stderr]) stream.on('data', chunk => {
+    const text = chunk.toString();
+    outputTail = (outputTail + text).slice(-2048);
+    if (/No (?:affected )?test files found/i.test(outputTail)) noTests = true;
+    (stream === child.stdout ? process.stdout : process.stderr).write(chunk);
+  });
+  child.on('error', error => { console.error(error.message); process.exitCode = 1; });
+  child.on('close', (code, signal) => {
+    if (signal) { console.error(`测试进程被 ${signal} 终止`); process.exitCode = 1; }
+    else if (code !== 0) process.exitCode = code ?? 1;
+    else if (noTests) { console.error('未找到相关测试；请人工选择验证范围，不能将其视为测试通过。'); process.exitCode = 2; }
+  });
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main().catch(error => { console.error(error.message); process.exitCode = 1; });
+}

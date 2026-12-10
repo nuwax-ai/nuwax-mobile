@@ -50,7 +50,7 @@
 - 只提交源码与文档。构建产物、日志、`.env*`、证书一律不提交（本仓仅 `unpackage/dist/build/web/` 允许提交）。
 - commit message 用 conventional commits：`type(scope): 中文描述`，type 取 `feat|fix|perf|refactor|docs|test|build|chore|revert`；修 bug 尽量带问题或需求编号（如 `NW-572`、`BUG-2783`）。
 - 跑覆盖改动的最小质量门：`pnpm test:i18n-audit`、`pnpm i18n:audit` 与改动相关 vitest 用例；默认不跑 HBuilderX 与平台编译，真机 / 云打包验证在用户要求时做。
-- 日常优先按改动指定相关 Vitest 文件或目录，例如 `pnpm exec vitest run tests/im/connectionRecovery.test.ts`；仅在用户要求完整回归、变更测试基础设施或确需评估全局影响时运行全量，避免同一轮反复全量。涉及共享逻辑时按实际调用关系扩大范围。
+- 日常可用 `pnpm test:related` 按当前 Git 变更选测，或显式指定相关文件，例如 `pnpm exec vitest run tests/im/connectionRecovery.test.ts`；动态读取无法确定时会保守扩大范围。仅在用户要求完整回归、变更测试基础设施或确需评估全局影响时运行全量，避免同一轮反复全量。涉及共享逻辑时按实际调用关系扩大范围。
 - 新增测试聚焦关键业务行为、安全与数据边界；同一行为优先保留代表性场景，避免为样式、源码字符串、等价参数或每个实现细节重复添加用例。发现现有用例重复或价值低时随改动精简。
 - 各模块相关测试及验证边界见 [定向验证入口](docs/engineering/targeted-validation.md)，按实际改动选择，不把示例当成全部覆盖。
 - 已经误提交/误推到不该动的分支：不要自行 reset 或 force push，停下来告诉用户，由用户决定回退方式。

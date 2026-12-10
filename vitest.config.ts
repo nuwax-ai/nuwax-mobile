@@ -84,7 +84,8 @@ export default defineConfig({
       transform(code, id) {
         if (id.endsWith(".uts") || id.endsWith(".ets")) {
           return transformWithEsbuild(
-            stripConditionalCompilation(code),
+            // UTS 的原生回调注解不是 JS/TS 装饰器；Node 选测与单测只需函数本身。
+            stripConditionalCompilation(code).replace(/^[ \t]*@UTSJS\.keepAlive[ \t]*(?:\r?\n|$)/gm, ""),
             id.replace(/\.(uts|ets)$/, ".ts"),
             { loader: "ts" },
           );

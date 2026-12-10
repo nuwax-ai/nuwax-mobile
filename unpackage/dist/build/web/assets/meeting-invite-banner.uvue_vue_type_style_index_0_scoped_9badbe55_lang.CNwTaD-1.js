@@ -1,1 +1,0 @@
-import{ep as e,eq as n}from"./index-Dy6ypt_l.js";function t(){return e().length>0?"Mobile.Meeting.busyInMeeting":n()?"Mobile.Meeting.busyInCall":""}function i(t){const i=e();return i.length>0&&i==t?"Mobile.Meeting.busyInMeeting":n()?"Mobile.Meeting.busyInCall":""}export{t as a,i as m};

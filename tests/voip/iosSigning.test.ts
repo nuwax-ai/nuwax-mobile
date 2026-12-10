@@ -185,6 +185,48 @@ it('keeps the iOS host directories, project name and shared locations in step ac
   expect(text('voip-native/device/package-ios.sh')).toMatch(sdkLocation);
 });
 
+// The uni-app x iOS runtime looks each permission reading up by class name (DCloudPermission<Name>Provider)
+// and answers "config error" when the library defining it is not linked: without the album one an
+// authorized user is still sent to system settings. Cloud packaging links it, so both local host
+// generators have to as well.
+it('links the SDK album permission library in both iOS host generators', () => {
+  const result = execFileSync('python3', ['-c', `
+import ast, re, sys, tempfile, types
+from pathlib import Path
+scripts = Path(sys.argv[1])
+with tempfile.TemporaryDirectory() as directory:
+    sdk = Path(directory)/'UniAppX-iOS@5.34'
+    shipped = ['DCloudUniappRuntime', 'DCloudUTSFoundation', 'DCloudPermissionAlbum', 'DCloudPermissionBluetooth', 'DCloudPermissionCamera', 'DCloudPermissionIdfa', 'DCloudPermissionLocation', 'DCloudPermissionMicrophone', 'DCloudPermissionPush']
+    for name in shipped:
+        binary = sdk/'SDK/Libs'/f'{name}.xcframework/ios-arm64'/f'{name}.framework'/name
+        binary.parent.mkdir(parents=True)
+        binary.touch()
+    binary = sdk/'TemporarySampleFramework/DCloudUTSExtAPI.xcframework/ios-arm64/DCloudUTSExtAPI.framework/DCloudUTSExtAPI'
+    binary.parent.mkdir(parents=True)
+    binary.touch()
+    otool = types.SimpleNamespace(check_output=lambda args, **options: '')
+    def run(body, filename, names):
+        namespace = dict({'SDK': sdk, 'subprocess': otool, 're': re}, **names)
+        exec(compile(ast.Module(body=body, type_ignores=[]), filename, 'exec'), namespace)
+        return namespace
+    tree = ast.parse((scripts/'ios-tester/prepare-host.py').read_text())
+    function = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == 'sdk_frameworks')
+    embedded, linked = run([function], 'prepare-host.py', {})['sdk_frameworks']()
+    hosts = [('ios-tester/prepare-host.py', embedded + linked)]
+    tree = ast.parse((scripts/'packaging/ios/prepare-ios.py').read_text())
+    def assigned(node, name):
+        return isinstance(node, ast.Assign) and [getattr(target, 'id', None) for target in node.targets] == [name]
+    start = next(i for i, node in enumerate(tree.body) if assigned(node, 'libs'))
+    end = next(i for i, node in enumerate(tree.body) if assigned(node, 'frameworks'))
+    hosts.append(('packaging/ios/prepare-ios.py', run(tree.body[start:end + 1], 'prepare-ios.py', {'FULL_APP': True, 'STANDALONE': True})['frameworks']))
+    for label, frameworks in hosts:
+        selected = sorted(Path(entry['framework']).name for entry in frameworks)
+        assert 'DCloudPermissionAlbum.xcframework' in selected, (label, selected)
+print('Album permission library linked by both iOS host generators')
+`, resolve(import.meta.dirname, '../../scripts')], { encoding: 'utf8', env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' } });
+  expect(result).toContain('Album permission library linked');
+});
+
 it('rejects a requested development host before copying release resources when HX compilation is incomplete', () => {
   const result = execFileSync('python3', ['-c', `
 import os, sys, tempfile, shutil, subprocess

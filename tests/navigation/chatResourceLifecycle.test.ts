@@ -51,6 +51,8 @@ function chatPage() {
     ...bindings,
     ref: () => current,
     nextTick: (callback: () => void) => ticks.push(callback),
+    clearAiContentHint() {},
+    applyAiContentHintFromRoute() {},
   });
   return {
     events,

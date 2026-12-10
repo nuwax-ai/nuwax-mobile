@@ -138,7 +138,8 @@ if FULL_APP:
 (APP/'Test.entitlements').write_bytes(plistlib.dumps(push_entitlements))
 libs={p.stem:p for p in (SDK/'SDK/Libs').glob('*.xcframework')}
 libs['DCloudUTSExtAPI']=SDK/'TemporarySampleFramework/DCloudUTSExtAPI.xcframework'
-queue=['DCloudUniappRuntime','DCloudUTSFoundation','DCloudUTSExtAPI','DCloudPermissionMicrophone','DCloudPermissionCamera','DCloudPermissionPush'];seen=set()
+# The runtime reads each permission through a DCloudPermission<Name>Provider class; without the album library albumAuthorized is always "config error".
+queue=['DCloudUniappRuntime','DCloudUTSFoundation','DCloudUTSExtAPI','DCloudPermissionMicrophone','DCloudPermissionCamera','DCloudPermissionPush','DCloudPermissionAlbum'];seen=set()
 if FULL_APP and not STANDALONE: queue.append('DCloudDebugServe')
 while queue:
  n=queue.pop()

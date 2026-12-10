@@ -6,9 +6,9 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-WT_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
-# shellcheck source=../local-base-env.sh
-source "$SCRIPT_DIR/../local-base-env.sh"
+WT_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
+# shellcheck source=../../local-base-env.sh
+source "$SCRIPT_DIR/../../local-base-env.sh"
 export ANDROID_SIGNING_MODE="${ANDROID_SIGNING_MODE:-release}"
 MAIN_ROOT="${NUWAX_MAIN_ROOT}"
 ANDROID_ESP_WORK="${ANDROID_ESP_WORK}"

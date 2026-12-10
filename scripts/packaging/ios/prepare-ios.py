@@ -1,24 +1,25 @@
 #!/usr/bin/env python3
-"""Generate isolated iOS 5.34 test or full business App hosts; never print signing material."""
+"""Generate isolated iOS 5.34 test or full App hosts; never print signing material."""
 import os, json, plistlib, re, shutil, subprocess
 from pathlib import Path
 from ios_push_config import IOS_INVITATION_RINGTONE, IOS_LAUNCH_STORYBOARD, selected_profile, selected_push_configuration
 ROOT=Path(__file__).resolve().parents[3]
 SDK=Path(os.environ['UNIAPPX_SDK_ROOT']).resolve()
-BUSINESS=os.environ.get('NUWAX_VOIP_BUSINESS_HOST')=='1'
-FORMAL=BUSINESS and os.environ.get('NUWAX_IOS_FORMAL')=='1'
-HX_DEV=BUSINESS and os.environ.get('NUWAX_IOS_HX_DEV_NATIVE')=='1'
+# NUWAX_VOIP_BUSINESS_HOST 是改名前的旧名，保留为兼容别名；两个都设时以新名为准。
+FULL_APP=(os.environ.get('NUWAX_IOS_FULL_APP_HOST') or os.environ.get('NUWAX_VOIP_BUSINESS_HOST'))=='1'
+FORMAL=FULL_APP and os.environ.get('NUWAX_IOS_FORMAL')=='1'
+HX_DEV=FULL_APP and os.environ.get('NUWAX_IOS_HX_DEV_NATIVE')=='1'
 QA_PROJECT=Path(os.environ['NUWAX_IOS_QA_PROJECT']).resolve() if os.environ.get('NUWAX_IOS_QA_PROJECT') else None
-STANDALONE=bool(QA_PROJECT) or (BUSINESS and os.environ.get('NUWAX_IOS_STANDALONE')=='1')
+STANDALONE=bool(QA_PROJECT) or (FULL_APP and os.environ.get('NUWAX_IOS_STANDALONE')=='1')
 assert not (STANDALONE and HX_DEV), 'Standalone and HX development resources must not be mixed'
 if QA_PROJECT:
- assert BUSINESS and str(QA_PROJECT).startswith(str(ROOT/'out')+'/'), 'QA source must be isolated under this worktree out/'
+ assert FULL_APP and str(QA_PROJECT).startswith(str(ROOT/'out')+'/'), 'QA source must be isolated under this worktree out/'
  qa=json.loads((QA_PROJECT/'nuwax-local-qa.json').read_text())
  assert qa['flavor']=='voip-business-qa' and qa['apiOrigin']=='https://testagent.xspaceagi.com', 'Invalid QA source variant'
 HX_DEV_ROOT=ROOT/'unpackage/dist/dev/app-ios'
-PROJECT='VoipBusiness' if BUSINESS else 'VoipDeviceTest'
-OUT=ROOT/('out/voip-business-production-ios' if FORMAL else 'out/voip-business-qa-ios' if STANDALONE else 'out/voip-business-ios' if BUSINESS else 'out/voip-device-ios')
-RES=ROOT/('unpackage/resources/app-ios' if BUSINESS else 'out/voip-device-project/unpackage/resources/app-ios')
+PROJECT='NuwaxApp' if FULL_APP else 'VoipDeviceTest'
+OUT=ROOT/('out/ios-host-production' if FORMAL else 'out/ios-host-tester' if STANDALONE else 'out/ios-host' if FULL_APP else 'out/voip-device-ios')
+RES=ROOT/('unpackage/resources/app-ios' if FULL_APP else 'out/voip-device-project/unpackage/resources/app-ios')
 if QA_PROJECT: RES=QA_PROJECT/'unpackage/resources/app-ios'
 MANIFEST=json.loads((ROOT/'manifest.json').read_text())
 assert SDK.name == 'UniAppX-iOS@5.34' and (SDK/'SDK/Libs').is_dir(), 'Select the iOS 5.34 offline SDK via UNIAPPX_SDK_ROOT'
@@ -55,7 +56,7 @@ if (LAUNCH_DIR/'LaunchScreen.storyboard').is_file():
 if HX_DEV:
  shutil.rmtree(APP/'uni-app-x/apps/__UNI__8BF05E4/www')
  shutil.copytree(HX_DEV_ROOT,APP/'uni-app-x/apps/__UNI__8BF05E4/www')
-if BUSINESS:
+if FULL_APP:
  # The offline SDK host explicitly restores the already consented native call
  # context before page initialization; it must not rely on a JS page opening.
  delegate=APP/'AppDelegate.m'
@@ -111,7 +112,7 @@ info.pop('UIMainStoryboardFile',None)
 info.pop('UILaunchScreen',None)
 for scenes in info.get('UIApplicationSceneManifest',{}).get('UISceneConfigurations',{}).values():
  for item in scenes: item.pop('UISceneStoryboardFile',None)
-if BUSINESS:
+if FULL_APP:
  info.pop('NuwaxVoipDeviceTest',None)
  info['CFBundleDisplayName']=MANIFEST['name']
  info['uniapp-x']['ipatype']=2 if STANDALONE else 1
@@ -127,7 +128,7 @@ if STANDALONE:
  info['RTCAppGroupIdentifier']='group.com.nuwax.app'
  info['RTCScreenSharingExtension']='com.nuwax.app.broadcast'
 (APP/'Info.plist').write_bytes(plistlib.dumps(info));os.chmod(APP/'Info.plist',0o600)
-if BUSINESS:
+if FULL_APP:
  # Use the real product icon in both the HX host and the standalone QA App.
  icon=ROOT/MANIFEST['app-ios']['distribute']['icons']['appstore']
  assets=APP/'Assets.xcassets/AppIcon.appiconset'
@@ -138,7 +139,7 @@ if BUSINESS:
 libs={p.stem:p for p in (SDK/'SDK/Libs').glob('*.xcframework')}
 libs['DCloudUTSExtAPI']=SDK/'TemporarySampleFramework/DCloudUTSExtAPI.xcframework'
 queue=['DCloudUniappRuntime','DCloudUTSFoundation','DCloudUTSExtAPI','DCloudPermissionMicrophone','DCloudPermissionCamera','DCloudPermissionPush'];seen=set()
-if BUSINESS and not STANDALONE: queue.append('DCloudDebugServe')
+if FULL_APP and not STANDALONE: queue.append('DCloudDebugServe')
 while queue:
  n=queue.pop()
  if n in seen:continue
@@ -152,9 +153,9 @@ spec={'name':PROJECT,'options':{'deploymentTarget':{'iOS':'15.0'},'transitivelyL
 modules=[]
 pods={}
 pod_sources=set()
-if BUSINESS:
+if FULL_APP:
  # The meeting and VoIP frameworks import the same LiveKit module. Link one
- # CocoaPods version into the business host instead of also embedding SwiftPM's.
+ # CocoaPods version into the full App host instead of also embedding SwiftPM's.
  spec.pop('packages')
  livekit_config=json.loads((ROOT/'uni_modules/nuwax-livekit/utssdk/app-ios/config.json').read_text())
 for p in sorted((RES/'uni_modules').iterdir()):
@@ -174,9 +175,9 @@ for p in sorted((RES/'uni_modules').iterdir()):
   shutil.copy2(swift,dest/swift.name)
  # PRODUCT_NAME must be explicit: newer Xcode no longer falls back to $(TARGET_NAME)
  # for framework targets, which produced '.framework' and a duplicate-output error.
- settings={'PRODUCT_BUNDLE_IDENTIFIER':('com.nuwax.app.module.' if BUSINESS else 'com.nuwax.test.')+module,'PRODUCT_NAME':module,'GENERATE_INFOPLIST_FILE':'YES','DEFINES_MODULE':'YES'}
+ settings={'PRODUCT_BUNDLE_IDENTIFIER':('com.nuwax.app.module.' if FULL_APP else 'com.nuwax.test.')+module,'PRODUCT_NAME':module,'GENERATE_INFOPLIST_FILE':'YES','DEFINES_MODULE':'YES'}
  deps=[{'framework':str(libs[n]),'embed':False} for n in ['DCloudUTSFoundation','DCloudUniappRuntime','DCloudUTSExtAPI']]
- if BUSINESS:
+ if FULL_APP:
   config_file=ROOT/'uni_modules'/p.name/'utssdk/app-ios/config.json'
   config=json.loads(config_file.read_text()) if config_file.exists() else {}
   for framework in config.get('frameworks',[]):
@@ -190,7 +191,7 @@ for p in sorted((RES/'uni_modules').iterdir()):
  if p.name=='nuwax-voip':
   voip_config=json.loads((ROOT/'uni_modules/nuwax-voip/utssdk/app-ios/config.json').read_text())
   deps += [{'sdk':name} for name in voip_config['frameworks']]
-  if BUSINESS:
+  if FULL_APP:
    pods[module]=livekit_config['dependencies-pods']
    pod_sources.update(livekit_config['dependencies-pod-sources'])
   else:
@@ -215,7 +216,7 @@ if 'unimoduleNuwaxVoip' in spec['targets']:
 print('Generated isolated iOS host:',OUT,'with',len(modules),'UTS modules and',len(frameworks),'SDK frameworks')
 subprocess.run(['xcodegen','generate','--spec',str(OUT/'project.json'),'--project',str(OUT)],check=True)
 
-if BUSINESS and pods:
+if FULL_APP and pods:
  lines=[f"source '{source}'" for source in sorted(pod_sources)]
  lines += ["platform :ios, '15.0'", f"project '{PROJECT}.xcodeproj'", "use_frameworks!"]
  for target, entries in list(pods.items())+[('UniAppX',[entry for entries in pods.values() for entry in entries])]:

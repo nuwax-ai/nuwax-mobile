@@ -57,11 +57,11 @@ HBuilderX CLI 相当于 HBuilderX 主程序的遥控器：主程序要先启动�
 | `make` 目标 | 入口脚本 | 调 CLI 导出资源 | 原生出包 | 产物 |
 |---|---|---|---|---|
 | `app-resource` | `scripts/hx-cli.sh` | 调，`publish app --type appResource`，iOS 和 Android 一起 | 不出包 | `unpackage/resources/app-android`、`app-ios` |
-| `android-tester` | `scripts/android-esp/build_tester_release_apk.sh` | 调，`publish app-android --type appResource`，只有 Android | `package_custom_base.sh` → `./gradlew :app:assembleRelease` | `unpackage/debug/android_release.apk`、`nuwa-zhuoda-release-<时间>.apk` |
-| `android-release` | `scripts/android-esp/build_store_release.sh` | 调，`publish app --platform APP --type appResource` | `./gradlew :app:assembleRelease`、`:app:bundleRelease` | `unpackage/release/nuwax-<版本>-<构建号>-release-<时间>.apk`、`.aab` |
-| `ios-tester` | `scripts/voip-native/package-business-qa-ios.sh` | 调，`publish app --type appResource`，iOS 和 Android 一起 | `package-business-ios.sh` → `xcodebuild` | `out/voip-business-packages/Nuwax-iOS-Test-<时间>.ipa` |
-| `base-android` | `scripts/android-esp/package_custom_base.sh` | 不调，要求资源已导出 | `./gradlew :app:assembleDebug` | `unpackage/debug/android_debug.apk` |
-| `base-ios-device` | `scripts/voip-native/package-business-ios.sh` | 不调，要求资源已导出 | `xcodebuild` | `unpackage/debug/iOS_debug.ipa` |
+| `android-tester` | `scripts/packaging/android/build_tester_release_apk.sh` | 调，`publish app-android --type appResource`，只有 Android | `package_custom_base.sh` → `./gradlew :app:assembleRelease` | `unpackage/debug/android_release.apk`、`nuwa-zhuoda-release-<时间>.apk` |
+| `android-release` | `scripts/packaging/android/build_store_release.sh` | 调，`publish app --platform APP --type appResource` | `./gradlew :app:assembleRelease`、`:app:bundleRelease` | `unpackage/release/nuwax-<版本>-<构建号>-release-<时间>.apk`、`.aab` |
+| `ios-tester` | `scripts/packaging/ios/package-ios-tester.sh` | 调，`publish app --type appResource`，iOS 和 Android 一起 | `package-ios.sh` → `xcodebuild` | `out/ios-packages/Nuwax-iOS-Test-<时间>.ipa` |
+| `base-android` | `scripts/packaging/android/package_custom_base.sh` | 不调，要求资源已导出 | `./gradlew :app:assembleDebug` | `unpackage/debug/android_debug.apk` |
+| `base-ios-device` | `scripts/packaging/ios/package-ios.sh` | 不调，要求资源已导出 | `xcodebuild` | `unpackage/debug/iOS_debug.ipa` |
 | `base-ios-simulator` | `scripts/ios-esp/package_simulator_base.sh` | 不调，要求资源已导出 | `xcodebuild`，Release，x86_64 模拟器 | `unpackage/debug/Pandora_simulator_debug.app` |
 | `base-all` | `scripts/package-custom-bases.sh` | 不调，依次跑上面三个 | 同上 | 上面三份 |
 | `base-ship` | `scripts/ship-custom-bases.sh` | 调，`publish app --platform APP --type appResource` | 同 `base-all`，再上传 S3 | `unpackage/debug/` 三份，以及 S3 |
@@ -75,7 +75,7 @@ HBuilderX CLI 相当于 HBuilderX 主程序的遥控器：主程序要先启动�
 | `launch app-android`、`launch app-ios` | `pnpm hx:android`、`hx:android:custom`、`hx:ios:sim`、`hx:ios:device` 等 | 编译并运行到设备或模拟器，不产生安装包 |
 | `logcat app-*`、`devices list` | `pnpm hx:android:log`、`hx:ios:log`、`hx:devices`、`hx:ios:devices`、`hx:ios:simulators` | 看日志、列设备 |
 | `publish web` | `pnpm publish:h5` | H5 发行，产物在 `unpackage/dist/build/web/` |
-| `config get`、`config set` | 只有 `run-hx-local-build.py`，`scripts/ios-tester/` 和 `scripts/voip-native/` 各一份相同的拷贝 | 直接调 CLI，不经过 `hx-cli.sh`：把 HBuilderX 编译器内存临时调到 8192，跑完还原。调用方只有 `scripts/ios-tester/build.sh`，本分支的 `make ios-tester` 不经过它 |
+| `config get`、`config set` | 只有 `scripts/ios-tester/run-hx-local-build.py` | 直接调 CLI，不经过 `hx-cli.sh`：把 HBuilderX 编译器内存临时调到 8192，跑完还原。调用方只有 `scripts/ios-tester/build.sh`，本分支的 `make ios-tester` 不经过它 |
 
 `hx-cli.sh` 和直接敲 `cli` 的区别是它在前后各补了一步。执行前，只要子命令是 `launch app-*`、`publish app`、`publish app-android` 或 `pack app*`，就先用 HBuilderX 自带的 node 跑三个准备脚本：生成隐私协议、安装离线 H5 资源、生成音视频媒体页。执行成功后，再校验产物里的离线 H5 清单，缺文件按失败处理。
 
@@ -89,7 +89,7 @@ flowchart TD
     classDef nat fill:#ccf0e9,stroke:#00b894,color:#191919
     classDef io fill:#f2f2f2,stroke:#9c9c9c,color:#191919
 
-    A["make android-tester<br/>scripts/android-esp/<br/>build_tester_release_apk.sh"]:::sh
+    A["make android-tester<br/>scripts/packaging/android/<br/>build_tester_release_apk.sh"]:::sh
     A --> B["0/4 预检<br/>HBuilderX CLI 可执行<br/>ANDROID_HOME 就绪，否则退出<br/>HBuilderX 进程未运行只提示<br/>JDK 17 自动探测"]:::sh
     B --> C{"SKIP_APP_RESOURCE=1 ?"}:::io
     C -->|是，复用已有资源| R
@@ -119,25 +119,25 @@ flowchart TD
     classDef nat fill:#ccf0e9,stroke:#00b894,color:#191919
     classDef io fill:#f2f2f2,stroke:#9c9c9c,color:#191919
 
-    A["make ios-tester<br/>scripts/voip-native/<br/>package-business-qa-ios.sh"]:::sh
+    A["make ios-tester<br/>scripts/packaging/ios/<br/>package-ios-tester.sh"]:::sh
     A --> D["scripts/hx-cli.sh<br/>先用 HBuilderX 自带的 node<br/>跑三个准备脚本"]:::sh
     D --> E["cli publish app<br/>--type appResource<br/>iOS 和 Android 资源<br/>一起导出"]:::hx
     E --> F["校验离线 H5 清单，确认已生成<br/>unpackage/resources/app-ios/<br/>__UNI__8BF05E4/www/<br/>app-service.js"]:::sh
-    F --> G["package-business-ios.sh<br/>NUWAX_IOS_STANDALONE=1<br/>读取签名配置<br/>Debug · Apple Development"]:::sh
-    G --> H["首次运行先执行<br/>device/fetch-ios-sdk.sh<br/>从 DCloud 官方地址下载<br/>UniAppX-iOS@5.34 离线 SDK"]:::sh
-    H --> I["device/prepare-ios.py<br/>以 SDK 自带的 Demo 工程为模板<br/>生成隔离宿主工程<br/>装入 www 资源<br/>每个 UTS 插件做成<br/>一个 framework target<br/>写 Info.plist 和 entitlements"]:::sh
-    I --> J["prepare-ios.py 的最后两步<br/>xcodegen generate<br/>pod install<br/>得到 VoipBusiness.xcworkspace"]:::nat
+    F --> G["package-ios.sh<br/>NUWAX_IOS_STANDALONE=1<br/>读取签名配置<br/>Debug · Apple Development"]:::sh
+    G --> H["首次运行先执行<br/>fetch-ios-sdk.sh<br/>从 DCloud 官方地址下载<br/>UniAppX-iOS@5.34 离线 SDK"]:::sh
+    H --> I["prepare-ios.py<br/>以 SDK 自带的 Demo 工程为模板<br/>生成隔离宿主工程<br/>装入 www 资源<br/>每个 UTS 插件做成<br/>一个 framework target<br/>写 Info.plist 和 entitlements"]:::sh
+    I --> J["prepare-ios.py 的最后两步<br/>xcodegen generate<br/>pod install<br/>得到 NuwaxApp.xcworkspace"]:::nat
     J --> K["xcodebuild build<br/>Debug · generic/platform=iOS<br/>手动签名"]:::nat
-    K --> N["嵌入屏幕共享扩展并重签<br/>verify-business-qa-ios.py<br/>逐文件比对内置资源<br/>核对原生源码、验签"]:::sh
-    N --> L["out/voip-business-packages/<br/>Nuwax-iOS-Test-时间.ipa<br/>附 .sha256"]:::io
-    L --> M["安装需要另起命令<br/>scripts/voip-native/<br/>install-nuwax-ios.sh<br/>xcrun devicectl 安装<br/>并回读版本"]:::sh
+    K --> N["嵌入屏幕共享扩展并重签<br/>verify-ios-tester.py<br/>逐文件比对内置资源<br/>核对原生源码、验签"]:::sh
+    N --> L["out/ios-packages/<br/>Nuwax-iOS-Test-时间.ipa<br/>附 .sha256"]:::io
+    L --> M["安装需要另起命令<br/>scripts/packaging/ios/<br/>install-nuwax-ios.sh<br/>xcrun devicectl 安装<br/>并回读版本"]:::sh
 ```
 
 - 前半段和 Android tester 一样：先用 HBuilderX CLI 导出资源，再用原生工具链出包。
 - 环境策略和 Android 不同。iOS tester 不改写服务地址，包内资源就是当前项目按现状导出的结果，服务地址由当前分支代码和设备上保存的配置决定。
 - `ipatype=2` 表示独立运行包，不链接 HBuilderX 的 DebugServe，安装后不需要 HBuilderX。构建配置是 Debug、证书是 Apple Development，所以只能装进描述文件登记过的设备。
-- `prepare-ios.py` 只读取 SDK，宿主工程每次在 `out/voip-business-qa-ios/` 下重新生成。
-- `ios-tester` 只出包，不安装。安装另起一条命令：`bash scripts/voip-native/install-nuwax-ios.sh <CoreDevice 设备 ID> <IPA 路径>`，`scripts/ios-tester/` 下还有一份内容相同的拷贝。步骤见 [voip-ios-qa-package.md](voip-ios-qa-package.md)。
+- `prepare-ios.py` 只读取 SDK，宿主工程每次在 `out/ios-host-tester/` 下重新生成。
+- `ios-tester` 只出包，不安装。安装另起一条命令：`bash scripts/packaging/ios/install-nuwax-ios.sh <CoreDevice 设备 ID> <IPA 路径>`，`scripts/ios-tester/` 下还有一份内容相同的拷贝。步骤见 [voip-ios-qa-package.md](voip-ios-qa-package.md)。
 
 ## 5. 调试基座与分发
 
@@ -157,7 +157,7 @@ flowchart TD
 
     BA["make base-android<br/>package_custom_base.sh"]:::sh
     BAg["./gradlew<br/>:app:assembleDebug"]:::nat
-    BD["make base-ios-device<br/>package-business-ios.sh<br/>prepare-ios.py 生成宿主工程"]:::sh
+    BD["make base-ios-device<br/>package-ios.sh<br/>prepare-ios.py 生成宿主工程"]:::sh
     BDx["xcodegen、pod install<br/>xcodebuild"]:::nat
     BS["make base-ios-simulator<br/>scripts/ios-esp 旧一代脚本<br/>原地修改 SDK 自带的 Demo 工程"]:::sh
     BSx["xcodebuild<br/>Release · x86_64"]:::nat
@@ -192,6 +192,8 @@ flowchart TD
 
 调试基座和测试包的区别在调试通道。基座带 HBuilderX 调试通道：Android 默认 `ENABLE_HX_DEBUG=1`，包里有 debug-server 和 `DCLOUD_DEBUG` 标记；iOS 是 `ipatype=1` 并链接 DebugServe。只改业务代码时复用基座，改原生插件才需要重打。
 
+iOS 三种包的宿主工程都生成在仓库的 `out/` 下：调试基座 `out/ios-host/`、测试包 `out/ios-host-tester/`、正式包 `out/ios-host-production/`，编译中间产物在同名加 `-derived` 的目录里；IPA 都放进 `out/ios-packages/`。离线 SDK 默认下载到 `out/ios-sdk/`。
+
 把基座跑起来同样走 CLI 的 `launch`，或在 HBuilderX 菜单里选「运行 → 使用自定义基座运行」：
 
 ```bash
@@ -204,7 +206,7 @@ pnpm hx:ios:device -- --playground custom --customType device --deviceId <序列
 ### 正式包
 
 - `make android-release`（`build_store_release.sh`）的前置检查最严：正式签名证书、JDK 17、包名与版本号、生产 API 配置、Git 分支与工作区状态。导出资源后它会把默认地址改回生产环境，改的是 `unpackage/resources/app-android` 本身，不像 tester 那样用临时副本。接着必要时重新初始化工作副本，执行 `assembleRelease` 和 `bundleRelease`，最后用 `aapt`、`apksigner`、`jarsigner` 验收包名、版本、签名，并拒绝 debuggable 的包。
-- iOS 正式包没有 make 目标，直接执行 `NUWAX_IOS_FORMAL=1 bash scripts/voip-native/package-business-ios.sh`。它不导出资源，要先 `make app-resource`。它和 tester 走同一个脚本，切到 Release 与 Apple Distribution，产物名是 `Nuwax-iOS-AppStore-<时间>.ipa`。
+- iOS 正式包没有 make 目标，直接执行 `NUWAX_IOS_FORMAL=1 bash scripts/packaging/ios/package-ios.sh`。它不导出资源，要先 `make app-resource`。它和 tester 走同一个脚本，切到 Release 与 Apple Distribution，产物名是 `Nuwax-iOS-AppStore-<时间>.ipa`。
 - 云打包不经过本地脚本。`make ios-cloud-release-prepare` 只为云打包准备并校验广播扩展的签名输入。
 
 ## 6. 导出资源里有什么，版本怎么对齐
@@ -232,13 +234,13 @@ HBuilderX、导出资源、离线 SDK 三者的版本必须一致，脚本在三
 
 1. **`make base-*` 不会自己导出资源。** 三个基座目标只消费 `unpackage/resources` 里已有的资源：Android 一开头就检查 `manifest.json`，iOS 在读完签名配置之后检查。资源不存在就报错退出，不会替你调 CLI。tester、release、base-ship 自带导出。
 2. **`SKIP_APP_RESOURCE=1` 复用的是上一次导出的资源。** 资源是否对应当前代码由使用者保证。
-3. **两端 tester 的环境策略不同。** Android 把默认服务地址改写为测试地址；iOS 不改。`package-business-ios.sh` 里那些 `NUWAX_IOS_QA_PROJECT` 分支属于另一套做法：把源码复制到 `out/` 再改地址。仓库里没有入口会打开它，`make ios-tester` 还会先把这个变量 `unset`。
-4. **`scripts/ios-tester/` 不是本分支 `make ios-tester` 的入口。** 它是 `feat-2026.11.24` 在缺少 `scripts/voip-native/package-business-qa-ios.sh` 时的兜底实现，用 XcodeGen 另建 `NuwaxIOSTester` 工程，产物在 `out/ios-tester/packages/`。本分支固定走 `package-business-qa-ios.sh`，产物在 `out/voip-business-packages/`。
-5. **iOS 有两代宿主工程生成方式。** 真机基座和 tester 用 `scripts/voip-native/device/prepare-ios.py`，在 `out/` 下新建隔离工程；模拟器基座用 `scripts/ios-esp/` 的旧脚本，直接修改 SDK 自带的 Demo 工程。真机包和模拟器包本来就是两个东西，不能混用。
-6. **有几个脚本已经不在入口上。** `android-esp/build_device_base.sh`（出包并 adb 安装的早期版本）、`ios-esp/package_device_base.sh`（旧一代真机基座）、`voip-native/package-business-android.sh` 都没有被 Makefile 或 `package.json` 引用；`voip-native/package-business-qa-android.sh` 只是转发到 `build_tester_release_apk.sh`。
+3. **两端 tester 的环境策略不同。** Android 把默认服务地址改写为测试地址；iOS 不改。`package-ios.sh` 里那些 `NUWAX_IOS_QA_PROJECT` 分支属于另一套做法：把源码复制到 `out/` 再改地址。仓库里没有入口会打开它，`make ios-tester` 还会先把这个变量 `unset`。
+4. **`scripts/ios-tester/` 不是本分支 `make ios-tester` 的入口。** 它是 `feat-2026.11.24` 在缺少 iOS tester 打包脚本时的兜底实现，那条分支线上没有 `scripts/voip-native/`。它用 XcodeGen 另建 `NuwaxIOSTester` 工程，产物在 `out/ios-tester/packages/`。本分支固定走 `scripts/packaging/ios/package-ios-tester.sh`，产物在 `out/ios-packages/`。
+5. **iOS 有两代宿主工程生成方式。** 真机基座和 tester 用 `scripts/packaging/ios/prepare-ios.py`，在 `out/` 下新建隔离工程；模拟器基座用 `scripts/ios-esp/` 的旧脚本，直接修改 SDK 自带的 Demo 工程。真机包和模拟器包本来就是两个东西，不能混用。
+6. **有两个脚本已经不在入口上。** `scripts/packaging/android/build_device_base.sh`（出包并 adb 安装的早期版本）和 `scripts/ios-esp/package_device_base.sh`（旧一代真机基座）没有被 Makefile 或 `package.json` 引用。
 7. **`pnpm uni:build` 不经过 CLI，也不出安装包。** `scripts/run-uni-build.sh` 直接用 HBuilderX 自带的 node 启动内置的 vite 编译器，只做编译检查，日志在 `/tmp/uni-app-build.log`。脚本开头和结尾都会执行 `pkill -f "uni.js -p app"`，HBuilderX 正在运行调试时不要跑它。
-8. **离线 SDK 分两处放。** Android 和 iOS 模拟器用的 SDK 在仓外，每个分支、每个 checkout 有自己的根目录，路径是 `nuwax-mobile-offline-sdk/projects/<分支>-<哈希>/<版本>/`。首次运行按需下载：Android 的 5.34 先从 S3 拉取；SDK 未解压时由 `setup_sdk.sh` 解压归档，没有归档就从 DCloud 官方地址下载。iOS 真机基座和 tester 不用这份，`fetch-ios-sdk.sh` 把 5.34 SDK 下载到仓库的 `out/voip-native-work/ios-sdk/`。
-9. **iOS 的打包脚本在 `scripts/voip-native/` 下，但打的是完整 App，不是 VoIP 专用。** `make ios-tester` 和 `make base-ios-device` 用的 `package-business-ios.sh`、`device/prepare-ios.py` 会把 `uni_modules` 下所有 iOS 插件都做成 framework 打进去，目录名和 `VoipBusiness` 工程名只是历史叫法。Android 的通用打包脚本同理，放在 `scripts/android-esp/` 下。
+8. **离线 SDK 分两处放。** Android 和 iOS 模拟器用的 SDK 在仓外，每个分支、每个 checkout 有自己的根目录，路径是 `nuwax-mobile-offline-sdk/projects/<分支>-<哈希>/<版本>/`。首次运行按需下载：Android 的 5.34 先从 S3 拉取；SDK 未解压时由 `setup_sdk.sh` 解压归档，没有归档就从 DCloud 官方地址下载。iOS 真机基座和 tester 不用这份，`fetch-ios-sdk.sh` 把 5.34 SDK 下载到仓库的 `out/ios-sdk/`。
+9. **打完整 App 的本地打包脚本在 `scripts/packaging/` 下，和 VoIP 专用脚本是两拨。** `make ios-tester` 和 `make base-ios-device` 用的 `package-ios.sh`、`prepare-ios.py` 会把 `uni_modules` 下所有 iOS 插件都做成 framework 打进去；索引见 [scripts/packaging/README.md](../../scripts/packaging/README.md)。`scripts/voip-native/` 里只剩 VoIP、会议专用的脚本，外加 Android 打包会调用的宿主配置钩子。iOS 的产物目录是 `out/ios-host*`、`out/ios-packages/` 和 `out/ios-sdk/`，宿主工程名是 `NuwaxApp`，两个环境变量是 `NUWAX_IOS_FULL_APP_HOST` 和 `NUWAX_IOS_PUSH_PROVIDER`；改名前的 `NUWAX_VOIP_BUSINESS_HOST`、`NUWAX_IOS_VOIP_PUSH_PROVIDER` 仍然可用。
 
 ## 8. 开关速查
 
@@ -252,6 +254,7 @@ HBuilderX、导出资源、离线 SDK 三者的版本必须一致，脚本在三
 | `NUWAX_ENABLE_R8=1` | Android 开启 R8 裁剪，风险高，需真机全量回归 | 关 |
 | `NUWAX_IOS_STANDALONE=1` | iOS 出独立运行包，`ipatype=2`，无 DebugServe | `ios-tester` 固定 1 |
 | `NUWAX_IOS_FORMAL=1` | iOS 出 App Store 正式包 | 关，没有 make 目标 |
+| `NUWAX_IOS_PUSH_PROVIDER` | iOS 推送通道，`apns` 或 `unipush`；旧名 `NUWAX_IOS_VOIP_PUSH_PROVIDER` 仍可用 | `package-ios.sh` 里是 `unipush`，直接调 `ios_push_config.py` 时是 `apns` |
 | `NUWAX_IOS_HX_DEV_NATIVE=1` | iOS 调试基座改用 HBuilderX 开发编译产物做宿主，见 [voip-business-integration.md](voip-business-integration.md) | 关 |
 | `TARGETS=android,ios-device,ios-simulator` | `base-all`、`base-ship` 只打部分平台 | all |
 | `SKIP_PUBLISH=1`、`NUWAX_BASE_VERSION` | `base-ship` 是否上传 S3，以及基座版本 | 未命中分支映射时必须显式给版本 |

@@ -3,10 +3,10 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ROOT_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
+ROOT_DIR="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 
-# shellcheck source=../local-base-env.sh
-source "$SCRIPT_DIR/../local-base-env.sh"
+# shellcheck source=../../local-base-env.sh
+source "$SCRIPT_DIR/../../local-base-env.sh"
 # shellcheck source=ensure_env.sh
 source "$SCRIPT_DIR/ensure_env.sh"
 
@@ -120,7 +120,7 @@ if [[ "$SKIP_APP_RESOURCE" == "1" ]]; then
 else
   pgrep -xq HBuilderX 2>/dev/null || fail "请先启动 HBuilderX 并导入本项目"
   echo "==== 1) 生成生产 appResource ===="
-  bash "$SCRIPT_DIR/../hx-cli.sh" publish app \
+  bash "$SCRIPT_DIR/../../hx-cli.sh" publish app \
     --platform APP \
     --type appResource \
     --project "$ROOT_DIR"

@@ -55,8 +55,8 @@
           <view class="span__cols">
             <view v-for="(line, index) in hourLines" :key="index" class="span__line" :style="line.topStyle"></view>
             <view v-for="(col, index) in columns" :key="index" class="span__col">
-              <view v-for="(block, blockIndex) in col.blocks" :key="blockIndex" class="span__block" :style="block.boxStyle" @click="onOpen(block.id)">
-                <text class="span__block-title" :lines="1">{{ block.title }}</text>
+              <view v-for="(block, blockIndex) in col.blocks" :key="blockIndex" :class="block.more ? 'span__block span__block--more' : 'span__block'" :style="block.boxStyle" @click="onOpen(block.id)">
+                <text :class="block.more ? 'span__block-title span__block-title--more' : 'span__block-title'" :lines="1">{{ block.title }}</text>
                 <text v-if="block.showTime" class="span__block-time" :lines="1">{{ block.time }}</text>
               </view>
             </view>
@@ -64,14 +64,46 @@
         </view>
       </scroll-view>
     </view>
+
+    <!-- 同一时段日程超过可见泳道数：点「+N」弹出该时段完整列表 -->
+    <uni-modal-popup
+      ref="overflowPopupRef"
+      position="bottom"
+      height="60%"
+      :title="overflowTitle"
+      :show-header="true"
+      :show-close-btn="true"
+      :body-scroll="true"
+      :mask-click="true"
+      :round="true"
+      :z-index="2000"
+      :lazy-mount="true"
+    >
+      <view class="ov">
+        <view
+          v-for="(row, index) in overflowRows"
+          :key="row.id"
+          class="ov__row"
+          :class="index == overflowRows.length - 1 ? 'ov__row--last' : ''"
+          @click="onOverflowRowTap(row)"
+        >
+          <view class="ov__bar" :style="'background-color:' + row.solid"></view>
+          <view class="ov__main">
+            <text class="ov__title" :lines="1">{{ row.title }}</text>
+            <text v-if="row.time.length > 0" class="ov__time" :lines="1">{{ row.time }}</text>
+          </view>
+        </view>
+      </view>
+    </uni-modal-popup>
   </view>
 </template>
 
 <script setup lang="uts">
-  import { ref, watch } from "vue";
+  import { ref, watch, type ComponentPublicInstance } from "vue";
   import { emptyI18nParams, t as translateFn } from "@/utils/i18n";
   import { ScheduleItem, dayHead, gmtLabel, pad2, shiftDate, toIso, weekSpan, weekSunday } from "@/utils/scheduleBoard";
   import { fetchMyScheduleItems, scheduleItemsOnDate } from "@/utils/scheduleRemote";
+  import UniModalPopup from "@/components/uni-modal-popup/uni-modal-popup.uvue";
 
   const t = (key: string): string => translateFn(key, emptyI18nParams(), "");
   const HOUR_H = 52;
@@ -88,7 +120,35 @@
     title: string = "";
     time: string = "";
     showTime: boolean = true;
+    /** 同簇溢出摘要块（「+N」）：用淡绿底 + 深绿字，区别于普通日程色块。 */
+    more: boolean = false;
     boxStyle: string = "";
+  }
+
+  /** 排布中间态：同一时段多日程按「泳道」并排，避免绝对定位互相盖住。 */
+  class GridEvent {
+    id: string = "";
+    title: string = "";
+    time: string = "";
+    showTime: boolean = true;
+    solid: string = "";
+    startMin: number = 0;
+    endMin: number = 0;
+    lane: number = 0;
+    lanes: number = 1;
+  }
+
+  /** 时段内日程过多时的溢出列表行（点「+N」后弹出的列表）。 */
+  class OverflowRow {
+    id: string = "";
+    title: string = "";
+    time: string = "";
+    solid: string = "";
+  }
+
+  class OverflowGroup {
+    title: string = "";
+    rows: OverflowRow[] = [];
   }
 
   class WeekCol {
@@ -144,13 +204,21 @@
   const gmtText = ref<string>(gmtLabel());
   const columns = ref<WeekCol[]>([]);
   const scrollTop = ref<number>(8 * HOUR_H);
+  /** 同簇日程超过可见泳道数时，超出的日程收进「+N」，点击按 key 取回列表。 */
+  const overflowGroups = new Map<string, OverflowGroup>();
+  const overflowPopupRef = ref<any | null>(null);
+  const overflowTitle = ref<string>("");
+  const overflowRows = ref<OverflowRow[]>([]);
+  /** 时间轴最多并排几条泳道：周视图列窄只放 2 条，日视图宽一些放 3 条。 */
+  const WEEK_MAX_LANES = 2;
+  const DAY_MAX_LANES = 3;
 
   function isSameToday(year: number, month: number, day: number): boolean {
     const today = new Date();
     return year == today.getFullYear() && month == today.getMonth() + 1 && day == today.getDate();
   }
 
-  function buildColumn(year: number, month: number, day: number, loaded: ScheduleItem[], anchorIso: string): WeekCol {
+  function buildColumn(year: number, month: number, day: number, loaded: ScheduleItem[], anchorIso: string, maxLanes: number): WeekCol {
     const col = new WeekCol();
     col.chips = [] as Chip[];
     col.blocks = [] as GridBlock[];
@@ -159,6 +227,7 @@
     col.dayText = "" + day;
     col.anchor = col.iso == anchorIso;
     const items = scheduleItemsOnDate(loaded, col.iso);
+    const events: GridEvent[] = [] as GridEvent[];
     for (let i = 0; i < items.length; i++) {
       const item = items[i];
       if (item.allDay) {
@@ -169,17 +238,144 @@
         chip.inkStyle = "color:" + item.ink;
         col.chips.push(chip);
       } else {
+        const ev = new GridEvent();
+        ev.id = item.id;
+        ev.title = item.title;
+        ev.time = item.timeRange;
+        ev.showTime = ev.time.length > 0;
+        ev.solid = item.solid;
+        ev.startMin = item.startMin;
+        ev.endMin = item.endMin;
+        events.push(ev);
+      }
+    }
+    // 时间轴泳道排布：按开始（再按结束）升序；同簇（互相有重叠）的日程均分列宽，
+    // 互不重叠的事件可复用同一泳道，避免同一时段的日程互相遮挡。
+    events.sort((a: GridEvent, b: GridEvent): number => {
+      if (a.startMin != b.startMin) return a.startMin - b.startMin;
+      return a.endMin - b.endMin;
+    });
+    let laneEnds: number[] = [] as number[];
+    let clusterStart = 0;
+    const clusterStarts: number[] = [] as number[];
+    const clusterEnds: number[] = [] as number[];
+    for (let i = 0; i < events.length; i++) {
+      const ev = events[i];
+      let clusterMaxEnd = 0;
+      for (let l = 0; l < laneEnds.length; l++) {
+        if (laneEnds[l] > clusterMaxEnd) clusterMaxEnd = laneEnds[l];
+      }
+      // 与当前簇内所有事件都不相交 → 上一簇收尾，开新簇
+      if (laneEnds.length > 0 && ev.startMin >= clusterMaxEnd) {
+        for (let j = clusterStart; j < i; j++) {
+          events[j].lanes = laneEnds.length;
+        }
+        clusterStarts.push(clusterStart);
+        clusterEnds.push(i);
+        laneEnds = [] as number[];
+        clusterStart = i;
+      }
+      let lane = -1;
+      for (let l = 0; l < laneEnds.length; l++) {
+        if (laneEnds[l] <= ev.startMin) {
+          lane = l;
+          break;
+        }
+      }
+      if (lane < 0) {
+        lane = laneEnds.length;
+        laneEnds.push(ev.endMin);
+      } else {
+        laneEnds[lane] = ev.endMin;
+      }
+      ev.lane = lane;
+    }
+    for (let j = clusterStart; j < events.length; j++) {
+      events[j].lanes = laneEnds.length;
+    }
+    if (events.length > 0) {
+      clusterStarts.push(clusterStart);
+      clusterEnds.push(events.length);
+    }
+    // 生成块：同簇超过可见泳道数的部分收进「+N」，点击弹出该时段完整列表。
+    const groupTitle = dayHead(month, day, col.weekday);
+    for (let c = 0; c < clusterStarts.length; c++) {
+      const sIdx = clusterStarts[c];
+      const eIdx = clusterEnds[c];
+      if (sIdx >= eIdx) {
+        continue;
+      }
+      const clusterLanes = events[sIdx].lanes > 0 ? events[sIdx].lanes : 1;
+      const capped = clusterLanes > maxLanes;
+      const lanes = capped ? maxLanes : clusterLanes;
+      const lanePct = 100 / lanes;
+      // 留一点左右间隙：单列几乎占满（原 left/right 2px 的等比近似），多列均分
+      const gapPct = lanes > 1 ? 1.2 : 0.8;
+      if (capped) {
+        const rows: OverflowRow[] = [] as OverflowRow[];
+        let minStart = -1;
+        let maxEnd = 0;
+        for (let j = sIdx; j < eIdx; j++) {
+          const ev = events[j];
+          if (ev.lane < maxLanes - 1) {
+            continue; // 占用可见泳道的日程不并入溢出
+          }
+          const row = new OverflowRow();
+          row.id = ev.id;
+          row.title = ev.title;
+          row.time = ev.time;
+          row.solid = ev.solid;
+          rows.push(row);
+          if (minStart < 0 || ev.startMin < minStart) {
+            minStart = ev.startMin;
+          }
+          if (ev.endMin > maxEnd) {
+            maxEnd = ev.endMin;
+          }
+        }
+        if (rows.length > 0) {
+          const key = col.iso + "|" + c;
+          const group = new OverflowGroup();
+          group.title = groupTitle;
+          group.rows = rows;
+          overflowGroups.set(key, group);
+          const summary = new GridBlock();
+          summary.id = "ov|" + key;
+          summary.title = "+" + rows.length;
+          summary.time = "";
+          summary.showTime = false;
+          summary.more = true;
+          const summaryTop = Math.floor((minStart * HOUR_H) / 60);
+          let summaryHeight = Math.floor(((maxEnd - minStart) * HOUR_H) / 60);
+          if (summaryHeight < 1) {
+            summaryHeight = 1;
+          }
+          const summaryLeft = (lanes - 1) * lanePct + gapPct / 2;
+          const summaryWidth = lanePct - gapPct;
+          summary.boxStyle = "left:" + summaryLeft + "%;width:" + summaryWidth + "%;top:" + summaryTop +
+            "px;height:" + summaryHeight + "px;background-color:#E6F4EA";
+          col.blocks.push(summary);
+        }
+      }
+      for (let j = sIdx; j < eIdx; j++) {
+        const ev = events[j];
+        if (capped && ev.lane >= maxLanes - 1) {
+          continue; // 已并入溢出列表
+        }
         const block = new GridBlock();
-        block.id = item.id;
-        block.title = item.title;
-        block.time = item.timeRange;
-        const top = Math.floor((item.startMin * HOUR_H) / 60);
-        let height = Math.floor(((item.endMin - item.startMin) * HOUR_H) / 60);
+        block.id = ev.id;
+        block.title = ev.title;
+        block.time = ev.time;
+        block.showTime = ev.showTime;
+        const top = Math.floor((ev.startMin * HOUR_H) / 60);
+        let height = Math.floor(((ev.endMin - ev.startMin) * HOUR_H) / 60);
         if (height < 1) {
           height = 1;
         }
-        block.showTime = block.time.length > 0;
-        block.boxStyle = "top:" + top + "px;height:" + height + "px;background-color:" + item.solid;
+        const leftPct = ev.lane * lanePct + gapPct / 2;
+        const widthPct = lanePct - gapPct;
+        block.boxStyle = "left:" + leftPct + "%;width:" + widthPct + "%;top:" + top +
+          "px;height:" + height + "px;background-color:" + ev.solid;
         col.blocks.push(block);
       }
     }
@@ -199,6 +395,9 @@
     gridLoadToken = gridLoadToken + 1;
     const token = gridLoadToken;
     const single = props.single == true;
+    // 每轮重建刷新溢出分组（块里的 key 始终指向本轮数据）
+    overflowGroups.clear();
+    const maxLanes = single ? DAY_MAX_LANES : WEEK_MAX_LANES;
     let beginIso = toIso(year, month, day);
     let endIso = beginIso;
     const sunday = weekSunday(year, month, day);
@@ -226,7 +425,7 @@
     const cols: WeekCol[] = [];
     let containsToday = false;
     if (single) {
-      cols.push(buildColumn(year, month, day, loaded, anchorIso));
+      cols.push(buildColumn(year, month, day, loaded, anchorIso, maxLanes));
       containsToday = isSameToday(year, month, day);
     } else {
       for (let i = 0; i < 7; i++) {
@@ -234,7 +433,7 @@
         if (isSameToday(date[0], date[1], date[2])) {
           containsToday = true;
         }
-        cols.push(buildColumn(date[0], date[1], date[2], loaded, anchorIso));
+        cols.push(buildColumn(date[0], date[1], date[2], loaded, anchorIso, maxLanes));
       }
     }
     columns.value = cols;
@@ -264,7 +463,37 @@
     emit("pick", col.iso);
   }
 
+  function openOverflowPopup(): void {
+    const proxy = overflowPopupRef.value as ComponentPublicInstance | null;
+    if (proxy != null) {
+      proxy.$callMethod("open");
+    }
+  }
+
+  function closeOverflowPopup(): void {
+    const proxy = overflowPopupRef.value as ComponentPublicInstance | null;
+    if (proxy != null) {
+      proxy.$callMethod("close");
+    }
+  }
+
+  function onOverflowRowTap(row: OverflowRow): void {
+    closeOverflowPopup();
+    emit("open", row.id);
+  }
+
   function onOpen(id: string): void {
+    // 「+N」摘要块：打开该时段完整列表，而不是当月程详情
+    if (id.startsWith("ov|")) {
+      const key = id.substring(3);
+      const group = overflowGroups.get(key);
+      if (group != null) {
+        overflowTitle.value = group.title;
+        overflowRows.value = group.rows;
+        openOverflowPopup();
+      }
+      return;
+    }
     emit("open", id);
   }
 
@@ -516,8 +745,6 @@
 
   .span__block {
     position: absolute;
-    left: 2px;
-    right: 2px;
     border-radius: 4px;
     padding: 2px 3px;
     overflow: hidden;
@@ -543,8 +770,60 @@
     line-height: 12px;
   }
 
+  /* 「+N」溢出摘要：淡绿底（行内 style）配深绿字 */
+  .span__block-title--more {
+    color: #2e7d32;
+  }
+
   .span__block-time {
     font-size: 9px;
     line-height: 11px;
+  }
+
+  /* 「+N」溢出色块弹出列表 */
+  .ov {
+    padding: 4px 16px 20px;
+  }
+
+  .ov__row {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    padding: 12px 0;
+    border-bottom: 1px solid #f2f2f4;
+  }
+
+  .ov__row--last {
+    border-bottom-width: 0;
+  }
+
+  .ov__bar {
+    width: 3px;
+    height: 30px;
+    border-radius: 2px;
+    margin-right: 10px;
+    flex-shrink: 0;
+  }
+
+  .ov__main {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .ov__title {
+    width: 100%;
+    font-size: 15px;
+    line-height: 20px;
+    color: #141416;
+  }
+
+  .ov__time {
+    width: 100%;
+    margin-top: 2px;
+    font-size: 12px;
+    line-height: 17px;
+    color: #8f959e;
   }
 </style>

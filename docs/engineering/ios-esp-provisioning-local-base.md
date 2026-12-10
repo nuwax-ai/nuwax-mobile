@@ -15,7 +15,7 @@
 
 | 官方要求 | 本仓实现 | 状态 |
 |---------|---------|------|
-| SDK 5.15 与 HX 同版本 | `UniAppX-iOS@5.15`，`uniRuntimeVersion=5.15` | 已对齐 |
+| SDK 与 HX 同版本（本表按 5.15 对齐；现行版本见 `custom-base.lock.json` 的 `sdkVersion`，当前 5.34） | `UniAppX-iOS@5.15`，`uniRuntimeVersion=5.15` | 已对齐 |
 | ExtAPI 按模块 Embed | TemporarySample → `SDK/Libs/DCloudUTSExtAPI.xcframework`；`setup_extapi.sh` + manifest 校验 | 已对齐（使用 SDK 预置完整 ExtAPI，而非从零手搓源码） |
 | UTS 插件 Framework 工程 | `unimoduleNuwaxEspProvisioning`：UTSOC / uts-config / Dynamic / `-ObjC` / Verifier NO | 已对齐 |
 | `dependencies-pods: ESPProvision` | 插件 `config.json` 保留（云打包）；本地用**同源码编译**的 framework（见下「Distribution 坑」） | 结果对齐 |
@@ -46,7 +46,7 @@ source scripts/local-base-env.sh      # 自动派生 UNIAPPX_SDK_ROOT / IOS_ESP_
 - 权威空模板：`$NUWAX_SIGNING_HOME/local-secrets.env.example`（`cp` 为 `local-secrets.env` 后填写）
 - 业务仓同步空模板：`scripts/local-secrets.env.example`（字段对齐，勿填真实值推远程）
 
-> ⚠️ SDK 路径已迁移到 `$NUWAX_OFFLINE_SDK_HOME/sdk/ios/5.15/...`，**旧的 `/Users/.../UniAppX-iOS-5.15` 已作废**。
+> ⚠️ SDK 路径已迁移到 `$NUWAX_OFFLINE_SDK_HOME/sdk/ios/<版本>/...`，**旧的 `/Users/.../UniAppX-iOS-5.15` 已作废**。
 
 - Xcode **26.3 / Swift 6.2.4**（与 `DCloudUniappRuntime` 匹配）  
 - bundle `com.nuwax.app`；离线 AppKey / Team / Profile UUID 见 `$NUWAX_SIGNING_HOME/local-secrets.env`

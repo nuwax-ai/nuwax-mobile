@@ -11,6 +11,8 @@ const entries = [backupEntry, latestEntry] as const;
 const { prepareVoip } = createRequire(latestEntry)('./voip');
 // Golden send arguments/responses captured from merged feat-2026.11 baseline 32882b4 before the local VoIP patch.
 const ordinaryFixtures = JSON.parse(readFileSync(resolve(import.meta.dirname, 'fixtures/push-send-ordinary.json'), 'utf8'));
+// 夹具里的长标题经小米模板补上固定片段后的样子；备份版本没有这段改写。
+const templatedFixtureTitle = '标题标题标题标题标题标… 发来一条消息';
 const now = 1_793_000_000_000;
 const locator = { type: 'voip', convId: '245475557381246976', msgId: '9223372036854775807' };
 const senderAvatar = '/api/user/avatar/10001/profile-hash';
@@ -39,9 +41,9 @@ function stripXiaomiEcho(result: any) {
 /** 读取本次下发的小米渠道参数。 */
 function xiaomiOptions(args: any) { return args?.options?.android?.XM; }
 
+// android-xiaomi has a UniPush strategy like vivo, so it is delivered natively and is not listed here.
 const notificationOnlyTransports = [
   ['android-honor', 'ho'],
-  ['android-xiaomi', 'xm'],
   ['android-oppo', 'op'],
   ['android-oppo-global', 'opg'],
   ['android-meizu', 'mz'],
@@ -63,6 +65,18 @@ function load(entry = latestEntry, env: Record<string, string> = {}) {
     call: (body: any, sign = 'fixture-only-sign', header = 'x-push-sign') => module.exports.main(
       { headers: { [header]: sign }, body: JSON.stringify(body) },
       { SPACEINFO: { spaceId: 'env-00jy6ydc5dxi' } }) };
+}
+
+/**
+ * 华为透传只够在线投递；App 被杀后靠紧随其后的一条 60 秒通知展示并响铃。
+ * 断言这条通知的固定形态并返回它的发送参数。
+ */
+function huaweiRingNotice(send: ReturnType<typeof load>['send'], cid: string) {
+  const args = send.mock.calls.map(([args]: [any]) => args).find((args) => args.push_clientid?.[0] === cid);
+  expect(args).toMatchObject({ push_clientid: [cid], force_notification: false, settings: { ttl: 60_000 } });
+  expect(args).not.toHaveProperty('callRoute');
+  expect(args.payload.delivery).toBe('android-native');
+  return args;
 }
 
 describe('native call delivery', () => {
@@ -133,14 +147,18 @@ describe('native call delivery', () => {
     expect(send.mock.calls[2][0].request_id).not.toBe(args.request_id);
   });
 
-  it('sends Huawei Android pure transmission for a verified route', async () => {
+  it('sends Huawei Android transmission followed by one ring notice for a verified route', async () => {
     const transport = 'android-huawei';
     const body = makeBody();
     const invitation = { ...body, payload: { ...body.payload, senderAvatar }, callRoute: { cid, platform: 'android', transport }, settings: { ttl: 2000 }, options: { ios: { type: 'voip' } } };
 
     const { call, send, request, manager } = load();
     expect((await call(invitation)).errCode).toBe(0);
-    expect(send).not.toHaveBeenCalled();
+    expect(huaweiRingNotice(send, cid)).toMatchObject({
+      title: 'Nuwax 邀请你通话', content: 'call，点击接听',
+      payload: { ...body.payload, delivery: 'android-native', senderAvatar },
+    });
+    expect(send).toHaveBeenCalledOnce();
     const args = request.mock.calls[0][0];
     expect(args).toMatchObject({
       method: 'POST', module: '/push/single/cid',
@@ -152,7 +170,7 @@ describe('native call delivery', () => {
 
     Object.assign(manager, { request: undefined });
     expect(await call(invitation)).toMatchObject({ errCode: 503, errMsg: 'UniPush transmission adapter unavailable' });
-    expect(send).not.toHaveBeenCalled();
+    expect(send).toHaveBeenCalledOnce();
   });
 
   it('sends a capability-gated Android Getui transmission without a vendor strategy', async () => {
@@ -234,6 +252,28 @@ describe('native call delivery', () => {
     expect(send.mock.calls[0][0].payload).not.toHaveProperty('delivery');
     expect(send.mock.calls[0][0].settings).not.toHaveProperty('strategy');
     expect(request).not.toHaveBeenCalled();
+  });
+
+  it('delivers an explicit android-xiaomi route natively with the Xiaomi call template', async () => {
+    const { call, send, request } = load();
+    const body = makeBody();
+    const result = await call({ ...body, push_clientid: [cid], callRoute: { cid, platform: 'android', transport: 'android-xiaomi' } });
+    expect(result.errCode).toBe(0);
+    expect(request).not.toHaveBeenCalled();
+    expect(send).toHaveBeenCalledOnce();
+    const args = send.mock.calls[0][0];
+    expect(args).toMatchObject({
+      push_clientid: [cid], force_notification: false,
+      settings: { ttl: 5000, strategy: { xm: 2 } },
+      title: 'Nuwax 邀请你通话', content: 'call，点击接听',
+      payload: { ...body.payload, delivery: 'android-native' },
+      options: { android: { XM: {
+        '/extra.channel_id': '167958', '/extra.template_id': 'P29266',
+        '/extra.template_param': JSON.stringify({ caller: 'Nuwax' }),
+      } } },
+    });
+    expect(args).not.toHaveProperty('category');
+    expect(result.data).toEqual({ requestId: args.request_id, tasks: [] });
   });
 
   it('rejects a notification-only route for a different target and skips expired invitations', async () => {
@@ -526,11 +566,15 @@ describe('meeting ringing delivery', () => {
     expect(args.category).toEqual({ harmony: 'VOIP', huawei: 'VOIP' });
     expect(args).not.toHaveProperty('settings');
     expect(stripXiaomi(args.options)).toEqual({
+      android: { HW: {
+        '/message/android/notification/channel_id': 'nuwax-voip-incoming-v2',
+        '/message/android/notification/category': 'VOIP',
+      } },
       ios: { aps: { alert: { title: args.title, body: args.content }, sound: 'nuwax_voip_ring.caf' } },
     });
   });
 
-  it('rings through the iOS VoIP route without adding the Android call channel', async () => {
+  it('rings a meeting through the iOS VoIP route and keeps the incoming-call channel options', async () => {
     const cid = 'fixture-target-cid';
     const { call, send } = load(latestEntry, { ...ringEnv, NUWAX_VOIP_IOS_APNS_ENVIRONMENT: 'development' });
     const result = await call({
@@ -543,7 +587,7 @@ describe('meeting ringing delivery', () => {
     expect(args.settings).toMatchObject({ ttl: 5000, strategy: { ios: 2 } });
     expect(args.category).toEqual({ harmony: 'VOIP', huawei: 'VOIP' });
     expect(args.options.ios.type).toBe('voip');
-    expect(args.options).not.toHaveProperty('android');
+    expect(args.options.android).toEqual({ HW: { '/message/android/notification/channel_id': 'nuwax-voip-incoming-v2' } });
     const pushed = JSON.parse(args.options.ios.payload);
     expect(pushed).toMatchObject({ type: 'voip', scene: 'meeting', callId: 'mi-ring', calleeId: '10002',
       inviteId: 'mi-ring', roomName: '123456789', title: '周会', mediaType: 'video', displayName: '张三', senderAvatar });
@@ -682,7 +726,8 @@ describe('meeting ringing delivery', () => {
     expect(JSON.parse(requestData.push_message.transmission).payload).toMatchObject({
       type: 'voip', scene: 'meeting', calleeId: '10002', delivery: 'android-native', senderAvatar,
     });
-    expect(send).not.toHaveBeenCalled();
+    huaweiRingNotice(send, cid);
+    expect(send).toHaveBeenCalledOnce();
     expect(database).not.toHaveBeenCalled();
   });
 
@@ -771,7 +816,7 @@ describe('VoIP CID validation without a route lookup', () => {
     expect(database).not.toHaveBeenCalled();
   });
 
-  it('reports an explicit native route provider error without sending a duplicate notification', async () => {
+  it('reports an explicit native route provider error without falling back to a second notification', async () => {
     const cid = 'fixture-target-cid';
     const { call, send, request, database } = load(latestEntry, { NUWAX_VOIP_ANDROID_TRANSPORTS: 'android-huawei' });
     request.mockResolvedValueOnce({ errCode: 20001 });
@@ -780,7 +825,8 @@ describe('VoIP CID validation without a route lookup', () => {
       callRoute: { cid, platform: 'android', transport: 'android-huawei' },
     })).errCode).toBe(20001);
     expect(request).toHaveBeenCalledOnce();
-    expect(send).not.toHaveBeenCalled();
+    huaweiRingNotice(send, cid);
+    expect(send).toHaveBeenCalledOnce();
     expect(database).not.toHaveBeenCalled();
   });
 });
@@ -807,6 +853,29 @@ describe('automatic vendor route resolution', () => {
     expect(JSON.parse(routeLog)).toMatchObject({ brand, transport });
     expect(result.data.results).toEqual([{ delivery: 'notification', errCode: 0, cids: [cid] }]);
     expect(send).toHaveBeenCalledOnce();
+    expect(request).not.toHaveBeenCalled();
+  });
+
+  it('resolves android-xiaomi from the registry and delivers it natively with the call template', async () => {
+    const cid = 'xiaomi-registry-cid';
+    const { call, send, request, log } = withRegistry(load(), {
+      [cid]: { device_token: 'vendor-token', brand: 'XM', phone_type: 1 },
+    });
+    const result = await call(makeCall(cid));
+    const [, routeLog] = log.mock.calls.find(([event]) => event === '[push-send] call route auto')!;
+    expect(JSON.parse(routeLog)).toMatchObject({ brand: 'xm', transport: 'android-xiaomi' });
+    expect(result.data.results).toMatchObject([{ cid, transport: 'android-xiaomi', delivery: 'native', errCode: 0 }]);
+    expect(send).toHaveBeenCalledOnce();
+    expect(send.mock.calls[0][0]).toMatchObject({
+      push_clientid: [cid], force_notification: false,
+      settings: { ttl: 5000, strategy: { xm: 2 } },
+      title: '张三 邀请你通话', content: '邀请你通话，点击接听',
+      payload: { callId: 'auto-route-call', delivery: 'android-native' },
+      options: { android: { XM: {
+        '/extra.channel_id': '167958', '/extra.template_id': 'P29266',
+        '/extra.template_param': JSON.stringify({ caller: '张三' }),
+      } } },
+    });
     expect(request).not.toHaveBeenCalled();
   });
 
@@ -862,7 +931,8 @@ describe('automatic vendor route resolution', () => {
     expect(JSON.parse(requestData.push_message.transmission).payload).toMatchObject({
       delivery: 'android-native', callId: 'auto-route-call',
     });
-    expect(send).not.toHaveBeenCalled();
+    huaweiRingNotice(send, cid);
+    expect(send).toHaveBeenCalledOnce();
   });
 
   it('normalizes the IM single-cid array before the native route consistency check', async () => {
@@ -881,7 +951,8 @@ describe('automatic vendor route resolution', () => {
     expect(JSON.parse(requestData.push_message.transmission).payload).toMatchObject({
       delivery: 'android-native', callId: 'auto-route-call',
     });
-    expect(send).not.toHaveBeenCalled();
+    huaweiRingNotice(send, cid);
+    expect(send).toHaveBeenCalledOnce();
   });
 
   it('routes by brand even when the registry phone model is empty', async () => {
@@ -892,7 +963,8 @@ describe('automatic vendor route resolution', () => {
     });
     expect((await call(makeCall(cid))).errCode).toBe(0);
     expect(request).toHaveBeenCalledOnce();
-    expect(send).not.toHaveBeenCalled();
+    huaweiRingNotice(send, cid);
+    expect(send).toHaveBeenCalledOnce();
     const [{ requestData }] = request.mock.calls[0];
     expect(JSON.parse(requestData.push_message.transmission).payload).toMatchObject({ delivery: 'android-native' });
   });
@@ -969,8 +1041,9 @@ describe('automatic vendor route resolution', () => {
     });
 
     expect(request).toHaveBeenCalledOnce();
-    expect(send).not.toHaveBeenCalled();
     expect(request.mock.calls[0][0].requestData.settings.strategy).toEqual({ hw: 2 });
+    huaweiRingNotice(send, cid);
+    expect(send).toHaveBeenCalledOnce();
   });
 
   it('never blocks delivery when the registry lookup fails', async () => {
@@ -991,8 +1064,12 @@ describe('automatic vendor route resolution', () => {
     expect(result.errCode).toBe(0);
     expect(manager.getClientDetailByCid).toHaveBeenCalledTimes(2);
     expect(request).toHaveBeenCalledOnce();
-    expect(send).toHaveBeenCalledOnce();
-    expect(send.mock.calls[0][0].push_clientid).toEqual(['fanout-b']);
+    // fanout-a takes the Huawei transmission plus its ring notice; fanout-b has no vendor route.
+    huaweiRingNotice(send, 'fanout-a');
+    expect(send).toHaveBeenCalledTimes(2);
+    const fallback = send.mock.calls[1][0];
+    expect(fallback.push_clientid).toEqual(['fanout-b']);
+    expect(fallback.payload).not.toHaveProperty('delivery');
     expect(result.data.results).toMatchObject([
       { cid: 'fanout-a', delivery: 'native' },
       { delivery: 'notification', cids: ['fanout-b'] },
@@ -1013,24 +1090,31 @@ describe('automatic vendor route resolution', () => {
   });
 });
 
+/** 实际发给个推的参数（JSON 深拷贝，剥掉本次新增的 XM），用于与备份版本或夹具逐项对账。 */
+function sentArgs({ send }: ReturnType<typeof load>) {
+  return send.mock.calls.map(([args]: [any]) => {
+    const copy = JSON.parse(JSON.stringify(args));
+    const options = stripXiaomi(copy.options);
+    if (options === undefined) delete copy.options; else copy.options = options;
+    return copy;
+  });
+}
+
 describe('ordinary production notifications remain compatible', () => {
   it.each(ordinaryFixtures)('matches the rollback backup and expected output: $label', async fixture => {
     for (const entry of entries) {
       const { call, send } = load(entry);
       expect(stripXiaomiEcho(await call(fixture.body))).toEqual(fixture.result);
-      expect(send.mock.calls.map(([args]) => {
-        const copy = JSON.parse(JSON.stringify(args));
-        const options = stripXiaomi(copy.options);
-        if (options === undefined) delete copy.options; else copy.options = options;
-        return copy;
-      })).toEqual(fixture.calls);
+      const title = entry === latestEntry ? templatedFixtureTitle : fixture.calls[0].title;
+      expect(sentArgs({ send })).toEqual(fixture.calls.map((call: any) => ({ ...call, title })));
     }
   });
   it('preserves ordinary and legacy meeting behavior, including signature and provider errors', async () => {
-    for (const payload of [
-      { type: 'message', convId: '123' },
-      { type: 'meeting_invite', convId: '123', msgId: '456', inviteId: 'existing-meeting', roomName: '123456789', silent: true },
-    ]) {
+    for (const [payload, templated] of [
+      [{ type: 'message', convId: '123' }, { title: 'Nuwax 发来一条消息', content: 'fixture', titleLength: 12, contentLength: 7 }],
+      [{ type: 'meeting_invite', convId: '123', msgId: '456', inviteId: 'existing-meeting', roomName: '123456789', silent: true },
+        { title: 'Nuwax 邀请你通话', content: 'fixture，点击接听', titleLength: 11, contentLength: 12 }],
+    ] as const) {
       const fixtures = entries.map(entry => load(entry));
       const body = { push_clientid: 'cid-fixture', title: 'Nuwax', content: 'fixture', payload };
       for (const fixture of fixtures) {
@@ -1040,14 +1124,11 @@ describe('ordinary production notifications remain compatible', () => {
       }
       const [backup, latest] = await Promise.all(fixtures.map(fixture => fixture.call(body)));
       expect(backup.errCode).toBe(20001);
-      expect(stripXiaomiEcho(latest)).toEqual(stripXiaomiEcho(backup));
-      const callsOf = (fixture: ReturnType<typeof load>) => fixture.send.mock.calls.map(([args]) => {
-        const copy = JSON.parse(JSON.stringify(args));
-        const options = stripXiaomi(copy.options);
-        if (options === undefined) delete copy.options; else copy.options = options;
-        return copy;
-      });
-      expect(callsOf(fixtures[1])).toEqual(callsOf(fixtures[0]));
+      // 小米模板给所有通道的标题/内容补了固定片段，回显里的长度是改写后的长度。
+      const backupResult = stripXiaomiEcho(backup);
+      expect(stripXiaomiEcho(latest)).toEqual({ ...backupResult, data: { ...backupResult.data,
+        applied: { ...backupResult.data.applied, titleLength: templated.titleLength, contentLength: templated.contentLength } } });
+      expect(sentArgs(fixtures[1])).toEqual(sentArgs(fixtures[0]).map((args: any) => ({ ...args, title: templated.title, content: templated.content })));
       expect(fixtures[1].database).not.toHaveBeenCalled();
     }
   });
@@ -1058,14 +1139,12 @@ describe('ordinary production notifications remain compatible', () => {
     expect((await latest.call(body)).errCode).toBe(0);
     const backupArgs = backup.send.mock.calls[0][0];
     expect(backupArgs).not.toHaveProperty('settings');
-    const latestArgs = JSON.parse(JSON.stringify(latest.send.mock.calls[0][0]));
-    const options = stripXiaomi(latestArgs.options);
-    if (options === undefined) delete latestArgs.options; else latestArgs.options = options;
-    expect(latestArgs).toEqual({
+    expect(sentArgs(latest)).toEqual([{
       ...backupArgs,
+      title: 'Nuwax 邀请你通话', content: 'call，点击接听',
       settings: { ttl: 60_000 },
-      options: { ios: { aps: { alert: { title: latestArgs.title, body: latestArgs.content }, sound: 'nuwax_voip_ring.caf' } } },
-    });
+      options: { ios: { aps: { alert: { title: 'Nuwax 邀请你通话', body: 'call，点击接听' }, sound: 'nuwax_voip_ring.caf' } } },
+    }]);
     expect(latest.database).not.toHaveBeenCalled();
   });
   it('retains the updated foreground notification policy and Harmony badge for messages and calls', async () => {
@@ -1080,14 +1159,10 @@ describe('ordinary production notifications remain compatible', () => {
     const body = { push_clientid: Array.from({ length: 501 }, (_, i) => `cid-${i}`), title: 'Nuwax', content: 'message' };
     const [backup, latest] = entries.map(entry => load(entry));
     const [backupResult, latestResult] = await Promise.all([backup.call(body), latest.call(body)]);
-    expect(stripXiaomiEcho(latestResult)).toEqual(stripXiaomiEcho(backupResult));
-    const callsOf = (fixture: ReturnType<typeof load>) => fixture.send.mock.calls.map(([args]) => {
-      const copy = JSON.parse(JSON.stringify(args));
-      const options = stripXiaomi(copy.options);
-      if (options === undefined) delete copy.options; else copy.options = options;
-      return copy;
-    });
-    expect(callsOf(latest)).toEqual(callsOf(backup));
+    const expectedBackup = stripXiaomiEcho(backupResult);
+    expect(stripXiaomiEcho(latestResult)).toEqual({ ...expectedBackup, data: { ...expectedBackup.data,
+      applied: { ...expectedBackup.data.applied, titleLength: 12 } } });
+    expect(sentArgs(latest)).toEqual(sentArgs(backup).map((args: any) => ({ ...args, title: 'Nuwax 发来一条消息' })));
     expect(latest.send.mock.calls.map(([args]) => args.push_clientid.length)).toEqual([500, 1]);
     expect(latest.send.mock.calls[0][0]).not.toHaveProperty('settings');
   });
@@ -1100,9 +1175,9 @@ describe('Xiaomi notification channel and template', () => {
     const { call, send } = load();
     await call({ push_clientid: 'cid-xm', title: '张三', content: '你好', payload: { convId: '123', convType: 1, type: 'text' } });
     expect(xiaomi(send.mock.calls[0][0])).toEqual({
-      '/extra/channel_id': '166613',
-      '/extra/template_id': 'P29264',
-      '/extra/template_params': JSON.stringify({ sender: '张三', content: '你好' }),
+      '/extra.channel_id': '166613',
+      '/extra.template_id': 'P29264',
+      '/extra.template_param': JSON.stringify({ sender: '张三', content: '你好' }),
     });
   });
 
@@ -1110,8 +1185,8 @@ describe('Xiaomi notification channel and template', () => {
     const { call, send } = load();
     await call({ push_clientid: 'cid-xm', title: '张三', content: '群消息', payload: { convId: '123', convType: 2, type: 'text' } });
     expect(xiaomi(send.mock.calls[0][0])).toMatchObject({
-      '/extra/channel_id': '166614',
-      '/extra/template_id': 'P29265',
+      '/extra.channel_id': '166614',
+      '/extra.template_id': 'P29265',
     });
   });
 
@@ -1124,9 +1199,9 @@ describe('Xiaomi notification channel and template', () => {
       const { call, send } = load();
       await call({ push_clientid: 'cid-xm', title: '张三', content: '邀请你通话', type: 'voip', payload });
       expect(xiaomi(send.mock.calls[0][0])).toEqual({
-        '/extra/channel_id': '167958',
-        '/extra/template_id': 'P29266',
-        '/extra/template_params': JSON.stringify({ caller: '张三' }),
+        '/extra.channel_id': '167958',
+        '/extra.template_id': 'P29266',
+        '/extra.template_param': JSON.stringify({ caller: '张三' }),
       });
     }
   });
@@ -1137,7 +1212,7 @@ describe('Xiaomi notification channel and template', () => {
       payload: { convId: '123', convType: 1, type: 'text' } });
     const hardware = send.mock.calls[0][0].options.android;
     expect(hardware.HW['/message/android/notification/badge/set_num']).toBe(7);
-    expect(hardware.XM['/extra/channel_id']).toBe('166613');
+    expect(hardware.XM['/extra.channel_id']).toBe('166613');
   });
 
   it('reports the applied Xiaomi channel in the response', async () => {

@@ -7,8 +7,11 @@ if [[ -n "${NUWAX_SIGNING_ENV:-}" ]]; then
   source "$NUWAX_SIGNING_ENV"
   set +a
 fi
-export UNIAPPX_SDK_ROOT="${UNIAPPX_SDK_ROOT:-$VOIP_REPO_ROOT/out/voip-native-work/ios-sdk/UniAppX-iOS@5.34}"
-python3 "$VOIP_REPO_ROOT/scripts/voip-native/device/prepare-ios.py"
+# 固定生成 VoIP 设备测试宿主。调用方 shell 或签名配置里残留的完整 App 开关不传给 prepare-ios.py：
+# 宿主开关会让它改去生成完整 App 的宿主，下面的 xcodebuild 就找不到工程，或者接着编上一次留下的旧工程。
+unset NUWAX_IOS_FULL_APP_HOST NUWAX_VOIP_BUSINESS_HOST NUWAX_IOS_QA_PROJECT
+export UNIAPPX_SDK_ROOT="${UNIAPPX_SDK_ROOT:-$VOIP_REPO_ROOT/out/ios-sdk/UniAppX-iOS@5.34}"
+python3 "$VOIP_REPO_ROOT/scripts/packaging/ios/prepare-ios.py"
 xcodebuild -project "$VOIP_REPO_ROOT/out/voip-device-ios/VoipDeviceTest.xcodeproj" -scheme UniAppX -configuration Debug -destination 'generic/platform=iOS' -derivedDataPath "$VOIP_REPO_ROOT/out/voip-device-ios-derived" -clonedSourcePackagesDirPath "$VOIP_REPO_ROOT/out/voip-native-ios-derived/SourcePackages" build
 VOIP_APP="$VOIP_REPO_ROOT/out/voip-device-ios-derived/Build/Products/Debug-iphoneos/UniAppX.app"
 codesign --verify --deep --strict "$VOIP_APP"

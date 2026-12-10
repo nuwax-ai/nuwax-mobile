@@ -8,7 +8,7 @@
 > - [原生联调](https://doc.dcloud.net.cn/uni-app-x/native/debug/android.html)
 > - [SDK 下载](https://doc.dcloud.net.cn/uni-app-x/native/download/android.html)
 >
-> 脚本：[`scripts/android-esp/`](../scripts/android-esp/)  
+> 脚本：[`scripts/packaging/android/`](../../scripts/packaging/android/)  
 > 维护规范：[local-custom-base-maintenance.md](./local-custom-base-maintenance.md)  
 > iOS 对称文档：[ios-esp-provisioning-local-base.md](./ios-esp-provisioning-local-base.md)
 
@@ -16,11 +16,11 @@
 
 | 官方要求 | 本仓实现 | 状态 |
 |---------|---------|------|
-| SDK 5.15 与 HX 同版 | `Android-uni-app-x-SDK@14915-5.15` | 已对齐 |
+| SDK 与 HX 同版（本表按 5.15 对齐；现行版本见 `custom-base.lock.json` 的 `sdkVersion`，当前 5.34） | `Android-uni-app-x-SDK@14915-5.15`，现行构建号见 `official/setup_sdk.sh` | 已对齐 |
 | 示例宿主 `uniappxnativepackage` | 工作副本 `$ANDROID_ESP_WORK/project` | 已对齐 |
 | `uniappx` + `io.dcloud.uts.kotlin` | 沿用官方示例 | 已对齐 |
 | UTS 插件 Android Library | `uts-nuwax-esp-provisioning` | 已对齐 |
-| 插件 libs → 模块 + 主模块 | `inject_esp_module.sh` | 已对齐 |
+| 插件 libs → 模块 + 主模块 | `inject_all_uts_modules.py` | 已对齐 |
 | assets/apps/{appid} | `sync_local_pack_resources.sh` | 已对齐 |
 | `applicationId=com.nuwax.app` | `configure_app.py` | 已对齐 |
 | 方案1 `android_debug.apk` → `unpackage/debug/` | `build_device_base.sh` | 已对齐 |
@@ -38,7 +38,7 @@ source scripts/local-base-env.sh      # 自动派生下列变量
 
 脚本自动设置（无需手动 export）：`UNIAPPX_ANDROID_SDK_ROOT`、`ANDROID_ESP_WORK`、`ANDROID_BUNDLE_ID`（=com.nuwax.app）、`ANDROID_COMPILE_SDK`（=36）、`DCLOUD_APPKEY`。
 
-> ⚠️ SDK 路径已迁移到 `$NUWAX_OFFLINE_SDK_HOME/sdk/android/5.15/...`，**旧的 `/Users/.../UniAppX-Android-5.15` 已作废**。
+> ⚠️ SDK 路径已迁移到 `$NUWAX_OFFLINE_SDK_HOME/sdk/android/<版本>/...`，**旧的 `/Users/.../UniAppX-Android-5.15` 已作废**。
 
 唯一按本机设置的是 Android SDK（Android Studio 安装位置）：
 
@@ -46,7 +46,7 @@ source scripts/local-base-env.sh      # 自动派生下列变量
 export ANDROID_HOME=${ANDROID_HOME:-$HOME/Library/Android/sdk}   # macOS 默认，按实际改
 ```
 
-- HBuilderX **5.15**  
+- HBuilderX **5.34**（与 `custom-base.lock.json` 的 `sdkVersion` 同版；本文初版按 5.15 写）
 - Android Studio JBR / JDK 17+、`platforms;android-36`、`build-tools;35.0.0`  
 - 插件本地依赖已在仓：`esp-idf-provisioning` + EventBus AAR（**无远程 Maven 拉乐鑫**）
 
@@ -61,17 +61,17 @@ source scripts/local-base-env.sh
 
 # A→D 一键
 make base-android
-# 或：./scripts/android-esp/official/setup_sdk.sh && ./scripts/android-esp/build_device_base.sh
+# 或：./scripts/packaging/android/official/setup_sdk.sh && ./scripts/packaging/android/build_device_base.sh
 ```
 
 分步：
 
 ```bash
-./scripts/android-esp/official/setup_sdk.sh
-python3 scripts/android-esp/configure_app.py
-./scripts/android-esp/sync_local_pack_resources.sh   # www + kt 整目录替换 + inject_all
-./scripts/android-esp/setup_as.sh                    # 可选
-./scripts/android-esp/build_device_base.sh
+./scripts/packaging/android/official/setup_sdk.sh
+python3 scripts/packaging/android/configure_app.py
+./scripts/packaging/android/sync_local_pack_resources.sh   # www + kt 整目录替换 + inject_all
+./scripts/packaging/android/setup_as.sh                    # 可选
+./scripts/packaging/android/build_device_base.sh
 ```
 
 ### HX 联调

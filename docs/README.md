@@ -8,6 +8,7 @@
 |---|---|
 | [android-build-verify-playbook.md](engineering/android-build-verify-playbook.md) | Android 编译验证与真机运行三条路径决策表 |
 | [local-custom-base-maintenance.md](engineering/local-custom-base-maintenance.md) | 本地离线自定义基座维护规范 |
+| [local-packaging-flow.md](engineering/local-packaging-flow.md) | 本地脚本打包运行流程：哪些 make 目标经过 HBuilderX CLI，tester / 调试基座 / 正式包的流程图与开关速查 |
 | [custom-base-distribution-s3.md](engineering/custom-base-distribution-s3.md) | 自定义基座 S3 分发（拉取/发布） |
 | [android-apk-distribution-s3.md](engineering/android-apk-distribution-s3.md) | 正式 APK 上传 S3：首次配置、本地文件/下载链接、latest.json 与故障处理 |
 | [offline-sdk-distribution-s3.md](engineering/offline-sdk-distribution-s3.md) | 离线 SDK S3 分发 |

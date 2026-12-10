@@ -1,0 +1,348 @@
+/**
+ * 日程重复规则的统一映射。
+ * 选择页固定 10 项：不重复 / 每天 / 每周一…每周日 / 每个工作日。
+ * 每周几由选项本身决定（不再跟随开始日期）；monthlyNth / monthly / yearly 仅保留
+ * 旧数据的展示与回传（选择页不再提供这些选项），避免历史日程保存时丢规则。
+ *
+ * 页面存的 key 与接口字段的对应关系：
+ * - daily      → freq=DAILY
+ * - weekly1..7 → freq=WEEKLY, weekdays=[1..7]（1=周一 … 7=周日）
+ * - weekly     → 旧数据：freq=WEEKLY, weekdays=[开始日期的 ISO 星期]（页面会按开始日期归一成 weeklyN）
+ * - monthlyNth → 旧数据：freq=MONTHLY, setPos + weekdays=[ISO 星期]
+ * - monthly    → 旧数据：freq=MONTHLY（不传 weekdays / setPos，按锚点日几号）
+ * - yearly     → 旧数据：freq=YEARLY（按锚点日月日）
+ * - workdays   → freq=WEEKLY, weekdays=[1,2,3,4,5]
+ * - none       → 不提交 repeat（普通日程）
+ */
+import { emptyI18nParams, getCurrentLanguage, t as translateFn, toI18nParams } from "@/utils/i18n";
+import { CalendarRepeatDto } from "@/types/interfaces/calendar";
+import { CalendarRepeatFreqEnum } from "@/types/enums/calendar";
+
+/** 不重复：不提交 repeat 字段。 */
+export const REPEAT_MODE_NONE = "none";
+export const REPEAT_MODE_DAILY = "daily";
+/** 每周「开始日期所在星期几」。 */
+export const REPEAT_MODE_WEEKLY = "weekly";
+/** 每月第 N 个「开始日期所在星期几」。 */
+export const REPEAT_MODE_MONTHLY_NTH = "monthlyNth";
+/** 每月「开始日期是几号」。 */
+export const REPEAT_MODE_MONTHLY = "monthly";
+/** 每年「开始日期的月日」。 */
+export const REPEAT_MODE_YEARLY = "yearly";
+/** 每周一至周五。 */
+export const REPEAT_MODE_WORKDAYS = "workdays";
+/** 每周固定星期几的模式前缀：weekly1…weekly7（1=周一…7=周日）。 */
+export const REPEAT_MODE_WEEKLY_PREFIX = "weekly";
+
+const t = (key: string): string => translateFn(key, emptyI18nParams(), "");
+
+const weekdayKeys: string[] = [
+  "Mobile.Discover.weekdaySun",
+  "Mobile.Discover.weekdayMon",
+  "Mobile.Discover.weekdayTue",
+  "Mobile.Discover.weekdayWed",
+  "Mobile.Discover.weekdayThu",
+  "Mobile.Discover.weekdayFri",
+  "Mobile.Discover.weekdaySat",
+];
+
+/** 重复锚点：开始日期拆出来的年月日、星期与「当月第几个同名星期几」。 */
+export class ScheduleRepeatAnchor {
+  year: number = 0;
+  month: number = 0;
+  day: number = 0;
+  /** Date.getDay()：0 为周日。 */
+  weekday: number = 0;
+  /** 当月第几个同名星期几，1-5。 */
+  nth: number = 0;
+}
+
+/** 解析 yyyy-mm-dd；格式不对返回 null。 */
+export function scheduleRepeatAnchor(iso: string): ScheduleRepeatAnchor | null {
+  if (iso.length < 10) {
+    return null;
+  }
+  const year = parseInt(iso.substring(0, 4));
+  const month = parseInt(iso.substring(5, 7));
+  const day = parseInt(iso.substring(8, 10));
+  if (isNaN(year) || isNaN(month) || isNaN(day)) {
+    return null;
+  }
+  const anchor = new ScheduleRepeatAnchor();
+  anchor.year = year;
+  anchor.month = month;
+  anchor.day = day;
+  anchor.weekday = new Date(year, month - 1, day).getDay();
+  anchor.nth = Math.floor((day - 1) / 7) + 1;
+  return anchor;
+}
+
+/** 选择页从上到下的选项顺序：不重复 / 每天 / 每周一…每周日 / 每个工作日。 */
+export function scheduleRepeatModes(): string[] {
+  return [
+    REPEAT_MODE_NONE,
+    REPEAT_MODE_DAILY,
+    `${REPEAT_MODE_WEEKLY_PREFIX}1`,
+    `${REPEAT_MODE_WEEKLY_PREFIX}2`,
+    `${REPEAT_MODE_WEEKLY_PREFIX}3`,
+    `${REPEAT_MODE_WEEKLY_PREFIX}4`,
+    `${REPEAT_MODE_WEEKLY_PREFIX}5`,
+    `${REPEAT_MODE_WEEKLY_PREFIX}6`,
+    `${REPEAT_MODE_WEEKLY_PREFIX}7`,
+    REPEAT_MODE_WORKDAYS,
+  ];
+}
+
+function fillText(key: string, params: Map<string, string | number>): string {
+  return translateFn(key, toI18nParams(params), "");
+}
+
+/** 序号文案：英文 1st/2nd/3rd…，中文一/二/三…（旧数据「每月第二个周三」展示用）。 */
+function ordinalText(n: number): string {
+  if (getCurrentLanguage() == "en-US") {
+    if (n == 1) {
+      return "1st";
+    }
+    if (n == 2) {
+      return "2nd";
+    }
+    if (n == 3) {
+      return "3rd";
+    }
+    return `${n}th`;
+  }
+  const names: string[] = ["一", "二", "三", "四", "五"];
+  if (n >= 1 && n <= names.length) {
+    return names[n - 1];
+  }
+  return `${n}`;
+}
+
+function weekdayText(weekday: number): string {
+  if (weekday < 0 || weekday > 6) {
+    return "";
+  }
+  return t(weekdayKeys[weekday]);
+}
+
+/** 页面模式 weeklyN → ISO 星期几；不是 weeklyN（含旧 weekly）返回 0。 */
+function isoOfWeeklyMode(mode: string): number {
+  if (mode.length <= REPEAT_MODE_WEEKLY_PREFIX.length || !mode.startsWith(REPEAT_MODE_WEEKLY_PREFIX)) {
+    return 0;
+  }
+  const n = parseInt(mode.substring(REPEAT_MODE_WEEKLY_PREFIX.length));
+  return n >= 1 && n <= 7 ? n : 0;
+}
+
+/** ISO 星期几 → 星期文案（1=周一 … 7=周日）。 */
+function weekdayTextForIso(iso: number): string {
+  if (iso < 1 || iso > 7) {
+    return "";
+  }
+  return weekdayText(iso == 7 ? 0 : iso);
+}
+
+/**
+ * 重复选项文案。日期解析失败时退回不带日期的通用文案，保证选择页不出空行。
+ * @param mode 页面存的重复 key
+ * @param startIso 开始日期 yyyy-mm-dd
+ */
+export function scheduleRepeatLabel(mode: string, startIso: string): string {
+  if (mode == REPEAT_MODE_DAILY) {
+    return t("Mobile.Discover.scheduleRepeatDaily");
+  }
+  if (mode == REPEAT_MODE_WORKDAYS) {
+    return t("Mobile.Discover.scheduleRepeatWorkdays");
+  }
+  const weeklyIso = isoOfWeeklyMode(mode);
+  if (weeklyIso > 0) {
+    const params = new Map<string, string | number>();
+    params.set("weekday", weekdayTextForIso(weeklyIso));
+    return fillText("Mobile.Discover.scheduleRepeatWeeklyOn", params);
+  }
+  const anchor = scheduleRepeatAnchor(startIso);
+  if (anchor != null) {
+    if (mode == REPEAT_MODE_WEEKLY) {
+      const params = new Map<string, string | number>();
+      params.set("weekday", weekdayText(anchor.weekday));
+      return fillText("Mobile.Discover.scheduleRepeatWeeklyOn", params);
+    }
+    if (mode == REPEAT_MODE_MONTHLY_NTH) {
+      const params = new Map<string, string | number>();
+      params.set("pos", ordinalText(anchor.nth));
+      params.set("weekday", weekdayText(anchor.weekday));
+      return fillText("Mobile.Discover.scheduleRepeatMonthlyNth", params);
+    }
+    if (mode == REPEAT_MODE_MONTHLY) {
+      const params = new Map<string, string | number>();
+      params.set("day", anchor.day);
+      return fillText("Mobile.Discover.scheduleRepeatMonthlyDay", params);
+    }
+    if (mode == REPEAT_MODE_YEARLY) {
+      const params = new Map<string, string | number>();
+      params.set("month", anchor.month);
+      params.set("day", anchor.day);
+      return fillText("Mobile.Discover.scheduleRepeatYearlyOn", params);
+    }
+  }
+  // 开始日期异常时拼不出具体星期 / 日期，回落到表单行用的通用「重复」文案。
+  if (mode == REPEAT_MODE_NONE) {
+    return t("Mobile.Discover.scheduleRepeatNone");
+  }
+  return t("Mobile.Discover.scheduleRepeat");
+}
+
+/** ISO 星期几：1=周一…7=周日（接口 weekdays 用这个口径）。 */
+function isoWeekday(weekday: number): number {
+  return weekday == 0 ? 7 : weekday;
+}
+
+/** 把旧数据的 weekly 按开始日期落到具体星期几（weekly → weekly3）；其它模式原样返回。 */
+export function scheduleRepeatNormalizeMode(mode: string, startIso: string): string {
+  if (mode != REPEAT_MODE_WEEKLY) {
+    return mode;
+  }
+  const anchor = scheduleRepeatAnchor(startIso);
+  if (anchor == null) {
+    return mode;
+  }
+  return `${REPEAT_MODE_WEEKLY_PREFIX}${isoWeekday(anchor.weekday)}`;
+}
+
+/**
+ * 页面选项 → 创建接口的 repeat 规则。「不重复」返回 null，请求体不写 repeat。
+ * @param mode 页面存的重复 key
+ * @param startIso 开始日期 yyyy-mm-dd（作为锚点）
+ */
+export function scheduleRepeatDto(mode: string, startIso: string): CalendarRepeatDto | null {
+  if (mode == REPEAT_MODE_DAILY) {
+    const daily = new CalendarRepeatDto();
+    daily.freq = `${CalendarRepeatFreqEnum.DAILY}`;
+    daily.interval = 1;
+    return daily;
+  }
+  if (mode == REPEAT_MODE_WORKDAYS) {
+    const workdays = new CalendarRepeatDto();
+    workdays.freq = `${CalendarRepeatFreqEnum.WEEKLY}`;
+    workdays.interval = 1;
+    const days: number[] = [1, 2, 3, 4, 5];
+    workdays.weekdays = days;
+    return workdays;
+  }
+  const weeklyIso = isoOfWeeklyMode(mode);
+  if (weeklyIso > 0) {
+    const weekly = new CalendarRepeatDto();
+    weekly.freq = `${CalendarRepeatFreqEnum.WEEKLY}`;
+    weekly.interval = 1;
+    const days: number[] = [weeklyIso];
+    weekly.weekdays = days;
+    return weekly;
+  }
+  const anchor = scheduleRepeatAnchor(startIso);
+  if (anchor == null) {
+    return null;
+  }
+  const rule = new CalendarRepeatDto();
+  rule.interval = 1;
+  if (mode == REPEAT_MODE_WEEKLY) {
+    rule.freq = `${CalendarRepeatFreqEnum.WEEKLY}`;
+    const days: number[] = [isoWeekday(anchor.weekday)];
+    rule.weekdays = days;
+    return rule;
+  }
+  if (mode == REPEAT_MODE_MONTHLY_NTH) {
+    rule.freq = `${CalendarRepeatFreqEnum.MONTHLY}`;
+    rule.setPos = anchor.nth;
+    const days: number[] = [isoWeekday(anchor.weekday)];
+    rule.weekdays = days;
+    return rule;
+  }
+  if (mode == REPEAT_MODE_MONTHLY) {
+    rule.freq = `${CalendarRepeatFreqEnum.MONTHLY}`;
+    return rule;
+  }
+  if (mode == REPEAT_MODE_YEARLY) {
+    rule.freq = `${CalendarRepeatFreqEnum.YEARLY}`;
+    return rule;
+  }
+  return null;
+}
+
+function isWorkdaysRule(weekdays: number[]): boolean {
+  if (weekdays.length != 5) {
+    return false;
+  }
+  let sum = 0;
+  for (let i = 0; i < weekdays.length; i++) {
+    sum += weekdays[i];
+  }
+  // [1,2,3,4,5] 的和为 15；长度已固定为 5，和相同即为这五天。
+  return sum == 15;
+}
+
+/**
+ * 服务端 repeat 字段 → 页面重复 key，用于编辑回显。
+ * @param freq DAILY / WEEKLY / MONTHLY / YEARLY
+ * @param weekdays ISO 星期数组，未传时为空数组
+ * @param setPos 每月第几个星期几，未传时传 0
+ */
+export function scheduleRepeatModeFromRule(freq: string, weekdays: number[], setPos: number): string {
+  if (freq == `${CalendarRepeatFreqEnum.DAILY}`) {
+    return REPEAT_MODE_DAILY;
+  }
+  if (freq == `${CalendarRepeatFreqEnum.WEEKLY}`) {
+    if (isWorkdaysRule(weekdays)) {
+      return REPEAT_MODE_WORKDAYS;
+    }
+    if (weekdays.length == 1 && weekdays[0] >= 1 && weekdays[0] <= 7) {
+      return `${REPEAT_MODE_WEEKLY_PREFIX}${weekdays[0]}`;
+    }
+    // 旧数据未带 weekdays，或一次多选多个星期（现选择页不支持）：按开始日期兼容展示。
+    return REPEAT_MODE_WEEKLY;
+  }
+  if (freq == `${CalendarRepeatFreqEnum.MONTHLY}`) {
+    return setPos != 0 ? REPEAT_MODE_MONTHLY_NTH : REPEAT_MODE_MONTHLY;
+  }
+  if (freq == `${CalendarRepeatFreqEnum.YEARLY}`) {
+    return REPEAT_MODE_YEARLY;
+  }
+  return REPEAT_MODE_NONE;
+}
+
+/**
+ * 本地日程在某天是否出现（仅用于本地草稿 / 示例数据的重复展开）。
+ * @param mode 页面重复 key
+ * @param startIso 开始日期 yyyy-mm-dd
+ * @param weekday 目标日期的 Date.getDay()，0 为周日
+ * @param month 目标月份 1-12
+ * @param day 目标日
+ */
+export function scheduleRepeatMatchesDay(mode: string, startIso: string, weekday: number, month: number, day: number): boolean {
+  if (mode == REPEAT_MODE_DAILY) {
+    return true;
+  }
+  if (mode == REPEAT_MODE_WORKDAYS) {
+    return weekday >= 1 && weekday <= 5;
+  }
+  const weeklyIso = isoOfWeeklyMode(mode);
+  if (weeklyIso > 0) {
+    return isoWeekday(weekday) == weeklyIso;
+  }
+  const anchor = scheduleRepeatAnchor(startIso);
+  if (anchor == null) {
+    return false;
+  }
+  if (mode == REPEAT_MODE_WEEKLY) {
+    return anchor.weekday == weekday;
+  }
+  if (mode == REPEAT_MODE_MONTHLY_NTH) {
+    return anchor.weekday == weekday && anchor.nth == Math.floor((day - 1) / 7) + 1;
+  }
+  if (mode == REPEAT_MODE_MONTHLY) {
+    return anchor.day == day;
+  }
+  if (mode == REPEAT_MODE_YEARLY) {
+    return anchor.month == month && anchor.day == day;
+  }
+  return false;
+}

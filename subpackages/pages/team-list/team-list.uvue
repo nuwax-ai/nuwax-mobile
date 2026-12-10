@@ -45,12 +45,13 @@
         <template v-else>
           <view class="team-list">
             <view
-              v-for="team in filteredTeams"
+              v-for="(team, index) in filteredTeams"
               :key="team.spaceId"
               class="team-row"
               hover-class="team-row--active"
               @click="handleTeamClick(team)"
             >
+            <view class="team-row__content">
               <!-- 头像渲染（同智联录群组行）：兜底层在真图 @load 前一直垫底，
                    加载失败时直接露出兜底渐变/取字，不会出现 Android 上「失败后一片空白」 -->
               <view class="team-row__avatar-wrap">
@@ -96,8 +97,11 @@
                 <text :class="spaceRoleTextClass(team)">{{ spaceRoleText(team) }}</text>
               </view>
               <view class="team-row__arrow">
-                <svg-icon name="icon-a-Chevronright" size="14" unit="px" color="#c4c2cc" />
+                <text class="team-row__arrow-text">›</text>
               </view>
+            </view>
+            <!-- 行分隔线（智联录同款）：从文字起始处内缩，最后一行不画 -->
+            <view v-if="index != filteredTeams.length - 1" class="team-row__divider" />
             </view>
           </view>
         </template>
@@ -165,14 +169,15 @@
 
 <script setup lang="uts">
   import { computed, ref, type ComponentPublicInstance } from "vue";
-  import { onLoad, onUnload } from "@dcloudio/uni-app";
+  import { onLoad, onShow, onUnload } from "@dcloudio/uni-app";
   import UniModalPopup from "@/components/uni-modal-popup/uni-modal-popup.uvue";
   import { SUCCESS_CODE } from "@/constants/codes.constants";
-  import { apiImSpaces } from "@/servers/im";
+  import { apiImSpaceEnter, apiImSpaces } from "@/servers/im";
   import { apiCreateSpaceTeam } from "@/servers/space";
   import { apiResCode, apiResData, apiResMessage } from "@/utils/apiResponse";
   import { readNumber, readString } from "@/utils/imChatAttachments";
   import { imAvatarDisplayUrl, resolveImAvatarDisplay } from "@/utils/imAvatarDisplay";
+  import { createConversationNavigation } from "@/utils/im/conversationNavigation";
   import { emptyI18nParams, t as translateFn, toI18nParams } from "@/utils/i18n";
   import avatarDefaultGroup from "@/static/images/avatar-default-group.png";
   import { ImSpaceRow } from "@/pages/message/components/im-row-models.uts";
@@ -208,6 +213,13 @@
   }
 
   let pageDisposed = false;
+
+  /** 与群组列表一致：一次只放行一个进会话请求，防连点重复跳转。 */
+  const conversationNavigation = createConversationNavigation(
+    "/subpackages/pages/team-list/team-list",
+    (): boolean => !pageDisposed,
+  );
+
   // App-Android 不追踪 ref 数组内实例属性的原地变更（ba6a72f18 消息列表同款平台缺陷）：
   // @load/@error/异步换链写回后 v-for 行不重渲，头像会停在空白/失败图渲染上——
   // 写回去抖合并一次整表重建赋值强制重渲（key 稳定，iOS/H5 无副作用）。
@@ -235,19 +247,13 @@
     return team.name.length > 0 ? team.name : t("Mobile.Message.unnamedTeam");
   }
 
-  /** 副标题：成员数 + 描述以「·」拼接（后端未返回 memberCount 时只显示描述）。 */
+  /** 副标题只保留成员数；团队描述不在列表展示（后端未返回 memberCount 时整行副标题隐藏）。 */
   function teamMetaLine(team: ImSpaceRow): string {
     let out = "";
     if (team.memberCount > 0) {
       const params = new Map<string, string | number>();
       params.set("count", team.memberCount);
       out = translateFn("Mobile.Message.teamMemberCount", toI18nParams(params), `${team.memberCount}`);
-    }
-    if (team.description.length > 0) {
-      if (out.length > 0) {
-        out += " · ";
-      }
-      out += team.description;
     }
     return out;
   }
@@ -368,11 +374,48 @@
     scheduleRowsRefresh();
   }
 
-  /** 点击团队：进团队详情页，只带 spaceId，详情数据由详情页自己拉取。 */
-  function handleTeamClick(team: ImSpaceRow): void {
-    uni.navigateTo({
-      url: `/subpackages/pages/team-detail/team-detail?spaceId=${team.spaceId}`,
-    });
+  /**
+   * 点击团队：直接进团队 IM 会话，交互与「我的群组」点群项一致。
+   * spaceEnter 是幂等 get-or-create，返回会话摘要（convId / convType=4 / name）；
+   * 名称缺失时回落到团队行自身的名称。头像与未读不随跳转携带，由聊天页自行拉取。
+   */
+  async function handleTeamClick(team: ImSpaceRow): Promise<void> {
+    if (team.spaceId.length == 0) {
+      return;
+    }
+    const ticket = conversationNavigation.begin("team");
+    if (ticket == 0) {
+      return;
+    }
+    try {
+      // 失败在页内用 toast 提示，压制请求层的全局错误弹窗
+      const res = await apiImSpaceEnter(team.spaceId, "", true);
+      if (!conversationNavigation.canContinue(ticket)) {
+        return;
+      }
+      const dataRaw = apiResData<any>(res);
+      const dataObj = dataRaw != null ? (dataRaw as UTSJSONObject) : null;
+      const id = dataObj != null ? readString(dataObj, "convId") : "";
+      if (apiResCode(res) != SUCCESS_CODE || id.length == 0) {
+        conversationNavigation.resolveFailed(ticket);
+        uni.showToast({ title: t("Mobile.Message.openChatFailed"), icon: "none" });
+        return;
+      }
+      const convType = dataObj != null ? readNumber(dataObj, "convType", 4) : 4;
+      const summaryName = dataObj != null ? readString(dataObj, "name") : "";
+      const chatName = summaryName.length > 0 ? summaryName : teamDisplayName(team);
+      conversationNavigation.open(
+        ticket,
+        `/pages/message/chat?convId=${id}&convType=${convType}` +
+          `&name=${encodeURIComponent(chatName)}`,
+      );
+    } catch (_error) {
+      if (!conversationNavigation.canContinue(ticket)) {
+        return;
+      }
+      conversationNavigation.resolveFailed(ticket);
+      uni.showToast({ title: t("Mobile.Message.openChatFailed"), icon: "none" });
+    }
   }
 
   function openCreateSheet(): void {
@@ -429,8 +472,14 @@
     loadTeams();
   });
 
+  onShow(() => {
+    // 从团队聊天页返回：复位进会话请求的在途锁（同时防重复点按/连点）
+    conversationNavigation.cancel();
+  });
+
   onUnload(() => {
     pageDisposed = true;
+    conversationNavigation.cancel();
     if (rowsRefreshTimer != 0) {
       clearTimeout(rowsRefreshTimer);
       rowsRefreshTimer = 0;
@@ -518,34 +567,46 @@
     background-color: #ffffff;
   }
 
-  /* 通栏行：图标 + 名称/副标题 + 角色徽章 + 箭头，行间发丝分隔（参考稿列表样式） */
+  /* 行外壳纵向：行内容 + 底部分隔线（同消息会话行 .chat-item 结构，分割线才稳定显示） */
   .team-row {
-    padding: 13px 16px;
+    display: flex;
+    flex-direction: column;
     background-color: #ffffff;
+  }
+
+  /* 通栏行内容：图标 + 名称/副标题 + 角色徽章 + 箭头（参考稿列表样式） */
+  .team-row__content {
     display: flex;
     flex-direction: row;
     align-items: center;
-    border-bottom: 1px solid #f2f2f4;
+    padding: 8px 16px;
+  }
+
+  /* 行分隔线与智联录联系人行一致：从文字起始处（16 内边距 + 40 头像 + 12 间距）到右边 */
+  .team-row__divider {
+    height: 1px;
+    margin-left: 68px;
+    background-color: #f0f0f1;
   }
 
   .team-row--active {
     background-color: #f7f7f9;
   }
 
-  /* 头像族样式与智联录群组行（contact-list-pane / contact-row-item）保持一致：
-     46px 圆形、渐变两行兜底字、拼名群默认剪影、真图独立裁切层 */
+  /* 头像族样式与智联录联系人行（contact-list-pane / contact-row-item）保持一致：
+     40px 圆形、渐变两行兜底字、拼名群默认剪影、真图独立裁切层 */
   .team-row__avatar-wrap {
     position: relative;
-    width: 44px;
-    height: 44px;
-    margin-right: 14px;
+    width: 40px;
+    height: 40px;
+    margin-right: 12px;
     flex-shrink: 0;
   }
 
   .team-row__avatar {
     width: 100%;
     height: 100%;
-    border-radius: 14px;
+    border-radius: 50%;
     display: flex;
     flex-direction: row;
     align-items: center;
@@ -584,8 +645,8 @@
   }
 
   .team-row__avatar-fallback-text {
-    font-size: 16px;
-    line-height: 20px;
+    font-size: 14px;
+    line-height: 18px;
     font-weight: 600;
     color: #ffffff;
   }
@@ -609,10 +670,10 @@
 
   .team-row__name {
     width: 100%;
-    font-size: 15px;
+    font-size: 14px;
     line-height: 20px;
-    font-weight: 600;
-    color: #3f3e48;
+    font-weight: 400;
+    color: #141416;
   }
 
   .team-row__meta {
@@ -628,6 +689,14 @@
     flex-direction: row;
     align-items: center;
     justify-content: center;
+  }
+
+  /* 与「我的」页面同一套入口箭头：20px 字符 ›、#c0c0c0、细体、行高 1 */
+  .team-row__arrow-text {
+    font-size: 20px;
+    color: #c0c0c0;
+    font-weight: 300;
+    line-height: 1;
   }
 
   /* 角色徽章（Owner/Admin/User，同智联录团队行色板） */

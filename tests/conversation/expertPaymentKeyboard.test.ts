@@ -61,6 +61,9 @@ function fixture(platform = "APP-ANDROID") {
     lastHomeKeyboardHeight: 0, estimatedIosKeyboardHeight: () => 320,
     iosKbHeightCeiling: 0, iosPendingKbHeight: 0, iosCeilingTimer: 0,
     keyboardHeight: { value: 320 }, homeKeyboardOffset: { value: 0 }, showExtraContainer: { value: false },
+    // iOS 键盘跟随的模块级状态：聚焦时按上次完整高度设本轮下界，失焦时立即清掉
+    iosKbHeightCeiling: 0, lastHomeKeyboardOffset: 0, lastHomeKeyboardHeight: 0, iosPendingKbHeight: 0, iosCeilingTimer: 0,
+    estimatedIosKeyboardHeight: () => 0,
     quickPopupVisible: { value: true }, quickPopupMode: { value: "expert" },
     quickPopupBlurTimer: null, quickPopupFocusTimer: null, skipCloseExtraOnBlur: false,
     setTimeout: vi.fn(() => 1), clearTimeout: vi.fn(),
@@ -154,6 +157,19 @@ describe("@ 专家付费时收起键盘", () => {
     expect(focus).toHaveBeenCalled();
     expect(f.isInputFocused.value).toBe(true);
     expect(f.blur).not.toHaveBeenCalled();
+    expect(f.hideKeyboard).not.toHaveBeenCalled();
+  });
+
+  it("APP-IOS 失焦立即撤掉键盘让位，不等迟到的键盘高度 0；重新聚焦先清零让位量", () => {
+    const f = fixture("APP-IOS");
+    f.handlers.onInputFocus();
+    f.keyboardHeight.value = 389; f.homeKeyboardOffset.value = 350;
+    f.handlers.onInputBlur();
+    expect(f.keyboardHeight.value).toBe(0);
+    expect(f.homeKeyboardOffset.value).toBe(0);
+    f.keyboardHeight.value = 389;
+    f.handlers.onInputFocus();
+    expect(f.homeKeyboardOffset.value).toBe(0);
     expect(f.hideKeyboard).not.toHaveBeenCalled();
   });
 

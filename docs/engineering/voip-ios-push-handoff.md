@@ -35,7 +35,7 @@ DCloud 当前应用 P8 配置存在，不能据此证明 VoIP topic 和私钥使
 
 ```bash
 NUWAX_SIGNING_ENV="${NUWAX_SIGNING_HOME:-$HOME/workspace/nuwax-signing}/local-secrets.env" \
-  bash scripts/voip-native/package-business-ios.sh
+  bash scripts/packaging/ios/package-ios.sh
 ```
 
 此命令仅说明后续构建如何选中新 profile，仍须先准备本次完整 App 的测试环境资源。尚未据此生成新的 IPA；不能将签名准备等同于客户端产品缺口已补齐或冷启动来电已通过。
@@ -90,7 +90,7 @@ registered 只表示登记已完成。nativePush 表示服务端对发送配置/
 
 ## 签名与构建
 
-`scripts/voip-native/device/ios_push_config.py` 从 `IOS_PROVISIONING_PROFILE_UUID` 选定 profile 读取 aps-environment，核对 application-identifier/team/bundle 后生成：
+`scripts/packaging/ios/ios_push_config.py` 从 `IOS_PROVISIONING_PROFILE_UUID` 选定 profile 读取 aps-environment，核对 application-identifier/team/bundle 后生成：
 
 - Info.plist：NuwaxVoipPushProvider=apns、NuwaxVoipAPNSEnvironment=development 或 production。
 - App entitlement：相同 aps-environment。

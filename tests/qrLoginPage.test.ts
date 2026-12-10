@@ -96,6 +96,7 @@ function setup(
       redirectToLoginOnce: login,
       LOGIN_PAGE_PATH: '/subpackages/pages/login/login',
       bootstrapH5AccessTokenFromUrl: bootstrapToken,
+      AUTH_TRACE_QR_LOGIN: 'auth.exit.qr_login_unauthorized',
       clearAccessToken: () => (token = ''),
       useI18n: () => ({ t: (key: string) => key }),
       emptyI18nParams: () => ({}),

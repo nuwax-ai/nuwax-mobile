@@ -7,6 +7,7 @@ import { apiResCode, apiResData } from '@/utils/apiResponse';
 import { bindImPushPreferenceUser } from '@/utils/im/imPushPreference';
 import { getImSessionStamp, invalidateImSession } from '@/utils/im/imSessionScope.uts';
 import { IM_DEVICE_BASE_ID_STORAGE_KEY, IM_PUSH_BINDING_KEY } from '@/utils/installScopedStorage.uts';
+import { runAuthKickSideEffect, setAuthKickSideEffect } from '@/utils/authKickSideEffects';
 import { loadUtsClass } from './runtimeHarness';
 
 const request = vi.hoisted(() => vi.fn());
@@ -17,6 +18,16 @@ const origin = 'https://testagent.xspaceagi.com';
 const activeId = 'cb67ff9e-54ee-44ef-a6c0-601fd536cdf5';
 const releaseId = 'a4fd618f-48a9-407b-b51b-1875b078ab40';
 const storage = new Map<string, unknown>();
+
+/** imWsClient 加载即注册踢登录附加动作；注册函数用真实实现，动作里的通知清理是桩。 */
+function loadImWsClient(overrides: Record<string, unknown> = {}) {
+  return loadUtsClass('utils/im/imWsClient.uts', 'unregisterImDeviceSafe', {
+    ACCESS_TOKEN, uni: globalThis.uni, isAppWebViewEmbedded: () => true,
+    getImSessionStamp, getApiBaseUrl, getImDeviceId, apiImDeviceUnregister,
+    revokeManagedImPushBinding, apiResCode, apiResData, SUCCESS_CODE,
+    setAuthKickSideEffect, ...overrides,
+  });
+}
 
 beforeEach(() => {
   request.mockReset();
@@ -107,11 +118,7 @@ describe('App push binding handoff', () => {
     const registration = apiImDeviceRegister('outgoing-cid');
     await vi.waitFor(() => expect(request).toHaveBeenCalledWith(expect.objectContaining({ method: 'POST' })));
 
-    const unregister = loadUtsClass('utils/im/imWsClient.uts', 'unregisterImDeviceSafe', {
-      ACCESS_TOKEN, uni: globalThis.uni, isAppWebViewEmbedded: () => true,
-      getImSessionStamp, getApiBaseUrl, getImDeviceId, apiImDeviceUnregister,
-      revokeManagedImPushBinding, apiResCode, apiResData, SUCCESS_CODE,
-    });
+    const unregister = loadImWsClient();
     request.mockResolvedValueOnce({ code: 'UNAVAILABLE' });
     request.mockResolvedValueOnce({ code: SUCCESS_CODE, data: true });
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
@@ -146,5 +153,18 @@ describe('App push binding handoff', () => {
     expect(await revokeManagedImPushBinding(origin, true, true)).toBe(true);
     expect(request.mock.calls[0][0].url).toContain(`registrationId=${activeId}`);
     expect(storage.get(IM_PUSH_BINDING_KEY)).toBe([productionRecord, [origin, releaseId, '0'].join('\t')].join('\n'));
+  });
+
+  it('踢登录附加动作立即清理通知，并用当前登录凭证解绑当前域名的托管推送', async () => {
+    storage.set(ACCESS_TOKEN, 'outgoing-token');
+    const clearNotificationsOnAppOpen = vi.fn();
+    loadImWsClient({ clearNotificationsOnAppOpen });
+    request.mockResolvedValueOnce({ code: SUCCESS_CODE,
+      data: { registrationId: releaseId, environment: 'test', active: false } });
+    runAuthKickSideEffect();
+    expect(clearNotificationsOnAppOpen).toHaveBeenCalledOnce();
+    await vi.waitFor(() => expect(storage.get(IM_PUSH_BINDING_KEY)).toBe([origin, releaseId, '0'].join('\t')));
+    expect(request.mock.calls.map(([options]) => options.method)).toEqual(['DELETE']);
+    expect(request.mock.calls[0][0].url).toContain(`/push-binding?registrationId=${activeId}`);
   });
 });

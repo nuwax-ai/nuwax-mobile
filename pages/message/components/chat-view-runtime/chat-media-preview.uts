@@ -2,7 +2,7 @@ import { ref } from "vue";
 import { ImMsgAtt, ImMsgRow, ImSeg } from "../chat-view-model/message-types";
 import { unescapeHtmlEntities } from "../chat-view-model/message-rich-text";
 import { extOf, urlExtOf } from "@/utils/imChatAttachments";
-import { extractFileNameFromUrl, isAuthProtectedFileUrl, openAuthProtectedLinkUrl, openRemoteFileUrl, resolveAuthProtectedFileFetchUrl } from "@/utils/authProtectedFileUrl";
+import { downloadAuthProtectedFileToTemp, extractFileNameFromUrl, fetchAuthProtectedFileAkUrl, isAuthProtectedFileUrl, openAuthProtectedLinkUrl, openRemoteFileUrl, resolveAuthProtectedFileFetchUrl } from "@/utils/authProtectedFileUrl";
 import { openProtectedTextLink } from "@/utils/imProtectedTextLink";
 import { openImFileOnTap } from "@/utils/imFileAction";
 import { previewImageCompat } from "@/utils/appWebViewImagePreview";
@@ -94,6 +94,49 @@ export class ChatMediaPreview {
     }
     return urls;
   }
+
+  // #ifdef APP-HARMONY
+  private chatPreviewRequest = 0;
+
+  /** Prepare the selected original locally and refresh the other protected gallery URLs. */
+  private async openProtectedChatPreview(current: string): Promise<void> {
+    const request = ++this.chatPreviewRequest;
+    const collected = this.collectChatPreviewImages();
+    const images = collected.indexOf(current) >= 0 ? collected : [current];
+    const selected = images.indexOf(current);
+    const urls: string[] = images.slice();
+    uni.showLoading({ title: "", mask: true });
+    try {
+      const original = this.view.media.chatMediaOrigins.get(current) ?? current;
+      if (isAuthProtectedFileUrl(original)) urls[selected] = await downloadAuthProtectedFileToTemp(original);
+      let next = 0;
+      const prepare = async (): Promise<void> => {
+        while (next < images.length) {
+          const index = next++;
+          if (index == selected) continue;
+          const source = this.view.media.chatMediaOrigins.get(images[index]) ?? images[index];
+          if (!isAuthProtectedFileUrl(source)) continue;
+          try {
+            urls[index] = await fetchAuthProtectedFileAkUrl(source);
+          } catch (_error) {
+            urls[index] = "";
+          }
+        }
+      };
+      await Promise.all([prepare(), prepare(), prepare()]);
+      if (request != this.chatPreviewRequest || !this.view.session.isChatCurrent()) return;
+      const available: string[] = [];
+      for (let i = 0; i < urls.length; i++) if (urls[i].length > 0) available.push(urls[i]);
+      previewImageCompat(available, urls[selected]);
+    } catch (_error) {
+      if (request == this.chatPreviewRequest && this.view.session.isChatCurrent()) {
+        uni.showToast({ title: t("Mobile.Intervention.McpAsk.previewImageFailed"), icon: "none" });
+      }
+    } finally {
+      if (request == this.chatPreviewRequest) uni.hideLoading();
+    }
+  }
+  // #endif
 
   // #ifdef APP-ANDROID
   /** 原生查看器取图（Android）。
@@ -200,6 +243,10 @@ export class ChatMediaPreview {
     this.openAndroidImgPreviewMeasured(msg.imageUrl);
     return;
     // #endif
+    // #ifdef APP-HARMONY
+    this.openProtectedChatPreview(msg.imageUrl);
+    return;
+    // #endif
     const urls = this.collectChatPreviewImages();
     if (urls.indexOf(msg.imageUrl) >= 0) {
       previewImageCompat(urls, msg.imageUrl);
@@ -225,6 +272,10 @@ export class ChatMediaPreview {
     // #ifdef APP-ANDROID
     // 同主图：Android 全量走原生查看器（尺寸由查看器自行解码）；关闭转场=整层淡出
     this.openAndroidImgPreviewMeasured(att.url);
+    return;
+    // #endif
+    // #ifdef APP-HARMONY
+    this.openProtectedChatPreview(att.url);
     return;
     // #endif
     const urls = this.collectChatPreviewImages();

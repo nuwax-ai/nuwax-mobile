@@ -6,7 +6,6 @@ import { ImMsgAtt, ImMsgRow } from "../chat-view-model/message-types";
 import { ChatAudioPlayback } from "../chat-view-model/audio-playback";
 import { AudioFile, AudioUploader } from "@/servers/audioUploader";
 import { buildAuthProtectedFileHeaders, downloadAuthProtectedFileToTemp, fetchAuthProtectedFileAkUrl, fetchAuthProtectedFileDisplayUrl, isAuthProtectedFileUrl, releaseDisplayImageUrl, resolveAuthProtectedFileFetchUrl } from "@/utils/authProtectedFileUrl";
-import { previewImageCompat } from "@/utils/appWebViewImagePreview";
 import { isRemoteSvgUrl, resolveDisplayImageUrl } from "@/utils/remoteSvgImage";
 // #ifdef APP-HARMONY
 import { ChatThumbnailCache } from "@/utils/im/chatThumbnailCache";
@@ -101,8 +100,9 @@ export class ChatMedia {
   private nextThumbnailReportAt = 0;
   private readonly pendingAvatarThumbnails = new Map<string, string>();
 
-  private resolveChatThumbnail(url: string, edge: number, retry: number = 0, resolveSource: (() => Promise<string>) | null = null): Promise<string> {
-    if (this.view.timeline.chatRenderProtected.value) return Promise.resolve("");
+  private resolveChatThumbnail(url: string, edge: number, retry: number = 0, resolveSource: (() => Promise<string>) | null = null,
+    userInitiated: boolean = false): Promise<string> {
+    if (this.view.timeline.chatRenderProtected.value && !userInitiated) return Promise.resolve("");
     const key = retry == 0 ? `${edge}:${url}` : `${edge}:retry-${retry}:${url}`;
     if (!this.chatThumbnails.canResolve(key, edge, this.CHAT_THUMBNAIL_MAX_ENTRIES, this.CHAT_THUMBNAIL_MAX_BYTES)) {
       this.trimChatThumbnailCache(1, edge * edge * 4);
@@ -988,9 +988,9 @@ export class ChatMedia {
     return index != null && index >= range.start && index < range.end;
   }
 
-  private canPrepareChatRowMedia(row: ImMsgRow, epoch: number, binding: number): boolean {
+  private canPrepareChatRowMedia(row: ImMsgRow, epoch: number, binding: number, userInitiated: boolean = false): boolean {
     return binding > 0 && epoch == this.chatWindowMediaEpoch && row.historyReservedHeight <= 0 &&
-      !this.view.timeline.chatRenderProtected.value &&
+      (!this.view.timeline.chatRenderProtected.value || userInitiated) &&
       this.chatMediaRowInWindow(row) && this.view.timeline.chatRowBindingOf(row) == binding;
   }
 
@@ -1006,8 +1006,9 @@ export class ChatMedia {
   }
 
   retryChatPicture(row: ImMsgRow, attachment: ImMsgAtt | null = null): void {
-    if (!this.chatMediaRowInWindow(row) || this.view.timeline.chatRenderProtected.value) return;
+    if (!this.chatMediaRowInWindow(row)) return;
     if (attachment != null && !row.imageAtts.includes(attachment)) return;
+    if (this.chatImageWorkers >= this.CHAT_IMAGE_WORKERS + 1) return;
     const source = attachment == null ? row.imageUrl : attachment.url;
     const original = this.chatMediaOrigins.get(source) ?? source;
     if (attachment == null) {
@@ -1027,7 +1028,7 @@ export class ChatMedia {
     }
     row.mediaPrepared = false;
     this.scheduleChatMediaRefresh();
-    this.resolveRowMedia(row);
+    this.resolveRowMedia(row, true, attachment);
   }
 
   private chatPictureBindingMatches(row: ImMsgRow, attachment: ImMsgAtt | null, url: string, retry: number): boolean {
@@ -1036,7 +1037,7 @@ export class ChatMedia {
       : attachment.url == url && attachment.imageRetry == retry && row.imageAtts.includes(attachment);
   }
 
-  private async prepareChatRowImage(row: ImMsgRow, attachment: ImMsgAtt | null, epoch: number, binding: number): Promise<void> {
+  private async prepareChatRowImage(row: ImMsgRow, attachment: ImMsgAtt | null, epoch: number, binding: number, userInitiated: boolean): Promise<void> {
     const url = attachment == null ? row.imageUrl : attachment.url;
     const retry = attachment == null ? row.imageRetry : attachment.imageRetry;
     const edge = attachment == null ? 300 : 260;
@@ -1044,8 +1045,8 @@ export class ChatMedia {
     // The original URL is stable when the same message is hydrated or the temporary download path changes.
     const original = this.chatMediaOrigins.get(url) ?? url;
     const thumbnail = await this.resolveChatThumbnail(original, this.CHAT_ATTACHMENT_THUMBNAIL_EDGE, retry,
-      (): Promise<string> => this.resolveChatImage(original, edge, retry == 0));
-    if (!this.canPrepareChatRowMedia(row, epoch, binding)) return;
+      (): Promise<string> => this.resolveChatImage(original, edge, retry == 0), userInitiated);
+    if (!this.canPrepareChatRowMedia(row, epoch, binding, userInitiated)) return;
     if (!this.chatPictureBindingMatches(row, attachment, url, retry)) return;
     if (thumbnail.length == 0) {
       this.setChatPictureResult(row, attachment, true);
@@ -1062,7 +1063,7 @@ export class ChatMedia {
     // #ifndef APP-HARMONY
     if (this.chatMediaOrigins.has(url)) return;
     const resolved = await this.resolveChatImage(url, edge, retry == 0);
-    if (!this.canPrepareChatRowMedia(row, epoch, binding)) return;
+    if (!this.canPrepareChatRowMedia(row, epoch, binding, userInitiated)) return;
     if (!this.chatPictureBindingMatches(row, attachment, url, retry)) return;
     if (resolved == url) {
       if (isAuthProtectedFileUrl(url)) this.setChatPictureResult(row, attachment, true);
@@ -1080,7 +1081,12 @@ export class ChatMedia {
     this.scheduleChatMediaRefresh();
   }
 
-  private async prepareChatRowMedia(row: ImMsgRow, epoch: number, binding: number): Promise<void> {
+  private async prepareChatRowMedia(row: ImMsgRow, epoch: number, binding: number, userInitiated: boolean,
+    retryAttachment: ImMsgAtt | null): Promise<void> {
+    if (userInitiated) {
+      await this.prepareChatRowImage(row, retryAttachment, epoch, binding, true);
+      return;
+    }
     if (!this.view.timeline.chatRenderProtected.value) {
       // #ifdef APP-HARMONY
       if (this.view.timeline.chatScrolling.value) this.harmonyAvaHeldIds.add(row.msgId);
@@ -1088,45 +1094,48 @@ export class ChatMedia {
       this.resolveChatAvatarUrl(this.avatarRawOfRow(row));
     }
     if (row.imageUrl.length > 0 && !row.imageFailed && !row.imageLoaded) {
-      await this.prepareChatRowImage(row, null, epoch, binding);
+      await this.prepareChatRowImage(row, null, epoch, binding, userInitiated);
     }
     for (let i = 0; i < row.imageAtts.length; i++) {
-      if (!this.canPrepareChatRowMedia(row, epoch, binding)) return;
+      if (!this.canPrepareChatRowMedia(row, epoch, binding, userInitiated)) return;
       const attachment = row.imageAtts[i];
       if (attachment.imageFailed) continue;
       // #ifdef APP-HARMONY
-      if (attachment.thumbnailUrl.length == 0) await this.prepareChatRowImage(row, attachment, epoch, binding);
+      if (attachment.thumbnailUrl.length == 0) await this.prepareChatRowImage(row, attachment, epoch, binding, userInitiated);
       // #endif
       // #ifndef APP-HARMONY
-      if (!attachment.loaded) await this.prepareChatRowImage(row, attachment, epoch, binding);
+      if (!attachment.loaded) await this.prepareChatRowImage(row, attachment, epoch, binding, userInitiated);
       // #endif
     }
   }
 
-  resolveRowMedia(row: ImMsgRow): void {
-    if (row.mediaPrepared || this.chatImageWorkers >= this.CHAT_IMAGE_WORKERS) return;
-    if (this.view.timeline.chatScrolling.value && !row.local) return;
+  resolveRowMedia(row: ImMsgRow, userInitiated: boolean = false, retryAttachment: ImMsgAtt | null = null): void {
+    if (row.mediaPrepared || this.chatImageWorkers >= this.CHAT_IMAGE_WORKERS + (userInitiated ? 1 : 0)) return;
+    if (this.view.timeline.chatScrolling.value && !row.local && !userInitiated) return;
     const epoch = this.chatWindowMediaEpoch;
     const binding = this.view.timeline.chatRowBindingOf(row);
-    if (!this.canPrepareChatRowMedia(row, epoch, binding)) return;
+    if (!this.canPrepareChatRowMedia(row, epoch, binding, userInitiated)) return;
     row.mediaPrepared = true;
     if (row.imageUrl.length == 0 && row.imageAtts.length == 0) {
-      this.prepareChatRowMedia(row, epoch, binding);
+      this.prepareChatRowMedia(row, epoch, binding, userInitiated, retryAttachment);
       return;
     }
     this.chatImageWorkers += 1;
-    this.prepareChatRowMedia(row, epoch, binding)
+    this.prepareChatRowMedia(row, epoch, binding, userInitiated, retryAttachment)
       .catch((_error: any | null): void => {
-        if (this.canPrepareChatRowMedia(row, epoch, binding)) {
-          if (row.imageUrl.length > 0 && !row.imageLoaded) this.setChatPictureResult(row, null, true);
-          for (let i = 0; i < row.imageAtts.length; i++) {
-            if (!row.imageAtts[i].loaded) this.setChatPictureResult(row, row.imageAtts[i], true);
+        if (this.canPrepareChatRowMedia(row, epoch, binding, userInitiated)) {
+          if (userInitiated) this.setChatPictureResult(row, retryAttachment, true);
+          else {
+            if (row.imageUrl.length > 0 && !row.imageLoaded) this.setChatPictureResult(row, null, true);
+            for (let i = 0; i < row.imageAtts.length; i++) {
+              if (!row.imageAtts[i].loaded) this.setChatPictureResult(row, row.imageAtts[i], true);
+            }
           }
         }
       })
       .finally((): void => {
         if (epoch == this.chatWindowMediaEpoch && this.view.timeline.chatRowBindingOf(row) == binding &&
-            !this.canPrepareChatRowMedia(row, epoch, binding)) row.mediaPrepared = false;
+            !this.canPrepareChatRowMedia(row, epoch, binding, userInitiated)) row.mediaPrepared = false;
         this.chatImageWorkers -= 1;
         this.refreshChatWindowMedia();
       });
@@ -1650,27 +1659,6 @@ export class ChatMedia {
   //     拿时间猜窗口），用 onReady 这个真实首帧完成信号即可，图标不会「晚 1~2 秒」。
   // 实现：首帧只画骨架（页签不渲染内容、消息不落地），onReady 同一批放行页签内容 +
   // 首屏数据 + 头像真图 → 页签与内容、图标与文案同拍出现。
-  /** 鸿蒙「灰底热区」点击（<image> 未挂载期间的兜底）：先按需整段下载成 temp 再预览，
-   *  别把带不了 Bearer 的原址直接丢给预览器（那里同样是空白）；重试后仍回退原址＝
-   *  下载终态失败，原址预览只会得到空白页（用户视角「预览失败」），明确 toast 收场。 */
-  handleHarmonyPendingImageTap(url: string): void {
-    if (this.view.gestures.pageTapSwallowed()) return;
-    if (url.length == 0) return;
-    this.resolveChatImage(url, 260, false)
-      .then((resolved: string) => {
-        if (!this.view.session.isChatCurrent()) return;
-        if (resolved == url && isAuthProtectedFileUrl(url)) {
-          uni.showToast({ title: t("Mobile.Intervention.McpAsk.previewImageFailed"), icon: "none" });
-          return;
-        }
-        previewImageCompat([resolved], resolved);
-      })
-      .catch((_e: any | null) => {
-        if (!this.view.session.isChatCurrent()) return;
-        uni.showToast({ title: t("Mobile.Intervention.McpAsk.previewImageFailed"), icon: "none" });
-      });
-  }
-
   readonly harmonyImgOn = ref(false);
 
   /** 首帧渲染完成（onReady 兑现）时调用：放页签内容/真图、并释放 initHistory 落首屏。 */

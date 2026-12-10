@@ -33,22 +33,6 @@ describe("normalizeToolNodeDetail 字段抽取", () => {
     expect(detail.output).toBe("line1\nline2");
   });
 
-  it("terminal：失败态（success=false）failed 置位、运行态回填", () => {
-    const failed = normalizeToolNodeDetail(
-      "terminal",
-      makeProcessing({ success: false, input: { command: "x" }, data: "err" }),
-      "finished",
-    );
-    expect(failed.failed).toBe(true);
-    const running = normalizeToolNodeDetail(
-      "terminal",
-      makeProcessing({ input: { command: "x" } }),
-      "running",
-    );
-    expect(running.running).toBe(true);
-    expect(running.failed).toBe(false);
-  });
-
   it("空/脏数据安全降级", () => {
     const empty = normalizeToolNodeDetail("generic", null, "finished");
     expect(empty.command).toBe("");

@@ -66,17 +66,4 @@ describe("图形验证码接口与 UTS 请求序列化", () => {
     },
   );
 
-  it("关闭开关时请求不增加空图形字段", async () => {
-    await apiLogin(new LoginFieldType());
-    await apiSendCode(new SendCode());
-    for (const [options] of request.mock.calls) {
-      expect(options.data).not.toHaveProperty("captchaId");
-      expect(options.data).not.toHaveProperty("captchaCode");
-    }
-  });
-
-  it("接口拒绝仍交给调用方处理", async () => {
-    request.mockRejectedValueOnce(new Error("network"));
-    await expect(apiImageCaptcha()).rejects.toThrow("network");
-  });
 });

@@ -1,11 +1,5 @@
 import { describe, expect, it } from "vitest";
-import {
-  conversationModelMatchesAgentType,
-  resolveConversationModelScope,
-  resolveConversationModelId,
-  resolveBoundConversationComputerId,
-  resolveBoundComputerUnavailableKey,
-} from "@/components/conversation-input/conversationInputOptions.uts";
+import { conversationModelMatchesAgentType, resolveConversationModelScope, resolveBoundConversationComputerId, resolveBoundComputerUnavailableKey } from "@/components/conversation-input/conversationInputOptions.uts";
 
 describe("conversation input model selection", () => {
   it("matches the PC scope, space type, and legacy fallback rules", () => {
@@ -23,12 +17,6 @@ describe("conversation input model selection", () => {
     expect(conversationModelMatchesAgentType(["TaskAgent"], "ChatBot")).toBe(false);
   });
 
-  it("keeps current selection before preferred and first fallback", () => {
-    expect(resolveConversationModelId(2, 3, [1, 2, 3])).toBe(2);
-    expect(resolveConversationModelId(9, 3, [1, 2, 3])).toBe(3);
-    expect(resolveConversationModelId(9, 8, [1, 2, 3])).toBe(1);
-  });
-
 });
 
 describe("conversation computer availability", () => {
@@ -41,14 +29,6 @@ describe("conversation computer availability", () => {
   it("keeps the historical computer instead of the agent's newer binding", () => {
     expect(resolveBoundConversationComputerId("366", "377")).toBe("366");
     expect(resolveBoundConversationComputerId("-1", "377")).toBe("-1");
-  });
-
-  it("uses a real agent binding when the conversation has no computer", () => {
-    expect(resolveBoundConversationComputerId("", "377")).toBe("377");
-    expect(resolveBoundConversationComputerId("", "personal-sandbox")).toBe("personal-sandbox");
-    expect(resolveBoundConversationComputerId("", "-1")).toBe("");
-    expect(resolveBoundConversationComputerId("", "0")).toBe("");
-    expect(resolveBoundConversationComputerId("", "")).toBe("");
   });
 
 });

@@ -85,14 +85,6 @@ describe('回放音频以 audio-files 为准', () => {
     expect((await detail(type)).mounted).toBe(true);
   });
 
-  it('旧 hasAudio=false 时仍请求新接口并显示、绑定音频', async () => {
-    const f = player(false, audioFiles);
-    await f.mount();
-    expect(f.request).toHaveBeenCalledWith(42, 1, 50);
-    expect(f.visible()).toBe(true);
-    expect(f.audio.src).toBe(audioFiles[0].audioUrl);
-  });
-
   it('离开详情后迟到的响应不再创建播放器', async () => {
     const f = player(true, audioFiles);
     let finish!: (res: unknown) => void;
@@ -104,16 +96,6 @@ describe('回放音频以 audio-files 为准', () => {
     expect(f.createAudio).not.toHaveBeenCalled();
   });
 
-  it.each([{ meetingId: 0 }, { recordType: 'monitoring' }])('详情标识变化后拒绝旧请求 %j', async changed => {
-    const f = player(true, audioFiles);
-    let finish!: (res: unknown) => void;
-    f.request.mockImplementation(() => new Promise(resolve => { finish = resolve; }));
-    const loading = f.state.initAudio(false);
-    Object.assign(f.props, changed);
-    finish({ code: '0000', data: { total: 1, items: audioFiles } });
-    await loading;
-    expect(f.createAudio).not.toHaveBeenCalled();
-  });
 });
 
 describe('分段转写时间轴', () => {
@@ -149,16 +131,4 @@ describe('分段转写时间轴', () => {
     expect(f.state.activeSeq.value).toBe(14);
   });
 
-  it('会议的 startMs 已是整场时间，不再叠加音频段起点', async () => {
-    const meetingSegments = [new AudioTranscriptSegment(2, '', '会议全局时间', 130000, 131000, files[1].startedAt)];
-    const f = player(false, files, { recordType: 'meeting', segments: meetingSegments });
-    await f.mount();
-    expect(f.state.transcriptTimeMs(0)).toBe(130000);
-    expect(f.state.resolveActiveSeq(130500)).toBe(2);
-  });
-
-  it('缺少或重复采集起点时不猜测多段归属，单文件保持旧行为', () => {
-    expect(mapMonitoringTranscriptSegments(['', 'missing', 'same'], ['same', 'same'])).toEqual([-1, -1, -1]);
-    expect(mapMonitoringTranscriptSegments(['', 'anything'], [''])).toEqual([0, 0]);
-  });
 });

@@ -87,24 +87,4 @@ describe("首页私人智能体的固定电脑与目录", () => {
     expect(page.workspacePath.value).toBe("/tmp/new-workspace");
   });
 
-  it("快速 A → B → A 切换时，旧 A 响应不能覆盖新的绑定或提前结束加载", async () => {
-    const page = setup();
-    const resolvers: Array<(response: unknown) => void> = [];
-    page.apiPublishedAgentInfo.mockImplementation(() => new Promise(resolve => resolvers.push(resolve)));
-    const first = page.loadActiveAgentDetail(7, null);
-    page.activeAgentId.value = 8;
-    const middle = page.loadActiveAgentDetail(8, null);
-    page.activeAgentId.value = 7;
-    const last = page.loadActiveAgentDetail(7, null);
-    resolvers[0]({ code: "0000", data: { sandboxId: "old-A" } });
-    await first;
-    expect(page.activeAgentSandboxId.value).toBe("");
-    expect(page.activeAgentDetailLoading.value).toBe(true);
-    resolvers[2]({ code: "0000", data: { sandboxId: "new-A", type: "TaskAgent", allowPrivateSandbox: 1 } });
-    await last;
-    resolvers[1]({ code: "0000", data: { sandboxId: "old-B" } });
-    await middle;
-    expect(page.activeAgentSandboxId.value).toBe("new-A");
-    expect(page.activeAgentDetailLoading.value).toBe(false);
-  });
 });

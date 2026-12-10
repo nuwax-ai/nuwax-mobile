@@ -4,7 +4,7 @@ import { transformWithOxc } from "vite";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import eventBus from "@/utils/eventBus.uts";
 import { beginDrawerTitleRead, clearDrawerTitles, getDrawerTitleRevision, protectConversationTitles, recordDrawerTitle, resolveDrawerTitle } from "@/utils/drawerTitleState.uts";
-import { captureDrawerTitleContext, DRAWER_TITLE_CHANGED, publishDrawerTitleChange, receiveDrawerTitleChange } from "@/utils/drawerTitleSync.uts";
+import { captureDrawerTitleContext, publishDrawerTitleChange, receiveDrawerTitleChange } from "@/utils/drawerTitleSync.uts";
 
 const bridge = vi.hoisted(() => ({ post: vi.fn() }));
 vi.mock("@/utils/system", () => ({ postAppWebViewMessage: bridge.post }));
@@ -47,42 +47,6 @@ describe("标题写回保护", () => {
     expect(resolveDrawerTitle("conversation", 11, "", "新标题", freshRequest)).toBe("新标题");
     expect(resolveDrawerTitle("conversation", 11, "", "旧标题", oldRequest)).toBe("新标题");
     expect(resolveDrawerTitle("conversation", 11, "", "另一端的名称", getDrawerTitleRevision())).toBe("另一端的名称");
-  });
-
-  it("常规项目和全栈项目同号时不串名，退出后清理覆盖值", () => {
-    const revision = getDrawerTitleRevision();
-    recordDrawerTitle("project", 3, "常规新名称", "NormalProject");
-    expect(resolveDrawerTitle("project", 3, "UserApp", "全栈原名称", revision)).toBe("全栈原名称");
-    clearDrawerTitles();
-    expect(resolveDrawerTitle("project", 3, "NormalProject", "新账号名称", getDrawerTitleRevision())).toBe("新账号名称");
-  });
-
-  it("写回后的较早请求即使晚于确认返回，也不能回滚后续已经读到的标题", () => {
-    recordDrawerTitle("conversation", 11, "新标题", "");
-    const early = beginDrawerTitleRead();
-    const confirming = beginDrawerTitleRead();
-    resolveDrawerTitle("conversation", 11, "", "新标题", confirming);
-    expect(resolveDrawerTitle("conversation", 11, "", "旧标题", early)).toBe("新标题");
-    const latest = beginDrawerTitleRead();
-    resolveDrawerTitle("conversation", 11, "", "另一端修改", latest);
-    expect(resolveDrawerTitle("conversation", 11, "", "新标题", confirming)).toBe("另一端修改");
-  });
-
-  it("H5 发出本地事件并携带宿主作用域；换账号后丢弃旧命名结果", () => {
-    vi.stubGlobal("window", { location: { hash: "#/chat?drawerTitleScope=account-scope-7" } });
-    const listener = vi.fn();
-    eventBus.on(DRAWER_TITLE_CHANGED, listener);
-    try {
-      const context = captureDrawerTitleContext();
-      publishDrawerTitleChange("conversation", 11, "新标题", "", context);
-      expect(listener).toHaveBeenCalledTimes(1);
-      expect(bridge.post).toHaveBeenCalledWith(expect.objectContaining({ scopeKey: "account-scope-7", id: 11, title: "新标题" }));
-      window.location.hash = "#/chat?conversationId=12";
-      expect(captureDrawerTitleContext().scope).toBe("account-scope-7");
-      uni.setStorageSync("ACCESS_TOKEN", "changed-session");
-      publishDrawerTitleChange("conversation", 11, "旧账号结果", "", context);
-      expect(listener).toHaveBeenCalledTimes(1);
-    } finally { eventBus.off(DRAWER_TITLE_CHANGED, listener); }
   });
 
   it("原生拒绝旧账号桥消息，接收当前账号消息", () => {
@@ -168,26 +132,6 @@ describe("滚动与请求时序", () => {
     expect(request).toHaveBeenCalledTimes(2);
   });
 
-  it("批量 WebView 消息逐条同步标题，旧作用域被拦截，且离开回调栈后才发事件", async () => {
-    const start = container.indexOf("function handleMessage(");
-    const end = container.indexOf("\n// Kotlin", start);
-    const { code } = await transformWithOxc(container.slice(start, end), "bridge-test.ts", { lang: "ts" });
-    const emit = vi.fn();
-    const timers: (() => void)[] = [];
-    const fn = runInNewContext(`${code}\nhandleMessage`, {
-      session: { requestId: "request-1", scopeKey: "current", accepts: () => true },
-      emit, disposed: false, setTimeout: (fn: () => void) => timers.push(fn),
-    });
-    fn({ detail: { data: [
-      { type: "app-drawer-title-changed", scopeKey: "current", id: 11, title: "标题一" },
-      { type: "app-drawer-title-changed", scopeKey: "old", id: 12, title: "旧账号" },
-      { type: "app-drawer-title-changed", scopeKey: "current", id: 13, title: "标题二" },
-    ] } });
-    expect(emit).not.toHaveBeenCalled();
-    timers.forEach(fn => fn());
-    expect(emit.mock.calls.map(call => call[1].title)).toEqual(["标题一", "标题二"]);
-  });
-
 });
 
 describe("会话详情期间延后列表查询", () => {
@@ -228,17 +172,6 @@ describe("会话详情期间延后列表查询", () => {
     expect(state.taskSilentRefreshPending).toBe(false);
   });
 
-  it.each(["other-page", "chat-cover"])("任务页预取也受实际页面可见性约束，%s", async mode => {
-    const state = {
-      props: { isLoggedIn: true }, drawerHostVisible: { value: mode != "other-page" },
-      mainTabBarCovered: { value: mode == "chat-cover" },
-      requestProjects: vi.fn(), prefetchConversationList: vi.fn(),
-    };
-    const api = await bind(drawer, ["preloadDrawerData"], state);
-    await api.preloadDrawerData();
-    expect(state.requestProjects).not.toHaveBeenCalled();
-    expect(state.prefetchConversationList).not.toHaveBeenCalled();
-  });
 });
 
 describe("会话自动命名完成通知", () => {

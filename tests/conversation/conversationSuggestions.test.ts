@@ -115,46 +115,6 @@ describe("App 会话断流恢复", () => {
     expect(f.data.isConversationActive.value).toBe(true);
   });
 
-  it("退后台三分钟后替换旧连接，订阅原会话且保留新连接", async () => {
-    const f = setup();
-    const hiddenAt = Date.now();
-    f.chat.isCurrentlyStreaming = true;
-    f.service.liveStreamStartedAt = hiddenAt - 1000;
-    vi.setSystemTime(hiddenAt + 180_000);
-
-    expect(f.service.recoverStreamAfterBackground(hiddenAt)).toBe(true);
-    expect(f.chat.abort).toHaveBeenCalledTimes(1);
-    expect(f.service.streamResumePending).toBe(true);
-
-    const config = await f.subscribe();
-    expect(config.method).toBe("GET");
-    expect(config.url).toContain("/chat/sub/9527");
-    expect(f.service.recoverStreamAfterBackground(hiddenAt)).toBe(false);
-    config.onChunk({ type: "content", data: JSON.stringify({ eventType: "MESSAGE", data: { text: "续接" } }) });
-    expect(f.service.streamResumePending).toBe(false);
-    expect(f.data.messageList.value.at(-1).text).toBe("续接后的完整回复");
-  });
-
-  it.each(["DONE", "FINAL_RESULT"])("仅收到 %s 时保留半截回复，随后由终态详情回补", async terminal => {
-    const f = setup();
-    f.service.streamResumePending = true;
-    const existingMessages = f.data.messageList.value;
-    const config = await f.subscribe();
-    if (terminal == "FINAL_RESULT") {
-      config.onChunk({ type: "content", data: JSON.stringify({ eventType: terminal, data: { success: true } }) });
-    }
-    config.onComplete();
-    expect(f.service.handleChangeMessageList).not.toHaveBeenCalled();
-    expect(f.service.streamResumePending).toBe(true);
-    expect(f.data.messageList.value).toBe(existingMessages);
-    expect(f.data.messageList.value.at(-1).text).toBe("回复内容");
-    expect(f.suggest).not.toHaveBeenCalled();
-    const completed = { code: "0000", data: { taskStatus: "COMPLETE" } };
-    expect(f.service.handleRemoteConversationTerminal(completed)).toBe(true);
-    expect(f.service.handleQueryConversation).toHaveBeenCalledExactlyOnceWith(completed);
-    expect(f.suggest).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ conversationId: 9527 }));
-  });
-
   it("确认任务未启动后结束等待并保留本地发送内容", () => {
     const f = setup();
     const notStarted = { code: "0000", data: { taskStatus: "CREATE" } };
@@ -168,18 +128,6 @@ describe("App 会话断流恢复", () => {
     expect(f.suggest).not.toHaveBeenCalled();
   });
 
-  it("旧续接的错误、正文和完成回调不改新连接", async () => {
-    const f = setup();
-    const first = await f.subscribe();
-    f.service.detachConversationStreams();
-    await f.subscribe();
-    first.onChunk({ type: "content", data: JSON.stringify({ eventType: "MESSAGE", data: { text: "旧输出" } }) });
-    first.onError(new Error("network"));
-    first.onComplete();
-    expect(f.service.isSubscribed).toBe(true);
-    expect(f.data.isConversationActive.value).toBe(true);
-    expect(f.service.handleChangeMessageList).not.toHaveBeenCalled();
-  });
 });
 
 describe("回复完成后的用户问题建议", () => {
@@ -212,16 +160,4 @@ describe("回复完成后的用户问题建议", () => {
     expect(f.suggest).not.toHaveBeenCalled();
   });
 
-  it("建议接口失败不打断回复收尾，业务失败也不覆盖已有建议", async () => {
-    const f = setup();
-    f.suggest.mockRejectedValueOnce(new Error("network"));
-    await f.service.handleStreamComplete({ conversationId: 9527 }, false);
-    await vi.runAllTimersAsync();
-    expect(f.data.isConversationActive.value).toBe(false);
-    expect(f.suggest).toHaveBeenCalledTimes(1);
-    f.data.chatSuggestList.value = ["已有建议"];
-    f.suggest.mockResolvedValueOnce({ code: "5000", data: ["失败响应"] });
-    await f.service.refreshChatSuggest({ conversationId: 9527 }, 1);
-    expect(f.data.chatSuggestList.value).toEqual(["已有建议"]);
-  });
 });

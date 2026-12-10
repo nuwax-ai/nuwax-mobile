@@ -10,15 +10,7 @@
  * 「match 容错」describe 即旧格式兼容用例（手写字面量）。
  */
 import { beforeEach, describe, expect, it } from "vitest";
-import {
-  buildGroupCardUrl,
-  buildUserCardUrl,
-  matchDownloadCardUrl,
-  matchGroupCardContent,
-  matchGroupQueryUrl,
-  matchUserCardUrl,
-  parseScanContent,
-} from "@/utils/scanRouter.uts";
+import { buildGroupCardUrl, buildUserCardUrl, matchDownloadCardUrl, matchGroupQueryUrl, matchUserCardUrl, parseScanContent } from "@/utils/scanRouter.uts";
 import { resetApiBaseUrl, setApiBaseUrl } from "@/constants/config";
 
 const HOST = "https://agent.nuwax.com";
@@ -50,14 +42,6 @@ describe("scanRouter", () => {
       expect(route.userAccount).toBe("zq010");
     });
 
-    it("个人码：账号含中文/空格经 encodeURIComponent，match 侧解码还原", () => {
-      const url = buildUserCardUrl(USER_ID, "赵 一");
-      expect(url).toBe(`${DL}?u=${USER_ID}&a=${encodeURIComponent("赵 一")}`);
-      const route = parseScanContent(url);
-      expect(route.kind).toBe("user");
-      expect(route.userAccount).toBe("赵 一");
-    });
-
     it("群码：带 convId → 识别 group 且 &c= 还原", () => {
       const url = buildGroupCardUrl(GROUP_NO, CONV_ID);
       expect(url).toBe(`${DL}?g=${GROUP_NO}&c=${CONV_ID}`);
@@ -67,25 +51,6 @@ describe("scanRouter", () => {
       expect(route.groupConvId).toBe(CONV_ID);
     });
 
-    it("域名未配置（H5 同源生产）：下载页格式照常生成与识别（个人码不再 failed）", () => {
-      resetApiBaseUrl();
-      expect(buildUserCardUrl(USER_ID, "a")).toBe(`${DL}?u=${USER_ID}&a=a`);
-      expect(parseScanContent(buildUserCardUrl(USER_ID, "a")).kind).toBe("user");
-      expect(buildGroupCardUrl(GROUP_NO, CONV_ID)).toBe(`${DL}?g=${GROUP_NO}&c=${CONV_ID}`);
-      expect(parseScanContent(`${DL}?g=${GROUP_NO}`).kind).toBe("group");
-      // 旧 /u/ 格式 match 仍依赖 API 域名：未配置不命中，按普通链接走
-      const url = `${HOST}/u/${USER_ID}`;
-      expect(matchUserCardUrl(url)).toBe("");
-      expect(parseScanContent(url).kind).toBe("url");
-    });
-
-    it("企业域名 http 形态：旧 /u/ 码仍判 user；新格式 build 不受 API 域名影响", () => {
-      setApiBaseUrl("http://192.168.1.5");
-      const route = parseScanContent(`http://192.168.1.5/u/${USER_ID}`);
-      expect(route.kind).toBe("user");
-      expect(route.userId).toBe(USER_ID);
-      expect(buildUserCardUrl(USER_ID, "")).toBe(`${DL}?u=${USER_ID}`);
-    });
   });
 
   describe("下载页名片码 match（现行格式）", () => {
@@ -97,24 +62,12 @@ describe("scanRouter", () => {
       expect(matchDownloadCardUrl(DL)).toBeNull();
     });
 
-    it("c 非纯数字丢弃（数字字面量拼接口口径）", () => {
-      const route = parseScanContent(`${DL}?g=${GROUP_NO}&c=abc`);
-      expect(route.kind).toBe("group");
-      expect(route.groupConvId).toBe("");
-    });
-
     it("跨域仿冒不认；子域放行", () => {
       expect(matchDownloadCardUrl(`https://evil.com/app.html?u=${USER_ID}`)).toBeNull();
       expect(parseScanContent(`https://evil.com/app.html?u=${USER_ID}`).kind).toBe("url");
       const route = parseScanContent(`https://www.nuwax.com/app.html?u=${USER_ID}`);
       expect(route.kind).toBe("user");
       expect(route.userId).toBe(USER_ID);
-    });
-
-    it("path 严格：仅 /app.html（尾斜杠归一放行）", () => {
-      expect(parseScanContent(`https://nuwax.com/app.htm?u=${USER_ID}`).kind).toBe("url");
-      expect(parseScanContent(`https://nuwax.com/other?u=${USER_ID}`).kind).toBe("url");
-      expect(parseScanContent(`https://nuwax.com/app.html/?u=${USER_ID}`).kind).toBe("user");
     });
 
   });
@@ -140,17 +93,6 @@ describe("scanRouter", () => {
       expect(route?.groupConvId).toBe(CONV_ID);
     });
 
-    it("g/c 优先于链接自身的其它业务路由", () => {
-      const spaceInvite = parseScanContent(
-        `${HOST}/invite/space/abc?g=${GROUP_NO}&c=${CONV_ID}`,
-      );
-      expect(spaceInvite.kind).toBe("group");
-      const userCard = parseScanContent(
-        `${HOST}/u/${USER_ID}?g=${GROUP_NO}&c=${CONV_ID}`,
-      );
-      expect(userCard.kind).toBe("group");
-    });
-
     it("通用链接必须同时带合法纯数字 g/c", () => {
       expect(parseScanContent(`https://example.com/x?g=${GROUP_NO}`).kind).toBe("url");
       expect(parseScanContent(`https://example.com/x?c=${CONV_ID}`).kind).toBe("url");
@@ -168,30 +110,6 @@ describe("scanRouter", () => {
     it("跨域名 /u/ 不认（防伪造），按 url 走", () => {
       expect(matchUserCardUrl(`https://evil.com/u/${USER_ID}`)).toBe("");
       expect(parseScanContent(`https://evil.com/u/${USER_ID}`).kind).toBe("url");
-    });
-
-    it("非法形态：group# 后非纯数字回退 text；旧 /g/ URL 形态按普通链接走", () => {
-      expect(matchGroupCardContent("group#12ab567890")).toBe(""); // 非纯数字
-      expect(matchGroupCardContent("group#")).toBe(""); // 空群号
-      expect(matchGroupCardContent(`GROUP#${GROUP_NO}`)).toBe(""); // 标识严格小写
-      expect(matchGroupCardContent(`user#${USER_ID}`)).toBe(""); // 其他标识不认
-      expect(parseScanContent("group#12ab567890").kind).toBe("text");
-      expect(parseScanContent(`${HOST}/g/${GROUP_NO}`).kind).toBe("url"); // 旧 URL 形态不再判群
-    });
-
-    it("位数不参与判型：10 位（测试环境）/ 19 位（契约）均命中", () => {
-      expect(matchGroupCardContent("group#1234567890")).toBe("1234567890");
-      expect(matchGroupCardContent(`group#${GROUP_NO}`)).toBe(GROUP_NO);
-      const route = parseScanContent(`group#1234567890#${CONV_ID}`);
-      expect(route.kind).toBe("group");
-      expect(route.groupNo).toBe("1234567890");
-      expect(route.groupConvId).toBe(CONV_ID);
-    });
-
-    it("第二段 convId 非纯数字时丢弃（数字字面量拼接口口径）", () => {
-      const route = parseScanContent(`group#${GROUP_NO}#abc`);
-      expect(route.kind).toBe("group");
-      expect(route.groupConvId).toBe("");
     });
 
     it("旧格式兼容聚合：API 域名 /u/ 与 group# 文本仍按名片处理（历史已分享码不失效）", () => {

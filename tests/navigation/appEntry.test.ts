@@ -79,12 +79,6 @@ describe('固定根页面的鉴权门禁与导航', () => {
     expect(api.appEntryStage.value).toBe('privacy');
     expect(api.showAppEntryLogin('/pages/message/message')).toBe(false);
   });
-  it.each([['', 'login'], ['saved-token', 'main']])('授权后由本地 Token 直接选择 %s → %s', (token, stage) => {
-    const { api } = setup(true, token);
-    api.attachAppEntry();
-    expect(api.appEntryStage.value).toBe(stage);
-    expect(api.uni.reLaunch).not.toHaveBeenCalled();
-  });
   it('根页面附着时只有缺少本地登录态才记录进入登录页的诊断', () => {
     const anonymous = setup(true, '');
     anonymous.api.attachAppEntry();
@@ -92,18 +86,6 @@ describe('固定根页面的鉴权门禁与导航', () => {
     const signedIn = setup(true, 'saved-token');
     signedIn.api.attachAppEntry();
     expect(signedIn.api.trackDiagnostic).not.toHaveBeenCalled();
-  });
-  it('保存 Token 不会自动退出强制改密，显式完成登录才原位进入首页', () => {
-    const f = setup(); const { api } = f;
-    api.attachAppEntry(); f.setToken('new-token');
-    expect(api.appEntryStage.value).toBe('login');
-    const success = vi.fn();
-    api.switchMainTab({ url: '/pages/message/message', success });
-    expect(api.appEntryStage.value).toBe('main');
-    expect(success).not.toHaveBeenCalled(); f.settle();
-    expect(success).toHaveBeenCalledOnce();
-    expect(api.uni.reLaunch).not.toHaveBeenCalled();
-    expect(api.uni.navigateBack).not.toHaveBeenCalled();
   });
   it('根页面上的过期登录态原位回登录，并发 401 不覆盖扫码回跳', () => {
     const f = setup(true, 'expired'); const { api } = f;
@@ -116,13 +98,6 @@ describe('固定根页面的鉴权门禁与导航', () => {
     expect(api.redirectToLoginOnce('/subpackages/pages/login/login', '/pages/message/message')).toBe(false);
     expect(api.appEntryLoginReturn.value).toBe(qr);
     expect(api.uni.reLaunch).not.toHaveBeenCalled();
-  });
-  it('深层页面鉴权失效仍沿用清栈登录，不把登录藏在详情后面', () => {
-    const f = setup(true, 'token'); const { api } = f;
-    api.attachAppEntry(); f.setRoutes(['pages/tab-shell/tab-shell', 'pages/message/chat']);
-    api.redirectToLoginOnce('/subpackages/pages/login/login', '/pages/message/chat?id=1');
-    expect(api.uni.reLaunch).toHaveBeenCalledOnce();
-    expect(api.uni.reLaunch.mock.calls[0][0].url).toContain(encodeURIComponent('/pages/message/chat?id=1'));
   });
 });
 

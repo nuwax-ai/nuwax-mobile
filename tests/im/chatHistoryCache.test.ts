@@ -18,6 +18,7 @@ function fixture() {
     msgId: `m${i}`, seq: i * 3 + 10, sendTime: i, bodyText: `body ${i}`, imageUrl: `image-${i}`,
   }));
   const messages = { value: original.slice() };
+  const chatScrolling = { value: false };
   const session = { isChatActive: () => true, convId: { value: "conversation" } };
   const fetchPage = vi.fn(async (_convId: string, before: number, limit: number) => ({
     records: original.filter(row => row.seq < before).slice(-limit).map(row => ({ ...row, convId: "conversation" })),
@@ -26,7 +27,7 @@ function fixture() {
   const cache = new Cache({
     session,
     timeline: {
-      messages, applyHistoryRowBodies: (changes: Map<number, ImMsgRow>) => {
+      messages, chatScrolling, applyHistoryRowBodies: (changes: Map<number, ImMsgRow>) => {
         changes.forEach((row, index) => { messages.value[index] = row; });
       }, chatRowIndices: new Map(original.map((row, i) => [row.msgId, i])),
       isChatVideoPinned: () => false,
@@ -42,7 +43,7 @@ function fixture() {
     await vi.runAllTimersAsync();
     expect(cache.measurements()).toContain("resident_rows=" + messages.value.filter(row => row.historyReservedHeight <= 0).length + " ");
   };
-  return { cache, move, fetchPage, original, messages, session };
+  return { cache, move, fetchPage, original, messages, session, chatScrolling };
 }
 
 afterEach(() => vi.useRealTimers());
@@ -66,6 +67,24 @@ it("bounds resident history and restores the same messages through three 500-row
   expect(messages.value[256].bodyText).toBe("body 256");
   expect(fetchPage.mock.calls.some(([, cursor]) => cursor === original[19].seq + 1)).toBe(true);
   expect(fetchPage.mock.calls.some(([, cursor]) => cursor === original[379].seq + 1)).toBe(true);
+});
+
+it("restores the moving window first and waits for scroll idle before prefetching adjacent pages", async () => {
+  const { cache, move, fetchPage, messages, chatScrolling } = fixture();
+  await move(488);
+  fetchPage.mockClear();
+  chatScrolling.value = true;
+  await move(200);
+  expect(messages.value[200].bodyText).toBe("body 200");
+  expect(messages.value[180].historyReservedHeight).toBeGreaterThan(0);
+  expect(messages.value[220].historyReservedHeight).toBeGreaterThan(0);
+  expect(fetchPage).toHaveBeenCalledTimes(1);
+
+  chatScrolling.value = false;
+  cache.update(new ImRowWindow(200, 212, 0, 0));
+  await vi.runAllTimersAsync();
+  expect(messages.value[180].bodyText).toBe("body 180");
+  expect(messages.value[220].bodyText).toBe("body 220");
 });
 
 it("discards responses from an invalidated page and keeps newer revocations", async () => {

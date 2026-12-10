@@ -12,6 +12,7 @@ import { apiResCode, apiResData, apiResMessage } from "@/utils/apiResponse";
 import { CHAT_DRAFTS_CHANGED, getChatDraft, getChatDraftRevision, setChatDraft } from "@/utils/im/chatDrafts";
 import { ChatStagedMedia as StagedImage } from "@/utils/im/chatStagedMedia";
 import { isWorkCommercialBlockedSync } from "@/utils/workCommercial";
+import { resolveRepoRequestOrigin } from "@/utils/repoLibraryLink";
 import type { ChatViewRuntime } from "./chat-view-runtime";
 import { t } from "./chat-text";
 
@@ -1256,7 +1257,7 @@ export class ChatComposer {
    * 加号面板磁贴统一入口（模板只捕获本函数，不逐格捕获各业务函数）：
    * 先收面板/键盘，再按格分派到原链路——相册/拍摄走 handlePickImage，文件走
    * handlePickFile，视频通话复用原顶栏摄像头的动作单（handleHeaderAction('call')），
-   * 资料打开任务页同款资料库弹窗（★面板保持展开，选完回填 @文档名），待办复用
+   * 资料打开任务页同款资料库弹窗（★面板保持展开，选完回填文档地址），待办复用
    * handleHeaderAction('todo')（群会话带 groupConvId）。
    * ★须定义在以上各函数之后（UTS→Kotlin 先用后定义会报「找不到名称」）。
    */
@@ -1304,24 +1305,41 @@ export class ChatComposer {
   }
 
   /**
-   * 资料库弹窗选中一篇资料：与任务页同款回填 —— 在聊天输入框里插入「@文档名」。
-   * 聊天输入只有纯文本，没有任务页 editor 的 chip 结构，所以直接落 @名称 文本；
-   * 同名已存在不重复插。★不主动聚焦、不收加号面板：选完仍可继续挑或点输入框再输入。
+   * 资料库弹窗选中一篇资料：把文档地址插进聊天输入框（不是「@文档名」）。
+   *
+   * 地址口径对齐 PC 端文档卡片（nuwax-im `lib/repoDocLink.ts`）：正文只由
+   * `/repo/doc/{slugId}` 链接与空白组成时整条渲染成资料卡片；带上请求域名是为了
+   * App 内也能被裸链解析成可点链接（站内相对路径 App 正文不认作链接）。
+   * 同名/同一文档已存在不重复插（地址含 slugId，比文档名判重更准）。
+   * ★不主动聚焦、不收加号面板：选完仍可继续挑或点输入框再输入。
    */
   handleKnowledgeSelect(item: UTSJSONObject): void {
     this.knowledgeSheetVisible.value = false;
-    const name = item["name"] != null ? `${item["name"]}` : "";
-    if (name.length == 0) {
+    const slugId = item["slugId"] != null ? `${item["slugId"]}` : "";
+    if (slugId.length == 0) {
       return;
     }
-    const token = `@${name}`;
+    // 请求域名取不到时退回站内相对路径：PC 端卡片仍能识别，App 内退化成纯文本
+    const origin = resolveRepoRequestOrigin();
+    const docPath = `/repo/doc/${slugId}`;
+    const link = origin.length > 0 ? `${origin}${docPath}` : docPath;
     const current = this.inputText.value;
-    if (current.indexOf(token) >= 0) {
+    if (current.indexOf(link) >= 0) {
       return;
     }
     // 与正文之间留一个空格；尾部再留一个空格，方便接着输入
-    const sep = current.length > 0 && current.substring(current.length - 1) != " " ? " " : "";
-    this.inputText.value = current + sep + token + " ";
+    const lastChar = current.length > 0 ? current.charAt(current.length - 1) : "";
+    const sep = current.length > 0 && lastChar != " " && lastChar != "\n" ? " " : "";
+    const nextText = current + sep + link + " ";
+    this.inputText.value = nextText;
+    // #ifdef APP-HARMONY
+    // 程序化写正文后鸿蒙 Quill 会把光标复位到开头，须在编辑器实例上重写并钉到末尾（同 appendMentionText）
+    nextTick((): void => {
+      const proxy = this.chatMessageEditorRef.value as ComponentPublicInstance | null;
+      if (proxy != null) proxy.$callMethod("setTextAndSelection", nextText, nextText.length);
+    });
+    // #endif
+    this.pinIosInputCaretAtEnd(nextText);
   }
 
   /**

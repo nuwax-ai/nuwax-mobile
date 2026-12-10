@@ -86,7 +86,8 @@ const listDiagnostics = createListDiagnosticPerformance("/pages/example/example"
 | `custom.perf.conversation_avatars` | App 消息列表头像汇总，用 `list_instance` 与首屏、滚动事件对齐。`stage` 标记列表显示、隐藏、回前台或定时汇总。记录图片层数、待加载数和峰值，加载成功、失败、取消、最长耗时，以及页面级缓存和待重试数量。 |
 | `custom.perf.im_work` | 采样预加载会话创建／重建／复用、消息列表刷新和头像地址解析／回填、聊天历史初始化／翻页／合并、已读回执、智能体标记重算和媒体刷新。每种工作每次回前台先记一笔，后续同一实例按 8 秒节流。 |
 | `custom.perf.chat_lifecycle` | 按 `list_instance` 关联会话初始化、显示、隐藏、回前台和销毁。预热入口用 `generation` 对应 `pull_chat_prepare` 或 `pull_chat_reuse` 的 `items`。可对照 `rows` 和 `live` 观察单实例的数据量与当前已初始化的实例数。 |
-| `custom.perf.chat_window` | 按实例汇总消息行渲染窗口。记录当前行数和采样窗口峰值，以及行键新增、移除、复用换绑的次数。每 8 秒随列表更新汇总，隐藏或销毁时结算。 |
+| `custom.perf.chat_window` | 按实例汇总消息行渲染窗口。记录当前行数和采样窗口峰值，以及行键新增、移除、复用换绑的次数。`retired_rows_total` 为实例累计释放的行绑定数，覆盖离窗和同一消息的数据对象替换。每 8 秒随列表更新汇总，隐藏或销毁时结算。 |
+| `custom.perf.chat_history_anchor` | 长历史滚动停稳后记录首条可见消息索引，以及常驻、恢复、淘汰行数与历史原始记录体积。按 `list_instance` 和 `foreground` 与窗口采样对齐。 |
 | `custom.perf.chat_history_page` | 历史翻页的请求等待 `source_ms`、本地插入与定位准备耗时 `apply_ms`，以及返回条数和结果。正常页每 8 秒抽样。失败或本地准备至少 500ms 时立即记录。 |
 | `custom.perf.im_add_buddy` | 添加伙伴页记录搜索与提交，包含用户或智能体页签、结果类型、结果条数、耗时和回前台轮次。 |
 | `app_memory_warning` | 系统交付的 App 内存告警。平台提供告警级别时用 `status` 记录。 |

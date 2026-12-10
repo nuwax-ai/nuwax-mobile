@@ -49,7 +49,7 @@ it.each(["APP-HARMONY", "APP-ANDROID", "APP-IOS"])("prepares protected chat imag
       chatScrolling,
       chatRenderProtected: ref(false),
       historyDiagnostics: { listInstance: "test" },
-      isChatRowDetailed: () => true,
+      chatRowBindingOf: () => 1,
     },
   });
   vi.spyOn(media, "scheduleChatMediaRefresh").mockImplementation(() => {});
@@ -90,10 +90,14 @@ it.each(["APP-HARMONY", "APP-ANDROID", "APP-IOS"])("prepares protected chat imag
     media.handleAvatarLoad(image, image.senderAvatar);
     expect(media.avatarLoadedOf(image.senderAvatar)).toBe(true);
     media.releaseChatWindowRow(image);
+    expect(image.imageThumbnailUrl).toBe("");
+    expect(image.imageUrl).toBe("/api/f/image.png");
     media.harmonyAvaHeldIds.add(rehydrated.msgId);
     expect(media.avatarLoadedOf(rehydrated.senderAvatar)).toBe(true);
     expect(media.harmonyAvaHoldOf(rehydrated)).toBe(false);
     media.view.timeline.messages.value[0] = rehydrated;
+    media.restoreCachedChatWindowRow(rehydrated);
+    expect(rehydrated.imageThumbnailUrl).toBe("/tmp/api/f/image.png.thumbnail.png");
     media.resolveRowMedia(rehydrated);
     await vi.waitFor(() => expect(rehydrated.imageThumbnailUrl).toBe("/tmp/api/f/image.png.thumbnail.png"));
     expect(resolveDisplayImageUrl.mock.calls.filter(([url]) => url === image.imageUrl)).toHaveLength(1);
@@ -101,36 +105,61 @@ it.each(["APP-HARMONY", "APP-ANDROID", "APP-IOS"])("prepares protected chat imag
   }
 });
 
-it("drops an image resolution that returns after its visible media was parked", async () => {
+it.each(["pressure", "leave and re-enter"])("drops a late image result after %s", async (cause) => {
   const ref = <T>(value: T) => ({ value });
   const image = Object.assign(new ImMsgRow(), { msgId: "photo", imageUrl: "/api/f/photo.png" });
   let finish!: (value: string) => void;
+  let finishCurrent!: (value: string) => void;
   const waiting = new Promise<string>(resolve => { finish = resolve; });
   const Media = loadUtsClass("pages/message/components/chat-view-runtime/chat-media.uts", "ChatMedia", {
     ref, ChatAudioPlayback: class {}, chatVideoFullscreen: ref(false),
     createImWorkSampler: () => () => {},
   }, "APP-ANDROID");
   const chatRenderProtected = ref(false);
+  const range = ref({ start: 0, end: 1 });
+  let binding = 1;
   const media = new Media({
     session: { isChatActive: () => true, isChatCurrent: () => true, isGroupLike: ref(true), peerAvatar: ref("") },
     presentation: { isMine: () => false },
     timeline: {
       messages: ref([image]), chatRowIndices: new Map([["photo", 0]]),
-      chatRenderWindow: ref({ start: 0, end: 1 }), chatScrolling: ref(false), chatRenderProtected,
-      historyDiagnostics: { listInstance: "test" }, isChatRowDetailed: () => true,
+      chatRenderWindow: range, chatScrolling: ref(false), chatRenderProtected,
+      historyDiagnostics: { listInstance: "test" }, chatRowBindingOf: () => binding,
     },
   });
-  vi.spyOn(media, "resolveChatImage").mockReturnValue(waiting);
+  const resolve = vi.spyOn(media, "resolveChatImage").mockReturnValueOnce(waiting);
+  vi.spyOn(media, "preloadChatVideos").mockImplementation(() => {});
+  vi.spyOn(media, "scheduleChatMediaRefresh").mockImplementation(() => {});
   media.resolveRowMedia(image);
   expect(media.activeChatImageWorkers()).toBe(1);
-  chatRenderProtected.value = true;
-  media.pauseChatWindowMedia();
-  finish("/tmp/photo.png");
+  if (cause === "pressure") {
+    chatRenderProtected.value = true;
+    media.pauseChatWindowMedia();
+  } else {
+    range.value = { start: 1, end: 1 };
+    binding = 0;
+    media.releaseChatWindowRow(image);
+    expect(image.mediaPrepared).toBe(false);
+    range.value = { start: 0, end: 1 };
+    binding = 2;
+    resolve.mockReturnValueOnce(new Promise<string>(resolve => { finishCurrent = resolve; }));
+    media.resolveRowMedia(image);
+    expect(media.activeChatImageWorkers()).toBe(2);
+  }
+  finish("/tmp/obsolete.png");
 
-  await vi.waitFor(() => expect(media.activeChatImageWorkers()).toBe(0));
-  expect(image.imageUrl).toBe("/api/f/photo.png");
-  expect(image.mediaPrepared).toBe(false);
-  expect(media.isChatMediaBelowLowWater()).toBe(true);
+  if (cause === "leave and re-enter") {
+    await vi.waitFor(() => expect(media.activeChatImageWorkers()).toBe(1));
+    expect(image.imageUrl).toBe("/api/f/photo.png");
+    expect(image.mediaPrepared).toBe(true);
+    finishCurrent("/tmp/current.png");
+    await vi.waitFor(() => expect(image.imageUrl).toBe("/tmp/current.png"));
+  } else {
+    await vi.waitFor(() => expect(media.activeChatImageWorkers()).toBe(0));
+    expect(image.imageUrl).toBe("/api/f/photo.png");
+    expect(image.mediaPrepared).toBe(false);
+    expect(media.isChatMediaBelowLowWater()).toBe(true);
+  }
 });
 
 it("evicts only cold thumbnails and releases decodes that finish after disposal", async () => {
@@ -149,6 +178,27 @@ it("evicts only cold thumbnails and releases decodes that finish after disposal"
   finish("pending.png");
   await expect(loading).resolves.toBe("");
   expect(release.mock.calls.map(([path]) => path)).toEqual(["old.png", "pinned.png", "recent.png", "pending.png"]);
+  expect(cache.size()).toBe(0);
+  expect(cache.estimatedBytes()).toBe(0);
+});
+
+it("returns a settled thumbnail path without a decode and keeps it warm", async () => {
+  const cache = new ChatThumbnailCache();
+  const release = vi.fn();
+  const load = (key: string) => cache.resolve(key, 10, async () => key + ".png", release);
+  await load("warm");
+  await load("older");
+  let finish!: (path: string) => void;
+  const loading = cache.resolve("pending", 10, () => new Promise(resolve => { finish = resolve; }), release);
+  expect(cache.cachedPath("pending")).toBe("");
+  expect(cache.cachedPath("missing")).toBe("");
+  expect(cache.cachedPath("warm")).toBe("warm.png");
+  expect(cache.trim(new Set(), 2, 1000, release)).toBe(1);
+  expect(release.mock.calls).toEqual([["older.png"]]);
+  cache.clear(release);
+  finish("pending.png");
+  await expect(loading).resolves.toBe("");
+  expect(release.mock.calls).toEqual([["older.png"], ["warm.png"], ["pending.png"]]);
   expect(cache.size()).toBe(0);
   expect(cache.estimatedBytes()).toBe(0);
 });
@@ -185,7 +235,7 @@ it("shows a terminal picture failure and retries only the clicked attachment", a
     presentation: { isMine: () => false },
     timeline: {
       messages: ref([row]), chatRowIndices: new Map([[row.msgId, 0]]), chatRenderWindow: ref({ start: 0, end: 1 }),
-      chatRenderProtected: ref(false), isChatRowDetailed: () => true,
+      chatRenderProtected: ref(false), chatRowBindingOf: () => 1,
       chatScrolling: ref(false), historyDiagnostics: { listInstance: "test" },
     },
   });

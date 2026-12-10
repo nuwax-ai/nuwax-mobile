@@ -470,9 +470,10 @@ export class ChatMedia {
     msgId: string,
     url: string,
     allowAk: boolean = true,
-    automatic: boolean = false,
+    automaticBinding: number = 0,
   ): Promise<void> {
     const epoch = this.chatWindowMediaEpoch;
+    const timeline = this.view.timeline;
     this.videoLoadingId.value = msgId;
     this.videoLoadPercent.value = -1;
     try {
@@ -483,13 +484,13 @@ export class ChatMedia {
         }
       }, allowAk);
       if (!this.view.session.isChatCurrent()) return;
-      const timeline = this.view.timeline;
-      if (automatic && (epoch != this.chatWindowMediaEpoch || timeline.chatRenderProtected.value)) return;
       const index = timeline.chatRowIndices.get(msgId);
       const row = index != null && index < timeline.messages.value.length ? timeline.messages.value[index] : null;
+      if (automaticBinding > 0 && (row == null || timeline.chatRowBindingOf(row) != automaticBinding ||
+          epoch != this.chatWindowMediaEpoch || timeline.chatRenderProtected.value || !this.view.session.isChatActive())) return;
       if (row != null && row.msgId == msgId && row.videoUrl == url) {
         row.videoPlayUrl = src;
-        if (automatic) this.autoRenderedVideoId = msgId;
+        if (automaticBinding > 0) this.autoRenderedVideoId = msgId;
       }
       // Android 原地属性变更不触发行重渲：整表重建调度出首帧（同下方图片回填）
       this.scheduleChatMediaRefresh();
@@ -519,11 +520,13 @@ export class ChatMedia {
       }
     }
     if (pending == null) return;
+    const binding = timeline.chatRowBindingOf(pending);
+    if (binding == 0) return;
     this.chatVideoPreloadBusy = true;
     this.chatVideoPreviewPrepared = true;
     pending.videoAutoAttempted = true;
     try {
-      await this.preloadChatVideoRow(pending.msgId, pending.videoUrl, true, true);
+      await this.preloadChatVideoRow(pending.msgId, pending.videoUrl, true, binding);
     } finally {
       this.chatVideoPreloadBusy = false;
     }
@@ -933,8 +936,13 @@ export class ChatMedia {
   }
 
   releaseChatWindowRow(row: ImMsgRow): void {
-    // #ifdef APP-HARMONY
     row.mediaPrepared = false;
+    if (this.autoRenderedVideoId.length > 0 && row.msgId == this.autoRenderedVideoId &&
+        !isChatVideoPlaying(this.chatVideoKeyOf(row.msgId))) {
+      row.videoPlayUrl = "";
+      this.autoRenderedVideoId = "";
+    }
+    // #ifdef APP-HARMONY
     if (row.imageThumbnailUrl.length > 0) {
       row.imageThumbnailUrl = "";
       row.imageLoaded = false;
@@ -946,6 +954,24 @@ export class ChatMedia {
     }
     this.harmonyAvaHeldIds.delete(row.msgId);
     this.scheduleChatMediaTrim();
+    // #endif
+  }
+
+  restoreCachedChatWindowRow(row: ImMsgRow): void {
+    // #ifdef APP-HARMONY
+    if (this.view.timeline.chatRenderProtected.value) return;
+    if (row.imageUrl.length > 0 && !row.imageFailed && row.imageThumbnailUrl.length == 0) {
+      const original = this.chatMediaOrigins.get(row.imageUrl) ?? row.imageUrl;
+      const retry = row.imageRetry == 0 ? "" : `retry-${row.imageRetry}:`;
+      row.imageThumbnailUrl = this.chatThumbnails.cachedPath(`${this.CHAT_ATTACHMENT_THUMBNAIL_EDGE}:${retry}${original}`);
+    }
+    for (let i = 0; i < row.imageAtts.length; i++) {
+      const attachment = row.imageAtts[i];
+      if (attachment.url.length == 0 || attachment.imageFailed || attachment.thumbnailUrl.length > 0) continue;
+      const original = this.chatMediaOrigins.get(attachment.url) ?? attachment.url;
+      const retry = attachment.imageRetry == 0 ? "" : `retry-${attachment.imageRetry}:`;
+      attachment.thumbnailUrl = this.chatThumbnails.cachedPath(`${this.CHAT_ATTACHMENT_THUMBNAIL_EDGE}:${retry}${original}`);
+    }
     // #endif
   }
 
@@ -962,10 +988,10 @@ export class ChatMedia {
     return index != null && index >= range.start && index < range.end;
   }
 
-  private canPrepareChatRowMedia(row: ImMsgRow, epoch: number): boolean {
-    return epoch == this.chatWindowMediaEpoch && row.historyReservedHeight <= 0 &&
+  private canPrepareChatRowMedia(row: ImMsgRow, epoch: number, binding: number): boolean {
+    return binding > 0 && epoch == this.chatWindowMediaEpoch && row.historyReservedHeight <= 0 &&
       !this.view.timeline.chatRenderProtected.value &&
-      this.chatMediaRowInWindow(row) && this.view.timeline.isChatRowDetailed(row.msgId);
+      this.chatMediaRowInWindow(row) && this.view.timeline.chatRowBindingOf(row) == binding;
   }
 
   private setChatPictureResult(row: ImMsgRow, attachment: ImMsgAtt | null, failed: boolean): void {
@@ -1010,7 +1036,7 @@ export class ChatMedia {
       : attachment.url == url && attachment.imageRetry == retry && row.imageAtts.includes(attachment);
   }
 
-  private async prepareChatRowImage(row: ImMsgRow, attachment: ImMsgAtt | null, epoch: number): Promise<void> {
+  private async prepareChatRowImage(row: ImMsgRow, attachment: ImMsgAtt | null, epoch: number, binding: number): Promise<void> {
     const url = attachment == null ? row.imageUrl : attachment.url;
     const retry = attachment == null ? row.imageRetry : attachment.imageRetry;
     const edge = attachment == null ? 300 : 260;
@@ -1019,10 +1045,7 @@ export class ChatMedia {
     const original = this.chatMediaOrigins.get(url) ?? url;
     const thumbnail = await this.resolveChatThumbnail(original, this.CHAT_ATTACHMENT_THUMBNAIL_EDGE, retry,
       (): Promise<string> => this.resolveChatImage(original, edge, retry == 0));
-    if (!this.canPrepareChatRowMedia(row, epoch)) {
-      row.mediaPrepared = false;
-      return;
-    }
+    if (!this.canPrepareChatRowMedia(row, epoch, binding)) return;
     if (!this.chatPictureBindingMatches(row, attachment, url, retry)) return;
     if (thumbnail.length == 0) {
       this.setChatPictureResult(row, attachment, true);
@@ -1037,11 +1060,9 @@ export class ChatMedia {
     }
     // #endif
     // #ifndef APP-HARMONY
+    if (this.chatMediaOrigins.has(url)) return;
     const resolved = await this.resolveChatImage(url, edge, retry == 0);
-    if (!this.canPrepareChatRowMedia(row, epoch)) {
-      row.mediaPrepared = false;
-      return;
-    }
+    if (!this.canPrepareChatRowMedia(row, epoch, binding)) return;
     if (!this.chatPictureBindingMatches(row, attachment, url, retry)) return;
     if (resolved == url) {
       if (isAuthProtectedFileUrl(url)) this.setChatPictureResult(row, attachment, true);
@@ -1059,26 +1080,25 @@ export class ChatMedia {
     this.scheduleChatMediaRefresh();
   }
 
-  private async prepareChatRowMedia(row: ImMsgRow, epoch: number): Promise<void> {
+  private async prepareChatRowMedia(row: ImMsgRow, epoch: number, binding: number): Promise<void> {
     if (!this.view.timeline.chatRenderProtected.value) {
       // #ifdef APP-HARMONY
       if (this.view.timeline.chatScrolling.value) this.harmonyAvaHeldIds.add(row.msgId);
       // #endif
       this.resolveChatAvatarUrl(this.avatarRawOfRow(row));
     }
-    if (row.imageUrl.length > 0 && !row.imageFailed && !row.imageLoaded) await this.prepareChatRowImage(row, null, epoch);
+    if (row.imageUrl.length > 0 && !row.imageFailed && !row.imageLoaded) {
+      await this.prepareChatRowImage(row, null, epoch, binding);
+    }
     for (let i = 0; i < row.imageAtts.length; i++) {
-      if (!this.canPrepareChatRowMedia(row, epoch)) {
-        row.mediaPrepared = false;
-        return;
-      }
+      if (!this.canPrepareChatRowMedia(row, epoch, binding)) return;
       const attachment = row.imageAtts[i];
       if (attachment.imageFailed) continue;
       // #ifdef APP-HARMONY
-      if (attachment.thumbnailUrl.length == 0) await this.prepareChatRowImage(row, attachment, epoch);
+      if (attachment.thumbnailUrl.length == 0) await this.prepareChatRowImage(row, attachment, epoch, binding);
       // #endif
       // #ifndef APP-HARMONY
-      if (!attachment.loaded) await this.prepareChatRowImage(row, attachment, epoch);
+      if (!attachment.loaded) await this.prepareChatRowImage(row, attachment, epoch, binding);
       // #endif
     }
   }
@@ -1087,23 +1107,26 @@ export class ChatMedia {
     if (row.mediaPrepared || this.chatImageWorkers >= this.CHAT_IMAGE_WORKERS) return;
     if (this.view.timeline.chatScrolling.value && !row.local) return;
     const epoch = this.chatWindowMediaEpoch;
-    if (!this.canPrepareChatRowMedia(row, epoch)) return;
+    const binding = this.view.timeline.chatRowBindingOf(row);
+    if (!this.canPrepareChatRowMedia(row, epoch, binding)) return;
     row.mediaPrepared = true;
     if (row.imageUrl.length == 0 && row.imageAtts.length == 0) {
-      this.prepareChatRowMedia(row, epoch);
+      this.prepareChatRowMedia(row, epoch, binding);
       return;
     }
     this.chatImageWorkers += 1;
-    this.prepareChatRowMedia(row, epoch)
+    this.prepareChatRowMedia(row, epoch, binding)
       .catch((_error: any | null): void => {
-        if (this.canPrepareChatRowMedia(row, epoch)) {
+        if (this.canPrepareChatRowMedia(row, epoch, binding)) {
           if (row.imageUrl.length > 0 && !row.imageLoaded) this.setChatPictureResult(row, null, true);
           for (let i = 0; i < row.imageAtts.length; i++) {
             if (!row.imageAtts[i].loaded) this.setChatPictureResult(row, row.imageAtts[i], true);
           }
-        } else row.mediaPrepared = false;
+        }
       })
       .finally((): void => {
+        if (epoch == this.chatWindowMediaEpoch && this.view.timeline.chatRowBindingOf(row) == binding &&
+            !this.canPrepareChatRowMedia(row, epoch, binding)) row.mediaPrepared = false;
         this.chatImageWorkers -= 1;
         this.refreshChatWindowMedia();
       });

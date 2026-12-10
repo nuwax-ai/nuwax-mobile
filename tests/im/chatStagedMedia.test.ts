@@ -29,7 +29,12 @@ function chatHarness() {
       applyActiveMarks: (text: string) => text, scanMentions: () => ({ ids: [], all: false }), applyQuoteToRow() {},
     },
     gestures: { pageTapSwallowed: () => false },
-    session: { convId: ref("42"), convDisbanded: ref(false), isChatCurrent: () => true },
+    session: {
+      convId: ref("42"), convDisbanded: ref(false), isChatCurrent: () => true,
+      // 发送成功后的资料库链接自动授权会读这几个会话字段（ChatDelivery.grantRepoDocAccessFor）。
+      convType: ref(1), convSpaceId: ref(""), peerUserIdFromDetail: ref(""),
+      isAgentPeerConversation: () => false, isSystemConvLike: ref(false),
+    },
     timeline: { messages, maxSeq: () => 20, scrollToBottom() {} },
     presentation: { applyRichToRow() {} },
     realtime: { reportReadIfNeeded() {}, refreshReadStatus() {} },
@@ -52,6 +57,7 @@ function chatHarness() {
     "pages/message/components/chat-view-runtime/chat-delivery.uts", "ChatDelivery",
     {
       ...shared, ...api, ImMsgRow: Row, ImMsgAtt, classifyKind, extOf, urlExtOf, stagedMediaName, stagedMediaMime,
+      grantRepoDocAccessAfterSend: vi.fn(),
       SUCCESS_CODE: "0", apiResCode: (res: { code: string }) => res.code,
       apiResData: () => null, apiResMessage: () => "",
       buildConfirmedRow: (_data: unknown, row: Row) => ({ ...row, outgoingMedia: [], status: 1 }),
@@ -126,6 +132,8 @@ describe("album video staging", () => {
     expect(h.messages.value[0].videoUrl).toContain("/api/f/");
     expect(h.messages.value[0].imageAtts).toHaveLength(2);
     expect(h.attachments.stagedImages.value).toEqual([]);
+    // 发送成功后不该掉进失败分支：沙箱缺发送链路新依赖时会在这里露出 sendFailed toast。
+    expect(h.uni.showToast).not.toHaveBeenCalledWith({ title: "Mobile.Message.sendFailed", icon: "none" });
   });
   it("preserves single video kind when the upload service cannot identify its MIME", async () => {
     const h = chatHarness();
@@ -152,6 +160,7 @@ describe("album video staging", () => {
     await h.delivery.mediaSendChain;
     expect(JSON.parse(h.apiImSendRichTextMsg.mock.calls[0][2])[0].kind).toBe("video");
     expect(h.delivery.sendWithRow).not.toHaveBeenCalled();
+    expect(h.uni.showToast).not.toHaveBeenCalledWith({ title: "Mobile.Message.sendFailed", icon: "none" });
     expect(h.messages.value[0].status).toBe(1);
   });
   it("keeps an expired video in failed state and asks for reselection without uploading", () => {

@@ -367,7 +367,7 @@ if (dispatched == false && this.webviewContext != null) {
 - 多张表的用 50ms 合并的 `scheduleAvatarRefresh()`（同 `todo-assignees`）：`im-create-group`、`add-buddy-sheet`（各四张表）、`im-search`（三张结果表 + 会话摘要映射，主线这次新写的）
 - 表里嵌表的走页面已有的 `scheduleRowsRefresh()`：`im-new-partner`（记录行在 `dayGroups[i].rows` 里）
 
-以后合入主线时，新增 / 改动的页面只要出现 `<image @error="fn(row)">` 或 `resolveImAvatarDisplay` / `resolveDisplayImageUrl`，就去看写入之后有没有整表换引用。12-08 那轮没清到，是因为当时只按 `find-row-writes.mjs` 的候选逐条判「是不是 reactive 行」，没有按「图片事件 → 行标记」这条链路反查。
+**检测**：`node scripts/vapor/find-image-row-writes.mjs`（可加 `--since <合并前蒸汽 tip>` 只看新增的写入行）。它按链路找——模板里 `<image @error="fn(row)">` → `fn` 函数体里给行参数写字段 → 函数体里要有刷新；`resolveImAvatarDisplay` / `resolveDisplayImageUrl` 的 `.then` 回调里给行字段写 `resolved` → 回调里要有刷新。有命中退出码 1。12-08 那轮没清到，是因为当时只按 `find-row-writes.mjs` 的候选逐条判「是不是 reactive 行」，没有按链路反查；以后两个脚本都跑。
 - 清点工具：`node scripts/vapor/find-row-writes.mjs --since <合并前蒸汽 tip>` 把新增行里的成员赋值列出来、滤掉整体替换和刚构造的局部对象，剩下的人工按文件头的三步判定。
 
 #### V26 iconfont 内联
@@ -616,7 +616,7 @@ const data = (event as UniWebViewMessageEvent).detail.data;
 14. **审计为 0 不等于适配完**：审计覆盖不到的规则（V06 的页面类透传、V08、V18、V22/V23、V25、V30–V33）和近似规则要逐条人工过主线增量；自动检测的规则再做一遍独立复核（不共用审计的实现）：
     - `node scripts/vapor/check-compiled-css.mjs --values`：dart-sass 真实编译全部业务样式后判选择器（抓 mixin / @include 生成的后代选择器这类源码扫描的盲区），并比对变体 / 状态规则与基础规则的源序（V36）。
     - 类名对账：合并结果里「模板在用、主线有规则、蒸汽编译产物里没有」的类名（vapor-mainline-sync-notes.md §六 的做法，上次 `.mr-more-row` 就是这样丢的）；主线 App 产物里的功能性伪类规则（`:last-child` 等）逐条确认蒸汽侧有状态类替代。
-    - `node scripts/vapor/find-row-writes.mjs --since <合并前蒸汽 tip>` 清点 V25 候选后人工判定（量超过百条可以按目录切给只读子代理并行过，再逐条回查子代理报的风险点）。
+    - `node scripts/vapor/find-row-writes.mjs --since <合并前蒸汽 tip>` 清点 V25 候选后人工判定（量超过百条可以按目录切给只读子代理并行过，再逐条回查子代理报的风险点）；再跑 `node scripts/vapor/find-image-row-writes.mjs --since <合并前蒸汽 tip>`，图片事件 / 异步换链这两条链路上的行字段写必须带整表刷新（退出码 1 就是要改）。
     - `node scripts/vapor/doc-vapor-x.mjs --usage`：官方兼容表 + 类型注解里「VDOM 可用、蒸汽为 x」的条目对业务代码（V35）。命中里有注入脚本字符串、H5 分支的噪声，按 V35 小节的口径逐条定性；拿得到运行时的先拿运行时核实。
     - 带平台分支的新写法重点看两处：`main.uts` 有没有新的全局注册（V02，12-08 的 `app.mixin` 就是这里漏的）；带 `flatten` 的元素有没有新增（V34）。
     - 合并交互造成的断引用：`node scripts/vapor/merge-ref-check.mjs --pre <合并前蒸汽 tip> --main <主线 tip>`。不编译，整工程用 TypeScript 只收「找不到名字 / 模块没有这个导出 / 找不到模块」，再把模板里的标识符对 `<script setup>` 顶层绑定对账；新增 =（合并结果 − 合并前蒸汽）− 主线，有新增即退出码 1（12-10 新增；拿这轮自己的适配改动做过反向验证，能抓到）。
@@ -679,6 +679,7 @@ node scripts/vapor/audit-vapor-rules.mjs --ref feat-2026.11 --paths 'pages/**,co
 |---|---|---|
 | `check-compiled-css.mjs` | dart-sass 真实编译业务样式后判选择器（V03/V04/V05 的编译产物口径）；`--values` 附带取值约束与同名选择器重复定义 | 编译失败或非单类选择器 → 1 |
 | `find-row-writes.mjs` | 清点 V25 候选（`X.y = …` 形态的成员赋值，`--since <ref>` 只看新增行） | 恒 0（清点工具） |
+| `find-image-row-writes.mjs` | V25 链路检测：`<image @error>` 处理函数、异步换链 `.then` 回调里给行字段写，后面必须跟整表刷新 | 有命中 → 1 |
 | `vitest-diff.mjs` | 两份 vitest JSON 做差（单测三基线） | 相对基线有新增失败 → 1 |
 | `doc-vapor-x.mjs` | 官方兼容表 + 类型注解里「VDOM 可用、蒸汽为 x」的条目清点（V35）；`--usage` 拿业务代码对账 | 恒 0（清点工具） |
 | `merge-ref-check.mjs` | 合并后的引用对账：找不到名字 / 模块没有这个导出 / 模板未绑定标识符，三棵树做差只留合并新增的 | 有新增断引用 → 1 |

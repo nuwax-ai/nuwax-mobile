@@ -107,10 +107,9 @@ describe("vendor checks in the Android call alert list", () => {
     expect(manualSteps(unmanaged, unmanaged.readAndroidCallPresentation())).toEqual([]);
   });
 
-  // The Android bridge reports both Xiaomi switches (vendorPopup / vendorLockScreen), and that reading
-  // used to decide this step instead of asking the user. The settings page no longer reads it, so this
-  // guard stays here as a known failure until the reading is restored or dropped on purpose.
-  it.fails("lets a Xiaomi system reading of the vendor switches decide the merged check without a manual confirmation", () => {
+  // The Android bridge reports both Xiaomi switches (vendorPopup / vendorLockScreen) through AppOps.
+  // That reading decides the merged check: it wins over a manual confirmation, and none is asked for.
+  it("lets a Xiaomi system reading of the vendor switches decide the merged check without a manual confirmation", () => {
     const reading = (vendorPopup: boolean, vendorLockScreen: boolean) => ({
       manufacturer: "Xiaomi", brand: "Redmi", sdk: 36, vendorPopup, vendorLockScreen,
     }) as unknown as UTSJSONObject;
@@ -118,6 +117,25 @@ describe("vendor checks in the Android call alert list", () => {
     setVendorCallSettingReviewed(xiaomi, "vendorLockScreen", true);
     expect(step(settings, reading(false, true), "vendor")).toMatchObject({ ready: false, manual: false });
     expect(step(settings, reading(true, true), "vendor")).toMatchObject({ ready: true, manual: false });
+  });
+
+  it("marks the Xiaomi vendor switches ready from the system reading alone, before any confirmation", () => {
+    const bothOn = {
+      manufacturer: "Xiaomi", brand: "Redmi", sdk: 36, vendorPopup: true, vendorLockScreen: true,
+    } as unknown as UTSJSONObject;
+    expect(readVendorCallSettingsReview(bothOn)["vendorPopup"]).not.toBe(true);
+    expect(step(settings, bothOn, "vendor")).toMatchObject({ ready: true, manual: false });
+  });
+
+  it("keeps the reading of one Xiaomi switch above its confirmation when the other cannot be read", () => {
+    const reading = {
+      manufacturer: "Xiaomi", brand: "Redmi", sdk: 36, vendorPopup: false,
+    } as unknown as UTSJSONObject;
+    setVendorCallSettingReviewed(xiaomi, "vendorPopup", true);
+    setVendorCallSettingReviewed(xiaomi, "vendorLockScreen", true);
+    // 后台弹出界面 reads off, so the item is not ready even though both were confirmed;
+    // 锁屏显示 has no reading, so its confirmation stays available.
+    expect(step(settings, reading, "vendor")).toMatchObject({ ready: false, manual: true });
   });
 });
 

@@ -105,16 +105,38 @@ describe('Harmony native voice hangup', () => {
     } finally { acquire.mockRestore(); }
   });
 
-  it('marks an answered call ready after publishing local audio even when remote audio is silent', async () => {
-    kits.rtcStatus.mockImplementation((_handle, field) => field === 0 || field === 2 ? 1 : 0);
+  it('waits for a remote participant even after local audio is sent, then accepts a silent peer', async () => {
+    let remotePresent = false;
+    kits.rtcStatus.mockImplementation((_handle, field) => {
+      if (field === 0) return 1;
+      if (field === 2) return 50; // Local audio frames are not evidence of an answer.
+      if (field === 7) return remotePresent ? 3 : 2;
+      return 0;
+    });
     await startCall();
     try {
       const active = HarmonyNativeVoice.current!;
       HarmonyNativeVoice.poll(active);
       expect(kits.bridge.mediaEvent).toHaveBeenCalledWith(JSON.stringify({ type: 'connected', callId: 'voice-call' }));
+      expect(kits.bridge.mediaEvent).not.toHaveBeenCalledWith(JSON.stringify({ type: 'peerMediaReady', callId: 'voice-call' }));
+      remotePresent = true;
+      HarmonyNativeVoice.poll(active);
       expect(kits.bridge.mediaEvent).toHaveBeenCalledWith(JSON.stringify({ type: 'peerMediaReady', callId: 'voice-call' }));
       HarmonyNativeVoice.poll(active);
       expect(kits.bridge.mediaEvent).toHaveBeenCalledTimes(2);
+    } finally {
+      await HarmonyNativeVoice.stop();
+    }
+  });
+
+  it('ends the attempt when the native RTC library lacks remote-presence support', async () => {
+    // Older libraries return the local connection phase for unknown fields.
+    kits.rtcStatus.mockImplementation((_handle, field) => field === 0 || field === 7 ? 1 : 0);
+    await startCall();
+    try {
+      HarmonyNativeVoice.poll(HarmonyNativeVoice.current!);
+      expect(kits.bridge.mediaEvent).toHaveBeenCalledWith(JSON.stringify({ type: 'error', callId: 'voice-call' }));
+      expect(kits.bridge.mediaEvent).not.toHaveBeenCalledWith(JSON.stringify({ type: 'peerMediaReady', callId: 'voice-call' }));
     } finally {
       await HarmonyNativeVoice.stop();
     }

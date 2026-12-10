@@ -17,6 +17,12 @@ const hooks = [
 ].join('\n');
 
 export async function stageMeetingNativeAudio(project, library, entryAbility, abilitySource) {
+  // Do not package an older shared RTC library with the new voice host: older
+  // libraries cannot distinguish local audio from a remote participant.
+  const binary = await readFile(library);
+  if (!binary.includes(Buffer.from('NwRemotePresenceContractV1'))) {
+    throw new Error('[meeting] 鸿蒙 RTC 库版本过旧，缺少通话远端参与者状态；请重新构建并更新 RTC 库后再打包。');
+  }
   const entry = `${project}/entry`;
   const nativeLibrary = `${entry}/libs/arm64-v8a/${libraryName}`;
   const types = `${entry}/src/main/cpp/types/libnuwax_harmony_rtc`;

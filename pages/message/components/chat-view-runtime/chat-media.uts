@@ -15,7 +15,7 @@ import { prepareChatImageThumbnail, releaseChatImageThumbnail } from "@/utils/im
 import { t as translateFn } from "@/utils/i18n";
 import { chatVideoFullscreen, confirmChatVideoFullscreen, isChatVideoPlaying, setChatVideoPlaying, updateChatVideoProgress } from "@/utils/chatVideoControl.uts";
 // #ifdef APP
-import { lookupLocalMediaFile, resolveLocalMediaFile } from "@/utils/im/localMediaCache";
+import { invalidateLocalMediaFile, lookupLocalMediaFile, resolveLocalMediaFile } from "@/utils/im/localMediaCache";
 import { localMediaResourceKey } from "@/utils/im/localMediaIndex";
 import { getImSessionStamp } from "@/utils/im/imSessionScope";
 import { getApiBaseUrl } from "@/constants/config";
@@ -95,6 +95,8 @@ export class ChatMedia {
   private readonly chatImageUrls = new Set<string>();
 
   private readonly chatImageRequests = new Map<string, Promise<string>>();
+  private readonly chatImageRetryVersions = new Map<string, number>();
+  private chatImageGeneration = 0;
 
   // #ifdef APP-HARMONY
   private readonly chatThumbnails = new ChatThumbnailCache();
@@ -116,7 +118,8 @@ export class ChatMedia {
     return this.chatThumbnails.resolve(key, edge,
       (): Promise<string> => {
         if (resolveSource == null) return prepareChatImageThumbnail(url, edge);
-        return resolveSource().then((resolved: string): Promise<string> => prepareChatImageThumbnail(resolved, edge));
+        return resolveSource().then((resolved: string): Promise<string> =>
+          resolved.length == 0 ? Promise.resolve("") : prepareChatImageThumbnail(resolved, edge));
       }, releaseChatImageThumbnail,
       this.CHAT_THUMBNAIL_MAX_ENTRIES, this.CHAT_THUMBNAIL_MAX_BYTES)
       .then((path: string): string => {
@@ -207,7 +210,23 @@ export class ChatMedia {
    *  （视频 resolveChatVideo 同款策略）；接口不可用/失败回落原整段下载路径（temp/blob）。
    *  SVG 例外：受保护 SVG 必须走「取文本→改尺寸→data URL」管线，ak 直链会让原生
    *  1:1 光栅化裁切问题回归（resolveDisplayImageUrl 内已按平台分流）。 */
+  private chatImageRequestIsCurrent(stamp: string, conversation: string, generation: number, url: string, retryVersion: number): boolean {
+    if (!this.view.session.isChatCurrent() || this.view.session.convId.value != conversation ||
+        this.chatImageGeneration != generation || (this.chatImageRetryVersions.get(url) ?? 0) != retryVersion) return false;
+    // #ifdef APP
+    if (stamp != getImSessionStamp()) return false;
+    // #endif
+    return true;
+  }
+
   private async resolveChatImageProtected(url: string, size: number, allowAk: boolean): Promise<string> {
+    let stamp = "";
+    // #ifdef APP
+    stamp = getImSessionStamp();
+    // #endif
+    const conversation = this.view.session.convId.value;
+    const generation = this.chatImageGeneration;
+    const retryVersion = this.chatImageRetryVersions.get(url) ?? 0;
     let useAk = allowAk;
     // #ifdef APP-HARMONY
     // 鸿蒙 ArkUI <image> 对 ak 直链（`?ak=` → 302 对象存储）静默失败且不报 @error
@@ -222,6 +241,7 @@ export class ChatMedia {
         console.error(`[ChatImg] ak 直链解析失败，回落整段下载 url=${url}`);
       }
     }
+    if (!this.chatImageRequestIsCurrent(stamp, conversation, generation, url, retryVersion)) return "";
     // #ifdef APP-HARMONY
     // 鸿蒙 downloadFile 偶发悬挂/瞬时失败（authProtectedFileUrl 内已挂看门狗 abort）：
     // 受保护地址解析失败会回退原址，列表继续显示占位——
@@ -230,7 +250,12 @@ export class ChatMedia {
     //（resolved == url，仅受保护地址此语义成立）即本轮失败。
     if (isAuthProtectedFileUrl(url)) {
       for (let attempt = 1; attempt <= this.HARMONY_IMG_RESOLVE_MAX_ATTEMPTS; attempt++) {
-        const resolved = await resolveDisplayImageUrl(url, size, size, "image", this.view.session.convId.value);
+        if (!this.chatImageRequestIsCurrent(stamp, conversation, generation, url, retryVersion)) return "";
+        const resolved = await resolveDisplayImageUrl(url, size, size, "image", conversation);
+        if (!this.chatImageRequestIsCurrent(stamp, conversation, generation, url, retryVersion)) {
+          releaseDisplayImageUrl(resolved);
+          return "";
+        }
         if (resolved != url) {
           return resolved;
         }
@@ -245,20 +270,26 @@ export class ChatMedia {
       return url;
     }
     // #endif
-    return await resolveDisplayImageUrl(url, size, size, "image", this.view.session.convId.value);
+    return await resolveDisplayImageUrl(url, size, size, "image", conversation);
   }
 
   async resolveChatImage(url: string, size: number, allowAk: boolean = true): Promise<string> {
-    const key = `${allowAk ? "ak" : "dl"}:${size}:${url}`;
+    let stamp = "";
+    // #ifdef APP
+    stamp = getImSessionStamp();
+    // #endif
+    const conversation = this.view.session.convId.value;
+    const generation = this.chatImageGeneration;
+    const retryVersion = this.chatImageRetryVersions.get(url) ?? 0;
+    const key = `${stamp}\n${conversation}\n${generation}:${retryVersion}:${allowAk ? "ak" : "dl"}:${size}:${url}`;
     const existing = this.chatImageRequests.get(key);
-    if (existing != null) return await existing;
-    const task = this.resolveChatImageProtected(url, size, allowAk);
-    this.chatImageRequests.set(key, task);
+    const task = existing != null ? existing : this.resolveChatImageProtected(url, size, allowAk);
+    if (existing == null) this.chatImageRequests.set(key, task);
     try {
       const resolved = await task;
-      if (!this.view.session.isChatCurrent()) {
+      if (!this.chatImageRequestIsCurrent(stamp, conversation, generation, url, retryVersion)) {
         releaseDisplayImageUrl(resolved);
-        return url;
+        return "";
       }
       if (resolved.startsWith("blob:")) this.chatImageUrls.add(resolved);
       if (resolved != url) {
@@ -271,7 +302,7 @@ export class ChatMedia {
       }
       return resolved;
     } finally {
-      this.chatImageRequests.delete(key);
+      if (this.chatImageRequests.get(key) === task) this.chatImageRequests.delete(key);
     }
   }
 
@@ -974,9 +1005,11 @@ export class ChatMedia {
 
   releaseChatImages(): void {
     this.chatWindowMediaEpoch++;
+    this.chatImageGeneration++;
     this.chatImageUrls.forEach((url: string) => { releaseDisplayImageUrl(url); });
     this.chatImageUrls.clear();
     this.chatImageRequests.clear();
+    this.chatImageRetryVersions.clear();
     // ak 原址登记/自愈记账一并清空：会话切换后地址全部失效，防悬挂引用
     this.chatImageAkOrigins.clear();
     this.chatImageAkRetried.clear();
@@ -1079,15 +1112,21 @@ export class ChatMedia {
     if (this.chatImageWorkers >= this.CHAT_IMAGE_WORKERS + 1) return;
     const source = attachment == null ? row.imageUrl : attachment.url;
     const original = this.chatMediaOrigins.get(source) ?? source;
+    if (attachment == null ? !row.imageFailed : !attachment.imageFailed) return;
+    // #ifdef APP
+    const requestUrl = imageWidthVariant(original, IMAGE_CHAT_WIDTH);
+    if (localMediaResourceKey(requestUrl, getApiBaseUrl()).length > 0) {
+      this.chatImageRetryVersions.set(requestUrl, (this.chatImageRetryVersions.get(requestUrl) ?? 0) + 1);
+      invalidateLocalMediaFile(requestUrl);
+    }
+    // #endif
     if (attachment == null) {
-      if (!row.imageFailed) return;
       row.imageRetry++;
       row.imageFailed = false;
       row.imageLoaded = false;
       row.imageThumbnailUrl = "";
       row.imageUrl = original;
     } else {
-      if (!attachment.imageFailed) return;
       attachment.imageRetry++;
       attachment.imageFailed = false;
       attachment.loaded = false;
@@ -1109,12 +1148,21 @@ export class ChatMedia {
     const url = attachment == null ? row.imageUrl : attachment.url;
     const retry = attachment == null ? row.imageRetry : attachment.imageRetry;
     const edge = attachment == null ? 300 : 260;
+    // #ifdef APP
+    const stamp = getImSessionStamp();
+    const conversation = this.view.session.convId.value;
+    // #endif
     // #ifdef APP-HARMONY
     // The original URL is stable when the same message is hydrated or the temporary download path changes.
     const original = this.chatMediaOrigins.get(url) ?? url;
     const requestUrl = imageWidthVariant(original, this.CHAT_ATTACHMENT_THUMBNAIL_EDGE);
+    const requestVersion = this.chatImageRetryVersions.get(requestUrl) ?? 0;
     const thumbnail = await this.resolveChatThumbnail(original, this.CHAT_ATTACHMENT_THUMBNAIL_EDGE, retry,
       (): Promise<string> => this.resolveChatImage(requestUrl, edge, retry == 0), userInitiated);
+    if ((this.chatImageRetryVersions.get(requestUrl) ?? 0) != requestVersion) return;
+    // #ifdef APP
+    if (stamp != getImSessionStamp() || conversation != this.view.session.convId.value) return;
+    // #endif
     if (!this.canPrepareChatRowMedia(row, epoch, binding, userInitiated)) return;
     if (!this.chatPictureBindingMatches(row, attachment, url, retry)) return;
     if (thumbnail.length == 0) {
@@ -1132,7 +1180,13 @@ export class ChatMedia {
     // #ifndef APP-HARMONY
     if (this.chatMediaOrigins.has(url)) return;
     const requestUrl = imageWidthVariant(url, IMAGE_CHAT_WIDTH);
+    const requestVersion = this.chatImageRetryVersions.get(requestUrl) ?? 0;
     const resolved = await this.resolveChatImage(requestUrl, edge, retry == 0);
+    if ((this.chatImageRetryVersions.get(requestUrl) ?? 0) != requestVersion) return;
+    // #ifdef APP
+    if (stamp != getImSessionStamp() || conversation != this.view.session.convId.value) return;
+    // #endif
+    if (resolved.length == 0) return;
     if (!this.canPrepareChatRowMedia(row, epoch, binding, userInitiated)) return;
     if (!this.chatPictureBindingMatches(row, attachment, url, retry)) return;
     if (resolved == requestUrl && isAuthProtectedFileUrl(url)) {

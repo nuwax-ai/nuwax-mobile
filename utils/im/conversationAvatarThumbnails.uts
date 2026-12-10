@@ -1,0 +1,84 @@
+import { prepareChatImageThumbnail, releaseChatImageThumbnail } from "./chatImageThumbnail";
+
+class AvatarThumbnailJob {
+  key: string;
+  source: () => Promise<string>;
+  edge: number;
+  thumbnail: boolean;
+  generation: number;
+  complete: (path: string) => void;
+
+  constructor(key: string, source: () => Promise<string>, edge: number, thumbnail: boolean, generation: number, complete: (path: string) => void) {
+    this.key = key;
+    this.source = source;
+    this.edge = edge;
+    this.thumbnail = thumbnail;
+    this.generation = generation;
+    this.complete = complete;
+  }
+}
+
+/** Page-owned avatar files. The slot covers source resolution and thumbnail decoding. */
+export class ConversationAvatarThumbnails {
+  private readonly pending = new Map<string, Promise<string>>();
+  private readonly paths = new Set<string>();
+  private readonly queue: AvatarThumbnailJob[] = [];
+  private active = 0;
+  private generation = 0;
+
+  resolve(key: string, source: () => Promise<string>, edge: number, thumbnail: boolean = true): Promise<string> {
+    const existing = this.pending.get(key);
+    if (existing != null) return existing;
+    const task = new Promise<string>((complete) => {
+      this.queue.push(new AvatarThumbnailJob(key, source, edge, thumbnail, this.generation, complete));
+    });
+    this.pending.set(key, task);
+    this.pump();
+    return task;
+  }
+
+  private pump(): void {
+    while (this.active < 2 && this.queue.length > 0) {
+      const job = this.queue.shift();
+      if (job == null) return;
+      if (job.generation != this.generation) {
+        job.complete("");
+        continue;
+      }
+      this.active++;
+      let resolvedSource = "";
+      Promise.resolve().then((): Promise<string> => job.source()).then((source: string): Promise<string> => {
+        if (job.generation != this.generation || source.length == 0) return Promise.resolve("");
+        if (!job.thumbnail) return Promise.resolve(source);
+        resolvedSource = source;
+        return prepareChatImageThumbnail(source, job.edge);
+      }).then((path: string): void => {
+        if (job.generation != this.generation) {
+          if (job.thumbnail && path.length > 0 && path != resolvedSource) releaseChatImageThumbnail(path);
+          job.complete("");
+        } else {
+          if (job.thumbnail && path.length > 0 && path != resolvedSource) this.paths.add(path);
+          this.pending.delete(job.key);
+          job.complete(path);
+        }
+      }).catch((_error: any | null): void => {
+        if (job.generation == this.generation) this.pending.delete(job.key);
+        job.complete("");
+      }).finally((): void => {
+        this.active--;
+        this.pump();
+      });
+    }
+  }
+
+  clear(): void {
+    this.generation++;
+    this.pending.clear();
+    while (this.queue.length > 0) {
+      const job = this.queue.shift();
+      if (job != null) job.complete("");
+    }
+    this.paths.forEach((path: string): void => { releaseChatImageThumbnail(path); });
+    this.paths.clear();
+  }
+}

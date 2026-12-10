@@ -318,13 +318,20 @@
     </view>
   </scroll-view>
   <!-- 右侧 A-Z 快速定位（只渲染有联系人的字母；# 有联系人时排最后） -->
-  <view v-if="letters.length > 0" class="letter-index">
+  <view
+    v-if="letters.length > 0"
+    class="letter-index"
+    @touchstart.stop="onLetterTouchStart($event)"
+    @touchmove.stop="onLetterTouchMove($event)"
+    @touchend.stop="onLetterTouchEnd"
+    @touchcancel.stop="onLetterTouchEnd"
+  >
     <view
       v-for="L in letters"
       :key="L"
-      class="letter-index__item"
+      :class="letterDragLetter == L ? 'letter-index__item letter-index__item--active' : 'letter-index__item'"
       hover-class="letter-index__item--active"
-      @click.stop="scrollToLetter(L)"
+      @click.stop="onLetterClick(L)"
     >
       <text class="letter-index__text">{{ L }}</text>
     </view>
@@ -771,6 +778,124 @@
     measureRow: measureRow as any,
   });
 
+  // ===== 字母导航滑动切换（微信式）：按住/滑过字母即切换锚点，不需要逐个点 =====
+  /** 单个字母项高度（px，与 .letter-index__item 同步），容器测量失败时兜底。 */
+  const LETTER_ITEM_HEIGHT = 16;
+  /** 字母导航容器在视口中的位置（touch clientY 同坐标系）；-1 = 未测到。 */
+  let letterIndexTop = -1;
+  let letterIndexHeight = 0;
+  /** 最近按下的 clientY：矩形异步量到后用它补算当前字母。 */
+  let letterTouchY = -1;
+  /** 最近一次滑动切换锚点的时间：滑动结束后的补发 click 不再重复定位。 */
+  let letterDragMovedAt = 0;
+  /** 当前滑动命中的字母：用于高亮与去重（同一字母不重复滚动）。 */
+  const letterDragLetter = ref<string>("");
+
+  function applyLetterAtY(y: number): void {
+    const list = letters.value;
+    if (list.length == 0 || letterIndexTop < 0) {
+      return;
+    }
+    let itemHeight = LETTER_ITEM_HEIGHT;
+    if (letterIndexHeight > 0) {
+      itemHeight = letterIndexHeight / list.length;
+    }
+    if (itemHeight <= 0) {
+      itemHeight = LETTER_ITEM_HEIGHT;
+    }
+    let index = Math.floor((y - letterIndexTop) / itemHeight);
+    if (index < 0) {
+      index = 0;
+    }
+    if (index > list.length - 1) {
+      index = list.length - 1;
+    }
+    const letter = list[index];
+    if (letter == letterDragLetter.value) {
+      return;
+    }
+    letterDragLetter.value = letter;
+    scrollToLetter(letter);
+  }
+
+  function measureLetterIndex(): void {
+    const proxy = componentInstance != null ? componentInstance.proxy : null;
+    if (proxy == null) {
+      return;
+    }
+    uni.createSelectorQuery()
+      .in(proxy)
+      .select(".letter-index")
+      .boundingClientRect()
+      .exec((results: Array<any>) => {
+        if (results.length == 0 || results[0] == null) {
+          letterIndexTop = -1;
+          letterIndexHeight = 0;
+          return;
+        }
+        const node = results[0] as NodeInfo;
+        letterIndexTop = node.top != null ? parseFloat(`${node.top}`) : -1;
+        letterIndexHeight = node.height != null ? parseFloat(`${node.height}`) : 0;
+        if (letterTouchY >= 0) {
+          applyLetterAtY(letterTouchY);
+        }
+      });
+  }
+
+  function letterTouchClientY(eventValue: UniTouchEvent): number {
+    if (eventValue.touches != null && eventValue.touches.length > 0) {
+      const y = eventValue.touches[0].clientY;
+      return y != null ? y : -1;
+    }
+    if (eventValue.changedTouches != null && eventValue.changedTouches.length > 0) {
+      const y = eventValue.changedTouches[0].clientY;
+      return y != null ? y : -1;
+    }
+    return -1;
+  }
+
+
+  function onLetterTouchStart(eventValue: Any): void {
+    letterDragLetter.value = "";
+    letterTouchY = letterTouchClientY(eventValue as UniTouchEvent);
+    // 列表/键盘/窗口变化会挪动容器：每次按下重测一次，量到后补应用
+    measureLetterIndex();
+    if (letterIndexTop >= 0 && letterTouchY >= 0) {
+      applyLetterAtY(letterTouchY);
+    }
+  }
+
+  function onLetterTouchMove(eventValue: Any): void {
+    const y = letterTouchClientY(eventValue as UniTouchEvent);
+    if (y < 0) {
+      return;
+    }
+    letterTouchY = y;
+    letterDragMovedAt = Date.now();
+    applyLetterAtY(y);
+  }
+
+  /** 单个字母点击（鼠标/触屏点按）：滑动后的补发 click 直接吞掉，避免跳回起点字母。 */
+  function onLetterClick(letter: string): void {
+    if (Date.now() - letterDragMovedAt < 400) {
+      return;
+    }
+    scrollToLetter(letter);
+  }
+
+  function onLetterTouchEnd(): void {
+    letterTouchY = -1;
+    letterDragLetter.value = "";
+  }
+
+  // 字母集合变化（首次加载/扩容）后重新量一次位置
+  watch((): number => letters.value.length, (_count: number): void => {
+    letterIndexTop = -1;
+    if (letters.value.length > 0) {
+      nextTick((): void => measureLetterIndex());
+    }
+  });
+
   // ===== 事件上抛薄包装（模板边界 $event 为 Any，进入前 as UniTouchEvent）=====
 
   function emitRetry(): void {
@@ -1126,14 +1251,16 @@
   }
 
   /* 右侧 A-Z 快速定位：参考稿贴右下角、顶对齐；只渲染有联系人的字母 */
+  /* 字母导航在列表右侧垂直居中（相对 .contact-pane 的 100% 高度） */
   .letter-index {
     position: absolute;
     right: 4px;
-    bottom: 24px;
+    top: 50%;
+    transform: translateY(-50%);
     z-index: 10;
     display: flex;
     flex-direction: column;
-    justify-content: flex-start;
+    justify-content: center;
   }
 
   .letter-index__item {

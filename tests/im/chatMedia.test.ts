@@ -12,6 +12,38 @@ function loadUtsClass(path: string, name: string, scope: Record<string, unknown>
   }, platform);
 }
 
+it("notifies reused Android image rows after their load callbacks", () => {
+  vi.useFakeTimers();
+  try {
+    const ref = <T>(value: T) => ({ value });
+    const attachment = Object.assign(new ImMsgAtt(), { url: "/cache/image.jpg" });
+    const row = Object.assign(new ImMsgRow(), { msgId: "photo", imageUrl: "/cache/main.jpg", imageAtts: [attachment] });
+    const updateChatWindow = vi.fn();
+    const Media = loadUtsClass("pages/message/components/chat-view-runtime/chat-media.uts", "ChatMedia", {
+      ref, ChatAudioPlayback: class {}, chatVideoFullscreen: ref(false),
+      createImWorkSampler: () => () => {},
+    }, "APP-ANDROID");
+    const media = new Media({
+      session: { pageDisposed: false, isChatCurrent: () => true, isChatActive: () => true, chatUiTimerCount: () => 0 },
+      timeline: {
+        messages: ref([row]), chatRowIndices: new Map([[row.msgId, 0]]),
+        chatRenderWindow: ref({ start: 0, end: 1 }), historyDiagnostics: { listInstance: "test" },
+        chatWorkStage: () => "visible", updateChatWindow,
+      },
+    });
+    media.handleImageRenderLoaded(row);
+    media.handleAttImageRenderLoaded(row, attachment);
+    expect(row.imageLoaded).toBe(true);
+    expect(attachment.loaded).toBe(true);
+    expect(media.chatMediaRevision.value).toBe(0);
+    vi.advanceTimersByTime(50);
+    expect(media.chatMediaRevision.value).toBe(1);
+    expect(updateChatWindow).toHaveBeenCalledOnce();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 it.each(["APP-HARMONY", "APP-ANDROID", "APP-IOS"])("restores original media paths after cache clearing on %s", (platform) => {
   const ref = <T>(value: T) => ({ value });
   const attachment = Object.assign(new ImMsgAtt(), { url: "/cache/attachment", thumbnailUrl: "/thumb", loaded: true });

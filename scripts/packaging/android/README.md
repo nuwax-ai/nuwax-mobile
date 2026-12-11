@@ -71,10 +71,35 @@ ANDROID_RELEASE_FORMATS=aab pnpm android:release
 | `ANDROID_BUILD_TYPE` | `debug` | `debug` 联调基座；`release` 接近发行性能；两者默认使用同一正式签名。 |
 | `ANDROID_SIGNING_MODE` | `release` | `release` 统一使用 `ANDROID_RELEASE_*` 证书；仅临时排障时可覆盖为 `debug`。 |
 | `ENABLE_HX_DEBUG` | `1` | `0` 去掉 debug-server / DCLOUD_DEBUG |
+| `NUWAX_ANDROID_TRUST_USER_CA` | `auto` | 网络安全配置信任哪些 CA。`auto`：只信系统 CA，debuggable 包（调试基座 / debug 变体）信任用户 CA；`1`：内测 Release 包也信任用户 CA，便于抓包（`android-tester` 默认）；`0`：只信系统 CA（`android-release` 固定，并校验产物） |
 
 Debug 包保留 LeakCanary 内存泄漏检测，但构建脚本会关闭其名为 `Leaks` 的桌面图标与动态快捷方式。
 
 注意：官方示例把 LeakCanary 写成 `implementation`，Release 会闪退（`LeakCanary in non-debuggable build`）。`configure_app.py` 会自动改成 `debugImplementation`。
+
+## 抓包（Charles / ProxyPin）
+
+App 的 HTTPS 请求默认只信系统 CA，抓包工具的中间人证书会被拒绝（表现为接口全部失败，抓包工具里一条请求都没有）。
+要抓 HTTPS，需要一份信任用户 CA 的包：
+
+| 包 | 是否信任用户 CA | 说明 |
+|------|------|------|
+| 本地调试基座 `make base-android` | 是 | debuggable，`<debug-overrides>` 生效 |
+| 内测包 `make android-tester` | 是（默认） | Release 变体不是 debuggable，由 `NUWAX_ANDROID_TRUST_USER_CA=1` 显式打开；设 `0` 关闭 |
+| 云打包的自定义调试基座 | 是 | 根 `AndroidManifest.xml` 引用 `nativeResources/android/res/xml/network_security_config.xml` |
+| 正式包 `make android-release` / 云打包正式包 | 否 | 只信系统 CA；脚本会校验 APK 与 AAB，出现用户 CA 锚点即拒绝交付 |
+
+使用步骤：把抓包工具的根证书装到手机的「用户」凭据（系统设置 → 加密与凭据 → 安装证书 → CA 证书），
+手机 Wi-Fi 代理指向电脑上的抓包工具，再装上表中的包。
+
+配置源是 `nativeResources/android/res/xml/network_security_config.xml`，云打包自动合并；离线打包由
+`configure_app.py` 按开关改写后写进离线宿主。`cleartextTrafficPermitted` 必须保持 `true`，与基座的
+`usesCleartextTraffic="true"` 一致，否则 App 打不开 `http://` 链接。单独验包：
+
+```bash
+python3 scripts/packaging/android/check_apk_network_security.py <apk|aab> --forbid-user-ca   # 正式包
+python3 scripts/packaging/android/check_apk_network_security.py <apk> --expect-user-ca       # 内测包
+```
 
 ## 注意
 

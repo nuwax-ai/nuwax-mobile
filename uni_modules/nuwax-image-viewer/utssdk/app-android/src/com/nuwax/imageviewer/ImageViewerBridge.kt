@@ -620,6 +620,10 @@ private class PageView(
                     if (mn > 0f) {
                         ssiv.setMaxScale(mn * 4f)
                         ssiv.setDoubleTapZoomScale(mn * 2.5f)
+                        // 小图的适屏缩放可能大于库默认最大缩放。onReady 前库已按旧上限
+                        // 算过平移，放开上限后要同时重算中心，否则图片会偏到右下角，
+                        // 直到手势触发边界修正才回到居中位置。
+                        ssiv.resetScaleAndCenter()
                     }
                 }
             }

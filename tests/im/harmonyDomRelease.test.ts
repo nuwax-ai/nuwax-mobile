@@ -728,6 +728,26 @@ describe("useReleaseDetachedDom on Harmony", () => {
     expect(renderUpdates).toEqual([0]);
   });
 
+  it("batches nested observers of a detached row on the same page and disposes the avatar once", () => {
+    const page = pageDocument();
+    const avatar = element("avatar", "IMAGE");
+    const row = element("row", "VIEW", [avatar]);
+    avatar.page = page.page;
+    row.page = page.page;
+    const disposed: string[] = [];
+    disposable([avatar, row], disposed);
+    detach(row);
+    const enqueue = loadUtsClass(source, "enqueueNativeRelease", {}, "APP-HARMONY");
+    enqueue(avatar, "im-conv-window-origin", [avatar]);
+    enqueue(row, "im-conv-window-origin", [avatar, row]);
+
+    expect(page.renders).toHaveLength(1);
+    page.frame();
+    expect(disposed).toEqual([]);
+    page.frame();
+    expect(disposed).toEqual(["avatar", "row"]);
+  });
+
   it("is inert without a component instance", () => {
     const use = loadUtsClass(
       source,

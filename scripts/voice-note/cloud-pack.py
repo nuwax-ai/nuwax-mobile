@@ -14,7 +14,6 @@
 用法::
 
     pnpm ios:cloud:pack                 # 同步材料并云打包
-    pnpm ios:cloud:pack -- --dry-run    # 只打印将要执行的命令
     pnpm ios:cloud:pack -- --clean      # 打包后清理项目里的签名材料
 """
 import argparse
@@ -46,10 +45,8 @@ def masked(command):
     return result
 
 
-def run(command, dry_run):
+def run(command):
     print('$ ' + ' '.join(masked(command)))
-    if dry_run:
-        return
     result = subprocess.run(command)
     if result.returncode != 0:
         sys.exit('命令失败（退出码 %d）' % result.returncode)
@@ -57,7 +54,6 @@ def run(command, dry_run):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('--dry-run', action='store_true', help='只打印命令，不执行')
     parser.add_argument('--no-sync', action='store_true', help='跳过扩展版本同步与 stage（材料已就绪时用）')
     parser.add_argument('--clean', action='store_true', help='云打包结束后清理项目里的签名材料')
     parser.add_argument('--cert', type=Path, default=DEFAULT_CERT, help='主 App 发行证书 p12')
@@ -67,7 +63,7 @@ def main():
     args = parser.parse_args()
 
     if not args.no_sync:
-        run([sys.executable, str(PREPARE), '--distribution', '--retag-version'], args.dry_run)
+        run([sys.executable, str(PREPARE), '--distribution', '--retag-version'])
 
     if not args.cert.is_file():
         sys.exit('找不到发行证书：%s' % args.cert)
@@ -81,10 +77,10 @@ def main():
             '--ios.certfile', str(args.cert),
             '--ios.certpassword', args.password,
             '--ios.profile', str(args.profile)]
-    run(pack, args.dry_run)
+    run(pack)
 
     if args.clean:
-        run([sys.executable, str(PREPARE), '--clean'], args.dry_run)
+        run([sys.executable, str(PREPARE), '--clean'])
 
     print('云打包已提交。产物在 HBuilderX 的打包结果里下载；如需再次打包，直接重跑本命令即可。')
 

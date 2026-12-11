@@ -13,18 +13,16 @@ HBuilderX 云打包不会编译 Widget 源码，只消费预先编好、签好�
 正常本地打包（``make base-ios-device`` / ``make ios-tester``）不需要本脚本：
 ``prepare-ios.py`` 已经把 Widget 作为真实 target 编进包里。
 
-用法::
+用法（推荐走 pnpm 脚本，一条命令即完成校验、版本对齐和 stage）::
 
-    python3 scripts/voice-note/prepare-live-activity-cloud.py --check            # 开发件只校验
-    python3 scripts/voice-note/prepare-live-activity-cloud.py                    # 开发件（自定义基座/联调）
-    python3 scripts/voice-note/prepare-live-activity-cloud.py --distribution     # 上架件（Release + 发行描述文件）
-    python3 scripts/voice-note/prepare-live-activity-cloud.py --distribution --retag-version
-                                                                                 # 发版：只对齐版本号并重签，不重编
-    python3 scripts/voice-note/prepare-live-activity-cloud.py --clean            # 云打包完成后清理
+    pnpm voice-note:cloud:dev      # 开发件（自定义基座/联调）
+    pnpm voice-note:cloud:dist     # 上架件（Release + 发行描述文件）
+    pnpm voice-note:cloud:clean    # 云打包完成后清理
 
 项目里固定使用 ``nativeResources/ios/NuwaxVoiceNoteWidget.mobileprovision`` 这个文件名，
 开发/发行只是替换文件内容，``ios-extension.json`` 不需要跟着改。
-版本号变化后必须重新出一次本地包再跑本脚本，否则版本校验会失败。
+开发件需要先有本地 Debug 产物（``make base-ios-device``）才能导出 appex；
+上架件需要 Release 产物，版本不一致时脚本会用 ``--retag-version`` 自动改写版本并重签。
 """
 import argparse
 import json

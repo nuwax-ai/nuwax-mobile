@@ -84,8 +84,43 @@ function appendDetachedSubtrees(tracked: ReleaseCandidate[], found: ReleaseCandi
 /** 鸿蒙运行时的元素带有 dispose；文本、图片还把测量函数登记在排版节点上。类型声明里都没有。 */
 interface HarmonyElement {
   tagName: string;
+  page: NativePage | null;
   layoutNode: MeasureHost | null;
   dispose(): void;
+}
+
+interface NativeRenderElement {
+  isConnected: boolean;
+  frameNode: NativeRenderFrame | null;
+}
+
+interface NativeRenderFrame {
+  getOpacity(): number;
+  commonAttribute: NativeRenderAttributes;
+}
+
+interface NativeRenderAttributes {
+  opacity(value: number): void;
+}
+
+const imageReleaseFrames = new WeakSet<NativeDocument>();
+const IMAGE_RELEASE_FRAME_DELAY_MS = 50;
+
+/** RenderService 帧末清理位图缓存。用无内容的零高锚点提交一次合成更新，避免滚停后等到下次交互。 */
+function requestImageReleaseFrame(document: NativeDocument | null, redrawAnchorId: string): void {
+  if (document == null || redrawAnchorId.length == 0 || imageReleaseFrames.has(document)) return;
+  imageReleaseFrames.add(document);
+  setTimeout((): void => {
+    imageReleaseFrames.delete(document);
+    try {
+      const anchor = document.getElementById(redrawAnchorId);
+      if (anchor == null || !anchor.isConnected) return;
+      const frame = anchor.frameNode;
+      if (frame != null) frame.commonAttribute.opacity(frame.getOpacity() == 0 ? 1 : 0);
+    } catch (e) {
+      // 页面或原生锚点可能已卸载。
+    }
+  }, IMAGE_RELEASE_FRAME_DELAY_MS);
 }
 
 /** 运行时只在自己的 removeChild 里撤销排队中的原生挂载。 */
@@ -108,7 +143,7 @@ function measureNothing(_width: number, _widthMode: number, _height: number, _he
   return { width: 0, height: 0 } as MeasureSize;
 }
 
-function disposeElement(node: ReleaseCandidate): void {
+function disposeElement(node: ReleaseCandidate, redrawAnchorId: string): void {
   const element = node as any as HarmonyElement;
   const parent = node.parentNode;
   if (parent != null) {
@@ -126,7 +161,10 @@ function disposeElement(node: ReleaseCandidate): void {
   } catch (e) {
     // 排版节点已不可用时照常释放。
   }
+  // dispose 会清空 page，先取当页文档。
+  const document = element.tagName == "IMAGE" ? (element.page?.document ?? null) : null;
   element.dispose();
+  requestImageReleaseFrame(document, redrawAnchorId);
 }
 
 /** 元素所属页面的文档。 */
@@ -140,6 +178,7 @@ interface NativePage {
 
 interface NativeDocument {
   waitNativeRender(task: () => void): void;
+  getElementById(id: string): NativeRenderElement | null;
 }
 
 /** 释放前等的帧数：第二帧结束时，运行时排在下一轮里的节点挂载已经执行完（见文件头）。 */
@@ -249,9 +288,9 @@ export class DetachedDomReleaser {
 
 /**
  * 在会被反复挂卸的组件 setup 里调用；组件须为单根元素，互相嵌套的组件不要同时使用
- * （同一个节点会被两边跟踪，释放两次）。
+ * （同一个节点会被两边跟踪，释放两次）。传入的重绘锚点须为空元素且高度为零。
  */
-export function useReleaseDetachedDom(): void {
+export function useReleaseDetachedDom(redrawAnchorId: string): void {
   // #ifdef APP-HARMONY
   const instance = getCurrentInstance();
   if (instance == null) return;
@@ -262,7 +301,7 @@ export function useReleaseDetachedDom(): void {
   };
   const releaser = new DetachedDomReleaser(
     readRoot,
-    new ReleaseQueue(disposeElement, (task: () => void): void => {
+    new ReleaseQueue((node: ReleaseCandidate): void => { disposeElement(node, redrawAnchorId); }, (task: () => void): void => {
       afterNativeRender(readRoot(), RELEASE_FRAMES, task);
     }),
   );

@@ -34,7 +34,7 @@ export const chatTimelineImports = {
   computed: (read: () => unknown) => ({ get value() { return read(); } }),
   ref: (value: unknown) => ({ value }),
   toRaw: (value: unknown) => value,
-  uni: { getWindowInfo: () => ({ windowHeight: 800 }) },
+  uni: { getWindowInfo: () => ({ windowHeight: 800 }), getElementById: () => null },
   ChatPerformance: class {},
   ChatHistoryCache: class {
     update() {}

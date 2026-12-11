@@ -24,6 +24,46 @@ it("keeps confirmed and pending messages in sequence order when confirmations ar
   expect(removed).toHaveBeenCalledTimes(2);
 });
 
+it("updates a reopened chat when a media send settles on the previous page", () => {
+  const { msgRowPosKey } = loadUtsClass("pages/message/components/chat-view-model/message-record.uts", "({ msgRowPosKey })", {});
+  const listeners: Array<(payload: unknown) => void> = [];
+  const eventBus = {
+    emit(eventName: string, payload: unknown) {
+      if (eventName == "media_settled") listeners.forEach((listener) => listener(payload));
+    },
+    on(_eventName: string, listener: (payload: unknown) => void) {
+      listeners.push(listener);
+    },
+  };
+  const Outbox = loadUtsClass("pages/message/components/chat-view-model/outbox.uts", "ChatOutbox", {
+    UTSJSONObject: class {},
+    EVENT_TYPE: { ImMessageSent: "sent", ImMediaSendSettled: "media_settled" },
+    eventBus,
+    removeFailedSend: vi.fn(),
+    msgRowPosKey,
+    readString: (value: Record<string, unknown>, key: string) => String(value[key] ?? ""),
+    readBool: (value: Record<string, unknown>, key: string) => value[key] === true,
+  });
+  const staleRows = { value: [] as ImMsgRow[] };
+  const reopenedRows = {
+    value: [Object.assign(new ImMsgRow(), {
+      msgId: "local-image", clientMsgId: "image-1", local: true, status: 2, sendTime: 1,
+    })],
+  };
+  const staleOutbox = new Outbox({ value: "42" }, staleRows);
+  const reopenedOutbox = new Outbox({ value: "42" }, reopenedRows);
+  eventBus.on("media_settled", (payload) => reopenedOutbox.applyMediaSettlement(payload as any));
+  const confirmed = Object.assign(new ImMsgRow(), {
+    msgId: "server-image", clientMsgId: "image-1", seq: 11, status: 1, sendTime: 1,
+  });
+
+  staleOutbox.beginMediaSend("image-1");
+  staleOutbox.replaceByClientMsgId(confirmed, true);
+
+  expect(reopenedRows.value).toHaveLength(1);
+  expect(reopenedRows.value[0]).toMatchObject({ msgId: "server-image", status: 1 });
+});
+
 it("places incoming messages after failed anchored sends and before pending sends", () => {
   const { msgRowPosKey } = loadUtsClass("pages/message/components/chat-view-model/message-record.uts", "({ msgRowPosKey })", {});
   const Timeline = loadUtsClass("pages/message/components/chat-view-runtime/chat-timeline.uts", "ChatTimeline", {

@@ -7,6 +7,9 @@ import { msgRowPosKey, readBool, readNumber, readString } from "./message-record
 import { applyChatRichText } from "./message-rich-text";
 import { ImMember, ImMsgAtt, ImMsgRow } from "./message-types";
 
+// 当前进程内继续运行的媒体任务。跨进程重启时发件箱仍按失败行恢复。
+const pendingMediaSendIds = new Set<string>();
+
 export function failedRowToPayload(row: ImMsgRow): UTSJSONObject {
   const p = new UTSJSONObject();
   p["msgId"] = row.msgId;
@@ -137,7 +140,11 @@ export class ChatOutbox {
     this.messages = messages;
   }
 
-  replaceByClientMsgId(confirmed: ImMsgRow): void {
+  replaceByClientMsgId(
+    confirmed: ImMsgRow,
+    publishMediaSettlement: boolean = false,
+    publishMessageSent: boolean = true,
+  ): void {
     // ★本端发送成功要广播给会话列表：服务端 MSG_RECV 只发给对端，不回推发送端，
     // 消息页那行的 lastMsgDigest/lastMsgAt 只有重拉 /conversations 才会变成刚发的
     // 这条（否则从会话页返回后列表摘要一直停在对方上一条，切换 tab 才刷新）。
@@ -147,7 +154,7 @@ export class ChatOutbox {
     sent["convId"] = this.convId.value;
     sent["msgId"] = confirmed.msgId;
     sent["sendTime"] = confirmed.sendTime;
-    eventBus.emit(`${EVENT_TYPE.ImMessageSent}`, sent);
+    if (publishMessageSent) eventBus.emit(`${EVENT_TYPE.ImMessageSent}`, sent);
     const rows = this.messages.value.slice();
     for (let i = 0; i < rows.length; i++) {
       if (rows[i].clientMsgId.length > 0 && rows[i].clientMsgId == confirmed.clientMsgId) {
@@ -169,13 +176,60 @@ export class ChatOutbox {
     rows.splice(insertAt, 0, confirmed);
     this.messages.value = rows;
     removeFailedSend(this.convId.value, confirmed.clientMsgId);
+    const wasPending = pendingMediaSendIds.delete(confirmed.clientMsgId);
+    if (publishMediaSettlement && wasPending) {
+      this.publishMediaSettlement(confirmed.clientMsgId, confirmed, false);
+    }
   }
 
-  /** 派发即入发件箱（微信式防丢，乐观行 push 后调用）：发送链各 await 后的
-   *  isChatCurrent 守卫会在离开页面后直接掐断后续（上传完成也不发 POST），
-   *  发送到后端期间强退=消息确定性丢失。入箱后：确认（replaceByClientMsgId
-   *  出箱）/失败（markRowFailed 覆盖）自动收口；强退则重进会话由
-   *  restoreFailedRows 回显为可重发失败行（clientMsgId 不变重发，服务端幂等不重）。 */
+  private publishMediaSettlement(clientMsgId: string, confirmed: ImMsgRow | null, discarded: boolean): void {
+    const payload = new UTSJSONObject();
+    payload["convId"] = this.convId.value;
+    payload["clientMsgId"] = clientMsgId;
+    payload["confirmed"] = confirmed;
+    payload["discarded"] = discarded;
+    eventBus.emit(`${EVENT_TYPE.ImMediaSendSettled}`, payload);
+  }
+
+  beginMediaSend(clientMsgId: string): boolean {
+    if (pendingMediaSendIds.has(clientMsgId)) return false;
+    pendingMediaSendIds.add(clientMsgId);
+    return true;
+  }
+
+  endMediaSend(clientMsgId: string): void {
+    pendingMediaSendIds.delete(clientMsgId);
+  }
+
+  applyMediaSettlement(payload: UTSJSONObject): void {
+    if (readString(payload, "convId") != this.convId.value) return;
+    const clientMsgId = readString(payload, "clientMsgId");
+    const existing = this.findRowByClientMsgId(clientMsgId);
+    const confirmed = payload["confirmed"] as ImMsgRow | null;
+    if (confirmed != null) {
+      if (existing != null && existing.status == 1) return;
+      this.replaceByClientMsgId(confirmed, false, false);
+      return;
+    }
+    if (existing == null) return;
+    if (readBool(payload, "discarded")) {
+      const rows = this.messages.value.slice();
+      for (let i = 0; i < rows.length; i++) {
+        if (rows[i].clientMsgId == clientMsgId) {
+          rows.splice(i, 1);
+          break;
+        }
+      }
+      this.messages.value = rows;
+      removeFailedSend(this.convId.value, clientMsgId);
+      return;
+    }
+    existing.status = 2;
+    this.journalOutgoingRow(existing);
+  }
+
+  /** 派发即入发件箱。任务进行期间离开页面不影响当前进程内的上传和发送，
+   *  请求完成后由会话事件更新重新打开的页面；进程退出则恢复为可重试行。 */
   journalOutgoingRow(row: ImMsgRow): void {
     if (this.convId.value.length == 0 || row.clientMsgId.length == 0) {
       return;
@@ -183,7 +237,8 @@ export class ChatOutbox {
     upsertFailedSend(this.convId.value, row.clientMsgId, failedRowToPayload(row));
   }
 
-  markRowFailed(clientMsgId: string): void {
+  markRowFailed(clientMsgId: string, publishMediaSettlement: boolean = false): void {
+    const wasPending = pendingMediaSendIds.delete(clientMsgId);
     const rows = this.messages.value;
     for (let i = 0; i < rows.length; i++) {
       if (rows[i].clientMsgId == clientMsgId) {
@@ -191,6 +246,9 @@ export class ChatOutbox {
         // 失败行入发件箱跨重启保留（页面所有失败路径唯一收口；convId 空不落）
         if (this.convId.value.length > 0) {
           upsertFailedSend(this.convId.value, clientMsgId, failedRowToPayload(rows[i]));
+        }
+        if (publishMediaSettlement && wasPending) {
+          this.publishMediaSettlement(clientMsgId, null, false);
         }
         return;
       }
@@ -221,6 +279,7 @@ export class ChatOutbox {
       if (row == null) {
         continue;
       }
+      if (pendingMediaSendIds.has(row.clientMsgId)) row.status = 0;
       // 幂等：已在列表（本窗口发过/已恢复过）的 clientMsgId 不重复回显
       if (this.findRowByClientMsgId(row.clientMsgId) != null) {
         continue;
@@ -243,6 +302,8 @@ export class ChatOutbox {
   }
 
   discard(clientMsgId: string): void {
+    const wasPending = pendingMediaSendIds.delete(clientMsgId);
     removeFailedSend(this.convId.value, clientMsgId);
+    if (wasPending) this.publishMediaSettlement(clientMsgId, null, true);
   }
 }

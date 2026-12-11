@@ -23,6 +23,12 @@ function chatHarness() {
     resolveRowMedia() {}, resolveSentAttRemote: vi.fn(), preloadChatVideos() {},
     localSendPreviewOf: (path: string) => path,
   };
+  const session = {
+    convId: ref("42"), convType: ref(2), convSpaceId: ref("7"), peerUserIdFromDetail: ref("peer-1"),
+    isAgentPeerConversation: () => false, isSystemConvLike: ref(false),
+    convDisbanded: ref(false), isChatCurrent: () => true, isImSessionCurrent: () => true,
+    loadConvInfo: vi.fn(),
+  };
   const view = {
     composer: {
       inputText: ref(""), quoteTarget: ref(null), resetQuoteMentionSnapshot() {},
@@ -30,11 +36,7 @@ function chatHarness() {
     },
     gestures: { pageTapSwallowed: () => false },
     // 发送成功后的资料库授权会读这几个会话字段（取值随意，断言里原样核对）。
-    session: {
-      convId: ref("42"), convType: ref(2), convSpaceId: ref("7"), peerUserIdFromDetail: ref("peer-1"),
-      isAgentPeerConversation: () => false, isSystemConvLike: ref(false),
-      convDisbanded: ref(false), isChatCurrent: () => true,
-    },
+    session,
     timeline: { messages, maxSeq: () => 20, scrollToBottom() {} },
     presentation: { applyRichToRow() {} },
     realtime: { reportReadIfNeeded() {}, refreshReadStatus() {} },
@@ -65,8 +67,14 @@ function chatHarness() {
       buildConfirmedRow: (_data: unknown, row: Row) => ({ ...row, outgoingMedia: [], status: 1 }),
       ChatOutbox: class {
         journalOutgoingRow() {}
-        markRowFailed() { messages.value[0].status = 2; }
-        replaceByClientMsgId(row: Row) { messages.value = [row]; }
+        beginMediaSend() { return true; }
+        endMediaSend() {}
+        markRowFailed() { if (messages.value[0] != null) messages.value[0].status = 2; }
+        replaceByClientMsgId(row: Row, publishMediaSettlement: boolean = false) {
+          messages.value = [row];
+          this.lastPublishMediaSettlement = publishMediaSettlement;
+        }
+        lastPublishMediaSettlement = false;
         findRowByClientMsgId() { return messages.value[0]; }
       },
     }, "APP-ANDROID",
@@ -77,8 +85,25 @@ function chatHarness() {
   delivery.queueMediaRow = vi.fn();
   delivery.localFileReadable = vi.fn(() => true);
   delivery.sendWithRow = vi.fn();
-  return { attachments, delivery, messages, uni, media, ...api };
+  return { attachments, delivery, messages, uni, media, session, ...api };
 }
+
+describe("media send lifecycle", () => {
+  it("continues upload and sends the image after the chat page is unloaded", async () => {
+    const h = chatHarness();
+    h.session.isChatCurrent = () => false;
+    const row = Object.assign(new Row(), {
+      clientMsgId: "image-1", msgId: "local-image-1", local: true, status: 0,
+      msgType: "image", imageUrl: "/tmp/photo.jpg", localPath: "/tmp/photo.jpg",
+    });
+
+    await (h.delivery as any).sendMediaWithRow(row, "/tmp/photo.jpg", "photo.jpg");
+
+    expect(h.uploadSingleFile).toHaveBeenCalledOnce();
+    expect(h.apiImSendMediaMsg).toHaveBeenCalledOnce();
+    expect((h.delivery as any).chatOutbox.lastPublishMediaSettlement).toBe(true);
+  });
+});
 
 describe("album video staging", () => {
   it.each(["content://media/external/video/123", "/tmp/IMG_123.MOV", "/cache/视频.mp4"])("stages instead of sending: %s", (path) => {

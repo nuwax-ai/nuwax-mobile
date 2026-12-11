@@ -32,6 +32,7 @@ function chatHarness() {
   const view = {
     composer: {
       inputText: ref(""), quoteTarget: ref(null), resetQuoteMentionSnapshot() {},
+      editTarget: ref(null), panelMode: ref(""), rejectIfMuted: () => false,
       applyActiveMarks: (text: string) => text, scanMentions: () => ({ ids: [], all: false }), applyQuoteToRow() {},
     },
     gestures: { pageTapSwallowed: () => false },
@@ -85,8 +86,22 @@ function chatHarness() {
   delivery.queueMediaRow = vi.fn();
   delivery.localFileReadable = vi.fn(() => true);
   delivery.sendWithRow = vi.fn();
-  return { attachments, delivery, messages, uni, media, session, ...api };
+  return { attachments, delivery, composer: view.composer, messages, uni, media, session, ...api };
 }
+
+describe("composer send", () => {
+  it("closes the plus panel when sending a selected document link", () => {
+    const h = chatHarness();
+    const link = "https://example.com/repo/doc/selected-document";
+    h.composer.panelMode.value = "plus";
+    h.composer.inputText.value = `${link} `;
+
+    h.delivery.handleSend();
+
+    expect(h.composer.panelMode.value).toBe("");
+    expect(h.delivery.sendWithRow).toHaveBeenCalledWith(expect.objectContaining({ bodyText: link }));
+  });
+});
 
 describe("media send lifecycle", () => {
   it("continues upload and sends the image after the chat page is unloaded", async () => {

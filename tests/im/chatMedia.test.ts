@@ -183,6 +183,44 @@ it("pauses a Harmony multi-image row during scrolling and resumes from its prepa
   expect(attachments[1].imageFailed).toBe(false);
 });
 
+it("skips Harmony decoding when a download finishes after its row leaves the window", async () => {
+  const ref = <T>(value: T) => ({ value });
+  const url = "/api/f/s3/b/photo.png";
+  const rows = ["old", "visible"].map(msgId => Object.assign(new ImMsgRow(), { msgId, imageUrl: url }));
+  const range = ref({ start: 0, end: 1 });
+  const prepare = vi.fn(async () => "/tmp/thumbnail.png");
+  const Media = loadUtsClass("pages/message/components/chat-view-runtime/chat-media.uts", "ChatMedia", {
+    ref, imageWidthVariant, IMAGE_AVATAR_WIDTH, IMAGE_CHAT_WIDTH, ChatAudioPlayback: class {}, chatVideoFullscreen: ref(false),
+    createImWorkSampler: () => () => {}, prepareChatImageThumbnail: prepare, releaseChatImageThumbnail: vi.fn(), ChatThumbnailCache,
+  }, "APP-HARMONY");
+  const media = new Media({
+    session: { convId: ref("conv"), isChatCurrent: () => true, isChatActive: () => true },
+    timeline: { messages: ref(rows), chatRowIndices: new Map([["old", 0], ["visible", 1]]),
+      chatRenderWindow: range, chatRowBindingOf: (row: ImMsgRow) => row === rows[range.value.start] ? range.value.start + 1 : 0,
+      chatRenderProtected: ref(false), chatScrolling: ref(false), historyDiagnostics: { listInstance: "test" } },
+  });
+  vi.spyOn(media, "avatarRawOfRow").mockReturnValue("");
+  vi.spyOn(media, "scheduleChatMediaRefresh").mockImplementation(() => {});
+  vi.spyOn(media, "scheduleChatMediaTrim").mockImplementation(() => {});
+  vi.spyOn(media, "refreshChatWindowMedia").mockImplementation(() => {});
+  let finish!: (path: string) => void;
+  const resolve = vi.spyOn(media, "resolveChatImage")
+    .mockImplementationOnce(() => new Promise<string>(done => { finish = done; }))
+    .mockResolvedValueOnce("/cache/photo.png");
+  media.resolveRowMedia(rows[0]);
+  expect(resolve).toHaveBeenCalledOnce();
+  range.value = { start: 1, end: 2 };
+  media.releaseChatWindowRow(rows[0]);
+  finish("/cache/photo.png");
+  await vi.waitFor(() => expect(media.activeChatImageWorkers()).toBe(0));
+  expect(prepare).not.toHaveBeenCalled();
+  expect(rows[0].imageFailed).toBe(false);
+
+  media.resolveRowMedia(rows[1]);
+  await vi.waitFor(() => expect(rows[1].imageThumbnailUrl).toBe("/tmp/thumbnail.png"));
+  expect(prepare).toHaveBeenCalledExactlyOnceWith("/cache/photo.png", IMAGE_CHAT_WIDTH);
+});
+
 it.each(["APP-HARMONY", "APP-ANDROID", "APP-IOS"])("prepares protected chat images on %s", async (platform) => {
   const image = Object.assign(new ImMsgRow(), {
     msgId: "image", imageUrl: "/api/f/image.png", senderAvatar: "https://cdn.example/avatar.jpg",
@@ -459,6 +497,7 @@ it("retries a failed Harmony thumbnail and renders the recovered attachment", as
   });
   vi.spyOn(media, "scheduleChatMediaRefresh").mockImplementation(() => {});
   vi.spyOn(media, "refreshChatWindowMedia").mockImplementation(() => {});
+  vi.spyOn(media, "resolveChatImage").mockResolvedValue("/tmp/source.png");
   vi.spyOn(media, "resolveChatThumbnail").mockResolvedValueOnce("").mockResolvedValueOnce("/tmp/recovered.png");
   await media.prepareChatRowImage(row, attachment, media.chatWindowMediaEpoch, 1, false);
   expect(attachment.imageFailed).toBe(true);

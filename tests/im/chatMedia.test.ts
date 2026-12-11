@@ -140,6 +140,49 @@ it("loads only one visible message image at a time after a memory warning", asyn
   expect(rows[1].imageThumbnailUrl).toBe("/tmp/b-thumb.png");
 });
 
+it("pauses a Harmony multi-image row during scrolling and resumes from its prepared thumbnail", async () => {
+  const ref = <T>(value: T) => ({ value });
+  const scrolling = ref(false);
+  const attachments = ["first", "second"].map(name => Object.assign(new ImMsgAtt(), { url: `/api/f/${name}.png` }));
+  const row = Object.assign(new ImMsgRow(), { msgId: "photos", imageAtts: attachments });
+  let finish!: (path: string) => void;
+  const prepare = vi.fn()
+    .mockImplementationOnce(() => new Promise<string>(resolve => { finish = resolve; }))
+    .mockResolvedValueOnce("/tmp/second-thumb.png");
+  const Media = loadUtsClass("pages/message/components/chat-view-runtime/chat-media.uts", "ChatMedia", {
+    ref, imageWidthVariant, IMAGE_AVATAR_WIDTH, IMAGE_CHAT_WIDTH, ChatAudioPlayback: class {}, chatVideoFullscreen: ref(false),
+    createImWorkSampler: () => () => {}, isAuthProtectedFileUrl: (url: string) => url.startsWith("/api/f/"),
+    resolveDisplayImageUrl: async (url: string) => `/tmp${url}`, prepareChatImageThumbnail: prepare,
+    releaseChatImageThumbnail: vi.fn(), ChatThumbnailCache,
+  }, "APP-HARMONY");
+  const media = new Media({
+    session: { convId: ref("conv"), isChatCurrent: () => true, isChatActive: () => true },
+    timeline: { messages: ref([row]), chatRowIndices: new Map([[row.msgId, 0]]),
+      chatRenderWindow: ref({ start: 0, end: 1 }), chatRowBindingOf: () => 1,
+      chatRenderProtected: ref(false), chatScrolling: scrolling, historyDiagnostics: { listInstance: "test" } },
+  });
+  vi.spyOn(media, "avatarRawOfRow").mockReturnValue("");
+  vi.spyOn(media, "scheduleChatMediaRefresh").mockImplementation(() => {});
+  vi.spyOn(media, "scheduleChatMediaTrim").mockImplementation(() => {});
+  vi.spyOn(media, "preloadChatVideos").mockImplementation(() => {});
+  media.refreshChatWindowMedia();
+  await vi.waitFor(() => expect(prepare).toHaveBeenCalledTimes(1));
+  scrolling.value = true;
+  finish("/tmp/first-thumb.png");
+  await vi.waitFor(() => expect(media.activeChatImageWorkers()).toBe(0));
+  media.restoreCachedChatWindowRow(row);
+  expect(attachments.map(att => att.thumbnailUrl)).toEqual(["", ""]);
+  expect(prepare).toHaveBeenCalledTimes(1);
+
+  scrolling.value = false;
+  media.refreshChatWindowMedia();
+  await vi.waitFor(() => expect(attachments.map(att => att.thumbnailUrl)).toEqual(["/tmp/first-thumb.png", "/tmp/second-thumb.png"]));
+  expect(prepare).toHaveBeenCalledTimes(2);
+  media.handleAttImageRenderError(row, attachments[0]);
+  expect(attachments[0].imageFailed).toBe(true);
+  expect(attachments[1].imageFailed).toBe(false);
+});
+
 it.each(["APP-HARMONY", "APP-ANDROID", "APP-IOS"])("prepares protected chat images on %s", async (platform) => {
   const image = Object.assign(new ImMsgRow(), {
     msgId: "image", imageUrl: "/api/f/image.png", senderAvatar: "https://cdn.example/avatar.jpg",

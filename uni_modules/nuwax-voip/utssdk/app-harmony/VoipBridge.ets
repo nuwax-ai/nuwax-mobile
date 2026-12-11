@@ -73,7 +73,7 @@ interface Configuration {
 }
 interface Command {
   op: string; convId?: string; msgId?: string; route?: string; scope?: string; callId?: string; snapshot?: CallData; action?: string;
-  answerMediaType?: string; enabled?: boolean; hidden?: boolean; senderAvatar?: string; roomName?: string; title?: string; detail?: string;
+  accessToken?: string; answerMediaType?: string; enabled?: boolean; hidden?: boolean; senderAvatar?: string; roomName?: string; title?: string; detail?: string;
 }
 interface Envelope { code: string; data: CallData }
 interface MediaEvent { type: string; callId?: string; code?: string; enabled?: boolean; fatal?: boolean; released?: boolean }
@@ -214,6 +214,12 @@ export class VoipBridge {
       if (command.op === 'reset') { VoipBridge.reset(); return }
       if (command.op === 'initialize') { VoipBridge.initialize(JSON.parse(raw) as Configuration); return }
       if (command.scope !== VoipBridge.configuration?.scope) return
+      if (command.op === 'refreshAccessToken') {
+        const config = VoipBridge.configuration
+        const token = command.accessToken
+        if (config && token) { config.accessToken = token; VoipBridge.saveSession(config) }
+        return
+      }
       if (command.op === 'meetingInviteHandled') {
         if (command.msgId && VoipBridge.supportsMeetingPush()) {
           VoipBridge.markMeetingInviteHandled(command.msgId)
@@ -406,14 +412,15 @@ export class VoipBridge {
   static async request(path: string, body: string = '', absolute: boolean = false, captured: Configuration | null = null): Promise<CallData> {
     const run = VoipBridge.generation, config = captured ?? VoipBridge.configuration
     if (!config) throw new Error('CALL_UNAUTHENTICATED')
+    const token = config.accessToken
     const connection = http.createHttp()
     try {
       const response = await connection.request(config.apiBaseUrl + (absolute ? '' : VoipBridge.prefix) + path, {
         method: body ? http.RequestMethod.POST : http.RequestMethod.GET,
-        header: { 'Authorization': `Bearer ${config.accessToken}`, 'X-Call-Device-Id': config.deviceId, 'Content-Type': 'application/json' },
+        header: { 'Authorization': `Bearer ${token}`, 'X-Call-Device-Id': config.deviceId, 'Content-Type': 'application/json' },
         extraData: body, connectTimeout: 4000, readTimeout: 4000, expectDataType: http.HttpDataType.STRING,
       })
-      if (captured === null && run === VoipBridge.generation && config.accessToken === VoipBridge.configuration?.accessToken && VoipBusinessPolicy.isAuthenticationFailure(response.responseCode)) {
+      if (captured === null && run === VoipBridge.generation && token === VoipBridge.configuration?.accessToken && VoipBusinessPolicy.isAuthenticationFailure(response.responseCode)) {
         const event: CallEvent = { type: 'localEnded', scope: config.scope, callId: VoipBridge.current?.callId, reason: 'sessionExpired' }
         VoipBridge.reset(); VoipBridge.queue.push(event)
         throw new Error('CALL_SESSION_EXPIRED')
@@ -430,6 +437,7 @@ export class VoipBridge {
     const config = VoipBridge.configuration, run = VoipBridge.generation
     if (!config) return
     if (VoipBridge.business()) { VoipBridge.startImStream(); return }
+    const token = config.accessToken
     const connection = http.createHttp(); VoipBridge.stream = connection
     const decoder = new util.TextDecoder('utf-8'); let buffer = ''
     connection.on('dataReceive', bytes => {
@@ -450,11 +458,12 @@ export class VoipBridge {
     })
     connection.on('dataEnd', () => VoipBridge.reconnect(run))
     connection.requestInStream(config.apiBaseUrl + VoipBridge.prefix + '/events', {
-      method: http.RequestMethod.GET, header: { 'Authorization': `Bearer ${config.accessToken}`, 'X-Call-Device-Id': config.deviceId, 'Last-Event-ID': VoipBridge.cursor },
+      method: http.RequestMethod.GET, header: { 'Authorization': `Bearer ${token}`, 'X-Call-Device-Id': config.deviceId, 'Last-Event-ID': VoipBridge.cursor },
       connectTimeout: 4000, readTimeout: 60000,
     }).then(status => {
       if (VoipBridge.stream !== connection || run !== VoipBridge.generation) return
       if (status === 401 || status === 403) {
+      if (token !== VoipBridge.configuration?.accessToken) { connection.destroy(); VoipBridge.reconnect(run); return }
       const event: CallEvent = { type: 'localEnded', scope: config.scope, callId: VoipBridge.current?.callId, reason: 'sessionExpired' }
       VoipBridge.reset(); VoipBridge.queue.push(event); return
     }
@@ -480,11 +489,13 @@ export class VoipBridge {
       socket.send(`{"v":1,"op":${op},"reqId":"${util.generateRandomUUID()}","ts":${Date.now()},"body":${body}}`).catch(() => {})
     }
     let receiveWindow = 10000, acknowledged = false
+    let handshakeToken = config.accessToken
     VoipBridge.imControlDeadline = Date.now() + receiveWindow
     const retry = (): void => { if (VoipBridge.socket === socket && run === VoipBridge.generation) { VoipBridge.stopSocket(); VoipBridge.reconnect(run) } }
     socket.on('open', () => {
       if (VoipBridge.socket !== socket) return
-      send(1000, JSON.stringify({ token: config.accessToken, deviceId: config.deviceId.split('#')[0] + '#voip', platform: 'harmonyos', lastAckSeq: 0 }))
+      handshakeToken = config.accessToken
+      send(1000, JSON.stringify({ token: handshakeToken, deviceId: config.deviceId.split('#')[0] + '#voip', platform: 'harmonyos', lastAckSeq: 0 }))
     })
     socket.on('message', (_error, text) => {
       if (run !== VoipBridge.generation || VoipBridge.socket !== socket || typeof text !== 'string') return
@@ -499,7 +510,10 @@ export class VoipBridge {
           VoipBridge.imControlDeadline = Date.now() + receiveWindow
           if (VoipBridge.heartbeat >= 0) clearInterval(VoipBridge.heartbeat)
           VoipBridge.heartbeat = setInterval(() => { if (Date.now() > VoipBridge.imControlDeadline) retry(); else send(2000) }, interval)
-        } else if (frame.op === 1002 || frame.op === 9000) { VoipBridge.stopSocket(); VoipBridge.emit('error', 'CALL_CONTROL_REJECTED') }
+        } else if (frame.op === 1002 || frame.op === 9000) {
+          if (frame.op === 1002 && handshakeToken !== VoipBridge.configuration?.accessToken) retry()
+          else { VoipBridge.stopSocket(); VoipBridge.emit('error', 'CALL_CONTROL_REJECTED') }
+        }
         else if (frame.op === 3002 && body.msgType === 'voip') {
           send(3003, JSON.stringify({ convId: body.convId, seq: body.seq }))
           VoipBridge.receiveInvitation(body).catch(() => VoipBridge.emit('error', 'CALL_INVITATION_FAILED'))

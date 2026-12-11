@@ -1,0 +1,187 @@
+import { ACCESS_TOKEN, ACCESS_TOKEN_ORIGIN, EXPIRE_DATE } from "@/constants/home.constants";
+import { IM_AUTH_REDIRECT, IM_TOKEN_INVALID, REDIRECT_LOGIN, SUCCESS_CODE, USER_NO_LOGIN } from "@/constants/codes.constants";
+import { getApiBaseUrl } from "@/constants/config";
+import { requestAccessTokenRefresh } from "@/servers/accessTokenRefresh";
+import { hasAppPrivacyConsent } from "@/utils/appPrivacyConsent";
+import { prepareAuthSessionIdentity } from "@/utils/authSessionIdentity";
+import { getImSessionStamp } from "@/utils/im/imSessionScope";
+import { readStorageString } from "@/utils/readStorageString";
+import eventBus from "@/utils/eventBus";
+
+export const ACCESS_TOKEN_REFRESHED = "access_token_refreshed";
+export const ACCESS_TOKEN_REFRESH_REJECTED = "access_token_refresh_rejected";
+
+const MAX_EARLY_MS = 5 * 60 * 1000;
+const MAX_TIMER_MS = 24 * 60 * 60 * 1000;
+const STARTUP_WAIT_MS = 1000;
+const FIRST_RETRY_MS = 15 * 1000;
+const MAX_RETRY_MS = 5 * 60 * 1000;
+
+let foreground = false;
+let offline = false;
+let timer: number | null = null;
+let pending: Promise<void> | null = null;
+let pendingSession = "";
+let scheduledExpiry = "";
+let refreshAt = 0;
+let retryAt = 0;
+let retryDelay = FIRST_RETRY_MS;
+let unsupportedOrigin = "";
+
+function readExpiry(value: string): number {
+  const expiry = Date.parse(value);
+  return isNaN(expiry) ? 0 : expiry;
+}
+
+function setSchedule(expiry: string): void {
+  if (expiry == scheduledExpiry) return;
+  scheduledExpiry = expiry;
+  const expiryTime = readExpiry(expiry);
+  const remaining = Math.max(0, expiryTime - Date.now());
+  refreshAt = Math.floor(expiryTime - Math.min(MAX_EARLY_MS, remaining / 10));
+}
+
+function cancelTimer(): void {
+  const current = timer;
+  if (current != null) clearTimeout(current);
+  timer = null;
+}
+
+export function resetAccessTokenRefresh(): void {
+  cancelTimer();
+  pending = null;
+  pendingSession = "";
+  scheduledExpiry = "";
+  refreshAt = 0;
+  retryAt = 0;
+  retryDelay = FIRST_RETRY_MS;
+}
+
+function deferRefresh(): void {
+  retryAt = Date.now() + retryDelay;
+  retryDelay = Math.min(MAX_RETRY_MS, retryDelay * 2);
+}
+
+function checkRefresh(force: boolean): void {
+  cancelTimer();
+  if (!foreground || offline || !hasAppPrivacyConsent()) return;
+  const origin = getApiBaseUrl();
+  const storedOrigin = readStorageString(ACCESS_TOKEN_ORIGIN);
+  const token = readStorageString(ACCESS_TOKEN);
+  if (token.length == 0 || origin.length == 0 || origin == unsupportedOrigin ||
+      (storedOrigin.length > 0 && storedOrigin != origin)) return;
+  const session = getImSessionStamp();
+  if (pending != null && pendingSession == session) return;
+
+  setSchedule(readStorageString(EXPIRE_DATE));
+  const now = Date.now();
+  const due = retryAt > 0 ? retryAt : refreshAt;
+  if (!force && due > now) {
+    timer = setTimeout(() => { checkRefresh(false); }, Math.min(due - now, MAX_TIMER_MS));
+    return;
+  }
+
+  pendingSession = session;
+  pending = runRefresh(origin, token, session);
+}
+
+async function runRefresh(origin: string, token: string, session: string): Promise<void> {
+  const isCurrent = (): boolean => session == getImSessionStamp() && origin == getApiBaseUrl();
+  try {
+    const response = await requestAccessTokenRefresh(origin, token);
+    if (!isCurrent() || readStorageString(ACCESS_TOKEN) != token) return;
+    const body = response.body;
+    const code = body != null ? `${body["code"] ?? ""}` : "";
+    const status = response.status;
+    if (status == 404 || status == 405 || status == 501) {
+      // 可切换到仍未部署该接口的企业服务，继续沿用普通请求的登录态判定。
+      unsupportedOrigin = origin;
+      return;
+    }
+    const expiryTime = readExpiry(readStorageString(EXPIRE_DATE));
+    if (status == 401 || (status == 403 && (expiryTime == 0 || expiryTime <= Date.now())) ||
+        (status < 500 && (code == USER_NO_LOGIN || code == REDIRECT_LOGIN ||
+          code == IM_TOKEN_INVALID || code == IM_AUTH_REDIRECT))) {
+      eventBus.emit(ACCESS_TOKEN_REFRESH_REJECTED, {});
+      return;
+    }
+    const dataRaw = body != null ? body["data"] : null;
+    if (status >= 200 && status < 300 && code == SUCCESS_CODE && dataRaw instanceof UTSJSONObject) {
+      const data = dataRaw as UTSJSONObject;
+      const next = `${data["token"] ?? ""}`.trim();
+      const expiry = `${data["expireDate"] ?? ""}`.trim();
+      if (next.length > 0 && readExpiry(expiry) > 0) {
+        // 再检查一次旧包，兼容迁移期间被系统终止的启动。
+        prepareAuthSessionIdentity();
+        if (readStorageString(ACCESS_TOKEN_ORIGIN).length == 0) uni.setStorageSync(ACCESS_TOKEN_ORIGIN, origin);
+        uni.setStorageSync(EXPIRE_DATE, expiry);
+        try {
+          uni.setStorageSync(ACCESS_TOKEN, next);
+        } catch (error) {
+          // 写入失败时恢复与原凭证对应的到期时间。
+          uni.setStorageSync(EXPIRE_DATE, scheduledExpiry);
+          throw error;
+        }
+        setSchedule(expiry);
+        if (refreshAt <= Date.now()) {
+          deferRefresh();
+        } else {
+          retryAt = 0;
+          retryDelay = FIRST_RETRY_MS;
+        }
+        if (next != token) eventBus.emit(ACCESS_TOKEN_REFRESHED, {});
+        return;
+      }
+    }
+    deferRefresh();
+  } catch (_error) {
+    if (isCurrent()) deferRefresh();
+  } finally {
+    if (pendingSession == session) {
+      pending = null;
+      pendingSession = "";
+      checkRefresh(false);
+    }
+  }
+}
+
+export function startAccessTokenRefresh(): void {
+  foreground = true;
+  try {
+    prepareAuthSessionIdentity();
+  } catch (_error) {
+    // 持久化失败时保留原凭证，下一次续期会先补迁移。
+  }
+  uni.onNetworkStatusChange((event: OnNetworkStatusChangeCallbackResult) => {
+    const wasOffline = offline;
+    offline = !event.isConnected;
+    if (wasOffline && !offline && retryAt > 0) retryAt = Date.now();
+    checkRefresh(false);
+  });
+  checkRefresh(true);
+}
+
+export function resumeAccessTokenRefresh(): void {
+  foreground = true;
+  checkRefresh(false);
+}
+
+export function pauseAccessTokenRefresh(): void {
+  foreground = false;
+  cancelTimer();
+}
+
+/** 只为已经触发的续期留出取新凭证的时间，页面渲染和游客请求不等待。 */
+export function waitForAccessTokenRefresh(origin: string): Promise<void> | null {
+  const running = pending;
+  if (running == null || pendingSession != getImSessionStamp() || origin != getApiBaseUrl()) return null;
+  const expiry = readExpiry(readStorageString(EXPIRE_DATE));
+  if (expiry > 0 && expiry <= Date.now()) return running;
+  return new Promise<void>((resolve) => {
+    const timeout = setTimeout(() => { resolve(); }, STARTUP_WAIT_MS);
+    void running.then(() => {
+      clearTimeout(timeout);
+      resolve();
+    });
+  });
+}

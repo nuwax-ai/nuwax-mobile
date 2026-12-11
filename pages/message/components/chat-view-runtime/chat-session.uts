@@ -17,6 +17,7 @@ import { ChatStagedMedia as StagedImage } from "@/utils/im/chatStagedMedia";
 import { isAppInBackground } from "@/utils/appLifecycle";
 import { EVENT_TYPE } from "@/constants/event.constants";
 import { getCachedMyInfo, setCachedMyInfo } from "@/utils/im/myInfoCache";
+import { getLocalMediaCacheRevision } from "@/utils/im/localMediaCache";
 import { getMyUserIdSync } from "@/utils/imNoticeBar";
 import { getCachedConvMembers, setCachedConvMembers } from "@/utils/im/convMembersCache";
 import { getCachedContactRemarks, setCachedContactRemarks } from "@/utils/im/contactRemarkCache";
@@ -97,7 +98,7 @@ export class ChatSession {
 
   pageDisposed = false;
 
-  private chatInitialized = false;
+  chatInitialized = false;
 
   private chatReady = false;
 
@@ -105,6 +106,11 @@ export class ChatSession {
 
   isChatCurrent(): boolean {
     return !this.pageDisposed && this.pageSessionStamp == getImSessionStamp();
+  }
+
+  /** 页面已卸载时，已启动的上传仍可在同一登录会话内完成。 */
+  isImSessionCurrent(): boolean {
+    return this.pageSessionStamp == getImSessionStamp();
   }
 
   private readonly chatUiTimeouts = new Set<number>();
@@ -729,7 +735,12 @@ export class ChatSession {
     this.titleName.value = name;
   };
 
+  chatUiTimerCount(): number {
+    return this.chatUiTimeouts.size;
+  }
+
   private clearChatUiTimers(): void {
+    this.view.timeline.cancelChatWindowMeasure();
     this.view.timeline.cancelSettle();
     // 按住说话波形 timer 一并停（页面隐藏/卸载后不再跳动）。★editing 态跨 onHide 存活：
     // 熄屏/锁屏/切后台回来编辑卡还在（该态无在途 timer，草稿与 PCM 都在页面实例上，
@@ -746,11 +757,10 @@ export class ChatSession {
       this.view.voiceInput.voiceAudioSending.value = false;
     }
     this.view.realtime.readReporter.clearTimer();
-    if (this.view.timeline.chatScrollIdleTimer != 0) clearTimeout(this.view.timeline.chatScrollIdleTimer);
+    this.view.timeline.cancelChatScrollSettle();
     if (this.view.gestures.pressTouchTimer != 0) clearTimeout(this.view.gestures.pressTouchTimer);
     if (this.view.gestures.pageTouchResetTimer != 0) clearTimeout(this.view.gestures.pageTouchResetTimer);
     if (this.view.timeline.jumpLatestCheckTimer != 0) clearTimeout(this.view.timeline.jumpLatestCheckTimer);
-    this.view.timeline.chatScrollIdleTimer = 0;
     this.view.gestures.pressTouchTimer = 0;
     this.view.gestures.pageTouchResetTimer = 0;
     this.view.timeline.jumpLatestCheckTimer = 0;
@@ -762,11 +772,15 @@ export class ChatSession {
     this.view.timeline.historyDiagnostics.start();
     this.convId.value = this.readOption(options, "convId");
     this.view.gestures.pullEntryDialog = this.readOption(options, "pullEntry") == "1";
+    const generation = parseInt(this.readOption(options, "pullGeneration"));
+    this.view.timeline.chatPerformance.start(this.view.gestures.pullEntryDialog,
+      Number.isFinite(generation) && generation > 0 ? generation : 0);
+    this.view.timeline.recordChatLifecycle("init");
     this.view.gestures.pullEntryClosing = false;
     // 「N 条新消息」提示：模块级 ref 跨页存活，本页首帧前无条件清零（条数由本页推导，
     // 组件零绑定读模块 ref，见 utils/chatNewMsgTip.uts）
     this.view.timeline.newMsgTipCount = 0;
-    this.view.timeline.newMsgTipBaselineSeq = 0;
+    this.view.timeline.newMsgTipBaselineSeq.value = 0;
     setChatNewMsgTipCount(0);
     // 群副标题：模块级 ref 跨页存活，本页首帧前无条件清零（群人数由 loadConvInfo 回填）
     this.groupMemberCount.value = 0;
@@ -882,6 +896,7 @@ export class ChatSession {
     eventBus.on(VOIP_AUDIO_CLAIM, this.view.realtime.interruptChatMediaForVoip);
     // 订阅 IM WS 实时下行事件（按 convId 过滤；消息去重+按 seq 插入由 handleImMessageReceived 处理）
     eventBus.on(`${EVENT_TYPE.ImMessagesSynced}`, this.view.realtime.onImMessagesSynced);
+    eventBus.on(`${EVENT_TYPE.ImMediaSendSettled}`, this.view.realtime.onImMediaSendSettled);
     eventBus.on(`${EVENT_TYPE.ImMessageReceived}`, this.view.realtime.onImMessageReceived);
     eventBus.on(`${EVENT_TYPE.ImMessageRevoked}`, this.view.realtime.onImMessageRevoked);
     eventBus.on(`${EVENT_TYPE.ImMessageEdited}`, this.view.realtime.onImMessageEdited);
@@ -1018,6 +1033,7 @@ export class ChatSession {
     // #ifdef APP-HARMONY
     this.view.media.notifyHarmonyFirstPaint();
     // #endif
+    if (this.chatInitialized) this.view.timeline.recordChatLifecycle("dispose");
     this.view.timeline.historyDiagnostics.dispose();
     if (!this.chatInitialized) return;
     // #ifdef APP-ANDROID
@@ -1076,7 +1092,6 @@ export class ChatSession {
     // 随页面实例销毁回收，避免清空数组触发“暂无聊天消息”闪烁。
     this.view.realtime.readStatusSeq += 1;
     this.view.timeline.cancelSettle();
-    this.view.media.deferredMediaIds.clear();
     // #ifndef H5 || WEB
     if (this.view.keyboard.chatKeyboardListenerId != 0) {
       uni.offKeyboardHeightChange(this.view.keyboard.chatKeyboardListenerId);
@@ -1094,10 +1109,6 @@ export class ChatSession {
     }
     this.view.keyboard.cancelIosKbDebounce();
     this.view.keyboard.cancelIosKbShortHold();
-    if (this.view.timeline.scrollMemoSaveTimer != 0) {
-      clearTimeout(this.view.timeline.scrollMemoSaveTimer);
-      this.view.timeline.scrollMemoSaveTimer = 0;
-    }
     if (this.view.gestures.rowPressTimer != 0) {
       clearTimeout(this.view.gestures.rowPressTimer);
       this.view.gestures.rowPressTimer = 0;
@@ -1113,6 +1124,7 @@ export class ChatSession {
     uni.$off(IM_PEER_REMARK_EVENT, this.onPeerRemarkUpdated);
     // 注销 IM WS 事件订阅
     eventBus.off(`${EVENT_TYPE.ImMessagesSynced}`, this.view.realtime.onImMessagesSynced);
+    eventBus.off(`${EVENT_TYPE.ImMediaSendSettled}`, this.view.realtime.onImMediaSendSettled);
     eventBus.off(`${EVENT_TYPE.ImMessageReceived}`, this.view.realtime.onImMessageReceived);
     eventBus.off(`${EVENT_TYPE.ImMessageRevoked}`, this.view.realtime.onImMessageRevoked);
     eventBus.off(`${EVENT_TYPE.ImMessageEdited}`, this.view.realtime.onImMessageEdited);
@@ -1124,7 +1136,6 @@ export class ChatSession {
     eventBus.off(`${EVENT_TYPE.ImCustomEvent}`, this.view.realtime.onImCustomEvent);
     eventBus.off(`${EVENT_TYPE.ImConversationUpdated}`, this.view.realtime.onImConvUpdated);
     this.view.presentation.clearAgentClockTimers();
-    this.view.presentation.clearImgSpinTimers();
     if (this.view.realtime.readRefreshTimer != 0) {
       clearTimeout(this.view.realtime.readRefreshTimer);
       this.view.realtime.readRefreshTimer = 0;
@@ -1138,10 +1149,17 @@ export class ChatSession {
 
   // 首次 onShow 与 onLoad 的首屏拉取重合，跳过避免重复请求（message.uvue 同款惯用法）
   private chatHasShownOnce = false;
+  private localMediaRevision = 0;
 
   onPageShow(): void {
     if (!this.isChatCurrent() || !this.chatInitialized) return;
     this.pageVisible = true;
+    const mediaRevision = getLocalMediaCacheRevision();
+    if (this.localMediaRevision != mediaRevision) {
+      this.localMediaRevision = mediaRevision;
+      this.view.media.refreshAfterLocalMediaClear();
+    }
+    this.view.timeline.recordChatLifecycle("show");
     // 会议子页的广播可能早于服务端状态对读可见；回到聊天页再补发一次，
     // 让仍挂载的会议邀请卡片立即重查并切成“已结束/已取消”。
     eventBus.emit(IM_MEETING_CHANGED_EVENT, {});
@@ -1170,10 +1188,9 @@ export class ChatSession {
     this.view.timeline.scheduleJumpLatestCheck(60);
     // 从文件详情页返回：bump 文件卡片下载状态重渲（见 downloadTick 注释）
     this.view.preview.downloadTick.value = this.view.preview.downloadTick.value + 1;
-    for (let i = 0; i < this.view.timeline.messages.value.length; i++) {
-      const row = this.view.timeline.messages.value[i];
-      if (this.view.media.deferredMediaIds.has(row.msgId)) this.view.media.resolveRowMedia(row);
-    }
+    this.view.timeline.updateChatWindow();
+    this.view.timeline.scheduleChatWindowMeasure();
+    this.view.media.refreshChatWindowMedia();
     if (this.view.timeline.deferredAnchor.length > 0) this.view.timeline.scrollToAnchorWithSettle(this.view.timeline.deferredAnchor);
     this.view.timeline.reportReadAuto();
     // Android：进子页返回的 show/hide 周期里原生 gravity 可能被重置回 top，
@@ -1275,6 +1292,8 @@ export class ChatSession {
     // 要在回页时还能看到提示；onShow 重新注册）。token 比对只清自己的，多聊天页堆叠安全。
     clearChatNewMsgTipJumpHandler(this.convId.value);
     this.pageVisible = false;
+    this.view.timeline.historyDiagnostics.stopScroll();
+    this.view.timeline.recordChatLifecycle("hide");
     // 离页基线快照：贴底时把基线压到当前最大 seq，此后（后台/子页期间）到达的消息
     // 全部计入提示。★这是「熄屏期间来消息」的主路径：后台列表不滚（isChatActive 为假），
     // 新行直接落到视口下方，只靠几何探测的话，几十像素内的几条会被 NEAR_BOTTOM_PX 的
@@ -1328,14 +1347,6 @@ export class ChatSession {
     // initHistory 落地首屏数据——页签与内容、图标与文案同拍出现，无「先文案后图标」。
     this.view.media.notifyHarmonyFirstPaint();
     this.view.media.harmonyImgOn.value = true;
-    // 挂载后一拍再开淡入：真图节点先挂稳，class 变更走 transition（见 avaFadeOn）
-    this.scheduleChatUiTimeout((): void => {
-      this.view.media.avaFadeOn.value = true;
-    }, 80);
-    this.scheduleChatUiTimeout((): void => {
-      // 兜底放行：@load 不回调时真图也得能显出来（见 harmonyAvaRevealAll）
-      if (this.view.media.harmonyAvaRevealAll.value != true) this.view.media.harmonyAvaRevealAll.value = true;
-    }, 2000);
     // #endif
     // Android：输入框已挂载时把原生 gravity 设为垂直居中；进页首帧原生视图可能
     // 晚于 onReady 挂载（单次调用会静默空转，未聚焦时 placeholder 偏上），带重试兜到挂载

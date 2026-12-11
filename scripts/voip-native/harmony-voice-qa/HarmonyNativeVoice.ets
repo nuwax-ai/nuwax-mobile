@@ -134,10 +134,19 @@ export class HarmonyNativeVoice {
       session.connected = true
       HarmonyNativeVoice.event(session, 'connected')
     }
-    // A muted or unpublished remote microphone must not hold the answered call in connecting.
-    if (session.connected && !session.peerReady && rtc.status(session.handle, 2) > 0) {
-      session.peerReady = true
-      HarmonyNativeVoice.event(session, 'peerMediaReady')
+    if (session.connected && !session.peerReady) {
+      // Field 2 is the number of locally sent frames, not remote presence.
+      // The tagged field 7 also detects stale RTC libraries at runtime.
+      const remotePresence = rtc.status(session.handle, 7) as number
+      if (remotePresence !== 2 && remotePresence !== 3) {
+        HarmonyNativeVoice.event(session, 'error')
+        return
+      }
+      // The peer may join with a muted or unpublished microphone.
+      if (remotePresence === 3) {
+        session.peerReady = true
+        HarmonyNativeVoice.event(session, 'peerMediaReady')
+      }
     }
     if (session.connected && rtc.status(session.handle, 6) === 1) {
       if (!session.peerAbsentSince) session.peerAbsentSince = Date.now()

@@ -29,6 +29,7 @@ function containerHarness() {
     ref: vue.ref, watch: vue.watch, nextTick: vue.nextTick,
     defineProps: () => props, defineEmits: () => (...args) => events.push(args),
     getCurrentInstance: () => ({ proxy: {} }), onUnmounted() {},
+    ACCESS_TOKEN_REFRESHED: 'access_token_refreshed', eventBus: { on() {}, off() {} },
     setTimeout(fn, delay) { timers.set(++timerId, { fn, delay }); return timerId; },
     clearTimeout(id) { timers.delete(id); },
     uni: { getFileSystemManager: () => ({ accessSync() {} }), createWebviewContext: () => ({ evalJS: code => { if (control.failEval) throw new Error('context expired'); acknowledgements.push(code); } }) },
@@ -237,13 +238,27 @@ test('history failures expose retry, and a timed-out or disposed page cannot con
   }
 });
 
+function stripImports(source) {
+  return source.replace(/^import [\s\S]*? from ['"][^'"\n]+['"];\s*$/gm, '');
+}
+
+const authNavigationDependencies = {
+  AUTH_TRACE_LOGIN_REDIRECT: 'redirect',
+  AUTH_TRACE_LOGIN_REDIRECT_SKIPPED: 'skipped',
+  trackAuthLifecycle() {},
+  trackDiagnostic() {},
+  mobileLoginDestination: url => url,
+  showAppEntryLogin: () => false,
+};
+
 test('embedded auth expiration asks the native host to log in instead of navigating to a missing H5 route', () => {
-  const auth = read('utils/authNavigation.uts').replace(/^import .*;\s*$/gm, '');
+  const auth = stripImports(read('utils/authNavigation.uts'));
   const authModule = { exports: {} }, jumps = [], messages = [];
   const window = { location: { hash: '#/chat?offlineH5RequestId=current&appNativeLogin=1' }, OfflineH5Bridge: {
     requestId: () => 'current', authRequired: id => messages.push(id),
   } };
   vm.runInNewContext(transformSync(auth, { loader: 'ts', format: 'cjs' }).code, {
+    ...authNavigationDependencies,
     module: authModule, exports: authModule.exports, Date, encodeURIComponent, decodeURIComponent, window,
     isAppWebViewEmbedded: () => true, getCurrentPageFullPath: () => '/chat',
     uni: { reLaunch: opts => jumps.push(opts.url), navigateTo: opts => jumps.push(opts.url) },
@@ -258,13 +273,15 @@ test('embedded auth expiration asks the native host to log in instead of navigat
 test('browser H5, App and mini-program keep their own login routes and browser login stays inside H5', () => {
   for (const platform of ['H5', 'APP-ANDROID', 'APP-IOS', 'APP-HARMONY', 'MP-WEIXIN']) {
     const platforms = platform.startsWith('APP-') ? [platform, 'APP'] : [platform];
-    const source = conditionalSource(read('utils/authNavigation.uts'), platforms).replace(/^import .*;\s*$/gm, '');
+    const source = stripImports(conditionalSource(read('utils/authNavigation.uts'), platforms));
     const authModule = { exports: {} }, jumps = [];
     vm.runInNewContext(transformSync(source, { loader: 'ts', format: 'cjs' }).code, {
+      ...authNavigationDependencies,
       module: authModule, exports: authModule.exports, Date, encodeURIComponent,
       isAppWebViewEmbedded: () => false, getCurrentPageFullPath: () => '/chat?id=1',
       uni: { reLaunch: opts => jumps.push(['reLaunch', opts.url]), navigateTo: opts => jumps.push(['navigateTo', opts.url]) },
-      // window is deliberately absent: native / mini-program must not execute DOM code.
+      // Native and mini-program have no DOM.
+      ...(platform === 'H5' ? { window: { location: { hash: '', origin: 'https://example.test' } } } : {}),
     });
     const target = platform === 'MP-WEIXIN' ? authModule.exports.LOGIN_WEIXIN_PAGE_PATH : authModule.exports.LOGIN_PAGE_PATH;
     assert.equal(authModule.exports.redirectToLoginOnce(target), true, platform);
@@ -278,12 +295,13 @@ test('browser H5, App and mini-program keep their own login routes and browser l
 
 test('browser SDK and old App hosts without login capability keep the H5 login route', () => {
   for (const hash of ['#/chat?id=1', '#/chat?id=1&offlineH5RequestId=old-host']) {
-    const source = conditionalSource(read('utils/authNavigation.uts'), ['H5']).replace(/^import .*;\s*$/gm, '');
+    const source = stripImports(conditionalSource(read('utils/authNavigation.uts'), ['H5']));
     const authModule = { exports: {} }, jumps = [];
     vm.runInNewContext(transformSync(source, { loader: 'ts', format: 'cjs' }).code, {
+      ...authNavigationDependencies,
       module: authModule, exports: authModule.exports, Date, encodeURIComponent, decodeURIComponent,
       isAppWebViewEmbedded: () => true, getCurrentPageFullPath: () => '/chat',
-      window: { location: { hash } },
+      window: { location: { hash, origin: 'https://example.test' } },
       uni: { reLaunch: opts => jumps.push(opts.url) },
     });
     authModule.exports.redirectToLoginOnce();
@@ -304,6 +322,7 @@ test('expired auth messages are acknowledged once and old request/account messag
   vm.runInNewContext(transformSync(project, { loader: 'ts', format: 'cjs' }).code, {
     module: projectModule, exports: projectModule.exports, ACCESS_TOKEN: 'token', ACCESS_TOKEN_ORIGIN: 'origin',
     getApiBaseUrl: () => 'https://example.test', clearStoragePreservingApiBaseUrl: () => { clears++; storage.clear(); },
+    trackDiagnostic() {}, getImSessionStamp: () => storage.get('token') ?? '',
     redirectToLoginOnce: () => { logins++; }, uni: { getStorageSync: key => storage.get(key), setStorageSync: (key, val) => storage.set(key, val) },
   });
   const scope = projectModule.exports.getOfflineH5ScopeKey();

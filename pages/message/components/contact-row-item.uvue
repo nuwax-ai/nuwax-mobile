@@ -7,12 +7,8 @@
       contact-list-pane —— 长按浮层测量协议靠 pane 作用域查 #row-ct-*（createSelectorQuery
       不穿透自定义组件，行节点进了子组件 pane 就查不到，conv-row-item 同款约束）。
 
-    ★为什么用「基础类型 props」而不是 conv 对象 prop：
-      联系人行目前依赖整表浅拷贝（runIconTableRefresh 的 copyRows）在原地回填
-      avatarDisplay/avatarLoaded/avatarFailed —— Android 不追踪 ref 数组内实例属性的
-      原位变更。若这里收对象并按对象身份跳过重渲染，异步头像回填/失败复位就渲染不出来。
-      改成 displayName/avatarDisplay/... 这类值型 props 后：值变了子组件才重渲（头像回填
-      照常上屏），值没变的行仍然整体跳过（滚动/按压/切 tab 不再重跑整行模板）。
+    联系人头像字段以值型 props 传入。按联系人身份保留头像节点，
+    缓冲图层用绑定代次忽略旧地址的回调。
 
     事件：头像 @load/@error 上抛 pane（pane 再带 contact 上抛页面，做成功缓存 / 负缓存 /
     重试链），与抽离前的 emitContactAvatarLoaded/emitContactAvatarError 语义一致。
@@ -21,27 +17,24 @@
     使用同一族样式），改任一份必须同步另一份（R5 同步）。
   -->
   <view class="chat-item__avatar-wrap" :style="avatarBoxStyle">
-    <view
-      v-if="props.avatarLoaded != true || props.avatarFailed == true"
-      class="chat-item__avatar"
-      :style="{ backgroundImage: avatarGradient(props.displayName) }"
-    >
-      <view class="chat-item__avatar-fallback">
-        <text class="chat-item__avatar-fallback-text">{{ props.fallbackLine1 }}</text>
-      </view>
-    </view>
-    <view
-      v-if="props.avatarDisplay.length > 0 && props.avatarFailed != true"
-      class="chat-item__avatar-clip"
-    >
-      <image
-        class="chat-item__avatar chat-item__avatar--img"
+    <view class="chat-item__avatar-clip">
+      <im-buffered-avatar
+        :owner-key="props.ownerKey"
+        :source-key="props.avatarUrl"
         :src="props.avatarDisplay"
-        mode="aspectFill"
-        :fade-show="false"
-        @load="onAvatarLoaded"
-        @error="onAvatarError"
-      />
+        :failed="props.avatarFailed"
+        :active="props.avatarActive"
+        :show-fallback-while-loading="keepFallbackWhileLoading"
+        release-anchor-id="im-contact-window-origin"
+        @avatar-loaded="handleAvatarLoaded"
+        @avatar-error="handleAvatarError"
+      >
+        <view class="chat-item__avatar" :style="{ backgroundImage: avatarGradient(props.displayName) }">
+          <view class="chat-item__avatar-fallback">
+            <text class="chat-item__avatar-fallback-text">{{ props.fallbackLine1 }}</text>
+          </view>
+        </view>
+      </im-buffered-avatar>
     </view>
   </view>
   <view class="chat-item__body">
@@ -59,6 +52,7 @@
 
 <script setup lang="uts">
   import { computed } from "vue";
+  import ImBufferedAvatar from "@/components/im-buffered-avatar/im-buffered-avatar.uvue";
   import { emptyI18nParams, t as translateFn } from "@/utils/i18n";
   // 智联录联系人行为 40px（消息会话行仍用 46px 的 avatarBoxStyle，不要混用）
   import { contactAvatarBoxStyle as avatarBoxStyleOf, avatarGradient as avatarGradientOf } from "./im-row-helpers.uts";
@@ -73,40 +67,41 @@
 
   // 只收值型 props：见文件头注释（保证原位回填能渲染、未变行能跳过）。
   const props = withDefaults(defineProps<{
+    ownerKey: string;
     displayName: string;
     fallbackLine1: string;
+    avatarUrl: string;
     avatarDisplay: string;
-    avatarLoaded: boolean;
     avatarFailed: boolean;
+    avatarActive: boolean;
     /** subjectType：1=普通用户（无标签），其余=Bot（灰色 Bot 胶囊）。 */
     subjectType: number;
   }>(), {
+    ownerKey: "",
     displayName: "",
     fallbackLine1: "",
+    avatarUrl: "",
     avatarDisplay: "",
-    avatarLoaded: false,
     avatarFailed: false,
+    avatarActive: true,
     subjectType: 1,
   });
 
   /** 与 im-row-helpers.isExpertContact 同口径（contact.subjectType != 1）。 */
   const isExpertContact = computed((): boolean => props.subjectType != 1);
-
   const t = (key: string): string => translateFn(key, emptyI18nParams(), "");
   // ★uvue 模板不能直接调用导入函数（invoke 解析失败）——本地 const 包装（conv-row-item 同款）
   const avatarBoxStyle = avatarBoxStyleOf;
   const avatarGradient = (name: string): string => avatarGradientOf(name);
 
-  function onAvatarLoaded(): void {
-    if (props.avatarDisplay.length == 0) return;
-    emit("contact-avatar-loaded");
-  }
-
-  function onAvatarError(): void {
-    // 常驻 image 初始 src 为空时部分 Android 版本会派发 error，不能进入重试链。
-    if (props.avatarDisplay.length == 0) return;
-    emit("contact-avatar-error");
-  }
+  // #ifdef APP-ANDROID
+  const keepFallbackWhileLoading = false;
+  // #endif
+  // #ifndef APP-ANDROID
+  const keepFallbackWhileLoading = true;
+  // #endif
+  function handleAvatarLoaded(): void { emit("contact-avatar-loaded"); }
+  function handleAvatarError(): void { emit("contact-avatar-error"); }
 </script>
 
 <style lang="scss" scoped>
@@ -132,16 +127,6 @@
     flex-direction: row;
     align-items: center;
     justify-content: center;
-  }
-
-  /* 头像真图覆盖层：绝对定位于裁切容器内（100% 随 clip 实际帧） */
-  .chat-item__avatar--img {
-    position: absolute;
-    left: 0;
-    top: 0;
-    width: 100%;
-    height: 100%;
-    z-index: 1;
   }
 
   /* 真图裁切容器：app-android 上 <image> 自身 border-radius 对个别渲染路径不生效，

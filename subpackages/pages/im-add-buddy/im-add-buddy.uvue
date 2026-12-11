@@ -161,6 +161,9 @@
 </template>
 
 <script setup lang="uts">
+  import { appForegroundRevision } from "@/utils/appLifecycle";
+  import { recordDiagnosticMeasurements } from "@/utils/diagnostics/events";
+  import { canRecordLocalDiagnosticLogs } from "@/utils/diagnostics/reports";
   import { switchMainTab } from "@/utils/mainTabNavigation";
 
   import { computed, onUnmounted, ref, watch } from "vue";
@@ -394,6 +397,13 @@
     return row;
   }
 
+  function recordBuddyAction(action: string, tab: string, started: number, result: string, rows: number): void {
+    if (started == 0) return;
+    recordDiagnosticMeasurements("im_add_buddy", "/subpackages/pages/im-add-buddy/im-add-buddy",
+      `action=${action} tab=${tab} result=${result} rows=${rows}` +
+      ` duration_ms=${Math.max(0, Date.now() - started)} foreground=${appForegroundRevision.value}`);
+  }
+
   /** 用当前关键字立即搜索（防抖到期或失败重试触发），按 tab 走对应接口。 */
   async function doSearchNow(): Promise<void> {
     const kw = keyword.value.trim();
@@ -403,6 +413,9 @@
     }
     const tab = activeTab.value;
     const seq = ++searchSeq;
+    const started = canRecordLocalDiagnosticLogs() ? Date.now() : 0;
+    let reportResult = "failed";
+    let reportRows = 0;
     searchState.value = "loading";
     // 用户 tab 顺带补拉通讯录（onLoad 首拉失败时的重试路径；成功后 gating 生效）
     if (tab != "agent" && !contactIdsLoaded.value) {
@@ -414,6 +427,7 @@
         : await apiImSearchContacts(kw, 20);
       // 期间又有新输入/切 tab：本请求作废，不覆盖新状态
       if (seq != searchSeq || tab != activeTab.value) {
+        reportResult = "superseded";
         return;
       }
       if (apiResCode(res) != SUCCESS_CODE) {
@@ -438,6 +452,8 @@
         }
       }
       // 智能体契约：degraded=true ⇒ 平台不可用且 items 为空（≠没有结果），单独提示
+      reportRows = rows.length;
+      reportResult = degraded ? "degraded" : "ok";
       if (tab == "agent" && degraded) {
         searchState.value = "unavailable";
         return;
@@ -458,7 +474,11 @@
     } catch (e) {
       if (seq == searchSeq && tab == activeTab.value) {
         searchState.value = "failed";
+      } else {
+        reportResult = "superseded";
       }
+    } finally {
+      recordBuddyAction("search", tab, started, reportResult, reportRows);
     }
   }
 
@@ -529,8 +549,11 @@
       return;
     }
     busy.value = true;
+    const tab = activeTab.value;
+    const started = canRecordLocalDiagnosticLogs() ? Date.now() : 0;
+    let result = "failed";
     try {
-      const msg = activeTab.value == "user" ? applyMessage.value.trim() : "";
+      const msg = tab == "user" ? applyMessage.value.trim() : "";
       const res = await apiImAddContact(target.userId, msg);
       if (apiResCode(res) != SUCCESS_CODE) {
         uni.showToast({ title: t("Mobile.Message.addContactFailed"), icon: "none" });
@@ -550,12 +573,14 @@
       } else if (accepted) {
         title = t("Mobile.Message.contactAdded");
       }
+      result = alreadyContact ? "already_contact" : accepted ? "accepted" : "pending";
       uni.showToast({ title, icon: "none" });
       uni.navigateBack({ delta: 1 });
     } catch (e) {
       uni.showToast({ title: t("Mobile.Message.addContactFailed"), icon: "none" });
     } finally {
       busy.value = false;
+      recordBuddyAction("submit", tab, started, result, 0);
     }
   }
 

@@ -5,12 +5,12 @@
     id="partner-conv-scroll"
     class="im-pane im-pane--harmony"
     :style="harmonyPullPaneStyle"
-    :direction="(menuVisible && ROW_MENU_LOCK_SCROLL) || scrollLocked || harmonyPullSettling ? 'none' : 'vertical'"
+    :direction="(menuVisible && ROW_MENU_LOCK_SCROLL) || scrollLocked ? 'none' : 'vertical'"
     :show-scrollbar="false"
-    :scroll-into-view="scrollAnchor"
+    :scroll-into-view="renderedScrollAnchor"
     :lower-threshold="CONV_PREFETCH_THRESHOLD_PX"
     :bounces="false"
-    :refresher-enabled="pullEntryEnabled && !menuVisible && !scrollLocked && !harmonyPullSettling"
+    :refresher-enabled="pullEntryEnabled && !menuVisible && !scrollLocked"
     :refresher-threshold="HARMONY_REFRESHER_THRESHOLD"
     :refresher-max-drag-distance="PULL_MAX_DISTANCE"
     :refresher-triggered="false"
@@ -34,7 +34,7 @@
     class="im-pane"
     :direction="menuVisible || scrollLocked || pullReboundLocked ? 'none' : 'vertical'"
     :show-scrollbar="false"
-    :scroll-into-view="scrollAnchor"
+    :scroll-into-view="renderedScrollAnchor"
     :lower-threshold="CONV_PREFETCH_THRESHOLD_PX"
     :bounces="false"
     @scroll="handlePaneScroll($event)"
@@ -46,6 +46,9 @@
   >
   <!-- #endif -->
     <view class="im-pane-body">
+      <!-- #ifdef APP-HARMONY -->
+      <view id="im-conv-window-origin" style="height: 0px; flex-shrink: 0;" />
+      <!-- #endif -->
       <view v-if="loading && conversations.length == 0" class="im-state">
         <text class="im-state__text">{{ t("Mobile.Page.loadingMore") }}</text>
       </view>
@@ -53,10 +56,12 @@
         <text class="im-state__text">{{ failed ? t("Mobile.Message.loadFailed") : t("Mobile.Message.emptyMessages") }}</text>
       </view>
       <template v-else>
-        <view v-for="(conv, index) in conversations" :key="conv.convId">
+        <view :style="rowWindow.beforeStyle" />
+        <view v-for="conv in visibleConversations" :key="conversationSlotKey(conv.convId)">
           <view
             :id="`row-${conv.convId}`"
             class="chat-item"
+            :style="convRowStyle"
             :class="[
               pressedRowId == conv.convId ? 'chat-item--active' : '',
               menuVisible && menuRowId == conv.convId ? 'chat-item--menu-on' : '',
@@ -69,11 +74,17 @@
             @touchcancel="emitRowTouchCancel"
           >
             <view class="chat-item__row">
-              <conv-row-item :conv="conv" @avatar-loaded="emitAvatarLoaded(conv)" @avatar-error="emitAvatarError(conv)" />
+              <conv-row-item
+                :conv="conv"
+                :avatar-active="avatarActive"
+                @avatar-loaded="emitAvatarLoaded(conv)"
+                @avatar-error="emitAvatarError(conv)"
+              />
             </view>
             <view class="chat-item__divider"></view>
           </view>
         </view>
+        <view :style="rowWindow.afterStyle" />
         <view v-if="loadingMore" class="im-foot">
           <text class="im-foot__text">{{ t("Mobile.Page.loadingMore") }}</text>
         </view>
@@ -89,7 +100,10 @@
 </template>
 
 <script setup lang="uts">
-  import { getCurrentInstance, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
+  import { computed, getCurrentInstance, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
+  import { fixedImRowWindow, IM_DIRECTORY_ROW_HEIGHT, ImRowSlots, ImRowWindow } from "@/utils/im/rowWindow";
+  import { createImWorkSampler } from "@/utils/diagnostics/imWork";
+  import { useReleaseDetachedDom } from "@/utils/harmonyDomRelease.uts";
   import { emptyI18nParams, t as translateFn } from "@/utils/i18n";
   import ConvRowItem from "./conv-row-item.uvue";
   import { ImConvRow } from "./im-row-models.uts";
@@ -126,6 +140,7 @@
   const props = withDefaults(
     defineProps<{
       conversations: ImConvRow[];
+      avatarActive: boolean;
       loading: boolean;
       failed: boolean;
       loadingMore: boolean;
@@ -141,6 +156,7 @@
     }>(),
     {
       conversations: [] as ImConvRow[],
+      avatarActive: true,
       loading: false,
       failed: false,
       loadingMore: false,
@@ -156,6 +172,7 @@
 
   const t = (key: string): string => translateFn(key, emptyI18nParams(), "");
   const componentInstance = getCurrentInstance();
+  useReleaseDetachedDom("im-conv-window-origin");
   /**
    * 长按操作浮层打开时是否用 direction='none' 锁住列表滚动。
    * ★鸿蒙关掉：App 平台 scroll-view 不支持运行期切换滚动方向，鸿蒙实测把
@@ -174,6 +191,49 @@
   /** 距列表底部约一屏前触发下一页预取；回包是否上屏由父页面的滚动空闲提交控制。 */
   const CONV_PREFETCH_THRESHOLD_PX = 800;
   let paneScrollTop = 0;
+  // 头像和内边距沿用目录行高，额外计入底部 1px 分割线。
+  const convRowHeight = IM_DIRECTORY_ROW_HEIGHT + 1;
+  const convRowStyle = "height: " + convRowHeight + "px; box-sizing: border-box;";
+  const viewportHeight = uni.getWindowInfo().windowHeight;
+  const rowWindow = ref<ImRowWindow>(fixedImRowWindow(props.conversations.length, convRowHeight, viewportHeight, 0));
+  const visibleConversations = computed<ImConvRow[]>((): ImConvRow[] =>
+    props.conversations.slice(rowWindow.value.start, rowWindow.value.end));
+  const conversationSlots = new ImRowSlots();
+  const visibleConversationSlots = computed<Map<string, number>>((): Map<string, number> =>
+    conversationSlots.assign(visibleConversations.value.map((row: ImConvRow): string => row.convId)));
+
+  function conversationSlotKey(convId: string): string {
+    const slot = visibleConversationSlots.value.get(convId);
+    return slot == null ? "conversation-" + convId : "slot-" + slot;
+  }
+
+  const renderedScrollAnchor = ref<string>("");
+  const sampleWindow = createImWorkSampler("/pages/message/message", "conversation_window");
+
+  function updateRowWindow(offset: number): void {
+    const count = props.conversations.length;
+    const next = fixedImRowWindow(count, convRowHeight, viewportHeight, offset);
+    const previous = rowWindow.value;
+    if (next.start == previous.start && next.end == previous.end && next.afterStyle == previous.afterStyle) return;
+    rowWindow.value = next;
+    sampleWindow("update", count, next.end - next.start, 0);
+  }
+
+  watch((): number => props.conversations.length, (): void => {
+    updateRowWindow(paneScrollTop);
+  });
+  watch((): string => props.scrollAnchor, (anchor: string): void => {
+    renderedScrollAnchor.value = "";
+    if (anchor.length == 0) return;
+    const index = props.conversations.findIndex((row: ImConvRow): boolean => "row-" + row.convId == anchor);
+    if (index < 0) return;
+    paneScrollTop = index * convRowHeight;
+    updateRowWindow(paneScrollTop);
+    nextTick((): void => {
+      if (props.scrollAnchor == anchor) renderedScrollAnchor.value = anchor;
+    });
+  });
+
   let pullCandidate = false;
   let pullDragging = false;
   let pullStartX = 0;
@@ -243,25 +303,11 @@
     compensateHarmonyNativePull(0);
   }
 
-  /** 松手后先停用鸿蒙原生 refresher 与纵向滚动，避免 Stage 已回顶时原生容器
-   *  继续执行剩余回弹/惯性动画，造成列表再甩一下或闪动。 */
+  /** 等原生回弹结束再结束补偿。回弹中切换滚动方向或停用 refresher 会让下一次下拉丢事件。 */
   function settleHarmonyPullGesture(): void {
     harmonyPullSettling.value = true;
     if (harmonyPullSettleTimer != 0) clearTimeout(harmonyPullSettleTimer);
-    nextTick((): void => {
-      if (harmonyPullSettling.value) compensateHarmonyNativePull(0);
-    });
-    harmonyPullSettleTimer = setTimeout((): void => {
-      harmonyPullSettleTimer = 0;
-      harmonyPullSettling.value = false;
-      harmonyPullActive = false;
-      harmonyPullReleased = false;
-      pullDragging = false;
-      pullCandidate = false;
-      pullStartAt = 0;
-      pullDistance = 0;
-      compensateHarmonyNativePull(0);
-    }, HARMONY_PULL_SETTLE_MS);
+    harmonyPullSettleTimer = setTimeout(resetHarmonyPullGesture, HARMONY_PULL_SETTLE_MS);
   }
 
   function finishHarmonyPullGesture(): void {
@@ -273,13 +319,18 @@
   }
 
   function handleHarmonyPulling(eventValue: Any): void {
-    if (harmonyPullSettling.value) return;
     const e = eventValue as UniRefresherEvent;
     const distance = Math.max(0, Math.min(e.detail.dy, PULL_MAX_DISTANCE));
-    compensateHarmonyNativePull(distance);
+    if (harmonyPullSettling.value) {
+      compensateHarmonyNativePull(distance);
+      return;
+    }
+    // 原生回弹可能比兜底计时更久。只有新的触摸可以开始下一轮 Stage。
+    if (!harmonyPullActive && (!pullCandidate || distance <= 0)) return;
     if (!props.pullEntryEnabled || props.menuVisible || props.scrollLocked || paneScrollTop > 1) return;
-    if (distance <= 0) return;
+    compensateHarmonyNativePull(distance);
     if (!harmonyPullActive) {
+      pullCandidate = false;
       harmonyPullActive = true;
       harmonyPullReleased = false;
       pullDragging = true;
@@ -291,13 +342,14 @@
   }
 
   function handleHarmonyPullRelease(): void {
+    pullCandidate = false;
     finishHarmonyPullGesture();
   }
 
   function handleHarmonyPullRestore(): void {
     // 个别鸿蒙 runtime 不派 touchend/abort，只在回弹结束派 restore。
     finishHarmonyPullGesture();
-    if (!harmonyPullSettling.value) resetHarmonyPullGesture();
+    resetHarmonyPullGesture();
   }
 
   watch((): boolean => props.pullEntryEnabled && !props.menuVisible && !props.scrollLocked, (enabled: boolean): void => {
@@ -458,6 +510,7 @@
   function handlePaneScroll(eventValue: Any): void {
     const e = eventValue as UniScrollEvent;
     paneScrollTop = Math.max(0, e.detail.scrollTop);
+    updateRowWindow(paneScrollTop);
     emit("scroll");
   }
 
@@ -532,6 +585,7 @@
     return;
     // #endif
     // #ifdef APP-HARMONY
+    pullCandidate = false;
     finishHarmonyPullGesture();
     emit("pane-touchend", e);
     return;
@@ -554,9 +608,7 @@
     return;
     // #endif
     // #ifdef APP-HARMONY
-    // scroll-view 开始接管下拉时可能先派 touchcancel；已有 refresher 手势时等待
-    // abort/restore 裁决，不能在这里提前取消 Stage。
-    if (!harmonyPullActive) resetPullGesture();
+    // scroll-view 接管时可能先派 touchcancel。保留触摸资格，交给 refresher 的进度和结束事件。
     emit("pane-touchcancel", e);
     return;
     // #endif

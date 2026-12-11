@@ -181,6 +181,44 @@ it.each(["APP-HARMONY", "APP-ANDROID", "APP-IOS"])("retires overscan and rehydra
   expect(timeline.chatRowBindingOf(replacement)).toBeGreaterThan(oldBinding);
 });
 
+it.each(["APP-HARMONY", "APP-ANDROID", "APP-IOS"])("preserves video row geometry when unmeasured rows leave the scrolling window on %s", (platform) => {
+  const Timeline = loadUtsClass("pages/message/components/chat-view-runtime/chat-timeline.uts", "ChatTimeline", {
+    ...chatTimelineImports,
+    createListDiagnosticPerformance: () => ({ observeWindowFlush: vi.fn() }),
+    setTimeout: vi.fn(() => 1),
+    uni: {
+      getWindowInfo: () => ({ windowHeight: 800 }),
+      getElementById: (id: string) => id.startsWith("msg-")
+        ? { getBoundingClientRect: () => ({ height: 168 }) } : null,
+    },
+  }, platform);
+  const timeline = new Timeline({
+    session: { isChatActive: () => true, isGroupLike: { value: false } },
+    presentation: { dividerTimeOf: () => "" },
+    gestures: { cancelChatRowPress: vi.fn() },
+    media: { refreshChatWindowMedia: vi.fn(), releaseChatWindowRow: vi.fn(), restoreCachedChatWindowRow: vi.fn() },
+  });
+  timeline.messages.value = Array.from({ length: 100 }, (_, index) => Object.assign(new ImMsgRow(), {
+    msgId: String(index), msgType: "video", videoUrl: "/video", status: 1,
+  }));
+  timeline.syncChatWindowRows();
+  timeline.chatScrolling.value = true;
+  timeline.chatLastScrollTop = timeline.chatRowOffsets.at(50);
+  timeline.updateChatWindow();
+  const positionOf = (id: string): number => {
+    let top = 0;
+    for (const entry of timeline.chatRows.value.entries) {
+      if (entry.message?.msgId === id) return top;
+      top += entry.message != null ? 168 : parseFloat(entry.spacerStyle.height);
+    }
+    throw new Error("anchor row missing");
+  };
+  const before = positionOf("55");
+  timeline.chatLastScrollTop = timeline.chatRowOffsets.at(55);
+  timeline.updateChatWindow();
+  expect(positionOf("55")).toBe(before);
+});
+
 it.each(["APP-HARMONY", "APP-ANDROID", "APP-IOS"])("prepares deferred long history only when it enters the window on %s", (platform) => {
   const Timeline = loadUtsClass("pages/message/components/chat-view-runtime/chat-timeline.uts", "ChatTimeline", {
     ...chatTimelineImports,

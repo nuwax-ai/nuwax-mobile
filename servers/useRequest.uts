@@ -2,7 +2,7 @@ import {
   COMMON_HEADERS,
 } from "@/constants/common.constants";
 import { API_TIMEOUT } from "@/constants/api.constants";
-import { ACCESS_TOKEN, ACCESS_TOKEN_ORIGIN, EXPIRE_DATE } from "../constants/home.constants";
+import { ACCESS_TOKEN, ACCESS_TOKEN_ORIGIN } from "../constants/home.constants";
 import {
   DEFAULT_LANG,
   I18N_LANG_STORAGE_KEY,
@@ -21,6 +21,12 @@ import {
   USER_NO_LOGIN,
 } from "@/constants/codes.constants";
 import { applyBearerAuthorization, bootstrapH5AccessTokenFromUrl } from "@/utils/authSession";
+
+// #ifdef APP
+import { waitForAccessTokenRefresh } from "@/utils/accessTokenRefresh";
+// #endif
+import { getImSessionStamp } from "@/utils/im/imSessionScope";
+import { readStorageString } from "@/utils/readStorageString";
 
 // #ifdef H5 || WEB
 import {
@@ -79,6 +85,17 @@ function showRequestErrorToast(message: string): void {
 
 // 微信小程序：request
 // 参数/返回值均用 any：Android 运行时对象字面量与响应体均为 UTSJSONObject，禁止 interface 强转
+// #ifdef APP
+async function dispatchAfterAccessTokenRefresh(options: any, waiting: Promise<void>, baseUrl: string): Promise<any> {
+  const session = getImSessionStamp();
+  await waiting;
+  if (session != getImSessionStamp() || baseUrl != getApiBaseUrl()) {
+    return { code: USER_NO_LOGIN } as UTSJSONObject;
+  }
+  return await dispatchRequest(options);
+}
+// #endif
+
 export default function request(options: any): Promise<any> {
   // Android 未同意时不发送业务请求，包括持有旧登录 token 的升级用户。
   if (!hasAppPrivacyConsent()) {
@@ -86,6 +103,21 @@ export default function request(options: any): Promise<any> {
       reject(new Error(localText("Mobile.Auth.privacyConsentRequired")));
     });
   }
+  // #ifdef APP
+  const opts = options as UTSJSONObject;
+  const baseUrl = `${opts["baseUrl"] ?? getApiBaseUrl()}`;
+  const path = `${opts["url"] ?? ""}`;
+  if (opts["skipAuth"] != true && opts["suppressAuthRedirect"] != true &&
+      !path.startsWith("/api/user/logout") && !path.startsWith("/api/i18n/") &&
+      path != "/api/tenant/config" && path != "/api/notify/event/collect/batch") {
+    const waiting = waitForAccessTokenRefresh(baseUrl);
+    if (waiting != null) return dispatchAfterAccessTokenRefresh(options, waiting, baseUrl);
+  }
+  // #endif
+  return dispatchRequest(options);
+}
+
+function dispatchRequest(options: any, replayed: boolean = false): Promise<any> {
   // Android: 调用方传入的对象字面量运行时为 UTSJSONObject，禁止 options.xxx interface 属性访问
   // （Kotlin 会生成 RequestOptions.getData() 等虚调用，UTSJSONObject 未实现该接口 → IncompatibleClassChangeError）
   const opts = options as UTSJSONObject;
@@ -98,6 +130,7 @@ export default function request(options: any): Promise<any> {
   // #ifdef APP
   const diagnosticRequestRoute = captureDiagnosticRoute();
   // #endif
+  const requestSession = getImSessionStamp();
   const dataVal = opts["data"];
   // Android: uni.request 的 data 只能是 UTSJSONObject 或 string。
   // 自定义 class（如 SquarePublishedListParams）在小程序可直接序列化，Android 会发畸形 body 导致接口报错。
@@ -136,12 +169,11 @@ export default function request(options: any): Promise<any> {
   // #ifdef H5 || WEB
   bootstrapH5AccessTokenFromUrl();
   // #endif
-  const accessToken = uni.getStorageSync(ACCESS_TOKEN);
-  const accessTokenOriginRaw = uni.getStorageSync(ACCESS_TOKEN_ORIGIN);
-  const accessTokenOrigin = accessTokenOriginRaw != null ? `${accessTokenOriginRaw}` : "";
+  const accessToken = readStorageString(ACCESS_TOKEN);
+  const accessTokenOrigin = readStorageString(ACCESS_TOKEN_ORIGIN);
   // 兼容升级前没有 origin 标记的旧 Token；新登录均会写入该标记。
   const tokenMatchesOrigin = accessTokenOrigin.length == 0 || accessTokenOrigin == baseUrl;
-  const hadAccessToken = accessToken != null && `${accessToken}`.length > 0;
+  const hadAccessToken = accessToken.length > 0;
   const _rawLang = uni.getStorageSync(I18N_LANG_STORAGE_KEY);
   let currentLang = (_rawLang != null ? _rawLang : DEFAULT_LANG) as string;
   currentLang = (currentLang != null ? currentLang : DEFAULT_LANG).toLowerCase();
@@ -165,7 +197,7 @@ export default function request(options: any): Promise<any> {
   applyXClientTypeHeader(header);
   // App / 小程序 / H5 开发 / App 内嵌 H5 → Bearer；浏览器 H5 生产仍走 Cookie ticket
   if (!skipAuth && tokenMatchesOrigin) {
-    applyBearerAuthorization(header, accessToken != null ? `${accessToken}` : null);
+    applyBearerAuthorization(header, accessToken);
   }
 
   // uEnvProd
@@ -277,6 +309,24 @@ export default function request(options: any): Promise<any> {
         const msgVal = respObj != null ? respObj["message"] : null;
         const errorMessage = msgVal != null ? `${msgVal}` : "";
         // UTS→Kotlin: `===` 引用相等，业务码比较一律 `==`。
+
+        const authFailure = code == USER_NO_LOGIN || code == IM_TOKEN_INVALID ||
+          code == REDIRECT_LOGIN || code == IM_AUTH_REDIRECT;
+        if (authFailure && !skipAuth && hadAccessToken && opts["suppressAuthRedirect"] != true) {
+          if (requestSession != getImSessionStamp() || (baseUrlRaw == null && baseUrl != getApiBaseUrl())) {
+            resolve(resolvedResponseData);
+            return;
+          }
+          if (readStorageString(ACCESS_TOKEN) != accessToken) {
+            if (!replayed && tokenMatchesOrigin && !isVox && method == "GET" &&
+                (code == USER_NO_LOGIN || code == IM_TOKEN_INVALID)) {
+              void dispatchRequest(options, true).then(resolve, reject);
+            } else {
+              resolve(resolvedResponseData);
+            }
+            return;
+          }
+        }
 
         // 登录跳转豁免接口：batch 事件上报、多语言列表、租户配置信息。
         // 后两者是登录页挂载即调的游客接口，若参与踢登录页会在登录页自身形成

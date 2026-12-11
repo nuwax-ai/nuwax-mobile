@@ -1,6 +1,8 @@
 import { invalidateImSession, notifyImSessionReady } from "@/utils/im/imSessionScope";
 import { markLoginCheckPending } from "@/utils/profileSetupGate";
-import { ACCESS_TOKEN, ACCESS_TOKEN_ORIGIN } from "@/constants/home.constants";
+import { ACCESS_TOKEN, ACCESS_TOKEN_ORIGIN, EXPIRE_DATE } from "@/constants/home.constants";
+import { clearAuthSessionIdentity, prepareAuthSessionIdentity } from "@/utils/authSessionIdentity";
+import { readStorageString } from "@/utils/readStorageString";
 import { getApiBaseUrl } from "@/constants/config";
 import { readCookie } from "@/utils/webCookie";
 import { trackAuthLifecycle, trackDiagnostic } from "@/utils/diagnostics/index";
@@ -10,6 +12,18 @@ import {
   readAccessTokenFromHashQuery,
 } from "@/utils/appWebViewDetect";
 
+/** 宿主更新后，页面路由缓存里的旧参数不再覆盖当前凭证。 */
+export function resolveAppWebViewAccessToken(urlToken: string): string {
+  // #ifdef H5 || WEB
+  try {
+    const hostToken = (window as any).__nuwaxHostAccessToken;
+    if (typeof hostToken == "string" && hostToken.length > 0 &&
+        readStorageString(ACCESS_TOKEN) == hostToken) return hostToken;
+  } catch (_error) {}
+  // #endif
+  return urlToken;
+}
+
 /**
  * App 常驻 web-view：从 hash query 的 accessToken 写入本地登录态。
  * 须在 H5 App.onLaunch / 每次请求前调用，确保首屏接口能带上 Bearer。
@@ -18,16 +32,19 @@ import {
 export function bootstrapH5AccessTokenFromUrl(): void {
   // #ifdef H5 || WEB
   try {
-    const token = readAccessTokenFromHashQuery();
-    if (token.length == 0) {
+    const urlToken = readAccessTokenFromHashQuery();
+    if (urlToken.length == 0) {
+      if (isAppWebViewEmbedded()) prepareAuthSessionIdentity();
       return;
     }
     // hash 上有 accessToken = 常驻壳打开的内嵌页，立刻标记内嵌，供 applyBearer 使用
     persistAppWebViewEmbeddedFlag();
-    const existingRaw = uni.getStorageSync(ACCESS_TOKEN);
-    const existing = existingRaw != null ? `${existingRaw}` : "";
+    const token = resolveAppWebViewAccessToken(urlToken);
+    const existing = readStorageString(ACCESS_TOKEN);
     if (existing != token) {
       saveAccessToken(token);
+    } else {
+      prepareAuthSessionIdentity();
     }
   } catch (_e) {
     // ignore
@@ -67,17 +84,27 @@ export function hasLoginSession(): boolean {
 }
 
 /** 保存 Token 及其所属服务域名。 */
-export function saveAccessToken(token: string): void {
-  const previous = uni.getStorageSync(ACCESS_TOKEN);
-  if (`${previous ?? ""}` != token) {
+export function saveAccessToken(token: string, expireDate: string = ""): void {
+  const previous = readStorageString(ACCESS_TOKEN);
+  const origin = getApiBaseUrl();
+  const previousOrigin = readStorageString(ACCESS_TOKEN_ORIGIN);
+  const changed = previous != token || (previousOrigin.length > 0 && previousOrigin != origin);
+  if (!changed) {
+    try { prepareAuthSessionIdentity(); } catch (_error) {}
+  }
+  if (changed) {
     invalidateImSession();
+    clearAuthSessionIdentity();
+    uni.removeStorageSync(EXPIRE_DATE);
     // 新登录会话建立：置「待做新用户引导判定」标记（冷启动由 App onLaunch 清除，
     // 见 utils/profileSetupGate.uts——只有登录页真实调了登录接口才会走到这）
     markLoginCheckPending();
   }
   uni.setStorageSync(ACCESS_TOKEN, token);
-  uni.setStorageSync(ACCESS_TOKEN_ORIGIN, getApiBaseUrl());
-  if (`${previous ?? ""}` != token) trackDiagnostic("auth.session.established");
+  uni.setStorageSync(ACCESS_TOKEN_ORIGIN, origin);
+  if (expireDate.length > 0) uni.setStorageSync(EXPIRE_DATE, expireDate);
+  try { prepareAuthSessionIdentity(); } catch (_error) {}
+  if (changed) trackDiagnostic("auth.session.established");
   notifyImSessionReady();
 }
 
@@ -95,7 +122,12 @@ export function clearAccessToken(traceEvent: string = ""): void {
   }
   invalidateImSession();
   uni.setStorageSync(ACCESS_TOKEN, "");
+  // #ifdef H5 || WEB
+  try { (window as any).__nuwaxHostAccessToken = ""; } catch (_error) {}
+  // #endif
   uni.removeStorageSync(ACCESS_TOKEN_ORIGIN);
+  uni.removeStorageSync(EXPIRE_DATE);
+  clearAuthSessionIdentity();
 }
 
 /**

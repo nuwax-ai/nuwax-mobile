@@ -102,8 +102,8 @@ describe("album video staging", () => {
 describe("media drafts", () => {
   function drafts(storage: Map<string, unknown>) {
     return loadUtsClass("utils/im/chatDrafts.uts", "({getChatDraftMedia,getChatDraftImages,setChatDraft,chatDraftHasContent})", {
-      ACCESS_TOKEN: "token", ACCESS_TOKEN_ORIGIN: "origin", ChatStagedMedia, readStagedMedia, serializeStagedMedia,
-      readStorageString: (key: string) => `${storage.get(key) ?? ""}`, UTSJSONObject: class {},
+      ChatStagedMedia, readStagedMedia, serializeStagedMedia, UTSJSONObject: class {},
+      getAuthSessionIdentity: () => "|",
       uni: { getStorageSync: (key: string) => storage.get(key) ?? "", setStorageSync: (key: string, value: unknown) => storage.set(key, value) },
     });
   }

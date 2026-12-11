@@ -870,6 +870,13 @@ object VoipBridge {
                             ContextCompat.startForegroundService(ctx, Intent(ctx, VoipDevControlService::class.java))
                         } else ctx.stopService(Intent(ctx, VoipDevControlService::class.java))
                     }
+                    "refreshAccessToken" -> {
+                        val token = command.optString("accessToken")
+                        if (token.isNotEmpty() && config.optString("accessToken").isNotEmpty()) {
+                            config = JSONObject(config.toString()).put("accessToken", token)
+                            saveConfig()
+                        }
+                    }
                     "reset" -> reset()
                     "watch" -> adopt(command.getJSONObject("snapshot"))
                     "restoreCall" -> {
@@ -1023,10 +1030,10 @@ object VoipBridge {
         imSocket?.cancel(); imSocket = null; streamCall?.cancel(); streamJob?.cancel()
         if (business()) { startImStream(); return }
         val run = generation
-        val settings = JSONObject(config.toString())
         streamJob = scope.launch {
             var cursor = ""
             while (isActive && run == generation) {
+                val settings = JSONObject(config.toString())
                 try {
                     withContext(Dispatchers.IO) {
                         val request = Request.Builder().url(settings.getString("apiBaseUrl") + PREFIX + "/events")
@@ -1058,10 +1065,10 @@ object VoipBridge {
     /** Independent IM route: same physical base, separate tab; never registers a push device. */
     private fun startImStream() {
         val run = generation
-        val settings = JSONObject(config.toString())
         streamJob = scope.launch {
             var retry = 1000L
             while (isActive && run == generation) {
+                val settings = JSONObject(config.toString())
                 val closed = CompletableDeferred<Unit>()
                 var rejected = false
                 var heartbeat: Job? = null
@@ -1086,7 +1093,12 @@ object VoipBridge {
                                     val interval = body.optLong("heartbeatInterval", 30).coerceIn(5, 60) * 1000
                                     heartbeat = launch { while (isActive) { delay(interval); if (System.currentTimeMillis() - lastFrame > interval * 2) { ws.cancel(); closed.complete(Unit); break }; ws.send(frame(2000)) } }
                                 }
-                                1002, 9000 -> { trace("control rejected"); rejected = true; emit("error", "code", "CALL_CONTROL_REJECTED"); ws.close(1000, null); closed.complete(Unit) }
+                                1002, 9000 -> {
+                                    trace("control rejected")
+                                    rejected = envelope.optInt("op") == 9000 || settings.optString("accessToken") == config.optString("accessToken")
+                                    if (rejected) emit("error", "code", "CALL_CONTROL_REJECTED")
+                                    ws.close(1000, null); closed.complete(Unit)
+                                }
                                 3002 -> {
                                     val type = body.optString("msgType")
                                     if (type == "voip" || (type == "meeting_invite" && hidden)) {

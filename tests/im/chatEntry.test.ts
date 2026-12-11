@@ -247,6 +247,29 @@ it.each(["APP-HARMONY", "APP-ANDROID", "APP-IOS"])("prepares deferred long histo
   expect(rows[99].bodyPreview).toContain("long");
 });
 
+it("refreshes the iOS history window from the actual offset when pagination unlocks", () => {
+  const body = { scrollTop: 3500 };
+  const Timeline = loadUtsClass("pages/message/components/chat-view-runtime/chat-timeline.uts", "ChatTimeline", {
+    ...chatTimelineImports,
+    uni: { getWindowInfo: () => ({ windowHeight: 800 }), getElementById: (id: string) => id === "im-chat-body" ? body : null },
+    createListDiagnosticPerformance: () => ({ observeWindowFlush: vi.fn() }),
+    setTimeout: vi.fn(() => 1),
+  }, "APP-IOS");
+  const timeline = new Timeline({
+    session: { isChatActive: () => true },
+    gestures: { cancelChatRowPress: vi.fn() },
+    media: { refreshChatWindowMedia: vi.fn(), releaseChatWindowRow: vi.fn(), restoreCachedChatWindowRow: vi.fn() },
+  });
+  timeline.messages.value = Array.from({ length: 100 }, (_, index) => Object.assign(new ImMsgRow(), {
+    msgId: String(index + 1), msgType: "text", status: 1, bodyText: "hello",
+  }));
+  timeline.historyLock.value = true;
+  timeline.putChatAnchorInWindow("msg-1");
+  expect(timeline.chatRenderWindow.value.end).toBeLessThan(40);
+  timeline.releaseHistoryLock("stable");
+  expect(timeline.chatRowOffsets.coversViewport(timeline.chatRenderWindow.value, body.scrollTop, 800)).toBe(true);
+});
+
 it("keeps iOS message keys tied to the message when paging through image history", () => {
   const Timeline = loadUtsClass("pages/message/components/chat-view-runtime/chat-timeline.uts", "ChatTimeline", {
     ...chatTimelineImports,

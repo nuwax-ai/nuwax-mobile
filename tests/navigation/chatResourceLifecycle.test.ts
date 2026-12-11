@@ -10,6 +10,7 @@ const chatMessageList = readFileSync("pages/message/components/chat-message-list
 const chatMessageRow = readFileSync("pages/message/components/chat-message-row.uvue", "utf8");
 const timeline = readFileSync("pages/message/components/chat-view-runtime/chat-timeline.uts", "utf8");
 const messageList = readFileSync("pages/message/message-content.uvue", "utf8");
+const conversationPane = readFileSync("pages/message/components/conv-list-pane.uvue", "utf8");
 
 function body(source: string, name: string): string {
   const start = source.search(new RegExp(`^  (?:(?:private|async|function) )*${name}\\(`, "m"));
@@ -116,6 +117,41 @@ it("restores a prepared Harmony chat with no DOM lookup", () => {
   tab.show();
   tab.flush();
   expect(tab.getElementById).not.toHaveBeenCalled();
+});
+
+it("compensates native rebound and forwards the next Harmony pull exactly once", () => {
+  vi.useFakeTimers();
+  const emit = vi.fn();
+  const pane = execute(`
+    const PULL_MAX_DISTANCE = 360, HARMONY_PULL_SETTLE_MS = 300, paneScrollTop = 0;
+    let harmonyPullActive = false, harmonyPullReleased = false, harmonyPullSettleTimer = 0;
+    let pullDragging = false, pullCandidate = false, pullStartAt = 0, pullDistance = 0;
+    const harmonyPullSettling = { value: false }, harmonyPullPaneStyle = { value: "" };
+    ${["compensateHarmonyNativePull", "resetHarmonyPullGesture", "settleHarmonyPullGesture", "finishHarmonyPullGesture",
+      "handleHarmonyPulling", "handleHarmonyPullRestore"].map((name) => body(conversationPane, name)).join("\n")}
+    return { begin: () => { pullCandidate = true; },
+      pulling: handleHarmonyPulling, finish: finishHarmonyPullGesture, restore: handleHarmonyPullRestore,
+      style: harmonyPullPaneStyle };
+  `, { emit, props: { pullEntryEnabled: true, menuVisible: false, scrollLocked: false } });
+
+  pane.begin();
+  pane.pulling({ detail: { dy: 200 } });
+  pane.finish();
+  pane.pulling({ detail: { dy: 35 } });
+  expect(pane.style.value).toBe("top: -35px;");
+  pane.restore();
+  expect(pane.style.value).toBe("top: 0px;");
+
+  pane.begin();
+  pane.pulling({ detail: { dy: 70 } });
+  pane.finish();
+  vi.runAllTimers();
+  pane.pulling({ detail: { dy: 25 } });
+  expect(emit.mock.calls.map(([event, distance]) => [event, distance])).toEqual([
+    ["pull-gesture-start", undefined], ["pull-gesture-move", 200], ["pull-gesture-end", 200],
+    ["pull-gesture-start", undefined], ["pull-gesture-move", 70], ["pull-gesture-end", 70],
+  ]);
+  expect(pane.style.value).toBe("top: 0px;");
 });
 
 it("reuses the prepared chat when the message list returns to the same target", () => {

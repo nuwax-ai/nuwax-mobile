@@ -5,12 +5,12 @@
     id="partner-conv-scroll"
     class="im-pane im-pane--harmony"
     :style="harmonyPullPaneStyle"
-    :direction="(menuVisible && ROW_MENU_LOCK_SCROLL) || scrollLocked || harmonyPullSettling ? 'none' : 'vertical'"
+    :direction="(menuVisible && ROW_MENU_LOCK_SCROLL) || scrollLocked ? 'none' : 'vertical'"
     :show-scrollbar="false"
     :scroll-into-view="renderedScrollAnchor"
     :lower-threshold="CONV_PREFETCH_THRESHOLD_PX"
     :bounces="false"
-    :refresher-enabled="pullEntryEnabled && !menuVisible && !scrollLocked && !harmonyPullSettling"
+    :refresher-enabled="pullEntryEnabled && !menuVisible && !scrollLocked"
     :refresher-threshold="HARMONY_REFRESHER_THRESHOLD"
     :refresher-max-drag-distance="PULL_MAX_DISTANCE"
     :refresher-triggered="false"
@@ -303,25 +303,11 @@
     compensateHarmonyNativePull(0);
   }
 
-  /** 松手后先停用鸿蒙原生 refresher 与纵向滚动，避免 Stage 已回顶时原生容器
-   *  继续执行剩余回弹/惯性动画，造成列表再甩一下或闪动。 */
+  /** 等原生回弹结束再结束补偿。回弹中切换滚动方向或停用 refresher 会让下一次下拉丢事件。 */
   function settleHarmonyPullGesture(): void {
     harmonyPullSettling.value = true;
     if (harmonyPullSettleTimer != 0) clearTimeout(harmonyPullSettleTimer);
-    nextTick((): void => {
-      if (harmonyPullSettling.value) compensateHarmonyNativePull(0);
-    });
-    harmonyPullSettleTimer = setTimeout((): void => {
-      harmonyPullSettleTimer = 0;
-      harmonyPullSettling.value = false;
-      harmonyPullActive = false;
-      harmonyPullReleased = false;
-      pullDragging = false;
-      pullCandidate = false;
-      pullStartAt = 0;
-      pullDistance = 0;
-      compensateHarmonyNativePull(0);
-    }, HARMONY_PULL_SETTLE_MS);
+    harmonyPullSettleTimer = setTimeout(resetHarmonyPullGesture, HARMONY_PULL_SETTLE_MS);
   }
 
   function finishHarmonyPullGesture(): void {
@@ -333,13 +319,18 @@
   }
 
   function handleHarmonyPulling(eventValue: Any): void {
-    if (harmonyPullSettling.value) return;
     const e = eventValue as UniRefresherEvent;
     const distance = Math.max(0, Math.min(e.detail.dy, PULL_MAX_DISTANCE));
-    compensateHarmonyNativePull(distance);
+    if (harmonyPullSettling.value) {
+      compensateHarmonyNativePull(distance);
+      return;
+    }
+    // 原生回弹可能比兜底计时更久。只有新的触摸可以开始下一轮 Stage。
+    if (!harmonyPullActive && (!pullCandidate || distance <= 0)) return;
     if (!props.pullEntryEnabled || props.menuVisible || props.scrollLocked || paneScrollTop > 1) return;
-    if (distance <= 0) return;
+    compensateHarmonyNativePull(distance);
     if (!harmonyPullActive) {
+      pullCandidate = false;
       harmonyPullActive = true;
       harmonyPullReleased = false;
       pullDragging = true;
@@ -351,13 +342,14 @@
   }
 
   function handleHarmonyPullRelease(): void {
+    pullCandidate = false;
     finishHarmonyPullGesture();
   }
 
   function handleHarmonyPullRestore(): void {
     // 个别鸿蒙 runtime 不派 touchend/abort，只在回弹结束派 restore。
     finishHarmonyPullGesture();
-    if (!harmonyPullSettling.value) resetHarmonyPullGesture();
+    resetHarmonyPullGesture();
   }
 
   watch((): boolean => props.pullEntryEnabled && !props.menuVisible && !props.scrollLocked, (enabled: boolean): void => {
@@ -593,6 +585,7 @@
     return;
     // #endif
     // #ifdef APP-HARMONY
+    pullCandidate = false;
     finishHarmonyPullGesture();
     emit("pane-touchend", e);
     return;
@@ -615,9 +608,7 @@
     return;
     // #endif
     // #ifdef APP-HARMONY
-    // scroll-view 开始接管下拉时可能先派 touchcancel；已有 refresher 手势时等待
-    // abort/restore 裁决，不能在这里提前取消 Stage。
-    if (!harmonyPullActive) resetPullGesture();
+    // scroll-view 接管时可能先派 touchcancel。保留触摸资格，交给 refresher 的进度和结束事件。
     emit("pane-touchcancel", e);
     return;
     // #endif

@@ -1,0 +1,442 @@
+<template>
+  <!--
+    我的 Bot（智联录「我的 Bot」入口进入）。
+    数据源：GET /api/personal/agent/list（当前用户的个人智能体，数据量小不分页）。
+    列表含两类：paType=assistant（助理，行上打「助理」标签）、paType=bot（可删除）。
+    顶部「+」的创建流程尚未接入（App 侧还没有 Bot 创建页）。
+  -->
+  <view class="mb-page">
+    <custom-nav-bar
+      :title="t('Mobile.Message.myBots')"
+      className="border-b"
+      hasSafetyZone
+      :show-back="true"
+      :centerTitle="true"
+    >
+      <template #right>
+        <view class="mb-add" hover-class="mb-add--active" @click="handleAdd">
+          <svg-icon name="icon-Plus" size="22" unit="px" color="#1f2329" />
+        </view>
+      </template>
+    </custom-nav-bar>
+
+    <scroll-view class="mb-scroll" direction="vertical" :show-scrollbar="false">
+      <view v-if="loading && rows.length == 0" class="mb-state">
+        <text class="mb-state__text">{{ t("Mobile.Page.loadingMore") }}</text>
+      </view>
+      <view v-else-if="loadFailed && rows.length == 0" class="mb-state" @click="loadRows">
+        <text class="mb-state__text">{{ t("Mobile.Message.loadFailed") }}</text>
+      </view>
+      <view v-else-if="rows.length == 0" class="mb-state">
+        <text class="mb-state__text">{{ t("Mobile.Message.myBotsEmpty") }}</text>
+      </view>
+      <view v-else class="mb-list">
+        <view
+          v-for="(row, index) in rows"
+          :key="row.id"
+          class="mb-row"
+          :class="index == rows.length - 1 ? 'mb-row--last' : ''"
+        >
+          <view class="mb-avatar-wrap">
+            <view
+              v-if="row.avatarLoaded != true || row.avatarFailed == true"
+              class="mb-avatar"
+              :style="{ backgroundImage: avatarGradient(row.name) }"
+            >
+              <text class="mb-avatar__letter">{{ avatarLetter(row.name) }}</text>
+            </view>
+            <image
+              v-if="row.avatarDisplay.length > 0 && row.avatarFailed != true"
+              class="mb-avatar mb-avatar--img"
+              :src="row.avatarDisplay"
+              mode="aspectFill"
+              @load="handleAvatarLoaded(row)"
+              @error="handleAvatarError(row)"
+            />
+          </view>
+          <text class="mb-name text-ellipsis">{{ row.name }}</text>
+          <view v-if="isAssistantRow(row)" class="mb-tag">
+            <text class="mb-tag__text">{{ t("Mobile.Message.personalAssistantTag") }}</text>
+          </view>
+          <view class="mb-row__spacer" />
+          <view
+            v-if="isBotRow(row)"
+            class="mb-del"
+            :class="deletingId == row.id ? 'mb-del--busy' : ''"
+            hover-class="mb-del--active"
+            @click.stop="handleDelete(row)"
+          >
+            <svg-icon name="icon-a-trashcan" size="20" unit="px" color="#b0aebc" />
+          </view>
+        </view>
+      </view>
+    </scroll-view>
+  </view>
+</template>
+
+<script setup lang="uts">
+  import { ref } from "vue";
+  import { onLoad, onUnload } from "@dcloudio/uni-app";
+  import { emptyI18nParams, t as translateFn } from "@/utils/i18n";
+  import { apiResCode, apiResData } from "@/utils/apiResponse";
+  import { SUCCESS_CODE } from "@/constants/codes.constants";
+  import { apiPersonalAgentDelete, apiPersonalAgentList, PA_TYPE_ASSISTANT, PA_TYPE_BOT } from "@/servers/personalAgent";
+  import { avatarGradient as avatarGradientOf } from "@/pages/message/components/im-row-helpers.uts";
+  import { imAvatarDisplayUrl, resolveImAvatarDisplay } from "@/utils/imAvatarDisplay";
+
+  const t = (key: string): string => translateFn(key, emptyI18nParams(), "");
+
+  /** 列表行展示模型（只保留列表要用的字段）。 */
+  class PaAgentRow {
+    id: number = 0;
+    name: string = "";
+    icon: string = "";
+    paType: string = "";
+    avatarDisplay: string = "";
+    avatarLoaded: boolean = false;
+    avatarFailed: boolean = false;
+    constructor(id: number, name: string, icon: string, paType: string) {
+      this.id = id;
+      this.name = name;
+      this.icon = icon;
+      this.paType = paType;
+    }
+  }
+
+  const rows = ref<PaAgentRow[]>([] as PaAgentRow[]);
+  const loading = ref<boolean>(false);
+  const loadFailed = ref<boolean>(false);
+  const deletingId = ref<number>(0);
+  let pageDisposed = false;
+
+  // ===== 模板不能直接调导入函数，统一包一层本地转发 =====
+  function avatarGradient(name: string): string {
+    return avatarGradientOf(name);
+  }
+
+  function avatarLetter(name: string): string {
+    const trimmed = name.trim();
+    return trimmed.length > 0 ? trimmed.substring(0, 1) : "?";
+  }
+
+  function isAssistantRow(row: PaAgentRow): boolean {
+    return row.paType == PA_TYPE_ASSISTANT;
+  }
+
+  function isBotRow(row: PaAgentRow): boolean {
+    return row.paType == PA_TYPE_BOT;
+  }
+
+  // ===== 数据加载 =====
+  function readText(raw: any | null): string {
+    return raw != null ? `${raw}` : "";
+  }
+
+  function readNumberValue(raw: any | null): number {
+    if (raw == null) return 0;
+    const parsed = parseFloat(`${raw}`);
+    return parsed != parsed ? 0 : parsed;
+  }
+
+  function parseRows(dataRaw: any | null): PaAgentRow[] {
+    const out: PaAgentRow[] = [];
+    if (dataRaw == null || !Array.isArray(dataRaw)) {
+      return out;
+    }
+    const list = dataRaw as any[];
+    for (let i = 0; i < list.length; i++) {
+      const item = list[i];
+      if (item == null) continue;
+      const obj = item as UTSJSONObject;
+      const id = readNumberValue(obj["id"]);
+      if (id <= 0) continue;
+      out.push(
+        new PaAgentRow(
+          id,
+          readText(obj["name"]),
+          readText(obj["icon"]),
+          readText(obj["paType"]),
+        ),
+      );
+    }
+    return out;
+  }
+
+  // ===== 头像 =====
+  // ★UTS 同级函数必须先声明后使用（error18），以下顺序不能随意调整：
+  //   findRow → replaceRowAvatar → resolveRowAvatar → applyRows；deleteRow → handleDelete。
+  function findRow(id: number): PaAgentRow | null {
+    const list = rows.value;
+    for (let i = 0; i < list.length; i++) {
+      if (list[i].id == id) return list[i];
+    }
+    return null;
+  }
+
+  function replaceRowAvatar(id: number, display: string, loaded: boolean, failed: boolean): void {
+    const list = rows.value;
+    const next: PaAgentRow[] = [];
+    for (let i = 0; i < list.length; i++) {
+      const row = list[i];
+      if (row.id != id) {
+        next.push(row);
+        continue;
+      }
+      const updated = new PaAgentRow(row.id, row.name, row.icon, row.paType);
+      updated.avatarDisplay = display;
+      updated.avatarLoaded = loaded;
+      updated.avatarFailed = failed;
+      next.push(updated);
+    }
+    rows.value = next;
+  }
+
+  function resolveRowAvatar(row: PaAgentRow): void {
+    const raw = row.icon;
+    if (raw.length == 0) return;
+    // 包内静态头像 / 受保护地址的首帧地址（H5 的 /m 前缀由 imAvatarDisplayUrl 处理）
+    const initial = imAvatarDisplayUrl(raw, 96);
+    if (initial.length > 0 && initial != row.avatarDisplay) {
+      replaceRowAvatar(row.id, initial, false, false);
+    }
+    resolveImAvatarDisplay(raw, 96)
+      .then((display: string): void => {
+        if (pageDisposed || display.length == 0) return;
+        const live = findRow(row.id);
+        if (live != null && display != live.avatarDisplay) {
+          replaceRowAvatar(row.id, display, false, false);
+        }
+      })
+      .catch((_e: any | null): void => {});
+  }
+
+  function handleAvatarLoaded(row: PaAgentRow): void {
+    replaceRowAvatar(row.id, row.avatarDisplay, true, false);
+  }
+
+  function handleAvatarError(row: PaAgentRow): void {
+    replaceRowAvatar(row.id, row.avatarDisplay, false, true);
+  }
+
+  // ===== 数据加载 =====
+  /** 整表替换并逐行解析头像（类实例属性原地改不触发 Android 渲染，统一换数组身份）。 */
+  function applyRows(next: PaAgentRow[]): void {
+    rows.value = next;
+    for (let i = 0; i < next.length; i++) {
+      resolveRowAvatar(next[i]);
+    }
+  }
+
+  async function loadRows(): Promise<void> {
+    if (loading.value) return;
+    loading.value = true;
+    loadFailed.value = false;
+    try {
+      const res = await apiPersonalAgentList(null);
+      if (pageDisposed) return;
+      if (apiResCode(res) != SUCCESS_CODE) {
+        loadFailed.value = true;
+        return;
+      }
+      applyRows(parseRows(apiResData<any>(res)));
+    } catch (_e) {
+      if (!pageDisposed) {
+        loadFailed.value = true;
+      }
+    } finally {
+      if (!pageDisposed) {
+        loading.value = false;
+      }
+    }
+  }
+
+  // ===== 删除 =====
+  async function deleteRow(row: PaAgentRow): Promise<void> {
+    if (deletingId.value != 0) return;
+    deletingId.value = row.id;
+    try {
+      const res = await apiPersonalAgentDelete(row.id);
+      if (pageDisposed) return;
+      if (apiResCode(res) != SUCCESS_CODE) {
+        uni.showToast({ title: t("Mobile.Message.deleteBotFailed"), icon: "none" });
+        return;
+      }
+      const next: PaAgentRow[] = [];
+      const list = rows.value;
+      for (let i = 0; i < list.length; i++) {
+        if (list[i].id != row.id) next.push(list[i]);
+      }
+      rows.value = next;
+      uni.showToast({ title: t("Mobile.Message.deleteBotSuccess"), icon: "none" });
+    } catch (_e) {
+      if (!pageDisposed) {
+        uni.showToast({ title: t("Mobile.Message.deleteBotFailed"), icon: "none" });
+      }
+    } finally {
+      if (!pageDisposed) {
+        deletingId.value = 0;
+      }
+    }
+  }
+
+  function handleDelete(row: PaAgentRow): void {
+    if (deletingId.value != 0) return;
+    uni.showModal({
+      title: t("Mobile.Message.deleteBotTitle"),
+      content: t("Mobile.Message.deleteBotTip"),
+      confirmText: t("Mobile.Common.delete"),
+      cancelText: t("Mobile.Common.cancel"),
+      confirmColor: "#e5484d",
+      success: (res) => {
+        if (res.confirm) {
+          deleteRow(row);
+        }
+      },
+    });
+  }
+
+  /** 「+」：App 侧还没有 Bot 创建页，先保留入口。 */
+  function handleAdd(): void {
+    uni.showToast({ title: t("Mobile.Common.comingSoon"), icon: "none" });
+  }
+
+  onLoad((_options: any) => {
+    loadRows();
+  });
+
+  /** 页面销毁：异步回包不再写响应式（Android 原生事件栈外写也会报警）。 */
+  onUnload(() => {
+    pageDisposed = true;
+  });
+</script>
+
+<style>
+  .mb-page {
+    display: flex;
+    flex-direction: column;
+    height: 100%;
+    background-color: #ffffff;
+  }
+
+  .mb-add {
+    width: 40px;
+    height: 40px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .mb-add--active {
+    opacity: 0.6;
+  }
+
+  .mb-scroll {
+    flex: 1;
+    min-height: 0;
+  }
+
+  .mb-state {
+    padding: 80px 24px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+  }
+
+  .mb-state__text {
+    font-size: 14px;
+    color: #9999a3;
+  }
+
+  .mb-list {
+    display: flex;
+    flex-direction: column;
+  }
+
+  .mb-row {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    padding: 14px 20px;
+    border-bottom-width: 0.5px;
+    border-bottom-style: solid;
+    border-bottom-color: #f0eff4;
+  }
+
+  .mb-row--last {
+    border-bottom-width: 0;
+  }
+
+  .mb-avatar-wrap {
+    width: 48px;
+    height: 48px;
+    flex-shrink: 0;
+    position: relative;
+  }
+
+  .mb-avatar {
+    position: absolute;
+    left: 0;
+    top: 0;
+    width: 48px;
+    height: 48px;
+    border-radius: 24px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    overflow: hidden;
+  }
+
+  .mb-avatar--img {
+    position: absolute;
+  }
+
+  .mb-avatar__letter {
+    font-size: 18px;
+    color: #ffffff;
+    font-weight: 600;
+  }
+
+  .mb-name {
+    margin-left: 14px;
+    font-size: 17px;
+    color: #16181f;
+    font-weight: 600;
+    max-width: 180px;
+  }
+
+  .mb-tag {
+    margin-left: 8px;
+    padding: 2px 8px;
+    border-radius: 6px;
+    background-color: #eeedff;
+    flex-shrink: 0;
+  }
+
+  .mb-tag__text {
+    font-size: 11px;
+    line-height: 15px;
+    color: #5147ff;
+  }
+
+  .mb-row__spacer {
+    flex: 1;
+    min-width: 8px;
+  }
+
+  .mb-del {
+    width: 36px;
+    height: 36px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+
+  .mb-del--active {
+    opacity: 0.5;
+  }
+
+  .mb-del--busy {
+    opacity: 0.4;
+  }
+</style>

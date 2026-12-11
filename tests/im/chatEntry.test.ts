@@ -108,6 +108,31 @@ it('keeps the live history window bounded and tracks only actual window updates'
   expect(observeWindowFlush).toHaveBeenCalledTimes(2);
 });
 
+it('refreshes the iOS history window from the actual offset when pagination unlocks', () => {
+  const body = { scrollTop: 3500 };
+  const Timeline = loadUtsClass('pages/message/components/chat-view-runtime/chat-timeline.uts', 'ChatTimeline', {
+    ...chatTimelineImports,
+    uni: { getWindowInfo: () => ({ windowHeight: 800 }), getElementById: (id: string) => id === 'im-chat-body' ? body : null },
+    createListDiagnosticPerformance: () => ({ observeWindowFlush: vi.fn() }),
+    setTimeout: vi.fn(() => 1),
+  }, 'APP-IOS');
+  const timeline = new Timeline({
+    session: { isChatActive: () => true },
+    gestures: { cancelChatRowPress: vi.fn() },
+    media: { refreshChatWindowMedia: vi.fn(), releaseChatWindowRow: vi.fn(), restoreCachedChatWindowRow: vi.fn() },
+  });
+  timeline.messages.value = Array.from({ length: 100 }, (_, index) => Object.assign(new ImMsgRow(), {
+    msgId: String(index + 1), msgType: 'text', status: 1, bodyText: 'hello',
+  }));
+  timeline.historyLock.value = true;
+  timeline.putChatAnchorInWindow('msg-1');
+  expect(timeline.chatRenderWindow.value.end).toBeLessThan(40);
+
+  // Native offset changed without a scroll event; unlocking must not wait for another gesture.
+  timeline.releaseHistoryLock('stable');
+  expect(timeline.chatRowOffsets.coversViewport(timeline.chatRenderWindow.value, body.scrollTop, 800)).toBe(true);
+});
+
 it.each(["APP-HARMONY", "APP-ANDROID", "APP-IOS"])("retires overscan and rehydrates rich rows on %s", (platform) => {
   let measuredScrollTop = 0;
   const Timeline = loadUtsClass("pages/message/components/chat-view-runtime/chat-timeline.uts", "ChatTimeline", {

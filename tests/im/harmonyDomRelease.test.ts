@@ -480,7 +480,7 @@ describe("Harmony detached DOM release", () => {
 });
 
 describe("useReleaseDetachedDom on Harmony", () => {
-  type Document = { waitNativeRender: (task: Task) => void };
+  type Document = { waitNativeRender: (task: Task) => void; getElementById?: (id: string) => unknown };
   type FakeDocument = {
     renders: Task[];
     mounts: Task[];
@@ -540,7 +540,7 @@ describe("useReleaseDetachedDom on Harmony", () => {
       },
       "APP-HARMONY",
     );
-    return { hooks, use };
+    return { hooks, use: (): void => { use("chat-window-origin"); } };
   }
 
   function disposable(nodes: FakeNode[], disposed: string[]): void {
@@ -680,14 +680,29 @@ describe("useReleaseDetachedDom on Harmony", () => {
     expect(disposed).toEqual(["avatar", "name", "bubble", "picture", "row"]);
   });
 
-  it("disposes through the runtime element, measure function included", async () => {
+  it("disposes through the runtime element and submits one follow-up render update for the released images", async () => {
     const row = chatRow();
     const page = pageDocument();
     row.page = page.page;
     const events: string[] = [];
+    const renderUpdates: number[] = [];
+    page.page.document.getElementById = (id: string): unknown => {
+      expect(id).toBe("chat-window-origin");
+      return {
+        isConnected: true,
+        frameNode: {
+          getOpacity: (): number => 1,
+          commonAttribute: { opacity: (value: number): void => { renderUpdates.push(value); } },
+        },
+      };
+    };
     for (const node of [row, ...row.children, row.children[1].children[0]]) {
+      node.page = page.page;
       node.layoutNode = { setMeasureFunction: (): void => events.push("measure:" + (node.name ?? node.tagName)) };
-      node.dispose = (): void => events.push("dispose:" + (node.name ?? node.tagName));
+      node.dispose = (): void => {
+        node.page = undefined;
+        events.push("dispose:" + (node.name ?? node.tagName));
+      };
     }
     const harmony = loadHarmony((): FakeNode => row);
     harmony.use();
@@ -708,6 +723,9 @@ describe("useReleaseDetachedDom on Harmony", () => {
       "dispose:picture",
       "dispose:row",
     ]);
+    expect(renderUpdates).toEqual([]);
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(renderUpdates).toEqual([0]);
   });
 
   it("is inert without a component instance", () => {

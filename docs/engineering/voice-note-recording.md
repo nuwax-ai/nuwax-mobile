@@ -147,6 +147,14 @@ pnpm voice-note:cloud:sync-version:dist
 
 材料留在工作区，`.gitignore` 已覆盖，不进 Git；换打包机时从签名目录同步一次描述文件、从本地 Release 产物重新导出 appex 即可。
 
+想彻底免掉"先 prepare 再打包"这一步，用一条命令走 HBuilderX CLI 云打包：
+
+```bash
+IOS_DIST_CERT_PASSWORD='<p12 口令>' pnpm ios:cloud:pack
+```
+
+脚本 `scripts/voice-note/cloud-pack.py` 会先自动同步扩展版本、stage 上架材料（Release appex + 发行描述文件），再调用 `cli pack --platform ios` 云打包；加 `-- --clean` 可在打包后清理。前提是 HBuilderX 已启动、项目已导入、DCloud 账号已登录。GUI 里手动点打包时，仍需保证材料已 stage（脚本最后一次执行会留下材料）。
+
 ## 分段
 
 一段最长 1 小时（`segmentMs = 3600000`）。计时达到后结束当前文件并立刻打开下一段。iOS 切段会 `stop()` 当前文件，所以这一段是完整可播放的 m4a，然后上传。鸿蒙在后台不允许重新 `start`，所以鸿蒙退后台时不切段；iOS 没有这条限制。

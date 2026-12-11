@@ -81,4 +81,20 @@ describe("buffered avatars", () => {
     expect(state.layers).toEqual([layer]);
     expect(state.loading).toBe(false);
   });
+
+  it("clears the old painted avatar when a hidden slot rebinds to the previous pending source", () => {
+    const state = new BufferedAvatarState();
+    state.update("avatar-a", "display-a", false, "conversation-a");
+    state.imageLoaded(state.layers[0].id);
+    state.update("avatar-b", "display-b", false, "conversation-a");
+    const stale = state.layers[1].id;
+
+    state.update("avatar-b", "display-b", false, "conversation-b", false);
+    expect(state.layers).toEqual([]);
+    expect(state.loading).toBe(false);
+
+    state.update("avatar-b", "display-b", false, "conversation-b");
+    expect(state.imageLoaded(stale)).toBe(false);
+    expect(state.imageLoaded(state.layers[0].id)).toBe(true);
+  });
 });

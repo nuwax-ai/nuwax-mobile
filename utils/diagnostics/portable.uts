@@ -8,11 +8,20 @@ const MAX_AGE = 7 * 24 * 60 * 60 * 1000;
 const MAX_RUNTIME_FILES = 14;
 const MAX_CRASH_FILES = 20;
 const FILE_LIMIT = 32 * 1024;
+const BATCH_LIMIT = 4 * 1024;
+const FLUSH_DELAY_MS = 750;
 const REPORT_NAME = /^(runtime|crash)-(\d{13})-[A-Za-z0-9_-]{1,96}\.log$/;
 let enabled = false;
 let currentName = "";
 let currentDay = "";
+let currentBytes = 0;
+let lastRuntimeTime = 0;
 let firstAllowedTime = 0;
+let bufferedText = "";
+let bufferedBytes = 0;
+let bufferedTime = 0;
+let bufferedDay = "";
+let flushTimer = 0;
 
 type PortableReportFile = {
   name: string;
@@ -85,6 +94,62 @@ function retainedReports(): string[] {
   return kept;
 }
 
+function writtenByteCount(text: string): number {
+  let count = 0;
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i) as number;
+    if (code < 0x80) count += 1;
+    else if (code < 0x800) count += 2;
+    else {
+      const next = i + 1 < text.length ? text.charCodeAt(i + 1) as number : 0;
+      if (code >= 0xd800 && code <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) {
+        count += 4;
+        i++;
+      } else count += 3;
+    }
+  }
+  return count;
+}
+
+function clearPortableDiagnosticBuffer(): void {
+  if (flushTimer != 0) clearTimeout(flushTimer);
+  flushTimer = 0;
+  bufferedText = "";
+  bufferedBytes = 0;
+  bufferedTime = 0;
+  bufferedDay = "";
+}
+
+/** Normal event writes are batched, with rotation based on bytes written by this process. */
+export function flushPortableDiagnosticEvents(): void {
+  const text = bufferedText;
+  const bytes = bufferedBytes;
+  const time = bufferedTime;
+  const day = bufferedDay;
+  clearPortableDiagnosticBuffer();
+  if (!enabled || text.length == 0) return;
+  try {
+    const fs = uni.getFileSystemManager();
+    if (currentName.length == 0 || currentDay != day || currentBytes + bytes > FILE_LIMIT) {
+      lastRuntimeTime = Math.max(Math.floor(time), lastRuntimeTime + 1);
+      const name = `runtime-${lastRuntimeTime}-events.log`;
+      const header = metadata();
+      fs.writeFileSync(logPath(name), header + text, "utf-8");
+      currentName = name;
+      currentDay = day;
+      currentBytes = writtenByteCount(header) + bytes;
+      retainedReports();
+    } else {
+      fs.appendFileSync(logPath(currentName), text, "utf-8");
+      currentBytes += bytes;
+    }
+  } catch (_error) {
+    currentName = "";
+    currentDay = "";
+    currentBytes = 0;
+  }
+}
+
 function recentTimeline(time: number): string {
   const fs = uni.getFileSystemManager();
   const timeline: string[] = [];
@@ -131,6 +196,7 @@ function deletedCrashes(): string[] {
 export function deletePortableDiagnosticReports(ids: string[]): boolean {
   if (!enabled || ids.length == 0) return false;
   try {
+    flushPortableDiagnosticEvents();
     const available = retainedReports();
     if (ids.some((id: string): boolean => !available.includes(id))) return false;
     const fs = uni.getFileSystemManager();
@@ -139,7 +205,14 @@ export function deletePortableDiagnosticReports(ids: string[]): boolean {
       if (name.startsWith("crash-") && !removedCrashes.includes(name)) removedCrashes.push(name);
     }
     fs.writeFileSync(logPath("deleted-crashes"), removedCrashes.slice(-128).join("\n"), "utf-8");
-    for (const name of ids) fs.unlinkSync(logPath(name));
+    for (const name of ids) {
+      fs.unlinkSync(logPath(name));
+      if (name == currentName) {
+        currentName = "";
+        currentDay = "";
+        currentBytes = 0;
+      }
+    }
     return ids.every((name: string): boolean => !exists(logPath(name)));
   } catch (_error) {
     return false;
@@ -149,7 +222,10 @@ export function deletePortableDiagnosticReports(ids: string[]): boolean {
 export function refreshPortableDiagnosticLogs(): boolean {
   const consent = logPath("enabled");
   enabled = exists(consent);
-  if (!enabled) return false;
+  if (!enabled) {
+    clearPortableDiagnosticBuffer();
+    return false;
+  }
   try {
     const fs = uni.getFileSystemManager();
     firstAllowedTime = parseInt(fs.readFileSync(consent, "utf-8") as string);
@@ -172,8 +248,10 @@ export function setPortableDiagnosticLogsEnabled(active: boolean): boolean {
       return refreshPortableDiagnosticLogs();
     }
     enabled = false;
+    clearPortableDiagnosticBuffer();
     currentName = "";
     currentDay = "";
+    currentBytes = 0;
     if (exists(logPath("enabled"))) fs.unlinkSync(logPath("enabled"));
     try { stopDiagnosticCrashObserver(); } catch (_error) {}
     if (exists(directory())) fs.rmdirSync(directory(), true);
@@ -189,24 +267,28 @@ export function canRecordPortableDiagnosticLogs(): boolean {
 
 export function recordPortableDiagnosticEvent(name: string, status: number, route: string, time: number, errorSummary: string, measurements: string): void {
   if (!enabled || !/^[A-Za-z][A-Za-z0-9_.-]{0,95}$/.test(name)) return;
-  const fs = uni.getFileSystemManager();
   const day = localDay(new Date(time));
-  if (currentName.length == 0 || day != currentDay || !exists(logPath(currentName)) ||
-      fs.statSync(logPath(currentName), false)[0].stats.size >= FILE_LIMIT) {
-    currentName = `runtime-${Math.floor(time)}-events.log`;
-    currentDay = day;
-    fs.writeFileSync(logPath(currentName), metadata(), "utf-8");
-    retainedReports();
-  }
   const page = /^\/?(?:pages|subpackages)\/[A-Za-z0-9_/-]{1,160}$/.test(route) ? ` route=${route}` : "";
   const code = status != 0 ? ` status=${status}` : "";
   const values = measurements.length > 0 ? ` ${measurements}` : "";
-  fs.appendFileSync(logPath(currentName), `${timestamp(time)} ${name}${code}${page}${values}\n${errorSummary}`, "utf-8");
+  const line = `${timestamp(time)} ${name}${code}${page}${values}\n${errorSummary}`;
+  const bytes = writtenByteCount(line);
+  if (bufferedBytes > 0 && (day != bufferedDay || bufferedBytes + bytes > BATCH_LIMIT)) {
+    flushPortableDiagnosticEvents();
+  }
+  if (bufferedBytes == 0) {
+    bufferedDay = day;
+    bufferedTime = time;
+  }
+  bufferedText += line;
+  bufferedBytes += bytes;
+  if (flushTimer == 0) flushTimer = setTimeout(flushPortableDiagnosticEvents, FLUSH_DELAY_MS);
 }
 
 export function listPortableDiagnosticReports(): LocalDiagnosticReport[] {
   if (!enabled) return [];
   try {
+    flushPortableDiagnosticEvents();
     const fs = uni.getFileSystemManager();
     const files = retainedReports().map((name: string): PortableReportFile => {
       const stats = fs.statSync(logPath(name), false)[0].stats;
@@ -230,6 +312,7 @@ export function listPortableDiagnosticReports(): LocalDiagnosticReport[] {
 export function exportPortableDiagnosticReports(ids: string[], successText: string, failureText: string): boolean {
   if (!enabled || ids.length == 0) return false;
   try {
+    flushPortableDiagnosticEvents();
     const available = retainedReports();
     if (ids.some((id: string): boolean => !available.includes(id))) return false;
     // #ifdef APP-IOS || APP-HARMONY

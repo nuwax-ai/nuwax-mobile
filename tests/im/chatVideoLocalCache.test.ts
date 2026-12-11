@@ -1,0 +1,144 @@
+import { describe, expect, it, vi } from "vitest";
+import { loadUtsClass } from "./runtimeHarness";
+
+const ref = <T>(value: T) => ({ value });
+
+function setup(platform: string) {
+  let stamp = "account-a";
+  let progress: (value: any) => void = () => {};
+  let callbacks: any;
+  const abort = vi.fn();
+  const downloadFile = vi.fn((options) => {
+    callbacks = options;
+    return { abort, onProgressUpdate: (fn: typeof progress) => { progress = fn; } };
+  });
+  const play = vi.fn();
+  const lookup = vi.fn(async () => "");
+  const resolve = vi.fn((_url, _kind, _conv, fetch) => fetch());
+  const sign = vi.fn(async (url: string, _forDownload?: boolean) => `https://example.com${url}?ak=stream`);
+  const Media = loadUtsClass("pages/message/components/chat-view-runtime/chat-media.uts", "ChatMedia", {
+    ref, ChatAudioPlayback: class {}, ChatThumbnailCache: class {}, IMAGE_CHAT_WIDTH: 448, IMAGE_AVATAR_WIDTH: 192,
+    chatVideoFullscreen: ref(false), createImWorkSampler: () => () => {},
+    uni: { downloadFile, getElementById: () => ({ play, pause: vi.fn() }) },
+    lookupLocalMediaFile: lookup, resolveLocalMediaFile: resolve,
+    localMediaResourceKey: (url: string) => url.startsWith("/api/f/s3/") ? url : "",
+    getApiBaseUrl: () => "https://example.com", getImSessionStamp: () => stamp,
+    resolveAuthProtectedFileFetchUrl: (url: string) => url.startsWith("https://") ? url : `https://example.com${url}`,
+    buildAuthProtectedFileHeaders: () => ({ Authorization: "Bearer secret" }), isAuthProtectedFileUrl: (url: string) => url.startsWith("/api/f/"),
+    fetchAuthProtectedFileAkUrl: sign,
+    isChatVideoPlaying: () => false, isVoipAudioOccupied: () => false, setChatVideoPlaying: vi.fn(),
+  }, platform);
+  const media = new Media({
+    session: { convId: ref("conv"), isChatCurrent: () => true },
+    gestures: { rowPressFired: false, pageTapSwallowed: () => false },
+    messageActions: { multiGuard: () => false },
+    timeline: { historyDiagnostics: { listInstance: "test" } },
+  });
+  media.stopChatAudio = vi.fn();
+  const row = { msgId: "v", videoUrl: "/api/f/s3/v.mp4", videoPlayUrl: "stream", videoSize: 1024, status: 0, local: false };
+  return { media, row, lookup, resolve, sign, downloadFile, abort, play, progress: (v: any) => progress(v),
+    finish: (path = "/tmp/video") => { callbacks.success({ statusCode: 200, tempFilePath: path }); callbacks.complete(); },
+    switchAccount: () => { stamp = "account-b"; } };
+}
+
+describe.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("video cache on %s", (platform) => {
+  it("caches when playback starts through native controls", async () => {
+    const s = setup(platform);
+    s.media.view.timeline.chatRowIndices = new Map([[s.row.msgId, 0]]);
+    s.media.view.timeline.messages = ref([s.row]);
+    s.media.view.timeline.setChatVideoPinned = vi.fn();
+    s.media.handleVideoPlaying(s.row.msgId);
+    await vi.waitFor(() => expect(s.downloadFile).toHaveBeenCalledOnce());
+    s.finish();
+    await vi.waitFor(() => expect(s.media.chatVideoCacheBusy).toBe(false));
+  });
+
+  it("streams on a miss and uses a completed local file on the next resolution", async () => {
+    const s = setup(platform);
+    expect(await s.media.resolveChatVideo(s.row.videoUrl, null)).toBe(`https://example.com${s.row.videoUrl}?ak=stream`);
+    expect(s.downloadFile).not.toHaveBeenCalled();
+    s.lookup.mockResolvedValue("/local/video.mp4");
+    expect(await s.media.resolveChatVideo(s.row.videoUrl, null)).toBe("/local/video.mp4");
+  });
+
+  it("starts one bounded background download only after the user starts playback", async () => {
+    const s = setup(platform);
+    s.media.handleVideoMsgTap(s.row);
+    s.media.handleVideoMsgTap({ ...s.row, videoUrl: "/api/f/s3/other.mp4" });
+    expect(s.play).toHaveBeenCalledTimes(2);
+    await vi.waitFor(() => expect(s.downloadFile).toHaveBeenCalledTimes(1));
+    expect(s.sign).toHaveBeenCalledWith(s.row.videoUrl, true);
+    expect(s.sign.mock.invocationCallOrder[0]).toBeLessThan(s.downloadFile.mock.invocationCallOrder[0]);
+    expect(s.downloadFile.mock.calls[0][0]).toMatchObject({ url: `https://example.com${s.row.videoUrl}?ak=stream`, header: {} });
+    expect(s.downloadFile.mock.calls[0][0].header).toEqual({});
+    expect(s.resolve).toHaveBeenCalledWith(s.row.videoUrl, "video", "conv", expect.any(Function));
+    s.finish();
+    await vi.waitFor(() => expect(s.media.chatVideoCacheBusy).toBe(false));
+  });
+
+  it.each([0, 64 * 1024 * 1024 + 1])("caches a user-played video with size %i", async (size) => {
+    const s = setup(platform);
+    s.media.handleVideoMsgTap({ ...s.row, videoSize: size });
+    await vi.waitFor(() => expect(s.downloadFile).toHaveBeenCalledTimes(1));
+    s.progress({ totalBytesWritten: 64 * 1024 * 1024 + 1, totalBytesExpectedToWrite: 0 });
+    expect(s.abort).not.toHaveBeenCalled();
+    s.finish();
+    await vi.waitFor(() => expect(s.media.chatVideoCacheBusy).toBe(false));
+  });
+
+  it("aborts a growing download on account change", async () => {
+    const s = setup(platform);
+    s.media.handleVideoMsgTap({ ...s.row, videoSize: 64 * 1024 * 1024 + 1 });
+    await vi.waitFor(() => expect(s.downloadFile).toHaveBeenCalledTimes(1));
+    s.progress({ totalBytesWritten: 64 * 1024 * 1024 + 1, totalBytesExpectedToWrite: 0 });
+    expect(s.abort).not.toHaveBeenCalled();
+    s.switchAccount();
+    s.progress({ totalBytesWritten: 1, totalBytesExpectedToWrite: 1024 });
+    expect(s.abort).toHaveBeenCalledTimes(1);
+    await vi.waitFor(() => expect(s.media.chatVideoCacheBusy).toBe(false));
+  });
+
+  it("aborts in-flight work on page release even without native completion", async () => {
+    const s = setup(platform);
+    s.media.handleVideoMsgTap(s.row);
+    await vi.waitFor(() => expect(s.downloadFile).toHaveBeenCalledTimes(1));
+    s.media.releaseChatVideos();
+    expect(s.abort).toHaveBeenCalledTimes(1);
+    await vi.waitFor(() => expect(s.media.chatVideoCacheBusy).toBe(false));
+  });
+
+  it.each(["logout", "release"])("does not start a download after %s during signing", async (event) => {
+    const s = setup(platform);
+    let finishSigning!: (url: string) => void;
+    s.sign.mockImplementationOnce(() => new Promise<string>((resolve) => { finishSigning = resolve; }));
+    s.media.handleVideoMsgTap(s.row);
+    expect(s.sign).toHaveBeenCalledTimes(1);
+    if (event === "logout") s.switchAccount();
+    else s.media.releaseChatVideos();
+    finishSigning("https://example.com/signed?ak=test");
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(s.downloadFile).not.toHaveBeenCalled();
+  });
+
+  it("does not fall back to a bearer download when signing fails", async () => {
+    const s = setup(platform);
+    s.sign.mockRejectedValueOnce(new Error("signing failed"));
+    s.media.handleVideoMsgTap(s.row);
+    await vi.waitFor(() => expect(s.media.chatVideoCacheBusy).toBe(false));
+    expect(s.downloadFile).not.toHaveBeenCalled();
+  });
+
+  it("times out a download that never reports progress or completion", async () => {
+    vi.useFakeTimers();
+    try {
+      const s = setup(platform);
+      s.media.handleVideoMsgTap(s.row);
+      await vi.advanceTimersByTimeAsync(120000);
+      expect(s.abort).toHaveBeenCalledTimes(1);
+      expect(s.media.chatVideoCacheBusy).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});

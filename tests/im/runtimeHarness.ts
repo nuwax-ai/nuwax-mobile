@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import { transformSync } from "esbuild";
+import { pictureContentHeight } from "@/pages/message/components/chat-view-model/picture-layout.uts";
 
 export function utsForPlatform(source: string, platform: string): string {
   const flags = new Set([platform]);
@@ -27,3 +28,23 @@ export function loadUtsClass(path: string, className: string, scope: Record<stri
   const code = transformSync(platform ? utsForPlatform(source, platform) : source, { loader: "ts" }).code;
   return new Function(...Object.keys(scope), `${code}; return ${className};`)(...Object.values(scope));
 }
+
+export const chatTimelineImports = {
+  ...loadUtsClass("utils/im/rowWindow.uts", "({ ImRowOffsets, ImRowSlots, ImRowWindow })", {}),
+  computed: (read: () => unknown) => ({ get value() { return read(); } }),
+  ref: (value: unknown) => ({ value }),
+  toRaw: (value: unknown) => value,
+  uni: { getWindowInfo: () => ({ windowHeight: 800 }) },
+  ChatPerformance: class {},
+  ChatHistoryCache: class {
+    update() {}
+    reset() {}
+    rememberRecords() {}
+    forgetRecord() {}
+  },
+  chatForegroundPressure: { value: false },
+  pictureContentHeight,
+  pauseChatWarmupForHistory: () => {},
+  isFileCardAtt: (name: string, _url: string) => name.length > 0,
+  createImWorkSampler: () => () => {},
+};

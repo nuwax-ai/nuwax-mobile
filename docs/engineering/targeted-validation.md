@@ -19,6 +19,7 @@
 | 扫码登录 | `pnpm exec vitest run tests/qrLogin.test.ts tests/qrLoginPage.test.ts` | 涉及通用扫码路由时加 `tests/scanRouter.test.ts`。 |
 | 空间 / IM 邀请入口 | `pnpm exec vitest run tests/spaceInvitePage.test.ts tests/imInviteEntry.test.ts` | 按实际修改补充导航、页面或权限测试。 |
 | i18n 审计脚本和文案 | `pnpm test:i18n-audit`，`pnpm i18n:audit` | 两项都是仓库提交前质量门；失败要区分现存问题和本次改动。 |
+| Android 打包脚本 / 根清单 / 网络安全配置 | `pnpm exec vitest run tests/packaging/androidNetworkSecurityConfig.test.ts tests/voip/unipushBuild.test.ts` | 覆盖配置生成与验包脚本的解析；云打包与离线宿主的实际合并结果仍需出包确认。 |
 | MCP Ask / OpenUI 契约 | `pnpm verify:mcp-ask` 或 `pnpm verify:openui` | 根据改动选择对应契约检查。 |
 
 可用 `rg -n '相关模块名或函数名' tests scripts --glob '*test*'` 查找现有测试；文件名、直接导入、读取源码及测试夹具都可能建立关联。裸 `vitest related` / `--changed` 只依赖静态图，可能漏掉读取源码等动态关联。`test:related` 补充已识别的动态读取并对不确定的测试保守处理，但无法证明覆盖所有运行时依赖；改动原生桥接、平台构建、动态路径或共享逻辑时仍应人工核对并补充测试。

@@ -1,5 +1,7 @@
+import { ImMsgAtt, ImMsgRow, ImRichLine } from "../../pages/message/components/chat-view-model/message-types.uts";
 import { expect, it, vi } from 'vitest';
-import { loadUtsClass } from './runtimeHarness';
+import { chatTimelineImports, loadUtsClass } from './runtimeHarness';
+import { applyChatRichText } from '../../pages/message/components/chat-view-model/message-rich-text.uts';
 
 function fixture(cached: unknown[] | null) {
   const bottom = vi.fn();
@@ -7,16 +9,16 @@ function fixture(cached: unknown[] | null) {
   let finish: () => void = () => {};
   const sync = vi.fn(() => new Promise<void>(resolve => finish = resolve));
   const Timeline = loadUtsClass('pages/message/components/chat-view-runtime/chat-timeline.uts', 'ChatTimeline', {
-    ref: (value: unknown) => ({ value }),
+    ...chatTimelineImports,
     getCachedChatRecords: () => cached,
     createListDiagnosticPerformance: () => ({ startData: () => 0, timedDataReady: vi.fn() }),
     setChatNewMsgTipCount: vi.fn(),
   }, 'APP-ANDROID');
   const timeline = new Timeline({
-    session: { convId: { value: 'a' }, myUserId: { value: 'self' }, members: { value: [] }, isChatCurrent: () => true },
+    session: { convId: { value: 'a' }, myUserId: { value: 'self' }, members: { value: [] }, isChatCurrent: () => true, chatUiTimerCount: () => 0 },
     delivery: { chatOutbox: { restoreFailedRows: vi.fn() } },
     gestures: { pullEntryDialog: false },
-    realtime: { reportReadIfNeeded: vi.fn(), refreshReadStatus: vi.fn() },
+    realtime: { reportReadIfNeeded: vi.fn(), refreshReadStatus: vi.fn(), readInfoCount: () => 0 },
   });
   timeline.mergeSyncedMessages = vi.fn();
   timeline.scrollToBottom = bottom;
@@ -40,4 +42,256 @@ it('opens uncached chats at the latest page', async () => {
   await f.initHistory();
   expect(f.history).toHaveBeenCalledWith(0);
   expect(f.bottom).toHaveBeenCalledOnce();
+});
+
+it("allows retrying failed older history pages without resetting the chat", async () => {
+  const apiImMessages = vi.fn(async () => ({ code: "503" }));
+  const Timeline = loadUtsClass("pages/message/components/chat-view-runtime/chat-timeline.uts", "ChatTimeline", {
+    ...chatTimelineImports,
+    apiImMessages,
+    apiResCode: (response: { code: string }) => response.code,
+    SUCCESS_CODE: "0000",
+    canRecordLocalDiagnosticLogs: () => false,
+    createListDiagnosticPerformance: () => ({ startData: () => 0 }),
+    ChatPerformance: class { historyPage() {} },
+  }, "APP-HARMONY");
+  const timeline = new Timeline({
+    session: { pageVisible: true, isChatCurrent: () => true, isChatActive: () => true, convId: { value: "a" } },
+  });
+  const oldest = Object.assign(new ImMsgRow(), { msgId: "10", seq: 10 });
+  timeline.messages.value = [oldest];
+  timeline.firstVisibleRowKey = () => oldest;
+  timeline.cancelSettle = vi.fn();
+  timeline.hasMore.value = true;
+
+  await timeline.handleLoadOlder();
+  await timeline.handleLoadOlder();
+  expect(apiImMessages.mock.calls).toEqual([["a", 10, 20], ["a", 10, 20]]);
+  expect(timeline.loadFailed.value).toBe(false);
+  expect(timeline.messages.value).toEqual([oldest]);
+
+  await timeline.loadHistory(0);
+  expect(timeline.loadFailed.value).toBe(true);
+});
+
+it('keeps the live history window bounded and tracks only actual window updates', () => {
+  const observeWindowFlush = vi.fn();
+  const Timeline = loadUtsClass('pages/message/components/chat-view-runtime/chat-timeline.uts', 'ChatTimeline', {
+    ...chatTimelineImports,
+    createListDiagnosticPerformance: () => ({ observeWindowFlush }),
+    chatForegroundPressure: { value: false },
+    setTimeout: vi.fn(() => 1),
+  }, 'APP-HARMONY');
+  const timeline = new Timeline({
+    session: { isChatActive: () => true },
+    gestures: { cancelChatRowPress: vi.fn() },
+    media: { refreshChatWindowMedia: vi.fn(), releaseChatWindowRow: vi.fn(), restoreCachedChatWindowRow: vi.fn() },
+  });
+  timeline.messages.value = Array.from({ length: 1000 }, (_, index) => Object.assign(new ImMsgRow(), {
+    msgId: String(index + 1), msgType: 'text', status: 1, bodyText: 'hello', replyId: '',
+    imageUrl: '', imageAtts: [], linkAtts: [], audioUrl: '', videoUrl: '',
+    cardTitle: '', mergeItems: [], voipMediaType: '',
+  }));
+  const visible = () => timeline.chatRows.value.entries.map((entry: { message: { msgId: string } | null }) => entry.message).filter(Boolean);
+  timeline.putChatAnchorInWindow('chat-bottom');
+  expect(visible().at(-1)?.msgId).toBe('1000');
+  expect(visible().length).toBeLessThan(40);
+  expect(observeWindowFlush).toHaveBeenCalledTimes(1);
+
+  timeline.updateChatWindow();
+  expect(observeWindowFlush).toHaveBeenCalledTimes(1);
+
+  timeline.putChatAnchorInWindow('msg-1');
+  expect(visible()[0]?.msgId).toBe('1');
+  expect(visible().length).toBeLessThan(40);
+  expect(timeline.chatRows.value.count).toBe(1000);
+  expect(observeWindowFlush).toHaveBeenCalledTimes(2);
+});
+
+it.each(["APP-HARMONY", "APP-ANDROID", "APP-IOS"])("retires overscan and rehydrates rich rows on %s", (platform) => {
+  let measuredScrollTop = 0;
+  const Timeline = loadUtsClass("pages/message/components/chat-view-runtime/chat-timeline.uts", "ChatTimeline", {
+    ...chatTimelineImports,
+    createListDiagnosticPerformance: () => ({ observeWindowFlush: vi.fn() }),
+    setTimeout: vi.fn(() => 1),
+    uni: {
+      getWindowInfo: () => ({ windowHeight: 800 }),
+      getElementById: (id: string) => ({
+        getBoundingClientRect: () => ({
+          top: id === "chat-window-origin" ? -measuredScrollTop : 0,
+          height: id === "im-chat-body" ? 800 : 34,
+        }),
+      }),
+    },
+  }, platform);
+  const releaseChatWindowRow = vi.fn();
+  const cancelChatRowPress = vi.fn();
+  const timeline = new Timeline({
+    session: { isChatActive: () => true },
+    presentation: { applyRichToRow: (row: ImMsgRow) => { row.lines = [new ImRichLine()]; } },
+    gestures: { cancelChatRowPress },
+    media: { refreshChatWindowMedia: vi.fn(), releaseChatWindowRow, restoreCachedChatWindowRow: vi.fn() },
+  });
+  const rows = Array.from({ length: 500 }, (_, index) => Object.assign(new ImMsgRow(), {
+    msgId: String(index + 1), bodyFormatted: true, bodyText: "**text**",
+  }));
+  timeline.messages.value = rows;
+  timeline.syncChatWindowRows();
+  timeline.chatLastScrollTop = timeline.chatRowOffsets.at(100);
+  timeline.chatScrolling.value = true;
+  timeline.updateChatWindow();
+  const moving = timeline.chatRenderWindow.value;
+  const edge = rows[moving.start];
+  const oldBinding = timeline.chatRowBindingOf(edge);
+  const center = rows[100];
+  const centerBinding = timeline.chatRowBindingOf(center);
+  expect(oldBinding).toBeGreaterThan(0);
+  expect(edge.lines).toHaveLength(1);
+
+  timeline.chatScrolling.value = false;
+  timeline.updateChatWindow();
+  const settled = timeline.chatRenderWindow.value;
+  expect(settled.start).toBeGreaterThan(moving.start);
+  expect(settled.end).toBeLessThanOrEqual(moving.end);
+  expect(timeline.chatRowBindingOf(center)).toBe(centerBinding);
+  expect(timeline.chatRowBindingOf(edge)).toBe(0);
+  expect(cancelChatRowPress).toHaveBeenCalledWith(edge.msgId);
+  expect(releaseChatWindowRow).toHaveBeenCalledWith(edge);
+  expect(releaseChatWindowRow).not.toHaveBeenCalledWith(center);
+  expect(edge.lines).toEqual([]);
+  expect(edge.bodyText).toBe("**text**");
+
+  measuredScrollTop = timeline.chatLastScrollTop;
+  timeline.measureChatWindow();
+  const measured = timeline.chatRenderWindow.value;
+  expect(measured.end).toBeGreaterThan(settled.end);
+  expect(timeline.chatRowOffsets.at(measured.start)).toBeLessThanOrEqual(measuredScrollTop);
+  expect(timeline.chatRowOffsets.at(measured.end)).toBeGreaterThanOrEqual(measuredScrollTop + 800);
+
+  timeline.putChatAnchorInWindow("msg-" + edge.msgId);
+  expect(edge.lines).toHaveLength(1);
+  expect(timeline.chatRowBindingOf(edge)).toBeGreaterThan(oldBinding);
+
+  const replacement = Object.assign(new ImMsgRow(), { msgId: edge.msgId, bodyFormatted: true, bodyText: "**edited**" });
+  const index = rows.indexOf(edge);
+  timeline.applyHistoryRowBodies(new Map([[index, replacement]]));
+  expect(timeline.chatRowBindingOf(edge)).toBe(0);
+  expect(edge.lines).toEqual([]);
+  expect(replacement.lines).toHaveLength(1);
+  expect(timeline.chatRowBindingOf(replacement)).toBeGreaterThan(oldBinding);
+});
+
+it.each(["APP-HARMONY", "APP-ANDROID", "APP-IOS"])("prepares deferred long history only when it enters the window on %s", (platform) => {
+  const Timeline = loadUtsClass("pages/message/components/chat-view-runtime/chat-timeline.uts", "ChatTimeline", {
+    ...chatTimelineImports,
+    createListDiagnosticPerformance: () => ({ observeWindowFlush: vi.fn() }),
+    setTimeout: vi.fn(() => 1),
+  }, platform);
+  const timeline = new Timeline({
+    session: { isChatActive: () => true },
+    presentation: { applyRichToRow: (row: ImMsgRow) => applyChatRichText(row, []) },
+    gestures: { cancelChatRowPress: vi.fn() },
+    media: { refreshChatWindowMedia: vi.fn(), releaseChatWindowRow: vi.fn(), restoreCachedChatWindowRow: vi.fn() },
+  });
+  const rows = Array.from({ length: 100 }, (_, index) => {
+    const row = Object.assign(new ImMsgRow(), { msgId: String(index + 1), bodyText: "**long** ".repeat(100) });
+    applyChatRichText(row, [], true);
+    return row;
+  });
+  timeline.messages.value = rows;
+  timeline.putChatAnchorInWindow("msg-1");
+  expect(rows[0].bodyPreview).toContain("long");
+  expect(rows[0].bodyPreviewDeferred).toBe(false);
+  expect(rows[99].bodyPreviewDeferred).toBe(true);
+  expect(rows[99].bodyPreview).toBe("");
+  timeline.putChatAnchorInWindow("chat-bottom");
+  expect(rows[99].bodyPreviewDeferred).toBe(false);
+  expect(rows[99].bodyPreview).toContain("long");
+});
+
+it("reuses compatible media slots and preserves overlapping messages and playback", () => {
+  const timers: (() => void)[] = [];
+  const Timeline = loadUtsClass("pages/message/components/chat-view-runtime/chat-timeline.uts", "ChatTimeline", {
+    ...chatTimelineImports,
+    createListDiagnosticPerformance: () => ({ observeWindowFlush: vi.fn() }),
+    setTimeout: (callback: () => void) => timers.push(callback),
+    clearTimeout: vi.fn(),
+  }, "APP-ANDROID");
+  const releaseChatWindowRow = vi.fn();
+  const cancelChatRowPress = vi.fn();
+  const timeline = new Timeline({
+    session: { isChatActive: () => true, isGroupLike: { value: false } },
+    presentation: { dividerTimeOf: () => "" },
+    gestures: { cancelChatRowPress },
+    media: { refreshChatWindowMedia: vi.fn(), releaseChatWindowRow, restoreCachedChatWindowRow: vi.fn() },
+  });
+  const imageAttachment = Object.assign(new ImMsgAtt(), { url: "/attachment.png" });
+  timeline.messages.value = Array.from({ length: 150 }, (_, index) => Object.assign(new ImMsgRow(), {
+    msgId: String(index + 1),
+    msgType: index === 149 ? "video" : index % 2 === 0 ? "image" : "rich_text",
+    status: 1, bodyText: "text " + index, senderAvatar: "/avatar/" + index,
+    imageUrl: index % 2 === 0 ? "/test-image/" + index : "",
+    imageAtts: index % 2 !== 0 ? [imageAttachment] : [],
+    videoUrl: index === 149 ? "/test-video" : "",
+  }));
+  const rows = () => timeline.chatRows.value.entries.filter((entry: { message: unknown }) => entry.message);
+  const keyPrefix = "message-slot:";
+  const slotRows = (): { key: string; message: ImMsgRow }[] =>
+    rows().filter((entry: { key: string }) => entry.key.startsWith(keyPrefix));
+  timeline.putChatAnchorInWindow("chat-bottom");
+  expect(rows().at(-1)?.key).toBe("row:150");
+  const lastSlots = slotRows().map(({ key, message }) => [key, message.msgId]);
+  timeline.setChatVideoPinned("150", true);
+  timeline.chatScrolling.value = true;
+  timeline.putChatAnchorInWindow("msg-1");
+  expect(rows().at(-1)?.key).toBe("row:150");
+  timeline.setChatVideoPinned("150", false);
+  expect(rows().at(-1)?.key).not.toBe("row:150");
+  const firstSlots = slotRows();
+  const shared = Math.min(firstSlots.length, lastSlots.length);
+  expect(shared).toBeGreaterThan(1);
+  const oldKeys = new Set(lastSlots.map(([key]) => key));
+  expect(firstSlots.some(({ key }) => key.startsWith("message-slot:picture:") && oldKeys.has(key))).toBe(true);
+  expect(firstSlots.some(({ key }) => key.startsWith("message-slot:pictures:") && oldKeys.has(key))).toBe(true);
+  expect(firstSlots[0].message).toMatchObject({ msgId: "1", imageUrl: "/test-image/0", senderAvatar: "/avatar/0" });
+  expect(firstSlots[1].message).toMatchObject({ msgId: "2", bodyText: "text 1", imageAtts: [imageAttachment] });
+  expect(rows().every((entry: { message: ImMsgRow }) => timeline.isChatRowDetailed(entry.message.msgId))).toBe(true);
+  expect(releaseChatWindowRow).toHaveBeenCalled();
+  expect(cancelChatRowPress).toHaveBeenCalledWith("150");
+  const before = new Map(firstSlots.map(({ key, message }) => [message.msgId, key]));
+  timeline.putChatAnchorInWindow("msg-4");
+  const overlap = slotRows().filter(({ message }) => before.has(message.msgId));
+  expect(overlap.length).toBeGreaterThan(0);
+  expect(overlap.every(({ key, message }) => before.get(message.msgId) === key)).toBe(true);
+});
+
+it("pauses hidden warm-up in a long history while visible rows stay complete", () => {
+  const pressure = { value: false };
+  const signal = vi.fn();
+  const Timeline = loadUtsClass("pages/message/components/chat-view-runtime/chat-timeline.uts", "ChatTimeline", {
+    ...chatTimelineImports,
+    chatForegroundPressure: pressure,
+    pauseChatWarmupForHistory: signal,
+    createListDiagnosticPerformance: () => ({ observeWindowFlush: vi.fn() }),
+    setTimeout: vi.fn(() => 1),
+  }, "APP-ANDROID");
+  const timeline = new Timeline({
+    session: { isChatActive: () => true, isGroupLike: { value: false } },
+    gestures: { cancelChatRowPress: vi.fn() },
+    media: { refreshChatWindowMedia: vi.fn(), releaseChatWindowRow: vi.fn(), restoreCachedChatWindowRow: vi.fn() },
+    presentation: { applyRichToRow: vi.fn(), dividerTimeOf: () => "" },
+  });
+  timeline.messages.value = Array.from({ length: 500 }, (_, index) => Object.assign(new ImMsgRow(), {
+    msgId: String(index + 1), msgType: "image", imageUrl: "/test-image",
+  }));
+  for (let index = 1; index < 500 && signal.mock.calls.length === 0; index += 24) {
+    timeline.putChatAnchorInWindow("msg-" + index);
+  }
+  expect(timeline.chatRenderProtected.value).toBe(false);
+  expect(signal).toHaveBeenCalledOnce();
+  timeline.putChatAnchorInWindow("msg-400");
+  const visible = timeline.chatRows.value.entries.filter((entry: { message: ImMsgRow | null }) => entry.message != null);
+  expect(visible.some((entry: { message: ImMsgRow }) => entry.message.msgId === "400")).toBe(true);
+  expect(visible.every((entry: { message: ImMsgRow }) => timeline.isChatRowDetailed(entry.message.msgId))).toBe(true);
+  expect(timeline.messages.value).toHaveLength(500);
 });

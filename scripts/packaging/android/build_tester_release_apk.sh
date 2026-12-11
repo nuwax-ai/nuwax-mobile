@@ -25,6 +25,7 @@
 #   SKIP_APP_RESOURCE=1   跳过步骤 1（业务未改、资源已是最新时）
 #   SKIP_DELIVER_COPY=1   不额外复制 nuwa-zhuoda-release-YYYYMMDD.apk
 #   DELIVER_NAME=xxx.apk  覆盖交付文件名（仍写到 unpackage/debug/）
+#   NUWAX_ANDROID_TRUST_USER_CA=0  不信任用户安装的 CA（默认信任，便于 Charles / ProxyPin 抓包）
 # =============================================================================
 set -euo pipefail
 
@@ -42,6 +43,9 @@ export ENABLE_HX_DEBUG="${ENABLE_HX_DEBUG:-0}"
 export ANDROID_BUILD_TYPE="${ANDROID_BUILD_TYPE:-release}"
 export ANDROID_SIGNING_MODE="${ANDROID_SIGNING_MODE:-release}"
 export SKIP_INSTALL=1
+# 内测包是 Release 变体（非 debuggable），network_security_config 的 <debug-overrides> 不生效。
+# 默认让包信任用户安装的 CA：测试用 Charles / ProxyPin 抓 HTTPS 时，只需在系统设置里装一次证书。
+export NUWAX_ANDROID_TRUST_USER_CA="${NUWAX_ANDROID_TRUST_USER_CA:-1}"
 # 不强制覆盖 ANDROID_HOME：无效路径会导致误报；由 ensure_env / package_custom_base 自动探测
 # （本机常见：~/Library/Android/sdk 或 ~/workspace/Android/sdk）
 
@@ -137,6 +141,11 @@ step 4 4 "验收摘要（发给测试）"
 SIZE="$(du -h "$DELIVER_APK" | awk '{print $1}')"
 echo "包名（applicationId）: com.nuwax.app"
 echo "体积: $SIZE"
+echo "用户 CA（Charles / ProxyPin 抓包）: $([[ "$NUWAX_ANDROID_TRUST_USER_CA" == "1" ]] && echo 信任 || echo 不信任)"
+NSC_CHECK_ARGS=("$DELIVER_APK")
+[[ "$NUWAX_ANDROID_TRUST_USER_CA" == "1" ]] && NSC_CHECK_ARGS+=(--expect-user-ca)
+python3 "$SCRIPT_DIR/check_apk_network_security.py" "${NSC_CHECK_ARGS[@]}" \
+  || fail "APK 网络安全配置验收失败"
 echo "主文件: $RELEASE_APK"
 echo "交付: $DELIVER_APK"
 echo ""

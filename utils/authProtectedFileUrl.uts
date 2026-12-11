@@ -5,6 +5,9 @@ import { localText } from "@/utils/i18nLocalText";
  * pathname 用字符串切分，避免 App/Kotlin 不支持 Web URL 与可选链。
  */
 import { getApiBaseUrl } from "@/constants/config";
+import { inheritImageWidth } from "@/utils/im/imageWidthVariant";
+import { resolveLocalMediaFile } from "@/utils/im/localMediaCache";
+import { getImSessionStamp } from "@/utils/im/imSessionScope";
 import { ACCESS_TOKEN } from "@/constants/home.constants";
 import { jumpToFilePreviewPage } from "@/utils/system.uts";
 import { applyXClientTypeHeader, isAppWebViewEmbedded, readAppWebViewHostPlatform } from "@/utils/appWebViewDetect";
@@ -173,7 +176,7 @@ export function fetchAuthProtectedFileAkUrl(url: string, forDownload: boolean = 
         const dataVal = obj != null ? obj["data"] : null;
         const akUrl = dataVal != null ? `${dataVal}` : "";
         if (code != null && `${code}` == "0000" && (akUrl.indexOf("https://") == 0 || akUrl.indexOf("http://") == 0)) {
-          resolve(akUrl);
+          resolve(inheritImageWidth(url, akUrl));
           return;
         }
         if (code != null && `${code}` == "0000") {
@@ -702,11 +705,13 @@ function downloadProtectedImageAnonymous(fetchUrl: string): Promise<string> {
 // #endif
 
 function fetchProtectedImageDisplayUrlOnApp(fetchUrl: string, header: UTSJSONObject): Promise<string> {
+  // Session stamp stays in memory only. Identical URLs from different logins must never share a download.
+  const inflightKey = `${getImSessionStamp()}|${fetchUrl}`;
   // #ifdef APP-HARMONY
   // 先走 ak 无鉴权下载（见 fetchProtectedDisplayUrlViaAkOnHarmony），换不出直链时
   // 再试一次裸头下载（动态端点），最后才回落原址带 Bearer 整段下载。
   // 同 URL 并发共享一次任务（10-07 截断事故的同一个护栏：并发落盘竞争会互相覆盖）
-  const inflightAk = protectedImageInflight.get(fetchUrl);
+  const inflightAk = protectedImageInflight.get(inflightKey);
   if (inflightAk != null) {
     return inflightAk;
   }
@@ -723,26 +728,26 @@ function fetchProtectedImageDisplayUrlOnApp(fetchUrl: string, header: UTSJSONObj
       });
     },
   );
-  protectedImageInflight.set(fetchUrl, akTask);
+  protectedImageInflight.set(inflightKey, akTask);
   akTask.then((_path: string) => {
-    protectedImageInflight.delete(fetchUrl);
+    protectedImageInflight.delete(inflightKey);
   }).catch((_err) => {
-    protectedImageInflight.delete(fetchUrl);
+    protectedImageInflight.delete(inflightKey);
   });
   return akTask;
   // #endif
   // #ifndef APP-HARMONY
-  const inflight = protectedImageInflight.get(fetchUrl);
+  const inflight = protectedImageInflight.get(inflightKey);
   if (inflight != null) {
     return inflight;
   }
   const task = downloadProtectedImageWithIntegrityCheck(fetchUrl, header);
-  protectedImageInflight.set(fetchUrl, task);
+  protectedImageInflight.set(inflightKey, task);
   // 结束后移除登记；期间同 URL 的并发请求共享同一任务，不再重复落盘
   task.then((_path: string) => {
-    protectedImageInflight.delete(fetchUrl);
+    protectedImageInflight.delete(inflightKey);
   }).catch((_err) => {
-    protectedImageInflight.delete(fetchUrl);
+    protectedImageInflight.delete(inflightKey);
   });
   return task;
   // #endif
@@ -794,7 +799,7 @@ export async function downloadAuthProtectedFileToTemp(url: string): Promise<stri
 /**
  * 拉取受保护文件并返回可用于 image 组件展示的本地/temp 地址。
  */
-export function fetchAuthProtectedFileDisplayUrl(url: string): Promise<string> {
+export function fetchAuthProtectedFileDisplayUrl(url: string, kind: string = "image", conversation: string = ""): Promise<string> {
   const fetchUrl = resolveAuthProtectedFileFetchUrl(url);
   // #ifdef H5 || WEB
   if (isAppWebViewEmbedded() == true && readAppWebViewHostPlatform() == 'android') {
@@ -813,7 +818,8 @@ export function fetchAuthProtectedFileDisplayUrl(url: string): Promise<string> {
   // #endif
 
   // #ifndef H5 || WEB
-  return fetchProtectedImageDisplayUrlOnApp(fetchUrl, header);
+  return resolveLocalMediaFile(fetchUrl, kind, conversation,
+    (): Promise<string> => fetchProtectedImageDisplayUrlOnApp(fetchUrl, header));
   // #endif
 }
 

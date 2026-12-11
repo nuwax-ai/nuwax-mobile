@@ -2,7 +2,7 @@ import { ref } from "vue";
 import { ImMsgAtt, ImMsgRow, ImSeg } from "../chat-view-model/message-types";
 import { unescapeHtmlEntities } from "../chat-view-model/message-rich-text";
 import { extOf, urlExtOf } from "@/utils/imChatAttachments";
-import { extractFileNameFromUrl, isAuthProtectedFileUrl, openAuthProtectedLinkUrl, openRemoteFileUrl, resolveAuthProtectedFileFetchUrl } from "@/utils/authProtectedFileUrl";
+import { downloadAuthProtectedFileToTemp, errorReasonText, extractFileNameFromUrl, fetchAuthProtectedFileAkUrl, isAuthProtectedFileUrl, openAuthProtectedLinkUrl, openRemoteFileUrl, resolveAuthProtectedFileFetchUrl } from "@/utils/authProtectedFileUrl";
 import { openProtectedTextLink } from "@/utils/imProtectedTextLink";
 import { openImFileOnTap } from "@/utils/imFileAction";
 import { previewImageCompat } from "@/utils/appWebViewImagePreview";
@@ -11,6 +11,8 @@ import { openNativeImageViewer } from "@/uni_modules/nuwax-image-viewer";
 // #endif
 import { formatFileSize, isFileCardAtt } from "@/utils/imFileCard";
 // #ifdef APP
+import { lookupLocalMediaFile, resolveLocalMediaFile } from "@/utils/im/localMediaCache";
+import { getImSessionStamp } from "@/utils/im/imSessionScope";
 import { downloadFileInApp, isImFileDownloadedNow } from "@/subpackages/utils/fileTree";
 import { downloadPreviewImageToTemp, savePreviewImageToAlbumInApp } from "@/utils/appWebViewImagePreview";
 // #endif
@@ -84,16 +86,82 @@ export class ChatMediaPreview {
     for (let i = 0; i < rows.length; i++) {
       const row = rows[i];
       if (row.msgType == "image" && this.isPreviewableChatImage(row.imageUrl)) {
-        urls.push(row.imageUrl);
+        urls.push(this.view.media.chatMediaOrigins.get(row.imageUrl) ?? row.imageUrl);
       }
       for (let j = 0; j < row.imageAtts.length; j++) {
         if (this.isPreviewableChatImage(row.imageAtts[j].url)) {
-          urls.push(row.imageAtts[j].url);
+          const url = row.imageAtts[j].url;
+          urls.push(this.view.media.chatMediaOrigins.get(url) ?? url);
         }
       }
     }
     return urls;
   }
+
+  // #ifdef APP-HARMONY
+  private chatPreviewRequest = 0;
+
+  /** Prepare the selected original locally; reuse cached originals or refresh the other protected URLs. */
+  private async openProtectedChatPreview(current: string): Promise<void> {
+    const request = ++this.chatPreviewRequest;
+    const stamp = getImSessionStamp();
+    const conversation = this.view.session.convId.value;
+    const collected = this.collectChatPreviewImages();
+    const images = collected.indexOf(current) >= 0 ? collected : [current];
+    const selected = images.indexOf(current);
+    const urls: string[] = images.slice();
+    uni.showLoading({ title: "", mask: true });
+    try {
+      const original = this.view.media.chatMediaOrigins.get(current) ?? current;
+      if (isAuthProtectedFileUrl(original)) {
+        urls[selected] = await resolveLocalMediaFile(original, "image", conversation, (): Promise<string> => {
+          if (stamp != getImSessionStamp() || (!this.view.session.isChatCurrent() || this.view.session.convId.value != conversation)) return Promise.resolve("");
+          return downloadAuthProtectedFileToTemp(original);
+        });
+      }
+      if (request != this.chatPreviewRequest || stamp != getImSessionStamp() || (!this.view.session.isChatCurrent() || this.view.session.convId.value != conversation)) return;
+      if (urls[selected].length == 0) {
+        uni.showToast({ title: t("Mobile.Intervention.McpAsk.previewImageFailed"), icon: "none" });
+        return;
+      }
+      let next = 0;
+      const prepare = async (): Promise<void> => {
+        while (next < images.length) {
+          const index = next++;
+          if (index == selected) continue;
+          const source = this.view.media.chatMediaOrigins.get(images[index]) ?? images[index];
+          if (!isAuthProtectedFileUrl(source)) continue;
+          if (request != this.chatPreviewRequest || stamp != getImSessionStamp() || (!this.view.session.isChatCurrent() || this.view.session.convId.value != conversation)) return;
+          let local = "";
+          try {
+            local = await lookupLocalMediaFile(source, "image", conversation);
+          } catch (_error) { /* Preserve the existing signed-URL fallback. */ }
+          if (request != this.chatPreviewRequest || stamp != getImSessionStamp() || (!this.view.session.isChatCurrent() || this.view.session.convId.value != conversation)) return;
+          if (local.length > 0) {
+            urls[index] = local;
+            continue;
+          }
+          try {
+            urls[index] = await fetchAuthProtectedFileAkUrl(source);
+          } catch (_error) {
+            urls[index] = "";
+          }
+        }
+      };
+      await Promise.all([prepare(), prepare(), prepare()]);
+      if (request != this.chatPreviewRequest || stamp != getImSessionStamp() || (!this.view.session.isChatCurrent() || this.view.session.convId.value != conversation)) return;
+      const available: string[] = [];
+      for (let i = 0; i < urls.length; i++) if (urls[i].length > 0) available.push(urls[i]);
+      previewImageCompat(available, urls[selected]);
+    } catch (_error) {
+      if (request == this.chatPreviewRequest && stamp == getImSessionStamp() && this.view.session.isChatCurrent() && this.view.session.convId.value == conversation) {
+        uni.showToast({ title: t("Mobile.Intervention.McpAsk.previewImageFailed"), icon: "none" });
+      }
+    } finally {
+      if (request == this.chatPreviewRequest) uni.hideLoading();
+    }
+  }
+  // #endif
 
   // #ifdef APP-ANDROID
   /** 原生查看器取图（Android）。
@@ -106,7 +174,13 @@ export class ChatMediaPreview {
     url: string,
     onOk: (path: string) => void,
     onFail: (message: string) => void,
+    stamp: string,
+    conversation: string,
   ): void => {
+    if (stamp != getImSessionStamp() || (!this.view.session.isChatCurrent() || this.view.session.convId.value != conversation)) {
+      onFail("");
+      return;
+    }
     if (
       url.indexOf("file://") == 0 ||
       url.indexOf("content://") == 0 ||
@@ -117,7 +191,21 @@ export class ChatMediaPreview {
       onOk(url);
       return;
     }
-    downloadPreviewImageToTemp(url, onOk, onFail);
+    resolveLocalMediaFile(url, "image", conversation, (): Promise<string> => {
+      if (stamp != getImSessionStamp() || (!this.view.session.isChatCurrent() || this.view.session.convId.value != conversation)) return Promise.resolve("");
+      return new Promise<string>((resolve, reject) => {
+        downloadPreviewImageToTemp(url, resolve, (message: string): void => reject(new Error(message)));
+      });
+    }).then((path: string): void => {
+      if (stamp != getImSessionStamp() || (!this.view.session.isChatCurrent() || this.view.session.convId.value != conversation) || path.length == 0) {
+        onFail("");
+        return;
+      }
+      onOk(path);
+    }).catch((error: any | null): void => {
+      if (stamp != getImSessionStamp() || (!this.view.session.isChatCurrent() || this.view.session.convId.value != conversation)) onFail("");
+      else onFail(errorReasonText(error));
+    });
   };
 
   /** Android 图片预览入口（本函数仅 Android 分流调用）：全会话图集 + 起点下标 + 缩略图落点。
@@ -132,6 +220,8 @@ export class ChatMediaPreview {
       previewImageCompat(urls, url);
       return;
     }
+    const stamp = getImSessionStamp();
+    const conversation = this.view.session.convId.value;
     const opened = openNativeImageViewer(
       urls,
       pidx >= 0 ? pidx : 0,
@@ -139,7 +229,9 @@ export class ChatMediaPreview {
       originY,
       originW,
       originH,
-      this.fetchNativeViewerFile,
+      (source: string, onOk: (path: string) => void, onFail: (message: string) => void): void => {
+        this.fetchNativeViewerFile(source, onOk, onFail, stamp, conversation);
+      },
       (imgUrl: string): void => {
         // 长按即上报（原生侧已无确认弹窗）：这里弹 uni.showActionSheet——与 uni.previewImage 长按
         // 菜单同款组件（dialogPage 为独立 Activity 窗口，Z 序在原生查看器之上）；确认后再鉴权存相册
@@ -193,19 +285,24 @@ export class ChatMediaPreview {
       this.openChatSvgPreview(msg.imageUrl);
       return;
     }
+    const original = this.view.media.chatMediaOrigins.get(msg.imageUrl) ?? msg.imageUrl;
     // #ifdef APP-ANDROID
     // Android 图片预览全量走原生分块解码查看器（含缩放/连播/长按保存）：原生 previewImage
     // 长图按一屏元素解码必糊（5.26 官方修复也不覆盖预览器）；尺寸由查看器自行解码，无需预取
     // 关闭转场=整层淡出（不量缩略图落点，见 openAndroidImgPreviewMeasured）
-    this.openAndroidImgPreviewMeasured(msg.imageUrl);
+    this.openAndroidImgPreviewMeasured(original);
+    return;
+    // #endif
+    // #ifdef APP-HARMONY
+    this.openProtectedChatPreview(original);
     return;
     // #endif
     const urls = this.collectChatPreviewImages();
-    if (urls.indexOf(msg.imageUrl) >= 0) {
-      previewImageCompat(urls, msg.imageUrl);
+    if (urls.indexOf(original) >= 0) {
+      previewImageCompat(urls, original);
     } else {
       // 本张是被剔除的未解析受保护图（缩略图本身也多在解析中/失败）：维持单张旧路径不劣化
-      previewImageCompat([msg.imageUrl], msg.imageUrl);
+      previewImageCompat([original], original);
     }
   }
 
@@ -222,16 +319,21 @@ export class ChatMediaPreview {
       this.openChatSvgPreview(att.url);
       return;
     }
+    const original = this.view.media.chatMediaOrigins.get(att.url) ?? att.url;
     // #ifdef APP-ANDROID
     // 同主图：Android 全量走原生查看器（尺寸由查看器自行解码）；关闭转场=整层淡出
-    this.openAndroidImgPreviewMeasured(att.url);
+    this.openAndroidImgPreviewMeasured(original);
+    return;
+    // #endif
+    // #ifdef APP-HARMONY
+    this.openProtectedChatPreview(original);
     return;
     // #endif
     const urls = this.collectChatPreviewImages();
-    if (urls.indexOf(att.url) >= 0) {
-      previewImageCompat(urls, att.url);
+    if (urls.indexOf(original) >= 0) {
+      previewImageCompat(urls, original);
     } else {
-      previewImageCompat([att.url], att.url);
+      previewImageCompat([original], original);
     }
   }
 
@@ -548,6 +650,10 @@ export class ChatMediaPreview {
    *  长按拉面板后抬手补发的 click 必须吞掉，否则链接打开盖住面板。 */
   handleLinkTextTap(msg: ImMsgRow): void {
     if (this.view.gestures.rowPressFired || this.view.gestures.pageTapSwallowed() || this.view.messageActions.multiSwallow()) {
+      return;
+    }
+    if (msg.bodyPreview.length > 0) {
+      this.view.messageActions.openBodyTextSheet(msg, true);
       return;
     }
     if (this.view.presentation.isUrlMsg(msg)) {

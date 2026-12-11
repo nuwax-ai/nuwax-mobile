@@ -5,9 +5,14 @@ import { loadUtsClass } from "../im/runtimeHarness";
 
 const shell = readFileSync("pages/message/chat.uvue", "utf8");
 const tabs = readFileSync("components/main-tab-content/main-tab-content.uvue", "utf8");
+const chat = readFileSync("pages/message/components/chat-view.uvue", "utf8");
+const chatMessageList = readFileSync("pages/message/components/chat-message-list.uvue", "utf8");
+const chatMessageRow = readFileSync("pages/message/components/chat-message-row.uvue", "utf8");
+const timeline = readFileSync("pages/message/components/chat-view-runtime/chat-timeline.uts", "utf8");
+const messageList = readFileSync("pages/message/message-content.uvue", "utf8");
 
 function body(source: string, name: string): string {
-  const start = source.indexOf(`  function ${name}(`);
+  const start = source.search(new RegExp(`^  (?:(?:private|async|function) )*${name}\\(`, "m"));
   if (start < 0) throw new Error(`Missing ${name}`);
   return source.slice(start, source.indexOf("\n  }", start) + 4);
 }
@@ -111,4 +116,112 @@ it("restores a prepared Harmony chat with no DOM lookup", () => {
   tab.show();
   tab.flush();
   expect(tab.getElementById).not.toHaveBeenCalled();
+});
+
+it("reuses the prepared chat when the message list returns to the same target", () => {
+  const initialize = vi.fn();
+  const unload = vi.fn();
+  let promptSelection = 0;
+  execute(`
+    let pullChatUrl = "", pullChatOptions = null, pullChatShown = false, stageChatEl = null;
+    const stageAnimating = false, pullGestureActive = false, closeGestureActive = false;
+    const pullChatPrepared = { value: false }, pullChatActive = { value: false }, pullChatKey = { value: 0 };
+    ${body(messageList, "buildAgentChatUrl")}
+    ${["chatUrlParam", "makePullChatOptions", "preparePullChat"].map((name) => body(tabs, name)).join("\n")}
+    preparePullChat(buildAgentChatUrl(10, "same-chat", 1, "Agent", "20"));
+    preparePullChat(buildAgentChatUrl(10, "same-chat", 1, "Agent", "20"));
+    preparePullChat(buildAgentChatUrl(10, "another-chat", 1, "Agent", "20"));
+  `, {
+    guidePromptQuery: () => `&guidePrompt=prompt-${++promptSelection}`,
+    nextTick: (callback: () => void) => callback(),
+    initPreparedChat: initialize,
+    unloadPreparedChat: unload,
+    chatWarmupBlocked: { value: false },
+    samplePullChatPrepare() {},
+    samplePullChatReuse() {},
+  });
+  expect(initialize.mock.calls).toEqual([[1, 0], [2, 0]]);
+  expect(unload).toHaveBeenCalledTimes(1);
+});
+
+it("releases a hidden pull chat after degradation and cold-opens only after a confirmed pull", () => {
+  const navigateTo = vi.fn();
+  const unload = vi.fn();
+  const initialize = vi.fn();
+  const chatWarmupBlocked = { value: true };
+  const stage = execute(`
+    let pullChatUrl = "", pullChatOptions = null, stageChatEl = null;
+    let stageAnimating = false, pullGestureActive = false, closeGestureActive = false, pullReachedTrigger = false;
+    const pullChatPrepared = { value: true }, pullChatActive = { value: false }, activeIndex = { value: 0 };
+    const PULL_TRIGGER_PX = 182, PULL_FAST_MIN_PX = 142, PULL_FAST_VELOCITY = 900;
+    ${["releasePausedPullChat", "preparePullChat", "handlePullGestureStart", "handlePullGestureMove", "handlePullGestureEnd", "handlePullGestureCancel"]
+      .map((name) => body(forPlatform(tabs, "APP-ANDROID"), name)).join("\n")}
+    return { releasePausedPullChat, preparePullChat, handlePullGestureStart, handlePullGestureMove,
+      handlePullGestureEnd, handlePullGestureCancel, pullChatActive };
+  `, {
+    uni: { navigateTo }, unloadPreparedChat: unload, initPreparedChat: initialize, chatWarmupBlocked,
+  });
+  stage.pullChatActive.value = true;
+  stage.releasePausedPullChat();
+  expect(unload).not.toHaveBeenCalled();
+  stage.pullChatActive.value = false;
+  stage.releasePausedPullChat();
+  stage.preparePullChat("/pages/message/chat?convId=42&pullEntry=1");
+  expect(unload).toHaveBeenCalledTimes(1);
+  expect(initialize).not.toHaveBeenCalled();
+  stage.handlePullGestureStart();
+  stage.handlePullGestureMove(210);
+  stage.handlePullGestureEnd(155, 1600);
+  stage.handlePullGestureStart();
+  stage.handlePullGestureCancel();
+  expect(navigateTo).not.toHaveBeenCalled();
+  chatWarmupBlocked.value = false;
+  stage.handlePullGestureStart();
+  stage.handlePullGestureEnd(200, 1000);
+  expect(navigateTo).toHaveBeenCalledExactlyOnceWith({ url: "/pages/message/chat?convId=42" });
+});
+
+it("keeps message scans out of repeated chat scroll position probes", () => {
+  const probe = body(timeline, "checkJumpLatest");
+  expect(probe).toContain("markNewMsgTipSeen()");
+  expect(probe).toContain("refreshNewMsgTipCount()");
+  expect(body(timeline, "maxSeq")).toContain("return this.latestMessageSeq.value");
+  expect(body(timeline, "refreshNewMsgTipCount")).toContain("newMsgTipCount = this.unreadTipCount.value");
+  expect(body(timeline, "maxSeq")).not.toContain("messages.value");
+  expect(body(timeline, "refreshNewMsgTipCount")).not.toContain("messages.value");
+});
+
+it("updates measured chat height without rebuilding the message index", () => {
+  const measure = body(timeline, "measureChatWindow");
+  expect(measure).toContain("chatRowOffsets.setHeight(entry.index, height)");
+  expect(measure).not.toContain("syncChatWindowRows");
+  expect(measure).not.toContain("messages.value");
+});
+
+it("keeps image loading animation ticks out of the chat page render", () => {
+  expect(chat).toContain('<chat-message-list :runtime="chat" />');
+  expect(chatMessageList).toContain("<chat-message-row");
+  expect(chatMessageRow).toContain('<chat-staged-spinner v-if="(automaticImagesAllowed || msg.local) && msg.imageLoaded != true" :size="22" />');
+  expect(chatMessageRow).toContain('<chat-staged-spinner v-if="(automaticImagesAllowed || msg.local) && att.loaded != true" :size="22" />');
+  expect(chatMessageRow).not.toContain("imgSpinDeg");
+  expect(chat).not.toContain("imgSpinDeg");
+});
+
+it("loads an older page after one downward pull starting at the message boundary", () => {
+  const load = vi.fn();
+  const Gestures = loadUtsClass("pages/message/components/chat-view-runtime/chat-gestures.uts", "ChatGestures", {
+    ref: (value: unknown) => ({ value }),
+    resetChatSwipeClickGuard: vi.fn(),
+    startChatVideoBackSwipe: vi.fn(),
+  }, "APP-ANDROID");
+  const gestures = new Gestures({
+    timeline: { shouldPullHistoryFromTop: () => true, handleLoadOlder: load },
+    keyboard: { dismissInputLift() {} },
+  });
+  gestures.handlePageTouchEnd = vi.fn();
+  gestures.handleBodyTouchStart({ touches: [{ screenX: 20, screenY: 70 }] });
+  const event = { changedTouches: [{ screenX: 20, screenY: 120 }] };
+  gestures.handleBodyTouchEnd(event);
+  gestures.handleBodyTouchEnd(event);
+  expect(load).toHaveBeenCalledTimes(1);
 });

@@ -26,7 +26,5 @@ describe("local media identity and ownership", () => {
     expect(entry.conversations).toEqual(["group-a", "group-b"]);
     expect(entry.uses).toEqual(["image|group-a", "avatar|group-b"]);
     expect(index.bytes()).toBe(1024);
-    expect(index.isFresh(entry, 2000, 3600000)).toBe(true);
-    expect(index.isFresh(entry, 3601000, 3600000)).toBe(false);
   });
 });

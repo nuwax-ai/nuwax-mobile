@@ -76,21 +76,25 @@ describe.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("video cache on %s", (p
     await vi.waitFor(() => expect(s.media.chatVideoCacheBusy).toBe(false));
   });
 
-  it("skips unknown or large sizes and aborts a growing download on account change or size limit", async () => {
+  it.each([0, 64 * 1024 * 1024 + 1])("caches a user-played video with size %i", async (size) => {
     const s = setup(platform);
-    s.media.handleVideoMsgTap({ ...s.row, videoSize: 0 });
-    s.media.handleVideoMsgTap({ ...s.row, videoSize: 64 * 1024 * 1024 + 1 });
-    expect(s.downloadFile).not.toHaveBeenCalled();
-    s.media.handleVideoMsgTap(s.row);
+    s.media.handleVideoMsgTap({ ...s.row, videoSize: size });
     await vi.waitFor(() => expect(s.downloadFile).toHaveBeenCalledTimes(1));
     s.progress({ totalBytesWritten: 64 * 1024 * 1024 + 1, totalBytesExpectedToWrite: 0 });
-    expect(s.abort).toHaveBeenCalledTimes(1);
+    expect(s.abort).not.toHaveBeenCalled();
+    s.finish();
     await vi.waitFor(() => expect(s.media.chatVideoCacheBusy).toBe(false));
-    s.media.handleVideoMsgTap({ ...s.row, videoUrl: "/api/f/s3/second.mp4" });
-    await vi.waitFor(() => expect(s.downloadFile).toHaveBeenCalledTimes(2));
+  });
+
+  it("aborts a growing download on account change", async () => {
+    const s = setup(platform);
+    s.media.handleVideoMsgTap({ ...s.row, videoSize: 64 * 1024 * 1024 + 1 });
+    await vi.waitFor(() => expect(s.downloadFile).toHaveBeenCalledTimes(1));
+    s.progress({ totalBytesWritten: 64 * 1024 * 1024 + 1, totalBytesExpectedToWrite: 0 });
+    expect(s.abort).not.toHaveBeenCalled();
     s.switchAccount();
     s.progress({ totalBytesWritten: 1, totalBytesExpectedToWrite: 1024 });
-    expect(s.abort).toHaveBeenCalledTimes(2);
+    expect(s.abort).toHaveBeenCalledTimes(1);
     await vi.waitFor(() => expect(s.media.chatVideoCacheBusy).toBe(false));
   });
 

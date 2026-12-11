@@ -109,7 +109,9 @@
   import { ref } from "vue";
   import { onLoad, onShow, onUnload } from "@dcloudio/uni-app";
   import { SUCCESS_CODE } from "@/constants/codes.constants";
+  import { EVENT_TYPE } from "@/constants/event.constants";
   import { apiImMsgDetail, IM_CHAT_JUMP_EVENT } from "@/servers/im";
+  import eventBus from "@/utils/eventBus";
   import type { RequestResponse } from "@/types/interfaces/request";
   import { apiResCode, apiResData } from "@/utils/apiResponse";
   import {
@@ -157,6 +159,9 @@
   /** 下载状态重渲 tick：App-Android 模板方法调用不收集依赖（chat.uvue readInfoTick 先例），
    *  从文件详情页返回时（onShow）自增驱动「已下载/未下载」文案重估。 */
   const downloadTick = ref<number>(0);
+  /** WS 撤回帧已到标记：详情请求在途往返期间被撤回时，响应里的旧 msgStatus=1 不能把
+   *  已撤回态盖回未撤回（本页停留期间被对方/本人其它设备撤回即走这条链路）。 */
+  let revokedByPush = false;
 
   function readString(obj: UTSJSONObject, key: string): string {
     const raw = obj[key];
@@ -497,7 +502,7 @@
         if (dataObj != null) {
           senderName.value = readString(dataObj, "senderName");
           timeText.value = formatSendTime(readNumber(dataObj, "sendTime", 0));
-          revoked.value = readNumber(dataObj, "msgStatus", 1) == 2;
+          revoked.value = readNumber(dataObj, "msgStatus", 1) == 2 || revokedByPush;
           jumpSeqNum = readNumber(dataObj, "seq", 0);
           parseBody(readString(dataObj, "msgType"), dataObj["body"]);
           resolveQdImages();
@@ -578,6 +583,29 @@
     uni.navigateBack({ delta: 1 });
   }
 
+  /** MSG_REVOKE：本页正在展示的消息被撤回时立即切「已撤回」态。
+   *  此前本页只在 onLoad 取一次详情，停留期间被撤回不会刷新（要退出重进才看到）。 */
+  function handleImMessageRevoked(payload: any): void {
+    if (payload == null) {
+      return;
+    }
+    const obj = payload as UTSJSONObject;
+    const frameConvId = readString(obj, "convId");
+    const frameMsgId = readString(obj, "msgId");
+    if (frameConvId.length == 0 || frameConvId != convId.value) {
+      return;
+    }
+    if (frameMsgId.length == 0 || frameMsgId != msgId.value) {
+      return;
+    }
+    revokedByPush = true;
+    revoked.value = true;
+  }
+
+  // ★App-Android(UTS→Kotlin) 裸函数引用传 eventBus.on 绑不上回调（message-content 先例），
+  // 必须箭头包装；on/off 须同一引用，故存为具名 const。
+  const onImMessageRevoked = (payload: any): void => { handleImMessageRevoked(payload); };
+
   onLoad((options: any) => {
     const optionsObj = options != null ? (options as UTSJSONObject) : null;
     const readOpt = (key: string): string => {
@@ -589,11 +617,13 @@
     };
     convId.value = readOpt("convId");
     msgId.value = readOpt("msgId");
+    eventBus.on(`${EVENT_TYPE.ImMessageRevoked}`, onImMessageRevoked);
     loadDetail();
   });
 
-  /** 页面销毁：停掉在途重渲计时器，释放 H5 blob 展示地址（App 临时路径无需处理）。 */
+  /** 页面销毁：退订撤回帧，停掉在途重渲计时器，释放 H5 blob 展示地址（App 临时路径无需处理）。 */
   onUnload((): void => {
+    eventBus.off(`${EVENT_TYPE.ImMessageRevoked}`, onImMessageRevoked);
     pageDisposed = true;
     if (imgRefreshTimer != 0) {
       clearTimeout(imgRefreshTimer);

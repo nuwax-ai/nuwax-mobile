@@ -1,6 +1,7 @@
 import { ImMsgAtt, ImMsgRow, ImRichLine } from "../../pages/message/components/chat-view-model/message-types.uts";
 import { expect, it, vi } from 'vitest';
 import { chatTimelineImports, loadUtsClass } from './runtimeHarness';
+import { applyChatRichText } from '../../pages/message/components/chat-view-model/message-rich-text.uts';
 
 function fixture(cached: unknown[] | null) {
   const bottom = vi.fn();
@@ -178,6 +179,34 @@ it.each(["APP-HARMONY", "APP-ANDROID", "APP-IOS"])("retires overscan and rehydra
   expect(edge.lines).toEqual([]);
   expect(replacement.lines).toHaveLength(1);
   expect(timeline.chatRowBindingOf(replacement)).toBeGreaterThan(oldBinding);
+});
+
+it.each(["APP-HARMONY", "APP-ANDROID", "APP-IOS"])("prepares deferred long history only when it enters the window on %s", (platform) => {
+  const Timeline = loadUtsClass("pages/message/components/chat-view-runtime/chat-timeline.uts", "ChatTimeline", {
+    ...chatTimelineImports,
+    createListDiagnosticPerformance: () => ({ observeWindowFlush: vi.fn() }),
+    setTimeout: vi.fn(() => 1),
+  }, platform);
+  const timeline = new Timeline({
+    session: { isChatActive: () => true },
+    presentation: { applyRichToRow: (row: ImMsgRow) => applyChatRichText(row, []) },
+    gestures: { cancelChatRowPress: vi.fn() },
+    media: { refreshChatWindowMedia: vi.fn(), releaseChatWindowRow: vi.fn(), restoreCachedChatWindowRow: vi.fn() },
+  });
+  const rows = Array.from({ length: 100 }, (_, index) => {
+    const row = Object.assign(new ImMsgRow(), { msgId: String(index + 1), bodyText: "**long** ".repeat(100) });
+    applyChatRichText(row, [], true);
+    return row;
+  });
+  timeline.messages.value = rows;
+  timeline.putChatAnchorInWindow("msg-1");
+  expect(rows[0].bodyPreview).toContain("long");
+  expect(rows[0].bodyPreviewDeferred).toBe(false);
+  expect(rows[99].bodyPreviewDeferred).toBe(true);
+  expect(rows[99].bodyPreview).toBe("");
+  timeline.putChatAnchorInWindow("chat-bottom");
+  expect(rows[99].bodyPreviewDeferred).toBe(false);
+  expect(rows[99].bodyPreview).toContain("long");
 });
 
 it("reuses compatible media slots and preserves overlapping messages and playback", () => {

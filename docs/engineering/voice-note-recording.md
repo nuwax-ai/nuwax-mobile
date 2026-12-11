@@ -110,7 +110,7 @@ iOS 的本地通知不支持「原地改内容」：对已投递的通知用同�
   - 开发/自定义基座用 `NuwaxVoiceNoteWidgetDevelopment.mobileprovision`；
   - 上架用 `NuwaxVoiceNoteWidgetDistribution.mobileprovision`（App Store 类型，无设备列表、`get-task-allow=false`）。
 
-  `pnpm voice-note:cloud:prepare`（开发）或 `pnpm voice-note:cloud:prepare:dist`（上架）会校验后把它复制成上面那个固定文件名，打包后 `--clean` 清掉。本地打包完全不读它，只读签名目录里的那份。
+  `pnpm voice-note:cloud:dev`（开发/自定义基座）或 `pnpm voice-note:cloud:dist`（上架）会校验、必要时对齐版本并重签，然后把它复制成上面那个固定文件名；`--clean` 用于清理。本地打包完全不读它，只读签名目录里的那份。
 - [nativeResources/ios/ios-extension.json](../../nativeResources/ios/ios-extension.json) 的 `VoiceNoteLiveActivity.appex` 节点：`identifier` 为 `com.nuwax.app.voicenote`，`profile` 指向上面的描述文件；不需要 `plists` / `entitlements`。
 - HBuilderX 云打包时证书与主 App 描述文件仍选主 App 那套（`NuwaxAppProfile`），扩展描述文件由 `ios-extension.json` 提供。
 
@@ -118,12 +118,12 @@ iOS 的本地通知不支持「原地改内容」：对已投递的通知用同�
 
 ```bash
 # 开发件（自定义基座 / 联调）：Debug appex + Development 描述文件
-pnpm voice-note:cloud:check
-pnpm voice-note:cloud:prepare
+pnpm voice-note:cloud:check            # 只校验
+pnpm voice-note:cloud:dev              # 校验 + 版本自动对齐 + stage
 
 # 上架件：Release appex + App Store Distribution 描述文件
-pnpm voice-note:cloud:check:dist
-pnpm voice-note:cloud:prepare:dist
+pnpm voice-note:cloud:check:dist       # 只校验
+pnpm voice-note:cloud:dist             # 校验 + 版本自动对齐 + stage
 
 # HBuilderX 云打包 iOS（证书与描述文件选主 App 那套）...
 
@@ -137,12 +137,12 @@ pnpm voice-note:cloud:clean
 
 ```bash
 # 一次性：准备上架材料（Release appex + 发行描述文件），之后不要执行 clean
-pnpm voice-note:cloud:prepare:dist
+pnpm voice-note:cloud:dist
 
 # 日常：HBuilderX 云打包直接点，无需任何命令
 
-# 只有 manifest.json 版本号变化时，跑一条（只改扩展版本号并重签，不重新编译）
-pnpm voice-note:cloud:sync-version:dist
+# 只有 manifest.json 版本号变化时，跑同样的命令即可（自动对齐版本并重签，不重新编译）
+pnpm voice-note:cloud:dist
 ```
 
 材料留在工作区，`.gitignore` 已覆盖，不进 Git；换打包机时从签名目录同步一次描述文件、从本地 Release 产物重新导出 appex 即可。

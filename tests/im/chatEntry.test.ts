@@ -247,6 +247,35 @@ it.each(["APP-HARMONY", "APP-ANDROID", "APP-IOS"])("prepares deferred long histo
   expect(rows[99].bodyPreview).toContain("long");
 });
 
+it("keeps iOS message keys tied to the message when paging through image history", () => {
+  const Timeline = loadUtsClass("pages/message/components/chat-view-runtime/chat-timeline.uts", "ChatTimeline", {
+    ...chatTimelineImports,
+    createListDiagnosticPerformance: () => ({ observeWindowFlush: vi.fn() }),
+    setTimeout: vi.fn(() => 1),
+  }, "APP-IOS");
+  const timeline = new Timeline({
+    session: { isChatActive: () => true, isGroupLike: { value: false } },
+    presentation: { dividerTimeOf: () => "", applyRichToRow: vi.fn() },
+    gestures: { cancelChatRowPress: vi.fn() },
+    media: { refreshChatWindowMedia: vi.fn(), releaseChatWindowRow: vi.fn(), restoreCachedChatWindowRow: vi.fn() },
+  });
+  timeline.messages.value = Array.from({ length: 100 }, (_, index) => Object.assign(new ImMsgRow(), {
+    msgId: String(index + 1), msgType: "rich_text", status: 1,
+    imageAtts: [Object.assign(new ImMsgAtt(), { url: "/attachment.png" })],
+  }));
+  const rendered = () => timeline.chatRows.value.entries.filter((entry: { message: unknown }) => entry.message);
+  timeline.putChatAnchorInWindow("chat-bottom");
+  const latest = rendered();
+  expect(latest.length).toBeLessThan(40);
+  expect(latest.every((entry: { key: string; message: ImMsgRow }) => entry.key === `row:${entry.message.msgId}`)).toBe(true);
+  timeline.putChatAnchorInWindow("msg-1");
+  const older = rendered();
+  expect(older.length).toBeLessThan(40);
+  expect(older.every((entry: { key: string; message: ImMsgRow }) => entry.key === `row:${entry.message.msgId}`)).toBe(true);
+  const latestKeys = new Map(latest.map((entry: { key: string; message: ImMsgRow }) => [entry.key, entry.message.msgId]));
+  expect(older.every((entry: { key: string; message: ImMsgRow }) => !latestKeys.has(entry.key) || latestKeys.get(entry.key) === entry.message.msgId)).toBe(true);
+});
+
 it("reuses compatible media slots and preserves overlapping messages and playback", () => {
   const timers: (() => void)[] = [];
   const Timeline = loadUtsClass("pages/message/components/chat-view-runtime/chat-timeline.uts", "ChatTimeline", {

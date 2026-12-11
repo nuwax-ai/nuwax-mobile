@@ -50,3 +50,18 @@ it("retains rich text source but delays allocating segments until a row is displ
   applyChatRichText(row, []);
   expect(row.lines[0].segs.some(segment => segment.link && segment.url === "https://example.com")).toBe(true);
 });
+
+it("defers long history previews and restores the same formatted preview when displayed", () => {
+  const bodyText = ("**Bold** [Example](https://example.com) ").repeat(40);
+  const expected = Object.assign(new ImMsgRow(), { bodyText });
+  const history = Object.assign(new ImMsgRow(), { bodyText });
+  applyChatRichText(expected, []);
+  applyChatRichText(history, [], true);
+  expect(history.bodyPreviewDeferred).toBe(true);
+  expect(history.bodyPreview).toBe("");
+  expect(history.bodyText).toBe(bodyText);
+  applyChatRichText(history, []);
+  expect(history.bodyPreviewDeferred).toBe(false);
+  expect(history.bodyPreview).toBe(expected.bodyPreview);
+  expect(history.bodyText).toBe(bodyText);
+});

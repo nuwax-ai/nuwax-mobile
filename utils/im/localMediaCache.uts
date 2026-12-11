@@ -149,7 +149,15 @@ function saveIndex(): boolean {
     ensureDirectory();
     const target = activeSlot == SLOT_A ? SLOT_B : SLOT_A;
     const generation = indexGeneration + 1;
-    const payload = JSON.stringify({ entries: index.entries });
+    // UTS class instances can stringify as empty objects on Android. Persist
+    // plain records so every field survives a process restart.
+    const entries: UTSJSONObject[] = [];
+    for (let i = 0; i < index.entries.length; i++) {
+      const entry = index.entries[i];
+      entries.push({ key: entry.key, path: entry.path, kind: entry.kind, bytes: entry.bytes,
+        storedAt: entry.storedAt, conversations: entry.conversations, uses: entry.uses } as UTSJSONObject);
+    }
+    const payload = JSON.stringify({ entries: entries });
     const checksum = indexChecksum(`2|${generation}|${payload}`);
     const data = JSON.stringify({ version: 2, generation: generation, payload: payload, checksum: checksum });
     const fs = uni.getFileSystemManager();
@@ -160,6 +168,19 @@ function saveIndex(): boolean {
     indexGeneration = generation;
     return true;
   } catch (_error) { indexWritable = false; return false; }
+}
+
+/** Recognize the failed first write produced by older Android builds. */
+function isEmptyRecordWrite(name: string, previousGeneration: number): boolean {
+  try {
+    const raw = uni.getFileSystemManager().readFileSync(`${cacheDirectory()}/${name}`, "utf-8");
+    const root = JSON.parse<UTSJSONObject>(`${raw}`);
+    if (root == null || `${root["version"]}` != "2" || typeof root["payload"] != "string") return false;
+    const generation = parseFloat(`${root["generation"]}`);
+    const payload = `${root["payload"]}`;
+    return generation == previousGeneration + 1 && payload == '{"entries":[{}]}' &&
+      `${root["checksum"]}` == indexChecksum(`2|${generation}|${payload}`);
+  } catch (_error) { return false; }
 }
 
 function loadIndex(): void {
@@ -179,16 +200,26 @@ function loadIndex(): void {
     const b = hasB ? readSlot(SLOT_B) : null;
     // An invalid slot might be the newest interrupted commit. Never overwrite or
     // delete anything in this uncertain state, even if the other slot is readable.
-    const uncertain = (hasA && a == null) || (hasB && b == null) ||
+    let uncertain = (hasA && a == null) || (hasB && b == null) ||
       (a != null && b != null && Math.abs(a.generation - b.generation) != 1);
     if (a == null && b == null && (hasA || hasB)) { indexAvailable = false; return; }
     if (a != null && b != null && a.generation == b.generation) { indexAvailable = false; return; }
     let selected: IndexSnapshot | null = null;
     if (a != null && (b == null || a.generation > b.generation)) { selected = a; activeSlot = SLOT_A; }
     else if (b != null) { selected = b; activeSlot = SLOT_B; }
+    let repairedEmptyWrite = false;
     if (selected != null) {
       indexGeneration = selected.generation;
       for (let i = 0; i < selected.entries.length; i++) index.entries.push(selected.entries[i]);
+      // The old serializer failed readback before committing its first record.
+      // Repair only that exact shape when the previous snapshot is empty.
+      if (selected.entries.length == 0 && hasA && hasB && (a == null || b == null)) {
+        const invalidSlot = a == null ? SLOT_A : SLOT_B;
+        if (isEmptyRecordWrite(invalidSlot, selected.generation) && saveIndex()) {
+          uncertain = false;
+          repairedEmptyWrite = true;
+        }
+      }
       // A missing slot might have held a later committed version. Preserve its
       // possible files and recover reads only until the state is resolved.
       if (uncertain || !hasA || !hasB) indexWritable = false;
@@ -220,6 +251,8 @@ function loadIndex(): void {
       unindexedEntries++;
     }
     if (selected == null && !hasLegacy && unindexedEntries > 0) { indexAvailable = false; return; }
+    // Preserve the unindexed files from the interrupted write on this launch.
+    if (repairedEmptyWrite) return;
     // Establish two verified slots before any first copy or migration cleanup.
     // Old index files are retained while migration creates verified snapshots.
     if (indexWritable && !hasA && !hasB) {

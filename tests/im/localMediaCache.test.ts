@@ -68,7 +68,8 @@ function latestEntries(storage: Map<string, string>, dir: string) {
   return JSON.parse(slots[0].payload);
 }
 
-function recoveryHarness(initialIndex: string | null, initialFiles: Record<string, number>, getSessionStamp: () => string = () => "session") {
+function recoveryHarness(initialIndex: string | null, initialFiles: Record<string, number>, getSessionStamp: () => string = () => "session",
+  EntryClass: typeof LocalMediaEntry = LocalMediaEntry) {
   const dir = "/data/nuwax-media/";
   const indexPath = `${dir}index-v1.json`;
   const files = new Map(Object.entries(initialFiles).map(([name, size]) => [dir + name, size]));
@@ -92,11 +93,36 @@ function recoveryHarness(initialIndex: string | null, initialFiles: Record<strin
     uni: { env: { USER_DATA_PATH: "/data" }, getFileSystemManager: () => fs },
     getApiBaseUrl: () => "https://app.test", getImSessionStamp: getSessionStamp,
     getCachedMyInfo: () => ({ userId: "alice" }), recordDiagnosticMeasurements: vi.fn(),
-    LocalMediaEntry, LocalMediaIndex, localMediaResourceKey, setTimeout: () => 1,
+    LocalMediaEntry: EntryClass, LocalMediaIndex, localMediaResourceKey, setTimeout: () => 1,
     LocalMediaGroup, LocalMediaSummary, mediaEntryUses, mediaUseMatches, summarizeLocalMedia,
   }, "APP-HARMONY");
   return { dir, indexPath, files, storage, fs, open };
 }
+
+it("persists metadata when native entry instances do not serialize their properties", async () => {
+  class NativeEntry extends LocalMediaEntry { toJSON() { return {}; } }
+  const h = recoveryHarness(null, {}, () => "session", NativeEntry);
+  const url = "/api/f/s3/photo.jpg";
+  const path = await h.open().resolveLocalMediaFile(url, "image", "group", async () => "/tmp/source");
+  expect(path).toContain("nuwax-cache-v1-");
+  expect(await h.open().lookupLocalMediaFile(url, "image", "group")).toBe(path);
+});
+
+it("recovers the known failed first Android index write without deleting unindexed files", async () => {
+  const h = recoveryHarness(null, { "nuwax-cache-v1-5-5.jpg": 100 });
+  const slot = (generation: number, payload: string) => {
+    let a = 1, b = 0;
+    for (const c of `2|${generation}|${payload}`) { a = (a + c.charCodeAt(0)) % 65521; b = (b + a) % 65521; }
+    return JSON.stringify({ version: 2, generation, payload, checksum: `${a}:${b}` });
+  };
+  h.storage.set(h.dir + "index-v2-a.json", slot(3, '{"entries":[{}]}'));
+  h.storage.set(h.dir + "index-v2-b.json", slot(2, '{"entries":[]}'));
+  const api = h.open();
+  const path = await api.resolveLocalMediaFile("/api/f/s3/new.jpg", "image", "g", async () => "/tmp/source");
+  expect(path).toContain("nuwax-cache-v1-");
+  expect(h.files.has(h.dir + "nuwax-cache-v1-5-5.jpg")).toBe(true);
+  expect(await h.open().lookupLocalMediaFile("/api/f/s3/new.jpg", "image", "g")).toBe(path);
+});
 
 it("counts a shared file once, detaches one conversation, and removes it only after the last reference", async () => {
   const h = recoveryHarness(JSON.stringify({ entries: [] }), {});

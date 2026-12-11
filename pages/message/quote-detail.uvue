@@ -30,21 +30,36 @@
         <text v-if="revoked" class="qd-revoked">{{ t("Mobile.Message.quoteRevoked") }}</text>
         <view v-else class="qd-card__body">
           <text v-if="bodyText.length > 0" class="qd-text">{{ bodyText }}</text>
-          <image
-            v-if="imageUrl.length > 0"
-            class="qd-image"
-            :src="imageUrl"
-            mode="widthFix"
-            @click="handleImageTap(imageUrl)"
-          />
-          <image
-            v-for="att in imageAtts"
-            :key="att.url"
-            class="qd-image"
-            :src="att.url"
-            mode="widthFix"
-            @click="handleImageTap(att.url)"
-          />
+          <!-- 图片：受保护 /api/f/ 地址 <image> 带不了 Bearer，onLoad 异步解析（App 两端
+               ak 直链优先，鸿蒙整段下载）回填后由 imageTick 驱动重渲（Android 不追踪 ref
+               数组内实例属性原地变更）；鸿蒙已挂节点换新 src 不重绘 → imgMountOk 闸门等
+               解析出本地地址再挂节点。点按时若仍是受保护原址，先现场解析再预览
+               （与合并转发详情页 mergeImgMountOk / handleImageTap 同款）。 -->
+          <!-- 点击挂在 wrap 上：描边叠层铺在图上，触点可能落在叠层，挂祖先保证必达 -->
+          <view v-if="imageUrl.length > 0" class="qd-image-wrap" @click="handleImageTap(imageUrl)">
+            <image
+              v-if="imgMountOk(imageUrl, imageTick)"
+              :key="imageSrcOf(imageUrl, imageTick)"
+              class="qd-image"
+              :src="imageSrcOf(imageUrl, imageTick)"
+              mode="widthFix"
+              @error="handleImageRenderError(imageUrl)"
+            />
+            <view v-else class="qd-image qd-image--pending" />
+            <view class="qd-image__outline" />
+          </view>
+          <view v-for="att in imageAtts" :key="att.url" class="qd-image-wrap" @click="handleImageTap(att.url)">
+            <image
+              v-if="imgMountOk(att.url, imageTick)"
+              :key="imageSrcOf(att.url, imageTick)"
+              class="qd-image"
+              :src="imageSrcOf(att.url, imageTick)"
+              mode="widthFix"
+              @error="handleImageRenderError(att.url)"
+            />
+            <view v-else class="qd-image qd-image--pending" />
+            <view class="qd-image__outline" />
+          </view>
           <!-- 文件附件：微信式文件卡片（左：名称两行 + 大小/下载状态；右：类型图标；点开进文件详情页） -->
           <view
             v-for="att in fileAtts"
@@ -93,16 +108,20 @@
   import { switchMainTab } from "@/utils/mainTabNavigation";
 
   import { ref } from "vue";
-  import { onLoad, onShow } from "@dcloudio/uni-app";
+  import { onLoad, onShow, onUnload } from "@dcloudio/uni-app";
   import { SUCCESS_CODE } from "@/constants/codes.constants";
+  import { EVENT_TYPE } from "@/constants/event.constants";
   import { apiImMsgDetail, IM_CHAT_JUMP_EVENT } from "@/servers/im";
+  import eventBus from "@/utils/eventBus";
   import type { RequestResponse } from "@/types/interfaces/request";
   import { apiResCode, apiResData } from "@/utils/apiResponse";
   import {
     extractFileNameFromUrl,
+    fetchAuthProtectedFileAkUrl,
     isAuthProtectedFileUrl,
+    releaseDisplayImageUrl,
   } from "@/utils/authProtectedFileUrl";
-  import { resolveDisplayImageUrl } from "@/utils/remoteSvgImage";
+  import { isRemoteSvgUrl, resolveDisplayImageUrl } from "@/utils/remoteSvgImage";
   import { handleExternalLinkInWebview } from "@/utils/system";
   import { emptyI18nParams, t as translateFn } from "@/utils/i18n";
   import { unescapeMarkdownEscapes } from "@/utils/markdown.uts";
@@ -141,6 +160,9 @@
   /** 下载状态重渲 tick：App-Android 模板方法调用不收集依赖（chat.uvue readInfoTick 先例），
    *  从文件详情页返回时（onShow）自增驱动「已下载/未下载」文案重估。 */
   const downloadTick = ref<number>(0);
+  /** WS 撤回帧已到标记：详情请求在途往返期间被撤回时，响应里的旧 msgStatus=1 不能把
+   *  已撤回态盖回未撤回（本页停留期间被对方/本人其它设备撤回即走这条链路）。 */
+  let revokedByPush = false;
 
   function readString(obj: UTSJSONObject, key: string): string {
     const raw = obj[key];
@@ -269,36 +291,195 @@
     });
   }
 
-  /**
-   * /api/f/ 受保护图片：<image> 带不了 Bearer（H5 会被 ORB 拦成 net::ERR_BLOCKED_BY_ORB），
-   * 带 Bearer 拉取换成本地可展示地址（H5 blob / App 临时文件）；普通地址原样保留。
-   */
-  function resolveProtectedImages(): void {
-    if (imageUrl.value.length > 0) {
-      const url = imageUrl.value;
-      resolveDisplayImageUrl(url, 420, 420)
-        .then((resolved: string) => {
-          if (resolved != url) {
-            imageUrl.value = resolved;
-          }
-        })
-        .catch((_e: any | null) => {
-          // 失败保留原地址：交给 <image> 兜底
-        });
+  // ===== 图片取址（受保护 /api/f/ 地址 onLoad 异步解析） =====
+  /** 图片显示边长 rpx（与 .qd-image 宽度对齐，喂给解析器出图）。 */
+  const QD_IMAGE_DISPLAY_RPX = 420;
+  /** 重渲刻度：解析回填后只改 Map，靠它驱动模板重算。★模板里必须以方法尾参直读
+   *  （App-Android 方法调用绑定不收集方法体内依赖，chat.uvue imageTick 同款）。 */
+  const imageTick = ref<number>(0);
+  /** 原始地址 → 已解析展示地址（重渲 / 点按预览免二次解析）。 */
+  const qdImgResolved = new Map<string, string>();
+  /** 在途解析去重（同地址并发共享同一次解析）。 */
+  const qdImgRequests = new Map<string, Promise<string>>();
+  /** ak 直链 → 原始受保护地址（ak 过期/该端不跟 302 时回落整段下载，聊天页 chatImageAkOrigins 同款）。 */
+  const qdImgAkOrigins = new Map<string, string>();
+  /** 已走过一次 ak 失败自愈的原始地址（每页至多一次，坏图不无限重试）。 */
+  const qdImgSelfHealed = new Set<string>();
+  /** 已解析出的独占展示地址（H5 blob），onUnload 统一释放。 */
+  const qdImgResolvedUrls: string[] = [];
+  let imgRefreshTimer = 0;
+  let pageDisposed = false;
+
+  // #ifdef APP-HARMONY
+  /** 鸿蒙受保护图解析尝试次数（退避 400ms×n，对齐聊天页 / 合并转发详情）。 */
+  const QD_IMAGE_MAX_ATTEMPTS = 3;
+  // #endif
+
+  /** 50ms 去抖重渲（多图并发解析回填合并成一次；Android 原地改值不触发渲染）。 */
+  function scheduleImageRefresh(): void {
+    if (imgRefreshTimer != 0) {
+      return;
     }
-    for (let i = 0; i < imageAtts.value.length; i++) {
-      const att = imageAtts.value[i];
-      const url = att.url;
-      resolveDisplayImageUrl(url, 420, 420)
-        .then((resolved: string) => {
-          if (resolved != url) {
-            att.url = resolved;
-          }
-        })
-        .catch((_e: any | null) => {
-          // 同上
-        });
+    imgRefreshTimer = setTimeout(() => {
+      imgRefreshTimer = 0;
+      if (pageDisposed) {
+        return;
+      }
+      imageTick.value = imageTick.value + 1;
+    }, 50);
+  }
+
+  /** 受保护图片取址：App 两端优先 ak 换 ?ak= 直链（<image> 自跟 302 到对象存储流式加载，
+   *  只花一次轻量 JSON 请求，免整段下载落盘）；鸿蒙 <image> 对 ak 直链静默失败一律跳过 ak，
+   *  走整段下载并退避重试；接口不可用或失败回落原整段下载（temp/blob）。SVG 例外仍走
+   *  resolveDisplayImageUrl 原管线。策略与聊天页 / 合并转发详情页逐条对齐。 */
+  async function resolveQdImageProtected(url: string, allowAk: boolean): Promise<string> {
+    let useAk = allowAk;
+    // #ifdef APP-HARMONY
+    useAk = false;
+    // #endif
+    if (useAk && isAuthProtectedFileUrl(url) && isRemoteSvgUrl(url) != true) {
+      try {
+        return await fetchAuthProtectedFileAkUrl(url);
+      } catch (_e) {
+        console.error(`[QuoteImg] ak 直链解析失败，回落整段下载 url=${url}`);
+      }
     }
+    // #ifdef APP-HARMONY
+    if (isAuthProtectedFileUrl(url)) {
+      // resolveDisplayImageUrl 失败回退原址（resolved == url 仅受保护地址有此语义）：
+      // 单发失败会让缩略图永久停在灰块，点按也预览不出，故退避重试
+      for (let attempt = 1; attempt <= QD_IMAGE_MAX_ATTEMPTS; attempt++) {
+        const resolved = await resolveDisplayImageUrl(url, QD_IMAGE_DISPLAY_RPX, QD_IMAGE_DISPLAY_RPX);
+        if (resolved != url) {
+          return resolved;
+        }
+        if (attempt < QD_IMAGE_MAX_ATTEMPTS) {
+          await new Promise<void>((resolve) => {
+            setTimeout((): void => {
+              resolve();
+            }, 400 * attempt);
+          });
+        }
+      }
+      return url;
+    }
+    // #endif
+    return await resolveDisplayImageUrl(url, QD_IMAGE_DISPLAY_RPX, QD_IMAGE_DISPLAY_RPX);
+  }
+
+  /** 图片解析（缓存 + 在途去重）：普通地址原样返回；受保护地址换可展示地址，失败回退原地址。 */
+  async function resolveQdImage(url: string, allowAk: boolean): Promise<string> {
+    if (url.length == 0) {
+      return url;
+    }
+    const cached = qdImgResolved.get(url);
+    if (cached != null) {
+      return cached;
+    }
+    const existing = qdImgRequests.get(url);
+    if (existing != null) {
+      return await existing;
+    }
+    const task = resolveQdImageProtected(url, allowAk);
+    qdImgRequests.set(url, task);
+    try {
+      const resolved = await task;
+      if (pageDisposed) {
+        releaseDisplayImageUrl(resolved);
+        return url;
+      }
+      qdImgResolved.set(url, resolved);
+      if (resolved != url) {
+        if (isAuthProtectedFileUrl(resolved)) {
+          // ak 直链仍属 /api/f/ 判定：登记原址供 @error 自愈回落整段下载
+          qdImgAkOrigins.set(resolved, url);
+        } else {
+          qdImgResolvedUrls.push(resolved);
+        }
+      }
+      return resolved;
+    } finally {
+      qdImgRequests.delete(url);
+    }
+  }
+
+  /** 单张图解析并在变化时触发重渲（失败保留原地址，交给 <image> / 点按兜底）。 */
+  function applyQdImage(url: string): void {
+    if (url.length == 0) {
+      return;
+    }
+    resolveQdImage(url, true)
+      .then((resolved: string): void => {
+        if (pageDisposed) {
+          return;
+        }
+        if (resolved.length > 0 && resolved != url) {
+          scheduleImageRefresh();
+        }
+      })
+      .catch((_e: any | null): void => {
+        // 静默：真实失败由 @error 落日志
+      });
+  }
+
+  /** 全量图片解析（正文大图 + 图片附件）。 */
+  function resolveQdImages(): void {
+    applyQdImage(imageUrl.value);
+    const atts = imageAtts.value;
+    for (let i = 0; i < atts.length; i++) {
+      applyQdImage(atts[i].url);
+    }
+  }
+
+  /** 模板取展示地址：已解析用解析值，否则原址。tick 只用于建立响应依赖。 */
+  function imageSrcOf(url: string, tick: number): string {
+    const resolved = qdImgResolved.get(url);
+    return resolved != null ? resolved : url;
+  }
+
+  /** <image> 挂载闸门：鸿蒙已挂节点换新 src 不重绘（[[harmony-avatar-load-refresh-loop]]），
+   *  受保护 /api/f/ 原址带不了 Bearer 必失败 → 解析出本地 temp 前不挂节点，回填后由
+   *  v-if 新建节点才出图（合并转发详情页 mergeImgMountOk / 聊天页 harmonyImgGateOk 同款）。 */
+  function imgMountOk(url: string, tick: number): boolean {
+    if (url.length == 0) {
+      return false;
+    }
+    // #ifdef APP-HARMONY
+    if (isAuthProtectedFileUrl(url)) {
+      // 只有解析出与原始地址不同的展示地址才挂节点（解析失败回退原址时不挂，留灰底占位）
+      const resolved = qdImgResolved.get(url);
+      return resolved != null && resolved != url;
+    }
+    // #endif
+    return true;
+  }
+
+  /** 图片渲染失败：ak 直链过期 / 该端不跟 302 时作废缓存，按原始受保护地址整段下载重来
+   *  一次（每张图每页至多一次）。原始受保护地址的首轮失败是常态（<image> 带不了 Bearer），
+   *  查不到 ak 原址映射即直接返回。 */
+  function handleImageRenderError(origin: string): void {
+    const src = imageSrcOf(origin, imageTick.value);
+    const akOrigin = qdImgAkOrigins.get(src);
+    if (akOrigin == null || qdImgSelfHealed.has(akOrigin)) {
+      return;
+    }
+    console.error(`[QuoteImg] 图片渲染失败 src=${src}`);
+    qdImgSelfHealed.add(akOrigin);
+    qdImgResolved.delete(akOrigin);
+    qdImgAkOrigins.delete(src);
+    resolveQdImage(akOrigin, false)
+      .then((resolved: string): void => {
+        if (pageDisposed) {
+          return;
+        }
+        if (resolved != akOrigin) {
+          scheduleImageRefresh();
+        }
+      })
+      .catch((_e: any | null): void => {
+        // 下载兜底也失败：维持原样（终态由日志可查）
+      });
   }
 
   // 「定位到聊天位置」直达用：详情行 seq（chat.uvue fetchJumpWindow 取 beforeSeq=seq+1 一页）
@@ -322,10 +503,10 @@
         if (dataObj != null) {
           senderName.value = readString(dataObj, "senderName");
           timeText.value = formatSendTime(readNumber(dataObj, "sendTime", 0));
-          revoked.value = readNumber(dataObj, "msgStatus", 1) == 2;
+          revoked.value = readNumber(dataObj, "msgStatus", 1) == 2 || revokedByPush;
           jumpSeqNum = readNumber(dataObj, "seq", 0);
           parseBody(readString(dataObj, "msgType"), dataObj["body"]);
-          resolveProtectedImages();
+          resolveQdImages();
         }
         loading.value = false;
       })
@@ -341,9 +522,28 @@
     }
   }
 
-  function handleImageTap(url: string): void {
-    if (url.length == 0) {
+  /** 图片点按：仍是未解析的受保护原址时先现场解析出可展示地址再预览——previewImage
+   *  带不了 Bearer，直接喂 /api/f/ 必打不开（合并转发详情页 handleImageTap 同款）。 */
+  async function handleImageTap(origin: string): Promise<void> {
+    if (origin.length == 0) {
       return;
+    }
+    let url = imageSrcOf(origin, imageTick.value);
+    if (isAuthProtectedFileUrl(url) && qdImgAkOrigins.has(url) != true) {
+      try {
+        url = await resolveQdImage(origin, true);
+      } catch (_e) {
+        url = origin;
+      }
+      if (pageDisposed) {
+        return;
+      }
+      // ak 直链仍属 /api/f/ 形态但已带临时签名，可预览；解析后仍为原始受保护地址才判失败
+      if (isAuthProtectedFileUrl(url) && qdImgAkOrigins.has(url) != true) {
+        uni.showToast({ title: t("Mobile.Message.loadFailed"), icon: "none" });
+        return;
+      }
+      scheduleImageRefresh();
     }
     uni.previewImage({ urls: [url], current: url });
   }
@@ -384,6 +584,29 @@
     uni.navigateBack({ delta: 1 });
   }
 
+  /** MSG_REVOKE：本页正在展示的消息被撤回时立即切「已撤回」态。
+   *  此前本页只在 onLoad 取一次详情，停留期间被撤回不会刷新（要退出重进才看到）。 */
+  function handleImMessageRevoked(payload: any): void {
+    if (payload == null) {
+      return;
+    }
+    const obj = payload as UTSJSONObject;
+    const frameConvId = readString(obj, "convId");
+    const frameMsgId = readString(obj, "msgId");
+    if (frameConvId.length == 0 || frameConvId != convId.value) {
+      return;
+    }
+    if (frameMsgId.length == 0 || frameMsgId != msgId.value) {
+      return;
+    }
+    revokedByPush = true;
+    revoked.value = true;
+  }
+
+  // ★App-Android(UTS→Kotlin) 裸函数引用传 eventBus.on 绑不上回调（message-content 先例），
+  // 必须箭头包装；on/off 须同一引用，故存为具名 const。
+  const onImMessageRevoked = (payload: any): void => { handleImMessageRevoked(payload); };
+
   onLoad((options: any) => {
     const optionsObj = options != null ? (options as UTSJSONObject) : null;
     const readOpt = (key: string): string => {
@@ -395,7 +618,25 @@
     };
     convId.value = readOpt("convId");
     msgId.value = readOpt("msgId");
+    eventBus.on(`${EVENT_TYPE.ImMessageRevoked}`, onImMessageRevoked);
     loadDetail();
+  });
+
+  /** 页面销毁：退订撤回帧，停掉在途重渲计时器，释放 H5 blob 展示地址（App 临时路径无需处理）。 */
+  onUnload((): void => {
+    eventBus.off(`${EVENT_TYPE.ImMessageRevoked}`, onImMessageRevoked);
+    pageDisposed = true;
+    if (imgRefreshTimer != 0) {
+      clearTimeout(imgRefreshTimer);
+      imgRefreshTimer = 0;
+    }
+    for (let i = 0; i < qdImgResolvedUrls.length; i++) {
+      releaseDisplayImageUrl(qdImgResolvedUrls[i]);
+    }
+    qdImgResolvedUrls.length = 0;
+    qdImgResolved.clear();
+    qdImgRequests.clear();
+    qdImgAkOrigins.clear();
   });
 </script>
 
@@ -532,9 +773,39 @@
     word-break: break-all;
   }
 
+  .qd-image-wrap {
+    margin-top: 16rpx;
+    /* 描边叠层定位基准（不改变原有尺寸/间距）；flex 消掉 inline 基线间隙，
+       保证 wrap 高度严格等于图片高度，描边上下贴合 */
+    position: relative;
+    display: flex;
+    flex-direction: column;
+  }
+
+  /* 图片细描边：绝对定位铺满图片同款外框，只画 1px 浅色线，不参与布局
+     （widthFix 图高度随图变化时描边自动贴合）。不用 0.5px——iOS 取整为 0 会整边消失。 */
+  .qd-image__outline {
+    position: absolute;
+    top: 0;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    border: 1px solid rgba(20, 20, 22, 0.1);
+    border-radius: 12rpx;
+    /* 纯装饰层不参与命中（平台不支持时点击由 wrap 兜住） */
+    pointer-events: none;
+  }
+
   .qd-image {
     width: 420rpx;
-    margin-top: 16rpx;
+    border-radius: 12rpx;
+    background-color: #f3f1fb;
+  }
+
+  /* 解析中的占位（鸿蒙受保护原址不挂 <image>）：固定高度撑出可点热区，回填后换真图 */
+  .qd-image--pending {
+    width: 420rpx;
+    height: 240rpx;
     border-radius: 12rpx;
     background-color: #f3f1fb;
   }

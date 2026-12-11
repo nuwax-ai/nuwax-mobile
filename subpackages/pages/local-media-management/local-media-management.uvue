@@ -1,0 +1,277 @@
+<template>
+  <view class="storage-page">
+    <custom-nav-bar :title="t(detailOpen ? 'Mobile.Storage.manage' : 'Mobile.Storage.title')" :has-safety-zone="true">
+      <template v-slot:left>
+        <view class="back-button" @tap="goBack()">
+          <svg-icon name="icon-a-Chevronleft" size="22" unit="px" />
+        </view>
+      </template>
+    </custom-nav-bar>
+
+    <scroll-view class="storage-scroll" direction="vertical" :show-scrollbar="false">
+      <view v-if="!detailOpen" class="overview">
+        <text class="summary-label">{{ t('Mobile.Storage.used') }}</text>
+        <text class="summary-size">{{ formatBytes(summary.totalBytes) }}</text>
+        <text class="summary-detail">{{ countText(summary.totalCount) }}</text>
+        <text v-if="!summary.available" class="overview-error">{{ t('Mobile.Storage.unavailable') }}</text>
+        <view class="summary-card">
+          <view class="card-heading">
+            <view class="card-main">
+              <view class="card-title-row">
+                <view class="card-icon"><svg-icon name="icon-Folder" size="17" unit="px" color="#6254f5" /></view>
+                <text class="card-title">{{ t('Mobile.Storage.cache') }}</text>
+              </view>
+              <text class="card-size">{{ formatBytes(summary.totalBytes) }}</text>
+            </view>
+            <view v-if="summary.available && summary.totalCount > 0" class="clear-all" @tap="confirmClear('*', '*')">
+              <text class="clear-all-text">{{ t('Mobile.Storage.clear') }}</text>
+            </view>
+          </view>
+          <text class="summary-note">{{ t('Mobile.Storage.description') }}</text>
+          <view class="manage-link" @tap="detailOpen = true">
+            <view class="manage-label"><svg-icon name="icon-a-Filetext" size="16" unit="px" color="#737986" /><text class="manage-link-text">{{ t('Mobile.Storage.manage') }}</text></view>
+            <svg-icon name="icon-a-Chevronright" size="16" unit="px" color="#a1a5ad" />
+          </view>
+        </view>
+      </view>
+
+      <view v-else>
+      <view class="section-heading">
+        <text class="section-title">{{ t('Mobile.Storage.byType') }}</text>
+        <text class="section-caption">{{ t('Mobile.Storage.filterHint') }}</text>
+      </view>
+      <scroll-view class="type-scroll" direction="horizontal" :show-scrollbar="false">
+        <view class="type-list">
+          <view v-for="filter in filters" :key="filter" class="type-chip"
+            :class="{ 'type-chip--active': selectedKind == filter }" @tap="selectKind(filter)">
+            <svg-icon v-if="filter != '*'" :name="kindIcon(filter)" size="14" unit="px" :color="selectedKind == filter ? '#ffffff' : '#626979'" />
+            <text class="type-chip-text" :class="{ 'type-chip-text--active': selectedKind == filter }">{{ kindLabel(filter) }}</text>
+          </view>
+        </view>
+      </scroll-view>
+
+      <view class="section-heading group-heading">
+        <text class="section-title">{{ t('Mobile.Storage.byConversation') }}</text>
+        <view v-if="selectedKind != '*' && visibleGroups.length > 0" @tap="confirmClear(selectedKind, '*')">
+          <text class="section-action">{{ t('Mobile.Storage.clearType') }}</text>
+        </view>
+      </view>
+      <text v-if="!summary.available" class="empty-text">{{ t('Mobile.Storage.unavailable') }}</text>
+      <text v-else-if="visibleGroups.length == 0" class="empty-text">{{ t('Mobile.Storage.empty') }}</text>
+      <view v-else class="group-list">
+        <view v-for="group in pageGroups" :key="group.kind + '|' + group.conversation" class="group-row">
+          <view class="group-icon"><svg-icon :name="kindIcon(group.kind)" size="19" unit="px" color="#6254f5" /></view>
+          <view class="group-main">
+            <text class="group-name">{{ conversationName(group.conversation) }}</text>
+            <text class="group-meta">{{ kindLabel(group.kind) }} · {{ countText(group.count) }}</text>
+          </view>
+          <view class="group-end">
+            <text class="group-size">{{ formatBytes(group.bytes) }}</text>
+            <view class="group-clear" @tap="confirmClear(group.kind, group.conversation)">
+              <text class="group-clear-text">{{ t('Mobile.Storage.clear') }}</text>
+            </view>
+          </view>
+        </view>
+      </view>
+      <view v-if="visibleGroups.length > pageSize" class="pagination">
+        <text class="page-action" :class="{ 'page-disabled': page == 0 }" @tap="previousPage()">{{ t('Mobile.Storage.previous') }}</text>
+        <text class="page-number">{{ page + 1 }} / {{ pageCount }}</text>
+        <text class="page-action" :class="{ 'page-disabled': page + 1 >= pageCount }" @tap="nextPage()">{{ t('Mobile.Storage.next') }}</text>
+      </view>
+      <text v-if="visibleGroups.length > 0" class="shared-note">{{ t('Mobile.Storage.sharedHint') }}</text>
+      </view>
+      <view class="bottom-space"></view>
+    </scroll-view>
+  </view>
+</template>
+
+<script setup lang="uts">
+  import { computed, ref } from "vue";
+  import { onBackPress, onShow } from "@dcloudio/uni-app";
+  import { jumpNavigateBack } from "@/utils/common";
+  import { emptyI18nParams, t as translate, toI18nParams } from "@/utils/i18n";
+  import { readImConvCache } from "@/utils/im/imListCache";
+  import { getImSessionStamp } from "@/utils/im/imSessionScope";
+  import { apiImConversations } from "@/servers/im";
+  import { apiResCode, apiResData } from "@/utils/apiResponse";
+  import { SUCCESS_CODE } from "@/constants/codes.constants";
+  import { clearLocalMedia, getLocalMediaSummary } from "@/utils/im/localMediaCache";
+  import { LocalMediaGroup, LocalMediaSummary } from "@/utils/im/localMediaManagement";
+
+  const t = (key: string): string => translate(key, emptyI18nParams(), "");
+  const summary = ref<LocalMediaSummary>(new LocalMediaSummary());
+  const selectedKind = ref<string>("*");
+  const detailOpen = ref<boolean>(false);
+  const page = ref<number>(0);
+  const pageSize = 40;
+  const filters: string[] = ["*", "image", "avatar", "video", "audio", "file"];
+  const names = ref<Map<string, string>>(new Map<string, string>());
+  const visibleGroups = computed<LocalMediaGroup[]>((): LocalMediaGroup[] =>
+    summary.value.groups.filter((group: LocalMediaGroup): boolean => selectedKind.value == "*" || group.kind == selectedKind.value));
+  const pageCount = computed<number>((): number => Math.max(1, Math.ceil(visibleGroups.value.length / pageSize)));
+  const pageGroups = computed<LocalMediaGroup[]>((): LocalMediaGroup[] => visibleGroups.value.slice(page.value * pageSize, (page.value + 1) * pageSize));
+
+  function goBack(): void { if (detailOpen.value) detailOpen.value = false; else jumpNavigateBack(); }
+  function selectKind(kind: string): void { selectedKind.value = kind; page.value = 0; }
+  function previousPage(): void { if (page.value > 0) page.value--; }
+  function nextPage(): void { if (page.value + 1 < pageCount.value) page.value++; }
+
+  function kindLabel(kind: string): string {
+    if (kind == "*") return t("Mobile.Storage.allTypes");
+    if (kind == "image") return t("Mobile.Storage.image");
+    if (kind == "avatar") return t("Mobile.Storage.avatar");
+    if (kind == "video") return t("Mobile.Storage.video");
+    if (kind == "audio") return t("Mobile.Storage.audio");
+    return t("Mobile.Storage.file");
+  }
+
+  function kindIcon(kind: string): string {
+    if (kind == "image") return "icon-Image";
+    if (kind == "avatar") return "icon-User";
+    if (kind == "video") return "icon-VideoCamera";
+    if (kind == "audio") return "icon-Mic";
+    return "icon-a-Filetext";
+  }
+
+  function formatBytes(bytes: number): string {
+    if (bytes < 1024) return `${bytes} B`;
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+    if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+    return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  }
+
+  function countText(count: number): string {
+    const params = new Map<string, string | number>();
+    params.set("count", count);
+    return translate("Mobile.Storage.fileCount", toI18nParams(params), "");
+  }
+
+  function conversationName(id: string): string {
+    if (id.length == 0) return t("Mobile.Storage.unassigned");
+    const name = names.value.get(id);
+    if (name != null && name.length > 0) return name;
+    return `${t("Mobile.Storage.conversation")} · ${id.substring(Math.max(0, id.length - 6))}`;
+  }
+
+  function addNames(records: UTSJSONObject[], target: Map<string, string>): void {
+    for (let i = 0; i < records.length; i++) {
+      const row = records[i];
+      const id = row["convId"] != null ? `${row["convId"]}` : "";
+      const type = row["convType"] != null ? `${row["convType"]}` : "";
+      const primary = type == "1" ? row["peerName"] : row["name"];
+      const fallback = type == "1" ? row["name"] : row["peerName"];
+      const name = primary != null && `${primary}`.length > 0 ? `${primary}` : fallback != null ? `${fallback}` : "";
+      if (id.length > 0 && name.length > 0) target.set(id, name);
+    }
+  }
+
+  async function loadNames(): Promise<void> {
+    const stamp = getImSessionStamp();
+    const result = new Map<string, string>();
+    const cached = readImConvCache();
+    if (cached != null) addNames(cached.records, result);
+    names.value = result;
+    const needed = new Set<string>();
+    for (let i = 0; i < summary.value.groups.length; i++) {
+      const id = summary.value.groups[i].conversation;
+      if (id.length > 0 && !result.has(id)) needed.add(id);
+    }
+    let cursor = "";
+    for (let page = 0; page < 20 && needed.size > 0; page++) {
+      try {
+        const response = await apiImConversations(cursor, 50);
+        if (stamp != getImSessionStamp() || apiResCode(response) != SUCCESS_CODE) return;
+        const data = apiResData<any>(response) as UTSJSONObject | null;
+        if (data == null || data["records"] == null) return;
+        addNames(data["records"] as UTSJSONObject[], result);
+        const outstanding: string[] = [];
+        needed.forEach((id: string): void => { if (!result.has(id)) outstanding.push(id); });
+        needed.clear();
+        for (let i = 0; i < outstanding.length; i++) needed.add(outstanding[i]);
+        names.value = new Map<string, string>(result);
+        const next = data["nextCursor"] != null ? `${data["nextCursor"]}` : "";
+        if (next.length == 0 || next == cursor) return;
+        cursor = next;
+      } catch (_error) { return; }
+    }
+  }
+
+  function refresh(): void { summary.value = getLocalMediaSummary(); if (page.value >= pageCount.value) page.value = pageCount.value - 1; }
+
+  function confirmClear(kind: string, conversation: string): void {
+    const stamp = getImSessionStamp();
+    const key = kind == "*" && conversation == "*" ? "Mobile.Storage.confirmAll" : "Mobile.Storage.confirmSelection";
+    uni.showModal({
+      title: t("Mobile.Storage.clear"), content: t(key),
+      confirmText: t("Mobile.Storage.clear"), cancelText: t("Mobile.Common.cancel"), confirmColor: "#c32942",
+      success: (result: ShowModalSuccess): void => {
+        if (!result.confirm) return;
+        if (stamp != getImSessionStamp()) { refresh(); return; }
+        const status = clearLocalMedia(kind, conversation);
+        refresh();
+        const message = status == 0 ? "Mobile.Storage.cleared" : status == 2 ? "Mobile.Storage.busy" :
+          status == 3 ? "Mobile.Storage.partial" : "Mobile.Storage.unavailable";
+        uni.showToast({ title: t(message), icon: "none" });
+      },
+    });
+  }
+
+  onBackPress((_options: OnBackPressOptions): boolean => {
+    if (!detailOpen.value) return false;
+    detailOpen.value = false;
+    return true;
+  });
+  onShow((): void => { refresh(); loadNames(); });
+</script>
+
+<style scoped lang="scss">
+  .storage-page { flex: 1; display: flex; flex-direction: column; background-color: #f7f7f7; }
+  .back-button { width: 32px; height: 32px; align-items: center; justify-content: center; }
+  .storage-scroll { flex: 1; }
+  .overview { padding: 32px 16px 0; }
+  .summary-card { margin-top: 28px; padding: 20px 18px; background-color: #ffffff; border-radius: 10px; }
+  .summary-label { margin-left: 8px; font-size: 15px; color: #282d3b; }
+  .summary-size { margin: 8px 0 0 8px; font-size: 38px; font-weight: 700; color: #202433; }
+  .summary-detail { margin: 3px 0 0 8px; font-size: 13px; color: #737986; }
+  .overview-error { margin: 12px 0 0 8px; color: #b83742; font-size: 13px; }
+  .card-heading { flex-direction: row; align-items: flex-start; justify-content: space-between; }
+  .card-main { flex: 1; }
+  .card-title-row { flex-direction: row; align-items: center; }
+  .card-icon { width: 32px; height: 32px; margin-right: 10px; border-radius: 9px; align-items: center; justify-content: center; background-color: #f1efff; }
+  .card-title { font-size: 16px; color: #282d3b; }
+  .card-size { margin-top: 8px; font-size: 25px; font-weight: 700; color: #202433; }
+  .summary-note { margin-top: 14px; font-size: 12px; line-height: 19px; color: #858b98; }
+  .clear-all { padding: 9px 18px; border-radius: 7px; background-color: #6254f5; }
+  .clear-all-text { font-size: 14px; font-weight: 600; color: #ffffff; }
+  .manage-link { margin-top: 20px; padding-top: 16px; border-top-width: 1px; border-top-color: #f0f1f4; flex-direction: row; align-items: center; justify-content: space-between; }
+  .manage-label { flex-direction: row; align-items: center; }
+  .manage-link-text { margin-left: 9px; font-size: 14px; color: #454c5b; }
+  .section-heading { margin: 26px 18px 12px; flex-direction: row; align-items: center; justify-content: space-between; }
+  .section-title { font-size: 16px; font-weight: 600; color: #282d3b; }
+  .section-caption { font-size: 12px; color: #999eaa; }
+  .section-action { font-size: 13px; color: #b83742; }
+  .type-scroll { width: 100%; }
+  .type-list { flex-direction: row; padding: 0 16px; }
+  .type-chip { margin-right: 8px; padding: 8px 14px; background-color: #ffffff; border-radius: 20px; flex-direction: row; align-items: center; }
+  .type-chip--active { background-color: #252a39; }
+  .type-chip-text { margin-left: 4px; font-size: 13px; color: #626979; }
+  .type-chip-text--active { color: #ffffff; }
+  .group-heading { margin-top: 24px; }
+  .group-list { margin: 0 16px; background-color: #ffffff; border-radius: 14px; }
+  .group-row { min-height: 72px; padding: 14px; flex-direction: row; align-items: center; border-bottom-width: 1px; border-bottom-color: #f3f3f5; }
+  .group-icon { width: 40px; height: 40px; border-radius: 10px; align-items: center; justify-content: center; background-color: #f1efff; }
+  .group-main { flex: 1; margin-left: 12px; }
+  .group-name { font-size: 14px; color: #262b39; lines: 1; text-overflow: ellipsis; }
+  .group-meta { margin-top: 5px; font-size: 12px; color: #9298a4; }
+  .group-end { align-items: flex-end; margin-left: 8px; }
+  .group-size { font-size: 13px; font-weight: 600; color: #454c5b; }
+  .group-clear { margin-top: 5px; padding: 3px 0 3px 10px; }
+  .group-clear-text { font-size: 12px; color: #b83742; }
+  .empty-text { margin: 22px 20px; color: #9399a6; font-size: 13px; }
+  .shared-note { margin: 14px 20px 0; font-size: 12px; line-height: 19px; color: #9298a4; }
+  .pagination { margin: 18px 22px 0; flex-direction: row; align-items: center; justify-content: space-between; }
+  .page-action { font-size: 13px; color: #6254f5; }
+  .page-disabled { color: #c5c7cc; }
+  .page-number { font-size: 12px; color: #9298a4; }
+  .bottom-space { height: 32px; }
+</style>

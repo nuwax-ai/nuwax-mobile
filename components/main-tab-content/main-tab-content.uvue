@@ -61,6 +61,7 @@
       </view>
       <!-- #ifndef H5 -->
       <!-- 录音层盖在消息页上滑入滑出，消息列表和底栏不跟轨道平移。
+           点击麦克风或确认右滑后才挂载，切换 Tab 时无需反复创建波形节点。
            跟手和松手都不绑 :style，由 paintVoiceCover 直接写原生 transform，避免每帧重排整页。 -->
       <view
         v-if="partnerVoiceAlive"
@@ -134,6 +135,8 @@
   import AppDevContent from "@/pages/app-dev/app-dev-content.uvue";
   import MineContent from "@/pages/mine/mine-content.uvue";
   import { mainTabActivePath, mainTabEdition, mainTabPageVisible, setMainTabEdition, stageTaskChatHostActive, syncMainTabLocation, visibleMainTabPaths } from "@/utils/mainTabNavigation";
+  import { createImWorkSampler } from "@/utils/diagnostics/imWork";
+  import { chatWarmupBlocked } from "@/utils/im/chatFlushPressure";
   // #ifdef APP
   import { recordDiagnosticTabShow } from "@/utils/diagnostics/index";
   // #endif
@@ -172,7 +175,6 @@
     partnerVoiceOffset,
     partnerVoiceOpen,
     partnerVoicePaint,
-    partnerVoiceRecordEnabled,
     partnerVoiceSettleMs,
     partnerVoiceSettling,
     partnerVoiceSnapless,
@@ -502,6 +504,8 @@
   const pullChatRef = ref<any | null>(null);
 
   let pullChatUrl = "";
+  const samplePullChatPrepare = createImWorkSampler("/pages/tab-shell/tab-shell", "pull_chat_prepare");
+  const samplePullChatReuse = createImWorkSampler("/pages/tab-shell/tab-shell", "pull_chat_reuse");
   let pullChatOptions: UTSJSONObject | null = null;
   let pullChatShown = false;
   let stageAnimating = false;
@@ -905,6 +909,33 @@
     if (durationMs <= 0) scheduleClearShellTransform();
   }
 
+  function unloadPreparedChat(): void {
+    if (pullChatInitTimer != 0) clearTimeout(pullChatInitTimer);
+    if (pullChatLayoutTimer != 0) clearTimeout(pullChatLayoutTimer);
+    pullChatInitTimer = 0;
+    pullChatLayoutTimer = 0;
+    // #ifdef APP-ANDROID
+    pullChatLayoutPending = false;
+    // #endif
+    const proxy = pullChatRef.value as ComponentPublicInstance | null;
+    if (proxy != null) {
+      hidePreparedChat();
+      proxy.$callMethod("onPageUnload");
+    }
+    pullChatShown = false;
+  }
+
+  function releasePausedPullChat(): void {
+    if (!chatWarmupBlocked.value || !pullChatPrepared.value || pullChatActive.value ||
+        stageAnimating || pullGestureActive || closeGestureActive) return;
+    unloadPreparedChat();
+    pullChatPrepared.value = false;
+    pullChatOptions = null;
+    stageChatEl = null;
+  }
+
+  watch((): boolean => chatWarmupBlocked.value, (): void => { releasePausedPullChat(); });
+
   function resetPullStage(animated: boolean): void {
     clearStageAnimationTimer();
     stageAnimating = animated;
@@ -956,9 +987,11 @@
         // #ifndef APP-HARMONY
         clearShellTransform();
         // #endif
+        releasePausedPullChat();
       }, STAGE_DURATION_MS);
     } else {
       stageAnimating = false;
+      releasePausedPullChat();
     }
   }
 
@@ -1021,7 +1054,12 @@
   }
 
   function handlePullGestureStart(): void {
-    if (!pullChatPrepared.value || pullChatActive.value || stageAnimating || activeIndex.value != 0) return;
+    if (pullChatActive.value || stageAnimating || activeIndex.value != 0) return;
+    if (!pullChatPrepared.value) {
+      pullGestureActive = pullChatUrl.length > 0;
+      pullReachedTrigger = false;
+      return;
+    }
     // #ifdef APP-ANDROID
     if (pullChatLayoutPending && pullChatLayoutTimer == 0) {
       pullChatLayoutPending = false;
@@ -1047,6 +1085,10 @@
 
   function handlePullGestureMove(distance: number): void {
     if (!pullGestureActive || stageAnimating) return;
+    if (!pullChatPrepared.value) {
+      if (distance >= PULL_TRIGGER_PX) pullReachedTrigger = true;
+      return;
+    }
     applyPullFrame(distance);
   }
 
@@ -1059,6 +1101,11 @@
       distance >= PULL_TRIGGER_PX ||
       (distance >= PULL_FAST_MIN_PX && velocity >= PULL_FAST_VELOCITY)
     );
+    if (!pullChatPrepared.value) {
+      pullGestureActive = false;
+      if (shouldCommit) uni.navigateTo({ url: pullChatUrl.replace(/&pullEntry=1$/, "") });
+      return;
+    }
     if (shouldCommit) {
       firePullHaptic();
       commitPullStage();
@@ -1069,6 +1116,10 @@
 
   function handlePullGestureCancel(): void {
     if (!pullGestureActive || stageAnimating) return;
+    if (!pullChatPrepared.value) {
+      pullGestureActive = false;
+      return;
+    }
     resetPullStage(true);
   }
 
@@ -1573,8 +1624,8 @@
       peerSubject: chatUrlParam(url, "peerSubject"),
       agentId: chatUrlParam(url, "agentId"),
       peerId: chatUrlParam(url, "peerId"),
-      guidePrompt: chatUrlParam(url, "guidePrompt"),
       pullEntry: "1",
+      pullGeneration: (pullChatKey.value + 1).toString(),
     };
   }
 
@@ -1618,27 +1669,20 @@
     // #endif
   }
 
-  function unloadPreparedChat(): void {
-    if (pullChatInitTimer != 0) clearTimeout(pullChatInitTimer);
-    if (pullChatLayoutTimer != 0) clearTimeout(pullChatLayoutTimer);
-    pullChatInitTimer = 0;
-    pullChatLayoutTimer = 0;
-    // #ifdef APP-ANDROID
-    pullChatLayoutPending = false;
-    // #endif
-    const proxy = pullChatRef.value as ComponentPublicInstance | null;
-    if (proxy != null) {
-      hidePreparedChat();
-      proxy.$callMethod("onPageUnload");
-    }
-    pullChatShown = false;
-  }
-
   function preparePullChat(url: string): void {
-    if (url.length == 0 || url == pullChatUrl) return;
+    if (url.length == 0) return;
+    if (chatWarmupBlocked.value) {
+      pullChatUrl = url;
+      return;
+    }
+    if (url == pullChatUrl && pullChatPrepared.value) {
+      samplePullChatReuse("reuse", 0, pullChatKey.value, 0);
+      return;
+    }
     // 当前会话正在展开或已经展示时，不允许接口晚回包重建背层组件。
     // 目标配置变化留到回到伙伴页后再应用，避免 active 被重置导致瞬间闪回列表。
     if (stageAnimating || pullGestureActive || pullChatActive.value || closeGestureActive) return;
+    samplePullChatPrepare(pullChatPrepared.value ? "replace" : "create", 0, pullChatKey.value + 1, 0);
     if (pullChatPrepared.value) unloadPreparedChat();
     pullChatUrl = url;
     pullChatOptions = makePullChatOptions(url);
@@ -1651,24 +1695,12 @@
     nextTick((): void => { initPreparedChat(key, 0); });
   }
 
-  function warmPartnerVoiceSurface(): void {
-    if (partnerVoiceRecordEnabled != true) {
-      return;
-    }
-    if (!mainTabPageVisible.value || mainTabActivePath.value != "/pages/message/message") {
-      return;
-    }
-    partnerVoiceAlive.value = true;
-  }
-
   watch((): string => mainTabActivePath.value, (path: string) => {
     // 覆盖底栏点击之外的程序化切换、登录回跳和 tab-shell?tab=... 冷启动直达。
     if (path == "/pages/union-record/union-record") unionRecordVisited.value = true;
     if (path == "/pages/discover/discover") pullTaskPrepared.value = true;
     if (path != "/pages/message/message") {
       dismissPartnerVoiceDrawer();
-    } else {
-      warmPartnerVoiceSurface();
     }
     if (mainTabPageVisible.value) syncMainTabLocation();
     // #ifdef APP
@@ -1710,7 +1742,6 @@
     }
     // #endif
     if (contentReady) promptProfileSetup();
-    warmPartnerVoiceSurface();
   }
 
   function readyContent(): void {

@@ -1,0 +1,497 @@
+import { expect, it, vi } from "vitest";
+import { LocalMediaEntry, LocalMediaIndex, localMediaResourceKey } from "../../utils/im/localMediaIndex.uts";
+import { loadUtsClass } from "./runtimeHarness";
+import { LocalMediaGroup, LocalMediaSummary, mediaEntryUses, mediaUseMatches, summarizeLocalMedia } from "../../utils/im/localMediaManagement.uts";
+
+it.each(["APP-HARMONY", "APP-ANDROID", "APP-IOS"])("shares completed media across views, and isolates accounts on %s", async (platform) => {
+  let account = "alice";
+  const files = new Map<string, number>([["/tmp/image.jpg", 1234]]);
+  const storage = new Map<string, string>();
+  const fs = {
+    accessSync: (path: string) => { if (path.endsWith("index-v1.json") && !storage.has(path)) throw new Error("missing"); }, mkdirSync: () => {},
+    readFileSync: (path: string) => storage.get(path) ?? "",
+    writeFileSync: (path: string, value: string) => storage.set(path, value),
+    renameSync: (from: string, to: string) => { storage.set(to, storage.get(from)!); storage.delete(from); },
+    readdirSync: () => [...files.keys(), ...storage.keys()].filter((path) => path.startsWith("/data/nuwax-media/")).map((path) => path.split("/").pop()!),
+    statSync: (path: string) => { if (!files.has(path)) throw new Error("missing"); return [{ stats: { size: files.get(path) } }]; },
+    unlinkSync: (path: string) => { if (!files.delete(path)) throw new Error("missing"); },
+    stat: ({ path, success, fail }: any) => files.has(path) ? success({ stats: [{ stats: { size: files.get(path) } }] }) : fail({}),
+    copyFile: ({ srcPath, destPath, success }: any) => { files.set(destPath, files.get(srcPath)!); success({}); },
+    unlink: ({ filePath }: any) => files.delete(filePath),
+  };
+  const api = loadUtsClass("utils/im/localMediaCache.uts", "({ resolveLocalMediaFile, lookupLocalMediaFile, getLocalMediaSummary, clearLocalMedia })", {
+    uni: { env: { USER_DATA_PATH: "/data" }, getFileSystemManager: () => fs },
+    getApiBaseUrl: () => "https://app.test", getImSessionStamp: () => account,
+    getCachedMyInfo: () => ({ userId: account }), recordDiagnosticMeasurements: vi.fn(),
+    LocalMediaEntry, LocalMediaIndex, localMediaResourceKey, setTimeout: () => 1,
+    LocalMediaGroup, LocalMediaSummary, mediaEntryUses, mediaUseMatches, summarizeLocalMedia,
+  }, platform);
+  const fetch = vi.fn(async () => "/tmp/image.jpg");
+  const url = "/api/f/s3/b/a.jpg?ak=old&w=192";
+  const [a, b] = await Promise.all([
+    api.resolveLocalMediaFile(url, "avatar", "group-a", fetch),
+    api.resolveLocalMediaFile(url, "avatar", "group-b", fetch),
+  ]);
+  expect(a).toBe(b);
+  expect(a).toMatch(/^\/data\/nuwax-media\//);
+  expect(fetch).toHaveBeenCalledTimes(1);
+  expect(await api.lookupLocalMediaFile("/api/f/s3/b/a.jpg?w=192&ak=new", "image", "group-c")).toBe(a);
+  const index = latestEntries(storage, "/data/nuwax-media/");
+  expect(index.entries[0].uses.sort()).toEqual(["avatar|group-a", "avatar|group-b", "image|group-c"]);
+  expect(JSON.stringify(index)).not.toContain("ak=old");
+  account = "bob";
+  expect(await api.lookupLocalMediaFile(url, "avatar", "group-a")).toBe("");
+  expect(await api.resolveLocalMediaFile(url, "avatar", "group-a", fetch)).not.toBe(a);
+  expect(fetch).toHaveBeenCalledTimes(2);
+  expect(api.getLocalMediaSummary().totalCount).toBe(1);
+  expect(api.clearLocalMedia("*", "*")).toBe(0);
+  expect(files.has(a)).toBe(true);
+  account = "alice";
+  expect(api.getLocalMediaSummary().totalCount).toBe(1);
+  expect(await api.lookupLocalMediaFile(url, "avatar", "group-a")).toBe(a);
+});
+
+it("caches a file larger than the former per-file limit", async () => {
+  const h = recoveryHarness(JSON.stringify({ entries: [] }), {});
+  h.files.set("/tmp/source", 65 * 1024 * 1024);
+  const api = h.open();
+  const path = await api.resolveLocalMediaFile("/api/f/s3/b/large.mp4", "video", "g", async () => "/tmp/source");
+  expect(path).toContain("nuwax-cache-v1-");
+  expect(h.files.get(path)).toBe(65 * 1024 * 1024);
+  expect(await h.open().lookupLocalMediaFile("/api/f/s3/b/large.mp4", "video", "g")).toBe(path);
+});
+
+function latestEntries(storage: Map<string, string>, dir: string) {
+  const slots = [storage.get(dir + "index-v2-a.json"), storage.get(dir + "index-v2-b.json")]
+    .filter((raw): raw is string => raw != null).map((raw) => JSON.parse(raw));
+  slots.sort((a, b) => b.generation - a.generation);
+  return JSON.parse(slots[0].payload);
+}
+
+function recoveryHarness(initialIndex: string | null, initialFiles: Record<string, number>, getSessionStamp: () => string = () => "session",
+  EntryClass: typeof LocalMediaEntry = LocalMediaEntry) {
+  const dir = "/data/nuwax-media/";
+  const indexPath = `${dir}index-v1.json`;
+  const files = new Map(Object.entries(initialFiles).map(([name, size]) => [dir + name, size]));
+  files.set("/tmp/source", 1024);
+  const storage = new Map<string, string>();
+  if (initialIndex != null) storage.set(indexPath, initialIndex);
+  const fs = {
+    accessSync: (path: string) => { if (path === indexPath && !storage.has(path)) throw new Error("missing"); },
+    mkdirSync: () => {},
+    readFileSync: (path: string) => storage.get(path) ?? "",
+    writeFileSync: (path: string, value: string) => storage.set(path, value),
+    renameSync: (from: string, to: string) => { storage.set(to, storage.get(from)!); storage.delete(from); },
+    readdirSync: () => [...files.keys(), ...storage.keys()].filter((path) => path.startsWith(dir)).map((path) => path.slice(dir.length)),
+    statSync: (path: string) => { if (!files.has(path)) throw new Error("missing"); return [{ stats: { size: files.get(path) } }]; },
+    unlinkSync: (path: string) => { if (!files.delete(path)) throw new Error("missing"); },
+    stat: ({ path, success, fail }: any) => files.has(path) ? success({ stats: [{ stats: { size: files.get(path) } }] }) : fail({}),
+    copyFile: ({ srcPath, destPath, success }: any) => { files.set(destPath, files.get(srcPath)!); success({}); },
+    unlink: ({ filePath }: any) => files.delete(filePath),
+  };
+  const open = () => loadUtsClass("utils/im/localMediaCache.uts", "({ resolveLocalMediaFile, lookupLocalMediaFile, invalidateLocalMediaFile, getLocalMediaSummary, clearLocalMedia })", {
+    uni: { env: { USER_DATA_PATH: "/data" }, getFileSystemManager: () => fs },
+    getApiBaseUrl: () => "https://app.test", getImSessionStamp: getSessionStamp,
+    getCachedMyInfo: () => ({ userId: "alice" }), recordDiagnosticMeasurements: vi.fn(),
+    LocalMediaEntry: EntryClass, LocalMediaIndex, localMediaResourceKey, setTimeout: () => 1,
+    LocalMediaGroup, LocalMediaSummary, mediaEntryUses, mediaUseMatches, summarizeLocalMedia,
+  }, "APP-HARMONY");
+  return { dir, indexPath, files, storage, fs, open };
+}
+
+it("persists metadata when native entry instances do not serialize their properties", async () => {
+  class NativeEntry extends LocalMediaEntry { toJSON() { return {}; } }
+  const h = recoveryHarness(null, {}, () => "session", NativeEntry);
+  const url = "/api/f/s3/photo.jpg";
+  const path = await h.open().resolveLocalMediaFile(url, "image", "group", async () => "/tmp/source");
+  expect(path).toContain("nuwax-cache-v1-");
+  expect(await h.open().lookupLocalMediaFile(url, "image", "group")).toBe(path);
+});
+
+it("recovers the known failed first Android index write without deleting unindexed files", async () => {
+  const h = recoveryHarness(null, { "nuwax-cache-v1-5-5.jpg": 100 });
+  const slot = (generation: number, payload: string) => {
+    let a = 1, b = 0;
+    for (const c of `2|${generation}|${payload}`) { a = (a + c.charCodeAt(0)) % 65521; b = (b + a) % 65521; }
+    return JSON.stringify({ version: 2, generation, payload, checksum: `${a}:${b}` });
+  };
+  h.storage.set(h.dir + "index-v2-a.json", slot(3, '{"entries":[{}]}'));
+  h.storage.set(h.dir + "index-v2-b.json", slot(2, '{"entries":[]}'));
+  const api = h.open();
+  const path = await api.resolveLocalMediaFile("/api/f/s3/new.jpg", "image", "g", async () => "/tmp/source");
+  expect(path).toContain("nuwax-cache-v1-");
+  expect(h.files.has(h.dir + "nuwax-cache-v1-5-5.jpg")).toBe(true);
+  expect(await h.open().lookupLocalMediaFile("/api/f/s3/new.jpg", "image", "g")).toBe(path);
+});
+
+it("counts a shared file once, detaches one conversation, and removes it only after the last reference", async () => {
+  const h = recoveryHarness(JSON.stringify({ entries: [] }), {});
+  const api = h.open();
+  const url = "/api/f/s3/shared.jpg";
+  const fetch = vi.fn(async () => "/tmp/source");
+  const path = await api.resolveLocalMediaFile(url, "image", "a", fetch);
+  expect(await api.resolveLocalMediaFile(url, "image", "b", fetch)).toBe(path);
+  expect(api.getLocalMediaSummary()).toMatchObject({ available: true, totalCount: 1, totalBytes: 1024 });
+  expect(api.getLocalMediaSummary().groups.map((g: any) => g.conversation).sort()).toEqual(["a", "b"]);
+  expect(api.clearLocalMedia("image", "a")).toBe(0);
+  expect(h.files.has(path)).toBe(true);
+  expect(api.getLocalMediaSummary().groups.map((g: any) => g.conversation)).toEqual(["b"]);
+  expect(await api.lookupLocalMediaFile(url, "image", "b")).toBe(path);
+  expect(api.clearLocalMedia("image", "b")).toBe(0);
+  expect(h.files.has(path)).toBe(false);
+  expect(h.open().getLocalMediaSummary().totalCount).toBe(0);
+});
+
+it("does not clear another type or a download still in flight", async () => {
+  const h = recoveryHarness(JSON.stringify({ entries: [] }), {});
+  const api = h.open();
+  const url = "/api/f/s3/shared.jpg";
+  const path = await api.resolveLocalMediaFile(url, "image", "a", async () => "/tmp/source");
+  await api.lookupLocalMediaFile(url, "avatar", "b");
+  expect(api.clearLocalMedia("image", "*")).toBe(0);
+  expect(h.files.has(path)).toBe(true);
+  expect(api.getLocalMediaSummary().groups.map((g: any) => g.kind)).toEqual(["avatar"]);
+  let finish!: (path: string) => void;
+  const waiting = api.resolveLocalMediaFile("/api/f/s3/wait.jpg", "image", "a", () => new Promise(resolve => { finish = resolve; }));
+  for (let i = 0; i < 8; i++) await Promise.resolve();
+  expect(api.clearLocalMedia("*", "*")).toBe(2);
+  finish("/tmp/source");
+  await waiting;
+  expect(api.clearLocalMedia("*", "*")).toBe(0);
+  expect(api.getLocalMediaSummary().totalCount).toBe(0);
+});
+
+it("retains files when the index transaction fails", async () => {
+  const h = recoveryHarness(JSON.stringify({ entries: [] }), {});
+  const api = h.open();
+  const path = await api.resolveLocalMediaFile("/api/f/s3/protected.jpg", "image", "a", async () => "/tmp/source");
+  h.fs.writeFileSync = () => { throw new Error("disk failure"); };
+  expect(api.clearLocalMedia("*", "*")).toBe(1);
+  expect(h.files.has(path)).toBe(true);
+});
+
+it("keeps failed deletions visible and reports a partial clear", async () => {
+  const h = recoveryHarness(JSON.stringify({ entries: [] }), {});
+  const api = h.open();
+  const path = await api.resolveLocalMediaFile("/api/f/s3/protected.jpg", "image", "a", async () => "/tmp/source");
+  h.fs.unlinkSync = () => { throw new Error("disk failure"); };
+  expect(api.clearLocalMedia("*", "*")).toBe(3);
+  expect(h.files.has(path)).toBe(true);
+  expect(api.getLocalMediaSummary().totalBytes).toBe(1024);
+  expect(h.open().getLocalMediaSummary().totalBytes).toBe(1024);
+});
+
+it("forgets a failed variant and fetches it again without deleting a mounted file", async () => {
+  const h = recoveryHarness(JSON.stringify({ entries: [] }), {});
+  const api = h.open();
+  const fetch = vi.fn(async () => "/tmp/source");
+  const url = "/api/f/s3/b/a.jpg?w=448";
+  const oldPath = await api.resolveLocalMediaFile(url, "image", "g", fetch);
+  expect(await api.lookupLocalMediaFile(url, "image", "g")).toBe(oldPath);
+  api.invalidateLocalMediaFile(url);
+  expect(h.files.has(oldPath)).toBe(true);
+  expect(await api.lookupLocalMediaFile(url, "image", "g")).toBe("");
+  const replacement = await api.resolveLocalMediaFile(url, "image", "g", fetch);
+  expect(replacement).not.toBe(oldPath);
+  expect(fetch).toHaveBeenCalledTimes(2);
+  expect(h.files.has(oldPath)).toBe(true);
+  expect(await h.open().lookupLocalMediaFile(url, "image", "g")).toBe(replacement);
+});
+
+it("does not reuse a failed entry when invalidation cannot be committed", async () => {
+  const h = recoveryHarness(JSON.stringify({ entries: [] }), {});
+  const api = h.open();
+  const url = "/api/f/s3/b/a.jpg?w=448";
+  const cached = await api.resolveLocalMediaFile(url, "image", "g", async () => "/tmp/source");
+  h.fs.writeFileSync = () => { throw new Error("disk failure"); };
+  api.invalidateLocalMediaFile(url);
+  expect(await api.lookupLocalMediaFile(url, "image", "g")).toBe("");
+  expect(await api.resolveLocalMediaFile(url, "image", "g", async () => "/tmp/source")).toBe("/tmp/source");
+  expect(h.files.has(cached)).toBe(true);
+});
+
+it("does not share or commit an older download after the resource is invalidated", async () => {
+  const h = recoveryHarness(JSON.stringify({ entries: [] }), {});
+  h.files.set("/tmp/old", 100);
+  h.files.set("/tmp/new", 200);
+  const api = h.open();
+  const url = "/api/f/s3/b/a.jpg?w=448";
+  let finishOld!: (path: string) => void;
+  const oldFile = new Promise<string>((resolve) => { finishOld = resolve; });
+  const fetch = vi.fn().mockImplementationOnce(() => oldFile).mockImplementationOnce(async () => "/tmp/new");
+  const oldRequest = api.resolveLocalMediaFile(url, "image", "g", fetch);
+  for (let i = 0; i < 8; i++) await Promise.resolve();
+  expect(fetch).toHaveBeenCalledTimes(1);
+  api.invalidateLocalMediaFile(url);
+  const replacement = await api.resolveLocalMediaFile(url, "image", "g", fetch);
+  finishOld("/tmp/old");
+  expect(await oldRequest).toBe("");
+  expect(fetch).toHaveBeenCalledTimes(2);
+  expect(h.files.get(replacement)).toBe(200);
+  expect(await api.lookupLocalMediaFile(url, "image", "g")).toBe(replacement);
+});
+
+it("writes an empty index before the first copy and recovers an interrupted copy on restart", async () => {
+  const h = recoveryHarness(null, { "user-photo.jpg": 100 });
+  let copiedPath = "";
+  let indexAtCopy: string | undefined;
+  let signalCopy!: () => void;
+  const copyStarted = new Promise<void>((resolve) => { signalCopy = resolve; });
+  h.fs.copyFile = ({ srcPath, destPath }: any) => {
+    indexAtCopy = JSON.stringify(latestEntries(h.storage, h.dir));
+    copiedPath = destPath;
+    h.files.set(destPath, h.files.get(srcPath)!);
+    signalCopy();
+    // Simulate process death before the copy callback and index commit.
+  };
+  void h.open().resolveLocalMediaFile("/api/f/s3/a.jpg", "image", "", async () => "/tmp/source");
+  await copyStarted;
+  expect(JSON.parse(indexAtCopy!)).toEqual({ entries: [] });
+  expect(copiedPath).toContain("nuwax-cache-v1-");
+  expect(h.files.has(copiedPath)).toBe(true);
+
+  await h.open().lookupLocalMediaFile("/api/f/s3/a.jpg", "image", "");
+  expect(h.files.has(copiedPath)).toBe(false);
+  expect(h.files.has(h.dir + "user-photo.jpg")).toBe(true);
+  expect(latestEntries(h.storage, h.dir)).toEqual({ entries: [] });
+});
+
+it("reconciles only confirmed cache files and preserves unknown and legacy orphans", async () => {
+  const now = Date.now();
+  const entry = (name: string, key: string, storedAt: number) => ({ key, path: `/data/nuwax-media/${name}`, bytes: 20, storedAt, conversations: [], uses: [] });
+  const entries = [entry("1-1.jpg", "", now), entry("2-2.jpg", "old", now - 6 * 3600000 - 1), entry("3-3.jpg", "fresh", now)];
+  const h = recoveryHarness(JSON.stringify({ entries }), { "1-1.jpg": 20, "2-2.jpg": 20, "3-3.jpg": 20, "4-4.jpg": 20, "nuwax-cache-v1-5-5.jpg": 20, "user-photo.jpg": 20 });
+  await h.open().lookupLocalMediaFile("/api/f/s3/a.jpg", "image", "");
+  expect([...h.files.keys()]).toEqual(expect.arrayContaining([h.dir + "3-3.jpg", h.dir + "4-4.jpg", h.dir + "user-photo.jpg"]));
+  expect(h.files.has(h.dir + "1-1.jpg")).toBe(false);
+  expect(h.files.has(h.dir + "2-2.jpg")).toBe(true);
+  expect(h.files.has(h.dir + "nuwax-cache-v1-5-5.jpg")).toBe(false);
+  expect(latestEntries(h.storage, h.dir).entries.map((e: any) => e.key)).toEqual(["old", "fresh"]);
+});
+
+it("starts a separate download when the same account has a new session", async () => {
+  let stamp = "session-before-logout";
+  const h = recoveryHarness(JSON.stringify({ entries: [] }), {}, () => stamp);
+  h.files.set("/tmp/old-session", 100);
+  h.files.set("/tmp/new-session", 200);
+  const api = h.open();
+  let finishOld!: (path: string) => void;
+  const oldDownload = new Promise<string>((resolve) => { finishOld = resolve; });
+  const fetch = vi.fn()
+    .mockImplementationOnce(() => oldDownload)
+    .mockImplementationOnce(async () => "/tmp/new-session");
+  const url = "/api/f/s3/b/a.jpg";
+
+  const oldRequest = api.resolveLocalMediaFile(url, "image", "", fetch);
+  for (let i = 0; i < 8; i++) await Promise.resolve();
+  expect(fetch).toHaveBeenCalledTimes(1);
+  stamp = "session-after-login";
+  const newRequest = api.resolveLocalMediaFile(url, "image", "", fetch);
+  for (let i = 0; i < 8; i++) await Promise.resolve();
+  finishOld("/tmp/old-session");
+  const [oldResult, newResult] = await Promise.all([oldRequest, newRequest]);
+
+  expect(fetch).toHaveBeenCalledTimes(2);
+  expect(oldResult).toBe("");
+  expect(newResult).not.toBe("");
+  expect(newResult).not.toBe("/tmp/old-session");
+  expect(h.files.get(newResult)).toBe(200);
+});
+
+it("reuses a cached file years later and after reopening the index", async () => {
+  const clock = vi.spyOn(Date, "now");
+  const start = 2000000000000;
+  clock.mockReturnValue(start);
+  try {
+    const h = recoveryHarness(JSON.stringify({ entries: [] }), {});
+    const api = h.open();
+    const fetch = vi.fn(async () => "/tmp/source");
+    const url = "/api/f/s3/b/a.jpg";
+    const cached = await api.resolveLocalMediaFile(url, "image", "", fetch);
+    expect(cached).toContain("nuwax-cache-v1-");
+    clock.mockReturnValue(start + 10 * 365 * 24 * 3600000);
+    expect.soft(await api.lookupLocalMediaFile(url, "image", "")).toBe(cached);
+    expect.soft(await h.open().lookupLocalMediaFile(url, "image", "")).toBe(cached);
+    expect(fetch).toHaveBeenCalledTimes(1);
+  } finally {
+    clock.mockRestore();
+  }
+});
+
+it.each(["{broken", '{"entries":{}}', null])("does not delete or overwrite when the index is corrupt or missing", async (raw) => {
+  const h = recoveryHarness(raw, { "nuwax-cache-v1-5-5.jpg": 100, "user-photo.jpg": 100 });
+  const api = h.open();
+  expect(await api.resolveLocalMediaFile("/api/f/s3/a.jpg", "image", "", async () => "/tmp/source")).toBe("/tmp/source");
+  expect(h.files.has(h.dir + "nuwax-cache-v1-5-5.jpg")).toBe(true);
+  expect(h.files.has(h.dir + "user-photo.jpg")).toBe(true);
+  expect(h.storage.get(h.indexPath)).toBe(raw ?? undefined);
+});
+
+it("preserves a file that cannot be deleted and still caches another resource", async () => {
+  const name = "nuwax-cache-v1-5-5.jpg";
+  const h = recoveryHarness(JSON.stringify({ entries: [] }), { [name]: 256 * 1024 * 1024 });
+  h.fs.unlinkSync = () => { throw new Error("denied"); };
+  const api = h.open();
+  expect(await api.resolveLocalMediaFile("/api/f/s3/a.jpg", "image", "", async () => "/tmp/source")).toContain("nuwax-cache-v1-");
+  expect(h.files.has(h.dir + name)).toBe(true);
+});
+
+it("stops writing after an index commit fails", async () => {
+  const h = recoveryHarness(JSON.stringify({ entries: [] }), {});
+  h.fs.writeFileSync = () => { throw new Error("denied"); };
+  const api = h.open();
+  expect(await api.resolveLocalMediaFile("/api/f/s3/a.jpg", "image", "", async () => "/tmp/source")).toBe("/tmp/source");
+  expect(await api.resolveLocalMediaFile("/api/f/s3/b.jpg", "image", "", async () => "/tmp/source")).toBe("/tmp/source");
+  expect([...h.files.keys()].filter((path) => path.startsWith(h.dir))).toEqual([]);
+});
+
+it("preserves unindexed legacy files while caching new resources", async () => {
+  const h = recoveryHarness(JSON.stringify({ entries: [] }), { "4-4.jpg": 256 * 1024 * 1024 });
+  const api = h.open();
+  expect(await api.resolveLocalMediaFile("/api/f/s3/a.jpg", "image", "", async () => "/tmp/source")).toContain("nuwax-cache-v1-");
+  expect(h.files.has(h.dir + "4-4.jpg")).toBe(true);
+
+  const fresh = recoveryHarness(JSON.stringify({ entries: [] }), {});
+  const cache = fresh.open();
+  const active = await cache.resolveLocalMediaFile("/api/f/s3/a.jpg", "image", "", async () => "/tmp/source");
+  expect(active).toContain("nuwax-cache-v1-");
+  expect(await cache.lookupLocalMediaFile("/api/f/s3/a.jpg", "image", "")).toBe(active);
+  expect(fresh.files.has(active)).toBe(true);
+});
+
+it("loads and extends an index beyond the former item and byte limits", async () => {
+  const files: Record<string, number> = {};
+  const entries = Array.from({ length: 513 }, (_, i) => {
+    const name = `nuwax-cache-v1-${i + 1}-1.jpg`;
+    files[name] = 1024 * 1024;
+    return { key: `https://app.test|alice\n/api/f/s3/b/${i}.jpg`, path: `/data/nuwax-media/${name}`,
+      bytes: 1024 * 1024, storedAt: 1000, conversations: [], uses: [] };
+  });
+  const h = recoveryHarness(JSON.stringify({ entries }), files);
+  const api = h.open();
+  expect(await api.lookupLocalMediaFile("/api/f/s3/b/0.jpg", "image", "")).toBe(entries[0].path);
+  const newPath = await api.resolveLocalMediaFile("/api/f/s3/b/new.jpg", "image", "", async () => "/tmp/source");
+  expect(newPath).toContain("nuwax-cache-v1-");
+  expect(await h.open().lookupLocalMediaFile("/api/f/s3/b/new.jpg", "image", "")).toBe(newPath);
+  expect(latestEntries(h.storage, h.dir).entries).toHaveLength(514);
+});
+
+it("writes alternating slots even when rename cannot replace a destination", async () => {
+  const h = recoveryHarness(JSON.stringify({ entries: [] }), {});
+  h.fs.renameSync = () => { throw new Error("target exists"); };
+  const api = h.open();
+  const first = await api.resolveLocalMediaFile("/api/f/s3/first.jpg", "image", "", async () => "/tmp/source");
+  const second = await api.resolveLocalMediaFile("/api/f/s3/second.jpg", "image", "", async () => "/tmp/source");
+  expect(first).toContain("nuwax-cache-v1-");
+  expect(second).toContain("nuwax-cache-v1-");
+  expect(latestEntries(h.storage, h.dir).entries).toHaveLength(2);
+  expect(h.storage.has(h.dir + "index-v2-a.json")).toBe(true);
+  expect(h.storage.has(h.dir + "index-v2-b.json")).toBe(true);
+});
+
+it("retains a valid legacy index and .new and never cleans ambiguous files", async () => {
+  const h = recoveryHarness(JSON.stringify({ entries: [] }), { "nuwax-cache-v1-5-5.jpg": 200, "user-photo.jpg": 100 });
+  const legacyNew = '{"entries":[{"key":"candidate"}]}';
+  h.storage.set(h.indexPath + ".new", legacyNew);
+  const result = await h.open().resolveLocalMediaFile("/api/f/s3/a.jpg", "image", "", async () => "/tmp/source");
+  expect(result).toContain("nuwax-cache-v1-");
+  expect(h.storage.get(h.indexPath)).toBe(JSON.stringify({ entries: [] }));
+  expect(h.storage.get(h.indexPath + ".new")).toBe(legacyNew);
+  expect(h.files.has(h.dir + "nuwax-cache-v1-5-5.jpg")).toBe(true);
+  expect(h.files.has(h.dir + "user-photo.jpg")).toBe(true);
+});
+
+it("protects a pending legacy snapshot while cleaning unrelated invalidated cache", async () => {
+  const now = Date.now();
+  const entry = (name: string) => ({ key: name, path: `/data/nuwax-media/${name}`, bytes: 20,
+    storedAt: now - 7 * 3600000, conversations: [], uses: [] });
+  const protectedEntry = { ...entry("nuwax-cache-v1-5-5.jpg"), key: "" };
+  const invalidEntry = { ...entry("nuwax-cache-v1-6-6.jpg"), key: "" };
+  const h = recoveryHarness(JSON.stringify({ entries: [protectedEntry, invalidEntry] }),
+    { "nuwax-cache-v1-5-5.jpg": 20, "nuwax-cache-v1-6-6.jpg": 20 });
+  h.storage.set(h.indexPath + ".new", JSON.stringify({ entries: [protectedEntry] }));
+  await h.open().lookupLocalMediaFile("/api/f/s3/a.jpg", "image", "");
+  expect(h.files.has(protectedEntry.path)).toBe(true);
+  expect(h.files.has(invalidEntry.path)).toBe(false);
+  expect(latestEntries(h.storage, h.dir).entries).toEqual([]);
+});
+
+it("uses the surviving slot but neither deletes nor writes when the other is corrupt", async () => {
+  const h = recoveryHarness(JSON.stringify({ entries: [] }), {});
+  const api = h.open();
+  const cached = await api.resolveLocalMediaFile("/api/f/s3/a.jpg", "image", "", async () => "/tmp/source");
+  const aPath = h.dir + "index-v2-a.json";
+  const bPath = h.dir + "index-v2-b.json";
+  const a = JSON.parse(h.storage.get(aPath)!);
+  const b = JSON.parse(h.storage.get(bPath)!);
+  const newest = a.generation > b.generation ? aPath : bPath;
+  h.storage.set(newest, '{"version":2');
+  const before = new Map(h.storage);
+  const result = await h.open().resolveLocalMediaFile("/api/f/s3/b.jpg", "image", "", async () => "/tmp/source");
+  expect(result).toBe("/tmp/source");
+  expect(h.files.has(cached)).toBe(true);
+  expect(h.storage).toEqual(before);
+});
+
+it("does not delete anything when both slots are corrupt", async () => {
+  const h = recoveryHarness(JSON.stringify({ entries: [] }), { "nuwax-cache-v1-5-5.jpg": 100, "user-photo.jpg": 100 });
+  h.storage.set(h.dir + "index-v2-a.json", "broken-a");
+  h.storage.set(h.dir + "index-v2-b.json", "broken-b");
+  expect(await h.open().lookupLocalMediaFile("/api/f/s3/a.jpg", "image", "")).toBe("");
+  expect(h.files.has(h.dir + "nuwax-cache-v1-5-5.jpg")).toBe(true);
+  expect(h.files.has(h.dir + "user-photo.jpg")).toBe(true);
+});
+
+it("keeps the copied media when commit readback fails and recovers a complete slot", async () => {
+  const h = recoveryHarness(JSON.stringify({ entries: [] }), {});
+  const api = h.open();
+  await api.lookupLocalMediaFile("/api/f/s3/a.jpg", "image", "");
+  const read = h.fs.readFileSync;
+  const write = h.fs.writeFileSync;
+  let failedPath = "";
+  h.fs.writeFileSync = (path: string, value: string) => { write(path, value); failedPath = path; };
+  h.fs.readFileSync = (path: string) => { if (path === failedPath) throw new Error("readback failed"); return read(path); };
+  expect(await api.resolveLocalMediaFile("/api/f/s3/a.jpg", "image", "", async () => "/tmp/source")).toBe("/tmp/source");
+  const copied = [...h.files.keys()].find((path) => path.includes("nuwax-cache-v1-"));
+  expect(copied).toBeDefined();
+  expect(h.files.has(copied!)).toBe(true);
+  h.fs.readFileSync = read;
+  h.fs.writeFileSync = write;
+  expect(await h.open().lookupLocalMediaFile("/api/f/s3/a.jpg", "image", "")).toBe(copied);
+});
+
+it("keeps a file referenced only by the older slot when caching another file", async () => {
+  const h = recoveryHarness(JSON.stringify({ entries: [] }), {});
+  const api = h.open();
+  const cached = await api.resolveLocalMediaFile("/api/f/s3/a.jpg", "image", "", async () => "/tmp/source");
+  const slots = [h.dir + "index-v2-a.json", h.dir + "index-v2-b.json"];
+  const snapshots = slots.map((path) => ({ path, data: JSON.parse(h.storage.get(path)!) })).sort((a, b) => a.data.generation - b.data.generation);
+  // Simulate an interrupted two-slot retirement: newer snapshot dropped the entry,
+  // while the older valid snapshot still needs it for recovery.
+  const olderPayload = snapshots[1].data.payload;
+  const buildSlot = (generation: number, payload: string) => {
+    const input = `2|${generation}|${payload}`;
+    let a = 1; let b = 0;
+    for (let i = 0; i < input.length; i++) { a = (a + input.charCodeAt(i)) % 65521; b = (b + a) % 65521; }
+    return JSON.stringify({ version: 2, generation, payload, checksum: `${a}:${b}` });
+  };
+  h.storage.set(snapshots[0].path, buildSlot(10, olderPayload));
+  h.storage.set(snapshots[1].path, buildSlot(11, JSON.stringify({ entries: [] })));
+  h.files.set(cached, 256 * 1024 * 1024);
+  const restarted = h.open();
+  expect(await restarted.resolveLocalMediaFile("/api/f/s3/b.jpg", "image", "", async () => "/tmp/source")).toContain("nuwax-cache-v1-");
+  expect(h.files.has(cached)).toBe(true);
+});
+
+it("does not overwrite a missing slot or clean possible newer files", async () => {
+  const h = recoveryHarness(JSON.stringify({ entries: [] }), {});
+  const api = h.open();
+  const cached = await api.resolveLocalMediaFile("/api/f/s3/a.jpg", "image", "", async () => "/tmp/source");
+  const a = h.dir + "index-v2-a.json";
+  const b = h.dir + "index-v2-b.json";
+  const latest = JSON.parse(h.storage.get(a)!).generation > JSON.parse(h.storage.get(b)!).generation ? a : b;
+  h.storage.delete(latest);
+  expect(await h.open().resolveLocalMediaFile("/api/f/s3/b.jpg", "image", "", async () => "/tmp/source")).toBe("/tmp/source");
+  expect(h.storage.has(latest)).toBe(false);
+  expect(h.files.has(cached)).toBe(true);
+});

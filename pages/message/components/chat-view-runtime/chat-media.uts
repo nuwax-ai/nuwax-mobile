@@ -1,13 +1,25 @@
+import { recordDiagnosticMeasurements } from "@/utils/diagnostics/events";
+import { createImWorkSampler } from "@/utils/diagnostics/imWork";
 import { objectI18nParams } from "@/utils/i18nParams";
 import { ref } from "vue";
 import { ImMsgAtt, ImMsgRow } from "../chat-view-model/message-types";
 import { ChatAudioPlayback } from "../chat-view-model/audio-playback";
 import { AudioFile, AudioUploader } from "@/servers/audioUploader";
 import { buildAuthProtectedFileHeaders, downloadAuthProtectedFileToTemp, fetchAuthProtectedFileAkUrl, fetchAuthProtectedFileDisplayUrl, isAuthProtectedFileUrl, releaseDisplayImageUrl, resolveAuthProtectedFileFetchUrl } from "@/utils/authProtectedFileUrl";
-import { previewImageCompat } from "@/utils/appWebViewImagePreview";
 import { isRemoteSvgUrl, resolveDisplayImageUrl } from "@/utils/remoteSvgImage";
+import { IMAGE_AVATAR_WIDTH, IMAGE_CHAT_WIDTH, imageWidthVariant } from "@/utils/im/imageWidthVariant";
+// #ifdef APP-HARMONY
+import { ChatThumbnailCache } from "@/utils/im/chatThumbnailCache";
+import { prepareChatImageThumbnail, releaseChatImageThumbnail } from "@/utils/im/chatImageThumbnail";
+// #endif
 import { t as translateFn } from "@/utils/i18n";
 import { chatVideoFullscreen, confirmChatVideoFullscreen, isChatVideoPlaying, setChatVideoPlaying, updateChatVideoProgress } from "@/utils/chatVideoControl.uts";
+// #ifdef APP
+import { invalidateLocalMediaFile, lookupLocalMediaFile, resolveLocalMediaFile } from "@/utils/im/localMediaCache";
+import { localMediaResourceKey } from "@/utils/im/localMediaIndex";
+import { getImSessionStamp } from "@/utils/im/imSessionScope";
+import { getApiBaseUrl } from "@/constants/config";
+// #endif
 // #ifdef APP-ANDROID
 import { confirmAndroidChatVideoControls } from "@/utils/androidChatVideoLayout.uts";
 // #endif
@@ -25,18 +37,15 @@ export class ChatMedia {
 
   constructor(view: ChatViewRuntime) {
     this.view = view;
+    this.sampleChatMediaRefresh = createImWorkSampler("/pages/message/chat", "chat_media_refresh",
+      view.timeline.historyDiagnostics.listInstance);
   }
 
-  /** 头像字母底色渐变板（与消息列表页同款五色系，红色已移除）。 */
-  private readonly AVATAR_GRADIENTS: string[] = [
-    "linear-gradient(to bottom right, #8f9bf0, #5a67d9)",
-    "linear-gradient(to bottom right, #7fe0c8, #3fae94)",
-    "linear-gradient(to bottom right, #f0c06a, #e0942e)",
-    "linear-gradient(to bottom right, #7fb0f0, #4a7fd9)",
-    "linear-gradient(to bottom right, #f0b06a, #e08a2e)",
-  ];
-
-  readonly deferredMediaIds = new Set<string>();
+  private readonly sampleChatMediaRefresh: (stage: string, rows: number, pending: number, timers: number) => void;
+  private readonly CHAT_IMAGE_WORKERS = 3;
+  private chatImageWorkers = 0;
+  private chatWindowMediaEpoch = 0;
+  private autoRenderedVideoId = "";
 
   /** 已转写文本缓存（msgId → text）：行被刷新/WS 整行替换时在 readMsgRow 恢复。
    *  ★须声明在 readMsgRow 之前（UTS 先声明后使用， Kotlin 编译报「找不到名称」）。 */
@@ -51,17 +60,25 @@ export class ChatMedia {
   // 表情回应三写口（乐观更新 / REST+WS 权威快照 / 失败回滚）与下方受保护图片/视频异步
   // 回填 row.imageUrl / att.url / row.videoPlayUrl 全是 rows[i].xxx 原地赋值，Android 的
   // v-for 行不重渲——「点表情 chip 不出现、触碰别处才冒出」与「进页图片空白」同根。
-  // 写后去抖合并一次整表重建赋值强制重渲（key=msgId 稳定元素复用、不跳滚动，
-  // iOS/H5 无副作用）。★须定义在 applyReactionSnapshot 与媒体回填调用点之前
+  // 写后去抖刷新当前渲染窗口，保留已有节点和滚动位置。
   // （UTS 无提升，先声明后调用）。
   chatMediaRefreshTimer = 0;
+  readonly chatMediaRevision = ref<number>(0);
 
   scheduleChatMediaRefresh(): void {
     if (this.chatMediaRefreshTimer != 0) return;
     this.chatMediaRefreshTimer = setTimeout(() => {
       this.chatMediaRefreshTimer = 0;
       if (this.view.session.pageDisposed || !this.view.session.isChatCurrent()) return;
-      this.view.timeline.messages.value = this.view.timeline.messages.value.slice();
+      const timeline = this.view.timeline;
+      this.sampleChatMediaRefresh(timeline.chatWorkStage(), timeline.messages.value.length,
+        this.chatImageWorkers, this.view.session.chatUiTimerCount());
+      // #ifdef APP-ANDROID
+      // Reused message components keep the same row instance, so the window
+      // refresh alone does not notify them of image state changes on Android.
+      this.chatMediaRevision.value++;
+      // #endif
+      timeline.updateChatWindow(true);
     }, 50);
   }
 
@@ -84,6 +101,98 @@ export class ChatMedia {
   private readonly chatImageUrls = new Set<string>();
 
   private readonly chatImageRequests = new Map<string, Promise<string>>();
+  private readonly chatImageRetryVersions = new Map<string, number>();
+  private chatImageGeneration = 0;
+
+  // #ifdef APP-HARMONY
+  private readonly chatThumbnails = new ChatThumbnailCache();
+  private readonly CHAT_ATTACHMENT_THUMBNAIL_EDGE = IMAGE_CHAT_WIDTH;
+  private readonly CHAT_AVATAR_THUMBNAIL_EDGE = IMAGE_AVATAR_WIDTH;
+  private readonly CHAT_THUMBNAIL_MAX_ENTRIES = 48;
+  private readonly CHAT_THUMBNAIL_MAX_BYTES = 24 * 1024 * 1024;
+  private chatThumbnailTrimTimer = 0;
+  private chatThumbnailEvictions = 0;
+  private nextThumbnailReportAt = 0;
+  private readonly pendingAvatarThumbnails = new Map<string, string>();
+
+  private chatThumbnailKey(url: string, edge: number, retry: number): string {
+    return retry == 0 ? `${edge}:${url}` : `${edge}:retry-${retry}:${url}`;
+  }
+
+  private resolveChatThumbnail(url: string, edge: number, retry: number = 0, resolveSource: (() => Promise<string>) | null = null): Promise<string> {
+    const key = this.chatThumbnailKey(url, edge, retry);
+    if (!this.chatThumbnails.canResolve(key, edge, this.CHAT_THUMBNAIL_MAX_ENTRIES, this.CHAT_THUMBNAIL_MAX_BYTES)) {
+      this.trimChatThumbnailCache(1, edge * edge * 4);
+    }
+    return this.chatThumbnails.resolve(key, edge,
+      (): Promise<string> => {
+        if (resolveSource == null) return prepareChatImageThumbnail(url, edge);
+        return resolveSource().then((resolved: string): Promise<string> =>
+          resolved.length == 0 ? Promise.resolve("") : prepareChatImageThumbnail(resolved, edge));
+      }, releaseChatImageThumbnail,
+      this.CHAT_THUMBNAIL_MAX_ENTRIES, this.CHAT_THUMBNAIL_MAX_BYTES)
+      .then((path: string): string => {
+        this.scheduleChatMediaTrim();
+        return path;
+      });
+  }
+  // #endif
+
+  activeChatImageWorkers(): number {
+    return this.chatImageWorkers;
+  }
+
+  chatThumbnailCacheSize(): number {
+    // #ifdef APP-HARMONY
+    return this.chatThumbnails.size();
+    // #endif
+    // #ifndef APP-HARMONY
+    return 0;
+    // #endif
+  }
+
+  isChatMediaBelowLowWater(): boolean {
+    if (this.chatImageWorkers > 0 || this.avatarRequests.size > 0 || this.chatVideoPreloadBusy) return false;
+    // #ifdef APP-HARMONY
+    return this.pendingAvatarThumbnails.size == 0 &&
+      this.chatThumbnails.estimatedBytes() <= this.CHAT_THUMBNAIL_MAX_BYTES / 2;
+    // #endif
+    // #ifndef APP-HARMONY
+    return true;
+    // #endif
+  }
+
+  /** Invalidate background bindings while leaving full-size previews and user-owned playback alone. */
+  pauseChatWindowMedia(): void {
+    this.chatWindowMediaEpoch++;
+    const timeline = this.view.timeline;
+    const range = timeline.chatRenderWindow.value;
+    const rows = timeline.messages.value;
+    for (let i = range.start; i < Math.min(range.end, rows.length); i++) {
+      rows[i].mediaPrepared = false;
+    }
+    const previewId = this.autoRenderedVideoId;
+    if (previewId.length > 0 && !isChatVideoPlaying(this.chatVideoKeyOf(previewId))) {
+      const index = timeline.chatRowIndices.get(previewId);
+      if (index != null && index < rows.length && rows[index].msgId == previewId) rows[index].videoPlayUrl = "";
+      this.autoRenderedVideoId = "";
+    }
+    // #ifdef APP-HARMONY
+    this.pendingAvatarThumbnails.clear();
+    // #endif
+    this.scheduleChatMediaTrim();
+  }
+
+  scheduleChatMediaTrim(): void {
+    // #ifdef APP-HARMONY
+    if (this.chatThumbnailTrimTimer != 0 || !this.view.session.isChatCurrent() || this.chatThumbnails.size() == 0) return;
+    // Wait for the previous window to patch out before releasing its native paths.
+    this.chatThumbnailTrimTimer = setTimeout((): void => {
+      this.chatThumbnailTrimTimer = 0;
+      if (this.view.session.isChatCurrent()) this.trimChatThumbnailCache();
+    }, 250);
+    // #endif
+  }
 
   /** ak 直链展示地址 → 原始受保护地址：@error 自愈要按原址回落整段下载（视频有
    *  row.videoUrl 原址字段可重解析，图片行 imageUrl 会被换写，以此表补原址）。
@@ -110,7 +219,23 @@ export class ChatMedia {
    *  （视频 resolveChatVideo 同款策略）；接口不可用/失败回落原整段下载路径（temp/blob）。
    *  SVG 例外：受保护 SVG 必须走「取文本→改尺寸→data URL」管线，ak 直链会让原生
    *  1:1 光栅化裁切问题回归（resolveDisplayImageUrl 内已按平台分流）。 */
+  private chatImageRequestIsCurrent(stamp: string, conversation: string, generation: number, url: string, retryVersion: number): boolean {
+    if (!this.view.session.isChatCurrent() || this.view.session.convId.value != conversation ||
+        this.chatImageGeneration != generation || (this.chatImageRetryVersions.get(url) ?? 0) != retryVersion) return false;
+    // #ifdef APP
+    if (stamp != getImSessionStamp()) return false;
+    // #endif
+    return true;
+  }
+
   private async resolveChatImageProtected(url: string, size: number, allowAk: boolean): Promise<string> {
+    let stamp = "";
+    // #ifdef APP
+    stamp = getImSessionStamp();
+    // #endif
+    const conversation = this.view.session.convId.value;
+    const generation = this.chatImageGeneration;
+    const retryVersion = this.chatImageRetryVersions.get(url) ?? 0;
     let useAk = allowAk;
     // #ifdef APP-HARMONY
     // 鸿蒙 ArkUI <image> 对 ak 直链（`?ak=` → 302 对象存储）静默失败且不报 @error
@@ -125,15 +250,21 @@ export class ChatMedia {
         console.error(`[ChatImg] ak 直链解析失败，回落整段下载 url=${url}`);
       }
     }
+    if (!this.chatImageRequestIsCurrent(stamp, conversation, generation, url, retryVersion)) return "";
     // #ifdef APP-HARMONY
     // 鸿蒙 downloadFile 偶发悬挂/瞬时失败（authProtectedFileUrl 内已挂看门狗 abort）：
-    // 受保护地址单发失败会回退原址，挂载闸门（harmonyImgGateOk）从此打不开——
+    // 受保护地址解析失败会回退原址，列表继续显示占位——
     // 图片永久停在灰块，点按也预览不出（2026-11-02 真机：发送图灰块+预览失败）。
     // 对齐头像链的退避重试：至多 3 次；resolveDisplayImageUrl 失败回退原址
     //（resolved == url，仅受保护地址此语义成立）即本轮失败。
     if (isAuthProtectedFileUrl(url)) {
       for (let attempt = 1; attempt <= this.HARMONY_IMG_RESOLVE_MAX_ATTEMPTS; attempt++) {
-        const resolved = await resolveDisplayImageUrl(url, size, size);
+        if (!this.chatImageRequestIsCurrent(stamp, conversation, generation, url, retryVersion)) return "";
+        const resolved = await resolveDisplayImageUrl(url, size, size, "image", conversation);
+        if (!this.chatImageRequestIsCurrent(stamp, conversation, generation, url, retryVersion)) {
+          releaseDisplayImageUrl(resolved);
+          return "";
+        }
         if (resolved != url) {
           return resolved;
         }
@@ -148,20 +279,26 @@ export class ChatMedia {
       return url;
     }
     // #endif
-    return await resolveDisplayImageUrl(url, size, size);
+    return await resolveDisplayImageUrl(url, size, size, "image", conversation);
   }
 
   async resolveChatImage(url: string, size: number, allowAk: boolean = true): Promise<string> {
-    const key = `${allowAk ? "ak" : "dl"}:${size}:${url}`;
+    let stamp = "";
+    // #ifdef APP
+    stamp = getImSessionStamp();
+    // #endif
+    const conversation = this.view.session.convId.value;
+    const generation = this.chatImageGeneration;
+    const retryVersion = this.chatImageRetryVersions.get(url) ?? 0;
+    const key = `${stamp}\n${conversation}\n${generation}:${retryVersion}:${allowAk ? "ak" : "dl"}:${size}:${url}`;
     const existing = this.chatImageRequests.get(key);
-    if (existing != null) return await existing;
-    const task = this.resolveChatImageProtected(url, size, allowAk);
-    this.chatImageRequests.set(key, task);
+    const task = existing != null ? existing : this.resolveChatImageProtected(url, size, allowAk);
+    if (existing == null) this.chatImageRequests.set(key, task);
     try {
       const resolved = await task;
-      if (!this.view.session.isChatCurrent()) {
+      if (!this.chatImageRequestIsCurrent(stamp, conversation, generation, url, retryVersion)) {
         releaseDisplayImageUrl(resolved);
-        return url;
+        return "";
       }
       if (resolved.startsWith("blob:")) this.chatImageUrls.add(resolved);
       if (resolved != url) {
@@ -174,7 +311,7 @@ export class ChatMedia {
       }
       return resolved;
     } finally {
-      this.chatImageRequests.delete(key);
+      if (this.chatImageRequests.get(key) === task) this.chatImageRequests.delete(key);
     }
   }
 
@@ -206,8 +343,9 @@ export class ChatMedia {
   /** 在途解析去重（同 url 并发触发共享同一次下载，对齐 chatImageRequests）。 */
   private readonly chatVideoRequests = new Map<string, Promise<string>>();
 
-  /** 批量预载防重入（在途轮次未结束时新触发直接放弃，漏行等下一轮合并/插入补扫）。 */
+  /** 每次进入只为首屏最近的一条视频创建原生首帧。 */
   private chatVideoPreloadBusy = false;
+  private chatVideoPreviewPrepared = false;
 
   /** 播放报错已自动重解析过的 msgId（每页会话至多一次：ak 过期自愈够用，坏文件不无限循环）。 */
   private readonly videoRetryIds = new Set<string>();
@@ -249,10 +387,14 @@ export class ChatMedia {
   // App 端：页面内 downloadFile 薄封装（与 fetchAuthProtectedFileDisplayUrl 同鉴权头），
   // 额外拿 DownloadTask.onProgressUpdate 驱动占位卡百分比
   private readonly chatVideoDownloads = new Set<() => void>();
+  private readonly chatVideoCacheAttempts = new Set<string>();
+  private chatVideoCacheBusy = false;
+  private chatVideoCacheGeneration = 0;
 
   private fetchChatVideoProtectedUrl(
     url: string,
     onProgress: ((percent: number) => void) | null,
+    signed: boolean = false,
   ): Promise<string> {
     return new Promise<string>((resolve, reject) => {
       if (!this.view.session.isChatCurrent()) {
@@ -260,11 +402,19 @@ export class ChatMedia {
         return;
       }
       const fetchUrl = resolveAuthProtectedFileFetchUrl(url);
+      const logUrl = signed ? "[signed video]" : fetchUrl;
       let download: DownloadTask | null = null;
       let completed = false;
+      let timeout = 0;
+      const stamp = getImSessionStamp();
+      // Kotlin 里局部 val 不能在自己的初始化表达式中引用自身，cancel 只能经这个引用把自己从集合里摘掉。
+      let cancelRef: (() => void) | null = null;
       const cancel = (): void => {
         if (completed) return;
         completed = true;
+        if (timeout != 0) clearTimeout(timeout);
+        const self = cancelRef;
+        if (self != null) this.chatVideoDownloads.delete(self);
         // Native abort may not invoke fail during page destruction, so settle the page-owned promise here.
         reject(new Error(CHAT_VIDEO_CLOSED_REASON));
         const pending = download;
@@ -272,34 +422,74 @@ export class ChatMedia {
           try { pending.abort(); } catch (_error) {}
         }
       };
+      cancelRef = cancel;
       const task = uni.downloadFile({
         url: fetchUrl,
-        header: buildAuthProtectedFileHeaders(),
+        header: signed ? {} as UTSJSONObject : buildAuthProtectedFileHeaders(),
         success: (res) => {
+          if (completed) return;
           const tempPath = res.tempFilePath;
           if (res.statusCode == 200 && tempPath != null && tempPath.length > 0) {
             resolve(tempPath);
             return;
           }
-          console.error(`[ChatVideo] downloadFile statusCode=${res.statusCode} url=${fetchUrl}`);
+          console.error(`[ChatVideo] downloadFile statusCode=${res.statusCode} url=${logUrl}`);
           reject(new Error(translateFn("Mobile.Error.downloadStatus", objectI18nParams({ status: res.statusCode }), "")));
         },
         fail: (err) => {
-          if (this.view.session.isChatCurrent()) console.error(`[ChatVideo] downloadFile fail url=${fetchUrl}`, err);
+          if (completed) return;
+          if (this.view.session.isChatCurrent()) console.error(`[ChatVideo] downloadFile fail url=${logUrl}`, err);
           reject(new Error(err.errMsg != null ? err.errMsg : "download fail"));
         },
         complete: () => {
           completed = true;
+          if (timeout != 0) clearTimeout(timeout);
           this.chatVideoDownloads.delete(cancel);
         },
       });
       download = task;
       if (!completed) this.chatVideoDownloads.add(cancel);
+      const armTimeout = (): void => {
+        if (!signed || completed) return;
+        if (timeout != 0) clearTimeout(timeout);
+        timeout = setTimeout(cancel, 120000);
+      };
+      armTimeout();
       task.onProgressUpdate((res) => {
+        if (stamp != getImSessionStamp() || !this.view.session.isChatCurrent()) {
+          cancel();
+          return;
+        }
+        armTimeout();
         if (this.view.session.isChatCurrent() && onProgress != null) {
           onProgress(res.progress);
         }
       });
+    });
+  }
+
+  /** Cache a user-started video without blocking playback or limiting its file size. */
+  private cacheChatVideoAfterPlay(row: ImMsgRow): void {
+    const url = row.videoUrl;
+    if (this.chatVideoCacheBusy || this.chatVideoCacheAttempts.has(url) || !this.view.session.isChatCurrent() ||
+        localMediaResourceKey(url, getApiBaseUrl()).length == 0) return;
+    const stamp = getImSessionStamp();
+    const generation = this.chatVideoCacheGeneration;
+    const conversation = this.view.session.convId.value;
+    this.chatVideoCacheAttempts.add(url);
+    this.chatVideoCacheBusy = true;
+    resolveLocalMediaFile(url, "video", conversation, async (): Promise<string> => {
+      if (stamp != getImSessionStamp() || generation != this.chatVideoCacheGeneration || !this.view.session.isChatCurrent()) {
+        return "";
+      }
+      // Never forward Bearer across the proxy's 302 to S3 (Harmony rejects it with HTTP 400).
+      const signedUrl = await fetchAuthProtectedFileAkUrl(url, true);
+      if (stamp != getImSessionStamp() || generation != this.chatVideoCacheGeneration || !this.view.session.isChatCurrent()) {
+        return "";
+      }
+      return await this.fetchChatVideoProtectedUrl(signedUrl, null, true);
+    }).catch((_error): string => "").finally((): void => {
+      if (generation == this.chatVideoCacheGeneration) this.chatVideoCacheBusy = false;
     });
   }
 
@@ -341,6 +531,12 @@ export class ChatMedia {
     onProgress: ((percent: number) => void) | null,
     allowAk: boolean = true,
   ): Promise<string> {
+    // #ifdef APP
+    const stamp = getImSessionStamp();
+    const local = allowAk ? await lookupLocalMediaFile(url, "video", this.view.session.convId.value) : "";
+    if (stamp != getImSessionStamp() || !this.view.session.isChatCurrent()) return "";
+    if (local.length > 0) return local;
+    // #endif
     if (isAuthProtectedFileUrl(url) != true) {
       return url;
     }
@@ -378,7 +574,10 @@ export class ChatMedia {
     msgId: string,
     url: string,
     allowAk: boolean = true,
+    automaticBinding: number = 0,
   ): Promise<void> {
+    const epoch = this.chatWindowMediaEpoch;
+    const timeline = this.view.timeline;
     this.videoLoadingId.value = msgId;
     this.videoLoadPercent.value = -1;
     try {
@@ -388,15 +587,14 @@ export class ChatMedia {
           this.videoLoadPercent.value = percent;
         }
       }, allowAk);
-      if (!this.view.session.isChatCurrent()) {
-        return;
-      }
-      for (let i = 0; i < this.view.timeline.messages.value.length; i++) {
-        const row = this.view.timeline.messages.value[i];
-        if (row.msgId == msgId) {
-          row.videoPlayUrl = src;
-          break;
-        }
+      if (!this.view.session.isChatCurrent()) return;
+      const index = timeline.chatRowIndices.get(msgId);
+      const row = index != null && index < timeline.messages.value.length ? timeline.messages.value[index] : null;
+      if (automaticBinding > 0 && (row == null || timeline.chatRowBindingOf(row) != automaticBinding ||
+          epoch != this.chatWindowMediaEpoch || timeline.chatRenderProtected.value || !this.view.session.isChatActive())) return;
+      if (row != null && row.msgId == msgId && row.videoUrl == url) {
+        row.videoPlayUrl = src;
+        if (automaticBinding > 0) this.autoRenderedVideoId = msgId;
       }
       // Android 原地属性变更不触发行重渲：整表重建调度出首帧（同下方图片回填）
       this.scheduleChatMediaRefresh();
@@ -410,25 +608,29 @@ export class ChatMedia {
     }
   }
 
-  /** 批量预载（进页合并 / 翻页 / 新消息插入后调用）：从最新往回扫，视频行且未挂载的
-   *  逐条顺序预载（顺序下载避免多视频并发抢带宽；缓存命中零成本回填）。 */
+  /** 历史窗口使用轻量播放卡片，用户点击后再创建原生播放器。 */
   async preloadChatVideos(): Promise<void> {
-    if (this.chatVideoPreloadBusy) {
-      return;
-    }
-    this.chatVideoPreloadBusy = true;
-    try {
-      for (let i = this.view.timeline.messages.value.length - 1; i >= 0; i--) {
-        const row = this.view.timeline.messages.value[i];
-        // videoUrl 即预载对象：msgType=video + file 视频文件 + rich_text 内嵌视频附件
-        // （readMsgRow 三形态统一落入同一字段，渲染/预载/播放器全共用）
-        if (row.videoUrl.length > 0 && row.videoPlayUrl.length == 0) {
-          if (!this.view.session.isChatCurrent()) {
-            return;
-          }
-          await this.preloadChatVideoRow(row.msgId, row.videoUrl);
-        }
+    const timeline = this.view.timeline;
+    if (this.chatVideoPreviewPrepared || this.chatVideoPreloadBusy || !this.view.session.isChatActive()
+      || timeline.chatScrolling.value || timeline.chatRenderProtected.value || !timeline.isInitialChatWindow()) return;
+    const range = timeline.chatRenderWindow.value;
+    const rows = timeline.messages.value;
+    let pending: ImMsgRow | null = null;
+    for (let i = Math.min(rows.length, range.end) - 1; i >= range.start; i--) {
+      const row = rows[i];
+      if (row.videoUrl.length > 0 && row.videoPlayUrl.length == 0 && !row.videoAutoAttempted) {
+        pending = row;
+        break;
       }
+    }
+    if (pending == null) return;
+    const binding = timeline.chatRowBindingOf(pending);
+    if (binding == 0) return;
+    this.chatVideoPreloadBusy = true;
+    this.chatVideoPreviewPrepared = true;
+    pending.videoAutoAttempted = true;
+    try {
+      await this.preloadChatVideoRow(pending.msgId, pending.videoUrl, true, binding);
     } finally {
       this.chatVideoPreloadBusy = false;
     }
@@ -436,7 +638,11 @@ export class ChatMedia {
 
   /** 卸载释放：H5 blob 统一 revoke、缓存表清空（对齐 releaseChatImages）。 */
   releaseChatVideos(): void {
+    this.chatVideoPreviewPrepared = false;
     // #ifdef APP
+    this.chatVideoCacheGeneration++;
+    this.chatVideoCacheBusy = false;
+    this.chatVideoCacheAttempts.clear();
     this.chatVideoDownloads.forEach((cancel: () => void): void => { cancel(); });
     this.chatVideoDownloads.clear();
     // #endif
@@ -460,8 +666,78 @@ export class ChatMedia {
   /** 原始地址 → 已解析展示地址（avatarSrcOf 渲染时查表） */
   private readonly avatarDisplayCache = new Map<string, string>();
 
+  private readonly avatarPaintedSources = new Set<string>();
+  private avatarPaintTimer = 0;
+
+  avatarLoadedOf(source: string, _tick: number = 0): boolean {
+    return this.avatarPaintedSources.has(source);
+  }
+
+  handleAvatarLoad(row: ImMsgRow, source: string): void {
+    if (source.length == 0 || !this.chatMediaRowIsCurrent(row) || this.avatarSrcOf(row) != source ||
+        this.avatarPaintedSources.has(source)) return;
+    if (this.avatarPaintedSources.size >= 160) {
+      let oldest = "";
+      this.avatarPaintedSources.forEach((value: string): void => { if (oldest.length == 0) oldest = value; });
+      this.avatarPaintedSources.delete(oldest);
+    }
+    this.avatarPaintedSources.add(source);
+    if (this.avatarPaintTimer != 0) return;
+    this.avatarPaintTimer = this.view.session.scheduleChatUiTimeout((): void => {
+      this.avatarPaintTimer = 0;
+      this.avatarResolveTick.value = this.avatarResolveTick.value + 1;
+    }, 60);
+  }
+
   /** 已发起过解析的原始地址（含失败回退原地址的：不重试，对齐 SVG 负缓存语义） */
   private readonly avatarAttemptedUrls = new Set<string>();
+
+  // #ifdef APP-HARMONY
+  private trimChatThumbnailCache(reserveEntries: number = 0, reserveBytes: number = 0): void {
+    const pinned = new Set<string>();
+    const timeline = this.view.timeline;
+    const range = timeline.chatRenderWindow.value;
+    const rows = timeline.messages.value;
+    const pressured = timeline.chatRenderProtected.value;
+    for (let i = range.start; i < range.end && i < rows.length; i++) {
+      const row = rows[i];
+      if (row.imageThumbnailUrl.length > 0) pinned.add(row.imageThumbnailUrl);
+      for (let j = 0; j < row.imageAtts.length; j++) {
+        const path = row.imageAtts[j].thumbnailUrl;
+        if (path.length > 0) pinned.add(path);
+      }
+      const url = this.avatarRawOfRow(row);
+      const path = this.avatarDisplayCache.get(url);
+      if (path != null) pinned.add(path);
+    }
+    this.pendingAvatarThumbnails.forEach((path: string): void => { pinned.add(path); });
+    const released = new Set<string>();
+    const maxEntries = pressured ? 0 : Math.max(0, this.CHAT_THUMBNAIL_MAX_ENTRIES - reserveEntries);
+    const maxBytes = pressured ? 0 : Math.max(0, this.CHAT_THUMBNAIL_MAX_BYTES - reserveBytes);
+    this.chatThumbnailEvictions += this.chatThumbnails.trim(pinned, maxEntries, maxBytes,
+      (path: string): void => { released.add(path); });
+    if (released.size > 0) {
+      this.avatarDisplayCache.forEach((path: string, raw: string): void => {
+        if (!released.has(path)) return;
+        this.avatarDisplayCache.delete(raw);
+        this.avatarAttemptedUrls.delete(raw);
+      });
+      released.forEach((path: string): void => {
+        this.avatarPaintedSources.delete(path);
+        releaseChatImageThumbnail(path);
+      });
+    }
+    const now = Date.now();
+    if (this.chatThumbnailEvictions > 0 && now >= this.nextThumbnailReportAt) {
+      this.nextThumbnailReportAt = now + 8000;
+      recordDiagnosticMeasurements("chat_media_trim", "/pages/message/chat",
+        `list_instance=${timeline.historyDiagnostics.listInstance} thumbnail_entries=${this.chatThumbnails.size()}` +
+        ` thumbnail_est_bytes=${this.chatThumbnails.estimatedBytes()} pinned=${pinned.size} evicted=${this.chatThumbnailEvictions}` +
+        ` image_workers=${this.chatImageWorkers} avatar_requests=${this.avatarRequests.size}`);
+      this.chatThumbnailEvictions = 0;
+    }
+  }
+  // #endif
 
   /** H5 blob 地址登记：releaseChatImages 统一 revoke */
   private readonly avatarBlobUrls = new Set<string>();
@@ -529,24 +805,31 @@ export class ChatMedia {
     return path.indexOf("/api/") == 0;
   }
 
-  /** 该行头像本轮是否仍被按住（tick 尾参驱动重算）；集合与版本号声明见 chatScrolling 处 */
-  harmonyAvaHoldOf(msg: ImMsgRow, _tick: number = 0): boolean {
-    return this.harmonyAvaHeldIds.has(msg.msgId);
+  private harmonyAvatarNeedsThumbnail(url: string): boolean {
+    if (this.isHarmonyAvatarNeedsFetch(url)) return true;
+    if (isRemoteSvgUrl(url)) return false;
+    return url.startsWith("https://") || url.startsWith("http://")
+      || url.startsWith("/data/") || url.startsWith("file://") || url.startsWith("/static/");
   }
 
-  /**
-   * 指定行的头像延后一拍挂载（发送确认后调用）。
-   *
-   * 发送链路有两个「坏帧」：①确认回调帧里整行重建；②图片/视频/附件行的受保护地址
-   * 回填后再整表重建（scheduleChatMediaRefresh）。在这两类帧里新建的 <image> 是哑节点：
-   * 真图不绘制、@load 也不来（与 commitHarmonyAvatarBackfill 同族问题）。此时模板里
-   * 真图层挂着 opacity 0、默认头像层又因「地址正常 + 未超时」不出场 → 头像位一片空白
-   * （真机实证：单发图片后自己那条的头像不出来，单发文案正常——文案链路不触发回填重建）。
-   *
-   * 修法：先按住该行头像（节点不建），delayMs 后在定时器帧里放行重建——定时器帧是
-   * 已验证能正常补绘的拍子（头像回填 60ms 落库同款）。期间若列表滚动停稳/会话切换已
-   * 清空按住集合，定时器早退，不重复 bump。
-   */
+  private resolveHarmonyAvatarThumbnail(url: string): Promise<string> {
+    const retry = this.avatarRemountCounts.get(url) ?? 0;
+    const requestUrl = imageWidthVariant(url, this.CHAT_AVATAR_THUMBNAIL_EDGE);
+    return this.resolveChatThumbnail(url, this.CHAT_AVATAR_THUMBNAIL_EDGE, retry, (): Promise<string> => {
+      if (isAuthProtectedFileUrl(url) || isRemoteSvgUrl(url)) {
+        return resolveDisplayImageUrl(requestUrl, this.AVATAR_DISPLAY_PX, this.AVATAR_DISPLAY_PX, "avatar", this.view.session.convId.value);
+      }
+      if (this.isHarmonyAvatarNeedsFetch(url)) return fetchAuthProtectedFileDisplayUrl(url, "avatar", this.view.session.convId.value);
+      return Promise.resolve(url.startsWith("/static/") ? resolveAuthProtectedFileFetchUrl(url) : requestUrl);
+    });
+  }
+
+  /** 该行头像本轮是否仍被按住（tick 尾参驱动重算）；集合与版本号声明见 chatScrolling 处 */
+  harmonyAvaHoldOf(msg: ImMsgRow, _tick: number = 0): boolean {
+    return this.harmonyAvaHeldIds.has(msg.msgId) && !this.avatarLoadedOf(this.avatarSrcOf(msg));
+  }
+
+  /** 发送确认和媒体回填后延后一拍挂载，避开鸿蒙原生 image 不补绘的时机。 */
   deferHarmonyAvaMount(msgId: string, delayMs: number): void {
     if (msgId.length == 0) return;
     this.harmonyAvaHeldIds.add(msgId);
@@ -558,76 +841,6 @@ export class ChatMedia {
     }, delayMs);
   }
 
-  /** 该行头像原始地址（群聊空白见 avatarRawOfRow；鸿蒙头像挂载判定复用） */
-  private harmonyAvaRawOf(msg: ImMsgRow): string {
-    return this.avatarRawOfRow(msg);
-  }
-
-  /** 已 @load 的行（msgId）：真图淡入的判定依据（创建时 opacity 0，load 后翻 class 走 transition） */
-  private readonly harmonyAvaLoadedIds = new Set<string>();
-
-  /** 超时仍未 load 的行（msgId）：收口成默认头像，先留白不能变成永久空框 */
-  private readonly harmonyAvaTimeoutIds = new Set<string>();
-
-  /** 行头像未加载时的兜底计时器，加载成功或卸载时撤销。 */
-  private readonly harmonyAvaLoadWatchTimers = new Map<string, number>();
-
-  /** 进页 2s 后一律放行真图可见：@load 万一不回调也不能把真图永远摁在 opacity 0
-   *  （放行后真图仍按自身加载时机出现，只是不再有淡入） */
-  readonly harmonyAvaRevealAll = ref<boolean>(false);
-
-  private harmonyAvaFlushTimer = 0;
-
-  /** 60ms 合并刷渲染：逐行 bump tick 会把整表重渲 N 次（页面局部渲染原则） */
-  private scheduleHarmonyAvaFlush(): void {
-    if (this.harmonyAvaFlushTimer != 0) return;
-    this.harmonyAvaFlushTimer = this.view.session.scheduleChatUiTimeout((): void => {
-      this.harmonyAvaFlushTimer = 0;
-      this.avatarResolveTick.value = this.avatarResolveTick.value + 1;
-    }, 60);
-  }
-
-  /** 真图是否已 load（成功才淡入；未 load 前刻意留白，不显示默认头像） */
-  harmonyAvaLoadedOf(msg: ImMsgRow, _tick: number = 0): boolean {
-    return this.harmonyAvaLoadedIds.has(msg.msgId);
-  }
-
-  /** 默认头像（字母+渐变）何时出场：没有地址 / 加载失败 / 解析用尽 / 超时未 load */
-  harmonyAvaFallbackOf(msg: ImMsgRow, _tick: number = 0): boolean {
-    const raw = this.harmonyAvaRawOf(msg);
-    if (raw.length == 0) return true;
-    const failed: boolean = this.view.presentation.isMine(msg) ? this.view.session.myAvatarFailed.value : msg.avatarFailed;
-    if (failed) return true;
-    if (this.avatarDeadUrls.has(raw)) return true;
-    return this.harmonyAvaTimeoutIds.has(msg.msgId);
-  }
-
-  /** 行落地起 6s 内没有任何 @load → 收口默认头像（滑历史/进页都覆盖） */
-  private scheduleHarmonyAvaLoadWatch(msg: ImMsgRow): void {
-    const id = msg.msgId;
-    if (this.harmonyAvaLoadWatchTimers.has(id) || this.harmonyAvaLoadedIds.has(id) || this.harmonyAvaTimeoutIds.has(id)) return;
-    const timer = this.view.session.scheduleChatUiTimeout((): void => {
-      this.harmonyAvaLoadWatchTimers.delete(id);
-      if (this.harmonyAvaRawOf(msg).length == 0) return;
-      this.harmonyAvaTimeoutIds.add(id);
-      this.scheduleHarmonyAvaFlush();
-    }, 6000);
-    if (timer != 0) this.harmonyAvaLoadWatchTimers.set(id, timer);
-  }
-
-  /** 节点 @load：记录已加载（驱动真图淡入）并撤销超时收口。 */
-  handleHarmonyAvatarLoad(msg: ImMsgRow): void {
-    if (!this.view.session.isChatCurrent()) return;
-    const id = msg.msgId;
-    if (this.harmonyAvaLoadedIds.has(id)) return;
-    const timer = this.harmonyAvaLoadWatchTimers.get(id);
-    if (timer != null) this.view.session.cancelChatUiTimeout(timer);
-    this.harmonyAvaLoadWatchTimers.delete(id);
-    this.harmonyAvaLoadedIds.add(id);
-    this.harmonyAvaTimeoutIds.delete(id);
-    this.scheduleHarmonyAvaFlush();
-  }
-
   /**
    * 鸿蒙头像回填落库（须定义在 resolveChatAvatarUrl 之前：UTS 同级函数前向引用报 error18）。
    *
@@ -635,15 +848,27 @@ export class ChatMedia {
    * ②手势/滚动帧里新建的 v-if 节点同样缺补绘帧（翻页加载浮层先例），滑历史正是这个
    * 场景——所以滚动中不落库，等 chatScrolling 变假（停手 160ms）再挂节点。
    */
-  private commitHarmonyAvatarBackfill(url: string, resolved: string, waitTick: number): void {
-    if (!this.view.session.isChatCurrent() || this.avatarDisplayCache.has(url)) return;
+  private commitHarmonyAvatarBackfill(url: string, resolved: string, waitTick: number, epoch: number): void {
+    if (!this.view.session.isChatCurrent()) return;
+    if (epoch != this.chatWindowMediaEpoch) {
+      this.pendingAvatarThumbnails.delete(url);
+      this.avatarAttemptedUrls.delete(url);
+      this.scheduleChatMediaTrim();
+      return;
+    }
+    if (this.avatarDisplayCache.has(url)) {
+      this.pendingAvatarThumbnails.delete(url);
+      return;
+    }
     if (this.view.timeline.chatScrolling.value == true && waitTick < 40) {
       this.view.session.scheduleChatUiTimeout((): void => {
-        this.commitHarmonyAvatarBackfill(url, resolved, waitTick + 1);
+        this.commitHarmonyAvatarBackfill(url, resolved, waitTick + 1, epoch);
       }, 120);
       return;
     }
     this.avatarDisplayCache.set(url, resolved);
+    this.pendingAvatarThumbnails.delete(url);
+    this.scheduleChatMediaTrim();
     this.avatarResolveTick.value = this.avatarResolveTick.value + 1;
   }
 
@@ -658,11 +883,12 @@ export class ChatMedia {
     //   （裁圆由 chat-ava-clip 容器兜底，同消息列表）。
     // #ifdef H5 || WEB || APP-HARMONY
     if (!this.view.session.isChatCurrent() || url.length == 0) return;
+    // Under pressure, keep only one avatar request in flight and do not load for a hidden chat.
+    if (this.view.timeline.chatRenderProtected.value &&
+        (!this.view.session.isChatActive() || this.view.timeline.chatScrolling.value || this.avatarRequests.size > 0)) return;
+    const epoch = this.chatWindowMediaEpoch;
     // #ifdef APP-HARMONY
-    // 鸿蒙只解析「带不上鉴权」的地址：受保护 /api/f/ + 同源 /api/ 路径（用户头像
-    // /api/user/avatar/… 实测直连必空白且无 @error，见 isHarmonyAvatarNeedsFetch）。
-    // 其余普通直链位图/远程 svg 直连可正常渲染，不产生额外下载。
-    if (this.isHarmonyAvatarNeedsFetch(url) != true) return;
+    if (!this.harmonyAvatarNeedsThumbnail(url)) return;
     // #endif
     if (this.avatarDisplayCache.has(url) || this.avatarAttemptedUrls.has(url)) return;
     if (this.avatarRequests.has(url)) return;
@@ -675,6 +901,10 @@ export class ChatMedia {
     const avatarWatchdogTimer = this.view.session.scheduleChatUiTimeout((): void => {
       if (!this.view.session.isChatCurrent() || !this.avatarRequests.has(url)) return;
       this.avatarRequests.delete(url);
+      if (epoch != this.chatWindowMediaEpoch) {
+        this.avatarAttemptedUrls.delete(url);
+        return;
+      }
       const wPrev = this.avatarResolveRetries.get(url);
       const wTries: number = wPrev == null ? 0 : wPrev;
       if (wTries < this.AVATAR_RESOLVE_MAX_RETRIES) {
@@ -691,18 +921,10 @@ export class ChatMedia {
     }, 3000);
     // #endif
     // #ifdef APP-HARMONY
-    // 受保护 /api/f/ 走通用解析（含 H5 blob / SVG 分支）；其余同源 /api/ 路径
-    // （用户头像 /api/user/avatar/…）通用解析会直连透传，改走下载换 temp（公开地址
-    // 多带个 Authorization 也无害），见 isHarmonyAvatarNeedsFetch。
-    let avatarResolveTask: Promise<string> = Promise.resolve(url);
-    if (isAuthProtectedFileUrl(url)) {
-      avatarResolveTask = resolveDisplayImageUrl(url, this.AVATAR_DISPLAY_PX, this.AVATAR_DISPLAY_PX);
-    } else {
-      avatarResolveTask = fetchAuthProtectedFileDisplayUrl(url);
-    }
+    const avatarResolveTask = this.resolveHarmonyAvatarThumbnail(url);
     // #endif
     // #ifndef APP-HARMONY
-    const avatarResolveTask = resolveDisplayImageUrl(url, this.AVATAR_DISPLAY_PX, this.AVATAR_DISPLAY_PX);
+    const avatarResolveTask = resolveDisplayImageUrl(imageWidthVariant(url, IMAGE_AVATAR_WIDTH), this.AVATAR_DISPLAY_PX, this.AVATAR_DISPLAY_PX, "avatar", this.view.session.convId.value);
     // #endif
     avatarResolveTask
       .then((resolved: string) => {
@@ -714,10 +936,22 @@ export class ChatMedia {
           return;
         }
         this.avatarRequests.delete(url);
+        if (epoch != this.chatWindowMediaEpoch) {
+          this.avatarAttemptedUrls.delete(url);
+          if (resolved.startsWith("blob:")) releaseDisplayImageUrl(resolved);
+          this.scheduleChatMediaTrim();
+          return;
+        }
         // 普通地址 / 解析失败回退：保持原地址直连（真机可用，H5 交 @error 兜底字母头像）。
         // 受保护地址回退原址＝本轮解析失败（鸿蒙原址绑不上），退避重试——鸿蒙进页/滑动
         // 会并发出十几个头像下载，个别失败很常见，一次抖动不该整场停在字母兜底。
-        if (resolved == url) {
+        // #ifdef APP-HARMONY
+        const failed = resolved.length == 0;
+        // #endif
+        // #ifndef APP-HARMONY
+        const failed = resolved == url;
+        // #endif
+        if (failed) {
           const prevTries = this.avatarResolveRetries.get(url);
           const tries: number = prevTries == null ? 0 : prevTries;
           if (tries < this.AVATAR_RESOLVE_MAX_RETRIES) {
@@ -739,9 +973,10 @@ export class ChatMedia {
         if (resolved.startsWith("blob:")) this.avatarBlobUrls.add(resolved);
         this.avatarResolveRetries.delete(url);
         // #ifdef APP-HARMONY
+        this.pendingAvatarThumbnails.set(url, resolved);
         // 鸿蒙挂节点时机见 commitHarmonyAvatarBackfill：独立定时器帧起手 + 滚动停稳。
         this.view.session.scheduleChatUiTimeout((): void => {
-          this.commitHarmonyAvatarBackfill(url, resolved, 0);
+          this.commitHarmonyAvatarBackfill(url, resolved, 0, epoch);
         }, 60);
         // #endif
         // #ifndef APP-HARMONY
@@ -755,6 +990,10 @@ export class ChatMedia {
         // #endif
         if (!this.view.session.isChatCurrent()) return;
         this.avatarRequests.delete(url);
+        if (epoch != this.chatWindowMediaEpoch) {
+          this.avatarAttemptedUrls.delete(url);
+          return;
+        }
         // resolveDisplayImageUrl 内部已兜底回退原地址；异常路径同样按失败退避重试
         const prevTries = this.avatarResolveRetries.get(url);
         const tries: number = prevTries == null ? 0 : prevTries;
@@ -771,14 +1010,21 @@ export class ChatMedia {
           this.avatarResolveTick.value = this.avatarResolveTick.value + 1;
           // #endif
         }
+      }).finally((): void => {
+        // Continue the bounded visible-window queue after an avatar completes.
+        // A failed request awaiting its backoff must not be retried immediately by the pump.
+        if (this.view.timeline.chatRenderProtected.value && this.avatarAttemptedUrls.has(url)) this.refreshChatWindowMedia();
       });
     // #endif
   }
 
   releaseChatImages(): void {
+    this.chatWindowMediaEpoch++;
+    this.chatImageGeneration++;
     this.chatImageUrls.forEach((url: string) => { releaseDisplayImageUrl(url); });
     this.chatImageUrls.clear();
     this.chatImageRequests.clear();
+    this.chatImageRetryVersions.clear();
     // ak 原址登记/自愈记账一并清空：会话切换后地址全部失效，防悬挂引用
     this.chatImageAkOrigins.clear();
     this.chatImageAkRetried.clear();
@@ -793,105 +1039,302 @@ export class ChatMedia {
     this.avatarRemountCounts.clear();
     this.avatarSuppressedUrls.clear();
     this.avatarDeadUrls.clear();
+    this.avatarPaintedSources.clear();
+    this.view.session.cancelChatUiTimeout(this.avatarPaintTimer);
+    this.avatarPaintTimer = 0;
     // #ifdef APP-HARMONY
+    if (this.chatThumbnailTrimTimer != 0) clearTimeout(this.chatThumbnailTrimTimer);
+    this.chatThumbnailTrimTimer = 0;
+    this.pendingAvatarThumbnails.clear();
+    this.chatThumbnails.clear(releaseChatImageThumbnail);
     this.harmonyAvaHeldIds.clear();
-    this.harmonyAvaLoadedIds.clear();
-    this.harmonyAvaTimeoutIds.clear();
-    this.harmonyAvaLoadWatchTimers.forEach((timer: number): void => { this.view.session.cancelChatUiTimeout(timer); });
-    this.harmonyAvaLoadWatchTimers.clear();
-    this.view.session.cancelChatUiTimeout(this.harmonyAvaFlushTimer);
-    this.harmonyAvaFlushTimer = 0;
     if (!this.view.session.pageDisposed) this.harmonyAvaSettleTick.value = this.harmonyAvaSettleTick.value + 1;
     // #endif
   }
 
-  /**
-   * /api/f/ 受保护媒体：<image> 带不了 Bearer（H5 会被 ORB 拦成 net::ERR_BLOCKED_BY_ORB），
-   * 经 resolveDisplayImageUrl 带 Bearer 拉取换成可展示地址（H5 blob / App 临时文件），
-   * 解析成功后原位替换；普通地址原样保留。
-   */
-  resolveRowMedia(row: ImMsgRow, allowAk: boolean = true): void {
-    if (!this.view.session.isChatCurrent()) return;
-    if (!this.view.session.isChatActive()) {
-      this.deferredMediaIds.add(row.msgId);
-      return;
+  /** Restore original URLs before discarding paths removed from persistent storage. */
+  refreshAfterLocalMediaClear(): void {
+    const rows = this.view.timeline.messages.value;
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i];
+      if (!row.local) {
+        const original = this.chatMediaOrigins.get(row.imageUrl);
+        if (original != null) row.imageUrl = original;
+        for (let j = 0; j < row.imageAtts.length; j++) {
+          const attachment = row.imageAtts[j];
+          const source = this.chatMediaOrigins.get(attachment.url);
+          if (source != null) attachment.url = source;
+          attachment.thumbnailUrl = "";
+          attachment.loaded = false;
+          attachment.imageFailed = false;
+        }
+      }
+      row.imageThumbnailUrl = "";
+      row.imageLoaded = false;
+      row.imageFailed = false;
+      row.mediaPrepared = false;
+      if (row.videoPlayUrl.indexOf("/nuwax-media/") >= 0 && !isChatVideoPlaying(this.chatVideoKeyOf(row.msgId))) {
+        row.videoPlayUrl = "";
+      }
     }
-    this.deferredMediaIds.delete(row.msgId);
+    this.releaseChatImages();
+    this.releaseChatVideos();
+    this.avatarResolveTick.value = this.avatarResolveTick.value + 1;
+  }
+
+  releaseChatWindowRow(row: ImMsgRow): void {
+    row.mediaPrepared = false;
+    if (this.autoRenderedVideoId.length > 0 && row.msgId == this.autoRenderedVideoId &&
+        !isChatVideoPlaying(this.chatVideoKeyOf(row.msgId))) {
+      row.videoPlayUrl = "";
+      this.autoRenderedVideoId = "";
+    }
     // #ifdef APP-HARMONY
-    // 滚动中落地的行先按住头像挂载，停手后再挂节点（滚动帧里新建的 <image> 补绘不到）
-    if (this.view.timeline.chatScrolling.value == true) this.harmonyAvaHeldIds.add(row.msgId);
-    // 行落地起 6s 内没有 @load 就收口默认头像（先留白等真图不能变成永久空框）
-    this.scheduleHarmonyAvaLoadWatch(row);
-    // #endif
-    // 头像同走受保护/SVG 解析（H5 ORB / App SVG 光栅化；attempted 去重，普通地址零成本）
-    this.resolveChatAvatarUrl(row.senderAvatar);
-    if (row.imageUrl.length > 0) {
-      const url = row.imageUrl;
-      this.resolveChatImage(url, 300, allowAk)
-        .then((resolved: string) => {
-          if (!this.view.session.isChatCurrent()) return;
-          if (resolved != url) {
-            row.imageUrl = resolved;
-            // SVG 换写为 data URL：登记原址，全屏预览按原址重出全屏尺寸那份
-            if (resolved.indexOf("data:image/svg+xml") == 0) {
-              this.chatSvgDataOrigins.set(resolved, url);
-            }
-            // 换地址重载：复位 loading 态（新地址未加载过）
-            row.imageLoaded = false;
-            // Android 原地属性变更不触发 v-for 行重渲：回填后整表重建调度出图
-            this.scheduleChatMediaRefresh();
-            return;
-          }
-          // 受保护解析失败回退原地址：不再有换址重载（原始地址 @error 已不收圈），
-          // 在此终态收圈停灰底，防转圈永不停止；Cookie 命中晚到 @load 不受影响
-          if (isAuthProtectedFileUrl(url) && row.imageLoaded != true) {
-            row.imageLoaded = true;
-            this.scheduleChatMediaRefresh();
-          }
-        })
-        .catch((_e: any | null) => {
-          // 失败保留原地址：交给 <image> 兜底（如平台 Cookie 命中的场景）；
-          // 同上须终态收圈（reject 后无换址重载）
-          console.error(`[ChatImg] 受保护主图解析失败保留原地址 src=${url}`);
-          if (this.view.session.isChatCurrent() && isAuthProtectedFileUrl(url) && row.imageLoaded != true) {
-            row.imageLoaded = true;
-            this.scheduleChatMediaRefresh();
-          }
-        });
+    if (row.imageThumbnailUrl.length > 0) {
+      row.imageThumbnailUrl = "";
+      row.imageLoaded = false;
     }
     for (let i = 0; i < row.imageAtts.length; i++) {
-      const att = row.imageAtts[i];
-      const url = att.url;
-      this.resolveChatImage(url, 260, allowAk)
-        .then((resolved: string) => {
-          if (!this.view.session.isChatCurrent()) return;
-          if (resolved != url) {
-            att.url = resolved;
-            // SVG 换写为 data URL：登记原址（同主图）
-            if (resolved.indexOf("data:image/svg+xml") == 0) {
-              this.chatSvgDataOrigins.set(resolved, url);
-            }
-            // 换地址重载：复位 loading 态（新地址未加载过）
-            att.loaded = false;
-            // 同上：附件图回填后同样要整表重建才在 Android 出图
-            this.scheduleChatMediaRefresh();
-            return;
-          }
-          // 终态收圈（语义同主图回退分支）
-          if (isAuthProtectedFileUrl(url) && att.loaded != true) {
-            att.loaded = true;
-            this.scheduleChatMediaRefresh();
-          }
-        })
-        .catch((_e: any | null) => {
-          // 同上
-          console.error(`[ChatImg] 受保护附件图解析失败保留原地址 src=${url}`);
-          if (this.view.session.isChatCurrent() && isAuthProtectedFileUrl(url) && att.loaded != true) {
-            att.loaded = true;
-            this.scheduleChatMediaRefresh();
-          }
-        });
+      const attachment = row.imageAtts[i];
+      attachment.thumbnailUrl = "";
+      attachment.loaded = false;
     }
+    this.harmonyAvaHeldIds.delete(row.msgId);
+    this.scheduleChatMediaTrim();
+    // #endif
+  }
+
+  restoreCachedChatWindowRow(row: ImMsgRow): void {
+    // #ifdef APP-HARMONY
+    // Even a cached source creates a native image node. Harmony can miss its
+    // first paint if the node is mounted during a scroll. The idle pump reuses
+    // the cached path once scrolling settles.
+    if (this.view.timeline.chatRenderProtected.value || this.view.timeline.chatScrolling.value) return;
+    if (row.imageUrl.length > 0 && !row.imageFailed && row.imageThumbnailUrl.length == 0) {
+      const original = this.chatMediaOrigins.get(row.imageUrl) ?? row.imageUrl;
+      row.imageThumbnailUrl = this.chatThumbnails.cachedPath(this.chatThumbnailKey(original, this.CHAT_ATTACHMENT_THUMBNAIL_EDGE, row.imageRetry));
+    }
+    for (let i = 0; i < row.imageAtts.length; i++) {
+      const attachment = row.imageAtts[i];
+      if (attachment.url.length == 0 || attachment.imageFailed || attachment.thumbnailUrl.length > 0) continue;
+      const original = this.chatMediaOrigins.get(attachment.url) ?? attachment.url;
+      attachment.thumbnailUrl = this.chatThumbnails.cachedPath(this.chatThumbnailKey(original, this.CHAT_ATTACHMENT_THUMBNAIL_EDGE, attachment.imageRetry));
+    }
+    // #endif
+  }
+
+  private chatMediaRowIsCurrent(row: ImMsgRow): boolean {
+    if (!this.view.session.isChatCurrent()) return false;
+    const index = this.view.timeline.chatRowIndices.get(row.msgId);
+    return index != null && index < this.view.timeline.messages.value.length && this.view.timeline.messages.value[index] === row;
+  }
+
+  private chatMediaRowInWindow(row: ImMsgRow): boolean {
+    if (!this.view.session.isChatActive() || !this.chatMediaRowIsCurrent(row)) return false;
+    const index = this.view.timeline.chatRowIndices.get(row.msgId);
+    const range = this.view.timeline.chatRenderWindow.value;
+    return index != null && index >= range.start && index < range.end;
+  }
+
+  private canPrepareChatRowMedia(row: ImMsgRow, epoch: number, binding: number, userInitiated: boolean = false): boolean {
+    // #ifdef APP-HARMONY
+    if (this.view.timeline.chatScrolling.value && !row.local && !userInitiated) return false;
+    // #endif
+    return binding > 0 && epoch == this.chatWindowMediaEpoch && row.historyReservedHeight <= 0 &&
+      this.chatMediaRowInWindow(row) && this.view.timeline.chatRowBindingOf(row) == binding;
+  }
+
+  private setChatPictureResult(row: ImMsgRow, attachment: ImMsgAtt | null, failed: boolean): void {
+    if (attachment == null) {
+      row.imageLoaded = true;
+      row.imageFailed = failed;
+    } else {
+      attachment.loaded = true;
+      attachment.imageFailed = failed;
+    }
+    this.scheduleChatMediaRefresh();
+  }
+
+  retryChatPicture(row: ImMsgRow, attachment: ImMsgAtt | null = null): void {
+    if (!this.chatMediaRowInWindow(row)) return;
+    if (attachment != null && !row.imageAtts.includes(attachment)) return;
+    if (this.chatImageWorkers >= this.CHAT_IMAGE_WORKERS + 1) return;
+    const source = attachment == null ? row.imageUrl : attachment.url;
+    const original = this.chatMediaOrigins.get(source) ?? source;
+    if (attachment == null ? !row.imageFailed : !attachment.imageFailed) return;
+    // #ifdef APP
+    const requestUrl = imageWidthVariant(original, IMAGE_CHAT_WIDTH);
+    if (localMediaResourceKey(requestUrl, getApiBaseUrl()).length > 0) {
+      this.chatImageRetryVersions.set(requestUrl, (this.chatImageRetryVersions.get(requestUrl) ?? 0) + 1);
+      invalidateLocalMediaFile(requestUrl);
+    }
+    // #endif
+    if (attachment == null) {
+      row.imageRetry++;
+      row.imageFailed = false;
+      row.imageLoaded = false;
+      row.imageThumbnailUrl = "";
+      row.imageUrl = original;
+    } else {
+      attachment.imageRetry++;
+      attachment.imageFailed = false;
+      attachment.loaded = false;
+      attachment.thumbnailUrl = "";
+      attachment.url = original;
+    }
+    row.mediaPrepared = false;
+    this.scheduleChatMediaRefresh();
+    this.resolveRowMedia(row, true, attachment);
+  }
+
+  private chatPictureBindingMatches(row: ImMsgRow, attachment: ImMsgAtt | null, url: string, retry: number): boolean {
+    return attachment == null
+      ? row.imageUrl == url && row.imageRetry == retry
+      : attachment.url == url && attachment.imageRetry == retry && row.imageAtts.includes(attachment);
+  }
+
+  private async prepareChatRowImage(row: ImMsgRow, attachment: ImMsgAtt | null, epoch: number, binding: number, userInitiated: boolean): Promise<void> {
+    const url = attachment == null ? row.imageUrl : attachment.url;
+    const retry = attachment == null ? row.imageRetry : attachment.imageRetry;
+    const edge = attachment == null ? 300 : 260;
+    // #ifdef APP
+    const stamp = getImSessionStamp();
+    const conversation = this.view.session.convId.value;
+    // #endif
+    // #ifdef APP-HARMONY
+    // The original URL is stable when the same message is hydrated or the temporary download path changes.
+    const original = this.chatMediaOrigins.get(url) ?? url;
+    const requestUrl = imageWidthVariant(original, this.CHAT_ATTACHMENT_THUMBNAIL_EDGE);
+    const requestVersion = this.chatImageRetryVersions.get(requestUrl) ?? 0;
+    const isCurrent = (): boolean => (this.chatImageRetryVersions.get(requestUrl) ?? 0) == requestVersion &&
+      stamp == getImSessionStamp() && conversation == this.view.session.convId.value &&
+      this.canPrepareChatRowMedia(row, epoch, binding, userInitiated) && this.chatPictureBindingMatches(row, attachment, url, retry);
+    let thumbnail = this.chatThumbnails.cachedPath(this.chatThumbnailKey(original, this.CHAT_ATTACHMENT_THUMBNAIL_EDGE, retry));
+    if (thumbnail.length == 0) {
+      const source = await this.resolveChatImage(requestUrl, edge, retry == 0);
+      // A download can outlive the row. Check this consumer before creating a
+      // PixelMap so a visible row sharing the source can still use it.
+      if (!isCurrent()) return;
+      thumbnail = await this.resolveChatThumbnail(original, this.CHAT_ATTACHMENT_THUMBNAIL_EDGE, retry,
+        (): Promise<string> => Promise.resolve(source));
+    }
+    if (!isCurrent()) return;
+    if (thumbnail.length == 0) {
+      this.setChatPictureResult(row, attachment, true);
+      return;
+    }
+    if (attachment == null) {
+      row.imageThumbnailUrl = thumbnail;
+      row.imageLoaded = false;
+    } else {
+      attachment.thumbnailUrl = thumbnail;
+      attachment.loaded = false;
+    }
+    // #endif
+    // #ifndef APP-HARMONY
+    if (this.chatMediaOrigins.has(url)) return;
+    const requestUrl = imageWidthVariant(url, IMAGE_CHAT_WIDTH);
+    const requestVersion = this.chatImageRetryVersions.get(requestUrl) ?? 0;
+    const resolved = await this.resolveChatImage(requestUrl, edge, retry == 0);
+    if ((this.chatImageRetryVersions.get(requestUrl) ?? 0) != requestVersion) return;
+    // #ifdef APP
+    if (stamp != getImSessionStamp() || conversation != this.view.session.convId.value) return;
+    // #endif
+    if (resolved.length == 0) return;
+    if (!this.canPrepareChatRowMedia(row, epoch, binding, userInitiated)) return;
+    if (!this.chatPictureBindingMatches(row, attachment, url, retry)) return;
+    if (resolved == requestUrl && isAuthProtectedFileUrl(url)) {
+      this.setChatPictureResult(row, attachment, true);
+      return;
+    }
+    if (resolved == url) {
+      if (isAuthProtectedFileUrl(url)) this.setChatPictureResult(row, attachment, true);
+      return;
+    }
+    this.chatMediaOrigins.set(resolved, url);
+    if (resolved.indexOf("data:image/svg+xml") == 0) this.chatSvgDataOrigins.set(resolved, url);
+    if (attachment == null) {
+      row.imageUrl = resolved;
+      row.imageLoaded = false;
+    } else {
+      attachment.url = resolved;
+      attachment.loaded = false;
+    }
+    // #endif
+    this.scheduleChatMediaRefresh();
+  }
+
+  private async prepareChatRowMedia(row: ImMsgRow, epoch: number, binding: number, userInitiated: boolean,
+    retryAttachment: ImMsgAtt | null): Promise<void> {
+    if (userInitiated) {
+      await this.prepareChatRowImage(row, retryAttachment, epoch, binding, true);
+      return;
+    }
+    // #ifdef APP-HARMONY
+    if (this.view.timeline.chatScrolling.value) this.harmonyAvaHeldIds.add(row.msgId);
+    // #endif
+    this.resolveChatAvatarUrl(this.avatarRawOfRow(row));
+    if (row.imageUrl.length > 0 && !row.imageFailed && !row.imageLoaded) {
+      await this.prepareChatRowImage(row, null, epoch, binding, userInitiated);
+    }
+    for (let i = 0; i < row.imageAtts.length; i++) {
+      if (!this.canPrepareChatRowMedia(row, epoch, binding, userInitiated)) return;
+      const attachment = row.imageAtts[i];
+      if (attachment.imageFailed) continue;
+      // #ifdef APP-HARMONY
+      if (attachment.thumbnailUrl.length == 0) await this.prepareChatRowImage(row, attachment, epoch, binding, userInitiated);
+      // #endif
+      // #ifndef APP-HARMONY
+      if (!attachment.loaded) await this.prepareChatRowImage(row, attachment, epoch, binding, userInitiated);
+      // #endif
+    }
+  }
+
+  resolveRowMedia(row: ImMsgRow, userInitiated: boolean = false, retryAttachment: ImMsgAtt | null = null): void {
+    const workerLimit = this.view.timeline.chatRenderProtected.value ? 1 : this.CHAT_IMAGE_WORKERS;
+    if (row.mediaPrepared || this.chatImageWorkers >= workerLimit + (userInitiated ? 1 : 0)) return;
+    if (this.view.timeline.chatScrolling.value && !row.local && !userInitiated) return;
+    const epoch = this.chatWindowMediaEpoch;
+    const binding = this.view.timeline.chatRowBindingOf(row);
+    if (!this.canPrepareChatRowMedia(row, epoch, binding, userInitiated)) return;
+    row.mediaPrepared = true;
+    if (row.imageUrl.length == 0 && row.imageAtts.length == 0) {
+      this.prepareChatRowMedia(row, epoch, binding, userInitiated, retryAttachment);
+      return;
+    }
+    this.chatImageWorkers += 1;
+    this.prepareChatRowMedia(row, epoch, binding, userInitiated, retryAttachment)
+      .catch((_error: any | null): void => {
+        if (this.canPrepareChatRowMedia(row, epoch, binding, userInitiated)) {
+          if (userInitiated) this.setChatPictureResult(row, retryAttachment, true);
+          else {
+            if (row.imageUrl.length > 0 && !row.imageLoaded) this.setChatPictureResult(row, null, true);
+            for (let i = 0; i < row.imageAtts.length; i++) {
+              if (!row.imageAtts[i].loaded) this.setChatPictureResult(row, row.imageAtts[i], true);
+            }
+          }
+        }
+      })
+      .finally((): void => {
+        if (epoch == this.chatWindowMediaEpoch && this.view.timeline.chatRowBindingOf(row) == binding &&
+            !this.canPrepareChatRowMedia(row, epoch, binding, userInitiated)) row.mediaPrepared = false;
+        this.chatImageWorkers -= 1;
+        this.refreshChatWindowMedia();
+      });
+  }
+
+  refreshChatWindowMedia(): void {
+    if (!this.view.session.isChatActive() || this.view.timeline.chatScrolling.value) return;
+    const range = this.view.timeline.chatRenderWindow.value;
+    const rows = this.view.timeline.messages.value;
+    const workerLimit = this.view.timeline.chatRenderProtected.value ? 1 : this.CHAT_IMAGE_WORKERS;
+    for (let i = range.end - 1; i >= range.start; i--) {
+      if (i >= rows.length) continue;
+      // A row may already be prepared while its avatar waited for the pressure queue.
+      if (this.view.timeline.chatRenderProtected.value) this.resolveChatAvatarUrl(this.avatarRawOfRow(rows[i]));
+      if (this.chatImageWorkers < workerLimit) this.resolveRowMedia(rows[i]);
+    }
+    this.preloadChatVideos();
   }
 
   /** 相册图片的上传展示名：路径末段无扩展名（Android content 路径末段是纯数字 id）
@@ -910,47 +1353,6 @@ export class ChatMedia {
     return name;
   }
 
-  // #ifdef APP-HARMONY
-  /** 鸿蒙 <image> 换 src 不重绘（节点挂上后只认首次那个地址）：要让新地址真正上屏，
-   *  必须先把这个地址从挂载闸门里摘掉（节点被卸载）、下一拍再按新地址重建节点。
-   *  本表登记「暂时不许挂载」的地址，由 harmonyImgGateOk 读取。 */
-  private readonly harmonyImgRebuildUrls = new Set<string>();
-
-  /** 强制重建某行主图节点并换成 nextUrl（仅鸿蒙，语义见上）。 */
-  private forceHarmonyImageRebuild(row: ImMsgRow, nextUrl: string): void {
-    const prev = row.imageUrl;
-    this.harmonyImgRebuildUrls.add(prev);
-    this.scheduleChatMediaRefresh();
-    setTimeout((): void => {
-      if (!this.view.session.isChatCurrent()) return;
-      if (row.imageUrl != prev) return;
-      row.imageUrl = nextUrl;
-      this.harmonyImgRebuildUrls.delete(prev);
-      // 新地址未加载过：复位 loading 态（转圈等新节点 onComplete）
-      row.imageLoaded = false;
-      this.scheduleChatMediaRefresh();
-    }, 140);
-  }
-
-  /** 强制重建 rich_text 附件图节点（语义同 forceHarmonyImageRebuild）。 */
-  private forceHarmonyAttRebuild(row: ImMsgRow, index: number, nextUrl: string): void {
-    if (index >= row.imageAtts.length) return;
-    const prev = row.imageAtts[index].url;
-    this.harmonyImgRebuildUrls.add(prev);
-    this.scheduleChatMediaRefresh();
-    setTimeout((): void => {
-      if (!this.view.session.isChatCurrent()) return;
-      if (index >= row.imageAtts.length) return;
-      const curAtt = row.imageAtts[index];
-      if (curAtt.url != prev) return;
-      curAtt.url = nextUrl;
-      this.harmonyImgRebuildUrls.delete(prev);
-      curAtt.loaded = false;
-      this.scheduleChatMediaRefresh();
-    }, 140);
-  }
-
-  // #endif
   /** 可本地优先展示的发送预览地址：非空、且不是带不了鉴权的受保护原址（那种挂上去
    *  只会灰）。相册插件落沙箱的裸路径、Android content:// 、iOS 相册临时路径，
    *  暂存条已用同一地址渲染过 → 各端 <image> 都能直接出图。 */
@@ -988,10 +1390,9 @@ export class ChatMedia {
         // 期间已被别的链路（WS 合并/刷新）换过地址：勿覆盖
         if (row.imageUrl != localPreview) return;
         // #ifdef APP-HARMONY
-        // 本地图始终没 load（没上屏）：ArkUI 不会因换 src 重绘，必须摘节点重建
-        if (row.imageLoaded != true) {
-          this.forceHarmonyImageRebuild(row, resolved);
-          return;
+        if (row.imageThumbnailUrl.length == 0) {
+          row.mediaPrepared = false;
+          row.imageLoaded = false;
         }
         // #endif
         row.imageUrl = resolved;
@@ -1020,10 +1421,9 @@ export class ChatMedia {
         const att = row.imageAtts[index];
         if (att.url != localPreview) return;
         // #ifdef APP-HARMONY
-        // 本地图没上屏：摘节点重建（语义同主图，见 forceHarmonyImageRebuild）
-        if (att.loaded != true) {
-          this.forceHarmonyAttRebuild(row, index, resolved);
-          return;
+        if (att.thumbnailUrl.length == 0) {
+          row.mediaPrepared = false;
+          att.loaded = false;
         }
         // #endif
         att.url = resolved;
@@ -1082,10 +1482,20 @@ export class ChatMedia {
       this.pauseChatVideos();
       return;
     }
+    this.view.timeline.setChatVideoPinned(msgId, true);
     setChatVideoPlaying(this.chatVideoKeyOf(msgId), true);
+    // #ifdef APP
+    // Native controls can start playback without passing through the message-card tap handler.
+    const rowIndex = this.view.timeline.chatRowIndices.get(msgId);
+    const rows = this.view.timeline.messages.value;
+    if (rowIndex != null && rowIndex >= 0 && rowIndex < rows.length && rows[rowIndex].msgId == msgId) {
+      this.cacheChatVideoAfterPlay(rows[rowIndex]);
+    }
+    // #endif
   }
 
   handleVideoPaused(msgId: string): void {
+    this.view.timeline.setChatVideoPinned(msgId, false);
     setChatVideoPlaying(this.chatVideoKeyOf(msgId), false);
   }
 
@@ -1103,7 +1513,7 @@ export class ChatMedia {
    *  全屏态播完「停留在全屏页」——不主动 exitFullScreen（用户要求：播完不回上一页），
    *  由用户自己点返回退全屏；退全屏后内联播放器同样停在首帧。 */
   handleVideoEnded(msgId: string): void {
-    setChatVideoPlaying(this.chatVideoKeyOf(msgId), false);
+    this.handleVideoPaused(msgId);
     const el = this.getChatVideoElement(msgId);
     if (el == null) {
       return;
@@ -1122,7 +1532,7 @@ export class ChatMedia {
         if (row.msgId == msgId) {
           if (isAuthProtectedFileUrl(row.videoUrl) && row.videoPlayUrl.length > 0) {
             this.videoRetryIds.add(msgId);
-            setChatVideoPlaying(this.chatVideoKeyOf(msgId), false);
+            this.handleVideoPaused(msgId);
             this.chatVideoResolved.delete(row.videoUrl);
             row.videoPlayUrl = "";
             this.preloadChatVideoRow(msgId, row.videoUrl, false);
@@ -1196,6 +1606,9 @@ export class ChatMedia {
         el.pause();
       } else {
         el.play();
+        // #ifdef APP
+        this.cacheChatVideoAfterPlay(msg);
+        // #endif
       }
       return;
     }
@@ -1443,44 +1856,7 @@ export class ChatMedia {
   //     拿时间猜窗口），用 onReady 这个真实首帧完成信号即可，图标不会「晚 1~2 秒」。
   // 实现：首帧只画骨架（页签不渲染内容、消息不落地），onReady 同一批放行页签内容 +
   // 首屏数据 + 头像真图 → 页签与内容、图标与文案同拍出现。
-  /** 聊天图片挂载闸门（仅鸿蒙模板分支引用，不占 Android 渲染 lambda 255 位）：
-   *  受保护 /api/f/ 原址带不了 Bearer 必加载失败，而鸿蒙已挂节点换新 src 不重绘
-   *  （[[harmony-avatar-load-refresh-loop]]）→ 未解析出本地 temp 前干脆不挂 <image>，
-   *  等回填后由 v-for key/条件变化新建节点才出图；灰底与转圈仍由 box/spinbox 承担。
-   *  非受保护直链、本地 temp（/data/storage/…）照常挂载。 */
-  harmonyImgGateOk(url: string): boolean {
-    return url.length > 0 && isAuthProtectedFileUrl(url) != true && this.harmonyImgRebuildUrls.has(url) != true;
-  }
-
-  /** 鸿蒙「灰底热区」点击（<image> 未挂载期间的兜底）：先按需整段下载成 temp 再预览，
-   *  别把带不了 Bearer 的原址直接丢给预览器（那里同样是空白）；重试后仍回退原址＝
-   *  下载终态失败，原址预览只会得到空白页（用户视角「预览失败」），明确 toast 收场。 */
-  handleHarmonyPendingImageTap(url: string): void {
-    if (this.view.gestures.pageTapSwallowed()) return;
-    if (url.length == 0) return;
-    if (this.harmonyImgGateOk(url) == true) return;
-    this.resolveChatImage(url, 260, false)
-      .then((resolved: string) => {
-        if (!this.view.session.isChatCurrent()) return;
-        if (resolved == url) {
-          uni.showToast({ title: t("Mobile.Intervention.McpAsk.previewImageFailed"), icon: "none" });
-          return;
-        }
-        previewImageCompat([resolved], resolved);
-      })
-      .catch((_e: any | null) => {
-        if (!this.view.session.isChatCurrent()) return;
-        uni.showToast({ title: t("Mobile.Intervention.McpAsk.previewImageFailed"), icon: "none" });
-      });
-  }
-
   readonly harmonyImgOn = ref(false);
-
-  /** 真图淡入拍（仅头像用；仅鸿蒙模板分支引用，不占 Android 渲染 lambda 255 位）：
-   *  挂载后隔约 3 帧再翻，让真图节点先以 opacity 0 挂稳、由 class 变更驱动
-   *  transition 淡入（ArkUI 无 @keyframes，transition 须有属性变更才动）。晚于本拍
-   *  才解析回填的头像挂载即 --shown 直出（个别行硬切，可接受）。 */
-  readonly avaFadeOn = ref(false);
 
   /** 首帧渲染完成（onReady 兑现）时调用：放页签内容/真图、并释放 initHistory 落首屏。 */
   private harmonyFirstPaintResolve: (() => void) | null = null;
@@ -1516,108 +1892,71 @@ export class ChatMedia {
     this.harmonyFirstPaintTimer = this.view.session.scheduleChatUiTimeout((): void => {
       this.harmonyFirstPaintTimer = 0;
       this.harmonyImgOn.value = true;
-      this.avaFadeOn.value = true;
       this.notifyHarmonyFirstPaint();
     }, 2000);
   }
 
   // #endif
-  /** 图片渲染失败诊断（Q4：Android 不出图排查——logcat 抓 [ChatImg] 定位失败 src）。 */
-  /** 主图渲染完成：收 loading 态。字段+整表刷新（App-Android 原地属性变更不触发
-   * v-for 行重渲，videoPlayUrl 回填同款）。 */
+  private chatPictureIsCurrent(row: ImMsgRow, attachment: ImMsgAtt | null): boolean {
+    return this.chatMediaRowInWindow(row) && (attachment == null || row.imageAtts.includes(attachment));
+  }
+
+  private handleChatPictureError(row: ImMsgRow, attachment: ImMsgAtt | null): void {
+    if (!this.chatPictureIsCurrent(row, attachment)) return;
+    // #ifdef APP-HARMONY
+    // The native image uses a local thumbnail, although the row still holds
+    // the protected original URL. A thumbnail render error is actionable.
+    const thumbnail = attachment == null ? row.imageThumbnailUrl : attachment.thumbnailUrl;
+    if (thumbnail.length == 0) return;
+    this.setChatPictureResult(row, attachment, true);
+    return;
+    // #endif
+    // #ifndef APP-HARMONY
+    const source = attachment == null ? row.imageUrl : attachment.url;
+    const origin = this.chatImageAkOrigins.get(source);
+    if (origin == null || this.chatImageAkRetried.has(source)) {
+      // The preparation task still owns the first load of a protected source.
+      if (origin == null && isAuthProtectedFileUrl(source)) return;
+      this.setChatPictureResult(row, attachment, true);
+      return;
+    }
+    this.chatImageAkRetried.add(source);
+    const retry = attachment == null ? row.imageRetry : attachment.imageRetry;
+    this.resolveChatImage(origin, attachment == null ? 300 : 260, false).then((resolved: string): void => {
+      if (!this.chatPictureIsCurrent(row, attachment) || !this.chatPictureBindingMatches(row, attachment, source, retry)) return;
+      if (resolved == origin) {
+        this.setChatPictureResult(row, attachment, true);
+      } else if (attachment == null) {
+        row.imageUrl = resolved;
+        row.imageLoaded = false;
+        this.scheduleChatMediaRefresh();
+      } else {
+        attachment.url = resolved;
+        attachment.loaded = false;
+        this.scheduleChatMediaRefresh();
+      }
+    }).catch((_error: any | null): void => {
+      if (this.chatPictureIsCurrent(row, attachment) && this.chatPictureBindingMatches(row, attachment, source, retry)) {
+        this.setChatPictureResult(row, attachment, true);
+      }
+    });
+    // #endif
+  }
+
   handleImageRenderLoaded(msg: ImMsgRow): void {
-    if (msg.imageLoaded) return;
-    msg.imageLoaded = true;
-    this.scheduleChatMediaRefresh();
+    if (!msg.imageLoaded && !msg.imageFailed && this.chatPictureIsCurrent(msg, null)) this.setChatPictureResult(msg, null, false);
   }
 
   handleImageRenderError(msg: ImMsgRow): void {
-    if (msg.imageLoaded) return;
-    // 受保护地址（/api/f/）分两态：原始地址渲染失败是常态（<image> 带不了 Bearer），
-    // resolveRowMedia 正在解析、成功后换地址重载——不收圈，转圈贯穿解析等待期；
-    // 已换的 ak 直链展示地址失败（ak 过期/该端 <image> 不跟 302）则按原址回落
-    // 整段下载自愈一次（视频 handleVideoError 同款），下载也失败才终态收圈停灰底。
-    if (isAuthProtectedFileUrl(msg.imageUrl)) {
-      const origin = this.chatImageAkOrigins.get(msg.imageUrl);
-      if (origin != null && this.chatImageAkRetried.has(msg.imageUrl) != true) {
-        this.chatImageAkRetried.add(msg.imageUrl);
-        console.error(`[ChatImg] 主图 ak 直链渲染失败，回落整段下载 msgId=${msg.msgId} src=${msg.imageUrl}`);
-        this.resolveChatImage(origin, 300, false)
-          .then((resolved: string) => {
-            if (!this.view.session.isChatCurrent()) return;
-            if (resolved != origin) {
-              msg.imageUrl = resolved;
-              // 换地址重载：复位 loading 态（新地址未加载过）
-              msg.imageLoaded = false;
-              this.scheduleChatMediaRefresh();
-              return;
-            }
-            // 下载兜底也失败（回退原地址）：终态收圈（resolveRowMedia 回退分支同口径）
-            if (msg.imageLoaded != true) {
-              msg.imageLoaded = true;
-              this.scheduleChatMediaRefresh();
-            }
-          })
-          .catch((_e: any | null) => {
-            if (this.view.session.isChatCurrent() && msg.imageLoaded != true) {
-              msg.imageLoaded = true;
-              this.scheduleChatMediaRefresh();
-            }
-          });
-        return;
-      }
-      console.error(`[ChatImg] 主图原始地址渲染失败（解析换址在途，保持转圈） msgId=${msg.msgId} src=${msg.imageUrl}`);
-      return;
-    }
-    msg.imageLoaded = true;
-    this.scheduleChatMediaRefresh();
-    console.error(`[ChatImg] 主图渲染失败 msgId=${msg.msgId} src=${msg.imageUrl}`);
+    this.handleChatPictureError(msg, null);
   }
 
-  /** 附件图渲染完成：收 loading 态（机制同主图）。 */
-  handleAttImageRenderLoaded(att: ImMsgAtt): void {
-    if (att.loaded) return;
-    att.loaded = true;
-    this.scheduleChatMediaRefresh();
+  handleAttImageRenderLoaded(msg: ImMsgRow, att: ImMsgAtt): void {
+    if (!att.loaded && !att.imageFailed && this.chatPictureIsCurrent(msg, att)) this.setChatPictureResult(msg, att, false);
   }
 
-  handleAttImageRenderError(att: ImMsgAtt): void {
-    if (att.loaded) return;
-    // 语义同主图：原始受保护地址失败=解析换址在途，保持转圈；ak 直链展示地址失败
-    // 按原址回落整段下载自愈一次；终态失败才收圈
-    if (isAuthProtectedFileUrl(att.url)) {
-      const origin = this.chatImageAkOrigins.get(att.url);
-      if (origin != null && this.chatImageAkRetried.has(att.url) != true) {
-        this.chatImageAkRetried.add(att.url);
-        console.error(`[ChatImg] 附件图 ak 直链渲染失败，回落整段下载 src=${att.url}`);
-        this.resolveChatImage(origin, 260, false)
-          .then((resolved: string) => {
-            if (!this.view.session.isChatCurrent()) return;
-            if (resolved != origin) {
-              att.url = resolved;
-              att.loaded = false;
-              this.scheduleChatMediaRefresh();
-              return;
-            }
-            if (att.loaded != true) {
-              att.loaded = true;
-              this.scheduleChatMediaRefresh();
-            }
-          })
-          .catch((_e: any | null) => {
-            if (this.view.session.isChatCurrent() && att.loaded != true) {
-              att.loaded = true;
-              this.scheduleChatMediaRefresh();
-            }
-          });
-        return;
-      }
-      console.error(`[ChatImg] 附件图原始地址渲染失败（解析换址在途，保持转圈） src=${att.url}`);
-      return;
-    }
-    att.loaded = true;
-    this.scheduleChatMediaRefresh();
-    console.error(`[ChatImg] 附件图渲染失败 src=${att.url}`);
+  handleAttImageRenderError(msg: ImMsgRow, att: ImMsgAtt): void {
+    this.handleChatPictureError(msg, att);
   }
 
   // ===== 头像 =====
@@ -1634,7 +1973,7 @@ export class ChatMedia {
     if (this.avatarSuppressedUrls.has(url) || this.avatarDeadUrls.has(url)) return "";
     // 同源 /api/ 路径（用户头像 /api/user/avatar/…）鸿蒙直连不上鉴权：未解析前不挂节点，
     // 等 Bearer 下载换 temp 回填（挂着必失败，还会把字母兜底标死）。
-    if (this.isHarmonyAvatarNeedsFetch(url)) return "";
+    if (this.harmonyAvatarNeedsThumbnail(url)) return "";
     // 站点根相对地址在 App <image> 里按「本地文件」解析必失败（H5 按页面源解析故正常，
     // 正是「H5 对、鸿蒙错」的分端差异）：其余 /static/ 等补全再绑。
     // 只补这两种前缀——沙箱绝对路径（/data/storage/…）本身就是可展示地址，不能动。
@@ -1652,7 +1991,7 @@ export class ChatMedia {
     if (raw.length > 0) {
       const hit = this.avatarDisplayCache.get(raw);
       if (hit != null) return hit;
-      return this.h5HideUnresolvedProtected(raw);
+      return imageWidthVariant(this.h5HideUnresolvedProtected(raw), IMAGE_AVATAR_WIDTH);
     }
     return raw;
   }
@@ -1670,7 +2009,9 @@ export class ChatMedia {
     return msg.avatarFailed;
   }
 
-  handleAvatarError(msg: ImMsgRow): void {
+  handleAvatarError(msg: ImMsgRow, source: string): void {
+    if (source.length == 0 || !this.chatMediaRowIsCurrent(msg) || this.avatarSrcOf(msg) != source) return;
+    this.avatarPaintedSources.delete(source);
     // #ifdef APP-HARMONY
     // 鸿蒙「已挂节点换新 src 不重绘，只有新挂载的节点才绘制」：加载失败若只置失败标记，
     // 原节点会一直停在空白（字母层露出来＝用户看到「默认头像」，且永不恢复）。这里做
@@ -1726,13 +2067,13 @@ export class ChatMedia {
     return trimmed.charAt(0).toUpperCase();
   }
 
-  avatarGradient(name: string): string {
+  avatarToneClass(name: string): string {
     let sum = 0;
     for (let i = 0; i < name.length; i++) {
       const code = name.charCodeAt(i);
       if (code == null) continue;
       sum += code;
     }
-    return this.AVATAR_GRADIENTS[sum % this.AVATAR_GRADIENTS.length];
+    return "chat-ava-tone-" + sum % 5;
   }
 }

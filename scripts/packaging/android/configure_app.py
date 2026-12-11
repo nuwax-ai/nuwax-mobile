@@ -47,6 +47,11 @@ ENABLE_HX_DEBUG = os.environ.get("ENABLE_HX_DEBUG", "1") != "0"
 # 默认关闭：DCloud 运行时反射重、官方无 keep 支持，属高风险；显式 NUWAX_ENABLE_R8=1 才开启。
 # 开启后须真机全量冒烟（EasyCom/支付/OAuth/分享/定位/扫码/cmark/ESP）。
 ENABLE_R8 = os.environ.get("NUWAX_ENABLE_R8", "0") == "1"
+# 网络安全配置信任哪些 CA（抓包用）。云打包自动合并 nativeResources/android/res，离线打包需手动注入：
+#   auto：base-config 只信系统 CA，debug-overrides 让 debuggable 包（调试基座 / debug 变体）信任用户 CA；
+#   1   ：base-config 也信任用户 CA，供内测 Release 包用 Charles / ProxyPin 抓 HTTPS；
+#   0   ：只信系统 CA 且不写 debug-overrides，正式包固定。
+TRUST_USER_CA = (os.environ.get("NUWAX_ANDROID_TRUST_USER_CA") or "auto").strip().lower()
 # Android 变体签名模式：release 时 debug/release 两个变体统一使用正式证书。
 ANDROID_SIGNING_MODE = os.environ.get("ANDROID_SIGNING_MODE", "debug").strip().lower()
 if ANDROID_SIGNING_MODE not in {"debug", "release"}:
@@ -675,6 +680,78 @@ def configure_push_notification_icons() -> None:
     print("✓ Android 通用推送图标已注入 drawable/push_small + drawable/push")
 
 
+NSC_SOURCE = PROJECT_ROOT / "nativeResources/android/res/xml/network_security_config.xml"
+NSC_XML_PATH = Path("app/src/main/res/xml/network_security_config.xml")
+NSC_MANIFEST_ATTR = 'android:networkSecurityConfig="@xml/network_security_config"'
+TRUST_USER_CA_SUMMARY = {
+    "auto": "只信系统 CA，debuggable 包信任用户 CA",
+    "1": "base-config 信任用户 CA（内测包抓包）",
+    "0": "只信系统 CA（正式包）",
+}
+
+
+def render_network_security_config(mode: str = TRUST_USER_CA) -> str:
+    """按信任用户 CA 的模式改写共用源，返回要写进离线宿主的 XML 文本。
+
+    云打包自动合并 ``nativeResources/android/res``；离线打包没有这一步，由本函数替代。
+    ``auto`` 原样输出（``<debug-overrides>`` 只对 debuggable 包生效）；``1`` 让 ``<base-config>``
+    也信任用户安装的 CA，供内测 Release 包抓 HTTPS；``0`` 删除全部 user 锚点与
+    ``<debug-overrides>``，供正式包使用。
+    """
+    if mode not in TRUST_USER_CA_SUMMARY:
+        die(f"NUWAX_ANDROID_TRUST_USER_CA 只支持 auto、0、1，当前={mode}")
+    if not NSC_SOURCE.is_file():
+        die(f"缺少 Android 网络安全配置：{NSC_SOURCE}")
+
+    tree = ET.parse(NSC_SOURCE)
+    root = tree.getroot()
+    if root.tag != "network-security-config":
+        die(f"{NSC_SOURCE} 根节点必须是 <network-security-config>")
+    base = root.find("base-config")
+    anchors = base.find("trust-anchors") if base is not None else None
+    if anchors is None:
+        die(f"{NSC_SOURCE} 缺少 <base-config><trust-anchors>")
+
+    if mode == "1":
+        if not any(item.get("src") == "user" for item in anchors.findall("certificates")):
+            ET.SubElement(anchors, "certificates", {"src": "user"})
+    elif mode == "0":
+        # 先取出全部节点再删，避免边遍历边改子节点列表。
+        for parent in list(root.iter()):
+            for child in list(parent):
+                if child.tag == "debug-overrides" or (
+                    child.tag == "certificates" and child.get("src") == "user"
+                ):
+                    parent.remove(child)
+
+    ET.indent(tree, space="    ")
+    return '<?xml version="1.0" encoding="utf-8"?>\n' + ET.tostring(root, encoding="unicode") + "\n"
+
+
+def configure_network_security_config(project: Path, mode: str = TRUST_USER_CA) -> None:
+    """把共用源按模式写进离线宿主，并在宿主 application 上引用它。
+
+    XML 每次都重新生成：离线 SDK 工作副本会在内测包与正式包之间复用，上一轮写入的
+    user 锚点必须能被这一轮覆盖。清单上的引用只插一次（幂等）。
+    """
+    xml_path = project / NSC_XML_PATH
+    xml_path.parent.mkdir(parents=True, exist_ok=True)
+    xml_path.write_text(render_network_security_config(mode), encoding="utf-8")
+
+    manifest = project / "app/src/main/AndroidManifest.xml"
+    text = manifest.read_text(encoding="utf-8")
+    if NSC_MANIFEST_ATTR not in text:
+        if "android:networkSecurityConfig" in text:
+            die(f"{manifest} 已声明其它 networkSecurityConfig，请先清理")
+        if text.count("<application") != 1:
+            die(f"{manifest} 找不到唯一的 <application> 节点")
+        manifest.write_text(
+            text.replace("<application", f"<application {NSC_MANIFEST_ATTR}", 1),
+            encoding="utf-8",
+        )
+    print(f"✓ Android 网络安全配置已注入：{TRUST_USER_CA_SUMMARY[mode]}")
+
+
 def find_debug_server_aar() -> Path | None:
     """在离线 SDK 中定位 debug-server-release.aar（HX 日志/资源同步依赖）。"""
     candidates = [
@@ -960,6 +1037,7 @@ def main() -> None:
     configure_splash_screen()
     configure_launcher_icon()
     configure_push_notification_icons()
+    configure_network_security_config(PROJ)
     enable_hx_debug_channel()
     print("完成 configure_app")
 

@@ -536,9 +536,15 @@ struct NuwaxVoipMedia {
           if (resources.length > 0) event.request.grant(resources); else event.request.deny()
         })
       if (this.showVideo()) {
-        Column().width('100%').height(320).linearGradient({
-          direction: GradientDirection.Bottom, colors: [[Color.Transparent, 0], ['#D9000000', 1]]
-        }).expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.BOTTOM]).hitTestBehavior(HitTestMode.None)
+        // Match the video layer's full-screen bounds before anchoring the shade.
+        // Expanding only the short gradient can leave the navigation area unshaded.
+        Stack({ alignContent: Alignment.Bottom }) {
+          Column().width('100%').height(320).linearGradient({
+            direction: GradientDirection.Bottom, colors: [[Color.Transparent, 0], ['#D9000000', 1]]
+          })
+        }.width('100%').height('100%')
+          .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
+          .hitTestBehavior(HitTestMode.None)
       }
       Column() {
         this.header()

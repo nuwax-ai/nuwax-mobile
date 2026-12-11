@@ -253,6 +253,7 @@ HBuilderX、导出资源、离线 SDK 三者的版本必须一致，脚本在三
 | `ANDROID_BUILD_TYPE` | Android 变体，`debug` 或 `release` | 基座默认 debug；tester 默认 release，release 固定 release |
 | `ANDROID_SIGNING_MODE` | Android 签名，`release` 用正式证书 | 三条链都默认 release；tester 可覆盖，release 固定 release |
 | `NUWAX_ENABLE_R8=1` | Android 开启 R8 裁剪，风险高，需真机全量回归 | 关 |
+| `NUWAX_ANDROID_TRUST_USER_CA` | Android 网络安全配置是否信任用户安装的 CA（抓包）；`auto` 仅 debuggable 包信任，`1` Release 变体也信任，`0` 只信系统 CA 并校验产物 | 基座 auto；tester 默认 1；release 固定 0 |
 | `NUWAX_IOS_STANDALONE=1` | iOS 出独立运行包，`ipatype=2`，无 DebugServe | `ios-tester` 固定 1 |
 | `NUWAX_IOS_FORMAL=1` | iOS 出 App Store 正式包 | 关，没有 make 目标 |
 | `NUWAX_IOS_PUSH_PROVIDER` | iOS 推送通道，`apns` 或 `unipush`；旧名 `NUWAX_IOS_VOIP_PUSH_PROVIDER` 仍可用 | `package-ios.sh` 里是 `unipush`，直接调 `ios_push_config.py` 时是 `apns` |

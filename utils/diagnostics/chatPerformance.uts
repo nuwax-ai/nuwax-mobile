@@ -1,0 +1,130 @@
+import { appForegroundRevision, isAppInBackground } from "@/utils/appLifecycle";
+import { recordDiagnosticMeasurements } from "./events";
+import { canRecordLocalDiagnosticLogs } from "./reports";
+
+const CHAT_ROUTE = "/pages/message/chat";
+const SAMPLE_MS = 8000;
+let liveChats = 0;
+
+/** The window counts Vue row keys. Native view allocation and process memory are measured on-device. */
+export class ChatPerformance {
+  private instance: string;
+  private entry = "page";
+  private generation = 0;
+  private started = false;
+  private foreground = -1;
+  private nextWindowAt = 0;
+  private nextPageAt = 0;
+  private nextAnchorAt = 0;
+  private keys = new Map<string, string>();
+  private samples = 0;
+  private added = 0;
+  private removed = 0;
+  private rebound = 0;
+  private peak = 0;
+  private imageWorkers = 0;
+  private thumbnailEntries = 0;
+  private firstVisibleIndex = 0;
+  private retiredRowsTotal = 0;
+
+  constructor(instance: string) {
+    this.instance = instance;
+  }
+
+  start(preloaded: boolean, generation: number): void {
+    if (this.started) return;
+    this.started = true;
+    liveChats++;
+    this.entry = preloaded ? "pull" : "page";
+    this.generation = generation;
+  }
+
+  private context(stage: string): string {
+    const background = isAppInBackground() ? 1 : 0;
+    return `list_instance=${this.instance} foreground=${appForegroundRevision.value} background=${background}` +
+      ` entry=${this.entry} generation=${this.generation} stage=${stage}`;
+  }
+
+  lifecycle(event: string, stage: string, rows: number): void {
+    if (!this.started) return;
+    if (event == "hide" || event == "dispose") this.flushWindow(stage, rows);
+    if (event == "dispose") {
+      this.started = false;
+      liveChats--;
+      this.keys.clear();
+    }
+    recordDiagnosticMeasurements("chat_lifecycle", CHAT_ROUTE,
+      `${this.context(stage)} event=${event} rows=${rows} live=${liveChats}`);
+  }
+
+  window(stage: string, rows: number, keys: Map<string, string>, imageWorkers: number = 0, thumbnailEntries: number = 0,
+    firstVisibleIndex: number = 0, retiredRowsTotal: number = 0): void {
+    if (!this.started || isAppInBackground() || !canRecordLocalDiagnosticLogs()) return;
+    const foreground = appForegroundRevision.value;
+    if (foreground != this.foreground) {
+      this.foreground = foreground;
+      this.nextWindowAt = 0;
+      this.resetWindowCounts();
+    }
+    this.keys.forEach((_id: string, key: string): void => {
+      if (!keys.has(key)) this.removed++;
+    });
+    keys.forEach((id: string, key: string): void => {
+      const previous = this.keys.get(key);
+      if (previous == null) this.added++;
+      else if (previous != id) this.rebound++;
+    });
+    this.keys = keys;
+    this.samples++;
+    this.peak = Math.max(this.peak, keys.size);
+    this.imageWorkers = imageWorkers;
+    this.thumbnailEntries = thumbnailEntries;
+    this.firstVisibleIndex = firstVisibleIndex;
+    this.retiredRowsTotal = retiredRowsTotal;
+    const now = Date.now();
+    if (now >= this.nextWindowAt) {
+      this.nextWindowAt = now + SAMPLE_MS;
+      this.flushWindow(stage, rows);
+    }
+  }
+
+  private resetWindowCounts(): void {
+    this.samples = 0;
+    this.added = 0;
+    this.removed = 0;
+    this.rebound = 0;
+    this.peak = 0;
+  }
+
+  private flushWindow(stage: string, rows: number): void {
+    if (this.samples == 0) return;
+    if (this.foreground == appForegroundRevision.value) {
+      recordDiagnosticMeasurements("chat_window", CHAT_ROUTE,
+        `${this.context(stage)} rows=${rows} active_rows=${this.keys.size} peak_active_rows=${this.peak}` +
+        ` updates=${this.samples} added_keys=${this.added} removed_keys=${this.removed} rebound_keys=${this.rebound}` +
+        ` image_workers=${this.imageWorkers} thumbnail_entries=${this.thumbnailEntries}` +
+        ` first_visible_index=${this.firstVisibleIndex} retired_rows_total=${this.retiredRowsTotal}`);
+    }
+    this.resetWindowCounts();
+  }
+
+  historyPage(stage: string, rows: number, records: number, started: number, received: number, ok: boolean): void {
+    if (started == 0 || !this.started || isAppInBackground()) return;
+    const now = Date.now();
+    const applyMs = Math.max(0, now - received);
+    if (ok && applyMs < 500 && now < this.nextPageAt) return;
+    this.nextPageAt = now + SAMPLE_MS;
+    const result = ok ? "ok" : "failed";
+    recordDiagnosticMeasurements("chat_history_page", CHAT_ROUTE,
+      `${this.context(stage)} rows=${rows} records=${records} result=${result}` +
+      ` source_ms=${Math.max(0, received - started)} apply_ms=${applyMs}`);
+  }
+
+  historyAnchor(stage: string, rows: number, index: number, cache: string): void {
+    const now = Date.now();
+    if (!this.started || rows < 100 || now < this.nextAnchorAt || isAppInBackground() || !canRecordLocalDiagnosticLogs()) return;
+    this.nextAnchorAt = now + 1000;
+    recordDiagnosticMeasurements("chat_history_anchor", CHAT_ROUTE,
+      `${this.context(stage)} rows=${rows} first_visible_index=${index} ${cache}`);
+  }
+}

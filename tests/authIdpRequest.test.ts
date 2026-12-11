@@ -123,3 +123,33 @@ describe('IM 承接的真实请求层鉴权隔离', () => {
     expect((await result).data.convId).toBe('9007199254740995');
   });
 });
+
+describe('鉴权响应晚于同一会话的凭证更新', () => {
+  it('用新凭证重试一次 GET，同时保留当前登录会话', async () => {
+    state.storage.set('AUTH_SESSION_ID', 'same-login');
+    const result = request({ url: '/api/user/identity/list', method: 'GET' });
+    const first = state.pending;
+    state.storage.set('ACCESS_TOKEN', 'replacement');
+
+    respond('4010');
+    expect(state.pending).not.toBe(first);
+    expect(state.bearer.mock.calls.at(-1)?.[1]).toBe('replacement');
+    respond('0000');
+    expect((await result).code).toBe('0000');
+    expect(state.clear).not.toHaveBeenCalled();
+    expect(state.redirect).not.toHaveBeenCalled();
+  });
+
+  it('把失败返回给写操作的调用方，保留新凭证', async () => {
+    state.storage.set('AUTH_SESSION_ID', 'same-login');
+    const result = request({ url: '/api/user/identity/update', method: 'POST' });
+    const first = state.pending;
+    state.storage.set('ACCESS_TOKEN', 'replacement');
+
+    respond('4010');
+    expect((await result).code).toBe('4010');
+    expect(state.pending).toBe(first);
+    expect(state.clear).not.toHaveBeenCalled();
+    expect(state.redirect).not.toHaveBeenCalled();
+  });
+});

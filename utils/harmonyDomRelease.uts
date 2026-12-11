@@ -1,0 +1,364 @@
+import { getCurrentInstance, onMounted, onUnmounted, onUpdated } from "vue";
+
+/**
+ * 鸿蒙：节点离屏后显式释放整棵子树。
+ *
+ * uni-app x 鸿蒙运行时在 <image> 上注册的 onComplete / onError、可点击 <text> 的 onClick，回调由原生侧
+ * 持有，闭包又捕获元素自身；已移除节点的原生 FrameNode 也不随 JS 包装对象回收。运行时的 removeChild
+ * 只清理被直接移除的那个节点，元素的 dispose 只在整页销毁时才调用。消息行离屏后行内节点没人清理：
+ * 回调 → 元素 → __vueParentComponent 把整行组件实例和整行 DOM 钉在堆里，原生节点也一并留下
+ * （实测翻页到 580 条后 ArkTS 堆读数约 395 MiB、原生堆约 928 MiB，快速回滑时 OutOfMemoryError；
+ * 只释放图片和文本的对照里，原生堆读数仍有 600–900 MiB）。
+ *
+ * 释放必须排在运行时把这次移除排版完之后。文本、图片的测量函数登记在排版节点上，dispose 不清它；
+ * 排版引擎若再量到一个已 dispose 的节点，回调里读到的 frameNode 已是空，整个页面直接 JS 崩溃
+ * （实测等待释放的节点一多就当场释放时，下一轮排版就报 Cannot read property attribute of null）。
+ * 所以这里一律等页面渲染完再释放，快滑时也不同步兜底。
+ *
+ * 只等一帧还不够。运行时把新挂上来的节点的原生挂载排在下一轮渲染里，这一轮的帧末回调会先于它执行；
+ * 节点在这中间被释放，那个挂载回来时就找不到父节点（parent slot frameNode is null）。所以帧末回调里
+ * 再等一次。随整棵子树离屏的后代没有走过 removeChild，排队中的挂载不会被撤销，释放前先替它们摘下来。
+ *
+ * 只在鸿蒙生效，其它平台的 useReleaseDetachedDom 是空操作。
+ */
+
+/** 释放判断只依赖元素的最小接口，鸿蒙上由 UniElement 直接满足。 */
+export interface ReleaseCandidate {
+  isConnected: boolean;
+  parentNode: ReleaseCandidate | null;
+  children: ReleaseCandidate[];
+}
+
+type RootReader = () => ReleaseCandidate | null;
+type Dispose = (node: ReleaseCandidate) => void;
+type Defer = (task: () => void) => void;
+
+interface ReleaseBatch {
+  add(nodes: ReleaseCandidate[]): void;
+}
+
+/** 子树深度上限，防御环状引用造成的死循环。 */
+const MAX_DEPTH = 64;
+
+/** 先序收集子树里的全部元素（含根），用于跟踪。 */
+function appendElements(node: ReleaseCandidate | null, depth: number, found: ReleaseCandidate[]): void {
+  if (node == null || depth > MAX_DEPTH) return;
+  found.push(node);
+  const children = node.children;
+  for (let i = 0; i < children.length; i++) {
+    appendElements(children[i], depth + 1, found);
+  }
+}
+
+export function collectElements(root: ReleaseCandidate | null): ReleaseCandidate[] {
+  const found: ReleaseCandidate[] = [];
+  appendElements(root, 0, found);
+  return found;
+}
+
+/** 后序收集子树里的全部元素（含根），释放时先子后父。 */
+function appendSubtree(node: ReleaseCandidate | null, depth: number, found: ReleaseCandidate[]): void {
+  if (node == null || depth > MAX_DEPTH) return;
+  const children = node.children;
+  for (let i = 0; i < children.length; i++) {
+    appendSubtree(children[i], depth + 1, found);
+  }
+  found.push(node);
+}
+
+export function collectSubtreeElements(root: ReleaseCandidate | null): ReleaseCandidate[] {
+  const found: ReleaseCandidate[] = [];
+  appendSubtree(root, 0, found);
+  return found;
+}
+
+/**
+ * 跟踪列表里已经离屏的节点。Vue 移除一棵子树时只对最外层节点调用 removeChild（父指针清空），
+ * 后代仍指向各自的父节点，所以父指针为空的才是整棵子树的根。
+ */
+function appendDetachedSubtrees(tracked: ReleaseCandidate[], found: ReleaseCandidate[]): void {
+  for (let i = 0; i < tracked.length; i++) {
+    const node = tracked[i];
+    if (node.isConnected || node.parentNode != null) continue;
+    appendSubtree(node, 0, found);
+  }
+}
+
+// #ifdef APP-HARMONY
+/** 鸿蒙运行时的元素带有 dispose；文本、图片还把测量函数登记在排版节点上。类型声明里都没有。 */
+interface HarmonyElement {
+  tagName: string;
+  page: NativePage | null;
+  layoutNode: MeasureHost | null;
+  dispose(): void;
+}
+
+interface NativeRenderElement {
+  isConnected: boolean;
+  frameNode: NativeRenderFrame | null;
+}
+
+interface NativeRenderFrame {
+  getOpacity(): number;
+  commonAttribute: NativeRenderAttributes;
+}
+
+interface NativeRenderAttributes {
+  opacity(value: number): void;
+}
+
+const imageReleaseFrames = new WeakMap<NativeDocument, Set<string>>();
+const IMAGE_RELEASE_FRAME_DELAY_MS = 50;
+
+/** RenderService 帧末清理位图缓存。用无内容的零高锚点提交一次合成更新，避免滚停后等到下次交互。 */
+function requestImageReleaseFrame(document: NativeDocument | null, redrawAnchorId: string): void {
+  if (document == null || redrawAnchorId.length == 0) return;
+  const pending = imageReleaseFrames.get(document);
+  if (pending != null) {
+    pending.add(redrawAnchorId);
+    return;
+  }
+  const anchors = new Set<string>([redrawAnchorId]);
+  imageReleaseFrames.set(document, anchors);
+  setTimeout((): void => {
+    imageReleaseFrames.delete(document);
+    for (const id of anchors) {
+      try {
+        const anchor = document.getElementById(id);
+        if (anchor == null || !anchor.isConnected) continue;
+        const frame = anchor.frameNode;
+        if (frame == null) continue;
+        frame.commonAttribute.opacity(frame.getOpacity() == 0 ? 1 : 0);
+        return;
+      } catch (e) {
+        // 此锚点可能已卸载，继续检查同一页面的其他锚点。
+      }
+    }
+  }, IMAGE_RELEASE_FRAME_DELAY_MS);
+}
+
+/** 运行时只在自己的 removeChild 里撤销排队中的原生挂载。 */
+interface HarmonyParent {
+  removeChild(child: ReleaseCandidate): ReleaseCandidate | null;
+}
+
+interface MeasureHost {
+  setMeasureFunction(measure: MeasureFunction): void;
+}
+
+interface MeasureSize {
+  width: number;
+  height: number;
+}
+
+type MeasureFunction = (width: number, widthMode: number, height: number, heightMode: number) => MeasureSize;
+
+function measureNothing(_width: number, _widthMode: number, _height: number, _heightMode: number): MeasureSize {
+  return { width: 0, height: 0 } as MeasureSize;
+}
+
+const disposedElements = new WeakSet<ReleaseCandidate>();
+
+function disposeElement(node: ReleaseCandidate, redrawAnchorId: string): void {
+  if (disposedElements.has(node)) return;
+  disposedElements.add(node);
+  const element = node as any as HarmonyElement;
+  const parent = node.parentNode;
+  if (parent != null) {
+    try {
+      (parent as any as HarmonyParent).removeChild(node);
+    } catch (e) {
+      // 摘不下来时照常释放。
+    }
+  }
+  try {
+    const layoutNode = element.layoutNode;
+    if (layoutNode != null && (element.tagName == "TEXT" || element.tagName == "IMAGE")) {
+      layoutNode.setMeasureFunction(measureNothing);
+    }
+  } catch (e) {
+    // 排版节点已不可用时照常释放。
+  }
+  // dispose 会清空 page，先取当页文档。
+  const document = element.tagName == "IMAGE" ? (element.page?.document ?? null) : null;
+  element.dispose();
+  requestImageReleaseFrame(document, redrawAnchorId);
+}
+
+/** 元素所属页面的文档。 */
+interface NativePageHost {
+  page: NativePage | null;
+}
+
+interface NativePage {
+  document: NativeDocument | null;
+}
+
+interface NativeDocument {
+  waitNativeRender(task: () => void): void;
+  getElementById(id: string): NativeRenderElement | null;
+}
+
+function nativeDocumentOf(node: ReleaseCandidate | null): NativeDocument | null {
+  return (node as any as NativePageHost | null)?.page?.document ?? null;
+}
+
+/** 释放前等的帧数：第二帧结束时，运行时排在下一轮里的节点挂载已经执行完（见文件头）。 */
+const RELEASE_FRAMES = 2;
+
+/**
+ * 等页面把这一轮 DOM 改动排版、渲染完再执行 task，共等 frames 次：运行时在帧末回调，
+ * 没有待渲染的内容时同步回调。框架的 $waitNativeRender 只有页面根组件上才有，所以从元素所属的页面取文档。
+ */
+function afterNativeRender(document: NativeDocument | null, frames: number, task: () => void): void {
+  try {
+    if (document != null) {
+      if (frames > 1) {
+        document.waitNativeRender((): void => {
+          afterNativeRender(document, frames - 1, task);
+        });
+      } else {
+        document.waitNativeRender(task);
+      }
+      return;
+    }
+  } catch (e) {
+    // 取不到文档或登记失败时退回下一个任务。
+  }
+  setTimeout(task, 0);
+}
+
+const pageReleaseQueues = new WeakMap<NativeDocument, Map<string, ReleaseQueue>>();
+
+function createNativeReleaseQueue(document: NativeDocument | null, anchorId: string): ReleaseQueue {
+  return new ReleaseQueue((node: ReleaseCandidate): void => { disposeElement(node, anchorId); },
+    (task: () => void): void => { afterNativeRender(document, RELEASE_FRAMES, task); });
+}
+
+function enqueueNativeRelease(root: ReleaseCandidate | null, anchorId: string, nodes: ReleaseCandidate[]): void {
+  if (nodes.length == 0) return;
+  const document = nativeDocumentOf(root) ?? nativeDocumentOf(nodes[nodes.length - 1]);
+  if (document == null) {
+    createNativeReleaseQueue(null, anchorId).add(nodes);
+    return;
+  }
+  let queues = pageReleaseQueues.get(document);
+  if (queues == null) {
+    queues = new Map<string, ReleaseQueue>();
+    pageReleaseQueues.set(document, queues);
+  }
+  let queue = queues.get(anchorId);
+  if (queue == null) {
+    queue = createNativeReleaseQueue(document, anchorId);
+    queues.set(anchorId, queue);
+  }
+  queue.add(nodes);
+}
+// #endif
+
+/**
+ * 离屏节点的释放队列：入队的节点交给延迟任务，到点后释放其中已离屏的。
+ * 多少节点在等都不当场释放，原因见文件头。
+ */
+export class ReleaseQueue {
+  private pending: ReleaseCandidate[] = [];
+  private flushScheduled: boolean = false;
+  private readonly dispose: Dispose;
+  private readonly defer: Defer;
+
+  constructor(dispose: Dispose, defer: Defer) {
+    this.dispose = dispose;
+    this.defer = defer;
+  }
+
+  /** 排队一批节点。 */
+  add(nodes: ReleaseCandidate[]): void {
+    if (nodes.length == 0) return;
+    for (let i = 0; i < nodes.length; i++) {
+      this.pending.push(nodes[i]);
+    }
+    if (this.flushScheduled) return;
+    this.flushScheduled = true;
+    this.defer((): void => {
+      this.flushScheduled = false;
+      this.releasePending();
+    });
+  }
+
+  private releasePending(): void {
+    const nodes = this.pending;
+    this.pending = [];
+    for (let i = 0; i < nodes.length; i++) {
+      const node = nodes[i];
+      try {
+        // 释放前又接回文档的节点不动它。
+        if (node.isConnected) continue;
+        this.dispose(node);
+      } catch (e) {
+        // 单个节点释放失败不影响其余节点。
+      }
+    }
+  }
+}
+
+/** 跟踪一个组件子树里的元素，离屏后交给释放队列。 */
+export class DetachedDomReleaser {
+  private tracked: ReleaseCandidate[] = [];
+  private readonly rootOf: RootReader;
+  private readonly queue: ReleaseBatch;
+
+  constructor(rootOf: RootReader, queue: ReleaseBatch) {
+    this.rootOf = rootOf;
+    this.queue = queue;
+  }
+
+  /** 挂载后与每次重渲染后调用：释放上一轮跟踪、如今已离屏的子树，并重新跟踪当前子树。 */
+  sweep(): void {
+    const stale: ReleaseCandidate[] = [];
+    appendDetachedSubtrees(this.tracked, stale);
+    this.tracked = collectElements(this.rootOf());
+    this.queue.add(stale);
+  }
+
+  /** 卸载后调用：DOM 已移除，整棵子树连同此前离屏的节点一起交给释放队列。 */
+  unmounted(): void {
+    const pending: ReleaseCandidate[] = [];
+    appendDetachedSubtrees(this.tracked, pending);
+    this.tracked = [];
+    const root = this.rootOf();
+    // 根节点是被直接移除时（父指针已清空）已在跟踪列表里，不重复收集。
+    if (root != null && pending.indexOf(root) < 0) {
+      appendSubtree(root, 0, pending);
+    }
+    this.queue.add(pending);
+  }
+}
+
+/**
+ * 组件须为单根元素。独立更新的子组件可以与父组件共用同一页面锚点，
+ * 父组件覆盖整行卸载，子组件覆盖自己更新时移除的节点。原生层负责去重。
+ */
+export function useReleaseDetachedDom(redrawAnchorId: string): void {
+  // #ifdef APP-HARMONY
+  const instance = getCurrentInstance();
+  if (instance == null || redrawAnchorId.length == 0) return;
+  const proxy = instance.proxy;
+  const readRoot = (): ReleaseCandidate | null => {
+    if (proxy == null) return null;
+    return proxy.$el as UniElement | null as ReleaseCandidate | null;
+  };
+  const batch: ReleaseBatch = {
+    add: (nodes: ReleaseCandidate[]): void => { enqueueNativeRelease(readRoot(), redrawAnchorId, nodes); },
+  };
+  const releaser = new DetachedDomReleaser(readRoot, batch);
+  onMounted((): void => {
+    releaser.sweep();
+  });
+  onUpdated((): void => {
+    releaser.sweep();
+  });
+  onUnmounted((): void => {
+    releaser.unmounted();
+  });
+  // #endif
+}

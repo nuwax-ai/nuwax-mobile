@@ -80,11 +80,36 @@ const listDiagnostics = createListDiagnosticPerformance("/pages/example/example"
 
 | 日志事件 | 读取方式 |
 | --- | --- |
-| `custom.perf.list_initial_data` | 消息、智联录和聊天首屏分别记录缓存与接口的首次结果。`list_instance` 区分同路由的页面实例，`rows` 是数据总数，`rendered_rows` 是首批提交给列表的行数。`source_ms` 是读取缓存或等待接口的时间，`prepare_ms` 是收到数据后的本地处理时间，`flush_ms` 是提交到 Vue 更新的时间，`ui_commit_ms` 是页面初始化到这次更新的总时间。 |
+| `custom.perf.list_initial_data` | 消息、智联录和聊天首屏分别记录缓存与接口的首次结果。`list_instance` 区分同路由的页面实例，`rows` 是数据总数，`rendered_rows` 是首批提交给列表的行数。`source_ms` 是读取缓存或等待接口的时间，`prepare_ms` 是收到数据后的本地处理时间，`flush_ms` 是提交到 Vue 更新的时间，`ui_commit_ms` 是页面初始化到这次更新的总时间。按 `foreground` 区分回前台轮次，聊天首屏的 `stage` 表示提交前是可见、预热还是隐藏。 |
+| `custom.perf.chat_flush_degraded` | 同一次前台会话中，15 秒内连续两次独立的聊天 Vue 更新超过 500 ms 时记录一次，覆盖首屏与历史窗口更新。进程内停止挂载消息页背后的预热聊天，用户触发下拉入口时按需打开会话。保护逻辑在本地运行，日志遵循原有诊断开关。用 `list_instance` 和 `foreground` 关联聊天首屏和窗口日志。 |
 | `custom.perf.list_scroll` | 一次采样输出一条汇总。按 `list_instance` 对应到首屏，包含平均、最大帧回调间隔以及达到 34 ms 的次数。用它排查可感知的停顿，实际渲染帧率需用设备工具测量。 |
+| `custom.perf.conversation_avatars` | App 消息列表头像汇总，用 `list_instance` 与首屏、滚动事件对齐。`stage` 标记列表显示、隐藏、回前台或定时汇总。记录图片层数、待加载数和峰值，加载成功、失败、取消、最长耗时，以及页面级缓存和待重试数量。 |
+| `custom.perf.im_work` | 采样预加载会话创建／重建／复用、消息列表刷新和头像地址解析／回填、聊天历史初始化／翻页／合并、已读回执、智能体标记重算和媒体刷新。每种工作每次回前台先记一笔，后续同一实例按 8 秒节流。 |
+| `custom.perf.chat_lifecycle` | 按 `list_instance` 关联会话初始化、显示、隐藏、回前台和销毁。预热入口用 `generation` 对应 `pull_chat_prepare` 或 `pull_chat_reuse` 的 `items`。可对照 `rows` 和 `live` 观察单实例的数据量与当前已初始化的实例数。 |
+| `custom.perf.chat_window` | 按实例汇总消息行渲染窗口。记录当前行数和采样窗口峰值，以及行键新增、移除、复用换绑的次数。`retired_rows_total` 为实例累计释放的行绑定数，覆盖离窗和同一消息的数据对象替换。每 8 秒随列表更新汇总，隐藏或销毁时结算。 |
+| `custom.perf.chat_history_anchor` | 长历史滚动停稳后记录首条可见消息索引，以及常驻、恢复、淘汰行数与历史原始记录体积。按 `list_instance` 和 `foreground` 与窗口采样对齐。 |
+| `custom.perf.chat_history_page` | 历史翻页的请求等待 `source_ms`、本地插入与定位准备耗时 `apply_ms`，以及返回条数和结果。正常页每 8 秒抽样。失败或本地准备至少 500ms 时立即记录。 |
+| `custom.perf.im_add_buddy` | 添加伙伴页记录搜索与提交，包含用户或智能体页签、结果类型、结果条数、耗时和回前台轮次。 |
+| `app_memory_warning` | 系统交付的 App 内存告警。平台提供告警级别时用 `status` 记录。 |
 | `custom.perf.tab_response` | 记录已提交的底栏切换或双击定位未读。`from` 为来源路由，`queue_ms` 为合并密集点击时的等待，`handler_ms` 为切换处理时间，`ui_commit_ms` 为被采样输入到 Vue 更新提交的总时间，`coalesced` 为本次切换合并的其他待处理输入数。 |
 | `custom.perf.conversation_navigation` | `entry` 区分会话、联系人和团队。`stage` 区分发起跳转、拦截重复操作、重试、跳转成功和失败。`duration_ms` 从接收操作起算；日志不包含会话 ID 或目标 URL。 |
 | `custom.diagnostics.export.finished` | `status=1` 保存成功，`2` 用户取消，`3` 保存失败。`files` 为选中的原日志数量。 |
+
+头像汇总在显示或回前台时立即记录一次，约 750 ms 后再汇报首轮活动。后续头像活动按 4 秒合并，列表隐藏时结算，静置期间不持续写日志。`layers` 只统计已绑定头像地址的图片层，`load_max_ms` 从绑定图片到收到加载结果，包含网络、解码及派发等待。`image_max_px` 是期间加载事件上报的最大像素数，用于识别大图。进程 RSS/PSS 和 ArkTS 堆趋势需与同一时段的设备采样对齐。
+
+`chat_window` 的计数来自模板的消息行键。原生节点释放以及堆和共享映射的内存使用量，以同一进程、同一时间段的设备采样为准。鸿蒙可记录 `hidumper --mem <PID>`，Android 可记录 `adb -s <设备> shell dumpsys meminfo <包名>`。复测时在进入会话、到最早消息、快速回到最新、退出后静置这四个时点记录采样时间和 PID，再按日志中的 `list_instance` 和 `foreground` 对齐。
+
+`im_work` 的 `rows` 是操作开始时的列表行数，`peak_rows` 和 `calls` 是当前采样间隔内的峰值与调用次数。`items` 和 `queued` 按 `work` 表示相关输入或队列的大小。
+
+| `work` | `items` | `queued` |
+| --- | --- | --- |
+| `pull_chat_prepare` / `pull_chat_reuse` | 预加载组件代数 | 0 |
+| `conversation_refresh` | 头像地址缓存条数 | 待刷新行数 |
+| `avatar_resolve` / `avatar_refresh` | 地址缓存条数／待刷新行数 | 待重试数 |
+| `chat_history` / `chat_agent_marks` | 已读缓存行数 | 页面持有的 UI 定时器数 |
+| `chat_prepend` / `chat_merge` | 本批输入消息条数 | 页面持有的 UI 定时器数 |
+| `chat_read_status` | 本批回执条数 | 合并前已读缓存行数 |
+| `chat_media_refresh` | 延后解析的媒体行数 | 页面持有的 UI 定时器数 |
 
 ## 自动记录的内容
 
@@ -104,6 +129,18 @@ Android 本地崩溃采集针对已安装处理器后发生的 Java/Kotlin 未�
 4. 要验收崩溃，在验证包复现一次后重启 App，导出对应崩溃文件。采集和导出都在手机上完成。检查异常类型、可读堆栈、文件行号或待符号化帧，以及崩溃前的时间线。
 
 日志最长保留 7 天。列表可以手动删除所选文件。关闭本地诊断后会停止采集，并清除 App 内保存的诊断日志。已经导出到系统文件目录的副本由用户在该目录管理。
+
+### IM 组合压测
+
+Android、鸿蒙和 iOS 的日常执行按 [IM 三端性能与崩溃回归标准](im-performance-acceptance.md)，使用测试环境已有数据和「测试专用空间」群。下面的 500 项组合用于对照此前的模拟数据压测。
+
+在同一登录会话和同一进程里连续操作，测试中间保持应用进程存活。每轮使用 500 个会话、500 位智联录联系人和一个含 500 条混合类型历史消息的群聊。
+
+1. 从消息页打开添加伙伴，搜索测试用户，选择结果并提交，返回智联录确认结果。模拟器使用本地测试响应。验收正式包时向专用测试账号发起添加，另外核对服务端返回和智联录是否更新。
+2. 在消息列表和智联录分别滚到底，再快速回到第 1 项。观察快速回滑期间有无误弹全屏会话。回到消息列表顶端后，另起一次下拉验证正常入口。
+3. 打开群聊，从最新消息逐页翻到第 1 条，再快速回到最新并退出。往返切换前后台两次，最后静置 15 秒。
+4. 在每段结束及历史翻页期间采集同一 PID 的内存，记录峰值、静置值和系统退出原因。对齐 `im_add_buddy`、`chat_history_page`、`chat_window`、首屏提交和应用前后台事件。从搜人到静置的任一阶段发生崩溃、端点缺失或手势误弹，全程验收失败。内存仍在逐段攀升或静置后残留明显时，保留采样继续定位。
+5. 鸿蒙发行验收用候选 release 包在原故障机型上重复组合操作，覆盖原日志约 4 小时 14 分的观察窗口，并做约 17 小时的长驻对照。记录包版本、构建号和签名包校验和。
 
 ### 没找到日志时
 

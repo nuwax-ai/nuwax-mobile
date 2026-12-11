@@ -17,6 +17,7 @@ function clientFixture(options: { storageToken?: unknown; embedded?: boolean } =
   const scope = {
     ACCESS_TOKEN: "token",
     uni: { getStorageSync: () => storageToken, onNetworkStatusChange: (f: Function) => callbacks.network = f },
+    getImSessionStamp: () => "session-a",
     getApiBaseUrl: () => "https://example.test", isAppWebViewEmbedded: () => options.embedded !== false,
     applyBearerAuthorization: () => {}, createImWsSocketAdapter: () => adapter,
     getImDeviceId: () => "device", apiImSync: sync, apiResData: (r: any) => r.data,
@@ -47,7 +48,8 @@ describe("IM connection recovery", () => {
     f.client.start();
     expect(f.adapter.connect).toHaveBeenCalledTimes(1);
     expect((f.adapter.connect.mock.calls[0] as any)[0]).toBe("wss://example.test/ws");
-    expect(f.client.connectedToken).toBe("");
+    f.callbacks.open();
+    expect(f.adapter.send).toHaveBeenCalledWith(expect.stringContaining('"token":""'));
   });
 
   it("connects with the same-origin URL when the ticket cookie is HttpOnly", () => {

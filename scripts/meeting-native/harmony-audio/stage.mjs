@@ -1,6 +1,8 @@
 import { copyFile, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { dirname, relative } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import JSON5 from 'json5';
+import { verifyRtcLibrary } from './rtc-integrity.mjs';
 
 const libraryName = 'libnuwax_harmony_rtc.so';
 const source = new URL('./', import.meta.url);
@@ -17,6 +19,9 @@ const hooks = [
 ].join('\n');
 
 export async function stageMeetingNativeAudio(project, library, entryAbility, abilitySource) {
+  // Do not package an older shared RTC library with the new voice host: older
+  // libraries cannot distinguish local audio from a remote participant.
+  await verifyRtcLibrary(fileURLToPath(new URL('../../../', import.meta.url)), library);
   const entry = `${project}/entry`;
   const nativeLibrary = `${entry}/libs/arm64-v8a/${libraryName}`;
   const types = `${entry}/src/main/cpp/types/libnuwax_harmony_rtc`;

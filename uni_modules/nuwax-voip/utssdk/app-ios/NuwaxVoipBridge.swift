@@ -155,6 +155,10 @@ import LiveKitClient
         if ["action", "microphone", "camera", "speaker", "audioRoute", "switchCamera"].contains(operation), commandId != snapshot?["callId"] as? String { return }
         switch operation {
         case "reset": reset()
+        case "refreshAccessToken":
+            guard let token = command["accessToken"] as? String, !token.isEmpty, !configuration.isEmpty else { return }
+            configuration["accessToken"] = token
+            persist()
         case "history": emitHistory()
         case "clearHistory": history.clear(); saveHistory()
         case "invitation":
@@ -358,10 +362,11 @@ import LiveKitClient
     }
     private func startStream() {
         imSocket?.cancel(with: .goingAway, reason: nil); imSocket = nil
-        stream?.cancel(); if business { startImStream(); return }; let run = generation; let config = configuration
+        stream?.cancel(); if business { startImStream(); return }; let run = generation
         stream = Task { @MainActor in
             var cursor = ""
             while !Task.isCancelled && run == self.generation {
+                let config = self.configuration
                 do {
                     guard let url = URL(string: (config["apiBaseUrl"] as? String ?? "") + self.prefix + "/events") else { return }
                     var request = URLRequest(url: url); request.timeoutInterval = 60
@@ -371,7 +376,7 @@ import LiveKitClient
                     let (bytes, response) = try await URLSession.shared.bytes(for: request)
                     if Task.isCancelled { return }
                     if let status = (response as? HTTPURLResponse)?.statusCode, status == 401 || status == 403 {
-                        if config["accessToken"] as? String != self.configuration["accessToken"] as? String { return }
+                        if config["accessToken"] as? String != self.configuration["accessToken"] as? String { continue }
                         self.invalidateSession("sessionExpired"); return
                     }
                     guard (response as? HTTPURLResponse)?.statusCode == 200,
@@ -393,10 +398,11 @@ import LiveKitClient
     }
     /** Separate IM tab keeps the app's ordinary device route and push registration intact. */
     private func startImStream() {
-        let run = generation, config = configuration
+        let run = generation
         stream = Task { @MainActor in
             var retry: UInt64 = 1_000_000_000
             while !Task.isCancelled && run == self.generation {
+                let config = self.configuration
                 let base = (config["apiBaseUrl"] as? String ?? "").replacingOccurrences(of: "https://", with: "wss://").replacingOccurrences(of: "http://", with: "ws://")
                 guard let url = URL(string: base + "/instant-message/ws") else { return }
                 let socket = URLSession.shared.webSocketTask(with: url, protocols: ["im-v1"]); self.imSocket = socket
@@ -429,8 +435,9 @@ import LiveKitClient
                             }
                         case 1002, 9000:
                             rejected = true; self.trace("control rejected")
-                            if config["accessToken"] as? String == self.configuration["accessToken"] as? String {
-                                self.invalidateSession((env["op"] as? Int) == 9000 ? "sessionReplaced" : "sessionExpired")
+                            let kicked = (env["op"] as? Int) == 9000
+                            if kicked || config["accessToken"] as? String == self.configuration["accessToken"] as? String {
+                                self.invalidateSession(kicked ? "sessionReplaced" : "sessionExpired")
                             }
                             socket.cancel(with: .normalClosure, reason: nil)
                         case 3002:
@@ -447,7 +454,7 @@ import LiveKitClient
                 } catch { self.trace("control connection failed") }
                 handshake.cancel(); heartbeat?.cancel(); socket.cancel(with: .goingAway, reason: nil)
                 if self.imSocket === socket { self.imSocket = nil }
-                if rejected || Task.isCancelled { return }
+                if Task.isCancelled || (rejected && run != self.generation) { return }
                 try? await Task.sleep(nanoseconds: retry); retry = min(30_000_000_000, retry * 2)
             }
         }

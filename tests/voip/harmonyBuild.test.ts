@@ -1,4 +1,5 @@
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -8,7 +9,8 @@ import { transformSync } from 'esbuild';
 import JSON5 from 'json5';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { fingerprintBusinessQaSource } from '../../scripts/voip-native/prepare-business-qa.mjs';
-import createViteConfig from '../../vite.config.mjs';
+import createViteConfig, { harmonyVoipSource } from '../../vite.config.mjs';
+import { rtcSourceHash } from '../../scripts/meeting-native/harmony-audio/rtc-integrity.mjs';
 
 const root = resolve(import.meta.dirname, '../..');
 const fixtures: string[] = [];
@@ -53,7 +55,11 @@ async function fixture(abilitySource: string, qa = false, meetingBuilt = true) {
   const dependencies = qa && meetingBuilt ? { '@uni_modules/nuwax-livekit': './uni_modules/nuwax-livekit' } : {};
   writeProject('unpackage/app-harmony/oh-package.json5', JSON.stringify({ dependencies }));
   write('static/ringtones/ringtone.m4a', 'shared ringtone fixture');
-  write('native-voice-fixture.so', 'fixture');
+  write('native-voice-fixture.so', 'fixture NwRemotePresenceContractV1');
+  write('harmony-rtc.lock.json', JSON.stringify({
+    sha256: createHash('sha256').update('fixture NwRemotePresenceContractV1').digest('hex'),
+    sourceSha256: await rtcSourceHash(directory),
+  }));
   const studio = join(directory, 'deveco-fixture');
   write('deveco-fixture/tools/ohpm/bin/ohpm', `#!/bin/sh
 set -eu
@@ -160,13 +166,13 @@ describe('Harmony generated VoIP host', () => {
     renameSync(join(directory, 'unpackage/app-harmony'), project);
     if (stage === 'build') {
       expect(() => applyBuildHook(project, studio)).toThrow('鸿蒙通话资源准备失败');
-      write('out/harmony-native-audio-rtc/libnuwax_harmony_rtc.so', 'release-fixture');
+      write('out/harmony-native-audio-rtc/libnuwax_harmony_rtc.so', 'fixture NwRemotePresenceContractV1');
     }
     applyBuildHook(project, studio);
     const rtc = join(project, 'entry/libs/arm64-v8a/libnuwax_harmony_rtc.so');
     expect(existsSync(rtc)).toBe(stage === 'build');
     if (stage === 'build') {
-      expect(readFileSync(rtc, 'utf8')).toBe('release-fixture');
+      expect(readFileSync(rtc, 'utf8')).toBe('fixture NwRemotePresenceContractV1');
       expect(existsSync(join(project, 'entry/oh_modules/libnuwax_harmony_rtc.so/index.d.ts'))).toBe(true);
       applyBuildHook(project, studio);
     }
@@ -236,7 +242,7 @@ export default class EntryAbility extends UniEntryAbility {
     expect(prepared.match(/MeetingNativeAudio\.nativeStart = HarmonyMeetingAudio\.start/g)).toHaveLength(1);
     expect(prepared.match(/VoipBridge\.nativeVoiceStart = HarmonyNativeVoice\.start/g)).toHaveLength(1);
     expect(prepared).toContain("from '@uni_modules/nuwax-livekit'");
-    expect(project.read('unpackage/app-harmony/entry/libs/arm64-v8a/libnuwax_harmony_rtc.so')).toBe('fixture');
+    expect(project.read('unpackage/app-harmony/entry/libs/arm64-v8a/libnuwax_harmony_rtc.so')).toBe('fixture NwRemotePresenceContractV1');
     const host = project.read(`${entry}/ets/meeting/HarmonyMeetingAudio.ets`);
     expect(host).toContain('SOURCE_TYPE_VOICE_COMMUNICATION');
     expect(host).toContain("'meeting-native:' + generation");
@@ -248,6 +254,23 @@ export default class EntryAbility extends UniEntryAbility {
     expect(project.read('unpackage/app-harmony/entry/src/main/cpp/types/libnuwax_harmony_rtc/index.d.ts'))
       .not.toContain('seat-token');
     expect(project.run().stderr).toContain('Generated output contains native meeting audio');
+  });
+
+  it('rejects an older RTC library without the remote-presence contract', async () => {
+    const project = await fixture('export default class EntryAbility extends UniEntryAbility {}');
+    project.write('native-voice-fixture.so', 'older RTC library');
+    const result = project.run(false, true);
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain('鸿蒙 RTC 库版本过旧');
+  });
+
+  it('rejects a library or RTC source that differs from the lock', async () => {
+    const project = await fixture('export default class EntryAbility extends UniEntryAbility {}');
+    project.write('native-voice-fixture.so', 'different library NwRemotePresenceContractV1');
+    expect(project.run(false, true).stderr).toContain('鸿蒙 RTC 库与锁文件不一致');
+    project.write('native-voice-fixture.so', 'fixture NwRemotePresenceContractV1');
+    project.write('scripts/voip-native/harmony-voice-qa/transport/rtc.go', 'changed RTC source');
+    expect(project.run(false, true).stderr).toContain('鸿蒙 RTC 源码与锁文件不一致');
   });
 
   it('fails clearly when production native meeting audio is enabled without its library', async () => {

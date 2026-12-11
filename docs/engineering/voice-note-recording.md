@@ -89,6 +89,64 @@ App 在后台时，面板不再刷新数字和波浪。引擎里的阶段和时�
 - 进程还在、只是被电话或飞书暂停：继续轮询挂断，不把这次当成异常结束。
 - 采集标记已经没了，本地还有未完成的录音：按进程被杀掉处理，走下面的补封口。
 
+## 退后台的系统提示
+
+iOS 的本地通知不支持「原地改内容」：对已投递的通知用同一个 identifier 再次 `add`，系统会重新提醒并把新通知置顶（见 `UNNotificationRequest.identifier`）。原来每秒刷新时长，就是每秒从顶部滑出一条横幅，已经废弃。现在拆成两层：
+
+- **Live Activity**：锁屏卡片和灵动岛显示「正在录音 / 录音已暂停」和计时。计时用 `Text(startedAt, style: .timer)` 交给系统自己走字，App 只在本段开始、暂停、继续、结束时各推一次，不按秒更新。实现在 [VoiceNoteLiveActivityBridge.swift](../../uni_modules/nuwax-stream-pcm-player/utssdk/app-ios/VoiceNoteLiveActivityBridge.swift)，Widget 在 [nativeResources/ios/voice-note-live-activity](../../nativeResources/ios/voice-note-live-activity)。
+- **后台通知**：只在前台以外、且录音/暂停切换时投递，用于暂停 / 继续 / 结束的快捷按钮。前台不再投递系统通知；正文也不再写随时会过期的时长。会话结束调 `hide` 时一并收起。
+
+限制：
+
+- Live Activity 需要 iOS 16.2 及以上，只能在 App 前台创建；App 被挂起期间（例如第三方语音占着麦克风）无法推工作，锁屏计时会继续走，回到前台后下一拍才按引擎状态纠正。
+- iOS 15 及以下没有 Live Activity，只有一条不刷新时长的后台通知。
+- Widget Extension 是独立 App ID（`com.nuwax.app.voicenote`），重新打 iOS 基座需要为它准备描述文件，并在本地签名配置里填 `IOS_WIDGET_PROVISIONING_PROFILE_UUID` 或 `IOS_WIDGET_PROVISIONING_PROFILE_PATH`（见 [local-secrets.env.example](../../scripts/local-secrets.env.example)）。基座生成脚本 [prepare-ios.py](../../scripts/packaging/ios/prepare-ios.py) 会自动加入这个 Extension 并给 App 的 `Info.plist` 打开 `NSSupportsLiveActivities`。
+- HBuilderX 云打包不编译 Widget 源码：App 侧的 `NSSupportsLiveActivities` 由 [manifest.json](../../manifest.json) 的 `app-ios.distribute.plistcmds` 注入；扩展按 DCloud iOS Extension 机制单独接入，需要已编译签名的 `VoiceNoteLiveActivity.appex`、扩展自己的描述文件，以及 `nativeResources/ios/ios-extension.json` 登记。
+
+云打包材料位置（appex 与描述文件都不入库，换打包机时从本地基座产物重新 stage）：
+
+- `uni_modules/nuwax-stream-pcm-player/utssdk/app-ios/Plugins/VoiceNoteLiveActivity.appex`：由本地基座产物 `out/ios-host-derived/Build/Products/Debug-iphoneos/UniAppX.app/PlugIns/` 导出；`CFBundleShortVersionString` / `CFBundleVersion` 必须与当前 `manifest.json` 一致，改版本后要重新导出再云打包。
+- `nativeResources/ios/NuwaxVoiceNoteWidget.mobileprovision`：**固定文件名**，`ios-extension.json` 只认这一个名字，开发/发行切的是文件内容，JSON 不用改。权威副本在签名目录 `~/workspace/nuwax-signing/ios-app/`：
+  - 开发/自定义基座用 `NuwaxVoiceNoteWidgetDevelopment.mobileprovision`；
+  - 上架用 `NuwaxVoiceNoteWidgetDistribution.mobileprovision`（App Store 类型，无设备列表、`get-task-allow=false`）。
+
+  `pnpm voice-note:cloud:prepare`（开发）或 `pnpm voice-note:cloud:prepare:dist`（上架）会校验后把它复制成上面那个固定文件名，打包后 `--clean` 清掉。本地打包完全不读它，只读签名目录里的那份。
+- [nativeResources/ios/ios-extension.json](../../nativeResources/ios/ios-extension.json) 的 `VoiceNoteLiveActivity.appex` 节点：`identifier` 为 `com.nuwax.app.voicenote`，`profile` 指向上面的描述文件；不需要 `plists` / `entitlements`。
+- HBuilderX 云打包时证书与主 App 描述文件仍选主 App 那套（`NuwaxAppProfile`），扩展描述文件由 `ios-extension.json` 提供。
+
+云打包前后用三条命令，避免把签名材料留在项目里：
+
+```bash
+# 开发件（自定义基座 / 联调）：Debug appex + Development 描述文件
+pnpm voice-note:cloud:check
+pnpm voice-note:cloud:prepare
+
+# 上架件：Release appex + App Store Distribution 描述文件
+pnpm voice-note:cloud:check:dist
+pnpm voice-note:cloud:prepare:dist
+
+# HBuilderX 云打包 iOS（证书与描述文件选主 App 那套）...
+
+# 打包完成后清理项目里的签名材料
+pnpm voice-note:cloud:clean
+```
+
+两种模式都写入同一个固定文件名 `NuwaxVoiceNoteWidget.mobileprovision`，`ios-extension.json` 不需要跟着切换；脚本会校验描述文件类型（开发 / App Store）以及 appex 是否为对应构建产物。
+
+如果希望"每次直接点云打包"，按常驻方式准备一次即可：
+
+```bash
+# 一次性：准备上架材料（Release appex + 发行描述文件），之后不要执行 clean
+pnpm voice-note:cloud:prepare:dist
+
+# 日常：HBuilderX 云打包直接点，无需任何命令
+
+# 只有 manifest.json 版本号变化时，跑一条（只改扩展版本号并重签，不重新编译）
+pnpm voice-note:cloud:sync-version:dist
+```
+
+材料留在工作区，`.gitignore` 已覆盖，不进 Git；换打包机时从签名目录同步一次描述文件、从本地 Release 产物重新导出 appex 即可。
+
 ## 分段
 
 一段最长 1 小时（`segmentMs = 3600000`）。计时达到后结束当前文件并立刻打开下一段。iOS 切段会 `stop()` 当前文件，所以这一段是完整可播放的 m4a，然后上传。鸿蒙在后台不允许重新 `start`，所以鸿蒙退后台时不切段；iOS 没有这条限制。

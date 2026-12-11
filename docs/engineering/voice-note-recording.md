@@ -118,12 +118,10 @@ iOS 的本地通知不支持「原地改内容」：对已投递的通知用同�
 
 ```bash
 # 开发件（自定义基座 / 联调）：Debug appex + Development 描述文件
-pnpm voice-note:cloud:check            # 只校验
-pnpm voice-note:cloud:dev              # 校验 + 版本自动对齐 + stage
+pnpm voice-note:cloud:dev
 
 # 上架件：Release appex + App Store Distribution 描述文件
-pnpm voice-note:cloud:check:dist       # 只校验
-pnpm voice-note:cloud:dist             # 校验 + 版本自动对齐 + stage
+pnpm voice-note:cloud:dist
 
 # HBuilderX 云打包 iOS（证书与描述文件选主 App 那套）...
 

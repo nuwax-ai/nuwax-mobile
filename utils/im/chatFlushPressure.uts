@@ -1,0 +1,69 @@
+import { computed, ref } from "vue";
+import { recordDiagnosticMeasurements } from "@/utils/diagnostics/events";
+
+const SLOW_FLUSH_MS = 500;
+const CONSECUTIVE_WINDOW_MS = 15_000;
+
+const FOREGROUND_COOLDOWN_MS = 8000;
+
+export const chatForegroundPressure = ref<boolean>(false);
+let lastPressureAt = 0;
+let systemMemoryHold = false;
+
+export function applyChatForegroundPressure(reason: string): void {
+  if (!chatForegroundPressure.value) {
+    chatForegroundPressure.value = true;
+    recordDiagnosticMeasurements("chat_foreground_pressure", "/pages/message/chat", "state=active reason=" + reason);
+  }
+  lastPressureAt = Date.now();
+  // There is no portable process-memory low-water signal after a system warning.
+  // Keep new automatic media work parked for this process.
+  if (reason == "system_memory_warning") systemMemoryHold = true;
+}
+
+export function canCheckChatPressureRecovery(): boolean {
+  return chatForegroundPressure.value && !systemMemoryHold;
+}
+
+/** The active chat calls this only after scrolling has settled and its media work has drained. */
+export function recoverChatPressureAtLowWater(): void {
+  if (!canCheckChatPressureRecovery() || Date.now() - lastPressureAt < FOREGROUND_COOLDOWN_MS) return;
+  chatForegroundPressure.value = false;
+  recordDiagnosticMeasurements("chat_foreground_pressure", "/pages/message/chat", "state=recovered");
+}
+
+export const pullChatWarmupPaused = ref<boolean>(false);
+export const chatWarmupBlocked = computed<boolean>((): boolean =>
+  pullChatWarmupPaused.value || chatForegroundPressure.value);
+
+export function pauseChatWarmupForHistory(): void {
+  pullChatWarmupPaused.value = true;
+  recordDiagnosticMeasurements("chat_foreground_pressure", "/pages/message/chat", "state=active reason=history_render_budget scope=history_view");
+}
+
+let lastSlowFlushAt = 0;
+let lastFlushRevision = -1;
+
+export function observeChatFlush(
+  preparedAt: number, completedAt: number, foregroundRevision: number, listInstance: string, stage: string,
+): void {
+  if (foregroundRevision != lastFlushRevision) lastSlowFlushAt = 0;
+  lastFlushRevision = foregroundRevision;
+  // Several chat instances can observe the same Vue flush. Overlapping samples count once.
+  if (preparedAt < lastSlowFlushAt) return;
+  const flushMs = completedAt - preparedAt;
+  if (flushMs <= SLOW_FLUSH_MS) {
+    lastSlowFlushAt = 0;
+    return;
+  }
+  if (lastSlowFlushAt > 0 && completedAt - lastSlowFlushAt <= CONSECUTIVE_WINDOW_MS) {
+    if (stage == "visible") applyChatForegroundPressure("slow_flush");
+    if (!pullChatWarmupPaused.value) {
+      pullChatWarmupPaused.value = true;
+      recordDiagnosticMeasurements("chat_flush_degraded", "/pages/message/chat",
+        `flush_ms=${flushMs} threshold_ms=${SLOW_FLUSH_MS} consecutive=2 action=pause_pull_chat_warmup` +
+        ` foreground=${foregroundRevision} list_instance=${listInstance} stage=${stage}`);
+    }
+  }
+  lastSlowFlushAt = completedAt;
+}

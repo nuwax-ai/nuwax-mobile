@@ -1,0 +1,250 @@
+import { ChatHistoryRange, chatHistoryKeepRange, chatHistoryPageAt, chatHistoryRestoreCursor } from "@/utils/im/chatHistoryWindow";
+import { ImRowWindow } from "@/utils/im/rowWindow";
+import { mergeAgentStatusItems } from "@/utils/im/imAgentStatus";
+import { toRaw } from "vue";
+import { parkHistoryRow } from "../chat-view-model/history-row";
+import { applyAgentStatusToRow, readString } from "../chat-view-model/message-record";
+import { ImMsgRow } from "../chat-view-model/message-types";
+import type { ChatViewRuntime } from "./chat-view-runtime";
+
+/** The timeline keeps row identities and heights. Only neighbouring pages keep message bodies. */
+export class ChatHistoryCache {
+  private readonly view: ChatViewRuntime;
+  private readonly pageSize: number;
+  private window: ImRowWindow = new ImRowWindow(0, 0, 0, 0);
+  private keep: ChatHistoryRange = new ChatHistoryRange(0, 0);
+  private lastRows: ImMsgRow[] | null = null;
+  private timer = 0;
+  private generation = 0;
+  private inFlight = false;
+  private newer = true;
+  private lastFailureCursor = 0;
+  private lastFailureAt = 0;
+  private restored = 0;
+  private evicted = 0;
+  private resident = 0;
+  private readonly records = new Map<string, string>();
+  private recordChars = 0;
+  private readonly RECORD_LIMIT = 720;
+  private readonly RECORD_CHAR_LIMIT = 2 * 1024 * 1024;
+
+  constructor(view: ChatViewRuntime, pageSize: number) {
+    this.view = view;
+    this.pageSize = pageSize;
+  }
+
+  reset(): void {
+    if (this.timer != 0) clearTimeout(this.timer);
+    this.timer = 0;
+    this.generation++;
+    this.inFlight = false;
+    this.lastRows = null;
+    this.keep = new ChatHistoryRange(0, 0);
+    this.window = new ImRowWindow(0, 0, 0, 0);
+    this.lastFailureCursor = 0;
+    this.lastFailureAt = 0;
+    this.resident = 0;
+    this.restored = 0;
+    this.evicted = 0;
+    this.records.clear();
+    this.recordChars = 0;
+  }
+
+  forgetRecord(msgId: string): void {
+    const cached = this.records.get(msgId);
+    if (cached == null) return;
+    this.recordChars -= cached.length;
+    this.records.delete(msgId);
+  }
+
+  /** A small serialized cache avoids HTTP latency when sweeping through recently seen pages. */
+  rememberRecords(records: UTSJSONObject[]): void {
+    const convId = this.view.session.convId.value;
+    for (let i = 0; i < records.length; i++) {
+      const record = records[i];
+      if (record == null || readString(record, "convId") != convId) continue;
+      const id = readString(record, "msgId");
+      if (id.length == 0) continue;
+      this.forgetRecord(id);
+      const text = JSON.stringify(record);
+      if (text == null || text.length == 0 || text.length > this.RECORD_CHAR_LIMIT) continue;
+      while (this.records.size >= this.RECORD_LIMIT || this.recordChars + text.length > this.RECORD_CHAR_LIMIT) {
+        let oldest = "";
+        this.records.forEach((_value: string, key: string): void => { if (oldest.length == 0) oldest = key; });
+        this.forgetRecord(oldest);
+      }
+      this.records.set(id, text);
+      this.recordChars += text.length;
+    }
+  }
+
+  private cachedRecords(expected: Map<string, number>): UTSJSONObject[] {
+    const result: UTSJSONObject[] = [];
+    expected.forEach((_seq: number, id: string): void => {
+      const text = this.records.get(id);
+      if (text == null) return;
+      try {
+        const record = JSON.parse<UTSJSONObject>(text);
+        if (record != null) result.push(record);
+      } catch (_error) {
+        this.forgetRecord(id);
+      }
+    });
+    return result;
+  }
+
+  private applyRestoredRecords(records: UTSJSONObject[], expected: Map<string, number>, convId: string): number {
+    const timeline = this.view.timeline;
+    const live = toRaw<ImMsgRow[]>(timeline.messages.value);
+    const changes = new Map<number, ImMsgRow>();
+    for (let i = 0; i < records.length; i++) {
+      const record = records[i];
+      if (record == null || readString(record, "convId") != convId) continue;
+      const id = readString(record, "msgId");
+      const seq = expected.get(id);
+      const index = timeline.chatRowIndices.get(id);
+      if (seq == null || index == null || index < this.keep.start || index >= this.keep.end || index >= live.length) continue;
+      const previous = live[index];
+      if (previous.msgId != id || previous.seq != seq || previous.historyReservedHeight <= 0) continue;
+      const row = this.view.presentation.readMsgRow(record, true);
+      if (row.seq != seq || row.revisionAt < previous.revisionAt || (previous.revoked && !row.revoked)) continue;
+      const agent = mergeAgentStatusItems(row.agentDetail, previous.agentDetail);
+      if (agent != null) {
+        row.agentDetail = agent;
+        applyAgentStatusToRow(row);
+      }
+      changes.set(index, row);
+    }
+    if (changes.size > 0) {
+      this.restored += changes.size;
+      this.resident += changes.size;
+      timeline.applyHistoryRowBodies(changes);
+    }
+    return changes.size;
+  }
+
+  private prune(rows: ImMsgRow[], range: ChatHistoryRange): void {
+    const timeline = this.view.timeline;
+    const tail = Math.max(0, rows.length - this.pageSize);
+    const changes = new Map<number, ImMsgRow>();
+    this.resident = 0;
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i];
+      if (row.historyReservedHeight > 0) continue;
+      if ((i >= range.start && i < range.end) || i >= tail || row.local || row.status != 1 || row.seq <= 0 ||
+          timeline.isChatVideoPinned(row.msgId) || row.msgId == this.view.media.playingAudioId.value ||
+          this.view.messageActions.keepHistoryRow(row.msgId)) {
+        this.resident++;
+        continue;
+      }
+      changes.set(i, parkHistoryRow(row, timeline.rememberHistoryRowHeight(i, row.msgId)));
+    }
+    if (changes.size > 0) {
+      this.evicted += changes.size;
+      timeline.applyHistoryRowBodies(changes);
+    }
+  }
+
+  private firstCold(rows: ImMsgRow[], start: number, end: number, forward: boolean): number {
+    for (let i = 0; i < end - start; i++) {
+      const index = forward ? start + i : end - i - 1;
+      if (rows[index].historyReservedHeight > 0) return index;
+    }
+    return -1;
+  }
+
+  private choosePage(rows: ImMsgRow[]): number {
+    const start = Math.min(rows.length, this.window.start);
+    const end = Math.min(rows.length, this.window.end);
+    const visible = this.firstCold(rows, start, end, this.newer);
+    if (visible >= 0) return visible;
+    // A moving window can cross several pages before a speculative neighbour is shown.
+    // Restore the current window while scrolling; prefetch neighbours once it settles.
+    if (this.view.timeline.chatScrolling.value) return -1;
+    const older = this.firstCold(rows, Math.max(0, start - this.pageSize), start, false);
+    const newer = this.firstCold(rows, end, Math.min(rows.length, end + this.pageSize), true);
+    return this.newer ? (newer >= 0 ? newer : older) : (older >= 0 ? older : newer);
+  }
+
+  private async restore(rows: ImMsgRow[], at: number): Promise<void> {
+    const page = chatHistoryPageAt(at, rows.length, this.pageSize);
+    let last = page.end - 1;
+    while (last >= page.start && rows[last].seq <= 0) last--;
+    if (last < page.start) return;
+    const cursor = chatHistoryRestoreCursor(rows[last].seq);
+    if (cursor <= 0 || (this.lastFailureCursor == cursor && Date.now() - this.lastFailureAt < 1500)) return;
+    const expected = new Map<string, number>();
+    for (let i = page.start; i < page.end; i++) {
+      const row = rows[i];
+      if (row.historyReservedHeight > 0) expected.set(row.msgId, row.seq);
+    }
+    const convId = this.view.session.convId.value;
+    const cached = this.applyRestoredRecords(this.cachedRecords(expected), expected, convId);
+    if (cached > 0 && cached == expected.size) {
+      this.update(this.window);
+      return;
+    }
+    this.inFlight = true;
+    const generation = this.generation;
+    try {
+      const data = await this.view.timeline.chatHistoryFetcher(convId, cursor, this.pageSize);
+      if (generation != this.generation || !this.view.session.isChatActive() || convId != this.view.session.convId.value) return;
+      const records = data == null ? null : data["records"] as UTSJSONObject[] | null;
+      if (records != null) this.rememberRecords(records);
+      if (records == null || this.applyRestoredRecords(records, expected, convId) == 0) {
+        this.lastFailureCursor = cursor;
+        this.lastFailureAt = Date.now();
+      }
+    } catch (_error) {
+      if (generation == this.generation) {
+        this.lastFailureCursor = cursor;
+        this.lastFailureAt = Date.now();
+      }
+    } finally {
+      if (generation == this.generation) {
+        this.inFlight = false;
+        this.update(this.window);
+      }
+    }
+  }
+
+  /** Enqueue at most one body request and prune independently of a slow network response. */
+  private run(): void {
+    const timeline = this.view.timeline;
+    const rows = toRaw<ImMsgRow[]>(timeline.messages.value);
+    if (rows.length <= this.pageSize * 5 && this.evicted == 0) {
+      this.resident = rows.length;
+      return;
+    }
+    if (!this.view.session.isChatActive()) return;
+    const keep = chatHistoryKeepRange(rows.length, this.window.start, this.window.end, this.pageSize);
+    if (this.lastRows !== rows || this.keep.start != keep.start || this.keep.end != keep.end) {
+      this.keep = keep;
+      this.lastRows = rows;
+      this.prune(rows, keep);
+    }
+    if (this.inFlight) return;
+    const at = this.choosePage(rows);
+    if (at >= 0) this.restore(rows, at);
+  }
+
+  update(window: ImRowWindow): void {
+    if (window.start != this.window.start) this.newer = window.start > this.window.start;
+    this.window = window;
+    if (this.timer != 0) return;
+    this.timer = setTimeout((): void => {
+      this.timer = 0;
+      this.run();
+    }, 24);
+  }
+
+  retry(): void {
+    this.lastFailureAt = 0;
+    this.update(this.window);
+  }
+
+  measurements(): string {
+    return "resident_rows=" + this.resident + " restored_rows=" + this.restored + " evicted_rows=" + this.evicted +
+      " history_record_chars=" + this.recordChars;
+  }
+}

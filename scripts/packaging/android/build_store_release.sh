@@ -150,6 +150,9 @@ export ENABLE_HX_DEBUG=0
 export ANDROID_BUILD_TYPE=release
 export ANDROID_SIGNING_MODE=release
 export SKIP_INSTALL=1
+# 正式包只信系统 CA。离线 SDK 工作副本会被内测包复用，那里默认把 user 锚点写进了
+# network_security_config，这里必须强制关掉；第 4 步还会校验产物。
+export NUWAX_ANDROID_TRUST_USER_CA=0
 
 SDK_WORK_ROOT="$(cd "$PROJ/.." 2>/dev/null && pwd -P || true)"
 SDK_WORK_NAME="$(basename "$SDK_WORK_ROOT")"
@@ -222,12 +225,16 @@ if [[ -n "$APK_DEST" ]]; then
   if "$AAPT" dump badging "$APK_DEST" | grep -q 'application-debuggable'; then
     fail "APK 仍为 debuggable，拒绝交付"
   fi
+  python3 "$SCRIPT_DIR/check_apk_network_security.py" "$APK_DEST" --forbid-user-ca \
+    || fail "APK 网络安全配置验收失败，拒绝交付"
   printf '%s\n' "$CERT_INFO" | sed -n '1,4p'
   shasum -a 256 "$APK_DEST"
 fi
 if [[ -n "$AAB_DEST" ]]; then
   "$JAVA_HOME/bin/jarsigner" -verify "$AAB_DEST" >/dev/null \
     || fail "AAB 签名校验失败"
+  python3 "$SCRIPT_DIR/check_apk_network_security.py" "$AAB_DEST" --forbid-user-ca \
+    || fail "AAB 网络安全配置验收失败，拒绝交付"
   shasum -a 256 "$AAB_DEST"
 fi
 

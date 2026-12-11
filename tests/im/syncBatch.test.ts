@@ -1,16 +1,16 @@
 import { describe, expect, it, vi } from "vitest";
-import { loadUtsClass } from "./runtimeHarness";
+import { chatTimelineImports, loadUtsClass } from "./runtimeHarness";
 
 function fixture() {
   const initial = { msgId: "old", convId: "a", seq: 1, clientMsgId: "", local: false, revisionAt: 0, revoked: false };
   const reportReadIfNeeded = vi.fn();
-  const resolveRowMedia = vi.fn();
+  const scheduleChatMediaRefresh = vi.fn();
   const scheduleReadRefresh = vi.fn();
   const scrollToBottom = vi.fn();
   const record = loadUtsClass("pages/message/components/chat-view-model/message-record.uts", "({ readString, readNumber, msgRowPosKey })", {});
   const { IM_AGENT_STATUS_PROCESSING } = loadUtsClass("utils/im/imAgentStatus.uts", "({ IM_AGENT_STATUS_PROCESSING })", {});
   const imports = {
-    ...record, IM_AGENT_STATUS_PROCESSING, ref: (value: unknown) => ({ value }),
+    ...chatTimelineImports, ...record, IM_AGENT_STATUS_PROCESSING,
     createListDiagnosticPerformance: () => ({}),
     parseAgentStatusDetail: () => [], mergeAgentStatusItems: () => null,
     ChatReadReporter: class {},
@@ -19,8 +19,8 @@ function fixture() {
   const Realtime = loadUtsClass("pages/message/components/chat-view-runtime/chat-realtime.uts", "ChatRealtime", imports, "APP-ANDROID");
   const view = {
     timeline: null as any, realtime: null as any, gestures: { pullEntryDialog: false },
-    session: { convId: { value: "a" }, isChatActive: () => true, isChatCurrent: () => true, isAgentP2p: { value: false } },
-    media: { resolveRowMedia, scheduleChatMediaRefresh: vi.fn(), preloadChatVideos: vi.fn() },
+    session: { convId: { value: "a" }, isChatActive: () => true, isChatCurrent: () => true, isAgentP2p: { value: false }, chatUiTimerCount: () => 0 },
+    media: { scheduleChatMediaRefresh },
     presentation: {
       isMine: () => false,
       readMsgRow: (obj: any) => ({ clientMsgId: "", senderId: "peer", local: false, revisionAt: Math.max(obj.editTime ?? 0, obj.revokeTime ?? 0), revoked: obj.msgStatus === 2, ...obj }),
@@ -35,11 +35,26 @@ function fixture() {
   view.realtime.scheduleReadRefresh = scheduleReadRefresh;
   view.realtime.recomputeAgentP2pMarks = vi.fn();
   return {
-    messages: view.timeline.messages, reportReadIfNeeded, resolveRowMedia, scheduleReadRefresh, scrollToBottom,
+    timeline: view.timeline,
+    messages: view.timeline.messages, reportReadIfNeeded, scheduleChatMediaRefresh, scheduleReadRefresh, scrollToBottom,
     handleImMessagesSynced: view.realtime.onImMessagesSynced, handleImMessageReceived: view.realtime.onImMessageReceived,
   };
 }
 const record = (seq: number, convId = "a") => ({ msgId: `m${seq}`, convId, seq });
+
+it("prepends one sorted history page without shifting existing row references", () => {
+  const f = fixture();
+  const previous = f.messages.value;
+  Object.freeze(previous);
+  const original = previous[0];
+
+  expect(f.timeline.prependHistoryRecords([
+    record(0), record(-1), record(-1), record(-2, "other"), { ...record(1), msgId: "old" },
+  ])).toBe(true);
+  expect(previous).toEqual([original]);
+  expect(f.messages.value.map((row: { seq: number }) => row.seq)).toEqual([-1, 0, 1]);
+  expect(f.messages.value[2]).toBe(original);
+});
 
 describe("IM recovery batch side effects", () => {
   it("merges 100 unordered messages with one read report and no scrolling", () => {
@@ -50,12 +65,12 @@ describe("IM recovery batch side effects", () => {
     expect(f.messages.value.map((m: any) => m.seq)).toEqual(Array.from({ length: 101 }, (_, i) => i + 1));
     expect(f.reportReadIfNeeded.mock.calls).toEqual([[101]]);
     expect(f.scheduleReadRefresh).toHaveBeenCalledTimes(1);
-    expect(f.resolveRowMedia).toHaveBeenCalledTimes(100);
+    expect(f.scheduleChatMediaRefresh).toHaveBeenCalledTimes(1);
     expect(f.scrollToBottom).not.toHaveBeenCalled();
     f.handleImMessagesSynced({ records });
     expect(f.reportReadIfNeeded).toHaveBeenCalledTimes(1);
     expect(f.scheduleReadRefresh).toHaveBeenCalledTimes(1);
-    expect(f.resolveRowMedia).toHaveBeenCalledTimes(100);
+    expect(f.scheduleChatMediaRefresh).toHaveBeenCalledTimes(1);
   });
   it("filters other conversations and duplicate/empty IDs within a batch", () => {
     const f = fixture();

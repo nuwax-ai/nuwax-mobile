@@ -286,6 +286,7 @@ export class ChatPresentation {
    *  后端日志类正文满篇转义方括号不再裸显反斜杠）。★仅显示层——发送/编辑/复制/引用
    *  预览等保真场景仍读 msg.bodyText 原文。 */
   displayBodyOf(msg: ImMsgRow): string {
+    if (msg.bodyPreview.length > 0) return msg.bodyPreview;
     return this.appendVoipEndText(msg, unescapeMarkdownEscapes(msg.bodyText));
   }
 
@@ -298,16 +299,23 @@ export class ChatPresentation {
     return richSegmentClass(segment, mine, lineKind);
   }
 
-  applyRichToRow(row: ImMsgRow): void {
-    applyChatRichText(row, this.view.session.members.value);
+  applyRichToRow(row: ImMsgRow, deferSegments: boolean = false): void {
+    applyChatRichText(row, this.view.session.members.value, deferSegments);
   }
 
   /** 成员列表到位后：已渲染消息的提及高亮需要重建（richNeeded 依赖成员 token）。 */
   rebuildRichAll(): void {
     const rows = this.view.timeline.messages.value;
+    const window = this.view.timeline.chatRenderWindow.value;
     for (let i = 0; i < rows.length; i++) {
-      if (rows[i].msgType == "text") {
-        this.applyRichToRow(rows[i]);
+      const row = rows[i];
+      if (row.msgType != "text") continue;
+      if (i >= window.start && i < window.end && this.view.timeline.isChatRowDetailed(row.msgId)) {
+        this.applyRichToRow(row);
+      } else if (row.bodyText.indexOf("@") >= 0) {
+        // The token list changed. Mark the body for reclassification when it next enters the window.
+        row.lines = [];
+        row.bodyFormatted = true;
       }
     }
   }
@@ -330,8 +338,8 @@ export class ChatPresentation {
     return t("Mobile.Message.quoteFile");
   };
 
-  readMsgRow(obj: UTSJSONObject): ImMsgRow {
-    const row = decodeMessageRecord(obj, this.view.session.members.value, this.mergePreviewTextOf);
+  readMsgRow(obj: UTSJSONObject, deferRichSegments: boolean = false): ImMsgRow {
+    const row = decodeMessageRecord(obj, this.view.session.members.value, this.mergePreviewTextOf, deferRichSegments);
     // 语音转文字缓存恢复（会话级内存缓存；行被刷新/WS 整行替换时补回，离开页面即失）。
     // 收起过的行（chatAsrHidden）恢复为 4=已转写已收起，不回弹文本
     const cachedAsr = this.view.media.chatAsrTextCache.get(row.msgId);
@@ -428,105 +436,6 @@ export class ChatPresentation {
           this.agentClockTimer = setInterval(() => {
             this.agentClockDeg.value = this.agentClockDeg.value + 360 * this.AGENT_CLOCK_CYCLES_PER_TICK;
           }, this.AGENT_CLOCK_PERIOD_MS * this.AGENT_CLOCK_CYCLES_PER_TICK);
-        }, 50);
-      },
-      { immediate: true },
-    );
-  }
-
-  // ===== 消息图片 loading 转圈驱动（agentClock 同款 transition 自转——App 端 CSS animation
-  // 不可靠；任一图片未加载完成时运行，全部就绪即停。deg 经模板参数传入建立响应依赖）。
-  // ★两段式：起转段=单圈短弧（800ms，进页即见旋转——4 圈长弧在进场繁忙时首段过渡
-  // 可能被丢、环静止不显眼）；稳态段=4 圈长 tick（3200ms）——JS→native 桥接降频 4 倍、
-  // 弧间接缝的定时抖动同摊薄（单圈 tick 每 800ms 一接缝，Android 定时器抖动+进页
-  // 主线程繁忙时就是「转圈卡顿」——spin-loading 防卡顿同款设计）。两段周期不同，
-  // setInterval 定周期接不上，用链式 setTimeout 自续 =====
-  private readonly IMG_SPIN_PERIOD_MS: number = 800;
-
-  private readonly IMG_SPIN_CYCLES_PER_TICK: number = 4;
-
-  readonly imgSpinDeg = ref<number>(0);
-
-  private imgSpinTimer = 0;
-
-  private imgSpinStartTimer = 0;
-
-  /** 当前过渡弧时长（起转 800ms / 稳态 3200ms）。非 ref：只在 tick 回调里改，
-   *  值由随后 deg 变更驱动的重渲染带上（模板对 deg 的响应依赖不变）。 */
-  private imgSpinArcMs = this.IMG_SPIN_PERIOD_MS;
-
-  /** 图片 loading 环 inline style：旋转角+过渡时长+高亮弧颜色。★返回 UTSJSONObject
-   *  （spin-loading 组件 boxStyle 同款）而非样式串——App-Android 串内 border 颜色解析
-   *  不可靠（解析不掉回落平台默认黑边，真机「黑色圆圈」即此），对象形态 camelCase 键
-   *  由各端归一化处理；class 内同步给 top/right 色兜底，任一通道失效都不出黑边。
-   *  色取次级文案灰 #94929c：可见但读「灰」不读「黑」。 */
-  imgSpinStyle(deg: number): UTSJSONObject {
-    const style = new UTSJSONObject();
-    style["transform"] = `rotate(${deg}deg)`;
-    style["transitionDuration"] = `${this.imgSpinArcMs}ms`;
-    style["borderTopColor"] = "#94929c";
-    style["borderRightColor"] = "#94929c";
-    return style;
-  }
-
-  clearImgSpinTimers(): void {
-    if (this.imgSpinTimer != 0) {
-      clearTimeout(this.imgSpinTimer);
-      this.imgSpinTimer = 0;
-    }
-    if (this.imgSpinStartTimer != 0) {
-      clearTimeout(this.imgSpinStartTimer);
-      this.imgSpinStartTimer = 0;
-    }
-  }
-
-  /** 稳态段自续：到点抬 4 圈角、切长弧时长并按同周期续下一段（链式 setTimeout——
-   *  延迟取当前弧长，起转段 800ms 结束的瞬间正好接上第一段长弧，无空窗）。 */
-  private scheduleImgSpinSteadyTick(): void {
-    this.imgSpinTimer = setTimeout(() => {
-      this.imgSpinArcMs = this.IMG_SPIN_PERIOD_MS * this.IMG_SPIN_CYCLES_PER_TICK;
-      this.imgSpinDeg.value = this.imgSpinDeg.value + 360 * this.IMG_SPIN_CYCLES_PER_TICK;
-      this.scheduleImgSpinSteadyTick();
-    }, this.imgSpinArcMs);
-  }
-
-  /** 是否有未加载完成的图片（主图+rich_text 附件图）：字段变更均伴随 scheduleChatMediaRefresh
-   *  整表重赋值（@load/@error/url 回填都调它），computed 随之重算（anyAgentProcessing 同款）。
-   *  ★暂存条缩略图的环由 chat-staged-spinner 组件内自转，不进这里的门控（进了就等于
-   *    整页每 3.2s 重渲一次——选完图接着打字时 iOS 中文组字会被打断）。 */
-  private readonly anyImageLoading = computed((): boolean => {
-    const rows = this.view.timeline.messages.value;
-    for (let i = 0; i < rows.length; i++) {
-      const row = rows[i];
-      if (row.msgType == "image" && row.imageUrl.length > 0 && row.imageLoaded != true) {
-        return true;
-      }
-      for (let j = 0; j < row.imageAtts.length; j++) {
-        const att = row.imageAtts[j];
-        if (att.url.length > 0 && att.loaded != true) {
-          return true;
-        }
-      }
-    }
-    return false;
-  });
-
-  watchImageSpinner(): void {
-    watch(
-      (): boolean => this.anyImageLoading.value,
-      (on: boolean) => {
-        this.clearImgSpinTimers();
-        if (on != true) {
-          return;
-        }
-        this.imgSpinDeg.value = 0;
-        this.imgSpinArcMs = this.IMG_SPIN_PERIOD_MS;
-        // 等节点就绪后先走单圈起转弧（首帧 transition 才会转起来——spin-loading 同款），
-        // 起转弧落定的瞬间由稳态链接手 4 圈长弧
-        this.imgSpinStartTimer = setTimeout(() => {
-          this.imgSpinStartTimer = 0;
-          this.imgSpinDeg.value = 360;
-          this.scheduleImgSpinSteadyTick();
         }, 50);
       },
       { immediate: true },

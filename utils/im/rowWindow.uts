@@ -1,0 +1,137 @@
+/** End is exclusive. Spacers retain the scroll extent of rows outside the window. */
+export class ImRowWindow {
+  start: number;
+  end: number;
+  beforeStyle: string;
+  afterStyle: string;
+
+  constructor(start: number, end: number, beforePx: number, afterPx: number) {
+    this.start = start;
+    this.end = end;
+    this.beforeStyle = "height: " + beforePx + "px; flex-shrink: 0;";
+    this.afterStyle = "height: " + afterPx + "px; flex-shrink: 0;";
+  }
+}
+
+// 46px avatar and 10.5px padding above and below.
+export const IM_DIRECTORY_ROW_HEIGHT = 67;
+
+/** Keep overlapping rows in their slots and recycle the slots of rows that left the window. */
+export class ImRowSlots {
+  private active = new Map<string, number>();
+  private available: number[] = [];
+  private next = 0;
+
+  assign(ids: string[]): Map<string, number> {
+    const wanted = new Set<string>();
+    for (let i = 0; i < ids.length; i++) wanted.add(ids[i]);
+    const expired: string[] = [];
+    this.active.forEach((slot: number, id: string): void => {
+      if (!wanted.has(id)) {
+        expired.push(id);
+        this.available.push(slot);
+      }
+    });
+    for (let i = 0; i < expired.length; i++) this.active.delete(expired[i]);
+    for (let i = 0; i < ids.length; i++) {
+      const id = ids[i];
+      if (this.active.has(id)) continue;
+      const last = this.available.length - 1;
+      if (last >= 0) {
+        this.active.set(id, this.available[last]);
+        this.available.pop();
+      } else {
+        this.active.set(id, this.next++);
+      }
+    }
+    return this.active;
+  }
+}
+
+/** Align changes to a few rows so an ordinary swipe does not rebuild the slice every frame. */
+export function fixedImRowWindow(
+  count: number,
+  rowHeight: number,
+  viewportHeight: number,
+  scrollOffset: number,
+): ImRowWindow {
+  const visibleRows = Math.max(1, Math.ceil(viewportHeight / rowHeight));
+  const first = Math.min(Math.max(0, Math.floor(scrollOffset / rowHeight)), Math.max(0, count - visibleRows));
+  const step = 4;
+  const aligned = Math.floor(first / step) * step;
+  const buffer = Math.max(step, Math.ceil(visibleRows / 2));
+  const start = Math.max(0, aligned - buffer);
+  const end = Math.min(count, aligned + visibleRows + step + buffer);
+  return new ImRowWindow(start, end, start * rowHeight, (count - end) * rowHeight);
+}
+
+/** Geometry for messages whose height depends on the content and its loaded media. */
+export class ImRowOffsets {
+  private offsets: number[] = [0];
+  private heights: number[] = [];
+  private dirtyFrom: number = -1;
+
+  replace(heights: number[]): void {
+    this.heights = heights.slice();
+    const offsets: number[] = [0];
+    for (let i = 0; i < heights.length; i++) {
+      offsets.push(offsets[i] + Math.max(1, heights[i]));
+    }
+    this.offsets = offsets;
+    this.dirtyFrom = -1;
+  }
+
+  setHeight(index: number, height: number): void {
+    if (index < 0 || index >= this.heights.length || this.heights[index] == height) return;
+    this.heights[index] = height;
+    this.dirtyFrom = this.dirtyFrom < 0 ? index : Math.min(index, this.dirtyFrom);
+  }
+
+  /** Recalculate the affected suffix once after measuring all mounted rows. */
+  private refreshOffsets(): void {
+    if (this.dirtyFrom < 0) return;
+    for (let i = this.dirtyFrom; i < this.heights.length; i++) {
+      this.offsets[i + 1] = this.offsets[i] + Math.max(1, this.heights[i]);
+    }
+    this.dirtyFrom = -1;
+  }
+
+  at(index: number): number {
+    this.refreshOffsets();
+    return this.offsets[Math.max(0, Math.min(index, this.offsets.length - 1))];
+  }
+
+  indexAt(offset: number): number {
+    this.refreshOffsets();
+    let low = 0;
+    let high = this.offsets.length - 1;
+    while (low < high) {
+      const middle = Math.floor((low + high + 1) / 2);
+      if (this.offsets[middle] <= offset) low = middle;
+      else high = middle - 1;
+    }
+    return low;
+  }
+
+  /** Retain the mounted rows while they cover the viewport and a small scroll margin. */
+  coversViewport(window: ImRowWindow, offset: number, viewport: number): boolean {
+    if (window.start >= window.end || window.end >= this.offsets.length) return false;
+    const total = this.at(this.offsets.length - 1);
+    const first = Math.max(0, Math.min(offset, total - viewport));
+    const margin = viewport / 4;
+    return this.at(window.start) <= Math.max(0, first - margin)
+      && this.at(window.end) >= Math.min(total, first + viewport + margin);
+  }
+
+  range(offset: number, viewport: number, compact: boolean = false): ImRowWindow {
+    const count = this.offsets.length - 1;
+    const first = Math.max(0, Math.min(offset, this.at(count) - viewport));
+    // Advance less often and keep half a viewport on each side of the full step.
+    const step = compact ? 0 : Math.max(1, viewport * 0.75);
+    const overscan = compact ? viewport / 4 : viewport / 2;
+    const aligned = compact ? first : Math.floor(first / step) * step;
+    const start = this.indexAt(aligned - overscan);
+    const end = Math.min(count, this.indexAt(aligned + step + viewport + overscan) + 1);
+    return new ImRowWindow(start, end, this.at(start), this.at(count) - this.at(end));
+  }
+}

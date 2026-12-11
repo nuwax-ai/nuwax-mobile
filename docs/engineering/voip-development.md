@@ -85,6 +85,8 @@ pnpm meeting:harmony:audio:fetch   # = make meeting-rtc-fetch
 
 脚本按 [harmony-rtc.lock.json](../../harmony-rtc.lock.json) 记录的版本与 sha256，从 `s3://nuwax-packages/mobile-harmony-rtc/versions/<版本>/` 下载 `libnuwax_harmony_rtc.so.gz`，校验后解压到 `out/harmony-native-audio-rtc/libnuwax_harmony_rtc.so`。`out/` 不入库，所以缺库时发行会终止——这是预期行为，避免打出没有后台原生音频的发行包。
 
+语音通话使用的 RTC 库必须支持远端参与者状态（导出 `NwRemotePresenceContractV1`）。原生库和 `HarmonyNativeVoice.ets` 需要一起更新；旧库只提供本机发送帧数，不能据此判断对方接听。鸿蒙打包会校验库文件哈希及原生库源码指纹，不匹配时中止。更新原生库时须重新构建和验证，发布新版本并同步锁文件的版本、文件哈希、字节数及源码指纹，供各机器按锁定版本获取。
+
 只有需要重建库本身时才运行 `pnpm meeting:harmony:audio:build`（需要 OpenHarmony SIG Go 1.24 工具链与 DevEco NDK）。维护者重建并验证真机后：
 
 ```bash

@@ -1,3 +1,4 @@
+import { createImWorkSampler } from "@/utils/diagnostics/imWork";
 import { ref } from "vue";
 import { ImMsgRow } from "../chat-view-model/message-types";
 import { mergeRowAgentDetail, readBool, readNumber, readString } from "../chat-view-model/message-record";
@@ -25,9 +26,17 @@ export class ChatRealtime {
 
   constructor(view: ChatViewRuntime) {
     this.view = view;
+    this.sampleChatMarks = createImWorkSampler("/pages/message/chat", "chat_agent_marks", view.timeline.historyDiagnostics.listInstance);
+    this.sampleChatReadStatus = createImWorkSampler("/pages/message/chat", "chat_read_status", view.timeline.historyDiagnostics.listInstance);
   }
 
   private readonly readInfos = ref<ImReadInfo[]>([]);
+  private readonly sampleChatMarks: (stage: string, rows: number, infos: number, timers: number) => void;
+  private readonly sampleChatReadStatus: (stage: string, rows: number, received: number, infos: number) => void;
+
+  readInfoCount(): number {
+    return this.readInfos.value.length;
+  }
 
   /**
    * 已读数据「版本号」。★App-Android 的模板绑定不穿透方法体收集依赖：模板里
@@ -135,9 +144,8 @@ export class ChatRealtime {
   }
 
   /** 仅模板用：已读扇形度数（0~360，扇形面积=已读占比动态计算）。 */
-  private readPieDegOf(msg: ImMsgRow, _tick: number): number {
-    const info = this.readInfoOf(msg, 0);
-    if (info == null || info.eligibleCount <= 0) {
+  private readPieDegOf(info: ImReadInfo): number {
+    if (info.eligibleCount <= 0) {
       return 0;
     }
     const deg = Math.floor((360 * info.readCount) / info.eligibleCount);
@@ -148,9 +156,13 @@ export class ChatRealtime {
   }
 
   /** 仅模板用：绿勾显隐（readAll 翻转走 :style——结构性 v-if 创建后不重估，见模板 ★★ 注）。 */
-  readTickStyleOf(msg: ImMsgRow, _tick: number): string {
+  private readonly readTickVisible = { opacity: 1 } as UTSJSONObject;
+  private readonly readTickHidden = { opacity: 0 } as UTSJSONObject;
+  private readonly readPieHidden = { opacity: 0, transform: "rotate(0deg)" } as UTSJSONObject;
+
+  readTickStyleOf(msg: ImMsgRow, _tick: number): UTSJSONObject {
     const info = this.readInfoOf(msg, 0);
-    return info != null && info.readAll ? "opacity: 1;" : "opacity: 0;";
+    return info != null && info.readAll ? this.readTickVisible : this.readTickHidden;
   }
 
   /** 仅模板用：右半扇形样式（0~180° 顺时针，>180 固定满半）。deg=0 时填充盘几何上藏于
@@ -165,11 +177,11 @@ export class ChatRealtime {
   pieRightStyleOf(msg: ImMsgRow, _tick: number): UTSJSONObject {
     const info = this.readInfoOf(msg, 0);
     if (info == null || info.readAll) {
-      return this.pieStyle("0", 0);
+      return this.readPieHidden;
     }
-    const deg = this.readPieDegOf(msg, 0);
+    const deg = this.readPieDegOf(info);
     if (deg <= 0) {
-      return this.pieStyle("0", 0);
+      return this.readPieHidden;
     }
     const rot = deg > 180 ? 180 : deg;
     return this.pieStyle("1", rot);
@@ -179,11 +191,11 @@ export class ChatRealtime {
   pieLeftStyleOf(msg: ImMsgRow, _tick: number): UTSJSONObject {
     const info = this.readInfoOf(msg, 0);
     if (info == null || info.readAll) {
-      return this.pieStyle("0", 0);
+      return this.readPieHidden;
     }
-    const deg = this.readPieDegOf(msg, 0);
+    const deg = this.readPieDegOf(info);
     if (deg <= 180) {
-      return this.pieStyle("0", 0);
+      return this.readPieHidden;
     }
     return this.pieStyle("1", deg - 180);
   }
@@ -243,6 +255,8 @@ export class ChatRealtime {
    */
   recomputeAgentP2pMarks(): void {
     const rows = this.view.timeline.messages.value;
+    this.sampleChatMarks(this.view.timeline.chatWorkStage(), rows.length,
+      this.readInfos.value.length, this.view.session.chatUiTimerCount());
     if (this.view.session.isAgentP2p.value != true || this.view.session.isGroupLike.value == true) {
       for (let i = 0; i < rows.length; i++) {
         if (rows[i].agentP2pMark != 0) {
@@ -326,6 +340,7 @@ export class ChatRealtime {
         const dataRaw = apiResData<any>(res);
         const arr = dataRaw != null ? (dataRaw as UTSJSONObject[]) : null;
         if (arr != null) {
+          this.sampleChatReadStatus(this.view.timeline.chatWorkStage(), rows.length, arr.length, this.readInfos.value.length);
           for (let i = 0; i < arr.length; i++) {
             this.mergeReadInfo(arr[i]);
           }
@@ -483,7 +498,7 @@ export class ChatRealtime {
       return;
     }
     // 复用现有 readMsgRow（line 1801）从 MessageDto 构造 ImMsgRow
-    const row = this.view.presentation.readMsgRow(raw as UTSJSONObject);
+    const row = this.view.presentation.readMsgRow(raw as UTSJSONObject, true);
     if (row.msgId.length == 0) {
       return;
     }
@@ -665,7 +680,9 @@ export class ChatRealtime {
     if (frameConvId.length == 0 || frameConvId != this.view.session.convId.value) {
       return;
     }
-    this.view.messageActions.applyReactionSnapshot(readString(obj, "msgId"), obj["reactions"]);
+    const msgId = readString(obj, "msgId");
+    this.view.timeline.historyCache.forgetRecord(msgId);
+    this.view.messageActions.applyReactionSnapshot(msgId, obj["reactions"]);
   }
 
   private handleImMessageRevoked(payload: any): void {
@@ -681,6 +698,7 @@ export class ChatRealtime {
     if (msgId.length == 0) {
       return;
     }
+    this.view.timeline.historyCache.forgetRecord(msgId);
     const revokeBy = readString(obj, "revokeBy");
     const rows = this.view.timeline.messages.value;
     for (let i = 0; i < rows.length; i++) {
@@ -707,6 +725,7 @@ export class ChatRealtime {
     if (msgId.length == 0) {
       return;
     }
+    this.view.timeline.historyCache.forgetRecord(msgId);
     const rows = this.view.timeline.messages.value;
     for (let i = 0; i < rows.length; i++) {
       if (rows[i].msgId == msgId) {
@@ -718,7 +737,7 @@ export class ChatRealtime {
           row.bodyText = readString(bodyRaw as UTSJSONObject, "text");
           row.edited = true;
           row.revisionAt = revision;
-          this.view.presentation.applyRichToRow(row);
+          this.view.presentation.applyRichToRow(row, !this.view.timeline.isChatRowDetailed(msgId));
         }
         return;
       }
@@ -823,7 +842,7 @@ export class ChatRealtime {
     this.view.media.releaseChatVideos();
     this.view.timeline.messages.value = [];
     this.readInfos.value = [];
-    this.view.media.deferredMediaIds.clear();
+    this.view.timeline.resetChatWindow();
     this.view.timeline.cancelSettle();
     this.readStatusSeq += 1;
   };

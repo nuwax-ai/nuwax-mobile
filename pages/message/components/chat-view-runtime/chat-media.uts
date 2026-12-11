@@ -109,9 +109,12 @@ export class ChatMedia {
   private nextThumbnailReportAt = 0;
   private readonly pendingAvatarThumbnails = new Map<string, string>();
 
-  private resolveChatThumbnail(url: string, edge: number, retry: number = 0, resolveSource: (() => Promise<string>) | null = null,
-    userInitiated: boolean = false): Promise<string> {
-    const key = retry == 0 ? `${edge}:${url}` : `${edge}:retry-${retry}:${url}`;
+  private chatThumbnailKey(url: string, edge: number, retry: number): string {
+    return retry == 0 ? `${edge}:${url}` : `${edge}:retry-${retry}:${url}`;
+  }
+
+  private resolveChatThumbnail(url: string, edge: number, retry: number = 0, resolveSource: (() => Promise<string>) | null = null): Promise<string> {
+    const key = this.chatThumbnailKey(url, edge, retry);
     if (!this.chatThumbnails.canResolve(key, edge, this.CHAT_THUMBNAIL_MAX_ENTRIES, this.CHAT_THUMBNAIL_MAX_BYTES)) {
       this.trimChatThumbnailCache(1, edge * edge * 4);
     }
@@ -1099,15 +1102,13 @@ export class ChatMedia {
     if (this.view.timeline.chatRenderProtected.value || this.view.timeline.chatScrolling.value) return;
     if (row.imageUrl.length > 0 && !row.imageFailed && row.imageThumbnailUrl.length == 0) {
       const original = this.chatMediaOrigins.get(row.imageUrl) ?? row.imageUrl;
-      const retry = row.imageRetry == 0 ? "" : `retry-${row.imageRetry}:`;
-      row.imageThumbnailUrl = this.chatThumbnails.cachedPath(`${this.CHAT_ATTACHMENT_THUMBNAIL_EDGE}:${retry}${original}`);
+      row.imageThumbnailUrl = this.chatThumbnails.cachedPath(this.chatThumbnailKey(original, this.CHAT_ATTACHMENT_THUMBNAIL_EDGE, row.imageRetry));
     }
     for (let i = 0; i < row.imageAtts.length; i++) {
       const attachment = row.imageAtts[i];
       if (attachment.url.length == 0 || attachment.imageFailed || attachment.thumbnailUrl.length > 0) continue;
       const original = this.chatMediaOrigins.get(attachment.url) ?? attachment.url;
-      const retry = attachment.imageRetry == 0 ? "" : `retry-${attachment.imageRetry}:`;
-      attachment.thumbnailUrl = this.chatThumbnails.cachedPath(`${this.CHAT_ATTACHMENT_THUMBNAIL_EDGE}:${retry}${original}`);
+      attachment.thumbnailUrl = this.chatThumbnails.cachedPath(this.chatThumbnailKey(original, this.CHAT_ATTACHMENT_THUMBNAIL_EDGE, attachment.imageRetry));
     }
     // #endif
   }
@@ -1195,14 +1196,19 @@ export class ChatMedia {
     const original = this.chatMediaOrigins.get(url) ?? url;
     const requestUrl = imageWidthVariant(original, this.CHAT_ATTACHMENT_THUMBNAIL_EDGE);
     const requestVersion = this.chatImageRetryVersions.get(requestUrl) ?? 0;
-    const thumbnail = await this.resolveChatThumbnail(original, this.CHAT_ATTACHMENT_THUMBNAIL_EDGE, retry,
-      (): Promise<string> => this.resolveChatImage(requestUrl, edge, retry == 0), userInitiated);
-    if ((this.chatImageRetryVersions.get(requestUrl) ?? 0) != requestVersion) return;
-    // #ifdef APP
-    if (stamp != getImSessionStamp() || conversation != this.view.session.convId.value) return;
-    // #endif
-    if (!this.canPrepareChatRowMedia(row, epoch, binding, userInitiated)) return;
-    if (!this.chatPictureBindingMatches(row, attachment, url, retry)) return;
+    const isCurrent = (): boolean => (this.chatImageRetryVersions.get(requestUrl) ?? 0) == requestVersion &&
+      stamp == getImSessionStamp() && conversation == this.view.session.convId.value &&
+      this.canPrepareChatRowMedia(row, epoch, binding, userInitiated) && this.chatPictureBindingMatches(row, attachment, url, retry);
+    let thumbnail = this.chatThumbnails.cachedPath(this.chatThumbnailKey(original, this.CHAT_ATTACHMENT_THUMBNAIL_EDGE, retry));
+    if (thumbnail.length == 0) {
+      const source = await this.resolveChatImage(requestUrl, edge, retry == 0);
+      // A download can outlive the row. Check this consumer before creating a
+      // PixelMap so a visible row sharing the source can still use it.
+      if (!isCurrent()) return;
+      thumbnail = await this.resolveChatThumbnail(original, this.CHAT_ATTACHMENT_THUMBNAIL_EDGE, retry,
+        (): Promise<string> => Promise.resolve(source));
+    }
+    if (!isCurrent()) return;
     if (thumbnail.length == 0) {
       this.setChatPictureResult(row, attachment, true);
       return;

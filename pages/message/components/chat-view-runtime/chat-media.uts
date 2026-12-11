@@ -385,7 +385,6 @@ export class ChatMedia {
   private fetchChatVideoProtectedUrl(
     url: string,
     onProgress: ((percent: number) => void) | null,
-    maxBytes: number = 0,
     signed: boolean = false,
   ): Promise<string> {
     return new Promise<string>((resolve, reject) => {
@@ -437,13 +436,18 @@ export class ChatMedia {
       });
       download = task;
       if (!completed) this.chatVideoDownloads.add(cancel);
-      if (!completed && maxBytes > 0) timeout = setTimeout(cancel, 120000);
+      const armTimeout = (): void => {
+        if (!signed || completed) return;
+        if (timeout != 0) clearTimeout(timeout);
+        timeout = setTimeout(cancel, 120000);
+      };
+      armTimeout();
       task.onProgressUpdate((res) => {
-        if (maxBytes > 0 && (res.totalBytesWritten > maxBytes || res.totalBytesExpectedToWrite > maxBytes ||
-            stamp != getImSessionStamp() || !this.view.session.isChatCurrent())) {
+        if (stamp != getImSessionStamp() || !this.view.session.isChatCurrent()) {
           cancel();
           return;
         }
+        armTimeout();
         if (this.view.session.isChatCurrent() && onProgress != null) {
           onProgress(res.progress);
         }
@@ -451,12 +455,10 @@ export class ChatMedia {
     });
   }
 
-  /** Only cache a user-started, known-size video; playback never waits for this work. */
+  /** Cache a user-started video without blocking playback or limiting its file size. */
   private cacheChatVideoAfterPlay(row: ImMsgRow): void {
     const url = row.videoUrl;
-    const limit = 64 * 1024 * 1024;
-    if (this.chatVideoCacheBusy || this.chatVideoCacheAttempts.has(url) || row.videoSize <= 0 ||
-        row.videoSize > limit || !this.view.session.isChatCurrent() ||
+    if (this.chatVideoCacheBusy || this.chatVideoCacheAttempts.has(url) || !this.view.session.isChatCurrent() ||
         localMediaResourceKey(url, getApiBaseUrl()).length == 0) return;
     const stamp = getImSessionStamp();
     const generation = this.chatVideoCacheGeneration;
@@ -472,7 +474,7 @@ export class ChatMedia {
       if (stamp != getImSessionStamp() || generation != this.chatVideoCacheGeneration || !this.view.session.isChatCurrent()) {
         return "";
       }
-      return await this.fetchChatVideoProtectedUrl(signedUrl, null, limit, true);
+      return await this.fetchChatVideoProtectedUrl(signedUrl, null, true);
     }).catch((_error): string => "").finally((): void => {
       if (generation == this.chatVideoCacheGeneration) this.chatVideoCacheBusy = false;
     });
@@ -1035,6 +1037,36 @@ export class ChatMedia {
     this.harmonyAvaHeldIds.clear();
     if (!this.view.session.pageDisposed) this.harmonyAvaSettleTick.value = this.harmonyAvaSettleTick.value + 1;
     // #endif
+  }
+
+  /** Restore original URLs before discarding paths removed from persistent storage. */
+  refreshAfterLocalMediaClear(): void {
+    const rows = this.view.timeline.messages.value;
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i];
+      if (!row.local) {
+        const original = this.chatMediaOrigins.get(row.imageUrl);
+        if (original != null) row.imageUrl = original;
+        for (let j = 0; j < row.imageAtts.length; j++) {
+          const attachment = row.imageAtts[j];
+          const source = this.chatMediaOrigins.get(attachment.url);
+          if (source != null) attachment.url = source;
+          attachment.thumbnailUrl = "";
+          attachment.loaded = false;
+          attachment.imageFailed = false;
+        }
+      }
+      row.imageThumbnailUrl = "";
+      row.imageLoaded = false;
+      row.imageFailed = false;
+      row.mediaPrepared = false;
+      if (row.videoPlayUrl.indexOf("/nuwax-media/") >= 0 && !isChatVideoPlaying(this.chatVideoKeyOf(row.msgId))) {
+        row.videoPlayUrl = "";
+      }
+    }
+    this.releaseChatImages();
+    this.releaseChatVideos();
+    this.avatarResolveTick.value = this.avatarResolveTick.value + 1;
   }
 
   releaseChatWindowRow(row: ImMsgRow): void {

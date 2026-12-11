@@ -12,6 +12,31 @@ function loadUtsClass(path: string, name: string, scope: Record<string, unknown>
   }, platform);
 }
 
+it.each(["APP-HARMONY", "APP-ANDROID", "APP-IOS"])("restores original media paths after cache clearing on %s", (platform) => {
+  const ref = <T>(value: T) => ({ value });
+  const attachment = Object.assign(new ImMsgAtt(), { url: "/cache/attachment", thumbnailUrl: "/thumb", loaded: true });
+  const row = Object.assign(new ImMsgRow(), { msgId: "photo", imageUrl: "/cache/photo", imageThumbnailUrl: "/thumb2",
+    imageAtts: [attachment], videoPlayUrl: "/data/nuwax-media/video", imageLoaded: true });
+  const local = Object.assign(new ImMsgRow(), { msgId: "local", local: true, imageUrl: "/local/upload" });
+  const Media = loadUtsClass("pages/message/components/chat-view-runtime/chat-media.uts", "ChatMedia", {
+    ref, ChatAudioPlayback: class {}, ChatThumbnailCache: class {}, chatVideoFullscreen: ref(false), IMAGE_CHAT_WIDTH, IMAGE_AVATAR_WIDTH,
+    createImWorkSampler: () => () => {}, isChatVideoPlaying: () => false,
+  }, platform);
+  const media = new Media({ timeline: { messages: ref([row, local]), historyDiagnostics: { listInstance: "test" } } });
+  media.chatMediaOrigins.set("/cache/photo", "/api/f/photo");
+  media.chatMediaOrigins.set("/cache/attachment", "/api/f/attachment");
+  media.chatMediaOrigins.set("/local/upload", "/api/f/remote");
+  media.releaseChatImages = vi.fn();
+  media.releaseChatVideos = vi.fn();
+  media.refreshAfterLocalMediaClear();
+  expect(row.imageUrl).toBe("/api/f/photo");
+  expect(attachment.url).toBe("/api/f/attachment");
+  expect(row.imageThumbnailUrl).toBe("");
+  expect(row.videoPlayUrl).toBe("");
+  expect(local.imageUrl).toBe("/local/upload");
+  expect(media.releaseChatImages).toHaveBeenCalledOnce();
+});
+
 it.each(["APP-HARMONY", "APP-ANDROID"])("requests a bounded display image while retaining its original URL on %s", async (platform) => {
   const ref = <T>(value: T) => ({ value });
   const original = "/api/f/s3/b/photo.png";

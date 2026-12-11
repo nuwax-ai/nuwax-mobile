@@ -33,6 +33,10 @@ type RootReader = () => ReleaseCandidate | null;
 type Dispose = (node: ReleaseCandidate) => void;
 type Defer = (task: () => void) => void;
 
+interface ReleaseBatch {
+  add(nodes: ReleaseCandidate[]): void;
+}
+
 /** 子树深度上限，防御环状引用造成的死循环。 */
 const MAX_DEPTH = 64;
 
@@ -103,22 +107,32 @@ interface NativeRenderAttributes {
   opacity(value: number): void;
 }
 
-const imageReleaseFrames = new WeakSet<NativeDocument>();
+const imageReleaseFrames = new WeakMap<NativeDocument, Set<string>>();
 const IMAGE_RELEASE_FRAME_DELAY_MS = 50;
 
 /** RenderService 帧末清理位图缓存。用无内容的零高锚点提交一次合成更新，避免滚停后等到下次交互。 */
 function requestImageReleaseFrame(document: NativeDocument | null, redrawAnchorId: string): void {
-  if (document == null || redrawAnchorId.length == 0 || imageReleaseFrames.has(document)) return;
-  imageReleaseFrames.add(document);
+  if (document == null || redrawAnchorId.length == 0) return;
+  const pending = imageReleaseFrames.get(document);
+  if (pending != null) {
+    pending.add(redrawAnchorId);
+    return;
+  }
+  const anchors = new Set<string>([redrawAnchorId]);
+  imageReleaseFrames.set(document, anchors);
   setTimeout((): void => {
     imageReleaseFrames.delete(document);
-    try {
-      const anchor = document.getElementById(redrawAnchorId);
-      if (anchor == null || !anchor.isConnected) return;
-      const frame = anchor.frameNode;
-      if (frame != null) frame.commonAttribute.opacity(frame.getOpacity() == 0 ? 1 : 0);
-    } catch (e) {
-      // 页面或原生锚点可能已卸载。
+    for (const id of anchors) {
+      try {
+        const anchor = document.getElementById(id);
+        if (anchor == null || !anchor.isConnected) continue;
+        const frame = anchor.frameNode;
+        if (frame == null) continue;
+        frame.commonAttribute.opacity(frame.getOpacity() == 0 ? 1 : 0);
+        return;
+      } catch (e) {
+        // 此锚点可能已卸载，继续检查同一页面的其他锚点。
+      }
     }
   }, IMAGE_RELEASE_FRAME_DELAY_MS);
 }
@@ -143,7 +157,11 @@ function measureNothing(_width: number, _widthMode: number, _height: number, _he
   return { width: 0, height: 0 } as MeasureSize;
 }
 
+const disposedElements = new WeakSet<ReleaseCandidate>();
+
 function disposeElement(node: ReleaseCandidate, redrawAnchorId: string): void {
+  if (disposedElements.has(node)) return;
+  disposedElements.add(node);
   const element = node as any as HarmonyElement;
   const parent = node.parentNode;
   if (parent != null) {
@@ -181,6 +199,10 @@ interface NativeDocument {
   getElementById(id: string): NativeRenderElement | null;
 }
 
+function nativeDocumentOf(node: ReleaseCandidate | null): NativeDocument | null {
+  return (node as any as NativePageHost | null)?.page?.document ?? null;
+}
+
 /** 释放前等的帧数：第二帧结束时，运行时排在下一轮里的节点挂载已经执行完（见文件头）。 */
 const RELEASE_FRAMES = 2;
 
@@ -188,13 +210,12 @@ const RELEASE_FRAMES = 2;
  * 等页面把这一轮 DOM 改动排版、渲染完再执行 task，共等 frames 次：运行时在帧末回调，
  * 没有待渲染的内容时同步回调。框架的 $waitNativeRender 只有页面根组件上才有，所以从元素所属的页面取文档。
  */
-function afterNativeRender(root: ReleaseCandidate | null, frames: number, task: () => void): void {
+function afterNativeRender(document: NativeDocument | null, frames: number, task: () => void): void {
   try {
-    const document = (root as any as NativePageHost | null)?.page?.document;
     if (document != null) {
       if (frames > 1) {
         document.waitNativeRender((): void => {
-          afterNativeRender(root, frames - 1, task);
+          afterNativeRender(document, frames - 1, task);
         });
       } else {
         document.waitNativeRender(task);
@@ -205,6 +226,33 @@ function afterNativeRender(root: ReleaseCandidate | null, frames: number, task: 
     // 取不到文档或登记失败时退回下一个任务。
   }
   setTimeout(task, 0);
+}
+
+const pageReleaseQueues = new WeakMap<NativeDocument, Map<string, ReleaseQueue>>();
+
+function createNativeReleaseQueue(document: NativeDocument | null, anchorId: string): ReleaseQueue {
+  return new ReleaseQueue((node: ReleaseCandidate): void => { disposeElement(node, anchorId); },
+    (task: () => void): void => { afterNativeRender(document, RELEASE_FRAMES, task); });
+}
+
+function enqueueNativeRelease(root: ReleaseCandidate | null, anchorId: string, nodes: ReleaseCandidate[]): void {
+  if (nodes.length == 0) return;
+  const document = nativeDocumentOf(root) ?? nativeDocumentOf(nodes[nodes.length - 1]);
+  if (document == null) {
+    createNativeReleaseQueue(null, anchorId).add(nodes);
+    return;
+  }
+  let queues = pageReleaseQueues.get(document);
+  if (queues == null) {
+    queues = new Map<string, ReleaseQueue>();
+    pageReleaseQueues.set(document, queues);
+  }
+  let queue = queues.get(anchorId);
+  if (queue == null) {
+    queue = createNativeReleaseQueue(document, anchorId);
+    queues.set(anchorId, queue);
+  }
+  queue.add(nodes);
 }
 // #endif
 
@@ -257,9 +305,9 @@ export class ReleaseQueue {
 export class DetachedDomReleaser {
   private tracked: ReleaseCandidate[] = [];
   private readonly rootOf: RootReader;
-  private readonly queue: ReleaseQueue;
+  private readonly queue: ReleaseBatch;
 
-  constructor(rootOf: RootReader, queue: ReleaseQueue) {
+  constructor(rootOf: RootReader, queue: ReleaseBatch) {
     this.rootOf = rootOf;
     this.queue = queue;
   }
@@ -287,24 +335,22 @@ export class DetachedDomReleaser {
 }
 
 /**
- * 在会被反复挂卸的组件 setup 里调用；组件须为单根元素，互相嵌套的组件不要同时使用
- * （同一个节点会被两边跟踪，释放两次）。传入的重绘锚点须为空元素且高度为零。
+ * 组件须为单根元素。独立更新的子组件可以与父组件共用同一页面锚点，
+ * 父组件覆盖整行卸载，子组件覆盖自己更新时移除的节点。原生层负责去重。
  */
 export function useReleaseDetachedDom(redrawAnchorId: string): void {
   // #ifdef APP-HARMONY
   const instance = getCurrentInstance();
-  if (instance == null) return;
+  if (instance == null || redrawAnchorId.length == 0) return;
   const proxy = instance.proxy;
   const readRoot = (): ReleaseCandidate | null => {
     if (proxy == null) return null;
     return proxy.$el as UniElement | null as ReleaseCandidate | null;
   };
-  const releaser = new DetachedDomReleaser(
-    readRoot,
-    new ReleaseQueue((node: ReleaseCandidate): void => { disposeElement(node, redrawAnchorId); }, (task: () => void): void => {
-      afterNativeRender(readRoot(), RELEASE_FRAMES, task);
-    }),
-  );
+  const batch: ReleaseBatch = {
+    add: (nodes: ReleaseCandidate[]): void => { enqueueNativeRelease(readRoot(), redrawAnchorId, nodes); },
+  };
+  const releaser = new DetachedDomReleaser(readRoot, batch);
   onMounted((): void => {
     releaser.sweep();
   });

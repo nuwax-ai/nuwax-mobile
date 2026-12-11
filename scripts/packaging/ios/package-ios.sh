@@ -22,6 +22,16 @@ if [[ "${NUWAX_IOS_FORMAL:-0}" == 1 ]]; then
   configuration=Release
   code_sign_identity="Apple Distribution"
 fi
+# 录音 Live Activity 的 Widget Extension 是独立 App ID，需要自己的描述文件。
+# 只给路径时自动解析 UUID，和上面 App 描述文件的处理方式一致。
+if [[ -z "${IOS_WIDGET_PROVISIONING_PROFILE_UUID:-}" && -n "${IOS_WIDGET_PROVISIONING_PROFILE_PATH:-}" ]]; then
+  [[ -f "$IOS_WIDGET_PROVISIONING_PROFILE_PATH" ]] || { echo "找不到 Live Activity 扩展描述文件：$IOS_WIDGET_PROVISIONING_PROFILE_PATH" >&2; exit 1; }
+  IOS_WIDGET_PROVISIONING_PROFILE_UUID="$(security cms -D -i "$IOS_WIDGET_PROVISIONING_PROFILE_PATH" | plutil -extract UUID raw -)"
+  export IOS_WIDGET_PROVISIONING_PROFILE_UUID
+fi
+if [[ -n "${IOS_WIDGET_PROVISIONING_PROFILE_UUID:-}" ]]; then
+  export IOS_WIDGET_PROVISIONING_PROFILE_UUID
+fi
 : "${DCLOUD_APPKEY:?Configure DCLOUD_APPKEY in the local signing environment}"
 : "${IOS_DEVELOPMENT_TEAM:?Configure IOS_DEVELOPMENT_TEAM in the local signing environment}"
 : "${IOS_PROVISIONING_PROFILE_UUID:?Configure IOS_PROVISIONING_PROFILE_UUID in the local signing environment}"
@@ -42,7 +52,9 @@ elif [[ -n "${NUWAX_IOS_QA_PROJECT:-}" || "${NUWAX_IOS_STANDALONE:-0}" == 1 ]]; 
   host_dir="$repo_root/out/ios-host-tester"
 fi
 python3 scripts/packaging/ios/prepare-ios.py
-xcodebuild -workspace "$host_dir/NuwaxApp.xcworkspace" -scheme UniAppX -configuration "$configuration" -destination 'generic/platform=iOS' -derivedDataPath "$host_dir-derived" "CODE_SIGN_IDENTITY=$code_sign_identity" build
+# -allowProvisioningUpdates：Live Activity 的 Widget Extension 是新 App ID，没配
+# IOS_WIDGET_PROVISIONING_PROFILE_UUID 时走自动签名，交给 Xcode 创建/更新描述文件。
+xcodebuild -workspace "$host_dir/NuwaxApp.xcworkspace" -scheme UniAppX -configuration "$configuration" -destination 'generic/platform=iOS' -derivedDataPath "$host_dir-derived" -allowProvisioningUpdates "CODE_SIGN_IDENTITY=$code_sign_identity" build
 host_app="$host_dir-derived/Build/Products/$configuration-iphoneos/UniAppX.app"
 if [[ "${NUWAX_IOS_FORMAL:-0}" == 1 ]]; then
   python3 scripts/packaging/ios/embed-ios-broadcast.py "$host_app"

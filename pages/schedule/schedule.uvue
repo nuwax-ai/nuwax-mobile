@@ -145,6 +145,8 @@
       :lazy-mount="true"
       :unmount-on-close="true"
       :z-index="1800"
+      @enter="onContactsEntered"
+      @afterenter="onContactsEntered"
     >
       <view class="contacts">
         <view class="contacts__bar">
@@ -184,6 +186,7 @@
                 class="contacts__avatar-img"
                 :src="person.avatar"
                 mode="aspectFill"
+                @load="onContactAvatarLoaded"
                 @error="onContactAvatarError(person.userId)"
               />
             </view>
@@ -273,6 +276,17 @@
   const selectedContactAvatar = ref<string>("");
   /** 选择联系人图标兜底：个别平台（鸿蒙）本地 PNG 可能缺包/加载失败，失败时改用字体图标，避免按钮整个消失。 */
   const addContactIconOk = ref<boolean>(true);
+  /**
+   * 鸿蒙重开弹层头像兜底：图片节点若在「弹层还没真正可见」的帧创建，原生不会绘制
+   * （只剩中性灰底）。打开前先置空头像，等 afterenter（或 700ms 兜底）再回填，
+   * 让图片节点在可见态创建；若回填后仍没有任何 @load（视口内节点仍不绘制），
+   * 再清空重挂一次作最终兜底。
+   */
+  let contactsAvatarRebindTimer = 0;
+  let contactsAvatarRebindDone = false;
+  let lastContactAvatarLoadAt = 0;
+  /** 弹层打开次数：首次打开原生绘制正常，兜底重挂只在重开时启用。 */
+  let contactsPopupOpenCount = 0;
 
   function onAddContactIconError(): void {
     addContactIconOk.value = false;
@@ -429,6 +443,11 @@
   }
 
   function closeContacts(): void {
+    if (contactsAvatarRebindTimer != 0) {
+      clearTimeout(contactsAvatarRebindTimer);
+      contactsAvatarRebindTimer = 0;
+    }
+    contactsAvatarRebindDone = false;
     callContactPopup("close");
   }
 
@@ -648,9 +667,95 @@
     contactLoading.value = false;
   }
 
+  /** 打开前清空头像展示地址（图片节点不建），弹层可见后再回填。 */
+  function blankContactAvatars(): void {
+    const rows = contacts.value;
+    if (rows.length == 0) {
+      return;
+    }
+    const next = copyContacts(rows);
+    for (let i = 0; i < next.length; i++) {
+      next[i].avatar = "";
+      next[i].avatarFailed = false;
+    }
+    contacts.value = next;
+  }
+
+  function onContactAvatarLoaded(): void {
+    lastContactAvatarLoadAt = Date.now();
+  }
+
+  /** 弹层可见后回填头像地址：此时创建的图片节点才能在鸿蒙上正常绘制。 */
+  function rebindContactsAvatars(): void {
+    if (contactsAvatarRebindDone) {
+      return;
+    }
+    contactsAvatarRebindDone = true;
+    if (contactsAvatarRebindTimer != 0) {
+      clearTimeout(contactsAvatarRebindTimer);
+      contactsAvatarRebindTimer = 0;
+    }
+    const rows = contacts.value;
+    if (rows.length == 0) {
+      return;
+    }
+    const next = copyContacts(rows);
+    for (let i = 0; i < next.length; i++) {
+      next[i].avatar = imAvatarDisplayUrl(next[i].avatarRaw, CONTACT_AVATAR_SIZE);
+      next[i].avatarFailed = false;
+    }
+    contacts.value = next;
+    // 受保护地址未同步命中缓存时继续异步换链回填
+    resolveContactAvatars();
+    // 兜底：重开场景 900ms 内没有任何图片 load（节点仍未绘制）→ 清空后再回填一次。
+    // 首次打开原生绘制正常，不做重挂，避免头像加载慢时多闪一下。
+    if (contactsPopupOpenCount <= 1) {
+      return;
+    }
+    const rebindAt = Date.now();
+    setTimeout((): void => {
+      if (lastContactAvatarLoadAt >= rebindAt) {
+        return;
+      }
+      const live = contacts.value;
+      if (live.length == 0) {
+        return;
+      }
+      const blank = copyContacts(live);
+      for (let i = 0; i < blank.length; i++) {
+        blank[i].avatar = "";
+      }
+      contacts.value = blank;
+      setTimeout((): void => {
+        const restored = copyContacts(contacts.value);
+        for (let i = 0; i < restored.length; i++) {
+          restored[i].avatar = imAvatarDisplayUrl(restored[i].avatarRaw, CONTACT_AVATAR_SIZE);
+          restored[i].avatarFailed = false;
+        }
+        contacts.value = restored;
+        resolveContactAvatars();
+      }, 80);
+    }, 900);
+  }
+
+  function onContactsEntered(): void {
+    rebindContactsAvatars();
+  }
+
   function openContacts(): void {
-    // 鸿蒙 lazyMount 弹窗由 uni-modal-popup 在关闭后卸载 page-container，
-    // 下次打开等同于首次挂载（图片节点全新创建），这里不再需要重建头像节点。
+    contactsPopupOpenCount++;
+    // 每次打开都从空头像开始，弹层可见后（afterenter / 700ms 兜底）再回填，
+    // 避免鸿蒙把「打开动画期间创建」的图片节点当成不可见节点而不绘制。
+    blankContactAvatars();
+    contactsAvatarRebindDone = false;
+    if (contactsAvatarRebindTimer != 0) {
+      clearTimeout(contactsAvatarRebindTimer);
+      contactsAvatarRebindTimer = 0;
+    }
+    contactsAvatarRebindTimer = setTimeout((): void => {
+      contactsAvatarRebindTimer = 0;
+      rebindContactsAvatars();
+    }, 700);
     callContactPopup("open");
     if (contacts.value.length == 0) {
       loadContacts();

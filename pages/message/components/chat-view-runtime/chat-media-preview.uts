@@ -164,12 +164,44 @@ export class ChatMediaPreview {
   // #endif
 
   // #ifdef APP-ANDROID
+  /** 把本地文件交给原生查看器：unifile:// 是 uni-app x 虚拟路径，原生
+   *  BitmapRegionDecoder 按 java.io.File 打开必失败（2026-12-11 三星真机 logcat：
+   *  `FileNotFoundException: unifile:/usr/nuwax-media/nuwax-cache-v1-….jpg`）。
+   *  本地媒体缓存命中的图走的正是这条 → 「有的图能点开（下载成真实 temp 路径）、
+   *  有的打不开（命中 unifile 缓存）」。这里异步复制到 cacheDir 的真实文件再交付，
+   *  复制失败保留原路径（行为同修复前）。 */
+  private deliverViewerPath(path: string, onOk: (resolved: string) => void): void {
+    if (path.indexOf("unifile:") != 0) {
+      onOk(path);
+      return;
+    }
+    const context = UTSAndroid.getAppContext();
+    const name = path.substring(path.lastIndexOf("/") + 1);
+    if (context == null || name.length == 0) {
+      onOk(path);
+      return;
+    }
+    const target = `${context.getCacheDir().getAbsolutePath()}/nuwax-viewer-${name}`;
+    uni.getFileSystemManager().copyFile({
+      srcPath: path,
+      destPath: target,
+      success: () => {
+        onOk(target);
+      },
+      fail: (_err: any | null) => {
+        console.error(`[ChatImgViewer] unifile 复制失败 path=${path}`);
+        onOk(path);
+      },
+    });
+  }
+
   /** 原生查看器取图（Android）。
    *  命中 Fresco 主磁盘缓存（缩略图刚由 <image> 加载过同一 URL）的快速路径在原生侧做
    *  （见 nuwax-image-viewer 的 FrescoCacheAdapter），这里只兜底：
    *  1) 行上本身就是本地文件（ak 换链失败回落整段下载后的 temp 路径）→ 直接给；
    *  2) 否则 uni.downloadFile 走 App 同一网络栈与鉴权（同源带 Bearer/X-Client-Type，
-   *     CDN 直链裸下——S3 带 JWT 会 400），落临时文件后交原生分块解码。 */
+   *     CDN 直链裸下——S3 带 JWT 会 400），落临时文件后交原生分块解码。
+   *  ★本地媒体缓存产物是 unifile:// 虚拟路径，交给原生前必须换成真实路径（deliverViewerPath）。 */
   private readonly fetchNativeViewerFile = (
     url: string,
     onOk: (path: string) => void,
@@ -184,11 +216,12 @@ export class ChatMediaPreview {
     if (
       url.indexOf("file://") == 0 ||
       url.indexOf("content://") == 0 ||
+      url.indexOf("unifile:") == 0 ||
       url.indexOf("/storage/") == 0 ||
       url.indexOf("/data/user/") == 0 ||
       url.indexOf("/data/data/") == 0
     ) {
-      onOk(url);
+      this.deliverViewerPath(url, onOk);
       return;
     }
     resolveLocalMediaFile(url, "image", conversation, (): Promise<string> => {
@@ -201,7 +234,7 @@ export class ChatMediaPreview {
         onFail("");
         return;
       }
-      onOk(path);
+      this.deliverViewerPath(path, onOk);
     }).catch((error: any | null): void => {
       if (stamp != getImSessionStamp() || (!this.view.session.isChatCurrent() || this.view.session.convId.value != conversation)) onFail("");
       else onFail(errorReasonText(error));

@@ -1,0 +1,116 @@
+import { LocalMediaEntry } from "./localMediaIndex";
+
+/** A small on-disk record per resource keeps an unlimited cache out of the JS heap. */
+export class LocalMediaDiskRecord {
+  // 0: absent, 1: valid (entry may be a tombstone), 2: uncertain/corrupt.
+  state: number = 0;
+  generation: number = 0;
+  active: string = "";
+  entry: LocalMediaEntry | null = null;
+}
+
+function recordChecksum(text: string): string {
+  let a = 1;
+  let b = 0;
+  for (let i = 0; i < text.length; i++) {
+    a = (a + (text.charCodeAt(i) ?? 0)) % 65521;
+    b = (b + a) % 65521;
+  }
+  return `${a}:${b}`;
+}
+
+// Hashes only select a file; the complete key is checked before returning data.
+function recordName(key: string): string {
+  let a = 1;
+  let b = 7;
+  for (let i = 0; i < key.length; i++) {
+    a = (a * 65599 + (key.charCodeAt(i) ?? 0)) % 2147483647;
+    b = (b * 65521 + (key.charCodeAt(key.length - i - 1) ?? 0)) % 2147483647;
+  }
+  return `${a}-${b}-${key.length}`;
+}
+
+export class LocalMediaDiskIndex {
+  directory(): string { return `${uni.env.USER_DATA_PATH}/nuwax-media-v3`; }
+
+  prepare(): boolean {
+    try {
+      const fs = uni.getFileSystemManager();
+      const dir = this.directory();
+      try { fs.accessSync(dir); } catch (_error) { fs.mkdirSync(dir, true); }
+      return true;
+    } catch (_error) { return false; }
+  }
+
+  private slot(key: string, side: string): string {
+    return `${this.directory()}/index-${recordName(key)}-${side}.json`;
+  }
+
+  private parse(raw: string, key: string, side: string): LocalMediaDiskRecord | null {
+    try {
+      const root = JSON.parse<UTSJSONObject>(raw);
+      if (root == null || `${root["version"]}` != "3" || typeof root["payload"] != "string" ||
+          typeof root["checksum"] != "string") return null;
+      const generation = parseFloat(`${root["generation"]}`);
+      const payload = `${root["payload"]}`;
+      if (!Number.isFinite(generation) || generation < 1 || generation > 9007199254740990 ||
+          Math.floor(generation) != generation || `${root["checksum"]}` != recordChecksum(`3|${generation}|${payload}`)) return null;
+      const body = JSON.parse<UTSJSONObject>(payload);
+      if (body == null || body["key"] != key || typeof body["deleted"] != "boolean") return null;
+      const record = new LocalMediaDiskRecord();
+      record.state = 1; record.generation = generation; record.active = side;
+      if (body["deleted"] == true) return record;
+      const value = body["entry"] as UTSJSONObject | null;
+      if (value == null || value["key"] != key || typeof value["path"] != "string" ||
+          typeof value["kind"] != "string" || !Array.isArray(value["conversations"]) || !Array.isArray(value["uses"])) return null;
+      const entry = new LocalMediaEntry();
+      entry.key = key; entry.path = `${value["path"]}`; entry.kind = `${value["kind"]}`;
+      entry.bytes = parseFloat(`${value["bytes"]}`); entry.storedAt = parseFloat(`${value["storedAt"]}`);
+      entry.conversations = value["conversations"] as string[]; entry.uses = value["uses"] as string[];
+      const prefix = `${this.directory()}/nuwax-cache-v1-`;
+      if (!entry.path.startsWith(prefix) || !/^[0-9]+-[0-9]+\.[a-z0-9]{1,8}$/.test(entry.path.substring(prefix.length)) ||
+          !Number.isFinite(entry.bytes) || entry.bytes <= 0 || !Number.isFinite(entry.storedAt) || entry.storedAt <= 0) return null;
+      for (let i = 0; i < entry.conversations.length; i++) if (typeof entry.conversations[i] != "string") return null;
+      for (let i = 0; i < entry.uses.length; i++) if (typeof entry.uses[i] != "string") return null;
+      record.entry = entry;
+      return record;
+    } catch (_error) { return null; }
+  }
+
+  private readRaw(path: string): string {
+    try { return `${uni.getFileSystemManager().readFileSync(path, "utf-8")}`; } catch (_error) { return ""; }
+  }
+
+  read(key: string): LocalMediaDiskRecord {
+    const result = new LocalMediaDiskRecord();
+    const rawA = this.readRaw(this.slot(key, "a"));
+    const rawB = this.readRaw(this.slot(key, "b"));
+    if (rawA.length == 0 && rawB.length == 0) return result;
+    const a = rawA.length > 0 ? this.parse(rawA, key, "a") : null;
+    const b = rawB.length > 0 ? this.parse(rawB, key, "b") : null;
+    if (a == null || b == null || Math.abs(a.generation - b.generation) != 1) { result.state = 2; return result; }
+    return a.generation > b.generation ? a : b;
+  }
+
+  private writeSlot(key: string, side: string, generation: number, entry: LocalMediaEntry | null): boolean {
+    try {
+      const payload = JSON.stringify({ key: key, deleted: entry == null, entry: entry });
+      const data = JSON.stringify({ version: 3, generation: generation, payload: payload,
+        checksum: recordChecksum(`3|${generation}|${payload}`) });
+      const path = this.slot(key, side);
+      uni.getFileSystemManager().writeFileSync(path, data, "utf-8");
+      return this.readRaw(path) == data && this.parse(data, key, side) != null;
+    } catch (_error) { return false; }
+  }
+
+  write(key: string, entry: LocalMediaEntry | null): boolean {
+    if (!this.prepare()) return false;
+    const previous = this.read(key);
+    if (previous.state == 2) return false;
+    if (previous.state == 0) {
+      return this.writeSlot(key, "a", 1, entry) && this.writeSlot(key, "b", 2, entry);
+    }
+    if (previous.generation >= 9007199254740990) return false;
+    return this.writeSlot(key, previous.active == "a" ? "b" : "a", previous.generation + 1, entry);
+  }
+}

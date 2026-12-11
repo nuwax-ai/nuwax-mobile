@@ -45,6 +45,22 @@ describe("buffered avatars", () => {
     expect(state.layers).toEqual([original]);
   });
 
+  it("drops a hidden row's in-flight layer and ignores its callbacks after resuming", () => {
+    const { state, original } = loadedAvatar();
+    state.update("avatar-b", "display-b", false);
+    const interrupted = state.layers[1];
+
+    state.pause();
+    expect(state.layers).toEqual([original]);
+    expect(state.loading).toBe(false);
+    state.update("avatar-b", "display-b", false);
+    const resumed = state.layers[1];
+    expect(state.imageFailed(interrupted.id)).toBe(false);
+    expect(state.imageLoaded(interrupted.id)).toBe(false);
+    expect(state.imageLoaded(resumed.id)).toBe(true);
+    expect(state.layers).toEqual([resumed]);
+  });
+
   it("discards the previous row's layers and callbacks when a slot is reused", () => {
     const state = new BufferedAvatarState();
     state.update("avatar-a", "display-a", false, "conversation-a");

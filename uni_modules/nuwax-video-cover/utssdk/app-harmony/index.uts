@@ -1,0 +1,69 @@
+import { media } from '@kit.MediaKit';
+import { image } from '@kit.ImageKit';
+import fs from '@ohos.file.fs';
+
+function nativePath(path: string): string {
+  const prefix = "unifile://usr/";
+  if (!path.startsWith(prefix)) return path;
+  const relative = path.substring(prefix.length).replace(/^\/+/, "");
+  if (relative.length == 0 || relative.split("/").includes("..")) return "";
+  return `${UTSHarmony.getUIAbilityContext().getApplicationContext().filesDir}/${relative}`;
+}
+
+async function writeCover(frame: image.PixelMap): Promise<string> {
+  const packer = image.createImagePacker();
+  try {
+    const bytes = await packer.packToData(frame, { format: 'image/jpeg', quality: 78 } as image.PackingOption);
+    const name = `nuwax_video_cover_${Date.now()}_${Math.random()}.jpg`;
+    const target = `${UTSHarmony.getUIAbilityContext().getApplicationContext().filesDir}/${name}`;
+    const output = fs.openSync(target, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
+    try { fs.writeSync(output.fd, bytes); } finally { fs.closeSync(output); }
+    return `unifile://usr/${name}`;
+  } finally { packer.release(); }
+}
+
+async function extractFrame(extractor: media.AVMetadataExtractor): Promise<string> {
+  const metadata = await extractor.fetchMetadata();
+  const width = metadata.videoWidth != null ? parseInt(metadata.videoWidth!) : 0;
+  const height = metadata.videoHeight != null ? parseInt(metadata.videoHeight!) : 0;
+  // Without dimensions we cannot guarantee that the system will scale the decode.
+  if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) return "";
+  const scale = Math.min(1, 320 / Math.max(width, height));
+  const params: media.PixelMapParams = { width: Math.max(1, Math.floor(width * scale)), height: Math.max(1, Math.floor(height * scale)) };
+  const frame = await extractor.fetchFrameByTime(0, media.AVImageQueryOptions.AV_IMAGE_QUERY_NEXT_SYNC, params);
+  try { return await writeCover(frame); } finally { frame.release(); }
+}
+
+async function createCover(source: string): Promise<string> {
+  let path = nativePath(source);
+  if (path.startsWith("file://")) path = path.substring(7);
+  if (path.length == 0) return "";
+  try {
+    const extractor = await media.createAVMetadataExtractor();
+    let fd = -1;
+    try {
+      if (path.startsWith("http://") || path.startsWith("https://")) {
+        // API 20: network on-demand thumbnail extraction, without a full local file.
+        extractor.setUrlSource(path);
+        return await extractFrame(extractor);
+      }
+      const file = fs.openSync(path, fs.OpenMode.READ_ONLY);
+      fd = file.fd;
+      extractor.fdSrc = { fd: fd };
+      return await extractFrame(extractor);
+    } finally {
+      try { await extractor.release(); } catch (_releaseError) {}
+      if (fd >= 0) fs.closeSync(fd);
+    }
+  } catch (_error) { return ""; }
+}
+
+export function buildVideoCover(source: string, callback: (path: string) => void): void {
+  createCover(source).then((path: string): void => { callback(path); }, (_error: any | null): void => { callback(""); });
+}
+
+export function deleteVideoCover(path: string): void {
+  const root = "unifile://usr/nuwax_video_cover_";
+  if (!path.startsWith(root) || path.substring(root.length).indexOf("/") >= 0) return;
+  try { fs.unlinkSync(nativePath(path)); } catch (_error) {}
+}

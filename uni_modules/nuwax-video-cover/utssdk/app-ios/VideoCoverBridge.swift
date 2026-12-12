@@ -1,0 +1,72 @@
+import AVFoundation
+import UIKit
+
+public final class VideoCoverBridge: NSObject {
+  private static let queue = DispatchQueue(label: "com.nuwax.video-cover", qos: .utility)
+  private static let queueLock = NSLock()
+  private static var queued = 0
+  private static var documents: URL {
+    FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+  }
+  private static var directory: URL {
+    documents.appendingPathComponent("nuwax-video-cover", isDirectory: true)
+  }
+  private static func sourceURL(_ source: String) -> URL? {
+    let prefix = "unifile://usr/"
+    if source.hasPrefix(prefix) {
+      let relative = String(source.dropFirst(prefix.count))
+      guard !relative.isEmpty, !relative.split(separator: "/").contains("..") else { return nil }
+      return documents.appendingPathComponent(relative)
+    }
+    if source.hasPrefix("http://") || source.hasPrefix("https://") || source.hasPrefix("file://") {
+      return URL(string: source)
+    }
+    return URL(fileURLWithPath: source)
+  }
+
+  public static func extract(_ source: String, _ callback: @escaping (String) -> Void) {
+    queueLock.lock()
+    guard queued < 5 else { queueLock.unlock(); callback(""); return }
+    queued += 1
+    queueLock.unlock()
+    queue.async {
+      defer { queueLock.lock(); queued -= 1; queueLock.unlock() }
+      var output = ""
+      let url = sourceURL(source)
+      if let url = url {
+        let generator = AVAssetImageGenerator(asset: AVURLAsset(url: url))
+        generator.appliesPreferredTrackTransform = true
+        generator.maximumSize = CGSize(width: 320, height: 320)
+        do {
+          let done = DispatchSemaphore(value: 0)
+          let lock = NSLock()
+          var frame: CGImage?
+          generator.generateCGImagesAsynchronously(forTimes: [NSValue(time: .zero)]) { _, image, _, _, _ in
+            lock.lock()
+            frame = image
+            lock.unlock()
+            done.signal()
+          }
+          if done.wait(timeout: .now() + 20) == .timedOut { generator.cancelAllCGImageGeneration() }
+          lock.lock()
+          let image = frame
+          lock.unlock()
+          if let image = image, let data = UIImage(cgImage: image).jpegData(compressionQuality: 0.78) {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            let target = directory.appendingPathComponent(UUID().uuidString + ".jpg")
+            try data.write(to: target, options: .atomic)
+            output = "unifile://usr/nuwax-video-cover/" + target.lastPathComponent
+          }
+        } catch { }
+      }
+      let result = output
+      DispatchQueue.main.async { callback(result) }
+    }
+  }
+
+  public static func remove(_ path: String) {
+    guard let url = sourceURL(path), url.isFileURL,
+          url.deletingLastPathComponent().standardizedFileURL == directory.standardizedFileURL else { return }
+    try? FileManager.default.removeItem(at: url)
+  }
+}

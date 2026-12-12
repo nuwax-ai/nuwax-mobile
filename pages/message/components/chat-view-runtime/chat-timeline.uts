@@ -1,3 +1,5 @@
+import { loadImRepoDocPreview } from "@/utils/im/imRepoDocPreview";
+import { isWorkCommercialBlockedSync } from "@/utils/workCommercial";
 import { ImRowOffsets, ImRowSlots, ImRowWindow } from "@/utils/im/rowWindow";
 import { appForegroundRevision } from "@/utils/appLifecycle";
 import { canCheckChatPressureRecovery, chatForegroundPressure, observeChatFlush, pauseChatWarmupForHistory, recoverChatPressureAtLowWater } from "@/utils/im/chatFlushPressure";
@@ -732,6 +734,33 @@ export class ChatTimeline {
 
   jumpLatestCheckTimer = 0;
 
+  private loadVisibleRepoDocPreviews(nodes: NodeInfo[], viewportTop: number, viewportBottom: number): void {
+    for (let i = 0; i < nodes.length; i++) {
+      const node = nodes[i];
+      const id = node.id;
+      if (id == null || !id.startsWith("repo-doc-") || node.top == null || node.height == null) continue;
+      const top = parseFloat(`${node.top}`);
+      if (top >= viewportBottom || top + parseFloat(`${node.height}`) <= viewportTop) continue;
+      const row = this.findMsgById(id.substring("repo-doc-".length));
+      if (row == null || row.revoked || row.status != 1 || !row.repoDocPending) continue;
+      const links = row.repoDocLinks;
+      row.repoDocPending = false;
+      for (let j = 0; j < links.length; j++) {
+        const link = links[j];
+        loadImRepoDocPreview(link.slug, this.view.session.pageSessionStamp).then((preview): void => {
+          if (preview != null && this.view.session.isChatCurrent() && !isWorkCommercialBlockedSync()) {
+            link.iconFileName = preview.iconFileName;
+            link.excerpt = preview.excerpt;
+            link.owner = preview.owner;
+            link.permissionKey = preview.permissionKey;
+            link.title = preview.title;
+            link.inaccessible = preview.inaccessible;
+          }
+        });
+      }
+    }
+  }
+
   /** 距底探测：与 saveScrollMemo 同款 boundingClientRect 方案——scrollOffset
    *  族查询真机实测 App 端拿不到值；键盘/面板展开时视口整体平移，两组矩形同处
    *  平移后坐标系，差值仍有效，照常探测。★须定义在 scheduleJumpLatestCheck 之前
@@ -743,12 +772,21 @@ export class ChatTimeline {
     const query = uni.createSelectorQuery();
     query.select(".chat-body").boundingClientRect();
     query.select("#chat-bottom").boundingClientRect();
+    if (this.view.session.isChatActive() &&
+        this.messages.value.some((row: ImMsgRow): boolean => row.repoDocPending && row.status == 1 && !row.revoked) &&
+        !isWorkCommercialBlockedSync()) {
+      query.selectAll(".chat-repo-doc-pending").boundingClientRect();
+    }
     query.exec((results: Array<any>) => {
       if (!this.view.session.isChatCurrent() || this.view.messageActions.multiSelectMode.value) return;
       if (results.length < 2 || results[0] == null || results[1] == null) return;
       const bodyRect = results[0] as NodeInfo;
       const endRect = results[1] as NodeInfo;
       if (bodyRect.top == null || bodyRect.height == null || endRect.top == null) return;
+      if (this.view.session.isChatActive() && results.length > 2 && results[2] != null) {
+        const top = parseFloat(`${bodyRect.top}`);
+        this.loadVisibleRepoDocPreviews(results[2] as NodeInfo[], top, top + parseFloat(`${bodyRect.height}`));
+      }
       // 距底余量 = 底部锚点 top（视口坐标）- 滚动区可视底缘：在读历史为正，贴底 ≈ 0
       const distBottom = parseFloat(`${endRect.top}`) - (parseFloat(`${bodyRect.top}`) + parseFloat(`${bodyRect.height}`));
       // 让位平移量记账：余量快照驱动 bodyShiftPx 插值（clamp），发送/翻页后探测刷新即

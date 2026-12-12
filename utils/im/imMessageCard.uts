@@ -1,0 +1,168 @@
+export class ImCardField {
+  label: string = "";
+  value: string = "";
+}
+
+export class ImCardAction {
+  key: string = "";
+  label: string = "";
+  style: string = "";
+  state: string = "";
+  stateText: string = "";
+}
+
+export class ImMessageCard {
+  kind: string = "";
+  title: string = "";
+  desc: string = "";
+  actionUrl: string = "";
+  fields: ImCardField[] = [];
+  actions: ImCardAction[] = [];
+}
+
+function asCardObject(raw: any | null): UTSJSONObject | null {
+  if (raw == null || typeof raw != "object" || Array.isArray(raw)) return null;
+  try {
+    return raw as UTSJSONObject;
+  } catch (_error) {
+    return null;
+  }
+}
+
+function cardArray(obj: UTSJSONObject, key: string): any[] | null {
+  // #ifdef APP-ANDROID
+  // Android 的嵌套 JSON 数组可能是 UTSJSONArray，直接 Array.isArray 会漏掉。
+  try {
+    return obj.getArray<any>(key);
+  } catch (_error) {
+    return null;
+  }
+  // #endif
+  // #ifndef APP-ANDROID
+  const value = obj[key];
+  return value != null && Array.isArray(value) ? value as any[] : null;
+  // #endif
+}
+
+function cardText(obj: UTSJSONObject, key: string): string {
+  const value = obj[key];
+  return typeof value == "string" ? (value as string).trim() : "";
+}
+
+function stateValue(obj: UTSJSONObject): string {
+  const value = obj["state"];
+  // 缺省态兼容历史消息。非字符串的状态值按未知处理。
+  if (value == null) return "";
+  return typeof value == "string" ? value as string : "unknown";
+}
+
+/** CardBody 的可展示部分。未知 kind 沿用通用卡；脏字段逐项降级。 */
+export function parseImMessageCard(raw: any | null): ImMessageCard | null {
+  const body = asCardObject(raw);
+  if (body == null) return null;
+  const title = cardText(body, "title");
+  if (title.length == 0) return null;
+
+  const card = new ImMessageCard();
+  card.title = title;
+  card.kind = cardText(body, "kind");
+  card.desc = cardText(body, "desc");
+  if (card.desc.length == 0) card.desc = cardText(body, "subtitle");
+  card.actionUrl = cardText(body, "actionUrl");
+
+  const fields = cardArray(body, "fields");
+  if (fields != null) {
+    for (let i = 0; i < fields.length; i++) {
+      const entry = asCardObject(fields[i]);
+      if (entry == null) continue;
+      const field = new ImCardField();
+      field.label = cardText(entry, "label");
+      field.value = cardText(entry, "value");
+      if (field.label.length > 0 || field.value.length > 0) card.fields.push(field);
+    }
+  }
+
+  const actions = cardArray(body, "actions");
+  const keys = new Set<string>();
+  if (actions != null) {
+    for (let i = 0; i < actions.length; i++) {
+      const entry = asCardObject(actions[i]);
+      if (entry == null) continue;
+      const key = cardText(entry, "key");
+      const label = cardText(entry, "label");
+      if (key.length == 0 || label.length == 0 || keys.has(key)) continue;
+      keys.add(key);
+      const action = new ImCardAction();
+      action.key = key;
+      action.label = label;
+      action.style = cardText(entry, "style");
+      const state = asCardObject(entry["state"]);
+      if (state != null) {
+        action.state = stateValue(state);
+        action.stateText = cardText(state, "text");
+      }
+      card.actions.push(action);
+    }
+  }
+  return card;
+}
+
+export function cardActionStateOf(action: ImCardAction): string {
+  const state = action.state;
+  if (state == "" || state == "pending") return "pending";
+  if (state == "done" || state == "stale" || state == "forbidden") return state;
+  return "unknown";
+}
+
+export function cardActionClickable(action: ImCardAction): boolean {
+  return cardActionStateOf(action) == "pending";
+}
+
+/** 老卡的相同终态可合并成一个提示，带 kind 的卡保留各动作。 */
+export function visibleImCardActions(card: ImMessageCard): ImCardAction[] {
+  const actions = card.actions;
+  if (card.kind.length > 0 || actions.length < 2) return actions;
+  const first = actions[0];
+  const state = cardActionStateOf(first);
+  if (state == "pending" || state == "unknown") return actions;
+  for (let i = 1; i < actions.length; i++) {
+    if (cardActionStateOf(actions[i]) != state || actions[i].stateText != first.stateText) return actions;
+  }
+  return [first];
+}
+
+/** DEV-315：仅合并服务端返回的键，被点键以顶层判决为准。 */
+export function mergeImCardActionResponse(
+  actions: ImCardAction[],
+  clickedKey: string,
+  response: any | null,
+): ImCardAction[] {
+  const clickedState = asCardObject(response);
+  const states = clickedState != null ? asCardObject(clickedState["states"]) : null;
+  let changed = false;
+  const merged: ImCardAction[] = [];
+  for (let i = 0; i < actions.length; i++) {
+    const action = actions[i];
+    const clicked = action.key == clickedKey;
+    const next = clicked ? clickedState : states != null ? asCardObject(states[action.key]) : null;
+    if (!clicked && next == null) {
+      merged.push(action);
+      continue;
+    }
+    const state = next != null ? stateValue(next) : "pending";
+    const text = next != null ? cardText(next, "text") : "";
+    if (state == action.state && text == action.stateText) {
+      merged.push(action);
+      continue;
+    }
+    const updated = new ImCardAction();
+    updated.key = action.key;
+    updated.label = action.label;
+    updated.style = action.style;
+    updated.state = state;
+    updated.stateText = text;
+    merged.push(updated);
+    changed = true;
+  }
+  return changed ? merged : actions;
+}

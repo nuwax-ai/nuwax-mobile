@@ -21,8 +21,9 @@ HBuilderX 云打包不会编译 Widget 源码，只消费预先编好、签好�
 
 项目里固定使用 ``nativeResources/ios/NuwaxVoiceNoteWidget.mobileprovision`` 这个文件名，
 开发/发行只是替换文件内容，``ios-extension.json`` 不需要跟着改。
-开发件需要先有本地 Debug 产物（``make base-ios-device``）才能导出 appex；
-上架件需要 Release 产物，版本不一致时脚本会用 ``--retag-version`` 自动改写版本并重签。
+缺少 appex 时默认只单独编译 Widget Extension（不生成完整宿主、不跑页面资源/
+CocoaPods）；需要 Xcode + xcodegen。版本不一致时脚本会用 ``--retag-version``
+自动改写版本并重签。
 """
 import argparse
 import json
@@ -95,6 +96,20 @@ def certificate_team(name):
     return match.group(1) if match else ''
 
 
+def identity_keychain(name):
+    """证书在登录钥匙串时返回其路径；只在系统钥匙串时返回 None。
+
+    系统钥匙串里的私钥每次签名都需要管理员授权，所以优先用登录钥匙串的副本。
+    """
+    login = Path.home() / 'Library/Keychains/login.keychain-db'
+    if login.is_file():
+        found = subprocess.run(['security', 'find-certificate', '-c', name, str(login)],
+                               capture_output=True).returncode == 0
+        if found:
+            return login
+    return None
+
+
 def available_identity(team):
     """按 Team 选签名证书：优先发行证书，其次开发证书。"""
     output = subprocess.run(['security', 'find-identity', '-v', '-p', 'codesigning'],
@@ -107,23 +122,35 @@ def available_identity(team):
     fail('钥匙串里没有 Team %s 的可用签名证书；请导入对应 .p12。' % (team or '（任意）'))
 
 
+def signature_ok(path):
+    return subprocess.run(['codesign', '--verify', '--strict', str(path)],
+                          capture_output=True).returncode == 0
+
+
 def retag_appex(appex, profile):
     """把扩展的版本号对齐 manifest.json 并重签，避免每次发版都重新编译 widget。"""
     info_path = appex / 'Info.plist'
     info = read_plist(info_path)
     version_name, version_code = manifest_version()
     current = (str(info.get('CFBundleShortVersionString')), str(info.get('CFBundleVersion')))
-    if current == (version_name, version_code):
-        print('扩展版本已一致：%s (%s)，跳过重签。' % current)
+    if current == (version_name, version_code) and signature_ok(appex):
+        print('扩展版本与签名均正常：%s (%s)，跳过重签。' % current)
         return
     teams = decode_profile(profile).get('TeamIdentifier') or []
     identity = available_identity(teams[0] if teams else '')
+    keychain = identity_keychain(identity)
+    if keychain is None:
+        print('提示：签名证书只在「系统」钥匙串，codesign 可能弹出管理员授权。'
+              '把 p12 导入登录钥匙串并授权 codesign 可避免（见 docs/engineering/voice-note-recording.md）。')
     info['CFBundleShortVersionString'] = version_name
     info['CFBundleVersion'] = version_code
     info_path.write_bytes(plistlib.dumps(info, fmt=plistlib.FMT_BINARY))
-    result = subprocess.run(['codesign', '--force', '--sign', identity, '--timestamp=none',
-                             '--preserve-metadata=identifier,entitlements,flags', str(appex)],
-                            capture_output=True)
+    command = ['codesign', '--force', '--sign', identity, '--timestamp=none',
+               '--preserve-metadata=identifier,entitlements,flags']
+    if keychain is not None:
+        command += ['--keychain', str(keychain)]
+    command.append(str(appex))
+    result = subprocess.run(command, capture_output=True)
     if result.returncode != 0:
         fail('扩展重签失败：' + result.stderr.decode(errors='ignore').strip())
     print('已把扩展版本改为 %s (%s) 并用「%s」重签。' % (version_name, version_code, identity))
@@ -149,7 +176,9 @@ def check_appex(appex):
 
     result = subprocess.run(['codesign', '--verify', '--strict', str(appex)], capture_output=True)
     if result.returncode != 0:
-        fail('扩展签名校验失败：' + result.stderr.decode(errors='ignore').strip())
+        fail('扩展签名校验失败：' + result.stderr.decode(errors='ignore').strip()
+             + '\n签名可能被中断过（例如 codesign 等管理员授权时被取消）。'
+               '重新出包（make base-ios-device）可恢复；想免授权重签，见文档里的钥匙串修复。')
 
     embedded = appex / 'embedded.mobileprovision'
     if not embedded.is_file():
@@ -228,10 +257,49 @@ def copy_appex(appex):
     return destination
 
 
+PROJECT_PROFILE_DIR = ROOT / 'nativeResources/ios'
+
+
+def detect_profile_mode(path):
+    """识别描述文件是开发还是发行；无法识别时返回空串。"""
+    try:
+        raw = subprocess.run(['security', 'cms', '-D', '-i', str(path)],
+                             capture_output=True, check=True).stdout
+        data = plistlib.loads(raw)
+        entitlements = data.get('Entitlements', {})
+        if entitlements.get('get-task-allow') is True:
+            return 'dev'
+        if not data.get('ProvisionedDevices'):
+            return 'dist'
+    except (subprocess.CalledProcessError, plistlib.InvalidFileException, ValueError):
+        return ''
+    return ''
+
+
+def resolve_profile(distribution):
+    """优先项目 nativeResources/ios，找不到再回退签名目录。"""
+    mode = 'dist' if distribution else 'dev'
+    mode_name = DIST_PROFILE_NAME if distribution else DEV_PROFILE_NAME
+    candidates = [
+        PROJECT_PROFILE_DIR / mode_name,
+        PROJECT_PROFILE_DIR / STAGED_PROFILE_NAME,
+        SIGNING_HOME / 'ios-app' / mode_name,
+    ]
+    for candidate in candidates:
+        if candidate == PROJECT_PROFILE_DIR / STAGED_PROFILE_NAME:
+            # 固定 staging 文件名本身不区分开发/发行，内容与当前模式不一致时不要误用。
+            if candidate.is_file() and detect_profile_mode(candidate) not in ('', mode):
+                continue
+        if candidate.is_file():
+            return candidate, candidates
+    return None, candidates
+
+
 def copy_profile(profile):
-    destination = ROOT / 'nativeResources/ios' / STAGED_PROFILE_NAME
+    destination = PROJECT_PROFILE_DIR / STAGED_PROFILE_NAME
     destination.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(profile, destination)
+    if Path(profile).resolve() != destination.resolve():
+        shutil.copyfile(profile, destination)
     os.chmod(destination, 0o600)
     return destination
 
@@ -414,17 +482,29 @@ def main():
             appex = resolve_appex(args.appex)
         else:
             appex = release_appex()
-        profile = Path(args.profile).expanduser() if args.profile else SIGNING_HOME / 'ios-app' / DIST_PROFILE_NAME
         if not appex.is_dir() and args.allow_debug_appex and args.appex is None:
             appex = resolve_appex(DEBUG_APPEX)
         if not args.allow_debug_appex and 'Release-iphoneos' not in str(appex):
             fail('上架应使用 Release 产物：%s\n先出一次 Release 包，或显式传 --appex / --allow-debug-appex。' % appex)
     else:
         appex = resolve_appex(args.appex or DEBUG_APPEX)
-        profile = Path(args.profile).expanduser() if args.profile else SIGNING_HOME / 'ios-app' / DEV_PROFILE_NAME
+
+    if args.profile:
+        profile = Path(args.profile).expanduser()
+    else:
+        profile, searched = resolve_profile(args.distribution)
+        if profile is None:
+            fail(
+                '找不到扩展描述文件（%s）。已查找：\n  %s\n'
+                '请把描述文件放到 nativeResources/ios/，或放到签名目录 %s 下。'
+                % ('发行' if args.distribution else '开发',
+                   '\n  '.join(str(path) for path in searched),
+                   SIGNING_HOME / 'ios-app')
+            )
 
     if not profile.is_file():
-        fail('找不到扩展描述文件：%s\n签名材料统一放在 %s 下，不要提交到仓库。' % (profile, SIGNING_HOME / 'ios-app'))
+        fail('找不到扩展描述文件：%s\n签名材料可放在 nativeResources/ios/ 或 %s 下。'
+             % (profile, SIGNING_HOME / 'ios-app'))
 
     # 默认路径缺失时，只单独编译 Widget 扩展（显式 --appex / --check / --no-auto-build 除外）。
     if not appex.is_dir() and args.appex is None and not args.check and not args.no_auto_build \
@@ -433,15 +513,10 @@ def main():
 
     # 先确认 appex 存在，再进入 retag（retag 会读 Info.plist，缺失时只会抛原始 traceback）。
     if not appex.is_dir():
+        hint = '去掉 --no-auto-build / --check 后重试，会自动单独编译 Widget；或显式传 --appex。'
         if args.distribution:
-            fail(
-                '找不到 Release 扩展：%s\n'
-                '上架件需要先出一次正式 iOS 宿主产物：\n'
-                '  make app-resource\n'
-                '  NUWAX_IOS_FORMAL=1 bash scripts/packaging/ios/package-ios.sh\n'
-                '或显式传 --appex <VoiceNoteLiveActivity.appex 路径>。' % appex
-            )
-        fail('找不到 Debug 扩展：%s\n先出一次本地包（make base-ios-device），或显式传 --appex。' % appex)
+            fail('找不到 Release 扩展：%s\n%s' % (appex, hint))
+        fail('找不到 Debug 扩展：%s\n%s' % (appex, hint))
 
     if args.retag_version:
         retag_appex(appex, profile)

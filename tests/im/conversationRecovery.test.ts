@@ -30,13 +30,14 @@ function fixture() {
     extract("handleImMessageReceived") + extract("loadConversations", true),
     { loader: "ts" }).code;
   const handlers = new Function(...Object.keys(scope), `
-    let messagePageVisible = true, messagePageDisposed = false, convRevision = 0, convRefreshOwed = false;
+    const messagePageVisible = {value: true};
+    let messagePageDisposed = false, convRevision = 0, convRefreshOwed = false;
     const messagePageSession = 'a', CONV_PAGE_SIZE = 50, SUCCESS_CODE = 'ok';
     const convLoading = {value: false}, convLoadingMore = {value: false};
     const convLoaded = {value: true}, convFailed = {value: false}, convHasMore = {value: false}, nextCursor = {value: ''};
     const seenMessageIds = new Set(), seenMessageOrder = [];
     ${code}
-    return { handleImMessageReceived, loadConversations, rows: () => conversations.value, hide: () => messagePageVisible = false };
+    return { handleImMessageReceived, loadConversations, rows: () => conversations.value, hide: () => messagePageVisible.value = false };
   `)(...Object.values(scope));
   return { row, ...handlers, scheduleConvRefresh, finish: (v: any) => finish(v) };
 }

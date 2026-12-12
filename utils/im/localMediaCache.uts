@@ -1,6 +1,7 @@
 import { getApiBaseUrl } from "@/constants/config";
 import { getImSessionStamp } from "@/utils/im/imSessionScope";
 import { getCachedMyInfo } from "@/utils/im/myInfoCache";
+import { ensureMediaCacheIdentity } from "@/utils/im/mediaCacheIdentity";
 import { recordDiagnosticMeasurements } from "@/utils/diagnostics/events";
 import { LocalMediaEntry, LocalMediaIndex, localMediaResourceKey } from "./localMediaIndex";
 import { LocalMediaSummary, mediaEntryUses, mediaUseMatches, summarizeLocalMedia } from "./localMediaManagement";
@@ -21,6 +22,7 @@ let indexWritable = true;
 let activeSlot = "";
 let indexGeneration = 0;
 const occupiedNames = new Set<string>();
+const unavailablePaths = new Set<string>();
 let index = new LocalMediaIndex();
 // Unindexed legacy files cannot safely be identified as disposable. Count them instead.
 let unindexedEntries = 0;
@@ -236,10 +238,15 @@ function loadIndex(): void {
     const indexedPaths = new Set<string>();
     for (let i = 0; i < index.entries.length; i++) {
       const entry = index.entries[i];
-      const stats = fs.statSync(entry.path, false);
-      if (stats.length == 0 || !Number.isFinite(stats[0].stats.size) || stats[0].stats.size <= 0) { indexAvailable = false; return; }
-      entry.bytes = stats[0].stats.size;
       indexedPaths.add(entry.path);
+      // A missing or unreadable single file must not disable every other image.
+      // Preserve its metadata and both snapshots; an actual lookup will miss and
+      // replace the entry without deleting a file that may still be in use.
+      try {
+        const stats = fs.statSync(entry.path, false);
+        if (stats.length > 0 && Number.isFinite(stats[0].stats.size) && stats[0].stats.size > 0) entry.bytes = stats[0].stats.size;
+        else unavailablePaths.add(entry.path);
+      } catch (_error) { unavailablePaths.add(entry.path); }
     }
     // Count every cache-shaped file not in the selected snapshot, including files
     // protected by the older slot, legacy index, pending legacy .new and orphans.
@@ -382,7 +389,7 @@ export function getLocalMediaSummary(): LocalMediaSummary {
   const scope = accountScope();
   loadIndex();
   if (!indexAvailable || scope.length == 0) return new LocalMediaSummary();
-  return summarizeLocalMedia(index.entries, scope);
+  return summarizeLocalMedia(index.entries.filter((entry: LocalMediaEntry): boolean => !unavailablePaths.has(entry.path)), scope);
   // #endif
   // #ifndef APP
   return new LocalMediaSummary();
@@ -469,6 +476,9 @@ export function clearLocalMedia(kind: string, conversation: string): number {
 /** A cache-only lookup lets streaming players reuse completed files without triggering a download. */
 export async function lookupLocalMediaFile(url: string, kind: string, conversation: string): Promise<string> {
   // #ifdef APP
+  const startStamp = getImSessionStamp();
+  if (accountScope().length == 0 && localMediaResourceKey(url, getApiBaseUrl()).length > 0) await ensureMediaCacheIdentity();
+  if (startStamp != getImSessionStamp()) return "";
   const scope = accountScope();
   const resource = localMediaResourceKey(url, getApiBaseUrl());
   if (scope.length == 0 || resource.length == 0) return "";
@@ -478,7 +488,9 @@ export async function lookupLocalMediaFile(url: string, kind: string, conversati
   loadIndex();
   if (!indexAvailable) return "";
   const entry = index.find(key);
-  if (entry == null || await fileSize(entry.path) <= 0) return "";
+  if (entry == null) return "";
+  if (await fileSize(entry.path) <= 0) { unavailablePaths.add(entry.path); return ""; }
+  unavailablePaths.delete(entry.path);
   if (scope != accountScope() || stamp != getImSessionStamp() || (invalidationVersions.get(key) ?? 0) != version) return "";
   const oldLength = entry.conversations.length + entry.uses.length;
   index.addReference(entry, conversation, kind);
@@ -498,6 +510,9 @@ export async function lookupLocalMediaFile(url: string, kind: string, conversati
 export async function resolveLocalMediaFile(url: string, kind: string, conversation: string,
   fetchFile: () => Promise<string>): Promise<string> {
   // #ifdef APP
+  const startStamp = getImSessionStamp();
+  if (accountScope().length == 0 && localMediaResourceKey(url, getApiBaseUrl()).length > 0) await ensureMediaCacheIdentity();
+  if (startStamp != getImSessionStamp()) return "";
   const scope = accountScope();
   const resource = localMediaResourceKey(url, getApiBaseUrl());
   if (scope.length == 0 || resource.length == 0) return await fetchFile();

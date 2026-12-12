@@ -8,6 +8,7 @@ import { loadUtsClass as loadRuntimeClass } from "./runtimeHarness";
 function loadUtsClass(path: string, name: string, scope: Record<string, unknown>, platform?: string) {
   return loadRuntimeClass(path, name, {
     getImSessionStamp: () => "session", getApiBaseUrl: () => "", localMediaResourceKey,
+    resolveCachedDisplayImageUrl: async () => "",
     invalidateLocalMediaFile: vi.fn(), releaseDisplayImageUrl: vi.fn(), ...scope,
   }, platform);
 }
@@ -69,7 +70,30 @@ it.each(["APP-HARMONY", "APP-ANDROID", "APP-IOS"])("restores original media path
   expect(media.releaseChatImages).toHaveBeenCalledOnce();
 });
 
-it.each(["APP-HARMONY", "APP-ANDROID"])("requests a bounded display image while retaining its original URL on %s", async (platform) => {
+it.each(["APP-ANDROID", "APP-IOS"])("waits for the cached image before mounting and falls back to a signed URL on %s", async (platform) => {
+  const ref = <T>(value: T) => ({ value });
+  let finish!: (value: string) => void;
+  const cached = vi.fn(() => new Promise<string>(resolve => { finish = resolve; }));
+  const sign = vi.fn(async (url: string) => `${url}?ak=fresh`);
+  const Media = loadUtsClass("pages/message/components/chat-view-runtime/chat-media.uts", "ChatMedia", {
+    ref, ChatAudioPlayback: class {}, chatVideoFullscreen: ref(false), createImWorkSampler: () => () => {},
+    isAuthProtectedFileUrl: (url: string) => url.startsWith("/api/f/"), isRemoteSvgUrl: () => false,
+    resolveCachedDisplayImageUrl: cached, fetchAuthProtectedFileAkUrl: sign,
+  }, platform);
+  const media = new Media({ session: { convId: ref("g"), isChatCurrent: () => true },
+    timeline: { historyDiagnostics: { listInstance: "test" } } });
+  const url = "/api/f/s3/b/p.jpg";
+  const pending = media.resolveChatImage(url, 300);
+  expect(media.chatImageCanMount(url)).toBe(false);
+  expect(sign).not.toHaveBeenCalled();
+  finish("");
+  const resolved = await pending;
+  expect(resolved).toBe(`${url}?ak=fresh`);
+  expect(media.chatImageCanMount(resolved)).toBe(true);
+  expect(sign).toHaveBeenCalledOnce();
+});
+
+it.each(["APP-HARMONY", "APP-ANDROID", "APP-IOS"])("requests a bounded display image while retaining its original URL on %s", async (platform) => {
   const ref = <T>(value: T) => ({ value });
   const original = "/api/f/s3/b/photo.png";
   const row = Object.assign(new ImMsgRow(), { msgId: "photo", imageUrl: original });
@@ -80,6 +104,7 @@ it.each(["APP-HARMONY", "APP-ANDROID"])("requests a bounded display image while 
     chatVideoFullscreen: ref(false), createImWorkSampler: () => () => {},
     isAuthProtectedFileUrl: (url: string) => url.startsWith("/api/f/"), isRemoteSvgUrl: () => false,
     resolveDisplayImageUrl: display, fetchAuthProtectedFileAkUrl: sign,
+    resolveCachedDisplayImageUrl: async (url: string) => `/cache/${url}`,
     prepareChatImageThumbnail: async (url: string) => `${url}.thumb`, releaseChatImageThumbnail: vi.fn(), ChatThumbnailCache,
   }, platform);
   const media = new Media({
@@ -100,7 +125,8 @@ it.each(["APP-HARMONY", "APP-ANDROID"])("requests a bounded display image while 
     expect(row.imageUrl).toBe(original);
   } else {
     await vi.waitFor(() => expect(row.imageUrl).toContain("w=448"));
-    expect(sign).toHaveBeenCalledWith(`${original}?w=448`);
+    expect(sign).not.toHaveBeenCalled();
+    expect(row.imageUrl).toBe(`/cache/${original}?w=448`);
     expect(media.chatMediaOrigins.get(row.imageUrl)).toBe(original);
   }
 });

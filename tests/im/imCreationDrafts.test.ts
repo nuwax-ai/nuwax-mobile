@@ -1,5 +1,6 @@
 import { expect, it } from "vitest";
 import {
+  clearImCreationDraft,
   ImVoteDraftOption,
   imCreationDraftKey,
   imCreationFields,
@@ -61,6 +62,8 @@ it("草稿按服务、账号、会话和类型隔离，缺少上下文时不读�
   expect(writeImCreationDraft(saved, payload)).toBe(true);
   expect(readImCreationDraft(saved)).toEqual(payload);
   other.forEach((key) => expect(readImCreationDraft(key)).toBeNull());
+  clearImCreationDraft(saved);
+  expect(readImCreationDraft(saved)).toBeNull();
   expect(imCreationDraftKey("https://one.test", "", "200", "vote")).toBe("");
   expect(writeImCreationDraft("", payload)).toBe(false);
 });

@@ -348,8 +348,19 @@ function parseLine(raw: string, members: ImMember[]): ImRichLine {
   return line;
 }
 
-/** 整文 → 行模型：``` 围栏代码块合并为单行 kind=code（text 存多行原文）；空行跳过。 */
+/** 整文 → 行模型：``` 围栏代码块合并为单行 kind=code（text 存多行原文）；空行跳过。
+ *  ★不带默认参：内部函数加默认参会让调用点仍绑 2 参签名，运行时 NoSuchMethodError
+ *  （2026-12-12 实锤），保留空行另走 parseRichLinesKeepBlank。 */
 function parseRichLines(text: string, members: ImMember[]): ImRichLine[] {
+  return parseRichLinesInner(text, members, false);
+}
+
+/** 同上，但空行保留为空行占位（查看全部这类「看全文」弹层要保住段落间距）。 */
+function parseRichLinesKeepBlank(text: string, members: ImMember[]): ImRichLine[] {
+  return parseRichLinesInner(text, members, true);
+}
+
+function parseRichLinesInner(text: string, members: ImMember[], keepBlankLines: boolean): ImRichLine[] {
   const out: ImRichLine[] = [];
   const rawLines = text.split("\n");
   let codeBuf: string[] | null = null;
@@ -375,6 +386,11 @@ function parseRichLines(text: string, members: ImMember[]): ImRichLine[] {
       continue;
     }
     if (t.length == 0) {
+      if (keepBlankLines) {
+        const blank = new ImRichLine();
+        pushSeg(blank.segs, " ", false, false, false, false, false, false);
+        out.push(blank);
+      }
       continue;
     }
     out.push(parseLine(raw, members));
@@ -540,6 +556,12 @@ export function plainBodyForCopy(text: string, members: ImMember[]): string {
 const CHAT_INLINE_MAX_CHARS = 640;
 const CHAT_INLINE_MAX_LINES = 12;
 const CHAT_INLINE_MAX_SEGMENTS = 32;
+/** 截断预览的段预算：前缀本身已被字符预算卡在 640 字符内，多行「列表 + 链接」这种
+ *  常见智能体输出很容易超过整段口径的 32 段（每行还有 +1 的行开销）。放宽到 96 仍是有界
+ *  渲染量；超了仍退回纯文本预览。 */
+const TRUNCATED_MAX_SEGMENTS = 96;
+/** 截断点落在链接内时的补全上限（字符）：超出视为超长直链，不补、按纯文本展示。 */
+const TRUNCATED_LINK_EXTEND = 200;
 
 function chatInlineEnd(text: string, maxChars: number): number {
   let end = Math.min(text.length, maxChars);
@@ -565,13 +587,20 @@ export function applyChatRichText(row: ImMsgRow, members: ImMember[], deferSegme
   row.bodyPreviewDeferred = false;
   const text = row.bodyText;
   if (text.length == 0) return;
-  const end = chatInlineEnd(text, CHAT_INLINE_MAX_CHARS);
+  let end = chatInlineEnd(text, CHAT_INLINE_MAX_CHARS);
+  if (end < text.length) {
+    // 截断点落在链接中间时补到链接结尾：气泡里看得见的地址必须完整，否则点了只会打开坏页面。
+    end = extendLinkEnd(text, end);
+  }
   if (end < text.length) {
     if (deferSegments) {
       row.bodyPreviewDeferred = true;
       return;
     }
     row.bodyPreview = plainBodyForCopy(text.substring(0, end), members).trimEnd() + "…";
+    // 前缀同样按富文本建模：超长气泡里可见的链接/加粗照常渲染并点击（只预算内建行，
+    // 段数超预算仍退回纯文本预览）。
+    applyTruncatedRich(row, text, end, members);
     return;
   }
   if (!richNeeded(text, members)) return;
@@ -592,6 +621,127 @@ export function applyChatRichText(row: ImMsgRow, members: ImMember[], deferSegme
   unescapeLinesForDisplay(lines);
   row.lines = lines;
   row.bodyFormatted = lines.length > 0;
+}
+
+/** 全文富文本行模型（不截断）：查看全部这类「看全文」弹层用，链接段直接可点。
+ *  正文没有富文本特征时返回空数组，调用方回落到纯文本画布。 */
+export function buildFullRichLines(text: string, members: ImMember[]): ImRichLine[] {
+  if (text.length == 0 || !richNeeded(text, members)) {
+    return [] as ImRichLine[];
+  }
+  const lines = parseRichLinesKeepBlank(text, members);
+  unescapeLinesForDisplay(lines);
+  return lines;
+}
+
+/** 被截断前缀的富文本建模：行数/段数到预算就收尾（宁可比纯文本预览短一点，也不退回
+ *  不可点的纯文本），末行接省略号占位。补不到结尾的超长地址（签名直链等）不算链接——
+ *  目标不完整，点了只会打开坏页面。 */
+function applyTruncatedRich(row: ImMsgRow, text: string, end: number, members: ImMember[]): void {
+  const prefix = text.substring(0, end);
+  if (!richNeeded(prefix, members)) {
+    return;
+  }
+  const parsed = parseRichLines(prefix, members);
+  const lines: ImRichLine[] = [];
+  let parts = 0;
+  for (let i = 0; i < parsed.length; i++) {
+    const cost = parsed[i].segs.length + 1;
+    if (parts + cost > TRUNCATED_MAX_SEGMENTS) {
+      break;
+    }
+    parts += cost;
+    lines.push(parsed[i]);
+  }
+  if (lines.length == 0) {
+    return;
+  }
+  const last = lines[lines.length - 1];
+  if (last.kind == "code") {
+    last.text += "…";
+  } else {
+    const tail = last.segs.length > 0 ? last.segs[last.segs.length - 1] : null;
+    if (tail != null && tail.link && urlCutAt(text, end)) {
+      tail.link = false;
+      tail.url = "";
+    }
+    if (tail != null) {
+      tail.text += "…";
+    } else {
+      pushSeg(last.segs, "…", false, false, false, false, false, false);
+    }
+  }
+  unescapeLinesForDisplay(lines);
+  row.lines = lines;
+  row.bodyFormatted = true;
+}
+
+/** 截断点右侧仍是裸地址字符 → 该地址被切断了（CJK 只可能出现在地址后正文，按已结束处理）。 */
+/** 截断点在链接中间时补到链接结尾（含收尾括号），让气泡里可见的链接完整、可点。
+ *  只补预算内的尾巴（≤200 字符）；超长签名直链放弃补全，由调用方降级成纯文本。 */
+function extendLinkEnd(text: string, end: number): number {
+  if (end <= 0 || end >= text.length) {
+    return end;
+  }
+  // [标题](url)：截断点落在 "(" 之后、同一行内还没有 ")" 时补到 ")"
+  const open = text.indexOf("](", Math.max(0, end - TRUNCATED_LINK_EXTEND));
+  if (open >= 0 && open + 2 <= end) {
+    const inner = text.substring(open + 2, end);
+    if (inner.indexOf("\n") < 0 && inner.indexOf(" ") < 0 && inner.indexOf(")") < 0) {
+      let i = end;
+      while (i < text.length && i - end <= TRUNCATED_LINK_EXTEND) {
+        const ch = text.charAt(i);
+        if (ch == ")") {
+          return i + 1;
+        }
+        if (ch == "\n" || ch == " ") {
+          return end;
+        }
+        i++;
+      }
+      return end;
+    }
+  }
+  // 裸地址：截断点落在地址中间时吃完剩余地址
+  const code = text.charCodeAt(end);
+  if (code == null || code <= 0x20 || code >= 0x7f || !isBareUrlChar(code)) {
+    return end;
+  }
+  let start = end;
+  while (start > 0) {
+    const prev = text.charCodeAt(start - 1);
+    if (prev == null || prev <= 0x20 || prev >= 0x7f || !isBareUrlChar(prev)) {
+      break;
+    }
+    start--;
+  }
+  const head = text.substring(start, end);
+  if (head.indexOf("http://") != 0 && head.indexOf("https://") != 0) {
+    return end;
+  }
+  let far = end;
+  while (far < text.length && far - end <= TRUNCATED_LINK_EXTEND) {
+    const ch = text.charCodeAt(far);
+    if (ch == null || ch <= 0x20 || ch >= 0x7f || !isBareUrlChar(ch)) {
+      break;
+    }
+    far++;
+  }
+  if (far - end > TRUNCATED_LINK_EXTEND) {
+    return end;
+  }
+  return far;
+}
+
+function urlCutAt(text: string, end: number): boolean {
+  if (end <= 0 || end >= text.length) {
+    return false;
+  }
+  const code = text.charCodeAt(end);
+  if (code == null || code <= 0x20 || code >= 0x7f) {
+    return false;
+  }
+  return isBareUrlChar(code);
 }
 
 /** 行容器样式（code/quote/h 的块级表现，我方紫底气泡用浅色变体保对比度）。 */

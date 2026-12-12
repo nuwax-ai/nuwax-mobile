@@ -174,8 +174,16 @@ export class ChatMedia {
     const previewId = this.autoRenderedVideoId;
     if (previewId.length > 0 && !isChatVideoPlaying(this.chatVideoKeyOf(previewId))) {
       const index = timeline.chatRowIndices.get(previewId);
-      if (index != null && index < rows.length && rows[index].msgId == previewId) rows[index].videoPlayUrl = "";
+      if (index != null && index < rows.length && rows[index].msgId == previewId) {
+        rows[index].videoPlayUrl = "";
+        // #ifdef APP-ANDROID
+        rows[index].videoAutoAttempted = false;
+        // #endif
+      }
       this.autoRenderedVideoId = "";
+      // #ifdef APP-ANDROID
+      this.chatVideoPreviewPrepared = false;
+      // #endif
     }
     // #ifdef APP-HARMONY
     this.pendingAvatarThumbnails.clear();
@@ -614,11 +622,14 @@ export class ChatMedia {
     }
   }
 
-  /** 历史窗口使用轻量播放卡片，用户点击后再创建原生播放器。 */
+  /** Android 为当前窗口预览一条视频，其它端仍只预览首屏。 */
   async preloadChatVideos(): Promise<void> {
     const timeline = this.view.timeline;
     if (this.chatVideoPreviewPrepared || this.chatVideoPreloadBusy || !this.view.session.isChatActive()
-      || timeline.chatScrolling.value || timeline.chatRenderProtected.value || !timeline.isInitialChatWindow()) return;
+      || timeline.chatScrolling.value || timeline.chatRenderProtected.value) return;
+    // #ifndef APP-ANDROID
+    if (!timeline.isInitialChatWindow()) return;
+    // #endif
     const range = timeline.chatRenderWindow.value;
     const rows = timeline.messages.value;
     let pending: ImMsgRow | null = null;
@@ -639,6 +650,14 @@ export class ChatMedia {
       await this.preloadChatVideoRow(pending.msgId, pending.videoUrl, true, binding);
     } finally {
       this.chatVideoPreloadBusy = false;
+      // #ifdef APP-ANDROID
+      if (this.autoRenderedVideoId.length == 0) {
+        this.chatVideoPreviewPrepared = false;
+        // A row that left during resolution may be tried when it returns.
+        if (!this.chatMediaRowInWindow(pending)) pending.videoAutoAttempted = false;
+        this.refreshChatWindowMedia();
+      }
+      // #endif
     }
   }
 
@@ -1106,6 +1125,10 @@ export class ChatMedia {
         !isChatVideoPlaying(this.chatVideoKeyOf(row.msgId))) {
       row.videoPlayUrl = "";
       this.autoRenderedVideoId = "";
+      // #ifdef APP-ANDROID
+      row.videoAutoAttempted = false;
+      this.chatVideoPreviewPrepared = false;
+      // #endif
     }
     // #ifdef APP-HARMONY
     if (row.imageThumbnailUrl.length > 0) {
@@ -1173,10 +1196,10 @@ export class ChatMedia {
     this.scheduleChatMediaRefresh();
   }
 
-  retryChatPicture(row: ImMsgRow, attachment: ImMsgAtt | null = null): void {
+  retryChatPicture(row: ImMsgRow, attachment: ImMsgAtt | null = null, automatic: boolean = false): void {
     if (!this.chatMediaRowInWindow(row)) return;
     if (attachment != null && !row.imageAtts.includes(attachment)) return;
-    if (this.chatImageWorkers >= this.CHAT_IMAGE_WORKERS + 1) return;
+    if (!automatic && this.chatImageWorkers >= this.CHAT_IMAGE_WORKERS + 1) return;
     const source = attachment == null ? row.imageUrl : attachment.url;
     const original = this.chatMediaOrigins.get(source) ?? source;
     if (attachment == null ? !row.imageFailed : !attachment.imageFailed) return;
@@ -1202,7 +1225,8 @@ export class ChatMedia {
     }
     row.mediaPrepared = false;
     this.scheduleChatMediaRefresh();
-    this.resolveRowMedia(row, true, attachment);
+    if (automatic) this.refreshChatWindowMedia();
+    else this.resolveRowMedia(row, true, attachment);
   }
 
   private chatPictureBindingMatches(row: ImMsgRow, attachment: ImMsgAtt | null, url: string, retry: number): boolean {
@@ -1946,6 +1970,16 @@ export class ChatMedia {
       // The preparation task still owns the first load of a protected source.
       if (origin == null && isAuthProtectedFileUrl(source)) return;
       this.setChatPictureResult(row, attachment, true);
+      // #ifdef APP-ANDROID
+      // A cached file can exist but fail native decoding. Do what a manual
+      // retry would do once, then let the normal bounded idle queue reload it.
+      const original = this.chatMediaOrigins.get(source);
+      const retry = attachment == null ? row.imageRetry : attachment.imageRetry;
+      if (!row.local && retry == 0 && original != null &&
+          localMediaResourceKey(original, getApiBaseUrl()).length > 0) {
+        this.retryChatPicture(row, attachment, true);
+      }
+      // #endif
       return;
     }
     this.chatImageAkRetried.add(source);

@@ -41,6 +41,57 @@ function setup(platform: string) {
     switchAccount: () => { stamp = "account-b"; } };
 }
 
+it("previews one visible Android history video and replaces it after leaving the window", async () => {
+  const s = setup("APP-ANDROID");
+  const first = { ...s.row, msgId: "one", videoPlayUrl: "", videoAutoAttempted: false };
+  const second = { ...s.row, msgId: "two", videoUrl: "/api/f/s3/other.mp4", videoPlayUrl: "", videoAutoAttempted: false };
+  const range = ref({ start: 0, end: 1 });
+  s.media.view.session.isChatActive = () => true;
+  Object.assign(s.media.view.timeline, {
+    messages: ref([first, second]), chatRowIndices: new Map([["one", 0], ["two", 1]]),
+    chatRenderWindow: range, chatScrolling: ref(false), chatRenderProtected: ref(false),
+    chatRowBindingOf: (row: typeof first) => row === (range.value.start === 0 ? first : second) ? 1 : 0,
+    isInitialChatWindow: () => false,
+  });
+  s.media.scheduleChatMediaRefresh = vi.fn();
+  await s.media.preloadChatVideos();
+  expect(first.videoPlayUrl).toContain("?ak=stream");
+  expect(second.videoPlayUrl).toBe("");
+  range.value = { start: 1, end: 2 };
+  s.media.releaseChatWindowRow(first);
+  expect(first.videoPlayUrl).toBe("");
+  await s.media.preloadChatVideos();
+  expect(second.videoPlayUrl).toContain("?ak=stream");
+  range.value = { start: 0, end: 1 };
+  s.media.releaseChatWindowRow(second);
+  await s.media.preloadChatVideos();
+  expect(first.videoPlayUrl).toContain("?ak=stream");
+});
+
+it("abandons an Android preview that finishes after its row leaves and resumes the queue", async () => {
+  const s = setup("APP-ANDROID");
+  const row = { ...s.row, msgId: "old", videoPlayUrl: "", videoAutoAttempted: false };
+  const range = ref({ start: 0, end: 1 });
+  s.media.view.session.isChatActive = () => true;
+  Object.assign(s.media.view.timeline, {
+    messages: ref([row]), chatRowIndices: new Map([["old", 0]]), chatRenderWindow: range,
+    chatScrolling: ref(false), chatRenderProtected: ref(false), chatRowBindingOf: () => range.value.start === 0 ? 1 : 0,
+    isInitialChatWindow: () => false,
+  });
+  let finish!: (value: string) => void;
+  s.media.resolveChatVideo = vi.fn(() => new Promise<string>(resolve => { finish = resolve; }));
+  s.media.scheduleChatMediaRefresh = vi.fn();
+  s.media.refreshChatWindowMedia = vi.fn();
+  const pending = s.media.preloadChatVideos();
+  range.value = { start: 1, end: 1 };
+  s.media.releaseChatWindowRow(row);
+  finish("/tmp/video.mp4");
+  await pending;
+  expect(row.videoPlayUrl).toBe("");
+  expect(row.videoAutoAttempted).toBe(false);
+  expect(s.media.refreshChatWindowMedia).toHaveBeenCalledOnce();
+});
+
 describe.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("video cache on %s", (platform) => {
   it("caches when playback starts through native controls", async () => {
     const s = setup(platform);

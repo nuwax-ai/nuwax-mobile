@@ -30,10 +30,32 @@
     <view class="ms-sheet" :style="sheetStyle">
       <view class="ms-head">
         <text class="ms-title">{{ titleText }}</text>
-        <text class="ms-hint">{{ hintText }}</text>
+        <text v-if="!fullPreview" class="ms-hint">{{ hintText }}</text>
       </view>
       <view class="ms-body-wrap">
+        <!-- 查看全部：走富文本行模型渲染，链接段蓝色、可点（纯文本画布只能圈选不能点）。
+             选择复制模式仍用 textarea：系统选择手柄 + 系统菜单复制是它的唯一职责。 -->
+        <scroll-view
+          v-if="fullPreview && previewLines.length > 0"
+          class="ms-rich"
+          :style="bodyStyle"
+          :scroll-y="true"
+        >
+          <view v-for="(ln, li) in previewLines" :key="li" class="ms-rich__line">
+            <text v-if="ln.kind == 'code'" class="ms-rich__code">{{ ln.text }}</text>
+            <text v-else class="ms-rich__text"><text
+                v-for="(sg, si) in ln.segs"
+                :key="si"
+                :class="segClassOf(sg)"
+              ><text
+                  v-if="sg.link"
+                  :class="segClassOf(sg)"
+                  @click="handleLinkTap(sg.url)"
+                >{{ sg.text }}</text>{{ sg.link ? "" : sg.text }}</text></text>
+          </view>
+        </scroll-view>
         <textarea
+          v-else
           id="msg-select-copy-textarea"
           class="ms-body"
           :style="bodyStyle"
@@ -74,6 +96,12 @@
   import { computed, ref, watch, type ComponentPublicInstance } from "vue";
   import { translateText } from "@/utils/i18n";
   import { writeClipboardText } from "@/utils/clipboard.uts";
+  import { buildFullRichLines } from "../chat-view-model/message-rich-text";
+  import { ImMember, ImRichLine, ImSeg } from "../chat-view-model/message-types";
+  import { getApiBaseUrl } from "@/constants/config";
+  import { handleExternalLinkInWebview } from "@/utils/system";
+  import { isAuthProtectedFileUrl, openAuthProtectedLinkUrl } from "@/utils/authProtectedFileUrl";
+  import { openProtectedTextLink } from "@/utils/imProtectedTextLink";
   // #ifdef APP-ANDROID
   import AppCompatEditText from "androidx.appcompat.widget.AppCompatEditText";
   import ActionMode from "android.view.ActionMode";
@@ -124,6 +152,14 @@
   const bodyHeightPx = ref<number>(BODY_MIN_PX);
 
   const fullPreview = ref<boolean>(false);
+
+  /** 查看全部的富文本行模型（空数组=正文没有富文本特征，回落纯文本画布）。 */
+  const previewLines = ref<ImRichLine[]>([] as ImRichLine[]);
+
+  /** 查看全部里某一段文本的样式：链接段专用蓝色，其余与画布正文同色。 */
+  function segClassOf(sg: ImSeg): string {
+    return sg.link ? "ms-rich__link" : "ms-rich__seg";
+  }
   const titleText = computed((): string =>
     translateText(fullPreview.value ? "Mobile.Message.viewAll" : "Mobile.Message.actionSelectCopy"));
   const hintText = computed((): string => translateText("Mobile.Message.selectCopyHint"));
@@ -179,6 +215,32 @@
 
   function close(): void {
     callPopupMethod("close");
+  }
+
+  /** 查看全部里的链接点击：站内相对路径补域名 → 可读纯文本受保护链接走站内 web-view
+   *  （保住 ?ak= 签名）→ 其余受保护文件走文件预览页 → 其余按消息外链打开（与聊天正文
+   *  handleSegTap 同口径）。先收面板再跳，回来时不残留弹层。
+   *  ★须定义在 close 之后（UTS 无提升，前向引用报 error18）。 */
+  function handleLinkTap(rawUrl: string): void {
+    if (rawUrl.length == 0) {
+      return;
+    }
+    let url = rawUrl;
+    const base = getApiBaseUrl();
+    if (url.indexOf("/") == 0 && url.indexOf("//") != 0 && base.length > 0) {
+      url = base + url;
+    }
+    close();
+    if (openProtectedTextLink(url, "")) {
+      return;
+    }
+    if (isAuthProtectedFileUrl(url)) {
+      openAuthProtectedLinkUrl(url, "").catch((_e: any | null): void => {
+        uni.showToast({ title: translateText("Mobile.Message.loadFailed"), icon: "none" });
+      });
+      return;
+    }
+    handleExternalLinkInWebview(url, "");
   }
 
   /** 点选分发：cancel 收面板；copyAll 复制原始纯文本（传入原文，非 boxText 编辑态）
@@ -373,13 +435,19 @@
 
   /** 打开弹层并重置编辑副本/防重窗。文案优先取入参（$callMethod 同步执行时 props.text
    *  可能尚未随父级赋值落地，直传值最稳）；入参为空再回落 props.text。
+   *  text=剥掉标记的纯文本（画布/复制用）；richText=原始正文（查看全部建富文本行用）。
    *  ★不能带默认参：defineExpose 的 open as any 引用带默认参的函数时，UTS→Kotlin
    *  不生成 ::可调用引用，报「Function invocation 'open(...)' expected」（零参同款
    *  写法在 msg-action-sheet 已验证可编）。 */
-  function open(text: string, preview: boolean): void {
+  function open(text: string, preview: boolean, richText: string): void {
     const src = text.length > 0 ? text : props.text;
     fullPreview.value = preview;
     boxText.value = src;
+    // 查看全部：用原始正文（带 [标题](url)）建富文本行模型，链接才点得开。
+    // 超长正文（>20000 字，正常消息不会到）不建模型，回落纯文本画布防一次性卡顿。
+    previewLines.value = preview && richText.length <= 20000
+      ? buildFullRichLines(richText, [] as ImMember[])
+      : ([] as ImRichLine[]);
     bodyHeightPx.value = estimateBodyHeightPx(src);
     lastSelectKey = "";
     lastSelectAtMs = 0;
@@ -443,7 +511,9 @@
     } catch (_e) {
       safePx = 0;
     }
-    const h = 8 + 47 + 10 + bodyHeightPx.value + 12 + 44 + 12 + safePx;
+    // 查看全部不显示「长按选择」提示，头部矮一档（标题 22 + 上内距 6）
+    const headPx = fullPreview.value ? 28 : 47;
+    const h = 8 + headPx + 10 + bodyHeightPx.value + 12 + 44 + 12 + safePx;
     return `${h}px`;
   });
 
@@ -511,6 +581,42 @@
     color: #1c1b20;
     background-color: #f6f5fb;
     border-radius: 8px;
+  }
+
+  /* 查看全部画布：与选择画布同底同内距；内容为富文本行，链接段蓝色、点击打开 */
+  .ms-rich {
+    width: 100%;
+    padding: 10px;
+    box-sizing: border-box;
+    background-color: #f6f5fb;
+    border-radius: 8px;
+  }
+
+  .ms-rich__line {
+    width: 100%;
+    display: flex;
+    flex-direction: row;
+    flex-wrap: wrap;
+  }
+
+  .ms-rich__text,
+  .ms-rich__seg {
+    font-size: 15px;
+    line-height: 22px;
+    color: #1c1b20;
+  }
+
+  /* 正文链接段：微信同款链接蓝（与聊天正文 chat-md--link 一致） */
+  .ms-rich__link {
+    font-size: 15px;
+    line-height: 22px;
+    color: #576b95;
+  }
+
+  .ms-rich__code {
+    font-size: 13px;
+    line-height: 20px;
+    color: #22212a;
   }
 
   .ms-btns {

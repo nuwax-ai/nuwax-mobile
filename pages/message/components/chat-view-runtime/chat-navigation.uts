@@ -4,7 +4,8 @@ import { readString } from "../chat-view-model/message-record";
 import { SUCCESS_CODE } from "@/constants/codes.constants";
 import { apiImConvEnsureSpace, apiImConvPins } from "@/servers/im";
 import { ChatSubpageTab } from "@/types/interfaces/chatSubpageTab";
-import { CHAT_TAB_LIBRARY, chatTabDefOf, isChatTabAllowedIn } from "@/utils/im/chatSubpageTabs";
+import { CHAT_TAB_LIBRARY, CHAT_TAB_TASK, chatTabDefOf, isChatTabAllowedIn } from "@/utils/im/chatSubpageTabs";
+import { readCachedTenantConfig, readDefaultIMAgentId } from "@/utils/tenantAgentConfig";
 import { bindChatTabsContext, ChatTabsContext, chatCustomLinks, chatCustomLinksConvId, chatTabPrefs, currentChatTabsContext } from "@/utils/im/chatTabsStore";
 import { CUSTOM_TAB_KEY_PREFIX, customLinkIdOfKey, isCustomLinkTabKey } from "@/utils/im/chatCustomTabs";
 import { apiResCode, apiResData } from "@/utils/apiResponse";
@@ -14,6 +15,7 @@ import { handleExternalLinkInWebview } from "@/utils/system";
 import { openNativeRepoLibraryPage, resolveRepoRequestOrigin } from "@/utils/repoLibraryLink";
 import { getApiBaseUrl } from "@/constants/config";
 import { ImMergeRecordSession, openImMergeRecord } from "@/utils/im/imMergeRecordSession";
+import { canOpenChatTasks } from "@/utils/taskCenterEntry";
 import type { ChatViewRuntime } from "./chat-view-runtime";
 import { t } from "./chat-text";
 
@@ -42,6 +44,16 @@ export class ChatNavigation {
     tab.label = t(labelKey);
     tab.icon = icon;
     return tab;
+  }
+
+  private taskScopedAgentId(): number {
+    if (!this.view.session.isAgentPeerConversation()) return 0;
+    const agentId = this.view.session.taskAgentId();
+    if (agentId <= 0) return 0;
+    const config = readCachedTenantConfig();
+    if (readDefaultIMAgentId(config) == agentId) return 0;
+    if (config != null && config["defaultAgentId"] != null && `${config["defaultAgentId"]}` == `${agentId}`) return 0;
+    return agentId;
   }
 
   /**
@@ -74,7 +86,8 @@ export class ChatNavigation {
       if (def.key == CHAT_TAB_LIBRARY && !this.view.session.showLibraryTab.value) {
         continue;
       }
-      tabs.push(this.makeSubpageTab(def.key, def.labelKey, def.icon));
+      const labelKey = def.key == CHAT_TAB_TASK && this.taskScopedAgentId() > 0 ? "Mobile.TaskCenter.taskAi" : def.labelKey;
+      tabs.push(this.makeSubpageTab(def.key, labelKey, def.icon));
     }
     // 自定义链接：只在「这批链接确实属于本会话」时追加
     if (chatCustomLinksConvId.value == this.view.session.convId.value && chatCustomLinksConvId.value.length > 0) {
@@ -350,7 +363,7 @@ export class ChatNavigation {
       url:
         `/subpackages/pages/im-chat-tabs/im-chat-tabs?convId=${ctx.convId}` +
         `&isGroup=${isGroup}&isAgentP2p=${isAgentP2pFlag}&isSystemConv=${isSystemConvFlag}` +
-        `&canEditLinks=${canEditLinks}&canShowLibrary=${canShowLibrary}`,
+        `&canEditLinks=${canEditLinks}&canShowLibrary=${canShowLibrary}&taskIsAgent=${this.taskScopedAgentId() > 0 ? '1' : '0'}`,
     });
   }
 
@@ -486,6 +499,16 @@ export class ChatNavigation {
    * - files：复用群文件页（翻历史消息聚合附件），入参带标题「文件」。
    */
   private handleSubpageSelect(id: string): void {
+    if (id == CHAT_TAB_TASK) {
+      if (!canOpenChatTasks(this.view.session.isGroupLike.value, this.view.session.isSystemConvLike.value)) return;
+      if (this.view.session.isAgentPeerConversation() && this.view.session.taskAgentId() <= 0) {
+        uni.showToast({ title: t("Mobile.Common.loading"), icon: "none" });
+        return;
+      }
+      const agentId = this.taskScopedAgentId();
+      uni.navigateTo({ url: "/pages/task-center/task-center" + (agentId > 0 ? `?agentId=${agentId}` : "") });
+      return;
+    }
     // ★自定义链接分支必须在最前面：它的 key 带 link: 前缀，落进下面任何一个
     //   id == "xxx" 判断都会静默穿过，表现就是「点了没反应」
     if (isCustomLinkTabKey(id)) {

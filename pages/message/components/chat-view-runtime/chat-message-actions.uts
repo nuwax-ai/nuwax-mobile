@@ -584,7 +584,7 @@ export class ChatMessageActions {
   private readonly KNOWN_CARD_STATES: string[] = ["pending", "done", "stale", "forbidden"];
 
   /** 正在执行的卡片动作 key（防连点；★只存 key：按钮状态由消息 body 驱动，本地另存一份会出现两个真源）。 */
-  private readonly cardBusyKey = ref<string>("");
+  private readonly busyCardIds = ref<string[]>([]);
 
   /**
    * 动作当前状态：state 缺失 ⇒ pending（可点——历史/纯展示卡服务端不回填，最常见，
@@ -613,17 +613,14 @@ export class ChatMessageActions {
     if (actions.length == 0) {
       return actions;
     }
-    let anyClickable = false;
-    for (let i = 0; i < actions.length; i++) {
-      if (this.cardActionClickable(actions[i])) {
-        anyClickable = true;
-        break;
-      }
+    if (msg.cardKind.length > 0 || actions.length < 2) return actions;
+    const first = actions[0];
+    const state = this.cardActionStateOf(first);
+    if (state == "pending" || state == "unknown") return actions;
+    for (let i = 1; i < actions.length; i++) {
+      if (this.cardActionStateOf(actions[i]) != state || actions[i].stateText != first.stateText) return actions;
     }
-    if (anyClickable) {
-      return actions;
-    }
-    return [actions[0]];
+    return [first];
   }
 
   /**
@@ -655,7 +652,7 @@ export class ChatMessageActions {
   cardBtnClass(msg: ImMsgRow, action: ImCardAction): string {
     let cls = "";
     // 执行中（防连点）与不可点同用置灰观感，文字仍是 label（读作"处理中"）
-    if (this.cardBusyKey.value == action.key || this.cardActionClickable(action) != true) {
+    if (this.busyCardIds.value.indexOf(msg.msgId) >= 0 || this.cardActionClickable(action) != true) {
       cls = "chat-card__btn chat-card__btn--disabled";
     } else if (action.style == "primary") {
       cls = "chat-card__btn chat-card__btn--primary";
@@ -671,8 +668,8 @@ export class ChatMessageActions {
     return cls;
   }
 
-  cardBtnTextClass(action: ImCardAction): string {
-    if (this.cardBusyKey.value == action.key || this.cardActionClickable(action) != true) {
+  cardBtnTextClass(msg: ImMsgRow, action: ImCardAction): string {
+    if (this.busyCardIds.value.indexOf(msg.msgId) >= 0 || this.cardActionClickable(action) != true) {
       return "chat-card__btn-text chat-card__btn-text--disabled";
     }
     if (action.style == "primary") {
@@ -689,41 +686,36 @@ export class ChatMessageActions {
    * 变成「已通过/已拒绝」本身就是最好的反馈。
    */
   async handleCardActionTap(msg: ImMsgRow, action: ImCardAction): Promise<void> {
-    if (this.view.gestures.pageTapSwallowed() || this.cardActionClickable(action) != true) {
-      return;
-    }
-    if (this.cardBusyKey.value.length > 0 || this.view.presentation.isConfirmedRow(msg) != true) {
-      return;
-    }
-    this.cardBusyKey.value = action.key;
+    if (this.view.gestures.rowPressFired || this.view.gestures.pageTapSwallowed() || this.multiGuard(msg)) return;
+    if (this.busyCardIds.value.indexOf(msg.msgId) >= 0 || !this.view.presentation.isConfirmedRow(msg) || !this.cardActionClickable(action)) return;
+    const originalActions = msg.cardActions;
+    this.busyCardIds.value = this.busyCardIds.value.concat([msg.msgId]);
     try {
       const res = await apiImMsgRunAction(msg.msgId, this.view.session.convId.value, action.key);
       if (!this.view.session.isChatCurrent()) return;
-      this.cardBusyKey.value = "";
       if (apiResCode(res) != SUCCESS_CODE) {
-        // 真失败（消息没了/不是卡片/网络）：与 PC 失败口径一致，toast 提示
         uni.showToast({ title: t("Mobile.Common.operationFailed"), icon: "none" });
         return;
       }
-      // 200：就地合并新状态到被点按钮，并联动同卡其余 pending 按钮（服务端未给
-      // state 字段时按空串存 ⇒ 判据回落 pending）。★联动的口径与读路径一致：
-      // 服务端回填是按单据状态给整张卡的按钮同一终态文案（单子终态后同意/
-      // 拒绝都显示「已通过该入群申请」），点击瞬间就地模拟同一结果——否则
-      // 「点完同意拒绝还亮着」，用户再点虽被服务端幂等挡住无副作用，但界面该收口。
+      const current = this.view.timeline.findMsgById(msg.msgId);
+      if (current == null || current.cardActions != originalActions) return;
       const dataRaw = apiResData<any>(res);
-      const stateObj = dataRaw != null ? (dataRaw as UTSJSONObject) : null;
-      const newState = stateObj != null ? readString(stateObj, "state") : "";
-      const newText = stateObj != null ? readString(stateObj, "text") : "";
-      const actions = msg.cardActions;
+      const stateObj = dataRaw != null ? dataRaw as UTSJSONObject : null;
+      const statesRaw = stateObj != null ? stateObj["states"] : null;
+      const states = statesRaw != null && typeof statesRaw == "object" ? statesRaw as UTSJSONObject : null;
+      const actions = current.cardActions;
       for (let i = 0; i < actions.length; i++) {
-        if (actions[i].key == action.key || this.cardActionStateOf(actions[i]) == "pending") {
-          actions[i].state = newState;
-          actions[i].stateText = newText;
-        }
+        const clicked = actions[i].key == action.key;
+        const raw = clicked ? stateObj : states != null ? states[actions[i].key] : null;
+        if (!clicked && (raw == null || typeof raw != "object")) continue;
+        const next = raw != null ? raw as UTSJSONObject : null;
+        actions[i].state = next != null ? readString(next, "state") : "";
+        actions[i].stateText = next != null ? readString(next, "text") : "";
       }
     } catch (_error) {
-      this.cardBusyKey.value = "";
-      uni.showToast({ title: t("Mobile.Common.operationFailed"), icon: "none" });
+      if (this.view.session.isChatCurrent()) uni.showToast({ title: t("Mobile.Common.operationFailed"), icon: "none" });
+    } finally {
+      this.busyCardIds.value = this.busyCardIds.value.filter((id: string): boolean => id != msg.msgId);
     }
   }
 

@@ -1,12 +1,19 @@
+// #ifdef APP-ANDROID
+import AppCompatEditText from "androidx.appcompat.widget.AppCompatEditText";
+// #endif
+import { ImQuickCreateRange, buildImQuickCreateDraft } from "@/utils/im/imQuickCreate";
+import { ImCreationEntry, findImCreationEntry, imCreationEntriesFor, imCreationFormUrl } from "@/utils/im/imCreationEntries";
+import { objectI18nParams } from "@/utils/i18nParams";
+import { t as translateFn } from "@/utils/i18n";
 import { computed, nextTick, ref, watch, type ComponentPublicInstance } from "vue";
 import { ImMentionScan, ImMsgRow, MENTION_ALL_TOKEN } from "../chat-view-model/message-types";
 import { olPrefixLen, ulPrefixLen } from "../chat-view-model/message-rich-text";
 import { readString } from "../chat-view-model/message-record";
 import { SUCCESS_CODE } from "@/constants/codes.constants";
 import { IM_CHAT_INPUT_METHOD } from "@/constants/common.constants";
-import { resolveDefaultIMAgentId, resolveDefaultIMAgentName } from "@/utils/tenantAgentConfig";
+import { readCachedTenantConfig, readDefaultIMAgentId, readDefaultIMAgentUserId, resolveDefaultIMAgentId, resolveDefaultIMAgentName } from "@/utils/tenantAgentConfig";
 import { chatTodoComposeOn, consumeGroupTodoCompose } from "@/utils/chatTodoCompose";
-import { apiImEditMsg } from "@/servers/im";
+import { apiImCreateAgentConversation, apiImEditMsg } from "@/servers/im";
 import { chatMuteKindOf, chatMuteRejectText, CHAT_MUTE_ALL, CHAT_MUTE_NONE } from "@/utils/im/chatMuteState";
 import { apiResCode, apiResData, apiResMessage } from "@/utils/apiResponse";
 import { CHAT_DRAFTS_CHANGED, getChatDraft, getChatDraftRevision, setChatDraft } from "@/utils/im/chatDrafts";
@@ -55,6 +62,27 @@ export class ChatComposer {
 
   // ===== 输入坞 =====
   readonly inputText = ref<string>("");
+  readonly quickCreateLabel = ref<string>("");
+  readonly quickCreateRange = ref<ImQuickCreateRange>(new ImQuickCreateRange());
+  private readonly creationAssistantId = ref<number>(readDefaultIMAgentId(readCachedTenantConfig()));
+  private readonly creationAssistantUserId = ref<string>(readDefaultIMAgentUserId(readCachedTenantConfig()));
+  private quickCreatePending = false;
+  launchedBotCreation = false;
+  readonly isCreationAssistant = computed((): boolean => {
+    const session = this.view.session;
+    if (!session.isAgentPeerConversation()) return false;
+    const agentId = session.agentIdFromDetail.value;
+    return agentId > 0 ? agentId == this.creationAssistantId.value
+      : this.creationAssistantUserId.value.length > 0 && session.peerUserIdFromDetail.value == this.creationAssistantUserId.value;
+  });
+  readonly creationEntries = computed((): ImCreationEntry[] => {
+    const session = this.view.session;
+    const system = session.isSystemConvLike.value;
+    const agent = !system && session.isAgentPeerConversation();
+    const ordinary = session.convType.value == 1 && !system && !agent && !session.isSelfP2p.value;
+    return imCreationEntriesFor(session.convType.value == 2, agent, this.isCreationAssistant.value, ordinary);
+  });
+
 
   readonly chatInputPlaceholder = computed<string>((): string => {
     return chatInputPlaceholderFor(this.view.session.titleName.value);
@@ -72,9 +100,14 @@ export class ChatComposer {
   });
 
   watchEmptyComposer(): void {
+    watch(this.plusSlotPx, (_height: number): void => {
+      if (this.panelMode.value == "plus") this.view.keyboard.applyKeyboardHeight(0, "predict");
+    });
     watch(this.inputText, (value: string): void => {
       if (value.trim().length == 0) {
         chatTodoComposeOn.value = false;
+        this.quickCreateLabel.value = "";
+        this.quickCreateRange.value = new ImQuickCreateRange();
       }
     });
   }
@@ -337,7 +370,6 @@ export class ChatComposer {
     if (!isWorkCommercialBlockedSync()) {
       tiles.push(this.makePlusTile("library", "Mobile.Chat.material", "icon-book", "", 2));
     }
-    tiles.push(this.makePlusTile("todo", "Mobile.Discover.todo", "icon-task", "", 1));
     return tiles;
   });
 
@@ -355,7 +387,7 @@ export class ChatComposer {
 
   /** 加号槽总高 px：网格区 + 固定内距 + 底部安全区。 */
   readonly plusSlotPx = computed((): number => {
-    return this.plusPanelBodyPx.value + this.PLUS_PANEL_CHROME_PX + this.view.keyboard.safeBottomPx.value;
+    return this.plusPanelBodyPx.value + Math.ceil(this.creationEntries.value.length / 4) * 80 + this.PLUS_PANEL_CHROME_PX + this.view.keyboard.safeBottomPx.value;
   });
 
   /**
@@ -827,7 +859,188 @@ export class ChatComposer {
     if (this.voiceMode.value) {
       this.voiceMode.value = false;
     }
-    this.setPanel(this.panelMode.value == "plus" ? "" : "plus");
+    const opening = this.panelMode.value != "plus";
+    this.setPanel(opening ? "plus" : "");
+    if (opening) this.refreshCreationAssistant();
+  }
+
+  async refreshCreationAssistant(): Promise<void> {
+    if (this.view.session.convType.value != 1) return;
+    const agentId = await resolveDefaultIMAgentId();
+    if (!this.view.session.isChatCurrent()) return;
+    const config = readCachedTenantConfig();
+    this.creationAssistantId.value = readDefaultIMAgentId(config) == agentId ? agentId : 0;
+    this.creationAssistantUserId.value = this.creationAssistantId.value > 0 ? readDefaultIMAgentUserId(config) : "";
+  }
+
+  async quickCreateGroupToken(): Promise<string> {
+    const agentId = await resolveDefaultIMAgentId();
+    if (!this.view.session.isChatCurrent() || agentId <= 0) return "";
+    const config = readCachedTenantConfig();
+    if (readDefaultIMAgentId(config) != agentId) return "";
+    const uid = readDefaultIMAgentUserId(config);
+    if (uid.length == 0) return "";
+    await this.view.session.loadMembers();
+    if (!this.view.session.isChatCurrent()) return "";
+    const all = this.view.session.members.value;
+    for (let i = 0; i < all.length; i++) {
+      const member = all[i];
+      if (member.userId != uid || member.token.length == 0) continue;
+      const mention = this.scanMentions("@" + member.token + " ");
+      if (!mention.all && mention.ids.length == 1 && mention.ids[0] == uid) return member.token;
+    }
+    return "";
+  }
+
+  mayReplaceQuickCreateDraft(): Promise<boolean> {
+    return new Promise<boolean>((resolve): void => {
+      uni.showModal({
+        title: t("Mobile.ImCreate.replaceDraft"),
+        confirmText: t("Mobile.Common.confirm"),
+        cancelText: t("Mobile.Common.cancel"),
+        success: (res): void => { resolve(res.confirm); },
+        fail: (): void => { resolve(false); },
+      });
+    });
+  }
+
+  handleImCreation(kind: string, mode: string, sample: string): void {
+    if (this.panelMode.value != "plus" || this.view.gestures.pageTapSwallowed() || this.rejectIfMuted()) return;
+    const entries = this.creationEntries.value;
+    if (entries.findIndex((entry: ImCreationEntry): boolean => entry.kind == kind) < 0) return;
+    if (mode == "custom") {
+      const url = imCreationFormUrl(kind, this.view.session.convType.value == 2 ? this.view.session.convId.value : "");
+      if (url.length > 0) {
+        this.setPanel("");
+        this.navigateImCreation(url);
+      }
+      return;
+    }
+    if (mode != "quick") return;
+    if (kind == "bot" && !this.isCreationAssistant.value) {
+      this.openBotCreationChat();
+    } else {
+      this.applyImQuickCreate(kind, sample, true);
+    }
+  }
+
+  navigateImCreation(url: string): void {
+    uni.navigateTo({
+      url,
+      fail: (): void => {
+        if (this.view.session.isChatCurrent()) uni.showToast({ title: t("Mobile.Link.openFailed"), icon: "none" });
+      },
+    });
+  }
+
+  async openBotCreationChat(): Promise<void> {
+    if (this.quickCreatePending) return;
+    this.quickCreatePending = true;
+    try {
+      const agentId = await resolveDefaultIMAgentId();
+      if (!this.view.session.isChatActive() || this.panelMode.value != "plus") return;
+      if (agentId <= 0) {
+        uni.showToast({ title: t("Mobile.Message.openChatFailed"), icon: "none" });
+        return;
+      }
+      const res = await apiImCreateAgentConversation(`${agentId}`, "", true);
+      if (!this.view.session.isChatActive() || this.panelMode.value != "plus") return;
+      const raw = apiResCode(res) == SUCCESS_CODE ? apiResData<any>(res) : null;
+      const data = raw != null ? raw as UTSJSONObject : null;
+      const assistantConvId = data != null ? readString(data, "convId") : "";
+      if (assistantConvId.length == 0) {
+        uni.showToast({ title: t("Mobile.Message.openChatFailed"), icon: "none" });
+        return;
+      }
+      if (assistantConvId == this.view.session.convId.value) {
+        this.quickCreatePending = false;
+        await this.applyImQuickCreate("bot", "", true);
+        return;
+      }
+      const name = data != null ? readString(data, "peerName") : "";
+      const peerId = data != null ? readString(data, "peerUserId") : "";
+      this.setPanel("");
+      this.navigateImCreation("/pages/message/chat?convId=" + encodeURIComponent(assistantConvId)
+        + "&convType=1&peerSubject=2&agentId=" + agentId + "&peerId=" + encodeURIComponent(peerId)
+        + "&name=" + encodeURIComponent(name) + "&imCreate=bot");
+    } catch (_error) {
+      if (this.view.session.isChatActive()) uni.showToast({ title: t("Mobile.Message.openChatFailed"), icon: "none" });
+    } finally {
+      this.quickCreatePending = false;
+    }
+  }
+
+  async applyLaunchedBotCreation(): Promise<void> {
+    await this.refreshCreationAssistant();
+    if (!this.view.session.isChatActive()) return;
+    if (this.isCreationAssistant.value) {
+      await this.applyImQuickCreate("bot", "", false);
+    } else {
+      uni.showToast({ title: t("Mobile.Message.openChatFailed"), icon: "none" });
+    }
+  }
+
+  async applyImQuickCreate(kind: string, sample: string, fromPlus: boolean): Promise<void> {
+    const entry = findImCreationEntry(kind);
+    if (entry == null || this.quickCreatePending || this.rejectIfMuted()) return;
+    if (this.editTarget.value != null || this.quoteTarget.value != null || this.view.attachments.stagedImages.value.length > 0) {
+      uni.showToast({ title: t("Mobile.ImCreate.finishDraft"), icon: "none" });
+      return;
+    }
+    const groupMention = this.view.session.convType.value == 2 && (kind == "vote" || kind == "todo");
+    const groupVote = groupMention && kind == "vote";
+    const before = this.inputText.value;
+    this.quickCreatePending = true;
+    try {
+      const token = groupMention ? await this.quickCreateGroupToken() : "";
+      if (!this.view.session.isChatActive() || (fromPlus && this.panelMode.value != "plus")) return;
+      if (groupMention && (token.length == 0 || (groupVote && this.view.session.titleName.value.trim().length == 0))) {
+        uni.showToast({ title: t("Mobile.ImCreate.assistantUnavailable"), icon: "none" });
+        return;
+      }
+      const lead = sample.length > 0 ? sample : groupVote
+        ? translateFn("Mobile.ImCreate.voteGroupLead", objectI18nParams({ group: this.view.session.titleName.value }), "")
+        : t(entry.leadKey);
+      const draft = buildImQuickCreateDraft(lead, sample.length > 0 ? "" : "xx", token);
+      if (before.trim().length > 0 && before != draft.text && !(await this.mayReplaceQuickCreateDraft())) return;
+      if (!this.view.session.isChatActive() || (fromPlus && this.panelMode.value != "plus") || this.inputText.value != before || this.composerLocked.value
+        || this.editTarget.value != null || this.quoteTarget.value != null || this.view.attachments.stagedImages.value.length > 0) return;
+      this.setPanel("");
+      this.voiceMode.value = false;
+      chatTodoComposeOn.value = false;
+      this.inputText.value = draft.text;
+      this.quickCreateLabel.value = kind == "task" ? "" : t(entry.labelKey);
+      nextTick((): void => {
+        if (!this.view.session.isChatActive() || this.inputText.value != draft.text) return;
+        this.quickCreateRange.value = draft.selection;
+        // #ifdef APP-HARMONY
+        const proxy = this.chatMessageEditorRef.value as ComponentPublicInstance | null;
+        if (proxy != null) {
+          proxy.$callMethod("setTextAndSelectionRange", draft.text, draft.selection.start, draft.selection.end);
+        }
+        // #endif
+        this.view.keyboard.focusChatInput();
+        this.applyAndroidQuickCreateSelection();
+      });
+    } finally {
+      this.quickCreatePending = false;
+    }
+  }
+
+  applyAndroidQuickCreateSelection(): void {
+    // #ifdef APP-ANDROID
+    const range = this.quickCreateRange.value;
+    if (range.start < 0) return;
+    nextTick((): void => {
+      if (this.quickCreateRange.value != range || !this.inputFocused.value) return;
+      const input = uni.getElementById("chat-input-textarea");
+      const host = input != null ? input.getAndroidView() : null;
+      if (host instanceof AppCompatEditText) {
+        const field = host as AppCompatEditText;
+        if (field.length() == this.inputText.value.length) field.setSelection(range.start.toInt(), range.end.toInt());
+      }
+    });
+    // #endif
   }
 
   /**
@@ -1152,6 +1365,7 @@ export class ChatComposer {
    *  同时同步格式横条列表态高亮（手动删改末行前缀时修正）；键盘敲入尾部 @ 时走 @ 键
    *  同款成员选择页（consumeTypedAt 已回退该 @，选中后统一重插 "@token "）。 */
   handleInputTyped(): void {
+    if (this.quickCreateRange.value.start >= 0) this.quickCreateRange.value = new ImQuickCreateRange();
     if (this.panelMode.value == "emoji" || this.panelMode.value == "plus") {
       // #ifdef APP-HARMONY
       // 面板还开着就收到用户键入 = 键盘真的在：鸿蒙 editor 已聚焦时再点输入框只抬 IME、

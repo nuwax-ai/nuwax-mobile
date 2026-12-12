@@ -1,0 +1,138 @@
+import { apiRepoPageBySlug, apiRepoPageMarkdownPreview } from "@/servers/repo";
+import { apiResData, isApiSuccess } from "@/utils/apiResponse";
+
+const REPO_DOC_PATH_PREFIX = "/repo/doc/";
+const MAX_LINKS_PER_MESSAGE = 5;
+const MAX_EXCERPT_LENGTH = 100;
+const SLUG_PATTERN = /^[A-Za-z0-9_-]{4,64}$/;
+const ORIGIN_PATTERN = /^https?:\/\/[^\s/?#@\\]+/i;
+
+export class ImRepoDocPreview {
+  title: string = "";
+  iconFileName: string = "";
+  excerpt: string = "";
+}
+
+export class ImRepoDocLink {
+  raw: string = "";
+  slug: string = "";
+  title: string = "";
+  iconFileName: string = "";
+  excerpt: string = "";
+}
+
+/** 仅收整条都是本站资料链接的消息。保留不同查询参数和锚点指向的原链接。 */
+export function parseImRepoDocLinks(text: string, requestOrigin: string): ImRepoDocLink[] {
+  const empty: ImRepoDocLink[] = [];
+  if (text.indexOf(REPO_DOC_PATH_PREFIX) < 0) return empty;
+  const origin = requestOrigin.toLowerCase();
+  const links: ImRepoDocLink[] = [];
+  const seen = new Set<string>();
+  const parts = text.trim().split(/\s+/);
+  for (let i = 0; i < parts.length; i++) {
+    const raw = parts[i];
+    if (/["'<>\\`\u0000-\u001f\u007f]/.test(raw)) return empty;
+    const site = raw.match(ORIGIN_PATTERN);
+    if (site != null && site[0].toLowerCase() != origin) return empty;
+    const path = raw.substring(site != null ? site[0].length : 0).split(/[?#]/)[0];
+    if (!path.startsWith(REPO_DOC_PATH_PREFIX)) return empty;
+    const slug = path.substring(REPO_DOC_PATH_PREFIX.length);
+    if (!SLUG_PATTERN.test(slug)) return empty;
+    if (seen.has(raw)) continue;
+    if (links.length == MAX_LINKS_PER_MESSAGE) return empty;
+    seen.add(raw);
+    const link = new ImRepoDocLink();
+    link.raw = raw;
+    link.slug = slug;
+    links.push(link);
+  }
+  return links;
+}
+
+function iconFileNameFor(pageType: string, sourceExt: string): string {
+  const type = pageType.toLowerCase();
+  const ext = sourceExt.toLowerCase().replace(/^\./, "");
+  if (type == "folder") return "";
+  if (type == "sheet" || type == "datatable" || /^(xlsx?|csv|tsv)$/.test(ext)) return "doc.xlsx";
+  if (type == "slides" || type == "ppt" || /^(pptx?|key|odp)$/.test(ext)) return "doc.pptx";
+  if (type == "pdf" || ext == "pdf") return "doc.pdf";
+  return "doc.docx";
+}
+
+/** 摘要只渲染纯文本，去掉资源和链接目标，限制对聊天气泡高度的影响。 */
+export function formatImRepoDocExcerpt(markdown: string, title: string): string {
+  const lines = markdown
+    .replace(/<!--[\s\S]*?-->/g, "")
+    .replace(/!\[[^\]]*\]\([^\n)]*\)/g, "")
+    .replace(/\[([^\]\n]+)\]\([^\n)]*\)/g, "$1")
+    .split("\n");
+  const content: string[] = [];
+  let length = 0;
+  for (let i = 0; i < lines.length; i++) {
+    let line = lines[i].trim().replace(/^#{1,6}\s+|^>\s*|^[-*+]\s+|^\d+[.)]\s+/, "");
+    if (line.length == 0 || line == title || /^```|^[\s:|*_=-]+$/.test(line)) continue;
+    line = line.replace(/\*\*|__|~~|`/g, "").replace(/\s+/g, " ").trim();
+    if (line.length == 0 || line == title) continue;
+    length += (content.length > 0 ? 1 : 0) + line.length;
+    content.push(line);
+    if (length >= MAX_EXCERPT_LENGTH) break;
+  }
+  const text = content.join(" ");
+  if (text.length <= MAX_EXCERPT_LENGTH) return text;
+  let end = MAX_EXCERPT_LENGTH - 1;
+  const code = text.charCodeAt(end - 1);
+  if (code >= 0xd800 && code <= 0xdbff) end -= 1;
+  return text.substring(0, end).trim() + "…";
+}
+
+function resultObject(raw: any | null): UTSJSONObject | null {
+  if (raw == null || typeof raw != "object" || Array.isArray(raw)) return null;
+  return raw as UTSJSONObject;
+}
+
+async function fetchImRepoDocPreview(slug: string): Promise<ImRepoDocPreview | null> {
+  const response = await apiRepoPageBySlug(slug, "", true, true);
+  if (!isApiSuccess(response)) return null;
+  const data = resultObject(apiResData<any>(response));
+  if (data == null) return null;
+  const access = resultObject(data["myAccess"]);
+  const viewable = access != null ? access["viewable"] : null;
+  if (typeof viewable != "boolean" || !viewable) return null;
+
+  const rawTitle = data["title"];
+  const title = typeof rawTitle == "string" ? `${rawTitle}`.trim() : "";
+  const rawId = data["id"];
+  const id = rawId != null ? `${rawId}` : "";
+  if (title.length == 0 || !/^[1-9]\d{0,18}$/.test(id)) return null;
+
+  const pageType = data["pageType"] != null ? `${data["pageType"]}` : "";
+  const sourceExt = data["sourceExt"] != null ? `${data["sourceExt"]}` : "";
+  const preview = new ImRepoDocPreview();
+  preview.title = title;
+  preview.iconFileName = iconFileNameFor(pageType, sourceExt);
+  if (pageType.toLowerCase() == "folder") return preview;
+  try {
+    const reply = await apiRepoPageMarkdownPreview(id);
+    const body = isApiSuccess(reply) ? resultObject(apiResData<any>(reply)) : null;
+    const markdown = body != null ? body["markdown"] : null;
+    if (typeof markdown == "string") preview.excerpt = formatImRepoDocExcerpt(`${markdown}`, title);
+  } catch (_error) {
+    // 只读摘要不可用时仍可展示已确认权限的文档标题。
+  }
+  return preview;
+}
+
+// 只合并在途请求；权限以当前会话为准，摘要不写本地缓存。
+const inFlight = new Map<string, Promise<ImRepoDocPreview | null>>();
+
+export function loadImRepoDocPreview(slug: string, sessionStamp: string): Promise<ImRepoDocPreview | null> {
+  const key = sessionStamp + "|" + slug;
+  const pending = inFlight.get(key);
+  if (pending != null) return pending;
+  const request = fetchImRepoDocPreview(slug).catch((_error: any | null): ImRepoDocPreview | null => null);
+  inFlight.set(key, request);
+  request.then((_result: ImRepoDocPreview | null): void => {
+    inFlight.delete(key);
+  });
+  return request;
+}

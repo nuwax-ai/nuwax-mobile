@@ -66,6 +66,37 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("prepares multiple visible co
   expect(build).toHaveBeenCalledTimes(2);
 });
 
+it("shows video loading only when preparation actually requests a remote source", async () => {
+  const s = setup("APP-ANDROID");
+  Object.assign(s.media.view.timeline, { messages: ref([s.row]), chatRowIndices: new Map([[s.row.msgId, 0]]) });
+  s.media.scheduleChatMediaRefresh = vi.fn();
+  let finishLookup!: (path: string) => void;
+  s.lookup.mockImplementationOnce(() => new Promise(resolve => { finishLookup = resolve; }));
+  const fromDisk = s.media.preloadChatVideoRow(s.row.msgId, s.row.videoUrl);
+  expect(s.media.videoLoadingId.value).toBe("");
+  finishLookup("/cache/movie.mp4");
+  await fromDisk;
+  expect(s.row.videoPlayUrl).toBe("/cache/movie.mp4");
+  expect(s.media.videoLoadingId.value).toBe("");
+  expect(s.address).not.toHaveBeenCalled();
+
+  await s.media.preloadChatVideoRow(s.row.msgId, s.row.videoUrl);
+  expect(s.row.videoPlayUrl).toContain("/play/");
+  expect(s.media.videoLoadingId.value).toBe("");
+  expect(s.sign).not.toHaveBeenCalled();
+
+  s.address.mockResolvedValueOnce("");
+  const remote = "/api/f/s3/other.mp4";
+  const finishSigning: Array<(path: string) => void> = [];
+  s.sign.mockImplementationOnce(() => new Promise(resolve => { finishSigning.push(resolve); }));
+  s.row.videoUrl = remote;
+  const fromNetwork = s.media.preloadChatVideoRow(s.row.msgId, remote);
+  await vi.waitFor(() => expect(s.media.videoLoadingId.value).toBe(s.row.msgId));
+  finishSigning[0]("https://example.com/other.mp4?ak=stream");
+  await fromNetwork;
+  expect(s.media.videoLoadingId.value).toBe("");
+});
+
 it("discards a cover completed after chat release", async () => {
   const row = Object.assign(new ImMsgRow(), { msgId: "old", videoUrl: "/api/f/s3/old.mp4" });
   let finish!: (path: string) => void;

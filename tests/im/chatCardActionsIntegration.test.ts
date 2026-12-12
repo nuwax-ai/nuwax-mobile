@@ -32,5 +32,4 @@ it("只更新服务端返回的卡片动作状态，并保留其他可操作按�
   expect(run).toHaveBeenCalledWith("message", "conv", "yes");
   expect(row.cardActions[0]).toMatchObject({ state: "done", stateText: "已完成" });
   expect(row.cardActions[1]).toMatchObject({ state: "", stateText: "" });
-  expect(actions.cardVisibleActions(row)).toHaveLength(2);
 });

@@ -82,7 +82,7 @@ function recoveryHarness(initialIndex: string | null, initialFiles: Record<strin
     readFileSync: (path: string) => storage.get(path) ?? "",
     writeFileSync: (path: string, value: string) => storage.set(path, value),
     renameSync: (from: string, to: string) => { storage.set(to, storage.get(from)!); storage.delete(from); },
-    readdirSync: () => [...files.keys(), ...storage.keys()].filter((path) => path.startsWith(dir)).map((path) => path.slice(dir.length)),
+    readdirSync: (_dir: string) => [...files.keys(), ...storage.keys()].filter((path) => path.startsWith(dir)).map((path) => path.slice(dir.length)),
     statSync: (path: string) => { if (!files.has(path)) throw new Error("missing"); return [{ stats: { size: files.get(path) } }]; },
     unlinkSync: (path: string) => { if (!files.delete(path)) throw new Error("missing"); },
     stat: ({ path, success, fail }: any) => files.has(path) ? success({ stats: [{ stats: { size: files.get(path) } }] }) : fail({}),
@@ -98,6 +98,24 @@ function recoveryHarness(initialIndex: string | null, initialFiles: Record<strin
   }, platform);
   return { dir, indexPath, files, storage, fs, open };
 }
+
+it("creates a missing iOS cache directory when accessSync returns silently", async () => {
+  const h = recoveryHarness(null, {}, () => "session", LocalMediaEntry, "APP-IOS");
+  let created = false;
+  h.fs.accessSync = () => {};
+  h.fs.mkdirSync = () => { created = true; };
+  const listEntries = h.fs.readdirSync;
+  h.fs.readdirSync = (dir: string) => {
+    if (dir === "/data") return created ? ["nuwax-media"] : [];
+    if (!created) throw new Error("Missing cache directory");
+    return listEntries(dir);
+  };
+  const api = h.open();
+  const url = "/api/f/s3/b/first.jpg?w=448";
+  const local = await api.resolveLocalMediaFile(url, "image", "chat", async () => "/tmp/source");
+  expect(local).toMatch(/^\/data\/nuwax-media\//);
+  expect(h.open().getLocalMediaSummary().totalCount).toBe(1);
+});
 
 it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("reuses cached images after restart and recovers a missing file on %s", async (platform) => {
   const h = recoveryHarness(null, {}, () => "session", LocalMediaEntry, platform);

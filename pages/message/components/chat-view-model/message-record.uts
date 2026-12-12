@@ -2,6 +2,7 @@ import { ImMergeItem, ImMergeMedia } from "@/types/interfaces/imMergeItem";
 import { ImAgentStatusItem, aggregateAgentStatus, mergeAgentStatusItems, parseAgentStatusDetail } from "@/utils/im/imAgentStatus";
 import { classifyKind, isValidKind } from "@/utils/imChatAttachments";
 import { formatMeetingId } from "@/utils/meeting/meetingLink";
+import { parseImMessageCard } from "@/utils/im/imMessageCard";
 import { applyChatRichText } from "./message-rich-text";
 import { ImCardAction, ImCardField, ImMember, ImMergePreview, ImMsgAtt, ImMsgRow, ImReaction } from "./message-types";
 
@@ -179,52 +180,29 @@ export function decodeMessageRecord(
       row.videoFileName = readString(body, "fileName");
       row.videoSize = readNumber(body, "size", 0);
     } else if (row.msgType == "card") {
-      // 互动卡片：title 必填（服务端结构化校验），缺失即数据坏——回落 digest 系统行，
-      // 不渲染残卡（渲染一张没标题的卡比降级更糟）。actions 逐项过滤：缺 key 或缺
-      // label 的按钮丢弃（点了必然 IM_10404 / 空白按钮），不让一条坏动作打挂整张卡。
-      row.cardTitle = readString(body, "title");
-      const desc = readString(body, "desc");
-      row.cardDesc = desc.length > 0 ? desc : readString(body, "subtitle");
-      const fieldsRaw = body["fields"];
-      if (fieldsRaw != null) {
-        const fields = fieldsRaw as UTSJSONObject[];
-        for (let i = 0; i < fields.length; i++) {
-          const label = readString(fields[i], "label");
-          const value = readString(fields[i], "value");
-          if (label.length > 0 || value.length > 0) {
-            const f = new ImCardField();
-            f.label = label;
-            f.value = value;
-            row.cardFields.push(f);
-          }
+      const parsed = parseImMessageCard(body);
+      if (parsed != null) {
+        row.cardKind = parsed.kind;
+        row.cardTitle = parsed.title;
+        row.cardDesc = parsed.desc;
+        row.cardActionUrl = parsed.actionUrl;
+        for (let i = 0; i < parsed.fields.length; i++) {
+          const field = new ImCardField();
+          field.label = parsed.fields[i].label;
+          field.value = parsed.fields[i].value;
+          row.cardFields.push(field);
+        }
+        for (let i = 0; i < parsed.actions.length; i++) {
+          const action = new ImCardAction();
+          action.key = parsed.actions[i].key;
+          action.label = parsed.actions[i].label;
+          action.style = parsed.actions[i].style;
+          action.state = parsed.actions[i].state;
+          action.stateText = parsed.actions[i].stateText;
+          row.cardActions.push(action);
         }
       }
-      const actionsRaw = body["actions"];
-      if (actionsRaw != null) {
-        const actions = actionsRaw as UTSJSONObject[];
-        for (let i = 0; i < actions.length; i++) {
-          const key = readString(actions[i], "key");
-          const label = readString(actions[i], "label");
-          if (key.length == 0 || label.length == 0) {
-            continue;
-          }
-          const a = new ImCardAction();
-          a.key = key;
-          a.label = label;
-          a.style = readString(actions[i], "style");
-          // state 整个对象可缺失（历史消息/纯展示卡服务端不回填）⇒ 按 pending（可点）
-          const stateRaw = actions[i]["state"];
-          if (stateRaw != null) {
-            const stateObj = stateRaw as UTSJSONObject;
-            a.state = readString(stateObj, "state");
-            a.stateText = readString(stateObj, "text");
-          }
-          row.cardActions.push(a);
-        }
-      }
-      // 跳转链接：展示卡（无 actions）靠它落「查看详情」；交互卡也可同时携带
-      row.cardActionUrl = readString(body, "actionUrl");
-      if (readString(body, "kind") == "todo") {
+      if (parsed != null && parsed.kind == "todo") {
         row.cardTodo = true;
         row.cardTodoStatus = readString(body, "status");
         row.cardTodoDue = readString(body, "due");

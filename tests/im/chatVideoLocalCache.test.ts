@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { loadUtsClass } from "./runtimeHarness";
+import { ImMsgRow } from "../../pages/message/components/chat-view-model/message-types.uts";
 
 const ref = <T>(value: T) => ({ value });
 
@@ -40,6 +41,86 @@ function setup(platform: string) {
     finish: (path = "/tmp/video") => { callbacks.success({ statusCode: 200, tempFilePath: path }); callbacks.complete(); },
     switchAccount: () => { stamp = "account-b"; } };
 }
+
+it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("prepares multiple visible covers serially during pressure on %s", async (platform) => {
+  const rows = ["one", "two"].map((id) => Object.assign(new ImMsgRow(), { msgId: id, videoUrl: `/api/f/s3/${id}.mp4` }));
+  const pending: Array<(path: string) => void> = [];
+  const build = vi.fn((_source: string, callback: (path: string) => void) => { pending.push(callback); });
+  const Media = loadUtsClass("pages/message/components/chat-view-runtime/chat-media.uts", "ChatMedia", {
+    ref, ChatAudioPlayback: class {}, ChatThumbnailCache: class {}, IMAGE_CHAT_WIDTH: 448, IMAGE_AVATAR_WIDTH: 192,
+    chatVideoFullscreen: ref(false), createImWorkSampler: () => () => {},
+    getImSessionStamp: () => "session", getApiBaseUrl: () => "https://example.com",
+    lookupLocalMediaFile: async () => "/cache/video.mp4", resolveLocalMediaFile: async (_url: string, _kind: string, _conv: string, fetch: () => Promise<string>) => await fetch(),
+    buildVideoCover: build, deleteVideoCover: vi.fn(), isAuthProtectedFileUrl: () => true,
+  }, platform);
+  const media = new Media({ session: { convId: ref("g"), isChatCurrent: () => true, isChatActive: () => true },
+    timeline: { messages: ref(rows), chatRenderWindow: ref({ start: 0, end: 2 }), chatScrolling: ref(false),
+      chatRenderProtected: ref(true), historyDiagnostics: { listInstance: "test" } } });
+  media.scheduleChatMediaRefresh = vi.fn();
+  media.refreshVideoCovers();
+  await vi.waitFor(() => expect(build).toHaveBeenCalledTimes(1));
+  pending.shift()!("/tmp/cover-two.jpg");
+  await vi.waitFor(() => expect(build).toHaveBeenCalledTimes(2));
+  expect(rows[1].videoCoverUrl).toBe("/tmp/cover-two.jpg");
+  pending.shift()!("/tmp/cover-one.jpg");
+  await vi.waitFor(() => expect(rows[0].videoCoverUrl).toBe("/tmp/cover-one.jpg"));
+  expect(build).toHaveBeenCalledTimes(2);
+  rows[0].videoCoverUrl = "";
+  media.refreshVideoCovers();
+  expect(rows[0].videoCoverUrl).toBe("/tmp/cover-one.jpg");
+  expect(build).toHaveBeenCalledTimes(2);
+});
+
+it("discards a cover completed after chat release", async () => {
+  const row = Object.assign(new ImMsgRow(), { msgId: "old", videoUrl: "/api/f/s3/old.mp4" });
+  let finish!: (path: string) => void;
+  const remove = vi.fn();
+  const Media = loadUtsClass("pages/message/components/chat-view-runtime/chat-media.uts", "ChatMedia", {
+    ref, ChatAudioPlayback: class {}, IMAGE_CHAT_WIDTH: 448, IMAGE_AVATAR_WIDTH: 192,
+    chatVideoFullscreen: ref(false), createImWorkSampler: () => () => {},
+    getImSessionStamp: () => "session", getApiBaseUrl: () => "https://example.com",
+    lookupLocalMediaFile: async () => "/cache/video.mp4", resolveLocalMediaFile: async (_url: string, _kind: string, _conv: string, fetch: () => Promise<string>) => await fetch(),
+    buildVideoCover: (_source: string, callback: (path: string) => void) => { finish = callback; },
+    deleteVideoCover: remove, releaseDisplayImageUrl: vi.fn(), isAuthProtectedFileUrl: () => true,
+  }, "APP-ANDROID");
+  const media = new Media({ session: { convId: ref("g"), isChatCurrent: () => true, isChatActive: () => true },
+    timeline: { messages: ref([row]), chatRenderWindow: ref({ start: 0, end: 1 }), chatScrolling: ref(false),
+      historyDiagnostics: { listInstance: "test" } } });
+  media.scheduleChatMediaRefresh = vi.fn();
+  media.refreshVideoCovers();
+  await vi.waitFor(() => expect(finish).toBeTypeOf("function"));
+  media.releaseChatVideos();
+  finish("/tmp/old-cover.jpg");
+  await vi.waitFor(() => expect(remove).toHaveBeenCalledWith("/tmp/old-cover.jpg"));
+  expect(row.videoCoverUrl).toBe("");
+});
+
+it("does not download a remote Harmony video solely to obtain its cover", async () => {
+  const s = setup("APP-HARMONY");
+  s.media.view.session.isChatActive = () => true;
+  expect(await s.media.resolveVideoCoverSource("/api/f/s3/unwatched.mp4"))
+    .toBe("https://example.com/api/f/s3/unwatched.mp4?ak=stream");
+  expect(s.downloadFile).not.toHaveBeenCalled();
+  expect(s.sign).toHaveBeenCalledOnce();
+});
+
+it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("does not strip an unknown protected URL query when preparing a cover on %s", async (platform) => {
+  const s = setup(platform);
+  s.media.view.session.isChatActive = () => true;
+  // The shared cache identity rejects unknown queries, even for our own host.
+  s.media.resolveChatVideo = vi.fn();
+  s.media.view.session.isChatCurrent = () => true;
+  s.lookup.mockResolvedValue("");
+  const Media = loadUtsClass("pages/message/components/chat-view-runtime/chat-media.uts", "ChatMedia", {
+    ref, ChatAudioPlayback: class {}, ChatThumbnailCache: class {}, IMAGE_CHAT_WIDTH: 448, IMAGE_AVATAR_WIDTH: 192,
+    chatVideoFullscreen: ref(false), createImWorkSampler: () => () => {}, lookupLocalMediaFile: s.lookup,
+    isAuthProtectedFileUrl: () => true, localMediaResourceKey: () => "", getApiBaseUrl: () => "https://example.com",
+  }, platform);
+  const media = new Media({ session: { convId: ref("g") }, timeline: { historyDiagnostics: { listInstance: "test" } } });
+  media.resolveChatVideo = s.media.resolveChatVideo;
+  expect(await media.resolveVideoCoverSource("/api/f/s3/video.mp4?sk=unknown")).toBe("");
+  expect(media.resolveChatVideo).not.toHaveBeenCalled();
+});
 
 it("previews one visible Android history video and replaces it after leaving the window", async () => {
   const s = setup("APP-ANDROID");
@@ -124,6 +205,8 @@ describe.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("video cache on %s", (p
     expect(s.downloadFile.mock.calls[0][0].header).toEqual({});
     expect(s.resolve).toHaveBeenCalledWith(s.row.videoUrl, "video", "conv", expect.any(Function));
     s.finish();
+    await vi.waitFor(() => expect(s.downloadFile).toHaveBeenCalledTimes(2));
+    s.finish("/tmp/second-video");
     await vi.waitFor(() => expect(s.media.chatVideoCacheBusy).toBe(false));
   });
 

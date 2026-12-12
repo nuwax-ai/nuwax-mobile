@@ -61,6 +61,24 @@ it("caches a file larger than the former per-file limit", async () => {
   expect(await h.open().lookupLocalMediaFile("/api/f/s3/b/large.mp4", "video", "g")).toBe(path);
 });
 
+it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("keeps the video cover separate from video bytes on %s", async (platform) => {
+  const h = recoveryHarness(null, {}, () => "session", LocalMediaEntry, platform);
+  h.files.set("/tmp/cover.jpg", 256);
+  const api = h.open();
+  const url = "/api/f/s3/b/video.mp4?ak=old";
+  const video = await api.resolveLocalMediaFile(url, "video", "g", async () => "/tmp/source");
+  const cover = await api.resolveLocalMediaFile(url, "video", "g", async () => "/tmp/cover.jpg", "video-cover-v1");
+  expect(video).not.toBe(cover);
+  expect(cover).toMatch(/\.jpg$/);
+  const restarted = h.open();
+  expect(await restarted.lookupLocalMediaFile("/api/f/s3/b/video.mp4?ak=new", "video", "g")).toBe(video);
+  expect(await restarted.lookupLocalMediaFile("/api/f/s3/b/video.mp4?ak=new", "video", "g", "video-cover-v1")).toBe(cover);
+  expect(await restarted.lookupLocalMediaFile("/api/f/s3/b/video.mp4?sk=unknown", "video", "g", "video-cover-v1")).toBe("");
+  restarted.invalidateLocalMediaFile(url, "video-cover-v1");
+  expect(await restarted.lookupLocalMediaFile(url, "video", "g")).toBe(video);
+  expect(await restarted.lookupLocalMediaFile(url, "video", "g", "video-cover-v1")).toBe("");
+});
+
 function latestEntries(storage: Map<string, string>, dir: string) {
   const slots = [storage.get(dir + "index-v2-a.json"), storage.get(dir + "index-v2-b.json")]
     .filter((raw): raw is string => raw != null).map((raw) => JSON.parse(raw));

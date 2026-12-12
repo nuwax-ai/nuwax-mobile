@@ -254,6 +254,139 @@ def clean():
     print('ios-extension.json 的节点保留，下次准备时脚本会自动校验。')
 
 
+LIVE_ACTIVITY_DIR = ROOT / 'nativeResources/ios/voice-note-live-activity'
+LIVE_ACTIVITY_ATTRIBUTES = (
+    ROOT / 'uni_modules/nuwax-stream-pcm-player/utssdk/app-ios/VoiceNoteActivityAttributes.swift'
+)
+WIDGET_BUILD_DIR = ROOT / 'out/voice-note-live-activity-build'
+
+
+def run_build_command(command, what):
+    print('[voice-note] %s：%s' % (what, ' '.join(command)))
+    result = subprocess.run(command, cwd=ROOT)
+    if result.returncode != 0:
+        fail('%s失败（exit=%s）。' % (what, result.returncode))
+
+
+def build_widget_appex(distribution, profile):
+    """只编译 Live Activity Widget Extension，生成独立的 .appex。
+
+    不走完整 iOS 宿主工程：不需要 HBuilderX 导出页面资源，也不需要 CocoaPods
+    （Widget 只依赖系统 WidgetKit / ActivityKit / SwiftUI）。原来的本地打包链路
+    仍由 package-ios.sh / prepare-ios.py 负责，不受影响。
+    """
+    if shutil.which('xcodegen') is None:
+        fail('缺少 xcodegen，无法单独编译 Live Activity 扩展。')
+    xcodebuild = shutil.which('xcodebuild')
+    if xcodebuild is None:
+        fail('缺少 xcodebuild，无法编译 Live Activity 扩展；请安装完整 Xcode。')
+    version = subprocess.run([xcodebuild, '-version'], capture_output=True, text=True)
+    if version.returncode != 0:
+        developer_dir = subprocess.run(['xcode-select', '-p'], capture_output=True, text=True).stdout.strip()
+        fail(
+            'xcodebuild 不可用：需要完整安装 Xcode（当前 Developer 目录：%s）。\n'
+            '安装 Xcode 后执行：sudo xcode-select -s /Applications/Xcode.app/Contents/Developer\n'
+            '或从其他已装 Xcode 的机器导出签名后的 VoiceNoteLiveActivity.appex，'
+            '再用 --appex 传入。' % (developer_dir or '未知')
+        )
+    if not (LIVE_ACTIVITY_DIR / 'VoiceNoteActivityWidget.swift').is_file():
+        fail('找不到 Live Activity Widget 源码：%s' % LIVE_ACTIVITY_DIR)
+    if not LIVE_ACTIVITY_ATTRIBUTES.is_file():
+        fail('找不到 Live Activity 共享属性源码：%s' % LIVE_ACTIVITY_ATTRIBUTES)
+    info_plist = LIVE_ACTIVITY_DIR / 'Info.plist'
+    if not info_plist.is_file():
+        fail('找不到 Live Activity Info.plist：%s' % info_plist)
+    if not profile.is_file():
+        fail('找不到 Live Activity 描述文件：%s' % profile)
+
+    profile_data = decode_profile(profile)
+    teams = profile_data.get('TeamIdentifier') or []
+    team = teams[0] if teams else ''
+    profile_uuid = str(profile_data.get('UUID', '')).strip()
+    if not team or not profile_uuid:
+        fail('Live Activity 描述文件缺少 TeamIdentifier / UUID：%s' % profile)
+
+    version_name, version_code = manifest_version()
+    configuration = 'Release' if distribution else 'Debug'
+    identity = 'Apple Distribution' if distribution else 'Apple Development'
+
+    print('[voice-note] 未找到可用的 iOS 扩展产物，开始单独编译 Live Activity%s。'
+          % ('（Release）' if distribution else '（Debug）'))
+    if WIDGET_BUILD_DIR.is_dir():
+        shutil.rmtree(WIDGET_BUILD_DIR)
+    WIDGET_BUILD_DIR.mkdir(parents=True, exist_ok=True)
+
+    spec = {
+        'name': 'VoiceNoteLiveActivity',
+        'options': {
+            'bundleIdPrefix': 'com.nuwax.app',
+            'deploymentTarget': {'iOS': '16.2'},
+        },
+        'targets': {
+            'VoiceNoteLiveActivity': {
+                'type': 'app-extension',
+                'platform': 'iOS',
+                'sources': [
+                    {'path': str(LIVE_ACTIVITY_DIR), 'excludes': ['Info.plist']},
+                    str(LIVE_ACTIVITY_ATTRIBUTES),
+                ],
+                'settings': {
+                    'base': {
+                        'PRODUCT_BUNDLE_IDENTIFIER': BUNDLE_ID,
+                        'PRODUCT_NAME': 'VoiceNoteLiveActivity',
+                        'INFOPLIST_FILE': str(info_plist),
+                        'INFOPLIST_OUTPUT_FORMAT': 'binary',
+                        'GENERATE_INFOPLIST_FILE': 'NO',
+                        'IPHONEOS_DEPLOYMENT_TARGET': '16.2',
+                        'SWIFT_VERSION': '5.0',
+                        'APPLICATION_EXTENSION_API_ONLY': 'YES',
+                        'SKIP_INSTALL': 'YES',
+                        'TARGETED_DEVICE_FAMILY': '1',
+                        'MARKETING_VERSION': version_name,
+                        'CURRENT_PROJECT_VERSION': version_code,
+                        'DEVELOPMENT_TEAM': team,
+                        'CODE_SIGN_STYLE': 'Manual',
+                        'CODE_SIGN_IDENTITY': identity,
+                        'PROVISIONING_PROFILE_SPECIFIER': profile_uuid,
+                    },
+                },
+            },
+        },
+    }
+    spec_path = WIDGET_BUILD_DIR / 'project.json'
+    spec_path.write_text(json.dumps(spec, indent=2) + '\n')
+    project_path = WIDGET_BUILD_DIR / 'VoiceNoteLiveActivity.xcodeproj'
+    derived = WIDGET_BUILD_DIR / 'DerivedData'
+    run_build_command(
+        ['xcodegen', 'generate', '--spec', str(spec_path), '--project', str(WIDGET_BUILD_DIR)],
+        '生成 Live Activity 工程',
+    )
+    run_build_command(
+        [
+            'xcodebuild',
+            '-project', str(project_path),
+            '-target', 'VoiceNoteLiveActivity',
+            '-configuration', configuration,
+            '-sdk', 'iphoneos',
+            '-derivedDataPath', str(derived),
+            '-allowProvisioningUpdates',
+            'CODE_SIGN_IDENTITY=' + identity,
+            'build',
+        ],
+        '编译 Live Activity 扩展',
+    )
+    appex = derived / 'Build/Products' / (configuration + '-iphoneos') / APPEX_NAME
+    if not appex.is_dir():
+        fail('xcodebuild 已完成，但没有找到扩展产物：%s' % appex)
+    print('[voice-note] 已生成 Live Activity 扩展：%s' % appex)
+    return appex
+
+
+def release_appex():
+    found = next((p for p in RELEASE_APPEX_CANDIDATES if p.is_dir()), None)
+    return found if found is not None else resolve_appex(RELEASE_APPEX_CANDIDATES[0])
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--appex', type=Path, default=None,
@@ -266,6 +399,8 @@ def main():
                         help='上架模式下仍允许 Debug 产物（仅排查用，不建议真正发行）')
     parser.add_argument('--retag-version', action='store_true',
                         help='把扩展版本改成 manifest.json 的版本并重签（发版改版本号后无需重新编译 widget）')
+    parser.add_argument('--no-auto-build', action='store_true',
+                        help='缺少 iOS 扩展产物时不自动构建宿主，直接报错')
     parser.add_argument('--check', action='store_true', help='只校验，不复制、不修改 ios-extension.json')
     parser.add_argument('--clean', action='store_true', help='删除已 stage 到项目里的 appex 与描述文件')
     args = parser.parse_args()
@@ -278,9 +413,7 @@ def main():
         if args.appex:
             appex = resolve_appex(args.appex)
         else:
-            appex = next((p for p in RELEASE_APPEX_CANDIDATES if p.is_dir()), None)
-            if appex is None:
-                appex = resolve_appex(RELEASE_APPEX_CANDIDATES[0])
+            appex = release_appex()
         profile = Path(args.profile).expanduser() if args.profile else SIGNING_HOME / 'ios-app' / DIST_PROFILE_NAME
         if not appex.is_dir() and args.allow_debug_appex and args.appex is None:
             appex = resolve_appex(DEBUG_APPEX)
@@ -292,6 +425,23 @@ def main():
 
     if not profile.is_file():
         fail('找不到扩展描述文件：%s\n签名材料统一放在 %s 下，不要提交到仓库。' % (profile, SIGNING_HOME / 'ios-app'))
+
+    # 默认路径缺失时，只单独编译 Widget 扩展（显式 --appex / --check / --no-auto-build 除外）。
+    if not appex.is_dir() and args.appex is None and not args.check and not args.no_auto_build \
+            and not (args.distribution and args.allow_debug_appex):
+        appex = build_widget_appex(args.distribution, profile)
+
+    # 先确认 appex 存在，再进入 retag（retag 会读 Info.plist，缺失时只会抛原始 traceback）。
+    if not appex.is_dir():
+        if args.distribution:
+            fail(
+                '找不到 Release 扩展：%s\n'
+                '上架件需要先出一次正式 iOS 宿主产物：\n'
+                '  make app-resource\n'
+                '  NUWAX_IOS_FORMAL=1 bash scripts/packaging/ios/package-ios.sh\n'
+                '或显式传 --appex <VoiceNoteLiveActivity.appex 路径>。' % appex
+            )
+        fail('找不到 Debug 扩展：%s\n先出一次本地包（make base-ios-device），或显式传 --appex。' % appex)
 
     if args.retag_version:
         retag_appex(appex, profile)

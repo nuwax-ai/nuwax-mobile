@@ -13,14 +13,20 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("reuses playback ranges and p
   const dir = fs.mkdtempSync(join(tmpdir(), "im-video-range-"));
   const video = Buffer.alloc(48000);
   for (let i = 0; i < video.length; i++) video[i] = (i * 7 + 11) % 251;
+  const secondVideo = Buffer.from(video).reverse();
   const requested: Array<[number, number]> = [];
+  let secondRequests = 0;
   const origin = httpServer((req, res) => {
-    if (req.url === "/signed") { res.writeHead(302, { Location: "/movie" }).end(); return; }
+    if (req.url === "/signed" || req.url === "/signed2") {
+      res.writeHead(302, { Location: req.url === "/signed" ? "/movie" : "/movie2" }).end(); return;
+    }
     const range = req.headers.range?.match(/^bytes=(\d+)-(\d+)$/);
     if (!range) { res.writeHead(400).end(); return; }
     const start = Number(range[1]), end = Number(range[2]);
-    requested.push([start, end]);
-    res.writeHead(206, { "Content-Range": `bytes ${start}-${end}/${video.length}` }).end(video.subarray(start, end + 1));
+    const source = req.url === "/movie2" ? secondVideo : video;
+    if (source === video) requested.push([start, end]);
+    else secondRequests++;
+    res.writeHead(206, { "Content-Range": `bytes ${start}-${end}/${video.length}` }).end(source.subarray(start, end + 1));
   });
   await new Promise<void>(done => origin.listen(0, "127.0.0.1", done));
   const port = (origin.address() as { port: number }).port;
@@ -62,7 +68,9 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("reuses playback ranges and p
     accessSync: (path: string) => { if (platform !== "APP-IOS") fs.accessSync(path); }, mkdirSync: (p: string) => fs.mkdirSync(p, { recursive: true }),
     readdirSync: fs.readdirSync, statSync: stats, unlinkSync: fs.unlinkSync,
     stat({ path, success, fail }: any) { try { success({ stats: stats(path) }); } catch { fail(); } },
-    copyFile({ srcPath, destPath, success }: any) { fs.copyFileSync(srcPath, destPath); success(); },
+    copyFile({ srcPath, destPath, success, fail }: any) {
+      fs.copyFile(srcPath, destPath, error => error ? fail(error) : success());
+    },
     writeFileSync(p: string, data: ArrayBuffer | string) { fs.writeFileSync(p, typeof data === "string" ? data : Buffer.from(data)); },
     readFileSync(p: string, encoding: string | null) {
       if (encoding) return fs.readFileSync(p, "utf8");
@@ -74,7 +82,7 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("reuses playback ranges and p
   const state = { uni, getImSessionStamp: () => account, getCachedMyInfo: () => ({ userId: account }),
     getApiBaseUrl: () => host, localMediaResourceKey, LocalMediaEntry, LocalMediaIndex, LocalMediaSummary,
     mediaEntryUses, mediaUseMatches, summarizeLocalMedia, recordDiagnosticMeasurements() {}, setTimeout: () => 0 };
-  const sign = vi.fn(async () => host + "/signed");
+  const sign = vi.fn(async (url: string) => host + (url.includes("movie2") ? "/signed2" : "/signed"));
   function open() {
     const cache = loadUtsClass("utils/im/localMediaCache.uts",
       "({ resolveLocalMediaFile, invalidateLocalMediaFile, lookupLocalMediaFile, clearLocalMedia })", state, platform);
@@ -85,19 +93,26 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("reuses playback ranges and p
   }
   const key = "/api/f/s3/movie.mp4", picture = "/api/f/s3/photo.jpg";
   const address = (session: ReturnType<typeof open>, cover = false) => session.server.address(key, key + "?ak=rotated", "conversation", cover);
-  async function read(url: string, start: number, end: number) {
+  async function read(url: string, start: number, end: number, expected = video) {
     const res = await fetch(url, { headers: { Range: `bytes=${start}-${end}` } });
     expect(res.status).toBe(206);
     expect(res.headers.get("Content-Range")).toBe(`bytes ${start}-${end}/${video.length}`);
-    expect(Buffer.from(await res.arrayBuffer()).equals(video.subarray(start, end + 1))).toBe(true);
+    expect(Buffer.from(await res.arrayBuffer()).equals(expected.subarray(start, end + 1))).toBe(true);
   }
+  const secondKey = "/api/f/s3/movie2.mp4";
   let session = open();
   try {
     fs.writeFileSync(join(dir, "picture"), "test-image");
-    const image = await session.cache.resolveLocalMediaFile(picture, "image", "conversation", async () => join(dir, "picture"));
     const cover = await address(session, true);
     expect(requested).toEqual([]);
-    await read(cover, 0, 100);
+    const second = await session.server.address(secondKey, secondKey, "conversation", false);
+    const [image] = await Promise.all([
+      session.cache.resolveLocalMediaFile(picture, "image", "conversation", async () => join(dir, "picture")),
+      read(cover, 0, 100),
+      read(second, 0, 6000, secondVideo),
+    ]);
+    expect(fs.readFileSync(image, "utf8")).toBe("test-image");
+    const secondBeforeRestart = secondRequests;
     const initial = requested.slice();
     const middle = await fetch(cover, { headers: { Range: "bytes=24500-24599" } });
     await expect(middle.arrayBuffer()).rejects.toThrow();
@@ -117,6 +132,8 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("reuses playback ranges and p
     session = open();
     const replay = await address(session);
     sign.mockClear();
+    await read(await session.server.address(secondKey, secondKey, "conversation", false), 0, 6000, secondVideo);
+    expect(secondRequests).toBe(secondBeforeRestart);
     await read(replay, 3500, 6200);
     await read(replay, 42100, 47999);
     expect(requested).toEqual(first);

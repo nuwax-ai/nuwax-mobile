@@ -273,6 +273,13 @@ it("keeps image loading animation ticks out of the chat page render", () => {
   expect(chat).not.toContain("imgSpinDeg");
 });
 
+it("cancels the active voice drag when a long-press message menu opens", () => {
+  const openMenu = body(messageList, "openRowMenu");
+  expect(openMenu).toContain("endPartnerVoiceDrag(-1, -1, voiceDragToken)");
+  expect(openMenu).toContain("voiceDragToken = 0");
+  expect(openMenu.indexOf("endPartnerVoiceDrag(-1, -1, voiceDragToken)")).toBeLessThan(openMenu.indexOf("measureRow"));
+});
+
 it("loads an older page after one downward pull starting at the message boundary", () => {
   const load = vi.fn();
   const Gestures = loadUtsClass("pages/message/components/chat-view-runtime/chat-gestures.uts", "ChatGestures", {

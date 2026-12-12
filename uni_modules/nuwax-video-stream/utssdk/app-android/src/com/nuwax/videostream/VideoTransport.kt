@@ -79,8 +79,10 @@ object VideoTransport {
                 val deadline = deadlines.schedule({ end(id) }, 30, TimeUnit.SECONDS)
                 val ok = try {
                     val socket = clients[id] ?: throw IllegalStateException()
-                    val bytes = ByteArray(data.remaining())
-                    data.duplicate().get(bytes)
+                    val content = data.duplicate()
+                    content.rewind()
+                    val bytes = ByteArray(content.remaining())
+                    content.get(bytes)
                     socket.getOutputStream().write(bytes)
                     true
                 } catch (_: Exception) { end(id); false }

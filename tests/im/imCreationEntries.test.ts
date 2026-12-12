@@ -6,8 +6,8 @@ it("为云助理、普通群、私聊和智能体配置各自的创建入口", (
     imCreationEntriesFor(...context).map((entry) => entry.kind);
   expect(kinds(false, true, true, false)).toEqual(["vote", "task", "lightApp", "todo", "schedule", "bot"]);
   expect(kinds(true, false, false, false)).toEqual(["vote", "todo"]);
-  expect(kinds(false, false, false, true)).toEqual(["bot"]);
-  expect(kinds(false, true, false, false)).toEqual(["vote", "bot"]);
+  expect(kinds(false, false, false, true)).toEqual(["vote", "task", "lightApp", "todo", "schedule", "bot"]);
+  expect(kinds(false, true, false, false)).toEqual(["vote", "task", "lightApp", "todo", "schedule", "bot"]);
   expect(kinds(false, false, false, false)).toEqual([]);
 });
 

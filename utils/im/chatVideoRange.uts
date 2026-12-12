@@ -1,0 +1,299 @@
+// #ifdef APP
+import { readVideoRange, listenVideoRequests, startVideoServer, stopVideoServer, writeVideoSocket, endVideoSocket } from "@/uni_modules/nuwax-video-stream";
+import { fetchAuthProtectedFileAkUrl } from "@/utils/authProtectedFileUrl";
+import { getImSessionStamp } from "./imSessionScope";
+import { invalidateLocalMediaFile, lookupLocalMediaFile, resolveLocalMediaFile } from "./localMediaCache";
+
+// Internal transport failure codes; the player owns the localized error UI.
+const CLOSED = "VIDEO_CLOSED";
+const INVALID = "VIDEO_RANGE_INVALID";
+const DENIED = "VIDEO_RANGE_AUTH";
+const UNSUPPORTED = "VIDEO_RANGE_UNSUPPORTED";
+
+const MAX_BLOCK = 512 * 1024;
+let tempSerial = 0;
+
+function positiveSize(value: number): boolean {
+  return Number.isFinite(value) && value >= 1 && value <= 9007199254740991 && Math.floor(value) == value;
+}
+
+class VideoBlock {
+  constructor(readonly total: number, readonly bytes: ArrayBuffer) {}
+}
+
+// Byte zero doubles as the size probe. Cache it too (AVPlayer often requests 0-1).
+// Small files get several blocks so inspecting their header never fetches the whole body.
+function blockLength(total: number): number {
+  return Math.max(1, Math.min(MAX_BLOCK, Math.ceil((total - 1) / 16)));
+}
+
+class VideoRangeSource {
+  private pending = new Map<number, Promise<VideoBlock>>();
+  private signing: Promise<string> | null = null;
+  played = false;
+  constructor(readonly key: string, readonly url: string, readonly conversation: string, readonly current: () => boolean) {}
+
+  signed(): Promise<string> {
+    const pending = this.signing;
+    if (pending != null) return pending;
+    const task = fetchAuthProtectedFileAkUrl(this.url);
+    this.signing = task;
+    return task;
+  }
+
+  private async fetch(start: number, length: number, expected: number): Promise<VideoBlock> {
+    const end = start + length - 1;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const signing = this.signed();
+      let address = "";
+      try { address = await signing; }
+      catch (error) { if (this.signing == signing) this.signing = null; throw error; }
+      if (!this.current()) throw new Error(CLOSED);
+      const result = await new Promise<VideoBlock>((resolve, reject) => {
+        readVideoRange(address, `bytes=${start}-${end}`, length, (status: number, range: string, bytes: ArrayBuffer): void => {
+          if (status == 200) { reject(new Error(UNSUPPORTED)); return; }
+          if (status == 401 || status == 403) { resolve(new VideoBlock(0, bytes)); return; }
+          const prefix = `bytes ${start}-${end}/`;
+          const sizeText = range.startsWith(prefix) ? range.substring(prefix.length) : "";
+          const size = parseFloat(sizeText);
+          if (status != 206 || !/^[0-9]+$/.test(sizeText) || !positiveSize(size) || size <= end ||
+              (expected > 0 && size != expected) || bytes.byteLength != length) {
+            reject(new Error(INVALID)); return;
+          }
+          resolve(new VideoBlock(size, bytes));
+        });
+      });
+      if (result.total > 0) return result;
+      if (this.signing == signing) this.signing = null;
+    }
+    throw new Error(DENIED);
+  }
+
+  private async load(start: number, length: number, expected: number): Promise<VideoBlock> {
+    const variant = `video-block-v1-${start}`;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      let created = "";
+      const fresh: VideoBlock[] = [];
+      const fs = uni.getFileSystemManager();
+      try {
+        const path = await resolveLocalMediaFile(this.url, "video", this.conversation, async (): Promise<string> => {
+          if (!this.current()) throw new Error(CLOSED);
+          const block = await this.fetch(start, length, expected);
+          if (!this.current()) throw new Error(CLOSED);
+          fresh.push(block);
+          // Only the one-byte probe needs a total-length header. Regular blocks are raw media.
+          let record = block.bytes;
+          if (start == 0) {
+            record = new ArrayBuffer(9);
+            const meta = new DataView(record);
+            meta.setFloat64(0, block.total);
+            meta.setUint8(8, new DataView(block.bytes).getUint8(0));
+          }
+          created = `${uni.env.CACHE_PATH}/video-block-${Date.now()}-${tempSerial++}.tmp`;
+          try { fs.writeFileSync(created, record, null); } catch (_full) { return ""; }
+          return created;
+        }, variant);
+        if (!this.current()) throw new Error(CLOSED);
+        if (fresh.length > 0) return fresh[0];
+        if (path.length == 0) throw new Error(INVALID);
+        try {
+          const raw = fs.readFileSync(path, null) as ArrayBuffer;
+          if (start > 0 && raw.byteLength == length) return new VideoBlock(expected, raw);
+          if (start == 0 && raw.byteLength == 9) {
+            const size = new DataView(raw).getFloat64(0);
+            if (positiveSize(size)) return new VideoBlock(size, raw.slice(8));
+          }
+        } catch (_invalidFile) {}
+        invalidateLocalMediaFile(this.url, variant);
+      } finally {
+        if (created.length > 0) { try { fs.unlinkSync(created); } catch (_missing) {} }
+      }
+    }
+    throw new Error(INVALID);
+  }
+
+  async cachedBlock(start: number, length: number, expected: number): Promise<VideoBlock | null> {
+    const path = await lookupLocalMediaFile(this.url, "video", this.conversation, `video-block-v1-${start}`);
+    if (!this.current() || path.length == 0) return null;
+    try {
+      const bytes = uni.getFileSystemManager().readFileSync(path, null) as ArrayBuffer;
+      if (bytes.byteLength == length) return new VideoBlock(expected, bytes);
+    } catch (_missing) {}
+    return null;
+  }
+
+  async block(start: number, length: number, expected: number): Promise<VideoBlock> {
+    if (!this.current()) throw new Error(CLOSED);
+    const existing = this.pending.get(start);
+    if (existing != null) return await existing;
+    const task = this.load(start, length, expected);
+    this.pending.set(start, task);
+    try { return await task; } finally { this.pending.delete(start); }
+  }
+}
+
+function ascii(value: string): ArrayBuffer {
+  const buffer = new ArrayBuffer(value.length);
+  const bytes = new Uint8Array(buffer);
+  for (let i = 0; i < value.length; i++) bytes[i] = value.charCodeAt(i) ?? 0;
+  return buffer;
+}
+
+function send(id: string, bytes: ArrayBuffer): Promise<boolean> {
+  return new Promise<boolean>((resolve) => { writeVideoSocket(id, bytes, (ok: boolean): void => { resolve(ok); }); });
+}
+
+function bounds(range: string, total: number): number[] {
+  if (range.length == 0) return [0, total - 1];
+  if (!/^bytes=([0-9]+-[0-9]*|-[0-9]+)$/.test(range)) return [];
+  const parts = range.substring(6).split("-");
+  const first = parts[0].length > 0 ? parseFloat(parts[0]) : Math.max(0, total - parseFloat(parts[1]));
+  const last = parts[0].length > 0 && parts[1].length > 0 ? Math.min(total - 1, parseFloat(parts[1])) : total - 1;
+  return first <= last && first >= 0 ? [first, last] : [];
+}
+
+function videoMime(url: string): string {
+  const path = url.split("?")[0].toLowerCase();
+  if (path.endsWith(".webm")) return "video/webm";
+  if (path.endsWith(".mov")) return "video/quicktime";
+  if (path.endsWith(".mkv")) return "video/x-matroska";
+  if (path.endsWith(".3gp")) return "video/3gpp";
+  return "video/mp4";
+}
+
+// The native bridge retains one listener. Remove all page closures when their server closes.
+const listeners = new Map<string, (id: string, head: string) => void>();
+let listening = false;
+
+export class ChatVideoRangeServer {
+  private root = "";
+  private starting: Promise<string> | null = null;
+  private sources = new Map<string, VideoRangeSource>();
+  private serial = 0;
+  private names = new Map<string, string>();
+  private readonly stamp = getImSessionStamp();
+  private closed = false;
+  constructor(private readonly active: () => boolean) {}
+
+  private current(): boolean { return !this.closed && this.stamp == getImSessionStamp() && this.active(); }
+
+  private open(): Promise<string> {
+    if (this.starting != null) return this.starting!;
+    if (!listening) {
+      listenVideoRequests((id: string, head: string): void => {
+        const receiver = listeners.get(id.substring(0, id.lastIndexOf("/")));
+        if (receiver != null) receiver(id, head);
+        else endVideoSocket(id);
+      });
+      listening = true;
+    }
+    const task = new Promise<string>((resolve) => {
+      startVideoServer((root: string): void => {
+        if (!this.current()) {
+          if (root.length > 0) stopVideoServer(root);
+          resolve("");
+          return;
+        }
+        this.root = root;
+        if (root.length > 0) listeners.set(root, (id: string, head: string): void => {
+          this.respond(id, head).catch((_error): void => {}).finally((): void => { endVideoSocket(id); });
+        });
+        resolve(root);
+      });
+    });
+    this.starting = task;
+    return task;
+  }
+
+  async address(key: string, url: string, conversation: string, cover: boolean): Promise<string> {
+    const root = await this.open();
+    if (root.length == 0) this.starting = null;
+    if (!this.current() || root.length == 0) return "";
+    let name = this.names.get(key);
+    if (name == null) {
+      this.serial++;
+      name = `${this.serial}`;
+      this.names.set(key, name);
+      this.sources.set(name, new VideoRangeSource(key, url, conversation, (): boolean => this.current()));
+    }
+    const source = this.sources.get(name);
+    if (source != null && !cover) source.played = true;
+    return `${root}/${cover ? "cover" : "play"}/${name}`;
+  }
+
+  releaseCover(address: string): void {
+    const prefix = this.root + "/cover/";
+    if (this.root.length == 0 || !address.startsWith(prefix)) return;
+    const name = address.substring(prefix.length);
+    const source = this.sources.get(name);
+    if (source != null && !source.played) {
+      this.names.delete(source.key);
+      this.sources.delete(name);
+    }
+  }
+
+  private async respond(id: string, head: string): Promise<void> {
+    if (!this.current() || this.root.length == 0) return;
+    const lines = head.split("\r\n");
+    const request = lines[0].split(" ");
+    if (request.length != 3 || (request[0] != "GET" && request[0] != "HEAD")) return;
+    const rootParts = this.root.substring(7).split("/");
+    const route = request[1].split("/");
+    if (route.length != 4 || route[0] != "" || route[1] != rootParts[1] || (route[2] != "cover" && route[2] != "play")) return;
+    let range = "";
+    for (let i = 1; i < lines.length; i++) {
+      const line = lines[i];
+      if (line.length == 0) break;
+      if (line.toLowerCase().startsWith("host:") && line.substring(5).trim() != rootParts[0]) return;
+      if (line.toLowerCase().startsWith("range:")) range = line.substring(6).trim();
+    }
+    const source = this.sources.get(route[3]);
+    if (source == null) return;
+    let probe: VideoBlock;
+    try { probe = await source.block(0, 1, 0); }
+    catch (error) {
+      // Some legacy servers ignore Range. Hand playback back to its sole native stream.
+      if (this.current() && route[2] == "play" && error instanceof Error && error.message == UNSUPPORTED) {
+        const location = await source.signed();
+        if (this.current() && !/[\r\n]/.test(location)) {
+          await send(id, ascii(`HTTP/1.1 307 Temporary Redirect\r\nLocation: ${location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n`));
+        }
+      }
+      return;
+    }
+    const total = probe.total;
+    const selected = bounds(range, total);
+    if (selected.length == 0) {
+      await send(id, ascii(`HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */${total}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n`));
+      return;
+    }
+    let pos = selected[0];
+    const last = selected[1];
+    const partial = range.length > 0;
+    const contentRange = partial ? `Content-Range: bytes ${pos}-${last}/${total}\r\n` : "";
+    const header = `HTTP/1.1 ${partial ? "206 Partial Content" : "200 OK"}\r\n${contentRange}Content-Length: ${last - pos + 1}\r\nContent-Type: ${videoMime(source.url)}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n`;
+    if (!this.current() || !await send(id, ascii(header)) || request[0] == "HEAD") return;
+    const size = blockLength(total);
+    while (pos <= last && this.current()) {
+      const start = pos == 0 ? 0 : 1 + Math.floor((pos - 1) / size) * size;
+      const length = start == 0 ? 1 : Math.min(size, total - start);
+      // Cover decoders may issue an open-ended GET. Allow only header and trailer blocks;
+      // a cold thumbnail request must never turn into a complete sequential download.
+      const cacheOnly = route[2] == "cover" && start > 0 && start + length > Math.min(2 * MAX_BLOCK, total * 0.45) &&
+          start < Math.max(total - MAX_BLOCK, total * 0.75);
+      const block = start == 0 ? probe : (cacheOnly ? await source.cachedBlock(start, length, total) : await source.block(start, length, total));
+      if (block == null) return;
+      const end = Math.min(last + 1, start + length);
+      if (!this.current() || !await send(id, block.bytes.slice(pos - start, end - start))) return;
+      pos = end;
+    }
+  }
+
+  close(): void {
+    this.closed = true;
+    if (this.root.length > 0) { listeners.delete(this.root); stopVideoServer(this.root); }
+    this.sources.clear();
+    this.names.clear();
+  }
+}
+// #endif

@@ -1,0 +1,153 @@
+import { createServer as httpServer } from "node:http";
+import { createServer as tcpServer, type Socket } from "node:net";
+import { randomUUID } from "node:crypto";
+import * as fs from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { expect, it, vi } from "vitest";
+import { loadUtsClass } from "./runtimeHarness";
+import { LocalMediaEntry, LocalMediaIndex, localMediaResourceKey } from "../../utils/im/localMediaIndex.uts";
+import { LocalMediaSummary, mediaEntryUses, mediaUseMatches, summarizeLocalMedia } from "../../utils/im/localMediaManagement.uts";
+
+it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("reuses playback ranges and persisted images across restart on %s", async (platform) => {
+  const dir = fs.mkdtempSync(join(tmpdir(), "im-video-range-"));
+  const video = Buffer.alloc(48000);
+  for (let i = 0; i < video.length; i++) video[i] = (i * 7 + 11) % 251;
+  const requested: Array<[number, number]> = [];
+  const origin = httpServer((req, res) => {
+    if (req.url === "/signed") { res.writeHead(302, { Location: "/movie" }).end(); return; }
+    const range = req.headers.range?.match(/^bytes=(\d+)-(\d+)$/);
+    if (!range) { res.writeHead(400).end(); return; }
+    const start = Number(range[1]), end = Number(range[2]);
+    requested.push([start, end]);
+    res.writeHead(206, { "Content-Range": `bytes ${start}-${end}/${video.length}` }).end(video.subarray(start, end + 1));
+  });
+  await new Promise<void>(done => origin.listen(0, "127.0.0.1", done));
+  const port = (origin.address() as { port: number }).port;
+  const host = `http://127.0.0.1:${port}`;
+  const servers = new Map<string, ReturnType<typeof tcpServer>>();
+  const clients = new Map<string, Socket>();
+  let receive: (id: string, head: string) => void;
+  const transport = {
+    listenVideoRequests(listener: typeof receive) { receive = listener; },
+    startVideoServer(ready: (root: string) => void) {
+      let root = "";
+      const request = receive;
+      const server = tcpServer(socket => {
+        const id = root + "/" + randomUUID();
+        clients.set(id, socket);
+        socket.once("data", head => request(id, head.toString("ascii")));
+        socket.on("error", () => {});
+        socket.on("close", () => clients.delete(id));
+      }).listen(0, "127.0.0.1", () => {
+        root = `http://127.0.0.1:${(server.address() as { port: number }).port}/${randomUUID()}`;
+        servers.set(root, server);
+        ready(root);
+      });
+    },
+    stopVideoServer(root: string) { servers.get(root)?.close(); },
+    endVideoSocket(id: string) { clients.get(id)?.end(); },
+    writeVideoSocket(id: string, data: ArrayBuffer, done: (ok: boolean) => void) {
+      const socket = clients.get(id);
+      if (!socket) { done(false); return; }
+      socket.write(Buffer.from(data), err => done(!err));
+    },
+    async readVideoRange(url: string, range: string, _limit: number, done: Function) {
+      const res = await fetch(url, { headers: { Range: range } });
+      done(res.status, res.headers.get("Content-Range"), await res.arrayBuffer());
+    },
+  };
+  const stats = (path: string) => [{ stats: fs.statSync(path) }];
+  const fileSystem = {
+    accessSync: (path: string) => { if (platform !== "APP-IOS") fs.accessSync(path); }, mkdirSync: (p: string) => fs.mkdirSync(p, { recursive: true }),
+    readdirSync: fs.readdirSync, statSync: stats, unlinkSync: fs.unlinkSync,
+    stat({ path, success, fail }: any) { try { success({ stats: stats(path) }); } catch { fail(); } },
+    copyFile({ srcPath, destPath, success }: any) { fs.copyFileSync(srcPath, destPath); success(); },
+    writeFileSync(p: string, data: ArrayBuffer | string) { fs.writeFileSync(p, typeof data === "string" ? data : Buffer.from(data)); },
+    readFileSync(p: string, encoding: string | null) {
+      if (encoding) return fs.readFileSync(p, "utf8");
+      return Uint8Array.from(fs.readFileSync(p)).buffer;
+    },
+  };
+  const uni = { env: { USER_DATA_PATH: dir, CACHE_PATH: dir }, getFileSystemManager: () => fileSystem };
+  let account = "alice";
+  const state = { uni, getImSessionStamp: () => account, getCachedMyInfo: () => ({ userId: account }),
+    getApiBaseUrl: () => host, localMediaResourceKey, LocalMediaEntry, LocalMediaIndex, LocalMediaSummary,
+    mediaEntryUses, mediaUseMatches, summarizeLocalMedia, recordDiagnosticMeasurements() {}, setTimeout: () => 0 };
+  const sign = vi.fn(async () => host + "/signed");
+  function open() {
+    const cache = loadUtsClass("utils/im/localMediaCache.uts",
+      "({ resolveLocalMediaFile, invalidateLocalMediaFile, lookupLocalMediaFile, clearLocalMedia })", state, platform);
+    const RangeServer = loadUtsClass("utils/im/chatVideoRange.uts", "ChatVideoRangeServer", {
+      ...state, ...cache, ...transport, fetchAuthProtectedFileAkUrl: sign,
+    }, platform);
+    return { cache, server: new RangeServer(() => true) };
+  }
+  const key = "/api/f/s3/movie.mp4", picture = "/api/f/s3/photo.jpg";
+  const address = (session: ReturnType<typeof open>, cover = false) => session.server.address(key, key + "?ak=rotated", "conversation", cover);
+  async function read(url: string, start: number, end: number) {
+    const res = await fetch(url, { headers: { Range: `bytes=${start}-${end}` } });
+    expect(res.status).toBe(206);
+    expect(res.headers.get("Content-Range")).toBe(`bytes ${start}-${end}/${video.length}`);
+    expect(Buffer.from(await res.arrayBuffer()).equals(video.subarray(start, end + 1))).toBe(true);
+  }
+  let session = open();
+  try {
+    fs.writeFileSync(join(dir, "picture"), "test-image");
+    const image = await session.cache.resolveLocalMediaFile(picture, "image", "conversation", async () => join(dir, "picture"));
+    const cover = await address(session, true);
+    expect(requested).toEqual([]);
+    await read(cover, 0, 100);
+    const initial = requested.slice();
+    const middle = await fetch(cover, { headers: { Range: "bytes=24500-24599" } });
+    await expect(middle.arrayBuffer()).rejects.toThrow();
+    expect(requested).toEqual(initial);
+    session.server.releaseCover(cover);
+    await expect(fetch(cover)).rejects.toThrow();
+    const play = await address(session);
+    const invalid = await fetch(play, { headers: { Range: "bytes=48000-" } });
+    expect(invalid.status).toBe(416);
+    await Promise.all([read(play, 0, 6000), read(play, 3500, 6200)]);
+    await read(play, 42100, 47999);
+    const first = requested.slice();
+    expect(first.reduce((n, [s, e]) => n + e - s + 1, 0)).toBeLessThan(video.length);
+    const ordered = first.slice().sort((a, b) => a[0] - b[0]);
+    expect(ordered.every(([s], i) => i === 0 || s > ordered[i - 1][1])).toBe(true);
+    session.server.close();
+    session = open();
+    const replay = await address(session);
+    sign.mockClear();
+    await read(replay, 3500, 6200);
+    await read(replay, 42100, 47999);
+    expect(requested).toEqual(first);
+    expect(sign).not.toHaveBeenCalled();
+    expect(await session.cache.lookupLocalMediaFile(picture + "?ak=new", "image", "conversation")).toBe(image);
+    expect(await session.cache.lookupLocalMediaFile(picture + "?sk=unknown", "image", "conversation")).toBe("");
+    await read(replay, 0, video.length - 1);
+    expect(requested.reduce((n, [s, e]) => n + e - s + 1, 0)).toBe(video.length);
+    session.server.close();
+    session = open();
+    const offline = await address(session);
+    sign.mockRejectedValueOnce(new Error("offline"));
+    await read(offline, 0, video.length - 1);
+    await read(await address(session, true), 24500, 24599);
+    expect(session.cache.clearLocalMedia("video", "conversation")).toBe(0);
+    expect(await session.cache.lookupLocalMediaFile(picture, "image", "conversation")).toBe(image);
+    account = "bob";
+    await expect(fetch(offline)).rejects.toThrow();
+    session.server.close();
+    session = open();
+    sign.mockReset().mockResolvedValue(host + "/signed");
+    const before = requested.length;
+    await read(await address(session), 0, 100);
+    expect(requested.length).toBeGreaterThan(before);
+    expect(await session.cache.lookupLocalMediaFile(picture, "image", "conversation")).toBe("");
+  } finally {
+    session.server.close();
+    for (const socket of clients.values()) socket.destroy();
+    for (const server of servers.values()) server.close();
+    origin.closeAllConnections();
+    origin.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

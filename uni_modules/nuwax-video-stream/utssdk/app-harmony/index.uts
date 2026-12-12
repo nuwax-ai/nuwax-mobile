@@ -1,0 +1,124 @@
+import socket from '@ohos.net.socket';
+import http from '@ohos.net.http';
+import util from '@ohos.util';
+
+const servers = new Map<string, socket.TCPSocketServer>();
+const clients = new Map<string, socket.TCPSocketConnection>();
+
+export function endVideoSocket(id: string): void {
+  const client = clients.get(id);
+  clients.delete(id);
+  if (client != null) client.close().catch((_error: Error): void => {});
+}
+
+export function stopVideoServer(root: string): void {
+  const server = servers.get(root);
+  servers.delete(root);
+  if (server != null) server.close().catch((_error: Error): void => {});
+  clients.forEach((_client: socket.TCPSocketConnection, id: string): void => {
+    if (id.startsWith(root + "/")) endVideoSocket(id);
+  });
+}
+
+let requestListener: ((id: string, head: string) => void) | null = null;
+
+// One process-lifetime callback. Each per-page start callback settles once.
+@UTSJS.keepAlive
+export function listenVideoRequests(listener: (id: string, head: string) => void): void {
+  requestListener = listener;
+}
+
+export function startVideoServer(ready: (root: string) => void): void {
+  const request = requestListener;
+  if (request == null) { ready(""); return; }
+  const server = socket.constructTCPSocketServerInstance();
+  let root = "";
+  server.on("connect", (client: socket.TCPSocketConnection): void => {
+    if (root.length == 0 || clients.size >= 12) { client.close().catch((_error: Error): void => {}); return; }
+    const id = root + "/" + util.generateRandomUUID();
+    clients.set(id, client);
+    let head = "";
+    let received = false;
+    const timer = setTimeout((): void => { endVideoSocket(id); }, 10000);
+    client.on("close", (): void => { clearTimeout(timer); clients.delete(id); });
+    client.on("message", (info: socket.SocketMessageInfo): void => {
+      if (received) return;
+      if (head.length + info.message.byteLength > 8192) { endVideoSocket(id); return; }
+      const bytes = new Uint8Array(info.message);
+      for (let i = 0; i < bytes.length; i++) head += String.fromCharCode(bytes[i]);
+      if (head.indexOf("\r\n\r\n") >= 0) {
+        received = true;
+        clearTimeout(timer);
+        request(id, head);
+      }
+    });
+  });
+  server.listen({ address: "127.0.0.1", family: 1, port: 0 } as socket.NetAddress)
+    .then((): Promise<socket.NetAddress> => server.getLocalAddress())
+    .then((address: socket.NetAddress): void => {
+      root = `http://127.0.0.1:${address.port}/${util.generateRandomUUID()}`;
+      servers.set(root, server);
+      ready(root);
+    }).catch((_error: Error): void => { server.close().catch((_ignored: Error): void => {}); ready(""); });
+}
+
+export function writeVideoSocket(id: string, bytes: ArrayBuffer, done: (ok: boolean) => void): void {
+  const client = clients.get(id);
+  if (client == null) { done(false); return; }
+  const timer = setTimeout((): void => { endVideoSocket(id); }, 30000);
+  client.send({ data: bytes } as socket.TCPSendOptions).then((): void => {
+    clearTimeout(timer);
+    done(true);
+  }, (_error: Error): void => {
+    clearTimeout(timer);
+    endVideoSocket(id);
+    done(false);
+  });
+}
+
+export function readVideoRange(url: string, range: string, limit: number, done: (status: number, contentRange: string, bytes: ArrayBuffer) => void): void {
+  const client = http.createHttp();
+  let ignoredRange = false;
+  // A 200 body can be arbitrarily large. maxLimit aborts an oversized body; retain the reason for the playback fallback.
+  client.on("headersReceive", (value: Object): void => {
+    const headers = value as Record<string, string>;
+    let size = 0;
+    let hasRange = false;
+    let redirect = false;
+    Object.keys(headers).forEach((key: string): void => {
+      if (key.toLowerCase() == "content-length") size = parseFloat(headers[key]);
+      if (key.toLowerCase() == "content-range") hasRange = true;
+      if (key.toLowerCase() == "location") redirect = true;
+    });
+    if (!redirect && !hasRange && size > limit) ignoredRange = true;
+  });
+  client.request(url, {
+    method: http.RequestMethod.GET,
+    header: { "Range": range, "Accept-Encoding": "identity" },
+    expectDataType: http.HttpDataType.ARRAY_BUFFER,
+    usingCache: false,
+    maxLimit: limit,
+    connectTimeout: 10000,
+    readTimeout: 20000,
+  } as http.HttpRequestOptions).then((res: http.HttpResponse): void => {
+    const headers = res.header as Record<string, string>;
+    let contentRange = "";
+    Object.keys(headers).forEach((key: string): void => {
+      if (key.toLowerCase() == "content-range") contentRange = headers[key];
+    });
+    const data = res.result as ArrayBuffer;
+    client.destroy();
+    done(res.responseCode, contentRange, data);
+  }, (_error: Error): void => {
+    client.destroy();
+    if (!ignoredRange) { done(0, "", new ArrayBuffer(0)); return; }
+    // maxLimit can also reject a 403 error body before exposing the HTTP status.
+    // A bodyless probe distinguishes an expired signature from a server ignoring Range.
+    const probe = http.createHttp();
+    probe.request(url, { method: http.RequestMethod.HEAD, usingCache: false, connectTimeout: 10000, readTimeout: 20000 } as http.HttpRequestOptions)
+      .then((res: http.HttpResponse): void => {
+        probe.destroy();
+        done(res.responseCode, "", new ArrayBuffer(0));
+      }, (_failure: Error): void => { probe.destroy(); done(0, "", new ArrayBuffer(0)); });
+  });
+}

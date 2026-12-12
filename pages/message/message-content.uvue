@@ -155,6 +155,7 @@
   import AddMenuDrawer from "./components/add-menu-drawer.uvue";
   import RowMenuPop from "./components/row-menu-pop.uvue";
   import ImHeaderTabs from "./components/im-header-tabs.uvue";
+  import { ConversationSnapshot } from "./components/conversation-list-refresh";
   import ConvListPane from "./components/conv-list-pane.uvue";
   // #ifdef APP-ANDROID
   import IncomingCallSetupHint from "@/features/voip/components/incoming-call-setup-hint.uvue";
@@ -443,7 +444,9 @@
   const sampleAvatarRefresh = createImWorkSampler("/pages/message/message", "avatar_refresh", listDiagnostics.listInstance);
   const sampleAvatarResolve = createImWorkSampler("/pages/message/message", "avatar_resolve", listDiagnostics.listInstance);
 
-  function handleListScroll(): void {
+  let firstVisibleConvIndex = 0;
+  function handleListScroll(firstVisibleIndex: number): void {
+    firstVisibleConvIndex = firstVisibleIndex;
     lastScrollEventAt = Date.now();
     if (messagePageVisible.value) listDiagnostics.scroll(lastScrollEventAt);
     // 滚动事件 = 手势已被原生滚动接管：立即清触摸判定态（否则抬手会被误判为
@@ -627,6 +630,7 @@
   /** 展示分页页脚；Android 开始分批插入前会提前隐藏，避免页脚被每批新增行反复
    *  推入视野，看起来像触发了多次“加载中”。其他平台保持原展示时机。 */
   const convLoadingMoreIndicator = ref<boolean>(false);
+  let conversationPageDepth = 1;
   const nextCursor = ref<string>("");
   // 双击「伙伴」tab 定位首条未读：行锚点（清空再赋值防连续同值不生效）+ 翻页封顶与重入标志
   const convScrollAnchor = ref<string>("");
@@ -1587,6 +1591,22 @@
     }, 1500);
   }
 
+  async function refreshLoadedConversationPages(first: RequestResponse<any>, revision: number): Promise<ConversationSnapshot | null> {
+    const snapshot = new ConversationSnapshot();
+    let page = first;
+    while (true) {
+      if (messagePageDisposed || messagePageSession != getImSessionStamp()) return null;
+      if (revision != convRevision) { scheduleConvRefresh(); return null; }
+      const data = apiResData<UTSJSONObject>(page) as UTSJSONObject | null;
+      if (apiResCode(page) != SUCCESS_CODE || data == null || data["records"] == null ||
+          !snapshot.append(parseConvRecords(page, false), readConvNextCursor(page))) {
+        throw new Error(t("Mobile.Message.loadFailed"));
+      }
+      if (!snapshot.needsPage(conversationPageDepth, conversations.value, firstVisibleConvIndex)) return snapshot;
+      page = await apiImConversations(snapshot.cursor, CONV_PAGE_SIZE);
+    }
+  }
+
   async function loadConversations(): Promise<void> {
     if (messagePageDisposed || messagePageSession != getImSessionStamp()) return;
     if (convLoading.value || convLoadingMore.value) {
@@ -1621,11 +1641,8 @@
       const dataStartedAt = listDiagnostics.startData();
       const res = await apiImConversations("", CONV_PAGE_SIZE);
       const dataReceivedAt = listDiagnostics.startData();
-      // 先复位 loading 再做废弃守卫：会话戳中途变化（登录/换 token）早退时，
-      // 卡死的 convLoading=true 会让后续所有刷新进 loading 守卫早退、列表永停「加载中」
-      convLoading.value = false;
       if (messagePageDisposed || messagePageSession != getImSessionStamp()) return;
-      if (messagePageDisposed || messagePageSession != getImSessionStamp() || revision != convRevision) {
+      if (revision != convRevision) {
         scheduleConvRefresh();
         return;
       }
@@ -1636,8 +1653,18 @@
         return;
       }
       sampleConversationRefresh("commit", conversations.value.length, resolvedIconCache.size, dirtyConvIconRowIds.size);
-      conversations.value = parseConvRecords(res);
-      nextCursor.value = readConvNextCursor(res);
+      const snapshot = await refreshLoadedConversationPages(res, revision);
+      if (snapshot == null || messagePageDisposed || messagePageSession != getImSessionStamp()) return;
+      if (revision != convRevision) { scheduleConvRefresh(); return; }
+      if (firstVisibleConvIndex > 0 && !(await waitForConvPageCommitIdle(revision))) {
+        scheduleConvRefresh();
+        return;
+      }
+      if (messagePageDisposed || messagePageSession != getImSessionStamp()) return;
+      if (revision != convRevision) { scheduleConvRefresh(); return; }
+      conversations.value = reorderConvRows(mergeDraftConversationRows(snapshot.rows));
+      conversationPageDepth = snapshot.depth;
+      nextCursor.value = snapshot.cursor;
       assignConvFallbacks(conversations.value);
       convHasMore.value = nextCursor.value.length > 0;
       convLoaded.value = true;
@@ -1654,6 +1681,7 @@
       scheduleConvLoadRetry();
       scheduleConvSilentRetry();
     } finally {
+      convLoading.value = false;
       if (convRefreshOwed) scheduleConvRefresh();
     }
   }
@@ -1679,7 +1707,7 @@
     try {
       const res = await apiImConversations(requestedCursor, CONV_PAGE_SIZE);
       if (messagePageDisposed || messagePageSession != getImSessionStamp()) return;
-      if (messagePageDisposed || messagePageSession != getImSessionStamp() || revision != convRevision) {
+      if (revision != convRevision) {
         scheduleConvRefresh();
         return;
       }
@@ -1729,14 +1757,15 @@
       // 头像仍保持占位并在下方滚动空闲后分批解析，因此整页挂载不会同时触发图片解码。
       if (pendingRows.length > 0) {
         conversations.value = fallbackRows;
-        await waitConvPageCommitNextTick();
       }
 
       // 整页提交后推进游标；不足 50 条或零新增页同样按服务端游标结束。
-      nextCursor.value = prefetchedNextCursor;
+      conversationPageDepth++;
+      nextCursor.value = prefetchedNextCursor == requestedCursor ? "" : prefetchedNextCursor;
       convHasMore.value = nextCursor.value.length > 0;
 
       if (pendingRows.length > 0) {
+        await waitConvPageCommitNextTick();
         resolveConvPageRowsIcons(pendingRows, revision);
       }
     } catch (_error) {
@@ -2822,6 +2851,7 @@
         uni.showToast({ title: t("Mobile.Common.operationFailed"), icon: "none" });
         return;
       }
+      convRevision++;
       const next: ImConvRow[] = [];
       const list = conversations.value;
       for (let i = 0; i < list.length; i++) {
@@ -3685,6 +3715,8 @@
   const onImSessionCleared = (_event: any): void => {
     conversationNavigation.cancel();
     convRevision += 1;
+    conversationPageDepth = 1;
+    firstVisibleConvIndex = 0;
     conversations.value = [];
     clearMessageUiResources();
     // 列表缓存同清：登出/换账号/切域名不串号（信封账号 tag 校验兜底）

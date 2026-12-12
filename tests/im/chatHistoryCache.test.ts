@@ -116,3 +116,16 @@ it("rehydrates recently paged messages from the bounded serialized cache without
   expect(fetchPage).not.toHaveBeenCalled();
   expect(Number(cache.measurements().match(/history_record_chars=(\d+)/)?.[1])).toBeLessThanOrEqual(2 * 1024 * 1024);
 });
+
+it("reindexes an in-place cold-row edit and a changed list length", async () => {
+  const { cache, messages, original, move } = fixture();
+  await move(488);
+  expect(messages.value[0].historyReservedHeight).toBeGreaterThan(0);
+  cache.forgetRecord(original[0].msgId);
+  messages.value[0] = Object.assign(new ImMsgRow(), original[0], { bodyText: "edited", revisionAt: 42 });
+  await move(488);
+  expect(messages.value[0].historyReservedHeight).toBeGreaterThan(0);
+  messages.value.pop();
+  await move(487);
+  expect(messages.value.at(-1)?.msgId).toBe("m498");
+});

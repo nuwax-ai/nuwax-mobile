@@ -60,13 +60,13 @@ describe("聊天资料库链接识别", () => {
 
 describe("聊天资料库卡片权限", () => {
   it("按查看权限走已有只读摘要接口，保留长 ID，后台请求不触发登录或提示", async () => {
-    request.mockResolvedValueOnce(metadata({ viewable: true, exportable: false }));
+    request.mockResolvedValueOnce(metadata({ viewable: true, exportable: false, editable: true }, { creatorName: "冯飞" }));
     request.mockResolvedValueOnce({
       code: "0000",
       data: { markdown: "# 项目交接\n- 本周先处理**回归**，详见[流程](https://review.example)。" },
     });
     const preview = await loadImRepoDocPreview("team_2026", "session-a");
-    expect(preview).toMatchObject({ title: "项目交接", excerpt: "本周先处理回归，详见流程。", iconFileName: "doc.docx" });
+    expect(preview).toMatchObject({ title: "项目交接", excerpt: "本周先处理回归，详见流程。", iconFileName: "doc.docx", owner: "冯飞", permissionKey: "Mobile.ImDocCard.edit" });
     expect(request.mock.calls.map(([options]) => options)).toEqual([
       expect.objectContaining({
         url: "/api/repo/s/team_2026", method: "GET", suppressAuthRedirect: true, suppressErrorToast: true,
@@ -85,6 +85,15 @@ describe("聊天资料库卡片权限", () => {
       expect(request).toHaveBeenCalledTimes(1);
     },
   );
+
+  it.each([
+    [{ viewable: true, manageable: true, editable: true }, "Mobile.ImDocCard.manage"],
+    [{ viewable: true, commentable: true }, "Mobile.ImDocCard.comment"],
+    [{ viewable: true }, "Mobile.ImDocCard.view"],
+  ])("按实际文档权限显示最高权限 %j", async (access, permissionKey) => {
+    request.mockResolvedValueOnce(metadata(access, { pageType: "folder" }));
+    expect(await loadImRepoDocPreview("team_2026", "session-a")).toMatchObject({ permissionKey });
+  });
 
   it("文档查不到时降级，摘要失败时保留标题和文档图标", async () => {
     request.mockRejectedValueOnce(new Error("offline"));

@@ -8,6 +8,9 @@ import { AudioFile, AudioUploader } from "@/servers/audioUploader";
 import { buildAuthProtectedFileHeaders, downloadAuthProtectedFileToTemp, fetchAuthProtectedFileAkUrl, fetchAuthProtectedFileDisplayUrl, isAuthProtectedFileUrl, releaseDisplayImageUrl, resolveAuthProtectedFileFetchUrl } from "@/utils/authProtectedFileUrl";
 import { isRemoteSvgUrl, resolveCachedDisplayImageUrl, resolveDisplayImageUrl } from "@/utils/remoteSvgImage";
 import { IMAGE_AVATAR_WIDTH, IMAGE_CHAT_WIDTH, imageWidthVariant } from "@/utils/im/imageWidthVariant";
+// #ifdef APP
+import { buildVideoCover, deleteVideoCover } from "@/uni_modules/nuwax-video-cover";
+// #endif
 // #ifdef APP-HARMONY
 import { ChatThumbnailCache } from "@/utils/im/chatThumbnailCache";
 import { prepareChatImageThumbnail, releaseChatImageThumbnail } from "@/utils/im/chatImageThumbnail";
@@ -153,6 +156,9 @@ export class ChatMedia {
 
   isChatMediaBelowLowWater(): boolean {
     if (this.chatImageWorkers > 0 || this.avatarRequests.size > 0 || this.chatVideoPreloadBusy) return false;
+    // #ifdef APP
+    if (this.videoCoverBusy) return false;
+    // #endif
     // #ifdef APP-HARMONY
     return this.pendingAvatarThumbnails.size == 0 &&
       this.chatThumbnails.estimatedBytes() <= this.CHAT_THUMBNAIL_MAX_BYTES / 2;
@@ -402,6 +408,7 @@ export class ChatMedia {
   // 额外拿 DownloadTask.onProgressUpdate 驱动占位卡百分比
   private readonly chatVideoDownloads = new Set<() => void>();
   private readonly chatVideoCacheAttempts = new Set<string>();
+  private readonly chatVideoCacheQueue: string[] = [];
   private chatVideoCacheBusy = false;
   private chatVideoCacheGeneration = 0;
 
@@ -484,9 +491,16 @@ export class ChatMedia {
 
   /** Cache a user-started video without blocking playback or limiting its file size. */
   private cacheChatVideoAfterPlay(row: ImMsgRow): void {
-    const url = row.videoUrl;
-    if (this.chatVideoCacheBusy || this.chatVideoCacheAttempts.has(url) || !this.view.session.isChatCurrent() ||
+    this.cachePlayedVideoUrl(row.videoUrl);
+  }
+
+  private cachePlayedVideoUrl(url: string): void {
+    if (this.chatVideoCacheAttempts.has(url) || !this.view.session.isChatCurrent() ||
         localMediaResourceKey(url, getApiBaseUrl()).length == 0) return;
+    if (this.chatVideoCacheBusy) {
+      if (!this.chatVideoCacheQueue.includes(url)) this.chatVideoCacheQueue.push(url);
+      return;
+    }
     const stamp = getImSessionStamp();
     const generation = this.chatVideoCacheGeneration;
     const conversation = this.view.session.convId.value;
@@ -502,8 +516,21 @@ export class ChatMedia {
         return "";
       }
       return await this.fetchChatVideoProtectedUrl(signedUrl, null, true);
+    }).then((path: string): string => {
+      if (path.length > 0 && generation == this.chatVideoCacheGeneration && stamp == getImSessionStamp()) {
+        // A cached local video can now supply a Harmony cover without downloading again.
+        this.videoCoverAttempts.delete(url);
+        this.refreshVideoCovers();
+      }
+      return path;
     }).catch((_error): string => "").finally((): void => {
-      if (generation == this.chatVideoCacheGeneration) this.chatVideoCacheBusy = false;
+      if (generation != this.chatVideoCacheGeneration) return;
+      this.chatVideoCacheBusy = false;
+      if (this.chatVideoCacheQueue.length > 0) {
+        const next = this.chatVideoCacheQueue[0];
+        this.chatVideoCacheQueue.splice(0, 1);
+        this.cachePlayedVideoUrl(next);
+      }
     });
   }
 
@@ -579,6 +606,116 @@ export class ChatMedia {
       this.chatVideoRequests.delete(url);
     }
   }
+
+  // #ifdef APP
+  // Covers are small images, not native players. One extraction at a time also
+  // runs under render pressure; scrolling and page visibility still gate work.
+  private readonly videoCovers = new Map<string, string>();
+  private readonly videoCoverAttempts = new Set<string>();
+  private readonly temporaryVideoCovers = new Set<string>();
+  private videoCoverBusy = false;
+  private videoCoverGeneration = 0;
+
+  private async resolveVideoCoverSource(url: string): Promise<string> {
+    const local = await lookupLocalMediaFile(url, "video", this.view.session.convId.value);
+    if (local.length > 0) return local;
+    // A protected URL with an unknown query (including SK) has no verified
+    // identity contract. Do not silently drop it through the AK refresh API.
+    if (isAuthProtectedFileUrl(url) && localMediaResourceKey(url, getApiBaseUrl()).length == 0) return "";
+    // #ifdef APP-HARMONY
+    // Harmony API 20 can extract a thumbnail from a network source without
+    // downloading a complete video. Never fall back to a full download here.
+    if (isAuthProtectedFileUrl(url)) {
+      try { return await fetchAuthProtectedFileAkUrl(url); } catch (_error) { return ""; }
+    }
+    return url;
+    // #endif
+    // #ifndef APP-HARMONY
+    return await this.resolveChatVideo(url, null);
+    // #endif
+  }
+
+  private async prepareVideoCover(url: string, generation: number): Promise<string> {
+    const stamp = getImSessionStamp();
+    const conversation = this.view.session.convId.value;
+    let temporary = "";
+    try {
+      const result = await resolveLocalMediaFile(url, "video", conversation, async (): Promise<string> => {
+        if (!this.view.session.isChatCurrent() || generation != this.videoCoverGeneration || stamp != getImSessionStamp()) return "";
+        const source = await this.resolveVideoCoverSource(url);
+        if (source.length == 0 || !this.view.session.isChatCurrent() || generation != this.videoCoverGeneration || stamp != getImSessionStamp()) return "";
+        temporary = await new Promise<string>((resolve) => {
+          buildVideoCover(source, (path: string): void => { resolve(path); });
+        });
+        return temporary;
+      }, "video-cover-v1");
+      if (temporary.length > 0 && result != temporary) deleteVideoCover(temporary);
+      if (!this.view.session.isChatCurrent() || generation != this.videoCoverGeneration || stamp != getImSessionStamp() ||
+          conversation != this.view.session.convId.value) {
+        if (temporary.length > 0 && result == temporary) deleteVideoCover(temporary);
+        return "";
+      }
+      if (temporary.length > 0 && result == temporary) this.temporaryVideoCovers.add(temporary);
+      return result;
+    } catch (_error) {
+      if (temporary.length > 0) deleteVideoCover(temporary);
+      return "";
+    }
+  }
+
+  private refreshVideoCovers(): void {
+    if (!this.view.session.isChatActive() || this.view.timeline.chatScrolling.value) return;
+    const range = this.view.timeline.chatRenderWindow.value;
+    const rows = this.view.timeline.messages.value;
+    let candidate = "";
+    for (let i = Math.min(range.end, rows.length) - 1; i >= range.start; i--) {
+      const row = rows[i];
+      if (row.videoUrl.length == 0) continue;
+      const known = this.videoCovers.get(row.videoUrl);
+      if (known != null && known.length > 0) {
+        if (row.videoCoverUrl != known) { row.videoCoverUrl = known; this.scheduleChatMediaRefresh(); }
+      } else if (row.videoCoverUrl.length == 0 && candidate.length == 0 && !this.videoCoverAttempts.has(row.videoUrl)) {
+        candidate = row.videoUrl;
+      }
+    }
+    if (candidate.length == 0 || this.videoCoverBusy) return;
+    const url = candidate;
+    const generation = this.videoCoverGeneration;
+    this.videoCoverAttempts.add(url);
+    this.videoCoverBusy = true;
+    this.prepareVideoCover(url, generation).then((path: string): void => {
+      if (generation != this.videoCoverGeneration || !this.view.session.isChatCurrent()) return;
+      if (path.length > 0) {
+        if (this.videoCovers.size >= 64) {
+          let oldest = "";
+          this.videoCovers.forEach((_value: string, key: string): void => { if (oldest.length == 0) oldest = key; });
+          if (oldest.length > 0) { this.videoCovers.delete(oldest); this.videoCoverAttempts.delete(oldest); }
+        }
+        this.videoCovers.set(url, path);
+        this.pruneTemporaryVideoCovers();
+      }
+    }).finally((): void => {
+      if (generation != this.videoCoverGeneration) return;
+      this.videoCoverBusy = false;
+      this.refreshVideoCovers();
+    });
+  }
+
+  private pruneTemporaryVideoCovers(): void {
+    const pinned = new Set<string>();
+    this.videoCovers.forEach((path: string): void => { pinned.add(path); });
+    const range = this.view.timeline.chatRenderWindow.value;
+    const rows = this.view.timeline.messages.value;
+    for (let i = range.start; i < Math.min(range.end, rows.length); i++) {
+      if (rows[i].videoCoverUrl.length > 0) pinned.add(rows[i].videoCoverUrl);
+    }
+    this.temporaryVideoCovers.forEach((path: string): void => {
+      if (pinned.has(path)) return;
+      this.temporaryVideoCovers.delete(path);
+      deleteVideoCover(path);
+    });
+  }
+  // #endif
 
   /** 单条视频预载：解析可播地址并回填行字段（videoPlayUrl 非空 ⇒ 模板挂 <video> 显首帧）。
    *  ★await 期间行可能被快照整行替换：按 msgId 经 messages.value 重取代理实例再写
@@ -665,8 +802,15 @@ export class ChatMedia {
   releaseChatVideos(): void {
     this.chatVideoPreviewPrepared = false;
     // #ifdef APP
+    this.videoCoverGeneration++;
+    this.videoCoverBusy = false;
+    this.videoCovers.clear();
+    this.videoCoverAttempts.clear();
+    this.temporaryVideoCovers.forEach((path: string): void => { deleteVideoCover(path); });
+    this.temporaryVideoCovers.clear();
     this.chatVideoCacheGeneration++;
     this.chatVideoCacheBusy = false;
+    this.chatVideoCacheQueue.splice(0, this.chatVideoCacheQueue.length);
     this.chatVideoCacheAttempts.clear();
     this.chatVideoDownloads.forEach((cancel: () => void): void => { cancel(); });
     this.chatVideoDownloads.clear();
@@ -1110,6 +1254,7 @@ export class ChatMedia {
       row.imageLoaded = false;
       row.imageFailed = false;
       row.mediaPrepared = false;
+      row.videoCoverUrl = "";
       if (row.videoPlayUrl.indexOf("/nuwax-media/") >= 0 && !isChatVideoPlaying(this.chatVideoKeyOf(row.msgId))) {
         row.videoPlayUrl = "";
       }
@@ -1121,6 +1266,9 @@ export class ChatMedia {
 
   releaseChatWindowRow(row: ImMsgRow): void {
     row.mediaPrepared = false;
+    // #ifdef APP
+    row.videoCoverUrl = "";
+    // #endif
     if (this.autoRenderedVideoId.length > 0 && row.msgId == this.autoRenderedVideoId &&
         !isChatVideoPlaying(this.chatVideoKeyOf(row.msgId))) {
       row.videoPlayUrl = "";
@@ -1386,6 +1534,9 @@ export class ChatMedia {
       if (this.view.timeline.chatRenderProtected.value) this.resolveChatAvatarUrl(this.avatarRawOfRow(rows[i]));
       if (this.chatImageWorkers < workerLimit) this.resolveRowMedia(rows[i]);
     }
+    // #ifdef APP
+    this.refreshVideoCovers();
+    // #endif
     this.preloadChatVideos();
   }
 

@@ -1,0 +1,46 @@
+/**
+ * IM 会话本地水位线：本机消息列表【已持有】的最大 seq。
+ *
+ * ★这是 POST /api/instant-message/sync 的 afterSeqs 唯一数据源。后端契约
+ *（nuwax-im SyncRequest / ImSyncApplicationServiceImpl）：fullSync=false 的轻量
+ * 模式下【只】给 afterSeqs 里显式出现的会话返回 messages；不带 afterSeqs 时
+ * messages 恒为空列表。此前 runSyncFallback 从不传水位线 ⇒ 断线重连期间的补拉
+ * 只拿到会话高度快照，消息永远补不回来：
+ *   - 消息详情页停留时断网 → 恢复后页面不更新（页面没有 onShow，只有重连）；
+ *   - 消息列表页看起来正常，是因为它收到同步事件后整表重拉，掩盖了这一点。
+ *
+ * ★口径：只在本进程内「消息已并入本机消息列表」时推进（详情页合并/插入后调用）。
+ * 不用服务端 ack_seq —— ack 只代表【投递】到设备，不代表客户端已渲染持有，
+ * 拿它当游标会永久丢消息（见 SyncRequest / AckRequest 注释）。
+ * 进程重启后水位线清空 ⇒ 重连不带 afterSeqs，由页面首屏 / onShow 拉取兜底。
+ */
+const watermarks = new UTSJSONObject();
+
+/** 推进某会话水位线（只增不减；seq<=0 的本地未确认行忽略）。 */
+export function noteImLocalSeq(convId: string, seq: number): void {
+  if (convId.length == 0 || seq <= 0) {
+    return;
+  }
+  const prevRaw = watermarks[convId];
+  const prev = typeof prevRaw == "number" ? (prevRaw as number) : 0;
+  if (seq > prev) {
+    watermarks[convId] = seq;
+  }
+}
+
+/**
+ * 水位线快照。无任何水位线时返回 null —— 调用方可省略 afterSeqs，
+ * 请求退化为「只取会话高度快照」（后端允许，不会报错）。
+ */
+export function imLocalSeqSnapshot(): UTSJSONObject | null {
+  const keys = UTSJSONObject.keys(watermarks);
+  if (keys.length == 0) {
+    return null;
+  }
+  // 复制一份：请求体经 JSON 中转，直接暴露内部对象没有收益且容易被后续写入影响。
+  const out = new UTSJSONObject();
+  for (let i = 0; i < keys.length; i++) {
+    out[keys[i]] = watermarks[keys[i]];
+  }
+  return out;
+}

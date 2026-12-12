@@ -54,5 +54,7 @@ export const chatTimelineImports = {
   pictureContentHeight,
   pauseChatWarmupForHistory: () => {},
   isFileCardAtt: (name: string, _url: string) => name.length > 0,
+  // IM sync 水位线（真实实现在 utils/im/imSeqWatermarks.uts，页面合并后推进）
+  noteImLocalSeq: () => {},
   createImWorkSampler: () => () => {},
 };

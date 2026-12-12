@@ -13,6 +13,7 @@ describe("local media identity and ownership", () => {
   it("does not reinterpret an external or unknown signed URL", () => {
     expect(localMediaResourceKey("https://other.test/api/f/s3/b/a.jpg?ak=x", "https://example.test")).toBe("");
     expect(localMediaResourceKey("/api/f/s3/b/a.jpg?version=2", "https://example.test")).toBe("");
+    expect(localMediaResourceKey("/api/f/s3/b/a.jpg?sk=opaque", "https://example.test")).toBe("");
   });
 
   it("tracks references without duplicating the stored file", () => {

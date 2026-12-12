@@ -6,7 +6,7 @@ import { ImMsgAtt, ImMsgRow } from "../chat-view-model/message-types";
 import { ChatAudioPlayback } from "../chat-view-model/audio-playback";
 import { AudioFile, AudioUploader } from "@/servers/audioUploader";
 import { buildAuthProtectedFileHeaders, downloadAuthProtectedFileToTemp, fetchAuthProtectedFileAkUrl, fetchAuthProtectedFileDisplayUrl, isAuthProtectedFileUrl, releaseDisplayImageUrl, resolveAuthProtectedFileFetchUrl } from "@/utils/authProtectedFileUrl";
-import { isRemoteSvgUrl, resolveDisplayImageUrl } from "@/utils/remoteSvgImage";
+import { isRemoteSvgUrl, resolveCachedDisplayImageUrl, resolveDisplayImageUrl } from "@/utils/remoteSvgImage";
 import { IMAGE_AVATAR_WIDTH, IMAGE_CHAT_WIDTH, imageWidthVariant } from "@/utils/im/imageWidthVariant";
 // #ifdef APP-HARMONY
 import { ChatThumbnailCache } from "@/utils/im/chatThumbnailCache";
@@ -236,6 +236,12 @@ export class ChatMedia {
     const conversation = this.view.session.convId.value;
     const generation = this.chatImageGeneration;
     const retryVersion = this.chatImageRetryVersions.get(url) ?? 0;
+    // #ifdef APP-ANDROID || APP-IOS
+    // Reuse or persist a stable app-owned copy before requesting an expiring stream URL.
+    const cached = await resolveCachedDisplayImageUrl(url, size, size, "image", conversation);
+    if (!this.chatImageRequestIsCurrent(stamp, conversation, generation, url, retryVersion)) return "";
+    if (cached.length > 0) return cached;
+    // #endif
     let useAk = allowAk;
     // #ifdef APP-HARMONY
     // 鸿蒙 ArkUI <image> 对 ak 直链（`?ak=` → 302 对象存储）静默失败且不报 @error
@@ -665,6 +671,9 @@ export class ChatMedia {
 
   /** 原始地址 → 已解析展示地址（avatarSrcOf 渲染时查表） */
   private readonly avatarDisplayCache = new Map<string, string>();
+  // #ifdef APP-ANDROID || APP-IOS
+  private readonly avatarDirectFallbackUrls = new Set<string>();
+  // #endif
 
   private readonly avatarPaintedSources = new Set<string>();
   private avatarPaintTimer = 0;
@@ -874,15 +883,12 @@ export class ChatMedia {
 
   // #endif
   resolveChatAvatarUrl(url: string): void {
-    // ★仅浏览器 H5 与鸿蒙生效：Android/iOS <image> 原生加载器直连可用（无 ORB、
-    //   Cookie 随行），保持原地址直连，不额外下载换 temp/SVG 地址（避开 temp/SVG
-    //   渲染路径裁圆不生效的坑）。鸿蒙例外（2026-10-23 消息列表同因两轮实锤）：
-    //   ArkUI <image> 直连 /api/f/ 不带 Cookie，服务端回 200+JSON 错误包 →
-    //   "After download successful, imageObject Create fail" @error → avatarFailed
-    //   字母兜底且无回退链＝头像永远出不来；受保护地址走 Bearer 换 temp 文件
-    //   （裁圆由 chat-ava-clip 容器兜底，同消息列表）。
-    // #ifdef H5 || WEB || APP-HARMONY
+    // Native cacheable bitmaps are resolved locally; other Android/iOS sources keep their direct path.
+    // #ifdef H5 || WEB || APP
     if (!this.view.session.isChatCurrent() || url.length == 0) return;
+    // #ifdef APP-ANDROID || APP-IOS
+    if (isRemoteSvgUrl(url) || localMediaResourceKey(url, getApiBaseUrl()).length == 0 || this.avatarDirectFallbackUrls.has(url)) return;
+    // #endif
     // Under pressure, keep only one avatar request in flight and do not load for a hidden chat.
     if (this.view.timeline.chatRenderProtected.value &&
         (!this.view.session.isChatActive() || this.view.timeline.chatScrolling.value || this.avatarRequests.size > 0)) return;
@@ -924,7 +930,8 @@ export class ChatMedia {
     const avatarResolveTask = this.resolveHarmonyAvatarThumbnail(url);
     // #endif
     // #ifndef APP-HARMONY
-    const avatarResolveTask = resolveDisplayImageUrl(imageWidthVariant(url, IMAGE_AVATAR_WIDTH), this.AVATAR_DISPLAY_PX, this.AVATAR_DISPLAY_PX, "avatar", this.view.session.convId.value);
+    const avatarRequestUrl = imageWidthVariant(url, IMAGE_AVATAR_WIDTH);
+    const avatarResolveTask = resolveDisplayImageUrl(avatarRequestUrl, this.AVATAR_DISPLAY_PX, this.AVATAR_DISPLAY_PX, "avatar", this.view.session.convId.value);
     // #endif
     avatarResolveTask
       .then((resolved: string) => {
@@ -949,7 +956,7 @@ export class ChatMedia {
         const failed = resolved.length == 0;
         // #endif
         // #ifndef APP-HARMONY
-        const failed = resolved == url;
+        const failed = resolved == url || resolved == avatarRequestUrl;
         // #endif
         if (failed) {
           const prevTries = this.avatarResolveRetries.get(url);
@@ -962,6 +969,10 @@ export class ChatMedia {
               this.resolveChatAvatarUrl(url);
             }, 400 * (tries + 1));
           } else {
+            // #ifdef APP-ANDROID || APP-IOS
+            this.avatarDirectFallbackUrls.add(url);
+            this.avatarResolveTick.value = this.avatarResolveTick.value + 1;
+            // #endif
             // #ifdef APP-HARMONY
             // 一直解析不出来＝这张头像永远不会出：收口默认头像（留白不能永久空着）
             this.avatarDeadUrls.add(url);
@@ -1005,6 +1016,10 @@ export class ChatMedia {
             this.resolveChatAvatarUrl(url);
           }, 400 * (tries + 1));
         } else {
+          // #ifdef APP-ANDROID || APP-IOS
+          this.avatarDirectFallbackUrls.add(url);
+          this.avatarResolveTick.value = this.avatarResolveTick.value + 1;
+          // #endif
           // #ifdef APP-HARMONY
           this.avatarDeadUrls.add(url);
           this.avatarResolveTick.value = this.avatarResolveTick.value + 1;
@@ -1033,6 +1048,9 @@ export class ChatMedia {
     this.avatarBlobUrls.forEach((url: string) => { releaseDisplayImageUrl(url); });
     this.avatarBlobUrls.clear();
     this.avatarDisplayCache.clear();
+    // #ifdef APP-ANDROID || APP-IOS
+    this.avatarDirectFallbackUrls.clear();
+    // #endif
     this.avatarAttemptedUrls.clear();
     this.avatarRequests.clear();
     this.avatarResolveRetries.clear();
@@ -1191,6 +1209,16 @@ export class ChatMedia {
     return attachment == null
       ? row.imageUrl == url && row.imageRetry == retry
       : attachment.url == url && attachment.imageRetry == retry && row.imageAtts.includes(attachment);
+  }
+
+  /** Do not let the native image loader race the persistent-cache lookup. */
+  chatImageCanMount(url: string): boolean {
+    // #ifdef APP-ANDROID || APP-IOS
+    if (!isRemoteSvgUrl(url) && localMediaResourceKey(url, getApiBaseUrl()).length > 0) {
+      return this.chatMediaOrigins.has(url);
+    }
+    // #endif
+    return true;
   }
 
   private async prepareChatRowImage(row: ImMsgRow, attachment: ImMsgAtt | null, epoch: number, binding: number, userInitiated: boolean): Promise<void> {
@@ -1960,11 +1988,11 @@ export class ChatMedia {
   }
 
   // ===== 头像 =====
-  /** H5/鸿蒙：未解析的受保护地址先藏图（返回空）——H5 裸 <img> 请求必被 ORB 拦；
-   * 鸿蒙 ArkUI 无 Cookie 直连必败（200+JSON → Create fail），@error 还会把字母兜底
-   * 标死（avatarFailed 无复位链），解析完成前先出字母、temp 回填后 tick 换真图。
-   * Android/iOS 原生加载器直连可用，恒原样返回。 */
+  /** Wait for supported cached avatars before mounting a remote image. */
   private h5HideUnresolvedProtected(url: string): string {
+    // #ifdef APP-ANDROID || APP-IOS
+    if (!isRemoteSvgUrl(url) && localMediaResourceKey(url, getApiBaseUrl()).length > 0 && !this.avatarDirectFallbackUrls.has(url)) return "";
+    // #endif
     // #ifdef H5 || WEB || APP-HARMONY
     if (isAuthProtectedFileUrl(url)) return "";
     // #endif

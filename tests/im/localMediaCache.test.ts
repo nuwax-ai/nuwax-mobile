@@ -69,7 +69,7 @@ function latestEntries(storage: Map<string, string>, dir: string) {
 }
 
 function recoveryHarness(initialIndex: string | null, initialFiles: Record<string, number>, getSessionStamp: () => string = () => "session",
-  EntryClass: typeof LocalMediaEntry = LocalMediaEntry) {
+  EntryClass: typeof LocalMediaEntry = LocalMediaEntry, platform: string = "APP-HARMONY") {
   const dir = "/data/nuwax-media/";
   const indexPath = `${dir}index-v1.json`;
   const files = new Map(Object.entries(initialFiles).map(([name, size]) => [dir + name, size]));
@@ -95,9 +95,28 @@ function recoveryHarness(initialIndex: string | null, initialFiles: Record<strin
     getCachedMyInfo: () => ({ userId: "alice" }), recordDiagnosticMeasurements: vi.fn(),
     LocalMediaEntry: EntryClass, LocalMediaIndex, localMediaResourceKey, setTimeout: () => 1,
     LocalMediaGroup, LocalMediaSummary, mediaEntryUses, mediaUseMatches, summarizeLocalMedia,
-  }, "APP-HARMONY");
+  }, platform);
   return { dir, indexPath, files, storage, fs, open };
 }
+
+it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("reuses cached images after restart and recovers a missing file on %s", async (platform) => {
+  const h = recoveryHarness(null, {}, () => "session", LocalMediaEntry, platform);
+  const fetch = vi.fn(async () => "/tmp/source");
+  const url = "/api/f/s3/b/photo.jpg?w=448&ak=first";
+  const first = await h.open().resolveLocalMediaFile(url, "image", "group", fetch);
+  const resumed = h.open();
+  expect(await resumed.resolveLocalMediaFile("/api/f/s3/b/photo.jpg?ak=renewed&w=448", "image", "group", fetch)).toBe(first);
+  expect(fetch).toHaveBeenCalledTimes(1);
+  expect(resumed.getLocalMediaSummary()).toMatchObject({ available: true, totalCount: 1, totalBytes: 1024 });
+  h.files.delete(first);
+  const reloaded = h.open();
+  expect(reloaded.getLocalMediaSummary()).toMatchObject({ available: true, totalCount: 0, totalBytes: 0 });
+  const replacement = await reloaded.resolveLocalMediaFile(url, "image", "group", fetch);
+  expect(replacement).not.toBe(first);
+  expect(replacement).toContain("nuwax-cache-v1-");
+  expect(fetch).toHaveBeenCalledTimes(2);
+  expect(reloaded.getLocalMediaSummary().totalCount).toBe(1);
+});
 
 it("persists metadata when native entry instances do not serialize their properties", async () => {
   class NativeEntry extends LocalMediaEntry { toJSON() { return {}; } }

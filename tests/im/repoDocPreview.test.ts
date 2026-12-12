@@ -77,14 +77,22 @@ describe("聊天资料库卡片权限", () => {
     ]);
   });
 
-  it.each([null, {}, { viewable: false, exportable: true }, { viewable: 1 }])(
-    "没有明确的查看权限时只留下原链接 %j",
+  it.each([null, {}, { viewable: 1 }])(
+    "权限未知时保留原链接 %j",
     async (access) => {
       request.mockResolvedValueOnce(metadata(access));
       expect(await loadImRepoDocPreview("team_2026", "session-a")).toBeNull();
       expect(request).toHaveBeenCalledTimes(1);
     },
   );
+
+  it("明确无权限时保留卡片但不暴露返回的标题、所有者或摘要", async () => {
+    request.mockResolvedValueOnce(metadata({ viewable: false }, { creatorName: "敏感姓名" }));
+    expect(await loadImRepoDocPreview("team_2026", "session-a")).toMatchObject({
+      inaccessible: true, title: "", owner: "", excerpt: "", permissionKey: "",
+    });
+    expect(request).toHaveBeenCalledTimes(1);
+  });
 
   it.each([
     [{ viewable: true, manageable: true, editable: true }, "Mobile.ImDocCard.manage"],
@@ -113,9 +121,9 @@ describe("聊天资料库卡片权限", () => {
     const other = loadImRepoDocPreview("team_2026", "session-b");
     expect(duplicate).toBe(first);
     expect((await first)?.title).toBe("项目交接");
-    expect(await other).toBeNull();
+    expect(await other).toMatchObject({ inaccessible: true });
     request.mockResolvedValueOnce(metadata({ viewable: false }));
-    expect(await loadImRepoDocPreview("team_2026", "session-a")).toBeNull();
+    expect(await loadImRepoDocPreview("team_2026", "session-a")).toMatchObject({ inaccessible: true });
     expect(request).toHaveBeenCalledTimes(3);
   });
 

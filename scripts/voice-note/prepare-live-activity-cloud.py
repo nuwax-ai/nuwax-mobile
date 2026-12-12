@@ -96,6 +96,20 @@ def certificate_team(name):
     return match.group(1) if match else ''
 
 
+def identity_keychain(name):
+    """证书在登录钥匙串时返回其路径；只在系统钥匙串时返回 None。
+
+    系统钥匙串里的私钥每次签名都需要管理员授权，所以优先用登录钥匙串的副本。
+    """
+    login = Path.home() / 'Library/Keychains/login.keychain-db'
+    if login.is_file():
+        found = subprocess.run(['security', 'find-certificate', '-c', name, str(login)],
+                               capture_output=True).returncode == 0
+        if found:
+            return login
+    return None
+
+
 def available_identity(team):
     """按 Team 选签名证书：优先发行证书，其次开发证书。"""
     output = subprocess.run(['security', 'find-identity', '-v', '-p', 'codesigning'],
@@ -108,23 +122,35 @@ def available_identity(team):
     fail('钥匙串里没有 Team %s 的可用签名证书；请导入对应 .p12。' % (team or '（任意）'))
 
 
+def signature_ok(path):
+    return subprocess.run(['codesign', '--verify', '--strict', str(path)],
+                          capture_output=True).returncode == 0
+
+
 def retag_appex(appex, profile):
     """把扩展的版本号对齐 manifest.json 并重签，避免每次发版都重新编译 widget。"""
     info_path = appex / 'Info.plist'
     info = read_plist(info_path)
     version_name, version_code = manifest_version()
     current = (str(info.get('CFBundleShortVersionString')), str(info.get('CFBundleVersion')))
-    if current == (version_name, version_code):
-        print('扩展版本已一致：%s (%s)，跳过重签。' % current)
+    if current == (version_name, version_code) and signature_ok(appex):
+        print('扩展版本与签名均正常：%s (%s)，跳过重签。' % current)
         return
     teams = decode_profile(profile).get('TeamIdentifier') or []
     identity = available_identity(teams[0] if teams else '')
+    keychain = identity_keychain(identity)
+    if keychain is None:
+        print('提示：签名证书只在「系统」钥匙串，codesign 可能弹出管理员授权。'
+              '把 p12 导入登录钥匙串并授权 codesign 可避免（见 docs/engineering/voice-note-recording.md）。')
     info['CFBundleShortVersionString'] = version_name
     info['CFBundleVersion'] = version_code
     info_path.write_bytes(plistlib.dumps(info, fmt=plistlib.FMT_BINARY))
-    result = subprocess.run(['codesign', '--force', '--sign', identity, '--timestamp=none',
-                             '--preserve-metadata=identifier,entitlements,flags', str(appex)],
-                            capture_output=True)
+    command = ['codesign', '--force', '--sign', identity, '--timestamp=none',
+               '--preserve-metadata=identifier,entitlements,flags']
+    if keychain is not None:
+        command += ['--keychain', str(keychain)]
+    command.append(str(appex))
+    result = subprocess.run(command, capture_output=True)
     if result.returncode != 0:
         fail('扩展重签失败：' + result.stderr.decode(errors='ignore').strip())
     print('已把扩展版本改为 %s (%s) 并用「%s」重签。' % (version_name, version_code, identity))
@@ -150,7 +176,9 @@ def check_appex(appex):
 
     result = subprocess.run(['codesign', '--verify', '--strict', str(appex)], capture_output=True)
     if result.returncode != 0:
-        fail('扩展签名校验失败：' + result.stderr.decode(errors='ignore').strip())
+        fail('扩展签名校验失败：' + result.stderr.decode(errors='ignore').strip()
+             + '\n签名可能被中断过（例如 codesign 等管理员授权时被取消）。'
+               '重新出包（make base-ios-device）可恢复；想免授权重签，见文档里的钥匙串修复。')
 
     embedded = appex / 'embedded.mobileprovision'
     if not embedded.is_file():

@@ -20,6 +20,7 @@ import { getMyUserIdSync } from "@/utils/imNoticeBar";
 import { setChatLocateLoadingVisible, setChatLocateLoadingInline } from "@/utils/chatLocateLoading.uts";
 import { setChatNewMsgTipCount } from "@/utils/chatNewMsgTip.uts";
 import type { ChatViewRuntime } from "./chat-view-runtime";
+import { ChatHistoryGaps } from "./chat-history-gaps";
 import { ChatHistoryCache } from "./chat-history-cache";
 import { t } from "./chat-text";
 
@@ -61,10 +62,12 @@ class ChatWindowBinding {
 export class ChatTimeline {
   private readonly view: ChatViewRuntime;
   readonly historyCache: ChatHistoryCache;
+  readonly historyGaps: ChatHistoryGaps;
 
   constructor(view: ChatViewRuntime) {
     this.view = view;
     this.historyCache = new ChatHistoryCache(view, this.MSG_PAGE_SIZE);
+    this.historyGaps = new ChatHistoryGaps(this, view.session, this.MSG_PAGE_SIZE);
   }
 
   /** 历史消息单页条数（服务端上限 200，见 im-openapi LimitQueryDefault20）。 */
@@ -120,6 +123,12 @@ export class ChatTimeline {
   }
 
   private assignChatRowSlots(rows: ImMsgRow[], indices: number[]): Map<string, string> {
+    // #ifdef APP-IOS
+    // iOS 复用行槽后，多图消息可能保留布局但整行不绘制。按消息 ID 绑定，
+    // 仍由渲染窗口限制挂载数量，离窗后正常释放。
+    return new Map<string, string>();
+    // #endif
+    // #ifndef APP-IOS
     const idsByKind = new Map<string, string[]>();
     for (let i = 0; i < indices.length; i++) {
       const row = rows[indices[i]];
@@ -136,6 +145,7 @@ export class ChatTimeline {
       slots.forEach((slot: number, id: string): void => { keys.set(id, "message-slot:" + kind + ":" + slot); });
     });
     return keys;
+    // #endif
   }
 
   isChatRowDetailed(msgId: string): boolean {
@@ -260,16 +270,17 @@ export class ChatTimeline {
   readonly chatRows = computed<ChatWindowView>((): ChatWindowView => {
     const rows = this.messages.value;
     const state = new ChatWindowView();
+    const count = this.historyGaps.renderCount();
     state.count = rows.length;
     const range = this.chatRenderWindow.value;
     const indices: number[] = [];
-    for (let i = range.start; i < Math.min(range.end, rows.length); i++) {
+    for (let i = range.start; i < Math.min(range.end, count); i++) {
       if (rows[i].historyReservedHeight <= 0) indices.push(i);
     }
     // Keep the same keyed node while an inline video is playing outside the window.
     for (let i = 0; i < this.chatPlayingVideos.value.length; i++) {
       const index = this.chatRowIndices.get(this.chatPlayingVideos.value[i]);
-      if (index != null && index < rows.length && (index < range.start || index >= range.end)) indices.push(index);
+      if (index != null && index < count && (index < range.start || index >= range.end)) indices.push(index);
     }
     indices.sort((a: number, b: number): number => a - b);
     const slots = this.assignChatRowSlots(rows, indices);
@@ -284,7 +295,7 @@ export class ChatTimeline {
       state.entries.push(entry);
       nextIndex = index + 1;
     }
-    if (nextIndex < rows.length) this.appendChatGap(state.entries, nextIndex, rows.length, range);
+    if (nextIndex < count) this.appendChatGap(state.entries, nextIndex, count, range);
     return state;
   });
   chatWorkStage(): string {
@@ -401,7 +412,7 @@ export class ChatTimeline {
   }
 
   updateChatWindow(rebuilt: boolean = false): void {
-    const count = this.messages.value.length;
+    const count = this.historyGaps.renderCount();
     let offset = Math.max(0, this.chatLastScrollTop - this.chatRowsOrigin);
     const anchoring = Date.now() < this.chatWindowAnchorUntil;
     if (anchoring) {
@@ -411,6 +422,7 @@ export class ChatTimeline {
         if (index != null) offset = this.chatRowOffsets.at(index);
       }
     }
+    if (count < this.messages.value.length) offset = Math.min(offset, Math.max(0, this.chatRowOffsets.at(count) - this.chatViewport));
     const compact = !anchoring && !this.chatScrolling.value && !this.historyLock.value;
     const previous = this.chatRenderWindow.value;
     if (!rebuilt && (!compact || this.chatWindowCompact) &&
@@ -421,6 +433,8 @@ export class ChatTimeline {
     const next = this.isInitialChatWindow()
       ? new ImRowWindow(0, count, 0, 0)
       : this.chatRowOffsets.range(offset, this.chatViewport, compact);
+    next.end = Math.min(next.end, count);
+    next.start = Math.min(next.start, next.end);
     this.chatWindowCompact = compact;
     if (!rebuilt && next.start == previous.start && next.end == previous.end) return;
     const active = count > 0 && this.view.session.isChatActive();
@@ -502,6 +516,7 @@ export class ChatTimeline {
   }
 
   resetChatWindow(): void {
+    this.historyGaps.reset();
     this.historyCache.reset();
     this.chatMeasuredHeights.clear();
     this.chatWindowMembers.clear();
@@ -745,6 +760,13 @@ export class ChatTimeline {
       if (Date.now() - this.view.keyboard.kbLandedTs >= 400) {
         this.view.keyboard.bodySlackPx.value = distBottom;
       }
+      if (this.historyGaps.readBoundary.value > 0) {
+        this.nearChatBottom.value = false;
+        this.lastDistBottomPx = Math.max(distBottom, this.NEAR_BOTTOM_PX + 1);
+        this.refreshNewMsgTipCount();
+        this.showJumpLatest.value = this.newMsgTipCount == 0;
+        return;
+      }
       this.nearChatBottom.value = distBottom <= this.NEAR_BOTTOM_PX;
       this.lastDistBottomPx = distBottom;
       // 「N 条新消息」：真贴底（或正被主动滚底）→ 基线推进、提示清零；否则由基线之后
@@ -823,6 +845,7 @@ export class ChatTimeline {
 
   scrollToBottom(): void {
     // 滚底跟进窗口（见 bottomFollowUntilTs）：窗口内的距底余量不算「有消息没看到」
+    this.historyGaps.readFrom(0);
     this.bottomFollowUntilTs = Date.now() + 700;
     this.scrollToAnchorWithSettle("chat-bottom");
   }
@@ -908,6 +931,7 @@ export class ChatTimeline {
       // 回收列表中底部锚点可能尚未渲染，此时保守视为正在读历史。
       let distBottom = this.NEAR_BOTTOM_PX + 1;
       if (endRect != null && endRect.top != null) distBottom = parseFloat(`${endRect.top}`) - bodyBottom;
+      if (this.historyGaps.readBoundary.value > 0) distBottom = Math.max(distBottom, this.NEAR_BOTTOM_PX + 1);
       if (distBottom < 0) {
         distBottom = 0;
       }
@@ -966,6 +990,17 @@ export class ChatTimeline {
     }
     if (this.historyLock.value != true) return;
     this.historyLock.value = false;
+    // #ifdef APP-IOS
+    // 程序化锚点补偿可能不派发 scroll；解锁时同步实际位置和消息窗口。
+    if (this.view.session.isChatActive()) {
+      const body = uni.getElementById("im-chat-body");
+      if (body != null) {
+        this.chatLastScrollTop = Math.max(0, body.scrollTop);
+        this.chatWindowAnchorUntil = 0;
+        this.updateChatWindow(true);
+      }
+    }
+    // #endif
   }
 
   private engageHistoryLock(): void {
@@ -990,6 +1025,7 @@ export class ChatTimeline {
       }
       this.chatScrolling.value = false;
       this.updateChatWindow();
+      this.historyGaps.prefetchVisible();
       this.historyCache.update(this.chatRenderWindow.value);
       // #ifdef APP-HARMONY
       if (this.view.media.harmonyAvaHeldIds.size > 0) {
@@ -1029,7 +1065,10 @@ export class ChatTimeline {
     if (this.chatWindowScrollTimer == 0) {
       this.chatWindowScrollTimer = setTimeout((): void => {
         this.chatWindowScrollTimer = 0;
-        if (this.view.session.isChatActive()) this.updateChatWindow();
+        if (this.view.session.isChatActive()) {
+          this.updateChatWindow();
+          this.historyGaps.prefetchVisible();
+        }
       }, 16);
     }
     if (this.chatScrollIdleTimer == 0) this.waitForChatScrollSettle(160);
@@ -1218,9 +1257,24 @@ export class ChatTimeline {
   private async loadHistory(beforeSeq: number, preserveAnchor: string = ""): Promise<void> {
     const dataStartedAt = beforeSeq <= 0 ? this.historyDiagnostics.startData() : 0;
     const pageStartedAt = beforeSeq > 0 && canRecordLocalDiagnosticLogs() ? Date.now() : 0;
+    const convId = this.view.session.convId.value;
+    const generation = this.historyGaps.generation;
+    let cursor = beforeSeq;
     let res: RequestResponse<any>;
     try {
-      res = await apiImMessages(this.view.session.convId.value, beforeSeq, this.MSG_PAGE_SIZE);
+      // The server pages raw records before applying per-user deletion filters.
+      // An empty visible page can still have a strictly older continuation.
+      while (true) {
+        res = await apiImMessages(convId, cursor, this.MSG_PAGE_SIZE);
+        if (generation != this.historyGaps.generation || !this.view.session.isChatCurrent() || this.view.session.convId.value != convId) return;
+        if (beforeSeq > 0 && this.messages.value.length > 0 && this.messages.value[0].seq != beforeSeq) return;
+        if (apiResCode(res) != SUCCESS_CODE) break;
+        const page = apiResData<UTSJSONObject>(res) as UTSJSONObject | null;
+        if (page == null || page["records"] == null || (page["records"] as UTSJSONObject[]).length > 0 || !readBool(page, "hasMore")) break;
+        const next = readNumber(page, "nextCursor", 0);
+        if (next <= 0 || (cursor > 0 && next >= cursor)) throw new Error(t("Mobile.Message.loadFailed"));
+        cursor = next;
+      }
     } catch (error) {
       const failedAt = pageStartedAt > 0 ? Date.now() : 0;
       if (this.view.session.isChatCurrent()) {
@@ -1512,14 +1566,17 @@ export class ChatTimeline {
     if (msgId.length == 0) {
       return;
     }
-    if (this.findMsgById(msgId) == null) {
+    const target = this.findMsgById(msgId);
+    if (target == null) {
       return;
     }
+    this.historyGaps.readFrom(target.seq);
     // 已揭幕=本页本就可见（会话内跳转）：scroll-into-view 可能被回页时序吃掉，落定后核验
     const alreadySettled = this.listSettled.value == true;
     this.pendingJumpId = "";
     this.scrollToAnchorWithSettle(`msg-${msgId}`);
     this.flashHighlight(msgId);
+    this.historyGaps.prefetchVisible();
     if (alreadySettled) {
       this.locateVerifyVersion += 1;
       // 遮罩交给核验收口（落定/兜底各收一次），jumpToMsg 的 finally 不抢
@@ -1553,13 +1610,6 @@ export class ChatTimeline {
     }
   }
 
-  /**
-   * 定位直达取页（PC focusPinnedMessage 同款）：beforeSeq = 目标 seq+1 一发请求，
-   * 返回页以目标收尾，无需逐页回翻——很早的消息（超出 15 页范围）也一发可达。
-   * 落位走 mergeSyncedMessages：目标通常比现窗表头更老 ⇒ 排序后落新表头；目标
-   * 比表头新 ⇒ 中段插入（时间缺口由滚动分页自然补齐，PC「往中间补了一段」同款
-   * 语义）。直达页成为新表头时 hasMore 随之重算。
-   */
   private async fetchJumpWindow(jumpSeq: number): Promise<void> {
     // ★不装翻页锚点、也不亮顶部加载胶囊：定位是「有意离开当前位置」，保住原视口毫无
     //   意义；而锚点守卫（Android onPreDraw 每帧按锚点内容偏移补偿，见
@@ -1569,14 +1619,17 @@ export class ChatTimeline {
     //   （全局搜索）本就不装，此处对齐成一律不装。
     this.scrollAnchor.value = "";
     try {
-      const dataObj = await this.chatHistoryFetcher(this.view.session.convId.value, jumpSeq + 1, this.JUMP_PAGE_SIZE);
-      if (!this.view.session.isChatCurrent()) return;
+      const convId = this.view.session.convId.value;
+      const generation = this.historyGaps.generation;
+      const dataObj = await this.chatHistoryFetcher(convId, jumpSeq + 1, this.JUMP_PAGE_SIZE);
+      if (generation != this.historyGaps.generation || !this.view.session.isChatCurrent() || this.view.session.convId.value != convId) return;
       if (dataObj == null || dataObj["records"] == null) return;
       const records = dataObj["records"] as UTSJSONObject[];
       if (records.length > 0) {
         const headSeqBefore = this.messages.value.length > 0 ? this.messages.value[0].seq : 0;
+        this.historyGaps.trackPage(records);
         this.mergeSyncedMessages(records);
-        if (this.messages.value.length > 0 && this.messages.value[0].seq < headSeqBefore) {
+        if (this.messages.value.length > 0 && (headSeqBefore == 0 || this.messages.value[0].seq < headSeqBefore)) {
           this.hasMore.value = readBool(dataObj, "hasMore");
         }
         this.view.realtime.refreshReadStatus();
@@ -1864,6 +1917,7 @@ export class ChatTimeline {
       if (records.length > 0) {
         setCachedChatRecords(this.view.session.convId.value, records);
       }
+      this.historyGaps.trackPage(records);
       this.mergeSyncedMessages(records);
       this.view.realtime.scheduleReadRefresh();
       // 回前台/回页补来的新消息：重算「N 条新消息」（进页揭示前的列表未落定则跳过，
@@ -1998,6 +2052,7 @@ export class ChatTimeline {
     if (cached != null) {
       this.loading.value = false;
       this.loadFailed.value = false;
+      this.historyGaps.reset();
       this.messages.value = [];
       // 缓存即接口原文（降序 新→旧），与 loadHistory 同款逐条 unshift 后头部为最旧
       this.mergeSyncedMessages(cached);

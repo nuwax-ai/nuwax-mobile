@@ -35,13 +35,12 @@
     </view>
 
     <!-- 成员列表（长按浮层期间锁滚动 direction=none；页面级触摸收浮层 + 吞击守卫，消息列表同款；
-         滚到底展开下一渲染窗——数据链后台自续，scroll-view 不回收行故按窗建行） -->
+         成员数据按游标补齐，行按视口挂载） -->
     <scroll-view
       class="gm-body"
       :direction="rowMenuVisible ? 'none' : 'vertical'"
       :show-scrollbar="false"
       @scroll="handleListScroll"
-      @scrolltolower="handleListReachLower"
       @touchstart="handlePageTouchStart($event)"
       @touchend="handlePageTouchEnd($event)"
       @touchcancel="handlePageTouchCancel($event)"
@@ -58,6 +57,7 @@
           操作项按行权限生成（设·撤管理员/添加到智联录/删除），点击经 handleRowMenuAct 分发。
           ★key 只用 userId：旧复合键（含 role/contactState）是给左滑按钮区宽度重建用的，已废。
         -->
+        <view :style="memberRange.beforeStyle" />
         <view v-for="m in visibleMembers" :key="m.userId">
           <view
             :id="`row-${m.userId}`"
@@ -127,14 +127,15 @@
             </view>
           </view>
         </view>
-        <view v-if="filteredMembers.length == 0" class="gm-state">
+        <view :style="memberRange.afterStyle" />
+        <view v-if="!chainRunning && !chainFailed && filteredMembers.length == 0" class="gm-state">
           <text class="gm-state__text">{{ t("Mobile.AgentSearch.emptyResult") }}</text>
         </view>
         <!-- 后台翻页链断：点此从断点续拉；链进行中 / 还有未展开渲染的行 → 加载中 -->
         <view v-else-if="chainFailed" class="gm-state" @click="handleChainRetry">
           <text class="gm-state__text">{{ t("Mobile.Message.loadFailed") }}</text>
         </view>
-        <view v-else-if="tailLoading" class="gm-state">
+        <view v-else-if="chainRunning" class="gm-state">
           <text class="gm-state__text">{{ t("Mobile.Page.loadingMore") }}</text>
         </view>
         <view class="gm-tail" />
@@ -207,7 +208,8 @@
   import { switchMainTab } from "@/utils/mainTabNavigation";
 
   import { computed, getCurrentInstance, ref, watch, type ComponentPublicInstance } from "vue";
-  import { onHide, onLoad, onShow } from "@dcloudio/uni-app";
+  import { useImListWindow } from "@/hooks/useImListWindow";
+  import { onHide, onLoad, onShow, onUnload } from "@dcloudio/uni-app";
   import { SUCCESS_CODE } from "@/constants/codes.constants";
   import { imAvatarDisplayUrl, resolveImAvatarDisplay } from "@/utils/imAvatarDisplay";
   import {
@@ -277,7 +279,7 @@
     /** 禁言到期时刻（毫秒时间戳；0 = 没被禁言过）。服务端 ConversationMemberDto.muteEndTime。 */
     muteEndTime: number = 0;
     /** ★此刻是否禁言中：muteEndTime > 当前时间。解析时算好（模板不调方法，同 agentModeLabel），
-     *  禁言/解除后由操作处原地改两个字段再 scheduleRowsRefresh。 */
+     *  禁言/解除后由操作处原地改两个字段再 memberWindow.refreshSoon。 */
     muted: boolean = false;
   }
 
@@ -328,14 +330,6 @@
     return out;
   });
 
-  // ===== 渐进加载与渐进渲染（terminal-group-members 同款思路，两层各管一事）：
-  //       ①数据：首页 100 条先渲染，后续页后台串行补齐（chainMembers）——链完成后
-  //         搜索过滤即全量口径；②渲染：scroll-view 不回收已建行，按 renderCount
-  //         步进建行，滚到底（scrolltolower）再展开下一窗，500 人群不一次建全量节点。 =====
-  /** 渲染窗口步长（行）：滚到底 +50。 */
-  const RENDER_STEP = 50;
-  /** 当前渲染窗口行数（loadAll 整表刷新时复位）。 */
-  const renderCount = ref<number>(RENDER_STEP);
   /** 后台翻页链进行中（尾部「加载中」）。 */
   const chainRunning = ref<boolean>(false);
   /** 后台翻页链失败（尾部可点击重试：从断点 cursor 续拉）。 */
@@ -346,22 +340,10 @@
   let chainCursor = "";
   /** 链累计的原始 records（含首页；全量到账后回写 @ 两入口复用的成员缓存）。 */
   let chainRawRecords: UTSJSONObject[] = [];
-  /** 链已拉页数护栏（30 页=3000 人，防服务端异常 nextCursor 死循环）。 */
-  let chainPages = 0;
-
-  /** 渲染窗口：搜索过滤结果按 renderCount 切片（不满一窗=全量直出）。 */
-  const visibleMembers = computed((): GmMember[] => {
-    const all = filteredMembers.value;
-    if (all.length <= renderCount.value) {
-      return all;
-    }
-    return all.slice(0, renderCount.value);
-  });
-
-  /** 尾部「加载中」显隐：后台翻页进行中，或已过滤出但未展开渲染的行还有余量。 */
-  const tailLoading = computed((): boolean => {
-    return chainRunning.value || visibleMembers.value.length < filteredMembers.value.length;
-  });
+  const memberWindow = useImListWindow((): number => filteredMembers.value.length, 48);
+  const memberRange = memberWindow.range;
+  const visibleMembers = computed((): GmMember[] =>
+    filteredMembers.value.slice(memberRange.value.start, memberRange.value.end));
 
   // ===== 长按行操作浮层 / 页面触摸守卫（消息列表 message.uvue 同款，声明顺序满足
   //       UTS 先声明后调用；操作分发 handleRowMenuAct 定义在各操作处理器之后）=====
@@ -530,7 +512,8 @@
    *  Android 子视图 touchmove 在 touchslop 拦截后断流，滚动事件是兜底清路），
    *  置滚动中标记（160ms 静止复位），并收起长按浮层（浮层开着时 direction 已锁
    *  none，实际触发多为开浮层瞬间的惯性尾巴）。 */
-  function handleListScroll(): void {
+  function handleListScroll(e: UniScrollEvent): void {
+    memberWindow.update(e.detail.scrollTop);
     clearRowTouch();
     if (listScrolling.value != true) {
       listScrolling.value = true;
@@ -759,12 +742,7 @@
     return gmAvaStyle + "; background-image: " + avatarGradient(token) + ";";
   }
 
-  // ===== 整表重建强制重渲（im-msg-read-status scheduleRowsRefresh 同款）=====
-  /** App-Android 不追踪 ref 数组内实例属性的原地变更（ba6a72f18 消息列表同款平台
-   * 缺陷）：@error 置 avatarFailed / 异步解析回填 avatar 后 v-for 行不重渲，头像
-   * 停在失败图的空渲染上，直到下一次偶然的组件重渲（点行等）才落字母兜底。写回后
-   * 去抖合并一次整表重建赋值强制重渲（key 稳定元素复用，iOS/H5 无副作用）。 */
-  let rowsRefreshTimer = 0;
+  // Android 实例属性回填后，合并刷新当前窗口。
 
   function copyMembers(live: GmMember[]): GmMember[] {
     const copy: GmMember[] = [];
@@ -774,17 +752,11 @@
     return copy;
   }
 
-  function scheduleRowsRefresh(): void {
-    if (rowsRefreshTimer != 0) return;
-    rowsRefreshTimer = setTimeout((): void => {
-      rowsRefreshTimer = 0;
-      members.value = copyMembers(members.value);
-    }, 50);
-  }
+
 
   function handleAvatarError(m: GmMember): void {
     m.avatarFailed = true;
-    scheduleRowsRefresh();
+    memberWindow.refreshSoon();
   }
 
   /** 批量解析头像展示地址（/api/f/ 受保护与远程 SVG；H5 裸连 <img> 会被 ORB 拦）。
@@ -808,19 +780,13 @@
         if (resolved != raw && resolved != row.avatar) {
           row.avatar = resolved;
           row.avatarFailed = false; // 首帧失败可能已标死字母兜底，解析成功救回
-          scheduleRowsRefresh();
+          memberWindow.refreshSoon();
         }
       });
     }
   }
 
-  /** 滚到底：展开下一渲染窗（数据链后台自续，这里只管建行）+ 补解析新窗头像。 */
-  function handleListReachLower(): void {
-    if (renderCount.value < filteredMembers.value.length) {
-      renderCount.value += RENDER_STEP;
-      resolveRowAvatars();
-    }
-  }
+  watch(visibleMembers, (): void => { resolveRowAvatars(); });
 
   // ===== 行级权限（对齐 PC lib/memberList：服务端才是权威，这里只控入口） =====
 
@@ -1094,6 +1060,7 @@
     contactStates = null;
     try {
       const res = await apiImContacts();
+      if (session != membersSession) return;
       if (apiResCode(res) != SUCCESS_CODE) {
         return;
       }
@@ -1164,7 +1131,10 @@
    *  挂 chainFailed 由尾部点击续拉。loadAll 首屏渲染后点火即走、不 await。 */
   async function chainMembers(session: number, startCursor: string): Promise<void> {
     let cursor = startCursor;
-    while (cursor.length > 0 && chainPages < 30) {
+    const visited = new Set<string>();
+    const ids = new Set<string>();
+    for (let i = 0; i < members.value.length; i++) ids.add(members.value[i].userId);
+    while (cursor.length > 0) {
       chainCursor = cursor;
       chainRunning.value = true;
       chainFailed.value = false;
@@ -1172,18 +1142,19 @@
       if (session != membersSession) {
         return; // 在途整表重载（onShow/角色变更/加人）：旧链作废，链状态由新会话复位
       }
-      if (page == null) {
+      if (page == null || (page.nextCursor.length > 0 && (page.nextCursor == cursor || visited.has(page.nextCursor)))) {
         chainRunning.value = false;
         chainFailed.value = true;
         return;
       }
-      chainPages++;
+      visited.add(cursor);
       const rows = members.value;
       const added: GmMember[] = [];
       for (let i = 0; i < page.records.length; i++) {
-        chainRawRecords.push(page.records[i]);
         const m = parseMemberRow(page.records[i]);
-        if (m != null) {
+        if (m != null && !ids.has(m.userId)) {
+          ids.add(m.userId);
+          chainRawRecords.push(page.records[i]);
           rows.push(m);
           added.push(m);
         }
@@ -1192,7 +1163,7 @@
       rows.sort((a: GmMember, b: GmMember): number => b.role - a.role);
       members.value = copyMembers(rows);
       resolveRowAvatars();
-      if (page.nextCursor.length == 0 || page.nextCursor == cursor) {
+      if (page.nextCursor.length == 0) {
         break;
       }
       cursor = page.nextCursor;
@@ -1224,10 +1195,9 @@
     chainRunning.value = false;
     chainFailed.value = false;
     chainCursor = "";
-    chainPages = 0;
-    renderCount.value = RENDER_STEP;
     try {
       const res = await apiImConvDetail(convId.value);
+      if (session != membersSession) return;
       if (apiResCode(res) == SUCCESS_CODE) {
         const dataRaw = apiResData<any>(res);
         const dataObj = dataRaw != null ? (dataRaw as UTSJSONObject) : null;
@@ -1236,6 +1206,7 @@
         }
       }
       const page = await apiImConvMembersPage(convId.value, "");
+      if (session != membersSession) return;
       if (page == null) {
         loading.value = false;
         loadFailed.value = true;
@@ -1256,6 +1227,7 @@
       out.sort((a: GmMember, b: GmMember): number => b.role - a.role);
       members.value = out;
       resolveRowAvatars();
+      chainRunning.value = page.nextCursor.length > 0;
       loading.value = false;
       inited = true;
       // 智联录关系标记（决定「添加到智联录」按钮显隐）；失败静默=当无关系处理
@@ -1272,6 +1244,8 @@
         writeMembersCache(session);
       }
     } catch (_error) {
+      if (session != membersSession) return;
+      chainRunning.value = false;
       loading.value = false;
       loadFailed.value = true;
     }
@@ -1436,7 +1410,7 @@
         m.agentModeLabel = t(agentModeLabelKey(mode));
         // ★App-Android 不追踪 ref 数组内实例属性的原地变更（本页 avatarFailed/avatar
         //   同款平台缺陷）：写回后须去抖整表重建一次，否则标签停在旧模式上。
-        scheduleRowsRefresh();
+        memberWindow.refreshSoon();
         // @ 两入口复用的成员快照随模式写入变脏；失效即可（下次取用自会重拉）
         invalidateCachedConvMembers(convId.value);
         const dataRaw = apiResData<any>(res);
@@ -1605,7 +1579,7 @@
    *   而对方还在继续发消息（后端 MuteResult 的 javadoc 点名了这个坑）。
    * ★行上的到期时刻取回包的 muteEndTime（服务端 authoritative，且是**截断到秒**的，
    *   自己算 now+sec 会和库里差最多 1 秒）；为 null ⇒ 没禁言（解禁/被跳过）。
-   * ★改完必须 scheduleRowsRefresh：App-Android 不追踪 ref 数组内实例属性的原地变更，
+   * ★改完必须 memberWindow.refreshSoon：App-Android 不追踪 ref 数组内实例属性的原地变更，
    *   不整表重建赋值的话「禁言中」标签不会出现/消失（本页头像 @error 同款平台缺陷）。
    */
   async function submitMemberMute(m: GmMember, durationSec: number): Promise<void> {
@@ -1655,7 +1629,7 @@
             title: translateFn("Mobile.Message.groupMemberUnmuteDone", toI18nParams(params), ""),
             icon: "none",
           });
-          scheduleRowsRefresh();
+          memberWindow.refreshSoon();
         } else {
           // 回包没给到期时刻时按本地估算兜底（只影响标签显隐，不影响服务端判定）
           m.muteEndTime = until > 0 ? until : Date.now() + durationSec * 1000;
@@ -1665,7 +1639,7 @@
             title: translateFn("Mobile.Message.groupMemberMuteDone", toI18nParams(params), ""),
             icon: "none",
           });
-          scheduleRowsRefresh();
+          memberWindow.refreshSoon();
         }
       } else {
         // 服务端才是权限与合法性权威（IM_30001 越权 / IM_90001 时长超限 / IM_20104 不在群）
@@ -1806,10 +1780,7 @@
 
   // 搜索过滤会整表重排（气泡锚定的行矩形失效）：输入即收浮层；过滤结果换了一批
   // 可见行（可能带未解析头像），补一轮窗口内头像解析
-  watch(query, (_val: string) => {
-    closeRowMenu();
-    resolveRowAvatars();
-  });
+  watch(query, (_val: string) => { closeRowMenu(); });
 
   onShow(() => {
     if (skipNextShowReload) {
@@ -1820,6 +1791,10 @@
     if (inited) {
       loadAll();
     }
+  });
+
+  onUnload(() => {
+    membersSession++;
   });
 
   onHide(() => {
@@ -1977,7 +1952,7 @@
   /* ===== 成员行内容（透明行直接排在页底色上，行高收紧；
      ★行高由 min-height 兜底主导——头 36 + padding 2×5 = 46 < 48，改间距须连 min-height 一起动） ===== */
   .gm-row {
-    min-height: 48px;
+    height: 48px;
     padding: 5px 16px;
     display: flex;
     flex-direction: row;

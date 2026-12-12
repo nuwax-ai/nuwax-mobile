@@ -14,6 +14,8 @@ export class ChatHistoryCache {
   private window: ImRowWindow = new ImRowWindow(0, 0, 0, 0);
   private keep: ChatHistoryRange = new ChatHistoryRange(0, 0);
   private lastRows: ImMsgRow[] | null = null;
+  private indexedCount = 0;
+  private residentIndices: number[] = [];
   private timer = 0;
   private generation = 0;
   private inFlight = false;
@@ -39,6 +41,8 @@ export class ChatHistoryCache {
     this.generation++;
     this.inFlight = false;
     this.lastRows = null;
+    this.indexedCount = 0;
+    this.residentIndices = [];
     this.keep = new ChatHistoryRange(0, 0);
     this.window = new ImRowWindow(0, 0, 0, 0);
     this.lastFailureCursor = 0;
@@ -50,7 +54,13 @@ export class ChatHistoryCache {
     this.recordChars = 0;
   }
 
+  /** An external edit or revocation may replace a cold row in place. Reindex on the next pass. */
   forgetRecord(msgId: string): void {
+    this.lastRows = null;
+    this.dropRecord(msgId);
+  }
+
+  private dropRecord(msgId: string): void {
     const cached = this.records.get(msgId);
     if (cached == null) return;
     this.recordChars -= cached.length;
@@ -65,13 +75,13 @@ export class ChatHistoryCache {
       if (record == null || readString(record, "convId") != convId) continue;
       const id = readString(record, "msgId");
       if (id.length == 0) continue;
-      this.forgetRecord(id);
+      this.dropRecord(id);
       const text = JSON.stringify(record);
       if (text == null || text.length == 0 || text.length > this.RECORD_CHAR_LIMIT) continue;
       while (this.records.size >= this.RECORD_LIMIT || this.recordChars + text.length > this.RECORD_CHAR_LIMIT) {
         let oldest = "";
         this.records.forEach((_value: string, key: string): void => { if (oldest.length == 0) oldest = key; });
-        this.forgetRecord(oldest);
+        this.dropRecord(oldest);
       }
       this.records.set(id, text);
       this.recordChars += text.length;
@@ -87,7 +97,7 @@ export class ChatHistoryCache {
         const record = JSON.parse<UTSJSONObject>(text);
         if (record != null) result.push(record);
       } catch (_error) {
-        this.forgetRecord(id);
+        this.dropRecord(id);
       }
     });
     return result;
@@ -117,28 +127,35 @@ export class ChatHistoryCache {
     }
     if (changes.size > 0) {
       this.restored += changes.size;
+      changes.forEach((_row: ImMsgRow, index: number): void => { this.residentIndices.push(index); });
       this.resident += changes.size;
       timeline.applyHistoryRowBodies(changes);
     }
     return changes.size;
   }
 
-  private prune(rows: ImMsgRow[], range: ChatHistoryRange): void {
+  private prune(rows: ImMsgRow[], range: ChatHistoryRange, reindex: boolean): void {
     const timeline = this.view.timeline;
     const tail = Math.max(0, rows.length - this.pageSize);
     const changes = new Map<number, ImMsgRow>();
-    this.resident = 0;
-    for (let i = 0; i < rows.length; i++) {
+    // Cold rows cannot be evicted twice. A window-only move revisits the previous
+    // residents (including local/selected/media exceptions) and newly restored rows.
+    const kept: number[] = [];
+    const count = reindex ? rows.length : this.residentIndices.length;
+    for (let j = 0; j < count; j++) {
+      const i = reindex ? j : this.residentIndices[j];
       const row = rows[i];
       if (row.historyReservedHeight > 0) continue;
       if ((i >= range.start && i < range.end) || i >= tail || row.local || row.status != 1 || row.seq <= 0 ||
           timeline.isChatVideoPinned(row.msgId) || row.msgId == this.view.media.playingAudioId.value ||
           this.view.messageActions.keepHistoryRow(row.msgId)) {
-        this.resident++;
+        kept.push(i);
         continue;
       }
       changes.set(i, parkHistoryRow(row, timeline.rememberHistoryRowHeight(i, row.msgId)));
     }
+    this.residentIndices = kept;
+    this.resident = kept.length;
     if (changes.size > 0) {
       this.evicted += changes.size;
       timeline.applyHistoryRowBodies(changes);
@@ -169,7 +186,7 @@ export class ChatHistoryCache {
   private async restore(rows: ImMsgRow[], at: number): Promise<void> {
     const page = chatHistoryPageAt(at, rows.length, this.pageSize);
     let last = page.end - 1;
-    while (last >= page.start && rows[last].seq <= 0) last--;
+    while (last >= page.start && (rows[last].seq <= 0 || rows[last].historyReservedHeight <= 0)) last--;
     if (last < page.start) return;
     const cursor = chatHistoryRestoreCursor(rows[last].seq);
     if (cursor <= 0 || (this.lastFailureCursor == cursor && Date.now() - this.lastFailureAt < 1500)) return;
@@ -218,10 +235,12 @@ export class ChatHistoryCache {
     }
     if (!this.view.session.isChatActive()) return;
     const keep = chatHistoryKeepRange(rows.length, this.window.start, this.window.end, this.pageSize);
-    if (this.lastRows !== rows || this.keep.start != keep.start || this.keep.end != keep.end) {
+    const reindex = this.lastRows !== rows || this.indexedCount != rows.length;
+    if (reindex || this.keep.start != keep.start || this.keep.end != keep.end) {
       this.keep = keep;
       this.lastRows = rows;
-      this.prune(rows, keep);
+      this.indexedCount = rows.length;
+      this.prune(rows, keep, reindex);
     }
     if (this.inFlight) return;
     const at = this.choosePage(rows);

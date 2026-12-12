@@ -41,6 +41,7 @@
         direction="vertical"
         :show-scrollbar="false"
         :scroll-into-view="anchor"
+        @scroll="handleMemberScroll"
       >
         <!-- 所有人（仅群聊·单选态；多选时隐藏） -->
         <view
@@ -56,38 +57,39 @@
         </view>
 
         <!-- 拼音首字母分组 -->
-        <view v-for="g in groups" :key="g.letter" :id="anchorIdOf(g.letter)">
-          <view class="at-group-head">
-            <text class="at-group-head__text">{{ g.letter }}</text>
+        <view :style="memberRange.beforeStyle" />
+        <view v-for="entry in visibleEntries" :key="entry.key">
+          <view v-if="entry.letter.length > 0" :id="anchorIdOf(entry.letter)" class="at-group-head">
+            <text class="at-group-head__text">{{ entry.letter }}</text>
           </view>
           <view
-            v-for="m in g.members"
-            :key="m.userId"
+            v-else
             class="at-row"
             hover-class="at-row--active"
-            @click="handleRowTap(m)"
+            @click="handleRowTap(entry.member)"
           >
             <view
               v-if="multiMode"
               class="at-check"
-              :class="{ 'at-check--on': isSelected(m) }"
+              :class="{ 'at-check--on': isSelected(entry.member) }"
             >
-              <svg-icon v-if="isSelected(m)" name="icon-Check" size="11" unit="px" color="#ffffff" />
+              <svg-icon v-if="isSelected(entry.member)" name="icon-Check" size="11" unit="px" color="#ffffff" />
             </view>
             <image
-              v-if="m.avatar.length > 0 && m.avatarFailed != true"
+              v-if="entry.member.avatar.length > 0 && entry.member.avatarFailed != true"
               class="at-ava"
-              :src="m.avatar"
+              :src="entry.member.avatar"
               mode="aspectFill"
-              @error="handleAvaError(m)"
+              @error="handleAvaError(entry.member)"
             />
-            <view v-else class="at-ava" :style="{ backgroundImage: avatarGradient(m.token) }">
-              <text class="at-ava__letter">{{ avatarLetter(m.token) }}</text>
+            <view v-else class="at-ava" :style="{ backgroundImage: avatarGradient(entry.member.token) }">
+              <text class="at-ava__letter">{{ avatarLetter(entry.member.token) }}</text>
             </view>
-            <text class="at-name text-ellipsis">{{ m.token }}</text>
+            <text class="at-name text-ellipsis">{{ entry.member.token }}</text>
           </view>
         </view>
 
+        <view :style="memberRange.afterStyle" />
         <view v-if="loading" class="at-state">
           <text class="at-state__text">{{ t("Mobile.Page.loadingMore") }}</text>
         </view>
@@ -134,8 +136,10 @@
 </template>
 
 <script setup lang="uts">
-  import { computed, nextTick, ref } from "vue";
-  import { onLoad, onReady } from "@dcloudio/uni-app";
+  import { ImRowOffsets, ImRowWindow } from "@/utils/im/rowWindow";
+  import { computed, nextTick, ref, watch } from "vue";
+  import { useImWindowRefresh } from "@/hooks/useImListWindow";
+  import { onLoad, onReady, onResize } from "@dcloudio/uni-app";
   import { SUCCESS_CODE } from "@/constants/codes.constants";
   import { apiUserInfo } from "@/servers/account";
   import { apiImConvMembersAll, IM_AT_PICK_EVENT } from "@/servers/im";
@@ -176,6 +180,23 @@
   class AtGroup {
     letter: string = "";
     members: AtMember[] = [];
+  }
+
+  class AtDirectoryEntry {
+    key: string;
+    letter: string;
+    member: AtMember;
+    constructor(letter: string, member: AtMember) {
+      this.letter = letter;
+      this.member = member;
+      this.key = letter.length > 0 ? "letter-" + letter : "member-" + member.userId;
+    }
+  }
+
+  class AtDirectory {
+    entries: AtDirectoryEntry[] = [];
+    offsets = new ImRowOffsets();
+    anchors = new Map<string, number>();
   }
 
   // ===== 页面入参（聊天页携带）=====
@@ -272,6 +293,40 @@
     return q.length == 0 || MENTION_ALL.indexOf(q) >= 0;
   });
 
+  const directory = computed((): AtDirectory => {
+    const result = new AtDirectory();
+    const heights: number[] = [];
+    const list = groups.value;
+    for (let i = 0; i < list.length; i++) {
+      const group = list[i];
+      result.anchors.set(group.letter, heights.length);
+      result.entries.push(new AtDirectoryEntry(group.letter, new AtMember()));
+      heights.push(31);
+      for (let j = 0; j < group.members.length; j++) {
+        result.entries.push(new AtDirectoryEntry("", group.members[j]));
+        heights.push(58);
+      }
+    }
+    result.offsets.replace(heights);
+    return result;
+  });
+  let scrollOffset = 0;
+  let viewport = uni.getWindowInfo().windowHeight;
+  const memberRange = ref<ImRowWindow>(directory.value.offsets.range(0, viewport));
+  const visibleEntries = computed((): AtDirectoryEntry[] =>
+    directory.value.entries.slice(memberRange.value.start, memberRange.value.end));
+  function updateMemberRange(): void {
+    const next = directory.value.offsets.range(Math.max(0, scrollOffset - (showAllRow.value ? 58 : 0)), viewport);
+    if (!next.matches(memberRange.value)) memberRange.value = next;
+  }
+  function handleMemberScroll(e: UniScrollEvent): void {
+    scrollOffset = e.detail.scrollTop;
+    updateMemberRange();
+  }
+  watch(directory, (): void => { updateMemberRange(); });
+  watch(showAllRow, (): void => { updateMemberRange(); });
+  onResize((e: OnResizeOptions): void => { viewport = e.size.windowHeight; updateMemberRange(); });
+
   const selectedCount = computed((): number => selectedIds.value.length);
 
   const selectedText = computed((): string => tCount("Mobile.Message.mentionSelectedCount", selectedIds.value.length));
@@ -336,28 +391,12 @@
     return selectedIds.value.indexOf(m.userId) >= 0;
   }
 
-  // ===== 整表重建强制重渲（im-group-members baf33939f scheduleRowsRefresh 同款）=====
-  /** App-Android 不追踪 ref 数组内实例属性的原地变更：@error 置 avatarFailed /
-   * 异步解析回填 avatar 后 v-for 行不重渲，头像停在失败图的空渲染上（既不出图也
-   * 不落字母兜底）。写回后去抖合并一次整表重建赋值强制重渲（key 稳定元素复用，
-   * iOS/H5 无副作用）。 */
-  let rowsRefreshTimer = 0;
-
-  function copyMembers(live: AtMember[]): AtMember[] {
-    const copy: AtMember[] = [];
-    for (let i = 0; i < live.length; i++) {
-      copy.push(live[i]);
-    }
-    return copy;
-  }
-
-  function scheduleRowsRefresh(): void {
-    if (rowsRefreshTimer != 0) return;
-    rowsRefreshTimer = setTimeout((): void => {
-      rowsRefreshTimer = 0;
-      members.value = copyMembers(members.value);
-    }, 50);
-  }
+  const scheduleRowsRefresh = useImWindowRefresh((): void => {
+    const range = memberRange.value;
+    const offsets = directory.value.offsets;
+    memberRange.value = new ImRowWindow(range.start, range.end, offsets.at(range.start),
+      offsets.at(directory.value.entries.length) - offsets.at(range.end));
+  });
 
   function handleAvaError(m: AtMember): void {
     m.avatarFailed = true;
@@ -370,9 +409,9 @@
    * 未解析时 avatar=raw 透传非空；★写回须复位 avatarFailed（首帧失败可能已标死
    * 字母兜底，解析成功救回）。头像盒 44px=88 口径（缓存键含尺寸，与他页不混用）。 */
   function resolveRowAvatars(): void {
-    const live = members.value;
-    for (let i = 0; i < live.length; i++) {
-      const row = live[i];
+    const entries = visibleEntries.value;
+    for (let i = 0; i < entries.length; i++) {
+      const row = entries[i].member;
       // 空串=H5/鸿蒙未解析的受保护地址（先藏图）、等于原址=App 透传——两种都须解析；
       // 已解析（非空且≠原址）跳过（旧「!= raw」单条件会跳过藏图空串行）
       const raw = row.avatarRaw;
@@ -388,6 +427,8 @@
       });
     }
   }
+
+  watch(visibleEntries, (): void => { resolveRowAvatars(); });
 
   /**
    * 成员数据源：群聊/团队拉会话成员（同聊天页 loadMembers 的 token 口径
@@ -499,6 +540,10 @@
 
   /** 点击索引字母：scroll-into-view 滚到分组头（清空再赋值，连续点击才生效）。 */
   function scrollToLetter(letter: string): void {
+    const index = directory.value.anchors.get(letter);
+    if (index == null) return;
+    scrollOffset = directory.value.offsets.at(index) + (showAllRow.value ? 58 : 0);
+    updateMemberRange();
     const target = anchorIdOf(letter);
     anchor.value = "";
     nextTick(() => {
@@ -556,6 +601,7 @@
   function handleClose(): void {
     uni.navigateBack({ delta: 1 });
   }
+
 
   onLoad((options: any) => {
     convId.value = readOption(options, "convId");
@@ -707,6 +753,8 @@
   }
 
   .at-group-head {
+    box-sizing: border-box;
+    height: 31px;
     padding: 10px 16px 4px;
     background-color: #ffffff;
   }
@@ -719,6 +767,8 @@
   }
 
   .at-row {
+    box-sizing: border-box;
+    height: 58px;
     padding: 7px 16px;
     display: flex;
     flex-direction: row;

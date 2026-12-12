@@ -15,6 +15,7 @@ import { apiResCode, apiResData } from "@/utils/apiResponse";
 import { mergeAgentStatusItems, parseAgentStatusDetail } from "@/utils/im/imAgentStatus";
 import { preserveImPrependAnchor, forceScrollToElement } from "@/utils/im/imPrependAnchor";
 import { createListDiagnosticPerformance } from "@/utils/diagnostics/index";
+import { noteImLocalSeq } from "@/utils/im/imSeqWatermarks";
 import { ChatScrollMemo, getCachedChatRecords, setCachedChatRecords, setCachedChatScroll } from "@/utils/im/imChatCache";
 import { getMyUserIdSync } from "@/utils/imNoticeBar";
 import { setChatLocateLoadingVisible, setChatLocateLoadingInline } from "@/utils/chatLocateLoading.uts";
@@ -1107,11 +1108,15 @@ export class ChatTimeline {
       indices.set(rows[i].msgId, i);
       if (rows[i].clientMsgId.length > 0) clientIndices.set(rows[i].clientMsgId, i);
     }
+    // 本会话已持有的最大 seq：并入后推进 sync 水位线（断线重连补拉只拉这之后的消息）
+    let maxSeq = 0;
     for (let i = 0; i < records.length; i++) {
       const record = records[i];
       if (record == null || readString(record, "convId") != this.view.session.convId.value) continue;
       const msgId = readString(record, "msgId");
       if (msgId.length == 0) continue;
+      const recordSeq = readNumber(record, "seq", 0);
+      if (recordSeq > maxSeq) maxSeq = recordSeq;
       let index = indices.get(msgId);
       if (index == null) index = clientIndices.get(readString(record, "clientMsgId"));
       const revision = Math.max(readNumber(record, "editTime", 0), readNumber(record, "revokeTime", 0));
@@ -1147,6 +1152,9 @@ export class ChatTimeline {
         rows.push(row);
       }
       changed.add(msgId);
+    }
+    if (maxSeq > 0) {
+      noteImLocalSeq(this.view.session.convId.value, maxSeq);
     }
     if (changed.size == 0) return false;
     // 本地未确认行 seq=0：失败行按创建锚回到发送时刻的位置（否则文件发送失败后，
@@ -1857,6 +1865,8 @@ export class ChatTimeline {
     }
     rows.splice(insertAt, 0, row);
     this.messages.value = rows;
+    // 本机已持有该消息 ⇒ 推进 sync 水位线（seq<=0 的本地未确认行在模块内被忽略）
+    noteImLocalSeq(this.view.session.convId.value, row.seq);
     // 经 messages.value 取代理实例再解析（loadHistory/sendMediaWithRow 同款约束）：
     // App 端改原始对象属性不触发视图刷新——否则受保护图片改写成可展示地址后
     // <image> 仍持旧地址，表现为「列表里图不显示、点击却能放大」（点击经代理

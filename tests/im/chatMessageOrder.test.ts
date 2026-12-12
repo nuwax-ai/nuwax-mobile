@@ -69,7 +69,7 @@ it("places incoming messages after failed anchored sends and before pending send
   const Timeline = loadUtsClass("pages/message/components/chat-view-runtime/chat-timeline.uts", "ChatTimeline", {
     ...chatTimelineImports, msgRowPosKey, createListDiagnosticPerformance: () => ({}),
   }, "APP-HARMONY");
-  const timeline = new Timeline({ session: { isChatActive: () => false } });
+  const timeline = new Timeline({ session: { isChatActive: () => false, convId: { value: "a" } } });
   timeline.scheduleJumpLatestCheck = vi.fn();
   timeline.reportReadAuto = vi.fn();
   timeline.messages.value = [

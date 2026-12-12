@@ -1,0 +1,192 @@
+import { computed, ref } from "vue";
+import { msgRowPosKey, readBool, readNumber, readString } from "../chat-view-model/message-record";
+import type { ChatSession } from "./chat-session";
+import type { ChatTimeline } from "./chat-timeline";
+
+/** Open interval between two pages fetched independently. Both boundary messages are known. */
+class HistoryGap {
+  readonly after: number;
+  readonly before: number;
+  constructor(after: number, before: number) {
+    this.after = after;
+    this.before = before;
+  }
+}
+
+/** Tracks disjoint pages and fills their open intervals from the reader toward newer messages. */
+export class ChatHistoryGaps {
+  private readonly timeline: ChatTimeline;
+  private readonly session: ChatSession;
+  private readonly pageSize: number;
+  private readonly intervals = ref<HistoryGap[]>([]);
+  readonly loadingAfter = ref<number>(0);
+  private failedAfter = 0;
+  generation = 0;
+
+  private readonly readingFrom = ref<number>(0);
+
+  /** End the scroll extent at the first unfilled gap after a search hit. Otherwise
+   * a fast swipe or a slow request could still take the reader straight to the live tail. */
+  readonly readBoundary = computed((): number => {
+    const from = this.readingFrom.value;
+    if (from <= 0) return 0;
+    let boundary = 0;
+    this.intervals.value.forEach((gap: HistoryGap): void => {
+      if (gap.after >= from && (boundary == 0 || gap.after < boundary)) boundary = gap.after;
+    });
+    return boundary;
+  });
+
+  readFrom(seq: number): void { this.readingFrom.value = seq; }
+
+  renderCount(): number {
+    const rows = this.timeline.messages.value;
+    const boundary = this.readBoundary.value;
+    if (boundary == 0) return rows.length;
+    let low = 0;
+    let high = rows.length;
+    while (low < high) {
+      const mid = Math.floor((low + high) / 2);
+      if (msgRowPosKey(rows[mid]) <= boundary) low = mid + 1;
+      else high = mid;
+    }
+    return low;
+  }
+
+  constructor(timeline: ChatTimeline, session: ChatSession, pageSize: number) {
+    this.timeline = timeline;
+    this.session = session;
+    this.pageSize = pageSize;
+  }
+
+  reset(): void {
+    this.readFrom(0);
+    this.generation++;
+    this.intervals.value = [];
+    this.loadingAfter.value = 0;
+    this.failedAfter = 0;
+  }
+
+  has(after: number): boolean {
+    return this.intervals.value.some((gap: HistoryGap): boolean => gap.after == after);
+  }
+
+  /** Subtract the covered page from existing gaps, including a second jump into a gap. */
+  private coverHistoryRange(first: number, last: number): void {
+    const next: HistoryGap[] = [];
+    this.intervals.value.forEach((gap: HistoryGap): void => {
+      if (first >= gap.before || last <= gap.after) {
+        next.push(gap);
+        return;
+      }
+      if (first > gap.after + 1) next.push(new HistoryGap(gap.after, first));
+      if (last < gap.before - 1) next.push(new HistoryGap(last, gap.before));
+    });
+    this.intervals.value = next;
+  }
+
+  trackPage(records: UTSJSONObject[]): void {
+    if (records.length == 0) return;
+    const first = readNumber(records[0], "seq", 0);
+    const last = readNumber(records[records.length - 1], "seq", 0);
+    if (first <= 0 || last < first) return;
+    this.coverHistoryRange(first, last);
+    const rows = this.timeline.messages.value;
+    let head = 0;
+    for (let i = 0; i < rows.length; i++) {
+      if (rows[i].seq > 0) { head = rows[i].seq; break; }
+    }
+    if (head > last + 1) {
+      this.intervals.value = this.intervals.value.concat([new HistoryGap(last, head)]);
+      return;
+    }
+    // Unconfirmed outgoing rows have seq=0 and can follow the server tail.
+    for (let i = rows.length - 1; i >= 0; i--) {
+      const seq = rows[i].seq;
+      if (seq <= 0) continue;
+      if (seq < first - 1) this.intervals.value = this.intervals.value.concat([new HistoryGap(seq, first)]);
+      break;
+    }
+  }
+
+  /** A deleted boundary no longer has a row on which to display the continuation. */
+  deleting(index: number): void {
+    const rows = this.timeline.messages.value;
+    const removed = rows[index].seq;
+    if (!this.has(removed)) return;
+    let previous = index - 1;
+    while (previous >= 0 && rows[previous].seq <= 0) previous--;
+    const after = previous >= 0 ? rows[previous].seq : 0;
+    const kept: HistoryGap[] = [];
+    let before = 0;
+    this.intervals.value.forEach((gap: HistoryGap): void => {
+      if (gap.after == removed || (after > 0 && gap.after == after)) before = Math.max(before, gap.before);
+      else kept.push(gap);
+    });
+    if (after > 0) kept.push(new HistoryGap(after, before));
+    if (this.readingFrom.value == removed) this.readFrom(after);
+    this.intervals.value = kept;
+  }
+
+  /** Fetch forward using the existing exclusive beforeSeq history endpoint.
+   * A range of pageSize sequence numbers always fits. Across sparse/deleted history,
+   * grow the probe and use the server's pre-filter nextCursor to prove coverage.
+   */
+  async load(after: number): Promise<void> {
+    const gap = this.intervals.value.find((item: HistoryGap): boolean => item.after == after);
+    if (gap == null || this.loadingAfter.value > 0 || !this.session.isChatActive()) return;
+    const generation = this.generation;
+    const boundary = gap.before;
+    const convId = this.session.convId.value;
+    this.loadingAfter.value = after;
+    this.failedAfter = 0;
+    let checked = after;
+    let span = this.pageSize;
+    try {
+      while (checked < boundary - 1) {
+        const cursor = Math.min(boundary, checked + span + 1);
+        const page = await this.timeline.chatHistoryFetcher(convId, cursor, this.pageSize);
+        if (generation != this.generation || !this.session.isChatActive() ||
+            convId != this.session.convId.value ||
+            !this.intervals.value.some((item: HistoryGap): boolean => item.after == after && item.before == boundary)) return;
+        if (page == null || page["records"] == null) {
+          this.failedAfter = after;
+          return;
+        }
+        const rawMin = readNumber(page, "nextCursor", 0);
+        if (cursor - checked - 1 > this.pageSize && readBool(page, "hasMore") &&
+            (rawMin <= 0 || rawMin > checked + 1)) {
+          span = Math.max(this.pageSize, Math.floor((cursor - checked) / 2));
+          continue;
+        }
+        const records = page["records"] as UTSJSONObject[];
+        const added = records.filter((r: UTSJSONObject): boolean =>
+          readString(r, "convId") == convId && readNumber(r, "seq", 0) > checked && readNumber(r, "seq", 0) < cursor);
+        if (added.length > 0) {
+          this.timeline.mergeSyncedMessages(added);
+          const last = readNumber(added[added.length - 1], "seq", 0);
+          this.coverHistoryRange(after, cursor == boundary ? boundary : last);
+          return;
+        }
+        checked = cursor - 1;
+        span *= 2;
+      }
+      this.coverHistoryRange(after, boundary);
+    } finally {
+      if (generation == this.generation) this.loadingAfter.value = 0;
+    }
+  }
+
+  prefetchVisible(): void {
+    if (this.intervals.value.length == 0 || this.loadingAfter.value > 0) return;
+    const window = this.timeline.chatRenderWindow.value;
+    const rows = this.timeline.messages.value;
+    for (let i = window.start; i < Math.min(rows.length, window.end); i++) {
+      const seq = rows[i].seq;
+      if (seq != this.failedAfter && this.has(seq)) {
+        this.load(seq);
+        return;
+      }
+    }
+  }
+}

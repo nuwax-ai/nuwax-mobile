@@ -36,6 +36,14 @@ export const chatTimelineImports = {
   toRaw: (value: unknown) => value,
   uni: { getWindowInfo: () => ({ windowHeight: 800 }), getElementById: () => null },
   ChatPerformance: class {},
+  ChatHistoryGaps: loadUtsClass("pages/message/components/chat-view-runtime/chat-history-gaps.uts", "ChatHistoryGaps", {
+    ref: (value: unknown) => ({ value }),
+    computed: (read: () => unknown) => ({ get value() { return read(); } }),
+    msgRowPosKey: row => row.seq,
+    readString: (record, key) => String(record[key] ?? ""),
+    readNumber: (record, key, fallback) => Number(record[key] ?? fallback),
+    readBool: (record, key) => record[key] === true,
+  }),
   ChatHistoryCache: class {
     update() {}
     reset() {}

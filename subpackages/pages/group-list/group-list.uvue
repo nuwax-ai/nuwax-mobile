@@ -25,11 +25,11 @@
     </view>
 
     <view class="gl-container">
-      <scroll-view class="gl-scroll" direction="vertical" :show-scrollbar="false">
-        <view v-if="loading && rows.length == 0" class="gl-state">
+      <scroll-view class="gl-scroll" @scroll="onGroupScroll" direction="vertical" :show-scrollbar="false">
+        <view v-if="loading && filteredRows.length == 0" class="gl-state">
           <text class="gl-state__text">{{ t("Mobile.Page.loadingMore") }}</text>
         </view>
-        <view v-else-if="loadFailed && rows.length == 0" class="gl-state" @click="loadGroups(false)">
+        <view v-else-if="loadFailed && filteredRows.length == 0" class="gl-state" @click="loadGroups(false)">
           <text class="gl-state__text">{{ t("Mobile.Message.loadFailed") }}</text>
         </view>
         <view v-else-if="filteredRows.length == 0" class="gl-state">
@@ -37,8 +37,9 @@
         </view>
         <template v-else>
           <view class="gl-list">
+            <view :style="groupRange.beforeStyle" />
             <view
-              v-for="(row, index) in filteredRows"
+              v-for="(row, index) in visibleGroups"
               :key="row.convId"
               class="gl-row"
               hover-class="gl-row--active"
@@ -86,9 +87,11 @@
               </view>
             </view>
             <!-- 行分隔线（智联录同款）：从文字起始处内缩，最后一行不画 -->
-            <view v-if="index != filteredRows.length - 1" class="gl-row__divider" />
+            <view v-if="index + groupRange.start != filteredRows.length - 1" class="gl-row__divider" />
             </view>
+            <view :style="groupRange.afterStyle" />
           </view>
+          <view v-if="loadFailed" class="gl-state" @click="loadGroups(false)"><text class="gl-state__text">{{ t("Mobile.Common.retry") }}</text></view>
         </template>
         <view class="gl-tail" />
       </scroll-view>
@@ -98,11 +101,11 @@
 </template>
 
 <script setup lang="uts">
-  import { computed, ref } from "vue";
+  import { useImListWindow } from "@/hooks/useImListWindow";
+  import { computed, ref, watch } from "vue";
   import { onLoad, onShow, onUnload } from "@dcloudio/uni-app";
-  import { SUCCESS_CODE } from "@/constants/codes.constants";
-  import { apiImMyGroups } from "@/servers/im";
-  import { apiResCode, apiResData } from "@/utils/apiResponse";
+  import type { RequestResponse } from "@/types/interfaces/request";
+  import { loadImGroupDirectory } from "@/servers/imGroupDirectory";
   import { readNumber, readString } from "@/utils/imChatAttachments";
   import { imAvatarDisplayUrl, resolveImAvatarDisplay } from "@/utils/imAvatarDisplay";
   import { createConversationNavigation } from "@/utils/im/conversationNavigation";
@@ -122,7 +125,6 @@
   const groupMemberLabel = (row: ImConvRow): string => groupMemberLabelOf(row);
 
   /** 群组页大小：服务端 clamp 到 [1,100]，与智联录群组分类一致（超 100 再补分页）。 */
-  const GROUP_PAGE_SIZE = 100;
 
   const rows = ref<ImConvRow[]>([]);
   const query = ref<string>("");
@@ -130,7 +132,6 @@
   const loadFailed = ref<boolean>(false);
   let inited = false;
   let pageDisposed = false;
-  let rowsRefreshTimer = 0;
 
   const conversationNavigation = createConversationNavigation(
     "/subpackages/pages/group-list/group-list",
@@ -166,38 +167,25 @@
     return out;
   });
 
+  const groupWindow = useImListWindow((): number => filteredRows.value.length, 58);
+  const groupRange = groupWindow.range;
+  const visibleGroups = computed((): ImConvRow[] => filteredRows.value.slice(groupRange.value.start, groupRange.value.end));
+  function onGroupScroll(e: UniScrollEvent): void { groupWindow.update(e.detail.scrollTop); }
+
   function clearQuery(): void {
     query.value = "";
   }
 
-  /** 整表重建强制重渲（App-Android 不追踪 ref 数组内实例属性的原地变更）。 */
-  function scheduleRowsRefresh(): void {
-    if (rowsRefreshTimer != 0) {
-      return;
-    }
-    rowsRefreshTimer = setTimeout((): void => {
-      rowsRefreshTimer = 0;
-      if (pageDisposed) {
-        return;
-      }
-      const live = rows.value;
-      const copy: ImConvRow[] = [] as ImConvRow[];
-      for (let i = 0; i < live.length; i++) {
-        copy.push(live[i]);
-      }
-      rows.value = copy;
-    }, 30);
-  }
-
   function handleAvatarLoaded(row: ImConvRow): void {
+    if (row.avatarLoaded && !row.avatarFailed) return;
     row.avatarLoaded = true;
     row.avatarFailed = false;
-    scheduleRowsRefresh();
+    groupWindow.refreshSoon();
   }
 
   function handleAvatarError(row: ImConvRow): void {
     row.avatarFailed = true;
-    scheduleRowsRefresh();
+    groupWindow.refreshSoon();
   }
 
   /** ConversationSummaryDto → 行模型（我的群组：convType=2）。 */
@@ -234,7 +222,7 @@
 
   /** 批量解析头像展示地址（受保护 /api/f/ 地址换 Bearer；普通地址零请求透传）。 */
   function resolveRowAvatars(): void {
-    const live = rows.value;
+    const live = visibleGroups.value;
     for (let i = 0; i < live.length; i++) {
       const row = live[i];
       const raw = row.avatarUrl;
@@ -248,16 +236,17 @@
         if (display != raw && display != row.avatarDisplay) {
           row.avatarDisplay = display;
           row.avatarFailed = false;
-          scheduleRowsRefresh();
+          groupWindow.refreshSoon();
         }
       });
     }
   }
 
+  watch(visibleGroups, (): void => { resolveRowAvatars(); });
+
   function applyRows(next: ImConvRow[]): void {
     rows.value = next;
     assignConvFallbacks(next);
-    resolveRowAvatars();
   }
 
   /** 冷启动秒出：先水合本机缓存，再网络刷新（与智联录 SWR 同口径）。 */
@@ -278,35 +267,21 @@
       loadFailed.value = false;
     }
     try {
-      const res = await apiImMyGroups("", GROUP_PAGE_SIZE);
-      if (pageDisposed) {
-        return;
-      }
+      let firstResponse: RequestResponse<any> | null = null;
+      const complete = await loadImGroupDirectory((): boolean => !pageDisposed,
+        (records: UTSJSONObject[], first: boolean, response: RequestResponse<any>): void => {
+          const added = parseRecords(records);
+          applyRows(first ? added : rows.value.concat(added));
+          if (first) firstResponse = response;
+        });
+      if (pageDisposed) return;
+      loadFailed.value = !complete;
+      if (complete && firstResponse != null) saveImGroupsCache(firstResponse as RequestResponse<any>, rows.value.length);
+    } catch (_error) {
+      if (!pageDisposed) loadFailed.value = true;
+    } finally {
       loading.value = false;
       inited = true;
-      if (apiResCode(res) != SUCCESS_CODE) {
-        if (!silent || rows.value.length == 0) {
-          loadFailed.value = true;
-        }
-        return;
-      }
-      loadFailed.value = false;
-      const dataRaw = apiResData<any>(res);
-      const dataObj = dataRaw != null ? (dataRaw as UTSJSONObject) : null;
-      const recordsRaw = dataObj != null ? dataObj["records"] : null;
-      const next: ImConvRow[] = recordsRaw != null
-        ? parseRecords(recordsRaw as UTSJSONObject[])
-        : ([] as ImConvRow[]);
-      applyRows(next);
-      saveImGroupsCache(res);
-    } catch (_error) {
-      if (pageDisposed) {
-        return;
-      }
-      loading.value = false;
-      if (!silent || rows.value.length == 0) {
-        loadFailed.value = true;
-      }
     }
   }
 
@@ -342,10 +317,6 @@
   onUnload(() => {
     pageDisposed = true;
     conversationNavigation.cancel();
-    if (rowsRefreshTimer != 0) {
-      clearTimeout(rowsRefreshTimer);
-      rowsRefreshTimer = 0;
-    }
   });
 </script>
 
@@ -420,6 +391,8 @@
 
   /* 行外壳纵向：行内容 + 底部分隔线（同消息会话行 .chat-item 结构，分割线才稳定显示） */
   .gl-row {
+    height: 58px;
+    box-sizing: border-box;
     display: flex;
     flex-direction: column;
     background-color: #ffffff;

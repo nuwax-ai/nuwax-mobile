@@ -16,7 +16,7 @@
 
     ★为什么不用 list-view：本项目要同时出 H5 / 微信小程序，list-view 只在
       App 端是真·虚拟化，换端语义不一致；联系人接口一次返回全量（服务端上限
-      500），这里沿用会议列表的「分块渲染」——首帧只画 60 行，触底再 +40，
+      500），这里只挂载当前可见范围与前后缓冲行，
       节点数被钉在可视规模，滚动手感与数据完整性都不受影响。
   -->
   <view class="cp-page">
@@ -58,8 +58,7 @@
       class="cp-list"
       direction="vertical"
       :show-scrollbar="false"
-      lower-threshold="80"
-      @scrolltolower="handleScrollToLower"
+      @scroll="handlePickerScroll"
     >
       <view v-if="listState == 'loading'" class="cp-state">
         <text class="cp-state__text">{{ t("Mobile.Common.loading") }}</text>
@@ -71,6 +70,7 @@
         <text class="cp-state__text">{{ hasKeyword ? t("Mobile.ContactPick.empty") : t("Mobile.ContactPick.noContacts") }}</text>
       </view>
       <view v-else class="cp-rows">
+        <view :style="pickerRange.beforeStyle" />
         <view
           v-for="row in visibleRows"
           :key="row.userId"
@@ -104,11 +104,8 @@
           <view v-if="!isMulti" class="cp-radio" :class="isSelected(row) ? 'cp-radio--on' : ''" />
         </view>
 
-        <!-- 分块渲染：还有未画的行时给一条触底提示（滚动到底自动追加） -->
-        <view v-if="visibleRows.length < displayRows.length" class="cp-more">
-          <text class="cp-more__text">{{ t("Mobile.ContactPick.loadMore") }}</text>
-        </view>
-        <view v-else-if="displayRows.length > 12" class="cp-more">
+        <view :style="pickerRange.afterStyle" />
+        <view v-if="displayRows.length > 12" class="cp-more">
           <text class="cp-more__text">{{ t("Mobile.Common.noMoreData") }}</text>
         </view>
 
@@ -131,6 +128,7 @@
 </template>
 
 <script setup lang="uts">
+  import { useImListWindow } from "@/hooks/useImListWindow";
   import { computed, onUnmounted, ref, watch } from "vue";
   import { onLoad, onReady } from "@dcloudio/uni-app";
   import { SUCCESS_CODE } from "@/constants/codes.constants";
@@ -185,11 +183,6 @@
 
   const AVATAR_SIZE_RPX = 88;
 
-  /** 首屏渲染行数 / 触底追加步长：联系人接口一次返回全量（上限 500），
-   *  分块渲染把节点数钉在可视规模（同 meeting-pane 的渲染闸门思路）。 */
-  const RENDER_INITIAL = 60;
-  const RENDER_STEP = 40;
-
   // ===== 请求参数 =====
   const requestId = ref<string>("");
   const pageTitle = ref<string>("");
@@ -219,7 +212,6 @@
   const truncated = ref<boolean>(false);
   /** 远程搜索：idle | loading | done | failed */
   const remoteState = ref<string>("idle");
-  const renderLimit = ref<number>(RENDER_INITIAL);
   let searchTimer = -1;
   let searchSeq = 0;
 
@@ -473,7 +465,6 @@
 
   // ===== 头像（全端统一解析，见 utils/imAvatarDisplay 文件头） =====
 
-  let rowsRefreshTimer = 0;
 
   function copyRows(live: PickRow[]): PickRow[] {
     const copy: PickRow[] = [];
@@ -481,42 +472,6 @@
       copy.push(live[i]);
     }
     return copy;
-  }
-
-  /** App-Android 不追踪 ref 数组内实例属性的原地变更：写回后整表重建强制重渲。 */
-  function scheduleRowsRefresh(): void {
-    if (rowsRefreshTimer != 0) {
-      return;
-    }
-    rowsRefreshTimer = setTimeout((): void => {
-      rowsRefreshTimer = 0;
-      pool.value = copyRows(pool.value);
-      remote.value = copyRows(remote.value);
-    }, 50);
-  }
-
-  function handleAvatarError(row: PickRow): void {
-    row.avatarFailed = true;
-    scheduleRowsRefresh();
-  }
-
-  /** ★必须在 `xxx.value = rows` 之后调用：行取自 ref 数组＝响应式代理实例，
-   *  异步写回才会触发渲染刷新（裸实例写回不刷新，见 imAvatarDisplay 文件头）。 */
-  function resolveRowAvatars(rows: PickRow[]): void {
-    for (let i = 0; i < rows.length; i++) {
-      const row = rows[i];
-      const raw = row.avatarRaw;
-      if (raw.length == 0 || (row.avatar.length > 0 && row.avatar != raw)) {
-        continue;
-      }
-      resolveImAvatarDisplay(raw, AVATAR_SIZE_RPX).then((resolved: string): void => {
-        if (resolved != raw && resolved != row.avatar) {
-          row.avatar = resolved;
-          row.avatarFailed = false;
-          scheduleRowsRefresh();
-        }
-      });
-    }
   }
 
   // ===== 数据加载 =====
@@ -685,8 +640,6 @@
       } else {
         pool.value = buildPool(extraRows, contactRows);
       }
-      renderLimit.value = RENDER_INITIAL;
-      resolveRowAvatars(pool.value);
     } catch (_e) {
       failed.value = true;
     } finally {
@@ -791,7 +744,6 @@
       }
       remote.value = rows;
       remoteState.value = "done";
-      resolveRowAvatars(remote.value);
     } catch (_e) {
       if (seq == searchSeq) {
         remoteState.value = "failed";
@@ -800,7 +752,6 @@
   }
 
   watch(keyword, (val: string): void => {
-    renderLimit.value = RENDER_INITIAL;
     if (searchTimer != -1) {
       clearTimeout(searchTimer);
       searchTimer = -1;
@@ -849,7 +800,34 @@
     return out;
   });
 
-  const visibleRows = computed((): PickRow[] => displayRows.value.slice(0, renderLimit.value));
+  const pickerWindow = useImListWindow((): number => displayRows.value.length, 65);
+  const pickerRange = pickerWindow.range;
+  const visibleRows = computed((): PickRow[] => displayRows.value.slice(pickerRange.value.start, pickerRange.value.end));
+  function handleAvatarError(row: PickRow): void {
+    row.avatarFailed = true;
+    pickerWindow.refreshSoon();
+  }
+
+  /** ★必须在 `xxx.value = rows` 之后调用：行取自 ref 数组＝响应式代理实例，
+   *  异步写回才会触发渲染刷新（裸实例写回不刷新，见 imAvatarDisplay 文件头）。 */
+  function resolveRowAvatars(rows: PickRow[]): void {
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i];
+      const raw = row.avatarRaw;
+      if (raw.length == 0 || (row.avatar.length > 0 && row.avatar != raw)) {
+        continue;
+      }
+      resolveImAvatarDisplay(raw, AVATAR_SIZE_RPX).then((resolved: string): void => {
+        if (resolved != raw && resolved != row.avatar) {
+          row.avatar = resolved;
+          row.avatarFailed = false;
+          pickerWindow.refreshSoon();
+        }
+      });
+    }
+  }
+
+  watch(visibleRows, (rows: PickRow[]): void => { resolveRowAvatars(rows); });
 
   const listState = computed((): string => {
     if (!hasKeyword.value) {
@@ -873,12 +851,7 @@
     return "empty";
   });
 
-  function handleScrollToLower(): void {
-    if (renderLimit.value >= displayRows.value.length) {
-      return;
-    }
-    renderLimit.value = renderLimit.value + RENDER_STEP;
-  }
+  function handlePickerScroll(e: UniScrollEvent): void { pickerWindow.update(e.detail.scrollTop); }
 
   function hideKeyboard(): void {
     uni.hideKeyboard({ complete: () => {} });
@@ -1054,10 +1027,6 @@
       clearTimeout(searchTimer);
       searchTimer = -1;
     }
-    if (rowsRefreshTimer != 0) {
-      clearTimeout(rowsRefreshTimer);
-      rowsRefreshTimer = 0;
-    }
     searchSeq++;
   });
 
@@ -1221,6 +1190,8 @@
   }
 
   .cp-row {
+    box-sizing: border-box;
+    height: 65px;
     padding: 10px 16px;
     display: flex;
     flex-direction: row;

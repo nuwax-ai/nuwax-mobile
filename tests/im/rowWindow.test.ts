@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { buildContactDirectory } from "@/pages/message/components/contact-directory-window.uts";
+import { buildContactDirectory, ContactPaneWindow, PARTNER_ENTRY_HEIGHT, REQUEST_ROW_HEIGHT, REQUEST_TITLE_HEIGHT } from "@/pages/message/components/contact-directory-window.uts";
 import { ImContactRow } from "@/pages/message/components/im-row-models.uts";
 import { loadUtsClass } from "./runtimeHarness";
 
@@ -147,4 +147,32 @@ describe("IM row windows", () => {
     expect(rows.at(5)).toBe(480);
     expect(rows.indexAt(130)).toBe(2);
   });
+});
+
+it("bounds pending request rows throughout two 1,000-request sections, including the transition into contacts", () => {
+  const count = 1000;
+  const height = REQUEST_ROW_HEIGHT;
+  const viewport = 700;
+  const incomingTop = PARTNER_ENTRY_HEIGHT + REQUEST_TITLE_HEIGHT;
+  const outgoingTop = incomingTop + count * height + REQUEST_TITLE_HEIGHT;
+  const end = outgoingTop + count * height;
+  const directory = buildContactDirectory([Object.assign(new ImContactRow(), { userId: "a", displayName: "Alice" })]);
+  for (let scroll = 0; scroll <= end + viewport; scroll += 449) {
+    let mounted = 0;
+    const windows = new ContactPaneWindow(directory, count, count, end + 50, scroll, viewport);
+    if (scroll + viewport <= end) expect(windows.contacts.end).toBe(0);
+    for (const [top, w] of [[incomingTop, windows.incoming], [outgoingTop, windows.outgoing]] as const) {
+      const before = spacerHeight(w.beforeStyle), after = spacerHeight(w.afterStyle);
+      const n = w.end - w.start;
+      expect(before + n * height + after).toBe(count * height);
+      if (scroll >= top + count * height || scroll + viewport <= top) {
+        expect(n).toBe(0);
+      } else {
+        expect(top + before).toBeLessThanOrEqual(Math.max(top, scroll));
+        expect(top + w.end * height).toBeGreaterThanOrEqual(Math.min(top + count * height, scroll + viewport));
+      }
+      mounted += n;
+    }
+    expect(mounted).toBeLessThanOrEqual(47);
+  }
 });

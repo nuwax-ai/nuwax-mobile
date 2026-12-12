@@ -156,6 +156,7 @@
 </template>
 
 <script setup lang="uts">
+  import { loadImGroupDirectory } from "@/servers/imGroupDirectory";
   import { computed, getCurrentInstance, nextTick, ref, watch, type ComponentPublicInstance } from "vue";
   import { createListDiagnosticPerformance } from "@/utils/diagnostics/index";
   import { createImWorkSampler } from "@/utils/diagnostics/imWork";
@@ -206,7 +207,6 @@
     apiImCreateP2pConversation,
     apiImGroupDisband,
     apiImGroupLeave,
-    apiImMyGroups,
     apiImSpaces,
     apiImWhoami,
   } from "@/servers/im";
@@ -835,8 +835,6 @@
     if (!iconBackfillDirty) return;
     iconBackfillDirty = false;
     conversations.value = cloneConvRows(conversations.value);
-    pendingInContacts.value = copyRows(pendingInContacts.value);
-    pendingOutContacts.value = copyRows(pendingOutContacts.value);
     myGroups.value = copyRows(myGroups.value);
     mySpaces.value = copyRows(mySpaces.value);
   }
@@ -951,7 +949,7 @@
       }
       resolveIconInto(row.avatarUrl, (resolved: string): void => {
         row.avatarDisplay = resolved;
-      }, isDirectoryContact(row));
+      }, true);
     }
   }
 
@@ -959,7 +957,7 @@
     const rows = visibleContactRows;
     const self = selfContactRow.value;
     if (rows == null) return Math.min(acceptedContacts.value.length, firstContactWindow.end);
-    return self == null ? rows.length : rows.filter((row: ImContactRow): boolean => row.userId != self.userId).length;
+    return rows.filter((row: ImContactRow): boolean => isDirectoryContact(row) && (self == null || row.userId != self.userId)).length;
   }
 
   function resolveVisibleContactIcons(): void {
@@ -990,14 +988,13 @@
   iconResolveRetryRunner = (): void => {
     resolveConvRowsIcons(conversations.value);
     resolveVisibleContactIcons();
-    resolveContactRowsIcons(pendingInContacts.value);
-    resolveContactRowsIcons(pendingOutContacts.value);
+
+
     // 「我自己」置顶行不在上述数组里，单独补一遍（与普通行同重试口径）
     const selfRowForRetry = selfContactRow.value;
     if (selfRowForRetry != null) {
       resolveContactRowsIcons([selfRowForRetry]);
     }
-    resolveConvRowsIcons(myGroups.value);
     resolveSpaceRowsIcons(mySpaces.value);
   };
 
@@ -1324,9 +1321,6 @@
         rows.push(readConvRow(records[i], false));
       }
     }
-    const totalRaw = readNumber(dataObj, "total", 0);
-    // 实测 dev 环境返回 total:-1（未统计），此时以本页条数计数（单页 limit=100 足够覆盖）。
-    groupTotal.value = totalRaw > 0 ? totalRaw : rows.length;
     return rows;
   }
 
@@ -1651,8 +1645,8 @@
       // 网络整表回来后写回全局（同意/拒绝后 loadContacts 重拉即即时增减）
       setContactRequestUnreadCount(pendingInContacts.value.length);
       resolveVisibleContactIcons();
-      resolveContactRowsIcons(pendingInContacts.value);
-      resolveContactRowsIcons(pendingOutContacts.value);
+
+
       assignContactFallbacks(acceptedContacts.value);
       assignContactFallbacks(pendingInContacts.value);
       assignContactFallbacks(pendingOutContacts.value);
@@ -1735,9 +1729,6 @@
     conversations.value = cloneConvRows(conversations.value);
   }
 
-  /** 群组页大小：服务端 clamp 到 [1,100]，智联录分类单页拉满，免分页 UI（群组数超 100 再补分页）。 */
-  const GROUP_PAGE_SIZE = 100;
-
   async function loadGroups(): Promise<void> {
     // 工作商业版未授权：群组请求不出（闸门见 workGateBlocked 声明处）
     if (workGateBlocked.value) return;
@@ -1754,22 +1745,28 @@
     }
     groupsLoading.value = true;
     try {
-      const res = await apiImMyGroups("", GROUP_PAGE_SIZE);
-      // 先复位 loading 再守卫（同 loadConversations：防会话戳变化早退卡死加载态）
+      const current = (): boolean => !messagePageDisposed && messagePageSession == getImSessionStamp();
+      let firstResponse: RequestResponse<any> | null = null;
+      let count = 0;
+      let total = -1;
+      const complete = await loadImGroupDirectory(current,
+        (records: UTSJSONObject[], first: boolean, response: RequestResponse<any>): void => {
+          if (first) {
+            firstResponse = response;
+            const data = apiResData<UTSJSONObject>(response) as UTSJSONObject | null;
+            if (data != null) total = readNumber(data, "total", -1);
+          }
+          for (let i = 0; i < records.length; i++) {
+            if (!isDisbandedConvRecord(records[i])) count++;
+          }
+        }, true);
       groupsLoading.value = false;
-      if (messagePageDisposed || messagePageSession != getImSessionStamp()) return;
-      if (apiResCode(res) != SUCCESS_CODE) {
-        // 失败静默：分类不展示，下次切入智联录自动重试
-        return;
-      }
-      myGroups.value = parseGroupRecords(res);
-      resolveConvRowsIcons(myGroups.value);
-      assignConvFallbacks(myGroups.value);
+      if (!complete || !current() || firstResponse == null) return;
+      myGroups.value = parseGroupRecords(firstResponse as RequestResponse<any>);
+      groupTotal.value = total >= 0 ? total : count;
       groupsLoaded.value = true;
-      // 欠账在成功回包后才清：在途/失败时保留，下次回页继续补拉
       groupsRefreshOwed = false;
-      // 列表缓存回写（records 原文 + total）
-      saveImGroupsCache(res);
+      saveImGroupsCache(firstResponse as RequestResponse<any>, groupTotal.value);
     } catch (_error) {
       groupsLoading.value = false;
     }
@@ -1895,8 +1892,8 @@
       conversations.value = copyRows(conversations.value);
     }
     resolveVisibleContactIcons();
-    resolveContactRowsIcons(pendingInContacts.value);
-    resolveContactRowsIcons(pendingOutContacts.value);
+
+
     assignContactFallbacks(acceptedContacts.value);
     assignContactFallbacks(pendingInContacts.value);
     assignContactFallbacks(pendingOutContacts.value);
@@ -1918,10 +1915,8 @@
       rows.push(readConvRow(cached.records[i], false));
     }
     myGroups.value = rows;
-    // total 实测 -1=未统计，回落本页条数（parseGroupRecords 同款口径）
-    groupTotal.value = cached.total > 0 ? cached.total : rows.length;
-    resolveConvRowsIcons(myGroups.value);
-    assignConvFallbacks(myGroups.value);
+    // 旧缓存可能只有首页且 total=-1；网络刷新补齐后会写入准确计数。
+    groupTotal.value = cached.total >= 0 ? cached.total : rows.length;
     groupsLoaded.value = true;
   }
 
@@ -3285,7 +3280,7 @@
     if (contact.avatarLoaded && !contact.avatarFailed) return;
     contact.avatarLoaded = true;
     contact.avatarFailed = false;
-    markIconBackfill(isDirectoryContact(contact));
+    markIconBackfill(true);
   }
 
   /** 头像真图渲染失败：先做有限重试，连续失败后才按原始 URL 记入负缓存。 */
@@ -3298,7 +3293,7 @@
 
   function handleContactAvatarError(contact: ImContactRow): void {
     contact.avatarFailed = true;
-    markIconBackfill(isDirectoryContact(contact));
+    markIconBackfill(true);
     if (contact.avatarUrl.length > 0) {
       retryIconAfterLoadError(contact.avatarUrl);
     }

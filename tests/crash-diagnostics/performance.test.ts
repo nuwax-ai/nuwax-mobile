@@ -144,6 +144,25 @@ it("keeps pressure active until the chat confirms low water and keeps a system w
   expect(chatForegroundPressure.value).toBe(true);
 });
 
+it("recovers history warmup on the settled message list while retaining system memory protection", async () => {
+  vi.resetModules();
+  const pressure = await import("@/utils/im/chatFlushPressure.uts");
+  pressure.pauseChatWarmupForHistory();
+  pressure.applyChatForegroundPressure("slow_flush");
+  expect(pressure.recoverChatWarmupOnMessageList()).toBe(false);
+  expect(pressure.chatWarmupBlocked.value).toBe(true);
+  now += 8000;
+  expect(pressure.recoverChatWarmupOnMessageList()).toBe(true);
+  expect(pressure.chatWarmupBlocked.value).toBe(false);
+
+  pressure.pauseChatWarmupForHistory();
+  pressure.applyChatForegroundPressure("system_memory_warning");
+  now += 10000;
+  expect(pressure.canRecoverChatWarmupOnMessageList()).toBe(false);
+  expect(pressure.recoverChatWarmupOnMessageList()).toBe(false);
+  expect(pressure.chatWarmupBlocked.value).toBe(true);
+});
+
 it("pauses warmup only after two consecutive independent slow flushes in the same foreground", async () => {
   vi.resetModules();
   const { observeChatFlush, pullChatWarmupPaused } = await import("@/utils/im/chatFlushPressure.uts");

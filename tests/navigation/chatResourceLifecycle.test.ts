@@ -107,7 +107,7 @@ function tabStage(platform: string, prepared: boolean) {
     uni: { getElementById },
     syncMainTabEdition() {}, readMainTabSafeArea() {}, syncNativeTabBarState() {}, syncMainTabLocation() {},
     recordDiagnosticTabShow() {}, showPreparedChat() {}, promptProfileSetup() {}, warmPartnerVoiceSurface() {},
-    hidePreparedChat() {}, setAndroidScrollInteractionEnabled: nativeScroll,
+    hidePreparedChat() {}, schedulePullChatRecovery() {}, setAndroidScrollInteractionEnabled: nativeScroll,
   });
   return { ...api, props, nativeScroll, getElementById, setProperty, flush: () => ticks.splice(0).forEach((callback) => callback()) };
 }
@@ -117,6 +117,36 @@ it("restores a prepared Harmony chat with no DOM lookup", () => {
   tab.show();
   tab.flush();
   expect(tab.getElementById).not.toHaveBeenCalled();
+});
+
+it("restores preloading only after the message list stays visible, and cancels on leaving", () => {
+  vi.useFakeTimers();
+  const props = { visible: true };
+  const recover = vi.fn(() => true);
+  const prepare = vi.fn();
+  const stage = execute(`
+    let contentMounted = true, pullChatRecoveryTimer = 0, stageAnimating = false;
+    let pullGestureActive = false, closeGestureActive = false, pullChatUrl = "/chat?pullEntry=1";
+    ${["canRecoverPullChat", "schedulePullChatRecovery"].map((name) => body(tabs, name)).join("\n")}
+    return { schedule: schedulePullChatRecovery };
+  `, {
+    props, isAppInBackground: () => false, showCommercialTabs: { value: true },
+    mainTabActivePath: { value: "/pages/message/message" }, pullChatActive: { value: false },
+    pullTaskActive: { value: false }, chatWarmupBlocked: { value: true },
+    canRecoverChatWarmupOnMessageList: () => true, recoverChatWarmupOnMessageList: recover,
+    preparePullChat: prepare,
+  });
+  stage.schedule();
+  vi.advanceTimersByTime(7999);
+  expect(prepare).not.toHaveBeenCalled();
+  props.visible = false;
+  vi.advanceTimersByTime(1);
+  expect(recover).not.toHaveBeenCalled();
+  props.visible = true;
+  stage.schedule();
+  vi.advanceTimersByTime(8000);
+  expect(recover).toHaveBeenCalledOnce();
+  expect(prepare).toHaveBeenCalledExactlyOnceWith("/chat?pullEntry=1");
 });
 
 it("compensates native rebound and forwards the next Harmony pull exactly once", () => {

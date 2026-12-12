@@ -136,7 +136,7 @@
   import MineContent from "@/pages/mine/mine-content.uvue";
   import { mainTabActivePath, mainTabEdition, mainTabPageVisible, setMainTabEdition, stageTaskChatHostActive, syncMainTabLocation, visibleMainTabPaths } from "@/utils/mainTabNavigation";
   import { createImWorkSampler } from "@/utils/diagnostics/imWork";
-  import { chatWarmupBlocked } from "@/utils/im/chatFlushPressure";
+  import { canRecoverChatWarmupOnMessageList, chatWarmupBlocked, recoverChatWarmupOnMessageList } from "@/utils/im/chatFlushPressure";
   // #ifdef APP
   import { recordDiagnosticTabShow } from "@/utils/diagnostics/index";
   // #endif
@@ -522,6 +522,7 @@
   let stageAnimationTimer = 0;
   let pullChatInitTimer = 0;
   let pullChatLayoutTimer = 0;
+  let pullChatRecoveryTimer = 0;
   // #ifdef APP-ANDROID
   let pullChatLayoutPending = false;
   // #endif
@@ -1695,6 +1696,30 @@
     nextTick((): void => { initPreparedChat(key, 0); });
   }
 
+  function canRecoverPullChat(): boolean {
+    return contentMounted && props.visible && !isAppInBackground() && showCommercialTabs.value &&
+      mainTabActivePath.value == "/pages/message/message" && !pullChatActive.value && !pullTaskActive.value &&
+      chatWarmupBlocked.value && canRecoverChatWarmupOnMessageList();
+  }
+
+  function schedulePullChatRecovery(): void {
+    if (pullChatRecoveryTimer != 0) clearTimeout(pullChatRecoveryTimer);
+    pullChatRecoveryTimer = 0;
+    if (!canRecoverPullChat()) return;
+    // 等历史页退出及列表稳定，避免在长列表仍占用资源时重新挂载背层会话。
+    pullChatRecoveryTimer = setTimeout((): void => {
+      pullChatRecoveryTimer = 0;
+      if (!canRecoverPullChat()) return;
+      if (stageAnimating || pullGestureActive || closeGestureActive || !recoverChatWarmupOnMessageList()) {
+        schedulePullChatRecovery();
+        return;
+      }
+      preparePullChat(pullChatUrl);
+    }, 8000);
+  }
+
+  watch((): boolean => canRecoverPullChat(), (): void => { schedulePullChatRecovery(); });
+
   watch((): string => mainTabActivePath.value, (path: string) => {
     // 覆盖底栏点击之外的程序化切换、登录回跳和 tab-shell?tab=... 冷启动直达。
     if (path == "/pages/union-record/union-record") unionRecordVisited.value = true;
@@ -1742,6 +1767,7 @@
     }
     // #endif
     if (contentReady) promptProfileSetup();
+    schedulePullChatRecovery();
   }
 
   function readyContent(): void {
@@ -1754,6 +1780,8 @@
   }
 
   function hideContent(): void {
+    if (pullChatRecoveryTimer != 0) clearTimeout(pullChatRecoveryTimer);
+    pullChatRecoveryTimer = 0;
     contentVisibilityRevision += 1;
     mainTabPageVisible.value = false;
     if (pullChatPrepared.value) setAndroidScrollInteractionEnabled("im-chat-body", false);

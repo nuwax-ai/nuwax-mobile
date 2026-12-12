@@ -267,8 +267,9 @@ it("updates measured chat height without rebuilding the message index", () => {
 it("keeps image loading animation ticks out of the chat page render", () => {
   expect(chat).toContain('<chat-message-list :runtime="chat" />');
   expect(chatMessageList).toContain("<chat-message-row");
-  expect(chatMessageRow).toContain('<chat-staged-spinner v-if="(automaticImagesAllowed || msg.local) && msg.imageLoaded != true" :size="22" />');
-  expect(chatMessageRow).toContain('<chat-staged-spinner v-if="(automaticImagesAllowed || msg.local) && att.loaded != true" :size="22" />');
+  // d3863575c 起 spinner 只在本页自身加载态（imageLoading）下挂，且带 chatMediaRevision 门控
+  expect(chatMessageRow).toContain('<chat-staged-spinner v-if="chatMediaRevision >= 0 && (automaticImagesAllowed || msg.local) && msg.imageLoading" :size="22" />');
+  expect(chatMessageRow).toContain('<chat-staged-spinner v-if="chatMediaRevision >= 0 && (automaticImagesAllowed || msg.local) && att.imageLoading" :size="22" />');
   expect(chatMessageRow).not.toContain("imgSpinDeg");
   expect(chat).not.toContain("imgSpinDeg");
 });

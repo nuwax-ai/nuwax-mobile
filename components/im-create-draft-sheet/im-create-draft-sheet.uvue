@@ -101,9 +101,9 @@
       </scroll-view>
       <view class="draft-footer">
         <text v-if="errorKey.length > 0" class="draft-footer__error">{{ t(errorKey) }}</text>
-        <text class="draft-field__hint">{{ t("Mobile.ImCreate.draftLocalHint") }}</text>
+        <text v-if="!canCreateGroupVote" class="draft-field__hint">{{ t("Mobile.ImCreate.draftLocalHint") }}</text>
         <view class="draft-footer__submit" hover-class="draft-footer__submit--pressed" @click="save">
-          <text class="draft-footer__submit-text">{{ t("Mobile.ImCreate.saveDraft") }}</text>
+          <text class="draft-footer__submit-text">{{ t(canCreateGroupVote ? (submitting ? "Mobile.ImCreate.voteSubmitting" : "Mobile.ImCreate.voteSubmit") : "Mobile.ImCreate.saveDraft") }}</text>
         </view>
         <safety-zone />
       </view>
@@ -112,17 +112,25 @@
 </template>
 
 <script setup lang="uts">
-  import { computed, ref, type ComponentPublicInstance } from "vue";
+  import { computed, onUnmounted, ref, type ComponentPublicInstance } from "vue";
+  import { apiImVoteCreate } from "@/servers/imVote";
+  import { apiResCode } from "@/utils/apiResponse";
+  import { SUCCESS_CODE } from "@/constants/codes.constants";
+  import { buildImVoteCreateBody, validateImVoteCreate } from "@/utils/im/imVoteCreate";
   import { emptyI18nParams, t as translate } from "@/utils/i18n";
   import { objectI18nParams } from "@/utils/i18nParams";
   import { findImCreationEntry } from "@/utils/im/imCreationEntries";
   import {
     ImCreationField, ImVoteDraftOption, ImVoteDeadline, imCreationFields, imVoteDeadlines,
-    readImCreationDraft, validateImVoteOptions, writeImCreationDraft,
+    clearImCreationDraft, readImCreationDraft, validateImVoteOptions, writeImCreationDraft,
   } from "@/utils/im/imCreationDrafts";
 
   const popupRef = ref<ComponentPublicInstance | null>(null);
   const kind = ref("");
+  const groupConvId = ref("");
+  const submitting = ref(false);
+  let formGeneration = 0;
+  const canCreateGroupVote = computed((): boolean => kind.value == "vote" && groupConvId.value.length > 0);
   const fields = ref<ImCreationField[]>([]);
   const errorKey = ref("");
   const voteOptions = ref<ImVoteDraftOption[]>([]);
@@ -215,7 +223,7 @@
     deadlines.value = imVoteDeadlines(clock.value);
   }
 
-  function open(type: string, key: string): void {
+  function open(type: string, key: string, groupId: string = ""): void {
     if (key.length == 0) {
       uni.showToast({ title: t("Mobile.ImCreate.draftUnavailable"), icon: "none" });
       return;
@@ -223,7 +231,10 @@
     const formFields = imCreationFields(type);
     const popup = popupRef.value;
     if (formFields.length == 0 || popup == null) return;
+    formGeneration++;
+    submitting.value = false;
     kind.value = type;
+    groupConvId.value = groupId;
     draftKey = key;
     errorKey.value = "";
     clock.value = Date.now();
@@ -306,7 +317,8 @@
       .filter((part: string): boolean => part.length > 0);
   }
 
-  function save(): void {
+  async function save(): Promise<void> {
+    if (submitting.value) return;
     errorKey.value = "";
     const payload = new UTSJSONObject();
     const values = fields.value;
@@ -331,6 +343,31 @@
         return;
       }
       writeVoteFields(payload);
+      if (canCreateGroupVote.value) {
+        const title = textValue(payload, "title");
+        errorKey.value = validateImVoteCreate(groupConvId.value, title, voteOptions.value, deadlineAt.value, Date.now());
+        if (errorKey.value.length > 0) return;
+        const body = buildImVoteCreateBody(groupConvId.value, title, voteOptions.value, multiple.value, anonymous.value, deadlineAt.value);
+        const generation = formGeneration;
+        submitting.value = true;
+        try {
+          const response = await apiImVoteCreate(body);
+          if (generation != formGeneration) return;
+          if (apiResCode(response) != SUCCESS_CODE) {
+            errorKey.value = "Mobile.Common.operationFailed";
+            return;
+          }
+          clearImCreationDraft(draftKey);
+          const popup = popupRef.value;
+          if (popup != null) popup.$callMethod("close");
+          uni.showToast({ title: t("Mobile.ImCreate.voteCreated"), icon: "none" });
+        } catch (_error) {
+          if (generation == formGeneration) errorKey.value = "Mobile.ImCreate.voteResultUnknown";
+        } finally {
+          if (generation == formGeneration) submitting.value = false;
+        }
+        return;
+      }
     }
     if (kind.value == "bot") writeBotFields(payload);
     if (!writeImCreationDraft(draftKey, payload)) {
@@ -342,6 +379,7 @@
     uni.showToast({ title: t("Mobile.ImCreate.draftSaved"), icon: "none" });
   }
 
+  onUnmounted((): void => { formGeneration++; });
   defineExpose({ open });
 </script>
 

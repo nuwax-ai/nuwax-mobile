@@ -136,6 +136,43 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("reuses cached images after r
   expect(reloaded.getLocalMediaSummary().totalCount).toBe(1);
 });
 
+it("repairs both colliding Android thumbnails even when restarted between replacements", async () => {
+  const urls = ["a", "b", "c"].map(id => `/api/f/s3/${id}.jpg?w=448`);
+  const sizes = [30319, 30319, 39748];
+  const entries = urls.map((url, i) => ({
+    key: `https://app.test|alice\n${url}`, kind: "image", path: `/data/nuwax-media/1-${i}.jpg`,
+    bytes: sizes[i], storedAt: 1, uses: ["image|chat"], conversations: ["chat"],
+  }));
+  const h = recoveryHarness(JSON.stringify({ entries }), { "1-0.jpg": sizes[0], "1-1.jpg": sizes[1], "1-2.jpg": sizes[2] },
+    () => "session", LocalMediaEntry, "APP-ANDROID");
+  const sources = ["/tmp/nuwax-thumb-a.jpg", "/tmp/nuwax-thumb-b.jpg"];
+  sources.forEach((path, i) => h.files.set(path, i == 0 ? 19273 : 30319));
+  const fetch = vi.fn(async (i: number) => sources[i]);
+  for (const i of [0, 1]) {
+    const app = h.open();
+    expect(await app.lookupLocalMediaFile(urls[i], "image", "chat")).toBe("");
+    await app.resolveLocalMediaFile(urls[i], "image", "chat", () => fetch(i));
+  }
+  const app = h.open();
+  for (const i of [0, 1]) {
+    const path = await app.resolveLocalMediaFile(urls[i], "image", "chat", () => fetch(i));
+    expect(h.files.get(path)).toBe(h.files.get(sources[i]));
+  }
+  expect(await app.lookupLocalMediaFile(urls[2], "image", "chat")).toBe(entries[2].path);
+  expect(fetch).toHaveBeenCalledTimes(2);
+});
+
+it("groups unknown cache uses under Other and keeps the same file's known references when clearing", async () => {
+  const entry = { key: "https://app.test|alice\n/api/f/s3/a", kind: "widget", path: "/data/nuwax-media/1-0.jpg",
+    bytes: 20, storedAt: 1, conversations: ["chat"], uses: ["widget|chat", "future-kind|chat", "file|chat"] };
+  const h = recoveryHarness(JSON.stringify({ entries: [entry] }), { "1-0.jpg": 20 });
+  const app = h.open();
+  expect(app.getLocalMediaSummary().groups.map((g: LocalMediaGroup) => [g.kind, g.count]).sort()).toEqual([["file", 1], ["other", 1]]);
+  expect(app.clearLocalMedia("other", "*")).toBe(0);
+  expect(h.open().getLocalMediaSummary().groups.map((g: LocalMediaGroup) => g.kind)).toEqual(["file"]);
+  expect(h.files.has(entry.path)).toBe(true);
+});
+
 it("persists metadata when native entry instances do not serialize their properties", async () => {
   class NativeEntry extends LocalMediaEntry { toJSON() { return {}; } }
   const h = recoveryHarness(null, {}, () => "session", NativeEntry);

@@ -566,6 +566,34 @@ it("retries a failed Harmony thumbnail and renders the recovered attachment", as
   expect(attachment.loaded).toBe(true);
 });
 
+it("automatically invalidates one broken Android cached image before exposing retry", () => {
+  const ref = <T>(value: T) => ({ value });
+  const row = Object.assign(new ImMsgRow(), { msgId: "photo", imageUrl: "/cache/broken.jpg" });
+  const invalidate = vi.fn();
+  const Media = loadUtsClass("pages/message/components/chat-view-runtime/chat-media.uts", "ChatMedia", {
+    ref, imageWidthVariant, IMAGE_AVATAR_WIDTH, IMAGE_CHAT_WIDTH, ChatAudioPlayback: class {}, chatVideoFullscreen: ref(false),
+    createImWorkSampler: () => () => {}, invalidateLocalMediaFile: invalidate,
+    isAuthProtectedFileUrl: (url: string) => url.startsWith("/api/f/"),
+  }, "APP-ANDROID");
+  const media = new Media({ session: { convId: ref("conv"), isChatCurrent: () => true, isChatActive: () => true },
+    timeline: { messages: ref([row]), chatRowIndices: new Map([[row.msgId, 0]]), chatRenderWindow: ref({ start: 0, end: 1 }),
+      historyDiagnostics: { listInstance: "test" } } });
+  media.chatMediaOrigins.set(row.imageUrl, "/api/f/s3/photo.jpg?w=448");
+  vi.spyOn(media, "scheduleChatMediaRefresh").mockImplementation(() => {});
+  const refresh = vi.spyOn(media, "refreshChatWindowMedia").mockImplementation(() => {});
+  media.handleImageRenderError(row);
+  expect(invalidate).toHaveBeenCalledExactlyOnceWith("/api/f/s3/photo.jpg?w=448");
+  expect(row.imageUrl).toBe("/api/f/s3/photo.jpg?w=448");
+  expect(row.imageFailed).toBe(false);
+  expect(row.imageRetry).toBe(1);
+  expect(refresh).toHaveBeenCalledOnce();
+  row.imageUrl = "/cache/broken-again.jpg";
+  media.chatMediaOrigins.set(row.imageUrl, "/api/f/s3/photo.jpg?w=448");
+  media.handleImageRenderError(row);
+  expect(row.imageFailed).toBe(true);
+  expect(invalidate).toHaveBeenCalledOnce();
+});
+
 it.each(["APP-HARMONY", "APP-ANDROID", "APP-IOS"])("invalidates only the clicked screen image variant on %s", async (platform) => {
   const ref = <T>(value: T) => ({ value });
   const original = "/api/f/s3/b/photo.jpg";

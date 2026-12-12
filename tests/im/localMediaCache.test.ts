@@ -180,6 +180,55 @@ it("repairs both colliding Android thumbnails even when restarted between replac
   expect(fetch).toHaveBeenCalledTimes(2);
 });
 
+it("replaces mismatched Android avatar files and reuses the repaired cache after restart", async () => {
+  const catUrl = "/api/user/avatar/1/cat";
+  const rabbitUrl = "/api/user/avatar/2/rabbit";
+  const entries = [catUrl, rabbitUrl].map((url, i) => ({
+    key: `https://app.test|alice\n${url}`, kind: "avatar", path: `/data/nuwax-media/1-${i}.bin`,
+    bytes: 3, storedAt: 1,
+  }));
+  const h = recoveryHarness(JSON.stringify({ entries }), { "1-0.bin": 3, "1-1.bin": 3 },
+    () => "session", LocalMediaEntry, "APP-ANDROID");
+  const cache = h.open();
+  const images = new Map([
+    [`https://app.test${catUrl}`, new Uint8Array([1, 2]).buffer],
+    [`https://app.test${rabbitUrl}`, new Uint8Array([3, 4, 5]).buffer],
+  ]);
+  const request = vi.fn(({ url, success }: any) => {
+    queueMicrotask(() => success({ statusCode: 200, data: images.get(url) }));
+  });
+  const downloadFile = vi.fn(({ fail }: any) => fail({ errMsg: "unexpected shared staging" }));
+  let serial = 0;
+  const api = loadUtsClass("utils/authProtectedFileUrl.uts", "({ fetchAuthProtectedFileDisplayUrl })", {
+    uni: {
+      env: { CACHE_PATH: "/tmp" }, getStorageSync: () => "", request, downloadFile,
+      getFileSystemManager: () => ({
+        ...h.fs,
+        writeFile: ({ filePath, data, success }: any) => {
+          h.files.set(filePath, data.byteLength);
+          success({});
+        },
+      }),
+    },
+    UUID: { randomUUID: () => ++serial }, ACCESS_TOKEN: "token",
+    getApiBaseUrl: () => "https://app.test", getImSessionStamp: () => "session",
+    applyXClientTypeHeader: () => {}, localText: (key: string) => key,
+    localMediaResourceKey, resolveLocalMediaFile: cache.resolveLocalMediaFile,
+  }, "APP-ANDROID");
+  const [cat, rabbit] = await Promise.all([
+    api.fetchAuthProtectedFileDisplayUrl(catUrl, "avatar"),
+    api.fetchAuthProtectedFileDisplayUrl(rabbitUrl, "avatar"),
+  ]);
+  expect(cat).not.toBe(rabbit);
+  expect(h.files.get(cat)).toBe(2);
+  expect(h.files.get(rabbit)).toBe(3);
+  expect(request).toHaveBeenCalledTimes(2);
+  expect(downloadFile).not.toHaveBeenCalled();
+  const restarted = h.open();
+  expect(await restarted.lookupLocalMediaFile(catUrl, "avatar", "")).toBe(cat);
+  expect(await restarted.lookupLocalMediaFile(rabbitUrl, "avatar", "")).toBe(rabbit);
+});
+
 it("groups unknown cache uses under Other and keeps the same file's known references when clearing", async () => {
   const entry = { key: "https://app.test|alice\n/api/f/s3/a", kind: "widget", path: "/data/nuwax-media/1-0.jpg",
     bytes: 20, storedAt: 1, conversations: ["chat"], uses: ["widget|chat", "future-kind|chat", "file|chat"] };

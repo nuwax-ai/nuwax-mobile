@@ -109,6 +109,7 @@ function parseEntries(raw: string): LocalMediaEntry[] | null {
       const entry = new LocalMediaEntry();
       entry.key = `${row["key"]}`;
       entry.path = `${row["path"]}`;
+      entry.thumbnailSource = row["thumbnailSource"] != null ? `${row["thumbnailSource"]}` : "";
       entry.kind = row["kind"] != null ? `${row["kind"]}` : "";
       entry.bytes = row["bytes"] != null ? parseFloat(`${row["bytes"]}`) : 0;
       entry.storedAt = row["storedAt"] != null ? parseFloat(`${row["storedAt"]}`) : 0;
@@ -164,7 +165,7 @@ function saveIndex(): boolean {
     for (let i = 0; i < index.entries.length; i++) {
       const entry = index.entries[i];
       entries.push({ key: entry.key, path: entry.path, kind: entry.kind, bytes: entry.bytes,
-        storedAt: entry.storedAt, conversations: entry.conversations, uses: entry.uses } as UTSJSONObject);
+        storedAt: entry.storedAt, thumbnailSource: entry.thumbnailSource, conversations: entry.conversations, uses: entry.uses } as UTSJSONObject);
     }
     const payload = JSON.stringify({ entries: entries });
     const checksum = indexChecksum(`2|${generation}|${payload}`);
@@ -191,6 +192,24 @@ function isEmptyRecordWrite(name: string, previousGeneration: number): boolean {
       `${root["checksum"]}` == indexChecksum(`2|${generation}|${payload}`);
   } catch (_error) { return false; }
 }
+
+// #ifdef APP-ANDROID
+/** A staging collision leaves distinct resource keys with the same file length.
+ * Mark all candidates before replacing either, so a restart between repairs is safe. */
+function markLegacyThumbnailCollisions(): void {
+  const first = new Map<string, LocalMediaEntry>();
+  for (let i = 0; i < index.entries.length; i++) {
+    const entry = index.entries[i];
+    if (entry.thumbnailSource == "isolated" || entry.key.indexOf("?w=") < 0) continue;
+    const split = entry.key.indexOf("\n");
+    if (split < 0) continue;
+    const bucket = `${entry.key.substring(0, split)}\n${entry.bytes}`;
+    const previous = first.get(bucket);
+    if (previous == null) first.set(bucket, entry);
+    else { previous.thumbnailSource = "suspect"; entry.thumbnailSource = "suspect"; }
+  }
+}
+// #endif
 
 function loadIndex(): void {
   if (indexLoaded) return;
@@ -255,6 +274,9 @@ function loadIndex(): void {
         else unavailablePaths.add(entry.path);
       } catch (_error) { unavailablePaths.add(entry.path); }
     }
+    // #ifdef APP-ANDROID
+    markLegacyThumbnailCollisions();
+    // #endif
     // Count every cache-shaped file not in the selected snapshot, including files
     // protected by the older slot, legacy index, pending legacy .new and orphans.
     for (let i = 0; i < names.length; i++) {
@@ -438,6 +460,7 @@ export function clearLocalMedia(kind: string, conversation: string): number {
     if (remaining.length == 0) { removed.push(entry); continue; }
     const next = new LocalMediaEntry();
     next.key = entry.key; next.path = entry.path; next.bytes = entry.bytes; next.storedAt = entry.storedAt;
+    next.thumbnailSource = entry.thumbnailSource;
     next.uses = remaining;
     next.kind = remaining[0].substring(0, remaining[0].indexOf("|"));
     for (let j = 0; j < remaining.length; j++) {
@@ -495,6 +518,9 @@ export async function lookupLocalMediaFile(url: string, kind: string, conversati
   if (!indexAvailable) return "";
   const entry = index.find(key);
   if (entry == null) return "";
+  // #ifdef APP-ANDROID
+  if (entry.thumbnailSource == "suspect") return "";
+  // #endif
   if (await fileSize(entry.path) <= 0) { unavailablePaths.add(entry.path); return ""; }
   unavailablePaths.delete(entry.path);
   if (scope != accountScope() || stamp != getImSessionStamp() || (invalidationVersions.get(key) ?? 0) != version) return "";
@@ -568,6 +594,9 @@ export async function resolveLocalMediaFile(url: string, kind: string, conversat
     // Keep old paths valid for currently mounted nodes until restart reconciliation.
     if (entry != null) entry.key = "";
     const next = new LocalMediaEntry();
+    // #ifdef APP-ANDROID
+    if (resource.indexOf("?w=") >= 0 && source.indexOf("/nuwax-thumb-") >= 0) next.thumbnailSource = "isolated";
+    // #endif
     next.key = key; next.path = path; next.kind = kind; next.bytes = size; next.storedAt = Date.now();
     if (entry != null) next.conversations = entry.conversations.slice();
     if (entry != null) next.uses = entry.uses.slice();

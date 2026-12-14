@@ -109,6 +109,7 @@ export class ChatMedia {
   // #ifdef APP-HARMONY
   private readonly chatThumbnails = new ChatThumbnailCache();
   private readonly CHAT_ATTACHMENT_THUMBNAIL_EDGE = IMAGE_CHAT_WIDTH;
+  private readonly CHAT_THUMBNAIL_VARIANT = "chat-thumb-v1-448";
   private readonly CHAT_AVATAR_THUMBNAIL_EDGE = IMAGE_AVATAR_WIDTH;
   private readonly CHAT_THUMBNAIL_MAX_ENTRIES = 48;
   private readonly CHAT_THUMBNAIL_MAX_BYTES = 24 * 1024 * 1024;
@@ -121,6 +122,34 @@ export class ChatMedia {
     return retry == 0 ? `${edge}:${url}` : `${edge}:retry-${retry}:${url}`;
   }
 
+  private restoreHarmonyPicture(url: string, retry: number): string {
+    const edge = this.CHAT_ATTACHMENT_THUMBNAIL_EDGE;
+    const key = this.chatThumbnailKey(url, edge, retry);
+    const path = this.chatThumbnails.cachedPath(key);
+    if (path.length > 0 || retry > 0 || !this.view.session.isChatCurrent()) return path;
+    const cached = peekLocalChatImage(imageWidthVariant(url, edge), this.view.session.convId.value, this.CHAT_THUMBNAIL_VARIANT);
+    return this.chatThumbnails.restore(key, edge, cached, this.CHAT_THUMBNAIL_MAX_ENTRIES, this.CHAT_THUMBNAIL_MAX_BYTES);
+  }
+
+  private async prepareHarmonyThumbnail(url: string, source: string, edge: number): Promise<string> {
+    if (source.length == 0) return "";
+    if (edge != this.CHAT_ATTACHMENT_THUMBNAIL_EDGE || !source.startsWith("unifile://usr/")) {
+      return await prepareChatImageThumbnail(source, edge);
+    }
+    const conversation = this.view.session.convId.value;
+    const request = imageWidthVariant(url, edge);
+    // Never copy a full-size original into the bounded slot. Only the image
+    // adapter can certify a small source or generate the bounded thumbnail.
+    if (peekLocalChatImage(request, conversation) != source) return await prepareChatImageThumbnail(source, edge);
+    let temporary = "";
+    const path = await resolveLocalMediaFile(request, "image", conversation, async (): Promise<string> => {
+      temporary = await prepareChatImageThumbnail(source, edge);
+      return temporary;
+    }, this.CHAT_THUMBNAIL_VARIANT);
+    if (temporary.length > 0 && temporary != source && temporary != path) releaseChatImageThumbnail(temporary);
+    return path;
+  }
+
   private resolveChatThumbnail(url: string, edge: number, retry: number = 0, resolveSource: (() => Promise<string>) | null = null): Promise<string> {
     const key = this.chatThumbnailKey(url, edge, retry);
     if (!this.chatThumbnails.canResolve(key, edge, this.CHAT_THUMBNAIL_MAX_ENTRIES, this.CHAT_THUMBNAIL_MAX_BYTES)) {
@@ -130,7 +159,7 @@ export class ChatMedia {
       (): Promise<string> => {
         if (resolveSource == null) return prepareChatImageThumbnail(url, edge);
         return resolveSource().then((resolved: string): Promise<string> =>
-          resolved.length == 0 ? Promise.resolve("") : prepareChatImageThumbnail(resolved, edge));
+          this.prepareHarmonyThumbnail(url, resolved, edge));
       }, releaseChatImageThumbnail,
       this.CHAT_THUMBNAIL_MAX_ENTRIES, this.CHAT_THUMBNAIL_MAX_BYTES)
       .then((path: string): string => {
@@ -1231,13 +1260,13 @@ export class ChatMedia {
     if (this.view.timeline.chatRenderProtected.value || this.view.timeline.chatScrolling.value) return;
     if (row.imageUrl.length > 0 && !row.imageFailed && row.imageThumbnailUrl.length == 0) {
       const original = this.chatMediaOrigins.get(row.imageUrl) ?? row.imageUrl;
-      row.imageThumbnailUrl = this.chatThumbnails.cachedPath(this.chatThumbnailKey(original, this.CHAT_ATTACHMENT_THUMBNAIL_EDGE, row.imageRetry));
+      row.imageThumbnailUrl = this.restoreHarmonyPicture(original, row.imageRetry);
     }
     for (let i = 0; i < row.imageAtts.length; i++) {
       const attachment = row.imageAtts[i];
       if (attachment.url.length == 0 || attachment.imageFailed || attachment.thumbnailUrl.length > 0) continue;
       const original = this.chatMediaOrigins.get(attachment.url) ?? attachment.url;
-      attachment.thumbnailUrl = this.chatThumbnails.cachedPath(this.chatThumbnailKey(original, this.CHAT_ATTACHMENT_THUMBNAIL_EDGE, attachment.imageRetry));
+      attachment.thumbnailUrl = this.restoreHarmonyPicture(original, attachment.imageRetry);
     }
     // #endif
   }
@@ -1288,6 +1317,9 @@ export class ChatMedia {
     if (localMediaResourceKey(requestUrl, getApiBaseUrl()).length > 0) {
       this.chatImageRetryVersions.set(requestUrl, (this.chatImageRetryVersions.get(requestUrl) ?? 0) + 1);
       invalidateLocalMediaFile(requestUrl);
+      // #ifdef APP-HARMONY
+      invalidateLocalMediaFile(requestUrl, this.CHAT_THUMBNAIL_VARIANT);
+      // #endif
     }
     // #endif
     if (attachment == null) {
@@ -1371,7 +1403,7 @@ export class ChatMedia {
       return await this.resolveChatImage(requestUrl, edge, retry == 0);
     };
     // #ifdef APP-HARMONY
-    let thumbnail = this.chatThumbnails.cachedPath(this.chatThumbnailKey(original, this.CHAT_ATTACHMENT_THUMBNAIL_EDGE, retry));
+    let thumbnail = this.restoreHarmonyPicture(original, retry);
     if (thumbnail.length > 0) {
       if (attachment == null) row.imageLoading = false;
       else attachment.imageLoading = false;

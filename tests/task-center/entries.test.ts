@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it } from "vitest";
-import { CHAT_TAB_TASK, TAB_PREF_KEY, chatTabDefOf, isChatTabAllowedIn, readChatTabPrefs, saveChatTabPrefs } from "@/utils/im/chatSubpageTabs.uts";
+import { CHAT_TAB_TASK, TAB_PREF_KEY, chatTabDefOf, defaultChatTabKeys, isChatTabAllowedIn, readChatTabPrefs, saveChatTabPrefs } from "@/utils/im/chatSubpageTabs.uts";
 import { canOpenChatTasks, taskCreationUrl } from "@/utils/taskCenterEntry.uts";
 
 describe("会话任务入口", () => {
@@ -24,6 +24,10 @@ describe("会话任务入口", () => {
     expect(canOpenChatTasks(true, false)).toBe(false);
     expect(canOpenChatTasks(false, true)).toBe(false);
     expect(canOpenChatTasks(false, false)).toBe(true);
+  });
+
+  it("侧边栏按原型将任务放在资料库之后", () => {
+    expect(defaultChatTabKeys()).toEqual(["messages", "pin", "files", "library", "task"]);
   });
 
   it("示例进入新建页时保留提示词，且不触发发送", () => {

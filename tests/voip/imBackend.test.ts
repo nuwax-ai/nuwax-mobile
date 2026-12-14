@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-const f = vi.hoisted(() => ({ request: vi.fn(), detail: vi.fn(), contacts: vi.fn(), me: vi.fn(), stamp: 'a' }));
+const f = vi.hoisted(() => ({ request: vi.fn(), history: vi.fn(), detail: vi.fn(), contacts: vi.fn(), me: vi.fn(), stamp: 'a' }));
 vi.mock('../../servers/useRequest.uts', () => ({ default: f.request }));
-vi.mock('../../servers/im.uts', () => ({ apiImConvDetail: f.detail, apiImContacts: f.contacts, apiImWhoami: f.me,
+vi.mock('../../servers/im.uts', () => ({ apiImMessages: f.history, apiImConvDetail: f.detail, apiImContacts: f.contacts, apiImWhoami: f.me,
   getImDeviceId: () => 'physical-device', imDevicePlatform: () => 'android' }));
 vi.mock('../../utils/apiResponse.uts', () => ({ apiResCode: (r: any) => r?.code, apiResData: (r: any) => r?.data }));
 vi.mock('../../utils/im/imSessionScope.uts', () => ({ getImSessionStamp: () => f.stamp }));
@@ -36,6 +36,18 @@ describe('actual IM backend adapter', () => {
     expect(call).toMatchObject({ msgId: '', mediaType: 'audio', state: 'ringing' });
     expect(f.request).toHaveBeenCalledTimes(1);
     expect(f.request).toHaveBeenLastCalledWith(expect.objectContaining({ url: '/api/instant-message/meetings/rtc/rooms' }));
+  });
+  it('recognizes an unlisted agent by its own server message and allows audio only', async () => {
+    f.detail.mockResolvedValue({ code: '0000', data: { convType: 1, peerUserId: peer } });
+    f.contacts.mockResolvedValue({ code: '0000', data: { items: [] } });
+    f.history.mockResolvedValue({ code: '0000', data: { records: [
+      { senderId: peer, senderType: 2 }, { senderId: uid, senderType: 1 },
+    ] } });
+    expect(await imVoipCapabilities(conv)).toMatchObject({ agent: true, audio: true, video: false });
+    f.history.mockResolvedValue({ code: '0000', data: { records: [
+      { senderId: uid, senderType: 2 }, { senderId: peer, senderType: 3 },
+    ] } });
+    expect((await imVoipCapabilities(conv)).enabled).toBe(false);
   });
   it('does not offer or create a call between two devices of the same account', async () => {
     f.detail.mockResolvedValue({ code: '0000', data: { convType: 1, peerUserId: uid } });

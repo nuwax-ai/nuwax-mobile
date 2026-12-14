@@ -38,7 +38,12 @@ internal class VoipNativeCallView(
     companion object {
         val BACKDROP_TOP = Color.rgb(70, 83, 79)
         val BACKDROP_BOTTOM = Color.rgb(32, 40, 39)
-        private val AVATAR_FILL = Color.rgb(113, 134, 124)
+        private val AVATAR_FILL = Color.rgb(74, 111, 165)
+        /** 与 PC / App 端一致的默认头像 8 色板（utils/im/defaultAvatar.uts）。 */
+        private val AVATAR_TONES = intArrayOf(
+            Color.rgb(74, 111, 165), Color.rgb(79, 122, 92), Color.rgb(160, 106, 60), Color.rgb(113, 87, 156),
+            Color.rgb(61, 127, 128), Color.rgb(156, 84, 104), Color.rgb(95, 95, 156), Color.rgb(111, 114, 55),
+        )
         private val LABEL = Color.argb(179, 255, 255, 255)
         private val NEUTRAL = Color.argb(36, 255, 255, 255)
         private val DANGER = Color.rgb(238, 77, 90)
@@ -76,7 +81,7 @@ internal class VoipNativeCallView(
 
     private val kind = label(13f, LABEL)
     private val minimizeText = label(12f, LABEL)
-    private val initials = label(44f, Color.rgb(240, 245, 242)).apply {
+    private val initials = label(44f, Color.WHITE).apply {
         background = oval(AVATAR_FILL)
     }
     private var avatarUrl = ""
@@ -265,6 +270,7 @@ internal class VoipNativeCallView(
         val formattedRoom = if (room.matches(Regex("[0-9]{9}"))) room.chunked(3).joinToString(" ") else room
         meetingNumber.text = if (meeting) "${VoipBridge.label("meetingNumber")} $formattedRoom" else ""
         initials.text = displayName.substring(0, Character.charCount(displayName.codePointAt(0)))
+        initials.background = oval(avatarToneOf(displayName))
         updateAvatar((value.opt(if (incoming) "callerAvatar" else "calleeAvatar") as? String)?.trim().orEmpty())
         val connectedAt = value.optLong("connectedAt", System.currentTimeMillis())
         val seconds = ((System.currentTimeMillis() - connectedAt) / 1000).coerceAtLeast(0)
@@ -565,6 +571,14 @@ internal class VoipNativeCallView(
     private fun oval(color: Int) = GradientDrawable().apply {
         shape = GradientDrawable.OVAL
         setColor(color)
+    }
+
+    /** 默认头像底色：与 PC/App 同一哈希（首码点 * 31 % 8），空名回落第 0 色。 */
+    private fun avatarToneOf(name: String): Int {
+        val trimmed = name.trim()
+        if (trimmed.isEmpty()) return AVATAR_TONES[0]
+        val cp = Character.codePointAt(trimmed, 0)
+        return AVATAR_TONES[Math.abs(cp * 31) % AVATAR_TONES.size]
     }
 
     private fun gradient(top: Int, bottom: Int) =

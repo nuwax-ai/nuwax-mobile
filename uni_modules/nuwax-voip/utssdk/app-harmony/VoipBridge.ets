@@ -94,7 +94,7 @@ interface PushInvitation {
 interface PushDelivery { callId: string; data: string; header?: string }
 interface PendingIncoming {
   invite: PushInvitation; nativeId: string; timer: number; action: string; answerMediaType: string;
-  meeting?: MeetingInvitation; ringtoneMuted?: boolean; meetingStatusTimer?: number;
+  meeting?: MeetingInvitation; ringtoneMuted?: boolean; meetingStatusTimer?: number; microphoneEnabled?: boolean;
 }
 interface PendingSystemAnswer { callId: string; mediaType: string }
 interface IncomingControlDelay { callId: string; requestId: number }
@@ -113,7 +113,7 @@ export class VoipBridge {
   static mediaContentLoaded = false
   private static pendingSystemAnswer: PendingSystemAnswer | null = null
   static nativeVoiceStart: ((context: common.UIAbilityContext, callId: string,
-    endpoint: string, token: string, microphone: boolean) => Promise<void>) | null = null
+    endpoint: string, token: string) => Promise<void>) | null = null
   static nativeVoiceStop: (() => Promise<void>) | null = null
   static nativeVoiceMute: ((muted: boolean) => void) | null = null
   static nativeVoiceCallId = ''
@@ -261,6 +261,7 @@ export class VoipBridge {
       }
       else if (command.op === 'speaker') VoipBridge.speaker(command.enabled === true)
       else if (command.op === 'showMedia') VoipBridge.showMedia()
+      else if (command.op === 'microphone') VoipBridge.setMicrophone(command.enabled === true)
       else if (command.op === 'camera') VoipBridge.setCamera(command.enabled === true)
       else if (command.op === 'switchCamera') VoipBridge.switchCamera()
       else if (command.op === 'background') {
@@ -275,12 +276,7 @@ export class VoipBridge {
         // EntryAbility hiding while the call Ability opens is not a camera-background event.
         if (VoipBridge.mediaContext == null) VoipBridge.media(raw)
       }
-      else {
-        if (command.op === 'microphone') VoipBridge.microphone = command.enabled === true
-        if (command.op === 'camera') VoipBridge.camera = command.enabled === true
-        VoipBridge.media(raw)
-        if (command.op === 'microphone' || command.op === 'camera') VoipBridge.emit(command.op, '', undefined, '', command.enabled)
-      }
+      else VoipBridge.media(raw)
     } catch (_) { VoipBridge.emit('error', 'CALL_NATIVE_FAILED') }
   }
   static initialize(config: Configuration, restoring: boolean = false): void {
@@ -655,7 +651,7 @@ export class VoipBridge {
     VoipBridge.request(path, JSON.stringify({ convId: call.convId, msgId: call.msgId, callId: call.callId, roomName: call.roomName,
       reason: caller ? (reason === 'timeout' ? 'timeout' : 'cancel') : reason === 'busy' ? 'busy' : undefined }), false, config).catch(() => {})
   }
-  static adopt(value: CallData): void {
+  static adopt(value: CallData, microphoneEnabled: boolean = true): void {
     const config = VoipBridge.configuration, previous = VoipBridge.current
     if (!config || !value.callId || value.version < 1 || VoipBridge.terminal.has(value.callId) ||
       (value.callerId !== config.userId && value.calleeId !== config.userId)) return
@@ -667,7 +663,7 @@ export class VoipBridge {
     if (value.state === 'ringing' && value.expiresAt <= Date.now()) return
     if (VoipBridge.pendingIncoming && VoipBridge.pendingIncoming.invite.callId !== value.callId) VoipBridge.dismissPendingIncoming()
     if (!previous || previous.callId !== value.callId) {
-      VoipBridge.microphone = true
+      VoipBridge.microphone = microphoneEnabled
       VoipBridge.camera = value.mediaType === 'video'
       VoipBridge.mediaIssues.clear()
       VoipBridge.lastMediaEndReason = ''
@@ -681,6 +677,7 @@ export class VoipBridge {
     VoipBridge.current = value
     if (value.state !== 'ringing') VoipBridge.stopOutgoingRingtone(value.callId)
     VoipBridge.emit('snapshot', '', value)
+    if (previous?.callId !== value.callId && !microphoneEnabled) VoipBridge.emit('microphone', '', undefined, '', false)
     if (value.state === 'ended') { VoipBridge.finish(); return }
     if (value.calleeId === config.userId && value.acceptedDeviceId && value.acceptedDeviceId !== config.deviceId) { VoipBridge.finish('answeredElsewhere'); return }
     if (value.state === 'ringing') {
@@ -854,7 +851,7 @@ export class VoipBridge {
       const context = VoipBridge.context, start = VoipBridge.nativeVoiceStart
       const token = credentials.participantToken
       if (!context || !start || !token) throw new Error('CALL_NATIVE_AUDIO_UNAVAILABLE')
-      const startup = start(context, call.callId, signal, token, VoipBridge.microphone)
+      const startup = start(context, call.callId, signal, token)
       VoipBridge.nativeVoiceStartup = startup
       await startup
       if (call.mediaType !== 'audio' && VoipBridge.mediaForeground && VoipBridge.mediaContentLoaded) VoipBridge.resumeNativeMedia()
@@ -897,6 +894,18 @@ export class VoipBridge {
       VoipBridge.emit('error', 'CALL_MEDIA_COMMAND_FAILED')
     })
   }
+  private static setMicrophone(enabled: boolean): void {
+    const callId = VoipBridge.current?.callId
+    if (!callId) return
+    VoipBridge.microphone = enabled
+    VoipBridge.media(JSON.stringify({ op: 'microphone', callId, enabled }))
+    VoipBridge.emit('microphone', '', undefined, '', enabled)
+  }
+  private static reportMicrophone(): void {
+    if (!VoipBridge.nativeId) return
+    const event = VoipBridge.microphone ? voipCall.CallAudioEvent.AUDIO_EVENT_UNMUTED : voipCall.CallAudioEvent.AUDIO_EVENT_MUTED
+    voipCall.reportCallAudioEventChange(VoipBridge.nativeId, event).catch(() => {})
+  }
   static mediaEvent(raw: string): void {
     try {
       const event = JSON.parse(raw) as MediaEvent
@@ -932,7 +941,10 @@ export class VoipBridge {
       }
       if (event.type === 'reconnecting') VoipBridge.reconnecting = true
       if (event.type === 'peerMediaReady') VoipBridge.peerReady = true
-      if (event.type === 'microphone') VoipBridge.microphone = event.enabled === true
+      if (event.type === 'microphone') {
+        VoipBridge.microphone = event.enabled === true
+        VoipBridge.reportMicrophone()
+      }
       if (event.type === 'camera') VoipBridge.camera = event.enabled === true
       if (event.type === 'remoteVideo') VoipBridge.remoteVideo = event.enabled === true
       if (event.type === 'cameraSwitching') VoipBridge.cameraSwitching = event.enabled === true
@@ -1232,7 +1244,7 @@ export class VoipBridge {
     const routeReady = route.length > 0 && !VoipBridge.audioRoutePending &&
       (VoipBridge.audioRouteChosen || route === defaultRoute || speakerOnly || (route !== 'speaker' && route !== 'earpiece'))
     if (call && call.state === 'ringing' && call.callerId === VoipBridge.configuration?.userId &&
-      call.expiresAt > Date.now() && VoipBridge.connected && routeReady && (!VoipBridge.background || VoipBridge.mediaForeground)) {
+      call.expiresAt > Date.now() && VoipBridge.connected && routeReady) {
       VoipBridge.startOutgoingRingtone(call.callId)
     } else VoipBridge.stopOutgoingRingtone()
   }
@@ -1507,7 +1519,8 @@ export class VoipBridge {
       const call = resolved.call
       if (!call) { VoipBridge.dismissPendingIncoming(); return }
       VoipBridge.clearPendingIncoming()
-      if (!VoipBridge.reconcileVerifiedAvatar(call)) VoipBridge.adopt(call)
+      if (!VoipBridge.reconcileVerifiedAvatar(call)) VoipBridge.adopt(call, pending.microphoneEnabled ?? true)
+      else if (pending.microphoneEnabled !== undefined) VoipBridge.setMicrophone(pending.microphoneEnabled)
       if (VoipBridge.current?.callId !== call.callId) {
         VoipBridge.releaseIncomingControl(call.callId)
         VoipBridge.reportState(voipCall.VoipCallState.VOIP_CALL_STATE_DISCONNECTED)
@@ -1521,7 +1534,7 @@ export class VoipBridge {
       if (VoipBridge.pendingIncoming !== pending) return
       if (!verifiedCall && VoipBridge.nativeId !== id) voipCall.reportIncomingCallError(id, voipCall.VoipCallFailureCause.OTHER).catch(() => {})
       VoipBridge.dismissPendingIncoming()
-      if (verifiedCall) VoipBridge.adopt(verifiedCall)
+      if (verifiedCall) VoipBridge.adopt(verifiedCall, pending.microphoneEnabled ?? true)
       VoipBridge.emit('error', 'CALL_INVITATION_FAILED')
     }
   }
@@ -1551,8 +1564,9 @@ export class VoipBridge {
       VoipBridge.stopIncomingRingtone(callId)
     } else if (pending?.invite.scene === 'meeting') return
     else if (event === voipCall.VoipCallUiEvent.VOIP_CALL_EVENT_MUTED || event === voipCall.VoipCallUiEvent.VOIP_CALL_EVENT_UNMUTED) {
-      VoipBridge.microphone = event === voipCall.VoipCallUiEvent.VOIP_CALL_EVENT_UNMUTED
-      VoipBridge.media(JSON.stringify({ op: 'microphone', enabled: VoipBridge.microphone })); VoipBridge.emit('microphone', '', undefined, '', VoipBridge.microphone)
+      const enabled = event === voipCall.VoipCallUiEvent.VOIP_CALL_EVENT_UNMUTED
+      if (pending) pending.microphoneEnabled = enabled
+      else VoipBridge.setMicrophone(enabled)
     } else if (event === voipCall.VoipCallUiEvent.VOIP_CALL_EVENT_SPEAKER_ON || event === voipCall.VoipCallUiEvent.VOIP_CALL_EVENT_SPEAKER_OFF) {
       VoipBridge.speaker(event === voipCall.VoipCallUiEvent.VOIP_CALL_EVENT_SPEAKER_ON, true, false)
     }

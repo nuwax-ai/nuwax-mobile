@@ -362,6 +362,7 @@ export function createMediaEngine(emit, root = document.body) {
       };
       await Promise.all([cameraSetup, microphoneSetup()]);
       if (!current()) { await next.disconnect(); return; }
+      if (command.microphoneEnabled === false) notify('microphone', { enabled: microphone });
       if (!localReady) markLocalReady();
     } catch (error) {
       if (current()) {

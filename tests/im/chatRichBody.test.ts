@@ -1,6 +1,31 @@
 import { expect, it } from "vitest";
 import { applyChatRichText, buildFullRichLines, plainBodyForCopy } from "../../pages/message/components/chat-view-model/message-rich-text.uts";
-import { ImMsgRow } from "../../pages/message/components/chat-view-model/message-types.uts";
+import { ImMember, ImMsgRow } from "../../pages/message/components/chat-view-model/message-types.uts";
+
+it("renders escaped stars literally inside and outside real emphasis like PC IM", () => {
+  const members = [Object.assign(new ImMember(), { token: "同事" })];
+  const bodyText = "@同事 返回里没有 \\*\\* ，**之前web端加了 \\*\\*，请确认**";
+  const row = Object.assign(new ImMsgRow(), { bodyText });
+  applyChatRichText(row, members);
+  for (const lines of [row.lines, buildFullRichLines(bodyText, members)]) {
+    expect(lines[0].segs.map(s => [s.text, s.mention, s.bold, s.italic])).toEqual([
+      ["@同事", true, false, false],
+      [" 返回里没有 ** ，", false, false, false],
+      ["之前web端加了 **，请确认", false, true, false],
+    ]);
+  }
+  expect(plainBodyForCopy(bodyText, members)).toBe("@同事 返回里没有 ** ，之前web端加了 **，请确认");
+  expect(row.bodyText).toBe(bodyText);
+});
+
+it("pairs only unescaped markers and preserves literal code and paired backslashes", () => {
+  const text = "\\\\**标题** *含\\*的斜体* `**原样** \\*`";
+  const segs = buildFullRichLines(text, [])[0].segs;
+  expect(segs.filter(s => s.bold).map(s => s.text)).toEqual(["标题"]);
+  expect(segs.filter(s => s.italic).map(s => s.text)).toEqual(["含*的斜体"]);
+  expect(segs.filter(s => s.code).map(s => s.text)).toEqual(["**原样** \\*"]);
+  expect(plainBodyForCopy(text, [])).toBe("\\标题 含*的斜体 **原样** \\*");
+});
 
 it("bounds the chat preview without changing the full message", () => {
   const row = Object.assign(new ImMsgRow(), { bodyText: "x".repeat(639) + "😀".repeat(700) });

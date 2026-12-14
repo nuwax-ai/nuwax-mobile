@@ -27,7 +27,7 @@
       :show-scrollbar="false"
       :refresher-enabled="true"
       :refresher-triggered="refreshing"
-      @refresherrefresh="reload"
+      @refresherrefresh="pullExample"
       @scrolltolower="loadMore"
       @click="menuRuleId = ''"
     >
@@ -65,7 +65,7 @@
         <view v-if="rules.length == 0" class="tasks-empty">
           <text class="tasks-empty-text">{{ t("Mobile.TaskCenter.noAutomation") }}</text>
           <view class="tasks-empty-create" @click="openCreate">
-            <text class="tasks-empty-create-text">{{ t("Mobile.TaskCenter.createAutomation") }}</text>
+            <text class="tasks-empty-create-text">{{ t("Mobile.TaskCenter.newAutomation") }}</text>
           </view>
         </view>
         <view
@@ -74,7 +74,7 @@
           class="tasks-rule"
           :class="menuRuleId == row.id ? 'tasks-rule--menu' : ''"
           hover-class="tasks-row--pressed"
-          @click="openRuleHistory(row)"
+          @click="openLatest(row)"
         >
           <view class="tasks-rule-main">
             <text class="tasks-rule-title" :class="row.paused ? 'tasks-rule-title--paused' : ''" :lines="1">
@@ -86,6 +86,9 @@
             <view class="tasks-rule-frequency">
               <svg-icon name="icon-Clock" size="14" unit="px" color="#9b9ba4" />
               <text class="tasks-rule-frequency-text">{{ row.frequency }}</text>
+              <text v-if="!row.running" class="tasks-rule-frequency-text" :lines="1">
+                · {{ row.latest.length > 0 ? row.latest : t("Mobile.TaskCenter.noRuns") }}
+              </text>
               <text v-if="row.paused" class="tasks-rule-frequency-text">
                 · {{ t("Mobile.TaskCenter.paused") }}
               </text>
@@ -265,76 +268,6 @@
         </view>
       </view>
     </uni-modal-popup>
-    <uni-modal-popup
-      ref="historyPopup"
-      position="bottom"
-      height="75%"
-      :show-header="false"
-      :body-scroll="false"
-      :z-index="1200"
-    >
-      <view class="tasks-editor">
-        <view class="tasks-editor-header">
-          <text class="tasks-editor-title">{{ t("Mobile.TaskCenter.records") }}</text>
-          <view class="tasks-editor-close" @click="closeHistory">
-            <svg-icon name="icon-X" size="18" unit="px" color="#9798a0" />
-          </view>
-        </view>
-        <text class="tasks-history-hint">{{ t("Mobile.TaskCenter.recordsScope") }}</text>
-        <scroll-view
-          class="tasks-scroll"
-          direction="vertical"
-          :show-scrollbar="false"
-          @scrolltolower="loadMoreHistory"
-        >
-          <view v-if="historyLoading && historyRuns.length == 0" class="tasks-empty">
-            <text class="tasks-empty-text">{{ t("Mobile.Common.loading") }}</text>
-          </view>
-          <view v-else-if="historyFailed" class="tasks-empty" @click="loadMoreHistory">
-            <text class="tasks-empty-text">{{ t("Mobile.TaskCenter.loadFailed") }}</text>
-          </view>
-          <view v-else-if="historyRuns.length == 0" class="tasks-empty">
-            <text class="tasks-empty-text">{{ t("Mobile.TaskCenter.noRuns") }}</text>
-          </view>
-          <view
-            v-for="row in historyRuns"
-            :key="row.key"
-            class="tasks-run"
-            hover-class="tasks-row--pressed"
-            @click="openRun(row)"
-          >
-            <text class="tasks-run-title" :lines="1">{{ row.title }}</text>
-            <text class="tasks-time">{{ row.time }}</text>
-          </view>
-          <view v-if="historyHasMore" class="tasks-more" @click="loadMoreHistory">
-            <text class="tasks-more-text">{{ t("Mobile.TaskCenter.loadMore") }}</text>
-          </view>
-        </scroll-view>
-      </view>
-    </uni-modal-popup>
-    <uni-modal-popup
-      ref="logDetailPopup"
-      position="bottom"
-      height="80%"
-      :show-header="false"
-      :body-scroll="false"
-      :z-index="1300"
-    >
-      <view class="tasks-editor">
-        <view class="tasks-editor-header">
-          <text class="tasks-editor-title">{{ t("Mobile.TaskCenter.records") }}</text>
-          <view class="tasks-editor-close" @click="closeLogDetail">
-            <svg-icon name="icon-X" size="18" unit="px" color="#9798a0" />
-          </view>
-        </view>
-        <scroll-view class="tasks-editor-scroll" direction="vertical" :show-scrollbar="false">
-          <text class="tasks-field-label">{{ t("Mobile.TaskCenter.prompt") }}</text>
-          <text class="tasks-log-content">{{ logInput }}</text>
-          <text class="tasks-field-label">{{ t("Mobile.TaskCenter.result") }}</text>
-          <text class="tasks-log-content">{{ logOutput }}</text>
-        </scroll-view>
-      </view>
-    </uni-modal-popup>
   </view>
 </template>
 
@@ -343,9 +276,9 @@ import { ref, computed, type ComponentPublicInstance } from "vue";
 import { onLoad, onShow, onHide } from "@dcloudio/uni-app";
 import { t as translateFn, emptyI18nParams } from "@/utils/i18n";
 import { apiSpaceList } from "@/servers/space";
-import { apiTenantConfig, apiUserInfo } from "@/servers/account";
-import { apiAgentConversationList } from "@/servers/conversation";
-import { ConversationListParams } from "@/types/interfaces/conversationInfo";
+import { apiTenantConfig } from "@/servers/account";
+import { taskConversations, TaskRun } from "@/utils/taskConversation";
+import { latestBoundLogId, nextTaskSlot, taskClockText, taskDateText, taskField as read, taskTimestamp } from "@/utils/taskExecution";
 import {
   apiTaskCenterList,
   apiTaskCenterCreate,
@@ -355,7 +288,6 @@ import {
   apiTaskCenterCancel,
   apiTaskCenterDelete,
   apiTaskCenterLogList,
-  apiTaskCenterLogDetail,
 } from "@/servers/task-center";
 import { apiResCode, apiResData, apiResMessage } from "@/utils/apiResponse";
 import { SUCCESS_CODE } from "@/constants/codes.constants";
@@ -365,23 +297,12 @@ import { taskCenterCron, parseTaskCenterCron, taskCenterScheduleForEdit } from "
 import { cloneTaskCenterParams, copyTaskCenterParams } from "@/utils/taskCenterParams";
 
 const t = (key: string): string => translateFn(key, emptyI18nParams(), "");
-class TaskRun {
-  key: string = "";
-  logId: string = "";
-  ruleId: string = "";
-  userId: string = "";
-  title: string = "";
-  time: string = "";
-  timestamp: number = 0;
-  agentId: number = 0;
-  conversationId: number = 0;
-  running: boolean = false;
-}
 class TaskRule {
   id: string = "";
   title: string = "";
   description: string = "";
   frequency: string = "";
+  latest: string = "";
   running: boolean = false;
   paused: boolean = false;
   stopped: boolean = false;
@@ -403,20 +324,9 @@ const logPage = ref<number>(0);
 const runCursor = ref<number | null>(null);
 const personalSpace = ref<any | null>(null);
 const defaultAgentId = ref<number>(0);
-const currentUserId = ref<string>("");
 const scopedAgentId = ref<number>(0);
 const editorPopup = ref<ComponentPublicInstance | null>(null);
-const historyPopup = ref<ComponentPublicInstance | null>(null);
-const logDetailPopup = ref<ComponentPublicInstance | null>(null);
-const logInput = ref<string>("");
-const logOutput = ref<string>("");
-const historyRuns = ref<TaskRun[]>([] as TaskRun[]);
-const historyFilter = ref<UTSJSONObject | null>(null);
-const historyLoading = ref<boolean>(false);
-const historyFailed = ref<boolean>(false);
-const historyHasMore = ref<boolean>(false);
-let historyPage = 0;
-let historyVersion = 0;
+const openingRule = ref<boolean>(false);
 const menuRuleId = ref<string>("");
 const ruleActionBusy = ref<boolean>(false);
 const editing = ref<TaskRule | null>(null);
@@ -473,10 +383,6 @@ const monthDayLabels = computed((): string[] => {
   for (let i = 1; i <= 31; i++) out.push(`${i}`);
   return out;
 });
-function read(obj: UTSJSONObject | null, key: string): string {
-  if (obj == null || obj[key] == null) return "";
-  return `${obj[key]}`;
-}
 function numberOf(value: any | null): number {
   if (value == null) return 0;
   const n = parseFloat(`${value}`);
@@ -511,7 +417,6 @@ function selectTab(value: number): void {
 
 async function loadContext(epoch: number): Promise<boolean> {
   defaultAgentId.value = 0;
-  currentUserId.value = "";
   const spaces = await apiSpaceList();
   if (epoch != pageEpoch) return false;
   if (apiResCode(spaces) != SUCCESS_CODE) return false;
@@ -532,21 +437,13 @@ async function loadContext(epoch: number): Promise<boolean> {
       if (info != null) defaultAgentId.value = numberOf((info as UTSJSONObject)["defaultAgentId"]);
     }
   } catch (_error) {}
-  try {
-    const user = await apiUserInfo(true);
-    if (epoch != pageEpoch) return false;
-    if (apiResCode(user) == SUCCESS_CODE) {
-      const info = apiResData<any>(user) as UTSJSONObject | null;
-      currentUserId.value = read(info, "id");
-    }
-  } catch (_error) {
-    if (epoch == pageEpoch) currentUserId.value = "";
-  }
   return personalSpace.value != null;
 }
 function ruleFrom(raw: UTSJSONObject): TaskRule {
   const row = new TaskRule();
   row.raw = raw;
+  const latest = taskTimestamp(read(raw, "latestExecTime"));
+  if (latest > 0) row.latest = formatListTimeAgo(new Date(latest).toISOString());
   row.id = read(raw, "id");
   row.title = read(raw, "taskName");
   row.running = read(raw, "status") == "EXECUTING";
@@ -593,7 +490,6 @@ async function loadRules(epoch: number = pageEpoch): Promise<boolean> {
 function logToRun(log: UTSJSONObject): TaskRun {
   const row = new TaskRun();
   row.logId = read(log, "id");
-  row.userId = read(log, "userId");
   row.key = "log:" + row.logId;
   row.agentId = read(log, "targetType") == "Agent" ? numberOf(log["targetId"]) : 0;
   row.conversationId = numberOf(log["conversationId"]);
@@ -616,32 +512,16 @@ async function loadRuns(append: boolean, epoch: number = pageEpoch): Promise<boo
   const seen = new Set<string>();
   for (let i = 0; i < out.length; i++) seen.add(out[i].key);
   if (hasMoreChats.value) {
-    const params = new ConversationListParams();
-    params.agentId = scopedAgentId.value > 0 ? scopedAgentId.value : null;
-    params.lastId = runCursor.value;
-    params.limit = 20;
-    params.projectFilter = "exclude";
-    const res = await apiAgentConversationList(params);
-    if (epoch != pageEpoch || apiResCode(res) != SUCCESS_CODE) return false;
-    const rows = objectRows(apiResData<any>(res));
+    const rows = await taskConversations(scopedAgentId.value, runCursor.value);
+    if (epoch != pageEpoch || rows == null) return false;
     for (let i = 0; i < rows.length; i++) {
-      const item = rows[i];
-      const row = new TaskRun();
-      row.conversationId = numberOf(item["id"]);
-      row.agentId = numberOf(item["agentId"]);
-      row.key = "conv:" + `${row.conversationId}`;
-      row.title = read(item, "topic");
-      const modified = read(item, "modified");
-      row.time = formatListTimeAgo(modified);
-      const ts = new Date(modified).getTime();
-      row.timestamp = isNaN(ts) ? 0 : ts;
-      row.running = read(item, "taskStatus") == "EXECUTING";
-      if (row.conversationId > 0 && row.agentId > 0 && !seen.has(row.key)) {
+      const row = rows[i];
+      if (!seen.has(row.key)) {
         out.push(row);
         seen.add(row.key);
       }
     }
-    runCursor.value = rows.length > 0 ? numberOf(rows[rows.length - 1]["id"]) : null;
+    runCursor.value = rows.length > 0 ? rows[rows.length - 1].conversationId : null;
     hasMoreChats.value = rows.length > 0;
   }
   if (hasMoreLogs.value && personalSpace.value != null) {
@@ -691,7 +571,8 @@ async function loadRuns(append: boolean, epoch: number = pageEpoch): Promise<boo
       run.ruleId = rule.id;
       run.title = rule.title;
       run.running = true;
-      run.timestamp = Date.now();
+      run.timestamp = taskTimestamp(read(rule.raw, "latestExecTime"));
+      if (run.timestamp > 0) run.time = formatListTimeAgo(new Date(run.timestamp).toISOString());
       out.push(run);
     }
   }
@@ -703,7 +584,7 @@ async function loadRuns(append: boolean, epoch: number = pageEpoch): Promise<boo
 async function reload(): Promise<void> {
   if (loading.value) return;
   loading.value = true;
-  refreshing.value = true;
+  refreshing.value = tab.value == 1;
   runsFailed.value = false;
   rulesFailed.value = false;
   const epoch = pageEpoch;
@@ -749,128 +630,94 @@ async function loadMore(): Promise<void> {
     if (epoch == pageEpoch) loading.value = false;
   }
 }
-function closeHistory(): void {
-  historyVersion++;
-  historyLoading.value = false;
-  const popup = historyPopup.value;
-  if (popup != null) popup.$callMethod("close");
+function openLog(id: string): void {
+  uni.navigateTo({ url: "/pages/task-center/result?id=" + encodeURIComponent(id) });
 }
-function closeLogDetail(): void {
-  const popup = logDetailPopup.value;
-  if (popup != null) popup.$callMethod("close");
+function pullExample(): void {
+  if (tab.value != 0) {
+    reload();
+    return;
+  }
+  if (loading.value || refreshing.value) return;
+  refreshing.value = true;
+  uni.navigateTo({
+    url: "/pages/task-center/result?sample=1",
+    complete: () => { refreshing.value = false; },
+  });
 }
 
-async function loadMoreHistory(): Promise<void> {
-  const filter = historyFilter.value;
-  if (filter == null || historyLoading.value || !historyHasMore.value) return;
-  const version = historyVersion;
-  const epoch = pageEpoch;
-  historyLoading.value = true;
-  historyFailed.value = false;
-  const body = new UTSJSONObject();
-  body["queryFilter"] = filter;
-  body["current"] = historyPage + 1;
-  body["pageSize"] = 20;
-  try {
-    const res = await apiTaskCenterLogList(body);
-    if (version != historyVersion || epoch != pageEpoch) return;
-    if (apiResCode(res) != SUCCESS_CODE) {
-      historyFailed.value = true;
-      return;
-    }
-    const data = apiResData<any>(res) as UTSJSONObject | null;
-    const list = data != null ? objectRows(data["records"]) : ([] as UTSJSONObject[]);
-    const result = historyRuns.value.slice(0);
-    const seen = new Set<string>();
-    for (let i = 0; i < result.length; i++) seen.add(result[i].key);
-    for (let i = 0; i < list.length; i++) {
-      const run = logToRun(list[i]);
-      if (run.logId.length > 0 && !seen.has(run.key)) {
-        result.push(run);
-        seen.add(run.key);
-      }
-    }
-    historyRuns.value = result;
-    historyPage++;
-    historyHasMore.value = list.length == 20;
-  } catch (_error) {
-    if (version == historyVersion && epoch == pageEpoch) historyFailed.value = true;
-  } finally {
-    if (version == historyVersion && epoch == pageEpoch) historyLoading.value = false;
-  }
-}
-function openRuleHistory(row: TaskRule): void {
+async function openLatest(row: TaskRule): Promise<void> {
   if (menuRuleId.value.length > 0) {
     menuRuleId.value = "";
     return;
   }
-  if (personalSpace.value == null) return;
-  const targetType = read(row.raw, "targetType");
-  const targetId = read(row.raw, "targetId");
-  if (targetType.length == 0 || targetId.length == 0) {
-    toast(t("Mobile.TaskCenter.recordsUnavailable"));
-    return;
-  }
-  const filter = new UTSJSONObject();
-  filter["spaceId"] = personalSpace.value;
-  filter["targetType"] = targetType;
-  filter["targetId"] = targetId;
-  filter["from"] = "task_center";
+  if (openingRule.value || personalSpace.value == null) return;
   const params = cloneTaskCenterParams(row.raw["params"]);
-  if (params != null && numberOf(params["keepConversation"]) == 1 && params["conversationId"] != null)
-    filter["conversationId"] = `${params["conversationId"]}`;
-  historyVersion++;
-  historyPage = 0;
-  historyRuns.value = [] as TaskRun[];
-  historyFilter.value = filter;
-  historyFailed.value = false;
-  historyLoading.value = false;
-  historyHasMore.value = true;
-  const popup = historyPopup.value;
-  if (popup != null) popup.$callMethod("open");
-  loadMoreHistory();
-}
-
-async function openRun(row: TaskRun): Promise<void> {
-  if (row.ruleId.length > 0) {
-    for (let i = 0; i < rules.value.length; i++) {
-      if (rules.value[i].id == row.ruleId) {
-        openRuleHistory(rules.value[i]);
-        return;
-      }
-    }
-    toast(t("Mobile.TaskCenter.recordsUnavailable"));
+  const conversation = read(params, "conversationId");
+  const target = read(row.raw, "targetId");
+  if (row.latest.length == 0 && !row.running && numberOf(row.raw["execTimes"]) == 0) {
+    toast(t("Mobile.TaskCenter.noRuns"));
     return;
   }
-  if (
-    row.agentId > 0 &&
-    row.conversationId > 0 &&
-    (row.logId.length == 0 || (currentUserId.value.length > 0 && row.userId == currentUserId.value))
-  ) {
-    closeHistory();
-    jumpToAgentDetailPage(row.agentId, row.conversationId);
+  if (read(row.raw, "targetType") != "Agent" || !(/^[1-9][0-9]*$/.test(conversation)) || !(/^[1-9][0-9]*$/.test(target))) {
+    toast(t("Mobile.TaskCenter.unbound"));
     return;
   }
-  if (row.logId.length == 0) {
-    toast(t("Mobile.TaskCenter.recordsUnavailable"));
+  // 日志按智能体所属空间存储，个人空间可能查不到。仅允许回到规则自己的会话。
+  const openConversation = (): void => {
+    jumpToAgentDetailPage(numberOf(target), numberOf(conversation));
+  };
+  if (row.running) {
+    openConversation();
     return;
   }
   const epoch = pageEpoch;
+  openingRule.value = true;
+  const filter = new UTSJSONObject();
+  filter["spaceId"] = personalSpace.value;
+  filter["targetType"] = "Agent";
+  filter["targetId"] = target;
+  filter["from"] = "task_center";
+  filter["conversationId"] = conversation;
+  const body = new UTSJSONObject();
+  body["queryFilter"] = filter;
+  body["current"] = 1;
+  body["pageSize"] = 20;
   try {
-    const res = await apiTaskCenterLogDetail(row.logId);
+    const res = await apiTaskCenterLogList(body);
     if (epoch != pageEpoch) return;
     if (apiResCode(res) != SUCCESS_CODE) {
-      fail(res, t("Mobile.Common.operationFailed"));
+      openConversation();
       return;
     }
     const data = apiResData<any>(res) as UTSJSONObject | null;
-    logInput.value = read(data, "input");
-    logOutput.value = read(data, "output");
-    const popup = logDetailPopup.value;
-    if (popup != null) popup.$callMethod("open");
+    const logs = data == null ? ([] as UTSJSONObject[]) : objectRows(data["records"]);
+    const id = latestBoundLogId(logs, conversation, target);
+    if (id.length > 0) openLog(id);
+    else openConversation();
   } catch (_error) {
-    if (epoch == pageEpoch) toast(t("Mobile.Common.operationFailed"));
+    if (epoch == pageEpoch) openConversation();
+  } finally {
+    if (epoch == pageEpoch) openingRule.value = false;
   }
+}
+
+function openRun(row: TaskRun): void {
+  if (row.logId.length > 0) {
+    openLog(row.logId);
+    return;
+  }
+  if (row.conversationId > 0 && row.agentId > 0) {
+    jumpToAgentDetailPage(row.agentId, row.conversationId);
+    return;
+  }
+  for (let i = 0; i < rules.value.length; i++) {
+    if (rules.value[i].id == row.ruleId) {
+      openLatest(rules.value[i]);
+      return;
+    }
+  }
+  toast(t("Mobile.TaskCenter.recordsUnavailable"));
 }
 
 function resetDraft(): void {
@@ -883,8 +730,9 @@ function resetDraft(): void {
   draftWeekday.value = 0;
   draftDay.value = 1;
   intervalIndex.value = 1;
-  draftTime.value = "09:00";
-  draftDate.value = "";
+  const slot = nextTaskSlot(new Date());
+  draftTime.value = taskClockText(slot);
+  draftDate.value = taskDateText(slot);
   originalOnceTimestamp = 0;
   originalOnceDate = "";
   originalOnceTime = "";
@@ -1067,7 +915,8 @@ async function saveRule(): Promise<void> {
   body["lockTime"] = lockTime;
   body["maxExecTimes"] = maxExecTimes;
   body["params"] = params;
-  body["keepConversation"] = params["keepConversation"] != null ? params["keepConversation"] : 0;
+  // 新建时由服务端为每条规则单独分配会话。编辑保留原有上下文策略。
+  body["keepConversation"] = previous == null ? 1 : (params["keepConversation"] != null ? params["keepConversation"] : 0);
   if (raw != null) body["id"] = raw["id"];
   saving.value = true;
   const epoch = pageEpoch;
@@ -1097,7 +946,6 @@ onShow((): void => {
 });
 onHide((): void => {
   pageEpoch++;
-  historyVersion++;
   if (testRefreshTimer != 0) {
     clearTimeout(testRefreshTimer);
     testRefreshTimer = 0;
@@ -1106,14 +954,11 @@ onHide((): void => {
   refreshing.value = false;
   saving.value = false;
   ruleActionBusy.value = false;
-  historyLoading.value = false;
+  openingRule.value = false;
   loaded.value = false;
   runs.value = [] as TaskRun[];
   rules.value = [] as TaskRule[];
-  historyRuns.value = [] as TaskRun[];
-  historyFilter.value = null;
   personalSpace.value = null;
-  currentUserId.value = "";
   defaultAgentId.value = 0;
   menuRuleId.value = "";
 });
@@ -1308,16 +1153,6 @@ onHide((): void => {
   padding: 16px;
   align-items: center;
 }
-.tasks-history-hint {
-  padding: 12px 16px;
-  color: #9999a4;
-  font-size: 12px;
-}
-.tasks-log-content {
-  color: #303037;
-  font-size: 14px;
-  line-height: 22px;
-}
 .tasks-editor {
   flex: 1;
   display: flex;
@@ -1349,7 +1184,6 @@ onHide((): void => {
   padding: 0 16px;
 }
 .tasks-field-label {
-  display: block;
   font-size: 13px;
   color: #303037;
   margin-top: 16px;

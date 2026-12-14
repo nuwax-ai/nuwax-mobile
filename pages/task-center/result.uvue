@@ -1,0 +1,156 @@
+<template>
+  <view class="result-page">
+    <custom-nav-bar :title="sample ? t('Mobile.TaskCenter.examples') : t('Mobile.TaskCenter.result')" hasSafetyZone :show-back="true" />
+    <scroll-view class="result-scroll" direction="vertical">
+      <view v-if="busy || failed" class="result-body" @click="load">
+        <text class="result-muted">{{ busy ? t("Mobile.Common.loading") : t("Mobile.TaskCenter.loadFailed") }}</text>
+      </view>
+      <view v-else class="result-body">
+        <text class="result-question" :selectable="true">{{ question }}</text>
+        <view class="result-heading">
+          <image class="result-avatar" src="/static/logo.png" mode="aspectFit" />
+          <text class="result-name">{{ author }}</text>
+        </view>
+        <text class="result-answer" :selectable="true">{{ answer }}</text>
+        <view v-if="fileName.length > 0" class="result-file" @click="preview">
+          <text class="result-link" :lines="2">{{ fileName }}</text>
+        </view>
+        <view class="result-actions">
+          <text class="result-link" @click="copyAnswer">{{ t("Mobile.Scan.copy") }}</text>
+          <text class="result-muted">{{ finished }}</text>
+        </view>
+      </view>
+    </scroll-view>
+    <view v-if="!busy && !failed" class="result-footer">
+      <view v-if="agentId > 0 && conversationId > 0" class="result-compose" @click="resume">
+        <text class="result-muted">{{ t("Mobile.CreateHub.inputPlaceholder") }}</text>
+        <text class="result-link">{{ t("Mobile.Terminal.openChat") }}</text>
+      </view>
+      <view v-else class="result-compose">
+        <input class="result-input" v-model="draft" :placeholder="t('Mobile.CreateHub.inputPlaceholder')" @confirm="create" />
+        <text class="result-link" @click="create">{{ t("Mobile.Nav.newTask") }}</text>
+      </view>
+    </view>
+  </view>
+</template>
+<script setup lang="uts">
+import { ref } from "vue";
+import { onLoad } from "@dcloudio/uni-app";
+import { t as translate, emptyI18nParams } from "@/utils/i18n";
+import { apiTaskCenterLogDetail } from "@/servers/task-center";
+import { apiResCode, apiResData } from "@/utils/apiResponse";
+import { SUCCESS_CODE } from "@/constants/codes.constants";
+import { extractTaskResult, FILE_PREVIEW_SOURCE_ARTIFACT, getFileProxyUrlByConversationIdAndFilePath, jumpToFilePreviewPage } from "@/utils/system";
+import { taskCreationUrl } from "@/utils/taskCenterEntry";
+import { jumpToAgentDetailPage } from "@/utils/commonBusiness";
+import { taskField, taskTimestamp, taskDateText, taskClockText } from "@/utils/taskExecution";
+import { getMyUserIdSync } from "@/utils/imNoticeBar";
+
+const t = (key: string): string => translate(key, emptyI18nParams(), "");
+const sample = ref(false);
+const busy = ref(false);
+const failed = ref(false);
+const question = ref("");
+const author = ref("");
+const answer = ref("");
+const finished = ref("");
+const draft = ref("");
+const agentId = ref(0);
+const conversationId = ref(0);
+const fileName = ref("");
+let filePath = "";
+let id = "";
+
+async function load(): Promise<void> {
+  if (busy.value || sample.value) return;
+  failed.value = true;
+  if (id.trim().length == 0) return;
+  busy.value = true;
+  try {
+    const res = await apiTaskCenterLogDetail(id);
+    if (apiResCode(res) != SUCCESS_CODE) return;
+    const data = apiResData<any>(res) as UTSJSONObject | null;
+    if (data == null || taskField(data, "id") != id || taskField(data, "from") != "task_center") return;
+    question.value = taskField(data, "input");
+    author.value = taskField(data, "targetName");
+    if (author.value.length == 0) author.value = t("Mobile.TaskCenter.taskAi");
+    answer.value = taskField(data, "output");
+    const artifact = extractTaskResult(answer.value);
+    if (artifact.hasTaskResult) {
+      filePath = artifact.file;
+      fileName.value = filePath.substring(filePath.lastIndexOf("/") + 1);
+      answer.value = answer.value.replace(/<task-result>[\s\S]*?<\/task-result>/, artifact.description).trim();
+    }
+    if (answer.value.length == 0) answer.value = taskField(data, "resultMsg");
+    if (answer.value.length == 0) answer.value = t("Mobile.Common.noData");
+    const time = taskTimestamp(taskField(data, "requestEndTime"));
+    if (time > 0) {
+      const date = new Date(time);
+      finished.value = taskDateText(date) + " " + taskClockText(date);
+    }
+    const uid = getMyUserIdSync();
+    if (uid.length > 0 && uid == taskField(data, "userId") && taskField(data, "targetType") == "Agent") {
+      agentId.value = parseFloat(taskField(data, "targetId"));
+      conversationId.value = parseFloat(taskField(data, "conversationId"));
+    }
+    failed.value = false;
+  } catch (_error) {
+    failed.value = true;
+  } finally {
+    busy.value = false;
+  }
+}
+
+async function preview(): Promise<void> {
+  if (conversationId.value > 0 && filePath.length > 0) {
+    const cid = `${conversationId.value}`;
+    try {
+      const url = await getFileProxyUrlByConversationIdAndFilePath(cid, filePath);
+      if (url != null) {
+        jumpToFilePreviewPage(cid, url, FILE_PREVIEW_SOURCE_ARTIFACT);
+        return;
+      }
+    } catch (_error) {}
+  }
+  uni.showToast({ title: t("Mobile.TaskResult.openFailed"), icon: "none" });
+}
+function resume(): void {
+  jumpToAgentDetailPage(agentId.value, conversationId.value);
+}
+function create(): void {
+  uni.navigateTo({ url: taskCreationUrl(draft.value.trim()) });
+}
+function copyAnswer(): void {
+  uni.setClipboardData({ data: answer.value });
+}
+onLoad((options: any): void => {
+  const query = options as UTSJSONObject;
+  sample.value = taskField(query, "sample") == "1";
+  if (sample.value) {
+    author.value = t("Mobile.TaskCenter.taskAi");
+    question.value = t("Mobile.TaskCenter.exampleFour");
+    answer.value = t("Mobile.TaskCenter.samplePlan");
+    draft.value = question.value;
+    return;
+  }
+  id = taskField(query, "id");
+  load();
+});
+</script>
+<style scoped>
+.result-page { flex: 1; background-color: #ffffff; }
+.result-scroll { flex: 1; }
+.result-body { padding: 20px 18px; }
+.result-question { align-self: flex-end; background-color: #f4f4fb; border-radius: 16px; padding: 12px 16px; color: #272731; font-size: 15px; line-height: 23px; }
+.result-heading { flex-direction: row; align-items: center; margin-top: 28px; }
+.result-avatar { width: 28px; height: 28px; border-radius: 14px; }
+.result-name { flex: 1; margin-left: 8px; font-weight: 600; font-size: 15px; color: #17171c; }
+.result-answer { margin-top: 14px; font-size: 16px; line-height: 26px; color: #282832; }
+.result-file { margin-top: 12px; border: 1px solid #e4e4ed; border-radius: 10px; padding: 6px 14px; }
+.result-actions { flex-direction: row; justify-content: space-between; align-items: center; margin-top: 18px; }
+.result-link { font-size: 14px; color: #5147ff; padding: 8px 0; }
+.result-muted { font-size: 14px; color: #898996; }
+.result-footer { padding: 12px 16px; margin-bottom: env(safe-area-inset-bottom); }
+.result-compose { flex-direction: row; justify-content: space-between; align-items: center; padding: 10px 16px; background-color: #f6f6fa; border-radius: 18px; }
+.result-input { flex: 1; margin-right: 10px; font-size: 15px; }
+</style>

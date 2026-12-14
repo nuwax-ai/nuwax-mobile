@@ -103,8 +103,8 @@
             </view>
             <view
               class="todo__check"
-              :class="mineCheckClass(item)"
-              @click.stop="openComplete(item, true)"
+              :class="checkClass(item)"
+              @click.stop="openComplete(item, 'mine')"
             >
               <view v-if="item.completed" class="todo__tick"></view>
             </view>
@@ -158,8 +158,8 @@
             </view>
             <view
               class="todo__check"
-              :class="item.completed ? 'todo__check--on' : ''"
-              @click.stop="openComplete(item, false)"
+              :class="checkClass(item)"
+              @click.stop="openComplete(item, 'created')"
             >
               <view v-if="item.completed" class="todo__tick"></view>
             </view>
@@ -206,7 +206,7 @@
                 </view>
               </view>
             </view>
-            <view class="todo__check" @click.stop="openComplete(item, true)">
+            <view class="todo__check" :class="checkClass(item)" @click.stop="openComplete(item, 'group')">
             </view>
           </view>
         </scroll-view>
@@ -242,7 +242,7 @@
             <view class="todo__main">
               <text class="todo__name todo__name--done text-ellipsis" :lines="1">{{ item.title }}</text>
             </view>
-            <view class="todo__check todo__check--on" @click.stop="openComplete(item, true)">
+            <view class="todo__check" :class="checkClass(item)" @click.stop="openComplete(item, 'group')">
               <view class="todo__tick"></view>
             </view>
           </view>
@@ -301,7 +301,7 @@
   import { resolveDefaultIMAgentId, resolveDefaultIMAgentName } from "@/utils/tenantAgentConfig";
   import { armGroupTodoCompose } from "@/utils/chatTodoCompose";
   import { CalendarEventQueryReq, CalendarIdReq } from "@/types/interfaces/calendar";
-  import { CalendarCategoryEnum, CalendarEventStatusEnum } from "@/types/enums/calendar";
+  import { CalendarCategoryEnum, CalendarEventStatusEnum, CalendarParticipantRoleEnum } from "@/types/enums/calendar";
   import { calendarTimeToLocalHm, calendarTimeToLocalYmd } from "@/utils/calendarTime";
   import { getMyUserIdSync } from "@/utils/imNoticeBar";
   import TodoCreateSheet from "./components/todo-create-sheet/todo-create-sheet.uvue";
@@ -326,11 +326,12 @@
     important: boolean = false;
     completed: boolean = false;
     creator: boolean = false;
+    /** 是否可改完成状态：创建者或非 VIEWER 的责任人（群邀请展开的群成员是观众，不可操作）。 */
+    canComplete: boolean = false;
     assigneeLine: string = "";
     requireSubmit: boolean = false;
     sourceText: string = "";
     completeMode: string = "";
-    completeScope: string = "";
     pendingNames: string = "";
     faces: TodoFace[] = [];
   }
@@ -731,9 +732,20 @@
         const fromName = participated ? creatorDisplayName(record, myId) : sourceName(record, myId);
         row.sourceText = fromLabel(fromName);
       }
+      // 完成权限：创建者，或角色不是 VIEWER 的责任人；找不到我时视为无权限
+      let canComplete = row.creator;
+      if (!canComplete && myId.length > 0) {
+        const members = asRecordList(record["participants"]);
+        for (let j = 0; j < members.length; j++) {
+          if (readText(members[j], "userId") == myId) {
+            canComplete = readText(members[j], "role") != `${CalendarParticipantRoleEnum.VIEWER}`;
+            break;
+          }
+        }
+      }
+      row.canComplete = canComplete;
       row.completeMode = readText(record, "completeMode");
       const hint = readTodoCompleteHint(record, myId);
-      row.completeScope = hint.scope;
       row.pendingNames = hint.pending;
       const endTime = readText(record, "endTime");
       const startTime = readText(record, "startTime");
@@ -1139,32 +1151,46 @@
     reopening = false;
   }
 
-  function mineCheckClass(item: TodoRow): string {
-    if (!item.completed) {
-      return "";
+  /** 完成圆圈状态：完成打勾；无权限（既非创建者也非责任人）置灰且不可点。 */
+  function checkClass(item: TodoRow): string {
+    if (item.completed) {
+      if (!item.creator) {
+        return "todo__check--on todo__check--locked";
+      }
+      return "todo__check--on";
     }
-    if (!item.creator) {
-      return "todo__check--on todo__check--locked";
+    if (!item.canComplete) {
+      return "todo__check--disabled";
     }
-    return "todo__check--on";
+    return "";
   }
 
-  function openComplete(item: TodoRow, participated: boolean): void {
+  /**
+   * 点圆圈完成待办。
+   * entry：mine=我要办的（参与人口径，调 participant/status）；
+   * created=我分配的（创建者口径，调 /status）；group=群待办（创建者走 /status，责任人走 participant/status）。
+   */
+  function openComplete(item: TodoRow, entry: string): void {
     if (item.id.length == 0) {
       return;
     }
     if (item.completed) {
-      if (participated && item.creator) {
+      if (entry == "mine" && item.creator) {
         reopenParticipated(item.id);
       }
+      return;
+    }
+    // 观众（非创建者且非责任人）不能改任何状态，圆圈不可点
+    if (!item.canComplete) {
       return;
     }
     const proxy = completeSheetRef.value as ComponentPublicInstance | null;
     if (proxy == null) {
       return;
     }
+    const asCreator = entry == "created" || (entry == "group" && item.creator);
     const payload =
-      `{"id":${JSON.stringify(item.id)},"title":${JSON.stringify(item.title)},"line":${JSON.stringify(item.assigneeLine)},"creator":${item.creator ? "true" : "false"},"submit":${item.requireSubmit ? "true" : "false"},"mode":${JSON.stringify(item.completeMode)},"scope":${JSON.stringify(item.completeScope)},"pending":${JSON.stringify(item.pendingNames)}}`;
+      `{"id":${JSON.stringify(item.id)},"title":${JSON.stringify(item.title)},"line":${JSON.stringify(item.assigneeLine)},"submit":${item.requireSubmit ? "true" : "false"},"creator":${item.creator ? "true" : "false"},"mode":${JSON.stringify(item.completeMode)},"asCreator":${asCreator ? "true" : "false"},"pending":${JSON.stringify(item.pendingNames)}}`;
     proxy.$callMethod("open", payload);
   }
 
@@ -1642,6 +1668,11 @@
   }
 
   .todo__check--locked {
+    opacity: 0.4;
+  }
+
+  /* 无权限（观众）不可点击的完成圆圈 */
+  .todo__check--disabled {
     opacity: 0.4;
   }
 

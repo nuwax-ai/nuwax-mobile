@@ -1,0 +1,410 @@
+/**
+ * App 内嵌 H5 原生支付桥（web-view 承载页共用）。
+ *
+ * H5 侧见 subpackages/utils/paymentUtils.uts 的 executeEmbeddedAppPayFlow：
+ * 内嵌环境里选完渠道后 postMessage `native-pay`，宿主请求 app-native 收银台参数并拉起
+ * 微信小程序 / 支付宝，结果再经 evalJS 回传 H5。
+ *
+ * 任何承载自家 H5 的 web-view 页面都须接入本模块，否则 H5 点「微信支付 / 支付宝支付」
+ * 会重发 10 次后静默失败。使用方式（webview.uvue 即此写法）：
+ *
+ *   const host = new AppWebViewPayHost();
+ *   host.elementId = "webview";
+ *   host.instance = instance != null ? instance.proxy : null;
+ *   host.pageUrl = () => embeddedPageUrl.value.length > 0 ? embeddedPageUrl.value : url.value;
+ *   const payBridge = new AppWebViewPayBridge(host);
+ *   // web-view @message: if (payBridge.handleMessage(e.detail.data)) { return; }
+ *   // 页面 onShow:       payBridge.checkOnResume().catch(() => {});
+ */
+// #ifdef APP
+
+import { type ComponentPublicInstance } from "vue";
+import { getApiBaseUrl } from "@/constants/config";
+import {
+  acknowledgeAppNativePayResult,
+  beginAppNativePaySession,
+  checkActiveAppPayResult,
+  getStoredAppNativePayResult,
+  launchAppNativePayRedirect,
+  requestAppNativePayRedirect,
+  storeAppNativePayResult,
+} from "@/subpackages/utils/paymentUtils.uts";
+
+/**
+ * 宿主页提供的信息。
+ * class 而非 interface + 对象字面量：Android UTS 编译器对内联字面量实参的类型推断不稳
+ * （同 hooks/useShareLink.uts 的 ShareLinkOptions 避坑写法）。
+ */
+export class AppWebViewPayHost {
+  /** web-view 组件 id，uni.createWebviewContext 用。 */
+  elementId: string = "";
+  /** 页面实例（getCurrentInstance().proxy）；Android 非全屏 web-view 取上下文需要。 */
+  instance: ComponentPublicInstance | null = null;
+  /** 当前网页地址（含 hash），用于「只信任运行时服务域名」校验。 */
+  pageUrl: () => string = (): string => "";
+}
+
+/** 安全读取 webview 消息对象（Android 原生对象禁止无守卫强转）。 */
+function asBridgeRecord(value: any | null): UTSJSONObject | null {
+  if (value == null || typeof value != "object") {
+    return null;
+  }
+  if (Array.isArray(value)) {
+    return null;
+  }
+  try {
+    return value as UTSJSONObject;
+  } catch (_e) {
+    return null;
+  }
+}
+
+/**
+ * H5 → 原生消息解析：event.detail.data 可能为 [msg] / [[msg]] / [{data:[msg]}]，
+ * 逐层取最后一项或 data 字段（与 agent-detail / 常驻壳同一口径）。
+ */
+function parseBridgeMessage(data: any | null): UTSJSONObject | null {
+  try {
+    let current: any | null = data;
+    let depth = 0;
+    while (current != null && depth < 8) {
+      depth += 1;
+      if (Array.isArray(current)) {
+        const arr = current as any[];
+        if (arr.length == 0) {
+          return null;
+        }
+        current = arr[arr.length - 1];
+        continue;
+      }
+      const obj = asBridgeRecord(current);
+      if (obj == null) {
+        return null;
+      }
+      if (obj["type"] != null) {
+        return obj;
+      }
+      const nested = obj["data"];
+      if (nested == null) {
+        return null;
+      }
+      current = nested;
+    }
+  } catch (_eParse) {
+    // 原生消息对象形态不受控：解析失败按「非支付消息」处理，交还页面原逻辑
+  }
+  return null;
+}
+
+/** 绝对 http(s) 地址的主机段（含端口，小写）；非 http(s) 返回空串。 */
+function hostOfUrl(raw: string): string {
+  const value = raw.trim();
+  let start = 0;
+  if (value.indexOf("https://") == 0) {
+    start = 8;
+  } else if (value.indexOf("http://") == 0) {
+    start = 7;
+  } else {
+    return "";
+  }
+  const rest = value.substring(start);
+  let end: number = rest.length;
+  const slash = rest.indexOf("/");
+  if (slash >= 0 && slash < end) {
+    end = slash;
+  }
+  const query = rest.indexOf("?");
+  if (query >= 0 && query < end) {
+    end = query;
+  }
+  const hash = rest.indexOf("#");
+  if (hash >= 0 && hash < end) {
+    end = hash;
+  }
+  if (end <= 0) {
+    return "";
+  }
+  return rest.substring(0, end).toLowerCase();
+}
+
+/**
+ * web-view 页可打开任意外链，支付桥只对运行时服务域名开放（H5 部署在 {domain}/m/，
+ * 与 API 同源），避免第三方页面伪造 requestId 拉起收银台。
+ */
+function isTrustedPage(pageUrl: string): boolean {
+  const baseHost = hostOfUrl(getApiBaseUrl());
+  if (baseHost.length == 0) {
+    return false;
+  }
+  const value = pageUrl.trim();
+  if (value.length == 0) {
+    return false;
+  }
+  // 站内相对路径（/m/... 这类）本身就是同源
+  if (value.indexOf("/") == 0 && value.indexOf("//") != 0) {
+    return true;
+  }
+  return hostOfUrl(value) == baseHost;
+}
+
+/**
+ * Android：web-view @message 走 JavaBridge 线程，而支付链路里有遮罩、异步请求和
+ * evalJS，整段放回主线程再执行。
+ */
+function runOnMainThread(fn: () => void): void {
+  // #ifdef APP-ANDROID
+  try {
+    const activity = UTSAndroid.getUniActivity();
+    if (activity != null) {
+      activity.runOnUiThread((): void => {
+        fn();
+      });
+      return;
+    }
+  } catch (_eMain) {
+    // 拿不到 Activity 时退回当前线程
+  }
+  // #endif
+  fn();
+}
+
+/** requestId 由 H5 支付流程生成，见 paymentUtils.uts executeEmbeddedAppPayFlow。 */
+function isEmbeddedNativePayRequestId(requestId: string): boolean {
+  return requestId.indexOf("app_pay_") == 0;
+}
+
+/** App 内嵌 H5 原生支付桥。每个承载页持有一个实例。 */
+export class AppWebViewPayBridge {
+  private host: AppWebViewPayHost;
+  private context: WebviewContext | null = null;
+  /** 防止多次 onShow 并发核对同一笔支付订单。 */
+  private resultChecking: boolean = false;
+  /** 本页最近一次发起的支付 requestId；为空时 onShow 不碰全局支付会话。 */
+  private activeRequestId: string = "";
+
+  constructor(host: AppWebViewPayHost) {
+    this.host = host;
+  }
+
+  /**
+   * web-view @message 入口。返回 true 表示已消费，调用方应直接 return，
+   * 不要继续走 AI 读页等其它消息逻辑。
+   */
+  handleMessage(data: any | null): boolean {
+    try {
+      const msg = parseBridgeMessage(data);
+      if (msg == null) {
+        return false;
+      }
+      const type = msg["type"] != null ? `${msg["type"]}` : "";
+      if (
+        type != "native-pay" &&
+        type != "native-pay-result-ack" &&
+        type != "native-pay-result-sync"
+      ) {
+        return false;
+      }
+      // 信任判断与业务处理都放回主线程（@message 在 Android 上走 JavaBridge 线程）。
+      runOnMainThread((): void => {
+        this.handleMessageOnMain(msg);
+      });
+      return true;
+    } catch (_eMsg) {
+      // 任何异常都不拦原有 @message 逻辑
+      return false;
+    }
+  }
+
+  /**
+   * 从微信 / 支付宝切回 App 时调用（页面 onShow）。
+   * 只在「本页确实发起过支付」时核对，避免误碰其它页面（聊天等）的支付会话。
+   * 用户可能只是取消支付，也会走这里解锁；没有活跃订单时 check 会立即返回。
+   */
+  async checkOnResume(): Promise<void> {
+    if (this.activeRequestId.length == 0) {
+      return;
+    }
+    if (this.resultChecking == true) {
+      return;
+    }
+    if (isTrustedPage(this.host.pageUrl()) != true) {
+      return;
+    }
+    this.resultChecking = true;
+    try {
+      const snapshot = await checkActiveAppPayResult();
+      if (snapshot != null) {
+        const requestId = snapshot["requestId"] != null ? `${snapshot["requestId"]}` : "";
+        const result = snapshot["result"] != null ? `${snapshot["result"]}` : "";
+        if (
+          requestId == this.activeRequestId &&
+          isEmbeddedNativePayRequestId(requestId) &&
+          result.length > 0
+        ) {
+          this.notifyH5NativePayResult(requestId, result);
+        }
+      }
+    } catch (error) {
+      console.warn("[native-pay] settlement check failed", error);
+    } finally {
+      this.resultChecking = false;
+    }
+  }
+
+  /** 主线程分发支付桥消息。 */
+  private handleMessageOnMain(msg: UTSJSONObject): void {
+    // 不可信页面的同类消息直接吞掉：不落存储、不拉起收银台。
+    if (isTrustedPage(this.host.pageUrl()) != true) {
+      return;
+    }
+    const type = msg["type"] != null ? `${msg["type"]}` : "";
+    if (type == "native-pay") {
+      const orderId = parseInt(`${msg["orderId"]}`);
+      const requestId = msg["requestId"] != null ? `${msg["requestId"]}` : "";
+      const payChannel = msg["payChannel"] != null ? `${msg["payChannel"]}` : "";
+      if (
+        !isNaN(orderId) &&
+        orderId > 0 &&
+        isEmbeddedNativePayRequestId(requestId) &&
+        (payChannel == "WxPay" || payChannel == "AliPay")
+      ) {
+        this.handleNativePayRequest(orderId, requestId, payChannel).catch((): void => {});
+      } else if (requestId.length > 0) {
+        storeAppNativePayResult(requestId, "failed");
+        this.notifyH5NativePayResult(requestId, "failed");
+      }
+      return;
+    }
+    if (type == "native-pay-result-ack") {
+      const requestId = msg["requestId"] != null ? `${msg["requestId"]}` : "";
+      if (isEmbeddedNativePayRequestId(requestId)) {
+        acknowledgeAppNativePayResult(requestId);
+        if (requestId == this.activeRequestId) {
+          this.activeRequestId = "";
+        }
+      }
+      return;
+    }
+    if (type == "native-pay-result-sync") {
+      const consumerId = msg["consumerId"] != null ? `${msg["consumerId"]}` : "";
+      const stored = getStoredAppNativePayResult();
+      let deliveredResult = false;
+      if (stored != null) {
+        const requestId = stored["requestId"] != null ? `${stored["requestId"]}` : "";
+        const result = stored["result"] != null ? `${stored["result"]}` : "";
+        if (isEmbeddedNativePayRequestId(requestId) && result.length > 0) {
+          this.notifyH5NativePayResult(requestId, result);
+          deliveredResult = true;
+        }
+      }
+      // 有结果时等待 H5 ACK；没有结果才让 H5 结束本轮重试。
+      if (consumerId.length > 0 && deliveredResult != true) {
+        this.notifyH5NativePaySyncComplete(consumerId);
+      }
+    }
+  }
+
+  /** 接收 H5 已选择的渠道；requestId 重发只确认，不重复拉起收银台。 */
+  private async handleNativePayRequest(
+    orderId: number,
+    requestId: string,
+    payChannel: string,
+  ): Promise<void> {
+    if (isTrustedPage(this.host.pageUrl()) != true) {
+      return;
+    }
+    // 记住本页发起的支付，供 onShow 只核对这笔订单
+    this.activeRequestId = requestId;
+    const isNew = beginAppNativePaySession(orderId, requestId, payChannel);
+    this.notifyH5NativePayAccepted(requestId);
+    if (isNew != true) {
+      const stored = getStoredAppNativePayResult();
+      if (stored != null) {
+        const result = stored["result"] != null ? `${stored["result"]}` : "";
+        if (result.length > 0) {
+          this.notifyH5NativePayResult(requestId, result);
+        }
+      }
+      return;
+    }
+    try {
+      // 两段式：先取收银台参数（H5 还压着「支付处理中」遮罩），
+      // 拿到后先通知 H5 撤遮罩、弹确认框，再真正切到第三方 App。
+      const redirectUrl = await requestAppNativePayRedirect(
+        orderId,
+        payChannel,
+        requestId,
+      );
+      this.notifyH5NativePayLaunched(requestId);
+      await launchAppNativePayRedirect(payChannel, redirectUrl);
+    } catch (error) {
+      console.error("[native-pay] launch failed", error);
+      storeAppNativePayResult(requestId, "failed");
+      this.notifyH5NativePayResult(requestId, "failed");
+    }
+  }
+
+  /** 本页 web-view 上下文；拿不到返回 null（H5 侧会重发，等上下文可用）。 */
+  private getContext(): WebviewContext | null {
+    if (this.context != null) {
+      return this.context;
+    }
+    try {
+      const ctx = this.host.instance != null
+        ? uni.createWebviewContext(this.host.elementId, this.host.instance)
+        : uni.createWebviewContext(this.host.elementId);
+      if (ctx != null) {
+        this.context = ctx;
+      }
+      return ctx;
+    } catch (_eCtx) {
+      return null;
+    }
+  }
+
+  private evalBridgeJS(js: string): void {
+    const ctx = this.getContext();
+    if (ctx == null) {
+      return;
+    }
+    try {
+      ctx.evalJS(js);
+    } catch (_eEval) {
+      // 页面切走 / 尚未加载完成时忽略；H5 侧有重发与恢复逻辑
+    }
+  }
+
+  /** 确认原生已持久化支付请求，使 H5 停止重发。 */
+  private notifyH5NativePayAccepted(requestId: string): void {
+    const literal = JSON.stringify(requestId);
+    this.evalBridgeJS(
+      `try{window.__nuwaxOnNativePayAccepted&&window.__nuwaxOnNativePayAccepted(${literal});}catch(e){}`,
+    );
+  }
+
+  /** 告知 H5 收银台参数已就位、即将切走：撤「支付处理中」遮罩、弹支付确认框。 */
+  private notifyH5NativePayLaunched(requestId: string): void {
+    const literal = JSON.stringify(requestId);
+    this.evalBridgeJS(
+      `try{window.__nuwaxOnNativePayLaunched&&window.__nuwaxOnNativePayLaunched(${literal});}catch(e){}`,
+    );
+  }
+
+  /** 将持久化的支付状态回传 H5；未收到 ACK 时会在下次 @load / 同步请求补发。 */
+  private notifyH5NativePayResult(requestId: string, result: string): void {
+    const requestLiteral = JSON.stringify(requestId);
+    const resultLiteral = JSON.stringify(result);
+    this.evalBridgeJS(
+      `try{window.__nuwaxOnNativePayResult&&window.__nuwaxOnNativePayResult(${requestLiteral},${resultLiteral});}catch(e){}`,
+    );
+  }
+
+  /** 确认原生已处理同步请求；即使当前没有结果，也让 H5 停止重试。 */
+  private notifyH5NativePaySyncComplete(consumerId: string): void {
+    const literal = JSON.stringify(consumerId);
+    this.evalBridgeJS(
+      `try{window.__nuwaxOnNativePaySyncComplete&&window.__nuwaxOnNativePaySyncComplete(${literal});}catch(e){}`,
+    );
+  }
+}
+// #endif

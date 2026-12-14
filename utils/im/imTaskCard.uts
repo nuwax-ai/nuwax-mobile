@@ -1,0 +1,93 @@
+import { apiTaskCardConversations } from "@/servers/conversation";
+import { apiResData, isApiSuccess } from "@/utils/apiResponse";
+import { getImSessionStamp } from "@/utils/im/imSessionScope";
+import { taskField, taskTimestamp } from "@/utils/taskExecution";
+
+export class ImTaskLink {
+  raw: string = "";
+  agentId: string = "";
+  convId: string = "";
+}
+
+export class ImTaskMeta {
+  title: string = "";
+  status: string = "";
+  time: number = 0;
+}
+
+// 与 PC taskLink 一致，整条消息必须只含任务链接；两个路由的 ID 顺序相反。
+export function parseImTaskLinks(text: string): ImTaskLink[] {
+  const empty: ImTaskLink[] = [];
+  if (text.indexOf("/chat/") < 0) return empty;
+  const parts = text.trim().split(/\s+/);
+  const seen = new Set<string>();
+  const result: ImTaskLink[] = [];
+  for (let i = 0; i < parts.length; i++) {
+    const raw = parts[i];
+    const match = /^(?:https?:\/\/[^\s/?#@<>"'\\]+)?\/(home|app)\/chat\/(\d+)\/(\d+)(?:[?#][^\s<>"']*)?$/.exec(raw);
+    if (match == null) return empty;
+    const link = new ImTaskLink();
+    link.raw = raw;
+    link.convId = (match[1] == "home" ? match[2] : match[3]) ?? "";
+    link.agentId = (match[1] == "home" ? match[3] : match[2]) ?? "";
+    const key = link.convId + "/" + link.agentId;
+    if (seen.has(key)) continue;
+    if (result.length >= 3) return empty;
+    seen.add(key);
+    result.push(link);
+  }
+  return result;
+}
+
+class TaskCardList {
+  at: number = 0;
+  items = new Map<string, ImTaskMeta>();
+}
+
+// 只缓存渲染用的字段，按登录会话隔离；同一智能体在多个消息行复用查询。
+const cache = new Map<string, TaskCardList>();
+const pending = new Map<string, Promise<TaskCardList | null>>();
+
+async function fetchList(agentId: string, stamp: string): Promise<TaskCardList | null> {
+  const res = await apiTaskCardConversations(parseFloat(agentId));
+  if (stamp != getImSessionStamp() || !isApiSuccess(res)) return null;
+  const data = apiResData<any>(res);
+  if (data == null) return null;
+  const rows = JSON.parse<UTSJSONObject[]>(typeof data == "string" ? `${data}` : JSON.stringify(data));
+  if (rows == null) return null;
+  const list = new TaskCardList();
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i];
+    const id = taskField(row, "id");
+    const owner = taskField(row, "agentId");
+    if (id.length == 0 || (owner.length > 0 && owner != agentId)) continue;
+    const meta = new ImTaskMeta();
+    meta.title = taskField(row, "topic").trim();
+    meta.status = taskField(row, "taskStatus");
+    meta.time = taskTimestamp(taskField(row, "modified"));
+    if (meta.time <= 0) meta.time = taskTimestamp(taskField(row, "created"));
+    list.items.set(id, meta);
+  }
+  list.at = Date.now();
+  if (cache.size >= 32) cache.clear();
+  cache.set(stamp + "|" + agentId, list);
+  return list;
+}
+
+export async function loadImTaskCard(link: ImTaskLink): Promise<ImTaskMeta | null> {
+  // 移动端详情页接收 number，不能把超出安全精度的链接跳到另一条会话。
+  if (parseFloat(link.agentId) > 9007199254740991 || parseFloat(link.convId) > 9007199254740991) return null;
+  const stamp = getImSessionStamp();
+  const key = stamp + "|" + link.agentId;
+  const cached = cache.get(key);
+  if (cached != null && Date.now() - cached.at < 60000) return cached.items.get(link.convId) ?? null;
+  let request = pending.get(key);
+  if (request == null) {
+    request = fetchList(link.agentId, stamp).catch((_error: any | null): TaskCardList | null => null);
+    pending.set(key, request);
+    request.then((_list: TaskCardList | null): void => { pending.delete(key); });
+  }
+  const list = await request;
+  if (list == null || stamp != getImSessionStamp()) return null;
+  return list.items.get(link.convId) ?? null;
+}

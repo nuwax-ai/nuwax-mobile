@@ -123,6 +123,10 @@ pnpm voice-note:cloud:dev
 # 上架件：Release appex + App Store Distribution 描述文件
 pnpm voice-note:cloud:dist
 
+# 需要同时做离线 H5 本地化时，用组合命令（等价于 offline-h5:prepare + 上面两条之一）
+pnpm ios:cloud:dev
+pnpm ios:cloud:dist
+
 # HBuilderX 云打包 iOS（证书与描述文件选主 App 那套）...
 
 # 打包完成后清理项目里的签名材料

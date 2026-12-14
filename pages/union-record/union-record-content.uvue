@@ -17,7 +17,7 @@
       <text class="work-gate__text">{{ t("Mobile.Page.loadingMore") }}</text>
     </view>
     <template v-else>
-    <!-- 顶部：消息 / 智联录 tab + 搜索、添加占位入口（组件化 Stage 3 抽出
+    <!-- 顶部：居中的智联录标题 + 搜索、添加入口（组件化 Stage 3 抽出
          im-header-tabs；加号测量经组件 measurePlus/$callMethod + plus-rect 上抛） -->
     <im-header-tabs
       ref="headerTabsRef"
@@ -40,6 +40,7 @@
           :contact-total="contactTotal"
           :space-total="spaceTotal"
           :group-total="groupTotal"
+          :bot-total="paBotTotal"
           :loading="contactLoading"
           :failed="contactFailed"
           :groups-loaded="groupsLoaded"
@@ -102,7 +103,7 @@
       @act-tap="handleRowMenuAct"
     />
 
-    <!-- 右上角「+」锚定气泡：创建群组 / 加入群组 / 添加伙伴 / 扫一扫
+    <!-- 右上角「+」锚定气泡：创建群组 / 加入群组 / 添加伙伴 / 语音笔记 / 扫一扫
          fixed 全屏近透明蒙层承接点外关闭（蒙层 @tap 收起，confirm-modal 同款结构），
          气泡 absolute 挂蒙层内（视口坐标锚定）。
          ★Android 点外关闭暂不可用（2026-10-01 四轮真机日志，暂缓排查）：蒙层版
@@ -117,6 +118,7 @@
         @create-group="handleCreateGroupTap"
         @join-group="handleJoinGroupTap"
         @add-buddy="handleAddBuddyTap"
+        @voice-note="handleVoiceNoteTap"
         @scan-tap="handleScanTap"
         @closed="handleAddDrawerClosed"
       />
@@ -141,7 +143,7 @@
       :style="addPlusOverlayStyle"
       @tap.stop="openAddDrawer"
     >
-      <svg-icon name="icon-a-Pluscircle" size="22" unit="px" color="#1c1b20" />
+      <svg-icon name="icon-a-Pluscircle" size="22" unit="px" color="#8a8a93" />
     </view>
     <!-- #endif -->
     <!-- 扫一扫结果弹层（用户码加联系人 / 链接确认打开 / 文本展示复制） -->
@@ -179,6 +181,7 @@
   import RemarkSheet from "@/pages/message/components/remark-sheet.uvue";
   import ApplyDetailSheet from "@/pages/message/components/apply-detail-sheet.uvue";
   import ConfirmModal from "@/components/confirm-modal/confirm-modal.uvue";
+  import { openPartnerVoiceDrawer } from "@/utils/voice-note/partnerVoiceDrawer";
   // 组件化重构 Stage 1：行模型与行渲染纯函数抽至本地 uts 模块（panes 子组件共用）
   import { ImConvRow, ImContactRow, ImSpaceRow, ImRowMenuAct } from "@/pages/message/components/im-row-models.uts";
   import {
@@ -211,6 +214,7 @@
     apiImWhoami,
   } from "@/servers/im";
   import { apiUserInfo } from "@/servers/account";
+  import { apiPersonalAgentList } from "@/servers/personalAgent";
   import { readCachedTenantConfig, readDefaultAgentPrompts } from "@/utils/tenantAgentConfig";
   import type { RequestResponse } from "@/types/interfaces/request";
   import { apiResCode, apiResData } from "@/utils/apiResponse";
@@ -709,6 +713,11 @@
   /** 本次回页前打开过团队列表：回来静默刷新团队数量（可能新建了团队）。 */
   let spacesEntryOpened = false;
 
+  // ===== 我的 Bot（个人智能体：assistant + bot）=====
+  const paBotTotal = ref<number>(0);
+  /** 本次回页前打开过「我的 Bot」页：回来刷新数量（可能删除过）。 */
+  let botPageOpened = false;
+
   // ===== 右上角「+」锚定气泡 / 创建群组・加入群组・添加伙伴子包页 + 扫一扫 =====
   const pageInstance = getCurrentInstance();
   // 页头组件 ref：加号测量经 $callMethod("measurePlus") 调起（Android 组件 ref 为
@@ -1138,6 +1147,9 @@
     row.convId = readString(obj, "convId");
     row.convType = readNumber(obj, "convType", 1);
     row.peerUserId = readString(obj, "peerUserId");
+    // 身份标签（与消息页同口径，见 im-row-helpers.imIdentityTagLabel）：
+    // 会话列表接口字段是 peerTag
+    row.tag = readString(obj, "peerTag");
     const name = readString(obj, "name");
     const peerName = readString(obj, "peerName");
     const avatar = readString(obj, "avatar");
@@ -1208,6 +1220,8 @@
     row.userId = readString(obj, "userId");
     row.subjectType = readNumber(obj, "subjectType", 1);
     row.status = readNumber(obj, "status", 1);
+    // 身份标签（CloudAssistant/CloudBot/LocalAssistant/LocalBot 展示胶囊）
+    row.tag = readString(obj, "tag");
     // displayName 服务端已按 remark > nickName > userName 算好，仅在缺键时逐级回落。
     const display = readString(obj, "displayName");
     const nickName = readString(obj, "nickName");
@@ -1572,7 +1586,7 @@
       const next = incoming[i];
       if (old.userId == next.userId && old.subjectType == next.subjectType && old.status == next.status &&
           old.displayName == next.displayName && old.avatarUrl == next.avatarUrl && old.remark == next.remark &&
-          old.applyMsg == next.applyMsg && old.time == next.time) {
+          old.applyMsg == next.applyMsg && old.time == next.time && old.tag == next.tag) {
         incoming[i] = old;
       } else {
         changed = true;
@@ -1822,6 +1836,26 @@
     }
   }
 
+  /**
+   * 刷新「我的 Bot」入口数量（个人智能体接口，assistant + bot 合计）。
+   * 失败保持原值：入口显隐不该因一次网络抖动反复跳。
+   */
+  async function loadPaBotTotal(): Promise<void> {
+    // 工作商业版未授权：个人智能体请求同样不出（与四个 load 口径一致）
+    if (workGateBlocked.value) return;
+    if (!hasLoginSession()) return;
+    try {
+      const res = await apiPersonalAgentList(null);
+      if (messagePageDisposed || messagePageSession != getImSessionStamp()) return;
+      if (apiResCode(res) != SUCCESS_CODE) return;
+      const dataRaw = apiResData<any>(res);
+      if (dataRaw == null || !Array.isArray(dataRaw)) return;
+      paBotTotal.value = (dataRaw as any[]).length;
+    } catch (_e) {
+      // 静默：入口数量是增强信息，失败不打扰
+    }
+  }
+
   // ===== 工作商业版闸门函数（声明在四个 load 之后：UTS 不提升声明）=====
 
   /** 闸门判定为未授权：停 WS + 清 tab 未读角标（对齐 PC 授权撤销即卸载微应用）。幂等。 */
@@ -1987,6 +2021,7 @@
       loadGroups();
       hydrateSpacesFromCache();
       loadSpaces();
+      loadPaBotTotal();
     }
   }
 
@@ -2332,6 +2367,11 @@
     pendingSheetAfterDrawer = "add-buddy";
   }
 
+  /** 气泡 - 语音笔记：等气泡关闭（closed）后打开录音层。 */
+  function handleVoiceNoteTap(): void {
+    pendingSheetAfterDrawer = "voice-note";
+  }
+
   /** 气泡 - 扫一扫：等气泡关闭后拉起系统扫码（结果分发见 scan-launcher）。 */
   function handleScanTap(): void {
     pendingSheetAfterDrawer = "scan";
@@ -2353,7 +2393,7 @@
     });
   }
 
-  /** 气泡关闭后：接续 pending 的动作（跳子包页 / 拉起扫码）。closed 由组件在
+  /** 气泡关闭后：接续 pending 的动作（跳子包页 / 打开录音层 / 拉起扫码）。closed 由组件在
    *  菜单项点击 / Android 返回时派发；页面在此收下显隐再消费 pending。 */
   function handleAddDrawerClosed(): void {
     addDrawerVisible.value = false;
@@ -2370,6 +2410,11 @@
     if (pendingSheetAfterDrawer == "add-buddy") {
       pendingSheetAfterDrawer = "";
       uni.navigateTo({ url: "/subpackages/pages/im-add-buddy/im-add-buddy" });
+      return;
+    }
+    if (pendingSheetAfterDrawer == "voice-note") {
+      pendingSheetAfterDrawer = "";
+      openPartnerVoiceDrawer();
       return;
     }
     if (pendingSheetAfterDrawer == "scan") {
@@ -2979,8 +3024,10 @@
   }
 
   /** 我的 Bot 入口：本版只提示，不展开列表。 */
+  /** 「我的 Bot」入口行：进独立页（列表/删除），返回时刷新入口数量。 */
   function handleBotEntryClick(): void {
-    uni.showToast({ title: t("Mobile.Common.comingSoon"), icon: "none" });
+    botPageOpened = true;
+    uni.navigateTo({ url: "/subpackages/pages/my-bots/my-bots" });
   }
 
   /** 联系人行：点按 get-or-create 单聊后进详情页。 */
@@ -3763,6 +3810,11 @@
       spacesEntryOpened = false;
       loadSpaces();
     }
+    // 从「我的 Bot」页返回：刷新入口数量（该页可能刚删过 Bot）
+    if (botPageOpened) {
+      botPageOpened = false;
+      loadPaBotTotal();
+    }
     setCurrentPageNavigationBarTitle();
     scheduleTabImUnreadBadge();
     // 本端刚读过的会话：read 回包 unreadCleared 本地清行角标（不等 300ms 去抖全量刷新）
@@ -3788,6 +3840,7 @@
         loadGroups();
         hydrateSpacesFromCache();
         loadSpaces();
+        loadPaBotTotal();
       }
       // 解锁也是「进 IM」：blocked 期间从未触发过补建，随首拉一并补上
       pingWhoamiForAgentProvision();

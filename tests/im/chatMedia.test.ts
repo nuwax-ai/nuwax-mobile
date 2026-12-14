@@ -8,6 +8,8 @@ import { loadUtsClass as loadRuntimeClass } from "./runtimeHarness";
 function loadUtsClass(path: string, name: string, scope: Record<string, unknown>, platform?: string) {
   return loadRuntimeClass(path, name, {
     getImSessionStamp: () => "session", getApiBaseUrl: () => "", localMediaResourceKey,
+    peekLocalChatImage: () => "", lookupLocalMediaFile: async () => "", isRemoteSvgUrl: () => false,
+    isAuthProtectedFileUrl: (url: string) => url.startsWith("/api/f/"),
     resolveCachedDisplayImageUrl: async () => "",
     invalidateLocalMediaFile: vi.fn(), releaseDisplayImageUrl: vi.fn(), ...scope,
   }, platform);
@@ -93,18 +95,23 @@ it.each(["APP-ANDROID", "APP-IOS"])("waits for the cached image before mounting 
   expect(sign).toHaveBeenCalledOnce();
 });
 
-it.each(["APP-HARMONY", "APP-ANDROID", "APP-IOS"])("requests a bounded display image while retaining its original URL on %s", async (platform) => {
+it.each(["APP-HARMONY", "APP-ANDROID", "APP-IOS"])("binds cached picture variants without showing loading on %s", async (platform) => {
   const ref = <T>(value: T) => ({ value });
   const original = "/api/f/s3/b/photo.png";
-  const row = Object.assign(new ImMsgRow(), { msgId: "photo", imageUrl: original });
+  const other = "/api/f/s3/b/attachment.png";
+  const attachment = Object.assign(new ImMsgAtt(), { url: other });
+  const row = Object.assign(new ImMsgRow(), { msgId: "photo", imageUrl: original, imageAtts: [attachment] });
   const display = vi.fn(async (url: string) => `/tmp${url}`);
   const sign = vi.fn(async (url: string) => `${url}&ak=fresh`);
+  let finishLookup!: (path: string) => void;
+  const lookup = vi.fn(async (url: string) => `/cache/${url}`)
+    .mockImplementationOnce(() => new Promise((resolve) => { finishLookup = resolve; }));
   const Media = loadUtsClass("pages/message/components/chat-view-runtime/chat-media.uts", "ChatMedia", {
     ref, imageWidthVariant, IMAGE_AVATAR_WIDTH, IMAGE_CHAT_WIDTH, ChatAudioPlayback: class {},
     chatVideoFullscreen: ref(false), createImWorkSampler: () => () => {},
     isAuthProtectedFileUrl: (url: string) => url.startsWith("/api/f/"), isRemoteSvgUrl: () => false,
     resolveDisplayImageUrl: display, fetchAuthProtectedFileAkUrl: sign,
-    resolveCachedDisplayImageUrl: async (url: string) => `/cache/${url}`,
+    lookupLocalMediaFile: lookup,
     prepareChatImageThumbnail: async (url: string) => `${url}.thumb`, releaseChatImageThumbnail: vi.fn(), ChatThumbnailCache,
   }, platform);
   const media = new Media({
@@ -115,20 +122,29 @@ it.each(["APP-HARMONY", "APP-ANDROID", "APP-IOS"])("requests a bounded display i
       chatRenderWindow: ref({ start: 0, end: 1 }), chatScrolling: ref(false), chatRenderProtected: ref(false),
       chatRowBindingOf: () => 1, historyDiagnostics: { listInstance: "test" } },
   });
-  vi.spyOn(media, "scheduleChatMediaRefresh").mockImplementation(() => {});
+  vi.spyOn(media, "scheduleChatMediaRefresh").mockImplementation(() => {
+    expect(row.imageLoading).toBe(false);
+    expect(attachment.imageLoading).toBe(false);
+  });
   vi.spyOn(media, "scheduleChatMediaTrim").mockImplementation(() => {});
   vi.spyOn(media, "preloadChatVideos").mockImplementation(() => {});
   media.resolveRowMedia(row);
+  expect(row.imageLoading).toBe(false);
+  finishLookup(`/cache/${original}?w=448`);
   if (platform === "APP-HARMONY") {
-    await vi.waitFor(() => expect(row.imageThumbnailUrl).toContain("w=448"));
-    expect(display).toHaveBeenCalledWith(`${original}?w=448`, 300, 300, "image", "test-conv");
+    await vi.waitFor(() => expect(attachment.thumbnailUrl).toBe(`/cache/${other}?w=448.thumb`));
+    expect(row.imageThumbnailUrl).toBe(`/cache/${original}?w=448.thumb`);
     expect(row.imageUrl).toBe(original);
   } else {
-    await vi.waitFor(() => expect(row.imageUrl).toContain("w=448"));
-    expect(sign).not.toHaveBeenCalled();
+    await vi.waitFor(() => expect(attachment.url).toBe(`/cache/${other}?w=448`));
     expect(row.imageUrl).toBe(`/cache/${original}?w=448`);
     expect(media.chatMediaOrigins.get(row.imageUrl)).toBe(original);
   }
+  expect(row.imageLoading).toBe(false);
+  expect(attachment.imageLoading).toBe(false);
+  expect(row.imageLoaded).toBe(false);
+  expect(display).not.toHaveBeenCalled();
+  expect(sign).not.toHaveBeenCalled();
 });
 
 it("restores visible avatars one at a time during pressure without preloading outside the window", async () => {
@@ -266,7 +282,7 @@ it("skips Harmony decoding when a download finishes after its row leaves the win
     .mockImplementationOnce(() => new Promise<string>(done => { finish = done; }))
     .mockResolvedValueOnce("/cache/photo.png");
   media.resolveRowMedia(rows[0]);
-  expect(resolve).toHaveBeenCalledOnce();
+  await vi.waitFor(() => expect(resolve).toHaveBeenCalledOnce());
   range.value = { start: 1, end: 2 };
   media.releaseChatWindowRow(rows[0]);
   finish("/cache/photo.png");
@@ -409,6 +425,8 @@ it.each(["pressure", "leave and re-enter"])("drops a late image result after %s"
   vi.spyOn(media, "scheduleChatMediaRefresh").mockImplementation(() => {});
   media.resolveRowMedia(image);
   expect(media.activeChatImageWorkers()).toBe(1);
+  await vi.waitFor(() => expect(resolve).toHaveBeenCalledOnce());
+  expect(image.imageLoading).toBe(true);
   if (cause === "pressure") {
     chatRenderProtected.value = true;
     media.pauseChatWindowMedia();
@@ -424,6 +442,7 @@ it.each(["pressure", "leave and re-enter"])("drops a late image result after %s"
     resolve.mockReturnValueOnce(new Promise<string>(resolve => { finishCurrent = resolve; }));
     media.resolveRowMedia(image);
     expect(media.activeChatImageWorkers()).toBe(2);
+    await vi.waitFor(() => expect(resolve).toHaveBeenCalledTimes(2));
   }
   finish("/tmp/obsolete.png");
 
@@ -437,6 +456,7 @@ it.each(["pressure", "leave and re-enter"])("drops a late image result after %s"
     await vi.waitFor(() => expect(media.activeChatImageWorkers()).toBe(0));
     expect(image.imageUrl).toBe("/api/f/photo.png");
     expect(image.mediaPrepared).toBe(false);
+    expect(image.imageLoading).toBe(false);
     expect(media.isChatMediaBelowLowWater()).toBe(true);
   }
 });
@@ -566,7 +586,30 @@ it("retries a failed Harmony thumbnail and renders the recovered attachment", as
   expect(attachment.loaded).toBe(true);
 });
 
-it("automatically invalidates one broken Android cached image before exposing retry", () => {
+it.each(["APP-ANDROID", "APP-IOS"])("binds cached pictures before the first render even behind a miss on %s", (platform) => {
+  const ref = <T>(value: T) => ({ value });
+  const main = "/api/f/s3/main.jpg";
+  const other = "/api/f/s3/other.jpg";
+  const miss = Object.assign(new ImMsgAtt(), { url: "/api/f/s3/missing.jpg" });
+  const hit = Object.assign(new ImMsgAtt(), { url: other });
+  const row = Object.assign(new ImMsgRow(), { imageUrl: main, imageAtts: [miss, hit] });
+  const paths = new Map([[main + "?w=448", "/cache/one"], [other + "?w=448", "/cache/two"]]);
+  const Media = loadUtsClass("pages/message/components/chat-view-runtime/chat-media.uts", "ChatMedia", {
+    ref, imageWidthVariant, IMAGE_AVATAR_WIDTH, IMAGE_CHAT_WIDTH, ChatAudioPlayback: class {}, chatVideoFullscreen: ref(false),
+    createImWorkSampler: () => () => {},
+    peekLocalChatImage: (url: string, conv: string) => conv === "chat" ? paths.get(url) ?? "" : "",
+  }, platform);
+  const media = new Media({ session: { convId: ref("chat"), isChatCurrent: () => true }, timeline: { historyDiagnostics: { listInstance: "test" } } });
+  media.restoreCachedChatWindowRow(row);
+  expect([row.imageUrl, hit.url, miss.url]).toEqual(["/cache/one", "/cache/two", "/api/f/s3/missing.jpg"]);
+  expect(media.chatMediaOrigins.get(hit.url)).toBe(other);
+  expect(media.chatMediaOrigins.get(row.imageUrl)).toBe(main);
+  expect([row.imageLoading, hit.imageLoading, row.imageLoaded, hit.loaded]).toEqual([false, false, false, false]);
+  expect(media.chatImageCanMount(row.imageUrl)).toBe(true);
+  expect(media.chatImageCanMount(miss.url)).toBe(false);
+});
+
+it.each(["APP-ANDROID", "APP-IOS"])("invalidates one broken cached image before exposing retry on %s", (platform) => {
   const ref = <T>(value: T) => ({ value });
   const row = Object.assign(new ImMsgRow(), { msgId: "photo", imageUrl: "/cache/broken.jpg" });
   const invalidate = vi.fn();
@@ -574,7 +617,7 @@ it("automatically invalidates one broken Android cached image before exposing re
     ref, imageWidthVariant, IMAGE_AVATAR_WIDTH, IMAGE_CHAT_WIDTH, ChatAudioPlayback: class {}, chatVideoFullscreen: ref(false),
     createImWorkSampler: () => () => {}, invalidateLocalMediaFile: invalidate,
     isAuthProtectedFileUrl: (url: string) => url.startsWith("/api/f/"),
-  }, "APP-ANDROID");
+  }, platform);
   const media = new Media({ session: { convId: ref("conv"), isChatCurrent: () => true, isChatActive: () => true },
     timeline: { messages: ref([row]), chatRowIndices: new Map([[row.msgId, 0]]), chatRenderWindow: ref({ start: 0, end: 1 }),
       historyDiagnostics: { listInstance: "test" } } });
@@ -621,7 +664,7 @@ it.each(["APP-HARMONY", "APP-ANDROID", "APP-IOS"])("invalidates only the clicked
   vi.spyOn(media, "scheduleChatMediaTrim").mockImplementation(() => {});
   vi.spyOn(media, "refreshChatWindowMedia").mockImplementation(() => {});
   media.retryChatPicture(row, attachment);
-  expect(invalidate).toHaveBeenCalledExactlyOnceWith(screen);
+  expect(invalidate.mock.calls).toEqual(platform === "APP-HARMONY" ? [[screen], [screen, "chat-thumb-v1-448"]] : [[screen]]);
   await vi.waitFor(() => expect(display).toHaveBeenCalledWith(screen, 260, 260, "image", "conv"));
   await vi.waitFor(() => expect(platform === "APP-HARMONY" ? attachment.thumbnailUrl : attachment.url)
     .toBe(platform === "APP-HARMONY" ? "/cache/recovered.jpg.thumb" : "/cache/recovered.jpg"));
@@ -670,7 +713,7 @@ it("invalidates the main picture variant rather than its mounted local path", ()
   vi.spyOn(media, "scheduleChatMediaRefresh").mockImplementation(() => {});
   vi.spyOn(media, "resolveRowMedia").mockImplementation(() => {});
   media.retryChatPicture(row);
-  expect(invalidate).toHaveBeenCalledExactlyOnceWith("/api/f/s3/photo.jpg?w=448");
+  expect(invalidate.mock.calls).toEqual([["/api/f/s3/photo.jpg?w=448"], ["/api/f/s3/photo.jpg?w=448", "chat-thumb-v1-448"]]);
   expect(row.imageUrl).toBe("/api/f/s3/photo.jpg");
 });
 
@@ -741,10 +784,50 @@ it("does not reuse an image task started before a user retry", async () => {
   const first = media.resolveChatImage(screen, 300, false);
   media.retryChatPicture(row);
   expect(invalidate).toHaveBeenCalledExactlyOnceWith(screen);
-  expect(load).toHaveBeenCalledTimes(2);
+  await vi.waitFor(() => expect(load).toHaveBeenCalledTimes(2));
   pending[0]("/cache/broken.jpg");
   await expect(first).resolves.toBe("");
   pending[1]("/cache/recovered.jpg");
   await vi.waitFor(() => expect(row.imageUrl).toBe("/cache/recovered.jpg"));
   expect(media.chatMediaOrigins.has("/cache/broken.jpg")).toBe(false);
+});
+
+it("reopens a bounded Harmony image from disk before the queue without mounting the tall source", async () => {
+  const ref = <T>(value: T) => ({ value });
+  const original = "/api/f/s3/b/tall.jpg";
+  const source = "unifile://usr/nuwax-media/tall.jpg";
+  const temp = "unifile://usr/nuwax-im-thumb-123.png";
+  const bounded = "unifile://usr/nuwax-media/bounded.png";
+  const release = vi.fn();
+  const decode = vi.fn(async () => temp);
+  let stored = "";
+  const Media = loadUtsClass("pages/message/components/chat-view-runtime/chat-media.uts", "ChatMedia", {
+    ref, imageWidthVariant, IMAGE_AVATAR_WIDTH, IMAGE_CHAT_WIDTH, ChatAudioPlayback: class {}, chatVideoFullscreen: ref(false),
+    createImWorkSampler: () => () => {}, ChatThumbnailCache, prepareChatImageThumbnail: decode, releaseChatImageThumbnail: release,
+    peekLocalChatImage: (url: string, conversation: string, variant: string) =>
+      url === original + "?w=448" && conversation === "conv" ? (variant === "chat-thumb-v1-448" ? stored : source) : "",
+    resolveLocalMediaFile: async (_url: string, _kind: string, _conv: string, create: () => Promise<string>, variant: string) => {
+      expect(variant).toBe("chat-thumb-v1-448");
+      expect(await create()).toBe(temp);
+      return stored = bounded;
+    },
+  }, "APP-HARMONY");
+  const view = { session: { convId: ref("conv"), isChatCurrent: () => true },
+    timeline: { chatRenderProtected: ref(false), chatScrolling: ref(false), historyDiagnostics: { listInstance: "test" } } };
+  const row = Object.assign(new ImMsgRow(), { imageUrl: original });
+  const initial = new Media(view);
+  initial.restoreCachedChatWindowRow(row);
+  expect(row.imageThumbnailUrl).toBe("");
+  expect(await initial.prepareHarmonyThumbnail(original, source, 448)).toBe(bounded);
+  expect(release).toHaveBeenCalledExactlyOnceWith(temp);
+  const next = new Media(view);
+  view.timeline.chatScrolling.value = true;
+  next.restoreCachedChatWindowRow(row);
+  expect(row.imageThumbnailUrl).toBe("");
+  view.timeline.chatScrolling.value = false;
+  next.restoreCachedChatWindowRow(row);
+  expect(row.imageThumbnailUrl).toBe(bounded);
+  expect(row.imageUrl).toBe(original);
+  expect(next.chatThumbnailCacheSize()).toBe(1);
+  expect(decode).toHaveBeenCalledOnce();
 });

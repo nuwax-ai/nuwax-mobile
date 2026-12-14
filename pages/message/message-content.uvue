@@ -238,6 +238,10 @@
   import { warmHarmonyChatImages } from "@/utils/im/chatImageThumbnail";
   // #endif
   import { getLocalMediaCacheRevision } from "@/utils/im/localMediaCache";
+  // #ifdef APP-ANDROID || APP-IOS
+  import { lookupLocalMediaFile } from "@/utils/im/localMediaCache";
+  import { ensureMediaCacheIdentity } from "@/utils/im/mediaCacheIdentity";
+  // #endif
 
   import { fetchAuthProtectedFileAkUrl, isAuthProtectedFileUrl, releaseDisplayImageUrl } from "@/utils/authProtectedFileUrl";
   // #ifdef APP-HARMONY
@@ -822,9 +826,9 @@
     }
   }
 
-  function scheduleDirtyConvIconRows(): void {
+  function scheduleDirtyConvIconRows(delayMs: number = CONV_ICON_REFRESH_BATCH_MS): void {
     if (dirtyConvIconRowIds.size == 0 || convIconRowRefreshTimer != 0) return;
-    convIconRowRefreshTimer = setTimeout(() => { runConvIconRowRefresh(); }, CONV_ICON_REFRESH_BATCH_MS);
+    convIconRowRefreshTimer = setTimeout(() => { runConvIconRowRefresh(); }, delayMs);
   }
 
   function scheduleConvIconRowRefresh(convId: string): void {
@@ -1136,47 +1140,24 @@
       row.displayName = name.length > 0 ? name : peerName;
       row.avatarUrl = avatar;
     }
-    // 受保护 /api/f/ 头像直连原始地址（2026-10-08 起，10-23 三端真机定稿）：后端确认
-    // 登录态（Cookie 会话）下 /api/f/ 可直接访问，Android/iOS 的 <image> 请求自动带
-    // Cookie（带不了 Bearer 才有原先的换链机制）。iOS 的 directAvatar 首帧即绑原地址；
-    // Android 在下方改为滚动空闲后分批绑定，避免冷启动图片解码撞上首个手势。失败
-    //（401 JSON→ORB / Cookie 未命中）由 @error 走原有字母兜底 + 有限重试。远程 SVG
-    // 走解析链但 App 两端已直连透传（remoteSvgImage resolveDisplayImageUrl），等效直连。
-    // 「我的群组」共用本函数但传 false，保持原解析路径。
-    let directAvatarBind = row.avatarUrl.length > 0 && !isRemoteSvgUrl(row.avatarUrl);
-    // #ifdef APP-ANDROID || APP-IOS
-    if (localMediaResourceKey(row.avatarUrl, getApiBaseUrl()).length > 0) directAvatarBind = false;
-    // #endif
-    // #ifdef APP-HARMONY
-    // 鸿蒙例外（2026-10-23 两轮真机实锤：直连复现闪烁，Bearer temp 文件方案已验通过）：
-    // ArkUI <image> 直连 /api/f/ 不带 Cookie，服务端回 200+JSON 错误包 →
-    // "After download successful, imageObject Create fail" → @error 文案兜底 + 重试链
-    // 换 Bearer temp 文件才恢复；每次整表重建首帧又绑裸地址再失败＝切 tab 反复闪烁。
-    // 受保护位图鸿蒙不直连，走解析换 temp 文件（构造期 resolvedIconCache 回填保首帧，
-    // 见下方）。
-    // Use bounded thumbnails for all bitmap avatars, including public URLs.
-    directAvatarBind = false;
-    // #endif
-    let bindAvatarImmediately = directAvatar && directAvatarBind;
-    // #ifdef APP-ANDROID
-    // Android 冷启动首屏如果直接给 50 个 <image> 同时绑定远程地址，原生下载/解码、
-    // @load 回调和首个上滑手势会重叠；先展示字母/群组占位，待滚动空闲后按 4 条分批绑定。
-    // 已命中 resolvedIconCache 的地址仍由下方同步回填，回到消息页不会退化成占位。
-    bindAvatarImmediately = false;
-    // #endif
-    if (bindAvatarImmediately) {
-      row.avatarDisplay = imageWidthVariant(row.avatarUrl, IMAGE_AVATAR_WIDTH);
-    }
-    // 整表 reload 重建行对象时，SVG 行（上方被排除）与 directAvatar=false 行的
-    // avatarDisplay 首帧为空 → image 节点按 v-if 卸载，缓存回填要等 50ms 去抖
-    // 整表重建才重挂（鸿蒙新节点上屏又慢一拍）＝进页/回页可见闪烁。构造期同步
-    // 命中页面级正缓存（resolvedIconCache 注释声称的语义在此落地），首帧即带
-    // 展示地址、节点复用不卸载。失败态由 avatarFailed 继承拦截，不受此影响。
-    if (row.avatarDisplay.length == 0 && row.avatarUrl.length > 0) {
+    // 先复用当前页面已解析的地址，整表刷新时保留已经绘制的图片。
+    if (row.avatarUrl.length > 0) {
       const cachedDisplay = resolvedIconCache.get(row.avatarUrl);
       if (cachedDisplay != null) {
         row.avatarDisplay = cachedDisplay;
       }
+      // 鸿蒙未命中的头像统一走有并发上限的缩略图队列，避免直连鉴权失败和大图解码。
+      // #ifndef APP-HARMONY
+      let bindDirectly = directAvatar && row.avatarDisplay.length == 0 && !isRemoteSvgUrl(row.avatarUrl);
+      // #ifdef APP-ANDROID || APP-IOS
+      // 两端对可持久化的位图先查本地文件，其余受保护地址保留鉴权解析。
+      if (isAuthProtectedFileUrl(row.avatarUrl) || localMediaResourceKey(row.avatarUrl, getApiBaseUrl()).length > 0) {
+        bindDirectly = false;
+      }
+      // #endif
+      // H5 交给浏览器按 HTTP 缓存策略取图。
+      if (bindDirectly) row.avatarDisplay = imageWidthVariant(row.avatarUrl, IMAGE_AVATAR_WIDTH);
+      // #endif
     }
     // unreadCount：服务端没算时键整个不存在（非 0），整表刷新下只能按 0 展示。
     row.unreadCount = readNumber(obj, "unreadCount", 0);
@@ -1396,6 +1377,45 @@
     return null;
   }
 
+  // #ifdef APP-ANDROID || APP-IOS
+  /** 安卓和 iOS 在列表提交后优先查落盘头像，沿用账号、文件可用性和串图检查。
+   *  只查两批可见行，未命中仍由原队列下载，不让慢网挡住本地头像。 */
+  async function restoreCachedConvIcons(revision: number, generation: number): Promise<void> {
+    await waitConvPageCommitPoll(0);
+    if (generation != currentConvIconResolveGeneration) return;
+    const ready = await waitForConvPageCommitIdle(revision);
+    if (!ready || generation != currentConvIconResolveGeneration) return;
+    const rows = conversations.value;
+    const start = Math.max(0, firstVisibleConvIndex);
+    const end = Math.min(rows.length, start + CONV_ICON_REFRESH_MAX_DIRTY_ROWS * 2);
+    const mediaRevision = getLocalMediaCacheRevision();
+    for (let i = start; i < end; i++) {
+      const row = rows[i];
+      const rawUrl = row.avatarUrl;
+      if (rawUrl.length == 0 || row.avatarDisplay.length > 0 || row.avatarFailed ||
+          isRemoteSvgUrl(rawUrl) || iconLoadRetryTimers.has(rawUrl)) continue;
+      const request = imageWidthVariant(rawUrl, IMAGE_AVATAR_WIDTH);
+      if (localMediaResourceKey(request, getApiBaseUrl()).length == 0) continue;
+      const convId = row.convId;
+      lookupLocalMediaFile(request, "avatar", "").then((path: string): void => {
+        if (path.length == 0 || generation != currentConvIconResolveGeneration ||
+            messagePageDisposed || messagePageSession != getImSessionStamp() ||
+            mediaRevision != getLocalMediaCacheRevision()) return;
+        const current = findConvRowById(convId);
+        if (current == null || current.avatarUrl != rawUrl || current.avatarDisplay.length > 0 ||
+            current.avatarFailed || iconLoadRetryTimers.has(rawUrl)) return;
+        resolvedIconCache.set(rawUrl, path);
+        current.avatarDisplay = path;
+        dirtyConvIconRowIds.add(convId);
+        // 合并同一帧的磁盘命中，仍按 6 行上限提交，不等网络批次或最慢的文件。
+        scheduleDirtyConvIconRows(16);
+      }).catch((_error: any | null): void => {
+        // 查询失败交回常规解析队列。
+      });
+    }
+  }
+  // #endif
+
   /**
    * 首屏头像按 convId 回填当前表中的最新行对象。头像局部刷新会替换 conversations
    * 的数组/行身份，不能继续把最初 rows 引用当作任务有效性的判断依据；否则第一批头像
@@ -1465,6 +1485,9 @@
     if (convIds.length == 0) return;
     currentConvIconResolveRows = rows;
     currentConvIconResolveGeneration += 1;
+    // #ifdef APP-ANDROID || APP-IOS
+    restoreCachedConvIcons(revision, currentConvIconResolveGeneration);
+    // #endif
     resolveCurrentConvRowsIcons(convIds, revision, currentConvIconResolveGeneration);
   }
 
@@ -1798,6 +1821,13 @@
     if (myInfoEnsureInFlight) return;
     let userId = "";
     let displayName = "";
+    // #ifdef APP-ANDROID || APP-IOS
+    // 冷启时和头像磁盘查询共用一次身份确认，避免各自请求 getLoginInfo。
+    if (getCachedMyInfo() == null) {
+      await ensureMediaCacheIdentity();
+      if (messagePageDisposed || messagePageSession != getImSessionStamp() || getCachedMyInfo() == null) return;
+    }
+    // #endif
     const cached = getCachedMyInfo();
     if (cached != null && cached.userId.length > 0 && cached.displayName.length > 0) {
       userId = cached.userId;

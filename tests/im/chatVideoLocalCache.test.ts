@@ -7,6 +7,7 @@ const ref = <T>(value: T) => ({ value });
 function setup(platform: string) {
   let stamp = "account-a";
   const downloadFile = vi.fn();
+  const progress = vi.fn();
   const address = vi.fn(async (_key: string, _url: string, _conv: string, cover: boolean) =>
     "http://127.0.0.1:43210/token/" + (cover ? "cover" : "play") + "/1");
   const play = vi.fn();
@@ -24,7 +25,7 @@ function setup(platform: string) {
     resolveAuthProtectedFileFetchUrl: (url: string) => url.startsWith("https://") ? url : `https://example.com${url}`,
     buildAuthProtectedFileHeaders: () => ({ Authorization: "Bearer secret" }), isAuthProtectedFileUrl: (url: string) => url.startsWith("/api/f/"),
     fetchAuthProtectedFileAkUrl: sign,
-    isChatVideoPlaying: () => false, isVoipAudioOccupied: () => false, setChatVideoPlaying: vi.fn(),
+    isChatVideoPlaying: () => false, isVoipAudioOccupied: () => false, setChatVideoPlaying: vi.fn(), updateChatVideoProgress: progress,
   }, platform);
   const media = new Media({
     session: { convId: ref("conv"), isChatCurrent: () => true },
@@ -33,8 +34,9 @@ function setup(platform: string) {
     timeline: { historyDiagnostics: { listInstance: "test" } },
   });
   media.stopChatAudio = vi.fn();
-  const row = { msgId: "v", videoUrl: "/api/f/s3/v.mp4", videoPlayUrl: "stream", videoSize: 1024, status: 0, local: false };
-  return { media, row, lookup, resolve, sign, downloadFile, address, play, switchAccount: () => { stamp = "account-b"; } };
+  const row = Object.assign(new ImMsgRow(), { msgId: "v", videoUrl: "/api/f/s3/v.mp4", videoPlayUrl: "stream", videoSize: 1024 });
+  Object.assign(media.view.timeline, { messages: ref([row]), chatRowIndices: new Map([[row.msgId, 0]]), setChatVideoPinned: vi.fn() });
+  return { media, row, lookup, resolve, sign, downloadFile, address, play, progress, switchAccount: () => { stamp = "account-b"; } };
 }
 
 it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("prepares multiple visible covers serially during pressure on %s", async (platform) => {
@@ -68,7 +70,6 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("prepares multiple visible co
 
 it("shows video loading only when preparation actually requests a remote source", async () => {
   const s = setup("APP-ANDROID");
-  Object.assign(s.media.view.timeline, { messages: ref([s.row]), chatRowIndices: new Map([[s.row.msgId, 0]]) });
   s.media.scheduleChatMediaRefresh = vi.fn();
   let finishLookup!: (path: string) => void;
   s.lookup.mockImplementationOnce(() => new Promise(resolve => { finishLookup = resolve; }));
@@ -154,12 +155,34 @@ describe.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("video cache on %s", (p
     expect(await s.media.resolveChatVideo(s.row.videoUrl, null)).toContain("/play/1");
     s.lookup.mockResolvedValue("/local/video.mp4");
     expect(await s.media.resolveChatVideo(s.row.videoUrl, null)).toBe("/local/video.mp4");
-    s.media.view.timeline.setChatVideoPinned = vi.fn();
     s.media.handleVideoMsgTap(s.row);
     s.media.handleVideoPlaying(s.row.msgId);
     expect(s.play).toHaveBeenCalledOnce();
     expect(s.sign).not.toHaveBeenCalled();
     expect(s.downloadFile).not.toHaveBeenCalled();
+  });
+
+  it("keeps the cover until play and resets stale time only for a new player", async () => {
+    const s = setup(platform);
+    s.row.videoCoverUrl = "/local/frame.jpg";
+    s.row.videoPlayUrl = "";
+    s.media.scheduleChatMediaRefresh = vi.fn();
+    await s.media.preloadChatVideoRow(s.row.msgId, s.row.videoUrl);
+    expect(s.row.videoStarting).toBe(true);
+    expect(s.row.videoCoverUrl).toBe("/local/frame.jpg");
+    const key = "chatVideoPlayer-v";
+    expect(s.progress).toHaveBeenLastCalledWith(key, 0, 0);
+    s.media.handleVideoPlaying(s.row.msgId);
+    expect(s.row.videoStarting).toBe(false);
+    s.media.handleVideoTimeUpdate(s.row.msgId, { detail: { currentTime: 2.1, duration: 8 } });
+    s.media.handleVideoPaused(s.row.msgId);
+    expect(s.row.videoStarting).toBe(false);
+    s.media.handleVideoMsgTap(s.row);
+    s.media.handleVideoPlaying(s.row.msgId);
+    expect(s.progress).toHaveBeenLastCalledWith(key, 2.1, 8);
+    s.row.videoPlayUrl = "";
+    await s.media.preloadChatVideoRow(s.row.msgId, s.row.videoUrl);
+    expect(s.progress).toHaveBeenLastCalledWith(key, 0, 0);
   });
 
   it("prepares only covers until a user requests playback", async () => {

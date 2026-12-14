@@ -28,29 +28,32 @@
               <text class="todo__tab-label" :class="pageIndex == 0 ? 'todo__tab-label--on' : ''">{{ mineTabLabel }}</text>
               <text v-if="mineTabCount.length > 0" class="todo__tab-count" :class="pageIndex == 0 ? 'todo__tab-count--on' : ''">{{ mineTabCount }}</text>
             </view>
-            <view class="todo__tab-bar" :class="pageIndex == 0 ? 'todo__tab-bar--on' : ''"></view>
+            <view class="todo__tab-bar"></view>
           </view>
           <view id="todo-tab-1" class="todo__tab" @click="selectTab(1)">
             <view class="todo__tab-main">
               <text class="todo__tab-label" :class="pageIndex == 1 ? 'todo__tab-label--on' : ''">{{ createdTabLabel }}</text>
               <text v-if="createdTabCount.length > 0" class="todo__tab-count" :class="pageIndex == 1 ? 'todo__tab-count--on' : ''">{{ createdTabCount }}</text>
             </view>
-            <view class="todo__tab-bar" :class="pageIndex == 1 ? 'todo__tab-bar--on' : ''"></view>
+            <view class="todo__tab-bar"></view>
           </view>
           <view v-if="groupMode" id="todo-tab-2" class="todo__tab" @click="selectTab(2)">
             <view class="todo__tab-main">
               <text class="todo__tab-label" :class="pageIndex == 2 ? 'todo__tab-label--on' : ''">{{ openTabLabel }}</text>
               <text v-if="openTabCount.length > 0" class="todo__tab-count" :class="pageIndex == 2 ? 'todo__tab-count--on' : ''">{{ openTabCount }}</text>
             </view>
-            <view class="todo__tab-bar" :class="pageIndex == 2 ? 'todo__tab-bar--on' : ''"></view>
+            <view class="todo__tab-bar"></view>
           </view>
           <view v-if="groupMode" id="todo-tab-3" class="todo__tab" @click="selectTab(3)">
             <view class="todo__tab-main">
               <text class="todo__tab-label" :class="pageIndex == 3 ? 'todo__tab-label--on' : ''">{{ doneTabLabel }}</text>
               <text v-if="doneTabCount.length > 0" class="todo__tab-count" :class="pageIndex == 3 ? 'todo__tab-count--on' : ''">{{ doneTabCount }}</text>
             </view>
-            <view class="todo__tab-bar" :class="pageIndex == 3 ? 'todo__tab-bar--on' : ''"></view>
+            <view class="todo__tab-bar"></view>
           </view>
+          <!-- 滑动指示条：单节点覆盖在选中 Tab 的 bar 占位上，translateX/width 过渡滑动；
+               位置与宽度由 measureTabRow 实测写回，替代原先各 Tab bar 的显隐切换 -->
+          <view v-if="tabIndicatorReady" class="todo__tab-indicator" :style="tabIndicatorStyle"></view>
         </view>
       </scroll-view>
     </view>
@@ -398,6 +401,36 @@
     }
     return style;
   });
+
+  /**
+   * 底部选中指示条：单节点滑动（translateX + width 过渡），替代原先各 Tab bar 的
+   * 显隐切换。位置/宽度来自 measureTabRow 对 .todo__tab 的实测（相对行起点）。
+   * transform 过渡在 App 原生渲染有 main-tab-content 的成熟先例；宽度用 width
+   * 过渡，个别端不支持时宽度瞬变、位置仍平滑，不影响可用性。
+   */
+  const tabIndicatorReady = ref<boolean>(false);
+  const tabIndicatorLeft = ref<number>(0);
+  const tabIndicatorWidth = ref<number>(0);
+  const tabIndicatorStyle = computed((): UTSJSONObject => {
+    const style = new UTSJSONObject();
+    style["transform"] = `translateX(${tabIndicatorLeft.value}px)`;
+    style["width"] = `${tabIndicatorWidth.value}px`;
+    return style;
+  });
+  /** 每个 Tab 相对行起点的 left / 宽（px）。非响应式：measureTabRow 写，updateTabIndicator 读。 */
+  let tabMetricsLeft: number[] = [];
+  let tabMetricsWidth: number[] = [];
+
+  /** 把选中 Tab 的实测位置写进指示条；首测前不渲染（v-if），避免从 0 飞入。 */
+  function updateTabIndicator(): void {
+    const index = pageIndex.value;
+    if (index < 0 || index >= tabMetricsWidth.length) {
+      return;
+    }
+    tabIndicatorLeft.value = tabMetricsLeft[index];
+    tabIndicatorWidth.value = tabMetricsWidth[index];
+    tabIndicatorReady.value = true;
+  }
 
   const createSheetRef = ref<any | null>(null);
   const addMenuRef = ref<any | null>(null);
@@ -950,10 +983,13 @@
       .boundingClientRect()
       .selectAll(".todo__tab")
       .boundingClientRect()
+      // 行的 rect 与 Tab 同一坐标系（视口），相减即得 Tab 在行内的位置（含滚动偏移免疫）
+      .select(".todo__tab-row")
+      .boundingClientRect()
       .exec((results: Array<any>) => {
-        const ready = results.length >= 2 && results[0] != null && Array.isArray(results[1]);
+        const ready = results.length >= 3 && results[0] != null && Array.isArray(results[1]) && results[2] != null;
         if (ready != true) {
-          if (attempt < 2) {
+          if (attempt < 3) {
             setTimeout((): void => {
               measureTabRow(attempt + 1);
             }, 120);
@@ -962,9 +998,10 @@
         }
         const viewport = results[0] as NodeInfo;
         const tabRects = results[1] as NodeInfo[];
+        const rowRect = results[2] as NodeInfo;
         const viewportWidth = viewport.width != null ? parseFloat(`${viewport.width}`) : 0;
         if (tabRects.length == 0 || viewportWidth <= 0) {
-          if (attempt < 2) {
+          if (attempt < 3) {
             setTimeout((): void => {
               measureTabRow(attempt + 1);
             }, 120);
@@ -973,14 +1010,23 @@
           }
           return;
         }
+        const rowLeft = rowRect.left != null ? parseFloat(`${rowRect.left}`) : 0;
+        const lefts: number[] = [];
+        const widths: number[] = [];
         let contentWidth = 0;
         for (let i = 0; i < tabRects.length; i++) {
           const w = tabRects[i].width != null ? parseFloat(`${tabRects[i].width}`) : 0;
+          const l = tabRects[i].left != null ? parseFloat(`${tabRects[i].left}`) : 0;
+          widths.push(w);
+          lefts.push(l - rowLeft);
           contentWidth += w;
         }
         // 与 .todo__tab 的 margin-right 同值；末枚 margin 也计入，避免最后一项贴边裁切
         contentWidth += tabRects.length * TAB_GAP;
+        tabMetricsLeft = lefts;
+        tabMetricsWidth = widths;
         tabRowWidthPx.value = contentWidth > viewportWidth + 1 ? Math.ceil(contentWidth) : 0;
+        updateTabIndicator();
       });
   }
 
@@ -996,6 +1042,9 @@
     }
     pageIndex.value = index;
     tabScrollInto.value = "todo-tab-" + `${index}`;
+    updateTabIndicator();
+    // 选中态字重会轻微改变 Tab 宽，量一次把指示条校到准位（过渡自然修正）
+    scheduleMeasureTabRow();
     loadTab(index, false);
   }
 
@@ -1006,6 +1055,8 @@
     }
     pageIndex.value = nextIndex;
     tabScrollInto.value = "todo-tab-" + `${nextIndex}`;
+    updateTabIndicator();
+    scheduleMeasureTabRow();
     loadTab(nextIndex, false);
   }
 
@@ -1442,6 +1493,8 @@
     flex-direction: row;
     flex-wrap: nowrap;
     align-items: flex-end;
+    /* 滑动指示条的定位基准 */
+    position: relative;
     /* #ifdef H5 */
     width: max-content;
     /* #endif */
@@ -1504,6 +1557,8 @@
     font-size: 15px;
     line-height: 22px;
     color: #7c7c85;
+    /* 选中色淡入淡出；字重（600）是离散值无法过渡，随色同拍切换即可 */
+    transition: color 0.28s ease-out;
   }
 
   .todo__tab-label--on {
@@ -1516,6 +1571,7 @@
     font-size: 12px;
     line-height: 22px;
     color: #b3b2bc;
+    transition: color 0.28s ease-out;
   }
 
   .todo__tab-count--on {
@@ -1531,8 +1587,18 @@
     background-color: transparent;
   }
 
-  .todo__tab-bar--on {
+  /* 滑动指示条：与 .todo__tab-bar 同高同位（bottom:0），覆盖在选中 Tab 的占位上。
+     时长对齐 swiper :duration="280"，点 Tab 时指示条与列表同拍滑动。 */
+  .todo__tab-indicator {
+    position: absolute;
+    bottom: 0;
+    left: 0;
+    height: 3px;
+    border-radius: 2px;
     background-color: #1f2329;
+    transition-property: transform, width;
+    transition-duration: 280ms;
+    transition-timing-function: cubic-bezier(0.22, 0.61, 0.36, 1);
   }
 
   .todo__swiper {

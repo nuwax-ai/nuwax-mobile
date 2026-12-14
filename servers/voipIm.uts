@@ -6,7 +6,17 @@ import { getImSessionStamp } from "@/utils/im/imSessionScope";
 import { callFailure } from "@/features/voip/callErrors";
 
 export async function imVoipCapabilities(convId: string): Promise<UTSJSONObject> {
-  const response = await apiImConvDetail(convId, "", true, true);
+  // 三个查询互不依赖（会话详情 / 联系人 / 我是谁），并发发出：原串行等于 3 个 RTT，
+  // 而拨号路径对首包时延敏感。任一失败与串行时一致——整体抛出，由 voipCapabilities
+  // 兜底成 disabled。
+  const results = await Promise.all([
+    apiImConvDetail(convId, "", true, true),
+    apiImContacts(),
+    apiImWhoami(),
+  ]);
+  const response = results[0];
+  const contactsResponse = results[1];
+  const meResponse = results[2];
   const data = apiResData<UTSJSONObject>(response) as UTSJSONObject | null;
   if (apiResCode(response) != "0000" || data == null) throw callFailure("CALL_SERVICE_UNAVAILABLE");
   // ★★与智能体的单聊一期只有音频（对齐 PC 2026-11-30）：代理侧只创建 LocalAudioTrack，
@@ -16,7 +26,7 @@ export async function imVoipCapabilities(convId: string): Promise<UTSJSONObject>
   // 联系人里命中的非真人主体作补充（智能体常常不在通讯录里）。
   const peerId = `${data["peerUserId"] ?? ""}`;
   const peerSubjectType = `${data["peerSubjectType"] ?? "1"}`;
-  const contacts = apiResData<UTSJSONObject>(await apiImContacts()) as UTSJSONObject | null;
+  const contacts = apiResData<UTSJSONObject>(contactsResponse) as UTSJSONObject | null;
   const items = contacts != null ? contacts["items"] as UTSJSONObject[] | null : null;
   let contactFound = false;
   let contactIsHuman = false;
@@ -37,7 +47,7 @@ export async function imVoipCapabilities(convId: string): Promise<UTSJSONObject>
       }
     }
   }
-  const me = apiResData<UTSJSONObject>(await apiImWhoami()) as UTSJSONObject | null;
+  const me = apiResData<UTSJSONObject>(meResponse) as UTSJSONObject | null;
   const callerId = me != null ? `${me["userId"] ?? ""}` : "";
   const callerDisplayName = me != null ? `${me["displayName"] ?? me["userId"] ?? ""}` : "";
   const isAgentPeer = peerSubjectType != "1" || (contactFound && contactIsAgent);
@@ -51,11 +61,15 @@ export async function imVoipCapabilities(convId: string): Promise<UTSJSONObject>
     peerAvatar: peerAvatar.length > 0 ? peerAvatar : contactAvatar } as UTSJSONObject;
 }
 
-export async function createImVoipCall(convId: string, mediaType: string, callId: string): Promise<UTSJSONObject> {
+export async function createImVoipCall(convId: string, mediaType: string, callId: string,
+    caps: UTSJSONObject | null = null): Promise<UTSJSONObject> {
   const stamp = getImSessionStamp();
-  const caps = await imVoipCapabilities(convId);
+  // ★复用 startVoipCall 刚查到的能力快照：同一会话、同一用户，中间只隔了权限检查，
+  //   数据不会变。原先在建房前再查一遍 convDetail + contacts + whoami（3 个 HTTP），
+  //   把「点击 → 拨打页弹出」整体拉长约 1s。单独调用（caps 缺省）时才自查。
+  const resolved = caps != null ? caps : await imVoipCapabilities(convId);
   if (stamp != getImSessionStamp()) throw callFailure("CALL_SESSION_CHANGED");
-  if (caps[mediaType] !== true || `${caps["callerId"] ?? ""}`.length == 0) throw callFailure("CALL_MEDIA_UNSUPPORTED");
+  if (resolved[mediaType] !== true || `${resolved["callerId"] ?? ""}`.length == 0) throw callFailure("CALL_MEDIA_UNSUPPORTED");
   // ★房间名必须与 PC / 旧链路同形（`im-<convId前32>-<t36>-<rand>`，见 utils/im/imCallSession.uts）：
   // 智能体侧靠这条通话邀请把房间和会话对上；`call-<callId>` 这种自造格式在 PC 上没出现过，
   // 真机实测「人拨智能体」会一直停在呼叫中。
@@ -70,8 +84,8 @@ export async function createImVoipCall(convId: string, mediaType: string, callId
   // 智能体收到邀请后会立即进房；若在本机入房前提前发送，它可能进入空房后退出，
   // 而服务端 clientMsgId 幂等又会阻止二次消息重新唤醒，最终界面永久停在“呼叫中”。
   return { protocol: "im-voip-v1", callId, roomName, msgId: "", convId, version: 1, state: "ringing", mediaType,
-    callerId: `${caps["callerId"]}`, callerDeviceId: getImDeviceId(), calleeId: `${caps["peerId"]}`,
-    callerDisplayName: `${caps["callerDisplayName"]}`, calleeDisplayName: `${caps["peerName"]}`,
-    calleeAvatar: `${caps["peerAvatar"] ?? ""}`,
+    callerId: `${resolved["callerId"]}`, callerDeviceId: getImDeviceId(), calleeId: `${resolved["peerId"]}`,
+    callerDisplayName: `${resolved["callerDisplayName"]}`, calleeDisplayName: `${resolved["peerName"]}`,
+    calleeAvatar: `${resolved["peerAvatar"] ?? ""}`,
     acceptedDeviceId: "", expiresAt: Date.now() + 60000 } as UTSJSONObject;
 }

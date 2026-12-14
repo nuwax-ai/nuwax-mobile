@@ -5,8 +5,9 @@ import { ref } from "vue";
 import { ImMsgAtt, ImMsgRow } from "../chat-view-model/message-types";
 import { ChatAudioPlayback } from "../chat-view-model/audio-playback";
 import { AudioFile, AudioUploader } from "@/servers/audioUploader";
-import { downloadAuthProtectedFileToTemp, fetchAuthProtectedFileAkUrl, fetchAuthProtectedFileDisplayUrl, isAuthProtectedFileUrl, releaseDisplayImageUrl, resolveAuthProtectedFileFetchUrl } from "@/utils/authProtectedFileUrl";
-import { isRemoteSvgUrl, resolveCachedDisplayImageUrl, resolveDisplayImageUrl } from "@/utils/remoteSvgImage";
+import { buildAuthProtectedFileHeaders, downloadAuthProtectedFileToTemp, fetchAuthProtectedFileAkUrl, fetchAuthProtectedFileDisplayUrl, isAuthProtectedFileUrl, releaseDisplayImageUrl, resolveAuthProtectedFileFetchUrl } from "@/utils/authProtectedFileUrl";
+import { previewImageCompat } from "@/utils/appWebViewImagePreview";
+import { isBundledStaticPath, isRemoteSvgUrl, resolveBundledStaticUrl, resolveCachedDisplayImageUrl, resolveDisplayImageUrl } from "@/utils/remoteSvgImage";
 import { IMAGE_AVATAR_WIDTH, IMAGE_CHAT_WIDTH, imageWidthVariant } from "@/utils/im/imageWidthVariant";
 // #ifdef APP
 import { ChatVideoRangeServer } from "@/utils/im/chatVideoRange";
@@ -14,12 +15,12 @@ import { buildVideoCover, deleteVideoCover } from "@/uni_modules/nuwax-video-cov
 // #endif
 // #ifdef APP-HARMONY
 import { ChatThumbnailCache } from "@/utils/im/chatThumbnailCache";
-import { prepareChatImageThumbnail, releaseChatImageThumbnail } from "@/utils/im/chatImageThumbnail";
+import { prepareChatImageThumbnail, releaseChatImageThumbnail, resolveHarmonyChatThumbnail, CHAT_THUMBNAIL_VARIANT } from "@/utils/im/chatImageThumbnail";
 // #endif
 import { t as translateFn } from "@/utils/i18n";
 import { chatVideoFullscreen, confirmChatVideoFullscreen, isChatVideoPlaying, setChatVideoPlaying, updateChatVideoProgress } from "@/utils/chatVideoControl.uts";
 // #ifdef APP
-import { invalidateLocalMediaFile, lookupLocalMediaFile, resolveLocalMediaFile } from "@/utils/im/localMediaCache";
+import { invalidateLocalMediaFile, lookupLocalMediaFile, peekLocalChatImage, resolveLocalMediaFile } from "@/utils/im/localMediaCache";
 import { localMediaResourceKey } from "@/utils/im/localMediaIndex";
 import { getImSessionStamp } from "@/utils/im/imSessionScope";
 import { getApiBaseUrl } from "@/constants/config";
@@ -120,6 +121,28 @@ export class ChatMedia {
     return retry == 0 ? `${edge}:${url}` : `${edge}:retry-${retry}:${url}`;
   }
 
+  private restoreHarmonyPicture(url: string, retry: number): string {
+    const edge = this.CHAT_ATTACHMENT_THUMBNAIL_EDGE;
+    const key = this.chatThumbnailKey(url, edge, retry);
+    const path = this.chatThumbnails.cachedPath(key);
+    if (path.length > 0 || retry > 0 || !this.view.session.isChatCurrent()) return path;
+    const cached = peekLocalChatImage(imageWidthVariant(url, edge), this.view.session.convId.value, CHAT_THUMBNAIL_VARIANT);
+    return this.chatThumbnails.restore(key, edge, cached, this.CHAT_THUMBNAIL_MAX_ENTRIES, this.CHAT_THUMBNAIL_MAX_BYTES);
+  }
+
+  private async prepareHarmonyThumbnail(url: string, source: string, edge: number): Promise<string> {
+    if (source.length == 0) return "";
+    if (edge != this.CHAT_ATTACHMENT_THUMBNAIL_EDGE || !source.startsWith("unifile://usr/")) {
+      return await prepareChatImageThumbnail(source, edge);
+    }
+    const conversation = this.view.session.convId.value;
+    const request = imageWidthVariant(url, edge);
+    // Never copy a full-size original into the bounded slot. Only the image
+    // adapter can certify a small source or generate the bounded thumbnail.
+    if (peekLocalChatImage(request, conversation) != source) return await prepareChatImageThumbnail(source, edge);
+    return await resolveHarmonyChatThumbnail(request, source, conversation);
+  }
+
   private resolveChatThumbnail(url: string, edge: number, retry: number = 0, resolveSource: (() => Promise<string>) | null = null): Promise<string> {
     const key = this.chatThumbnailKey(url, edge, retry);
     if (!this.chatThumbnails.canResolve(key, edge, this.CHAT_THUMBNAIL_MAX_ENTRIES, this.CHAT_THUMBNAIL_MAX_BYTES)) {
@@ -129,7 +152,7 @@ export class ChatMedia {
       (): Promise<string> => {
         if (resolveSource == null) return prepareChatImageThumbnail(url, edge);
         return resolveSource().then((resolved: string): Promise<string> =>
-          resolved.length == 0 ? Promise.resolve("") : prepareChatImageThumbnail(resolved, edge));
+          this.prepareHarmonyThumbnail(url, resolved, edge));
       }, releaseChatImageThumbnail,
       this.CHAT_THUMBNAIL_MAX_ENTRIES, this.CHAT_THUMBNAIL_MAX_BYTES)
       .then((path: string): string => {
@@ -1189,7 +1212,40 @@ export class ChatMedia {
     // #endif
   }
 
+  // #ifndef APP-HARMONY
+  private bindChatImageSource(row: ImMsgRow, attachment: ImMsgAtt | null, url: string, resolved: string): void {
+    this.chatMediaOrigins.set(resolved, url);
+    if (resolved.indexOf("data:image/svg+xml") == 0) this.chatSvgDataOrigins.set(resolved, url);
+    if (attachment == null) {
+      row.imageUrl = resolved;
+      row.imageLoaded = false;
+    } else {
+      attachment.url = resolved;
+      attachment.loaded = false;
+    }
+  }
+  // #endif
+
+  // #ifdef APP-ANDROID || APP-IOS
+  private restoreLocalChatImage(row: ImMsgRow, attachment: ImMsgAtt | null): void {
+    const url = attachment == null ? row.imageUrl : attachment.url;
+    if (url.length == 0 || this.chatMediaOrigins.has(url) || isRemoteSvgUrl(url)) return;
+    if (attachment == null ? row.imageFailed || row.imageRetry > 0 : attachment.imageFailed || attachment.imageRetry > 0) return;
+    const path = peekLocalChatImage(imageWidthVariant(url, IMAGE_CHAT_WIDTH), this.view.session.convId.value);
+    if (path.length == 0) return;
+    if (attachment == null) row.imageLoading = false;
+    else attachment.imageLoading = false;
+    this.bindChatImageSource(row, attachment, url, path);
+  }
+  // #endif
+
   restoreCachedChatWindowRow(row: ImMsgRow): void {
+    // #ifdef APP-ANDROID || APP-IOS
+    // Publish known local paths with the row, before the asynchronous media queue runs.
+    if (row.local || (row.imageUrl.length == 0 && row.imageAtts.length == 0) || !this.view.session.isChatCurrent()) return;
+    this.restoreLocalChatImage(row, null);
+    for (let i = 0; i < row.imageAtts.length; i++) this.restoreLocalChatImage(row, row.imageAtts[i]);
+    // #endif
     // #ifdef APP-HARMONY
     // Even a cached source creates a native image node. Harmony can miss its
     // first paint if the node is mounted during a scroll. The idle pump reuses
@@ -1197,13 +1253,13 @@ export class ChatMedia {
     if (this.view.timeline.chatRenderProtected.value || this.view.timeline.chatScrolling.value) return;
     if (row.imageUrl.length > 0 && !row.imageFailed && row.imageThumbnailUrl.length == 0) {
       const original = this.chatMediaOrigins.get(row.imageUrl) ?? row.imageUrl;
-      row.imageThumbnailUrl = this.chatThumbnails.cachedPath(this.chatThumbnailKey(original, this.CHAT_ATTACHMENT_THUMBNAIL_EDGE, row.imageRetry));
+      row.imageThumbnailUrl = this.restoreHarmonyPicture(original, row.imageRetry);
     }
     for (let i = 0; i < row.imageAtts.length; i++) {
       const attachment = row.imageAtts[i];
       if (attachment.url.length == 0 || attachment.imageFailed || attachment.thumbnailUrl.length > 0) continue;
       const original = this.chatMediaOrigins.get(attachment.url) ?? attachment.url;
-      attachment.thumbnailUrl = this.chatThumbnails.cachedPath(this.chatThumbnailKey(original, this.CHAT_ATTACHMENT_THUMBNAIL_EDGE, attachment.imageRetry));
+      attachment.thumbnailUrl = this.restoreHarmonyPicture(original, attachment.imageRetry);
     }
     // #endif
   }
@@ -1254,6 +1310,9 @@ export class ChatMedia {
     if (localMediaResourceKey(requestUrl, getApiBaseUrl()).length > 0) {
       this.chatImageRetryVersions.set(requestUrl, (this.chatImageRetryVersions.get(requestUrl) ?? 0) + 1);
       invalidateLocalMediaFile(requestUrl);
+      // #ifdef APP-HARMONY
+      invalidateLocalMediaFile(requestUrl, CHAT_THUMBNAIL_VARIANT);
+      // #endif
     }
     // #endif
     if (attachment == null) {
@@ -1337,7 +1396,7 @@ export class ChatMedia {
       return await this.resolveChatImage(requestUrl, edge, retry == 0);
     };
     // #ifdef APP-HARMONY
-    let thumbnail = this.chatThumbnails.cachedPath(this.chatThumbnailKey(original, this.CHAT_ATTACHMENT_THUMBNAIL_EDGE, retry));
+    let thumbnail = this.restoreHarmonyPicture(original, retry);
     if (thumbnail.length > 0) {
       if (attachment == null) row.imageLoading = false;
       else attachment.imageLoading = false;
@@ -1370,15 +1429,7 @@ export class ChatMedia {
       return;
     }
     if (resolved == url) return;
-    this.chatMediaOrigins.set(resolved, url);
-    if (resolved.indexOf("data:image/svg+xml") == 0) this.chatSvgDataOrigins.set(resolved, url);
-    if (attachment == null) {
-      row.imageUrl = resolved;
-      row.imageLoaded = false;
-    } else {
-      attachment.url = resolved;
-      attachment.loaded = false;
-    }
+    this.bindChatImageSource(row, attachment, url, resolved);
     // #endif
     this.scheduleChatMediaRefresh();
   }
@@ -2047,8 +2098,8 @@ export class ChatMedia {
       // The preparation task still owns the first load of a protected source.
       if (origin == null && isAuthProtectedFileUrl(source)) return;
       this.setChatPictureResult(row, attachment, true);
-      // #ifdef APP-ANDROID
-      // A cached file can exist but fail native decoding. Do what a manual
+      // #ifdef APP-ANDROID || APP-IOS
+      // A file can disappear after the index was read or fail native decoding. Do what a manual
       // retry would do once, then let the normal bounded idle queue reload it.
       const original = this.chatMediaOrigins.get(source);
       const retry = attachment == null ? row.imageRetry : attachment.imageRetry;
@@ -2103,6 +2154,10 @@ export class ChatMedia {
   private h5HideUnresolvedProtected(url: string): string {
     // #ifdef APP-ANDROID || APP-IOS
     if (!isRemoteSvgUrl(url) && localMediaResourceKey(url, getApiBaseUrl()).length > 0 && !this.avatarDirectFallbackUrls.has(url)) return "";
+    // #endif
+    // #ifdef H5 || WEB
+    // 包内静态资源（/static/...）：H5 部署在 /m/ 下，补前缀才能落到真实文件。
+    if (isBundledStaticPath(url)) return resolveBundledStaticUrl(url);
     // #endif
     // #ifdef H5 || WEB || APP-HARMONY
     if (isAuthProtectedFileUrl(url)) return "";

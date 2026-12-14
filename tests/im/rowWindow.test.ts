@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { buildContactDirectory, ContactPaneWindow, PARTNER_ENTRY_HEIGHT, REQUEST_ROW_HEIGHT, REQUEST_TITLE_HEIGHT } from "@/pages/message/components/contact-directory-window.uts";
+import { IM_CONTACT_ROW_HEIGHT } from "@/utils/im/rowWindow.uts";
 import { ImContactRow } from "@/pages/message/components/im-row-models.uts";
 import { loadUtsClass } from "./runtimeHarness";
 
@@ -46,14 +47,15 @@ describe("IM row windows", () => {
     const directory = buildContactDirectory(contacts);
     expect(directory.letters).toEqual(["A", "B", "Z", "#"]);
     expect(directory.entries.filter((entry) => !entry.letter)).toHaveLength(500);
-    expect(directory.offsets.at(directory.entries.length)).toBe(500 * 67 + 4 * 24);
+    expect(directory.offsets.at(directory.entries.length)).toBe(500 * IM_CONTACT_ROW_HEIGHT + 4 * 24);
     for (const letter of directory.letters) {
       const index = directory.anchors.get(letter)!;
       const window = directory.offsets.range(directory.offsets.at(index), 700);
       expect(directory.entries[index].letter).toBe(letter);
       expect(window.start).toBeLessThanOrEqual(index);
       expect(window.end).toBeGreaterThan(index);
-      expect(window.end - window.start).toBeLessThan(40);
+      // 字母锚点窗口同样受 3 个视口的高度约束（行高混合 24/50）。
+      expect(directory.offsets.at(window.end) - directory.offsets.at(window.start)).toBeLessThanOrEqual(3 * 700);
     }
     const end = directory.offsets.range(100_000, 700);
     expect(end.end).toBe(directory.entries.length);
@@ -61,13 +63,14 @@ describe("IM row windows", () => {
   });
 
   it.each([500, 1000])("keeps directory row coverage and extent stable for %i records", (count) => {
-    const rowHeight = 67;
+    const rowHeight = IM_CONTACT_ROW_HEIGHT;
     const viewport = 711;
     for (let offset = 0; offset <= count * rowHeight - viewport; offset += 33) {
       const window = fixedImRowWindow(count, rowHeight, viewport, offset);
       expect(window.start * rowHeight).toBeLessThanOrEqual(offset);
       expect(window.end * rowHeight).toBeGreaterThanOrEqual(offset + viewport);
-      expect(window.end - window.start).toBeLessThanOrEqual(27);
+      // 挂载窗口（可见行 + 步进 + 两侧缓冲）始终不超过 3 个视口的高度。
+      expect((window.end - window.start) * rowHeight).toBeLessThanOrEqual(3 * viewport);
       expect(
         spacerHeight(window.beforeStyle) +
         (window.end - window.start) * rowHeight +
@@ -77,7 +80,7 @@ describe("IM row windows", () => {
   });
 
   it("includes the last screen after the directory shrinks during a refresh", () => {
-    const window = fixedImRowWindow(3, 67, 700, 30_000);
+    const window = fixedImRowWindow(3, IM_CONTACT_ROW_HEIGHT, 700, 30_000);
     expect(window.start).toBe(0);
     expect(window.end).toBe(3);
   });
@@ -173,6 +176,7 @@ it("bounds pending request rows throughout two 1,000-request sections, including
       }
       mounted += n;
     }
-    expect(mounted).toBeLessThanOrEqual(47);
+    // 50px 行 / 700 视口：单段窗口最多 32 行，跨段切换时另一段至少保留 16 行。
+    expect(mounted).toBeLessThanOrEqual(48);
   }
 });

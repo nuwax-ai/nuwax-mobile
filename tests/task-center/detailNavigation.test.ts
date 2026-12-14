@@ -12,9 +12,14 @@ function navigation() {
   const resume = vi.fn();
   const toast = vi.fn();
   const query = vi.fn();
+  const tab = { value: 0 };
+  const refreshing = { value: false };
+  const loading = { value: false };
+  const pullVersion = { value: 0 };
+  const reload = vi.fn();
   const code = transformSync(actions + "\n;({ pullExample, openRun, openLatest });", { loader: "ts" }).code;
   const api = runInNewContext(code, {
-    tab: { value: 0 }, refreshing: { value: false }, loading: { value: false },
+    tab, refreshing, loading, pullVersion, reload,
     menuRuleId: { value: "" }, openingRule: { value: false }, personalSpace: { value: 1 },
     UTSJSONObject: Object, pageEpoch: 1, uni: { navigateTo }, jumpToAgentDetailPage: resume,
     toast, t: (key: string) => key, read: taskField, numberOf: Number,
@@ -22,8 +27,26 @@ function navigation() {
     apiResData: (res: any) => res.data, objectRows: (rows: unknown) => rows,
     latestBoundLogId, cloneTaskCenterParams,
   });
-  return { api, navigateTo, resume, toast, query };
+  return { api, navigateTo, resume, toast, query, tab, refreshing, loading, pullVersion, reload };
 }
+
+it("样例跳转与加载中松手均释放下拉控件，自动化刷新异常也收起动画", async () => {
+  const { api, navigateTo, tab, refreshing, loading, pullVersion, reload } = navigation();
+  loading.value = true;
+  await api.pullExample();
+  expect(navigateTo).not.toHaveBeenCalled();
+  loading.value = false;
+  await api.pullExample();
+  expect(pullVersion.value).toBe(2);
+  expect(refreshing.value).toBe(false);
+  tab.value = 1;
+  reload.mockRejectedValueOnce(new Error("offline"));
+  const pending = api.pullExample();
+  expect(refreshing.value).toBe(true);
+  await expect(pending).rejects.toThrow("offline");
+  expect(refreshing.value).toBe(false);
+  expect(navigateTo).toHaveBeenCalledTimes(1);
+});
 
 it("下拉打开样例，点击带会话的历史记录仍按日志 ID 进入该次产出", () => {
   const { api, navigateTo, resume } = navigation();

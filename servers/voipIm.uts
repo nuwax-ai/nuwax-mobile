@@ -1,35 +1,19 @@
 /** nuwax-im feat-video-meeting 的一对一电话适配；会议 API 仅用作底层 RTC 房间。 */
 import request from "@/servers/useRequest";
-import { apiImMessages, apiImConvDetail, apiImContacts, apiImWhoami, getImDeviceId, imDevicePlatform } from "@/servers/im";
+import { apiImConvDetail, apiImContacts, apiImWhoami, getImDeviceId, imDevicePlatform } from "@/servers/im";
 import { apiResCode, apiResData } from "@/utils/apiResponse";
 import { getImSessionStamp } from "@/utils/im/imSessionScope";
 import { callFailure } from "@/features/voip/callErrors";
-
-// 旧单聊详情有时不带主体类型，智能体也可能不在通讯录。只采用当前对端
-// 自己的服务端消息标记，不能按名称、ID 号段或其他成员的消息推断。
-async function peerSentAgentMessage(convId: string, peerId: string): Promise<boolean> {
-  const response = await apiImMessages(convId, 0, 20);
-  if (apiResCode(response) != "0000") throw callFailure("CALL_SERVICE_UNAVAILABLE");
-  const data = apiResData<any>(response) as UTSJSONObject | null;
-  const rows = data != null ? data["records"] as UTSJSONObject[] | null : null;
-  if (rows == null) return false;
-  for (let i = rows.length - 1; i >= 0; i--) {
-    if (`${rows[i]["senderId"] ?? ""}` == peerId) return `${rows[i]["senderType"] ?? ""}` == "2";
-  }
-  return false;
-}
 
 export async function imVoipCapabilities(convId: string): Promise<UTSJSONObject> {
   // 三个查询互不依赖（会话详情 / 联系人 / 我是谁），并发发出：原串行等于 3 个 RTT，
   // 而拨号路径对首包时延敏感。任一失败与串行时一致——整体抛出，由 voipCapabilities
   // 兜底成 disabled。
-  const stamp = getImSessionStamp();
   const results = await Promise.all([
     apiImConvDetail(convId, "", true, true),
     apiImContacts(),
     apiImWhoami(),
   ]);
-  if (stamp != getImSessionStamp()) throw callFailure("CALL_SESSION_CHANGED");
   const response = results[0];
   const contactsResponse = results[1];
   const meResponse = results[2];
@@ -41,7 +25,7 @@ export async function imVoipCapabilities(convId: string): Promise<UTSJSONObject>
   // 判据与页面 isAgentP2p / 合规提示同源：会话详情的对端主体类型是权威值，
   // 联系人里命中的非真人主体作补充（智能体常常不在通讯录里）。
   const peerId = `${data["peerUserId"] ?? ""}`;
-  const peerSubjectType = `${data["peerSubjectType"] ?? ""}`;
+  const peerSubjectType = `${data["peerSubjectType"] ?? "1"}`;
   const contacts = apiResData<UTSJSONObject>(contactsResponse) as UTSJSONObject | null;
   const items = contacts != null ? contacts["items"] as UTSJSONObject[] | null : null;
   let contactFound = false;
@@ -66,20 +50,14 @@ export async function imVoipCapabilities(convId: string): Promise<UTSJSONObject>
   const me = apiResData<UTSJSONObject>(meResponse) as UTSJSONObject | null;
   const callerId = me != null ? `${me["userId"] ?? ""}` : "";
   const callerDisplayName = me != null ? `${me["displayName"] ?? me["userId"] ?? ""}` : "";
-  let isAgentPeer = (peerSubjectType.length > 0 && peerSubjectType != "1") || contactIsAgent ||
-    parseFloat(`${data["agentId"] ?? "0"}`) > 0;
-  const human = contactFound && contactIsHuman && !isAgentPeer;
+  const isAgentPeer = peerSubjectType != "1" || (contactFound && contactIsAgent);
+  const human = contactFound && contactIsHuman;
   const peerOk = callerId.length > 0 && peerId.length > 0 && peerId != callerId &&
     `${data["convType"] ?? ""}` == "1" && peerId != "1999999999999";
-  if (peerOk && !isAgentPeer && !human && peerSubjectType.length == 0) {
-    isAgentPeer = await peerSentAgentMessage(convId, peerId);
-    if (stamp != getImSessionStamp()) throw callFailure("CALL_SESSION_CHANGED");
-  }
-  const selfCall = callerId.length > 0 && callerId == peerId;
   const enabled = peerOk && (human || isAgentPeer);
   const peerAvatar = `${data["peerAvatar"] ?? ""}`.trim();
   const peerName = contactRemark.length > 0 ? contactRemark : `${data["peerName"] ?? peerId}`;
-  return { enabled, selfCall, audio: enabled, video: enabled && human, agent: isAgentPeer, callerId, callerDisplayName, peerId, peerName,
+  return { enabled, audio: enabled, video: enabled && human, agent: isAgentPeer, callerId, callerDisplayName, peerId, peerName,
     peerAvatar: peerAvatar.length > 0 ? peerAvatar : contactAvatar } as UTSJSONObject;
 }
 

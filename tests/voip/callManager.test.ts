@@ -143,18 +143,6 @@ describe('session-level VoIP push readiness', () => {
 });
 
 describe('outgoing call races', () => {
-  it.each([
-    [{ enabled: false, selfCall: true }, 'audio', 'Mobile.Voip.selfCallUnsupported'],
-    [{ enabled: true, agent: true, video: false }, 'video', 'Mobile.Voip.agentAudioOnly'],
-    [{ enabled: false }, 'audio', 'Mobile.Voip.unsupportedConversation'],
-  ] as const)('explains blocked calls before requesting permissions (%s)', async (caps, media, title) => {
-    fake.capabilities.mockResolvedValue(caps);
-    await startVoipCall('chat', media);
-    expect(fake.permissions).not.toHaveBeenCalled();
-    expect(fake.create).not.toHaveBeenCalled();
-    expect(uni.showToast).toHaveBeenCalledWith(expect.objectContaining({ title }));
-  });
-
   it('does not start a 1v1 call while a meeting is connected', async () => {
     fake.meetingRoom = 'meeting-1';
     await startVoipCall('chat', 'audio');

@@ -4,7 +4,7 @@ import vm from 'node:vm';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const kits = vi.hoisted(() => ({
-  bridge: { current: { callId: 'voice-call' }, nativeVoiceCallId: 'voice-call', mediaEvent: vi.fn() },
+  bridge: { current: { callId: 'voice-call' }, nativeVoiceCallId: 'voice-call', microphone: true, mediaEvent: vi.fn() },
   createCapturer: vi.fn(),
   createRenderer: vi.fn(),
   startBackground: vi.fn(),
@@ -12,6 +12,7 @@ const kits = vi.hoisted(() => ({
   makeWantAgent: vi.fn(async (_info: unknown) => ({})),
   makeId: vi.fn(),
   rtcStatus: vi.fn(),
+  rtcMute: vi.fn(),
 }));
 vi.mock('@kit.AbilityKit', () => ({ wantAgent: {
   getWantAgent: kits.makeWantAgent,
@@ -37,7 +38,7 @@ vi.mock('@kit.BackgroundTasksKit', () => ({ backgroundTaskManager: {
 vi.mock('@uni_modules/nuwax-voip', () => ({ VoipBridge: kits.bridge }));
 vi.mock('@uni_modules/nuwax-livekit', () =>
   import('../../uni_modules/nuwax-livekit/utssdk/app-harmony/EntryVoipBackgroundTask.ets'));
-vi.mock('libnuwax_harmony_rtc.so', () => ({ default: { start: () => 1, stop: vi.fn(), mute: vi.fn(), status: kits.rtcStatus } }));
+vi.mock('libnuwax_harmony_rtc.so', () => ({ default: { start: () => 1, stop: vi.fn(), mute: kits.rtcMute, status: kits.rtcStatus } }));
 
 import { HarmonyNativeVoice } from '../../scripts/voip-native/harmony-voice-qa/HarmonyNativeVoice.ets';
 import { EntryVoipBackgroundTask } from '../../uni_modules/nuwax-livekit/utssdk/app-harmony/EntryVoipBackgroundTask.ets';
@@ -80,13 +81,14 @@ function deferred<T>() {
 }
 
 const context = { abilityInfo: { bundleName: 'com.nuwax.fixture', moduleName: 'entry' } } as Parameters<typeof HarmonyNativeVoice.start>[0];
-const startCall = () => HarmonyNativeVoice.start(context, 'voice-call', 'wss://rtc.example.test', 'fixture', true);
+const startCall = () => HarmonyNativeVoice.start(context, 'voice-call', 'wss://rtc.example.test', 'fixture');
 const capturer = audioResource(), renderer = audioResource();
 
 beforeEach(() => {
   vi.clearAllMocks();
   kits.bridge.current = { callId: 'voice-call' };
   kits.bridge.nativeVoiceCallId = 'voice-call';
+  kits.bridge.microphone = true;
   kits.makeId.mockReset().mockReturnValue('491a4fb1-fdde-4d52-bb37-767044110e00');
   kits.createCapturer.mockReset().mockResolvedValue(capturer);
   kits.createRenderer.mockReset().mockResolvedValue(renderer);
@@ -96,6 +98,28 @@ beforeEach(() => {
 });
 
 describe('Harmony native voice hangup', () => {
+  it('applies a mute requested while native audio is starting and reports media changes', async () => {
+    const backgroundTask = deferred<void>();
+    kits.startBackground.mockReturnValueOnce(backgroundTask.promise);
+    const opening = startCall();
+    try {
+      await vi.waitFor(() => expect(kits.startBackground).toHaveBeenCalledOnce());
+      kits.bridge.microphone = false;
+      backgroundTask.resolve();
+      await opening;
+      expect(kits.rtcMute).toHaveBeenCalledExactlyOnceWith(1, true);
+
+      HarmonyNativeVoice.mute(false);
+      expect(kits.rtcMute).toHaveBeenLastCalledWith(1, false);
+      expect(kits.bridge.mediaEvent.mock.calls.map(([raw]) => JSON.parse(raw))).toEqual([
+        { type: 'microphone', callId: 'voice-call', enabled: false },
+        { type: 'microphone', callId: 'voice-call', enabled: true },
+      ]);
+    } finally {
+      await HarmonyNativeVoice.stop();
+    }
+  });
+
   it('fails startup when the background VoIP task is denied', async () => {
     const acquire = vi.spyOn(EntryVoipBackgroundTask, 'acquire').mockResolvedValueOnce(false);
     try {

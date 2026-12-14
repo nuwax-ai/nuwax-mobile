@@ -39,6 +39,7 @@ describe('media bridge lifetime', () => {
     await vi.waitFor(() => expect(fake.rooms).toHaveLength(1)); const room = fake.rooms[0]; room.resolve(); await pending;
     expect(room.localParticipant.setMicrophoneEnabled).toHaveBeenCalledWith(false);
     expect(room.localParticipant.setMicrophoneEnabled).not.toHaveBeenCalledWith(true);
+    expect(events).toContainEqual({ type: 'microphone', callId: 'muted', enabled: false });
     const [data, options] = room.localParticipant.publishData.mock.calls[0];
     expect(JSON.parse(new TextDecoder().decode(data))).toEqual({ v: 1, type: 'ready', callId: 'muted' });
     expect(options).toEqual({ reliable: true, topic: 'nuwax.voip.media-ready.v1' });

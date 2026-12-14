@@ -72,7 +72,8 @@ beforeEach(() => {
   vi.stubGlobal('uni', {
     showToast: vi.fn(),
     showModal: vi.fn(),
-    navigateTo: (options: any) => options.complete(),
+    hideKeyboard: vi.fn(),
+    navigateTo: vi.fn((options: any) => options.complete()),
   });
   clearVoipSession();
   fake.nativeFails = false;
@@ -244,6 +245,16 @@ describe('outgoing call races', () => {
 describe('incoming actions and event isolation', () => {
   async function incoming() { await bootstrapVoip(); await deliverIncoming(); }
   function event(value: any) { fake.events.push({ scope: fake.commands.find(c => c.op === 'initialize').scope, ...value }); }
+
+  it('requests keyboard dismissal before opening the foreground incoming call page', async () => {
+    await bootstrapVoip();
+    await deliverIncoming({ nativeIncomingUI: false, foregroundIncomingPage: true });
+    expect(uni.hideKeyboard).toHaveBeenCalledOnce();
+    expect(uni.navigateTo).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      url: '/subpackages/pages/voip-call/voip-call',
+    }));
+    expect(uni.hideKeyboard).toHaveBeenCalledBefore(vi.mocked(uni.navigateTo));
+  });
 
   it('does not accept a call that ended during the permission request', async () => {
     await incoming(); const permission = deferred<boolean>(); fake.permissions.mockReturnValue(permission.promise);

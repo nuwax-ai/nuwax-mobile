@@ -97,7 +97,7 @@ it("女娲卡片只打开当前智能体最近的有效任务，忽略更新的�
   expect(resume).toHaveBeenCalledWith(12, 23);
 });
 
-it("翻页保留已有行与分组，重复游标停止加载，日志时间交叠时仍按时间排序", async () => {
+it("按已加载会话数续页，失败重试不跳项，重叠日志与会话从原末行后追加", async () => {
   const source = readFileSync("pages/task-center/task-center.uvue", "utf8");
   const actions = source.slice(source.indexOf("async function loadRuns("), source.indexOf("async function reload("));
   const code = transformSync(actions + "\n;loadRuns;", { loader: "ts" }).code;
@@ -107,20 +107,78 @@ it("翻页保留已有行与分组，重复游标停止加载，日志时间交�
   const original = runs.value;
   const hasMoreRuns = { value: true };
   const hasMoreLogs = { value: false };
+  const taskConversationPage = vi.fn()
+    .mockResolvedValueOnce(null)
+    .mockResolvedValueOnce({ rows: [first, next], count: 20, hasMore: true })
+    .mockResolvedValueOnce({ rows: [first, next], count: 21, hasMore: false });
   const loadRuns = runInNewContext(code, {
+    process: { env: {} }, loadedChatCount: 0, taskConversationPage,
     runs, hasMoreRuns, hasMoreLogs, pageEpoch: 1, hasMoreChats: { value: true },
-    scopedAgentId: { value: 0 }, runCursor: { value: 3 }, taskConversations: async () => [next],
+    scopedAgentId: { value: 0 },
     t: (key: string) => key, taskDayOffset: () => 0, taskClockText: () => "09:00",
     personalSpace: { value: 1 }, logsFailed: { value: false }, logPage: { value: 0 },
     UTSJSONObject: Object, apiTaskCenterLogList: async () => ({}), apiResCode: () => 0, SUCCESS_CODE: 0,
     apiResData: () => ({ records: [{ key: "log:1", logId: "1", timestamp: 25 }] }),
     objectRows: (rows: unknown) => rows, logToRun: (row: unknown) => row,
   });
+  expect(await loadRuns(true)).toBe(false);
+  expect(runs.value).toHaveLength(1);
   await loadRuns(true);
   expect(runs.value).toBe(original);
   expect(runs.value.map(row => row.section)).toEqual(["Mobile.Message.today", ""]);
   hasMoreLogs.value = true;
   await loadRuns(true);
-  expect(runs.value.map(row => row.key)).toEqual(["conv:3", "log:1", "conv:2"]);
+  expect(runs.value.map(row => row.key)).toEqual(["conv:3", "conv:2", "log:1"]);
+  expect(taskConversationPage.mock.calls.map(call => call[1])).toEqual([0, 0, 20]);
   expect(hasMoreRuns.value).toBe(false);
+});
+
+it("置顶的旧会话夹在首批时仍能按已加载数继续，预读项只在下一页展示", async () => {
+  const source = readFileSync("utils/taskConversation.uts", "utf8");
+  const actions = source.slice(source.indexOf("export class TaskRun")).replaceAll("export ", "");
+  const code = transformSync(actions + "\n;taskConversationPage;", { loader: "ts" }).code;
+  const rows = Array.from({ length: 41 }, (_, index) => ({ id: index === 0 ? 1 : 100 - index, agentId: 2 }));
+  const query = vi.fn(async ({ limit }) => rows.slice(0, limit));
+  const page = runInNewContext(code, {
+    ConversationListParams: Object, apiAgentConversationList: query, apiResData: (res: unknown) => res,
+    apiResCode: () => 0, SUCCESS_CODE: 0, taskField, taskTimestamp: () => 0,
+  });
+  const first = await page(2, 0);
+  const seen = new Set(first.rows.map((row: { key: string }) => row.key));
+  const second = await page(2, first.count, seen);
+  for (const row of second.rows) seen.add(row.key);
+  const third = await page(2, second.count, seen);
+  expect(query.mock.calls.map(([params]) => params.limit)).toEqual([21, 41, 61]);
+  expect(first.rows).toHaveLength(20);
+  expect(second.rows).toHaveLength(20);
+  expect(second.rows[0].conversationId).toBe(80);
+  expect(second.hasMore).toBe(true);
+  expect(third.rows).toHaveLength(1);
+  expect(third.rows[0].conversationId).toBe(60);
+  expect(third.hasMore).toBe(false);
+});
+
+it("纯历史不显示标题，有今天的任务才在跨页切到历史时显示更早", async () => {
+  const source = readFileSync("pages/task-center/task-center.uvue", "utf8");
+  const actions = source.slice(source.indexOf("async function loadRuns("), source.indexOf("async function reload("));
+  const code = transformSync(actions + "\n;loadRuns;", { loader: "ts" }).code;
+  const runs = { value: [] as { section: string }[] };
+  const history = { key: "conv:1", timestamp: 1 };
+  const today = { key: "conv:2", timestamp: 2 };
+  const load = runInNewContext(code, {
+    runs, pageEpoch: 1, loadedChatCount: 0, rules: { value: [] }, process: { env: {} },
+    hasMoreChats: {}, hasMoreLogs: {}, hasMoreRuns: {}, logPage: {}, logsFailed: {},
+    personalSpace: { value: null }, scopedAgentId: { value: 0 },
+    taskConversationPage: vi.fn()
+      .mockResolvedValueOnce({ rows: [history], count: 1, hasMore: false })
+      .mockResolvedValueOnce({ rows: [today], count: 1, hasMore: true })
+      .mockResolvedValueOnce({ rows: [history], count: 2, hasMore: false }),
+    t: (key: string) => key, taskDayOffset: (time: number) => time === 2 ? 0 : 1, taskClockText: () => "09:00",
+  });
+  await load(false);
+  expect(runs.value.map(row => row.section)).toEqual([""]);
+  await load(false);
+  expect(runs.value.map(row => row.section)).toEqual(["Mobile.Message.today"]);
+  await load(true);
+  expect(runs.value.map(row => row.section)).toEqual(["Mobile.Message.today", "Mobile.TaskCenter.earlier"]);
 });

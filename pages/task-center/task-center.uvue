@@ -43,10 +43,11 @@
         <view v-if="runs.length == 0" class="tasks-empty">
           <text class="tasks-empty-text">{{ t("Mobile.Common.noData") }}</text>
         </view>
-        <view v-for="row in runs" :key="row.key">
+        <view v-for="(row, index) in runs" :key="row.key">
           <text v-if="row.section.length > 0" class="tasks-section">{{ row.section }}</text>
           <view class="tasks-run" hover-class="tasks-row--pressed" @click="openRun(row)">
-            <view class="tasks-run-inner" :class="row.section.length == 0 ? 'tasks-divider' : ''">
+            <view class="tasks-run-inner">
+              <view v-if="index > 0 && row.section.length == 0" class="tasks-divider" />
               <view class="tasks-run-main">
                 <text class="tasks-run-title" :lines="1">{{ row.title }}</text>
                 <text v-if="row.running" class="tasks-running">{{ t("Mobile.TaskCenter.running") }}</text>
@@ -74,7 +75,8 @@
           hover-class="tasks-row--pressed"
           @click="openLatest(row)"
         >
-          <view class="tasks-rule-main" :class="index > 0 ? 'tasks-divider' : ''">
+          <view class="tasks-rule-main">
+            <view v-if="index > 0" class="tasks-divider" />
             <text class="tasks-rule-title" :class="row.paused ? 'tasks-rule-title--paused' : ''" :lines="1">
               {{ row.title }}
             </text>
@@ -283,7 +285,7 @@ import { onLoad, onShow, onHide } from "@dcloudio/uni-app";
 import { t as translateFn, emptyI18nParams, toI18nParams } from "@/utils/i18n";
 import { apiSpaceList } from "@/servers/space";
 import { apiTenantConfig } from "@/servers/account";
-import { taskConversations, TaskRun } from "@/utils/taskConversation";
+import { taskConversationPage, TaskRun } from "@/utils/taskConversation";
 import { taskDayOffset, latestBoundLogId, nextTaskSlot, taskClockText, taskDateText, taskField as read, taskTimestamp } from "@/utils/taskExecution";
 import {
   apiTaskCenterList,
@@ -328,7 +330,7 @@ const hasMoreRuns = ref<boolean>(false);
 const hasMoreChats = ref<boolean>(false);
 const hasMoreLogs = ref<boolean>(false);
 const logPage = ref<number>(0);
-const runCursor = ref<number | null>(null);
+let loadedChatCount = 0;
 const personalSpace = ref<any | null>(null);
 const defaultAgentId = ref<number>(0);
 const scopedAgentId = ref<number>(0);
@@ -514,20 +516,21 @@ function logToRun(log: UTSJSONObject): TaskRun {
 }
 async function loadRuns(append: boolean, epoch: number = pageEpoch): Promise<boolean> {
   if (!append) {
-    runCursor.value = null;
+    loadedChatCount = 0;
     logPage.value = 0;
     hasMoreChats.value = true;
     hasMoreLogs.value = personalSpace.value != null;
     logsFailed.value = personalSpace.value == null;
   }
-  let out: TaskRun[] = [];
+  const out: TaskRun[] = [];
   const seen = new Set<string>();
   if (append) {
     for (let i = 0; i < runs.value.length; i++) seen.add(runs.value[i].key);
   }
   if (hasMoreChats.value) {
-    const rows = await taskConversations(scopedAgentId.value, runCursor.value);
-    if (epoch != pageEpoch || rows == null) return false;
+    const page = await taskConversationPage(scopedAgentId.value, loadedChatCount, seen);
+    if (epoch != pageEpoch || page == null) return false;
+    const rows = page.rows;
     for (let i = 0; i < rows.length; i++) {
       const row = rows[i];
       if (!seen.has(row.key)) {
@@ -535,9 +538,8 @@ async function loadRuns(append: boolean, epoch: number = pageEpoch): Promise<boo
         seen.add(row.key);
       }
     }
-    const nextCursor = rows.length > 0 ? rows[rows.length - 1].conversationId : null;
-    hasMoreChats.value = nextCursor != null && nextCursor != runCursor.value;
-    runCursor.value = nextCursor;
+    hasMoreChats.value = page.hasMore;
+    loadedChatCount = page.count;
   }
   if (hasMoreLogs.value && personalSpace.value != null) {
     try {
@@ -591,25 +593,21 @@ async function loadRuns(append: boolean, epoch: number = pageEpoch): Promise<boo
     }
   }
   out.sort((a: TaskRun, b: TaskRun): number => b.timestamp - a.timestamp);
-  // 正常翻页只追加新行。会话与执行日志的时间范围交叠时才重新合并排序。
+  // 新页从原加载行的位置接续，只排序本批数据，不移动已展示的任务。
   const now = new Date();
   let previous = -1;
-  let appendOnly = append && runs.value.length > 0;
-  if (appendOnly && out.length > 0) {
+  if (append && runs.value.length > 0) {
     const last = runs.value[runs.value.length - 1];
-    if (out[0].timestamp <= last.timestamp) {
-      previous = taskDayOffset(last.timestamp, now) == 0 ? 0 : 1;
-    } else {
-      appendOnly = false;
-      out = runs.value.concat(out);
-      out.sort((a: TaskRun, b: TaskRun): number => b.timestamp - a.timestamp);
-    }
+    previous = taskDayOffset(last.timestamp, now) == 0 ? 0 : 1;
   }
   for (let i = 0; i < out.length; i++) {
     const row = out[i];
     const day = taskDayOffset(row.timestamp, now);
     const section = day == 0 ? 0 : 1;
-    row.section = section == previous ? "" : (section == 0 ? t("Mobile.Message.today") : t("Mobile.TaskCenter.earlier"));
+    // 仅在“今天”切到历史任务时展示“更早”，纯历史列表不加标题。
+    row.section = "";
+    if (section == 0 && previous != 0) row.section = t("Mobile.Message.today");
+    if (section == 1 && previous == 0) row.section = t("Mobile.TaskCenter.earlier");
     previous = section;
     if (row.timestamp <= 0) continue;
     const date = new Date(row.timestamp);
@@ -623,12 +621,15 @@ async function loadRuns(append: boolean, epoch: number = pageEpoch): Promise<boo
       row.time = translateFn(date.getFullYear() == now.getFullYear() ? "Mobile.Time.monthDay" : "Mobile.Time.yearMonthDay", toI18nParams(fields));
     }
   }
-  if (appendOnly) {
+  if (append) {
     for (let i = 0; i < out.length; i++) runs.value.push(out[i]);
   } else {
     runs.value = out;
   }
   hasMoreRuns.value = hasMoreChats.value || hasMoreLogs.value;
+  // #ifdef APP-ANDROID
+  if (process.env.NODE_ENV == "development") console.log("[task-page] count=" + loadedChatCount + " added=" + out.length + " total=" + runs.value.length + " more=" + hasMoreRuns.value);
+  // #endif
   return true;
 }
 async function reload(): Promise<void> {
@@ -1110,12 +1111,24 @@ onHide((): void => {
   padding: 0 16px;
 }
 .tasks-run-inner {
+  position: relative;
   height: 51px;
   flex-direction: row;
   align-items: center;
 }
 .tasks-divider {
-  border-top: 1px solid #ededf1;
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 0;
+  /* #ifndef APP-IOS */
+  height: 0.5px;
+  background-color: #f0eff4;
+  /* #endif */
+  /* #ifdef APP-IOS */
+  height: 1px;
+  background-color: rgba(240, 239, 244, 0.6);
+  /* #endif */
 }
 .tasks-run-main {
   flex: 1;
@@ -1162,6 +1175,7 @@ onHide((): void => {
   z-index: 20;
 }
 .tasks-rule-main {
+  position: relative;
   padding: 14px 0;
 }
 .tasks-rule-title {

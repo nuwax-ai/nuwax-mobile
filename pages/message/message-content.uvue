@@ -7,14 +7,12 @@
     @touchcancel="handlePageTouchCancel($event)"
   >
     <safety-zone />
-    <!-- 顶部：消息标题 + 录音、搜索、添加（加号测量经组件 measurePlus/$callMethod + plus-rect 上抛）。
+    <!-- 顶部：居中的消息标题 + 搜索、添加（加号测量经组件 measurePlus/$callMethod + plus-rect 上抛）。
          右滑不在页内换页：由 tab-shell 把整页连底栏一起右移，左边露出录音层。 -->
     <im-header-tabs
       ref="headerTabsRef"
       header-mode="chat"
       :add-covered="addDrawerVisible"
-      :recording="partnerVoiceRecording"
-      @mic-tap="openVoiceRecord"
       @search-tap="handlePlaceholderTap"
       @plus-tap="openAddDrawer"
       @plus-rect="onHeaderPlusMeasured"
@@ -84,7 +82,7 @@
       @act-tap="handleRowMenuAct"
     />
 
-    <!-- 右上角「+」锚定气泡：创建群组 / 加入群组 / 添加伙伴 / 扫一扫
+    <!-- 右上角「+」锚定气泡：创建群组 / 加入群组 / 添加伙伴 / 语音笔记 / 扫一扫
          fixed 全屏近透明蒙层承接点外关闭（蒙层 @tap 收起，confirm-modal 同款结构），
          气泡 absolute 挂蒙层内（视口坐标锚定）。
          ★Android 点外关闭暂不可用（2026-10-01 四轮真机日志，暂缓排查）：蒙层版
@@ -99,6 +97,7 @@
         @create-group="handleCreateGroupTap"
         @join-group="handleJoinGroupTap"
         @add-buddy="handleAddBuddyTap"
+        @voice-note="handleVoiceNoteTap"
         @scan-tap="handleScanTap"
         @closed="handleAddDrawerClosed"
       />
@@ -123,7 +122,7 @@
       :style="addPlusOverlayStyle"
       @tap.stop="openAddDrawer"
     >
-      <svg-icon name="icon-a-Pluscircle" size="22" unit="px" color="#1c1b20" />
+      <svg-icon name="icon-a-Pluscircle" size="22" unit="px" color="#8a8a93" />
     </view>
     <!-- #endif -->
     <!-- 扫一扫结果弹层（用户码加联系人 / 链接确认打开 / 文本展示复制） -->
@@ -167,7 +166,6 @@
     openPartnerVoiceDrawer,
     partnerVoiceDragging,
     partnerVoiceOpen,
-    partnerVoiceRecording,
     partnerVoiceScrollLock,
     takePartnerVoiceClaim,
   } from "@/utils/voice-note/partnerVoiceDrawer";
@@ -247,7 +245,7 @@
   import { EVENT_TYPE } from "@/constants/event.constants";
   import { CUSTOM_TAB_BAR_ENABLED } from "@/constants/customTabBar.constants";
   import { emptyI18nParams, getCurrentLanguage, t as translateFn, toI18nParams } from "@/utils/i18n";
-  import { isRemoteSvgUrl, resolveCachedDisplayImageUrl, resolveDisplayImageUrl } from "@/utils/remoteSvgImage";
+  import { isBundledStaticPath, isRemoteSvgUrl, resolveBundledStaticUrl, resolveCachedDisplayImageUrl, resolveDisplayImageUrl } from "@/utils/remoteSvgImage";
   // #ifdef APP-ANDROID || APP-IOS
   import { localMediaResourceKey } from "@/utils/im/localMediaIndex";
   import { getApiBaseUrl } from "@/constants/config";
@@ -1123,6 +1121,8 @@
     row.convId = readString(obj, "convId");
     row.convType = readNumber(obj, "convType", 1);
     row.peerUserId = readString(obj, "peerUserId");
+    // 身份标签（TaskAgent/ChatBot/CloudAssistant/CloudBot/LocalAssistant/LocalBot）
+    row.tag = readString(obj, "peerTag");
     const name = readString(obj, "name");
     const peerName = readString(obj, "peerName");
     const avatar = readString(obj, "avatar");
@@ -1163,8 +1163,16 @@
     // 已命中 resolvedIconCache 的地址仍由下方同步回填，回到消息页不会退化成占位。
     bindAvatarImmediately = false;
     // #endif
+    // 包内静态头像（/static/...）没有网络下载/解码排队，不必等空闲分批，首帧直接绑本地文件
+    if (isBundledStaticPath(row.avatarUrl)) {
+      bindAvatarImmediately = directAvatar;
+    }
     if (bindAvatarImmediately) {
-      row.avatarDisplay = imageWidthVariant(row.avatarUrl, IMAGE_AVATAR_WIDTH);
+      // 包内静态头像（/static/...）：App 原样，H5 补 /m 前缀（首帧就要能取到文件）；
+      // 远程地址按容器宽度取 CDN 变体。
+      row.avatarDisplay = isBundledStaticPath(row.avatarUrl)
+        ? resolveBundledStaticUrl(row.avatarUrl)
+        : imageWidthVariant(row.avatarUrl, IMAGE_AVATAR_WIDTH);
     }
     // 整表 reload 重建行对象时，SVG 行（上方被排除）与 directAvatar=false 行的
     // avatarDisplay 首帧为空 → image 节点按 v-if 卸载，缓存回填要等 50ms 去抖
@@ -2228,11 +2236,9 @@
     return pageTouchSwallowed || addDrawerTouchSwallowed || rowMenuTouchSwallowed;
   }
 
-  function openVoiceRecord(): void {
-    if (pageTapSwallowed()) {
-      return;
-    }
-    openPartnerVoiceDrawer();
+  /** 气泡 - 语音笔记：等气泡关闭（closed）后打开录音层。 */
+  function handleVoiceNoteTap(): void {
+    pendingSheetAfterDrawer = "voice-note";
   }
 
   // 展示辅助纯函数已抽至 im-row-helpers.uts（Stage 1）；随 pane 组件化（Stage 4 起）
@@ -2428,7 +2434,7 @@
     });
   }
 
-  /** 气泡关闭后：接续 pending 的动作（跳子包页 / 拉起扫码）。closed 由组件在
+  /** 气泡关闭后：接续 pending 的动作（跳子包页 / 打开录音层 / 拉起扫码）。closed 由组件在
    *  菜单项点击 / Android 返回时派发；页面在此收下显隐再消费 pending。 */
   function handleAddDrawerClosed(): void {
     addDrawerVisible.value = false;
@@ -2445,6 +2451,11 @@
     if (pendingSheetAfterDrawer == "add-buddy") {
       pendingSheetAfterDrawer = "";
       uni.navigateTo({ url: "/subpackages/pages/im-add-buddy/im-add-buddy" });
+      return;
+    }
+    if (pendingSheetAfterDrawer == "voice-note") {
+      pendingSheetAfterDrawer = "";
+      openPartnerVoiceDrawer();
       return;
     }
     if (pendingSheetAfterDrawer == "scan") {
@@ -2674,6 +2685,10 @@
     suppressSwipeClickUntil = Date.now() + 800;
     // 本轮手势弹了浮层：其抬手不派发（见 rowTouchMenuArmed 声明处注释）
     rowTouchMenuArmed = true;
+    // 长按菜单弹出后，本轮手势不再允许右滑拖出录音层。
+    endPartnerVoiceDrag(-1, -1, voiceDragToken);
+    voiceDragToken = 0;
+    takePartnerVoiceClaim();
     rowMenuPendingKind = kind;
     rowMenuPendingConv = conv;
     rowMenuPendingContact = contact;

@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { loadUtsClass } from "./runtimeHarness";
 
-function clientFixture(options: { storageToken?: unknown; embedded?: boolean } = {}) {
+function clientFixture(options: { storageToken?: unknown; embedded?: boolean; afterSeqs?: any } = {}) {
   const callbacks: Record<string, Function> = {};
   const adapter = {
     connect: vi.fn(), close: vi.fn(), send: vi.fn(() => true), isOpen: () => true,
@@ -21,6 +21,8 @@ function clientFixture(options: { storageToken?: unknown; embedded?: boolean } =
     getApiBaseUrl: () => "https://example.test", isAppWebViewEmbedded: () => options.embedded !== false,
     applyBearerAuthorization: () => {}, createImWsSocketAdapter: () => adapter,
     getImDeviceId: () => "device", apiImSync: sync, apiResData: (r: any) => r.data,
+    // 本地水位线（真实实现见 utils/im/imSeqWatermarks.uts）
+    imLocalSeqSnapshot: () => (options.afterSeqs === undefined ? null : options.afterSeqs),
     apiResCode: () => "0000", SUCCESS_CODE: "0000",
     dispatchImEnvelope: () => {},
     eventBus: { emit }, IM_EVENT: { ConnectionState: "state", MessagesSynced: "batch" },
@@ -102,6 +104,17 @@ describe("IM sync cursor and generation", () => {
     await vi.advanceTimersByTimeAsync(100);
     expect(f.sync).toHaveBeenCalledTimes(2);
   });
+  it("sends the local seq watermark so the server returns messages missed while offline", async () => {
+    const f = clientFixture({ afterSeqs: { "987654321098765432": 42 } });
+    f.sync.mockResolvedValue({ data: { messages: [{ msgId: "43", convId: "987654321098765432", seq: 43 }], conversations: [] } } as any);
+    f.client.start(); f.callbacks.open();
+    f.callbacks.message(JSON.stringify({ op: 1001, body: {} }));
+    await vi.advanceTimersByTimeAsync(1);
+    expect(f.sync).toHaveBeenCalledTimes(1);
+    expect((f.sync.mock.calls[0] as any)[0].afterSeqs).toEqual({ "987654321098765432": 42 });
+    expect(f.emit.mock.calls.filter(c => c[0] === "batch")[0][1].records).toHaveLength(1);
+  });
+
   it("drops a sync response after hiding and starts only one replacement on return", async () => {
     const f = clientFixture();
     let finish: (r: any) => void = () => {};

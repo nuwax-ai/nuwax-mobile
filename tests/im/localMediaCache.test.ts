@@ -642,3 +642,23 @@ it("does not overwrite a missing slot or clean possible newer files", async () =
   expect(h.storage.has(latest)).toBe(false);
   expect(h.files.has(cached)).toBe(true);
 });
+
+it("keeps the bounded Harmony copy separate across restart and clears both with the image", async () => {
+  const h = recoveryHarness(null, {}, () => "session", LocalMediaEntry, "APP-HARMONY");
+  const url = "/api/f/s3/b/tall.jpg?w=448";
+  h.files.set("/tmp/tall.jpg", 12345);
+  h.files.set("/tmp/limited.png", 1234);
+  const api = h.open();
+  const source = await api.resolveLocalMediaFile(url, "image", "chat", async () => "/tmp/tall.jpg");
+  const thumb = await api.resolveLocalMediaFile(url, "image", "chat", async () => "/tmp/limited.png", "chat-thumb-v1-448");
+  const next = h.open();
+  expect(next.peekLocalChatImage(url, "chat", "chat-thumb-v1-448")).toBe("");
+  expect(next.getLocalMediaSummary().totalBytes).toBe(13579);
+  expect(thumb).not.toBe(source);
+  expect(next.peekLocalChatImage(url + "&ak=renewed", "chat", "chat-thumb-v1-448")).toBe(thumb);
+  expect(next.peekLocalChatImage(url, "chat")).toBe(source);
+  expect(next.clearLocalMedia("image", "chat")).toBe(0);
+  expect(next.peekLocalChatImage(url, "chat", "chat-thumb-v1-448")).toBe("");
+  expect(h.files.has(thumb)).toBe(false);
+  expect(h.files.has(source)).toBe(false);
+});

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { latestBoundLogId, nextTaskSlot, taskClockText, taskDateText } from "@/utils/taskExecution.uts";
+import { latestBoundLogId, taskDayOffset, nextTaskSlot, taskClockText, taskDateText } from "@/utils/taskExecution.uts";
 
 describe("任务执行定位", () => {
   const item = { id: "run-1", targetType: "Agent", targetId: "9", conversationId: "81", from: "task_center", requestStartTime: 100, createTime: 900 };
@@ -20,4 +20,12 @@ describe("任务执行定位", () => {
     expect(taskDateText(slot)).toBe("2027-01-01");
     expect(taskClockText(nextTaskSlot(new Date(2026, 11, 14, 14, 0)))).toBe("14:30");
   });
+});
+
+it("今天、昨天、较早任务按本地零点区分，跨年不按经过的小时数计算", () => {
+  const now = new Date(2027, 0, 1, 0, 2);
+  expect(taskDayOffset(new Date(2027, 0, 1, 0, 0).getTime(), now)).toBe(0);
+  expect(taskDayOffset(new Date(2026, 11, 31, 23, 59).getTime(), now)).toBe(1);
+  expect(taskDayOffset(new Date(2026, 11, 30, 23, 59).getTime(), now)).toBe(2);
+  expect(taskDayOffset(0, now)).toBe(2);
 });

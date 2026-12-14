@@ -8,7 +8,7 @@ import { loadUtsClass as loadRuntimeClass } from "./runtimeHarness";
 function loadUtsClass(path: string, name: string, scope: Record<string, unknown>, platform?: string) {
   return loadRuntimeClass(path, name, {
     getImSessionStamp: () => "session", getApiBaseUrl: () => "", localMediaResourceKey,
-    lookupLocalMediaFile: async () => "", isRemoteSvgUrl: () => false,
+    peekLocalChatImage: () => "", lookupLocalMediaFile: async () => "", isRemoteSvgUrl: () => false,
     isAuthProtectedFileUrl: (url: string) => url.startsWith("/api/f/"),
     resolveCachedDisplayImageUrl: async () => "",
     invalidateLocalMediaFile: vi.fn(), releaseDisplayImageUrl: vi.fn(), ...scope,
@@ -586,7 +586,30 @@ it("retries a failed Harmony thumbnail and renders the recovered attachment", as
   expect(attachment.loaded).toBe(true);
 });
 
-it("automatically invalidates one broken Android cached image before exposing retry", () => {
+it.each(["APP-ANDROID", "APP-IOS"])("binds cached pictures before the first render even behind a miss on %s", (platform) => {
+  const ref = <T>(value: T) => ({ value });
+  const main = "/api/f/s3/main.jpg";
+  const other = "/api/f/s3/other.jpg";
+  const miss = Object.assign(new ImMsgAtt(), { url: "/api/f/s3/missing.jpg" });
+  const hit = Object.assign(new ImMsgAtt(), { url: other });
+  const row = Object.assign(new ImMsgRow(), { imageUrl: main, imageAtts: [miss, hit] });
+  const paths = new Map([[main + "?w=448", "/cache/one"], [other + "?w=448", "/cache/two"]]);
+  const Media = loadUtsClass("pages/message/components/chat-view-runtime/chat-media.uts", "ChatMedia", {
+    ref, imageWidthVariant, IMAGE_AVATAR_WIDTH, IMAGE_CHAT_WIDTH, ChatAudioPlayback: class {}, chatVideoFullscreen: ref(false),
+    createImWorkSampler: () => () => {},
+    peekLocalChatImage: (url: string, conv: string) => conv === "chat" ? paths.get(url) ?? "" : "",
+  }, platform);
+  const media = new Media({ session: { convId: ref("chat"), isChatCurrent: () => true }, timeline: { historyDiagnostics: { listInstance: "test" } } });
+  media.restoreCachedChatWindowRow(row);
+  expect([row.imageUrl, hit.url, miss.url]).toEqual(["/cache/one", "/cache/two", "/api/f/s3/missing.jpg"]);
+  expect(media.chatMediaOrigins.get(hit.url)).toBe(other);
+  expect(media.chatMediaOrigins.get(row.imageUrl)).toBe(main);
+  expect([row.imageLoading, hit.imageLoading, row.imageLoaded, hit.loaded]).toEqual([false, false, false, false]);
+  expect(media.chatImageCanMount(row.imageUrl)).toBe(true);
+  expect(media.chatImageCanMount(miss.url)).toBe(false);
+});
+
+it.each(["APP-ANDROID", "APP-IOS"])("invalidates one broken cached image before exposing retry on %s", (platform) => {
   const ref = <T>(value: T) => ({ value });
   const row = Object.assign(new ImMsgRow(), { msgId: "photo", imageUrl: "/cache/broken.jpg" });
   const invalidate = vi.fn();
@@ -594,7 +617,7 @@ it("automatically invalidates one broken Android cached image before exposing re
     ref, imageWidthVariant, IMAGE_AVATAR_WIDTH, IMAGE_CHAT_WIDTH, ChatAudioPlayback: class {}, chatVideoFullscreen: ref(false),
     createImWorkSampler: () => () => {}, invalidateLocalMediaFile: invalidate,
     isAuthProtectedFileUrl: (url: string) => url.startsWith("/api/f/"),
-  }, "APP-ANDROID");
+  }, platform);
   const media = new Media({ session: { convId: ref("conv"), isChatCurrent: () => true, isChatActive: () => true },
     timeline: { messages: ref([row]), chatRowIndices: new Map([[row.msgId, 0]]), chatRenderWindow: ref({ start: 0, end: 1 }),
       historyDiagnostics: { listInstance: "test" } } });

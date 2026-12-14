@@ -420,15 +420,28 @@ def build_widget_appex(distribution, profile):
                 },
             },
         },
+        # 生成 shared scheme，方便用 Xcode 直接打开 out/ 里的工程手动排查。
+        'schemes': {
+            'VoiceNoteLiveActivity': {
+                'build': {
+                    'targets': {
+                        'VoiceNoteLiveActivity': 'all',
+                    },
+                },
+            },
+        },
     }
     spec_path = WIDGET_BUILD_DIR / 'project.json'
     spec_path.write_text(json.dumps(spec, indent=2) + '\n')
     project_path = WIDGET_BUILD_DIR / 'VoiceNoteLiveActivity.xcodeproj'
-    derived = WIDGET_BUILD_DIR / 'DerivedData'
+    symroot = WIDGET_BUILD_DIR / 'build'
     run_build_command(
         ['xcodegen', 'generate', '--spec', str(spec_path), '--project', str(WIDGET_BUILD_DIR)],
         '生成 Live Activity 工程',
     )
+    # 用 -target 而不是 -scheme：-derivedDataPath 只能配 -scheme，而 -scheme 会强制解析
+    # destination（本机没装对应 iOS 平台组件时直接失败）；-target 能用 SYMROOT 指定产物目录，
+    # 不依赖 destination。
     run_build_command(
         [
             'xcodebuild',
@@ -436,14 +449,14 @@ def build_widget_appex(distribution, profile):
             '-target', 'VoiceNoteLiveActivity',
             '-configuration', configuration,
             '-sdk', 'iphoneos',
-            '-derivedDataPath', str(derived),
             '-allowProvisioningUpdates',
             'CODE_SIGN_IDENTITY=' + identity,
+            'SYMROOT=' + str(symroot),
             'build',
         ],
         '编译 Live Activity 扩展',
     )
-    appex = derived / 'Build/Products' / (configuration + '-iphoneos') / APPEX_NAME
+    appex = symroot / (configuration + '-iphoneos') / APPEX_NAME
     if not appex.is_dir():
         fail('xcodebuild 已完成，但没有找到扩展产物：%s' % appex)
     print('[voice-note] 已生成 Live Activity 扩展：%s' % appex)

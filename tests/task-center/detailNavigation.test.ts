@@ -96,3 +96,31 @@ it("女娲卡片只打开当前智能体最近的有效任务，忽略更新的�
   api.open();
   expect(resume).toHaveBeenCalledWith(12, 23);
 });
+
+it("翻页保留已有行与分组，重复游标停止加载，日志时间交叠时仍按时间排序", async () => {
+  const source = readFileSync("pages/task-center/task-center.uvue", "utf8");
+  const actions = source.slice(source.indexOf("async function loadRuns("), source.indexOf("async function reload("));
+  const code = transformSync(actions + "\n;loadRuns;", { loader: "ts" }).code;
+  const first = { key: "conv:3", timestamp: 30, section: "Mobile.Message.today" };
+  const next = { key: "conv:2", conversationId: 2, timestamp: 20 };
+  const runs = { value: [first] };
+  const original = runs.value;
+  const hasMoreRuns = { value: true };
+  const hasMoreLogs = { value: false };
+  const loadRuns = runInNewContext(code, {
+    runs, hasMoreRuns, hasMoreLogs, pageEpoch: 1, hasMoreChats: { value: true },
+    scopedAgentId: { value: 0 }, runCursor: { value: 3 }, taskConversations: async () => [next],
+    t: (key: string) => key, taskDayOffset: () => 0, taskClockText: () => "09:00",
+    personalSpace: { value: 1 }, logsFailed: { value: false }, logPage: { value: 0 },
+    UTSJSONObject: Object, apiTaskCenterLogList: async () => ({}), apiResCode: () => 0, SUCCESS_CODE: 0,
+    apiResData: () => ({ records: [{ key: "log:1", logId: "1", timestamp: 25 }] }),
+    objectRows: (rows: unknown) => rows, logToRun: (row: unknown) => row,
+  });
+  await loadRuns(true);
+  expect(runs.value).toBe(original);
+  expect(runs.value.map(row => row.section)).toEqual(["Mobile.Message.today", ""]);
+  hasMoreLogs.value = true;
+  await loadRuns(true);
+  expect(runs.value.map(row => row.key)).toEqual(["conv:3", "log:1", "conv:2"]);
+  expect(hasMoreRuns.value).toBe(false);
+});

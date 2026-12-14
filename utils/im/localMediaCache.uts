@@ -390,7 +390,7 @@ function safeExtension(key: string): string {
 
 // Positions identify immutable byte blocks; never accept arbitrary query text as a variant.
 function supportedMediaVariant(variant: string): boolean {
-  return variant.length == 0 || variant == "video-cover-v1" || /^video-block-v1-(0|[1-9][0-9]{0,15})$/.test(variant);
+  return variant.length == 0 || variant == "chat-thumb-v1-448" || variant == "video-cover-v1" || /^video-block-v1-(0|[1-9][0-9]{0,15})$/.test(variant);
 }
 
 /** Forget a failed resource without deleting a file that a mounted view may still use. */
@@ -507,6 +507,53 @@ export function clearLocalMedia(kind: string, conversation: string): number {
   // #endif
 }
 
+// #ifdef APP
+function reusableMediaEntry(key: string, resource: string): LocalMediaEntry | null {
+  const entry = index.find(key);
+  if (entry == null) return null;
+  // #ifdef APP-ANDROID
+  if (entry.thumbnailSource == "suspect") return null;
+  // A legacy avatar download may contain another user's image even if that user's entry is gone.
+  if (resource.startsWith("/api/user/avatar/") && entry.thumbnailSource != "isolated") return null;
+  // #endif
+  return entry;
+}
+
+// #ifdef APP-HARMONY
+/** Only consider the most recently stored screen images of the selected chat.
+ * Count ready images towards the limit too, so revisiting never walks older pages. */
+export function recentChatImageRequests(conversation: string, width: number, limit: number): string[] {
+  const requests: string[] = [];
+  if (!indexLoaded || !indexAvailable || !indexWritable || conversation.length == 0) return requests;
+  const scope = accountScope();
+  if (scope.length == 0) return requests;
+  const prefix = scope + "\n";
+  const suffix = "?w=" + width;
+  const use = "image|" + conversation;
+  for (let i = index.entries.length - 1; i >= 0 && requests.length < limit; i--) {
+    const entry = index.entries[i];
+    if (!entry.key.startsWith(prefix) || !entry.key.endsWith(suffix) || !entry.uses.includes(use)) continue;
+    const resource = entry.key.substring(prefix.length);
+    if (resource.startsWith("/api/f/s3/") && !unavailablePaths.has(entry.path)) requests.push(resource);
+  }
+  return requests;
+}
+// #endif
+
+/** Row admission must not open the index, stat files or write new conversation references. */
+export function peekLocalChatImage(url: string, conversation: string, variant: string = ""): string {
+  if (!indexLoaded || !indexAvailable || conversation.length == 0 || !supportedMediaVariant(variant)) return "";
+  const resource = localMediaResourceKey(url, getApiBaseUrl());
+  if (resource.length == 0) return "";
+  const scope = accountScope();
+  if (scope.length == 0) return "";
+  const entry = reusableMediaEntry(`${scope}\n${resource}${variant.length > 0 ? "\n" + variant : ""}`, resource);
+  if (entry == null || unavailablePaths.has(entry.path) || !entry.uses.includes(`image|${conversation}`)) return "";
+  hits++; scheduleReport();
+  return entry.path;
+}
+// #endif
+
 /** A cache-only lookup lets streaming players reuse completed files without triggering a download. */
 export async function lookupLocalMediaFile(url: string, kind: string, conversation: string, variant: string = ""): Promise<string> {
   // #ifdef APP
@@ -521,13 +568,8 @@ export async function lookupLocalMediaFile(url: string, kind: string, conversati
   const version = invalidationVersions.get(key) ?? 0;
   loadIndex();
   if (!indexAvailable) return "";
-  const entry = index.find(key);
+  const entry = reusableMediaEntry(key, resource);
   if (entry == null) return "";
-  // #ifdef APP-ANDROID
-  if (entry.thumbnailSource == "suspect") return "";
-  // A legacy avatar download may contain another user's image even if that user's entry is gone.
-  if (resource.startsWith("/api/user/avatar/") && entry.thumbnailSource != "isolated") return "";
-  // #endif
   if (await fileSize(entry.path) <= 0) { unavailablePaths.add(entry.path); return ""; }
   unavailablePaths.delete(entry.path);
   if (scope != accountScope() || stamp != getImSessionStamp() || (invalidationVersions.get(key) ?? 0) != version) return "";
@@ -585,7 +627,7 @@ export async function resolveLocalMediaFile(url: string, kind: string, conversat
     const size = await fileSize(source);
     if (scope != accountScope() || stamp != getImSessionStamp() || (invalidationVersions.get(key) ?? 0) != version) return "";
     if (size <= 0) return source;
-    const extension = variant == "video-cover-v1" ? "jpg" : (variant.startsWith("video-block-v1-") ? "blk" : safeExtension(resource));
+    const extension = variant == "chat-thumb-v1-448" ? safeExtension(source) : variant == "video-cover-v1" ? "jpg" : (variant.startsWith("video-block-v1-") ? "blk" : safeExtension(resource));
     let name = `${OWNED_PREFIX}${Date.now()}-${serial++}.${extension}`;
     while (occupiedNames.has(name)) name = `${OWNED_PREFIX}${Date.now()}-${serial++}.${extension}`;
     occupiedNames.add(name);

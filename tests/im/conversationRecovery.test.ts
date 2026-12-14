@@ -26,7 +26,11 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY", "H5"])("keeps a resolved avata
   const code = transformSync(extract("readConvRow", false, utsForPlatform(source, platform)), { loader: "ts" }).code;
   const read = new Function(...Object.keys(scope), code + "return readConvRow;")(...Object.values(scope));
   const peerAvatar = "/api/f/s3/pic.jpg";
-  expect(read({ peerAvatar }, true).avatarDisplay).toBe(platform === "H5" ? peerAvatar + "?w=192" : "");
+  expect(read({ peerAvatar }, true)).toMatchObject({
+    avatarUrl: peerAvatar, avatarDisplay: platform === "H5" ? peerAvatar + "?w=192" : "",
+  });
+  expect(read({ peerAvatar: "", avatar: peerAvatar }, false).avatarUrl).toBe(peerAvatar);
+  expect(read({ convType: 2, peerAvatar, avatar: "" }, false).avatarUrl).toBe("");
   resolvedIconCache.set(peerAvatar, "resolved");
   expect(read({ peerAvatar }, true).avatarDisplay).toBe("resolved");
   expect(read({ peerAvatar: "" }, true).avatarDisplay).toBe("");

@@ -516,6 +516,10 @@
   const samplePullChatReuse = createImWorkSampler("/pages/tab-shell/tab-shell", "pull_chat_reuse");
   let pullChatOptions: UTSJSONObject | null = null;
   let pullChatShown = false;
+  // v-if 已开启时组件 ref 仍可能未就绪，保留这段时间内最后一帧和松手意图。
+  let pullChatReady = false;
+  let pullFrameDistance = 0;
+  let pullCommitPending = false;
   let stageAnimating = false;
   let pullGestureActive = false;
   let closeGestureActive = false;
@@ -806,7 +810,7 @@
   }
 
   function showPreparedChat(): void {
-    if (pullChatShown) return;
+    if (!pullChatReady || pullChatShown) return;
     const proxy = pullChatRef.value as ComponentPublicInstance | null;
     if (proxy == null) return;
     proxy.$callMethod("onPageShow");
@@ -919,6 +923,8 @@
   }
 
   function unloadPreparedChat(): void {
+    pullChatReady = false;
+    pullCommitPending = false;
     if (pullChatInitTimer != 0) clearTimeout(pullChatInitTimer);
     if (pullChatLayoutTimer != 0) clearTimeout(pullChatLayoutTimer);
     pullChatInitTimer = 0;
@@ -934,18 +940,23 @@
     pullChatShown = false;
   }
 
-  function releasePausedPullChat(): void {
-    if (!chatWarmupBlocked.value || !pullChatPrepared.value || pullChatActive.value ||
-        stageAnimating || pullGestureActive || closeGestureActive) return;
+  function discardPreparedChat(): void {
     unloadPreparedChat();
     pullChatPrepared.value = false;
     pullChatOptions = null;
     stageChatEl = null;
   }
 
+  function releasePausedPullChat(): void {
+    if (!chatWarmupBlocked.value || !pullChatPrepared.value || pullChatActive.value ||
+        stageAnimating || pullGestureActive || closeGestureActive) return;
+    discardPreparedChat();
+  }
+
   watch((): boolean => chatWarmupBlocked.value, (): void => { releasePausedPullChat(); });
 
   function resetPullStage(animated: boolean): void {
+    pullCommitPending = false;
     clearStageAnimationTimer();
     stageAnimating = animated;
     setStageTransition(animated ? STAGE_DURATION_MS : 0);
@@ -1060,76 +1071,6 @@
       finishHarmonyStageCommit();
       // #endif
     }, PULL_COMMIT_DURATION_MS);
-  }
-
-  function handlePullGestureStart(): void {
-    if (pullChatActive.value || stageAnimating || activeIndex.value != 0) return;
-    if (!pullChatPrepared.value) {
-      pullGestureActive = pullChatUrl.length > 0;
-      pullReachedTrigger = false;
-      return;
-    }
-    // #ifdef APP-ANDROID
-    if (pullChatLayoutPending && pullChatLayoutTimer == 0) {
-      pullChatLayoutPending = false;
-      disableAndroidOverScroll("im-chat-body");
-      setAndroidScrollInteractionEnabled("im-chat-body", false);
-    }
-    // #endif
-    invalidateShellHome();
-    clearStageAnimationTimer();
-    resolveStageNodes();
-    // #ifdef APP-HARMONY
-    // 返回消息页后，下一次下拉从首帧就恢复背层会话生命周期，给鸿蒙原生视图提前
-    // 完成重绘；不能等越过阈值才 onShow，否则前半段会先露出 stage 的灰色底层。
-    showPreparedChat();
-    // #endif
-    pullGestureActive = true;
-    pullArmed = false;
-    pullReachedTrigger = false;
-    pullHintReached.value = false;
-    pullHapticFired = false;
-    setStageTransition(0);
-  }
-
-  function handlePullGestureMove(distance: number): void {
-    if (!pullGestureActive || stageAnimating) return;
-    if (!pullChatPrepared.value) {
-      if (distance >= PULL_TRIGGER_PX) pullReachedTrigger = true;
-      return;
-    }
-    applyPullFrame(distance);
-  }
-
-  function handlePullGestureEnd(distance: number, velocity: number): void {
-    if (!pullGestureActive || stageAnimating) return;
-    // 一次手势中如果已经越过正式阈值，随后又主动退回阈值内，松手应视为取消。
-    // 快速提交只保留给从未越过正式阈值的短促下拉。
-    const retreatedBelowTrigger = pullReachedTrigger && distance < PULL_TRIGGER_PX;
-    const shouldCommit = !retreatedBelowTrigger && (
-      distance >= PULL_TRIGGER_PX ||
-      (distance >= PULL_FAST_MIN_PX && velocity >= PULL_FAST_VELOCITY)
-    );
-    if (!pullChatPrepared.value) {
-      pullGestureActive = false;
-      if (shouldCommit) uni.navigateTo({ url: pullChatUrl.replace(/&pullEntry=1$/, "") });
-      return;
-    }
-    if (shouldCommit) {
-      firePullHaptic();
-      commitPullStage();
-    } else {
-      resetPullStage(true);
-    }
-  }
-
-  function handlePullGestureCancel(): void {
-    if (!pullGestureActive || stageAnimating) return;
-    if (!pullChatPrepared.value) {
-      pullGestureActive = false;
-      return;
-    }
-    resetPullStage(true);
   }
 
   function handleChatSwipeStart(): void {
@@ -1644,6 +1585,10 @@
 
   function initPreparedChat(key: number, attempt: number): void {
     if (!isPreparedChatCurrent(key)) return;
+    if (chatWarmupBlocked.value && !pullGestureActive) {
+      releasePausedPullChat();
+      return;
+    }
     const proxy = pullChatRef.value as ComponentPublicInstance | null;
     const options = pullChatOptions;
     if (proxy == null || options == null) {
@@ -1652,12 +1597,35 @@
           pullChatInitTimer = 0;
           initPreparedChat(key, attempt + 1);
         }, 16);
+      } else {
+        // 原生组件挂载失败时不能把下一次手势卡在等待状态。
+        const openPage = pullCommitPending && props.visible && !isAppInBackground();
+        if (pullGestureActive) resetPullStage(false);
+        if (pullChatPrepared.value) discardPreparedChat();
+        if (openPage) uni.navigateTo({ url: pullChatUrl.replace(/&pullEntry=1$/, "") });
       }
       return;
     }
     proxy.$callMethod("initFromOptions", options);
     proxy.$callMethod("onPageReady");
     pullChatShown = false;
+    pullChatReady = true;
+    if (pullGestureActive && !stageAnimating) {
+      if (!props.visible || isAppInBackground() || activeIndex.value != 0) {
+        resetPullStage(false);
+        return;
+      }
+      // 首帧可能先于背层节点到达。即使手指停住，也要同步缩放及显示生命周期。
+      setStageTransition(0);
+      // #ifdef APP-HARMONY
+      showPreparedChat();
+      // #endif
+      applyPullFrame(pullFrameDistance);
+      if (pullCommitPending) {
+        pullCommitPending = false;
+        commitPullStage();
+      }
+    }
     nextTick((): void => {
       if (!isPreparedChatCurrent(key) || !props.visible || isAppInBackground() || pullChatActive.value || pullGestureActive || stageAnimating) return;
       resetPullStage(false);
@@ -1678,6 +1646,20 @@
     // #endif
   }
 
+  function mountPullChat(url: string): void {
+    samplePullChatPrepare(pullChatPrepared.value ? "replace" : "create", 0, pullChatKey.value + 1, 0);
+    if (pullChatPrepared.value) unloadPreparedChat();
+    pullChatUrl = url;
+    pullChatOptions = makePullChatOptions(url);
+    pullChatActive.value = false;
+    pullChatShown = false;
+    pullChatKey.value = pullChatKey.value + 1;
+    pullChatPrepared.value = true;
+    stageChatEl = null;
+    const key = pullChatKey.value;
+    nextTick((): void => { initPreparedChat(key, 0); });
+  }
+
   function preparePullChat(url: string): void {
     if (url.length == 0) return;
     if (chatWarmupBlocked.value) {
@@ -1691,17 +1673,64 @@
     // 当前会话正在展开或已经展示时，不允许接口晚回包重建背层组件。
     // 目标配置变化留到回到伙伴页后再应用，避免 active 被重置导致瞬间闪回列表。
     if (stageAnimating || pullGestureActive || pullChatActive.value || closeGestureActive) return;
-    samplePullChatPrepare(pullChatPrepared.value ? "replace" : "create", 0, pullChatKey.value + 1, 0);
-    if (pullChatPrepared.value) unloadPreparedChat();
-    pullChatUrl = url;
-    pullChatOptions = makePullChatOptions(url);
-    pullChatActive.value = false;
-    pullChatShown = false;
-    pullChatKey.value = pullChatKey.value + 1;
-    pullChatPrepared.value = true;
-    stageChatEl = null;
-    const key = pullChatKey.value;
-    nextTick((): void => { initPreparedChat(key, 0); });
+    mountPullChat(url);
+  }
+
+  function handlePullGestureStart(): void {
+    if (pullChatActive.value || stageAnimating || pullGestureActive || activeIndex.value != 0 || pullChatUrl.length == 0) return;
+    // 保护期间只响应真实下拉，不恢复自动预热。取消或收起后仍由 releasePausedPullChat 释放。
+    if (!pullChatPrepared.value) mountPullChat(pullChatUrl);
+    pullFrameDistance = 0;
+    // #ifdef APP-ANDROID
+    if (pullChatLayoutPending && pullChatLayoutTimer == 0) {
+      pullChatLayoutPending = false;
+      disableAndroidOverScroll("im-chat-body");
+      setAndroidScrollInteractionEnabled("im-chat-body", false);
+    }
+    // #endif
+    invalidateShellHome();
+    clearStageAnimationTimer();
+    resolveStageNodes();
+    // #ifdef APP-HARMONY
+    // 返回消息页后，下一次下拉从首帧就恢复背层会话生命周期，给鸿蒙原生视图提前
+    // 完成重绘；不能等越过阈值才 onShow，否则前半段会先露出 stage 的灰色底层。
+    showPreparedChat();
+    // #endif
+    pullGestureActive = true;
+    pullArmed = false;
+    pullReachedTrigger = false;
+    pullHintReached.value = false;
+    pullHapticFired = false;
+    setStageTransition(0);
+  }
+
+  function handlePullGestureMove(distance: number): void {
+    if (!pullGestureActive || stageAnimating || pullCommitPending) return;
+    pullFrameDistance = distance;
+    applyPullFrame(distance);
+  }
+
+  function handlePullGestureEnd(distance: number, velocity: number): void {
+    if (!pullGestureActive || stageAnimating || pullCommitPending) return;
+    // 一次手势中如果已经越过正式阈值，随后又主动退回阈值内，松手应视为取消。
+    // 快速提交只保留给从未越过正式阈值的短促下拉。
+    const retreatedBelowTrigger = pullReachedTrigger && distance < PULL_TRIGGER_PX;
+    const shouldCommit = !retreatedBelowTrigger && (
+      distance >= PULL_TRIGGER_PX ||
+      (distance >= PULL_FAST_MIN_PX && velocity >= PULL_FAST_VELOCITY)
+    );
+    if (shouldCommit) {
+      firePullHaptic();
+      if (pullChatReady) commitPullStage();
+      else pullCommitPending = true;
+    } else {
+      resetPullStage(true);
+    }
+  }
+
+  function handlePullGestureCancel(): void {
+    if (!pullGestureActive || stageAnimating) return;
+    resetPullStage(true);
   }
 
   function canRecoverPullChat(): boolean {
@@ -1809,6 +1838,7 @@
   }
 
   function hideContent(): void {
+    if (pullGestureActive && !stageAnimating && !pullChatActive.value) resetPullStage(false);
     if (pullChatRecoveryTimer != 0) clearTimeout(pullChatRecoveryTimer);
     pullChatRecoveryTimer = 0;
     contentVisibilityRevision += 1;

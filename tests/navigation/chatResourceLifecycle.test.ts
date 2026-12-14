@@ -193,7 +193,7 @@ it("reuses the prepared chat when the message list returns to the same target", 
     const stageAnimating = false, pullGestureActive = false, closeGestureActive = false;
     const pullChatPrepared = { value: false }, pullChatActive = { value: false }, pullChatKey = { value: 0 };
     ${body(messageList, "buildAgentChatUrl")}
-    ${["chatUrlParam", "makePullChatOptions", "preparePullChat"].map((name) => body(tabs, name)).join("\n")}
+    ${["chatUrlParam", "makePullChatOptions", "mountPullChat", "preparePullChat"].map((name) => body(tabs, name)).join("\n")}
     preparePullChat(buildAgentChatUrl(10, "same-chat", 1, "Agent", "20"));
     preparePullChat(buildAgentChatUrl(10, "same-chat", 1, "Agent", "20"));
     preparePullChat(buildAgentChatUrl(10, "another-chat", 1, "Agent", "20"));
@@ -210,42 +210,80 @@ it("reuses the prepared chat when the message list returns to the same target", 
   expect(unload).toHaveBeenCalledTimes(1);
 });
 
-it("releases a hidden pull chat after degradation and cold-opens only after a confirmed pull", () => {
-  const navigateTo = vi.fn();
-  const unload = vi.fn();
-  const initialize = vi.fn();
-  const chatWarmupBlocked = { value: true };
-  const stage = execute(`
-    let pullChatUrl = "", pullChatOptions = null, stageChatEl = null;
-    let stageAnimating = false, pullGestureActive = false, closeGestureActive = false, pullReachedTrigger = false;
-    const pullChatPrepared = { value: true }, pullChatActive = { value: false }, activeIndex = { value: 0 };
-    const PULL_TRIGGER_PX = 182, PULL_FAST_MIN_PX = 142, PULL_FAST_VELOCITY = 900;
-    ${["releasePausedPullChat", "preparePullChat", "handlePullGestureStart", "handlePullGestureMove", "handlePullGestureEnd", "handlePullGestureCancel"]
-      .map((name) => body(forPlatform(tabs, "APP-ANDROID"), name)).join("\n")}
-    return { releasePausedPullChat, preparePullChat, handlePullGestureStart, handlePullGestureMove,
-      handlePullGestureEnd, handlePullGestureCancel, pullChatActive };
-  `, {
-    uni: { navigateTo }, unloadPreparedChat: unload, initPreparedChat: initialize, chatWarmupBlocked,
-  });
-  stage.pullChatActive.value = true;
-  stage.releasePausedPullChat();
-  expect(unload).not.toHaveBeenCalled();
-  stage.pullChatActive.value = false;
-  stage.releasePausedPullChat();
-  stage.preparePullChat("/pages/message/chat?convId=42&pullEntry=1");
-  expect(unload).toHaveBeenCalledTimes(1);
-  expect(initialize).not.toHaveBeenCalled();
-  stage.handlePullGestureStart();
-  stage.handlePullGestureMove(210);
-  stage.handlePullGestureEnd(155, 1600);
-  stage.handlePullGestureStart();
-  stage.handlePullGestureCancel();
-  expect(navigateTo).not.toHaveBeenCalled();
-  chatWarmupBlocked.value = false;
-  stage.handlePullGestureStart();
-  stage.handlePullGestureEnd(200, 1000);
-  expect(navigateTo).toHaveBeenCalledExactlyOnceWith({ url: "/pages/message/chat?convId=42" });
-});
+it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])(
+  "tracks a real pull while warmup stays blocked, including a release before mount on %s", (platform) => {
+    vi.useFakeTimers();
+    const ticks: Array<() => void> = [];
+    const flush = () => ticks.splice(0).forEach((fn) => fn());
+    const call = vi.fn();
+    const commit = vi.fn();
+    const paint = vi.fn();
+    const blocked = { value: true };
+    const source = forPlatform(tabs, platform);
+    const methods = ["discardPreparedChat", "releasePausedPullChat", "preparePullChat", "mountPullChat",
+      "isPreparedChatCurrent", "initPreparedChat", "showPreparedChat", "handlePullGestureStart",
+      "handlePullGestureMove", "applyPullFrame", "handlePullGestureEnd", "handlePullGestureCancel"];
+    const stage = execute(`
+      let pullChatUrl = "", pullChatOptions = null, stageChatEl = null, pullChatShown = false;
+      let pullChatReady = false, pullFrameDistance = 0, pullCommitPending = false;
+      let pullChatLayoutPending = false, pullChatLayoutTimer = 0, pullChatInitTimer = 0;
+      let stageAnimating = false, pullGestureActive = false, closeGestureActive = false;
+      let pullArmed = false, pullReachedTrigger = false, pullHapticFired = false;
+      const contentMounted = true, pullChatKey = { value: 0 }, pullHintReached = { value: false };
+      const pullChatPrepared = { value: true }, pullChatActive = { value: false }, activeIndex = { value: 0 };
+      const pullChatRef = { value: null }, PULL_TRIGGER_PX = 182, PULL_FAST_MIN_PX = 142, PULL_FAST_VELOCITY = 900;
+      const stageShellEl = { style: { setProperty: (_, value) => paint(value) } };
+      const stageShellFadeEl = null, stageScrimEl = null, stagePullHintEl = null, stageTabBarEl = null;
+      function resetPullStage() {
+        pullGestureActive = false;
+        pullCommitPending = false;
+        releasePausedPullChat();
+      }
+      function unloadPreparedChat() { pullChatReady = false; pullChatRef.value = null; }
+      ${methods.map((name) => body(source, name)).join("\n")}
+      return { releasePausedPullChat, preparePullChat, pullChatActive, start: handlePullGestureStart, move: handlePullGestureMove,
+        end: handlePullGestureEnd, cancel: handlePullGestureCancel, pullChatRef, pullChatPrepared };
+    `, {
+      props: { visible: true }, showCommercialTabs: { value: true }, isAppInBackground: () => false,
+      nextTick: (fn: () => void) => ticks.push(fn), chatWarmupBlocked: blocked,
+      makePullChatOptions: () => ({ convId: "42" }), samplePullChatPrepare() {},
+      invalidateShellHome() {}, clearStageAnimationTimer() {}, resolveStageNodes() {}, setStageTransition() {},
+      firePullHaptic() {}, commitPullStage: commit, paint,
+      applyHarmonyPullFrame: (distance: number) => paint(`translateY(${distance}px)`),
+    });
+    stage.pullChatActive.value = true;
+    stage.releasePausedPullChat();
+    expect(stage.pullChatPrepared.value).toBe(true);
+    stage.pullChatActive.value = false;
+    stage.releasePausedPullChat();
+    stage.preparePullChat("/pages/message/chat?convId=42&pullEntry=1");
+    expect(stage.pullChatPrepared.value).toBe(false);
+    stage.start();
+    stage.move(70);
+    expect(paint).toHaveBeenLastCalledWith("translateY(70px)");
+    stage.cancel();
+    expect(stage.pullChatPrepared.value).toBe(false);
+
+    stage.start();
+    stage.move(210);
+    stage.end(155, 1600);
+    expect(stage.pullChatPrepared.value).toBe(false);
+    expect(commit).not.toHaveBeenCalled();
+
+    // 上一次取消的 nextTick 和新手势一起到达，仅初始化新实例。
+    stage.start();
+    stage.move(210);
+    stage.end(210, 0);
+    flush();
+    expect(commit).not.toHaveBeenCalled();
+    stage.pullChatRef.value = { $callMethod: call };
+    vi.advanceTimersByTime(16);
+    expect(call.mock.calls.map(([method]) => method)).toEqual(["initFromOptions", "onPageReady", "onPageShow"]);
+    expect(paint).toHaveBeenLastCalledWith("translateY(210px)");
+    expect(commit).toHaveBeenCalledOnce();
+    expect(blocked.value).toBe(true);
+  },
+);
 
 it("keeps message scans out of repeated chat scroll position probes", () => {
   const probe = body(timeline, "checkJumpLatest");

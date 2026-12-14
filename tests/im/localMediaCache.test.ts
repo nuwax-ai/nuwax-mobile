@@ -111,7 +111,7 @@ function recoveryHarness(initialIndex: string | null, initialFiles: Record<strin
     copyFile: ({ srcPath, destPath, success }: any) => { files.set(destPath, files.get(srcPath)!); success({}); },
     unlink: ({ filePath }: any) => files.delete(filePath),
   };
-  const open = () => loadUtsClass("utils/im/localMediaCache.uts", "({ resolveLocalMediaFile, peekLocalChatImage, lookupLocalMediaFile, invalidateLocalMediaFile, getLocalMediaSummary, clearLocalMedia })", {
+  const open = () => loadUtsClass("utils/im/localMediaCache.uts", "({ recentChatImageRequests: typeof recentChatImageRequests == 'function' ? recentChatImageRequests : null, resolveLocalMediaFile, peekLocalChatImage, lookupLocalMediaFile, invalidateLocalMediaFile, getLocalMediaSummary, clearLocalMedia })", {
     uni: { env: { USER_DATA_PATH: "/data" }, getFileSystemManager: () => fs },
     getApiBaseUrl: () => "https://app.test", getImSessionStamp: getSessionStamp,
     getCachedMyInfo: () => ({ userId: "alice" }), recordDiagnosticMeasurements: vi.fn(),
@@ -653,7 +653,11 @@ it("keeps the bounded Harmony copy separate across restart and clears both with 
   const thumb = await api.resolveLocalMediaFile(url, "image", "chat", async () => "/tmp/limited.png", "chat-thumb-v1-448");
   const next = h.open();
   expect(next.peekLocalChatImage(url, "chat", "chat-thumb-v1-448")).toBe("");
+  expect(next.recentChatImageRequests("chat", 448, 3)).toEqual([]);
   expect(next.getLocalMediaSummary().totalBytes).toBe(13579);
+  expect(next.recentChatImageRequests("chat", 448, 3)).toEqual([url]);
+  expect(next.recentChatImageRequests("other", 448, 3)).toEqual([]);
+  expect(next.recentChatImageRequests("chat", 192, 3)).toEqual([]);
   expect(thumb).not.toBe(source);
   expect(next.peekLocalChatImage(url + "&ak=renewed", "chat", "chat-thumb-v1-448")).toBe(thumb);
   expect(next.peekLocalChatImage(url, "chat")).toBe(source);

@@ -7,7 +7,7 @@ import { loadUtsClass as loadRuntimeClass } from "./runtimeHarness";
 
 function loadUtsClass(path: string, name: string, scope: Record<string, unknown>, platform?: string) {
   return loadRuntimeClass(path, name, {
-    getImSessionStamp: () => "session", getApiBaseUrl: () => "", localMediaResourceKey,
+    getImSessionStamp: () => "session", getApiBaseUrl: () => "", localMediaResourceKey, CHAT_THUMBNAIL_VARIANT: "chat-thumb-v1-448",
     peekLocalChatImage: () => "", lookupLocalMediaFile: async () => "", isRemoteSvgUrl: () => false,
     isAuthProtectedFileUrl: (url: string) => url.startsWith("/api/f/"),
     resolveCachedDisplayImageUrl: async () => "",
@@ -799,18 +799,25 @@ it("reopens a bounded Harmony image from disk before the queue without mounting 
   const temp = "unifile://usr/nuwax-im-thumb-123.png";
   const bounded = "unifile://usr/nuwax-media/bounded.png";
   const release = vi.fn();
-  const decode = vi.fn(async () => temp);
+  const decode = vi.fn(async (_path: string, _width: number) => temp);
   let stored = "";
-  const Media = loadUtsClass("pages/message/components/chat-view-runtime/chat-media.uts", "ChatMedia", {
-    ref, imageWidthVariant, IMAGE_AVATAR_WIDTH, IMAGE_CHAT_WIDTH, ChatAudioPlayback: class {}, chatVideoFullscreen: ref(false),
-    createImWorkSampler: () => () => {}, ChatThumbnailCache, prepareChatImageThumbnail: decode, releaseChatImageThumbnail: release,
-    peekLocalChatImage: (url: string, conversation: string, variant: string) =>
-      url === original + "?w=448" && conversation === "conv" ? (variant === "chat-thumb-v1-448" ? stored : source) : "",
-    resolveLocalMediaFile: async (_url: string, _kind: string, _conv: string, create: () => Promise<string>, variant: string) => {
-      expect(variant).toBe("chat-thumb-v1-448");
+  const pressure = ref(false);
+  const peekLocalChatImage = (url: string, conversation: string, variant: string) =>
+    url === original + "?w=448" && conversation === "conv" ? (variant === "chat-thumb-v1-448" ? stored : source) : "";
+  const adapter = loadRuntimeClass("utils/im/chatImageThumbnail.uts", "({ warmHarmonyChatImages, resolveHarmonyChatThumbnail })", {
+    IMAGE_CHAT_WIDTH, chatForegroundPressure: pressure, peekLocalChatImage,
+    recentChatImageRequests: () => [original + "?w=448", "/api/f/s3/missing.jpg?w=448"],
+    isAuthProtectedFileUrl: () => false, deleteImageThumbnail: release,
+    buildImageThumbnail: (path: string, width: number, done: (url: string) => void) => { decode(path, width).then(done); },
+    resolveLocalMediaFile: async (_url: string, kind: string, conv: string, create: () => Promise<string>, variant: string) => {
+      expect([kind, conv, variant]).toEqual(["image", "conv", "chat-thumb-v1-448"]);
       expect(await create()).toBe(temp);
       return stored = bounded;
     },
+  }, "APP-HARMONY");
+  const Media = loadUtsClass("pages/message/components/chat-view-runtime/chat-media.uts", "ChatMedia", {
+    ref, imageWidthVariant, IMAGE_AVATAR_WIDTH, IMAGE_CHAT_WIDTH, ChatAudioPlayback: class {}, chatVideoFullscreen: ref(false),
+    createImWorkSampler: () => () => {}, ChatThumbnailCache, peekLocalChatImage, ...adapter,
   }, "APP-HARMONY");
   const view = { session: { convId: ref("conv"), isChatCurrent: () => true },
     timeline: { chatRenderProtected: ref(false), chatScrolling: ref(false), historyDiagnostics: { listInstance: "test" } } };
@@ -818,8 +825,14 @@ it("reopens a bounded Harmony image from disk before the queue without mounting 
   const initial = new Media(view);
   initial.restoreCachedChatWindowRow(row);
   expect(row.imageThumbnailUrl).toBe("");
-  expect(await initial.prepareHarmonyThumbnail(original, source, 448)).toBe(bounded);
-  expect(release).toHaveBeenCalledExactlyOnceWith(temp);
+  pressure.value = true;
+  adapter.warmHarmonyChatImages("conv");
+  expect(decode).not.toHaveBeenCalled();
+  pressure.value = false;
+  expect(adapter.warmHarmonyChatImages("conv")).toBeUndefined();
+  await vi.waitFor(() => expect(release).toHaveBeenCalledExactlyOnceWith(temp));
+  expect(decode).toHaveBeenCalledWith(source, 448);
+  adapter.warmHarmonyChatImages("conv");
   const next = new Media(view);
   view.timeline.chatScrolling.value = true;
   next.restoreCachedChatWindowRow(row);

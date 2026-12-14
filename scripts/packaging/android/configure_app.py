@@ -56,7 +56,6 @@ TRUST_USER_CA = (os.environ.get("NUWAX_ANDROID_TRUST_USER_CA") or "auto").strip(
 ANDROID_SIGNING_MODE = os.environ.get("ANDROID_SIGNING_MODE", "debug").strip().lower()
 if ANDROID_SIGNING_MODE not in {"debug", "release"}:
     raise SystemExit("✗ ANDROID_SIGNING_MODE 仅支持 debug|release")
-# 本机若未装 platforms;android-36 / build-tools;35，可降到已安装的 34（官方示例默认常为 36）
 # 官方示例默认 compileSdk 36；本机需已装 platforms;android-36
 COMPILE_SDK = int(os.environ.get("ANDROID_COMPILE_SDK", "36"))
 TARGET_SDK = int(os.environ.get("ANDROID_TARGET_SDK", str(COMPILE_SDK)))
@@ -92,8 +91,6 @@ OPTIONAL_REMOTE_DEPS = [
     r"implementation\s+'com\.tencent\.map:[^']+'\s*\n",
     r"implementation\s+'com\.tencent\.map\.geolocation:[^']+'\s*\n",
     r"implementation\s+'com\.amap\.api:[^']+'\s*\n",
-    # media3 1.8 要求 compileSdk>=35；本机若仅有 platform 34，去掉以免卡死
-    r'implementation\s+"androidx\.media3:media3-[^"]+"\s*\n',
     # 支付插件自带 wechat-sdk aar，去掉远程同名依赖防 Duplicate class
     r'implementation\s+"com\.tencent\.mm\.opensdk:wechat-sdk-android:[^"]+"\s*\n',
 ]
@@ -157,17 +154,23 @@ def configure_settings() -> None:
     print(f"✓ settings.gradle 精简 + UTS 模块 {sorted(keep - {'app', 'uniappx'})}")
 
 
-def strip_optional_remote_deps(gradle_path: Path) -> None:
-    """去掉个推/地图等非配网必需且易因 Maven 失败的依赖。"""
+def configure_remote_deps(gradle_path: Path) -> None:
+    """清理可选依赖，并保证视频播放器依赖可用。"""
     if not gradle_path.is_file():
         return
     text = gradle_path.read_text()
     original = text
     for pat in OPTIONAL_REMOTE_DEPS:
         text = re.sub(pat, "", text)
+    # 旧脚本曾从复用的 5.34 宿主删除播放器。按该版官方示例补齐，其他版本沿用 SDK 声明。
+    if PROJ.resolve().parent.name.endswith("-5.34"):
+        for artifact in ("media3-exoplayer", "media3-exoplayer-hls"):
+            coordinate = f"androidx.media3:{artifact}:"
+            if coordinate not in text:
+                text = text.replace("dependencies {", f'dependencies {{\n    implementation "{coordinate}1.8.0"', 1)
     if text != original:
         gradle_path.write_text(text)
-        print(f"✓ 去掉可选远程依赖: {gradle_path.relative_to(PROJ)}")
+        print(f"✓ 配置远程依赖: {gradle_path.relative_to(PROJ)}")
 
 
 def confine_leakcanary_to_debug(gradle_path: Path) -> None:
@@ -1024,7 +1027,7 @@ def main() -> None:
     relocate_main_activity()
     strip_project_deps(PROJ / "app" / "build.gradle")
     strip_project_deps(PROJ / "uniappx" / "build.gradle")
-    strip_optional_remote_deps(PROJ / "app" / "build.gradle")
+    configure_remote_deps(PROJ / "app" / "build.gradle")
     # Release 闪退修复：LeakCanary 不得进非 debuggable 包
     confine_leakcanary_to_debug(PROJ / "app" / "build.gradle")
     confine_leakcanary_to_debug(PROJ / "uniappx" / "build.gradle")

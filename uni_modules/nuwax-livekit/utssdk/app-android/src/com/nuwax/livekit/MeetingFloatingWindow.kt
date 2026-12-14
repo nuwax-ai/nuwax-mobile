@@ -43,6 +43,23 @@ class MeetingFloatingWindow(private val bridge: MeetingRoomBridge) {
   @Volatile private var restoreRequested = false
   private val handler = Handler(Looper.getMainLooper())
   private val lifecycle = object : Application.ActivityLifecycleCallbacks {
+    // 显式保留 Android 10 新增回调的空实现。HBuilderX 调试 DEX 会将默认方法转发到
+    // 系统不存在的 ActivityLifecycleCallbacks$-CC，导致页面切换在 pre 回调中断。
+    override fun onActivityPreCreated(host: Activity, state: Bundle?) {}
+    override fun onActivityPostCreated(host: Activity, state: Bundle?) {}
+    override fun onActivityPreStarted(host: Activity) {}
+    override fun onActivityPostStarted(host: Activity) {}
+    override fun onActivityPreResumed(host: Activity) {}
+    override fun onActivityPostResumed(host: Activity) {}
+    override fun onActivityPrePaused(host: Activity) {}
+    override fun onActivityPostPaused(host: Activity) {}
+    override fun onActivityPreStopped(host: Activity) {}
+    override fun onActivityPostStopped(host: Activity) {}
+    override fun onActivityPreSaveInstanceState(host: Activity, state: Bundle) {}
+    override fun onActivityPostSaveInstanceState(host: Activity, state: Bundle) {}
+    override fun onActivityPreDestroyed(host: Activity) {}
+    override fun onActivityPostDestroyed(host: Activity) {}
+
     override fun onActivityPaused(host: Activity) {}
     override fun onActivityResumed(host: Activity) {
       foreground = true

@@ -99,7 +99,7 @@ it("女娲卡片只打开当前智能体最近的有效任务，忽略更新的�
 
 it("按已加载会话数续页，失败重试不跳项，重叠日志与会话从原末行后追加", async () => {
   const source = readFileSync("pages/task-center/task-center.uvue", "utf8");
-  const actions = source.slice(source.indexOf("async function loadRuns("), source.indexOf("async function reload("));
+  const actions = source.slice(source.indexOf("function updateRunSections("), source.indexOf("async function reload("));
   const code = transformSync(actions + "\n;loadRuns;", { loader: "ts" }).code;
   const first = { key: "conv:3", timestamp: 30, section: "Mobile.Message.today" };
   const next = { key: "conv:2", conversationId: 2, timestamp: 20 };
@@ -160,7 +160,7 @@ it("置顶的旧会话夹在首批时仍能按已加载数继续，预读项只�
 
 it("纯历史不显示标题，有今天的任务才在跨页切到历史时显示更早", async () => {
   const source = readFileSync("pages/task-center/task-center.uvue", "utf8");
-  const actions = source.slice(source.indexOf("async function loadRuns("), source.indexOf("async function reload("));
+  const actions = source.slice(source.indexOf("function updateRunSections("), source.indexOf("async function reload("));
   const code = transformSync(actions + "\n;loadRuns;", { loader: "ts" }).code;
   const runs = { value: [] as { section: string }[] };
   const history = { key: "conv:1", timestamp: 1 };

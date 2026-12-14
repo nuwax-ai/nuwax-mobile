@@ -1,0 +1,107 @@
+import {
+  apiAgentConversationUpdate, apiAgentConversationDelete, apiAgentConversationPin,
+  apiAgentConversationArchive, apiAgentConversationCollect, apiAgentConversationUnCollect,
+} from "@/servers/conversation";
+import { AgentConversationUpdateParams } from "@/types/interfaces/agent";
+import { SUCCESS_CODE } from "@/constants/codes.constants";
+import { apiResCode, apiResMessage } from "@/utils/apiResponse";
+import { captureDrawerTitleContext, publishDrawerTitleChange } from "@/utils/drawerTitleSync";
+import { getImSessionStamp } from "@/utils/im/imSessionScope";
+import { t as translateFn, emptyI18nParams } from "@/utils/i18n";
+import eventBus from "@/utils/eventBus";
+
+export const TASK_CONVERSATION_CHANGED = "task_conversation_changed";
+const pending = new Set<string>();
+function taskActionText(key: string): string {
+  return translateFn(key, emptyI18nParams(), "");
+}
+
+export function taskActionLabels(pinned: boolean, archived: boolean, collected: boolean): string[] {
+  return [
+    pinned ? taskActionText("Mobile.Conversation.unpin") : taskActionText("Mobile.Conversation.pin"),
+    archived ? taskActionText("Mobile.Conversation.unarchive") : taskActionText("Mobile.Conversation.archive"),
+    collected ? taskActionText("Mobile.Conversation.unfavorite") : taskActionText("Mobile.Conversation.favorite"),
+    taskActionText("Mobile.Components.HistoryConversationList.rename"),
+    taskActionText("Mobile.Components.HistoryConversationList.delete"),
+  ];
+}
+
+function notifyTaskAction(title: string): void {
+  uni.showToast({ title: title, icon: "none" });
+}
+
+// 抽屉与执行任务共用确认、校验和写入。只在服务端成功后通知当前账号的列表。
+export function chooseTaskAction(id: number, topic: string, pinned: boolean, archived: boolean, collected: boolean, action: number): void {
+  if (!(id > 0) || action < 0 || action > 4) return;
+  const context = captureDrawerTitleContext();
+  const key = context.session + ":" + id;
+  if (pending.has(key)) return;
+  const submit = async (title: string): Promise<void> => {
+    if (pending.has(key) || context.session != getImSessionStamp()) return;
+    if (action == 3 && (title.length == 0 || title.length > 50)) {
+      notifyTaskAction(title.length == 0 ? taskActionText("Mobile.Components.HistoryConversationList.renameTitleEmpty") : taskActionText("Mobile.Components.HistoryConversationList.renameTitleTooLong"));
+      return;
+    }
+    pending.add(key);
+    try {
+      let res: any | null = null;
+      let message = "";
+      const change: UTSJSONObject = { id: id };
+      if (action == 0) {
+        res = await apiAgentConversationPin(id, !pinned);
+        change["pinned"] = !pinned;
+        message = pinned ? taskActionText("Mobile.Conversation.unpinSuccess") : taskActionText("Mobile.Conversation.pinSuccess");
+      } else if (action == 1) {
+        res = await apiAgentConversationArchive(id, !archived);
+        change["archived"] = !archived;
+        message = archived ? taskActionText("Mobile.Conversation.unarchiveSuccess") : taskActionText("Mobile.Conversation.archiveSuccess");
+      } else if (action == 2) {
+        res = collected ? await apiAgentConversationUnCollect(id) : await apiAgentConversationCollect(id);
+        change["collected"] = !collected;
+        message = collected ? taskActionText("Mobile.Conversation.unfavoriteSuccess") : taskActionText("Mobile.Conversation.favoriteSuccess");
+      } else if (action == 3) {
+        const params = new AgentConversationUpdateParams();
+        params.id = id;
+        params.topic = title;
+        res = await apiAgentConversationUpdate(params);
+        change["topic"] = title;
+        message = taskActionText("Mobile.Components.HistoryConversationList.renameSuccess");
+      } else {
+        res = await apiAgentConversationDelete(id);
+        change["deleted"] = true;
+        message = taskActionText("Mobile.Components.HistoryConversationList.deleteSuccess");
+      }
+      if (context.session != getImSessionStamp()) return;
+      if (apiResCode(res) != SUCCESS_CODE) {
+        const reason = apiResMessage(res);
+        notifyTaskAction(reason.length > 0 ? reason : taskActionText("Mobile.Common.operationFailed"));
+        return;
+      }
+      if (action == 3) publishDrawerTitleChange("conversation", id, title, "", context);
+      eventBus.emit(TASK_CONVERSATION_CHANGED, change);
+      notifyTaskAction(message);
+    } catch (_error) {
+      if (context.session == getImSessionStamp()) notifyTaskAction(taskActionText("Mobile.Common.operationFailed"));
+    } finally {
+      pending.delete(key);
+    }
+  };
+  if (action == 0 || action == 2 || (action == 1 && archived)) {
+    submit("");
+    return;
+  }
+  const rename = action == 3;
+  const remove = action == 4;
+  uni.showModal({
+    title: rename ? taskActionText("Mobile.Components.HistoryConversationList.renameModalTitle") : (remove ? taskActionText("Mobile.Components.HistoryConversationList.deleteModalTitle") : taskActionText("Mobile.Conversation.archive")),
+    content: rename ? topic : (remove ? taskActionText("Mobile.Components.HistoryConversationList.deleteModalContent") : taskActionText("Mobile.Conversation.archiveConfirm")),
+    editable: rename,
+    placeholderText: rename ? taskActionText("Mobile.Components.HistoryConversationList.renamePlaceholder") : "",
+    cancelText: taskActionText("Mobile.Common.cancel"),
+    confirmText: taskActionText("Mobile.Common.confirm"),
+    confirmColor: remove ? "#ff4d4f" : "#5147ff",
+    success: (res) => {
+      if (res.confirm) submit(res.content != null ? res.content.trim() : "");
+    },
+  });
+}

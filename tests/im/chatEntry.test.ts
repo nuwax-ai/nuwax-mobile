@@ -37,6 +37,39 @@ it('opens cached chats at the latest message, then follows fresh sync', async ()
   f.finish(); await Promise.resolve();
   expect(f.bottom).toHaveBeenCalledTimes(2);
 });
+it('stops a pending sync jump after the user starts reading history, but still allows an explicit jump', async () => {
+  vi.useFakeTimers();
+  try {
+    const Timeline = loadUtsClass('pages/message/components/chat-view-runtime/chat-timeline.uts', 'ChatTimeline', {
+      ...chatTimelineImports, nextTick: (fn: () => void) => Promise.resolve().then(fn),
+      createListDiagnosticPerformance: () => ({}),
+    }, 'APP-ANDROID');
+    const timeline = new Timeline({ session: { isChatCurrent: () => true, isChatActive: () => true } });
+    timeline.listSettled.value = true;
+    timeline.silentSyncLatest = vi.fn(async () => {});
+    timeline.resetNewMsgTipForEntry = vi.fn();
+    timeline.putChatAnchorInWindow = vi.fn();
+    timeline.scheduleJumpLatestCheck = vi.fn();
+    const writes: string[] = [];
+    let anchor = '';
+    Object.defineProperty(timeline.scrollAnchor, 'value', {
+      get: () => anchor,
+      set: (value: string) => { anchor = value; if (value) writes.push(value); },
+    });
+    await timeline.settleAfterSync(true);
+    await vi.advanceTimersByTimeAsync(40);
+    timeline.entryFollowLatest = false;
+    await vi.advanceTimersByTimeAsync(150);
+    expect(writes).toEqual(['chat-bottom']);
+
+    timeline.scrollToBottom();
+    await vi.advanceTimersByTimeAsync(160);
+    expect(writes).toEqual(['chat-bottom', 'chat-bottom', 'chat-bottom']);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 it('opens uncached chats at the latest page', async () => {
   const f = fixture(null);
   await f.initHistory();

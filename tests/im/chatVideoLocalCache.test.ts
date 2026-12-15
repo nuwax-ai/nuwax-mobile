@@ -8,7 +8,9 @@ const ref = <T>(value: T) => ({ value });
 function setup(platform: string) {
   let stamp = "account-a";
   const downloadFile = vi.fn();
-  const progress = vi.fn();
+  const control = loadUtsClass("utils/chatVideoControl.uts",
+    "({ chatVideoCurrentRef, updateChatVideoProgress, finishAndroidVideoProgress })", { ref }, "APP-ANDROID");
+  const progress = vi.fn(control.updateChatVideoProgress);
   const address = vi.fn(async (_key: string, _url: string, _conv: string, cover: boolean) =>
     "http://127.0.0.1:43210/token/" + (cover ? "cover" : "play") + "/1");
   const play = vi.fn();
@@ -32,6 +34,7 @@ function setup(platform: string) {
     buildAuthProtectedFileHeaders: () => ({ Authorization: "Bearer secret" }), isAuthProtectedFileUrl: (url: string) => url.startsWith("/api/f/"),
     fetchAuthProtectedFileAkUrl: sign,
     isChatVideoPlaying: () => false, isVoipAudioOccupied: () => false, setChatVideoPlaying: vi.fn(), updateChatVideoProgress: progress,
+    finishAndroidVideoProgress: control.finishAndroidVideoProgress,
   }, platform);
   const timer = vi.fn((_fn: () => void, _delay: number) => 1);
   const media = new Media({
@@ -44,7 +47,7 @@ function setup(platform: string) {
   media.stopChatAudio = vi.fn();
   const row = Object.assign(new ImMsgRow(), { msgId: "v", videoUrl: "/api/f/s3/v.mp4", videoPlayUrl: "stream", videoSize: 1024 });
   Object.assign(media.view.timeline, { messages: ref([row]), chatRowIndices: new Map([[row.msgId, 0]]), setChatVideoPinned: vi.fn() });
-  return { media, row, lookup, resolve, sign, downloadFile, address, play, pause, seek, element, timer, progress, switchAccount: () => { stamp = "account-b"; } };
+  return { media, row, control, lookup, resolve, sign, downloadFile, address, play, pause, seek, element, timer, progress, switchAccount: () => { stamp = "account-b"; } };
 }
 
 it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("prepares multiple visible covers serially during pressure on %s", async (platform) => {
@@ -155,6 +158,19 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("does not strip an unknown pr
   media.resolveChatVideo = s.media.resolveChatVideo;
   expect(await media.resolveVideoCoverSource("/api/f/s3/video.mp4?sk=unknown")).toBe("");
   expect(media.resolveChatVideo).not.toHaveBeenCalled();
+});
+
+it("finishes the Android clock on ended without rounding up a manual pause or seeking", () => {
+  const s = setup("APP-ANDROID");
+  const clock = s.control.chatVideoCurrentRef("chatVideoPlayer-v");
+  s.media.handleVideoTimeUpdate("v", { detail: { currentTime: 11.85, duration: 12 } });
+  s.media.handleVideoPaused("v");
+  expect(clock.value).toBe(11.85);
+  s.media.handleVideoEnded("v");
+  expect(clock.value).toBe(12);
+  expect(s.seek).not.toHaveBeenCalled();
+  s.media.handleVideoTimeUpdate("v", { detail: { currentTime: 0.3, duration: 12 } });
+  expect(clock.value).toBe(0.3);
 });
 
 it("delivers one iOS tap when the native element appears after nextTick without waiting", async () => {

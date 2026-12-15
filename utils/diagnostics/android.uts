@@ -12,6 +12,8 @@ import {
 let collecting = false;
 let initialized = false;
 let pending: Promise<boolean> | null = null;
+type StartupEvent = { name: string; time: number };
+const startupEvents: StartupEvent[] = [];
 
 // 文件锁、队列屏障与磁盘访问都留在 IO 线程。采集状态和页面只在主线程更新。
 function diagnosticIO<T>(work: () => T, fallback: T): Promise<T> {
@@ -35,6 +37,23 @@ export function androidDiagnosticLogsReady(): boolean {
   return initialized;
 }
 
+// Android 的 async 函数体可能晚于紧随其后的生命周期回调执行，不能依赖 pending 已赋值。
+export function recordAndroidStartupEvent(name: string, time: number): void {
+  if (initialized || !hasAppPrivacyConsent() || startupEvents.length >= 8) return;
+  startupEvents.push({ name, time } as StartupEvent);
+}
+
+function finishStartup(allowReplay: boolean): void {
+  if (initialized) return;
+  initialized = true;
+  if (allowReplay && collecting && hasAppPrivacyConsent()) {
+    for (const event of startupEvents) {
+      try { appendDiagnosticEvent(event.name, 0, "", event.time, "", ""); } catch (_error) {}
+    }
+  }
+  startupEvents.splice(0, startupEvents.length);
+}
+
 // pending 覆盖状态回写，前台刷新只复用正在进行的操作，不能用旧读数覆盖新开关。
 async function updateAndroidDiagnostics(change: boolean | null): Promise<boolean> {
   if (change != null) {
@@ -43,13 +62,13 @@ async function updateAndroidDiagnostics(change: boolean | null): Promise<boolean
     const saved = await diagnosticIO<boolean>(() => setDiagnosticLogsEnabled(enabled), false);
     if (saved) {
       collecting = enabled;
-      initialized = true;
+      finishStartup(false);
       return true;
     }
     // 删除日志失败时授权文件可能已删除，需要按实际状态回读。
   }
   collecting = await diagnosticIO<boolean>(() => prepareDiagnosticLogs(), false);
-  initialized = true;
+  finishStartup(change == null);
   return change == null && collecting;
 }
 
@@ -71,16 +90,6 @@ export async function setAndroidDiagnosticLogsEnabled(enabled: boolean): Promise
   const task = updateAndroidDiagnostics(enabled);
   pending = task;
   try { return await task; } finally { pending = null; }
-}
-
-// 冷启动只暂存固定生命周期和原始时间。未开启采集时不启动写线程。
-export async function recordAndroidStartupEvent(name: string, time: number): Promise<void> {
-  const current = pending;
-  if (current == null) return;
-  try {
-    await current;
-    if (canRecordAndroidDiagnosticLogs()) appendDiagnosticEvent(name, 0, "", time, "", "");
-  } catch (_error) {}
 }
 
 export function canRecordAndroidDiagnosticLogs(): boolean {

@@ -74,7 +74,10 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("reuses playback ranges and p
     writeFileSync(p: string, data: ArrayBuffer | string) { fs.writeFileSync(p, typeof data === "string" ? data : Buffer.from(data)); },
     readFileSync(p: string, encoding: string | null) {
       if (encoding) return fs.readFileSync(p, "utf8");
-      return Uint8Array.from(fs.readFileSync(p)).buffer;
+      const bytes = fs.readFileSync(p);
+      // Exercise a bridged byte view with a nonzero offset as well as a plain ArrayBuffer.
+      if (platform === "APP-IOS") return Buffer.concat([Buffer.from([42]), bytes]).subarray(1);
+      return Uint8Array.from(bytes).buffer;
     },
   };
   const uni = { env: { USER_DATA_PATH: dir, CACHE_PATH: dir }, getFileSystemManager: () => fileSystem };

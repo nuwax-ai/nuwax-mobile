@@ -83,6 +83,7 @@ const listDiagnostics = createListDiagnosticPerformance("/pages/example/example"
 | `custom.perf.list_initial_data` | 消息、智联录和聊天首屏分别记录缓存与接口的首次结果。`list_instance` 区分同路由的页面实例，`rows` 是数据总数，`rendered_rows` 是首批提交给列表的行数。`source_ms` 是读取缓存或等待接口的时间，`prepare_ms` 是收到数据后的本地处理时间，`flush_ms` 是提交到 Vue 更新的时间，`ui_commit_ms` 是页面初始化到这次更新的总时间。按 `foreground` 区分回前台轮次，聊天首屏的 `stage` 表示提交前是可见、预热还是隐藏。 |
 | `custom.perf.chat_flush_degraded` | 同一次前台会话中，15 秒内连续两次独立的聊天 Vue 更新超过 500 ms 时记录一次，覆盖首屏与历史窗口更新。进程内停止挂载消息页背后的预热聊天，用户触发下拉入口时按需打开会话。保护逻辑在本地运行，日志遵循原有诊断开关。用 `list_instance` 和 `foreground` 关联聊天首屏和窗口日志。 |
 | `custom.perf.list_scroll` | 一次采样输出一条汇总。按 `list_instance` 对应到首屏，包含平均、最大帧回调间隔以及达到 34 ms 的次数。用它排查可感知的停顿，实际渲染帧率需用设备工具测量。 |
+| `custom.perf.pull_gesture` | 消息列表下拉智能体。松手或取消时汇总一次，`commit` 表示启动展开，`fallback` 表示改为打开独立页，`aborted` 表示中止。等待会话挂载时先记 `wait`，完成或取消时再记一次结果。`short`、`retreat`、`cancel` 分别表示距离不足、越线回拉和手势取消。`moves` 是收到的移动事件数，`first_ms`、`elapsed_ms` 从接收手势开始计时，分别表示首次移动和当前阶段耗时，`peak_px` 为最大下拉距离。`blocked` 表示手势开始时预热暂停，`preview` 表示使用标题预览，`missing_shell` 表示处理位移时曾取不到列表外层节点。移动事件数不能证明设备实际绘制了多少帧。 |
 | `custom.perf.conversation_avatars` | App 消息列表头像汇总，用 `list_instance` 与首屏、滚动事件对齐。`stage` 标记列表显示、隐藏、回前台或定时汇总。记录图片层数、待加载数和峰值，加载成功、失败、取消、最长耗时，以及页面级缓存和待重试数量。 |
 | `custom.perf.im_work` | 采样预加载会话创建／重建／复用、消息列表刷新和头像地址解析／回填、聊天历史初始化／翻页／合并、已读回执、智能体标记重算和媒体刷新。每种工作每次回前台先记一笔，后续同一实例按 8 秒节流。 |
 | `custom.perf.chat_lifecycle` | 按 `list_instance` 关联会话初始化、显示、隐藏、回前台和销毁。预热入口用 `generation` 对应 `pull_chat_prepare` 或 `pull_chat_reuse` 的 `items`。可对照 `rows` 和 `live` 观察单实例的数据量与当前已初始化的实例数。 |
@@ -110,6 +111,39 @@ const listDiagnostics = createListDiagnosticPerformance("/pages/example/example"
 | `chat_prepend` / `chat_merge` | 本批输入消息条数 | 页面持有的 UI 定时器数 |
 | `chat_read_status` | 本批回执条数 | 合并前已读缓存行数 |
 | `chat_media_refresh` | 延后解析的媒体行数 | 页面持有的 UI 定时器数 |
+
+## 消息与全屏通话排查
+
+复现前开启本地诊断，在同一进程内退后台、同时发送普通消息和单人音视频邀请，再由拨打端结束；前台和后台分别复现并记录两端操作时间。导出接听端日志，按时间对照 `app_background`、`app_foreground` 和以下事件：
+
+- `custom.im.socket.lifecycle`：普通 IM WebSocket 暂停／恢复时的状态和连接代次。退后台会主动关闭这条连接；代次仅在本进程内有意义。
+- `custom.im.message.receive` 与 `custom.im.message.dispatched`：普通 WS 消息收到、尝试发送 ACK 和同步分发完成；`kind` 区分普通消息、单人通话和会议邀请，`ack=1` 仅表示适配器接受发送，不证明服务端收到或消息已落盘。分发完成也不代表每个订阅者或界面处理成功。日志没有消息标识，只能按时间和顺序观察，不能精确匹配并发消息。
+- `custom.im.push.receive`：JS 收到的推送类别、点击／接收以及相邻重复事件是否被过滤。系统或原生层直接处理且未交付 JS 的推送不会出现在这里。
+- `custom.voip.signal.ws`：普通 IM WS 收到的单人通话控制信号类型。原生通话使用独立连接，不能以此事件缺失判断服务端未发送。
+- `custom.voip.native.drain`：JS 每次取出的原生事件数量；`scope_discard` 表示业务事件因会话范围不符而丢弃。`snapshot` 记录状态、是否被状态机接受、是否为首次通话、原生来电 UI 标志和收到时是否已过 `expiresAt`（`expired=1`）；`ended` 记录结束事件与当前通话是否匹配。事件时间为 JS 取出时间，并非原生接收时间。
+
+补充的媒体时间线（`custom.media.*`）使用 `kind=call/meeting` 区分单人通话和会议。`attempt` 是该类型在当前进程中的临时序号，`0` 表示无法关联；重启后会重置，不能跨设备关联。`dial` 是一次拨号操作的进程内序号，用于关联拨号开始与结果。
+
+- `session.start` / `session.start_result`：本机拨打或会议入会开始，及拨打请求的派发结果。`dispatched` 不是对方已收到；`pending`、`busy`、`stale` 和 `snapshot_rejected` 分别表示已有拨号进行中、已有通话、异步结果过期和状态快照未被接受。
+- `signal`：本机接听或结束操作，以及 JS 收到的会议邀请／已处理信号和原生会议邀请操作。`connection` 记录单人通话媒体连接、远端媒体准备和重连事件。`session.state` 记录应用层前后状态与耗时；会议的 `connecting` 和 `connected` 分别代表入会中和原生媒体已连上。会议错误 `reason` 只输出固定类别，`native_error` 不包含原始错误内容。
+- `presentation`：应用页面显示或隐藏，不等于系统全屏界面已关闭。`session.end` 记录原生本地结束或会议断开请求；会议断开可能由业务主动退出或连接校准触发。
+- `native`：独立原生诊断缓冲记录的信令匹配、控制连接生命周期、来电入口、过期观测、业务队列溢出／清空以及部分平台界面事件；`action` 为已知通话控制类型，`background` 是原生观测时的状态（`-1` 为未知），`duration_ms` 是原生观测到 JS 取出的延迟，`value` 是按阶段解释的数字值（毫秒、重试间隔或状态码）。`stage=diagnostic_queue result=overflow` 的 `count` 表示诊断缓冲自身丢弃的记录数；`stage=queue result=overflow` 的 `category` 是被丢弃原生事件的白名单类别，`other` 表示不在白名单。`reset_requested` 表示应用请求重置，并不证明原生队列已清空；`reset` 表示原生层观察到非空队列被重置。Android 的 `presentation visible/hidden` 是原生 Activity 显隐，鸿蒙的 `requested/failed` 是拉起原生界面的请求／失败，不代表页面已显示或关闭。
+
+单人通话跨端停铃排查新增以下 `custom.media.native` 观测（当前 Android 原生会记录；其他平台的已有阶段见上文）：
+
+- `stage=control`：原生独立控制连接的生命周期。`opened` 已建立 WebSocket、`authenticated` 已通过 1001 鉴权、`rejected` 被 1002/9000 拒连（`value` 为 opcode）、`failed`/`closed` 连接失败或关闭（`closed` 的 `value` 为关闭码）、`heartbeat_timeout` 心跳超时主动断开、`retry` 即将按 `value` 毫秒退避重连。对照 `app_background`/`app_foreground`、`presentation` 可判断 PC 接听前后原生控制连接是否在线或正在重连；控制日志缺失或断连不代表服务端一定发送过 `voip:answered`，仍需结合后端日志。
+- `stage=incoming`：单人邀请进入原生响铃的来源与结果。`ws` 表示来自在线控制连接、`push` 表示离线推送验证后进入（可对应服务端短时路由缓存/离线投递窗口），`busy` 表示已有其他通话，`ignored` 表示重复、过期或已记录终态而被忽略。
+- `stage=signal`：除既有 `matched`/`unmatched`/`missing_conv` 外，新增 `answered_elsewhere`（匹配到 `voip:answered` 且按异地接听收尾）、`answered_ignored`（收到 answered 但当前状态/角色不处理或 `userId` 不匹配）、`caller_connecting`（主叫侧进入连接中）、`early_terminal`（终态信令先于当前通话到达并记入终态）和 `conv_mismatch`（`callId` 与本机当前通话相同但会话坐标不同而忽略）。
+- `stage=expiry`：本地响铃计时观测。`scheduled` 已安排过期计时（`value` 为计划剩余毫秒）；`timer` 计时触发结束（`value` 为触发时超时毫秒）；`overdue_ui`、`overdue_resume`、`overdue_foreground`、`overdue_control` 分别表示持有当前响铃快照的 UI 轮询、原生页恢复、应用回前台、控制连接重新鉴权时发现墙钟已超过 `expiresAt`（`value` 为已超时毫秒）；`paused` 表示本次通话从 adopt 至今的墙钟增量比 `uptimeMillis` 增量多出至少 1 秒（`value` 为差值毫秒，用于识别息屏/深睡/冻结造成的定时器暂停）。当前这些 `overdue_*`/`paused` 仅记录观测，不额外改变既有收尾行为。
+- `stage=presentation result=notification_only`：后台来电未显示原生接听 Activity，仅发布通知/横幅作为兜底（如悬浮窗或全屏限制）。
+
+若响铃结束前没有任何 `stage=signal` 的 answered 记录，而 `stage=expiry result=timer` 或 `overdue_*` 出现，说明 App 未收到停铃事件并靠本地兜底收尾：先看 `control` 是否断线、`incoming` 是否为 `push`（路由缓存窗口），再核对后端 `[IM-CALL] 接听通知` 与 `[IM-CUSTOMEVENT]` 的在线设备/发出帧数和 PC 端 `/calls/answered` 结果。`stage=signal result=unmatched` 与后端目标设备包含本机并存时，优先检查 `conv_mismatch`、`early_terminal` 等子类以及本机的 `voip.native.snapshot` 时间线。
+
+原生诊断缓冲不占用业务事件队列；应用刷新本地诊断状态或修改开关时同步原生采集，关闭后清除缓冲。其记录需要 JS 运行后取出并写入文件；`custom.media.native` 的 `scope=current` 表示与当前原生会话范围一致，`scope=previous` 表示初始化前或其他范围的脱敏事件，不能认定属于当前通话；不输出实际范围标识。旧范围业务事件仍会被隔离。Android 原生会持久化本地诊断开关：开关开启时，推送冷启动而 JS 尚未运行期间产生的原生阶段会先进入内存诊断缓冲（最多保留最近 128 条，超出丢弃最旧记录），待 JS 运行后取出并写入文件，这些初始化前产生的记录按 `scope=previous` 标注。关闭本地诊断会清空缓冲并停止后续记录。`custom.media.native.status` 的 `requested` 只表示启用调用已提交，`unavailable` 表示调用失败，不能用缺少原生事件推断信令未到。重置产生的脱敏事件可以在后续初始化时取出；如果退出后没有重新初始化、进程结束或诊断开关关闭，仍可能无法保存。进程被杀、JS 未恢复、队列重置或旧基座不支持时可能没有记录，不能将缺失视为未收到信号或未发生溢出。原生信令日志还不包含通话关联序号，多个并发会话需谨慎按时间分析。设备间时钟可能不一致，不能用跨设备时间差直接计算信令耗时。
+
+这些埋点不含账号、消息内容、会话或通话标识，适合对照单次复现，无法精确关联高度并发的多个通话。JS 取出数量不包含此前已溢出或重置的业务事件；日志缺失也可能是后台调度、进程终止、系统推送未交付或日志未及时落盘，不能据此单独断定丢包或队列被冲掉。信令匹配不等于完成状态变更；部分平台的原生 UI 实际关闭仍需平台日志或设备抓取辅助确认。
+
+Android 日志写入由后台队列按提交顺序处理，时间仍为事件发生时的本机时间。队列最多等待 512 条，满时丢弃新日志并在后续写入 `custom.diagnostics.queue_overflow` 的 `count`；该数量只表示诊断日志丢弃，不表示业务消息丢失。查看、删除和导出时等待此前排队的记录；等待超时可能暂时无法查看或导出。关闭采集会使此前尚未写入的记录失效，进程异常退出时未落盘的记录也可能丢失。
 
 ## 自动记录的内容
 

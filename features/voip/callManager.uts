@@ -1,3 +1,4 @@
+import { trackDiagnostic } from "@/utils/diagnostics/index";
 import { getApiBaseUrl } from "@/constants/config";
 import { callFailure, callErrorTranslationKey, isIncomingPresentationError } from "@/features/voip/callErrors";
 import { ref } from "vue";
@@ -321,9 +322,13 @@ function consumeNative(): void {
     // #ifndef APP-IOS
     const events = JSON.parse(drainVoipEvents()) as UTSJSONObject[];
     // #endif
+    if (events.length > 0) trackDiagnostic("voip.native.drain", { fields: `count=${events.length} background=${isAppInBackground() ? 1 : 0}` });
     for (let i = 0; i < events.length; i++) {
       const event = events[i];
-      if (`${event["scope"] ?? ""}` != nativeScope || nativeScope.length == 0) continue;
+      if (`${event["scope"] ?? ""}` != nativeScope || nativeScope.length == 0) {
+        trackDiagnostic("voip.native.scope_discard");
+        continue;
+      }
       const type = `${event["type"] ?? ""}`;
       if (type == "pushRegistration") {
         // Device registration is session-level and normally arrives before any call exists.
@@ -337,7 +342,10 @@ function consumeNative(): void {
         const raw = event["snapshot"] as UTSJSONObject;
         const next = parseCallSnapshot(raw);
         const firstSnapshot = store.current?.callId != next.callId;
-        if (!store.apply(next, store.epoch, userId, Date.now(), deviceId)) continue;
+        const applied = store.apply(next, store.epoch, userId, Date.now(), deviceId);
+        const observedState = ["ringing", "connecting", "active", "ended"].includes(next.state) ? next.state : "other";
+        trackDiagnostic("voip.native.snapshot", { fields: `state=${observedState} applied=${applied ? 1 : 0} first=${firstSnapshot ? 1 : 0} background=${isAppInBackground() ? 1 : 0} native_ui=${event["nativeIncomingUI"] === true ? 1 : 0}` });
+        if (!applied) continue;
         voipNativeIncomingUI.value = event["nativeIncomingUI"] === true;
         if (firstSnapshot) { voipMicrophone.value = true; voipCamera.value = next.mediaType == "video"; voipError.value = ""; resetCallControls(); }
         voipSystemRingingOnly.value = next.state == "ringing" && event["systemRingingOnly"] === true;
@@ -414,7 +422,9 @@ function consumeNative(): void {
         traceCall("native error " + voipError.value);
       } else if (type == "localEnded") {
         traceCall("native call ended");
-        if (store.current != null && `${event["callId"] ?? ""}` != store.current?.callId) continue;
+        const matchesCurrent = store.current == null || `${event["callId"] ?? ""}` == store.current?.callId;
+        trackDiagnostic("voip.native.ended", { fields: `matched=${matchesCurrent ? 1 : 0} background=${isAppInBackground() ? 1 : 0}` });
+        if (!matchesCurrent) continue;
         const reason = `${event["reason"] ?? "failed"}`;
         // #ifdef APP-ANDROID || APP-HARMONY
         const call = store.current;

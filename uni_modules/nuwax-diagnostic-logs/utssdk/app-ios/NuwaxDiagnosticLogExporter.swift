@@ -2,6 +2,8 @@ import UIKit
 
 public final class NuwaxDiagnosticLogExporter: NSObject, UIDocumentPickerDelegate {
     private static let shared = NuwaxDiagnosticLogExporter()
+    // Preparation and cleanup share a staging directory.
+    private static let archiveQueue = DispatchQueue(label: "com.nuwax.diagnostics.export", qos: .utility)
     private var completion: ((String) -> Void)?
     private var stagedArchive: URL?
 
@@ -10,14 +12,15 @@ public final class NuwaxDiagnosticLogExporter: NSObject, UIDocumentPickerDelegat
             let exporter = shared
             guard exporter.completion == nil,
                   let names = try? JSONDecoder().decode([String].self, from: Data(selection.utf8)),
-                  !names.isEmpty,
-                  let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else {
+                  !names.isEmpty else {
                 callback("failed")
                 return
             }
             exporter.completion = callback
-            DispatchQueue.global(qos: .utility).async {
-                let archive = try? NuwaxDiagnosticArchive.prepare(names: names, documents: documents)
+            archiveQueue.async {
+                let archive = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first.flatMap {
+                    try? NuwaxDiagnosticArchive.prepare(names: names, documents: $0)
+                }
                 DispatchQueue.main.async { shared.presentArchive(archive) }
             }
         }
@@ -56,7 +59,9 @@ public final class NuwaxDiagnosticLogExporter: NSObject, UIDocumentPickerDelegat
         let callback = completion
         completion = nil
         if let archive = stagedArchive {
-            try? FileManager.default.removeItem(at: archive.deletingLastPathComponent())
+            Self.archiveQueue.async {
+                try? FileManager.default.removeItem(at: archive.deletingLastPathComponent())
+            }
             stagedArchive = nil
         }
         callback?(result)

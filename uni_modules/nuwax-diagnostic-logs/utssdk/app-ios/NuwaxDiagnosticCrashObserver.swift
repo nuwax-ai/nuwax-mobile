@@ -14,9 +14,9 @@ public final class NuwaxDiagnosticCrashObserver: NSObject, MXMetricManagerSubscr
             guard !wasWatching else { return }
             let manager = MXMetricManager.shared
             manager.add(observer)
-            let pending = manager.pastDiagnosticPayloads
-            if !pending.isEmpty {
-                DispatchQueue.global(qos: .utility).async { observer.didReceive(pending) }
+            DispatchQueue.global(qos: .utility).async {
+                let pending = MXMetricManager.shared.pastDiagnosticPayloads
+                if !pending.isEmpty { observer.didReceive(pending) }
             }
         }
     }

@@ -1,13 +1,14 @@
 import { describe, expect, it, vi } from "vitest";
+import { ImMsgRow, ImReaction } from "@/pages/message/components/chat-view-model/message-types.uts";
 import { chatTimelineImports, loadUtsClass } from "./runtimeHarness";
 
 function fixture() {
-  const initial = { msgId: "old", convId: "a", seq: 1, clientMsgId: "", local: false, revisionAt: 0, revoked: false };
+  const initial = Object.assign(new ImMsgRow(), { msgId: "old", convId: "a", seq: 1 });
   const reportReadIfNeeded = vi.fn();
   const scheduleChatMediaRefresh = vi.fn();
   const scheduleReadRefresh = vi.fn();
   const scrollToBottom = vi.fn();
-  const record = loadUtsClass("pages/message/components/chat-view-model/message-record.uts", "({ readString, readNumber, msgRowPosKey })", {});
+  const record = loadUtsClass("pages/message/components/chat-view-model/message-record.uts", "({ readString, readNumber, parseReactions, reactionsEqual })", { ImReaction });
   const { IM_AGENT_STATUS_PROCESSING } = loadUtsClass("utils/im/imAgentStatus.uts", "({ IM_AGENT_STATUS_PROCESSING })", {});
   const imports = {
     ...chatTimelineImports, ...record, IM_AGENT_STATUS_PROCESSING,
@@ -23,7 +24,7 @@ function fixture() {
     media: { scheduleChatMediaRefresh },
     presentation: {
       isMine: () => false,
-      readMsgRow: (obj: any) => ({ clientMsgId: "", senderId: "peer", local: false, revisionAt: Math.max(obj.editTime ?? 0, obj.revokeTime ?? 0), revoked: obj.msgStatus === 2, ...obj }),
+      readMsgRow: (obj: any) => Object.assign(new ImMsgRow(), { senderId: "peer", revisionAt: Math.max(obj.editTime ?? 0, obj.revokeTime ?? 0), revoked: obj.msgStatus === 2, ...obj }),
     },
   };
   view.timeline = new Timeline(view);
@@ -111,4 +112,26 @@ describe("IM snapshot revisions", () => {
     f.handleImMessagesSynced({ records: [{ ...record(2), clientMsgId: "client" }] });
     expect(f.messages.value.map((m: any) => m.msgId)).toEqual(["old", "m2", "pending"]);
   });
+});
+
+it("orders snapshots, live arrivals and overlapping history by time while retaining sequence cursors", () => {
+  const f = fixture();
+  const page = [{ ...record(3701), sendTime: 200 }, { ...record(3702), sendTime: 100 }];
+  f.messages.value = [];
+  f.timeline.historyGaps.noteHistoryPage(page);
+  f.timeline.mergeSyncedMessages(page);
+  f.handleImMessageReceived({ convId: "a", raw: { ...record(3620), sendTime: 300 } });
+  expect(f.messages.value.map((r: ImMsgRow) => r.seq)).toEqual([3702, 3701, 3620]);
+  expect(f.scrollToBottom).toHaveBeenCalledOnce();
+  expect(f.timeline.maxSeq()).toBe(3702);
+  expect(f.timeline.historyGaps.oldestSeq()).toBe(3701);
+
+  const older = [{ ...record(3619), sendTime: 150 }, { ...record(3620), sendTime: 300 }];
+  f.timeline.historyGaps.noteHistoryPage(older);
+  f.timeline.prependHistoryRecords(older);
+  expect(f.messages.value.map((r: ImMsgRow) => r.seq)).toEqual([3702, 3619, 3701, 3620]);
+  expect(f.timeline.historyGaps.oldestSeq()).toBe(3619);
+  f.messages.value = [];
+  f.timeline.mergeSyncedMessages([...older, ...page, { ...record(3703), sendTime: 200 }]);
+  expect(f.messages.value.map((r: ImMsgRow) => r.seq)).toEqual([3702, 3619, 3701, 3703, 3620]);
 });

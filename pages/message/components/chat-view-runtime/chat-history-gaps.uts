@@ -39,18 +39,42 @@ export class ChatHistoryGaps {
 
   readFrom(seq: number): void { this.readingFrom.value = seq; }
 
-  renderCount(): number {
+  // 时间线不再按 seq 单调排列。保留缺口前整页，避免二分截掉搜索命中行。
+  private readonly visibleCount = computed((): number => {
     const rows = this.timeline.messages.value;
     const boundary = this.readBoundary.value;
     if (boundary == 0) return rows.length;
-    let low = 0;
-    let high = rows.length;
-    while (low < high) {
-      const mid = Math.floor((low + high) / 2);
-      if (msgRowPosKey(rows[mid]) <= boundary) low = mid + 1;
-      else high = mid;
+    for (let i = rows.length - 1; i >= 0; i--) {
+      if (msgRowPosKey(rows[i]) <= boundary) return i + 1;
     }
-    return low;
+    return 0;
+  });
+
+  renderCount(): number {
+    return this.visibleCount.value;
+  }
+
+  // 只让实际读到的历史页推进游标。较小的实时消息序号不能跳过尚未读取的整段历史。
+  private pageHead = 0;
+
+  noteHistoryPage(records: UTSJSONObject[]): void {
+    for (let i = 0; i < records.length; i++) {
+      const record = records[i];
+      if (record == null || readString(record, "convId") != this.session.convId.value) continue;
+      const seq = readNumber(record, "seq", 0);
+      if (seq > 0 && (this.pageHead == 0 || seq < this.pageHead)) this.pageHead = seq;
+    }
+  }
+
+  oldestSeq(): number {
+    if (this.pageHead > 0) return this.pageHead;
+    const rows = this.timeline.messages.value;
+    let head = 0;
+    for (let i = 0; i < rows.length; i++) {
+      const seq = rows[i].seq;
+      if (seq > 0 && (head == 0 || seq < head)) head = seq;
+    }
+    return head;
   }
 
   constructor(timeline: ChatTimeline, session: ChatSession, pageSize: number) {
@@ -61,6 +85,7 @@ export class ChatHistoryGaps {
 
   reset(): void {
     this.readFrom(0);
+    this.pageHead = 0;
     this.generation++;
     this.intervals.value = [];
     this.loadingAfter.value = 0;
@@ -91,22 +116,14 @@ export class ChatHistoryGaps {
     const last = readNumber(records[records.length - 1], "seq", 0);
     if (first <= 0 || last < first) return;
     this.coverHistoryRange(first, last);
-    const rows = this.timeline.messages.value;
-    let head = 0;
-    for (let i = 0; i < rows.length; i++) {
-      if (rows[i].seq > 0) { head = rows[i].seq; break; }
-    }
+    const head = this.oldestSeq();
+    this.noteHistoryPage(records);
     if (head > last + 1) {
       this.intervals.value = this.intervals.value.concat([new HistoryGap(last, head)]);
       return;
     }
-    // Unconfirmed outgoing rows have seq=0 and can follow the server tail.
-    for (let i = rows.length - 1; i >= 0; i--) {
-      const seq = rows[i].seq;
-      if (seq <= 0) continue;
-      if (seq < first - 1) this.intervals.value = this.intervals.value.concat([new HistoryGap(seq, first)]);
-      break;
-    }
+    const tail = this.timeline.maxSeq();
+    if (tail > 0 && tail < first - 1) this.intervals.value = this.intervals.value.concat([new HistoryGap(tail, first)]);
   }
 
   /** A deleted boundary no longer has a row on which to display the continuation. */
@@ -114,9 +131,11 @@ export class ChatHistoryGaps {
     const rows = this.timeline.messages.value;
     const removed = rows[index].seq;
     if (!this.has(removed)) return;
-    let previous = index - 1;
-    while (previous >= 0 && rows[previous].seq <= 0) previous--;
-    const after = previous >= 0 ? rows[previous].seq : 0;
+    let after = 0;
+    for (let i = 0; i < rows.length; i++) {
+      const seq = rows[i].seq;
+      if (seq < removed && seq > after) after = seq;
+    }
     const kept: HistoryGap[] = [];
     let before = 0;
     this.intervals.value.forEach((gap: HistoryGap): void => {

@@ -3,7 +3,7 @@ import { EVENT_TYPE } from "@/constants/event.constants";
 import eventBus from "@/utils/eventBus";
 import { getFailedSends, removeFailedSend, upsertFailedSend } from "@/utils/im/chatFailedSends";
 import { readStagedMedia, serializeStagedMedia } from "@/utils/im/chatStagedMedia";
-import { msgRowPosKey, readBool, readNumber, readString } from "./message-record";
+import { chatInsertIndex, compareChatRows, readBool, readNumber, readString } from "./message-record";
 import { applyChatRichText } from "./message-rich-text";
 import { ImMember, ImMsgAtt, ImMsgRow } from "./message-types";
 
@@ -162,18 +162,7 @@ export class ChatOutbox {
         break;
       }
     }
-    // Confirmation can arrive out of order, or after a newer message has already arrived.
-    // Reinsert by the same position key used by history sync and failed sends.
-    const key = msgRowPosKey(confirmed);
-    let insertAt = rows.length;
-    for (let i = 0; i < rows.length; i++) {
-      const otherKey = msgRowPosKey(rows[i]);
-      if (otherKey > key || (otherKey == key && rows[i].sendTime > confirmed.sendTime)) {
-        insertAt = i;
-        break;
-      }
-    }
-    rows.splice(insertAt, 0, confirmed);
+    rows.splice(chatInsertIndex(rows, confirmed), 0, confirmed);
     this.messages.value = rows;
     removeFailedSend(this.convId.value, confirmed.clientMsgId);
     const wasPending = pendingMediaSendIds.delete(confirmed.clientMsgId);
@@ -266,7 +255,7 @@ export class ChatOutbox {
   }
 
   /** 发件箱恢复（幂等，可在任意列表重建后调）：按 clientMsgId 查重后回显，并按
-   *  创建锚插回发送时刻的位置（键语义见 msgRowPosKey）。媒体的本地文件重启后
+   *  发送时间插回会话。媒体的本地文件重启后
    *  可能已被清理：行照常回显（图裂灰底），重发时 localFileReadable 提示。 */
   restoreFailedRows(members: ImMember[]): void {
     if (this.convId.value.length == 0) {
@@ -288,15 +277,8 @@ export class ChatOutbox {
       appended = true;
     }
     if (appended) {
-      // 失败行按创建锚回到发送时刻的位置（不再一律追加末尾——那会让重进会话后
-      // 后续成功消息全部显示到失败文件上方）；服务端行已按 seq 升序，重排稳定无扰动。
       const rows = this.messages.value.slice();
-      rows.sort((a: ImMsgRow, b: ImMsgRow): number => {
-        const ka = msgRowPosKey(a);
-        const kb = msgRowPosKey(b);
-        if (ka != kb) return ka - kb;
-        return a.sendTime - b.sendTime;
-      });
+      rows.sort((a: ImMsgRow, b: ImMsgRow): number => compareChatRows(a, b));
       this.messages.value = rows;
     }
   }

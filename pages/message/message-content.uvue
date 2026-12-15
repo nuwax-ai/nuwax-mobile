@@ -239,7 +239,9 @@
   // #endif
   import { getLocalMediaCacheRevision } from "@/utils/im/localMediaCache";
   // #ifdef APP-ANDROID || APP-IOS
-  import { lookupLocalMediaFile } from "@/utils/im/localMediaCache";
+  import { getMyUserIdSync } from "@/utils/imNoticeBar";
+  import { IM_DIRECTORY_ROW_HEIGHT } from "@/utils/im/rowWindow";
+  import { lookupLocalMediaFile, readLocalAvatarPaths } from "@/utils/im/localMediaCache";
   import { ensureMediaCacheIdentity } from "@/utils/im/mediaCacheIdentity";
   // #endif
 
@@ -1377,6 +1379,35 @@
   }
 
   // #ifdef APP-ANDROID || APP-IOS
+  // 列表提交前绑定首屏文件。只查可见范围，未命中仍由异步队列处理。
+  function bindFirstScreenAvatars(rows: ImConvRow[]): void {
+    const requests: string[] = [];
+    const targets: ImConvRow[] = [];
+    const visible = Math.ceil(uni.getWindowInfo().windowHeight / (IM_DIRECTORY_ROW_HEIGHT + 1));
+    const end = Math.min(rows.length, Math.max(visible, CONV_ICON_REFRESH_MAX_DIRTY_ROWS * 2));
+    for (let i = 0; i < end; i++) {
+      const row = rows[i];
+      const url = row.avatarUrl;
+      if (url.length == 0 || row.avatarDisplay.length > 0 || row.avatarFailed ||
+          isRemoteSvgUrl(url) || iconLoadRetryTimers.has(url)) continue;
+      const request = imageWidthVariant(url, IMAGE_AVATAR_WIDTH);
+      if (localMediaResourceKey(request, getApiBaseUrl()).length == 0) continue;
+      requests.push(request);
+      targets.push(row);
+    }
+    if (requests.length == 0) return;
+    let userId = "";
+    try { userId = getMyUserIdSync(); } catch (_missing) { /* iOS 缺键，继续检查本会话快照。 */ }
+    const paths = readLocalAvatarPaths(requests, userId);
+    for (let i = 0; i < requests.length; i++) {
+      const path = paths.get(requests[i]);
+      if (path == null) continue;
+      const row = targets[i];
+      row.avatarDisplay = path;
+      resolvedIconCache.set(row.avatarUrl, path);
+    }
+  }
+
   /** 安卓和 iOS 在列表提交后优先查落盘头像，沿用账号、文件可用性和串图检查。
    *  只查两批可见行，未命中仍由原队列下载，不让慢网挡住本地头像。 */
   async function restoreCachedConvIcons(revision: number, generation: number): Promise<void> {
@@ -1685,7 +1716,11 @@
       }
       if (messagePageDisposed || messagePageSession != getImSessionStamp()) return;
       if (revision != convRevision) { scheduleConvRefresh(); return; }
-      conversations.value = reorderConvRows(mergeDraftConversationRows(snapshot.rows));
+      const orderedRows = reorderConvRows(mergeDraftConversationRows(snapshot.rows));
+      // #ifdef APP-ANDROID || APP-IOS
+      if (conversations.value.length == 0) bindFirstScreenAvatars(orderedRows);
+      // #endif
+      conversations.value = orderedRows;
       conversationPageDepth = snapshot.depth;
       nextCursor.value = snapshot.cursor;
       assignConvFallbacks(conversations.value);
@@ -1879,7 +1914,11 @@
     for (let i = 0; i < cached.records.length; i++) {
       rows.push(readConvRow(cached.records[i], true));
     }
-    conversations.value = reorderConvRows(mergeDraftConversationRows(rows));
+    const orderedRows = reorderConvRows(mergeDraftConversationRows(rows));
+    // #ifdef APP-ANDROID || APP-IOS
+    bindFirstScreenAvatars(orderedRows);
+    // #endif
+    conversations.value = orderedRows;
     assignConvFallbacks(conversations.value);
     // 翻页游标一并水合：水合态下上滑直接续翻（陈旧 cursor 带回的重复行由
     // loadMoreConversations 的 convId 去重挡掉），刷新成功即被服务端真值重置

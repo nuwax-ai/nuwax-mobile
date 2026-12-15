@@ -17,12 +17,13 @@
  *
  * 重新打开：POST /api/calendar/reopen。请求体为 CalendarIdReq，只传 id。
  *
- * 整体状态切换：POST /api/calendar/status。仅创建者可调用，请求体为 CalendarStatusReq。
+ * 创建者提交：整体状态 + 事件级附件 / 补充说明：POST /api/calendar/submit。仅创建者可调用，请求体为 CalendarSubmitReq。
  * 待办四态（PENDING / ACTIVE / COMPLETED / ON_HOLD）任意互切，工作日程只能切到 COMPLETED；
- * 搁置与已完成不发到期提醒；目标=当前时只更新提交内容。
+ * 搁置与已完成不发到期提醒；status 不传或=当前时只更新附件 / 补充说明、不改状态不通知。
  *
- * 参与人切换自己的状态：POST /api/calendar/participant/status。请求体同为 CalendarStatusReq。
- * 仅待办、仅本人，四态任意互切（整体已完成时也能切）；切到已完成达标时整体自动完成，
+ * 参与人提交自己的状态 + 附件 / 补充说明：POST /api/calendar/participant/submit。请求体为 CalendarSubmitReq。
+ * 仅待办、仅本人，四态任意互切（整体已完成时也能切）；附件 / 补充说明传了才覆盖（null 不变、空清空）；
+ * 切到已完成且待办要求提交文件时附件不能为空；切到已完成达标时整体自动完成，
  * 从已完成切走且整体是自动完成的、已不达标则整体回到进行中。
  *
  * 参与人回退自己的完成：POST /api/calendar/participant/uncomplete。请求体为 CalendarIdReq，只传 id。
@@ -107,7 +108,7 @@ import { localText } from "@/utils/i18nLocalText";
 import request from "@/servers/useRequest";
 import type { RequestResponse } from "@/types/interfaces/request";
 import type { CalendarBusySlotDto, CalendarEventDto, CalendarInvitationDto, CalendarParticipantDto, CalendarRepeatDetailDto } from "@/types/interfaces/calendar";
-import { CalendarBusyQueryReq, CalendarContactQueryReq, CalendarEventCreateDto, CalendarEventQueryReq, CalendarEventUpdateDto, CalendarExtraField, CalendarIdReq, CalendarInviteReq, CalendarParticipantOpReq, CalendarParticipantReq, CalendarRepeatDto, CalendarStatusReq, CalendarSubmissionUpdateReq } from "@/types/interfaces/calendar";
+import { CalendarBusyQueryReq, CalendarContactQueryReq, CalendarEventCreateDto, CalendarEventQueryReq, CalendarEventUpdateDto, CalendarExtraField, CalendarIdReq, CalendarInviteReq, CalendarParticipantOpReq, CalendarParticipantReq, CalendarRepeatDto, CalendarSubmitReq, CalendarSubmissionUpdateReq } from "@/types/interfaces/calendar";
 
 function isUnsignedIntLiteral(value: string): boolean {
   if (value.length == 0) {
@@ -414,16 +415,19 @@ function buildCalendarSubmissionUpdateBody(data: CalendarSubmissionUpdateReq): s
 }
 
 /**
- * 整体状态切换请求体。id 按数字字面量写出。
+ * 提交请求体（状态 + 附件 / 补充说明）。id 按数字字面量写出。
+ * status 为 null 或空字符串时不写入，表示不切状态、只更新提交内容；
  * completeFileKeys 的空数组表示清空、completeRemark 的空字符串表示清空，都必须原样写出；
  * null 表示不变，不写入请求体。
  */
-function buildCalendarStatusBody(data: CalendarStatusReq): string {
+function buildCalendarSubmitBody(data: CalendarSubmitReq): string {
   const parts: string[] = [];
   if (isUnsignedIntLiteral(data.id)) {
     parts.push(`"id":${data.id}`);
   }
-  pushJsonString(parts, "status", data.status);
+  if (data.status != null && data.status.length > 0) {
+    pushJsonString(parts, "status", data.status);
+  }
   pushJsonStringList(parts, "completeFileKeys", data.completeFileKeys);
   pushJsonString(parts, "completeRemark", data.completeRemark);
   return `{${parts.join(",")}}`;
@@ -484,34 +488,35 @@ export async function apiCalendarUpdate(data: CalendarEventUpdateDto): Promise<R
 }
 
 /**
- * 整体切换日程 / 待办状态。仅创建者可调用，请求体为 CalendarStatusReq。
+ * 创建者提交：整体状态 + 事件级附件 / 补充说明一次提交。仅创建者可调用，请求体为 CalendarSubmitReq。
  * 待办在 PENDING-待办 / ACTIVE-进行中 / COMPLETED-已完成 / ON_HOLD-搁置 四态任意互切；
  * 工作日程只能切到 COMPLETED。搁置与已完成不发到期提醒。
- * 目标状态与当前状态相同时只更新提交内容（completeFileKeys / completeRemark；
- * null 表示不变，空数组 / 空白字符串表示清空）。
+ * status 不传或等于当前状态时只更新提交内容（completeFileKeys / completeRemark；
+ * null 表示不变，空数组 / 空白字符串表示清空），不改状态也不通知。
  * @returns 更新后的日程。业务成功码为 0000。id、creatorId、groupConvId、seriesId 按字符串读取
  */
-export async function apiCalendarStatus(data: CalendarStatusReq): Promise<RequestResponse<CalendarEventDto>> {
+export async function apiCalendarSubmit(data: CalendarSubmitReq): Promise<RequestResponse<CalendarEventDto>> {
   return await request({
-    url: "/api/calendar/status",
+    url: "/api/calendar/submit",
     method: "POST",
-    data: buildCalendarStatusBody(data),
+    data: buildCalendarSubmitBody(data),
   });
 }
 
 /**
- * 参与人切换自己的状态。仅待办、仅本人，请求体与整体状态切换相同（CalendarStatusReq）。
+ * 参与人提交自己的状态 + 附件 / 补充说明。仅待办、仅本人，请求体为 CalendarSubmitReq。
  * 待办四态（PENDING / ACTIVE / COMPLETED / ON_HOLD）任意互切，整体已完成时也能切；
- * 可附文件和补充说明，传了才覆盖（null 表示不变，空数组 / 空白字符串表示清空）。
+ * status 不传或等于当前状态时只更新附件 / 补充说明（传了才覆盖：null 不变，空数组 / 空白字符串清空）。
+ * 切到已完成且待办要求提交文件时，以切换后的附件为准、不能为空；
  * 切到已完成且按完成模式达标会把整体自动置为已完成；
  * 从已完成切走且整体是自动完成的、已不达标则整体回到进行中。
  * @returns data 为是否成功。业务成功码为 0000，用 apiResData 读取
  */
-export async function apiCalendarParticipantStatus(data: CalendarStatusReq): Promise<RequestResponse<boolean>> {
+export async function apiCalendarParticipantSubmit(data: CalendarSubmitReq): Promise<RequestResponse<boolean>> {
   return await request({
-    url: "/api/calendar/participant/status",
+    url: "/api/calendar/participant/submit",
     method: "POST",
-    data: buildCalendarStatusBody(data),
+    data: buildCalendarSubmitBody(data),
   });
 }
 

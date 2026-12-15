@@ -301,25 +301,29 @@
   // 鸿蒙只借 refresher 获取 scroll-view 接管后的连续下拉位移。阈值放到最大拖距之外，
   // 不让原生刷新进入停靠态；是否进入会话仍由 tab-shell 的统一 Stage 阈值裁决。
   const HARMONY_REFRESHER_THRESHOLD = PULL_MAX_DISTANCE + 1;
-  const HARMONY_PULL_SETTLE_MS = 300;
+  /** 原生回弹归零由 refresherpulling 驱动；固定计时只作事件缺失时的兜底。 */
+  const HARMONY_PULL_SETTLE_FALLBACK_MS = 1200;
 
   let harmonyPullActive = false;
   let harmonyPullReleased = false;
   let harmonyPullSettleTimer = 0;
   const harmonyPullSettling = ref<boolean>(false);
   const harmonyPullPaneStyle = ref<string>("top: 0px;");
+  let harmonyNativeOffset = 0;
 
   /** refresher 会在 scroll-view 视口顶部插入原生空槽并把整段内容下推。只移动内部
    *  body 无法越过原生视口的裁剪边界，真机仍会在 header 下露白。这里把 scroll-view
    *  自身顶边反向上提、底边固定在裁剪容器底部：原生内容下移与视口上提互相抵消，
    *  页面最终只保留 tab-shell Stage 的整页位移，列表与 header 同步下拉且中间不露槽。 */
   function compensateHarmonyNativePull(distance: number): void {
+    harmonyNativeOffset = distance;
     harmonyPullPaneStyle.value = distance > 0
       ? "top: -" + distance + "px;"
       : "top: 0px;";
   }
 
   function resetHarmonyPullGesture(): void {
+    harmonyNativeOffset = 0;
     if (harmonyPullSettleTimer != 0) clearTimeout(harmonyPullSettleTimer);
     harmonyPullSettleTimer = 0;
     harmonyPullSettling.value = false;
@@ -336,7 +340,7 @@
   function settleHarmonyPullGesture(): void {
     harmonyPullSettling.value = true;
     if (harmonyPullSettleTimer != 0) clearTimeout(harmonyPullSettleTimer);
-    harmonyPullSettleTimer = setTimeout(resetHarmonyPullGesture, HARMONY_PULL_SETTLE_MS);
+    harmonyPullSettleTimer = setTimeout(resetHarmonyPullGesture, HARMONY_PULL_SETTLE_FALLBACK_MS);
   }
 
   function finishHarmonyPullGesture(): void {
@@ -351,8 +355,24 @@
     const e = eventValue as UniRefresherEvent;
     const distance = Math.max(0, Math.min(e.detail.dy, PULL_MAX_DISTANCE));
     if (harmonyPullSettling.value) {
-      compensateHarmonyNativePull(distance);
-      return;
+      // 原生回弹的 offset 呈指数衰减（约 700ms 才归零），必须一直抵消到 0；
+      // 提前结束会把残余下推暴露成列表回顶后的上下抖动。
+      if (distance <= 0) {
+        resetHarmonyPullGesture();
+        return;
+      }
+      // 回弹途中再次按下并下拉：结束旧手势态，继续走下面的新下拉流程。
+      if (pullCandidate && distance > harmonyNativeOffset + 1) {
+        if (harmonyPullSettleTimer != 0) clearTimeout(harmonyPullSettleTimer);
+        harmonyPullSettleTimer = 0;
+        harmonyPullSettling.value = false;
+        harmonyPullActive = false;
+        harmonyPullReleased = false;
+        pullDragging = false;
+      } else {
+        compensateHarmonyNativePull(distance);
+        return;
+      }
     }
     // 原生回弹可能比兜底计时更久。只有新的触摸可以开始下一轮 Stage。
     if (!harmonyPullActive && (!pullCandidate || distance <= 0)) return;

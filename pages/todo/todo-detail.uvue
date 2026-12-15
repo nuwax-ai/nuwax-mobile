@@ -231,12 +231,13 @@
           >
             <!-- 纯状态行（待完成且无提交内容）：头像左、昵称中间、完成状态右，垂直居中 -->
             <view v-if="isIdleSubmitRow(group)" class="detail__submit-person detail__submit-person--idle">
+              <!-- 直连绑定、不加 @error 锁（一次瞬时失败会把头像永久钉在首字母）；
+                   submitAvatarImgOn：鸿蒙首帧前不建真图，走首字母占位，onReady 后放行 -->
               <image
-                v-if="group.avatar.length > 0"
+                v-if="group.avatar.length > 0 && submitAvatarImgOn"
                 class="detail__submit-avatar"
                 :src="group.avatar"
                 mode="aspectFill"
-                @error="onGroupAvatarError(groupIndex)"
               />
               <view v-else class="detail__submit-avatar" :style="group.avatarStyle">
                 <text class="detail__submit-avatar-letter">{{ group.letters }}</text>
@@ -249,11 +250,10 @@
             </view>
             <view v-else class="detail__submit-person">
               <image
-                v-if="group.avatar.length > 0"
+                v-if="group.avatar.length > 0 && submitAvatarImgOn"
                 class="detail__submit-avatar"
                 :src="group.avatar"
                 mode="aspectFill"
-                @error="onGroupAvatarError(groupIndex)"
               />
               <view v-else class="detail__submit-avatar" :style="group.avatarStyle">
                 <text class="detail__submit-avatar-letter">{{ group.letters }}</text>
@@ -444,7 +444,7 @@
 <script setup lang="uts">
   import { defaultAvatarInitial } from "@/utils/im/defaultAvatar.uts";
   import { computed, onUnmounted, ref, watch, type ComponentPublicInstance } from "vue";
-  import { onLoad, onShow } from "@dcloudio/uni-app";
+  import { onLoad, onReady, onShow } from "@dcloudio/uni-app";
   import { emptyI18nParams, t as translateFn, toI18nParams } from "@/utils/i18n";
   import { avatarGradient } from "@/pages/message/components/im-row-helpers.uts";
   import { formatFileSize } from "@/utils/imFileCard.uts";
@@ -484,6 +484,7 @@
   class TodoPerson {
     userId: string = "";
     name: string = "";
+    /** 接口原始头像地址（AK 签名） */
     avatar: string = "";
     letters: string = "";
     avatarStyle: string = "";
@@ -612,6 +613,24 @@
   });
 
   const ready = ref<boolean>(false);
+  /**
+   * 鸿蒙：<image> 节点首帧呈现前创建不会补绘（UniImageElement 建出来即 Hidden，
+   * 可见化回调要等 isAfterFrame，见 chat-media harmonyImgOn 头注）。
+   * 详情接口返回快时 ready 先于页面首帧，提交内容头像会在首帧内创建 → 永久空白。
+   * 等页面 onReady（首帧已呈现的真实信号）后再放行建真图，此前走首字母兜底占位；
+   * 其余平台恒 true，行为不变。
+   * ★submitAvatarImgInitiallyOn 须定义在 submitAvatarImgOn 之前：UTS 前向引用报 error18。
+   */
+  function submitAvatarImgInitiallyOn(): boolean {
+    // #ifdef APP-HARMONY
+    return false;
+    // #endif
+    // #ifndef APP-HARMONY
+    return true;
+    // #endif
+  }
+
+  const submitAvatarImgOn = ref<boolean>(submitAvatarImgInitiallyOn());
   /** 保存中（「确认修改」）。 */
   const saving = ref<boolean>(false);
   const submitLocked = ref<boolean>(false);
@@ -640,7 +659,6 @@
   const submitFiles = ref<TodoSubmitFile[]>([]);
   const submitRemarks = ref<TodoSubmitRemark[]>([]);
   /** 提交人头像加载失败的 userId：回落到名称首字。 */
-  const failedSubmitAvatars = ref<string[]>([]);
   const submitPeople = ref<number>(0);
   /** 自定义字段（其他字段）：详情在内容区展示，创建者可增删改。 */
   const extraFields = ref<TodoExtraFieldView[]>([]);
@@ -1312,7 +1330,6 @@
       pushed.push(order[i]);
       finalOrder.push(order[i]);
     }
-    const failed = failedSubmitAvatars.value;
     const next: TodoSubmitGroup[] = [];
     for (let i = 0; i < finalOrder.length; i++) {
       const group = groups.get(finalOrder[i]);
@@ -1327,9 +1344,6 @@
       }
       group.letters = lettersOf(group.name);
       group.avatarStyle = "background-image: " + avatarGradient(group.name) + ";";
-      if (group.avatar.length > 0 && hasString(failed, group.key)) {
-        group.avatar = "";
-      }
       // 行尾完成状态角标：已完成 · N 份 / 待完成；不在参与人列表（创建人单独提交）不展示
       const completed = completedByKey.get(group.key);
       if (completed != null) {
@@ -1355,7 +1369,6 @@
     for (let i = 0; i < groups.length; i++) {
       rows.push(groups[i]);
     }
-    const failed = failedSubmitAvatars.value;
     const groupKeys: string[] = [];
     for (let i = 0; i < groups.length; i++) {
       groupKeys.push(groups[i].key);
@@ -1391,9 +1404,6 @@
       row.avatarStyle = person.avatarStyle.length > 0
         ? person.avatarStyle
         : "background-image: " + avatarGradient(row.name) + ";";
-      if (row.avatar.length > 0 && hasString(failed, key)) {
-        row.avatar = "";
-      }
       row.completed = person.completed;
       row.statusLabel = submitStatusLabel(person.completed, 0);
       rows.push(row);
@@ -1608,25 +1618,6 @@
       next.push(person);
     }
     people.value = next;
-  }
-
-  /** 提交人头像加载失败：记下行键（含未提交的纯状态行），回落到名称首字。 */
-  function onGroupAvatarError(index: number): void {
-    const groups = submitGroupRows.value;
-    if (index < 0 || index >= groups.length) {
-      return;
-    }
-    const key = groups[index].key;
-    if (hasString(failedSubmitAvatars.value, key)) {
-      return;
-    }
-    const next: string[] = [];
-    const current = failedSubmitAvatars.value;
-    for (let i = 0; i < current.length; i++) {
-      next.push(current[i]);
-    }
-    next.push(key);
-    failedSubmitAvatars.value = next;
   }
 
   /**
@@ -2661,8 +2652,6 @@
     }
     finishedText.value = finished;
     people.value = nextPeople;
-    // 详情刷新后头像地址可能已更新，重新给每个提交人一次加载机会
-    failedSubmitAvatars.value = [];
     submitFiles.value = nextFiles;
     submitRemarks.value = nextRemarks;
     submitPeople.value = submittedNames.length;
@@ -3707,6 +3696,13 @@
   onShow(() => {
     safeBottomPx.value = getSafeAreaBottom();
     resumeAfterAssignees();
+  });
+
+  /** 首帧呈现后放行提交内容真图（鸿蒙 image 首帧闸门，见 submitAvatarImgOn 头注）。 */
+  onReady(() => {
+    // #ifdef APP-HARMONY
+    submitAvatarImgOn.value = true;
+    // #endif
   });
 
   /** 卸载时作废进行中的群权限 / 资料补全请求。 */

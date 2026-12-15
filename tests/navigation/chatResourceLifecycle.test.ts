@@ -210,8 +210,13 @@ it("reuses the prepared chat when the message list returns to the same target", 
   expect(unload).toHaveBeenCalledTimes(1);
 });
 
-it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])(
-  "tracks a real pull while warmup stays blocked, including a release before mount on %s", (platform) => {
+it.each([
+  { platform: "APP-ANDROID", distance: 210, velocity: 0 },
+  { platform: "APP-IOS", distance: 210, velocity: 0 },
+  { platform: "APP-HARMONY", distance: 210, velocity: 0 },
+  { platform: "APP-HARMONY", distance: 155, velocity: 1600 },
+])(
+  "opens exactly once after a $distance px pull with warmup blocked on $platform", ({ platform, distance, velocity }) => {
     vi.useFakeTimers();
     const ticks: Array<() => void> = [];
     const flush = () => ticks.splice(0).forEach((fn) => fn());
@@ -219,6 +224,8 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])(
     const commit = vi.fn();
     const paint = vi.fn();
     const blocked = { value: true };
+    const mount = vi.fn();
+    const previewUrl = { value: "" };
     const source = forPlatform(tabs, platform);
     const methods = ["discardPreparedChat", "releasePausedPullChat", "preparePullChat", "mountPullChat",
       "isPreparedChatCurrent", "initPreparedChat", "showPreparedChat", "handlePullGestureStart",
@@ -246,7 +253,8 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])(
     `, {
       props: { visible: true }, showCommercialTabs: { value: true }, isAppInBackground: () => false,
       nextTick: (fn: () => void) => ticks.push(fn), chatWarmupBlocked: blocked,
-      makePullChatOptions: () => ({ convId: "42" }), samplePullChatPrepare() {},
+      makePullChatOptions: () => ({ convId: "42" }), samplePullChatPrepare: mount,
+      harmonyPullPreviewUrl: previewUrl,
       invalidateShellHome() {}, clearStageAnimationTimer() {}, resolveStageNodes() {}, setStageTransition() {},
       firePullHaptic() {}, commitPullStage: commit, paint,
       applyHarmonyPullFrame: (distance: number) => paint(`translateY(${distance}px)`),
@@ -256,7 +264,8 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])(
     expect(stage.pullChatPrepared.value).toBe(true);
     stage.pullChatActive.value = false;
     stage.releasePausedPullChat();
-    stage.preparePullChat("/pages/message/chat?convId=42&pullEntry=1");
+    const url = "/pages/message/chat?convId=42&pullEntry=1";
+    stage.preparePullChat(url);
     expect(stage.pullChatPrepared.value).toBe(false);
     stage.start();
     stage.move(70);
@@ -270,16 +279,40 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])(
     expect(stage.pullChatPrepared.value).toBe(false);
     expect(commit).not.toHaveBeenCalled();
 
+    if (platform === "APP-HARMONY") {
+      // 模拟反复短下拉。每次都让出渲染周期，取消不能触发任何一次完整挂载。
+      for (let i = 0; i < 13; i++) {
+        stage.start();
+        stage.move(70);
+        flush();
+        stage.end(70, 0);
+      }
+      expect(mount).not.toHaveBeenCalled();
+      expect(previewUrl.value).toBe(url);
+      expect(vi.getTimerCount()).toBe(0);
+      // 预览期间目标被替换，不得打开与预览不符的会话。
+      stage.start();
+      stage.move(210);
+      stage.preparePullChat("/pages/message/chat?convId=43&pullEntry=1");
+      stage.end(210, 0);
+      expect(mount).not.toHaveBeenCalled();
+    } else {
+      expect(mount).toHaveBeenCalledTimes(2);
+    }
+    mount.mockClear();
+
     // 上一次取消的 nextTick 和新手势一起到达，仅初始化新实例。
     stage.start();
-    stage.move(210);
-    stage.end(210, 0);
+    stage.move(distance);
+    stage.end(distance, velocity);
+    stage.end(distance, velocity);
+    expect(mount).toHaveBeenCalledOnce();
     flush();
     expect(commit).not.toHaveBeenCalled();
     stage.pullChatRef.value = { $callMethod: call };
     vi.advanceTimersByTime(16);
     expect(call.mock.calls.map(([method]) => method)).toEqual(["initFromOptions", "onPageReady", "onPageShow"]);
-    expect(paint).toHaveBeenLastCalledWith("translateY(210px)");
+    expect(paint).toHaveBeenLastCalledWith(`translateY(${distance}px)`);
     expect(commit).toHaveBeenCalledOnce();
     expect(blocked.value).toBe(true);
   },

@@ -41,6 +41,7 @@ object DiagnosticLogs {
     private const val MAX_RECENT_EVENTS = 128
     private const val MAX_PENDING_EVENTS = 512
     private const val DRAIN_TIMEOUT_MS = 2000L
+    private const val MAIN_DRAIN_TIMEOUT_MS = 25L
     private val events = setOf(
         "collection_enabled", "app_ready", "app_foreground", "app_background",
         "page_load", "page_show", "page_error", "app_error", "http_error", "request_failed",
@@ -58,7 +59,7 @@ object DiagnosticLogs {
     private val writer by lazy {
         ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS, ArrayBlockingQueue(MAX_PENDING_EVENTS),
             { task -> Thread(task, "nuwax-diagnostic-writer").apply { isDaemon = true } },
-            ThreadPoolExecutor.AbortPolicy())
+            ThreadPoolExecutor.AbortPolicy()).apply { prestartCoreThread() }
     }
     private val handlingCrash = ThreadLocal<Boolean>()
     private val lastEvents = mutableMapOf<String, Long>()
@@ -112,16 +113,18 @@ object DiagnosticLogs {
         val generation = collectionGeneration.get()
         try {
             val appContext = context.applicationContext
-            writer.execute {
+            val task = Runnable {
                 try {
-                    if (generation != collectionGeneration.get()) return@execute
-                    val dropped = droppedEvents.getAndSet(0)
-                    if (dropped > 0) writeRecord(appContext, "custom.diagnostics.queue_overflow", 0, "", now, "", "count=$dropped", generation)
-                    writeRecord(appContext, event, status, route, now, errorSummary, measurements, generation)
+                    if (generation == collectionGeneration.get()) {
+                        val dropped = droppedEvents.getAndSet(0)
+                        if (dropped > 0) writeRecord(appContext, "custom.diagnostics.queue_overflow", 0, "", now, "", "count=$dropped", generation)
+                        writeRecord(appContext, event, status, route, now, errorSummary, measurements, generation)
+                    }
                 } catch (_: Throwable) {
                     // 诊断线程异常不能触发进程的未捕获异常处理。
                 }
             }
+            if (!writer.queue.offer(task) && generation == collectionGeneration.get()) droppedEvents.incrementAndGet()
         } catch (_: Throwable) {
             if (generation == collectionGeneration.get()) droppedEvents.incrementAndGet()
         }
@@ -130,9 +133,9 @@ object DiagnosticLogs {
     /** 列表和导出等待此前已提交的记录；等待失败时不返回可能不完整的结果。 */
     private fun awaitPendingRecords(): Boolean = try {
         val barrier = FutureTask { Unit }
-        writer.prestartCoreThread()
-        if (writer.queue.offer(barrier, DRAIN_TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
-            barrier.get(DRAIN_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+        val timeout = if (Looper.myLooper() == Looper.getMainLooper()) MAIN_DRAIN_TIMEOUT_MS else DRAIN_TIMEOUT_MS
+        if (writer.queue.offer(barrier, timeout, TimeUnit.MILLISECONDS)) {
+            barrier.get(timeout, TimeUnit.MILLISECONDS)
             true
         } else false
     } catch (_: Throwable) {

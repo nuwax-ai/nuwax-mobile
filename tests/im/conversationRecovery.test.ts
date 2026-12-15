@@ -343,9 +343,12 @@ it("places an unpinned row immediately and keeps its position through a stale pi
   const make = (convId: string, lastMsgAt: number, topFlag = false) =>
     Object.assign(new ImConvRow(), { convId, lastMsgAt, topFlag });
   const target = make("target", 40, true);
-  const rows = [make("pinned", 60, true), target, make("draft", 10), make("a", 80), make("b", 90), make("c", 20)];
+  const raw = make("a", 80);
+  const visible = new Proxy(raw, {});
+  const rows = [make("pinned", 60, true), target, make("draft", 10), visible, make("b", 90), make("c", 20)];
   const conversations = {value: rows};
   const scope = {
+    toRaw: (row: ImConvRow) => row === visible ? raw : row,
     conversations, convChanges: new ConversationChanges(), pageTapSwallowed: () => false, apiImConvSetTop: async () => ({}),
     apiResCode: () => "ok", getImSessionStamp: () => "s", chatDraftHasContent: (id: string) => id === "draft",
     cloneConvRow: (row: ImConvRow) => ({...row}), getChatDraftRevision: () => 0, getChatDraftConversationMetas: () => [],
@@ -353,7 +356,7 @@ it("places an unpinned row immediately and keeps its position through a stale pi
     assignConvFallbacks: vi.fn(), sameConversationRow, preserveConversationPreview,
   };
   const code = ["changeConversationSetting", "publishConversationRows", "mergeConversationBatch", "mergeDraftConversationRows",
-    "reorderConvRows"].map(name => extract(name, name === "changeConversationSetting")).join("\n");
+    "reorderConvRows"].map(name => extract(name, name === "changeConversationSetting", utsForPlatform(source, "APP-HARMONY"))).join("\n");
   const list = new Function(...Object.keys(scope), `
     const messagePageSession = "s", messagePageDisposed = false, SUCCESS_CODE = "ok";
     let convRevision = 0;
@@ -365,7 +368,9 @@ it("places an unpinned row immediately and keeps its position through a stale pi
   expect(conversations.value.map(row => row.convId)).toEqual(order);
   expect(conversations.value[4].topFlag).toBe(false);
   expect(conversations.value[2]).toBe(rows[3]);
-  expect(list.mergeConversationBatch(rows.map(row => ({...row})), false).map(row => row.convId)).toEqual(order);
+  const merged = list.mergeConversationBatch(rows.map(row => ({...row})), false);
+  expect(merged.map(row => row.convId)).toEqual(order);
+  expect(merged[2]).toBe(visible);
   const confirmed = [rows[0], rows[2], rows[3], conversations.value[4], rows[4], rows[5]];
   expect(list.mergeConversationBatch(confirmed, false).map(row => row.convId)).toEqual(["pinned", "draft", "a", "target", "b", "c"]);
 });
@@ -384,6 +389,7 @@ it("fills draft placeholders and advances pagination despite an unrelated push w
     Object.assign(new ImConvRow(), { convId: "c" }),
   ];
   const scope = {
+    toRaw: (row: ImConvRow) => row,
     conversations, nextCursor, ConversationSnapshot, ImConvRow, sameConversationRow, newerConversationPreview,
     preserveConversationPreview, convChanges: new ConversationChanges(), convPrefix: new ConversationPrefix(),
     getChatDraftRevision: () => 0, chatDraftHasContent: id => id === "b", getChatDraftConversationMetas: () => [],

@@ -4,6 +4,7 @@ import { apiPersonalAgentList, PA_TYPE_ASSISTANT } from "@/servers/personalAgent
 import { SUCCESS_CODE } from "@/constants/codes.constants";
 import { apiResCode, apiResData } from "@/utils/apiResponse";
 import { peekLoginCheckPending } from "@/utils/profileSetupGate";
+import { readCachedWorkCommercialEdition } from "@/utils/workCommercial";
 
 /**
  * 「登录后引导」判定（2026-12-10 产品口径，替换原「弹窗/独立页设置昵称」逻辑）。
@@ -17,9 +18,12 @@ import { peekLoginCheckPending } from "@/utils/profileSetupGate";
  *   - 没有个人助理 → 直接展示第二页。
  * - 第一页「跳过」与「下一步」都往下走（有第二页时进第二页，没有则回首页）。
  *
- * 触发时机沿用原 gate：只有登录页真实调了登录接口（新 token 落下）才判定一次；
- * 冷启动（持久登录态）不判定，避免杀 App 重开又弹。本模块只判定不清标记，
- * 由调用方在跳转成功 / 确认无需引导后清除（接口失败保留标记，下次 onShow 重试）。
+ * 只有商业版（/api/tenant/config 的 workCommercialEdition === true）才走创建引导；
+ * 非商业版登录后不引导（主界面判定处会清掉标记）。
+ *
+ * 触发时机沿用原 gate（profileSetupGate）：登录写新 token 时置位；引导未完成时
+ * 标记保留，杀 App 重开可续上引导；判定为无需引导或引导页完成后清除。
+ * 接口失败保留标记，下次重试。
  */
 
 /** 无需引导（判定成功：已设昵称且已有个人助理）。 */
@@ -36,7 +40,22 @@ export const LOGIN_GUIDE_ASSISTANT = 3;
 /** 资料保存完成事件（「我的」等常驻 tab 监听刷新；沿用旧事件名，避免漏改监听方）。 */
 export const LOGIN_GUIDE_COMPLETED_EVENT = "profile_setup_completed";
 
-let inFlight = false;
+/** 引导步骤对应的页面地址（非引导步骤返回空串）。 */
+export function loginGuideUrlForStep(step: number): string {
+  if (step == LOGIN_GUIDE_NICKNAME_ONLY) return "/pages/login-guide/login-guide?step=1&assistant=0";
+  if (step == LOGIN_GUIDE_NICKNAME_AND_ASSISTANT) return "/pages/login-guide/login-guide?step=1&assistant=1";
+  if (step == LOGIN_GUIDE_ASSISTANT) return "/pages/login-guide/login-guide?step=2&assistant=1";
+  return "";
+}
+
+/** 尚未得出判定结果。 */
+const LOGIN_GUIDE_UNRESOLVED = -2;
+/** 判定结果缓存（同一次待引导会话内复用，登录成功 toast 期间即可预取好）。 */
+let cachedStep: number = LOGIN_GUIDE_UNRESOLVED;
+/** 在途判定共享同一个 Promise，避免预取与页面判定重复请求/互相误判失败。 */
+let inFlightPromise: Promise<number> | null = null;
+/** 判定代次：reset 后旧请求的结果不再写缓存，避免跨会话串用。 */
+let resolveToken = 0;
 
 function readText(value: any | null): string {
   return value != null ? `${value}`.trim() : "";
@@ -74,48 +93,97 @@ async function queryAssistantState(): Promise<number> {
   }
 }
 
+/** 真正发请求的判定逻辑（不读写缓存）。 */
+async function runResolve(): Promise<number> {
+  if (peekLoginCheckPending() != true || hasLoginSession() != true) {
+    return LOGIN_GUIDE_NONE;
+  }
+  let userRaw: UTSJSONObject | null = null;
+  try {
+    const userRes = await apiUserInfo();
+    if (apiResCode(userRes) == SUCCESS_CODE) {
+      const data = apiResData<any>(userRes);
+      userRaw = data != null ? (data as UTSJSONObject) : null;
+    }
+  } catch (_e) {
+    // 静默：引导是增强体验，接口异常不该打扰
+  }
+  if (userRaw == null) {
+    return LOGIN_GUIDE_FAILED;
+  }
+  const nickName = readText(userRaw["nickName"]);
+  const assistantState = await queryAssistantState();
+  if (assistantState < 0) {
+    // 助理状态未知：不引导也不错判，保留标记下次重试
+    return LOGIN_GUIDE_FAILED;
+  }
+  const hasAssistant = assistantState == 1;
+  if (nickName.length == 0) {
+    return hasAssistant ? LOGIN_GUIDE_NICKNAME_ONLY : LOGIN_GUIDE_NICKNAME_AND_ASSISTANT;
+  }
+  return hasAssistant ? LOGIN_GUIDE_NONE : LOGIN_GUIDE_ASSISTANT;
+}
+
+function startResolve(): Promise<number> {
+  if (inFlightPromise != null) {
+    return inFlightPromise;
+  }
+  resolveToken += 1;
+  const token = resolveToken;
+  const p: Promise<number> = runResolve()
+    .then((res: number): number => {
+      if (token == resolveToken) {
+        inFlightPromise = null;
+        if (res != LOGIN_GUIDE_FAILED) {
+          cachedStep = res;
+        }
+      }
+      return res;
+    })
+    .catch((_e: any | null): number => {
+      if (token == resolveToken) {
+        inFlightPromise = null;
+      }
+      return LOGIN_GUIDE_FAILED;
+    });
+  inFlightPromise = p;
+  return p;
+}
+
+/** 重置判定缓存（引导完成 / 登出 / 非商业版判定后调用，避免下次登录复用旧结果）。 */
+export function resetLoginGuideStepCache(): void {
+  resolveToken += 1;
+  cachedStep = LOGIN_GUIDE_UNRESOLVED;
+  inFlightPromise = null;
+}
+
+/**
+ * 提前预取判定结果（登录成功、引导页尚未进入时调用，把接口耗时藏在登录成功提示里）。
+ * 只发请求缓存结果，不消费标记；失败不抛错。明确非商业版不请求。
+ */
+export function prefetchLoginGuideStep(): void {
+  if (readCachedWorkCommercialEdition() == false) return;
+  if (peekLoginCheckPending() != true || hasLoginSession() != true) return;
+  if (cachedStep != LOGIN_GUIDE_UNRESOLVED || inFlightPromise != null) return;
+  void startResolve();
+}
+
 /**
  * 解析本次登录应展示的引导步骤（只读判定，不消费标记）。
  * 返回 LOGIN_GUIDE_*；失败返回 LOGIN_GUIDE_FAILED，调用方保留标记等下次 onShow 重试。
  */
-export async function resolveLoginGuideStep(): Promise<number> {
-  if (inFlight) {
-    // 已有一次判定在途：本次不算判定结果，调用方别据此清标记
-    return LOGIN_GUIDE_FAILED;
+export function resolveLoginGuideStep(): Promise<number> {
+  // 明确非商业版不走引导
+  if (readCachedWorkCommercialEdition() == false) {
+    cachedStep = LOGIN_GUIDE_UNRESOLVED;
+    return Promise.resolve(LOGIN_GUIDE_NONE);
   }
-  if (peekLoginCheckPending() != true) {
-    return LOGIN_GUIDE_NONE;
+  if (peekLoginCheckPending() != true || hasLoginSession() != true) {
+    cachedStep = LOGIN_GUIDE_UNRESOLVED;
+    return Promise.resolve(LOGIN_GUIDE_NONE);
   }
-  if (hasLoginSession() != true) {
-    return LOGIN_GUIDE_NONE;
+  if (cachedStep != LOGIN_GUIDE_UNRESOLVED) {
+    return Promise.resolve(cachedStep);
   }
-  inFlight = true;
-  try {
-    let userRaw: UTSJSONObject | null = null;
-    try {
-      const userRes = await apiUserInfo();
-      if (apiResCode(userRes) == SUCCESS_CODE) {
-        const data = apiResData<any>(userRes);
-        userRaw = data != null ? (data as UTSJSONObject) : null;
-      }
-    } catch (_e) {
-      // 静默：引导是增强体验，接口异常不该打扰
-    }
-    if (userRaw == null) {
-      return LOGIN_GUIDE_FAILED;
-    }
-    const nickName = readText(userRaw["nickName"]);
-    const assistantState = await queryAssistantState();
-    if (assistantState < 0) {
-      // 助理状态未知：不引导也不错判，保留标记下次重试
-      return LOGIN_GUIDE_FAILED;
-    }
-    const hasAssistant = assistantState == 1;
-    if (nickName.length == 0) {
-      return hasAssistant ? LOGIN_GUIDE_NICKNAME_ONLY : LOGIN_GUIDE_NICKNAME_AND_ASSISTANT;
-    }
-    return hasAssistant ? LOGIN_GUIDE_NONE : LOGIN_GUIDE_ASSISTANT;
-  } finally {
-    inFlight = false;
-  }
+  return startResolve();
 }

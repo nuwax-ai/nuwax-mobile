@@ -106,7 +106,7 @@ function tabStage(platform: string, prepared: boolean) {
     isAppInBackground: () => false,
     uni: { getElementById },
     syncMainTabEdition() {}, readMainTabSafeArea() {}, syncNativeTabBarState() {}, syncMainTabLocation() {},
-    recordDiagnosticTabShow() {}, showPreparedChat() {}, promptLoginGuide() {},
+    recordDiagnosticTabShow() {}, showPreparedChat() {}, promptLoginGuide() {}, peekLoginCheckPending: () => false,
     hidePreparedChat() {}, schedulePullChatRecovery() {}, setAndroidScrollInteractionEnabled: nativeScroll,
   });
   return { ...api, props, nativeScroll, getElementById, setProperty, flush: () => ticks.splice(0).forEach((callback) => callback()) };

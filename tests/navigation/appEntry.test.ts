@@ -33,13 +33,32 @@ function setup(consent = true, initialToken = '', platforms?: string[]) {
     ref: (value: unknown) => ({ value }),
     ACCESS_TOKEN: 'token', hasAppPrivacyConsent: () => accepted,
     nextTick: (callback: () => void) => ticks.push(callback),
+    watch: (source: () => any, callback: (value: any) => void, options?: { immediate?: boolean }) => {
+      if (options != null && options.immediate == true) callback(source());
+    },
     CUSTOM_TAB_BAR_ENABLED: true, closeAllPopups: vi.fn(), trackDiagnostic: vi.fn(),
     TENANT_CONFIG_INFO: 'TENANT_CONFIG_INFO',
     getCurrentPages: () => routes.map(route => ({ route })),
+    eventBus: { on: vi.fn(), off: vi.fn() },
+    IM_SESSION_READY: 'im_session_ready',
+    prefetchLoginGuideStep: vi.fn(),
     uni: {
       getStorageSync: (name: string) => storage[name], reLaunch: vi.fn(), navigateBack: vi.fn(), switchTab: vi.fn(),
+      navigateTo: vi.fn(),
+      setStorageSync: (name: string, value: unknown) => { storage[name] = value; },
+      removeStorageSync: (name: string) => { delete storage[name]; },
     },
   };
+  Object.assign(context, evaluate('utils/profileSetupGate.uts', [
+    'markLoginCheckPending', 'peekLoginCheckPending', 'clearLoginCheckPending',
+    'saveLoginGuideResumeUrl', 'peekLoginGuideResumeUrl',
+  ], context, platforms));
+  context.isAppInBackground = () => false;
+  context.LOGIN_GUIDE_FAILED = -1;
+  context.LOGIN_GUIDE_NONE = 0;
+  context.resolveLoginGuideStep = vi.fn(() => Promise.resolve(0));
+  context.loginGuideUrlForStep = (step: number) =>
+    step == 1 ? '/pages/login-guide/login-guide?step=1&assistant=0' : '';
   Object.assign(context, evaluate('utils/appEntryState.uts', [
     'appEntryStage', 'appEntryLoginReturn', 'attachAppEntry', 'detachAppEntry',
     'resolveAppEntryStage', 'activateAppEntryMain', 'hasAppEntryToken',
@@ -144,5 +163,14 @@ describe('根页面冷启动生命周期', () => {
     f.hooks.onUnload(); f.consent(); f.callbacks[0](true); f.settle();
     expect(f.api.appEntryStage.value).toBe('privacy');
     expect(f.api.scheduleImPushAfterLogin).not.toHaveBeenCalled();
+  });
+  it('登录成功广播会话就绪时预取引导判定，不遮挡首页', () => {
+    const f = root(true, '');
+    f.hooks.onLoad({}); f.hooks.onShow(); f.hooks.onReady(); f.settle();
+    const onReady = f.api.eventBus.on.mock.calls.find((call: any[]) => call[0] == 'im_session_ready');
+    expect(onReady).toBeTruthy();
+    expect(f.page.pageVisible.value).toBe(true);
+    onReady![1]({});
+    expect(f.api.prefetchLoginGuideStep).toHaveBeenCalledOnce();
   });
 });

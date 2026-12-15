@@ -4,6 +4,7 @@ import {
   createListDiagnosticPerformance,
   startDiagnosticTabResponse,
 } from "@/utils/diagnostics/performance.uts";
+import { PullGestureDiagnostics } from "@/utils/diagnostics/pullGesture.uts";
 import { ChatPerformance } from "@/utils/diagnostics/chatPerformance.uts";
 
 const fixture = vi.hoisted(() => ({
@@ -68,6 +69,29 @@ function listFixture(route = message) {
     },
   };
 }
+
+it("summarizes pull moves only for enabled gestures and closes a pending open once", () => {
+  const pull = new PullGestureDiagnostics();
+  fixture.enabled = false;
+  pull.start(false, false);
+  pull.move(210, false);
+  fixture.enabled = true;
+  pull.record("commit");
+  pull.start(true, true);
+  now += 12;
+  pull.move(60, true);
+  pull.move(210, false);
+  expect(fixture.record).not.toHaveBeenCalled();
+  now += 150;
+  pull.record("wait");
+  now += 80;
+  pull.record("commit");
+  pull.record("cancel");
+  expect(fixture.record.mock.calls).toEqual(["wait", "commit"].map((stage, index) => [
+    "pull_gesture", message,
+    `stage=${stage} moves=2 first_ms=12 peak_px=210 elapsed_ms=${index === 0 ? 162 : 242} blocked=1 preview=1 missing_shell=1`,
+  ]));
+});
 
 it("does no frame sampling or reporting when local diagnostics are off", async () => {
   fixture.enabled = false;

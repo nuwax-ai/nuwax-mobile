@@ -1,5 +1,7 @@
 import { readFileSync } from "node:fs";
 import { transformSync } from "esbuild";
+import * as rowWindow from "@/utils/im/rowWindow.uts";
+import * as conversationRefresh from "@/pages/message/components/conversation-list-refresh.uts";
 import { ImConvRow } from "@/pages/message/components/im-row-models.uts";
 import {
   ConversationPrefix, ConversationSnapshot, ConversationChanges, newerConversationPreview,
@@ -195,6 +197,23 @@ describe("conversation recovery ordering", () => {
     expect(f.scheduleConvRefresh).toHaveBeenCalled();
   });
 });
+
+// 用实际条件编译后的依赖初始化预取范围，避免给运行时缺失的行高注入模拟值。
+it.each(["APP-HARMONY", "APP-ANDROID", "APP-IOS", "H5", "MP-WEIXIN"])(
+  "initializes the paging threshold and distinguishes the first and last screen on %s", platform => {
+    const file = utsForPlatform(source, platform);
+    const setup = file.split("\n").filter(line =>
+      /from "(?:@\/utils\/im\/rowWindow|\.\/components\/conversation-list-refresh)"|const convPrefetchRows =/.test(line)
+    ).join("\n");
+    const modules = { "@/utils/im/rowWindow": rowWindow, "./components/conversation-list-refresh": conversationRefresh };
+    const code = transformSync(setup + "\n" + extract("nearConversationEnd", false, file), { loader: "ts", format: "cjs" }).code;
+    const nearEnd = new Function("require", "uni", "conversations", code + "return nearConversationEnd;")(
+      (name: keyof typeof modules) => modules[name], { getWindowInfo: () => ({windowHeight: 800}) }, { value: new Array(50) },
+    );
+    expect(nearEnd(0)).toBe(false);
+    expect(nearEnd(39)).toBe(true);
+  },
+);
 
 it.each(["repeat", "scroll-only", "leave", "background", "session", "end"])(
   "rechecks pagination with the latest cursor after a concurrent refresh (%s)", async scenario => {

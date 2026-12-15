@@ -1,3 +1,6 @@
+// #ifdef APP-ANDROID || APP-IOS
+import { getAuthSessionIdentity } from "@/utils/authSessionIdentity";
+// #endif
 import { getApiBaseUrl } from "@/constants/config";
 import { getImSessionStamp } from "@/utils/im/imSessionScope";
 import { getCachedMyInfo } from "@/utils/im/myInfoCache";
@@ -153,7 +156,96 @@ function readSlot(name: string): IndexSnapshot | null {
   } catch (_error) { return null; }
 }
 
-function saveIndex(): boolean {
+// #ifdef APP-ANDROID || APP-IOS
+// 仅保存本会话的资源键和缓存文件名。共享文件仍由原媒体索引管理，不复制图片。
+const AVATAR_PATHS_KEY = "IM_AVATAR_PATHS_V1";
+let avatarPathsScope = "";
+
+function avatarFileNames(entries: LocalMediaEntry[], scope: string): UTSJSONObject {
+  const names = {} as UTSJSONObject;
+  const prefix = scope + "\n";
+  const offset = cacheDirectory().length + 1;
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
+    if (!entry.key.startsWith(prefix)) continue;
+    if (entry.kind != "avatar" && !entry.uses.includes("avatar|")) continue;
+    // #ifdef APP-ANDROID
+    // 旧下载器的缩略图可能串图，不能绕过隔离下载校验。
+    if (entry.thumbnailSource != "isolated") continue;
+    // #endif
+    names[entry.key.substring(prefix.length)] = entry.path.substring(offset);
+  }
+  return names;
+}
+
+function saveAvatarPaths(names: UTSJSONObject, scope: string): void {
+  try {
+    const session = getAuthSessionIdentity();
+    // 老会话的回退标识可能含 token，禁止落盘。
+    if (!session.startsWith("session-") || session.includes("|") || scope.length == 0) return;
+    const raw = JSON.stringify({ session: session, scope: scope, names: names } as UTSJSONObject);
+    if (raw != null) {
+      uni.setStorageSync(AVATAR_PATHS_KEY, raw);
+      avatarPathsScope = scope;
+    }
+  } catch (_error) {
+    try { uni.removeStorageSync(AVATAR_PATHS_KEY); } catch (_ignored) {}
+  }
+}
+
+function readAvatarFileNames(base: string, scope: string): UTSJSONObject | null {
+  if (indexLoaded && scope.length > 0) return avatarFileNames(index.entries, scope);
+  try {
+    const raw = uni.getStorageSync(AVATAR_PATHS_KEY);
+    const saved = raw != null ? JSON.parse<UTSJSONObject>(`${raw}`) : null;
+    if (saved != null && saved["names"] != null) {
+      const owner = `${saved["scope"]}`;
+      const session = getAuthSessionIdentity();
+      if (session.startsWith("session-") && saved["session"] == session &&
+          owner.startsWith(base + "|") && (scope.length == 0 || scope == owner)) {
+        avatarPathsScope = owner;
+        return saved["names"] as UTSJSONObject;
+      }
+    }
+  } catch (_error) { /* iOS 上缺键也可能抛错。 */ }
+  if (scope.length == 0) return null;
+  // 升级后首次启动只读已校验的双槽快照，不触发全目录 stat、迁移或清理。
+  const a = readSlot(SLOT_A);
+  const b = readSlot(SLOT_B);
+  if (a == null || b == null || Math.abs(a.generation - b.generation) != 1) return null;
+  const names = avatarFileNames(a.generation > b.generation ? a.entries : b.entries, scope);
+  saveAvatarPaths(names, scope);
+  return names;
+}
+
+/** 首屏只校验待展示的文件。没有本地身份或可信快照时，留给异步队列处理。 */
+export function readLocalAvatarPaths(requests: string[], storedUserId: string): Map<string, string> {
+  const result = new Map<string, string>();
+  if (requests.length == 0 || !indexAvailable) return result;
+  const base = getApiBaseUrl();
+  const info = getCachedMyInfo();
+  const userId = info != null ? info.userId : storedUserId;
+  const names = readAvatarFileNames(base, userId.length > 0 ? base + "|" + userId : "");
+  if (names == null) return result;
+  const directory = cacheDirectory();
+  for (let i = 0; i < requests.length; i++) {
+    const url = requests[i];
+    const resource = localMediaResourceKey(url, base);
+    if (resource.length == 0 || result.has(url)) continue;
+    try {
+      const name = names[resource];
+      if (typeof name != "string") continue;
+      const path = `${directory}/${name}`;
+      if (!isOwnedPath(path) || unavailablePaths.has(path)) continue;
+      const stats = uni.getFileSystemManager().statSync(path, false);
+      if (stats.length > 0 && stats[0].stats.size > 0) result.set(url, path);
+    } catch (_missing) { /* 文件可能已被系统回收。 */ }
+  }
+  return result;
+}
+// #endif
+
+function saveIndex(refreshAvatars: boolean = false): boolean {
   if (!indexAvailable || !indexWritable || indexGeneration >= 9007199254740990) return false;
   try {
     ensureDirectory();
@@ -176,6 +268,12 @@ function saveIndex(): boolean {
     if (`${readback}` != data || readSlot(target) == null) { indexWritable = false; return false; }
     activeSlot = target;
     indexGeneration = generation;
+    // #ifdef APP-ANDROID || APP-IOS
+    if (refreshAvatars) {
+      const scope = accountScope();
+      saveAvatarPaths(avatarFileNames(index.entries, scope), scope);
+    }
+    // #endif
     return true;
   } catch (_error) { indexWritable = false; return false; }
 }
@@ -407,7 +505,7 @@ export function invalidateLocalMediaFile(url: string, variant: string = ""): voi
   const entry = index.find(key);
   if (entry == null) return;
   entry.key = "";
-  if (!saveIndex()) {
+  if (!saveIndex(true)) {
     entry.key = key;
     // A failed commit is ambiguous; prevent the stale entry from being reused
     // in this process and leave both the file and snapshots for recovery.
@@ -478,7 +576,7 @@ export function clearLocalMedia(kind: string, conversation: string): number {
   index.entries.splice(0, index.entries.length);
   for (let i = 0; i < kept.length; i++) index.entries.push(kept[i]);
   // Both recoverable snapshots must forget a path before its file is removed.
-  if (!saveIndex() || !saveIndex()) {
+  if (!saveIndex(true) || !saveIndex()) {
     index.entries.splice(0, index.entries.length);
     for (let i = 0; i < before.length; i++) index.entries.push(before[i]);
     indexAvailable = false;
@@ -496,7 +594,7 @@ export function clearLocalMedia(kind: string, conversation: string): number {
   }
   if (failed.length > 0) {
     for (let i = 0; i < failed.length; i++) index.entries.push(failed[i]);
-    if (!saveIndex() || !saveIndex()) indexAvailable = false;
+    if (!saveIndex(true) || !saveIndex()) indexAvailable = false;
   }
   localMediaCacheRevision++;
   try { uni.$emit(LOCAL_MEDIA_CACHE_CLEARED); } catch (_error) { /* Optional listeners. */ }
@@ -575,7 +673,11 @@ export async function lookupLocalMediaFile(url: string, kind: string, conversati
   if (scope != accountScope() || stamp != getImSessionStamp() || (invalidationVersions.get(key) ?? 0) != version) return "";
   const oldLength = entry.conversations.length + entry.uses.length;
   index.addReference(entry, conversation, kind);
-  if (oldLength != entry.conversations.length + entry.uses.length) saveIndex();
+  if (oldLength != entry.conversations.length + entry.uses.length) saveIndex(kind == "avatar");
+  // #ifdef APP-ANDROID || APP-IOS
+  // 升级首启若本地没有可确认的身份，首次异步命中时补建，避免以后的冷启动继续等接口。
+  if (kind == "avatar" && avatarPathsScope != scope) saveAvatarPaths(avatarFileNames(index.entries, scope), scope);
+  // #endif
   hits++; scheduleReport();
   return entry.path;
   // #endif
@@ -616,7 +718,7 @@ export async function resolveLocalMediaFile(url: string, kind: string, conversat
     const result = await existing;
     if (scope == accountScope() && stamp == getImSessionStamp() && (invalidationVersions.get(key) ?? 0) == version) {
       const shared = index.find(key);
-      if (shared != null && shared.path == result) { index.addReference(shared, conversation, kind); saveIndex(); }
+      if (shared != null && shared.path == result) { index.addReference(shared, conversation, kind); saveIndex(kind == "avatar"); }
     }
     return (invalidationVersions.get(key) ?? 0) == version ? result : "";
   }
@@ -652,7 +754,7 @@ export async function resolveLocalMediaFile(url: string, kind: string, conversat
     if (entry != null) next.uses = entry.uses.slice();
     index.addReference(next, conversation, kind);
     index.entries.push(next);
-    if (!saveIndex()) {
+    if (!saveIndex(kind == "avatar" || entry != null)) {
       index.entries.pop();
       if (entry != null) entry.key = key;
       // Do not keep writing after a failed index commit, even if cleanup succeeds.

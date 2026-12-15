@@ -89,7 +89,7 @@ it("stops the rendered list at the gap on slow or failed requests and lets the r
   expect(rendered().at(-1)).toBe(120);
   timeline.scrollToAnchorWithSettle = vi.fn();
   timeline.scrollToBottom();
-  expect(timeline.scrollToAnchorWithSettle).toHaveBeenCalledWith("chat-bottom");
+  expect(timeline.scrollToAnchorWithSettle).toHaveBeenCalledWith("chat-bottom", false);
   expect(rendered().at(-1)).toBe(1000);
 });
 

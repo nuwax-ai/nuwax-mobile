@@ -15,7 +15,7 @@ function clientFixture(options: { storageToken?: unknown; embedded?: boolean; af
   const register = vi.fn(async () => ({ code: "0000" }));
   const storageToken = options.storageToken === undefined ? "user-a" : options.storageToken;
   const scope = {
-    ACCESS_TOKEN: "token",
+    ACCESS_TOKEN: "token", trackDiagnostic: vi.fn(),
     uni: { getStorageSync: () => storageToken, onNetworkStatusChange: (f: Function) => callbacks.network = f },
     getImSessionStamp: () => "session-a",
     getApiBaseUrl: () => "https://example.test", isAppWebViewEmbedded: () => options.embedded !== false,

@@ -26,10 +26,45 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY", "H5"])("keeps a resolved avata
   const code = transformSync(extract("readConvRow", false, utsForPlatform(source, platform)), { loader: "ts" }).code;
   const read = new Function(...Object.keys(scope), code + "return readConvRow;")(...Object.values(scope));
   const peerAvatar = "/api/f/s3/pic.jpg";
-  expect(read({ peerAvatar }, true).avatarDisplay).toBe(platform === "H5" ? peerAvatar + "?w=192" : "");
+  expect(read({ peerAvatar }, true)).toMatchObject({
+    avatarUrl: peerAvatar, avatarDisplay: platform === "H5" ? peerAvatar + "?w=192" : "",
+  });
+  expect(read({ peerAvatar: "", avatar: peerAvatar }, false).avatarUrl).toBe(peerAvatar);
+  expect(read({ convType: 2, peerAvatar, avatar: "" }, false).avatarUrl).toBe("");
   resolvedIconCache.set(peerAvatar, "resolved");
   expect(read({ peerAvatar }, true).avatarDisplay).toBe("resolved");
   expect(read({ peerAvatar: "" }, true).avatarDisplay).toBe("");
+});
+
+it.each(["APP-ANDROID", "APP-IOS"])("binds local avatars before the first conversation list commit on %s", platform => {
+  const url = "/api/f/s3/pic.jpg";
+  const cached = "/data/nuwax-media/nuwax-cache-v1-1-1.jpg";
+  const rows = [url, "", "/api/user/avatar/2/new", "/api/f/s3/icon.svg"].map(avatarUrl => ({
+    avatarUrl, avatarDisplay: "", avatarFailed: false,
+  }));
+  const commits: string[][] = [];
+  const conversations = {
+    get value() { return commits.length ? rows : []; },
+    set value(next) { commits.push(next.map(row => row.avatarDisplay)); },
+  };
+  const scope = {
+    ...imageWidths, getApiBaseUrl, localMediaResourceKey, conversations, resolvedIconCache: new Map(),
+    uni: { getWindowInfo: () => ({ windowHeight: 900 }) }, IM_DIRECTORY_ROW_HEIGHT: 67,
+    messagePageDisposed: false, messagePageSession: "s", getImSessionStamp: () => "s", getMyUserIdSync: () => "alice",
+    convLoaded: { value: false }, nextCursor: {}, convHasMore: {}, convRevision: 1, iconLoadRetryTimers: new Map(),
+    readImConvCache: () => ({ records: rows, nextCursor: "" }), readConvRow: row => row,
+    isRemoteSvgUrl: url => url.endsWith(".svg"), CONV_ICON_REFRESH_MAX_DIRTY_ROWS: 6,
+    readLocalAvatarPaths: vi.fn(() => new Map([[url + "?w=192", cached]])),
+    mergeDraftConversationRows: items => items, reorderConvRows: items => items, assignConvFallbacks: vi.fn(),
+    scheduleCurrentConvRowsIcons: vi.fn(), listDiagnostics: { startData: () => 0, timedDataReady: vi.fn() },
+  };
+  const page = utsForPlatform(source, platform);
+  const code = transformSync(extract("bindFirstScreenAvatars", false, page) +
+    extract("hydrateConversationsFromCache", false, page), { loader: "ts" }).code;
+  new Function(...Object.keys(scope), code + "hydrateConversationsFromCache();")(...Object.values(scope));
+  expect(scope.readLocalAvatarPaths).toHaveBeenCalledWith([url + "?w=192", rows[2].avatarUrl], "alice");
+  expect(commits).toEqual([[cached, "", "", ""]]);
+  expect(scope.resolvedIconCache.get(url)).toBe(cached);
 });
 
 it.each(["APP-ANDROID", "APP-IOS"])("restores visible avatars before the download queue and rejects stale results on %s", async platform => {

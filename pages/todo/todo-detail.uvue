@@ -231,16 +231,25 @@
           >
             <!-- 纯状态行（待完成且无提交内容）：头像左、昵称中间、完成状态右，垂直居中 -->
             <view v-if="isIdleSubmitRow(group)" class="detail__submit-person detail__submit-person--idle">
-              <!-- 直连绑定、不加 @error 锁（一次瞬时失败会把头像永久钉在首字母）；
-                   submitAvatarImgOn：鸿蒙首帧前不建真图，走首字母占位，onReady 后放行 -->
-              <image
-                v-if="group.avatar.length > 0 && submitAvatarImgOn"
-                class="detail__submit-avatar"
-                :src="group.avatar"
-                mode="aspectFill"
-              />
-              <view v-else class="detail__submit-avatar" :style="group.avatarStyle">
-                <text class="detail__submit-avatar-letter">{{ group.letters }}</text>
+              <!-- 消息/智联录行同款缓冲头像：鸿蒙上加载完成才上屏，规避 <image> 可见化丢回调 -->
+              <view class="detail__submit-avatar-wrap">
+                <view class="detail__submit-avatar-clip">
+                  <!-- :key 随展示地址变化重建组件子树：地址换成本地临时文件时，新建节点
+                       与首次进入的 image 语义一致（runtime 视为全新加载） -->
+                  <im-buffered-avatar
+                    :key="group.avatar"
+                    :owner-key="group.key"
+                    :source-key="group.avatar"
+                    :src="group.avatar"
+                    :failed="false"
+                    :active="true"
+                    :show-fallback-while-loading="true"
+                  >
+                    <view class="detail__submit-avatar" :style="group.avatarStyle">
+                      <text class="detail__submit-avatar-letter">{{ group.letters }}</text>
+                    </view>
+                  </im-buffered-avatar>
+                </view>
               </view>
               <text class="detail__submit-name detail__submit-name--idle text-ellipsis">{{ group.name }}</text>
               <text
@@ -249,14 +258,23 @@
               >{{ group.statusLabel }}</text>
             </view>
             <view v-else class="detail__submit-person">
-              <image
-                v-if="group.avatar.length > 0 && submitAvatarImgOn"
-                class="detail__submit-avatar"
-                :src="group.avatar"
-                mode="aspectFill"
-              />
-              <view v-else class="detail__submit-avatar" :style="group.avatarStyle">
-                <text class="detail__submit-avatar-letter">{{ group.letters }}</text>
+              <view class="detail__submit-avatar-wrap">
+                <view class="detail__submit-avatar-clip">
+                  <!-- :key 随展示地址变化重建组件子树（同上） -->
+                  <im-buffered-avatar
+                    :key="group.avatar"
+                    :owner-key="group.key"
+                    :source-key="group.avatar"
+                    :src="group.avatar"
+                    :failed="false"
+                    :active="true"
+                    :show-fallback-while-loading="true"
+                  >
+                    <view class="detail__submit-avatar" :style="group.avatarStyle">
+                      <text class="detail__submit-avatar-letter">{{ group.letters }}</text>
+                    </view>
+                  </im-buffered-avatar>
+                </view>
               </view>
               <!-- 右列：昵称 + 提交时间 + 行尾完成状态角标、备注、附件 -->
               <view class="detail__submit-main">
@@ -475,8 +493,10 @@
   import { CalendarCompleteModeEnum, CalendarEventStatusEnum, CalendarParticipantRoleEnum, CalendarRemindTypeEnum } from "@/types/enums/calendar";
   import { getMyUserIdSync } from "@/utils/imNoticeBar";
   import { getCachedMyInfo } from "@/utils/im/myInfoCache";
+  import { ensureMediaCacheIdentity } from "@/utils/im/mediaCacheIdentity";
   import { ensureContactNameSession, getCachedContactNames } from "@/utils/im/contactNameCache";
   import TodoDuePicker from "./components/todo-due-picker/todo-due-picker.uvue";
+  import ImBufferedAvatar from "@/components/im-buffered-avatar/im-buffered-avatar.uvue";
   import SpinLoading from "@/subpackages/components/spin-loading/spin-loading.uvue";
   import { clearTodoGroupMemberPicks, getTodoAssignees, setTodoAssignees, TodoAssignee } from "./components/todo-assignee-draft.uts";
   import { shortTodoFileName, shortTodoFileNameParts, todoFileIcon } from "./components/todo-file-label.uts";
@@ -614,24 +634,6 @@
   });
 
   const ready = ref<boolean>(false);
-  /**
-   * 鸿蒙：<image> 节点首帧呈现前创建不会补绘（UniImageElement 建出来即 Hidden，
-   * 可见化回调要等 isAfterFrame，见 chat-media harmonyImgOn 头注）。
-   * 详情接口返回快时 ready 先于页面首帧，提交内容头像会在首帧内创建 → 永久空白。
-   * 等页面 onReady（首帧已呈现的真实信号）后再放行建真图，此前走首字母兜底占位；
-   * 其余平台恒 true，行为不变。
-   * ★submitAvatarImgInitiallyOn 须定义在 submitAvatarImgOn 之前：UTS 前向引用报 error18。
-   */
-  function submitAvatarImgInitiallyOn(): boolean {
-    // #ifdef APP-HARMONY
-    return false;
-    // #endif
-    // #ifndef APP-HARMONY
-    return true;
-    // #endif
-  }
-
-  const submitAvatarImgOn = ref<boolean>(submitAvatarImgInitiallyOn());
   /** 保存中（「确认修改」）。 */
   const saving = ref<boolean>(false);
   const submitLocked = ref<boolean>(false);
@@ -661,6 +663,12 @@
   const submitRemarks = ref<TodoSubmitRemark[]>([]);
   /** 提交人头像加载失败的 userId：回落到名称首字。 */
   const submitPeople = ref<number>(0);
+  /** 原始地址 → 本次进入下载的临时文件路径（每次进入重新下载，路径唯一）。 */
+  const submitAvatarDisplays = new Map<string, string>();
+  /** 在途去重：同一原始地址只发起一次下载。 */
+  const submitAvatarPending = new Set<string>();
+  /** 下载完成计数：驱动依赖 computed 重算回填。 */
+  const submitAvatarTick = ref<number>(0);
   /** 自定义字段（其他字段）：详情在内容区展示，创建者可增删改。 */
   const extraFields = ref<TodoExtraFieldView[]>([]);
   /** 新增字段时生成稳定 ID */
@@ -879,9 +887,26 @@
   /** 完成模式仅多人时展示；只有自己或一个责任人时默认单人完成。 */
   const showEditCompleteMode = computed((): boolean => hasMultipleEditAssignees());
 
+  /**
+   * 当前用户 ID（本页身份判定统一入口）。
+   * H5 直链冷启动等场景 IM 通知条的身份缓存未就绪（getMyUserIdSync 为空），
+   * 回落 myInfoCache——loadDetail 已先 await ensureMediaCacheIdentity 拉过身份。
+   */
+  function resolveMyId(): string {
+    const synced = getMyUserIdSync();
+    if (synced.length > 0) {
+      return synced;
+    }
+    const mine = getCachedMyInfo();
+    if (mine != null) {
+      return mine.userId;
+    }
+    return "";
+  }
+
   /** 完成要求仅在选择本人以外的责任人时展示（与新建待办一致）。 */
   const showRequirement = computed((): boolean => {
-    const myId = getMyUserIdSync();
+    const myId = resolveMyId();
     const list = editAssignees.value;
     for (let i = 0; i < list.length; i++) {
       const item = list[i];
@@ -948,6 +973,70 @@
   const showSendChat = computed((): boolean => {
     return ready.value && groupConvId.value.length > 0;
   });
+
+  /**
+   * 提交行头像展示地址：本次进入下载的临时文件路径；下载完成前透传原始地址。
+   * 鸿蒙 runtime 对已加载过的远程 URL 不再派发 <image> 可见化回调（只走 @load
+   * 分支，节点停在 Hidden）——首次进入正常、再次进入灰框的根因。每次进入都
+   * 重新下载成唯一临时路径，runtime 视为全新图片，行为与首次进入等价。
+   */
+  function submitAvatarDisplay(raw: string): string {
+    if (raw.length == 0) {
+      return "";
+    }
+    const hit = submitAvatarDisplays.get(raw);
+    if (hit != null) {
+      return hit;
+    }
+    return raw;
+  }
+
+  /** 任意远程头像下载：落临时文件，路径每次下载都唯一（runtime 视为全新图片）。 */
+  function downloadAvatarToTempFile(url: string): Promise<string> {
+    return new Promise<string>((resolvePromise, rejectPromise) => {
+      uni.downloadFile({
+        url: url,
+        success: (res) => {
+          if (res.statusCode == 200 && res.tempFilePath.length > 0) {
+            resolvePromise(res.tempFilePath);
+          } else {
+            const reason = "download statusCode " + `${res.statusCode}`;
+            rejectPromise(new Error(reason));
+          }
+        },
+        fail: (err) => {
+          rejectPromise(new Error(err != null && err.errMsg != null ? `${err.errMsg}` : "download fail"));
+        },
+      });
+    });
+  }
+
+  async function resolveOneSubmitAvatar(raw: string): Promise<void> {
+    try {
+      const tempPath = await downloadAvatarToTempFile(raw);
+      if (tempPath.length > 0 && tempPath != raw) {
+        submitAvatarDisplays.set(raw, tempPath);
+        submitAvatarTick.value++;
+      }
+    } catch (_e) {
+      // 下载失败保持原地址绑定
+    }
+  }
+
+  /** 为参与人原始头像批量换链；在途去重，完成写缓存并 bump tick 让 computed 重算。 */
+  function resolveSubmitAvatars(): void {
+    const current = people.value;
+    for (let i = 0; i < current.length; i++) {
+      const raw = current[i].avatar;
+      if (raw.length == 0 || submitAvatarDisplays.has(raw) || submitAvatarPending.has(raw)) {
+        continue;
+      }
+      submitAvatarPending.add(raw);
+      void resolveOneSubmitAvatar(raw).then((): void => {
+        submitAvatarPending.delete(raw);
+      });
+    }
+  }
 
   /** 提交区摘要：文件数与提交人数。 */
   const submitSummary = computed((): string => {
@@ -1274,6 +1363,8 @@
    * 备注不再单独成块展示，直接并入对应提交人。
    */
   const submitGroups = computed((): TodoSubmitGroup[] => {
+    // 换链完成会 bump tick：读一次建立依赖，本地地址回填后整表重算
+    const avatarTick = submitAvatarTick.value;
     const files = submitFiles.value;
     const remarks = submitRemarks.value;
     if (files.length == 0 && remarks.length == 0) {
@@ -1348,6 +1439,7 @@
       }
       group.letters = lettersOf(group.name);
       group.avatarStyle = "background-image: " + avatarGradient(group.name) + ";";
+      group.avatar = submitAvatarDisplay(group.avatar);
       // 行尾完成状态角标：已完成 · N 份 / 待完成；不在参与人列表（创建人单独提交）不展示
       const completed = completedByKey.get(group.key);
       if (completed != null) {
@@ -1365,6 +1457,8 @@
    * 有提交内容的；无任何提交时保持空列表，仍走「还没有人提交内容」空态。
    */
   const submitGroupRows = computed((): TodoSubmitGroup[] => {
+    // 换链完成会 bump tick：读一次建立依赖，本地地址回填后整表重算
+    const avatarTick = submitAvatarTick.value;
     const groups = submitGroups.value;
     if (groups.length == 0) {
       return groups;
@@ -1403,7 +1497,7 @@
       row.key = key;
       row.ownerId = person.userId;
       row.name = person.name.length > 0 ? person.name : key;
-      row.avatar = person.avatar;
+      row.avatar = submitAvatarDisplay(person.avatar);
       row.letters = person.letters.length > 0 ? person.letters : lettersOf(row.name);
       row.avatarStyle = person.avatarStyle.length > 0
         ? person.avatarStyle
@@ -1734,7 +1828,7 @@
   /** 用补全结果刷新责任人行、创建人、提交人昵称与完成弹窗责任人文案。 */
   function applyEnrichedProfiles(map: Map<string, PersonProfile>): void {
     const me = t("Mobile.Discover.todoAssigneeMe");
-    const myId = getMyUserIdSync();
+    const myId = resolveMyId();
     const current = people.value;
     const next: TodoPerson[] = [];
     let changed = false;
@@ -1924,6 +2018,8 @@
       return;
     }
     applyEnrichedProfiles(map);
+    // 补全可能带来新的原始头像地址：再换链一轮
+    resolveSubmitAvatars();
   }
 
   /**
@@ -2331,7 +2427,7 @@
    * @param obj CalendarEventDto 运行时对象
    */
   function applyDetail(obj: UTSJSONObject): void {
-    const myId = getMyUserIdSync();
+    const myId = resolveMyId();
     let headTitle = readText(obj, "title");
     if (headTitle.length == 0) {
       headTitle = readText(obj, "description");
@@ -2577,6 +2673,9 @@
     }
     finishedText.value = finished;
     people.value = nextPeople;
+    // 参与人头像为 AK 签名远程地址：换链成本地文件后绑定（鸿蒙二次进入远程缓存
+    // 会丢 <image> 可见化回调，本地文件稳定）；完成写缓存并回填
+    resolveSubmitAvatars();
     submitFiles.value = nextFiles;
     submitRemarks.value = nextRemarks;
     submitPeople.value = submittedNames.length;
@@ -2793,6 +2892,12 @@
   async function loadDetail(): Promise<void> {
     if (eventId.length == 0) {
       return;
+    }
+    // H5 直链冷启动等场景：IM 通知条的身份缓存未就绪（getMyUserIdSync 为空），
+    // 先等 ensureMediaCacheIdentity 拉到身份再解析详情；
+    // 否则 isCreator / 参与人匹配全为 false，整页被当成观众只读、没有确认修改按钮
+    if (getMyUserIdSync().length == 0) {
+      await ensureMediaCacheIdentity();
     }
     try {
       const query = new CalendarIdReq();
@@ -3611,13 +3716,6 @@
     resumeAfterAssignees();
   });
 
-  /** 首帧呈现后放行提交内容真图（鸿蒙 image 首帧闸门，见 submitAvatarImgOn 头注）。 */
-  onReady(() => {
-    // #ifdef APP-HARMONY
-    submitAvatarImgOn.value = true;
-    // #endif
-  });
-
   /** 卸载时作废进行中的群权限 / 资料补全请求。 */
   onUnmounted(() => {
     groupToken = groupToken + 1;
@@ -3932,18 +4030,32 @@
     align-items: flex-start;
   }
 
-  .detail__submit-avatar {
+  /* 缓冲头像外壳：尺寸真源只在 wrap，子层 100% 跟随（contact-row-item 同构） */
+  .detail__submit-avatar-wrap {
+    position: relative;
     width: 20px;
     height: 20px;
-    min-width: 20px;
-    max-width: 20px;
-    border-radius: 10px;
     flex-shrink: 0;
+  }
+
+  .detail__submit-avatar-clip {
+    position: absolute;
+    left: 0;
+    top: 0;
+    width: 100%;
+    height: 100%;
+    border-radius: 10px;
+    overflow: hidden;
+    z-index: 1;
+  }
+
+  .detail__submit-avatar {
+    width: 100%;
+    height: 100%;
     display: flex;
     flex-direction: row;
     align-items: center;
     justify-content: center;
-    overflow: hidden;
   }
 
   .detail__submit-avatar-letter {

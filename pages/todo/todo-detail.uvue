@@ -444,13 +444,14 @@
 <script setup lang="uts">
   import { defaultAvatarInitial } from "@/utils/im/defaultAvatar.uts";
   import { computed, onUnmounted, ref, type ComponentPublicInstance } from "vue";
-  import { onLoad, onReady, onShow } from "@dcloudio/uni-app";
+  import { onLoad, onReady, onShow, onUnload } from "@dcloudio/uni-app";
   import { emptyI18nParams, t as translateFn, toI18nParams } from "@/utils/i18n";
   import { avatarGradient } from "@/pages/message/components/im-row-helpers.uts";
   import { formatFileSize } from "@/utils/imFileCard.uts";
   import { SUCCESS_CODE } from "@/constants/codes.constants";
   import { apiErrorMessage, apiResCode, apiResData, apiResMessage } from "@/utils/apiResponse";
   import { getSafeAreaBottom } from "@/utils/system.uts";
+  import { addPendingUploadKey, clearPendingUploadKeys, readPendingUploadKeys, removePendingUploadKey, writePendingUploadKeys } from "@/utils/todoPendingUploads.uts";
   // #ifdef APP
   import { downloadFileInApp } from "@/subpackages/utils/fileTree.uts";
   import { isAuthProtectedFileUrl, resolveAuthProtectedFileFetchUrl } from "@/utils/authProtectedFileUrl.uts";
@@ -478,7 +479,7 @@
   import TodoDuePicker from "./components/todo-due-picker/todo-due-picker.uvue";
   import SpinLoading from "@/subpackages/components/spin-loading/spin-loading.uvue";
   import { clearTodoGroupMemberPicks, getTodoAssignees, setTodoAssignees, TodoAssignee } from "./components/todo-assignee-draft.uts";
-  import { shortTodoFileName, shortTodoFileNameParts, todoFileIcon, todoFileKeyFromUrl } from "./components/todo-file-label.uts";
+  import { shortTodoFileName, shortTodoFileNameParts, todoFileIcon } from "./components/todo-file-label.uts";
 
   import { setCurrentPageNavigationBarTitle } from "@/utils/system";
   class TodoPerson {
@@ -808,6 +809,8 @@
   /** 内容字段基线签名：确认保存时与当前值比较，内容没改动就不调 /update。 */
   let originalContentSignature = "";
   let awaitingAssigneeReturn = false;
+  /** 确认修改已保存成功：卸载时不再清理本次上传的附件。 */
+  let confirmedSaved = false;
   const duePickerRef = ref<any | null>(null);
   const pickerPopupRef = ref<any | null>(null);
   const pickerKind = ref<string>("");
@@ -2003,102 +2006,12 @@
   }
 
   /**
-   * 读取 completeFileKeys：兼容字符串（逗号拼接）、字符串数组，以及 UTS 原生列表。
-   * @param raw 详情字段
+   * 把附件列表编成修改弹层可回显的 JSON。单项含 name / fileKey / url：
+   * fileKey 直接取后端在附件信息（completeAttachments 单项）里返回的 fileKey 字段，
+   * 删除附件、退出清理、兜底 sweep 都用这个值；没有就为空（不调删除接口）。
    */
-  function readFileKeyList(raw: any | null): string[] {
-    const keys: string[] = [];
-    if (raw == null) {
-      return keys;
-    }
-    const pushKey = (value: any | null): void => {
-      if (value == null) {
-        return;
-      }
-      const key = `${value}`.trim();
-      if (key.length == 0 || key == "null" || key == "undefined") {
-        return;
-      }
-      keys.push(key);
-    };
-    // 字符串走逗号拆分；勿把 string 当数组按字符拆
-    if (typeof raw == "string") {
-      const text = `${raw}`.trim();
-      if (text.length == 0 || text == "null" || text == "undefined") {
-        return keys;
-      }
-      if (text.charAt(0) == "[") {
-        try {
-          const parsed = JSON.parse(text) as any[] | null;
-          if (parsed != null) {
-            for (let i = 0; i < parsed.length; i++) {
-              pushKey(parsed[i]);
-            }
-          }
-        } catch (_e) {
-          return keys;
-        }
-        return keys;
-      }
-      const chunks = text.split(",");
-      for (let i = 0; i < chunks.length; i++) {
-        pushKey(chunks[i]);
-      }
-      return keys;
-    }
-    // 1) 直接当数组遍历（Android 上常是原生 List，不必经 JSON）
-    try {
-      const arr = raw as any[];
-      if (arr != null && arr.length != null && arr.length >= 0) {
-        let ok = false;
-        for (let i = 0; i < arr.length; i++) {
-          pushKey(arr[i]);
-          ok = true;
-        }
-        if (ok || arr.length == 0) {
-          return keys;
-        }
-      }
-    } catch (_e) {
-      // 继续走 JSON
-    }
-    try {
-      const encoded = JSON.stringify(raw);
-      const text = encoded != null ? encoded.trim() : "";
-      if (text.length == 0 || text == "null" || text == "undefined") {
-        return keys;
-      }
-      if (text.charAt(0) == "[") {
-        const parsed = JSON.parse(text) as any[] | null;
-        if (parsed != null) {
-          for (let i = 0; i < parsed.length; i++) {
-            pushKey(parsed[i]);
-          }
-        }
-        return keys;
-      }
-      const chunks = text.split(",");
-      for (let i = 0; i < chunks.length; i++) {
-        pushKey(chunks[i]);
-      }
-    } catch (_e) {
-      return keys;
-    }
-    return keys;
-  }
-
-  /** 从附件 URL 里尽量解析 fileKey（query、s3 路径或裸 key）。 */
-  function fileKeyFromUrl(url: string): string {
-    return todoFileKeyFromUrl(url);
-  }
-
-  /**
-   * 把附件列表与 completeFileKeys 编成修改弹层可回显的 JSON。
-   * 单项含 name / fileKey / url；fileKey 优先取附件字段，否则按序号对齐 completeFileKeys。
-   */
-  function buildSubmissionFilesJson(attachmentsRaw: any | null, fileKeysRaw: any | null): string {
+  function buildSubmissionFilesJson(attachmentsRaw: any | null): string {
     const rows = asRecordList(attachmentsRaw);
-    const keyParts = readFileKeyList(fileKeysRaw);
     const items: string[] = [];
     for (let i = 0; i < rows.length; i++) {
       const row = rows[i];
@@ -2109,33 +2022,13 @@
         const slash = path.lastIndexOf("/");
         name = slash >= 0 ? path.substring(slash + 1) : path;
       }
-      let fileKey = firstField(row, ["fileKey", "file_key", "key", "objectKey", "storageKey"]);
-      if (fileKey.length == 0 && i < keyParts.length) {
-        fileKey = keyParts[i];
-      }
-      if (fileKey.length == 0) {
-        fileKey = fileKeyFromUrl(url);
-      }
+      const fileKey = readText(row, "fileKey");
       if (name.length == 0 && url.length == 0 && fileKey.length == 0) {
         continue;
       }
       items.push(
         `{"name":${JSON.stringify(name)},"fileKey":${JSON.stringify(fileKey)},"url":${JSON.stringify(url)}}`
       );
-    }
-    if (items.length == 0 && keyParts.length > 0) {
-      for (let i = 0; i < keyParts.length; i++) {
-        items.push(
-          `{"name":${JSON.stringify(keyParts[i])},"fileKey":${JSON.stringify(keyParts[i])},"url":""}`
-        );
-      }
-    } else if (keyParts.length > rows.length) {
-      // 附件条数少于 keys 时，把多出的 key 也带上，避免提交丢文件
-      for (let i = rows.length; i < keyParts.length; i++) {
-        items.push(
-          `{"name":${JSON.stringify(keyParts[i])},"fileKey":${JSON.stringify(keyParts[i])},"url":""}`
-        );
-      }
     }
     return `[${items.join(",")}]`;
   }
@@ -2387,7 +2280,7 @@
       }
       const item = new TodoEditFile();
       item.name = name.length > 0 ? name : (fileKey.length > 0 ? fileKey : url);
-      item.fileKey = fileKey.length > 0 ? fileKey : fileKeyFromUrl(url);
+      item.fileKey = fileKey;
       item.icon = todoFileIcon(item.name);
       item.seeded = true;
       list.push(item);
@@ -2546,7 +2439,7 @@
         if (readBool(row, "completed") || completedText == "1") {
           mineDone = true;
         }
-        mineSubmissionFilesJson = buildSubmissionFilesJson(row["completeAttachments"], row["completeFileKeys"]);
+        mineSubmissionFilesJson = buildSubmissionFilesJson(row["completeAttachments"]);
         mineSubmissionRemark = readText(row, "completeRemark");
       }
       if (userId.length > 0) {
@@ -2605,7 +2498,7 @@
     }
     const eventRemark = readText(obj, "completeRemark");
     eventSubmissionRemark = eventRemark;
-    eventSubmissionFilesJson = buildSubmissionFilesJson(obj["completeAttachments"], obj["completeFileKeys"]);
+    eventSubmissionFilesJson = buildSubmissionFilesJson(obj["completeAttachments"]);
     let eventTimeRaw = "";
     if (creatorId.length > 0) {
       const creatorDone = completedByUser.get(creatorId);
@@ -3277,6 +3170,59 @@
     editFiles.value = next;
   }
 
+  /**
+   * 未提交新传附件的兜底名单读写：公共实现在 @/utils/todoPendingUploads.uts（与完成弹层共用）。
+   * 本页负责三个动作：上传成功记入、删除/提交成功移除、进页 sweep 与卸载清理。
+   */
+
+  /** 按当前列表重建兜底名单（提交失败后调用：这些附件仍未归属待办）。 */
+  function syncPendingUploadKeysFromList(): void {
+    const keys: string[] = [];
+    for (let i = 0; i < editFiles.value.length; i++) {
+      const file = editFiles.value[i];
+      if (!file.seeded && file.fileKey.length > 0 && file.path.length > 0) {
+        keys.push(file.fileKey);
+      }
+    }
+    writePendingUploadKeys(keys);
+  }
+
+  /** 强杀兜底：上次会话没确认保存的新传附件，进页时统一删除并清空名单。 */
+  function sweepPendingUploads(): void {
+    const keys = readPendingUploadKeys();
+    if (keys.length == 0) {
+      return;
+    }
+    clearPendingUploadKeys();
+    for (let i = 0; i < keys.length; i++) {
+      apiCalendarAttachmentDelete(keys[i]).catch((_error: any | null) => {});
+    }
+  }
+
+  /**
+   * 未确认保存离开页面：本次新上传、还没提交的附件调删除接口删掉。
+   * 回显附件（seeded）一直挂在待办上，不处理；上传中的行因列表被清空，
+   * 上传完成时会走「行已删除」分支自行删除服务器文件。
+   */
+  async function cleanupUnsubmittedUploads(): Promise<void> {
+    const current = editFiles.value;
+    editFiles.value = [];
+    for (let i = 0; i < current.length; i++) {
+      const file = current[i];
+      if (file.seeded || file.fileKey.length == 0 || file.path.length == 0) {
+        continue;
+      }
+      try {
+        const res = await apiCalendarAttachmentDelete(file.fileKey);
+        if (apiResCode(res) == SUCCESS_CODE) {
+          removePendingUploadKey(file.fileKey);
+        }
+      } catch (_error) {
+        // 删除失败不阻塞退出；兜底名单还在，下次进详情页 sweep 再删
+      }
+    }
+  }
+
   async function uploadEditPicked(name: string, path: string): Promise<void> {
     if (path.length == 0) {
       return;
@@ -3289,6 +3235,7 @@
         return;
       }
       replaceEditFile(path, false, false, fileKey);
+      addPendingUploadKey(fileKey);
     } catch (error) {
       if (hasEditPath(path)) {
         replaceEditFile(path, false, true, "");
@@ -3329,6 +3276,7 @@
           showActionMessage(apiResMessage(res));
           return;
         }
+        removePendingUploadKey(removed.fileKey);
       } catch (error) {
         showActionMessage(apiErrorMessage(error));
         return;
@@ -3540,15 +3488,21 @@
     saving.value = true;
     uni.showLoading({ title: t("Mobile.Common.saving"), mask: true });
     try {
+      // 先清空未提交附件兜底名单：提交成功后 fileKey 就归属待办，绝不能被兜底清理误删；
+      // 强杀若发生在清名单之后、提交成功之前，最多留下孤儿文件，不影响已保存数据
+      clearPendingUploadKeys();
       // 状态 + 附件 + 补充说明统一在确认时提交（我分配的 → /submit，我要办的 → /participant/submit）
       const submitted = await flushSubmit();
       if (!submitted) {
+        // 提交失败：附件仍未归属待办，把列表里的新传附件记回兜底名单
+        syncPendingUploadKeysFromList();
         uni.hideLoading();
         saving.value = false;
         return;
       }
       if (isCreator.value && hasContentChanged()) {
-        // 创建者：内容有改动才 /update 更新整条待办内容
+        // 创建者：内容有改动才 /update 更新整条待办内容。
+        // 走到这里附件已随提交归属待办，update 失败也不能记回兜底名单
         const updateRes = await apiCalendarUpdate(buildUpdateDto());
         if (apiResCode(updateRes) != SUCCESS_CODE) {
           uni.hideLoading();
@@ -3557,6 +3511,7 @@
           return;
         }
       }
+      confirmedSaved = true;
       uni.hideLoading();
       saving.value = false;
       if (isCreator.value) {
@@ -3642,6 +3597,8 @@
     if (entryMine) {
       pageTitle.value = t("Mobile.Discover.todoDetailTitle");
     }
+    // 强杀兜底：先清掉上次会话未确认保存的残留附件
+    sweepPendingUploads();
     loadDetail();
   });
 
@@ -3662,6 +3619,17 @@
   onUnmounted(() => {
     groupToken = groupToken + 1;
     enrichToken = enrichToken + 1;
+  });
+
+  /**
+   * 未确认保存离开页面（系统返回 / 菜单删除待办等）：把本次新上传、未提交的附件删掉。
+   * 确认修改成功路径已置 confirmedSaved，不清理；强杀场景由下次进页的 sweepPendingUploads 兜底。
+   */
+  onUnload(() => {
+    if (confirmedSaved) {
+      return;
+    }
+    void cleanupUnsubmittedUploads();
   });
 </script>
 

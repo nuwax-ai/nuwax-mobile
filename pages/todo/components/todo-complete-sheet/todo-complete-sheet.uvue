@@ -10,6 +10,7 @@
     :round="true"
     :close-on-slide-down="false"
     :z-index="1500"
+    @update-visible="onPopupVisibleChange"
   >
     <view class="sheet">
       <!-- 标题与关闭 -->
@@ -102,6 +103,7 @@
   import ChatStagedSpinner from "@/components/chat-staged-spinner/chat-staged-spinner.uvue";
   import SpinLoading from "@/subpackages/components/spin-loading/spin-loading.uvue";
   import { shortTodoFileName, todoFileIcon } from "../todo-file-label.uts";
+  import { addPendingUploadKey, clearPendingUploadKeys, readPendingUploadKeys, removePendingUploadKey } from "@/utils/todoPendingUploads.uts";
 
   const emit = defineEmits<{
     done: [];
@@ -328,7 +330,64 @@
     files.value = empty;
   }
 
+  /** 本次弹层是否已确认提交成功：关闭 / 重开时不再清理这些已归属待办的附件。 */
+  let confirmedDone = false;
+
+  /** 强杀兜底：上次会话没提交的残留附件，打开弹层时统一删除并清空名单。 */
+  function sweepPendingUploads(): void {
+    const keys = readPendingUploadKeys();
+    if (keys.length == 0) {
+      return;
+    }
+    clearPendingUploadKeys();
+    for (let i = 0; i < keys.length; i++) {
+      apiCalendarAttachmentDelete(keys[i]).catch((_error: any | null) => {});
+    }
+  }
+
+  /**
+   * 丢弃未提交的新传附件：清空列表并把已上传的调删除接口删掉。
+   * 弹层里的附件都是本次新选的，没有回显老附件，不需要排除。
+   * 上传中的行因列表被清空，上传完成时会走「行已删除」分支自行删除服务器文件。
+   */
+  async function discardUnsubmittedUploads(): Promise<void> {
+    const current = files.value;
+    files.value = [];
+    layoutScroll();
+    for (let i = 0; i < current.length; i++) {
+      const file = current[i];
+      if (file.fileKey.length == 0) {
+        continue;
+      }
+      try {
+        const res = await apiCalendarAttachmentDelete(file.fileKey);
+        if (apiResCode(res) == SUCCESS_CODE) {
+          removePendingUploadKey(file.fileKey);
+        }
+      } catch (_error) {
+        // 删除失败不阻塞关闭；兜底名单还在，下次打开弹层 / 进详情页兜底再删
+      }
+    }
+  }
+
+  /** 弹层关闭（右上角 X / 蒙层点击 / 父级调用）统一走这里。 */
+  function onPopupVisibleChange(visible: boolean): void {
+    if (visible) {
+      return;
+    }
+    if (!confirmedDone) {
+      void discardUnsubmittedUploads();
+    }
+  }
+
   function open(payload: string): void {
+    // 上次未提交就关掉的重开残留（保险起见，正常关闭路径已在关闭时清理过）
+    if (!confirmedDone) {
+      void discardUnsubmittedUploads();
+    }
+    confirmedDone = false;
+    // 强杀兜底：先清掉上次会话没提交的残留附件
+    sweepPendingUploads();
     eventId = "";
     asCreator.value = false;
     ownPart.value = false;
@@ -455,6 +514,7 @@
         return;
       }
       replaceFile(path, false, false, fileKey);
+      addPendingUploadKey(fileKey);
     } catch (error) {
       if (hasFilePath(path)) {
         replaceFile(path, false, true, "");
@@ -497,6 +557,7 @@
           }
           return;
         }
+        removePendingUploadKey(removed.fileKey);
       } catch (error) {
         showError(error);
         return;
@@ -571,6 +632,12 @@
         message = apiResMessage(res);
       }
       if (code == SUCCESS_CODE) {
+        // 提交成功：附件已归属待办，移出兜底名单，关闭时不再清理
+        const submittedKeys = collectFileKeys();
+        for (let i = 0; i < submittedKeys.length; i++) {
+          removePendingUploadKey(submittedKeys[i]);
+        }
+        confirmedDone = true;
         close();
         emit("done");
       } else if (message.length > 0) {

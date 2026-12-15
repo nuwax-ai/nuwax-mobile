@@ -83,7 +83,7 @@ interface CallEvent extends MediaEvent {
   action?: string; inviteId?: string; convId?: string; msgId?: string; roomName?: string;
   title?: string; mediaType?: string; passcode?: string; handoffExpiresAt?: number;
   callerName?: string; callerAvatar?: string;
-  stage?: string; result?: string; background?: boolean; count?: number; observedAt?: number;
+  stage?: string; result?: string; category?: string; background?: boolean; count?: number; observedAt?: number;
 }
 interface PushInvitation {
   type?: string; scene?: string; callId: string; convId: string; msgId: string;
@@ -167,10 +167,13 @@ export class VoipBridge {
     VoipBridge.diagnosticEnabled = enabled
     if (!enabled) { VoipBridge.diagnosticQueue = []; VoipBridge.diagnosticDropped = 0 }
   }
-  static diagnostic(stage: string, result: string, action: string = 'none'): void {
+  static diagnosticCategory(type: string): string {
+    return ['snapshot', 'localEnded', 'meetingInvite', 'meetingInviteSignal', 'busyIncoming', 'error', 'connected', 'openPage'].includes(type) ? type : 'other'
+  }
+  static diagnostic(stage: string, result: string, action: string = 'none', category: string = 'other'): void {
     if (!VoipBridge.diagnosticEnabled) return
     VoipBridge.diagnosticQueue.push({ type: 'nativeDiagnostic', scope: VoipBridge.configuration?.scope ?? '',
-      stage, result, action, background: VoipBridge.background, observedAt: Date.now() })
+      stage, result, action, category, background: VoipBridge.background, observedAt: Date.now() })
     if (VoipBridge.diagnosticQueue.length > 128) { VoipBridge.diagnosticQueue.shift(); VoipBridge.diagnosticDropped++ }
   }
   static commands: string[] = []
@@ -209,7 +212,7 @@ export class VoipBridge {
       systemRingingOnly: !!VoipBridge.nativeId && snapshot?.state === 'ringing' && snapshot.calleeId === VoipBridge.configuration?.userId,
       selected: type === 'audioRoute' ? VoipBridge.audioRoute : undefined }
     VoipBridge.queue.push(event)
-    if (VoipBridge.queue.length > 256) { VoipBridge.queue.shift(); VoipBridge.diagnostic('queue', 'overflow') }
+    if (VoipBridge.queue.length > 256) { const removed = VoipBridge.queue.shift(); if (removed) VoipBridge.diagnostic('queue', 'overflow', 'none', VoipBridge.diagnosticCategory(removed.type)) }
     VoipBridge.listeners.forEach(callback => callback())
   }
   static drain(): string {
@@ -581,7 +584,7 @@ export class VoipBridge {
       // receiveInvitation 里没有局部 config（verifiedInvitation 才有），只能从单例配置取。
       VoipBridge.queue.push({ type: 'busyIncoming', scope: VoipBridge.configuration?.scope ?? '', callId: next.callId,
         callerName: next.callerDisplayName ?? '', callerAvatar: next.callerAvatar ?? '', mediaType: next.mediaType })
-      if (VoipBridge.queue.length > 256) { VoipBridge.queue.shift(); VoipBridge.diagnostic('queue', 'overflow') }
+      if (VoipBridge.queue.length > 256) { const removed = VoipBridge.queue.shift(); if (removed) VoipBridge.diagnostic('queue', 'overflow', 'none', VoipBridge.diagnosticCategory(removed.type)) }
       VoipBridge.listeners.forEach(callback => callback())
       VoipBridge.notifyBusinessEnd(next, 'busy')
       VoipBridge.rememberCallId(VoipBridge.terminal, next.callId)
@@ -1406,7 +1409,7 @@ export class VoipBridge {
       if (VoipBridge.pendingIncoming === pending) VoipBridge.dismissPendingIncoming()
     }
     VoipBridge.queue.push(event)
-    if (VoipBridge.queue.length > 256) { VoipBridge.queue.shift(); VoipBridge.diagnostic('queue', 'overflow') }
+    if (VoipBridge.queue.length > 256) { const removed = VoipBridge.queue.shift(); if (removed) VoipBridge.diagnostic('queue', 'overflow', 'none', VoipBridge.diagnosticCategory(removed.type)) }
     const context = VoipBridge.context
     if (action === 'accept' && context && VoipBridge.background) {
       context.startAbility({ bundleName: context.abilityInfo.bundleName, moduleName: context.abilityInfo.moduleName,
@@ -1792,8 +1795,9 @@ export class VoipBridge {
     if (VoipBridge.current) VoipBridge.action(VoipBridge.current.state === 'ringing' && VoipBridge.current.calleeId === VoipBridge.configuration?.userId ? 'reject' : 'end')
     VoipBridge.generation++; VoipBridge.stopSocket(); VoipBridge.stream?.destroy(); VoipBridge.stream = null
     if (VoipBridge.retry >= 0) clearTimeout(VoipBridge.retry)
-    VoipBridge.finish('sessionChanged'); VoipBridge.configuration = null; VoipBridge.terminal.clear(); VoipBridge.reportedInvitations.clear()
-    VoipBridge.handledMeetingMessages.clear(); if (VoipBridge.queue.length > 0) VoipBridge.diagnostic('queue', 'reset')
+    VoipBridge.finish('sessionChanged'); if (VoipBridge.queue.length > 0) VoipBridge.diagnostic('queue', 'reset')
+    VoipBridge.configuration = null; VoipBridge.terminal.clear(); VoipBridge.reportedInvitations.clear()
+    VoipBridge.handledMeetingMessages.clear()
     VoipBridge.queue = []; VoipBridge.cursor = ''; VoipBridge.diagnosticEnabled = false
     VoipBridge.background = true
     try { asset.removeSync(VoipBridge.sessionQuery(true)) } catch (_) {}

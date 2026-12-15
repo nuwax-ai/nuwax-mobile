@@ -94,10 +94,14 @@ object VoipBridge {
     @JvmStatic fun setDiagnosticEnabled(enabled: Boolean) {
         scope.launch { diagnosticEnabled = enabled; if (!enabled) { diagnosticQueue.clear(); diagnosticDropped.set(0) } }
     }
-    private fun diagnostic(stage: String, result: String, action: String = "none") {
+    private fun diagnosticCategory(type: String): String = when (type) {
+        "snapshot", "localEnded", "meetingInvite", "meetingInviteSignal", "busyIncoming", "error", "connected", "openPage" -> type
+        else -> "other"
+    }
+    private fun diagnostic(stage: String, result: String, action: String = "none", category: String = "other") {
         if (!diagnosticEnabled) return
         diagnosticQueue.add(JSONObject().put("type", "nativeDiagnostic").put("scope", config.optString("scope"))
-            .put("stage", stage).put("result", result).put("action", action).put("background", hidden)
+            .put("stage", stage).put("result", result).put("action", action).put("category", category).put("background", hidden)
             .put("observedAt", System.currentTimeMillis()))
         while (diagnosticQueue.size > 128) { if (diagnosticQueue.poll() != null) diagnosticDropped.incrementAndGet() }
     }
@@ -812,7 +816,7 @@ object VoipBridge {
     private fun emitMeetingInviteSignal(event: JSONObject) {
         queue.add(JSONObject().put("type", "meetingInviteSignal").put("scope", config.optString("scope"))
             .put("event", event))
-        while (queue.size > 256) { queue.poll(); diagnostic("queue", "overflow") }
+        while (queue.size > 256) { val removed = queue.poll(); if (removed != null) diagnostic("queue", "overflow", category = diagnosticCategory(removed.optString("type"))) }
     }
     internal fun nativeVisible(id: String, visible: Boolean, onEnded: (() -> Unit)? = null) {
         trace(if (visible) "native call activity visible" else "native call activity hidden")
@@ -1005,13 +1009,13 @@ object VoipBridge {
         val event = JSONObject().put("type", type).put("scope", config.optString("scope")).put("callId", current?.optString("callId") ?: "")
         if (key.isNotEmpty()) event.put(key, value)
         queue.add(event)
-        while (queue.size > 256) { queue.poll(); diagnostic("queue", "overflow") }
+        while (queue.size > 256) { val removed = queue.poll(); if (removed != null) diagnostic("queue", "overflow", category = diagnosticCategory(removed.optString("type"))) }
     }
     private fun emitSnapshot(value: JSONObject) {
         val event = JSONObject().put("type", "snapshot").put("scope", config.optString("scope"))
             .put("callId", value.optString("callId")).put("snapshot", JSONObject(value.toString())).put("nativeIncomingUI", true)
         queue.add(event)
-        while (queue.size > 256) { queue.poll(); diagnostic("queue", "overflow") }
+        while (queue.size > 256) { val removed = queue.poll(); if (removed != null) diagnostic("queue", "overflow", category = diagnosticCategory(removed.optString("type"))) }
     }
     @JvmStatic fun drainEvents(): String {
         val result = JSONArray()
@@ -1172,7 +1176,7 @@ object VoipBridge {
             queue.add(JSONObject().put("type", "busyIncoming").put("scope", config.optString("scope"))
                 .put("callId", id).put("callerName", next.optString("callerDisplayName"))
                 .put("callerAvatar", next.optString("callerAvatar")).put("mediaType", media))
-            while (queue.size > 256) { queue.poll(); diagnostic("queue", "overflow") }
+            while (queue.size > 256) { val removed = queue.poll(); if (removed != null) diagnostic("queue", "overflow", category = diagnosticCategory(removed.optString("type"))) }
             context?.let { Toast.makeText(it, label("busyIncomingNotice"), Toast.LENGTH_LONG).show() }
             notifyBusinessEnd(next, "busy"); terminal.add(id); return
         }
@@ -1326,7 +1330,7 @@ object VoipBridge {
             .put("passcode", meeting.optString("passcode"))
             .put("convId", meeting.optString("convId")).put("msgId", meeting.optString("msgId"))
         queue.add(event)
-        while (queue.size > 256) { queue.poll(); diagnostic("queue", "overflow") }
+        while (queue.size > 256) { val removed = queue.poll(); if (removed != null) diagnostic("queue", "overflow", category = diagnosticCategory(removed.optString("type"))) }
     }
 
     /**

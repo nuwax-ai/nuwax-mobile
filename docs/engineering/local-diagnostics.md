@@ -120,7 +120,7 @@ const listDiagnostics = createListDiagnosticPerformance("/pages/example/example"
 - `custom.im.message.receive` 与 `custom.im.message.dispatched`：普通 WS 消息收到、尝试发送 ACK 和同步分发完成；`kind` 区分普通消息、单人通话和会议邀请，`ack=1` 仅表示适配器接受发送，不证明服务端收到或消息已落盘。分发完成也不代表每个订阅者或界面处理成功。日志没有消息标识，只能按时间和顺序观察，不能精确匹配并发消息。
 - `custom.im.push.receive`：JS 收到的推送类别、点击／接收以及相邻重复事件是否被过滤。系统或原生层直接处理且未交付 JS 的推送不会出现在这里。
 - `custom.voip.signal.ws`：普通 IM WS 收到的单人通话控制信号类型。原生通话使用独立连接，不能以此事件缺失判断服务端未发送。
-- `custom.voip.native.drain`：JS 每次取出的原生事件数量；`scope_discard` 表示因会话范围不符而丢弃。`snapshot` 记录状态、是否被状态机接受、是否为首次通话和原生来电 UI 标志；`ended` 记录结束事件与当前通话是否匹配。事件时间为 JS 取出时间，并非原生接收时间。
+- `custom.voip.native.drain`：JS 每次取出的原生事件数量；`scope_discard` 表示业务事件因会话范围不符而丢弃。`snapshot` 记录状态、是否被状态机接受、是否为首次通话和原生来电 UI 标志；`ended` 记录结束事件与当前通话是否匹配。事件时间为 JS 取出时间，并非原生接收时间。
 
 补充的媒体时间线（`custom.media.*`）使用 `kind=call/meeting` 区分单人通话和会议。`attempt` 是该类型在当前进程中的临时序号，`0` 表示无法关联；重启后会重置，不能跨设备关联。`dial` 是一次拨号操作的进程内序号，用于关联拨号开始与结果。
 
@@ -129,7 +129,7 @@ const listDiagnostics = createListDiagnosticPerformance("/pages/example/example"
 - `presentation`：应用页面显示或隐藏，不等于系统全屏界面已关闭。`session.end` 记录原生本地结束或会议断开请求；会议断开可能由业务主动退出或连接校准触发。
 - `native`：独立原生诊断缓冲记录的信令匹配、业务队列溢出／清空以及部分平台界面事件；`action` 为已知通话控制类型，`background` 是原生观测时的状态（`-1` 为未知），`duration_ms` 是原生观测到 JS 取出的延迟。`stage=diagnostic_queue result=overflow` 的 `count` 表示诊断缓冲自身丢弃的记录数；`stage=queue result=overflow` 的 `category` 是被丢弃原生事件的白名单类别，`other` 表示不在白名单。`reset_requested` 表示应用请求重置，并不证明原生队列已清空；`reset` 表示原生层观察到非空队列被重置。Android 的 `presentation visible/hidden` 是原生 Activity 显隐，鸿蒙的 `requested/failed` 是拉起原生界面的请求／失败，不代表页面已显示或关闭。
 
-原生诊断缓冲不占用业务事件队列；应用刷新本地诊断状态或修改开关时同步原生采集，关闭后清除缓冲。其记录需要 JS 运行后取出并写入文件；初始化前产生的旧会话事件仍可能被会话隔离丢弃。`custom.media.native.status` 的 `requested` 只表示启用调用已提交，`unavailable` 表示调用失败，不能用缺少原生事件推断信令未到。重置产生的脱敏事件可以在后续初始化时取出；如果退出后没有重新初始化、进程结束或诊断开关关闭，仍可能无法保存。进程被杀、JS 未恢复、队列重置或旧基座不支持时可能没有记录，不能将缺失视为未收到信号或未发生溢出。原生信令日志还不包含通话关联序号，多个并发会话需谨慎按时间分析。设备间时钟可能不一致，不能用跨设备时间差直接计算信令耗时。
+原生诊断缓冲不占用业务事件队列；应用刷新本地诊断状态或修改开关时同步原生采集，关闭后清除缓冲。其记录需要 JS 运行后取出并写入文件；`custom.media.native` 的 `scope=current` 表示与当前原生会话范围一致，`scope=previous` 表示初始化前或其他范围的脱敏事件，不能认定属于当前通话；不输出实际范围标识。旧范围业务事件仍会被隔离。`custom.media.native.status` 的 `requested` 只表示启用调用已提交，`unavailable` 表示调用失败，不能用缺少原生事件推断信令未到。重置产生的脱敏事件可以在后续初始化时取出；如果退出后没有重新初始化、进程结束或诊断开关关闭，仍可能无法保存。进程被杀、JS 未恢复、队列重置或旧基座不支持时可能没有记录，不能将缺失视为未收到信号或未发生溢出。原生信令日志还不包含通话关联序号，多个并发会话需谨慎按时间分析。设备间时钟可能不一致，不能用跨设备时间差直接计算信令耗时。
 
 这些埋点不含账号、消息内容、会话或通话标识，适合对照单次复现，无法精确关联高度并发的多个通话。JS 取出数量不包含此前已溢出或重置的业务事件；日志缺失也可能是后台调度、进程终止、系统推送未交付或日志未及时落盘，不能据此单独断定丢包或队列被冲掉。信令匹配不等于完成状态变更；部分平台的原生 UI 实际关闭仍需平台日志或设备抓取辅助确认。
 

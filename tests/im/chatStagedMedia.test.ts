@@ -1,7 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { ImMsgAtt, ImMsgRow as Row } from "../../pages/message/components/chat-view-model/message-types.uts";
 import { failedPayloadToRow, failedRowToPayload } from "../../pages/message/components/chat-view-model/outbox.uts";
-import type { UploadResult } from "../../utils/fileUploader.uts";
 import { ChatStagedMedia, readStagedMedia, serializeStagedMedia, stagedMediaMime, stagedMediaName } from "../../utils/im/chatStagedMedia.uts";
 import { classifyKind, extOf, urlExtOf } from "../../utils/imChatAttachments.uts";
 import { loadUtsClass } from "./runtimeHarness";
@@ -20,7 +19,7 @@ function chatHarness() {
   const messages = ref<Row[]>([]);
   const media = {
     stopChatAudio: vi.fn(), pauseChatVideos: vi.fn(), chatMediaOrigins: new Map(),
-    resolveRowMedia() {}, resolveSentAttRemote: vi.fn(), preloadChatVideos() {},
+    resolveRowMedia() {}, continueSentVideo: vi.fn(), resolveSentAttRemote: vi.fn(), preloadChatVideos() {},
     localSendPreviewOf: (path: string) => path,
   };
   const session = {
@@ -44,8 +43,9 @@ function chatHarness() {
     media, attachments: null as any,
   };
   const api = {
-    uploadSingleFile: vi.fn(async (path: string, _id: string, _progress: unknown, name: string): Promise<UploadResult> => ({
-      success: true, file: { url: `/api/f/${encodeURIComponent(path)}`, name, type: "application/octet-stream", size: 123 },
+    uploadSingleFile: vi.fn(async (path: string, _id: string, _progress: unknown, name: string) => ({
+      success: true, uploadPath: path.startsWith("content://") ? "/cache/upload.mp4" : path,
+      file: { url: `/api/f/${encodeURIComponent(path)}`, name, type: "application/octet-stream", size: 123 },
     })),
     apiImSendRichTextMsg: vi.fn(async (..._args: string[]) => ({ code: "0" })),
     apiImSendMediaMsg: vi.fn(async (..._args: unknown[]) => ({ code: "0" })),
@@ -65,7 +65,7 @@ function chatHarness() {
       ...shared, ...api, ImMsgRow: Row, ImMsgAtt, classifyKind, extOf, urlExtOf, stagedMediaName, stagedMediaMime,
       SUCCESS_CODE: "0", apiResCode: (res: { code: string }) => res.code,
       apiResData: () => null, apiResMessage: () => "",
-      buildConfirmedRow: (_data: unknown, row: Row) => ({ ...row, outgoingMedia: [], status: 1 }),
+      buildConfirmedRow: (_data: unknown, row: Row) => ({ ...row, msgId: "confirmed", videoCoverUrl: "", outgoingMedia: [], status: 1 }),
       ChatOutbox: class {
         journalOutgoingRow() {}
         beginMediaSend() { return true; }
@@ -83,7 +83,7 @@ function chatHarness() {
   const attachments = new Attachments(view);
   view.attachments = attachments;
   const delivery = new Delivery(view);
-  delivery.queueMediaRow = vi.fn();
+  delivery.queueMediaRow = vi.fn(delivery.queueMediaRow.bind(delivery));
   delivery.localFileReadable = vi.fn(() => true);
   delivery.sendWithRow = vi.fn();
   return { attachments, delivery, composer: view.composer, messages, uni, media, session, ...api };
@@ -104,6 +104,26 @@ describe("composer send", () => {
 });
 
 describe("media send lifecycle", () => {
+  it.each(["", "with caption"])("keeps the selected video and its cover across confirmation (%s)", async (caption) => {
+    const h = chatHarness();
+    const video = media("content://media/external/video/123", "video");
+    video.poster = "/tmp/thumb.jpg";
+    h.attachments.stagedImages.value = [video];
+    expect(h.delivery.dispatchStagedSend(caption)).toBe(true);
+    expect(h.messages.value[0].videoCoverUrl).toBe(video.poster);
+    await h.delivery.mediaSendChain;
+    const confirmed = h.messages.value[0];
+    expect(confirmed.status).toBe(1);
+    expect(confirmed.videoUrl).toBe("/api/f/" + encodeURIComponent(video.localPath));
+    expect(confirmed.videoLocalSource).toBe("/cache/upload.mp4");
+    expect(confirmed.videoCoverUrl).toBe(video.poster);
+    expect(confirmed.videoPlayUrl).toBe("");
+    expect(h.media.continueSentVideo).toHaveBeenCalledWith("local-1", confirmed);
+    const sent = JSON.stringify([h.apiImSendMediaMsg.mock.calls, h.apiImSendRichTextMsg.mock.calls]);
+    expect(sent).not.toContain(video.poster);
+    expect(sent).not.toContain(confirmed.videoLocalSource);
+  });
+
   it("continues upload and sends the image after the chat page is unloaded", async () => {
     const h = chatHarness();
     h.session.isChatCurrent = () => false;

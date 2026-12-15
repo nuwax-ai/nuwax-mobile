@@ -74,11 +74,20 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("keeps the video cover separa
   const cover = await api.resolveLocalMediaFile(url, "video", "g", async () => "/tmp/cover.jpg", "video-cover-v1");
   expect(video).not.toBe(cover);
   expect(cover).toMatch(/\.jpg$/);
+  api.rememberLocalVideoAspect(url, "g", video, 16 / 9);
+  expect(api.peekLocalVideoAspect(url, "g")).toBe(0);
+  api.rememberLocalVideoAspect(url, "g", cover, 9 / 16);
+  expect(api.peekLocalVideoAspect(url, "other")).toBe(0);
+  expect(api.peekLocalVideoAspect(url, "g")).toBe(9 / 16);
+  // A normal index write carries the hint without rewriting the JPEG.
+  await api.lookupLocalMediaFile(url, "video", "other");
   const restarted = h.open();
   expect(await restarted.lookupLocalMediaFile("/api/f/s3/b/video.mp4?ak=new", "video", "g")).toBe(video);
   expect(await restarted.lookupLocalMediaFile("/api/f/s3/b/video.mp4?ak=new", "video", "g", "video-cover-v1")).toBe(cover);
   expect(await restarted.lookupLocalMediaFile("/api/f/s3/b/video.mp4?sk=unknown", "video", "g", "video-cover-v1")).toBe("");
+  expect(restarted.peekLocalVideoAspect(url, "g")).toBe(9 / 16);
   restarted.invalidateLocalMediaFile(url, "video-cover-v1");
+  expect(restarted.peekLocalVideoAspect(url, "g")).toBe(0);
   expect(await restarted.lookupLocalMediaFile(url, "video", "g")).toBe(video);
   expect(await restarted.lookupLocalMediaFile(url, "video", "g", "video-cover-v1")).toBe("");
 });
@@ -116,7 +125,7 @@ function recoveryHarness(initialIndex: string | null, initialFiles: Record<strin
   const open = () => loadUtsClass("utils/im/localMediaCache.uts", `({
     readLocalAvatarPaths: typeof readLocalAvatarPaths == 'function' ? readLocalAvatarPaths : null,
     recentChatImageRequests: typeof recentChatImageRequests == 'function' ? recentChatImageRequests : null,
-    resolveLocalMediaFile, peekLocalChatImage, lookupLocalMediaFile, invalidateLocalMediaFile, getLocalMediaSummary, clearLocalMedia
+    resolveLocalMediaFile, peekLocalChatImage, peekLocalVideoAspect, rememberLocalVideoAspect, lookupLocalMediaFile, invalidateLocalMediaFile, getLocalMediaSummary, clearLocalMedia
   })`, {
     uni: { env: { USER_DATA_PATH: "/data" }, getFileSystemManager: () => fs,
       getStorageSync: key => settings.get(key), setStorageSync: (key, value) => settings.set(key, value),

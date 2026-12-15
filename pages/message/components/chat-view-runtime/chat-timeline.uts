@@ -8,7 +8,7 @@ import type { RequestResponse } from "@/types/interfaces/request";
 import { computed, nextTick, ref, toRaw, watch } from "vue";
 import { ImMsgRow } from "../chat-view-model/message-types";
 import { pictureContentHeight } from "../chat-view-model/picture-layout";
-import { applyAgentStatusToRow, mergeRowAgentDetail, msgRowPosKey, parseReactions, reactionsEqual, readBool, readNumber, readString } from "../chat-view-model/message-record";
+import { applyAgentStatusToRow, chatInsertIndex, compareChatRows, mergeRowAgentDetail, parseReactions, reactionsEqual, readBool, readNumber, readString } from "../chat-view-model/message-record";
 import { SUCCESS_CODE } from "@/constants/codes.constants";
 import { apiImMessages, apiImMsgDetail } from "@/servers/im";
 import { apiResCode, apiResData } from "@/utils/apiResponse";
@@ -1170,14 +1170,7 @@ export class ChatTimeline {
       noteImLocalSeq(this.view.session.convId.value, maxSeq);
     }
     if (changed.size == 0) return false;
-    // 本地未确认行 seq=0：失败行按创建锚回到发送时刻的位置（否则文件发送失败后，
-    // 后续成功发送的消息会显示到失败文件上方）；发送中行仍固定末尾。键语义见 msgRowPosKey。
-    rows.sort((a: ImMsgRow, b: ImMsgRow): number => {
-      const ka = msgRowPosKey(a);
-      const kb = msgRowPosKey(b);
-      if (ka != kb) return ka - kb;
-      return a.sendTime - b.sendTime;
-    });
+    rows.sort((a: ImMsgRow, b: ImMsgRow): number => compareChatRows(a, b));
     this.messages.value = rows;
     // 拉取快照可能带入对端回复/已读变化：赋值后重算合成标记，借去抖重建上屏
     this.view.realtime.recomputeAgentP2pMarks();
@@ -1222,15 +1215,7 @@ export class ChatTimeline {
     });
   }
 
-  /**
-   * 向上翻页专用头部插入（Anchor Position Restoration 第 3 步）：
-   * 在非响应式数组上构造整页，再一次提交。已渲染消息的原始行对象和 key 保持稳定。
-   * ★接口返回即正序（旧→新；后端 listHistory 已 DESC→ASC 反转，2026-10-24 真机日志
-   *   实证 records[0].seq < records[last].seq），必须按原序遍历——首版误按降序倒遍历，
-   *   整页插反致表头变成该页最新一条，翻页游标（列表首行 seq）错位，下一页 19/20
-   *   重复被去重丢弃，表现为「一次只加载很少的数据」。末尾按 seq 排序兜底防契约再变。
-   * 边界行重复按 msgId 去重防御。
-   */
+  /** 在非响应式数组上构造整页，再一次提交。按 msgId 去重，保持原有行对象和 key。 */
   private prependHistoryRecords(records: UTSJSONObject[]): boolean {
     if (!this.view.session.isChatCurrent()) return false;
     if (records.length == 0) return false;
@@ -1247,9 +1232,14 @@ export class ChatTimeline {
       existing.add(msgId);
       fresh.push(this.view.presentation.readMsgRow(record, true));
     }
-    fresh.sort((a: ImMsgRow, b: ImMsgRow): number => a.seq - b.seq);
     if (fresh.length == 0) return false;
-    this.messages.value = fresh.concat(rows);
+    fresh.sort((a: ImMsgRow, b: ImMsgRow): number => compareChatRows(a, b));
+    const merged = fresh.concat(rows);
+    // 分页依据 seq，正常整页直接前插。仅在时间交错时重排。
+    if (rows.length > 0 && compareChatRows(fresh[fresh.length - 1], rows[0]) > 0) {
+      merged.sort((a: ImMsgRow, b: ImMsgRow): number => compareChatRows(a, b));
+    }
+    this.messages.value = merged;
     return true;
   }
 
@@ -1288,7 +1278,7 @@ export class ChatTimeline {
       while (true) {
         res = await apiImMessages(convId, cursor, this.MSG_PAGE_SIZE);
         if (generation != this.historyGaps.generation || !this.view.session.isChatCurrent() || this.view.session.convId.value != convId) return;
-        if (beforeSeq > 0 && this.messages.value.length > 0 && this.messages.value[0].seq != beforeSeq) return;
+        if (beforeSeq > 0 && this.messages.value.length > 0 && this.historyGaps.oldestSeq() != beforeSeq) return;
         if (apiResCode(res) != SUCCESS_CODE) break;
         const page = apiResData<UTSJSONObject>(res) as UTSJSONObject | null;
         if (page == null || page["records"] == null || (page["records"] as UTSJSONObject[]).length > 0 || !readBool(page, "hasMore")) break;
@@ -1321,6 +1311,7 @@ export class ChatTimeline {
       if (recordsRaw != null) {
         const records = recordsRaw as UTSJSONObject[];
         recordCount = records.length;
+        this.historyGaps.noteHistoryPage(records);
         // 翻页的消息与锚点同批提交，不能先渲染新增的顶部消息，再 nextTick 拉回。
         // 守卫：Android 原生 preDraw 补偿 / iOS·H5 rAF 轮询（精确回位）；鸿蒙元素滚动 API
         // 缺口 + 模板捕获顶限（255 硬限）不可绑 scroll-top，走 scroll-into-view 兜底——
@@ -1364,7 +1355,7 @@ export class ChatTimeline {
     if (this.hasMore.value != true || this.messages.value.length == 0) {
       return;
     }
-    // beforeSeq = 当前列表最小 seq（翻页游标，仍取列表首行）；
+    // 翻页取历史页最小 seq，展示首行可能来自更高的号段。
     // 锚点行=视口内第一条可见行（微信式：守卫保持用户正在看的行，而非列表首行）
     const anchorRow = this.firstVisibleRowKey();
     if (anchorRow.historyReservedHeight > 0) {
@@ -1372,7 +1363,7 @@ export class ChatTimeline {
       return;
     }
     const firstKey = anchorRow.msgId;
-    const oldestSeq = this.messages.value[0].seq;
+    const oldestSeq = this.historyGaps.oldestSeq();
     this.entryFollowLatest = false;
     this.cancelSettle();
     this.scrollAnchor.value = "";
@@ -1647,10 +1638,10 @@ export class ChatTimeline {
       if (dataObj == null || dataObj["records"] == null) return;
       const records = dataObj["records"] as UTSJSONObject[];
       if (records.length > 0) {
-        const headSeqBefore = this.messages.value.length > 0 ? this.messages.value[0].seq : 0;
+        const headSeqBefore = this.historyGaps.oldestSeq();
         this.historyGaps.trackPage(records);
         this.mergeSyncedMessages(records);
-        if (this.messages.value.length > 0 && (headSeqBefore == 0 || this.messages.value[0].seq < headSeqBefore)) {
+        if (this.messages.value.length > 0 && (headSeqBefore == 0 || this.historyGaps.oldestSeq() < headSeqBefore)) {
           this.hasMore.value = readBool(dataObj, "hasMore");
         }
         this.view.realtime.refreshReadStatus();
@@ -1754,11 +1745,11 @@ export class ChatTimeline {
             break;
           }
           pages++;
-          const oldestSeq = this.messages.value[0].seq;
+          const oldestSeq = this.historyGaps.oldestSeq();
           await this.runLocatedPage(oldestSeq);
           if (!this.view.session.isChatCurrent()) return;
           // 空页/网络失败：游标不动再翻也是同一页，直接走未命中收口
-          if (this.messages.value.length == 0 || this.messages.value[0].seq >= oldestSeq) {
+          if (this.messages.value.length == 0 || this.historyGaps.oldestSeq() >= oldestSeq) {
             break;
           }
         }
@@ -1848,18 +1839,13 @@ export class ChatTimeline {
   // 设计原则：
   // - 仅当 payload.convId == 当前会话时处理（避免在 A 会话页收到 B 会话消息造成 UI 错位）
   // - 按 msgId 去重：已在 messages.value 中的跳过（重连重传 / HTTP /sync 兜底都可能重复）
-  // - 按 seq 插入到正确位置：messages.value 是「老→新」升序，找到第一个 seq > row.seq 的位置
   // - MSG_RECV_ACK 由 ImWsClient 内部自动回，业务层不感知
 
   /**
-   * 把 row 按 seq 升序插入到 messages.value 的正确位置（去重后）。
-   * messages.value 是「老→新」升序：插入点 = 第一个 seq > row.seq 的索引；否则末尾追加。
-   */
-  /**
-   * 按 msgId 去重 + seq 升序插入一条消息。
+   * 按 msgId 去重后插入展示时间线。
    * @param autoScroll true=实时消息插到末尾时滚到底（WS 下行）；false=静默同步不打断用户浏览
    */
-  insertMessageBySeq(row: ImMsgRow, autoScroll: boolean): void {
+  insertTimelineMessage(row: ImMsgRow, autoScroll: boolean): void {
     const rows = this.messages.value;
     // 去重
     for (let i = 0; i < rows.length; i++) {
@@ -1867,15 +1853,7 @@ export class ChatTimeline {
         return;
       }
     }
-    const key = msgRowPosKey(row);
-    let insertAt = rows.length;
-    for (let i = 0; i < rows.length; i++) {
-      const otherKey = msgRowPosKey(rows[i]);
-      if (otherKey > key || (otherKey == key && rows[i].sendTime > row.sendTime)) {
-        insertAt = i;
-        break;
-      }
-    }
+    const insertAt = chatInsertIndex(rows, row);
     rows.splice(insertAt, 0, row);
     this.messages.value = rows;
     // 本机已持有该消息 ⇒ 推进 sync 水位线（seq<=0 的本地未确认行在模块内被忽略）
@@ -1885,7 +1863,7 @@ export class ChatTimeline {
     // <image> 仍持旧地址，表现为「列表里图不显示、点击却能放大」（点击经代理
     // 读到的是新地址）。WS 实时消息与静默同步插入都走本函数。
     // 视频预载：新插入的视频行也自动挂首帧（非视频行扫描零成本）
-    // 滚动到底部：仅当 row 是新增且 seq 大于本地最大 seq（真正的实时消息）；
+    // 滚动到底部：仅当实时消息插在展示末尾；
     // ★仅贴底时才滚（nearChatBottom 由浮钮探测维护）——在读历史时新消息到达
     //   不拽走阅读位置（微信式不打扰），靠右下角「回到底部」浮钮回最新；
     //   未读定位翻页中同样不拽（nearChatBottom 初值 true 未校准，拽了会中途
@@ -1912,7 +1890,7 @@ export class ChatTimeline {
    * 静默同步最新一页（Q2：页面停留/onShow 兜底刷新；不打 loading、不打断滚动）。
    * 与 WS 下行互补：断线重连期间漏的消息、WS 未连上时其他端发的消息都靠这里补。
    * 成功顺带刷新首屏缓存；失败完全静默（下次 onShow/WS 再试）。
-   * ★定义在 insertMessageBySeq 之后、initHistory 之前（UTS→Kotlin 先用后定义报「找不到名称」）。
+   * ★定义在 insertTimelineMessage 之后、initHistory 之前（UTS→Kotlin 先用后定义报「找不到名称」）。
    */
   private latestSyncLoading = false;
 
@@ -2007,7 +1985,7 @@ export class ChatTimeline {
           break;
         }
         pages++;
-        const oldestSeq = this.messages.value[0].seq;
+        const oldestSeq = this.historyGaps.oldestSeq();
         // 不传 preserveAnchor：遮蔽窗内无防跳需求（翻页闪变用户不可见）
         await this.loadHistory(oldestSeq);
         idx = this.messages.value.length - this.entryUnreadSnapshot;
@@ -2077,7 +2055,7 @@ export class ChatTimeline {
       this.loadFailed.value = false;
       this.historyGaps.reset();
       this.messages.value = [];
-      // 缓存即接口原文（降序 新→旧），与 loadHistory 同款逐条 unshift 后头部为最旧
+      this.historyGaps.noteHistoryPage(cached);
       this.mergeSyncedMessages(cached);
       // 失败行发件箱回显（幂等）：缓存/历史重建都会清掉本地行，两条路径都要补
       this.view.delivery.chatOutbox.restoreFailedRows(this.view.session.members.value);

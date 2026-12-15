@@ -811,6 +811,51 @@ export class ChatTimeline {
     }
   }
 
+  private finishSettle(): void {
+    this.listSettled.value = true;
+    // 程序化定位不必然派发 @scroll，落定后主动校准浮钮。
+    this.scheduleJumpLatestCheck(60);
+  }
+
+  // #ifdef APP
+  /** scroll-into-view 写入后原生滚动仍可能滞后一帧。仅首屏贴底时等两次
+   *  采样确认末端已在视口内，短会话同样成立。节点不可测时限次放行。 */
+  private confirmEntryBottom(version: number, attempt: number, wasVisible: boolean): void {
+    this.settleTimer = setTimeout(() => {
+      this.settleTimer = 0;
+      if (version != this.settleVersion || !this.view.session.isChatActive()) return;
+      if (this.scrollAnchor.value != "chat-bottom" || attempt >= 7) {
+        this.finishSettle();
+        return;
+      }
+      const body = uni.getElementById("im-chat-body");
+      const end = uni.getElementById("chat-bottom");
+      let visible = false;
+      if (body != null && end != null) {
+        const viewport = body.getBoundingClientRect();
+        const anchor = end.getBoundingClientRect();
+        if (viewport.height > 0 && anchor.height > 0) {
+          visible = anchor.top >= viewport.top && anchor.top + anchor.height <= viewport.top + viewport.height + 1;
+          // 消息行重排可能使原定位失效，最多补定位一次。
+          if (!visible && attempt == 2) {
+            this.scrollAnchor.value = "";
+            nextTick(() => {
+              if (version == this.settleVersion && this.view.session.isChatActive() && this.scrollAnchor.value == "") {
+                this.scrollAnchor.value = "chat-bottom";
+              }
+            });
+          }
+        }
+      }
+      if (visible && wasVisible) {
+        this.finishSettle();
+        return;
+      }
+      this.confirmEntryBottom(version, attempt + 1, visible);
+    }, 32);
+  }
+  // #endif
+
   scrollToAnchorWithSettle(anchorId: string, followEntry: boolean = false): void {
     this.cancelSettle();
     if (!this.view.session.isChatActive()) {
@@ -837,13 +882,16 @@ export class ChatTimeline {
           nextTick(() => {
             if (!canSettle()) return;
             this.scrollAnchor.value = anchorId;
-            this.listSettled.value = true;
-            // 程序化定位不必然派发 @scroll：落定后主动校准浮钮（滚底→藏，恢复历史位→亮）
-            this.scheduleJumpLatestCheck(60);
+            // #ifdef APP
+            if (anchorId == "chat-bottom" && !this.listSettled.value && this.messages.value.length > 0) {
+              this.confirmEntryBottom(version, 1, false);
+              return;
+            }
+            // #endif
+            this.finishSettle();
           });
         } else {
-          this.listSettled.value = true;
-          this.scheduleJumpLatestCheck(60);
+          this.finishSettle();
         }
       }, 150);
     });

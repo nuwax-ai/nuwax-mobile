@@ -23,10 +23,13 @@ import LiveKitClient
             if !enabled { shared.diagnosticEvents.removeAll(); shared.diagnosticDropped = 0 }
         }
     }
-    private func diagnostic(_ stage: String, _ result: String, _ action: String = "none") {
+    private func diagnosticCategory(_ type: String) -> String {
+        ["snapshot", "localEnded", "meetingInvite", "meetingInviteSignal", "busyIncoming", "error", "connected", "openPage"].contains(type) ? type : "other"
+    }
+    private func diagnostic(_ stage: String, _ result: String, _ action: String = "none", category: String = "other") {
         guard diagnosticEnabled else { return }
         diagnosticEvents.append(["type": "nativeDiagnostic", "scope": configuration["scope"] as? String ?? "",
-                                 "stage": stage, "result": result, "action": action, "background": UIApplication.shared.applicationState != .active,
+                                 "stage": stage, "result": result, "action": action, "category": category, "background": UIApplication.shared.applicationState != .active,
                                  "observedAt": Date().timeIntervalSince1970 * 1000])
         if diagnosticEvents.count > 128 { diagnosticDropped += diagnosticEvents.count - 128; diagnosticEvents.removeFirst(diagnosticEvents.count - 128) }
     }
@@ -160,7 +163,7 @@ import LiveKitClient
     private func emit(_ type: String, _ values: [String: Any] = [:]) {
         var event = values; event["type"] = type; event["scope"] = configuration["scope"] as? String ?? ""
         event["callId"] = snapshot?["callId"] as? String ?? ""
-        events.append(event); if events.count > 256 { events.removeFirst(events.count - 256); diagnostic("queue", "overflow") }
+        events.append(event); while events.count > 256 { let removed = events.removeFirst(); diagnostic("queue", "overflow", category: diagnosticCategory(removed["type"] as? String ?? "")) }
     }
     private func emitSnapshot(_ value: [String: Any]) {
         let incoming = value["state"] as? String == "ringing"
@@ -204,7 +207,7 @@ import LiveKitClient
                 let id = value["callId"] as? String ?? ""
                 guard NuwaxVoipCallPolicy.mayWatch(callID: id, currentID: snapshot?["callId"] as? String, pendingIDs: []) else {
                     events.append(["type": "localEnded", "scope": configuration["scope"] as? String ?? "", "callId": id, "reason": "busy"])
-                    if events.count > 256 { events.removeFirst(events.count - 256); diagnostic("queue", "overflow") }
+                    while events.count > 256 { let removed = events.removeFirst(); diagnostic("queue", "overflow", category: diagnosticCategory(removed["type"] as? String ?? "")) }
                     if let current = snapshot { emitSnapshot(current) }
                     return
                 }

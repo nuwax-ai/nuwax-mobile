@@ -92,15 +92,28 @@ object VoipBridge {
     private val diagnosticQueue = ConcurrentLinkedQueue<JSONObject>()
     @Volatile private var diagnosticEnabled = false
     private val diagnosticDropped = java.util.concurrent.atomic.AtomicInteger(0)
+    @Volatile private var requestedDiagnostics: Boolean? = null
     @JvmStatic fun setDiagnosticEnabled(enabled: Boolean) {
         scope.launch {
+            requestedDiagnostics = enabled
             diagnosticEnabled = enabled
-            context?.getSharedPreferences("nuwax-voip-diagnostics", 0)?.edit()?.putBoolean("enabled", enabled)?.apply()
             if (!enabled) { diagnosticQueue.clear(); diagnosticDropped.set(0) }
         }
     }
-    private fun diagnosticPreference(ctx: Context? = context): Boolean =
-        runCatching { ctx?.getSharedPreferences("nuwax-voip-diagnostics", 0)?.getBoolean("enabled", false) == true }.getOrDefault(false)
+
+    // 推送冷启动时 JS 尚未同步开关。只在后台读诊断模块的授权文件，通话不等待读取。
+    private fun restoreDiagnostics() {
+        requestedDiagnostics?.let { diagnosticEnabled = it; return }
+        val app = context ?: return
+        val owner = generation
+        scope.launch {
+            val enabled = withContext(Dispatchers.IO) {
+                runCatching { java.io.File(app.noBackupFilesDir, "diagnostic-logs-enabled").isFile }.getOrDefault(false)
+            }
+            if (owner == generation && requestedDiagnostics == null) diagnosticEnabled = enabled
+        }
+    }
+
     private fun diagnosticCategory(type: String): String = when (type) {
         "snapshot", "localEnded", "meetingInvite", "meetingInviteSignal", "busyIncoming", "error", "connected", "openPage" -> type
         else -> "other"
@@ -1027,7 +1040,7 @@ object VoipBridge {
                 }
             }
         }
-        diagnosticEnabled = diagnosticPreference()
+        restoreDiagnostics()
         trace(if (business()) "business session accepted" else "development session accepted")
         hidden = activity.get() == null || value.optBoolean("background")
         saveConfig()
@@ -1065,6 +1078,8 @@ object VoipBridge {
     @JvmStatic fun drainEvents(): String {
         val result = JSONArray()
         while (true) result.put(queue.poll() ?: break)
+        // JS 首次确认采集状态前保留原生诊断缓冲，不延迟上面的业务事件。
+        if (requestedDiagnostics != true) return result.toString()
         while (true) result.put(diagnosticQueue.poll() ?: break)
         val dropped = diagnosticDropped.getAndSet(0)
         if (dropped > 0) result.put(JSONObject().put("type", "nativeDiagnostic").put("scope", config.optString("scope"))

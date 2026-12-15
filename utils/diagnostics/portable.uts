@@ -1,4 +1,8 @@
 import { startDiagnosticCrashObserver, stopDiagnosticCrashObserver } from "@/uni_modules/nuwax-diagnostic-logs";
+import {
+  diagnosticFileInfo, readDiagnosticDirectory, readDiagnosticText,
+  removeDiagnosticFile, setDiagnosticDirectory, writeDiagnosticText,
+} from "./portableFiles";
 import type { LocalDiagnosticReport } from "./types";
 // #ifdef APP-IOS || APP-HARMONY
 import { exportDiagnosticLogs } from "@/uni_modules/nuwax-diagnostic-logs";
@@ -9,9 +13,11 @@ const MAX_RUNTIME_FILES = 14;
 const MAX_CRASH_FILES = 20;
 const FILE_LIMIT = 32 * 1024;
 const BATCH_LIMIT = 4 * 1024;
+const MAX_PENDING_BATCHES = 32;
 const FLUSH_DELAY_MS = 750;
 const REPORT_NAME = /^(runtime|crash)-(\d{13})-[A-Za-z0-9_-]{1,96}\.log$/;
 let enabled = false;
+let cachedMetadata = "";
 let currentName = "";
 let currentDay = "";
 let currentBytes = 0;
@@ -22,6 +28,23 @@ let bufferedBytes = 0;
 let bufferedTime = 0;
 let bufferedDay = "";
 let flushTimer = 0;
+let generation = 0;
+let pendingBatches = 0;
+type PendingCrash = { name: string; time: number; details: string };
+const pendingCrashes: PendingCrash[] = [];
+let droppedBatches = 0;
+let fileQueue: Promise<void> = Promise.resolve();
+let refreshing: Promise<boolean> | null = null;
+let initialized = false;
+
+// 同一目录的读、写、轮转和清理按提交顺序执行。失败只影响当前操作。
+function enqueue<T>(work: () => Promise<T>, fallback: T): Promise<T> {
+  const task = fileQueue.then(async (): Promise<T> => {
+    try { return await work(); } catch (_error) { return fallback; }
+  });
+  fileQueue = task.then((): void => {}, (): void => {});
+  return task;
+}
 
 type PortableReportFile = {
   name: string;
@@ -35,15 +58,6 @@ function directory(): string {
 
 function logPath(name: string): string {
   return `${directory()}/${name}`;
-}
-
-function exists(path: string): boolean {
-  try {
-    const stats = uni.getFileSystemManager().statSync(path, false);
-    return stats != null && stats.length > 0;
-  } catch (_error) {
-    return false;
-  }
 }
 
 function localDay(date: Date): string {
@@ -64,18 +78,19 @@ function timestamp(time: number): string {
 }
 
 function metadata(): string {
+  if (cachedMetadata.length > 0) return cachedMetadata;
   const app = uni.getAppBaseInfo();
   const device = uni.getDeviceInfo();
-  return `appid=${app.appId} version=${app.appVersion} build=${app.appVersionCode}\ndevice=${device.deviceBrand} ${device.deviceModel} os=${device.osName} ${device.osVersion}\n`;
+  cachedMetadata = `appid=${app.appId} version=${app.appVersion} build=${app.appVersionCode}\ndevice=${device.deviceBrand} ${device.deviceModel} os=${device.osName} ${device.osVersion}\n`;
+  return cachedMetadata;
 }
 
 function timeFromName(name: string): number {
   return parseInt(name.split("-")[1]);
 }
 
-function retainedReports(): string[] {
-  const fs = uni.getFileSystemManager();
-  const files = (fs.readdirSync(directory()) ?? []).filter((name: string): boolean => REPORT_NAME.test(name));
+async function retainedReports(): Promise<string[]> {
+  const files = (await readDiagnosticDirectory(directory())).filter((name: string): boolean => REPORT_NAME.test(name));
   files.sort((first: string, second: string): number => timeFromName(second) - timeFromName(first));
   const oldest = Date.now() - MAX_AGE;
   const kept: string[] = [];
@@ -84,7 +99,7 @@ function retainedReports(): string[] {
   for (const name of files) {
     const crash = name.startsWith("crash-");
     if (timeFromName(name) < oldest || (crash ? crashes >= MAX_CRASH_FILES : runtime >= MAX_RUNTIME_FILES)) {
-      fs.unlinkSync(logPath(name));
+      await removeDiagnosticFile(logPath(name));
       continue;
     }
     kept.push(name);
@@ -120,145 +135,207 @@ function clearPortableDiagnosticBuffer(): void {
   bufferedDay = "";
 }
 
-/** Normal event writes are batched, with rotation based on bytes written by this process. */
-export function flushPortableDiagnosticEvents(): void {
+// 业务侧只交出当前批次。即使退后台也不等待文件写入。
+export function flushPortableDiagnosticEvents(): Promise<void> {
   const text = bufferedText;
   const bytes = bufferedBytes;
   const time = bufferedTime;
   const day = bufferedDay;
   clearPortableDiagnosticBuffer();
-  if (!enabled || text.length == 0) return;
-  try {
-    const fs = uni.getFileSystemManager();
-    if (currentName.length == 0 || currentDay != day || currentBytes + bytes > FILE_LIMIT) {
-      lastRuntimeTime = Math.max(Math.floor(time), lastRuntimeTime + 1);
-      const name = `runtime-${lastRuntimeTime}-events.log`;
-      const header = metadata();
-      fs.writeFileSync(logPath(name), header + text, "utf-8");
-      currentName = name;
-      currentDay = day;
-      currentBytes = writtenByteCount(header) + bytes;
-      retainedReports();
-    } else {
-      fs.appendFileSync(logPath(currentName), text, "utf-8");
-      currentBytes += bytes;
-    }
-  } catch (_error) {
-    currentName = "";
-    currentDay = "";
-    currentBytes = 0;
+  if (!enabled || text.length == 0) return fileQueue;
+  if (pendingBatches >= MAX_PENDING_BATCHES) {
+    droppedBatches++;
+    return fileQueue;
   }
+  const owner = generation;
+  pendingBatches++;
+  enqueue<boolean>(async (): Promise<boolean> => {
+    try {
+      if (!enabled || owner != generation) return false;
+      const dropped = droppedBatches;
+      const overflow = dropped > 0 ? `${timestamp(Date.now())} custom.diagnostics.queue_overflow batches=${dropped}\n` : "";
+      const size = bytes + writtenByteCount(overflow);
+      if (currentName.length == 0 || currentDay != day || currentBytes + size > FILE_LIMIT) {
+        lastRuntimeTime = Math.max(Math.floor(time), lastRuntimeTime + 1);
+        const name = `runtime-${lastRuntimeTime}-events.log`;
+        const header = metadata();
+        await writeDiagnosticText(logPath(name), header + text + overflow);
+        currentName = name;
+        currentDay = day;
+        currentBytes = writtenByteCount(header) + size;
+        await retainedReports();
+      } else {
+        await writeDiagnosticText(logPath(currentName), text + overflow, true);
+        currentBytes += size;
+      }
+      if (generation == owner) droppedBatches -= dropped;
+      return true;
+    } catch (_error) {
+      currentName = "";
+      return false;
+    } finally {
+      pendingBatches--;
+    }
+  }, false);
+  return fileQueue;
 }
 
-function recentTimeline(time: number): string {
-  const fs = uni.getFileSystemManager();
+async function recentTimeline(time: number, names: string[]): Promise<string> {
   const timeline: string[] = [];
-  for (const name of retainedReports()) {
+  for (const name of names) {
     if (!name.startsWith("runtime-") || timeFromName(name) > time) continue;
-    const lines = (fs.readFileSync(logPath(name), "utf-8") as string).split("\n");
-    const before = lines.filter((line: string): boolean => {
-      const stamp = line.split(" ")[0];
-      const instant = Date.parse(stamp);
-      return !isNaN(instant) && instant <= time;
-    });
-    timeline.unshift(...before.slice(-40));
-    if (timeline.length >= 40) break;
+    let text = "";
+    try { text = await readDiagnosticText(logPath(name)); } catch (_error) { continue; }
+    const lines = text.split("\n");
+    for (let i = lines.length - 1; i >= 0; i--) {
+      const instant = Date.parse(lines[i].split(" ")[0]);
+      if (isNaN(instant) || instant > time) continue;
+      timeline.unshift(lines[i]);
+      if (timeline.length == 40) return timeline.join("\n");
+    }
   }
-  return timeline.slice(-40).join("\n");
+  return timeline.join("\n");
 }
 
 function saveNativeCrash(time: number, id: string, details: string): void {
-  if (!enabled || time < firstAllowedTime || time < Date.now() - MAX_AGE) return;
+  if (!enabled || !Number.isFinite(time) || time < firstAllowedTime || time < Date.now() - MAX_AGE) return;
   if (!/^[A-Za-z0-9_-]{1,96}$/.test(id)) return;
-  try {
-    const name = `crash-${Math.floor(time)}-${id}.log`;
-    if (deletedCrashes().includes(name)) return;
-    const path = logPath(name);
-    if (exists(path)) return;
-    const fs = uni.getFileSystemManager();
-    const history = recentTimeline(time);
-    const body = `time=${timestamp(time)} event=native_crash\n${metadata()}${details}\n`;
-    fs.writeFileSync(path, history.length > 0 ? `${body}\n[recent_events_before_crash]\n${history}\n` : body, "utf-8");
-    retainedReports();
-  } catch (_error) {}
+  const name = `crash-${Math.floor(time)}-${id}.log`;
+  if (pendingCrashes.some((item: PendingCrash): boolean => item.name == name)) return;
+  // 系统可能一次补发多份报告。单独保留最新 20 份，运行日志积压不占此额度。
+  pendingCrashes.push({ name, time, details } as PendingCrash);
+  pendingCrashes.sort((a: PendingCrash, b: PendingCrash): number => b.time - a.time);
+  if (pendingCrashes.length > MAX_CRASH_FILES) {
+    pendingCrashes.pop();
+    return;
+  }
+  const owner = generation;
+  enqueue<boolean>(() => writeNextCrash(owner), false);
 }
 
-function deletedCrashes(): string[] {
-  const path = logPath("deleted-crashes");
-  if (!exists(path)) return [];
-  const fs = uni.getFileSystemManager();
-  const oldest = Date.now() - MAX_AGE;
-  return (fs.readFileSync(path, "utf-8") as string).split("\n").filter((name: string): boolean => {
-    return REPORT_NAME.test(name) && timeFromName(name) >= oldest;
-  });
-}
-
-export function deletePortableDiagnosticReports(ids: string[]): boolean {
-  if (!enabled || ids.length == 0) return false;
+async function writeNextCrash(owner: number): Promise<boolean> {
+  if (owner != generation || pendingCrashes.length == 0) return false;
+  const report = pendingCrashes[0];
+  pendingCrashes.shift();
+  if (!enabled || (await deletedCrashes()).includes(report.name)) return false;
+  const path = logPath(report.name);
+  if ((await diagnosticFileInfo(path)) != null) return false;
+  if (!enabled || owner != generation) return false;
+  // 先保存系统报告。历史文件损坏、清理或追加失败时仍保留崩溃正文。
+  let header = "";
+  try { header = metadata(); } catch (_error) {}
+  await writeDiagnosticText(path, `time=${timestamp(report.time)} event=native_crash\n${header}${report.details}\n`);
   try {
-    flushPortableDiagnosticEvents();
-    const available = retainedReports();
-    if (ids.some((id: string): boolean => !available.includes(id))) return false;
-    const fs = uni.getFileSystemManager();
-    const removedCrashes = deletedCrashes();
-    for (const name of ids) {
-      if (name.startsWith("crash-") && !removedCrashes.includes(name)) removedCrashes.push(name);
-    }
-    fs.writeFileSync(logPath("deleted-crashes"), removedCrashes.slice(-128).join("\n"), "utf-8");
-    for (const name of ids) {
-      fs.unlinkSync(logPath(name));
-      if (name == currentName) {
-        currentName = "";
-        currentDay = "";
-        currentBytes = 0;
+    const names = await retainedReports();
+    if (names.includes(report.name) && enabled && owner == generation) {
+      const history = await recentTimeline(report.time, names);
+      if (history.length > 0 && enabled && owner == generation) {
+        await writeDiagnosticText(path, `\n[recent_events_before_crash]\n${history}\n`, true);
       }
     }
-    return ids.every((name: string): boolean => !exists(logPath(name)));
-  } catch (_error) {
-    return false;
-  }
-}
-
-export function refreshPortableDiagnosticLogs(): boolean {
-  const consent = logPath("enabled");
-  enabled = exists(consent);
-  if (!enabled) {
-    clearPortableDiagnosticBuffer();
-    return false;
-  }
-  try {
-    const fs = uni.getFileSystemManager();
-    firstAllowedTime = parseInt(fs.readFileSync(consent, "utf-8") as string);
-    if (isNaN(firstAllowedTime) || firstAllowedTime <= 0) {
-      enabled = false;
-      return false;
-    }
-    retainedReports();
-    startDiagnosticCrashObserver(saveNativeCrash);
   } catch (_error) {}
   return true;
 }
 
-export function setPortableDiagnosticLogsEnabled(active: boolean): boolean {
-  try {
-    const fs = uni.getFileSystemManager();
-    if (active) {
-      if (!exists(directory())) fs.mkdirSync(directory(), true);
-      if (!exists(logPath("enabled"))) fs.writeFileSync(logPath("enabled"), Date.now().toString(), "utf-8");
-      return refreshPortableDiagnosticLogs();
+async function deletedCrashes(): Promise<string[]> {
+  const path = logPath("deleted-crashes");
+  if ((await diagnosticFileInfo(path)) == null) return [];
+  const oldest = Date.now() - MAX_AGE;
+  return (await readDiagnosticText(path)).split("\n").filter((name: string): boolean => {
+    return REPORT_NAME.test(name) && timeFromName(name) >= oldest;
+  });
+}
+
+export function deletePortableDiagnosticReports(ids: string[]): Promise<boolean> {
+  if (!enabled || ids.length == 0) return Promise.resolve(false);
+  flushPortableDiagnosticEvents();
+  const owner = generation;
+  return enqueue<boolean>(async (): Promise<boolean> => {
+    if (!enabled || owner != generation) return false;
+    const available = await retainedReports();
+    if (ids.some((id: string): boolean => !available.includes(id))) return false;
+    const removedCrashes = await deletedCrashes();
+    for (const name of ids) {
+      if (name.startsWith("crash-") && !removedCrashes.includes(name)) removedCrashes.push(name);
     }
-    enabled = false;
-    clearPortableDiagnosticBuffer();
-    currentName = "";
-    currentDay = "";
-    currentBytes = 0;
-    if (exists(logPath("enabled"))) fs.unlinkSync(logPath("enabled"));
-    try { stopDiagnosticCrashObserver(); } catch (_error) {}
-    if (exists(directory())) fs.rmdirSync(directory(), true);
+    await writeDiagnosticText(logPath("deleted-crashes"), removedCrashes.slice(-128).join("\n"));
+    for (const name of ids) {
+      await removeDiagnosticFile(logPath(name));
+      if (name == currentName) currentName = "";
+    }
     return true;
-  } catch (_error) {
+  }, false);
+}
+
+async function readCollectionState(owner: number): Promise<boolean> {
+  let allowed = 0;
+  try { allowed = parseInt(await readDiagnosticText(logPath("enabled"))); } catch (_error) {}
+  if (owner != generation) return false;
+  enabled = Number.isFinite(allowed) && allowed > 0;
+  initialized = true;
+  if (!enabled) {
+    clearPortableDiagnosticBuffer();
     return false;
   }
+  firstAllowedTime = allowed;
+  try { startDiagnosticCrashObserver(saveNativeCrash); } catch (_error) {}
+  // 清理排在授权读取之后，避免首次启用原生诊断还要等目录清理。
+  enqueue<boolean>(async (): Promise<boolean> => {
+    if (!enabled || owner != generation) return false;
+    await retainedReports();
+    return true;
+  }, false);
+  return true;
+}
+
+export async function refreshPortableDiagnosticLogs(): Promise<boolean> {
+  const current = refreshing;
+  if (current != null) return await current;
+  const owner = generation;
+  const task = enqueue<boolean>(() => readCollectionState(owner), false);
+  refreshing = task;
+  try { return await task; } finally { refreshing = null; }
+}
+
+// 冷启动尚未读取开关时，只延后固定生命周期，保留原始发生时间。
+export async function recordPortableStartupEvent(name: string, time: number): Promise<void> {
+  const current = refreshing;
+  if (current == null) return;
+  const owner = generation;
+  try {
+    if (!(await current) || owner != generation || !enabled) return;
+    recordPortableDiagnosticEvent(name, 0, "", time, "", "");
+  } catch (_error) {}
+}
+
+export function portableDiagnosticLogsReady(): boolean {
+  return initialized;
+}
+
+export function setPortableDiagnosticLogsEnabled(active: boolean): Promise<boolean> {
+  generation += 1;
+  pendingCrashes.splice(0, pendingCrashes.length);
+  const owner = generation;
+  if (!active) {
+    enabled = false;
+    clearPortableDiagnosticBuffer();
+    droppedBatches = 0;
+    try { stopDiagnosticCrashObserver(); } catch (_error) {}
+  }
+  // 已开始的写操作先完成，未开始的旧批次按代次跳过，最后再清目录。
+  return enqueue<boolean>(async (): Promise<boolean> => {
+    const consent = logPath("enabled");
+    if (active) {
+      if ((await diagnosticFileInfo(directory())) == null) await setDiagnosticDirectory(directory(), true);
+      if ((await diagnosticFileInfo(consent)) == null) await writeDiagnosticText(consent, Date.now().toString());
+      return await readCollectionState(owner);
+    }
+    currentName = "";
+    // 关闭成功须确认移除授权，不能把文件状态查询失败当作已关闭。
+    await removeDiagnosticFile(consent);
+    await setDiagnosticDirectory(directory(), false);
+    return true;
+  }, false);
 }
 
 export function canRecordPortableDiagnosticLogs(): boolean {
@@ -272,7 +349,9 @@ export function recordPortableDiagnosticEvent(name: string, status: number, rout
   const code = status != 0 ? ` status=${status}` : "";
   const values = measurements.length > 0 ? ` ${measurements}` : "";
   const line = `${timestamp(time)} ${name}${code}${page}${values}\n${errorSummary}`;
+  if (line.length > FILE_LIMIT - BATCH_LIMIT) { droppedBatches++; return; }
   const bytes = writtenByteCount(line);
+  if (bytes > FILE_LIMIT - BATCH_LIMIT) { droppedBatches++; return; }
   if (bufferedBytes > 0 && (day != bufferedDay || bufferedBytes + bytes > BATCH_LIMIT)) {
     flushPortableDiagnosticEvents();
   }
@@ -282,20 +361,27 @@ export function recordPortableDiagnosticEvent(name: string, status: number, rout
   }
   bufferedText += line;
   bufferedBytes += bytes;
-  if (flushTimer == 0) flushTimer = setTimeout(flushPortableDiagnosticEvents, FLUSH_DELAY_MS);
+  if (name == "app_background" || name == "app_error" || name == "page_error") {
+    flushPortableDiagnosticEvents();
+  } else if (flushTimer == 0) {
+    flushTimer = setTimeout((): void => { flushPortableDiagnosticEvents(); }, FLUSH_DELAY_MS);
+  }
 }
 
-export function listPortableDiagnosticReports(): LocalDiagnosticReport[] {
-  if (!enabled) return [];
-  try {
-    flushPortableDiagnosticEvents();
-    const fs = uni.getFileSystemManager();
-    const files = retainedReports().map((name: string): PortableReportFile => {
-      const stats = fs.statSync(logPath(name), false)[0].stats;
-      // Native stat implementations may express the Unix timestamp in seconds.
-      const modifiedAt = stats.lastModifiedTime;
-      return { name, modifiedAt: modifiedAt < 100000000000 ? modifiedAt * 1000 : modifiedAt, size: stats.size } as PortableReportFile;
-    });
+export function listPortableDiagnosticReports(): Promise<LocalDiagnosticReport[]> {
+  flushPortableDiagnosticEvents();
+  const owner = generation;
+  return enqueue<LocalDiagnosticReport[]>(async (): Promise<LocalDiagnosticReport[]> => {
+    if (!enabled || owner != generation) return [];
+    const files: PortableReportFile[] = [];
+    const names = await retainedReports();
+    for (const name of names) {
+      const stats = await diagnosticFileInfo(logPath(name));
+      if (stats == null) continue;
+      const modifiedAt = stats.modifiedAt;
+      files.push({ name, modifiedAt: modifiedAt < 100000000000 ? modifiedAt * 1000 : modifiedAt, size: stats.size } as PortableReportFile);
+    }
+    if (!enabled || owner != generation) return [];
     files.sort((first: PortableReportFile, second: PortableReportFile): number => second.modifiedAt - first.modifiedAt);
     return files.map((file: PortableReportFile): LocalDiagnosticReport => {
       const date = new Date(file.modifiedAt);
@@ -304,19 +390,19 @@ export function listPortableDiagnosticReports(): LocalDiagnosticReport[] {
         size: file.size < 1024 ? `${file.size} B` : `${(file.size / 1024).toFixed(1)} KB`,
       } as LocalDiagnosticReport;
     });
-  } catch (_error) {
-    return [];
-  }
+  }, []);
 }
 
 export function exportPortableDiagnosticReports(ids: string[], successText: string, failureText: string): boolean {
   if (!enabled || ids.length == 0) return false;
-  try {
-    flushPortableDiagnosticEvents();
-    const available = retainedReports();
-    if (ids.some((id: string): boolean => !available.includes(id))) return false;
+  flushPortableDiagnosticEvents();
+  const owner = generation;
+  enqueue<boolean>(async (): Promise<boolean> => {
+    const available = await retainedReports();
+    if (!enabled || owner != generation || ids.some((id: string): boolean => !available.includes(id))) return false;
     // #ifdef APP-IOS || APP-HARMONY
     exportDiagnosticLogs(JSON.stringify(ids), (result: string): void => {
+      if (owner != generation) return;
       const status = result == "saved" ? 1 : (result == "cancelled" ? 2 : 3);
       try {
         recordPortableDiagnosticEvent("custom.diagnostics.export.finished", status,
@@ -327,7 +413,8 @@ export function exportPortableDiagnosticReports(ids: string[], successText: stri
     });
     // #endif
     return true;
-  } catch (_error) {
-    return false;
-  }
+  }, false).then((started: boolean): void => {
+    if (!started && owner == generation) uni.showToast({ title: failureText, icon: "none" });
+  });
+  return true;
 }

@@ -4,12 +4,11 @@ import android.app.Activity
 import android.content.Intent
 import android.os.Bundle
 import android.widget.Toast
-import java.io.File
 import kotlin.concurrent.thread
 
 @Suppress("DEPRECATION")
 class ExportDiagnosticLogsActivity : Activity() {
-    private var preparedArchive: File? = null
+    private var preparedName: String? = null
 
     private fun selectedReportIds(): List<String> =
         intent.getStringExtra("reportIds").orEmpty().split('\n').filter { it.isNotEmpty() }
@@ -18,11 +17,8 @@ class ExportDiagnosticLogsActivity : Activity() {
         super.onCreate(state)
         val cachedName = state?.getString(ARCHIVE_NAME)
         if (cachedName != null) {
-            preparedArchive = DiagnosticLogs.cachedArchive(this, cachedName)
-            if (preparedArchive == null) {
-                showResult(false)
-                finish()
-            }
+            // 系统选择器可能已在前台，等收到结果后在导出线程校验缓存。
+            preparedName = cachedName
             return
         }
         val ids = selectedReportIds()
@@ -35,12 +31,12 @@ class ExportDiagnosticLogsActivity : Activity() {
             val archive = DiagnosticLogs.prepareArchive(applicationContext, ids)
             runOnUiThread {
                 if (isDestroyed || isFinishing) {
-                    archive?.delete()
+                    archive?.let { discardArchive(it.name) }
                 } else if (archive == null) {
                     showResult(false)
                     finish()
                 } else {
-                    preparedArchive = archive
+                    preparedName = archive.name
                     openPicker()
                 }
             }
@@ -48,8 +44,15 @@ class ExportDiagnosticLogsActivity : Activity() {
     }
 
     override fun onSaveInstanceState(state: Bundle) {
-        preparedArchive?.let { state.putString(ARCHIVE_NAME, it.name) }
+        preparedName?.let { state.putString(ARCHIVE_NAME, it) }
         super.onSaveInstanceState(state)
+    }
+
+    private fun discardArchive(name: String) {
+        val app = applicationContext
+        thread(name = "nuwax-diagnostic-cleanup") {
+            runCatching { DiagnosticLogs.cachedArchive(app, name)?.delete() }
+        }
     }
 
     private fun openPicker() {
@@ -61,7 +64,7 @@ class ExportDiagnosticLogsActivity : Activity() {
         try {
             startActivityForResult(picker, SAVE_REQUEST)
         } catch (_: Exception) {
-            preparedArchive?.delete()
+            preparedName?.let { discardArchive(it) }
             showResult(false)
             finish()
         }
@@ -72,7 +75,7 @@ class ExportDiagnosticLogsActivity : Activity() {
         if (requestCode != SAVE_REQUEST) return
         val uri = data?.data
         if (resultCode != RESULT_OK || uri == null) {
-            preparedArchive?.delete()
+            preparedName?.let { discardArchive(it) }
             if (resultCode == RESULT_OK) showResult(false)
             else recordResult(2)
             finish()
@@ -80,10 +83,12 @@ class ExportDiagnosticLogsActivity : Activity() {
         }
 
         // The picker grants temporary write access to this activity.
-        val archive = preparedArchive
+        val name = preparedName
         thread(name = "nuwax-diagnostic-export") {
-            val saved = archive != null && DiagnosticLogs.saveArchive(this, uri, archive)
-            archive?.delete()
+            val saved = runCatching {
+                val archive = name?.let { DiagnosticLogs.cachedArchive(this, it) }
+                archive != null && DiagnosticLogs.saveArchive(this, uri, archive).also { archive.delete() }
+            }.getOrDefault(false)
             runOnUiThread {
                 showResult(saved)
                 finish()

@@ -1,6 +1,7 @@
 import { hasAppPrivacyConsent } from "@/utils/appPrivacyConsent";
 import type { LocalDiagnosticReport } from "./types";
 import {
+  appendDiagnosticEvent,
   deleteDiagnosticLogs,
   exportDiagnosticLogs,
   listDiagnosticLogs,
@@ -9,35 +10,89 @@ import {
 } from "@/uni_modules/nuwax-diagnostic-logs";
 
 let collecting = false;
+let initialized = false;
+let pending: Promise<boolean> | null = null;
 
-export function refreshAndroidDiagnosticLogs(): boolean {
-  try {
-    collecting = hasAppPrivacyConsent() && prepareDiagnosticLogs();
-  } catch (_error) {
-    collecting = false;
-  }
-  return collecting;
+// 文件锁、队列屏障与磁盘访问都留在 IO 线程。采集状态和页面只在主线程更新。
+function diagnosticIO<T>(work: () => T, fallback: T): Promise<T> {
+  return new Promise<T>((resolve) => {
+    try {
+      UTSAndroid.getDispatcher("io").async(function (_: any | null): void {
+        let value = fallback;
+        try { value = work(); } catch (_error) {}
+        const result = value;
+        UTSAndroid.getDispatcher("main").async(function (_main: any | null): void {
+          resolve(result);
+        }, null);
+      }, null);
+    } catch (_error) {
+      resolve(fallback);
+    }
+  });
 }
 
-export function setAndroidDiagnosticLogsEnabled(enabled: boolean): boolean {
-  if (!hasAppPrivacyConsent()) return false;
-  try {
-    return setDiagnosticLogsEnabled(enabled);
-  } catch (_error) {
-    return false;
-  } finally {
-    refreshAndroidDiagnosticLogs();
+export function androidDiagnosticLogsReady(): boolean {
+  return initialized;
+}
+
+// pending 覆盖状态回写，前台刷新只复用正在进行的操作，不能用旧读数覆盖新开关。
+async function updateAndroidDiagnostics(change: boolean | null): Promise<boolean> {
+  if (change != null) {
+    const enabled = change;
+    if (!enabled) collecting = false;
+    const saved = await diagnosticIO<boolean>(() => setDiagnosticLogsEnabled(enabled), false);
+    if (saved) {
+      collecting = enabled;
+      initialized = true;
+      return true;
+    }
+    // 删除日志失败时授权文件可能已删除，需要按实际状态回读。
   }
+  collecting = await diagnosticIO<boolean>(() => prepareDiagnosticLogs(), false);
+  initialized = true;
+  return change == null && collecting;
+}
+
+export async function refreshAndroidDiagnosticLogs(): Promise<boolean> {
+  if (!hasAppPrivacyConsent()) return false;
+  const current = pending;
+  if (current != null) {
+    await current;
+  } else {
+    const task = updateAndroidDiagnostics(null);
+    pending = task;
+    try { await task; } finally { pending = null; }
+  }
+  return canRecordAndroidDiagnosticLogs();
+}
+
+export async function setAndroidDiagnosticLogsEnabled(enabled: boolean): Promise<boolean> {
+  if (!hasAppPrivacyConsent() || pending != null) return false;
+  const task = updateAndroidDiagnostics(enabled);
+  pending = task;
+  try { return await task; } finally { pending = null; }
+}
+
+// 冷启动只暂存固定生命周期和原始时间。未开启采集时不启动写线程。
+export async function recordAndroidStartupEvent(name: string, time: number): Promise<void> {
+  const current = pending;
+  if (current == null) return;
+  try {
+    await current;
+    if (canRecordAndroidDiagnosticLogs()) appendDiagnosticEvent(name, 0, "", time, "", "");
+  } catch (_error) {}
 }
 
 export function canRecordAndroidDiagnosticLogs(): boolean {
   return collecting && hasAppPrivacyConsent();
 }
 
-export function listAndroidDiagnosticReports(): LocalDiagnosticReport[] {
+export async function listAndroidDiagnosticReports(): Promise<LocalDiagnosticReport[]> {
+  if (!hasAppPrivacyConsent()) return [];
+  const raw = await diagnosticIO<string>(() => listDiagnosticLogs(), "[]");
   try {
     if (!hasAppPrivacyConsent()) return [];
-    return JSON.parseArray<LocalDiagnosticReport>(listDiagnosticLogs()) ?? [];
+    return JSON.parseArray<LocalDiagnosticReport>(raw) ?? [];
   } catch (_error) {
     return [];
   }
@@ -51,10 +106,7 @@ export function exportAndroidDiagnosticReports(reportIds: string[], successText:
   }
 }
 
-export function deleteAndroidDiagnosticReports(reportIds: string[]): boolean {
-  try {
-    return hasAppPrivacyConsent() && deleteDiagnosticLogs(reportIds);
-  } catch (_error) {
-    return false;
-  }
+export async function deleteAndroidDiagnosticReports(reportIds: string[]): Promise<boolean> {
+  if (!hasAppPrivacyConsent()) return false;
+  return await diagnosticIO<boolean>(() => deleteDiagnosticLogs(reportIds), false);
 }

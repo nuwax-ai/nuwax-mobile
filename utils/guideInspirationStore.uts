@@ -1,0 +1,100 @@
+import { SUCCESS_CODE } from "@/constants/codes.constants";
+import { apiResCode, apiResData } from "@/utils/apiResponse";
+import { apiSystemGuideConfigPage, GUIDE_BIZ_INSPIRATION } from "@/servers/guideConfig.uts";
+import type { RequestResponse } from "@/types/interfaces/request";
+
+/**
+ * 灵感（bizType=Inspiration）引导配置缓存：按 categoryName 分组。
+ * 与 Bot 引导提示词分开缓存，互不覆盖；进入支持灵感的会话时预取，点开浮窗直接展示。
+ */
+export class GuideInspirationItem {
+  prompt: string = "";
+  categoryName: string = "";
+
+  constructor(prompt: string, categoryName: string) {
+    this.prompt = prompt;
+    this.categoryName = categoryName;
+  }
+}
+
+export class GuideInspirationCategory {
+  name: string = "";
+  items: GuideInspirationItem[] = [];
+
+  constructor(name: string) {
+    this.name = name;
+  }
+}
+
+let cached: GuideInspirationCategory[] | null = null;
+let inFlightPromise: Promise<GuideInspirationCategory[]> | null = null;
+
+function fetchCategories(): Promise<GuideInspirationCategory[]> {
+  return new Promise<GuideInspirationCategory[]>((resolve): void => {
+    apiSystemGuideConfigPage(GUIDE_BIZ_INSPIRATION, 1, 100)
+      .then((res: RequestResponse<any>): void => {
+        const categories: GuideInspirationCategory[] = [] as GuideInspirationCategory[];
+        if (apiResCode(res) == SUCCESS_CODE) {
+          const dataRaw = apiResData<any>(res);
+          const dataObj = dataRaw != null ? (dataRaw as UTSJSONObject) : null;
+          const recordsRaw = dataObj != null ? dataObj["records"] : null;
+          if (recordsRaw != null && Array.isArray(recordsRaw)) {
+            const records = recordsRaw as any[];
+            const indexByName = new Map<string, number>();
+            for (let i = 0; i < records.length; i++) {
+              const itemRaw = records[i];
+              if (itemRaw == null) continue;
+              const item = itemRaw as UTSJSONObject;
+              const prompt = item["prompt"] != null ? `${item["prompt"]}`.trim() : "";
+              if (prompt.length == 0) continue;
+              let categoryName = item["categoryName"] != null ? `${item["categoryName"]}`.trim() : "";
+              if (categoryName.length == 0) categoryName = "其他";
+              let idx = indexByName.get(categoryName) ?? -1;
+              if (idx < 0) {
+                const category = new GuideInspirationCategory(categoryName);
+                categories.push(category);
+                idx = categories.length - 1;
+                indexByName.set(categoryName, idx);
+              }
+              categories[idx].items.push(new GuideInspirationItem(prompt, categoryName));
+            }
+          }
+        }
+        resolve(categories);
+      })
+      .catch((_e: any | null): void => {
+        resolve([] as GuideInspirationCategory[]);
+      });
+  });
+}
+
+/** 读缓存（未命中返回 null）。 */
+export function readCachedGuideInspiration(): GuideInspirationCategory[] | null {
+  return cached;
+}
+
+/**
+ * 拉取灵感分类列表（缓存命中直接返回；在途请求复用同一 Promise）。
+ * 失败不写缓存，下次调用可重试。
+ */
+export function loadGuideInspiration(): Promise<GuideInspirationCategory[]> {
+  const existing = cached;
+  if (existing != null) return Promise.resolve(existing);
+  if (inFlightPromise != null) {
+    const pending: Promise<GuideInspirationCategory[]> = inFlightPromise as Promise<GuideInspirationCategory[]>;
+    return pending;
+  }
+  const p = fetchCategories().then((list: GuideInspirationCategory[]): GuideInspirationCategory[] => {
+    inFlightPromise = null;
+    if (list.length > 0) cached = list;
+    return list;
+  });
+  inFlightPromise = p;
+  return p;
+}
+
+/** 预取（已有缓存或在途请求时不重复发）。 */
+export function prefetchGuideInspiration(): void {
+  if (readCachedGuideInspiration() != null || inFlightPromise != null) return;
+  void loadGuideInspiration();
+}

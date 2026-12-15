@@ -1,6 +1,8 @@
 <template>
-  <!-- 通用引导提示词浮窗（输入框上方）：按 bizType 拉引导配置 → 随机展示 3 条 prompt。
-       可点击「换一批」刷新、点条目上抛选中、点遮罩/关闭键上抛关闭。
+  <!-- 通用引导提示词浮窗（输入框上方）：
+       - Bot 等 scene 模式：按 bizType 拉引导配置 → 随机展示 prompt，可点「换一批」刷新；
+       - 灵感（Inspiration）模式：按 categoryName 分 tab 展示全部灵感提示词，无刷新。
+       点条目上抛选中、点遮罩/关闭键上抛关闭。
        位置由父级决定：根节点 absolute 铺满父容器（父级需 position: relative），面板贴底。 -->
   <view v-if="visible" class="gps-layer" @click="handleMaskTap">
     <view class="gps-panel" @click.stop>
@@ -11,11 +13,30 @@
           </view>
         </view>
         <text class="gps-title text-ellipsis">{{ title }}</text>
-        <view class="gps-refresh" hover-class="gps-btn--pressed" @click="handleRefreshTap">
+        <view v-if="!isInspiration" class="gps-refresh" hover-class="gps-btn--pressed" @click="handleRefreshTap">
           <svg-icon name="icon-refresh" size="20" unit="px" color="#777782" />
         </view>
+        <view v-else class="gps-refresh" />
       </view>
-      <scroll-view class="gps-list" direction="vertical" :show-scrollbar="false">
+      <scroll-view
+        v-if="isInspiration && categories.length > 0"
+        class="gps-tabs"
+        direction="horizontal"
+        :show-scrollbar="false"
+      >
+        <view class="gps-tabs__row">
+          <view
+            v-for="(category, index) in categories"
+            :key="category.name + '-' + index"
+            class="gps-tab"
+            @click="handleCategoryTap(index)"
+          >
+            <text class="gps-tab__text" :class="index == activeCategory ? 'gps-tab__text--active' : ''">{{ category.name }}</text>
+            <view class="gps-tab__indicator" :class="index == activeCategory ? 'gps-tab__indicator--active' : ''" />
+          </view>
+        </view>
+      </scroll-view>
+      <scroll-view v-if="!isInspiration" class="gps-list" direction="vertical" :show-scrollbar="false">
         <view
           v-for="(prompt, index) in shownPrompts"
           :key="index"
@@ -23,7 +44,23 @@
           :class="index == shownPrompts.length - 1 ? 'gps-item--last' : ''"
           @click="handlePick(prompt)"
         >
+          <image class="gps-item__icon" :src="defaultAgentIcon" mode="aspectFill" :fade-show="false" />
           <text class="gps-item__text">{{ prompt }}</text>
+        </view>
+      </scroll-view>
+      <scroll-view v-else class="gps-list gps-list--inspiration" direction="vertical" :show-scrollbar="false">
+        <view
+          v-for="(item, index) in currentItems"
+          :key="index"
+          class="gps-item gps-item--inspiration"
+          :class="index == currentItems.length - 1 ? 'gps-item--last' : ''"
+          @click="handlePick(item.prompt)"
+        >
+          <image class="gps-item__icon" :src="defaultAgentIcon" mode="aspectFill" :fade-show="false" />
+          <text class="gps-item__text gps-item__text--inspiration">{{ item.prompt }}</text>
+          <view class="gps-item__arrow">
+            <svg-icon name="icon-a-Chevronright" size="16" unit="px" color="#c7c9d1" />
+          </view>
         </view>
       </scroll-view>
     </view>
@@ -31,14 +68,20 @@
 </template>
 
 <script setup lang="uts">
-  import { ref, watch } from "vue";
+  import { computed, ref, watch } from "vue";
   import { loadGuidePrompts } from "@/utils/guidePromptStore.uts";
+  import { loadGuideInspiration, GuideInspirationCategory, GuideInspirationItem } from "@/utils/guideInspirationStore.uts";
+  import { GUIDE_BIZ_INSPIRATION } from "@/servers/guideConfig.uts";
+  import defaultAgentIcon from "@/static/assets/agent_image.png";
 
   const props = defineProps<{ visible: boolean; title: string; bizType: string }>();
   const emit = defineEmits<{
     (e: "close"): void;
     (e: "select", prompt: string): void;
   }>();
+
+  /** 灵感模式：按 categoryName 分 tab 展示，无刷新。 */
+  const isInspiration = computed((): boolean => props.bizType == GUIDE_BIZ_INSPIRATION);
 
   /** 从池里随机取 count 条不重复项。 */
   function pickRandom(pool: string[], count: number): string[] {
@@ -59,6 +102,17 @@
   const allPrompts = ref<string[]>([] as string[]);
   const shownPrompts = ref<string[]>([] as string[]);
   let loadSeq = 0;
+
+  const categories = ref<GuideInspirationCategory[]>([] as GuideInspirationCategory[]);
+  const activeCategory = ref<number>(0);
+  let inspirationSeq = 0;
+
+  const currentItems = computed((): GuideInspirationItem[] => {
+    const list = categories.value;
+    const idx = activeCategory.value;
+    if (idx < 0 || idx >= list.length) return [] as GuideInspirationItem[];
+    return list[idx].items;
+  });
 
   function applyRandom(): void {
     shownPrompts.value = pickRandom(allPrompts.value, 5);
@@ -85,6 +139,21 @@
     }
   }
 
+  async function loadInspiration(): Promise<void> {
+    inspirationSeq += 1;
+    const seq = inspirationSeq;
+    try {
+      const list: GuideInspirationCategory[] = await loadGuideInspiration();
+      if (seq != inspirationSeq) return;
+      categories.value = list;
+      activeCategory.value = 0;
+    } catch (_e) {
+      if (seq != inspirationSeq) return;
+      categories.value = [] as GuideInspirationCategory[];
+      activeCategory.value = 0;
+    }
+  }
+
   function handleMaskTap(): void {
     emit("close");
   }
@@ -97,6 +166,12 @@
     applyRandom();
   }
 
+  function handleCategoryTap(index: number): void {
+    if (index >= 0 && index < categories.value.length) {
+      activeCategory.value = index;
+    }
+  }
+
   function handlePick(prompt: string): void {
     emit("select", prompt);
   }
@@ -104,7 +179,10 @@
   watch(
     (): boolean => props.visible,
     (visible: boolean): void => {
-      if (visible) {
+      if (!visible) return;
+      if (isInspiration.value) {
+        void loadInspiration();
+      } else {
         void loadPrompts();
       }
     },
@@ -186,9 +264,59 @@
     opacity: 0.6;
   }
 
+  /* 灵感分类 tab：横向滚动，选中项深色加粗 + 底部短指示条 */
+  .gps-tabs {
+    flex-shrink: 0;
+    padding: 0 18px;
+    margin-bottom: 4px;
+  }
+
+  .gps-tabs__row {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .gps-tab {
+    margin-right: 22px;
+    padding-top: 4px;
+    padding-bottom: 6px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+  }
+
+  .gps-tab__text {
+    font-size: 15px;
+    line-height: 21px;
+    color: #8f8c99;
+  }
+
+  /* 选中态只变颜色，不改字重：避免切换 tab 时文字宽度变化带动其它 tab 位移 */
+  .gps-tab__text--active {
+    color: #17171a;
+  }
+
+  .gps-tab__indicator {
+    margin-top: 4px;
+    width: 18px;
+    height: 2px;
+    border-radius: 1px;
+    background-color: #17171a;
+    opacity: 0;
+  }
+
+  .gps-tab__indicator--active {
+    opacity: 1;
+  }
+
   .gps-list {
     max-height: 360px;
     padding: 0 18px;
+  }
+
+  .gps-list--inspiration {
+    max-height: 420px;
   }
 
   .gps-item {
@@ -202,9 +330,22 @@
     align-items: center;
   }
 
+  .gps-item--inspiration {
+    padding-top: 14px;
+    padding-bottom: 14px;
+  }
+
   .gps-item--last {
     padding-bottom: 0px;
     border-bottom-width: 0px;
+  }
+
+  .gps-item__icon {
+    width: 24px;
+    height: 24px;
+    border-radius: 6px;
+    margin-right: 10px;
+    flex-shrink: 0;
   }
 
   .gps-item__text {
@@ -213,5 +354,20 @@
     font-size: 15px;
     line-height: 21px;
     color: #1f1f24;
+  }
+
+  .gps-item__text--inspiration {
+    line-height: 22px;
+    lines: 2;
+    overflow: hidden;
+  }
+
+  .gps-item__arrow {
+    margin-left: 8px;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
   }
 </style>

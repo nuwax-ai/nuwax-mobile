@@ -4,14 +4,14 @@ import { chatTimelineImports, loadUtsClass } from "./runtimeHarness";
 
 function scenario(deleted: (seq: number) => boolean = () => false) {
   const rows = Array.from({ length: 1000 }, (_, i) => Object.assign(new ImMsgRow(), {
-    msgId: String(i + 1), seq: i + 1, convId: "group",
+    msgId: String(i + 1), seq: i + 1, sendTime: i + 1, convId: "group",
   }));
   const Timeline = loadUtsClass("pages/message/components/chat-view-runtime/chat-timeline.uts", "ChatTimeline", {
     ...chatTimelineImports,
     readString: (row, key) => String(row[key] ?? ""),
     readNumber: (row, key, fallback) => Number(row[key] ?? fallback),
     readBool: (row, key) => row[key] === true,
-    msgRowPosKey: row => row.seq, parseAgentStatusDetail: () => [],
+    parseAgentStatusDetail: () => [],
     createListDiagnosticPerformance: () => ({ startData: () => 0 }),
   }, "APP-ANDROID");
   const timeline = new Timeline({
@@ -94,9 +94,11 @@ it("stops the rendered list at the gap on slow or failed requests and lets the r
 });
 
 it("keeps a continuation when its boundary message is deleted", async () => {
-  const { timeline, sequences } = scenario();
+  const { timeline, rows, sequences } = scenario();
+  rows[99].sendTime = 75;
   await timeline.fetchJumpWindow(100);
   timeline.historyGaps.readFrom(100);
+  expect(sequences().slice(0, timeline.historyGaps.renderCount()).at(-1)).toBe(99);
   const index = sequences().indexOf(100);
   timeline.historyGaps.deleting(index);
   timeline.messages.value.splice(index, 1);

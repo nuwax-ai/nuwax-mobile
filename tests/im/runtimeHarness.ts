@@ -29,7 +29,11 @@ export function loadUtsClass(path: string, className: string, scope: Record<stri
   return new Function(...Object.keys(scope), `${code}; return ${className};`)(...Object.values(scope));
 }
 
+export const chatOrder = loadUtsClass("pages/message/components/chat-view-model/message-record.uts",
+  "({ msgRowPosKey, compareChatRows, chatInsertIndex })", {});
+
 export const chatTimelineImports = {
+  ...chatOrder,
   ...loadUtsClass("utils/im/rowWindow.uts", "({ ImRowOffsets, ImRowSlots, ImRowWindow })", {}),
   computed: (read: () => unknown) => ({ get value() { return read(); } }),
   ref: (value: unknown) => ({ value }),
@@ -39,7 +43,7 @@ export const chatTimelineImports = {
   ChatHistoryGaps: loadUtsClass("pages/message/components/chat-view-runtime/chat-history-gaps.uts", "ChatHistoryGaps", {
     ref: (value: unknown) => ({ value }),
     computed: (read: () => unknown) => ({ get value() { return read(); } }),
-    msgRowPosKey: row => row.seq,
+    ...chatOrder,
     readString: (record, key) => String(record[key] ?? ""),
     readNumber: (record, key, fallback) => Number(record[key] ?? fallback),
     readBool: (record, key) => record[key] === true,

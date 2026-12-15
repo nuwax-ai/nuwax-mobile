@@ -12,12 +12,13 @@ const Cache = loadUtsClass("pages/message/components/chat-view-runtime/chat-hist
   mergeAgentStatusItems: () => null,
 });
 
-function fixture() {
+function fixture(interleaved = false) {
   vi.useFakeTimers();
   const original = Array.from({ length: 500 }, (_, i) => Object.assign(new ImMsgRow(), {
     msgId: `m${i}`, seq: i * 3 + 10, sendTime: i, bodyText: `body ${i}`, imageUrl: `image-${i}`,
   }));
-  const messages = { value: original.slice() };
+  if (interleaved) [original[200].sendTime, original[219].sendTime] = [219, 200];
+  const messages = { value: original.slice().sort((a, b) => a.sendTime - b.sendTime) };
   const chatScrolling = { value: false };
   const session = { isChatActive: () => true, convId: { value: "conversation" } };
   const fetchPage = vi.fn(async (_convId: string, before: number, limit: number) => ({
@@ -29,7 +30,7 @@ function fixture() {
     timeline: {
       messages, chatScrolling, applyHistoryRowBodies: (changes: Map<number, ImMsgRow>) => {
         changes.forEach((row, index) => { messages.value[index] = row; });
-      }, chatRowIndices: new Map(original.map((row, i) => [row.msgId, i])),
+      }, chatRowIndices: new Map(messages.value.map((row, i) => [row.msgId, i])),
       isChatVideoPinned: () => false,
       rememberHistoryRowHeight: (index: number) => 67 + index % 20,
       chatHistoryFetcher: fetchPage,
@@ -67,6 +68,17 @@ it("bounds resident history and restores the same messages through three 500-row
   expect(messages.value[256].bodyText).toBe("body 256");
   expect(fetchPage.mock.calls.some(([, cursor]) => cursor === original[19].seq + 1)).toBe(true);
   expect(fetchPage.mock.calls.some(([, cursor]) => cursor === original[379].seq + 1)).toBe(true);
+});
+
+it("restores a time-ordered page whose highest sequence is not the last row", async () => {
+  const { move, fetchPage, messages, original, chatScrolling } = fixture(true);
+  await move(488);
+  fetchPage.mockClear();
+  chatScrolling.value = true;
+  await move(200);
+  expect(fetchPage).toHaveBeenCalledTimes(1);
+  expect(messages.value[200].bodyText).toBe(original[219].bodyText);
+  expect(messages.value[219].bodyText).toBe(original[200].bodyText);
 });
 
 it("restores the moving window first and waits for scroll idle before prefetching adjacent pages", async () => {

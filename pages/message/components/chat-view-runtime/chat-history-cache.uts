@@ -22,6 +22,8 @@ export class ChatHistoryCache {
   private newer = true;
   private lastFailureCursor = 0;
   private lastFailureAt = 0;
+  private retryTimer = 0;
+  private retries = 0;
   private restored = 0;
   private evicted = 0;
   private resident = 0;
@@ -45,6 +47,7 @@ export class ChatHistoryCache {
     this.residentIndices = [];
     this.keep = new ChatHistoryRange(0, 0);
     this.window = new ImRowWindow(0, 0, 0, 0);
+    this.cancelRetry();
     this.lastFailureCursor = 0;
     this.lastFailureAt = 0;
     this.resident = 0;
@@ -183,13 +186,37 @@ export class ChatHistoryCache {
     return this.newer ? (newer >= 0 ? newer : older) : (older >= 0 ? older : newer);
   }
 
+  private cancelRetry(): void {
+    if (this.retryTimer != 0) clearTimeout(this.retryTimer);
+    this.retryTimer = 0;
+    this.retries = 0;
+  }
+
+  // 冷却到期只唤醒窗口调度，不持有旧行或重发旧游标。离窗、换会话和手动重试均可取消。
+  private scheduleRetry(at: number, remaining: number): void {
+    if (at < this.window.start || at >= this.window.end || this.retryTimer != 0 || this.retries >= 2) return;
+    this.retries++;
+    this.retryTimer = setTimeout((): void => {
+      this.retryTimer = 0;
+      if (this.view.session.isChatActive()) this.update(this.window);
+    }, remaining);
+  }
+
   private async restore(rows: ImMsgRow[], at: number): Promise<void> {
     const page = chatHistoryPageAt(at, rows.length, this.pageSize);
     let last = page.end - 1;
     while (last >= page.start && (rows[last].seq <= 0 || rows[last].historyReservedHeight <= 0)) last--;
     if (last < page.start) return;
     const cursor = chatHistoryRestoreCursor(rows[last].seq);
-    if (cursor <= 0 || (this.lastFailureCursor == cursor && Date.now() - this.lastFailureAt < 1500)) return;
+    if (cursor <= 0) return;
+    if (this.lastFailureCursor != cursor) this.cancelRetry();
+    else {
+      const remaining = 1500 - (Date.now() - this.lastFailureAt);
+      if (remaining > 0) {
+        this.scheduleRetry(at, remaining);
+        return;
+      }
+    }
     const expected = new Map<string, number>();
     for (let i = page.start; i < page.end; i++) {
       const row = rows[i];
@@ -211,6 +238,9 @@ export class ChatHistoryCache {
       if (records == null || this.applyRestoredRecords(records, expected, convId) == 0) {
         this.lastFailureCursor = cursor;
         this.lastFailureAt = Date.now();
+      } else {
+        this.cancelRetry();
+        this.lastFailureCursor = 0;
       }
     } catch (_error) {
       if (generation == this.generation) {
@@ -248,6 +278,7 @@ export class ChatHistoryCache {
   }
 
   update(window: ImRowWindow): void {
+    if (window.end <= this.window.start || window.start >= this.window.end) this.cancelRetry();
     if (window.start != this.window.start) this.newer = window.start > this.window.start;
     this.window = window;
     if (this.timer != 0) return;
@@ -258,6 +289,7 @@ export class ChatHistoryCache {
   }
 
   retry(): void {
+    this.cancelRetry();
     this.lastFailureAt = 0;
     this.update(this.window);
   }

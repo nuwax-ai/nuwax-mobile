@@ -1,6 +1,10 @@
 import { readFileSync } from "node:fs";
 import { transformSync } from "esbuild";
-import { ConversationSnapshot, refreshedConversationOffset } from "@/pages/message/components/conversation-list-refresh.uts";
+import { ImConvRow } from "@/pages/message/components/im-row-models.uts";
+import {
+  ConversationPrefix, ConversationSnapshot, ConversationChanges, newerConversationPreview,
+  preserveConversationPreview, refreshedConversationOffset, sameConversationRow,
+} from "@/pages/message/components/conversation-list-refresh.uts";
 import { localMediaResourceKey } from "@/utils/im/localMediaIndex.uts";
 import { loadUtsClass, utsForPlatform } from "./runtimeHarness";
 import { describe, expect, it, vi } from "vitest";
@@ -39,8 +43,8 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY", "H5"])("keeps a resolved avata
 it.each(["APP-ANDROID", "APP-IOS"])("binds local avatars before the first conversation list commit on %s", platform => {
   const url = "/api/f/s3/pic.jpg";
   const cached = "/data/nuwax-media/nuwax-cache-v1-1-1.jpg";
-  const rows = [url, "", "/api/user/avatar/2/new", "/api/f/s3/icon.svg"].map(avatarUrl => ({
-    avatarUrl, avatarDisplay: "", avatarFailed: false,
+  const rows = [url, "", "/api/user/avatar/2/new", "/api/f/s3/icon.svg"].map((avatarUrl, i) => ({
+    convId:String(i), avatarUrl, avatarDisplay: "", avatarFailed: false,
   }));
   const commits: string[][] = [];
   const conversations = {
@@ -51,17 +55,18 @@ it.each(["APP-ANDROID", "APP-IOS"])("binds local avatars before the first conver
     ...imageWidths, getApiBaseUrl, localMediaResourceKey, conversations, resolvedIconCache: new Map(),
     uni: { getWindowInfo: () => ({ windowHeight: 900 }) }, IM_DIRECTORY_ROW_HEIGHT: 67,
     messagePageDisposed: false, messagePageSession: "s", getImSessionStamp: () => "s", getMyUserIdSync: () => "alice",
-    convLoaded: { value: false }, nextCursor: {}, convHasMore: {}, convRevision: 1, iconLoadRetryTimers: new Map(),
+    convLoaded: { value: false }, nextCursor: {}, convHasMore: {}, convRevision: 1, convPageEpoch: 1, iconLoadRetryTimers: new Map(),
     readImConvCache: () => ({ records: rows, nextCursor: "" }), readConvRow: row => row,
     isRemoteSvgUrl: url => url.endsWith(".svg"), CONV_ICON_REFRESH_MAX_DIRTY_ROWS: 6,
     readLocalAvatarPaths: vi.fn(() => new Map([[url + "?w=192", cached]])),
-    mergeDraftConversationRows: items => items, reorderConvRows: items => items, assignConvFallbacks: vi.fn(),
+    mergeConversationBatch: items => items, publishConversationRows: items => { conversations.value = items; },
+    convPrefix: new ConversationPrefix(), IM_CONV_CACHE_PAGES: 3,
     scheduleCurrentConvRowsIcons: vi.fn(), listDiagnostics: { startData: () => 0, timedDataReady: vi.fn() },
   };
   const page = utsForPlatform(source, platform);
   const code = transformSync(extract("bindFirstScreenAvatars", false, page) +
     extract("hydrateConversationsFromCache", false, page), { loader: "ts" }).code;
-  new Function(...Object.keys(scope), code + "hydrateConversationsFromCache();")(...Object.values(scope));
+  new Function(...Object.keys(scope), "let conversationPageDepth = 1;" + code + "hydrateConversationsFromCache();")(...Object.values(scope));
   expect(scope.readLocalAvatarPaths).toHaveBeenCalledWith([url + "?w=192", rows[2].avatarUrl], "alice");
   expect(commits).toEqual([[cached, "", "", ""]]);
   expect(scope.resolvedIconCache.get(url)).toBe(cached);
@@ -96,7 +101,7 @@ it.each(["APP-ANDROID", "APP-IOS"])("restores visible avatars before the downloa
   const constants = nativePage.split("\n").filter(line => /^  const CONV_(PAGE_|ICON_REFRESH_)/.test(line));
   const code = transformSync(constants.concat(functions).join("\n"), { loader: "ts" }).code;
   const schedule = new Function(...Object.keys(scope), `
-    const pageTouchActive = false, lastScrollEventAt = 0, convRevision = 1;
+    const pageTouchActive = false, rowMenuVisible = {value: false}, lastScrollEventAt = 0, convRevision = 1, convPageEpoch = 1;
     let currentConvIconResolveGeneration = 0, currentConvIconResolveRows = null, convIconRowRefreshTimer = 0;
     ${code}
     return scheduleCurrentConvRowsIcons;
@@ -129,13 +134,13 @@ it.each(["APP-ANDROID", "APP-IOS"])("restores visible avatars before the downloa
 });
 
 function fixture() {
-  const row = { convId: "a", lastMsgAt: 100, lastMsgDigest: "latest", unreadCount: 3 };
+  const row = Object.assign(new ImConvRow(), { convId: "a", lastMsgAt: 100, lastMsgDigest: "latest", unreadCount: 3 });
   const scheduleConvRefresh = vi.fn();
   let finish: (v: any) => void = () => {};
   const api = vi.fn(() => new Promise(resolve => finish = resolve));
   const scope = {
     scheduleConvRefresh,
-    // WS 更新不原位改行：克隆出新行对象后从列表移除旧行、把新行插回所属分区（行不在列表里就不更新）。
+    ImConvRow, newerConversationPreview, rowMenuVisible: {value:false}, pageTouchActive: false, lastScrollEventAt: 0,
     cloneConvRow: (original: any) => ({ ...original }), chatDraftHasContent: () => false,
     conversations: { value: [row] },
     isAppInBackground: () => false,
@@ -147,20 +152,21 @@ function fixture() {
     resolveConvRowsIcons: vi.fn(),
   };
   const code = transformSync(
-    extract("findConvRowById") + extract("insertConvRowPromoted") +
+    extract("reorderConvRows") + extract("publishConversationRows") + extract("flushConversationPreviews") +
     extract("handleImMessageReceived") + extract("loadConversations", true),
     { loader: "ts" }).code;
   const handlers = new Function(...Object.keys(scope), `
     const messagePageVisible = {value: true};
+    const pendingPreviews = new Map(); let previewTimer = 0;
     let messagePageDisposed = false, convRevision = 0, convRefreshOwed = false;
     const messagePageSession = 'a', CONV_PAGE_SIZE = 50, SUCCESS_CODE = 'ok';
     const convLoading = {value: false}, convLoadingMore = {value: false};
     const convLoaded = {value: true}, convFailed = {value: false}, convHasMore = {value: false}, nextCursor = {value: ''};
     const seenMessageIds = new Set(), seenMessageOrder = [];
     ${code}
-    return { handleImMessageReceived, loadConversations, rows: () => conversations.value, hide: () => messagePageVisible.value = false };
+    return { handleImMessageReceived, flush: () => { clearTimeout(previewTimer); flushConversationPreviews(); }, loadConversations, rows: () => conversations.value, hide: () => messagePageVisible.value = false };
   `)(...Object.values(scope));
-  return { row, ...handlers, scheduleConvRefresh, finish: (v: any) => finish(v) };
+  return { row, menu: scope.rowMenuVisible, ...handlers, scheduleConvRefresh, finish: (v: any) => finish(v) };
 }
 
 describe("conversation recovery ordering", () => {
@@ -168,10 +174,12 @@ describe("conversation recovery ordering", () => {
     const f = fixture();
     f.handleImMessageReceived({ convId: "a", msgId: "old", sendTime: 90, digest: "old" });
     f.handleImMessageReceived({ convId: "a", msgId: "old", sendTime: 90, digest: "old" });
+    f.flush();
     expect(f.row.lastMsgDigest).toBe("latest"); expect(f.row.unreadCount).toBe(3);
     expect(f.scheduleConvRefresh).toHaveBeenCalledTimes(1);
     f.hide();
     f.handleImMessageReceived({ convId: "a", msgId: "new", sendTime: 200, digest: "new" });
+    f.flush();
     expect(f.row.lastMsgDigest).toBe("latest");
     // 列表里始终是原来那一行：隐藏页既不换行也不重排。
     expect(f.rows()).toHaveLength(1); expect(f.rows()[0]).toBe(f.row);
@@ -179,7 +187,7 @@ describe("conversation recovery ordering", () => {
   it("discards an HTTP snapshot when a newer event arrives while it is in flight", async () => {
     const f = fixture(); const pending = f.loadConversations();
     f.handleImMessageReceived({ convId: "a", msgId: "new", sendTime: 200, digest: "new" });
-    f.finish({ rows: ["stale"] }); await pending;
+    f.finish({ rows: ["stale"] }); await pending; f.flush();
     // 迟到的快照不落表；列表里是 WS 更新后的新行（换对象身份驱动该行重渲染），旧摘要留在原行对象上。
     expect(f.rows().map(row => row.lastMsgDigest)).toEqual(["new"]);
     expect(f.rows()[0]).not.toBe(f.row);
@@ -207,14 +215,15 @@ it("refreshes three loaded pages atomically and preserves the visible conversati
     ConversationSnapshot, conversations, nextCursor, apiImConversations: api, apiResCode: () => "ok",
     apiResData: page => ({records: page.rows}), readConvNextCursor: page => page.next, parseConvRecords: page => page.rows,
     hasLoginSession: () => true, getImSessionStamp: () => "session", waitForConvPageCommitIdle: () => true,
-    reorderConvRows: rows => rows, mergeDraftConversationRows: rows => rows,
+    mergeConversationBatch: rows => rows, publishConversationRows: rows => { conversations.value = rows; },
+    IM_CONV_CACHE_PAGES: 3, persistConversationPrefix: vi.fn(),
     scheduleConvLoadRetry: vi.fn(), scheduleConvSilentRetry: vi.fn(), saveImConvCache: vi.fn(),
     sampleConversationRefresh: vi.fn(), listDiagnostics: { startData: () => 0, timedDataReady: vi.fn() },
     scheduleCurrentConvRowsIcons: vi.fn(), assignConvFallbacks: vi.fn(),
   };
   const setup = `
     const messagePageSession = "session", messagePageDisposed = false, convRevision = 1, SUCCESS_CODE = "ok", CONV_PAGE_SIZE = 50;
-    const convLoading = {}, convLoadingMore = {}, convLoaded = {}, convFailed = {}, convHasMore = {};
+    let convPrefix, convPageEpoch = 0; const convLoading = {}, convLoadingMore = {}, convLoaded = {}, convFailed = {}, convHasMore = {};
     const resolvedIconCache = new Map(), dirtyConvIconRowIds = new Set();
     let firstVisibleConvIndex = ${firstIndex}, conversationPageDepth = 3, convRefreshOwed = false, convSilentRetryUsed = false, convLoadRetryCount = 0;
   `;
@@ -244,4 +253,64 @@ it("refreshes three loaded pages atomically and preserves the visible conversati
   const nextApplied = restore(withoutAnchor, remote);
   const neighbour = old[firstIndex + 1];
   expect(withoutAnchor.indexOf(neighbour) * 68 - nextApplied).toBe(remote.indexOf(neighbour) * 68 - applied);
+});
+
+it("publishes one ordered batch after a gesture and keeps same-time messages in sequence order", () => {
+  const f = fixture();
+  const a = f.rows()[0];
+  a.topFlag = true;
+  a.lastMsgSeq = 2;
+  const other = Object.assign(new ImConvRow(), { convId: "b", topFlag: true, lastMsgAt: 300 });
+  f.rows().unshift(other);
+  const before = f.rows();
+  f.menu.value = true;
+  for (const seq of [3, 5, 4]) {
+    f.handleImMessageReceived({ convId: "a", msgId: String(seq), seq, sendTime: 200, digest: "d" + seq });
+  }
+  f.flush();
+  expect(f.rows()).toBe(before);
+  f.menu.value = false;
+  f.flush();
+  expect(f.rows()).not.toBe(before);
+  expect(f.rows()[0]).toBe(other);
+  expect(f.rows()[1]).toMatchObject({ convId: "a", lastMsgSeq: 5, lastMsgDigest: "d5" });
+});
+
+it("fills draft placeholders and advances pagination despite an unrelated push without undoing a read", async () => {
+  const code = ["copyConvRows", "mergeDraftConversationRows", "reorderConvRows", "mergeConversationBatch",
+    "publishConversationRows", "loadMoreConversations"].map(name => extract(name, name === "loadMoreConversations",
+      utsForPlatform(source, "APP-HARMONY"))).join("\n");
+  const current = Object.assign(new ImConvRow(), { convId: "a", lastMsgSeq: 3, unreadKnown: true });
+  const draft = Object.assign(new ImConvRow(), { convId: "b", draftOnly: true });
+  const conversations = {value: [draft, current]};
+  const nextCursor = {value: "page2"};
+  const page = [
+    Object.assign(new ImConvRow(), { convId: "a", lastMsgSeq: 3, unreadCount: 8, unreadKnown:true }),
+    Object.assign(new ImConvRow(), { convId: "b", lastMsgSeq: 9, unreadCount: 7, dnd: true }),
+    Object.assign(new ImConvRow(), { convId: "c" }),
+  ];
+  const scope = {
+    conversations, nextCursor, ConversationSnapshot, ImConvRow, sameConversationRow, newerConversationPreview,
+    preserveConversationPreview, convChanges: new ConversationChanges(), convPrefix: new ConversationPrefix(),
+    getChatDraftRevision: () => 0, chatDraftHasContent: id => id === "b", getChatDraftConversationMetas: () => [],
+    getImSessionStamp: () => "s", isAppInBackground: () => false, apiImConversations: async () => ({records: page}),
+    apiResData: res => res, apiResCode: () => 1, readConvNextCursor: () => "page3", parseConvRecords: res => res.records,
+    assignConvFallbacks: vi.fn(), persistConversationPrefix: vi.fn(), waitConvPageCommitNextTick: vi.fn(),
+    scheduleCurrentConvRowsIcons: vi.fn(),
+  };
+  const load = new Function(...Object.keys(scope), `
+    const messagePageSession = "s", messagePageDisposed = false, messagePageVisible = {value:true};
+    const convHasMore = {value:true}, convLoading = {}, convLoadingMore = {}, convLoadingMoreIndicator = {};
+    const CONV_PAGE_SIZE = 50, IM_CONV_CACHE_PAGES = 3, SUCCESS_CODE = 1, CONV_PAGE_COMMIT_SCROLL_IDLE_MS = 500;
+    let convPageEpoch = 0, convRevision = 0, conversationPageDepth = 1, convRefreshOwed = false;
+    const waitForConvPageCommitIdle = async () => { convRevision++; return true; };
+    ${transformSync(code, {loader:"ts"}).code}
+    return loadMoreConversations;
+  `)(...Object.values(scope));
+  await load();
+  expect(nextCursor.value).toBe("page3");
+  expect(conversations.value.map(r => r.convId)).toEqual(["b", "a", "c"]);
+  expect(conversations.value[0]).toMatchObject({ draftOnly: false, lastMsgSeq: 9, unreadCount: 7, dnd: true });
+  expect(conversations.value[1]).toBe(current);
+  expect(scope.persistConversationPrefix).toHaveBeenCalledTimes(1);
 });

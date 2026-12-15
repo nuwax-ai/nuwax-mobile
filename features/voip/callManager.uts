@@ -87,6 +87,7 @@ let silencedOutgoingCallId = "";
 let userSelectedAudioRoute = false;
 // 仅本进程内关联同一通话，不写入通话或用户标识。
 let nativeDiagnosticEnabled = false;
+let nativeDiagnosticSynced = false;
 let nativeDiagnosticAvailable = true;
 let diagnosticDialSerial = 0;
 let diagnosticCallSerial = 0;
@@ -328,15 +329,15 @@ function openPendingIncomingPage(): void {
 
 function consumeNative(): void {
   try {
-    const enabled = canRecordLocalDiagnosticLogs();
-    if (enabled != nativeDiagnosticEnabled && nativeScope.length > 0 && nativeDiagnosticAvailable) {
-      try {
-        setVoipDiagnosticsEnabled(enabled); nativeDiagnosticEnabled = enabled;
+    try {
+      const enabled = canRecordLocalDiagnosticLogs();
+      if ((!nativeDiagnosticSynced || enabled != nativeDiagnosticEnabled) && nativeScope.length > 0 && nativeDiagnosticAvailable) {
+        setVoipDiagnosticsEnabled(enabled); nativeDiagnosticEnabled = enabled; nativeDiagnosticSynced = true;
         if (enabled) trackDiagnostic("media.native.status", { fields: "state=requested" });
-      } catch (_error) {
-        nativeDiagnosticAvailable = false;
-        if (enabled) trackDiagnostic("media.native.status", { fields: "state=unavailable" });
       }
+    } catch (_error) {
+      nativeDiagnosticAvailable = false;
+      trackDiagnostic("media.native.status", { fields: "state=unavailable" });
     }
     // #ifdef APP-IOS
     const events = JSON.parse(drainVoipEvents(nativeScope)) as UTSJSONObject[];
@@ -348,13 +349,10 @@ function consumeNative(): void {
     for (let i = 0; i < events.length; i++) {
       const event = events[i];
       const type = `${event["type"] ?? ""}`;
-      // 清空事件不含会话数据，允许在下一次初始化后报告；其他旧会话事件仍丢弃。
-      const priorReset = type == "nativeDiagnostic" && event["stage"] == "queue" && event["result"] == "reset";
-      if (nativeScope.length == 0 || (`${event["scope"] ?? ""}` != nativeScope && !priorReset)) {
-        trackDiagnostic("voip.native.scope_discard");
-        continue;
-      }
+      const currentScope = nativeScope.length > 0 && `${event["scope"] ?? ""}` == nativeScope;
       if (type == "nativeDiagnostic") {
+        // 脱敏诊断事件不参与业务状态更新；保留初始化前的记录并标明范围。
+        if (nativeScope.length == 0) continue;
         const stage = `${event["stage"] ?? ""}`;
         const result = `${event["result"] ?? ""}`;
         const time = event["observedAt"];
@@ -364,11 +362,28 @@ function consumeNative(): void {
         const category = ["snapshot", "localEnded", "meetingInvite", "meetingInviteSignal", "busyIncoming", "error", "connected", "openPage"].includes(rawCategory) ? rawCategory : "other";
         const rawCount = event["count"];
         const count = typeof rawCount == "number" && Number.isFinite(rawCount) ? Math.max(0, Math.floor(rawCount)) : 0;
-        if (["signal", "queue", "diagnostic_queue", "presentation"].includes(stage) && ["matched", "unmatched", "missing_conv", "overflow", "reset", "visible", "hidden", "requested", "failed"].includes(result)) {
+        const rawValue = event["value"];
+        const value = typeof rawValue == "number" && Number.isFinite(rawValue) ? Math.max(0, Math.min(86400000, Math.floor(rawValue))) : 0;
+        const nativeStages = ["signal", "queue", "diagnostic_queue", "presentation", "control", "incoming", "expiry"];
+        const nativeResults = ["matched", "unmatched", "missing_conv", "overflow", "reset", "visible", "hidden", "requested", "failed",
+          "answered_elsewhere", "answered_ignored", "caller_connecting", "early_terminal", "conv_mismatch",
+          "opened", "authenticated", "rejected", "closed", "heartbeat_timeout", "retry",
+          "ws", "push", "ignored", "busy",
+          "scheduled", "timer", "overdue_ui", "overdue_resume", "overdue_foreground", "overdue_control", "paused",
+          "notification_only"];
+        if (nativeStages.includes(stage) && nativeResults.includes(result)) {
           const lag = typeof time == "number" && Number.isFinite(time) ? Math.max(0, Date.now() - time) : 0;
           const background = event["background"] === true ? 1 : (event["background"] === false ? 0 : -1);
-          trackDiagnostic("media.native", { durationMs: lag, fields: `stage=${stage} result=${result} action=${action} category=${category} count=${count} background=${background}` });
+          let fields = `stage=${stage} result=${result} action=${action} category=${category} background=${background} scope=${currentScope ? "current" : "previous"}`;
+          if (count > 0) fields += ` count=${count}`;
+          else if (value > 0) fields += ` value=${value}`;
+          trackDiagnostic("media.native", { durationMs: lag, fields: fields });
         }
+        continue;
+      }
+      // 业务事件仍只允许进入当前会话。
+      if (!currentScope) {
+        trackDiagnostic("voip.native.scope_discard");
         continue;
       }
       if (type == "pushRegistration") {
@@ -386,7 +401,8 @@ function consumeNative(): void {
         const previousState = store.current?.state ?? "none";
         const applied = store.apply(next, store.epoch, userId, Date.now(), deviceId);
         const observedState = ["ringing", "connecting", "active", "ended"].includes(next.state) ? next.state : "other";
-        trackDiagnostic("voip.native.snapshot", { fields: `state=${observedState} applied=${applied ? 1 : 0} first=${firstSnapshot ? 1 : 0} background=${isAppInBackground() ? 1 : 0} native_ui=${event["nativeIncomingUI"] === true ? 1 : 0}` });
+        const expired = next.state == "ringing" && next.expiresAt > 0 && next.expiresAt <= Date.now() ? 1 : 0;
+        trackDiagnostic("voip.native.snapshot", { fields: `state=${observedState} applied=${applied ? 1 : 0} first=${firstSnapshot ? 1 : 0} background=${isAppInBackground() ? 1 : 0} native_ui=${event["nativeIncomingUI"] === true ? 1 : 0} expired=${expired}` });
         if (!applied) continue;
         const attempt = diagnosticCallAttempt(next.callId);
         const before = ["ringing", "connecting", "active", "ended"].includes(previousState) ? previousState : "none";
@@ -563,7 +579,7 @@ export function clearVoipSession(): void {
   if (nativeScope.length > 0) trackDiagnostic("media.native", { fields: "stage=queue result=reset_requested" });
   try { send({ op: "reset" } as UTSJSONObject); } catch (_e) { /* Older bases must still be able to log out. */ }
   if (timer != 0) { clearInterval(timer); timer = 0; }
-  diagnosticCallId = ""; nativeDiagnosticEnabled = false; nativeDiagnosticAvailable = true;
+  diagnosticCallId = ""; nativeDiagnosticEnabled = false; nativeDiagnosticSynced = false; nativeDiagnosticAvailable = true;
   store.reset(); creating = false; answeringCallId = ""; userId = ""; deviceId = ""; sessionStamp = ""; nativeScope = ""; sessionApiBase = "";
   pendingIncomingPageId = "";
   requestedIncomingPageId = "";
@@ -623,7 +639,7 @@ export async function bootstrapVoip(): Promise<void> {
   sessionStamp = currentScope; userId = uid; deviceId = `${config["deviceId"]}`;
   sessionApiBase = `${config["apiBaseUrl"]}`;
   nativeScope = generateUUID();
-  nativeDiagnosticEnabled = false; nativeDiagnosticAvailable = true;
+  nativeDiagnosticEnabled = false; nativeDiagnosticSynced = false; nativeDiagnosticAvailable = true;
   resetPushRegistration();
   config["userId"] = userId; config["op"] = "initialize";
   config["qaAccepted"] = isVoipPlatformAccepted();

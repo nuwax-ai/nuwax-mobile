@@ -48,7 +48,7 @@ function cachedVideo(platform: string) {
   return { media, row, cached, read, resolve, scrolling, peek, remember, extract, remove };
 }
 
-it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("keeps the first box through late JPEG load and row replacement on %s", async (platform) => {
+it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("replaces an unknown box with the cached cover ratio on %s", async (platform) => {
   const { media, row, cached, read, resolve, scrolling, remember } = cachedVideo(platform);
   row.msgId = "old";
   media.restoreCachedChatWindowRow(row);
@@ -60,19 +60,37 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("keeps the first box through 
   expect(row.videoCoverUrl).toBe("");
   read.mock.calls[0][0].success({ width: 180, height: 320 });
   await vi.waitFor(() => expect(row.videoCoverUrl).toBe(cached));
-  expect(videoBoxStyle(row.videoAspect, false)).toEqual(initial);
+  expect(initial).toEqual({ width: "200px", height: "150px" });
+  expect(videoBoxStyle(row.videoAspect, false)).toEqual({ width: "180px", height: "320px" });
   expect(remember).toHaveBeenCalledWith(row.videoUrl, "g", cached, 9 / 16);
   media.releaseChatWindowRow(row);
   const replacement = Object.assign(new ImMsgRow(), { msgId: row.msgId, videoUrl: row.videoUrl });
   scrolling.value = true;
   media.restoreCachedChatWindowRow(replacement);
   expect(replacement.videoCoverUrl).toBe(cached);
-  expect(videoBoxStyle(replacement.videoAspect, false)).toEqual(initial);
+  expect(videoBoxStyle(replacement.videoAspect, false)).toEqual({ width: "180px", height: "320px" });
   const another = Object.assign(new ImMsgRow(), { msgId: "another", videoUrl: row.videoUrl });
   media.restoreCachedChatWindowRow(another);
   expect([another.videoCoverUrl, another.videoAspect]).toEqual([cached, 9 / 16]);
   expect(resolve).toHaveBeenCalledTimes(1);
   expect(read).toHaveBeenCalledTimes(1);
+});
+
+it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("updates a new video's unknown ratio after scrolling stops on %s", async (platform) => {
+  const { media, row, read, scrolling, cached } = cachedVideo(platform);
+  row.msgId = "new";
+  media.restoreCachedChatWindowRow(row);
+  media.refreshVideoCovers();
+  await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(1));
+  scrolling.value = true;
+  read.mock.calls[0][0].success({ width: 1920, height: 1080 });
+  await vi.waitFor(() => expect(media.videoCovers.get(row.videoUrl)?.path).toBe(cached));
+  expect(row.videoCoverUrl).toBe("");
+  expect(row.videoAspect).toBe(0);
+  scrolling.value = false;
+  media.refreshVideoCovers();
+  expect(row.videoCoverUrl).toBe(cached);
+  expect(videoBoxStyle(row.videoAspect, false)).toEqual({ width: "200px", height: "112.5px" });
 });
 
 it("keeps the message aspect when probing the JPEG fails", async () => {
@@ -84,7 +102,7 @@ it("keeps the message aspect when probing the JPEG fails", async () => {
   expect(row.videoAspect).toBe(16 / 9);
 });
 
-it("uses the known portrait ratio before painting and keeps it when the cover differs", async () => {
+it("uses the known ratio while loading and switches to the actual cover ratio", async () => {
   const { media, row, read, peek, cached } = cachedVideo("APP-HARMONY");
   peek.mockReturnValue(9 / 16);
   media.restoreCachedChatWindowRow(row);
@@ -93,7 +111,7 @@ it("uses the known portrait ratio before painting and keeps it when the cover di
   read.mockImplementation(({ success }) => success({ width: 320, height: 180 }));
   media.refreshVideoCovers();
   await vi.waitFor(() => expect(row.videoCoverUrl).toBe(cached));
-  expect(videoBoxStyle(row.videoAspect, false)).toEqual(initial);
+  expect(videoBoxStyle(row.videoAspect, false)).toEqual({ width: "200px", height: "112.5px" });
 });
 
 it.each([true, false])("uses the sender's local media without a network cover request (valid poster: %s)", async (valid) => {

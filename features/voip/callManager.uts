@@ -1,4 +1,5 @@
 import { trackDiagnostic } from "@/utils/diagnostics/index";
+import { canRecordLocalDiagnosticLogs } from "@/utils/diagnostics/reports";
 import { getApiBaseUrl } from "@/constants/config";
 import { callFailure, callErrorTranslationKey, isIncomingPresentationError } from "@/features/voip/callErrors";
 import { ref } from "vue";
@@ -22,7 +23,7 @@ import { openMeetingInvite, clearMeetingInviteNavigation, flushMeetingInviteNavi
 import { meetingMediaActiveRoom } from "@/utils/meeting/meetingMedia";
 import { showBusyIncomingBanner } from "@/utils/im/busyIncomingBanner";
 import { hideHandledMeetingInviteBanner } from "@/utils/im/meetingInviteBanner";
-import { executeVoip, drainVoipEvents, ensureVoipPermissions, openVoipAppSettings } from "@/uni_modules/nuwax-voip";
+import { executeVoip, drainVoipEvents, ensureVoipPermissions, openVoipAppSettings, setVoipDiagnosticsEnabled } from "@/uni_modules/nuwax-voip";
 // #ifdef APP-ANDROID || APP-IOS
 import eventBus from "@/utils/eventBus";
 import { EVENT_TYPE } from "@/constants/event.constants";
@@ -84,6 +85,16 @@ let pendingIncomingPageId = "";
 let requestedIncomingPageId = "";
 let silencedOutgoingCallId = "";
 let userSelectedAudioRoute = false;
+// 仅本进程内关联同一通话，不写入通话或用户标识。
+let nativeDiagnosticEnabled = false;
+let nativeDiagnosticAvailable = true;
+let diagnosticCallSerial = 0;
+let diagnosticCallId = "";
+function diagnosticCallAttempt(callId: string): number {
+  if (callId.length == 0) return 0;
+  if (callId != diagnosticCallId) { diagnosticCallId = callId; diagnosticCallSerial += 1; }
+  return diagnosticCallSerial;
+}
 
 function startCallRingback(callId: string): void {
   // #ifdef APP-ANDROID
@@ -316,6 +327,11 @@ function openPendingIncomingPage(): void {
 
 function consumeNative(): void {
   try {
+    const enabled = canRecordLocalDiagnosticLogs();
+    if (enabled != nativeDiagnosticEnabled && nativeScope.length > 0 && nativeDiagnosticAvailable) {
+      try { setVoipDiagnosticsEnabled(enabled); nativeDiagnosticEnabled = enabled; }
+      catch (_error) { nativeDiagnosticAvailable = false; }
+    }
     // #ifdef APP-IOS
     const events = JSON.parse(drainVoipEvents(nativeScope)) as UTSJSONObject[];
     // #endif
@@ -330,6 +346,21 @@ function consumeNative(): void {
         continue;
       }
       const type = `${event["type"] ?? ""}`;
+      if (type == "nativeDiagnostic") {
+        const stage = `${event["stage"] ?? ""}`;
+        const result = `${event["result"] ?? ""}`;
+        const time = event["observedAt"];
+        const rawAction = `${event["action"] ?? "none"}`;
+        const action = ["cancel", "timeout", "decline", "answered"].includes(rawAction) ? rawAction : "none";
+        const rawCount = event["count"];
+        const count = typeof rawCount == "number" && Number.isFinite(rawCount) ? Math.max(0, Math.floor(rawCount)) : 0;
+        if (["signal", "queue", "diagnostic_queue", "presentation"].includes(stage) && ["matched", "unmatched", "missing_conv", "overflow", "reset", "visible", "hidden", "requested", "failed"].includes(result)) {
+          const lag = typeof time == "number" && Number.isFinite(time) ? Math.max(0, Date.now() - time) : 0;
+          const background = event["background"] === true ? 1 : (event["background"] === false ? 0 : -1);
+          trackDiagnostic("media.native", { durationMs: lag, fields: `stage=${stage} result=${result} action=${action} count=${count} background=${background}` });
+        }
+        continue;
+      }
       if (type == "pushRegistration") {
         // Device registration is session-level and normally arrives before any call exists.
         const state = `${event["state"] ?? ""}`;
@@ -342,10 +373,14 @@ function consumeNative(): void {
         const raw = event["snapshot"] as UTSJSONObject;
         const next = parseCallSnapshot(raw);
         const firstSnapshot = store.current?.callId != next.callId;
+        const previousState = store.current?.state ?? "none";
         const applied = store.apply(next, store.epoch, userId, Date.now(), deviceId);
         const observedState = ["ringing", "connecting", "active", "ended"].includes(next.state) ? next.state : "other";
         trackDiagnostic("voip.native.snapshot", { fields: `state=${observedState} applied=${applied ? 1 : 0} first=${firstSnapshot ? 1 : 0} background=${isAppInBackground() ? 1 : 0} native_ui=${event["nativeIncomingUI"] === true ? 1 : 0}` });
         if (!applied) continue;
+        const attempt = diagnosticCallAttempt(next.callId);
+        const before = ["ringing", "connecting", "active", "ended"].includes(previousState) ? previousState : "none";
+        if (firstSnapshot || before != observedState) trackDiagnostic("media.session.state", { fields: `kind=call attempt=${attempt} from=${firstSnapshot ? "none" : before} to=${observedState} background=${isAppInBackground() ? 1 : 0}` });
         voipNativeIncomingUI.value = event["nativeIncomingUI"] === true;
         if (firstSnapshot) { voipMicrophone.value = true; voipCamera.value = next.mediaType == "video"; voipError.value = ""; resetCallControls(); }
         voipSystemRingingOnly.value = next.state == "ringing" && event["systemRingingOnly"] === true;
@@ -386,6 +421,8 @@ function consumeNative(): void {
         // 会议来电：原生只负责熄屏响铃/来电卡片，接听后由这里打开会议页；
         // 系统卡片接管时收起同一条应用内邀请，接听/忽略/超时再同步给其余端。
         const action = `${event["action"] ?? ""}`;
+        const observedAction = ["accept", "reject", "timeout"].includes(action) ? action : "other";
+        trackDiagnostic("media.signal", { fields: `kind=meeting source=native action=${observedAction} background=${isAppInBackground() ? 1 : 0}` });
         const inviteId = `${event["inviteId"] ?? ""}`;
         const room = `${event["roomName"] ?? ""}`;
         const title = `${event["title"] ?? ""}`;
@@ -426,6 +463,9 @@ function consumeNative(): void {
         trackDiagnostic("voip.native.ended", { fields: `matched=${matchesCurrent ? 1 : 0} background=${isAppInBackground() ? 1 : 0}` });
         if (!matchesCurrent) continue;
         const reason = `${event["reason"] ?? "failed"}`;
+        const knownReasons = ["remoteCancelled", "remoteEnded", "answeredElsewhere", "rejected", "cancelled", "busy", "timeout", "connectionTimeout", "failed", "permissionRequired"];
+        const safeReason = knownReasons.includes(reason) ? reason : "other";
+        trackDiagnostic("media.session.end", { fields: `kind=call attempt=${diagnosticCallAttempt(store.current?.callId ?? "")} source=native reason=${safeReason} background=${isAppInBackground() ? 1 : 0}` });
         // #ifdef APP-ANDROID || APP-HARMONY
         const call = store.current;
         if (call != null && call.state != "ended") rememberVoipChatTerminal(call, reason);
@@ -441,6 +481,9 @@ function consumeNative(): void {
       } else {
         const current = store.current;
         if (current == null || `${event["callId"] ?? ""}` != current.callId || current.state == "ended") continue;
+        if (["connected", "reconnecting", "peerMediaReady"].includes(type)) {
+          trackDiagnostic("media.connection", { fields: `kind=call attempt=${diagnosticCallAttempt(current.callId)} stage=${type} background=${isAppInBackground() ? 1 : 0}` });
+        }
         if (type == "connected") { store.mediaConnected = true; store.reconnecting = false; }
         if (type == "peerMediaReady") store.peerMediaReady = true;
         if (type == "reconnecting") store.reconnecting = true;
@@ -509,6 +552,7 @@ export function clearVoipSession(): void {
   setVoipDevSession(null);
   try { send({ op: "reset" } as UTSJSONObject); } catch (_e) { /* Older bases must still be able to log out. */ }
   if (timer != 0) { clearInterval(timer); timer = 0; }
+  diagnosticCallId = ""; nativeDiagnosticEnabled = false; nativeDiagnosticAvailable = true;
   store.reset(); creating = false; answeringCallId = ""; userId = ""; deviceId = ""; sessionStamp = ""; nativeScope = ""; sessionApiBase = "";
   pendingIncomingPageId = "";
   requestedIncomingPageId = "";
@@ -568,6 +612,7 @@ export async function bootstrapVoip(): Promise<void> {
   sessionStamp = currentScope; userId = uid; deviceId = `${config["deviceId"]}`;
   sessionApiBase = `${config["apiBaseUrl"]}`;
   nativeScope = generateUUID();
+  nativeDiagnosticEnabled = false; nativeDiagnosticAvailable = true;
   resetPushRegistration();
   config["userId"] = userId; config["op"] = "initialize";
   config["qaAccepted"] = isVoipPlatformAccepted();
@@ -640,6 +685,7 @@ async function requestCallPermissions(mediaType: string, isCurrent: () => boolea
 }
 
 export async function startVoipCall(convId: string, mediaType: string): Promise<void> {
+  trackDiagnostic("media.session.start", { fields: `kind=call source=dial media=${mediaType == "video" ? "video" : "audio"} background=${isAppInBackground() ? 1 : 0}` });
   traceCall("dial tapped");
   if (creating) { traceCall("dial already pending"); return; }
   if (store.isBusy()) { openVoipPage(); return; }
@@ -674,13 +720,17 @@ export async function startVoipCall(convId: string, mediaType: string): Promise<
     if (meetingCallConflict()) { cancelCreatedVoipCall(config, `${raw["callId"] ?? ""}`); throw callFailure("CALL_BUSY"); }
     const snapshot = parseCallSnapshot(raw);
     if (!store.apply(snapshot, epoch, userId, Date.now(), deviceId)) { traceCall("snapshot rejected"); cancelCreatedVoipCall(config, snapshot.callId); return; }
+    const initialState = ["ringing", "connecting", "active", "ended"].includes(snapshot.state) ? snapshot.state : "other";
+    trackDiagnostic("media.session.state", { fields: `kind=call attempt=${diagnosticCallAttempt(snapshot.callId)} from=none to=${initialState} background=${isAppInBackground() ? 1 : 0}` });
     resetCallControls(); voipMicrophone.value = true; voipCamera.value = mediaType == "video"; voipSpeaker.value = mediaType == "video";
     silencedOutgoingCallId = "";
     send({ op: "watch", snapshot: raw } as UTSJSONObject);
     syncOutgoingRingback(isAppInBackground());
+    trackDiagnostic("media.session.start_result", { fields: `kind=call attempt=${diagnosticCallAttempt(snapshot.callId)} result=dispatched background=${isAppInBackground() ? 1 : 0}` });
     traceCall("native call dispatched");
     voipRevision.value += 1; openVoipPage();
   } catch (error) {
+    trackDiagnostic("media.session.start_result", { fields: `kind=call result=failed background=${isAppInBackground() ? 1 : 0}` });
     traceCall("dial failed");
     if (operation != createSerial) return;
     const code = error instanceof Error ? error.message : "CALL_START_FAILED";
@@ -701,13 +751,14 @@ export async function answerVoipCall(mediaType: string): Promise<void> {
   if (mediaType != "audio" && mediaType != "video") return;
   if (mediaType == "video" && current.mediaType != "video") return;
   if (rejectIncomingDuringMeeting(current)) { voipRevision.value += 1; return; }
+  trackDiagnostic("media.signal", { fields: `kind=call attempt=${diagnosticCallAttempt(current.callId)} source=local action=answer background=${isAppInBackground() ? 1 : 0}` });
   answeringCallId = current.callId;
   try {
     occupyAudio();
     const permitted = await requestCallPermissions(mediaType, (): boolean =>
       epoch == store.epoch && store.current?.callId == current.callId && store.current?.state == "ringing");
     if (epoch != store.epoch || store.current?.callId != current.callId || store.current?.state != "ringing") return;
-    if (!permitted) { voipError.value = "CALL_PERMISSION_REQUIRED"; return; }
+    if (!permitted) { trackDiagnostic("media.signal", { fields: "kind=call source=local action=answer result=permission_denied" }); voipError.value = "CALL_PERMISSION_REQUIRED"; return; }
     // #ifdef APP-HARMONY
     if (voipError.value == "CALL_PERMISSION_REQUIRED") voipError.value = "";
     // #endif
@@ -752,6 +803,7 @@ export function endVoipCall(): void {
   }
   let action = "end";
   if (current.state == "ringing") action = current.callerId == userId ? "cancel" : "reject";
+  trackDiagnostic("media.signal", { fields: `kind=call attempt=${diagnosticCallAttempt(current.callId)} source=local action=${action} background=${isAppInBackground() ? 1 : 0}` });
   send({ op: "action", action, callId: current.callId } as UTSJSONObject);
 }
 
@@ -784,6 +836,7 @@ export function setVoipBackground(hidden: boolean): void {
 }
 // #ifdef APP-ANDROID || APP-IOS
 export function setVoipCallPageVisible(callId: string, visible: boolean): void {
+  trackDiagnostic("media.presentation", { fields: `kind=call attempt=${callId == store.current?.callId ? diagnosticCallAttempt(callId) : 0} source=page visible=${visible ? 1 : 0} background=${isAppInBackground() ? 1 : 0}` });
   send({ op: "callPageVisibility", callId, visible } as UTSJSONObject);
 }
 // #endif

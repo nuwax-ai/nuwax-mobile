@@ -79,6 +79,26 @@ describe("IM row windows", () => {
     }
   });
 
+  it("keeps the same conversation slots at both edges under memory pressure", () => {
+    const ids = Array.from({ length: 100 }, (_, index) => String(index));
+    const slots = new ImRowSlots();
+    const viewport = 800, rowHeight = 68, total = ids.length * rowHeight;
+    const initial = fixedImRowWindow(ids.length, rowHeight, viewport, 0);
+    const capacity = initial.end - initial.start;
+    const offsets = Array.from({ length: 90 }, (_, i) => Math.min(i * rowHeight + 17, total - viewport));
+    for (const offset of [0, ...offsets, ...offsets.reverse(), 0]) {
+      const window = fixedImRowWindow(ids.length, rowHeight, viewport, offset, true);
+      const active = slots.assign(ids.slice(window.start, window.end));
+      expect(active.size).toBe(capacity);
+      expect(Math.max(...active.values())).toBeLessThan(capacity);
+      expect(window.start * rowHeight).toBeLessThanOrEqual(offset);
+      expect(window.end * rowHeight).toBeGreaterThanOrEqual(offset + viewport);
+      expect(spacerHeight(window.beforeStyle) + active.size * rowHeight + spacerHeight(window.afterStyle)).toBe(total);
+    }
+    const short = fixedImRowWindow(3, rowHeight, viewport, total, true);
+    expect([short.start, short.end]).toEqual([0, 3]);
+  });
+
   it("includes the last screen after the directory shrinks during a refresh", () => {
     const window = fixedImRowWindow(3, IM_CONTACT_ROW_HEIGHT, 700, 30_000);
     expect(window.start).toBe(0);
@@ -176,7 +196,7 @@ it("bounds pending request rows throughout two 1,000-request sections, including
       }
       mounted += n;
     }
-    // 50px 行 / 700 视口：单段窗口最多 32 行，跨段切换时另一段至少保留 16 行。
+    // 56px 行 / 700 视口：单段窗口最多 24 行，两段合计不超过 48 行。
     expect(mounted).toBeLessThanOrEqual(48);
   }
 });

@@ -31,7 +31,7 @@ export class HarmonyNativeVoice {
   static cleanup: Promise<void> | null = null
 
   static async start(context: common.UIAbilityContext, callId: string, endpoint: string,
-    token: string, microphone: boolean): Promise<void> {
+    token: string): Promise<void> {
     if (HarmonyNativeVoice.cleanup) await HarmonyNativeVoice.cleanup
     if (VoipBridge.current?.callId !== callId || VoipBridge.nativeVoiceCallId !== callId) return
     const owner = 'voice:' + callId
@@ -62,7 +62,7 @@ export class HarmonyNativeVoice {
     session.taskStartup = Promise.resolve()
     HarmonyNativeVoice.current = session
     try {
-      rtc.mute(handle, !microphone)
+      if (!VoipBridge.microphone) HarmonyNativeVoice.mute(true)
       const audioStartup = HarmonyNativeVoice.startAudio(session)
       session.audioStartup = audioStartup
       await audioStartup
@@ -161,7 +161,9 @@ export class HarmonyNativeVoice {
 
   static mute(muted: boolean): void {
     const session = HarmonyNativeVoice.current
-    if (session) rtc.mute(session.handle, muted)
+    if (!session) return
+    rtc.mute(session.handle, muted)
+    VoipBridge.mediaEvent(JSON.stringify({ type: 'microphone', callId: session.callId, enabled: !muted }))
   }
 
   static stop(): Promise<void> {

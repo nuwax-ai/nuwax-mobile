@@ -1,6 +1,8 @@
 import { readFileSync } from "node:fs";
 import { transformSync } from "esbuild";
 import { ConversationSnapshot, refreshedConversationOffset } from "@/pages/message/components/conversation-list-refresh.uts";
+import { localMediaResourceKey } from "@/utils/im/localMediaIndex.uts";
+import { loadUtsClass, utsForPlatform } from "./runtimeHarness";
 import { describe, expect, it, vi } from "vitest";
 
 const source = readFileSync("pages/message/message-content.uvue", "utf8");
@@ -8,6 +10,124 @@ function extract(name: string, async = false, file = source) {
   const start = file.indexOf(`  ${async ? "async " : ""}function ${name}(`);
   return file.slice(start, file.indexOf("\n  }", start) + 4);
 }
+
+const getApiBaseUrl = () => "https://app.test";
+const imageWidths = loadUtsClass("utils/im/imageWidthVariant.uts", "({ imageWidthVariant, IMAGE_AVATAR_WIDTH })", { getApiBaseUrl });
+
+it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY", "H5"])("keeps a resolved avatar across list refreshes on %s", platform => {
+  const resolvedIconCache = new Map();
+  const scope = {
+    ...imageWidths, getApiBaseUrl, localMediaResourceKey, resolvedIconCache,
+    ImConvRow: class { avatarDisplay = ""; }, isRemoteSvgUrl: () => false,
+    isAuthProtectedFileUrl: (url: string) => url.startsWith("/api/f/"),
+    readString: (item, key) => item[key] ?? "", readNumber: (item, key, fallback) => item[key] ?? fallback,
+    readBool: () => false, unreadAfterLocalView: () => 0, renderedIconUrls: new Set(), failedIconUrls: new Set(),
+  };
+  const code = transformSync(extract("readConvRow", false, utsForPlatform(source, platform)), { loader: "ts" }).code;
+  const read = new Function(...Object.keys(scope), code + "return readConvRow;")(...Object.values(scope));
+  const peerAvatar = "/api/f/s3/pic.jpg";
+  expect(read({ peerAvatar }, true)).toMatchObject({
+    avatarUrl: peerAvatar, avatarDisplay: platform === "H5" ? peerAvatar + "?w=192" : "",
+  });
+  expect(read({ peerAvatar: "", avatar: peerAvatar }, false).avatarUrl).toBe(peerAvatar);
+  expect(read({ convType: 2, peerAvatar, avatar: "" }, false).avatarUrl).toBe("");
+  resolvedIconCache.set(peerAvatar, "resolved");
+  expect(read({ peerAvatar }, true).avatarDisplay).toBe("resolved");
+  expect(read({ peerAvatar: "" }, true).avatarDisplay).toBe("");
+});
+
+it.each(["APP-ANDROID", "APP-IOS"])("binds local avatars before the first conversation list commit on %s", platform => {
+  const url = "/api/f/s3/pic.jpg";
+  const cached = "/data/nuwax-media/nuwax-cache-v1-1-1.jpg";
+  const rows = [url, "", "/api/user/avatar/2/new", "/api/f/s3/icon.svg"].map(avatarUrl => ({
+    avatarUrl, avatarDisplay: "", avatarFailed: false,
+  }));
+  const commits: string[][] = [];
+  const conversations = {
+    get value() { return commits.length ? rows : []; },
+    set value(next) { commits.push(next.map(row => row.avatarDisplay)); },
+  };
+  const scope = {
+    ...imageWidths, getApiBaseUrl, localMediaResourceKey, conversations, resolvedIconCache: new Map(),
+    uni: { getWindowInfo: () => ({ windowHeight: 900 }) }, IM_DIRECTORY_ROW_HEIGHT: 67,
+    messagePageDisposed: false, messagePageSession: "s", getImSessionStamp: () => "s", getMyUserIdSync: () => "alice",
+    convLoaded: { value: false }, nextCursor: {}, convHasMore: {}, convRevision: 1, iconLoadRetryTimers: new Map(),
+    readImConvCache: () => ({ records: rows, nextCursor: "" }), readConvRow: row => row,
+    isRemoteSvgUrl: url => url.endsWith(".svg"), CONV_ICON_REFRESH_MAX_DIRTY_ROWS: 6,
+    readLocalAvatarPaths: vi.fn(() => new Map([[url + "?w=192", cached]])),
+    mergeDraftConversationRows: items => items, reorderConvRows: items => items, assignConvFallbacks: vi.fn(),
+    scheduleCurrentConvRowsIcons: vi.fn(), listDiagnostics: { startData: () => 0, timedDataReady: vi.fn() },
+  };
+  const page = utsForPlatform(source, platform);
+  const code = transformSync(extract("bindFirstScreenAvatars", false, page) +
+    extract("hydrateConversationsFromCache", false, page), { loader: "ts" }).code;
+  new Function(...Object.keys(scope), code + "hydrateConversationsFromCache();")(...Object.values(scope));
+  expect(scope.readLocalAvatarPaths).toHaveBeenCalledWith([url + "?w=192", rows[2].avatarUrl], "alice");
+  expect(commits).toEqual([[cached, "", "", ""]]);
+  expect(scope.resolvedIconCache.get(url)).toBe(cached);
+});
+
+it.each(["APP-ANDROID", "APP-IOS"])("restores visible avatars before the download queue and rejects stale results on %s", async platform => {
+  const rows = Array.from({ length: 35 }, (_, i) => ({
+    convId: String(i), avatarUrl: "/api/user/avatar/" + i + "/hash", avatarDisplay: "", avatarFailed: false,
+  }));
+  rows[20].avatarUrl = "/api/f/s3/user.jpg?ak=fresh";
+  rows[21].avatarUrl = "";
+  rows[22].avatarUrl = "https://cdn.example/other.png";
+  const conversations = { value: rows };
+  let revision = 1;
+  const pending = new Map<string, (path: string) => void>();
+  const lookupLocalMediaFile = (url: string) => new Promise<string>(resolve => pending.set(url, resolve));
+  const scope = {
+    conversations, firstVisibleConvIndex: 20, messagePageVisible: { value: true },
+    getApiBaseUrl, localMediaResourceKey, lookupLocalMediaFile, isRemoteSvgUrl: () => false,
+    ...imageWidths,
+    getLocalMediaCacheRevision: () => revision, getImSessionStamp: () => "session",
+    messagePageSession: "session", messagePageDisposed: false, isAppInBackground: () => false,
+    resolvedIconCache: new Map(), iconLoadRetryTimers: new Map(), dirtyConvIconRowIds: new Set(),
+    sampleAvatarRefresh: vi.fn(), cloneConvRow: row => ({ ...row }), resolveIconInto: vi.fn(),
+  };
+  const nativePage = utsForPlatform(source, platform);
+  const functions = ["waitConvPageCommitPoll", "findConvRowById", "scheduleCurrentConvRowsIcons", "resolveCurrentConvRowIcon",
+    "scheduleDirtyConvIconRows", "copyConvRows", "runConvIconRowRefresh"].map(name => extract(name, false, nativePage));
+  for (const name of ["waitForConvPageCommitIdle", "resolveCurrentConvRowsIcons", "restoreCachedConvIcons"]) {
+    functions.push(extract(name, true, nativePage));
+  }
+  const constants = nativePage.split("\n").filter(line => /^  const CONV_(PAGE_|ICON_REFRESH_)/.test(line));
+  const code = transformSync(constants.concat(functions).join("\n"), { loader: "ts" }).code;
+  const schedule = new Function(...Object.keys(scope), `
+    const pageTouchActive = false, lastScrollEventAt = 0, convRevision = 1;
+    let currentConvIconResolveGeneration = 0, currentConvIconResolveRows = null, convIconRowRefreshTimer = 0;
+    ${code}
+    return scheduleCurrentConvRowsIcons;
+  `)(...Object.values(scope));
+  vi.useFakeTimers();
+  try {
+    schedule(rows, 1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(pending.size).toBeLessThanOrEqual(12);
+    expect(pending.has(rows[0].avatarUrl)).toBe(false);
+    expect(pending.has(rows[22].avatarUrl)).toBe(false);
+    const old = rows[23].avatarUrl;
+    rows[23].avatarUrl = "/api/user/avatar/23/new";
+    pending.get(old)!("/old");
+    pending.get("/api/f/s3/user.jpg?ak=fresh&w=192")!("/cached");
+    await vi.advanceTimersByTimeAsync(40);
+    expect(scope.resolveIconInto).not.toHaveBeenCalled();
+    expect(conversations.value[20]).not.toBe(rows[20]);
+    expect(conversations.value[20].avatarDisplay).toBe("/cached");
+    expect(conversations.value[23].avatarDisplay).toBe("");
+    revision++;
+    pending.get(rows[24].avatarUrl)!("/cleared");
+    await vi.advanceTimersByTimeAsync(40);
+    expect(scope.resolvedIconCache.size).toBe(1);
+    expect(scope.resolveIconInto).toHaveBeenCalled();
+  } finally {
+    vi.clearAllTimers();
+    vi.useRealTimers();
+  }
+});
+
 function fixture() {
   const row = { convId: "a", lastMsgAt: 100, lastMsgDigest: "latest", unreadCount: 3 };
   const scheduleConvRefresh = vi.fn();

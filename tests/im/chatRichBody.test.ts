@@ -76,6 +76,26 @@ it("retains rich text source but delays allocating segments until a row is displ
   expect(row.lines[0].segs.some(segment => segment.link && segment.url === "https://example.com")).toBe(true);
 });
 
+it("keeps bare URL paths containing a middle dot intact", () => {
+  const url = "https://m.guancha.cn/GuoJi·ZhanLue/2026_12_14_912370.shtml";
+  const bodyText = `看这个 ${url} 谢谢`;
+  const row = Object.assign(new ImMsgRow(), { bodyText });
+  applyChatRichText(row, []);
+  for (const lines of [row.lines, buildFullRichLines(bodyText, [])]) {
+    const links = lines.reduce<string[]>((all, line) => all.concat(line.segs.filter(seg => seg.link).map(seg => seg.url)), []);
+    expect(links).toEqual([url]);
+  }
+});
+
+it("trims a trailing middle dot after a bare URL", () => {
+  const segs = buildFullRichLines("见 https://a.com/x·后文", [])[0].segs;
+  expect(segs.map(s => [s.text, s.link, s.url])).toEqual([
+    ["见 ", false, ""],
+    ["https://a.com/x", true, "https://a.com/x"],
+    ["·后文", false, ""],
+  ]);
+});
+
 it("builds full rich lines so the view-all sheet can open links", () => {
   const lines = buildFullRichLines("看[这里](https://example.com/a) 或 https://www.baidu.com", []);
 

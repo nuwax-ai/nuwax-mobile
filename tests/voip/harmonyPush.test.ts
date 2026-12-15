@@ -46,7 +46,8 @@ vi.mock('@kit.CallServiceKit', () => ({ voipCall: {
   reportOutgoingCall: kits.reportOutgoing, reportCallAudioEventChange: kits.reportAudio,
   ErrorReason: { ERROR_NONE: 0 },
   VoipCallType: { VOIP_CALL_VOICE: 'voice', VOIP_CALL_VIDEO: 'video' },
-  CallAudioEvent: { AUDIO_EVENT_SPEAKER_ON: 'speaker-on', AUDIO_EVENT_SPEAKER_OFF: 'speaker-off' },
+  CallAudioEvent: { AUDIO_EVENT_SPEAKER_ON: 'speaker-on', AUDIO_EVENT_SPEAKER_OFF: 'speaker-off',
+    AUDIO_EVENT_MUTED: 'muted', AUDIO_EVENT_UNMUTED: 'unmuted' },
   VoipCallFailureCause: { OTHER: 'other', ROUTE_BUSY: 'busy' },
   VoipCallState: {
     VOIP_CALL_STATE_DIALING: 'dialing', VOIP_CALL_STATE_RINGING: 'ringing', VOIP_CALL_STATE_ANSWERED: 'answered',
@@ -54,7 +55,8 @@ vi.mock('@kit.CallServiceKit', () => ({ voipCall: {
   },
   VoipCallUiEvent: { VOIP_CALL_EVENT_VOICE_ANSWER: 'answer-voice', VOIP_CALL_EVENT_VIDEO_ANSWER: 'answer-video',
     VOIP_CALL_EVENT_REJECT: 'reject', VOIP_CALL_EVENT_HANGUP: 'hangup', VOIP_CALL_EVENT_MUTE_RINGTONE: 'mute-ringtone',
-    VOIP_CALL_EVENT_SPEAKER_ON: 'speaker-on', VOIP_CALL_EVENT_SPEAKER_OFF: 'speaker-off' },
+    VOIP_CALL_EVENT_SPEAKER_ON: 'speaker-on', VOIP_CALL_EVENT_SPEAKER_OFF: 'speaker-off',
+    VOIP_CALL_EVENT_MUTED: 'muted', VOIP_CALL_EVENT_UNMUTED: 'unmuted' },
 } }));
 vi.mock('@kit.BackgroundTasksKit', () => ({ backgroundTaskManager: {
   requestSuspendDelay: kits.requestSuspendDelay, cancelSuspendDelay: kits.cancelSuspendDelay,
@@ -221,6 +223,35 @@ describe('Harmony outgoing waiting sound', () => {
       await vi.waitFor(() => expect(resourceManager.closeRawFdSync).toHaveBeenCalledOnce());
     },
   );
+
+  it('keeps the same player when both Harmony abilities go to the background', async () => {
+    const { resourceManager, player, command } = fixture('audio');
+    VoipBridge.background = false;
+    VoipBridge.mediaForeground = true;
+    VoipBridge.audioRoute = 'earpiece';
+    VoipBridge.syncOutgoingRingtone();
+    await vi.waitFor(() => expect(resourceManager.getRawFdSync).toHaveBeenCalledOnce());
+    const changeState = player.on.mock.calls.find(([type]) => type === 'stateChange')![1];
+    changeState('initialized');
+    changeState('prepared');
+    expect(player.play).toHaveBeenCalledOnce();
+
+    const setEntryHidden = (hidden: boolean) => VoipBridge.execute(JSON.stringify({ op: 'background', scope: 'alice', hidden }));
+    setEntryHidden(true);
+    VoipBridge.mediaForeground = false;
+    VoipBridge.syncOutgoingRingtone();
+    await Promise.resolve();
+    expect(player.release).not.toHaveBeenCalled();
+
+    VoipBridge.mediaForeground = true;
+    VoipBridge.syncOutgoingRingtone();
+    setEntryHidden(false);
+    await Promise.resolve();
+    expect(kits.createAVPlayer).toHaveBeenCalledOnce();
+
+    command(false);
+    await vi.waitFor(() => expect(player.release).toHaveBeenCalledOnce());
+  });
 
 });
 
@@ -396,7 +427,7 @@ describe('Harmony system call cold start', () => {
     },
   );
 
-  it('reports the system call when IM validation is slow and processes an early locked-screen voice answer once', async () => {
+  it('keeps a system mute during an early locked-screen answer while IM validates the call', async () => {
     setup();
     vi.useFakeTimers();
     let resolveMessage!: (value: any) => void;
@@ -414,6 +445,7 @@ describe('Harmony system call cold start', () => {
     const answer = { callId: systemId, voipCallUiEvent: 'answer-voice' } as any;
     VoipBridge.systemEvent(answer);
     VoipBridge.systemEvent(answer);
+    VoipBridge.systemEvent({ callId: systemId, voipCallUiEvent: 'muted' } as any);
     expect(kits.report).toHaveBeenCalledOnce();
     expect(kits.reportError).toHaveBeenCalledWith('duplicate-system-call', 'busy');
     expect(kits.reportState).toHaveBeenCalledExactlyOnceWith(systemId, 'answered');
@@ -422,6 +454,7 @@ describe('Harmony system call cold start', () => {
     expect(hasNativeVoipCall()).toBe(true);
 
     resolveMessage(message()); await pending;
+    expect(VoipBridge.microphone).toBe(false);
     expect(media).not.toHaveBeenCalled();
     VoipBridge.mediaForeground = true;
     VoipBridge.mediaContentLoaded = true;
@@ -444,6 +477,28 @@ describe('Harmony system call cold start', () => {
     VoipBridge.speaker(false);
     await vi.waitFor(() => expect(VoipBridge.audioRoutePending).toBe(false));
     expect(VoipBridge.audioRoute).toBe('earpiece');
+  });
+
+  it('applies the system mute and reports the media result for the same call', () => {
+    setup();
+    VoipBridge.nativeId = systemId;
+    VoipBridge.adopt(ringingCall('video'));
+    const sendMedia = vi.spyOn(VoipBridge, 'media').mockImplementation(() => {});
+    const command = (enabled: boolean) => ({ op: 'microphone', callId, enabled });
+    const mediaResult = (id: string, enabled: boolean) =>
+      VoipBridge.mediaEvent(JSON.stringify({ type: 'microphone', callId: id, enabled }));
+
+    VoipBridge.systemEvent({ callId: systemId, voipCallUiEvent: 'muted' } as any);
+    expect(sendMedia).toHaveBeenLastCalledWith(JSON.stringify(command(false)));
+    mediaResult('previous-call', false);
+    expect(kits.reportAudio).not.toHaveBeenCalled();
+    mediaResult(callId, false);
+    expect(kits.reportAudio).toHaveBeenLastCalledWith(systemId, 'muted');
+
+    VoipBridge.execute(JSON.stringify({ ...command(true), scope: 'alice' }));
+    expect(sendMedia).toHaveBeenLastCalledWith(JSON.stringify(command(true)));
+    mediaResult(callId, true);
+    expect(kits.reportAudio.mock.calls).toEqual([[systemId, 'muted'], [systemId, 'unmuted']]);
   });
 
   it.each(['voice', 'video'])('does not request media access when the caller cancels %s answer before the window is ready', async event => {
@@ -510,7 +565,7 @@ describe('Harmony system call cold start', () => {
       VoipBridge.systemEvent(answer);
       VoipBridge.systemEvent(answer);
       await vi.waitFor(() => expect(nativeStart).toHaveBeenCalledExactlyOnceWith(
-        VoipBridge.context, callId, 'wss://rtc.example.test', 'participant-token', true));
+        VoipBridge.context, callId, 'wss://rtc.example.test', 'participant-token'));
       expect(VoipBridge.current?.state).toBe('connecting');
       expect(permissions.mock.calls).toEqual([['audio']]);
       expect(VoipBridge.commands.some(command => command.includes('"op":"connect"'))).toBe(false);
@@ -642,7 +697,7 @@ describe('PC-aligned business lifecycle', () => {
     await VoipBridge.connect(call);
 
     expect(nativeStart).toHaveBeenCalledExactlyOnceWith(VoipBridge.context, call.callId,
-      'wss://rtc.example.test', 'participant-token', true);
+      'wss://rtc.example.test', 'participant-token');
     expect(VoipBridge.nativeVoiceCallId).toBe(call.callId);
     expect(VoipBridge.commands.some(command => command.includes('"op":"connect"'))).toBe(false);
   });

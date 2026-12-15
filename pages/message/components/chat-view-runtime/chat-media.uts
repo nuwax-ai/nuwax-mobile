@@ -12,6 +12,7 @@ import { IMAGE_AVATAR_WIDTH, IMAGE_CHAT_WIDTH, imageWidthVariant } from "@/utils
 // #ifdef APP
 import { ChatVideoRangeServer } from "@/utils/im/chatVideoRange";
 import { buildVideoCover, deleteVideoCover } from "@/uni_modules/nuwax-video-cover";
+import { videoAspectRatio } from "../chat-view-model/video-layout";
 // #endif
 // #ifdef APP-HARMONY
 import { ChatThumbnailCache } from "@/utils/im/chatThumbnailCache";
@@ -23,6 +24,7 @@ import { chatVideoFullscreen, confirmChatVideoFullscreen, isChatVideoPlaying, se
 import { invalidateLocalMediaFile, lookupLocalMediaFile, peekLocalChatImage, resolveLocalMediaFile } from "@/utils/im/localMediaCache";
 import { localMediaResourceKey } from "@/utils/im/localMediaIndex";
 import { getImSessionStamp } from "@/utils/im/imSessionScope";
+import { defaultAvatarInitial, defaultAvatarTone } from "@/utils/im/defaultAvatar.uts";
 import { getApiBaseUrl } from "@/constants/config";
 // #endif
 // #ifdef APP-ANDROID
@@ -32,6 +34,10 @@ import { isVoipAudioOccupied } from "@/features/voip/audioFocus";
 import type { ChatViewRuntime } from "./chat-view-runtime";
 import { t } from "./chat-text";
 
+
+// #ifdef APP
+type ChatVideoCover = { path: string; aspect: number };
+// #endif
 
 /** 受保护媒体、头像、视频和语音的加载与播放。 */
 export class ChatMedia {
@@ -518,7 +524,22 @@ export class ChatMedia {
   // #ifdef APP
   // Covers are small images, not native players. One extraction at a time also
   // runs under render pressure; scrolling and page visibility still gate work.
-  private readonly videoCovers = new Map<string, string>();
+  private readonly videoCovers = new Map<string, ChatVideoCover>();
+
+  /** 新取帧和旧缓存都只读本地小图的尺寸，不为量尺寸下载视频。 */
+  private async readVideoCoverAspect(path: string): Promise<number> {
+    if (path.length == 0 || path.startsWith("http:") || path.startsWith("https:")) return 0;
+    try {
+      return await new Promise<number>((resolve) => {
+        uni.getImageInfo({
+          src: path,
+          success: (info) => { resolve(videoAspectRatio(info.width, info.height)); },
+          fail: () => { resolve(0); },
+        });
+      });
+    } catch (_error) { return 0; }
+  }
+
   private readonly videoCoverAttempts = new Set<string>();
   private readonly temporaryVideoCovers = new Set<string>();
   private videoCoverBusy = false;
@@ -534,7 +555,7 @@ export class ChatMedia {
     return await this.rangeVideoAddress(url, true);
   }
 
-  private async prepareVideoCover(url: string, generation: number): Promise<string> {
+  private async prepareVideoCover(url: string, generation: number): Promise<ChatVideoCover | null> {
     const stamp = getImSessionStamp();
     const conversation = this.view.session.convId.value;
     let temporary = "";
@@ -550,19 +571,28 @@ export class ChatMedia {
         return temporary;
       }, "video-cover-v1");
       if (temporary.length > 0 && result != temporary) deleteVideoCover(temporary);
+      const aspect = await this.readVideoCoverAspect(result);
       if (!this.view.session.isChatCurrent() || generation != this.videoCoverGeneration || stamp != getImSessionStamp() ||
           conversation != this.view.session.convId.value) {
         if (temporary.length > 0 && result == temporary) deleteVideoCover(temporary);
-        return "";
+        return null;
       }
       if (temporary.length > 0 && result == temporary) this.temporaryVideoCovers.add(temporary);
-      return result;
+      return result.length > 0 ? { path: result, aspect: aspect } as ChatVideoCover : null;
     } catch (_error) {
       if (temporary.length > 0) deleteVideoCover(temporary);
-      return "";
+      return null;
     } finally {
       if (source.length > 0) this.videoServer?.releaseCover(source);
     }
+  }
+
+  private restoreVideoCover(row: ImMsgRow): boolean {
+    const known = this.videoCovers.get(row.videoUrl);
+    if (known == null || row.videoCoverUrl == known.path) return false;
+    if (known.aspect > 0) row.videoAspect = known.aspect;
+    row.videoCoverUrl = known.path;
+    return true;
   }
 
   private refreshVideoCovers(): void {
@@ -573,9 +603,8 @@ export class ChatMedia {
     for (let i = Math.min(range.end, rows.length) - 1; i >= range.start; i--) {
       const row = rows[i];
       if (row.videoUrl.length == 0) continue;
-      const known = this.videoCovers.get(row.videoUrl);
-      if (known != null && known.length > 0) {
-        if (row.videoCoverUrl != known) { row.videoCoverUrl = known; this.scheduleChatMediaRefresh(); }
+      if (this.restoreVideoCover(row)) {
+        this.scheduleChatMediaRefresh();
       } else if (row.videoCoverUrl.length == 0 && candidate.length == 0 && !this.videoCoverAttempts.has(row.videoUrl)) {
         candidate = row.videoUrl;
       }
@@ -585,15 +614,18 @@ export class ChatMedia {
     const generation = this.videoCoverGeneration;
     this.videoCoverAttempts.add(url);
     this.videoCoverBusy = true;
-    this.prepareVideoCover(url, generation).then((path: string): void => {
+    this.prepareVideoCover(url, generation).then((cover: ChatVideoCover | null): void => {
       if (generation != this.videoCoverGeneration || !this.view.session.isChatCurrent()) return;
-      if (path.length > 0) {
+      if (cover != null) {
         if (this.videoCovers.size >= 64) {
           let oldest = "";
-          this.videoCovers.forEach((_value: string, key: string): void => { if (oldest.length == 0) oldest = key; });
-          if (oldest.length > 0) { this.videoCovers.delete(oldest); this.videoCoverAttempts.delete(oldest); }
+          this.videoCovers.forEach((_value: ChatVideoCover, key: string): void => { if (oldest.length == 0) oldest = key; });
+          if (oldest.length > 0) {
+            this.videoCovers.delete(oldest);
+            this.videoCoverAttempts.delete(oldest);
+          }
         }
-        this.videoCovers.set(url, path);
+        this.videoCovers.set(url, cover);
         this.pruneTemporaryVideoCovers();
       }
     }).finally((): void => {
@@ -605,7 +637,7 @@ export class ChatMedia {
 
   private pruneTemporaryVideoCovers(): void {
     const pinned = new Set<string>();
-    this.videoCovers.forEach((path: string): void => { pinned.add(path); });
+    this.videoCovers.forEach((cover: ChatVideoCover): void => { pinned.add(cover.path); });
     const range = this.view.timeline.chatRenderWindow.value;
     const rows = this.view.timeline.messages.value;
     for (let i = range.start; i < Math.min(range.end, rows.length); i++) {
@@ -651,6 +683,11 @@ export class ChatMedia {
       if (automaticBinding > 0 && (row == null || timeline.chatRowBindingOf(row) != automaticBinding ||
           epoch != this.chatWindowMediaEpoch || timeline.chatRenderProtected.value || !this.view.session.isChatActive())) return;
       if (row != null && row.msgId == msgId && row.videoUrl == url) {
+        // #ifdef APP
+        // 同一个 msgId 重进会话时会复用控制条进度。只在新挂载时清零，暂停续播不经过这里。
+        row.videoStarting = src.length > 0 && row.videoPlayUrl.length == 0;
+        if (row.videoStarting) updateChatVideoProgress(this.chatVideoKeyOf(msgId), 0, 0);
+        // #endif
         row.videoPlayUrl = src;
         if (automaticBinding > 0) this.autoRenderedVideoId = msgId;
       }
@@ -1240,6 +1277,10 @@ export class ChatMedia {
   // #endif
 
   restoreCachedChatWindowRow(row: ImMsgRow): void {
+    // #ifdef APP
+    // 随行恢复已就绪的封面和比例，滚动期间不读盘、不取帧。
+    if (row.videoUrl.length > 0 && this.view.session.isChatCurrent()) this.restoreVideoCover(row);
+    // #endif
     // #ifdef APP-ANDROID || APP-IOS
     // Publish known local paths with the row, before the asynchronous media queue runs.
     if (row.local || (row.imageUrl.length == 0 && row.imageAtts.length == 0) || !this.view.session.isChatCurrent()) return;
@@ -1652,6 +1693,19 @@ export class ChatMedia {
       this.pauseChatVideos();
       return;
     }
+    // #ifdef APP
+    const timeline = this.view.timeline;
+    const index = timeline.chatRowIndices.get(msgId);
+    if (index != null && index >= 0 && index < timeline.messages.value.length) {
+      const row = timeline.messages.value[index];
+      if (row.msgId == msgId && row.videoStarting) {
+        row.videoStarting = false;
+        // #ifdef APP-ANDROID
+        this.chatMediaRevision.value++;
+        // #endif
+      }
+    }
+    // #endif
     this.view.timeline.setChatVideoPinned(msgId, true);
     setChatVideoPlaying(this.chatVideoKeyOf(msgId), true);
   }
@@ -2253,21 +2307,13 @@ export class ChatMedia {
     this.avatarResolveTick.value = this.avatarResolveTick.value + 1;
   }
 
+  /** 默认头像取字：与 PC 一致 —— 显示名首码点、原样（不转大写），空名 `?`。 */
   avatarLetter(name: string): string {
-    const trimmed = name.trim();
-    if (trimmed.length == 0) {
-      return "#";
-    }
-    return trimmed.charAt(0).toUpperCase();
+    return defaultAvatarInitial(name);
   }
 
-  avatarToneClass(name: string): string {
-    let sum = 0;
-    for (let i = 0; i < name.length; i++) {
-      const code = name.charCodeAt(i);
-      if (code == null) continue;
-      sum += code;
-    }
-    return "chat-ava-tone-" + sum % 5;
+  /** 默认头像底色：与 PC 一致的 8 色确定性哈希（首码点 * 31 % 8），内联给。 */
+  avatarToneStyle(name: string): string {
+    return "background-color: " + defaultAvatarTone(name) + ";";
   }
 }

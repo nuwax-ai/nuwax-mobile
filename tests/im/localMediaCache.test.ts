@@ -111,15 +111,81 @@ function recoveryHarness(initialIndex: string | null, initialFiles: Record<strin
     copyFile: ({ srcPath, destPath, success }: any) => { files.set(destPath, files.get(srcPath)!); success({}); },
     unlink: ({ filePath }: any) => files.delete(filePath),
   };
-  const open = () => loadUtsClass("utils/im/localMediaCache.uts", "({ recentChatImageRequests: typeof recentChatImageRequests == 'function' ? recentChatImageRequests : null, resolveLocalMediaFile, peekLocalChatImage, lookupLocalMediaFile, invalidateLocalMediaFile, getLocalMediaSummary, clearLocalMedia })", {
-    uni: { env: { USER_DATA_PATH: "/data" }, getFileSystemManager: () => fs },
-    getApiBaseUrl: () => "https://app.test", getImSessionStamp: getSessionStamp,
-    getCachedMyInfo: () => ({ userId: "alice" }), recordDiagnosticMeasurements: vi.fn(),
+  const settings = new Map<string, string>();
+  const identity = { origin: "https://app.test", session: "session-a", user: "alice" };
+  const open = () => loadUtsClass("utils/im/localMediaCache.uts", `({
+    readLocalAvatarPaths: typeof readLocalAvatarPaths == 'function' ? readLocalAvatarPaths : null,
+    recentChatImageRequests: typeof recentChatImageRequests == 'function' ? recentChatImageRequests : null,
+    resolveLocalMediaFile, peekLocalChatImage, lookupLocalMediaFile, invalidateLocalMediaFile, getLocalMediaSummary, clearLocalMedia
+  })`, {
+    uni: { env: { USER_DATA_PATH: "/data" }, getFileSystemManager: () => fs,
+      getStorageSync: key => settings.get(key), setStorageSync: (key, value) => settings.set(key, value),
+      removeStorageSync: key => settings.delete(key) },
+    getAuthSessionIdentity: () => identity.session,
+    getApiBaseUrl: () => identity.origin, getImSessionStamp: getSessionStamp,
+    getCachedMyInfo: () => identity.user ? { userId: identity.user } : null, recordDiagnosticMeasurements: vi.fn(),
     LocalMediaEntry: EntryClass, LocalMediaIndex, localMediaResourceKey, setTimeout: () => 1,
     LocalMediaGroup, LocalMediaSummary, mediaEntryUses, mediaUseMatches, summarizeLocalMedia,
   }, platform);
-  return { dir, indexPath, files, storage, fs, open };
+  return { dir, indexPath, files, storage, fs, open, settings, identity };
 }
+
+it.each(["APP-ANDROID", "APP-IOS"])("restores account-scoped avatars offline before opening the full media index on %s", async platform => {
+  const h = recoveryHarness(null, {}, () => "session", LocalMediaEntry, platform);
+  const url = "/api/f/s3/b/a.jpg?w=192";
+  const source = "/tmp/nuwax-thumb-avatar.jpg";
+  h.files.set(source, 999);
+  const api = h.open();
+  const path = await api.resolveLocalMediaFile(url + "&ak=secret", "avatar", "", async () => source);
+  expect(path).toMatch(/nuwax-cache-v1-/);
+  expect([...h.settings.values()].join("")).not.toContain("secret");
+
+  // 模拟进程重启：禁止任何身份请求、媒体目录枚举或全表读取。
+  h.identity.user = "";
+  const scan = vi.spyOn(h.fs, "readdirSync");
+  const read = vi.spyOn(h.fs, "readFileSync");
+  const stat = vi.spyOn(h.fs, "statSync");
+  const cold = h.open();
+  const rotated = url + "&ak=fresh";
+  expect(cold.readLocalAvatarPaths([rotated, "/api/f/s3/b/new.jpg?w=192"], "")).toEqual(new Map([[rotated, path]]));
+  expect(scan).not.toHaveBeenCalled();
+  expect(read).not.toHaveBeenCalled();
+  expect(stat).toHaveBeenCalledTimes(1);
+  expect(cold.readLocalAvatarPaths([url], "bob").size).toBe(0);
+  h.identity.session = "session-b";
+  expect(cold.readLocalAvatarPaths([url], "").size).toBe(0);
+  h.identity.session = "session-a";
+  h.identity.origin = "https://other.test";
+  expect(cold.readLocalAvatarPaths([url], "").size).toBe(0);
+  h.identity.origin = "https://app.test";
+  h.files.delete(path);
+  expect(cold.readLocalAvatarPaths([url], "").size).toBe(0);
+});
+
+it.each(["APP-ANDROID", "APP-IOS"])("upgrades a previously cached avatar, then respects invalidation and clearing on %s", async platform => {
+  const h = recoveryHarness(null, {}, () => "session", LocalMediaEntry, platform);
+  const url = "/api/user/avatar/12/v1";
+  const source = "/tmp/nuwax-thumb-user.png";
+  h.files.set(source, 512);
+  const path = await h.open().resolveLocalMediaFile(url, "avatar", "", async () => source);
+  h.settings.clear();
+  h.identity.user = "";
+  const stat = vi.spyOn(h.fs, "statSync");
+  const scan = vi.spyOn(h.fs, "readdirSync");
+  const migrated = h.open();
+  expect(migrated.readLocalAvatarPaths([url], "alice").get(url)).toBe(path);
+  expect(scan).not.toHaveBeenCalled();
+  expect(stat).toHaveBeenCalledTimes(1);
+  expect(h.open().readLocalAvatarPaths([url], "").get(url)).toBe(path);
+  h.identity.user = "alice";
+  migrated.invalidateLocalMediaFile(url);
+  expect(h.files.has(path)).toBe(true);
+  expect(h.open().readLocalAvatarPaths([url], "").size).toBe(0);
+  const updated = await migrated.resolveLocalMediaFile(url, "avatar", "", async () => source);
+  expect(h.open().readLocalAvatarPaths([url], "").get(url)).toBe(updated);
+  expect(migrated.clearLocalMedia("avatar", "*")).toBe(0);
+  expect(h.open().readLocalAvatarPaths([url], "").size).toBe(0);
+});
 
 it("creates a missing iOS cache directory when accessSync returns silently", async () => {
   const h = recoveryHarness(null, {}, () => "session", LocalMediaEntry, "APP-IOS");
@@ -196,6 +262,8 @@ it("replaces mismatched Android avatar files and reuses the repaired cache after
   const h = recoveryHarness(JSON.stringify({ entries }), { "1-0.bin": 3, "1-1.bin": 3 },
     () => "session", LocalMediaEntry, "APP-ANDROID");
   const cache = h.open();
+  cache.getLocalMediaSummary(); // 迁移旧索引，但未修复串图。
+  expect(h.open().readLocalAvatarPaths([catUrl, rabbitUrl], "alice").size).toBe(0);
   const images = new Map([
     [`https://app.test${catUrl}`, new Uint8Array([1, 2]).buffer],
     [`https://app.test${rabbitUrl}`, new Uint8Array([3, 4, 5]).buffer],
@@ -231,6 +299,7 @@ it("replaces mismatched Android avatar files and reuses the repaired cache after
   expect(request).toHaveBeenCalledTimes(2);
   expect(downloadFile).not.toHaveBeenCalled();
   const restarted = h.open();
+  expect(restarted.readLocalAvatarPaths([catUrl, rabbitUrl], "alice")).toEqual(new Map([[catUrl, cat], [rabbitUrl, rabbit]]));
   expect(await restarted.lookupLocalMediaFile(catUrl, "avatar", "")).toBe(cat);
   expect(await restarted.lookupLocalMediaFile(rabbitUrl, "avatar", "")).toBe(rabbit);
 });

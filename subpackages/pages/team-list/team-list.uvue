@@ -33,7 +33,7 @@
           v-for="(tab, index) in teamTabs"
           :key="tab.key"
           class="team-tab"
-          @click="activeTab = tab.key"
+          @click="handleTabClick(tab.key)"
         >
           <view class="team-tab__main">
             <text :class="tab.key == activeTab ? 'team-tab__label team-tab__label--on' : 'team-tab__label'">{{ tab.label }}</text>
@@ -41,8 +41,11 @@
               <text :class="tab.key == activeTab ? 'team-tab__count-text team-tab__count-text--on' : 'team-tab__count-text'">{{ tab.count }}</text>
             </view>
           </view>
-          <view v-if="tab.key == activeTab" class="team-tab__indicator" />
         </view>
+        <!-- 滑动指示条：单节点挂在行底部，translateX 过渡滑动（220ms，与
+             todo 页 tab 动画节奏一致）；位置由 measureTabs 实测写回，
+             替代原先各 Tab 指示条的 v-if 显隐切换 -->
+        <view v-if="tabIndicatorReady" class="team-tab__indicator" :style="tabIndicatorStyle" />
       </view>
       <view v-if="loading" class="team-state">
         <text class="team-state__text">{{ t("Mobile.Page.loadingMore") }}</text>
@@ -134,7 +137,7 @@
 </template>
 
 <script setup lang="uts">
-  import { computed, ref } from "vue";
+  import { computed, getCurrentInstance, onMounted, ref } from "vue";
   import { onLoad, onShow, onUnload } from "@dcloudio/uni-app";
   import DirectionalPager from "@/components/directional-pager/directional-pager.uvue";
   import { SUCCESS_CODE } from "@/constants/codes.constants";
@@ -236,6 +239,96 @@
     return 0;
   });
 
+  const pageInstance = getCurrentInstance();
+
+  // ===== 底部滑动指示条（同 todo 页 todo__tab-indicator 模式）=====
+  /** 指示条定宽（px），与 .team-tab__indicator 的 width 同值。 */
+  const TAB_INDICATOR_WIDTH = 24;
+
+  /** 首测完成前不渲染（v-if），避免从 0 位置飞入。 */
+  const tabIndicatorReady = ref<boolean>(false);
+  const tabIndicatorLeft = ref<number>(0);
+  const tabIndicatorStyle = computed((): UTSJSONObject => {
+    const style = new UTSJSONObject();
+    style["transform"] = `translateX(${tabIndicatorLeft.value}px)`;
+    return style;
+  });
+
+  /** 每个 Tab 相对行起点的 left / 宽（px）。非响应式：measureTabs 写，updateTabIndicator 读。 */
+  let tabMetricsLeft: number[] = [];
+  let tabMetricsWidth: number[] = [];
+
+  /**
+   * 把选中 Tab 的实测位置写进指示条（24px 定宽居中挂在其下）。
+   * 指示条与 pager 的 swiper（220ms，与 todo 页节奏一致）同帧开始滑动。
+   * （UTS 编译 Kotlin 无函数提升，函数间引用须单向：本函数只读已声明的
+   *   状态，测量函数在后面引用它；首测补量由调用方在 metrics 为空时触发。）
+   */
+  function updateTabIndicator(): void {
+    const index = activePagerIndex.value;
+    if (index < 0 || index >= tabMetricsLeft.length) {
+      return;
+    }
+    tabIndicatorLeft.value = tabMetricsLeft[index] + (tabMetricsWidth[index] - TAB_INDICATOR_WIDTH) / 2;
+    tabIndicatorReady.value = true;
+  }
+
+  /**
+   * 实测各 Tab 相对行起点的位置，作为指示条滑动定位的数据源。
+   * 节点未布局完时重试；Tab 为 flex:1 等宽，量一次即可长期使用。
+   */
+  function measureTabs(attempt: number): void {
+    if (pageInstance == null || pageInstance.proxy == null) {
+      return;
+    }
+    uni.createSelectorQuery()
+      .in(pageInstance.proxy)
+      .selectAll(".team-tab")
+      .boundingClientRect()
+      // 行的 rect 与 Tab 同一坐标系（视口），相减即得 Tab 在行内的位置
+      .select(".team-tabs")
+      .boundingClientRect()
+      .exec((results: Array<any>) => {
+        const ready = results.length >= 2 && Array.isArray(results[0]) && results[1] != null;
+        if (ready != true) {
+          if (attempt < 3) {
+            setTimeout((): void => {
+              measureTabs(attempt + 1);
+            }, 120);
+          }
+          return;
+        }
+        const tabRects = results[0] as NodeInfo[];
+        const rowRect = results[1] as NodeInfo;
+        if (tabRects.length == 0) {
+          if (attempt < 3) {
+            setTimeout((): void => {
+              measureTabs(attempt + 1);
+            }, 120);
+          }
+          return;
+        }
+        const rowLeft = rowRect.left != null ? parseFloat(`${rowRect.left}`) : 0;
+        const lefts: number[] = [];
+        const widths: number[] = [];
+        for (let i = 0; i < tabRects.length; i++) {
+          const w = tabRects[i].width != null ? parseFloat(`${tabRects[i].width}`) : 0;
+          const l = tabRects[i].left != null ? parseFloat(`${tabRects[i].left}`) : 0;
+          widths.push(w);
+          lefts.push(l - rowLeft);
+        }
+        tabMetricsLeft = lefts;
+        tabMetricsWidth = widths;
+        updateTabIndicator();
+      });
+  }
+
+  function scheduleMeasureTabs(): void {
+    setTimeout((): void => {
+      measureTabs(0);
+    }, 120);
+  }
+
   /** 某个 tab + 当前搜索词下的团队列表：三页共用接口数据，本地过滤不发请求。 */
   function teamsForTab(key: string): ImSpaceRow[] {
     const q = query.value.trim().toLowerCase();
@@ -257,7 +350,7 @@
     return out;
   }
 
-  /** 左右横滑切页：索引映射回 tab。 */
+  /** 左右横滑切页：索引映射回 tab，指示条随 activeTab 同帧开始滑动。 */
   function handlePagerChange(index: number): void {
     if (index == 0) {
       activeTab.value = "all";
@@ -265,6 +358,24 @@
       activeTab.value = "created";
     } else if (index == 2) {
       activeTab.value = "joined";
+    }
+    updateTabIndicator();
+    // 首测未完成（onMounted 的测量还没量到）时借这次交互补量，否则指示条不出现
+    if (tabMetricsLeft.length == 0) {
+      scheduleMeasureTabs();
+    }
+  }
+
+  /** 点 Tab 切范围：pager 与指示条同帧开始滑动。 */
+  function handleTabClick(key: string): void {
+    if (activeTab.value == key) {
+      return;
+    }
+    activeTab.value = key;
+    updateTabIndicator();
+    // 同 handlePagerChange：首测未完成时补量
+    if (tabMetricsLeft.length == 0) {
+      scheduleMeasureTabs();
     }
   }
 
@@ -443,6 +554,10 @@
   }
 
 
+  onMounted((): void => {
+    scheduleMeasureTabs();
+  });
+
   onLoad((_options: any) => {
     setCurrentPageNavigationBarTitle();
     loadTeams();
@@ -469,7 +584,7 @@
     display: flex;
     flex-direction: column;
     height: 100%;
-    background-color: #f7f7f8;
+    background-color: $nuwax-page-bg;
   }
 
   /* 中间内容区容器：列表白底卡片，左右留出页面背景间距 */
@@ -522,6 +637,8 @@
     flex-direction: row;
     align-items: stretch;
     flex-shrink: 0;
+    /* 滑动指示条的定位基准 */
+    position: relative;
     border-bottom-width: 1px;
     border-bottom-style: solid;
     border-bottom-color: #f2f3f5;
@@ -547,6 +664,8 @@
     font-size: 14px;
     line-height: 20px;
     color: #666666;
+    /* 选中色淡入淡出（时长与 todo 页 tab 同拍）；字重（600）是离散值无法过渡，随色同拍切换即可 */
+    transition: color 0.22s ease-out;
   }
 
   .team-tab__label--on {
@@ -565,6 +684,8 @@
     align-items: center;
     justify-content: center;
     box-sizing: border-box;
+    /* 徽标底色随选中态淡入淡出（与 todo 页 tab 同拍） */
+    transition: background-color 0.22s ease-out;
   }
 
   .team-tab__count--on {
@@ -575,19 +696,28 @@
     font-size: 11px;
     line-height: 14px;
     color: #8a8a93;
+    transition: color 0.22s ease-out;
   }
 
   .team-tab__count-text--on {
     color: #5147ff;
   }
 
+  /* 滑动指示条：单节点绝对定位于行底部，translateX 过渡滑动。时长 220ms 与
+     todo 页的 tab 动画节奏一致（directional-pager 的 swiper 默认即 220ms），
+     横滑切页与点 Tab 时指示条、列表、文字色三者同拍移动；
+     位置来自 measureTabs 实测，个别端不支持 transform 过渡时退化为瞬移，不影响可用性 */
   .team-tab__indicator {
     position: absolute;
     bottom: 0;
+    left: 0;
     width: 24px;
     height: 3px;
     border-radius: 1.5px;
     background-color: #5147ff;
+    transition-property: transform;
+    transition-duration: 220ms;
+    transition-timing-function: cubic-bezier(0.22, 0.61, 0.36, 1);
   }
 
   /* swiper-item 不是 flex 容器，滚动区用 100% 高度（同 im-msg-read-status 的 rs-list） */
@@ -729,16 +859,17 @@
     justify-content: center;
   }
 
+  /* 字号按 PC 比例（36px 圆 14/11 ⇒ 40px 圆 16/12） */
   .team-row__avatar-fallback-text {
-    font-size: 12px;
-    line-height: 16px;
-    font-weight: 600;
+    font-size: 16px;
+    line-height: 18px;
+    font-weight: 500;
     color: #ffffff;
   }
 
   .team-row__avatar-fallback-text--sm {
-    font-size: 11px;
-    line-height: 15px;
+    font-size: 12px;
+    line-height: 14px;
   }
 
   .team-row__avatar-glyph {

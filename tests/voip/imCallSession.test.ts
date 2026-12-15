@@ -45,7 +45,8 @@ function invitation(senderId: string, callId: string) {
 beforeAll(() => {
   vi.stubGlobal('getCurrentPages', () => [{ route: 'pages/message/message' }]);
   vi.stubGlobal('uni', {
-    navigateTo: ({ url }: { url: string }) => f.navigations.push(url),
+    navigateTo: vi.fn(({ url }: { url: string }) => f.navigations.push(url)),
+    hideKeyboard: vi.fn(),
     showToast: vi.fn(),
   });
   bindImCallEvents();
@@ -61,6 +62,13 @@ beforeEach(() => {
 });
 
 describe('H5 multi-device call routing', () => {
+  it('requests keyboard dismissal before opening the IM incoming call page', async () => {
+    f.cachedUserId = 'alice';
+    invitation('bob', 'incoming');
+    await vi.waitFor(() => expect(f.navigations).toEqual(['/subpackages/pages/im-call/im-call']));
+    expect(uni.hideKeyboard).toHaveBeenCalledBefore(vi.mocked(uni.navigateTo));
+  });
+
   it('does not present a call echoed from another device of the same account while identity is still loading', async () => {
     f.whoami.mockResolvedValue({ code: '0000', data: { userId: 'alice' } });
     invitation('alice', 'same-account');

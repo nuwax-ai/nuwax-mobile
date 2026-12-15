@@ -84,6 +84,21 @@ export class ChatGestures {
   /** 本轮手势已由跟手通道收尾（touchend 可能因冒泡被派发两次：别再走 60px 兜底改判）。 */
   private moreDrawerDragHandled = false;
 
+  /**
+   * 本轮手势出现过第二根手指（双指点击 / 交叉点）：整轮不再判抽屉左滑与 60px 兜底。
+   * ★真机日志（2026-12-15）：Android 多指时每根手指的 touchstart/touchmove/touchend
+   *   可能**各自只带自己那一个触点**（touches.length 始终是 1，identifier 分别为 #0/#1），
+   *   只判 touches.length > 1 拦不住。必须同时记录当前手指 identifier（pageTouchId），
+   *   非当前手指的事件一律作废，避免两根手指的坐标混算出一段假位移把抽屉拉出来。
+   */
+  private pageMultiTouch = false;
+
+  /** 当前追踪手指的 identifier（UniTouch.identifier）；-1 = 当前没有进行中的单指手势。 */
+  private pageTouchId = -1;
+
+  /** 本轮手势已被 touchcancel 结束（仍允许紧接着的同手指 touchend 走原有补判，如上滑收起）。 */
+  private pageTouchCancelled = false;
+
   // ===== 长按吞击守卫 =====
   // 长按定时器触发（面板已拉起）后手指抬起，touchend 之后仍会派生一次 click：
   // 不拦的话图片消息会在面板弹出的同时又被 previewImage 全屏预览。此标志在长按
@@ -158,6 +173,30 @@ export class ChatGestures {
 
   handlePageTouchStart(eventValue: Any): void {
     startChatVideoBackSwipe(eventValue);
+    const e = eventValue as UniTouchEvent;
+    if (e.touches.length == 0) {
+      return;
+    }
+    const touchId = e.touches[0].identifier;
+    // 双指点击 / 交叉点：第二根手指落下会再派一次 touchstart（其 touches[0] 是另一根
+    // 手指的 identifier），不能重记起点，并把进行中的抽屉跟手按取消收尾。
+    // pageTouchCancelled=true 时上一轮已由 touchcancel 结束，同 identifier 或新指按下的
+    // touchstart 视为新手势，避免残留 id 把后续正常单指手势误判成多指。
+    const activeForeignFinger = this.pageTouchId >= 0 && !this.pageTouchCancelled && touchId != this.pageTouchId;
+    if (e.touches.length > 1 || this.pageMultiTouch || activeForeignFinger) {
+      this.pageMultiTouch = true;
+      if (this.moreDrawerDragging) {
+        this.callMoreDrawerWithFlag("endOpenDrag", true);
+      }
+      this.moreDrawerDragging = false;
+      this.moreDrawerDragRejected = true;
+      this.moreDrawerDragHandled = true;
+      this.resetStageSwipe();
+      return;
+    }
+    this.pageMultiTouch = false;
+    this.pageTouchCancelled = false;
+    this.pageTouchId = touchId;
     this.view.timeline.entryFollowLatest = false;
     // 背层会话实例会跨多次下拉复用。每轮新触摸先清掉上一轮可能因原生
     // scroll-view cancel / 空 changedTouches 而未收尾的 Stage 状态。
@@ -172,10 +211,6 @@ export class ChatGestures {
     this.moreDrawerDragHandled = false;
     // 新手势起手复位「滑动派生 click」闸门（click 在 touchend 之后才派生，只能在这里复位）
     resetChatSwipeClickGuard();
-    const e = eventValue as UniTouchEvent;
-    if (e.touches.length == 0) {
-      return;
-    }
     // Stage 会在手势过程中直接平移整棵会话树。Android 原生渲染下 clientX/clientY
     // 偶尔会按当前节点（已被 transform）的局部坐标回传，页面一移动，下一帧坐标基准也
     // 跟着变，形成轻微的正反馈抖动。screenX/screenY 始终以物理屏幕为基准，手势全程
@@ -191,6 +226,21 @@ export class ChatGestures {
     const e = eventValue as UniTouchEvent;
     if (e.touches.length == 0) return;
     const touch = e.touches[0];
+    const touchId = touch.identifier;
+    // 多指期间每根手指的 touchmove 可能只带自己那根触点（touches.length 仍是 1），
+    // 必须按 identifier 过滤：非当前手指的移动直接作废，已跟手的抽屉按取消回弹。
+    if (this.pageMultiTouch || e.touches.length > 1 || touchId != this.pageTouchId) {
+      if (this.pageTouchId >= 0 && touchId != this.pageTouchId) {
+        this.pageMultiTouch = true;
+        if (this.moreDrawerDragging) {
+          this.moreDrawerDragging = false;
+          this.moreDrawerDragRejected = true;
+          this.moreDrawerDragHandled = true;
+          this.callMoreDrawerWithFlag("endOpenDrag", true);
+        }
+      }
+      return;
+    }
     const dx = this.stagePointX(touch.screenX, touch.clientX) - this.pageTouchStartX;
     const dy = this.stagePointY(touch.screenY, touch.clientY) - this.pageTouchStartY;
     // 会话详情抽屉：横向左滑一起手就跟手拉出（先于上滑/Stage 判定）
@@ -251,6 +301,37 @@ export class ChatGestures {
   handlePageTouchEnd(eventValue: Any): void {
     finishChatVideoBackSwipe(eventValue);
     const e = eventValue as UniTouchEvent;
+    let endedId = -1;
+    if (e.changedTouches != null && e.changedTouches.length > 0) {
+      endedId = e.changedTouches[0].identifier;
+    }
+    const trackedId = this.pageTouchId;
+    // 当前追踪手指的 identifier：非该手指的抬起（另一根手指 / 重复 touchend / 无活跃手势的
+    // 残留事件）一律不能拿它的坐标去减 pageTouchStartX，否则两指一左一右松开会算出假位移。
+    const foreignFinger = trackedId >= 0 && endedId >= 0 && endedId != trackedId;
+    if (trackedId < 0 || this.pageMultiTouch || e.touches.length > 1 || foreignFinger) {
+      if (foreignFinger || e.touches.length > 1) {
+        this.pageMultiTouch = true;
+      }
+      if (this.moreDrawerDragging) {
+        this.moreDrawerDragging = false;
+        this.callMoreDrawerWithFlag("endOpenDrag", true);
+      }
+      this.moreDrawerDragging = false;
+      this.moreDrawerDragRejected = true;
+      this.moreDrawerDragHandled = true;
+      this.resetStageSwipe();
+      // 被追踪手指已抬起或屏上已无触点：结束本轮追踪，剩余事件忽略到下一次 touchstart
+      if (e.touches.length == 0 || (endedId >= 0 && endedId == trackedId)) {
+        this.pageTouchId = -1;
+        this.pageMultiTouch = false;
+        this.pageTouchCancelled = false;
+      }
+      return;
+    }
+    // 正常单指收尾：立即解除追踪，冒泡双派的重复 touchend 落入上面的忽略分支
+    this.pageTouchId = -1;
+    this.pageTouchCancelled = false;
     if (e.changedTouches == null || e.changedTouches.length == 0) {
       // 空 changedTouches 的 touchend 也要把跟手态收尾（按最后一帧位移提交），
       // 否则面板会停在半开跟手态。
@@ -342,6 +423,36 @@ export class ChatGestures {
     if (fromBody) this.historyPullFromTop = false;
     finishChatVideoBackSwipe(eventValue);
     if (fromBody) return;
+    const e = eventValue as UniTouchEvent;
+    let endedId = -1;
+    if (e.changedTouches != null && e.changedTouches.length > 0) {
+      endedId = e.changedTouches[0].identifier;
+    }
+    const trackedId = this.pageTouchId;
+    const foreignFinger = trackedId >= 0 && endedId >= 0 && endedId != trackedId;
+    if (trackedId < 0 || this.pageMultiTouch || e.touches.length > 1 || foreignFinger) {
+      // 多指手势被系统取消：跟手中的抽屉一律回弹，不做任何按位移的提交
+      if (foreignFinger || e.touches.length > 1) {
+        this.pageMultiTouch = true;
+      }
+      if (this.moreDrawerDragging) {
+        this.moreDrawerDragging = false;
+        this.callMoreDrawerWithFlag("endOpenDrag", true);
+      }
+      this.moreDrawerDragging = false;
+      this.moreDrawerDragRejected = true;
+      this.moreDrawerDragHandled = true;
+      this.resetStageSwipe();
+      if (e.touches.length == 0 || (endedId >= 0 && endedId == trackedId)) {
+        this.pageTouchId = -1;
+        this.pageMultiTouch = false;
+        this.pageTouchCancelled = false;
+      }
+      return;
+    }
+    // 正常取消：保留 pageTouchId 让紧随的同手指 touchend 继续走 Android 上滑补判；
+    // 但标记 cancelled，下一次 touchstart（哪怕是新手指 id）按新手势处理。
+    this.pageTouchCancelled = true;
     // 抽屉跟手中被系统取消（原生列表接管等）：先按当前露出比例收尾，避免卡半开。
     // ★不置 moreDrawerDragHandled：取消之后通常还会来一个 touchend，若最终位移够大
     //   仍允许走 60px 兜底把抽屉打开（部分机型 mid-move 被吞只剩这一手可用）。
@@ -356,7 +467,6 @@ export class ChatGestures {
     // 位移够线就按 cancel 提交；否则只置待定，由 touchend 的最终位移补判
     // （见 handlePageTouchEnd 的 APP-ANDROID 分支）。
     if (this.pullEntryDialog && (this.stageSwipeCandidate || this.stageSwipeTracking)) {
-      const e = eventValue as UniTouchEvent;
       let distance = this.stageSwipeDistance;
       if (e.changedTouches != null && e.changedTouches.length > 0) {
         distance = Math.max(distance, Math.max(0, this.pageTouchStartY - e.changedTouches[0].screenY));

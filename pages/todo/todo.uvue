@@ -106,7 +106,7 @@
             </view>
             <view
               class="todo__check"
-              :class="checkClass(item)"
+              :class="checkClass(item, 'mine')"
               @click.stop="openComplete(item, 'mine')"
             >
               <view v-if="item.completed" class="todo__tick"></view>
@@ -161,7 +161,7 @@
             </view>
             <view
               class="todo__check"
-              :class="checkClass(item)"
+              :class="checkClass(item, 'created')"
               @click.stop="openComplete(item, 'created')"
             >
               <view v-if="item.completed" class="todo__tick"></view>
@@ -209,7 +209,7 @@
                 </view>
               </view>
             </view>
-            <view class="todo__check" :class="checkClass(item)" @click.stop="openComplete(item, 'group')">
+            <view class="todo__check" :class="checkClass(item, 'group')" @click.stop="openComplete(item, 'group')">
             </view>
           </view>
         </scroll-view>
@@ -245,7 +245,7 @@
             <view class="todo__main">
               <text class="todo__name todo__name--done text-ellipsis" :lines="1">{{ item.title }}</text>
             </view>
-            <view class="todo__check" :class="checkClass(item)" @click.stop="openComplete(item, 'group')">
+            <view class="todo__check" :class="checkClass(item, 'group')" @click.stop="openComplete(item, 'group')">
               <view class="todo__tick"></view>
             </view>
           </view>
@@ -299,14 +299,16 @@
   import { emptyI18nParams, t as translateFn, toI18nParams } from "@/utils/i18n";
   import { SUCCESS_CODE } from "@/constants/codes.constants";
   import { apiErrorMessage, apiResCode, apiResData, apiResMessage } from "@/utils/apiResponse";
-  import { apiCalendarListByGroup, apiCalendarListMyCreated, apiCalendarListMyParticipated, apiCalendarRevertComplete } from "@/servers/calendar/calendar.uts";
+  import { apiCalendarListByGroup, apiCalendarListMyCreated, apiCalendarListMyParticipated, apiCalendarParticipantSubmit, apiCalendarSubmit } from "@/servers/calendar/calendar.uts";
   import { apiImCreateAgentConversation } from "@/servers/im.uts";
   import { resolveDefaultIMAgentId, resolveDefaultIMAgentName } from "@/utils/tenantAgentConfig";
   import { armGroupTodoCompose } from "@/utils/chatTodoCompose";
-  import { CalendarEventQueryReq, CalendarIdReq } from "@/types/interfaces/calendar";
+  import { CalendarEventQueryReq, CalendarSubmitReq } from "@/types/interfaces/calendar";
   import { CalendarCategoryEnum, CalendarEventStatusEnum } from "@/types/enums/calendar";
   import { calendarTimeToLocalHm, calendarTimeToLocalYmd } from "@/utils/calendarTime";
   import { getMyUserIdSync } from "@/utils/imNoticeBar";
+  import { getCachedMyInfo } from "@/utils/im/myInfoCache";
+  import { ensureMediaCacheIdentity } from "@/utils/im/mediaCacheIdentity";
   import TodoCreateSheet from "./components/todo-create-sheet/todo-create-sheet.uvue";
   import TodoDuePicker from "./components/todo-due-picker/todo-due-picker.uvue";
   import TodoCompleteSheet from "./components/todo-complete-sheet/todo-complete-sheet.uvue";
@@ -653,8 +655,25 @@
     return "";
   }
 
+  /**
+   * 当前用户 ID（本页身份判定统一入口）。
+   * H5 直链冷启动等场景 IM 通知条的身份缓存未就绪（getMyUserIdSync 为空），
+   * 回落 myInfoCache——fetchList 已先 await ensureMediaCacheIdentity 拉过身份。
+   */
+  function resolveMyId(): string {
+    const synced = getMyUserIdSync();
+    if (synced.length > 0) {
+      return synced;
+    }
+    const mine = getCachedMyInfo();
+    if (mine != null) {
+      return mine.userId;
+    }
+    return "";
+  }
+
   function buildAssigneeLine(record: UTSJSONObject): string {
-    const myId = getMyUserIdSync();
+    const myId = resolveMyId();
     const creatorId = readText(record, "creatorId");
     const participants = asRecordList(record["participants"]);
     const names: string[] = [];
@@ -754,7 +773,7 @@
       }
       row.important = readText(record, "priority") == "3";
       row.completed = readText(record, "status") == `${CalendarEventStatusEnum.COMPLETED}`;
-      const myId = getMyUserIdSync();
+      const myId = resolveMyId();
       const creatorId = readText(record, "creatorId");
       row.creator = myId.length > 0 && creatorId == myId;
       row.assigneeLine = buildAssigneeLine(record);
@@ -857,6 +876,11 @@
   }
 
   async function fetchList(kind: number): Promise<TodoRow[] | null> {
+    // H5 直链冷启动等场景：身份缓存未就绪时先拉一次，否则 row.creator / canComplete
+    // 全为 false，四个列表的完成圆圈都被禁用（同待办详情页的处理）
+    if (resolveMyId().length == 0) {
+      await ensureMediaCacheIdentity();
+    }
     try {
       const query = new CalendarEventQueryReq();
       query.category = `${CalendarCategoryEnum.TODO}`;
@@ -1178,26 +1202,40 @@
 
   let reopening = false;
 
-  /** 我负责的已完成待办，创建人点勾选可回退整体为进行中（保留参与人完成与附件备注）。 */
-  async function reopenParticipated(id: string): Promise<void> {
+  /**
+   * 已完成待办点圆圈撤销：把状态改回 PENDING，附件与补充说明保持原值
+   * （completeFileKeys / completeRemark 不传即 null=不变；绝不能传空数组，那会被当成清空）。
+   * 我要办的列表走参与人口径 /api/calendar/participant/submit（只回退自己这份）；
+   * 我分配的列表走创建者口径 /api/calendar/submit（整体回退）。
+   */
+  async function revertCompletedTodo(id: string, asCreator: boolean): Promise<void> {
     if (reopening || id.length == 0) {
       return;
     }
     reopening = true;
+    let ok = false;
     try {
-      const query = new CalendarIdReq();
+      const query = new CalendarSubmitReq();
       query.id = id;
-      const res = await apiCalendarRevertComplete(query);
-      if (apiResCode(res) != SUCCESS_CODE) {
-        const message = apiResMessage(res);
-        if (message.length > 0) {
-          uni.showToast({ title: message, icon: "none" });
-        }
-        reopening = false;
-        return;
+      query.status = `${CalendarEventStatusEnum.PENDING}`;
+      let code = "";
+      let message = "";
+      if (asCreator) {
+        const res = await apiCalendarSubmit(query);
+        const resCode = apiResCode(res);
+        code = resCode != null ? resCode : "";
+        message = apiResMessage(res);
+      } else {
+        const res = await apiCalendarParticipantSubmit(query);
+        const resCode = apiResCode(res);
+        code = resCode != null ? resCode : "";
+        message = apiResMessage(res);
       }
-      uni.showToast({ title: t("Mobile.Discover.todoRestored"), icon: "none" });
-      reloadLists();
+      if (code == SUCCESS_CODE) {
+        ok = true;
+      } else if (message.length > 0) {
+        uni.showToast({ title: message, icon: "none" });
+      }
     } catch (error) {
       const message = apiErrorMessage(error);
       if (message.length > 0) {
@@ -1205,12 +1243,20 @@
       }
     }
     reopening = false;
+    if (ok) {
+      uni.showToast({ title: t("Mobile.Discover.todoRestored"), icon: "none" });
+      reloadLists();
+    }
   }
 
-  /** 完成圆圈状态：完成打勾；无权限（既非创建者也非责任人）置灰且不可点。 */
-  function checkClass(item: TodoRow): string {
+  /**
+   * 完成圆圈状态：完成打勾；无权限（既非创建者也非责任人）置灰且不可点。
+   * 已完成的撤销入口按列表区分：我要办的（参与人口径回退自己这份）与我分配的（创建者口径整体回退）
+   * 都可点，群列表不提供撤销、保持置灰。
+   */
+  function checkClass(item: TodoRow, entry: string): string {
     if (item.completed) {
-      if (!item.creator) {
+      if (entry == "group" || !item.canComplete) {
         return "todo__check--on todo__check--locked";
       }
       return "todo__check--on";
@@ -1231,8 +1277,11 @@
       return;
     }
     if (item.completed) {
-      if (entry == "mine" && item.creator) {
-        reopenParticipated(item.id);
+      // 已完成：我要办的走参与人口径回退自己这份；我分配的走创建者口径整体回退；群列表不处理
+      if (entry == "mine" && item.canComplete) {
+        void revertCompletedTodo(item.id, false);
+      } else if (entry == "created" && item.canComplete) {
+        void revertCompletedTodo(item.id, true);
       }
       return;
     }

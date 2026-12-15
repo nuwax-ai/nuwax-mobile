@@ -1,0 +1,83 @@
+import { SUCCESS_CODE } from "@/constants/codes.constants";
+import { apiResCode, apiResData } from "@/utils/apiResponse";
+import { apiSystemGuideConfigPage } from "@/servers/guideConfig.uts";
+import type { RequestResponse } from "@/types/interfaces/request";
+
+/**
+ * 引导提示词缓存（按 bizType 缓存最近一次成功结果 + 在途请求合并）。
+ * 进入会话页时预取，点击入口拉浮窗时直接复用，不再等点击后才发请求。
+ */
+let cachedBizType: string = "";
+let cachedPrompts: string[] = [];
+let inFlightBizType: string = "";
+let inFlightPromise: Promise<string[]> | null = null;
+
+function fetchPrompts(bizType: string): Promise<string[]> {
+  return new Promise<string[]>((resolve): void => {
+    apiSystemGuideConfigPage(bizType, 1, 100)
+      .then((res: RequestResponse<any>): void => {
+        const list: string[] = [] as string[];
+        if (apiResCode(res) == SUCCESS_CODE) {
+          const dataRaw = apiResData<any>(res);
+          const dataObj = dataRaw != null ? (dataRaw as UTSJSONObject) : null;
+          const recordsRaw = dataObj != null ? dataObj["records"] : null;
+          if (recordsRaw != null && Array.isArray(recordsRaw)) {
+            const records = recordsRaw as any[];
+            for (let i = 0; i < records.length; i++) {
+              const itemRaw = records[i];
+              if (itemRaw == null) continue;
+              const item = itemRaw as UTSJSONObject;
+              const prompt = item["prompt"] != null ? `${item["prompt"]}`.trim() : "";
+              if (prompt.length > 0) list.push(prompt);
+            }
+          }
+        }
+        resolve(list);
+      })
+      .catch((_e: any | null): void => {
+        resolve([] as string[]);
+      });
+  });
+}
+
+/** 读缓存（未命中返回 null）。 */
+export function readCachedGuidePrompts(bizType: string): string[] | null {
+  if (bizType.length == 0 || bizType != cachedBizType) return null;
+  return cachedPrompts;
+}
+
+/**
+ * 拉取某 bizType 的提示词（缓存命中直接返回；在途请求复用同一 Promise）。
+ * 失败不写缓存，下次调用可重试。
+ */
+export function loadGuidePrompts(bizType: string): Promise<string[]> {
+  if (bizType.length == 0) return Promise.resolve([] as string[]);
+  const cached = readCachedGuidePrompts(bizType);
+  if (cached != null) return Promise.resolve(cached);
+  if (inFlightPromise != null && inFlightBizType == bizType) {
+    const existing: Promise<string[]> = inFlightPromise as Promise<string[]>;
+    return existing;
+  }
+  inFlightBizType = bizType;
+  const p = fetchPrompts(bizType).then((list: string[]): string[] => {
+    if (inFlightBizType == bizType) {
+      inFlightPromise = null;
+      inFlightBizType = "";
+      if (list.length > 0) {
+        cachedBizType = bizType;
+        cachedPrompts = list;
+      }
+    }
+    return list;
+  });
+  inFlightPromise = p;
+  return p;
+}
+
+/** 预取（已有缓存或在途请求时不重复发）。 */
+export function prefetchGuidePrompts(bizType: string): void {
+  if (bizType.length == 0) return;
+  if (readCachedGuidePrompts(bizType) != null) return;
+  if (inFlightPromise != null && inFlightBizType == bizType) return;
+  void loadGuidePrompts(bizType);
+}

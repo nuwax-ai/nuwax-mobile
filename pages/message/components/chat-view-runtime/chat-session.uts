@@ -20,6 +20,9 @@ import { getCachedMyInfo, setCachedMyInfo } from "@/utils/im/myInfoCache";
 import { getLocalMediaCacheRevision } from "@/utils/im/localMediaCache";
 import { getMyUserIdSync } from "@/utils/imNoticeBar";
 import { getCachedConvMembers, setCachedConvMembers } from "@/utils/im/convMembersCache";
+import { readImConvCache } from "@/utils/im/imListCache";
+import { prefetchGuidePrompts } from "@/utils/guidePromptStore.uts";
+import { GUIDE_BIZ_BOT_SCENE } from "@/servers/guideConfig.uts";
 import { getCachedContactRemarks, setCachedContactRemarks } from "@/utils/im/contactRemarkCache";
 import { generateUUID } from "@/utils/common";
 import { setAiContentHintVisible } from "@/utils/chatAiHint.uts";
@@ -63,6 +66,17 @@ export class ChatSession {
 
   /** 单聊对端 userId（convDetail.peerUserId 回填，int64 存字符串）：识别智能体单聊用。 */
   readonly peerUserIdFromDetail = ref<string>("");
+
+  /** 对端身份标签（会话列表 peerTag：CloudAssistant/CloudBot/LocalAssistant/LocalBot/
+   *  TaskAgent/ChatBot）：入口参数 > 会话详情 > 会话列表缓存补齐，决定加号面板是否给 Bot 入口。 */
+  readonly peerTag = ref<string>("");
+
+  /** 会话对端是否主助理（云助理，peerTag=CloudAssistant）。角色未知时回落默认 IM 智能体判定。 */
+  isCloudAssistant(): boolean {
+    const tag = this.peerTag.value;
+    if (tag.length > 0) return tag == "CloudAssistant";
+    return this.view.composer.isCreationAssistant.value;
+  }
 
   /** 智能体会话详情可能同时返回 agentId（平台原生 id，仅用于名称缓存）。 */
   readonly agentIdFromDetail = ref<number>(0);
@@ -368,6 +382,21 @@ export class ChatSession {
   }
 
   /** URL 入参读取（列表页 encodeURIComponent 写入；路由层已解码时直接使用明文）。 */
+  private cachedPeerTag(convId: string): string {
+    if (convId.length == 0) return "";
+    try {
+      const cached = readImConvCache();
+      if (cached == null) return "";
+      for (let i = 0; i < cached.records.length; i++) {
+        const rec = cached.records[i];
+        if (readString(rec, "convId") == convId) return readString(rec, "peerTag");
+      }
+    } catch (_e) {
+      // 缓存读失败：角色未知，由详情/默认智能体判定兜底
+    }
+    return "";
+  }
+
   private readOption(options: any | null, key: string): string {
     if (options == null) {
       return "";
@@ -581,6 +610,12 @@ export class ChatSession {
         if (dataObj != null) {
           // 单聊对端/空间 id：int64 存字符串（peerUserId 供智能体判定，spaceId 供资料库直开）
           this.peerUserIdFromDetail.value = readString(dataObj, "peerUserId");
+          const detailPeerTag = readString(dataObj, "peerTag");
+          if (detailPeerTag.length > 0) this.peerTag.value = detailPeerTag;
+          // 角色齐料后命中主助理（入口缺 tag / 异步补齐）时补一次预取
+          if (this.isCloudAssistant()) {
+            prefetchGuidePrompts(GUIDE_BIZ_BOT_SCENE);
+          }
           const detailAgentId = readNumber(dataObj, "agentId", 0);
           if (detailAgentId > 0) this.agentIdFromDetail.value = detailAgentId;
           // 智能体会话名称回写缓存：伙伴页下拉提示语「进入{name}会话」用
@@ -776,6 +811,13 @@ export class ChatSession {
     this.chatInitialized = true;
     this.view.timeline.historyDiagnostics.start();
     this.convId.value = this.readOption(options, "convId");
+    let entryPeerTag = this.readOption(options, "peerTag");
+    if (entryPeerTag.length == 0) entryPeerTag = this.cachedPeerTag(this.convId.value);
+    this.peerTag.value = entryPeerTag;
+    // 进入主助理会话即预拉 Bot 引导提示词，点 Bot 入口时直接展示（不等点击才发请求）
+    if (this.isCloudAssistant()) {
+      prefetchGuidePrompts(GUIDE_BIZ_BOT_SCENE);
+    }
     this.view.composer.launchedBotCreation = this.readOption(options, "imCreate") == "bot";
     this.view.gestures.pullEntryDialog = this.readOption(options, "pullEntry") == "1";
     const generation = parseInt(this.readOption(options, "pullGeneration"));

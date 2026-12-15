@@ -247,12 +247,14 @@ export class ChatDelivery {
           confirmed.imageUrl = imageStartUrl;
           confirmed.linkAtts = [];
         } else if (kind == "video") {
-          // 视频文件：确认行转视频渲染（readMsgRow 同口径，发送契约 kind=video），
-          // 随后 preloadChatVideos 换 ak 直链挂播放器。服务端 mime 嗅探失败
-          // （octet-stream，如相册视频物理文件无扩展名上传的形态）时按文件名扩展名兜底
+          // 确认后保留本机预览能力。对外仍只使用服务端文件地址。
           confirmed.imageUrl = "";
           confirmed.linkAtts = [];
           confirmed.videoUrl = file.url;
+          // #ifdef APP
+          confirmed.videoLocalSource = up.uploadPath;
+          confirmed.videoCoverUrl = row.videoCoverUrl;
+          // #endif
           confirmed.videoFileName = file.name;
           confirmed.videoSize = file.size;
         } else {
@@ -274,6 +276,9 @@ export class ChatDelivery {
         // /api/f/ 受保护地址解析：拿替换进列表后的代理实例改属性才会触发刷新
         const proxied = this.chatOutbox.findRowByClientMsgId(confirmed.clientMsgId);
         if (proxied != null) {
+          // #ifdef APP
+          if (proxied.videoUrl.length > 0) this.view.media.continueSentVideo(row.msgId, proxied);
+          // #endif
           this.view.media.resolveRowMedia(proxied);
           // 本地优先展示的图：服务端地址异步补齐（失败保持本地，不发灰块）。
           // 起手已经是远端 temp 时不补（同址换址会白白摘节点重建，闪一下）。
@@ -281,7 +286,7 @@ export class ChatDelivery {
             this.view.media.resolveSentImageRemote(proxied, imageStartUrl, file.url, earlyImageTask);
           }
         }
-        // 视频确认行预载（原占位是本地播放，确认后换远端地址重挂播放器）
+        // 视频确认行预载封面
         this.view.media.preloadChatVideos();
         this.view.realtime.reportReadIfNeeded(this.view.timeline.maxSeq());
         this.view.realtime.refreshReadStatus();
@@ -317,6 +322,9 @@ export class ChatDelivery {
     row.status = 0;
     try {
       const files: UploadFileInfo[] = [];
+      // #ifdef APP
+      let videoSource = "";
+      // #endif
       for (let i = 0; i < media.length; i++) {
         // 保留选择器的类型，无扩展名本地 URI 也能按正确媒体类型上传。
         const up = await uploadSingleFile(media[i].localPath, `${row.clientMsgId}-${i}`, null, stagedMediaName(media[i]));
@@ -337,6 +345,9 @@ export class ChatDelivery {
         }
         const file = up.file;
         files.push(file);
+        // #ifdef APP
+        if (media[i].kind == "video" && videoSource.length == 0) videoSource = up.uploadPath;
+        // #endif
       }
       // attachments JSON：url/fileName/mime 含用户可控字符，一律 JSON.stringify 转义
       // （buildMergeItemsJson 同款手法）；kind 按选择器的媒体类型保留。
@@ -388,7 +399,13 @@ export class ChatDelivery {
             confirmed.imageAtts.push(att);
           } else if (confirmed.videoUrl.length == 0) {
             confirmed.videoUrl = files[i].url;
+            // #ifdef APP
+            confirmed.videoLocalSource = videoSource;
+            confirmed.videoCoverUrl = row.videoCoverUrl;
+            // #endif
+            // #ifndef APP
             confirmed.videoPlayUrl = localPreview;
+            // #endif
             confirmed.videoFileName = files[i].name;
             confirmed.videoSize = files[i].size;
           } else {
@@ -407,6 +424,9 @@ export class ChatDelivery {
         // /api/f/ 受保护地址解析：拿替换进列表后的代理实例改属性才会触发刷新
         const proxied = this.chatOutbox.findRowByClientMsgId(confirmed.clientMsgId);
         if (proxied != null) {
+          // #ifdef APP
+          if (proxied.videoUrl.length > 0) this.view.media.continueSentVideo(row.msgId, proxied);
+          // #endif
           this.view.media.resolveRowMedia(proxied);
           let imageIndex = 0;
           for (let i = 0; i < files.length; i++) {
@@ -534,7 +554,7 @@ export class ChatDelivery {
    * H5 文件入口传 false，上传后按返回 mime 判定最终类型。
    * 发送按入队顺序串行（mediaSendChain，见其头注）。
    */
-  queueMediaRow(localPath: string, displayName: string, isImage: boolean, isVideo: boolean = false): void {
+  queueMediaRow(localPath: string, displayName: string, isImage: boolean, isVideo: boolean = false, poster: string = ""): void {
     if (this.view.session.convId.value.length == 0 || localPath.length == 0) {
       return;
     }
@@ -551,11 +571,15 @@ export class ChatDelivery {
       row.msgType = "image";
       row.imageUrl = localPath;
     } else if (isVideo || classifyKind("", displayName) == "video") {
-      // 视频入队（相册混选视频 displayName 已保 .mp4 等扩展名）：本地路径直接挂
-      // 播放器即时预览（videoPlayUrl=localPath），确认后换远端地址重新预载
+      // App 先用选择器封面，未点播时无需创建原生播放器。
       row.msgType = "file";
       row.videoUrl = localPath;
+      // #ifdef APP
+      row.videoCoverUrl = poster;
+      // #endif
+      // #ifndef APP
       row.videoPlayUrl = localPath;
+      // #endif
       row.videoFileName = displayName;
     } else {
       row.msgType = "file";
@@ -609,7 +633,12 @@ export class ChatDelivery {
         row.imageAtts.push(att);
       } else if (row.videoUrl.length == 0) {
         row.videoUrl = media[i].localPath;
+        // #ifdef APP
+        row.videoCoverUrl = media[i].poster;
+        // #endif
+        // #ifndef APP
         row.videoPlayUrl = media[i].localPath;
+        // #endif
         row.videoFileName = att.fileName;
       } else {
         row.linkAtts.push(att);
@@ -643,7 +672,7 @@ export class ChatDelivery {
     if (text.length == 0 && media.length == 1) {
       // 单附件走既有媒体队列，保留图片/视频类型；清掉残留的纯空白输入。
       this.view.composer.inputText.value = "";
-      this.queueMediaRow(media[0].localPath, stagedMediaName(media[0]), media[0].kind == "image", media[0].kind == "video");
+      this.queueMediaRow(media[0].localPath, stagedMediaName(media[0]), media[0].kind == "image", media[0].kind == "video", media[0].poster);
       return true;
     }
     if (text.length == 0) {
@@ -663,7 +692,7 @@ export class ChatDelivery {
             this.sendStagedRichTextWithRow("", images);
           }
           images = [] as StagedImage[];
-          this.queueMediaRow(item.localPath, stagedMediaName(item), false, true);
+          this.queueMediaRow(item.localPath, stagedMediaName(item), false, true, item.poster);
         } else {
           images.push(item);
         }
@@ -693,7 +722,7 @@ export class ChatDelivery {
     }
     this.sendStagedRichTextWithRow(text, richMedia);
     for (let i = 0; i < extraVideos.length; i++) {
-      this.queueMediaRow(extraVideos[i].localPath, stagedMediaName(extraVideos[i]), false, true);
+      this.queueMediaRow(extraVideos[i].localPath, stagedMediaName(extraVideos[i]), false, true, extraVideos[i].poster);
     }
     return true;
   }

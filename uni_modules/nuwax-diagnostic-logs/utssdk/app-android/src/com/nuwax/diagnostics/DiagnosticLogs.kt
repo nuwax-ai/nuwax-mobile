@@ -57,8 +57,11 @@ object DiagnosticLogs {
     // 业务线程只提交事件；有界队列满时丢弃日志，不阻塞消息或通话。
     private val writer by lazy {
         ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS, ArrayBlockingQueue(MAX_PENDING_EVENTS),
-            { task -> Thread(task, "nuwax-diagnostic-writer").apply { isDaemon = true } },
-            ThreadPoolExecutor.AbortPolicy())
+            { task -> Thread({
+                runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND) }
+                task.run()
+            }, "nuwax-diagnostic-writer").apply { isDaemon = true } },
+            ThreadPoolExecutor.AbortPolicy()).apply { prestartCoreThread() }
     }
     private val handlingCrash = ThreadLocal<Boolean>()
     private val lastEvents = mutableMapOf<String, Long>()
@@ -73,8 +76,11 @@ object DiagnosticLogs {
 
     @JvmStatic
     fun prepare(context: Context): Boolean = guarded {
+        if (Looper.myLooper() == Looper.getMainLooper()) return@guarded false
         synchronized(lock) {
             if (!consentFile(context).isFile) return@guarded false
+            // 在后台完成写线程首次创建，消息、来电等首条事件无需启动线程。
+            writer.prestartCoreThread()
             installHandler(context.applicationContext)
             cacheMetadata(context)
             prune(context, System.currentTimeMillis())
@@ -84,6 +90,7 @@ object DiagnosticLogs {
 
     @JvmStatic
     fun setEnabled(context: Context, enabled: Boolean): Boolean = guarded {
+        if (Looper.myLooper() == Looper.getMainLooper()) return@guarded false
         synchronized(lock) {
             val consent = consentFile(context)
             val directory = reportDirectory(context)
@@ -91,6 +98,7 @@ object DiagnosticLogs {
                 val alreadyEnabled = consent.isFile
                 if (!alreadyEnabled && !directory.deleteRecursively()) return@guarded false
                 if (!directory.isDirectory && !directory.mkdirs()) return@guarded false
+                writer.prestartCoreThread()
                 installHandler(context.applicationContext)
                 if (alreadyEnabled) return@guarded true
                 if (!consent.createNewFile()) return@guarded false
@@ -112,31 +120,34 @@ object DiagnosticLogs {
         val generation = collectionGeneration.get()
         try {
             val appContext = context.applicationContext
-            writer.execute {
+            val task = Runnable {
                 try {
-                    if (generation != collectionGeneration.get()) return@execute
-                    val dropped = droppedEvents.getAndSet(0)
-                    if (dropped > 0) writeRecord(appContext, "custom.diagnostics.queue_overflow", 0, "", now, "", "count=$dropped", generation)
-                    writeRecord(appContext, event, status, route, now, errorSummary, measurements, generation)
+                    if (generation == collectionGeneration.get()) {
+                        val dropped = droppedEvents.getAndSet(0)
+                        if (dropped > 0) writeRecord(appContext, "custom.diagnostics.queue_overflow", 0, "", now, "", "count=$dropped", generation)
+                        writeRecord(appContext, event, status, route, now, errorSummary, measurements, generation)
+                    }
                 } catch (_: Throwable) {
                     // 诊断线程异常不能触发进程的未捕获异常处理。
                 }
             }
+            if (!writer.queue.offer(task) && generation == collectionGeneration.get()) droppedEvents.incrementAndGet()
         } catch (_: Throwable) {
             if (generation == collectionGeneration.get()) droppedEvents.incrementAndGet()
         }
     }
 
-    /** 列表和导出等待此前已提交的记录；等待失败时不返回可能不完整的结果。 */
-    private fun awaitPendingRecords(): Boolean = try {
-        val barrier = FutureTask { Unit }
-        writer.prestartCoreThread()
-        if (writer.queue.offer(barrier, DRAIN_TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
+    /** 仅供后台列表、删除和导出使用，避免主线程等待队列或后续文件锁。 */
+    private fun awaitPendingRecords(): Boolean {
+        if (Looper.myLooper() == Looper.getMainLooper()) return false
+        return try {
+            val barrier = FutureTask { Unit }
+            if (!writer.queue.offer(barrier, DRAIN_TIMEOUT_MS, TimeUnit.MILLISECONDS)) return false
             barrier.get(DRAIN_TIMEOUT_MS, TimeUnit.MILLISECONDS)
             true
-        } else false
-    } catch (_: Throwable) {
-        false
+        } catch (_: Throwable) {
+            false
+        }
     }
 
     private fun writeRecord(context: Context, event: String, status: Int, route: String, now: Long, errorSummary: String, measurements: String, generation: Long) {

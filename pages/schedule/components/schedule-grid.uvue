@@ -45,7 +45,7 @@
         </view>
       </view>
 
-      <scroll-view class="span__scroll" direction="vertical" :show-scrollbar="false" :scroll-top="scrollTop">
+      <scroll-view class="span__scroll" direction="vertical" :show-scrollbar="false" :scroll-top="scrollTop" @scrolltolower="loadMoreGrid">
         <view class="span__grid">
           <view class="span__hours">
             <view v-for="(label, index) in hourLabels" :key="index" class="span__hour">
@@ -63,6 +63,9 @@
           </view>
         </view>
       </scroll-view>
+    </view>
+    <view v-if="gridLoadingMore" class="span__loading">
+      <text class="span__loading-text">{{ t("Mobile.Page.loadingMore") }}</text>
     </view>
 
     <!-- 同一时段日程超过可见泳道数：点「+N」弹出该时段完整列表 -->
@@ -102,7 +105,7 @@
   import { ref, watch, type ComponentPublicInstance } from "vue";
   import { emptyI18nParams, t as translateFn } from "@/utils/i18n";
   import { ScheduleItem, dayHead, gmtLabel, pad2, shiftDate, toIso, weekSpan } from "@/utils/scheduleBoard";
-  import { fetchMyScheduleItems, scheduleItemsOnDate } from "@/utils/scheduleRemote";
+  import { appendScheduleItems, fetchMySchedulePage, scheduleItemsOnDate } from "@/utils/scheduleRemote";
   import UniModalPopup from "@/components/uni-modal-popup/uni-modal-popup.uvue";
 
   const t = (key: string): string => translateFn(key, emptyI18nParams(), "");
@@ -385,49 +388,20 @@
 
   let gridLoadToken = 0;
   let shownGridRange = "";
+  const gridLoadingMore = ref<boolean>(false);
+  let gridPage = 1;
+  let gridHasMore = false;
+  let loadedGridItems: ScheduleItem[] = [];
 
-  async function rebuild(): Promise<void> {
-    const year = props.year;
-    const month = props.month;
-    const day = props.day;
-    if (year <= 0 || month <= 0 || day <= 0) {
-      return;
-    }
-    gridLoadToken = gridLoadToken + 1;
-    const token = gridLoadToken;
-    const span = props.days < 1 ? 1 : props.days;
-    const single = span == 1;
-    // 每轮重建刷新溢出分组（块里的 key 始终指向本轮数据）
+  /** 用已加载的日程条目重建日/三日泳道。 */
+  function renderGrid(items: ScheduleItem[], year: number, month: number, day: number, span: number, single: boolean): void {
     overflowGroups.clear();
     const maxLanes = single ? DAY_MAX_LANES : SPAN_MAX_LANES;
-    let beginIso = toIso(year, month, day);
-    let endIso = beginIso;
-    if (!single) {
-      // 三日视图从选中日开始，往后铺开 span 天。
-      const last = shiftDate(year, month, day, span - 1);
-      beginIso = toIso(year, month, day);
-      endIso = toIso(last[0], last[1], last[2]);
-      titleToday.value = "";
-      titleText.value = weekSpan(month, day, last[1], last[2]);
-    } else {
-      const weekday = t(weekdayKeys[new Date(year, month - 1, day).getDay()]);
-      titleText.value = dayHead(month, day, weekday);
-      titleToday.value = isSameToday(year, month, day) ? t("Mobile.Discover.scheduleTodayWrap") : "";
-    }
-    const rangeKey = beginIso + "|" + endIso + "|" + props.groupConvId;
-    if (rangeKey != shownGridRange) {
-      columns.value = [] as WeekCol[];
-      shownGridRange = rangeKey;
-    }
-    const loaded = await fetchMyScheduleItems(beginIso, endIso, props.groupConvId);
-    if (token != gridLoadToken || loaded == null) {
-      return;
-    }
     const anchorIso = toIso(year, month, day);
     const cols: WeekCol[] = [];
     let containsToday = false;
     if (single) {
-      cols.push(buildColumn(year, month, day, loaded, anchorIso, maxLanes));
+      cols.push(buildColumn(year, month, day, items, anchorIso, maxLanes));
       containsToday = isSameToday(year, month, day);
     } else {
       for (let i = 0; i < span; i++) {
@@ -435,7 +409,7 @@
         if (isSameToday(date[0], date[1], date[2])) {
           containsToday = true;
         }
-        cols.push(buildColumn(date[0], date[1], date[2], loaded, anchorIso, maxLanes));
+        cols.push(buildColumn(date[0], date[1], date[2], items, anchorIso, maxLanes));
       }
     }
     columns.value = cols;
@@ -451,6 +425,92 @@
     } else {
       scrollTop.value = 8 * HOUR_H;
     }
+  }
+
+  async function rebuild(): Promise<void> {
+    const year = props.year;
+    const month = props.month;
+    const day = props.day;
+    if (year <= 0 || month <= 0 || day <= 0) {
+      return;
+    }
+    gridLoadToken = gridLoadToken + 1;
+    const token = gridLoadToken;
+    const span = props.days < 1 ? 1 : props.days;
+    const single = span == 1;
+    let beginIso = toIso(year, month, day);
+    let endIso = beginIso;
+    if (!single) {
+      // 三日视图从选中日开始，往后铺开 span 天。
+      const last = shiftDate(year, month, day, span - 1);
+      beginIso = toIso(year, month, day);
+      endIso = toIso(last[0], last[1], last[2]);
+      titleToday.value = "";
+      titleText.value = weekSpan(month, day, last[1], last[2]);
+    } else {
+      const weekday = t(weekdayKeys[new Date(year, month - 1, day).getDay()]);
+      titleText.value = dayHead(month, day, weekday);
+      titleToday.value = isSameToday(year, month, day) ? t("Mobile.Discover.scheduleTodayWrap") : "";
+    }
+    const rangeKey = beginIso + "|" + endIso + "|" + props.groupConvId;
+    gridLoadingMore.value = false;
+    gridPage = 1;
+    gridHasMore = false;
+    if (rangeKey != shownGridRange) {
+      columns.value = [] as WeekCol[];
+      loadedGridItems = [] as ScheduleItem[];
+      shownGridRange = rangeKey;
+    }
+    const loaded = await fetchMySchedulePage(beginIso, endIso, props.groupConvId, 1);
+    if (token != gridLoadToken || loaded == null) {
+      return;
+    }
+    loadedGridItems = loaded.items;
+    gridPage = 1;
+    gridHasMore = loaded.hasMore;
+    gridLoadingMore.value = false;
+    renderGrid(loaded.items, year, month, day, span, single);
+  }
+
+  /** 日/三日泳道视野触底加载下一页。 */
+  async function loadMoreGrid(): Promise<void> {
+    if (gridLoadingMore.value || !gridHasMore) {
+      return;
+    }
+    const year = props.year;
+    const month = props.month;
+    const day = props.day;
+    if (year <= 0 || month <= 0 || day <= 0) {
+      return;
+    }
+    const span = props.days < 1 ? 1 : props.days;
+    let beginIso = toIso(year, month, day);
+    let endIso = beginIso;
+    if (span != 1) {
+      const last = shiftDate(year, month, day, span - 1);
+      beginIso = toIso(year, month, day);
+      endIso = toIso(last[0], last[1], last[2]);
+    }
+    const rangeKey = beginIso + "|" + endIso + "|" + props.groupConvId;
+    if (rangeKey != shownGridRange) {
+      return;
+    }
+    const token = gridLoadToken;
+    gridLoadingMore.value = true;
+    const nextPage = gridPage + 1;
+    const loaded = await fetchMySchedulePage(beginIso, endIso, props.groupConvId, nextPage);
+    if (token != gridLoadToken) {
+      // 范围/日期已变化，旧结果丢弃；loading 状态由 rebuild 接管
+      return;
+    }
+    gridLoadingMore.value = false;
+    if (loaded == null) {
+      return;
+    }
+    loadedGridItems = appendScheduleItems(loadedGridItems, loaded.items);
+    gridPage = nextPage;
+    gridHasMore = loaded.hasMore;
+    renderGrid(loadedGridItems, year, month, day, span, span == 1);
   }
 
   function onPrev(): void {
@@ -514,6 +574,20 @@
     height: 100%;
     display: flex;
     flex-direction: column;
+  }
+
+  .span__loading {
+    padding-top: 8px;
+    padding-bottom: 8px;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .span__loading-text {
+    font-size: 12px;
+    color: #86909c;
   }
 
   .span__bar {

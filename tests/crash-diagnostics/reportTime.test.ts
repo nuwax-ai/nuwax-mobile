@@ -11,7 +11,7 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-it("uses the last file write for display, day grouping, and ordering", () => {
+it("uses the last file write for display, day grouping, and ordering", async () => {
   vi.useFakeTimers();
   vi.setSystemTime(new Date(2026, 11, 3, 12, 30));
   const oldest = new Date(2026, 11, 2, 10, 10).getTime();
@@ -22,25 +22,26 @@ it("uses the last file write for display, day grouping, and ordering", () => {
     [firstFile, oldest / 1000],
     [secondFile, newest],
   ]);
+  type Result<T> = { success: (value: T) => void };
   vi.stubGlobal("uni", {
     env: { USER_DATA_PATH: "/sandbox" },
     getFileSystemManager: () => ({
-      readdirSync: () => [firstFile, secondFile],
-      readFileSync: () => String(oldest),
-      statSync: (path: string) => [{
+      readdir: ({ success }: Result<{ files: string[] }>) => success({ files: [firstFile, secondFile] }),
+      readFile: ({ success }: Result<{ data: string }>) => success({ data: String(oldest) }),
+      stat: ({ path, success }: { path: string } & Result<{ stats: unknown[] }>) => success({ stats: [{
         stats: { size: 512, lastModifiedTime: times.get(path.split("/").at(-1)!) ?? 0 },
-      }],
+      }] }),
     }),
   });
 
-  expect(refreshPortableDiagnosticLogs()).toBe(true);
-  expect(listPortableDiagnosticReports().map(({ id, day, time }) => [id, day, time])).toEqual([
+  expect(await refreshPortableDiagnosticLogs()).toBe(true);
+  expect((await listPortableDiagnosticReports()).map(({ id, day, time }) => [id, day, time])).toEqual([
     [secondFile, "2026-12-03", "09:20:00"],
     [firstFile, "2026-12-02", "10:10:00"],
   ]);
 
   times.set(firstFile, new Date(2026, 11, 3, 11, 25, 40).getTime() / 1000);
-  expect(listPortableDiagnosticReports().map(({ id, day, time }) => [id, day, time])).toEqual([
+  expect((await listPortableDiagnosticReports()).map(({ id, day, time }) => [id, day, time])).toEqual([
     [firstFile, "2026-12-03", "11:25:40"],
     [secondFile, "2026-12-03", "09:20:00"],
   ]);

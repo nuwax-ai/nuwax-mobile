@@ -1,0 +1,176 @@
+import request from "@/servers/useRequest";
+import { RequestResponse } from "@/types/interfaces/request";
+import { ImVoteDraftOption, validateImVoteOptions } from "@/utils/im/imCreationDrafts";
+
+/** 投票 id 与群 ID 同为雪花号，按十进制文本校验（int64 上界 9223372036854775807）。 */
+export function validateImVoteId(id: string): boolean {
+  return /^[1-9][0-9]{0,18}$/.test(id) && !(id.length == 19 && id > "9223372036854775807");
+}
+
+/** 构建 VoteIdReq 请求体（detail / delete / close 共用）。调用前必须先执行 validateImVoteId。 */
+export function buildImVoteIdBody(id: string): string {
+  return `{"id":${id}}`;
+}
+
+/** 构建 VoteConvReq 请求体（list-by-group）。groupConvId 与投票 id 同为 int64 雪花号，调用前必须先执行 validateImVoteId。 */
+export function buildImVoteGroupBody(groupConvId: string): string {
+  return `{"groupConvId":${groupConvId}}`;
+}
+
+// ==================== 创建（POST /api/vote/create） ====================
+
+/** POST /api/vote/create；body 已校验并保留 groupConvId 的 int64 精度。 */
+export async function apiImVoteCreate(body: string): Promise<RequestResponse<any>> {
+  return await request({ url: "/api/vote/create", method: "POST", data: body, suppressErrorToast: true });
+}
+
+/** 投票级链接校验：非空须以 http:// 或 https:// 开头且 ≤2048 字（空串=未填/清除，合法）。 */
+export function validateImVoteLink(link: string): string {
+  const trimmed = link.trim();
+  if (trimmed.length == 0) return "";
+  if (!/^https?:\/\//i.test(trimmed) || trimmed.length > 2048) return "Mobile.ImCreate.voteLinkInvalid";
+  return "";
+}
+
+/** 群 ID 作为十进制原始文本保留，避免雪花 ID 经 JS number 丢精度。 */
+export function validateImVoteCreate(groupId: string, title: string, options: ImVoteDraftOption[], deadline: number, now: number, link: string): string {
+  if (!/^[1-9][0-9]{0,18}$/.test(groupId) || (groupId.length == 19 && groupId > "9223372036854775807")) return "Mobile.ImCreate.voteGroupRequired";
+  if (title.trim().length == 0) return "Mobile.ImCreate.requiredFields";
+  const optionError = validateImVoteOptions(options);
+  if (optionError.length > 0) return optionError;
+  if (options.length > 20) return "Mobile.ImCreate.voteOptionLimit";
+  for (let i = 0; i < options.length; i++) {
+    if (options[i].label.trim().length > 100) return "Mobile.ImCreate.voteOptionLength";
+    if (options[i].url.trim().length > 0) return "Mobile.ImCreate.voteOptionLinkUnsupported";
+  }
+  if (deadline > 0 && deadline <= now) return "Mobile.ImCreate.deadlineExpired";
+  return validateImVoteLink(link);
+}
+
+/** 调用前必须先执行 validateImVoteCreate。link 空串表示未填，请求体传 null。 */
+export function buildImVoteCreateBody(groupId: string, title: string, options: ImVoteDraftOption[], multiple: boolean, anonymous: boolean, deadline: number, link: string): string {
+  const labels: string[] = [];
+  for (let i = 0; i < options.length; i++) labels.push(options[i].label.trim());
+  const trimmedLink = link.trim();
+  const linkPart = trimmedLink.length > 0 ? JSON.stringify(trimmedLink) : "null";
+  return `{"groupConvId":${groupId},"title":${JSON.stringify(title.trim())},"link":${linkPart},"options":${JSON.stringify(labels)},"multiSelect":${multiple},"anonymous":${anonymous},"deadline":${deadline > 0 ? deadline : "null"}}`;
+}
+
+// ==================== 更新（POST /api/vote/update，仅发起人、仅进行中） ====================
+
+/** POST /api/vote/update；body 已校验并保留投票 id 的 int64 精度，null 字段表示不变。 */
+export async function apiImVoteUpdate(body: string): Promise<RequestResponse<any>> {
+  return await request({ url: "/api/vote/update", method: "POST", data: body, suppressErrorToast: true });
+}
+
+/**
+ * 校验更新投票的表单值。
+ * - 有人投票（votedCount > 0）后 options/multiSelect/anonymous 服务端锁定，locked 时跳过选项校验；
+ * - title 服务端没有“空串=清除”语义，编辑表单必填，空串按未填处理；
+ * - link 截止前始终可改（与锁定无关）：空串=清除，非空须过 validateImVoteLink；
+ * - deadline 0 表示不变（传 null），非 0 必须晚于当前时间；服务端不支持清除截止时间。
+ */
+export function validateImVoteUpdate(id: string, title: string, options: ImVoteDraftOption[], locked: boolean, deadline: number, now: number, link: string): string {
+  if (!validateImVoteId(id)) return "Mobile.Common.operationFailed";
+  if (title.trim().length == 0) return "Mobile.ImCreate.requiredFields";
+  if (!locked) {
+    const optionError = validateImVoteOptions(options);
+    if (optionError.length > 0) return optionError;
+    if (options.length > 20) return "Mobile.ImCreate.voteOptionLimit";
+    for (let i = 0; i < options.length; i++) {
+      if (options[i].label.trim().length > 100) return "Mobile.ImCreate.voteOptionLength";
+    }
+  }
+  if (deadline > 0 && deadline <= now) return "Mobile.ImCreate.deadlineExpired";
+  return validateImVoteLink(link);
+}
+
+/**
+ * 构建 POST /api/vote/update 请求体。调用前必须先执行 validateImVoteUpdate。
+ * - id 按十进制原始文本保留 int64 精度；选项按新文本提交，服务端重新赋 no；
+ * - link 截止前始终可改：按编辑后的实际值提交，空串=清除（服务端语义）；
+ * - deadline 为 epoch 毫秒，与创建接口和日历模块约定一致；0 表示不变（null）；
+ * - locked（有人已投票）时 options/multiSelect/anonymous 传 null（服务端锁定，非 null 会被拒绝）；
+ * - description 移动端表单暂不支持，恒传 null（不变）。
+ */
+export function buildImVoteUpdateBody(id: string, title: string, options: ImVoteDraftOption[], multiple: boolean, anonymous: boolean, deadline: number, link: string, locked: boolean): string {
+  const labels: string[] = [];
+  if (!locked) {
+    for (let i = 0; i < options.length; i++) labels.push(options[i].label.trim());
+  }
+  return `{"id":${id}`
+    + `,"title":${JSON.stringify(title.trim())}`
+    + `,"description":null,"link":${JSON.stringify(link.trim())}`
+    + `,"deadline":${deadline > 0 ? deadline : "null"}`
+    + `,"options":${locked ? "null" : JSON.stringify(labels)}`
+    + `,"multiSelect":${locked ? "null" : String(multiple)}`
+    + `,"anonymous":${locked ? "null" : String(anonymous)}}`;
+}
+
+// ==================== 提交/改票（POST /api/vote/submit，进行中且未过截止） ====================
+
+/** POST /api/vote/submit；body 已校验并保留投票 id 的 int64 精度。 */
+export async function apiImVoteSubmit(body: string): Promise<RequestResponse<any>> {
+  return await request({ url: "/api/vote/submit", method: "POST", data: body, suppressErrorToast: true });
+}
+
+/**
+ * 构建 POST /api/vote/submit 请求体。调用前必须先执行 validateImVoteId。
+ * - voteId 按十进制原始文本保留 int64 精度；
+ * - optionNos 选项序号从 1 起：丢弃非正数并去重（服务端「重复序号视为一次」，端上同步归一），保持首次出现顺序；
+ * - 单选必须恰好 1 项、多选不超过选项数，属投票状态与详情约束，由调用方按投票详情校验后传入。
+ */
+export function buildImVoteSubmitBody(voteId: string, optionNos: number[]): string {
+  const nos: number[] = [];
+  for (let i = 0; i < optionNos.length; i++) {
+    const no = optionNos[i];
+    if (no < 1 || nos.indexOf(no) >= 0) continue;
+    nos.push(no);
+  }
+  return `{"voteId":${voteId},"optionNos":${JSON.stringify(nos)}}`;
+}
+
+// ==================== 列表与详情 ====================
+
+/** 无参数 form-urlencoded POST（list-my-groups / list-my-created 共用，先例：servers/calendar/calendar.uts）。 */
+async function imVoteFormPost(url: string): Promise<RequestResponse<any>> {
+  const header = new UTSJSONObject();
+  header["Content-Type"] = "application/x-www-form-urlencoded";
+  return await request({ url: url, method: "POST", header: header, suppressErrorToast: true });
+}
+
+/**
+ * POST /api/vote/list-my-groups。我所在全部群的投票（含未投，hasVoted 标记；智能体代投发现入口）。
+ * data 为 VoteDto 数组：id/groupConvId/creatorId 等雪花号经请求层防精度解析后是十进制字符串，
+ * 读取时用 imFormatId 归一；deadline/endTime/created 为 date-time 字符串或毫秒数。
+ */
+export async function apiImVoteListMyGroups(): Promise<RequestResponse<any>> {
+  return await imVoteFormPost("/api/vote/list-my-groups");
+}
+
+/** POST /api/vote/list-my-created。我发起的投票列表（含已结束）；data 为 VoteDto 数组。 */
+export async function apiImVoteListMyCreated(): Promise<RequestResponse<any>> {
+  return await imVoteFormPost("/api/vote/list-my-created");
+}
+
+/** POST /api/vote/list-by-group。某群的投票列表（须是该群成员）；body 为 buildImVoteGroupBody 产出的 VoteConvReq。 */
+export async function apiImVoteListByGroup(body: string): Promise<RequestResponse<any>> {
+  return await request({ url: "/api/vote/list-by-group", method: "POST", data: body, suppressErrorToast: true });
+}
+
+/** POST /api/vote/detail。投票详情（含选项统计与我的票；匿名投票不含任何投票人明细；须是群成员）；body 为 buildImVoteIdBody 产出的 VoteIdReq。 */
+export async function apiImVoteDetail(body: string): Promise<RequestResponse<any>> {
+  return await request({ url: "/api/vote/detail", method: "POST", data: body, suppressErrorToast: true });
+}
+
+// ==================== 发起人管理 ====================
+
+/** POST /api/vote/delete。删除投票（仅发起人；任意状态可删，静默无通知）；body 为 VoteIdReq，data 为是否成功。 */
+export async function apiImVoteDelete(body: string): Promise<RequestResponse<any>> {
+  return await request({ url: "/api/vote/delete", method: "POST", data: body, suppressErrorToast: true });
+}
+
+/** POST /api/vote/close。手动结束（仅发起人；结束发全员结果摘要）；body 为 VoteIdReq，data 为结束后的 VoteDto。 */
+export async function apiImVoteClose(body: string): Promise<RequestResponse<any>> {
+  return await request({ url: "/api/vote/close", method: "POST", data: body, suppressErrorToast: true });
+}

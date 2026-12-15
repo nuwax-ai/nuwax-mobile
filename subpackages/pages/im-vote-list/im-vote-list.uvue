@@ -1,0 +1,370 @@
+<template>
+  <view class="vl-page">
+    <safety-zone />
+
+    <!-- 顶部：返回 + 标题 + 发起投票 -->
+    <view class="vl-header">
+      <view class="vl-header__btn" hover-class="vl-header__btn--active" @click="handleBack">
+        <back-chevron :size="20" color="#141416" />
+      </view>
+      <view class="vl-header__title-wrap">
+        <text class="vl-header__title">{{ t("Mobile.Message.chatTabVote") }}</text>
+      </view>
+      <view class="vl-header__btn" hover-class="vl-header__btn--active" @click="openCreateSheet">
+        <svg-icon name="icon-a-Pluscircle" size="22" unit="px" color="#17171a" />
+      </view>
+    </view>
+
+    <scroll-view class="vl-body" direction="vertical">
+      <!-- 空态：没有投票时引导发起（对齐设计稿） -->
+      <view v-if="loaded && votes.length == 0" class="vl-empty">
+        <view class="vl-empty__icon">
+          <image src="/static/images/icon-bar-line-chart.png" class="vl-empty__img" mode="aspectFit" />
+        </view>
+        <text class="vl-empty__title">{{ t("Mobile.ImVote.emptyTitle") }}</text>
+        <text class="vl-empty__hint">{{ t("Mobile.ImVote.emptyHint") }}</text>
+        <view class="vl-empty__btn" hover-class="vl-empty__btn--active" @click="openCreateSheet">
+          <text class="vl-empty__btn-text">{{ t("Mobile.ImCreate.voteSubmit") }}</text>
+        </view>
+      </view>
+
+      <!-- 投票列表 -->
+      <view v-else class="vl-list">
+        <view v-for="row in votes" :key="row.id" class="vl-card">
+          <view class="vl-card__top">
+            <text class="vl-card__title" :lines="2">{{ row.title }}</text>
+            <text :class="row.active ? 'vl-card__badge vl-card__badge--active' : 'vl-card__badge'">{{ row.active ? t("Mobile.ImVote.statusActive") : t("Mobile.ImVote.statusEnded") }}</text>
+          </view>
+          <text v-if="row.metaText.length > 0" class="vl-card__meta" :lines="1">{{ row.metaText }}</text>
+        </view>
+      </view>
+    </scroll-view>
+
+    <!-- 发起投票：复用聊天页的群投票表单；创建成功经 voteChanged 回来刷新列表 -->
+    <im-create-draft-sheet ref="draftRef" @vote-changed="loadList" />
+  </view>
+</template>
+
+<script setup lang="uts">
+  import { ref, type ComponentPublicInstance } from "vue";
+  import { onLoad } from "@dcloudio/uni-app";
+  import { getApiBaseUrl } from "@/constants/config";
+  import { getMyUserIdSync } from "@/utils/imNoticeBar";
+  import { imCreationDraftKey } from "@/utils/im/imCreationDrafts";
+  import { imFormatId } from "@/utils/im/imProtocol";
+  import { switchMainTab } from "@/utils/mainTabNavigation";
+  import { apiImVoteListByGroup, buildImVoteGroupBody, validateImVoteId } from "@/servers/imVote/imVote";
+  import { apiResCode, apiResData } from "@/utils/apiResponse";
+  import { SUCCESS_CODE } from "@/constants/codes.constants";
+  import { emptyI18nParams, t as translateFn } from "@/utils/i18n";
+  import { objectI18nParams } from "@/utils/i18nParams";
+
+  const t = (key: string): string => translateFn(key, emptyI18nParams(), "");
+
+  /** 列表行：解析阶段把展示文案算好，模板只读字段。 */
+  class VoteRow {
+    id: string = "";
+    title: string = "";
+    active: boolean = false;
+    metaText: string = "";
+  }
+
+  // ===== 页面入参 =====
+  const convId = ref<string>("");
+
+  // ===== 状态 =====
+  const draftRef = ref<ComponentPublicInstance | null>(null);
+  const votes = ref<VoteRow[]>([]);
+  /** 仅在拿到响应（成功或失败）后置 true，加载中不画空态避免闪现。 */
+  const loaded = ref(false);
+
+  function textValue(data: UTSJSONObject, key: string): string {
+    const raw = data[key];
+    return typeof raw == "string" ? raw as string : "";
+  }
+
+  function numberValue(data: UTSJSONObject, key: string): number {
+    const raw = data[key];
+    if (typeof raw == "number") return raw as number;
+    if (typeof raw == "string") {
+      const parsed = parseFloat(raw as string);
+      return isNaN(parsed) ? 0 : parsed;
+    }
+    return 0;
+  }
+
+  /** 截止/结束时间兼容 epoch 毫秒与 date-time 字符串两种服务端形态（同 im-create-draft-sheet）。 */
+  function parseVoteTime(raw: any | null): number {
+    if (raw == null) return 0;
+    if (typeof raw == "number") return raw as number;
+    if (typeof raw == "string") {
+      const text = (raw as string).trim();
+      if (text.length == 0) return 0;
+      if (/^[0-9]{10,19}$/.test(text)) return parseFloat(text);
+      // Android 端 Date.parse 对非法输入会抛异常，解析失败按无时间处理。
+      try {
+        const parsed = Date.parse(text);
+        return isNaN(parsed) ? 0 : parsed;
+      } catch (_error) {
+        return 0;
+      }
+    }
+    return 0;
+  }
+
+  function padVote2(value: number): string {
+    return value < 10 ? "0" + value : "" + value;
+  }
+
+  function formatVoteTime(ms: number): string {
+    const date = new Date(ms);
+    return `${date.getFullYear()}-${padVote2(date.getMonth() + 1)}-${padVote2(date.getDate())} ${padVote2(date.getHours())}:${padVote2(date.getMinutes())}`;
+  }
+
+  function joinMeta(parts: string[]): string {
+    let out = "";
+    for (let i = 0; i < parts.length; i++) {
+      if (parts[i].length == 0) continue;
+      if (out.length > 0) out += " · ";
+      out += parts[i];
+    }
+    return out;
+  }
+
+  function parseVoteRow(vote: UTSJSONObject): VoteRow | null {
+    const id = imFormatId(vote["id"]);
+    if (id.length == 0) return null;
+    const row = new VoteRow();
+    row.id = id;
+    row.title = textValue(vote, "title");
+    row.active = textValue(vote, "status") != "ENDED";
+    const votedCount = numberValue(vote, "votedCount");
+    const memberCount = numberValue(vote, "memberCount");
+    const votedPart = memberCount > 0
+      ? translateFn("Mobile.ImVote.metaVotedOf", objectI18nParams({ voted: votedCount, total: memberCount }), "")
+      : translateFn("Mobile.ImVote.metaVoted", objectI18nParams({ voted: votedCount }), "");
+    const parts: string[] = [];
+    parts.push(votedPart);
+    const active = row.active;
+    const deadlineMs = parseVoteTime(vote["deadline"]);
+    const endTimeMs = parseVoteTime(vote["endTime"]);
+    if (active && deadlineMs > 0) {
+      parts.push(translateFn("Mobile.ImVote.metaDeadline", objectI18nParams({ time: formatVoteTime(deadlineMs) }), ""));
+    } else if (!active && endTimeMs > 0) {
+      parts.push(translateFn("Mobile.ImVote.metaEnded", objectI18nParams({ time: formatVoteTime(endTimeMs) }), ""));
+    }
+    if (vote["hasVoted"] == true) {
+      parts.push(t("Mobile.ImVote.myVoted"));
+    }
+    row.metaText = joinMeta(parts);
+    return row;
+  }
+
+  async function loadList(): Promise<void> {
+    if (convId.value.length == 0 || !validateImVoteId(convId.value)) {
+      return;
+    }
+    try {
+      const res = await apiImVoteListByGroup(buildImVoteGroupBody(convId.value));
+      if (apiResCode(res) != SUCCESS_CODE) {
+        uni.showToast({ title: t("Mobile.Common.operationFailed"), icon: "none" });
+        loaded.value = true;
+        votes.value = [];
+        return;
+      }
+      const dataRaw = apiResData<any>(res);
+      const arr = dataRaw != null && Array.isArray(dataRaw) ? (dataRaw as UTSJSONObject[]) : [];
+      const rows: VoteRow[] = [];
+      for (let i = 0; i < arr.length; i++) {
+        const raw = arr[i];
+        if (raw == null || typeof raw != "object" || Array.isArray(raw)) continue;
+        const row = parseVoteRow(raw as UTSJSONObject);
+        if (row != null) rows.push(row);
+      }
+      votes.value = rows;
+    } catch (_error) {
+      uni.showToast({ title: t("Mobile.Common.operationFailed"), icon: "none" });
+      votes.value = [];
+    } finally {
+      loaded.value = true;
+    }
+  }
+
+  function openCreateSheet(): void {
+    if (convId.value.length == 0) {
+      return;
+    }
+    const proxy = draftRef.value;
+    if (proxy == null) return;
+    const key = imCreationDraftKey(getApiBaseUrl(), getMyUserIdSync(), convId.value, "vote");
+    proxy.$callMethod("open", "vote", key, convId.value);
+  }
+
+  function handleBack(): void {
+    const pages = getCurrentPages();
+    if (pages.length <= 1) {
+      switchMainTab({ url: "/pages/message/message" });
+      return;
+    }
+    uni.navigateBack({ delta: 1 });
+  }
+
+  onLoad((options: any) => {
+    const rawId = options != null && options["convId"] != null ? `${options["convId"]}` : "";
+    if (validateImVoteId(rawId)) {
+      convId.value = rawId;
+      loadList();
+      return;
+    }
+    // 会话参数缺失/非法：提示后退出，不留一张无法取数的空页
+    uni.showToast({ title: t("Mobile.Common.operationFailed"), icon: "none" });
+    setTimeout(() => {
+      uni.navigateBack({ delta: 1 });
+    }, 600) as number;
+  });
+</script>
+
+<style scoped>
+  .vl-page {
+    flex: 1;
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+    background-color: #ffffff;
+  }
+
+  .vl-header {
+    height: 56px;
+    flex-direction: row;
+    align-items: center;
+    border-bottom: 1px solid #f2f2f7;
+    background-color: #ffffff;
+  }
+
+  .vl-header__btn {
+    width: 44px;
+    height: 44px;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .vl-header__btn--active { opacity: 0.7; }
+
+  .vl-header__title-wrap {
+    flex: 1;
+    align-items: center;
+  }
+
+  .vl-header__title {
+    font-size: 17px;
+    line-height: 22px;
+    font-weight: 600;
+    color: #17171a;
+  }
+
+  .vl-body {
+    flex: 1;
+    min-height: 0;
+  }
+
+  .vl-empty {
+    padding: 96px 32px 0;
+    align-items: center;
+  }
+
+  .vl-empty__icon {
+    width: 96px;
+    height: 96px;
+    border-radius: 28px;
+    background-color: #eeebff;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .vl-empty__img {
+    width: 40px;
+    height: 40px;
+  }
+
+  .vl-empty__title {
+    margin-top: 24px;
+    font-size: 18px;
+    line-height: 24px;
+    font-weight: 600;
+    color: #17171a;
+  }
+
+  .vl-empty__hint {
+    margin-top: 8px;
+    font-size: 14px;
+    line-height: 20px;
+    color: #8a8794;
+  }
+
+  .vl-empty__btn {
+    margin-top: 28px;
+    height: 44px;
+    padding: 0 28px;
+    border-radius: 22px;
+    background-color: #17171a;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .vl-empty__btn--active { opacity: 0.76; }
+
+  .vl-empty__btn-text {
+    color: #ffffff;
+    font-size: 15px;
+    font-weight: 600;
+  }
+
+  .vl-list {
+    padding: 14px 16px 24px;
+  }
+
+  .vl-card {
+    padding: 14px;
+    border: 1px solid #eeedf1;
+    border-radius: 14px;
+    background-color: #ffffff;
+    margin-bottom: 10px;
+  }
+
+  .vl-card__top {
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .vl-card__title {
+    flex: 1;
+    min-width: 0;
+    margin-right: 8px;
+    font-size: 16px;
+    line-height: 22px;
+    font-weight: 600;
+    color: #17171a;
+  }
+
+  .vl-card__badge {
+    flex-shrink: 0;
+    padding: 3px 8px;
+    border-radius: 6px;
+    background-color: #f2f2f7;
+    color: #8a8794;
+    font-size: 12px;
+    line-height: 16px;
+  }
+
+  .vl-card__badge--active {
+    background-color: #eeebff;
+    color: #5949df;
+  }
+
+  .vl-card__meta {
+    margin-top: 7px;
+    font-size: 12px;
+    line-height: 17px;
+    color: #8a8794;
+  }
+</style>

@@ -5,20 +5,31 @@
 ## 现有协议
 
 - `nuwax-im` 的 `msgType=card` 使用 `CardBody`：`title`、`desc`、`fields`、`actions` 等；交互动作上限为三个，动作通过已有消息动作接口执行。该通用结构本身没有投票 ID、选项状态或票数的约定，不能把投票选项擅自映射为通用动作。
-- 投票服务 `POST /api/vote/create` 接收群会话 `groupConvId`、`title`、`options`（2–20 条文本，每条不超过 100 字）、`multiSelect`、`anonymous`、可选 `deadline`。创建者必须是群成员；服务端未定义选项级链接。
-- `POST /api/vote/detail` 以 `{id}` 查询详情；返回 `id`、`groupConvId`、`title`、`status`、`multiSelect`、`anonymous`、`deadline`、`myVote`、`votedCount`、`options` 等。选项含从 1 开始的 `no`、`content`、`count`、`percent`；匿名投票不返回投票人明细。
-- `POST /api/vote/submit` 以 `{voteId, optionNos}` 提交或改票。单选必须恰好一个选项，服务端校验状态和群成员权限。长整型 ID 端上须保留精度。
+- 投票服务 `POST /api/vote/create` 接收群会话 `groupConvId`、`title`（≤255 字）、`options`（2–20 条文本，每条不超过 100 字，不允许重复）、`multiSelect`、`anonymous`、可选 `description`、`link`（http/https 开头，≤2048 字）与 `deadline`。创建者必须是群成员；服务端未定义选项级链接（投票级 `link` 与选项无关）。移动端创建表单已支持投票级 `link`（2026-12 弹窗改版新增），`description` 仍不发送。
+- `POST /api/vote/detail` 以 `{id}` 查询详情；返回 `id`、`groupConvId`、`title`、`status`、`multiSelect`、`anonymous`、`deadline`、`myVote`、`votedCount`、`options` 等。选项含从 1 开始的 `no`、`content`、`count`、`percent`；匿名投票不返回投票人明细；须是群成员。已接入统一文件（`apiImVoteDetail`）。
+- `POST /api/vote/list-my-created` 无请求参数（form-urlencoded），返回我发起的投票列表（含已结束）`VoteDto` 数组。已接入统一文件（`apiImVoteListMyCreated`）。
+- `POST /api/vote/list-by-group` 以 `{groupConvId}` 查某群投票列表（须是该群成员）。已接入统一文件（`apiImVoteListByGroup` / `buildImVoteGroupBody`）。群聊右侧抽屉「投票」页签进入 `subpackages/pages/im-vote-list` 投票列表页：进页即按此接口取数，无数据显示空态（「还没有投票」+ 发起投票），有数据显示投票卡片（标题、进行中/已结束、参与数、截止/结束时间、我已投）；右上 ⊕ 与空态按钮复用 `im-create-draft-sheet` 发起群投票，创建成功经 `voteChanged` 事件刷新列表。页签在 `utils/im/chatSubpageTabs.uts` 注册（`CHAT_TAB_VOTE`，仅群聊可见，含旧偏好迁移）。
+- `POST /api/vote/delete` 以 `{id}` 删除投票（仅发起人；任意状态可删，静默无通知），data 为是否成功。已接入统一文件（`apiImVoteDelete`）。
+- `POST /api/vote/close` 以 `{id}` 手动结束（仅发起人；结束发全员结果摘要），data 为结束后的 VoteDto。已接入统一文件（`apiImVoteClose`）。
+- `POST /api/vote/submit` 以 `{voteId, optionNos}` 提交或改票。单选必须恰好一个选项，服务端校验状态和群成员权限；重复序号视为一次。长整型 ID 端上须保留精度。已接入投票接口层统一文件 `servers/imVote/imVote.uts`（`apiImVoteSubmit` / `buildImVoteSubmitBody`，端上同步去重并丢弃非正数序号），单选/多选与选项数约束由调用方按投票详情校验。
+- `POST /api/vote/list-my-groups` 无请求参数（form-urlencoded），返回我所在全部群的投票 `VoteDto` 数组：未投的也在列表里，用 `hasVoted`/`myVote` 标记；`convName` 供跨群列表展示（解析失败为 null 不阻断）。已接入统一文件（`apiImVoteListMyGroups`，form 头沿用日历模块先例）。
+- `POST /api/vote/update`（仅发起人、仅进行中）以 `{id, title?, description?, link?, deadline?, options?, multiSelect?, anonymous?}` 更新投票，null 字段不变。有人投票后 `options/multiSelect/anonymous` 被服务端锁定，非 null 会被拒绝（403）；`title/description/link/deadline` 截止前始终可改。`link` 非空须以 `http://`/`https://` 开头且 ≤2048 字，空串表示清除；`deadline` 非 null 时必须晚于当前时间，且没有清除（去截止）语义。请求体里 `deadline` 端上按 epoch 毫秒提交，与创建接口和日历模块约定一致（swagger 标注 `string(date-time)`，实际兼容性待联调核实）。
+- detail / delete / close 共用 `VoteIdReq`（`{id}`），请求体由 `buildImVoteIdBody` 产出；list-by-group 用 `VoteConvReq`（`{groupConvId}`）。id 与 groupConvId 均先经 `validateImVoteId` 校验，按十进制文本保留 int64 精度。
 
 ## 移动端当前范围
 
 群聊自定义投票表单调用现有创建接口，校验服务端选项数量、长度、截止时间；不支持的选项链接会明确提示。创建请求失败时不伪报成功，网络异常时提醒先确认结果，避免重复发起。单聊投票仍是本地草稿。创建成功只表示服务端返回成功，不代表卡片已发送或能投票。
 
+更新接口已在 `servers/imVote/imVote.uts`（投票接口层统一文件：`apiImVoteUpdate` / `validateImVoteUpdate` / `buildImVoteUpdateBody`）接好：锁定状态下选项类字段以 null 提交，投票 id 按十进制文本保留 int64 精度。编辑表单复用 `im-create-draft-sheet`（`openVoteUpdate(vote, groupConvId)`）：预填主题/选项/投票方式/链接/截止时间，`votedCount > 0` 时锁定选项、多选与匿名并提示（链接与截止时间仍可改），投票已有截止时间时隐藏「清除」（服务端不支持去截止）；`description` 端上表单暂不编辑，恒传 null 不变；`link` 按编辑后的实际值提交，空串=清除。入口尚缺：投票消息卡片未接入（见下），待卡片能拿到 `VoteDto` 后即可调起。
+
+截止时间交互对齐新建待办：复用 `components/todo-due-picker`（整页月历 + 可选时刻，过期日期置灰），投票以 `timeRequired` 要求具体时刻、`zIndex` 压过表单弹层；表单行内保留清除入口（仅未锁定截止时显示）。
+
 ## 待对齐
 
-1. 投票服务创建后如何产生 IM 消息、消息类型和 `voteId` 的实际位置，以及历史消息和通知的关联；当前没有足够证据将任意消息映射到投票 ID。
+1. 投票服务创建后如何产生 IM 消息、消息类型和 `voteId` 的实际位置，以及历史消息和通知的关联；当前没有足够证据将任意消息映射到投票 ID。投票编辑入口（`openVoteUpdate`）同样依赖这一映射。
 2. 投票卡直接选项交互、多选确认、状态刷新与消息更新策略；详情和提交应以服务端真实状态为准，不能用本地假票数代替。
-3. 原型中的选项级链接、单聊投票与现有服务契约存在差异；需确认产品范围及服务端支持方式。
-4. 目标环境的接口部署、权限、时间格式与创建后的群内展现，以及 Android、iOS、鸿蒙和 H5 实际行为均待联调验证。
+3. 原型中的选项级链接、单聊投票与现有服务契约存在差异；需确认产品范围及服务端支持方式。更新接口支持投票级 `description`/`link` 编辑，端上表单是否跟进待产品确认。
+4. 目标环境的接口部署、权限、时间格式与创建后的群内展现，以及 Android、iOS、鸿蒙和 H5 实际行为均待联调验证；更新接口 `deadline` 的毫秒时间戳形态也一并核实。
 
 ## 卡片聚合演示
 

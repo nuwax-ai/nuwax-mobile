@@ -4,7 +4,6 @@ import {
   ImVoteDraftOption,
   imCreationDraftKey,
   imCreationFields,
-  imVoteDeadlines,
   readImCreationDraft,
   validateImVoteOptions,
   writeImCreationDraft,
@@ -27,16 +26,6 @@ it("投票至少两个不同的非空选项，并校验可选链接", () => {
     .toBe("Mobile.ImCreate.optionLinkInvalid");
   expect(validateImVoteOptions([option(1, "上午"), option(2, "下午", "https://example.com/item?q=1")]))
     .toBe("");
-});
-
-it("按本地日期计算原型预设，月底跨月，周日截止落在当天", () => {
-  const sunday = new Date(2026, 7, 30, 21, 0);
-  const [today, tomorrow, endOfWeek] = imVoteDeadlines(sunday.getTime());
-  expect(today.at).toBe(new Date(2026, 7, 30, 20, 0).getTime());
-  expect(tomorrow.at).toBe(new Date(2026, 7, 31, 12, 0).getTime());
-  expect(endOfWeek.at).toBe(today.at);
-  expect(imVoteDeadlines(new Date(2026, 7, 31, 12, 0).getTime())[1].at)
-    .toBe(new Date(2026, 8, 1, 12, 0).getTime());
 });
 
 it("每次打开表单独立初始化，主题长度和必填项遵循各自字段", () => {

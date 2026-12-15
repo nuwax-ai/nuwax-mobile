@@ -154,7 +154,7 @@
   import AddMenuDrawer from "./components/add-menu-drawer.uvue";
   import RowMenuPop from "./components/row-menu-pop.uvue";
   import ImHeaderTabs from "./components/im-header-tabs.uvue";
-  import { ConversationSnapshot, ConversationChanges, ConversationPrefix, newerConversationPreview, preserveConversationPreview, sameConversationRow } from "./components/conversation-list-refresh";
+  import { CONV_PREFETCH_THRESHOLD_PX, ConversationSnapshot, ConversationChanges, ConversationPrefix, newerConversationPreview, preserveConversationPreview, sameConversationRow } from "./components/conversation-list-refresh";
   import ConvListPane from "./components/conv-list-pane.uvue";
   // #ifdef APP-ANDROID
   import IncomingCallSetupHint from "@/features/voip/components/incoming-call-setup-hint.uvue";
@@ -296,6 +296,8 @@
   let convPageEpoch = 0;
   let convRefreshTimer = 0;
   let convRefreshOwed = false;
+  // 静默刷新期间同一批触底只补一次，不保存旧游标或旧列表。
+  let pendingConvPage: (() => void) | null = null;
   const seenMessageIds = new Set<string>();
   const seenMessageOrder: string[] = [];
 
@@ -460,20 +462,6 @@
   const sampleAvatarResolve = createImWorkSampler("/pages/message/message", "avatar_resolve", listDiagnostics.listInstance);
 
   let firstVisibleConvIndex = 0;
-  function handleListScroll(firstVisibleIndex: number): void {
-    firstVisibleConvIndex = firstVisibleIndex;
-    lastScrollEventAt = Date.now();
-    if (messagePageVisible.value) listDiagnostics.scroll(lastScrollEventAt);
-    // 滚动事件 = 手势已被原生滚动接管：立即清触摸判定态（否则抬手会被误判为
-    // 点击闪灰）。Android 上子视图 touchmove 在 touchslop(≈8px) 拦截后断流，
-    // 位移清除路径走不到（iOS move 持续分发故无此问题），滚动事件是兜底。
-    clearRowTouch();
-    // 滚动即收起长按操作浮层；横滑切 tab 期间 direction 已锁 none 不产生滚动事件，
-    // 不会与切 tab 手势竞争
-    if (rowMenuVisible.value) {
-      rowMenuVisible.value = false;
-    }
-  }
 
   /** 行触摸开始：记起点与待判定行（按住不点亮，点亮推迟到抬手判定为点击时）。
    *  三星可靠点按：先清防重窗再记本轮起点（防上一轮 500ms 窗吞掉快速连点的下一击）；
@@ -1198,18 +1186,29 @@
    *  update_time 降序）。置顶区对齐 PC convOrder.ts DEV-227「置顶优先 → lastMsgAt
    *  降序」；草稿浮顶是 App 端独立增强（PC 无此规则）。parseConvRecords 全量解析、
    *  loadMore 追加后、从聊天页返回时的本地即时重排共用本规则，保证三种路径同序。 */
-  function reorderConvRows(rows: ImConvRow[]): ImConvRow[] {
+  function reorderConvRows(rows: ImConvRow[], unpinnedIds: string[] = []): ImConvRow[] {
     const pinned: ImConvRow[] = [];
     const drafts: ImConvRow[] = [];
     const normal: ImConvRow[] = [];
+    const unpinned: ImConvRow[] = [];
     for (let i = 0; i < rows.length; i++) {
       if (rows[i].topFlag) {
         pinned.push(rows[i]);
       } else if (chatDraftHasContent(rows[i].convId)) {
         drafts.push(rows[i]);
+      } else if (unpinnedIds.length > 0 && unpinnedIds.indexOf(rows[i].convId) >= 0) {
+        unpinned.push(rows[i]);
       } else {
         normal.push(rows[i]);
       }
+    }
+    // 刚取消置顶的行仍在旧置顶区。仅为这些行按最新消息时间找插入点，
+    // 其他普通行保留服务端顺序，待确认取消的快照到达后恢复使用服务端位置。
+    for (let i = 0; i < unpinned.length; i++) {
+      const row = unpinned[i];
+      let index = 0;
+      while (index < normal.length && normal[index].lastMsgAt >= row.lastMsgAt) index++;
+      normal.splice(index, 0, row);
     }
     pinned.sort((a: ImConvRow, b: ImConvRow): number => {
       return b.lastMsgAt - a.lastMsgAt;
@@ -1289,6 +1288,7 @@
     const positions = new Map<string, number>();
     for (let i = 0; i < previous.length; i++) positions.set(previous[i].convId, i);
     const next: ImConvRow[] = append ? copyConvRows(previous) : [];
+    const unpinnedIds: string[] = [];
     assignConvFallbacks(rows);
     for (let i = 0; i < rows.length; i++) {
       const row = rows[i];
@@ -1309,12 +1309,14 @@
         row.avatarDisplay = "";
         row.avatarLoaded = false;
       }
+      const serverPinned = row.topFlag;
       convChanges.apply(row);
+      if (serverPinned && !row.topFlag) unpinnedIds.push(row.convId);
       const current = index != null && sameConversationRow(previous[index], row) ? previous[index] : row;
       if (append && index != null) next[index] = current;
       else next.push(current);
     }
-    return reorderConvRows(mergeDraftConversationRows(next));
+    return reorderConvRows(mergeDraftConversationRows(next), unpinnedIds);
   }
 
   function publishConversationRows(rows: ImConvRow[]): void {
@@ -1815,6 +1817,9 @@
       scheduleConvSilentRetry();
     } finally {
       convLoading.value = false;
+      const pending = pendingConvPage;
+      pendingConvPage = null;
+      if (pending != null) pending();
       if (convRefreshOwed) scheduleConvRefresh();
     }
   }
@@ -1827,7 +1832,7 @@
     // scrolltolower，原来会先发请求再被 waitForConvPageCommitIdle 丢弃（白打一发，
     // 且列表一旦被追加就永久变大，之后每次切 tab 的布局成本跟着涨）。
     if (messagePageDisposed || !messagePageVisible.value || isAppInBackground() ||
-        convLoading.value || convHasMore.value != true || convLoadingMore.value) {
+        messagePageSession != getImSessionStamp() || convLoading.value || convHasMore.value != true || convLoadingMore.value) {
       return;
     }
     if (nextCursor.value.length == 0) {
@@ -2345,8 +2350,45 @@
   // 展示辅助纯函数已抽至 im-row-helpers.uts（Stage 1）；随 pane 组件化（Stage 4 起）
   // conv 侧包装已移除，此处仅剩智联录内联行仍用的本地 const 包装。
 
+  const convPrefetchRows = Math.ceil((uni.getWindowInfo().windowHeight + CONV_PREFETCH_THRESHOLD_PX) / (IM_DIRECTORY_ROW_HEIGHT + 1));
+  function nearConversationEnd(index: number): boolean {
+    return conversations.value.length - index <= convPrefetchRows;
+  }
+
   function handleConvScrollLower(): void {
+    if (messagePageDisposed || !messagePageVisible.value || isAppInBackground() ||
+        !convHasMore.value || convLoadingMore.value) return;
+    if (convLoading.value) {
+      if (pendingConvPage == null) {
+        pendingConvPage = (): void => {
+          if (nearConversationEnd(firstVisibleConvIndex)) loadMoreConversations();
+        };
+      }
+      return;
+    }
     loadMoreConversations();
+  }
+
+  function handleListScroll(firstVisibleIndex: number): void {
+    const previousIndex = firstVisibleConvIndex;
+    firstVisibleConvIndex = firstVisibleIndex;
+    lastScrollEventAt = Date.now();
+    if (messagePageVisible.value) listDiagnostics.scroll(lastScrollEventAt);
+    // 滚动事件 = 手势已被原生滚动接管：立即清触摸判定态（否则抬手会被误判为
+    // 点击闪灰）。Android 上子视图 touchmove 在 touchslop(≈8px) 拦截后断流，
+    // 位移清除路径走不到（iOS move 持续分发故无此问题），滚动事件是兜底。
+    clearRowTouch();
+    // 滚动即收起长按操作浮层；横滑切 tab 期间 direction 已锁 none 不产生滚动事件，
+    // 不会与切 tab 手势竞争
+    if (rowMenuVisible.value) {
+      rowMenuVisible.value = false;
+    }
+    // 在持续滚动时原生 scrolltolower 可能只发一次，进入预取范围即尝试加载。
+    if (!nearConversationEnd(firstVisibleIndex)) {
+      pendingConvPage = null;
+    } else if (firstVisibleIndex > previousIndex && !nearConversationEnd(previousIndex)) {
+      handleConvScrollLower();
+    }
   }
 
   /** 首条未读会话（数组序即视觉序：置顶行已在解析端重排在前）。 */
@@ -2941,7 +2983,9 @@
       if (pin) updated.topFlag = value;
       else updated.dnd = value;
       rows[index] = updated;
-      publishConversationRows(pin ? reorderConvRows(rows) : rows);
+      const unpinnedIds: string[] = [];
+      if (pin && !value) unpinnedIds.push(id);
+      publishConversationRows(pin ? reorderConvRows(rows, unpinnedIds) : rows);
       persistConversationPrefix();
     }
     scheduleConvRefresh();
@@ -3832,6 +3876,7 @@
     convPageEpoch++;
     conversationPageDepth = 1;
     firstVisibleConvIndex = 0;
+    pendingConvPage = null;
     conversations.value = [];
     clearMessageUiResources();
     // 列表缓存同清：登出/换账号/切域名不串号（信封账号 tag 校验兜底）
@@ -3924,6 +3969,7 @@
     clearMessageUiResources();
     messagePageDisposed = true;
     messagePageVisible.value = false;
+    pendingConvPage = null;
     convRevision += 1;
     if (convRefreshTimer != 0) clearTimeout(convRefreshTimer);
     if (iconTableRefreshTimer != 0) clearTimeout(iconTableRefreshTimer);
@@ -3954,6 +4000,7 @@
     cancelRowLongPress();
     addDrawerVisible.value = false;
     messagePageVisible.value = false;
+    pendingConvPage = null;
     // 草稿脏标记快照（问题1）：回页时版本号未变则跳过同步整表重建
     draftsVersionAtHide = chatDraftsVersion();
     // 联系人展示名索引快照：回页时版本号变了才重建会话行（资料页改完备注）

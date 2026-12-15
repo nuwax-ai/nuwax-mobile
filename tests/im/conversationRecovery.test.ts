@@ -158,7 +158,7 @@ function fixture() {
   const handlers = new Function(...Object.keys(scope), `
     const messagePageVisible = {value: true};
     const pendingPreviews = new Map(); let previewTimer = 0;
-    let messagePageDisposed = false, convRevision = 0, convRefreshOwed = false;
+    let messagePageDisposed = false, convRevision = 0, convRefreshOwed = false, pendingConvPage = null;
     const messagePageSession = 'a', CONV_PAGE_SIZE = 50, SUCCESS_CODE = 'ok';
     const convLoading = {value: false}, convLoadingMore = {value: false};
     const convLoaded = {value: true}, convFailed = {value: false}, convHasMore = {value: false}, nextCursor = {value: ''};
@@ -196,6 +196,50 @@ describe("conversation recovery ordering", () => {
   });
 });
 
+it.each(["repeat", "scroll-only", "leave", "background", "session", "end"])(
+  "rechecks pagination with the latest cursor after a concurrent refresh (%s)", async scenario => {
+    const rows = Array.from({ length: 50 }, (_, i) => ({ convId: String(i) }));
+    const api = vi.fn(async (cursor: string) => ({ rows, next: scenario === "end" ? "" : "fresh" }));
+    let background = false;
+    let session = "s";
+    const scope = {
+      conversations: { value: rows }, apiImConversations: api, apiResCode: () => "ok",
+      getImSessionStamp: () => session, isAppInBackground: () => background, hasLoginSession: () => true,
+      refreshLoadedConversationPages: (page: any) => ({ rows, depth: 1, cursor: page.next }),
+      waitForConvPageCommitIdle: () => true, mergeConversationBatch: (items: any[]) => items,
+      publishConversationRows: vi.fn(), scheduleCurrentConvRowsIcons: vi.fn(), persistConversationPrefix: vi.fn(),
+      clearRowTouch: vi.fn(), sampleConversationRefresh: vi.fn(), apiResData: () => null,
+      listDiagnostics: { startData: () => 0, timedDataReady: vi.fn(), scroll: vi.fn() },
+    };
+    const file = utsForPlatform(source, "APP-HARMONY");
+    const code = ["loadConversations", "loadMoreConversations", "nearConversationEnd", "handleConvScrollLower",
+      "handleListScroll"].map(name => extract(name, name.startsWith("load"), file)).join("\n");
+    const list = new Function(...Object.keys(scope), `
+      const messagePageVisible = {value:true}, messagePageSession = "s", messagePageDisposed = false;
+      const convLoading = {}, convLoadingMore = {}, convLoadingMoreIndicator = {}, convFailed = {}, convLoaded = {};
+      const convHasMore = {value:true}, nextCursor = {value:"stale"}, convPrefetchRows = 20, CONV_PAGE_SIZE = 50;
+      const SUCCESS_CODE = "ok", resolvedIconCache = new Map(), dirtyConvIconRowIds = new Set(), rowMenuVisible = {};
+      let convRevision = 0, convPageEpoch = 0, conversationPageDepth = 1, convPrefix, convRefreshOwed = false;
+      let firstVisibleConvIndex = 0, lastScrollEventAt = 0, pendingConvPage = null, convLoadRetryCount, convSilentRetryUsed;
+      ${transformSync(code, {loader:"ts"}).code}
+      return {refresh: loadConversations, lower: handleConvScrollLower, scroll: handleListScroll};
+    `)(...Object.values(scope));
+    const refreshing = list.refresh();
+    list.scroll(39);
+    if (scenario !== "scroll-only") {
+      list.lower();
+      list.lower();
+    }
+    expect(api).toHaveBeenCalledTimes(1);
+    if (scenario === "leave") list.scroll(2);
+    if (scenario === "background") background = true;
+    if (scenario === "session") session = "replacement";
+    await refreshing;
+    const expected = scenario === "repeat" || scenario === "scroll-only" ? ["", "fresh"] : [""];
+    expect(api.mock.calls.map(([cursor]) => cursor)).toEqual(expected);
+  },
+);
+
 it("refreshes three loaded pages atomically and preserves the visible conversation and pixel offset", async () => {
   const pane = readFileSync("pages/message/components/conv-list-pane.uvue", "utf8");
   const old = Array.from({ length: 150 }, (_, i) => ({ convId: String(i) }));
@@ -223,7 +267,7 @@ it("refreshes three loaded pages atomically and preserves the visible conversati
   };
   const setup = `
     const messagePageSession = "session", messagePageDisposed = false, convRevision = 1, SUCCESS_CODE = "ok", CONV_PAGE_SIZE = 50;
-    let convPrefix, convPageEpoch = 0; const convLoading = {}, convLoadingMore = {}, convLoaded = {}, convFailed = {}, convHasMore = {};
+    let convPrefix, convPageEpoch = 0, pendingConvPage = null; const convLoading = {}, convLoadingMore = {}, convLoaded = {}, convFailed = {}, convHasMore = {};
     const resolvedIconCache = new Map(), dirtyConvIconRowIds = new Set();
     let firstVisibleConvIndex = ${firstIndex}, conversationPageDepth = 3, convRefreshOwed = false, convSilentRetryUsed = false, convLoadRetryCount = 0;
   `;
@@ -274,6 +318,37 @@ it("publishes one ordered batch after a gesture and keeps same-time messages in 
   expect(f.rows()).not.toBe(before);
   expect(f.rows()[0]).toBe(other);
   expect(f.rows()[1]).toMatchObject({ convId: "a", lastMsgSeq: 5, lastMsgDigest: "d5" });
+});
+
+it("places an unpinned row immediately and keeps its position through a stale pinned snapshot", async () => {
+  const make = (convId: string, lastMsgAt: number, topFlag = false) =>
+    Object.assign(new ImConvRow(), { convId, lastMsgAt, topFlag });
+  const target = make("target", 40, true);
+  const rows = [make("pinned", 60, true), target, make("draft", 10), make("a", 80), make("b", 90), make("c", 20)];
+  const conversations = {value: rows};
+  const scope = {
+    conversations, convChanges: new ConversationChanges(), pageTapSwallowed: () => false, apiImConvSetTop: async () => ({}),
+    apiResCode: () => "ok", getImSessionStamp: () => "s", chatDraftHasContent: (id: string) => id === "draft",
+    cloneConvRow: (row: ImConvRow) => ({...row}), getChatDraftRevision: () => 0, getChatDraftConversationMetas: () => [],
+    scheduleConvRefresh: vi.fn(), persistConversationPrefix: vi.fn(), t: String, uni: {showToast: vi.fn()},
+    assignConvFallbacks: vi.fn(), sameConversationRow, preserveConversationPreview,
+  };
+  const code = ["changeConversationSetting", "publishConversationRows", "mergeConversationBatch", "mergeDraftConversationRows",
+    "reorderConvRows"].map(name => extract(name, name === "changeConversationSetting")).join("\n");
+  const list = new Function(...Object.keys(scope), `
+    const messagePageSession = "s", messagePageDisposed = false, SUCCESS_CODE = "ok";
+    let convRevision = 0;
+    ${transformSync(code, { loader: "ts" }).code}
+    return {changeConversationSetting, mergeConversationBatch};
+  `)(...Object.values(scope));
+  await list.changeConversationSetting(target, true);
+  const order = ["pinned", "draft", "a", "b", "target", "c"];
+  expect(conversations.value.map(row => row.convId)).toEqual(order);
+  expect(conversations.value[4].topFlag).toBe(false);
+  expect(conversations.value[2]).toBe(rows[3]);
+  expect(list.mergeConversationBatch(rows.map(row => ({...row})), false).map(row => row.convId)).toEqual(order);
+  const confirmed = [rows[0], rows[2], rows[3], conversations.value[4], rows[4], rows[5]];
+  expect(list.mergeConversationBatch(confirmed, false).map(row => row.convId)).toEqual(["pinned", "draft", "a", "target", "b", "c"]);
 });
 
 it("fills draft placeholders and advances pagination despite an unrelated push without undoing a read", async () => {

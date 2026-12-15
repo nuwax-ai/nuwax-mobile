@@ -87,6 +87,20 @@ object VoipBridge {
     }
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val queue = ConcurrentLinkedQueue<JSONObject>()
+    // 诊断缓冲独立于业务事件队列；仅在 JS 已确认本地诊断开启后使用。
+    private val diagnosticQueue = ConcurrentLinkedQueue<JSONObject>()
+    @Volatile private var diagnosticEnabled = false
+    private val diagnosticDropped = java.util.concurrent.atomic.AtomicInteger(0)
+    @JvmStatic fun setDiagnosticEnabled(enabled: Boolean) {
+        scope.launch { diagnosticEnabled = enabled; if (!enabled) { diagnosticQueue.clear(); diagnosticDropped.set(0) } }
+    }
+    private fun diagnostic(stage: String, result: String, action: String = "none") {
+        if (!diagnosticEnabled) return
+        diagnosticQueue.add(JSONObject().put("type", "nativeDiagnostic").put("scope", config.optString("scope"))
+            .put("stage", stage).put("result", result).put("action", action).put("background", hidden)
+            .put("observedAt", System.currentTimeMillis()))
+        while (diagnosticQueue.size > 128) { if (diagnosticQueue.poll() != null) diagnosticDropped.incrementAndGet() }
+    }
     private val http = OkHttpClient.Builder().callTimeout(4, TimeUnit.SECONDS).build()
     private val streamHttp = OkHttpClient.Builder().readTimeout(0, TimeUnit.MILLISECONDS).build()
     private var context: Context? = null
@@ -798,7 +812,7 @@ object VoipBridge {
     private fun emitMeetingInviteSignal(event: JSONObject) {
         queue.add(JSONObject().put("type", "meetingInviteSignal").put("scope", config.optString("scope"))
             .put("event", event))
-        while (queue.size > 256) queue.poll()
+        while (queue.size > 256) { queue.poll(); diagnostic("queue", "overflow") }
     }
     internal fun nativeVisible(id: String, visible: Boolean, onEnded: (() -> Unit)? = null) {
         trace(if (visible) "native call activity visible" else "native call activity hidden")
@@ -811,6 +825,7 @@ object VoipBridge {
             nativeUiId = ""
             onNativeUiEnded = null
         } else return
+        diagnostic("presentation", if (visible) "visible" else "hidden")
         updateProximity()
         if (cameraHandoffJob == null) scope.launch { updateCameraVisibility() }
     }
@@ -990,17 +1005,21 @@ object VoipBridge {
         val event = JSONObject().put("type", type).put("scope", config.optString("scope")).put("callId", current?.optString("callId") ?: "")
         if (key.isNotEmpty()) event.put(key, value)
         queue.add(event)
-        while (queue.size > 256) queue.poll()
+        while (queue.size > 256) { queue.poll(); diagnostic("queue", "overflow") }
     }
     private fun emitSnapshot(value: JSONObject) {
         val event = JSONObject().put("type", "snapshot").put("scope", config.optString("scope"))
             .put("callId", value.optString("callId")).put("snapshot", JSONObject(value.toString())).put("nativeIncomingUI", true)
         queue.add(event)
-        while (queue.size > 256) queue.poll()
+        while (queue.size > 256) { queue.poll(); diagnostic("queue", "overflow") }
     }
     @JvmStatic fun drainEvents(): String {
         val result = JSONArray()
         while (true) result.put(queue.poll() ?: break)
+        while (true) result.put(diagnosticQueue.poll() ?: break)
+        val dropped = diagnosticDropped.getAndSet(0)
+        if (dropped > 0) result.put(JSONObject().put("type", "nativeDiagnostic").put("scope", config.optString("scope"))
+            .put("stage", "diagnostic_queue").put("result", "overflow").put("count", dropped).put("observedAt", System.currentTimeMillis()))
         return result.toString()
     }
 
@@ -1153,7 +1172,7 @@ object VoipBridge {
             queue.add(JSONObject().put("type", "busyIncoming").put("scope", config.optString("scope"))
                 .put("callId", id).put("callerName", next.optString("callerDisplayName"))
                 .put("callerAvatar", next.optString("callerAvatar")).put("mediaType", media))
-            while (queue.size > 256) queue.poll()
+            while (queue.size > 256) { queue.poll(); diagnostic("queue", "overflow") }
             context?.let { Toast.makeText(it, label("busyIncomingNotice"), Toast.LENGTH_LONG).show() }
             notifyBusinessEnd(next, "busy"); terminal.add(id); return
         }
@@ -1307,7 +1326,7 @@ object VoipBridge {
             .put("passcode", meeting.optString("passcode"))
             .put("convId", meeting.optString("convId")).put("msgId", meeting.optString("msgId"))
         queue.add(event)
-        while (queue.size > 256) queue.poll()
+        while (queue.size > 256) { queue.poll(); diagnostic("queue", "overflow") }
     }
 
     /**
@@ -1440,9 +1459,10 @@ object VoipBridge {
             return
         }
         val id = payload.optString("callId")
-        val conv = payload.optString("convId"); if (conv.isEmpty()) return
+        val conv = payload.optString("convId"); if (conv.isEmpty()) { diagnostic("signal", "missing_conv", if (type in listOf("voip:cancel", "voip:timeout", "voip:decline", "voip:answered")) type.removePrefix("voip:") else "none"); return }
         val call = current
         if (call != null && conv == call.optString("convId") && VoipCallPolicy.matches(id, payload.optString("msgId"), call.optString("callId"), call.optString("msgId"))) {
+            if (type in listOf("voip:cancel", "voip:timeout", "voip:decline", "voip:answered")) diagnostic("signal", "matched", type.removePrefix("voip:"))
             if (type == "voip:answered") {
                 if (call.optString("calleeId") == config.optString("userId") && call.optString("acceptedDeviceId").isEmpty()) finish("answeredElsewhere", false)
                 else if (call.optString("callerId") == config.optString("userId") && call.optString("state") == "ringing") project("connecting")
@@ -1454,6 +1474,7 @@ object VoipBridge {
             }
             return
         }
+        if (type in listOf("voip:cancel", "voip:timeout", "voip:decline", "voip:answered")) diagnostic("signal", "unmatched", type.removePrefix("voip:"))
         if (id.isEmpty() || call?.optString("callId") == id) return
         if (type in listOf("voip:cancel", "voip:timeout", "voip:decline") || (type == "voip:answered" && payload.optString("userId") == config.optString("userId"))) {
             terminal.add(id); if (terminal.size > 128) terminal.remove(terminal.first())
@@ -2321,7 +2342,9 @@ object VoipBridge {
         context?.stopService(Intent(context, VoipDevControlService::class.java))
         closeServerCall()
         generation++; imSocket?.cancel(); imSocket = null; streamCall?.cancel(); streamJob?.cancel(); streamJob = null; finish("sessionChanged")
+        if (queue.isNotEmpty()) diagnostic("queue", "reset")
         config = JSONObject(); terminal.clear(); queue.clear()
+        diagnosticEnabled = false
         context?.getSharedPreferences("nuwax-voip", 0)?.edit()?.clear()?.apply()
     }
 

@@ -9,6 +9,7 @@ const f = vi.hoisted(() => ({
   whoami: vi.fn(),
 }));
 
+vi.mock('../../utils/diagnostics/index.uts', () => ({ trackDiagnostic: vi.fn() }));
 vi.mock('../../utils/eventBus.uts', () => ({ default: {
   on: (name: string, listener: (payload: unknown) => void) => f.listeners.set(name, listener),
   emit: (_name: string, payload: unknown) => f.emitted.push(payload),

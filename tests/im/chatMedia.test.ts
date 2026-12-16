@@ -19,7 +19,7 @@ it.each(["APP-HARMONY", "APP-ANDROID", "APP-IOS"])("keeps sent local previews wh
   const ref = <T>(value: T) => ({ value });
   const Media = loadUtsClass("pages/message/components/chat-view-runtime/chat-media.uts", "ChatMedia", {
     ref, ChatAudioPlayback: class {}, chatVideoFullscreen: ref(false), createImWorkSampler: () => () => {},
-    ChatThumbnailCache, IMAGE_CHAT_WIDTH, IMAGE_AVATAR_WIDTH,
+    ChatThumbnailCache, IMAGE_CHAT_WIDTH, IMAGE_AVATAR_WIDTH, imageWidthVariant,
   }, platform);
   const media = new Media({ session: { isChatCurrent: () => true }, timeline: { historyDiagnostics: { listInstance: "test" } } });
   vi.spyOn(media, "scheduleChatMediaRefresh").mockImplementation(() => {});
@@ -36,6 +36,22 @@ it.each(["APP-HARMONY", "APP-ANDROID", "APP-IOS"])("keeps sent local previews wh
   media.resolveSentImageRemote(row, row.imageUrl, "/api/f/main.jpg", Promise.resolve("/cache/main.jpg"));
   await Promise.resolve();
   expect(row.imageUrl).toBe("/cache/main.jpg");
+});
+
+it.each(["APP-HARMONY", "APP-ANDROID", "APP-IOS"])("uses a sent image width variant while preserving its original on %s", async (platform) => {
+  const ref = <T>(value: T) => ({ value });
+  const Media = loadUtsClass("pages/message/components/chat-view-runtime/chat-media.uts", "ChatMedia", {
+    ref, ChatAudioPlayback: class {}, chatVideoFullscreen: ref(false), createImWorkSampler: () => () => {},
+    ChatThumbnailCache, IMAGE_CHAT_WIDTH, IMAGE_AVATAR_WIDTH, imageWidthVariant,
+  }, platform);
+  const media = new Media({ session: { isChatCurrent: () => true }, timeline: { historyDiagnostics: { listInstance: "test" } } });
+  const resolve = vi.spyOn(media, "resolveChatImage").mockResolvedValueOnce("/cache/width.png")
+    .mockResolvedValueOnce("/api/f/s3/b/photo.jpg?w=448");
+  const original = "/api/f/s3/b/photo.jpg";
+  expect(await media.resolveSentImageVariant(original, 300)).toBe("/cache/width.png");
+  expect(resolve).toHaveBeenCalledWith(original + "?w=448", 300, true);
+  expect(media.chatMediaOrigins.get("/cache/width.png")).toBe(original);
+  expect(await media.resolveSentImageVariant(original, 300)).toBe("");
 });
 
 it.each([true, false])("prepares a sent Harmony preview locally with remote fallback (local usable: %s)", async (localUsable) => {
@@ -843,55 +859,21 @@ it("does not reuse an image task started before a user retry", async () => {
   expect(media.chatMediaOrigins.has("/cache/broken.jpg")).toBe(false);
 });
 
-it("reopens a bounded Harmony image from disk before the queue without mounting the tall source", async () => {
+it("restores a cached width variant without creating a thumbnail", () => {
   const ref = <T>(value: T) => ({ value });
-  const original = "/api/f/s3/b/tall.jpg";
-  const source = "unifile://usr/nuwax-media/tall.jpg";
-  const temp = "unifile://usr/nuwax-im-thumb-123.png";
-  const bounded = "unifile://usr/nuwax-media/bounded.png";
-  const release = vi.fn();
-  const decode = vi.fn(async (_path: string, _width: number) => temp);
-  let stored = "";
-  const pressure = ref(false);
-  const peekLocalChatImage = (url: string, conversation: string, variant: string) =>
-    url === original + "?w=448" && conversation === "conv" ? (variant === "chat-thumb-v1-448" ? stored : source) : "";
-  const adapter = loadRuntimeClass("utils/im/chatImageThumbnail.uts", "({ warmHarmonyChatImages, resolveHarmonyChatThumbnail })", {
-    IMAGE_CHAT_WIDTH, chatForegroundPressure: pressure, peekLocalChatImage,
-    recentChatImageRequests: () => [original + "?w=448", "/api/f/s3/missing.jpg?w=448"],
-    isAuthProtectedFileUrl: () => false, deleteImageThumbnail: release,
-    buildImageThumbnail: (path: string, width: number, done: (url: string) => void) => { decode(path, width).then(done); },
-    resolveLocalMediaFile: async (_url: string, kind: string, conv: string, create: () => Promise<string>, variant: string) => {
-      expect([kind, conv, variant]).toEqual(["image", "conv", "chat-thumb-v1-448"]);
-      expect(await create()).toBe(temp);
-      return stored = bounded;
-    },
-  }, "APP-HARMONY");
+  const original = "/api/f/s3/b/photo.jpg";
+  const source = "unifile://usr/nuwax-media/photo.jpg";
+  const peekLocalChatImage = (url: string, conversation: string) =>
+    url === original + "?w=448" && conversation === "conv" ? source : "";
   const Media = loadUtsClass("pages/message/components/chat-view-runtime/chat-media.uts", "ChatMedia", {
     ref, imageWidthVariant, IMAGE_AVATAR_WIDTH, IMAGE_CHAT_WIDTH, ChatAudioPlayback: class {}, chatVideoFullscreen: ref(false),
-    createImWorkSampler: () => () => {}, ChatThumbnailCache, peekLocalChatImage, ...adapter,
+    createImWorkSampler: () => () => {}, ChatThumbnailCache, peekLocalChatImage,
   }, "APP-HARMONY");
   const view = { session: { convId: ref("conv"), isChatCurrent: () => true },
     timeline: { chatRenderProtected: ref(false), chatScrolling: ref(false), historyDiagnostics: { listInstance: "test" } } };
   const row = Object.assign(new ImMsgRow(), { imageUrl: original });
-  const initial = new Media(view);
-  initial.restoreCachedChatWindowRow(row);
-  expect(row.imageThumbnailUrl).toBe("");
-  pressure.value = true;
-  adapter.warmHarmonyChatImages("conv");
-  expect(decode).not.toHaveBeenCalled();
-  pressure.value = false;
-  expect(adapter.warmHarmonyChatImages("conv")).toBeUndefined();
-  await vi.waitFor(() => expect(release).toHaveBeenCalledExactlyOnceWith(temp));
-  expect(decode).toHaveBeenCalledWith(source, 448);
-  adapter.warmHarmonyChatImages("conv");
-  const next = new Media(view);
-  view.timeline.chatScrolling.value = true;
-  next.restoreCachedChatWindowRow(row);
-  expect(row.imageThumbnailUrl).toBe("");
-  view.timeline.chatScrolling.value = false;
-  next.restoreCachedChatWindowRow(row);
-  expect(row.imageThumbnailUrl).toBe(bounded);
+  const media = new Media(view);
+  media.restoreCachedChatWindowRow(row);
+  expect(row.imageThumbnailUrl).toBe(source);
   expect(row.imageUrl).toBe(original);
-  expect(next.chatThumbnailCacheSize()).toBe(1);
-  expect(decode).toHaveBeenCalledOnce();
 });

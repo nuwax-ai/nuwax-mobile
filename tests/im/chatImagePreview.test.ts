@@ -36,7 +36,7 @@ it("refreshes gallery URLs and downloads the selected protected original before 
   const sign = vi.fn(async (url: string) => url + "?ak=fresh");
   const uni = { showLoading: vi.fn(), hideLoading: vi.fn(), showToast: vi.fn() };
   const Preview = loadUtsClass("pages/message/components/chat-view-runtime/chat-media-preview.uts", "ChatMediaPreview", {
-    ref: (value: unknown) => ({ value }), uni, t: (key: string) => key,
+    ref: (value: unknown) => ({ value }), uni, t: (key: string) => key, peekVerifiedLocalChatImage: () => "",
     getImSessionStamp: () => "session",
     resolveLocalMediaFile: (_url: string, _kind: string, _conversation: string, fetch: () => Promise<string>) => fetch(),
     isAuthProtectedFileUrl: (url: string) => url.startsWith("/api/f/"),
@@ -63,7 +63,7 @@ it("reports failure and allows retry when the selected original cannot be downlo
   const preview = vi.fn();
   const uni = { showLoading: vi.fn(), hideLoading: vi.fn(), showToast: vi.fn() };
   const Preview = loadUtsClass("pages/message/components/chat-view-runtime/chat-media-preview.uts", "ChatMediaPreview", {
-    ref: (value: unknown) => ({ value }), uni, t: (key: string) => key,
+    ref: (value: unknown) => ({ value }), uni, t: (key: string) => key, peekVerifiedLocalChatImage: () => "",
     getImSessionStamp: () => "session",
     resolveLocalMediaFile: (_url: string, _kind: string, _conversation: string, fetch: () => Promise<string>) => fetch(),
     isAuthProtectedFileUrl: () => true, downloadAuthProtectedFileToTemp: download, previewImageCompat: preview,
@@ -79,4 +79,47 @@ it("reports failure and allows retry when the selected original cannot be downlo
   view.handleImageMsgTap(image);
   await vi.waitFor(() => expect(preview).toHaveBeenCalledOnce());
   expect(preview).toHaveBeenCalledWith(["/data/storage/fresh.png"], "/data/storage/fresh.png");
+});
+
+
+it("opens a fully cached Harmony gallery without loading or downloading", () => {
+  const image = Object.assign(new ImMsgRow(), { msgId: "1", msgType: "image", imageUrl: "/api/f/selected" });
+  const preview = vi.fn();
+  const uni = { showLoading: vi.fn(), hideLoading: vi.fn(), showToast: vi.fn() };
+  const Preview = loadUtsClass("pages/message/components/chat-view-runtime/chat-media-preview.uts", "ChatMediaPreview", {
+    ref: (value: unknown) => ({ value }), uni, getImSessionStamp: () => "session",
+    isAuthProtectedFileUrl: () => true, peekVerifiedLocalChatImage: () => "/cache/original.png", previewImageCompat: preview,
+  }, "APP-HARMONY");
+  const view = new Preview({ session: { convId: { value: "conversation" }, isChatCurrent: () => true },
+    timeline: { messages: { value: [image] } }, media: { chatMediaOrigins: new Map() },
+    gestures: { rowPressFired: false, pageTapSwallowed: () => false }, messageActions: { multiGuard: () => false } });
+  view.handleImageMsgTap(image);
+  expect(preview).toHaveBeenCalledWith(["/cache/original.png"], "/cache/original.png");
+  expect(uni.showLoading).not.toHaveBeenCalled();
+});
+
+it("dismisses the previous loading mask when a newer preview is cached", async () => {
+  const image = Object.assign(new ImMsgRow(), { msgId: "1", msgType: "image", imageUrl: "/api/f/selected" });
+  let finish!: (path: string) => void;
+  let cached = false;
+  const preview = vi.fn();
+  const uni = { showLoading: vi.fn(), hideLoading: vi.fn(), showToast: vi.fn() };
+  const Preview = loadUtsClass("pages/message/components/chat-view-runtime/chat-media-preview.uts", "ChatMediaPreview", {
+    ref: (value: unknown) => ({ value }), uni, getImSessionStamp: () => "session",
+    isAuthProtectedFileUrl: () => true, peekVerifiedLocalChatImage: () => cached ? "/cache/original.png" : "",
+    resolveLocalMediaFile: () => new Promise<string>((resolve) => { finish = resolve; }), previewImageCompat: preview,
+  }, "APP-HARMONY");
+  const view = new Preview({ session: { convId: { value: "conversation" }, isChatCurrent: () => true },
+    timeline: { messages: { value: [image] } }, media: { chatMediaOrigins: new Map() },
+    gestures: { rowPressFired: false, pageTapSwallowed: () => false }, messageActions: { multiGuard: () => false } });
+  view.handleImageMsgTap(image);
+  expect(uni.showLoading).toHaveBeenCalledOnce();
+  cached = true;
+  view.handleImageMsgTap(image);
+  expect(uni.hideLoading).toHaveBeenCalledOnce();
+  expect(preview).toHaveBeenCalledOnce();
+  finish("/cache/old.png");
+  await Promise.resolve();
+  expect(preview).toHaveBeenCalledOnce();
+  expect(uni.hideLoading).toHaveBeenCalledOnce();
 });

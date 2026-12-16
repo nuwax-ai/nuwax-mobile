@@ -26,7 +26,7 @@ function setup(platform: string) {
   const Preview = loadUtsClass("pages/message/components/chat-view-runtime/chat-media-preview.uts", "ChatMediaPreview", {
     ref: (value: unknown) => ({ value }), uni, t: (key: string) => key,
     isRemoteSvgUrl: () => false, isAuthProtectedFileUrl: (url: string) => url.startsWith("/api/f/"),
-    getImSessionStamp: () => stamp, resolveLocalMediaFile: cache, lookupLocalMediaFile: lookup, fetchAuthProtectedFileAkUrl: sign,
+    getImSessionStamp: () => stamp, resolveLocalMediaFile: cache, lookupLocalMediaFile: lookup, peekVerifiedLocalChatImage: () => "", fetchAuthProtectedFileAkUrl: sign,
     downloadAuthProtectedFileToTemp: download, downloadPreviewImageToTemp: nativeDownload,
     previewImageCompat: preview, openNativeImageViewer: native,
   }, platform);

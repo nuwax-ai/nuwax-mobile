@@ -59,7 +59,7 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("prepares multiple visible co
     chatVideoFullscreen: ref(false), createImWorkSampler: () => () => {},
     getImSessionStamp: () => "session", getApiBaseUrl: () => "https://example.com",
     lookupLocalMediaFile: async () => "/cache/video.mp4", resolveLocalMediaFile: async (_url: string, _kind: string, _conv: string, fetch: () => Promise<string>) => await fetch(),
-    buildVideoCover: build, deleteVideoCover: vi.fn(), isAuthProtectedFileUrl: () => true,
+    buildVideoCover: build, deleteVideoCover: vi.fn(), isAuthProtectedFileUrl: () => true, peekLocalVideoAspect: () => 0,
   }, platform);
   const media = new Media({ session: { convId: ref("g"), isChatCurrent: () => true, isChatActive: () => true },
     timeline: { messages: ref(rows), chatRenderWindow: ref({ start: 0, end: 2 }), chatScrolling: ref(false),

@@ -104,7 +104,7 @@ it("keeps the message aspect when probing the JPEG fails", async () => {
 
 it("uses the known ratio while loading and switches to the actual cover ratio", async () => {
   const { media, row, read, peek, cached } = cachedVideo("APP-HARMONY");
-  peek.mockReturnValue(9 / 16);
+  peek.mockImplementation((_url, _conv, path) => path ? 0 : 9 / 16);
   media.restoreCachedChatWindowRow(row);
   const initial = videoBoxStyle(row.videoAspect, false);
   expect(initial).toEqual({ width: "180px", height: "320px" });
@@ -112,6 +112,15 @@ it("uses the known ratio while loading and switches to the actual cover ratio", 
   media.refreshVideoCovers();
   await vi.waitFor(() => expect(row.videoCoverUrl).toBe(cached));
   expect(videoBoxStyle(row.videoAspect, false)).toEqual({ width: "200px", height: "112.5px" });
+});
+
+it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("reuses a persisted ratio for the same cached cover on %s", async (platform) => {
+  const { media, row, read, peek, cached } = cachedVideo(platform);
+  peek.mockReturnValue(16 / 9);
+  media.refreshVideoCovers();
+  await vi.waitFor(() => expect(row.videoCoverUrl).toBe(cached));
+  expect(row.videoAspect).toBe(16 / 9);
+  expect(read).not.toHaveBeenCalled();
 });
 
 it.each([true, false])("uses the sender's local media without a network cover request (valid poster: %s)", async (valid) => {

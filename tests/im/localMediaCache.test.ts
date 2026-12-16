@@ -79,8 +79,9 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("keeps the video cover separa
   api.rememberLocalVideoAspect(url, "g", cover, 9 / 16);
   expect(api.peekLocalVideoAspect(url, "other")).toBe(0);
   expect(api.peekLocalVideoAspect(url, "g")).toBe(9 / 16);
-  // A normal index write carries the hint without rewriting the JPEG.
-  await api.lookupLocalMediaFile(url, "video", "other");
+  expect(api.peekLocalVideoAspect(url, "g", video)).toBe(0);
+  expect(api.peekLocalVideoAspect(url, "g", cover)).toBe(9 / 16);
+  // The aspect must survive process restart even without another cache write.
   const restarted = h.open();
   expect(await restarted.lookupLocalMediaFile("/api/f/s3/b/video.mp4?ak=new", "video", "g")).toBe(video);
   expect(await restarted.lookupLocalMediaFile("/api/f/s3/b/video.mp4?ak=new", "video", "g", "video-cover-v1")).toBe(cover);
@@ -125,7 +126,7 @@ function recoveryHarness(initialIndex: string | null, initialFiles: Record<strin
   const open = () => loadUtsClass("utils/im/localMediaCache.uts", `({
     readLocalAvatarPaths: typeof readLocalAvatarPaths == 'function' ? readLocalAvatarPaths : null,
     recentChatImageRequests: typeof recentChatImageRequests == 'function' ? recentChatImageRequests : null,
-    resolveLocalMediaFile, peekLocalChatImage, peekLocalVideoAspect, rememberLocalVideoAspect, lookupLocalMediaFile, invalidateLocalMediaFile, getLocalMediaSummary, clearLocalMedia
+    resolveLocalMediaFile, peekLocalChatImage, peekVerifiedLocalChatImage, peekLocalVideoAspect, rememberLocalVideoAspect, lookupLocalMediaFile, invalidateLocalMediaFile, getLocalMediaSummary, clearLocalMedia
   })`, {
     uni: { env: { USER_DATA_PATH: "/data" }, getFileSystemManager: () => fs,
       getStorageSync: key => settings.get(key), setStorageSync: (key, value) => settings.set(key, value),
@@ -138,6 +139,18 @@ function recoveryHarness(initialIndex: string | null, initialFiles: Record<strin
   }, platform);
   return { dir, indexPath, files, storage, fs, open, settings, identity };
 }
+
+it("rejects a preview cache hit when its file was removed after index load", async () => {
+  const h = recoveryHarness(null, {});
+  const api = h.open();
+  const url = "/api/f/s3/b/photo.jpg";
+  const path = await api.resolveLocalMediaFile(url, "image", "chat", async () => "/tmp/source");
+  expect(api.peekVerifiedLocalChatImage(url, "chat")).toBe(path);
+  h.files.delete(path);
+  expect(api.peekVerifiedLocalChatImage(url, "chat")).toBe("");
+  expect(api.peekLocalChatImage(url, "chat")).toBe("");
+  expect(await api.resolveLocalMediaFile(url, "image", "chat", async () => "/tmp/source")).not.toBe(path);
+});
 
 it.each(["APP-ANDROID", "APP-IOS"])("restores account-scoped avatars offline before opening the full media index on %s", async platform => {
   const h = recoveryHarness(null, {}, () => "session", LocalMediaEntry, platform);

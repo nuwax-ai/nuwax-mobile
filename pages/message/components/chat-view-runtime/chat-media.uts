@@ -15,7 +15,7 @@ import { videoAspectRatio } from "../chat-view-model/video-layout";
 // #endif
 // #ifdef APP-HARMONY
 import { ChatThumbnailCache } from "@/utils/im/chatThumbnailCache";
-import { prepareChatImageThumbnail, releaseChatImageThumbnail, resolveHarmonyChatThumbnail, CHAT_THUMBNAIL_VARIANT } from "@/utils/im/chatImageThumbnail";
+import { prepareChatImageThumbnail, releaseChatImageThumbnail, CHAT_THUMBNAIL_VARIANT } from "@/utils/im/chatImageThumbnail";
 // #endif
 import { t as translateFn } from "@/utils/i18n";
 import { chatVideoFullscreen, confirmChatVideoFullscreen, isChatVideoPlaying, setChatVideoPlaying, updateChatVideoProgress } from "@/utils/chatVideoControl.uts";
@@ -134,21 +134,12 @@ export class ChatMedia {
     const key = this.chatThumbnailKey(url, edge, retry);
     const path = this.chatThumbnails.cachedPath(key);
     if (path.length > 0 || retry > 0 || !this.view.session.isChatCurrent()) return path;
-    const cached = peekLocalChatImage(imageWidthVariant(url, edge), this.view.session.convId.value, CHAT_THUMBNAIL_VARIANT);
+    const cached = peekLocalChatImage(imageWidthVariant(url, edge), this.view.session.convId.value);
     return this.chatThumbnails.restore(key, edge, cached, this.CHAT_THUMBNAIL_MAX_ENTRIES, this.CHAT_THUMBNAIL_MAX_BYTES);
   }
 
   private async prepareHarmonyThumbnail(url: string, source: string, edge: number): Promise<string> {
-    if (source.length == 0) return "";
-    if (edge != this.CHAT_ATTACHMENT_THUMBNAIL_EDGE || !source.startsWith("unifile://usr/")) {
-      return await prepareChatImageThumbnail(source, edge);
-    }
-    const conversation = this.view.session.convId.value;
-    const request = imageWidthVariant(url, edge);
-    // Never copy a full-size original into the bounded slot. Only the image
-    // adapter can certify a small source or generate the bounded thumbnail.
-    if (peekLocalChatImage(request, conversation) != source) return await prepareChatImageThumbnail(source, edge);
-    return await resolveHarmonyChatThumbnail(request, source, conversation);
+    return await prepareChatImageThumbnail(source, edge);
   }
 
   private resolveChatThumbnail(url: string, edge: number, retry: number = 0, resolveSource: (() => Promise<string>) | null = null): Promise<string> {
@@ -694,7 +685,9 @@ export class ChatMedia {
         return temporary;
       }, "video-cover-v1");
       if (temporary.length > 0 && result != temporary) deleteVideoCover(temporary);
-      const aspect = await this.readVideoCoverAspect(result);
+      // A verified persisted hint avoids decoding the same cached cover again.
+      const cachedAspect = peekLocalVideoAspect(url, conversation, result);
+      const aspect = cachedAspect > 0 ? cachedAspect : await this.readVideoCoverAspect(result);
       if (!this.view.session.isChatCurrent() || generation != this.videoCoverGeneration || stamp != getImSessionStamp() ||
           conversation != this.view.session.convId.value) {
         if (temporary.length > 0 && result == temporary) deleteVideoCover(temporary);
@@ -1768,6 +1761,16 @@ export class ChatMedia {
     return localPath;
   }
 
+  /** Resolve a sent image's display variant while keeping its original identity. */
+  async resolveSentImageVariant(remoteUrl: string, size: number): Promise<string> {
+    const requestUrl = imageWidthVariant(remoteUrl, IMAGE_CHAT_WIDTH);
+    const resolved = await this.resolveChatImage(requestUrl, size, true);
+    if (!this.view.session.isChatCurrent() || resolved.length == 0 ||
+        (resolved == requestUrl && isAuthProtectedFileUrl(requestUrl))) return "";
+    if (resolved != remoteUrl) this.chatMediaOrigins.set(resolved, remoteUrl);
+    return resolved;
+  }
+
   /** 发送后远端地址补齐（主图）：本地优先展示期间异步解析服务端地址，成功即换回——
    *  重进会话/转发只认远端字段，本地沙箱文件也可能被系统清理。解析失败（回退原址）
    *  就保持本地展示，绝不退回灰块。
@@ -1783,7 +1786,7 @@ export class ChatMedia {
     if (localPreview.length > 0 && remoteUrl.length > 0) {
       this.chatMediaOrigins.set(localPreview, remoteUrl);
     }
-    const pending: Promise<string> = task != null ? task : this.resolveChatImage(remoteUrl, 300, true);
+    const pending: Promise<string> = task != null ? task : this.resolveSentImageVariant(remoteUrl, 300);
     pending
       .then((resolved: string) => {
         if (!this.view.session.isChatCurrent()) return;
@@ -1814,7 +1817,7 @@ export class ChatMedia {
     if (localPreview.length > 0 && remoteUrl.length > 0) {
       this.chatMediaOrigins.set(localPreview, remoteUrl);
     }
-    this.resolveChatImage(remoteUrl, 260, true)
+    this.resolveSentImageVariant(remoteUrl, 260)
       .then((resolved: string) => {
         if (!this.view.session.isChatCurrent()) return;
         if (resolved.length == 0 || resolved == remoteUrl) return;

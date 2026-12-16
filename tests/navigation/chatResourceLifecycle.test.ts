@@ -317,11 +317,12 @@ it.each([
       ${methods.map((name) => body(source, name)).join("\n")}
       return { releasePausedPullChat, preparePullChat, pullChatActive, start: handlePullGestureStart, move: handlePullGestureMove,
         settled: typeof handlePullEntrySettled === "function" ? handlePullEntrySettled : null, pullChatKey,
-        end: handlePullGestureEnd, cancel: handlePullGestureCancel, pullChatRef, pullChatPrepared };
+        end: handlePullGestureEnd, cancel: handlePullGestureCancel, reset: resetPullStage, pullChatRef, pullChatPrepared };
     `, {
       props: { visible: true }, showCommercialTabs: { value: true }, isAppInBackground: () => false,
       nextTick: (fn: () => void) => ticks.push(fn), chatWarmupBlocked: blocked,
       makePullChatOptions: () => ({ convId: "42" }), samplePullChatPrepare: mount,
+      samplePullChatReuse() {},
       pullPreviewUrl: previewUrl, pullPreviewEl: { value: null }, pullShellEl: currentShell,
       pullDiagnostics: { start() {}, move() {}, record() {} }, pullShellFallback: fallback, uni: { getElementById: () => null },
       invalidateShellHome() {}, clearStageAnimationTimer() {}, setStageTransition() {},
@@ -329,24 +330,62 @@ it.each([
       firePullHaptic() {}, commitPullStage: commit, paint,
       applyHarmonyPullFrame: (distance: number) => paint(`translateY(${distance}px)`),
     });
+    const url = "/pages/message/chat?convId=42&pullEntry=1";
+    if (platform === "APP-HARMONY") {
+      stage.pullChatActive.value = true;
+      stage.releasePausedPullChat();
+      expect(stage.pullChatPrepared.value).toBe(true);
+      stage.pullChatActive.value = false;
+      stage.releasePausedPullChat();
+      expect(stage.pullChatPrepared.value).toBe(true);
+
+      // The backend target may arrive while the list is already following a pull.
+      stage.start(false);
+      stage.move(210);
+      stage.preparePullChat(url);
+      stage.end(210, 0);
+      expect(mount).not.toHaveBeenCalled();
+      expect(commit).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(200);
+      expect(mount).toHaveBeenCalledOnce();
+      const generation = stage.pullChatKey.value;
+      stage.pullChatRef.value = { $callMethod: call };
+      flush();
+
+      // The first entry waits for visible data. An obsolete generation cannot open it.
+      stage.start();
+      stage.move(distance);
+      stage.end(distance, velocity);
+      expect(previewUrl.value).toBe(url);
+      expect(commit).not.toHaveBeenCalled();
+      stage.settled(generation - 1);
+      expect(commit).not.toHaveBeenCalled();
+      stage.settled(generation);
+      stage.settled(generation);
+      expect(commit).toHaveBeenCalledOnce();
+      expect(previewUrl.value).toBe("");
+
+      // Closing after deep pagination leaves the same populated chat behind the list.
+      stage.reset(false);
+      stage.releasePausedPullChat();
+      stage.preparePullChat(url);
+      stage.start();
+      stage.move(distance);
+      expect(previewUrl.value).toBe("");
+      expect(stage.pullChatKey.value).toBe(generation);
+      stage.end(distance, velocity);
+      expect(mount).toHaveBeenCalledOnce();
+      expect(commit).toHaveBeenCalledTimes(2);
+      expect(call.mock.calls.filter(([method]) => method === "initFromOptions")).toHaveLength(1);
+      expect(blocked.value).toBe(true);
+      return;
+    }
     stage.pullChatActive.value = true;
     stage.releasePausedPullChat();
     expect(stage.pullChatPrepared.value).toBe(true);
     stage.pullChatActive.value = false;
     stage.releasePausedPullChat();
-    const url = "/pages/message/chat?convId=42&pullEntry=1";
-    if (platform === "APP-HARMONY") {
-      stage.start(false);
-      stage.move(210);
-      expect(paint).toHaveBeenLastCalledWith("translateY(210px)");
-      stage.preparePullChat(url);
-      stage.end(210, 0);
-      vi.advanceTimersByTime(200);
-      expect(mount).not.toHaveBeenCalled();
-      expect(commit).not.toHaveBeenCalled();
-      paint.mockClear();
-    }
-    if (platform !== "APP-HARMONY") stage.preparePullChat(url);
+    stage.preparePullChat(url);
     expect(stage.pullChatPrepared.value).toBe(false);
     stage.start();
     stage.move(70);
@@ -390,8 +429,7 @@ it.each([
     stage.start();
     for (const dy of [45, distance]) {
       stage.move(dy);
-      if (platform === "APP-HARMONY") expect(paint).toHaveBeenLastCalledWith(`translateY(${dy}px)`);
-      else expect(fallback.value).toContain(`translateY(${dy}px)`);
+      expect(fallback.value).toContain(`translateY(${dy}px)`);
     }
     expect(mount).not.toHaveBeenCalled();
     currentShell.value = shellNode;
@@ -403,15 +441,6 @@ it.each([
     stage.pullChatRef.value = { $callMethod: call };
     vi.advanceTimersByTime(16);
     expect(call.mock.calls.map(([method]) => method)).toEqual(["initFromOptions", "onPageReady", "onPageShow"]);
-    if (platform === "APP-HARMONY") {
-      expect(previewUrl.value).toBe(replacementUrl);
-      expect(commit).not.toHaveBeenCalled();
-      stage.settled(stage.pullChatKey.value - 1);
-      expect(commit).not.toHaveBeenCalled();
-      stage.settled(stage.pullChatKey.value);
-      stage.settled(stage.pullChatKey.value);
-      expect(previewUrl.value).toBe("");
-    }
     expect(commit).toHaveBeenCalledOnce();
     expect(blocked.value).toBe(true);
   },

@@ -71,7 +71,8 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("keeps the video cover separa
   const api = h.open();
   const url = "/api/f/s3/b/video.mp4?ak=old";
   const video = await api.resolveLocalMediaFile(url, "video", "g", async () => "/tmp/source");
-  const cover = await api.resolveLocalMediaFile(url, "video", "g", async () => "/tmp/cover.jpg", "video-cover-v1");
+  const coverVariant = platform === "APP-HARMONY" ? "video-cover-v2" : "video-cover-v1";
+  const cover = await api.resolveLocalMediaFile(url, "video", "g", async () => "/tmp/cover.jpg", coverVariant);
   expect(video).not.toBe(cover);
   expect(cover).toMatch(/\.jpg$/);
   api.rememberLocalVideoAspect(url, "g", video, 16 / 9);
@@ -84,13 +85,13 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("keeps the video cover separa
   // The aspect must survive process restart even without another cache write.
   const restarted = h.open();
   expect(await restarted.lookupLocalMediaFile("/api/f/s3/b/video.mp4?ak=new", "video", "g")).toBe(video);
-  expect(await restarted.lookupLocalMediaFile("/api/f/s3/b/video.mp4?ak=new", "video", "g", "video-cover-v1")).toBe(cover);
-  expect(await restarted.lookupLocalMediaFile("/api/f/s3/b/video.mp4?sk=unknown", "video", "g", "video-cover-v1")).toBe("");
+  expect(await restarted.lookupLocalMediaFile("/api/f/s3/b/video.mp4?ak=new", "video", "g", coverVariant)).toBe(cover);
+  expect(await restarted.lookupLocalMediaFile("/api/f/s3/b/video.mp4?sk=unknown", "video", "g", coverVariant)).toBe("");
   expect(restarted.peekLocalVideoAspect(url, "g")).toBe(9 / 16);
-  restarted.invalidateLocalMediaFile(url, "video-cover-v1");
+  restarted.invalidateLocalMediaFile(url, coverVariant);
   expect(restarted.peekLocalVideoAspect(url, "g")).toBe(0);
   expect(await restarted.lookupLocalMediaFile(url, "video", "g")).toBe(video);
-  expect(await restarted.lookupLocalMediaFile(url, "video", "g", "video-cover-v1")).toBe("");
+  expect(await restarted.lookupLocalMediaFile(url, "video", "g", coverVariant)).toBe("");
 });
 
 function latestEntries(storage: Map<string, string>, dir: string) {

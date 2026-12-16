@@ -101,9 +101,35 @@ function materializeToCache(uri: string, isVideo: boolean, index: number): strin
  * 若不主动取帧，聊天输入框暂存区只能显示灰底和播放按钮。失败返回空串，保持视频本身
  * 仍可预览、上传，不让缩略图失败影响用户选择结果。
  */
-function fetchVideoFirstFrame(generator: media.AVImageGenerator): Promise<image.PixelMap> {
-  const params: media.PixelMapParams = { width: 280, height: -1 };
-  return new Promise<image.PixelMap>((resolve, reject) => {
+async function legacyVideoPosterSize(videoPath: string): Promise<media.PixelMapParams> {
+  // AVImageGenerator owns its fd. Metadata extraction must use a different fd.
+  const source = fs.openSync(videoPath, fs.OpenMode.READ_ONLY);
+  let extractor: media.AVMetadataExtractor | null = null;
+  try {
+    extractor = await media.createAVMetadataExtractor();
+    extractor.fdSrc = { fd: source.fd };
+    const metadata = await extractor.fetchMetadata();
+    let width = metadata.videoWidth != null ? parseInt(metadata.videoWidth!) : 0;
+    let height = metadata.videoHeight != null ? parseInt(metadata.videoHeight!) : 0;
+    const rotation = metadata.videoOrientation != null ? parseInt(metadata.videoOrientation!) : 0;
+    if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) throw new Error("video dimensions unavailable");
+    if (Math.abs(rotation) % 180 == 90) { const previous = width; width = height; height = previous; }
+    const scale = Math.min(1, 280 / Math.max(width, height));
+    return { width: Math.max(1, Math.floor(width * scale)), height: Math.max(1, Math.floor(height * scale)) } as media.PixelMapParams;
+  } finally {
+    if (extractor != null) { try { await extractor.release(); } catch (_error) {} }
+    fs.closeSync(source);
+  }
+}
+
+async function fetchVideoFirstFrame(generator: media.AVImageGenerator, videoPath: string): Promise<image.PixelMap> {
+  try {
+    // API 20 preserves the displayed aspect and honours video rotation; 0 makes height proportional.
+    const outputSize: media.OutputSize = { width: 280, height: 0 };
+    return await generator.fetchScaledFrameByTime(0, media.AVImageQueryOptions.AV_IMAGE_QUERY_NEXT_SYNC, outputSize);
+  } catch (_error) { /* Older systems use explicitly proportional frame dimensions below. */ }
+  const params = await legacyVideoPosterSize(videoPath);
+  return await new Promise<image.PixelMap>((resolve, reject) => {
     // UTS 对 fetchFrameByTime 的 Promise / callback 重载会推成 void & Promise<PixelMap>，
     // 必须显式传 PixelMapParams 并走四参数 callback 重载。
     generator.fetchFrameByTime(
@@ -136,7 +162,7 @@ async function createVideoPoster(videoPath: string, index: number): Promise<stri
         // file://media URI 时也不额外依赖 statSync 对媒体库 URI 的支持。
         generator.fdSrc = { fd: source.fd };
         stage = "fetch-frame";
-        const pixelMap: image.PixelMap = await fetchVideoFirstFrame(generator);
+        const pixelMap: image.PixelMap = await fetchVideoFirstFrame(generator, videoPath);
         try {
           stage = "create-packer";
           const packer = image.createImagePacker();
@@ -145,7 +171,7 @@ async function createVideoPoster(videoPath: string, index: number): Promise<stri
             stage = "pack-jpeg";
             const buffer = await packer.packToData(pixelMap, packOption);
             const cacheDir = UTSHarmony.getUIAbilityContext().cacheDir;
-            const posterPath = `${cacheDir}/album_video_poster_${Date.now()}_${index}.jpg`;
+            const posterPath = `${cacheDir}/album_video_poster_v2_${Date.now()}_${index}.jpg`;
             stage = "write-jpeg";
             const output = fs.openSync(posterPath, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
             try {

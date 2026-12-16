@@ -23,7 +23,7 @@ it.each(["APP-HARMONY", "APP-ANDROID", "APP-IOS"])("shares completed media acros
     uni: { env: { USER_DATA_PATH: "/data" }, getFileSystemManager: () => fs },
     getApiBaseUrl: () => "https://app.test", getImSessionStamp: () => account,
     getCachedMyInfo: () => ({ userId: account }), recordDiagnosticMeasurements: vi.fn(),
-    LocalMediaEntry, LocalMediaIndex, localMediaResourceKey, setTimeout: (fn: () => void, ms: number) => ms === 100 ? setTimeout(fn, ms) : 1,
+    LocalMediaEntry, LocalMediaIndex, localMediaResourceKey, setTimeout: (fn: () => void, ms: number) => ms <= 300 ? setTimeout(fn, ms) : 1,
     LocalMediaGroup, LocalMediaSummary, mediaEntryUses, mediaUseMatches, summarizeLocalMedia,
   }, platform);
   const fetch = vi.fn(async () => "/tmp/image.jpg");
@@ -128,7 +128,7 @@ function recoveryHarness(initialIndex: string | null, initialFiles: Record<strin
   const open = () => loadUtsClass("utils/im/localMediaCache.uts", `({
     readLocalAvatarPaths: typeof readLocalAvatarPaths == 'function' ? readLocalAvatarPaths : null,
     recentChatImageRequests: typeof recentChatImageRequests == 'function' ? recentChatImageRequests : null,
-    resolveLocalMediaFile, peekLocalChatImage, peekVerifiedLocalChatImage, peekLocalVideoAspect, rememberLocalVideoAspect, lookupLocalMediaFile, invalidateLocalMediaFile, getLocalMediaSummary, clearLocalMedia
+    resolveLocalMediaFile, peekLocalChatImage, peekVerifiedLocalChatImage, peekLocalVideoAspect, rememberLocalVideoAspect, lookupLocalMediaFile, invalidateLocalMediaFile, getLocalMediaSummary, clearLocalMedia, noteLocalMediaScroll
   })`, {
     uni: { env: { USER_DATA_PATH: "/data" }, getFileSystemManager: () => fs,
       getStorageSync: key => settings.get(key), setStorageSync: (key, value) => settings.set(key, value),
@@ -136,11 +136,32 @@ function recoveryHarness(initialIndex: string | null, initialFiles: Record<strin
     getAuthSessionIdentity: () => identity.session,
     getApiBaseUrl: () => identity.origin, getImSessionStamp: getSessionStamp,
     getCachedMyInfo: () => identity.user ? { userId: identity.user } : null, recordDiagnosticMeasurements: vi.fn(),
-    LocalMediaEntry: EntryClass, LocalMediaIndex, localMediaResourceKey, setTimeout: (fn: () => void, ms: number) => ms === 100 ? setTimeout(fn, ms) : 1,
+    LocalMediaEntry: EntryClass, LocalMediaIndex, localMediaResourceKey, setTimeout: (fn: () => void, ms: number) => ms <= 300 ? setTimeout(fn, ms) : 1,
     LocalMediaGroup, LocalMediaSummary, mediaEntryUses, mediaUseMatches, summarizeLocalMedia,
   }, platform);
   return { dir, indexPath, files, storage, fs, open, settings, identity };
 }
+
+it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("waits until scrolling stops before committing avatar writes on %s", async platform => {
+  vi.useFakeTimers();
+  try {
+    const h = recoveryHarness(null, {}, () => "session", LocalMediaEntry, platform);
+    const api = h.open();
+    api.getLocalMediaSummary();
+    const write = vi.spyOn(h.fs, "writeFileSync");
+    api.noteLocalMediaScroll();
+    const pending = api.resolveLocalMediaFile("/api/f/s3/a.jpg?w=192", "avatar", "g", async () => "/tmp/source");
+    for (let i = 0; i < 12; i++) await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(100);
+    expect(write).not.toHaveBeenCalled();
+    api.noteLocalMediaScroll();
+    await vi.advanceTimersByTimeAsync(299);
+    expect(write).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(await pending).toContain("nuwax-cache-v1-");
+    expect(write.mock.calls.filter(([path]) => path.includes("index-v2-")).length).toBe(1);
+  } finally { vi.useRealTimers(); }
+});
 
 it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("commits concurrent avatars together without exposing uncommitted files on %s", async platform => {
   const h = recoveryHarness(null, {}, () => "session", LocalMediaEntry, platform);

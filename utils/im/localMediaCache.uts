@@ -31,6 +31,8 @@ const pendingAvatarPaths = new Set<string>();
 let batchedIndexTimer = 0;
 let batchedIndexWaiters: ((ok: boolean) => void)[] = [];
 let batchedIndexGuards: (() => void)[] = [];
+let lastMediaScrollAt = 0;
+const MEDIA_SCROLL_IDLE_MS = 300;
 let index = new LocalMediaIndex();
 // Unindexed legacy files cannot safely be identified as disposable. Count them instead.
 let unindexedEntries = 0;
@@ -297,25 +299,34 @@ function saveIndex(refreshAvatars: boolean = false, includePendingAvatars: boole
   } catch (_error) { indexWritable = false; return false; }
 }
 
+/** Keep synchronous index work out of an actively scrolling list. */
+export function noteLocalMediaScroll(): void { lastMediaScrollAt = Date.now(); }
+
+function flushBatchedIndex(): void {
+  batchedIndexTimer = 0;
+  const remaining = MEDIA_SCROLL_IDLE_MS - (Date.now() - lastMediaScrollAt);
+  if (remaining > 0) {
+    batchedIndexTimer = setTimeout((): void => { flushBatchedIndex(); }, remaining);
+    return;
+  }
+  const waiters = batchedIndexWaiters;
+  const guards = batchedIndexGuards;
+  batchedIndexWaiters = [];
+  batchedIndexGuards = [];
+  let ok = false;
+  try {
+    for (let i = 0; i < guards.length; i++) guards[i]();
+    ok = saveIndex(true, true);
+  } catch (_error) { /* All waiters must finish even when a guard fails. */ }
+  for (let i = 0; i < waiters.length; i++) waiters[i](ok);
+}
+
 /** Coalesce avatar writes and new conversation references into one durable snapshot. */
 function commitIndexSoon(guard: () => void): Promise<boolean> {
   return new Promise<boolean>((resolve) => {
     batchedIndexWaiters.push(resolve);
     batchedIndexGuards.push(guard);
-    if (batchedIndexTimer != 0) return;
-    batchedIndexTimer = setTimeout((): void => {
-      batchedIndexTimer = 0;
-      const waiters = batchedIndexWaiters;
-      const guards = batchedIndexGuards;
-      batchedIndexWaiters = [];
-      batchedIndexGuards = [];
-      let ok = false;
-      try {
-        for (let i = 0; i < guards.length; i++) guards[i]();
-        ok = saveIndex(true, true);
-      } catch (_error) { /* All waiters must finish even when a guard fails. */ }
-      for (let i = 0; i < waiters.length; i++) waiters[i](ok);
-    }, 100);
+    if (batchedIndexTimer == 0) batchedIndexTimer = setTimeout((): void => { flushBatchedIndex(); }, 100);
   });
 }
 

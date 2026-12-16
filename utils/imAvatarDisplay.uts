@@ -1,6 +1,12 @@
-import { resolveDisplayImageUrl } from "@/utils/remoteSvgImage";
+import { isRemoteSvgUrl, resolveDisplayImageUrl } from "@/utils/remoteSvgImage";
 import { getImSessionStamp } from "@/utils/im/imSessionScope";
 import { isAuthProtectedFileUrl, resolveAuthProtectedFileFetchUrl } from "@/utils/authProtectedFileUrl";
+// #ifdef APP
+import { IMAGE_AVATAR_WIDTH, imageWidthVariant } from "@/utils/im/imageWidthVariant";
+import { localMediaResourceKey } from "@/utils/im/localMediaIndex";
+import { getLocalMediaCacheRevision } from "@/utils/im/localMediaCache";
+import { getApiBaseUrl } from "@/constants/config";
+// #endif
 
 export function resolveImAvatarReference(url: string): string {
   if (url.startsWith("/api/user/avatar/") || url.startsWith("/api/f/")) return resolveAuthProtectedFileFetchUrl(url);
@@ -45,34 +51,56 @@ export function resolveImAvatarReference(url: string): string {
  * ★行原始地址留 avatarRaw 字段：跳转带参等数据用途取它，勿把 blob:/data:地址带给别的页面。
  */
 
-/** 原始地址 → 已解析展示地址（键含展示尺寸：App 端 SVG data URL 按尺寸出图，跨页尺寸不同不可混用） */
+/** 位图按统一的头像资源键共享，SVG 按页面尺寸保留独立渲染结果。 */
 const resolvedCache = new Map<string, string>();
-/** 已发起过解析的键（size|url；含失败回退：不重试，负缓存语义）。★键必须含尺寸：
- *  同 URL 跨页 sizeRpx 不同（群成员页 72 / 用户信息页 160 / 搜索 96）须各自解析——
- *  旧按 URL 记会短路掉第二个尺寸（首帧藏图后永不写回＝字母兜底钉死）。 */
+/** 已发起过解析的键（含失败回退，避免持续重试）。 */
 const attemptedUrls = new Set<string>();
-/** 在途去重：同「尺寸|地址」并发触发共享同一次解析 */
+/** 相同资源在途去重。 */
 const pendingUrls = new Map<string, Promise<string>>();
 const AVATAR_CACHE_LIMIT = 256;
+const AVATAR_FALLBACK = "__nuwax_avatar_unresolved__";
 let cacheSession = "";
+let cacheGeneration = 0;
+// #ifdef APP
+let cacheRevision = -1;
+// #endif
 
-function prepareCache(): void {
+function avatarCacheKey(url: string, sizeRpx: number): string {
+  // #ifdef APP
+  if (!isRemoteSvgUrl(url)) {
+    const resource = localMediaResourceKey(imageWidthVariant(url, IMAGE_AVATAR_WIDTH), getApiBaseUrl());
+    return `avatar|${resource.length > 0 ? resource : url}`;
+  }
+  // #endif
+  return `${sizeRpx}|${url}`;
+}
+
+function prepareCache(enforceLimit: boolean): void {
   const stamp = getImSessionStamp();
-  if (stamp != cacheSession || resolvedCache.size >= AVATAR_CACHE_LIMIT ||
-      attemptedUrls.size >= AVATAR_CACHE_LIMIT) {
+  let reset = stamp != cacheSession || (enforceLimit &&
+      (resolvedCache.size >= AVATAR_CACHE_LIMIT || attemptedUrls.size >= AVATAR_CACHE_LIMIT));
+  // #ifdef APP
+  const revision = getLocalMediaCacheRevision();
+  if (revision != cacheRevision) reset = true;
+  cacheRevision = revision;
+  // #endif
+  if (reset) {
     resolvedCache.clear();
     attemptedUrls.clear();
+    pendingUrls.clear();
+    cacheGeneration++;
     cacheSession = stamp;
   }
 }
 
-/** 同步取展示地址（sizeRpx 须与 resolveImAvatarDisplay 一致，缓存键含尺寸）：
+/** 同步取展示地址（SVG 的 sizeRpx 须与 resolveImAvatarDisplay 一致）：
  * 缓存命中返回已解析地址；H5 / 鸿蒙上未解析的受保护地址返回空（先藏图，与消息列表
  * 一致——H5 裸 <img> 请求必被 ORB 拦；鸿蒙 ArkUI 直连无 Cookie 必 imageObject
  * Create fail；都会触发 @error 标死字母兜底）；其余原样返回。 */
 export function imAvatarDisplayUrl(url: string, sizeRpx: number): string {
   if (url.length == 0) return url;
-  const hit = resolvedCache.get(`${sizeRpx}|${url}`);
+  prepareCache(false);
+  const hit = resolvedCache.get(avatarCacheKey(url, sizeRpx));
   if (hit != null) return hit;
   // #ifdef H5 || WEB || APP-HARMONY
   if (isAuthProtectedFileUrl(url)) return "";
@@ -90,31 +118,42 @@ export function imAvatarDisplayUrl(url: string, sizeRpx: number): string {
 export function resolveImAvatarDisplay(url: string, sizeRpx: number): Promise<string> {
   // #ifdef H5 || WEB || APP-ANDROID || APP-IOS || APP-HARMONY
   if (url.length == 0) return Promise.resolve(url);
+  let requestUrl = url;
+  // #ifdef APP
+  if (!isRemoteSvgUrl(url)) requestUrl = imageWidthVariant(url, IMAGE_AVATAR_WIDTH);
+  // #endif
   // #ifdef APP-HARMONY
   // 鸿蒙只解析受保护地址：普通直链位图/远程 svg 直连可用（ArkUI 正确缩放远程
   // .svg），零请求透传不额外下载。
-  if (isAuthProtectedFileUrl(url) != true) return Promise.resolve(url);
+  if (isAuthProtectedFileUrl(url) != true &&
+      !localMediaResourceKey(requestUrl, getApiBaseUrl()).startsWith("/api/user/avatar/")) return Promise.resolve(url);
   // #endif
-  prepareCache();
-  const key = `${sizeRpx}|${url}`;
+  prepareCache(true);
+  const key = avatarCacheKey(url, sizeRpx);
   const hit = resolvedCache.get(key);
   if (hit != null) return Promise.resolve(hit);
-  if (attemptedUrls.has(key)) return Promise.resolve(url);
   const pending = pendingUrls.get(key);
-  if (pending != null) return pending;
+  if (pending != null) return pending.then((resolved: string): string => resolved == AVATAR_FALLBACK ? url : resolved);
+  if (attemptedUrls.has(key)) return Promise.resolve(url);
   attemptedUrls.add(key);
-  const task = resolveDisplayImageUrl(url, sizeRpx, sizeRpx, "avatar")
+  const generation = cacheGeneration;
+  const task = resolveDisplayImageUrl(requestUrl, sizeRpx, sizeRpx, "avatar")
     .then((resolved: string): string => {
-      if (resolved != url) resolvedCache.set(key, resolved);
-      return resolved;
+      prepareCache(false);
+      if (generation != cacheGeneration || cacheSession != getImSessionStamp()) return "";
+      if (resolved != requestUrl) resolvedCache.set(key, resolved);
+      return resolved == requestUrl ? AVATAR_FALLBACK : resolved;
     })
-    .catch((_e: any | null): string => url);
+    .catch((_e: any | null): string => {
+      prepareCache(false);
+      return generation == cacheGeneration && cacheSession == getImSessionStamp() ? AVATAR_FALLBACK : "";
+    });
   pendingUrls.set(key, task);
   // task 已被 catch 兜底不会 reject；结算后清在途登记，防 map 无谓增长
   task.then((): void => {
-    pendingUrls.delete(key);
+    if (pendingUrls.get(key) == task) pendingUrls.delete(key);
   });
-  return task;
+  return task.then((resolved: string): string => resolved == AVATAR_FALLBACK ? url : resolved);
   // #endif
   // #ifndef H5 || WEB || APP-ANDROID || APP-IOS || APP-HARMONY
   return Promise.resolve(url);

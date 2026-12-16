@@ -139,3 +139,89 @@ describe("消息列表收到新消息时的行未读更新", () => {
     expect(fresh.conversations.value[0].unreadCount).toBe(1);
   });
 });
+
+describe("角标与列表未读对账 / 隐藏期联系人更新欠账", () => {
+  function loadBadgeReconcile(options: { badge: number; rows: any[]; loaded?: boolean }) {
+    const code = transformSync(
+      `${extractFn("badgeUnreadMissingInList")}\n${extractFn("reconcileListUnreadWithBadge")}\n` +
+      "return { badgeUnreadMissingInList, reconcileListUnreadWithBadge };",
+      { loader: "ts" },
+    ).code;
+    const scheduleConvRefresh = vi.fn();
+    const api = new Function(
+      "conversations", "imUnreadCount", "convLoaded", "messagePageDisposed",
+      "messagePageVisible", "isAppInBackground", "scheduleConvRefresh",
+      code,
+    )(
+      { value: options.rows },
+      { value: options.badge },
+      { value: options.loaded !== false },
+      false,
+      { value: true },
+      () => false,
+      scheduleConvRefresh,
+    );
+    return { ...api, scheduleConvRefresh };
+  }
+
+  it("角标 > 0 但已加载列表没有未免打扰未读时触发静默刷新", () => {
+    const h = loadBadgeReconcile({ badge: 1, rows: [
+      { convId: "c1", unreadCount: 0, dnd: false },
+      { convId: "c2", unreadCount: 2, dnd: true },
+    ] });
+    expect(h.badgeUnreadMissingInList()).toBe(true);
+    h.reconcileListUnreadWithBadge();
+    expect(h.scheduleConvRefresh).toHaveBeenCalledTimes(1);
+  });
+
+  it("列表已有未免打扰未读或角标为 0 时不刷", () => {
+    const hasUnread = loadBadgeReconcile({ badge: 1, rows: [{ convId: "c1", unreadCount: 1, dnd: false }] });
+    expect(hasUnread.badgeUnreadMissingInList()).toBe(false);
+    const noBadge = loadBadgeReconcile({ badge: 0, rows: [] });
+    expect(noBadge.badgeUnreadMissingInList()).toBe(false);
+    const notLoaded = loadBadgeReconcile({ badge: 1, rows: [], loaded: false });
+    expect(notLoaded.badgeUnreadMissingInList()).toBe(false);
+  });
+
+  it("隐藏/后台不触发对账刷新", () => {
+    const code = transformSync(
+      `${extractFn("badgeUnreadMissingInList")}\n${extractFn("reconcileListUnreadWithBadge")}\n` +
+      "return reconcileListUnreadWithBadge;",
+      { loader: "ts" },
+    ).code;
+    const scheduleConvRefresh = vi.fn();
+    const run = new Function(
+      "conversations", "imUnreadCount", "convLoaded", "messagePageDisposed",
+      "messagePageVisible", "isAppInBackground", "scheduleConvRefresh",
+      code,
+    )(
+      { value: [] }, { value: 1 }, { value: true }, false,
+      { value: false }, () => false, scheduleConvRefresh,
+    );
+    run();
+    expect(scheduleConvRefresh).not.toHaveBeenCalled();
+  });
+
+  it("CONTACT_UPDATE 在页面隐藏时记 convRefreshOwed（而非直接丢弃）", () => {
+    const code = transformSync(
+      `${extractFn("handleImContactUpdated")}\nreturn handleImContactUpdated;`,
+      { loader: "ts" },
+    ).code;
+    const scheduleConvRefresh = vi.fn();
+    const loadConversations = vi.fn();
+    const loadContactNames = vi.fn();
+    const visible = { value: false };
+    const fn = new Function(
+      "messagePageVisible", "isAppInBackground", "scheduleConvRefresh",
+      "loadConversations", "loadContactNames",
+      code,
+    )(visible, () => false, scheduleConvRefresh, loadConversations, loadContactNames);
+    fn({});
+    expect(scheduleConvRefresh).toHaveBeenCalledTimes(1);
+    expect(loadConversations).not.toHaveBeenCalled();
+    visible.value = true;
+    fn({});
+    expect(loadConversations).toHaveBeenCalledTimes(1);
+    expect(loadContactNames).toHaveBeenCalledWith(true);
+  });
+});

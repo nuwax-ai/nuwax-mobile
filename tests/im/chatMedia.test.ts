@@ -15,6 +15,57 @@ function loadUtsClass(path: string, name: string, scope: Record<string, unknown>
   }, platform);
 }
 
+it.each(["APP-HARMONY", "APP-ANDROID", "APP-IOS"])("keeps sent local previews when remote resolution returns no address on %s", async (platform) => {
+  const ref = <T>(value: T) => ({ value });
+  const Media = loadUtsClass("pages/message/components/chat-view-runtime/chat-media.uts", "ChatMedia", {
+    ref, ChatAudioPlayback: class {}, chatVideoFullscreen: ref(false), createImWorkSampler: () => () => {},
+    ChatThumbnailCache, IMAGE_CHAT_WIDTH, IMAGE_AVATAR_WIDTH,
+  }, platform);
+  const media = new Media({ session: { isChatCurrent: () => true }, timeline: { historyDiagnostics: { listInstance: "test" } } });
+  vi.spyOn(media, "scheduleChatMediaRefresh").mockImplementation(() => {});
+  vi.spyOn(media, "resolveChatImage").mockResolvedValue("");
+  const attachment = Object.assign(new ImMsgAtt(), { url: "/local/attachment.jpg" });
+  const row = Object.assign(new ImMsgRow(), { imageUrl: "/local/main.jpg", imageAtts: [attachment] });
+  media.resolveSentImageRemote(row, row.imageUrl, "/api/f/main.jpg", Promise.resolve(""));
+  media.resolveSentAttRemote(row, 0, attachment.url, "/api/f/attachment.jpg");
+  await Promise.resolve();
+  expect(row.imageUrl).toBe("/local/main.jpg");
+  expect(attachment.url).toBe("/local/attachment.jpg");
+  expect(media.scheduleChatMediaRefresh).not.toHaveBeenCalled();
+
+  media.resolveSentImageRemote(row, row.imageUrl, "/api/f/main.jpg", Promise.resolve("/cache/main.jpg"));
+  await Promise.resolve();
+  expect(row.imageUrl).toBe("/cache/main.jpg");
+});
+
+it.each([true, false])("prepares a sent Harmony preview locally with remote fallback (local usable: %s)", async (localUsable) => {
+  const ref = <T>(value: T) => ({ value });
+  const original = "/api/f/s3/b/qr.png";
+  const local = "/tmp/qr.png";
+  const row = Object.assign(new ImMsgRow(), { msgId: "sent", local: true, imageUrl: local });
+  const Media = loadUtsClass("pages/message/components/chat-view-runtime/chat-media.uts", "ChatMedia", {
+    ref, imageWidthVariant, IMAGE_AVATAR_WIDTH, IMAGE_CHAT_WIDTH, ChatAudioPlayback: class {},
+    chatVideoFullscreen: ref(false), createImWorkSampler: () => () => {}, ChatThumbnailCache,
+  }, "APP-HARMONY");
+  const media = new Media({
+    session: { convId: ref("conv"), isChatCurrent: () => true, isChatActive: () => true },
+    timeline: { messages: ref([row]), chatRowIndices: new Map([["sent", 0]]), chatRenderWindow: ref({ start: 0, end: 1 }),
+      chatRowBindingOf: () => 1, chatScrolling: ref(false), historyDiagnostics: { listInstance: "test" } },
+  });
+  media.chatMediaOrigins.set(local, original);
+  vi.spyOn(media, "scheduleChatMediaRefresh").mockImplementation(() => {});
+  const remote = vi.spyOn(media, "resolveChatImage").mockResolvedValue("/tmp/remote.jpg");
+  const thumbnail = vi.spyOn(media, "resolveChatThumbnail").mockImplementation(async (_url: string, _edge: number, _retry: number, source: () => Promise<string>) => {
+    const path = await source();
+    return path === local && !localUsable ? "" : `${path}.thumb`;
+  });
+  await media.prepareChatRowImage(row, null, media.chatWindowMediaEpoch, 1, false);
+  expect(row.imageThumbnailUrl).toBe(localUsable ? `${local}.thumb` : "/tmp/remote.jpg.thumb");
+  expect(remote).toHaveBeenCalledTimes(localUsable ? 0 : 1);
+  if (!localUsable) expect(remote).toHaveBeenCalledWith(`${original}?w=448`, 300, true);
+  expect(thumbnail).toHaveBeenCalledTimes(localUsable ? 1 : 2);
+});
+
 it("notifies reused Android image rows after their load callbacks", () => {
   vi.useFakeTimers();
   try {

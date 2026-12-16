@@ -34,7 +34,7 @@ it("投票至少两个不同的非空选项，并校验可选链接", () => {
 
 it("每次打开表单独立初始化，主题长度和必填项遵循各自字段", () => {
   const vote = imCreationFields("vote");
-  expect(vote[0]).toMatchObject({ key: "title", required: true, multiline: true, maxLength: 255 });
+  expect(vote[0]).toMatchObject({ key: "title", required: true, multiline: true, maxLength: 250 });
   vote[0].value = "已填写";
   expect(imCreationFields("vote")[0].value).toBe("");
   expect(imCreationFields("lightApp").filter((field) => field.required).map((field) => field.key))

@@ -25,7 +25,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 PREPARE = ROOT / 'scripts/voice-note/prepare-live-activity-cloud.py'
 HX_CLI = Path(os.environ.get('HX_CLI') or '/Applications/HBuilderX.app/Contents/MacOS/cli')
-SIGNING_HOME = Path(os.environ.get('NUWAX_SIGNING_HOME') or Path.home() / 'workspace/nuwax-signing')
+SIGNING_HOME = Path(os.environ.get('NUWAX_SIGNING_HOME') or (ROOT / '.local-signing' if (ROOT / '.local-signing').is_dir() else Path.home() / 'workspace/nuwax-signing'))
 DEFAULT_CERT = SIGNING_HOME / 'ios-app' / 'DistributionCer.p12'
 DEFAULT_PROFILE = SIGNING_HOME / 'ios-app' / 'NuwaxAppProfileDistribution.mobileprovision'
 BUNDLE_ID = 'com.nuwax.app'

@@ -72,7 +72,7 @@ const OFFLINE_PAGES = {
 // tabBar」的离线清单，表现为白屏或底栏消失。临时工程既隔离 watcher，也天然避免
 // 已安装离线包被递归复制进 Web 产物。
 const buildRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'nuwax-offline-h5-'));
-const excludedTopLevel = new Set(['.git', 'node_modules', 'unpackage', 'dist', 'out', '.diag']);
+const excludedTopLevel = new Set(['.git', 'node_modules', 'unpackage', 'dist', 'out', '.diag', '.local-signing']);
 
 function copyProjectInput() {
   for (const name of fs.readdirSync(root)) {
@@ -83,7 +83,7 @@ function copyProjectInput() {
       recursive: true,
       filter: (entry) => {
         const relative = path.relative(root, entry).split(path.sep).join('/');
-        return relative !== 'static/app/offline-h5' && !relative.startsWith('static/app/offline-h5/');
+        return relative !== 'scripts/local-secrets.env' && relative !== 'static/app/offline-h5' && !relative.startsWith('static/app/offline-h5/');
       },
     });
   }

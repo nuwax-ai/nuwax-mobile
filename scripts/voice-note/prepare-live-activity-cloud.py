@@ -34,6 +34,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -52,7 +53,7 @@ RELEASE_APPEX_CANDIDATES = [
     ROOT / 'out/ios-host-production-derived/Build/Products/Release-iphoneos/UniAppX.app/PlugIns' / APPEX_NAME,
     ROOT / 'out/ios-host-derived/Build/Products/Release-iphoneos/UniAppX.app/PlugIns' / APPEX_NAME,
 ]
-SIGNING_HOME = Path(os.environ.get('NUWAX_SIGNING_HOME') or Path.home() / 'workspace/nuwax-signing')
+SIGNING_HOME = Path(os.environ.get('NUWAX_SIGNING_HOME') or (ROOT / '.local-signing' if (ROOT / '.local-signing').is_dir() else Path.home() / 'workspace/nuwax-signing'))
 
 
 def fail(message):
@@ -277,13 +278,13 @@ def detect_profile_mode(path):
 
 
 def resolve_profile(distribution):
-    """优先项目 nativeResources/ios，找不到再回退签名目录。"""
+    """优先签名目录中按类型命名的材料，兼容旧的项目内位置。"""
     mode = 'dist' if distribution else 'dev'
     mode_name = DIST_PROFILE_NAME if distribution else DEV_PROFILE_NAME
     candidates = [
+        SIGNING_HOME / 'ios-app' / mode_name,
         PROJECT_PROFILE_DIR / mode_name,
         PROJECT_PROFILE_DIR / STAGED_PROFILE_NAME,
-        SIGNING_HOME / 'ios-app' / mode_name,
     ]
     for candidate in candidates:
         if candidate == PROJECT_PROFILE_DIR / STAGED_PROFILE_NAME:
@@ -336,6 +337,28 @@ def run_build_command(command, what):
         fail('%s失败（exit=%s）。' % (what, result.returncode))
 
 
+def install_build_profile(profile, profile_uuid, directory=None):
+    """Make the selected profile visible to Xcode without replacing existing files."""
+    try:
+        canonical_uuid = str(uuid.UUID(profile_uuid))
+    except (ValueError, AttributeError):
+        fail('描述文件 UUID 无效：%s' % profile_uuid)
+    directory = directory or Path.home() / 'Library/Developer/Xcode/UserData/Provisioning Profiles'
+    destination = directory / (canonical_uuid + '.mobileprovision')
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+        contents = Path(profile).read_bytes()
+        try:
+            with destination.open('xb') as output:
+                output.write(contents)
+        except FileExistsError:
+            if destination.read_bytes() != contents:
+                fail('Xcode 中的描述文件与所选文件内容不同，未覆盖：%s' % destination)
+        print('[voice-note] Xcode 描述文件已就绪：%s' % canonical_uuid)
+    except OSError as error:
+        fail('无法安装 Xcode 描述文件：%s（%s）' % (destination, error))
+
+
 def build_widget_appex(distribution, profile):
     """只编译 Live Activity Widget Extension，生成独立的 .appex。
 
@@ -373,6 +396,8 @@ def build_widget_appex(distribution, profile):
     profile_uuid = str(profile_data.get('UUID', '')).strip()
     if not team or not profile_uuid:
         fail('Live Activity 描述文件缺少 TeamIdentifier / UUID：%s' % profile)
+
+    install_build_profile(profile, profile_uuid)
 
     version_name, version_code = manifest_version()
     configuration = 'Release' if distribution else 'Debug'

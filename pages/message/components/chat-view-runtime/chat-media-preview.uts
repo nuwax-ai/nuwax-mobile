@@ -12,8 +12,9 @@ import { openNativeImageViewer } from "@/uni_modules/nuwax-image-viewer";
 import { formatFileSize, isFileCardAtt } from "@/utils/imFileCard";
 // #ifdef APP
 import { lookupLocalMediaFile, resolveLocalMediaFile } from "@/utils/im/localMediaCache";
-// #ifdef APP-HARMONY
-import { peekVerifiedLocalChatImage } from "@/utils/im/localMediaCache";
+// #ifdef APP-HARMONY || APP-IOS
+import { getLocalMediaCacheRevision, peekVerifiedLocalChatImage } from "@/utils/im/localMediaCache";
+import { IMAGE_CHAT_WIDTH, imageWidthVariant } from "@/utils/im/imageWidthVariant";
 // #endif
 import { getImSessionStamp } from "@/utils/im/imSessionScope";
 import { downloadFileInApp, isImFileDownloadedNow } from "@/subpackages/utils/fileTree";
@@ -101,92 +102,158 @@ export class ChatMediaPreview {
     return urls;
   }
 
-  // #ifdef APP-HARMONY
+  // #ifdef APP-HARMONY || APP-IOS
+  readonly harmonyPreviewVisible = ref<boolean>(false);
+  readonly harmonyPreviewBase = ref<string>("");
+  readonly harmonyPreviewUpgrade = ref<string>("");
+  readonly harmonyPreviewIndex = ref<number>(0);
+  readonly harmonyPreviewCount = ref<number>(0);
+  private harmonyPreviewImages: string[] = [];
   private chatPreviewRequest = 0;
-  private chatPreviewLoading = false;
+  private harmonyOriginalReady = false;
+  private harmonyPreviewPaths = new Map<string, string>();
+  private harmonyPreviewPathOrder: string[] = [];
+  private harmonyPreviewScope = "";
 
-  /** Prepare the selected original locally; reuse cached originals or refresh the other protected URLs. */
-  private async openProtectedChatPreview(current: string): Promise<void> {
+  private harmonyMemoryPath(url: string): string {
+    const path = this.harmonyPreviewPaths.get(url) ?? "";
+    if (path.length == 0) return "";
+    try {
+      const stats = uni.getFileSystemManager().statSync(path, false);
+      if (stats.length > 0 && stats[0].stats.size > 0) return path;
+    } catch (_error) { /* A temporary file may have been removed by the OS. */ }
+    this.harmonyPreviewPaths.delete(url);
+    return "";
+  }
+
+  private rememberHarmonyPreviewPath(url: string, path: string): void {
+    if (path.length == 0 || path.startsWith("http:") || path.startsWith("https:") || path.startsWith("blob:")) return;
+    if (!this.harmonyPreviewPaths.has(url)) this.harmonyPreviewPathOrder.push(url);
+    this.harmonyPreviewPaths.set(url, path);
+    while (this.harmonyPreviewPathOrder.length > 100) {
+      const oldest = this.harmonyPreviewPathOrder.shift();
+      if (oldest != null) this.harmonyPreviewPaths.delete(oldest);
+    }
+  }
+
+  /** A single viewer keeps the cached first frame visible while a larger w variant loads. */
+  private openProtectedChatPreview(current: string): void {
+    const collected = this.collectChatPreviewImages();
+    this.harmonyPreviewImages = collected.indexOf(current) >= 0 ? collected : [current];
+    this.harmonyPreviewCount.value = this.harmonyPreviewImages.length;
+    this.harmonyPreviewVisible.value = true;
+    this.showHarmonyPreviewImage(Math.max(0, this.harmonyPreviewImages.indexOf(current)));
+  }
+
+  closeHarmonyPreview(): boolean {
+    if (!this.harmonyPreviewVisible.value) return false;
+    this.chatPreviewRequest++;
+    this.harmonyPreviewVisible.value = false;
+    this.harmonyPreviewBase.value = "";
+    this.harmonyPreviewUpgrade.value = "";
+    this.harmonyPreviewImages = [];
+    return true;
+  }
+
+  showHarmonyPreviewImage(index: number): void {
+    if (!this.harmonyPreviewVisible.value || index < 0 || index >= this.harmonyPreviewImages.length) return;
     const request = ++this.chatPreviewRequest;
+    this.harmonyOriginalReady = false;
     const stamp = getImSessionStamp();
     const conversation = this.view.session.convId.value;
-    const collected = this.collectChatPreviewImages();
-    const images = collected.indexOf(current) >= 0 ? collected : [current];
-    const selected = images.indexOf(current);
-    const urls: string[] = images.slice();
-    // Open immediately when the whole gallery is already available. Keep the
-    // original resources here: the system viewer also owns saving to album.
-    let ready = true;
-    for (let i = 0; i < images.length; i++) {
-      const original = this.view.media.chatMediaOrigins.get(images[i]) ?? images[i];
-      if (isAuthProtectedFileUrl(original)) {
-        const cached = peekVerifiedLocalChatImage(original, conversation);
-        if (cached.length == 0) { ready = false; break; }
-        urls[i] = cached;
-      }
+    const scope = `${stamp}|${conversation}|${getLocalMediaCacheRevision()}`;
+    if (scope != this.harmonyPreviewScope) {
+      this.harmonyPreviewScope = scope;
+      this.harmonyPreviewPaths.clear();
+      this.harmonyPreviewPathOrder = [];
     }
-    if (ready) {
-      if (this.chatPreviewLoading) {
-        uni.hideLoading();
-        this.chatPreviewLoading = false;
-      }
-      previewImageCompat(urls, urls[selected]);
+    const original = this.harmonyPreviewImages[index];
+    const info = uni.getSystemInfoSync();
+    const pixelRatio = info.pixelRatio > 0 ? info.pixelRatio : 1;
+    const windowWidth = info.windowWidth > 0 ? info.windowWidth : 375;
+    // Stable buckets avoid a new cache file for each device's slightly different width.
+    const width = Math.min(2048, Math.max(896, Math.ceil(windowWidth * pixelRatio / 256) * 256));
+    const variant = imageWidthVariant(original, width);
+    const thumb = imageWidthVariant(original, IMAGE_CHAT_WIDTH);
+    const originalCached = this.harmonyMemoryPath(original) || peekVerifiedLocalChatImage(original, conversation);
+    const previewCached = this.harmonyMemoryPath(variant) || peekVerifiedLocalChatImage(variant, conversation);
+    const bubbleCached = this.harmonyMemoryPath(thumb) || peekVerifiedLocalChatImage(thumb, conversation);
+    this.harmonyPreviewIndex.value = index;
+    this.harmonyPreviewUpgrade.value = "";
+    this.harmonyPreviewBase.value = originalCached.length > 0 ? originalCached : (previewCached.length > 0 ? previewCached : bubbleCached);
+    if (!isAuthProtectedFileUrl(original)) {
+      this.harmonyPreviewBase.value = original;
       return;
     }
-    uni.showLoading({ title: "", mask: true });
-    this.chatPreviewLoading = true;
-    try {
-      const original = this.view.media.chatMediaOrigins.get(current) ?? current;
-      if (isAuthProtectedFileUrl(original)) {
-        urls[selected] = await resolveLocalMediaFile(original, "image", conversation, (): Promise<string> => {
-          if (stamp != getImSessionStamp() || (!this.view.session.isChatCurrent() || this.view.session.convId.value != conversation)) return Promise.resolve("");
-          return downloadAuthProtectedFileToTemp(original);
-        });
-      }
-      if (request != this.chatPreviewRequest || stamp != getImSessionStamp() || (!this.view.session.isChatCurrent() || this.view.session.convId.value != conversation)) return;
-      if (urls[selected].length == 0) {
+    if (originalCached.length > 0 || previewCached.length > 0) return;
+    resolveLocalMediaFile(variant, "image", conversation, (): Promise<string> => {
+      if (!this.harmonyPreviewIsCurrent(request, stamp, conversation)) return Promise.resolve("");
+      return downloadAuthProtectedFileToTemp(variant);
+    }).then((path: string): void => {
+      if (path.length > 0 && scope == this.harmonyPreviewScope && stamp == getImSessionStamp() &&
+          this.view.session.isChatCurrent() && this.view.session.convId.value == conversation &&
+          scope == `${stamp}|${conversation}|${getLocalMediaCacheRevision()}`) this.rememberHarmonyPreviewPath(variant, path);
+      if (!this.harmonyPreviewIsCurrent(request, stamp, conversation)) return;
+      if (path.length > 0) {
+        if (!this.harmonyOriginalReady) this.harmonyPreviewUpgrade.value = path;
+      } else if (this.harmonyPreviewBase.value.length == 0) uni.showToast({ title: t("Mobile.Intervention.McpAsk.previewImageFailed"), icon: "none" });
+    }).catch((_error: any | null): void => {
+      if (this.harmonyPreviewIsCurrent(request, stamp, conversation) && this.harmonyPreviewBase.value.length == 0) {
         uni.showToast({ title: t("Mobile.Intervention.McpAsk.previewImageFailed"), icon: "none" });
-        return;
       }
-      let next = 0;
-      const prepare = async (): Promise<void> => {
-        while (next < images.length) {
-          const index = next++;
-          if (index == selected) continue;
-          const source = this.view.media.chatMediaOrigins.get(images[index]) ?? images[index];
-          if (!isAuthProtectedFileUrl(source)) continue;
-          if (request != this.chatPreviewRequest || stamp != getImSessionStamp() || (!this.view.session.isChatCurrent() || this.view.session.convId.value != conversation)) return;
-          let local = "";
-          try {
-            local = await lookupLocalMediaFile(source, "image", conversation);
-          } catch (_error) { /* Preserve the existing signed-URL fallback. */ }
-          if (request != this.chatPreviewRequest || stamp != getImSessionStamp() || (!this.view.session.isChatCurrent() || this.view.session.convId.value != conversation)) return;
-          if (local.length > 0) {
-            urls[index] = local;
-            continue;
-          }
-          try {
-            urls[index] = await fetchAuthProtectedFileAkUrl(source);
-          } catch (_error) {
-            urls[index] = "";
-          }
+    });
+  }
+
+  private harmonyPreviewIsCurrent(request: number, stamp: string, conversation: string): boolean {
+    return this.harmonyPreviewVisible.value && request == this.chatPreviewRequest && stamp == getImSessionStamp() &&
+      this.view.session.isChatCurrent() && this.view.session.convId.value == conversation;
+  }
+
+  loadHarmonyPreviewOriginal(): void {
+    const index = this.harmonyPreviewIndex.value;
+    if (!this.harmonyPreviewVisible.value || index < 0 || index >= this.harmonyPreviewImages.length) return;
+    const original = this.harmonyPreviewImages[index];
+    if (!isAuthProtectedFileUrl(original)) return;
+    const stamp = getImSessionStamp();
+    const conversation = this.view.session.convId.value;
+    const request = this.chatPreviewRequest;
+    const cached = peekVerifiedLocalChatImage(original, conversation);
+    if (cached.length > 0) { this.harmonyOriginalReady = true; this.harmonyPreviewUpgrade.value = cached; return; }
+    resolveLocalMediaFile(original, "image", conversation, (): Promise<string> => {
+      if (!this.harmonyPreviewIsCurrent(request, stamp, conversation)) return Promise.resolve("");
+      return downloadAuthProtectedFileToTemp(original);
+    }).then((path: string): void => {
+      if (path.length > 0 && this.harmonyPreviewIsCurrent(request, stamp, conversation)) {
+        this.rememberHarmonyPreviewPath(original, path);
+        this.harmonyOriginalReady = true;
+        this.harmonyPreviewUpgrade.value = path;
+      }
+    }).catch((_error: any | null): void => {});
+  }
+
+  saveHarmonyPreviewImage(): void {
+    const index = this.harmonyPreviewIndex.value;
+    if (!this.harmonyPreviewVisible.value || index < 0 || index >= this.harmonyPreviewImages.length) return;
+    const original = this.harmonyPreviewImages[index];
+    const request = this.chatPreviewRequest;
+    const stamp = getImSessionStamp();
+    const conversation = this.view.session.convId.value;
+    uni.showActionSheet({
+      itemList: [t("Mobile.ImagePreview.saveImage")],
+      cancelText: t("Mobile.Common.cancel"),
+      success: (result): void => {
+        if (result.tapIndex != 0 || !this.harmonyPreviewIsCurrent(request, stamp, conversation)) return;
+        if (original.indexOf("http://") != 0 && original.indexOf("https://") != 0 && !isAuthProtectedFileUrl(original)) {
+          uni.saveImageToPhotosAlbum({
+            filePath: original,
+            success: (): void => { uni.showToast({ title: t("Mobile.ImagePreview.savedToAlbum"), icon: "success" }); },
+            fail: (): void => { uni.showToast({ title: t("Mobile.ImagePreview.saveToAlbumFailed"), icon: "none" }); },
+          });
+          return;
         }
-      };
-      await Promise.all([prepare(), prepare(), prepare()]);
-      if (request != this.chatPreviewRequest || stamp != getImSessionStamp() || (!this.view.session.isChatCurrent() || this.view.session.convId.value != conversation)) return;
-      const available: string[] = [];
-      for (let i = 0; i < urls.length; i++) if (urls[i].length > 0) available.push(urls[i]);
-      previewImageCompat(available, urls[selected]);
-    } catch (_error) {
-      if (request == this.chatPreviewRequest && stamp == getImSessionStamp() && this.view.session.isChatCurrent() && this.view.session.convId.value == conversation) {
-        uni.showToast({ title: t("Mobile.Intervention.McpAsk.previewImageFailed"), icon: "none" });
-      }
-    } finally {
-      if (request == this.chatPreviewRequest && this.chatPreviewLoading) {
-        uni.hideLoading();
-        this.chatPreviewLoading = false;
-      }
-    }
+        savePreviewImageToAlbumInApp(original).then((): void => {}, (_error: any | null): void => {});
+      },
+    });
   }
   // #endif
 
@@ -353,7 +420,7 @@ export class ChatMediaPreview {
     this.openAndroidImgPreviewMeasured(original);
     return;
     // #endif
-    // #ifdef APP-HARMONY
+    // #ifdef APP-HARMONY || APP-IOS
     this.openProtectedChatPreview(original);
     return;
     // #endif
@@ -385,7 +452,7 @@ export class ChatMediaPreview {
     this.openAndroidImgPreviewMeasured(original);
     return;
     // #endif
-    // #ifdef APP-HARMONY
+    // #ifdef APP-HARMONY || APP-IOS
     this.openProtectedChatPreview(original);
     return;
     // #endif

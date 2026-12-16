@@ -1,0 +1,114 @@
+<template>
+  <view class="preview" @touchstart.stop="onStart" @touchmove.stop="onMove" @touchend.stop="onEnd" @touchcancel.stop="onCancel">
+    <view class="preview-image-wrap" :style="imageTransform">
+      <image v-if="slotA.length > 0" class="preview-image" :class="frontSlot == 0 ? 'preview-front' : 'preview-behind'" :src="slotA" mode="aspectFit" @load="onLoadA" />
+      <image v-if="slotB.length > 0" class="preview-image" :class="frontSlot == 1 ? 'preview-front' : 'preview-behind'" :src="slotB" mode="aspectFit" @load="onLoadB" />
+    </view>
+    <text v-if="baseSrc.length == 0 && upgradeSrc.length == 0" class="preview-wait">{{ waitText }}</text>
+    <text class="preview-counter">{{ index + 1 }} / {{ count }}</text>
+  </view>
+</template>
+<script setup lang="uts">
+  import { computed, onUnmounted, ref, watch } from "vue";
+  const props = defineProps<{ baseSrc: string, upgradeSrc: string, index: number, count: number, waitText: string }>();
+  const emit = defineEmits<{ close: []; change: [index: number]; save: []; zoom: [] }>();
+  const slotA = ref(props.baseSrc);
+  const slotB = ref("");
+  const frontSlot = ref(0);
+  let pendingSlot = -1;
+  let zoomRequested = false;
+  const scale = ref(1);
+  const panX = ref(0);
+  const panY = ref(0);
+  const imageTransform = computed((): string => `transform: translate(${panX.value}px, ${panY.value}px) scale(${scale.value});`);
+  let startX = 0; let startY = 0; let lastX = 0; let lastY = 0;
+  let baseX = 0; let baseY = 0; let baseScale = 1; let startDistance = 0;
+  let startedAt = 0; let moved = false; let pinched = false; let holdTimer = 0; let held = false; let tracking = false;
+  let tapTimer = 0;
+  function clearTap(): void { if (tapTimer != 0) { clearTimeout(tapTimer); tapTimer = 0; } }
+  onUnmounted((): void => { clearHold(); clearTap(); });
+  function reset(): void { scale.value = 1; panX.value = 0; panY.value = 0; }
+  watch((): number => props.index, (): void => { clearTap(); reset(); zoomRequested = false; slotA.value = props.baseSrc; slotB.value = ""; frontSlot.value = 0; pendingSlot = -1; });
+  watch((): string => props.baseSrc, (value: string): void => {
+    slotA.value = value; slotB.value = ""; frontSlot.value = 0; pendingSlot = -1;
+  });
+  watch((): string => props.upgradeSrc, (value: string): void => {
+    if (value.length == 0) return;
+    pendingSlot = frontSlot.value == 0 ? 1 : 0;
+    if (pendingSlot == 0) slotA.value = value; else slotB.value = value;
+  });
+  function clearHold(): void { if (holdTimer != 0) { clearTimeout(holdTimer); holdTimer = 0; } }
+  function distance(e: UniTouchEvent): number {
+    if (e.touches.length < 2) return 0;
+    const x = e.touches[0].clientX - e.touches[1].clientX;
+    const y = e.touches[0].clientY - e.touches[1].clientY;
+    return Math.sqrt(x * x + y * y);
+  }
+  function onStart(event: UniTouchEvent): void {
+    if (event.touches.length == 0) return;
+    clearHold();
+    tracking = true;
+    if (event.touches.length >= 2) {
+      pinched = true; moved = true; startDistance = distance(event); baseScale = scale.value; return;
+    }
+    startX = event.touches[0].clientX; startY = event.touches[0].clientY;
+    lastX = startX; lastY = startY; baseX = panX.value; baseY = panY.value;
+    moved = false; pinched = false; held = false; startedAt = Date.now();
+    holdTimer = setTimeout((): void => { holdTimer = 0; held = true; tracking = false; emit("save"); }, 600);
+  }
+  function onMove(event: UniTouchEvent): void {
+    if (!tracking || event.touches.length == 0) return;
+    if (event.touches.length >= 2) {
+      clearHold(); moved = true;
+      if (!pinched || startDistance <= 0) { pinched = true; startDistance = distance(event); baseScale = scale.value; return; }
+      scale.value = Math.max(1, Math.min(5, baseScale * distance(event) / startDistance));
+      if (scale.value > 1.4 && !zoomRequested) { zoomRequested = true; emit("zoom"); }
+      if (scale.value <= 1) { panX.value = 0; panY.value = 0; }
+      return;
+    }
+    lastX = event.touches[0].clientX; lastY = event.touches[0].clientY;
+    const dx = lastX - startX; const dy = lastY - startY;
+    if (Math.abs(dx) > 8 || Math.abs(dy) > 8) { moved = true; clearHold(); }
+    if (scale.value > 1 && !pinched) {
+      const info = uni.getSystemInfoSync();
+      const limitX = Math.max(0, info.windowWidth * (scale.value - 1) / 2);
+      const limitY = Math.max(0, info.windowHeight * (scale.value - 1) / 2);
+      panX.value = Math.max(-limitX, Math.min(limitX, baseX + dx));
+      panY.value = Math.max(-limitY, Math.min(limitY, baseY + dy));
+    }
+  }
+  function onEnd(event: UniTouchEvent): void {
+    clearHold();
+    if (!tracking || event.touches.length > 0) return;
+    tracking = false;
+    if (pinched) { pinched = false; return; }
+    if (held) return;
+    const dx = lastX - startX; const dy = lastY - startY;
+    if (scale.value <= 1 && Math.abs(dx) > 55 && Math.abs(dx) > Math.abs(dy)) {
+      const next = props.index + (dx < 0 ? 1 : -1);
+      if (next >= 0 && next < props.count) emit("change", next);
+      return;
+    }
+    if (!moved && Date.now() - startedAt < 500) {
+      if (tapTimer != 0) {
+        clearTap();
+        if (scale.value > 1) reset();
+        else { scale.value = 2; if (!zoomRequested) { zoomRequested = true; emit("zoom"); } }
+      } else {
+        tapTimer = setTimeout((): void => { tapTimer = 0; emit("close"); }, 280);
+      }
+    }
+  }
+  function onCancel(_event: UniTouchEvent): void { clearHold(); pinched = false; tracking = false; }
+  function onLoadA(): void { if (pendingSlot == 0) { frontSlot.value = 0; pendingSlot = -1; } }
+  function onLoadB(): void { if (pendingSlot == 1) { frontSlot.value = 1; pendingSlot = -1; } }
+</script>
+<style scoped>
+.preview { position: fixed; top: 0; bottom: 0; left: 0; right: 0; z-index: 1300; background-color: #000000; align-items: center; justify-content: center; }
+.preview-image-wrap { width: 100%; height: 100%; align-items: center; justify-content: center; }
+.preview-image { position: absolute; width: 100%; height: 100%; }
+.preview-behind { opacity: 0; }
+.preview-front { opacity: 1; }
+.preview-counter { position: absolute; top: 48px; color: #ffffff; font-size: 15px; }
+.preview-wait { position: absolute; color: #ffffff; font-size: 14px; }
+</style>

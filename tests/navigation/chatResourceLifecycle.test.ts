@@ -164,39 +164,35 @@ it("restores history-paused preloading soon after the message list settles, and 
   expect(prepare).toHaveBeenCalledExactlyOnceWith("/chat?pullEntry=1");
 });
 
-it("compensates native rebound and forwards the next Harmony pull exactly once", () => {
-  vi.useFakeTimers();
+it("ends each Harmony top pull once and drops canceled or horizontal gestures", () => {
   const emit = vi.fn();
+  const source = forPlatform(conversationPane, "APP-HARMONY");
   const pane = execute(`
-    const PULL_MAX_DISTANCE = 360, HARMONY_PULL_SETTLE_MS = 300, HARMONY_PULL_SETTLE_FALLBACK_MS = 1200, paneScrollTop = 0;
-    let harmonyPullActive = false, harmonyPullReleased = false, harmonyPullSettleTimer = 0;
+    const PULL_MAX_DISTANCE = 360, paneScrollTop = 0;
     let pullDragging = false, pullCandidate = false, pullStartAt = 0, pullDistance = 0;
-    const harmonyPullSettling = { value: false }, harmonyPullPaneStyle = { value: "" };
-    ${["compensateHarmonyNativePull", "resetHarmonyPullGesture", "settleHarmonyPullGesture", "finishHarmonyPullGesture",
-      "handleHarmonyPulling", "handleHarmonyPullRestore"].map((name) => body(conversationPane, name)).join("\n")}
-    return { begin: () => { pullCandidate = true; },
-      pulling: handleHarmonyPulling, finish: finishHarmonyPullGesture, restore: handleHarmonyPullRestore,
-      style: harmonyPullPaneStyle };
-  `, { emit, props: { pullEntryEnabled: true, menuVisible: false, scrollLocked: false } });
+    let pullStartX = 0, pullStartY = 0;
+    ${["resetPullGesture", "emitPaneTouchMove", "handlePaneTouchStart", "handlePaneTouchMove",
+      "handlePaneTouchEnd", "handlePaneTouchCancel"].map((name) => body(source, name)).join("\n")}
+    return { start: handlePaneTouchStart, move: handlePaneTouchMove, end: handlePaneTouchEnd, cancel: handlePaneTouchCancel };
+  `, { emit, props: { pullEntryEnabled: false, menuVisible: false, scrollLocked: false } });
 
-  pane.begin();
-  pane.pulling({ detail: { dy: 200 } });
-  pane.finish();
-  pane.pulling({ detail: { dy: 35 } });
-  expect(pane.style.value).toBe("top: -35px;");
-  pane.restore();
-  expect(pane.style.value).toBe("top: 0px;");
-
-  pane.begin();
-  pane.pulling({ detail: { dy: 70 } });
-  pane.finish();
-  vi.runAllTimers();
-  pane.pulling({ detail: { dy: 25 } });
-  expect(emit.mock.calls.map(([event, distance]) => [event, distance])).toEqual([
+  const touch = (screenX: number, screenY: number) => ({ touches: [{ screenX, screenY }] });
+  pane.start(touch(100, 200));
+  pane.move(touch(103, 199));
+  pane.move(touch(100, 400));
+  pane.end(touch(100, 400));
+  pane.end(touch(100, 400));
+  pane.start(touch(100, 200));
+  pane.move(touch(180, 220));
+  pane.end(touch(180, 220));
+  pane.start(touch(100, 200));
+  pane.move(touch(100, 270));
+  pane.cancel(touch(100, 270));
+  pane.end(touch(100, 270));
+  expect(emit.mock.calls.filter(([event]) => event.startsWith("pull-gesture")).map(([event, distance]) => [event, distance])).toEqual([
     ["pull-gesture-start", undefined], ["pull-gesture-move", 200], ["pull-gesture-end", 200],
-    ["pull-gesture-start", undefined], ["pull-gesture-move", 70], ["pull-gesture-end", 70],
+    ["pull-gesture-start", undefined], ["pull-gesture-move", 70], ["pull-gesture-cancel", undefined],
   ]);
-  expect(pane.style.value).toBe("top: 0px;");
 });
 
 it("reuses the prepared chat when the message list returns to the same target", () => {
@@ -204,6 +200,7 @@ it("reuses the prepared chat when the message list returns to the same target", 
   const unload = vi.fn();
   let promptSelection = 0;
   execute(`
+    const harmonyPullCanOpenChat = true;
     let pullChatUrl = "", pullChatOptions = null, pullChatShown = false, stageChatEl = null;
     const stageAnimating = false, pullGestureActive = false, closeGestureActive = false;
     const pullChatPrepared = { value: false }, pullChatActive = { value: false }, pullChatKey = { value: 0 };
@@ -249,13 +246,14 @@ it.each([
       "discardPreparedChat", "releasePausedPullChat", "preparePullChat", "mountPullChat",
       "isPreparedChatCurrent", "initPreparedChat", "showPreparedChat", "handlePullGestureStart",
       "handlePullGestureMove", "applyPullFrame", "handlePullGestureEnd", "handlePullGestureCancel"];
-    if (platform !== "APP-HARMONY") methods.push("translatePullShell", "clearShellTransform");
+    if (platform === "APP-HARMONY") methods.push("finishHarmonyPullFeedback");
+    else methods.push("translatePullShell", "clearShellTransform");
     const stage = execute(`
       let pullChatUrl = "", pullChatOptions = null, stageChatEl = null, pullChatShown = false;
       let pullChatReady = false, pullFrameDistance = 0, pullCommitPending = false;
       let pullChatLayoutPending = false, pullChatLayoutTimer = 0, pullChatInitTimer = 0;
       let stageAnimating = false, pullGestureActive = false, closeGestureActive = false;
-      let pullArmed = false, pullReachedTrigger = false, pullHapticFired = false;
+      let pullArmed = false, pullReachedTrigger = false, pullHapticFired = false, harmonyPullCanOpenChat = true, harmonyDeferredPullChatUrl = "";
       const contentMounted = true, pullChatKey = { value: 0 }, pullHintReached = { value: false };
       const pullChatPrepared = { value: true }, pullChatActive = { value: false }, activeIndex = { value: 0 };
       const pullChatRef = { value: null }, PULL_TRIGGER_PX = 182, PULL_FAST_MIN_PX = 142, PULL_FAST_VELOCITY = 900;
@@ -285,7 +283,18 @@ it.each([
     stage.pullChatActive.value = false;
     stage.releasePausedPullChat();
     const url = "/pages/message/chat?convId=42&pullEntry=1";
-    stage.preparePullChat(url);
+    if (platform === "APP-HARMONY") {
+      stage.start(false);
+      stage.move(210);
+      expect(paint).toHaveBeenLastCalledWith("translateY(210px)");
+      stage.preparePullChat(url);
+      stage.end(210, 0);
+      vi.advanceTimersByTime(200);
+      expect(mount).not.toHaveBeenCalled();
+      expect(commit).not.toHaveBeenCalled();
+      paint.mockClear();
+    }
+    if (platform !== "APP-HARMONY") stage.preparePullChat(url);
     expect(stage.pullChatPrepared.value).toBe(false);
     stage.start();
     stage.move(70);

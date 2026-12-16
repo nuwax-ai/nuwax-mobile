@@ -1,28 +1,16 @@
 <template>
   <!-- #ifdef APP-HARMONY -->
-  <view class="im-pane-clip">
   <scroll-view
     id="partner-conv-scroll"
-    class="im-pane im-pane--harmony"
-    :style="harmonyPullPaneStyle"
+    class="im-pane"
     :direction="(menuVisible && ROW_MENU_LOCK_SCROLL) || scrollLocked ? 'none' : 'vertical'"
     :show-scrollbar="false"
     :scroll-into-view="renderedScrollAnchor"
     :scroll-top="requestedScrollTop"
     :lower-threshold="CONV_PREFETCH_THRESHOLD_PX"
     :bounces="false"
-    :refresher-enabled="pullEntryEnabled && !menuVisible && !scrollLocked"
-    :refresher-threshold="HARMONY_REFRESHER_THRESHOLD"
-    :refresher-max-drag-distance="PULL_MAX_DISTANCE"
-    :refresher-triggered="false"
-    refresher-default-style="none"
-    refresher-background="transparent"
     @scroll="handlePaneScroll($event)"
     @scrolltolower="emitScrollLower"
-    @refresherpulling="handleHarmonyPulling($event)"
-    @refresherrefresh="handleHarmonyPullRelease"
-    @refresherabort="handleHarmonyPullRelease"
-    @refresherrestore="handleHarmonyPullRestore"
     @touchstart="handlePaneTouchStart($event)"
     @touchmove="handlePaneTouchMove($event)"
     @touchend="handlePaneTouchEnd($event)"
@@ -92,13 +80,7 @@
         </view>
       </template>
     </view>
-  <!-- #ifdef APP-HARMONY -->
   </scroll-view>
-  </view>
-  <!-- #endif -->
-  <!-- #ifndef APP-HARMONY -->
-  </scroll-view>
-  <!-- #endif -->
 </template>
 
 <script setup lang="uts">
@@ -297,120 +279,6 @@
 
   onUnmounted((): void => { unlockPullReboundScroll(); });
 
-  // #ifdef APP-HARMONY
-  // 鸿蒙只借 refresher 获取 scroll-view 接管后的连续下拉位移。阈值放到最大拖距之外，
-  // 不让原生刷新进入停靠态；是否进入会话仍由 tab-shell 的统一 Stage 阈值裁决。
-  const HARMONY_REFRESHER_THRESHOLD = PULL_MAX_DISTANCE + 1;
-  /** 原生回弹归零由 refresherpulling 驱动；固定计时只作事件缺失时的兜底。 */
-  const HARMONY_PULL_SETTLE_FALLBACK_MS = 1200;
-
-  let harmonyPullActive = false;
-  let harmonyPullReleased = false;
-  let harmonyPullSettleTimer = 0;
-  const harmonyPullSettling = ref<boolean>(false);
-  const harmonyPullPaneStyle = ref<string>("top: 0px;");
-  let harmonyNativeOffset = 0;
-
-  /** refresher 会在 scroll-view 视口顶部插入原生空槽并把整段内容下推。只移动内部
-   *  body 无法越过原生视口的裁剪边界，真机仍会在 header 下露白。这里把 scroll-view
-   *  自身顶边反向上提、底边固定在裁剪容器底部：原生内容下移与视口上提互相抵消，
-   *  页面最终只保留 tab-shell Stage 的整页位移，列表与 header 同步下拉且中间不露槽。 */
-  function compensateHarmonyNativePull(distance: number): void {
-    harmonyNativeOffset = distance;
-    harmonyPullPaneStyle.value = distance > 0
-      ? "top: -" + distance + "px;"
-      : "top: 0px;";
-  }
-
-  function resetHarmonyPullGesture(): void {
-    harmonyNativeOffset = 0;
-    if (harmonyPullSettleTimer != 0) clearTimeout(harmonyPullSettleTimer);
-    harmonyPullSettleTimer = 0;
-    harmonyPullSettling.value = false;
-    harmonyPullActive = false;
-    harmonyPullReleased = false;
-    pullDragging = false;
-    pullCandidate = false;
-    pullStartAt = 0;
-    pullDistance = 0;
-    compensateHarmonyNativePull(0);
-  }
-
-  /** 等原生回弹结束再结束补偿。回弹中切换滚动方向或停用 refresher 会让下一次下拉丢事件。 */
-  function settleHarmonyPullGesture(): void {
-    harmonyPullSettling.value = true;
-    if (harmonyPullSettleTimer != 0) clearTimeout(harmonyPullSettleTimer);
-    harmonyPullSettleTimer = setTimeout(resetHarmonyPullGesture, HARMONY_PULL_SETTLE_FALLBACK_MS);
-  }
-
-  function finishHarmonyPullGesture(): void {
-    if (!harmonyPullActive || harmonyPullReleased) return;
-    harmonyPullReleased = true;
-    const elapsed = Math.max(1, Date.now() - pullStartAt);
-    settleHarmonyPullGesture();
-    emit("pull-gesture-end", pullDistance, (pullDistance * 1000) / elapsed);
-  }
-
-  function handleHarmonyPulling(eventValue: Any): void {
-    const e = eventValue as UniRefresherEvent;
-    const distance = Math.max(0, Math.min(e.detail.dy, PULL_MAX_DISTANCE));
-    if (harmonyPullSettling.value) {
-      // 原生回弹的 offset 呈指数衰减（约 700ms 才归零），必须一直抵消到 0；
-      // 提前结束会把残余下推暴露成列表回顶后的上下抖动。
-      if (distance <= 0) {
-        resetHarmonyPullGesture();
-        return;
-      }
-      // 回弹途中再次按下并下拉：结束旧手势态，继续走下面的新下拉流程。
-      if (pullCandidate && distance > harmonyNativeOffset + 1) {
-        if (harmonyPullSettleTimer != 0) clearTimeout(harmonyPullSettleTimer);
-        harmonyPullSettleTimer = 0;
-        harmonyPullSettling.value = false;
-        harmonyPullActive = false;
-        harmonyPullReleased = false;
-        pullDragging = false;
-      } else {
-        compensateHarmonyNativePull(distance);
-        return;
-      }
-    }
-    // 原生回弹可能比兜底计时更久。只有新的触摸可以开始下一轮 Stage。
-    if (!harmonyPullActive && (!pullCandidate || distance <= 0)) return;
-    if (!props.pullEntryEnabled || props.menuVisible || props.scrollLocked || paneScrollTop > 1) return;
-    compensateHarmonyNativePull(distance);
-    if (!harmonyPullActive) {
-      pullCandidate = false;
-      harmonyPullActive = true;
-      harmonyPullReleased = false;
-      pullDragging = true;
-      if (pullStartAt == 0) pullStartAt = Date.now();
-      emit("pull-gesture-start");
-    }
-    pullDistance = distance;
-    if (!harmonyPullReleased) emit("pull-gesture-move", distance);
-  }
-
-  function handleHarmonyPullRelease(): void {
-    pullCandidate = false;
-    finishHarmonyPullGesture();
-  }
-
-  function handleHarmonyPullRestore(): void {
-    // 个别鸿蒙 runtime 不派 touchend/abort，只在回弹结束派 restore。
-    finishHarmonyPullGesture();
-    resetHarmonyPullGesture();
-  }
-
-  watch((): boolean => props.pullEntryEnabled && !props.menuVisible && !props.scrollLocked, (enabled: boolean): void => {
-    if (!enabled && harmonyPullActive) emit("pull-gesture-cancel");
-    if (!enabled) resetHarmonyPullGesture();
-  });
-
-  onUnmounted((): void => {
-    resetHarmonyPullGesture();
-  });
-  // #endif
-
   // #ifdef APP-ANDROID
   // Android scroll-view 会在超过 touch slop 后截获 touchmove。使用项目已有的原生
   // SmartRefreshLayout 只采集连续下拉位移，页面位移仍由 tab-shell Stage 统一绘制。
@@ -549,6 +417,14 @@
     pullDistance = 0;
   }
 
+  // #ifdef APP-HARMONY
+  watch((): boolean => !props.menuVisible && !props.scrollLocked, (enabled: boolean): void => {
+    if (enabled) return;
+    if (pullDragging) emit("pull-gesture-cancel");
+    resetPullGesture();
+  });
+  // #endif
+
   /** 列表内 touchmove 上抛：右滑露出录音层由页面 movePartnerVoiceDrag 跟手；
    *  原生滚动会吞掉部分 move，页面根 view 收不全，故此处补一条。
    *  ★须定义在 handlePaneTouchMove 之前（UTS 不提升，前向引用报 error18）。 */
@@ -566,24 +442,29 @@
   function handlePaneTouchStart(eventValue: Any): void {
     const e = eventValue as UniTouchEvent;
     if (e.touches.length == 0) return;
-    // #ifdef APP-HARMONY
-    // 鸿蒙部分 runtime 在松手回弹结束后不派 refresherrestore，上一轮会停在
-    // active=true / released=true。新手势必须在 touchstart 清掉残留状态，
-    // 否则 pulling 只推动 scroll-view 原生内容，不再向 Stage 派 start/move。
-    if (!harmonyPullSettling.value && (harmonyPullActive || harmonyPullReleased)) resetHarmonyPullGesture();
-    // #endif
     // #ifdef APP-ANDROID
     // 下拉手势由原生桥接管；页面触摸事件仍上抛给列表点击/长按守卫。
     emit("pane-touchstart", e);
     return;
     // #endif
     const touch = e.touches[0];
+    // #ifdef APP-HARMONY
+    pullStartX = touch.screenX;
+    pullStartY = touch.screenY;
+    // #endif
+    // #ifndef APP-HARMONY
     pullStartX = touch.clientX;
     pullStartY = touch.clientY;
+    // #endif
     pullStartAt = Date.now();
     pullDistance = 0;
     pullDragging = false;
+    // #ifdef APP-HARMONY
+    pullCandidate = !props.menuVisible && !props.scrollLocked && paneScrollTop <= 1;
+    // #endif
+    // #ifndef APP-HARMONY
     pullCandidate = props.pullEntryEnabled && !props.menuVisible && paneScrollTop <= 1;
+    // #endif
     emit("pane-touchstart", e);
   }
 
@@ -593,16 +474,22 @@
     // #ifdef APP-ANDROID
     return;
     // #endif
-    // #ifdef APP-HARMONY
-    // 鸿蒙 scroll-view 接管纵向拖动后普通 touchmove 不连续，统一由 refresherpulling 喂 Stage。
-    return;
-    // #endif
     if (!pullCandidate) return;
     const e = eventValue as UniTouchEvent;
     if (e.touches.length == 0) return;
     const touch = e.touches[0];
+    // #ifdef APP-HARMONY
+    const dx = touch.screenX - pullStartX;
+    const dy = touch.screenY - pullStartY;
+    // #endif
+    // #ifndef APP-HARMONY
     const dx = touch.clientX - pullStartX;
     const dy = touch.clientY - pullStartY;
+    // #endif
+    // #ifdef APP-HARMONY
+    // 等到方向明确再判定，忽略按住时微小的横向或反向漂移。
+    if (!pullDragging && Math.max(Math.abs(dx), Math.abs(dy)) < 6) return;
+    // #endif
     if (dy <= 0 || Math.abs(dx) > Math.abs(dy) * 0.85) {
       if (pullDragging) {
         // #ifdef APP-IOS
@@ -623,19 +510,19 @@
     // 一旦确认是 Stage 下拉，本轮后续 move（包括快速反向上滑）都不再交给列表。
     e.preventDefault();
     // #endif
+    // #ifdef APP-HARMONY
+    // 直接读取触点位移，保持原来的触发距离，列表不启用原生下拉回弹。
+    pullDistance = Math.min(PULL_MAX_DISTANCE, dy);
+    // #endif
+    // #ifndef APP-HARMONY
     pullDistance = dampPullDistance(dy);
+    // #endif
     emit("pull-gesture-move", pullDistance);
   }
 
   function handlePaneTouchEnd(eventValue: Any): void {
     const e = eventValue as UniTouchEvent;
     // #ifdef APP-ANDROID
-    emit("pane-touchend", e);
-    return;
-    // #endif
-    // #ifdef APP-HARMONY
-    pullCandidate = false;
-    finishHarmonyPullGesture();
     emit("pane-touchend", e);
     return;
     // #endif
@@ -653,11 +540,6 @@
   function handlePaneTouchCancel(eventValue: Any): void {
     const e = eventValue as UniTouchEvent;
     // #ifdef APP-ANDROID
-    emit("pane-touchcancel", e);
-    return;
-    // #endif
-    // #ifdef APP-HARMONY
-    // scroll-view 接管时可能先派 touchcancel。保留触摸资格，交给 refresher 的进度和结束事件。
     emit("pane-touchcancel", e);
     return;
     // #endif
@@ -708,8 +590,6 @@
 <style lang="scss" scoped>
   /* scroll-view 视口用新底色，仅在列表内容不足时露出。 */
   .im-pane { height: 100%; background-color: $nuwax-page-bg; }
-  .im-pane-clip { height: 100%; position: relative; overflow: hidden; }
-  .im-pane--harmony { position: absolute; left: 0; right: 0; bottom: 0; height: auto; }
   /* 实际列表内容保持原来的白底；不再 min-height:100%，否则白底会铺满空白区。 */
   .im-pane-body { background-color: #ffffff; }
   .im-state { padding: 100px 24px; display: flex; flex-direction: column; align-items: center; }

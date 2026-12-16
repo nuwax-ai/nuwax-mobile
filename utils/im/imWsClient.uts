@@ -205,13 +205,6 @@ class ImWsClientImpl {
   private networkAvailable: boolean = true;
   private syncRunning: boolean = false;
   private syncOwed: boolean = false;
-  /**
-   * /sync 兜底失败后的单次补拉（2s）：角标走 HTTP（回前台/切 tab 都会刷新），
-   * 会话列表只认 MessagesSynced；一次失败就停会让角标先变、列表停在旧快照。
-   * ★只在当前连接仍有效时触发，预算每连接周期一次（成功回包 / CONNECT_ACK 复位）。
-   */
-  private syncRetryTimerId: number | null = null;
-  private syncRetryUsed: boolean = false;
 
   /** 启动：token 已就绪则 connect；未就绪不报错（等 token 落地后由调用方 reconnect）。 */
   start(): void {
@@ -237,8 +230,6 @@ class ImWsClientImpl {
     this.cancelConnectTimeout();
     this.cancelReconnect();
     this.cancelTokenRetry();
-    this.cancelSyncRetry();
-    this.syncRetryUsed = false;
     this.stopPingLoop();
     const adapter = this.adapter;
     if (adapter != null) {
@@ -265,7 +256,6 @@ class ImWsClientImpl {
     this.stopPingLoop();
     this.cancelConnectTimeout();
     this.cancelReconnect();
-    this.cancelSyncRetry();
     this.reconnectFailures = 0;
     this.state = "disconnected";
     this.connect();
@@ -290,7 +280,6 @@ class ImWsClientImpl {
     this.cancelReconnect();
     this.cancelTokenRetry();
     this.cancelConnectTimeout();
-    this.cancelSyncRetry();
     this.stopPingLoop();
     // connecting / open 一律关掉：离线推送的前提是「后端认为已离线」
     const adapter = this.adapter;
@@ -517,8 +506,6 @@ class ImWsClientImpl {
       this.startPingLoop();
     }
     // ★ 重连成功后调一次 HTTP /sync 兜底
-    this.cancelSyncRetry();
-    this.syncRetryUsed = false;
     this.runSyncFallback();
     // ★ 设备注册/刷新（UPSERT，后端语义「每次建连都调」）；失败吞，不阻塞 WS
     this.registerDevice();
@@ -696,30 +683,6 @@ class ImWsClientImpl {
     this.tokenRetryCount = 0;
   }
 
-  private cancelSyncRetry(): void {
-    const timerId = this.syncRetryTimerId;
-    if (timerId != null) {
-      try {
-        clearTimeout(timerId);
-      } catch (_e) {
-        // ignore
-      }
-      this.syncRetryTimerId = null;
-    }
-  }
-
-  /** /sync 兜底失败补拉一次（当前连接仍有效才发；每连接周期只补一次）。 */
-  private scheduleSyncRetry(generation: number, session: string): void {
-    if (this.syncRetryUsed || this.syncRetryTimerId != null) return;
-    this.syncRetryUsed = true;
-    imLog("sync fallback failed, retry in 2000ms");
-    this.syncRetryTimerId = setTimeout((): void => {
-      this.syncRetryTimerId = null;
-      if (!this.isCurrentSync(generation, session)) return;
-      this.runSyncFallback();
-    }, 2000);
-  }
-
   // ---------------- HTTP 兜底 ----------------
 
   private isCurrentSync(generation: number, session: string): boolean {
@@ -750,13 +713,9 @@ class ImWsClientImpl {
     try {
       while (this.isCurrentSync(generation, session)) {
         const res = await apiImSync(params);
-        if (!this.isCurrentSync(generation, session)) return;
-        const raw = apiResCode(res) == SUCCESS_CODE ? apiResData<any>(res) : null;
-        if (raw == null) {
-          this.scheduleSyncRetry(generation, session);
-          return;
-        }
-        this.syncRetryUsed = false;
+        if (!this.isCurrentSync(generation, session) || apiResCode(res) != SUCCESS_CODE) return;
+        const raw = apiResData<any>(res);
+        if (raw == null) return;
         const data = raw as UTSJSONObject;
         // 每页一个批次；会话列表/角标也按批消费，不再重放成实时消息。
         eventBus.emit(IM_EVENT.MessagesSynced, {
@@ -788,7 +747,6 @@ class ImWsClientImpl {
       }
     } catch (e) {
       imWarn(`sync fallback failed: ${e != null ? `${e}` : "unknown"}`);
-      this.scheduleSyncRetry(generation, session);
     } finally {
       this.syncRunning = false;
       if (this.syncOwed) {

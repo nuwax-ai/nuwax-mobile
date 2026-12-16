@@ -131,27 +131,4 @@ describe("IM sync cursor and generation", () => {
     expect(batches).toHaveLength(1);
     expect(batches[0][1].records).toEqual([]);
   });
-
-  it("retries a failed /sync fallback once so list refresh is not lost while badge HTTP succeeds", async () => {
-    const f = clientFixture();
-    f.sync.mockRejectedValueOnce(new Error("gateway 502"));
-    f.client.start(); f.callbacks.open();
-    f.callbacks.message(JSON.stringify({ op: 1001, body: {} }));
-    await vi.advanceTimersByTimeAsync(1);
-    expect(f.sync).toHaveBeenCalledTimes(1);
-    await vi.advanceTimersByTimeAsync(1500);
-    expect(f.sync).toHaveBeenCalledTimes(1);
-    await vi.advanceTimersByTimeAsync(600);
-    expect(f.sync).toHaveBeenCalledTimes(2);
-    expect(f.emit.mock.calls.filter(c => c[0] === "batch")).toHaveLength(1);
-  });
-
-  it("does not loop sync retries on a persistent failure", async () => {
-    const f = clientFixture();
-    f.sync.mockRejectedValue(new Error("offline"));
-    f.client.start(); f.callbacks.open();
-    f.callbacks.message(JSON.stringify({ op: 1001, body: {} }));
-    await vi.advanceTimersByTimeAsync(6000);
-    expect(f.sync).toHaveBeenCalledTimes(2);
-  });
 });

@@ -103,59 +103,20 @@ iOS 的本地通知不支持「原地改内容」：对已投递的通知用同�
 - Widget Extension 是独立 App ID（`com.nuwax.app.voicenote`），重新打 iOS 基座需要为它准备描述文件，并在本地签名配置里填 `IOS_WIDGET_PROVISIONING_PROFILE_UUID` 或 `IOS_WIDGET_PROVISIONING_PROFILE_PATH`（见 [local-secrets.env.example](../../scripts/local-secrets.env.example)）。基座生成脚本 [prepare-ios.py](../../scripts/packaging/ios/prepare-ios.py) 会自动加入这个 Extension 并给 App 的 `Info.plist` 打开 `NSSupportsLiveActivities`。
 - HBuilderX 云打包不编译 Widget 源码：App 侧的 `NSSupportsLiveActivities` 由 [manifest.json](../../manifest.json) 的 `app-ios.distribute.plistcmds` 注入；扩展按 DCloud iOS Extension 机制单独接入，需要已编译签名的 `VoiceNoteLiveActivity.appex`、扩展自己的描述文件，以及 `nativeResources/ios/ios-extension.json` 登记。
 
-云打包材料位置（appex 与描述文件都不入库，换打包机时从本地基座产物重新 stage）：
+云打包材料位置（appex 与描述文件都不入库，由打包准备自动生成）：
 
-- `uni_modules/nuwax-stream-pcm-player/utssdk/app-ios/Plugins/VoiceNoteLiveActivity.appex`：由本地基座产物 `out/ios-host-derived/Build/Products/Debug-iphoneos/UniAppX.app/PlugIns/` 导出；`CFBundleShortVersionString` / `CFBundleVersion` 必须与当前 `manifest.json` 一致，改版本后要重新导出再云打包。
+- `uni_modules/nuwax-stream-pcm-player/utssdk/app-ios/Plugins/VoiceNoteLiveActivity.appex`：优先使用匹配类型的本地产物，不存在时单独编译扩展；版本不一致时自动对齐并重签。
 - `nativeResources/ios/NuwaxVoiceNoteWidget.mobileprovision`：**固定文件名**，`ios-extension.json` 只认这一个名字，开发/发行切的是文件内容，JSON 不用改。权威副本在签名目录 `~/workspace/nuwax-signing/ios-app/`：
   - 开发/自定义基座用 `NuwaxVoiceNoteWidgetDevelopment.mobileprovision`；
   - 上架用 `NuwaxVoiceNoteWidgetDistribution.mobileprovision`（App Store 类型，无设备列表、`get-task-allow=false`）。
 
-  `pnpm voice-note:cloud:dev`（开发/自定义基座）或 `pnpm voice-note:cloud:dist`（上架）会校验、必要时对齐版本并重签，然后把它复制成上面那个固定文件名；`--clean` 用于清理。本地打包完全不读它，只读签名目录里的那份。
+  `pnpm voice-note:cloud:dev`（开发/自定义基座）或 `pnpm voice-note:cloud:dist`（上架）会校验、必要时对齐版本并重签，然后把它复制成上面那个固定文件名；需要单独编译扩展时，脚本也会自动将选中的描述文件安装到当前用户的 Xcode 描述文件目录，无须手动安装。打包机仍需通过受控渠道取得描述文件和匹配的签名证书及私钥。`--clean` 用于清理项目中的材料，不删除 Xcode 目录里的描述文件。本地打包完全不读它，只读签名目录里的那份。
 - [nativeResources/ios/ios-extension.json](../../nativeResources/ios/ios-extension.json) 的 `VoiceNoteLiveActivity.appex` 节点：`identifier` 为 `com.nuwax.app.voicenote`，`profile` 指向上面的描述文件；不需要 `plists` / `entitlements`。
 - HBuilderX 云打包时证书与主 App 描述文件仍选主 App 那套（`NuwaxAppProfile`），扩展描述文件由 `ios-extension.json` 提供。
 
-云打包前后用三条命令，避免把签名材料留在项目里：
+HBuilderX 直接选择「发行 → App-Android/iOS-云打包 → iOS」即可：编译前会自动准备离线 H5，并按发行包或自定义调试基座选择对应的扩展描述文件、准备签名扩展。资源缺失或源码变化时离线 H5 会自动重建；签名材料、Xcode 和 xcodegen 仍需在打包机就绪。准备失败会中止编译并在控制台提示原因。
 
-```bash
-# 开发件（自定义基座 / 联调）：Debug appex + Development 描述文件
-pnpm voice-note:cloud:dev
-
-# 上架件：Release appex + App Store Distribution 描述文件
-pnpm voice-note:cloud:dist
-
-# 需要同时做离线 H5 本地化时，用组合命令（等价于 offline-h5:prepare + 上面两条之一）
-pnpm ios:cloud:dev
-pnpm ios:cloud:dist
-
-# HBuilderX 云打包 iOS（证书与描述文件选主 App 那套）...
-
-# 打包完成后清理项目里的签名材料
-pnpm voice-note:cloud:clean
-```
-
-两种模式都写入同一个固定文件名 `NuwaxVoiceNoteWidget.mobileprovision`，`ios-extension.json` 不需要跟着切换；脚本会校验描述文件类型（开发 / App Store）以及 appex 是否为对应构建产物。
-
-如果希望"每次直接点云打包"，按常驻方式准备一次即可：
-
-```bash
-# 一次性：准备上架材料（Release appex + 发行描述文件），之后不要执行 clean
-pnpm voice-note:cloud:dist
-
-# 日常：HBuilderX 云打包直接点，无需任何命令
-
-# 只有 manifest.json 版本号变化时，跑同样的命令即可（自动对齐版本并重签，不重新编译）
-pnpm voice-note:cloud:dist
-```
-
-材料留在工作区，`.gitignore` 已覆盖，不进 Git；换打包机时从签名目录同步一次描述文件、从本地 Release 产物重新导出 appex 即可。
-
-想彻底免掉"先 prepare 再打包"这一步，用一条命令走 HBuilderX CLI 云打包：
-
-```bash
-IOS_DIST_CERT_PASSWORD='<p12 口令>' pnpm ios:cloud:pack
-```
-
-脚本 `scripts/voice-note/cloud-pack.py` 会先自动同步扩展版本、stage 上架材料（Release appex + 发行描述文件），再调用 `cli pack --platform ios` 云打包；加 `-- --clean` 可在打包后清理。前提是 HBuilderX 已启动、项目已导入、DCloud 账号已登录。GUI 里手动点打包时，仍需保证材料已 stage（脚本最后一次执行会留下材料）。
+扩展材料为本机生成文件，不进入 Git；如需手动检查或清理，仍可使用 `pnpm voice-note:cloud:dev`、`pnpm voice-note:cloud:dist` 和 `pnpm voice-note:cloud:clean`。清理后下一次 iOS 云打包会重新准备。`pnpm ios:cloud:pack` 也可作为 CLI 打包入口。
 
 ## 分段
 

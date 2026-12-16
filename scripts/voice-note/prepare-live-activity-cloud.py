@@ -34,6 +34,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -336,6 +337,28 @@ def run_build_command(command, what):
         fail('%s失败（exit=%s）。' % (what, result.returncode))
 
 
+def install_build_profile(profile, profile_uuid, directory=None):
+    """Make the selected profile visible to Xcode without replacing existing files."""
+    try:
+        canonical_uuid = str(uuid.UUID(profile_uuid))
+    except (ValueError, AttributeError):
+        fail('描述文件 UUID 无效：%s' % profile_uuid)
+    directory = directory or Path.home() / 'Library/Developer/Xcode/UserData/Provisioning Profiles'
+    destination = directory / (canonical_uuid + '.mobileprovision')
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+        contents = Path(profile).read_bytes()
+        try:
+            with destination.open('xb') as output:
+                output.write(contents)
+        except FileExistsError:
+            if destination.read_bytes() != contents:
+                fail('Xcode 中的描述文件与所选文件内容不同，未覆盖：%s' % destination)
+        print('[voice-note] Xcode 描述文件已就绪：%s' % canonical_uuid)
+    except OSError as error:
+        fail('无法安装 Xcode 描述文件：%s（%s）' % (destination, error))
+
+
 def build_widget_appex(distribution, profile):
     """只编译 Live Activity Widget Extension，生成独立的 .appex。
 
@@ -373,6 +396,8 @@ def build_widget_appex(distribution, profile):
     profile_uuid = str(profile_data.get('UUID', '')).strip()
     if not team or not profile_uuid:
         fail('Live Activity 描述文件缺少 TeamIdentifier / UUID：%s' % profile)
+
+    install_build_profile(profile, profile_uuid)
 
     version_name, version_code = manifest_version()
     configuration = 'Release' if distribution else 'Debug'

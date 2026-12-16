@@ -17,9 +17,29 @@ export function harmonyVoipSource(source) {
   };
 }
 
+export function iosCloudPackMode(env) {
+  if (env.UNI_PLATFORM !== 'app' || env.UNI_APP_PLATFORM !== 'ios' || env.UNI_COMPILE_TARGET) return null;
+  return ['release', 'debug'].includes(env.UNI_APP_PACK_TYPE) ? env.UNI_APP_PACK_TYPE : null;
+}
+
+function prepareIosCloudPack(source, mode) {
+  for (const [command, args, label] of [
+    [process.execPath, [resolve(source, 'scripts/prepare-offline-h5.mjs')], '离线 H5'],
+    ['python3', [resolve(source, 'scripts/voice-note/prepare-live-activity-cloud.py'),
+      ...(mode === 'release' ? ['--distribution'] : []), '--retag-version'], '录音扩展签名'],
+  ]) {
+    console.log(`[ios-cloud] 自动准备${label}…`);
+    const result = spawnSync(command, args, { cwd: source, env: process.env, stdio: 'inherit' });
+    if (result.error) throw result.error;
+    if (result.status !== 0) throw new Error(`[ios-cloud] ${label}准备失败，请检查上方日志`);
+  }
+}
+
 export default function config() {
   const harmony = process.env.UNI_PLATFORM === 'app-harmony';
   const source = process.env.UNI_INPUT_DIR ?? import.meta.dirname;
+  const iosPackMode = iosCloudPackMode(process.env);
+  if (iosPackMode) prepareIosCloudPack(source, iosPackMode);
   if (harmony) {
     // Generate the local profile before HBuilderX copies harmony-configs into the native project.
     const preparation = spawnSync('/bin/bash', [

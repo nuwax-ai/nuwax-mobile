@@ -1,6 +1,7 @@
 import { expect, it } from "vitest";
 import {
   clearImCreationDraft,
+  findImVoteDuplicateOption,
   ImVoteDraftOption,
   imCreationDraftKey,
   imCreationFields,
@@ -30,6 +31,13 @@ it("投票至少两个不同的非空选项，并校验可选链接", () => {
     .toBe("Mobile.ImCreate.voteOptionLength");
   expect(validateImVoteOptions(Array.from({ length: 21 }, (_, i) => option(i + 1, `选项${i}`))))
     .toBe("Mobile.ImCreate.voteOptionLimit");
+});
+
+it("重复选项按首次出现顺序返回序号对，忽略首尾空格与大小写", () => {
+  expect(findImVoteDuplicateOption([option(1, "上午"), option(2, "下午")])).toEqual([]);
+  expect(findImVoteDuplicateOption([option(1, "PDF"), option(2, "pdf")])).toEqual([1, 2]);
+  expect(findImVoteDuplicateOption([option(1, "上午"), option(2, "下午"), option(3, " 上午 ")])).toEqual([1, 3]);
+  expect(findImVoteDuplicateOption([option(1, ""), option(2, "A"), option(3, " a ")])).toEqual([2, 3]);
 });
 
 it("每次打开表单独立初始化，主题长度和必填项遵循各自字段", () => {

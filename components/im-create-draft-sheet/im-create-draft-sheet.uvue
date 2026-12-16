@@ -52,13 +52,19 @@
             <view v-for="(option, index) in voteOptions" :key="option.id" class="draft-option">
               <view class="draft-option__row">
                 <view class="draft-option__marker" />
-                <input v-model="option.label" class="draft-field__input draft-option__input" :maxlength="100" :disabled="voteLocked" :placeholder="optionPlaceholder(index)" />
+                <input v-model="option.label" class="draft-field__input draft-option__input" :maxlength="100" :disabled="voteLocked" :placeholder="t('Mobile.ImCreate.optionPlaceholder')" />
                 <view v-if="!voteLocked && voteOptions.length > 2" class="draft-option__button" hover-class="draft-chip--pressed" @click="removeOption(index)">
                   <svg-icon name="icon-X" size="14" unit="px" color="#c2c1ca" />
                 </view>
               </view>
             </view>
-            <view v-if="!voteLocked" class="draft-add" hover-class="draft-chip--pressed" @click="addOption">
+            <view
+              v-if="!voteLocked"
+              class="draft-add"
+              :class="addOptionDisabled ? 'draft-add--disabled' : ''"
+              :hover-class="addOptionDisabled ? 'none' : 'draft-chip--pressed'"
+              @click="addOption"
+            >
               <svg-icon name="icon-a-Pluscircle" size="18" unit="px" color="#5949df" />
               <text class="draft-add__text">{{ t("Mobile.ImCreate.addOption") }}</text>
             </view>
@@ -117,11 +123,10 @@
         </view>
       </scroll-view>
       <view class="draft-footer">
-        <text v-if="errorKey.length > 0" class="draft-footer__error">{{ t(errorKey) }}</text>
         <text v-if="kind != 'vote' && !voteEditing" class="draft-field__hint">{{ t("Mobile.ImCreate.draftLocalHint") }}</text>
         <view
           class="draft-footer__submit"
-          :class="submitting ? 'draft-footer__submit--busy' : ''"
+          :class="submitting ? 'draft-footer__submit--busy' : (voteCreateIncomplete ? 'draft-footer__submit--disabled' : '')"
           :hover-class="submitting ? 'none' : 'draft-footer__submit--pressed'"
           @click="save"
         >
@@ -147,7 +152,7 @@
     apiImVoteCreate, apiImVoteUpdate, buildImVoteCreateBody, buildImVoteUpdateBody,
     validateImVoteCreate, validateImVoteUpdate,
   } from "@/servers/imVote/imVote";
-  import { apiResCode } from "@/utils/apiResponse";
+  import { apiErrorMessage, apiResCode, apiResMessage } from "@/utils/apiResponse";
   import { SUCCESS_CODE } from "@/constants/codes.constants";
   import { imFormatId } from "@/utils/im/imProtocol";
   import { emptyI18nParams, t as translate } from "@/utils/i18n";
@@ -155,7 +160,7 @@
   import { findImCreationEntry } from "@/utils/im/imCreationEntries";
   import {
     ImCreationField, ImVoteDraftOption, imCreationFields,
-    clearImCreationDraft, readImCreationDraft, validateImVoteOptions, writeImCreationDraft,
+    clearImCreationDraft, findImVoteDuplicateOption, readImCreationDraft, validateImVoteOptions, writeImCreationDraft,
   } from "@/utils/im/imCreationDrafts";
 
   /** 群投票创建/更新成功后上抛，宿主（投票列表页）据此刷新列表；聊天页宿主不监听，行为不变。 */
@@ -168,7 +173,6 @@
   const submitting = ref(false);
   let formGeneration = 0;
   const fields = ref<ImCreationField[]>([]);
-  const errorKey = ref("");
   const voteOptions = ref<ImVoteDraftOption[]>([]);
   const multiple = ref(false);
   const anonymous = ref(false);
@@ -190,6 +194,33 @@
   const voteLink = ref("");
   const voteEditing = computed((): boolean => voteId.value.length > 0);
   const canClearDeadline = computed((): boolean => !voteEditing.value || !voteHasOriginalDeadline.value);
+  /** 投票主题已填写（创建投票实时校验用）。 */
+  const voteTitleFilled = computed((): boolean => {
+    const list = fields.value;
+    for (let i = 0; i < list.length; i++) {
+      if (list[i].key == "title") return list[i].value.trim().length > 0;
+    }
+    return false;
+  });
+  /** 所有已添加选项均非空，且至少两项。 */
+  const voteOptionsFilled = computed((): boolean => {
+    const list = voteOptions.value;
+    if (list.length < 2) return false;
+    for (let i = 0; i < list.length; i++) {
+      if (list[i].label.trim().length == 0) return false;
+    }
+    return true;
+  });
+  /** 创建投票：主题未填、选项少于两项或存在空选项时，发起投票按钮置灰不可点。 */
+  const voteCreateIncomplete = computed((): boolean => {
+    if (kind.value != "vote" || voteEditing.value) return false;
+    return !voteTitleFilled.value || !voteOptionsFilled.value;
+  });
+  /** 创建投票：存在未填写的选项时，添加选项按钮置灰，需先填完当前选项才能继续添加。 */
+  const addOptionDisabled = computed((): boolean => {
+    if (kind.value != "vote" || voteEditing.value) return false;
+    return !voteOptionsFilled.value;
+  });
 
   const title = computed((): string => {
     if (voteEditing.value) return t("Mobile.ImCreate.voteEditFormTitle");
@@ -224,8 +255,40 @@
     return translate(key, emptyI18nParams(), "");
   }
 
-  function optionPlaceholder(index: number): string {
-    return translate("Mobile.ImCreate.optionPlaceholder", objectI18nParams({ number: index + 1 }), "");
+  /** 表单校验/接口错误统一走轻提示，不再在底部按钮上方展示文字。 */
+  function showMessage(key: string): void {
+    if (key.length == 0) return;
+    uni.showToast({ title: t(key), icon: "none" });
+  }
+
+  /** 接口失败统一提示后台返回的 message，缺失时回退通用失败文案。 */
+  function showApiMessage(message: string): void {
+    showMessage(message.length > 0 ? message : "Mobile.Common.operationFailed");
+  }
+
+  /** 选项不足两项或存在空选项。 */
+  function voteOptionsHaveEmpty(): boolean {
+    const list = voteOptions.value;
+    if (list.length < 2) return true;
+    for (let i = 0; i < list.length; i++) {
+      if (list[i].label.trim().length == 0) return true;
+    }
+    return false;
+  }
+
+  /** 选项重复时提示具体重复的两个 1-based 序号，返回是否已命中重复。 */
+  function showDuplicateVoteOptionError(): boolean {
+    const duplicatePair = findImVoteDuplicateOption(voteOptions.value);
+    if (duplicatePair.length < 2) return false;
+    uni.showToast({
+      title: translate(
+        "Mobile.ImCreate.voteOptionDuplicateAt",
+        objectI18nParams({ first: duplicatePair[0], second: duplicatePair[1] }),
+        "",
+      ),
+      icon: "none",
+    });
+    return true;
   }
 
   function modelScopeLabel(scope: string): string {
@@ -303,8 +366,8 @@
       const rawDeadline = saved["deadlineAt"];
       if (typeof rawDeadline == "number") deadlineAt.value = rawDeadline as number;
     }
-    // 新建默认给三行选项（对齐新投票弹窗视觉），编辑模式由 openVoteUpdate 另行填充。
-    while (options.length < 3) options.push(makeOption());
+    // 新建默认给两行选项，编辑模式由 openVoteUpdate 另行填充。
+    while (options.length < 2) options.push(makeOption());
     voteOptions.value = options;
   }
 
@@ -318,7 +381,6 @@
     kind.value = type;
     groupConvId.value = groupId;
     draftKey = "";
-    errorKey.value = "";
     nextOptionId = 1;
     voteId.value = "";
     voteLocked.value = false;
@@ -401,6 +463,7 @@
   }
 
   function addOption(): void {
+    if (addOptionDisabled.value) return;
     if (voteOptions.value.length >= 20) {
       uni.showToast({ title: t("Mobile.ImCreate.voteOptionLimit"), icon: "none" });
       return;
@@ -453,8 +516,6 @@
     const picked = new Date(year, month - 1, day, hour, minute, second).getTime();
     if (isNaN(picked)) return;
     deadlineAt.value = picked;
-    // 之前因截止时间过期报的错，重新选过即消除
-    if (errorKey.value == "Mobile.ImCreate.deadlineExpired") errorKey.value = "";
   }
 
   function toggleTool(tool: string): void {
@@ -493,8 +554,12 @@
   /** 更新已创建的投票：仅发起人、仅进行中由入口保证；有人投票后选项类字段以 null 提交（服务端锁定）。 */
   async function submitVoteUpdate(payload: UTSJSONObject): Promise<void> {
     const title = textValue(payload, "title");
-    errorKey.value = validateImVoteUpdate(voteId.value, title, voteOptions.value, voteLocked.value, deadlineAt.value, Date.now(), voteLink.value);
-    if (errorKey.value.length > 0) return;
+    const updateError = validateImVoteUpdate(voteId.value, title, voteOptions.value, voteLocked.value, deadlineAt.value, Date.now(), voteLink.value);
+    if (updateError.length > 0) {
+      if (updateError == "Mobile.ImCreate.optionDuplicate" && showDuplicateVoteOptionError()) return;
+      showMessage(updateError);
+      return;
+    }
     const body = buildImVoteUpdateBody(voteId.value, title, voteOptions.value, multiple.value, anonymous.value, deadlineAt.value, voteLink.value, voteLocked.value);
     const generation = formGeneration;
     submitting.value = true;
@@ -502,7 +567,7 @@
       const response = await apiImVoteUpdate(body);
       if (generation != formGeneration) return;
       if (apiResCode(response) != SUCCESS_CODE) {
-        errorKey.value = "Mobile.Common.operationFailed";
+        showApiMessage(apiResMessage(response));
         return;
       }
       const popup = popupRef.value;
@@ -510,7 +575,7 @@
       uni.showToast({ title: t("Mobile.ImCreate.voteUpdated"), icon: "none" });
       emit("voteChanged");
     } catch (_error) {
-      if (generation == formGeneration) errorKey.value = "Mobile.ImCreate.voteUpdateResultUnknown";
+      if (generation == formGeneration) showApiMessage(apiErrorMessage(_error));
     } finally {
       if (generation == formGeneration) submitting.value = false;
     }
@@ -518,29 +583,53 @@
 
   async function save(): Promise<void> {
     if (submitting.value) return;
-    errorKey.value = "";
     const payload = new UTSJSONObject();
     const values = fields.value;
     for (let i = 0; i < values.length; i++) {
       const field = values[i];
       const text = field.value.trim();
       if (field.required && text.length == 0) {
-        errorKey.value = "Mobile.ImCreate.requiredFields";
+        if (kind.value == "vote") {
+          showMessage("Mobile.ImCreate.voteTitleRequired");
+          return;
+        }
+        showMessage("Mobile.ImCreate.requiredFields");
         return;
       }
       if (field.maxLength > 0 && text.length > field.maxLength) {
-        errorKey.value = "Mobile.ImCreate.voteTitleTooLong";
+        showMessage("Mobile.ImCreate.voteTitleTooLong");
         return;
       }
       payload[field.key] = text;
     }
     if (kind.value == "vote") {
       if (!voteEditing.value) {
-        errorKey.value = validateImVoteOptions(voteOptions.value);
-        if (errorKey.value.length > 0) return;
+        // 创建投票按顺序校验：主题为空已在上方拦截，这里先拦截空选项，再校验重复/长度等规则
+        if (voteOptionsHaveEmpty()) {
+          showMessage("Mobile.ImCreate.voteOptionRequired");
+          return;
+        }
+        if (showDuplicateVoteOptionError()) return;
+        const optionError = validateImVoteOptions(voteOptions.value);
+        if (optionError.length > 0) {
+          showMessage(optionError);
+          return;
+        }
+      } else if (!voteLocked.value) {
+        // 编辑投票（有人投票后选项锁定，跳过选项校验）：同样先校验空选项与重复序号
+        if (voteOptionsHaveEmpty()) {
+          showMessage("Mobile.ImCreate.voteOptionRequired");
+          return;
+        }
+        if (showDuplicateVoteOptionError()) return;
+        const optionError = validateImVoteOptions(voteOptions.value);
+        if (optionError.length > 0) {
+          showMessage(optionError);
+          return;
+        }
       }
       if (deadlineAt.value > 0 && deadlineAt.value <= Date.now()) {
-        errorKey.value = "Mobile.ImCreate.deadlineExpired";
+        showMessage("Mobile.ImCreate.deadlineExpired");
         return;
       }
       writeVoteFields(payload);
@@ -549,8 +638,12 @@
         return;
       }
       const title = textValue(payload, "title");
-      errorKey.value = validateImVoteCreate(groupConvId.value, title, voteOptions.value, deadlineAt.value, Date.now(), voteLink.value);
-      if (errorKey.value.length > 0) return;
+      const createError = validateImVoteCreate(groupConvId.value, title, voteOptions.value, deadlineAt.value, Date.now(), voteLink.value);
+      if (createError.length > 0) {
+        if (createError == "Mobile.ImCreate.optionDuplicate" && showDuplicateVoteOptionError()) return;
+        showMessage(createError);
+        return;
+      }
       const body = buildImVoteCreateBody(groupConvId.value, title, voteOptions.value, multiple.value, anonymous.value, deadlineAt.value, voteLink.value);
       const generation = formGeneration;
       submitting.value = true;
@@ -558,7 +651,7 @@
         const response = await apiImVoteCreate(body);
         if (generation != formGeneration) return;
         if (apiResCode(response) != SUCCESS_CODE) {
-          errorKey.value = "Mobile.Common.operationFailed";
+          showApiMessage(apiResMessage(response));
           return;
         }
         clearImCreationDraft(draftKey);
@@ -567,7 +660,7 @@
         uni.showToast({ title: t("Mobile.ImCreate.voteCreated"), icon: "none" });
         emit("voteChanged");
       } catch (_error) {
-        if (generation == formGeneration) errorKey.value = "Mobile.ImCreate.voteResultUnknown";
+        if (generation == formGeneration) showApiMessage(apiErrorMessage(_error));
       } finally {
         if (generation == formGeneration) submitting.value = false;
       }
@@ -575,7 +668,7 @@
     }
     if (kind.value == "bot") writeBotFields(payload);
     if (!writeImCreationDraft(draftKey, payload)) {
-      errorKey.value = "Mobile.ImCreate.draftUnavailable";
+      showMessage("Mobile.ImCreate.draftUnavailable");
       return;
     }
     const popup = popupRef.value;
@@ -613,6 +706,7 @@
   .draft-option__button { width: 28px; height: 28px; flex: none; align-items: center; justify-content: center; color: #c2c1ca; cursor: pointer; }
   .draft-add { min-height: 40px; flex-direction: row; align-items: center; align-self: flex-start; }
   .draft-add__text { margin-left: 6px; color: #5147ff; font-size: 14px; }
+  .draft-add--disabled { opacity: 0.45; }
   .draft-toggle { min-height: 52px; flex-direction: row; justify-content: space-between; align-items: center; border-bottom: 1px solid #eeedf1; }
   .draft-toggle--no-line { border-bottom-width: 0; }
   .draft-toggle__label { color: #141416; font-size: 15px; line-height: 22px; }
@@ -632,11 +726,20 @@
   .draft-avatar { margin-right: 10px; padding: 3px; width: 42px; height: 42px; border: 1px solid #eeedf1; border-radius: 21px; }
   .draft-avatar--selected { border-color: #5949df; }
   .draft-avatar__img { flex: 1; border-radius: 19px; }
-  .draft-footer { padding: 9px 18px 2px; border-top: 1px solid #eeedf1; }
-  .draft-footer__error { margin-bottom: 4px; color: #be364d; font-size: 13px; }
-  .draft-footer__submit { margin-top: 7px; height: 50px; background-color: #141416; border-radius: 14px; flex-direction: row; align-items: center; justify-content: center; }
+  .draft-footer { padding: 0 18px 2px; }
+  .draft-footer__submit { height: 50px; background-color: #141416; border-radius: 14px; flex-direction: row; align-items: center; justify-content: center; }
   .draft-footer__submit--pressed { opacity: 0.76; }
   .draft-footer__submit--busy { opacity: 0.76; }
+  .draft-footer__submit--disabled { opacity: 0.4; }
   .draft-footer__submit-loading { margin-right: 8px; flex-direction: row; align-items: center; justify-content: center; }
   .draft-footer__submit-text { color: #fff; font-size: 16px; font-weight: 600; }
+</style>
+
+<style lang="scss">
+  /* #ifdef H5 */
+  /* 本组件弹层 z-index 为 1710，高于 H5 uni-toast 默认 999，需抬高轻提示层级避免被弹层遮挡 */
+  :global(uni-toast) {
+    z-index: 9999 !important;
+  }
+  /* #endif */
 </style>

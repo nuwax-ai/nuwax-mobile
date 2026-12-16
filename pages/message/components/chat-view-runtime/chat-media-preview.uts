@@ -12,8 +12,8 @@ import { openNativeImageViewer } from "@/uni_modules/nuwax-image-viewer";
 import { formatFileSize, isFileCardAtt } from "@/utils/imFileCard";
 // #ifdef APP
 import { lookupLocalMediaFile, resolveLocalMediaFile } from "@/utils/im/localMediaCache";
-// #ifdef APP-HARMONY
-import { peekVerifiedLocalChatImage } from "@/utils/im/localMediaCache";
+// #ifdef APP-HARMONY || APP-IOS
+import { getLocalMediaCacheRevision, peekVerifiedLocalChatImage } from "@/utils/im/localMediaCache";
 import { IMAGE_CHAT_WIDTH, imageWidthVariant } from "@/utils/im/imageWidthVariant";
 // #endif
 import { getImSessionStamp } from "@/utils/im/imSessionScope";
@@ -102,7 +102,7 @@ export class ChatMediaPreview {
     return urls;
   }
 
-  // #ifdef APP-HARMONY
+  // #ifdef APP-HARMONY || APP-IOS
   readonly harmonyPreviewVisible = ref<boolean>(false);
   readonly harmonyPreviewBase = ref<string>("");
   readonly harmonyPreviewUpgrade = ref<string>("");
@@ -111,6 +111,30 @@ export class ChatMediaPreview {
   private harmonyPreviewImages: string[] = [];
   private chatPreviewRequest = 0;
   private harmonyOriginalReady = false;
+  private harmonyPreviewPaths = new Map<string, string>();
+  private harmonyPreviewPathOrder: string[] = [];
+  private harmonyPreviewScope = "";
+
+  private harmonyMemoryPath(url: string): string {
+    const path = this.harmonyPreviewPaths.get(url) ?? "";
+    if (path.length == 0) return "";
+    try {
+      const stats = uni.getFileSystemManager().statSync(path, false);
+      if (stats.length > 0 && stats[0].stats.size > 0) return path;
+    } catch (_error) { /* A temporary file may have been removed by the OS. */ }
+    this.harmonyPreviewPaths.delete(url);
+    return "";
+  }
+
+  private rememberHarmonyPreviewPath(url: string, path: string): void {
+    if (path.length == 0 || path.startsWith("http:") || path.startsWith("https:") || path.startsWith("blob:")) return;
+    if (!this.harmonyPreviewPaths.has(url)) this.harmonyPreviewPathOrder.push(url);
+    this.harmonyPreviewPaths.set(url, path);
+    while (this.harmonyPreviewPathOrder.length > 100) {
+      const oldest = this.harmonyPreviewPathOrder.shift();
+      if (oldest != null) this.harmonyPreviewPaths.delete(oldest);
+    }
+  }
 
   /** A single viewer keeps the cached first frame visible while a larger w variant loads. */
   private openProtectedChatPreview(current: string): void {
@@ -137,6 +161,12 @@ export class ChatMediaPreview {
     this.harmonyOriginalReady = false;
     const stamp = getImSessionStamp();
     const conversation = this.view.session.convId.value;
+    const scope = `${stamp}|${conversation}|${getLocalMediaCacheRevision()}`;
+    if (scope != this.harmonyPreviewScope) {
+      this.harmonyPreviewScope = scope;
+      this.harmonyPreviewPaths.clear();
+      this.harmonyPreviewPathOrder = [];
+    }
     const original = this.harmonyPreviewImages[index];
     const info = uni.getSystemInfoSync();
     const pixelRatio = info.pixelRatio > 0 ? info.pixelRatio : 1;
@@ -145,9 +175,9 @@ export class ChatMediaPreview {
     const width = Math.min(2048, Math.max(896, Math.ceil(windowWidth * pixelRatio / 256) * 256));
     const variant = imageWidthVariant(original, width);
     const thumb = imageWidthVariant(original, IMAGE_CHAT_WIDTH);
-    const originalCached = peekVerifiedLocalChatImage(original, conversation);
-    const previewCached = peekVerifiedLocalChatImage(variant, conversation);
-    const bubbleCached = peekVerifiedLocalChatImage(thumb, conversation);
+    const originalCached = this.harmonyMemoryPath(original) || peekVerifiedLocalChatImage(original, conversation);
+    const previewCached = this.harmonyMemoryPath(variant) || peekVerifiedLocalChatImage(variant, conversation);
+    const bubbleCached = this.harmonyMemoryPath(thumb) || peekVerifiedLocalChatImage(thumb, conversation);
     this.harmonyPreviewIndex.value = index;
     this.harmonyPreviewUpgrade.value = "";
     this.harmonyPreviewBase.value = originalCached.length > 0 ? originalCached : (previewCached.length > 0 ? previewCached : bubbleCached);
@@ -160,9 +190,13 @@ export class ChatMediaPreview {
       if (!this.harmonyPreviewIsCurrent(request, stamp, conversation)) return Promise.resolve("");
       return downloadAuthProtectedFileToTemp(variant);
     }).then((path: string): void => {
+      if (path.length > 0 && scope == this.harmonyPreviewScope && stamp == getImSessionStamp() &&
+          this.view.session.isChatCurrent() && this.view.session.convId.value == conversation &&
+          scope == `${stamp}|${conversation}|${getLocalMediaCacheRevision()}`) this.rememberHarmonyPreviewPath(variant, path);
       if (!this.harmonyPreviewIsCurrent(request, stamp, conversation)) return;
-      if (path.length > 0 && !this.harmonyOriginalReady) this.harmonyPreviewUpgrade.value = path;
-      else if (this.harmonyPreviewBase.value.length == 0) uni.showToast({ title: t("Mobile.Intervention.McpAsk.previewImageFailed"), icon: "none" });
+      if (path.length > 0) {
+        if (!this.harmonyOriginalReady) this.harmonyPreviewUpgrade.value = path;
+      } else if (this.harmonyPreviewBase.value.length == 0) uni.showToast({ title: t("Mobile.Intervention.McpAsk.previewImageFailed"), icon: "none" });
     }).catch((_error: any | null): void => {
       if (this.harmonyPreviewIsCurrent(request, stamp, conversation) && this.harmonyPreviewBase.value.length == 0) {
         uni.showToast({ title: t("Mobile.Intervention.McpAsk.previewImageFailed"), icon: "none" });
@@ -190,6 +224,7 @@ export class ChatMediaPreview {
       return downloadAuthProtectedFileToTemp(original);
     }).then((path: string): void => {
       if (path.length > 0 && this.harmonyPreviewIsCurrent(request, stamp, conversation)) {
+        this.rememberHarmonyPreviewPath(original, path);
         this.harmonyOriginalReady = true;
         this.harmonyPreviewUpgrade.value = path;
       }
@@ -385,7 +420,7 @@ export class ChatMediaPreview {
     this.openAndroidImgPreviewMeasured(original);
     return;
     // #endif
-    // #ifdef APP-HARMONY
+    // #ifdef APP-HARMONY || APP-IOS
     this.openProtectedChatPreview(original);
     return;
     // #endif
@@ -417,7 +452,7 @@ export class ChatMediaPreview {
     this.openAndroidImgPreviewMeasured(original);
     return;
     // #endif
-    // #ifdef APP-HARMONY
+    // #ifdef APP-HARMONY || APP-IOS
     this.openProtectedChatPreview(original);
     return;
     // #endif

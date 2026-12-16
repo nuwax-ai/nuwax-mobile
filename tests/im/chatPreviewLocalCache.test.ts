@@ -23,11 +23,11 @@ function setup(platform: string) {
   const preview = vi.fn();
   const native = vi.fn(() => true);
   const save = vi.fn(async () => {});
-  const uni = { getSystemInfoSync: () => ({ windowWidth: 400, pixelRatio: 3 }), showLoading: vi.fn(), hideLoading: vi.fn(), showToast: vi.fn(), showActionSheet: vi.fn() };
+  const uni = { getSystemInfoSync: () => ({ windowWidth: 400, pixelRatio: 3 }), getFileSystemManager: () => ({ statSync: () => [{ stats: { size: 10 } }] }), showLoading: vi.fn(), hideLoading: vi.fn(), showToast: vi.fn(), showActionSheet: vi.fn() };
   const Preview = loadUtsClass("pages/message/components/chat-view-runtime/chat-media-preview.uts", "ChatMediaPreview", {
     ref: (value: unknown) => ({ value }), uni, t: (key: string) => key,
     isRemoteSvgUrl: () => false, isAuthProtectedFileUrl: (url: string) => url.startsWith("/api/f/"),
-    getImSessionStamp: () => stamp, resolveLocalMediaFile: cache, lookupLocalMediaFile: lookup, peekVerifiedLocalChatImage: (url: string) => entries.get(`${stamp}|${url}`) ?? "", IMAGE_CHAT_WIDTH: 448, imageWidthVariant: (url: string, width: number) => url.startsWith("/api/f/s3/") ? `${url}?w=${width}` : url, fetchAuthProtectedFileAkUrl: sign,
+    getImSessionStamp: () => stamp, getLocalMediaCacheRevision: () => 0, resolveLocalMediaFile: cache, lookupLocalMediaFile: lookup, peekVerifiedLocalChatImage: (url: string) => entries.get(`${stamp}|${url}`) ?? "", IMAGE_CHAT_WIDTH: 448, imageWidthVariant: (url: string, width: number) => url.startsWith("/api/f/s3/") ? `${url}?w=${width}` : url, fetchAuthProtectedFileAkUrl: sign,
     downloadAuthProtectedFileToTemp: download, downloadPreviewImageToTemp: nativeDownload,
     previewImageCompat: preview, openNativeImageViewer: native, savePreviewImageToAlbumInApp: save,
   }, platform);
@@ -73,8 +73,8 @@ it("does not deliver an Android download after the account changes", async () =>
   expect(ok).not.toHaveBeenCalled();
 });
 
-it("shows the cached bubble immediately and upgrades to a distinct preview width", async () => {
-  const s = setup("APP-HARMONY");
+it.each(["APP-HARMONY", "APP-IOS"])("shows the cached bubble immediately and upgrades to a distinct preview width on %s", async (platform) => {
+  const s = setup(platform);
   s.entries.set(`alice|${s.origin}?w=448`, "/cache/bubble.jpg");
   let finish!: (path: string) => void;
   s.download.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
@@ -93,8 +93,8 @@ it("shows the cached bubble immediately and upgrades to a distinct preview width
   expect(s.download).toHaveBeenCalledTimes(1);
 });
 
-it("uses the cached original immediately even if another gallery image is missing", () => {
-  const s = setup("APP-HARMONY");
+it.each(["APP-HARMONY", "APP-IOS"])("uses the cached original immediately even if another gallery image is missing on %s", (platform) => {
+  const s = setup(platform);
   s.entries.set(`alice|${s.origin}`, "/cache/original.jpg");
   const other = Object.assign(new ImMsgRow(), { msgType: "image", imageUrl: "/api/f/s3/other.jpg" });
   s.view.view.timeline.messages.value.push(other);
@@ -150,4 +150,17 @@ it("saves the original resource, and ignores a save after changing account", () 
   s.switchAccount();
   callback({ tapIndex: 0 });
   expect(s.save).toHaveBeenCalledTimes(1);
+});
+
+it.each(["APP-HARMONY", "APP-IOS"])("retains an already displayed preview without a persistent index on %s", async (platform) => {
+  const s = setup(platform);
+  s.view.handleImageMsgTap(s.row);
+  await vi.waitFor(() => expect(s.view.harmonyPreviewUpgrade.value).toBe("/tmp/original.jpg"));
+  s.entries.clear(); // Simulate an unavailable or read-only persistent index.
+  const other = Object.assign(new ImMsgRow(), { msgType: "image", imageUrl: "/local/other.jpg" });
+  s.view.view.timeline.messages.value.push(other);
+  s.view.handleImageMsgTap(other);
+  s.view.showHarmonyPreviewImage(0);
+  expect(s.view.harmonyPreviewBase.value).toBe("/tmp/original.jpg");
+  expect(s.download).toHaveBeenCalledTimes(1);
 });

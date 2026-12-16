@@ -2,7 +2,7 @@ import { expect, it, vi } from "vitest";
 import { ImMsgAtt, ImMsgRow } from "../../pages/message/components/chat-view-model/message-types.uts";
 import { loadUtsClass } from "./runtimeHarness";
 
-it.each(["APP-ANDROID", "APP-IOS"])("opens original image URLs instead of display variants on %s", (platform) => {
+it.each(["APP-ANDROID"])("opens original image URLs instead of display variants on %s", (platform) => {
   const image = Object.assign(new ImMsgRow(), { msgId: "1", msgType: "image", imageUrl: "/api/f/s3/a.png?ak=x&w=448" });
   const attachment = Object.assign(new ImMsgAtt(), { url: "/api/f/s3/b.png?ak=y&w=448" });
   const rich = Object.assign(new ImMsgRow(), { msgId: "2", imageAtts: [attachment] });

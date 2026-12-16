@@ -10,9 +10,10 @@
       <view class="vd-header__title-wrap">
         <text class="vd-header__title">{{ t("Mobile.ImVote.detailTitle") }}</text>
       </view>
-      <view class="vd-header__btn" hover-class="vd-header__btn--active" @click="openMenu">
+      <view v-if="isCreator" class="vd-header__btn" hover-class="vd-header__btn--active" @click="openMenu">
         <svg-icon name="icon-More" size="20" unit="px" color="#17171a" />
       </view>
+      <view v-else class="vd-header__btn" />
     </view>
 
     <scroll-view class="vd-body" direction="vertical" :show-scrollbar="false">
@@ -58,13 +59,6 @@
       </view>
     </scroll-view>
 
-    <!-- 投票/改票确认条：选择与已投不同时出现 -->
-    <view v-if="dirty && canVote" class="vd-submit-wrap">
-      <view class="vd-submit" hover-class="vd-submit--active" @click="submitVote">
-        <text class="vd-submit__text">{{ t(hasVoted ? "Mobile.ImVote.changeVote" : "Mobile.ImVote.submitVote") }}</text>
-      </view>
-    </view>
-
     <!-- 编辑投票：复用群投票表单（openVoteUpdate），更新成功回来刷新详情 -->
     <im-create-draft-sheet ref="draftRef" @vote-changed="loadDetail" />
 
@@ -80,7 +74,7 @@
       :z-index="1700"
     >
       <view class="vd-sheet">
-        <view class="vd-sheet__row" hover-class="vd-sheet__row--active" @click="chooseSheetAction('edit')">
+        <view v-if="statusActive" class="vd-sheet__row" hover-class="vd-sheet__row--active" @click="chooseSheetAction('edit')">
           <text class="vd-sheet__text">{{ t("Mobile.ImVote.menuEdit") }}</text>
         </view>
         <view class="vd-sheet__row" hover-class="vd-sheet__row--active" @click="chooseSheetAction('delete')">
@@ -105,13 +99,15 @@
   } from "@/servers/imVote/imVote";
   import { apiResCode, apiResData, apiResMessage } from "@/utils/apiResponse";
   import { SUCCESS_CODE } from "@/constants/codes.constants";
-  import { getCachedConvMembers } from "@/utils/im/convMembersCache";
+  import { getCachedConvMembers, setCachedConvMembers } from "@/utils/im/convMembersCache";
   import { imFormatId } from "@/utils/im/imProtocol";
+  import { ensureMyUserIdReady, resolveMyUserId } from "@/utils/im/currentUserId";
   import {
     imVoteAnonymityLabel, imVoteFormatPercent, imVoteJoin, imVoteModeLabel,
     imVoteNumber, imVoteNumberArray, imVoteObjectArray, imVoteParseTime,
     imVoteRelativeTime, imVoteText,
   } from "@/utils/im/imVoteDisplay";
+  import { imVoteApplyPendingVote } from "@/utils/im/imVoteTally";
   import { getSafeAreaBottom } from "@/utils/system.uts";
   import { switchMainTab } from "@/utils/mainTabNavigation";
   import { emptyI18nParams, t as translateFn } from "@/utils/i18n";
@@ -123,6 +119,8 @@
   class VoteOptionView {
     no: number = 0;
     content: string = "";
+    /** 服务端返回的已提交票数，切换选择时以此为基数实时重算。 */
+    baseCount: number = 0;
     count: number = 0;
     countText: string = "";
     percent: number = 0;
@@ -147,6 +145,8 @@
   const descriptionText = ref("");
   const footnoteText = ref("");
   const creatorName = ref("");
+  const creatorId = ref("");
+  const myUserId = ref("");
   const hasVoted = ref(false);
   const statusActive = ref(true);
   const multiSelect = ref(false);
@@ -154,9 +154,24 @@
   const options = ref<VoteOptionView[]>([]);
   const myVoteNos = ref<number[]>([]);
   const selectedNos = ref<number[]>([]);
-  const submitting = ref(false);
+  /** 最近一次服务端确认的投票选择，接口失败时回滚到这里。 */
+  const confirmedNos = ref<number[]>([]);
+  /** 当前投票总票数（各选项票数之和），切换选择时实时更新。 */
+  const totalVotes = ref<number>(0);
+  /** 服务端返回的已参与人数，用于底部「N 人已参与」实时预览。 */
+  const baseVotedCount = ref<number>(0);
   let actionBusy = false;
   let sheetActionTimer = 0;
+  /** 投票提交串行队列：请求进行中再次切换时只保留最新的目标选择。 */
+  let voteSyncing = false;
+  let hasPendingVote = false;
+  let pendingNos: number[] = [];
+  /** 改票成功后的详情刷新防抖计时器。 */
+  let detailRefreshTimer = 0;
+  const DETAIL_REFRESH_DEBOUNCE_MS = 300;
+  /** 详情请求序号：选择变化时递增，丢弃过期的详情响应。 */
+  let detailRequestSeq = 0;
+  let pageAlive = true;
 
   function sameNos(a: number[], b: number[]): boolean {
     if (a.length != b.length) return false;
@@ -167,8 +182,12 @@
   }
 
   const canVote = computed((): boolean => statusActive.value && (deadlineMs.value <= 0 || deadlineMs.value > Date.now()));
-
-  const dirty = computed((): boolean => !sameNos(selectedNos.value, myVoteNos.value));
+  /** 右上角「…」及修改/删除入口仅发起人可用；当前账号 ID 未就绪时不展示。 */
+  const isCreator = computed((): boolean => {
+    const mine = myUserId.value;
+    const creator = creatorId.value;
+    return mine.length > 0 && creator.length > 0 && mine == creator;
+  });
 
   function memberNameFrom(records: UTSJSONObject[] | null, userId: string): string {
     if (records == null) return "";
@@ -183,8 +202,14 @@
     return "";
   }
 
-  /** 发起人昵称：优先成员缓存，未命中再拉群成员；仍无则回落「用户{id}」。 */
+  /** 本页当前已解析过的发起人标识（group|uid），防止改票后刷新详情重复拉群成员。 */
+  let creatorResolvedKey = "";
+
+  /** 发起人昵称：优先成员缓存，未命中再拉群成员并回写缓存；仍无则回落「用户{id}」。 */
   async function resolveCreatorName(group: string, uid: string): Promise<void> {
+    const key = group + "|" + uid;
+    if (creatorResolvedKey == key) return;
+    creatorResolvedKey = key;
     creatorName.value = translateFn("Mobile.ImVote.userFallback", objectI18nParams({ id: uid }), "");
     if (uid.length == 0) return;
     const cached = getCachedConvMembers(group);
@@ -196,6 +221,7 @@
     if (group.length == 0) return;
     try {
       const records = await apiImConvMembersAll(group);
+      if (records != null) setCachedConvMembers(group, records);
       const name = memberNameFrom(records, uid);
       if (name.length > 0) creatorName.value = name;
     } catch (_error) {
@@ -203,13 +229,60 @@
     }
   }
 
-  function refreshOptionSelection(): void {
+  /** 底部参与人数：未投过票的用户选择选项后实时 +1，切换已投选项人数不变。 */
+  function previewVotedCount(): number {
+    const added = !hasVoted.value && myVoteNos.value.length == 0 && selectedNos.value.length > 0 ? 1 : 0;
+    return baseVotedCount.value + added;
+  }
+
+  /** 按当前选择重算底部说明（参与人数 + 已提交的「我投的是」）。 */
+  function updateFootnote(): void {
+    const list = options.value;
+    const footParts: string[] = [];
+    footParts.push(translateFn("Mobile.ImVote.metaParticipated", objectI18nParams({ count: previewVotedCount() }), ""));
+    if (myVoteNos.value.length > 0) {
+      const joiner = t("Mobile.ImVote.choiceJoiner");
+      let choice = "";
+      for (let i = 0; i < list.length; i++) {
+        const opt = list[i];
+        if (myVoteNos.value.indexOf(opt.no) < 0) continue;
+        if (choice.length > 0) choice += joiner;
+        choice += opt.content;
+      }
+      if (choice.length > 0) {
+        footParts.push(translateFn("Mobile.ImVote.detailMyVote", objectI18nParams({ choice: choice }), ""));
+      }
+    }
+    footnoteText.value = imVoteJoin(footParts);
+  }
+
+  /** 用户切换选项时实时重算每一项的票数、占比、进度条与总票数。 */
+  function refreshVotePreview(): void {
     const list = options.value;
     const chosen = selectedNos.value;
+    const nos: number[] = [];
+    const baseCounts: number[] = [];
     for (let i = 0; i < list.length; i++) {
-      list[i].selected = chosen.indexOf(list[i].no) >= 0;
+      nos.push(list[i].no);
+      baseCounts.push(list[i].baseCount);
+    }
+    const tally = imVoteApplyPendingVote(nos, baseCounts, myVoteNos.value, chosen);
+    totalVotes.value = tally.total;
+    for (let i = 0; i < list.length; i++) {
+      const opt = list[i];
+      if (i < tally.options.length) {
+        const row = tally.options[i];
+        opt.count = row.count;
+        opt.percent = row.percent;
+      }
+      opt.selected = chosen.indexOf(opt.no) >= 0;
+      opt.countText = translateFn("Mobile.ImVote.voteCount", objectI18nParams({ count: opt.count }), "");
+      opt.percentText = imVoteFormatPercent(opt.percent);
+      const clamped = Math.min(100, Math.max(0, opt.percent));
+      opt.barWidth = `${clamped}%`;
     }
     options.value = list.slice();
+    updateFootnote();
   }
 
   function applyDetail(data: UTSJSONObject): void {
@@ -224,10 +297,13 @@
     hasVoted.value = data["hasVoted"] == true;
     myVoteNos.value = imVoteNumberArray(data, "myVote");
     selectedNos.value = myVoteNos.value.slice();
+    confirmedNos.value = myVoteNos.value.slice();
+    baseVotedCount.value = imVoteNumber(data, "votedCount");
 
     const group = convId.value.length > 0 ? convId.value : imFormatId(data["groupConvId"]);
     if (convId.value.length == 0) convId.value = group;
     const uid = imFormatId(data["creatorId"]);
+    creatorId.value = uid;
     if (uid.length > 0) resolveCreatorName(group, uid);
 
     // 副标题：单选/多选 · 实名/匿名 · 截止时间
@@ -256,7 +332,8 @@
       const opt = new VoteOptionView();
       opt.no = imVoteNumber(row, "no");
       opt.content = imVoteText(row, "content");
-      opt.count = imVoteNumber(row, "count");
+      opt.baseCount = imVoteNumber(row, "count");
+      opt.count = opt.baseCount;
       opt.percent = imVoteNumber(row, "percent");
       opt.selected = selectedNos.value.indexOf(opt.no) >= 0;
       opt.countText = translateFn("Mobile.ImVote.voteCount", objectI18nParams({ count: opt.count }), "");
@@ -273,31 +350,22 @@
       opt.barWidth = `${clamped}%`;
     }
     options.value = list;
+    totalVotes.value = totalCount;
 
     // 底部说明：参与人数 + 我投的是「…」
-    const votedCount = imVoteNumber(data, "votedCount");
-    const footParts: string[] = [];
-    footParts.push(translateFn("Mobile.ImVote.metaParticipated", objectI18nParams({ count: votedCount }), ""));
-    if (myVoteNos.value.length > 0) {
-      const joiner = t("Mobile.ImVote.choiceJoiner");
-      let choice = "";
-      for (let i = 0; i < list.length; i++) {
-        const opt = list[i];
-        if (myVoteNos.value.indexOf(opt.no) < 0) continue;
-        if (choice.length > 0) choice += joiner;
-        choice += opt.content;
-      }
-      if (choice.length > 0) {
-        footParts.push(translateFn("Mobile.ImVote.detailMyVote", objectI18nParams({ choice: choice }), ""));
-      }
-    }
-    footnoteText.value = imVoteJoin(footParts);
+    updateFootnote();
   }
 
   async function loadDetail(): Promise<void> {
     if (voteId.value.length == 0 || !validateImVoteId(voteId.value)) return;
+    // 先确保当前账号身份就绪，否则 H5 冷启动时 isCreator 误判为非发起人，右上角菜单不展示
+    await ensureMyUserIdReady();
+    myUserId.value = resolveMyUserId();
+    const seq = detailRequestSeq + 1;
+    detailRequestSeq = seq;
     try {
       const res = await apiImVoteDetail(buildImVoteIdBody(voteId.value));
+      if (seq != detailRequestSeq) return;
       if (apiResCode(res) != SUCCESS_CODE) {
         const message = apiResMessage(res);
         uni.showToast({ title: message.length > 0 ? message : t("Mobile.Common.operationFailed"), icon: "none" });
@@ -312,57 +380,115 @@
       }
       applyDetail(dataRaw as UTSJSONObject);
     } catch (_error) {
+      if (seq != detailRequestSeq) return;
       uni.showToast({ title: t("Mobile.Common.operationFailed"), icon: "none" });
     } finally {
-      loaded.value = true;
+      if (seq == detailRequestSeq) loaded.value = true;
     }
+  }
+
+  function clearDetailRefreshTimer(): void {
+    if (detailRefreshTimer != 0) {
+      clearTimeout(detailRefreshTimer);
+      detailRefreshTimer = 0;
+    }
+  }
+
+  /** 改票成功后防抖拉取最新详情，避免连续切换触发多次详情请求。 */
+  function scheduleDetailRefresh(): void {
+    if (!pageAlive) return;
+    clearDetailRefreshTimer();
+    detailRefreshTimer = setTimeout((): void => {
+      detailRefreshTimer = 0;
+      loadDetail();
+    }, DETAIL_REFRESH_DEBOUNCE_MS) as number;
+  }
+
+  /** 接口失败：取消待提交目标，恢复到最近一次成功的选项与投票状态。 */
+  function rollbackVoteSelection(): void {
+    selectedNos.value = confirmedNos.value.slice();
+    refreshVotePreview();
+  }
+
+  function handleVoteSubmitFailure(message: string): void {
+    voteSyncing = false;
+    hasPendingVote = false;
+    pendingNos = [];
+    rollbackVoteSelection();
+    uni.showToast({ title: message.length > 0 ? message : t("Mobile.Common.operationFailed"), icon: "none" });
+  }
+
+  /** 串行提交投票：请求进行中再次切换时只保留最新选择，完成后自动续发。 */
+  async function sendVoteRequest(targetNos: number[]): Promise<void> {
+    let current = targetNos.slice();
+    let finished = false;
+    while (!finished) {
+      try {
+        const res = await apiImVoteSubmit(buildImVoteSubmitBody(voteId.value, current));
+        if (!pageAlive) return;
+        if (apiResCode(res) != SUCCESS_CODE) {
+          handleVoteSubmitFailure(apiResMessage(res));
+          return;
+        }
+        confirmedNos.value = current.slice();
+        if (hasPendingVote) {
+          const next = pendingNos.slice();
+          hasPendingVote = false;
+          pendingNos = [];
+          if (!sameNos(next, confirmedNos.value)) {
+            current = next;
+            continue;
+          }
+        }
+        finished = true;
+      } catch (_error) {
+        if (!pageAlive) return;
+        handleVoteSubmitFailure("");
+        return;
+      }
+    }
+    voteSyncing = false;
+    scheduleDetailRefresh();
+  }
+
+  function submitSelection(targetNos: number[]): void {
+    if (voteSyncing) {
+      hasPendingVote = true;
+      pendingNos = targetNos.slice();
+      return;
+    }
+    voteSyncing = true;
+    sendVoteRequest(targetNos);
   }
 
   function toggleOption(no: number): void {
-    if (!canVote.value || submitting.value) return;
-    if (!multiSelect.value) {
-      selectedNos.value = [no];
-    } else {
-      const next = selectedNos.value.slice();
-      const idx = next.indexOf(no);
-      if (idx >= 0) {
-        next.splice(idx, 1);
-      } else {
-        next.push(no);
-      }
-      selectedNos.value = next;
-    }
-    refreshOptionSelection();
-  }
-
-  async function submitVote(): Promise<void> {
-    if (submitting.value) return;
     if (!canVote.value) return;
-    if (selectedNos.value.length == 0) {
-      uni.showToast({ title: t("Mobile.ImVote.selectOptionFirst"), icon: "none" });
-      return;
-    }
-    if (!multiSelect.value && selectedNos.value.length != 1) {
-      uni.showToast({ title: t("Mobile.ImVote.selectOptionFirst"), icon: "none" });
-      return;
-    }
-    submitting.value = true;
-    try {
-      const res = await apiImVoteSubmit(buildImVoteSubmitBody(voteId.value, selectedNos.value));
-      if (apiResCode(res) != SUCCESS_CODE) {
-        const message = apiResMessage(res);
-        uni.showToast({ title: message.length > 0 ? message : t("Mobile.Common.operationFailed"), icon: "none" });
-        submitting.value = false;
+    let next: number[] = [];
+    if (!multiSelect.value) {
+      // 单选：点已选项不重复提交，点其他项即互相切换
+      if (selectedNos.value.length == 1 && selectedNos.value[0] == no) return;
+      next = [no];
+    } else {
+      const arr = selectedNos.value.slice();
+      const idx = arr.indexOf(no);
+      if (idx >= 0) {
+        arr.splice(idx, 1);
+      } else {
+        arr.push(no);
+      }
+      // 多选至少保留一项，取消最后一项不提交
+      if (arr.length == 0) {
+        uni.showToast({ title: t("Mobile.ImVote.selectOptionFirst"), icon: "none" });
         return;
       }
-      uni.showToast({ title: t("Mobile.ImVote.voteSubmitted"), icon: "none" });
-      submitting.value = false;
-      await loadDetail();
-      return;
-    } catch (_error) {
-      uni.showToast({ title: t("Mobile.Common.operationFailed"), icon: "none" });
+      next = arr;
     }
-    submitting.value = false;
+    // 先本地乐观计算票数/比例，同时使进行中的旧详情响应失效
+    clearDetailRefreshTimer();
+    detailRequestSeq++;
+    selectedNos.value = next;
+    refreshVotePreview();
+    submitSelection(next);
   }
 
   function sendToChat(): void {
@@ -373,7 +499,7 @@
   function openEdit(): void {
     const raw = rawVote.value;
     const proxy = draftRef.value;
-    if (raw == null || proxy == null || convId.value.length == 0 || actionBusy) return;
+    if (raw == null || proxy == null || convId.value.length == 0 || actionBusy || !statusActive.value || !isCreator.value) return;
     proxy.$callMethod("openVoteUpdate", raw, convId.value);
   }
 
@@ -414,7 +540,7 @@
 
   /** 右上角「…」打开底部操作面板（修改投票 / 删除投票 / 取消）。 */
   function openMenu(): void {
-    if (voteId.value.length == 0 || actionBusy) return;
+    if (voteId.value.length == 0 || actionBusy || !isCreator.value) return;
     const proxy = sheetRef.value;
     if (proxy != null) proxy.$callMethod("open");
   }
@@ -468,8 +594,11 @@
   });
 
   onUnmounted(() => {
+    pageAlive = false;
     if (sheetActionTimer != 0) clearTimeout(sheetActionTimer);
     sheetActionTimer = 0;
+    clearDetailRefreshTimer();
+    detailRequestSeq++;
   });
 </script>
 
@@ -674,30 +803,6 @@
     font-size: 13px;
     line-height: 20px;
     color: #8f8f94;
-  }
-
-  .vd-submit-wrap {
-    padding: 10px 16px 12px;
-    background-color: #ffffff;
-    border-top: 1px solid #f2f2f7;
-  }
-
-  .vd-submit {
-    height: 48px;
-    border-radius: 12px;
-    background-color: #17171a;
-    align-items: center;
-    justify-content: center;
-  }
-
-  .vd-submit--active {
-    opacity: 0.76;
-  }
-
-  .vd-submit__text {
-    color: #ffffff;
-    font-size: 16px;
-    font-weight: 600;
   }
 
   .vd-sheet {

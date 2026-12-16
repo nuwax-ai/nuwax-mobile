@@ -18,7 +18,9 @@ const fake = vi.hoisted(() => ({
   busyBanner: vi.fn(),
   token: 'fixture',
 }));
+const diagnostics = vi.hoisted(() => ({ track: vi.fn() }));
 
+vi.mock('../../utils/diagnostics/index.uts', () => ({ trackDiagnostic: diagnostics.track }));
 vi.mock('vue', () => ({ ref: (value: unknown) => ({ value }) }));
 vi.mock('../../servers/voip.uts', () => ({
   apiCallCapabilities: fake.capabilities,
@@ -86,6 +88,7 @@ beforeEach(() => {
   fake.startRingback.mockClear(); fake.stopRingback.mockClear();
   fake.busyBanner.mockClear();
   fake.settings.mockClear();
+  diagnostics.track.mockClear();
 });
 
 afterEach(() => { clearVoipSession(); vi.useRealTimers(); vi.unstubAllGlobals(); });
@@ -293,6 +296,40 @@ describe('incoming actions and event isolation', () => {
     expect(voipAudioRoutes.value).toEqual([]); expect(voipPermissionPending.value).toBe(false); expect(voipAudioInterrupted.value).toBe(false);
     expect(voipSpeaker.value).toBe(false);
     expect(voipAudioRoute.value).toBe('');
+  });
+});
+
+describe('native diagnostics forwarding', () => {
+  it('forwards control, incoming and expiry stages with their numeric value', async () => {
+    await bootstrapVoip();
+    const scope = fake.commands.find(c => c.op === 'initialize').scope;
+    fake.events.push(
+      { type: 'nativeDiagnostic', scope, stage: 'control', result: 'authenticated', action: 'none', category: 'other', background: true, observedAt: Date.now(), value: 0 },
+      { type: 'nativeDiagnostic', scope, stage: 'incoming', result: 'push', action: 'none', category: 'snapshot', background: true, observedAt: Date.now(), value: 0 },
+      { type: 'nativeDiagnostic', scope, stage: 'expiry', result: 'paused', action: 'none', category: 'snapshot', background: false, observedAt: Date.now(), value: 65000 },
+      { type: 'nativeDiagnostic', scope, stage: 'signal', result: 'unknown_stage_value', action: 'answered', category: 'other', background: false, observedAt: Date.now(), value: 0 },
+    );
+    await vi.advanceTimersByTimeAsync(100);
+    const fields = diagnostics.track.mock.calls
+      .filter(call => call[0] == 'media.native')
+      .map(call => call[1]?.fields ?? '');
+    expect(fields.some(value => value.includes('stage=control result=authenticated'))).toBe(true);
+    expect(fields.some(value => value.includes('stage=incoming result=push'))).toBe(true);
+    expect(fields.some(value => value.includes('stage=expiry result=paused') && value.includes('value=65000'))).toBe(true);
+    expect(fields.some(value => value.includes('unknown_stage_value'))).toBe(false);
+  });
+
+  it('marks a ringing snapshot that arrives already past its deadline', async () => {
+    await bootstrapVoip();
+    const scope = fake.commands.find(c => c.op === 'initialize').scope;
+    fake.events.push({ type: 'snapshot', scope, nativeIncomingUI: true, snapshot: {
+      callId: 'stale', convId: 'chat', version: 1, state: 'ringing',
+      callerId: 'bob', calleeId: 'alice', callerDeviceId: 'b1', mediaType: 'audio',
+      expiresAt: Date.now() - 1,
+    } });
+    await vi.advanceTimersByTimeAsync(100);
+    const snapshotLog = diagnostics.track.mock.calls.find(call => call[0] == 'voip.native.snapshot');
+    expect(snapshotLog?.[1]?.fields).toContain('expired=1');
   });
 });
 

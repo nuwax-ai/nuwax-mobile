@@ -1,5 +1,5 @@
 /**
- * 日程 / 待办接口类型，对齐 /api/calendar/update、/api/calendar/status、/api/calendar/reopen、/api/calendar/revert-complete、/api/calendar/complete-submission、/api/calendar/participant/uncomplete、/api/calendar/participant/submission 等。
+ * 日程 / 待办接口类型，对齐 /api/calendar/update、/api/calendar/submit、/api/calendar/reopen、/api/calendar/complete-submission、/api/calendar/participant/uncomplete、/api/calendar/participant/submission 等。
  *
  * 响应运行时恒为 UTSJSONObject，本文件的 interface 只作字段说明，禁止强转。
  * id、creatorId 为 int64，调用方按十进制字符串读写，避免经 number 丢精度。
@@ -83,9 +83,10 @@ export class CalendarSubmissionUpdateReq {
 }
 
 /**
- * 我的日程 / 待办查询入参（CalendarEventQueryReq）。
- * 用于 list-my-created / list-my-participated / list-my-created-and-participated / list/my / list-by-group 等列表接口；请求体可省略。
- * beginTime 含、endTime 不含；两者都不传时为默认视图：未完成全量 + 已结束前后 90 天。
+ * 我的日程 / 待办查询条件（CalendarEventQueryReq）。
+ * 作为分页列表接口（list-my-created / list-my-participated / list-my-created-and-participated / list-by-group）
+ * 的 PageQueryVo queryFilter 使用；list/my 等旧列表接口直接作为请求体。
+ * 分页接口只认传了的条件，不传不筛（没有默认时间窗口）；beginTime 含、endTime 不含。
  * 字段为 null 时不提交。
  */
 export class CalendarEventQueryReq {
@@ -104,9 +105,24 @@ export class CalendarEventQueryReq {
 }
 
 /**
- * 联系人工作日程查询入参。
- * 结果含该联系人自己的日程及其参与的日程。服务端会校验好友关系。
- * 字段为 null 时不提交。
+ * 日程 / 待办分页查询入参（PageQueryVoCalendarEventQueryReq）。
+ * 用于 list-my-created / list-my-participated / list-my-created-and-participated / list-by-group：
+ * 请求体 {queryFilter, current, pageSize}；queryFilter 字段都可选，只认传了的条件，不传不筛（没有默认时间窗口）。
+ * 排序固定：未完成→搁置→已完成、有效时间升序（没日期的排最后）、优先级降序。
+ */
+export class CalendarEventPageQueryReq {
+  /** 查询条件；字段都可选，不传=不筛 */
+  queryFilter: CalendarEventQueryReq = new CalendarEventQueryReq();
+  /** 当前页，从 1 开始 */
+  current: number = 1;
+  /** 每页条数 */
+  pageSize: number = 10;
+}
+
+/**
+ * 联系人工作日程查询条件（CalendarContactQueryReq）。
+ * 作为 list-by-contact 分页接口的 queryFilter 使用：仅 WORK、含联系人参与的日程，
+ * 服务端校验有效联系人；contactUserId 必填。字段为 null 时不提交。
  */
 export class CalendarContactQueryReq {
   /** 窗口开始时间（epoch 毫秒十进制字符串）。null 表示不提交。 */
@@ -121,8 +137,23 @@ export class CalendarContactQueryReq {
   keyword: string | null = null;
   /** 群会话 ID（int64 十进制字符串）。null 表示不按群过滤。 */
   groupConvId: string | null = null;
-  /** 联系人用户 ID（int64 十进制字符串） */
+  /** 联系人用户 ID（int64 十进制字符串，必填；须为有效联系人） */
   contactUserId: string | null = null;
+}
+
+/**
+ * 联系人工作日程分页查询入参（PageQueryVoCalendarContactQueryReq）。
+ * POST /api/calendar/list-by-contact 请求体：{queryFilter, current, pageSize}；
+ * queryFilter 字段都可选，但 contactUserId 必填；不传不筛（没有默认时间窗口）。
+ * 排序同 list-my-created。
+ */
+export class CalendarContactPageQueryReq {
+  /** 联系人工作日程查询条件 */
+  queryFilter: CalendarContactQueryReq = new CalendarContactQueryReq();
+  /** 当前页，从 1 开始 */
+  current: number = 1;
+  /** 每页条数 */
+  pageSize: number = 10;
 }
 
 /**
@@ -158,6 +189,8 @@ export class CalendarExtraField {
 
 /** 完成时提交的附件。 */
 export interface CalendarAttachmentDto {
+  /** 文件 key */
+  fileKey: string;
   /** 文件名 */
   fileName: string;
   /** 文件 URL（已加 AK，可直接访问） */
@@ -323,17 +356,20 @@ export class CalendarEventUpdateDto {
 }
 
 /**
- * 状态切换入参（CalendarStatusReq）。
- * 创建者切整体状态用 /api/calendar/status：待办在 PENDING-待办 / ACTIVE-进行中 / COMPLETED-已完成 / ON_HOLD-搁置
+ * 提交入参（CalendarSubmitReq）：状态 + 附件 / 补充说明一次提交，三者都可选。
+ * 创建者提交整体用 /api/calendar/submit：待办在 PENDING-待办 / ACTIVE-进行中 / COMPLETED-已完成 / ON_HOLD-搁置
  * 四态任意互切；工作日程只能切到 COMPLETED。搁置与已完成不发到期提醒。
- * 参与人切自己的状态用 /api/calendar/participant/status（仅待办、仅本人，四态任意互切，整体已完成时也能切）。
- * 目标状态与当前状态相同时只更新提交内容（completeFileKeys / completeRemark）。
+ * 参与人提交自己用 /api/calendar/participant/submit（仅待办、仅本人，四态任意互切，整体已完成时也能切）。
+ * status 不传或等于当前状态时只更新提交内容（completeFileKeys / completeRemark）。
  */
-export class CalendarStatusReq {
+export class CalendarSubmitReq {
   /** 事件 ID（int64 十进制字符串），必填。 */
   id: string = "";
-  /** 目标状态，可用值 PENDING、ACTIVE、COMPLETED、ON_HOLD。必填。 */
-  status: string = "";
+  /**
+   * 目标状态，可用值 PENDING、ACTIVE、COMPLETED、ON_HOLD。
+   * 不传（null）= 不切状态，只更新附件 / 补充说明；传当前状态效果相同。
+   */
+  status: string | null = null;
   /**
    * 提交的文件 key 列表：null 表示不变，空数组表示清空；
    * 切到已完成且待办要求提交文件时，以切换后的附件为准，不能为空。
@@ -449,6 +485,24 @@ export interface CalendarEventDto {
 }
 
 /**
+ * 分页响应（SuperPageCalendarEventDto），用于 list-my-created / list-my-participated /
+ * list-my-created-and-participated / list-by-group / list-by-contact。
+ * data 为 {records,total,size,current,pages}；运行时为 UTSJSONObject，读取时按字符串转数字。
+ */
+export interface CalendarEventPageDto {
+  /** 当前页记录 */
+  records: CalendarEventDto[];
+  /** 总条数（int64） */
+  total: string;
+  /** 每页条数（int64） */
+  size: string;
+  /** 当前页（int64，从 1 开始） */
+  current: string;
+  /** 总页数（int64） */
+  pages: string;
+}
+
+/**
  * 重复系列中的单个实例（Occurrence）。
  * id 为 int64，按十进制字符串读取，可直接用于 /update、/delete、/detail、/status。
  */
@@ -491,8 +545,26 @@ export interface CalendarRepeatDetailDto {
  * event 运行时为 UTSJSONObject，按 CalendarEventDto 读取，不要强转。
  */
 export interface CalendarInvitationDto {
-  /** 被邀请的日程 */
+  /** 被邀请的日程（不含创建者的提交内容） */
   event: CalendarEventDto;
   /** 我的回复状态，可用值 NEED_ACTION、ACCEPTED、TENTATIVE、REFUSED */
   myReplyStatus: string;
+}
+
+/**
+ * 我的待回复邀请分页响应（SuperPageCalendarInvitationDto）。
+ * data 为 {records,total,size,current,pages}；records 项为 CalendarInvitationDto。
+ * 运行时为 UTSJSONObject，total/size/current/pages 读取时按字符串转数字。
+ */
+export interface CalendarInvitationPageDto {
+  /** 当前页邀请项 */
+  records: CalendarInvitationDto[];
+  /** 总条数（int64） */
+  total: string;
+  /** 每页条数（int64） */
+  size: string;
+  /** 当前页（int64，从 1 开始） */
+  current: string;
+  /** 总页数（int64） */
+  pages: string;
 }

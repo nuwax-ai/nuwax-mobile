@@ -196,7 +196,7 @@ it("bounds pending request rows throughout two 1,000-request sections, including
       }
       mounted += n;
     }
-    // 50px 行 / 700 视口：单段窗口最多 32 行，跨段切换时另一段至少保留 16 行。
+    // 56px 行 / 700 视口：单段窗口最多 24 行，两段合计不超过 48 行。
     expect(mounted).toBeLessThanOrEqual(48);
   }
 });

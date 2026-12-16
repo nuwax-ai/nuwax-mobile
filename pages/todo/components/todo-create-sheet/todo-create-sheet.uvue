@@ -7,6 +7,7 @@
     :show-header="false"
     :body-scroll="false"
     :mask-click="true"
+    @afterenter="onSheetEnter"
     @afterleave="onSheetLeave"
   >
     <view class="todo-create">
@@ -55,11 +56,11 @@
                 :class="personIndex > 0 ? 'todo-create__face--overlap' : ''"
               >
                 <image
-                  v-if="person.avatar.length > 0"
+                  v-if="person.avatar.length > 0 && selfAvatarImgOn"
                   class="todo-create__face-img"
                   :src="person.avatar"
                   mode="aspectFill"
-                  @error="clearAssigneeAvatar(personIndex)"
+                  @error="onAssigneeAvatarError(personIndex)"
                 />
                 <view v-else class="todo-create__face-img" :style="assigneeAvatarStyle(person.name)">
                   <text class="todo-create__face-text">{{ assigneeLetters(person.name) }}</text>
@@ -73,11 +74,11 @@
           </view>
           <view v-for="(person, personIndex) in assigneeChips" :key="personIndex" class="todo-create__assignee todo-create__assignee--single" @click="openAssignees">
             <image
-              v-if="person.avatar.length > 0"
+              v-if="person.avatar.length > 0 && selfAvatarImgOn"
               class="todo-create__avatar"
               :src="person.avatar"
               mode="aspectFill"
-              @error="clearAssigneeAvatar(personIndex)"
+              @error="onAssigneeAvatarError(personIndex)"
             />
             <view v-else class="todo-create__avatar" :style="assigneeAvatarStyle(person.name)">
               <text class="todo-create__avatar-text">{{ assigneeLetters(person.name) }}</text>
@@ -183,7 +184,7 @@
           </view>
         </view>
 
-        <!-- 自定义字段 -->
+        <!-- 自定义字段（暂时隐藏）
         <view class="todo-create__label-row">
           <text class="todo-create__label todo-create__label--inline">{{ t("Mobile.Discover.todoOtherFields") }}</text>
           <text class="todo-create__hint">{{ t("Mobile.Discover.todoOtherFieldsHint") }}</text>
@@ -208,6 +209,7 @@
         <view class="todo-create__add-field" @click="addExtraField">
           <text class="todo-create__add-field-text">+ {{ t("Mobile.Discover.todoAddField") }}</text>
         </view>
+        -->
       </scroll-view>
 
       <!-- 提交，停在弹层底部 -->
@@ -267,6 +269,11 @@
   import { localDateTimeToEpochMsText } from "@/utils/calendarTime";
   import { getSafeAreaBottom } from "@/utils/system.uts";
   import { getCachedMyInfo } from "@/utils/im/myInfoCache";
+  import { resolveCachedDisplayImageUrl, resolveDisplayImageUrl } from "@/utils/remoteSvgImage";
+  import { IMAGE_AVATAR_WIDTH, imageWidthVariant } from "@/utils/im/imageWidthVariant";
+  import { isAuthProtectedFileUrl } from "@/utils/authProtectedFileUrl";
+  import { localMediaResourceKey } from "@/utils/im/localMediaIndex";
+  import { getApiBaseUrl } from "@/constants/config";
   import { getMyUserIdSync } from "@/utils/imNoticeBar";
   import SpinLoading from "@/subpackages/components/spin-loading/spin-loading.uvue";
   import { TodoAssignee, clearTodoGroupMemberPicks, getTodoAssignees, getTodoCompleteMode, setTodoAssigneeGroupConvId, setTodoAssignees, setTodoCompleteMode } from "../todo-assignee-draft.uts";
@@ -315,6 +322,23 @@
   /** 去负责人页时弹层保持打开。若页面跳转把它关掉，返回时再打开且不重置表单。 */
   let awaitingAssigneeReturn = false;
   let sheetOpen = false;
+
+  /**
+   * 鸿蒙：<image> 节点在面板滑入动画帧里创建不会补绘（UniImageElement 建出来即 Hidden，
+   * 可见化回调要等 isAfterFrame，见 chat-media harmonyImgOn 头注）。
+   * 等弹层落位（afterenter）后再放行责任人真图，此前走首字母兜底占位；其余平台恒 true。
+   * ★selfAvatarImgInitiallyOn 须定义在 selfAvatarImgOn 之前：UTS 前向引用报 error18。
+   */
+  function selfAvatarImgInitiallyOn(): boolean {
+    // #ifdef APP-HARMONY
+    return false;
+    // #endif
+    // #ifndef APP-HARMONY
+    return true;
+    // #endif
+  }
+
+  const selfAvatarImgOn = ref<boolean>(selfAvatarImgInitiallyOn());
   let seedToken = 0;
   const submitting = ref<boolean>(false);
   /** 按窗口高度写死，避免百分比在 page-container 里失效后把页面撑高。 */
@@ -577,10 +601,21 @@
 
   function onSheetLeave(): void {
     sheetOpen = false;
+    // 复位鸿蒙真图闸门：下次打开等弹层落位后再建 <image>，避免动画帧建节点不补绘
+    // #ifdef APP-HARMONY
+    selfAvatarImgOn.value = false;
+    // #endif
     if (awaitingAssigneeReturn) {
       return;
     }
     resetForm();
+  }
+
+  /** 弹层落位（afterenter）后放行责任人真图（鸿蒙 image 闸门，见 selfAvatarImgOn 头注）。 */
+  function onSheetEnter(): void {
+    // #ifdef APP-HARMONY
+    selfAvatarImgOn.value = true;
+    // #endif
   }
 
   function readProfileText(obj: UTSJSONObject, key: string): string {
@@ -698,6 +733,120 @@
     normalizeAssigneeRules();
   }
 
+  /** 责任人芯片头像展示尺寸（rpx）：单人芯片头像 28px。 */
+  const SELF_AVATAR_SIZE_RPX = 56;
+  /** 头像换链失败重试上限与退避基数（消息页 iconLoadRetry 同思路，冷启动首次失败常见）。 */
+  const SELF_AVATAR_RETRY_MAX = 3;
+  let selfAvatarRetryTimer = 0;
+
+  /** 把解析好的展示地址回写到 self 行（整表重建赋值，规避 Android 异步写回行不重渲）。 */
+  function writeSelfAvatar(resolved: string, token: number): void {
+    if (token != seedToken) {
+      return;
+    }
+    const current = assignees.value;
+    for (let i = 0; i < current.length; i++) {
+      if (!current[i].self || current[i].avatar == resolved) {
+        continue;
+      }
+      const next: TodoAssignee[] = [];
+      for (let j = 0; j < current.length; j++) {
+        const row = new TodoAssignee();
+        row.userId = current[j].userId;
+        row.name = current[j].name;
+        row.avatar = j == i ? resolved : current[j].avatar;
+        row.self = current[j].self;
+        row.group = current[j].group;
+        next.push(row);
+      }
+      assignees.value = next;
+      setTodoAssignees(next);
+      return;
+    }
+  }
+
+  /** 直链可绑定的地址才不需要换链：App/鸿蒙对 /api/user/avatar 与受保护 /api/f/ 必须换链
+      （相对路径 <image> 按本地文件处理必失败、鸿蒙无 Cookie）；H5 仅受保护地址需换链，
+      /api/user/avatar 同源 Cookie 直连可用（消息页 bindDirectly 同口径）。 */
+  function selfAvatarNeedsResolve(raw: string): boolean {
+    // #ifdef APP
+    if (isAuthProtectedFileUrl(raw) || localMediaResourceKey(raw, getApiBaseUrl()).length > 0) {
+      return true;
+    }
+    // #endif
+    // #ifdef H5 || WEB
+    if (isAuthProtectedFileUrl(raw)) {
+      return true;
+    }
+    // #endif
+    return false;
+  }
+
+  /** 头像首绑地址：与待办详情责任人芯片同口径，直连绑定原始地址（鸿蒙/原生加载器
+      均可直连，实测可渲染）；仅 H5 受保护地址先藏图（<image> 带不了 Bearer，ORB），
+      换链成功后由 resolveSelfAvatar 回填。 */
+  function selfAvatarInitialDisplay(raw: string): string {
+    if (raw.length == 0) {
+      return "";
+    }
+    // #ifdef H5 || WEB
+    if (isAuthProtectedFileUrl(raw)) {
+      return "";
+    }
+    return raw;
+    // #endif
+    // #ifndef H5 || WEB
+    return raw;
+    // #endif
+  }
+
+  /**
+   * 把本人头像换链成可展示地址并回写 self 行（消息页 resolveConvIconUrl 同款管线）。
+   * getLoginInfo 的 avatar 多为 /api/user/avatar/ 或受保护 /api/f/ 地址，<image> 直连
+   * 加载失败（H5 ORB / 鸿蒙无 Cookie / App 相对路径按本地文件处理），必须换链：
+   * - App 先查本地持久媒体缓存（resolveCachedDisplayImageUrl），未命中走
+   *   resolveDisplayImageUrl 带 Bearer 落临时文件；
+   * - 直链 / 签名地址透传原样绑定。
+   * 刻意不走 imAvatarDisplay 的负缓存：冷启动首次失败后它当次会话永不重试，
+   * 头像会钉死在字母兜底；这里带退避重试，成功写回自愈。
+   */
+  function resolveSelfAvatar(raw: string, token: number, attempt: number = 0): void {
+    if (raw.length == 0 || token != seedToken) {
+      return;
+    }
+    const requestUrl = imageWidthVariant(raw, IMAGE_AVATAR_WIDTH);
+    resolveCachedDisplayImageUrl(requestUrl, SELF_AVATAR_SIZE_RPX, SELF_AVATAR_SIZE_RPX, "avatar")
+      .then((cached: string): Promise<string> => {
+        if (cached.length > 0) {
+          return Promise.resolve(cached);
+        }
+        return resolveDisplayImageUrl(requestUrl, SELF_AVATAR_SIZE_RPX, SELF_AVATAR_SIZE_RPX, "avatar");
+      })
+      .then((resolved: string): void => {
+        if (token != seedToken) {
+          return;
+        }
+        if (resolved.length > 0 && resolved != requestUrl && resolved != raw) {
+          writeSelfAvatar(resolved, token);
+          return;
+        }
+        // 透传原址：只有「必须换链却没换出来」才退避重试；直链本来就绑着原址，无需重试
+        if (!selfAvatarNeedsResolve(raw) || attempt >= SELF_AVATAR_RETRY_MAX) {
+          return;
+        }
+        if (selfAvatarRetryTimer != 0) {
+          clearTimeout(selfAvatarRetryTimer);
+        }
+        selfAvatarRetryTimer = setTimeout((): void => {
+          selfAvatarRetryTimer = 0;
+          resolveSelfAvatar(raw, token, attempt + 1);
+        }, 800 * (attempt + 1));
+      })
+      .catch((_e: any | null): void => {
+        // 失败保持字母兜底；重试定时器下一次触达
+      });
+  }
+
   /** 默认责任人是当前用户。昵称未返回前先用「我」，返回后只刷新本人那一行。 */
   async function seedSelf(): Promise<void> {
     const token = ++seedToken;
@@ -705,19 +854,27 @@
     const item = new TodoAssignee();
     item.self = true;
     item.userId = getMyUserIdSync();
+    let cachedAvatarRaw = "";
     if (cached != null) {
       if (item.userId.length == 0) {
         item.userId = cached.userId;
       }
       item.name = cached.displayName.length > 0 ? cached.displayName : t("Mobile.Discover.todoAssigneeMe");
-      item.avatar = cached.avatar;
+      cachedAvatarRaw = cached.avatar;
+      // 必须换链的地址先不绑图（首字母兜底），resolveSelfAvatar 成功后回填，杜绝直连失败闪错
+      item.avatar = selfAvatarInitialDisplay(cachedAvatarRaw);
     } else {
       item.name = t("Mobile.Discover.todoAssigneeMe");
     }
     if (token != seedToken) {
       return;
     }
+    if (selfAvatarRetryTimer != 0) {
+      clearTimeout(selfAvatarRetryTimer);
+      selfAvatarRetryTimer = 0;
+    }
     applyAssignees([item]);
+    resolveSelfAvatar(cachedAvatarRaw, token);
     try {
       const res = await apiUserInfo();
       if (token != seedToken || apiResCode(res) != SUCCESS_CODE) {
@@ -757,13 +914,15 @@
             row.name = display;
           }
           if (avatar.length > 0) {
-            row.avatar = avatar;
+            row.avatar = selfAvatarInitialDisplay(avatar);
           }
         }
         next.push(row);
       }
       if (token == seedToken) {
         applyAssignees(next);
+        // 接口头像可能是受保护/相对地址：换链后回填（直链透传绑定，幂等）
+        resolveSelfAvatar(avatar, token);
       }
     } catch (_e) {
       return;
@@ -834,6 +993,17 @@
       next.push(item);
     }
     applyAssignees(next);
+  }
+
+  /**
+   * <image> @error 由原生加载栈直接回调，不能在回调栈里同步读响应式表
+   * （消息页 resetRowsForIconRetry 有 Kotlin activeEffect 判空竞态实锤），延迟清空。
+   * ★clearAssigneeAvatar 须定义在本函数之前：UTS 同级函数前向引用报 error18。
+   */
+  function onAssigneeAvatarError(index: number): void {
+    setTimeout((): void => {
+      clearAssigneeAvatar(index);
+    }, 0);
   }
 
   function openAssignees(): void {
@@ -1511,8 +1681,9 @@
     text-align: center;
   }
 
+  /* 提前多次提醒：行布局/尺寸对齐待办详情页 detail__remind*，两端观感一致 */
   .todo-create__remind {
-    margin-top: 12px;
+    margin-top: 2px;
   }
 
   .todo-create__remind-row {
@@ -1522,18 +1693,18 @@
   }
 
   .todo-create__remind-row--gap {
-    margin-top: 14px;
+    margin-top: 8px;
   }
 
   .todo-create__remind-text {
     font-size: 13px;
-    color: #5c5b66;
+    color: #4e5969;
     flex-shrink: 0;
   }
 
   .todo-create__remind-input {
     width: 60px;
-    height: 40px;
+    height: 32px;
     margin-left: 10px;
     margin-right: 10px;
     padding: 0 4px;
@@ -1549,7 +1720,7 @@
   }
 
   .todo-create__unit {
-    height: 40px;
+    height: 32px;
     padding: 3px;
     margin-right: 10px;
     background-color: #f2f3f5;
@@ -1561,7 +1732,7 @@
   }
 
   .todo-create__unit-item {
-    height: 34px;
+    height: 26px;
     padding: 0 12px;
     border-radius: 8px;
     display: flex;
@@ -1575,7 +1746,7 @@
   }
 
   .todo-create__unit-text {
-    font-size: 15px;
+    font-size: 13px;
     color: #86909c;
   }
 

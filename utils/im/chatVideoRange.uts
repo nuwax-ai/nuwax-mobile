@@ -27,6 +27,38 @@ function blockLength(total: number): number {
   return Math.max(1, Math.min(MAX_BLOCK, Math.ceil((total - 1) / 16)));
 }
 
+// #ifdef APP-IOS
+// iOS can return nine zero bytes for the size probe, even through base64ToArrayBuffer.
+// Read its 12 unpadded Base64 characters as text and decode locally. No change to the disk format.
+function readVideoProbe(path: string): ArrayBuffer {
+  const encoded = uni.getFileSystemManager().readFileSync(path, "base64") as string;
+  if (!/^[A-Za-z0-9+/]{12}$/.test(encoded)) throw new Error(INVALID);
+  const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  const bytes = new Uint8Array(9);
+  for (let i = 0; i < 3; i++) {
+    const start = i * 4;
+    let group = 0;
+    for (let j = 0; j < 4; j++) group = group * 64 + alphabet.indexOf(encoded.charAt(start + j));
+    bytes[i * 3] = group >> 16;
+    bytes[i * 3 + 1] = (group >> 8) & 255;
+    bytes[i * 3 + 2] = group & 255;
+  }
+  return bytes.buffer;
+}
+// #endif
+
+function readCachedBytes(path: string, start: number): ArrayBuffer {
+  // #ifdef APP-IOS
+  if (start == 0) return readVideoProbe(path);
+  // #endif
+  const raw = uni.getFileSystemManager().readFileSync(path, null) as ArrayBuffer;
+  // #ifdef APP-IOS
+  // iOS 过桥返回的字节视图不能直接传给 DataView 或原生 socket。保留视图的实际起止范围。
+  if (!(raw instanceof ArrayBuffer)) return new Uint8Array(raw).buffer;
+  // #endif
+  return raw;
+}
+
 class VideoRangeSource {
   private pending = new Map<number, Promise<VideoBlock>>();
   private signing: Promise<string> | null = null;
@@ -90,18 +122,26 @@ class VideoRangeSource {
             meta.setUint8(8, new DataView(block.bytes).getUint8(0));
           }
           created = `${uni.env.CACHE_PATH}/video-block-${Date.now()}-${tempSerial++}.tmp`;
-          try { fs.writeFileSync(created, record, null); } catch (_full) { return ""; }
+          try {
+            // #ifdef APP-HARMONY
+            // Harmony validates the encoding even for binary data and rejects explicit null.
+            fs.writeFileSync(created, record);
+            // #endif
+            // #ifndef APP-HARMONY
+            fs.writeFileSync(created, record, null);
+            // #endif
+          } catch (_writeError) { return ""; }
           return created;
         }, variant);
         if (!this.current()) throw new Error(CLOSED);
         if (fresh.length > 0) return fresh[0];
         if (path.length == 0) throw new Error(INVALID);
         try {
-          const raw = fs.readFileSync(path, null) as ArrayBuffer;
+          const raw = readCachedBytes(path, start);
           if (start > 0 && raw.byteLength == length) return new VideoBlock(expected, raw);
           if (start == 0 && raw.byteLength == 9) {
             const size = new DataView(raw).getFloat64(0);
-            if (positiveSize(size)) return new VideoBlock(size, raw.slice(8));
+            if (positiveSize(size)) return new VideoBlock(size, raw.slice(8, 9));
           }
         } catch (_invalidFile) {}
         invalidateLocalMediaFile(this.url, variant);
@@ -116,7 +156,7 @@ class VideoRangeSource {
     const path = await lookupLocalMediaFile(this.url, "video", this.conversation, `video-block-v1-${start}`);
     if (!this.current() || path.length == 0) return null;
     try {
-      const bytes = uni.getFileSystemManager().readFileSync(path, null) as ArrayBuffer;
+      const bytes = readCachedBytes(path, start);
       if (bytes.byteLength == length) return new VideoBlock(expected, bytes);
     } catch (_missing) {}
     return null;

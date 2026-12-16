@@ -226,10 +226,15 @@ it.each([
     const blocked = { value: true };
     const mount = vi.fn();
     const previewUrl = { value: "" };
+    const fallback = { value: "" };
+    const shellNode = { style: { setProperty: (_: string, value: string) => paint(value) } };
+    const currentShell = { value: shellNode as typeof shellNode | null };
     const source = forPlatform(tabs, platform);
-    const methods = ["discardPreparedChat", "releasePausedPullChat", "preparePullChat", "mountPullChat",
+    const methods = ["clearStageNodes", "resolveStageNodes", "resetPullStage",
+      "discardPreparedChat", "releasePausedPullChat", "preparePullChat", "mountPullChat",
       "isPreparedChatCurrent", "initPreparedChat", "showPreparedChat", "handlePullGestureStart",
       "handlePullGestureMove", "applyPullFrame", "handlePullGestureEnd", "handlePullGestureCancel"];
+    if (platform !== "APP-HARMONY") methods.push("translatePullShell", "clearShellTransform");
     const stage = execute(`
       let pullChatUrl = "", pullChatOptions = null, stageChatEl = null, pullChatShown = false;
       let pullChatReady = false, pullFrameDistance = 0, pullCommitPending = false;
@@ -239,13 +244,11 @@ it.each([
       const contentMounted = true, pullChatKey = { value: 0 }, pullHintReached = { value: false };
       const pullChatPrepared = { value: true }, pullChatActive = { value: false }, activeIndex = { value: 0 };
       const pullChatRef = { value: null }, PULL_TRIGGER_PX = 182, PULL_FAST_MIN_PX = 142, PULL_FAST_VELOCITY = 900;
-      const stageShellEl = { style: { setProperty: (_, value) => paint(value) } };
-      const stageShellFadeEl = null, stageScrimEl = null, stagePullHintEl = null, stageTabBarEl = null;
-      function resetPullStage() {
-        pullGestureActive = false;
-        pullCommitPending = false;
-        releasePausedPullChat();
-      }
+      let stageShellEl = null, stageTaskEl = null;
+      let stageShellFadeEl = null, stageScrimEl = null, stagePullHintEl = null, stageTabBarEl = null;
+      const pullTaskPrepared = { value: false };
+      let stageAnimationTimer = 0;
+      const STAGE_DURATION_MS = 200;
       function unloadPreparedChat() { pullChatReady = false; pullChatRef.value = null; }
       ${methods.map((name) => body(source, name)).join("\n")}
       return { releasePausedPullChat, preparePullChat, pullChatActive, start: handlePullGestureStart, move: handlePullGestureMove,
@@ -254,8 +257,10 @@ it.each([
       props: { visible: true }, showCommercialTabs: { value: true }, isAppInBackground: () => false,
       nextTick: (fn: () => void) => ticks.push(fn), chatWarmupBlocked: blocked,
       makePullChatOptions: () => ({ convId: "42" }), samplePullChatPrepare: mount,
-      harmonyPullPreviewUrl: previewUrl,
-      invalidateShellHome() {}, clearStageAnimationTimer() {}, resolveStageNodes() {}, setStageTransition() {},
+      pullPreviewUrl: previewUrl, pullPreviewEl: { value: null }, pullShellEl: currentShell,
+      pullDiagnostics: { start() {}, move() {}, record() {} }, pullShellFallback: fallback, uni: { getElementById: () => null },
+      invalidateShellHome() {}, clearStageAnimationTimer() {}, setStageTransition() {},
+      setStageHitTesting() {}, setAndroidScrollInteractionEnabled() {}, hidePreparedChat() {}, resetHarmonyStageStyles() {},
       firePullHaptic() {}, commitPullStage: commit, paint,
       applyHarmonyPullFrame: (distance: number) => paint(`translateY(${distance}px)`),
     });
@@ -271,39 +276,48 @@ it.each([
     stage.move(70);
     expect(paint).toHaveBeenLastCalledWith("translateY(70px)");
     stage.cancel();
+    vi.advanceTimersByTime(200);
     expect(stage.pullChatPrepared.value).toBe(false);
 
     stage.start();
     stage.move(210);
     stage.end(155, 1600);
+    vi.advanceTimersByTime(200);
     expect(stage.pullChatPrepared.value).toBe(false);
     expect(commit).not.toHaveBeenCalled();
 
-    if (platform === "APP-HARMONY") {
-      // 模拟反复短下拉。每次都让出渲染周期，取消不能触发任何一次完整挂载。
-      for (let i = 0; i < 13; i++) {
-        stage.start();
-        stage.move(70);
-        flush();
-        stage.end(70, 0);
-      }
-      expect(mount).not.toHaveBeenCalled();
-      expect(previewUrl.value).toBe(url);
-      expect(vi.getTimerCount()).toBe(0);
-      // 预览期间目标被替换，不得打开与预览不符的会话。
+    // 连续短拉即使跨过多个更新周期，也不应反复创建完整聊天。
+    for (let i = 0; i < 3; i++) {
+      currentShell.value = i === 1 ? null : shellNode;
       stage.start();
-      stage.move(210);
-      stage.preparePullChat("/pages/message/chat?convId=43&pullEntry=1");
-      stage.end(210, 0);
-      expect(mount).not.toHaveBeenCalled();
-    } else {
-      expect(mount).toHaveBeenCalledTimes(2);
+      stage.move(70);
+      flush();
+      stage.end(70, 0);
+      vi.advanceTimersByTime(200);
+      expect(previewUrl.value).toBe("");
+      expect(fallback.value).toBe("");
     }
-    mount.mockClear();
-
-    // 上一次取消的 nextTick 和新手势一起到达，仅初始化新实例。
+    expect(mount).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
     stage.start();
-    stage.move(distance);
+    stage.move(210);
+    expect(previewUrl.value).toBe(url);
+    stage.preparePullChat("/pages/message/chat?convId=43&pullEntry=1");
+    stage.end(210, 0);
+    vi.advanceTimersByTime(200);
+    expect(mount).not.toHaveBeenCalled();
+
+    // 返回后上次的引用已经失效，本轮查不到节点也必须在松手前连续更新位移。
+    currentShell.value = null;
+    paint.mockClear();
+    stage.start();
+    for (const dy of [45, distance]) {
+      stage.move(dy);
+      if (platform === "APP-HARMONY") expect(paint).toHaveBeenLastCalledWith(`translateY(${dy}px)`);
+      else expect(fallback.value).toContain(`translateY(${dy}px)`);
+    }
+    expect(mount).not.toHaveBeenCalled();
+    currentShell.value = shellNode;
     stage.end(distance, velocity);
     stage.end(distance, velocity);
     expect(mount).toHaveBeenCalledOnce();
@@ -312,7 +326,6 @@ it.each([
     stage.pullChatRef.value = { $callMethod: call };
     vi.advanceTimersByTime(16);
     expect(call.mock.calls.map(([method]) => method)).toEqual(["initFromOptions", "onPageReady", "onPageShow"]);
-    expect(paint).toHaveBeenLastCalledWith(`translateY(${distance}px)`);
     expect(commit).toHaveBeenCalledOnce();
     expect(blocked.value).toBe(true);
   },
@@ -369,4 +382,90 @@ it("loads an older page after one downward pull starting at the message boundary
   gestures.handleBodyTouchEnd(event);
   gestures.handleBodyTouchEnd(event);
   expect(load).toHaveBeenCalledTimes(1);
+});
+
+function loadChatGestures() {
+  const calls: { name: string; args: unknown[] }[] = [];
+  const Gestures = loadUtsClass("pages/message/components/chat-view-runtime/chat-gestures.uts", "ChatGestures", {
+    ref: (value: unknown) => ({ value }),
+    resetChatSwipeClickGuard: vi.fn(),
+    startChatVideoBackSwipe: vi.fn(),
+    finishChatVideoBackSwipe: vi.fn(),
+    markChatSwipeClickSwallowed: vi.fn(),
+    chatMoreDrawerShown: { value: false },
+    uni: { hideKeyboard: vi.fn() },
+  }, "APP-ANDROID");
+  const gestures = new Gestures({
+    timeline: { entryFollowLatest: false, shouldPullHistoryFromTop: () => false, handleLoadOlder: vi.fn() },
+    keyboard: { dismissInputLift() {} },
+    emitSwipeStart: vi.fn(),
+    emitSwipeMove: vi.fn(),
+    emitSwipeEnd: vi.fn(),
+    emitSwipeCancel: vi.fn(),
+    emitClose: vi.fn(),
+  });
+  gestures.moreDrawerRef.value = {
+    $callMethod: (name: string, ...args: unknown[]) => calls.push({ name, args }),
+  };
+  return { gestures, calls };
+}
+
+const finger = (x: number, y: number, id: number) => ({ identifier: id, screenX: x, screenY: y, clientX: x, clientY: y });
+
+it("ignores two-finger taps on the chat body so the drawer cannot open from finger swap", () => {
+  const { gestures, calls } = loadChatGestures();
+  const right = finger(300, 400, 1);
+  const left = finger(200, 400, 0);
+  gestures.handlePageTouchStart({ touches: [right] });
+  gestures.handlePageTouchStart({ touches: [right, left] });
+  gestures.handlePageTouchMove({ touches: [right, left] });
+  gestures.handlePageTouchEnd({ touches: [right], changedTouches: [left] });
+  gestures.handlePageTouchEnd({ touches: [], changedTouches: [right] });
+  expect(calls).toEqual([]);
+});
+
+it("cancels an in-progress drawer drag when a second finger lands", () => {
+  const { gestures, calls } = loadChatGestures();
+  const first = finger(300, 400, 1);
+  gestures.handlePageTouchStart({ touches: [first] });
+  gestures.handlePageTouchMove({ touches: [finger(260, 402, 1)] });
+  expect(calls.map((call) => call.name)).toEqual(["beginOpenDrag", "updateOpenDrag"]);
+  gestures.handlePageTouchStart({ touches: [finger(260, 402, 1), finger(120, 402, 0)] });
+  expect(calls.at(-1)).toEqual({ name: "endOpenDrag", args: [true] });
+  gestures.handlePageTouchEnd({ touches: [], changedTouches: [finger(120, 402, 0)] });
+  expect(calls.some((call) => call.name === "open")).toBe(false);
+});
+
+it("still follows a single-finger left swipe after a two-finger tap ends", () => {
+  const { gestures, calls } = loadChatGestures();
+  gestures.handlePageTouchStart({ touches: [finger(300, 400, 1)] });
+  gestures.handlePageTouchStart({ touches: [finger(300, 400, 1), finger(200, 400, 0)] });
+  gestures.handlePageTouchEnd({ touches: [], changedTouches: [finger(200, 400, 0)] });
+  gestures.handlePageTouchStart({ touches: [finger(300, 400, 1)] });
+  gestures.handlePageTouchMove({ touches: [finger(250, 402, 1)] });
+  gestures.handlePageTouchEnd({ touches: [], changedTouches: [finger(250, 402, 1)] });
+  expect(calls.map((call) => call.name)).toEqual(["beginOpenDrag", "updateOpenDrag", "updateOpenDrag", "endOpenDrag"]);
+});
+
+it("ignores split multi-touch events from Android where each finger arrives in its own touches array", () => {
+  const { gestures, calls } = loadChatGestures();
+  const right = finger(299.17, 459.77, 1);
+  const left = finger(45.28, 512.6, 0);
+  gestures.handlePageTouchStart({ touches: [right], changedTouches: [right] });
+  gestures.handlePageTouchStart({ touches: [left], changedTouches: [left] });
+  gestures.handlePageTouchMove({ touches: [left], changedTouches: [left] });
+  gestures.handlePageTouchMove({ touches: [right], changedTouches: [right] });
+  gestures.handlePageTouchEnd({ touches: [], changedTouches: [left] });
+  gestures.handlePageTouchEnd({ touches: [], changedTouches: [right] });
+  gestures.handlePageTouchEnd({ touches: [], changedTouches: [right] });
+  expect(calls).toEqual([]);
+});
+
+it("ignores a duplicate end event after a completed swipe", () => {
+  const { gestures, calls } = loadChatGestures();
+  gestures.handlePageTouchStart({ touches: [finger(300, 400, 1)] });
+  gestures.handlePageTouchMove({ touches: [finger(250, 402, 1)] });
+  gestures.handlePageTouchEnd({ touches: [], changedTouches: [finger(250, 402, 1)] });
+  gestures.handlePageTouchEnd({ touches: [], changedTouches: [finger(45, 402, 0)] });
+  expect(calls.some((call) => call.name === "open" || call.name === "close")).toBe(false);
 });

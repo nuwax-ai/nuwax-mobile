@@ -14,6 +14,25 @@ import LiveKitClient
     public static let shared = NuwaxVoipBridge()
     private var configuration: [String: Any] = [:]
     private var events: [[String: Any]] = []
+    private var diagnosticEvents: [[String: Any]] = []
+    private var diagnosticEnabled = false
+    private var diagnosticDropped = 0
+    @objc public nonisolated static func setDiagnosticEnabled(_ enabled: Bool) {
+        DispatchQueue.main.async {
+            shared.diagnosticEnabled = enabled
+            if !enabled { shared.diagnosticEvents.removeAll(); shared.diagnosticDropped = 0 }
+        }
+    }
+    private func diagnosticCategory(_ type: String) -> String {
+        ["snapshot", "localEnded", "meetingInvite", "meetingInviteSignal", "busyIncoming", "error", "connected", "openPage"].contains(type) ? type : "other"
+    }
+    private func diagnostic(_ stage: String, _ result: String, _ action: String = "none", category: String = "other") {
+        guard diagnosticEnabled else { return }
+        diagnosticEvents.append(["type": "nativeDiagnostic", "scope": configuration["scope"] as? String ?? "",
+                                 "stage": stage, "result": result, "action": action, "category": category, "background": UIApplication.shared.applicationState != .active,
+                                 "observedAt": Date().timeIntervalSince1970 * 1000])
+        if diagnosticEvents.count > 128 { diagnosticDropped += diagnosticEvents.count - 128; diagnosticEvents.removeFirst(diagnosticEvents.count - 128) }
+    }
     private var generation = 0
     private var snapshot: [String: Any]?
     private var terminal = Set<String>()
@@ -100,8 +119,13 @@ import LiveKitClient
     }
     @objc public nonisolated static func drainEvents(_: String) -> String {
         let read = { @MainActor () -> String in
-            let result = shared.events
-            shared.events = []
+            var result = shared.events + shared.diagnosticEvents
+            if shared.diagnosticDropped > 0 {
+                result.append(["type": "nativeDiagnostic", "scope": shared.configuration["scope"] as? String ?? "",
+                               "stage": "diagnostic_queue", "result": "overflow", "count": shared.diagnosticDropped,
+                               "observedAt": Date().timeIntervalSince1970 * 1000])
+            }
+            shared.events = []; shared.diagnosticEvents = []; shared.diagnosticDropped = 0
             return String(data: (try? JSONSerialization.data(withJSONObject: result)) ?? Data("[]".utf8), encoding: .utf8) ?? "[]"
         }
         return Thread.isMainThread ? MainActor.assumeIsolated(read) : DispatchQueue.main.sync(execute: read)
@@ -139,7 +163,7 @@ import LiveKitClient
     private func emit(_ type: String, _ values: [String: Any] = [:]) {
         var event = values; event["type"] = type; event["scope"] = configuration["scope"] as? String ?? ""
         event["callId"] = snapshot?["callId"] as? String ?? ""
-        events.append(event); if events.count > 256 { events.removeFirst(events.count - 256) }
+        events.append(event); while events.count > 256 { let removed = events.removeFirst(); diagnostic("queue", "overflow", category: diagnosticCategory(removed["type"] as? String ?? "")) }
     }
     private func emitSnapshot(_ value: [String: Any]) {
         let incoming = value["state"] as? String == "ringing"
@@ -183,7 +207,7 @@ import LiveKitClient
                 let id = value["callId"] as? String ?? ""
                 guard NuwaxVoipCallPolicy.mayWatch(callID: id, currentID: snapshot?["callId"] as? String, pendingIDs: []) else {
                     events.append(["type": "localEnded", "scope": configuration["scope"] as? String ?? "", "callId": id, "reason": "busy"])
-                    if events.count > 256 { events.removeFirst(events.count - 256) }
+                    while events.count > 256 { let removed = events.removeFirst(); diagnostic("queue", "overflow", category: diagnosticCategory(removed["type"] as? String ?? "")) }
                     if let current = snapshot { emitSnapshot(current) }
                     return
                 }
@@ -543,11 +567,12 @@ import LiveKitClient
         let id = wireString(payload["callId"])
         let conv = wireString(payload["convId"])
         let msg = wireString(payload["msgId"])
-        guard !conv.isEmpty else { return }
+        guard !conv.isEmpty else { diagnostic("signal", "missing_conv", String(type.dropFirst(5))); return }
         let user = configuration["userId"] as? String
         let answeredByCurrentUser = wireString(payload["userId"]) == user
         if let call = snapshot, wireString(call["convId"]) == conv,
            NuwaxVoipCallPolicy.matches(signalID: id, messageID: msg, callID: wireString(call["callId"]), callMessageID: wireString(call["msgId"])) {
+            diagnostic("signal", "matched", String(type.dropFirst(5)))
             let state = wireString(call["state"])
             trace("control signal matched snapshot type=\(type) state=\(state)")
             if isAnswer {
@@ -561,6 +586,7 @@ import LiveKitClient
             } else if let reason = NuwaxVoipCallPolicy.signalEndReason(type: type, state: state) { finish(reason, notifyRemote: false) }
             return
         }
+        diagnostic("signal", "unmatched", String(type.dropFirst(5)))
         guard snapshot?["callId"] as? String != id, !isAnswer || answeredByCurrentUser else { return }
         // A terminal signal may arrive before the invitation itself.
         if !id.isEmpty { rememberTerminal(id) }
@@ -1034,7 +1060,8 @@ import LiveKitClient
         legacyRouteRevocation = nil
         closeServerCall()
         generation += 1; imSocket?.cancel(with: .goingAway, reason: nil); imSocket = nil; stream?.cancel(); stream = nil; finish("sessionChanged")
-        configuration = [:]; events = []; terminal = []; terminalOrder = []
+        if !events.isEmpty { diagnostic("queue", "reset") }
+        configuration = [:]; events = []; terminal = []; terminalOrder = []; diagnosticEnabled = false
         audioLifecycle?.stop(); audioLifecycle = nil; history = NuwaxVoipCallHistory(); historyStorage = nil
         UserDefaults.standard.removeObject(forKey: "nuwax-voip-install-session")
         SecItemDelete([kSecClass: kSecClassGenericPassword, kSecAttrService: service] as CFDictionary)

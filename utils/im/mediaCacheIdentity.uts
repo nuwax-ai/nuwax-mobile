@@ -8,9 +8,11 @@ import { getCachedMyInfo, setCachedMyInfo } from "./myInfoCache";
 let pendingStamp = "";
 let pending: Promise<void> | null = null;
 
-/** Cold starts need a verified account before the persistent index can be read. */
-export async function ensureMediaCacheIdentity(): Promise<void> {
-  if (getCachedMyInfo() != null || !hasLoginSession()) return;
+/**
+ * 拉取登录信息并写入 myInfoCache（带会话戳防串账号、4s 超时兜底）。
+ * 并发调用共用同一次请求（pending 去重）；结果在等待期间会话戳变化则丢弃。
+ */
+async function fetchMyUserInfoIntoCache(): Promise<void> {
   const stamp = getImSessionStamp();
   const existing = pending;
   if (existing != null && pendingStamp == stamp) {
@@ -36,4 +38,21 @@ export async function ensureMediaCacheIdentity(): Promise<void> {
   });
   pending = task;
   try { await task; } finally { if (pending === task) pending = null; }
+}
+
+/** Cold starts need a verified account before the persistent index can be read. */
+export async function ensureMediaCacheIdentity(): Promise<void> {
+  if (getCachedMyInfo() != null || !hasLoginSession()) return;
+  await fetchMyUserInfoIntoCache();
+}
+
+/** 不经缓存检查直接查询登录信息刷新身份缓存（供 H5 每次查询使用）。 */
+export async function refreshMyUserInfoCache(): Promise<void> {
+  // H5 生产登录态走 HttpOnly ticket Cookie，document.cookie 可能读不到导致 hasLoginSession()
+  // 误判为未登录（见 authSession 头注）；这里不能据此拦截，直接放行由请求层处理 401。
+  // 其他端保持原有登录态闸门。
+  // #ifndef H5 || WEB
+  if (!hasLoginSession()) return;
+  // #endif
+  await fetchMyUserInfoIntoCache();
 }

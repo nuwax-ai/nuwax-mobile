@@ -1,9 +1,8 @@
 import { expect, it, vi } from "vitest";
 import { ImMsgRow } from "../../pages/message/components/chat-view-model/message-types.uts";
-import { chatTimelineImports, loadUtsClass } from "./runtimeHarness";
+import { chatOrder, chatTimelineImports, loadUtsClass } from "./runtimeHarness";
 
 it("keeps confirmed and pending messages in sequence order when confirmations arrive out of order", () => {
-  const { msgRowPosKey } = loadUtsClass("pages/message/components/chat-view-model/message-record.uts", "({ msgRowPosKey })", {});
   const rows = { value: [
     Object.assign(new ImMsgRow(), { msgId: "old", seq: 10, sendTime: 10 }),
     Object.assign(new ImMsgRow(), { msgId: "local-a", clientMsgId: "a", local: true, seq: 0, status: 0, sendTime: 11 }),
@@ -13,7 +12,7 @@ it("keeps confirmed and pending messages in sequence order when confirmations ar
   const removed = vi.fn();
   const Outbox = loadUtsClass("pages/message/components/chat-view-model/outbox.uts", "ChatOutbox", {
     UTSJSONObject: class {}, EVENT_TYPE: { ImMessageSent: "sent" }, eventBus: { emit: vi.fn() },
-    removeFailedSend: removed, msgRowPosKey,
+    removeFailedSend: removed, ...chatOrder,
   });
   const outbox = new Outbox({ value: "group" }, rows);
   outbox.replaceByClientMsgId(Object.assign(new ImMsgRow(), { msgId: "b", clientMsgId: "b", seq: 12, sendTime: 12 }));
@@ -25,7 +24,6 @@ it("keeps confirmed and pending messages in sequence order when confirmations ar
 });
 
 it("updates a reopened chat when a media send settles on the previous page", () => {
-  const { msgRowPosKey } = loadUtsClass("pages/message/components/chat-view-model/message-record.uts", "({ msgRowPosKey })", {});
   const listeners: Array<(payload: unknown) => void> = [];
   const eventBus = {
     emit(eventName: string, payload: unknown) {
@@ -40,7 +38,7 @@ it("updates a reopened chat when a media send settles on the previous page", () 
     EVENT_TYPE: { ImMessageSent: "sent", ImMediaSendSettled: "media_settled" },
     eventBus,
     removeFailedSend: vi.fn(),
-    msgRowPosKey,
+    ...chatOrder,
     readString: (value: Record<string, unknown>, key: string) => String(value[key] ?? ""),
     readBool: (value: Record<string, unknown>, key: string) => value[key] === true,
   });
@@ -65,9 +63,8 @@ it("updates a reopened chat when a media send settles on the previous page", () 
 });
 
 it("places incoming messages after failed anchored sends and before pending sends", () => {
-  const { msgRowPosKey } = loadUtsClass("pages/message/components/chat-view-model/message-record.uts", "({ msgRowPosKey })", {});
   const Timeline = loadUtsClass("pages/message/components/chat-view-runtime/chat-timeline.uts", "ChatTimeline", {
-    ...chatTimelineImports, msgRowPosKey, createListDiagnosticPerformance: () => ({}),
+    ...chatTimelineImports, createListDiagnosticPerformance: () => ({}),
   }, "APP-HARMONY");
   const timeline = new Timeline({ session: { isChatActive: () => false, convId: { value: "a" } } });
   timeline.scheduleJumpLatestCheck = vi.fn();
@@ -77,6 +74,44 @@ it("places incoming messages after failed anchored sends and before pending send
     Object.assign(new ImMsgRow(), { msgId: "failed", local: true, status: 2, anchorSeq: 10, seq: 0, sendTime: 11 }),
     Object.assign(new ImMsgRow(), { msgId: "pending", local: true, status: 0, seq: 0, sendTime: 13 }),
   ];
-  timeline.insertMessageBySeq(Object.assign(new ImMsgRow(), { msgId: "new", seq: 11, sendTime: 12 }), false);
+  timeline.insertTimelineMessage(Object.assign(new ImMsgRow(), { msgId: "new", seq: 11, sendTime: 12 }), false);
   expect(timeline.messages.value.map((row: ImMsgRow) => row.msgId)).toEqual(["old", "failed", "new", "pending"]);
 });
+
+it.each(["APP-HARMONY", "APP-ANDROID", "APP-IOS", "H5", "MP-WEIXIN"])(
+  "keeps a later send below older messages from a higher sequence segment on %s",
+  platform => {
+    const record = loadUtsClass("pages/message/components/chat-view-model/message-record.uts",
+      "({ buildConfirmedRow, chatInsertIndex })", { ImMsgRow }, platform);
+    const Outbox = loadUtsClass("pages/message/components/chat-view-model/outbox.uts", "ChatOutbox", {
+      ...record, UTSJSONObject: class {}, EVENT_TYPE: { ImMessageSent: "sent" },
+      eventBus: { emit: vi.fn() }, removeFailedSend: vi.fn(),
+    }, platform);
+    const draft = Object.assign(new ImMsgRow(), {
+      msgId: "local-me", clientMsgId: "me", local: true, status: 0, sendTime: 300,
+    });
+    const rows = [
+      Object.assign(new ImMsgRow(), { msgId: "first", seq: 3619, sendTime: 100 }),
+      Object.assign(new ImMsgRow(), { msgId: "old", seq: 3701, sendTime: 200 }),
+      draft,
+    ];
+    const Timeline = loadUtsClass("pages/message/components/chat-view-runtime/chat-timeline.uts", "ChatTimeline", {
+      ...chatTimelineImports, createListDiagnosticPerformance: () => ({ observeWindowFlush: vi.fn() }),
+      setTimeout: vi.fn(() => 1),
+    }, platform);
+    const timeline = new Timeline({
+      session: { isChatActive: () => true },
+      media: { refreshChatWindowMedia: vi.fn(), releaseChatWindowRow: vi.fn(), restoreCachedChatWindowRow: vi.fn() },
+      gestures: { cancelChatRowPress: vi.fn() },
+    });
+    timeline.messages.value = rows;
+    const outbox = new Outbox({ value: "group" }, timeline.messages);
+    const rendered = () => {
+      timeline.putChatAnchorInWindow("chat-bottom");
+      return timeline.chatRows.value.entries.map(entry => entry.message?.msgId);
+    };
+    expect(rendered()).toEqual(["first", "old", "local-me"]);
+    outbox.replaceByClientMsgId(record.buildConfirmedRow({ msgId: "new", seq: 3620, sendTime: 301 }, draft));
+    expect(rendered()).toEqual(["first", "old", "new"]);
+  },
+);

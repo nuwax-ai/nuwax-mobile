@@ -4,6 +4,9 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 cd "$ROOT"
+if [[ -z "${NUWAX_SIGNING_HOME:-}" && -d "$ROOT/.local-signing" ]]; then
+  export NUWAX_SIGNING_HOME="$ROOT/.local-signing"
+fi
 export HX_CLI="${HX_CLI:-/Applications/HBuilderX.app/Contents/MacOS/cli}"
 [[ -x "$HX_CLI" ]] || { echo "找不到 HBuilderX CLI：$HX_CLI" >&2; exit 1; }
 [[ -d node_modules ]] || { echo '请先运行 pnpm install --frozen-lockfile' >&2; exit 1; }
@@ -17,6 +20,9 @@ if [[ -z "$SIGNING_ENV" ]]; then
   SIGNING_ENV="$ROOT/scripts/local-secrets.env"
   if [[ ! -f "$SIGNING_ENV" ]]; then
     SIGNING_ENV="${NUWAX_SIGNING_HOME:-$HOME/workspace/nuwax-signing}/local-secrets.env"
+    if [[ ! -f "$SIGNING_ENV" && "$SIGNING_ENV" == "$ROOT/.local-signing/local-secrets.env" ]]; then
+      SIGNING_ENV="$HOME/workspace/nuwax-signing/local-secrets.env"
+    fi
   fi
 fi
 if [[ -f "$SIGNING_ENV" ]]; then

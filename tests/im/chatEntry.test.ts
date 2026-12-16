@@ -70,6 +70,83 @@ it('stops a pending sync jump after the user starts reading history, but still a
   }
 });
 
+function entryLayout(platform: string, bottomTop: () => number | null) {
+  const Timeline = loadUtsClass('pages/message/components/chat-view-runtime/chat-timeline.uts', 'ChatTimeline', {
+    ...chatTimelineImports, nextTick: (fn: () => void) => Promise.resolve().then(fn),
+    createListDiagnosticPerformance: () => ({}),
+    uni: { ...chatTimelineImports.uni, getElementById: (id: string) => {
+      if (id === 'im-chat-body') return { getBoundingClientRect: () => ({ top: 100, height: 600 }) };
+      const top = bottomTop();
+      return id === 'chat-bottom' && top != null ? { getBoundingClientRect: () => ({ top, height: 2 }) } : null;
+    } },
+  }, platform);
+  const timeline = new Timeline({ session: { isChatActive: () => true } });
+  timeline.messages.value = [new ImMsgRow()];
+  timeline.putChatAnchorInWindow = vi.fn();
+  timeline.scheduleJumpLatestCheck = vi.fn();
+  return timeline;
+}
+
+it.each(['APP-ANDROID', 'APP-IOS', 'APP-HARMONY'])('keeps the first frame hidden until the bottom stays visible on %s', async platform => {
+  vi.useFakeTimers();
+  try {
+    let top = 876;
+    const timeline = entryLayout(platform, () => top);
+    timeline.scrollToBottom();
+    await vi.advanceTimersByTimeAsync(220);
+    expect(timeline.listSettled.value).toBe(false);
+    top = 690;
+    await vi.advanceTimersByTimeAsync(32);
+    expect(timeline.listSettled.value).toBe(false);
+    top = 720; // Late layout pushed the last row below the viewport again.
+    await vi.advanceTimersByTimeAsync(32);
+    expect(timeline.listSettled.value).toBe(false);
+    top = 690;
+    await vi.advanceTimersByTimeAsync(64);
+    expect(timeline.listSettled.value).toBe(true);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it('shows a short chat without waiting for overflow and lets a history target replace a pending bottom', async () => {
+  vi.useFakeTimers();
+  try {
+    const short = entryLayout('APP-IOS', () => 250);
+    short.scrollToBottom();
+    await vi.advanceTimersByTimeAsync(220);
+    expect(short.listSettled.value).toBe(true);
+
+    const history = entryLayout('APP-HARMONY', () => 920);
+    history.scrollToBottom();
+    await vi.advanceTimersByTimeAsync(190);
+    history.scrollToAnchorWithSettle('msg-10');
+    await vi.advanceTimersByTimeAsync(160);
+    expect(history.listSettled.value).toBe(true);
+    expect(history.scrollAnchor.value).toBe('msg-10');
+    expect(history.scheduleJumpLatestCheck).toHaveBeenCalledOnce();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it('cancels pending entry probes and bounds the wait for missing native nodes', async () => {
+  vi.useFakeTimers();
+  try {
+    const timeline = entryLayout('APP-ANDROID', () => null);
+    timeline.scrollToBottom();
+    await vi.advanceTimersByTimeAsync(190);
+    timeline.cancelSettle();
+    await vi.advanceTimersByTimeAsync(500);
+    expect(timeline.listSettled.value).toBe(false);
+    timeline.scrollToBottom();
+    await vi.advanceTimersByTimeAsync(400);
+    expect(timeline.listSettled.value).toBe(true);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 it('opens uncached chats at the latest page', async () => {
   const f = fixture(null);
   await f.initHistory();

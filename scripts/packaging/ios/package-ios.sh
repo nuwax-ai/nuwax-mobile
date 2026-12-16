@@ -3,7 +3,16 @@
 set -euo pipefail
 repo_root="$(cd "$(dirname "$0")/../../.." && pwd)"
 cd "$repo_root"
+if [[ -z "${NUWAX_SIGNING_HOME:-}" && -d "$repo_root/.local-signing" ]]; then
+  export NUWAX_SIGNING_HOME="$repo_root/.local-signing"
+fi
+if [[ -z "${NUWAX_SIGNING_ENV:-}" && -f "$repo_root/scripts/local-secrets.env" ]]; then
+  NUWAX_SIGNING_ENV="$repo_root/scripts/local-secrets.env"
+fi
 NUWAX_SIGNING_ENV="${NUWAX_SIGNING_ENV:-${NUWAX_SIGNING_HOME:-$HOME/workspace/nuwax-signing}/local-secrets.env}"
+if [[ ! -f "$NUWAX_SIGNING_ENV" && "$NUWAX_SIGNING_ENV" == "$repo_root/.local-signing/local-secrets.env" ]]; then
+  NUWAX_SIGNING_ENV="$HOME/workspace/nuwax-signing/local-secrets.env"
+fi
 if [[ -f "$NUWAX_SIGNING_ENV" ]]; then
   set -a
   source "$NUWAX_SIGNING_ENV"

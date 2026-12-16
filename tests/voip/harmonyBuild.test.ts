@@ -1,6 +1,6 @@
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -132,6 +132,7 @@ describe('Harmony generated VoIP host', () => {
     mkdirSync(join(directory, 'scripts'));
     writeFileSync(join(compiler, 'index.js'), 'exports.default = () => ({ name: "uni:test" });');
     writeFileSync(join(directory, 'scripts/local-base-env.sh'), 'printf "%s\\n" "$@" > signing-prepared.txt');
+    writeFileSync(join(directory, 'scripts/prepare-offline-h5.mjs'), '');
     vi.stubEnv('UNI_CLI_CONTEXT', directory);
     vi.stubEnv('UNI_INPUT_DIR', directory);
     vi.stubEnv('UNI_PLATFORM', platform);
@@ -164,18 +165,21 @@ describe('Harmony generated VoIP host', () => {
     const project = join(directory, 'unpackage', 'dist', stage, 'app-harmony');
     mkdirSync(dirname(project), { recursive: true });
     renameSync(join(directory, 'unpackage/app-harmony'), project);
-    if (stage === 'build') {
-      expect(() => applyBuildHook(project, studio)).toThrow('鸿蒙通话资源准备失败');
-      write('out/harmony-native-audio-rtc/libnuwax_harmony_rtc.so', 'fixture NwRemotePresenceContractV1');
-    }
+    expect(() => applyBuildHook(project, studio)).toThrow('鸿蒙通话资源准备失败');
+    write('scripts/fetch-harmony-rtc-s3.sh', '#!/bin/sh\nmkdir -p out/harmony-native-audio-rtc\ncp native-voice-fixture.so out/harmony-native-audio-rtc/libnuwax_harmony_rtc.so\n');
     applyBuildHook(project, studio);
     const rtc = join(project, 'entry/libs/arm64-v8a/libnuwax_harmony_rtc.so');
-    expect(existsSync(rtc)).toBe(stage === 'build');
-    if (stage === 'build') {
-      expect(readFileSync(rtc, 'utf8')).toBe('fixture NwRemotePresenceContractV1');
-      expect(existsSync(join(project, 'entry/oh_modules/libnuwax_harmony_rtc.so/index.d.ts'))).toBe(true);
-      applyBuildHook(project, studio);
-    }
+    expect(readFileSync(rtc, 'utf8')).toBe('fixture NwRemotePresenceContractV1');
+    expect(existsSync(join(project, 'entry/oh_modules/libnuwax_harmony_rtc.so/index.d.ts'))).toBe(true);
+    const missingOverride = spawnSync(process.execPath, ['scripts/prepare-voip-harmony.mjs', project], {
+      cwd: directory, encoding: 'utf8', env: {
+        ...process.env, DEVECO_HOME: studio, NUWAX_HARMONY_VOICE_LIBRARY: '',
+        NUWAX_HARMONY_NATIVE_MEETING_AUDIO: '', NUWAX_HARMONY_RTC_LIBRARY: 'missing-custom.so',
+      },
+    });
+    expect(missingOverride.status).not.toBe(0);
+    expect(missingOverride.stderr).toContain('找不到鸿蒙 RTC 库');
+    applyBuildHook(project, studio);
 
     expect(readFileSync(join(project, 'build-profile.json5'), 'utf8')).toBe(signing);
     expect(readFileSync(join(project, 'entry/src/main/module.json5'), 'utf8')).toContain(listener);
@@ -190,8 +194,10 @@ export default class EntryAbility extends UniEntryAbility {
 }`);
     const initial = project.run();
     expect(initial.status, initial.stderr).toBe(0);
+    const moduleModifiedAt = statSync(join(project.directory, moduleFile)).mtimeMs;
     const repeat = project.run();
     expect(repeat.status, repeat.stderr).toBe(0);
+    expect(statSync(join(project.directory, moduleFile)).mtimeMs).toBe(moduleModifiedAt);
     const source = project.read(abilityFile);
     expect(source).toMatch(/onCreate\([^)]*\): void \{\s+VoipBridge\.bindPush\(this\)\s+super\.onCreate/);
     expect(source.match(/VoipBridge\.bindPush\(this\)/g)).toHaveLength(1);

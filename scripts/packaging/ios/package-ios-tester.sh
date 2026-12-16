@@ -3,10 +3,16 @@
 set -euo pipefail
 repo_root="$(cd "$(dirname "$0")/../../.." && pwd)"
 cd "$repo_root"
+if [[ -z "${NUWAX_SIGNING_HOME:-}" && -d "$repo_root/.local-signing" ]]; then
+  export NUWAX_SIGNING_HOME="$repo_root/.local-signing"
+fi
 if [[ -z "${NUWAX_SIGNING_ENV:-}" && -f "$repo_root/scripts/local-secrets.env" ]]; then
   export NUWAX_SIGNING_ENV="$repo_root/scripts/local-secrets.env"
 fi
 export NUWAX_SIGNING_ENV="${NUWAX_SIGNING_ENV:-${NUWAX_SIGNING_HOME:-$HOME/workspace/nuwax-signing}/local-secrets.env}"
+if [[ ! -f "$NUWAX_SIGNING_ENV" && "$NUWAX_SIGNING_ENV" == "$repo_root/.local-signing/local-secrets.env" ]]; then
+  export NUWAX_SIGNING_ENV="$HOME/workspace/nuwax-signing/local-secrets.env"
+fi
 export HX_CLI="${HX_CLI:-/Applications/HBuilderX.app/Contents/MacOS/cli}"
 [[ -x "$HX_CLI" ]] || { echo 'Install HBuilderX 5.34 or set HX_CLI.' >&2; exit 1; }
 bash scripts/hx-cli.sh publish app --type appResource --project "$repo_root"

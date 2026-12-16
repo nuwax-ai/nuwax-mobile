@@ -195,6 +195,54 @@ it("ends each Harmony top pull once and drops canceled or horizontal gestures", 
   ]);
 });
 
+it("keeps Harmony Discover top pulls on one gesture path through release and cancel", () => {
+  const emit = vi.fn();
+  const callDrawerMethod = vi.fn();
+  const source = forPlatform(readFileSync("pages/discover/discover-content.uvue", "utf8"), "APP-HARMONY");
+  const methods = ["resetPullGesture", "resetEdgeSwipeGesture", "releaseDiscoverHorizontal", "discoverEarlyHorizontal",
+    "claimDiscoverHorizontal", "onDiscoverEdgeTouchStart", "onDiscoverEdgeTouchMove", "onDiscoverEdgeTouchEnd",
+    "onDiscoverEdgeTouchCancel", "handleDiscoverScroll", "handleDiscoverTouchStart", "handleDiscoverTouchMove",
+    "handleDiscoverTouchEnd", "handleDiscoverTouchCancel"];
+  const pane = execute(`
+    const PULL_MAX_DISTANCE = 360, isLoggedIn = { value: true }, discoverHorizontalLock = { value: false };
+    let discoverAxis = "", paneScrollTop = 0, pullStartX = 0, pullStartY = 0, pullStartAt = 0, pullDistance = 0;
+    let pullDragging = false, pullCandidate = false, edgeSwipeTracking = false, edgeSwipeLocked = false;
+    let edgeSwipeFired = false, edgeDrawerDragStarted = false, edgeSwipeStartX = 0, edgeSwipeStartY = 0;
+    ${methods.map((name) => body(source, name)).join("\n")}
+    return { start: handleDiscoverTouchStart, move: handleDiscoverTouchMove, end: handleDiscoverTouchEnd,
+      cancel: handleDiscoverTouchCancel, scroll: handleDiscoverScroll };
+  `, { emit, callDrawerMethod, hasOpenPopup: () => false });
+  const touch = (screenX: number, screenY: number) => {
+    const point = { screenX, screenY, clientX: 0, clientY: 0 };
+    return { touches: [point], changedTouches: [point], preventDefault() {}, stopPropagation() {} };
+  };
+
+  pane.start(touch(100, 200));
+  pane.move(touch(100, 270));
+  pane.move(touch(100, 390));
+  pane.end(touch(100, 390));
+  pane.end(touch(100, 390));
+  pane.start(touch(100, 200));
+  pane.move(touch(100, 280));
+  pane.cancel(touch(100, 280));
+
+  pane.scroll({ detail: { scrollTop: 35 } });
+  pane.start(touch(100, 200));
+  pane.move(touch(100, 370));
+  pane.end(touch(100, 370));
+  pane.scroll({ detail: { scrollTop: 0 } });
+  pane.start(touch(100, 200));
+  pane.move(touch(175, 205));
+  pane.end(touch(175, 205));
+
+  expect(emit.mock.calls.map(([event, distance]) => [event, distance])).toEqual([
+    ["pull-gesture-start", undefined], ["pull-gesture-move", 70], ["pull-gesture-move", 190], ["pull-gesture-end", 190],
+    ["pull-gesture-start", undefined], ["pull-gesture-move", 80], ["pull-gesture-cancel", undefined],
+  ]);
+  expect(callDrawerMethod).toHaveBeenCalledWith("beginOpenDrag", null, false);
+  expect(callDrawerMethod).toHaveBeenLastCalledWith("endOpenDrag", false, true);
+});
+
 it("reuses the prepared chat when the message list returns to the same target", () => {
   const initialize = vi.fn();
   const unload = vi.fn();

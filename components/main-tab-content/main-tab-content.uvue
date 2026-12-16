@@ -1,18 +1,22 @@
 <template>
   <view class="tab-shell-stage">
     <view v-if="showCommercialTabs" class="tab-shell-stage">
-    <!-- 预热暂停时只保留标题跟手，短下拉不创建消息列表、编辑器和会话订阅。 -->
-    <view v-if="showPullPreview" ref="pullPreviewEl" class="tab-shell__chat-layer" :style="pullChatLayerStyle">
+    <!-- 预热暂停时用轻量预览跟手，短下拉不创建完整会话。 -->
+    <view v-if="showPullPreview" ref="pullPreviewEl" class="tab-shell__chat-layer tab-shell__chat-layer--preview" :style="pullChatLayerStyle">
       <safety-zone />
       <view class="tab-shell__preview-header">
         <text class="tab-shell__preview-title text-ellipsis">{{ pullPreviewName }}</text>
       </view>
+      <!-- #ifdef APP-HARMONY -->
+      <text class="tab-shell__preview-loading">{{ t("Mobile.Page.loadingMore") }}</text>
+      <!-- #endif -->
     </view>
     <view v-if="pullChatPrepared" id="partner-pull-chat" class="tab-shell__chat-layer" :style="pullChatLayerStyle">
       <chat-view
         :key="pullChatKey"
         ref="pullChatRef"
         @close="closePullChat"
+        @pull-entry-settled="handlePullEntrySettled"
         @stage-swipe-start="handleChatSwipeStart"
         @stage-swipe-move="handleChatSwipeMove"
         @stage-swipe-end="handleChatSwipeEnd"
@@ -568,6 +572,8 @@
 
   // #ifdef APP-HARMONY
   let harmonyPullCanOpenChat = true;
+  const harmonyPullChatSettled = ref<boolean>(false);
+  let harmonyPullSettleTimer = 0;
   let harmonyDeferredPullChatUrl = "";
   const harmonyShellStyle = ref<string>("transform: translateY(0px); pointer-events: auto;");
   const harmonyShellFadeStyle = ref<string>("opacity: 0;");
@@ -956,6 +962,10 @@
   }
 
   function unloadPreparedChat(): void {
+    // #ifdef APP-HARMONY
+    clearHarmonyPullSettleTimer();
+    harmonyPullChatSettled.value = false;
+    // #endif
     pullChatReady = false;
     pullCommitPending = false;
     if (pullChatInitTimer != 0) clearTimeout(pullChatInitTimer);
@@ -998,6 +1008,9 @@
   // #endif
 
   function resetPullStage(animated: boolean): void {
+    // #ifdef APP-HARMONY
+    clearHarmonyPullSettleTimer();
+    // #endif
     pullDiagnostics.record("cancel");
     pullCommitPending = false;
     clearStageAnimationTimer();
@@ -1614,8 +1627,14 @@
     return "";
   }
 
-  const showPullPreview = computed((): boolean =>
-    pullPreviewUrl.value.length > 0 && !pullChatPrepared.value);
+  const showPullPreview = computed((): boolean => {
+    // #ifdef APP-HARMONY
+    return pullPreviewUrl.value.length > 0 && !harmonyPullChatSettled.value;
+    // #endif
+    // #ifndef APP-HARMONY
+    return pullPreviewUrl.value.length > 0 && !pullChatPrepared.value;
+    // #endif
+  });
   const pullPreviewName = computed((): string => {
     const name = chatUrlParam(pullPreviewUrl.value, "name");
     return name.length > 0 ? name : t("Mobile.Message.defaultAgentName");
@@ -1637,6 +1656,43 @@
 
   function isPreparedChatCurrent(key: number): boolean {
     return contentMounted && showCommercialTabs.value && pullChatPrepared.value && key == pullChatKey.value;
+  }
+
+  // #ifdef APP-HARMONY
+  function clearHarmonyPullSettleTimer(): void {
+    if (harmonyPullSettleTimer != 0) clearTimeout(harmonyPullSettleTimer);
+    harmonyPullSettleTimer = 0;
+  }
+
+  function waitForHarmonyPullEntry(): void {
+    const key = pullChatKey.value;
+    harmonyPullSettleTimer = setTimeout((): void => {
+      harmonyPullSettleTimer = 0;
+      if (!isPreparedChatCurrent(key) || !pullCommitPending) return;
+      const url = pullChatUrl;
+      const visible = props.visible && !isAppInBackground() && activeIndex.value == 0;
+      pullDiagnostics.record(visible ? "fallback" : "aborted");
+      resetPullStage(false);
+      if (pullChatPrepared.value) discardPreparedChat();
+      if (visible) uni.navigateTo({ url: url.replace(/&pullEntry=1$/, "") });
+    }, 2500);
+  }
+  // #endif
+
+  function handlePullEntrySettled(key: number): void {
+    // #ifdef APP-HARMONY
+    if (!isPreparedChatCurrent(key) || harmonyPullChatSettled.value) return;
+    harmonyPullChatSettled.value = true;
+    pullPreviewUrl.value = "";
+    clearHarmonyPullSettleTimer();
+    if (!pullCommitPending || !pullChatReady) return;
+    if (!props.visible || isAppInBackground() || activeIndex.value != 0) {
+      resetPullStage(false);
+      return;
+    }
+    pullCommitPending = false;
+    commitPullStage();
+    // #endif
   }
 
   function initPreparedChat(key: number, attempt: number): void {
@@ -1679,6 +1735,10 @@
       // #endif
       applyPullFrame(pullFrameDistance);
       if (pullCommitPending) {
+        // #ifdef APP-HARMONY
+        if (!harmonyPullChatSettled.value) return;
+        clearHarmonyPullSettleTimer();
+        // #endif
         pullCommitPending = false;
         commitPullStage();
       }
@@ -1753,6 +1813,9 @@
     clearStageNodes();
     if (pullPreviewOnly) pullPreviewUrl.value = pullChatUrl;
     else if (canOpenChat && !pullChatPrepared.value) mountPullChat(pullChatUrl);
+    // #ifdef APP-HARMONY
+    if (canOpenChat && !harmonyPullChatSettled.value) pullPreviewUrl.value = pullChatUrl;
+    // #endif
     pullFrameDistance = 0;
     // #ifdef APP-ANDROID
     if (pullChatLayoutPending && pullChatLayoutTimer == 0) {
@@ -1809,13 +1872,23 @@
         }
         pullFrameDistance = distance;
         mountPullChat(pullChatUrl);
+        // #ifndef APP-HARMONY
         pullPreviewUrl.value = "";
+        // #endif
       }
       firePullHaptic();
+      // #ifdef APP-HARMONY
+      if (pullChatReady && harmonyPullChatSettled.value) commitPullStage();
+      // #endif
+      // #ifndef APP-HARMONY
       if (pullChatReady) commitPullStage();
+      // #endif
       else {
         pullCommitPending = true;
         pullDiagnostics.record("wait");
+        // #ifdef APP-HARMONY
+        waitForHarmonyPullEntry();
+        // #endif
       }
     } else {
       pullDiagnostics.record(retreatedBelowTrigger ? "retreat" : "short");
@@ -1966,6 +2039,12 @@
 
   function onPageBackPress(options: OnBackPressOptions): boolean {
     if (stageAnimating) return true;
+    // #ifdef APP-HARMONY
+    if (pullCommitPending) {
+      resetPullStage(true);
+      return true;
+    }
+    // #endif
     if (pullTaskActive.value) {
       // 聊天盖在发现页拉出的任务层上时，先关聊天，不要把任务层一起退回发现页。
       // #ifdef APP-IOS
@@ -2027,6 +2106,10 @@
      会话页顶部而不是空白灰区。scale 数值须与 PULL_CHAT_BASE_SCALE 同步（首帧走这里，
      之后由合成层每帧覆写）。 */
   .tab-shell__chat-layer { position: absolute; left: 0; right: 0; top: 0; bottom: 0; z-index: 1; background-color: #ffffff; transform-origin: center top; transform: translateY(0px) scale(0.7); opacity: 1; pointer-events: none; }
+  /* #ifdef APP-HARMONY */
+  .tab-shell__chat-layer--preview { z-index: 2; }
+  .tab-shell__preview-loading { margin-top: 18px; text-align: center; font-size: 13px; color: #7b7887; }
+  /* #endif */
   .tab-shell__preview-header { height: 54px; padding: 0 46px; align-items: center; justify-content: center; border-bottom: 1px solid #e5e6eb; }
   .tab-shell__preview-title { width: 100%; max-width: 320px; text-align: center; font-size: 16.5px; line-height: 23px; font-weight: 500; color: #1f2329; }
   /* 任务层默认藏起，并压在消息下拉会话之上。发现页下拉时再写成不透明。 */

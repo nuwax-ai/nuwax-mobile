@@ -32,6 +32,20 @@ _nuwax_load_local_secrets() {
 
 if [[ "${BASH_SOURCE[0]}" == "$0" && "${1:-}" == "--harmony-signing" ]]; then
   _nuwax_load_local_secrets || exit 1
+  # A team-provided .local-signing archive can be used without a separate env file.
+  # Explicit machine settings always take precedence.
+  if [[ -z "${NUWAX_HARMONY_SIGNING_DIR:-}" && -d "${NUWAX_SIGNING_HOME:-}/harmony-app" ]]; then
+    NUWAX_HARMONY_SIGNING_DIR="$NUWAX_SIGNING_HOME/harmony-app"
+    NUWAX_HARMONY_KEYSTORE="${NUWAX_HARMONY_KEYSTORE:-nuwax-signing-harmony.p12}"
+    NUWAX_HARMONY_KEY_ALIAS="${NUWAX_HARMONY_KEY_ALIAS:-nuwax-harmony}"
+    NUWAX_HARMONY_SIGN_ALG="${NUWAX_HARMONY_SIGN_ALG:-SHA256withECDSA}"
+    NUWAX_HARMONY_DEBUG_CERT="${NUWAX_HARMONY_DEBUG_CERT:-nuwax-signing-harmony-debug.cer}"
+    NUWAX_HARMONY_DEBUG_PROFILE="${NUWAX_HARMONY_DEBUG_PROFILE:-nuwax-signing-harmony-debug.p7b}"
+    NUWAX_HARMONY_RELEASE_CERT="${NUWAX_HARMONY_RELEASE_CERT:-nuwax-signing-harmony.cer}"
+    NUWAX_HARMONY_RELEASE_PROFILE="${NUWAX_HARMONY_RELEASE_PROFILE:-nuwax-signing-harmonyRelease.p7b}"
+    HBUILDERX_HOME="${HBUILDERX_HOME:-/Applications/HBuilderX.app/Contents/HBuilderX}"
+    DEVECO_HOME="${DEVECO_HOME:-/Applications/DevEco-Studio.app/Contents}"
+  fi
   export HBUILDERX_HOME DEVECO_HOME
   export NUWAX_HARMONY_SIGNING_DIR NUWAX_HARMONY_KEYSTORE NUWAX_HARMONY_KEY_ALIAS NUWAX_HARMONY_SIGN_ALG
   export NUWAX_HARMONY_DEBUG_CERT NUWAX_HARMONY_DEBUG_PROFILE NUWAX_HARMONY_RELEASE_CERT NUWAX_HARMONY_RELEASE_PROFILE

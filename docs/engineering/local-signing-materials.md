@@ -2,6 +2,8 @@
 
 打包机可将 Android、iOS、鸿蒙签名材料放在项目的 `.local-signing/`。该目录由 Git 忽略，不随源码分发；口令和 AppKey 保存在同样被忽略的 `scripts/local-secrets.env`，不能放进版本库。按团队受控渠道准备每台机器的文件与密钥。
 
+团队可将完整的 `.local-signing/` 打成 ZIP，通过内部渠道交给有权限的打包人员；同事将目录解压到项目根目录后，正常使用 HBuilderX 的运行和发行菜单即可。鸿蒙默认识别 `harmony-app/` 中约定名称的文件和 `material/` 加密材料，不需要另建环境配置；非默认的 HBuilderX 或 DevEco 安装路径仍可在本机配置中覆盖。调试描述文件必须覆盖目标真机。
+
 目录与原有签名目录的结构一致：
 
 - `android/`：Android 发行签名库及所需本机配置。

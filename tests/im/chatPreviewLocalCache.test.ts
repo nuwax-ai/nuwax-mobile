@@ -22,13 +22,14 @@ function setup(platform: string) {
   const sign = vi.fn(async (url: string) => `signed:${url}`);
   const preview = vi.fn();
   const native = vi.fn(() => true);
-  const uni = { showLoading: vi.fn(), hideLoading: vi.fn(), showToast: vi.fn(), showActionSheet: vi.fn() };
+  const save = vi.fn(async () => {});
+  const uni = { getSystemInfoSync: () => ({ windowWidth: 400, pixelRatio: 3 }), showLoading: vi.fn(), hideLoading: vi.fn(), showToast: vi.fn(), showActionSheet: vi.fn() };
   const Preview = loadUtsClass("pages/message/components/chat-view-runtime/chat-media-preview.uts", "ChatMediaPreview", {
     ref: (value: unknown) => ({ value }), uni, t: (key: string) => key,
     isRemoteSvgUrl: () => false, isAuthProtectedFileUrl: (url: string) => url.startsWith("/api/f/"),
-    getImSessionStamp: () => stamp, resolveLocalMediaFile: cache, lookupLocalMediaFile: lookup, peekVerifiedLocalChatImage: () => "", fetchAuthProtectedFileAkUrl: sign,
+    getImSessionStamp: () => stamp, resolveLocalMediaFile: cache, lookupLocalMediaFile: lookup, peekVerifiedLocalChatImage: (url: string) => entries.get(`${stamp}|${url}`) ?? "", IMAGE_CHAT_WIDTH: 448, imageWidthVariant: (url: string, width: number) => url.startsWith("/api/f/s3/") ? `${url}?w=${width}` : url, fetchAuthProtectedFileAkUrl: sign,
     downloadAuthProtectedFileToTemp: download, downloadPreviewImageToTemp: nativeDownload,
-    previewImageCompat: preview, openNativeImageViewer: native,
+    previewImageCompat: preview, openNativeImageViewer: native, savePreviewImageToAlbumInApp: save,
   }, platform);
   const convId = { value: "conversation" };
   const view = new Preview({
@@ -36,33 +37,8 @@ function setup(platform: string) {
     timeline: { messages: { value: [row] } }, media: { chatMediaOrigins: new Map([[thumbnail, origin]]) },
     gestures: { rowPressFired: false, pageTapSwallowed: () => false }, messageActions: { multiGuard: () => false },
   });
-  return { row, view, origin, entries, cache, lookup, sign, download, nativeDownload, preview, native, uni, switchAccount: () => { stamp = "bob"; }, leave: () => { convId.value = "other"; } };
+  return { row, view, origin, entries, cache, lookup, sign, download, nativeDownload, preview, native, save, uni, switchAccount: () => { stamp = "bob"; }, leave: () => { convId.value = "other"; } };
 }
-
-it("uses the original identity for Harmony cache hits and retries failures", async () => {
-  const s = setup("APP-HARMONY");
-  s.download.mockRejectedValueOnce(new Error("expired"));
-  s.view.handleImageMsgTap(s.row);
-  await vi.waitFor(() => expect(s.uni.showToast).toHaveBeenCalledOnce());
-  s.view.handleImageMsgTap(s.row);
-  await vi.waitFor(() => expect(s.preview).toHaveBeenCalledTimes(1));
-  s.view.handleImageMsgTap(s.row);
-  await vi.waitFor(() => expect(s.preview).toHaveBeenCalledTimes(2));
-  expect(s.download).toHaveBeenCalledTimes(2);
-  expect(s.cache.mock.calls.map((call) => call.slice(0, 3))).toEqual(Array(3).fill([s.origin, "image", "conversation"]));
-  expect(s.preview).toHaveBeenLastCalledWith(["/tmp/original.jpg"], "/tmp/original.jpg");
-});
-
-it.each(["account", "conversation"])("does not show a Harmony result after %s changes", async (change) => {
-  const s = setup("APP-HARMONY");
-  let finish!: (path: string) => void;
-  s.download.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
-  s.view.handleImageMsgTap(s.row);
-  if (change === "account") s.switchAccount(); else s.leave();
-  finish("/tmp/old-account.jpg");
-  await vi.waitFor(() => expect(s.uni.hideLoading).toHaveBeenCalledOnce());
-  expect(s.preview).not.toHaveBeenCalled();
-});
 
 it("uses the Android original cache without changing native viewer or local files", async () => {
   const s = setup("APP-ANDROID");
@@ -97,69 +73,81 @@ it("does not deliver an Android download after the account changes", async () =>
   expect(ok).not.toHaveBeenCalled();
 });
 
-function imageRow(url: string): ImMsgRow {
-  return Object.assign(new ImMsgRow(), { msgType: "image", imageUrl: url });
-}
-
-it("reuses cached Harmony gallery originals and keeps order when misses finish out of order", async () => {
+it("shows the cached bubble immediately and upgrades to a distinct preview width", async () => {
   const s = setup("APP-HARMONY");
-  const before = "/api/f/s3/before.jpg";
-  const after = "/api/f/s3/after.jpg";
-  const failed = "/api/f/s3/failed.jpg";
-  const external = "https://example.org/external.jpg";
-  s.entries.set(`alice|${before}`, "/cache/before.jpg");
-  const beforeThumbnail = `${before}?w=448`;
-  s.view.view.media.chatMediaOrigins.set(beforeThumbnail, before);
-  let finishAfter!: (value: string) => void;
-  s.sign.mockImplementation((url: string) => {
-    if (url === failed) return Promise.reject(new Error("expired"));
-    if (url === after) return new Promise<string>((resolve) => { finishAfter = resolve; });
-    return Promise.resolve(`signed:${url}`);
-  });
-  s.view.view.timeline.messages.value = [imageRow(beforeThumbnail), s.row, imageRow(after), imageRow(failed), imageRow(external)];
+  s.entries.set(`alice|${s.origin}?w=448`, "/cache/bubble.jpg");
+  let finish!: (path: string) => void;
+  s.download.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
   s.view.handleImageMsgTap(s.row);
-  await vi.waitFor(() => expect(s.sign).toHaveBeenCalledWith(after));
-  await vi.waitFor(() => expect(s.sign).toHaveBeenCalledWith(failed));
+  expect(s.view.harmonyPreviewVisible.value).toBe(true);
+  expect(s.view.harmonyPreviewBase.value).toBe("/cache/bubble.jpg");
+  expect(s.uni.showLoading).not.toHaveBeenCalled();
   expect(s.preview).not.toHaveBeenCalled();
-  finishAfter("signed:after");
-  await vi.waitFor(() => expect(s.preview).toHaveBeenCalledOnce());
-  expect(s.lookup).toHaveBeenCalledWith(before, "image", "conversation");
-  expect(s.lookup).toHaveBeenCalledWith(after, "image", "conversation");
-  expect(s.lookup).not.toHaveBeenCalledWith(external, expect.anything(), expect.anything());
-  expect(s.sign).not.toHaveBeenCalledWith(before);
+  expect(s.download).toHaveBeenCalledWith(`${s.origin}?w=1280`);
+  finish("/cache/preview.jpg");
+  await vi.waitFor(() => expect(s.view.harmonyPreviewUpgrade.value).toBe("/cache/preview.jpg"));
+  expect(s.view.harmonyPreviewBase.value).toBe("/cache/bubble.jpg");
+  s.view.closeHarmonyPreview();
+  s.view.handleImageMsgTap(s.row);
+  expect(s.view.harmonyPreviewBase.value).toBe("/cache/preview.jpg");
   expect(s.download).toHaveBeenCalledTimes(1);
-  expect(s.preview).toHaveBeenCalledWith(["/cache/before.jpg", "/tmp/original.jpg", "signed:after", external], "/tmp/original.jpg");
 });
 
-it("uses the existing signed URL when a Harmony gallery cache lookup fails", async () => {
+it("uses the cached original immediately even if another gallery image is missing", () => {
   const s = setup("APP-HARMONY");
-  const other = "/api/f/s3/other.jpg";
-  s.lookup.mockRejectedValueOnce(new Error("lookup failed"));
-  s.view.view.timeline.messages.value = [s.row, imageRow(other)];
+  s.entries.set(`alice|${s.origin}`, "/cache/original.jpg");
+  const other = Object.assign(new ImMsgRow(), { msgType: "image", imageUrl: "/api/f/s3/other.jpg" });
+  s.view.view.timeline.messages.value.push(other);
   s.view.handleImageMsgTap(s.row);
-  await vi.waitFor(() => expect(s.preview).toHaveBeenCalledOnce());
-  expect(s.sign).toHaveBeenCalledWith(other);
-  expect(s.preview).toHaveBeenCalledWith(["/tmp/original.jpg", `signed:${other}`], "/tmp/original.jpg");
+  expect(s.view.harmonyPreviewBase.value).toBe("/cache/original.jpg");
+  expect(s.view.harmonyPreviewCount.value).toBe(2);
+  expect(s.download).not.toHaveBeenCalled();
+  expect(s.uni.showLoading).not.toHaveBeenCalled();
 });
 
-it.each(["account", "conversation", "new preview"])("does not sign or show a stale Harmony gallery after %s changes during lookup", async (change) => {
+it.each(["account", "conversation", "close", "change image"])("does not show a stale result after %s", async (change) => {
   const s = setup("APP-HARMONY");
-  const other = "/api/f/s3/other.jpg";
-  let finishLookup!: (value: string) => void;
-  s.lookup.mockImplementationOnce(() => new Promise<string>((resolve) => { finishLookup = resolve; }));
-  s.view.view.timeline.messages.value = [s.row, imageRow(other)];
+  const other = Object.assign(new ImMsgRow(), { msgType: "image", imageUrl: "/local/other.jpg" });
+  s.view.view.timeline.messages.value.push(other);
+  let finish!: (path: string) => void;
+  s.download.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
   s.view.handleImageMsgTap(s.row);
-  await vi.waitFor(() => expect(s.lookup).toHaveBeenCalledOnce());
   if (change === "account") s.switchAccount();
-  else if (change === "conversation") s.leave();
-  else {
-    s.view.view.timeline.messages.value = [s.row];
-    s.view.handleImageMsgTap(s.row);
-    await vi.waitFor(() => expect(s.preview).toHaveBeenCalledOnce());
-  }
-  finishLookup("");
+  if (change === "conversation") s.leave();
+  if (change === "close") s.view.closeHarmonyPreview();
+  if (change === "change image") s.view.showHarmonyPreviewImage(1);
+  finish("/cache/stale.jpg");
   await new Promise<void>((resolve) => setImmediate(resolve));
-  await vi.waitFor(() => expect(s.uni.hideLoading).toHaveBeenCalledOnce());
-  expect(s.sign).not.toHaveBeenCalled();
-  expect(s.preview).toHaveBeenCalledTimes(change === "new preview" ? 1 : 0);
+  expect(s.view.harmonyPreviewUpgrade.value).toBe("");
+  if (change === "change image") expect(s.view.harmonyPreviewBase.value).toBe("/local/other.jpg");
+});
+
+it("loads the original on zoom and never replaces it with a late preview", async () => {
+  const s = setup("APP-HARMONY");
+  s.entries.set(`alice|${s.origin}?w=448`, "/cache/bubble.jpg");
+  let finishPreview!: (path: string) => void;
+  let finishOriginal!: (path: string) => void;
+  s.download.mockImplementationOnce(() => new Promise((resolve) => { finishPreview = resolve; }));
+  s.download.mockImplementationOnce(() => new Promise((resolve) => { finishOriginal = resolve; }));
+  s.view.handleImageMsgTap(s.row);
+  s.view.loadHarmonyPreviewOriginal();
+  expect(s.download).toHaveBeenLastCalledWith(s.origin);
+  finishOriginal("/cache/original.jpg");
+  await vi.waitFor(() => expect(s.view.harmonyPreviewUpgrade.value).toBe("/cache/original.jpg"));
+  finishPreview("/cache/preview.jpg");
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  expect(s.view.harmonyPreviewUpgrade.value).toBe("/cache/original.jpg");
+});
+
+it("saves the original resource, and ignores a save after changing account", () => {
+  const s = setup("APP-HARMONY");
+  s.entries.set(`alice|${s.origin}?w=448`, "/cache/bubble.jpg");
+  s.view.handleImageMsgTap(s.row);
+  s.view.saveHarmonyPreviewImage();
+  const callback = s.uni.showActionSheet.mock.calls[0][0].success;
+  callback({ tapIndex: 0 });
+  expect(s.save).toHaveBeenCalledWith(s.origin);
+  s.switchAccount();
+  callback({ tapIndex: 0 });
+  expect(s.save).toHaveBeenCalledTimes(1);
 });

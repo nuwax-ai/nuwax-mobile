@@ -1,6 +1,6 @@
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -194,8 +194,10 @@ export default class EntryAbility extends UniEntryAbility {
 }`);
     const initial = project.run();
     expect(initial.status, initial.stderr).toBe(0);
+    const moduleModifiedAt = statSync(join(project.directory, moduleFile)).mtimeMs;
     const repeat = project.run();
     expect(repeat.status, repeat.stderr).toBe(0);
+    expect(statSync(join(project.directory, moduleFile)).mtimeMs).toBe(moduleModifiedAt);
     const source = project.read(abilityFile);
     expect(source).toMatch(/onCreate\([^)]*\): void \{\s+VoipBridge\.bindPush\(this\)\s+super\.onCreate/);
     expect(source.match(/VoipBridge\.bindPush\(this\)/g)).toHaveLength(1);

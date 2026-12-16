@@ -1,4 +1,5 @@
-import { readFile, writeFile, mkdir, copyFile, cp, realpath, stat } from 'node:fs/promises';
+import { readFile, writeFile, mkdir, copyFile, cp, realpath, stat, rename, rm } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { delimiter, dirname, resolve, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -7,6 +8,18 @@ import { build } from 'esbuild';
 import { prepareVoipMedia } from './prepare-voip-media.mjs';
 import { pinVoiceQaBridge, stageVoiceQa, verifyVoiceQaTarget, wireMeetingTaskReturn } from './voip-native/harmony-voice-qa/stage.mjs';
 import { stageMeetingNativeAudio } from './meeting-native/harmony-audio/stage.mjs';
+
+async function writeJsonAtomically(path, value) {
+  const contents = JSON.stringify(value, null, 2) + '\n';
+  if (await readFile(path, 'utf8').catch(() => '') === contents) return;
+  const temporary = `${path}.${randomUUID()}.tmp`;
+  try {
+    await writeFile(temporary, contents, { flag: 'wx' });
+    await rename(temporary, path);
+  } finally {
+    await rm(temporary, { force: true });
+  }
+}
 
 function prepareEntryAbility(source) {
   const marker = '// nuwax-voip-entry-hook';
@@ -142,7 +155,7 @@ const pluginModule = `${project}/uni_modules/nuwax-voip/src/main/module.json5`;
 const plugin = JSON5.parse(await readFile(pluginModule, 'utf8'));
 delete plugin.requestPermissions;
 plugin.module.requestPermissions = permissions;
-await writeFile(pluginModule, JSON.stringify(plugin, null, 2) + '\n');
+await writeJsonAtomically(pluginModule, plugin);
 await cp(`${root}/uni_modules/nuwax-voip/utssdk/app-harmony/resources`, `${project}/uni_modules/nuwax-voip/src/main/resources`, { recursive: true });
 const bridgePath = 'uni_modules/nuwax-voip/utssdk/app-harmony/VoipBridge.ets';
 const bridgeSource = await readFile(`${root}/${bridgePath}`, 'utf8');
@@ -205,5 +218,5 @@ await build({
   loader: { '.png': 'dataurl', '.svg': 'dataurl' },
 });
 await copyFile(`${root}/scripts/meeting-harmony/media.html`, `${meeting}/media.html`);
-await writeFile(modulePath, JSON.stringify(config, null, 2) + '\n');
+await writeJsonAtomically(modulePath, config);
 console.log('[voip] Harmony native call host / push / background configuration regenerated');

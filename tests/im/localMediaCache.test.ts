@@ -125,7 +125,7 @@ function recoveryHarness(initialIndex: string | null, initialFiles: Record<strin
   const open = () => loadUtsClass("utils/im/localMediaCache.uts", `({
     readLocalAvatarPaths: typeof readLocalAvatarPaths == 'function' ? readLocalAvatarPaths : null,
     recentChatImageRequests: typeof recentChatImageRequests == 'function' ? recentChatImageRequests : null,
-    resolveLocalMediaFile, peekLocalChatImage, peekLocalVideoAspect, rememberLocalVideoAspect, lookupLocalMediaFile, invalidateLocalMediaFile, getLocalMediaSummary, clearLocalMedia
+    resolveLocalMediaFile, peekLocalChatImage, peekVerifiedLocalChatImage, peekLocalVideoAspect, rememberLocalVideoAspect, lookupLocalMediaFile, invalidateLocalMediaFile, getLocalMediaSummary, clearLocalMedia
   })`, {
     uni: { env: { USER_DATA_PATH: "/data" }, getFileSystemManager: () => fs,
       getStorageSync: key => settings.get(key), setStorageSync: (key, value) => settings.set(key, value),
@@ -138,6 +138,18 @@ function recoveryHarness(initialIndex: string | null, initialFiles: Record<strin
   }, platform);
   return { dir, indexPath, files, storage, fs, open, settings, identity };
 }
+
+it("rejects a preview cache hit when its file was removed after index load", async () => {
+  const h = recoveryHarness(null, {});
+  const api = h.open();
+  const url = "/api/f/s3/b/photo.jpg";
+  const path = await api.resolveLocalMediaFile(url, "image", "chat", async () => "/tmp/source");
+  expect(api.peekVerifiedLocalChatImage(url, "chat")).toBe(path);
+  h.files.delete(path);
+  expect(api.peekVerifiedLocalChatImage(url, "chat")).toBe("");
+  expect(api.peekLocalChatImage(url, "chat")).toBe("");
+  expect(await api.resolveLocalMediaFile(url, "image", "chat", async () => "/tmp/source")).not.toBe(path);
+});
 
 it.each(["APP-ANDROID", "APP-IOS"])("restores account-scoped avatars offline before opening the full media index on %s", async platform => {
   const h = recoveryHarness(null, {}, () => "session", LocalMediaEntry, platform);

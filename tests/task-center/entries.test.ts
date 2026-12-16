@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it } from "vitest";
-import { CHAT_TAB_TASK, CHAT_TAB_VOTE, TAB_PREF_KEY, chatTabDefOf, defaultChatTabKeys, isChatTabAllowedIn, readChatTabPrefs, saveChatTabPrefs } from "@/utils/im/chatSubpageTabs.uts";
+import { CHAT_TAB_SCHEDULE, CHAT_TAB_TASK, CHAT_TAB_VOTE, TAB_PREF_KEY, chatTabDefOf, defaultChatTabKeys, isChatTabAllowedIn, readChatTabPrefs, saveChatTabPrefs } from "@/utils/im/chatSubpageTabs.uts";
 import { canOpenChatTasks, taskCreationUrl } from "@/utils/taskCenterEntry.uts";
 
 describe("会话任务入口", () => {
@@ -29,12 +29,18 @@ describe("会话任务入口", () => {
     expect(canOpenChatTasks(false, false)).toBe(true);
   });
 
-  it("侧边栏排序：待办、日程在置顶之后，投票在文件之后、任务在资料库之后，且投票只在群聊显示", () => {
-    expect(defaultChatTabKeys()).toEqual(["messages", "pin", "todo", "schedule", "files", "vote", "library", "task"]);
+  it("侧边栏排序：其余页签保持原相对顺序，投票、待办、日程排在自定义链接之前", () => {
+    expect(defaultChatTabKeys()).toEqual(["messages", "pin", "files", "library", "task", "vote", "todo", "schedule"]);
     const vote = chatTabDefOf(CHAT_TAB_VOTE)!;
     expect(isChatTabAllowedIn(vote, true, false, false)).toBe(true);
     expect(isChatTabAllowedIn(vote, false, false, false)).toBe(false);
+    expect(isChatTabAllowedIn(vote, false, true, false)).toBe(false);
     expect(isChatTabAllowedIn(vote, true, false, true)).toBe(false);
+    const schedule = chatTabDefOf(CHAT_TAB_SCHEDULE)!;
+    expect(isChatTabAllowedIn(schedule, false, false, false)).toBe(true);
+    expect(isChatTabAllowedIn(schedule, false, true, false)).toBe(true);
+    expect(isChatTabAllowedIn(schedule, true, false, false)).toBe(false);
+    expect(isChatTabAllowedIn(schedule, false, false, true)).toBe(false);
   });
 
   it("示例进入新建页时保留提示词，且不触发发送", () => {

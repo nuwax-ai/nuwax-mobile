@@ -30,11 +30,12 @@ async function fixture(abilitySource: string, qa = false, meetingBuilt = true) {
     writeFileSync(join(directory, path), content);
   };
   for (const source of [
-    'scripts/prepare-voip-harmony.mjs', 'scripts/prepare-voip-media.mjs', 'scripts/voip-dev/media.mjs',
+    'scripts/prepare-voip-harmony.mjs', 'scripts/prepare-harmony-share.mjs', 'scripts/prepare-voip-media.mjs', 'scripts/voip-dev/media.mjs',
     'scripts/voip-dev/media.html', 'scripts/voip-native/harmony', 'scripts/meeting-harmony', 'scripts/harmony-media-pip.mjs',
     'scripts/voip-native/harmony-voice-qa', 'scripts/voip-native/prepare-business-qa.mjs',
     'scripts/meeting-native/harmony-audio',
     'static/voip/call-icons', 'static/images/icon-hand.svg', 'uni_modules/nuwax-voip/utssdk/app-harmony',
+    'uni_modules/nuwax-share-target',
     'harmony-configs/entry/src/main/module.json5',
   ]) {
     mkdirSync(dirname(join(directory, source)), { recursive: true });
@@ -202,7 +203,23 @@ export default class EntryAbility extends UniEntryAbility {
     expect(source).toMatch(/onCreate\([^)]*\): void \{\s+VoipBridge\.bindPush\(this\)\s+super\.onCreate/);
     expect(source.match(/VoipBridge\.bindPush\(this\)/g)).toHaveLength(1);
     const { abilities, requestPermissions } = JSON.parse(project.read(moduleFile)).module;
-    expect(abilities[0].skills).toEqual([{ actions: ['action.system.home'] }, { actions: [listener] }]);
+    expect(abilities[0].skills).toEqual([
+      { actions: ['action.system.home'] },
+      { actions: [listener] },
+      {
+        actions: ['ohos.want.action.sendData'],
+        uris: [
+          { scheme: 'file', utd: 'general.text', maxFileSupported: 1 },
+          { scheme: 'file', utd: 'general.hyperlink', maxFileSupported: 1 },
+          { scheme: 'file', utd: 'general.image', maxFileSupported: 9 },
+          { scheme: 'file', utd: 'general.video', maxFileSupported: 1 },
+          { scheme: 'file', utd: 'general.audio', maxFileSupported: 1 },
+          { scheme: 'file', utd: 'general.file', maxFileSupported: 10 },
+        ],
+      },
+    ]);
+    expect(source).toContain("from '@uni_modules/nuwax-share-target'");
+    expect(source.match(/NuwaxShareBridge\.capture\(this\.context, want\)/g)).toHaveLength(2);
     expect(abilities[1]).toMatchObject({
       name: 'NuwaxVoipMediaAbility', orientation: 'portrait', backgroundModes: ['voip'], exported: true,
     });

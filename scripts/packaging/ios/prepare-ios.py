@@ -34,6 +34,10 @@ if STANDALONE:
  if group not in selected_profile()['Entitlements'].get('com.apple.security.application-groups', []):
   raise ValueError('The standalone iOS profile must authorize the meeting broadcast App Group')
  push_entitlements['com.apple.security.application-groups']=[group]
+elif FULL_APP:
+ group='group.com.nuwax.app'
+ if group in selected_profile().get('Entitlements', {}).get('com.apple.security.application-groups', []):
+  push_entitlements['com.apple.security.application-groups']=[group]
 OUT.mkdir(parents=True,exist_ok=True)
 APP=OUT/'App'
 shutil.copytree(SDK/'UniAppXDemo/UniAppXDemo',APP,dirs_exist_ok=True)

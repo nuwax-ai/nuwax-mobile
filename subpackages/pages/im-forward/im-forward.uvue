@@ -19,6 +19,27 @@
       <text class="fw-context__count">{{ contextCountText }}</text>
     </view>
 
+    <!-- 第三方 App 分享进来的附件预览 -->
+    <view v-if="incomingAttachments.length > 0" class="fw-attachments">
+      <scroll-view class="fw-attach-scroll" :scroll-x="true" direction="horizontal" :show-scrollbar="false">
+        <view class="fw-attach-row">
+          <view v-for="(att, idx) in incomingAttachments" :key="idx" class="fw-attach-card">
+            <image
+              v-if="att.kind == 'image'"
+              class="fw-attach-img"
+              :src="att.localPath"
+              mode="aspectFill"
+            />
+            <view v-else class="fw-attach-file">
+              <text class="fw-attach-kind">{{ attachmentKindLabel(att.kind) }}</text>
+              <text class="fw-attach-name text-ellipsis">{{ att.fileName }}</text>
+              <text v-if="att.size > 0" class="fw-attach-size">{{ attachmentSizeText(att.size) }}</text>
+            </view>
+          </view>
+        </view>
+      </scroll-view>
+    </view>
+
     <!-- 转发留言（可选）：提交时先于转发内容发到每个目标（微信同款「留言在上」） -->
     <view class="fw-remark">
       <view class="fw-remark__box">
@@ -118,7 +139,7 @@
   import { switchMainTab } from "@/utils/mainTabNavigation";
 
   import { computed, ref, watch } from "vue";
-  import { onLoad } from "@dcloudio/uni-app";
+  import { onBackPress, onLoad, onUnload } from "@dcloudio/uni-app";
   import { SUCCESS_CODE } from "@/constants/codes.constants";
   import { imAvatarDisplayUrl, resolveImAvatarDisplay } from "@/utils/imAvatarDisplay";
   import {
@@ -128,6 +149,7 @@
     apiImForwardMsg,
     apiImSearchContacts,
     apiImSearchConversations,
+    apiImSendMediaMsg,
     apiImSendMergeForwardMsg,
     apiImSendTextMsg,
   } from "@/servers/im";
@@ -136,7 +158,9 @@
   import { generateUUID } from "@/utils/common";
   import eventBus from "@/utils/eventBus";
   import { EVENT_TYPE } from "@/constants/event.constants";
-  import { ImForwardItem, ImForwardSession, takeImForwardSession } from "@/utils/im/imForwardSession";
+  import { ImForwardAttachment, ImForwardItem, ImForwardSession, takeImForwardSession } from "@/utils/im/imForwardSession";
+  import { finishIncomingShare } from "@/utils/share/incomingShare";
+  import { generateFileUid, uploadSingleFile } from "@/utils/fileUploader";
   import { getSafeAreaBottom } from "@/utils/system";
   // 单聊会话行展示名覆写（备注 > 昵称 > 账号）：与消息列表 displayConvName 同一索引
   import { getCachedContactNames } from "@/utils/im/contactNameCache";
@@ -168,8 +192,18 @@
     isGroup: boolean = false;
   }
 
-  // ===== 转发载荷（chat.uvue 经 imForwardSession 暂存带入；空=异常进入，只读不可发） =====
+  /** 已上传成功的分享附件，供多目标复用。 */
+  class UploadedAttachment {
+    kind: string = "file";
+    url: string = "";
+    fileName: string = "";
+    mime: string = "application/octet-stream";
+    size: number = 0;
+  }
+
+  // ===== 转发载荷（chat.uvue / 系统分享经 imForwardSession 暂存带入；空=异常进入，只读不可发） =====
   const session = ref<ImForwardSession | null>(null);
+  const incomingShareFinished = ref<boolean>(false);
 
   /** 上下文条文案（computed：模板里 v-if 判空后直接取 session 字段在 Android 不保窄化）。 */
   const contextModeText = computed((): string => {
@@ -177,7 +211,7 @@
     if (s == null) {
       return "";
     }
-    if (s.mode == "share") {
+    if (s.mode == "share" || s.mode == "incoming_share") {
       return t("Mobile.Share.toNuwax");
     }
     return s.mode == "merge" ? t("Mobile.Message.multiMergeForward") : t("Mobile.Message.multiOneByOneForward");
@@ -188,11 +222,45 @@
     if (s == null) {
       return "";
     }
-    if (s.mode == "share") {
-      return s.shareTitle.length > 0 ? s.shareTitle : s.shareBody;
+    if (s.mode == "share" || s.mode == "incoming_share") {
+      if (s.shareTitle.length > 0) {
+        return s.shareTitle;
+      }
+      if (s.mode == "incoming_share" && s.attachments.length > 0) {
+        return tCount("Mobile.Share.attachmentCount", s.attachments.length);
+      }
+      return s.shareBody;
     }
     return tCount("Mobile.Message.multiSelectedCount", s.items.length);
   });
+
+  const incomingAttachments = computed((): ImForwardAttachment[] => {
+    const s = session.value;
+    return s != null && s.mode == "incoming_share" ? s.attachments : [];
+  });
+
+  function attachmentSizeText(size: number): string {
+    if (size <= 0) {
+      return "";
+    }
+    if (size < 1024) {
+      return `${size} B`;
+    }
+    if (size < 1024 * 1024) {
+      return `${(size / 1024).toFixed(1)} KB`;
+    }
+    return `${(size / 1024 / 1024).toFixed(1)} MB`;
+  }
+
+  function attachmentKindLabel(kind: string): string {
+    if (kind == "video") {
+      return t("Mobile.Share.attachmentVideo");
+    }
+    if (kind == "audio") {
+      return t("Mobile.Share.attachmentAudio");
+    }
+    return t("Mobile.Share.attachmentFile");
+  }
 
   // ===== 转发留言（可选附言） =====
   /** 留言文本（trim 后空串 = 不发留言，行为与现状一致；maxlength=500 限 UTF-16 长）。 */
@@ -622,13 +690,75 @@
     return null;
   }
 
-  function handleBack(): void {
+  function activeIncomingShareId(): string {
+    const s = session.value;
+    return s != null && s.mode == "incoming_share" ? s.shareId : "";
+  }
+
+  function finishActiveIncomingShare(deleteFiles: boolean): void {
+    const id = activeIncomingShareId();
+    if (id.length == 0) {
+      return;
+    }
+    finishIncomingShare(id, deleteFiles);
+    incomingShareFinished.value = true;
+  }
+
+  function leavePage(): void {
     const pages = getCurrentPages();
     if (pages.length <= 1) {
       switchMainTab({ url: "/pages/message/message" });
       return;
     }
     uni.navigateBack({ delta: 1 });
+  }
+
+  function handleBack(): void {
+    const s = session.value;
+    if (s != null && s.mode == "incoming_share" && incomingShareFinished.value != true) {
+      uni.showModal({
+        title: t("Mobile.Share.discardTitle"),
+        content: t("Mobile.Share.discardContent"),
+        confirmText: t("Mobile.Share.discardConfirm"),
+        cancelText: t("Mobile.Share.discardCancel"),
+        success: (res: ShowModalSuccess) => {
+          if (res.confirm == true) {
+            finishActiveIncomingShare(true);
+            leavePage();
+          }
+        },
+      });
+      return;
+    }
+    leavePage();
+  }
+
+  async function uploadIncomingAttachments(s: ImForwardSession): Promise<UploadedAttachment[] | null> {
+    const uploaded: UploadedAttachment[] = [];
+    for (let i = 0; i < s.attachments.length; i++) {
+      const att = s.attachments[i];
+      if (att.localPath.length == 0) {
+        continue;
+      }
+      const result = await uploadSingleFile(att.localPath, generateFileUid(), null, att.fileName);
+      if (result.success != true || result.file == null) {
+        const reason = result.error != null ? `${result.error}` : "";
+        uni.showToast({
+          title: reason.length > 0 ? reason : t("Mobile.Share.shareFailed"),
+          icon: "none",
+        });
+        return null;
+      }
+      const file = result.file;
+      const up = new UploadedAttachment();
+      up.kind = att.kind;
+      up.url = file.url;
+      up.fileName = att.fileName.length > 0 ? att.fileName : file.name;
+      up.mime = file.type.length > 0 ? file.type : att.mime;
+      up.size = file.size > 0 ? file.size : att.size;
+      uploaded.push(up);
+    }
+    return uploaded;
   }
 
   /**
@@ -708,6 +838,15 @@
       uni.showToast({ title: t("Mobile.Message.forwardPartialFail"), icon: "none" });
       return;
     }
+    // 1.5) 外部分享附件先全部上传：上传失败直接中止，不发送留言 / 文本，避免只发出半截内容
+    let incomingUploaded: UploadedAttachment[] | null = null;
+    if (s.mode == "incoming_share") {
+      incomingUploaded = await uploadIncomingAttachments(s);
+      if (incomingUploaded == null) {
+        sending.value = false;
+        return;
+      }
+    }
     // 2) 派发
     let anyFail = resolveFailed;
     // 2.5) 留言先行：每目标一条普通 text 消息（串行防 IM_20005），失败目标跳过转发内容
@@ -733,26 +872,64 @@
         }
       }
     }
-    if (s.mode == "share") {
-      const content = s.shareBody.length > 0 ? s.shareBody : s.shareTitle;
-      if (content.length == 0) {
+    if (s.mode == "share" || s.mode == "incoming_share") {
+      const content = s.mode == "incoming_share"
+        ? s.shareBody
+        : (s.shareBody.length > 0 ? s.shareBody : s.shareTitle);
+      if (s.mode == "share" && content.length == 0) {
         sending.value = false;
         uni.showToast({ title: t("Mobile.Share.shareFailed"), icon: "none" });
         return;
       }
       for (let i = 0; i < targetConvIds.length; i++) {
-        if (deadTargets.indexOf(targetConvIds[i]) >= 0) {
+        const targetConvId = targetConvIds[i];
+        if (deadTargets.indexOf(targetConvId) >= 0) {
           continue;
         }
-        try {
-          const res = await apiImSendTextMsg(targetConvIds[i], content, generateUUID());
-          if (apiResCode(res) != SUCCESS_CODE) {
-            anyFail = true;
-          } else {
-            notifyConversationListRefresh(targetConvIds[i]);
+        let targetOk = true;
+        let sentAny = false;
+        if (content.length > 0) {
+          try {
+            const res = await apiImSendTextMsg(targetConvId, content, generateUUID());
+            if (apiResCode(res) != SUCCESS_CODE) {
+              targetOk = false;
+            } else {
+              sentAny = true;
+            }
+          } catch (_error) {
+            targetOk = false;
           }
-        } catch (_error) {
+        }
+        if (targetOk && s.mode == "incoming_share" && incomingUploaded != null) {
+          for (let a = 0; a < incomingUploaded.length; a++) {
+            const up = incomingUploaded[a];
+            const msgType = up.kind == "image" || up.kind == "video" || up.kind == "audio" ? up.kind : "file";
+            try {
+              const res = await apiImSendMediaMsg(
+                targetConvId,
+                msgType,
+                up.url,
+                up.fileName,
+                up.size,
+                up.mime,
+                generateUUID(),
+              );
+              if (apiResCode(res) != SUCCESS_CODE) {
+                targetOk = false;
+                break;
+              }
+              sentAny = true;
+            } catch (_error) {
+              targetOk = false;
+              break;
+            }
+          }
+        }
+        if (!targetOk) {
           anyFail = true;
+        }
+        if (sentAny) {
+          notifyConversationListRefresh(targetConvId);
         }
       }
     } else if (s.mode == "merge") {
@@ -801,16 +978,43 @@
       }
     }
     sending.value = false;
+    if (s.mode == "incoming_share" && !anyFail) {
+      finishActiveIncomingShare(true);
+    }
     uni.showToast({ title: anyFail ? t("Mobile.Message.forwardPartialFail") : t("Mobile.Message.forwardDone"), icon: "none" });
+    const leftIncoming = s.mode == "incoming_share";
+    const sentAll = !anyFail;
     setTimeout(() => {
-      handleBack();
+      if (leftIncoming && sentAll) {
+        leavePage();
+      } else {
+        handleBack();
+      }
     }, 400);
   }
 
   onLoad((_options: any) => {
     // 转发载荷一次性取走（取出即清：返回重进不会拿到上一次的旧载荷）
     session.value = takeImForwardSession();
+    incomingShareFinished.value = false;
     loadRecent();
+  });
+
+  onBackPress((_options: OnBackPressOptions): boolean => {
+    const s = session.value;
+    if (s != null && s.mode == "incoming_share" && incomingShareFinished.value != true) {
+      handleBack();
+      return true;
+    }
+    return false;
+  });
+
+  onUnload(() => {
+    const s = session.value;
+    // 页面被系统手势 / 返回栈销毁时兜底清理，避免下次启动重复打开旧分享
+    if (s != null && s.mode == "incoming_share" && incomingShareFinished.value != true) {
+      finishActiveIncomingShare(true);
+    }
   });
 </script>
 
@@ -895,6 +1099,71 @@
   .fw-context__count {
     font-size: 12px;
     line-height: 17px;
+    color: #9a98a5;
+  }
+
+  /* 外部分享附件预览 */
+  .fw-attachments {
+    flex-shrink: 0;
+    padding: 0 16px 8px;
+  }
+
+  .fw-attach-scroll {
+    width: 100%;
+  }
+
+  .fw-attach-row {
+    display: flex;
+    flex-direction: row;
+  }
+
+  .fw-attach-card {
+    width: 68px;
+    height: 68px;
+    border-radius: 10px;
+    margin-right: 8px;
+    background-color: #ffffff;
+    overflow: hidden;
+    flex-shrink: 0;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .fw-attach-img {
+    width: 68px;
+    height: 68px;
+  }
+
+  .fw-attach-file {
+    width: 68px;
+    height: 68px;
+    padding: 7px;
+    box-sizing: border-box;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+  }
+
+  .fw-attach-kind {
+    font-size: 10px;
+    line-height: 13px;
+    color: #5147ff;
+    font-weight: 600;
+  }
+
+  .fw-attach-name {
+    margin-top: 2px;
+    font-size: 10px;
+    line-height: 13px;
+    color: #22212a;
+  }
+
+  .fw-attach-size {
+    margin-top: 1px;
+    font-size: 9px;
+    line-height: 12px;
     color: #9a98a5;
   }
 

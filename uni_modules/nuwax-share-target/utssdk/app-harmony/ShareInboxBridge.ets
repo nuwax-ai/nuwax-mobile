@@ -1,0 +1,347 @@
+import { common, Want } from '@kit.AbilityKit';
+import { systemShare } from '@kit.ShareKit';
+import { BusinessError } from '@kit.BasicServicesKit';
+import { util } from '@kit.ArkTS';
+import fs from '@ohos.file.fs';
+
+interface ShareItem {
+  kind: string;
+  text?: string;
+  url?: string;
+  fileName?: string;
+  mime?: string;
+  size?: number;
+  localPath?: string;
+}
+
+interface ShareManifest {
+  schemaVersion: number;
+  id: string;
+  createdAt: number;
+  items: ShareItem[];
+}
+
+interface PendingShare {
+  id: string;
+  createdAt: number;
+  items: ShareItem[];
+}
+
+const INBOX_DIR = 'share-inbox';
+const SCHEMA_VERSION = 1;
+const MAX_ITEMS = 10;
+const MAX_TEXT_LENGTH = 20000;
+const MAX_SINGLE_BYTES = 50 * 1024 * 1024;
+const MAX_TOTAL_BYTES = 100 * 1024 * 1024;
+const STALE_MS = 7 * 24 * 60 * 60 * 1000;
+
+/** 鸿蒙 EntryAbility 分享收件桥接：收件、读取、清理，供主 App 与 EntryAbility 注入代码共用。 */
+export class ShareInboxBridge {
+  private static queue: Promise<void> = Promise.resolve();
+
+  private static inboxRoot(context: common.UIAbilityContext): string {
+    return `${context.filesDir}/${INBOX_DIR}`;
+  }
+
+  private static validId(id: string): boolean {
+    return /^[A-Za-z0-9_-]{1,64}$/.test(id);
+  }
+
+  private static safeRelative(rel: string): boolean {
+    return rel.length > 0 && rel.startsWith('files/') && rel.indexOf('..') < 0 && rel.indexOf('\\') < 0;
+  }
+
+  /** EntryAbility.onCreate / onNewWant 调用；已排队但非分享启动会被过滤。 */
+  static capture(context: common.UIAbilityContext, want: Want): void {
+    if (want == null || want.action !== 'ohos.want.action.sendData') {
+      return;
+    }
+    ShareInboxBridge.queue = ShareInboxBridge.queue
+      .then(() => ShareInboxBridge.writeShare(context, want))
+      .catch((error: BusinessError) => {
+        console.error(`[ShareTarget][harmony] capture failed: ${error.code} ${error.message}`);
+      });
+  }
+
+  private static async writeShare(context: common.UIAbilityContext, want: Want): Promise<void> {
+    const data: systemShare.SharedData = await systemShare.getSharedData(want);
+    const records: Array<systemShare.SharedRecord> = data.getRecords();
+    const shareId = util.generateRandomUUID(true);
+    const root = `${ShareInboxBridge.inboxRoot(context)}/${shareId}`;
+    const filesDir = `${root}/files`;
+    let dirCreated = false;
+    let totalBytes = 0;
+    const items: ShareItem[] = [];
+
+    for (let i = 0; i < records.length && items.length < MAX_ITEMS; i++) {
+      const record: systemShare.SharedRecord = records[i];
+      const content = record.content ?? '';
+      const uri = record.uri ?? '';
+      const title = record.title ?? '';
+      const utd = record.utd ?? '';
+
+      if (content.length > 0 && items.length < MAX_ITEMS) {
+        if (ShareInboxBridge.isUrl(content)) {
+          const item: ShareItem = { kind: 'url', url: content };
+          if (title.length > 0) item.text = title.substring(0, MAX_TEXT_LENGTH);
+          items.push(item);
+        } else {
+          items.push({ kind: 'text', text: content.substring(0, MAX_TEXT_LENGTH) });
+        }
+      }
+
+      if (uri.length > 0 && items.length < MAX_ITEMS) {
+        if (!dirCreated) {
+          fs.mkdirSync(filesDir, true);
+          dirCreated = true;
+        }
+        const copied = ShareInboxBridge.copyUri(uri, filesDir, utd, title, totalBytes);
+        if (copied != null) {
+          totalBytes += copied.size ?? 0;
+          items.push(copied);
+        }
+      }
+    }
+
+    if (items.length === 0) {
+      if (dirCreated) ShareInboxBridge.removeDir(root);
+      return;
+    }
+
+    const manifest: ShareManifest = {
+      schemaVersion: SCHEMA_VERSION,
+      id: shareId,
+      createdAt: Date.now(),
+      items: items
+    };
+    ShareInboxBridge.writeText(`${root}/manifest.json`, JSON.stringify(manifest));
+  }
+
+  private static copyUri(uri: string, filesDir: string, utd: string, title: string, alreadyBytes: number): ShareItem | null {
+    let source: fs.File | null = null;
+    try {
+      source = fs.openSync(uri, fs.OpenMode.READ_ONLY);
+      const stat = fs.statSync(source.fd);
+      const size = stat.size;
+      if (size <= 0 || size > MAX_SINGLE_BYTES || alreadyBytes + size > MAX_TOTAL_BYTES) {
+        return null;
+      }
+      const rawName = title.length > 0 ? title : ShareInboxBridge.uriTail(uri);
+      const displayName = ShareInboxBridge.sanitizeName(rawName);
+      const ext = ShareInboxBridge.extensionFor(displayName, uri, utd);
+      const storedName = `${util.generateRandomUUID(true)}.${ext}`;
+      const destination = `${filesDir}/${storedName}`;
+      fs.copyFileSync(source.fd, destination);
+      const destStat = fs.statSync(destination);
+      return {
+        kind: ShareInboxBridge.kindFor(utd, ext),
+        fileName: displayName,
+        mime: ShareInboxBridge.mimeFor(utd, ext),
+        size: destStat.size,
+        localPath: `files/${storedName}`
+      };
+    } catch (error) {
+      const e = error as BusinessError;
+      console.warn(`[ShareTarget][harmony] copy uri failed: ${e.code} ${e.message}`);
+      return null;
+    } finally {
+      if (source != null) {
+        try { fs.closeSync(source); } catch (_closeError) {}
+      }
+    }
+  }
+
+  static async listPending(context: common.UIAbilityContext): Promise<string> {
+    try {
+      await ShareInboxBridge.queue;
+    } catch (_error) {
+      // queue 已自行捕获异常
+    }
+    const root = ShareInboxBridge.inboxRoot(context);
+    let names: string[] = [];
+    try {
+      names = fs.listFileSync(root);
+    } catch (_error) {
+      return '[]';
+    }
+    const entries: PendingShare[] = [];
+    for (let i = 0; i < names.length; i++) {
+      const id = names[i];
+      if (!ShareInboxBridge.validId(id)) continue;
+      const dir = `${root}/${id}`;
+      const manifestPath = `${dir}/manifest.json`;
+      try {
+        const manifest = JSON.parse(fs.readTextSync(manifestPath)) as ShareManifest;
+        if (manifest == null || manifest.schemaVersion !== SCHEMA_VERSION || manifest.id !== id) continue;
+        const rawItems = manifest.items ?? [];
+        const outItems: ShareItem[] = [];
+        for (let j = 0; j < rawItems.length; j++) {
+          const item = rawItems[j];
+          if (item.kind === 'text') {
+            if (item.text != null && item.text!.length > 0) outItems.push({ kind: 'text', text: item.text });
+          } else if (item.kind === 'url') {
+            if (item.url != null && item.url!.length > 0) {
+              const out: ShareItem = { kind: 'url', url: item.url };
+              if (item.text != null && item.text!.length > 0) out.text = item.text;
+              outItems.push(out);
+            }
+          } else if (item.kind === 'image' || item.kind === 'video' || item.kind === 'audio' || item.kind === 'file') {
+            const rel = item.localPath ?? '';
+            if (!ShareInboxBridge.safeRelative(rel)) continue;
+            const absolute = `${dir}/${rel}`;
+            try {
+              const stat = fs.statSync(absolute);
+              if (!stat.isFile()) continue;
+              outItems.push({
+                kind: item.kind,
+                fileName: item.fileName ?? absolute.substring(absolute.lastIndexOf('/') + 1),
+                mime: item.mime ?? 'application/octet-stream',
+                size: stat.size,
+                localPath: absolute
+              });
+            } catch (_statError) {
+              // 文件已被清理时跳过
+            }
+          }
+        }
+        if (outItems.length === 0) continue;
+        entries.push({
+          id: id,
+          createdAt: manifest.createdAt ?? 0,
+          items: outItems
+        });
+      } catch (_error) {
+        // manifest 损坏跳过
+      }
+    }
+    // 小数组按 createdAt 升序
+    for (let i = 0; i < entries.length; i++) {
+      for (let j = i + 1; j < entries.length; j++) {
+        if (entries[j].createdAt < entries[i].createdAt) {
+          const t = entries[i]; entries[i] = entries[j]; entries[j] = t;
+        }
+      }
+    }
+    return JSON.stringify(entries);
+  }
+
+  static finishShare(context: common.UIAbilityContext, id: string, deleteFiles: boolean): void {
+    if (!deleteFiles || !ShareInboxBridge.validId(id)) return;
+    ShareInboxBridge.removeDir(`${ShareInboxBridge.inboxRoot(context)}/${id}`);
+  }
+
+  static cleanupStale(context: common.UIAbilityContext): void {
+    const root = ShareInboxBridge.inboxRoot(context);
+    let names: string[] = [];
+    try {
+      names = fs.listFileSync(root);
+    } catch (_error) {
+      return;
+    }
+    const cutoff = Date.now() - STALE_MS;
+    for (let i = 0; i < names.length; i++) {
+      const dir = `${root}/${names[i]}`;
+      try {
+        const manifest = JSON.parse(fs.readTextSync(`${dir}/manifest.json`)) as ShareManifest;
+        if ((manifest.createdAt ?? 0) < cutoff) ShareInboxBridge.removeDir(dir);
+      } catch (_error) {
+        // 无效目录交由后续排查，不主动删除正在写入的目录
+      }
+    }
+  }
+
+  private static removeDir(path: string): void {
+    try {
+      const names = fs.listFileSync(path);
+      for (let i = 0; i < names.length; i++) {
+        const child = `${path}/${names[i]}`;
+        try {
+          const stat = fs.statSync(child);
+          if (stat.isDirectory()) ShareInboxBridge.removeDir(child);
+          else fs.unlinkSync(child);
+        } catch (_error) {}
+      }
+      fs.rmdirSync(path);
+    } catch (_error) {}
+  }
+
+  private static writeText(path: string, text: string): void {
+    const file = fs.openSync(path, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
+    try {
+      const bytes = new util.TextEncoder().encodeInto(text);
+      fs.writeSync(file.fd, bytes.buffer);
+    } finally {
+      fs.closeSync(file);
+    }
+  }
+
+  private static isUrl(value: string): boolean {
+    const v = value.trim();
+    return v.startsWith('http://') || v.startsWith('https://');
+  }
+
+  private static uriTail(uri: string): string {
+    const cut = uri.indexOf('?');
+    const pure = cut >= 0 ? uri.substring(0, cut) : uri;
+    const slash = pure.lastIndexOf('/');
+    return slash >= 0 ? pure.substring(slash + 1) : pure;
+  }
+
+  private static sanitizeName(raw: string): string {
+    const cleaned = raw.replace(/[\\/:*?"<>|\r\n\t]/g, '_').trim();
+    const limited = cleaned.length > 120 ? cleaned.substring(0, 120) : cleaned;
+    return limited.length > 0 ? limited : 'shared';
+  }
+
+  private static extensionFor(displayName: string, uri: string, utd: string): string {
+    const dot = displayName.lastIndexOf('.');
+    if (dot > 0 && dot < displayName.length - 1) {
+      const ext = displayName.substring(dot + 1).toLowerCase();
+      if (/^[a-z0-9]{1,8}$/.test(ext)) return ext;
+    }
+    const tail = ShareInboxBridge.uriTail(uri);
+    const tailDot = tail.lastIndexOf('.');
+    if (tailDot > 0 && tailDot < tail.length - 1) {
+      const ext = tail.substring(tailDot + 1).toLowerCase();
+      if (/^[a-z0-9]{1,8}$/.test(ext)) return ext;
+    }
+    if (utd.endsWith('.png')) return 'png';
+    if (utd.endsWith('.jpeg') || utd.endsWith('.jpg')) return 'jpg';
+    if (utd.indexOf('image') >= 0) return 'jpg';
+    if (utd.indexOf('video') >= 0) return 'mp4';
+    if (utd.indexOf('audio') >= 0) return 'm4a';
+    if (utd.indexOf('pdf') >= 0) return 'pdf';
+    if (utd.indexOf('plain-text') >= 0) return 'txt';
+    return 'bin';
+  }
+
+  private static kindFor(utd: string, ext: string): string {
+    if (utd.indexOf('image') >= 0) return 'image';
+    if (utd.indexOf('video') >= 0) return 'video';
+    if (utd.indexOf('audio') >= 0) return 'audio';
+    const e = ext.toLowerCase();
+    if (e === 'jpg' || e === 'jpeg' || e === 'png' || e === 'gif' || e === 'webp' || e === 'heic' || e === 'heif') return 'image';
+    if (e === 'mp4' || e === 'mov' || e === 'mkv' || e === 'webm' || e === '3gp') return 'video';
+    if (e === 'mp3' || e === 'm4a' || e === 'wav' || e === 'aac' || e === 'ogg') return 'audio';
+    return 'file';
+  }
+
+  private static mimeFor(utd: string, ext: string): string {
+    const e = ext.toLowerCase();
+    if (e === 'jpg' || e === 'jpeg') return 'image/jpeg';
+    if (e === 'png') return 'image/png';
+    if (e === 'gif') return 'image/gif';
+    if (e === 'webp') return 'image/webp';
+    if (e === 'heic' || e === 'heif') return 'image/heic';
+    if (e === 'mp4') return 'video/mp4';
+    if (e === 'mov') return 'video/quicktime';
+    if (e === 'mp3') return 'audio/mpeg';
+    if (e === 'm4a') return 'audio/mp4';
+    if (e === 'pdf') return 'application/pdf';
+    if (e === 'txt') return 'text/plain';
+    if (utd.indexOf('image') >= 0) return 'image/*';
+    if (utd.indexOf('video') >= 0) return 'video/*';
+    if (utd.indexOf('audio') >= 0) return 'audio/*';
+    return 'application/octet-stream';
+  }
+}

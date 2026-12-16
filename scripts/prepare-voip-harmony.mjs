@@ -8,6 +8,7 @@ import { build } from 'esbuild';
 import { prepareVoipMedia } from './prepare-voip-media.mjs';
 import { pinVoiceQaBridge, stageVoiceQa, verifyVoiceQaTarget, wireMeetingTaskReturn } from './voip-native/harmony-voice-qa/stage.mjs';
 import { stageMeetingNativeAudio } from './meeting-native/harmony-audio/stage.mjs';
+import { ensureShareSkill, stageSharePlugin, wireShareTarget } from './prepare-harmony-share.mjs';
 
 async function writeJsonAtomically(path, value) {
   const contents = JSON.stringify(value, null, 2) + '\n';
@@ -109,7 +110,7 @@ const abilityPath = await realpath(resolve(entry, main.srcEntry ?? './ets/entrya
 if (!relative(entry, abilityPath).startsWith('ets' + sep)) throw new Error('EntryAbility must be inside the generated entry source directory');
 const abilitySource = (await readFile(abilityPath, 'utf8')).replace(
   "from '../../../../../uni_modules/nuwax-voip/utssdk/app-harmony/VoipBridge'", "from '@uni_modules/nuwax-voip'");
-const preparedAbility = wireMeetingTaskReturn(prepareEntryAbility(abilitySource));
+const preparedAbility = wireShareTarget(wireMeetingTaskReturn(prepareEntryAbility(abilitySource)));
 if (!voiceQaLibrary && preparedAbility.includes('// nuwax-voice-qa-hook')) {
   throw new Error('Generated QA output contains native voice. Supply NUWAX_HARMONY_VOICE_LIBRARY or regenerate the standard project.');
 }
@@ -210,6 +211,8 @@ if (meetingAudioEnabled) {
   }
   console.log('[meeting] 已装入鸿蒙会议原生音频库 libnuwax_harmony_rtc.so');
 }
+ensureShareSkill(config);
+await stageSharePlugin(project, root);
 const meeting = `${entry}/resources/rawfile/nuwax-meeting`;
 await mkdir(meeting, { recursive: true });
 await build({

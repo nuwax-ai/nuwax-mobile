@@ -66,12 +66,19 @@ python3 scripts/packaging/ios/prepare-ios.py
 xcodebuild -workspace "$host_dir/NuwaxApp.xcworkspace" -scheme UniAppX -configuration "$configuration" -destination 'generic/platform=iOS' -derivedDataPath "$host_dir-derived" -allowProvisioningUpdates "CODE_SIGN_IDENTITY=$code_sign_identity" build
 host_app="$host_dir-derived/Build/Products/$configuration-iphoneos/UniAppX.app"
 if [[ "${NUWAX_IOS_FORMAL:-0}" == 1 ]]; then
+  export NUWAX_IOS_SHARE_APPEX="${NUWAX_IOS_SHARE_APPEX:-$repo_root/out/ios-share-build/build/Release-iphoneos/NuwaxShare.appex}"
   python3 scripts/packaging/ios/embed-ios-broadcast.py "$host_app"
+  python3 scripts/packaging/ios/embed-ios-share.py "$host_app"
   python3 scripts/packaging/ios/ios_push_config.py "$host_app"
 elif [[ -n "${NUWAX_IOS_QA_PROJECT:-}" || "${NUWAX_IOS_STANDALONE:-0}" == 1 ]]; then
+  export NUWAX_IOS_SHARE_APPEX="${NUWAX_IOS_SHARE_APPEX:-$repo_root/out/ios-share-build/build/Debug-iphoneos/NuwaxShare.appex}"
   python3 scripts/packaging/ios/embed-ios-broadcast.py "$host_app"
+  python3 scripts/packaging/ios/embed-ios-share.py "$host_app"
   python3 scripts/packaging/ios/verify-ios-tester.py
 else
+  if [[ -n "${NUWAX_IOS_SHARE_APPEX:-}" || -d "$repo_root/out/ios-share-build/build/Debug-iphoneos/NuwaxShare.appex" || -d "$repo_root/uni_modules/nuwax-share-target/utssdk/app-ios/Plugins/NuwaxShare.appex" || -d "${NUWAX_SIGNING_HOME:-$HOME/workspace/nuwax-signing}/ios-app/NuwaxShare.appex" ]]; then
+    python3 scripts/packaging/ios/embed-ios-share.py "$host_app"
+  fi
   codesign --verify --deep --strict "$host_app"
   python3 scripts/packaging/ios/ios_push_config.py "$host_app"
 fi

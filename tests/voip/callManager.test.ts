@@ -319,6 +319,40 @@ describe('native diagnostics forwarding', () => {
     expect(fields.some(value => value.includes('unknown_stage_value'))).toBe(false);
   });
 
+  it('exports only recognized call signal comparison values', async () => {
+    await bootstrapVoip();
+    const scope = fake.commands.find(c => c.op === 'initialize').scope;
+    const signal = { type: 'nativeDiagnostic', scope, stage: 'signal', result: 'unmatched', action: 'decline' };
+    fake.events.push(
+      { ...signal, comparison: { state: 'ringing', convId: 'same', callId: 'different', msgId: 'missing_signal' } },
+      { ...signal, comparison: { state: 'none', convId: 'missing_local', callId: 'raw-call-id', msgId: 'missing_both' } },
+    );
+    await vi.advanceTimersByTimeAsync(100);
+    const fields = diagnostics.track.mock.calls.filter(call => call[0] === 'media.native.signal_match').map(call => call[1]?.fields);
+    expect(fields[0]).toContain('local_state=ringing conv_id_match=same call_id_match=different msg_id_match=missing_signal');
+    expect(fields[1]).toContain('local_state=none conv_id_match=missing_local msg_id_match=missing_both');
+    expect(fields[1]).not.toContain('raw-call-id');
+  });
+
+  it('exports searchable signal and local IDs only for the current scope', async () => {
+    await bootstrapVoip();
+    const scope = fake.commands.find(c => c.op === 'initialize').scope;
+    const longCallId = 'x'.repeat(128);
+    const comparison = {
+      state: 'ringing', convId: 'same', callId: 'different', msgId: 'missing_signal',
+      signal: { convId: '10000000000000000001', callId: longCallId, msgId: 'invalid id', userId: 'account' },
+      local: { convId: '10000000000000000001', callId: 'local-call', msgId: '10000000000000000002' },
+    };
+    const signal = { type: 'nativeDiagnostic', scope, stage: 'signal', result: 'unmatched', action: 'decline', comparison };
+    fake.events.push(signal, { ...signal, scope: 'old-scope' });
+    await vi.advanceTimersByTimeAsync(100);
+    const fields = diagnostics.track.mock.calls.filter(call => call[0] === 'media.native.signal_ids').map(call => call[1]?.fields);
+    expect(fields).toEqual([
+      'result=unmatched action=decline side=signal conv_id=10000000000000000001 call_id=' + longCallId,
+      'result=unmatched action=decline side=local conv_id=10000000000000000001 call_id=local-call msg_id=10000000000000000002',
+    ]);
+  });
+
   it('marks a ringing snapshot that arrives already past its deadline', async () => {
     await bootstrapVoip();
     const scope = fake.commands.find(c => c.op === 'initialize').scope;

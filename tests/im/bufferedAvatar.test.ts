@@ -16,6 +16,23 @@ function loadedAvatar() {
 }
 
 describe("buffered avatars", () => {
+  it("keeps a known avatar pending until its display address resolves or fails", () => {
+    const state = new BufferedAvatarState();
+    state.update("/api/f/avatar", "", false, "message-1");
+    expect(state.layers).toEqual([]);
+    expect(state.loading).toBe(true);
+
+    state.update("/api/f/avatar", "/cache/avatar", false, "message-1");
+    expect(state.loading).toBe(true);
+    expect(state.imageLoaded(state.layers[0].id)).toBe(true);
+    expect(state.loading).toBe(false);
+
+    const failed = new BufferedAvatarState();
+    failed.update("/api/f/avatar", "", true, "message-2");
+    expect(failed.loading).toBe(false);
+    expect(failed.layers).toEqual([]);
+  });
+
   it("keeps the original node during resolution and until the new image loads", () => {
     const { state, original } = loadedAvatar();
     state.update("avatar-b", "", false);

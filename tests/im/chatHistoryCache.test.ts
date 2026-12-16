@@ -141,3 +141,38 @@ it("reindexes an in-place cold-row edit and a changed list length", async () => 
   await move(487);
   expect(messages.value.at(-1)?.msgId).toBe("m498");
 });
+
+it("retries a failed visible history page after cooldown without another scroll and cancels on reset", async () => {
+  const { cache, move, messages, fetchPage, chatScrolling } = fixture();
+  await move(488);
+  chatScrolling.value = true;
+  fetchPage.mockClear();
+  fetchPage.mockRejectedValueOnce(new Error("offline"));
+  cache.update(new ImRowWindow(200, 212, 0, 0));
+  await vi.advanceTimersByTimeAsync(1000);
+  expect(fetchPage).toHaveBeenCalledTimes(1);
+  expect(messages.value[200].historyReservedHeight).toBeGreaterThan(0);
+  await vi.advanceTimersByTimeAsync(700);
+  expect(messages.value[200].bodyText).toBe("body 200");
+  fetchPage.mockRejectedValueOnce(new Error("offline"));
+  cache.update(new ImRowWindow(0, 12, 0, 0));
+  await vi.advanceTimersByTimeAsync(100);
+  cache.reset();
+  const calls = fetchPage.mock.calls.length;
+  await vi.runAllTimersAsync();
+  expect(fetchPage).toHaveBeenCalledTimes(calls);
+});
+
+it("bounds automatic retries while a visible history page stays offline", async () => {
+  const { cache, move, fetchPage, chatScrolling } = fixture();
+  await move(488);
+  chatScrolling.value = true;
+  fetchPage.mockClear().mockRejectedValue(new Error("offline"));
+  cache.update(new ImRowWindow(200, 212, 0, 0));
+  await vi.advanceTimersByTimeAsync(12000);
+  expect(fetchPage).toHaveBeenCalledTimes(3);
+  cache.retry();
+  await vi.advanceTimersByTimeAsync(100);
+  expect(fetchPage).toHaveBeenCalledTimes(4);
+  cache.reset();
+});

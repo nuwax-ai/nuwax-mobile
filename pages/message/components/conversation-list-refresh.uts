@@ -1,21 +1,64 @@
 import { ImConvRow } from "./im-row-models";
 
+// 原生触底事件和滚动位置兜底共用同一预取范围。
+export const CONV_PREFETCH_THRESHOLD_PX = 800;
+
+// 消息序号优先，同序消息的编辑和撤回仍允许由完整快照修正。
+export function newerConversationPreview(left: ImConvRow, right: ImConvRow): boolean {
+  if (left.lastMsgSeq != right.lastMsgSeq) return left.lastMsgSeq > right.lastMsgSeq;
+  return left.lastMsgAt > right.lastMsgAt;
+}
+
+/** 仅保留连续网络页的 ID 和边界，不持有响应、头像文件或旧行对象。 */
+export class ConversationPrefix {
+  readonly ids: string[] = [];
+  private seen = new Set<string>();
+  firstCount = 0;
+  firstCursor = "";
+  depth = 0;
+  cursor = "";
+
+  append(page: ImConvRow[], cursor: string, limit: number): void {
+    if (this.depth >= limit) return;
+    for (let i = 0; i < page.length; i++) {
+      const id = page[i].convId;
+      if (id.length == 0 || this.seen.has(id)) continue;
+      this.seen.add(id);
+      this.ids.push(id);
+    }
+    if (this.depth == 0) {
+      this.firstCount = this.ids.length;
+      this.firstCursor = cursor;
+    }
+    this.depth++;
+    this.cursor = cursor;
+  }
+}
+
 /** A refresh is published only after it covers the loaded depth and the reader's anchor. */
 export class ConversationSnapshot {
   readonly rows: ImConvRow[] = [];
+  readonly prefix = new ConversationPrefix();
   depth = 0;
   cursor = "";
-  private readonly ids = new Set<string>();
+  private readonly ids = new Map<string, number>();
   private readonly cursors = new Set<string>();
 
-  append(page: ImConvRow[], nextCursor: string): boolean {
+  append(page: ImConvRow[], nextCursor: string, cacheLimit: number = 0): boolean {
     if (this.cursors.has(nextCursor)) return false;
     if (nextCursor.length > 0) this.cursors.add(nextCursor);
     for (let i = 0; i < page.length; i++) {
-      if (this.ids.has(page[i].convId)) continue;
-      this.ids.add(page[i].convId);
-      this.rows.push(page[i]);
+      const row = page[i];
+      if (row.convId.length == 0) continue;
+      const index = this.ids.get(row.convId);
+      if (index == null) {
+        this.ids.set(row.convId, this.rows.length);
+        this.rows.push(row);
+      } else if (newerConversationPreview(row, this.rows[index])) {
+        this.rows[index] = row;
+      }
     }
+    this.prefix.append(page, nextCursor, cacheLimit);
     this.cursor = nextCursor;
     this.depth++;
     return true;
@@ -25,7 +68,7 @@ export class ConversationSnapshot {
     if (this.cursor.length == 0) return false;
     if (this.depth < loadedDepth) return true;
     const index = Math.min(visibleIndex, previous.length - 1);
-    if (index <= 0 || this.ids.has(previous[index].convId)) return false;
+    if (index <= 0 || previous[index].draftOnly || this.ids.has(previous[index].convId)) return false;
     if (index + 1 < previous.length) return !this.ids.has(previous[index + 1].convId);
     // The old last row may have shifted just beyond this page.
     return this.depth == loadedDepth || !this.ids.has(previous[index - 1].convId);
@@ -53,4 +96,91 @@ export function refreshedConversationOffset(previous: ImConvRow[], current: ImCo
     }
   }
   return 0;
+}
+
+/** 只修改尚未发布的网络行。消息序号不能决定置顶、免打扰或头像的新旧。 */
+export function preserveConversationPreview(incoming: ImConvRow, current: ImConvRow): void {
+  if (current.draftOnly) return;
+  const stale = newerConversationPreview(current, incoming);
+  if (stale) {
+    incoming.lastMsgSeq = current.lastMsgSeq;
+    incoming.lastMsgAt = current.lastMsgAt;
+    incoming.lastMsgDigest = current.lastMsgDigest;
+  }
+  if (stale || (!incoming.unreadKnown && current.lastMsgSeq == incoming.lastMsgSeq)) {
+    incoming.unreadCount = current.unreadCount;
+    incoming.unreadKnown = current.unreadKnown;
+  }
+}
+
+/** 行组件按对象身份更新。外部标题索引、日期、语言和头像回调仍由页面主动失效。 */
+export function sameConversationRow(a: ImConvRow, b: ImConvRow): boolean {
+  return a.convId == b.convId && a.convType == b.convType && a.peerUserId == b.peerUserId &&
+    a.displayName == b.displayName && a.avatarUrl == b.avatarUrl && a.avatarDisplay == b.avatarDisplay &&
+    a.avatarLoaded == b.avatarLoaded && a.avatarFailed == b.avatarFailed &&
+    a.lastMsgSeq == b.lastMsgSeq && a.lastMsgAt == b.lastMsgAt && a.lastMsgDigest == b.lastMsgDigest &&
+    a.lastSenderName == b.lastSenderName && a.unreadCount == b.unreadCount && a.unreadKnown == b.unreadKnown &&
+    a.topFlag == b.topFlag && a.dnd == b.dnd && a.myRole == b.myRole && a.memberCount == b.memberCount &&
+    a.draftOnly == b.draftOnly && a.draftRevision == b.draftRevision &&
+    a.fallbackMerged == b.fallbackMerged && a.fallbackLine1 == b.fallbackLine1 && a.fallbackLine2 == b.fallbackLine2;
+}
+
+class ConfirmedSetting {
+  value: boolean;
+  until: number;
+
+  constructor(value: boolean, until: number) {
+    this.value = value;
+    this.until = until;
+  }
+}
+
+/** 页面会话内的本地写入。设置独立排序，接口短时读旧值不回滚已确认的操作。 */
+export class ConversationChanges {
+  private serial = 0;
+  private pending = new Map<string, number>();
+  private confirmed = new Map<string, ConfirmedSetting>();
+  private removed = new Map<string, number>();
+
+  begin(key: string): number {
+    this.serial++;
+    this.pending.set(key, this.serial);
+    return this.serial;
+  }
+
+  finish(key: string, token: number, success: boolean, value: boolean): boolean {
+    if (this.pending.get(key) != token) return false;
+    this.pending.delete(key);
+    if (success) this.confirmed.set(key, new ConfirmedSetting(value, Date.now() + 15000));
+    return true;
+  }
+
+  private resolve(key: string, value: boolean): boolean {
+    const setting = this.confirmed.get(key);
+    if (setting == null) return value;
+    if (setting.until > Date.now() && value != setting.value) return setting.value;
+    this.confirmed.delete(key);
+    return value;
+  }
+
+  apply(row: ImConvRow): void {
+    row.topFlag = this.resolve("pin:" + row.convId, row.topFlag);
+    row.dnd = this.resolve("dnd:" + row.convId, row.dnd);
+  }
+
+  remove(row: ImConvRow): void {
+    this.removed.set(row.convId, row.lastMsgSeq);
+    this.pending.delete("pin:" + row.convId);
+    this.pending.delete("dnd:" + row.convId);
+    this.confirmed.delete("pin:" + row.convId);
+    this.confirmed.delete("dnd:" + row.convId);
+  }
+
+  accepts(id: string, seq: number): boolean {
+    const deletedAt = this.removed.get(id);
+    if (deletedAt == null) return true;
+    if (seq <= deletedAt) return false;
+    this.removed.delete(id);
+    return true;
+  }
 }

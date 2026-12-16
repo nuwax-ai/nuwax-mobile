@@ -4,20 +4,18 @@ import { apiResData } from "@/utils/apiResponse";
 /**
  * 伙伴页列表缓存（消息会话 / 联系人 / 群组 / 团队）：stale-while-revalidate——
  * 冷启动（或小程序实例重建）进页先同步水合缓存秒出列表，网络首拉/静默刷新照常
- * 发包、回包整表替换（页面 loadXxx 既有语义，无合并逻辑），成功后回写本缓存。
+ * 发包。消息页可恢复连续多页，其它入口只读首页。
  *
  * 存储：四表四个 storage 键（版本号进键名，旧版本数据永不被读；一次成功只重写
  * 一个键，互不连坐）。信封 {v, s, at, …表字段}：s = 登录会话标识（与 chatDrafts 同源）不匹配整包
  * 丢弃防换账号串号；at 超 TTL（24h）或超前 5min（时钟回拨）当无缓存。
  *
- * ★存服务端 records/items 原文（UTSJSONObject[]），不存解析后的行对象：行对象
+ * ★仅存接口字段（UTSJSONObject[]），不存解析后的行对象：行对象
  * 的头像解析态（blob:/临时路径）跨进程必失效，unreadCount「服务端缺键=未算」
  * 语义只有原文保真；草稿区排序/兜底取字由页面水合管线现算天然正确。空数组
  * 不算命中（PC convCache 同款纪律：拿空缓存当命中=用旧记忆替服务端下结论）。
  *
- * 写侧同串跳写：模块级记各键上次落盘 JSON，新串全等则跳过 setStorageSync——
- * onShow 静默刷新大概率回包不变，一条字符串比较挡掉绝大多数冗余盘写（替代
- * debounce，零复杂度）。
+ * 消息列表单独按内容比较跳写，额外批次与首页共用同一个带账号和有效期的信封。
  */
 
 const IM_LIST_CACHE_VERSION = 1;
@@ -32,10 +30,13 @@ const IM_LIST_CACHE_FUTURE_SKEW_MS = 5 * 60 * 1000;
 /** 单键 JSON 长度上限：微信小程序单键 1MB 硬限留余量，超限弃写该键（读侧无感）。 */
 const IM_LIST_CACHE_MAX_JSON_CHARS = 700000;
 
-/** 会话列表缓存载荷（服务端首页 records 原文 + 翻页游标）。 */
+/** 默认只读首页，消息列表可同时恢复连续批次及最后一个批次的游标。 */
 export class ImConvListCachePayload {
   records: UTSJSONObject[] = [];
   nextCursor: string = "";
+  depth: number = 1;
+  firstCursor: string = "";
+  firstCount: number = 0;
 }
 
 /** 联系人缓存载荷（全量 items 原文 + 降级/截断标记）。 */
@@ -136,20 +137,46 @@ function readRecordArray(root: UTSJSONObject, key: string): UTSJSONObject[] | nu
   }
 }
 
-/** 读会话列表缓存：命中返回首页 records 原文 + nextCursor，未命中 null。 */
-export function readImConvCache(): ImConvListCachePayload | null {
+// 与旧首页共用一次原子写入。附加页只在消息页显式请求时恢复。
+export const IM_CONV_CACHE_PAGES = 3;
+
+export function readImConvCache(includeMore: boolean = false): ImConvListCachePayload | null {
   const root = readEnvelope(IM_LIST_CACHE_CONVS_KEY);
-  if (root == null) {
-    return null;
-  }
-  const records = readRecordArray(root, "records");
-  if (records == null) {
-    return null;
-  }
+  if (root == null) return null;
+  const head = readRecordArray(root, "records");
+  if (head == null) return null;
   const payload = new ImConvListCachePayload();
-  payload.records = records;
-  payload.nextCursor = readString(root, "nextCursor");
-  return payload;
+  payload.firstCursor = readString(root, "nextCursor");
+  payload.nextCursor = payload.firstCursor;
+  let records = head;
+  const depth = readNumber(root, "depth", 1);
+  if (includeMore && depth > 1 && depth <= IM_CONV_CACHE_PAGES && payload.firstCursor.length > 0 &&
+      root["tailCursor"] != null) {
+    const tail = readRecordArray(root, "tail");
+    if (tail != null) {
+      records = head.concat(tail);
+      payload.nextCursor = readString(root, "tailCursor");
+      payload.depth = depth;
+    }
+  }
+  // 旧版保存的是未去重的首页原文，不能直接作为 v-for 输入。
+  const positions = new Map<string, number>();
+  payload.firstCount = 0;
+  for (let i = 0; i < records.length; i++) {
+    const record = records[i];
+    if (record == null) continue;
+    const id = readString(record, "convId");
+    if (id.length == 0) continue;
+    const index = positions.get(id);
+    if (index == null) {
+      positions.set(id, payload.records.length);
+      payload.records.push(record);
+      if (i < head.length) payload.firstCount++;
+    } else if (readNumber(record, "lastMsgSeq", 0) > readNumber(payload.records[index], "lastMsgSeq", 0)) {
+      payload.records[index] = record;
+    }
+  }
+  return payload.records.length > 0 ? payload : null;
 }
 
 /** 读联系人缓存：命中返回全量 items 原文 + degraded/truncated，未命中 null。 */
@@ -258,35 +285,53 @@ function resDataObj(res: RequestResponse<any>): UTSJSONObject | null {
   return dataRaw != null ? (dataRaw as UTSJSONObject) : null;
 }
 
-/**
- * 写会话列表缓存（loadConversations 首页成功路径调用；翻页不写——缓存只承首屏）。
- * 空结果也写：读侧「空数组不是命中」使其等价于清键，防冷启动闪上一批已删会话。
- */
-export function saveImConvCache(res: RequestResponse<any>): void {
+// 时间戳不参与内容比较。相同内容最多每半个 TTL 续期一次，避免持续活跃时过期。
+let lastConvContent = "";
+let lastConvWriteAt = 0;
+
+export function saveImConvWindow(payload: ImConvListCachePayload): void {
   try {
-    const dataObj = resDataObj(res);
-    if (dataObj == null) {
-      return;
-    }
-    const recordsRaw = dataObj["records"];
-    if (recordsRaw == null) {
-      return;
-    }
-    const records = recordsRaw as UTSJSONObject[];
     const root = new UTSJSONObject();
     root["v"] = IM_LIST_CACHE_VERSION;
     root["s"] = accountTag();
-    root["at"] = Date.now();
-    root["records"] = records;
-    const cursorRaw = dataObj["nextCursor"];
-    root["nextCursor"] = cursorRaw != null ? `${cursorRaw}` : "";
-    const json = JSON.stringify(root);
-    if (json != null) {
-      persistEnvelope(IM_LIST_CACHE_CONVS_KEY, json);
+    root["records"] = payload.records.slice(0, payload.firstCount);
+    root["nextCursor"] = payload.firstCursor;
+    if (payload.depth > 1 && payload.records.length > payload.firstCount) {
+      root["tail"] = payload.records.slice(payload.firstCount);
+      root["depth"] = payload.depth;
+      root["tailCursor"] = payload.nextCursor;
     }
+    let content = JSON.stringify(root);
+    if (content == null) return;
+    if (content.length + 32 > IM_LIST_CACHE_MAX_JSON_CHARS && payload.depth > 1) {
+      // 超限降级为完整首页，绝不能用末页游标跳过未保存的记录。
+      root["tail"] = [] as UTSJSONObject[];
+      root["depth"] = 1;
+      content = JSON.stringify(root);
+      if (content == null) return;
+    }
+    const now = Date.now();
+    if (lastConvContent == content && now >= lastConvWriteAt && now - lastConvWriteAt < IM_LIST_CACHE_TTL_MS / 2) return;
+    root["at"] = now;
+    const json = JSON.stringify(root);
+    if (json == null || json.length > IM_LIST_CACHE_MAX_JSON_CHARS) return;
+    uni.setStorageSync(IM_LIST_CACHE_CONVS_KEY, json);
+    lastConvContent = content;
+    lastConvWriteAt = now;
   } catch (_e) {
-    // 写失败静默
+    // 写失败不记账，下一次允许重试。
   }
+}
+
+/** 智联录等只加载首页的入口，继续保持首页游标契约。 */
+export function saveImConvCache(res: RequestResponse<any>): void {
+  const data = resDataObj(res);
+  if (data == null || data["records"] == null) return;
+  const payload = new ImConvListCachePayload();
+  payload.records = data["records"] as UTSJSONObject[];
+  payload.firstCount = payload.records.length;
+  payload.firstCursor = readString(data, "nextCursor");
+  saveImConvWindow(payload);
 }
 
 /** 写联系人缓存（loadContacts 成功路径调用）。空结果同写（口径同 saveImConvCache）。 */
@@ -372,6 +417,8 @@ export function saveImSpacesCache(res: RequestResponse<any>): void {
 
 /** 清全部列表缓存（IM_SESSION_CLEARED：登出/换账号/切域名时页面事件里调用）。 */
 export function clearImListCache(): void {
+  lastConvContent = "";
+  lastConvWriteAt = 0;
   const keys: string[] = [
     IM_LIST_CACHE_CONVS_KEY,
     IM_LIST_CACHE_CONTACTS_KEY,

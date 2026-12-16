@@ -8,7 +8,7 @@
 - `ios-app/`：开发和发行证书、主 App 与扩展描述文件，以及广播扩展产物。签名时对应身份和私钥仍需存在于 macOS 钥匙串。
 - `harmony-app/`：鸿蒙开发、发行证书及描述文件、密钥库和签名所需材料。
 
-项目脚本默认优先使用已存在的 `.local-signing/`；没有时兼容 `~/workspace/nuwax-signing/`。显式设置 `NUWAX_SIGNING_HOME` 可覆盖默认目录；`scripts/local-secrets.env` 中显式配置的具体文件路径仍优先，迁移时应改为引用 `${NUWAX_SIGNING_HOME}`。iOS 云打包会从签名目录自动将录音和会议广播的扩展描述文件暂存到 `nativeResources/ios/`，以满足 HBuilderX 的扩展配置；这些临时文件同样被 Git 忽略。
+项目脚本默认优先使用已存在的 `.local-signing/`；没有时兼容 `~/workspace/nuwax-signing/`。显式设置 `NUWAX_SIGNING_HOME` 可覆盖默认目录；`scripts/local-secrets.env` 中显式配置的具体文件路径仍优先，迁移时应改为引用 `${NUWAX_SIGNING_HOME}`。iOS 云打包会从签名目录自动将录音和会议广播的扩展描述文件暂存到 `nativeResources/ios/`；会议广播扩展按发行或调试模式选取对应产物，将打包副本版本对齐当前 manifest 后用原证书重签。这些临时文件同样被 Git 忽略。
 
 HBuilderX 的 Android/iOS 云打包窗口有独立保存的证书选择，可能仍显示旧绝对路径；需在窗口中选择项目内的对应文件。鸿蒙项目使用本机配置生成签名参数。文件被 Git 忽略不代表其他打包机能自动获得它们，也不代表无需证书口令或开发者账号权限。
 

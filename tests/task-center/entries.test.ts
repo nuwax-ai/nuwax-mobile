@@ -29,8 +29,8 @@ describe("会话任务入口", () => {
     expect(canOpenChatTasks(false, false)).toBe(true);
   });
 
-  it("侧边栏排序：待办日程暂时下线，投票在文件之后、任务在资料库之后，且投票只在群聊显示", () => {
-    expect(defaultChatTabKeys()).toEqual(["messages", "pin", "files", "vote", "library", "task"]);
+  it("侧边栏排序：待办、日程在置顶之后，投票在文件之后、任务在资料库之后，且投票只在群聊显示", () => {
+    expect(defaultChatTabKeys()).toEqual(["messages", "pin", "todo", "schedule", "files", "vote", "library", "task"]);
     const vote = chatTabDefOf(CHAT_TAB_VOTE)!;
     expect(isChatTabAllowedIn(vote, true, false, false)).toBe(true);
     expect(isChatTabAllowedIn(vote, false, false, false)).toBe(false);

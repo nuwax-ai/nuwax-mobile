@@ -86,8 +86,11 @@ it("创建校验拒绝非法群 ID、过期时间、选项链接与非法投票�
   expect(validateImVoteCreate("123", "标题", [option(1, "x".repeat(101)), option(2, "B")], 0, 100, ""))
     .toBe("Mobile.ImCreate.voteOptionLength");
   expect(validateImVoteCreate("123", "标题", options, 0, 100, "ftp://example.com")).toBe("Mobile.ImCreate.voteLinkInvalid");
+  expect(validateImVoteCreate("123", "标题", options, 0, 100, "https://example.com")).toBe("");
+  expect(validateImVoteCreate("123", "标题", options, 0, 100, "  https://example.com/a?b=1  ")).toBe("");
   expect(validateImVoteCreate("123", "标题", options, 0, 100, `https://example.com/${"x".repeat(2029)}`)).toBe("Mobile.ImCreate.voteLinkInvalid");
   expect(validateImVoteCreate("123", "标题", options, 0, 100, `https://example.com/${"x".repeat(2028)}`)).toBe("");
+  expect(validateImVoteCreate("123", "标题", options, 0, 100, `http://example.com/${"x".repeat(2048)}`)).toBe("Mobile.ImCreate.voteLinkInvalid");
 });
 
 it("更新请求体保留投票 id 精度，未锁定时提交选项、投票方式与链接", () => {
@@ -111,6 +114,8 @@ it("更新在有人投票后锁定：选项、多选、匿名以 null 提交，�
   expect(JSON.parse(body)).toMatchObject({ id: 123, link: "", options: null, multiSelect: null, anonymous: null, deadline: 1700000000000 });
   expect(validateImVoteUpdate("123", "主题", [], true, 0, 100, "")).toBe("");
   expect(validateImVoteUpdate("123", "主题", [option(1, "A")], true, 0, 100, "ftp://bad")).toBe("Mobile.ImCreate.voteLinkInvalid");
+  expect(validateImVoteUpdate("123", "主题", [], true, 0, 100, `https://example.com/${"x".repeat(2029)}`)).toBe("Mobile.ImCreate.voteLinkInvalid");
+  expect(validateImVoteUpdate("123", "主题", [], true, 0, 100, `https://example.com/${"x".repeat(2028)}`)).toBe("");
 });
 
 it("更新校验非法投票 id、空标题、过期截止时间与选项边界", () => {

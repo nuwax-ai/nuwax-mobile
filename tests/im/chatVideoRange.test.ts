@@ -71,10 +71,17 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("reuses playback ranges and p
     copyFile({ srcPath, destPath, success, fail }: any) {
       fs.copyFile(srcPath, destPath, error => error ? fail(error) : success());
     },
-    writeFileSync(p: string, data: ArrayBuffer | string) { fs.writeFileSync(p, typeof data === "string" ? data : Buffer.from(data)); },
+    writeFileSync(p: string, data: ArrayBuffer | string, encoding?: string | null) {
+      // Harmony validates encoding even for ArrayBuffers. Only omission selects its default.
+      if (platform === "APP-HARMONY" && encoding === null) throw new Error("writeFileSync:fail encoding");
+      fs.writeFileSync(p, typeof data === "string" ? data : Buffer.from(data));
+    },
     readFileSync(p: string, encoding: string | null) {
+      if (encoding === "base64") return fs.readFileSync(p, "base64");
       if (encoding) return fs.readFileSync(p, "utf8");
       const bytes = fs.readFileSync(p);
+      // iOS can bridge a 9-byte probe as an ArrayBuffer of the right length filled with zeros.
+      if (platform === "APP-IOS" && bytes.length === 9) return new ArrayBuffer(9);
       // Exercise a bridged byte view with a nonzero offset as well as a plain ArrayBuffer.
       if (platform === "APP-IOS") return Buffer.concat([Buffer.from([42]), bytes]).subarray(1);
       return Uint8Array.from(bytes).buffer;

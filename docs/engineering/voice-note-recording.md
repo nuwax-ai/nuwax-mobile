@@ -106,11 +106,11 @@ iOS 的本地通知不支持「原地改内容」：对已投递的通知用同�
 云打包材料位置（appex 与描述文件都不入库，由打包准备自动生成）：
 
 - `uni_modules/nuwax-stream-pcm-player/utssdk/app-ios/Plugins/VoiceNoteLiveActivity.appex`：优先使用匹配类型的本地产物，不存在时单独编译扩展；版本不一致时自动对齐并重签。
-- `nativeResources/ios/NuwaxVoiceNoteWidget.mobileprovision`：**固定文件名**，`ios-extension.json` 只认这一个名字，开发/发行切的是文件内容，JSON 不用改。权威副本在签名目录 `~/workspace/nuwax-signing/ios-app/`：
+- `nativeResources/ios/NuwaxVoiceNoteWidget.mobileprovision`：**固定文件名**，`ios-extension.json` 只认这一个名字，开发/发行切的是文件内容，JSON 不用改。准备时优先读取项目内 `.local-signing/ios-app/` 中按类型命名的描述文件；未准备项目内目录时兼容仓外 `~/workspace/nuwax-signing/ios-app/` 及旧位置：
   - 开发/自定义基座用 `NuwaxVoiceNoteWidgetDevelopment.mobileprovision`；
   - 上架用 `NuwaxVoiceNoteWidgetDistribution.mobileprovision`（App Store 类型，无设备列表、`get-task-allow=false`）。
 
-  `pnpm voice-note:cloud:dev`（开发/自定义基座）或 `pnpm voice-note:cloud:dist`（上架）会校验、必要时对齐版本并重签，然后把它复制成上面那个固定文件名；需要单独编译扩展时，脚本也会自动将选中的描述文件安装到当前用户的 Xcode 描述文件目录，无须手动安装。打包机仍需通过受控渠道取得描述文件和匹配的签名证书及私钥。`--clean` 用于清理项目中的材料，不删除 Xcode 目录里的描述文件。本地打包完全不读它，只读签名目录里的那份。
+  这三份 `.mobileprovision` 和生成的 `.appex` 均被 `.gitignore` 忽略，保留在各自的打包机上，不随 Git 分发。打包准备会校验、必要时对齐版本并重签，然后复制成固定文件名；需要单独编译扩展时，也会将选中的描述文件安装到当前用户的 Xcode 描述文件目录。新打包机仍需通过受控渠道取得描述文件和匹配的签名证书及私钥。`--clean` 只清理生成的固定文件名和扩展产物，不删除按类型命名的描述文件或 Xcode 目录里的描述文件。本地基座打包使用自己的签名配置。
 - [nativeResources/ios/ios-extension.json](../../nativeResources/ios/ios-extension.json) 的 `VoiceNoteLiveActivity.appex` 节点：`identifier` 为 `com.nuwax.app.voicenote`，`profile` 指向上面的描述文件；不需要 `plists` / `entitlements`。
 - HBuilderX 云打包时证书与主 App 描述文件仍选主 App 那套（`NuwaxAppProfile`），扩展描述文件由 `ios-extension.json` 提供。
 

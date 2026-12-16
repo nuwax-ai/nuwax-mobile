@@ -53,7 +53,7 @@ RELEASE_APPEX_CANDIDATES = [
     ROOT / 'out/ios-host-production-derived/Build/Products/Release-iphoneos/UniAppX.app/PlugIns' / APPEX_NAME,
     ROOT / 'out/ios-host-derived/Build/Products/Release-iphoneos/UniAppX.app/PlugIns' / APPEX_NAME,
 ]
-SIGNING_HOME = Path(os.environ.get('NUWAX_SIGNING_HOME') or Path.home() / 'workspace/nuwax-signing')
+SIGNING_HOME = Path(os.environ.get('NUWAX_SIGNING_HOME') or (ROOT / '.local-signing' if (ROOT / '.local-signing').is_dir() else Path.home() / 'workspace/nuwax-signing'))
 
 
 def fail(message):
@@ -278,13 +278,13 @@ def detect_profile_mode(path):
 
 
 def resolve_profile(distribution):
-    """优先项目 nativeResources/ios，找不到再回退签名目录。"""
+    """优先签名目录中按类型命名的材料，兼容旧的项目内位置。"""
     mode = 'dist' if distribution else 'dev'
     mode_name = DIST_PROFILE_NAME if distribution else DEV_PROFILE_NAME
     candidates = [
+        SIGNING_HOME / 'ios-app' / mode_name,
         PROJECT_PROFILE_DIR / mode_name,
         PROJECT_PROFILE_DIR / STAGED_PROFILE_NAME,
-        SIGNING_HOME / 'ios-app' / mode_name,
     ]
     for candidate in candidates:
         if candidate == PROJECT_PROFILE_DIR / STAGED_PROFILE_NAME:

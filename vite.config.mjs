@@ -27,6 +27,7 @@ function prepareIosCloudPack(source, mode) {
     [process.execPath, [resolve(source, 'scripts/prepare-offline-h5.mjs')], '离线 H5'],
     ['python3', [resolve(source, 'scripts/voice-note/prepare-live-activity-cloud.py'),
       ...(mode === 'release' ? ['--distribution'] : []), '--retag-version'], '录音扩展签名'],
+    ['python3', [resolve(source, 'scripts/ios-broadcast/stage_cloud_profile.py'), mode], '会议广播描述文件'],
   ]) {
     console.log(`[ios-cloud] 自动准备${label}…`);
     const result = spawnSync(command, args, { cwd: source, env: process.env, stdio: 'inherit' });

@@ -79,8 +79,9 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("keeps the video cover separa
   api.rememberLocalVideoAspect(url, "g", cover, 9 / 16);
   expect(api.peekLocalVideoAspect(url, "other")).toBe(0);
   expect(api.peekLocalVideoAspect(url, "g")).toBe(9 / 16);
-  // A normal index write carries the hint without rewriting the JPEG.
-  await api.lookupLocalMediaFile(url, "video", "other");
+  expect(api.peekLocalVideoAspect(url, "g", video)).toBe(0);
+  expect(api.peekLocalVideoAspect(url, "g", cover)).toBe(9 / 16);
+  // The aspect must survive process restart even without another cache write.
   const restarted = h.open();
   expect(await restarted.lookupLocalMediaFile("/api/f/s3/b/video.mp4?ak=new", "video", "g")).toBe(video);
   expect(await restarted.lookupLocalMediaFile("/api/f/s3/b/video.mp4?ak=new", "video", "g", "video-cover-v1")).toBe(cover);

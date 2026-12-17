@@ -1,4 +1,6 @@
 import { expect, it, vi } from "vitest";
+import { readFileSync } from "node:fs";
+import { transformSync } from "esbuild";
 vi.mock("@/utils/i18n", () => ({ emptyI18nParams: () => ({}), t: () => "" }));
 import { imVoteCardSelection, imVoteResultsHidden, parseImVoteCard } from "@/utils/im/imVoteCard";
 
@@ -19,4 +21,39 @@ it("结束或过期后禁止投票，显示真实结果", () => {
   expect(imVoteResultsHidden("ACTIVE", 100, false, 100)).toBe(false);
   expect(imVoteResultsHidden("ACTIVE", 200, null, 100)).toBe(false);
   expect(imVoteResultsHidden("ACTIVE", 200, 0, 100)).toBe(false);
+});
+
+it("投票详情链接只接收非空 HTTP(S) 地址", () => {
+  expect(parseImVoteCard({ link: "  https://example.com/details  " }, 1).link).toBe("https://example.com/details");
+  for (const link of ["", "   ", "javascript:alert(1)", "nuwax://todo?id=1", "/private", 1, null]) {
+    expect(parseImVoteCard({ link }, 1).link).toBe("");
+  }
+});
+
+it("真实卡片通过安全入口打开链接，长按、多选和演示模式不会实际跳转", () => {
+  const source = readFileSync("pages/message/components/chat-vote-ref-card.uvue", "utf8");
+  const body = source.slice(source.indexOf("function openDetail()"), source.indexOf("function retry()"));
+  const code = transformSync(body, { loader: "ts" }).code;
+  const open = vi.fn();
+  const emit = vi.fn();
+  const props = { preview: null as object | null, canActivate: () => true };
+  const view = { value: { link: "https://example.com/details" } };
+  const api = new Function("props", "view", "openImCardLink", "emit", `
+    let longPress = false;
+    const loading = { value: false }, failed = { value: false };
+    ${code}
+    return { openDetail, setLongPress: (value) => { longPress = value; } };
+  `)(props, view, open, emit);
+  api.openDetail();
+  expect(open).toHaveBeenCalledExactlyOnceWith("https://example.com/details");
+  api.setLongPress(true);
+  api.openDetail();
+  props.canActivate = () => false;
+  api.openDetail();
+  expect(open).toHaveBeenCalledTimes(1);
+  props.canActivate = () => true;
+  props.preview = {};
+  api.openDetail();
+  expect(emit).toHaveBeenCalledExactlyOnceWith("openLink");
+  expect(open).toHaveBeenCalledTimes(1);
 });

@@ -5,7 +5,7 @@ import { getImSessionStamp } from "./imSessionScope";
  * 目的：退出聊天再进入时先立即渲染上次的窗口（免白屏等网络），随后由
  * silentSyncLatest 静默拉最新一页增量合并（去重按 msgId，插入按 seq）。
  *
- * 存服务端 records 原文（UTSJSONObject[]，降序 新→旧，与接口返回一致），
+ * 存服务端 records 原文（UTSJSONObject[]，按接口返回顺序），
  * 进页时用页面内 readMsgRow 重新构造 ImMsgRow——uts 模块不能反向依赖
  * uvue 页面类型，存原文是最小耦合。
  *
@@ -19,11 +19,13 @@ import { getImSessionStamp } from "./imSessionScope";
 
 const chatRecordsCache = new Map<string, UTSJSONObject[]>();
 const chatDeleteVersions = new Map<string, number>();
+const chatHasMoreCache = new Map<string, boolean>();
 /** 阅读位置记忆（convId → 离开时的 scrollTop / 距底余量）。 */
 const chatScrollMemoCache = new Map<string, ChatScrollMemo>();
 /** 访问顺序（队尾最新），用于超量淘汰最久未访问的会话。 */
 const chatCacheOrder: string[] = [];
 const CHAT_CACHE_MAX_CONVS = 3;
+export const IM_LOCAL_MESSAGE_DELETED = "im_local_message_deleted";
 
 /** 阅读位置记忆：anchorId=离开时首可见行 msgId；distBottom=视口底距内容底的余量（在底部≈0）。 */
 export class ChatScrollMemo {
@@ -36,12 +38,13 @@ let cacheSession = "";
 export function clearImChatCache(): void {
   chatRecordsCache.clear();
   chatDeleteVersions.clear();
+  chatHasMoreCache.clear();
   chatScrollMemoCache.clear();
   chatCacheOrder.splice(0, chatCacheOrder.length);
   cacheSession = getImSessionStamp();
 }
 
-/** 删除前发出的历史请求不能在删除成功后再恢复旧数据。 */
+/** 消息变更前发出的历史请求不能在变更后再恢复旧数据。 */
 export function chatDeleteVersion(convId: string): number {
   ensureCacheSession();
   return chatDeleteVersions.get(convId) ?? 0;
@@ -50,12 +53,25 @@ export function chatDeleteVersion(convId: string): number {
 export function removeCachedChatRecord(convId: string, msgId: string): void {
   ensureCacheSession();
   if (convId.length == 0 || msgId.length == 0) return;
+  invalidateCachedChatRecords(convId);
+}
+
+/** 作废快照并使变更前的请求失效，包括编辑、撤回和删除。 */
+export function invalidateCachedChatRecords(convId: string): void {
+  ensureCacheSession();
+  if (convId.length == 0) return;
   chatDeleteVersions.set(convId, chatDeleteVersion(convId) + 1);
-  // 缓存窗口缺一条后无法据长度判断是否还有历史，丢弃整页并在下次进入时重拉。
+  // 丢弃旧页并在下次进入时重拉，避免编辑、撤回或删除后显示旧快照。
   chatRecordsCache.delete(convId);
+  chatHasMoreCache.delete(convId);
   chatScrollMemoCache.delete(convId);
   const index = chatCacheOrder.indexOf(convId);
   if (index >= 0) chatCacheOrder.splice(index, 1);
+}
+
+export function getCachedChatHasMore(convId: string): boolean | null {
+  ensureCacheSession();
+  return chatHasMoreCache.get(convId) ?? null;
 }
 function ensureCacheSession(): void {
   if (cacheSession != getImSessionStamp()) clearImChatCache();
@@ -75,9 +91,15 @@ export function getCachedChatRecords(convId: string): UTSJSONObject[] | null {
 }
 
 /** 写/刷新缓存并挪到 LRU 队尾；超量淘汰队头。 */
-export function setCachedChatRecords(convId: string, records: UTSJSONObject[]): void {
+export function setCachedChatRecords(convId: string, records: UTSJSONObject[], hasMore: boolean | null = null): void {
   ensureCacheSession();
-  if (convId.length == 0 || records.length == 0) {
+  if (convId.length == 0) return;
+  if (records.length == 0) {
+    chatRecordsCache.delete(convId);
+    chatHasMoreCache.delete(convId);
+    chatScrollMemoCache.delete(convId);
+    const index = chatCacheOrder.indexOf(convId);
+    if (index >= 0) chatCacheOrder.splice(index, 1);
     return;
   }
   const existedIdx = chatCacheOrder.indexOf(convId);
@@ -86,10 +108,13 @@ export function setCachedChatRecords(convId: string, records: UTSJSONObject[]): 
   }
   chatCacheOrder.push(convId);
   chatRecordsCache.set(convId, records.slice(0, 20));
+  if (hasMore == null) chatHasMoreCache.delete(convId);
+  else chatHasMoreCache.set(convId, hasMore);
   while (chatCacheOrder.length > CHAT_CACHE_MAX_CONVS) {
     const oldest = chatCacheOrder[0];
     chatCacheOrder.splice(0, 1);
     chatRecordsCache.delete(oldest);
+    chatHasMoreCache.delete(oldest);
     chatScrollMemoCache.delete(oldest);
   }
 }
@@ -102,6 +127,7 @@ export function patchCachedChatReaction(convId: string, msgId: string, reactions
   if (convId.length == 0 || msgId.length == 0) {
     return;
   }
+  chatDeleteVersions.set(convId, chatDeleteVersion(convId) + 1);
   const cached = chatRecordsCache.get(convId);
   if (cached == null) {
     return;

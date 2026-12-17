@@ -79,6 +79,16 @@ describe("IM cache account boundaries", () => {
     stamp = "b";
     expect(api.chatDeleteVersion("group")).toBe(0);
   });
+  it("stores pagination metadata and removes it with empty or evicted windows", () => {
+    const api = loadUtsClass("utils/im/imChatCache.uts", "({getCachedChatRecords, setCachedChatRecords, getCachedChatHasMore})", { getImSessionStamp: () => "a" });
+    api.setCachedChatRecords("group", [{ msgId: "1" }], true);
+    expect(api.getCachedChatHasMore("group")).toBe(true);
+    api.setCachedChatRecords("group", [{ msgId: "1" }], false);
+    expect(api.getCachedChatHasMore("group")).toBe(false);
+    api.setCachedChatRecords("group", [], false);
+    expect(api.getCachedChatRecords("group")).toBeNull();
+    expect(api.getCachedChatHasMore("group")).toBeNull();
+  });
   it("limits message windows and discards old-account data", () => {
     let stamp = "a";
     const api = loadUtsClass("utils/im/imChatCache.uts", "({getCachedChatRecords, setCachedChatRecords, getCachedChatScroll, setCachedChatScroll})", { getImSessionStamp: () => stamp });

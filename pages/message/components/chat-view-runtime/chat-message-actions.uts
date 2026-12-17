@@ -16,7 +16,9 @@ import { hideHandledMeetingInviteBanner } from "@/utils/im/meetingInviteBanner";
 import { saveVideoToAlbumInApp } from "@/utils/appWebViewImagePreview";
 // #endif
 import { ImForwardItem, ImForwardSession, openImForward } from "@/utils/im/imForwardSession";
-import { patchCachedChatReaction, removeCachedChatRecord } from "@/utils/im/imChatCache";
+import { IM_LOCAL_MESSAGE_DELETED, chatDeleteVersion, invalidateCachedChatRecords, patchCachedChatReaction, removeCachedChatRecord } from "@/utils/im/imChatCache";
+import eventBus from "@/utils/eventBus";
+import { EVENT_TYPE } from "@/constants/event.constants";
 import { meetingBusyKey } from "@/utils/meeting/meetingMediaBusy";
 import { t as translateFn, toI18nParams } from "@/utils/i18n";
 import { setChatNewMsgTipCount } from "@/utils/chatNewMsgTip.uts";
@@ -423,22 +425,35 @@ export class ChatMessageActions {
     this.recordEmojiUsage(emoji);
     const mine = this.myEmojisOf(msg).indexOf(emoji) >= 0;
     const before = this.applyOptimisticReaction(msg.msgId, mine != true, emoji);
+    const convId = this.view.session.convId.value;
+    const version = chatDeleteVersion(convId);
     try {
       const res = mine
-        ? await apiImMsgRemoveReaction(this.view.session.convId.value, msg.msgId, emoji)
-        : await apiImMsgAddReaction(this.view.session.convId.value, msg.msgId, emoji);
-      if (!this.view.session.isChatCurrent()) return;
+        ? await apiImMsgRemoveReaction(convId, msg.msgId, emoji)
+        : await apiImMsgAddReaction(convId, msg.msgId, emoji);
+      if (!this.view.session.isImSessionCurrent()) return;
       if (apiResCode(res) == SUCCESS_CODE) {
+        if (version != chatDeleteVersion(convId)) {
+          if (this.view.session.isChatCurrent() && this.view.session.convId.value == convId) this.view.timeline.silentSyncLatest();
+          else invalidateCachedChatRecords(convId);
+          return;
+        }
         const dataRaw = apiResData<any>(res);
         const dataObj = dataRaw != null ? (dataRaw as UTSJSONObject) : null;
-        this.applyReactionSnapshot(msg.msgId, dataObj == null ? null : dataObj["reactions"]);
+        const reactions = dataObj == null ? null : dataObj["reactions"];
+        if (this.view.session.isChatCurrent() && this.view.session.convId.value == convId) this.applyReactionSnapshot(msg.msgId, reactions);
+        else patchCachedChatReaction(convId, msg.msgId, reactions);
       } else {
-        this.rollbackReaction(msg.msgId, before);
+        if (!this.view.session.isChatCurrent()) return;
+        if (version == chatDeleteVersion(convId)) this.rollbackReaction(msg.msgId, before);
+        else this.view.timeline.silentSyncLatest();
         const message = apiResMessage(res);
         uni.showToast({ title: message.length > 0 ? message : t("Mobile.Common.operationFailed"), icon: "none" });
       }
     } catch (_error) {
-      this.rollbackReaction(msg.msgId, before);
+      if (!this.view.session.isChatCurrent()) return;
+      if (version == chatDeleteVersion(convId)) this.rollbackReaction(msg.msgId, before);
+      else this.view.timeline.silentSyncLatest();
       uni.showToast({ title: t("Mobile.Common.operationFailed"), icon: "none" });
     }
   }
@@ -1071,12 +1086,16 @@ export class ChatMessageActions {
     if (this.view.session.convId.value.length == 0) {
       return;
     }
+    const convId = this.view.session.convId.value;
     try {
-      const res = await apiImRevokeMsg(msg.msgId, this.view.session.convId.value);
-      if (!this.view.session.isChatCurrent()) return;
+      const res = await apiImRevokeMsg(msg.msgId, convId);
+      if (!this.view.session.isImSessionCurrent()) return;
       if (apiResCode(res) == SUCCESS_CODE) {
+        invalidateCachedChatRecords(convId);
         const dataRaw = apiResData<any>(res);
         const dataObj = dataRaw != null ? (dataRaw as UTSJSONObject) : null;
+        if (dataObj != null) eventBus.emit(`${EVENT_TYPE.ImMessageRevoked}`, dataObj);
+        if (!this.view.session.isChatCurrent() || this.view.session.convId.value != convId) return;
         if (dataObj != null) {
           const revokedRow = this.view.presentation.readMsgRow(dataObj);
           // 历史邻页缓存里还是未撤回的原文：作废，避免翻页回来看见旧内容（WS 撤回同口径）
@@ -1096,11 +1115,12 @@ export class ChatMessageActions {
         }
         this.view.navigation.loadPinnedIds();
       } else {
+        if (!this.view.session.isChatCurrent()) return;
         const message = apiResMessage(res);
         uni.showToast({ title: message.length > 0 ? message : t("Mobile.Common.operationFailed"), icon: "none" });
       }
     } catch (_error) {
-      uni.showToast({ title: t("Mobile.Common.operationFailed"), icon: "none" });
+      if (this.view.session.isChatCurrent()) uni.showToast({ title: t("Mobile.Common.operationFailed"), icon: "none" });
     }
   }
 
@@ -1149,6 +1169,7 @@ export class ChatMessageActions {
       if (!this.view.session.isImSessionCurrent()) return;
       if (apiResCode(res) == SUCCESS_CODE) {
         removeCachedChatRecord(convId, msg.msgId);
+        eventBus.emit(IM_LOCAL_MESSAGE_DELETED, { convId: convId, msgId: msg.msgId });
         if (!this.view.session.isChatCurrent() || this.view.session.convId.value != convId) return;
         this.view.timeline.historyCache.forgetRecord(msg.msgId);
         // 成功不 toast：行消失即反馈；失败仍提示

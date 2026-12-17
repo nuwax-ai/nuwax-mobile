@@ -64,6 +64,21 @@ describe("IM read lifecycle", () => {
 });
 
 describe("IM cache account boundaries", () => {
+  it("invalidates the deleted conversation window and tracks deletion per conversation", () => {
+    let stamp = "a";
+    const api = loadUtsClass("utils/im/imChatCache.uts", "({getCachedChatRecords, setCachedChatRecords, removeCachedChatRecord, chatDeleteVersion})", { getImSessionStamp: () => stamp });
+    api.setCachedChatRecords("group", [{ msgId: "1" }, { msgId: "2" }]);
+    api.setCachedChatRecords("other", [{ msgId: "1" }]);
+    api.removeCachedChatRecord("group", "1");
+    expect(api.getCachedChatRecords("group")).toBeNull();
+    expect(api.getCachedChatRecords("other")).toEqual([{ msgId: "1" }]);
+    expect(api.chatDeleteVersion("group")).toBe(1);
+    expect(api.chatDeleteVersion("other")).toBe(0);
+    api.removeCachedChatRecord("group", "2");
+    expect(api.getCachedChatRecords("group")).toBeNull();
+    stamp = "b";
+    expect(api.chatDeleteVersion("group")).toBe(0);
+  });
   it("limits message windows and discards old-account data", () => {
     let stamp = "a";
     const api = loadUtsClass("utils/im/imChatCache.uts", "({getCachedChatRecords, setCachedChatRecords, getCachedChatScroll, setCachedChatScroll})", { getImSessionStamp: () => stamp });

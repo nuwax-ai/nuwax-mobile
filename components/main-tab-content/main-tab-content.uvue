@@ -1070,6 +1070,7 @@
   }
 
   function commitPullStage(): void {
+    const reportOutcome = pullDiagnostics.outcomeReporter();
     pullDiagnostics.record("commit");
     clearStageAnimationTimer();
     invalidateShellHome();
@@ -1122,6 +1123,7 @@
       // #ifdef APP-HARMONY
       finishHarmonyStageCommit();
       // #endif
+      if (reportOutcome != null) reportOutcome(props.visible && !isAppInBackground() ? "entered" : "entry_interrupted");
     }, PULL_COMMIT_DURATION_MS);
   }
 
@@ -1648,6 +1650,14 @@
     return contentMounted && showCommercialTabs.value && pullChatPrepared.value && key == pullChatKey.value;
   }
 
+  function navigateToPullFallback(url: string, reportOutcome: ((stage: string) => void) | null): void {
+    uni.navigateTo({
+      url: url.replace(/&pullEntry=1$/, ""),
+      success: () => { if (reportOutcome != null) reportOutcome("fallback_opened"); },
+      fail: () => { if (reportOutcome != null) reportOutcome("fallback_failed"); },
+    });
+  }
+
   // #ifdef APP-HARMONY
   function clearHarmonyPullSettleTimer(): void {
     if (harmonyPullSettleTimer != 0) clearTimeout(harmonyPullSettleTimer);
@@ -1661,10 +1671,11 @@
       if (!isPreparedChatCurrent(key) || !pullCommitPending) return;
       const url = pullChatUrl;
       const visible = props.visible && !isAppInBackground() && activeIndex.value == 0;
-      pullDiagnostics.record(visible ? "fallback" : "aborted");
+      const reportOutcome = pullDiagnostics.outcomeReporter();
+      pullDiagnostics.record(visible ? "fallback" : "aborted", "reason=first_frame_timeout");
       resetPullStage(false);
       if (pullChatPrepared.value) discardPreparedChat();
-      if (visible) uni.navigateTo({ url: url.replace(/&pullEntry=1$/, "") });
+      if (visible) navigateToPullFallback(url, reportOutcome);
     }, 2500);
   }
   // #endif
@@ -1673,6 +1684,7 @@
     // #ifdef APP-HARMONY
     if (!isPreparedChatCurrent(key) || harmonyPullChatSettled.value) return;
     harmonyPullChatSettled.value = true;
+    pullDiagnostics.record("ready", "reason=first_frame_settled");
     pullPreviewUrl.value = "";
     clearHarmonyPullSettleTimer();
     if (!pullCommitPending || !pullChatReady) return;
@@ -1698,10 +1710,11 @@
       } else {
         // 原生组件挂载失败时不能把下一次手势卡在等待状态。
         const openPage = pullCommitPending && props.visible && !isAppInBackground();
-        if (pullCommitPending) pullDiagnostics.record(openPage ? "fallback" : "aborted");
+        const reportOutcome = pullDiagnostics.outcomeReporter();
+        pullDiagnostics.record(openPage ? "fallback" : "aborted", "reason=mount_timeout");
         if (pullGestureActive) resetPullStage(false);
         if (pullChatPrepared.value) discardPreparedChat();
-        if (openPage) uni.navigateTo({ url: pullChatUrl.replace(/&pullEntry=1$/, "") });
+        if (openPage) navigateToPullFallback(pullChatUrl, reportOutcome);
       }
       return;
     }
@@ -1709,6 +1722,7 @@
     proxy.$callMethod("onPageReady");
     pullChatShown = false;
     pullChatReady = true;
+    pullDiagnostics.record("ready", "reason=component_initialized");
     if (pullGestureActive && !stageAnimating) {
       if (!props.visible || isAppInBackground() || activeIndex.value != 0) {
         resetPullStage(false);
@@ -1782,24 +1796,33 @@
   }
 
   function handlePullGestureStart(entryReady: boolean = true): void {
-    if (pullChatActive.value || stageAnimating || pullGestureActive || activeIndex.value != 0) return;
+    if (pullChatActive.value || stageAnimating || pullGestureActive || activeIndex.value != 0) {
+      pullDiagnostics.reject(activeIndex.value != 0 ? "inactive_tab" : "stage_busy");
+      return;
+    }
     const canOpenChat = entryReady && pullChatUrl.length > 0;
+    const preparedAtStart = pullChatPrepared.value;
+    const readyAtStart = pullChatReady;
     // #ifdef APP-HARMONY
     harmonyPullCanOpenChat = canOpenChat;
     // #endif
     // #ifndef APP-HARMONY
-    if (!canOpenChat) return;
+    if (!canOpenChat) {
+      pullDiagnostics.reject(entryReady ? "missing_agent_target" : "entry_not_ready");
+      return;
+    }
     // #endif
     // #ifdef APP-HARMONY
-    pullDiagnostics.start(false, canOpenChat && !harmonyPullChatSettled.value);
     clearStageNodes();
     if (canOpenChat && !pullChatPrepared.value) mountPullChat(pullChatUrl);
-    if (canOpenChat && !harmonyPullChatSettled.value) pullPreviewUrl.value = pullChatUrl;
+    const preview = canOpenChat && !harmonyPullChatSettled.value;
+    if (preview) pullPreviewUrl.value = pullChatUrl;
+    pullDiagnostics.start(preview, preparedAtStart, readyAtStart, pullChatKey.value);
     // #endif
     // #ifndef APP-HARMONY
-    pullDiagnostics.start(false, false);
     clearStageNodes();
     if (!pullChatPrepared.value) mountPullChat(pullChatUrl);
+    pullDiagnostics.start(false, preparedAtStart, readyAtStart, pullChatKey.value);
     // #endif
     pullFrameDistance = 0;
     // #ifdef APP-ANDROID
@@ -1830,13 +1853,14 @@
     if (!pullGestureActive || stageAnimating || pullCommitPending) return;
     pullFrameDistance = distance;
     applyPullFrame(distance);
-    pullDiagnostics.move(distance, stageShellEl == null);
+    pullDiagnostics.move(distance, stageShellEl == null, pullChatPrepared.value && stageChatEl == null);
   }
 
   function handlePullGestureEnd(distance: number, velocity: number): void {
     if (!pullGestureActive || stageAnimating || pullCommitPending) return;
     // #ifdef APP-HARMONY
     if (!harmonyPullCanOpenChat) {
+      pullDiagnostics.record("aborted", "reason=entry_not_ready");
       resetPullStage(true);
       return;
     }
@@ -1853,7 +1877,7 @@
         // 拖动期间异步预取可能切换目标，不能打开和预览不一致的会话。
         if (!contentMounted || pullChatUrl.length == 0 || pullChatUrl != pullPreviewUrl.value ||
             !props.visible || isAppInBackground() || activeIndex.value != 0 || !showCommercialTabs.value) {
-          pullDiagnostics.record("aborted");
+          pullDiagnostics.record("aborted", "reason=target_or_page_changed");
           resetPullStage(true);
           return;
         }
@@ -1872,7 +1896,7 @@
       // #endif
       else {
         pullCommitPending = true;
-        pullDiagnostics.record("wait");
+        pullDiagnostics.record("wait", pullChatReady ? "reason=first_frame_pending" : "reason=component_pending");
         // #ifdef APP-HARMONY
         waitForHarmonyPullEntry();
         // #endif

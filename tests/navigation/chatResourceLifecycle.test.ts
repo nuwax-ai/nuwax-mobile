@@ -277,7 +277,7 @@ it.each([
       makePullChatOptions: () => ({ convId: "42" }), samplePullChatPrepare: mount,
       samplePullChatReuse() {},
       pullPreviewUrl: previewUrl, pullPreviewEl: { value: null }, pullShellEl: currentShell,
-      pullDiagnostics: { start() {}, move() {}, record() {} }, pullShellFallback: fallback, uni: { getElementById: () => null },
+      pullDiagnostics: { start() {}, move() {}, record() {}, reject() {} }, pullShellFallback: fallback, uni: { getElementById: () => null },
       invalidateShellHome() {}, placeShellHome() {}, clearStageAnimationTimer() {}, setStageTransition() {},
       setStageHitTesting() {}, setAndroidScrollInteractionEnabled() {}, hidePreparedChat() {}, resetHarmonyStageStyles() {},
       firePullHaptic() {}, commitPullStage: commit, paint,

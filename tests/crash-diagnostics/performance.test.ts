@@ -70,27 +70,42 @@ function listFixture(route = message) {
   };
 }
 
-it("summarizes pull moves only for enabled gestures and closes a pending open once", () => {
+it("correlates pull stages and delayed outcomes without logging each move", () => {
   const pull = new PullGestureDiagnostics();
   fixture.enabled = false;
-  pull.start(false, false);
-  pull.move(210, false);
+  pull.start(false, false, false, 0);
+  pull.reject("entry_not_ready");
+  pull.move(210, false, false);
   fixture.enabled = true;
   pull.record("commit");
-  pull.start(true, true);
-  now += 12;
-  pull.move(60, true);
-  pull.move(210, false);
   expect(fixture.record).not.toHaveBeenCalled();
+  pull.reject("missing_agent_target");
+  pull.start(true, true, false, 3);
+  now += 12;
+  pull.move(60, true, true);
+  pull.move(210, false, false);
+  expect(fixture.record).toHaveBeenCalledTimes(2);
   now += 150;
-  pull.record("wait");
+  pull.record("wait", "reason=component_pending");
   now += 80;
+  pull.record("ready", "reason=component_initialized");
+  const report = pull.outcomeReporter()!;
   pull.record("commit");
   pull.record("cancel");
-  expect(fixture.record.mock.calls).toEqual(["wait", "commit"].map((stage, index) => [
-    "pull_gesture", message,
-    `stage=${stage} moves=2 first_ms=12 peak_px=210 elapsed_ms=${index === 0 ? 162 : 242} blocked=1 preview=1 missing_shell=1`,
-  ]));
+  pull.start(false, true, true, 4);
+  report("entered");
+  report("entered");
+  const records = fixture.record.mock.calls.map((call) => call[2] as string);
+  expect(records.map((record) => record.split(" ")[0])).toEqual([
+    "stage=rejected", "stage=start", "stage=wait", "stage=ready", "stage=commit", "stage=start", "stage=entered",
+  ]);
+  const interaction = records[1].split(" ")[1];
+  expect(records[1]).toContain("generation=3");
+  expect(records[1]).toContain("prepared=1 ready=0");
+  expect(records[2]).toContain("moves=2 first_ms=12 peak_px=210 elapsed_ms=162");
+  expect(records[2]).toContain("missing_shell=1 missing_chat=1 reason=component_pending");
+  expect([...records.slice(2, 5), records[6]].every((record) => record.includes(interaction))).toBe(true);
+  expect(records[5]).not.toContain(interaction + " ");
 });
 
 it("does no frame sampling or reporting when local diagnostics are off", async () => {

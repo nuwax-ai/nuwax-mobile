@@ -168,6 +168,7 @@
     openPartnerVoiceDrawer,
     partnerVoiceDragging,
     partnerVoiceOpen,
+    partnerVoiceOwnsTouchEnd,
     partnerVoiceScrollLock,
     takePartnerVoiceClaim,
   } from "@/utils/voice-note/partnerVoiceDrawer";
@@ -2218,6 +2219,21 @@
   // click 处理器首行用 pageTapSwallowed() 拦截（50ms 后自动失效，不影响后续正常点击）；
   // iOS 滑动不派生 click，守卫恒不触发，已验证交互零影响。
   let voiceDragToken = 0;
+  let voiceDragClaimed = false;
+  let voiceDragEndedAt = 0;
+  const VOICE_DRAG_CLICK_MS = 400;
+
+  function voiceDragSwallowsTap(): boolean {
+    return voiceDragClaimed && (voiceDragEndedAt == 0 || Date.now() - voiceDragEndedAt < VOICE_DRAG_CLICK_MS);
+  }
+
+  function rememberVoiceDragEnd(x: number, y: number): boolean {
+    // 页面与行都可能先收到抬手。认领结果保留到补发 click，直到下一次按下。
+    if (voiceDragEndedAt != 0) return voiceDragSwallowsTap();
+    voiceDragClaimed = voiceDragClaimed || partnerVoiceOwnsTouchEnd(x, y, voiceDragToken);
+    voiceDragEndedAt = Date.now();
+    return voiceDragClaimed;
+  }
   let pageTouchStartX = 0;
   let pageTouchStartY = 0;
   /** 上次页面级 touchstart 时刻：冒泡去重用（见 handlePageTouchStart）。 */
@@ -2245,6 +2261,8 @@
     ) {
       return;
     }
+    voiceDragClaimed = false;
+    voiceDragEndedAt = 0;
     pageTouchStartAt = touchStartAt;
     pageTouchStartX = e.touches[0].clientX;
     pageTouchStartY = e.touches[0].clientY;
@@ -2281,6 +2299,8 @@
     }
     const claimed = movePartnerVoiceDrag(e.touches[0].screenX, e.touches[0].screenY);
     if (claimed) {
+      voiceDragClaimed = true;
+      clearRowTouch();
       e.preventDefault();
       e.stopPropagation();
     }
@@ -2313,14 +2333,15 @@
     const endEvent = eventValue as UniTouchEvent;
     const endX = endEvent.changedTouches != null && endEvent.changedTouches.length > 0 ? endEvent.changedTouches[0].screenX : -1;
     const endY = endEvent.changedTouches != null && endEvent.changedTouches.length > 0 ? endEvent.changedTouches[0].screenY : -1;
+    const voiceSwipe = rememberVoiceDragEnd(endX, endY);
     endPartnerVoiceDrag(endX, endY, voiceDragToken);
     const claimed = takePartnerVoiceClaim();
     // 手势活跃窗口收尾（问题2）：400ms 后复位（盖住 swiper 300ms 切页动画尾部）；
     // 无条件 arm（finishPageTouch 对位移≤10px 的点按提前 return，不能放它里面）
     armPageTouchIdleClear();
-    finishPageTouch(eventValue);
-    // 横滑会锁住路由，紧随的 click 若去 navigateTo 会报 locked。吞掉这次点击。
-    if (claimed) {
+    if (!voiceSwipe) finishPageTouch(eventValue);
+    // 横滑由本轮手势标记拦截；其它抽屉吸附仍走原有短窗口。
+    if (claimed && !voiceSwipe) {
       pageTouchSwallowed = true;
       if (pageTouchResetTimer != 0) {
         clearTimeout(pageTouchResetTimer);
@@ -2335,17 +2356,15 @@
   /** 触摸被取消（Android 滚动/横滑接管/系统打断）：同样走吞击判定（cancel 不派生 click，
    *  实际无副作用，保持与 end 同路径简单）。 */
   function handlePageTouchCancel(eventValue: Any): void {
-    const endEvent = eventValue as UniTouchEvent;
-    const endX = endEvent.changedTouches != null && endEvent.changedTouches.length > 0 ? endEvent.changedTouches[0].screenX : -1;
-    const endY = endEvent.changedTouches != null && endEvent.changedTouches.length > 0 ? endEvent.changedTouches[0].screenY : -1;
-    endPartnerVoiceDrag(endX, endY, voiceDragToken);
+    const voiceSwipe = rememberVoiceDragEnd(-1, -1);
+    endPartnerVoiceDrag(-1, -1, voiceDragToken);
     armPageTouchIdleClear();
-    finishPageTouch(eventValue);
+    if (!voiceSwipe) finishPageTouch(eventValue);
   }
 
   /** click 入口守卫：true=本次 click 由滑动 touchup 派生、或「气泡/长按浮层点外收起」手势产生，应吞掉。 */
   function pageTapSwallowed(): boolean {
-    return pageTouchSwallowed || addDrawerTouchSwallowed || rowMenuTouchSwallowed;
+    return voiceDragSwallowsTap() || pageTouchSwallowed || addDrawerTouchSwallowed || rowMenuTouchSwallowed;
   }
 
   /** 气泡 - 语音笔记：等气泡关闭（closed）后打开录音层。 */
@@ -2897,6 +2916,10 @@
   /** 行点击守卫：长按浮层开着时点任意行=收浮层并吞掉本次点击；长按/滑动补发的 click
    *  只吞不关（长按弹层后的松手浮层须保持）。返回 true 表示调用方直接 return。 */
   function rowClickIntercept(trace: string = ""): boolean {
+    if (voiceDragSwallowsTap()) {
+      recordConversationTap(trace, "blocked", "reason=voice_drawer_gesture");
+      return true;
+    }
     // 滑动 touchup 派生的 click（Android）直接吞掉；顺带清补发标记，避免误吞下一次正常点击
     if (pageTapSwallowed()) {
       if (trace.length > 0) {
@@ -3182,6 +3205,13 @@
     const trace = conversationTapRowId == conv.convId && conversationTapTrace.length > 0
       ? conversationTapTrace : beginConversationTap(conv.convId);
     if (trace.length > 0) conversationTapEndedAt = Date.now();
+    const e = eventValue as UniTouchEvent;
+    const point = e.changedTouches != null && e.changedTouches.length > 0 ? e.changedTouches[0] : null;
+    if (rememberVoiceDragEnd(point != null ? point.screenX : -1, point != null ? point.screenY : -1)) {
+      clearRowTouch();
+      recordConversationTap(trace, "touch_end", "pressed=0 reason=voice_drawer_gesture");
+      return;
+    }
     if (settleRowTouchEnd(eventValue, trace) && !rowClickIntercept(trace)) {
       handleConvClick(conv, trace);
     }

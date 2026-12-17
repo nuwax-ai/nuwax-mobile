@@ -1,0 +1,146 @@
+<template>
+  <view class="vote-card" @touchstart="pressStart" @touchend="pressEnd" @touchcancel="pressEnd">
+    <view class="vote-head">
+      <text class="vote-badge">{{ view.ended ? t("Mobile.ImVote.statusEnded") : t("Mobile.ImVote.cardTitle") }}</text>
+      <text v-if="!loading && !failed" class="vote-muted">{{ votedText }}</text>
+    </view>
+    <text v-if="loading" class="vote-muted">{{ t("Mobile.Common.loading") }}</text>
+    <text v-else-if="failed" class="vote-retry" @click.stop="retry">{{ t("Mobile.Common.retry") }}</text>
+    <template v-else>
+      <view class="vote-title-row">
+        <text class="vote-title">{{ view.title }}</text>
+        <text v-if="view.link.length > 0" class="vote-detail" @click.stop="openDetail">{{ t("Mobile.Message.cardViewDetail") }}</text>
+      </view>
+      <view v-for="option in view.options" :key="option.no" class="vote-option" @click.stop="cast(option.no)">
+        <view class="vote-option-row">
+          <text :class="option.selected ? 'vote-mark vote-mark--on' : 'vote-mark'">{{ option.selected ? '✓' : '○' }}</text>
+          <text class="vote-label">{{ option.label }}</text>
+          <text v-if="!view.hidden" class="vote-count">{{ option.count }} · {{ option.percent }}%</text>
+        </view>
+        <view v-if="!view.hidden" class="vote-bar"><view class="vote-bar-fill" :style="{ width: option.percent + '%' }" /></view>
+      </view>
+      <text v-if="view.hidden" class="vote-muted">{{ t("Mobile.ImVote.resultsHidden") }}</text>
+      <text class="vote-muted">{{ view.multi ? t("Mobile.ImVote.multiSelect") : t("Mobile.ImVote.singleSelect") }} · {{ view.anonymous ? t("Mobile.ImVote.anonymousMode") : t("Mobile.ImVote.realName") }} · {{ deadlineText }}</text>
+    </template>
+  </view>
+</template>
+<script setup lang="uts">
+import { computed, onUnmounted, ref } from "vue";
+import { apiImVoteDetail, apiImVoteSubmit, buildImVoteIdBody, buildImVoteSubmitBody, validateImVoteId } from "@/servers/imVote/imVote";
+import { apiResData, apiResMessage, isApiSuccess } from "@/utils/apiResponse";
+import { getImSessionStamp } from "@/utils/im/imSessionScope";
+import { ImVoteCardView, imVoteCardSelection, parseImVoteCard } from "@/utils/im/imVoteCard";
+import { openImCardLink } from "@/utils/im/imCardRoute";
+import { imVoteRelativeTime } from "@/utils/im/imVoteDisplay";
+import { t as translate } from "@/utils/i18n";
+import { objectI18nParams } from "@/utils/i18nParams";
+import { EVENT_TYPE } from "@/constants/event.constants";
+import eventBus from "@/utils/eventBus";
+import { t } from "./chat-view-runtime/chat-text";
+
+const props = defineProps<{ dataId: string; canActivate: () => boolean; preview?: UTSJSONObject | null }>();
+const emit = defineEmits(["openLink"]);
+const view = ref<ImVoteCardView>(new ImVoteCardView());
+const loading = ref(true);
+const failed = ref(false);
+const votedText = computed((): string => translate("Mobile.ImVote.metaVoted", objectI18nParams({ voted: view.value.votedCount }), ""));
+const deadlineText = computed((): string => view.value.deadline > 0
+  ? translate("Mobile.ImVote.metaDeadline", objectI18nParams({ time: imVoteRelativeTime(view.value.deadline, Date.now()) }), "")
+  : t("Mobile.ImVote.noDeadline"));
+let disposed = false;
+let busy = false;
+let generation = 0;
+let pressAt = 0;
+let longPress = false;
+const stamp = getImSessionStamp();
+function pressStart(): void { pressAt = Date.now(); longPress = false; }
+function pressEnd(): void { longPress = pressAt > 0 && Date.now() - pressAt >= 450; pressAt = 0; }
+function openDetail(): void {
+  if (longPress) { longPress = false; return; }
+  if (!props.canActivate() || loading.value || failed.value || view.value.link.length == 0) return;
+  if (props.preview != null) { emit("openLink"); return; }
+  openImCardLink(view.value.link);
+}
+function retry(): void { if (props.canActivate()) void load(); }
+async function load(): Promise<void> {
+  const seq = ++generation;
+  if (props.preview != null) {
+    view.value = parseImVoteCard(props.preview as UTSJSONObject, Date.now());
+    loading.value = false;
+    failed.value = false;
+    return;
+  }
+  if (!validateImVoteId(props.dataId)) { loading.value = false; failed.value = true; return; }
+  try {
+    const res = await apiImVoteDetail(buildImVoteIdBody(props.dataId));
+    if (disposed || seq != generation || stamp != getImSessionStamp()) return;
+    const data = apiResData<any>(res);
+    if (!isApiSuccess(res) || data == null || typeof data != "object" || Array.isArray(data) || (data as UTSJSONObject)["id"] == null) { failed.value = true; return; }
+    view.value = parseImVoteCard(data as UTSJSONObject, Date.now());
+    failed.value = false;
+  } catch (_error) {
+    if (!disposed && seq == generation) failed.value = true;
+  } finally {
+    if (!disposed && seq == generation) loading.value = false;
+  }
+}
+async function cast(no: number): Promise<void> {
+  if (longPress) { longPress = false; return; }
+  if (!props.canActivate()) return;
+  if (busy || loading.value || failed.value || view.value.ended) return;
+  if (view.value.deadline > 0 && view.value.deadline <= Date.now()) { void load(); return; }
+  const choices = imVoteCardSelection(view.value, no);
+  if (choices.length == 0) { uni.showToast({ title: t("Mobile.ImVote.selectOptionFirst"), icon: "none" }); return; }
+  if (props.preview != null) {
+    const next = view.value;
+    next.myVotes = choices;
+    for (let i = 0; i < next.options.length; i++) next.options[i].selected = choices.indexOf(next.options[i].no) >= 0;
+    view.value = next;
+    return;
+  }
+  if (!validateImVoteId(props.dataId)) return;
+  busy = true;
+  try {
+    const res = await apiImVoteSubmit(buildImVoteSubmitBody(props.dataId, choices));
+    if (disposed || stamp != getImSessionStamp()) return;
+    if (!isApiSuccess(res)) {
+      const message = apiResMessage(res);
+      uni.showToast({ title: message.length > 0 ? message : t("Mobile.Common.operationFailed"), icon: "none" });
+    }
+    await load();
+  } catch (_error) {
+    if (!disposed) uni.showToast({ title: t("Mobile.Common.operationFailed"), icon: "none" });
+    await load();
+  } finally { busy = false; }
+}
+function onCustomEvent(raw: any): void {
+  if (props.preview != null || raw == null || typeof raw != "object") return;
+  const event = raw as UTSJSONObject;
+  if (event["eventType"] != "vote_changed") return;
+  const payload = event["payload"];
+  if (payload == null || typeof payload != "object") return;
+  const id = (payload as UTSJSONObject)["voteId"];
+  if (id != null && `${id}` == props.dataId) void load();
+}
+eventBus.on(`${EVENT_TYPE.ImCustomEvent}`, onCustomEvent);
+void load();
+onUnmounted((): void => { disposed = true; generation++; eventBus.off(`${EVENT_TYPE.ImCustomEvent}`, onCustomEvent); });
+</script>
+<style scoped>
+.vote-card { width: 250px; max-width: 100%; padding: 12px; border: 1px solid #e3e9f7; border-radius: 12px; background-color: #ffffff; }
+.vote-badge { align-self: flex-start; padding: 3px 8px; border-radius: 8px; background-color: #eaf1ff; color: #245bdb; font-size: 12px; }
+.vote-head { flex-direction: row; justify-content: space-between; align-items: center; }
+.vote-title-row { margin-top: 8px; flex-direction: row; align-items: center; }
+.vote-title { flex: 1; font-size: 15px; font-weight: 600; color: #1f2329; }
+.vote-detail { margin-left: 6px; color: #245bdb; font-size: 12px; }
+.vote-option { margin-top: 8px; padding: 8px; border-radius: 8px; background-color: #f6f8fc; }
+.vote-option-row { flex-direction: row; align-items: center; }
+.vote-mark { color: #8c96a7; margin-right: 6px; font-size: 14px; }
+.vote-mark--on { color: #245bdb; }
+.vote-label { flex: 1; color: #1f2329; font-size: 13px; }
+.vote-count { color: #777d88; font-size: 12px; }
+.vote-bar { height: 3px; margin-top: 5px; background-color: #e5e9f2; }
+.vote-bar-fill { height: 3px; background-color: #245bdb; }
+.vote-muted { margin-top: 8px; color: #777d88; font-size: 12px; }
+.vote-retry { margin-top: 8px; color: #245bdb; font-size: 12px; }
+</style>

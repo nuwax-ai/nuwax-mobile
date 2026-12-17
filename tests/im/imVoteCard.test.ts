@@ -30,30 +30,32 @@ it("投票详情链接只接收非空 HTTP(S) 地址", () => {
   }
 });
 
-it("真实卡片通过安全入口打开链接，长按、多选和演示模式不会实际跳转", () => {
+it("真实卡片查看详情进入原生投票详情页，长按、非法参数和演示模式不会跳转", () => {
   const source = readFileSync("components/im-message-cards/chat-vote-ref-card.uvue", "utf8");
   const body = source.slice(source.indexOf("function openDetail()"), source.indexOf("function retry()"));
   const code = transformSync(body, { loader: "ts" }).code;
-  const open = vi.fn();
+  const navigate = vi.fn();
   const emit = vi.fn();
-  const props = { preview: null as object | null, canActivate: () => true };
-  const view = { value: { link: "https://example.com/details" } };
-  const api = new Function("props", "view", "openImCardLink", "emit", `
+  const props = { preview: null as object | null, canActivate: () => true, dataId: "123", convId: "456" };
+  const api = new Function("props", "uni", "validateImVoteId", "emit", `
     let longPress = false;
     const loading = { value: false }, failed = { value: false };
     ${code}
     return { openDetail, setLongPress: (value) => { longPress = value; } };
-  `)(props, view, open, emit);
+  `)(props, { navigateTo: navigate }, (id: string) => /^[0-9]+$/.test(id), emit);
   api.openDetail();
-  expect(open).toHaveBeenCalledExactlyOnceWith("https://example.com/details");
+  expect(navigate).toHaveBeenCalledExactlyOnceWith({ url: "/subpackages/pages/im-vote-detail/im-vote-detail?voteId=123&convId=456" });
   api.setLongPress(true);
   api.openDetail();
   props.canActivate = () => false;
   api.openDetail();
-  expect(open).toHaveBeenCalledTimes(1);
   props.canActivate = () => true;
+  props.convId = "bad";
+  api.openDetail();
+  expect(navigate).toHaveBeenCalledTimes(1);
+  props.convId = "456";
   props.preview = {};
   api.openDetail();
   expect(emit).toHaveBeenCalledExactlyOnceWith("openLink");
-  expect(open).toHaveBeenCalledTimes(1);
+  expect(navigate).toHaveBeenCalledTimes(1);
 });

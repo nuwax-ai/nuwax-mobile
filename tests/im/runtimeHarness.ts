@@ -24,6 +24,7 @@ export function utsForPlatform(source: string, platform: string): string {
 export function loadUtsClass(path: string, className: string, scope: Record<string, unknown>, platform?: string) {
   const source = readFileSync(path, "utf8")
     .replace(/^import[\s\S]*?from\s+["'][^"']+["'];\s*$/gm, "")
+    .replace(/^export\s+\{[^}]+\}\s+from\s+["'][^"']+["'];\s*$/gm, "")
     .replace(/^export /gm, "");
   const code = transformSync(platform ? utsForPlatform(source, platform) : source, { loader: "ts" }).code;
   return new Function(...Object.keys(scope), `${code}; return ${className};`)(...Object.values(scope));

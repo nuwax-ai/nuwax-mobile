@@ -31,7 +31,7 @@ it("投票详情链接只接收非空 HTTP(S) 地址", () => {
 });
 
 it("真实卡片通过安全入口打开链接，长按、多选和演示模式不会实际跳转", () => {
-  const source = readFileSync("pages/message/components/chat-vote-ref-card.uvue", "utf8");
+  const source = readFileSync("components/im-message-cards/chat-vote-ref-card.uvue", "utf8");
   const body = source.slice(source.indexOf("function openDetail()"), source.indexOf("function retry()"));
   const code = transformSync(body, { loader: "ts" }).code;
   const open = vi.fn();

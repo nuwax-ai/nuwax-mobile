@@ -17,7 +17,7 @@ it("旧忙闲响应及卸载后的响应不能覆盖更新后的卡片", async (
   const fetchBusy = vi.fn().mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise).mockReturnValueOnce(third.promise);
   const detail = vi.fn().mockResolvedValue({ code: "0000", data: { id: "2", category: "WORK", title: "评审", startTime: 1000, endTime: 2000 } });
   let unmount = () => {};
-  const source = readFileSync("pages/message/components/chat-calendar-ref-card.uvue", "utf8").split('<script setup lang="uts">')[1].split("</script>")[0]
+  const source = readFileSync("components/im-message-cards/chat-calendar-ref-card.uvue", "utf8").split('<script setup lang="uts">')[1].split("</script>")[0]
     .replace(/^import[\s\S]*?from\s+["'][^"']+["'];\s*$/gm, "");
   const code = transformSync(source, { loader: "ts" }).code;
   const scope = {
@@ -56,7 +56,7 @@ it("演示日程展示全天、本人待定、参与人数和冲突文案", asyn
     startTime: tomorrow.getTime(), endTime: tomorrow.getTime() + 3600000, requireConfirmation: true,
     participants: [{ userId: "demo-user", nickName: "本人", replyStatus: "TENTATIVE" },
       ...["A", "B", "C", "D", "E"].map((name, index) => ({ userId: String(index + 1), nickName: name, replyStatus: "ACCEPTED" }))] };
-  const source = readFileSync("pages/message/components/chat-calendar-ref-card.uvue", "utf8").split('<script setup lang="uts">')[1].split("</script>")[0]
+  const source = readFileSync("components/im-message-cards/chat-calendar-ref-card.uvue", "utf8").split('<script setup lang="uts">')[1].split("</script>")[0]
     .replace(/^import[\s\S]*?from\s+["'][^"']+["'];\s*$/gm, "");
   const code = transformSync(source, { loader: "ts" }).code;
   const words: Record<string, string> = {

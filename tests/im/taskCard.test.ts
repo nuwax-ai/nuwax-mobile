@@ -59,3 +59,11 @@ it("运行中的卡片可绕过缓存刷新，读取服务端最新状态", asyn
   expect((await loadImTaskCard(link, true))?.status).toBe("COMPLETE");
   expect((await loadImTaskCard(link))?.status).toBe("COMPLETE");
 });
+
+it("任务状态事件只更新对应任务，并兼容缺省状态", async () => {
+  const { taskStatusFromEvent } = await import("@/utils/im/imTaskCard");
+  expect(taskStatusFromEvent({ eventType: "chat_start", payload: { conversationId: "1696763" } }, "1696763")).toBe("EXECUTING");
+  expect(taskStatusFromEvent({ eventType: "chat_finished", payload: { convId: "1696763", status: "FAILED" } }, "1696763")).toBe("FAILED");
+  expect(taskStatusFromEvent({ eventType: "chat_finished", payload: { conversationId: "999" } }, "1696763")).toBe("");
+  expect(taskStatusFromEvent({ eventType: "vote_changed", payload: { conversationId: "1696763" } }, "1696763")).toBe("");
+});

@@ -34,6 +34,8 @@ export const chatOrder = loadUtsClass("pages/message/components/chat-view-model/
 
 export const chatTimelineImports = {
   ...chatOrder,
+  chatDeleteVersion: () => 0,
+  getCachedChatHasMore: () => null,
   ...loadUtsClass("utils/im/rowWindow.uts", "({ ImRowOffsets, ImRowSlots, ImRowWindow })", {}),
   computed: (read: () => unknown) => ({ get value() { return read(); } }),
   ref: (value: unknown) => ({ value }),

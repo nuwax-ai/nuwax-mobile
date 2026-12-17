@@ -16,7 +16,7 @@ import { mergeAgentStatusItems, parseAgentStatusDetail } from "@/utils/im/imAgen
 import { preserveImPrependAnchor, forceScrollToElement } from "@/utils/im/imPrependAnchor";
 import { createListDiagnosticPerformance } from "@/utils/diagnostics/index";
 import { noteImLocalSeq } from "@/utils/im/imSeqWatermarks";
-import { ChatScrollMemo, getCachedChatRecords, setCachedChatRecords, setCachedChatScroll } from "@/utils/im/imChatCache";
+import { ChatScrollMemo, chatDeleteVersion, getCachedChatHasMore, getCachedChatRecords, setCachedChatRecords, setCachedChatScroll } from "@/utils/im/imChatCache";
 import { getMyUserIdSync } from "@/utils/imNoticeBar";
 import { setChatLocateLoadingVisible, setChatLocateLoadingInline } from "@/utils/chatLocateLoading.uts";
 import { setChatNewMsgTipCount } from "@/utils/chatNewMsgTip.uts";
@@ -1239,9 +1239,10 @@ export class ChatTimeline {
 
   /** 定位直达取页器（fetchJumpWindow 用）：apiImMessages 封装，非成功码/异常 → null。 */
   chatHistoryFetcher(convIdArg: string, beforeSeq: number, limit: number): Promise<UTSJSONObject | null> {
+    const deleteVersion = chatDeleteVersion(convIdArg);
     return new Promise<UTSJSONObject | null>((resolve) => {
       apiImMessages(convIdArg, beforeSeq, limit).then((res): void => {
-        if (apiResCode(res) != SUCCESS_CODE) {
+        if (deleteVersion != chatDeleteVersion(convIdArg) || !this.view.session.isChatCurrent() || apiResCode(res) != SUCCESS_CODE) {
           resolve(null);
           return;
         }
@@ -1314,8 +1315,10 @@ export class ChatTimeline {
       // The server pages raw records before applying per-user deletion filters.
       // An empty visible page can still have a strictly older continuation.
       while (true) {
+        const deleteVersion = chatDeleteVersion(convId);
         res = await apiImMessages(convId, cursor, this.MSG_PAGE_SIZE);
         if (generation != this.historyGaps.generation || !this.view.session.isChatCurrent() || this.view.session.convId.value != convId) return;
+        if (deleteVersion != chatDeleteVersion(convId)) continue;
         if (beforeSeq > 0 && this.messages.value.length > 0 && this.historyGaps.oldestSeq() != beforeSeq) return;
         if (apiResCode(res) != SUCCESS_CODE) break;
         const page = apiResData<UTSJSONObject>(res) as UTSJSONObject | null;
@@ -1367,7 +1370,7 @@ export class ChatTimeline {
         }
         // 首屏（beforeSeq<=0）成功后写消息缓存：下次进页先渲染再静默同步
         if (beforeSeq <= 0 && records.length > 0) {
-          setCachedChatRecords(this.view.session.convId.value, records);
+          setCachedChatRecords(this.view.session.convId.value, records, readBool(dataObj, "hasMore"));
         }
       }
     }
@@ -1932,14 +1935,50 @@ export class ChatTimeline {
    */
   private latestSyncLoading = false;
 
+  /** 最新页只对其覆盖的序号区间权威；仅移除请求发出前已有且仍是同一对象的确认行。 */
+  private reconcileLatestPage(snapshot: ImMsgRow[], records: UTSJSONObject[], hasMore: boolean): void {
+    const ids = new Set<string>();
+    let oldest = 0;
+    for (let i = 0; i < records.length; i++) {
+      const record = records[i];
+      if (record == null || readString(record, "convId") != this.view.session.convId.value) return;
+      const id = readString(record, "msgId");
+      const seq = readNumber(record, "seq", 0);
+      if (id.length == 0 || seq <= 0) return;
+      ids.add(id);
+      if (seq > 0 && (oldest == 0 || seq < oldest)) oldest = seq;
+    }
+    // 空页仍有更多时不知覆盖范围；不能推断任何行已删除。
+    if (hasMore && oldest == 0) return;
+    const rows = this.messages.value;
+    for (let i = snapshot.length - 1; i >= 0; i--) {
+      const row = snapshot[i];
+      if (row.local || row.status != 1 || row.seq <= 0 || ids.has(row.msgId)) continue;
+      if (hasMore && row.seq < oldest) continue;
+      const index = rows.indexOf(row);
+      if (index < 0) continue;
+      this.historyCache.forgetRecord(row.msgId);
+      this.historyGaps.deleting(index);
+      rows.splice(index, 1);
+    }
+  }
+
   async silentSyncLatest(): Promise<void> {
     if (!this.view.session.isChatCurrent() || this.latestSyncLoading || this.view.session.convId.value.length == 0) {
       return;
     }
     this.latestSyncLoading = true;
+    const convId = this.view.session.convId.value;
     try {
-      const res = await apiImMessages(this.view.session.convId.value, 0, this.MSG_PAGE_SIZE);
-      if (!this.view.session.isChatCurrent()) return;
+      let res: RequestResponse<any>;
+      let snapshot: ImMsgRow[] = [];
+      while (true) {
+        const deleteVersion = chatDeleteVersion(convId);
+        snapshot = this.messages.value.slice();
+        res = await apiImMessages(convId, 0, this.MSG_PAGE_SIZE);
+        if (!this.view.session.isChatCurrent() || this.view.session.convId.value != convId) return;
+        if (deleteVersion == chatDeleteVersion(convId)) break;
+      }
       if (apiResCode(res) != SUCCESS_CODE) {
         return;
       }
@@ -1953,9 +1992,9 @@ export class ChatTimeline {
         return;
       }
       const records = recordsRaw as UTSJSONObject[];
-      if (records.length > 0) {
-        setCachedChatRecords(this.view.session.convId.value, records);
-      }
+      this.reconcileLatestPage(snapshot, records, readBool(dataObj, "hasMore"));
+      // 空结果同样是服务端快照，不能让旧的首屏缓存跨重进继续存在。
+      setCachedChatRecords(convId, records, readBool(dataObj, "hasMore"));
       this.historyGaps.trackPage(records);
       this.mergeSyncedMessages(records);
       this.view.realtime.scheduleReadRefresh();
@@ -2099,7 +2138,8 @@ export class ChatTimeline {
       this.view.delivery.chatOutbox.restoreFailedRows(this.view.session.members.value);
       // 进页基线：缓存窗口里的消息都不算「离开期间来的新消息」（同步补来的另行推导）
       this.resetNewMsgTipForEntry();
-      this.hasMore.value = cached.length >= this.MSG_PAGE_SIZE;
+      const cachedHasMore = getCachedChatHasMore(this.view.session.convId.value);
+      this.hasMore.value = cachedHasMore != null ? cachedHasMore : true;
       this.historyDiagnostics.timedDataReady("cache", this.messages.value.length, dataStartedAt, dataReceivedAt, this.messages.value.length);
       // 重新进入会话始终展示最新消息，不恢复上次阅读的历史位置。
       // 未读定位模式：不滚底（保持遮蔽，定位交给 onLoad 的 locateFirstUnread）。

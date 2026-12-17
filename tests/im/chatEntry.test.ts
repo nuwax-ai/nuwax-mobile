@@ -3,7 +3,7 @@ import { expect, it, vi } from 'vitest';
 import { chatTimelineImports, loadUtsClass } from './runtimeHarness';
 import { applyChatRichText } from '../../pages/message/components/chat-view-model/message-rich-text.uts';
 
-function fixture(cached: unknown[] | null) {
+function fixture(cached: unknown[] | null, cachedHasMore: boolean | null = null) {
   const bottom = vi.fn();
   const history = vi.fn(async () => {});
   let finish: () => void = () => {};
@@ -11,6 +11,7 @@ function fixture(cached: unknown[] | null) {
   const Timeline = loadUtsClass('pages/message/components/chat-view-runtime/chat-timeline.uts', 'ChatTimeline', {
     ...chatTimelineImports,
     getCachedChatRecords: () => cached,
+    getCachedChatHasMore: () => cachedHasMore,
     createListDiagnosticPerformance: () => ({ startData: () => 0, timedDataReady: vi.fn() }),
     setChatNewMsgTipCount: vi.fn(),
   }, 'APP-ANDROID');
@@ -26,7 +27,7 @@ function fixture(cached: unknown[] | null) {
   timeline.silentSyncLatest = sync;
   return {
     initHistory: () => timeline.initHistory(), userTookOver: () => { timeline.entryFollowLatest = false; },
-    bottom, history, finish: () => finish(),
+    bottom, history, finish: () => finish(), timeline,
   };
 }
 it('opens cached chats at the latest message, then follows fresh sync', async () => {
@@ -36,6 +37,12 @@ it('opens cached chats at the latest message, then follows fresh sync', async ()
   expect(f.history).not.toHaveBeenCalled();
   f.finish(); await Promise.resolve();
   expect(f.bottom).toHaveBeenCalledTimes(2);
+});
+it.each([true, false, null])('restores cached pagination metadata: %s', async hasMore => {
+  const f = fixture([{msgId:'cached'}], hasMore);
+  await f.initHistory();
+  expect(f.timeline.hasMore.value).toBe(hasMore ?? true);
+  f.finish();
 });
 it('stops a pending sync jump after the user starts reading history, but still allows an explicit jump', async () => {
   vi.useFakeTimers();

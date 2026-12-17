@@ -24,3 +24,13 @@ it("群聊与私聊通过共同解码入口读取投票引用，异常引用保�
   expect(bad.dataCard).toBeNull();
   expect(bad.digest).toBe("[投票]");
 });
+
+it("发送投票保留 int64 精度和安全转义，拒绝错误标识", async () => {
+  const { buildImVoteRefEnvelope } = await import("@/utils/im/imDataCardRef");
+  const payload = buildImVoteRefEnvelope("1931463741537304579", "1931463741537304580", 'client"1', "device");
+  expect(payload).toContain('"convId":1931463741537304579');
+  expect(payload).toContain('"dataId":"1931463741537304580"');
+  expect(JSON.parse(payload!).clientMsgId).toBe('client"1');
+  expect(buildImVoteRefEnvelope("1,\"msgType\":\"text\"", "1", "c", "d")).toBeNull();
+  expect(buildImVoteRefEnvelope("1", "9223372036854775808", "c", "d")).toBeNull();
+});

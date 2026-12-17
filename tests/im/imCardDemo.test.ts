@@ -3,6 +3,7 @@ vi.mock("@/utils/im/imRepoDocPreview", () => ({ ImRepoDocLink: class { raw = "";
 vi.mock("@/utils/im/chatStagedMedia", () => ({ ChatStagedMedia: class {} }));
 vi.mock("@/utils/im/imAgentStatus", () => ({ ImAgentStatusItem: class {} }));
 vi.mock("@/servers/useRequest", () => ({ default: vi.fn() }));
+vi.mock("@/utils/im/currentUserId", () => ({ resolveMyUserId: () => "", ensureMyUserIdReady: async () => "" }));
 import { imCardDemoTasks, imCardDemoDoc, imCardDemoItems, imCardDemoTodo } from "@/subpackages/pages/im-cards-demo/im-cards-demo-data.uts";
 import { cardActionClickable, visibleImCardActions } from "@/utils/im/imMessageCard.uts";
 

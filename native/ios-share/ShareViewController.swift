@@ -1,22 +1,49 @@
 import UIKit
 import UniformTypeIdentifiers
+import ObjectiveC
+import ImageIO
 
 /// Share Extension 入口：解析系统分享的文本 / 链接 / 图片 / 视频 / 文件，写入 App Group 收件箱。
 ///
-/// 方案 A（App Store 合规基线）：不尝试直接打开主 App；保存成功后提示用户打开女娲伙伴，
-/// 主 App 在 onShow / 登录后读取 App Group 并直接进入 im-forward 选人页。
+/// 交互对齐飞书分享扩展：顶部展示分享内容预览卡片，底部提供「发送给伙伴或群」动作。
+/// 点击发送后写入 App Group，并通过 nuwax://share-forward?id=<shareId> 尽力拉起主 App；
+/// 主 App 读取指定分享并直接进入 im-forward 选人页。无法唤起时回落到手动打开提示，内容不丢失。
 final class ShareViewController: UIViewController {
+  private typealias OpenURLIMP = @convention(c) (AnyObject, Selector, URL, NSDictionary?, AnyObject?) -> Void
+  private typealias SharedAppIMP = @convention(c) (AnyClass, Selector) -> Unmanaged<AnyObject>?
+
+  private struct LinkPreviewData {
+    var title = ""
+    var desc = ""
+    var siteName = ""
+    var imageUrl = ""
+  }
+
   private var shareDir: URL?
   private var items: [ShareItem] = []
   private var totalBytes: Int64 = 0
   private var saved = false
+  private var saving = false
+  private var openAttempt = 0
+  private var metadataTask: URLSessionDataTask?
+  private var imageTask: URLSessionDataTask?
 
-  private let titleLabel = UILabel()
-  private let summaryLabel = UILabel()
-  private let statusLabel = UILabel()
-  private let saveButton = UIButton(type: .system)
+  private let headerView = UIView()
   private let cancelButton = UIButton(type: .system)
+  private let scrollView = UIScrollView()
+  private let contentStack = UIStackView()
+  private let titleLabel = UILabel()
+  private let previewCard = UIView()
+  private let previewRow = UIStackView()
+  private let coverView = UIImageView()
+  private let previewTextStack = UIStackView()
+  private let previewTitleLabel = UILabel()
+  private let previewDescLabel = UILabel()
+  private let previewSourceLabel = UILabel()
   private let spinner = UIActivityIndicatorView(style: .medium)
+  private let statusLabel = UILabel()
+  private let sendButton = UIButton(type: .system)
+  private let doneButton = UIButton(type: .system)
 
   override func viewDidLoad() {
     super.viewDidLoad()
@@ -26,6 +53,8 @@ final class ShareViewController: UIViewController {
 
   override func viewWillDisappear(_ animated: Bool) {
     super.viewWillDisappear(animated)
+    metadataTask?.cancel()
+    imageTask?.cancel()
     if !saved {
       ShareInboxWriter.remove(shareDir)
       shareDir = nil
@@ -34,53 +63,166 @@ final class ShareViewController: UIViewController {
 
   private func setupUI() {
     view.backgroundColor = .systemBackground
-    titleLabel.text = "女娲伙伴"
-    titleLabel.font = .boldSystemFont(ofSize: 20)
-    titleLabel.textAlignment = .center
 
-    summaryLabel.text = "正在读取分享内容…"
-    summaryLabel.font = .systemFont(ofSize: 15)
-    summaryLabel.numberOfLines = 0
-    summaryLabel.textAlignment = .center
-    summaryLabel.textColor = .label
-
-    statusLabel.font = .systemFont(ofSize: 14)
-    statusLabel.numberOfLines = 0
-    statusLabel.textAlignment = .center
-    statusLabel.textColor = .secondaryLabel
-
-    saveButton.setTitle("保存到女娲伙伴", for: .normal)
-    saveButton.titleLabel?.font = .systemFont(ofSize: 17, weight: .semibold)
-    saveButton.backgroundColor = UIColor(red: 0.32, green: 0.28, blue: 1.0, alpha: 1.0)
-    saveButton.setTitleColor(.white, for: .normal)
-    saveButton.layer.cornerRadius = 12
-    saveButton.heightAnchor.constraint(equalToConstant: 48).isActive = true
-    saveButton.isEnabled = false
-    saveButton.addTarget(self, action: #selector(onSave), for: .touchUpInside)
+    headerView.translatesAutoresizingMaskIntoConstraints = false
+    view.addSubview(headerView)
 
     cancelButton.setTitle("取消", for: .normal)
     cancelButton.titleLabel?.font = .systemFont(ofSize: 16)
     cancelButton.setTitleColor(.secondaryLabel, for: .normal)
     cancelButton.addTarget(self, action: #selector(onCancel), for: .touchUpInside)
+    cancelButton.translatesAutoresizingMaskIntoConstraints = false
+    headerView.addSubview(cancelButton)
+
+    titleLabel.text = "女娲伙伴"
+    titleLabel.font = .boldSystemFont(ofSize: 20)
+    titleLabel.textAlignment = .center
+    titleLabel.textColor = .label
+    titleLabel.translatesAutoresizingMaskIntoConstraints = false
+    headerView.addSubview(titleLabel)
+
+    NSLayoutConstraint.activate([
+      headerView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 4),
+      headerView.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
+      headerView.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -16),
+      headerView.heightAnchor.constraint(equalToConstant: 40),
+      cancelButton.leadingAnchor.constraint(equalTo: headerView.leadingAnchor),
+      cancelButton.centerYAnchor.constraint(equalTo: headerView.centerYAnchor),
+      cancelButton.heightAnchor.constraint(equalToConstant: 40),
+      titleLabel.centerXAnchor.constraint(equalTo: headerView.centerXAnchor),
+      titleLabel.centerYAnchor.constraint(equalTo: headerView.centerYAnchor),
+      titleLabel.leadingAnchor.constraint(greaterThanOrEqualTo: cancelButton.trailingAnchor, constant: 8)
+    ])
+
+    scrollView.alwaysBounceVertical = true
+    scrollView.translatesAutoresizingMaskIntoConstraints = false
+    view.addSubview(scrollView)
+
+    contentStack.axis = .vertical
+    contentStack.spacing = 14
+    contentStack.alignment = .fill
+    contentStack.translatesAutoresizingMaskIntoConstraints = false
+    scrollView.addSubview(contentStack)
+
+    NSLayoutConstraint.activate([
+      scrollView.topAnchor.constraint(equalTo: headerView.bottomAnchor, constant: 4),
+      scrollView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+      scrollView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+      scrollView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+      contentStack.topAnchor.constraint(equalTo: scrollView.contentLayoutGuide.topAnchor, constant: 8),
+      contentStack.leadingAnchor.constraint(equalTo: scrollView.frameLayoutGuide.leadingAnchor, constant: 20),
+      contentStack.trailingAnchor.constraint(equalTo: scrollView.frameLayoutGuide.trailingAnchor, constant: -20),
+      contentStack.bottomAnchor.constraint(equalTo: scrollView.contentLayoutGuide.bottomAnchor, constant: -20)
+    ])
+
+    previewCard.backgroundColor = .secondarySystemBackground
+    previewCard.layer.cornerRadius = 16
+
+    previewRow.axis = .horizontal
+    previewRow.alignment = .top
+    previewRow.spacing = 12
+    previewRow.translatesAutoresizingMaskIntoConstraints = false
+    previewCard.addSubview(previewRow)
+
+    coverView.backgroundColor = .tertiarySystemFill
+    coverView.layer.cornerRadius = 10
+    coverView.clipsToBounds = true
+    coverView.contentMode = .center
+    coverView.tintColor = .secondaryLabel
+    coverView.translatesAutoresizingMaskIntoConstraints = false
+    NSLayoutConstraint.activate([
+      coverView.widthAnchor.constraint(equalToConstant: 72),
+      coverView.heightAnchor.constraint(equalToConstant: 72)
+    ])
+
+    previewTitleLabel.font = .systemFont(ofSize: 16, weight: .semibold)
+    previewTitleLabel.numberOfLines = 2
+    previewTitleLabel.textColor = .label
+
+    previewDescLabel.font = .systemFont(ofSize: 13)
+    previewDescLabel.numberOfLines = 3
+    previewDescLabel.textColor = .secondaryLabel
+
+    previewSourceLabel.font = .systemFont(ofSize: 12)
+    previewSourceLabel.numberOfLines = 1
+    previewSourceLabel.textColor = .tertiaryLabel
+
+    previewTextStack.axis = .vertical
+    previewTextStack.spacing = 5
+    previewTextStack.alignment = .fill
+    [previewTitleLabel, previewDescLabel, previewSourceLabel].forEach { previewTextStack.addArrangedSubview($0) }
+    previewRow.addArrangedSubview(coverView)
+    previewRow.addArrangedSubview(previewTextStack)
+
+    NSLayoutConstraint.activate([
+      previewRow.topAnchor.constraint(equalTo: previewCard.topAnchor, constant: 14),
+      previewRow.leadingAnchor.constraint(equalTo: previewCard.leadingAnchor, constant: 14),
+      previewRow.trailingAnchor.constraint(equalTo: previewCard.trailingAnchor, constant: -14),
+      previewRow.bottomAnchor.constraint(equalTo: previewCard.bottomAnchor, constant: -14)
+    ])
+
+    previewTitleLabel.text = "正在读取分享内容…"
+    previewDescLabel.text = ""
 
     spinner.hidesWhenStopped = true
     spinner.startAnimating()
 
-    let stack = UIStackView(arrangedSubviews: [titleLabel, spinner, summaryLabel, statusLabel, saveButton, cancelButton])
-    stack.axis = .vertical
-    stack.spacing = 16
-    stack.alignment = .fill
-    stack.translatesAutoresizingMaskIntoConstraints = false
-    view.addSubview(stack)
-    NSLayoutConstraint.activate([
-      stack.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 24),
-      stack.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -24),
-      stack.centerYAnchor.constraint(equalTo: view.centerYAnchor)
-    ])
+    statusLabel.font = .systemFont(ofSize: 13)
+    statusLabel.numberOfLines = 0
+    statusLabel.textAlignment = .center
+    statusLabel.textColor = .secondaryLabel
+    statusLabel.isHidden = true
+
+    configureActionButton(sendButton, title: "发送给伙伴或群", icon: "person.2.fill", primary: true)
+    sendButton.addTarget(self, action: #selector(onSendToConversation), for: .touchUpInside)
+
+    doneButton.setTitle("完成", for: .normal)
+    doneButton.titleLabel?.font = .systemFont(ofSize: 16)
+    doneButton.setTitleColor(.secondaryLabel, for: .normal)
+    doneButton.isHidden = true
+    doneButton.addTarget(self, action: #selector(onDone), for: .touchUpInside)
+
+    setActionsEnabled(false)
+    [previewCard, spinner, statusLabel, sendButton, doneButton].forEach {
+      contentStack.addArrangedSubview($0)
+    }
   }
 
-  @objc private func onSave() {
-    guard !saved, let dir = shareDir, !items.isEmpty else { return }
+  private func configureActionButton(_ button: UIButton, title: String, icon: String, primary: Bool) {
+    var config = UIButton.Configuration.filled()
+    config.title = title
+    config.image = UIImage(systemName: icon)
+    config.imagePadding = 10
+    config.imagePlacement = .leading
+    config.baseForegroundColor = primary ? .white : .label
+    config.baseBackgroundColor = primary
+      ? UIColor(red: 0.32, green: 0.28, blue: 1.0, alpha: 1.0)
+      : .secondarySystemBackground
+    config.background.cornerRadius = 14
+    config.contentInsets = NSDirectionalEdgeInsets(top: 14, leading: 16, bottom: 14, trailing: 16)
+    config.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
+      var outgoing = incoming
+      outgoing.font = .systemFont(ofSize: 16, weight: primary ? .semibold : .medium)
+      return outgoing
+    }
+    button.configuration = config
+    button.contentHorizontalAlignment = .leading
+    button.heightAnchor.constraint(equalToConstant: 52).isActive = true
+  }
+
+  private func setActionsEnabled(_ enabled: Bool) {
+    sendButton.isEnabled = enabled
+    sendButton.alpha = enabled ? 1.0 : 0.5
+  }
+
+  private func currentShareId() -> String {
+    return shareDir?.lastPathComponent ?? ""
+  }
+
+  @discardableResult
+  private func writeManifestIfNeeded() -> Bool {
+    guard let dir = shareDir, !items.isEmpty else { return false }
+    if saved { return true }
     do {
       let manifest = ShareManifest(
         schemaVersion: ShareInboxWriter.schemaVersion,
@@ -90,17 +232,106 @@ final class ShareViewController: UIViewController {
       )
       try ShareInboxWriter.writeManifest(manifest, to: dir)
       saved = true
-      saveButton.isHidden = true
-      cancelButton.setTitle("完成", for: .normal)
-      summaryLabel.text = "已保存到女娲伙伴"
-      statusLabel.text = "请打开女娲伙伴，选择接收人并发送。"
-      spinner.stopAnimating()
+      return true
     } catch {
       statusLabel.text = "保存失败，请重试"
+      return false
     }
   }
 
+  @objc private func onSendToConversation() {
+    guard !saving, let dir = shareDir, !items.isEmpty else { return }
+    guard writeManifestIfNeeded() else { return }
+    saving = true
+    setActionsEnabled(false)
+    statusLabel.isHidden = false
+    statusLabel.text = "正在打开女娲伙伴…"
+
+    // 与 Chrome / 飞书扩展一致的顺序：先 openURL，再立刻 completeRequest。
+    // 不在扩展里等待 openURL completion 回调，也不延迟关闭，避免系统直接回到来源 App。
+    if openHostApp(shareId: dir.lastPathComponent) {
+      finishRequest()
+    } else {
+      showOpenFallback()
+    }
+  }
+
+  private func showOpenFallback(_ message: String = "内容已准备好\n请打开女娲伙伴完成发送") {
+    saving = false
+    sendButton.isHidden = true
+    doneButton.isHidden = false
+    statusLabel.isHidden = false
+    statusLabel.text = message
+  }
+
+  /// 通过 responder chain 找到 UIApplication 后调用现代 openURL:options:completionHandler:。
+  /// 只接受 UIApplication 实例，避免误调 responder chain 上其他响应对象导致“看似成功但未切 App”。
+  private func openHostApp(shareId: String) -> Bool {
+    let encoded = shareId.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? shareId
+    guard let url = URL(string: "nuwax://share-forward?id=\(encoded)") else { return false }
+    let selector = NSSelectorFromString("openURL:options:completionHandler:")
+    var responder: UIResponder? = self
+    while let current = responder {
+      let className = NSStringFromClass(object_getClass(current) ?? type(of: current))
+      if current.responds(to: selector) {
+        NSLog("[NuwaxShare] responder %@ responds to openURL", className)
+        if isApplicationObject(current) {
+          if invokeOpenURL(current, selector: selector, url: url) {
+            NSLog("[NuwaxShare] opened host via responder %@", className)
+            return true
+          }
+        }
+      }
+      responder = current.next
+    }
+    // 兜底：部分系统版本 responder chain 不含 UIApplication，动态取 sharedApplication。
+    if let appClass = NSClassFromString("UIApplication"),
+       let sharedMethod = class_getClassMethod(appClass, NSSelectorFromString("sharedApplication")) {
+      let sharedImp = unsafeBitCast(method_getImplementation(sharedMethod), to: SharedAppIMP.self)
+      if let shared = sharedImp(appClass, NSSelectorFromString("sharedApplication"))?.takeUnretainedValue(),
+         isApplicationObject(shared),
+         invokeOpenURL(shared, selector: selector, url: url) {
+        NSLog("[NuwaxShare] opened host via sharedApplication")
+        return true
+      }
+    }
+    NSLog("[NuwaxShare] no UIApplication openURL target found")
+    return false
+  }
+
+  private func isApplicationObject(_ object: AnyObject) -> Bool {
+    var cls: AnyClass? = object_getClass(object)
+    while let current = cls {
+      if NSStringFromClass(current) == "UIApplication" {
+        return true
+      }
+      cls = class_getSuperclass(current)
+    }
+    return false
+  }
+
+  private func invokeOpenURL(_ target: AnyObject, selector: Selector, url: URL) -> Bool {
+    guard let cls = object_getClass(target),
+          let method = class_getInstanceMethod(cls, selector) else {
+      return false
+    }
+    let implementation = unsafeBitCast(method_getImplementation(method), to: OpenURLIMP.self)
+    NSLog("[NuwaxShare] invoke openURL %@", url.absoluteString)
+    implementation(target, selector, url, NSDictionary(), nil)
+    return true
+  }
+
   @objc private func onCancel() {
+    metadataTask?.cancel()
+    imageTask?.cancel()
+    if !saved {
+      ShareInboxWriter.remove(shareDir)
+      shareDir = nil
+    }
+    finishRequest()
+  }
+
+  @objc private func onDone() {
     if saved {
       finishRequest()
     } else {
@@ -157,14 +388,9 @@ final class ShareViewController: UIViewController {
         return
       }
       spinner.stopAnimating()
-      let attachmentCount = items.filter { $0.kind != "text" && $0.kind != "url" }.count
-      if attachmentCount > 0 {
-        summaryLabel.text = "已选择 \(items.count) 项内容（\(attachmentCount) 个附件）"
-      } else {
-        summaryLabel.text = "已选择 \(items.count) 项内容"
-      }
-      statusLabel.text = "保存后打开女娲伙伴即可选择接收人"
-      saveButton.isEnabled = true
+      setActionsEnabled(true)
+      statusLabel.isHidden = true
+      renderPreview()
     } catch {
       showError("读取分享内容失败")
     }
@@ -172,10 +398,239 @@ final class ShareViewController: UIViewController {
 
   private func showError(_ message: String) {
     spinner.stopAnimating()
-    summaryLabel.text = message
-    statusLabel.text = "请返回重试"
-    saveButton.isHidden = true
-    cancelButton.setTitle("完成", for: .normal)
+    previewTitleLabel.text = message
+    previewDescLabel.text = "请返回重试"
+    previewSourceLabel.text = ""
+    statusLabel.text = ""
+    sendButton.isHidden = true
+    doneButton.isHidden = false
+  }
+
+  // MARK: - 分享内容预览
+
+  private func renderPreview() {
+    guard let primary = items.first else { return }
+    let count = items.count
+    let countSuffix = count > 1 ? " · 共 \(count) 项内容" : ""
+
+    if primary.kind == "url", let rawUrl = primary.url, !rawUrl.isEmpty {
+      let host = ShareViewController.siteName(of: rawUrl)
+      let initialTitle = (primary.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+      let fallbackTitle = initialTitle.isEmpty ? host : initialTitle
+      previewRow.isHidden = false
+      previewTitleLabel.text = fallbackTitle
+      previewDescLabel.text = rawUrl
+      previewSourceLabel.text = host + countSuffix
+      setCover(symbol: "link")
+
+      loadLinkPreview(rawUrl) { [weak self] data in
+        guard let self, !self.saved else { return }
+        DispatchQueue.main.async {
+          let title = data.title.isEmpty ? fallbackTitle : data.title
+          let site = data.siteName.isEmpty ? host : data.siteName
+          self.previewTitleLabel.text = title
+          self.previewDescLabel.text = data.desc.isEmpty ? rawUrl : data.desc
+          self.previewSourceLabel.text = site + countSuffix
+          if !data.imageUrl.isEmpty {
+            self.loadPreviewImage(data.imageUrl)
+          }
+        }
+      }
+      return
+    }
+
+    if primary.kind == "image" {
+      previewRow.isHidden = false
+      previewTitleLabel.text = primary.fileName ?? "图片"
+      previewDescLabel.text = ShareViewController.formatBytes(primary.size ?? 0)
+      previewSourceLabel.text = "图片" + countSuffix
+      setCover(symbol: "photo")
+      if let rel = primary.localPath, let dir = shareDir {
+        let fileURL = dir.appendingPathComponent(rel)
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+          let data = try? Data(contentsOf: fileURL)
+          let image = data.flatMap { self?.downsample($0, maxPixelSize: 320) }
+          DispatchQueue.main.async {
+            if let image { self?.setCover(image: image) }
+          }
+        }
+      }
+      return
+    }
+
+    if primary.kind == "video" || primary.kind == "audio" || primary.kind == "file" {
+      previewRow.isHidden = false
+      let name = primary.fileName ?? "分享文件"
+      previewTitleLabel.text = name
+      let sizeText = ShareViewController.formatBytes(primary.size ?? 0)
+      let mime = (primary.mime ?? "").isEmpty ? "" : " · \(primary.mime ?? "")"
+      previewDescLabel.text = sizeText + mime
+      let kindLabel = primary.kind == "video" ? "视频" : (primary.kind == "audio" ? "音频" : "文件")
+      previewSourceLabel.text = kindLabel + countSuffix
+      let symbol = primary.kind == "video" ? "play.rectangle" : (primary.kind == "audio" ? "music.note" : "doc.fill")
+      setCover(symbol: symbol)
+      return
+    }
+
+    // 纯文本分享：不展示封面，直接显示文本摘要。
+    previewRow.isHidden = false
+    coverView.isHidden = true
+    let text = (primary.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    previewTitleLabel.text = "文本内容"
+    previewDescLabel.numberOfLines = 5
+    previewDescLabel.text = String(text.prefix(400))
+    previewSourceLabel.text = "共 \(text.count) 字" + countSuffix
+  }
+
+  private func setCover(symbol: String) {
+    coverView.isHidden = false
+    coverView.contentMode = .center
+    coverView.image = UIImage(systemName: symbol)
+    coverView.tintColor = .secondaryLabel
+    coverView.backgroundColor = .tertiarySystemFill
+  }
+
+  private func setCover(image: UIImage) {
+    coverView.isHidden = false
+    coverView.contentMode = .scaleAspectFill
+    coverView.image = image
+    coverView.tintColor = nil
+    coverView.backgroundColor = .tertiarySystemFill
+  }
+
+  private func loadPreviewImage(_ urlString: String) {
+    guard let url = URL(string: urlString) else { return }
+    imageTask?.cancel()
+    var request = URLRequest(url: url, cachePolicy: .returnCacheDataElseLoad, timeoutInterval: 5)
+    request.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 Safari/604.1", forHTTPHeaderField: "User-Agent")
+    imageTask = URLSession.shared.dataTask(with: request) { [weak self] data, _, _ in
+      guard let data, let image = self?.downsample(data, maxPixelSize: 320) else { return }
+      DispatchQueue.main.async {
+        guard let self, !self.saved else { return }
+        self.setCover(image: image)
+      }
+    }
+    imageTask?.resume()
+  }
+
+  private func loadLinkPreview(_ urlString: String, completion: @escaping (LinkPreviewData) -> Void) {
+    guard let url = URL(string: urlString) else {
+      completion(LinkPreviewData())
+      return
+    }
+    metadataTask?.cancel()
+    var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 4)
+    request.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 Safari/604.1", forHTTPHeaderField: "User-Agent")
+    request.setValue("text/html,application/xhtml+xml", forHTTPHeaderField: "Accept")
+    metadataTask = URLSession.shared.dataTask(with: request) { data, response, error in
+      guard error == nil, let data, data.count <= 1_500_000 else {
+        completion(LinkPreviewData())
+        return
+      }
+      let html = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) ?? ""
+      let preview = ShareViewController.parseLinkPreview(html: html, baseUrl: url)
+      completion(preview)
+    }
+    metadataTask?.resume()
+  }
+
+  private static func parseLinkPreview(html: String, baseUrl: URL) -> LinkPreviewData {
+    var data = LinkPreviewData()
+    let titleTag = firstMatch(in: html, pattern: "<title[^>]*>([\\s\\S]*?)</title>")
+    data.title = decodeHtml(firstMatch(in: html, pattern: "<meta\\b[^>]*>", metaKeys: ["og:title", "twitter:title"]))
+    if data.title.isEmpty { data.title = decodeHtml(titleTag).trimmingCharacters(in: .whitespacesAndNewlines) }
+    data.desc = decodeHtml(firstMatch(in: html, pattern: "<meta\\b[^>]*>", metaKeys: ["og:description", "twitter:description", "description"]))
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+    data.siteName = decodeHtml(firstMatch(in: html, pattern: "<meta\\b[^>]*>", metaKeys: ["og:site_name"]))
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+    var image = decodeHtml(firstMatch(in: html, pattern: "<meta\\b[^>]*>", metaKeys: ["og:image", "og:image:url", "twitter:image"]))
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+    if !image.isEmpty {
+      if let resolved = URL(string: image, relativeTo: baseUrl)?.absoluteURL {
+        image = resolved.absoluteString
+      }
+    }
+    data.imageUrl = image
+    return data
+  }
+
+  private static func firstMatch(in html: String, pattern: String) -> String {
+    guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return "" }
+    let ns = html as NSString
+    let range = NSRange(location: 0, length: ns.length)
+    guard let match = regex.firstMatch(in: html, options: [], range: range), match.numberOfRanges > 1 else { return "" }
+    return ns.substring(with: match.range(at: 1))
+  }
+
+  private static func firstMatch(in html: String, pattern: String, metaKeys: [String]) -> String {
+    guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return "" }
+    let ns = html as NSString
+    let range = NSRange(location: 0, length: ns.length)
+    let matches = regex.matches(in: html, options: [], range: range)
+    for result in matches {
+      let tag = ns.substring(with: result.range)
+      let attrs = metaAttributes(tag)
+      let key = (attrs["property"] ?? attrs["name"] ?? attrs["itemprop"] ?? "").lowercased()
+      if metaKeys.contains(key), let content = attrs["content"], !content.isEmpty {
+        return content
+      }
+    }
+    return ""
+  }
+
+  private static func metaAttributes(_ tag: String) -> [String: String] {
+    var result: [String: String] = [:]
+    guard let regex = try? NSRegularExpression(pattern: "([a-zA-Z:_-]+)\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)')", options: []) else {
+      return result
+    }
+    let ns = tag as NSString
+    let matches = regex.matches(in: tag, options: [], range: NSRange(location: 0, length: ns.length))
+    for match in matches {
+      let key = ns.substring(with: match.range(at: 1)).lowercased()
+      let valueRange = match.range(at: 2).location != NSNotFound ? match.range(at: 2) : match.range(at: 3)
+      if valueRange.location != NSNotFound {
+        result[key] = ns.substring(with: valueRange)
+      }
+    }
+    return result
+  }
+
+  private static func decodeHtml(_ text: String) -> String {
+    guard !text.isEmpty else { return "" }
+    var value = text
+    let replacements: [(String, String)] = [
+      ("&amp;", "&"), ("&lt;", "<"), ("&gt;", ">"), ("&quot;", "\""), ("&#39;", "'"), ("&apos;", "'"), ("&nbsp;", " ")
+    ]
+    for (from, to) in replacements {
+      value = value.replacingOccurrences(of: from, with: to, options: .caseInsensitive)
+    }
+    return value
+  }
+
+  private static func siteName(of urlString: String) -> String {
+    guard let host = URL(string: urlString)?.host?.lowercased(), !host.isEmpty else { return "" }
+    return host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
+  }
+
+  private static func formatBytes(_ bytes: Int64) -> String {
+    if bytes <= 0 { return "" }
+    if bytes < 1024 { return "\(bytes) B" }
+    if bytes < 1024 * 1024 { return String(format: "%.1f KB", Double(bytes) / 1024.0) }
+    return String(format: "%.1f MB", Double(bytes) / 1024.0 / 1024.0)
+  }
+
+  private func downsample(_ data: Data, maxPixelSize: Int) -> UIImage? {
+    let source = CGImageSourceCreateWithData(data as CFData, nil)
+    guard let source else { return UIImage(data: data) }
+    let options: [CFString: Any] = [
+      kCGImageSourceCreateThumbnailFromImageAlways: true,
+      kCGImageSourceCreateThumbnailWithTransform: true,
+      kCGImageSourceThumbnailMaxPixelSize: maxPixelSize
+    ]
+    guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
+      return UIImage(data: data)
+    }
+    return UIImage(cgImage: cgImage)
   }
 
   // MARK: - 内容解析

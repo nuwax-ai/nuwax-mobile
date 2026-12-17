@@ -17,6 +17,8 @@ function loadIncomingShare(options: {
   privacy?: boolean;
   login?: boolean;
   route?: string;
+  platform?: string;
+  includeScheme?: boolean;
 }) {
   const opened: any[] = [];
   const finished: Array<{ id: string; deleteFiles: boolean }> = [];
@@ -27,6 +29,7 @@ function loadIncomingShare(options: {
     hasLoginSession: () => options.login !== false,
     isOnLoginPage: () => false,
     getCurrentPages: () => [{ route: options.route ?? "pages/tab-shell/tab-shell" }],
+    uni: { getEnterOptionsSync: () => ({}) },
     cleanupStaleShares: vi.fn(),
     listPendingShares: vi.fn(async () => options.raw),
     finishShare: (id: string, deleteFiles: boolean) => finished.push({ id, deleteFiles }),
@@ -38,14 +41,12 @@ function loadIncomingShare(options: {
   };
   const api = loadUtsClass(
     "utils/share/incomingShare.uts",
-    "({ consumePendingIncomingShare, finishIncomingShare, cleanupIncomingShareStale })",
+    options.includeScheme
+      ? "({ consumePendingIncomingShare, finishIncomingShare, cleanupIncomingShareStale, noteIncomingShareScheme })"
+      : "({ consumePendingIncomingShare, finishIncomingShare, cleanupIncomingShareStale })",
     scope,
-    "APP-ANDROID",
-  ) as {
-    consumePendingIncomingShare: () => Promise<boolean>;
-    finishIncomingShare: (id: string, deleteFiles: boolean) => void;
-    cleanupIncomingShareStale: () => void;
-  };
+    options.platform ?? "APP-ANDROID",
+  ) as any;
   return { api, opened, finished, scope };
 }
 
@@ -149,6 +150,19 @@ describe("incoming share", () => {
     expect(preview.siteName).toBe("小红书");
     expect(preview.imageUrl).toBe("https://img.example/cover.jpg");
     expect(linkPreview.siteNameOfUrl("https://www.xiaohongshu.com/discovery/item/1")).toBe("xiaohongshu.com");
+  });
+
+  it("prefers the iOS share id carried by nuwax://share-forward", async () => {
+    const raw = JSON.stringify([
+      { id: "share-older", createdAt: 100, items: [{ kind: "text", text: "older" }] },
+      { id: "share-target", createdAt: 101, items: [{ kind: "text", text: "target" }] },
+    ]);
+    const { api, opened } = loadIncomingShare({ raw, platform: "APP-IOS", includeScheme: true });
+    expect(api.noteIncomingShareScheme("nuwax://share-forward?id=share-target")).toBe(true);
+    expect(api.noteIncomingShareScheme("nuwax://open?url=qr")).toBe(false);
+    await expect(api.consumePendingIncomingShare()).resolves.toBe(true);
+    expect(opened).toHaveLength(1);
+    expect(opened[0].shareId).toBe("share-target");
   });
 
   it("forwards finish requests and ignores empty share ids", () => {

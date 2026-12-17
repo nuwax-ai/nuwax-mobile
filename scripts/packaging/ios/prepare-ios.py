@@ -143,6 +143,27 @@ if FULL_APP:
  # 录音的 Live Activity（锁屏 / 灵动岛计时）。Widget Extension 在下面和 App 一起生成。
  info['NSSupportsLiveActivities']=True
 info.update(push_info)
+# 本地独立安装包/调试宿主同样要写入 manifest 的 iOS URL scheme。
+# HBuilderX 云打包会自动生成 urltypes，但本脚本基于 SDK Demo 的 Info.plist，
+# 漏掉后分享扩展的 nuwax://share-forward 无法唤起主 App。
+_urltypes = MANIFEST.get('app-ios', {}).get('distribute', {}).get('urltypes')
+if _urltypes:
+ _raw_schemes = _urltypes if isinstance(_urltypes, list) else [_urltypes]
+ _schemes = []
+ for _raw in _raw_schemes:
+  for _part in str(_raw).split(','):
+   _scheme = _part.strip()
+   if _scheme and _scheme not in _schemes:
+    _schemes.append(_scheme)
+ if _schemes:
+  _url_entries = info.get('CFBundleURLTypes') or []
+  if not any(set(_schemes).issubset(set(entry.get('CFBundleURLSchemes') or [])) for entry in _url_entries):
+   _url_entries.append({
+    'CFBundleTypeRole': 'Editor',
+    'CFBundleURLName': 'Nuwax',
+    'CFBundleURLSchemes': _schemes,
+   })
+  info['CFBundleURLTypes'] = _url_entries
 if STANDALONE:
  info['RTCAppGroupIdentifier']='group.com.nuwax.app'
  info['RTCScreenSharingExtension']='com.nuwax.app.broadcast'

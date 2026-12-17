@@ -29,6 +29,10 @@ let cleanupDone = false;
 let presentedShareId = "";
 let presentedAt = 0;
 let openRetryTimer = 0;
+// #ifdef APP-IOS
+/** iOS 分享扩展通过 nuwax://share-forward?id=<shareId> 唤起时，优先消费该分享。 */
+let preferredShareId = "";
+// #endif
 
 function readString(obj: UTSJSONObject, key: string): string {
   const raw = obj[key];
@@ -43,6 +47,51 @@ function readNumber(obj: UTSJSONObject, key: string, fallback: number): number {
   const parsed = parseFloat(`${raw}`);
   return isNaN(parsed) ? fallback : parsed;
 }
+
+// #ifdef APP-IOS
+function parseShareSchemeId(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.length == 0) {
+    return "";
+  }
+  if (!trimmed.toLowerCase().startsWith("nuwax://share-forward")) {
+    return "";
+  }
+  const queryIndex = trimmed.indexOf("?");
+  if (queryIndex < 0) {
+    return "";
+  }
+  const query = trimmed.substring(queryIndex + 1);
+  const parts = query.split("&");
+  for (let i = 0; i < parts.length; i++) {
+    const pair = parts[i];
+    const eq = pair.indexOf("=");
+    const key = eq >= 0 ? pair.substring(0, eq) : pair;
+    if (key == "id") {
+      const value = eq >= 0 ? pair.substring(eq + 1) : "";
+      if (value.length == 0) {
+        return "";
+      }
+      try {
+        return decodeURIComponent(value);
+      } catch (_error) {
+        return value;
+      }
+    }
+  }
+  return "";
+}
+
+/** 记录 iOS 分享扩展带入的 scheme，仅影响 iOS 端后续消费顺序。 */
+export function noteIncomingShareScheme(raw: string): boolean {
+  const id = parseShareSchemeId(raw);
+  if (id.length > 0) {
+    preferredShareId = id;
+    return true;
+  }
+  return false;
+}
+// #endif
 
 function parsePendingList(raw: string): UTSJSONObject[] {
   if (raw.length == 0) {
@@ -218,37 +267,72 @@ export async function consumePendingIncomingShare(): Promise<boolean> {
   try {
     // #ifdef APP
     cleanupIncomingShareStale();
+    let preferred = "";
+    // #ifdef APP-IOS
+    if (preferredShareId.length == 0) {
+      try {
+        const options = uni.getEnterOptionsSync() as UTSJSONObject;
+        const schemeRaw = options["appScheme"];
+        if (schemeRaw != null) {
+          noteIncomingShareScheme(`${schemeRaw}`);
+        }
+        const linkRaw = options["appLink"];
+        if (preferredShareId.length == 0 && linkRaw != null) {
+          noteIncomingShareScheme(`${linkRaw}`);
+        }
+      } catch (_error) {
+        // 读取唤起参数失败时按普通收件箱顺序消费
+      }
+    }
+    preferred = preferredShareId;
+    // #endif
     const raw = await listPendingShares();
     const pending = parsePendingList(raw);
-    for (let i = 0; i < pending.length; i++) {
-      const payload = pending[i];
-      const id = readString(payload, "id");
-      if (id.length > 0 && id == presentedShareId && Date.now() - presentedAt < 15000) {
-        return false;
+    for (let pass = 0; pass < 2; pass++) {
+      if (preferred.length == 0 && pass == 1) {
+        break;
       }
-      const session = buildSession(payload);
-      if (session == null) {
-        if (id.length > 0) {
-          finishIncomingShare(id, true);
+      for (let i = 0; i < pending.length; i++) {
+        const payload = pending[i];
+        const id = readString(payload, "id");
+        if (preferred.length > 0) {
+          if (pass == 0 && id != preferred) {
+            continue;
+          }
+          if (pass == 1 && id == preferred) {
+            continue;
+          }
         }
-        continue;
-      }
-      presentedShareId = session.shareId;
-      presentedAt = Date.now();
-      const navigated = openImForward(session);
-      if (!navigated) {
-        // 页面栈仍在上一次跳转锁中（或 debounce 命中）：释放占位并延后重试，不丢分享。
-        presentedShareId = "";
-        presentedAt = 0;
-        if (openRetryTimer == 0) {
-          openRetryTimer = setTimeout((): void => {
-            openRetryTimer = 0;
-            void consumePendingIncomingShare();
-          }, 350) as number;
+        if (id.length > 0 && id == presentedShareId && Date.now() - presentedAt < 15000) {
+          return false;
         }
-        return false;
+        const session = buildSession(payload);
+        if (session == null) {
+          if (id.length > 0) {
+            finishIncomingShare(id, true);
+          }
+          continue;
+        }
+        presentedShareId = session.shareId;
+        presentedAt = Date.now();
+        const navigated = openImForward(session);
+        if (!navigated) {
+          // 页面栈仍在上一次跳转锁中（或 debounce 命中）：释放占位并延后重试，不丢分享。
+          presentedShareId = "";
+          presentedAt = 0;
+          if (openRetryTimer == 0) {
+            openRetryTimer = setTimeout((): void => {
+              openRetryTimer = 0;
+              void consumePendingIncomingShare();
+            }, 350) as number;
+          }
+          return false;
+        }
+        // #ifdef APP-IOS
+        preferredShareId = "";
+        // #endif
+        return true;
       }
-      return true;
     }
     // #endif
     return false;
@@ -268,6 +352,11 @@ export function finishIncomingShare(id: string, deleteFiles: boolean): void {
     presentedShareId = "";
     presentedAt = 0;
   }
+  // #ifdef APP-IOS
+  if (id == preferredShareId) {
+    preferredShareId = "";
+  }
+  // #endif
   // #ifdef APP
   try {
     finishShare(id, deleteFiles);

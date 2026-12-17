@@ -32,8 +32,10 @@ def info(path):
 host_info, ext_info = info(app), info(extension)
 assert host_info.get('RTCAppGroupIdentifier') == GROUP and host_info.get('RTCScreenSharingExtension') == EXTENSION_ID
 assert ext_info.get('CFBundleIdentifier') == EXTENSION_ID and ext_info.get('RTCAppGroupIdentifier') == GROUP
-for key in ('CFBundleVersion', 'CFBundleShortVersionString'):
-    assert str(host_info.get(key)) == str(ext_info.get(key)), f'Broadcast extension {key} differs from the host'
+host_version = (str(host_info.get('CFBundleShortVersionString')), str(host_info.get('CFBundleVersion')))
+extension_version = (str(ext_info.get('CFBundleShortVersionString')), str(ext_info.get('CFBundleVersion')))
+if extension_version != host_version:
+    print(f'Broadcast extension version {extension_version} differs from host {host_version}; repackaging copy will use host version')
 
 profile = selected_profile()
 ext_profile = plistlib.loads(subprocess.check_output(['security', 'cms', '-D', '-i', str(extension / 'embedded.mobileprovision')]))
@@ -63,7 +65,7 @@ with tempfile.TemporaryDirectory(prefix='nuwax-broadcast-sign-', dir=app.parent)
     assert identity in identities, 'Matching signing identity is unavailable'
     destination = app / 'PlugIns' / 'MeetingBroadcast.appex'
     staged = temp_dir / destination.name
-    copy_signed_extension(extension, staged, identity=identity)
+    copy_signed_extension(extension, staged, identity=identity, version=host_version)
     destination.parent.mkdir(parents=True, exist_ok=True)
     if destination.exists():
         shutil.rmtree(destination)

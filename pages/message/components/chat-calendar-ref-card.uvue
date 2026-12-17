@@ -1,19 +1,36 @@
 <template>
-  <view class="calendar-card">
+  <view class="calendar-card" :class="view.status == 'COMPLETED' && !loading && !failed ? 'calendar-card--done' : ''" @click.stop="handleCardTap">
     <view class="calendar-head">
       <text class="calendar-badge">{{ view.kind == 'todo' ? t("Mobile.Discover.todo") : t("Mobile.Discover.calendar") }}</text>
-      <text v-if="!loading && !failed" class="calendar-muted">{{ statusText }}</text>
+      <text v-if="!loading && !failed" class="calendar-status" :class="statusTone">{{ statusText }}</text>
     </view>
-    <text v-if="loading" class="calendar-muted">{{ t("Mobile.Common.loading") }}</text>
+    <view v-if="loading" class="calendar-skeleton">
+      <view class="calendar-skeleton__title" /><view class="calendar-skeleton__line" /><view class="calendar-skeleton__line calendar-skeleton__line--short" />
+    </view>
     <text v-else-if="failed" class="calendar-link" @click.stop="retry">{{ t("Mobile.Common.retry") }}</text>
     <template v-else>
-      <text class="calendar-title">{{ view.title.length > 0 ? view.title : t("Mobile.Discover.scheduleUntitled") }}</text>
-      <text v-if="timeText.length > 0" class="calendar-line">{{ timeText }}</text>
-      <text v-if="view.kind == 'todo'" class="calendar-line">{{ t("Mobile.Discover.todoPriority") }} · {{ priorityText }}</text>
-      <text v-if="view.location.length > 0" class="calendar-line">{{ view.location }}</text>
-      <text v-if="view.participants.length > 0" class="calendar-line">{{ view.participants.join('、') }}</text>
-      <text v-if="expanded && view.description.length > 0" class="calendar-line">{{ view.description }}</text>
-      <text class="calendar-link" @click.stop="activate">{{ view.canAccept ? t("Mobile.CalendarCard.join") : expanded ? t("Mobile.CalendarCard.collapse") : t("Mobile.Message.cardViewDetail") }}</text>
+      <text class="calendar-title" :lines="2">{{ view.title.length > 0 ? view.title : t("Mobile.Discover.scheduleUntitled") }}</text>
+      <view v-if="view.kind == 'todo'" class="calendar-chips">
+        <text v-if="timeText.length > 0" class="calendar-chip">{{ timeText }}</text>
+        <text class="calendar-chip" :class="priorityTone">{{ t("Mobile.Discover.todoPriority") }} · {{ priorityText }}</text>
+      </view>
+      <view v-else class="calendar-rows">
+        <view v-if="timeText.length > 0" class="calendar-row"><svg-icon name="icon-Calendar" size="14" unit="px" color="#8a8f99" /><text class="calendar-row__text">{{ timeText }}</text></view>
+        <view v-if="view.location.length > 0" class="calendar-row"><svg-icon name="icon-Globe" size="14" unit="px" color="#8a8f99" /><text class="calendar-row__text">{{ view.location }}</text></view>
+        <view v-if="participantsText.length > 0" class="calendar-row"><svg-icon name="icon-User" size="14" unit="px" color="#8a8f99" /><text class="calendar-row__text">{{ participantsText }}</text></view>
+      </view>
+      <view v-if="expanded" class="calendar-detail">
+        <text v-if="view.description.length > 0" class="calendar-line">{{ view.description }}</text>
+        <view v-for="(member, index) in view.members" :key="index" class="calendar-member">
+          <text class="calendar-line">{{ memberName(member) }}</text>
+          <text v-if="view.kind == 'schedule' && view.requireConfirmation" class="calendar-member__reply">{{ replyLabel(member.reply) }}</text>
+        </view>
+      </view>
+      <view class="calendar-spacer" />
+      <view class="calendar-foot">
+        <text class="calendar-foot__left">{{ footerText }}</text>
+        <text class="calendar-link" :class="busy ? 'calendar-link--disabled' : ''" @click.stop="activate">{{ view.canAccept ? t("Mobile.CalendarCard.join") : expanded ? t("Mobile.CalendarCard.collapse") : t("Mobile.Message.cardViewDetail") }}</text>
+      </view>
     </template>
   </view>
 </template>
@@ -25,43 +42,128 @@ import { apiResData, apiResMessage, isApiSuccess } from "@/utils/apiResponse";
 import { validateImVoteId } from "@/servers/imVote/imVote";
 import { ensureMyUserIdReady, resolveMyUserId } from "@/utils/im/currentUserId";
 import { getImSessionStamp } from "@/utils/im/imSessionScope";
-import { ImCalendarCardView, parseImCalendarCard } from "@/utils/im/imCalendarCard";
-import { imVoteRelativeTime } from "@/utils/im/imVoteDisplay";
+import { ImCalendarCardMember, ImCalendarCardView, imCalendarClock, imCalendarDayOffset, imCalendarSameDay, parseImCalendarCard } from "@/utils/im/imCalendarCard";
+import { fetchImCalendarConflicts } from "@/utils/im/imCalendarConflict";
+import { t as translate, toI18nParams } from "@/utils/i18n";
 import { EVENT_TYPE } from "@/constants/event.constants";
 import eventBus from "@/utils/eventBus";
 import { t } from "./chat-view-runtime/chat-text";
 
-const props = defineProps<{ dataId: string; canActivate: () => boolean; preview?: UTSJSONObject | null }>();
+const props = defineProps<{ dataId: string; wireKind: string; canActivate: () => boolean; preview?: UTSJSONObject | null; previewConflicts?: number | null }>();
 const emit = defineEmits(["openTodo"]);
-const view = ref<ImCalendarCardView>(new ImCalendarCardView());
+const initialView = new ImCalendarCardView();
+initialView.kind = props.wireKind == "schedule" ? "schedule" : "todo";
+const view = ref<ImCalendarCardView>(initialView);
 const loading = ref(true);
 const failed = ref(false);
 const expanded = ref(false);
+const busy = ref(false);
+const conflicts = ref<number | null>(null);
 let disposed = false;
-let busy = false;
 let generation = 0;
 const stamp = getImSessionStamp();
+
+function textWithNumber(key: string, name: string, value: string | number): string {
+  const params = new Map<string, string | number>();
+  params.set(name, value);
+  return translate(key, toI18nParams(params), "");
+}
+function replyLabel(reply: string): string {
+  if (reply == "NEED_ACTION") return t("Mobile.CalendarCard.replyPending");
+  if (reply == "TENTATIVE") return t("Mobile.CalendarCard.replyTentative");
+  if (reply == "REFUSED") return t("Mobile.CalendarCard.replyRefused");
+  return t("Mobile.CalendarCard.replyAccepted");
+}
+function memberName(member: ImCalendarCardMember): string {
+  if (member.isMe) return t("Mobile.Discover.scheduleMine");
+  if (member.name.length > 0) return member.name;
+  return member.userId.length > 0 ? textWithNumber("Mobile.CalendarCard.user", "id", member.userId) : t("Mobile.Message.imSearchUnknownUser");
+}
 const statusText = computed((): string => {
-  switch (view.value.status) {
-    case "PENDING": return t("Mobile.Discover.todoStatusPending");
-    case "ACTIVE": return t("Mobile.Discover.todoStatusActive");
-    case "COMPLETED": return t("Mobile.Discover.todoStatusDone");
-    case "ON_HOLD": return t("Mobile.Discover.todoStatusOnHold");
-    default: return "";
+  if (view.value.status == "COMPLETED") return t("Mobile.Discover.todoStatusDone");
+  if (view.value.kind == "schedule") {
+    if (view.value.requireConfirmation && view.value.myReply.length > 0) return replyLabel(view.value.myReply);
+    return t("Mobile.Discover.todoStatusActive");
   }
+  if (view.value.status == "PENDING" || view.value.status.length == 0) return t("Mobile.Discover.todoStatusOpen");
+  if (view.value.status == "ACTIVE") return t("Mobile.Discover.todoStatusActive");
+  if (view.value.status == "ON_HOLD") return t("Mobile.Discover.todoStatusOnHold");
+  return view.value.status;
+});
+const statusTone = computed((): string => {
+  if (view.value.kind == "schedule" && view.value.requireConfirmation && view.value.status != "COMPLETED") {
+    if (view.value.myReply == "REFUSED") return "calendar-status--danger";
+    if (view.value.myReply == "NEED_ACTION" || view.value.myReply == "TENTATIVE") return "calendar-status--warn";
+  }
+  return view.value.status == "ON_HOLD" ? "calendar-status--warn" : "";
 });
 const priorityText = computed((): string => t(view.value.priority == 3 ? "Mobile.Discover.todoPriorityHigh" : view.value.priority == 1 ? "Mobile.Discover.todoPriorityLow" : "Mobile.Discover.todoPriorityMid"));
+const priorityTone = computed((): string => view.value.priority == 3 ? "calendar-chip--high" : view.value.priority == 2 ? "calendar-chip--medium" : "");
+function dayLabel(ms: number): string {
+  const diff = imCalendarDayOffset(ms, Date.now());
+  if (diff == -1) return t("Mobile.ImVote.dayYesterday");
+  if (diff == 0) return t("Mobile.ImVote.dayToday");
+  if (diff == 1) return t("Mobile.ImVote.dayTomorrow");
+  if (diff == 2) return t("Mobile.ImVote.dayDayAfterTomorrow");
+  const date = new Date(ms);
+  const params = new Map<string, string | number>();
+  params.set("month", date.getMonth() + 1);
+  params.set("day", date.getDate());
+  return translate("Mobile.Time.monthDay", toI18nParams(params), "");
+}
 const timeText = computed((): string => {
-  const start = view.value.start > 0 ? imVoteRelativeTime(view.value.start, Date.now()) : "";
-  const end = view.value.end > 0 ? imVoteRelativeTime(view.value.end, Date.now()) : "";
-  if (start.length == 0) return end;
-  return end.length > 0 ? start + " – " + end : start;
+  const item = view.value;
+  if (item.kind == "todo") {
+    if (item.end <= 0) return "";
+    const due = dayLabel(item.end) + (item.allDay ? "" : " " + imCalendarClock(item.end));
+    return textWithNumber("Mobile.Discover.todoDueLabel", "when", due);
+  }
+  if (item.start <= 0 && item.end <= 0) return "";
+  if (item.start <= 0) return dayLabel(item.end) + (item.allDay ? " " + t("Mobile.Discover.scheduleAllDay") : " " + imCalendarClock(item.end));
+  if (item.allDay) {
+    const span = item.end <= 0 || imCalendarSameDay(item.start, item.end) ? dayLabel(item.start) : dayLabel(item.start) + " – " + dayLabel(item.end);
+    return span + " " + t("Mobile.Discover.scheduleAllDay");
+  }
+  const start = dayLabel(item.start) + " " + imCalendarClock(item.start);
+  if (item.end <= 0) return start;
+  return start + " – " + (imCalendarSameDay(item.start, item.end) ? "" : dayLabel(item.end) + " ") + imCalendarClock(item.end);
+});
+const participantsText = computed((): string => {
+  const members = view.value.members;
+  const names: string[] = [];
+  for (let i = 0; i < members.length && i < 5; i++) names.push(memberName(members[i]));
+  const text = names.join("、");
+  if (members.length <= 5) return text;
+  const params = new Map<string, string | number>();
+  params.set("name", text); params.set("count", members.length);
+  return translate("Mobile.Discover.schedulePeopleEtc", toI18nParams(params), "");
+});
+const footerText = computed((): string => {
+  if (view.value.kind == "todo") {
+    const owner = view.value.owner;
+    if (owner != null) return memberName(owner);
+    return view.value.creatorIsMe ? t("Mobile.Discover.scheduleMine") : "";
+  }
+  const count = conflicts.value;
+  if (count == null) return "";
+  return count > 0 ? textWithNumber("Mobile.CalendarCard.conflicts", "count", count) : t("Mobile.CalendarCard.noConflicts");
 });
 function retry(): void { if (props.canActivate()) void load(); }
+function handleCardTap(): void {
+  if (busy.value || loading.value || failed.value || !props.canActivate()) return;
+  if (view.value.kind == "todo") emit("openTodo");
+}
+async function refreshConflicts(item: ImCalendarCardView, userId: string, seq: number): Promise<void> {
+  if (item.kind != "schedule" || item.start <= 0 || item.end <= item.start || userId.length == 0) return;
+  const count = await fetchImCalendarConflicts(userId, item.start, item.end, item.title);
+  if (!disposed && seq == generation && stamp == getImSessionStamp()) conflicts.value = count;
+}
 async function load(): Promise<void> {
   const seq = ++generation;
+  conflicts.value = null;
   if (props.preview != null) {
     view.value = parseImCalendarCard(props.preview as UTSJSONObject, "demo-user");
+    conflicts.value = props.previewConflicts ?? null;
     loading.value = false; failed.value = false; return;
   }
   if (!validateImVoteId(props.dataId)) { loading.value = false; failed.value = true; return; }
@@ -73,8 +175,11 @@ async function load(): Promise<void> {
     if (disposed || seq != generation || stamp != getImSessionStamp()) return;
     const data = apiResData<any>(res);
     if (!isApiSuccess(res) || data == null || typeof data != "object" || Array.isArray(data) || (data as UTSJSONObject)["id"] == null) { failed.value = true; return; }
-    view.value = parseImCalendarCard(data as UTSJSONObject, resolveMyUserId());
+    const userId = resolveMyUserId();
+    const item = parseImCalendarCard(data as UTSJSONObject, userId);
+    view.value = item;
     failed.value = false;
+    void refreshConflicts(item, userId, seq);
   } catch (_error) {
     if (!disposed && seq == generation) failed.value = true;
   } finally {
@@ -82,13 +187,13 @@ async function load(): Promise<void> {
   }
 }
 async function activate(): Promise<void> {
-  if (!props.canActivate() || busy || loading.value || failed.value) return;
+  if (!props.canActivate() || busy.value || loading.value || failed.value) return;
   if (view.value.kind == "todo") { emit("openTodo"); return; }
   if (!view.value.canAccept) { expanded.value = !expanded.value; return; }
-  if (props.preview != null) { view.value.canAccept = false; expanded.value = true; return; }
+  if (props.preview != null) { view.value.canAccept = false; view.value.myReply = "ACCEPTED"; expanded.value = true; return; }
   const userId = resolveMyUserId();
   if (!validateImVoteId(props.dataId) || !validateImVoteId(userId)) return;
-  busy = true;
+  busy.value = true;
   try {
     const req = new CalendarParticipantOpReq();
     req.eventId = props.dataId; req.userId = userId; req.replyStatus = "ACCEPTED";
@@ -100,9 +205,9 @@ async function activate(): Promise<void> {
     }
     await load();
   } catch (_error) {
-    if (!disposed) uni.showToast({ title: t("Mobile.Common.operationFailed"), icon: "none" });
-    await load();
-  } finally { busy = false; }
+    if (!disposed && stamp == getImSessionStamp()) uni.showToast({ title: t("Mobile.Common.operationFailed"), icon: "none" });
+    if (!disposed && stamp == getImSessionStamp()) await load();
+  } finally { busy.value = false; }
 }
 function onCustomEvent(raw: any): void {
   if (props.preview != null || raw == null || typeof raw != "object") return;
@@ -118,10 +223,33 @@ void load();
 onUnmounted((): void => { disposed = true; generation++; eventBus.off(`${EVENT_TYPE.ImCustomEvent}`, onCustomEvent); });
 </script>
 <style scoped>
-.calendar-card { width: 250px; max-width: 100%; padding: 12px; border: 1px solid #e3e9f7; border-radius: 12px; background-color: #ffffff; }
+.calendar-card { width: 250px; max-width: 100%; min-height: 210px; box-sizing: border-box; padding: 14px 16px 12px; border: 1px solid #d9e6ff; border-radius: 12px; background-color: #fbfbfd; flex-direction: column; }
+.calendar-card--done { background-color: #f7f7f9; border-color: #e8e8ec; }
 .calendar-head { flex-direction: row; justify-content: space-between; align-items: center; }
-.calendar-badge { padding: 3px 8px; border-radius: 8px; background-color: #eaf1ff; color: #245bdb; font-size: 12px; }
-.calendar-title { margin-top: 8px; font-size: 15px; font-weight: 600; color: #1f2329; }
-.calendar-line, .calendar-muted { margin-top: 8px; color: #777d88; font-size: 12px; }
-.calendar-link { margin-top: 10px; color: #245bdb; font-size: 13px; }
+.calendar-badge { padding: 2px 8px; border-radius: 6px; background-color: #eaf2ff; color: #245bdb; font-size: 12px; }
+.calendar-status { color: #8a8f99; font-size: 12px; }
+.calendar-status--warn { color: #d97706; }
+.calendar-status--danger { color: #f53f3f; }
+.calendar-title { margin-top: 10px; font-size: 15px; font-weight: 600; color: #1f2329; line-height: 21px; }
+.calendar-chips { margin-top: 10px; flex-direction: row; flex-wrap: wrap; }
+.calendar-chip { margin-right: 6px; margin-bottom: 6px; padding: 3px 8px; border-radius: 6px; background-color: #f2f4f8; color: #4e5969; font-size: 12px; }
+.calendar-chip--high { background-color: #fff1f0; color: #d4380d; }
+.calendar-chip--medium { background-color: #fff7e8; color: #d97706; }
+.calendar-rows { margin-top: 4px; }
+.calendar-row { margin-top: 6px; flex-direction: row; align-items: flex-start; }
+.calendar-row__text { flex: 1; margin-left: 8px; color: #4e5969; font-size: 13px; line-height: 19px; }
+.calendar-line { margin-top: 6px; color: #4e5969; font-size: 13px; line-height: 19px; }
+.calendar-detail { margin-top: 10px; padding-top: 4px; border-top: 1px solid #ececf0; }
+.calendar-member { flex-direction: row; align-items: center; }
+.calendar-member__reply { margin-left: 6px; margin-top: 6px; color: #8a8f99; font-size: 11px; }
+.calendar-spacer { flex: 1; min-height: 10px; }
+.calendar-foot { padding-top: 10px; border-top: 1px solid #ececf0; flex-direction: row; align-items: center; justify-content: space-between; }
+.calendar-foot__left { flex: 1; color: #8a8f99; font-size: 12px; }
+.calendar-link { margin-left: 8px; color: #245bdb; font-size: 13px; }
+.calendar-link--disabled { color: #a8abb2; }
+.calendar-skeleton { flex: 1; padding-top: 12px; }
+.calendar-skeleton__title, .calendar-skeleton__line { height: 12px; margin-top: 8px; border-radius: 5px; background-color: #f0f2f6; }
+.calendar-skeleton__title { width: 75%; }
+.calendar-skeleton__line { width: 90%; }
+.calendar-skeleton__line--short { width: 55%; }
 </style>

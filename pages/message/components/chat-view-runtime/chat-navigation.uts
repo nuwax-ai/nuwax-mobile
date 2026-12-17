@@ -5,7 +5,7 @@ import { SUCCESS_CODE } from "@/constants/codes.constants";
 import { apiImConvEnsureSpace, apiImConvPins } from "@/servers/im";
 import { ChatSubpageTab } from "@/types/interfaces/chatSubpageTab";
 import { CHAT_TAB_LIBRARY, chatTabDefOf, isChatTabAllowedIn } from "@/utils/im/chatSubpageTabs";
-import { bindChatTabsContext, ChatTabsContext, chatCustomLinks, chatCustomLinksConvId, chatTabPrefs, currentChatTabsContext } from "@/utils/im/chatTabsStore";
+import { bindChatTabsContext, ChatTabsContext, chatCustomLinks, chatCustomLinksConvId, chatTabPrefs } from "@/utils/im/chatTabsStore";
 import { CUSTOM_TAB_KEY_PREFIX, customLinkIdOfKey, isCustomLinkTabKey } from "@/utils/im/chatCustomTabs";
 import { apiResCode, apiResData } from "@/utils/apiResponse";
 import { startOutgoingImCall } from "@/utils/im/imCallSession";
@@ -14,6 +14,7 @@ import { handleExternalLinkInWebview } from "@/utils/system";
 import { openNativeRepoLibraryPage, resolveRepoRequestOrigin } from "@/utils/repoLibraryLink";
 import { getApiBaseUrl } from "@/constants/config";
 import { ImMergeRecordSession, openImMergeRecord } from "@/utils/im/imMergeRecordSession";
+import { chatMoreDrawerShown } from "@/utils/chatMoreDrawerState.uts";
 import type { ChatViewRuntime } from "./chat-view-runtime";
 import { t } from "./chat-text";
 
@@ -200,15 +201,15 @@ export class ChatNavigation {
     uni.navigateTo({ url: url });
   }
 
-  /** 顶栏右侧统一分发（todo=待办，call=语音/视频通话，more=会话详情抽屉）：三枚按钮共用一个函数，
+  /** 顶栏右侧统一分发（todo=待办，call=语音/视频通话，more=会话详情）：三枚按钮共用一个函数，
    *  避免聊天页渲染 lambda 再多捕获一个函数（Android 255 参数上限）。
    *  todo：群会话带 groupConvId 进群待办，单聊进个人待办。
    *  call：普通单聊/群聊弹底部动作单（视频/语音二选一；群聊选完进选人页，只叫被勾选的人）；
    *       智能体单聊直接拨语音、不弹动作单；系统通知会话没有对端人，直接提示不支持。
-   *  more：打开会话详情抽屉（置顶 / 资料库 / 文件 / 自定义链接 + 底部搜索 / 标签管理 /
-   *       群管理或个人资料）。 */
+   *  more：等同会话详情浮窗底部最右下角 icon（群管理 / 个人信息），不再开关浮窗；
+   *       浮窗只由页面内左滑手势拉出。 */
   handleHeaderAction(kind: string): void {
-    // 同上：左滑松手不能误触「...」把刚拉出的抽屉又 toggle 回去
+    // 同上：左滑松手不能误触「...」误开详情页
     if (this.view.gestures.pageTapSwallowed()) return;
     if (kind == "todo") {
       if (this.view.session.convId.value.length == 0) {
@@ -266,15 +267,12 @@ export class ChatNavigation {
       });
       return;
     }
-    // more：先收起键盘与底部面板，再滑出/收起详情抽屉。
-    // ★键盘态：抽屉高度=消息内容区，会被压扁。
-    // ★面板态（表情/加号）：面板占屏底并让主体上移，抽屉随之上移——顶部被标题头裁掉、
-    //   底部被面板盖住（面板 z-index 高于主体），内容呈"上下都被切"。
-    uni.hideKeyboard({ complete: () => {} });
-    if (this.view.composer.panelMode.value.length > 0) {
-      this.view.composer.panelMode.value = "";
+    // more：与浮窗底部最右下角 icon 同动作（群管理 / 个人信息）。
+    // 浮窗只由左滑手势操作；若浮窗展开时点到「...」，先收起浮窗再进详情。
+    if (chatMoreDrawerShown.value) {
+      this.view.gestures.callMoreDrawer("close");
     }
-    this.view.gestures.callMoreDrawer("toggle");
+    this.openConversationInfo();
   }
 
   // ===== 新群欢迎引导（空群/新群列表顶部卡片，飞书式） =====
@@ -319,39 +317,6 @@ export class ChatNavigation {
   openWelcomeMembers(): void {
     if (this.view.gestures.pageTapSwallowed()) return;
     this.navGroupWelcome("members");
-  }
-
-  /** 行尾搜索键：进「本会话内搜索」页（ES 服务端搜全量，与文件页只看已加载窗口的口径不同）。 */
-  private handleSearchTap(): void {
-    if (this.view.session.convId.value.length == 0) {
-      return;
-    }
-    uni.navigateTo({
-      url: `/subpackages/pages/im-chat-search/im-chat-search?convId=${this.view.session.convId.value}`,
-    });
-  }
-
-  /**
-   * 抽屉底部「标签管理」入口：进 subpackages/pages/im-chat-tabs（原页签行行尾「+」的行为）。
-   * ★会话上下文（convId / 是否群聊 / 能否改链接 / 资料库可用）从 chatTabsStore 现取——
-   *   页内 onShow 已注册 provider；管理页跳转后要自己重新注册（见该页头注）。
-   */
-  private openChatTabsManager(): void {
-    const ctx = currentChatTabsContext();
-    if (ctx.convId.length == 0) {
-      return;
-    }
-    const isGroup = ctx.isGroup ? "1" : "0";
-    const isAgentP2pFlag = ctx.isAgentP2p ? "1" : "0";
-    const isSystemConvFlag = ctx.isSystemConv ? "1" : "0";
-    const canEditLinks = ctx.canEditLinks ? "1" : "0";
-    const canShowLibrary = ctx.canShowLibrary ? "1" : "0";
-    uni.navigateTo({
-      url:
-        `/subpackages/pages/im-chat-tabs/im-chat-tabs?convId=${ctx.convId}` +
-        `&isGroup=${isGroup}&isAgentP2p=${isAgentP2pFlag}&isSystemConv=${isSystemConvFlag}` +
-        `&canEditLinks=${canEditLinks}&canShowLibrary=${canShowLibrary}`,
-    });
   }
 
   // ===== 会话资料库（子页签「资料库」：站内 webview 打开空间 docs 页，对齐 PC DEV-247 ChatDocsPanel） =====
@@ -539,23 +504,9 @@ export class ChatNavigation {
   /**
    * 会话详情抽屉的统一分发（模板只捕获这一个函数，控制渲染 lambda 参数）：
    * - pin / library / files / link:<id>：复用 handleSubpageSelect（同一套开页逻辑）；
-   * - search：本会话内搜索（handleSearchTap）；
-   * - tags：标签管理（openChatTabsManager，原页签行「+」）；
-   * - manage：群管理 / 个人信息（openConversationInfo，原三个点的行为）。
+   * （底部搜索 / 标签管理 / 群管理三键已移除：搜索与标签管理迁入群管理 / 个人信息页。）
    */
   handleMoreDrawerAction(id: string): void {
-    if (id == "search") {
-      this.handleSearchTap();
-      return;
-    }
-    if (id == "tags") {
-      this.openChatTabsManager();
-      return;
-    }
-    if (id == "manage") {
-      this.openConversationInfo();
-      return;
-    }
     this.handleSubpageSelect(id);
   }
 

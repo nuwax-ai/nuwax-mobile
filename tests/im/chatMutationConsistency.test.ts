@@ -5,7 +5,7 @@ const ref = (value: unknown) => ({ value });
 const computed = (fn: () => unknown) => ({ get value() { return fn(); } });
 
 function cache() {
-  return loadUtsClass("utils/im/imChatCache.uts", "({getCachedChatRecords, setCachedChatRecords, invalidateCachedChatRecords, patchCachedChatReaction, chatDeleteVersion})", { getImSessionStamp: () => "user" });
+  return loadUtsClass("utils/im/imChatCache.uts", "({getCachedChatRecords, setCachedChatRecords, invalidateCachedChatRecords, patchCachedChatReaction, chatDeleteVersion, beginChatRead, finishChatRead, removeCachedChatRecord})", { getImSessionStamp: () => "user" });
 }
 
 it.each(["edit", "revoke"])("invalidates cached records when a %s event arrives while chat is closed", kind => {
@@ -23,7 +23,7 @@ it.each(["edit", "revoke"])("invalidates cached records when a %s event arrives 
   expect(eventBus.emit).toHaveBeenCalledOnce();
 });
 
-it("preserves a reaction event and marks earlier requests stale even for a closed chat", () => {
+it("updates a closed chat reaction without cancelling unrelated history", () => {
   const c = cache();
   c.setCachedChatRecords("group", [{ msgId: "one", reactions: [] }], true);
   const dispatch = loadUtsClass("utils/im/imWsEventBridge.uts", "dispatchImEnvelope", {
@@ -33,7 +33,7 @@ it("preserves a reaction event and marks earlier requests stale even for a close
   });
   dispatch({ op: 3, body: { convId: "group", msgId: "one", reactions: [{ emoji: "👍" }] } });
   expect(c.getCachedChatRecords("group")[0].reactions).toEqual([{ emoji: "👍" }]);
-  expect(c.chatDeleteVersion("group")).toBe(1);
+  expect(c.chatDeleteVersion("group")).toBe(0);
 });
 
 it.each(["edit", "revoke"])("invalidates and emits a completed %s even after leaving", async kind => {
@@ -91,77 +91,76 @@ it("retries a first history page changed while the request was in flight", async
   expect(timeline.hasMore.value).toBe(true);
 });
 
-it("reconciles only the authoritative latest range and leaves newly arrived and pending rows alone", () => {
+it("follows a filtered page and reconciles only covered rows present before sync", async () => {
+  const row = (seq: number) => ({ seq, convId: "group", msgId: String(seq), status: 1 });
+  const history = vi.fn()
+    .mockResolvedValueOnce({ data: { records: [], nextCursor: "21", hasMore: true } })
+    .mockResolvedValueOnce({ data: { records: [row(20)], nextCursor: "10", hasMore: true } });
   const Timeline = loadUtsClass("pages/message/components/chat-view-runtime/chat-timeline.uts", "ChatTimeline", {
-    ...chatTimelineImports, createListDiagnosticPerformance: () => ({}),
-    readString: (r: any, k: string) => String(r[k] ?? ""), readNumber: (r: any, k: string, fallback: number) => r[k] ?? fallback,
+    ...chatTimelineImports, createListDiagnosticPerformance: () => ({}), apiImMessages: history,
+    apiResCode: () => "ok", SUCCESS_CODE: "ok", apiResData: (r: any) => r.data, setCachedChatRecords: vi.fn(),
+    ...loadUtsClass("pages/message/components/chat-view-model/message-record.uts", "({readString, readNumber, readBool})", {}),
   }, "APP-ANDROID");
-  const timeline = new Timeline({ session: { convId: { value: "group" } } });
-  const older = { msgId: "older", seq: 2, status: 1, local: false };
-  const deleted = { msgId: "deleted", seq: 10, status: 1, local: false };
-  const kept = { msgId: "kept", seq: 12, status: 1, local: false };
-  const pending = { msgId: "pending", seq: 0, status: 0, local: true };
-  const newcomer = { msgId: "new", seq: 13, status: 1, local: false };
-  timeline.messages.value = [older, deleted, kept, pending];
-  const snapshot = timeline.messages.value.slice();
-  timeline.messages.value.push(newcomer);
-  timeline.reconcileLatestPage(snapshot, [{ convId: "group", msgId: "kept", seq: 9 }], true);
-  expect(timeline.messages.value).toEqual([older, kept, pending, newcomer]);
-  timeline.reconcileLatestPage(timeline.messages.value.slice(), [], true);
-  expect(timeline.messages.value).toEqual([older, kept, pending, newcomer]);
-  timeline.reconcileLatestPage([older, kept], [], false);
-  expect(timeline.messages.value).toEqual([pending, newcomer]);
-});
-
-it("retries silent sync after a reaction and does not overwrite the newer snapshot", async () => {
-  const c = cache();
-  c.setCachedChatRecords("group", [{ msgId: "one", reactions: [] }], true);
-  const pending: Array<(r: any) => void> = [];
-  const Timeline = loadUtsClass("pages/message/components/chat-view-runtime/chat-timeline.uts", "ChatTimeline", {
-    ...chatTimelineImports, createListDiagnosticPerformance: () => ({}), chatDeleteVersion: c.chatDeleteVersion,
-    setCachedChatRecords: c.setCachedChatRecords,
-    apiImMessages: () => new Promise(resolve => pending.push(resolve)),
-    apiResCode: (r: any) => r.code, apiResData: (r: any) => r.data, SUCCESS_CODE: "ok",
-    readString: (r: any, k: string) => String(r[k] ?? ""), readNumber: (r: any, k: string, fallback: number) => r[k] ?? fallback,
-    readBool: (r: any, k: string) => r[k] === true,
-  }, "APP-ANDROID");
-  const timeline = new Timeline({ session: { convId: { value: "group" }, isChatCurrent: () => true }, realtime: { scheduleReadRefresh: vi.fn() } });
+  const timeline = new Timeline({ session: { convId: ref("group"), isChatCurrent: () => true }, realtime: { scheduleReadRefresh: vi.fn() } });
   timeline.mergeSyncedMessages = vi.fn();
-  const request = timeline.silentSyncLatest();
-  c.patchCachedChatReaction("group", "one", [{ emoji: "👍" }]);
-  pending.shift()!({ code: "ok", data: { records: [{ convId: "group", msgId: "one", seq: 1, reactions: [] }], hasMore: false } });
-  await Promise.resolve();
-  expect(pending).toHaveLength(1);
-  pending.shift()!({ code: "ok", data: { records: [{ convId: "group", msgId: "one", seq: 1, reactions: [{ emoji: "👍" }] }], hasMore: false } });
-  await request;
-  expect(c.getCachedChatRecords("group")[0].reactions).toEqual([{ emoji: "👍" }]);
-  expect(timeline.mergeSyncedMessages).toHaveBeenCalledOnce();
+  const pending = { msgId: "pending", seq: 0, local: true };
+  timeline.messages.value = [row(2), row(10), row(20), row(21), pending];
+  const sync = timeline.silentSyncLatest();
+  timeline.messages.value.push(row(41));
+  await sync;
+  expect(history.mock.calls.map(args => args[1])).toEqual([0, 21]);
+  expect(timeline.messages.value).toEqual([row(2), row(20), pending, row(41)]);
+  expect(timeline.hasMore.value).toBe(false); // already reached the beginning via older pages
 });
 
-it.each(["ok", "error"])("does not overwrite a newer reaction event with a stale %s response", async code => {
-  let version = 0;
+it("keeps concurrent changes in history and reconnect responses without retrying either", async () => {
+  const c = cache();
+  const pending: Array<(r: any) => void> = [];
+  const request = vi.fn(() => new Promise(resolve => pending.push(resolve)));
+  const api = loadUtsClass("servers/im.uts", "({apiImMessages, apiImSync})", {
+    ...c, request, UTSJSONObject: class {}, SUCCESS_CODE: "ok",
+    apiResCode: (r: any) => r.code, apiResData: (r: any) => r.data,
+  }, "APP-ANDROID");
+  const history = api.apiImMessages("group", 0, 20);
+  const sync = api.apiImSync({ deviceId: "test" });
+  const row = { convId: "group", msgId: "one", reactions: [] };
+  const removed = { convId: "group", msgId: "two" };
+  const other = { ...removed, convId: "other" };
+  const reactions = [{ emoji: "👍" }];
+  c.patchCachedChatReaction("group", "one", reactions);
+  c.removeCachedChatRecord("group", "two");
+  pending[0]({ code: "ok", data: { records: [{ ...row }] } });
+  pending[1]({ code: "ok", data: { messages: [{ ...row }, removed, other] } });
+  expect((await history).data.records).toEqual([{ ...row, reactions }]);
+  expect((await sync).data.messages).toEqual([{ ...row, reactions }, other]);
+  expect(request).toHaveBeenCalledTimes(2);
+});
+
+it.each(["ok", "error"])("preserves a newer reaction on the same message after a stale %s response", async code => {
+  const c = cache();
   let finish: (result: any) => void = () => {};
   const Actions = loadUtsClass("pages/message/components/chat-view-runtime/chat-message-actions.uts", "ChatMessageActions", {
-    ref, computed, chatDeleteVersion: () => version, SUCCESS_CODE: "ok",
+    ...c, ref, computed, SUCCESS_CODE: "ok", ImReaction: class {},
     apiImMsgAddReaction: () => new Promise(resolve => { finish = resolve; }),
-    apiResCode: (r: any) => r.code, apiResMessage: () => "failed", t: (s: string) => s,
-    uni: { showToast: vi.fn() },
+    apiResCode: (r: any) => r.code, apiResData: (r: any) => r.data, apiResMessage: () => "failed",
+    parseReactions: (raw: any) => raw, t: (s: string) => s, uni: { showToast: vi.fn() },
   }, "APP-ANDROID");
-  const sync = vi.fn();
+  const row = { msgId: "one", reactions: [] };
   const actions = new Actions({
-    session: { convId: { value: "group" }, isChatCurrent: () => true, isImSessionCurrent: () => true },
-    timeline: { silentSyncLatest: sync },
+    session: { convId: ref("group"), myUserId: ref("me"), myDisplayName: ref("me"), isChatCurrent: () => true, isImSessionCurrent: () => true },
+    timeline: { messages: ref([row]), historyCache: { forgetRecord: vi.fn() } },
+    media: { scheduleChatMediaRefresh: vi.fn() },
   });
   actions.recordEmojiUsage = vi.fn();
-  actions.myEmojisOf = () => [];
-  actions.applyOptimisticReaction = () => [];
-  actions.rollbackReaction = vi.fn();
-  actions.applyReactionSnapshot = vi.fn();
-  const request = actions.handleActionReact({ msgId: "one" }, "👍");
-  version++;
+  const pending = actions.handleActionReact(row, "👍");
+  const latest = [{ emoji: "😊", userId: "peer" }];
+  actions.applyReactionSnapshot("one", latest);
   finish({ code, data: { reactions: [] } });
-  await request;
-  expect(actions.applyReactionSnapshot).not.toHaveBeenCalled();
-  expect(actions.rollbackReaction).not.toHaveBeenCalled();
-  expect(sync).toHaveBeenCalledOnce();
+  await pending;
+  expect(row.reactions).toEqual(latest);
+  const failed = actions.handleActionReact(row, "👍");
+  c.patchCachedChatReaction("group", "another", []);
+  finish({ code: "error" });
+  await failed;
+  expect(row.reactions).toEqual(latest);
 });

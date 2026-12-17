@@ -36,6 +36,17 @@ object ShareInbox {
 
     private fun inboxRoot(context: Context): File = File(context.filesDir, INBOX_DIR)
 
+    /** 极轻量的同步探测：冷启动时用于决定是否先隐藏主界面、直接进入 im-forward，避免消息页闪一下。 */
+    @JvmStatic
+    fun hasPendingShare(context: Context): Boolean {
+        val dirs = inboxRoot(context).listFiles() ?: return false
+        for (dir in dirs) {
+            if (!dir.isDirectory || !SAFE_ID.matches(dir.name)) continue
+            if (File(dir, "manifest.json").isFile) return true
+        }
+        return false
+    }
+
     @JvmStatic
     fun listPendingShares(context: Context): String {
         cleanupStale(context)
@@ -141,14 +152,23 @@ object ShareInbox {
         var totalBytes = 0L
 
         val textRaw = intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()?.trim() ?: ""
-        val subjectRaw = intent.getCharSequenceExtra(Intent.EXTRA_SUBJECT)?.toString()?.trim() ?: ""
+        val subjectRaw = (intent.getCharSequenceExtra(Intent.EXTRA_SUBJECT)?.toString()
+            ?: intent.getCharSequenceExtra(Intent.EXTRA_TITLE)?.toString())?.trim() ?: ""
         val text = when {
             textRaw.isNotEmpty() -> textRaw
             subjectRaw.isNotEmpty() -> subjectRaw
             else -> ""
         }
         if (text.isNotEmpty() && items.length() < MAX_ITEMS) {
-            items.put(JSONObject().put("kind", "text").put("text", text.take(MAX_TEXT_LENGTH)))
+            val urlMatch = Regex("https?://[^\\s]+").find(textRaw)?.value
+            if (urlMatch != null) {
+                val title = subjectRaw.ifEmpty { textRaw.replace(urlMatch, "").trim() }
+                val urlItem = JSONObject().put("kind", "url").put("url", urlMatch.take(MAX_TEXT_LENGTH))
+                if (title.isNotEmpty()) urlItem.put("text", title.take(MAX_TEXT_LENGTH))
+                items.put(urlItem)
+            } else {
+                items.put(JSONObject().put("kind", "text").put("text", text.take(MAX_TEXT_LENGTH)))
+            }
         }
 
         val uris = LinkedHashSet<String>()

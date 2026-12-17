@@ -40,6 +40,36 @@ describe("通用消息卡片", () => {
       .toMatchObject({ desc: "正文", fields: [], actions: [] });
   });
 
+  it("解析链接卡片的封面图与来源字段", () => {
+    const card = parseImMessageCard({
+      kind: "link",
+      title: "小红书标题",
+      desc: "摘要",
+      actionUrl: "https://www.xiaohongshu.com/discovery/item/1",
+      imageUrl: "https://img.example/cover.jpg",
+      sourceName: "小红书",
+      sourceHost: "xiaohongshu.com",
+    });
+    expect(card).toMatchObject({
+      kind: "link",
+      title: "小红书标题",
+      desc: "摘要",
+      actionUrl: "https://www.xiaohongshu.com/discovery/item/1",
+      imageUrl: "https://img.example/cover.jpg",
+      sourceName: "小红书",
+      sourceHost: "xiaohongshu.com",
+    });
+    expect(parseImMessageCard({
+      kind: "link",
+      title: "兼容旧字段",
+      image: "https://img.example/old.jpg",
+      siteName: "站名",
+    })).toMatchObject({
+      imageUrl: "https://img.example/old.jpg",
+      sourceName: "站名",
+    });
+  });
+
   it("历史卡缺失态可点，未知状态和非待处理状态不可点", () => {
     const values = [null, {}, { state: "" }, { state: "pending" }, { state: "done" },
       { state: "stale" }, { state: "forbidden" }, { state: "future" }, { state: true }];

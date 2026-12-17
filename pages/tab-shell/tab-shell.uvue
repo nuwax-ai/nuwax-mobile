@@ -5,7 +5,7 @@
     <app-privacy-consent v-if="appEntryStage == 'privacy'" @accepted="acceptPrivacy" />
     <!-- #endif -->
     <login-content v-if="appEntryStage == 'login'" :initial-redirect="appEntryLoginReturn" />
-    <main-tab-content v-if="appEntryStage == 'main'" ref="mainContentRef" :visible="pageVisible" :page-ready="pageReady" />
+    <main-tab-content v-if="appEntryStage == 'main' && !deferMainForIncomingShare" ref="mainContentRef" :visible="pageVisible" :page-ready="pageReady" />
     <meeting-invite-banner v-if="appEntryStage == 'main' && pageVisible" />
     <!-- #ifdef APP-ANDROID || APP-IOS || APP-HARMONY -->
     <return-to-call v-if="appEntryStage == 'main' && pageVisible" />
@@ -40,7 +40,7 @@ import eventBus from "@/utils/eventBus";
 import { IM_SESSION_READY } from "@/utils/im/imSessionScope";
 import { hasAppPrivacyConsent, prepareAppPrivacyConsent } from "@/utils/appPrivacyConsent";
 import { routeIncomingQrLogin } from "@/utils/qrLoginNavigation";
-import { consumePendingIncomingShare } from "@/utils/share/incomingShare";
+import { consumePendingIncomingShare, hasPendingIncomingShare } from "@/utils/share/incomingShare";
 import { scheduleImPushAfterLogin } from "@/utils/im/imPushClient";
 // #endif
 // #ifdef APP-ANDROID || APP-IOS || APP-HARMONY
@@ -54,10 +54,13 @@ import { schedulePushBackgroundGuideAfterLogin } from "@/utils/push/pushBackgrou
 const pageVisible = ref<boolean>(false);
 const pageReady = ref<boolean>(false);
 const mainContentRef = ref<ComponentPublicInstance | null>(null);
+const deferMainForIncomingShare = ref<boolean>(false);
 let disposed = false;
 // #ifdef APP
 // 首次渲染就选择有内容的界面，不创建空白中转页，也不等待业务网络请求。
 const entryOwner = attachAppEntry();
+// 冷启动时若收件箱已有第三方分享，先不挂载消息主界面，直接进入 im-forward，避免消息页闪一下。
+deferMainForIncomingShare.value = hasPendingIncomingShare();
 let coldStartPending = true;
 let pushScheduled = false;
 
@@ -67,6 +70,27 @@ function handleImSessionReady(_event: any): void {
   prefetchLoginGuideStep();
 }
 eventBus.on(IM_SESSION_READY, handleImSessionReady);
+
+function openPendingShareAndReleaseHold(): void {
+  if (disposed) {
+    return;
+  }
+  void consumePendingIncomingShare().then((opened: boolean): void => {
+    if (disposed) {
+      return;
+    }
+    if (!opened) {
+      deferMainForIncomingShare.value = false;
+      return;
+    }
+    // navigateTo 已经发起，等页面切换完成后再恢复底层主界面；用户在 im-forward 返回时 onShow 也会立即恢复。
+    setTimeout((): void => {
+      if (!disposed) {
+        deferMainForIncomingShare.value = false;
+      }
+    }, 300);
+  });
+}
 
 function continueEntry(): void {
   if (disposed || !hasAppPrivacyConsent()) return;
@@ -84,12 +108,16 @@ function continueEntry(): void {
     if (disposed) return;
     if (takeAppEntryColdStart()) {
       const handledQr = routeIncomingQrLogin(hasAppEntryToken(), "", true);
-      if (!handledQr) {
-        void consumePendingIncomingShare();
+      if (handledQr) {
+        deferMainForIncomingShare.value = false;
+      } else {
+        openPendingShareAndReleaseHold();
       }
     } else if (appEntryStage.value == "main" && hasAppEntryToken()) {
       // 根页面被登录回跳 / reLaunch 重建时，不重放冷启动链接，但收件箱仍要继续消费。
-      void consumePendingIncomingShare();
+      openPendingShareAndReleaseHold();
+    } else {
+      deferMainForIncomingShare.value = false;
     }
   });
 }
@@ -99,7 +127,7 @@ watch(appEntryStage, (stage: string) => {
   if (disposed || stage != "main" || !pageReady.value || !hasAppEntryToken()) return;
   nextTick((): void => {
     if (!disposed) {
-      void consumePendingIncomingShare();
+      openPendingShareAndReleaseHold();
     }
   });
 });
@@ -127,7 +155,14 @@ onLoad((options: OnLoadOptions) => {
   });
   // #endif
 });
-onShow(() => { pageVisible.value = true; });
+onShow(() => {
+  pageVisible.value = true;
+  // #ifdef APP
+  if (pageReady.value && appEntryStage.value == "main") {
+    deferMainForIncomingShare.value = hasPendingIncomingShare() && hasAppEntryToken();
+  }
+  // #endif
+});
 onHide(() => { pageVisible.value = false; });
 onReady(() => {
   pageReady.value = true;

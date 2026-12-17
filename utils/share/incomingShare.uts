@@ -13,10 +13,12 @@ import {
   ImForwardSession,
   openImForward,
 } from "@/utils/im/imForwardSession";
+import { extractFirstHttpUrl } from "@/utils/share/linkPreview";
 // #ifdef APP
 import {
   cleanupStaleShares,
   finishShare,
+  hasPendingShares,
   listPendingShares,
 } from "@/uni_modules/nuwax-share-target";
 // #endif
@@ -65,6 +67,8 @@ function buildSession(payload: UTSJSONObject): ImForwardSession | null {
   const items = rawItems as UTSJSONObject[];
   const texts: string[] = [];
   const attachments: ImForwardAttachment[] = [];
+  let linkUrl = "";
+  let linkTitle = "";
 
   for (let i = 0; i < items.length; i++) {
     const item = items[i];
@@ -72,12 +76,28 @@ function buildSession(payload: UTSJSONObject): ImForwardSession | null {
     if (kind == "text") {
       const text = readString(item, "text").trim();
       if (text.length > 0) {
+        if (linkUrl.length == 0) {
+          const foundUrl = extractFirstHttpUrl(text);
+          if (foundUrl.length > 0) {
+            linkUrl = foundUrl;
+            const rest = text.replace(foundUrl, "").trim();
+            if (linkTitle.length == 0 && rest.length > 0) {
+              linkTitle = rest.length > 120 ? rest.substring(0, 120) : rest;
+            }
+          }
+        }
         texts.push(text);
       }
     } else if (kind == "url") {
       const url = readString(item, "url").trim();
       if (url.length > 0) {
         const label = readString(item, "text").trim();
+        if (linkUrl.length == 0) {
+          linkUrl = url;
+          if (label.length > 0 && label != url) {
+            linkTitle = label.length > 120 ? label.substring(0, 120) : label;
+          }
+        }
         if (label.length > 0 && label != url) {
           texts.push(`${label}\n${url}`);
         } else {
@@ -105,6 +125,23 @@ function buildSession(payload: UTSJSONObject): ImForwardSession | null {
     }
   }
 
+  if (linkUrl.length > 0 && linkTitle.length == 0) {
+    for (let i = 0; i < texts.length; i++) {
+      const candidateText = texts[i].trim();
+      if (candidateText.length == 0 || candidateText == linkUrl) {
+        continue;
+      }
+      const withoutUrl = candidateText.replace(linkUrl, "").trim();
+      const fallback = withoutUrl.length > 0
+        ? withoutUrl
+        : (extractFirstHttpUrl(candidateText).length == 0 ? candidateText : "");
+      if (fallback.length > 0) {
+        linkTitle = fallback.length > 120 ? fallback.substring(0, 120) : fallback;
+        break;
+      }
+    }
+  }
+
   const body = texts.join("\n");
   if (body.length == 0 && attachments.length == 0) {
     return null;
@@ -115,10 +152,24 @@ function buildSession(payload: UTSJSONObject): ImForwardSession | null {
   session.shareId = id;
   session.shareBody = body;
   session.attachments = attachments;
-  session.shareTitle = body.length > 0
-    ? body.substring(0, Math.min(40, body.length))
-    : "";
+  session.linkUrl = linkUrl;
+  session.linkTitle = linkTitle;
+  session.shareTitle = linkTitle.length > 0
+    ? linkTitle
+    : (body.length > 0 ? body.substring(0, Math.min(40, body.length)) : "");
   return session;
+}
+
+/** 同步探测收件箱是否有待处理分享，用于冷启动 / 回前台时先隐藏主界面，避免消息页闪一下。 */
+export function hasPendingIncomingShare(): boolean {
+  // #ifdef APP
+  try {
+    return hasPendingShares();
+  } catch (_error) {
+    return false;
+  }
+  // #endif
+  return false;
 }
 
 /** 清理超过保留期的收件箱，每次进程只执行一次。 */

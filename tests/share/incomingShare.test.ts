@@ -2,6 +2,15 @@ import { describe, expect, it, vi } from "vitest";
 import { loadUtsClass } from "../im/runtimeHarness";
 
 const forward = loadUtsClass("utils/im/imForwardSession.uts", "({ ImForwardAttachment, ImForwardSession })", {});
+const linkPreview = loadUtsClass(
+  "utils/share/linkPreview.uts",
+  "({ extractFirstHttpUrl, siteNameOfUrl, parseSharedLinkHtml })",
+  {},
+) as {
+  extractFirstHttpUrl: (text: string) => string;
+  siteNameOfUrl: (url: string) => string;
+  parseSharedLinkHtml: (html: string) => { title: string; desc: string; siteName: string };
+};
 
 function loadIncomingShare(options: {
   raw: string;
@@ -13,6 +22,7 @@ function loadIncomingShare(options: {
   const finished: Array<{ id: string; deleteFiles: boolean }> = [];
   const scope = {
     ...(forward as Record<string, unknown>),
+    extractFirstHttpUrl: linkPreview.extractFirstHttpUrl,
     hasAppPrivacyConsent: () => options.privacy !== false,
     hasLoginSession: () => options.login !== false,
     isOnLoginPage: () => false,
@@ -64,7 +74,9 @@ describe("incoming share", () => {
     expect(session.mode).toBe("incoming_share");
     expect(session.shareId).toBe("share-1");
     expect(session.shareBody).toBe("看看这个\n文章标题\nhttps://example.com/a");
-    expect(session.shareTitle).toBe("看看这个\n文章标题\nhttps://example.com/a");
+    expect(session.shareTitle).toBe("文章标题");
+    expect(session.linkUrl).toBe("https://example.com/a");
+    expect(session.linkTitle).toBe("文章标题");
     expect(session.attachments).toHaveLength(1);
     expect(session.attachments[0]).toMatchObject({
       kind: "image",
@@ -100,6 +112,32 @@ describe("incoming share", () => {
     const alreadyForward = loadIncomingShare({ raw, route: "subpackages/pages/im-forward/im-forward" });
     await expect(alreadyForward.api.consumePendingIncomingShare()).resolves.toBe(false);
     expect(alreadyForward.scope.listPendingShares).not.toHaveBeenCalled();
+  });
+
+  it("extracts a link and title from text-only shares", async () => {
+    const raw = JSON.stringify([
+      { id: "link-text", items: [{ kind: "text", text: "文章标题 https://example.com/post/1" }] },
+    ]);
+    const { api, opened } = loadIncomingShare({ raw });
+    await expect(api.consumePendingIncomingShare()).resolves.toBe(true);
+    expect(opened[0].linkUrl).toBe("https://example.com/post/1");
+    expect(opened[0].linkTitle).toBe("文章标题");
+  });
+
+  it("parses Open Graph metadata for link card previews", () => {
+    const html = `<!doctype html><html><head>
+      <title>备用标题</title>
+      <meta property="og:title" content="小红书 &amp; 分享" />
+      <meta property="og:description" content="一篇有用的笔记" />
+      <meta property="og:site_name" content="小红书" />
+      <meta property="og:image" content="https://img.example/cover.jpg" />
+    </head><body></body></html>`;
+    const preview = linkPreview.parseSharedLinkHtml(html);
+    expect(preview.title).toBe("小红书 & 分享");
+    expect(preview.desc).toBe("一篇有用的笔记");
+    expect(preview.siteName).toBe("小红书");
+    expect(preview.imageUrl).toBe("https://img.example/cover.jpg");
+    expect(linkPreview.siteNameOfUrl("https://www.xiaohongshu.com/discovery/item/1")).toBe("xiaohongshu.com");
   });
 
   it("forwards finish requests and ignores empty share ids", () => {

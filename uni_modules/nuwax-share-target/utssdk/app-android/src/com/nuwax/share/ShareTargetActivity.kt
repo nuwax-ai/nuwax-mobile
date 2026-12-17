@@ -25,8 +25,6 @@ class ShareTargetActivity : Activity() {
             finish()
             return
         }
-        // 大文件复制可能持续数秒，先给用户一个轻量反馈，避免点完分享看起来没反应。
-        Toast.makeText(this, "正在导入分享内容…", Toast.LENGTH_SHORT).show()
         val appContext = applicationContext
         val ref = WeakReference(this)
         worker = Thread({

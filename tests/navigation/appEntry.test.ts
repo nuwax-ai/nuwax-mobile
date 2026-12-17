@@ -43,6 +43,7 @@ function setup(consent = true, initialToken = '', platforms?: string[]) {
     IM_SESSION_READY: 'im_session_ready',
     prefetchLoginGuideStep: vi.fn(),
     consumePendingIncomingShare: vi.fn(async () => false),
+    hasPendingIncomingShare: vi.fn(() => false),
     uni: {
       getStorageSync: (name: string) => storage[name], reLaunch: vi.fn(), navigateBack: vi.fn(), switchTab: vi.fn(),
       navigateTo: vi.fn(),

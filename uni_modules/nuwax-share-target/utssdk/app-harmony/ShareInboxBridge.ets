@@ -38,6 +38,7 @@ const STALE_MS = 7 * 24 * 60 * 60 * 1000;
 /** 鸿蒙 EntryAbility 分享收件桥接：收件、读取、清理，供主 App 与 EntryAbility 注入代码共用。 */
 export class ShareInboxBridge {
   private static queue: Promise<void> = Promise.resolve();
+  private static pendingCaptures: number = 0;
 
   private static inboxRoot(context: common.UIAbilityContext): string {
     return `${context.filesDir}/${INBOX_DIR}`;
@@ -56,11 +57,30 @@ export class ShareInboxBridge {
     if (want == null || want.action !== 'ohos.want.action.sendData') {
       return;
     }
-    ShareInboxBridge.queue = ShareInboxBridge.queue
-      .then(() => ShareInboxBridge.writeShare(context, want))
-      .catch((error: BusinessError) => {
-        console.error(`[ShareTarget][harmony] capture failed: ${error.code} ${error.message}`);
-      });
+    ShareInboxBridge.pendingCaptures += 1;
+    ShareInboxBridge.queue = ShareInboxBridge.queue.then(() => ShareInboxBridge.processCapture(context, want));
+  }
+
+  private static async processCapture(context: common.UIAbilityContext, want: Want): Promise<void> {
+    try {
+      await ShareInboxBridge.writeShare(context, want);
+    } catch (error) {
+      const e = error as BusinessError;
+      console.error(`[ShareTarget][harmony] capture failed: ${e.code} ${e.message}`);
+    } finally {
+      ShareInboxBridge.pendingCaptures = Math.max(0, ShareInboxBridge.pendingCaptures - 1);
+    }
+  }
+
+  /** 极轻量的同步探测：冷启动 / 回前台时决定是否隐藏主界面，直接进入 im-forward。 */
+  static hasPendingShare(context: common.UIAbilityContext): boolean {
+    if (ShareInboxBridge.pendingCaptures > 0) return true;
+    try {
+      const names = fs.listFileSync(ShareInboxBridge.inboxRoot(context));
+      return names.length > 0;
+    } catch (_error) {
+      return false;
+    }
   }
 
   private static async writeShare(context: common.UIAbilityContext, want: Want): Promise<void> {

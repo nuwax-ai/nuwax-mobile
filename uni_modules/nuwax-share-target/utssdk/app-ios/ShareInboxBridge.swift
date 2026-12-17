@@ -41,6 +41,25 @@ public final class ShareInboxBridge {
         return relative.hasPrefix("files/")
     }
 
+    /// 极轻量的同步探测：冷启动时决定是否隐藏消息页、直接进入 im-forward。
+    public static func hasPendingShare() -> Bool {
+        return queue.sync {
+            guard let root = containerRoot(),
+                  let dirs = try? FileManager.default.contentsOfDirectory(
+                    at: root,
+                    includingPropertiesForKeys: nil,
+                    options: [.skipsHiddenFiles]
+                  ) else {
+                return false
+            }
+            return dirs.contains { dir in
+                let id = dir.lastPathComponent
+                guard isValidId(id) else { return false }
+                return FileManager.default.fileExists(atPath: dir.appendingPathComponent("manifest.json").path)
+            }
+        }
+    }
+
     public static func listPendingShares() -> String {
         return queue.sync {
             guard let root = containerRoot() else {

@@ -119,9 +119,16 @@ final class ShareViewController: UIViewController {
       showError("无法读取分享内容")
       return
     }
-    let attachments = (context.inputItems as? [NSExtensionItem])?
-      .flatMap { $0.attachments ?? [] } ?? []
-    guard !attachments.isEmpty else {
+    let inputItems = context.inputItems as? [NSExtensionItem] ?? []
+    var providers: [(NSItemProvider, String)] = []
+    for input in inputItems {
+      let rawTitle = input.attributedTitle?.string ?? input.attributedContentText?.string ?? ""
+      let sourceTitle = rawTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+      for provider in input.attachments ?? [] {
+        providers.append((provider, sourceTitle))
+      }
+    }
+    guard !providers.isEmpty else {
       showError("没有可分享的内容")
       return
     }
@@ -129,9 +136,9 @@ final class ShareViewController: UIViewController {
       let dir = try ShareInboxWriter.createShareDirectory()
       shareDir = dir
       let filesDir = dir.appendingPathComponent("files", isDirectory: true)
-      for provider in attachments {
+      for (provider, sourceTitle) in providers {
         if items.count >= ShareInboxWriter.maxItems { break }
-        if let item = await parse(provider, filesDir: filesDir) {
+        if let item = await parse(provider, filesDir: filesDir, sourceTitle: sourceTitle) {
           let size = item.size ?? 0
           if totalBytes + size > ShareInboxWriter.maxTotalBytes {
             if let rel = item.localPath {
@@ -173,7 +180,17 @@ final class ShareViewController: UIViewController {
 
   // MARK: - 内容解析
 
-  private func parse(_ provider: NSItemProvider, filesDir: URL) async -> ShareItem? {
+  private static func firstHttpUrl(in text: String) -> String {
+    guard let regex = try? NSRegularExpression(pattern: "https?://[^\\s<>\"']+", options: []) else {
+      return ""
+    }
+    let ns = text as NSString
+    let range = NSRange(location: 0, length: ns.length)
+    guard let match = regex.firstMatch(in: text, options: [], range: range) else { return "" }
+    return ns.substring(with: match.range)
+  }
+
+  private func parse(_ provider: NSItemProvider, filesDir: URL, sourceTitle: String) async -> ShareItem? {
     if provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
       if let item = await copyFileRepresentation(provider, type: .image, filesDir: filesDir, kind: "image") {
         return item
@@ -194,18 +211,27 @@ final class ShareViewController: UIViewController {
     }
     if provider.hasItemConformingToTypeIdentifier(UTType.url.identifier) {
       if let value = await loadItem(provider, type: .url) {
-        let urlString: String?
+        let rawText: String?
         if let url = value as? URL {
-          urlString = url.absoluteString
+          rawText = url.absoluteString
         } else if let url = value as? NSURL {
-          urlString = url.absoluteString
+          rawText = url.absoluteString
         } else if let string = value as? String {
-          urlString = string
+          rawText = string
         } else {
-          urlString = nil
+          rawText = nil
         }
-        if let urlString, !urlString.isEmpty, (urlString.hasPrefix("http://") || urlString.hasPrefix("https://")) {
-          return ShareItem(kind: "url", url: urlString)
+        if let rawText {
+          let extracted = ShareViewController.firstHttpUrl(in: rawText)
+          if !extracted.isEmpty {
+            var linkTitle = sourceTitle
+            if linkTitle.isEmpty {
+              let rest = rawText.replacingOccurrences(of: extracted, with: "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+              if !rest.isEmpty { linkTitle = String(rest.prefix(120)) }
+            }
+            return ShareItem(kind: "url", text: linkTitle.isEmpty ? nil : linkTitle, url: extracted)
+          }
         }
       }
       return nil
@@ -223,6 +249,16 @@ final class ShareViewController: UIViewController {
           text = nil
         }
         if let text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+          let extracted = ShareViewController.firstHttpUrl(in: text)
+          if !extracted.isEmpty {
+            var linkTitle = sourceTitle
+            if linkTitle.isEmpty {
+              let rest = text.replacingOccurrences(of: extracted, with: "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+              if !rest.isEmpty { linkTitle = String(rest.prefix(120)) }
+            }
+            return ShareItem(kind: "url", text: linkTitle.isEmpty ? nil : linkTitle, url: extracted)
+          }
           return ShareItem(kind: "text", text: String(text.prefix(ShareInboxWriter.maxTextLength)))
         }
       }

@@ -59,7 +59,7 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("prepares multiple visible co
     chatVideoFullscreen: ref(false), createImWorkSampler: () => () => {},
     getImSessionStamp: () => "session", getApiBaseUrl: () => "https://example.com",
     lookupLocalMediaFile: async () => "/cache/video.mp4", resolveLocalMediaFile: async (_url: string, _kind: string, _conv: string, fetch: () => Promise<string>) => await fetch(),
-    buildVideoCover: build, deleteVideoCover: vi.fn(), isAuthProtectedFileUrl: () => true,
+    buildVideoCover: build, deleteVideoCover: vi.fn(), isAuthProtectedFileUrl: () => true, peekLocalVideoAspect: () => 0,
   }, platform);
   const media = new Media({ session: { convId: ref("g"), isChatCurrent: () => true, isChatActive: () => true },
     timeline: { messages: ref(rows), chatRenderWindow: ref({ start: 0, end: 2 }), chatScrolling: ref(false),
@@ -153,11 +153,21 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("does not strip an unknown pr
     ref, ChatAudioPlayback: class {}, ChatThumbnailCache: class {}, IMAGE_CHAT_WIDTH: 448, IMAGE_AVATAR_WIDTH: 192,
     chatVideoFullscreen: ref(false), createImWorkSampler: () => () => {}, lookupLocalMediaFile: s.lookup,
     isAuthProtectedFileUrl: () => true, localMediaResourceKey: () => "", getApiBaseUrl: () => "https://example.com",
+    resolveAuthProtectedFileFetchUrl: (url: string) => `https://example.com${url}`,
   }, platform);
   const media = new Media({ session: { convId: ref("g") }, timeline: { historyDiagnostics: { listInstance: "test" } } });
   media.resolveChatVideo = s.media.resolveChatVideo;
-  expect(await media.resolveVideoCoverSource("/api/f/s3/video.mp4?sk=unknown")).toBe("");
+  expect(await media.resolveVideoCoverSource("/api/f/s3/video.mp4?sk=unknown"))
+    .toBe("https://example.com/api/f/s3/video.mp4?sk=unknown");
   expect(media.resolveChatVideo).not.toHaveBeenCalled();
+});
+
+it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("signs legacy protected video paths without a persistent cache identity on %s", async (platform) => {
+  const s = setup(platform);
+  const url = "/api/f/legacy/video.mp4";
+  expect(await s.media.resolveVideoCoverSource(url)).toBe(`https://example.com${url}?ak=stream`);
+  expect(s.sign).toHaveBeenCalledWith(url);
+  expect(s.address).not.toHaveBeenCalled();
 });
 
 it("finishes the Android clock on ended without rounding up a manual pause or seeking", () => {

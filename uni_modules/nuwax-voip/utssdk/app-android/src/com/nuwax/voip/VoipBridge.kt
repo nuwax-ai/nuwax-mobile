@@ -118,12 +118,37 @@ object VoipBridge {
         "snapshot", "localEnded", "meetingInvite", "meetingInviteSignal", "busyIncoming", "error", "connected", "openPage" -> type
         else -> "other"
     }
-    private fun diagnostic(stage: String, result: String, action: String = "none", category: String = "other", value: Long = 0L) {
+    private fun diagnostic(stage: String, result: String, action: String = "none", category: String = "other",
+                           value: Long = 0L, comparison: JSONObject? = null) {
         if (!diagnosticEnabled) return
         diagnosticQueue.add(JSONObject().put("type", "nativeDiagnostic").put("scope", config.optString("scope"))
             .put("stage", stage).put("result", result).put("action", action).put("category", category).put("background", hidden)
-            .put("observedAt", System.currentTimeMillis()).put("value", value))
+            .put("observedAt", System.currentTimeMillis()).put("value", value).put("comparison", comparison))
         while (diagnosticQueue.size > 128) { if (diagnosticQueue.poll() != null) diagnosticDropped.incrementAndGet() }
+    }
+
+    private fun diagnoseSignalMatch(result: String, action: String, payload: JSONObject, call: JSONObject?) {
+        if (!diagnosticEnabled) return
+        fun compare(key: String): String {
+            val received = payload.optString(key)
+            val local = call?.optString(key).orEmpty()
+            return when {
+                received.isEmpty() && local.isEmpty() -> "missing_both"
+                received.isEmpty() -> "missing_signal"
+                local.isEmpty() -> "missing_local"
+                received == local -> "same"
+                else -> "different"
+            }
+        }
+        fun ids(source: JSONObject): JSONObject = JSONObject()
+            .put("convId", source.optString("convId"))
+            .put("callId", source.optString("callId"))
+            .put("msgId", source.optString("msgId"))
+
+        val comparison = JSONObject().put("state", call?.optString("state") ?: "none")
+            .put("convId", compare("convId")).put("callId", compare("callId")).put("msgId", compare("msgId"))
+            .put("signal", ids(payload)).put("local", call?.let { ids(it) })
+        diagnostic("signal", result, action, comparison = comparison)
     }
 
     /** 仅用于诊断的墙钟/uptime 对照，不参与通话状态与收尾决策。 */
@@ -1547,10 +1572,11 @@ object VoipBridge {
         }
         val id = payload.optString("callId")
         val signalKind = if (type in listOf("voip:cancel", "voip:timeout", "voip:decline", "voip:answered")) type.removePrefix("voip:") else "none"
-        val conv = payload.optString("convId"); if (conv.isEmpty()) { diagnostic("signal", "missing_conv", signalKind); return }
+        val conv = payload.optString("convId")
         val call = current
+        if (conv.isEmpty()) { diagnoseSignalMatch("missing_conv", signalKind, payload, call); return }
         if (call != null && conv == call.optString("convId") && VoipCallPolicy.matches(id, payload.optString("msgId"), call.optString("callId"), call.optString("msgId"))) {
-            if (signalKind != "none") diagnostic("signal", "matched", signalKind)
+            if (signalKind != "none") diagnoseSignalMatch("matched", signalKind, payload, call)
             if (type == "voip:answered") {
                 if (call.optString("calleeId") == config.optString("userId") && call.optString("acceptedDeviceId").isEmpty()) {
                     diagnostic("signal", "answered_elsewhere", "answered", "localEnded")
@@ -1569,7 +1595,7 @@ object VoipBridge {
             }
             return
         }
-        if (signalKind != "none") diagnostic("signal", "unmatched", signalKind)
+        if (signalKind != "none") diagnoseSignalMatch("unmatched", signalKind, payload, call)
         if (id.isEmpty()) return
         if (call?.optString("callId") == id) {
             if (signalKind != "none") diagnostic("signal", "conv_mismatch", signalKind)

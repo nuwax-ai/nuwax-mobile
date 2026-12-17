@@ -5,6 +5,7 @@ import android.app.Activity
 import android.app.Dialog
 import android.content.Context
 import android.graphics.Canvas
+import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Path
 import android.graphics.PointF
@@ -19,6 +20,7 @@ import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.view.animation.DecelerateInterpolator
 import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.ProgressBar
 import android.widget.TextView
 import com.davemorrissey.labs.subscaleview.ImageSource
@@ -206,6 +208,20 @@ private class ViewerDialog(
  * 手势分工：双指缩放/双击/图内平移=子 view 内建；最小缩放档且横移为主时父层拦截接管
  * 翻页；单击关闭/长按保存=子 view 外挂 detector（返回 false 不劫持内建手势）。
  */
+/** Small, session-only screen snapshots keep previously viewed pages visible while tiles decode. */
+private class PreviewSnapshots {
+    private val bitmaps = object : LinkedHashMap<String, Bitmap>(8, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Bitmap>?): Boolean {
+            if (size <= 8) return false
+            eldest?.value?.recycle()
+            return true
+        }
+    }
+    fun get(url: String): Bitmap? = bitmaps[url]?.takeUnless { it.isRecycled }
+    fun put(url: String, bitmap: Bitmap) { bitmaps.put(url, bitmap)?.recycle() }
+    fun clear() { bitmaps.values.forEach { if (!it.isRecycled) it.recycle() }; bitmaps.clear() }
+}
+
 private class PagerHost(
     context: Context,
     private val urls: List<String>,
@@ -221,6 +237,7 @@ private class PagerHost(
     private var index = openedIndex
     private val pages = HashMap<Int, PageView>()       // 活动窗口 i-1..i+1
     private val fileCache = HashMap<String, String>()  // url → 已下载临时文件
+    private val snapshots = PreviewSnapshots()
     /** 黑底遮罩（独立一层）：关闭转场时只渐隐它，图片层才能缩小露到底下的会话页。 */
     private val scrim = View(context)
     private var closing = false
@@ -300,8 +317,9 @@ private class PagerHost(
         animator?.cancel()
         animator = null
         for ((_, p) in pages) {
-            p.release()
+            p.release(false)
         }
+        snapshots.clear()
     }
 
     /**
@@ -441,7 +459,7 @@ private class PagerHost(
             var p = pages[i]
             if (p == null) {
                 // 单击关闭与返回手势同一转场（缩放回缩略图原位），不再硬切
-                val created = PageView(context, { closeWithTransition() }, save, files, fileCache)
+                val created = PageView(context, { closeWithTransition() }, save, files, fileCache, snapshots)
                 pages[i] = created
                 addView(created, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
                 val u = urls[i]
@@ -580,11 +598,13 @@ private class PageView(
     private val close: () -> Unit,
     private val save: (String) -> Unit,
     private val files: ViewerFileProvider,
-    private val fileCache: MutableMap<String, String>
+    private val fileCache: MutableMap<String, String>,
+    private val snapshots: PreviewSnapshots
 ) : FrameLayout(context) {
 
     val ssiv = SubsamplingScaleImageView(context)
     private val spinner = ProgressBar(context)
+    private val lastFrame = ImageView(context)
     private val errText = TextView(context)
     private var url = ""
     private var fileUrl = ""
@@ -600,6 +620,8 @@ private class PageView(
         ssiv.setOnImageEventListener(object : SubsamplingScaleImageView.DefaultOnImageEventListener() {
             override fun onReady() {
                 spinner.visibility = View.GONE      // 预览位图已上屏，清晰瓦片稍后流入
+                lastFrame.visibility = View.GONE
+                lastFrame.setImageDrawable(null)
                 revealFirstFrame()
                 val sW = ssiv.sWidth
                 val sH = ssiv.sHeight
@@ -641,6 +663,10 @@ private class PageView(
             }
         })
         addView(ssiv)
+        lastFrame.layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
+        lastFrame.scaleType = ImageView.ScaleType.FIT_XY
+        lastFrame.visibility = View.GONE
+        addView(lastFrame)
 
         spinner.layoutParams = LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, Gravity.CENTER)
         addView(spinner)
@@ -676,16 +702,23 @@ private class PageView(
         fileUrl = ""
         frescoBacked = false
         errText.visibility = View.GONE
-        spinner.visibility = View.VISIBLE
+        val snapshot = snapshots.get(newUrl)
+        lastFrame.setImageBitmap(snapshot)
+        lastFrame.visibility = if (snapshot != null) View.VISIBLE else View.GONE
+        spinner.visibility = if (snapshot != null) View.GONE else View.VISIBLE
         ssiv.recycle()
         // 上一张的渐显可能没跑完：一律拉回终态，新图重新从 onReady 起一段渐显
         ssiv.animate().cancel()
         ssiv.alpha = 1f
-        revealed = false
+        revealed = snapshot != null
         val cached = fileCache[newUrl]
         if (cached != null) {
-            applyFile(cached)
-            return
+            val local = File(cached.removePrefix("file://"))
+            if (local.isFile && local.length() > 0) {
+                applyFile(cached)
+                return
+            }
+            fileCache.remove(newUrl)
         }
         // 缩略图阶段 <image> 已把同一 URL 的原图编码写进 Fresco 主磁盘缓存：直接拿来解码，
         // 省掉一次分块解码前的整段下载（这条是「点开先黑屏再出图」的主要消除手段）。
@@ -780,7 +813,19 @@ private class PageView(
         return RectF(l, t, r, b)
     }
 
-    fun release() {
+    fun release(keepSnapshot: Boolean = true) {
+        if (keepSnapshot && url.isNotEmpty() && ssiv.isReady && ssiv.width > 0 && ssiv.height > 0) {
+            try {
+                val w = max(1, ssiv.width / 4)
+                val h = max(1, ssiv.height / 4)
+                val bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                val canvas = Canvas(bitmap)
+                canvas.scale(w.toFloat() / ssiv.width, h.toFloat() / ssiv.height)
+                ssiv.draw(canvas)
+                snapshots.put(url, bitmap)
+            } catch (_: OutOfMemoryError) { /* The file cache remains usable. */ }
+        }
+        lastFrame.setImageDrawable(null)
         ssiv.recycle()
     }
 }

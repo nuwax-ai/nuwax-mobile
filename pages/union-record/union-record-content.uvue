@@ -162,6 +162,9 @@
   import { computed, getCurrentInstance, nextTick, ref, watch, type ComponentPublicInstance } from "vue";
   import { createListDiagnosticPerformance } from "@/utils/diagnostics/index";
   import { createImWorkSampler } from "@/utils/diagnostics/imWork";
+  // #ifdef APP
+  import { noteLocalMediaScroll } from "@/utils/im/localMediaCache";
+  // #endif
   import { fixedImRowWindow, IM_CONTACT_ROW_HEIGHT } from "@/utils/im/rowWindow";
   import { useMainTabLifecycle } from "@/hooks/useMainTabLifecycle";
   import { createConversationNavigation } from "@/utils/im/conversationNavigation";
@@ -449,6 +452,9 @@
 
   function handleListScroll(): void {
     lastScrollEventAt = Date.now();
+    // #ifdef APP
+    noteLocalMediaScroll();
+    // #endif
     if (messagePageVisible.value) listDiagnostics.scroll(lastScrollEventAt);
     // 滚动事件 = 手势已被原生滚动接管：立即清触摸判定态（否则抬手会被误判为
     // 点击闪灰）。Android 上子视图 touchmove 在 touchslop(≈8px) 拦截后断流，
@@ -969,15 +975,29 @@
     return rows.filter((row: ImContactRow): boolean => isDirectoryContact(row) && (self == null || row.userId != self.userId)).length;
   }
 
+  let contactIconResolveTimer = 0;
+
   function resolveVisibleContactIcons(): void {
     if (!messagePageVisible.value || isAppInBackground()) return;
+    // Keep downloading and cache writes for the final visible window while a
+    // user is scrolling through a cold address book.
+    if (Date.now() - lastScrollEventAt < 250) {
+      if (contactIconResolveTimer == 0) contactIconResolveTimer = setTimeout((): void => {
+        contactIconResolveTimer = 0;
+        resolveVisibleContactIcons();
+      }, 250);
+      return;
+    }
     const rows = visibleContactRows;
     resolveContactRowsIcons(rows != null ? rows : acceptedContacts.value.slice(0, firstContactWindow.end));
   }
 
   function handleContactWindowChange(rows: ImContactRow[]): void {
     visibleContactRows = rows;
-    resolveVisibleContactIcons();
+    if (contactIconResolveTimer == 0) contactIconResolveTimer = setTimeout((): void => {
+      contactIconResolveTimer = 0;
+      resolveVisibleContactIcons();
+    }, 250);
     sampleContactWindow("update", acceptedContacts.value.length, visibleAcceptedContactCount(), 0);
   }
 
@@ -3758,6 +3778,7 @@
     convRevision += 1;
     if (convRefreshTimer != 0) clearTimeout(convRefreshTimer);
     if (iconTableRefreshTimer != 0) clearTimeout(iconTableRefreshTimer);
+    if (contactIconResolveTimer != 0) clearTimeout(contactIconResolveTimer);
     if (showRefreshTimer != 0) clearTimeout(showRefreshTimer);
     if (locateAnchorTimer != 0) {
       clearTimeout(locateAnchorTimer);
@@ -3791,6 +3812,8 @@
     // 取消，回页 onShow 重新调度兜底（隐藏期解析回填的头像由彼时刷出）
     if (iconTableRefreshTimer != 0) clearTimeout(iconTableRefreshTimer);
     iconTableRefreshTimer = 0;
+    if (contactIconResolveTimer != 0) clearTimeout(contactIconResolveTimer);
+    contactIconResolveTimer = 0;
     if (showRefreshTimer != 0) clearTimeout(showRefreshTimer);
     showRefreshTimer = 0;
     // 手势标记复位（手势不可能跨隐藏期存活；3s 自清之外的兜底）

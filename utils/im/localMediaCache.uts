@@ -26,6 +26,13 @@ let activeSlot = "";
 let indexGeneration = 0;
 const occupiedNames = new Set<string>();
 const unavailablePaths = new Set<string>();
+// New avatar files remain private until their shared index commit succeeds.
+const pendingAvatarPaths = new Set<string>();
+let batchedIndexTimer = 0;
+let batchedIndexWaiters: ((ok: boolean) => void)[] = [];
+let batchedIndexGuards: (() => void)[] = [];
+let lastMediaScrollAt = 0;
+const MEDIA_SCROLL_IDLE_MS = 300;
 let index = new LocalMediaIndex();
 // Unindexed legacy files cannot safely be identified as disposable. Count them instead.
 let unindexedEntries = 0;
@@ -165,14 +172,19 @@ function readSlot(name: string): IndexSnapshot | null {
 const AVATAR_PATHS_KEY = "IM_AVATAR_PATHS_V1";
 let avatarPathsScope = "";
 
-function avatarFileNames(entries: LocalMediaEntry[], scope: string): UTSJSONObject {
+function avatarFileNames(entries: LocalMediaEntry[], scope: string, includePending: boolean = false): UTSJSONObject {
   const names = {} as UTSJSONObject;
   const prefix = scope + "\n";
   const offset = cacheDirectory().length + 1;
   for (let i = 0; i < entries.length; i++) {
     const entry = entries[i];
     if (!entry.key.startsWith(prefix)) continue;
-    if (entry.kind != "avatar" && !entry.uses.includes("avatar|")) continue;
+    if (!includePending && pendingAvatarPaths.has(entry.path)) continue;
+    let usedAsAvatar = entry.kind == "avatar";
+    for (let j = 0; j < entry.uses.length && !usedAsAvatar; j++) {
+      usedAsAvatar = entry.uses[j].startsWith("avatar|");
+    }
+    if (!usedAsAvatar) continue;
     // #ifdef APP-ANDROID
     // 旧下载器的缩略图可能串图，不能绕过隔离下载校验。
     if (entry.thumbnailSource != "isolated") continue;
@@ -249,7 +261,7 @@ export function readLocalAvatarPaths(requests: string[], storedUserId: string): 
 }
 // #endif
 
-function saveIndex(refreshAvatars: boolean = false): boolean {
+function saveIndex(refreshAvatars: boolean = false, includePendingAvatars: boolean = false): boolean {
   if (!indexAvailable || !indexWritable || indexGeneration >= 9007199254740990) return false;
   try {
     ensureDirectory();
@@ -258,8 +270,11 @@ function saveIndex(refreshAvatars: boolean = false): boolean {
     // UTS class instances can stringify as empty objects on Android. Persist
     // plain records so every field survives a process restart.
     const entries: UTSJSONObject[] = [];
+    const committedEntries: LocalMediaEntry[] = [];
     for (let i = 0; i < index.entries.length; i++) {
       const entry = index.entries[i];
+      if (!includePendingAvatars && pendingAvatarPaths.has(entry.path)) continue;
+      committedEntries.push(entry);
       const record = { key: entry.key, path: entry.path, kind: entry.kind, bytes: entry.bytes,
         storedAt: entry.storedAt, thumbnailSource: entry.thumbnailSource, conversations: entry.conversations, uses: entry.uses } as UTSJSONObject;
       if (entry.videoAspect > 0) record["videoAspect"] = entry.videoAspect;
@@ -277,11 +292,52 @@ function saveIndex(refreshAvatars: boolean = false): boolean {
     // #ifdef APP-ANDROID || APP-IOS
     if (refreshAvatars) {
       const scope = accountScope();
-      saveAvatarPaths(avatarFileNames(index.entries, scope), scope);
+      saveAvatarPaths(avatarFileNames(committedEntries, scope, includePendingAvatars), scope);
     }
     // #endif
     return true;
   } catch (_error) { indexWritable = false; return false; }
+}
+
+/** Keep synchronous index work out of an actively scrolling list. */
+export function noteLocalMediaScroll(): void { lastMediaScrollAt = Date.now(); }
+
+function flushBatchedIndex(): void {
+  batchedIndexTimer = 0;
+  const remaining = MEDIA_SCROLL_IDLE_MS - (Date.now() - lastMediaScrollAt);
+  if (remaining > 0) {
+    batchedIndexTimer = setTimeout((): void => { flushBatchedIndex(); }, remaining);
+    return;
+  }
+  const waiters = batchedIndexWaiters;
+  const guards = batchedIndexGuards;
+  batchedIndexWaiters = [];
+  batchedIndexGuards = [];
+  let ok = false;
+  try {
+    for (let i = 0; i < guards.length; i++) guards[i]();
+    ok = saveIndex(true, true);
+  } catch (_error) { /* All waiters must finish even when a guard fails. */ }
+  for (let i = 0; i < waiters.length; i++) waiters[i](ok);
+}
+
+/** Coalesce avatar writes and new conversation references into one durable snapshot. */
+function commitIndexSoon(guard: () => void): Promise<boolean> {
+  return new Promise<boolean>((resolve) => {
+    batchedIndexWaiters.push(resolve);
+    batchedIndexGuards.push(guard);
+    if (batchedIndexTimer == 0) batchedIndexTimer = setTimeout((): void => { flushBatchedIndex(); }, 100);
+  });
+}
+
+/** A cache hit is keyed by resource; references only govern selective cleanup. */
+function rememberPeekReference(entry: LocalMediaEntry, kind: string, conversation: string): void {
+  if (conversation.length == 0 || !indexWritable ||
+      (entry.conversations.includes(conversation) && entry.uses.includes(`${kind}|${conversation}`))) return;
+  index.addReference(entry, conversation, kind);
+  commitIndexSoon((): void => {}).then((ok: boolean): void => {
+    if (!ok) indexAvailable = false;
+  });
 }
 
 /** Recognize the failed first write produced by older Android builds. */
@@ -494,7 +550,7 @@ function safeExtension(key: string): string {
 
 // Positions identify immutable byte blocks; never accept arbitrary query text as a variant.
 function supportedMediaVariant(variant: string): boolean {
-  return variant.length == 0 || variant == "chat-thumb-v1-448" || variant == "video-cover-v1" || /^video-block-v1-(0|[1-9][0-9]{0,15})$/.test(variant);
+  return variant.length == 0 || variant == "chat-thumb-v1-448" || (variant == "video-cover-v1" || variant == "video-cover-v2") || /^video-block-v1-(0|[1-9][0-9]{0,15})$/.test(variant);
 }
 
 /** Forget a failed resource without deleting a file that a mounted view may still use. */
@@ -505,6 +561,9 @@ export function invalidateLocalMediaFile(url: string, variant: string = ""): voi
   if (scope.length == 0 || resource.length == 0 || !supportedMediaVariant(variant)) return;
   const key = `${scope}\n${resource}${variant.length > 0 ? "\n" + variant : ""}`;
   invalidationVersions.set(key, (invalidationVersions.get(key) ?? 0) + 1);
+  // Drop page-level resolved paths too; the owned file may be retained on disk
+  // while active views finish using it. Video byte blocks are not image paths.
+  if (!variant.startsWith("video-block-v1-")) localMediaCacheRevision++;
   loadIndex();
   if (!indexAvailable) return;
   if (!indexWritable) { indexAvailable = false; return; }
@@ -526,7 +585,7 @@ export function getLocalMediaSummary(): LocalMediaSummary {
   const scope = accountScope();
   loadIndex();
   if (!indexAvailable || scope.length == 0) return new LocalMediaSummary();
-  return summarizeLocalMedia(index.entries.filter((entry: LocalMediaEntry): boolean => !unavailablePaths.has(entry.path)), scope);
+  return summarizeLocalMedia(index.entries.filter((entry: LocalMediaEntry): boolean => !unavailablePaths.has(entry.path) && !pendingAvatarPaths.has(entry.path)), scope);
   // #endif
   // #ifndef APP
   return new LocalMediaSummary();
@@ -616,6 +675,7 @@ export function clearLocalMedia(kind: string, conversation: string): number {
 function reusableMediaEntry(key: string, resource: string): LocalMediaEntry | null {
   const entry = index.find(key);
   if (entry == null) return null;
+  if (pendingAvatarPaths.has(entry.path)) return null;
   // #ifdef APP-ANDROID
   if (entry.thumbnailSource == "suspect") return null;
   // A legacy avatar download may contain another user's image even if that user's entry is gone.
@@ -645,39 +705,68 @@ export function recentChatImageRequests(conversation: string, width: number, lim
 }
 // #endif
 
-/** 只复用当前账号、会话已打开的索引。行入窗不触发读盘，比例随下次正常索引保存落盘。 */
+/** A new Harmony cover format replaces thumbnails generated with distorted dimensions. */
+export function videoCoverCacheVariant(): string {
+  // #ifdef APP-HARMONY
+  return "video-cover-v2";
+  // #endif
+  // #ifndef APP-HARMONY
+  return "video-cover-v1";
+  // #endif
+}
+
+/** Reuse the current account's cover hint by resource; row admission does not read disk. */
 function localVideoCoverEntry(url: string, conversation: string): LocalMediaEntry | null {
-  if (!indexLoaded || !indexAvailable || conversation.length == 0) return null;
+  if (!indexLoaded || !indexAvailable) return null;
   const resource = localMediaResourceKey(url, getApiBaseUrl());
   const scope = accountScope();
   if (resource.length == 0 || scope.length == 0) return null;
-  const entry = reusableMediaEntry(`${scope}\n${resource}\nvideo-cover-v1`, resource);
-  if (entry == null || unavailablePaths.has(entry.path) || !entry.uses.includes(`video|${conversation}`)) return null;
+  const entry = reusableMediaEntry(`${scope}\n${resource}\n${videoCoverCacheVariant()}`, resource);
+  if (entry == null || unavailablePaths.has(entry.path)) return null;
+  rememberPeekReference(entry, "video", conversation);
   return entry;
 }
 
-export function peekLocalVideoAspect(url: string, conversation: string): number {
+export function peekLocalVideoAspect(url: string, conversation: string, path: string = ""): number {
   const entry = localVideoCoverEntry(url, conversation);
-  return entry != null ? entry.videoAspect : 0;
+  return entry != null && (path.length == 0 || entry.path == path) ? entry.videoAspect : 0;
 }
 
 export function rememberLocalVideoAspect(url: string, conversation: string, path: string, aspect: number): void {
   if (!(aspect > 0) || !Number.isFinite(aspect)) return;
   const entry = localVideoCoverEntry(url, conversation);
-  if (entry != null && entry.path == path) entry.videoAspect = aspect;
+  if (entry == null || entry.path != path || entry.videoAspect == aspect) return;
+  entry.videoAspect = aspect;
+  // Preserve the hint even when no other media is written before process exit.
+  // A read-only or damaged index stays read-only; the in-memory hint still works.
+  if (indexWritable) saveIndex();
 }
 
-/** Row admission must not open the index, stat files or write new conversation references. */
+/** Row admission reuses the resource immediately and batches cleanup references. */
 export function peekLocalChatImage(url: string, conversation: string, variant: string = ""): string {
-  if (!indexLoaded || !indexAvailable || conversation.length == 0 || !supportedMediaVariant(variant)) return "";
+  if (!indexLoaded || !indexAvailable || !supportedMediaVariant(variant)) return "";
   const resource = localMediaResourceKey(url, getApiBaseUrl());
   if (resource.length == 0) return "";
   const scope = accountScope();
   if (scope.length == 0) return "";
   const entry = reusableMediaEntry(`${scope}\n${resource}${variant.length > 0 ? "\n" + variant : ""}`, resource);
-  if (entry == null || unavailablePaths.has(entry.path) || !entry.uses.includes(`image|${conversation}`)) return "";
+  if (entry == null || unavailablePaths.has(entry.path)) return "";
+  rememberPeekReference(entry, "image", conversation);
   hits++; scheduleReport();
   return entry.path;
+}
+
+/** Preview is a user action: validate a synchronous hit before handing it to
+ * the system viewer, which cannot recover if the OS removed the file. */
+export function peekVerifiedLocalChatImage(url: string, conversation: string): string {
+  const path = peekLocalChatImage(url, conversation);
+  if (path.length == 0) return "";
+  try {
+    const stats = uni.getFileSystemManager().statSync(path, false);
+    if (stats.length > 0 && Number.isFinite(stats[0].stats.size) && stats[0].stats.size > 0) return path;
+  } catch (_error) { /* Treat a removed or unreadable file as a cache miss. */ }
+  unavailablePaths.add(path);
+  return "";
 }
 // #endif
 
@@ -747,7 +836,11 @@ export async function resolveLocalMediaFile(url: string, kind: string, conversat
     const result = await existing;
     if (scope == accountScope() && stamp == getImSessionStamp() && (invalidationVersions.get(key) ?? 0) == version) {
       const shared = index.find(key);
-      if (shared != null && shared.path == result) { index.addReference(shared, conversation, kind); saveIndex(kind == "avatar"); }
+      if (shared != null && shared.path == result) {
+        const oldLength = shared.conversations.length + shared.uses.length;
+        index.addReference(shared, conversation, kind);
+        if (oldLength != shared.conversations.length + shared.uses.length) saveIndex(kind == "avatar");
+      }
     }
     return (invalidationVersions.get(key) ?? 0) == version ? result : "";
   }
@@ -758,7 +851,7 @@ export async function resolveLocalMediaFile(url: string, kind: string, conversat
     const size = await fileSize(source);
     if (scope != accountScope() || stamp != getImSessionStamp() || (invalidationVersions.get(key) ?? 0) != version) return "";
     if (size <= 0) return source;
-    const extension = variant == "chat-thumb-v1-448" ? safeExtension(source) : variant == "video-cover-v1" ? "jpg" : (variant.startsWith("video-block-v1-") ? "blk" : safeExtension(resource));
+    const extension = variant == "chat-thumb-v1-448" ? safeExtension(source) : (variant == "video-cover-v1" || variant == "video-cover-v2") ? "jpg" : (variant.startsWith("video-block-v1-") ? "blk" : safeExtension(resource));
     let name = `${OWNED_PREFIX}${Date.now()}-${serial++}.${extension}`;
     while (occupiedNames.has(name)) name = `${OWNED_PREFIX}${Date.now()}-${serial++}.${extension}`;
     occupiedNames.add(name);
@@ -782,15 +875,29 @@ export async function resolveLocalMediaFile(url: string, kind: string, conversat
     if (entry != null) next.conversations = entry.conversations.slice();
     if (entry != null) next.uses = entry.uses.slice();
     index.addReference(next, conversation, kind);
+    if (kind == "avatar") pendingAvatarPaths.add(path);
     index.entries.push(next);
-    if (!saveIndex(kind == "avatar" || entry != null)) {
-      index.entries.pop();
-      if (entry != null) entry.key = key;
+    let committed = false;
+    if (kind == "avatar") committed = await commitIndexSoon((): void => {
+      if (scope == accountScope() && stamp == getImSessionStamp() && (invalidationVersions.get(key) ?? 0) == version) return;
+      const position = index.entries.indexOf(next);
+      if (position >= 0 && next.key == key) {
+        index.entries.splice(position, 1);
+        if (entry != null && index.entries.includes(entry) && entry.key.length == 0) entry.key = key;
+      }
+    });
+    else committed = saveIndex(entry != null);
+    if (kind == "avatar") pendingAvatarPaths.delete(path);
+    if (!committed) {
+      const position = index.entries.indexOf(next);
+      if (position >= 0) index.entries.splice(position, 1);
+      if (entry != null && index.entries.includes(entry)) entry.key = key;
       // Do not keep writing after a failed index commit, even if cleanup succeeds.
       indexAvailable = false;
       // Commit outcome is ambiguous: retain the file for restart reconciliation.
       return source;
     }
+    if (scope != accountScope() || stamp != getImSessionStamp() || (invalidationVersions.get(key) ?? 0) != version) return "";
     writes++; bytesWritten += size; scheduleReport();
     return path;
   })();

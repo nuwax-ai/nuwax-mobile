@@ -119,69 +119,128 @@ it("restores a prepared Harmony chat with no DOM lookup", () => {
   expect(tab.getElementById).not.toHaveBeenCalled();
 });
 
-it("restores preloading only after the message list stays visible, and cancels on leaving", () => {
+it("restores history-paused preloading soon after the message list settles, and waits out foreground pressure", () => {
   vi.useFakeTimers();
   const props = { visible: true };
+  const pressure = { value: false };
   const recover = vi.fn(() => true);
   const prepare = vi.fn();
   const stage = execute(`
     let contentMounted = true, pullChatRecoveryTimer = 0, stageAnimating = false;
     let pullGestureActive = false, closeGestureActive = false, pullChatUrl = "/chat?pullEntry=1";
+    const PULL_CHAT_HISTORY_RECOVERY_MS = 300, PULL_CHAT_PRESSURE_RECOVERY_MS = 8000;
     ${["canRecoverPullChat", "schedulePullChatRecovery"].map((name) => body(tabs, name)).join("\n")}
     return { schedule: schedulePullChatRecovery };
   `, {
     props, isAppInBackground: () => false, showCommercialTabs: { value: true },
     mainTabActivePath: { value: "/pages/message/message" }, pullChatActive: { value: false },
     pullTaskActive: { value: false }, chatWarmupBlocked: { value: true },
+    chatForegroundPressure: pressure,
     canRecoverChatWarmupOnMessageList: () => true, recoverChatWarmupOnMessageList: recover,
     preparePullChat: prepare,
   });
   stage.schedule();
-  vi.advanceTimersByTime(7999);
+  vi.advanceTimersByTime(299);
   expect(prepare).not.toHaveBeenCalled();
   props.visible = false;
   vi.advanceTimersByTime(1);
   expect(recover).not.toHaveBeenCalled();
   props.visible = true;
   stage.schedule();
-  vi.advanceTimersByTime(8000);
+  vi.advanceTimersByTime(299);
+  expect(recover).not.toHaveBeenCalled();
+  vi.advanceTimersByTime(1);
+  expect(recover).toHaveBeenCalledOnce();
+  expect(prepare).toHaveBeenCalledExactlyOnceWith("/chat?pullEntry=1");
+
+  recover.mockClear();
+  prepare.mockClear();
+  pressure.value = true;
+  stage.schedule();
+  vi.advanceTimersByTime(7999);
+  expect(recover).not.toHaveBeenCalled();
+  vi.advanceTimersByTime(1);
   expect(recover).toHaveBeenCalledOnce();
   expect(prepare).toHaveBeenCalledExactlyOnceWith("/chat?pullEntry=1");
 });
 
-it("compensates native rebound and forwards the next Harmony pull exactly once", () => {
-  vi.useFakeTimers();
+it("ends each Harmony top pull once and drops canceled or horizontal gestures", () => {
   const emit = vi.fn();
+  const source = forPlatform(conversationPane, "APP-HARMONY");
   const pane = execute(`
-    const PULL_MAX_DISTANCE = 360, HARMONY_PULL_SETTLE_MS = 300, paneScrollTop = 0;
-    let harmonyPullActive = false, harmonyPullReleased = false, harmonyPullSettleTimer = 0;
+    const PULL_MAX_DISTANCE = 360, paneScrollTop = 0;
     let pullDragging = false, pullCandidate = false, pullStartAt = 0, pullDistance = 0;
-    const harmonyPullSettling = { value: false }, harmonyPullPaneStyle = { value: "" };
-    ${["compensateHarmonyNativePull", "resetHarmonyPullGesture", "settleHarmonyPullGesture", "finishHarmonyPullGesture",
-      "handleHarmonyPulling", "handleHarmonyPullRestore"].map((name) => body(conversationPane, name)).join("\n")}
-    return { begin: () => { pullCandidate = true; },
-      pulling: handleHarmonyPulling, finish: finishHarmonyPullGesture, restore: handleHarmonyPullRestore,
-      style: harmonyPullPaneStyle };
-  `, { emit, props: { pullEntryEnabled: true, menuVisible: false, scrollLocked: false } });
+    let pullStartX = 0, pullStartY = 0;
+    ${["resetPullGesture", "emitPaneTouchMove", "handlePaneTouchStart", "handlePaneTouchMove",
+      "handlePaneTouchEnd", "handlePaneTouchCancel"].map((name) => body(source, name)).join("\n")}
+    return { start: handlePaneTouchStart, move: handlePaneTouchMove, end: handlePaneTouchEnd, cancel: handlePaneTouchCancel };
+  `, { emit, props: { pullEntryEnabled: false, menuVisible: false, scrollLocked: false } });
 
-  pane.begin();
-  pane.pulling({ detail: { dy: 200 } });
-  pane.finish();
-  pane.pulling({ detail: { dy: 35 } });
-  expect(pane.style.value).toBe("top: -35px;");
-  pane.restore();
-  expect(pane.style.value).toBe("top: 0px;");
-
-  pane.begin();
-  pane.pulling({ detail: { dy: 70 } });
-  pane.finish();
-  vi.runAllTimers();
-  pane.pulling({ detail: { dy: 25 } });
-  expect(emit.mock.calls.map(([event, distance]) => [event, distance])).toEqual([
+  const touch = (screenX: number, screenY: number) => ({ touches: [{ screenX, screenY }] });
+  pane.start(touch(100, 200));
+  pane.move(touch(103, 199));
+  pane.move(touch(100, 400));
+  pane.end(touch(100, 400));
+  pane.end(touch(100, 400));
+  pane.start(touch(100, 200));
+  pane.move(touch(180, 220));
+  pane.end(touch(180, 220));
+  pane.start(touch(100, 200));
+  pane.move(touch(100, 270));
+  pane.cancel(touch(100, 270));
+  pane.end(touch(100, 270));
+  expect(emit.mock.calls.filter(([event]) => event.startsWith("pull-gesture")).map(([event, distance]) => [event, distance])).toEqual([
     ["pull-gesture-start", undefined], ["pull-gesture-move", 200], ["pull-gesture-end", 200],
-    ["pull-gesture-start", undefined], ["pull-gesture-move", 70], ["pull-gesture-end", 70],
+    ["pull-gesture-start", undefined], ["pull-gesture-move", 70], ["pull-gesture-cancel", undefined],
   ]);
-  expect(pane.style.value).toBe("top: 0px;");
+});
+
+it("keeps Harmony Discover top pulls on one gesture path through release and cancel", () => {
+  const emit = vi.fn();
+  const callDrawerMethod = vi.fn();
+  const source = forPlatform(readFileSync("pages/discover/discover-content.uvue", "utf8"), "APP-HARMONY");
+  const methods = ["resetPullGesture", "resetEdgeSwipeGesture", "releaseDiscoverHorizontal", "discoverEarlyHorizontal",
+    "claimDiscoverHorizontal", "onDiscoverEdgeTouchStart", "onDiscoverEdgeTouchMove", "onDiscoverEdgeTouchEnd",
+    "onDiscoverEdgeTouchCancel", "handleDiscoverScroll", "handleDiscoverTouchStart", "handleDiscoverTouchMove",
+    "handleDiscoverTouchEnd", "handleDiscoverTouchCancel"];
+  const pane = execute(`
+    const PULL_MAX_DISTANCE = 360, isLoggedIn = { value: true }, discoverHorizontalLock = { value: false };
+    let discoverAxis = "", paneScrollTop = 0, pullStartX = 0, pullStartY = 0, pullStartAt = 0, pullDistance = 0;
+    let pullDragging = false, pullCandidate = false, edgeSwipeTracking = false, edgeSwipeLocked = false;
+    let edgeSwipeFired = false, edgeDrawerDragStarted = false, edgeSwipeStartX = 0, edgeSwipeStartY = 0;
+    ${methods.map((name) => body(source, name)).join("\n")}
+    return { start: handleDiscoverTouchStart, move: handleDiscoverTouchMove, end: handleDiscoverTouchEnd,
+      cancel: handleDiscoverTouchCancel, scroll: handleDiscoverScroll };
+  `, { emit, callDrawerMethod, hasOpenPopup: () => false });
+  const touch = (screenX: number, screenY: number) => {
+    const point = { screenX, screenY, clientX: 0, clientY: 0 };
+    return { touches: [point], changedTouches: [point], preventDefault() {}, stopPropagation() {} };
+  };
+
+  pane.start(touch(100, 200));
+  pane.move(touch(100, 270));
+  pane.move(touch(100, 390));
+  pane.end(touch(100, 390));
+  pane.end(touch(100, 390));
+  pane.start(touch(100, 200));
+  pane.move(touch(100, 280));
+  pane.cancel(touch(100, 280));
+
+  pane.scroll({ detail: { scrollTop: 35 } });
+  pane.start(touch(100, 200));
+  pane.move(touch(100, 370));
+  pane.end(touch(100, 370));
+  pane.scroll({ detail: { scrollTop: 0 } });
+  pane.start(touch(100, 200));
+  pane.move(touch(175, 205));
+  pane.end(touch(175, 205));
+
+  expect(emit.mock.calls.map(([event, distance]) => [event, distance])).toEqual([
+    ["pull-gesture-start", undefined], ["pull-gesture-move", 70], ["pull-gesture-move", 190], ["pull-gesture-end", 190],
+    ["pull-gesture-start", undefined], ["pull-gesture-move", 80], ["pull-gesture-cancel", undefined],
+  ]);
+  expect(callDrawerMethod).toHaveBeenCalledWith("beginOpenDrag", null, false);
+  expect(callDrawerMethod).toHaveBeenLastCalledWith("endOpenDrag", false, true);
 });
 
 it("reuses the prepared chat when the message list returns to the same target", () => {
@@ -189,6 +248,7 @@ it("reuses the prepared chat when the message list returns to the same target", 
   const unload = vi.fn();
   let promptSelection = 0;
   execute(`
+    const harmonyPullCanOpenChat = true;
     let pullChatUrl = "", pullChatOptions = null, pullChatShown = false, stageChatEl = null;
     const stageAnimating = false, pullGestureActive = false, closeGestureActive = false;
     const pullChatPrepared = { value: false }, pullChatActive = { value: false }, pullChatKey = { value: 0 };
@@ -234,13 +294,17 @@ it.each([
       "discardPreparedChat", "releasePausedPullChat", "preparePullChat", "mountPullChat",
       "isPreparedChatCurrent", "initPreparedChat", "showPreparedChat", "handlePullGestureStart",
       "handlePullGestureMove", "applyPullFrame", "handlePullGestureEnd", "handlePullGestureCancel"];
-    if (platform !== "APP-HARMONY") methods.push("translatePullShell", "clearShellTransform");
+    if (platform === "APP-HARMONY") methods.push("finishHarmonyPullFeedback", "clearHarmonyPullSettleTimer",
+      "waitForHarmonyPullEntry", "handlePullEntrySettled");
+    else methods.push("translatePullShell", "clearShellTransform");
     const stage = execute(`
       let pullChatUrl = "", pullChatOptions = null, stageChatEl = null, pullChatShown = false;
       let pullChatReady = false, pullFrameDistance = 0, pullCommitPending = false;
+      const harmonyPullChatSettled = { value: false };
+      let harmonyPullSettleTimer = 0;
       let pullChatLayoutPending = false, pullChatLayoutTimer = 0, pullChatInitTimer = 0;
       let stageAnimating = false, pullGestureActive = false, closeGestureActive = false;
-      let pullArmed = false, pullReachedTrigger = false, pullHapticFired = false;
+      let pullArmed = false, pullReachedTrigger = false, pullHapticFired = false, harmonyPullCanOpenChat = true, harmonyDeferredPullChatUrl = "";
       const contentMounted = true, pullChatKey = { value: 0 }, pullHintReached = { value: false };
       const pullChatPrepared = { value: true }, pullChatActive = { value: false }, activeIndex = { value: 0 };
       const pullChatRef = { value: null }, PULL_TRIGGER_PX = 182, PULL_FAST_MIN_PX = 142, PULL_FAST_VELOCITY = 900;
@@ -252,11 +316,13 @@ it.each([
       function unloadPreparedChat() { pullChatReady = false; pullChatRef.value = null; }
       ${methods.map((name) => body(source, name)).join("\n")}
       return { releasePausedPullChat, preparePullChat, pullChatActive, start: handlePullGestureStart, move: handlePullGestureMove,
-        end: handlePullGestureEnd, cancel: handlePullGestureCancel, pullChatRef, pullChatPrepared };
+        settled: typeof handlePullEntrySettled === "function" ? handlePullEntrySettled : null, pullChatKey,
+        end: handlePullGestureEnd, cancel: handlePullGestureCancel, reset: resetPullStage, pullChatRef, pullChatPrepared };
     `, {
       props: { visible: true }, showCommercialTabs: { value: true }, isAppInBackground: () => false,
       nextTick: (fn: () => void) => ticks.push(fn), chatWarmupBlocked: blocked,
       makePullChatOptions: () => ({ convId: "42" }), samplePullChatPrepare: mount,
+      samplePullChatReuse() {},
       pullPreviewUrl: previewUrl, pullPreviewEl: { value: null }, pullShellEl: currentShell,
       pullDiagnostics: { start() {}, move() {}, record() {} }, pullShellFallback: fallback, uni: { getElementById: () => null },
       invalidateShellHome() {}, clearStageAnimationTimer() {}, setStageTransition() {},
@@ -264,12 +330,61 @@ it.each([
       firePullHaptic() {}, commitPullStage: commit, paint,
       applyHarmonyPullFrame: (distance: number) => paint(`translateY(${distance}px)`),
     });
+    const url = "/pages/message/chat?convId=42&pullEntry=1";
+    if (platform === "APP-HARMONY") {
+      stage.pullChatActive.value = true;
+      stage.releasePausedPullChat();
+      expect(stage.pullChatPrepared.value).toBe(true);
+      stage.pullChatActive.value = false;
+      stage.releasePausedPullChat();
+      expect(stage.pullChatPrepared.value).toBe(true);
+
+      // The backend target may arrive while the list is already following a pull.
+      stage.start(false);
+      stage.move(210);
+      stage.preparePullChat(url);
+      stage.end(210, 0);
+      expect(mount).not.toHaveBeenCalled();
+      expect(commit).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(200);
+      expect(mount).toHaveBeenCalledOnce();
+      const generation = stage.pullChatKey.value;
+      stage.pullChatRef.value = { $callMethod: call };
+      flush();
+
+      // The first entry waits for visible data. An obsolete generation cannot open it.
+      stage.start();
+      stage.move(distance);
+      stage.end(distance, velocity);
+      expect(previewUrl.value).toBe(url);
+      expect(commit).not.toHaveBeenCalled();
+      stage.settled(generation - 1);
+      expect(commit).not.toHaveBeenCalled();
+      stage.settled(generation);
+      stage.settled(generation);
+      expect(commit).toHaveBeenCalledOnce();
+      expect(previewUrl.value).toBe("");
+
+      // Closing after deep pagination leaves the same populated chat behind the list.
+      stage.reset(false);
+      stage.releasePausedPullChat();
+      stage.preparePullChat(url);
+      stage.start();
+      stage.move(distance);
+      expect(previewUrl.value).toBe("");
+      expect(stage.pullChatKey.value).toBe(generation);
+      stage.end(distance, velocity);
+      expect(mount).toHaveBeenCalledOnce();
+      expect(commit).toHaveBeenCalledTimes(2);
+      expect(call.mock.calls.filter(([method]) => method === "initFromOptions")).toHaveLength(1);
+      expect(blocked.value).toBe(true);
+      return;
+    }
     stage.pullChatActive.value = true;
     stage.releasePausedPullChat();
     expect(stage.pullChatPrepared.value).toBe(true);
     stage.pullChatActive.value = false;
     stage.releasePausedPullChat();
-    const url = "/pages/message/chat?convId=42&pullEntry=1";
     stage.preparePullChat(url);
     expect(stage.pullChatPrepared.value).toBe(false);
     stage.start();
@@ -302,7 +417,8 @@ it.each([
     stage.start();
     stage.move(210);
     expect(previewUrl.value).toBe(url);
-    stage.preparePullChat("/pages/message/chat?convId=43&pullEntry=1");
+    const replacementUrl = "/pages/message/chat?convId=43&pullEntry=1";
+    stage.preparePullChat(replacementUrl);
     stage.end(210, 0);
     vi.advanceTimersByTime(200);
     expect(mount).not.toHaveBeenCalled();
@@ -313,8 +429,7 @@ it.each([
     stage.start();
     for (const dy of [45, distance]) {
       stage.move(dy);
-      if (platform === "APP-HARMONY") expect(paint).toHaveBeenLastCalledWith(`translateY(${dy}px)`);
-      else expect(fallback.value).toContain(`translateY(${dy}px)`);
+      expect(fallback.value).toContain(`translateY(${dy}px)`);
     }
     expect(mount).not.toHaveBeenCalled();
     currentShell.value = shellNode;

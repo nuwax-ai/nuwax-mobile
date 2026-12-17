@@ -1,7 +1,7 @@
 # Android 厂商 VoIP 推送适配
 
 云打包和本地基座共用的 Getui 回调桥、普通 IM 无 Activity 通知逻辑已迁到
-`nuwax-push-keepalive/utssdk/app-android/src/com/nuwax/pushkeepalive/`。该目录会被
+`nuwax-push-keepalive/utssdk/app-android/src/com/nuwax/pushbridge/`。该目录会被
 HBuilderX 云打包直接识别；本地 `configure_unipush.py` 保留 SDK 原接收器，只配置厂商适配。
 
 本目录仅保留需要 App 原生模块覆盖的厂商适配（目前为 vivo VoIP receiver）。

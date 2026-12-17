@@ -1,4 +1,4 @@
-package com.nuwax.pushkeepalive
+package com.nuwax.pushbridge
 
 import android.content.Context
 import android.content.pm.ApplicationInfo
@@ -15,7 +15,7 @@ import java.lang.reflect.Method
  * 不修改 Manifest/组件状态，也不调用 Getui 的接收器改绑 API。
  */
 object PushRuntime {
-    private const val TAG = "NuwaxPushKeepAlive"
+    private const val TAG = "NuwaxPushBridge"
     private const val VOIP_TAG = "NuwaxVoip"
     private const val INDEX = "uts.sdk.modules.DCloudUniPush.IndexKt"
     private const val HOLDER = "uts.sdk.modules.DCloudUniPush.PushActionHolder"

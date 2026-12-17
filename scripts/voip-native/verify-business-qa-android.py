@@ -95,7 +95,7 @@ with zipfile.ZipFile(APK) as archive:
     assert count > 100
     dex = b"".join(archive.read(name) for name in archive.namelist() if re.fullmatch(r"classes[0-9]*\.dex", name))
     for value in [ORIGIN, "Lcom/nuwax/voip/VoipBridge;", "Lcom/nuwax/voip/VoipNativeCallView;", "Lcom/igexin/sdk/HonorPushMessageService;", "Lcom/igexin/sdk/HmsPushMessageService;",
-                  "Lcom/nuwax/pushkeepalive/PushRuntime;", "DCloud push action bridge installed",
+                  "Lcom/nuwax/pushbridge/PushRuntime;", "DCloud push action bridge installed",
                   "nuwax-voip-incoming-v2", "nuwax-voip-ongoing-v1", "pushPreviousRegistrationId", "/push-binding"]:
         assert value.encode() in dex, f"Missing compiled implementation: {value}"
     if "vivo" in vendor_adapters:
@@ -106,8 +106,8 @@ with zipfile.ZipFile(APK) as archive:
 native = ROOT / "uni_modules/nuwax-voip/utssdk/app-android/src/com/nuwax/voip"
 for path in native.glob("*.kt"):
     assert path.read_bytes() == (PROJECT / "uts-nuwax-voip/src/main/java/com/nuwax/voip" / path.name).read_bytes(), f"Stale native source: {path.name}"
-runtime = ROOT / "uni_modules/nuwax-push-keepalive/utssdk/app-android/src/com/nuwax/pushkeepalive/PushRuntime.kt"
-assert runtime.read_bytes() == (PROJECT / "uts-nuwax-push-keepalive/src/main/java/com/nuwax/pushkeepalive" / runtime.name).read_bytes()
+runtime = ROOT / "uni_modules/nuwax-push-keepalive/utssdk/app-android/src/com/nuwax/pushbridge/PushRuntime.kt"
+assert runtime.read_bytes() == (PROJECT / "uts-nuwax-push-keepalive/src/main/java/com/nuwax/pushbridge" / runtime.name).read_bytes()
 for path, data in localized_labels(ROOT).items():
     assert (ROOT / RESOURCE_PATH / path).read_bytes() == data
     assert (PROJECT / "uts-nuwax-voip/src/main/res" / path).read_bytes() == data

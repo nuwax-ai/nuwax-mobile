@@ -1,4 +1,6 @@
 import Foundation
+import UIKit
+import ObjectiveC
 
 /// 主 App 读取 iOS Share Extension 写入 App Group 的待分享内容。
 ///
@@ -147,11 +149,18 @@ public final class ShareInboxBridge {
                     }
                 }
                 if items.isEmpty { continue }
-                entries.append((createdAt, [
+                var payload: [String: Any] = [
                     "id": id,
                     "createdAt": createdAt,
                     "items": items
-                ]))
+                ]
+                if let sourceAppId = manifest["sourceAppId"] as? String, !sourceAppId.isEmpty {
+                    payload["sourceAppId"] = sourceAppId
+                }
+                if let sourceAppName = manifest["sourceAppName"] as? String, !sourceAppName.isEmpty {
+                    payload["sourceAppName"] = sourceAppName
+                }
+                entries.append((createdAt, payload))
             }
             entries.sort { $0.0 < $1.0 }
             let payload = entries.map { $0.1 }
@@ -174,6 +183,96 @@ public final class ShareInboxBridge {
             let cache = cacheRoot().appendingPathComponent(id, isDirectory: true)
             try? fm.removeItem(at: cache)
         }
+    }
+
+    /// 从女娲伙伴返回来源 App：优先使用来源 App 的 URL Scheme（iOS 26 上私有打开 API 会被拦截），
+    /// 再尝试从已安装 App 的 Info.plist 发现 Scheme，最后尝试 LSApplicationWorkspace / 后台兜底。
+    public static func returnToSourceApp(_ sourceAppId: String) -> Bool {
+        let trimmed = sourceAppId.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            if let schemes = sourceSchemes[trimmed] {
+                for scheme in schemes {
+                    if openURLScheme(scheme) {
+                        return true
+                    }
+                }
+            }
+            if let discovered = discoveredScheme(bundleId: trimmed), openURLScheme(discovered) {
+                return true
+            }
+            if openApplication(bundleId: trimmed) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static let sourceSchemes: [String: [String]] = [
+        "com.tencent.xin": ["weixin://"],
+        "com.ss.iphone.article.News": ["snssdk147://", "snssdk143://", "newsapp://"],
+        "com.ss.iphone.ugc.Aweme": ["snssdk1128://"],
+        "com.xingin.xhs": ["xhsdiscover://"],
+        "com.tencent.mqq": ["mqq://"],
+        "com.bytedance.ee.lark": ["lark://", "feishu://"],
+        "com.sina.weibo": ["sinaweibo://"],
+        "com.alipay.iphoneclient": ["alipays://"],
+        "com.zhihu.ios": ["zhihu://"],
+        "tv.danmaku.bilianime": ["bilibili://"],
+        "com.taobao.taobao4iphone": ["taobao://"],
+        "com.jingdong.app.mall": ["openapp.jdmobile://"],
+        "com.sankuai.meituan": ["imeituan://"],
+        "com.xunmeng.pinduoduo": ["pinduoduo://"],
+        "com.baidu.BaiduMobile": ["baiduboxapp://"],
+        "com.tencent.wework": ["wxwork://"]
+    ]
+
+    private static func openURLScheme(_ scheme: String) -> Bool {
+        guard let url = URL(string: scheme), let host = url.scheme, !host.isEmpty else { return false }
+        DispatchQueue.main.async {
+            UIApplication.shared.open(url, options: [:], completionHandler: nil)
+        }
+        return true
+    }
+
+    /// 通过 LaunchServices 读取来源 App 的 Info.plist URL Scheme（私有 API，失败时返回 nil）。
+    private static func discoveredScheme(bundleId: String) -> String? {
+        guard let proxyClass = NSClassFromString("LSApplicationProxy") else { return nil }
+        let proxySel = NSSelectorFromString("applicationProxyForIdentifier:")
+        guard let proxyMethod = class_getClassMethod(proxyClass, proxySel) else { return nil }
+        typealias ProxyIMP = @convention(c) (AnyClass, Selector, NSString) -> Unmanaged<AnyObject>?
+        let proxyImp = unsafeBitCast(method_getImplementation(proxyMethod), to: ProxyIMP.self)
+        guard let proxy = proxyImp(proxyClass, proxySel, bundleId as NSString)?.takeUnretainedValue() else { return nil }
+        let bundleURLSel = NSSelectorFromString("bundleURL")
+        guard proxy.responds(to: bundleURLSel),
+              let bundleURL = proxy.perform(bundleURLSel)?.takeUnretainedValue() as? URL else { return nil }
+        let plistURL = bundleURL.appendingPathComponent("Info.plist")
+        guard let data = try? Data(contentsOf: plistURL),
+              let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any],
+              let urlTypes = plist["CFBundleURLTypes"] as? [[String: Any]] else { return nil }
+        for type in urlTypes {
+            guard let schemes = type["CFBundleURLSchemes"] as? [String] else { continue }
+            for scheme in schemes {
+                let value = scheme.trimmingCharacters(in: .whitespacesAndNewlines)
+                if value.isEmpty || value.contains("$") || value.contains("{") { continue }
+                return value.contains("://") ? value : value + "://"
+            }
+        }
+        return nil
+    }
+
+    private static func openApplication(bundleId: String) -> Bool {
+        guard let workspaceClass = NSClassFromString("LSApplicationWorkspace") else { return false }
+        let defaultSel = NSSelectorFromString("defaultWorkspace")
+        guard let classMethod = class_getClassMethod(workspaceClass, defaultSel) else { return false }
+        typealias DefaultWorkspaceIMP = @convention(c) (AnyClass, Selector) -> Unmanaged<AnyObject>?
+        let defaultImp = unsafeBitCast(method_getImplementation(classMethod), to: DefaultWorkspaceIMP.self)
+        guard let workspace = defaultImp(workspaceClass, defaultSel)?.takeUnretainedValue() else { return false }
+        let openSel = NSSelectorFromString("openApplicationWithBundleID:")
+        guard let workspaceClassObj = object_getClass(workspace),
+              let openMethod = class_getInstanceMethod(workspaceClassObj, openSel) else { return false }
+        typealias OpenAppIMP = @convention(c) (AnyObject, Selector, NSString) -> Bool
+        let openImp = unsafeBitCast(method_getImplementation(openMethod), to: OpenAppIMP.self)
+        return openImp(workspace, openSel, bundleId as NSString)
     }
 
     public static func cleanupStaleShares() {

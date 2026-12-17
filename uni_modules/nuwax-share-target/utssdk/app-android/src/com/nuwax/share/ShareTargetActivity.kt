@@ -2,6 +2,8 @@ package com.nuwax.share
 
 import android.app.Activity
 import android.content.Intent
+import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.util.Log
 import android.widget.Toast
@@ -26,9 +28,10 @@ class ShareTargetActivity : Activity() {
             return
         }
         val appContext = applicationContext
+        val source = resolveSourceApp()
         val ref = WeakReference(this)
         worker = Thread({
-            val ok = runCatching { ShareInbox.writeFromIntent(appContext, shareIntent) }.getOrDefault(false)
+            val ok = runCatching { ShareInbox.writeFromIntent(appContext, shareIntent, source.first, source.second) }.getOrDefault(false)
             val activity = ref.get()
             if (activity == null || activity.isFinishing || activity.isDestroyed) {
                 return@Thread
@@ -42,6 +45,38 @@ class ShareTargetActivity : Activity() {
                 activity.finish()
             }
         }, "nuwax-share-target-import").apply { start() }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun resolveSourceApp(): Pair<String, String> {
+        var sourcePackage = ""
+        val candidates = ArrayList<Uri?>()
+        candidates.add(runCatching { referrer }.getOrNull())
+        candidates.add(runCatching {
+            if (Build.VERSION.SDK_INT >= 33) {
+                intent.getParcelableExtra(Intent.EXTRA_REFERRER, Uri::class.java)
+            } else {
+                intent.getParcelableExtra<Uri>(Intent.EXTRA_REFERRER)
+            }
+        }.getOrNull())
+        for (uri in candidates) {
+            if (uri == null) continue
+            if (uri.scheme == "android-app" && !uri.host.isNullOrEmpty()) {
+                sourcePackage = uri.host ?: ""
+                break
+            }
+        }
+        if (sourcePackage.isEmpty()) {
+            sourcePackage = runCatching { callingPackage }.getOrNull() ?: ""
+        }
+        if (sourcePackage == packageName) sourcePackage = ""
+        val sourceName = if (sourcePackage.isNotEmpty()) {
+            runCatching {
+                val info = packageManager.getApplicationInfo(sourcePackage, 0)
+                packageManager.getApplicationLabel(info).toString()
+            }.getOrDefault("")
+        } else ""
+        return Pair(sourcePackage, sourceName)
     }
 
     private fun openMainApp() {

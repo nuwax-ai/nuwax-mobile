@@ -33,6 +33,7 @@ function loadIncomingShare(options: {
     cleanupStaleShares: vi.fn(),
     listPendingShares: vi.fn(async () => options.raw),
     finishShare: (id: string, deleteFiles: boolean) => finished.push({ id, deleteFiles }),
+    returnToSourceApp: vi.fn(() => true),
     openImForward: (session: any) => {
       opened.push(session);
       return true;
@@ -42,8 +43,8 @@ function loadIncomingShare(options: {
   const api = loadUtsClass(
     "utils/share/incomingShare.uts",
     options.includeScheme
-      ? "({ consumePendingIncomingShare, finishIncomingShare, cleanupIncomingShareStale, noteIncomingShareScheme })"
-      : "({ consumePendingIncomingShare, finishIncomingShare, cleanupIncomingShareStale })",
+      ? "({ consumePendingIncomingShare, finishIncomingShare, cleanupIncomingShareStale, noteIncomingShareScheme, returnToIncomingSourceApp })"
+      : "({ consumePendingIncomingShare, finishIncomingShare, cleanupIncomingShareStale, returnToIncomingSourceApp })",
     scope,
     options.platform ?? "APP-ANDROID",
   ) as any;
@@ -56,6 +57,8 @@ describe("incoming share", () => {
       {
         id: "share-1",
         createdAt: 100,
+        sourceAppId: "com.ss.iphone.article.News",
+        sourceAppName: "今日头条",
         items: [
           { kind: "text", text: "看看这个" },
           { kind: "url", url: "https://example.com/a", text: "文章标题" },
@@ -81,6 +84,8 @@ describe("incoming share", () => {
     expect(session.shareTitle).toBe("文章标题");
     expect(session.linkUrl).toBe("https://example.com/a");
     expect(session.linkTitle).toBe("文章标题");
+    expect(session.sourceAppId).toBe("com.ss.iphone.article.News");
+    expect(session.sourceAppName).toBe("今日头条");
     expect(session.attachments).toHaveLength(1);
     expect(session.attachments[0]).toMatchObject({
       kind: "image",
@@ -163,6 +168,12 @@ describe("incoming share", () => {
     await expect(api.consumePendingIncomingShare()).resolves.toBe(true);
     expect(opened).toHaveLength(1);
     expect(opened[0].shareId).toBe("share-target");
+  });
+
+  it("forwards return-to-source requests to the native bridge", () => {
+    const { api, scope } = loadIncomingShare({ raw: "[]" });
+    expect(api.returnToIncomingSourceApp("com.ss.iphone.article.News")).toBe(true);
+    expect(scope.returnToSourceApp).toHaveBeenCalledWith("com.ss.iphone.article.News");
   });
 
   it("forwards finish requests and ignores empty share ids", () => {

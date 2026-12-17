@@ -27,6 +27,18 @@ struct ShareManifest: Encodable {
   let id: String
   let createdAt: Int64
   let items: [ShareItem]
+  let sourceAppId: String?
+  let sourceAppName: String?
+
+  init(schemaVersion: Int, id: String, createdAt: Int64, items: [ShareItem],
+       sourceAppId: String? = nil, sourceAppName: String? = nil) {
+    self.schemaVersion = schemaVersion
+    self.id = id
+    self.createdAt = createdAt
+    self.items = items
+    self.sourceAppId = sourceAppId
+    self.sourceAppName = sourceAppName
+  }
 }
 
 enum ShareInboxWriter {

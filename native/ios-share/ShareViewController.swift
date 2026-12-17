@@ -20,6 +20,8 @@ final class ShareViewController: UIViewController {
   }
 
   private var shareDir: URL?
+  private var sourceAppId = ""
+  private var sourceAppName = ""
   private var items: [ShareItem] = []
   private var totalBytes: Int64 = 0
   private var saved = false
@@ -47,8 +49,103 @@ final class ShareViewController: UIViewController {
 
   override func viewDidLoad() {
     super.viewDidLoad()
+    captureSourceApp()
     setupUI()
     Task { await loadShare() }
+  }
+
+  override func willMove(toParent parent: UIViewController?) {
+    super.willMove(toParent: parent)
+    captureSourceApp(from: parent)
+  }
+
+  override func viewWillAppear(_ animated: Bool) {
+    super.viewWillAppear(animated)
+    captureSourceApp()
+  }
+
+  private func captureSourceApp(from initialParent: UIViewController? = nil) {
+    if !sourceAppId.isEmpty { return }
+    var current = initialParent ?? parent
+    while let vc = current {
+      if let id = ShareViewController.hostBundleId(of: vc) {
+        applySourceApp(id)
+        return
+      }
+      current = vc.parent
+    }
+    if let id = ShareViewController.hostBundleId(of: self) {
+      applySourceApp(id)
+    }
+  }
+
+  private static func hostBundleId(of controller: UIViewController) -> String? {
+    // 私有属性 _hostBundleID 可能只有 ivar 没有 getter，直接 perform selector 找不到；
+    // 遍历类层级找出 host/source + bundle 相关的 ivar，再通过 KVC 安全读取。
+    var candidateKeys: [String] = []
+    var cls: AnyClass? = object_getClass(controller)
+    while let current = cls {
+      var count: UInt32 = 0
+      if let ivars = class_copyIvarList(current, &count) {
+        for index in 0..<Int(count) {
+          if let namePtr = ivar_getName(ivars[index]) {
+            let name = String(cString: namePtr)
+            let lower = name.lowercased()
+            if (lower.contains("host") && lower.contains("bundle")) ||
+                (lower.contains("source") && lower.contains("bundle")) {
+              if !candidateKeys.contains(name) { candidateKeys.append(name) }
+            }
+          }
+        }
+        free(ivars)
+      }
+      cls = class_getSuperclass(current)
+    }
+    for key in candidateKeys {
+      if let value = controller.value(forKey: key) as? String, !value.isEmpty {
+        return value
+      }
+      let sel = NSSelectorFromString(key)
+      if controller.responds(to: sel),
+         let value = controller.perform(sel)?.takeUnretainedValue() as? String,
+         !value.isEmpty {
+        return value
+      }
+    }
+    for name in ["_hostBundleID", "hostBundleID", "_hostBundleId", "hostBundleId"] {
+      let sel = NSSelectorFromString(name)
+      if controller.responds(to: sel),
+         let value = controller.perform(sel)?.takeUnretainedValue() as? String,
+         !value.isEmpty {
+        return value
+      }
+    }
+    return nil
+  }
+
+  private func applySourceApp(_ bundleId: String) {
+    guard !bundleId.isEmpty,
+          bundleId != Bundle.main.bundleIdentifier,
+          bundleId != "com.nuwax.app" else { return }
+    sourceAppId = bundleId
+    sourceAppName = ShareViewController.sourceAppDisplayName(for: bundleId)
+  }
+
+  private static func sourceAppDisplayName(for bundleId: String) -> String {
+    let known: [String: String] = [
+      "com.tencent.xin": "微信",
+      "com.ss.iphone.article.News": "今日头条",
+      "com.ss.iphone.ugc.Aweme": "抖音",
+      "com.xingin.xhs": "小红书",
+      "com.tencent.mqq": "QQ",
+      "com.bytedance.ee.lark": "飞书",
+      "com.sina.weibo": "微博",
+      "com.alipay.iphoneclient": "支付宝",
+      "com.apple.mobilesafari": "Safari",
+      "com.zhihu.ios": "知乎",
+      "tv.danmaku.bilianime": "哔哩哔哩"
+    ]
+    return known[bundleId] ?? ""
   }
 
   override func viewWillDisappear(_ animated: Bool) {
@@ -228,7 +325,9 @@ final class ShareViewController: UIViewController {
         schemaVersion: ShareInboxWriter.schemaVersion,
         id: dir.lastPathComponent,
         createdAt: Int64(Date().timeIntervalSince1970 * 1000),
-        items: items
+        items: items,
+        sourceAppId: sourceAppId.isEmpty ? nil : sourceAppId,
+        sourceAppName: sourceAppName.isEmpty ? nil : sourceAppName
       )
       try ShareInboxWriter.writeManifest(manifest, to: dir)
       saved = true
@@ -241,6 +340,7 @@ final class ShareViewController: UIViewController {
 
   @objc private func onSendToConversation() {
     guard !saving, let dir = shareDir, !items.isEmpty else { return }
+    captureSourceApp()
     guard writeManifestIfNeeded() else { return }
     saving = true
     setActionsEnabled(false)

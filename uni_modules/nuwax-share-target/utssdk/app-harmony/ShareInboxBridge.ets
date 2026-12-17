@@ -19,12 +19,16 @@ interface ShareManifest {
   id: string;
   createdAt: number;
   items: ShareItem[];
+  sourceAppId?: string;
+  sourceAppName?: string;
 }
 
 interface PendingShare {
   id: string;
   createdAt: number;
   items: ShareItem[];
+  sourceAppId?: string;
+  sourceAppName?: string;
 }
 
 const INBOX_DIR = 'share-inbox';
@@ -159,10 +163,44 @@ export class ShareInboxBridge {
       createdAt: Date.now(),
       items: items
     };
+    const sourceAppId = ShareInboxBridge.sourceAppIdFromWant(context, want);
+    if (sourceAppId.length > 0) manifest.sourceAppId = sourceAppId;
     const manifestPath = `${root}/manifest.json`;
     const manifestTmp = `${manifestPath}.tmp`;
     ShareInboxBridge.writeText(manifestTmp, JSON.stringify(manifest));
     fs.renameSync(manifestTmp, manifestPath);
+  }
+
+  private static sourceAppIdFromWant(context: common.UIAbilityContext, want: Want): string {
+    try {
+      const params = want.parameters;
+      if (params != null) {
+        const keys: string[] = [
+          'ohos.extra.param.key.callerBundleName',
+          'callerBundleName',
+          'ohos.extra.param.key.sourceBundleName',
+          'sourceBundleName'
+        ];
+        for (let i = 0; i < keys.length; i++) {
+          const value = params[keys[i]];
+          if (typeof value === 'string' && (value as string).length > 0) {
+            return value as string;
+          }
+        }
+      }
+    } catch (_error) {
+      // 参数不包含来源应用信息时继续尝试 bundleName
+    }
+    try {
+      const selfBundle = context.abilityInfo.bundleName ?? '';
+      const candidate = want.bundleName ?? '';
+      if (candidate.length > 0 && candidate !== selfBundle) {
+        return candidate;
+      }
+    } catch (_error) {
+      // 无法读取来源应用信息
+    }
+    return '';
   }
 
   private static copyUri(uri: string, filesDir: string, utd: string, title: string, alreadyBytes: number): ShareItem | null {
@@ -253,11 +291,18 @@ export class ShareInboxBridge {
           }
         }
         if (outItems.length === 0) continue;
-        entries.push({
+        const entry: PendingShare = {
           id: id,
           createdAt: manifest.createdAt ?? 0,
           items: outItems
-        });
+        };
+        if (manifest.sourceAppId != null && manifest.sourceAppId.length > 0) {
+          entry.sourceAppId = manifest.sourceAppId;
+        }
+        if (manifest.sourceAppName != null && manifest.sourceAppName.length > 0) {
+          entry.sourceAppName = manifest.sourceAppName;
+        }
+        entries.push(entry);
       } catch (_error) {
         // manifest 损坏跳过
       }
@@ -271,6 +316,21 @@ export class ShareInboxBridge {
       }
     }
     return JSON.stringify(entries);
+  }
+
+  static returnToSourceApp(context: common.UIAbilityContext): boolean {
+    try {
+      context.moveAbilityToBackground().then(() => {
+        console.info('[ShareTarget][harmony] moveAbilityToBackground success');
+      }).catch((error: BusinessError) => {
+        console.error(`[ShareTarget][harmony] moveAbilityToBackground failed: ${error.code} ${error.message}`);
+      });
+      return true;
+    } catch (error) {
+      const e = error as BusinessError;
+      console.error(`[ShareTarget][harmony] returnToSourceApp failed: ${e.code} ${e.message}`);
+      return false;
+    }
   }
 
   static finishShare(context: common.UIAbilityContext, id: string, deleteFiles: boolean): void {

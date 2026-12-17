@@ -163,6 +163,34 @@
         }}</text>
       </view>
     </view>
+
+    <!-- 外部分享发送成功弹窗（微信/飞书同款） -->
+    <view v-if="sentDialogVisible" class="fw-sent-mask">
+      <view class="fw-sent-dialog">
+        <view class="fw-sent-dialog__body">
+          <text class="fw-sent-dialog__title">{{ t("Mobile.Share.sent") }}</text>
+          <view class="fw-sent-dialog__check">
+            <svg-icon name="icon-Check" size="48" unit="px" color="#07c160" />
+          </view>
+        </view>
+        <view class="fw-sent-dialog__actions">
+          <view
+            class="fw-sent-dialog__action"
+            hover-class="fw-sent-dialog__action--active"
+            @click="handleReturnToSource"
+          >
+            <text class="fw-sent-dialog__action-text">{{ returnSourceLabel }}</text>
+          </view>
+          <view
+            class="fw-sent-dialog__action fw-sent-dialog__action--divider"
+            hover-class="fw-sent-dialog__action--active"
+            @click="handleStayInNuwax"
+          >
+            <text class="fw-sent-dialog__action-text">{{ t("Mobile.Share.stayInNuwax") }}</text>
+          </view>
+        </view>
+      </view>
+    </view>
   </view>
 </template>
 
@@ -192,7 +220,7 @@
   import eventBus from "@/utils/eventBus";
   import { EVENT_TYPE } from "@/constants/event.constants";
   import { ImForwardAttachment, ImForwardItem, ImForwardSession, isValidImForwardTargets, takeImForwardSession } from "@/utils/im/imForwardSession";
-  import { finishIncomingShare } from "@/utils/share/incomingShare";
+  import { finishIncomingShare, returnToIncomingSourceApp } from "@/utils/share/incomingShare";
   import { loadSharedLinkPreview, SharedLinkPreview, siteNameOfUrl } from "@/utils/share/linkPreview";
   import { generateFileUid, uploadSingleFile } from "@/utils/fileUploader";
   import { getSafeAreaBottom } from "@/utils/system";
@@ -206,6 +234,12 @@
     m.set("count", count);
     return translateFn(key, toI18nParams(m), "");
   };
+
+  const tParam = (key: string, name: string): string => {
+    const m = new Map<string, string | number>();
+    m.set("app", name);
+    return translateFn(key, toI18nParams(m), "");
+  };
   /**
    * 一个可转发目标（两种形态，对齐 PC ForwardModal）：
    * - conv：已有会话（最近对话/会话搜索命中），提交时直接用 convId
@@ -217,6 +251,8 @@
     key: string = "";
     convId: string = "";
     userId: string = "";
+    peerUserId: string = "";
+    convType: number = 1;
     name: string = "";
     sub: string = "";
     avatarRaw: string = "";
@@ -399,6 +435,16 @@
   const loadFailed = ref<boolean>(false);
   const selectedKeys = ref<string[]>([]);
   const sending = ref<boolean>(false);
+  const sentDialogVisible = ref<boolean>(false);
+  const sentSingleChatUrl = ref<string>("");
+  const sentSourceAppId = ref<string>("");
+  const sentSourceAppName = ref<string>("");
+  const returnSourceLabel = computed((): string => {
+    const sourceName = sentSourceAppName.value.trim();
+    return sourceName.length > 0
+      ? tParam("Mobile.Share.returnToSourceApp", sourceName)
+      : "";
+  });
   /** 搜索去抖定时器（0=无待执行）。 */
   let searchTimer = 0;
   /** 搜索序号（每次发起自增）：迟到的旧结果按序号作废，防串写新搜索状态（im-search 同款）。 */
@@ -472,7 +518,9 @@
     row.convId = convId;
     const convType = readNumber(obj, "convType", 1);
     row.isGroup = convType != 1;
+    row.convType = convType;
     const peerUserId = readString(obj, "peerUserId");
+    row.peerUserId = peerUserId;
     let name = "";
     if (convType == 1 && peerUserId.length > 0) {
       // 单聊：备注优先，其次模块索引，最后会话自带名（接口 name 对单聊恒为 null，
@@ -521,6 +569,8 @@
       row.kind = "user";
       row.key = `u:${userId}`;
       row.userId = userId;
+      row.peerUserId = userId;
+      row.convType = 1;
     }
     return row;
   }
@@ -839,6 +889,83 @@
     uni.navigateBack({ delta: 1 });
   }
 
+  /** 回到消息 Tab；after 在页面切换完成后再执行（用于返回来源 App 前先离开转发页）。 */
+  function leaveToMessagePage(after: (() => void) | null = null): void {
+    let finished = false;
+    const run = (): void => {
+      if (finished) return;
+      finished = true;
+      if (after != null) after();
+    };
+    switchMainTab({
+      url: "/pages/message/message",
+      success: (_res: any | null): void => { run(); },
+      fail: (_error: any | null): void => { run(); },
+    });
+  }
+
+  function buildSingleTargetChatUrl(row: FwTarget | null, convId: string): string {
+    if (convId.length == 0) return "";
+    const convType = row != null && row.convType > 0
+      ? row.convType
+      : (row != null && row.isGroup ? 2 : 1);
+    let url = `/pages/message/chat?convId=${encodeURIComponent(convId)}&convType=${convType}`;
+    if (row != null) {
+      if (row.name.length > 0) {
+        url += `&name=${encodeURIComponent(row.name)}`;
+      }
+      const avatar = row.avatarRaw.length > 0 ? row.avatarRaw : row.avatar;
+      if (avatar.length > 0) {
+        url += `&avatar=${encodeURIComponent(avatar)}`;
+      }
+      if (convType == 1 && row.peerUserId.length > 0) {
+        url += `&peerId=${encodeURIComponent(row.peerUserId)}`;
+      }
+    }
+    return url;
+  }
+
+  function showSentDialog(s: ImForwardSession, targetConvIds: string[], keys: string[]): void {
+    sentSourceAppId.value = s.sourceAppId;
+    sentSourceAppName.value = s.sourceAppName;
+    sentSingleChatUrl.value = "";
+    if (targetConvIds.length == 1 && keys.length == 1) {
+      const row = findRowByKey(keys[0]);
+      sentSingleChatUrl.value = buildSingleTargetChatUrl(row, targetConvIds[0]);
+    }
+    sentDialogVisible.value = true;
+  }
+
+  /** 留在女娲伙伴或未识别来源时：单目标直接进聊天页，多目标回消息页。 */
+  function leaveToChatOrMessage(chatUrl: string): void {
+    if (chatUrl.length > 0) {
+      uni.redirectTo({
+        url: chatUrl,
+        fail: (_error: any | null): void => {
+          leaveToMessagePage();
+        },
+      });
+      return;
+    }
+    leaveToMessagePage();
+  }
+
+  function handleStayInNuwax(): void {
+    sentDialogVisible.value = false;
+    leaveToChatOrMessage(sentSingleChatUrl.value);
+  }
+
+  function handleReturnToSource(): void {
+    sentDialogVisible.value = false;
+    const sourceAppId = sentSourceAppId.value;
+    leaveToMessagePage((): void => {
+      const ok = returnToIncomingSourceApp(sourceAppId);
+      if (!ok) {
+        uni.showToast({ title: t("Mobile.Share.returnSourceFailed"), icon: "none" });
+      }
+    });
+  }
+
   function handleBack(): void {
     const s = session.value;
     // 外部来源分享页直接返回时静默放弃并清理收件箱，不再弹窗阻断返回手势 / 返回图标。
@@ -1116,16 +1243,22 @@
     sending.value = false;
     if (s.mode == "incoming_share" && !anyFail) {
       finishActiveIncomingShare(true);
+      // 只有识别出来源 App 时才展示“返回来源 App / 留在女娲伙伴”弹窗；
+      // 未识别来源则直接按单目标进聊天、多目标回消息页处理。
+      if (s.sourceAppName.trim().length > 0) {
+        showSentDialog(s, targetConvIds, keys);
+      } else {
+        let chatUrl = "";
+        if (targetConvIds.length == 1 && keys.length == 1) {
+          chatUrl = buildSingleTargetChatUrl(findRowByKey(keys[0]), targetConvIds[0]);
+        }
+        leaveToChatOrMessage(chatUrl);
+      }
+      return;
     }
     uni.showToast({ title: anyFail ? t("Mobile.Message.forwardPartialFail") : t("Mobile.Message.forwardDone"), icon: "none" });
-    const leftIncoming = s.mode == "incoming_share";
-    const sentAll = !anyFail;
     setTimeout(() => {
-      if (leftIncoming && sentAll) {
-        leavePage();
-      } else {
-        handleBack();
-      }
+      handleBack();
     }, 400);
   }
 
@@ -1141,6 +1274,8 @@
         row.kind = "conv";
         row.convId = loaded.lockedConvId;
         row.key = "c:" + loaded.lockedConvId;
+        row.convType = 1;
+        row.peerUserId = "";
         row.name = loaded.lockedName.length > 0 ? loaded.lockedName : t("Mobile.Message.forwardCurrentOnly");
         rows.value = [row];
         selectedKeys.value = [row.key];
@@ -1151,6 +1286,9 @@
   });
 
   onBackPress((_options: OnBackPressOptions): boolean => {
+    if (sentDialogVisible.value) {
+      return true;
+    }
     const s = session.value;
     if (s != null && s.mode == "incoming_share" && incomingShareFinished.value != true) {
       handleBack();
@@ -1671,6 +1809,83 @@
     font-weight: 600;
     color: #ffffff;
   }
+  /* ===== 外部分享发送成功弹窗 ===== */
+  .fw-sent-mask {
+    position: fixed;
+    top: 0;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 1000;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0 24px;
+    background-color: rgba(0, 0, 0, 0.5);
+  }
+
+  .fw-sent-dialog {
+    width: 320px;
+    max-width: 100%;
+    overflow: hidden;
+    border-radius: 16px;
+    background-color: #ffffff;
+  }
+
+  .fw-sent-dialog__body {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    padding: 28px 20px 24px;
+  }
+
+  .fw-sent-dialog__title {
+    font-size: 18px;
+    line-height: 26px;
+    font-weight: 600;
+    color: #1c1b20;
+    text-align: center;
+  }
+
+  .fw-sent-dialog__check {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 64px;
+    height: 64px;
+    margin-top: 18px;
+  }
+
+  .fw-sent-dialog__actions {
+    display: flex;
+    flex-direction: row;
+    height: 54px;
+    border-top: 1px solid #ececf0;
+  }
+
+  .fw-sent-dialog__action {
+    flex: 1;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .fw-sent-dialog__action--divider {
+    border-left: 1px solid #ececf0;
+  }
+
+  .fw-sent-dialog__action--active {
+    background-color: #f5f5f8;
+  }
+
+  .fw-sent-dialog__action-text {
+    font-size: 16px;
+    line-height: 22px;
+    font-weight: 600;
+    color: #5147ff;
+    text-align: center;
+  }
+
 </style>
 
 <!-- uvue (uni-app x Android/iOS) 不支持 page 选择器，仅 H5 / 小程序需要 -->
@@ -1687,4 +1902,5 @@
     background-color: #f6f5fb;
   }
   /* #endif */
+
 </style>

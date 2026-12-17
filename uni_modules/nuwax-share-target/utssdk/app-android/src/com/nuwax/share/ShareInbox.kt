@@ -1,5 +1,6 @@
 package com.nuwax.share
 
+import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -102,6 +103,10 @@ object ShareInbox {
                     .put("id", id)
                     .put("createdAt", createdAt)
                     .put("items", outItems)
+                val sourceAppId = manifest.optString("sourceAppId", "")
+                if (sourceAppId.isNotEmpty()) payload.put("sourceAppId", sourceAppId)
+                val sourceAppName = manifest.optString("sourceAppName", "")
+                if (sourceAppName.isNotEmpty()) payload.put("sourceAppName", sourceAppName)
                 entries.add(Pair(createdAt, payload))
             } catch (error: Exception) {
                 Log.w(TAG, "skip broken share manifest ${dir.name}: ${error.javaClass.simpleName}")
@@ -138,7 +143,43 @@ object ShareInbox {
     }
 
     @JvmStatic
-    fun writeFromIntent(context: Context, intent: Intent): Boolean {
+    fun returnToSourceApp(activity: Activity?, sourceAppId: String): Boolean {
+        if (activity == null) return false
+        val appContext = activity.applicationContext
+        Log.i(TAG, "returnToSourceApp source=$sourceAppId activity=${activity.javaClass.name} finishing=${activity.isFinishing}")
+        if (sourceAppId.isNotEmpty()) {
+            val launched = runCatching {
+                val launch = appContext.packageManager.getLaunchIntentForPackage(sourceAppId)
+                Log.i(TAG, "returnToSourceApp launch=$launch")
+                if (launch != null) {
+                    launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
+                    appContext.startActivity(launch)
+                    true
+                } else {
+                    false
+                }
+            }.onFailure {
+                Log.w(TAG, "returnToSourceApp launch failed: ${it.javaClass.simpleName} ${it.message}")
+            }.getOrDefault(false)
+            if (launched) return true
+        }
+        // 来源包不可用时，必须在仍存活的页面上退回/结束任务；转发页已开始返回时 Activity 可能 finishing。
+        activity.runOnUiThread {
+            if (activity.isFinishing || activity.isDestroyed) {
+                Log.w(TAG, "returnToSourceApp fallback skipped: activity finishing/destroyed")
+                return@runOnUiThread
+            }
+            val moved = runCatching { activity.moveTaskToBack(true) }.getOrDefault(false)
+            Log.i(TAG, "returnToSourceApp moveTaskToBack=$moved")
+            if (!moved) {
+                runCatching { activity.finishAndRemoveTask() }
+            }
+        }
+        return true
+    }
+
+    @JvmStatic
+    fun writeFromIntent(context: Context, intent: Intent, sourceAppId: String = "", sourceAppName: String = ""): Boolean {
         val action = intent.action ?: return false
         if (action != Intent.ACTION_SEND && action != Intent.ACTION_SEND_MULTIPLE) return false
         cleanupStale(context)
@@ -219,6 +260,8 @@ object ShareInbox {
                 .put("id", shareId)
                 .put("createdAt", System.currentTimeMillis())
                 .put("items", items)
+            if (sourceAppId.isNotEmpty()) manifest.put("sourceAppId", sourceAppId)
+            if (sourceAppName.isNotEmpty()) manifest.put("sourceAppName", sourceAppName)
             val tmp = File(dir, "manifest.json.tmp")
             val target = File(dir, "manifest.json")
             tmp.writeText(manifest.toString(), Charsets.UTF_8)

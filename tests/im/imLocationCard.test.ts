@@ -38,3 +38,15 @@ it("群聊和私聊共享的消息解码器保留位置消息坐标", async () =
   expect(bad.locationValid).toBe(false);
   expect(bad.digest).toBe("[位置]");
 });
+
+it("地图瓦片使用高德坐标居中且跨日期变更线时经度安全回绕", async () => {
+  const { imLocationTiles } = await import("@/utils/im/imLocationCard");
+  const location = parseImLocationCard({ latitude: 30.537333, longitude: 104.098958 })!;
+  const tiles = imLocationTiles(location);
+  expect(tiles).toHaveLength(9);
+  expect(tiles.every((tile) => /^https:\/\/webrd0[1-4]\.is\.autonavi\.com\/appmaptile\?/.test(tile.url))).toBe(true);
+  expect(tiles.every((tile) => /left:-?\d/.test(tile.style) && /top:-?\d/.test(tile.style))).toBe(true);
+  const edge = imLocationTiles(parseImLocationCard({ latitude: 0, longitude: 180 })!);
+  expect(edge.some((tile) => tile.url.includes("&x=0&"))).toBe(true);
+  expect(edge.some((tile) => tile.url.includes("&x=65535&"))).toBe(true);
+});

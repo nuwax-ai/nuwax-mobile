@@ -20,7 +20,7 @@
 
 自定义投票表单统一调用 `/api/vote/create` 创建接口，校验服务端选项数量、长度、截止时间；不支持的选项链接会明确提示，缺少合法群会话 ID 时提示群会话不可用。创建请求失败时不伪报成功，网络异常时提醒先确认结果，避免重复发起。创建成功后会尝试向所属群聊发送引用卡；若发送失败会明确提示从投票详情重试。服务端创建成功不代表发送或投票操作成功。
 
-更新接口已在 `servers/imVote/imVote.uts`（投票接口层统一文件：`apiImVoteUpdate` / `validateImVoteUpdate` / `buildImVoteUpdateBody`）接好：锁定状态下选项类字段以 null 提交，投票 id 按十进制文本保留 int64 精度。编辑表单复用 `im-create-draft-sheet`（`openVoteUpdate(vote, groupConvId)`）：预填主题/选项/投票方式/链接/截止时间，`votedCount > 0` 时锁定选项、多选与匿名并提示（链接与截止时间仍可改），投票已有截止时间时隐藏「清除」（服务端不支持去截止）；`description` 端上表单暂不编辑，恒传 null 不变；`link` 按编辑后的实际值提交，空串=清除。入口尚缺：投票消息卡片未接入（见下），待卡片能拿到 `VoteDto` 后即可调起。
+更新接口已在 `servers/imVote/imVote.uts`（投票接口层统一文件：`apiImVoteUpdate` / `validateImVoteUpdate` / `buildImVoteUpdateBody`）接好：锁定状态下选项类字段以 null 提交，投票 id 按十进制文本保留 int64 精度。编辑表单复用 `im-create-draft-sheet`（`openVoteUpdate(vote, groupConvId)`）：预填主题/选项/投票方式/链接/截止时间，`votedCount > 0` 时锁定选项、多选与匿名并提示（链接与截止时间仍可改），投票已有截止时间时隐藏「清除」（服务端不支持去截止）；`description` 端上表单暂不编辑，恒传 null 不变；`link` 按编辑后的实际值提交，空串=清除。聊天投票卡已接入选项提交和状态刷新；卡片内暂未直接提供编辑入口，编辑仍从投票详情页进入。
 
 截止时间交互对齐新建待办：复用 `components/todo-due-picker`（整页月历 + 可选时刻，过期日期置灰），不要求必选具体时刻（未选时刻按当天 23:59:59 截止），`zIndex` 压过表单弹层；表单行内保留清除入口（仅未锁定截止时显示）。
 

@@ -30,7 +30,10 @@ function loadIncomingShare(options: {
     cleanupStaleShares: vi.fn(),
     listPendingShares: vi.fn(async () => options.raw),
     finishShare: (id: string, deleteFiles: boolean) => finished.push({ id, deleteFiles }),
-    openImForward: (session: any) => opened.push(session),
+    openImForward: (session: any) => {
+      opened.push(session);
+      return true;
+    },
     console,
   };
   const api = loadUtsClass(
@@ -85,6 +88,14 @@ describe("incoming share", () => {
       size: 128,
       localPath: "/cache/incoming-share/share-1/files/a.jpg",
     });
+  });
+
+  it("does not open im-forward twice while the same share is still presenting", async () => {
+    const raw = JSON.stringify([{ id: "share-dup", items: [{ kind: "text", text: "hello" }] }]);
+    const { api, opened } = loadIncomingShare({ raw });
+    await expect(api.consumePendingIncomingShare()).resolves.toBe(true);
+    await expect(api.consumePendingIncomingShare()).resolves.toBe(false);
+    expect(opened).toHaveLength(1);
   });
 
   it("skips invalid payloads and opens the next valid share exactly once", async () => {

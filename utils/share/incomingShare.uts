@@ -25,6 +25,10 @@ import {
 
 let openingShare = false;
 let cleanupDone = false;
+/** 已发起过 im-forward 的分享 id：页面切换完成前阻止重复消费，finishIncomingShare 时释放。 */
+let presentedShareId = "";
+let presentedAt = 0;
+let openRetryTimer = 0;
 
 function readString(obj: UTSJSONObject, key: string): string {
   const raw = obj[key];
@@ -160,6 +164,11 @@ function buildSession(payload: UTSJSONObject): ImForwardSession | null {
   return session;
 }
 
+/** 是否有分享正在打开 im-forward（供宿主页面保持主界面隐藏，避免闪现）。 */
+export function isIncomingShareOpening(): boolean {
+  return openingShare || presentedShareId.length > 0 || openRetryTimer != 0;
+}
+
 /** 同步探测收件箱是否有待处理分享，用于冷启动 / 回前台时先隐藏主界面，避免消息页闪一下。 */
 export function hasPendingIncomingShare(): boolean {
   // #ifdef APP
@@ -214,6 +223,9 @@ export async function consumePendingIncomingShare(): Promise<boolean> {
     for (let i = 0; i < pending.length; i++) {
       const payload = pending[i];
       const id = readString(payload, "id");
+      if (id.length > 0 && id == presentedShareId && Date.now() - presentedAt < 15000) {
+        return false;
+      }
       const session = buildSession(payload);
       if (session == null) {
         if (id.length > 0) {
@@ -221,7 +233,21 @@ export async function consumePendingIncomingShare(): Promise<boolean> {
         }
         continue;
       }
-      openImForward(session);
+      presentedShareId = session.shareId;
+      presentedAt = Date.now();
+      const navigated = openImForward(session);
+      if (!navigated) {
+        // 页面栈仍在上一次跳转锁中（或 debounce 命中）：释放占位并延后重试，不丢分享。
+        presentedShareId = "";
+        presentedAt = 0;
+        if (openRetryTimer == 0) {
+          openRetryTimer = setTimeout((): void => {
+            openRetryTimer = 0;
+            void consumePendingIncomingShare();
+          }, 350) as number;
+        }
+        return false;
+      }
       return true;
     }
     // #endif
@@ -237,6 +263,10 @@ export async function consumePendingIncomingShare(): Promise<boolean> {
 export function finishIncomingShare(id: string, deleteFiles: boolean): void {
   if (id.length == 0) {
     return;
+  }
+  if (id == presentedShareId) {
+    presentedShareId = "";
+    presentedAt = 0;
   }
   // #ifdef APP
   try {

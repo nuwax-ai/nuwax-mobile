@@ -55,7 +55,7 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("replaces an unknown box with
   const initial = videoBoxStyle(row.videoAspect, false);
   media.refreshVideoCovers();
   await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(1));
-  expect(resolve).toHaveBeenCalledWith(row.videoUrl, "video", "g", expect.any(Function), "video-cover-v1");
+  expect(resolve).toHaveBeenCalledWith(row.videoUrl, "video", "g", expect.any(Function), platform === "APP-HARMONY" ? "video-cover-v2" : "video-cover-v1");
   expect(read.mock.calls[0][0].src).toBe(cached);
   expect(row.videoCoverUrl).toBe("");
   read.mock.calls[0][0].success({ width: 180, height: 320 });
@@ -104,7 +104,7 @@ it("keeps the message aspect when probing the JPEG fails", async () => {
 
 it("uses the known ratio while loading and switches to the actual cover ratio", async () => {
   const { media, row, read, peek, cached } = cachedVideo("APP-HARMONY");
-  peek.mockReturnValue(9 / 16);
+  peek.mockImplementation((_url, _conv, path) => path ? 0 : 9 / 16);
   media.restoreCachedChatWindowRow(row);
   const initial = videoBoxStyle(row.videoAspect, false);
   expect(initial).toEqual({ width: "180px", height: "320px" });
@@ -112,6 +112,15 @@ it("uses the known ratio while loading and switches to the actual cover ratio", 
   media.refreshVideoCovers();
   await vi.waitFor(() => expect(row.videoCoverUrl).toBe(cached));
   expect(videoBoxStyle(row.videoAspect, false)).toEqual({ width: "200px", height: "112.5px" });
+});
+
+it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("reuses a persisted ratio for the same cached cover on %s", async (platform) => {
+  const { media, row, read, peek, cached } = cachedVideo(platform);
+  peek.mockReturnValue(16 / 9);
+  media.refreshVideoCovers();
+  await vi.waitFor(() => expect(row.videoCoverUrl).toBe(cached));
+  expect(row.videoAspect).toBe(16 / 9);
+  expect(read).not.toHaveBeenCalled();
 });
 
 it.each([true, false])("uses the sender's local media without a network cover request (valid poster: %s)", async (valid) => {
@@ -133,4 +142,22 @@ it.each([true, false])("uses the sender's local media without a network cover re
   expect(extract).toHaveBeenCalledTimes(valid ? 0 : 1);
   if (!valid) expect(extract).toHaveBeenCalledWith(row.videoLocalSource, expect.any(Function));
   expect(remove).not.toHaveBeenCalledWith(poster);
+});
+
+it("repairs a legacy Harmony picker poster and uses the local video's portrait ratio", async () => {
+  const { row, media, read, resolve, extract, cached } = cachedVideo("APP-HARMONY");
+  row.local = true;
+  row.localPath = "/cache/portrait.mp4";
+  row.videoUrl = row.localPath;
+  row.videoLocalSource = ""; // Restored outgoing rows may only have localPath.
+  row.videoCoverUrl = "/cache/album_video_poster_123_0.jpg";
+  read.mockImplementation(({ success }) => success({ width: 157, height: 280 }));
+  resolve.mockImplementation(async (_url, _type, _conv, fetch) => {
+    const path = await fetch();
+    return path === "/tmp/extracted.jpg" ? cached : "";
+  });
+  media.refreshVideoCovers();
+  await vi.waitFor(() => expect(row.videoCoverUrl).toBe(cached));
+  expect(extract).toHaveBeenCalledWith(row.localPath, expect.any(Function));
+  expect(videoBoxStyle(row.videoAspect, true)).toEqual({ width: "150px", height: `${150 * 280 / 157}px` });
 });

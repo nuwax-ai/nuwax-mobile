@@ -1,0 +1,192 @@
+# 移动端本地诊断日志接入
+
+在 Nuwax 移动端的页面、组件或业务模块里，从 `@/utils/diagnostics/index` 导入 `trackDiagnostic` 即可。Android、iOS 和鸿蒙使用同一套调用方式。用户开启本地诊断后，事件写入本机日志，由用户选择文件导出。
+
+本文面向在 **nuwax-mobile** 中开发业务的同事和 Agent。包含该功能的代码已合入 `feat-2026.11`；开始前先确认自己的分支包含该分支的诊断代码，并按项目 Git 约定同步，避免覆盖已有工作。业务代码复用现有接口，不需要重新接入 Bugly、DCloud 统计或单独创建日志服务。现阶段也没有自动上传或远程查询日志的能力。
+
+可以直接把下面的话交给同事的 Agent：
+
+> 请先阅读 `docs/engineering/local-diagnostics.md`，在当前业务的关键操作和失败分支接入 `@/utils/diagnostics/index` 的 `trackDiagnostic`。先确认现有埋点，使用固定事件名、数字状态码和必要的耗时，不记录用户数据，保持原有业务行为。按文档检查日志开关和导出结果，并明确报告哪些平台完成了真机验证。
+
+若只是排查已经发生的问题，请用户先按下方「验证与导出」操作；开启之前的业务事件无法补录。若希望新增业务过程日志，才需要改业务代码并安装包含改动的包。普通 `console.log` 不会因为开启本功能自动进入诊断文件。
+
+语音 ASR 链路的固定事件与字段约定见 [asr-voice-diagnostics-runbook.md](asr-voice-diagnostics-runbook.md)；拿到日志后按该手册的事件表还原失败阶段。
+
+## 业务主动埋点
+
+```uts
+import { trackDiagnostic } from "@/utils/diagnostics/index";
+
+trackDiagnostic("contacts.search.open");
+trackDiagnostic("contacts.sync.result", { status: 200, durationMs: 240 });
+```
+
+需要记录真实耗时和异常时，在现有业务入口计时，并把日志调用放在已知成功或失败的位置。下面的例子接收一项失败时会抛出异常的列表加载操作。
+
+```uts
+async function refreshContacts(load: () => Promise<void>): Promise<void> {
+  const startedAt = Date.now();
+  try {
+    await load();
+    trackDiagnostic("contacts.list.refresh", { durationMs: Date.now() - startedAt });
+  } catch (error) {
+    trackDiagnostic("contacts.list.refresh", { durationMs: Date.now() - startedAt, error });
+    throw error;
+  }
+}
+```
+
+如果现有函数用返回码表达失败，在原有成功或失败分支里记录 `status`。保留原来的异常处理、提示和返回值。
+
+| 字段 | 用法 |
+| --- | --- |
+| 事件名 | 固定名称，例如 `contacts.list.refresh`。以英文字母开头，最多 64 个字符，可用字母、数字、点、下划线和短横线。 |
+| `status` | 可选数字，使用已有 HTTP 或业务结果码。缺省或为 0 时省略。 |
+| `durationMs` | 可选的非负耗时，以毫秒记录。例如点击开始到接口完成，或缓存读取开始到数据落表。选择一个固定起止点。 |
+| `error` | 可选，传入实际捕获的异常。日志保存异常类型和平台可提取的代码栈。 |
+
+普通事件在日志里用 `custom.` 前缀，带异常的事件用 `custom_error.`。日志会附上事件时间和当前页面路由。给异常加业务上下文时用固定事件名，账号、聊天内容、搜索词、令牌、完整 URL、请求体和响应体都应留在埋点之外。一个关键动作或一次异步操作通常记录一条，连续滚动交给下方的性能采样。
+
+- 不要把动态值拼进事件名，也不要传异常消息、用户输入、完整请求地址或其他敏感内容作为事件名；`status` 使用不含用户信息的数字码。检查异常栈可能包含的敏感信息后再分享导出文件。
+- `error` 应传捕获到的异常对象，不要额外拼接业务数据。异常摘要及可提取的栈因平台和异常类型而异，并不保证包含异常消息或完整堆栈；原生崩溃另见下文。
+- 路由在调用时获取；异步操作完成前如果页面发生切换，记录的可能是完成时的页面，而非操作开始的页面。
+- 埋点需要先同意 App 隐私协议并在设置中开启本地诊断；未开启、不可用或不支持的平台不会写入。H5 和小程序调用为无记录行为。日志失败不会改变业务结果，不能依赖它实现业务逻辑。
+- Android 对相同的 `custom_error` 事件、路由、状态码和异常摘要做约 10 秒去重；短时间内复现多次不能据日志行数推断发生次数。
+
+```text
+2026-12-03T19:40:12.123+08:00 custom.contacts.sync.result status=200 route=pages/union-record/union-record duration_ms=240
+```
+
+## 复用页面性能采集
+
+消息、智联录和底部导航已经接入。其他列表可以从同一模块创建采集器，传入该页面的实际路由。
+
+```uts
+import { createListDiagnosticPerformance } from "@/utils/diagnostics/index";
+
+const listDiagnostics = createListDiagnosticPerformance("/pages/example/example");
+```
+
+| 加到已有回调的位置 | 调用 |
+| --- | --- |
+| 页面初始化，读取缓存和首个请求之前 | `listDiagnostics.start()` |
+| 缓存赋给界面状态之后 | `listDiagnostics.dataReady("cache", cachedRows.length)` |
+| 首次接口结果赋给界面状态之后 | `listDiagnostics.dataReady("network", rows.length)` |
+| 可见列表的滚动回调 | `listDiagnostics.scroll(Date.now())` |
+| 页面或页签隐藏 | `listDiagnostics.stopScroll()` |
+| 页面卸载 | `listDiagnostics.dispose()` |
+
+底栏内嵌页可沿用 [消息页的 `useMainTabLifecycle` 接法](../../pages/message/message-content.uvue)，普通页面使用自身的显隐和卸载回调。帧调度由应用入口统一配置。
+
+| 日志事件 | 读取方式 |
+| --- | --- |
+| `custom.perf.list_initial_data` | 消息、智联录和聊天首屏分别记录缓存与接口的首次结果。`list_instance` 区分同路由的页面实例，`rows` 是数据总数，`rendered_rows` 是首批提交给列表的行数。`source_ms` 是读取缓存或等待接口的时间，`prepare_ms` 是收到数据后的本地处理时间，`flush_ms` 是提交到 Vue 更新的时间，`ui_commit_ms` 是页面初始化到这次更新的总时间。按 `foreground` 区分回前台轮次，聊天首屏的 `stage` 表示提交前是可见、预热还是隐藏。 |
+| `custom.perf.chat_flush_degraded` | 同一次前台会话中，15 秒内连续两次独立的聊天 Vue 更新超过 500 ms 时记录一次，覆盖首屏与历史窗口更新。进程内停止挂载消息页背后的预热聊天，用户触发下拉入口时按需打开会话。保护逻辑在本地运行，日志遵循原有诊断开关。用 `list_instance` 和 `foreground` 关联聊天首屏和窗口日志。 |
+| `custom.perf.list_scroll` | 一次采样输出一条汇总。按 `list_instance` 对应到首屏，包含平均、最大帧回调间隔以及达到 34 ms 的次数。用它排查可感知的停顿，实际渲染帧率需用设备工具测量。 |
+| `custom.perf.pull_gesture` | 消息列表下拉智能体。松手或取消时汇总一次，`commit` 表示启动展开，`fallback` 表示改为打开独立页，`aborted` 表示中止。等待会话挂载时先记 `wait`，完成或取消时再记一次结果。`short`、`retreat`、`cancel` 分别表示距离不足、越线回拉和手势取消。`moves` 是收到的移动事件数，`first_ms`、`elapsed_ms` 从接收手势开始计时，分别表示首次移动和当前阶段耗时，`peak_px` 为最大下拉距离。`blocked` 表示手势开始时预热暂停，`preview` 表示使用标题预览，`missing_shell` 表示处理位移时曾取不到列表外层节点。移动事件数不能证明设备实际绘制了多少帧。 |
+| `custom.perf.conversation_avatars` | App 消息列表头像汇总，用 `list_instance` 与首屏、滚动事件对齐。`stage` 标记列表显示、隐藏、回前台或定时汇总。记录图片层数、待加载数和峰值，加载成功、失败、取消、最长耗时，以及页面级缓存和待重试数量。 |
+| `custom.perf.im_work` | 采样预加载会话创建／重建／复用、消息列表刷新和头像地址解析／回填、聊天历史初始化／翻页／合并、已读回执、智能体标记重算和媒体刷新。每种工作每次回前台先记一笔，后续同一实例按 8 秒节流。 |
+| `custom.perf.chat_lifecycle` | 按 `list_instance` 关联会话初始化、显示、隐藏、回前台和销毁。预热入口用 `generation` 对应 `pull_chat_prepare` 或 `pull_chat_reuse` 的 `items`。可对照 `rows` 和 `live` 观察单实例的数据量与当前已初始化的实例数。 |
+| `custom.perf.chat_window` | 按实例汇总消息行渲染窗口。记录当前行数和采样窗口峰值，以及行键新增、移除、复用换绑的次数。`retired_rows_total` 为实例累计释放的行绑定数，覆盖离窗和同一消息的数据对象替换。每 8 秒随列表更新汇总，隐藏或销毁时结算。 |
+| `custom.perf.chat_history_anchor` | 长历史滚动停稳后记录首条可见消息索引，以及常驻、恢复、淘汰行数与历史原始记录体积。按 `list_instance` 和 `foreground` 与窗口采样对齐。 |
+| `custom.perf.chat_history_page` | 历史翻页的请求等待 `source_ms`、本地插入与定位准备耗时 `apply_ms`，以及返回条数和结果。正常页每 8 秒抽样。失败或本地准备至少 500ms 时立即记录。 |
+| `custom.perf.im_add_buddy` | 添加伙伴页记录搜索与提交，包含用户或智能体页签、结果类型、结果条数、耗时和回前台轮次。 |
+| `app_memory_warning` | 系统交付的 App 内存告警。平台提供告警级别时用 `status` 记录。 |
+| `custom.perf.tab_response` | 记录已提交的底栏切换或双击定位未读。`from` 为来源路由，`queue_ms` 为合并密集点击时的等待，`handler_ms` 为切换处理时间，`ui_commit_ms` 为被采样输入到 Vue 更新提交的总时间，`coalesced` 为本次切换合并的其他待处理输入数。 |
+| `custom.perf.conversation_navigation` | `entry` 区分会话、联系人和团队。`stage` 区分发起跳转、拦截重复操作、重试、跳转成功和失败。`duration_ms` 从接收操作起算；日志不包含会话 ID 或目标 URL。 |
+| `custom.diagnostics.export.finished` | `status=1` 保存成功，`2` 用户取消，`3` 保存失败。`files` 为选中的原日志数量。 |
+
+头像汇总在显示或回前台时立即记录一次，约 750 ms 后再汇报首轮活动。后续头像活动按 4 秒合并，列表隐藏时结算，静置期间不持续写日志。`layers` 只统计已绑定头像地址的图片层，`load_max_ms` 从绑定图片到收到加载结果，包含网络、解码及派发等待。`image_max_px` 是期间加载事件上报的最大像素数，用于识别大图。进程 RSS/PSS 和 ArkTS 堆趋势需与同一时段的设备采样对齐。
+
+`chat_window` 的计数来自模板的消息行键。原生节点释放以及堆和共享映射的内存使用量，以同一进程、同一时间段的设备采样为准。鸿蒙可记录 `hidumper --mem <PID>`，Android 可记录 `adb -s <设备> shell dumpsys meminfo <包名>`。复测时在进入会话、到最早消息、快速回到最新、退出后静置这四个时点记录采样时间和 PID，再按日志中的 `list_instance` 和 `foreground` 对齐。
+
+`im_work` 的 `rows` 是操作开始时的列表行数，`peak_rows` 和 `calls` 是当前采样间隔内的峰值与调用次数。`items` 和 `queued` 按 `work` 表示相关输入或队列的大小。
+
+| `work` | `items` | `queued` |
+| --- | --- | --- |
+| `pull_chat_prepare` / `pull_chat_reuse` | 预加载组件代数 | 0 |
+| `conversation_refresh` | 头像地址缓存条数 | 待刷新行数 |
+| `avatar_resolve` / `avatar_refresh` | 地址缓存条数／待刷新行数 | 待重试数 |
+| `chat_history` / `chat_agent_marks` | 已读缓存行数 | 页面持有的 UI 定时器数 |
+| `chat_prepend` / `chat_merge` | 本批输入消息条数 | 页面持有的 UI 定时器数 |
+| `chat_read_status` | 本批回执条数 | 合并前已读缓存行数 |
+| `chat_media_refresh` | 延后解析的媒体行数 | 页面持有的 UI 定时器数 |
+
+## 消息与全屏通话排查
+
+复现前开启本地诊断，在同一进程内退后台、同时发送普通消息和单人音视频邀请，再由拨打端结束；前台和后台分别复现并记录两端操作时间。导出接听端日志，按时间对照 `app_background`、`app_foreground` 和以下事件：
+
+- `custom.im.socket.lifecycle`：普通 IM WebSocket 暂停／恢复时的状态和连接代次。退后台会主动关闭这条连接；代次仅在本进程内有意义。
+- `custom.im.message.receive` 与 `custom.im.message.dispatched`：普通 WS 消息收到、尝试发送 ACK 和同步分发完成；`kind` 区分普通消息、单人通话和会议邀请，`ack=1` 仅表示适配器接受发送，不证明服务端收到或消息已落盘。分发完成也不代表每个订阅者或界面处理成功。日志没有消息标识，只能按时间和顺序观察，不能精确匹配并发消息。
+- `custom.im.push.receive`：JS 收到的推送类别、点击／接收以及相邻重复事件是否被过滤。系统或原生层直接处理且未交付 JS 的推送不会出现在这里。
+- `custom.voip.signal.ws`：普通 IM WS 收到的单人通话控制信号类型。原生通话使用独立连接，不能以此事件缺失判断服务端未发送。
+- `custom.voip.native.drain`：JS 每次取出的原生事件数量；`scope_discard` 表示业务事件因会话范围不符而丢弃。`snapshot` 记录状态、是否被状态机接受、是否为首次通话、原生来电 UI 标志和收到时是否已过 `expiresAt`（`expired=1`）；`ended` 记录结束事件与当前通话是否匹配。事件时间为 JS 取出时间，并非原生接收时间。
+
+补充的媒体时间线（`custom.media.*`）使用 `kind=call/meeting` 区分单人通话和会议。`attempt` 是该类型在当前进程中的临时序号，`0` 表示无法关联；重启后会重置，不能跨设备关联。`dial` 是一次拨号操作的进程内序号，用于关联拨号开始与结果。
+
+- `session.start` / `session.start_result`：本机拨打或会议入会开始，及拨打请求的派发结果。`dispatched` 不是对方已收到；`pending`、`busy`、`stale` 和 `snapshot_rejected` 分别表示已有拨号进行中、已有通话、异步结果过期和状态快照未被接受。
+- `signal`：本机接听或结束操作，以及 JS 收到的会议邀请／已处理信号和原生会议邀请操作。`connection` 记录单人通话媒体连接、远端媒体准备和重连事件。`session.state` 记录应用层前后状态与耗时；会议的 `connecting` 和 `connected` 分别代表入会中和原生媒体已连上。会议错误 `reason` 只输出固定类别，`native_error` 不包含原始错误内容。
+- `presentation`：应用页面显示或隐藏，不等于系统全屏界面已关闭。`session.end` 记录原生本地结束或会议断开请求；会议断开可能由业务主动退出或连接校准触发。
+- `native`：独立原生诊断缓冲记录的信令匹配、控制连接生命周期、来电入口、过期观测、业务队列溢出／清空以及部分平台界面事件；`action` 为已知通话控制类型，`background` 是原生观测时的状态（`-1` 为未知），`duration_ms` 是原生观测到 JS 取出的延迟，`value` 是按阶段解释的数字值（毫秒、重试间隔或状态码）。`stage=diagnostic_queue result=overflow` 的 `count` 表示诊断缓冲自身丢弃的记录数；`stage=queue result=overflow` 的 `category` 是被丢弃原生事件的白名单类别，`other` 表示不在白名单。`reset_requested` 表示应用请求重置，并不证明原生队列已清空；`reset` 表示原生层观察到非空队列被重置。Android 的 `presentation visible/hidden` 是原生 Activity 显隐，鸿蒙的 `requested/failed` 是拉起原生界面的请求／失败，不代表页面已显示或关闭。
+
+单人通话跨端停铃排查新增以下 `custom.media.native` 观测（当前 Android 原生会记录；其他平台的已有阶段见上文）：
+
+- `stage=control`：原生独立控制连接的生命周期。`opened` 已建立 WebSocket、`authenticated` 已通过 1001 鉴权、`rejected` 被 1002/9000 拒连（`value` 为 opcode）、`failed`/`closed` 连接失败或关闭（`closed` 的 `value` 为关闭码）、`heartbeat_timeout` 心跳超时主动断开、`retry` 即将按 `value` 毫秒退避重连。对照 `app_background`/`app_foreground`、`presentation` 可判断 PC 接听前后原生控制连接是否在线或正在重连；控制日志缺失或断连不代表服务端一定发送过 `voip:answered`，仍需结合后端日志。
+- `stage=incoming`：单人邀请进入原生响铃的来源与结果。`ws` 表示来自在线控制连接、`push` 表示离线推送验证后进入（可对应服务端短时路由缓存/离线投递窗口），`busy` 表示已有其他通话，`ignored` 表示重复、过期或已记录终态而被忽略。
+- `stage=signal`：除既有 `matched`/`unmatched`/`missing_conv` 外，新增 `answered_elsewhere`（匹配到 `voip:answered` 且按异地接听收尾）、`answered_ignored`（收到 answered 但当前状态/角色不处理或 `userId` 不匹配）、`caller_connecting`（主叫侧进入连接中）、`early_terminal`（终态信令先于当前通话到达并记入终态）和 `conv_mismatch`（`callId` 与本机当前通话相同但会话坐标不同而忽略）。
+- `custom.media.native.signal_match`：紧随 `stage=signal` 的 `matched`、`unmatched` 或 `missing_conv` 记录，包含对应的 `result`、`action`、`background`，以及 `local_state`（`none` 表示当时没有当前通话）以及 `conv_id_match`、`call_id_match`、`msg_id_match`。各 ID 独立比较，仅输出 `same`、`different`、`missing_signal`（信令缺少）、`missing_local`（本机缺少）或 `missing_both`（两边都缺少）。信令带有 `callId` 时，`msgId` 一致也不会覆盖 `callId` 不一致的结果。
+- `custom.media.native.signal_ids`：本地诊断开启且信令属于当前登录会话时，记录可直接用于后端查询的 `conv_id`、`call_id`、`msg_id`。`side=signal` 是收到的信令，`side=local` 是当时 App 的当前通话。仅输出存在且符合 ID 格式的字段，值保持原样。可与相邻的 `signal_match` 对照判断哪一项不匹配。
+- `stage=expiry`：本地响铃计时观测。`scheduled` 已安排过期计时（`value` 为计划剩余毫秒）；`timer` 计时触发结束（`value` 为触发时超时毫秒）；`overdue_ui`、`overdue_resume`、`overdue_foreground`、`overdue_control` 分别表示持有当前响铃快照的 UI 轮询、原生页恢复、应用回前台、控制连接重新鉴权时发现墙钟已超过 `expiresAt`（`value` 为已超时毫秒）；`paused` 表示本次通话从 adopt 至今的墙钟增量比 `uptimeMillis` 增量多出至少 1 秒（`value` 为差值毫秒，用于识别息屏/深睡/冻结造成的定时器暂停）。当前这些 `overdue_*`/`paused` 仅记录观测，不额外改变既有收尾行为。
+- `stage=presentation result=notification_only`：后台来电未显示原生接听 Activity，仅发布通知/横幅作为兜底（如悬浮窗或全屏限制）。
+
+若响铃结束前没有任何 `stage=signal` 的 answered 记录，而 `stage=expiry result=timer` 或 `overdue_*` 出现，说明 App 未收到停铃事件并靠本地兜底收尾：先看 `control` 是否断线、`incoming` 是否为 `push`（路由缓存窗口），再核对后端 `[IM-CALL] 接听通知` 与 `[IM-CUSTOMEVENT]` 的在线设备/发出帧数和 PC 端 `/calls/answered` 结果。`stage=signal result=unmatched` 与后端目标设备包含本机并存时，优先检查 `conv_mismatch`、`early_terminal` 等子类以及本机的 `voip.native.snapshot` 时间线。
+
+原生诊断缓冲不占用业务事件队列；应用刷新本地诊断状态或修改开关时同步原生采集，关闭后清除缓冲。其记录需要 JS 运行后取出并写入文件；`custom.media.native` 的 `scope=current` 表示与当前原生会话范围一致，`scope=previous` 表示初始化前或其他范围的脱敏事件，不能认定属于当前通话；不输出实际范围标识。旧范围业务事件仍会被隔离。Android 推送冷启动时，原生通话在后台读取本地诊断授权文件。确认已开启后，JS 尚未运行期间的原生阶段会进入独立缓冲（最多保留最近 128 条，超出丢弃最旧记录）。JS 确认采集状态后再取出诊断缓冲，不延迟业务事件分发。授权读取完成前的部分原生阶段和业务埋点可能缺失。关闭本地诊断会清空缓冲并停止后续记录。`custom.media.native.status` 的 `requested` 只表示启用调用已提交，`unavailable` 表示调用失败，不能用缺少原生事件推断信令未到。重置产生的脱敏事件可以在后续初始化时取出；如果退出后没有重新初始化、进程结束或诊断开关关闭，仍可能无法保存。进程被杀、JS 未恢复、队列重置或旧基座不支持时可能没有记录，不能将缺失视为未收到信号或未发生溢出。原生信令日志还不包含通话关联序号，多个并发会话需谨慎按时间分析。设备间时钟可能不一致，不能用跨设备时间差直接计算信令耗时。
+
+这些埋点不含账号、消息内容、会话或通话标识，适合对照单次复现，无法精确关联高度并发的多个通话。JS 取出数量不包含此前已溢出或重置的业务事件；日志缺失也可能是后台调度、进程终止、系统推送未交付或日志未及时落盘，不能据此单独断定丢包或队列被冲掉。信令匹配不等于完成状态变更；部分平台的原生 UI 实际关闭仍需平台日志或设备抓取辅助确认。
+
+Android 日志写入由后台队列按提交顺序处理，时间仍为事件发生时的本机时间。队列最多等待 512 条，满时丢弃新日志并在后续写入 `custom.diagnostics.queue_overflow` 的 `count`；该数量只表示诊断日志丢弃，不表示业务消息丢失。回前台刷新、切换开关、列表、删除和导出文件操作都在后台执行。列表、删除和导出只在后台等待此前排队的记录，超时可能返回空列表或操作失败，可稍后重试。首次读取开关期间仅暂存应用就绪、前后台切换的事件名和发生时间，确认已开启才提交写入。关闭采集会使此前尚未写入的记录失效，进程异常退出时未落盘的记录也可能丢失。
+
+iOS 和鸿蒙共用异步文件队列。运行日志按约 4 KiB 或 750 ms 合批，跨日、退后台或收到 `app_error`、`page_error` 时也会提交当前批次。写入、轮转、读取、删除和导出前的文件检查按顺序执行，消息和通话无需等待文件操作。最多保留 32 个待处理的运行日志批次，队列满时丢弃新批次，单条超过 28 KiB 也会丢弃。后续写入的 `custom.diagnostics.queue_overflow` 用 `batches` 记录丢弃批次数，超长单条按一批计。关闭采集时跳过未开始的旧批次，正在写入的操作完成后再清目录。首次确认开关前只暂存应用就绪和前后台切换时间，早期业务日志可能缺失。系统立即挂起或终止进程时，已提交的日志也可能来不及写入。系统后续交付崩溃报告时先保存正文，再尝试追加已落盘的最近 40 条事件。缺少这些事件不代表没有发生崩溃。
+
+## 自动记录的内容
+
+- 应用前后台、页面加载和显示、应用收到的运行时错误。需要注明业务步骤且已经在代码里捕获的异常，可主动调用 `trackDiagnostic`。
+- 请求错误和部分重新登录原因。可结合前后路由、认证事件和数字状态码还原触发过程。
+- 系统可交付的原生崩溃，随独立的崩溃文件保存。业务只处理正常流程，原生崩溃由诊断模块捕获或从系统读取。日志包含设备型号、系统版本、App 版本和构建号，能关联到的崩溃前事件会附在堆栈之后。
+
+Android 的 Java/Kotlin 未捕获异常可在重启后导出，报告包含栈帧、线程类别、Java 堆用量、上限和剩余空间。系统异常说明包含申请字节数时，`OutOfMemoryError` 还会记录 `oom_requested_bytes`。iOS 使用 MetricKit 读取系统后续交付的报告，保留异常类型、异常码和栈帧；定位源码行需要同一次构建中 UUID 匹配的 dSYM。鸿蒙使用 HiAppEvent，保留系统提供的进程内存、系统可用内存、进程存活时长、前后台及构建类型，并合并异常摘要和系统文件中经过筛选的栈帧。无线覆盖安装的时间需对照安装工具日志。强制结束进程等情况可能只有退出前已经写入的时间线。
+
+Android 本地崩溃采集针对已安装处理器后发生的 Java/Kotlin 未捕获异常；C/C++ 原生崩溃、ANR、被系统杀进程和开启采集之前的崩溃不能按这条链路保证捕获。iOS/鸿蒙的系统崩溃报告是否交付及交付时间由系统决定，不能把空列表当作没有崩溃的证明。
+
+## 验证与导出
+
+1. 安装含本次源码的验证包。在「我的 → 设置 → 本地诊断日志」开启采集，再复现要观察的操作。
+2. 到「查看与导出诊断日志」选择文件。列表按手机本地时间分组，并按最后写入时间由近到远排序。单选、整天或多选都保存为一个 `nuwax-diagnostics-*.zip`，每次可选的原日志总大小上限为 8 MiB。需要分享时，从系统文件管理选择已保存的 ZIP。
+3. 解压后打开 UTF-8 的 `nuwax-diagnostics.log`。每段以原文件名作为标题，保留完整原文和崩溃前事件。核对机型、版本及发生时间，再按事件名或 `list_instance` 查找对应的操作和耗时。
+4. 要验收崩溃，在验证包复现一次后重启 App，导出对应崩溃文件。采集和导出都在手机上完成。检查异常类型、可读堆栈、文件行号或待符号化帧，以及崩溃前的时间线。
+
+日志最长保留 7 天。列表可以手动删除所选文件。关闭本地诊断后会停止采集，并清除 App 内保存的诊断日志。已经导出到系统文件目录的副本由用户在该目录管理。
+
+### IM 组合压测
+
+Android、鸿蒙和 iOS 的日常执行按 [IM 三端性能与崩溃回归标准](im-performance-acceptance.md)，使用测试环境已有数据和「测试专用空间」群。下面的 500 项组合用于对照此前的模拟数据压测。
+
+在同一登录会话和同一进程里连续操作，测试中间保持应用进程存活。每轮使用 500 个会话、500 位智联录联系人和一个含 500 条混合类型历史消息的群聊。
+
+1. 从消息页打开添加伙伴，搜索测试用户，选择结果并提交，返回智联录确认结果。模拟器使用本地测试响应。验收正式包时向专用测试账号发起添加，另外核对服务端返回和智联录是否更新。
+2. 在消息列表和智联录分别滚到底，再快速回到第 1 项。观察快速回滑期间有无误弹全屏会话。回到消息列表顶端后，另起一次下拉验证正常入口。
+3. 打开群聊，从最新消息逐页翻到第 1 条，再快速回到最新并退出。往返切换前后台两次，最后静置 15 秒。
+4. 在每段结束及历史翻页期间采集同一 PID 的内存，记录峰值、静置值和系统退出原因。对齐 `im_add_buddy`、`chat_history_page`、`chat_window`、首屏提交和应用前后台事件。从搜人到静置的任一阶段发生崩溃、端点缺失或手势误弹，全程验收失败。内存仍在逐段攀升或静置后残留明显时，保留采样继续定位。
+5. 鸿蒙发行验收用候选 release 包在原故障机型上重复组合操作，覆盖原日志约 4 小时 14 分的观察窗口，并做约 17 小时的长驻对照。记录包版本、构建号和签名包校验和。
+
+### 没找到日志时
+
+1. 核对安装包是否包含接入代码、App 隐私协议是否已同意，以及「本地诊断日志」是否在复现前开启；开启后重新复现一次。
+2. 搜索 `custom.事件名` 或 `custom_error.事件名`，确认导出的是对应日期和设备的**运行日志**；原生崩溃查看**崩溃日志**。检查调用点是否执行、事件名是否符合上面的规则。
+3. 检查日志是否已过保留期限、被手动删除，或因关闭诊断被清除。高频场景还可能受文件轮转和 Android 错误去重影响。
+4. 导出失败时先确认系统文件选择器或分享目标实际完成保存，再检查存储空间和目标权限；记录设备、系统、App 版本、复现时间及现象交给维护者。不要为了调试绕过用户授权。
+
+## 后续接入日志平台
+
+当前输出是本地文件。需要扩展日志平台时，由诊断模块维护者在事件分发入口增加适配，复用 `DiagnosticEventSink`，在适配层管理上传授权和失败处理。业务页沿用 `trackDiagnostic`。如果平台还需要接收原生崩溃，由各端的崩溃报告写入链路提供已落盘报告，在应用运行时处理。[事件分发源码](../../utils/diagnostics/events.uts)

@@ -70,7 +70,7 @@ it('stops a pending sync jump after the user starts reading history, but still a
   }
 });
 
-function entryLayout(platform: string, bottomTop: () => number | null) {
+function entryLayout(platform: string, bottomTop: () => number | null, session: Record<string, unknown> = {}) {
   const Timeline = loadUtsClass('pages/message/components/chat-view-runtime/chat-timeline.uts', 'ChatTimeline', {
     ...chatTimelineImports, nextTick: (fn: () => void) => Promise.resolve().then(fn),
     createListDiagnosticPerformance: () => ({}),
@@ -80,12 +80,36 @@ function entryLayout(platform: string, bottomTop: () => number | null) {
       return id === 'chat-bottom' && top != null ? { getBoundingClientRect: () => ({ top, height: 2 }) } : null;
     } },
   }, platform);
-  const timeline = new Timeline({ session: { isChatActive: () => true } });
+  const timeline = new Timeline({ session: { isChatActive: () => true, allowsHiddenEntrySettle: () => false, ...session } });
   timeline.messages.value = [new ImMsgRow()];
   timeline.putChatAnchorInWindow = vi.fn();
   timeline.scheduleJumpLatestCheck = vi.fn();
   return timeline;
 }
+
+it('settles a hidden stage preload chat so pulling down does not reveal a blank page', async () => {
+  vi.useFakeTimers();
+  try {
+    const preload = entryLayout('APP-ANDROID', () => 250, {
+      isChatActive: () => false,
+      allowsHiddenEntrySettle: () => true,
+    });
+    preload.scrollToBottom();
+    await vi.advanceTimersByTimeAsync(220);
+    expect(preload.listSettled.value).toBe(true);
+
+    const hidden = entryLayout('APP-ANDROID', () => 250, {
+      isChatActive: () => false,
+      allowsHiddenEntrySettle: () => false,
+    });
+    hidden.scrollToBottom();
+    await vi.advanceTimersByTimeAsync(400);
+    expect(hidden.listSettled.value).toBe(false);
+    expect(hidden.deferredAnchor).toBe('chat-bottom');
+  } finally {
+    vi.useRealTimers();
+  }
+});
 
 it.each(['APP-ANDROID', 'APP-IOS', 'APP-HARMONY'])('keeps the first frame hidden until the bottom stays visible on %s', async platform => {
   vi.useFakeTimers();

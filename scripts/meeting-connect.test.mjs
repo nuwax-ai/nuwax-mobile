@@ -851,7 +851,7 @@ test('iOS 会议音频按钮以原生启麦和路由的实际结果为准', asyn
 });
 
 test('会议结束返回聊天页时邀请卡片会立即重查状态', () => {
-  const card = readFileSync(new URL('../pages/message/components/chat-meeting-invite-card.uvue', import.meta.url), 'utf8');
+  const card = readFileSync(new URL('../components/im-message-cards/chat-meeting-invite-card.uvue', import.meta.url), 'utf8');
   assert.match(card, /eventBus\.on\(IM_MEETING_CHANGED_EVENT, onMeetingChanged\)/,
     '卡片未订阅会议变更，子页结束会议后仍会显示“加入会议”');
   assert.match(card, /eventBus\.off\(IM_MEETING_CHANGED_EVENT, onMeetingChanged\)/,

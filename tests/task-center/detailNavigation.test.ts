@@ -76,7 +76,7 @@ it("未执行和未绑定的规则不误开同一智能体的历史，专属会�
 });
 
 it("女娲卡片只打开当前智能体最近的有效任务，忽略更新的其他智能体和失败记录", async () => {
-  const source = readFileSync("pages/message/components/chat-ai-task-card.uvue", "utf8");
+  const source = readFileSync("components/im-message-cards/chat-ai-task-card.uvue", "utf8");
   const actions = source.slice(source.indexOf("function open("), source.indexOf("\nrefresh();"));
   const code = transformSync(actions + "\n;({ refresh, open });", { loader: "ts" }).code;
   const resume = vi.fn();

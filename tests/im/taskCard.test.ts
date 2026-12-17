@@ -1,9 +1,13 @@
 import { expect, it, vi } from "vitest";
 import { loadImTaskCard, parseImTaskLinks } from "@/utils/im/imTaskCard";
 
-const state = vi.hoisted(() => ({ request: vi.fn(), stamp: "first" }));
+const state = vi.hoisted(() => ({ request: vi.fn(), stamp: "first", userId: "77" }));
 vi.mock("@/servers/useRequest", () => ({ default: state.request }));
 vi.mock("@/utils/im/imSessionScope", () => ({ getImSessionStamp: () => state.stamp }));
+vi.mock("@/utils/im/currentUserId", () => ({
+  resolveMyUserId: () => state.userId,
+  ensureMyUserIdReady: async () => state.userId,
+}));
 
 const home = "https://testagent.xspaceagi.com/home/chat/1696763/3994";
 const app = "https://testagent.xspaceagi.com/app/chat/4585/1697039";
@@ -49,4 +53,81 @@ it("查询失败可重试，换账号丢弃旧结果，不展示其他智能体�
   expect(await old).toBeNull();
   state.request.mockResolvedValueOnce({ code: "0000", data: [{ id: 1697039, agentId: 1 }] });
   expect(await loadImTaskCard(link)).toBeNull();
+});
+
+it("运行中的卡片可绕过缓存刷新，读取服务端最新状态", async () => {
+  const [link] = parseImTaskLinks("/home/chat/19876/9876");
+  state.request.mockResolvedValueOnce({ code: "0000", data: [{ id: 19876, taskStatus: "EXECUTING" }] });
+  expect((await loadImTaskCard(link))?.status).toBe("EXECUTING");
+  state.request.mockResolvedValueOnce({ code: "0000", data: [{ id: 19876, taskStatus: "COMPLETE" }] });
+  expect((await loadImTaskCard(link, true))?.status).toBe("COMPLETE");
+  expect((await loadImTaskCard(link))?.status).toBe("COMPLETE");
+});
+
+it("首批 100 条未命中时按会话 ID 查询历史任务，合并并发并可刷新", async () => {
+  state.request.mockClear();
+  const [link] = parseImTaskLinks("/home/chat/8001/8002");
+  const rows = Array.from({ length: 100 }, (_, index) => ({ id: 9000 + index, agentId: 8002 }));
+  const old = { id: 8001, agentId: 8002, userId: 77, devMode: 0, topicUpdated: 1, type: "Chat",
+    topic: " 历史任务 ", taskStatus: "EXECUTING", created: 600, messageList: [{ text: "不应缓存" }] };
+  state.request.mockResolvedValueOnce({ code: "0000", data: rows });
+  state.request.mockResolvedValueOnce({ code: "0000", data: old });
+  const result = await Promise.all([loadImTaskCard(link), loadImTaskCard(link)]);
+  expect(result).toEqual([{ title: "历史任务", status: "EXECUTING", time: 600 }, { title: "历史任务", status: "EXECUTING", time: 600 }]);
+  expect(state.request).toHaveBeenCalledTimes(2);
+  expect(state.request).toHaveBeenNthCalledWith(2, expect.objectContaining({
+    url: "/api/agent/conversation/8001", method: "POST", suppressErrorToast: true, suppressAuthRedirect: true,
+  }));
+  expect(await loadImTaskCard(link)).toEqual(result[0]);
+  expect(state.request).toHaveBeenCalledTimes(2);
+  state.request.mockResolvedValueOnce({ code: "0000", data: { ...old, taskStatus: "COMPLETE" } });
+  expect((await loadImTaskCard(link, true))?.status).toBe("COMPLETE");
+  expect(state.request).toHaveBeenCalledTimes(3);
+});
+
+it("详情查找不展示其他用户、其他智能体或不属于原列表范围的会话", async () => {
+  state.request.mockClear();
+  const [link] = parseImTaskLinks("/home/chat/8101/8102");
+  const base = { id: 8101, agentId: 8102, userId: 77, devMode: 0, topicUpdated: 1, type: "Chat" };
+  state.request.mockResolvedValueOnce({ code: "0000", data: Array.from({ length: 100 }, (_, index) => ({ id: 9000 + index, agentId: 8102 })) });
+  for (const data of [
+    { ...base, userId: 78 }, { ...base, agentId: 2 }, { ...base, id: 8100 },
+    { ...base, devMode: 1 }, { ...base, topicUpdated: 0 }, { ...base, type: "Repo" },
+    { ...base, userId: 9007199254740992 },
+  ]) {
+    state.request.mockResolvedValueOnce({ code: "0000", data });
+    expect(await loadImTaskCard(link)).toBeNull();
+  }
+  state.request.mockResolvedValueOnce({ code: "0000", data: { ...base, type: "Development", devTargetType: "NormalProject", topic: "项目任务" } });
+  expect((await loadImTaskCard(link))?.title).toBe("项目任务");
+});
+
+it("列表未满且无匹配项时直接降级，不额外查询会话详情", async () => {
+  state.request.mockClear();
+  const [link] = parseImTaskLinks("/home/chat/8301/8302");
+  state.request.mockResolvedValueOnce({ code: "0000", data: [{ id: 8300, agentId: 8302 }] });
+  expect(await loadImTaskCard(link)).toBeNull();
+  expect(state.request).toHaveBeenCalledTimes(1);
+});
+
+it("历史任务查询失败可重试，账号切换丢弃旧详情", async () => {
+  state.request.mockClear();
+  const [link] = parseImTaskLinks("/home/chat/8201/8202");
+  state.request.mockResolvedValueOnce({ code: "0000", data: Array.from({ length: 100 }, (_, index) => ({ id: 9000 + index, agentId: 8202 })) });
+  state.request.mockRejectedValueOnce(new Error("offline"));
+  expect(await loadImTaskCard(link)).toBeNull();
+  let finish: (value: unknown) => void = () => {};
+  state.request.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+  const pending = loadImTaskCard(link);
+  state.stamp = "another-session";
+  finish({ code: "0000", data: { id: 8201, agentId: 8202, userId: 77, devMode: 0, topicUpdated: 1, type: "Chat", topic: "旧账号" } });
+  expect(await pending).toBeNull();
+});
+
+it("任务状态事件只更新对应任务，并兼容缺省状态", async () => {
+  const { taskStatusFromEvent } = await import("@/utils/im/imTaskCard");
+  expect(taskStatusFromEvent({ eventType: "chat_start", payload: { conversationId: "1696763" } }, "1696763")).toBe("EXECUTING");
+  expect(taskStatusFromEvent({ eventType: "chat_finished", payload: { convId: "1696763", status: "FAILED" } }, "1696763")).toBe("FAILED");
+  expect(taskStatusFromEvent({ eventType: "chat_finished", payload: { conversationId: "999" } }, "1696763")).toBe("");
+  expect(taskStatusFromEvent({ eventType: "vote_changed", payload: { conversationId: "1696763" } }, "1696763")).toBe("");
 });

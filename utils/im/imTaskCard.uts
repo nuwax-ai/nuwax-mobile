@@ -1,5 +1,6 @@
-import { apiTaskCardConversations } from "@/servers/conversation";
+import { apiTaskCardConversationDetail, apiTaskCardConversations } from "@/servers/conversation";
 import { apiResData, isApiSuccess } from "@/utils/apiResponse";
+import { ensureMyUserIdReady, resolveMyUserId } from "@/utils/im/currentUserId";
 import { getImSessionStamp } from "@/utils/im/imSessionScope";
 import { taskField, taskTimestamp } from "@/utils/taskExecution";
 
@@ -41,12 +42,76 @@ export function parseImTaskLinks(text: string): ImTaskLink[] {
 
 class TaskCardList {
   at: number = 0;
+  mayHaveMore: boolean = false;
   items = new Map<string, ImTaskMeta>();
+}
+class TaskCardEntry {
+  at: number = 0;
+  meta: ImTaskMeta = new ImTaskMeta();
 }
 
 // 只缓存渲染用的字段，按登录会话隔离；同一智能体在多个消息行复用查询。
 const cache = new Map<string, TaskCardList>();
 const pending = new Map<string, Promise<TaskCardList | null>>();
+const detailCache = new Map<string, TaskCardEntry>();
+const detailPending = new Map<string, Promise<ImTaskMeta | null>>();
+
+function taskMeta(row: UTSJSONObject): ImTaskMeta {
+  const meta = new ImTaskMeta();
+  meta.title = taskField(row, "topic").trim();
+  meta.status = taskField(row, "taskStatus");
+  meta.time = taskTimestamp(taskField(row, "modified"));
+  if (meta.time <= 0) meta.time = taskTimestamp(taskField(row, "created"));
+  return meta;
+}
+
+// 数字 ID 若已超出 JS 安全范围则不能用于身份比对；字符串保留服务端精度。
+function detailId(row: UTSJSONObject, key: string): string {
+  const value = row[key];
+  if (typeof value == "number" && ((value as number) > 9007199254740991 || (value as number) < 0)) return "";
+  return taskField(row, key);
+}
+
+// 详情接口的权限比「我的会话列表」更宽；继续沿用原列表的用户和过滤范围。
+function isOwnListConversation(row: UTSJSONObject, link: ImTaskLink, userId: string): boolean {
+  if (userId.length == 0 || detailId(row, "userId") != userId || detailId(row, "id") != link.convId ||
+      detailId(row, "agentId") != link.agentId) return false;
+  if (taskField(row, "devMode") != "0" || taskField(row, "topicUpdated") != "1") return false;
+  const type = taskField(row, "type");
+  const target = taskField(row, "devTargetType");
+  return type == "Chat" || target == "Agent" || target == "PageApp" || target == "UserApp" || target == "NormalProject";
+}
+
+async function fetchDetail(link: ImTaskLink, stamp: string, key: string): Promise<ImTaskMeta | null> {
+  let userId = resolveMyUserId();
+  if (userId.length == 0) userId = await ensureMyUserIdReady();
+  if (userId.length == 0 || stamp != getImSessionStamp()) return null;
+  const res = await apiTaskCardConversationDetail(parseFloat(link.convId));
+  if (stamp != getImSessionStamp() || !isApiSuccess(res)) return null;
+  const data = apiResData<any>(res);
+  if (data == null || typeof data != "object" || Array.isArray(data)) return null;
+  const row = data as UTSJSONObject;
+  if (!isOwnListConversation(row, link, userId)) return null;
+  const meta = taskMeta(row);
+  const entry = new TaskCardEntry();
+  entry.at = Date.now();
+  entry.meta = meta;
+  if (detailCache.size >= 256) detailCache.clear();
+  detailCache.set(key, entry);
+  return meta;
+}
+
+async function loadDetail(link: ImTaskLink, stamp: string): Promise<ImTaskMeta | null> {
+  const key = stamp + "|" + link.agentId + "|" + link.convId;
+  let request = detailPending.get(key);
+  if (request == null) {
+    request = fetchDetail(link, stamp, key).catch((_error: any | null): ImTaskMeta | null => null);
+    detailPending.set(key, request);
+    request.then((_meta: ImTaskMeta | null): void => { detailPending.delete(key); });
+  }
+  const meta = await request;
+  return stamp == getImSessionStamp() ? meta : null;
+}
 
 async function fetchList(agentId: string, stamp: string): Promise<TaskCardList | null> {
   const res = await apiTaskCardConversations(parseFloat(agentId));
@@ -56,17 +121,13 @@ async function fetchList(agentId: string, stamp: string): Promise<TaskCardList |
   const rows = JSON.parse<UTSJSONObject[]>(typeof data == "string" ? `${data}` : JSON.stringify(data));
   if (rows == null) return null;
   const list = new TaskCardList();
+  list.mayHaveMore = rows.length >= 100;
   for (let i = 0; i < rows.length; i++) {
     const row = rows[i];
     const id = taskField(row, "id");
     const owner = taskField(row, "agentId");
     if (id.length == 0 || (owner.length > 0 && owner != agentId)) continue;
-    const meta = new ImTaskMeta();
-    meta.title = taskField(row, "topic").trim();
-    meta.status = taskField(row, "taskStatus");
-    meta.time = taskTimestamp(taskField(row, "modified"));
-    if (meta.time <= 0) meta.time = taskTimestamp(taskField(row, "created"));
-    list.items.set(id, meta);
+    list.items.set(id, taskMeta(row));
   }
   list.at = Date.now();
   if (cache.size >= 32) cache.clear();
@@ -74,13 +135,22 @@ async function fetchList(agentId: string, stamp: string): Promise<TaskCardList |
   return list;
 }
 
-export async function loadImTaskCard(link: ImTaskLink): Promise<ImTaskMeta | null> {
+export async function loadImTaskCard(link: ImTaskLink, force: boolean = false): Promise<ImTaskMeta | null> {
   // 移动端详情页接收 number，不能把超出安全精度的链接跳到另一条会话。
   if (parseFloat(link.agentId) > 9007199254740991 || parseFloat(link.convId) > 9007199254740991) return null;
   const stamp = getImSessionStamp();
   const key = stamp + "|" + link.agentId;
+  const detail = detailCache.get(key + "|" + link.convId);
+  if (detail != null) {
+    if (force) return await loadDetail(link, stamp);
+    if (Date.now() - detail.at < 60000) return detail.meta;
+  }
   const cached = cache.get(key);
-  if (cached != null && Date.now() - cached.at < 60000) return cached.items.get(link.convId) ?? null;
+  if (!force && cached != null && Date.now() - cached.at < 60000) {
+    const hit = cached.items.get(link.convId);
+    if (hit != null) return hit;
+    return cached.mayHaveMore ? await loadDetail(link, stamp) : null;
+  }
   let request = pending.get(key);
   if (request == null) {
     request = fetchList(link.agentId, stamp).catch((_error: any | null): TaskCardList | null => null);
@@ -89,5 +159,23 @@ export async function loadImTaskCard(link: ImTaskLink): Promise<ImTaskMeta | nul
   }
   const list = await request;
   if (list == null || stamp != getImSessionStamp()) return null;
-  return list.items.get(link.convId) ?? null;
+  const hit = list.items.get(link.convId);
+  if (hit != null) return hit;
+  return list.mayHaveMore ? await loadDetail(link, stamp) : null;
+}
+
+/** Task status events use the task conversation ID, not the chat conversation ID. */
+export function taskStatusFromEvent(raw: any | null, convId: string): string {
+  if (raw == null || typeof raw != "object" || Array.isArray(raw)) return "";
+  const event = raw as UTSJSONObject;
+  const type = event["eventType"];
+  if (type != "chat_start" && type != "chat_finished") return "";
+  const payload = event["payload"];
+  if (payload == null || typeof payload != "object" || Array.isArray(payload)) return "";
+  const body = payload as UTSJSONObject;
+  const id = body["conversationId"] != null ? body["conversationId"] : body["convId"];
+  if (id == null || `${id}`.trim() != convId) return "";
+  const value = body["status"];
+  if (typeof value == "string" && (value as string).trim().length > 0) return (value as string).trim();
+  return type == "chat_start" ? "EXECUTING" : "COMPLETE";
 }

@@ -1,0 +1,122 @@
+export class ImLocationCard {
+  latitude: number = 0;
+  longitude: number = 0;
+  name: string = "";
+  address: string = "";
+}
+
+/** Coordinates in IM location messages are GCJ-02. Reject missing, nonnumeric or out-of-range coordinates. */
+export function parseImLocationCard(raw: any | null): ImLocationCard | null {
+  if (raw == null || typeof raw != "object" || Array.isArray(raw)) return null;
+  const obj = raw as UTSJSONObject;
+  const lat = obj["latitude"];
+  const lng = obj["longitude"];
+  if (typeof lat != "number" || typeof lng != "number") return null;
+  const latitude = lat as number;
+  const longitude = lng as number;
+  if (!Number.isFinite(latitude) || !Number.isFinite(longitude) || latitude < -90 || latitude > 90 || longitude < -180 || longitude > 180) return null;
+  const result = new ImLocationCard();
+  result.latitude = latitude;
+  result.longitude = longitude;
+  const name = obj["name"];
+  const address = obj["address"];
+  if (typeof name == "string") result.name = (name as string).trim().substring(0, 120);
+  if (typeof address == "string") result.address = (address as string).trim().substring(0, 240);
+  return result;
+}
+
+export function imLocationMarkerUrl(location: ImLocationCard): string {
+  const name = location.name.length > 0 ? location.name : location.address;
+  return "https://uri.amap.com/marker?position=" + location.longitude + "," + location.latitude +
+    "&name=" + encodeURIComponent(name) + "&coordinate=gaode&callnative=0&src=nuwax-im";
+}
+
+function locationParam(query: string, key: string): string {
+  const parts = query.split("&");
+  for (let i = 0; i < parts.length; i++) {
+    const pair = parts[i].split("=");
+    if (pair.length < 2 || pair[0] != key) continue;
+    try {
+      const decoded = decodeURIComponent(parts[i].substring(key.length + 1).replace(/\+/g, " "));
+      return decoded == null ? "" : decoded;
+    } catch (_error) { return ""; }
+  }
+  return "";
+}
+
+/** An entire text message containing only valid Amap links may be replaced by cards. */
+export function parseImAmapLinks(text: string): ImLocationCard[] {
+  const empty: ImLocationCard[] = [];
+  const result: ImLocationCard[] = [];
+  const seen = new Set<string>();
+  const parts = text.trim().split(/\s+/);
+  for (let i = 0; i < parts.length; i++) {
+    const raw = parts[i].replace(/^[.,;:!?，。；：！？、]+|[.,;:!?，。；：！？、]+$/g, "");
+    if (raw.length == 0) continue;
+    const match = /^(?:https?:\/\/)?(?:[a-z0-9-]+\.)*(?:amap|autonavi)\.com\/[^\s?#]*\?([^#\s]+)(?:#[^\s]*)?$/i.exec(raw);
+    if (match == null) return empty;
+    const query = match[1] ?? "";
+    const latParam = locationParam(query, "lat");
+    const latFallback = locationParam(query, "latitude");
+    let latitude = latParam.length > 0 ? latParam : latFallback;
+    const lonParam = locationParam(query, "lon");
+    const lngParam = locationParam(query, "lng");
+    const lonFallback = locationParam(query, "longitude");
+    let longitude = lonParam.length > 0 ? lonParam : (lngParam.length > 0 ? lngParam : lonFallback);
+    if (latitude.length == 0 || longitude.length == 0) {
+      const positionParam = locationParam(query, "position");
+      const locationFallback = locationParam(query, "location");
+      const position = (positionParam.length > 0 ? positionParam : locationFallback).split(",");
+      if (position.length != 2) return empty;
+      longitude = position[0];
+      latitude = position[1];
+    }
+    if (!/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/.test(latitude) || !/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/.test(longitude)) return empty;
+    const body = new UTSJSONObject();
+    body["latitude"] = parseFloat(latitude);
+    body["longitude"] = parseFloat(longitude);
+    body["name"] = locationParam(query, "name");
+    const addressParam = locationParam(query, "address");
+    const addrParam = locationParam(query, "addr");
+    body["address"] = addressParam.length > 0 ? addressParam : addrParam;
+    const location = parseImLocationCard(body);
+    if (location == null) return empty;
+    const key = location.longitude.toFixed(6) + "," + location.latitude.toFixed(6);
+    if (seen.has(key)) continue;
+    if (result.length >= 5) return empty;
+    seen.add(key);
+    result.push(location);
+  }
+  return result;
+}
+
+export class ImLocationTile {
+  url: string = "";
+  style: string = "";
+}
+
+/** Nine public GCJ-02 tiles cover the fixed 250×96 preview with the marker centered. */
+export function imLocationTiles(location: ImLocationCard): ImLocationTile[] {
+  const zoom = 16;
+  const extent = Math.pow(2, zoom);
+  const latitude = Math.max(-85.0511, Math.min(85.0511, location.latitude));
+  const sin = Math.sin(latitude * Math.PI / 180);
+  const x = (location.longitude + 180) / 360 * extent * 256;
+  const y = (0.5 - Math.log((1 + sin) / (1 - sin)) / (4 * Math.PI)) * extent * 256;
+  const centerX = Math.floor(x / 256);
+  const centerY = Math.floor(y / 256);
+  const tiles: ImLocationTile[] = [];
+  for (let dy = -1; dy <= 1; dy++) {
+    const tileY = centerY + dy;
+    if (tileY < 0 || tileY >= extent) continue;
+    for (let dx = -1; dx <= 1; dx++) {
+      const tileX = ((centerX + dx) % extent + extent) % extent;
+      const server = 1 + Math.abs(tileX + tileY) % 4;
+      const tile = new ImLocationTile();
+      tile.url = "https://webrd0" + server + ".is.autonavi.com/appmaptile?lang=zh_cn&size=1&scale=1&style=8&x=" + tileX + "&y=" + tileY + "&z=" + zoom;
+      tile.style = "left:" + (125 + (centerX + dx) * 256 - x) + "px;top:" + (48 + tileY * 256 - y) + "px;";
+      tiles.push(tile);
+    }
+  }
+  return tiles;
+}

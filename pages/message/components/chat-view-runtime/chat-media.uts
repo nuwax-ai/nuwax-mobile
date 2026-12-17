@@ -16,7 +16,7 @@ import { videoAspectRatio } from "../chat-view-model/video-layout";
 // #endif
 // #ifdef APP-HARMONY
 import { ChatThumbnailCache } from "@/utils/im/chatThumbnailCache";
-import { prepareChatImageThumbnail, releaseChatImageThumbnail, resolveHarmonyChatThumbnail, CHAT_THUMBNAIL_VARIANT } from "@/utils/im/chatImageThumbnail";
+import { prepareChatImageThumbnail, releaseChatImageThumbnail, CHAT_THUMBNAIL_VARIANT } from "@/utils/im/chatImageThumbnail";
 // #endif
 import { t as translateFn } from "@/utils/i18n";
 import { chatVideoFullscreen, confirmChatVideoFullscreen, isChatVideoPlaying, setChatVideoPlaying, updateChatVideoProgress } from "@/utils/chatVideoControl.uts";
@@ -135,21 +135,12 @@ export class ChatMedia {
     const key = this.chatThumbnailKey(url, edge, retry);
     const path = this.chatThumbnails.cachedPath(key);
     if (path.length > 0 || retry > 0 || !this.view.session.isChatCurrent()) return path;
-    const cached = peekLocalChatImage(imageWidthVariant(url, edge), this.view.session.convId.value, CHAT_THUMBNAIL_VARIANT);
+    const cached = peekLocalChatImage(imageWidthVariant(url, edge), this.view.session.convId.value);
     return this.chatThumbnails.restore(key, edge, cached, this.CHAT_THUMBNAIL_MAX_ENTRIES, this.CHAT_THUMBNAIL_MAX_BYTES);
   }
 
   private async prepareHarmonyThumbnail(url: string, source: string, edge: number): Promise<string> {
-    if (source.length == 0) return "";
-    if (edge != this.CHAT_ATTACHMENT_THUMBNAIL_EDGE || !source.startsWith("unifile://usr/")) {
-      return await prepareChatImageThumbnail(source, edge);
-    }
-    const conversation = this.view.session.convId.value;
-    const request = imageWidthVariant(url, edge);
-    // Never copy a full-size original into the bounded slot. Only the image
-    // adapter can certify a small source or generate the bounded thumbnail.
-    if (peekLocalChatImage(request, conversation) != source) return await prepareChatImageThumbnail(source, edge);
-    return await resolveHarmonyChatThumbnail(request, source, conversation);
+    return await prepareChatImageThumbnail(source, edge);
   }
 
   private resolveChatThumbnail(url: string, edge: number, retry: number = 0, resolveSource: (() => Promise<string>) | null = null): Promise<string> {
@@ -353,7 +344,7 @@ export class ChatMedia {
         return "";
       }
       if (resolved.startsWith("blob:")) this.chatImageUrls.add(resolved);
-      if (resolved != url) {
+      if (resolved.length > 0 && resolved != url) {
         // 展示地址反查原始服务端地址（合并转发快照用，见 chatMediaOrigins 注释）
         this.chatMediaOrigins.set(resolved, url);
         // ak 直链仍属 /api/f/ 判定：登记原址供 @error 自愈回落整段下载（temp 地址不登记）
@@ -648,10 +639,15 @@ export class ChatMedia {
   private async resolveVideoCoverSource(url: string): Promise<string> {
     const local = await lookupLocalMediaFile(url, "video", this.view.session.convId.value);
     if (local.length > 0) return local;
-    // A protected URL with an unknown query (including SK) has no verified
-    // identity contract. Do not silently drop it through the AK refresh API.
-    if (isAuthProtectedFileUrl(url) && localMediaResourceKey(url, getApiBaseUrl()).length == 0) return "";
     if (!isAuthProtectedFileUrl(url)) return url;
+    if (localMediaResourceKey(url, getApiBaseUrl()).length == 0) {
+      // Unknown parameters may affect authorization or the resource identity.
+      // Preserve them verbatim instead of refreshing an AK from the bare path.
+      if (url.indexOf("?") >= 0) return resolveAuthProtectedFileFetchUrl(url);
+      // Legacy protected file paths need AK authentication but cannot be safely
+      // persisted under the immutable S3 cache key contract.
+      return await fetchAuthProtectedFileAkUrl(url);
+    }
     return await this.rangeVideoAddress(url, true);
   }
 
@@ -666,6 +662,10 @@ export class ChatMedia {
     const conversation = this.view.session.convId.value;
     let temporary = "";
     let source = "";
+    let coverVariant = "video-cover-v1";
+    // #ifdef APP-HARMONY
+    coverVariant = "video-cover-v2";
+    // #endif
     try {
       const result = await resolveLocalMediaFile(url, "video", conversation, async (): Promise<string> => {
         if (!this.view.session.isChatCurrent() || generation != this.videoCoverGeneration || stamp != getImSessionStamp()) return "";
@@ -673,7 +673,11 @@ export class ChatMedia {
         if (localSource.length > 0) {
           const localCover = this.videoCovers.get(localSource);
           const preview = localCover != null ? localCover.path : poster;
-          if (preview.length > 0) {
+          let legacyPickerPoster = false;
+          // #ifdef APP-HARMONY
+          legacyPickerPoster = preview.indexOf("/album_video_poster_") >= 0 && preview.indexOf("/album_video_poster_v2_") < 0;
+          // #endif
+          if (preview.length > 0 && !legacyPickerPoster) {
             const ratio = await this.readVideoCoverAspect(preview);
             if (ratio > 0) return preview;
           }
@@ -693,9 +697,11 @@ export class ChatMedia {
         }
         // #endif
         return temporary;
-      }, "video-cover-v1");
+      }, coverVariant);
       if (temporary.length > 0 && result != temporary) deleteVideoCover(temporary);
-      const aspect = await this.readVideoCoverAspect(result);
+      // A verified persisted hint avoids decoding the same cached cover again.
+      const cachedAspect = peekLocalVideoAspect(url, conversation, result);
+      const aspect = cachedAspect > 0 ? cachedAspect : await this.readVideoCoverAspect(result);
       if (!this.view.session.isChatCurrent() || generation != this.videoCoverGeneration || stamp != getImSessionStamp() ||
           conversation != this.view.session.convId.value) {
         if (temporary.length > 0 && result == temporary) deleteVideoCover(temporary);
@@ -741,7 +747,7 @@ export class ChatMedia {
       if (this.restoreVideoCover(row)) {
         this.scheduleChatMediaRefresh();
       } else if (candidate == null && !this.videoCoverAttempts.has(row.videoUrl) &&
-          (row.videoCoverUrl.length == 0 || row.videoLocalSource.length > 0)) {
+          (row.videoCoverUrl.length == 0 || row.videoLocalSource.length > 0 || (row.local && row.localPath.length > 0))) {
         candidate = row;
       }
     }
@@ -750,7 +756,8 @@ export class ChatMedia {
     const generation = this.videoCoverGeneration;
     this.videoCoverAttempts.add(url);
     this.videoCoverBusy = true;
-    this.prepareVideoCover(url, generation, candidate.videoLocalSource, candidate.videoCoverUrl).then((cover: ChatVideoCover | null): void => {
+    const localSource = candidate.videoLocalSource.length > 0 ? candidate.videoLocalSource : (candidate.local ? candidate.localPath : "");
+    this.prepareVideoCover(url, generation, localSource, candidate.videoCoverUrl).then((cover: ChatVideoCover | null): void => {
       if (generation != this.videoCoverGeneration || !this.view.session.isChatCurrent()) return;
       if (cover != null) {
         if (this.videoCovers.size >= 64) {
@@ -1065,7 +1072,7 @@ export class ChatMedia {
    *  智能体这类无 icon 的发送者永远看不出是谁），返回空串由模板走字母兜底——
    *  与群成员页字母头像口径一致。
    *  ★必须放在鸿蒙条件编译块外：非鸿蒙也要用（块内定义会被裁掉，调用处 error18）。 */
-  private avatarRawOfRow(msg: ImMsgRow): string {
+  avatarRawOfRow(msg: ImMsgRow): string {
     if (msg.senderAvatar.length > 0) return msg.senderAvatar;
     if (this.view.presentation.isMine(msg)) return this.view.session.myAvatar.value;
     if (this.view.session.isGroupLike.value) return "";
@@ -1624,12 +1631,21 @@ export class ChatMedia {
       if (attachment == null) row.imageLoading = false;
       else attachment.imageLoading = false;
     } else {
-      const source = await resolveSource();
-      // A download can outlive the row. Check this consumer before creating a
-      // PixelMap so a visible row sharing the source can still use it.
-      if (!isCurrent()) return;
-      thumbnail = await this.resolveChatThumbnail(original, this.CHAT_ATTACHMENT_THUMBNAIL_EDGE, retry,
-        (): Promise<string> => Promise.resolve(source));
+      // 已发送的本地图片可能已登记远端原址供转发，但该登记不应让首帧放弃可用的本地图。
+      // 先从本地图生成有尺寸上限的预览；失败时再走受保护地址及 w 变体的正常下载。
+      if (row.local && url != original && this.localSendPreviewOf(url).length > 0) {
+        thumbnail = await this.resolveChatThumbnail(original, this.CHAT_ATTACHMENT_THUMBNAIL_EDGE, retry,
+          (): Promise<string> => Promise.resolve(url));
+        if (!isCurrent()) return;
+      }
+      if (thumbnail.length == 0) {
+        const source = await resolveSource();
+        // A download can outlive the row. Check this consumer before creating a
+        // PixelMap so a visible row sharing the source can still use it.
+        if (!isCurrent()) return;
+        thumbnail = await this.resolveChatThumbnail(original, this.CHAT_ATTACHMENT_THUMBNAIL_EDGE, retry,
+          (): Promise<string> => Promise.resolve(source));
+      }
     }
     if (!isCurrent()) return;
     if (thumbnail.length == 0) {
@@ -1760,6 +1776,16 @@ export class ChatMedia {
     return localPath;
   }
 
+  /** Resolve a sent image's display variant while keeping its original identity. */
+  async resolveSentImageVariant(remoteUrl: string, size: number): Promise<string> {
+    const requestUrl = imageWidthVariant(remoteUrl, IMAGE_CHAT_WIDTH);
+    const resolved = await this.resolveChatImage(requestUrl, size, true);
+    if (!this.view.session.isChatCurrent() || resolved.length == 0 ||
+        (resolved == requestUrl && isAuthProtectedFileUrl(requestUrl))) return "";
+    if (resolved != remoteUrl) this.chatMediaOrigins.set(resolved, remoteUrl);
+    return resolved;
+  }
+
   /** 发送后远端地址补齐（主图）：本地优先展示期间异步解析服务端地址，成功即换回——
    *  重进会话/转发只认远端字段，本地沙箱文件也可能被系统清理。解析失败（回退原址）
    *  就保持本地展示，绝不退回灰块。
@@ -1775,11 +1801,11 @@ export class ChatMedia {
     if (localPreview.length > 0 && remoteUrl.length > 0) {
       this.chatMediaOrigins.set(localPreview, remoteUrl);
     }
-    const pending: Promise<string> = task != null ? task : this.resolveChatImage(remoteUrl, 300, true);
+    const pending: Promise<string> = task != null ? task : this.resolveSentImageVariant(remoteUrl, 300);
     pending
       .then((resolved: string) => {
         if (!this.view.session.isChatCurrent()) return;
-        if (resolved == remoteUrl) return;
+        if (resolved.length == 0 || resolved == remoteUrl) return;
         // 期间已被别的链路（WS 合并/刷新）换过地址：勿覆盖
         if (row.imageUrl != localPreview) return;
         // #ifdef APP-HARMONY
@@ -1806,10 +1832,10 @@ export class ChatMedia {
     if (localPreview.length > 0 && remoteUrl.length > 0) {
       this.chatMediaOrigins.set(localPreview, remoteUrl);
     }
-    this.resolveChatImage(remoteUrl, 260, true)
+    this.resolveSentImageVariant(remoteUrl, 260)
       .then((resolved: string) => {
         if (!this.view.session.isChatCurrent()) return;
-        if (resolved == remoteUrl) return;
+        if (resolved.length == 0 || resolved == remoteUrl) return;
         if (index >= row.imageAtts.length) return;
         const att = row.imageAtts[index];
         if (att.url != localPreview) return;
@@ -2434,7 +2460,7 @@ export class ChatMedia {
   /** 是否落字母兜底：我方看真实加载失败；对方行原先恒 false —— 加载失败的
    *  <image> 节点会一直留在空渲染上（群聊智能体这类无可用头像的发送者=永远空白），
    *  现在对方行也认 @error 标记，解析成功（缓存命中）时优先让真图回来。 */
-  avatarFailedOf(msg: ImMsgRow): boolean {
+  avatarFailedOf(msg: ImMsgRow, _tick: number = 0): boolean {
     if (this.view.presentation.isMine(msg)) return this.view.session.myAvatarFailed.value;
     const raw = this.avatarRawOfRow(msg);
     if (raw.length > 0) {

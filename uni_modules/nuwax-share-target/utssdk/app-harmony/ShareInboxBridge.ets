@@ -1,4 +1,4 @@
-import { common, Want } from '@kit.AbilityKit';
+import { common, Want, bundleManager } from '@kit.AbilityKit';
 import { systemShare } from '@kit.ShareKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { util } from '@kit.ArkTS';
@@ -164,27 +164,45 @@ export class ShareInboxBridge {
       items: items
     };
     const sourceAppId = ShareInboxBridge.sourceAppIdFromWant(context, want);
-    if (sourceAppId.length > 0) manifest.sourceAppId = sourceAppId;
+    if (sourceAppId.length > 0) {
+      manifest.sourceAppId = sourceAppId;
+      const sourceAppName = ShareInboxBridge.sourceAppNameFromBundle(sourceAppId);
+      if (sourceAppName.length > 0) manifest.sourceAppName = sourceAppName;
+    }
     const manifestPath = `${root}/manifest.json`;
     const manifestTmp = `${manifestPath}.tmp`;
     ShareInboxBridge.writeText(manifestTmp, JSON.stringify(manifest));
     fs.renameSync(manifestTmp, manifestPath);
   }
 
+  /**
+   * 从拉起本 Ability 的 Want 中取来源应用包名。
+   * 系统会把调用方信息写入 parameters['ohos.aafwk.param.callerBundleName'] / callerUid；
+   * Share Kit 的 sendData Want 里 want.bundleName 是目标应用自身，不能作为来源。
+   */
   private static sourceAppIdFromWant(context: common.UIAbilityContext, want: Want): string {
+    let selfBundle = '';
+    try {
+      selfBundle = context.abilityInfo.bundleName ?? '';
+    } catch (_error) {
+      // 读取自身包名失败时仍继续尝试参数
+    }
     try {
       const params = want.parameters;
       if (params != null) {
-        const keys: string[] = [
-          'ohos.extra.param.key.callerBundleName',
-          'callerBundleName',
-          'ohos.extra.param.key.sourceBundleName',
-          'sourceBundleName'
-        ];
-        for (let i = 0; i < keys.length; i++) {
-          const value = params[keys[i]];
-          if (typeof value === 'string' && (value as string).length > 0) {
-            return value as string;
+        const bundleValue = params['ohos.aafwk.param.callerBundleName'];
+        if (typeof bundleValue === 'string' && (bundleValue as string).trim().length > 0) {
+          const caller = (bundleValue as string).trim();
+          if (caller !== selfBundle) return caller;
+        }
+        const uidValue = params['ohos.aafwk.param.callerUid'];
+        const uid = typeof uidValue === 'number' ? (uidValue as number) : parseInt(`${uidValue ?? ''}`, 10);
+        if (!isNaN(uid) && uid > 0) {
+          try {
+            const caller = bundleManager.getBundleNameByUidSync(uid);
+            if (caller.length > 0 && caller !== selfBundle) return caller;
+          } catch (_uidError) {
+            // API 14 以下或缺少 GET_BUNDLE_INFO 权限时忽略
           }
         }
       }
@@ -192,13 +210,37 @@ export class ShareInboxBridge {
       // 参数不包含来源应用信息时继续尝试 bundleName
     }
     try {
-      const selfBundle = context.abilityInfo.bundleName ?? '';
       const candidate = want.bundleName ?? '';
       if (candidate.length > 0 && candidate !== selfBundle) {
         return candidate;
       }
     } catch (_error) {
       // 无法读取来源应用信息
+    }
+    return '';
+  }
+
+  /** 来源包名映射展示名；未命中时尝试读取系统应用标签（只接受非资源描述符的文本）。 */
+  private static sourceAppNameFromBundle(bundleName: string): string {
+    const known: Record<string, string> = {
+      'com.tencent.wechat': '微信',
+      'com.ss.hm.article.news': '今日头条',
+      'com.ss.hm.ugc.aweme': '抖音',
+      'com.xingin.xhs_hos': '小红书',
+      'com.tencent.mqq': 'QQ',
+      'com.sina.weibo.stage': '微博',
+      'com.alipay.mobile.client': '支付宝'
+    };
+    const mapped = known[bundleName];
+    if (mapped != null && mapped.length > 0) return mapped;
+    try {
+      const info = bundleManager.getBundleInfoSync(bundleName, bundleManager.BundleFlag.GET_BUNDLE_INFO_WITH_APPLICATION);
+      const label = info.appInfo.label ?? '';
+      if (label.length > 0 && !label.startsWith('$') && !label.startsWith('@')) {
+        return label;
+      }
+    } catch (_error) {
+      // 权限不足或系统低版本时忽略
     }
     return '';
   }
@@ -318,7 +360,66 @@ export class ShareInboxBridge {
     return JSON.stringify(entries);
   }
 
-  static returnToSourceApp(context: common.UIAbilityContext): boolean {
+  static returnToSourceApp(context: common.UIAbilityContext, sourceAppId: string): boolean {
+    const bundleName = sourceAppId.trim();
+    if (bundleName.length > 0) {
+      try {
+        const abilityName = ShareInboxBridge.launchAbilityNameForBundle(bundleName);
+        const want: Want = {
+          bundleName: bundleName,
+          abilityName: abilityName.length > 0 ? abilityName : 'EntryAbility'
+        };
+        context.startAbility(want).then(() => {
+          console.info(`[ShareTarget][harmony] returnToSourceApp started ${bundleName}`);
+        }).catch((error: BusinessError) => {
+          console.error(`[ShareTarget][harmony] returnToSourceApp startAbility failed: ${error.code} ${error.message}`);
+          ShareInboxBridge.moveToBackground(context);
+        });
+        return true;
+      } catch (error) {
+        const e = error as BusinessError;
+        console.error(`[ShareTarget][harmony] returnToSourceApp failed: ${e.code} ${e.message}`);
+      }
+    }
+    return ShareInboxBridge.moveToBackground(context);
+  }
+
+  /** 查找来源应用的桌面入口 Ability，优先命中 home skill，查不到时回落常见的 EntryAbility。 */
+  private static launchAbilityNameForBundle(bundleName: string): string {
+    try {
+      const flags = bundleManager.BundleFlag.GET_BUNDLE_INFO_WITH_HAP_MODULE |
+        bundleManager.BundleFlag.GET_BUNDLE_INFO_WITH_ABILITY |
+        bundleManager.BundleFlag.GET_BUNDLE_INFO_WITH_SKILL;
+      const info = bundleManager.getBundleInfoSync(bundleName, flags);
+      const modules = info.hapModulesInfo ?? [];
+      for (let i = 0; i < modules.length; i++) {
+        const abilities = modules[i].abilitiesInfo ?? [];
+        for (let j = 0; j < abilities.length; j++) {
+          const ability = abilities[j];
+          const skills = ability.skills ?? [];
+          for (let k = 0; k < skills.length; k++) {
+            const actions = skills[k].actions ?? [];
+            const entities = skills[k].entities ?? [];
+            for (let a = 0; a < actions.length; a++) {
+              if (actions[a] === 'action.system.home' || actions[a] === 'ohos.want.action.home') {
+                return ability.name;
+              }
+            }
+            for (let e = 0; e < entities.length; e++) {
+              if (entities[e] === 'entity.system.home') {
+                return ability.name;
+              }
+            }
+          }
+        }
+      }
+    } catch (_error) {
+      // 权限不足、API 版本较低或包信息读取失败时回落
+    }
+    return '';
+  }
+
+  private static moveToBackground(context: common.UIAbilityContext): boolean {
     try {
       context.moveAbilityToBackground().then(() => {
         console.info('[ShareTarget][harmony] moveAbilityToBackground success');
@@ -328,7 +429,7 @@ export class ShareInboxBridge {
       return true;
     } catch (error) {
       const e = error as BusinessError;
-      console.error(`[ShareTarget][harmony] returnToSourceApp failed: ${e.code} ${e.message}`);
+      console.error(`[ShareTarget][harmony] moveAbilityToBackground failed: ${e.code} ${e.message}`);
       return false;
     }
   }

@@ -38,6 +38,17 @@ export function ensureShareSkill(config) {
   return true;
 }
 
+export function ensureSharePermission(config) {
+  if (!config?.module) throw new Error('Module config not found for share permission');
+  config.module.requestPermissions ??= [];
+  if (config.module.requestPermissions.some((permission) => permission?.name === 'ohos.permission.GET_BUNDLE_INFO')) {
+    return false;
+  }
+  // normal 级权限，安装即授予，用于把 Share Kit 传入的 callerUid 解析为来源应用包名。
+  config.module.requestPermissions.push({ name: 'ohos.permission.GET_BUNDLE_INFO' });
+  return true;
+}
+
 function insertIntoLifecycle(body, match, hook, preferredLinePattern) {
   const at = match.index + match[0].length;
   const existing = body.slice(at);
@@ -111,6 +122,7 @@ async function main() {
   const modulePath = `${entry}/module.json5`;
   const config = JSON5.parse(await readFile(modulePath, 'utf8'));
   ensureShareSkill(config);
+  ensureSharePermission(config);
   const mainAbility = config.module.abilities.find((ability) => ability.name === 'EntryAbility');
   const abilityPath = resolve(entry, mainAbility.srcEntry ?? './ets/entryability/EntryAbility.ets');
   const abilitySource = await readFile(abilityPath, 'utf8');

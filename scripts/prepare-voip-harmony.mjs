@@ -8,7 +8,7 @@ import { build } from 'esbuild';
 import { prepareVoipMedia } from './prepare-voip-media.mjs';
 import { pinVoiceQaBridge, stageVoiceQa, verifyVoiceQaTarget, wireMeetingTaskReturn } from './voip-native/harmony-voice-qa/stage.mjs';
 import { stageMeetingNativeAudio } from './meeting-native/harmony-audio/stage.mjs';
-import { ensureShareSkill, stageSharePlugin, wireShareTarget } from './prepare-harmony-share.mjs';
+import { ensureSharePermission, ensureShareSkill, stageSharePlugin, wireShareTarget } from './prepare-harmony-share.mjs';
 
 async function writeJsonAtomically(path, value) {
   const contents = JSON.stringify(value, null, 2) + '\n';
@@ -212,6 +212,7 @@ if (meetingAudioEnabled) {
   console.log('[meeting] 已装入鸿蒙会议原生音频库 libnuwax_harmony_rtc.so');
 }
 ensureShareSkill(config);
+ensureSharePermission(config);
 await stageSharePlugin(project, root);
 const meeting = `${entry}/resources/rawfile/nuwax-meeting`;
 await mkdir(meeting, { recursive: true });

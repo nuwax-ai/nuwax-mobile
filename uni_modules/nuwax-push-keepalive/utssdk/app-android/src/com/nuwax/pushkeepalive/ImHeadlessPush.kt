@@ -1,4 +1,4 @@
-package com.nuwax.pushbridge
+package com.nuwax.pushkeepalive
 
 import android.app.NotificationManager
 import android.content.Context

@@ -30,3 +30,22 @@ it("卡片忙闲查询使用静默选项并按整数毫秒和长 ID 传参", asy
     suppressErrorToast: true, suppressAuthRedirect: true,
   }));
 });
+
+it("冲突查询列表只取时间重叠的进行中工作日程，并静默失败", async () => {
+  const { apiCalendarListForImCard } = await import("@/servers/calendar/calendar");
+  const { CalendarEventPageQueryReq } = await import("@/types/interfaces/calendar");
+  state.request.mockClear();
+  const req = new CalendarEventPageQueryReq();
+  req.queryFilter.beginTime = "1797462000000";
+  req.queryFilter.endTime = "1797465600000";
+  req.queryFilter.category = "WORK";
+  req.queryFilter.statuses = ["ACTIVE"];
+  req.current = 2;
+  req.pageSize = 100;
+  await apiCalendarListForImCard(req);
+  expect(state.request).toHaveBeenCalledWith(expect.objectContaining({
+    url: "/api/calendar/list-my-created-and-participated",
+    data: '{"queryFilter":{"beginTime":1797462000000,"endTime":1797465600000,"category":"WORK","statuses":["ACTIVE"]},"current":2,"pageSize":100}',
+    suppressErrorToast: true, suppressAuthRedirect: true,
+  }));
+});

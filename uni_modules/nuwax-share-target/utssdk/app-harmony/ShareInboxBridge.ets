@@ -75,12 +75,23 @@ export class ShareInboxBridge {
   /** 极轻量的同步探测：冷启动 / 回前台时决定是否隐藏主界面，直接进入 im-forward。 */
   static hasPendingShare(context: common.UIAbilityContext): boolean {
     if (ShareInboxBridge.pendingCaptures > 0) return true;
+    const root = ShareInboxBridge.inboxRoot(context);
+    let names: string[] = [];
     try {
-      const names = fs.listFileSync(ShareInboxBridge.inboxRoot(context));
-      return names.length > 0;
+      names = fs.listFileSync(root);
     } catch (_error) {
       return false;
     }
+    for (let i = 0; i < names.length; i++) {
+      const id = names[i];
+      if (!ShareInboxBridge.validId(id)) continue;
+      try {
+        if (fs.statSync(`${root}/${id}/manifest.json`).isFile()) return true;
+      } catch (_statError) {
+        // 未写完或损坏的目录不算待处理分享，避免主界面被一直隐藏
+      }
+    }
+    return false;
   }
 
   private static async writeShare(context: common.UIAbilityContext, want: Want): Promise<void> {
@@ -111,14 +122,23 @@ export class ShareInboxBridge {
       }
 
       if (uri.length > 0 && items.length < MAX_ITEMS) {
-        if (!dirCreated) {
-          fs.mkdirSync(filesDir, true);
-          dirCreated = true;
-        }
-        const copied = ShareInboxBridge.copyUri(uri, filesDir, utd, title, totalBytes);
-        if (copied != null) {
-          totalBytes += copied.size ?? 0;
-          items.push(copied);
+        if (ShareInboxBridge.isUrl(uri)) {
+          // 部分来源 App 把链接放在 uri 而非 content。
+          if (content.length == 0 || content != uri) {
+            const item: ShareItem = { kind: 'url', url: uri };
+            if (title.length > 0) item.text = title.substring(0, MAX_TEXT_LENGTH);
+            items.push(item);
+          }
+        } else {
+          if (!dirCreated) {
+            fs.mkdirSync(filesDir, true);
+            dirCreated = true;
+          }
+          const copied = ShareInboxBridge.copyUri(uri, filesDir, utd, title, totalBytes);
+          if (copied != null) {
+            totalBytes += copied.size ?? 0;
+            items.push(copied);
+          }
         }
       }
     }
@@ -128,13 +148,21 @@ export class ShareInboxBridge {
       return;
     }
 
+    // 纯文本 / 链接分享没有文件，filesDir 未创建；此时必须先建 share 目录，否则写 manifest 会 ENOENT 丢分享。
+    if (!dirCreated) {
+      fs.mkdirSync(root, true);
+    }
+
     const manifest: ShareManifest = {
       schemaVersion: SCHEMA_VERSION,
       id: shareId,
       createdAt: Date.now(),
       items: items
     };
-    ShareInboxBridge.writeText(`${root}/manifest.json`, JSON.stringify(manifest));
+    const manifestPath = `${root}/manifest.json`;
+    const manifestTmp = `${manifestPath}.tmp`;
+    ShareInboxBridge.writeText(manifestTmp, JSON.stringify(manifest));
+    fs.renameSync(manifestTmp, manifestPath);
   }
 
   private static copyUri(uri: string, filesDir: string, utd: string, title: string, alreadyBytes: number): ShareItem | null {

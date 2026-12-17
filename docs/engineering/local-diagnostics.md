@@ -81,7 +81,7 @@ const listDiagnostics = createListDiagnosticPerformance("/pages/example/example"
 | 日志事件 | 读取方式 |
 | --- | --- |
 | `custom.perf.list_initial_data` | 消息、智联录和聊天首屏分别记录缓存与接口的首次结果。`list_instance` 区分同路由的页面实例，`rows` 是数据总数，`rendered_rows` 是首批提交给列表的行数。`source_ms` 是读取缓存或等待接口的时间，`prepare_ms` 是收到数据后的本地处理时间，`flush_ms` 是提交到 Vue 更新的时间，`ui_commit_ms` 是页面初始化到这次更新的总时间。按 `foreground` 区分回前台轮次，聊天首屏的 `stage` 表示提交前是可见、预热还是隐藏。 |
-| `custom.perf.chat_flush_degraded` | 同一次前台会话中，15 秒内连续两次独立的聊天 Vue 更新超过 500 ms 时记录一次，覆盖首屏与历史窗口更新。进程内停止挂载消息页背后的预热聊天，用户触发下拉入口时按需打开会话。保护逻辑在本地运行，日志遵循原有诊断开关。用 `list_instance` 和 `foreground` 关联聊天首屏和窗口日志。 |
+| `custom.perf.chat_flush_degraded` | 同一次前台会话中，15 秒内连续两次独立的聊天 Vue 更新超过 500 ms 时记录一次，覆盖首屏与历史窗口更新。可见会话触发时进入聊天渲染和媒体资源保护。默认智能体会话继续预热。用 `list_instance` 和 `foreground` 关联聊天首屏和窗口日志。 |
 | `custom.perf.list_scroll` | 一次采样输出一条汇总。按 `list_instance` 对应到首屏，包含平均、最大帧回调间隔以及达到 34 ms 的次数。用它排查可感知的停顿，实际渲染帧率需用设备工具测量。 |
 | `custom.perf.pull_gesture` | 消息列表下拉智能体。松手或取消时汇总一次，`commit` 表示启动展开，`fallback` 表示改为打开独立页，`aborted` 表示中止。等待会话挂载时先记 `wait`，完成或取消时再记一次结果。`short`、`retreat`、`cancel` 分别表示距离不足、越线回拉和手势取消。`moves` 是收到的移动事件数，`first_ms`、`elapsed_ms` 从接收手势开始计时，分别表示首次移动和当前阶段耗时，`peak_px` 为最大下拉距离。`blocked` 表示手势开始时预热暂停，`preview` 表示使用标题预览，`missing_shell` 表示处理位移时曾取不到列表外层节点。移动事件数不能证明设备实际绘制了多少帧。 |
 | `custom.perf.conversation_avatars` | App 消息列表头像汇总，用 `list_instance` 与首屏、滚动事件对齐。`stage` 标记列表显示、隐藏、回前台或定时汇总。记录图片层数、待加载数和峰值，加载成功、失败、取消、最长耗时，以及页面级缓存和待重试数量。 |

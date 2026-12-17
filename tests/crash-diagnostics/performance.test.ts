@@ -119,7 +119,7 @@ it("keeps local chat pressure observation active without logging consent", async
 
 it("observes two independent history window flushes and ignores duplicate or hidden work", async () => {
   vi.resetModules();
-  const { chatForegroundPressure, observeChatFlush, pullChatWarmupPaused } = await import("@/utils/im/chatFlushPressure.uts");
+  const { chatForegroundPressure, observeChatFlush } = await import("@/utils/im/chatFlushPressure.uts");
   const onFlush = vi.fn(observeChatFlush);
   const list = createListDiagnosticPerformance("/pages/message/chat", onFlush);
   fixture.enabled = false;
@@ -130,21 +130,20 @@ it("observes two independent history window flushes and ignores duplicate or hid
   now += 730;
   await Promise.resolve();
   expect(onFlush).toHaveBeenCalledTimes(1);
-  expect(pullChatWarmupPaused.value).toBe(false);
+  expect(chatForegroundPressure.value).toBe(false);
 
   list.observeWindowFlush(now);
   list.setStage("hidden");
   now += 730;
   await Promise.resolve();
   expect(onFlush).toHaveBeenCalledTimes(1);
-  expect(pullChatWarmupPaused.value).toBe(false);
+  expect(chatForegroundPressure.value).toBe(false);
 
   list.setStage("visible");
   list.observeWindowFlush(now);
   now += 730;
   await Promise.resolve();
   expect(onFlush).toHaveBeenCalledTimes(2);
-  expect(pullChatWarmupPaused.value).toBe(true);
   expect(chatForegroundPressure.value).toBe(true);
 });
 
@@ -168,44 +167,22 @@ it("keeps pressure active until the chat confirms low water and keeps a system w
   expect(chatForegroundPressure.value).toBe(true);
 });
 
-it("recovers history warmup on the settled message list while retaining system memory protection", async () => {
+it("records degradation only after two consecutive independent slow flushes in the same foreground", async () => {
   vi.resetModules();
-  const pressure = await import("@/utils/im/chatFlushPressure.uts");
-  pressure.pauseChatWarmupForHistory();
-  pressure.applyChatForegroundPressure("slow_flush");
-  expect(pressure.recoverChatWarmupOnMessageList()).toBe(false);
-  expect(pressure.chatWarmupBlocked.value).toBe(true);
-  now += 8000;
-  expect(pressure.recoverChatWarmupOnMessageList()).toBe(true);
-  expect(pressure.chatWarmupBlocked.value).toBe(false);
-
-  pressure.pauseChatWarmupForHistory();
-  pressure.applyChatForegroundPressure("system_memory_warning");
-  now += 10000;
-  expect(pressure.canRecoverChatWarmupOnMessageList()).toBe(false);
-  expect(pressure.recoverChatWarmupOnMessageList()).toBe(false);
-  expect(pressure.chatWarmupBlocked.value).toBe(true);
-});
-
-it("pauses warmup only after two consecutive independent slow flushes in the same foreground", async () => {
-  vi.resetModules();
-  const { observeChatFlush, pullChatWarmupPaused } = await import("@/utils/im/chatFlushPressure.uts");
+  const { observeChatFlush } = await import("@/utils/im/chatFlushPressure.uts");
   const flush = (start: number, end: number, foreground: number) =>
     observeChatFlush(start, end, foreground, "1000-1", "preloaded");
   flush(1000, 1727, 1);
   flush(1100, 1728, 1); // Same update batch.
-  expect(pullChatWarmupPaused.value).toBe(false);
   flush(2000, 2500, 1); // Exactly at the threshold is healthy.
   flush(2600, 3300, 1);
   flush(3500, 4200, 2); // A different foreground session.
   flush(20000, 20750, 2); // Previous slow sample aged out.
-  expect(pullChatWarmupPaused.value).toBe(false);
   expect(fixture.record).not.toHaveBeenCalled();
   flush(20800, 21527, 2);
-  expect(pullChatWarmupPaused.value).toBe(true);
   flush(21600, 22327, 2);
   expect(fixture.record).toHaveBeenCalledExactlyOnceWith("chat_flush_degraded", "/pages/message/chat",
-    "flush_ms=727 threshold_ms=500 consecutive=2 action=pause_pull_chat_warmup foreground=2 list_instance=1000-1 stage=preloaded");
+    "flush_ms=727 threshold_ms=500 consecutive=2 foreground=2 list_instance=1000-1 stage=preloaded");
 });
 
 it("distinguishes simultaneous instances of the same list route", async () => {

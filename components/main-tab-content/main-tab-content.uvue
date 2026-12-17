@@ -1,7 +1,7 @@
 <template>
   <view class="tab-shell-stage">
     <view v-if="showCommercialTabs" class="tab-shell-stage">
-    <!-- 预热暂停时用轻量预览跟手，短下拉不创建完整会话。 -->
+    <!-- 鸿蒙首帧未就绪时用轻量预览跟手。 -->
     <view v-if="showPullPreview" ref="pullPreviewEl" class="tab-shell__chat-layer tab-shell__chat-layer--preview" :style="pullChatLayerStyle">
       <safety-zone />
       <view class="tab-shell__preview-header">
@@ -148,7 +148,7 @@
   import { mainTabActivePath, mainTabEdition, mainTabPageVisible, setMainTabEdition, stageTaskChatHostActive, syncMainTabLocation, visibleMainTabPaths } from "@/utils/mainTabNavigation";
   import { PullGestureDiagnostics } from "@/utils/diagnostics/pullGesture";
   import { createImWorkSampler } from "@/utils/diagnostics/imWork";
-  import { canRecoverChatWarmupOnMessageList, chatForegroundPressure, chatWarmupBlocked, recoverChatWarmupOnMessageList } from "@/utils/im/chatFlushPressure";
+  import { canCheckChatPressureRecovery, recoverChatPressureAtLowWater } from "@/utils/im/chatFlushPressure";
   // #ifdef APP
   import { recordDiagnosticTabShow } from "@/utils/diagnostics/index";
   // #endif
@@ -558,7 +558,7 @@
   let stageAnimationTimer = 0;
   let pullChatInitTimer = 0;
   let pullChatLayoutTimer = 0;
-  let pullChatRecoveryTimer = 0;
+  let chatPressureRecoveryTimer = 0;
   // #ifdef APP-ANDROID
   let pullChatLayoutPending = false;
   // #endif
@@ -1002,18 +1002,6 @@
     stageChatEl = null;
   }
 
-  function releasePausedPullChat(): void {
-    // #ifndef APP-HARMONY
-    if (!chatWarmupBlocked.value || !pullChatPrepared.value || pullChatActive.value ||
-        stageAnimating || pullGestureActive || closeGestureActive) return;
-    discardPreparedChat();
-    // #endif
-  }
-
-  // #ifndef APP-HARMONY
-  watch((): boolean => chatWarmupBlocked.value, (): void => { releasePausedPullChat(); });
-  // #endif
-
   // #ifdef APP-HARMONY
   function finishHarmonyPullFeedback(): void {
     harmonyPullCanOpenChat = true;
@@ -1080,7 +1068,6 @@
         clearShellTransform();
         // #endif
         pullPreviewUrl.value = "";
-        releasePausedPullChat();
         // #ifdef APP-HARMONY
         finishHarmonyPullFeedback();
         // #endif
@@ -1088,7 +1075,6 @@
     } else {
       stageAnimating = false;
       pullPreviewUrl.value = "";
-      releasePausedPullChat();
       // #ifdef APP-HARMONY
       finishHarmonyPullFeedback();
       // #endif
@@ -1096,6 +1082,7 @@
   }
 
   function commitPullStage(): void {
+    const reportOutcome = pullDiagnostics.outcomeReporter();
     pullDiagnostics.record("commit");
     clearStageAnimationTimer();
     invalidateShellHome();
@@ -1148,6 +1135,7 @@
       // #ifdef APP-HARMONY
       finishHarmonyStageCommit();
       // #endif
+      if (reportOutcome != null) reportOutcome(props.visible && !isAppInBackground() ? "entered" : "entry_interrupted");
     }, PULL_COMMIT_DURATION_MS);
   }
 
@@ -1648,7 +1636,7 @@
     return pullPreviewUrl.value.length > 0 && !harmonyPullChatSettled.value;
     // #endif
     // #ifndef APP-HARMONY
-    return pullPreviewUrl.value.length > 0 && !pullChatPrepared.value;
+    return false;
     // #endif
   });
   const pullPreviewName = computed((): string => {
@@ -1674,6 +1662,14 @@
     return contentMounted && showCommercialTabs.value && pullChatPrepared.value && key == pullChatKey.value;
   }
 
+  function navigateToPullFallback(url: string, reportOutcome: ((stage: string) => void) | null): void {
+    uni.navigateTo({
+      url: url.replace(/&pullEntry=1$/, ""),
+      success: () => { if (reportOutcome != null) reportOutcome("fallback_opened"); },
+      fail: () => { if (reportOutcome != null) reportOutcome("fallback_failed"); },
+    });
+  }
+
   // #ifdef APP-HARMONY
   function clearHarmonyPullSettleTimer(): void {
     if (harmonyPullSettleTimer != 0) clearTimeout(harmonyPullSettleTimer);
@@ -1687,10 +1683,11 @@
       if (!isPreparedChatCurrent(key) || !pullCommitPending) return;
       const url = pullChatUrl;
       const visible = props.visible && !isAppInBackground() && activeIndex.value == 0;
-      pullDiagnostics.record(visible ? "fallback" : "aborted");
+      const reportOutcome = pullDiagnostics.outcomeReporter();
+      pullDiagnostics.record(visible ? "fallback" : "aborted", "reason=first_frame_timeout");
       resetPullStage(false);
       if (pullChatPrepared.value) discardPreparedChat();
-      if (visible) uni.navigateTo({ url: url.replace(/&pullEntry=1$/, "") });
+      if (visible) navigateToPullFallback(url, reportOutcome);
     }, 2500);
   }
   // #endif
@@ -1699,6 +1696,7 @@
     // #ifdef APP-HARMONY
     if (!isPreparedChatCurrent(key) || harmonyPullChatSettled.value) return;
     harmonyPullChatSettled.value = true;
+    pullDiagnostics.record("ready", "reason=first_frame_settled");
     pullPreviewUrl.value = "";
     clearHarmonyPullSettleTimer();
     if (!pullCommitPending || !pullChatReady) return;
@@ -1713,12 +1711,6 @@
 
   function initPreparedChat(key: number, attempt: number): void {
     if (!isPreparedChatCurrent(key)) return;
-    // #ifndef APP-HARMONY
-    if (chatWarmupBlocked.value && !pullGestureActive) {
-      releasePausedPullChat();
-      return;
-    }
-    // #endif
     const proxy = pullChatRef.value as ComponentPublicInstance | null;
     const options = pullChatOptions;
     if (proxy == null || options == null) {
@@ -1730,10 +1722,11 @@
       } else {
         // 原生组件挂载失败时不能把下一次手势卡在等待状态。
         const openPage = pullCommitPending && props.visible && !isAppInBackground();
-        if (pullCommitPending) pullDiagnostics.record(openPage ? "fallback" : "aborted");
+        const reportOutcome = pullDiagnostics.outcomeReporter();
+        pullDiagnostics.record(openPage ? "fallback" : "aborted", "reason=mount_timeout");
         if (pullGestureActive) resetPullStage(false);
         if (pullChatPrepared.value) discardPreparedChat();
-        if (openPage) uni.navigateTo({ url: pullChatUrl.replace(/&pullEntry=1$/, "") });
+        if (openPage) navigateToPullFallback(pullChatUrl, reportOutcome);
       }
       return;
     }
@@ -1741,6 +1734,7 @@
     proxy.$callMethod("onPageReady");
     pullChatShown = false;
     pullChatReady = true;
+    pullDiagnostics.record("ready", "reason=component_initialized");
     if (pullGestureActive && !stageAnimating) {
       if (!props.visible || isAppInBackground() || activeIndex.value != 0) {
         resetPullStage(false);
@@ -1803,12 +1797,6 @@
       return;
     }
     // #endif
-    // #ifndef APP-HARMONY
-    if (chatWarmupBlocked.value) {
-      pullChatUrl = url;
-      return;
-    }
-    // #endif
     if (url == pullChatUrl && pullChatPrepared.value) {
       samplePullChatReuse("reuse", 0, pullChatKey.value, 0);
       return;
@@ -1820,27 +1808,33 @@
   }
 
   function handlePullGestureStart(entryReady: boolean = true): void {
-    if (pullChatActive.value || stageAnimating || pullGestureActive || activeIndex.value != 0) return;
+    if (pullChatActive.value || stageAnimating || pullGestureActive || activeIndex.value != 0) {
+      pullDiagnostics.reject(activeIndex.value != 0 ? "inactive_tab" : "stage_busy");
+      return;
+    }
     const canOpenChat = entryReady && pullChatUrl.length > 0;
+    const preparedAtStart = pullChatPrepared.value;
+    const readyAtStart = pullChatReady;
     // #ifdef APP-HARMONY
     harmonyPullCanOpenChat = canOpenChat;
     // #endif
     // #ifndef APP-HARMONY
-    if (!canOpenChat) return;
+    if (!canOpenChat) {
+      pullDiagnostics.reject(entryReady ? "missing_agent_target" : "entry_not_ready");
+      return;
+    }
     // #endif
     // #ifdef APP-HARMONY
-    // 默认智能体会话随消息页常驻。历史翻页暂停其它会话预热时，仍保留已渲染的消息。
-    pullDiagnostics.start(chatWarmupBlocked.value, canOpenChat && !harmonyPullChatSettled.value);
     clearStageNodes();
     if (canOpenChat && !pullChatPrepared.value) mountPullChat(pullChatUrl);
-    if (canOpenChat && !harmonyPullChatSettled.value) pullPreviewUrl.value = pullChatUrl;
+    const preview = canOpenChat && !harmonyPullChatSettled.value;
+    if (preview) pullPreviewUrl.value = pullChatUrl;
+    pullDiagnostics.start(preview, preparedAtStart, readyAtStart, pullChatKey.value);
     // #endif
     // #ifndef APP-HARMONY
-    const pullPreviewOnly = canOpenChat && !pullChatPrepared.value && chatWarmupBlocked.value;
-    pullDiagnostics.start(chatWarmupBlocked.value, pullPreviewOnly);
     clearStageNodes();
-    if (pullPreviewOnly) pullPreviewUrl.value = pullChatUrl;
-    else if (canOpenChat && !pullChatPrepared.value) mountPullChat(pullChatUrl);
+    if (!pullChatPrepared.value) mountPullChat(pullChatUrl);
+    pullDiagnostics.start(false, preparedAtStart, readyAtStart, pullChatKey.value);
     // #endif
     pullFrameDistance = 0;
     // #ifdef APP-ANDROID
@@ -1871,13 +1865,14 @@
     if (!pullGestureActive || stageAnimating || pullCommitPending) return;
     pullFrameDistance = distance;
     applyPullFrame(distance);
-    pullDiagnostics.move(distance, stageShellEl == null);
+    pullDiagnostics.move(distance, stageShellEl == null, pullChatPrepared.value && stageChatEl == null);
   }
 
   function handlePullGestureEnd(distance: number, velocity: number): void {
     if (!pullGestureActive || stageAnimating || pullCommitPending) return;
     // #ifdef APP-HARMONY
     if (!harmonyPullCanOpenChat) {
+      pullDiagnostics.record("aborted", "reason=entry_not_ready");
       resetPullStage(true);
       return;
     }
@@ -1894,7 +1889,7 @@
         // 拖动期间异步预取可能切换目标，不能打开和预览不一致的会话。
         if (!contentMounted || pullChatUrl.length == 0 || pullChatUrl != pullPreviewUrl.value ||
             !props.visible || isAppInBackground() || activeIndex.value != 0 || !showCommercialTabs.value) {
-          pullDiagnostics.record("aborted");
+          pullDiagnostics.record("aborted", "reason=target_or_page_changed");
           resetPullStage(true);
           return;
         }
@@ -1913,7 +1908,7 @@
       // #endif
       else {
         pullCommitPending = true;
-        pullDiagnostics.record("wait");
+        pullDiagnostics.record("wait", pullChatReady ? "reason=first_frame_pending" : "reason=component_pending");
         // #ifdef APP-HARMONY
         waitForHarmonyPullEntry();
         // #endif
@@ -1929,36 +1924,25 @@
     resetPullStage(true);
   }
 
-  function canRecoverPullChat(): boolean {
+  function canRecoverChatPressureOnList(): boolean {
     return contentMounted && props.visible && !isAppInBackground() && showCommercialTabs.value &&
       mainTabActivePath.value == "/pages/message/message" && !pullChatActive.value && !pullTaskActive.value &&
-      chatWarmupBlocked.value && canRecoverChatWarmupOnMessageList();
+      canCheckChatPressureRecovery();
   }
 
-  /** 历史翻页暂停预热后，返回消息列表只等页面切换与列表首帧稳定就恢复背层会话：
-   *  等太久（原 8s）会让用户返回后立刻下拉只看到白底标题预览，松手才重新加载会话。
-   *  卡顿/内存压力（chatForegroundPressure）仍按冷却时间等待后恢复。 */
-  const PULL_CHAT_HISTORY_RECOVERY_MS = 300;
-  const PULL_CHAT_PRESSURE_RECOVERY_MS = 8000;
-
-  function schedulePullChatRecovery(): void {
-    if (pullChatRecoveryTimer != 0) clearTimeout(pullChatRecoveryTimer);
-    pullChatRecoveryTimer = 0;
-    if (!canRecoverPullChat()) return;
-    const delay = chatForegroundPressure.value ? PULL_CHAT_PRESSURE_RECOVERY_MS : PULL_CHAT_HISTORY_RECOVERY_MS;
-    // 等历史页退出及列表稳定，避免在长列表仍占用资源时重新挂载背层会话。
-    pullChatRecoveryTimer = setTimeout((): void => {
-      pullChatRecoveryTimer = 0;
-      if (!canRecoverPullChat()) return;
-      if (stageAnimating || pullGestureActive || closeGestureActive || !recoverChatWarmupOnMessageList()) {
-        schedulePullChatRecovery();
-        return;
-      }
-      preparePullChat(pullChatUrl);
-    }, delay);
+  function scheduleChatPressureRecovery(): void {
+    if (chatPressureRecoveryTimer != 0) clearTimeout(chatPressureRecoveryTimer);
+    chatPressureRecoveryTimer = 0;
+    if (!canRecoverChatPressureOnList()) return;
+    chatPressureRecoveryTimer = setTimeout((): void => {
+      chatPressureRecoveryTimer = 0;
+      if (!canRecoverChatPressureOnList()) return;
+      if (!stageAnimating && !pullGestureActive && !closeGestureActive) recoverChatPressureAtLowWater();
+      if (canRecoverChatPressureOnList()) scheduleChatPressureRecovery();
+    }, 8000);
   }
 
-  watch((): boolean => canRecoverPullChat(), (): void => { schedulePullChatRecovery(); });
+  watch((): boolean => canRecoverChatPressureOnList(), (): void => { scheduleChatPressureRecovery(); });
 
   watch((): string => mainTabActivePath.value, (path: string) => {
     // 覆盖底栏点击之外的程序化切换、登录回跳和 tab-shell?tab=... 冷启动直达。
@@ -2087,7 +2071,7 @@
       if (peekLoginCheckPending() != true) loginGuidePrompting = false;
       promptLoginGuide();
     }
-    schedulePullChatRecovery();
+    scheduleChatPressureRecovery();
   }
 
   function readyContent(): void {
@@ -2101,8 +2085,8 @@
 
   function hideContent(): void {
     if (pullGestureActive && !stageAnimating && !pullChatActive.value) resetPullStage(false);
-    if (pullChatRecoveryTimer != 0) clearTimeout(pullChatRecoveryTimer);
-    pullChatRecoveryTimer = 0;
+    if (chatPressureRecoveryTimer != 0) clearTimeout(chatPressureRecoveryTimer);
+    chatPressureRecoveryTimer = 0;
     contentVisibilityRevision += 1;
     mainTabPageVisible.value = false;
     if (pullChatPrepared.value) setAndroidScrollInteractionEnabled("im-chat-body", false);

@@ -1,47 +1,78 @@
 import { recordDiagnosticMeasurements } from "./events";
 import { canRecordLocalDiagnosticLogs } from "./reports";
 
+const PULL_ROUTE = "/pages/message/message";
+let pullInteractionSequence = 0;
+
+function pullDiagnosticsEnabled(): boolean {
+  try { return canRecordLocalDiagnosticLogs(); } catch (_error) { return false; }
+}
+
 /** 每个列表独立采集。只汇总手势事件，不读取布局或持有页面、会话数据。 */
 export class PullGestureDiagnostics {
   private active = false;
   private startedAt = 0;
+  private interaction = "";
+  private generation = 0;
+  private missingChat = false;
   private moves = 0;
   private firstMs = -1;
   private peak = 0;
   private missingShell = false;
-  private blocked = false;
   private preview = false;
 
-  start(blocked: boolean, preview: boolean): void {
-    this.active = false;
-    try {
-      if (!canRecordLocalDiagnosticLogs()) return;
-    } catch (_error) { return; }
-    this.active = true;
+  start(preview: boolean, prepared: boolean, ready: boolean, generation: number): void {
+    this.active = pullDiagnosticsEnabled();
+    if (!this.active) return;
     this.startedAt = Date.now();
+    this.interaction = `${this.startedAt}-${++pullInteractionSequence}`;
+    this.generation = generation;
+    this.missingChat = false;
     this.moves = 0;
     this.firstMs = -1;
     this.peak = 0;
     this.missingShell = false;
-    this.blocked = blocked;
     this.preview = preview;
+    this.record("start", `prepared=${prepared ? 1 : 0} ready=${ready ? 1 : 0}`);
   }
 
-  move(distance: number, missingShell: boolean): void {
+  reject(reason: string): void {
+    if (!pullDiagnosticsEnabled()) return;
+    recordDiagnosticMeasurements("pull_gesture", PULL_ROUTE, `stage=rejected reason=${reason}`);
+  }
+
+  move(distance: number, missingShell: boolean, missingChat: boolean): void {
     if (!this.active) return;
     if (this.moves == 0) this.firstMs = Date.now() - this.startedAt;
     this.moves++;
     this.peak = Math.max(this.peak, distance);
     if (missingShell) this.missingShell = true;
+    if (missingChat) this.missingChat = true;
   }
 
-  record(stage: string): void {
+  record(stage: string, details: string = ""): void {
     if (!this.active) return;
-    // 等待挂载后再记一次最终结果。后续页面复位不重复计为取消。
-    if (stage != "wait") this.active = false;
-    recordDiagnosticMeasurements("pull_gesture", "/pages/message/message",
-      `stage=${stage} moves=${this.moves} first_ms=${this.firstMs} peak_px=${Math.round(this.peak)}` +
-      ` elapsed_ms=${Date.now() - this.startedAt} blocked=${this.blocked ? 1 : 0}` +
-      ` preview=${this.preview ? 1 : 0} missing_shell=${this.missingShell ? 1 : 0}`);
+    if (stage != "start" && stage != "wait" && stage != "ready") this.active = false;
+    recordDiagnosticMeasurements("pull_gesture", PULL_ROUTE,
+      `stage=${stage} interaction=${this.interaction} generation=${this.generation}` +
+      ` moves=${this.moves} first_ms=${this.firstMs} peak_px=${Math.round(this.peak)}` +
+      ` elapsed_ms=${Date.now() - this.startedAt} blocked=0 preview=${this.preview ? 1 : 0}` +
+      ` missing_shell=${this.missingShell ? 1 : 0} missing_chat=${this.missingChat ? 1 : 0}` +
+      (details.length > 0 ? ` ${details}` : ""));
+  }
+
+  /** 保存本次手势的编号，异步结果可能在列表状态复位后才回来。 */
+  outcomeReporter(): ((stage: string) => void) | null {
+    if (!this.active) return null;
+    const interaction = this.interaction;
+    const generation = this.generation;
+    const startedAt = this.startedAt;
+    let reported = false;
+    return (stage: string): void => {
+      if (reported) return;
+      reported = true;
+      recordDiagnosticMeasurements("pull_gesture", PULL_ROUTE,
+        `stage=${stage} interaction=${interaction} generation=${generation} elapsed_ms=${Date.now() - startedAt}`);
+    };
   }
 }

@@ -3,7 +3,7 @@ import { parseImAmapLinks } from "@/utils/im/imLocationCard";
 import { isWorkCommercialBlockedSync } from "@/utils/workCommercial";
 import { ImRowOffsets, ImRowSlots, ImRowWindow } from "@/utils/im/rowWindow";
 import { appForegroundRevision } from "@/utils/appLifecycle";
-import { canCheckChatPressureRecovery, chatForegroundPressure, observeChatFlush, pauseChatWarmupForHistory, recoverChatPressureAtLowWater } from "@/utils/im/chatFlushPressure";
+import { canCheckChatPressureRecovery, chatForegroundPressure, observeChatFlush, recoverChatPressureAtLowWater } from "@/utils/im/chatFlushPressure";
 import { createImWorkSampler } from "@/utils/diagnostics/imWork";
 import { ChatPerformance } from "@/utils/diagnostics/chatPerformance";
 import { canRecordLocalDiagnosticLogs } from "@/utils/diagnostics/reports";
@@ -19,7 +19,7 @@ import { mergeAgentStatusItems, parseAgentStatusDetail } from "@/utils/im/imAgen
 import { preserveImPrependAnchor, forceScrollToElement } from "@/utils/im/imPrependAnchor";
 import { createListDiagnosticPerformance } from "@/utils/diagnostics/index";
 import { noteImLocalSeq } from "@/utils/im/imSeqWatermarks";
-import { ChatScrollMemo, getCachedChatRecords, setCachedChatRecords, setCachedChatScroll } from "@/utils/im/imChatCache";
+import { ChatScrollMemo, chatDeleteVersion, getCachedChatHasMore, getCachedChatRecords, setCachedChatRecords, setCachedChatScroll } from "@/utils/im/imChatCache";
 import { getMyUserIdSync } from "@/utils/imNoticeBar";
 import { setChatLocateLoadingVisible, setChatLocateLoadingInline } from "@/utils/chatLocateLoading.uts";
 import { setChatNewMsgTipCount } from "@/utils/chatNewMsgTip.uts";
@@ -32,7 +32,6 @@ const CHAT_MESSAGE_ROW_STYLE = new UTSJSONObject();
 const CHAT_DETAIL_IDLE_MS = 700;
 // Bound cumulative rich row and image mounts as well as the number of rows on screen.
 // The native display cache can retain those mounts for the life of the history view.
-const CHAT_HISTORY_ROW_ADMISSION_LIMIT = 72;
 
 export class ChatWindowEntry {
   key: string;
@@ -109,8 +108,6 @@ export class ChatTimeline {
   private chatWindowCompact = false;
   private chatWindowScrollTimer = 0;
   private chatPressureTimer = 0;
-  private chatRowsAdmitted = 0;
-  private historyWarmupPaused = false;
   readonly chatRenderProtected = chatForegroundPressure;
 
   /** Keep overlapping bindings and only recycle rows with a compatible content tree. */
@@ -194,16 +191,6 @@ export class ChatTimeline {
     const members = new Map<string, ChatWindowBinding>();
     const rows = this.messages.value;
     const end = Math.min(next.end, rows.length);
-    if (!this.historyWarmupPaused && active) {
-      for (let i = next.start; i < end; i++) {
-        const row = rows[i];
-        if (row.historyReservedHeight <= 0 && !this.chatWindowMembers.has(row.msgId)) this.chatRowsAdmitted++;
-      }
-      if (rows.length > this.MSG_PAGE_SIZE * 3 && this.chatRowsAdmitted >= CHAT_HISTORY_ROW_ADMISSION_LIMIT) {
-        this.historyWarmupPaused = true;
-        pauseChatWarmupForHistory();
-      }
-    }
     for (let i = next.start; i < end; i++) {
       const row = rows[i];
       if (row.historyReservedHeight > 0) continue;
@@ -534,8 +521,6 @@ export class ChatTimeline {
     this.chatMeasuredHeights.clear();
     this.chatWindowMembers.clear();
     this.chatPlayingVideos.value = [];
-    this.chatRowsAdmitted = 0;
-    this.historyWarmupPaused = false;
   }
 
   shouldPullHistoryFromTop(): boolean {
@@ -1234,6 +1219,13 @@ export class ChatTimeline {
         const cold = previous.historyReservedHeight > 0;
         if (cold && revision < previous.revisionAt) continue;
         if (!cold && !previous.local && !(revoked && !previous.revoked) && revision <= previous.revisionAt) {
+          // 离线期间原文被撤回，回复本身的版本不会变化。
+          const reply = record["replyTo"] as UTSJSONObject | null;
+          if (reply != null && !previous.replyRevoked && readNumber(reply, "msgStatus", 1) == 2) {
+            previous.replyRevoked = true;
+            previous.replyText = "";
+            changed.add(msgId);
+          }
           // 表情回应增删不推进 editTime/revokeTime：版本号相等也要并入服务端快照，
           // 否则重进会话时缓存/本地行的旧表情盖不过新快照（取消的表情会"复活"）。
           const incomingReactions = parseReactions(record["reactions"]);
@@ -1302,9 +1294,10 @@ export class ChatTimeline {
 
   /** 定位直达取页器（fetchJumpWindow 用）：apiImMessages 封装，非成功码/异常 → null。 */
   chatHistoryFetcher(convIdArg: string, beforeSeq: number, limit: number): Promise<UTSJSONObject | null> {
+    const deleteVersion = chatDeleteVersion(convIdArg);
     return new Promise<UTSJSONObject | null>((resolve) => {
       apiImMessages(convIdArg, beforeSeq, limit).then((res): void => {
-        if (apiResCode(res) != SUCCESS_CODE) {
+        if (deleteVersion != chatDeleteVersion(convIdArg) || !this.view.session.isChatCurrent() || apiResCode(res) != SUCCESS_CODE) {
           resolve(null);
           return;
         }
@@ -1366,28 +1359,41 @@ export class ChatTimeline {
   }
 
   /** 首屏 + 向上翻页共用：beforeSeq<=0 取最新一页，否则取 seq<beforeSeq 的更早一页。 */
-  private async loadHistory(beforeSeq: number, preserveAnchor: string = ""): Promise<void> {
-    const dataStartedAt = beforeSeq <= 0 ? this.historyDiagnostics.startData() : 0;
+  private async loadHistory(beforeSeq: number, preserveAnchor: string = "", silent: boolean = false): Promise<void> {
+    const dataStartedAt = beforeSeq <= 0 && !silent ? this.historyDiagnostics.startData() : 0;
     const pageStartedAt = beforeSeq > 0 && canRecordLocalDiagnosticLogs() ? Date.now() : 0;
     const convId = this.view.session.convId.value;
     const generation = this.historyGaps.generation;
+    const snapshot: ImMsgRow[] = silent ? this.messages.value.slice() : [];
+    let retries = 0;
     let cursor = beforeSeq;
     let res: RequestResponse<any>;
     try {
       // The server pages raw records before applying per-user deletion filters.
       // An empty visible page can still have a strictly older continuation.
       while (true) {
+        const deleteVersion = chatDeleteVersion(convId);
         res = await apiImMessages(convId, cursor, this.MSG_PAGE_SIZE);
         if (generation != this.historyGaps.generation || !this.view.session.isChatCurrent() || this.view.session.convId.value != convId) return;
+        if (deleteVersion != chatDeleteVersion(convId)) {
+          retries++;
+          if (retries > 2) throw new Error(t("Mobile.Message.loadFailed"));
+          continue;
+        }
         if (beforeSeq > 0 && this.messages.value.length > 0 && this.historyGaps.oldestSeq() != beforeSeq) return;
         if (apiResCode(res) != SUCCESS_CODE) break;
         const page = apiResData<UTSJSONObject>(res) as UTSJSONObject | null;
         if (page == null || page["records"] == null || (page["records"] as UTSJSONObject[]).length > 0 || !readBool(page, "hasMore")) break;
         const next = readNumber(page, "nextCursor", 0);
         if (next <= 0 || (cursor > 0 && next >= cursor)) throw new Error(t("Mobile.Message.loadFailed"));
+        if (silent) {
+          this.reconcileLatestPage(snapshot, [], true, next);
+          setCachedChatRecords(convId, [], true);
+        }
         cursor = next;
       }
     } catch (error) {
+      if (silent) return;
       const failedAt = pageStartedAt > 0 ? Date.now() : 0;
       if (this.view.session.isChatCurrent()) {
         this.chatPerformance.historyPage(this.chatWorkStage(), this.messages.value.length, 0, pageStartedAt, failedAt, false);
@@ -1398,6 +1404,7 @@ export class ChatTimeline {
     const dataReceivedAt = dataStartedAt > 0 ? this.historyDiagnostics.startData() : 0;
     if (!this.view.session.isChatCurrent()) return;
     if (apiResCode(res) != SUCCESS_CODE) {
+      if (silent) return;
       this.chatPerformance.historyPage(this.chatWorkStage(), this.messages.value.length, 0, pageStartedAt, pageReceivedAt, false);
       if (beforeSeq <= 0) this.loadFailed.value = true;
       return;
@@ -1405,6 +1412,22 @@ export class ChatTimeline {
     const dataRaw = apiResData<any>(res);
     const dataObj = dataRaw != null ? (dataRaw as UTSJSONObject) : null;
 
+    if (silent) {
+      if (dataObj == null || dataObj["records"] == null) return;
+      const records = dataObj["records"] as UTSJSONObject[];
+      const more = readBool(dataObj, "hasMore");
+      const head = this.historyGaps.oldestSeq();
+      this.reconcileLatestPage(snapshot, records, more, readNumber(dataObj, "nextCursor", 0));
+      setCachedChatRecords(convId, records, more);
+      this.historyGaps.trackPage(records);
+      // 已上翻时，最新一页的 hasMore 不能覆盖更早页的状态。
+      if (!more || head == 0 || this.historyGaps.oldestSeq() < head) this.hasMore.value = more;
+      this.loadFailed.value = false;
+      this.mergeSyncedMessages(records);
+      this.view.realtime.scheduleReadRefresh();
+      if (this.listSettled.value) this.scheduleJumpLatestCheck(120);
+      return;
+    }
     let recordCount = 0;
     if (dataObj != null) {
       this.hasMore.value = readBool(dataObj, "hasMore");
@@ -1430,7 +1453,7 @@ export class ChatTimeline {
         }
         // 首屏（beforeSeq<=0）成功后写消息缓存：下次进页先渲染再静默同步
         if (beforeSeq <= 0 && records.length > 0) {
-          setCachedChatRecords(this.view.session.convId.value, records);
+          setCachedChatRecords(this.view.session.convId.value, records, readBool(dataObj, "hasMore"));
         }
       }
     }
@@ -1995,40 +2018,48 @@ export class ChatTimeline {
    */
   private latestSyncLoading = false;
 
+  /** 最新页只对其覆盖的序号区间权威；仅移除请求发出前已有且仍是同一对象的确认行。 */
+  private reconcileLatestPage(snapshot: ImMsgRow[], records: UTSJSONObject[], hasMore: boolean, nextCursor: number = 0): void {
+    const ids = new Set<string>();
+    let oldest = 0;
+    for (let i = 0; i < records.length; i++) {
+      const record = records[i];
+      if (record == null || readString(record, "convId") != this.view.session.convId.value) return;
+      const id = readString(record, "msgId");
+      const seq = readNumber(record, "seq", 0);
+      if (id.length == 0 || seq <= 0) return;
+      ids.add(id);
+      if (seq > 0 && (oldest == 0 || seq < oldest)) oldest = seq;
+    }
+    // 服务端游标是过滤前的最小 seq，整页被删时也能确认覆盖范围。
+    if (nextCursor > 0 && (oldest == 0 || nextCursor <= oldest)) oldest = nextCursor;
+    if (hasMore && oldest == 0) return;
+    const rows = this.messages.value;
+    for (let i = snapshot.length - 1; i >= 0; i--) {
+      const row = snapshot[i];
+      if (row.local || row.status != 1 || row.seq <= 0 || ids.has(row.msgId)) continue;
+      if (hasMore && row.seq < oldest) continue;
+      const index = rows.indexOf(row);
+      if (index < 0) continue;
+      this.historyCache.forgetRecord(row.msgId);
+      this.historyGaps.deleting(index);
+      rows.splice(index, 1);
+    }
+  }
+
   async silentSyncLatest(): Promise<void> {
     if (!this.view.session.isChatCurrent() || this.latestSyncLoading || this.view.session.convId.value.length == 0) {
       return;
     }
     this.latestSyncLoading = true;
     try {
-      const res = await apiImMessages(this.view.session.convId.value, 0, this.MSG_PAGE_SIZE);
-      if (!this.view.session.isChatCurrent()) return;
-      if (apiResCode(res) != SUCCESS_CODE) {
-        return;
-      }
-      const dataRaw = apiResData<any>(res);
-      const dataObj = dataRaw != null ? (dataRaw as UTSJSONObject) : null;
-      if (dataObj == null) {
-        return;
-      }
-      const recordsRaw = dataObj["records"];
-      if (recordsRaw == null) {
-        return;
-      }
-      const records = recordsRaw as UTSJSONObject[];
-      if (records.length > 0) {
-        setCachedChatRecords(this.view.session.convId.value, records);
-      }
-      this.historyGaps.trackPage(records);
-      this.mergeSyncedMessages(records);
-      this.view.realtime.scheduleReadRefresh();
-      // 回前台/回页补来的新消息：重算「N 条新消息」（进页揭示前的列表未落定则跳过，
-      // 避免首屏遮蔽期算出提示再撤回）
-      if (this.listSettled.value) this.scheduleJumpLatestCheck(120);
+      await this.loadHistory(0, "", true);
     } catch (_error) {
       // 静默失败
     } finally {
       this.latestSyncLoading = false;
+      // 已删至空页且补拉失败，保留页面上的重试入口。
+      if (this.view.session.isChatCurrent() && this.messages.value.length == 0 && this.hasMore.value) this.loadFailed.value = true;
     }
   }
 
@@ -2162,7 +2193,8 @@ export class ChatTimeline {
       this.view.delivery.chatOutbox.restoreFailedRows(this.view.session.members.value);
       // 进页基线：缓存窗口里的消息都不算「离开期间来的新消息」（同步补来的另行推导）
       this.resetNewMsgTipForEntry();
-      this.hasMore.value = cached.length >= this.MSG_PAGE_SIZE;
+      const cachedHasMore = getCachedChatHasMore(this.view.session.convId.value);
+      this.hasMore.value = cachedHasMore != null ? cachedHasMore : true;
       this.historyDiagnostics.timedDataReady("cache", this.messages.value.length, dataStartedAt, dataReceivedAt, this.messages.value.length);
       // 重新进入会话始终展示最新消息，不恢复上次阅读的历史位置。
       // 未读定位模式：不滚底（保持遮蔽，定位交给 onLoad 的 locateFirstUnread）。

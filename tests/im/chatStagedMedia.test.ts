@@ -31,6 +31,7 @@ function chatHarness() {
   const view = {
     composer: {
       inputText: ref(""), quoteTarget: ref(null), resetQuoteMentionSnapshot() {},
+      closeGuidePromptSheet() {},
       editTarget: ref(null), panelMode: ref(""), rejectIfMuted: () => false,
       applyActiveMarks: (text: string) => text, scanMentions: () => ({ ids: [], all: false }), applyQuoteToRow() {},
     },

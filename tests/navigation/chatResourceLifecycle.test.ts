@@ -119,32 +119,47 @@ it("restores a prepared Harmony chat with no DOM lookup", () => {
   expect(tab.getElementById).not.toHaveBeenCalled();
 });
 
-it("restores preloading only after the message list stays visible, and cancels on leaving", () => {
+it("restores history-paused preloading soon after the message list settles, and waits out foreground pressure", () => {
   vi.useFakeTimers();
   const props = { visible: true };
+  const pressure = { value: false };
   const recover = vi.fn(() => true);
   const prepare = vi.fn();
   const stage = execute(`
     let contentMounted = true, pullChatRecoveryTimer = 0, stageAnimating = false;
     let pullGestureActive = false, closeGestureActive = false, pullChatUrl = "/chat?pullEntry=1";
+    const PULL_CHAT_HISTORY_RECOVERY_MS = 300, PULL_CHAT_PRESSURE_RECOVERY_MS = 8000;
     ${["canRecoverPullChat", "schedulePullChatRecovery"].map((name) => body(tabs, name)).join("\n")}
     return { schedule: schedulePullChatRecovery };
   `, {
     props, isAppInBackground: () => false, showCommercialTabs: { value: true },
     mainTabActivePath: { value: "/pages/message/message" }, pullChatActive: { value: false },
     pullTaskActive: { value: false }, chatWarmupBlocked: { value: true },
+    chatForegroundPressure: pressure,
     canRecoverChatWarmupOnMessageList: () => true, recoverChatWarmupOnMessageList: recover,
     preparePullChat: prepare,
   });
   stage.schedule();
-  vi.advanceTimersByTime(7999);
+  vi.advanceTimersByTime(299);
   expect(prepare).not.toHaveBeenCalled();
   props.visible = false;
   vi.advanceTimersByTime(1);
   expect(recover).not.toHaveBeenCalled();
   props.visible = true;
   stage.schedule();
-  vi.advanceTimersByTime(8000);
+  vi.advanceTimersByTime(299);
+  expect(recover).not.toHaveBeenCalled();
+  vi.advanceTimersByTime(1);
+  expect(recover).toHaveBeenCalledOnce();
+  expect(prepare).toHaveBeenCalledExactlyOnceWith("/chat?pullEntry=1");
+
+  recover.mockClear();
+  prepare.mockClear();
+  pressure.value = true;
+  stage.schedule();
+  vi.advanceTimersByTime(7999);
+  expect(recover).not.toHaveBeenCalled();
+  vi.advanceTimersByTime(1);
   expect(recover).toHaveBeenCalledOnce();
   expect(prepare).toHaveBeenCalledExactlyOnceWith("/chat?pullEntry=1");
 });

@@ -50,3 +50,12 @@ it("查询失败可重试，换账号丢弃旧结果，不展示其他智能体�
   state.request.mockResolvedValueOnce({ code: "0000", data: [{ id: 1697039, agentId: 1 }] });
   expect(await loadImTaskCard(link)).toBeNull();
 });
+
+it("运行中的卡片可绕过缓存刷新，读取服务端最新状态", async () => {
+  const [link] = parseImTaskLinks("/home/chat/19876/9876");
+  state.request.mockResolvedValueOnce({ code: "0000", data: [{ id: 19876, taskStatus: "EXECUTING" }] });
+  expect((await loadImTaskCard(link))?.status).toBe("EXECUTING");
+  state.request.mockResolvedValueOnce({ code: "0000", data: [{ id: 19876, taskStatus: "COMPLETE" }] });
+  expect((await loadImTaskCard(link, true))?.status).toBe("COMPLETE");
+  expect((await loadImTaskCard(link))?.status).toBe("COMPLETE");
+});

@@ -37,6 +37,7 @@ function fixture() {
   view.realtime.recomputeAgentP2pMarks = vi.fn();
   return {
     timeline: view.timeline,
+    onConnectionState: view.realtime.onImConnectionState,
     messages: view.timeline.messages, reportReadIfNeeded, scheduleChatMediaRefresh, scheduleReadRefresh, scrollToBottom,
     handleImMessagesSynced: view.realtime.onImMessagesSynced, handleImMessageReceived: view.realtime.onImMessageReceived,
   };
@@ -58,6 +59,18 @@ it("prepends one sorted history page without shifting existing row references", 
 });
 
 describe("IM recovery batch side effects", () => {
+  it("retries an empty failed history on reconnect without reloading a healthy empty chat", () => {
+    const f = fixture();
+    f.messages.value = [];
+    const init = vi.spyOn(f.timeline, "initHistory").mockResolvedValue(undefined);
+    f.onConnectionState({ state: "open" });
+    f.timeline.loadFailed.value = true;
+    f.onConnectionState({ state: "disconnected" });
+    expect(init).not.toHaveBeenCalled();
+    f.onConnectionState({ state: "open" });
+    expect(init).toHaveBeenCalledOnce();
+  });
+
   it("merges 100 unordered messages with one read report and no scrolling", () => {
     const f = fixture();
     const records = Array.from({ length: 100 }, (_, i) => record(101 - i));

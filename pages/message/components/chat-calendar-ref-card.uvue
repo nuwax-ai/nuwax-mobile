@@ -1,0 +1,127 @@
+<template>
+  <view class="calendar-card">
+    <view class="calendar-head">
+      <text class="calendar-badge">{{ view.kind == 'todo' ? t("Mobile.Discover.todo") : t("Mobile.Discover.calendar") }}</text>
+      <text v-if="!loading && !failed" class="calendar-muted">{{ statusText }}</text>
+    </view>
+    <text v-if="loading" class="calendar-muted">{{ t("Mobile.Common.loading") }}</text>
+    <text v-else-if="failed" class="calendar-link" @click.stop="retry">{{ t("Mobile.Common.retry") }}</text>
+    <template v-else>
+      <text class="calendar-title">{{ view.title.length > 0 ? view.title : t("Mobile.Discover.scheduleUntitled") }}</text>
+      <text v-if="timeText.length > 0" class="calendar-line">{{ timeText }}</text>
+      <text v-if="view.kind == 'todo'" class="calendar-line">{{ t("Mobile.Discover.todoPriority") }} · {{ priorityText }}</text>
+      <text v-if="view.location.length > 0" class="calendar-line">{{ view.location }}</text>
+      <text v-if="view.participants.length > 0" class="calendar-line">{{ view.participants.join('、') }}</text>
+      <text v-if="expanded && view.description.length > 0" class="calendar-line">{{ view.description }}</text>
+      <text class="calendar-link" @click.stop="activate">{{ view.canAccept ? t("Mobile.CalendarCard.join") : expanded ? t("Mobile.CalendarCard.collapse") : t("Mobile.Message.cardViewDetail") }}</text>
+    </template>
+  </view>
+</template>
+<script setup lang="uts">
+import { computed, onUnmounted, ref } from "vue";
+import { apiCalendarDetail, apiCalendarParticipantReply } from "@/servers/calendar/calendar";
+import { CalendarIdReq, CalendarParticipantOpReq } from "@/types/interfaces/calendar";
+import { apiResData, apiResMessage, isApiSuccess } from "@/utils/apiResponse";
+import { validateImVoteId } from "@/servers/imVote/imVote";
+import { ensureMyUserIdReady, resolveMyUserId } from "@/utils/im/currentUserId";
+import { getImSessionStamp } from "@/utils/im/imSessionScope";
+import { ImCalendarCardView, parseImCalendarCard } from "@/utils/im/imCalendarCard";
+import { imVoteRelativeTime } from "@/utils/im/imVoteDisplay";
+import { EVENT_TYPE } from "@/constants/event.constants";
+import eventBus from "@/utils/eventBus";
+import { t } from "./chat-view-runtime/chat-text";
+
+const props = defineProps<{ dataId: string; canActivate: () => boolean; preview?: UTSJSONObject | null }>();
+const emit = defineEmits(["openTodo"]);
+const view = ref<ImCalendarCardView>(new ImCalendarCardView());
+const loading = ref(true);
+const failed = ref(false);
+const expanded = ref(false);
+let disposed = false;
+let busy = false;
+let generation = 0;
+const stamp = getImSessionStamp();
+const statusText = computed((): string => {
+  switch (view.value.status) {
+    case "PENDING": return t("Mobile.Discover.todoStatusPending");
+    case "ACTIVE": return t("Mobile.Discover.todoStatusActive");
+    case "COMPLETED": return t("Mobile.Discover.todoStatusDone");
+    case "ON_HOLD": return t("Mobile.Discover.todoStatusOnHold");
+    default: return "";
+  }
+});
+const priorityText = computed((): string => t(view.value.priority == 3 ? "Mobile.Discover.todoPriorityHigh" : view.value.priority == 1 ? "Mobile.Discover.todoPriorityLow" : "Mobile.Discover.todoPriorityMid"));
+const timeText = computed((): string => {
+  const start = view.value.start > 0 ? imVoteRelativeTime(view.value.start, Date.now()) : "";
+  const end = view.value.end > 0 ? imVoteRelativeTime(view.value.end, Date.now()) : "";
+  if (start.length == 0) return end;
+  return end.length > 0 ? start + " – " + end : start;
+});
+function retry(): void { if (props.canActivate()) void load(); }
+async function load(): Promise<void> {
+  const seq = ++generation;
+  if (props.preview != null) {
+    view.value = parseImCalendarCard(props.preview as UTSJSONObject, "demo-user");
+    loading.value = false; failed.value = false; return;
+  }
+  if (!validateImVoteId(props.dataId)) { loading.value = false; failed.value = true; return; }
+  try {
+    await ensureMyUserIdReady();
+    if (disposed || seq != generation || stamp != getImSessionStamp()) return;
+    const query = new CalendarIdReq(); query.id = props.dataId;
+    const res = await apiCalendarDetail(query, true);
+    if (disposed || seq != generation || stamp != getImSessionStamp()) return;
+    const data = apiResData<any>(res);
+    if (!isApiSuccess(res) || data == null || typeof data != "object" || Array.isArray(data) || (data as UTSJSONObject)["id"] == null) { failed.value = true; return; }
+    view.value = parseImCalendarCard(data as UTSJSONObject, resolveMyUserId());
+    failed.value = false;
+  } catch (_error) {
+    if (!disposed && seq == generation) failed.value = true;
+  } finally {
+    if (!disposed && seq == generation) loading.value = false;
+  }
+}
+async function activate(): Promise<void> {
+  if (!props.canActivate() || busy || loading.value || failed.value) return;
+  if (view.value.kind == "todo") { emit("openTodo"); return; }
+  if (!view.value.canAccept) { expanded.value = !expanded.value; return; }
+  if (props.preview != null) { view.value.canAccept = false; expanded.value = true; return; }
+  const userId = resolveMyUserId();
+  if (!validateImVoteId(props.dataId) || !validateImVoteId(userId)) return;
+  busy = true;
+  try {
+    const req = new CalendarParticipantOpReq();
+    req.eventId = props.dataId; req.userId = userId; req.replyStatus = "ACCEPTED";
+    const res = await apiCalendarParticipantReply(req);
+    if (disposed || stamp != getImSessionStamp()) return;
+    if (!isApiSuccess(res) || apiResData<any>(res) != true) {
+      const message = apiResMessage(res);
+      uni.showToast({ title: message.length > 0 ? message : t("Mobile.Common.operationFailed"), icon: "none" });
+    }
+    await load();
+  } catch (_error) {
+    if (!disposed) uni.showToast({ title: t("Mobile.Common.operationFailed"), icon: "none" });
+    await load();
+  } finally { busy = false; }
+}
+function onCustomEvent(raw: any): void {
+  if (props.preview != null || raw == null || typeof raw != "object") return;
+  const event = raw as UTSJSONObject;
+  if (event["eventType"] != "todo_changed") return;
+  const payload = event["payload"];
+  if (payload == null || typeof payload != "object") return;
+  const id = (payload as UTSJSONObject)["todoId"];
+  if (id != null && `${id}` == props.dataId) void load();
+}
+eventBus.on(`${EVENT_TYPE.ImCustomEvent}`, onCustomEvent);
+void load();
+onUnmounted((): void => { disposed = true; generation++; eventBus.off(`${EVENT_TYPE.ImCustomEvent}`, onCustomEvent); });
+</script>
+<style scoped>
+.calendar-card { width: 250px; max-width: 100%; padding: 12px; border: 1px solid #e3e9f7; border-radius: 12px; background-color: #ffffff; }
+.calendar-head { flex-direction: row; justify-content: space-between; align-items: center; }
+.calendar-badge { padding: 3px 8px; border-radius: 8px; background-color: #eaf1ff; color: #245bdb; font-size: 12px; }
+.calendar-title { margin-top: 8px; font-size: 15px; font-weight: 600; color: #1f2329; }
+.calendar-line, .calendar-muted { margin-top: 8px; color: #777d88; font-size: 12px; }
+.calendar-link { margin-top: 10px; color: #245bdb; font-size: 13px; }
+</style>

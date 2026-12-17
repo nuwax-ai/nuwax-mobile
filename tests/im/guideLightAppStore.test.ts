@@ -1,12 +1,12 @@
 import { expect, it, vi } from "vitest";
 import { loadUtsClass } from "./runtimeHarness";
 
-function loadStore(apiSystemGuideConfigPage: (...args: any[]) => Promise<any>) {
+function loadStore(apiGuideConfigPage: (...args: any[]) => Promise<any>) {
   return loadUtsClass(
     "utils/guideLightAppStore.uts",
     "({ lightAppPromptFor, loadGuideLightApps, readCachedGuideLightApps, prefetchGuideLightApps })",
     {
-      apiSystemGuideConfigPage,
+      apiGuideConfigPage,
       GUIDE_BIZ_LIGHT_APP: "LightApp",
       SUCCESS_CODE: "0000",
       apiResCode: (res: any) => res?.code ?? "",

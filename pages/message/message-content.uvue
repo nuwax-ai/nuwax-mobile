@@ -52,7 +52,7 @@
           @row-touchstart="handleConvRowTouchStart"
           @row-touchmove="handleRowTouchMove"
           @row-touchend="handleConvRowTouchEnd"
-          @row-touchcancel="handleRowTouchCancel"
+          @row-touchcancel="handleConvRowTouchCancel"
           @avatar-loaded="handleConvAvatarLoaded"
           @avatar-error="handleConvAvatarError"
           @row-rect="onPaneRowRectMeasured"
@@ -139,6 +139,8 @@
 <script setup lang="uts">
   import { computed, getCurrentInstance, nextTick, ref, watch, type ComponentPublicInstance } from "vue";
   import { provideConversationAvatarDiagnostics, type ConversationAvatarListSnapshot } from "@/utils/diagnostics/conversationAvatar";
+  import { recordDiagnosticMeasurements } from "@/utils/diagnostics/events";
+  import { canRecordLocalDiagnosticLogs } from "@/utils/diagnostics/reports";
   import { createImWorkSampler } from "@/utils/diagnostics/imWork";
   import { useMainTabLifecycle } from "@/hooks/useMainTabLifecycle";
   import { createConversationNavigation } from "@/utils/im/conversationNavigation";
@@ -166,6 +168,7 @@
     openPartnerVoiceDrawer,
     partnerVoiceDragging,
     partnerVoiceOpen,
+    partnerVoiceOwnsTouchEnd,
     partnerVoiceScrollLock,
     takePartnerVoiceClaim,
   } from "@/utils/voice-note/partnerVoiceDrawer";
@@ -216,6 +219,7 @@
   import { apiResCode, apiResData } from "@/utils/apiResponse";
   import { refreshImUnreadBadge, scheduleTabImUnreadBadge } from "@/utils/imUnreadBadge";
   import { consumeConvReadMark, IM_CONV_READ_LOCAL, unreadAfterConvRead, unreadAfterLocalView } from "@/utils/im/imConvReadLocal";
+  import { PERSONAL_AGENT_UPDATED_EVENT } from "@/utils/im/personalAgentEvents";
   // 伙伴页列表缓存（SWR）：进页先水合缓存秒出，网络回包整表替换后回写
   import {
     clearImListCache,
@@ -235,7 +239,7 @@
   import { getImSessionStamp, IM_SESSION_CLEARED } from "@/utils/im/imSessionScope";
   import { getCachedMyInfo, setCachedMyInfo } from "@/utils/im/myInfoCache";
   // #ifndef APP-HARMONY
-  import { setCachedChatRecords } from "@/utils/im/imChatCache";
+  import { chatDeleteVersion, setCachedChatRecords } from "@/utils/im/imChatCache";
   // #endif
   import { contactNameCacheRevision } from "@/utils/im/contactNameCache";
   import { getLocalMediaCacheRevision } from "@/utils/im/localMediaCache";
@@ -447,6 +451,41 @@
   }
 
   const listDiagnostics = createListDiagnosticPerformance("/pages/message/message");
+  let conversationTapSequence = 0;
+  let conversationTapTrace = "";
+  let conversationTapRowId = "";
+  let conversationTapStartedAt = 0;
+  let conversationTapEndedAt = 0;
+
+  function recordConversationTap(trace: string, stage: string, details: string = ""): void {
+    if (trace.length == 0) return;
+    recordDiagnosticMeasurements("conversation_list_tap", "/pages/message/message",
+      `interaction=${trace} stage=${stage}` + (details.length > 0 ? ` ${details}` : ""));
+  }
+
+  function beginConversationTap(rowId: string): string {
+    if (!canRecordLocalDiagnosticLogs()) {
+      conversationTapTrace = "";
+      return "";
+    }
+    conversationTapTrace = `${listDiagnostics.listInstance}-${++conversationTapSequence}`;
+    conversationTapRowId = rowId;
+    conversationTapStartedAt = Date.now();
+    conversationTapEndedAt = 0;
+    return conversationTapTrace;
+  }
+
+  function conversationTapForClick(rowId: string): string {
+    if (conversationTapTrace.length > 0 && conversationTapRowId == rowId) {
+      const now = Date.now();
+      const recent = conversationTapEndedAt > 0
+        ? now - conversationTapEndedAt < 500
+        : now - conversationTapStartedAt < 1500;
+      if (recent) return conversationTapTrace;
+    }
+    return beginConversationTap(rowId);
+  }
+
   const sampleConversationRefresh = createImWorkSampler("/pages/message/message", "conversation_refresh", listDiagnostics.listInstance);
   const sampleAvatarRefresh = createImWorkSampler("/pages/message/message", "avatar_refresh", listDiagnostics.listInstance);
   const sampleAvatarResolve = createImWorkSampler("/pages/message/message", "avatar_resolve", listDiagnostics.listInstance);
@@ -529,8 +568,9 @@
    *  弹浮层手势（rowTouchMenuArmed）的抬手一律不派发：持按超 800ms 吞击窗再松手
    *  时 rowClickIntercept 会把本轮抬手当「超时到达的真实点击」走到收浮层分支；
    *  吞击位也不在此消费，留给随后平台补发的 click 走原吞法（只吞不关）。 */
-  function settleRowTouchEnd(eventValue: Any): boolean {
+  function settleRowTouchEnd(eventValue: Any, trace: string = ""): boolean {
     const tapFired = rowTapGuard.touchEnd(eventValue);
+    let pressed = false;
     if (
       touchingRowPending.length > 0 &&
       rowTouchDuringScroll != true &&
@@ -545,11 +585,13 @@
         const dy = e.changedTouches[0].clientY - rowTouchStartY;
         if (Math.abs(dx) <= 6 && Math.abs(dy) <= 6) {
           flashRowPressed(touchingRowPending);
+          pressed = true;
         }
       }
     }
     clearRowTouch();
     if (rowTouchMenuArmed) {
+      if (trace.length > 0) recordConversationTap(trace, "touch_end", `pressed=${pressed ? 1 : 0} reason=long_press`);
       return false;
     }
     // 浮层所属行的收层抬手不派发（点它=只收层不进会话）；置 800ms 吞击窗吞掉 Android
@@ -557,7 +599,12 @@
     if (rowTouchOnMenuOwner) {
       suppressNextSwipeClick = true;
       suppressSwipeClickUntil = Date.now() + 800;
+      if (trace.length > 0) recordConversationTap(trace, "touch_end", `pressed=${pressed ? 1 : 0} reason=menu_owner`);
       return false;
+    }
+    if (trace.length > 0) {
+      const reason = rowTouchDuringScroll ? "recent_scroll" : (tapFired ? "accepted" : "tap_guard_rejected");
+      recordConversationTap(trace, "touch_end", `pressed=${pressed ? 1 : 0} reason=${reason}`);
     }
     return tapFired && rowTouchDuringScroll != true;
   }
@@ -2085,16 +2132,18 @@
   // #ifndef APP-HARMONY
   async function prefetchPullAgentHistory(convId: string): Promise<void> {
     if (convId.length == 0) return;
+    const version = chatDeleteVersion(convId);
+    const session = getImSessionStamp();
     try {
       const response = await apiImMessages(convId, 0, 20);
-      if (messagePageDisposed || apiResCode(response) != "0000") return;
+      if (messagePageDisposed || session != getImSessionStamp() || version != chatDeleteVersion(convId) || apiResCode(response) != "0000") return;
       const dataRaw = apiResData<any>(response);
       const data = dataRaw != null ? dataRaw as UTSJSONObject : null;
       if (data == null) return;
       const recordsRaw = data["records"];
       if (recordsRaw == null) return;
       const records = recordsRaw as UTSJSONObject[];
-      if (records.length > 0) setCachedChatRecords(convId, records);
+      setCachedChatRecords(convId, records, readBool(data, "hasMore"));
     } catch (_error) {
       // 静默预热失败不影响 ChatView 自己的首拉。
     }
@@ -2175,6 +2224,21 @@
   // click 处理器首行用 pageTapSwallowed() 拦截（50ms 后自动失效，不影响后续正常点击）；
   // iOS 滑动不派生 click，守卫恒不触发，已验证交互零影响。
   let voiceDragToken = 0;
+  let voiceDragClaimed = false;
+  let voiceDragEndedAt = 0;
+  const VOICE_DRAG_CLICK_MS = 400;
+
+  function voiceDragSwallowsTap(): boolean {
+    return voiceDragClaimed && (voiceDragEndedAt == 0 || Date.now() - voiceDragEndedAt < VOICE_DRAG_CLICK_MS);
+  }
+
+  function rememberVoiceDragEnd(x: number, y: number): boolean {
+    // 页面与行都可能先收到抬手。认领结果保留到补发 click，直到下一次按下。
+    if (voiceDragEndedAt != 0) return voiceDragSwallowsTap();
+    voiceDragClaimed = voiceDragClaimed || partnerVoiceOwnsTouchEnd(x, y, voiceDragToken);
+    voiceDragEndedAt = Date.now();
+    return voiceDragClaimed;
+  }
   let pageTouchStartX = 0;
   let pageTouchStartY = 0;
   /** 上次页面级 touchstart 时刻：冒泡去重用（见 handlePageTouchStart）。 */
@@ -2202,6 +2266,8 @@
     ) {
       return;
     }
+    voiceDragClaimed = false;
+    voiceDragEndedAt = 0;
     pageTouchStartAt = touchStartAt;
     pageTouchStartX = e.touches[0].clientX;
     pageTouchStartY = e.touches[0].clientY;
@@ -2238,6 +2304,8 @@
     }
     const claimed = movePartnerVoiceDrag(e.touches[0].screenX, e.touches[0].screenY);
     if (claimed) {
+      voiceDragClaimed = true;
+      clearRowTouch();
       e.preventDefault();
       e.stopPropagation();
     }
@@ -2270,14 +2338,15 @@
     const endEvent = eventValue as UniTouchEvent;
     const endX = endEvent.changedTouches != null && endEvent.changedTouches.length > 0 ? endEvent.changedTouches[0].screenX : -1;
     const endY = endEvent.changedTouches != null && endEvent.changedTouches.length > 0 ? endEvent.changedTouches[0].screenY : -1;
+    const voiceSwipe = rememberVoiceDragEnd(endX, endY);
     endPartnerVoiceDrag(endX, endY, voiceDragToken);
     const claimed = takePartnerVoiceClaim();
     // 手势活跃窗口收尾（问题2）：400ms 后复位（盖住 swiper 300ms 切页动画尾部）；
     // 无条件 arm（finishPageTouch 对位移≤10px 的点按提前 return，不能放它里面）
     armPageTouchIdleClear();
-    finishPageTouch(eventValue);
-    // 横滑会锁住路由，紧随的 click 若去 navigateTo 会报 locked。吞掉这次点击。
-    if (claimed) {
+    if (!voiceSwipe) finishPageTouch(eventValue);
+    // 横滑由本轮手势标记拦截；其它抽屉吸附仍走原有短窗口。
+    if (claimed && !voiceSwipe) {
       pageTouchSwallowed = true;
       if (pageTouchResetTimer != 0) {
         clearTimeout(pageTouchResetTimer);
@@ -2292,17 +2361,15 @@
   /** 触摸被取消（Android 滚动/横滑接管/系统打断）：同样走吞击判定（cancel 不派生 click，
    *  实际无副作用，保持与 end 同路径简单）。 */
   function handlePageTouchCancel(eventValue: Any): void {
-    const endEvent = eventValue as UniTouchEvent;
-    const endX = endEvent.changedTouches != null && endEvent.changedTouches.length > 0 ? endEvent.changedTouches[0].screenX : -1;
-    const endY = endEvent.changedTouches != null && endEvent.changedTouches.length > 0 ? endEvent.changedTouches[0].screenY : -1;
-    endPartnerVoiceDrag(endX, endY, voiceDragToken);
+    const voiceSwipe = rememberVoiceDragEnd(-1, -1);
+    endPartnerVoiceDrag(-1, -1, voiceDragToken);
     armPageTouchIdleClear();
-    finishPageTouch(eventValue);
+    if (!voiceSwipe) finishPageTouch(eventValue);
   }
 
   /** click 入口守卫：true=本次 click 由滑动 touchup 派生、或「气泡/长按浮层点外收起」手势产生，应吞掉。 */
   function pageTapSwallowed(): boolean {
-    return pageTouchSwallowed || addDrawerTouchSwallowed || rowMenuTouchSwallowed;
+    return voiceDragSwallowsTap() || pageTouchSwallowed || addDrawerTouchSwallowed || rowMenuTouchSwallowed;
   }
 
   /** 气泡 - 语音笔记：等气泡关闭（closed）后打开录音层。 */
@@ -2543,12 +2610,22 @@
   /** 进入消息详情页：携带会话基础信息（名称/头像 encodeURIComponent，详情页容错解码）。
    *  unread=点击时行未读数快照（天然在清零前），>0 时详情页定位首条未读+水位清零；
    *  其余入口（通知栏/加好友等）不带该参 → 详情页走现状贴底。 */
-  function openConversation(conv: ImConvRow): void {
+  function openConversation(conv: ImConvRow, trace: string = ""): void {
     if (partnerVoiceDragging.value || partnerVoiceOpen.value) {
+      if (trace.length > 0) {
+        recordConversationTap(trace, "blocked", `reason=voice_drawer dragging=${partnerVoiceDragging.value ? 1 : 0} open=${partnerVoiceOpen.value ? 1 : 0}`);
+      }
       return;
     }
-    const ticket = conversationNavigation.begin("conversation");
-    if (ticket == 0) return;
+    const ticket = trace.length > 0 ? conversationNavigation.beginTraced("conversation", trace) : conversationNavigation.begin("conversation");
+    if (ticket == 0) {
+      if (trace.length > 0) {
+        recordConversationTap(trace, "navigation_guard",
+          `visible=${messagePageVisible.value ? 1 : 0} disposed=${messagePageDisposed ? 1 : 0}` +
+          ` background=${isAppInBackground() ? 1 : 0} session_current=${messagePageSession == getImSessionStamp() ? 1 : 0}`);
+      }
+      return;
+    }
     // 单聊对端主体类型：从本地联系人缓存同步算好带过去，详情页首帧就能定合规提示显隐
     // （否则要等两条异步回包，文案晚到会把输入坞顶高 22px）；0=未知，详情页回落异步判定
     const peerSubject = conv.convType == 1
@@ -2828,6 +2905,7 @@
   /** 会话行 touchstart：公共判定 + 装填长按（系统通知会话无操作，不装填）。 */
   function handleConvRowTouchStart(conv: ImConvRow, eventValue: Any): void {
     handleRowTouchStart(conv.convId, eventValue);
+    recordConversationTap(beginConversationTap(conv.convId), "touch_start");
     if (isSystemConv(conv)) {
       return;
     }
@@ -2843,9 +2921,17 @@
 
   /** 行点击守卫：长按浮层开着时点任意行=收浮层并吞掉本次点击；长按/滑动补发的 click
    *  只吞不关（长按弹层后的松手浮层须保持）。返回 true 表示调用方直接 return。 */
-  function rowClickIntercept(): boolean {
+  function rowClickIntercept(trace: string = ""): boolean {
+    if (voiceDragSwallowsTap()) {
+      recordConversationTap(trace, "blocked", "reason=voice_drawer_gesture");
+      return true;
+    }
     // 滑动 touchup 派生的 click（Android）直接吞掉；顺带清补发标记，避免误吞下一次正常点击
     if (pageTapSwallowed()) {
+      if (trace.length > 0) {
+        recordConversationTap(trace, "blocked", `reason=page_gesture swipe=${pageTouchSwallowed ? 1 : 0}` +
+          ` add_drawer=${addDrawerTouchSwallowed ? 1 : 0} row_menu=${rowMenuTouchSwallowed ? 1 : 0}`);
+      }
       suppressNextSwipeClick = false;
       return true;
     }
@@ -2854,23 +2940,26 @@
       // 时效内的 click 视为长按抬手补发：只吞不关（浮层刚弹出须保持）；
       // 超时才到的（Android 长按不补发 click 的端）是真实点击，落到下方收浮层分支
       if (Date.now() <= suppressSwipeClickUntil) {
+        recordConversationTap(trace, "blocked", "reason=swipe_click_suppressed");
         return true;
       }
     }
     if (rowMenuVisible.value) {
       closeRowMenu();
+      recordConversationTap(trace, "blocked", "reason=row_menu_visible");
       return true;
     }
     return false;
   }
 
   /** 会话行点击：长按浮层开着时先收浮层；否则进消息详情页。 */
-  function handleConvClick(conv: ImConvRow): void {
-    if (rowClickIntercept()) {
+  function handleConvClick(conv: ImConvRow, trace: string): void {
+    if (rowClickIntercept(trace)) {
       return;
     }
     flashRowPressed(conv.convId);
-    openConversation(conv);
+    recordConversationTap(trace, "activate", "pressed=1");
+    openConversation(conv, trace);
   }
 
   /** 置顶/取消置顶（topFlag）：成功后整表刷新，分区由 topFlag 定、置顶组内按最近
@@ -3117,16 +3206,36 @@
   // 送达但 click 送到的端也由此接住。原入口函数（handleConvClick 等）守卫链原样
   // 保留，非行入口（长按气泡操作等）仍直调原函数、不经防重窗。
 
-  /** 会话/群组行：点按进会话。 */
+  /** 会话行点按：诊断序号只关联本次触摸及其后备 click。 */
   function handleConvRowTouchEnd(conv: ImConvRow, eventValue: Any): void {
-    if (settleRowTouchEnd(eventValue) && !rowClickIntercept()) {
-      handleConvClick(conv);
+    const trace = conversationTapRowId == conv.convId && conversationTapTrace.length > 0
+      ? conversationTapTrace : beginConversationTap(conv.convId);
+    if (trace.length > 0) conversationTapEndedAt = Date.now();
+    const e = eventValue as UniTouchEvent;
+    const point = e.changedTouches != null && e.changedTouches.length > 0 ? e.changedTouches[0] : null;
+    if (rememberVoiceDragEnd(point != null ? point.screenX : -1, point != null ? point.screenY : -1)) {
+      clearRowTouch();
+      recordConversationTap(trace, "touch_end", "pressed=0 reason=voice_drawer_gesture");
+      return;
+    }
+    if (settleRowTouchEnd(eventValue, trace) && !rowClickIntercept(trace)) {
+      handleConvClick(conv, trace);
     }
   }
 
+  function handleConvRowTouchCancel(): void {
+    handleRowTouchCancel();
+    if (conversationTapTrace.length == 0) return;
+    conversationTapEndedAt = Date.now();
+    recordConversationTap(conversationTapTrace, "touch_cancel");
+  }
+
   function handleConvRowClick(conv: ImConvRow): void {
-    if (rowTapGuard.clickFallback()) {
-      handleConvClick(conv);
+    const accepted = rowTapGuard.clickFallback();
+    const trace = conversationTapForClick(conv.convId);
+    recordConversationTap(trace, "click", accepted ? "reason=accepted" : "reason=deduplicated");
+    if (accepted) {
+      handleConvClick(conv, trace);
     }
   }
 
@@ -3745,6 +3854,20 @@
     loadContactNames(true);
   }
 
+  /** 本端编辑个人 Bot 后（my-bots 广播）：会话行 peerName 需重拉 /conversations，
+   *  联系人展示名索引（displayConvName 对单聊优先读备注/联系人名）也需强制重拉
+   *  通讯录。隐藏期两边都记欠账，回页 onShow 消费。 */
+  let personalAgentContactRefreshOwed = false;
+  function handlePersonalAgentUpdated(_payload: any): void {
+    convRevision += 1;
+    scheduleConvRefresh();
+    personalAgentContactRefreshOwed = true;
+    if (messagePageVisible.value && !isAppInBackground()) {
+      personalAgentContactRefreshOwed = false;
+      loadContactNames(true);
+    }
+  }
+
   /**
    * 本端在会话页发送成功（chat-view 的 replaceByClientMsgId 广播，客户端本地事件）：
    * 服务端 MSG_RECV 只发给对端，发送端收不到自己的消息帧——会话行的 lastMsgDigest/
@@ -3769,6 +3892,7 @@
   const onImConvUnread = (payload: any): void => { handleImConvUnread(payload); };
   const onImConvUpdated = (payload: any): void => { handleImConvUpdated(payload); };
   const onImContactUpdated = (payload: any): void => { handleImContactUpdated(payload); };
+  const onPersonalAgentUpdated = (payload: any): void => { handlePersonalAgentUpdated(payload); };
 
   function clearMessageUiResources(): void {
     // #ifdef APP-HARMONY
@@ -3821,6 +3945,7 @@
     eventBus.on(`${EVENT_TYPE.ImConversationUnread}`, onImConvUnread);
     eventBus.on(`${EVENT_TYPE.ImConversationUpdated}`, onImConvUpdated);
     eventBus.on(`${EVENT_TYPE.ImContactUpdated}`, onImContactUpdated);
+    eventBus.on(PERSONAL_AGENT_UPDATED_EVENT, onPersonalAgentUpdated);
   });
 
   // ===== onShow 异常补拉去抖 + 草稿脏标记（问题1）=====
@@ -3914,6 +4039,7 @@
     eventBus.off(`${EVENT_TYPE.ImConversationUnread}`, onImConvUnread);
     eventBus.off(`${EVENT_TYPE.ImConversationUpdated}`, onImConvUpdated);
     eventBus.off(`${EVENT_TYPE.ImContactUpdated}`, onImContactUpdated);
+    eventBus.off(PERSONAL_AGENT_UPDATED_EVENT, onPersonalAgentUpdated);
   });
 
   onHide(() => {
@@ -3952,6 +4078,7 @@
   let localMediaRevision = getLocalMediaCacheRevision();
   onShow(() => {
     syncNativeTabBarState();
+    conversationTapTrace = "";
     messagePageVisible.value = true;
     const currentMediaRevision = getLocalMediaCacheRevision();
     if (localMediaRevision != currentMediaRevision) {
@@ -3981,7 +4108,13 @@
     // 重读目标智能体，顺带预取它的会话。ChatView 常驻在 tab-shell 的双屏 Stage。
     refreshPullEntryAgent();
     // 通讯录整表刷新只成功一次/会话；失败或上次未登录挡下时，随每次回页重试
-    loadContactNames(false);
+    // 编辑 Bot 后回来需绕过「每会话一次」强制重拉（displayConvName 优先读联系人索引）
+    if (personalAgentContactRefreshOwed) {
+      personalAgentContactRefreshOwed = false;
+      loadContactNames(true);
+    } else {
+      loadContactNames(false);
+    }
     // 页面隐藏期间收到 IM 事件时，scheduleConvRefresh/refreshConvImmediately 只会
     // 记下 convRefreshOwed（隐藏页不能改整表），onHide 又会撤掉已武装的 timer。
     // 回到消息 Tab 后必须主动消费这笔欠账，否则角标已更新但会话列表仍停在旧快照。

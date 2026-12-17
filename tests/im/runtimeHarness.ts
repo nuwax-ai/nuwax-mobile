@@ -35,6 +35,8 @@ export const chatOrder = loadUtsClass("pages/message/components/chat-view-model/
 
 export const chatTimelineImports = {
   ...chatOrder,
+  chatDeleteVersion: () => 0,
+  getCachedChatHasMore: () => null,
   ...loadUtsClass("utils/im/rowWindow.uts", "({ ImRowOffsets, ImRowSlots, ImRowWindow })", {}),
   computed: (read: () => unknown) => ({ get value() { return read(); } }),
   ref: (value: unknown) => ({ value }),
@@ -57,7 +59,6 @@ export const chatTimelineImports = {
   },
   chatForegroundPressure: { value: false },
   pictureContentHeight,
-  pauseChatWarmupForHistory: () => {},
   isFileCardAtt: (name: string, _url: string) => name.length > 0,
   // IM sync 水位线（真实实现在 utils/im/imSeqWatermarks.uts，页面合并后推进）
   noteImLocalSeq: () => {},

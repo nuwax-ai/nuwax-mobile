@@ -4,6 +4,7 @@ const ROUTE_RETRY_DELAY_MS = 80;
 
 type ConversationNavigation = {
   begin: (origin: string) => number;
+  beginTraced: (origin: string, interaction: string) => number;
   canContinue: (ticket: number) => boolean;
   open: (ticket: number, url: string) => void;
   resolveFailed: (ticket: number) => void;
@@ -16,37 +17,47 @@ export function createConversationNavigation(source: string, isActive: () => boo
   let pending = 0;
   let startedAt = 0;
   let entry = "";
+  let interaction = "";
   let retryTimer = 0;
   let blockedLogged = false;
 
-  function record(stage: string, origin: string, start: number, attempt: number): void {
+  function record(stage: string, origin: string, start: number, attempt: number, trace: string = "", reason: string = ""): void {
     const elapsed = Math.max(0, Date.now() - start);
     recordDiagnosticMeasurements("conversation_navigation", source,
-      `stage=${stage} entry=${origin} duration_ms=${elapsed} attempt=${attempt}`);
+      `stage=${stage} entry=${origin} duration_ms=${elapsed} attempt=${attempt}` +
+        (trace.length > 0 ? ` interaction=${trace}` : "") + (reason.length > 0 ? ` reason=${reason}` : ""));
   }
 
   function cancel(): void {
-    if (retryTimer != 0) clearTimeout(retryTimer);
+    if (retryTimer != 0) {
+      clearTimeout(retryTimer);
+      if (interaction.length > 0) record("cancelled", entry, startedAt, 2, interaction, "retry_cancelled");
+    }
     retryTimer = 0;
     pending = 0;
+    interaction = "";
   }
 
   function canContinue(ticket: number): boolean {
     return ticket != 0 && ticket == pending && isActive();
   }
 
-  function begin(origin: string): number {
-    if (!isActive()) return 0;
+  function begin(origin: string, trace: string): number {
+    if (!isActive()) {
+      if (trace.length > 0) record("blocked", origin, Date.now(), 0, trace, "source_inactive");
+      return 0;
+    }
     if (pending != 0) {
-      if (!blockedLogged) {
+      if (trace.length > 0 || !blockedLogged) {
         blockedLogged = true;
-        record("blocked", origin, startedAt, 0);
+        record("blocked", origin, startedAt, 0, trace, "navigation_pending");
       }
       return 0;
     }
     pending = ++sequence;
     startedAt = Date.now();
     entry = origin;
+    interaction = trace;
     blockedLogged = false;
     return pending;
   }
@@ -61,23 +72,36 @@ export function createConversationNavigation(source: string, isActive: () => boo
     if (!canContinue(ticket)) return;
     const origin = entry;
     const start = startedAt;
-    record("requested", origin, start, 1);
+    const trace = interaction;
+    record("requested", origin, start, 1, trace);
 
     function attemptNavigation(attempt: number): void {
-      if (!canContinue(ticket)) return;
+      if (!canContinue(ticket)) {
+        if (trace.length > 0) record("cancelled", origin, start, attempt, trace, "source_inactive");
+        return;
+      }
       let settled = false;
       const fail = (error: string): void => {
-        if (settled || !canContinue(ticket)) return;
+        if (settled) return;
+        const locked = error.indexOf("locked") >= 0;
+        const reason = locked ? "route_locked" : "navigate_failed";
+        if (!canContinue(ticket)) {
+          if (trace.length > 0) {
+            settled = true;
+            record("failed", origin, start, attempt, trace, reason);
+          }
+          return;
+        }
         settled = true;
-        if (attempt == 1 && error.indexOf("locked") >= 0) {
-          record("retry", origin, start, attempt);
+        if (attempt == 1 && locked) {
+          record("retry", origin, start, attempt, trace, reason);
           retryTimer = setTimeout((): void => {
             retryTimer = 0;
             attemptNavigation(2);
           }, ROUTE_RETRY_DELAY_MS);
           return;
         }
-        record("failed", origin, start, attempt);
+        record("failed", origin, start, attempt, trace, reason);
         cancel();
       };
 
@@ -88,7 +112,7 @@ export function createConversationNavigation(source: string, isActive: () => boo
             if (settled) return;
             settled = true;
             // The source page may already be hidden when success arrives.
-            record("opened", origin, start, attempt);
+            record("opened", origin, start, attempt, trace);
           },
           fail: (error) => { fail(`${error}`); },
         });
@@ -102,7 +126,8 @@ export function createConversationNavigation(source: string, isActive: () => boo
 
   // UTS/Kotlin 不认对象字面量方法简写，须写成显式属性，否则 begin 会被当成 Number。
   return {
-    begin: (origin: string): number => begin(origin),
+    begin: (origin: string): number => begin(origin, ""),
+    beginTraced: (origin: string, trace: string): number => begin(origin, trace),
     canContinue: (ticket: number): boolean => canContinue(ticket),
     open: (ticket: number, url: string): void => { open(ticket, url); },
     resolveFailed: (ticket: number): void => { resolveFailed(ticket); },

@@ -3,7 +3,7 @@ import { expect, it, vi } from 'vitest';
 import { chatTimelineImports, loadUtsClass } from './runtimeHarness';
 import { applyChatRichText } from '../../pages/message/components/chat-view-model/message-rich-text.uts';
 
-function fixture(cached: unknown[] | null) {
+function fixture(cached: unknown[] | null, cachedHasMore: boolean | null = null) {
   const bottom = vi.fn();
   const history = vi.fn(async () => {});
   let finish: () => void = () => {};
@@ -11,6 +11,7 @@ function fixture(cached: unknown[] | null) {
   const Timeline = loadUtsClass('pages/message/components/chat-view-runtime/chat-timeline.uts', 'ChatTimeline', {
     ...chatTimelineImports,
     getCachedChatRecords: () => cached,
+    getCachedChatHasMore: () => cachedHasMore,
     createListDiagnosticPerformance: () => ({ startData: () => 0, timedDataReady: vi.fn() }),
     setChatNewMsgTipCount: vi.fn(),
   }, 'APP-ANDROID');
@@ -26,7 +27,7 @@ function fixture(cached: unknown[] | null) {
   timeline.silentSyncLatest = sync;
   return {
     initHistory: () => timeline.initHistory(), userTookOver: () => { timeline.entryFollowLatest = false; },
-    bottom, history, finish: () => finish(),
+    bottom, history, finish: () => finish(), timeline,
   };
 }
 it('opens cached chats at the latest message, then follows fresh sync', async () => {
@@ -36,6 +37,12 @@ it('opens cached chats at the latest message, then follows fresh sync', async ()
   expect(f.history).not.toHaveBeenCalled();
   f.finish(); await Promise.resolve();
   expect(f.bottom).toHaveBeenCalledTimes(2);
+});
+it.each([true, false, null])('restores cached pagination metadata: %s', async hasMore => {
+  const f = fixture([{msgId:'cached'}], hasMore);
+  await f.initHistory();
+  expect(f.timeline.hasMore.value).toBe(hasMore ?? true);
+  f.finish();
 });
 it('stops a pending sync jump after the user starts reading history, but still allows an explicit jump', async () => {
   vi.useFakeTimers();
@@ -489,13 +496,11 @@ it("reuses compatible media slots and preserves overlapping messages and playbac
   expect(overlap.every(({ key, message }) => before.get(message.msgId) === key)).toBe(true);
 });
 
-it("pauses hidden warm-up in a long history while visible rows stay complete", () => {
+it("keeps visible rows complete throughout deep history pagination", () => {
   const pressure = { value: false };
-  const signal = vi.fn();
   const Timeline = loadUtsClass("pages/message/components/chat-view-runtime/chat-timeline.uts", "ChatTimeline", {
     ...chatTimelineImports,
     chatForegroundPressure: pressure,
-    pauseChatWarmupForHistory: signal,
     createListDiagnosticPerformance: () => ({ observeWindowFlush: vi.fn() }),
     setTimeout: vi.fn(() => 1),
   }, "APP-ANDROID");
@@ -508,11 +513,10 @@ it("pauses hidden warm-up in a long history while visible rows stay complete", (
   timeline.messages.value = Array.from({ length: 500 }, (_, index) => Object.assign(new ImMsgRow(), {
     msgId: String(index + 1), msgType: "image", imageUrl: "/test-image",
   }));
-  for (let index = 1; index < 500 && signal.mock.calls.length === 0; index += 24) {
+  for (let index = 1; index < 500; index += 24) {
     timeline.putChatAnchorInWindow("msg-" + index);
   }
   expect(timeline.chatRenderProtected.value).toBe(false);
-  expect(signal).toHaveBeenCalledOnce();
   timeline.putChatAnchorInWindow("msg-400");
   const visible = timeline.chatRows.value.entries.filter((entry: { message: ImMsgRow | null }) => entry.message != null);
   expect(visible.some((entry: { message: ImMsgRow }) => entry.message.msgId === "400")).toBe(true);

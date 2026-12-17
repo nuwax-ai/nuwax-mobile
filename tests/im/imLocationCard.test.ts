@@ -15,6 +15,12 @@ describe("位置消息卡片", () => {
       { latitude: 30.5, longitude: 104.1, name: "陆肖" },
     ]);
     expect(parseImAmapLinks("https://ditu.amap.com/ssr/regeo?lon=104.1&lat=30.5")).toHaveLength(1);
+    expect(parseImAmapLinks("https://ditu.amap.com/ssr/regeo?longitude=104.1&latitude=30.5&addr=Chengdu")).toMatchObject([
+      { latitude: 30.5, longitude: 104.1, address: "Chengdu" },
+    ]);
+    expect(parseImAmapLinks("https://uri.amap.com/marker?location=104.1%2C30.5")).toMatchObject([
+      { latitude: 30.5, longitude: 104.1 },
+    ]);
     expect(parseImAmapLinks("https://ditu.amap.com/ssr/regeo?lon=104.1&lat=30.5。" )).toHaveLength(1);
     for (const text of ["请看 https://uri.amap.com/marker?position=104,30", "https://amap.com.evil.test/x?lat=30&lon=104", "https://uri.amap.com/x?position=500,30"]) {
       expect(parseImAmapLinks(text)).toEqual([]);

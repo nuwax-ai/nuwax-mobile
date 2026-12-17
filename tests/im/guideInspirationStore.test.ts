@@ -50,3 +50,31 @@ it("接口失败不写缓存，下次调用可重试", async () => {
   expect(retried.map((c: any) => c.name)).toEqual(["办公"]);
   expect(store.readCachedGuideInspiration()?.length).toBe(1);
 });
+
+it("失效缓存后重新拉取，旧在途回包不覆盖新缓存", async () => {
+  let resolveFirst: (value: any) => void = () => {};
+  const first = new Promise<any>((resolve) => { resolveFirst = resolve; });
+  const api = vi.fn()
+    .mockReturnValueOnce(first)
+    .mockResolvedValueOnce({ code: "0000", data: { records: [{ prompt: "新灵感", categoryName: "办公" }] } });
+  const store = loadStore(api);
+  const stale = store.loadGuideInspiration();
+  expect(store.readCachedGuideInspiration()).toBeNull();
+
+  // 失效后强制预取：立即发新请求并写入新数据
+  store.prefetchGuideInspiration(true);
+  await Promise.resolve();
+  await Promise.resolve();
+  const cached = store.readCachedGuideInspiration();
+  expect(cached?.map((c: any) => c.name)).toEqual(["办公"]);
+  expect(cached?.[0].items[0].prompt).toBe("新灵感");
+  expect(api).toHaveBeenCalledTimes(2);
+
+  // 旧请求晚到：仍返回给自己调用方，但缓存保持新数据且不影响后续命中
+  resolveFirst({ code: "0000", data: { records: [{ prompt: "旧灵感", categoryName: "办公" }] } });
+  await stale;
+  expect(store.readCachedGuideInspiration()?.[0].items[0].prompt).toBe("新灵感");
+  const again = await store.loadGuideInspiration();
+  expect(again[0].items[0].prompt).toBe("新灵感");
+  expect(api).toHaveBeenCalledTimes(2);
+});

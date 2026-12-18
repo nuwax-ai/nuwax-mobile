@@ -14,9 +14,9 @@
   // The three sample tracks run on a shared clock. Position is offset from
   // each fixed demo point in world pixels at zoom 16, independent of panning.
   const members = [
-    ['casual-woman', '#1677ed', 1, 0, 40, 22],
-    ['plaid-shirt-man', '#00966c', 0, 1, 54, 28],
-    ['female-developer', '#ac48dc', 1, 0, 52, 34],
+    ['casual-woman', 1, 0, 40, 22],
+    ['plaid-shirt-man', 0, 1, 54, 28],
+    ['female-developer', 1, 0, 52, 34],
   ];
   const markers = ref(readPoints());
   if (!markers.value.length) return;
@@ -41,10 +41,18 @@
         width.value = root.clientWidth;
         height.value = root.clientHeight;
       });
+      function memberOffset([, , , range, period], z) {
+        const phase = (tick.value % period) / period;
+        return range * (1 - 4 * Math.abs(phase - .5)) * 2 ** (z - 16);
+      }
       function reset() {
         if (!markers.value.length) return;
         [x.value, y.value] = markers.value[0];
         zoom.value = 16;
+      }
+      function locateMe() {
+        reset();
+        x.value += memberOffset(members[0], 16) / (256 * 2 ** 16);
       }
       function onPointsChanged() {
         markers.value = readPoints();
@@ -104,20 +112,24 @@
             top: Math.round(py * size - top) + 'px'
           };
           if (!isDemo()) return h('span', {class:'pin', key:i, style}, h('b', '●'));
-          const [avatar, accent, dx, dy, range, period] = members[i];
-          const phase = (tick.value % period) / period;
-          const offset = range * (1 - 4 * Math.abs(phase - .5)) * 2 ** (z - 16);
+          const [avatar, dx, dy] = members[i];
+          const offset = memberOffset(members[i], z);
           const transform = 'translate3d(' + dx * offset + 'px,' + dy * offset + 'px,0)';
           return h('span', {class:'member', key:avatar, style}, h('div', {
-            class:'motion', style:{transform, '--accent':accent}
+            class:i === 0 ? 'motion me' : 'motion', style:{transform}
           }, h('img', {src:'../../images/bot-avatars/' + avatar + '.jpg', alt:String(i + 1)})));
         });
-        return h('main', { style: {position:'absolute',inset:'0'}, onPointerdown:begin, onPointermove:move,
+        return h('main', { class:isDemo() ? 'sharing' : '', style: {position:'absolute',inset:'0'}, onPointerdown:begin, onPointermove:move,
           onLostpointercapture: () => { drag = null; } }, [
           ...tiles, ...pins,
           h('small', {class:'credit'}, '© 高德地图'),
           failed ? h('div', {class:'warning'}, navigator.language.startsWith('zh') ? '地图加载不完整，请刷新' : 'Map incomplete. Refresh to retry.') : null,
-          h('div', {class:'controls'}, [
+          isDemo() ? h('button', {class:'locate', onClick:locateMe,
+            'aria-label':navigator.language.startsWith('zh') ? '回到我的位置' : 'My location'
+          }, h('svg', {width:21, height:21, viewBox:'0 0 24 24', fill:'none', stroke:'currentColor', 'stroke-width':1.9}, [
+            h('circle', {cx:12, cy:12, r:7.5}), h('circle', {cx:12, cy:12, r:2.5, fill:'currentColor'}),
+            h('path', {d:'M12 1v4M12 19v4M1 12h4M19 12h4'})
+          ])) : h('div', {class:'controls'}, [
             h('button', {disabled:z >= 18, onClick:() => changeZoom(1)}, '+'),
             h('button', {disabled:z <= 4, onClick:() => changeZoom(-1)}, '−'),
             h('button', {onClick:reset}, '◎')

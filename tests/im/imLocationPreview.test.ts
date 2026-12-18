@@ -121,7 +121,7 @@ it("三人共享按秒更新头像，隐藏页面、切回单点和异常输入�
   let render: () => any;
   vm.runInNewContext(script, {
     location,
-    document: page, Date, setInterval, clearInterval,
+    document: page, navigator: { language: "zh-CN" }, Date, setInterval, clearInterval,
     ResizeObserver: class { observe() {} },
     window: { addEventListener: (name: string, fn: () => void) => { if (name === "hashchange") update = fn; } },
     Vue: {
@@ -139,6 +139,10 @@ it("三人共享按秒更新头像，隐藏页面、切回单点和异常输入�
   expect(pins()[0].props.style).toEqual({ left: "190px", top: "260px" });
   const transforms = () => pins().map((pin: any) => pin.children.props.style.transform);
   const first = transforms();
+  // At t=0 the local avatar is 40px west of its anchor. Locate must center
+  // the moving participant, rather than the original sample coordinate.
+  render!().children.find((node: any) => node?.tag === "button").props.onClick();
+  expect(pins()[0].props.style.left).toBe("230px");
   vi.advanceTimersByTime(1000);
   expect(transforms().every((value: string, i: number) => value !== first[i])).toBe(true);
   page.hidden = true;

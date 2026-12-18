@@ -1,0 +1,202 @@
+<template>
+  <view class="page">
+    <view v-if="expanded" class="map">
+      <location-web-map :source="mapUrl" />
+      <view class="top" :style="{ top: buttonTop }">
+        <view class="circle" hover-class="pressed" @click="exitShare" :aria-label="current.owner ? t('Mobile.Location.end') : t('Mobile.Location.leave')">
+          <image class="icon" src="/static/app/im-location/power.svg" />
+        </view>
+        <view class="circle" hover-class="pressed" @click="collapse" :aria-label="t('Mobile.Location.collapse')">
+          <image class="icon" src="/static/app/im-location/collapse.svg" />
+        </view>
+      </view>
+      <text class="status" :style="{ top: labelTop }">{{ sharingLabel }}</text>
+      <view class="audio">
+        <view class="control" :class="{ enabled: mic }" hover-class="pressed" @click="toggleMic" :aria-label="t('Mobile.Location.microphone')">
+          <image class="audio-icon" :src="mic ? '/static/app/im-location/mic.svg' : '/static/app/im-location/muted.svg'" />
+        </view>
+        <view class="control" :class="{ enabled: speaker }" hover-class="pressed" @click="toggleSpeaker" :aria-label="t('Mobile.Location.speaker')">
+          <image class="audio-icon" :src="speaker ? '/static/app/im-location/speaker.svg' : '/static/app/im-location/earpiece.svg'" />
+        </view>
+      </view>
+    </view>
+    <view v-else class="chat">
+      <custom-nav-bar :title="t('Mobile.Location.live')" hasSafetyZone :showBack="true" />
+      <scroll-view class="feed" direction="vertical" :scroll-into-view="lastCard">
+        <text class="note">{{ t('Mobile.Location.simulated') }}</text>
+        <view v-for="room in rooms" :id="'share-' + room.id" :key="room.id" class="message" :class="{ outgoing: room.owner }">
+          <image v-if="!room.owner" class="avatar" src="/static/images/bot-avatars/female-developer.jpg" />
+          <view class="bubble">
+            <text v-if="!room.owner" class="name">{{ t('Mobile.Location.host') }}</text>
+            <chat-location-share-card :room="room" :now="room.endedAt > 0 ? room.endedAt : now" @open="enter" @restart="restart" />
+          </view>
+          <image v-if="room.owner" class="avatar" src="/static/images/bot-avatars/casual-woman.jpg" />
+        </view>
+        <text v-if="!current.owner && current.endedAt == 0" class="simulate" @click="hostEnded">{{ t('Mobile.Location.simulateEnd') }}</text>
+      </scroll-view>
+    </view>
+  </view>
+</template>
+
+<script setup lang="uts">
+import { objectI18nParams } from "@/utils/i18nParams";
+import { computed, ref } from "vue";
+import { onShow, onHide, onUnload, onBackPress } from "@dcloudio/uni-app";
+import { emptyI18nParams, t as translate } from "@/utils/i18n";
+import { ImLocationCard } from "@/utils/im/imLocationCard";
+import { locationMapUrl } from "@/utils/im/imLocationPreview";
+import { LocationShareSession, changeLocationShare, newLocationShare, shareMemberCount } from "@/utils/im/imLocationSharing";
+import { getImSessionStamp, IM_SESSION_CLEARED } from "@/utils/im/imSessionScope";
+import eventBus from "@/utils/eventBus";
+import ChatLocationShareCard from "@/components/im-message-cards/chat-location-share-card.uvue";
+import LocationWebMap from "./location-web-map.uvue";
+
+const stamp = getImSessionStamp();
+const now = ref(Date.now());
+const rooms = ref<LocationShareSession[]>([newLocationShare(1, now.value, false)]);
+const current = computed((): LocationShareSession => rooms.value[rooms.value.length - 1]);
+const expanded = ref(false);
+const mic = ref(true);
+const speaker = ref(false);
+const mapUrl = locationMapUrl(new ImLocationCard(), true);
+const inset = Math.max(46, (uni.getWindowInfo().statusBarHeight ?? 0) + 4);
+const buttonTop = inset.toString() + "px";
+const labelTop = (inset + 52).toString() + "px";
+const lastCard = computed((): string => "share-" + current.value.id.toString());
+const sharingLabel = computed((): string => translate("Mobile.Location.people", objectI18nParams({ count: shareMemberCount(current.value) }), ""));
+let tick = 0;
+let visible = false;
+
+function t(key: string): string {
+  return translate(key, emptyI18nParams(), "");
+}
+
+function toast(key: string): void {
+  uni.showToast({ title: t(key), icon: "none" });
+}
+
+function stopClock(): void {
+  if (tick != 0) clearInterval(tick);
+  tick = 0;
+}
+
+function syncClock(): void {
+  stopClock();
+  now.value = Date.now();
+  if (visible && !expanded.value && current.value.endedAt == 0) {
+    tick = setInterval((): void => { now.value = Date.now(); }, 1000);
+  }
+}
+
+function setMap(open: boolean): void {
+  expanded.value = open;
+  uni.setNavigationBarColor({ frontColor: open ? "#ffffff" : "#000000", backgroundColor: open ? "#10141a" : "#ffffff" });
+  syncClock();
+}
+
+function collapse(): void {
+  setMap(false);
+}
+
+function transition(id: number, action: string): boolean {
+  if (stamp != getImSessionStamp()) return false;
+  const next = changeLocationShare(current.value, id, action, Date.now());
+  if (next == null) return false;
+  // Replacing the list invalidates the current-room computation on Android,
+  // including same-length updates when joining or leaving.
+  const retained = action == "restart" ? rooms.value.length : rooms.value.length - 1;
+  const updated = rooms.value.slice(0, retained);
+  updated.push(next);
+  rooms.value = updated;
+  mic.value = true;
+  speaker.value = false;
+  return true;
+}
+
+function enter(id: number): void {
+  if (expanded.value || current.value.id != id || current.value.endedAt > 0) return;
+  if (!current.value.joined && !transition(id, "join")) return;
+  setMap(true);
+}
+
+function restart(id: number): void {
+  if (current.value.endedAt == 0) {
+    toast("Mobile.Location.alreadyActive");
+    return;
+  }
+  // Any ended message can start a new room. Never change the referenced message.
+  if (id <= current.value.id && transition(current.value.id, "restart")) setMap(true);
+}
+
+function exitShare(): void {
+  const owner = current.value.owner;
+  if (!transition(current.value.id, owner ? "end" : "leave")) return;
+  collapse();
+  toast(owner ? "Mobile.Location.endedToast" : "Mobile.Location.leftToast");
+}
+
+function hostEnded(): void {
+  if (!transition(current.value.id, "hostEnded")) return;
+  syncClock();
+  toast("Mobile.Location.endedToast");
+}
+
+// Only visual feedback in the simulator. No microphone or audio routing APIs.
+function toggleMic(): void {
+  mic.value = !mic.value;
+  toast(mic.value ? "Mobile.Location.micOn" : "Mobile.Location.micOff");
+}
+
+function toggleSpeaker(): void {
+  speaker.value = !speaker.value;
+  toast(speaker.value ? "Mobile.Location.loud" : "Mobile.Location.receiver");
+}
+
+function clearDemo(_data: any): void {
+  stopClock();
+  expanded.value = false;
+  if (visible) uni.navigateBack();
+}
+
+eventBus.on(IM_SESSION_CLEARED, clearDemo);
+onShow((): void => {
+  visible = true;
+  if (stamp != getImSessionStamp()) {
+    clearDemo({} as UTSJSONObject);
+    return;
+  }
+  syncClock();
+});
+onHide((): void => { visible = false; stopClock(); });
+onUnload((): void => {
+  visible = false;
+  stopClock();
+  eventBus.off(IM_SESSION_CLEARED, clearDemo);
+});
+onBackPress((_event: OnBackPressOptions): boolean => {
+  if (!expanded.value) return false;
+  collapse();
+  return true;
+});
+</script>
+
+<style scoped>
+.page, .chat, .map, .feed { flex: 1; }
+.page { background-color: #f6f5fb; }
+.note { color: #797984; font-size: 12px; text-align: center; margin: 22px 8px 8px; }
+.message { flex-direction: row; padding: 12px; align-items: flex-start; }
+.outgoing { justify-content: flex-end; }
+.avatar { height: 36px; width: 36px; border-radius: 12px; }
+.bubble { width: 277px; margin: 0 9px; flex-shrink: 1; }
+.name { font-size: 12px; margin-bottom: 5px; color: #797984; }
+.simulate { color: #5147ff; padding: 16px; text-align: center; font-size: 13px; }
+.top { position: absolute; left: 16px; right: 16px; flex-direction: row; justify-content: space-between; }
+.circle { width: 42px; height: 42px; border-radius: 21px; background-color: rgba(18,22,28,0.46); align-items: center; justify-content: center; }
+.icon { width: 21px; height: 21px; }
+.status { position: absolute; left: 0; right: 0; text-align: center; font-size: 13.5px; font-weight: 600; color: #ffffff; pointer-events: none; }
+.audio { position: absolute; bottom: 92px; width: 138px; left: 50%; margin-left: -69px; flex-direction: row; justify-content: space-between; }
+.control { width: 56px; height: 56px; border-radius: 28px; background-color: rgba(34,38,46,0.66); align-items: center; justify-content: center; box-shadow: 0 3px 12px rgba(0,0,0,0.15); }
+.enabled { background-color: #ffffff; }
+.audio-icon { width: 23px; height: 23px; opacity: 0.72; }
+.pressed { transform: scale(0.95); }
+</style>

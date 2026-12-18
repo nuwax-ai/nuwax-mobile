@@ -547,6 +547,7 @@ export class ChatTimeline {
   // listSettled 已为 true，行为与之前完全一致。
   readonly listSettled = ref<boolean>(false);
 
+  // 进页同步、快捷任务等待回执期间可跟随最新消息，用户触摸会话即停止跟随。
   entryFollowLatest = true;
 
   // ===== 「定位到聊天位置」高亮（引用详情页跳回后背景快速切换） =====
@@ -856,12 +857,13 @@ export class ChatTimeline {
   }
 
   // #ifdef APP
-  /** scroll-into-view 写入后原生滚动仍可能滞后一帧。仅首屏贴底时等两次
+  /** scroll-into-view 写入后原生滚动仍可能滞后一帧。首屏及快捷任务卡片重排时等两次
    *  采样确认末端已在视口内，短会话同样成立。节点不可测时限次放行。 */
-  private confirmEntryBottom(version: number, attempt: number, wasVisible: boolean): void {
+  private confirmChatBottom(version: number, attempt: number, wasVisible: boolean): void {
     this.settleTimer = setTimeout(() => {
       this.settleTimer = 0;
       if (version != this.settleVersion || !this.canSettleEntry()) return;
+      if (this.listSettled.value && !this.entryFollowLatest) return;
       if (this.scrollAnchor.value != "chat-bottom" || attempt >= 7) {
         this.finishSettle();
         return;
@@ -878,7 +880,8 @@ export class ChatTimeline {
           if (!visible && attempt == 2) {
             this.scrollAnchor.value = "";
             nextTick(() => {
-              if (version == this.settleVersion && this.canSettleEntry() && this.scrollAnchor.value == "") {
+              if (version == this.settleVersion && this.canSettleEntry() && this.scrollAnchor.value == "" &&
+                  (!this.listSettled.value || this.entryFollowLatest)) {
                 this.scrollAnchor.value = "chat-bottom";
               }
             });
@@ -889,12 +892,12 @@ export class ChatTimeline {
         this.finishSettle();
         return;
       }
-      this.confirmEntryBottom(version, attempt + 1, visible);
+      this.confirmChatBottom(version, attempt + 1, visible);
     }, 32);
   }
   // #endif
 
-  scrollToAnchorWithSettle(anchorId: string, followEntry: boolean = false): void {
+  scrollToAnchorWithSettle(anchorId: string, followLatest: boolean = false): void {
     this.cancelSettle();
     if (!this.canSettleEntry()) {
       this.deferredAnchor = anchorId;
@@ -903,10 +906,10 @@ export class ChatTimeline {
     this.deferredAnchor = "";
     this.putChatAnchorInWindow(anchorId);
     const version = this.settleVersion;
-    // 静默同步补滚排队后，用户可能已开始翻历史。首屏揭幕前仍需完成定位。
+    // 静默同步或快捷任务补滚排队后，用户可能已开始翻历史。首屏揭幕前仍需完成定位。
     const canSettle = (): boolean => {
       if (!this.canSettleEntry() || version != this.settleVersion) return false;
-      return !followEntry || !this.listSettled.value || this.entryFollowLatest;
+      return !followLatest || !this.listSettled.value || this.entryFollowLatest;
     };
     this.scrollAnchor.value = "";
     nextTick(() => {
@@ -921,8 +924,8 @@ export class ChatTimeline {
             if (!canSettle()) return;
             this.scrollAnchor.value = anchorId;
             // #ifdef APP
-            if (anchorId == "chat-bottom" && !this.listSettled.value && this.messages.value.length > 0) {
-              this.confirmEntryBottom(version, 1, false);
+            if (anchorId == "chat-bottom" && (!this.listSettled.value || followLatest) && this.messages.value.length > 0) {
+              this.confirmChatBottom(version, 1, false);
               return;
             }
             // #endif
@@ -935,11 +938,13 @@ export class ChatTimeline {
     });
   }
 
-  scrollToBottom(followEntry: boolean = false): void {
+  scrollToBottom(followLatest: boolean = false): void {
+    // 回执到达前已改看历史时，不重置阅读范围，也不清除未读提示。
+    if (followLatest && this.listSettled.value && (!this.entryFollowLatest || !this.view.session.isChatActive())) return;
     // 滚底跟进窗口（见 bottomFollowUntilTs）：窗口内的距底余量不算「有消息没看到」
     this.historyGaps.readFrom(0);
     this.bottomFollowUntilTs = Date.now() + 700;
-    this.scrollToAnchorWithSettle("chat-bottom", followEntry);
+    this.scrollToAnchorWithSettle("chat-bottom", followLatest);
   }
 
   /** Stage 下拉真正提交前归位：后台预加载页若误收了 Android 原生触摸，必须在揭幕前

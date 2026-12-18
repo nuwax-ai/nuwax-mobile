@@ -94,6 +94,40 @@ function entryLayout(platform: string, bottomTop: () => number | null, session: 
   return timeline;
 }
 
+it('快捷任务卡在已显示的聊天里展开后重新贴底，用户改看历史后不再跟随回执', async () => {
+  vi.useFakeTimers();
+  try {
+    let top = 800;
+    const timeline = entryLayout('APP-ANDROID', () => top, { convId: { value: 'im' } });
+    timeline.listSettled.value = true;
+    const writes: string[] = [];
+    let anchor = '';
+    Object.defineProperty(timeline.scrollAnchor, 'value', {
+      get: () => anchor,
+      set: (value: string) => { anchor = value; if (value) writes.push(value); },
+    });
+    timeline.scrollToBottom(true);
+    await vi.advanceTimersByTimeAsync(160);
+    expect(writes).toHaveLength(2);
+    await vi.advanceTimersByTimeAsync(64);
+    expect(writes).toEqual(['chat-bottom', 'chat-bottom', 'chat-bottom']);
+    top = 698;
+    await vi.advanceTimersByTimeAsync(70);
+    expect(timeline.scheduleJumpLatestCheck).toHaveBeenCalledOnce();
+    timeline.entryFollowLatest = false;
+    timeline.messages.value[0].seq = 100;
+    timeline.historyGaps.trackPage([{ seq: 23, convId: 'im' }]);
+    timeline.historyGaps.readFrom(23);
+    expect(timeline.historyGaps.readBoundary.value).toBe(23);
+    timeline.scrollToBottom(true);
+    await vi.advanceTimersByTimeAsync(400);
+    expect(timeline.historyGaps.readBoundary.value).toBe(23);
+    expect(writes).toHaveLength(3);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 it('settles a hidden stage preload chat so pulling down does not reveal a blank page', async () => {
   vi.useFakeTimers();
   try {

@@ -100,7 +100,7 @@ describe("composer send", () => {
     h.delivery.handleSend();
 
     expect(h.composer.panelMode.value).toBe("");
-    expect(h.delivery.sendWithRow).toHaveBeenCalledWith(expect.objectContaining({ bodyText: link }));
+    expect(h.delivery.sendWithRow).toHaveBeenCalledWith(expect.objectContaining({ bodyText: link }), false);
   });
 });
 

@@ -78,8 +78,11 @@ it("加号任务复用引导浮层，提示词只发给独立任务，收到有�
   const h = harness();
   expect(h.composer.guidePromptVisible.value).toBe(true);
   expect(h.composer.guidePromptBizType.value).toBe("Task");
+  h.view.timeline.entryFollowLatest = false;
   h.composer.handleGuidePromptSelected("每周汇总本周工作");
   h.composer.handleGuidePromptSelected("重复点击");
+  expect(h.view.timeline.entryFollowLatest).toBe(true);
+  expect(h.view.timeline.scrollToBottom).toHaveBeenCalledExactlyOnceWith(true);
   await vi.waitFor(() => expect(h.service).toHaveBeenCalledOnce());
   expect(h.create).toHaveBeenCalledExactlyOnceWith({ agentId: 1596, devMode: false });
   expect(h.service.mock.calls[0][0]).toMatchObject({ conversationId: 902, message: "每周汇总本周工作", attachments: [] });
@@ -90,6 +93,7 @@ it("加号任务复用引导浮层，提示词只发给独立任务，收到有�
   await vi.waitFor(() => expect(h.send).toHaveBeenCalledOnce());
   const url = "https://test.example.com/home/chat/902/1596";
   expect(h.send).toHaveBeenCalledWith("original", url, "key", null, false, "");
+  expect(h.view.timeline.scrollToBottom.mock.calls).toEqual([[true], [true], [true]]);
   expect(h.journal).toHaveBeenCalledOnce();
   expect(h.failed).not.toHaveBeenCalled();
   expect(h.update).toHaveBeenCalledExactlyOnceWith(902, "每周汇总本周工作");

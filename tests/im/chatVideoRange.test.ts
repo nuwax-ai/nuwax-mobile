@@ -13,6 +13,7 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("reuses playback ranges and p
   const dir = fs.mkdtempSync(join(tmpdir(), "im-video-range-"));
   const video = Buffer.alloc(48000);
   for (let i = 0; i < video.length; i++) video[i] = (i * 7 + 11) % 251;
+  const large = Buffer.alloc(3 * 1024 * 1024, 41);
   const secondVideo = Buffer.from(video).reverse();
   const requested: Array<[number, number]> = [];
   let secondRequests = 0;
@@ -23,10 +24,10 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("reuses playback ranges and p
     const range = req.headers.range?.match(/^bytes=(\d+)-(\d+)$/);
     if (!range) { res.writeHead(400).end(); return; }
     const start = Number(range[1]), end = Number(range[2]);
-    const source = req.url === "/movie2" ? secondVideo : video;
+    const source = req.url === "/large" ? large : req.url === "/movie2" ? secondVideo : video;
     if (source === video) requested.push([start, end]);
-    else secondRequests++;
-    res.writeHead(206, { "Content-Range": `bytes ${start}-${end}/${video.length}` }).end(source.subarray(start, end + 1));
+    else if (source === secondVideo) secondRequests++;
+    res.writeHead(206, { "Content-Range": `bytes ${start}-${end}/${source.length}` }).end(source.subarray(start, end + 1));
   });
   await new Promise<void>(done => origin.listen(0, "127.0.0.1", done));
   const port = (origin.address() as { port: number }).port;
@@ -106,12 +107,18 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("reuses playback ranges and p
   async function read(url: string, start: number, end: number, expected = video) {
     const res = await fetch(url, { headers: { Range: `bytes=${start}-${end}` } });
     expect(res.status).toBe(206);
-    expect(res.headers.get("Content-Range")).toBe(`bytes ${start}-${end}/${video.length}`);
+    expect(res.headers.get("Content-Range")).toBe(`bytes ${start}-${end}/${expected.length}`);
     expect(Buffer.from(await res.arrayBuffer()).equals(expected.subarray(start, end + 1))).toBe(true);
   }
   const secondKey = "/api/f/s3/movie2.mp4";
   let session = open();
   try {
+    // Byte zero is a separate probe. This keyframe needs both 512 KiB blocks.
+    const largeCover = await session.server.directCoverAddress(host + "/large");
+    await read(largeCover, 430322, 684856, large);
+    const beyond = await fetch(largeCover, { headers: { Range: "bytes=1048577-1048578" } });
+    await expect(beyond.arrayBuffer()).rejects.toThrow();
+    session.server.releaseCover(largeCover);
     const external = await session.server.directCoverAddress(host + "/signed");
     await read(external, 0, 64);
     const fetched = requested.slice();

@@ -44,6 +44,7 @@ export async function resolveVideoCoverSource(url: string, conversation: string,
 export async function loadVideoCover(
   url: string, conversation: string, server: ChatVideoRangeServer, active: () => boolean,
   temporaryFiles: Set<string>, localSource: string, poster: string, knownDuration: number,
+  onLoading: (loading: boolean) => void,
 ): Promise<ChatVideoCover | null> {
   const stamp = getImSessionStamp();
   const current = (): boolean => active() && stamp == getImSessionStamp();
@@ -51,10 +52,29 @@ export async function loadVideoCover(
   let source = "";
   let duration = Number.isFinite(knownDuration) && knownDuration > 0 ? knownDuration : 0;
   let extracted = false;
+  // 只延迟提示，取帧和用户点播各自立即开始。
+  let shown = false;
+  const delay = setTimeout((): void => {
+    if (current()) {
+      shown = true;
+      onLoading(true);
+    }
+  }, 2000);
   const extract = (input: string, metadataOnly: boolean): Promise<string> => {
     return new Promise<string>((resolve) => {
       extracted = true;
+      // 原生解码若未回调也要放行后面的封面。超时后的临时图片由回调回收。
+      let expired = false;
+      const timeout = setTimeout((): void => {
+        expired = true;
+        resolve("");
+      }, 12000);
       buildVideoCover(input, (path: string, seconds: number): void => {
+        if (expired) {
+          if (path.length > 0) deleteVideoCover(path);
+          return;
+        }
+        clearTimeout(timeout);
         if (seconds > 0 && Number.isFinite(seconds)) duration = seconds;
         resolve(path);
       }, metadataOnly);
@@ -87,7 +107,11 @@ export async function loadVideoCover(
       // #endif
       return temporary;
     }, videoCoverCacheVariant());
-    if (result.length == 0 || !current()) return null;
+    if (!current()) return null;
+    if (result.length == 0) {
+      if (duration <= 0) return null;
+      return { path: "", aspect: 0, duration: duration } as ChatVideoCover;
+    }
     const cachedAspect = peekLocalVideoAspect(url, conversation, result);
     const aspect = cachedAspect > 0 ? cachedAspect : await readVideoCoverAspect(result);
     if (duration == 0) duration = peekLocalVideoDuration(url, conversation, result);
@@ -107,6 +131,8 @@ export async function loadVideoCover(
   } catch (_error) {
     return null;
   } finally {
+    clearTimeout(delay);
+    if (shown) onLoading(false);
     if (temporary.length > 0) deleteVideoCover(temporary);
     if (source.length > 0) server.releaseCover(source);
   }

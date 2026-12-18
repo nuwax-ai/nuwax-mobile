@@ -267,9 +267,10 @@ describe.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("video cache on %s", (p
   it("plays a just-sent video before its index or cover is ready and falls back on the same tap", async () => {
     const s = setup(platform);
     const path = "/tmp/sent.mp4";
-    Object.assign(s.row, { local: true, videoLocalSource: path, videoPlayUrl: "", videoCoverUrl: "" });
+    Object.assign(s.row, { local: true, videoLocalSource: path, videoPlayUrl: "", videoCoverUrl: "", videoCoverLoading: true });
     s.media.view.timeline.chatRowIndices.clear();
     s.media.handleVideoMsgTap(s.row);
+    expect(s.row.videoCoverLoading).toBe(false);
     await vi.waitFor(() => expect(s.play).toHaveBeenCalledOnce());
     expect(s.row.videoPlayUrl).toBe(path);
     expect(s.lookup).not.toHaveBeenCalled();
@@ -346,4 +347,34 @@ describe.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("video cache on %s", (p
     expect(s.address).not.toHaveBeenCalled();
     expect(s.downloadFile).not.toHaveBeenCalled();
   });
+});
+
+it("delays cover feedback, keeps metadata on frame failure and discards timed-out frames", async () => {
+  vi.useFakeTimers();
+  const loading = vi.fn();
+  const remove = vi.fn();
+  let finish!: (path: string, seconds: number) => void;
+  const { loadVideoCover } = loadVideoCovers({
+    getImSessionStamp: () => "session", deleteVideoCover: remove,
+    resolveLocalMediaFile: (_url: string, _kind: string, _conv: string, fetch: () => Promise<string>) => fetch(),
+    buildVideoCover: (_source: string, callback: typeof finish) => { finish = callback; },
+  }, "APP-ANDROID");
+  const start = () => loadVideoCover("/local/video", "group", {}, () => true, new Set(), "/local/video", "", 0, loading);
+  try {
+    const quick = start();
+    await vi.advanceTimersByTimeAsync(1999);
+    finish("", 15);
+    expect((await quick).duration).toBe(15);
+    expect(loading).not.toHaveBeenCalled();
+    const stuck = start();
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(loading).toHaveBeenLastCalledWith(true);
+    await vi.advanceTimersByTimeAsync(10000);
+    expect(await stuck).toBeNull();
+    expect(loading).toHaveBeenLastCalledWith(false);
+    finish("/tmp/late.jpg", 15);
+    expect(remove).toHaveBeenCalledWith("/tmp/late.jpg");
+  } finally {
+    vi.useRealTimers();
+  }
 });

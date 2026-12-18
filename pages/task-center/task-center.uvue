@@ -14,7 +14,7 @@
         </text>
         <view v-if="tab == 1" class="tasks-tab-line" />
       </view>
-      <view v-if="tab == 1" class="tasks-add" @click="openCreate">
+      <view v-if="tab == 1 && sourceConvId.length == 0" class="tasks-add" @click="openCreate">
         <text class="tasks-add-icon">＋</text>
       </view>
     </view>
@@ -302,6 +302,9 @@ import { onLoad, onShow, onHide } from "@dcloudio/uni-app";
 import { t as translateFn, emptyI18nParams, toI18nParams } from "@/utils/i18n";
 import { apiSpaceList } from "@/servers/space";
 import { apiTenantConfig } from "@/servers/account";
+import { apiImConvDetail } from "@/servers/im";
+import { chatTaskScope, readChatPeerAgentId } from "@/utils/taskCenterEntry";
+import { readCachedTenantConfig, readDefaultIMAgentId } from "@/utils/tenantAgentConfig";
 import { chooseTaskAction, taskActionLabels, TASK_CONVERSATION_CHANGED } from "@/utils/taskConversationActions";
 import eventBus from "@/utils/eventBus";
 import pinIcon from "@/static/icons/pin.svg";
@@ -354,6 +357,7 @@ let loadedChatCount = 0;
 const personalSpace = ref<any | null>(null);
 const defaultAgentId = ref<number>(0);
 const scopedAgentId = ref<number>(0);
+const sourceConvId = ref<string>("");
 const editorPopup = ref<ComponentPublicInstance | null>(null);
 const openingRule = ref<boolean>(false);
 const menuRuleId = ref<string>("");
@@ -616,6 +620,7 @@ async function loadRuns(append: boolean, epoch: number = pageEpoch): Promise<boo
         const logs = data != null ? objectRows(data["records"]) : ([] as UTSJSONObject[]);
         for (let i = 0; i < logs.length; i++) {
           const run = logToRun(logs[i]);
+          if (scopedAgentId.value > 0 && run.agentId != scopedAgentId.value) continue;
           if (run.logId.length > 0 && !seen.has(run.key)) {
             out.push(run);
             seen.add(run.key);
@@ -667,12 +672,42 @@ async function loadRuns(append: boolean, epoch: number = pageEpoch): Promise<boo
   // #endif
   return true;
 }
+// 智能体会话的路由可能早于 IM 详情返回。未确定范围前不请求个人列表，也不开放新建。
+async function resolveTaskScope(epoch: number): Promise<boolean> {
+  const convId = sourceConvId.value;
+  if (!/^[0-9]+$/.test(convId)) return false;
+  try {
+    const res = await apiImConvDetail(convId, "", true);
+    if (epoch != pageEpoch || apiResCode(res) != SUCCESS_CODE) return false;
+    const data = apiResData<any>(res) as UTSJSONObject | null;
+    if (data == null || read(data, "convId") != convId || numberOf(data["convType"]) != 1) return false;
+    const config = readCachedTenantConfig();
+    const scope = chatTaskScope(read(data, "peerTag"), readChatPeerAgentId(data),
+      readDefaultIMAgentId(config), numberOf(read(config, "defaultAgentId")));
+    if (scope < 0) return false;
+    scopedAgentId.value = scope;
+    sourceConvId.value = "";
+    return true;
+  } catch (_error) {
+    return false;
+  }
+}
 async function reload(): Promise<void> {
   if (loading.value) return;
   loading.value = true;
   runsFailed.value = false;
   rulesFailed.value = false;
   const epoch = pageEpoch;
+  if (sourceConvId.value.length > 0) {
+    const resolved = await resolveTaskScope(epoch);
+    if (epoch != pageEpoch) return;
+    if (!resolved) {
+      runsFailed.value = true;
+      rulesFailed.value = true;
+      loading.value = false;
+      return;
+    }
+  }
   try {
     const context = await loadContext(epoch);
     if (epoch != pageEpoch) return;
@@ -1083,7 +1118,11 @@ onUnmounted((): void => { eventBus.off(TASK_CONVERSATION_CHANGED, onTaskChanged)
 onLoad((options: any): void => {
   eventBus.on(TASK_CONVERSATION_CHANGED, onTaskChanged);
   tab.value = 0;
-  if (options != null) scopedAgentId.value = numberOf((options as UTSJSONObject)["agentId"]);
+  if (options != null) {
+    const query = options as UTSJSONObject;
+    scopedAgentId.value = numberOf(query["agentId"]);
+    sourceConvId.value = read(query, "sourceConvId");
+  }
 });
 onShow((): void => {
   pageEpoch++;

@@ -8,8 +8,10 @@ import { SUCCESS_CODE } from "@/constants/codes.constants";
 import { apiImSendMediaMsg, apiImSendRichTextMsg, apiImSendTextMsg } from "@/servers/im";
 import type { RequestResponse } from "@/types/interfaces/request";
 import { chatMuteRejectText } from "@/utils/im/chatMuteState";
+import { chatTodoComposeOn } from "@/utils/chatTodoCompose";
 import { apiResCode, apiResData, apiResMessage } from "@/utils/apiResponse";
 import { ChatStagedMedia as StagedImage, stagedMediaName, stagedMediaMime } from "@/utils/im/chatStagedMedia";
+import { imMessageBizType } from "@/utils/im/imCreationEntries";
 import { classifyKind } from "@/utils/imChatAttachments";
 import { generateUUID } from "@/utils/common";
 import { grantRepoDocAccessAfterSend } from "@/utils/repoDocGrant";
@@ -91,6 +93,14 @@ export class ChatDelivery {
     );
   }
 
+  /** 当前输入框所属创建入口对应的组件 bizType（普通消息为空串）。 */
+  private composerBizType(): string {
+    const kindBizType = imMessageBizType(this.view.composer.quickCreateKind.value);
+    if (kindBizType.length > 0) return kindBizType;
+    // 群待办从待办页带回输入框的快捷输入（输入框左侧亮「待办」角标）同属 Todo 组件。
+    return chatTodoComposeOn.value ? imMessageBizType("todo") : "";
+  }
+
   /** 发送核心：占位行 → 置发送中 → 落库确认后原位替换（幂等键复用支持失败重试）。 */
   async sendWithRow(row: ImMsgRow, quickTask: boolean = false): Promise<void> {
     row.status = 0;
@@ -102,6 +112,7 @@ export class ChatDelivery {
         row.mentionIds.length > 0 ? row.mentionIds : null,
         row.mentionAll,
         row.replyId.length > 0 ? row.replyId : "",
+        row.bizType,
       );
       if (!this.view.session.isChatCurrent()) return;
       if (apiResCode(res) == SUCCESS_CODE) {
@@ -219,6 +230,8 @@ export class ChatDelivery {
         mediaMime,
         row.clientMsgId,
         row.replyId.length > 0 ? row.replyId : "",
+        -1,
+        row.bizType,
       );
       if (!this.view.session.isImSessionCurrent()) {
         this.chatOutbox.endMediaSend(row.clientMsgId);
@@ -374,6 +387,7 @@ export class ChatDelivery {
         row.mentionIds.length > 0 ? row.mentionIds : null,
         row.mentionAll,
         row.replyId.length > 0 ? row.replyId : "",
+        row.bizType,
       );
       if (!this.view.session.isImSessionCurrent()) {
         this.chatOutbox.endMediaSend(row.clientMsgId);
@@ -514,6 +528,7 @@ export class ChatDelivery {
         row.clientMsgId,
         row.replyId.length > 0 ? row.replyId : "",
         durationSec,
+        row.bizType,
       );
       if (!this.view.session.isChatCurrent()) return;
       if (apiResCode(res) == SUCCESS_CODE) {
@@ -559,7 +574,7 @@ export class ChatDelivery {
    * H5 文件入口传 false，上传后按返回 mime 判定最终类型。
    * 发送按入队顺序串行（mediaSendChain，见其头注）。
    */
-  queueMediaRow(localPath: string, displayName: string, isImage: boolean, isVideo: boolean = false, poster: string = ""): void {
+  queueMediaRow(localPath: string, displayName: string, isImage: boolean, isVideo: boolean = false, poster: string = "", bizType: string = ""): void {
     if (this.view.session.convId.value.length == 0 || localPath.length == 0) {
       return;
     }
@@ -569,6 +584,7 @@ export class ChatDelivery {
     row.clientMsgId = clientMsgId;
     row.local = true;
     row.localPath = localPath;
+    row.bizType = bizType;
     row.sendTime = Date.now();
     row.status = 0;
     row.anchorSeq = this.view.timeline.maxSeq();
@@ -614,7 +630,7 @@ export class ChatDelivery {
    * 都会被降级成文件卡片（只剩文件名 + 未下载文案）；无文案的多选视频不走这里，
    * 由 dispatchStagedSend 逐条拆成独立视频消息。
    */
-  private sendStagedRichTextWithRow(text: string, media: StagedImage[]): void {
+  private sendStagedRichTextWithRow(text: string, media: StagedImage[], bizType: string = ""): void {
     const richBody = this.view.composer.applyActiveMarks(text);
     this.view.composer.inputText.value = "";
     const clientMsgId = generateUUID();
@@ -623,6 +639,7 @@ export class ChatDelivery {
     row.clientMsgId = clientMsgId;
     row.local = true;
     row.msgType = "rich_text";
+    row.bizType = bizType;
     row.bodyText = richBody;
     const scan = this.view.composer.scanMentions(richBody);
     row.mentionIds = scan.ids;
@@ -675,11 +692,12 @@ export class ChatDelivery {
       return false;
     }
     const media = this.view.attachments.stagedImages.value;
+    const bizType = this.composerBizType();
     this.view.attachments.stagedImages.value = [];
     if (text.length == 0 && media.length == 1) {
       // 单附件走既有媒体队列，保留图片/视频类型；清掉残留的纯空白输入。
       this.view.composer.inputText.value = "";
-      this.queueMediaRow(media[0].localPath, stagedMediaName(media[0]), media[0].kind == "image", media[0].kind == "video", media[0].poster);
+      this.queueMediaRow(media[0].localPath, stagedMediaName(media[0]), media[0].kind == "image", media[0].kind == "video", media[0].poster, bizType);
       return true;
     }
     if (text.length == 0) {
@@ -694,20 +712,20 @@ export class ChatDelivery {
         const item = media[i];
         if (item.kind == "video") {
           if (images.length == 1) {
-            this.queueMediaRow(images[0].localPath, stagedMediaName(images[0]), true, false);
+            this.queueMediaRow(images[0].localPath, stagedMediaName(images[0]), true, false, "", bizType);
           } else if (images.length > 1) {
-            this.sendStagedRichTextWithRow("", images);
+            this.sendStagedRichTextWithRow("", images, bizType);
           }
           images = [] as StagedImage[];
-          this.queueMediaRow(item.localPath, stagedMediaName(item), false, true, item.poster);
+          this.queueMediaRow(item.localPath, stagedMediaName(item), false, true, item.poster, bizType);
         } else {
           images.push(item);
         }
       }
       if (images.length == 1) {
-        this.queueMediaRow(images[0].localPath, stagedMediaName(images[0]), true, false);
+        this.queueMediaRow(images[0].localPath, stagedMediaName(images[0]), true, false, "", bizType);
       } else if (images.length > 1) {
-        this.sendStagedRichTextWithRow("", images);
+        this.sendStagedRichTextWithRow("", images, bizType);
       }
       return true;
     }
@@ -727,9 +745,9 @@ export class ChatDelivery {
       }
       richMedia.push(media[i]);
     }
-    this.sendStagedRichTextWithRow(text, richMedia);
+    this.sendStagedRichTextWithRow(text, richMedia, bizType);
     for (let i = 0; i < extraVideos.length; i++) {
-      this.queueMediaRow(extraVideos[i].localPath, stagedMediaName(extraVideos[i]), false, true, extraVideos[i].poster);
+      this.queueMediaRow(extraVideos[i].localPath, stagedMediaName(extraVideos[i]), false, true, extraVideos[i].poster, bizType);
     }
     return true;
   }
@@ -738,13 +756,14 @@ export class ChatDelivery {
   private readonly LONG_TEXT_AS_FILE_THRESHOLD = 2000;
 
   /** 快捷任务链接独立成行，不带走聊天草稿、格式、提及、回复或附件。 */
-  private queueTextRow(body: string, fromComposer: boolean): void {
+  private queueTextRow(body: string, fromComposer: boolean, bizType: string = ""): void {
     const clientMsgId = generateUUID();
     const row = new ImMsgRow();
     row.msgId = `local-${clientMsgId}`;
     row.clientMsgId = clientMsgId;
     row.local = true;
     row.bodyText = body;
+    row.bizType = bizType;
     if (fromComposer) {
       const scan = this.view.composer.scanMentions(body);
       row.mentionIds = scan.ids;
@@ -763,13 +782,14 @@ export class ChatDelivery {
   }
 
   sendTaskLink(url: string): void {
-    this.queueTextRow(url, false);
+    this.queueTextRow(url, false, imMessageBizType("task"));
   }
 
   private sendPlainTextNow(text: string): void {
     const body = this.view.composer.applyActiveMarks(text);
+    const bizType = this.composerBizType();
     this.view.composer.inputText.value = "";
-    this.queueTextRow(body, true);
+    this.queueTextRow(body, true, bizType);
   }
 
   private fallbackLongTextToPlain(text: string): void {
@@ -828,8 +848,9 @@ export class ChatDelivery {
         // 写成 "utf8" Android 运行时写盘失败 → 回落纯文本发送
         encoding: "utf-8",
         success: (_res): void => {
+          const bizType = this.composerBizType();
           this.view.composer.inputText.value = "";
-          this.queueMediaRow(filePath, this.longTextFileName(text), false);
+          this.queueMediaRow(filePath, this.longTextFileName(text), false, false, "", bizType);
         },
         fail: (err): void => {
           const errMsg = err != null ? `${err.errMsg ?? ""}` : "";

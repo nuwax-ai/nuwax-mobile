@@ -3,6 +3,8 @@ import { ImMsgAtt, ImMsgRow as Row } from "../../pages/message/components/chat-v
 import { failedPayloadToRow, failedRowToPayload } from "../../pages/message/components/chat-view-model/outbox.uts";
 import { ChatStagedMedia, readStagedMedia, serializeStagedMedia, stagedMediaMime, stagedMediaName } from "../../utils/im/chatStagedMedia.uts";
 import { classifyKind, extOf, urlExtOf } from "../../utils/imChatAttachments.uts";
+import { findImCreationEntry, imMessageBizType } from "@/utils/im/imCreationEntries.uts";
+import { buildImQuickCreateDraft, ImQuickCreateRange } from "@/utils/im/imQuickCreate.uts";
 import { loadUtsClass } from "./runtimeHarness";
 
 function media(path: string, kind = "image") {
@@ -55,6 +57,7 @@ function chatHarness() {
     grantRepoDocAccessAfterSend: vi.fn(),
   };
   const shared = { ref, uni, StagedImage: ChatStagedMedia, generateUUID: () => String(++id), t: (key: string) => key };
+  const todoComposeOn = ref(false);
   const Attachments = loadUtsClass(
     "pages/message/components/chat-view-runtime/chat-attachments.uts", "ChatAttachments",
     { ...shared, tCount: shared.t, computed: (read: () => unknown) => ({ get value() { return read(); } }) },
@@ -64,6 +67,7 @@ function chatHarness() {
     "pages/message/components/chat-view-runtime/chat-delivery.uts", "ChatDelivery",
     {
       ...shared, ...api, ImMsgRow: Row, ImMsgAtt, classifyKind, extOf, urlExtOf, stagedMediaName, stagedMediaMime,
+      imMessageBizType, chatTodoComposeOn: todoComposeOn,
       SUCCESS_CODE: "0", apiResCode: (res: { code: string }) => res.code,
       apiResData: () => null, apiResMessage: () => "",
       buildConfirmedRow: (_data: unknown, row: Row) => ({ ...row, msgId: "confirmed", videoCoverUrl: "", outgoingMedia: [], status: 1 }),
@@ -87,7 +91,7 @@ function chatHarness() {
   delivery.queueMediaRow = vi.fn(delivery.queueMediaRow.bind(delivery));
   delivery.localFileReadable = vi.fn(() => true);
   delivery.sendWithRow = vi.fn();
-  return { attachments, delivery, composer: view.composer, messages, uni, media, session, ...api };
+  return { attachments, delivery, composer: view.composer, messages, uni, media, session, todoComposeOn, ...api };
 }
 
 describe("composer send", () => {
@@ -100,7 +104,29 @@ describe("composer send", () => {
     h.delivery.handleSend();
 
     expect(h.composer.panelMode.value).toBe("");
-    expect(h.delivery.sendWithRow).toHaveBeenCalledWith(expect.objectContaining({ bodyText: link }), false);
+    expect(h.delivery.sendWithRow).toHaveBeenCalledWith(expect.objectContaining({ bodyText: link, bizType: "" }), false);
+  });
+
+  it("labels creation-entry messages with component bizType and keeps it for retries", () => {
+    const h = chatHarness();
+    h.composer.quickCreateKind.value = "schedule";
+    h.composer.inputText.value = "明天下午开会";
+    h.delivery.handleSend();
+    expect(h.delivery.sendWithRow).toHaveBeenCalledWith(
+      expect.objectContaining({ bodyText: "明天下午开会", bizType: "Calendar" }), false,
+    );
+    const row = h.delivery.sendWithRow.mock.calls[0][0] as Row;
+    expect(failedPayloadToRow(failedRowToPayload(row), [])?.bizType).toBe("Calendar");
+  });
+
+  it("labels group todo quick compose as Todo", () => {
+    const h = chatHarness();
+    h.todoComposeOn.value = true;
+    h.composer.inputText.value = "@女娲 新建待办：";
+    h.delivery.handleSend();
+    expect(h.delivery.sendWithRow).toHaveBeenCalledWith(
+      expect.objectContaining({ bodyText: "@女娲 新建待办：", bizType: "Todo" }), false,
+    );
   });
 });
 
@@ -139,6 +165,15 @@ describe("media send lifecycle", () => {
     expect(h.apiImSendMediaMsg).toHaveBeenCalledOnce();
     expect((h.delivery as any).chatOutbox.lastPublishMediaSettlement).toBe(true);
   });
+
+  it("carries component bizType on a staged rich_text send", async () => {
+    const h = chatHarness();
+    h.composer.quickCreateKind.value = "vote";
+    h.attachments.stagedImages.value = [media("/tmp/a.jpg", "image")];
+    expect(h.delivery.dispatchStagedSend("发起投票")).toBe(true);
+    await h.delivery.mediaSendChain;
+    expect(h.apiImSendRichTextMsg.mock.calls[0][7]).toBe("Vote");
+  });
 });
 
 describe("album video staging", () => {
@@ -162,20 +197,61 @@ describe("album video staging", () => {
 
 describe("media drafts", () => {
   function drafts(storage: Map<string, unknown>) {
-    return loadUtsClass("utils/im/chatDrafts.uts", "({getChatDraftMedia,getChatDraftImages,setChatDraft,chatDraftHasContent,isChatTaskDraft})", {
+    return loadUtsClass("utils/im/chatDrafts.uts", "({getChatDraft,getChatDraftMedia,getChatDraftImages,getChatDraftQuickCreateKind,getChatDraftRevision,setChatDraft,chatDraftHasContent,CHAT_DRAFTS_CHANGED})", {
       ChatStagedMedia, readStagedMedia, serializeStagedMedia, UTSJSONObject: class {},
       getAuthSessionIdentity: () => "|",
       uni: { getStorageSync: (key: string) => storage.get(key) ?? "", setStorageSync: (key: string, value: unknown) => storage.set(key, value) },
     });
   }
-  it("重进会话恢复任务草稿，移除标签后相同文字按普通草稿保存", () => {
+  it("restores the vote label and text in a new composer and keeps the text after label removal", async () => {
     const storage = new Map<string, unknown>();
-    drafts(storage).setChatDraft("task", "汇总", [], [], true);
-    const restored = drafts(storage);
-    expect(restored.isChatTaskDraft("task")).toBe(true);
-    expect(restored.isChatTaskDraft("other")).toBe(false);
-    restored.setChatDraft("task", "汇总");
-    expect(drafts(storage).isChatTaskDraft("task")).toBe(false);
+    const focus = vi.fn();
+    function composerFor(convId: string) {
+      const Composer = loadUtsClass("pages/message/components/chat-view-runtime/chat-composer.uts", "ChatComposer", {
+        ...drafts(storage),
+        ref: (value: unknown) => ({ value }),
+        computed: (read: () => unknown) => ({ get value() { return read(); } }),
+        nextTick: (callback: () => void) => callback(),
+        buildImQuickCreateDraft, ImQuickCreateRange, findImCreationEntry,
+        readCachedTenantConfig: () => null,
+        readDefaultIMAgentId: () => 0,
+        readDefaultIMAgentUserId: () => "",
+        chatTodoComposeOn: { value: false },
+        uni: { $emit: vi.fn() },
+        t: (key: string) => key,
+      }, "H5");
+      const composer = new Composer({
+        session: {
+          convId: { value: convId }, convType: { value: 1 }, isGroupLike: { value: false },
+          convDisbanded: { value: false }, isChatActive: () => true,
+        },
+        attachments: { stagedImages: { value: [] } },
+        keyboard: { focusChatInput: focus },
+      });
+      composer.setPanel = vi.fn();
+      composer.syncComposerFromDraft();
+      return composer;
+    }
+    const original = composerFor("vote-conversation");
+    original.panelMode.value = "plus";
+    await original.applyImQuickCreate("vote", "发起周会时间投票", true);
+    original.flushChatDraft();
+
+    const reopened = composerFor("vote-conversation");
+    expect(reopened.quickCreateLabel.value).toBe("Mobile.ImCreate.vote");
+    expect(reopened.inputText.value).toBe("发起周会时间投票");
+    expect(composerFor("other").quickCreateLabel.value).toBe("");
+    expect(focus).toHaveBeenCalledOnce();
+
+    reopened.clearQuickCreate();
+    reopened.flushChatDraft();
+    const afterRemoval = composerFor("vote-conversation");
+    expect(afterRemoval.quickCreateLabel.value).toBe("");
+    expect(afterRemoval.inputText.value).toBe("发起周会时间投票");
+  });
+  it("restores the quick-create kind from an existing task draft", () => {
+    const storage = new Map<string, unknown>([["IM_CHAT_DRAFTS", JSON.stringify({ s: "|", items: [{ id: "task", t: "汇总", kind: "task" }] })]]);
+    expect(drafts(storage).getChatDraftQuickCreateKind("task")).toBe("task");
   });
   it("restores old image drafts and preserves video types across a module reload", () => {
     const storage = new Map<string, unknown>([["IM_CHAT_DRAFTS", JSON.stringify({ s: "|", items: [{ id: "legacy", t: "", imgs: ["old.jpg"] }] })]]);

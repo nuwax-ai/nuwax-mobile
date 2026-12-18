@@ -2,7 +2,7 @@ import { expect, it, vi } from "vitest";
 import { loadUtsClass } from "../im/runtimeHarness";
 import { taskField } from "@/utils/taskExecution.uts";
 import { buildImQuickCreateDraft, ImQuickCreateRange } from "@/utils/im/imQuickCreate.uts";
-import { imChatPlusActions, findImCreationEntry } from "@/utils/im/imCreationEntries.uts";
+import { imChatPlusActions, findImCreationEntry, imMessageBizType } from "@/utils/im/imCreationEntries.uts";
 import { ImMsgRow } from "@/pages/message/components/chat-view-model/message-types.uts";
 import { parseImTaskLinks, loadImTaskCard, rememberCreatedTask } from "@/utils/im/imTaskCard.uts";
 
@@ -42,7 +42,7 @@ function harness(platform = "H5") {
     uni: { showToast: vi.fn(), hideKeyboard: vi.fn(), navigateTo: vi.fn(), $emit: vi.fn() }, t: (key: string) => key,
     nextTick: (fn: () => void) => fn(), chatTodoComposeOn: ref(false), buildImQuickCreateDraft,
     getChatDraftRevision: () => 0, setChatDraft: vi.fn(), CHAT_DRAFTS_CHANGED: "draft",
-    ImQuickCreateRange, imChatPlusActions, findImCreationEntry, isWorkCommercialBlockedSync: () => false,
+    ImQuickCreateRange, imChatPlusActions, findImCreationEntry, imMessageBizType, isWorkCommercialBlockedSync: () => false,
     readCachedTenantConfig: () => null, readDefaultIMAgentId: () => 0, readDefaultIMAgentUserId: () => "",
     GUIDE_BIZ_TASK: "Task", GUIDE_BIZ_LIGHT_APP: "LightApp", GUIDE_BIZ_INSPIRATION: "Inspiration",
     resolveRepoRequestOrigin: () => "https://test.example.com",
@@ -109,7 +109,7 @@ it("选词只预填，发送时用修改后的提示词创建一次任务，原�
   h.emit({ eventType: "MESSAGE" });
   await vi.waitFor(() => expect(h.send).toHaveBeenCalledOnce());
   const url = "https://test.example.com/home/chat/902/1596";
-  expect(h.send).toHaveBeenCalledWith("original", url, "key", null, false, "");
+  expect(h.send).toHaveBeenCalledWith("original", url, "key", null, false, "", "Task");
   expect(h.view.timeline.scrollToBottom.mock.calls).toEqual([[true], [true], [true]]);
   expect(h.journal).toHaveBeenCalledOnce();
   expect(h.failed).not.toHaveBeenCalled();
@@ -117,7 +117,7 @@ it("选词只预填，发送时用修改后的提示词创建一次任务，原�
   expect(h.composer.inputText.value).toBe("");
   expect(h.composer.quickCreateLabel.value).toBe("");
   expect(h.composer.sendButtonState.value).toBe("disabled");
-  expect(h.saveDraft).toHaveBeenLastCalledWith("original", "", [], [], false);
+  expect(h.saveDraft).toHaveBeenLastCalledWith("original", "", [], [], "");
   expect(h.uni.showToast).not.toHaveBeenCalled();
   expect(h.uni.navigateTo).not.toHaveBeenCalled();
   expect(await loadImTaskCard(parseImTaskLinks(url)[0])).toMatchObject({ title: "每周汇总本周工作", status: "EXECUTING" });
@@ -131,7 +131,7 @@ it("关闭任务标签后同一段文字走普通消息，不会误建任务", (
   h.composer.scanMentions = () => ({ ids: [], all: false });
   h.composer.applyActiveMarks = (text: string) => text;
   h.view.delivery.handleSend();
-  expect(h.send).toHaveBeenCalledWith("original", "工作汇总", "key", null, false, "");
+  expect(h.send).toHaveBeenCalledWith("original", "工作汇总", "key", null, false, "", "");
   expect(h.create).not.toHaveBeenCalled();
 });
 

@@ -37,10 +37,10 @@ it("轻应用示例只写入输入框，不发送消息", async () => {
 });
 
 it.each([
-  { action: "lightApp", bizType: "LightApp", titleKey: "Mobile.ImCreate.lightApp" },
-  { action: "bot", bizType: "BotScene", titleKey: "Mobile.ImCreate.botFormTitle" },
-  { action: "inspiration", bizType: "Inspiration", titleKey: "Mobile.Chat.inspiration" },
-])("按住说话态选择 $bizType 的提示词后回填输入框", ({ action, bizType, titleKey }) => {
+  { action: "lightApp", bizType: "LightApp", titleKey: "Mobile.ImCreate.lightApp", label: "Mobile.ImCreate.lightApp" },
+  { action: "bot", bizType: "BotScene", titleKey: "Mobile.ImCreate.botFormTitle", label: "Mobile.ImCreate.bot" },
+  { action: "inspiration", bizType: "Inspiration", titleKey: "Mobile.Chat.inspiration", label: "" },
+])("按住说话态选择 $bizType 的提示词后回填文案和对应标签", ({ action, bizType, titleKey, label }) => {
   const Composer = loadUtsClass("pages/message/components/chat-view-runtime/chat-composer.uts", "ChatComposer", {
     ref: (value: unknown) => ({ value }),
     computed: (read: () => unknown) => ({ get value() { return read(); } }),
@@ -60,7 +60,7 @@ it.each([
     GUIDE_BIZ_TASK: "Task",
     uni: { hideKeyboard: vi.fn() },
     t: (key: string) => key,
-  }, "H5");
+  }, "APP-ANDROID");
   const composer = new Composer({
     session: {
       convType: { value: 1 }, isGroupLike: { value: false },
@@ -94,4 +94,5 @@ it.each([
   expect(composer.guidePromptVisible.value).toBe(false);
   expect(composer.voiceMode.value).toBe(false);
   expect(composer.inputText.value).toBe(prompt);
+  expect(composer.quickCreateLabel.value).toBe(label);
 });

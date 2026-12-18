@@ -45,6 +45,7 @@ function harness(platform = "H5") {
     ImQuickCreateRange, imChatPlusActions, findImCreationEntry, imMessageBizType, isWorkCommercialBlockedSync: () => false,
     readCachedTenantConfig: () => null, readDefaultIMAgentId: () => 0, readDefaultIMAgentUserId: () => "",
     GUIDE_BIZ_TASK: "Task", GUIDE_BIZ_LIGHT_APP: "LightApp", GUIDE_BIZ_INSPIRATION: "Inspiration",
+    GUIDE_BIZ_BOT_SCENE: "BotScene",
     resolveRepoRequestOrigin: () => "https://test.example.com",
     ImMsgRow, generateUUID: () => "key", apiImSendTextMsg: send,
     ChatOutbox: class { journalOutgoingRow = journal; markRowFailed = failed; replaceByClientMsgId = vi.fn(); },
@@ -205,14 +206,13 @@ it("指定智能体按当前会话创建，接口返回其他归属时不能发�
   expect(h.send).not.toHaveBeenCalled();
 });
 
-it("共用浮层的灵感和轻应用仍只预填输入框", () => {
+it("共用浮层的灵感和轻应用选词后不创建任务或发消息", () => {
   const h = harness();
   h.composer.handleGuidePromptSelected("任务提示词");
   for (const kind of ["Inspiration", "LightApp"]) {
     h.composer.openGuidePromptSheet(kind, "title");
     h.composer.handleGuidePromptSelected(kind + " prompt");
     expect(h.composer.inputText.value).toBe(kind + " prompt");
-    expect(h.composer.quickCreateKind.value).toBe("");
     expect(h.composer.guidePromptVisible.value).toBe(false);
   }
   expect(h.create).not.toHaveBeenCalled();

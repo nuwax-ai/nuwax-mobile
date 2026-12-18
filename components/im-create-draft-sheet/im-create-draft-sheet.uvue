@@ -61,8 +61,10 @@
             <view
               v-if="!voteLocked"
               class="draft-add"
-              :class="addOptionDisabled ? 'draft-add--disabled' : ''"
-              :hover-class="addOptionDisabled ? 'none' : 'draft-chip--pressed'"
+              :class="addOptionDisabled ? 'draft-add--disabled' : (addPressed ? 'draft-add--pressed' : '')"
+              @touchstart="onAddTouchStart"
+              @touchend="onAddTouchEnd"
+              @touchcancel="onAddTouchEnd"
               @click="addOption"
             >
               <svg-icon name="icon-a-Pluscircle" size="18" unit="px" color="#5949df" />
@@ -149,10 +151,11 @@
   import TodoDuePicker from "@/components/todo-due-picker/todo-due-picker.uvue";
   import SpinLoading from "@/subpackages/components/spin-loading/spin-loading.uvue";
   import {
-    apiImVoteCreate, apiImVoteUpdate, buildImVoteCreateBody, buildImVoteUpdateBody,
+    apiImVoteCreate, apiImVoteListByGroup, apiImVoteUpdate, buildImVoteCreateBody, buildImVoteGroupBody, buildImVoteUpdateBody,
+    imVoteCreatedIdFromResponse, imVoteIdByTitleFromList,
     validateImVoteCreate, validateImVoteUpdate, validateImVoteId,
   } from "@/servers/imVote/imVote";
-  import { apiErrorMessage, apiResCode, apiResData, apiResMessage } from "@/utils/apiResponse";
+  import { apiErrorMessage, apiResCode, apiResMessage } from "@/utils/apiResponse";
   import { sendImVoteReference } from "@/utils/im/imVoteRefSend";
   import { getImSessionStamp } from "@/utils/im/imSessionScope";
   import { SUCCESS_CODE } from "@/constants/codes.constants";
@@ -197,6 +200,8 @@
   /** 投票主题独立 ref：APP 端 ref 数组内 UTS 类实例属性变更不会触发响应式，字数与按钮态需顶层 ref 驱动。 */
   const voteTitle = ref("");
   const voteEditing = computed((): boolean => voteId.value.length > 0);
+  /** 添加选项按压态：不用 hover-class，避免 Android 点击后插入新行导致按压底色粘住不消失。 */
+  const addPressed = ref(false);
   const canClearDeadline = computed((): boolean => !voteEditing.value || !voteHasOriginalDeadline.value);
   /** 投票主题已填写（创建投票实时校验用）。 */
   const voteTitleFilled = computed((): boolean => {
@@ -253,6 +258,64 @@
 
   function t(key: string): string {
     return translate(key, emptyI18nParams(), "");
+  }
+
+  /** 从页面栈项读取会话 ID（与投票详情页同构）。 */
+  function stackedConvId(page: UniPage): string {
+    try {
+      const opts = page.options;
+      if (opts == null || opts["convId"] == null) return "";
+      const raw = `${opts["convId"]}`.trim();
+      if (raw.length == 0 || raw == "null" || raw == "undefined") return "";
+      return raw;
+    } catch (_error) {
+      return "";
+    }
+  }
+
+  function groupChatUrl(conv: string): string {
+    return `/pages/message/chat?convId=${conv}&convType=2`;
+  }
+
+  /** 当前栈顶是否就是本群 IM 聊天页（加号面板入口）。 */
+  function isTopChatPage(conv: string): boolean {
+    const pages = getCurrentPages();
+    if (pages.length == 0) return false;
+    const top = pages[pages.length - 1];
+    const topRoute = top.route != null ? `${top.route}` : "";
+    if (topRoute != "pages/message/chat") return false;
+    const topConv = stackedConvId(top);
+    return topConv == conv || topConv.length == 0;
+  }
+
+  function closePopup(): void {
+    const popup = popupRef.value;
+    if (popup != null) popup.$callMethod("close");
+  }
+
+  /**
+   * 创建并发送卡片成功后的跳转：
+   * - 当前就在本群 IM 聊天页（从加号面板打开）：无需跳转；
+   * - 从投票列表页进入：直接返回栈内该群聊天页（不先关弹窗），栈里没有则打开该群聊天页。
+   */
+  function openSentGroupChat(conv: string): void {
+    if (isTopChatPage(conv)) return;
+    const pages = getCurrentPages();
+    if (pages.length == 0) return;
+    for (let i = pages.length - 2; i >= 0; i--) {
+      const page = pages[i];
+      const route = page.route != null ? `${page.route}` : "";
+      if (route != "pages/message/chat" || stackedConvId(page) != conv) continue;
+      uni.navigateBack({
+        delta: pages.length - 1 - i,
+        success: () => {},
+        fail: () => {
+          uni.navigateTo({ url: groupChatUrl(conv) });
+        },
+      });
+      return;
+    }
+    uni.navigateTo({ url: groupChatUrl(conv) });
   }
 
   /** 表单校验/接口错误统一走轻提示，不再在底部按钮上方展示文字。 */
@@ -387,6 +450,7 @@
     voteHasOriginalDeadline.value = false;
     voteLink.value = "";
     voteTitle.value = "";
+    addPressed.value = false;
     multiple.value = false;
     anonymous.value = false;
     deadlineAt.value = 0;
@@ -472,6 +536,7 @@
   }
 
   function addOption(): void {
+    addPressed.value = false;
     if (addOptionDisabled.value) return;
     if (voteOptions.value.length >= 20) {
       uni.showToast({ title: t("Mobile.ImCreate.voteOptionLimit"), icon: "none" });
@@ -483,6 +548,14 @@
   function removeOption(index: number): void {
     if (voteOptions.value.length <= 2) return;
     voteOptions.value = voteOptions.value.filter((_option: ImVoteDraftOption, i: number): boolean => i != index);
+  }
+
+  function onAddTouchStart(): void {
+    if (!addOptionDisabled.value) addPressed.value = true;
+  }
+
+  function onAddTouchEnd(): void {
+    addPressed.value = false;
   }
 
   /** 选项输入：写回后整体替换数组，触发 APP 端 computed（按钮置灰/添加选项）与模板刷新。 */
@@ -674,22 +747,42 @@
           showApiMessage(apiResMessage(response));
           return;
         }
-        const createdRaw = apiResData<any>(response);
-        const created = createdRaw != null && typeof createdRaw == "object" ? createdRaw as UTSJSONObject : null;
-        const voteId = created != null ? imFormatId(created["id"]) : "";
+        let voteId = imVoteCreatedIdFromResponse(response);
+        // 加号面板入口：先关弹窗再发卡；投票列表入口：发卡成功后直接回聊天页，由页面返回带走弹窗，避免先关弹窗闪现列表
+        const openedInChat = isTopChatPage(targetConvId);
         clearImCreationDraft(draftKey);
-        const popup = popupRef.value;
-        if (popup != null) popup.$callMethod("close");
+        if (openedInChat) closePopup();
         emit("voteChanged");
+        // 创建响应未带回投票 ID（或形态不符）时，按群投票列表兜底定位刚创建的投票，确保卡片仍能发出
         if (!validateImVoteId(voteId)) {
+          try {
+            const listResponse = await apiImVoteListByGroup(buildImVoteGroupBody(targetConvId));
+            if (sessionStamp != getImSessionStamp()) return;
+            voteId = imVoteIdByTitleFromList(listResponse, title);
+          } catch (_lookupError) {
+            voteId = "";
+          }
+        }
+        if (!validateImVoteId(voteId)) {
+          if (!openedInChat) closePopup();
           uni.showToast({ title: t("Mobile.ImVote.createdNotSent"), icon: "none" });
           return;
         }
         try {
           const sent = await sendImVoteReference(targetConvId, voteId);
-          if (sessionStamp == getImSessionStamp()) uni.showToast({ title: apiResCode(sent) == SUCCESS_CODE ? t("Mobile.ImCreate.voteCreated") : t("Mobile.ImVote.createdNotSent"), icon: "none" });
+          if (sessionStamp == getImSessionStamp()) {
+            if (apiResCode(sent) == SUCCESS_CODE) {
+              openSentGroupChat(targetConvId);
+            } else {
+              if (!openedInChat) closePopup();
+              uni.showToast({ title: t("Mobile.ImVote.createdNotSent"), icon: "none" });
+            }
+          }
         } catch (_sendError) {
-          if (sessionStamp == getImSessionStamp()) uni.showToast({ title: t("Mobile.ImVote.createdNotSent"), icon: "none" });
+          if (sessionStamp == getImSessionStamp()) {
+            if (!openedInChat) closePopup();
+            uni.showToast({ title: t("Mobile.ImVote.createdNotSent"), icon: "none" });
+          }
         }
       } catch (_error) {
         if (generation == formGeneration && sessionStamp == getImSessionStamp()) showApiMessage(apiErrorMessage(_error));
@@ -732,13 +825,15 @@
   .draft-field__topic-count { position: absolute; right: 14px; bottom: 8px; font-size: 12px; line-height: 16px; color: #c9cdd4; }
   .draft-field__hint { color: #a9a8b2; font-size: 12px; line-height: 16px; margin-top: 4px; }
   .draft-option { margin-top: 7px; }
-  .draft-option__row { flex-direction: row; align-items: center; gap: 10px; }
-  .draft-option__marker { width: 16px; height: 16px; border: 2px solid #c5c2ce; border-radius: 8px; }
+  /* Android 端 flex gap 不生效：圆圈与输入框、删除键间距改用 margin 控制（与 H5 一致） */
+  .draft-option__row { flex-direction: row; align-items: center; }
+  .draft-option__marker { width: 16px; height: 16px; flex: none; margin-right: 10px; border: 2px solid #c5c2ce; border-radius: 8px; }
   .draft-option__input { flex: 1; min-width: 0; margin-top: 0; }
-  .draft-option__button { width: 28px; height: 28px; flex: none; align-items: center; justify-content: center; color: #c2c1ca; cursor: pointer; }
+  .draft-option__button { width: 28px; height: 28px; flex: none; margin-left: 10px; align-items: center; justify-content: center; color: #c2c1ca; cursor: pointer; }
   .draft-add { min-height: 40px; flex-direction: row; align-items: center; align-self: flex-start; }
   .draft-add__text { margin-left: 6px; color: #5147ff; font-size: 14px; }
   .draft-add--disabled { opacity: 0.45; }
+  .draft-add--pressed { background-color: #eae7f5; }
   .draft-toggle { min-height: 52px; flex-direction: row; justify-content: space-between; align-items: center; border-bottom: 1px solid #eeedf1; }
   .draft-toggle--no-line { border-bottom-width: 0; }
   .draft-toggle__label { color: #141416; font-size: 15px; line-height: 22px; }

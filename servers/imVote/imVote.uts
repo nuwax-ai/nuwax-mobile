@@ -1,5 +1,6 @@
 import request from "@/servers/useRequest";
 import { RequestResponse } from "@/types/interfaces/request";
+import { apiResData } from "@/utils/apiResponse";
 import { ImVoteDraftOption, validateImVoteOptions } from "@/utils/im/imCreationDrafts";
 
 /** 投票 id 与群 ID 同为雪花号，按十进制文本校验（int64 上界 9223372036854775807）。 */
@@ -22,6 +23,68 @@ export function buildImVoteGroupBody(groupConvId: string): string {
 /** POST /api/vote/create；body 已校验并保留 groupConvId 的 int64 精度。 */
 export async function apiImVoteCreate(body: string): Promise<RequestResponse<any>> {
   return await request({ url: "/api/vote/create", method: "POST", data: body, suppressErrorToast: true });
+}
+
+/** 从任意 ID 值按十进制文本归一（字符串保持原文，数字转文本）。 */
+function imVoteIdText(raw: any | null): string {
+  if (raw == null) return "";
+  if (typeof raw == "string") return (raw as string).trim();
+  if (typeof raw == "number") return `${raw}`;
+  return "";
+}
+
+/** 从 VoteDto 形态对象读取 id（兼容 id / voteId 字段名）。 */
+function imVoteDtoId(obj: UTSJSONObject): string {
+  const direct = imVoteIdText(obj["id"]);
+  if (direct.length > 0) return direct;
+  return imVoteIdText(obj["voteId"]);
+}
+
+/**
+ * 从 POST /api/vote/create 响应提取创建出的投票 ID。
+ * 兼容 data 直接是 id（Long / 十进制字符串）、VoteDto 对象（含 id / voteId）以及 { vote: VoteDto } 包装；
+ * 无法提取时返回空串，调用方可再按群投票列表兜底查找。
+ */
+export function imVoteCreatedIdFromResponse(response: RequestResponse<any> | null): string {
+  const raw = apiResData<any>(response);
+  if (raw == null) return "";
+  const direct = imVoteIdText(raw);
+  if (direct.length > 0) return direct;
+  if (typeof raw == "object" && !Array.isArray(raw)) {
+    const obj = raw as UTSJSONObject;
+    const fromDto = imVoteDtoId(obj);
+    if (fromDto.length > 0) return fromDto;
+    const nested = obj["vote"];
+    if (nested != null && typeof nested == "object" && !Array.isArray(nested)) {
+      return imVoteDtoId(nested as UTSJSONObject);
+    }
+  }
+  return "";
+}
+
+/**
+ * 创建响应未带投票 ID 时的兜底：从群投票列表中按标题匹配最新一条（雪花 ID 最大者即为最新创建）。
+ * 无法匹配或列表异常时返回空串。
+ */
+export function imVoteIdByTitleFromList(response: RequestResponse<any> | null, title: string): string {
+  const raw = apiResData<any>(response);
+  if (raw == null || !Array.isArray(raw)) return "";
+  const target = title.trim();
+  if (target.length == 0) return "";
+  const rows = raw as any[];
+  let best = "";
+  for (let i = 0; i < rows.length; i++) {
+    const item = rows[i];
+    if (item == null || typeof item != "object" || Array.isArray(item)) continue;
+    const obj = item as UTSJSONObject;
+    const titleRaw = obj["title"];
+    const rowTitle = typeof titleRaw == "string" ? (titleRaw as string).trim() : "";
+    if (rowTitle != target) continue;
+    const id = imVoteDtoId(obj);
+    if (!validateImVoteId(id)) continue;
+    if (best.length == 0 || id.length > best.length || (id.length == best.length && id > best)) best = id;
+  }
+  return best;
 }
 
 /** 投票级链接校验：非空须以 http:// 或 https:// 开头且 ≤1000 字（空串=未填/清除，合法）。 */

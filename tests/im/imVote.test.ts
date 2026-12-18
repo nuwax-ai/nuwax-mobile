@@ -5,6 +5,7 @@ import {
   apiImVoteClose, apiImVoteCreate, apiImVoteDelete, apiImVoteDetail,
   apiImVoteListByGroup, apiImVoteListMyCreated, apiImVoteListMyGroups, apiImVoteSubmit, apiImVoteUpdate,
   buildImVoteCreateBody, buildImVoteGroupBody, buildImVoteIdBody, buildImVoteSubmitBody, buildImVoteUpdateBody,
+  imVoteCreatedIdFromResponse, imVoteIdByTitleFromList,
   validateImVoteCreate, validateImVoteId, validateImVoteUpdate,
 } from "@/servers/imVote/imVote.uts";
 import { ImVoteDraftOption } from "@/utils/im/imCreationDrafts.uts";
@@ -140,4 +141,26 @@ it("提交请求体保留投票 id 精度，选项序号去重、丢弃非正数
     '{"voteId":1931463741537304579,"optionNos":[3,1]}',
   );
   expect(buildImVoteSubmitBody("123", [2])).toBe('{"voteId":123,"optionNos":[2]}');
+});
+
+it("创建投票响应兼容直接 ID、VoteDto 与包装对象，缺失时按群列表标题兜底", () => {
+  expect(imVoteCreatedIdFromResponse({ data: "1931463741537304579" } as any)).toBe("1931463741537304579");
+  expect(imVoteCreatedIdFromResponse({ data: 123 } as any)).toBe("123");
+  expect(imVoteCreatedIdFromResponse({ data: { id: "1931463741537304579", title: "投票" } } as any)).toBe("1931463741537304579");
+  expect(imVoteCreatedIdFromResponse({ data: { voteId: "456" } } as any)).toBe("456");
+  expect(imVoteCreatedIdFromResponse({ data: { vote: { id: "789" } } } as any)).toBe("789");
+  expect(imVoteCreatedIdFromResponse({ data: null } as any)).toBe("");
+  expect(imVoteCreatedIdFromResponse({ data: {} } as any)).toBe("");
+
+  const list = {
+    data: [
+      { id: "100", title: "旧投票" },
+      { id: "900", title: " 投票 " },
+      { id: "901", title: "其他" },
+      { id: "800", title: "投票" },
+    ],
+  };
+  expect(imVoteIdByTitleFromList(list as any, "投票")).toBe("900");
+  expect(imVoteIdByTitleFromList({ data: [] } as any, "投票")).toBe("");
+  expect(imVoteIdByTitleFromList({ data: null } as any, "投票")).toBe("");
 });

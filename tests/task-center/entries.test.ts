@@ -43,7 +43,7 @@ describe("会话任务入口", () => {
     expect(isChatTabAllowedIn(schedule, false, false, true)).toBe(false);
   });
 
-  it("示例进入新建页时保留提示词，且不触发发送", () => {
+  it("任务结果页进入新建页时保留提示词，且不触发发送", () => {
     const prompt = "整理 A&B 的 50% 数据";
     const url = taskCreationUrl(prompt);
     expect(url.split("?")[0]).toBe("/pages/index/index");

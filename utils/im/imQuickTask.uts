@@ -1,0 +1,98 @@
+import { apiTenantConfig } from "@/servers/account";
+import { apiAgentConversationCreate, apiTaskCardConversationDetail } from "@/servers/conversation";
+import { apiResData, isApiSuccess } from "@/utils/apiResponse";
+import { ChatService } from "@/utils/chatService";
+import { ensureConversationTitleFromPrompt } from "@/utils/conversationTitleBootstrap";
+import { readCachedTenantConfig } from "@/utils/tenantAgentConfig";
+import { taskField } from "@/utils/taskExecution";
+import { rememberCreatedTask } from "@/utils/im/imTaskCard";
+
+function platformId(value: string): number {
+  if (!/^[0-9]+$/.test(value)) return 0;
+  const id = parseFloat(value);
+  return id > 0 && id <= 9007199254740991 ? id : 0;
+}
+
+// 个人任务沿用发现页的默认执行智能体，指定智能体会话不回退到其他执行者。
+export async function quickTaskAgent(scope: number): Promise<number> {
+  if (scope != 0) return scope;
+  const cached = platformId(taskField(readCachedTenantConfig(), "defaultAgentId"));
+  if (cached > 0) return cached;
+  const res = await apiTenantConfig();
+  if (!isApiSuccess(res)) return 0;
+  return platformId(taskField(apiResData<any>(res) as UTSJSONObject | null, "defaultAgentId"));
+}
+
+// 每次创建独立的流。共享 chatService 发送下一条会中止正在进行的任务。
+// 只等待首个有效业务事件，后续由卡片原有的事件和轮询更新状态。
+function submitPrompt(id: number, prompt: string): Promise<boolean> {
+  return new Promise<boolean>((resolve): void => {
+    const service = new ChatService();
+    const body = new UTSJSONObject();
+    body["conversationId"] = id;
+    body["message"] = prompt;
+    body["debug"] = false;
+    body["attachments"] = [] as UTSJSONObject[];
+    body["selectedComponents"] = [] as UTSJSONObject[];
+    let settled = false;
+    let timer = 0;
+    const finish = (ok: boolean): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(ok);
+    };
+    // 心跳会延长流的空闲超时。等待过久时主动回读一次，保留正在执行的任务。
+    timer = setTimeout((): void => { finish(false); }, 15000);
+    void service.sendMessage(body, (chunk: string): void => {
+      if (settled || !chunk.trim().startsWith("{")) return;
+      try {
+        const event = JSON.parse<UTSJSONObject>(chunk);
+        if (event == null) return;
+        const type = taskField(event, "eventType");
+        if (type == "ERROR" || taskField(event, "error").length > 0) {
+          finish(false);
+        } else if (type == "PROCESSING" || type == "PROCESSING_MESSAGE" || type == "MESSAGE" ||
+            type == "STATE" || type == "FINAL_RESULT") {
+          finish(true);
+        }
+      } catch (_error) {
+        // 非业务帧不代表服务端已受理。
+      }
+    }, (): void => { finish(false); }, (_error: any): void => { finish(false); },
+    false, (_reason: string): void => { finish(false); }, (): void => {
+      void ensureConversationTitleFromPrompt(id, prompt);
+    });
+  });
+}
+
+/** 返回只含标准任务地址的 IM 正文。创建接口成功不等于首条指令已被受理。 */
+export async function createImQuickTask(
+  agentId: number, prompt: string, origin: string, isCurrent: () => boolean,
+): Promise<string> {
+  if (!isCurrent() || platformId(`${agentId}`) == 0 || prompt.trim().length == 0 ||
+      !/^https?:\/\/[^\s/?#@]+$/.test(origin)) return "";
+  const params = new UTSJSONObject();
+  params["agentId"] = agentId;
+  params["devMode"] = false;
+  const res = await apiAgentConversationCreate(params);
+  if (!isCurrent() || !isApiSuccess(res)) return "";
+  const data = apiResData<any>(res) as UTSJSONObject | null;
+  const id = platformId(taskField(data, "id"));
+  const owner = taskField(data, "agentId");
+  if (id <= 0 || (owner.length > 0 && platformId(owner) != agentId)) return "";
+  const accepted = await submitPrompt(id, prompt);
+  if (!isCurrent()) return "";
+  let status = "EXECUTING";
+  if (!accepted) {
+    // 断流时仅回读已有会话，绝不重放可能已经开始执行的首条指令。
+    const check = await apiTaskCardConversationDetail(id);
+    if (!isCurrent() || !isApiSuccess(check)) return "";
+    const row = apiResData<any>(check) as UTSJSONObject | null;
+    status = taskField(row, "taskStatus");
+    if (platformId(taskField(row, "id")) != id || platformId(taskField(row, "agentId")) != agentId ||
+        (status != "EXECUTING" && status != "COMPLETE")) return "";
+  }
+  rememberCreatedTask(agentId, id, prompt, status);
+  return origin + "/home/chat/" + id + "/" + agentId;
+}

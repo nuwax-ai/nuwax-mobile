@@ -14,7 +14,7 @@ import { IM_CHAT_INPUT_METHOD } from "@/constants/common.constants";
 import { readCachedTenantConfig, readDefaultIMAgentId, readDefaultIMAgentUserId, resolveDefaultIMAgentId, resolveDefaultIMAgentName } from "@/utils/tenantAgentConfig";
 import { chatTodoComposeOn, consumeGroupTodoCompose } from "@/utils/chatTodoCompose";
 import { apiImCreateAgentConversation, apiImEditMsg } from "@/servers/im";
-import { GUIDE_BIZ_BOT_SCENE, GUIDE_BIZ_INSPIRATION, GUIDE_BIZ_LIGHT_APP } from "@/servers/guideConfig.uts";
+import { GUIDE_BIZ_BOT_SCENE, GUIDE_BIZ_INSPIRATION, GUIDE_BIZ_LIGHT_APP, GUIDE_BIZ_TASK } from "@/servers/guideConfig.uts";
 import { invalidateCachedChatRecords } from "@/utils/im/imChatCache";
 import eventBus from "@/utils/eventBus";
 import { EVENT_TYPE } from "@/constants/event.constants";
@@ -24,7 +24,7 @@ import { CHAT_DRAFTS_CHANGED, getChatDraft, getChatDraftRevision, setChatDraft }
 import { ChatStagedMedia as StagedImage } from "@/utils/im/chatStagedMedia";
 import { isWorkCommercialBlockedSync } from "@/utils/workCommercial";
 import { resolveRepoRequestOrigin } from "@/utils/repoLibraryLink";
-import { taskCreationUrl } from "@/utils/taskCenterEntry";
+import { createImQuickTask, quickTaskAgent } from "@/utils/im/imQuickTask";
 import type { ChatViewRuntime } from "./chat-view-runtime";
 import { chatInputPlaceholderFor, t } from "./chat-text";
 
@@ -380,9 +380,8 @@ export class ChatComposer {
 
   /** 资料库底部弹窗显隐（加号面板「资料」打开，复用任务页 knowledge-select-sheet）。 */
   readonly knowledgeSheetVisible = ref<boolean>(false);
-  readonly taskExamplesVisible = ref<boolean>(false);
 
-  // ===== 引导提示词浮窗（Bot 入口；轻应用/灵感后续复用同组件切 bizType） =====
+  // ===== 引导提示词浮窗（任务、Bot、轻应用、灵感共用） =====
   readonly guidePromptVisible = ref<boolean>(false);
   readonly guidePromptBizType = ref<string>("");
   readonly guidePromptTitleKey = ref<string>("");
@@ -399,8 +398,12 @@ export class ChatComposer {
     }
   }
 
-  /** 选中 prompt：关闭浮窗，清空输入框后插入文案；有焦点时光标落在文案末尾。 */
+  /** 任务直接创建会话并发送链接，其他引导仍写入输入框。 */
   handleGuidePromptSelected(prompt: string): void {
+    if (this.guidePromptBizType.value == GUIDE_BIZ_TASK) {
+      if (this.guidePromptVisible.value) void this.startQuickTask(prompt.trim());
+      return;
+    }
     this.guidePromptVisible.value = false;
     if (this.guidePromptBizType.value == GUIDE_BIZ_LIGHT_APP) {
       this.voiceMode.value = false;
@@ -412,12 +415,6 @@ export class ChatComposer {
     // iOS：整体改写正文后原生光标会复位到 0，须钉到末尾；Android 框架自动贴末尾；
     // 鸿蒙由输入框组件的内容 watch 静默把选区钉到正文末尾。
     this.pinIosInputCaretAtEnd(value);
-  }
-
-  /** 示例进入独立任务创建页，保留当前会话和未发送草稿。 */
-  startTaskExample(text: string): void {
-    this.taskExamplesVisible.value = false;
-    uni.navigateTo({ url: taskCreationUrl(text) });
   }
 
   /** 四列网格的总高，加上固定边距和底部安全区。 */
@@ -1532,6 +1529,45 @@ export class ChatComposer {
     return this.plusPanelTiles.value.findIndex((tile: ChatPlusTile): boolean => tile.action == kind) >= 0;
   }
 
+  taskGuideContext(): string {
+    const session = this.view.session;
+    if (session.convId.value.length == 0 || !this.isPlusTileAvailable("task")) return "";
+    return session.convId.value + ":" + session.convType.value + ":" + session.convSpaceId.value;
+  }
+
+  private async startQuickTask(prompt: string): Promise<void> {
+    const session = this.view.session;
+    const convId = session.convId.value;
+    const isCurrent = (): boolean => session.isChatCurrent() && session.convId.value == convId;
+    if (this.quickCreatePending || !session.isChatActive() || convId.length == 0 || prompt.length == 0 ||
+        !this.isPlusTileAvailable("task") || this.rejectIfMuted()) return;
+    this.quickCreatePending = true;
+    this.closeGuidePromptSheet();
+    uni.showToast({ title: t("Mobile.TaskCenter.creating"), icon: "none" });
+    try {
+      if (this.view.navigation.taskScopedAgentId() < 0) await session.loadConvInfo();
+      if (!isCurrent()) return;
+      const scope = this.view.navigation.taskScopedAgentId();
+      const agentId = await quickTaskAgent(scope);
+      if (!isCurrent()) return;
+      if (agentId <= 0) {
+        uni.showToast({ title: t("Mobile.TaskCenter.noAgent"), icon: "none" });
+        return;
+      }
+      const link = await createImQuickTask(agentId, prompt, resolveRepoRequestOrigin(), isCurrent);
+      if (!isCurrent()) return;
+      if (link.length == 0) {
+        uni.showToast({ title: t("Mobile.TaskCenter.startUnconfirmed"), icon: "none" });
+        return;
+      }
+      this.view.delivery.sendTaskLink(link);
+    } catch (_error) {
+      if (isCurrent()) uni.showToast({ title: t("Mobile.TaskCenter.startUnconfirmed"), icon: "none" });
+    } finally {
+      this.quickCreatePending = false;
+    }
+  }
+
   /** 直接操作返回 true，表单和引导入口交给创建组件。 */
   handlePlusPanelTile(kind: string): boolean {
     if (this.panelMode.value != "plus" || this.view.gestures.pageTapSwallowed() || this.rejectIfMuted()
@@ -1550,7 +1586,7 @@ export class ChatComposer {
     } else if (kind == "call") {
       this.view.navigation.handleHeaderAction("call");
     } else if (kind == "task") {
-      this.taskExamplesVisible.value = true;
+      this.openGuidePromptSheet(GUIDE_BIZ_TASK, "Mobile.TaskCenter.startTask");
     } else if (kind == "inspiration") {
       this.openGuidePromptSheet(GUIDE_BIZ_INSPIRATION, "Mobile.Chat.inspiration");
     }

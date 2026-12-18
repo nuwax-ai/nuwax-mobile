@@ -3,15 +3,17 @@ import { transformSync } from "esbuild";
 import { runInNewContext } from "node:vm";
 import { taskField } from "@/utils/taskExecution.uts";
 import { expect, it, vi } from "vitest";
-import { loadUtsClass } from "../im/runtimeHarness";
+import { loadUtsClass, utsForPlatform } from "../im/runtimeHarness";
 import * as taskEntry from "@/utils/taskCenterEntry.uts";
-import { CHAT_TAB_TASK } from "@/utils/im/chatSubpageTabs.uts";
+import { CHAT_TAB_TASK, CHAT_TAB_LIBRARY, chatTabDefOf, isChatTabAllowedIn } from "@/utils/im/chatSubpageTabs.uts";
+import { ChatSubpageTab } from "@/types/interfaces/chatSubpageTab.uts";
 
 function chat(detail: Record<string, unknown>) {
   const navigateTo = vi.fn();
   const showToast = vi.fn();
   const scope = {
-    ...taskEntry, CHAT_TAB_TASK, SUCCESS_CODE: "0000",
+    ...taskEntry, CHAT_TAB_TASK, CHAT_TAB_LIBRARY, chatTabDefOf, isChatTabAllowedIn, ChatSubpageTab, SUCCESS_CODE: "0000",
+    chatTabPrefs: { value: [CHAT_TAB_TASK] }, chatCustomLinksConvId: { value: "" }, chatMoreDrawerShown: { value: false },
     ref: (value: unknown) => ({ value }),
     computed: (read: () => unknown) => ({ get value() { return read(); } }),
     uni: { navigateTo, showToast }, t: (key: string) => key,
@@ -30,14 +32,33 @@ function chat(detail: Record<string, unknown>) {
   const session = new Session({ composer: { isCreationAssistant: { value: false } } });
   session.convId.value = "252446622888230912";
   session.peerSubjectSaysAgent = true;
-  const navigation = new Navigation({ session });
-  return { session, navigateTo, showToast, tap: () => navigation.handleMoreDrawerAction(CHAT_TAB_TASK) };
+  const closeGuidePromptSheet = vi.fn();
+  const callMoreDrawer = vi.fn();
+  const navigation = new Navigation({ session, gestures: { callMoreDrawer, pageTapSwallowed: () => false },
+    keyboard: { dismissInputLift: vi.fn() }, composer: { expanded: { value: false }, closeGuidePromptSheet } });
+  return { session, navigateTo, showToast, tap: () => navigation.handleMoreDrawerAction(CHAT_TAB_TASK),
+    navigation, callMoreDrawer, closeGuidePromptSheet, scope };
 }
 
-it("右侧浮窗读取会话详情的 peerAgentId，进入当前智能体任务页", async () => {
+it("从右上角抽屉开关点击任务，收起引导浮层并按 peerAgentId 进入当前智能体任务页", async () => {
   const view = chat({ peerTag: "TaskAgent", peerUserId: "10000000002", peerAgentId: "4175" });
   await view.session.loadConvInfo();
-  view.tap();
+  const script = readFileSync("components/chat-more-drawer/chat-more-drawer.uvue", "utf8")
+    .split('<script setup lang="uts">')[1].split("</script>")[0].replace(/^\s*import .*$/gm, "");
+  const drawer = runInNewContext(transformSync(utsForPlatform(script, "APP-ANDROID") + "\n({ toggle, rows, handleAction });", {loader: "ts"}).code, {
+    ...view.scope, uni: { getWindowInfo: () => ({ windowWidth: 400 }) },
+    useI18n: () => ({ t: view.scope.t }), onUnmounted: vi.fn(), defineExpose: vi.fn(),
+    defineProps: () => ({ tabs: view.navigation.subpageTabs.value }), withDefaults: (props: unknown) => props,
+    defineEmits: () => (_event: string, id: string) => view.navigation.handleMoreDrawerAction(id),
+    isChatSwipeClickSwallowed: () => false, setChatMoreDrawerShown: (shown: boolean) => { view.scope.chatMoreDrawerShown.value = shown; },
+    setTimeout: (fn: () => void) => { fn(); return 0; }, clearTimeout: vi.fn(),
+  });
+  view.callMoreDrawer.mockImplementation((method: string) => drawer[method]());
+  view.navigation.handleHeaderAction("drawer");
+  expect(view.closeGuidePromptSheet).toHaveBeenCalledOnce();
+  expect(view.scope.chatMoreDrawerShown.value).toBe(true);
+  drawer.handleAction(drawer.rows.value[0].id);
+  expect(view.scope.chatMoreDrawerShown.value).toBe(false);
   expect(view.navigateTo).toHaveBeenCalledExactlyOnceWith({ url: "/pages/task-center/task-center?agentId=4175" });
   expect(view.showToast).not.toHaveBeenCalled();
 });

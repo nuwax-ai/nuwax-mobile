@@ -14,7 +14,11 @@
     </view>
 
     <!-- 记录列表：头像 + 发送者/时间 + 内容 -->
-    <scroll-view class="mfd-body" direction="vertical" :show-scrollbar="false">
+    <scroll-view id="mfd-body" class="mfd-body" direction="vertical" :show-scrollbar="false"
+      <!-- #ifdef APP -->
+      @scroll="scheduleVisibleVideoCovers"
+      <!-- #endif -->
+    >
       <view v-for="(it, i) in items" :key="i" class="mfd-row">
         <view class="mfd-row__avatar" :style="{ backgroundImage: avatarGradient(it.senderName) }">
           <!-- 真实头像（快照 senderAvatar；旧快照无此字段 → 渐变字母底兜底）。
@@ -62,17 +66,8 @@
               <view class="mfd-media__outline" />
             </view>
           </view>
-          <!-- 视频附件（kind=video / kind=file 实为视频）：内联原生 <video>（chat.uvue 同款
-               预载策略——onLoad 解析可播地址回填 playUrl ⇒ 常驻播放器首帧即封面，交给系统
-               播放键点播；未预载/失败回落深色占位卡：进度文案 / ▶ 手动重试）。
-               ★playUrl/videoLoadingId/videoLoadPercent 须在模板表达式直读（App-Android
-               方法调用绑定不收集方法体内依赖）；预载挂载后轻触视频任意位置切换播放/暂停
-               （原生中央播放键只覆盖中心小区域）。
-               ★App 三端行内关系统控制条、改用自绘条 <chat-video-bar>（系统条时间文案不可调
-               字号，时长一长就把全屏键挤出去），全屏态反过来开 controls（退出键挂在同一闸门后，
-               见 utils/chatVideoControl.uts）。
-               ★iOS 勿往 <video> 挂子组件（全屏切换子节点销毁闪退 #22070） -->
-          <view v-for="(v, k) in it.videos" :key="'v' + k" class="mfd-video" @click="handleVideoTap(v)">
+          <!-- App 只为可见视频准备图片与时长。点播后控制条与 video 同级，避免 iOS 全屏销毁子节点。 -->
+          <view v-for="(v, k) in it.videos" :key="'v' + k" :id="'mfd-cover-' + v.uid" class="mfd-video" @click="handleVideoTap(v)">
             <video
               v-if="v.playUrl.length > 0"
               :id="'mfdVideoPlayer-' + v.uid"
@@ -102,7 +97,11 @@
               @fullscreenchange="handleVideoFullscreenChange(v.uid, $event)"
             ></video>
             <view v-else class="mfd-video__poster">
-              <!-- 预载中只显进度；未预载/失败显 ▶ 可点重试（成功即被 <video> 首帧顶替） -->
+              <!-- #ifdef APP -->
+              <image v-if="v.coverUrl.length > 0" class="mfd-video__cover" :src="v.coverUrl" mode="aspectFit" />
+              <chat-cover-loading v-if="v.uid == coverLoadingId && v.coverUrl.length == 0 && v.uid != videoStartId && v.uid != videoLoadingId" :label="t('Mobile.Message.videoCoverLoading')" />
+              <text v-if="v.duration > 0" class="mfd-video__duration">{{ videoDurationLabelOf(v) }}</text>
+              <!-- #endif -->
               <text v-if="v.uid == videoLoadingId && videoLoadPercent >= 0" class="mfd-video__hint">{{ t("Mobile.FileTree.downloading") }} {{ videoLoadPercent }}%</text>
               <text v-else-if="v.uid == videoLoadingId" class="mfd-video__hint">{{ t("Mobile.FileTree.downloading") }}</text>
               <view v-else class="mfd-video__play">
@@ -111,7 +110,7 @@
             </view>
             <!-- #ifdef APP -->
             <!-- 自绘控制条（chat.uvue 同款，放在 v-if/v-else 之后别顶开 poster 的 v-else） -->
-            <chat-video-bar v-if="v.playUrl.length > 0" :player-id="'mfdVideoPlayer-' + v.uid" />
+            <chat-video-bar v-if="v.playUrl.length > 0" :player-id="'mfdVideoPlayer-' + v.uid" @toggle="handleVideoTap(v)" />
             <!-- #endif -->
           </view>
           <!-- 语音附件（kind=audio）：声波气泡，点按播放/再点停止（chat.uvue 同款——页面级
@@ -175,6 +174,11 @@
   import { emptyI18nParams, t as translateFn } from "@/utils/i18n";
   import { isRemoteSvgUrl, resolveCachedDisplayImageUrl, resolveDisplayImageUrl } from "@/utils/remoteSvgImage";
   // #ifdef APP
+  import ChatCoverLoading from "@/components/chat-cover-loading/chat-cover-loading.uvue";
+  import { loadVideoCover } from "./components/chat-view-runtime/chat-video-cover";
+  import { ChatVideoRangeServer } from "@/utils/im/chatVideoRange";
+  import { getImSessionStamp } from "@/utils/im/imSessionScope";
+  import { deleteVideoCover } from "@/uni_modules/nuwax-video-cover";
   import { invalidateLocalMediaFile } from "@/utils/im/localMediaCache";
   // #endif
   import {
@@ -201,6 +205,7 @@
   // 视频播放态/进度/全屏态（模块级 ref）：自绘控制条 components/chat-video-bar 与页面事件共用
   import {
     chatVideoFullscreen,
+    formatVideoClock,
     confirmChatVideoFullscreen,
     isChatVideoPlaying,
     setChatVideoFullscreen,
@@ -1041,6 +1046,7 @@
   /** 受保护地址解析中的 uid（占位卡显示「下载中」，模板直读）。 */
   const videoLoadingId = ref<string>("");
   const videoStartId = ref<string>("");
+  const coverLoadingId = ref<string>("");
   let fullscreenStartTimer = 0;
 
   function cancelFullscreenStart(): void {
@@ -1059,8 +1065,65 @@
   const videoRequests = new Map<string, Promise<string>>();
   /** 播放报错已自动重解析过的 uid（每页会话至多一次：ak 过期自愈够用，坏文件不无限循环）。 */
   const videoRetryIds = new Set<string>();
-  /** 批量预载防重入。 */
   let videoPreloadBusy = false;
+  // #ifdef APP
+  function videoDurationLabelOf(video: ImMergeMedia): string {
+    return formatVideoClock(video.duration);
+  }
+
+  const coverStamp = getImSessionStamp();
+  const coverFiles = new Set<string>();
+  const coverAttempts = new Set<string>();
+  const coverServer = new ChatVideoRangeServer((): boolean => !pageDisposed);
+  const coverVideos: ImMergeMedia[] = [];
+  let coverVisible = false;
+  let coverTimer = 0;
+  let coverPending = false;
+
+  async function prepareVisibleVideoCovers(): Promise<void> {
+    if (videoPreloadBusy) { coverPending = true; return; }
+    const body = uni.getElementById("mfd-body");
+    if (body == null) return;
+    const viewport = body.getBoundingClientRect();
+    const current = (): boolean => !pageDisposed && coverStamp == getImSessionStamp();
+    videoPreloadBusy = true;
+    try {
+      for (let i = 0; i < coverVideos.length; i++) {
+        if (!current() || !coverVisible || coverTimer != 0 || coverPending) break;
+        const v = coverVideos[i];
+        if (v.playUrl.length > 0 || coverAttempts.has(v.uid)) continue;
+        const element = uni.getElementById(`mfd-cover-${v.uid}`);
+        if (element == null) continue;
+        const box = element.getBoundingClientRect();
+        if (box.height <= 0 || box.top >= viewport.top + viewport.height || box.top + box.height <= viewport.top) continue;
+        coverAttempts.add(v.uid);
+        const cover = await loadVideoCover(v.url, convId.value, coverServer, current, coverFiles, "", "", v.duration, (loading: boolean): void => {
+          if (current()) coverLoadingId.value = loading && v.playUrl.length == 0 && videoStartId.value != v.uid ? v.uid : "";
+        });
+        if (cover != null && current()) {
+          if (cover.path.length > 0) v.coverUrl = cover.path;
+          v.duration = cover.duration;
+          scheduleMediaTableRefresh();
+        }
+      }
+    } finally {
+      videoPreloadBusy = false;
+      if (coverPending && current() && coverVisible) {
+        coverPending = false;
+        prepareVisibleVideoCovers();
+      }
+    }
+  }
+
+  function scheduleVisibleVideoCovers(): void {
+    if (coverTimer != 0) clearTimeout(coverTimer);
+    if (!coverVisible || coverVideos.length == 0) return;
+    coverTimer = setTimeout(() => {
+      coverTimer = 0;
+      if (coverVisible && !pageDisposed) prepareVisibleVideoCovers();
+    }, 100);
+  }
+  // #endif
 
   /** 指定条目的 <video> 元素（每条独立 id：预载后多条常驻，非单实例）。 */
   function getMfdVideoElement(uid: string): UniVideoElement | null {
@@ -1257,6 +1320,9 @@
       if (pageDisposed) {
         return;
       }
+      // #ifdef APP
+      updateChatVideoProgress(mfdVideoKeyOf(v.uid), 0, v.duration);
+      // #endif
       v.playUrl = src;
       // #ifdef APP-IOS
       if (videoStartId.value == v.uid) startSelectedVideo(v.uid);
@@ -1273,6 +1339,7 @@
     }
   }
 
+  // #ifndef APP
   /** 批量预载（onLoad 解析图片后调用）：从上往下逐条顺序预载（顺序下载避免多视频
    *  并发抢带宽；缓存命中零成本回填）。 */
   async function preloadMfdVideos(): Promise<void> {
@@ -1303,9 +1370,8 @@
     }
   }
 
-  /** 视频区点按：已挂载=轻触整面切换播放/暂停（原生中央播放键只覆盖中心小区域，
-   *  表面其余区域 5.13+ 基座不拦截触摸、会冒泡到本层——补齐微信同款整面轻触切换；
-   *  中央键/控制条仍归原生，各自消费各自的触摸不会双触发）；未挂载=占位卡 ▶ 手动预载。 */
+  // #endif
+
   function handleVideoTap(v: ImMergeMedia): void {
     if (v.url.length == 0) {
       return;
@@ -1317,6 +1383,7 @@
     }
     if (videoFullscreen.value) return;
     stopMfdAudio();
+    if (coverLoadingId.value == v.uid) coverLoadingId.value = "";
     if (v.playUrl.length > 0) {
       const el = getMfdVideoElement(v.uid);
       if (el == null) {
@@ -1550,6 +1617,9 @@
             foreignTotal++;
             console.error(`[MergeMedia] 视频地址是发送端本机路径，跨端不可用 url=${vids[mv].url}`);
           }
+          // #ifdef APP
+          if (vids[mv].url.length > 0 && !mergeForeignLocalUrls.has(vids[mv].url)) coverVideos.push(vids[mv]);
+          // #endif
         }
         const auds = rows[k].audios;
         for (let ma = 0; ma < auds.length; ma++) {
@@ -1562,16 +1632,28 @@
       }
       console.error(`[MergeRec] items=${rows.length} images=${imgTotal} foreign=${foreignTotal} firstUrl=${firstImgUrl}`);
       resolveMergeMedia();
+      // #ifndef APP
       preloadMfdVideos();
+      // #endif
     }
   });
 
   onShow((): void => {
+    // #ifdef APP
+    coverVisible = true;
+    scheduleVisibleVideoCovers();
+    // #endif
     // 从文件详情页返回时重估文件卡片下载状态（tick 自增驱动模板重渲，见 downloadTick）
     downloadTick.value = downloadTick.value + 1;
   });
 
   onHide((): void => {
+    // #ifdef APP
+    coverVisible = false;
+    coverPending = false;
+    if (coverTimer != 0) clearTimeout(coverTimer);
+    coverTimer = 0;
+    // #endif
     // 进子页停播（chat.uvue 同款：语音停、视频只暂停不清首帧）；息屏/锁屏/切后台
     // 不停语音——判后台放行续播，见 stopMfdAudioOnHideIfNeeded
     stopMfdAudioOnHideIfNeeded();
@@ -1582,6 +1664,12 @@
 
   onUnload((): void => {
     pageDisposed = true;
+    // #ifdef APP
+    if (coverTimer != 0) clearTimeout(coverTimer);
+    coverServer.close();
+    coverFiles.forEach((path: string): void => { deleteVideoCover(path); });
+    coverFiles.clear();
+    // #endif
     clearStopAudioOnHideTimer();
     destroyMfdAudio();
     pauseMfdVideos();
@@ -1812,11 +1900,31 @@
     justify-content: center;
   }
 
+  .mfd-video__cover {
+    position: absolute;
+    width: 100%;
+    height: 100%;
+    top: 0;
+    left: 0;
+  }
+  .mfd-video__duration {
+    position: absolute;
+    right: 6px;
+    bottom: 6px;
+    padding: 2px 5px;
+    border-radius: 4px;
+    background-color: $nuwax-video-control-bg;
+    font-size: 13px;
+    line-height: 17px;
+    color: #ffffff;
+  }
+
   .mfd-video__play {
-    width: 88rpx;
-    height: 88rpx;
-    border-radius: 44rpx;
-    background-color: rgba(255, 255, 255, 0.18);
+    width: 52px;
+    height: 52px;
+    border-radius: 26px;
+    background-color: $nuwax-video-control-bg;
+    border: 1.5px solid $nuwax-video-play-border;
     display: flex;
     flex-direction: row;
     align-items: center;

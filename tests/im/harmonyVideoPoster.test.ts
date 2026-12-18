@@ -31,13 +31,19 @@ it("uses rotated proportional dimensions and an independent metadata handle on o
 
 it("requests a rotated remote video frame with portrait dimensions", async () => {
   const frame = { release: vi.fn() };
-  const extractor = { fetchMetadata: vi.fn(async () => ({ videoWidth: "1920", videoHeight: "1080", videoOrientation: "90" })), fetchFrameByTime: vi.fn(async () => frame) };
+  const extractor = { fetchMetadata: vi.fn(async () => ({ videoWidth: "1920", videoHeight: "1080", videoOrientation: "90", duration: "12650" })), fetchFrameByTime: vi.fn(async () => frame) };
   const media = { AVImageQueryOptions: { AV_IMAGE_QUERY_NEXT_SYNC: 0 } };
   const image = { createImagePacker: () => ({ packToData: async () => new ArrayBuffer(1), release: () => {} }) };
   const fs = { openSync: () => ({ fd: 1 }), writeSync: () => {}, closeSync: () => {}, OpenMode: { READ_WRITE: 1, CREATE: 2, TRUNC: 4 } };
   const UTSHarmony = { getUIAbilityContext: () => ({ getApplicationContext: () => ({ filesDir: "/cache" }) }) };
   const extract = loadUtsClass("uni_modules/nuwax-video-cover/utssdk/app-harmony/index.uts", "extractFrame", { media, image, fs, UTSHarmony }, "APP-HARMONY");
-  await extract(extractor);
+  const info = { seconds: 0 };
+  await extract(extractor, info, false);
+  expect(info.seconds).toBe(12.65);
+  const cached = { seconds: 0 };
+  expect(await extract(extractor, cached, true)).toBe("");
+  expect(cached.seconds).toBe(12.65);
+  expect(extractor.fetchFrameByTime).toHaveBeenCalledOnce();
   expect(extractor.fetchFrameByTime).toHaveBeenCalledWith(0, 0, { width: 180, height: 320 });
   expect(frame.release).toHaveBeenCalledOnce();
 });

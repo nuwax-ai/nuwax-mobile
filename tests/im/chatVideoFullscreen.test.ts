@@ -149,3 +149,37 @@ describe.each(["ios", "harmony"])("%s chat video control visibility", platform =
   });
 
 });
+
+it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("isolates scrub preview, cancel and release from play toggles on %s", platform => {
+  const source = readFileSync("components/chat-video-bar/chat-video-bar.uvue", "utf8");
+  const script = source.split('<script setup lang="uts">')[1].split("</script>")[0]
+    .replace(/^\s*import [\s\S]*?from "[^"]+";/gm, "");
+  const ref = (value: unknown) => ({ value });
+  const control = loadUtsClass("utils/chatVideoControl.uts",
+    "({ chatVideoCurrentRef, chatVideoDurationRef, chatVideoPlayingRef, formatVideoClock, updateChatVideoProgress })", { ref }, platform);
+  control.updateChatVideoProgress("video", 12, 120);
+  const emit = vi.fn(), seek = vi.fn();
+  const track = { getBoundingClientRect: () => ({ left: 15, width: 100 }) };
+  const api = new Function("scope", `with(scope) {
+    ${transformSync(utsForPlatform(script, platform), {loader:"ts"}).code}
+    return { togglePlay, handleTrackTouch, handleTrackTouchEnd, cancelTrackTouch, curText };
+  }`)({
+    ...control, ref, computed: (fn: Function) => ({ get value() { return fn(); } }),
+    defineProps: () => ({ playerId: "video" }), defineEmits: () => emit, onUnmounted: () => {},
+    uni: { getElementById: (id: string) => id === "video" ? { seek } : track },
+  });
+  const drag = (clientX: number) => api.handleTrackTouch({ touches: [{ clientX }] });
+  drag(65);
+  expect(api.curText.value).toBe("01:00");
+  api.togglePlay();
+  api.cancelTrackTouch();
+  expect(api.curText.value).toBe("00:12");
+  expect(seek).not.toHaveBeenCalled();
+  drag(30);
+  drag(90);
+  api.handleTrackTouchEnd();
+  expect(seek).toHaveBeenCalledExactlyOnceWith(90);
+  expect(emit).not.toHaveBeenCalled();
+  api.togglePlay();
+  expect(emit).toHaveBeenCalledExactlyOnceWith("toggle");
+});

@@ -33,4 +33,4 @@
 
 ## 卡片聚合演示
 
-开发环境从「我的 → 消息卡片演示」进入，页面路由为 `/subpackages/pages/im-cards-demo/im-cards-demo`。待办、文档、会议及通用卡使用聊天页相同的展示组件；样例数据位于 `subpackages/pages/im-cards-demo/im-cards-demo-data.uts`。点击仅改变本地演示状态并提示，不发送消息、投票或进入真实会议；重置可恢复初始状态。无权限文档、禁用动作等边界状态也可在同一页观察。投票、AI 任务、日程、待办及位置均使用本地样例和聊天共享组件；演示不等于真实服务联调。
+开发环境从「我的 → 消息卡片演示」进入，页面路由为 `/subpackages/pages/im-cards-demo/im-cards-demo`。待办、文档、会议及通用卡使用聊天页相同的展示组件；样例数据位于 `subpackages/pages/im-cards-demo/im-cards-demo-data.uts`。App 上点击位置样例会打开[高德网页详情](../engineering/im-location-webview.md)，其余卡片点击仅改变本地演示状态并提示，不发送消息、投票或进入真实会议；重置可恢复初始状态。无权限文档、禁用动作等边界状态也可在同一页观察。投票、AI 任务、日程、待办及位置均使用本地样例和聊天共享组件；演示不等于真实服务联调。

@@ -2,27 +2,19 @@
   <view class="location-page">
     <custom-nav-bar :title="t('Mobile.Message.locationCard')" hasSafetyZone :showBack="true" />
     <view v-if="request != null" class="content">
-      <native-view v-if="phase == 'loading' || phase == 'ready'" class="map" @init="initMap" />
-      <view v-else class="message">
-        <template v-if="phase == 'notice'">
-          <text class="hint">{{ t('Mobile.Location.notice') }}</text>
-          <text class="action" @click="showPolicy">{{ t('Mobile.Location.policy') }}</text>
-          <text class="button" @click="loadMap">{{ t('Mobile.Location.accept') }}</text>
-        </template>
-        <text v-else-if="phase == 'missing'" class="hint">{{ t('Mobile.Location.noKey') }}</text>
-        <template v-else>
-          <text class="hint">{{ t('Mobile.Location.failed') }}</text>
-          <text class="button" @click="loadMap">{{ t('Mobile.Common.retry') }}</text>
-        </template>
-      </view>
+      <location-web-map :key="revision" :source="source" class="map" />
       <view class="details">
-        <text v-if="phase == 'loading'" class="hint">{{ t('Mobile.Page.loading') }}</text>
-        <text class="name" :lines="2">{{ point.name.length > 0 ? point.name : t('Mobile.Message.locationCard') }}</text>
-        <text v-if="point.address.length > 0" class="hint" :lines="3">{{ point.address }}</text>
-        <text class="hint">{{ point.longitude.toFixed(6) }}, {{ point.latitude.toFixed(6) }}</text>
-        <text v-if="demo && phase == 'ready'" class="action" @click="toggleDemo">{{ running ? t('Mobile.Location.stop') : t('Mobile.Location.simulate') }}</text>
-        <text v-if="demo" class="action" @click="copyAppId">{{ t('Mobile.Location.copyAppId') }}</text>
-        <text class="action" @click="openWeb">{{ t('Mobile.Location.web') }}</text>
+        <text v-if="multi" class="name">{{ t('Mobile.Location.example') }}</text>
+        <template v-else>
+          <text class="name" :lines="2">{{ point.name.length > 0 ? point.name : t('Mobile.Message.locationCard') }}</text>
+          <text v-if="point.address.length > 0" class="address" :lines="3">{{ point.address }}</text>
+          <text class="coordinates">{{ point.longitude.toFixed(6) }}, {{ point.latitude.toFixed(6) }}</text>
+        </template>
+        <view class="actions">
+          <text class="action" @click="refresh">{{ t('Mobile.Share.refresh') }}</text>
+          <text v-if="demo" class="action" @click="toggleDemo">{{ multi ? t('Mobile.Location.single') : t('Mobile.Location.multi') }}</text>
+          <text v-else class="action" @click="copyLink">{{ t('Mobile.Location.copyLink') }}</text>
+        </view>
       </view>
     </view>
   </view>
@@ -32,167 +24,85 @@
 import { ref } from "vue";
 import { onLoad, onShow, onHide, onUnload } from "@dcloudio/uni-app";
 import { emptyI18nParams, t as translate } from "@/utils/i18n";
-import { handleExternalLinkInWebview } from "@/utils/system";
 import eventBus from "@/utils/eventBus";
 import { getImSessionStamp, IM_SESSION_CLEARED } from "@/utils/im/imSessionScope";
 import { ImLocationCard, imLocationMarkerUrl } from "@/utils/im/imLocationCard";
-import { LocationPreview, takeLocationPreview } from "@/utils/im/imLocationPreview";
-import { signedMapAppId, attachLocationMap, hasNativeMapKey, releaseLocationMap, setLocationMapVisible, stepLocationMapDemo } from "@/uni_modules/nuwax-amap";
+import { LocationPreview, takeLocationPreview, locationDemoMapUrl } from "@/utils/im/imLocationPreview";
+import LocationWebMap from "./location-web-map.uvue";
 
 const request = ref<LocationPreview | null>(null);
 const point = ref<ImLocationCard>(new ImLocationCard());
-const phase = ref("notice");
+const source = ref("");
 const demo = ref(false);
-const running = ref(false);
-let handle = 0;
-let generation = 0;
-let timeout = 0;
-let timer = 0;
-let step = 0;
+const multi = ref(false);
+const revision = ref(0);
 let visible = false;
 
 function t(key: string): string {
   return translate(key, emptyI18nParams(), "");
 }
 
-function stopTimer(): void {
-  if (timer != 0) clearInterval(timer);
-  timer = 0;
-}
-
-function disposeMap(): void {
-  generation += 1;
-  stopTimer();
-  running.value = false;
-  if (timeout != 0) clearTimeout(timeout);
-  timeout = 0;
-  if (handle != 0) releaseLocationMap(handle);
-  handle = 0;
-}
-
 function clearPreview(_data: any): void {
-  disposeMap();
   request.value = null;
   point.value = new ImLocationCard();
+  source.value = "";
   if (visible) uni.navigateBack();
 }
 
-function copyAppId(): void {
-  if (!demo.value) return;
-  const data = signedMapAppId();
-  if (data.length == 0) {
-    uni.showToast({ title: t("Mobile.Common.copyFailed"), icon: "none" });
-    return;
-  }
+function refresh(): void {
+  revision.value += 1;
+}
+
+function toggleDemo(): void {
+  if (!demo.value || request.value == null) return;
+  multi.value = !multi.value;
+  source.value = multi.value ? locationDemoMapUrl() : imLocationMarkerUrl(point.value);
+  refresh();
+}
+
+function copyLink(): void {
+  // Only share the original point, never a URL reached inside a third-party page.
+  const preview = request.value;
+  if (preview == null || preview.demo || preview.stamp != getImSessionStamp()) return;
   uni.setClipboardData({
-    data,
+    data: imLocationMarkerUrl(preview.point),
+    success: (): void => { uni.showToast({ title: t("Mobile.Common.copySuccess"), icon: "none" }); },
     fail: (): void => { uni.showToast({ title: t("Mobile.Common.copyFailed"), icon: "none" }); }
   });
 }
 
-function showPolicy(): void {
-  handleExternalLinkInWebview("https://lbs.amap.com/pages/privacy/", t("Mobile.Location.policy"));
-}
-
-function openWeb(): void {
-  if (request.value != null) handleExternalLinkInWebview(imLocationMarkerUrl(point.value), t("Mobile.Message.locationCard"));
-}
-
-function failMap(): void {
-  disposeMap();
-  phase.value = "error";
-}
-
-function loadMap(): void {
-  if (request.value == null || (phase.value != "notice" && phase.value != "error")) return;
-  const current = ++generation;
-  phase.value = "loading";
-  timeout = setTimeout((): void => {
-    if (current == generation && phase.value == "loading") failMap();
-  }, 12000);
-}
-
-function initMap(event: any): void {
-  if (phase.value != "loading" || handle != 0 || request.value == null) return;
-  const current = generation;
-  const element = (event as UniNativeViewInitEvent).detail.element;
-  handle = attachLocationMap(element, point.value.latitude, point.value.longitude, (loaded: boolean): void => {
-    // Avoid tearing down the native view inside an SDK callback.
-    setTimeout((): void => {
-      if (current != generation) return;
-      if (!loaded) {
-        failMap();
-        return;
-      }
-      if (timeout != 0) clearTimeout(timeout);
-      timeout = 0;
-      phase.value = "ready";
-    }, 0);
-  });
-  if (handle == 0) failMap();
-  else if (!visible) setLocationMapVisible(handle, false);
-}
-
-function refreshTimer(): void {
-  stopTimer();
-  if (!demo.value || !running.value || !visible || phase.value != "ready") return;
-  timer = setInterval((): void => {
-    step += 1;
-    stepLocationMapDemo(handle, step);
-  }, 3000);
-}
-
-function toggleDemo(): void {
-  if (!demo.value || phase.value != "ready") return;
-  running.value = !running.value;
-  step = 0;
-  stepLocationMapDemo(handle, running.value ? 0 : -1);
-  refreshTimer();
-}
-
 onLoad((options: any): void => {
   if (options == null) return;
-  const params = options as UTSJSONObject;
-  const id = params["id"];
+  const id = (options as UTSJSONObject)["id"];
   if (typeof id != "string") return;
   const preview = takeLocationPreview(id as string);
   if (preview == null) return;
-  request.value = preview;
   point.value = preview.point;
   demo.value = preview.demo;
-  if (!hasNativeMapKey()) phase.value = "missing";
+  source.value = imLocationMarkerUrl(preview.point);
+  request.value = preview;
   eventBus.on(IM_SESSION_CLEARED, clearPreview);
 });
 onShow((): void => {
   visible = true;
   const preview = request.value;
-  if (preview == null || preview.stamp != getImSessionStamp()) {
-    clearPreview(null);
-    return;
-  }
-  if (handle != 0) setLocationMapVisible(handle, true);
-  refreshTimer();
+  if (preview == null || preview.stamp != getImSessionStamp()) clearPreview(null);
 });
-onHide((): void => {
-  visible = false;
-  stopTimer();
-  if (handle != 0) setLocationMapVisible(handle, false);
-});
+onHide((): void => { visible = false; });
 onUnload((): void => {
   visible = false;
   eventBus.off(IM_SESSION_CLEARED, clearPreview);
-  disposeMap();
 });
 </script>
 
 <style scoped>
 .location-page { flex: 1; background-color: #ffffff; }
 .content { flex: 1; }
-.map { flex: 1; width: 100%; }
-.message { flex: 1; justify-content: center; align-items: center; padding: 24px; background-color: #f3f6f9; }
+.map { flex: 1; min-height: 0; }
 .details { padding: 16px 20px 28px; }
 .name { font-size: 18px; font-weight: bold; color: #1f2329; }
-.hint { font-size: 14px; line-height: 21px; margin-top: 6px; color: #555e70; }
-.action { color: #265ed7; font-size: 15px; padding: 12px 0; }
-.button { background-color: #265ed7; color: #ffffff; border-radius: 10px; padding: 12px 20px; margin-top: 10px; }
+.address { font-size: 14px; line-height: 21px; margin-top: 6px; color: #555e70; }
+.coordinates { font-size: 12px; color: #687386; margin-top: 6px; }
+.actions { flex-direction: row; margin-top: 12px; }
+.action { flex: 1; color: #245bdb; background-color: #f2f6ff; font-size: 14px; text-align: center; border-radius: 10px; padding: 12px 0; margin: 0 3px; }
 </style>

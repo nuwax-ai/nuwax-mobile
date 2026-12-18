@@ -75,7 +75,9 @@ export class ChatComposer {
   readonly quickCreateRange = ref<ImQuickCreateRange>(new ImQuickCreateRange());
   private readonly creationAssistantId = ref<number>(readDefaultIMAgentId(readCachedTenantConfig()));
   private readonly creationAssistantUserId = ref<string>(readDefaultIMAgentUserId(readCachedTenantConfig()));
-  private readonly quickCreatePending = ref<boolean>(false);
+  private readonly applyingQuickCreate = ref<boolean>(false);
+  readonly taskCreating = ref<boolean>(false);
+  private readonly quickCreatePending = computed((): boolean => this.applyingQuickCreate.value || this.taskCreating.value);
   launchedBotCreation = false;
   readonly isCreationAssistant = computed((): boolean => {
     const session = this.view.session;
@@ -474,11 +476,14 @@ export class ChatComposer {
   // ★被禁言时恒灰（canSend 驱动发送键的蓝色/灰色与点击态）
   readonly canSend = computed(
     (): boolean => {
-      if (this.composerLocked.value) return false;
+      if (this.composerLocked.value || this.taskCreating.value) return false;
       if (this.quickCreateKind.value == "task") return !this.quickCreatePending.value && this.inputText.value.trim().length > 0;
       return this.inputText.value.trim().length > 0 || this.view.attachments.stagedImages.value.length > 0;
     },
   );
+
+  // 主坞和展开面板共用一个模板绑定，避免增加 Android 渲染函数的捕获参数。
+  readonly sendButtonState = computed((): string => this.taskCreating.value ? "creating" : this.canSend.value ? "ready" : "disabled");
 
   readonly quoteTarget = ref<QuoteTargetInfo | null>(null);
 
@@ -1011,7 +1016,7 @@ export class ChatComposer {
 
   async openBotCreationChat(): Promise<void> {
     if (this.quickCreatePending.value) return;
-    this.quickCreatePending.value = true;
+    this.applyingQuickCreate.value = true;
     try {
       const agentId = await resolveDefaultIMAgentId();
       if (!this.view.session.isChatActive() || this.panelMode.value != "plus") return;
@@ -1029,7 +1034,7 @@ export class ChatComposer {
         return;
       }
       if (assistantConvId == this.view.session.convId.value) {
-        this.quickCreatePending.value = false;
+        this.applyingQuickCreate.value = false;
         await this.applyImQuickCreate("bot", "", true);
         return;
       }
@@ -1042,7 +1047,7 @@ export class ChatComposer {
     } catch (_error) {
       if (this.view.session.isChatActive()) uni.showToast({ title: t("Mobile.Message.openChatFailed"), icon: "none" });
     } finally {
-      this.quickCreatePending.value = false;
+      this.applyingQuickCreate.value = false;
     }
   }
 
@@ -1066,7 +1071,7 @@ export class ChatComposer {
     const groupMention = this.view.session.isGroupLike.value && (kind == "vote" || kind == "todo" || kind == "schedule");
     const groupVote = groupMention && kind == "vote";
     const before = this.inputText.value;
-    this.quickCreatePending.value = true;
+    this.applyingQuickCreate.value = true;
     try {
       const token = groupMention ? await this.quickCreateGroupToken() : "";
       if (!this.view.session.isChatActive() || (fromPlus && this.panelMode.value != "plus")) return;
@@ -1099,7 +1104,7 @@ export class ChatComposer {
         this.applyAndroidQuickCreateSelection();
       });
     } finally {
-      this.quickCreatePending.value = false;
+      this.applyingQuickCreate.value = false;
     }
   }
 
@@ -1562,13 +1567,13 @@ export class ChatComposer {
     const isCurrent = (): boolean => session.isChatCurrent() && session.convId.value == convId;
     if (this.quickCreatePending.value || !session.isChatActive() || convId.length == 0 || prompt.length == 0 ||
         !this.isPlusTileAvailable("task") || this.rejectIfMuted()) return;
-    this.quickCreatePending.value = true;
-    this.closeGuidePromptSheet();
-    // 创建会话和等待首包可能耗时数秒。先回到消息末尾，链接入列后再跟随新卡片。
-    this.view.timeline.entryFollowLatest = true;
-    this.view.timeline.scrollToBottom(true);
-    uni.showToast({ title: t("Mobile.TaskCenter.creating"), icon: "none" });
+    const submittedText = this.inputText.value;
+    this.taskCreating.value = true;
     try {
+      this.closeGuidePromptSheet();
+      // 创建会话和等待首包可能耗时数秒。先回到消息末尾，链接入列后再跟随新卡片。
+      this.view.timeline.entryFollowLatest = true;
+      this.view.timeline.scrollToBottom(true);
       if (this.view.navigation.taskScopedAgentId() < 0) await session.loadConvInfo();
       if (!isCurrent()) return;
       const scope = this.view.navigation.taskScopedAgentId();
@@ -1585,8 +1590,8 @@ export class ChatComposer {
         return;
       }
       this.view.delivery.sendTaskLink(link);
-      // 等待首包时用户可能已修改草稿或切到其他引导，不能清掉新的输入。
-      if (this.quickCreateKind.value == "task" && this.inputText.value.trim() == prompt) {
+      // 任务已创建，链接投递失败由消息行重试。只清掉本次提交的原文，保留等待期间的新输入。
+      if (this.quickCreateKind.value == "task" && this.inputText.value == submittedText && submittedText.trim() == prompt) {
         this.clearQuickCreate();
         this.inputText.value = "";
         this.flushChatDraft();
@@ -1594,7 +1599,7 @@ export class ChatComposer {
     } catch (_error) {
       if (isCurrent()) uni.showToast({ title: t("Mobile.TaskCenter.startUnconfirmed"), icon: "none" });
     } finally {
-      this.quickCreatePending.value = false;
+      this.taskCreating.value = false;
     }
   }
 

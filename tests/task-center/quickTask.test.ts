@@ -72,7 +72,7 @@ function harness(platform = "H5") {
   view.delivery = new Delivery(view);
   composer.panelMode.value = "plus";
   composer.handlePlusPanelTile("task");
-  return { view, composer, create, detail, service, send, emit, update, journal, failed, focus, uni: scope.uni };
+  return { view, composer, create, detail, service, send, emit, update, journal, failed, focus, uni: scope.uni, saveDraft: scope.setChatDraft };
 }
 
 it("选词只预填，发送时用修改后的提示词创建一次任务，原会话只收到任务链接", async () => {
@@ -90,9 +90,10 @@ it("选词只预填，发送时用修改后的提示词创建一次任务，原�
   expect(h.create).not.toHaveBeenCalled();
   expect(h.view.timeline.scrollToBottom).not.toHaveBeenCalled();
   h.composer.inputText.value = "每周汇总本周工作";
-  expect(h.composer.canSend.value).toBe(true);
+  expect(h.composer.sendButtonState.value).toBe("ready");
   h.view.delivery.handleSend();
   expect(h.composer.canSend.value).toBe(false);
+  expect(h.composer.sendButtonState.value).toBe("creating");
   h.view.delivery.handleSend();
   expect(h.view.timeline.entryFollowLatest).toBe(true);
   expect(h.view.timeline.scrollToBottom).toHaveBeenCalledExactlyOnceWith(true);
@@ -101,6 +102,9 @@ it("选词只预填，发送时用修改后的提示词创建一次任务，原�
   expect(h.service.mock.calls[0][0]).toMatchObject({ conversationId: 902, message: "每周汇总本周工作", attachments: [] });
   h.emit({ eventType: "HEART_BEAT" });
   expect(h.send).not.toHaveBeenCalled();
+  expect(h.composer.inputText.value).toBe("每周汇总本周工作");
+  expect(h.composer.sendButtonState.value).toBe("creating");
+  expect(h.uni.showToast).not.toHaveBeenCalled();
   h.emit({ eventType: "PROCESSING" });
   h.emit({ eventType: "MESSAGE" });
   await vi.waitFor(() => expect(h.send).toHaveBeenCalledOnce());
@@ -112,6 +116,9 @@ it("选词只预填，发送时用修改后的提示词创建一次任务，原�
   expect(h.update).toHaveBeenCalledExactlyOnceWith(902, "每周汇总本周工作");
   expect(h.composer.inputText.value).toBe("");
   expect(h.composer.quickCreateLabel.value).toBe("");
+  expect(h.composer.sendButtonState.value).toBe("disabled");
+  expect(h.saveDraft).toHaveBeenLastCalledWith("original", "", [], [], false);
+  expect(h.uni.showToast).not.toHaveBeenCalled();
   expect(h.uni.navigateTo).not.toHaveBeenCalled();
   expect(await loadImTaskCard(parseImTaskLinks(url)[0])).toMatchObject({ title: "每周汇总本周工作", status: "EXECUTING" });
   expect(request).not.toHaveBeenCalled();
@@ -224,6 +231,8 @@ it("首包报错且回读未执行时不发链接，不自动重放提示词", a
   expect(h.send).not.toHaveBeenCalled();
   expect(h.composer.inputText.value).toBe("测试");
   expect(h.composer.quickCreateLabel.value).toBe("Mobile.ImCreate.task");
+  expect(h.composer.sendButtonState.value).toBe("ready");
+  expect(h.uni.showToast).toHaveBeenCalledExactlyOnceWith({ title: "Mobile.TaskCenter.startUnconfirmed", icon: "none" });
 });
 
 it("IM 投递失败重试只重发原地址和幂等键，不再次创建或执行", async () => {

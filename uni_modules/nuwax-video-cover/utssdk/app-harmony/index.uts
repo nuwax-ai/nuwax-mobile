@@ -22,8 +22,15 @@ async function writeCover(frame: image.PixelMap): Promise<string> {
   } finally { packer.release(); }
 }
 
-async function extractFrame(extractor: media.AVMetadataExtractor): Promise<string> {
+class CoverInfo {
+  seconds: number = 0;
+}
+
+async function extractFrame(extractor: media.AVMetadataExtractor, info: CoverInfo, metadataOnly: boolean): Promise<string> {
   const metadata = await extractor.fetchMetadata();
+  const ms = metadata.duration != null ? parseFloat(metadata.duration!) : 0;
+  if (Number.isFinite(ms) && ms > 0) info.seconds = ms / 1000;
+  if (metadataOnly) return "";
   let width = metadata.videoWidth != null ? parseInt(metadata.videoWidth!) : 0;
   let height = metadata.videoHeight != null ? parseInt(metadata.videoHeight!) : 0;
   const rotation = metadata.videoOrientation != null ? parseInt(metadata.videoOrientation!) : 0;
@@ -51,26 +58,32 @@ async function extractLocalScaledCover(path: string): Promise<string> {
   }
 }
 
-async function createCover(source: string): Promise<string> {
+async function createCover(source: string, info: CoverInfo, metadataOnly: boolean): Promise<string> {
   let path = nativePath(source);
   if (path.startsWith("file://")) path = path.substring(7);
   if (path.length == 0) return "";
-  if (!path.startsWith("http://") && !path.startsWith("https://")) {
-    try { return await extractLocalScaledCover(path); } catch (_error) { /* Fall back on older systems. */ }
-  }
+  const remote = path.startsWith("http://") || path.startsWith("https://");
   try {
     const extractor = await media.createAVMetadataExtractor();
     let fd = -1;
     try {
-      if (path.startsWith("http://") || path.startsWith("https://")) {
+      if (remote) {
         // API 20: network on-demand thumbnail extraction, without a full local file.
         extractor.setUrlSource(path);
-        return await extractFrame(extractor);
+        return await extractFrame(extractor, info, metadataOnly);
       }
       const file = fs.openSync(path, fs.OpenMode.READ_ONLY);
       fd = file.fd;
       extractor.fdSrc = { fd: fd };
-      return await extractFrame(extractor);
+      // 元数据与等比缩放分开持有 fd，保留旧系统的首帧兼容路径。
+      if (!metadataOnly) {
+        try {
+          const cover = await extractLocalScaledCover(path);
+          try { await extractFrame(extractor, info, true); } catch (_error) {}
+          return cover;
+        } catch (_error) {}
+      }
+      return await extractFrame(extractor, info, metadataOnly);
     } finally {
       try { await extractor.release(); } catch (_releaseError) {}
       if (fd >= 0) fs.closeSync(fd);
@@ -78,8 +91,9 @@ async function createCover(source: string): Promise<string> {
   } catch (_error) { return ""; }
 }
 
-export function buildVideoCover(source: string, callback: (path: string) => void): void {
-  createCover(source).then((path: string): void => { callback(path); }, (_error: any | null): void => { callback(""); });
+export function buildVideoCover(source: string, callback: (path: string, seconds: number) => void, metadataOnly: boolean): void {
+  const info = new CoverInfo();
+  createCover(source, info, metadataOnly).then((path: string): void => { callback(path, info.seconds); }, (_error: any | null): void => { callback("", 0); });
 }
 
 export function deleteVideoCover(path: string): void {

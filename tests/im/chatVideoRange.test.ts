@@ -112,6 +112,16 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("reuses playback ranges and p
   const secondKey = "/api/f/s3/movie2.mp4";
   let session = open();
   try {
+    const external = await session.server.directCoverAddress(host + "/signed");
+    await read(external, 0, 64);
+    const fetched = requested.slice();
+    const blocked = await fetch(external, { headers: { Range: "bytes=24500-24599" } });
+    await expect(blocked.arrayBuffer()).rejects.toThrow();
+    await read(external, 0, 64);
+    expect(requested).toEqual(fetched);
+    expect(sign).not.toHaveBeenCalled();
+    session.server.releaseCover(external);
+    requested.length = 0;
     fs.writeFileSync(join(dir, "picture"), "test-image");
     const cover = await address(session, true);
     expect(requested).toEqual([]);

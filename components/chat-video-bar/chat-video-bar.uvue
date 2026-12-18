@@ -1,24 +1,6 @@
 <template>
-  <!-- 自绘视频控制条（App 三端统一）：播放/暂停 + 当前时间 + 可拖动进度 + 总时长 + 全屏键。
-       为什么要自绘：系统 controls 的时间文案/全屏键都由平台播放器绘制，字号与排布没有
-       任何接口可调（鸿蒙 ArkUI Video.controls 只收一个 boolean），时长一长（如 01:23:45）
-       就把最右侧的全屏键挤出可视区。自绘后所有元素宽度都是我们的：时间文案固定 10px 定宽，
-       进度条 flex 吃掉余量，全屏键恒在最右、永不被挤走。
-
-       ★与 <video> 必须是兄弟节点，不能是子节点：iOS 往 <video> 里挂节点，全屏切换时
-       子节点销毁直接闪退（#22070 未修复）。页面侧把本组件放在 <video> 之后、同一个
-       position:relative 的容器里，由容器 overflow:hidden 裁圆角。
-
-       零页面绑定：进度/播放态读 utils/chatVideoControl.uts 的模块级 ref（timeupdate 每秒
-       数拍，写页面级 reactive 会整列表重渲）；操作直接按 playerId 取 UniVideoElement
-       （play/pause/seek/requestFullScreen 都在元素 API 上，无 currentTime/duration getter，
-       进度只能由页面 @timeupdate 喂进来）。
-
-       ★全屏态：系统全屏里的退出键与控制条共用同一闸门（controls），所以页面模板是
-       `:controls="videoFullscreen"`——行内 false（本组件接管），一进全屏 true（系统条
-       带退出键回来）。全屏态在 utils/chatVideoControl.uts，本组件进全屏前乐观置位。
-       Android 会话另按原生容器实际位置开关系统条，切换期间暂隐藏自绘条；
-       原位布局完成后恢复完整自绘播放/时间/进度条，避免两套控制同时出现在缩略视频上。 -->
+  <!-- 与 video 兄弟挂载，避免 iOS 全屏时销毁播放器子节点。画面点击独立接收，
+       长按与滚动仍交给消息行，只有控制条拦截触摸。 -->
   <view
     class="cvb"
     <!-- #ifdef APP-ANDROID -->
@@ -27,42 +9,44 @@
     <!-- #ifdef APP-IOS || APP-HARMONY -->
     v-show="fullscreenChatVideoHiddenBarPlayerId != props.playerId"
     <!-- #endif -->
-    @click.stop="blockTap"
-    @touchstart.stop="blockTouch"
-    @touchmove.stop="blockTouch"
-    @touchend.stop="blockTouch"
+    @click.stop="togglePlay"
   >
-    <!-- 播放/暂停：▶ 用 PNG（各平台字体字形度量不一，PNG 光学居中三端一致），
-         ❚❚ 用两个纯 view 画（不依赖字体/图标资源） -->
-    <view class="cvb__btn" @click.stop="togglePlay">
-      <view v-if="playing" class="cvb__pause">
-        <view class="cvb__pause-bar" />
-        <view class="cvb__pause-bar" />
-      </view>
-      <image v-else class="cvb__play" src="/static/images/icon-video-play.png" mode="aspectFit" />
-    </view>
-    <text class="cvb__time">{{ curText }}</text>
-    <!-- 进度：外层 20px 高做热区（2px 的细条按不住），内层细条 + 圆点 -->
-    <view
-      :id="trackId"
-      class="cvb__track"
-      @touchstart.stop="handleTrackTouch($event)"
-      @touchmove.stop="handleTrackTouch($event)"
-      @touchend.stop="handleTrackTouchEnd"
-      @touchcancel.stop="handleTrackTouchEnd"
-    >
-      <view class="cvb__track-bg">
-        <view class="cvb__track-fill" :style="{ width: pctText }" />
-        <view v-if="hasDuration" class="cvb__track-dot" :style="{ left: pctText }" />
+    <view class="cvb__surface">
+      <text v-if="dragPct >= 0" class="cvb__preview">{{ curText }} / {{ durText }}</text>
+      <view v-else-if="!playing" class="cvb__resume">
+        <image class="cvb__resume-icon" src="/static/images/icon-video-play.png" mode="aspectFit" />
       </view>
     </view>
-    <text class="cvb__time cvb__time--total">{{ durText }}</text>
-    <!-- 全屏键：四角括号纯 view 绘制（同原 Android 兜底键，不依赖字体字形） -->
-    <view class="cvb__btn cvb__btn--fs" @click.stop="toggleFullscreen">
-      <view class="cvb__corner cvb__corner--tl" />
-      <view class="cvb__corner cvb__corner--tr" />
-      <view class="cvb__corner cvb__corner--bl" />
-      <view class="cvb__corner cvb__corner--br" />
+    <view class="cvb__bar" @click.stop="blockTap" @touchstart.stop="blockTouch"
+      @touchmove.stop="blockTouch" @touchend.stop="blockTouch" @touchcancel.stop="blockTouch">
+      <view class="cvb__btn" @click.stop="togglePlay">
+        <view v-if="playing" class="cvb__pause">
+          <view class="cvb__pause-bar" />
+          <view class="cvb__pause-bar" />
+        </view>
+        <image v-else class="cvb__play" src="/static/images/icon-video-play.png" mode="aspectFit" />
+      </view>
+      <view
+        :id="trackId"
+        class="cvb__track"
+        @click.stop="blockTap"
+        @touchstart.stop="handleTrackTouch($event)"
+        @touchmove.stop="handleTrackTouch($event)"
+        @touchend.stop="handleTrackTouchEnd"
+        @touchcancel.stop="cancelTrackTouch"
+      >
+        <text class="cvb__time">{{ clockText }}</text>
+        <view class="cvb__track-bg">
+          <view class="cvb__track-fill" :style="{ width: pctText }" />
+          <view v-if="hasDuration" class="cvb__track-dot" :style="{ left: pctText }" />
+        </view>
+      </view>
+      <view class="cvb__btn" @click.stop="toggleFullscreen">
+        <view class="cvb__corner cvb__corner--tl" />
+        <view class="cvb__corner cvb__corner--tr" />
+        <view class="cvb__corner cvb__corner--bl" />
+        <view class="cvb__corner cvb__corner--br" />
+      </view>
     </view>
   </view>
 </template>
@@ -71,6 +55,7 @@
   import { computed, nextTick, onUnmounted, ref } from "vue";
   import {
     beginChatVideoFullscreen,
+    formatVideoClock,
     chatVideoCurrentRef,
     chatVideoDurationRef,
     chatVideoPlayingRef,
@@ -90,6 +75,7 @@
     /** <video> 的元素 id（进度/播放态按它索引，操作也按它取元素）。 */
     playerId: string;
   }>();
+  const emit = defineEmits<{ toggle: [] }>();
   let fullscreenRequestPending = false;
   let barDisposed = false;
 
@@ -113,32 +99,19 @@
 
   /** 拖动中的比例（0-100，-1=未拖动）：按下即跟手反馈，松手才真正 seek。 */
   const dragPct = ref<number>(-1);
-  /** 上次 seek 时间（拖动 seek 节流，避免一帧一次 seek 卡播放器）。 */
-  let lastSeekAt = 0;
-
   /** 播放态（模板直读 computed，App-Android 方法调用绑定不收集方法体内依赖）。 */
   const playing = computed<boolean>((): boolean => playingRef.value);
   const hasDuration = computed<boolean>((): boolean => durRef.value > 0);
 
-  /** 00:12 / 1:02:03（>1 小时才出小时位，宽度仍在定宽内）。 */
-  function formatClock(seconds: number): string {
-    if (!(seconds > 0)) {
-      return "00:00";
-    }
-    const total = Math.floor(seconds);
-    const h = Math.floor(total / 3600);
-    const m = Math.floor((total % 3600) / 60);
-    const s = total % 60;
-    const mText = m < 10 ? `0${m}` : `${m}`;
-    const sText = s < 10 ? `0${s}` : `${s}`;
-    if (h > 0) {
-      return `${h}:${mText}:${sText}`;
-    }
-    return `${mText}:${sText}`;
-  }
+  const curText = computed<string>((): string => formatVideoClock(
+    dragPct.value >= 0 ? durRef.value * dragPct.value / 100 : curRef.value));
+  const durText = computed<string>((): string => formatVideoClock(durRef.value));
 
-  const curText = computed<string>((): string => formatClock(curRef.value));
-  const durText = computed<string>((): string => formatClock(durRef.value));
+  // 小卡片上小时位会挤到两侧按钮，长视频在拖动预览中显示完整时间对。
+  const clockText = computed<string>((): string => {
+    if (!hasDuration.value || durRef.value >= 3600) return curText.value;
+    return `${curText.value} / ${durText.value}`;
+  });
 
   /** 进度条宽度（拖动中跟手，否则按真实进度）。 */
   const pctText = computed<string>((): string => {
@@ -177,15 +150,8 @@
   }
 
   function togglePlay(): void {
-    const el = playerElement();
-    if (el == null) {
-      return;
-    }
-    if (playing.value) {
-      el.pause();
-    } else {
-      el.play();
-    }
+    // 共用消息行的多选、长按、语音互斥和通话占用判断。
+    if (dragPct.value < 0 && !fullscreenRequestPending) emit("toggle");
   }
 
   /** 复用当前播放器进入原生全屏；先提交 controls，避免全屏层没有退出键。 */
@@ -264,8 +230,9 @@
     el.seek(r * dur);
   }
 
-  /** 轨道触摸：按下/拖动都只更新跟手比例，松手（或 120ms 节流到点）才 seek。 */
+  /** 轨道触摸：按下/拖动都只更新跟手比例，松手才 seek，取消滚动时不跳转。 */
   function handleTrackTouch(eventValue: Any): void {
+    if (!hasDuration.value) return;
     const event = eventValue as UniTouchEvent;
     const touches = event.touches;
     if (touches.length == 0) {
@@ -281,12 +248,10 @@
       return;
     }
     dragPct.value = Math.round(ratio * 1000) / 10;
-    // 拖动途中低频真 seek，控制条圆点不至于和画面差太远；松手再补最终位置
-    const now = Date.now();
-    if (now - lastSeekAt >= 120) {
-      lastSeekAt = now;
-      seekToRatio(ratio);
-    }
+  }
+
+  function cancelTrackTouch(): void {
+    dragPct.value = -1;
   }
 
   function handleTrackTouchEnd(): void {
@@ -298,150 +263,153 @@
 </script>
 
 <style lang="scss" scoped>
-  /* 底部覆盖条：24px 高、半透明黑。不用 padding（绝对定位 + left/right:0 下
-     content-box 会把内边距算到容器外、右端被父级裁掉），内边距改由首尾子项 margin 提供。
-     z-index 压过 <video> 内部的中央播放键盖层（框架里 .uni-video-cover 是 zIndex:10）：
-     未起播时那层透明盖层盖满整块，不给 z-index 本组件按钮会点不到。 */
   .cvb {
     position: absolute;
     left: 0;
     right: 0;
+    top: 0;
     bottom: 0;
-    height: 24px;
     z-index: 20;
     display: flex;
+    flex-direction: column;
+  }
+  .cvb__surface {
+    flex: 1;
+    align-items: center;
+    justify-content: center;
+    background-color: rgba(0, 0, 0, 0.01);
+  }
+  .cvb__resume {
+    width: 48px;
+    height: 48px;
+    border-radius: 24px;
+    align-items: center;
+    justify-content: center;
+    background-color: $nuwax-video-control-bg;
+    border: 1.5px solid $nuwax-video-play-border;
+  }
+  .cvb__resume-icon {
+    width: 30px;
+    height: 30px;
+    margin-left: 2px;
+  }
+  .cvb__preview {
+    color: #ffffff;
+    font-size: 14px;
+    font-weight: 600;
+    background-color: rgba(0, 0, 0, 0.65);
+    border-radius: 6px;
+    padding: 5px 8px;
+  }
+  .cvb__bar {
+    height: 44px;
+    flex-shrink: 0;
     flex-direction: row;
     align-items: center;
-    background-color: rgba(0, 0, 0, 0.42);
+    background-color: $nuwax-video-control-bg;
   }
-
   .cvb__btn {
-    width: 24px;
-    height: 24px;
-    margin-left: 2px;
+    width: 44px;
+    height: 44px;
     flex-shrink: 0;
-    display: flex;
-    flex-direction: row;
     align-items: center;
     justify-content: center;
     position: relative;
   }
-
   .cvb__play {
-    width: 13px;
-    height: 13px;
+    width: 23px;
+    height: 23px;
     margin-left: 1px;
   }
-
   .cvb__pause {
-    display: flex;
     flex-direction: row;
     align-items: center;
   }
-
   .cvb__pause-bar {
-    width: 3px;
-    height: 10px;
-    margin-left: 1px;
-    margin-right: 1px;
+    width: 4px;
+    height: 17px;
+    margin-left: 2px;
+    margin-right: 2px;
     border-radius: 1px;
     background-color: #ffffff;
   }
-
-  /* 时间文案固定 10px + 定宽：时长再长也只在本格内排（全屏键永不被挤出去）。
-     定宽按「1:02:03」7 字 @10px 留足余量 */
-  .cvb__time {
-    width: 38px;
-    flex-shrink: 0;
-    font-size: 10px;
-    line-height: 12px;
-    text-align: center;
-    color: rgba(255, 255, 255, 0.92);
-  }
-
-  .cvb__time--total {
-    margin-right: 2px;
-  }
-
-  /* 进度热区：20px 高撑大命中面，细条在内部垂直居中 */
   .cvb__track {
-    flex-grow: 1;
-    flex-shrink: 1;
+    flex: 1;
     min-width: 0;
-    height: 20px;
-    display: flex;
-    flex-direction: row;
-    align-items: center;
-  }
-
-  .cvb__track-bg {
-    flex-grow: 1;
-    flex-shrink: 1;
-    min-width: 0;
-    height: 2px;
-    border-radius: 1px;
-    background-color: rgba(255, 255, 255, 0.32);
+    height: 44px;
+    justify-content: center;
     position: relative;
   }
-
+  /* 时钟可借用左右热区的留白，不占用横向轨道。 */
+  .cvb__time {
+    position: absolute;
+    left: -12px;
+    right: -12px;
+    top: 3px;
+    font-size: 12px;
+    line-height: 16px;
+    text-align: center;
+    color: #ffffff;
+    pointer-events: none;
+  }
+  .cvb__track-bg {
+    margin-top: 14px;
+    height: 4px;
+    border-radius: 2px;
+    background-color: rgba(255, 255, 255, 0.38);
+    position: relative;
+  }
   .cvb__track-fill {
     position: absolute;
     left: 0;
     top: 0;
-    height: 2px;
-    border-radius: 1px;
+    height: 4px;
+    border-radius: 2px;
     background-color: #ffffff;
   }
-
   .cvb__track-dot {
     position: absolute;
-    top: -3px;
-    width: 8px;
-    height: 8px;
-    margin-left: -4px;
-    border-radius: 4px;
+    top: -5px;
+    width: 14px;
+    height: 14px;
+    margin-left: -7px;
+    border-radius: 7px;
     background-color: #ffffff;
-  }
-
-  .cvb__btn--fs {
-    width: 22px;
-    margin-left: 2px;
-    margin-right: 3px;
   }
 
   .cvb__corner {
     position: absolute;
-    width: 5px;
-    height: 5px;
+    width: 8px;
+    height: 8px;
     border-color: #ffffff;
     border-style: solid;
   }
 
   .cvb__corner--tl {
-    top: 6px;
-    left: 5px;
-    border-top-width: 1.5px;
-    border-left-width: 1.5px;
+    top: 12px;
+    left: 12px;
+    border-top-width: 2px;
+    border-left-width: 2px;
   }
 
   .cvb__corner--tr {
-    top: 6px;
-    right: 5px;
-    border-top-width: 1.5px;
-    border-right-width: 1.5px;
+    top: 12px;
+    right: 12px;
+    border-top-width: 2px;
+    border-right-width: 2px;
   }
 
   .cvb__corner--bl {
-    bottom: 6px;
-    left: 5px;
-    border-bottom-width: 1.5px;
-    border-left-width: 1.5px;
+    bottom: 12px;
+    left: 12px;
+    border-bottom-width: 2px;
+    border-left-width: 2px;
   }
 
   .cvb__corner--br {
-    bottom: 6px;
-    right: 5px;
-    border-bottom-width: 1.5px;
-    border-right-width: 1.5px;
+    bottom: 12px;
+    right: 12px;
+    border-bottom-width: 2px;
+    border-right-width: 2px;
   }
 </style>

@@ -62,10 +62,13 @@ function readCachedBytes(path: string, start: number): ArrayBuffer {
 class VideoRangeSource {
   private pending = new Map<number, Promise<VideoBlock>>();
   private signing: Promise<string> | null = null;
+  // 无持久缓存身份的直链仅在本次取帧期间复用头尾块。
+  private readonly transientBlocks = new Map<number, VideoBlock>();
   played = false;
-  constructor(readonly key: string, readonly url: string, readonly conversation: string, readonly current: () => boolean) {}
+  constructor(readonly key: string, readonly url: string, readonly conversation: string, readonly current: () => boolean, readonly directCover: boolean = false) {}
 
   signed(): Promise<string> {
+    if (this.directCover) return Promise.resolve(this.url);
     const pending = this.signing;
     if (pending != null) return pending;
     const task = fetchAuthProtectedFileAkUrl(this.url);
@@ -102,6 +105,13 @@ class VideoRangeSource {
   }
 
   private async load(start: number, length: number, expected: number): Promise<VideoBlock> {
+    if (this.directCover) {
+      const cached = this.transientBlocks.get(start);
+      if (cached != null) return cached;
+      const block = await this.fetch(start, length, expected);
+      this.transientBlocks.set(start, block);
+      return block;
+    }
     const variant = `video-block-v1-${start}`;
     for (let attempt = 0; attempt < 2; attempt++) {
       let created = "";
@@ -153,6 +163,7 @@ class VideoRangeSource {
   }
 
   async cachedBlock(start: number, length: number, expected: number): Promise<VideoBlock | null> {
+    if (this.directCover) return null;
     const path = await lookupLocalMediaFile(this.url, "video", this.conversation, `video-block-v1-${start}`);
     if (!this.current() || path.length == 0) return null;
     try {
@@ -261,6 +272,17 @@ export class ChatVideoRangeServer {
     return `${root}/${cover ? "cover" : "play"}/${name}`;
   }
 
+  async directCoverAddress(url: string): Promise<string> {
+    if (!/^https?:\/\//i.test(url)) return "";
+    const root = await this.open();
+    if (root.length == 0) this.starting = null;
+    if (!this.current() || root.length == 0) return "";
+    this.serial++;
+    const name = `${this.serial}`;
+    this.sources.set(name, new VideoRangeSource("", url, "", (): boolean => this.current(), true));
+    return `${root}/cover/${name}`;
+  }
+
   releaseCover(address: string): void {
     const prefix = this.root + "/cover/";
     if (this.root.length == 0 || !address.startsWith(prefix)) return;
@@ -288,7 +310,7 @@ export class ChatVideoRangeServer {
       if (line.toLowerCase().startsWith("range:")) range = line.substring(6).trim();
     }
     const source = this.sources.get(route[3]);
-    if (source == null) return;
+    if (source == null || (source.directCover && route[2] != "cover")) return;
     let probe: VideoBlock;
     try { probe = await source.block(0, 1, 0); }
     catch (error) {

@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.media.MediaDataSource
 import android.media.MediaMetadataRetriever
+import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -58,22 +59,25 @@ private class LoopbackMediaSource(private val address: String) : MediaDataSource
     override fun close() {}
 }
 
-interface VideoCoverCallback { fun onResult(path: String) }
+interface VideoCoverCallback { fun onResult(path: String, seconds: Double) }
 
 object VideoCoverBridge {
     private val worker = ThreadPoolExecutor(1, 1, 0, TimeUnit.SECONDS, ArrayBlockingQueue<Runnable>(4))
     private val main = Handler(Looper.getMainLooper())
 
-    @JvmStatic fun extract(context: Context, source: String, callback: VideoCoverCallback) {
+    @JvmStatic fun extract(context: Context, source: String, metadataOnly: Boolean, callback: VideoCoverCallback) {
         val directory = File(context.cacheDir, "nuwax-video-cover")
         try { worker.execute {
             var result = ""
+            var seconds = 0.0
             val retriever = MediaMetadataRetriever()
             try {
                 if (source.startsWith("http://127.0.0.1:")) {
                     retriever.setDataSource(LoopbackMediaSource(source))
                 } else if (source.startsWith("http://") || source.startsWith("https://")) {
                     retriever.setDataSource(source, emptyMap<String, String>())
+                } else if (source.startsWith("content://")) {
+                    retriever.setDataSource(context, Uri.parse(source))
                 } else {
                     val prefix = "unifile://usr/"
                     val local = if (source.startsWith(prefix)) {
@@ -83,7 +87,9 @@ object VideoCoverBridge {
                     } else source.removePrefix("file://")
                     retriever.setDataSource(local)
                 }
-                val frame = if (Build.VERSION.SDK_INT >= 27) {
+                val ms = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+                seconds = ms.coerceAtLeast(0L) / 1000.0
+                val frame = if (metadataOnly) null else if (Build.VERSION.SDK_INT >= 27) {
                     retriever.getScaledFrameAtTime(0, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 320, 320)
                 } else {
                     // API 26 has no scaled extraction; cap the source to bound the bitmap.
@@ -109,8 +115,8 @@ object VideoCoverBridge {
                 try { retriever.release() } catch (_: Exception) {}
             }
             val path = result
-            main.post { callback.onResult(path) }
-        } } catch (_: RejectedExecutionException) { main.post { callback.onResult("") } }
+            main.post { callback.onResult(path, seconds) }
+        } } catch (_: RejectedExecutionException) { main.post { callback.onResult("", 0.0) } }
     }
 
     @JvmStatic fun remove(context: Context, path: String) {

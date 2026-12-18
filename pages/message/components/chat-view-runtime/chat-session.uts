@@ -24,9 +24,9 @@ import { getLocalMediaCacheRevision } from "@/utils/im/localMediaCache";
 import { getMyUserIdSync } from "@/utils/imNoticeBar";
 import { getCachedConvMembers, setCachedConvMembers } from "@/utils/im/convMembersCache";
 import { readImConvCache } from "@/utils/im/imListCache";
-import { prefetchGuidePrompts } from "@/utils/guidePromptStore.uts";
+import { invalidateGuidePrompts, prefetchGuidePrompts } from "@/utils/guidePromptStore.uts";
 import { invalidateGuideInspiration, prefetchGuideInspiration } from "@/utils/guideInspirationStore.uts";
-import { prefetchGuideLightApps } from "@/utils/guideLightAppStore.uts";
+import { invalidateGuideLightApps, prefetchGuideLightApps } from "@/utils/guideLightAppStore.uts";
 import { GUIDE_BIZ_BOT_SCENE } from "@/servers/guideConfig.uts";
 import { getCachedContactRemarks, setCachedContactRemarks } from "@/utils/im/contactRemarkCache";
 import { generateUUID } from "@/utils/common";
@@ -109,6 +109,18 @@ export class ChatSession {
   /** 支持轻应用入口的智能体单聊。 */
   isLightAppHost(): boolean {
     return this.isAgentHostPeer();
+  }
+
+  private prefetchChatGuides(refresh: boolean = false): void {
+    if (refresh) {
+      // 入口可能还没有对端角色，先作废旧配置，等会话详情补齐角色后也能拉到最新数据。
+      invalidateGuidePrompts();
+      invalidateGuideInspiration();
+      invalidateGuideLightApps();
+    }
+    if (this.isBotCreationHost()) prefetchGuidePrompts(GUIDE_BIZ_BOT_SCENE);
+    if (this.isInspirationHost()) prefetchGuideInspiration();
+    if (this.isLightAppHost()) prefetchGuideLightApps();
   }
 
   /** 列表入口或详情返回的原生智能体 ID，供任务范围及助理识别使用。 */
@@ -655,16 +667,8 @@ export class ChatSession {
           this.peerUserIdFromDetail.value = readString(dataObj, "peerUserId");
           const detailPeerTag = readString(dataObj, "peerTag");
           if (detailPeerTag.length > 0) this.peerTag.value = detailPeerTag;
-          // 角色齐料后命中助理（入口缺 tag / 异步补齐）时补一次预取
-          if (this.isBotCreationHost()) {
-            prefetchGuidePrompts(GUIDE_BIZ_BOT_SCENE);
-          }
-          if (this.isInspirationHost()) {
-            prefetchGuideInspiration();
-          }
-          if (this.isLightAppHost()) {
-            prefetchGuideLightApps();
-          }
+          // 入口缺少角色时，详情回填后再补预取。
+          this.prefetchChatGuides();
           const detailAgentId = readChatPeerAgentId(dataObj);
           if (detailAgentId > 0) this.agentIdFromDetail.value = detailAgentId;
           // 智能体会话名称回写缓存：伙伴页下拉提示语「进入{name}会话」用
@@ -863,10 +867,6 @@ export class ChatSession {
     let entryPeerTag = this.readOption(options, "peerTag");
     if (entryPeerTag.length == 0) entryPeerTag = this.cachedPeerTag(this.convId.value);
     this.peerTag.value = entryPeerTag;
-    // 进入助理会话即预拉 Bot 引导提示词，点 Bot 入口时直接展示（不等点击才发请求）
-    if (this.isBotCreationHost()) {
-      prefetchGuidePrompts(GUIDE_BIZ_BOT_SCENE);
-    }
     this.view.composer.launchedBotCreation = this.readOption(options, "imCreate") == "bot";
     this.view.gestures.pullEntryDialog = this.readOption(options, "pullEntry") == "1";
     const generation = parseInt(this.readOption(options, "pullGeneration"));
@@ -906,17 +906,7 @@ export class ChatSession {
     const convTypeRaw = this.readOption(options, "convType");
     const parsedType = parseFloat(convTypeRaw);
     this.convType.value = isNaN(parsedType) ? 1 : parsedType;
-    // 进入支持灵感的会话即预拉灵感配置，打开灵感面板时直接展示。
-    // 每次进会话页都作废旧缓存，避免后台改过的灵感数据继续用上次的缓存展示
-    //（对端角色异步补齐时，loadConvInfo 内的 prefetchGuideInspiration 会再拉新数据）。
-    invalidateGuideInspiration();
-    if (this.isInspirationHost()) {
-      prefetchGuideInspiration();
-    }
-    // 进入支持轻应用的会话即预拉轻应用配置，点开入口时直接展示
-    if (this.isLightAppHost()) {
-      prefetchGuideLightApps();
-    }
+    this.prefetchChatGuides(true);
     // 合规提示首帧判定：列表/智联录入口已把对端主体类型同步算好带过来（peerSubject，
     // 1=人其余=智能体；0/缺参=未知）。在这里（首帧前）就定死，布局不跳；
     // 缺参的入口先按「不显示」，异步判定齐料后由 applyAiContentHint 补齐。
@@ -1342,10 +1332,10 @@ export class ChatSession {
     // 从别的页面回来：置顶集与已读计数是多人共享状态，重拉自我纠正
     this.view.navigation.loadPinnedIds();
     this.view.realtime.refreshReadStatus();
-    // 回到已挂载的聊天页时刷新任务和灵感配置。首进已有预取，避免重复请求。
+    // 回到已挂载的聊天页时刷新任务和引导配置，首次展示复用进页预取。
     if (this.chatHasShownOnce) {
       this.taskGuideRevision.value++;
-      if (this.isInspirationHost()) prefetchGuideInspiration(true);
+      this.prefetchChatGuides(true);
     }
     // 群聊返回（群设置→成员→资料页改备注等无事件路径）：联系人索引静默自我纠正
     // （首次 onShow 与 onLoad 拉取重合，跳过避免重复请求——下方 silentSyncLatest 同款守卫）

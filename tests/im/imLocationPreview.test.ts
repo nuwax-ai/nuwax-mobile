@@ -7,7 +7,7 @@ const session = vi.hoisted(() => ({ stamp: "one" }));
 vi.mock("@/utils/im/imSessionScope", () => ({
   getImSessionStamp: () => session.stamp, IM_SESSION_CLEARED: "session-cleared",
 }));
-import { locationDemoMapUrl, openLocationPreview, takeLocationPreview } from "@/utils/im/imLocationPreview";
+import { locationMapUrl, openLocationPreview, takeLocationPreview } from "@/utils/im/imLocationPreview";
 import { ImLocationCard, imLocationMarkerUrl } from "@/utils/im/imLocationCard";
 
 afterEach(() => {
@@ -54,18 +54,20 @@ it("跳转失败立即释放请求，过期回调和聊天行复用不会覆盖�
   expect(takeLocationPreview(id)?.point.name).toBe("A");
 });
 
-it("单点只传位置标注参数，多点演示只含三个固定样例", () => {
+const demoUrl = locationMapUrl(new ImLocationCard(), true);
+
+it("单点与三点只在本地页面片段传坐标，高德外链仅用于复制", () => {
   const point = Object.assign(new ImLocationCard(), { name: "A&key=x#B", address: "private", longitude: 104, latitude: 30 });
-  const single = new URL(imLocationMarkerUrl(point));
-  const multi = new URL(locationDemoMapUrl());
-  for (const url of [single, multi]) {
-    expect(url.origin + url.pathname).toBe("https://uri.amap.com/marker");
-    expect(url.searchParams.get("callnative")).toBe("0");
-  }
-  expect(Object.fromEntries(single.searchParams)).toEqual({
+  const path = "/static/app/im-location/index.html#";
+  expect(locationMapUrl(point, false)).toBe(path + "104.000000,30.000000");
+  expect(locationMapUrl(point, true)).toBe(demoUrl);
+  expect(demoUrl.startsWith(path)).toBe(true);
+  expect(demoUrl.slice(path.length).split(";")).toHaveLength(3);
+  const link = new URL(imLocationMarkerUrl(point));
+  expect(link.origin + link.pathname).toBe("https://uri.amap.com/marker");
+  expect(Object.fromEntries(link.searchParams)).toEqual({
     position: "104,30", name: point.name, coordinate: "gaode", callnative: "0", src: "nuwax-im",
   });
-  expect(multi.searchParams.get("markers")?.split("|").map(m => m.split(",")[2])).toEqual(["A", "B", "C"]);
 });
 
 function mountMap() {
@@ -73,7 +75,7 @@ function mountMap() {
     .split('<script setup lang="uts">')[1].split("</script>")[0].replace(/^import .*$/gm, "");
   const hooks: Record<string, () => void> = {};
   const map = vm.runInNewContext(stripTypeScriptTypes(script) + "\n;({loaded,loadError,failed})", {
-    defineProps: () => ({ source: locationDemoMapUrl() }),
+    defineProps: () => ({ source: demoUrl }),
     ref: (value: unknown) => ({ value }),
     onMounted: (fn: () => void) => { hooks.mount = fn; },
     onUnmounted: (fn: () => void) => { hooks.unmount = fn; },
@@ -86,10 +88,10 @@ function mountMap() {
 it("忽略瓦片错误，入口失败或超时显示兜底，刷新后旧定时器不会影响新页面", () => {
   vi.useFakeTimers();
   const map = mountMap();
-  map.loadError({ detail: { fullUrl: "https://example.com/tile" } });
+  map.loadError({ detail: { url: "https://example.com/tile", fullUrl: demoUrl } });
   vi.advanceTimersByTime(1);
   expect(map.failed.value).toBe(false);
-  map.loadError({ detail: { fullUrl: locationDemoMapUrl() } });
+  map.loadError({ detail: { url: "file:///bundle/static/app/im-location/index.html", fullUrl: "file:///bundle/" } });
   vi.advanceTimersByTime(1);
   expect(map.failed.value).toBe(true);
   map.unmount();
@@ -103,4 +105,32 @@ it("忽略瓦片错误，入口失败或超时显示兜底，刷新后旧定时�
   expect(closed.failed.value).toBe(false);
   expect(retry.failed.value).toBe(false);
   expect(vi.getTimerCount()).toBe(0);
+});
+
+it("同一个本地地图页面在单点、三点、非法片段之间切换不残留旧标记", () => {
+  const script = readFileSync(new URL("../../static/app/im-location/map.js", import.meta.url), "utf8");
+  const location = { hash: "#104.098958,30.537333" };
+  let update = () => {};
+  let render: () => any;
+  vm.runInNewContext(script, {
+    location,
+    document: { getElementById: () => ({ clientWidth: 380, clientHeight: 520 }) },
+    ResizeObserver: class { observe() {} },
+    window: { addEventListener: (name: string, fn: () => void) => { if (name === "hashchange") update = fn; } },
+    Vue: {
+      ref: (value: unknown) => ({ value }),
+      createApp: (component: any) => ({ mount: () => { render = component.setup(); } }),
+      h: (tag: string, props: unknown, children: unknown) => ({ tag, props, children }),
+      onMounted: (fn: () => void) => fn(), onUnmounted: () => {},
+    },
+  });
+  const pins = () => render().children.filter((node: any) => node?.tag === "span");
+  expect(pins()).toHaveLength(1);
+  location.hash = "#" + demoUrl.split("#")[1];
+  update();
+  expect(pins()).toHaveLength(3);
+  expect(pins()[0].props.style).toEqual({ left: "190px", top: "260px" });
+  location.hash = "#999,30;bad";
+  update();
+  expect(render!()).toBeNull();
 });

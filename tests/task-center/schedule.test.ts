@@ -26,4 +26,12 @@ describe("任务频率", () => {
     const exact = new Date("2026-12-16T08:30:42").getTime();
     expect(taskCenterScheduleForEdit("0 30 8 16 12 ?", 1, `${exact}`).timestamp).toBe(exact);
   });
+
+  it("单次规则按设备本地日期和时间还原服务端带偏移的时间", () => {
+    const local = new Date(2026, 11, 18, 0, 30);
+    const utc = local.toISOString().replace("Z", "+00:00");
+    expect(taskCenterScheduleForEdit("", 1, utc)).toMatchObject({
+      period: "once", date: "2026-12-18", hour: 0, minute: 30, timestamp: local.getTime(),
+    });
+  });
 });

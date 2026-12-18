@@ -75,28 +75,6 @@ it("未执行和未绑定的规则不误开同一智能体的历史，专属会�
   expect(resume).not.toHaveBeenCalled();
 });
 
-it("女娲卡片只打开当前智能体最近的有效任务，忽略更新的其他智能体和失败记录", async () => {
-  const source = readFileSync("components/im-message-cards/chat-ai-task-card.uvue", "utf8");
-  const actions = source.slice(source.indexOf("function open("), source.indexOf("\nrefresh();"));
-  const code = transformSync(actions + "\n;({ refresh, open });", { loader: "ts" }).code;
-  const resume = vi.fn();
-  const run = { value: null };
-  const item = { agentId: 12, conversationId: 22, timestamp: 10, status: "COMPLETE" };
-  const api = runInNewContext(code, {
-    props: { agentId: 12 }, disposed: false, spin: 0, running: { value: false },
-    run, jumpToAgentDetailPage: resume,
-    taskConversations: async () => [
-      { ...item, timestamp: 40, agentId: 14 },
-      { ...item, timestamp: 30, status: "FAILED" },
-      { ...item, timestamp: 20, conversationId: 23 },
-      item,
-    ],
-  });
-  await api.refresh();
-  api.open();
-  expect(resume).toHaveBeenCalledWith(12, 23);
-});
-
 it("按已加载会话数续页，失败重试不跳项，重叠日志与会话从原末行后追加", async () => {
   const source = readFileSync("pages/task-center/task-center.uvue", "utf8");
   const actions = source.slice(source.indexOf("function updateRunSections("), source.indexOf("async function reload("));

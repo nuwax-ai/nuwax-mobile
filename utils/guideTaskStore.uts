@@ -1,10 +1,13 @@
 import { apiGuideConfigPage, GUIDE_BIZ_TASK } from "@/servers/guideConfig";
 import { apiResData, isApiSuccess } from "@/utils/apiResponse";
 import { taskField } from "@/utils/taskExecution";
+import { trackDiagnostic } from "@/utils/diagnostics/index";
+import type { DiagnosticDetails } from "@/utils/diagnostics/types";
 
 export class GuideTaskItem {
   name: string;
   prompt: string;
+  fallback: boolean = false;
 
   constructor(name: string, prompt: string) {
     this.name = name;
@@ -33,10 +36,16 @@ export class GuideTaskStore {
     const seen = new Set<string>();
     let current = 1;
     let ttl = 300;
+    let result = "failed";
     try {
       while (true) {
         const res = await apiGuideConfigPage(GUIDE_BIZ_TASK, current, 100);
-        if (this.version != version || Date.now() - now > 600 || !isApiSuccess(res)) return;
+        if (this.version != version) return;
+        if (Date.now() - now > 600) {
+          result = "timeout";
+          return;
+        }
+        if (!isApiSuccess(res)) return;
         const data = apiResData<any>(res) as UTSJSONObject | null;
         if (data == null || !Array.isArray(data["records"])) return;
         const rows = data["records"] as UTSJSONObject[];
@@ -57,9 +66,19 @@ export class GuideTaskStore {
       if (out.length > 0) {
         this.items = out;
         this.expires = now + ttl * 1000;
+        result = "ready";
+      } else {
+        result = "empty";
       }
     } catch (_error) {
       // 预取失败静默使用内置示例。
+    } finally {
+      if (this.version == version) {
+        trackDiagnostic("guide.task.fetch", {
+          durationMs: Date.now() - now,
+          fields: `result=${result} rows=${this.items.length}`,
+        } as DiagnosticDetails);
+      }
     }
   }
 
@@ -70,7 +89,9 @@ export class GuideTaskStore {
     for (let i = 0; i < fallback.length && out.length < 6; i++) {
       const text = fallback[i];
       if (out.findIndex((item: GuideTaskItem): boolean => item.prompt == text || item.name == text) < 0) {
-        out.push(new GuideTaskItem(text, text));
+        const item = new GuideTaskItem(text, text);
+        item.fallback = true;
+        out.push(item);
       }
     }
     return out;
@@ -79,6 +100,15 @@ export class GuideTaskStore {
 
 export function guideTaskBatch(pool: GuideTaskItem[], start: number): GuideTaskItem[] {
   const out: GuideTaskItem[] = [];
-  for (let i = 0; i < Math.min(3, pool.length); i++) out.push(pool[(start + i) % pool.length]);
+  let fallback = 0;
+  for (let i = 0; i < Math.min(3, pool.length); i++) {
+    const item = pool[(start + i) % pool.length];
+    if (item.fallback) fallback++;
+    out.push(item);
+  }
+  // 记录实际展示的一批。不能用文案判断来源，后台也可以配置同名示例。
+  trackDiagnostic("guide.task.batch", {
+    fields: `configured=${out.length - fallback} fallback=${fallback}`,
+  } as DiagnosticDetails);
   return out;
 }

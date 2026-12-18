@@ -20,7 +20,7 @@ import eventBus from "@/utils/eventBus";
 import { EVENT_TYPE } from "@/constants/event.constants";
 import { chatMuteKindOf, chatMuteRejectText, CHAT_MUTE_ALL, CHAT_MUTE_NONE } from "@/utils/im/chatMuteState";
 import { apiResCode, apiResData, apiResMessage } from "@/utils/apiResponse";
-import { CHAT_DRAFTS_CHANGED, getChatDraft, getChatDraftRevision, setChatDraft } from "@/utils/im/chatDrafts";
+import { CHAT_DRAFTS_CHANGED, getChatDraft, getChatDraftRevision, isChatTaskDraft, setChatDraft } from "@/utils/im/chatDrafts";
 import { ChatStagedMedia as StagedImage } from "@/utils/im/chatStagedMedia";
 import { isWorkCommercialBlockedSync } from "@/utils/workCommercial";
 import { resolveRepoRequestOrigin } from "@/utils/repoLibraryLink";
@@ -67,11 +67,15 @@ export class ChatComposer {
 
   // ===== 输入坞 =====
   readonly inputText = ref<string>("");
-  readonly quickCreateLabel = ref<string>("");
+  readonly quickCreateKind = ref<string>("");
+  readonly quickCreateLabel = computed((): string => {
+    const entry = findImCreationEntry(this.quickCreateKind.value);
+    return entry == null ? "" : t(entry.labelKey);
+  });
   readonly quickCreateRange = ref<ImQuickCreateRange>(new ImQuickCreateRange());
   private readonly creationAssistantId = ref<number>(readDefaultIMAgentId(readCachedTenantConfig()));
   private readonly creationAssistantUserId = ref<string>(readDefaultIMAgentUserId(readCachedTenantConfig()));
-  private quickCreatePending = false;
+  private readonly quickCreatePending = ref<boolean>(false);
   launchedBotCreation = false;
   readonly isCreationAssistant = computed((): boolean => {
     const session = this.view.session;
@@ -97,6 +101,11 @@ export class ChatComposer {
     // #endif
   });
 
+  clearQuickCreate(): void {
+    this.quickCreateKind.value = "";
+    this.quickCreateRange.value = new ImQuickCreateRange();
+  }
+
   watchEmptyComposer(): void {
     watch(this.plusSlotPx, (_height: number): void => {
       if (this.panelMode.value == "plus") this.view.keyboard.applyKeyboardHeight(0, "predict");
@@ -104,8 +113,7 @@ export class ChatComposer {
     watch(this.inputText, (value: string): void => {
       if (value.trim().length == 0) {
         chatTodoComposeOn.value = false;
-        this.quickCreateLabel.value = "";
-        this.quickCreateRange.value = new ImQuickCreateRange();
+        this.clearQuickCreate();
       }
     });
   }
@@ -136,9 +144,17 @@ export class ChatComposer {
 
   /** 把输入框切成草稿当前值（草稿被别的实例改过时用：本实例残留的文案已作废）。 */
   private adoptStoredDraft(): void {
-    const draft = getChatDraft(this.view.session.convId.value);
+    const convId = this.view.session.convId.value;
+    const draft = getChatDraft(convId);
     if (draft != this.inputText.value) {
+      this.clearQuickCreate();
       this.inputText.value = draft;
+    }
+    if (isChatTaskDraft(convId)) {
+      this.quickCreateKind.value = "task";
+      this.voiceMode.value = false;
+    } else if (this.quickCreateKind.value == "task") {
+      this.clearQuickCreate();
     }
     this.noteDraftRev();
   }
@@ -154,12 +170,17 @@ export class ChatComposer {
   }
 
   private stagedDraftFingerprint(): string {
-    let fp = this.inputText.value;
+    let fp = (this.quickCreateKind.value == "task" ? "1" : "0") + this.inputText.value;
     const staged = this.view.attachments.stagedImages.value;
     for (let i = 0; i < staged.length; i++) {
       fp = `${fp}\u0001${staged[i].kind}:${staged[i].localPath}`;
     }
     return fp;
+  }
+
+  private saveComposerDraft(): void {
+    setChatDraft(this.view.session.convId.value, this.inputText.value, [], this.stagedDraftMedia(), this.quickCreateKind.value == "task");
+    this.noteDraftRev();
   }
 
   watchDraft(): void {
@@ -173,8 +194,7 @@ export class ChatComposer {
       this.chatDraftSaveTimer = setTimeout((): void => {
         this.chatDraftSaveTimer = 0;
         if (this.view.session.isChatActive()) {
-          setChatDraft(this.view.session.convId.value, this.inputText.value, [], this.stagedDraftMedia());
-          this.noteDraftRev();
+          this.saveComposerDraft();
         }
       }, 600) as number;
     });
@@ -195,8 +215,7 @@ export class ChatComposer {
       this.adoptStoredDraft();
       return;
     }
-    setChatDraft(this.view.session.convId.value, this.inputText.value, [], this.stagedDraftMedia());
-    this.noteDraftRev();
+    this.saveComposerDraft();
     // 草稿落定：通知可见中的消息页刷新行摘要（背层 Stage 会话都不经过 onShow）。
     // ★只在这里发、不在逐键入的去抖写盘里发——行摘要是整表重建，不能跟着敲字跑。
     uni.$emit(CHAT_DRAFTS_CHANGED);
@@ -210,14 +229,10 @@ export class ChatComposer {
    *  退页路径都会 flushChatDraft（草稿 == 进框），所以正常场景下这里两侧相等、不改写；
    *  只在别的实例动过草稿时才以草稿为准。★去抖窗内还有待写输入时不动，防覆盖刚敲的内容。 */
   syncComposerFromDraft(): void {
-    const draft = this.view.session.convId.value.length > 0 ? getChatDraft(this.view.session.convId.value) : "";
     if (this.view.session.convId.value.length == 0 || this.chatDraftSaveTimer != 0) {
       return;
     }
-    if (draft != this.inputText.value) {
-      this.inputText.value = draft;
-    }
-    this.noteDraftRev();
+    this.adoptStoredDraft();
   }
 
   /** 面板态（飞书式）：“”=无 / "emoji"=表情 / "plus"=加号（两者与键盘互斥）；
@@ -398,19 +413,20 @@ export class ChatComposer {
     }
   }
 
-  /** 任务直接创建会话并发送链接，其他引导仍写入输入框。 */
+  /** 任务选词只准备可编辑的草稿，创建和发送链接统一由发送键触发。 */
   handleGuidePromptSelected(prompt: string): void {
+    if (!this.guidePromptVisible.value) return;
+    this.closeGuidePromptSheet();
+    const value = prompt.trim();
+    if (value.length == 0) return;
     if (this.guidePromptBizType.value == GUIDE_BIZ_TASK) {
-      if (this.guidePromptVisible.value) void this.startQuickTask(prompt.trim());
+      if (this.isPlusTileAvailable("task")) void this.applyImQuickCreate("task", value, false);
       return;
     }
-    this.guidePromptVisible.value = false;
     if (this.guidePromptBizType.value == GUIDE_BIZ_LIGHT_APP) {
       this.voiceMode.value = false;
     }
-    const value = prompt.trim();
-    if (value.length == 0) return;
-    if (this.quickCreateRange.value.start >= 0) this.quickCreateRange.value = new ImQuickCreateRange();
+    this.clearQuickCreate();
     this.inputText.value = value;
     // iOS：整体改写正文后原生光标会复位到 0，须钉到末尾；Android 框架自动贴末尾；
     // 鸿蒙由输入框组件的内容 watch 静默把选区钉到正文末尾。
@@ -457,7 +473,11 @@ export class ChatComposer {
   // 有文案或有暂存图即可发（图文合并发送后，纯图也能点亮发送键）；
   // ★被禁言时恒灰（canSend 驱动发送键的蓝色/灰色与点击态）
   readonly canSend = computed(
-    (): boolean => (this.inputText.value.trim().length > 0 || this.view.attachments.stagedImages.value.length > 0) && !this.composerLocked.value,
+    (): boolean => {
+      if (this.composerLocked.value) return false;
+      if (this.quickCreateKind.value == "task") return !this.quickCreatePending.value && this.inputText.value.trim().length > 0;
+      return this.inputText.value.trim().length > 0 || this.view.attachments.stagedImages.value.length > 0;
+    },
   );
 
   readonly quoteTarget = ref<QuoteTargetInfo | null>(null);
@@ -743,6 +763,7 @@ export class ChatComposer {
 
   /** 长按「编辑」：原始正文（含既有 Markdown 标记）回填输入框，聚焦到末尾继续改。 */
   enterEditMode(msg: ImMsgRow): void {
+    this.clearQuickCreate();
     const target = new EditTargetInfo();
     target.msgId = msg.msgId;
     target.originText = msg.bodyText;
@@ -989,8 +1010,8 @@ export class ChatComposer {
   }
 
   async openBotCreationChat(): Promise<void> {
-    if (this.quickCreatePending) return;
-    this.quickCreatePending = true;
+    if (this.quickCreatePending.value) return;
+    this.quickCreatePending.value = true;
     try {
       const agentId = await resolveDefaultIMAgentId();
       if (!this.view.session.isChatActive() || this.panelMode.value != "plus") return;
@@ -1008,7 +1029,7 @@ export class ChatComposer {
         return;
       }
       if (assistantConvId == this.view.session.convId.value) {
-        this.quickCreatePending = false;
+        this.quickCreatePending.value = false;
         await this.applyImQuickCreate("bot", "", true);
         return;
       }
@@ -1021,7 +1042,7 @@ export class ChatComposer {
     } catch (_error) {
       if (this.view.session.isChatActive()) uni.showToast({ title: t("Mobile.Message.openChatFailed"), icon: "none" });
     } finally {
-      this.quickCreatePending = false;
+      this.quickCreatePending.value = false;
     }
   }
 
@@ -1037,7 +1058,7 @@ export class ChatComposer {
 
   async applyImQuickCreate(kind: string, sample: string, fromPlus: boolean): Promise<void> {
     const entry = findImCreationEntry(kind);
-    if (entry == null || this.quickCreatePending || this.rejectIfMuted()) return;
+    if (entry == null || this.quickCreatePending.value || this.rejectIfMuted()) return;
     if (this.editTarget.value != null || this.quoteTarget.value != null || this.view.attachments.stagedImages.value.length > 0) {
       uni.showToast({ title: t("Mobile.ImCreate.finishDraft"), icon: "none" });
       return;
@@ -1045,7 +1066,7 @@ export class ChatComposer {
     const groupMention = this.view.session.isGroupLike.value && (kind == "vote" || kind == "todo" || kind == "schedule");
     const groupVote = groupMention && kind == "vote";
     const before = this.inputText.value;
-    this.quickCreatePending = true;
+    this.quickCreatePending.value = true;
     try {
       const token = groupMention ? await this.quickCreateGroupToken() : "";
       if (!this.view.session.isChatActive() || (fromPlus && this.panelMode.value != "plus")) return;
@@ -1064,7 +1085,7 @@ export class ChatComposer {
       this.voiceMode.value = false;
       chatTodoComposeOn.value = false;
       this.inputText.value = draft.text;
-      this.quickCreateLabel.value = kind == "task" ? "" : t(entry.labelKey);
+      this.quickCreateKind.value = kind;
       nextTick((): void => {
         if (!this.view.session.isChatActive() || this.inputText.value != draft.text) return;
         this.quickCreateRange.value = draft.selection;
@@ -1078,7 +1099,7 @@ export class ChatComposer {
         this.applyAndroidQuickCreateSelection();
       });
     } finally {
-      this.quickCreatePending = false;
+      this.quickCreatePending.value = false;
     }
   }
 
@@ -1535,13 +1556,13 @@ export class ChatComposer {
     return session.convId.value + ":" + session.convType.value + ":" + session.convSpaceId.value;
   }
 
-  private async startQuickTask(prompt: string): Promise<void> {
+  async startQuickTask(prompt: string): Promise<void> {
     const session = this.view.session;
     const convId = session.convId.value;
     const isCurrent = (): boolean => session.isChatCurrent() && session.convId.value == convId;
-    if (this.quickCreatePending || !session.isChatActive() || convId.length == 0 || prompt.length == 0 ||
+    if (this.quickCreatePending.value || !session.isChatActive() || convId.length == 0 || prompt.length == 0 ||
         !this.isPlusTileAvailable("task") || this.rejectIfMuted()) return;
-    this.quickCreatePending = true;
+    this.quickCreatePending.value = true;
     this.closeGuidePromptSheet();
     // 创建会话和等待首包可能耗时数秒。先回到消息末尾，链接入列后再跟随新卡片。
     this.view.timeline.entryFollowLatest = true;
@@ -1564,10 +1585,16 @@ export class ChatComposer {
         return;
       }
       this.view.delivery.sendTaskLink(link);
+      // 等待首包时用户可能已修改草稿或切到其他引导，不能清掉新的输入。
+      if (this.quickCreateKind.value == "task" && this.inputText.value.trim() == prompt) {
+        this.clearQuickCreate();
+        this.inputText.value = "";
+        this.flushChatDraft();
+      }
     } catch (_error) {
       if (isCurrent()) uni.showToast({ title: t("Mobile.TaskCenter.startUnconfirmed"), icon: "none" });
     } finally {
-      this.quickCreatePending = false;
+      this.quickCreatePending.value = false;
     }
   }
 

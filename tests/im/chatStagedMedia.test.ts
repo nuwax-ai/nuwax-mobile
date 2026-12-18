@@ -31,7 +31,7 @@ function chatHarness() {
   const view = {
     composer: {
       inputText: ref(""), quoteTarget: ref(null), resetQuoteMentionSnapshot() {},
-      closeGuidePromptSheet() {},
+      closeGuidePromptSheet() {}, quickCreateKind: ref(""),
       editTarget: ref(null), panelMode: ref(""), rejectIfMuted: () => false,
       applyActiveMarks: (text: string) => text, scanMentions: () => ({ ids: [], all: false }), applyQuoteToRow() {},
     },
@@ -162,12 +162,21 @@ describe("album video staging", () => {
 
 describe("media drafts", () => {
   function drafts(storage: Map<string, unknown>) {
-    return loadUtsClass("utils/im/chatDrafts.uts", "({getChatDraftMedia,getChatDraftImages,setChatDraft,chatDraftHasContent})", {
+    return loadUtsClass("utils/im/chatDrafts.uts", "({getChatDraftMedia,getChatDraftImages,setChatDraft,chatDraftHasContent,isChatTaskDraft})", {
       ChatStagedMedia, readStagedMedia, serializeStagedMedia, UTSJSONObject: class {},
       getAuthSessionIdentity: () => "|",
       uni: { getStorageSync: (key: string) => storage.get(key) ?? "", setStorageSync: (key: string, value: unknown) => storage.set(key, value) },
     });
   }
+  it("重进会话恢复任务草稿，移除标签后相同文字按普通草稿保存", () => {
+    const storage = new Map<string, unknown>();
+    drafts(storage).setChatDraft("task", "汇总", [], [], true);
+    const restored = drafts(storage);
+    expect(restored.isChatTaskDraft("task")).toBe(true);
+    expect(restored.isChatTaskDraft("other")).toBe(false);
+    restored.setChatDraft("task", "汇总");
+    expect(drafts(storage).isChatTaskDraft("task")).toBe(false);
+  });
   it("restores old image drafts and preserves video types across a module reload", () => {
     const storage = new Map<string, unknown>([["IM_CHAT_DRAFTS", JSON.stringify({ s: "|", items: [{ id: "legacy", t: "", imgs: ["old.jpg"] }] })]]);
     const d = drafts(storage);

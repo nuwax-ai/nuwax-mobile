@@ -41,6 +41,7 @@ function harness({ platform = 'APP-IOS', configThrows = false, coreThrows = fals
     Date: { now: () => now },
     JSON: { parseObject: JSON.parse, parse: JSON.parse, stringify: JSON.stringify },
     SUCCESS_CODE: '0', eventBus: { emit() {} },
+    trackDiagnostic() {},
     apiImMeetingPublicRoomSafe: async () => ({ code: preCode, data: preData }),
     apiImMeetingIssueToken: async () => ({ code: tokenCode, data: {
       wsUrl: 'wss://rtc.test', token: 'secret-seat-token', ...tokenData,
@@ -522,6 +523,7 @@ test('原生窗口配置失败也能消费通知返回请求', async () => {
 test('Android 业务运行时重建：恢复存活的原生会议并处理桌面入口，不重新连接', () => {
   const h = harness({ platform: 'APP-ANDROID' });
   h.nativeConnected(true);
+  h.nativeAudio(true, true);
   h.nativeSnapshot(JSON.stringify({ room: '123456789', url: meetingURL, token: 'secret-seat-token', mic: true, camera: false, speaker: true }));
   h.pageReady(false); h.requestRestore(); h.api.meetingMediaReconcile();
   assert.equal(h.api.meetingMediaState().connected, true);
@@ -848,6 +850,72 @@ test('iOS 会议音频按钮以原生启麦和路由的实际结果为准', asyn
   h.api.meetingMediaReconcile();
   assert.equal(h.api.meetingMediaState().micOn, true);
   assert.equal(h.api.meetingMediaState().speakerOn, false);
+});
+
+test('Android 会议以麦克风音轨确认开关结果', async () => {
+  const h = harness({ platform: 'APP-ANDROID' });
+  await h.join(false);
+  h.complete();
+  h.api.meetingMediaSetMic(true);
+  assert.equal(h.operations.at(-1), 'mic:true');
+  assert.equal(h.api.meetingMediaMicOn(), false);
+  assert.equal(h.api.meetingMediaState().micOn, false);
+  h.nativeAudio(true, true);
+  assert.equal(h.api.meetingMediaState().micOn, true);
+  h.api.meetingMediaSetMic(false);
+  assert.equal(h.api.meetingMediaState().micOn, true);
+  h.nativeAudio(false, true);
+  assert.equal(h.api.meetingMediaState().micOn, false);
+});
+
+test('会中话筒先更新图标，确认开关结果或超时回退', () => {
+  const ref = value => ({ value });
+  const requests = [], toasts = [], renderQueue = [], nativeQueue = [], polls = new Map();
+  let nextTimer = 0, now = 0, actualMic = false;
+  const context = vm.createContext({
+    micOn: ref(false), pendingMicOn: ref(null), micToggleTimer: -1,
+    mediaSupported: ref(true), mediaConnected: ref(true), roomRaw: ref('room'),
+    isHost: ref(false), roomMuteAll: ref(true), localMicPublishAllowed: ref(false),
+    selfSeenInList: true, mutedByRoomPolicy: false, pageUnmounted: false, meetingClosing: false,
+    meetingMediaActiveRoom: () => 'room', meetingMediaSetMic: on => requests.push(on),
+    meetingMediaMicOn: () => actualMic, refreshMediaState: () => { context.micOn.value = actualMic; },
+    t: key => key, uni: { showToast: value => toasts.push(value.title) },
+    Date: { now: () => now }, nextTick: callback => renderQueue.push(callback),
+    setTimeout: callback => nativeQueue.push(callback),
+    setInterval(callback) { polls.set(++nextTimer, callback); return nextTimer; },
+    clearInterval: id => polls.delete(id),
+  });
+  vm.runInContext(stripTypeScriptTypes(pageFunctions(['clearPendingMic', 'handleMicTap'])), context);
+  context.handleMicTap();
+  assert.deepEqual(toasts, ['Mobile.Meeting.fullMuteEnabled']);
+  assert.equal(context.pendingMicOn.value, null);
+  assert.deepEqual(requests, []);
+
+  context.localMicPublishAllowed.value = true;
+  context.handleMicTap();
+  assert.equal(context.pendingMicOn.value, true);
+  assert.deepEqual(requests, []);
+  context.handleMicTap();
+  assert.equal(renderQueue.length, 1);
+  renderQueue.shift()();
+  nativeQueue.shift()();
+  assert.deepEqual(requests, [true]);
+  for (const poll of polls.values()) poll();
+  assert.equal(context.pendingMicOn.value, true);
+  now += 2000;
+  for (const poll of polls.values()) poll();
+  assert.equal(context.pendingMicOn.value, null);
+  assert.equal(context.micOn.value, false);
+  assert.equal(polls.size, 0);
+
+  context.handleMicTap();
+  renderQueue.shift()();
+  nativeQueue.shift()();
+  actualMic = true;
+  for (const poll of polls.values()) poll();
+  assert.equal(context.pendingMicOn.value, null);
+  assert.equal(context.micOn.value, true);
+  assert.equal(polls.size, 0);
 });
 
 test('会议结束返回聊天页时邀请卡片会立即重查状态', () => {

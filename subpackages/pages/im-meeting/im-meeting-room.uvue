@@ -751,7 +751,7 @@
   import { NUWAX_SELECTION_COLOR } from "@/constants/ui-colors.uts";
   // ★onUnmounted 是 Vue 的 API；onLoad/onBackPress 是 uni-app 的页面钩子
   import { defaultAvatarInitial } from "@/utils/im/defaultAvatar.uts";
-  import { computed, onUnmounted, ref } from "vue";
+  import { computed, nextTick, onUnmounted, ref } from "vue";
   // #ifdef APP-HARMONY
   import { watch } from "vue";
   // #endif
@@ -815,6 +815,7 @@
     meetingMediaSetCamera,
     meetingMediaSetHandRaised,
     meetingMediaSetMic,
+    meetingMediaMicOn,
     meetingMediaSetRemoteAudioMuted,
     meetingMediaSetSpeaker,
     meetingMediaRemoteVideoIdentities,
@@ -1066,6 +1067,17 @@
   // #endif
   const screenShareAvailable = ref<boolean>(true);
   const micOn = ref<boolean>(false);
+  const pendingMicOn = ref<boolean | null>(null);
+  const micIconOn = computed((): boolean => pendingMicOn.value ?? micOn.value);
+  let micToggleTimer = -1;
+
+  function clearPendingMic(): void {
+    if (micToggleTimer != -1) {
+      clearInterval(micToggleTimer);
+      micToggleTimer = -1;
+    }
+    pendingMicOn.value = null;
+  }
   const cameraOn = ref<boolean>(false);
   /** 旧 iOS 基座还把 UIView 返回给页面，不能挂载原生预览。 */
   const videoBridgeReady = ref<boolean>(true);
@@ -2330,7 +2342,7 @@
     const all: StageAction[] = [];
     // 音视频开关：开/关是两张图标（同一 ink 颜色），所以不加高亮底
     all.push(makeAction("mic", t("Mobile.Meeting.micLabel"), "",
-      micOn.value ? "/static/voip/call-icons/microphone-ink.png" : "/static/voip/call-icons/microphone-off-ink.png", false));
+      micIconOn.value ? "/static/voip/call-icons/microphone-ink.png" : "/static/voip/call-icons/microphone-off-ink.png", false));
     all.push(makeAction("camera", t("Mobile.Meeting.cameraLabel"), "",
       cameraOn.value ? "/static/voip/call-icons/video-ink.png" : "/static/voip/call-icons/video-off-ink.png", false));
     all.push(makeAction("speaker", audioChoiceLabel.value, "", audioChoiceImage.value, false));
@@ -4326,6 +4338,7 @@
         setTimeout(() => { void syncGroupConvId(); }, 1200);
       }
     } else {
+      clearPendingMic();
       stopPeoplePoll();
       stopChatPolling();
       tiles.value = [];
@@ -4444,8 +4457,9 @@
     connectMedia();
   }
 
-  /** 麦克风：未接入/未连上只提示；连上后切本地采集并同步图标态。 */
+  /** 权限检查通过后先更新底栏，设备状态由媒体层确认。 */
   function handleMicTap(): void {
+    if (pendingMicOn.value != null) return;
     if (!mediaSupported.value || !mediaConnected.value) {
       mediaUnavailableToast("mic");
       return;
@@ -4467,8 +4481,28 @@
       // 用户主动静音：后续解除全员禁言时不得自动替用户打开。
       mutedByRoomPolicy.value = false;
     }
-    meetingMediaSetMic(next);
-    refreshMediaState();
+    pendingMicOn.value = next;
+    nextTick((): void => {
+      // 让视图先提交，再进入原生权限或设备调用。
+      setTimeout(() => {
+        if (pageUnmounted || meetingClosing || pendingMicOn.value == null || meetingMediaActiveRoom() != roomRaw.value) {
+          clearPendingMic();
+          return;
+        }
+        meetingMediaSetMic(next);
+        const expiresAt = Date.now() + 2000;
+        micToggleTimer = setInterval(() => {
+          if (meetingClosing || meetingMediaActiveRoom() != roomRaw.value) {
+            clearPendingMic();
+            return;
+          }
+          // 有些原生失败没有回调，届时显示实际状态，迟到的状态仍由媒体层同步。
+          if (meetingMediaMicOn() != next && Date.now() < expiresAt) return;
+          refreshMediaState();
+          clearPendingMic();
+        }, 100);
+      }, 0);
+    });
   }
 
   /** 我方头像加载失败：退回首字（只置标记，不改行）。 */
@@ -5124,6 +5158,7 @@
 
   onUnmounted(() => {
     pageUnmounted = true;
+    clearPendingMic();
     eventBus.off(CONTACT_PICK_RESULT_EVENT, onContactPicked);
     invitePickRequestId = "";
     stopClock();

@@ -34,4 +34,14 @@ describe("任务频率", () => {
       period: "once", date: "2026-12-18", hour: 0, minute: 30, timestamp: local.getTime(),
     });
   });
+
+  it("单次任务领取后使用真实执行时间，重新排期后仍显示新时间", () => {
+    const latest = new Date(2026, 11, 18, 13, 30, 3).getTime();
+    const next = new Date(2027, 11, 18, 13, 30).toISOString();
+    const cron = "0 30 13 18 12 ?";
+    expect(taskCenterScheduleForEdit(cron, 1, next, "COMPLETE", latest)).toMatchObject({
+      period: "once", date: "2026-12-18", hour: 13, minute: 30, timestamp: latest,
+    });
+    expect(taskCenterScheduleForEdit(cron, 1, next, "CREATE", latest).date).toBe("2027-12-18");
+  });
 });

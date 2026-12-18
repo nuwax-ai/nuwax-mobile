@@ -1,7 +1,7 @@
 import { expect, it, vi } from "vitest";
 import { loadUtsClass } from "./runtimeHarness";
 import { buildImQuickCreateDraft, ImQuickCreateRange } from "@/utils/im/imQuickCreate.uts";
-import { findImCreationEntry, imCreationEntriesFor, withoutTaskCreationEntry } from "@/utils/im/imCreationEntries.uts";
+import { findImCreationEntry, imChatPlusActions } from "@/utils/im/imCreationEntries.uts";
 
 it("轻应用示例只写入输入框，不发送消息", async () => {
   const focus = vi.fn();
@@ -12,8 +12,8 @@ it("轻应用示例只写入输入框，不发送消息", async () => {
     ImQuickCreateRange,
     buildImQuickCreateDraft,
     findImCreationEntry,
-    imCreationEntriesFor,
-    withoutTaskCreationEntry,
+    imChatPlusActions,
+    isWorkCommercialBlockedSync: () => false,
     readCachedTenantConfig: () => null,
     readDefaultIMAgentId: () => 0,
     readDefaultIMAgentUserId: () => "",
@@ -23,7 +23,7 @@ it("轻应用示例只写入输入框，不发送消息", async () => {
     t: (key: string) => key,
   }, "H5");
   const composer = new Composer({
-    session: { convType: { value: 1 }, convDisbanded: { value: false }, isChatActive: () => true },
+    session: { convType: { value: 1 }, isGroupLike: { value: false }, convDisbanded: { value: false }, isChatActive: () => true },
     attachments: { stagedImages: { value: [] } },
     keyboard: { focusChatInput: focus },
   });
@@ -44,8 +44,8 @@ it("按住说话态点击轻应用入口切回输入框模式并打开轻应用�
     ImQuickCreateRange,
     buildImQuickCreateDraft,
     findImCreationEntry,
-    imCreationEntriesFor,
-    withoutTaskCreationEntry,
+    imChatPlusActions,
+    isWorkCommercialBlockedSync: () => false,
     readCachedTenantConfig: () => null,
     readDefaultIMAgentId: () => 0,
     readDefaultIMAgentUserId: () => "",
@@ -56,14 +56,14 @@ it("按住说话态点击轻应用入口切回输入框模式并打开轻应用�
   }, "H5");
   const composer = new Composer({
     session: {
-      convType: { value: 1 },
+      convType: { value: 1 }, isGroupLike: { value: false },
       convId: { value: "c1" },
       convDisbanded: { value: false },
       isSystemConvLike: { value: false },
       isAgentPeerConversation: () => true,
       isSelfP2p: { value: false },
       isBotCreationHost: () => true,
-      isLightAppHost: () => true,
+      peerTag: { value: "CloudAssistant" },
       isChatActive: () => true,
     },
     gestures: { pageTapSwallowed: () => false },

@@ -13,6 +13,7 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("reuses playback ranges and p
   const dir = fs.mkdtempSync(join(tmpdir(), "im-video-range-"));
   const video = Buffer.alloc(48000);
   for (let i = 0; i < video.length; i++) video[i] = (i * 7 + 11) % 251;
+  const large = Buffer.alloc(10 * 1024 * 1024 + 177840, 41);
   const secondVideo = Buffer.from(video).reverse();
   const requested: Array<[number, number]> = [];
   let secondRequests = 0;
@@ -23,10 +24,10 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("reuses playback ranges and p
     const range = req.headers.range?.match(/^bytes=(\d+)-(\d+)$/);
     if (!range) { res.writeHead(400).end(); return; }
     const start = Number(range[1]), end = Number(range[2]);
-    const source = req.url === "/movie2" ? secondVideo : video;
+    const source = req.url === "/large" ? large : req.url === "/movie2" ? secondVideo : video;
     if (source === video) requested.push([start, end]);
-    else secondRequests++;
-    res.writeHead(206, { "Content-Range": `bytes ${start}-${end}/${video.length}` }).end(source.subarray(start, end + 1));
+    else if (source === secondVideo) secondRequests++;
+    res.writeHead(206, { "Content-Range": `bytes ${start}-${end}/${source.length}` }).end(source.subarray(start, end + 1));
   });
   await new Promise<void>(done => origin.listen(0, "127.0.0.1", done));
   const port = (origin.address() as { port: number }).port;
@@ -95,7 +96,8 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("reuses playback ranges and p
   const sign = vi.fn(async (url: string) => host + (url.includes("movie2") ? "/signed2" : "/signed"));
   function open() {
     const cache = loadUtsClass("utils/im/localMediaCache.uts",
-      "({ resolveLocalMediaFile, invalidateLocalMediaFile, lookupLocalMediaFile, clearLocalMedia })", state, platform);
+      "({ resolveLocalMediaFile, invalidateLocalMediaFile, lookupLocalMediaFile, clearLocalMedia" +
+        (platform === "APP-ANDROID" ? ", hasCompleteVideoBlocks" : "") + " })", state, platform);
     const RangeServer = loadUtsClass("utils/im/chatVideoRange.uts", "ChatVideoRangeServer", {
       ...state, ...cache, ...transport, fetchAuthProtectedFileAkUrl: sign,
     }, platform);
@@ -106,12 +108,31 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("reuses playback ranges and p
   async function read(url: string, start: number, end: number, expected = video) {
     const res = await fetch(url, { headers: { Range: `bytes=${start}-${end}` } });
     expect(res.status).toBe(206);
-    expect(res.headers.get("Content-Range")).toBe(`bytes ${start}-${end}/${video.length}`);
+    expect(res.headers.get("Content-Range")).toBe(`bytes ${start}-${end}/${expected.length}`);
     expect(Buffer.from(await res.arrayBuffer()).equals(expected.subarray(start, end + 1))).toBe(true);
   }
   const secondKey = "/api/f/s3/movie2.mp4";
   let session = open();
   try {
+    // Byte zero is a separate probe. This keyframe needs both 512 KiB blocks.
+    const largeCover = await session.server.directCoverAddress(host + "/large");
+    await read(largeCover, 430322, 684856, large);
+    // Short final block: the MP4 index starts 646791 bytes from EOF.
+    const indexStart = large.length - 646791;
+    await read(largeCover, indexStart, indexStart + 127, large);
+    const beyond = await fetch(largeCover, { headers: { Range: "bytes=1048577-1048578" } });
+    await expect(beyond.arrayBuffer()).rejects.toThrow();
+    session.server.releaseCover(largeCover);
+    const external = await session.server.directCoverAddress(host + "/signed");
+    await read(external, 0, 64);
+    const fetched = requested.slice();
+    const blocked = await fetch(external, { headers: { Range: "bytes=24500-24599" } });
+    await expect(blocked.arrayBuffer()).rejects.toThrow();
+    await read(external, 0, 64);
+    expect(requested).toEqual(fetched);
+    expect(sign).not.toHaveBeenCalled();
+    session.server.releaseCover(external);
+    requested.length = 0;
     fs.writeFileSync(join(dir, "picture"), "test-image");
     const cover = await address(session, true);
     expect(requested).toEqual([]);
@@ -150,7 +171,9 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("reuses playback ranges and p
     expect(sign).not.toHaveBeenCalled();
     expect(await session.cache.lookupLocalMediaFile(picture + "?ak=new", "image", "conversation")).toBe(image);
     expect(await session.cache.lookupLocalMediaFile(picture + "?sk=unknown", "image", "conversation")).toBe("");
+    if (platform === "APP-ANDROID") expect(session.cache.hasCompleteVideoBlocks(key, video.length)).toBe(false);
     await read(replay, 0, video.length - 1);
+    if (platform === "APP-ANDROID") expect(session.cache.hasCompleteVideoBlocks(key, video.length)).toBe(true);
     expect(requested.reduce((n, [s, e]) => n + e - s + 1, 0)).toBe(video.length);
     session.server.close();
     session = open();

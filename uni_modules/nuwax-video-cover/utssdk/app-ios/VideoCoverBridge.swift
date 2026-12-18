@@ -24,43 +24,55 @@ public final class VideoCoverBridge: NSObject {
     return URL(fileURLWithPath: source)
   }
 
-  public static func extract(_ source: String, _ callback: @escaping (String) -> Void) {
+  public static func extract(_ source: String, _ metadataOnly: Bool, _ callback: @escaping (String, NSNumber) -> Void) {
     queueLock.lock()
-    guard queued < 5 else { queueLock.unlock(); callback(""); return }
+    guard queued < 5 else { queueLock.unlock(); callback("", 0); return }
     queued += 1
     queueLock.unlock()
     queue.async {
       defer { queueLock.lock(); queued -= 1; queueLock.unlock() }
       var output = ""
+      var seconds = 0.0
       let url = sourceURL(source)
       if let url = url {
-        let generator = AVAssetImageGenerator(asset: AVURLAsset(url: url))
-        generator.appliesPreferredTrackTransform = true
-        generator.maximumSize = CGSize(width: 320, height: 320)
-        do {
-          let done = DispatchSemaphore(value: 0)
-          let lock = NSLock()
-          var frame: CGImage?
-          generator.generateCGImagesAsynchronously(forTimes: [NSValue(time: .zero)]) { _, image, _, _, _ in
+        let asset = AVURLAsset(url: url)
+        let ready = DispatchSemaphore(value: 0)
+        asset.loadValuesAsynchronously(forKeys: ["duration"]) { ready.signal() }
+        let deadline = DispatchTime.now() + 20
+        if !metadataOnly {
+          let generator = AVAssetImageGenerator(asset: asset)
+          generator.appliesPreferredTrackTransform = true
+          generator.maximumSize = CGSize(width: 320, height: 320)
+          do {
+            let done = DispatchSemaphore(value: 0)
+            let lock = NSLock()
+            var frame: CGImage?
+            generator.generateCGImagesAsynchronously(forTimes: [NSValue(time: .zero)]) { _, image, _, _, _ in
+              lock.lock()
+              frame = image
+              lock.unlock()
+              done.signal()
+            }
+            if done.wait(timeout: deadline) == .timedOut { generator.cancelAllCGImageGeneration() }
             lock.lock()
-            frame = image
+            let image = frame
             lock.unlock()
-            done.signal()
-          }
-          if done.wait(timeout: .now() + 20) == .timedOut { generator.cancelAllCGImageGeneration() }
-          lock.lock()
-          let image = frame
-          lock.unlock()
-          if let image = image, let data = UIImage(cgImage: image).jpegData(compressionQuality: 0.78) {
-            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-            let target = directory.appendingPathComponent(UUID().uuidString + ".jpg")
-            try data.write(to: target, options: .atomic)
-            output = "unifile://usr/nuwax-video-cover/" + target.lastPathComponent
-          }
-        } catch { }
+            if let image = image, let data = UIImage(cgImage: image).jpegData(compressionQuality: 0.78) {
+              try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+              let target = directory.appendingPathComponent(UUID().uuidString + ".jpg")
+              try data.write(to: target, options: .atomic)
+              output = "unifile://usr/nuwax-video-cover/" + target.lastPathComponent
+            }
+          } catch { }
+        }
+        if ready.wait(timeout: deadline) == .success, asset.statusOfValue(forKey: "duration", error: nil) == .loaded {
+          let value = CMTimeGetSeconds(asset.duration)
+          if value.isFinite && value > 0 { seconds = value }
+        } else { asset.cancelLoading() }
       }
       let result = output
-      DispatchQueue.main.async { callback(result) }
+      let duration = NSNumber(value: seconds)
+      DispatchQueue.main.async { callback(result, duration) }
     }
   }
 

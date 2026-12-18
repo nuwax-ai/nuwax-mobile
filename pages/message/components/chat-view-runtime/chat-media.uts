@@ -23,6 +23,9 @@ import { chatVideoFullscreen, confirmChatVideoFullscreen, isChatVideoPlaying, se
 import { finishAndroidVideoProgress } from "@/utils/chatVideoControl.uts";
 // #endif
 // #ifdef APP
+// #ifdef APP-ANDROID
+import { hasCompleteVideoBlocks } from "@/utils/im/localMediaCache";
+// #endif
 import { invalidateLocalMediaFile, lookupLocalMediaFile, peekLocalChatImage, peekLocalVideoAspect, rememberLocalVideoMetadata } from "@/utils/im/localMediaCache";
 import { localMediaResourceKey } from "@/utils/im/localMediaIndex";
 import { getImSessionStamp } from "@/utils/im/imSessionScope";
@@ -571,6 +574,7 @@ export class ChatMedia {
     onProgress: ((percent: number) => void) | null,
     allowAk: boolean = true,
     onRemote: (() => void) | null = null,
+    preferStream: boolean = false,
   ): Promise<string> {
     // #ifdef APP
     const stamp = getImSessionStamp();
@@ -581,6 +585,18 @@ export class ChatMedia {
     if (isAuthProtectedFileUrl(url) != true) {
       return url;
     }
+    // #ifdef APP-ANDROID
+    // 高码率视频逐段落盘容易跟不上播放。由原生播放器连续读取，失败时仍有分段源兜底。
+    if (preferStream && localMediaResourceKey(url, getApiBaseUrl()).length > 0) {
+      try {
+        const stream = await fetchAuthProtectedFileAkUrl(url);
+        if (stamp != getImSessionStamp() || !this.view.session.isChatCurrent()) return "";
+        if (stream.length > 0) return stream;
+      } catch (_error) {
+        if (stamp != getImSessionStamp() || !this.view.session.isChatCurrent()) return "";
+      }
+    }
+    // #endif
     const cached = this.chatVideoResolved.get(url);
     if (cached != null) {
       return cached;
@@ -747,6 +763,14 @@ export class ChatMedia {
     const version = ++this.videoPreparationVersion;
     this.preparingVideoRows.set(msgId, version);
     try {
+      let preferStream = false;
+      // #ifdef APP-ANDROID
+      const target = this.videoRow(msgId);
+      if (allowAk && localSource.length == 0 && target != null && target.videoUrl == url &&
+          target.videoSize >= 1024 * 1024 * (target.videoDuration > 0 ? target.videoDuration : 8)) {
+        preferStream = !hasCompleteVideoBlocks(url, target.videoSize);
+      }
+      // #endif
       const src = localSource.length > 0 ? localSource : await this.resolveChatVideo(url, (percent: number): void => {
         // 进度只归属于当前等待的那条（快速换点另一条时旧回调静默）
         if (this.videoLoadingId.value == msgId && this.preparingVideoRows.get(msgId) == version) {
@@ -756,7 +780,7 @@ export class ChatMedia {
         if (!this.view.session.isChatCurrent() || this.preparingVideoRows.get(msgId) != version) return;
         this.videoLoadingId.value = msgId;
         this.videoLoadPercent.value = -1;
-      });
+      }, preferStream);
       if (!this.view.session.isChatCurrent() || this.preparingVideoRows.get(msgId) != version) return;
       const row = this.videoRow(msgId);
       if (automaticBinding > 0 && (row == null || timeline.chatRowBindingOf(row) != automaticBinding ||
@@ -1862,13 +1886,7 @@ export class ChatMedia {
   handleVideoPaused(msgId: string): void {
     this.view.timeline.setChatVideoPinned(msgId, false);
     setChatVideoPlaying(this.chatVideoKeyOf(msgId), false);
-    // #ifdef APP
-    const row = this.videoRow(msgId);
-    if (row != null && row.videoCoverUrl.length == 0 && this.videoCoverAttempts.has(row.videoUrl)) {
-      this.videoCoverAttempts.delete(row.videoUrl);
-      this.refreshVideoCovers();
-    }
-    // #endif
+    // 暂停只改变播放态。不要清除取帧记录，否则连续暂停会反复入队。
   }
 
   /** 播放进度回写（video @timeupdate，单位秒）：喂给控制条的时间文案/进度条。

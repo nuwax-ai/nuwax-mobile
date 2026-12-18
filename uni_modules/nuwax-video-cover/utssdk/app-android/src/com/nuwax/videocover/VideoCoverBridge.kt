@@ -22,8 +22,8 @@ private class LoopbackMediaSource(private val address: String) : MediaDataSource
     private val total: Long
     init {
         val connection = URL(address).openConnection() as HttpURLConnection
-        connection.connectTimeout = 15000
-        connection.readTimeout = 15000
+        connection.connectTimeout = 4000
+        connection.readTimeout = 8000
         connection.setRequestProperty("Range", "bytes=0-0")
         try {
             check(connection.responseCode == 206)
@@ -34,27 +34,43 @@ private class LoopbackMediaSource(private val address: String) : MediaDataSource
         } finally { connection.disconnect() }
     }
     override fun getSize(): Long = total
+    // Stagefright makes many tiny reads while walking MP4 sample tables. Keep the
+    // current range in process instead of opening a loopback socket per field.
+    // Align with chatVideoRange so a read never spills into a disallowed block.
+    private val blockSize = minOf(512L * 1024, (total - 1 + 15) / 16).coerceAtLeast(1)
+    private var windowStart = -1L
+    private var window = ByteArray(0)
+
+    @Synchronized
     override fun readAt(position: Long, buffer: ByteArray, offset: Int, size: Int): Int {
-        if (position < 0 || position >= total) return -1
         if (size == 0) return 0
-        val end = minOf(total - 1, position + size - 1)
-        val connection = URL(address).openConnection() as HttpURLConnection
-        connection.connectTimeout = 15000
-        connection.readTimeout = 15000
-        connection.setRequestProperty("Range", "bytes=$position-$end")
-        return try {
-            check(connection.responseCode == 206)
-            connection.inputStream.use { input ->
-                var count = 0
-                val needed = (end - position + 1).toInt()
-                while (count < needed) {
-                    val n = input.read(buffer, offset + count, needed - count)
-                    if (n < 0) break
-                    count += n
+        if (position < 0 || position >= total) return -1
+        if (position < windowStart || position >= windowStart + window.size) {
+            val start = if (position <= blockSize) 0L else 1 + (position - 1) / blockSize * blockSize
+            val end = minOf(total - 1, if (start == 0L) blockSize else start + blockSize - 1)
+            val connection = URL(address).openConnection() as HttpURLConnection
+            connection.connectTimeout = 4000
+            connection.readTimeout = 8000
+            connection.setRequestProperty("Range", "bytes=$start-$end")
+            try {
+                if (connection.responseCode != 206) return -1
+                val bytes = ByteArray((end - start + 1).toInt())
+                connection.inputStream.use { input ->
+                    var count = 0
+                    while (count < bytes.size) {
+                        val n = input.read(bytes, count, bytes.size - count)
+                        if (n <= 0) return -1
+                        count += n
+                    }
                 }
-                if (count == 0) -1 else count
-            }
-        } finally { connection.disconnect() }
+                windowStart = start
+                window = bytes
+            } finally { connection.disconnect() }
+        }
+        val at = (position - windowStart).toInt()
+        val count = minOf(size, window.size - at)
+        window.copyInto(buffer, offset, at, at + count)
+        return count
     }
     override fun close() {}
 }

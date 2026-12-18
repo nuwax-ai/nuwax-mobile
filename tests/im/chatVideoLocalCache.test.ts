@@ -6,7 +6,7 @@ const ImMsgRow = loadUtsClass("pages/message/components/chat-view-model/message-
 
 const ref = <T>(value: T) => ({ value });
 
-function setup(platform: string) {
+function setup(platform: string, complete = false) {
   let stamp = "account-a";
   const downloadFile = vi.fn();
   const control = loadUtsClass("utils/chatVideoControl.uts",
@@ -27,6 +27,7 @@ function setup(platform: string) {
     ref, ChatAudioPlayback: class {}, ChatThumbnailCache: class {}, IMAGE_CHAT_WIDTH: 448, IMAGE_AVATAR_WIDTH: 192,
     chatVideoFullscreen: ref(false), createImWorkSampler: () => () => {},
     nextTick, uni: { downloadFile, getElementById: element },
+    hasCompleteVideoBlocks: () => complete,
     ChatVideoRangeServer: class { address = address; close() {} },
     lookupLocalMediaFile: lookup, resolveLocalMediaFile: resolve,
     localMediaResourceKey: (url: string) => url.startsWith("/api/f/s3/") ? url : "",
@@ -326,7 +327,11 @@ describe.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("video cache on %s", (p
     s.media.handleVideoPlaying(s.row.msgId);
     expect(s.row.videoStarting).toBe(false);
     s.media.handleVideoTimeUpdate(s.row.msgId, { detail: { currentTime: 2.1, duration: 8 } });
+    s.row.videoCoverUrl = "";
+    s.media.videoCoverAttempts.add(s.row.videoUrl);
+    s.media.refreshVideoCovers = vi.fn();
     s.media.handleVideoPaused(s.row.msgId);
+    expect(s.media.refreshVideoCovers).not.toHaveBeenCalled();
     expect(s.row.videoStarting).toBe(false);
     s.play.mockClear();
     s.media.handleVideoMsgTap(s.row);
@@ -377,4 +382,15 @@ it("delays cover feedback, keeps metadata on frame failure and discards timed-ou
   } finally {
     vi.useRealTimers();
   }
+});
+
+it.each([false, true])("uses a continuous Android stream for high bitrate unless already cached (complete=%s)", async (complete) => {
+  const s = setup("APP-ANDROID", complete);
+  Object.assign(s.row, { videoPlayUrl: "", videoSize: 30664821, videoDuration: 8.76 });
+  s.media.scheduleChatMediaRefresh = vi.fn();
+  s.media.handleVideoMsgTap(s.row);
+  await vi.waitFor(() => expect(s.play).toHaveBeenCalledOnce());
+  expect(s.row.videoPlayUrl).toContain(complete ? "/play/" : "?ak=stream");
+  expect(s.sign).toHaveBeenCalledTimes(complete ? 0 : 1);
+  expect(s.downloadFile).not.toHaveBeenCalled();
 });

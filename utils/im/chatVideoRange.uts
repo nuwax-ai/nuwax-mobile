@@ -64,6 +64,11 @@ class VideoRangeSource {
   private signing: Promise<string> | null = null;
   // 无持久缓存身份的直链仅在本次取帧期间复用头尾块。
   private readonly transientBlocks = new Map<number, VideoBlock>();
+  // #ifdef APP-HARMONY
+  // 网络解码失败后让本地解码器复用已到达的头尾分段，不补拉缺失区间。
+  readonly coverParts = new Map<number, ArrayBuffer>();
+  coverTotal = 0;
+  // #endif
   played = false;
   constructor(readonly key: string, readonly url: string, readonly conversation: string, readonly current: () => boolean, readonly directCover: boolean = false) {}
 
@@ -283,11 +288,28 @@ export class ChatVideoRangeServer {
     return `${root}/cover/${name}`;
   }
 
+  // #ifdef APP-HARMONY
+  cachedCoverParts(address: string, offsets: number[], buffers: ArrayBuffer[]): number {
+    const prefix = this.root + "/cover/";
+    if (!this.current() || !address.startsWith(prefix)) return 0;
+    const source = this.sources.get(address.substring(prefix.length));
+    if (source == null || !source.coverParts.has(0) || !source.coverParts.has(1)) return 0;
+    source.coverParts.forEach((bytes: ArrayBuffer, start: number): void => {
+      offsets.push(start);
+      buffers.push(bytes);
+    });
+    return source.coverTotal;
+  }
+  // #endif
+
   releaseCover(address: string): void {
     const prefix = this.root + "/cover/";
     if (this.root.length == 0 || !address.startsWith(prefix)) return;
     const name = address.substring(prefix.length);
     const source = this.sources.get(name);
+    // #ifdef APP-HARMONY
+    if (source != null) source.coverParts.clear();
+    // #endif
     if (source != null && !source.played) {
       this.names.delete(source.key);
       this.sources.delete(name);
@@ -336,6 +358,9 @@ export class ChatVideoRangeServer {
     const header = `HTTP/1.1 ${partial ? "206 Partial Content" : "200 OK"}\r\n${contentRange}Content-Length: ${last - pos + 1}\r\nContent-Type: ${videoMime(source.url)}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n`;
     if (!this.current() || !await send(id, ascii(header)) || request[0] == "HEAD") return;
     const size = blockLength(total);
+    // 尾块可能只有几 KB，索引会从倒数第二块开始。按对齐后的块起点限流，
+    // 最多读末两块，且不进入小视频的中间区域。
+    const tail = Math.max(1 + (Math.ceil((total - 1) / size) - 2) * size, total * 0.75);
     while (pos <= last && this.current()) {
       const start = pos == 0 ? 0 : 1 + Math.floor((pos - 1) / size) * size;
       const length = start == 0 ? 1 : Math.min(size, total - start);
@@ -344,9 +369,15 @@ export class ChatVideoRangeServer {
       // Byte 0 is a separate probe. The first two blocks therefore end at
       // 2 * MAX_BLOCK inclusive. Compare the last byte, not the next offset.
       const cacheOnly = route[2] == "cover" && start > 0 && start + length - 1 > Math.min(2 * MAX_BLOCK, total * 0.45) &&
-          start < Math.max(total - MAX_BLOCK, total * 0.75);
+          start < tail;
       const block = start == 0 ? probe : (cacheOnly ? await source.cachedBlock(start, length, total) : await source.block(start, length, total));
       if (block == null) return;
+      // #ifdef APP-HARMONY
+      if (route[2] == "cover" && !cacheOnly && !source.played) {
+        source.coverTotal = total;
+        source.coverParts.set(start, block.bytes);
+      }
+      // #endif
       const end = Math.min(last + 1, start + length);
       if (!this.current() || !await send(id, block.bytes.slice(pos - start, end - start))) return;
       pos = end;

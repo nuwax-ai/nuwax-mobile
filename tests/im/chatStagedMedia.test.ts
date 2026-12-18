@@ -59,7 +59,6 @@ function chatHarness() {
     grantRepoDocAccessAfterSend: vi.fn(),
   };
   const shared = { ref, uni, StagedImage: ChatStagedMedia, generateUUID: () => String(++id), t: (key: string) => key };
-  const todoComposeOn = ref(false);
   const Attachments = loadUtsClass(
     "pages/message/components/chat-view-runtime/chat-attachments.uts", "ChatAttachments",
     { ...shared, tCount: shared.t, computed: (read: () => unknown) => ({ get value() { return read(); } }) },
@@ -69,7 +68,7 @@ function chatHarness() {
     "pages/message/components/chat-view-runtime/chat-delivery.uts", "ChatDelivery",
     {
       ...shared, ...api, ImMsgRow: Row, ImMsgAtt, classifyKind, extOf, urlExtOf, stagedMediaName, stagedMediaMime,
-      imMessageBizType, chatTodoComposeOn: todoComposeOn,
+      imMessageBizType,
       SUCCESS_CODE: "0", apiResCode: (res: { code: string }) => res.code,
       apiResData: () => null, apiResMessage: () => "",
       buildConfirmedRow: (_data: unknown, row: Row) => ({ ...row, msgId: "confirmed", videoCoverUrl: "", outgoingMedia: [], status: 1 }),
@@ -93,7 +92,7 @@ function chatHarness() {
   delivery.queueMediaRow = vi.fn(delivery.queueMediaRow.bind(delivery));
   delivery.localFileReadable = vi.fn(() => true);
   delivery.sendWithRow = vi.fn();
-  return { attachments, delivery, composer: view.composer, messages, uni, media, session, todoComposeOn, ...api };
+  return { attachments, delivery, composer: view.composer, messages, uni, media, session, ...api };
 }
 
 describe("composer send", () => {
@@ -121,14 +120,24 @@ describe("composer send", () => {
     expect(failedPayloadToRow(failedRowToPayload(row), [])?.bizType).toBe("Calendar");
   });
 
-  it("labels group todo quick compose as Todo", () => {
-    const h = chatHarness();
-    h.todoComposeOn.value = true;
-    h.composer.inputText.value = "@女娲 新建待办：";
-    h.delivery.handleSend();
-    expect(h.delivery.sendWithRow).toHaveBeenCalledWith(
-      expect.objectContaining({ bodyText: "@女娲 新建待办：", bizType: "Todo" }),
-    );
+  it("sends the optional Todo field only while the composer still has the tag", async () => {
+    const request = vi.fn();
+    const { apiImSendTextMsg } = loadUtsClass("servers/im.uts", "({ apiImSendTextMsg })", {
+      request, generateUUID: () => "device",
+      uni: { getStorageSync: () => "", setStorageSync: vi.fn() },
+    }, "H5");
+    for (const kind of ["todo", ""]) {
+      const h = chatHarness();
+      h.composer.quickCreateKind.value = kind;
+      h.composer.inputText.value = "@女娲 新建待办：";
+      h.delivery.handleSend();
+      const row = h.delivery.sendWithRow.mock.calls[0][0] as Row;
+      await apiImSendTextMsg("42", row.bodyText, row.clientMsgId, null, false, "", row.bizType);
+    }
+    const [tagged, untagged] = request.mock.calls.map(([req]) => JSON.parse(req.data));
+    expect(tagged).toMatchObject({ bizType: "Todo", body: { text: "@女娲 新建待办：" } });
+    expect(untagged.body).toEqual(tagged.body);
+    expect(untagged).not.toHaveProperty("bizType");
   });
 });
 
@@ -219,7 +228,6 @@ describe("media drafts", () => {
         readCachedTenantConfig: () => null,
         readDefaultIMAgentId: () => 0,
         readDefaultIMAgentUserId: () => "",
-        chatTodoComposeOn: { value: false },
         uni: { $emit: vi.fn() },
         t: (key: string) => key,
       }, "H5");

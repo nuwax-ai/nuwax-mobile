@@ -92,11 +92,11 @@ it("按已加载会话数续页，失败重试不跳项，重叠日志与会话�
   const loadRuns = runInNewContext(code, {
     process: { env: {} }, loadedChatCount: 0, taskConversationPage,
     runs, hasMoreRuns, hasMoreLogs, pageEpoch: 1, hasMoreChats: { value: true },
-    scopedAgentId: { value: 0 },
+    executionAgentId: { value: 4175 },
     t: (key: string) => key, taskDayOffset: () => 0, taskClockText: () => "09:00",
     personalSpace: { value: 1 }, logsFailed: { value: false }, logPage: { value: 0 },
     UTSJSONObject: Object, apiTaskCenterLogList: async () => ({}), apiResCode: () => 0, SUCCESS_CODE: 0,
-    apiResData: () => ({ records: [{ key: "log:1", logId: "1", timestamp: 25 }] }),
+    apiResData: () => ({ records: [{ key: "log:1", logId: "1", agentId: 4175, timestamp: 25 }] }),
     objectRows: (rows: unknown) => rows, logToRun: (row: unknown) => row,
   });
   expect(await loadRuns(true)).toBe(false);
@@ -146,7 +146,7 @@ it("纯历史不显示标题，有今天的任务才在跨页切到历史时显�
   const load = runInNewContext(code, {
     runs, pageEpoch: 1, loadedChatCount: 0, rules: { value: [] }, process: { env: {} },
     hasMoreChats: {}, hasMoreLogs: {}, hasMoreRuns: {}, logPage: {}, logsFailed: {},
-    personalSpace: { value: null }, scopedAgentId: { value: 0 },
+    personalSpace: { value: null }, executionAgentId: { value: 4175 },
     taskConversationPage: vi.fn()
       .mockResolvedValueOnce({ rows: [history], count: 1, hasMore: false })
       .mockResolvedValueOnce({ rows: [today], count: 1, hasMore: true })

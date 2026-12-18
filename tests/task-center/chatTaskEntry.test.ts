@@ -63,11 +63,15 @@ it("从右上角抽屉开关点击任务，收起引导浮层并按 peerAgentId 
   expect(view.showToast).not.toHaveBeenCalled();
 });
 
-it("女娲会话在详情未返回原生 ID 时也能进入个人任务页", async () => {
-  const view = chat({ peerTag: "CloudAssistant", peerUserId: "10000000001" });
+it.each([
+  [{ peerTag: "CloudAssistant", peerUserId: "10000000001" }, 1596],
+  [{ peerTag: "CloudAssistant", peerUserId: "10000000001", peerAgentId: 4175 }, 4175],
+  [{ peerAgentId: 1596 }, 1596],
+])("主助理保留个人自动化入口，执行列表优先使用对端 Agent ID，缺失时仅匹配同一 IM 身份 %o", async (detail, agentId) => {
+  const view = chat(detail);
   await view.session.loadConvInfo();
   view.tap();
-  expect(view.navigateTo).toHaveBeenCalledExactlyOnceWith({ url: "/pages/task-center/task-center" });
+  expect(view.navigateTo).toHaveBeenCalledExactlyOnceWith({ url: `/pages/task-center/task-center?executionAgentId=${agentId}` });
 });
 
 it("智能体 ID 暂缺仍打开任务页按会话补查，不能把 IM 用户 ID 当作智能体或直接打开全部任务", async () => {
@@ -95,11 +99,13 @@ it("任务页补查失败不加载全部任务，点击重试以正确范围查�
   const data = { convId, convType: 1, peerTag: "TaskAgent", peerUserId: "10000000002" };
   const apiImConvDetail = vi.fn().mockResolvedValueOnce({ data }).mockResolvedValueOnce({ data: { ...data, peerAgentId: 4175 } });
   const scopedAgentId = { value: 0 };
+  const executionAgentId = { value: 0 };
   const sourceConvId = { value: convId };
   const loadLists = vi.fn(() => scopedAgentId.value > 0);
   const loading = { value: false }, runsFailed = { value: false }, rulesFailed = { value: false };
   const reload = runInNewContext(transformSync(source + "\nreload;", { loader: "ts" }).code, {
-    ...taskEntry, apiImConvDetail, sourceConvId, scopedAgentId, pageEpoch: 1,
+    ...taskEntry, apiImConvDetail, sourceConvId, scopedAgentId, executionAgentId, pageEpoch: 1,
+    tab: { value: 0 }, readDefaultIMAgentUserId: () => "10000000001",
     read: taskField, numberOf: Number, readCachedTenantConfig: () => null, readDefaultIMAgentId: () => 1596,
     apiResData: (r: any) => r.data, apiResCode: () => "0000", SUCCESS_CODE: "0000",
     loaded: {}, loading, runsFailed, rulesFailed, loadContext: () => true, loadRules: loadLists, loadRuns: loadLists,
@@ -109,6 +115,7 @@ it("任务页补查失败不加载全部任务，点击重试以正确范围查�
   expect([loading.value, runsFailed.value, rulesFailed.value]).toEqual([false, true, true]);
   await reload();
   expect(scopedAgentId.value).toBe(4175);
+  expect(executionAgentId.value).toBe(4175);
   expect(sourceConvId.value).toBe("");
   expect(loadLists).toHaveBeenCalledTimes(2);
   expect([loading.value, runsFailed.value, rulesFailed.value]).toEqual([false, false, false]);

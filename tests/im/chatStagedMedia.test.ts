@@ -7,6 +7,8 @@ import { findImCreationEntry, imMessageBizType } from "@/utils/im/imCreationEntr
 import { buildImQuickCreateDraft, ImQuickCreateRange } from "@/utils/im/imQuickCreate.uts";
 import { loadUtsClass } from "./runtimeHarness";
 
+vi.mock("@/utils/i18n", () => ({ t: (key: string) => key, emptyI18nParams: () => ({}) }));
+
 function media(path: string, kind = "image") {
   const item = new ChatStagedMedia();
   item.localPath = path;
@@ -33,7 +35,7 @@ function chatHarness() {
   const view = {
     composer: {
       inputText: ref(""), quoteTarget: ref(null), resetQuoteMentionSnapshot() {},
-      closeGuidePromptSheet() {}, quickCreateKind: ref(""), taskCreating: ref(false),
+      closeGuidePromptSheet() {}, quickCreateKind: ref(""),
       editTarget: ref(null), panelMode: ref(""), rejectIfMuted: () => false,
       applyActiveMarks: (text: string) => text, scanMentions: () => ({ ids: [], all: false }), applyQuoteToRow() {},
     },
@@ -104,7 +106,7 @@ describe("composer send", () => {
     h.delivery.handleSend();
 
     expect(h.composer.panelMode.value).toBe("");
-    expect(h.delivery.sendWithRow).toHaveBeenCalledWith(expect.objectContaining({ bodyText: link, bizType: "" }), false);
+    expect(h.delivery.sendWithRow).toHaveBeenCalledWith(expect.objectContaining({ bodyText: link, bizType: "" }));
   });
 
   it("labels creation-entry messages with component bizType and keeps it for retries", () => {
@@ -113,7 +115,7 @@ describe("composer send", () => {
     h.composer.inputText.value = "明天下午开会";
     h.delivery.handleSend();
     expect(h.delivery.sendWithRow).toHaveBeenCalledWith(
-      expect.objectContaining({ bodyText: "明天下午开会", bizType: "Calendar" }), false,
+      expect.objectContaining({ bodyText: "明天下午开会", bizType: "Calendar" }),
     );
     const row = h.delivery.sendWithRow.mock.calls[0][0] as Row;
     expect(failedPayloadToRow(failedRowToPayload(row), [])?.bizType).toBe("Calendar");
@@ -125,7 +127,7 @@ describe("composer send", () => {
     h.composer.inputText.value = "@女娲 新建待办：";
     h.delivery.handleSend();
     expect(h.delivery.sendWithRow).toHaveBeenCalledWith(
-      expect.objectContaining({ bodyText: "@女娲 新建待办：", bizType: "Todo" }), false,
+      expect.objectContaining({ bodyText: "@女娲 新建待办：", bizType: "Todo" }),
     );
   });
 });
@@ -166,13 +168,14 @@ describe("media send lifecycle", () => {
     expect((h.delivery as any).chatOutbox.lastPublishMediaSettlement).toBe(true);
   });
 
-  it("carries component bizType on a staged rich_text send", async () => {
+  it.each([["vote", "Vote"], ["task", "Task"]])("sends %s with attachments via the shared rich_text flow", async (kind, bizType) => {
     const h = chatHarness();
-    h.composer.quickCreateKind.value = "vote";
+    h.composer.quickCreateKind.value = kind;
+    h.composer.inputText.value = "整理图片";
     h.attachments.stagedImages.value = [media("/tmp/a.jpg", "image")];
-    expect(h.delivery.dispatchStagedSend("发起投票")).toBe(true);
+    h.delivery.handleSend();
     await h.delivery.mediaSendChain;
-    expect(h.apiImSendRichTextMsg.mock.calls[0][7]).toBe("Vote");
+    expect(h.apiImSendRichTextMsg.mock.calls[0][7]).toBe(bizType);
   });
 });
 

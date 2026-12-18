@@ -102,7 +102,7 @@ export class ChatDelivery {
   }
 
   /** 发送核心：占位行 → 置发送中 → 落库确认后原位替换（幂等键复用支持失败重试）。 */
-  async sendWithRow(row: ImMsgRow, quickTask: boolean = false): Promise<void> {
+  async sendWithRow(row: ImMsgRow): Promise<void> {
     row.status = 0;
     try {
       const res = await apiImSendTextMsg(
@@ -126,7 +126,7 @@ export class ChatDelivery {
         }
         this.view.realtime.reportReadIfNeeded(this.view.timeline.maxSeq());
         this.view.realtime.refreshReadStatus();
-        this.view.timeline.scrollToBottom(quickTask);
+        this.view.timeline.scrollToBottom();
         // ★资料库链接自动授权：消息已经发成功了，这一步是**副作用**，不 await、不提示失败。
         //   判据（哪些链接、这次该授给谁）全在 utils/repoDocGrant.uts，这里只把会话上下文交出去。
         this.grantRepoDocAccessFor(row.bodyText);
@@ -755,8 +755,10 @@ export class ChatDelivery {
   /** 超长文案转文件的字数阈值（企微同款口径：会话消息超长即询问转文档发出）。 */
   private readonly LONG_TEXT_AS_FILE_THRESHOLD = 2000;
 
-  /** 快捷任务链接独立成行，不带走聊天草稿、格式、提及、回复或附件。 */
-  private queueTextRow(body: string, fromComposer: boolean, bizType: string = ""): void {
+  private sendPlainTextNow(text: string): void {
+    const body = this.view.composer.applyActiveMarks(text);
+    const bizType = this.composerBizType();
+    this.view.composer.inputText.value = "";
     const clientMsgId = generateUUID();
     const row = new ImMsgRow();
     row.msgId = `local-${clientMsgId}`;
@@ -764,32 +766,18 @@ export class ChatDelivery {
     row.local = true;
     row.bodyText = body;
     row.bizType = bizType;
-    if (fromComposer) {
-      const scan = this.view.composer.scanMentions(body);
-      row.mentionIds = scan.ids;
-      row.mentionAll = scan.all;
-    }
+    const scan = this.view.composer.scanMentions(body);
+    row.mentionIds = scan.ids;
+    row.mentionAll = scan.all;
     this.view.presentation.applyRichToRow(row);
-    if (fromComposer) this.view.composer.applyQuoteToRow(row);
+    this.view.composer.applyQuoteToRow(row);
     row.sendTime = Date.now();
     row.status = 0;
     row.anchorSeq = this.view.timeline.maxSeq();
     this.view.timeline.messages.value.push(row);
     this.chatOutbox.journalOutgoingRow(row);
-    const quickTask = !fromComposer;
-    this.view.timeline.scrollToBottom(quickTask);
-    this.sendWithRow(row, quickTask);
-  }
-
-  sendTaskLink(url: string): void {
-    this.queueTextRow(url, false, imMessageBizType("task"));
-  }
-
-  private sendPlainTextNow(text: string): void {
-    const body = this.view.composer.applyActiveMarks(text);
-    const bizType = this.composerBizType();
-    this.view.composer.inputText.value = "";
-    this.queueTextRow(body, true, bizType);
+    this.view.timeline.scrollToBottom();
+    this.sendWithRow(row);
   }
 
   private fallbackLongTextToPlain(text: string): void {
@@ -900,7 +888,7 @@ export class ChatDelivery {
   }
 
   handleSend(): void {
-    if (this.view.gestures.pageTapSwallowed() || this.view.composer.taskCreating.value) {
+    if (this.view.gestures.pageTapSwallowed()) {
       return;
     }
     // 发送键同时收起引导提示词浮窗（飘窗开着时点发送先关浮窗，有内容照常发送）
@@ -928,15 +916,6 @@ export class ChatDelivery {
     }
     if (this.view.composer.panelMode.value == "plus") {
       this.view.composer.panelMode.value = "";
-    }
-    // 任务提示词只给独立任务。无论创建结果如何，都不能落入普通文字或图文发送。
-    if (this.view.composer.quickCreateKind.value == "task") {
-      if (this.view.composer.quoteTarget.value != null || this.view.attachments.stagedImages.value.length > 0) {
-        uni.showToast({ title: t("Mobile.ImCreate.finishDraft"), icon: "none" });
-        return;
-      }
-      void this.view.composer.startQuickTask(text);
-      return;
     }
     // ===== 暂存图分支（语音/文字键共用的发送统一出口，见 dispatchStagedSend） =====
     if (this.dispatchStagedSend(text)) {

@@ -1,7 +1,9 @@
-// Local Vue page. Only GCJ-02 numeric pairs are read from the fragment.
+// Local Vue page. The demo never reads device location.
 (() => {
   const { createApp, h, ref, onMounted, onUnmounted } = Vue;
-  const readPoints = () => location.hash.slice(1).split(';').slice(0, 10)
+  const demoPoints = '104.098958,30.537333;104.100658,30.538733;104.097258,30.535933';
+  const isDemo = () => location.hash === '#demo';
+  const readPoints = () => (isDemo() ? demoPoints : location.hash.slice(1)).split(';').slice(0, 10)
     .filter(pair => /^-?\d+(?:\.\d+)?,-?\d+(?:\.\d+)?$/.test(pair))
     .map(pair => pair.split(',').map(Number))
     .filter(([lng, lat]) => Math.abs(lng) <= 180 && Math.abs(lat) <= 90)
@@ -9,6 +11,13 @@
       const sin = Math.sin(Math.max(-85.0511, Math.min(85.0511, lat)) * Math.PI / 180);
       return [(lng + 180) / 360, .5 - Math.log((1 + sin) / (1 - sin)) / (4 * Math.PI)];
     });
+  // The three sample tracks run on a shared clock. Position is offset from
+  // each fixed demo point in world pixels at zoom 16, independent of panning.
+  const members = [
+    ['casual-woman', '#1677ed', 1, 0, 40, 22],
+    ['plaid-shirt-man', '#00966c', 0, 1, 54, 28],
+    ['female-developer', '#ac48dc', 1, 0, 52, 34],
+  ];
   const markers = ref(readPoints());
   if (!markers.value.length) return;
   const root = document.getElementById('map');
@@ -18,6 +27,16 @@
       const width = ref(root.clientWidth), height = ref(root.clientHeight);
       const x = ref(markers.value[0][0]), y = ref(markers.value[0][1]), zoom = ref(16);
       const errors = ref(new Set());
+      const tick = ref(Math.floor(Date.now() / 1000));
+      let timer = null;
+      function syncClock() {
+        if (timer !== null) clearInterval(timer);
+        timer = null;
+        if (!isDemo() || document.hidden) return;
+        const advance = () => { tick.value = Math.floor(Date.now() / 1000); };
+        advance();
+        timer = setInterval(advance, 1000);
+      }
       const observer = new ResizeObserver(() => {
         width.value = root.clientWidth;
         height.value = root.clientHeight;
@@ -29,14 +48,19 @@
       }
       function onPointsChanged() {
         markers.value = readPoints();
+        syncClock();
         reset();
       }
       onMounted(() => {
         observer.observe(root);
+        document.addEventListener('visibilitychange', syncClock);
+        syncClock();
         window.addEventListener('hashchange', onPointsChanged);
       });
       onUnmounted(() => {
         observer.disconnect();
+        if (timer !== null) clearInterval(timer);
+        document.removeEventListener('visibilitychange', syncClock);
         window.removeEventListener('hashchange', onPointsChanged);
       });
       let drag = null;
@@ -74,11 +98,20 @@
               onError: () => errors.value.add(src), onLoad: () => errors.value.delete(src) }));
           }
         }
-        const pins = points.map(([px, py], i) => h('span', {
-          class: 'pin', key: i,
-          style: { left: Math.round((px + Math.round(x.value - px)) * size - left) + 'px',
-            top: Math.round(py * size - top) + 'px' }
-        }, h('b', points.length === 1 ? '●' : String.fromCharCode(65 + i))));
+        const pins = points.map(([px, py], i) => {
+          const style = {
+            left: Math.round((px + Math.round(x.value - px)) * size - left) + 'px',
+            top: Math.round(py * size - top) + 'px'
+          };
+          if (!isDemo()) return h('span', {class:'pin', key:i, style}, h('b', '●'));
+          const [avatar, accent, dx, dy, range, period] = members[i];
+          const phase = (tick.value % period) / period;
+          const offset = range * (1 - 4 * Math.abs(phase - .5)) * 2 ** (z - 16);
+          const transform = 'translate3d(' + dx * offset + 'px,' + dy * offset + 'px,0)';
+          return h('span', {class:'member', key:avatar, style}, h('div', {
+            class:'motion', style:{transform, '--accent':accent}
+          }, h('img', {src:'../../images/bot-avatars/' + avatar + '.jpg', alt:String(i + 1)})));
+        });
         return h('main', { style: {position:'absolute',inset:'0'}, onPointerdown:begin, onPointermove:move,
           onLostpointercapture: () => { drag = null; } }, [
           ...tiles, ...pins,

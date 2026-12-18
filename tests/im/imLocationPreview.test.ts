@@ -56,13 +56,12 @@ it("跳转失败立即释放请求，过期回调和聊天行复用不会覆盖�
 
 const demoUrl = locationMapUrl(new ImLocationCard(), true);
 
-it("单点与三点只在本地页面片段传坐标，高德外链仅用于复制", () => {
+it("演示使用本地标识，不传入消息地点，高德外链仅用于复制", () => {
   const point = Object.assign(new ImLocationCard(), { name: "A&key=x#B", address: "private", longitude: 104, latitude: 30 });
   const path = "/static/app/im-location/index.html#";
   expect(locationMapUrl(point, false)).toBe(path + "104.000000,30.000000");
   expect(locationMapUrl(point, true)).toBe(demoUrl);
-  expect(demoUrl.startsWith(path)).toBe(true);
-  expect(demoUrl.slice(path.length).split(";")).toHaveLength(3);
+  expect(demoUrl).toBe(path + "demo");
   const link = new URL(imLocationMarkerUrl(point));
   expect(link.origin + link.pathname).toBe("https://uri.amap.com/marker");
   expect(Object.fromEntries(link.searchParams)).toEqual({
@@ -107,14 +106,22 @@ it("忽略瓦片错误，入口失败或超时显示兜底，刷新后旧定时�
   expect(vi.getTimerCount()).toBe(0);
 });
 
-it("同一个本地地图页面在单点、三点、非法片段之间切换不残留旧标记", () => {
+it("三人共享按秒更新头像，隐藏页面、切回单点和异常输入停止更新", () => {
   const script = readFileSync(new URL("../../static/app/im-location/map.js", import.meta.url), "utf8");
   const location = { hash: "#104.098958,30.537333" };
+  vi.useFakeTimers();
+  vi.setSystemTime(0);
   let update = () => {};
+  let visibility = () => {};
+  const page = {
+    hidden: false,
+    getElementById: () => ({ clientWidth: 380, clientHeight: 520 }),
+    addEventListener: (_name: string, fn: () => void) => { visibility = fn; },
+  };
   let render: () => any;
   vm.runInNewContext(script, {
     location,
-    document: { getElementById: () => ({ clientWidth: 380, clientHeight: 520 }) },
+    document: page, Date, setInterval, clearInterval,
     ResizeObserver: class { observe() {} },
     window: { addEventListener: (name: string, fn: () => void) => { if (name === "hashchange") update = fn; } },
     Vue: {
@@ -130,6 +137,24 @@ it("同一个本地地图页面在单点、三点、非法片段之间切换不�
   update();
   expect(pins()).toHaveLength(3);
   expect(pins()[0].props.style).toEqual({ left: "190px", top: "260px" });
+  const transforms = () => pins().map((pin: any) => pin.children.props.style.transform);
+  const first = transforms();
+  vi.advanceTimersByTime(1000);
+  expect(transforms().every((value: string, i: number) => value !== first[i])).toBe(true);
+  page.hidden = true;
+  visibility();
+  expect(vi.getTimerCount()).toBe(0);
+  page.hidden = false;
+  visibility();
+  expect(vi.getTimerCount()).toBe(1);
+  location.hash = "#104.098958,30.537333";
+  update();
+  expect(pins()).toHaveLength(1);
+  expect(vi.getTimerCount()).toBe(0);
+  location.hash = "#104,30;105,30;106,30";
+  update();
+  expect(pins().every((pin: any) => pin.props.class === "pin")).toBe(true);
+  expect(vi.getTimerCount()).toBe(0);
   location.hash = "#999,30;bad";
   update();
   expect(render!()).toBeNull();

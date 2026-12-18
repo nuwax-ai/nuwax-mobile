@@ -74,6 +74,7 @@ function mountMap() {
     .split('<script setup lang="uts">')[1].split("</script>")[0].replace(/^import .*$/gm, "");
   const hooks: Record<string, () => void> = {};
   const map = vm.runInNewContext(stripTypeScriptTypes(script) + "\n;({loaded,loadError,failed})", {
+    defineEmits: () => vi.fn(),
     defineProps: () => ({ source: demoUrl }),
     ref: (value: unknown) => ({ value }),
     onMounted: (fn: () => void) => { hooks.mount = fn; },

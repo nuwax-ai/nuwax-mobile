@@ -1,0 +1,320 @@
+<template>
+  <view class="page">
+    <view class="map">
+      <location-web-map v-if="source.length > 0" :source="source" @moving="moving" @point="pickPoint" />
+      <view class="top" :style="{ top: top }">
+        <view class="cancel" @click="cancel"><text class="cancel-label">{{ t('Mobile.Common.cancel') }}</text></view>
+        <view class="send" :class="{ disabled: !canSend }" @click="send">
+          <text class="send-label">{{ sending ? t('Mobile.Location.sending') : t('Mobile.Location.send') }}</text>
+        </view>
+      </view>
+      <view v-if="keyboard == '0px'" class="locate" @click="locate" :aria-label="t('Mobile.Location.locate')">
+        <image class="icon" src="/static/app/im-location/locate.svg" />
+      </view>
+    </view>
+    <view class="sheet">
+      <view class="search">
+        <image class="glass" src="/static/app/im-location/search.svg" />
+        <input class="field" :value="query" :placeholder="t('Mobile.Location.search')" :maxlength="60"
+          :adjust-position="false" @keyboardheightchange="resize" confirm-type="search" :disabled="sending" @input="input" @confirm="searchNow" />
+        <text v-if="query.length > 0" class="clear" @click="clearQuery">×</text>
+      </view>
+      <scroll-view class="results" direction="vertical" :key="listVersion">
+        <text v-if="notice.length > 0" class="notice">{{ notice }}</text>
+        <view v-for="(place, index) in results" :key="index" class="row" :class="{ active: selected == index }" @click="select(index)">
+          <view class="main">
+            <text class="name" :lines="1">{{ place.name }}</text>
+            <text class="meta" :lines="1">{{ describe(place) }}</text>
+          </view>
+          <image v-if="selected == index" class="check" src="/static/app/im-location/check.svg" />
+        </view>
+        <view class="bottom" />
+      </scroll-view>
+    </view>
+    <view :style="{ height: keyboard }" />
+    <view v-if="sending" class="block" />
+  </view>
+</template>
+
+<script setup lang="uts">
+import { ref, computed } from "vue";
+import { onLoad, onShow, onUnload, onBackPress } from "@dcloudio/uni-app";
+import { t as translate, emptyI18nParams } from "@/utils/i18n";
+import { ImLocationCard } from "@/utils/im/imLocationCard";
+import { distanceMeters, distanceLabel, locationPoint, pointKey, systemLocationPoint } from "@/utils/im/imLocationPicker";
+import { LocationPickSession, takeLocationPick } from "@/utils/im/imLocationPickSession";
+import { getImSessionStamp, IM_SESSION_CLEARED } from "@/utils/im/imSessionScope";
+import { searchImPlaces, reverseImPlace } from "@/servers/imLocation";
+import eventBus from "@/utils/eventBus";
+import LocationWebMap from "./location-web-map.uvue";
+
+const top = (Math.max(uni.getWindowInfo().statusBarHeight ?? 0, 28) + 10).toString() + "px";
+const keyboard = ref("0px");
+const maxInset = Math.max(0, uni.getWindowInfo().windowHeight - 418);
+function resize(event: UniInputKeyboardHeightChangeEvent): void {
+  keyboard.value = Math.min(maxInset, Math.max(0, event.detail.height)).toString() + "px";
+}
+
+const results = ref<ImLocationCard[]>([]);
+const selected = ref(-1);
+const sending = ref(false);
+const query = ref("");
+const source = ref("");
+const notice = ref("");
+const listVersion = ref(0);
+const canSend = computed((): boolean => !sending.value && selected.value >= 0 && selected.value < results.value.length);
+let session: LocationPickSession | null = null;
+let center: ImLocationCard | null = null;
+let home: ImLocationCard | null = null;
+let timer = 0;
+let revision = 0;
+let demo = false;
+let disposed = false;
+
+function t(key: string): string {
+  return translate(key, emptyI18nParams(), "");
+}
+
+function valid(): boolean {
+  const request = session;
+  return !disposed && request != null && request.stamp == getImSessionStamp();
+}
+
+function invalidate(): void {
+  revision += 1;
+  if (timer != 0) clearTimeout(timer);
+  timer = 0;
+  selected.value = -1;
+  results.value = [];
+  listVersion.value += 1;
+  notice.value = "";
+}
+
+function showMap(point: ImLocationCard): void {
+  source.value = "/static/app/im-location/index.html#pick/" + pointKey(point) + "/" + revision.toString();
+}
+
+function describe(place: ImLocationCard): string {
+  const origin = home;
+  const address = place.address.length > 0 ? place.address : pointKey(place);
+  if (origin == null) return address;
+  return distanceLabel(distanceMeters(origin, place)) + " | " + address;
+}
+
+// Prototype fixtures are only reachable from the isolated demo conversation.
+function examplePlaces(): ImLocationCard[] {
+  return [
+    locationPoint(30.5371, 104.0981, "双流区中和MOD·鼎冠数字大厦(吉龙路南)", "四川省成都市双流区中和街道吉龙路南段"),
+    locationPoint(30.537333, 104.098958, "MOD·鼎冠数字大厦", "四川省成都市双流区中和街道吉龙一街645号"),
+    locationPoint(30.544086, 104.098958, "高新区体育中心", "四川省成都市双流区吉龙路313号"),
+    locationPoint(30.53422, 104.1108, "乐活公社", "四川省成都市双流区应龙路"),
+    locationPoint(30.5512, 104.0956, "新怡华庭", "四川省成都市双流区吉龙二街")
+  ];
+}
+
+function select(index: number): void {
+  if (!valid() || sending.value || index < 0 || index >= results.value.length) return;
+  revision += 1;
+  selected.value = index;
+  center = results.value[index];
+  showMap(results.value[index]);
+  keyboard.value = "0px";
+  uni.hideKeyboard();
+}
+
+async function lookup(version: number): Promise<void> {
+  if (!valid() || version != revision) return;
+  const keyword = query.value.trim();
+  const origin = center;
+  let items: ImLocationCard[] = [];
+  let failed = false;
+  try {
+    if (demo) {
+      items = examplePlaces().filter((item: ImLocationCard): boolean =>
+        item.name.toLowerCase().includes(keyword.toLowerCase()) || item.address.includes(keyword));
+    } else if (keyword.length > 0 || origin != null) {
+      // The IM search API requires a non-empty keyword and only biases by distance.
+      items = await searchImPlaces(keyword.length > 0 ? keyword : "路", origin);
+      if (keyword.length == 0 && origin != null) {
+        const anchor = origin;
+        items = items.filter((item: ImLocationCard): boolean => distanceMeters(anchor, item) <= 3000);
+        items.sort((a: ImLocationCard, b: ImLocationCard): number => distanceMeters(anchor, a) - distanceMeters(anchor, b));
+      }
+    }
+  } catch (_error) { failed = true; }
+  if (!valid() || version != revision) return;
+  if (keyword.length == 0 && origin != null && (!demo || items.findIndex((item: ImLocationCard): boolean => pointKey(item) == pointKey(origin)) < 0)) {
+    items = items.filter((item: ImLocationCard): boolean => pointKey(item) != pointKey(origin));
+    items.unshift(origin);
+  }
+  results.value = items;
+  selected.value = keyword.length == 0 && origin != null ? items.findIndex((item: ImLocationCard): boolean =>
+    pointKey(item) == pointKey(origin)) : -1;
+  notice.value = failed ? t("Mobile.Location.searchFailed") : items.length == 0 ?
+    (keyword.length == 0 ? t("Mobile.Location.manual") : t("Mobile.Location.noPlaces")) : "";
+}
+
+function searchNow(): void {
+  if (sending.value) return;
+  invalidate();
+  notice.value = t("Mobile.Location.searching");
+  lookup(revision);
+}
+
+function input(event: UniInputEvent): void {
+  if (sending.value) return;
+  query.value = event.detail.value;
+  invalidate();
+  const version = revision;
+  notice.value = t("Mobile.Location.searching");
+  timer = setTimeout((): void => { timer = 0; lookup(version); }, demo ? 0 : 300);
+}
+
+function clearQuery(): void {
+  query.value = "";
+  searchNow();
+}
+
+function moving(): void {
+  if (sending.value) return;
+  invalidate();
+  query.value = "";
+}
+
+async function resolvePoint(point: ImLocationCard, version: number): Promise<void> {
+  let resolved: ImLocationCard | null = null;
+  if (!demo) {
+    try { resolved = await reverseImPlace(point); } catch (_error) {}
+  }
+  if (!valid() || version != revision) return;
+  const chosen = resolved ?? point;
+  if (chosen.name.length == 0) {
+    chosen.name = chosen.address.length > 0 ? chosen.address.substring(0, 120) : t("Mobile.Location.pinned");
+    if (chosen.name == chosen.address) chosen.address = "";
+  }
+  center = chosen;
+  results.value = [chosen];
+  selected.value = 0;
+  notice.value = "";
+  lookup(version);
+}
+
+function pickPoint(point: ImLocationCard): void {
+  if (sending.value || !valid()) return;
+  moving();
+  center = point;
+  notice.value = t("Mobile.Location.searching");
+  const version = revision;
+  timer = setTimeout((): void => { timer = 0; resolvePoint(point, version); }, 220);
+}
+
+function locate(): void {
+  if (sending.value || !valid()) return;
+  if (demo) {
+    uni.showToast({ title: t("Mobile.Location.recentered"), icon: "none" });
+    return;
+  }
+  moving();
+  const version = revision;
+  notice.value = t("Mobile.Location.locating");
+  const denied = (): void => {
+    if (!valid() || version != revision) return;
+    notice.value = t("Mobile.Location.manual");
+  };
+  uni.getLocation({
+    provider: "system", type: "wgs84",
+    success: (res): void => {
+      if (!valid() || version != revision) return;
+      if (!Number.isFinite(res.latitude) || !Number.isFinite(res.longitude) ||
+        Math.abs(res.latitude) > 90 || Math.abs(res.longitude) > 180) { denied(); return; }
+      const point = systemLocationPoint(res.latitude, res.longitude);
+      home = point;
+      center = point;
+      showMap(point);
+      resolvePoint(point, version);
+    },
+    fail: () => { denied(); }
+  });
+}
+
+async function send(): Promise<void> {
+  const request = session;
+  if (request == null || !valid() || !canSend.value) return;
+  const place = results.value[selected.value];
+  sending.value = true;
+  revision += 1;
+  let ok = false;
+  try { ok = await request.send(place); } catch (_error) {}
+  if (!valid()) return;
+  if (!ok) {
+    sending.value = false;
+    uni.showToast({ title: t("Mobile.Message.sendFailed"), icon: "none" });
+    return;
+  }
+  uni.navigateBack({ success: () => { uni.showToast({ title: t("Mobile.Location.sentToast"), icon: "none" }); } });
+}
+
+function cancel(): void {
+  if (!sending.value) uni.navigateBack();
+}
+
+function clearSession(_event: any): void {
+  session = null;
+  invalidate();
+  uni.navigateBack();
+}
+
+onLoad((options: any): void => {
+  const id = (options as UTSJSONObject)["id"];
+  const request = typeof id == "string" ? takeLocationPick(id as string) : null;
+  if (request == null) return;
+  session = request;
+  demo = request.demo;
+  eventBus.on(IM_SESSION_CLEARED, clearSession);
+  if (demo) {
+    results.value = examplePlaces();
+    home = locationPoint(30.537333, 104.097915, "", "");
+    select(1);
+  } else {
+    // An initial camera position is not a selected or sendable location.
+    showMap(locationPoint(30.537333, 104.098958, "", ""));
+    locate();
+  }
+});
+onShow((): void => { if (!valid()) uni.navigateBack(); });
+onBackPress((options: OnBackPressOptions): boolean => sending.value && options.from == "backbutton");
+onUnload((): void => {
+  disposed = true;
+  session = null;
+  invalidate();
+  eventBus.off(IM_SESSION_CLEARED, clearSession);
+});
+</script>
+
+<style scoped>
+.page { flex: 1; background-color: #eef0ee; }
+.map { flex: 1; min-height: 0; }
+.top { position: absolute; left: 16px; right: 16px; flex-direction: row; justify-content: space-between; }
+.cancel, .send { background-color: #ffffff; padding: 0 12px; height: 32px; justify-content: center; border-radius: 16px; box-shadow: 0 2px 8px rgba(35,34,62,0.12); }
+.send { padding: 0 18px; background-color: #5147ff; }
+.cancel-label { color: #25252b; font-size: 14px; }
+.send-label { color: #ffffff; font-size: 14px; font-weight: 600; }
+.disabled { opacity: 0.45; }
+.locate { position: absolute; left: 14px; bottom: 22px; width: 40px; height: 40px; border-radius: 20px; justify-content: center; align-items: center; background-color: #ffffff; box-shadow: 0 2px 10px rgba(30,30,50,0.16); }
+.icon { width: 19px; height: 19px; }
+.sheet { height: 46%; min-height: 300px; border-radius: 22px 22px 0 0; background-color: #ffffff; margin-top: -4px; }
+.search { flex-direction: row; align-items: center; height: 38px; background-color: #f4f4f6; border-radius: 12px; margin: 12px 16px 6px; padding: 0 12px; }
+.glass { width: 17px; height: 17px; margin-right: 8px; }
+.field { flex: 1; color: #141416; font-size: 14px; height: 38px; }
+.clear { font-size: 21px; padding: 4px; color: #777681; }
+.results { flex: 1; }
+.notice { font-size: 13px; text-align: center; padding: 20px 16px; color: #8e8d98; }
+.row { flex-direction: row; align-items: center; padding: 12px 16px; }
+.active { background-color: #f7f6ff; }
+.main { flex: 1; }
+.name { font-size: 15px; line-height: 21px; color: #141416; }
+.meta { font-size: 12.5px; line-height: 17px; margin-top: 3px; color: #9a99a3; }
+.check { width: 18px; height: 18px; margin-left: 12px; }
+.bottom { height: 28px; }
+.block { position: absolute; top: 0; bottom: 0; left: 0; right: 0; }
+</style>

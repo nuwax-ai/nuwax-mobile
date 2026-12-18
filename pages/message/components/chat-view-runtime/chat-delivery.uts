@@ -1,3 +1,8 @@
+// #ifdef APP
+import { ImLocationCard } from "@/utils/im/imLocationCard";
+import { openLocationPicker } from "@/utils/im/imLocationPickSession";
+import { sendImPlace } from "@/servers/imLocation";
+// #endif
 import { ImMsgAtt, ImMsgRow } from "../chat-view-model/message-types";
 import { buildConfirmedRow } from "../chat-view-model/message-record";
 import { ChatOutbox } from "../chat-view-model/outbox";
@@ -90,6 +95,45 @@ export class ChatDelivery {
       session.isSystemConvLike.value,
     );
   }
+
+  // #ifdef APP
+  /** Keep the picker open on failure. Commit only a server-confirmed location,
+   * without modifying the current input, quote or staged attachments. */
+  pickLocation(): void {
+    const session = this.view.session;
+    const convId = session.convId.value;
+    if (convId.length == 0 || !session.isChatCurrent()) return;
+    openLocationPicker(false, async (point: ImLocationCard, clientId: string): Promise<boolean> => {
+      if (!session.isChatCurrent() || session.convId.value != convId || this.view.composer.rejectIfMuted()) return false;
+      const res = await sendImPlace(convId, clientId, point);
+      if (!session.isChatCurrent() || session.convId.value != convId) return false;
+      if (apiResCode(res) != SUCCESS_CODE) {
+        if (apiResCode(res) == "IM_20105") session.convDisbanded.value = true;
+        this.handleMuteRejection(res, clientId);
+        return false;
+      }
+      const data = apiResData<any>(res);
+      if (data == null) return false;
+      const row = new ImMsgRow();
+      row.msgType = "location";
+      row.clientMsgId = clientId;
+      row.sendTime = Date.now();
+      const confirmed = buildConfirmedRow(data as UTSJSONObject, row);
+      if (confirmed.msgId.length == 0 || confirmed.seq <= 0) return false;
+      confirmed.location = point;
+      confirmed.locationValid = true;
+      confirmed.digest = point.name;
+      const messages = this.view.timeline.messages.value;
+      if (messages.findIndex((item: ImMsgRow): boolean => item.msgId == confirmed.msgId) < 0) {
+        this.chatOutbox.replaceByClientMsgId(confirmed);
+      }
+      this.view.realtime.reportReadIfNeeded(this.view.timeline.maxSeq());
+      this.view.realtime.refreshReadStatus();
+      this.view.timeline.scrollToBottom();
+      return true;
+    });
+  }
+  // #endif
 
   /** 发送核心：占位行 → 置发送中 → 落库确认后原位替换（幂等键复用支持失败重试）。 */
   async sendWithRow(row: ImMsgRow, quickTask: boolean = false): Promise<void> {

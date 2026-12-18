@@ -3,7 +3,8 @@
   const { createApp, h, ref, onMounted, onUnmounted } = Vue;
   const demoPoints = '104.098958,30.537333;104.100658,30.538733;104.097258,30.535933';
   const isDemo = () => location.hash === '#demo';
-  const readPoints = () => (isDemo() ? demoPoints : location.hash.slice(1)).split(';').slice(0, 10)
+  const isPicker = () => location.hash.startsWith('#pick/');
+  const readPoints = () => (isDemo() ? demoPoints : location.hash.slice(isPicker() ? 6 : 1).split('/')[0]).split(';').slice(0, 10)
     .filter(pair => /^-?\d+(?:\.\d+)?,-?\d+(?:\.\d+)?$/.test(pair))
     .map(pair => pair.split(',').map(Number))
     .filter(([lng, lat]) => Math.abs(lng) <= 180 && Math.abs(lat) <= 90)
@@ -72,16 +73,37 @@
         window.removeEventListener('hashchange', onPointsChanged);
       });
       let drag = null;
+      function notifyPick(type) {
+        const bridge = window.uni?.webView ?? window.uni;
+        if (!bridge?.postMessage) return;
+        const latitude = Math.atan(Math.sinh(Math.PI * (1 - 2 * y.value))) * 180 / Math.PI;
+        bridge.postMessage({data:{type, latitude, longitude:x.value * 360 - 180}});
+      }
       function begin(e) {
         if (!e.isPrimary || e.target.closest('button')) return;
         e.currentTarget.setPointerCapture(e.pointerId);
-        drag = [x.value, y.value, e.clientX, e.clientY];
+        drag = {x:x.value, y:y.value, left:e.clientX, top:e.clientY, moved:false};
       }
       function move(e) {
         if (!drag || !e.isPrimary) return;
+        if (!drag.moved && Math.hypot(drag.left - e.clientX, drag.top - e.clientY) < 4) return;
+        if (!drag.moved && isPicker()) notifyPick('moving');
+        drag.moved = true;
         const size = 256 * 2 ** zoom.value;
-        x.value = wrap(drag[0] - (e.clientX - drag[2]) / size);
-        y.value = Math.max(0, Math.min(1, drag[1] - (e.clientY - drag[3]) / size));
+        x.value = wrap(drag.x + (drag.left - e.clientX) / size);
+        y.value = Math.max(0, Math.min(1, drag.y + (drag.top - e.clientY) / size));
+      }
+      function end(e) {
+        if (!drag || !e.isPrimary) return;
+        if (isPicker()) {
+          if (!drag.moved && e.type === 'pointerup') {
+            const size = 256 * 2 ** zoom.value;
+            x.value = wrap(drag.x + (e.clientX - width.value / 2) / size);
+            y.value = Math.max(0, Math.min(1, drag.y + (e.clientY - height.value / 2) / size));
+          }
+          if (drag.moved || e.type === 'pointerup') notifyPick('point');
+        }
+        drag = null;
       }
       const changeZoom = delta => {
         zoom.value = Math.max(4, Math.min(18, zoom.value + delta));
@@ -111,6 +133,11 @@
             left: Math.round((px + Math.round(x.value - px)) * size - left) + 'px',
             top: Math.round(py * size - top) + 'px'
           };
+          if (isPicker() || (!isDemo() && points.length === 1)) {
+            const position = isPicker() ? {left:'50%',top:'50%'} : style;
+            return h('span', {class:'spot', key:i, style:position},
+              h('img', {src:'pin.svg', alt:'', style:{width:'34px',height:'44px'}}));
+          }
           if (!isDemo()) return h('span', {class:'pin', key:i, style}, h('b', '●'));
           const [avatar, dx, dy] = members[i];
           const offset = memberOffset(members[i], z);
@@ -119,9 +146,9 @@
             class:i === 0 ? 'motion me' : 'motion', style:{transform}
           }, h('img', {src:'../../images/bot-avatars/' + avatar + '.jpg', alt:String(i + 1)})));
         });
-        return h('main', { class:isDemo() ? 'sharing' : '', style: {position:'absolute',inset:'0'}, onPointerdown:begin, onPointermove:move,
-          onLostpointercapture: () => { drag = null; } }, [
-          ...tiles, ...pins,
+        return h('main', { class:isDemo() ? 'sharing' : isPicker() ? 'picking' : 'viewing', style: {position:'absolute',inset:'0'}, onPointerdown:begin, onPointermove:move,
+          onPointerup:end, onPointercancel:end, onLostpointercapture:end }, [
+          ...tiles, isPicker() ? h('div', {class:'halo'}) : null, ...pins,
           h('small', {class:'credit'}, '© 高德地图'),
           failed ? h('div', {class:'warning'}, navigator.language.startsWith('zh') ? '地图加载不完整，请刷新' : 'Map incomplete. Refresh to retry.') : null,
           isDemo() ? h('button', {class:'locate', onClick:locateMe,
@@ -129,7 +156,7 @@
           }, h('svg', {width:21, height:21, viewBox:'0 0 24 24', fill:'none', stroke:'currentColor', 'stroke-width':1.9}, [
             h('circle', {cx:12, cy:12, r:7.5}), h('circle', {cx:12, cy:12, r:2.5, fill:'currentColor'}),
             h('path', {d:'M12 1v4M12 19v4M1 12h4M19 12h4'})
-          ])) : h('div', {class:'controls'}, [
+          ])) : isPicker() ? null : h('div', {class:'controls'}, [
             h('button', {disabled:z >= 18, onClick:() => changeZoom(1)}, '+'),
             h('button', {disabled:z <= 4, onClick:() => changeZoom(-1)}, '−'),
             h('button', {onClick:reset}, '◎')

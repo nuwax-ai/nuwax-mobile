@@ -15,6 +15,9 @@
 
 _NUWAX_LB_ENV_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
 _NUWAX_REPO_ROOT="$(cd "$_NUWAX_LB_ENV_DIR/.." && pwd)"
+if [[ -z "${NUWAX_SIGNING_HOME:-}" && -d "$_NUWAX_REPO_ROOT/.local-signing" ]]; then
+  export NUWAX_SIGNING_HOME="$_NUWAX_REPO_ROOT/.local-signing"
+fi
 
 _nuwax_load_local_secrets() {
   local signing_env="${NUWAX_SIGNING_ENV:-${NUWAX_SIGNING_HOME:-${NUWAX_WORKSPACE_ROOT:-$HOME/workspace}/nuwax-signing}/local-secrets.env}"
@@ -22,6 +25,8 @@ _nuwax_load_local_secrets() {
     source "$_NUWAX_LB_ENV_DIR/local-secrets.env"
   elif [[ -f "$signing_env" ]]; then
     source "$signing_env"
+  elif [[ -z "${NUWAX_SIGNING_ENV:-}" && -f "${NUWAX_WORKSPACE_ROOT:-$HOME/workspace}/nuwax-signing/local-secrets.env" ]]; then
+    source "${NUWAX_WORKSPACE_ROOT:-$HOME/workspace}/nuwax-signing/local-secrets.env"
   fi
 }
 

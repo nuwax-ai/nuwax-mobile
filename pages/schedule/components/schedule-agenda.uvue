@@ -1,22 +1,37 @@
 <template>
-  <scroll-view class="agenda" direction="vertical" :show-scrollbar="false">
+  <view class="agenda">
     <view class="agenda__strip">
       <view v-for="(cell, index) in strip" :key="index" class="agenda__strip-cell" @click="onPickIso(cell.iso)">
         <text class="agenda__strip-wd">{{ cell.weekday }}</text>
-        <view :class="cell.selected ? 'agenda__strip-day agenda__strip-day--on' : 'agenda__strip-day'">
-          <text :class="cell.selected ? 'agenda__strip-num agenda__strip-num--on' : 'agenda__strip-num'">{{ cell.dayText }}</text>
+        <view :class="stripDayClass(cell)">
+          <text :class="stripNumClass(cell)">{{ cell.dayText }}</text>
         </view>
       </view>
     </view>
 
     <text class="agenda__month">{{ monthText }}</text>
 
+    <!-- 只让下面的日程列表滚动：周日~周六日期条与月份标题固定在顶部不随列表走 -->
+    <scroll-view
+      class="agenda__scroll"
+      direction="vertical"
+      :show-scrollbar="false"
+      :scroll-with-animation="scrollAnimated"
+      :scroll-into-view="scrollIntoViewId"
+      @scroll="onAgendaScroll"
+      @scrolltolower="loadMoreAgenda"
+    >
     <view v-for="(week, weekIndex) in weeks" :key="weekIndex" class="agenda__week">
       <view class="agenda__week-head">
         <text class="agenda__week-no">{{ week.no }}</text>
         <text class="agenda__week-span">{{ week.span }}</text>
       </view>
-      <view v-for="(day, dayIndex) in week.days" :key="dayIndex" class="agenda__day">
+      <view
+        v-for="(day, dayIndex) in week.days"
+        :key="dayIndex"
+        :id="'agenda-day-' + day.iso"
+        :class="day.selected ? 'agenda__day agenda__day--selected' : 'agenda__day'"
+      >
         <view class="agenda__label">
           <text class="agenda__wd">{{ day.weekday }}</text>
           <text class="agenda__num">{{ day.dayText }}</text>
@@ -29,14 +44,21 @@
         </view>
       </view>
     </view>
-  </scroll-view>
+    <!-- 加载更多 -->
+    <view v-if="agendaLoadingMore" class="agenda__loading">
+      <text class="agenda__loading-text">{{ t("Mobile.Page.loadingMore") }}</text>
+    </view>
+    <!-- 列表最后一条与屏幕底部留出间隔（与月视图最后一张卡片的 24px 对齐） -->
+    <view class="agenda__bottom"></view>
+    </scroll-view>
+  </view>
 </template>
 
 <script setup lang="uts">
   import { ref, watch } from "vue";
   import { emptyI18nParams, t as translateFn } from "@/utils/i18n";
-  import { dateKey, monthTitle, shiftDate, toIso, weekNoText, weekNumber, weekSpan, weekSunday } from "@/utils/scheduleBoard";
-  import { fetchCreatedScheduleItems, scheduleItemsOnDate } from "@/utils/scheduleRemote";
+  import { ScheduleItem, dateKey, monthTitle, shiftDate, toIso, weekNoText, weekNumber, weekSpan, weekSunday } from "@/utils/scheduleBoard";
+  import { appendScheduleItems, fetchMySchedulePage, scheduleItemsOnDate } from "@/utils/scheduleRemote";
 
   const t = (key: string): string => translateFn(key, emptyI18nParams(), "");
 
@@ -45,6 +67,8 @@
     weekday: string = "";
     dayText: string = "";
     selected: boolean = false;
+    /** 今天：固定用实心紫底标记（含被选中时），切到别的日期也能一眼找到今天。 */
+    today: boolean = false;
   }
 
   class AgendaChip {
@@ -56,8 +80,11 @@
   }
 
   class AgendaDay {
+    iso: string = "";
     weekday: string = "";
     dayText: string = "";
+    /** 是否是当前选中的那一天（用于淡色背景高亮）。 */
+    selected: boolean = false;
     chips: AgendaChip[] = [];
   }
 
@@ -72,6 +99,8 @@
     month: { type: Number, default: 0 },
     day: { type: Number, default: 0 },
     markVersion: { type: Number, default: 0 },
+    /** 群上下文：从群进入日程页时按来源群过滤，空串表示不按群过滤。 */
+    groupConvId: { type: String, default: "" },
   });
 
   const emit = defineEmits<{
@@ -92,6 +121,77 @@
   const strip = ref<StripCell[]>([]);
   const weeks = ref<AgendaWeek[]>([]);
   const monthText = ref<string>("");
+  /** 选中日（默认今天/手动点日期条）有日程时，自动滚到那一天；同一日期只自动定位一次。 */
+  const scrollIntoViewId = ref<string>("");
+  /** 首次进入定位不开动画（直接落位）；用户点日期条时再恢复平滑滚动。 */
+  const scrollAnimated = ref<boolean>(true);
+  let scrollAnimatedRestoreTimer = 0;
+  let lastAutoScrolledIso = "";
+  /** 锚点平滑滚动：首次进入/切日期时鸿蒙可能忽略第一次 scroll-into-view（页面还在进场/布局），
+   *  多补两次；一旦收到真实滚动事件（定位已生效或用户手动滚）就停止补发。 */
+  let anchorScrollTimer = 0;
+  let anchorScrollRetries = 0;
+  let anchorScrollTarget = "";
+  /** 本轮锚点定位开始时间：忽略开始瞬间的布局滚动事件，避免误判成“已定位”取消重试。 */
+  let anchorStartedAt = 0;
+
+  function performAnchorScroll(delayMs: number): void {
+    if (anchorScrollTarget.length == 0) {
+      return;
+    }
+    // 同值不滚动：每轮先清空再赋值
+    scrollIntoViewId.value = "";
+    if (anchorScrollTimer != 0) {
+      clearTimeout(anchorScrollTimer);
+    }
+    anchorScrollTimer = setTimeout((): void => {
+      anchorScrollTimer = 0;
+      scrollIntoViewId.value = anchorScrollTarget;
+      if (anchorScrollRetries > 0) {
+        anchorScrollRetries = anchorScrollRetries - 1;
+        anchorScrollTimer = setTimeout((): void => {
+          anchorScrollTimer = 0;
+          performAnchorScroll(delayMs);
+        }, 300);
+      }
+    }, delayMs);
+  }
+
+  /** 首次进入（页面可能还在进场/布局）多补两次，且直接落位不开动画；
+   *  用户点日期条时布局已稳定，直接定位并平滑滚动。 */
+  function scrollToAnchor(iso: string, firstEnter: boolean): void {
+    if (scrollAnimatedRestoreTimer != 0) {
+      clearTimeout(scrollAnimatedRestoreTimer);
+      scrollAnimatedRestoreTimer = 0;
+    }
+    if (firstEnter) {
+      scrollAnimated.value = false;
+      // 覆盖首次定位 + 两次重试窗口后再恢复动画，后续点日期条仍是平滑滚动
+      scrollAnimatedRestoreTimer = setTimeout((): void => {
+        scrollAnimatedRestoreTimer = 0;
+        scrollAnimated.value = true;
+      }, 900);
+    } else {
+      scrollAnimated.value = true;
+    }
+    anchorScrollTarget = "agenda-day-" + iso;
+    anchorScrollRetries = firstEnter ? 2 : 0;
+    anchorStartedAt = Date.now();
+    performAnchorScroll(firstEnter ? 60 : 20);
+  }
+
+  /** 列表产生真实滚动（动画定位生效或用户手动滚）：取消剩余的定位补发，避免抢回位置。
+   *  开始瞬间（<150ms）的滚动事件可能是布局/刷新噪声，不据此取消重试。 */
+  function onAgendaScroll(): void {
+    if (Date.now() - anchorStartedAt < 150) {
+      return;
+    }
+    if (anchorScrollTimer != 0) {
+      clearTimeout(anchorScrollTimer);
+      anchorScrollTimer = 0;
+    }
+    anchorScrollRetries = 0;
+  }
 
   function weekdayName(year: number, month: number, day: number): string {
     return t(weekdayKeys[new Date(year, month - 1, day).getDay()]);
@@ -99,47 +199,13 @@
 
   let agendaLoadToken = 0;
   let shownAgendaRange = "";
+  const agendaLoadingMore = ref<boolean>(false);
+  let agendaPage = 1;
+  let agendaHasMore = false;
+  let loadedAgendaItems: ScheduleItem[] = [];
 
-  async function rebuild(): Promise<void> {
-    const year = props.year;
-    const month = props.month;
-    const day = props.day;
-    if (year <= 0 || month <= 0 || day <= 0) {
-      return;
-    }
-    agendaLoadToken = agendaLoadToken + 1;
-    const token = agendaLoadToken;
-    const anchorIso = toIso(year, month, day);
-    const sunday = weekSunday(year, month, day);
-    const stripCells: StripCell[] = [];
-    for (let i = 0; i < 7; i++) {
-      const date = shiftDate(sunday[0], sunday[1], sunday[2], i);
-      const cell = new StripCell();
-      cell.iso = toIso(date[0], date[1], date[2]);
-      cell.weekday = weekdayName(date[0], date[1], date[2]);
-      cell.dayText = "" + date[2];
-      cell.selected = cell.iso == anchorIso;
-      stripCells.push(cell);
-    }
-    strip.value = stripCells;
-    monthText.value = monthTitle(year, month);
-
-    const lastDay = new Date(year, month, 0).getDate();
-    const rangeStart = weekSunday(year, month, 1);
-    const end = weekSunday(year, month, lastDay);
-    const rangeEnd = shiftDate(end[0], end[1], end[2], 6);
-    const rangeBegin = toIso(rangeStart[0], rangeStart[1], rangeStart[2]);
-    const rangeFinish = toIso(rangeEnd[0], rangeEnd[1], rangeEnd[2]);
-    const rangeKey = rangeBegin + "|" + rangeFinish;
-    if (rangeKey != shownAgendaRange) {
-      weeks.value = [] as AgendaWeek[];
-      shownAgendaRange = rangeKey;
-    }
-    const loaded = await fetchCreatedScheduleItems(rangeBegin, rangeFinish);
-    if (token != agendaLoadToken || loaded == null) {
-      return;
-    }
-
+  /** 用已加载的日程条目重建月列表周/日/日程块。 */
+  function renderAgenda(items: ScheduleItem[], rangeStart: number[], end: number[], anchorIso: string): void {
     const start = rangeStart;
     const endKey = dateKey(end[0], end[1], end[2]);
     const built: AgendaWeek[] = [];
@@ -155,19 +221,21 @@
       for (let i = 0; i < 7; i++) {
         const date = shiftDate(cursor[0], cursor[1], cursor[2], i);
         const iso = toIso(date[0], date[1], date[2]);
-        const items = scheduleItemsOnDate(loaded, iso);
-        if (items.length > 0) {
+        const dayItems = scheduleItemsOnDate(items, iso);
+        if (dayItems.length > 0) {
           const row = new AgendaDay();
           row.chips = [] as AgendaChip[];
+          row.iso = iso;
+          row.selected = iso == anchorIso;
           row.weekday = weekdayName(date[0], date[1], date[2]);
           row.dayText = "" + date[2];
-          for (let j = 0; j < items.length; j++) {
+          for (let j = 0; j < dayItems.length; j++) {
             const chip = new AgendaChip();
-            chip.id = items[j].id;
-            chip.title = items[j].title;
-            chip.time = items[j].timeStart;
-            chip.bgStyle = "background-color:" + items[j].pastel;
-            chip.inkStyle = "color:" + items[j].ink;
+            chip.id = dayItems[j].id;
+            chip.title = dayItems[j].title;
+            chip.time = dayItems[j].timeStart;
+            chip.bgStyle = "background-color:" + dayItems[j].pastel;
+            chip.inkStyle = "color:" + dayItems[j].ink;
             row.chips.push(chip);
           }
           week.days.push(row);
@@ -178,6 +246,140 @@
       guard++;
     }
     weeks.value = built;
+    // 选中日（默认今天，或点日期条切换的日子）有日程时，像锚点一样滚到那一天；
+    // 同一日期只自动定位一次，避免返回页面/数据刷新把用户手动滚动的位置拉回去。
+    let anchorHasData = false;
+    for (let wi = 0; wi < built.length; wi++) {
+      const days = built[wi].days;
+      for (let di = 0; di < days.length; di++) {
+        if (days[di].iso == anchorIso) {
+          anchorHasData = true;
+          break;
+        }
+      }
+      if (anchorHasData) {
+        break;
+      }
+    }
+    if (anchorHasData && anchorIso != lastAutoScrolledIso) {
+      const firstEnter = lastAutoScrolledIso.length == 0;
+      lastAutoScrolledIso = anchorIso;
+      scrollToAnchor(anchorIso, firstEnter);
+    }
+  }
+
+  async function rebuild(): Promise<void> {
+    const year = props.year;
+    const month = props.month;
+    const day = props.day;
+    if (year <= 0 || month <= 0 || day <= 0) {
+      return;
+    }
+    agendaLoadToken = agendaLoadToken + 1;
+    const token = agendaLoadToken;
+    const anchorIso = toIso(year, month, day);
+    const now = new Date();
+    const todayIso = toIso(now.getFullYear(), now.getMonth() + 1, now.getDate());
+    const sunday = weekSunday(year, month, day);
+    const stripCells: StripCell[] = [];
+    for (let i = 0; i < 7; i++) {
+      const date = shiftDate(sunday[0], sunday[1], sunday[2], i);
+      const cell = new StripCell();
+      cell.iso = toIso(date[0], date[1], date[2]);
+      cell.weekday = weekdayName(date[0], date[1], date[2]);
+      cell.dayText = "" + date[2];
+      cell.selected = cell.iso == anchorIso;
+      cell.today = cell.iso == todayIso;
+      stripCells.push(cell);
+    }
+    strip.value = stripCells;
+    monthText.value = monthTitle(year, month);
+
+    const lastDay = new Date(year, month, 0).getDate();
+    const rangeStart = weekSunday(year, month, 1);
+    const end = weekSunday(year, month, lastDay);
+    const rangeEnd = shiftDate(end[0], end[1], end[2], 6);
+    const rangeBegin = toIso(rangeStart[0], rangeStart[1], rangeStart[2]);
+    const rangeFinish = toIso(rangeEnd[0], rangeEnd[1], rangeEnd[2]);
+    const rangeKey = rangeBegin + "|" + rangeFinish + "|" + props.groupConvId;
+    agendaLoadingMore.value = false;
+    agendaPage = 1;
+    agendaHasMore = false;
+    if (rangeKey != shownAgendaRange) {
+      weeks.value = [] as AgendaWeek[];
+      loadedAgendaItems = [] as ScheduleItem[];
+      shownAgendaRange = rangeKey;
+    }
+    const loaded = await fetchMySchedulePage(rangeBegin, rangeFinish, props.groupConvId, 1);
+    if (token != agendaLoadToken || loaded == null) {
+      return;
+    }
+    loadedAgendaItems = loaded.items;
+    agendaPage = 1;
+    agendaHasMore = loaded.hasMore;
+    agendaLoadingMore.value = false;
+    renderAgenda(loaded.items, rangeStart, end, anchorIso);
+  }
+
+  /** 月列表触底加载下一页。 */
+  async function loadMoreAgenda(): Promise<void> {
+    if (agendaLoadingMore.value || !agendaHasMore) {
+      return;
+    }
+    const year = props.year;
+    const month = props.month;
+    const day = props.day;
+    if (year <= 0 || month <= 0 || day <= 0) {
+      return;
+    }
+    const lastDay = new Date(year, month, 0).getDate();
+    const rangeStart = weekSunday(year, month, 1);
+    const end = weekSunday(year, month, lastDay);
+    const rangeEnd = shiftDate(end[0], end[1], end[2], 6);
+    const rangeBegin = toIso(rangeStart[0], rangeStart[1], rangeStart[2]);
+    const rangeFinish = toIso(rangeEnd[0], rangeEnd[1], rangeEnd[2]);
+    const rangeKey = rangeBegin + "|" + rangeFinish + "|" + props.groupConvId;
+    if (rangeKey != shownAgendaRange) {
+      return;
+    }
+    const token = agendaLoadToken;
+    const anchorIso = toIso(year, month, day);
+    agendaLoadingMore.value = true;
+    const nextPage = agendaPage + 1;
+    const loaded = await fetchMySchedulePage(rangeBegin, rangeFinish, props.groupConvId, nextPage);
+    if (token != agendaLoadToken) {
+      // 范围/日期已变化，旧结果丢弃；loading 状态由 rebuild 接管
+      return;
+    }
+    agendaLoadingMore.value = false;
+    if (loaded == null) {
+      return;
+    }
+    loadedAgendaItems = appendScheduleItems(loadedAgendaItems, loaded.items);
+    agendaPage = nextPage;
+    agendaHasMore = loaded.hasMore;
+    renderAgenda(loadedAgendaItems, rangeStart, end, anchorIso);
+  }
+
+  /** 日期条：今天固定实心紫底 + 白字；其它日期被选中时为浅紫底 + 紫字。 */
+  function stripDayClass(cell: StripCell): string {
+    if (cell.today) {
+      return "agenda__strip-day agenda__strip-day--today";
+    }
+    if (cell.selected) {
+      return "agenda__strip-day agenda__strip-day--on";
+    }
+    return "agenda__strip-day";
+  }
+
+  function stripNumClass(cell: StripCell): string {
+    if (cell.today) {
+      return "agenda__strip-num agenda__strip-num--today";
+    }
+    if (cell.selected) {
+      return "agenda__strip-num agenda__strip-num--on";
+    }
+    return "agenda__strip-num";
   }
 
   function onPickIso(iso: string): void {
@@ -189,7 +391,7 @@
   }
 
   watch((): string => {
-    return props.year + "-" + props.month + "-" + props.day + "-" + props.markVersion;
+    return props.year + "-" + props.month + "-" + props.day + "-" + props.markVersion + "-" + props.groupConvId;
   }, (_value: string): void => {
     rebuild();
   });
@@ -198,8 +400,33 @@
 </script>
 
 <style scoped>
+  /* 固定头部（日期条 + 月份标题）+ 可滚动的日程列表 */
   .agenda {
     flex: 1;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .agenda__scroll {
+    flex: 1;
+  }
+
+  /* 列表底部留白：最后一条日程不贴屏幕底边 */
+  .agenda__bottom {
+    height: 24px;
+  }
+
+  .agenda__loading {
+    padding-top: 12px;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .agenda__loading-text {
+    font-size: 12px;
+    color: #86909c;
   }
 
   .agenda__strip {
@@ -234,7 +461,13 @@
     justify-content: center;
   }
 
+  /* 所选日：浅紫底 + 紫字（与下方列表行高亮同色） */
   .agenda__strip-day--on {
+    background-color: #eeedfe;
+  }
+
+  /* 今天：未选中时保留实心紫底 + 白字，切走也能一眼找到今天 */
+  .agenda__strip-day--today {
     background-color: #5b4dff;
   }
 
@@ -244,6 +477,11 @@
   }
 
   .agenda__strip-num--on {
+    color: #5b4dff;
+    font-weight: 600;
+  }
+
+  .agenda__strip-num--today {
     color: #ffffff;
     font-weight: 600;
   }
@@ -256,11 +494,12 @@
   }
 
   .agenda__week {
-    margin: 0 16px 8px;
+    margin: 0 8px 8px 16px;
   }
 
   .agenda__week-head {
-    margin: 10px 0 8px;
+    /* 下间距交给下面每行的 padding-top，保证有无高亮时行距一致 */
+    margin: 10px 0 0;
     display: flex;
     flex-direction: row;
     align-items: center;
@@ -278,11 +517,23 @@
     color: #86909c;
   }
 
+  /* 每行统一内边距：选中行只切换背景色，不改变任何几何尺寸，切换日期时上下内容不会抖动。
+     不再用负外边距把选中底色向两侧外扩：底色与月/周标题一样保持 .agenda__week 的 16px 留白，
+     右侧不会贴到列表边缘；行内 8px 内边距保证日期、日程卡片与底色之间仍有间距。 */
   .agenda__day {
     display: flex;
     flex-direction: row;
     align-items: flex-start;
-    margin-bottom: 8px;
+    padding: 8px 8px 0 8px;
+  }
+
+  /* 所选日（且当天有日程）整行高亮：与日期条所选日同色，外层背景圆角。
+     圆角要比内层日程卡片的圆角（10px）明显大，否则只用 8px 的底色边框时，
+     远看会像直角——这里取 16px。 */
+  .agenda__day--selected {
+    background-color: #eceef0;
+    border-radius: 16px;
+    overflow: hidden;
   }
 
   .agenda__label {

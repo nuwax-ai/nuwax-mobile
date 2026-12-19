@@ -20,7 +20,7 @@ make base-android     # 生成 unpackage/debug/android_debug.apk
 
 ## 历史专用诊断包
 
-旧的 `bash scripts/voip-native/package-business-qa-android.sh` 入口现在转到 `make android-tester` 的流程，不再创建或导入 QA 项目。下文专用包路径、专用验包和安装工具属于历史记录；`android-qa-device.py install` 只接受旧的专用包及其元数据，不适用于新的标准测试包。日志、快照和进程检查仍可单独使用。
+旧的专用诊断包入口脚本（原 `scripts/voip-native/package-business-qa-android.sh`）已删除，统一使用 `make android-tester`，不再创建或导入 QA 项目。下文专用包路径、专用验包和安装工具属于历史记录；`android-qa-device.py install` 只接受旧的专用包及其元数据，不适用于新的标准测试包。日志、快照和进程检查仍可单独使用。
 
 签名配置从 `${NUWAX_SIGNING_HOME:-$HOME/workspace/nuwax-signing}/local-secrets.env` 加载；UniPush 客户端配置为同目录下 `android/unipush-client.json`，也可用 `NUWAX_ANDROID_UNIPUSH_CONFIG` 指向受控文件。结构为：
 
@@ -81,7 +81,7 @@ python3 scripts/voip-native/android-qa-device.py reclaim
 
 v2 保留旧渠道的禁用、重要度、显式静音、自选声音及振动，只把可确认未由用户修改的旧系统默认声音迁移为随包铃声；旧系统无法可靠读取用户选择时保留原声音，不强制打开声音或绕过勿扰。分类默认值应由 App 提供，不要求用户去隐藏设置中选铃声。覆盖安装后打开 App 并接收一次来电才会创建新渠道；系统强制要求的通知／全屏授权仍按标准界面申请。
 
-主叫等待音、应用内提示和鸿蒙共用 `static/ringtones/ringtone.m4a`。更新音源后，安装有 `ffmpeg` 的环境可运行 `python3 scripts/voip-native/generate-android-ringtone.py`，从同一音源生成 Android 和 iOS 系统来电使用的 PCM WAV，并同步四种语言的 Android 通知分类名称。分类文案统一维护在 `constants/i18n-locales/`。本地打包钩子校验分类名称与词典一致后复制资源到插件 Android library，资源缺失或分类名称过期时终止打包。APK 校验同时核对铃声原字节、原生分类名称及 v2 实现。`NuwaxVoip` 日志记录权限、渠道、铃声音量与模式、勿扰、锁屏、全屏 Intent 和通知分组，不采集凭据或业务载荷。
+主叫等待音、应用内提示和鸿蒙共用 `static/ringtones/ringtone.m4a`。更新音源后，安装有 `ffmpeg` 的环境可运行 `python3 scripts/voip-native/generate-android-ringtone.py`，从同一音源生成 Android 的 PCM WAV 和 iOS 通知使用的六段 IMA4 CAF，并同步四种语言的 Android 通知分类名称。分类文案统一维护在 `constants/i18n-locales/`。本地打包钩子校验分类名称与词典一致后复制资源到插件 Android library，资源缺失或分类名称过期时终止打包。APK 校验同时核对铃声原字节、原生分类名称及 v2 实现。`NuwaxVoip` 日志记录权限、渠道、铃声音量与模式、勿扰、锁屏、全屏 Intent 和通知分组，不采集凭据或业务载荷。
 
 重新测试：来电持续响铃、重复在线／推送不导致声音停止或重启、接听停铃、拒接／主叫取消／超时停铃，以及通话中更新通知不再响铃。再核对华为锁屏是否展示来电界面。修补包构建通过仍须这两台真机复测，不能预先登记已修复。
 

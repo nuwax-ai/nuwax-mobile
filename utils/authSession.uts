@@ -1,14 +1,28 @@
 import { invalidateImSession, notifyImSessionReady } from "@/utils/im/imSessionScope";
 import { markLoginCheckPending } from "@/utils/profileSetupGate";
-import { ACCESS_TOKEN, ACCESS_TOKEN_ORIGIN } from "@/constants/home.constants";
+import { ACCESS_TOKEN, ACCESS_TOKEN_ORIGIN, EXPIRE_DATE } from "@/constants/home.constants";
+import { clearAuthSessionIdentity, prepareAuthSessionIdentity } from "@/utils/authSessionIdentity";
+import { readStorageString } from "@/utils/readStorageString";
 import { getApiBaseUrl } from "@/constants/config";
 import { readCookie } from "@/utils/webCookie";
-import { trackDiagnostic } from "@/utils/diagnostics/index";
+import { trackAuthLifecycle, trackDiagnostic } from "@/utils/diagnostics/index";
 import {
   isAppWebViewEmbedded,
   persistAppWebViewEmbeddedFlag,
   readAccessTokenFromHashQuery,
 } from "@/utils/appWebViewDetect";
+
+/** 宿主更新后，页面路由缓存里的旧参数不再覆盖当前凭证。 */
+export function resolveAppWebViewAccessToken(urlToken: string): string {
+  // #ifdef H5 || WEB
+  try {
+    const hostToken = (window as any).__nuwaxHostAccessToken;
+    if (typeof hostToken == "string" && hostToken.length > 0 &&
+        readStorageString(ACCESS_TOKEN) == hostToken) return hostToken;
+  } catch (_error) {}
+  // #endif
+  return urlToken;
+}
 
 /**
  * App 常驻 web-view：从 hash query 的 accessToken 写入本地登录态。
@@ -18,16 +32,19 @@ import {
 export function bootstrapH5AccessTokenFromUrl(): void {
   // #ifdef H5 || WEB
   try {
-    const token = readAccessTokenFromHashQuery();
-    if (token.length == 0) {
+    const urlToken = readAccessTokenFromHashQuery();
+    if (urlToken.length == 0) {
+      if (isAppWebViewEmbedded()) prepareAuthSessionIdentity();
       return;
     }
     // hash 上有 accessToken = 常驻壳打开的内嵌页，立刻标记内嵌，供 applyBearer 使用
     persistAppWebViewEmbeddedFlag();
-    const existingRaw = uni.getStorageSync(ACCESS_TOKEN);
-    const existing = existingRaw != null ? `${existingRaw}` : "";
+    const token = resolveAppWebViewAccessToken(urlToken);
+    const existing = readStorageString(ACCESS_TOKEN);
     if (existing != token) {
       saveAccessToken(token);
+    } else {
+      prepareAuthSessionIdentity();
     }
   } catch (_e) {
     // ignore
@@ -67,25 +84,50 @@ export function hasLoginSession(): boolean {
 }
 
 /** 保存 Token 及其所属服务域名。 */
-export function saveAccessToken(token: string): void {
-  const previous = uni.getStorageSync(ACCESS_TOKEN);
-  if (`${previous ?? ""}` != token) {
+export function saveAccessToken(token: string, expireDate: string = ""): void {
+  const previous = readStorageString(ACCESS_TOKEN);
+  const origin = getApiBaseUrl();
+  const previousOrigin = readStorageString(ACCESS_TOKEN_ORIGIN);
+  const changed = previous != token || (previousOrigin.length > 0 && previousOrigin != origin);
+  if (!changed) {
+    try { prepareAuthSessionIdentity(); } catch (_error) {}
+  }
+  if (changed) {
     invalidateImSession();
+    clearAuthSessionIdentity();
+    uni.removeStorageSync(EXPIRE_DATE);
     // 新登录会话建立：置「待做新用户引导判定」标记（冷启动由 App onLaunch 清除，
     // 见 utils/profileSetupGate.uts——只有登录页真实调了登录接口才会走到这）
     markLoginCheckPending();
   }
   uni.setStorageSync(ACCESS_TOKEN, token);
-  uni.setStorageSync(ACCESS_TOKEN_ORIGIN, getApiBaseUrl());
-  if (`${previous ?? ""}` != token) trackDiagnostic("auth.session.established");
+  uni.setStorageSync(ACCESS_TOKEN_ORIGIN, origin);
+  if (expireDate.length > 0) uni.setStorageSync(EXPIRE_DATE, expireDate);
+  try { prepareAuthSessionIdentity(); } catch (_error) {}
+  if (changed) trackDiagnostic("auth.session.established");
   notifyImSessionReady();
 }
 
-/** 切换企业服务时清理旧服务的认证信息。 */
-export function clearAccessToken(): void {
+/**
+ * 切换企业服务 / 明确登出时清理旧服务的认证信息。
+ *
+ * @param traceEvent 清态原因（authTrace 常量）。传入后在清态前记一条 auth.exit.* 事件，
+ *                   用来回答「登录态是谁清掉的」。空串表示调用方已自行埋点。
+ */
+export function clearAccessToken(traceEvent: string = ""): void {
+  const previous = uni.getStorageSync(ACCESS_TOKEN);
+  const hadToken = previous != null && `${previous}`.length > 0;
+  if (traceEvent.length > 0) {
+    trackAuthLifecycle(traceEvent, 0, hadToken ? "had_token=1" : "had_token=0");
+  }
   invalidateImSession();
   uni.setStorageSync(ACCESS_TOKEN, "");
+  // #ifdef H5 || WEB
+  try { (window as any).__nuwaxHostAccessToken = ""; } catch (_error) {}
+  // #endif
   uni.removeStorageSync(ACCESS_TOKEN_ORIGIN);
+  uni.removeStorageSync(EXPIRE_DATE);
+  clearAuthSessionIdentity();
 }
 
 /**

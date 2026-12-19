@@ -10,6 +10,7 @@
     :round="true"
     :close-on-slide-down="false"
     :z-index="1500"
+    @update-visible="onPopupVisibleChange"
   >
     <view class="sheet">
       <!-- 标题与关闭 -->
@@ -23,29 +24,12 @@
       <scroll-view class="sheet__scroll" direction="vertical" :show-scrollbar="false" :style="scrollStyle">
         <text class="sheet__title">{{ title }}</text>
         <text v-if="assigneeLine.length > 0" class="sheet__line">{{ assigneeLine }}</text>
-        <!-- 创建人在多人待办里选择整体完成或仅自己完成 -->
-        <view v-if="showWholeOption()" class="sheet__option sheet__option--first" :class="wholeClass()" @click="selectWhole">
-          <view class="sheet__radio" :class="wholeSelected ? 'sheet__radio--on' : ''">
-            <view v-if="wholeSelected" class="sheet__radio-dot"></view>
-          </view>
-          <view class="sheet__option-copy">
-            <text class="sheet__option-title">{{ t("Mobile.Discover.todoCompleteWhole") }}</text>
-            <text class="sheet__option-desc">{{ t("Mobile.Discover.todoCompleteWholeHint") }}</text>
-          </view>
-        </view>
-        <view v-if="showOwnOption()" class="sheet__option" :class="ownClass()" @click="selectOwn">
-          <view class="sheet__radio" :class="wholeSelected ? '' : 'sheet__radio--on'">
-            <view v-if="!wholeSelected" class="sheet__radio-dot"></view>
-          </view>
-          <view class="sheet__option-copy">
-            <text class="sheet__option-title">{{ t("Mobile.Discover.todoCompleteMine") }}</text>
-            <text class="sheet__option-desc">{{ t("Mobile.Discover.todoCompleteMineHint") }}</text>
-          </view>
-        </view>
+        <!-- 整体完成但还有其他责任人未完成时的提示 -->
         <view v-if="showPendingWarn()" class="sheet__warn">
           <text class="sheet__warn-text">{{ pendingWarn() }}</text>
         </view>
-        <text v-if="showAsk()" class="sheet__ask">{{ askText() }}</text>
+        <!-- 完成口径提示：创建者完成整条，参与人只完成自己这部分 -->
+        <text class="sheet__ask">{{ askText() }}</text>
         <view class="sheet__label-row">
           <text class="sheet__label">{{ attachLabel() }}</text>
           <text class="sheet__optional">{{ attachHint() }}</text>
@@ -107,13 +91,19 @@
   import { emptyI18nParams, t as translateFn, toI18nParams } from "@/utils/i18n";
   import { SUCCESS_CODE } from "@/constants/codes.constants";
   import { apiErrorMessage, apiResCode, apiResMessage } from "@/utils/apiResponse";
-  import { apiCalendarAttachmentDelete, apiCalendarAttachmentUpload, apiCalendarForceComplete, apiCalendarParticipantComplete } from "@/servers/calendar/calendar.uts";
-  import { CalendarParticipantCompleteReq } from "@/types/interfaces/calendar";
-  import { CalendarCompleteModeEnum } from "@/types/enums/calendar";
+  import {
+    apiCalendarAttachmentDelete,
+    apiCalendarAttachmentUpload,
+    apiCalendarParticipantSubmit,
+    apiCalendarSubmit,
+  } from "@/servers/calendar/calendar.uts";
+  import { CalendarSubmitReq } from "@/types/interfaces/calendar";
+  import { CalendarCompleteModeEnum, CalendarEventStatusEnum } from "@/types/enums/calendar";
   import { getSafeAreaBottom } from "@/utils/system.uts";
   import ChatStagedSpinner from "@/components/chat-staged-spinner/chat-staged-spinner.uvue";
   import SpinLoading from "@/subpackages/components/spin-loading/spin-loading.uvue";
   import { shortTodoFileName, todoFileIcon } from "../todo-file-label.uts";
+  import { addPendingUploadKey, clearPendingUploadKeys, readPendingUploadKeys, removePendingUploadKey } from "@/utils/todoPendingUploads.uts";
 
   const emit = defineEmits<{
     done: [];
@@ -139,13 +129,14 @@
   const files = ref<TodoFile[]>([]);
   const submitting = ref<boolean>(false);
   const needSubmit = ref<boolean>(false);
-  /** 非创建人，且完成模式为需所有人完成。 */
+  /**
+   * 完成口径：从「我分配的」进入（我是创建者）走创建者提交接口 /api/calendar/submit；
+   * 从「我要办的」进入走本人份额接口 /api/calendar/participant/submit。
+   */
+  const asCreator = ref<boolean>(false);
+  /** 非创建人，且完成模式为需所有人完成：提示只完成自己这部分。 */
   const ownPart = ref<boolean>(false);
-  /** choice：可选整体或仅自己。whole：只能整体完成。空：不展示选项。 */
-  const completeScope = ref<string>("");
-  /** 整体完成是否选中。仅自己完成时为 false。 */
-  const wholeSelected = ref<boolean>(true);
-  /** 还没完成自己份额的其他责任人。 */
+  /** 还没完成自己份额的其他责任人（仅整体完成时提示）。 */
   const pendingNames = ref<string>("");
   const scrollStyle = ref<string>("");
   const safeBottomPx = ref<number>(getSafeAreaBottom());
@@ -154,7 +145,6 @@
     return "padding-bottom:" + safeBottomPx.value.toString() + "px;";
   });
   let eventId = "";
-  let creator = false;
 
   function waitingUpload(): boolean {
     if (!needSubmit.value) {
@@ -203,48 +193,9 @@
     return t("Mobile.Discover.todoCompleteOptional");
   }
 
-  function showWholeOption(): boolean {
-    return completeScope.value == "choice" || completeScope.value == "whole";
-  }
-
-  function showOwnOption(): boolean {
-    return completeScope.value == "choice";
-  }
-
-  function showAsk(): boolean {
-    return completeScope.value.length == 0;
-  }
-
+  /** 整体完成（创建者口径）且仍有其他责任人未完成时给出提示。 */
   function showPendingWarn(): boolean {
-    return showWholeOption() && wholeSelected.value && pendingNames.value.length > 0;
-  }
-
-  function wholeClass(): string {
-    if (wholeSelected.value) {
-      return "sheet__option--on";
-    }
-    return "";
-  }
-
-  function ownClass(): string {
-    if (!wholeSelected.value) {
-      return "sheet__option--on";
-    }
-    return "";
-  }
-
-  function finishingOwnPart(): boolean {
-    if (completeScope.value == "choice" && !wholeSelected.value) {
-      return true;
-    }
-    return ownPart.value;
-  }
-
-  function usesForceComplete(): boolean {
-    if (completeScope.value == "whole") {
-      return true;
-    }
-    return completeScope.value == "choice" && wholeSelected.value;
+    return asCreator.value && pendingNames.value.length > 0;
   }
 
   function pendingWarn(): string {
@@ -253,6 +204,7 @@
     return translateFn("Mobile.Discover.todoCompletePendingWarn", toI18nParams(params), "");
   }
 
+  /** 完成口径提示：非创建人且需所有人完成时，只完成自己这部分。 */
   function askText(): string {
     if (ownPart.value) {
       return t("Mobile.Discover.todoCompleteOwnAsk");
@@ -263,9 +215,6 @@
   function doneText(): string {
     if (waitingUpload()) {
       return t("Mobile.Discover.todoUploadFirst");
-    }
-    if (finishingOwnPart()) {
-      return t("Mobile.Discover.todoCompleteOwn");
     }
     return t("Mobile.Discover.todoConfirmDone");
   }
@@ -356,17 +305,10 @@
     if (assigneeLine.value.length > 0) {
       content += 26;
     }
-    if (completeScope.value == "choice") {
-      content += 16 + 72 + 10 + 72;
-    } else if (completeScope.value == "whole") {
-      content += 16 + 72;
-    }
     if (showPendingWarn()) {
       content += 12 + 64;
     }
-    if (showAsk()) {
-      content += 46;
-    }
+    content += 46;
     content += 42 + 8 + 42 + 108 + 16;
     const tiles = files.value.length + 1;
     let rows = 1;
@@ -383,33 +325,72 @@
     scrollStyle.value = "height: " + height.toString() + "px;";
   }
 
-  function selectWhole(): void {
-    if (wholeSelected.value) {
-      return;
-    }
-    wholeSelected.value = true;
-    layoutScroll();
-  }
-
-  function selectOwn(): void {
-    if (!wholeSelected.value) {
-      return;
-    }
-    wholeSelected.value = false;
-    layoutScroll();
-  }
-
   function clearFiles(): void {
     const empty: TodoFile[] = [];
     files.value = empty;
   }
 
+  /** 本次弹层是否已确认提交成功：关闭 / 重开时不再清理这些已归属待办的附件。 */
+  let confirmedDone = false;
+
+  /** 强杀兜底：上次会话没提交的残留附件，打开弹层时统一删除并清空名单。 */
+  function sweepPendingUploads(): void {
+    const keys = readPendingUploadKeys();
+    if (keys.length == 0) {
+      return;
+    }
+    clearPendingUploadKeys();
+    for (let i = 0; i < keys.length; i++) {
+      apiCalendarAttachmentDelete(keys[i]).catch((_error: any | null) => {});
+    }
+  }
+
+  /**
+   * 丢弃未提交的新传附件：清空列表并把已上传的调删除接口删掉。
+   * 弹层里的附件都是本次新选的，没有回显老附件，不需要排除。
+   * 上传中的行因列表被清空，上传完成时会走「行已删除」分支自行删除服务器文件。
+   */
+  async function discardUnsubmittedUploads(): Promise<void> {
+    const current = files.value;
+    files.value = [];
+    layoutScroll();
+    for (let i = 0; i < current.length; i++) {
+      const file = current[i];
+      if (file.fileKey.length == 0) {
+        continue;
+      }
+      try {
+        const res = await apiCalendarAttachmentDelete(file.fileKey);
+        if (apiResCode(res) == SUCCESS_CODE) {
+          removePendingUploadKey(file.fileKey);
+        }
+      } catch (_error) {
+        // 删除失败不阻塞关闭；兜底名单还在，下次打开弹层 / 进详情页兜底再删
+      }
+    }
+  }
+
+  /** 弹层关闭（右上角 X / 蒙层点击 / 父级调用）统一走这里。 */
+  function onPopupVisibleChange(visible: boolean): void {
+    if (visible) {
+      return;
+    }
+    if (!confirmedDone) {
+      void discardUnsubmittedUploads();
+    }
+  }
+
   function open(payload: string): void {
+    // 上次未提交就关掉的重开残留（保险起见，正常关闭路径已在关闭时清理过）
+    if (!confirmedDone) {
+      void discardUnsubmittedUploads();
+    }
+    confirmedDone = false;
+    // 强杀兜底：先清掉上次会话没提交的残留附件
+    sweepPendingUploads();
     eventId = "";
-    creator = false;
+    asCreator.value = false;
     ownPart.value = false;
-    completeScope.value = "";
-    wholeSelected.value = true;
     pendingNames.value = "";
     needSubmit.value = false;
     title.value = "";
@@ -425,13 +406,12 @@
         eventId = readText(obj, "id");
         title.value = readText(obj, "title");
         assigneeLine.value = readText(obj, "line");
-        creator = readText(obj, "creator") == "true";
+        asCreator.value = readText(obj, "asCreator") == "true";
         needSubmit.value = readText(obj, "submit") == "true";
-        completeScope.value = readText(obj, "scope");
         pendingNames.value = readText(obj, "pending");
-        wholeSelected.value = true;
-        const mode = readText(obj, "mode");
-        ownPart.value = !creator && mode == `${CalendarCompleteModeEnum.ALL}`;
+        // 提示文案口径保持原逻辑：非创建人且为「所有人完成」模式时，只完成自己这部分
+        const creator = readText(obj, "creator") == "true";
+        ownPart.value = !creator && readText(obj, "mode") == `${CalendarCompleteModeEnum.ALL}`;
       }
     } catch (_error) {
       eventId = "";
@@ -534,6 +514,7 @@
         return;
       }
       replaceFile(path, false, false, fileKey);
+      addPendingUploadKey(fileKey);
     } catch (error) {
       if (hasFilePath(path)) {
         replaceFile(path, false, true, "");
@@ -576,6 +557,7 @@
           }
           return;
         }
+        removePendingUploadKey(removed.fileKey);
       } catch (error) {
         showError(error);
         return;
@@ -624,45 +606,42 @@
       if (needSubmit.value && fileKeys.length == 0) {
         return;
       }
-      if (usesForceComplete()) {
-        // 一键完成也要带上本次上传的附件与说明，否则服务端拿不到 completeFileKeys
-        const forceQuery = new CalendarParticipantCompleteReq();
-        forceQuery.id = eventId;
-        if (fileKeys.length > 0) {
-          forceQuery.completeFileKeys = fileKeys;
-        }
-        if (note.length > 0) {
-          forceQuery.completeRemark = note;
-        }
-        const forceRes = await apiCalendarForceComplete(forceQuery);
-        if (apiResCode(forceRes) == SUCCESS_CODE) {
-          close();
-          emit("done");
-        } else {
-          const message = apiResMessage(forceRes);
-          if (message.length > 0) {
-            uni.showToast({ title: message, icon: "none" });
-          }
-        }
-        return;
-      }
-      const query = new CalendarParticipantCompleteReq();
+      const query = new CalendarSubmitReq();
       query.id = eventId;
+      query.status = `${CalendarEventStatusEnum.COMPLETED}`;
+      // 本次上传的附件与说明随完成一起提交；未填写时保持 null，服务端视为不变。
       if (fileKeys.length > 0) {
         query.completeFileKeys = fileKeys;
       }
       if (note.length > 0) {
         query.completeRemark = note;
       }
-      const res = await apiCalendarParticipantComplete(query);
-      if (apiResCode(res) == SUCCESS_CODE) {
+      let code = "";
+      let message = "";
+      if (asCreator.value) {
+        // 创建者口径：整体状态置为已完成
+        const res = await apiCalendarSubmit(query);
+        const resCode = apiResCode(res);
+        code = resCode != null ? resCode : "";
+        message = apiResMessage(res);
+      } else {
+        // 参与人口径：只把自己这份置为已完成
+        const res = await apiCalendarParticipantSubmit(query);
+        const resCode = apiResCode(res);
+        code = resCode != null ? resCode : "";
+        message = apiResMessage(res);
+      }
+      if (code == SUCCESS_CODE) {
+        // 提交成功：附件已归属待办，移出兜底名单，关闭时不再清理
+        const submittedKeys = collectFileKeys();
+        for (let i = 0; i < submittedKeys.length; i++) {
+          removePendingUploadKey(submittedKeys[i]);
+        }
+        confirmedDone = true;
         close();
         emit("done");
-      } else {
-        const message = apiResMessage(res);
-        if (message.length > 0) {
-          uni.showToast({ title: message, icon: "none" });
-        }
+      } else if (message.length > 0) {
+        uni.showToast({ title: message, icon: "none" });
       }
     } catch (error) {
       const message = apiErrorMessage(error);
@@ -740,75 +719,6 @@
     color: #86909c;
   }
 
-  .sheet__option {
-    margin-top: 10px;
-    padding: 12px 14px;
-    border-radius: 12px;
-    border-width: 1px;
-    border-style: solid;
-    border-color: #e5e6eb;
-    background-color: #ffffff;
-    display: flex;
-    flex-direction: row;
-    align-items: flex-start;
-  }
-
-  .sheet__option--first {
-    margin-top: 16px;
-  }
-
-  .sheet__option--on {
-    border-color: #5b4dff;
-    background-color: #f4f2ff;
-  }
-
-  .sheet__radio {
-    width: 18px;
-    height: 18px;
-    margin-top: 2px;
-    margin-right: 10px;
-    border-radius: 9px;
-    border-width: 1px;
-    border-style: solid;
-    border-color: #c9cdd4;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    flex-shrink: 0;
-  }
-
-  .sheet__radio--on {
-    border-width: 0;
-    background-color: #5b4dff;
-  }
-
-  .sheet__radio-dot {
-    width: 6px;
-    height: 6px;
-    border-radius: 3px;
-    background-color: #ffffff;
-  }
-
-  .sheet__option-copy {
-    flex: 1;
-    display: flex;
-    flex-direction: column;
-  }
-
-  .sheet__option-title {
-    font-size: 15px;
-    line-height: 22px;
-    font-weight: 600;
-    color: #1f2329;
-  }
-
-  .sheet__option-desc {
-    margin-top: 2px;
-    font-size: 12px;
-    line-height: 18px;
-    color: #86909c;
-  }
-
   .sheet__warn {
     margin-top: 12px;
     padding: 12px 14px;
@@ -823,10 +733,10 @@
   }
 
   .sheet__ask {
-    margin-top: 22px;
-    font-size: 16px;
-    line-height: 24px;
-    color: #1f2329;
+    margin-top: 12px;
+    font-size: 13px;
+    line-height: 20px;
+    color: #6c6b76;
   }
 
   .sheet__label-row {

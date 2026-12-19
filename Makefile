@@ -1,6 +1,6 @@
 # 本地离线自定义基座（仅出包，不安装/不唤起设备）
 # 详见 docs/engineering/custom-base-distribution-s3.md
-.PHONY: help base-env base-android base-ios-device base-ios-simulator base-all base-ship base-harmony base-publish base-promote base-fetch base-info base-list sdk-publish sdk-fetch app-resource android-tester android-release ios-tester ios-cloud-release-prepare
+.PHONY: help base-env base-android base-ios-device base-ios-simulator base-all base-ship base-harmony base-publish base-promote base-fetch base-info base-list sdk-publish sdk-fetch meeting-rtc-fetch meeting-rtc-publish app-resource android-tester android-release ios-tester ios-cloud-release-prepare
 
 ROOT := $(dir $(abspath $(lastword $(MAKEFILE_LIST))))
 HX_CLI ?= /Applications/HBuilderX.app/Contents/MacOS/cli
@@ -30,6 +30,10 @@ help:
 	@echo "  make sdk-publish          # 打包并上传离线 SDK"
 	@echo "  make sdk-fetch            # 同步当前分支匹配的离线 SDK"
 	@echo ""
+	@echo "鸿蒙会议原生音频库 S3 分发（版本 = harmony-rtc.lock.json）"
+	@echo "  make meeting-rtc-fetch    # 拉到 out/harmony-native-audio-rtc/（鸿蒙发行打包必需）"
+	@echo "  make meeting-rtc-publish  # 维护者：上传已验证的库（NUWAX_HARMONY_RTC_VERSION=x.y.z）"
+	@echo ""
 	@echo "base-ship 开关：SKIP_APP_RESOURCE=1 / SKIP_PUBLISH=1 / TARGETS=android,…"
 	@echo "android-tester 开关：SKIP_APP_RESOURCE=1 / DELIVER_NAME=xxx.apk"
 	@echo "真机与模拟器是两套包，勿混用。"
@@ -38,21 +42,21 @@ base-env:
 	@NUWAX_LOCAL_BASE_ENV_VERBOSE=1 bash -c 'source "$(ROOT)scripts/local-base-env.sh"'
 
 base-android:
-	@bash "$(ROOT)scripts/android-esp/package_custom_base.sh"
+	@bash "$(ROOT)scripts/packaging/android/package_custom_base.sh"
 
 # 发给测试同学：流程化打接近发行性能的完整 APK（非上架证书）
 android-tester:
-	@bash "$(ROOT)scripts/android-esp/build_tester_release_apk.sh"
+	@bash "$(ROOT)scripts/packaging/android/build_tester_release_apk.sh"
 
 # 应用市场正式包：生产配置、正式证书、APK+AAB，并执行签名/版本验收
 android-release:
-	@bash "$(ROOT)scripts/android-esp/build_store_release.sh"
+	@bash "$(ROOT)scripts/packaging/android/build_store_release.sh"
 
 base-ios-device:
-	@bash "$(ROOT)scripts/voip-native/package-business-ios.sh"
+	@bash "$(ROOT)scripts/packaging/ios/package-ios.sh"
 
 ios-tester:
-	@HX_CLI="$(HX_CLI)" bash "$(ROOT)scripts/voip-native/package-business-qa-ios.sh"
+	@HX_CLI="$(HX_CLI)" bash "$(ROOT)scripts/packaging/ios/package-ios-tester.sh"
 
 ios-cloud-release-prepare:
 	@signing_dir="$${NUWAX_SIGNING_HOME:-$$HOME/workspace/nuwax-signing}/ios-app"; \
@@ -101,6 +105,12 @@ sdk-publish:
 
 sdk-fetch:
 	@bash "$(ROOT)scripts/fetch-offline-sdk-s3.sh"
+
+meeting-rtc-fetch:
+	@bash "$(ROOT)scripts/fetch-harmony-rtc-s3.sh"
+
+meeting-rtc-publish:
+	@bash "$(ROOT)scripts/publish-harmony-rtc-s3.sh"
 
 # 生成本地打包 App 资源（iOS+Android；HX CLI，需 HBuilderX 已启动 + 项目已导入）
 app-resource:

@@ -23,7 +23,10 @@
           @click="handleSelect(item)"
         >
           <view class="file-icon" :class="fileIconClass(item)">
-            <svg-icon name="icon-a-Filetext" :size="type == 'search' ? 19 : (variant == 'simple' ? 15 : 19)" unit="px" :color="fileIconColor(item)" />
+            <!-- 图标光学右移 2px：白/彩底方块里字形墨迹视觉偏左 -->
+            <view class="file-icon__glyph">
+              <svg-icon name="icon-a-Filetext" :size="type == 'search' ? 19 : (variant == 'simple' ? 15 : 19)" unit="px" :color="fileIconColor(item)" />
+            </view>
           </view>
           <view class="knowledge-main">
             <text class="knowledge-name">{{ item.name }}</text>
@@ -70,6 +73,8 @@
     spaceId?: number;
     pageSize?: number;
     refreshVersion?: number;
+    /** 首次挂载延迟加载（ms）：底部弹层滑入动画期间不要建列表行，见 onMounted。 */
+    loadDelayMs?: number;
   }>(), {
     type: "recent",
     variant: "default",
@@ -77,6 +82,7 @@
     spaceId: 0,
     pageSize: 20,
     refreshVersion: 0,
+    loadDelayMs: 0,
   });
   const emit = defineEmits<{
     (e: "select", item: UTSJSONObject): void;
@@ -93,6 +99,8 @@
   const componentInstance = getCurrentInstance();
   let requestId: number = 0;
   let keywordTimer: number | null = null;
+  /** 首次挂载延迟加载定时器（0=无） */
+  let initialLoadTimer: number = 0;
 
   function readString(obj: UTSJSONObject, key: string): string {
     const raw = obj[key];
@@ -156,10 +164,32 @@
     return result;
   }
 
+  /**
+   * 列表指纹：内容完全一致时跳过整表替换。
+   * 资料库弹层每次打开都会 bump refresh-version 触发静默刷新；若照常把 items 换成新数组，
+   * App 端（Android/鸿蒙同病）会把所有行原生节点销毁重建——正好落在弹层滑入动画里，
+   * 真机表现就是「弹出来卡一下」。连接器弹层已按同口径修过（connector-list-view），
+   * 这里补齐。字段覆盖行内展示内容，任一变化仍会正常替换。
+   */
+  function itemsSignature(list: KnowledgeListItem[]): string {
+    let sig = "";
+    for (let i = 0; i < list.length; i++) {
+      const item = list[i];
+      sig = `${sig}|${item.key}|${item.name}|${item.usedTime}|${item.pageType}|${item.fileType}`;
+    }
+    return sig;
+  }
+
+  /** 统一写回 items：指纹一致时保持原数组引用，避免原生行节点无谓重建。 */
+  function setItems(next: KnowledgeListItem[]): void {
+    if (itemsSignature(items.value) == itemsSignature(next)) return;
+    items.value = next;
+  }
+
   function applyPage(page: number): void {
     const filtered = filteredItems();
     const end = Math.min(page * props.pageSize, filtered.length);
-    items.value = filtered.slice(0, end);
+    setItems(filtered.slice(0, end));
     currentPage.value = page;
     hasMore.value = end < filtered.length;
   }
@@ -189,7 +219,7 @@
     const id = requestId + 1;
     requestId = id;
     loading.value = true;
-    if (reset == true && !silent) items.value = [] as KnowledgeListItem[];
+    if (reset == true && !silent) setItems([] as KnowledgeListItem[]);
     try {
       const keyword = props.keyword.trim();
       let res: any;
@@ -205,14 +235,14 @@
         // 最近访问缺 slugId 的行无法深链，过滤（对齐 PC 只在无关键词分支过滤）
         if (item.rawId > 0 && item.name.length > 0 && !(keyword.length == 0 && item.slugId.length == 0)) next.push(item);
       }
-      items.value = reset == true ? next : appendItemsDedup(items.value, next);
+      setItems(reset == true ? next : appendItemsDedup(items.value, next));
       fromCursor.value = from + props.pageSize;
       hasMore.value = rows.length >= props.pageSize;
       emit("loaded", props.type, items.value.length);
     } catch (_error) {
       if (id == requestId) {
         if (!silent) {
-          if (reset == true) items.value = [] as KnowledgeListItem[];
+          if (reset == true) setItems([] as KnowledgeListItem[]);
           hasMore.value = false;
           emit("loaded", props.type, items.value.length);
         }
@@ -236,14 +266,14 @@
     }
     if (props.type == "space" && props.spaceId <= 0) {
       allItems.value = [] as KnowledgeListItem[];
-      items.value = [] as KnowledgeListItem[];
+      setItems([] as KnowledgeListItem[]);
       emit("loaded", props.type, 0);
       return;
     }
     const id = requestId + 1;
     requestId = id;
     loading.value = true;
-    if (!silent) items.value = [] as KnowledgeListItem[];
+    if (!silent) setItems([] as KnowledgeListItem[]);
     try {
       let res: any;
       if (props.type == "space") {
@@ -272,7 +302,7 @@
       if (id == requestId) {
         if (!silent) {
           allItems.value = [] as KnowledgeListItem[];
-          items.value = [] as KnowledgeListItem[];
+          setItems([] as KnowledgeListItem[]);
           hasMore.value = false;
           emit("loaded", props.type, 0);
         }
@@ -363,8 +393,23 @@
     (): string => `${items.value.length}|${loading.value}|${hasMore.value}`,
     (): void => { fillViewportIfNeeded(); },
   );
-  onMounted(() => { load(true); });
+  onMounted(() => {
+    // 首次挂载延迟加载：App 端（Android/鸿蒙）page-container 打开才挂载，
+    // 列表首帧拉数据+建行会落进弹层滑入动画里造成掉帧（同 connector-list-view 口径）。
+    if (props.loadDelayMs > 0) {
+      initialLoadTimer = setTimeout(() => {
+        initialLoadTimer = 0;
+        load(true);
+      }, props.loadDelayMs) as number;
+    } else {
+      load(true);
+    }
+  });
   onUnmounted(() => {
+    if (initialLoadTimer != 0) {
+      clearTimeout(initialLoadTimer);
+      initialLoadTimer = 0;
+    }
     const timer = keywordTimer;
     if (timer != null) clearTimeout(timer);
     requestId += 1;
@@ -376,10 +421,16 @@
   .knowledge-list { flex: 1; height: 100%; min-height: 0; }
   .knowledge-items { display: flex; flex-direction: column; padding: 0 14px 12px; }
   .knowledge-items--search { padding: 6px 12px 12px; }
-  .knowledge-row { display: flex; flex-direction: row; align-items: center; min-height: 68px; padding: 10px 0; border-bottom: 1px solid #eeeef3; box-sizing: border-box; }
+  /* 默认行高收到 56（原 68 偏高）：图标 36 + 上下内距 6×2 即可容纳两行文字，
+     资料库弹窗一屏能多显示几行 */
+  .knowledge-row { display: flex; flex-direction: row; align-items: center; min-height: 56px; padding: 6px 0; border-bottom: 1px solid #eeeef3; box-sizing: border-box; }
   .knowledge-row--simple { min-height: 36px; padding: 5px 4px; border-bottom-width: 0; border-radius: 6px; }
   .knowledge-row--search { height: 56px; min-height: 0; padding: 0 6px; border-bottom: 1px solid #f1f2f5; border-radius: 0; }
   .file-icon { flex-shrink: 0; display: flex; align-items: center; justify-content: center; width: 36px; height: 36px; margin-right: 10px; border-radius: 10px; }
+  /* 方块内图标光学微调：整体右移 2px（不改点击热区）。
+     ★用 transform 而不是 margin-left：与全仓已验证的 .chat-send-glyphfix 同款方案，
+       居中 flex 槽里不会被父级布局吃掉 */
+  .file-icon__glyph { display: flex; align-items: center; justify-content: center; transform: translateX(2px); }
   .knowledge-row--simple .file-icon { width: 26px; height: 26px; margin-right: 8px; border-radius: 7px; }
   .knowledge-row--search .file-icon { width: 36px; height: 36px; margin-right: 10px; border-radius: 8px; }
   .file-icon--pdf { background-color: #fff0f2; }

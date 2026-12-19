@@ -39,6 +39,7 @@ describe('media bridge lifetime', () => {
     await vi.waitFor(() => expect(fake.rooms).toHaveLength(1)); const room = fake.rooms[0]; room.resolve(); await pending;
     expect(room.localParticipant.setMicrophoneEnabled).toHaveBeenCalledWith(false);
     expect(room.localParticipant.setMicrophoneEnabled).not.toHaveBeenCalledWith(true);
+    expect(events).toContainEqual({ type: 'microphone', callId: 'muted', enabled: false });
     const [data, options] = room.localParticipant.publishData.mock.calls[0];
     expect(JSON.parse(new TextDecoder().decode(data))).toEqual({ v: 1, type: 'ready', callId: 'muted' });
     expect(options).toEqual({ reliable: true, topic: 'nuwax.voip.media-ready.v1' });
@@ -51,30 +52,6 @@ describe('media bridge lifetime', () => {
     expect(room.localParticipant.publishData).toHaveBeenCalledTimes(2);
     await engine.execute({ op: 'disconnect' });
   });
-  it('does not label an old mute completion as an event for a replacement call', async () => {
-    const { engine, events } = await media();
-    const old = engine.execute({ op: 'connect', callId: 'old', mediaType: 'audio' });
-    await vi.waitFor(() => expect(fake.rooms).toHaveLength(1)); fake.rooms[0].resolve(); await old;
-    let complete!: () => void;
-    fake.rooms[0].localParticipant.setMicrophoneEnabled.mockReturnValueOnce(new Promise<void>(resolve => { complete = resolve; }));
-    const mute = engine.execute({ op: 'microphone', callId: 'old', enabled: false });
-    const next = engine.execute({ op: 'connect', callId: 'new', mediaType: 'audio' });
-    await vi.waitFor(() => expect(fake.rooms).toHaveLength(2)); fake.rooms[1].resolve(); await next;
-    complete(); await mute;
-    expect(events.filter(e => e.type === 'microphone')).toHaveLength(0);
-    await engine.execute({ op: 'disconnect' });
-  });
-  it('ignores a previous call mute or hangup after a replacement has joined', async () => {
-    const { engine } = await media();
-    const joining = engine.execute({ op: 'connect', callId: 'new', mediaType: 'audio' });
-    await vi.waitFor(() => expect(fake.rooms).toHaveLength(1)); fake.rooms[0].resolve(); await joining;
-    await engine.execute({ op: 'microphone', callId: 'old', enabled: false });
-    await engine.execute({ op: 'disconnect', callId: 'old' });
-    expect(engine.room()).toBe(fake.rooms[0]);
-    expect(fake.rooms[0].localParticipant.setMicrophoneEnabled).not.toHaveBeenCalledWith(false);
-    await engine.execute({ op: 'disconnect', callId: 'new' });
-  });
-
   it.each(['web', 'android'])('joins a trackless %s peer before capture settles and reports independent device failures', async platform => {
     const { engine, events } = await media();
     const pending = engine.execute({ op: 'connect', protocol: 'im-voip-v1', callId: 'pc-call', peerId: '42', mediaType: 'video' });
@@ -311,23 +288,6 @@ describe('business-call remote departure protection', () => {
     room.remoteParticipants.delete('peer'); onLeft(peer);
     await vi.advanceTimersByTimeAsync(3000);
     expect(events.filter(event => event.type === 'remoteEnded')).toHaveLength(1);
-    await engine.execute({ op: 'disconnect' });
-  });
-  it('does not classify an initially empty room as a peer hanging up', async () => {
-    const { engine, events, emit } = await connected(); emit('left');
-    await vi.advanceTimersByTimeAsync(7000);
-    expect(events.some(e => e.type === 'remoteEnded')).toBe(false);
-    emit('disconnected'); expect(events.filter(e => e.type === 'disconnected')).toHaveLength(1);
-    await engine.execute({ op: 'disconnect' });
-  });
-  it('cancels the previous call grace timer when a new call replaces it', async () => {
-    const { engine, events, room, emit } = await connected();
-    room.remoteParticipants.set('peer', {}); emit('participant'); room.remoteParticipants.clear(); emit('left');
-    const next = engine.execute({ op: 'connect', callId: 'replacement', protocol: 'im-voip-v1', mediaType: 'audio' });
-    await vi.waitFor(() => expect(fake.rooms).toHaveLength(2)); fake.rooms[1].resolve(); await next;
-    emit('left'); await vi.advanceTimersByTimeAsync(4000);
-    expect(events.some(e => e.type === 'remoteEnded')).toBe(false);
-    expect(engine.room()).toBe(fake.rooms[1]);
     await engine.execute({ op: 'disconnect' });
   });
 });

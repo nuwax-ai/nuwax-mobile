@@ -1,6 +1,7 @@
 import request from "./useRequest";
 import { getApiBaseUrl, getImPushEnvironment } from "@/constants/config";
 import { getImSessionStamp } from "@/utils/im/imSessionScope";
+import { beginChatRead, finishChatRead } from "@/utils/im/imChatCache";
 import { IM_DEVICE_BASE_ID_STORAGE_KEY, IM_PUSH_BINDING_KEY } from "@/utils/installScopedStorage";
 import { hasImPushPreferenceSession, hasImPushPreferenceUser, bindImPushPreferenceUser, readImPushEnabled } from "@/utils/im/imPushPreference";
 import { generateUUID } from "@/utils/common";
@@ -532,15 +533,18 @@ export async function apiImCreateAgentConversation(
 export async function apiImCreateGroup(
   name: string,
   memberUserIds: string[],
+  notice: string = "",
 ): Promise<RequestResponse<any>> {
   // ★memberUserIds 元素是 int64 雪花号：userId 全程存字符串，join 后以原始数字
   //   字面量拼 JSON 直传（同 apiImCreateP2pConversation），避免经 JS number 丢精度
   const ids = memberUserIds.join(",");
-  // name 走 JSON.stringify 转义（含引号/反斜杠/换行的群名安全）
+  // name/notice 走 JSON.stringify 转义（含引号/反斜杠/换行的安全）
+  // notice 可选：建群时一并写入（CreateGroupConversationRequest.notice）
+  const noticePart = notice.length > 0 ? `,"notice":${JSON.stringify(notice)}` : "";
   return await request({
     url: "/api/instant-message/conversations/group",
     method: "POST",
-    data: `{"name":${JSON.stringify(name)},"memberUserIds":[${ids}]}`,
+    data: `{"name":${JSON.stringify(name)}${noticePart},"memberUserIds":[${ids}]}`,
   });
 }
 
@@ -843,6 +847,22 @@ export async function apiImContactSetRemark(
   });
 }
 
+/** 历史、预取和断线补拉都要保留请求期间已确认的消息变更。 */
+async function requestChatPage(options: any, key: string): Promise<RequestResponse<any>> {
+  const changes = beginChatRead();
+  let records: UTSJSONObject[] | null = null;
+  try {
+    const res = await request(options) as RequestResponse<any>;
+    if (apiResCode(res) == SUCCESS_CODE) {
+      const data = apiResData<any>(res) as UTSJSONObject | null;
+      if (data != null && data[key] != null) records = data[key] as UTSJSONObject[];
+    }
+    return res;
+  } finally {
+    finishChatRead(changes, records);
+  }
+}
+
 /**
  * 历史消息（向前翻页，消息详情页用）。
  *
@@ -865,11 +885,11 @@ export async function apiImMessages(
   if (beforeSeq > 0) {
     data["beforeSeq"] = beforeSeq;
   }
-  return await request({
+  return await requestChatPage({
     url: `/api/instant-message/conversations/${convId}/messages`,
     method: "GET",
     data,
-  });
+  }, "records");
 }
 
 /**
@@ -1033,7 +1053,12 @@ export async function apiImConvMembersPage(
   convId: string,
   cursor: string,
 ): Promise<ImConvMembersPage | null> {
-  const res = await apiImConvMembers(convId, cursor);
+  let res: RequestResponse<any>;
+  try {
+    res = await apiImConvMembers(convId, cursor);
+  } catch (_error) {
+    return null;
+  }
   if (apiResCode(res) != SUCCESS_CODE) {
     return null;
   }
@@ -1060,28 +1085,30 @@ export async function apiImConvMembersPage(
  * 需要完整数据的数据源用）。
  *
  * 返回：成功=累计 records（空群为空数组）；任一页失败/响应缺 data=null——调用方
- * 按整体失败处理（重试从头拉），不把半截名单当全量展示。护栏：至多 30 页
- * （3000 人）+ nextCursor 与上轮相同即止，防服务端异常导致死循环。
+ * 按整体失败处理（重试从头拉），只在游标耗尽时返回全量。游标重复或账号已切换按失败处理。
  */
 export async function apiImConvMembersAll(
   convId: string,
 ): Promise<UTSJSONObject[] | null> {
   let cursor = "";
+  const stamp = getImSessionStamp();
+  const cursors = new Set<string>();
+  const ids = new Set<string>();
   const all: UTSJSONObject[] = [];
-  for (let page = 0; page < 30; page++) {
-    const p = await apiImConvMembersPage(convId, cursor);
-    if (p == null) {
-      return null;
+  while (!cursors.has(cursor)) {
+    cursors.add(cursor);
+    const page = await apiImConvMembersPage(convId, cursor);
+    if (page == null || stamp != getImSessionStamp()) return null;
+    for (let i = 0; i < page.records.length; i++) {
+      const raw = page.records[i]["userId"];
+      if (raw == null || ids.has(raw.toString())) continue;
+      ids.add(raw.toString());
+      all.push(page.records[i]);
     }
-    for (let i = 0; i < p.records.length; i++) {
-      all.push(p.records[i]);
-    }
-    if (p.nextCursor.length == 0 || p.nextCursor == cursor) {
-      return all;
-    }
-    cursor = p.nextCursor;
+    cursor = page.nextCursor;
+    if (cursor.length == 0) return all;
   }
-  return all;
+  return null;
 }
 
 /**
@@ -1196,7 +1223,8 @@ export async function apiImReadReport(
  * 契约见 nuwax-im docs/openapi/im-openapi.yaml（SyncRequest / SyncResult）：
  * - 用于 WS 重连 / 弱网恢复后补齐断线期间消息
  * - 请求体：
- *   - afterSeqs?: Record<string, number>（每会话水位线，键是字符串形式 convId）
+ *   - afterSeqs?: Record<string, number>（每会话水位线，键是字符串形式 convId；
+ *     端上以 UTSJSONObject 传递，数据源见 utils/im/imSeqWatermarks.uts）
  *   - fullSync?: boolean（true=本地清空，limitPerConv 给最近若干条）
  *   - limitPerConv?: number（每会话最多给多少）
  *   - cursor?: { convId: number, afterSeq: number }（单会话续拉）
@@ -1221,7 +1249,13 @@ export class ApiImSyncCursor {
 }
 
 export class ApiImSyncParams {
-  afterSeqs: Record<string, number> | null = null;
+  /**
+   * 每会话本地水位线（键=字符串 convId，值=已持有的最大 seq）。
+   * ★轻量模式（fullSync=false）下服务端【只】给这里出现的会话返回 messages，
+   *   为空/缺省 ⇒ messages 恒空。数据源见 utils/im/imSeqWatermarks.uts。
+   * 用 UTSJSONObject 而非 Record/Map：请求体要 JSON 序列化，Map 在部分端序列化不稳。
+   */
+  afterSeqs: UTSJSONObject | null = null;
   fullSync: boolean = false;
   limitPerConv: number | null = null;
   cursor: ApiImSyncCursor | null = null;
@@ -1233,7 +1267,7 @@ export async function apiImSync(
 ): Promise<RequestResponse<any>> {
   const data = new UTSJSONObject();
   if (params.afterSeqs != null) {
-    data["afterSeqs"] = params.afterSeqs as any;
+    data["afterSeqs"] = params.afterSeqs;
   }
   if (params.fullSync === true) {
     data["fullSync"] = true;
@@ -1252,11 +1286,11 @@ export async function apiImSync(
   }
   // deviceId 默认带上（WS 重连场景必须有，否则服务端按设备维度处理错误）
   data["deviceId"] = params.deviceId ?? getImDeviceId();
-  return await request({
+  return await requestChatPage({
     url: "/api/instant-message/sync",
     method: "POST",
     data: data,
-  });
+  }, "messages");
 }
 
 // ============================================================ 消息 Pin 域（im-chat-pins，契约见 nuwax-im ImConversationController DEV-195）
@@ -2064,10 +2098,17 @@ export async function apiImSendMergeForwardMsg(
 }
 
 /**
- * 会话搜索（searchConversations，GET /search/conversations）。
+ * 会话搜索（searchConversations，GET /search/conversations，
+ * PC 搜索弹窗「会话」栏同款端点）。
  *
- * - keyword 必填（1-64）；转发页搜群/已有单聊用（与 search/contacts 互补：
- *   contacts 搜【人】，这里搜【会话】）
+ * - keyword 必填（1-64）；转发页搜群/已有单聊、全局搜索「会话」栏共用（与
+ *   search/contacts 互补：contacts 搜【人】，这里搜【会话】）
+ * - ★只按【名称】匹配，不搜消息内容（搜消息走 /search/messages）
+ * - 匹配集：群=群名；单聊={我的备注, 对方昵称}（或关系，DEV-316 ②）
+ * - ★name 是服务端解析好的展示名（备注 > 昵称），客户端直接渲染不要重算；
+ *   解析不出名字的单聊不出现（少给，不出「未知用户」行）
+ * - convType：1=单聊 2=群聊 4=团队群，进聊天页直接用
+ * - limit 控制上限（openapi 默认 50）
  * - ★data 为裸数组 ConversationSearchItem[]（2026-09-29 真机抓包实证，无 records
  *   包装；本注释早前按 PageResult.records 写的是错的）
  *   {convId, convType, name, memberCount, ownerUserId, lastDigest, lastMsgTime}

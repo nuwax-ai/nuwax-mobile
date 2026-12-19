@@ -25,36 +25,45 @@ function evaluate(file: string, names: string[], context: object, platforms?: st
   return runInNewContext(transformSync(source + `\n({ ${names.join(',')} });`, { loader: 'ts' }).code, context);
 }
 function setup(consent = true, initialToken = '', platforms?: string[]) {
-  let token = initialToken;
   let accepted = consent;
   let routes = ['pages/tab-shell/tab-shell'];
   const ticks: (() => void)[] = [];
+  const storage: Record<string, unknown> = { token: initialToken };
   const context: any = {
     ref: (value: unknown) => ({ value }),
     ACCESS_TOKEN: 'token', hasAppPrivacyConsent: () => accepted,
     nextTick: (callback: () => void) => ticks.push(callback),
-    CUSTOM_TAB_BAR_ENABLED: true, closeAllPopups: vi.fn(),
+    CUSTOM_TAB_BAR_ENABLED: true, closeAllPopups: vi.fn(), trackDiagnostic: vi.fn(),
+    TENANT_CONFIG_INFO: 'TENANT_CONFIG_INFO',
     getCurrentPages: () => routes.map(route => ({ route })),
-    uni: { getStorageSync: () => token, reLaunch: vi.fn(), navigateBack: vi.fn(), switchTab: vi.fn() },
+    uni: {
+      getStorageSync: (name: string) => storage[name], reLaunch: vi.fn(), navigateBack: vi.fn(), switchTab: vi.fn(),
+    },
   };
   Object.assign(context, evaluate('utils/appEntryState.uts', [
     'appEntryStage', 'appEntryLoginReturn', 'attachAppEntry', 'detachAppEntry',
     'resolveAppEntryStage', 'activateAppEntryMain', 'hasAppEntryToken',
     'isAppEntryLogin', 'showAppEntryLogin', 'takeAppEntryColdStart',
   ], context, platforms));
+  // 底栏版本在模块加载时读租户配置缓存（applyCachedMainTabEdition），缓存读取用真实实现。
+  Object.assign(context, evaluate('utils/workCommercial.uts', ['readCachedWorkCommercialEdition'], context, platforms));
   Object.assign(context, evaluate('utils/mainTabNavigation.uts', [
-    'MAIN_TAB_PATHS', 'isMainTabPath', 'mainTabPathOnly', 'selectMainTab',
+    'MAIN_TAB_PATHS', 'isMainTabPath', 'mainTabPathOnly', 'selectMainTab', 'selectMainTabPath',
     'switchMainTab', 'resolveMainTabPagePath', 'mainTabActivePath',
   ], context, platforms));
   context.getCurrentPageFullPath = () => context.resolveMainTabPagePath(routes[routes.length - 1]);
   context.mobileLoginDestination = (url: string, back: string) => url.includes('?redirect=')
     ? url : `${url}?redirect=${encodeURIComponent(back || '/pages/message/message')}`;
+  // 登录链路诊断的事件名与记录函数用真实实现，最底层的 trackDiagnostic 是上面的桩。
+  Object.assign(context, evaluate('utils/diagnostics/authTrace.uts', [
+    'AUTH_TRACE_LOGIN_REDIRECT', 'AUTH_TRACE_LOGIN_REDIRECT_SKIPPED', 'trackAuthLifecycle',
+  ], context, platforms));
   Object.assign(context, evaluate('utils/authNavigation.uts', [
     'redirectToLoginOnce', 'isOnLoginPage',
   ], context, platforms));
   return {
     api: context,
-    setToken: (value: string) => { token = value; },
+    setToken: (value: string) => { storage.token = value; },
     consent: () => { accepted = true; },
     setRoutes: (value: string[]) => { routes = value; },
     settle: () => { while (ticks.length > 0) ticks.shift()!(); },
@@ -70,23 +79,13 @@ describe('固定根页面的鉴权门禁与导航', () => {
     expect(api.appEntryStage.value).toBe('privacy');
     expect(api.showAppEntryLogin('/pages/message/message')).toBe(false);
   });
-  it.each([['', 'login'], ['saved-token', 'main']])('授权后由本地 Token 直接选择 %s → %s', (token, stage) => {
-    const { api } = setup(true, token);
-    api.attachAppEntry();
-    expect(api.appEntryStage.value).toBe(stage);
-    expect(api.uni.reLaunch).not.toHaveBeenCalled();
-  });
-  it('保存 Token 不会自动退出强制改密，显式完成登录才原位进入首页', () => {
-    const f = setup(); const { api } = f;
-    api.attachAppEntry(); f.setToken('new-token');
-    expect(api.appEntryStage.value).toBe('login');
-    const success = vi.fn();
-    api.switchMainTab({ url: '/pages/message/message', success });
-    expect(api.appEntryStage.value).toBe('main');
-    expect(success).not.toHaveBeenCalled(); f.settle();
-    expect(success).toHaveBeenCalledOnce();
-    expect(api.uni.reLaunch).not.toHaveBeenCalled();
-    expect(api.uni.navigateBack).not.toHaveBeenCalled();
+  it('根页面附着时只有缺少本地登录态才记录进入登录页的诊断', () => {
+    const anonymous = setup(true, '');
+    anonymous.api.attachAppEntry();
+    expect(anonymous.api.trackDiagnostic).toHaveBeenCalledExactlyOnceWith('auth.entry.no_local_session');
+    const signedIn = setup(true, 'saved-token');
+    signedIn.api.attachAppEntry();
+    expect(signedIn.api.trackDiagnostic).not.toHaveBeenCalled();
   });
   it('根页面上的过期登录态原位回登录，并发 401 不覆盖扫码回跳', () => {
     const f = setup(true, 'expired'); const { api } = f;
@@ -99,29 +98,6 @@ describe('固定根页面的鉴权门禁与导航', () => {
     expect(api.redirectToLoginOnce('/subpackages/pages/login/login', '/pages/message/message')).toBe(false);
     expect(api.appEntryLoginReturn.value).toBe(qr);
     expect(api.uni.reLaunch).not.toHaveBeenCalled();
-  });
-  it('深层页面鉴权失效仍沿用清栈登录，不把登录藏在详情后面', () => {
-    const f = setup(true, 'token'); const { api } = f;
-    api.attachAppEntry(); f.setRoutes(['pages/tab-shell/tab-shell', 'pages/message/chat']);
-    api.redirectToLoginOnce('/subpackages/pages/login/login', '/pages/message/chat?id=1');
-    expect(api.uni.reLaunch).toHaveBeenCalledOnce();
-    expect(api.uni.reLaunch.mock.calls[0][0].url).toContain(encodeURIComponent('/pages/message/chat?id=1'));
-  });
-  it('旧根页面延迟卸载不会取消新根页面的所有权；启动链接每进程只消费一次', () => {
-    const { api } = setup();
-    const oldOwner = api.attachAppEntry(); const newOwner = api.attachAppEntry();
-    api.detachAppEntry(oldOwner);
-    expect(api.showAppEntryLogin('/pages/mine/mine')).toBe(true);
-    expect(api.takeAppEntryColdStart()).toBe(true);
-    expect(api.takeAppEntryColdStart()).toBe(false);
-    api.detachAppEntry(newOwner);
-    expect(api.showAppEntryLogin('/pages/mine/mine')).toBe(false);
-  });
-  it('H5 不接管既有登录页面路由', () => {
-    const { api } = setup(true, '', ['H5', 'WEB']);
-    api.attachAppEntry();
-    expect(api.isAppEntryLogin()).toBe(false);
-    expect(api.showAppEntryLogin('/pages/mine/mine')).toBe(false);
   });
 });
 

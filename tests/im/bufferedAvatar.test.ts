@@ -16,6 +16,23 @@ function loadedAvatar() {
 }
 
 describe("buffered avatars", () => {
+  it("keeps a known avatar pending until its display address resolves or fails", () => {
+    const state = new BufferedAvatarState();
+    state.update("/api/f/avatar", "", false, "message-1");
+    expect(state.layers).toEqual([]);
+    expect(state.loading).toBe(true);
+
+    state.update("/api/f/avatar", "/cache/avatar", false, "message-1");
+    expect(state.loading).toBe(true);
+    expect(state.imageLoaded(state.layers[0].id)).toBe(true);
+    expect(state.loading).toBe(false);
+
+    const failed = new BufferedAvatarState();
+    failed.update("/api/f/avatar", "", true, "message-2");
+    expect(failed.loading).toBe(false);
+    expect(failed.layers).toEqual([]);
+  });
+
   it("keeps the original node during resolution and until the new image loads", () => {
     const { state, original } = loadedAvatar();
     state.update("avatar-b", "", false);
@@ -45,64 +62,56 @@ describe("buffered avatars", () => {
     expect(state.layers).toEqual([original]);
   });
 
-  it("ignores success and error events from superseded images", () => {
+  it("drops a hidden row's in-flight layer and ignores its callbacks after resuming", () => {
     const { state, original } = loadedAvatar();
     state.update("avatar-b", "display-b", false);
-    const superseded = state.layers[1];
-    state.update("avatar-c", "", false);
-    expect(state.imageLoaded(superseded.id)).toBe(false);
-    expect(state.imageFailed(superseded.id)).toBe(false);
-    expect(state.layers).toEqual([original]);
+    const interrupted = state.layers[1];
 
-    state.update("avatar-c", "display-c", false);
-    const latest = state.layers[1];
-    expect(state.imageLoaded(superseded.id)).toBe(false);
-    expect(state.imageLoaded(latest.id)).toBe(true);
-    expect(state.layers[0].url).toBe("display-c");
-  });
-
-  it("keeps the loaded node when a list refresh supplies the same image", () => {
-    const { state, original } = loadedAvatar();
-    state.update("avatar-a", "display-a", false);
+    state.pause();
     expect(state.layers).toEqual([original]);
-    expect(state.layers[0]).toBe(original);
     expect(state.loading).toBe(false);
-    expect(state.imageLoaded(original.id)).toBe(false);
+    state.update("avatar-b", "display-b", false);
+    const resumed = state.layers[1];
+    expect(state.imageFailed(interrupted.id)).toBe(false);
+    expect(state.imageLoaded(interrupted.id)).toBe(false);
+    expect(state.imageLoaded(resumed.id)).toBe(true);
+    expect(state.layers).toEqual([resumed]);
   });
 
-  it("uses a placeholder on first load, and enables fallback only after failure", () => {
+  it("discards the previous row's layers and callbacks when a slot is reused", () => {
     const state = new BufferedAvatarState();
-    state.update("avatar-a", "", false);
-    expect(state.layers).toEqual([]);
-    expect(state.loading).toBe(true);
-    state.update("avatar-a", "display-a", false);
-    state.imageFailed(state.layers[0].id);
-    expect(state.layers).toEqual([]);
+    state.update("avatar-a", "display-a", false, "conversation-a");
+    const previous = state.layers[0];
+    state.update("avatar-b", "display-b", false, "conversation-b");
+    const current = state.layers[0];
+    expect(state.layers.map((layer: { url: string }) => layer.url)).toEqual(["display-b"]);
+    expect(state.imageLoaded(previous.id)).toBe(false);
+    expect(state.imageLoaded(current.id)).toBe(true);
+  });
+
+  it("keeps the painted layer when consecutive rows in a slot share the same avatar", () => {
+    const state = new BufferedAvatarState();
+    state.update("shared", "shared-display", false, "conversation-a");
+    const layer = state.layers[0];
+    expect(state.imageLoaded(layer.id)).toBe(true);
+    state.update("shared", "shared-display", false, "conversation-b");
+    expect(state.layers).toEqual([layer]);
     expect(state.loading).toBe(false);
   });
 
-  it("clears the old image only when the source explicitly removes the avatar", () => {
-    const { state } = loadedAvatar();
-    state.update("avatar-b", "display-b", false);
-    const candidate = state.layers[1];
-    state.update("", "", false);
+  it("clears the old painted avatar when a hidden slot rebinds to the previous pending source", () => {
+    const state = new BufferedAvatarState();
+    state.update("avatar-a", "display-a", false, "conversation-a");
+    state.imageLoaded(state.layers[0].id);
+    state.update("avatar-b", "display-b", false, "conversation-a");
+    const stale = state.layers[1].id;
+
+    state.update("avatar-b", "display-b", false, "conversation-b", false);
     expect(state.layers).toEqual([]);
     expect(state.loading).toBe(false);
-    expect(state.imageLoaded(candidate.id)).toBe(false);
-  });
 
-  it("can retry after a failed replacement without removing the old image", () => {
-    const { state, original } = loadedAvatar();
-    state.update("avatar-b", "display-b", false);
-    const failed = state.layers[1];
-    state.imageFailed(failed.id);
-    state.update("avatar-b", "", false);
-    state.update("avatar-b", "display-b", false);
-    const retry = state.layers[1];
-    expect(state.layers[0]).toBe(original);
-    expect(retry.id).not.toBe(failed.id);
-    expect(state.imageLoaded(failed.id)).toBe(false);
-    expect(state.imageLoaded(retry.id)).toBe(true);
-    expect(state.layers[0].url).toBe("display-b");
+    state.update("avatar-b", "display-b", false, "conversation-b");
+    expect(state.imageLoaded(stale)).toBe(false);
+    expect(state.imageLoaded(state.layers[0].id)).toBe(true);
   });
 });

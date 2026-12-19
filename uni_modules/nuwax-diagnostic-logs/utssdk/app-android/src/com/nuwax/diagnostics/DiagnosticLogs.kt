@@ -16,6 +16,12 @@ import java.io.OutputStream
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.FutureTask
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 import org.json.JSONArray
@@ -33,6 +39,8 @@ object DiagnosticLogs {
     private const val MAX_CRASH_TIMELINE_EVENTS = 40
     private const val ANTISPAM_MS = 10_000L
     private const val MAX_RECENT_EVENTS = 128
+    private const val MAX_PENDING_EVENTS = 512
+    private const val DRAIN_TIMEOUT_MS = 2000L
     private val events = setOf(
         "collection_enabled", "app_ready", "app_foreground", "app_background",
         "page_load", "page_show", "page_error", "app_error", "http_error", "request_failed",
@@ -44,6 +52,17 @@ object DiagnosticLogs {
     private val failedAllocation = Regex("^Failed to allocate a ([0-9]{1,18}) byte allocation(?: |$)")
 
     private val lock = Any()
+    private val collectionGeneration = AtomicLong(0)
+    private val droppedEvents = AtomicInteger(0)
+    // 业务线程只提交事件；有界队列满时丢弃日志，不阻塞消息或通话。
+    private val writer by lazy {
+        ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS, ArrayBlockingQueue(MAX_PENDING_EVENTS),
+            { task -> Thread({
+                runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND) }
+                task.run()
+            }, "nuwax-diagnostic-writer").apply { isDaemon = true } },
+            ThreadPoolExecutor.AbortPolicy()).apply { prestartCoreThread() }
+    }
     private val handlingCrash = ThreadLocal<Boolean>()
     private val lastEvents = mutableMapOf<String, Long>()
     private val crashTimeline = ArrayDeque<String>()
@@ -57,8 +76,11 @@ object DiagnosticLogs {
 
     @JvmStatic
     fun prepare(context: Context): Boolean = guarded {
+        if (Looper.myLooper() == Looper.getMainLooper()) return@guarded false
         synchronized(lock) {
             if (!consentFile(context).isFile) return@guarded false
+            // 在后台完成写线程首次创建，消息、来电等首条事件无需启动线程。
+            writer.prestartCoreThread()
             installHandler(context.applicationContext)
             cacheMetadata(context)
             prune(context, System.currentTimeMillis())
@@ -68,16 +90,24 @@ object DiagnosticLogs {
 
     @JvmStatic
     fun setEnabled(context: Context, enabled: Boolean): Boolean = guarded {
+        if (Looper.myLooper() == Looper.getMainLooper()) return@guarded false
         synchronized(lock) {
             val consent = consentFile(context)
             val directory = reportDirectory(context)
             if (enabled) {
-                if (!consent.isFile && !directory.deleteRecursively()) return@guarded false
+                val alreadyEnabled = consent.isFile
+                if (!alreadyEnabled && !directory.deleteRecursively()) return@guarded false
                 if (!directory.isDirectory && !directory.mkdirs()) return@guarded false
+                writer.prestartCoreThread()
                 installHandler(context.applicationContext)
-                return@guarded consent.isFile || consent.createNewFile()
+                if (alreadyEnabled) return@guarded true
+                if (!consent.createNewFile()) return@guarded false
+                collectionGeneration.incrementAndGet()
+                return@guarded true
             }
             if (consent.exists() && !consent.delete()) return@guarded false
+            collectionGeneration.incrementAndGet()
+            droppedEvents.set(0)
             lastEvents.clear()
             crashTimeline.clear()
             runtimeDay = ""
@@ -87,10 +117,45 @@ object DiagnosticLogs {
 
     @JvmStatic
     fun record(context: Context, event: String, status: Int, route: String, now: Long, errorSummary: String, measurements: String) {
+        val generation = collectionGeneration.get()
+        try {
+            val appContext = context.applicationContext
+            val task = Runnable {
+                try {
+                    if (generation == collectionGeneration.get()) {
+                        val dropped = droppedEvents.getAndSet(0)
+                        if (dropped > 0) writeRecord(appContext, "custom.diagnostics.queue_overflow", 0, "", now, "", "count=$dropped", generation)
+                        writeRecord(appContext, event, status, route, now, errorSummary, measurements, generation)
+                    }
+                } catch (_: Throwable) {
+                    // 诊断线程异常不能触发进程的未捕获异常处理。
+                }
+            }
+            if (!writer.queue.offer(task) && generation == collectionGeneration.get()) droppedEvents.incrementAndGet()
+        } catch (_: Throwable) {
+            if (generation == collectionGeneration.get()) droppedEvents.incrementAndGet()
+        }
+    }
+
+    /** 仅供后台列表、删除和导出使用，避免主线程等待队列或后续文件锁。 */
+    private fun awaitPendingRecords(): Boolean {
+        if (Looper.myLooper() == Looper.getMainLooper()) return false
+        return try {
+            val barrier = FutureTask { Unit }
+            if (!writer.queue.offer(barrier, DRAIN_TIMEOUT_MS, TimeUnit.MILLISECONDS)) return false
+            barrier.get(DRAIN_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun writeRecord(context: Context, event: String, status: Int, route: String, now: Long, errorSummary: String, measurements: String, generation: Long) {
         if (event !in events && !customEvent.matches(event)) return
         if (event == "http_error" && status !in 400..599) return
         guarded {
             synchronized(lock) {
+                if (generation != collectionGeneration.get()) return@guarded false
                 if (!consentFile(context).isFile) return@guarded false
                 val page = route.takeIf { pageRoute.matches(it) }?.removePrefix("/") ?: ""
                 val key = "$event|$page|$status|${errorSummary.hashCode()}"
@@ -145,6 +210,7 @@ object DiagnosticLogs {
 
     @JvmStatic
     fun listReports(context: Context): String = guarded("[]") {
+        if (!awaitPendingRecords()) return@guarded "[]"
         synchronized(lock) {
             if (!consentFile(context).isFile) return@guarded "[]"
             val reports = JSONArray()
@@ -186,6 +252,7 @@ object DiagnosticLogs {
 
     @JvmStatic
     fun deleteReports(context: Context, encodedIds: String): Boolean = guarded {
+        if (!awaitPendingRecords()) return@guarded false
         synchronized(lock) {
             val files = selectedFiles(context, encodedIds.split('\n')) ?: return@guarded false
             var deleted = true
@@ -206,6 +273,7 @@ object DiagnosticLogs {
 
     /** Build the archive before the system picker can create a destination file. */
     fun prepareArchive(context: Context, selectedIds: List<String>): File? = guarded<File?>(null) {
+        if (!awaitPendingRecords()) return@guarded null
         val snapshot = synchronized(lock) {
             val files = selectedFiles(context, selectedIds) ?: return@guarded null
             if (files.any { it.length() == 0L } || files.sumOf { it.length() } > MAX_EXPORT_BYTES) return@guarded null

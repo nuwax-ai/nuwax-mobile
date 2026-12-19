@@ -22,7 +22,7 @@
     syncImPushOnForeground,
   } from "@/utils/im/imPushClient";
   // #endif
-  // #ifdef APP-ANDROID || APP-HARMONY
+  // #ifdef APP-ANDROID || APP-IOS || APP-HARMONY
   import { releaseMeetingPushDevice } from "@/utils/im/imPushClient";
   // #endif
   // #ifdef APP-ANDROID
@@ -36,7 +36,16 @@
     stopImWsClient,
     unregisterImDeviceSafe,
   } from "@/utils/im/imWsClient";
-  import { IM_SESSION_CLEARED, IM_SESSION_READY } from "@/utils/im/imSessionScope";
+  import { getImSessionStamp, IM_SESSION_CLEARED, IM_SESSION_READY } from "@/utils/im/imSessionScope";
+  // #ifdef APP
+  import {
+    ACCESS_TOKEN_REFRESHED, ACCESS_TOKEN_REFRESH_REJECTED, pauseAccessTokenRefresh,
+    resetAccessTokenRefresh, resumeAccessTokenRefresh, startAccessTokenRefresh, waitForAccessTokenRefresh,
+  } from "@/utils/accessTokenRefresh";
+  import { clearStoragePreservingApiBaseUrl, getApiBaseUrl } from "@/constants/config";
+  import { redirectToLoginOnce, LOGIN_PAGE_PATH } from "@/utils/authNavigation";
+  import { runAuthKickSideEffect } from "@/utils/authKickSideEffects";
+  // #endif
   import { clearImChatCache } from "@/utils/im/imChatCache";
   import { clearImForwardSession } from "@/utils/im/imForwardSession";
   import { bindImCallEvents, clearImCallSession } from "@/utils/im/imCallSession";
@@ -44,7 +53,7 @@
   import { resumeHarmonyMeetingInvite } from "@/utils/im/imCallSession";
   // #endif
   import eventBus from "@/utils/eventBus";
-  import { bootstrapVoip, clearVoipSession, setVoipBackground } from "@/features/voip/integration";
+  import { bootstrapVoip, clearVoipSession, setVoipBackground, syncVoipAccessToken } from "@/features/voip/integration";
   import { clearMeetingInviteBanner, resetMeetingInviteBannerSeen } from "@/utils/im/meetingInviteBanner";
   import { meetingMediaReconcile, meetingMediaDisconnect, meetingMediaSetAppForeground } from "@/utils/meeting/meetingMedia";
   import { EVENT_TYPE } from "@/constants/event.constants";
@@ -52,9 +61,16 @@
   import { isAppInBackground, setAppInBackground } from "@/utils/appLifecycle.uts";
   import { routeIncomingQrLogin } from "@/utils/qrLoginNavigation";
   import { APP_PRIVACY_GRANTED_EVENT, hasAppPrivacyConsent, prepareAppPrivacyConsent } from "@/utils/appPrivacyConsent";
+  import { registerDiagnosticMemoryWarning } from "@/utils/diagnostics/memoryWarning";
   // #ifdef APP
   import { refreshLocalDiagnosticLogs, recordDiagnosticEvent, recordUnhandledDiagnosticError } from "@/utils/diagnostics/index";
   import { configureDiagnosticFrameScheduler } from "@/utils/diagnostics/performance";
+  import {
+    AUTH_TRACE_APP_BACK_PRESS,
+    AUTH_TRACE_APP_EXIT,
+    AUTH_TRACE_IM_AUTH_INVALID,
+    trackAuthLifecycle,
+  } from "@/utils/diagnostics/authTrace";
   // #endif
   import { ACCESS_TOKEN } from "@/constants/home.constants";
   import { notifyStreamAppForeground } from "@/utils/streamRequest.uts";
@@ -144,6 +160,19 @@
   // #ifdef APP
   let appShareColdStart = true;
   // #endif
+  // #ifdef APP
+  function startWithCurrentAccessToken(action: () => void): void {
+    const waiting = waitForAccessTokenRefresh(getApiBaseUrl());
+    if (waiting == null) {
+      action();
+      return;
+    }
+    const session = getImSessionStamp();
+    void waiting.then(() => {
+      if (session == getImSessionStamp() && !isAppInBackground()) action();
+    });
+  }
+  // #endif
   let applicationInitialized = false;
   function initializeApplication(): void {
     if (applicationInitialized || !hasAppPrivacyConsent()) return;
@@ -156,6 +185,7 @@
     refreshLocalDiagnosticLogs();
     recordDiagnosticEvent("app_ready");
     // #endif
+    registerDiagnosticMemoryWarning();
   // 打开 App 清空通知栏里的推送通知（Android 首启协议弹窗期间 onShow 已提前返回，
   // 同意后不会再触发第二次 onShow，这里补一次；见 utils/notificationClear.uts）
   clearNotificationsOnAppOpen();
@@ -194,6 +224,9 @@
   //   WS 从未启动、未读角标失去唯一更新链路）。
   // 启动 WS：token 已就绪则立即 connect，否则等下次 reconnect
   eventBus.on(IM_SESSION_CLEARED, (_event: any) => {
+    // #ifdef APP
+    resetAccessTokenRefresh();
+    // #endif
     clearVoipSession();
     clearMeetingInviteBanner();
     resetMeetingInviteBannerSeen();
@@ -201,7 +234,7 @@
     unregisterImDeviceSafe();
     // 会议响铃 CID 登记按账号隔离：登出时用旧 token 把这台机从当前账号摘掉，
     // 否则旧账号被人邀请时，推送会落到已经切到别的账号的这台手机上（通知栏直接展示）。
-    // #ifdef APP-ANDROID || APP-HARMONY
+    // #ifdef APP-ANDROID || APP-IOS || APP-HARMONY
     void releaseMeetingPushDevice();
     // #endif
     stopImWsClient();
@@ -213,6 +246,9 @@
     void meetingMediaDisconnect();
   });
   eventBus.on(IM_SESSION_READY, (_event: any) => {
+    // #ifdef APP
+    if (!isAppInBackground()) resumeAccessTokenRefresh();
+    // #endif
     bootstrapVoip().catch((_e) => {});
     initImWsClient();
     // #ifdef APP-ANDROID || APP-IOS || APP-HARMONY
@@ -225,10 +261,26 @@
     // #endif
     // #endif
   });
+  // #ifdef APP
+  eventBus.on(ACCESS_TOKEN_REFRESH_REJECTED, (_event: any) => {
+    runAuthKickSideEffect();
+    uni.setStorageSync(ACCESS_TOKEN, "");
+    clearStoragePreservingApiBaseUrl();
+    redirectToLoginOnce(LOGIN_PAGE_PATH, "", "api");
+  });
+  eventBus.on(ACCESS_TOKEN_REFRESHED, (_event: any) => { syncVoipAccessToken(); });
+  startAccessTokenRefresh();
+  startWithCurrentAccessToken(() => {
+    initImWsClient();
+    bootstrapVoip().catch((_e) => {});
+  });
+  // #endif
+  // #ifndef APP
   initImWsClient();
+  bootstrapVoip().catch((_e) => {});
+  // #endif
   // 在 App 层订阅会议邀请及应用内单聊来电。
   bindImCallEvents();
-  bootstrapVoip().catch((_e) => {});
   // tabBar 未读角标接 WS 帧（新消息/其他端已读同步 → 1s 去抖全量拉；回前台 onShow 再拉一次兜断线窗口）
   bindImUnreadWsEvents();
   // 新消息顶部横幅（非消息 tab 页弹提示；预拉 myUserId 与会话缓存，未登录静默失败）
@@ -246,6 +298,18 @@
   // useRequest.uts:248 已 redirectToLoginOnce，这里只需关 WS 防止 4010 循环重连
   eventBus.on(`${EVENT_TYPE.ImAuthInvalid}`, (_event: any) => {
     console.log("[App] IM auth invalid, stop ws");
+    // #ifdef APP
+    // WS 层判定的鉴权失效（连接被拒 / 被踢）：与 HTTP 4010 是两条独立触发链路，
+    // 单记一条便于区分「接口把我踢了」和「长连接把我踢了」。
+    if (_event instanceof UTSJSONObject) {
+      const payload = _event as UTSJSONObject;
+      const sourceRaw = payload["source"];
+      const source = sourceRaw != null ? `${sourceRaw}` : "";
+      trackAuthLifecycle(AUTH_TRACE_IM_AUTH_INVALID, source == "kick" ? 2 : 1);
+    } else {
+      trackAuthLifecycle(AUTH_TRACE_IM_AUTH_INVALID, 1);
+    }
+    // #endif
     stopImWsClient();
   });
 
@@ -396,10 +460,20 @@
       meetingMediaSetAppForeground(true);
       meetingMediaReconcile();
       setAppInBackground(false);
+      // #ifdef APP
+      if (applicationInitialized) resumeAccessTokenRefresh();
+      // #endif
       // #ifdef APP-HARMONY
       resumeHarmonyMeetingInvite();
       // #endif
+      // #ifdef APP
+      if (applicationInitialized) startWithCurrentAccessToken(() => {
+        bootstrapVoip().then(() => { setVoipBackground(isAppInBackground()); }).catch((_e) => {});
+      });
+      // #endif
+      // #ifndef APP
       bootstrapVoip().then(() => { setVoipBackground(isAppInBackground()); }).catch((_e) => {});
+      // #endif
       setAppIconBadgeSuppressed(true);
       // 打开 App（冷启动 / 回前台）即清空通知栏里本 App 的推送通知。
       // 点通知进 App 时系统只会消掉被点的那条，其余留在这里统一清掉。
@@ -434,7 +508,12 @@
       // 伙伴页录音：退后台后继续。从最近任务划掉或进程被杀，按完成结束，下次点开始录音再补传。
       voiceNoteOnAppShow();
       // IM WS：恢复心跳 + 强制重连（OS 后台期间 socket 状态不可信）
+      // #ifdef APP
+      if (applicationInitialized) startWithCurrentAccessToken(() => { reconnectImWsOnForeground(); });
+      // #endif
+      // #ifndef APP
       reconnectImWsOnForeground();
+      // #endif
       // #ifdef APP-ANDROID
       // 回前台校正离线推送注册：系统设置里关掉「允许通知」再打开后，个推/厂商通道的
       // 注册已被系统注销，进程在后台存活时 SDK 不会自己恢复 → 表现为「权限开着却收不到」。
@@ -452,6 +531,9 @@
       console.log("App Hide");
       meetingMediaSetAppForeground(false);
       setAppInBackground(true);
+      // #ifdef APP
+      pauseAccessTokenRefresh();
+      // #endif
       setVoipBackground(true);
       setAppIconBadgeSuppressed(false);
       clearAppIconBadge();
@@ -481,11 +563,17 @@
     // #ifdef APP-ANDROID || APP-HARMONY
     onLastPageBackPress: function () {
       if (!hasAppPrivacyConsent()) {
+        // #ifdef APP
+        trackAuthLifecycle(AUTH_TRACE_APP_BACK_PRESS, 3);
+        // #endif
         uni.exit();
         return;
       }
       console.log("App LastPageBackPress");
       if (firstBackTime == 0) {
+        // #ifdef APP
+        trackAuthLifecycle(AUTH_TRACE_APP_BACK_PRESS, 1);
+        // #endif
         uni.showToast({
           title: t("Mobile.App.pressAgainToExit"),
           position: "bottom",
@@ -496,12 +584,20 @@
         }, 2000);
       } else if (Date.now() - firstBackTime < 2000) {
         firstBackTime = Date.now();
+        // #ifdef APP
+        trackAuthLifecycle(AUTH_TRACE_APP_BACK_PRESS, 2);
+        // #endif
         uni.exit();
       }
     },
     // #endif
     onExit: function () {
       console.log("App Exit");
+      // #ifdef APP
+      // 进程退出回调（用户主动退出 / 部分平台被杀前）：与 auth.exit.app_back_press
+      // 配合区分「用户连按返回退出」和「其他原因退出」。被系统直接杀进程时可能不触发。
+      trackAuthLifecycle(AUTH_TRACE_APP_EXIT);
+      // #endif
       // 直接退出程序：本次按完成结束，下次点开始录音再补传。
       voiceNoteOnAppExit();
     },

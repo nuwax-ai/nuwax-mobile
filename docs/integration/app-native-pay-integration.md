@@ -19,6 +19,13 @@
 - `subpackages/servers/subscription.uts`
 - `subpackages/types/interfaces/subscription.uts`
 
+内嵌 H5 的桥接协议（`native-pay` / `native-pay-result-ack` / `native-pay-result-sync`）由承载页实现。
+通用实现已封装在 `subpackages/pages/webview/appWebViewPay.uts`（web-view 承载页可直接复用），
+目前接入的承载页有 `subpackages/pages/agent-detail/agent-detail.uvue`、
+`components/resident-chat-shell/resident-chat-shell.uvue` 与 `subpackages/pages/webview/webview.uvue`。
+新增任何承载自家 H5 的 web-view 页面时须一并接入，否则 H5 端会走 `executeEmbeddedAppPayFlow`
+但宿主无人应答，表现为点「微信支付 / 支付宝支付」没有任何反应。
+
 ## 原生桥契约
 
 Android、iOS、HarmonyOS 宿主需实现 `AppNativePayBridge`，并在支付前调用 `registerAppNativePayBridge` 注入：

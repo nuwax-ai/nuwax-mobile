@@ -1,0 +1,396 @@
+import { describe, expect, it, vi } from "vitest";
+import { loadVideoCovers, loadVideoMedia } from "./videoMediaHarness";
+import { loadUtsClass } from "./runtimeHarness";
+// Vitest 默认剥离 App 行字段，这里和 ChatMedia 一样加载原生分支。
+const ImMsgRow = loadUtsClass("pages/message/components/chat-view-model/message-types.uts", "ImMsgRow", {}, "APP-ANDROID");
+
+const ref = <T>(value: T) => ({ value });
+
+function setup(platform: string, complete = false) {
+  let stamp = "account-a";
+  const downloadFile = vi.fn();
+  const control = loadUtsClass("utils/chatVideoControl.uts",
+    "({ chatVideoCurrentRef, updateChatVideoProgress, finishAndroidVideoProgress })", { ref }, "APP-ANDROID");
+  const progress = vi.fn(control.updateChatVideoProgress);
+  const address = vi.fn(async (_key: string, _url: string, _conv: string, cover: boolean) =>
+    "http://127.0.0.1:43210/token/" + (cover ? "cover" : "play") + "/1");
+  const play = vi.fn();
+  const pause = vi.fn();
+  const seek = vi.fn();
+  const player = { play, pause, seek };
+  const element = vi.fn((): typeof player | null => player);
+  const nextTick = vi.fn((fn: () => void) => Promise.resolve().then(fn));
+  const lookup = vi.fn(async () => "");
+  const resolve = vi.fn((_url, _kind, _conv, fetch) => fetch());
+  const sign = vi.fn(async (url: string, _forDownload?: boolean) => `https://example.com${url}?ak=stream`);
+  const Media = loadVideoMedia({
+    ref, ChatAudioPlayback: class {}, ChatThumbnailCache: class {}, IMAGE_CHAT_WIDTH: 448, IMAGE_AVATAR_WIDTH: 192,
+    chatVideoFullscreen: ref(false), createImWorkSampler: () => () => {},
+    nextTick, uni: { downloadFile, getElementById: element },
+    hasCompleteVideoBlocks: () => complete,
+    ChatVideoRangeServer: class { address = address; close() {} },
+    lookupLocalMediaFile: lookup, resolveLocalMediaFile: resolve,
+    localMediaResourceKey: (url: string) => url.startsWith("/api/f/s3/") ? url : "",
+    getApiBaseUrl: () => "https://example.com", getImSessionStamp: () => stamp,
+    resolveAuthProtectedFileFetchUrl: (url: string) => url.startsWith("https://") ? url : `https://example.com${url}`,
+    buildAuthProtectedFileHeaders: () => ({ Authorization: "Bearer secret" }), isAuthProtectedFileUrl: (url: string) => url.startsWith("/api/f/"),
+    fetchAuthProtectedFileAkUrl: sign,
+    isChatVideoPlaying: () => false, isVoipAudioOccupied: () => false, setChatVideoPlaying: vi.fn(), updateChatVideoProgress: progress,
+    finishAndroidVideoProgress: control.finishAndroidVideoProgress,
+  }, platform);
+  const timer = vi.fn((_fn: () => void, _delay: number) => 1);
+  const media = new Media({
+    session: { convId: ref("conv"), isChatCurrent: () => true, isChatActive: () => true,
+      scheduleChatUiTimeout: timer, cancelChatUiTimeout: vi.fn() },
+    gestures: { rowPressFired: false, pageTapSwallowed: () => false },
+    messageActions: { multiGuard: () => false },
+    timeline: { historyDiagnostics: { listInstance: "test" } },
+  });
+  media.stopChatAudio = vi.fn();
+  const row = Object.assign(new ImMsgRow(), { msgId: "v", videoUrl: "/api/f/s3/v.mp4", videoPlayUrl: "stream", videoSize: 1024 });
+  Object.assign(media.view.timeline, { messages: ref([row]), chatRowIndices: new Map([[row.msgId, 0]]), setChatVideoPinned: vi.fn() });
+  return { media, row, control, lookup, resolve, sign, downloadFile, address, play, pause, seek, element, timer, progress, switchAccount: () => { stamp = "account-b"; } };
+}
+
+it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("prepares multiple visible covers serially during pressure on %s", async (platform) => {
+  const rows = ["one", "two"].map((id) => Object.assign(new ImMsgRow(), { msgId: id, videoUrl: `/api/f/s3/${id}.mp4` }));
+  const pending: Array<(path: string, seconds: number) => void> = [];
+  const build = vi.fn((_source: string, callback: (path: string, seconds: number) => void) => { pending.push(callback); });
+  const Media = loadVideoMedia({
+    ref, ChatAudioPlayback: class {}, ChatThumbnailCache: class {}, IMAGE_CHAT_WIDTH: 448, IMAGE_AVATAR_WIDTH: 192,
+    chatVideoFullscreen: ref(false), createImWorkSampler: () => () => {},
+    getImSessionStamp: () => "session", getApiBaseUrl: () => "https://example.com",
+    lookupLocalMediaFile: async () => "/cache/video.mp4", resolveLocalMediaFile: async (_url: string, _kind: string, _conv: string, fetch: () => Promise<string>) => await fetch(),
+    buildVideoCover: build, deleteVideoCover: vi.fn(), isAuthProtectedFileUrl: () => true, peekLocalVideoAspect: () => 0,
+  }, platform);
+  const media = new Media({ session: { convId: ref("g"), isChatCurrent: () => true, isChatActive: () => true },
+    timeline: { messages: ref(rows), chatRenderWindow: ref({ start: 0, end: 2 }), chatScrolling: ref(false),
+      chatRenderProtected: ref(true), historyDiagnostics: { listInstance: "test" } } });
+  media.scheduleChatMediaRefresh = vi.fn();
+  media.refreshVideoCovers();
+  await vi.waitFor(() => expect(build).toHaveBeenCalledTimes(1));
+  pending.shift()!("/tmp/cover-two.jpg", 12.5);
+  await vi.waitFor(() => expect(build).toHaveBeenCalledTimes(2));
+  expect(rows[1].videoCoverUrl).toBe("/tmp/cover-two.jpg");
+  pending.shift()!("/tmp/cover-one.jpg", 4);
+  await vi.waitFor(() => expect(rows[0].videoCoverUrl).toBe("/tmp/cover-one.jpg"));
+  expect(rows.map(row => [row.videoDuration, row.videoPlayUrl])).toEqual([[4, ""], [12.5, ""]]);
+  expect(build).toHaveBeenCalledTimes(2);
+  rows[0].videoCoverUrl = "";
+  media.refreshVideoCovers();
+  expect(rows[0].videoCoverUrl).toBe("/tmp/cover-one.jpg");
+  expect(build).toHaveBeenCalledTimes(2);
+});
+
+it("shows video loading only when preparation actually requests a remote source", async () => {
+  const s = setup("APP-ANDROID");
+  s.media.scheduleChatMediaRefresh = vi.fn();
+  let finishLookup!: (path: string) => void;
+  s.lookup.mockImplementationOnce(() => new Promise(resolve => { finishLookup = resolve; }));
+  const fromDisk = s.media.preloadChatVideoRow(s.row.msgId, s.row.videoUrl);
+  expect(s.media.videoLoadingId.value).toBe("");
+  finishLookup("/cache/movie.mp4");
+  await fromDisk;
+  expect(s.row.videoPlayUrl).toBe("/cache/movie.mp4");
+  expect(s.media.videoLoadingId.value).toBe("");
+  expect(s.address).not.toHaveBeenCalled();
+
+  await s.media.preloadChatVideoRow(s.row.msgId, s.row.videoUrl);
+  expect(s.row.videoPlayUrl).toContain("/play/");
+  expect(s.media.videoLoadingId.value).toBe("");
+  expect(s.sign).not.toHaveBeenCalled();
+
+  s.address.mockResolvedValueOnce("");
+  const remote = "/api/f/s3/other.mp4";
+  const finishSigning: Array<(path: string) => void> = [];
+  s.sign.mockImplementationOnce(() => new Promise(resolve => { finishSigning.push(resolve); }));
+  s.row.videoUrl = remote;
+  const fromNetwork = s.media.preloadChatVideoRow(s.row.msgId, remote);
+  await vi.waitFor(() => expect(s.media.videoLoadingId.value).toBe(s.row.msgId));
+  finishSigning[0]("https://example.com/other.mp4?ak=stream");
+  await fromNetwork;
+  expect(s.media.videoLoadingId.value).toBe("");
+});
+
+it("discards a cover completed after chat release", async () => {
+  const row = Object.assign(new ImMsgRow(), { msgId: "old", videoUrl: "/api/f/s3/old.mp4" });
+  let finish!: (path: string) => void;
+  const remove = vi.fn();
+  const Media = loadVideoMedia({
+    ref, ChatAudioPlayback: class {}, IMAGE_CHAT_WIDTH: 448, IMAGE_AVATAR_WIDTH: 192,
+    chatVideoFullscreen: ref(false), createImWorkSampler: () => () => {},
+    getImSessionStamp: () => "session", getApiBaseUrl: () => "https://example.com",
+    lookupLocalMediaFile: async () => "/cache/video.mp4", resolveLocalMediaFile: async (_url: string, _kind: string, _conv: string, fetch: () => Promise<string>) => await fetch(),
+    buildVideoCover: (_source: string, callback: (path: string) => void) => { finish = callback; },
+    deleteVideoCover: remove, releaseDisplayImageUrl: vi.fn(), isAuthProtectedFileUrl: () => true,
+  }, "APP-ANDROID");
+  const media = new Media({ session: { convId: ref("g"), isChatCurrent: () => true, isChatActive: () => true },
+    timeline: { messages: ref([row]), chatRenderWindow: ref({ start: 0, end: 1 }), chatScrolling: ref(false),
+      historyDiagnostics: { listInstance: "test" } } });
+  media.scheduleChatMediaRefresh = vi.fn();
+  media.refreshVideoCovers();
+  await vi.waitFor(() => expect(finish).toBeTypeOf("function"));
+  media.releaseChatVideos();
+  finish("/tmp/old-cover.jpg");
+  await vi.waitFor(() => expect(remove).toHaveBeenCalledWith("/tmp/old-cover.jpg"));
+  expect(row.videoCoverUrl).toBe("");
+});
+
+it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("uses bounded cover routes and preserves protected queries on %s", async (platform) => {
+  const s = setup(platform);
+  const { resolveVideoCoverSource } = loadVideoCovers({
+    lookupLocalMediaFile: s.lookup, getApiBaseUrl: () => "https://example.com",
+    isAuthProtectedFileUrl: (url: string) => url.startsWith("/api/f/"),
+    localMediaResourceKey: (url: string) => url.startsWith("/api/f/s3/") && !url.includes("?") ? url : "",
+    resolveAuthProtectedFileFetchUrl: (url: string) => `https://example.com${url}`,
+    fetchAuthProtectedFileAkUrl: s.sign,
+  }, platform);
+  const directCoverAddress = vi.fn(async () => "bounded");
+  const resolve = (url: string) => resolveVideoCoverSource(url, "g", { address: s.address, directCoverAddress });
+  expect(await resolve("/api/f/s3/unwatched.mp4")).toContain("/cover/1");
+  expect(await resolve("/api/f/s3/video.mp4?sk=unknown")).toBe("bounded");
+  expect(directCoverAddress).toHaveBeenCalledWith("https://example.com/api/f/s3/video.mp4?sk=unknown");
+  expect(await resolve("https://example.net/public.mp4")).toBe("bounded");
+  expect(s.sign).not.toHaveBeenCalled();
+  expect(await resolve("/api/f/legacy/video.mp4")).toBe("bounded");
+  expect(directCoverAddress).toHaveBeenCalledWith("https://example.com/api/f/legacy/video.mp4?ak=stream");
+  expect(s.address).toHaveBeenCalledOnce();
+});
+
+it("finishes the Android clock on ended without rounding up a manual pause or seeking", () => {
+  const s = setup("APP-ANDROID");
+  const clock = s.control.chatVideoCurrentRef("chatVideoPlayer-v");
+  s.media.handleVideoTimeUpdate("v", { detail: { currentTime: 11.85, duration: 12 } });
+  s.media.handleVideoPaused("v");
+  expect(clock.value).toBe(11.85);
+  s.media.handleVideoEnded("v");
+  expect(clock.value).toBe(12);
+  expect(s.seek).not.toHaveBeenCalled();
+  s.media.handleVideoTimeUpdate("v", { detail: { currentTime: 0.3, duration: 12 } });
+  expect(clock.value).toBe(0.3);
+});
+
+it("delivers one iOS tap when the native element appears after nextTick without waiting", async () => {
+  const s = setup("APP-IOS");
+  s.row.videoPlayUrl = "";
+  s.element.mockReturnValueOnce(null);
+  s.media.handleVideoMsgTap(s.row);
+  await vi.waitFor(() => expect(s.element).toHaveBeenCalledOnce());
+  expect(s.play).not.toHaveBeenCalled();
+  const mounted = s.timer.mock.calls.find(([, delay]) => delay < 1000)![0];
+  mounted();
+  expect(s.play).toHaveBeenCalledOnce();
+  s.media.handleVideoPlaying(s.row.msgId);
+  mounted();
+  expect(s.play).toHaveBeenCalledOnce();
+});
+
+it("recovers a silent iOS range player once and ignores the timeout after play", async () => {
+  const s = setup("APP-IOS");
+  s.row.videoPlayUrl = "";
+  s.media.handleVideoMsgTap(s.row);
+  await vi.waitFor(() => expect(s.play).toHaveBeenCalledOnce());
+  const log = vi.spyOn(console, "error").mockImplementation(() => {});
+  try {
+    s.timer.mock.calls[0][0]();
+    await vi.waitFor(() => expect(s.play).toHaveBeenCalledTimes(2));
+    expect(s.address).toHaveBeenCalledOnce();
+    expect(s.row.videoPlayUrl).toContain("?ak=stream");
+    s.media.handleVideoPlaying(s.row.msgId);
+    s.timer.mock.calls.find(([, delay]) => delay === 15000)![0]();
+    expect(s.sign).toHaveBeenCalledOnce();
+    expect(s.row.videoStarting).toBe(false);
+    expect(s.row.videoPlayUrl).toContain("?ak=stream");
+  } finally { log.mockRestore(); }
+});
+
+it("transfers a tap across upload confirmation and recovers a silent local player", async () => {
+  const s = setup("APP-ANDROID");
+  Object.assign(s.row, { videoLocalSource: "/cache/upload.mp4", videoPlayUrl: "" });
+  // 确认时列表仍在滚动，封面排队不能耽误已经发生的点播。
+  s.media.view.timeline.chatScrolling = ref(true);
+  s.media.videoStartId.value = "local-1";
+  s.media.continueSentVideo("local-1", s.row);
+  await vi.waitFor(() => expect(s.play).toHaveBeenCalledOnce());
+  expect(s.media.videoStartId.value).toBe(s.row.msgId);
+  const log = vi.spyOn(console, "error").mockImplementation(() => {});
+  try {
+    s.timer.mock.calls[0][0]();
+    await vi.waitFor(() => expect(s.play).toHaveBeenCalledTimes(2));
+    expect(s.address).toHaveBeenCalledOnce();
+    s.media.handleVideoPlaying(s.row.msgId);
+    expect(s.media.videoStartId.value).toBe("");
+  } finally { log.mockRestore(); }
+});
+
+describe.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("video cache on %s", (platform) => {
+  it("uses the range source on tap, and reuses a legacy complete file", async () => {
+    const s = setup(platform);
+    expect(await s.media.resolveChatVideo(s.row.videoUrl, null)).toContain("/play/1");
+    s.lookup.mockResolvedValue("/local/video.mp4");
+    expect(await s.media.resolveChatVideo(s.row.videoUrl, null)).toBe("/local/video.mp4");
+    s.media.handleVideoMsgTap(s.row);
+    s.media.handleVideoPlaying(s.row.msgId);
+    expect(s.play).toHaveBeenCalledOnce();
+    expect(s.sign).not.toHaveBeenCalled();
+    expect(s.downloadFile).not.toHaveBeenCalled();
+  });
+
+  it("retains one tap through a delayed mount and consumes it before manual replay", async () => {
+    const s = setup(platform);
+    s.row.videoPlayUrl = "";
+    s.element.mockReturnValueOnce(null);
+    s.media.handleVideoMsgTap(s.row);
+    await vi.waitFor(() => expect(s.element).toHaveBeenCalled());
+    expect(s.row.videoPlayUrl).toContain("/play/");
+    // A missing element on the first render must not consume the tap.
+    expect(s.media.videoStartId.value).toBe(s.row.msgId);
+    expect(s.row.videoStarting).toBe(true);
+    if (platform === "APP-IOS") {
+      s.media.handleVideoWaiting(s.row.msgId);
+      s.media.handleVideoWaiting(s.row.msgId);
+      expect(s.play).toHaveBeenCalledOnce();
+      s.play.mockClear();
+    }
+    s.media.handleVideoPlaying(s.row.msgId);
+    expect(s.media.videoStartId.value).toBe("");
+    s.media.chatVideoFullscreenSettleTimer = setTimeout(s.play, 300);
+    s.media.handleVideoEnded(s.row.msgId);
+    if (platform === "APP-IOS") s.media.handleVideoWaiting(s.row.msgId);
+    expect(s.media.chatVideoFullscreenSettleTimer).toBe(0);
+    expect(s.pause).toHaveBeenCalledOnce();
+    expect(s.seek).not.toHaveBeenCalled();
+    expect(s.play).not.toHaveBeenCalled();
+    s.media.handleVideoMsgTap(s.row);
+    expect(s.play).toHaveBeenCalledOnce();
+  });
+
+  it("plays a just-sent video before its index or cover is ready and falls back on the same tap", async () => {
+    const s = setup(platform);
+    const path = "/tmp/sent.mp4";
+    Object.assign(s.row, { local: true, videoLocalSource: path, videoPlayUrl: "", videoCoverUrl: "", videoCoverLoading: true });
+    s.media.view.timeline.chatRowIndices.clear();
+    s.media.handleVideoMsgTap(s.row);
+    expect(s.row.videoCoverLoading).toBe(false);
+    await vi.waitFor(() => expect(s.play).toHaveBeenCalledOnce());
+    expect(s.row.videoPlayUrl).toBe(path);
+    expect(s.lookup).not.toHaveBeenCalled();
+    expect(s.address).not.toHaveBeenCalled();
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      s.media.handleVideoError(s.row.msgId);
+      await vi.waitFor(() => expect(s.play).toHaveBeenCalledTimes(2));
+      expect(s.row.videoPlayUrl).toContain(platform === "APP-IOS" ? "?ak=stream" : "/play/");
+      expect(s.row.videoLocalSource).toBe("");
+      s.media.handleVideoPlaying(s.row.msgId);
+      expect(s.row.videoStarting).toBe(false);
+    } finally { log.mockRestore(); }
+  });
+
+  it("starts a mounted source and carries a pending tap across the one source retry", async () => {
+    const s = setup(platform);
+    s.row.videoPlayUrl = "";
+    s.media.handleVideoMsgTap(s.row);
+    await vi.waitFor(() => expect(s.play).toHaveBeenCalledOnce());
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      s.media.handleVideoError(s.row.msgId);
+      await vi.waitFor(() => expect(s.play).toHaveBeenCalledTimes(2));
+      expect(s.address).toHaveBeenCalledTimes(platform === "APP-IOS" ? 1 : 2);
+      if (platform === "APP-IOS") expect(s.row.videoPlayUrl).toContain("?ak=stream");
+      s.media.handleVideoPlaying(s.row.msgId);
+      expect(s.media.videoStartId.value).toBe("");
+    } finally { log.mockRestore(); }
+  });
+
+  it("cancels a pending play if the page hides before the source resolves", async () => {
+    const s = setup(platform);
+    s.row.videoPlayUrl = "";
+    s.media.scheduleChatMediaRefresh = vi.fn();
+    s.media.handleVideoMsgTap(s.row);
+    s.media.pauseChatVideos();
+    await vi.waitFor(() => expect(s.row.videoPlayUrl).toContain("/play/"));
+    expect(s.media.videoStartId.value).toBe("");
+    expect(s.play).not.toHaveBeenCalled();
+  });
+
+  it("keeps the cover until play and resets stale time only for a new player", async () => {
+    const s = setup(platform);
+    s.row.videoCoverUrl = "/local/frame.jpg";
+    s.row.videoPlayUrl = "";
+    s.media.scheduleChatMediaRefresh = vi.fn();
+    await s.media.preloadChatVideoRow(s.row.msgId, s.row.videoUrl);
+    expect(s.row.videoStarting).toBe(true);
+    expect(s.row.videoCoverUrl).toBe("/local/frame.jpg");
+    const key = "chatVideoPlayer-v";
+    expect(s.progress).toHaveBeenLastCalledWith(key, 0, 0);
+    s.media.handleVideoPlaying(s.row.msgId);
+    expect(s.row.videoStarting).toBe(false);
+    s.media.handleVideoTimeUpdate(s.row.msgId, { detail: { currentTime: 2.1, duration: 8 } });
+    s.row.videoCoverUrl = "";
+    s.media.videoCoverAttempts.add(s.row.videoUrl);
+    s.media.refreshVideoCovers = vi.fn();
+    s.media.handleVideoPaused(s.row.msgId);
+    expect(s.media.refreshVideoCovers).not.toHaveBeenCalled();
+    expect(s.row.videoStarting).toBe(false);
+    s.play.mockClear();
+    s.media.handleVideoMsgTap(s.row);
+    expect(s.play).toHaveBeenCalledOnce();
+    expect(s.seek).not.toHaveBeenCalled();
+    s.media.handleVideoPlaying(s.row.msgId);
+    expect(s.progress).toHaveBeenLastCalledWith(key, 2.1, 8);
+    s.row.videoPlayUrl = "";
+    await s.media.preloadChatVideoRow(s.row.msgId, s.row.videoUrl);
+    expect(s.progress).toHaveBeenLastCalledWith(key, 0, 8);
+  });
+
+  it("prepares only covers until a user requests playback", async () => {
+    const s = setup(platform);
+    s.media.refreshVideoCovers = vi.fn();
+    await s.media.preloadChatVideos();
+    expect(s.media.refreshVideoCovers).toHaveBeenCalledOnce();
+    expect(s.address).not.toHaveBeenCalled();
+    expect(s.downloadFile).not.toHaveBeenCalled();
+  });
+});
+
+it("delays cover feedback, keeps metadata on frame failure and discards timed-out frames", async () => {
+  vi.useFakeTimers();
+  const loading = vi.fn();
+  const remove = vi.fn();
+  let finish!: (path: string, seconds: number) => void;
+  const { loadVideoCover } = loadVideoCovers({
+    getImSessionStamp: () => "session", deleteVideoCover: remove,
+    resolveLocalMediaFile: (_url: string, _kind: string, _conv: string, fetch: () => Promise<string>) => fetch(),
+    buildVideoCover: (_source: string, callback: typeof finish) => { finish = callback; },
+  }, "APP-ANDROID");
+  const start = () => loadVideoCover("/local/video", "group", {}, () => true, new Set(), "/local/video", "", 0, loading);
+  try {
+    const quick = start();
+    await vi.advanceTimersByTimeAsync(1999);
+    finish("", 15);
+    expect((await quick).duration).toBe(15);
+    expect(loading).not.toHaveBeenCalled();
+    const stuck = start();
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(loading).toHaveBeenLastCalledWith(true);
+    await vi.advanceTimersByTimeAsync(10000);
+    expect(await stuck).toBeNull();
+    expect(loading).toHaveBeenLastCalledWith(false);
+    finish("/tmp/late.jpg", 15);
+    expect(remove).toHaveBeenCalledWith("/tmp/late.jpg");
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it.each([false, true])("uses a continuous Android stream for high bitrate unless already cached (complete=%s)", async (complete) => {
+  const s = setup("APP-ANDROID", complete);
+  Object.assign(s.row, { videoPlayUrl: "", videoSize: 30664821, videoDuration: 8.76 });
+  s.media.scheduleChatMediaRefresh = vi.fn();
+  s.media.handleVideoMsgTap(s.row);
+  await vi.waitFor(() => expect(s.play).toHaveBeenCalledOnce());
+  expect(s.row.videoPlayUrl).toContain(complete ? "/play/" : "?ak=stream");
+  expect(s.sign).toHaveBeenCalledTimes(complete ? 0 : 1);
+  expect(s.downloadFile).not.toHaveBeenCalled();
+});

@@ -2,7 +2,7 @@ import {
   COMMON_HEADERS,
 } from "@/constants/common.constants";
 import { API_TIMEOUT } from "@/constants/api.constants";
-import { ACCESS_TOKEN, ACCESS_TOKEN_ORIGIN, EXPIRE_DATE } from "../constants/home.constants";
+import { ACCESS_TOKEN, ACCESS_TOKEN_ORIGIN } from "../constants/home.constants";
 import {
   DEFAULT_LANG,
   I18N_LANG_STORAGE_KEY,
@@ -21,6 +21,12 @@ import {
   USER_NO_LOGIN,
 } from "@/constants/codes.constants";
 import { applyBearerAuthorization, bootstrapH5AccessTokenFromUrl } from "@/utils/authSession";
+
+// #ifdef APP
+import { waitForAccessTokenRefresh } from "@/utils/accessTokenRefresh";
+// #endif
+import { getImSessionStamp } from "@/utils/im/imSessionScope";
+import { readStorageString } from "@/utils/readStorageString";
 
 // #ifdef H5 || WEB
 import {
@@ -42,7 +48,16 @@ import { applyXClientTypeHeader } from "@/utils/appWebViewDetect";
 import { getLocalFallback } from "@/constants/i18n.local.constants";
 import { hasAppPrivacyConsent } from "@/utils/appPrivacyConsent";
 // #ifdef APP
-import { captureDiagnosticRoute, recordDiagnosticEvent } from "@/utils/diagnostics/index";
+import {
+  AUTH_TRACE_IM_10401,
+  AUTH_TRACE_IM_10402,
+  AUTH_TRACE_SERVER_4010,
+  AUTH_TRACE_SERVER_4011,
+  authTraceFields,
+  captureDiagnosticRoute,
+  recordDiagnosticEvent,
+  trackAuthLifecycle,
+} from "@/utils/diagnostics/index";
 // #endif
 import { localText } from "@/utils/i18nLocalText";
 // #ifdef APP-ANDROID || APP-IOS || APP-HARMONY
@@ -70,6 +85,17 @@ function showRequestErrorToast(message: string): void {
 
 // 微信小程序：request
 // 参数/返回值均用 any：Android 运行时对象字面量与响应体均为 UTSJSONObject，禁止 interface 强转
+// #ifdef APP
+async function dispatchAfterAccessTokenRefresh(options: any, waiting: Promise<void>, baseUrl: string): Promise<any> {
+  const session = getImSessionStamp();
+  await waiting;
+  if (session != getImSessionStamp() || baseUrl != getApiBaseUrl()) {
+    return { code: USER_NO_LOGIN } as UTSJSONObject;
+  }
+  return await dispatchRequest(options);
+}
+// #endif
+
 export default function request(options: any): Promise<any> {
   // Android 未同意时不发送业务请求，包括持有旧登录 token 的升级用户。
   if (!hasAppPrivacyConsent()) {
@@ -77,6 +103,21 @@ export default function request(options: any): Promise<any> {
       reject(new Error(localText("Mobile.Auth.privacyConsentRequired")));
     });
   }
+  // #ifdef APP
+  const opts = options as UTSJSONObject;
+  const baseUrl = `${opts["baseUrl"] ?? getApiBaseUrl()}`;
+  const path = `${opts["url"] ?? ""}`;
+  if (opts["skipAuth"] != true && opts["suppressAuthRedirect"] != true &&
+      !path.startsWith("/api/user/logout") && !path.startsWith("/api/i18n/") &&
+      path != "/api/tenant/config" && path != "/api/notify/event/collect/batch") {
+    const waiting = waitForAccessTokenRefresh(baseUrl);
+    if (waiting != null) return dispatchAfterAccessTokenRefresh(options, waiting, baseUrl);
+  }
+  // #endif
+  return dispatchRequest(options);
+}
+
+function dispatchRequest(options: any, replayed: boolean = false): Promise<any> {
   // Android: 调用方传入的对象字面量运行时为 UTSJSONObject，禁止 options.xxx interface 属性访问
   // （Kotlin 会生成 RequestOptions.getData() 等虚调用，UTSJSONObject 未实现该接口 → IncompatibleClassChangeError）
   const opts = options as UTSJSONObject;
@@ -89,6 +130,7 @@ export default function request(options: any): Promise<any> {
   // #ifdef APP
   const diagnosticRequestRoute = captureDiagnosticRoute();
   // #endif
+  const requestSession = getImSessionStamp();
   const dataVal = opts["data"];
   // Android: uni.request 的 data 只能是 UTSJSONObject 或 string。
   // 自定义 class（如 SquarePublishedListParams）在小程序可直接序列化，Android 会发畸形 body 导致接口报错。
@@ -127,11 +169,11 @@ export default function request(options: any): Promise<any> {
   // #ifdef H5 || WEB
   bootstrapH5AccessTokenFromUrl();
   // #endif
-  const accessToken = uni.getStorageSync(ACCESS_TOKEN);
-  const accessTokenOriginRaw = uni.getStorageSync(ACCESS_TOKEN_ORIGIN);
-  const accessTokenOrigin = accessTokenOriginRaw != null ? `${accessTokenOriginRaw}` : "";
+  const accessToken = readStorageString(ACCESS_TOKEN);
+  const accessTokenOrigin = readStorageString(ACCESS_TOKEN_ORIGIN);
   // 兼容升级前没有 origin 标记的旧 Token；新登录均会写入该标记。
   const tokenMatchesOrigin = accessTokenOrigin.length == 0 || accessTokenOrigin == baseUrl;
+  const hadAccessToken = accessToken.length > 0;
   const _rawLang = uni.getStorageSync(I18N_LANG_STORAGE_KEY);
   let currentLang = (_rawLang != null ? _rawLang : DEFAULT_LANG) as string;
   currentLang = (currentLang != null ? currentLang : DEFAULT_LANG).toLowerCase();
@@ -155,7 +197,7 @@ export default function request(options: any): Promise<any> {
   applyXClientTypeHeader(header);
   // App / 小程序 / H5 开发 / App 内嵌 H5 → Bearer；浏览器 H5 生产仍走 Cookie ticket
   if (!skipAuth && tokenMatchesOrigin) {
-    applyBearerAuthorization(header, accessToken != null ? `${accessToken}` : null);
+    applyBearerAuthorization(header, accessToken);
   }
 
   // uEnvProd
@@ -268,6 +310,24 @@ export default function request(options: any): Promise<any> {
         const errorMessage = msgVal != null ? `${msgVal}` : "";
         // UTS→Kotlin: `===` 引用相等，业务码比较一律 `==`。
 
+        const authFailure = code == USER_NO_LOGIN || code == IM_TOKEN_INVALID ||
+          code == REDIRECT_LOGIN || code == IM_AUTH_REDIRECT;
+        if (authFailure && !skipAuth && hadAccessToken && opts["suppressAuthRedirect"] != true) {
+          if (requestSession != getImSessionStamp() || (baseUrlRaw == null && baseUrl != getApiBaseUrl())) {
+            resolve(resolvedResponseData);
+            return;
+          }
+          if (readStorageString(ACCESS_TOKEN) != accessToken) {
+            if (!replayed && tokenMatchesOrigin && !isVox && method == "GET" &&
+                (code == USER_NO_LOGIN || code == IM_TOKEN_INVALID)) {
+              void dispatchRequest(options, true).then(resolve, reject);
+            } else {
+              resolve(resolvedResponseData);
+            }
+            return;
+          }
+        }
+
         // 登录跳转豁免接口：batch 事件上报、多语言列表、租户配置信息。
         // 后两者是登录页挂载即调的游客接口，若参与踢登录页会在登录页自身形成
         // 「挂载→请求返回鉴权码→踢登录页→再挂载」的重定向循环；调用方按非成功码自行处理即可。
@@ -297,6 +357,12 @@ export default function request(options: any): Promise<any> {
         } else if ((code == USER_NO_LOGIN || code == IM_TOKEN_INVALID) && !isVoxUrl) {
           // #ifdef APP
           recordDiagnosticEvent(code == IM_TOKEN_INVALID ? "auth_request_im_10401" : "auth_request_4010", res.statusCode, diagnosticRequestRoute);
+          // 记录触发掉登录的具体接口（已脱敏：只保留路径，数字段换成 :id）。
+          trackAuthLifecycle(
+            code == IM_TOKEN_INVALID ? AUTH_TRACE_IM_10401 : AUTH_TRACE_SERVER_4010,
+            res.statusCode,
+            authTraceFields(hadAccessToken, url),
+          );
           // #endif
           // 用户未登录（4010）或 IM 网关判 token 无效/过期（IM_10401，HTTP 401），跳转到登录页。
           // ★IM_10401 与 4010 同语义：重新登录是唯一解。聊天页初始化链全是 IM 接口
@@ -306,8 +372,7 @@ export default function request(options: any): Promise<any> {
           // 仅在本地确实存有登录态时才清缓存：游客冷启动时多个接口都会返回 4010，
           // 无条件 clearStorage 会把 i18n 文案与租户配置缓存一并清掉，登录页文案/站点名
           // 先落默认值再被接口刷新，直观表现就是闪烁。
-          const hadToken = accessToken != null && `${accessToken}`.length > 0;
-          if (hadToken) {
+          if (hadAccessToken) {
             // #ifdef APP-ANDROID || APP-IOS || APP-HARMONY
             // 解绑推送并清通知。不 await：失败或未完成都不拦住下面的清态和跳登录页。
             runAuthKickSideEffect();
@@ -318,19 +383,24 @@ export default function request(options: any): Promise<any> {
           // 并发/连续多个接口返回 4010 时，跳转由 redirectToLoginOnce 去重，
           // 已在登录页则完全不再 reLaunch，避免登录页被反复重建。
           // #ifdef H5 || WEB || APP
-          redirectToLoginOnce(LOGIN_PAGE_PATH, authReturnUrl);
+          redirectToLoginOnce(LOGIN_PAGE_PATH, authReturnUrl, "api");
           // #endif
           // #ifdef MP-WEIXIN
-          redirectToLoginOnce(LOGIN_WEIXIN_PAGE_PATH);
+          redirectToLoginOnce(LOGIN_WEIXIN_PAGE_PATH, "", "api");
           // #endif
           resolve(resolvedResponseData);
         } else if (code == REDIRECT_LOGIN || code == IM_AUTH_REDIRECT) {
           // #ifdef APP
           recordDiagnosticEvent(code == IM_AUTH_REDIRECT ? "auth_request_im_10402" : "auth_request_4011", res.statusCode, diagnosticRequestRoute);
+          trackAuthLifecycle(
+            code == IM_AUTH_REDIRECT ? AUTH_TRACE_IM_10402 : AUTH_TRACE_SERVER_4011,
+            res.statusCode,
+            authTraceFields(hadAccessToken, url),
+          );
           // #endif
           // 重定向到登录页（4011 或 IM 网关 IM_10402：平台要求跳 message 指定地址登录）
           // 与 4010 分支同理：本地没有登录态时不清缓存（否则会连带清掉 i18n/租户配置缓存）
-          if (accessToken != null && `${accessToken}`.length > 0) {
+          if (hadAccessToken) {
             // #ifdef APP-ANDROID || APP-IOS || APP-HARMONY
             // 同 4010：只发起解绑，不根据结果决定是否跳登录页。
             runAuthKickSideEffect();
@@ -352,7 +422,7 @@ export default function request(options: any): Promise<any> {
                 "/login",
                 LOGIN_PAGE_PATH,
               );
-              redirectToLoginOnce(redirectUrl, authReturnUrl);
+              redirectToLoginOnce(redirectUrl, authReturnUrl, "api");
             }
             // #endif
 
@@ -368,12 +438,16 @@ export default function request(options: any): Promise<any> {
                     encodeURIComponent(
                       "/subpackages/pages/webview/webview?url=" + otherQueryStr,
                     ),
+                  "",
+                  "api",
                 );
               } else {
                 redirectToLoginOnce(
                   LOGIN_WEIXIN_PAGE_PATH +
                     "?redirect=" +
                     encodeURIComponent(currentUrl),
+                  "",
+                  "api",
                 );
               }
             }
@@ -381,7 +455,7 @@ export default function request(options: any): Promise<any> {
           } else {
             // #ifdef H5 || WEB
             if (canRequestNativeLogin()) {
-              redirectToLoginOnce(LOGIN_PAGE_PATH);
+              redirectToLoginOnce(LOGIN_PAGE_PATH, "", "api");
             } else {
               window.location.href = errorMessage;
             }
@@ -392,7 +466,7 @@ export default function request(options: any): Promise<any> {
             // #ifdef APP
             // APP 端无法也无需跳 H5 登录 URL：登录态已在上方清理，
             // 这里必须回到原生登录页，否则用户停留在已清态的页面上（无任何跳转）。
-            redirectToLoginOnce(LOGIN_PAGE_PATH, authReturnUrl);
+            redirectToLoginOnce(LOGIN_PAGE_PATH, authReturnUrl, "api");
             // #endif
           }
           if (!resolvedEarly) {

@@ -52,19 +52,38 @@ it("allows one locked retry and releases the guard after a final failure", () =>
   expect(navigation.begin("conversation")).toBeGreaterThan(0);
 });
 
-it("drops a stale contact response and cancels a deferred retry when the source page is left", () => {
+it("correlates a single tap through retry and success without logging its target", () => {
+  const { navigation, attempts } = fixture();
+  navigation.open(navigation.beginTraced("conversation", "1-2-3"), "/pages/message/chat?convId=private");
+  attempts[0].fail("router locked: private");
+  vi.advanceTimersByTime(80);
+  navigation.cancel(); // The source hides before navigateTo acknowledges success.
+  attempts[1].success();
+  const measurements = record.mock.calls.map((call) => call[2]);
+  expect(measurements.map((value) => value.match(/stage=([a-z_]+)/)?.[1])).toEqual(["requested", "retry", "opened"]);
+  expect(measurements.every((value) => value.includes("interaction=1-2-3"))).toBe(true);
+  expect(measurements.join(" ")).not.toContain("private");
+});
+
+it("records inactive, duplicate, cancelled and failed navigation using their own trace IDs", () => {
   const { navigation, attempts, setVisible } = fixture();
-  const contact = navigation.begin("contact");
   setVisible(false);
-  navigation.cancel();
+  expect(navigation.beginTraced("conversation", "1-2-1")).toBe(0);
   setVisible(true);
-  const current = navigation.begin("space");
-  navigation.open(contact, "stale");
-  navigation.open(current, "current");
-  expect(attempts.map((attempt) => attempt.url)).toEqual(["current"]);
+  navigation.open(navigation.beginTraced("conversation", "1-2-2"), "/pages/message/chat");
+  expect(navigation.beginTraced("conversation", "1-2-3")).toBe(0);
   attempts[0].fail("router locked");
-  setVisible(false);
   navigation.cancel();
-  vi.runAllTimers();
+  vi.advanceTimersByTime(80);
   expect(attempts).toHaveLength(1);
+  navigation.open(navigation.beginTraced("conversation", "1-2-4"), "/pages/message/chat");
+  navigation.cancel();
+  attempts[1].fail("navigation interrupted");
+  const measurements = record.mock.calls.map((call) => call[2]);
+  expect(measurements).toEqual(expect.arrayContaining([
+    expect.stringContaining("interaction=1-2-1 reason=source_inactive"),
+    expect.stringContaining("interaction=1-2-3 reason=navigation_pending"),
+    expect.stringMatching(/stage=cancelled .*interaction=1-2-2 reason=retry_cancelled/),
+    expect.stringMatching(/stage=failed .*interaction=1-2-4 reason=navigate_failed/),
+  ]));
 });

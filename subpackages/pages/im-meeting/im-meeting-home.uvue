@@ -10,42 +10,170 @@
     回页补拉改由本页 onShow 广播 IM_MEETING_CHANGED_EVENT 驱动（pane 里已订阅）。
   -->
   <view class="mh-page">
-    <safety-zone />
+    <custom-nav-bar :title="t('Mobile.Meeting.tab')" hasSafetyZone showBack @back="handleBack" />
 
-    <view class="mh-header">
-      <view class="mh-header__btn" hover-class="mh-header__btn--active" @click="handleBack">
-        <back-chevron :size="20" color="#141416" />
-      </view>
-      <view class="mh-header__title-wrap">
-        <text class="mh-header__title">{{ t("Mobile.Meeting.tab") }}</text>
-      </view>
-      <view class="mh-header__btn mh-header__btn--ghost" />
-    </view>
-
-    <meeting-pane :active="true" />
+    <meeting-pane :active="true" @record="openVoicePanel" />
     <meeting-active-banner />
     <!-- 前台会议邀请条：每个可能位于栈顶的页面都要各挂一个，否则在本页收到邀请时
          只有状态被写入、没有任何 UI（tab-shell / chat 的实例被本页盖住）。 -->
     <meeting-invite-banner />
+
+    <!-- 录音：整屏复用消息页的语音速记面板。独立页没有右滑抽屉，standalone 关闭面板内拖动；
+         关闭只收起本层，录音引擎继续采集（与消息页收起录音层一致）。
+         打开/关闭像页面跳转一样滑动：挂载时先停在屏外右侧，下一拍才滑入；
+         关闭先滑出，动画结束再卸载（voicePanelHideTimer）。
+         iOS 系统侧滑不走 onBackPress，会把整页弹回发现页：面板开着时关掉页面侧滑，
+         左缘右滑由本页接管关闭（handleVoiceSwipe*）；关闭后恢复侧滑，才能正常退出会议页。 -->
+    <view
+      v-if="voicePanelVisible"
+      class="mh-voice"
+      :style="voicePanelStyle"
+      @touchstart="handleVoiceSwipeStart"
+      @touchmove="handleVoiceSwipeMove"
+      @touchend="handleVoiceSwipeEnd"
+      @touchcancel="handleVoiceSwipeEnd"
+    >
+      <voice-record-panel standalone @close="closeVoicePanel" @recording-change="onVoiceRecordingChange" />
+    </view>
   </view>
 </template>
 
 <script setup lang="uts">
-  import { onShow } from "@dcloudio/uni-app";
+  import { computed, nextTick, ref } from "vue";
+  import { onBackPress, onShow, onUnload } from "@dcloudio/uni-app";
   import eventBus from "@/utils/eventBus";
   import { emptyI18nParams, t as translateFn } from "@/utils/i18n";
   import { IM_MEETING_CHANGED_EVENT } from "@/servers/imMeeting";
+  import { partnerVoiceOpen, setPartnerVoiceRecording } from "@/utils/voice-note/partnerVoiceDrawer.uts";
+  import {
+    setPageSwipeBackLocked,
+    voiceSwipeBegin,
+    voiceSwipeCloseIntent,
+    voiceSwipeEnd,
+  } from "./voicePanelSwipe.uts";
   import MeetingPane from "@/pages/message/components/meeting-pane.uvue";
+  import VoiceRecordPanel from "@/pages/message/components/voice-record-panel/voice-record-panel.uvue";
   import MeetingActiveBanner from "@/components/meeting-active-banner/meeting-active-banner.uvue";
   import MeetingInviteBanner from "@/components/meeting-invite-banner/meeting-invite-banner.uvue";
 
+  import { setCurrentPageNavigationBarTitle } from "@/utils/system";
   const t = (key: string): string => translateFn(key, emptyI18nParams(), "");
+
+  /** 录音面板是否覆盖在本页上。面板计时/波形依赖全局打开态（消息页右滑抽屉同源）。 */
+  const voicePanelVisible = ref<boolean>(false);
+  /** 录音层滑入态：false=停在屏外右侧，true=覆盖整屏。挂载后下一拍才翻开，过渡才会跑。 */
+  const voicePanelIn = ref<boolean>(false);
+  /** 滑出动画结束后再卸载面板；期间重复点开要取消这笔卸载。 */
+  let voicePanelHideTimer = 0;
+  /** 与消息页录音层松手吸附同一档手感（partnerVoiceDrawer 整屏约 320ms）。 */
+  const VOICE_PANEL_SLIDE_MS = 320;
+  /** 位移和过渡写进同一段 :style（鸿蒙要求时长与 timing function 一次写全）。 */
+  const voicePanelStyle = computed((): string => {
+    return "transform: translateX(" + (voicePanelIn.value ? "0px" : "100%") + ");"
+      + " transition-property: transform;"
+      + " transition-duration: " + VOICE_PANEL_SLIDE_MS + "ms;"
+      + " transition-timing-function: cubic-bezier(0.22, 0.61, 0.36, 1);";
+  });
+
+  /** iOS 系统侧滑不走 onBackPress，面板开着时会直接把会议页弹回发现页。
+   *  面板可见期间关掉页面侧滑（setPageSwipeBackLocked），左缘右滑改由本页接管
+   *  关闭（handleVoiceSwipe*）；关闭后恢复侧滑，才能正常退出会议页。 */
+  function openVoicePanel(): void {
+    if (voicePanelHideTimer != 0) {
+      // 滑出途中再次点开：取消这笔卸载，从当前位置滑回来。
+      clearTimeout(voicePanelHideTimer);
+      voicePanelHideTimer = 0;
+    }
+    if (voicePanelVisible.value) {
+      voicePanelIn.value = true;
+      partnerVoiceOpen.value = true;
+      setPageSwipeBackLocked(true);
+      return;
+    }
+    voicePanelVisible.value = true;
+    partnerVoiceOpen.value = true;
+    setPageSwipeBackLocked(true);
+    // 先以屏外位移挂载，下一拍再滑入：两拍分开，transform 才有过渡可跑。
+    // 回调里确认还开着：极快连点时这里可能已在关闭流程，不能再把滑入态翻开。
+    nextTick((): void => {
+      if (voicePanelVisible.value) {
+        voicePanelIn.value = true;
+      }
+    });
+  }
+
+  function closeVoicePanel(): void {
+    if (!voicePanelVisible.value) {
+      return;
+    }
+    // 只收起面板：录音引擎继续，切回消息页的录音入口/历史仍能看到本次录音。
+    partnerVoiceOpen.value = false;
+    // 恢复页面侧滑，关闭面板后侧滑才能正常退出会议页。
+    setPageSwipeBackLocked(false);
+    if (!voicePanelIn.value) {
+      // 尚未滑入（快速连点）或已在滑出：直接卸载。
+      voicePanelVisible.value = false;
+      return;
+    }
+    voicePanelIn.value = false;
+    if (voicePanelHideTimer != 0) {
+      clearTimeout(voicePanelHideTimer);
+    }
+    voicePanelHideTimer = setTimeout((): void => {
+      voicePanelHideTimer = 0;
+      if (!voicePanelIn.value) {
+        voicePanelVisible.value = false;
+      }
+    }, VOICE_PANEL_SLIDE_MS + 16);
+  }
+
+  /** 左缘右滑关闭面板：手势判定在 ./voicePanelSwipe.uts，这里只接宿主页状态。 */
+  function handleVoiceSwipeStart(eventValue: Any): void {
+    // 只在面板滑入完成后接管：滑入途中不给关闭路径，避免走到直接卸载分支。
+    voiceSwipeBegin(eventValue, voicePanelVisible.value && voicePanelIn.value);
+  }
+
+  function handleVoiceSwipeMove(eventValue: Any): void {
+    if (voiceSwipeCloseIntent(eventValue)) {
+      closeVoicePanel();
+    }
+  }
+
+  function handleVoiceSwipeEnd(_eventValue: Any): void {
+    voiceSwipeEnd();
+  }
+
+  function onVoiceRecordingChange(recording: boolean): void {
+    // 与消息页共用全局录音态（页头麦克风已移除，仍供录音面板与其它入口判断）。
+    setPartnerVoiceRecording(recording);
+  }
+
+  // Android / 鸿蒙返回键：录音层开着时先收起录音层，不要直接退出会议页。
+  onBackPress((options: OnBackPressOptions): boolean => {
+    if (options.from == "navigateBack") {
+      return false;
+    }
+    if (voicePanelVisible.value) {
+      closeVoicePanel();
+      return true;
+    }
+    return false;
+  });
+
+  onUnload(() => {
+    if (voicePanelHideTimer != 0) {
+      clearTimeout(voicePanelHideTimer);
+      voicePanelHideTimer = 0;
+    }
+    closeVoicePanel();
+  });
 
   /** 回页补拉：子页（发起/加入/预约/会议信息）保存后广播过一次，但那次请求可能赶在
    *  服务端写入对读可见之前，回包是旧数据；这里再补一发，pane 内静默重拉（不闪列表）。
    *  首次进入 onShow 也会发一次，pane 的 onMounted 已在拉，5s 内不重复请求由 pane 侧
    *  mergeHead/isSameHead 去重兜底。 */
   onShow(() => {
+    setCurrentPageNavigationBarTitle();
     eventBus.emit(IM_MEETING_CHANGED_EVENT, {});
   });
 
@@ -57,46 +185,20 @@
 <style lang="scss" scoped>
   .mh-page {
     flex: 1;
-    background-color: #f5f6f8;
+    background-color: $nuwax-page-bg;
   }
 
-  .mh-header {
-    height: 48px;
-    padding: 0 8px;
+  /* 录音层：整屏盖住会议页（含顶部返回），返回键由 voice-record-panel 自带导航处理 */
+  .mh-voice {
+    position: fixed;
+    top: 0;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 2000;
+    background-color: #ffffff;
     display: flex;
-    flex-direction: row;
-    align-items: center;
+    flex-direction: column;
   }
 
-  .mh-header__btn {
-    width: 40px;
-    height: 40px;
-    display: flex;
-    flex-direction: row;
-    align-items: center;
-    justify-content: center;
-  }
-
-  .mh-header__btn--active {
-    opacity: 0.6;
-  }
-
-  .mh-header__btn--ghost {
-    opacity: 0;
-  }
-
-  .mh-header__title-wrap {
-    flex: 1;
-    display: flex;
-    flex-direction: row;
-    align-items: center;
-    justify-content: center;
-  }
-
-  .mh-header__title {
-    font-size: 17px;
-    line-height: 24px;
-    font-weight: 600;
-    color: #141416;
-  }
 </style>

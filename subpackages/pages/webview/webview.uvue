@@ -53,13 +53,17 @@
   import { removeQueryCompat, isHttpUrl } from "@/utils/common";
   // #ifdef APP
   import { getApiBaseUrl } from "@/constants/config";
+  import { ACCESS_TOKEN_REFRESHED } from "@/utils/accessTokenRefresh";
+  import { buildWebViewAccessTokenUpdate } from "@/utils/webViewAccessToken";
+  import { getImSessionStamp } from "@/utils/im/imSessionScope";
+  import eventBus from "@/utils/eventBus";
   // #endif
   import { apiUserTicketCreate } from "@/servers/agentDev";
   // #ifdef APP || MP-WEIXIN
   import { ACCESS_TOKEN } from "@/constants/home.constants";
   // #endif
   import { SUCCESS_CODE } from "@/constants/codes.constants";
-  import { onLoad, onUnload, onBackPress, onShareAppMessage, onAddToFavorites } from "@dcloudio/uni-app";
+  import { onLoad, onShow, onUnload, onBackPress, onShareAppMessage, onAddToFavorites } from "@dcloudio/uni-app";
   import { isRepoLibraryPath } from "@/utils/repoLibraryLink";
   import { prepareRepoPageShare } from "./repoPageShare";
   import { filePreviewPath, prepareFilePageShare } from "./filePageShare";
@@ -81,6 +85,8 @@
     clearAndroidWebViewHistory,
     primeAppWebViewAccessToken,
   } from "@/subpackages/utils/appWebViewHistory";
+  // 内嵌 H5 原生支付：协议与原生拉起逻辑在 ./appWebViewPay.uts，本页只提供宿主信息
+  import { AppWebViewPayBridge, AppWebViewPayHost } from "./appWebViewPay";
   // #endif
   // #ifdef APP-IOS
   import {
@@ -120,6 +126,7 @@
   let repoDocBootstrap = false;
   let repoDocTarget = "";
   let repoDocOrigin = "";
+  let repoAccessSession = "";
   let repoDocTimer: number = 0;
   let repoDocAttempts = 0;
   // #endif
@@ -131,6 +138,18 @@
 
   /** 与模板 web-view id 一致，供原生后退栈查询。 */
   const WEBVIEW_ELEMENT_ID = "webview";
+
+  // #ifdef APP
+  // 内嵌 H5 原生支付桥：本页只提供 web-view id / 页面实例 / 当前地址，
+  // native-pay 协议与微信小程序、支付宝的原生拉起逻辑统一收在 ./appWebViewPay.uts。
+  const appWebViewPayHost = new AppWebViewPayHost();
+  appWebViewPayHost.elementId = WEBVIEW_ELEMENT_ID;
+  appWebViewPayHost.instance = instance != null ? instance.proxy : null;
+  appWebViewPayHost.pageUrl = (): string => {
+    return embeddedPageUrl.value.length > 0 ? embeddedPageUrl.value : url.value;
+  };
+  const appWebViewPayBridge = new AppWebViewPayBridge(appWebViewPayHost);
+  // #endif
 
   const displayPageTitle = computed((): string => {
     if (embeddedTitle.value.length > 0) {
@@ -600,6 +619,17 @@
     return `${tokenRaw}`.trim();
   };
 
+  const syncRepoAccessToken = (_event: any): void => {
+    if (repoDocBootstrap || repoAccessSession != getImSessionStamp() || !isRepoLibraryPath(url.value)) return;
+    const script = buildWebViewAccessTokenUpdate();
+    if (script.length == 0) return;
+    try {
+      const ctx = uni.createWebviewContext(WEBVIEW_ELEMENT_ID, instance != null ? instance.proxy : null);
+      ctx?.evalJS(script);
+    } catch (_error) {}
+  };
+  eventBus.on(ACCESS_TOKEN_REFRESHED, syncRepoAccessToken);
+
   const stopRepoDocTimer = (): void => {
     if (repoDocTimer != 0) {
       clearInterval(repoDocTimer);
@@ -766,6 +796,7 @@
       repoDocBootstrap = false;
       clearAndroidWebViewHistory(WEBVIEW_ELEMENT_ID);
     }
+    if (isRepoLibraryPath(loadedSrc)) syncRepoAccessToken({});
     // #endif
     if (loadedSrc.length > 0) {
       rememberEmbeddedPage(loadedSrc);
@@ -793,6 +824,7 @@
     // #endif
   };
 
+
   /**
    * WebView 消息处理
    *
@@ -808,6 +840,12 @@
    * 3. 如果没有，检查网页端代码是否正确调用 wx.miniProgram.postMessage
    */
   const handleWebviewMessage = (e: UniWebViewMessageEvent): void => {
+    // #ifdef APP
+    // 内嵌 H5 原生支付桥先消费（native-pay / result-ack / result-sync），其余消息照旧处理。
+    if (appWebViewPayBridge.handleMessage(e.detail.data)) {
+      return;
+    }
+    // #endif
     // #ifdef APP-IOS
     // 标题桥消息先消费掉，避免落进下面「取最后一条 html」的逻辑
     if (consumeWebViewTitleMessage(e.detail.data)) {
@@ -1071,6 +1109,7 @@
     // 资料库不走 PageApp 的 _ticket。各端在资料库脚本执行前写入本地 token。
     if (isRepoLibraryPath(currentUrl)) {
       // #ifdef APP
+      repoAccessSession = getImSessionStamp();
       if (startRepoDocumentStart(currentUrl)) {
         return;
       }
@@ -1139,6 +1178,14 @@
     // #endif
   });
 
+  // 从微信 / 支付宝收银台切回 App：核对本页发起的支付订单，结果回传内嵌 H5。
+  // 用户可能只是取消支付，也会走这里解锁；没有活跃订单时 check 会立即返回。
+  onShow(() => {
+    // #ifdef APP
+    appWebViewPayBridge.checkOnResume().catch((): void => {});
+    // #endif
+  });
+
   // 导航栏返回不走 onBackPress。系统返回键、Android/鸿蒙侧滑走这里。
   // uni.navigateBack 会再次进入本回调，from 为 navigateBack 时必须放行，否则离页被取消。
   // #ifdef APP
@@ -1156,6 +1203,7 @@
 
   onUnload(() => {
     // #ifdef APP
+    eventBus.off(ACCESS_TOKEN_REFRESHED, syncRepoAccessToken);
     stopRepoDocTimer();
     // #endif
     // #ifdef APP-IOS

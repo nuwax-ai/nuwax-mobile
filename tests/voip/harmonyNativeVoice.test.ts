@@ -4,13 +4,15 @@ import vm from 'node:vm';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const kits = vi.hoisted(() => ({
-  bridge: { current: { callId: 'voice-call' }, traceIncoming: vi.fn(), mediaEvent: vi.fn() },
+  bridge: { current: { callId: 'voice-call' }, nativeVoiceCallId: 'voice-call', microphone: true, mediaEvent: vi.fn() },
   createCapturer: vi.fn(),
   createRenderer: vi.fn(),
   startBackground: vi.fn(),
   stopBackground: vi.fn(),
   makeWantAgent: vi.fn(async (_info: unknown) => ({})),
   makeId: vi.fn(),
+  rtcStatus: vi.fn(),
+  rtcMute: vi.fn(),
 }));
 vi.mock('@kit.AbilityKit', () => ({ wantAgent: {
   getWantAgent: kits.makeWantAgent,
@@ -36,7 +38,7 @@ vi.mock('@kit.BackgroundTasksKit', () => ({ backgroundTaskManager: {
 vi.mock('@uni_modules/nuwax-voip', () => ({ VoipBridge: kits.bridge }));
 vi.mock('@uni_modules/nuwax-livekit', () =>
   import('../../uni_modules/nuwax-livekit/utssdk/app-harmony/EntryVoipBackgroundTask.ets'));
-vi.mock('libnuwax_harmony_rtc.so', () => ({ default: { start: () => 1, stop: vi.fn(), mute: vi.fn(), status: () => 0 } }));
+vi.mock('libnuwax_harmony_rtc.so', () => ({ default: { start: () => 1, stop: vi.fn(), mute: kits.rtcMute, status: kits.rtcStatus } }));
 
 import { HarmonyNativeVoice } from '../../scripts/voip-native/harmony-voice-qa/HarmonyNativeVoice.ets';
 import { EntryVoipBackgroundTask } from '../../uni_modules/nuwax-livekit/utssdk/app-harmony/EntryVoipBackgroundTask.ets';
@@ -79,19 +81,103 @@ function deferred<T>() {
 }
 
 const context = { abilityInfo: { bundleName: 'com.nuwax.fixture', moduleName: 'entry' } } as Parameters<typeof HarmonyNativeVoice.start>[0];
-const startCall = () => HarmonyNativeVoice.start(context, 'voice-call', 'wss://rtc.example.test', 'fixture', true);
+const startCall = () => HarmonyNativeVoice.start(context, 'voice-call', 'wss://rtc.example.test', 'fixture');
 const capturer = audioResource(), renderer = audioResource();
 
 beforeEach(() => {
   vi.clearAllMocks();
+  kits.bridge.current = { callId: 'voice-call' };
+  kits.bridge.nativeVoiceCallId = 'voice-call';
+  kits.bridge.microphone = true;
   kits.makeId.mockReset().mockReturnValue('491a4fb1-fdde-4d52-bb37-767044110e00');
   kits.createCapturer.mockReset().mockResolvedValue(capturer);
   kits.createRenderer.mockReset().mockResolvedValue(renderer);
   kits.startBackground.mockReset().mockResolvedValue(undefined);
   kits.stopBackground.mockReset().mockResolvedValue(undefined);
+  kits.rtcStatus.mockReset().mockReturnValue(0);
 });
 
 describe('Harmony native voice hangup', () => {
+  it('applies a mute requested while native audio is starting and reports media changes', async () => {
+    const backgroundTask = deferred<void>();
+    kits.startBackground.mockReturnValueOnce(backgroundTask.promise);
+    const opening = startCall();
+    try {
+      await vi.waitFor(() => expect(kits.startBackground).toHaveBeenCalledOnce());
+      kits.bridge.microphone = false;
+      backgroundTask.resolve();
+      await opening;
+      expect(kits.rtcMute).toHaveBeenCalledExactlyOnceWith(1, true);
+
+      HarmonyNativeVoice.mute(false);
+      expect(kits.rtcMute).toHaveBeenLastCalledWith(1, false);
+      expect(kits.bridge.mediaEvent.mock.calls.map(([raw]) => JSON.parse(raw))).toEqual([
+        { type: 'microphone', callId: 'voice-call', enabled: false },
+        { type: 'microphone', callId: 'voice-call', enabled: true },
+      ]);
+    } finally {
+      await HarmonyNativeVoice.stop();
+    }
+  });
+
+  it('fails startup when the background VoIP task is denied', async () => {
+    const acquire = vi.spyOn(EntryVoipBackgroundTask, 'acquire').mockResolvedValueOnce(false);
+    try {
+      await expect(startCall()).rejects.toThrow('CALL_NATIVE_AUDIO_BACKGROUND_DENIED');
+      expect(HarmonyNativeVoice.current).toBeNull();
+      expect(kits.createCapturer).not.toHaveBeenCalled();
+    } finally { acquire.mockRestore(); }
+  });
+
+  it('waits for a remote participant even after local audio is sent, then accepts a silent peer', async () => {
+    let remotePresent = false;
+    kits.rtcStatus.mockImplementation((_handle, field) => {
+      if (field === 0) return 1;
+      if (field === 2) return 50; // Local audio frames are not evidence of an answer.
+      if (field === 7) return remotePresent ? 3 : 2;
+      return 0;
+    });
+    await startCall();
+    try {
+      const active = HarmonyNativeVoice.current!;
+      HarmonyNativeVoice.poll(active);
+      expect(kits.bridge.mediaEvent).toHaveBeenCalledWith(JSON.stringify({ type: 'connected', callId: 'voice-call' }));
+      expect(kits.bridge.mediaEvent).not.toHaveBeenCalledWith(JSON.stringify({ type: 'peerMediaReady', callId: 'voice-call' }));
+      remotePresent = true;
+      HarmonyNativeVoice.poll(active);
+      expect(kits.bridge.mediaEvent).toHaveBeenCalledWith(JSON.stringify({ type: 'peerMediaReady', callId: 'voice-call' }));
+      HarmonyNativeVoice.poll(active);
+      expect(kits.bridge.mediaEvent).toHaveBeenCalledTimes(2);
+    } finally {
+      await HarmonyNativeVoice.stop();
+    }
+  });
+
+  it('ends the attempt when the native RTC library lacks remote-presence support', async () => {
+    // Older libraries return the local connection phase for unknown fields.
+    kits.rtcStatus.mockImplementation((_handle, field) => field === 0 || field === 7 ? 1 : 0);
+    await startCall();
+    try {
+      HarmonyNativeVoice.poll(HarmonyNativeVoice.current!);
+      expect(kits.bridge.mediaEvent).toHaveBeenCalledWith(JSON.stringify({ type: 'error', callId: 'voice-call' }));
+      expect(kits.bridge.mediaEvent).not.toHaveBeenCalledWith(JSON.stringify({ type: 'peerMediaReady', callId: 'voice-call' }));
+    } finally {
+      await HarmonyNativeVoice.stop();
+    }
+  });
+
+  it('keeps the background task when duplicate starts race for one call', async () => {
+    await Promise.all([startCall(), startCall()]);
+    try {
+      expect(kits.startBackground).toHaveBeenCalledOnce();
+      expect(kits.createCapturer).toHaveBeenCalledOnce();
+      expect(kits.stopBackground).not.toHaveBeenCalled();
+    } finally {
+      await HarmonyNativeVoice.stop();
+    }
+    expect(kits.stopBackground).toHaveBeenCalledExactlyOnceWith(context);
+  });
+
   it('releases the microphone while renderer creation is pending and releases its late result', async () => {
     const creatingRenderer = deferred<typeof renderer>();
     kits.createRenderer.mockReturnValueOnce(creatingRenderer.promise);
@@ -100,8 +186,6 @@ describe('Harmony native voice hangup', () => {
       await vi.waitFor(() => expect(kits.createRenderer).toHaveBeenCalledOnce());
       HarmonyNativeVoice.stop();
       await vi.waitFor(() => expect(capturer.release).toHaveBeenCalledOnce());
-      expect(kits.bridge.traceIncoming).toHaveBeenCalledWith('nativeVoiceResourceReleased resource=capturer', 'voice-call');
-      expect(kits.bridge.traceIncoming).not.toHaveBeenCalledWith('nativeVoiceReleased', 'voice-call');
     } finally {
       const cleanup = HarmonyNativeVoice.cleanup;
       creatingRenderer.resolve(renderer);
@@ -111,44 +195,28 @@ describe('Harmony native voice hangup', () => {
     }
     expect(renderer.start).not.toHaveBeenCalled();
     expect(renderer.release).toHaveBeenCalledOnce();
-    expect(kits.startBackground).not.toHaveBeenCalled();
-    expect(kits.bridge.traceIncoming).toHaveBeenCalledWith('nativeVoiceReleased', 'voice-call');
+    expect(kits.startBackground).toHaveBeenCalledOnce();
   });
 
-  it('confirms each audio resource before it can confirm a pending background task stop', async () => {
+  it('cancels a call while the background task is starting without opening audio', async () => {
     const startingTask = deferred<void>();
     kits.startBackground.mockReturnValueOnce(startingTask.promise);
-    await startCall();
+    const opening = startCall();
     try {
       await vi.waitFor(() => expect(kits.startBackground).toHaveBeenCalledOnce());
-      HarmonyNativeVoice.stop();
-      await vi.waitFor(() => {
-        expect(capturer.release).toHaveBeenCalledOnce();
-        expect(renderer.release).toHaveBeenCalledOnce();
-      });
+      expect(kits.createCapturer).not.toHaveBeenCalled();
+      kits.bridge.nativeVoiceCallId = '';
+      await HarmonyNativeVoice.stop();
       expect(kits.stopBackground).not.toHaveBeenCalled();
-      expect(kits.bridge.traceIncoming).not.toHaveBeenCalledWith('nativeVoiceReleased', 'voice-call');
     } finally {
       startingTask.resolve();
-      HarmonyNativeVoice.stop();
-      await HarmonyNativeVoice.cleanup;
+      await opening;
     }
     expect(kits.stopBackground).toHaveBeenCalledExactlyOnceWith(context);
-    expect(kits.bridge.traceIncoming).toHaveBeenCalledWith('nativeVoiceResourceReleased resource=backgroundTask', 'voice-call');
-    expect(kits.bridge.traceIncoming).toHaveBeenCalledWith('nativeVoiceReleased', 'voice-call');
+    expect(kits.createCapturer).not.toHaveBeenCalled();
   });
 
-  it('reports the failed resource instead of confirming the whole call released', async () => {
-    kits.stopBackground.mockRejectedValueOnce({ code: 801 });
-    await startCall();
-    HarmonyNativeVoice.stop();
-    await HarmonyNativeVoice.cleanup;
-    expect(kits.bridge.traceIncoming).toHaveBeenCalledWith('nativeVoiceResourceReleaseFailed resource=backgroundTask code=801', 'voice-call');
-    expect(kits.bridge.traceIncoming).toHaveBeenCalledWith('nativeVoiceReleaseFailed', 'voice-call');
-    expect(kits.bridge.traceIncoming).not.toHaveBeenCalledWith('nativeVoiceReleased', 'voice-call');
-  });
 });
-
 
 describe('Harmony EntryAbility VOIP task ownership', () => {
   it('keeps the task while a meeting remains after native voice hangs up', async () => {
@@ -160,7 +228,6 @@ describe('Harmony EntryAbility VOIP task ownership', () => {
       HarmonyNativeVoice.stop();
       await HarmonyNativeVoice.cleanup;
       expect(kits.stopBackground).not.toHaveBeenCalled();
-      expect(kits.bridge.traceIncoming).toHaveBeenCalledWith('nativeVoiceReleased', 'voice-call');
     } finally {
       HarmonyNativeVoice.stop();
       await HarmonyNativeVoice.cleanup;
@@ -193,7 +260,6 @@ describe('Harmony EntryAbility VOIP task ownership', () => {
     expect(kits.startBackground).toHaveBeenCalledOnce();
   });
 });
-
 
 it('recognizes only the current background task notification and invalidates it after release', async () => {
   await EntryVoipBackgroundTask.acquire('meeting:42', context, () => true);

@@ -2,8 +2,12 @@
   <!--
     统一选人页（通讯录）。
 
-    能力：搜索（备注 / 昵称 / 账号 / 展示名）· 单选 / 多选 · 人数上限 ·
+    能力：搜索（备注 / 昵称 / 账号 / 展示名 / 拼音）· 单选 / 多选 · 人数上限 ·
     已选回显与取消 · 额外注入联系人（如群成员）· 滚动分块加载。
+
+    ★拼音搜索只在本地池生效（通讯录 + 注入的群成员）：全拼 zhangsan 与首字母
+      zs 都能命中张三，多音字姓氏（单 / 曾 / 解 / 查…）额外认姓氏读音。平台
+      搜索接口只认账号与昵称，补不进来的人自然搜不到，与本改动无关。
 
     ★数据来源与契约见 utils/im/contactPicker.uts：
       · 调用方构造 ContactPickRequest → openContactPicker；
@@ -12,7 +16,7 @@
 
     ★为什么不用 list-view：本项目要同时出 H5 / 微信小程序，list-view 只在
       App 端是真·虚拟化，换端语义不一致；联系人接口一次返回全量（服务端上限
-      500），这里沿用会议列表的「分块渲染」——首帧只画 60 行，触底再 +40，
+      500），这里只挂载当前可见范围与前后缓冲行，
       节点数被钉在可视规模，滚动手感与数据完整性都不受影响。
   -->
   <view class="cp-page">
@@ -54,8 +58,7 @@
       class="cp-list"
       direction="vertical"
       :show-scrollbar="false"
-      lower-threshold="80"
-      @scrolltolower="handleScrollToLower"
+      @scroll="handlePickerScroll"
     >
       <view v-if="listState == 'loading'" class="cp-state">
         <text class="cp-state__text">{{ t("Mobile.Common.loading") }}</text>
@@ -67,6 +70,7 @@
         <text class="cp-state__text">{{ hasKeyword ? t("Mobile.ContactPick.empty") : t("Mobile.ContactPick.noContacts") }}</text>
       </view>
       <view v-else class="cp-rows">
+        <view :style="pickerRange.beforeStyle" />
         <view
           v-for="row in visibleRows"
           :key="row.userId"
@@ -100,11 +104,8 @@
           <view v-if="!isMulti" class="cp-radio" :class="isSelected(row) ? 'cp-radio--on' : ''" />
         </view>
 
-        <!-- 分块渲染：还有未画的行时给一条触底提示（滚动到底自动追加） -->
-        <view v-if="visibleRows.length < displayRows.length" class="cp-more">
-          <text class="cp-more__text">{{ t("Mobile.ContactPick.loadMore") }}</text>
-        </view>
-        <view v-else-if="displayRows.length > 12" class="cp-more">
+        <view :style="pickerRange.afterStyle" />
+        <view v-if="displayRows.length > 12" class="cp-more">
           <text class="cp-more__text">{{ t("Mobile.Common.noMoreData") }}</text>
         </view>
 
@@ -127,6 +128,8 @@
 </template>
 
 <script setup lang="uts">
+  import { defaultAvatarInitial, defaultAvatarToneFill } from "@/utils/im/defaultAvatar.uts";
+  import { useImListWindow } from "@/hooks/useImListWindow";
   import { computed, onUnmounted, ref, watch } from "vue";
   import { onLoad, onReady } from "@dcloudio/uni-app";
   import { SUCCESS_CODE } from "@/constants/codes.constants";
@@ -141,6 +144,7 @@
     emitContactPickResult,
     takeContactPickRequest,
   } from "@/utils/im/contactPicker";
+  import { cnHasHanzi, cnPinyinFull, cnPinyinFullSurname, cnPinyinInitials, cnPinyinInitialsSurname } from "@/utils/cn-pinyin";
   import { getCachedMyInfo } from "@/utils/im/myInfoCache";
   import { imAvatarDisplayUrl, resolveImAvatarDisplay } from "@/utils/imAvatarDisplay";
   import { emptyI18nParams, t as translateFn, toI18nParams } from "@/utils/i18n";
@@ -172,14 +176,13 @@
     isContact: boolean = true;
     /** 行尾小标签（群成员 / 智能体），已翻译，空串不画。 */
     tag: string = "";
+    /** 拼音搜索键（小写、去符号）：全拼串，多字段以 | 分隔；无汉字时为空。 */
+    searchFull: string = "";
+    /** 拼音搜索键：首字母串（zs），多字段以 | 分隔；无汉字时为空。 */
+    searchInitials: string = "";
   }
 
   const AVATAR_SIZE_RPX = 88;
-
-  /** 首屏渲染行数 / 触底追加步长：联系人接口一次返回全量（上限 500），
-   *  分块渲染把节点数钉在可视规模（同 meeting-pane 的渲染闸门思路）。 */
-  const RENDER_INITIAL = 60;
-  const RENDER_STEP = 40;
 
   // ===== 请求参数 =====
   const requestId = ref<string>("");
@@ -210,7 +213,6 @@
   const truncated = ref<boolean>(false);
   /** 远程搜索：idle | loading | done | failed */
   const remoteState = ref<string>("idle");
-  const renderLimit = ref<number>(RENDER_INITIAL);
   let searchTimer = -1;
   let searchSeq = 0;
 
@@ -344,6 +346,47 @@
     return "用户" + entry.userId;
   }
 
+  /**
+   * 预算拼音搜索键（全拼 / 首字母）。
+   * ★建行时算一次、挂在行上，搜索只做 indexOf：通讯录一次可到 500 行，若每次
+   *   输入都现转拼音，键盘连打会把过滤延迟堆到几十毫秒（列表是同步 computed）。
+   * ★多字段（展示名 / 备注 / 昵称 / 账号）用 | 分隔，避免两段拼接产生跨字段的
+   *   伪读音（备注「李」+ 昵称「安」不该被 "lian" 命中）。
+   * ★只在含汉字时生成：纯英文名 / 账号原有 indexOf 已覆盖，不必再存一份小写串。
+   */
+  function buildPinyinSearchKeys(row: PickRow): void {
+    const texts: string[] = [row.displayName, row.remark, row.nickName, row.userName];
+    const seen = new Set<string>();
+    const fulls: string[] = [];
+    const inits: string[] = [];
+    for (let i = 0; i < texts.length; i++) {
+      const text = texts[i];
+      if (text.length == 0 || seen.has(text) || !cnHasHanzi(text)) {
+        continue;
+      }
+      seen.add(text);
+      const full = cnPinyinFull(text);
+      const initials = cnPinyinInitials(text);
+      if (full.length > 0) {
+        fulls.push(full);
+      }
+      if (initials.length > 0) {
+        inits.push(initials);
+      }
+      // 多音字姓氏（单 / 曾 / 解 / 查…）：首字按姓氏读音再补一份，两种读音都能搜到
+      const fullAlt = cnPinyinFullSurname(text);
+      const initialsAlt = cnPinyinInitialsSurname(text);
+      if (fullAlt.length > 0 && fullAlt != full) {
+        fulls.push(fullAlt);
+      }
+      if (initialsAlt.length > 0 && initialsAlt != initials) {
+        inits.push(initialsAlt);
+      }
+    }
+    row.searchFull = fulls.join("|");
+    row.searchInitials = inits.join("|");
+  }
+
   function rowFromEntry(entry: ContactPickEntry): PickRow {
     const row = new PickRow();
     row.userId = entry.userId;
@@ -356,6 +399,7 @@
     row.isAgent = entry.isAgent;
     row.isContact = entry.isContact;
     row.tag = entry.tag;
+    buildPinyinSearchKeys(row);
     return row;
   }
 
@@ -422,7 +466,6 @@
 
   // ===== 头像（全端统一解析，见 utils/imAvatarDisplay 文件头） =====
 
-  let rowsRefreshTimer = 0;
 
   function copyRows(live: PickRow[]): PickRow[] {
     const copy: PickRow[] = [];
@@ -430,42 +473,6 @@
       copy.push(live[i]);
     }
     return copy;
-  }
-
-  /** App-Android 不追踪 ref 数组内实例属性的原地变更：写回后整表重建强制重渲。 */
-  function scheduleRowsRefresh(): void {
-    if (rowsRefreshTimer != 0) {
-      return;
-    }
-    rowsRefreshTimer = setTimeout((): void => {
-      rowsRefreshTimer = 0;
-      pool.value = copyRows(pool.value);
-      remote.value = copyRows(remote.value);
-    }, 50);
-  }
-
-  function handleAvatarError(row: PickRow): void {
-    row.avatarFailed = true;
-    scheduleRowsRefresh();
-  }
-
-  /** ★必须在 `xxx.value = rows` 之后调用：行取自 ref 数组＝响应式代理实例，
-   *  异步写回才会触发渲染刷新（裸实例写回不刷新，见 imAvatarDisplay 文件头）。 */
-  function resolveRowAvatars(rows: PickRow[]): void {
-    for (let i = 0; i < rows.length; i++) {
-      const row = rows[i];
-      const raw = row.avatarRaw;
-      if (raw.length == 0 || (row.avatar.length > 0 && row.avatar != raw)) {
-        continue;
-      }
-      resolveImAvatarDisplay(raw, AVATAR_SIZE_RPX).then((resolved: string): void => {
-        if (resolved != raw && resolved != row.avatar) {
-          row.avatar = resolved;
-          row.avatarFailed = false;
-          scheduleRowsRefresh();
-        }
-      });
-    }
   }
 
   // ===== 数据加载 =====
@@ -634,8 +641,6 @@
       } else {
         pool.value = buildPool(extraRows, contactRows);
       }
-      renderLimit.value = RENDER_INITIAL;
-      resolveRowAvatars(pool.value);
     } catch (_e) {
       failed.value = true;
     } finally {
@@ -644,6 +649,26 @@
   }
 
   // ===== 搜索 =====
+
+  /**
+   * 拼音查询归一：只在「纯小写字母 + 空格」时返回去空格的串，否则返回空串。
+   * ★含中文 / 数字 / 符号的查询（中文名、账号、手机号）一律不走拼音，
+   *   避免把这类精确查询当成拼音去捞一批不相干的人。
+   */
+  function pinyinQueryOf(query: string): string {
+    let out = "";
+    for (let i = 0; i < query.length; i++) {
+      const cp = query.charCodeAt(i) ?? 0;
+      if (cp == 0x20) {
+        continue;
+      }
+      if (cp < 0x61 || cp > 0x7a) {
+        return "";
+      }
+      out += query.charAt(i);
+    }
+    return out;
+  }
 
   function matchesQuery(row: PickRow, query: string): boolean {
     if (row.displayName.toLowerCase().indexOf(query) >= 0) {
@@ -657,6 +682,16 @@
     }
     if (row.userName.length > 0 && row.userName.toLowerCase().indexOf(query) >= 0) {
       return true;
+    }
+    // 拼音：全拼 zhangsan / 拼音首字母 zs 都能命中「张三」
+    const pyQuery = pinyinQueryOf(query);
+    if (pyQuery.length > 0) {
+      if (row.searchFull.length > 0 && row.searchFull.indexOf(pyQuery) >= 0) {
+        return true;
+      }
+      if (row.searchInitials.length > 0 && row.searchInitials.indexOf(pyQuery) >= 0) {
+        return true;
+      }
     }
     return false;
   }
@@ -710,7 +745,6 @@
       }
       remote.value = rows;
       remoteState.value = "done";
-      resolveRowAvatars(remote.value);
     } catch (_e) {
       if (seq == searchSeq) {
         remoteState.value = "failed";
@@ -719,7 +753,6 @@
   }
 
   watch(keyword, (val: string): void => {
-    renderLimit.value = RENDER_INITIAL;
     if (searchTimer != -1) {
       clearTimeout(searchTimer);
       searchTimer = -1;
@@ -768,7 +801,34 @@
     return out;
   });
 
-  const visibleRows = computed((): PickRow[] => displayRows.value.slice(0, renderLimit.value));
+  const pickerWindow = useImListWindow((): number => displayRows.value.length, 65);
+  const pickerRange = pickerWindow.range;
+  const visibleRows = computed((): PickRow[] => displayRows.value.slice(pickerRange.value.start, pickerRange.value.end));
+  function handleAvatarError(row: PickRow): void {
+    row.avatarFailed = true;
+    pickerWindow.refreshSoon();
+  }
+
+  /** ★必须在 `xxx.value = rows` 之后调用：行取自 ref 数组＝响应式代理实例，
+   *  异步写回才会触发渲染刷新（裸实例写回不刷新，见 imAvatarDisplay 文件头）。 */
+  function resolveRowAvatars(rows: PickRow[]): void {
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i];
+      const raw = row.avatarRaw;
+      if (raw.length == 0 || (row.avatar.length > 0 && row.avatar != raw)) {
+        continue;
+      }
+      resolveImAvatarDisplay(raw, AVATAR_SIZE_RPX).then((resolved: string): void => {
+        if (resolved != raw && resolved != row.avatar) {
+          row.avatar = resolved;
+          row.avatarFailed = false;
+          pickerWindow.refreshSoon();
+        }
+      });
+    }
+  }
+
+  watch(visibleRows, (rows: PickRow[]): void => { resolveRowAvatars(rows); });
 
   const listState = computed((): string => {
     if (!hasKeyword.value) {
@@ -792,12 +852,7 @@
     return "empty";
   });
 
-  function handleScrollToLower(): void {
-    if (renderLimit.value >= displayRows.value.length) {
-      return;
-    }
-    renderLimit.value = renderLimit.value + RENDER_STEP;
-  }
+  function handlePickerScroll(e: UniScrollEvent): void { pickerWindow.update(e.detail.scrollTop); }
 
   function hideKeyboard(): void {
     uni.hideKeyboard({ complete: () => {} });
@@ -973,41 +1028,20 @@
       clearTimeout(searchTimer);
       searchTimer = -1;
     }
-    if (rowsRefreshTimer != 0) {
-      clearTimeout(rowsRefreshTimer);
-      rowsRefreshTimer = 0;
-    }
     searchSeq++;
   });
 
   // ===== 展示工具 =====
 
   function avatarLetter(name: string): string {
-    const trimmed = name.trim();
-    if (trimmed.length == 0) {
-      return "#";
-    }
-    return trimmed.charAt(0).toUpperCase();
+    // 与 PC 对齐：显示名首码点、原样（不转大写），空名 `?`（utils/im/defaultAvatar.uts）
+    return defaultAvatarInitial(name);
   }
 
-  const AVATAR_GRADIENTS: string[] = [
-    "linear-gradient(to bottom right, #8f9bf0, #5a67d9)",
-    "linear-gradient(to bottom right, #7fe0c8, #3fae94)",
-    "linear-gradient(to bottom right, #f0c06a, #e0942e)",
-    "linear-gradient(to bottom right, #7fb0f0, #4a7fd9)",
-    "linear-gradient(to bottom right, #f0b06a, #e08a2e)",
-  ];
 
   function avatarGradient(name: string): string {
-    let sum = 0;
-    for (let i = 0; i < name.length; i++) {
-      const code = name.charCodeAt(i);
-      if (code == null) {
-        continue;
-      }
-      sum += code;
-    }
-    return AVATAR_GRADIENTS[sum % AVATAR_GRADIENTS.length];
+    // 与 PC 对齐：8 色确定性哈希（同一色首尾渐变 = 纯色，沿用 backgroundImage 绑定）
+    return defaultAvatarToneFill(name);
   }
 </script>
 
@@ -1140,6 +1174,8 @@
   }
 
   .cp-row {
+    box-sizing: border-box;
+    height: 65px;
     padding: 10px 16px;
     display: flex;
     flex-direction: row;

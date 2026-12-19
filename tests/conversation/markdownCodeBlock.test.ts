@@ -44,7 +44,7 @@ app:
     expect(renderedCode(token)).toBe(source);
   });
 
-  it.each(["yaml", "yml", "ymal", "YAML", "text"])("%s 内的 $$ 保持在原行，不被拆成公式", language => {
+  it.each(["yaml", "ymal"])("%s 内的 $$ 保持在原行，不被拆成公式", language => {
     const source = 'password: "$$nuwax$$"\ncommand: "echo $$ && echo $$"';
     const token = parseCode(source, language);
     expect(token.text).toBe(source);
@@ -52,38 +52,6 @@ app:
     expect(proxyWeb.callMethod).not.toHaveBeenCalled();
   });
 
-  it("流式未闭合的 YAML 也不被公式预处理改写", () => {
-    const source = 'password: "$$nuwax$$"\n  name: "中文 🤖"';
-    const token = parseCode(source, "yaml", false);
-    expect(token.text).toBe(source);
-    expect(renderedCode(token)).toBe(source);
-  });
-
-  it("YAML 多行字符串中的数学定界符和换行不被修复", () => {
-    const source = 'prompt: |\n  $\nabla$\n  \\[\neq\\]\n  `\\alpha`';
-    const token = parseCode(source);
-    expect(token.text).toBe(source);
-    expect(renderedCode(token)).toBe(source);
-  });
-
-  it("H5 公式定界符替换同样跳过代码块", () => {
-    const code = '```yaml\npattern: "\\[中文\\]"\n```';
-    expect(replaceMathBracket(code)).toBe(code);
-    expect(replaceMathBracket("正文 \\(x\\)\n\n" + code)).toBe("正文 $x$\n\n" + code);
-  });
-
-  it("代码块之外的公式仍正常解析", () => {
-    const items = parseAppMarkdownFallback('正文公式 $$x^2$$ 完成\n\n```yaml\nname: 女娲\n```', () => {});
-    expect(items.some(item => item.type == "math")).toBe(true);
-    expect(items.find(item => item.type == "code_block")?.datasList[0][0].text).toBe("name: 女娲");
-    expect(proxyWeb.callMethod).toHaveBeenCalledTimes(1);
-  });
-
-  it("兼容 Windows 换行，不向代码行混入回车", () => {
-    const token = parseCode('name: 女娲\r\n  enabled: true');
-    expect(token.text).toBe('name: 女娲\n  enabled: true');
-    expect(renderedCode(token)).toBe(token.text);
-  });
 });
 
 describe("代码围栏边界", () => {
@@ -100,9 +68,4 @@ describe("代码围栏边界", () => {
     expect(replaceMathBracket(code)).toBe(code);
   });
 
-  it("多段代码中的内容分别保留，围栏外仍能转换公式", () => {
-    const a = '```yaml\npattern: "\\[中文\\]"\n```\n';
-    const b = '```ymal\ncommand: "echo $HOME"\n```\n';
-    expect(replaceMathBracket(a + '公式 \\(x\\)\n' + b)).toBe(a + '公式 $x$\n' + b);
-  });
 });

@@ -1,0 +1,181 @@
+/**
+ * 默认头像（无真图 / 加载失败时）的取字与取色 —— <b>与 PC 端逐条对齐</b>。
+ *
+ * 对齐来源（nuwax-im-web）：
+ *   - `src/lib/avatarTone.ts`：8 色调色板 + 首码点哈希取色 + 白字；
+ *   - `src/lib/group.ts`：群头像 = 群展示名剔除空白后前 4 个码点，2 列折行；
+ *   - `src/lib/contact.ts`：个人首字 = 显示名首个码点，空名占位 `?`。
+ *
+ * ★★★为什么必须是同一个纯函数
+ *
+ * App 端原来有三套互不相同的规则（会话列表「名末 2 字 + 五色渐变」、聊天气泡
+ * 「首字母大写 + 五色」、搜索/详情「单字 + 五色」），同一个用户在消息列表、聊天页、
+ * 群详情、转发页的头像颜色和字都可能不同。用户要求「App 默认头像对齐 PC」，
+ * 本质是要求<b>同一个实体在任何页面都长一样</b> ⇒ 取字与取色只能有这一份实现。
+ *
+ * ★★★为什么是确定性哈希而不是随机
+ *
+ * 真随机会让同一个人每次刷新换一个颜色，头像"一眼认出是谁"的作用就没了。
+ * 颜色按<b>首字</b>取（就是头像里画的那个字）：改名换色、因果可见；
+ * 代价是同姓同色（PC 端明确接受这个取舍）。
+ *
+ * ★改动本文件的任何一条规则，必须同步改 PC 端上述三处，否则两端又会分叉。
+ */
+
+/** 8 色调色板：中低彩度 + 中低明度，白字对比度均 ≥ 4.6:1（WCAG AA）。与 PC 完全一致。 */
+export const DEFAULT_AVATAR_TONES: string[] = [
+  "#4a6fa5", // 蓝
+  "#4f7a5c", // 绿
+  "#a06a3c", // 琥珀棕
+  "#71579c", // 紫
+  "#3d7f80", // 青
+  "#9c5468", // 胭脂
+  "#5f5f9c", // 靛
+  "#6f7237", // 橄榄
+];
+
+/** 群头像最多 4 个码点（与 PC `GROUP_AVATAR_CHARS` 同值）。 */
+export const DEFAULT_AVATAR_GROUP_CHARS = 4;
+
+/** 群名为空时的取字兜底（PC `groupAvatarChars` 的 `['群','聊']`）。 */
+const GROUP_EMPTY_CHARS: string[] = ["群", "聊"];
+
+/** 个人名为空时的取字兜底（PC `contactInitial` 的 `?`）。 */
+const PERSONAL_EMPTY_CHAR = "?";
+
+/** 全角/半角空白判定（对齐 PC 的 `/\s+/g` 剔除口径）。 */
+function isAvatarSpace(ch: string): boolean {
+  const code = ch.charCodeAt(0);
+  if (code == null) return false;
+  if (code == 0x20 || code == 0x09 || code == 0x0a || code == 0x0d || code == 0x0b || code == 0x0c) {
+    return true;
+  }
+  if (code == 0xa0 || code == 0x1680 || code == 0x2028 || code == 0x2029 ||
+      code == 0x202f || code == 0x205f || code == 0x3000 || code == 0xfeff) {
+    return true;
+  }
+  return code >= 0x2000 && code <= 0x200a;
+}
+
+/**
+ * 按<b>码点</b>切分字符串（代理对安全）。
+ *
+ * ★不能直接 `slice(0,1)` / `charAt(0)`：遇到 emoji / 增补平面汉字会拿到半个代理对，
+ * 屏幕上是一个乱码方块。PC 端用 `Array.from`，UTS 手写等价实现（跨 Android / iOS /
+ * 鸿蒙 / H5 行为一致）。
+ */
+export function avatarCodePoints(text: string): string[] {
+  const out: string[] = [];
+  const n = text.length;
+  let i = 0;
+  while (i < n) {
+    const hi = text.charCodeAt(i);
+    if (hi != null && hi >= 0xd800 && hi <= 0xdbff && i + 1 < n) {
+      const lo = text.charCodeAt(i + 1);
+      if (lo != null && lo >= 0xdc00 && lo <= 0xdfff) {
+        out.push(text.substring(i, i + 2));
+        i += 2;
+        continue;
+      }
+    }
+    out.push(text.substring(i, i + 1));
+    i += 1;
+  }
+  return out;
+}
+
+/** 首个码点的码点值（增补平面按 0x10000 + 换算）；空串返回 -1。 */
+export function avatarFirstCodePoint(text: string): number {
+  if (text.length == 0) return -1;
+  const hi = text.charCodeAt(0);
+  if (hi == null) return -1;
+  if (hi >= 0xd800 && hi <= 0xdbff && text.length > 1) {
+    const lo = text.charCodeAt(1);
+    if (lo != null && lo >= 0xdc00 && lo <= 0xdfff) {
+      return 0x10000 + (hi - 0xd800) * 0x400 + (lo - 0xdc00);
+    }
+  }
+  return hi;
+}
+
+/**
+ * 个人默认头像的取字：显示名<b>首个码点</b>（原样，不转大写），空名 `?`。
+ *
+ * ★PC 会话列表画的是标题首字、智联录/名片用 `contactInitial`（首个码点）。
+ * 这里统一采用 `contactInitial` 的正确口径 —— 顺带修掉 PC 端
+ * `ConvList` 里 `title.slice(0, 1)` 对 emoji 开头名字劈半的问题。
+ */
+export function defaultAvatarInitial(name: string): string {
+  const trimmed = (name == null ? "" : name).trim();
+  if (trimmed.length == 0) return PERSONAL_EMPTY_CHAR;
+  const cps = avatarCodePoints(trimmed);
+  if (cps.length == 0) return PERSONAL_EMPTY_CHAR;
+  return cps[0];
+}
+
+/** 群默认头像的取字：剔除空白后前 4 个码点；全空时 `['群','聊']`。 */
+export function defaultAvatarGroupChars(name: string): string[] {
+  const cps = avatarCodePoints(name == null ? "" : name);
+  const kept: string[] = [];
+  for (let i = 0; i < cps.length; i++) {
+    if (!isAvatarSpace(cps[i])) kept.push(cps[i]);
+  }
+  if (kept.length == 0) return GROUP_EMPTY_CHARS.slice();
+  const out: string[] = [];
+  const take = Math.min(kept.length, DEFAULT_AVATAR_GROUP_CHARS);
+  for (let i = 0; i < take; i++) out.push(kept[i]);
+  return out;
+}
+
+/**
+ * 群默认头像的<b>两行</b>文字：1–2 字单行；3 字 → `2 + 1`；4 字 → `2 + 2`。
+ *
+ * ★与 PC 的 2 列 grid 等价：PC 里 3 个字的第三个独占第二行并居中，这里折成
+ * `["前2", "第3"]`，模板按两行居中渲染，视觉结果相同。
+ */
+export function defaultAvatarGroupLines(name: string): string[] {
+  const chars = defaultAvatarGroupChars(name);
+  if (chars.length <= 2) return [chars.join("")];
+  let line1 = "";
+  let line2 = "";
+  for (let i = 0; i < chars.length; i++) {
+    if (i < 2) line1 += chars[i];
+    else line2 += chars[i];
+  }
+  return [line1, line2];
+}
+
+/** 默认头像文字行：个人单字、群两行（供组件统一使用）。 */
+export function defaultAvatarLines(name: string, isGroup: boolean): string[] {
+  if (isGroup) return defaultAvatarGroupLines(name);
+  return [defaultAvatarInitial(name)];
+}
+
+/**
+ * 默认头像底色：`|首个码点 * 31| % 8`（与 PC `toneIndexOf` 同公式）。
+ *
+ * ★乘数 31 是质数，目的是让相邻码点（常用汉字在 Unicode 里挨得很近）散到不同色位；
+ * 直接取模会让相邻的字同色。空名回落到调色板第 0 位（PC `avatarTone` 的默认 fallback）。
+ */
+export function defaultAvatarTone(name: string): string {
+  const trimmed = (name == null ? "" : name).trim();
+  if (trimmed.length == 0) return DEFAULT_AVATAR_TONES[0];
+  const cp = avatarFirstCodePoint(trimmed);
+  if (cp < 0) return DEFAULT_AVATAR_TONES[0];
+  // ★PC 写的是 |((cp * 31) | 0)|：码点最大 0x10FFFF，×31 约 350 万，远小于 32 位
+  //   上限，| 0 不改变结果，这里省掉位运算以避开 UTS 的 Int/number 类型摩擦。
+  const idx = Math.abs(cp * 31) % DEFAULT_AVATAR_TONES.length;
+  return DEFAULT_AVATAR_TONES[idx];
+}
+
+/**
+ * 供现有 `backgroundImage` 绑定直接使用：同一色首尾相接的线性渐变 = 纯色。
+ *
+ * ★保留渐变形态是为了让既有模板（大量 `:style="{ backgroundImage: xxx }"`）
+ * 一行不用改就切到 PC 纯色；新代码请直接用 {@link defaultAvatarTone} 配
+ * `backgroundColor`。
+ */
+export function defaultAvatarToneFill(name: string): string {
+  const tone = defaultAvatarTone(name);
+  return "linear-gradient(to bottom right, " + tone + ", " + tone + ")";
+}

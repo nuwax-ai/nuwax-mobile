@@ -2,9 +2,10 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import {
   configureDiagnosticFrameScheduler,
   createListDiagnosticPerformance,
-  finishDiagnosticTabResponse,
   startDiagnosticTabResponse,
 } from "@/utils/diagnostics/performance.uts";
+import { PullGestureDiagnostics } from "@/utils/diagnostics/pullGesture.uts";
+import { ChatPerformance } from "@/utils/diagnostics/chatPerformance.uts";
 
 const fixture = vi.hoisted(() => ({
   enabled: true,
@@ -15,6 +16,8 @@ const fixture = vi.hoisted(() => ({
 
 vi.mock("vue", () => ({
   nextTick: (callback: () => void) => Promise.resolve().then(callback),
+  ref: (value: unknown) => ({ value }),
+  computed: (read: () => unknown) => ({ get value() { return read(); } }),
 }));
 vi.mock("@/utils/appLifecycle", () => ({
   isAppInBackground: () => fixture.background,
@@ -67,6 +70,44 @@ function listFixture(route = message) {
   };
 }
 
+it("correlates pull stages and delayed outcomes without logging each move", () => {
+  const pull = new PullGestureDiagnostics();
+  fixture.enabled = false;
+  pull.start(false, false, false, 0);
+  pull.reject("entry_not_ready");
+  pull.move(210, false, false);
+  fixture.enabled = true;
+  pull.record("commit");
+  expect(fixture.record).not.toHaveBeenCalled();
+  pull.reject("missing_agent_target");
+  pull.start(true, true, false, 3);
+  now += 12;
+  pull.move(60, true, true);
+  pull.move(210, false, false);
+  expect(fixture.record).toHaveBeenCalledTimes(2);
+  now += 150;
+  pull.record("wait", "reason=component_pending");
+  now += 80;
+  pull.record("ready", "reason=component_initialized");
+  const report = pull.outcomeReporter()!;
+  pull.record("commit");
+  pull.record("cancel");
+  pull.start(false, true, true, 4);
+  report("entered");
+  report("entered");
+  const records = fixture.record.mock.calls.map((call) => call[2] as string);
+  expect(records.map((record) => record.split(" ")[0])).toEqual([
+    "stage=rejected", "stage=start", "stage=wait", "stage=ready", "stage=commit", "stage=start", "stage=entered",
+  ]);
+  const interaction = records[1].split(" ")[1];
+  expect(records[1]).toContain("generation=3");
+  expect(records[1]).toContain("prepared=1 ready=0");
+  expect(records[2]).toContain("moves=2 first_ms=12 peak_px=210 elapsed_ms=162");
+  expect(records[2]).toContain("missing_shell=1 missing_chat=1 reason=component_pending");
+  expect([...records.slice(2, 5), records[6]].every((record) => record.includes(interaction))).toBe(true);
+  expect(records[5]).not.toContain(interaction + " ");
+});
+
 it("does no frame sampling or reporting when local diagnostics are off", async () => {
   fixture.enabled = false;
   const { list, frames } = listFixture();
@@ -79,29 +120,84 @@ it("does no frame sampling or reporting when local diagnostics are off", async (
   expect(fixture.record).not.toHaveBeenCalled();
 });
 
-it("times the first cached and network data commit separately and ignores later refreshes", async () => {
-  const { list } = listFixture(contacts);
+it("keeps local chat pressure observation active without logging consent", async () => {
+  fixture.enabled = false;
+  const onFlush = vi.fn();
+  const list = createListDiagnosticPerformance("/pages/message/chat", onFlush);
   list.start();
-  now = 1005;
-  const cacheStartedAt = list.startData();
-  now = 1012;
-  const cacheReceivedAt = list.startData();
-  now = 1020;
-  list.timedDataReady("cache", 200, cacheStartedAt, cacheReceivedAt, 39);
-  now = 1032;
+  list.dataReady("cache", 20);
+  now += 727;
   await Promise.resolve();
-  now = 1180;
-  list.dataReady("network", 42);
-  list.dataReady("network", 43);
-  now = 1200;
+  expect(onFlush).toHaveBeenCalledExactlyOnceWith(1000, 1727, 0, list.listInstance, "");
+  expect(fixture.record).not.toHaveBeenCalled();
+});
+
+it("observes two independent history window flushes and ignores duplicate or hidden work", async () => {
+  vi.resetModules();
+  const { chatForegroundPressure, observeChatFlush } = await import("@/utils/im/chatFlushPressure.uts");
+  const onFlush = vi.fn(observeChatFlush);
+  const list = createListDiagnosticPerformance("/pages/message/chat", onFlush);
+  fixture.enabled = false;
+  list.start();
+  list.setStage("visible");
+  list.observeWindowFlush(now);
+  list.observeWindowFlush(now + 1);
+  now += 730;
   await Promise.resolve();
-  const [cache, network] = fixture.record.mock.calls;
-  expect(fixture.record).toHaveBeenCalledTimes(2);
-  expect(cache.slice(0, 2)).toEqual(["list_initial_data", contacts]);
-  expect(cache[2]).toContain("source=cache rows=200 ui_commit_ms=32");
-  expect(cache[2]).toContain("rendered_rows=39 source_ms=7 prepare_ms=8 flush_ms=12");
-  expect(network[2]).toContain("source=network rows=42 ui_commit_ms=200");
-  expect(network[2].match(/list_instance=\S+/)?.[0]).toBe(cache[2].match(/list_instance=\S+/)?.[0]);
+  expect(onFlush).toHaveBeenCalledTimes(1);
+  expect(chatForegroundPressure.value).toBe(false);
+
+  list.observeWindowFlush(now);
+  list.setStage("hidden");
+  now += 730;
+  await Promise.resolve();
+  expect(onFlush).toHaveBeenCalledTimes(1);
+  expect(chatForegroundPressure.value).toBe(false);
+
+  list.setStage("visible");
+  list.observeWindowFlush(now);
+  now += 730;
+  await Promise.resolve();
+  expect(onFlush).toHaveBeenCalledTimes(2);
+  expect(chatForegroundPressure.value).toBe(true);
+});
+
+it("keeps pressure active until the chat confirms low water and keeps a system warning latched", async () => {
+  vi.resetModules();
+  const { applyChatForegroundPressure, chatForegroundPressure, recoverChatPressureAtLowWater } =
+    await import("@/utils/im/chatFlushPressure.uts");
+
+  applyChatForegroundPressure("thumbnail_budget");
+  now += 1000;
+  recoverChatPressureAtLowWater();
+  expect(chatForegroundPressure.value).toBe(true);
+  now += 10_000;
+  expect(chatForegroundPressure.value).toBe(true);
+  recoverChatPressureAtLowWater();
+  expect(chatForegroundPressure.value).toBe(false);
+
+  applyChatForegroundPressure("system_memory_warning");
+  now += 10_000;
+  recoverChatPressureAtLowWater();
+  expect(chatForegroundPressure.value).toBe(true);
+});
+
+it("records degradation only after two consecutive independent slow flushes in the same foreground", async () => {
+  vi.resetModules();
+  const { observeChatFlush } = await import("@/utils/im/chatFlushPressure.uts");
+  const flush = (start: number, end: number, foreground: number) =>
+    observeChatFlush(start, end, foreground, "1000-1", "preloaded");
+  flush(1000, 1727, 1);
+  flush(1100, 1728, 1); // Same update batch.
+  flush(2000, 2500, 1); // Exactly at the threshold is healthy.
+  flush(2600, 3300, 1);
+  flush(3500, 4200, 2); // A different foreground session.
+  flush(20000, 20750, 2); // Previous slow sample aged out.
+  expect(fixture.record).not.toHaveBeenCalled();
+  flush(20800, 21527, 2);
+  flush(21600, 22327, 2);
+  expect(fixture.record).toHaveBeenCalledExactlyOnceWith("chat_flush_degraded", "/pages/message/chat",
+    "flush_ms=727 threshold_ms=500 consecutive=2 foreground=2 list_instance=1000-1 stage=preloaded");
 });
 
 it("distinguishes simultaneous instances of the same list route", async () => {
@@ -118,70 +214,46 @@ it("distinguishes simultaneous instances of the same list route", async () => {
   expect(new Set(instances).size).toBe(2);
 });
 
-it("aggregates frame delays once per sampled scroll and rate limits the next sample", () => {
-  const { list, frames, frame } = listFixture();
-  list.scroll(now);
-  frame(1016);
-  frame(1032);
-  frame(1072);
-  frame(1088);
-  frame(1104);
-  expect(fixture.record).not.toHaveBeenCalled();
-  frame(1120);
-  expect(fixture.record.mock.calls).toEqual([
-    ["list_scroll", message, expect.stringMatching(/^window_ms=120 frame_intervals=5 avg_interval_ms=21 max_interval_ms=40 intervals_ge_34ms=1 list_instance=\d+-\d+$/)],
-  ]);
-  list.scroll(1500);
-  expect(frames.size).toBe(0);
-  list.scroll(9000);
-  expect(frames.size).toBe(1);
-  list.stopScroll();
-  expect(frames.size).toBe(0);
-});
-
-it("drops a queued list result on unmount and stops sampling after backgrounding", async () => {
-  const { list, frames, frame } = listFixture();
+it("connects the first data timing to the stage at the point it was queued", async () => {
+  fixture.foreground.value = 2;
+  const { list } = listFixture();
   list.start();
-  list.dataReady("cache", 10);
-  list.dispose();
+  list.setStage("preloaded");
+  list.dataReady("cache", 20);
+  list.setStage("visible");
   await Promise.resolve();
-  list.scroll(now);
-  fixture.background = true;
-  frame(1200);
-  expect(frames.size).toBe(0);
-  expect(fixture.record).not.toHaveBeenCalled();
+  expect(fixture.record.mock.calls[0][2]).toContain("foreground=2 stage=preloaded");
 });
 
-it("keeps only the committed bottom-tab change and separately times an active-tab retap", async () => {
-  let activePath = message;
-  const current = () => activePath;
-  const first = startDiagnosticTabResponse();
-  now = 1008;
-  activePath = contacts;
-  finishDiagnosticTabResponse(first, message, contacts, current);
-  const second = startDiagnosticTabResponse();
-  now = 1015;
-  activePath = message;
-  finishDiagnosticTabResponse(second, contacts, message, current);
-  now = 1045;
-  await Promise.resolve();
-  const retap = startDiagnosticTabResponse();
-  now = 1048;
-  finishDiagnosticTabResponse(retap, message, message, current);
-  now = 1060;
-  await Promise.resolve();
-  expect(fixture.record.mock.calls).toEqual([
-    ["tab_response", message, `from=${contacts} interaction=switch handler_ms=7 ui_commit_ms=37 queue_ms=0 coalesced=0`],
-    ["tab_response", message, `from=${message} interaction=retap handler_ms=3 ui_commit_ms=15 queue_ms=0 coalesced=0`],
-  ]);
+it("aggregates added, removed and rebound row keys before disposal without recording identifiers", () => {
+  const chat = new ChatPerformance("1000-2");
+  chat.start(true, 6);
+  chat.lifecycle("init", "preloaded", 0);
+  chat.window("visible", 40, new Map([["slot:0", "private-id-a"], ["media:a", "private-id-b"]]));
+  now = 1050;
+  chat.window("visible", 1000, new Map([["slot:0", "private-id-c"], ["slot:1", "private-id-d"]]), 3, 48, 975, 12345);
+  chat.lifecycle("hide", "preloaded", 60);
+  chat.lifecycle("dispose", "preloaded", 60);
+  const [init, firstWindow, lastWindow, hide, disposal] = fixture.record.mock.calls;
+  expect(init[2]).toContain("entry=pull generation=6 stage=preloaded event=init rows=0 live=1");
+  expect(firstWindow[2]).toContain("active_rows=2 peak_active_rows=2 updates=1 added_keys=2");
+  expect(lastWindow[2]).toContain("updates=1 added_keys=1 removed_keys=1 rebound_keys=1");
+  expect(lastWindow[2]).toContain("first_visible_index=975 retired_rows_total=12345");
+  expect(lastWindow[2]).toMatch(/^[a-z0-9_.=/ -]{1,360}$/);
+  expect(hide[2]).toContain("event=hide rows=60 live=1");
+  expect(disposal[2]).toContain("event=dispose rows=60 live=0");
+  expect(JSON.stringify(fixture.record.mock.calls)).not.toContain("private-id");
 });
 
-it("separates queue time from handler time for a coalesced tab switch", async () => {
-  const first = startDiagnosticTabResponse();
-  now = 1080;
-  finishDiagnosticTabResponse(first, message, contacts, () => contacts, 1075, 14);
-  now = 1100;
-  await Promise.resolve();
-  expect(fixture.record).toHaveBeenCalledWith("tab_response", contacts,
-    `from=${message} interaction=switch handler_ms=5 ui_commit_ms=100 queue_ms=75 coalesced=14`);
+it("samples history-page timing and retains failures inside the sample interval", () => {
+  const chat = new ChatPerformance("1000-3");
+  chat.start(false, 0);
+  now = 1400;
+  chat.historyPage("visible", 40, 20, 1000, 1300, true);
+  chat.historyPage("visible", 60, 20, 1000, 1300, true);
+  chat.historyPage("visible", 60, 0, 1000, 1400, false);
+  expect(fixture.record.mock.calls.map((call) => call[0])).toEqual(["chat_history_page", "chat_history_page"]);
+  expect(fixture.record.mock.calls[0][2]).toContain("result=ok source_ms=300 apply_ms=100");
+  expect(fixture.record.mock.calls[1][2]).toContain("result=failed source_ms=400 apply_ms=0");
+  chat.lifecycle("dispose", "hidden", 60);
 });

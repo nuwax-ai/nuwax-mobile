@@ -1,10 +1,11 @@
 // #ifdef APP-ANDROID
+import { recordAndroidStartupEvent } from "./android";
 import { appendDiagnosticEvent, describeDiagnosticError } from "@/uni_modules/nuwax-diagnostic-logs";
 // #endif
 // #ifdef APP-IOS || APP-HARMONY
-import { recordPortableDiagnosticEvent } from "./portable";
+import { recordPortableDiagnosticEvent, recordPortableStartupEvent } from "./portable";
 // #endif
-import { canRecordLocalDiagnosticLogs } from "./reports";
+import { canRecordLocalDiagnosticLogs, localDiagnosticLogsReady } from "./reports";
 
 import type { DiagnosticDetails, DiagnosticEvent, DiagnosticEventSink } from "./types";
 
@@ -49,6 +50,17 @@ function dispatchDiagnosticEvent(event: DiagnosticEvent): void {
 // #endif
 
 export function recordDiagnosticEvent(name: string, status: number = 0, route: string = "", error: any | null = null): void {
+  // #ifdef APP
+  if (!localDiagnosticLogsReady() && (name == "app_ready" || name == "app_foreground" || name == "app_background")) {
+    // #ifdef APP-ANDROID
+    recordAndroidStartupEvent(name, Date.now());
+    // #endif
+    // #ifdef APP-IOS || APP-HARMONY
+    recordPortableStartupEvent(name, Date.now());
+    // #endif
+    return;
+  }
+  // #endif
   writeDiagnosticEvent(name, status, route, error, "");
 }
 
@@ -75,16 +87,44 @@ function writeDiagnosticEvent(name: string, status: number, route: string, error
   // #endif
 }
 
+/**
+ * 业务字段白名单：只允许 `key=value` 形式的机器可读片段，禁止空格以外的分隔符、
+ * 引号、中文和换行；值里不允许出现 `=`，拼不成合法片段时整段丢弃。
+ */
+const DIAGNOSTIC_FIELDS_PATTERN = /^[a-z0-9_]+=[A-Za-z0-9_.:/-]{0,80}( [a-z0-9_]+=[A-Za-z0-9_.:/-]{0,80}){0,6}$/;
+
+// VoIP 通话 ID 可达 128 字符，仅在专用事件里放行完整的三个业务 ID。
+const VOIP_SIGNAL_IDS_PATTERN = /^result=(matched|unmatched|missing_conv) action=(cancel|timeout|decline|answered|none) side=(signal|local)( conv_id=[A-Za-z0-9_-]{1,128})?( call_id=[A-Za-z0-9_-]{1,128})?( msg_id=[A-Za-z0-9_-]{1,128})?$/;
+
+function sanitizeDiagnosticFields(event: string, fields: string): string {
+  const pattern = event == "media.native.signal_ids" ? VOIP_SIGNAL_IDS_PATTERN : DIAGNOSTIC_FIELDS_PATTERN;
+  return pattern.test(fields) ? fields : "";
+}
+
 /** Record a business event, optionally including its result, elapsed time, or error. */
 export function trackDiagnostic(event: string, details: DiagnosticDetails | null = null): void {
-  if (!/^[A-Za-z][A-Za-z0-9_.-]{0,63}$/.test(event)) return;
-  const error = details?.error ?? null;
-  const duration = details?.durationMs;
-  const measurements = duration != null && Number.isFinite(duration) && duration >= 0
-    ? `duration_ms=${duration.toFixed(0)}`
-    : "";
-  const prefix = error != null ? "custom_error." : "custom.";
-  writeDiagnosticEvent(`${prefix}${event}`, details?.status ?? 0, "", error, measurements);
+  try {
+    // #ifdef APP
+    if (!canRecordLocalDiagnosticLogs()) return;
+    // #endif
+    if (!/^[A-Za-z][A-Za-z0-9_.-]{0,63}$/.test(event)) return;
+    const error = details?.error ?? null;
+    const duration = details?.durationMs;
+    const parts: string[] = [];
+    if (duration != null && Number.isFinite(duration) && duration >= 0) {
+      parts.push(`duration_ms=${duration.toFixed(0)}`);
+    }
+    const fieldsRaw = details?.fields ?? "";
+    if (fieldsRaw.length > 0) {
+      const fields = sanitizeDiagnosticFields(event, fieldsRaw);
+      if (fields.length > 0) parts.push(fields);
+    }
+    const measurements = parts.join(" ");
+    const prefix = error != null ? "custom_error." : "custom.";
+    writeDiagnosticEvent(`${prefix}${event}`, details?.status ?? 0, "", error, measurements);
+  } catch (_error) {
+    // Field processing is diagnostic work too; it must not interrupt the caller.
+  }
 }
 
 export function trackDiagnosticEvent(event: string, status: number = 0): void {

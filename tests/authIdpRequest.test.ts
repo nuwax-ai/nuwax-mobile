@@ -35,6 +35,8 @@ beforeEach(() => {
   state.storage.set('ACCESS_TOKEN', 'old-session');
   state.storage.set('ACCESS_TOKEN_ORIGIN', state.base);
   vi.stubGlobal('UTSJSONObject', WebUTSJSONObject);
+  // 请求层在 H5/WEB 分支会读 window.location（bootstrap token、fragment），node 环境需补一份最小实现。
+  vi.stubGlobal('window', { location: { hash: '#/', search: '', origin: 'https://tenant.example', href: 'https://tenant.example/m/' } });
   vi.stubGlobal('uni', {
     getStorageSync: (key: string) => state.storage.get(key) ?? '',
     setStorageSync: (key: string, value: unknown) => state.storage.set(key, value),
@@ -73,6 +75,7 @@ describe('H5 联合登录真实请求层', () => {
       expect(state.redirect).toHaveBeenCalledExactlyOnceWith(
         code === '4010' ? '/subpackages/pages/login/login' : '/subpackages/pages/login/login?local=1',
         '/subpackages/pages/space-invite/space-invite?code=school%26code',
+        'api',
       );
     }
   });
@@ -92,22 +95,7 @@ describe('H5 联合登录真实请求层', () => {
     expect(state.clear).not.toHaveBeenCalled();
     expect(state.redirect).not.toHaveBeenCalled();
   });
-  it('Cookie 验证成功返回用户，不从响应写入本地 token', async () => {
-    const result = apiAuthIdpSession();
-    expect(state.pending.url).toBe('https://tenant.example/api/user/getLoginInfo');
-    respond('0000', { id: '9007199254740993' });
-    expect((await result).data.id).toBe('9007199254740993');
-    expect(state.storage.get('ACCESS_TOKEN')).toBe('old-session');
-  });
-  it('能力接口网络失败正常拒绝，让登录表单自行回退', async () => {
-    const result = apiAuthIdpLoginList();
-    const error = { errMsg: 'fixture timeout' };
-    state.pending.fail(error);
-    await expect(result).rejects.toEqual(error);
-    expect(state.redirect).not.toHaveBeenCalled();
-  });
 });
-
 
 describe('IM 承接的真实请求层鉴权隔离', () => {
   it.each([apiImConvDetail, apiImCreateP2pConversation, apiImCreateAgentConversation, apiImSpaceEnter])('承接调用只返回业务鉴权码，不提前清理或重定向', async api => {
@@ -126,12 +114,42 @@ describe('IM 承接的真实请求层鉴权隔离', () => {
     const result = apiImSpaceEnter('1140', target);
     respond('4010');await result;
     expect(state.clear).toHaveBeenCalledOnce();
-    expect(state.redirect).toHaveBeenCalledExactlyOnceWith('/subpackages/pages/login/login', target);
+    expect(state.redirect).toHaveBeenCalledExactlyOnceWith('/subpackages/pages/login/login', target, 'api');
   });
   it.each([[apiImCreateP2pConversation, 'targetUserId'], [apiImCreateAgentConversation, 'agentId']])('直达请求体保留雪花ID的原始数字字面量', async (api, key) => {
     const result = api('9007199254740993', '', true, true);
     expect(state.pending.data).toBe('{"'+key+'":9007199254740993}');
     respond('0000', {convId: '9007199254740995', convType: 1});
     expect((await result).data.convId).toBe('9007199254740995');
+  });
+});
+
+describe('鉴权响应晚于同一会话的凭证更新', () => {
+  it('用新凭证重试一次 GET，同时保留当前登录会话', async () => {
+    state.storage.set('AUTH_SESSION_ID', 'same-login');
+    const result = request({ url: '/api/user/identity/list', method: 'GET' });
+    const first = state.pending;
+    state.storage.set('ACCESS_TOKEN', 'replacement');
+
+    respond('4010');
+    expect(state.pending).not.toBe(first);
+    expect(state.bearer.mock.calls.at(-1)?.[1]).toBe('replacement');
+    respond('0000');
+    expect((await result).code).toBe('0000');
+    expect(state.clear).not.toHaveBeenCalled();
+    expect(state.redirect).not.toHaveBeenCalled();
+  });
+
+  it('把失败返回给写操作的调用方，保留新凭证', async () => {
+    state.storage.set('AUTH_SESSION_ID', 'same-login');
+    const result = request({ url: '/api/user/identity/update', method: 'POST' });
+    const first = state.pending;
+    state.storage.set('ACCESS_TOKEN', 'replacement');
+
+    respond('4010');
+    expect((await result).code).toBe('4010');
+    expect(state.pending).toBe(first);
+    expect(state.clear).not.toHaveBeenCalled();
+    expect(state.redirect).not.toHaveBeenCalled();
   });
 });

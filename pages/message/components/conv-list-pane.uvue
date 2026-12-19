@@ -1,27 +1,16 @@
 <template>
   <!-- #ifdef APP-HARMONY -->
-  <view class="im-pane-clip">
   <scroll-view
     id="partner-conv-scroll"
-    class="im-pane im-pane--harmony"
-    :style="harmonyPullPaneStyle"
-    :direction="(menuVisible && ROW_MENU_LOCK_SCROLL) || scrollLocked || harmonyPullSettling ? 'none' : 'vertical'"
+    class="im-pane"
+    :direction="(menuVisible && ROW_MENU_LOCK_SCROLL) || scrollLocked ? 'none' : 'vertical'"
     :show-scrollbar="false"
-    :scroll-into-view="scrollAnchor"
+    :scroll-into-view="renderedScrollAnchor"
+    :scroll-top="requestedScrollTop"
     :lower-threshold="CONV_PREFETCH_THRESHOLD_PX"
     :bounces="false"
-    :refresher-enabled="pullEntryEnabled && !menuVisible && !scrollLocked && !harmonyPullSettling"
-    :refresher-threshold="HARMONY_REFRESHER_THRESHOLD"
-    :refresher-max-drag-distance="PULL_MAX_DISTANCE"
-    :refresher-triggered="false"
-    refresher-default-style="none"
-    refresher-background="transparent"
     @scroll="handlePaneScroll($event)"
     @scrolltolower="emitScrollLower"
-    @refresherpulling="handleHarmonyPulling($event)"
-    @refresherrefresh="handleHarmonyPullRelease"
-    @refresherabort="handleHarmonyPullRelease"
-    @refresherrestore="handleHarmonyPullRestore"
     @touchstart="handlePaneTouchStart($event)"
     @touchmove="handlePaneTouchMove($event)"
     @touchend="handlePaneTouchEnd($event)"
@@ -34,7 +23,8 @@
     class="im-pane"
     :direction="menuVisible || scrollLocked || pullReboundLocked ? 'none' : 'vertical'"
     :show-scrollbar="false"
-    :scroll-into-view="scrollAnchor"
+    :scroll-into-view="renderedScrollAnchor"
+    :scroll-top="requestedScrollTop"
     :lower-threshold="CONV_PREFETCH_THRESHOLD_PX"
     :bounces="false"
     @scroll="handlePaneScroll($event)"
@@ -46,6 +36,9 @@
   >
   <!-- #endif -->
     <view class="im-pane-body">
+      <!-- #ifdef APP-HARMONY -->
+      <view id="im-conv-window-origin" style="height: 0px; flex-shrink: 0;" />
+      <!-- #endif -->
       <view v-if="loading && conversations.length == 0" class="im-state">
         <text class="im-state__text">{{ t("Mobile.Page.loadingMore") }}</text>
       </view>
@@ -53,10 +46,12 @@
         <text class="im-state__text">{{ failed ? t("Mobile.Message.loadFailed") : t("Mobile.Message.emptyMessages") }}</text>
       </view>
       <template v-else>
-        <view v-for="(conv, index) in conversations" :key="conv.convId">
+        <view :style="rowWindow.beforeStyle" />
+        <view v-for="conv in visibleConversations" :key="conversationSlotKey(conv.convId)">
           <view
             :id="`row-${conv.convId}`"
             class="chat-item"
+            :style="convRowStyle"
             :class="[
               pressedRowId == conv.convId ? 'chat-item--active' : '',
               menuVisible && menuRowId == conv.convId ? 'chat-item--menu-on' : '',
@@ -68,30 +63,37 @@
             @touchend="emitRowTouchEnd(conv, $event)"
             @touchcancel="emitRowTouchCancel"
           >
-            <conv-row-item :conv="conv" @avatar-loaded="emitAvatarLoaded(conv)" @avatar-error="emitAvatarError(conv)" />
+            <view class="chat-item__row">
+              <conv-row-item
+                :conv="conv"
+                :avatar-active="avatarActive"
+                @avatar-loaded="emitAvatarLoaded(conv)"
+                @avatar-error="emitAvatarError(conv)"
+              />
+            </view>
+            <view class="chat-item__divider"></view>
           </view>
         </view>
+        <view :style="rowWindow.afterStyle" />
         <view v-if="loadingMore" class="im-foot">
           <text class="im-foot__text">{{ t("Mobile.Page.loadingMore") }}</text>
         </view>
-        <view v-else-if="hasMore != true" class="im-foot">
-          <text class="im-foot__text">{{ t("Mobile.Message.noMore") }}</text>
-        </view>
       </template>
     </view>
-  <!-- #ifdef APP-HARMONY -->
   </scroll-view>
-  </view>
-  <!-- #endif -->
-  <!-- #ifndef APP-HARMONY -->
-  </scroll-view>
-  <!-- #endif -->
 </template>
 
 <script setup lang="uts">
-  import { getCurrentInstance, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
+  import { computed, getCurrentInstance, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
+  import { fixedImRowWindow, IM_DIRECTORY_ROW_HEIGHT, ImRowSlots, ImRowWindow } from "@/utils/im/rowWindow";
+  // #ifdef APP-HARMONY
+  import { chatForegroundPressure } from "@/utils/im/chatFlushPressure";
+  // #endif
+  import { createImWorkSampler } from "@/utils/diagnostics/imWork";
+  import { useReleaseDetachedDom } from "@/utils/harmonyDomRelease.uts";
   import { emptyI18nParams, t as translateFn } from "@/utils/i18n";
   import ConvRowItem from "./conv-row-item.uvue";
+  import { refreshedConversationOffset } from "./conversation-list-refresh";
   import { ImConvRow } from "./im-row-models.uts";
   // #ifdef APP-ANDROID
   import {
@@ -103,7 +105,7 @@
 
   const emit = defineEmits<{
     retry: [];
-    scroll: [];
+    scroll: [firstVisibleIndex: number];
     "scroll-lower": [];
     "pull-gesture-start": [];
     "pull-gesture-move": [distance: number];
@@ -126,6 +128,7 @@
   const props = withDefaults(
     defineProps<{
       conversations: ImConvRow[];
+      avatarActive: boolean;
       loading: boolean;
       failed: boolean;
       loadingMore: boolean;
@@ -141,6 +144,7 @@
     }>(),
     {
       conversations: [] as ImConvRow[],
+      avatarActive: true,
       loading: false,
       failed: false,
       loadingMore: false,
@@ -156,6 +160,7 @@
 
   const t = (key: string): string => translateFn(key, emptyI18nParams(), "");
   const componentInstance = getCurrentInstance();
+  useReleaseDetachedDom("im-conv-window-origin");
   /**
    * 长按操作浮层打开时是否用 direction='none' 锁住列表滚动。
    * ★鸿蒙关掉：App 平台 scroll-view 不支持运行期切换滚动方向，鸿蒙实测把
@@ -174,6 +179,72 @@
   /** 距列表底部约一屏前触发下一页预取；回包是否上屏由父页面的滚动空闲提交控制。 */
   const CONV_PREFETCH_THRESHOLD_PX = 800;
   let paneScrollTop = 0;
+  // 头像和内边距沿用目录行高，额外计入底部 1px 分割线。
+  const convRowHeight = IM_DIRECTORY_ROW_HEIGHT + 1;
+  const convRowStyle = "height: " + convRowHeight + "px; box-sizing: border-box;";
+  const viewportHeight = uni.getWindowInfo().windowHeight;
+  // 只在原有滚动、刷新和定位时读取压力状态，后台收到内存告警不额外触发渲染。
+  function conversationWindow(count: number, offset: number): ImRowWindow {
+    let compact = false;
+    // #ifdef APP-HARMONY
+    compact = chatForegroundPressure.value;
+    // #endif
+    return fixedImRowWindow(count, convRowHeight, viewportHeight, offset, compact);
+  }
+  const rowWindow = ref<ImRowWindow>(conversationWindow(props.conversations.length, 0));
+  const visibleConversations = computed<ImConvRow[]>((): ImConvRow[] =>
+    props.conversations.slice(rowWindow.value.start, rowWindow.value.end));
+  const conversationSlots = new ImRowSlots();
+  const visibleConversationSlots = computed<Map<string, number>>((): Map<string, number> =>
+    conversationSlots.assign(visibleConversations.value.map((row: ImConvRow): string => row.convId)));
+
+  function conversationSlotKey(convId: string): string {
+    const slot = visibleConversationSlots.value.get(convId);
+    return slot == null ? "conversation-" + convId : "slot-" + slot;
+  }
+
+  const renderedScrollAnchor = ref<string>("");
+  const sampleWindow = createImWorkSampler("/pages/message/message", "conversation_window");
+
+  function updateRowWindow(offset: number): void {
+    const count = props.conversations.length;
+    const next = conversationWindow(count, offset);
+    const previous = rowWindow.value;
+    if (next.start == previous.start && next.end == previous.end && next.afterStyle == previous.afterStyle) return;
+    rowWindow.value = next;
+    sampleWindow("update", count, next.end - next.start, 0);
+  }
+
+  const requestedScrollTop = ref<number>(0);
+
+  function restoreConversationWindow(current: ImConvRow[], previous: ImConvRow[]): void {
+    const oldOffset = paneScrollTop;
+    const target = refreshedConversationOffset(previous, current, oldOffset, convRowHeight);
+    updateRowWindow(target);
+    if (target == oldOffset) return;
+    renderedScrollAnchor.value = "";
+    paneScrollTop = target;
+    if (requestedScrollTop.value != target) {
+      requestedScrollTop.value = target;
+    } else {
+      // A user scroll does not change the last programmatic scroll-top prop.
+      requestedScrollTop.value = oldOffset;
+      nextTick((): void => { if (paneScrollTop == target) requestedScrollTop.value = target; });
+    }
+  }
+  watch((): ImConvRow[] => props.conversations, restoreConversationWindow);
+  watch((): string => props.scrollAnchor, (anchor: string): void => {
+    renderedScrollAnchor.value = "";
+    if (anchor.length == 0) return;
+    const index = props.conversations.findIndex((row: ImConvRow): boolean => "row-" + row.convId == anchor);
+    if (index < 0) return;
+    paneScrollTop = index * convRowHeight;
+    updateRowWindow(paneScrollTop);
+    nextTick((): void => {
+      if (props.scrollAnchor == anchor) renderedScrollAnchor.value = anchor;
+    });
+  });
+
   let pullCandidate = false;
   let pullDragging = false;
   let pullStartX = 0;
@@ -207,108 +278,6 @@
   }
 
   onUnmounted((): void => { unlockPullReboundScroll(); });
-
-  // #ifdef APP-HARMONY
-  // 鸿蒙只借 refresher 获取 scroll-view 接管后的连续下拉位移。阈值放到最大拖距之外，
-  // 不让原生刷新进入停靠态；是否进入会话仍由 tab-shell 的统一 Stage 阈值裁决。
-  const HARMONY_REFRESHER_THRESHOLD = PULL_MAX_DISTANCE + 1;
-  const HARMONY_PULL_SETTLE_MS = 300;
-
-  let harmonyPullActive = false;
-  let harmonyPullReleased = false;
-  let harmonyPullSettleTimer = 0;
-  const harmonyPullSettling = ref<boolean>(false);
-  const harmonyPullPaneStyle = ref<string>("top: 0px;");
-
-  /** refresher 会在 scroll-view 视口顶部插入原生空槽并把整段内容下推。只移动内部
-   *  body 无法越过原生视口的裁剪边界，真机仍会在 header 下露白。这里把 scroll-view
-   *  自身顶边反向上提、底边固定在裁剪容器底部：原生内容下移与视口上提互相抵消，
-   *  页面最终只保留 tab-shell Stage 的整页位移，列表与 header 同步下拉且中间不露槽。 */
-  function compensateHarmonyNativePull(distance: number): void {
-    harmonyPullPaneStyle.value = distance > 0
-      ? "top: -" + distance + "px;"
-      : "top: 0px;";
-  }
-
-  function resetHarmonyPullGesture(): void {
-    if (harmonyPullSettleTimer != 0) clearTimeout(harmonyPullSettleTimer);
-    harmonyPullSettleTimer = 0;
-    harmonyPullSettling.value = false;
-    harmonyPullActive = false;
-    harmonyPullReleased = false;
-    pullDragging = false;
-    pullCandidate = false;
-    pullStartAt = 0;
-    pullDistance = 0;
-    compensateHarmonyNativePull(0);
-  }
-
-  /** 松手后先停用鸿蒙原生 refresher 与纵向滚动，避免 Stage 已回顶时原生容器
-   *  继续执行剩余回弹/惯性动画，造成列表再甩一下或闪动。 */
-  function settleHarmonyPullGesture(): void {
-    harmonyPullSettling.value = true;
-    if (harmonyPullSettleTimer != 0) clearTimeout(harmonyPullSettleTimer);
-    nextTick((): void => {
-      if (harmonyPullSettling.value) compensateHarmonyNativePull(0);
-    });
-    harmonyPullSettleTimer = setTimeout((): void => {
-      harmonyPullSettleTimer = 0;
-      harmonyPullSettling.value = false;
-      harmonyPullActive = false;
-      harmonyPullReleased = false;
-      pullDragging = false;
-      pullCandidate = false;
-      pullStartAt = 0;
-      pullDistance = 0;
-      compensateHarmonyNativePull(0);
-    }, HARMONY_PULL_SETTLE_MS);
-  }
-
-  function finishHarmonyPullGesture(): void {
-    if (!harmonyPullActive || harmonyPullReleased) return;
-    harmonyPullReleased = true;
-    const elapsed = Math.max(1, Date.now() - pullStartAt);
-    settleHarmonyPullGesture();
-    emit("pull-gesture-end", pullDistance, (pullDistance * 1000) / elapsed);
-  }
-
-  function handleHarmonyPulling(eventValue: Any): void {
-    if (harmonyPullSettling.value) return;
-    const e = eventValue as UniRefresherEvent;
-    const distance = Math.max(0, Math.min(e.detail.dy, PULL_MAX_DISTANCE));
-    compensateHarmonyNativePull(distance);
-    if (!props.pullEntryEnabled || props.menuVisible || props.scrollLocked || paneScrollTop > 1) return;
-    if (distance <= 0) return;
-    if (!harmonyPullActive) {
-      harmonyPullActive = true;
-      harmonyPullReleased = false;
-      pullDragging = true;
-      if (pullStartAt == 0) pullStartAt = Date.now();
-      emit("pull-gesture-start");
-    }
-    pullDistance = distance;
-    if (!harmonyPullReleased) emit("pull-gesture-move", distance);
-  }
-
-  function handleHarmonyPullRelease(): void {
-    finishHarmonyPullGesture();
-  }
-
-  function handleHarmonyPullRestore(): void {
-    // 个别鸿蒙 runtime 不派 touchend/abort，只在回弹结束派 restore。
-    finishHarmonyPullGesture();
-    if (!harmonyPullSettling.value) resetHarmonyPullGesture();
-  }
-
-  watch((): boolean => props.pullEntryEnabled && !props.menuVisible && !props.scrollLocked, (enabled: boolean): void => {
-    if (!enabled && harmonyPullActive) emit("pull-gesture-cancel");
-    if (!enabled) resetHarmonyPullGesture();
-  });
-
-  onUnmounted((): void => {
-    resetHarmonyPullGesture();
-  });
-  // #endif
 
   // #ifdef APP-ANDROID
   // Android scroll-view 会在超过 touch slop 后截获 touchmove。使用项目已有的原生
@@ -448,6 +417,14 @@
     pullDistance = 0;
   }
 
+  // #ifdef APP-HARMONY
+  watch((): boolean => !props.menuVisible && !props.scrollLocked, (enabled: boolean): void => {
+    if (enabled) return;
+    if (pullDragging) emit("pull-gesture-cancel");
+    resetPullGesture();
+  });
+  // #endif
+
   /** 列表内 touchmove 上抛：右滑露出录音层由页面 movePartnerVoiceDrag 跟手；
    *  原生滚动会吞掉部分 move，页面根 view 收不全，故此处补一条。
    *  ★须定义在 handlePaneTouchMove 之前（UTS 不提升，前向引用报 error18）。 */
@@ -458,30 +435,36 @@
   function handlePaneScroll(eventValue: Any): void {
     const e = eventValue as UniScrollEvent;
     paneScrollTop = Math.max(0, e.detail.scrollTop);
-    emit("scroll");
+    updateRowWindow(paneScrollTop);
+    emit("scroll", Math.floor(paneScrollTop / convRowHeight));
   }
 
   function handlePaneTouchStart(eventValue: Any): void {
     const e = eventValue as UniTouchEvent;
     if (e.touches.length == 0) return;
-    // #ifdef APP-HARMONY
-    // 鸿蒙部分 runtime 在松手回弹结束后不派 refresherrestore，上一轮会停在
-    // active=true / released=true。新手势必须在 touchstart 清掉残留状态，
-    // 否则 pulling 只推动 scroll-view 原生内容，不再向 Stage 派 start/move。
-    if (!harmonyPullSettling.value && (harmonyPullActive || harmonyPullReleased)) resetHarmonyPullGesture();
-    // #endif
     // #ifdef APP-ANDROID
     // 下拉手势由原生桥接管；页面触摸事件仍上抛给列表点击/长按守卫。
     emit("pane-touchstart", e);
     return;
     // #endif
     const touch = e.touches[0];
+    // #ifdef APP-HARMONY
+    pullStartX = touch.screenX;
+    pullStartY = touch.screenY;
+    // #endif
+    // #ifndef APP-HARMONY
     pullStartX = touch.clientX;
     pullStartY = touch.clientY;
+    // #endif
     pullStartAt = Date.now();
     pullDistance = 0;
     pullDragging = false;
+    // #ifdef APP-HARMONY
+    pullCandidate = !props.menuVisible && !props.scrollLocked && paneScrollTop <= 1;
+    // #endif
+    // #ifndef APP-HARMONY
     pullCandidate = props.pullEntryEnabled && !props.menuVisible && paneScrollTop <= 1;
+    // #endif
     emit("pane-touchstart", e);
   }
 
@@ -491,16 +474,22 @@
     // #ifdef APP-ANDROID
     return;
     // #endif
-    // #ifdef APP-HARMONY
-    // 鸿蒙 scroll-view 接管纵向拖动后普通 touchmove 不连续，统一由 refresherpulling 喂 Stage。
-    return;
-    // #endif
     if (!pullCandidate) return;
     const e = eventValue as UniTouchEvent;
     if (e.touches.length == 0) return;
     const touch = e.touches[0];
+    // #ifdef APP-HARMONY
+    const dx = touch.screenX - pullStartX;
+    const dy = touch.screenY - pullStartY;
+    // #endif
+    // #ifndef APP-HARMONY
     const dx = touch.clientX - pullStartX;
     const dy = touch.clientY - pullStartY;
+    // #endif
+    // #ifdef APP-HARMONY
+    // 等到方向明确再判定，忽略按住时微小的横向或反向漂移。
+    if (!pullDragging && Math.max(Math.abs(dx), Math.abs(dy)) < 6) return;
+    // #endif
     if (dy <= 0 || Math.abs(dx) > Math.abs(dy) * 0.85) {
       if (pullDragging) {
         // #ifdef APP-IOS
@@ -521,18 +510,19 @@
     // 一旦确认是 Stage 下拉，本轮后续 move（包括快速反向上滑）都不再交给列表。
     e.preventDefault();
     // #endif
+    // #ifdef APP-HARMONY
+    // 直接读取触点位移，保持原来的触发距离，列表不启用原生下拉回弹。
+    pullDistance = Math.min(PULL_MAX_DISTANCE, dy);
+    // #endif
+    // #ifndef APP-HARMONY
     pullDistance = dampPullDistance(dy);
+    // #endif
     emit("pull-gesture-move", pullDistance);
   }
 
   function handlePaneTouchEnd(eventValue: Any): void {
     const e = eventValue as UniTouchEvent;
     // #ifdef APP-ANDROID
-    emit("pane-touchend", e);
-    return;
-    // #endif
-    // #ifdef APP-HARMONY
-    finishHarmonyPullGesture();
     emit("pane-touchend", e);
     return;
     // #endif
@@ -550,13 +540,6 @@
   function handlePaneTouchCancel(eventValue: Any): void {
     const e = eventValue as UniTouchEvent;
     // #ifdef APP-ANDROID
-    emit("pane-touchcancel", e);
-    return;
-    // #endif
-    // #ifdef APP-HARMONY
-    // scroll-view 开始接管下拉时可能先派 touchcancel；已有 refresher 手势时等待
-    // abort/restore 裁决，不能在这里提前取消 Stage。
-    if (!harmonyPullActive) resetPullGesture();
     emit("pane-touchcancel", e);
     return;
     // #endif
@@ -606,17 +589,28 @@
 
 <style lang="scss" scoped>
   /* scroll-view 视口用新底色，仅在列表内容不足时露出。 */
-  .im-pane { height: 100%; background-color: #f7f7f8; }
-  .im-pane-clip { height: 100%; position: relative; overflow: hidden; }
-  .im-pane--harmony { position: absolute; left: 0; right: 0; bottom: 0; height: auto; }
+  .im-pane { height: 100%; background-color: $nuwax-page-bg; }
   /* 实际列表内容保持原来的白底；不再 min-height:100%，否则白底会铺满空白区。 */
   .im-pane-body { background-color: #ffffff; }
   .im-state { padding: 100px 24px; display: flex; flex-direction: column; align-items: center; }
   .im-state__text { font-size: 14px; line-height: 20px; color: #94929c; }
   .im-foot { padding: 14px 0 22px; display: flex; flex-direction: row; justify-content: center; }
   .im-foot__text { font-size: 12px; line-height: 17px; color: #c0bec8; }
-  .chat-item { display: flex; flex-direction: row; align-items: center; padding: 10.5px 16px; }
-  .chat-item--pinned { background-color: #f7f6fb; }
+  /* 外壳纵向：行内容 + 底部分割线（行内边距下沉到 __row，分割线才能贴行底且不压头像列） */
+  .chat-item { display: flex; flex-direction: column; padding: 0; }
+  .chat-item__row { display: flex; flex-direction: row; align-items: center; padding: 10.5px 16px; }
+  /* 文案区分割线：起点=行左内边距 16 + 头像 46 + 头像右间距 14 = 76px，
+     头像列下方留白不画线（同微信/飞书会话列表） */
+  /* #ifndef APP-IOS */
+  .chat-item__divider { height: 0.5px; margin-left: 76px; background-color: #f0eff4; }
+  /* #endif */
+  /* #ifdef APP-IOS */
+  /* iOS 的 0.5px 图层边缘不做抗锯齿，行高带小数（行内距 10.5px、文案行高 20.5px）时
+     该层会被就近取整成 0 物理像素 → 整行线消失，浅色更看不出来。
+     改 1px 高 + 半透明：总墨量仍≈0.5px，几何上恒有 ≥1 物理像素可见。 */
+  .chat-item__divider { height: 1px; margin-left: 76px; background-color: rgba(240, 239, 244, 0.6); }
+  /* #endif */
+  .chat-item--pinned { background-color: #f7f7f9; }
   .chat-item--active { background-color: #eceaf3; }
   .chat-item--menu-on { background-color: #eceaf3; }
 </style>

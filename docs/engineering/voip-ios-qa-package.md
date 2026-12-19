@@ -2,7 +2,7 @@
 
 ## 构建与校验
 
-从移动端 `feat-2026.11` 开始。准备好 Xcode（真机联调用过 27.2）、HBuilderX 5.34、XcodeGen、CocoaPods、Node.js 和 `pnpm install --frozen-lockfile` 安装的项目依赖。启动 HBuilderX 并导入移动端 checkout。首次打包会下载 DCloud 的 iOS 5.34 离线 SDK 到 `out/voip-native-work/ios-sdk/`。已有相同版本时，可以用 `UNIAPPX_SDK_ROOT` 指定 `UniAppX-iOS@5.34` 目录。
+从移动端 `feat-2026.11` 开始。准备好 Xcode（真机联调用过 27.2）、HBuilderX 5.34、XcodeGen、CocoaPods、Node.js 和 `pnpm install --frozen-lockfile` 安装的项目依赖。启动 HBuilderX 并导入移动端 checkout。首次打包会下载 DCloud 的 iOS 5.34 离线 SDK 到 `out/ios-sdk/`。已有相同版本时，可以用 `UNIAPPX_SDK_ROOT` 指定 `UniAppX-iOS@5.34` 目录。
 
 本机签名配置保存在项目内被 Git 忽略的 `scripts/local-secrets.env`，也可以设置 `NUWAX_SIGNING_ENV` 指向其他本机受控配置。先将 Apple Development 证书和私钥导入钥匙串，并在 Xcode 安装描述文件。参考 [签名配置示例](../../scripts/local-secrets.env.example)，填写 `DCLOUD_APPKEY`、`IOS_DEVELOPMENT_TEAM`、`IOS_PROVISIONING_PROFILE_UUID` 和 `IOS_PROVISIONING_PROFILE_PATH`。Getui 客户端配置由 `NUWAX_IOS_UNIPUSH_CLIENT_IPA` 指定的同应用基座提供，请保存在 `unpackage/debug` 之外。脚本验签时核对包名与 Getui 客户端配置。证书、描述文件、密钥、SDK 和签名包通过团队渠道管理。
 
@@ -37,25 +37,25 @@ HBuilderX 生成本地 iOS 发行资源，随后离线 SDK 构建 Debug 原生�
 
 产物位置：
 
-- `out/voip-business-packages/Nuwax-iOS-Test-<时间>.ipa`：发给同事安装的完整包。
+- `out/ios-packages/Nuwax-iOS-Test-<时间>.ipa`：发给同事安装的完整包。
 - 同名 `.sha256`：文件完整性校验。
 - `Nuwax-iOS-Test-latest.ipa`：最新包的本地软链，转发时选择实际 IPA 文件。
-- `out/voip-business-packages/ios-qa-verification.json`：内置资源与当前原生模块摘要核对结果；未固定域名时 `apiOrigin` 为 null。
+- `out/ios-packages/ios-qa-verification.json`：内置资源与当前原生模块摘要核对结果；未固定域名时 `apiOrigin` 为 null。
 
-`verify-business-qa-ios.py` 校验包名、真实产品名称、发行宿主模式、后台模式、无 DebugServe、导出资源和内置资源逐文件一致、当前原生 Swift 实现一致及有效签名。它不将服务地址固定为测试环境。签名与构建通过仍不代表实机启动或通话矩阵已验收。
+`scripts/packaging/ios/verify-ios-tester.py` 校验包名、真实产品名称、发行宿主模式、后台模式、无 DebugServe、导出资源和内置资源逐文件一致、当前原生 Swift 实现一致及有效签名。它不将服务地址固定为测试环境。签名与构建通过仍不代表实机启动或通话矩阵已验收。
 
 ## 首次安装与覆盖更新
 
 iPhone 解锁后用 USB 连接 Mac，确认信任电脑并开启开发者模式。运行 `xcrun devicectl list devices`，核对机型，再复制该行的 **Identifier**。注册开发描述文件时使用的是设备 UDID。
 
-从仓库根目录运行 [安装脚本](../../scripts/voip-native/install-nuwax-ios.sh)。iPhone 13 和 iPhone 16 使用相同命令，每次传入目标设备的 Identifier 和本次构建的 IPA。脚本也接受打包生成的 `out/voip-business-qa-ios-derived/Build/Products/Debug-iphoneos/UniAppX.app`。
+从仓库根目录运行 [安装脚本](../../scripts/packaging/ios/install-nuwax-ios.sh)。iPhone 13 和 iPhone 16 使用相同命令，每次传入目标设备的 Identifier 和本次构建的 IPA。脚本也接受打包生成的 `out/ios-host-tester-derived/Build/Products/Debug-iphoneos/UniAppX.app`。
 
 ```bash
 xcrun devicectl list devices
 COREDEVICE_ID='替换为目标 iPhone 的 Identifier'
 IPA='/path/to/Nuwax-iOS-Test-本次时间戳.ipa'
 shasum -a 256 "$IPA"
-bash scripts/voip-native/install-nuwax-ios.sh "$COREDEVICE_ID" "$IPA"
+bash scripts/packaging/ios/install-nuwax-ios.sh "$COREDEVICE_ID" "$IPA"
 ```
 
 首次安装和更新都用上述脚本。它先验证 `com.nuwax.app` 的签名，直接安装或覆盖，再回读手机上的版本和构建号。出现「设备回读通过」后，在手机上打开「女娲伙伴」，确认能进入 App。两次打包可能沿用同一版本和构建号，交接时请记录本次 IPA 的 SHA-256。Apple Configurator 也可用于安装已签名的 IPA。

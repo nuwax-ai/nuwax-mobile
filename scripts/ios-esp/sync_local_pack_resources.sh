@@ -5,7 +5,7 @@
 # 产物默认在仓库 unpackage/resources/app-ios/
 #
 # 环境变量：
-#   UNIAPPX_SDK_ROOT   UniAppX-iOS@5.15 根（含 UniAppXDemo/）
+#   UNIAPPX_SDK_ROOT   UniAppX-iOS@<版本> 根（含 UniAppXDemo/），版本同 NUWAX_HX_VERSION，当前 5.34
 #   APP_RESOURCES_DIR  HX 本地打包资源根，默认 <repo>/unpackage/resources/app-ios
 #   APPID              默认 __UNI__8BF05E4
 #   XCFRAMEWORKS_DIR   预编译 xcframework 目录（拷到 SDK/Libs）；可选

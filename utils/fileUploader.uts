@@ -101,6 +101,10 @@ function resolveFailMessage(
 export class UploadResult {
   success: boolean = false;
   file?: UploadFileInfo;
+  // #ifdef APP
+  /** 上传实际使用的本机路径，供发送端预览。不要放入对外传递的 UploadFileInfo。 */
+  uploadPath: string = "";
+  // #endif
   error?: string;
 }
 
@@ -242,7 +246,6 @@ function prepareUploadFilePath(filePath: string, uid: string, fallbackExtension:
       );
       copyStreamTo(new FileInputStream(new File(filePath)), new FileOutputStream(plainTarget));
       const renamedPath = plainTarget.getAbsolutePath();
-      console.log("[fileUploader] materialized extensionless path=" + renamedPath);
       return renamedPath;
     }
     const uri = Uri.parse(filePath);
@@ -281,10 +284,8 @@ function prepareUploadFilePath(filePath: string, uid: string, fallbackExtension:
     );
     copyStreamTo(input, new FileOutputStream(target));
     const resolvedPath = target.getAbsolutePath();
-    console.log("[fileUploader] materialized content uri path=" + resolvedPath);
     return resolvedPath;
   } catch (error) {
-    console.error("[fileUploader] materialize content uri failed:", error);
     throw error;
   }
   // #endif
@@ -394,6 +395,26 @@ export function uploadSingleFile(
   const progressCallback = onProgress;
 
   return new Promise((resolve, _reject) => {
+    let settled = false;
+    let watchdog = 0;
+    let task: UploadTask | null = null;
+    let lastProgress = -1;
+    const finish = (result: UploadResult): void => {
+      if (settled) return;
+      settled = true;
+      if (watchdog != 0) clearTimeout(watchdog);
+      watchdog = 0;
+      resolve(result);
+    };
+    const armWatchdog = (): void => {
+      if (watchdog != 0) clearTimeout(watchdog);
+      watchdog = setTimeout((): void => {
+        watchdog = 0;
+        if (settled) return;
+        finish(createFailedUploadResult(t("Mobile.FileUploader.networkError")));
+        task?.abort();
+      }, 180000);
+    };
     let uploadPath = filePath;
     try {
       uploadPath = prepareUploadFilePath(
@@ -402,20 +423,20 @@ export function uploadSingleFile(
         pathExtensionOf(displayFileName),
       );
     } catch (_prepareError) {
-      resolve(createFailedUploadResult(t("Mobile.FileUploader.uploadFailed")));
+      finish(createFailedUploadResult(t("Mobile.FileUploader.uploadFailed")));
       return;
     }
     if (uploadPath.length == 0) {
       // iOS 沙盒临时件已被系统清理（App 重启/更新后 tmp、Inbox 会清空）：
       // 明确让用户重新选择，不要让 uploadFile 报无从理解的 "Illegal file"
-      resolve(createFailedUploadResult(t("Mobile.Message.sendFileExpired")));
+      finish(createFailedUploadResult(t("Mobile.Message.sendFileExpired")));
       return;
     }
     const lastSegment = uploadPath.split("/").pop();
     const fileName = orString(lastSegment as any, "file");
     const formDataObj = new UTSJSONObject();
     formDataObj["type"] = "tmp";
-    const uploadTask: UploadTask = uni.uploadFile({
+    task = uni.uploadFile({
       url: getUploadFileAction(),
       filePath: uploadPath,
       name: "file",
@@ -423,34 +444,18 @@ export function uploadSingleFile(
       formData: formDataObj,
       success: (res) => {
         try {
-          const rawPreview = res.data != null ? `${res.data}` : "(null)";
-          console.log(
-            "[fileUploader] response statusCode=" +
-              res.statusCode +
-              " body=" +
-              rawPreview
-          );
           const resultObj = parseUploadResponseData(res.data);
           if (resultObj == null) {
             // 非 2xx 的响应体是网关/代理的 HTML 错误页（413=body 超限、504=上传超时等），
             // parse 必然失败——按状态码给可行动文案，不再误导性报「解析响应失败」
             if (res.statusCode == 413) {
-              console.error(
-                "[fileUploader] 上传被拒 413 (请求体超限), data=" + rawPreview
-              );
-              resolve(
+              finish(
                 createFailedUploadResult(t("Mobile.FileUploader.tooLarge")),
               );
               return;
             }
             if (res.statusCode != 200) {
-              console.error(
-                "[fileUploader] 上传收到非 200 响应 statusCode=" +
-                  res.statusCode +
-                  " data=" +
-                  rawPreview
-              );
-              resolve(
+              finish(
                 createFailedUploadResult(
                   t("Mobile.FileUploader.uploadFailed") +
                     " (HTTP " +
@@ -460,13 +465,7 @@ export function uploadSingleFile(
               );
               return;
             }
-            console.error(
-              "[fileUploader] 解析上传响应失败, statusCode=" +
-                res.statusCode +
-                " data=" +
-                rawPreview
-            );
-            resolve(
+            finish(
               createFailedUploadResult(t("Mobile.FileUploader.parseFailed")),
             );
             return;
@@ -498,10 +497,14 @@ export function uploadSingleFile(
             uploadedFile.status = UploadFileStatus.done;
             uploadedFile.percent = 100;
             uploadedFile.response = resultObj;
-            resolve(createSuccessUploadResult(uploadedFile));
+            const result = createSuccessUploadResult(uploadedFile);
+            // #ifdef APP
+            result.uploadPath = uploadPath;
+            // #endif
+            finish(result);
           } else {
             const dataMessage = readObjectField(dataObj, "message");
-            resolve(
+            finish(
               createFailedUploadResult(
                 resolveFailMessage(
                   dataMessage,
@@ -511,39 +514,29 @@ export function uploadSingleFile(
               ),
             );
           }
-        } catch (error) {
-          console.error("[fileUploader] 解析上传响应失败:", error);
-          resolve(
+        } catch (_error) {
+          finish(
             createFailedUploadResult(t("Mobile.FileUploader.parseFailed")),
           );
         }
       },
       fail: (error) => {
-        console.error("[fileUploader] 上传失败:", error);
-        const errorObj = error as UTSJSONObject;
-        // iOS 系统 NSError 细节藏在 cause.message（errMsg 只有一句无用的
-        // "request system error"）：一并透出，避免「未能完成操作。（NSURLErrorDomain…）」只进日志不进 toast
-        let reason = orString(
-          readObjectField(errorObj, "errMsg"),
-          t("Mobile.FileUploader.networkError"),
-        );
-        const causeRaw = readObjectField(errorObj, "cause");
-        if (causeRaw != null && typeof causeRaw == "object") {
-          const causeObj = causeRaw as UTSJSONObject;
-          const causeMsg = orString(readObjectField(causeObj, "message"), "");
-          if (causeMsg.length > 0) {
-            reason = `${reason} (${causeMsg})`;
-          }
-        }
-        resolve(createFailedUploadResult(reason));
+        // UploadFileFail is a native IUniError on App, not a UTSJSONObject.
+        let reason = error.errMsg != null && error.errMsg.length > 0 ? error.errMsg : t("Mobile.FileUploader.networkError");
+        // #ifdef APP
+        const cause = error.cause;
+        if (cause != null && cause.message != null && cause.message!.length > 0) reason = `${reason} (${cause.message!})`;
+        // #endif
+        finish(createFailedUploadResult(reason));
       },
     });
 
-    if (progressCallback != null) {
-      uploadTask.onProgressUpdate((res: OnProgressUpdateResult) => {
-        progressCallback(res.progress);
-      });
-    }
+    if (!settled) armWatchdog();
+    task?.onProgressUpdate((res: OnProgressUpdateResult) => {
+      if (settled) return;
+      if (res.progress > lastProgress) { lastProgress = res.progress; armWatchdog(); }
+      if (progressCallback != null) progressCallback(res.progress);
+    });
   });
 }
 

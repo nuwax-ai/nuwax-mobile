@@ -18,6 +18,7 @@ export class MeetingNativeAudio {
   static nativeStart: MeetingNativeAudioStart | undefined
   static nativeStop: MeetingNativeAudioStop | undefined
   static nativeMute: MeetingNativeAudioMute | undefined
+  static nativeRemoteAudioMute: MeetingNativeAudioMute | undefined
 
   static bind(context: common.UIAbilityContext): void {
     MeetingNativeAudio.context = context
@@ -42,5 +43,9 @@ export class MeetingNativeAudio {
 
   static mute(muted: boolean): void {
     MeetingNativeAudio.nativeMute?.(muted)
+  }
+
+  static setRemoteAudioMuted(muted: boolean): void {
+    MeetingNativeAudio.nativeRemoteAudioMute?.(muted)
   }
 }

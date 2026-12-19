@@ -3,6 +3,7 @@
  * 各端复用服务端令牌和会议协议，每次只管理本端的一场会议。插件未就绪时只展示会议信息。
  */
 
+import { trackDiagnostic } from "@/utils/diagnostics/index";
 import { SUCCESS_CODE } from "@/constants/codes.constants";
 import { apiImMeetingIssueToken, apiImMeetingPublicRoomSafe, apiImMeetingTakeShareHolder, apiImMeetingGuestReleaseShareHolder, meetingShareReleaseEndpoint } from "@/servers/imMeeting";
 import { apiResCode, apiResData } from "@/utils/apiResponse";
@@ -27,6 +28,7 @@ import {
   setCameraEnabled as livekitSetCamera,
   setHandRaised as livekitSetHandRaised,
   setMicEnabled as livekitSetMic,
+  setRemoteAudioMuted as livekitSetRemoteAudioMuted,
   setSpeakerEnabled as livekitSetSpeaker,
   switchCamera as livekitSwitchCamera,
   sendMeetingMessage as livekitSendMeetingMessage,
@@ -54,6 +56,7 @@ import { remoteVideoIdentities as livekitRemoteVideoIdentities } from "@/uni_mod
 // #ifdef APP-HARMONY
 import { hasNativeVoipCall } from "@/uni_modules/nuwax-voip";
 import {
+  hasActiveSession as livekitHasActiveSession,
   isMicEnabled as livekitMicEnabled,
   isCameraEnabled as livekitCameraEnabled,
   isSpeakerEnabled as livekitSpeakerEnabled,
@@ -177,12 +180,32 @@ function readNumOr(obj: UTSJSONObject, key: string, fallback: number): number {
   return parsed != parsed ? fallback : parsed;
 }
 
+let diagnosticMeetingState = "idle";
+let diagnosticMeetingAttempt = 0;
+let diagnosticMeetingStartedAt = 0;
+
+function recordMeetingState(): void {
+  try {
+    const next = state.connected ? "connected" : (state.connecting ? "connecting" : (state.errorText.length > 0 ? "failed" : "idle"));
+    if (next != diagnosticMeetingState) {
+      const before = diagnosticMeetingState;
+      diagnosticMeetingState = next;
+      const duration = diagnosticMeetingStartedAt > 0 ? Math.max(0, Date.now() - diagnosticMeetingStartedAt) : 0;
+      const knownReasons = ["ended", "cancelled", "notStarted", "banned", "passcode", "full", "token", "exception", "connect"];
+      const reason = state.errorText.length == 0 ? "none" : (knownReasons.includes(state.errorText) ? state.errorText : "native_error");
+      trackDiagnostic("media.session.state", { durationMs: duration, fields: `kind=meeting attempt=${diagnosticMeetingAttempt} from=${before} to=${next} reason=${reason} background=${appForeground ? 0 : 1}` });
+    }
+  } catch (_error) { /* Diagnostics must not interrupt meeting state updates. */ }
+}
+
 function changed(): void {
+  recordMeetingState();
   eventBus.emit(MEETING_MEDIA_CHANGED_EVENT, {});
 }
 
 function resetState(): void {
   state = new MeetingMediaState();
+  recordMeetingState();
   activeRoom = "";
   activeMeetingToken = "";
   backgroundSessionReady = false;
@@ -346,6 +369,7 @@ function syncMeetingPresentation(): void {
 }
 
 export function meetingMediaSetPageVisible(visible: boolean): void {
+  trackDiagnostic("media.presentation", { fields: `kind=meeting attempt=${diagnosticMeetingAttempt} visible=${visible ? 1 : 0} background=${appForeground ? 0 : 1}` });
   meetingPageVisible = visible;
   if (visible) minimized = false;
   syncMeetingPresentation();
@@ -602,6 +626,9 @@ export async function meetingMediaConnect(options: MeetingMediaOptions): Promise
     // 插件未随包：不发请求、不改状态，交给页面显示「接入中」
     return false;
   }
+  diagnosticMeetingAttempt += 1;
+  diagnosticMeetingStartedAt = Date.now();
+  trackDiagnostic("media.session.start", { fields: `kind=meeting attempt=${diagnosticMeetingAttempt} source=join background=${appForeground ? 0 : 1}` });
   state.connecting = true;
   nativeResumeAllowed = false;
   backgroundSessionReady = false;
@@ -723,6 +750,7 @@ export async function meetingMediaConnect(options: MeetingMediaOptions): Promise
  * 离开会议：只断自己，不删房（对齐 PC「仅退出」；结束会议是主持人动作，走服务端删房）。
  */
 export async function meetingMediaDisconnect(): Promise<boolean> {
+  trackDiagnostic("media.session.end", { fields: `kind=meeting attempt=${diagnosticMeetingAttempt} source=disconnect background=${appForeground ? 0 : 1}` });
   connectGeneration += 1;
   // 停掉连接结果轮询，避免退房后还把状态改回 connected
   stopConnectPoll();
@@ -819,6 +847,16 @@ export function meetingMediaSetSpeaker(on: boolean): void {
   // #ifdef APP-HARMONY
   try {
     if (!hasNativeVoipCall()) livekitSetSpeaker(on);
+  } catch (_error) {}
+  // #endif
+}
+
+/** 只静音本机播放的远端会议音轨，不影响本机麦克风与房间内其他成员。 */
+export function meetingMediaSetRemoteAudioMuted(muted: boolean): void {
+  if (!state.connected) return;
+  // #ifdef APP-ANDROID || APP-IOS || APP-HARMONY
+  try {
+    livekitSetRemoteAudioMuted(muted);
   } catch (_error) {}
   // #endif
 }
@@ -1143,6 +1181,9 @@ export function meetingMediaReconcile(expectedRoom: string = ""): void {
   try {
     if (!state.connected) return;
     if (!livekitIsConnected()) {
+      // ArkWeb reports `connecting` while restoring the retained meeting seat.
+      // Keep page state and participant polling alive until that attempt succeeds or fails.
+      if (livekitHasActiveSession()) return;
       void meetingMediaDisconnect();
       return;
     }

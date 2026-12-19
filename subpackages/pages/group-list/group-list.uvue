@@ -1,0 +1,565 @@
+<template>
+  <view class="gl-page">
+    <custom-nav-bar
+      :title="t('Mobile.Message.myGroups')"
+      backgroundColor="#FFFFFF"
+      hasSafetyZone
+      :showBack="true"
+      :centerTitle="true"
+    >
+    </custom-nav-bar>
+
+    <view class="gl-search">
+      <view class="gl-search__box">
+        <svg-icon name="icon-Search" size="16" unit="px" color="#9999a3" />
+        <input
+          class="gl-search__input"
+          v-model="query"
+          :placeholder="t('Mobile.Message.groupListSearchPlaceholder')"
+          placeholder-style="color:#b0aebc"
+        />
+        <view v-if="query.length > 0" class="gl-search__clear" @click="clearQuery">
+          <svg-icon name="icon-X" size="12" unit="px" color="#9999a3" />
+        </view>
+      </view>
+    </view>
+
+    <view class="gl-container">
+      <scroll-view class="gl-scroll" @scroll="onGroupScroll" direction="vertical" :show-scrollbar="false">
+        <view v-if="loading && filteredRows.length == 0" class="gl-state">
+          <text class="gl-state__text">{{ t("Mobile.Page.loadingMore") }}</text>
+        </view>
+        <view v-else-if="loadFailed && filteredRows.length == 0" class="gl-state" @click="loadGroups(false)">
+          <text class="gl-state__text">{{ t("Mobile.Message.loadFailed") }}</text>
+        </view>
+        <view v-else-if="filteredRows.length == 0" class="gl-state">
+          <text class="gl-state__text">{{ query.length > 0 ? t("Mobile.Message.imSearchEmpty") : t("Mobile.Message.groupListEmpty") }}</text>
+        </view>
+        <template v-else>
+          <view class="gl-list">
+            <view :style="groupRange.beforeStyle" />
+            <view
+              v-for="(row, index) in visibleGroups"
+              :key="row.convId"
+              class="gl-row"
+              hover-class="gl-row--active"
+              @click="handleRowClick(row)"
+            >
+            <view class="gl-row__content">
+              <!-- 头像渲染与智联录群组行一致：真图 @load 前兜底层垫底，失败露出渐变取字 -->
+              <view class="gl-row__avatar-wrap">
+                <view
+                  v-if="row.avatarLoaded != true || row.avatarFailed == true"
+                  :class="row.fallbackMerged ? 'gl-row__avatar gl-row__avatar--solid' : 'gl-row__avatar'"
+                  :style="{ backgroundImage: row.fallbackMerged ? 'none' : avatarGradient(row.displayName) }"
+                >
+                  <image
+                    v-if="row.fallbackMerged"
+                    class="gl-row__avatar-glyph"
+                    :src="avatarDefaultGroup"
+                    mode="aspectFit"
+                  />
+                  <view v-else class="gl-row__avatar-fallback">
+                    <text :class="row.fallbackLine2.length > 0 ? 'gl-row__avatar-fallback-text gl-row__avatar-fallback-text--sm' : 'gl-row__avatar-fallback-text'">{{ row.fallbackLine1 }}</text>
+                    <text v-if="row.fallbackLine2.length > 0" class="gl-row__avatar-fallback-text gl-row__avatar-fallback-text--sm">{{ row.fallbackLine2 }}</text>
+                  </view>
+                </view>
+                <view
+                  v-if="row.avatarDisplay.length > 0 && row.avatarFailed != true"
+                  class="gl-row__avatar-clip"
+                >
+                  <image
+                    class="gl-row__avatar gl-row__avatar--img"
+                    :src="row.avatarDisplay"
+                    mode="aspectFill"
+                    :fade-show="false"
+                    @load="handleAvatarLoaded(row)"
+                    @error="handleAvatarError(row)"
+                  />
+                </view>
+              </view>
+              <view class="gl-row__body">
+                <text class="gl-row__name text-ellipsis">{{ groupDisplayName(row) }}</text>
+                <text v-if="rowMeta(row).length > 0" class="gl-row__meta text-ellipsis">{{ rowMeta(row) }}</text>
+              </view>
+              <view class="gl-row__arrow">
+                <text class="gl-row__arrow-text">›</text>
+              </view>
+            </view>
+            <!-- 行分隔线（智联录同款）：从文字起始处内缩，最后一行不画 -->
+            <view v-if="index + groupRange.start != filteredRows.length - 1" class="gl-row__divider" />
+            </view>
+            <view :style="groupRange.afterStyle" />
+          </view>
+          <view v-if="loadFailed" class="gl-state" @click="loadGroups(false)"><text class="gl-state__text">{{ t("Mobile.Common.retry") }}</text></view>
+        </template>
+        <view class="gl-tail" />
+      </scroll-view>
+    </view>
+
+  </view>
+</template>
+
+<script setup lang="uts">
+  import { useImListWindow } from "@/hooks/useImListWindow";
+  import { computed, ref, watch } from "vue";
+  import { onLoad, onShow, onUnload } from "@dcloudio/uni-app";
+  import type { RequestResponse } from "@/types/interfaces/request";
+  import { loadImGroupDirectory } from "@/servers/imGroupDirectory";
+  import { readNumber, readString } from "@/utils/imChatAttachments";
+  import { imAvatarDisplayUrl, resolveImAvatarDisplay } from "@/utils/imAvatarDisplay";
+  import { createConversationNavigation } from "@/utils/im/conversationNavigation";
+  import { readImGroupsCache, saveImGroupsCache } from "@/utils/im/imListCache";
+  import { emptyI18nParams, t as translateFn } from "@/utils/i18n";
+  import avatarDefaultGroup from "@/static/images/avatar-default-group.png";
+  import { ImConvRow } from "@/pages/message/components/im-row-models.uts";
+  import {
+    assignConvFallbacks,
+    avatarGradient as avatarGradientOf,
+    groupMemberLabel as groupMemberLabelOf,
+  } from "@/pages/message/components/im-row-helpers.uts";
+
+  import { setCurrentPageNavigationBarTitle } from "@/utils/system";
+  const t = (key: string): string => translateFn(key, emptyI18nParams(), "");
+
+  const avatarGradient = (name: string): string => avatarGradientOf(name);
+  const groupMemberLabel = (row: ImConvRow): string => groupMemberLabelOf(row);
+
+  /** 群组页大小：服务端 clamp 到 [1,100]，与智联录群组分类一致（超 100 再补分页）。 */
+
+  const rows = ref<ImConvRow[]>([]);
+  const query = ref<string>("");
+  const loading = ref<boolean>(false);
+  const loadFailed = ref<boolean>(false);
+  let inited = false;
+  let pageDisposed = false;
+
+  const conversationNavigation = createConversationNavigation(
+    "/subpackages/pages/group-list/group-list",
+    (): boolean => !pageDisposed,
+  );
+
+  function groupDisplayName(row: ImConvRow): string {
+    return row.displayName.length > 0 ? row.displayName : t("Mobile.Message.unnamedGroup");
+  }
+
+  /** 副标题：「N 人 · 老周: 收到…」（摘要为空只显示人数）。
+   *  ★群聊摘要由服务端 ImDigests 自带「发送者名: 」前缀（单聊不带），
+   *  这里不能再拼 lastSenderName，否则显示成「老周: 老周: 收到…」。 */
+  function rowMeta(row: ImConvRow): string {
+    let out = groupMemberLabel(row);
+    if (row.lastMsgDigest.length > 0) {
+      out += ` · ${row.lastMsgDigest}`;
+    }
+    return out;
+  }
+
+  const filteredRows = computed((): ImConvRow[] => {
+    const q = query.value.trim().toLowerCase();
+    if (q.length == 0) {
+      return rows.value;
+    }
+    const out: ImConvRow[] = [] as ImConvRow[];
+    const list = rows.value;
+    for (let i = 0; i < list.length; i++) {
+      if (groupDisplayName(list[i]).toLowerCase().indexOf(q) >= 0) {
+        out.push(list[i]);
+      }
+    }
+    return out;
+  });
+
+  const groupWindow = useImListWindow((): number => filteredRows.value.length, 58);
+  const groupRange = groupWindow.range;
+  const visibleGroups = computed((): ImConvRow[] => filteredRows.value.slice(groupRange.value.start, groupRange.value.end));
+  function onGroupScroll(e: UniScrollEvent): void { groupWindow.update(e.detail.scrollTop); }
+
+  function clearQuery(): void {
+    query.value = "";
+  }
+
+  function handleAvatarLoaded(row: ImConvRow): void {
+    if (row.avatarLoaded && !row.avatarFailed) return;
+    row.avatarLoaded = true;
+    row.avatarFailed = false;
+    groupWindow.refreshSoon();
+  }
+
+  function handleAvatarError(row: ImConvRow): void {
+    row.avatarFailed = true;
+    groupWindow.refreshSoon();
+  }
+
+  /** ConversationSummaryDto → 行模型（我的群组：convType=2）。 */
+  function readGroupRow(obj: UTSJSONObject): ImConvRow {
+    const row = new ImConvRow();
+    row.convId = readString(obj, "convId");
+    row.convType = readNumber(obj, "convType", 2);
+    row.displayName = readString(obj, "name");
+    row.avatarUrl = readString(obj, "avatar");
+    row.memberCount = readNumber(obj, "memberCount", 0);
+    row.lastSenderName = readString(obj, "lastSenderName");
+    row.lastMsgDigest = readString(obj, "lastMsgDigest");
+    row.lastMsgAt = readNumber(obj, "lastMsgAt", 0);
+    row.myRole = readNumber(obj, "myRole", 1);
+    row.unreadCount = readNumber(obj, "unreadCount", 0);
+    row.avatarDisplay = imAvatarDisplayUrl(row.avatarUrl, 92);
+    return row;
+  }
+
+  function parseRecords(records: UTSJSONObject[]): ImConvRow[] {
+    const out: ImConvRow[] = [] as ImConvRow[];
+    for (let i = 0; i < records.length; i++) {
+      // 已解散群不展示（status=2）
+      if (readNumber(records[i], "status", 1) == 2) {
+        continue;
+      }
+      const row = readGroupRow(records[i]);
+      if (row.convId.length > 0) {
+        out.push(row);
+      }
+    }
+    return out;
+  }
+
+  /** 批量解析头像展示地址（受保护 /api/f/ 地址换 Bearer；普通地址零请求透传）。 */
+  function resolveRowAvatars(): void {
+    const live = visibleGroups.value;
+    for (let i = 0; i < live.length; i++) {
+      const row = live[i];
+      const raw = row.avatarUrl;
+      if (raw.length == 0 || (row.avatarDisplay.length > 0 && row.avatarDisplay != raw)) {
+        continue;
+      }
+      resolveImAvatarDisplay(raw, 92).then((display: string): void => {
+        if (pageDisposed) {
+          return;
+        }
+        if (row.avatarUrl == raw && display.length > 0 && display != raw && display != row.avatarDisplay) {
+          row.avatarDisplay = display;
+          row.avatarFailed = false;
+          groupWindow.refreshSoon();
+        }
+      });
+    }
+  }
+
+  watch(visibleGroups, (): void => { resolveRowAvatars(); });
+
+  function applyRows(next: ImConvRow[]): void {
+    rows.value = next;
+    assignConvFallbacks(next);
+  }
+
+  /** 冷启动秒出：先水合本机缓存，再网络刷新（与智联录 SWR 同口径）。 */
+  function hydrateFromCache(): void {
+    const cached = readImGroupsCache();
+    if (cached == null) {
+      return;
+    }
+    applyRows(parseRecords(cached.records));
+  }
+
+  async function loadGroups(silent: boolean): Promise<void> {
+    if (loading.value) {
+      return;
+    }
+    loading.value = true;
+    if (!silent) {
+      loadFailed.value = false;
+    }
+    try {
+      let firstResponse: RequestResponse<any> | null = null;
+      const complete = await loadImGroupDirectory((): boolean => !pageDisposed,
+        (records: UTSJSONObject[], first: boolean, response: RequestResponse<any>): void => {
+          const added = parseRecords(records);
+          applyRows(first ? added : rows.value.concat(added));
+          if (first) firstResponse = response;
+        });
+      if (pageDisposed) return;
+      loadFailed.value = !complete;
+      if (complete && firstResponse != null) saveImGroupsCache(firstResponse as RequestResponse<any>, rows.value.length);
+    } catch (_error) {
+      if (!pageDisposed) loadFailed.value = true;
+    } finally {
+      loading.value = false;
+      inited = true;
+    }
+  }
+
+  /**
+   * 点击群组：进群聊（会话已存在，直接带 convId 跳转）。
+   * 头像与未读不随跳转携带，统一由聊天页按 convId 自己拉取。
+   */
+  function handleRowClick(row: ImConvRow): void {
+    const ticket = conversationNavigation.begin("group");
+    if (ticket == 0) {
+      return;
+    }
+    conversationNavigation.open(
+      ticket,
+      `/pages/message/chat?convId=${row.convId}&convType=${row.convType}` +
+        `&name=${encodeURIComponent(groupDisplayName(row))}`,
+    );
+  }
+
+  onLoad((_options: any) => {
+    setCurrentPageNavigationBarTitle();
+    hydrateFromCache();
+    loadGroups(false);
+  });
+
+  onShow(() => {
+    conversationNavigation.cancel();
+    // 从群聊/后台返回：已有内容时静默刷新（未读/摘要可能变化）
+    if (inited) {
+      loadGroups(true);
+    }
+  });
+
+  onUnload(() => {
+    pageDisposed = true;
+    conversationNavigation.cancel();
+  });
+</script>
+
+<style lang="scss" scoped>
+  .gl-page {
+    display: flex;
+    flex-direction: column;
+    height: 100%;
+    background-color: $nuwax-page-bg;
+  }
+
+  .gl-search {
+    padding: 12px;
+    background-color: transparent;
+  }
+
+  .gl-search__box {
+    height: 38px;
+    padding: 0 12px;
+    border-radius: 10px;
+    background-color: #ffffff;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .gl-search__input {
+    flex: 1;
+    min-width: 0;
+    margin-left: 8px;
+    font-size: 14px;
+    color: #141416;
+  }
+
+  .gl-search__clear {
+    width: 24px;
+    height: 24px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .gl-container {
+    flex: 1;
+    min-height: 0;
+    margin: 0 12px;
+    border-radius: 12px;
+    overflow: hidden;
+    background-color: #ffffff;
+  }
+
+  .gl-scroll {
+    height: 100%;
+  }
+
+  .gl-state {
+    padding: 80px 24px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+  }
+
+  .gl-state__text {
+    font-size: 14px;
+    line-height: 20px;
+    color: #94929c;
+  }
+
+  .gl-list {
+    background-color: #ffffff;
+  }
+
+  /* 行外壳纵向：行内容 + 底部分隔线（同消息会话行 .chat-item 结构，分割线才稳定显示）。
+     行内容（8px 内边距 + 43px 两行文案）比行高 58px 还高，分割线若留在文档流会被下一行
+     白底盖住，故绝对定位钉在本行底边。 */
+  .gl-row {
+    position: relative;
+    height: 58px;
+    box-sizing: border-box;
+    display: flex;
+    flex-direction: column;
+    background-color: #ffffff;
+  }
+
+  .gl-row__content {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    padding: 8px 16px;
+  }
+
+  /* 行分隔线与智联录联系人行一致：从文字起始处（16 内边距 + 40 头像 + 12 间距）到右边 */
+  /* #ifndef APP-IOS */
+  .gl-row__divider {
+    position: absolute;
+    left: 68px;
+    right: 0;
+    bottom: 0;
+    height: 0.5px;
+    background-color: #f0f0f3;
+  }
+  /* #endif */
+  /* #ifdef APP-IOS */
+  /* iOS 的 0.5px 图层边缘不做抗锯齿，行高带小数时该层被就近取整成 0 物理像素 → 整行线消失。
+     改 1px 高 + 半透明：总墨量仍≈0.5px，几何上恒有 ≥1 物理像素可见。 */
+  .gl-row__divider {
+    position: absolute;
+    left: 68px;
+    right: 0;
+    bottom: 0;
+    height: 1px;
+    background-color: rgba(240, 240, 243, 0.6);
+  }
+  /* #endif */
+
+  .gl-row--active {
+    background-color: #f7f7f9;
+  }
+
+  .gl-row__avatar-wrap {
+    position: relative;
+    width: 40px;
+    height: 40px;
+    margin-right: 12px;
+    flex-shrink: 0;
+  }
+
+  .gl-row__avatar {
+    width: 100%;
+    height: 100%;
+    border-radius: 50%;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .gl-row__avatar--img {
+    position: absolute;
+    left: 0;
+    top: 0;
+    width: 100%;
+    height: 100%;
+    z-index: 1;
+  }
+
+  .gl-row__avatar-clip {
+    position: absolute;
+    left: 0;
+    top: 0;
+    width: 100%;
+    height: 100%;
+    border-radius: 50%;
+    overflow: hidden;
+    z-index: 1;
+  }
+
+  .gl-row__avatar--solid {
+    background-color: #337eff;
+  }
+
+  .gl-row__avatar-fallback {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+  }
+
+  /* 字号按 PC 比例（36px 圆 14/11 ⇒ 40px 圆 16/12） */
+  .gl-row__avatar-fallback-text {
+    font-size: 16px;
+    line-height: 18px;
+    font-weight: 500;
+    color: #ffffff;
+  }
+
+  .gl-row__avatar-fallback-text--sm {
+    font-size: 12px;
+    line-height: 14px;
+  }
+
+  .gl-row__avatar-glyph {
+    width: 28px;
+    height: 28px;
+  }
+
+  .gl-row__body {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .gl-row__name {
+    width: 100%;
+    font-size: 14px;
+    line-height: 20px;
+    font-weight: 400;
+    color: #141416;
+  }
+
+  .gl-row__meta {
+    margin-top: 5px;
+    font-size: 13px;
+    line-height: 18px;
+    color: #9a99a3;
+  }
+
+  .gl-row__arrow {
+    margin-left: 8px;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  /* 与「我的」页面同一套入口箭头：20px 字符 ›、#c0c0c0、细体、行高 1 */
+  .gl-row__arrow-text {
+    font-size: 20px;
+    color: #c0c0c0;
+    font-weight: 300;
+    line-height: 1;
+  }
+
+  .gl-tail {
+    height: 24px;
+  }
+
+</style>
+
+<!-- H5：禁止页面级滚动，仅列表内部滚动 -->
+<style lang="scss">
+  /* #ifdef H5 */
+  page {
+    height: 100%;
+    overflow: hidden;
+  }
+  uni-page-body {
+    height: 100%;
+    overflow: hidden;
+  }
+  /* #endif */
+</style>

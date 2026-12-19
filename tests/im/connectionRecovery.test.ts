@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { loadUtsClass } from "./runtimeHarness";
 
-function clientFixture(options: { storageToken?: unknown; embedded?: boolean } = {}) {
+function clientFixture(options: { storageToken?: unknown; embedded?: boolean; afterSeqs?: any } = {}) {
   const callbacks: Record<string, Function> = {};
   const adapter = {
     connect: vi.fn(), close: vi.fn(), send: vi.fn(() => true), isOpen: () => true,
@@ -12,14 +12,17 @@ function clientFixture(options: { storageToken?: unknown; embedded?: boolean } =
   };
   const emit = vi.fn();
   const sync = vi.fn(async () => ({ data: { messages: [], conversations: [] } }));
+  const register = vi.fn(async () => ({ code: "0000" }));
   const storageToken = options.storageToken === undefined ? "user-a" : options.storageToken;
   const scope = {
-    ACCESS_TOKEN: "token",
+    ACCESS_TOKEN: "token", trackDiagnostic: vi.fn(),
     uni: { getStorageSync: () => storageToken, onNetworkStatusChange: (f: Function) => callbacks.network = f },
+    getImSessionStamp: () => "session-a",
     getApiBaseUrl: () => "https://example.test", isAppWebViewEmbedded: () => options.embedded !== false,
-    isWorkCommercialBlockedSync: () => false,
     applyBearerAuthorization: () => {}, createImWsSocketAdapter: () => adapter,
     getImDeviceId: () => "device", apiImSync: sync, apiResData: (r: any) => r.data,
+    // 本地水位线（真实实现见 utils/im/imSeqWatermarks.uts）
+    imLocalSeqSnapshot: () => (options.afterSeqs === undefined ? null : options.afterSeqs),
     apiResCode: () => "0000", SUCCESS_CODE: "0000",
     dispatchImEnvelope: () => {},
     eventBus: { emit }, IM_EVENT: { ConnectionState: "state", MessagesSynced: "batch" },
@@ -29,9 +32,14 @@ function clientFixture(options: { storageToken?: unknown; embedded?: boolean } =
     imSafeJsonParse: JSON.parse, imParseEnvelope: (o: any) => o,
     imStringifyEnvelope: JSON.stringify, imClampHeartbeatInterval: () => 30,
     newImReqId: () => "req", imFormatId: String, isRetryableRejectCode: () => true,
+    // imWsClient 加载即注册踢登录附加动作（App 段），连接恢复用例不触发它
+    setAuthKickSideEffect: vi.fn(),
+    // 握手 CONNECT 帧和 CONNECT_ACK 后的设备注册要用到
+    imDevicePlatform: () => "android", getImPushCid: () => "push-cid",
+    apiImDeviceRegister: register, apiResMessage: () => "",
   };
   const Client = loadUtsClass("utils/im/imWsClient.uts", "ImWsClientImpl", scope);
-  return { client: new Client(), callbacks, adapter, sync, emit };
+  return { client: new Client(), callbacks, adapter, sync, emit, register };
 }
 
 beforeEach(() => vi.useFakeTimers());
@@ -42,7 +50,8 @@ describe("IM connection recovery", () => {
     f.client.start();
     expect(f.adapter.connect).toHaveBeenCalledTimes(1);
     expect((f.adapter.connect.mock.calls[0] as any)[0]).toBe("wss://example.test/ws");
-    expect(f.client.connectedToken).toBe("");
+    f.callbacks.open();
+    expect(f.adapter.send).toHaveBeenCalledWith(expect.stringContaining('"token":""'));
   });
 
   it("connects with the same-origin URL when the ticket cookie is HttpOnly", () => {
@@ -52,41 +61,13 @@ describe("IM connection recovery", () => {
     expect((f.adapter.connect.mock.calls[0] as any)[0]).toBe("wss://example.test/ws");
   });
 
-  it("still waits for an explicit token inside an embedded app webview", () => {
-    const f = clientFixture({ storageToken: "", embedded: true });
-    f.client.start();
-    expect(f.adapter.connect).not.toHaveBeenCalled();
-  });
-
-  it("retries an error without relying on a subsequent close event", () => {
-    const f = clientFixture(); f.client.start();
-    f.callbacks.error("failed"); f.callbacks.close(1006, "failed");
-    vi.advanceTimersByTime(1000);
-    expect(f.adapter.connect).toHaveBeenCalledTimes(2);
-  });
-  it("times out a stalled handshake", () => {
-    const f = clientFixture(); f.client.start();
-    vi.advanceTimersByTime(16000);
-    expect(f.adapter.connect).toHaveBeenCalledTimes(2);
-  });
-  it("does no background retries, and coalesces foreground/network recovery", () => {
-    const f = clientFixture(); f.client.start(); f.client.pauseKeepalive();
-    f.callbacks.close(1006, "background");
-    f.callbacks.network({ isConnected: false });
-    f.callbacks.network({ isConnected: true });
-    vi.advanceTimersByTime(120000);
-    expect(f.adapter.connect).toHaveBeenCalledTimes(1);
-    f.client.resumeKeepaliveAndReconnect(); f.client.reconnect("network");
-    expect(f.adapter.connect).toHaveBeenCalledTimes(2);
-  });
-  it("detects missing PONG and keeps explicit stop effective", () => {
-    const f = clientFixture(); f.client.start(); f.callbacks.open();
+  it("registers the device with the push cid once CONNECT_ACK arrives", async () => {
+    const f = clientFixture();
+    f.client.start(); f.callbacks.open();
+    expect(f.register).not.toHaveBeenCalled();
     f.callbacks.message(JSON.stringify({ op: 1001, body: {} }));
-    vi.advanceTimersByTime(41000);
-    expect(f.adapter.connect).toHaveBeenCalledTimes(2);
-    f.client.stop(); f.client.resumeKeepaliveAndReconnect(); f.client.reconnect("network");
-    vi.advanceTimersByTime(120000);
-    expect(f.adapter.connect).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(f.register).toHaveBeenCalledExactlyOnceWith("push-cid");
   });
 });
 
@@ -111,7 +92,6 @@ describe("native SocketTask errors", () => {
   });
 });
 
-
 describe("IM sync cursor and generation", () => {
   it("follows cursors sequentially and stops a nonadvancing cursor", async () => {
     const f = clientFixture();
@@ -124,6 +104,17 @@ describe("IM sync cursor and generation", () => {
     await vi.advanceTimersByTimeAsync(100);
     expect(f.sync).toHaveBeenCalledTimes(2);
   });
+  it("sends the local seq watermark so the server returns messages missed while offline", async () => {
+    const f = clientFixture({ afterSeqs: { "987654321098765432": 42 } });
+    f.sync.mockResolvedValue({ data: { messages: [{ msgId: "43", convId: "987654321098765432", seq: 43 }], conversations: [] } } as any);
+    f.client.start(); f.callbacks.open();
+    f.callbacks.message(JSON.stringify({ op: 1001, body: {} }));
+    await vi.advanceTimersByTimeAsync(1);
+    expect(f.sync).toHaveBeenCalledTimes(1);
+    expect((f.sync.mock.calls[0] as any)[0].afterSeqs).toEqual({ "987654321098765432": 42 });
+    expect(f.emit.mock.calls.filter(c => c[0] === "batch")[0][1].records).toHaveLength(1);
+  });
+
   it("drops a sync response after hiding and starts only one replacement on return", async () => {
     const f = clientFixture();
     let finish: (r: any) => void = () => {};

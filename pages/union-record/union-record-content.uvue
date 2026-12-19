@@ -17,7 +17,7 @@
       <text class="work-gate__text">{{ t("Mobile.Page.loadingMore") }}</text>
     </view>
     <template v-else>
-    <!-- 顶部：消息 / 智联录 tab + 搜索、添加占位入口（组件化 Stage 3 抽出
+    <!-- 顶部：居中的智联录标题 + 搜索、添加入口（组件化 Stage 3 抽出
          im-header-tabs；加号测量经组件 measurePlus/$callMethod + plus-rect 上抛） -->
     <im-header-tabs
       ref="headerTabsRef"
@@ -32,18 +32,17 @@
           ref="contactPaneRef"
           :pending-in="pendingInContacts"
           :pending-out="pendingOutContacts"
-          :spaces="mySpaces"
           :groups="myGroups"
           :contacts="contactRowsWithSelf"
+          :avatar-active="messagePageVisible"
+          :avatar-revision="contactAvatarRevision"
+          :friend-count="acceptedContactCount"
           :contact-total="contactTotal"
           :space-total="spaceTotal"
           :group-total="groupTotal"
           :loading="contactLoading"
           :failed="contactFailed"
-          :spaces-loaded="spacesLoaded"
           :groups-loaded="groupsLoaded"
-          :spaces-expanded="spacesExpanded"
-          :groups-expanded="groupsExpanded"
           :degraded="contactDegraded"
           :truncated="contactTruncated"
           :menu-visible="rowMenuVisible"
@@ -66,12 +65,9 @@
           @pending-out-touchend="handlePendingOutRowTouchEnd"
           @new-partner-click="handleNewPartnerRowClick"
           @new-partner-touchend="handleNewPartnerRowTouchEnd"
-          @spaces-head-click="handleSpacesHeadClick"
-          @spaces-head-touchend="handleSpacesHeadTouchEnd"
-          @space-row-click="handleSpaceRowClick"
-          @space-row-touchend="handleSpaceRowTouchEnd"
-          @groups-head-click="handleGroupsHeadClick"
-          @groups-head-touchend="handleGroupsHeadTouchEnd"
+          @spaces-entry-click="handleSpacesEntryClick"
+          @groups-entry-click="handleGroupsEntryClick"
+          @bot-entry-click="handleBotEntryClick"
           @group-row-click="handleConvRowClick"
           @group-row-touchend="handleConvRowTouchEnd"
           @contact-row-click="handleContactRowClick"
@@ -80,8 +76,6 @@
           @contact-avatar-error="handleContactAvatarError"
           @conv-avatar-loaded="handleConvAvatarLoaded"
           @conv-avatar-error="handleConvAvatarError"
-          @space-icon-loaded="handleSpaceIconLoaded"
-          @space-icon-error="handleSpaceIconError"
           @row-rect="onPaneRowRectMeasured"
         />
     </view>
@@ -108,7 +102,7 @@
       @act-tap="handleRowMenuAct"
     />
 
-    <!-- 右上角「+」锚定气泡：创建群组 / 加入群组 / 添加伙伴 / 扫一扫
+    <!-- 右上角「+」锚定气泡：创建群组 / 加入群组 / 添加伙伴 / 语音笔记 / 扫一扫
          fixed 全屏近透明蒙层承接点外关闭（蒙层 @tap 收起，confirm-modal 同款结构），
          气泡 absolute 挂蒙层内（视口坐标锚定）。
          ★Android 点外关闭暂不可用（2026-10-01 四轮真机日志，暂缓排查）：蒙层版
@@ -123,6 +117,7 @@
         @create-group="handleCreateGroupTap"
         @join-group="handleJoinGroupTap"
         @add-buddy="handleAddBuddyTap"
+        @voice-note="handleVoiceNoteTap"
         @scan-tap="handleScanTap"
         @closed="handleAddDrawerClosed"
       />
@@ -147,7 +142,7 @@
       :style="addPlusOverlayStyle"
       @tap.stop="openAddDrawer"
     >
-      <svg-icon name="icon-a-Pluscircle" size="22" unit="px" color="#1c1b20" />
+      <svg-icon name="icon-a-Pluscircle" size="22" unit="px" color="#111111" />
     </view>
     <!-- #endif -->
     <!-- 扫一扫结果弹层（用户码加联系人 / 链接确认打开 / 文本展示复制） -->
@@ -162,8 +157,14 @@
 </template>
 
 <script setup lang="uts">
+  import { loadImGroupDirectory } from "@/servers/imGroupDirectory";
   import { computed, getCurrentInstance, nextTick, ref, watch, type ComponentPublicInstance } from "vue";
   import { createListDiagnosticPerformance } from "@/utils/diagnostics/index";
+  import { createImWorkSampler } from "@/utils/diagnostics/imWork";
+  // #ifdef APP
+  import { noteLocalMediaScroll } from "@/utils/im/localMediaCache";
+  // #endif
+  import { fixedImRowWindow, IM_CONTACT_ROW_HEIGHT } from "@/utils/im/rowWindow";
   import { useMainTabLifecycle } from "@/hooks/useMainTabLifecycle";
   import { createConversationNavigation } from "@/utils/im/conversationNavigation";
   import { SUCCESS_CODE } from "@/constants/codes.constants";
@@ -182,11 +183,11 @@
   import RemarkSheet from "@/pages/message/components/remark-sheet.uvue";
   import ApplyDetailSheet from "@/pages/message/components/apply-detail-sheet.uvue";
   import ConfirmModal from "@/components/confirm-modal/confirm-modal.uvue";
+  import { openPartnerVoiceDrawer } from "@/utils/voice-note/partnerVoiceDrawer";
   // 组件化重构 Stage 1：行模型与行渲染纯函数抽至本地 uts 模块（panes 子组件共用）
   import { ImConvRow, ImContactRow, ImSpaceRow, ImRowMenuAct } from "@/pages/message/components/im-row-models.uts";
   import {
-    AVATAR_DISPLAY_PX,
-    CONTACT_LIST_BATCH_SIZE,
+    CONTACT_AVATAR_DISPLAY_PX,
     assignContactFallbacks,
     assignConvFallbacks,
     assignSpaceFallbacks,
@@ -211,8 +212,6 @@
     apiImCreateP2pConversation,
     apiImGroupDisband,
     apiImGroupLeave,
-    apiImMyGroups,
-    apiImSpaceEnter,
     apiImSpaces,
     apiImWhoami,
   } from "@/servers/im";
@@ -248,6 +247,11 @@
   import { CUSTOM_TAB_BAR_ENABLED } from "@/constants/customTabBar.constants";
   import { emptyI18nParams, t as translateFn, toI18nParams } from "@/utils/i18n";
   import { isRemoteSvgUrl, resolveDisplayImageUrl } from "@/utils/remoteSvgImage";
+  // #ifdef APP-ANDROID || APP-IOS
+  import { localMediaResourceKey } from "@/utils/im/localMediaIndex";
+  import { getApiBaseUrl } from "@/constants/config";
+  // #endif
+  import { IMAGE_AVATAR_WIDTH, imageWidthVariant } from "@/utils/im/imageWidthVariant";
   import { setCurrentPageNavigationBarTitle } from "@/utils/system";
   import { checkPartnerAppUpdate } from "@/utils/partnerAppUpdate";
   import { ReliableTap } from "@/utils/reliableTap.uts";
@@ -258,7 +262,7 @@
   const { onLoad, onShow, onHide, onUnload, onRetap } = useMainTabLifecycle("/pages/union-record/union-record");
 
   const messagePageSession = getImSessionStamp();
-  let messagePageVisible = false;
+  const messagePageVisible = ref<boolean>(false);
   let messagePageDisposed = false;
   let convRevision = 0;
   let convRefreshTimer = 0;
@@ -442,10 +446,14 @@
   }
 
   const listDiagnostics = createListDiagnosticPerformance("/pages/union-record/union-record");
+  const sampleContactWindow = createImWorkSampler("/pages/union-record/union-record", "contact_window", listDiagnostics.listInstance);
 
   function handleListScroll(): void {
     lastScrollEventAt = Date.now();
-    if (messagePageVisible) listDiagnostics.scroll(lastScrollEventAt);
+    // #ifdef APP
+    noteLocalMediaScroll();
+    // #endif
+    if (messagePageVisible.value) listDiagnostics.scroll(lastScrollEventAt);
     // 滚动事件 = 手势已被原生滚动接管：立即清触摸判定态（否则抬手会被误判为
     // 点击闪灰）。Android 上子视图 touchmove 在 touchslop(≈8px) 拦截后断流，
     // 位移清除路径走不到（iOS move 持续分发故无此问题），滚动事件是兜底。
@@ -655,18 +663,20 @@
   const contactFailed = ref<boolean>(false);
   const contactDegraded = ref<boolean>(false);
   const contactTruncated = ref<boolean>(false);
-  let contactRenderLimit = CONTACT_LIST_BATCH_SIZE;
+  const firstContactWindow = fixedImRowWindow(100, IM_CONTACT_ROW_HEIGHT, uni.getWindowInfo().windowHeight, 0);
+  let visibleContactRows: ImContactRow[] | null = null;
+  const contactAvatarRevision = ref<number>(0);
 
-  // 「我自己」置顶行（PC 对齐：智联录联系人首位固定入口，点击进自环会话）。
-  // 纯前端合成行——不进 acceptedContacts/缓存/名字索引（saveImContactsCache 存
-  // 服务端原文，天然不含）；整表替换后靠 contactRowsWithSelf computed 自动重前置。
+  // 「我自己」行（点击进自环会话）：纯前端合成行，并入联系人列表按首字母分组展示。
+  // 不进 acceptedContacts/缓存/名字索引（saveImContactsCache 存服务端原文，天然不含）；
+  // 整表替换后靠 contactRowsWithSelf computed 自动补回。
   const selfContactRow = ref<ImContactRow | null>(null);
   let selfRowEnsuring = false;
 
   // 联系人展示名索引已抽至 im-row-helpers.uts（模块级私有 Map + rebuildContactNameIndex
   // /displayConvName 导出，Stage 1）；loadContacts 成功路径负责重建+联动整表刷新。
 
-  /** 智联录「联系人」展示表：self 行恒在首位（myUserId 未就绪时无此行）。 */
+  /** 智联录「联系人」展示表：self 行并入列表，由 pane 按首字母分组（myUserId 未就绪时无此行）。 */
   const contactRowsWithSelf = computed<ImContactRow[]>((): ImContactRow[] => {
     const self = selfContactRow.value;
     if (self == null) {
@@ -690,19 +700,22 @@
       (selfContactRow.value != null ? 1 : 0),
   );
 
+  /** 已接受联系人总数（不含「我自己」/申请中；列表底部「N 个朋友」提示用）。 */
+  const acceptedContactCount = computed<number>((): number => acceptedContacts.value.length);
+
   // ===== 我的群组状态（智联录内折叠分类，与通讯录同生命周期）=====
   const myGroups = ref<ImConvRow[]>([]);
   const groupTotal = ref<number>(0);
-  const groupsExpanded = ref<boolean>(false);
   const groupsLoading = ref<boolean>(false);
   const groupsLoaded = ref<boolean>(false);
 
-  // ===== 我的团队状态（智联录内折叠分类，置于我的群组上方）=====
+  // ===== 我的团队状态（智联录入口行 + 独立团队列表页）=====
   const mySpaces = ref<ImSpaceRow[]>([]);
   const spaceTotal = ref<number>(0);
-  const spacesExpanded = ref<boolean>(false);
   const spacesLoading = ref<boolean>(false);
   const spacesLoaded = ref<boolean>(false);
+  /** 本次回页前打开过团队列表：回来静默刷新团队数量（可能新建了团队）。 */
+  let spacesEntryOpened = false;
 
   // ===== 右上角「+」锚定气泡 / 创建群组・加入群组・添加伙伴子包页 + 扫一扫 =====
   const pageInstance = getCurrentInstance();
@@ -761,8 +774,8 @@
   const iconLoadRetryCounts = new Map<string, number>();
   const MAX_ICON_LOAD_RETRIES = 2;
 
-  // 头像展示尺寸 AVATAR_DISPLAY_PX / 头像盒内联样式 avatarBoxStyle 已抽至
-  // im-row-helpers.uts（Stage 1）；本文件模板经上方本地 const 包装使用。
+  // 联系人头像展示尺寸 CONTACT_AVATAR_DISPLAY_PX（38px，智联录口径）/ 头像盒内联样式
+  // contactAvatarBoxStyle 已抽至 im-row-helpers.uts（Stage 1）；本文件模板经上方本地 const 包装使用。
 
   // ===== 页面手势活跃窗口（问题2：横滑切 tab 动画期不让定时器驱动的整表刷新抢帧）=====
   // touchstart 置位；touchend/cancel 后 400ms 复位（盖住 swiper 300ms 切页动画尾部）。
@@ -798,10 +811,8 @@
   // 整表重建赋值强制重渲（key 稳定元素复用，iOS/H5 无副作用）。
   let iconTableRefreshTimer = 0;
 
-  /** 本页是否真有「头像/图标异步回填」等待整表重建兜底。
-   *  ★切 tab 的 onShow 不再无条件整表拷贝：只有这里被置位时才刷。
-   *  置位点：resolveIconInto 异步回填、<image> @load、失败重试的行复位。
-   *  隐藏/后台期间只保留标记不消费（见 runIconTableRefresh），回页首刷一次。 */
+  // 联系人头像只刷新渲染窗口，保留姓名分组、索引和滚动占位。
+  let contactAvatarDirty = false;
   let iconBackfillDirty = false;
 
   function copyRows<T>(rows: T[]): T[] {
@@ -815,10 +826,7 @@
   function runIconTableRefresh(): void {
     iconTableRefreshTimer = 0;
     if (messagePageDisposed) return;
-    // 无回填就不重建：原来切一次 tab 就把六张表整表拷贝一遍（联系人行是内联
-    // v-for，prop 换身份即全量重跑），数据量大时这一步就是切换卡顿的主因。
-    // 放在手势/可见性守卫之前：没有待刷内容时连「顺延重排」都不需要排。
-    if (!iconBackfillDirty) return;
+    if (!iconBackfillDirty && !contactAvatarDirty) return;
     // 手势活跃窗口内重排到动画后（问题2；3s 自清兜底防永停）
     if (pageTouchActive) {
       iconTableRefreshTimer = setTimeout(() => { runIconTableRefresh(); }, 300);
@@ -827,14 +835,14 @@
     // 隐藏/后台不整表替换（问题1/3）：隐藏期异步解析的头像原地回填，由回页 onShow
     // 的 scheduleIconTableRefresh 兜底刷出（onShow 先置 visible 再调度，此处守卫不会
     // 误伤回页首刷）。★注意这里不能清 dirty，否则隐藏期的回填就丢了。
-    if (!messagePageVisible || isAppInBackground()) return;
+    if (!messagePageVisible.value || isAppInBackground()) return;
+    if (contactAvatarDirty) {
+      contactAvatarDirty = false;
+      contactAvatarRevision.value += 1;
+    }
+    if (!iconBackfillDirty) return;
     iconBackfillDirty = false;
-    // ★会话行内容已抽 conv-row-item（按对象身份跳过重渲染）：头像回填/相对时间这类
-    // 原位改字段的显示刷新必须换行身份——深克隆整表；智联录行未组件化，浅拷即可
     conversations.value = cloneConvRows(conversations.value);
-    acceptedContacts.value = copyRows(acceptedContacts.value);
-    pendingInContacts.value = copyRows(pendingInContacts.value);
-    pendingOutContacts.value = copyRows(pendingOutContacts.value);
     myGroups.value = copyRows(myGroups.value);
     mySpaces.value = copyRows(mySpaces.value);
   }
@@ -842,6 +850,16 @@
   function scheduleIconTableRefresh(): void {
     if (iconTableRefreshTimer != 0) return;
     iconTableRefreshTimer = setTimeout(() => { runIconTableRefresh(); }, 50);
+  }
+
+  function markIconBackfill(directoryContact: boolean): void {
+    if (directoryContact) contactAvatarDirty = true;
+    else iconBackfillDirty = true;
+    scheduleIconTableRefresh();
+  }
+
+  function isDirectoryContact(row: ImContactRow): boolean {
+    return row.status != 2 && row.status != 3;
   }
 
   function scheduleIconResolveRetry(delayMs: number = 1000): void {
@@ -880,16 +898,18 @@
    * 解析并回填单个头像/图标地址（apply 收可直接绑定给 <image> 的地址）。
    * ★rows 须取自 ref 数组（响应式代理实例），异步写入才会触发渲染刷新（chat.uvue resolveRowMedia 同款）。
    */
-  function resolveIconInto(rawUrl: string, apply: (resolved: string) => void): void {
+  function resolveIconInto(rawUrl: string, apply: (resolved: string) => void, directoryContact: boolean = false): void {
     if (rawUrl.length == 0 || failedIconUrls.has(rawUrl)) {
       return;
     }
     const cached = resolvedIconCache.get(rawUrl);
     if (cached != null) {
       apply(cached);
+      if (directoryContact) markIconBackfill(true);
       return;
     }
-    resolveDisplayImageUrl(rawUrl, AVATAR_DISPLAY_PX, AVATAR_DISPLAY_PX)
+    const requestUrl = imageWidthVariant(rawUrl, IMAGE_AVATAR_WIDTH);
+    resolveDisplayImageUrl(requestUrl, CONTACT_AVATAR_DISPLAY_PX, CONTACT_AVATAR_DISPLAY_PX, "avatar")
       .then((resolved: string): void => {
         if (messagePageDisposed || messagePageSession != getImSessionStamp()) {
           releaseDisplayImageUrl(resolved);
@@ -898,7 +918,7 @@
         // resolveDisplayImageUrl 在受保护资源失败时会回退原 URL。
         // 原 URL 没有鉴权，直接绑定只会再次触发 401/error；不要把它当正缓存，
         // 给冷启动的 token/网络初始化留出有限重试机会。
-        if (resolved == rawUrl && iconResolveFallbackIsFailure(rawUrl)) {
+        if (resolved == requestUrl && iconResolveFallbackIsFailure(rawUrl)) {
           // 普通受保护位图按 1/2/3 秒快速重试（svg 直连透传不进此分支）。
           scheduleIconResolveRetry(1000);
           return;
@@ -906,9 +926,7 @@
         if (resolved.length > 0) {
           resolvedIconCache.set(rawUrl, resolved);
           apply(resolved);
-          // 仅异步路径需要：同步缓存命中与整表赋值同 tick，首帧已带上
-          iconBackfillDirty = true;
-          scheduleIconTableRefresh();
+          markIconBackfill(directoryContact);
         }
       })
       .catch((_e: any | null): void => {
@@ -939,21 +957,41 @@
       }
       resolveIconInto(row.avatarUrl, (resolved: string): void => {
         row.avatarDisplay = resolved;
-      });
+      }, true);
     }
   }
 
   function visibleAcceptedContactCount(): number {
-    return Math.min(acceptedContacts.value.length, contactRenderLimit - (selfContactRow.value != null ? 1 : 0));
+    const rows = visibleContactRows;
+    const self = selfContactRow.value;
+    if (rows == null) return Math.min(acceptedContacts.value.length, firstContactWindow.end);
+    return rows.filter((row: ImContactRow): boolean => isDirectoryContact(row) && (self == null || row.userId != self.userId)).length;
   }
+
+  let contactIconResolveTimer = 0;
 
   function resolveVisibleContactIcons(): void {
-    resolveContactRowsIcons(acceptedContacts.value.slice(0, visibleAcceptedContactCount()));
+    if (!messagePageVisible.value || isAppInBackground()) return;
+    // Keep downloading and cache writes for the final visible window while a
+    // user is scrolling through a cold address book.
+    if (Date.now() - lastScrollEventAt < 250) {
+      if (contactIconResolveTimer == 0) contactIconResolveTimer = setTimeout((): void => {
+        contactIconResolveTimer = 0;
+        resolveVisibleContactIcons();
+      }, 250);
+      return;
+    }
+    const rows = visibleContactRows;
+    resolveContactRowsIcons(rows != null ? rows : acceptedContacts.value.slice(0, firstContactWindow.end));
   }
 
-  function handleContactWindowChange(limit: number): void {
-    contactRenderLimit = limit;
-    resolveVisibleContactIcons();
+  function handleContactWindowChange(rows: ImContactRow[]): void {
+    visibleContactRows = rows;
+    if (contactIconResolveTimer == 0) contactIconResolveTimer = setTimeout((): void => {
+      contactIconResolveTimer = 0;
+      resolveVisibleContactIcons();
+    }, 250);
+    sampleContactWindow("update", acceptedContacts.value.length, visibleAcceptedContactCount(), 0);
   }
 
   /** 团队行批量解析（icon 字段）。 */
@@ -972,14 +1010,13 @@
   iconResolveRetryRunner = (): void => {
     resolveConvRowsIcons(conversations.value);
     resolveVisibleContactIcons();
-    resolveContactRowsIcons(pendingInContacts.value);
-    resolveContactRowsIcons(pendingOutContacts.value);
+
+
     // 「我自己」置顶行不在上述数组里，单独补一遍（与普通行同重试口径）
     const selfRowForRetry = selfContactRow.value;
     if (selfRowForRetry != null) {
       resolveContactRowsIcons([selfRowForRetry]);
     }
-    resolveConvRowsIcons(myGroups.value);
     resolveSpaceRowsIcons(mySpaces.value);
   };
 
@@ -1039,8 +1076,8 @@
         row.iconFailed = false;
       }
     }
-    iconBackfillDirty = true;
-    scheduleIconTableRefresh();
+    contactAvatarDirty = true;
+    markIconBackfill(false);
   }
 
   /** 按原始 URL 复位各行展示地址，但**不在原生事件栈里读响应式表**。
@@ -1143,6 +1180,9 @@
     // 两端已直连透传（remoteSvgImage resolveDisplayImageUrl），等效直连。
     // 「我的群组」共用本函数但传 false，保持原解析路径。
     let directAvatarBind = row.avatarUrl.length > 0 && !isRemoteSvgUrl(row.avatarUrl);
+    // #ifdef APP-ANDROID || APP-IOS
+    if (localMediaResourceKey(row.avatarUrl, getApiBaseUrl()).length > 0) directAvatarBind = false;
+    // #endif
     // #ifdef APP-HARMONY
     // 鸿蒙例外（2026-10-23 两轮真机实锤：直连复现闪烁，Bearer temp 文件方案已验通过）：
     // ArkUI <image> 直连 /api/f/ 不带 Cookie，服务端回 200+JSON 错误包 →
@@ -1153,7 +1193,7 @@
     directAvatarBind = directAvatarBind && !isAuthProtectedFileUrl(row.avatarUrl);
     // #endif
     if (directAvatar && directAvatarBind) {
-      row.avatarDisplay = row.avatarUrl;
+      row.avatarDisplay = imageWidthVariant(row.avatarUrl, IMAGE_AVATAR_WIDTH);
     }
     // 整表 reload 重建行对象时，SVG 行（上方被排除）与 directAvatar=false 行的
     // avatarDisplay 首帧为空 → image 节点按 v-if 卸载，缓存回填要等 50ms 去抖
@@ -1303,18 +1343,15 @@
         rows.push(readConvRow(records[i], false));
       }
     }
-    const totalRaw = readNumber(dataObj, "total", 0);
-    // 实测 dev 环境返回 total:-1（未统计），此时以本页条数计数（单页 limit=100 足够覆盖）。
-    groupTotal.value = totalRaw > 0 ? totalRaw : rows.length;
     return rows;
   }
 
   function scheduleConvRefresh(): void {
     convRefreshOwed = true;
-    if (messagePageDisposed || messagePageSession != getImSessionStamp() || !messagePageVisible || isAppInBackground() || convRefreshTimer != 0) return;
+    if (messagePageDisposed || messagePageSession != getImSessionStamp() || !messagePageVisible.value || isAppInBackground() || convRefreshTimer != 0) return;
     convRefreshTimer = setTimeout(() => {
       convRefreshTimer = 0;
-      if (messagePageDisposed || messagePageSession != getImSessionStamp() || !messagePageVisible || isAppInBackground()) return;
+      if (messagePageDisposed || messagePageSession != getImSessionStamp() || !messagePageVisible.value || isAppInBackground()) return;
       // 手势活跃窗口内重排到动画后再拉（问题2；owed 已置位，重排走全守卫原路径）。
       // ★回调内先归零再进调度：scheduleConvRefresh 入口守卫要求 timer==0 才武装，
       //  直接调会因本变量仍持有已触发 timer 的旧 id 而早退，刷新静默丢失
@@ -1339,7 +1376,7 @@
    */
   function refreshConvImmediately(): void {
     convRefreshOwed = true;
-    if (messagePageDisposed || messagePageSession != getImSessionStamp() || !messagePageVisible || isAppInBackground()) return;
+    if (messagePageDisposed || messagePageSession != getImSessionStamp() || !messagePageVisible.value || isAppInBackground()) return;
     // 撤掉在途去抖：立即刷新覆盖它的语义，留着只会在 500ms 后白拉一次
     const pending = convRefreshTimer;
     if (pending != 0) {
@@ -1499,7 +1536,7 @@
   async function loadMoreConversations(): Promise<void> {
     // ★隐藏页不翻页：隐藏面板的 scroll-view 在布局/可见性切换时可能补发
     // scrolltolower，原来会把下一页直接追加进表，令渲染窗口越切越大。
-    if (messagePageDisposed || !messagePageVisible || isAppInBackground() ||
+    if (messagePageDisposed || !messagePageVisible.value || isAppInBackground() ||
         convLoading.value || convHasMore.value != true || convLoadingMore.value) {
       return;
     }
@@ -1630,8 +1667,8 @@
       // 网络整表回来后写回全局（同意/拒绝后 loadContacts 重拉即即时增减）
       setContactRequestUnreadCount(pendingInContacts.value.length);
       resolveVisibleContactIcons();
-      resolveContactRowsIcons(pendingInContacts.value);
-      resolveContactRowsIcons(pendingOutContacts.value);
+
+
       assignContactFallbacks(acceptedContacts.value);
       assignContactFallbacks(pendingInContacts.value);
       assignContactFallbacks(pendingOutContacts.value);
@@ -1714,9 +1751,6 @@
     conversations.value = cloneConvRows(conversations.value);
   }
 
-  /** 群组页大小：服务端 clamp 到 [1,100]，智联录分类单页拉满，免分页 UI（群组数超 100 再补分页）。 */
-  const GROUP_PAGE_SIZE = 100;
-
   async function loadGroups(): Promise<void> {
     // 工作商业版未授权：群组请求不出（闸门见 workGateBlocked 声明处）
     if (workGateBlocked.value) return;
@@ -1733,22 +1767,28 @@
     }
     groupsLoading.value = true;
     try {
-      const res = await apiImMyGroups("", GROUP_PAGE_SIZE);
-      // 先复位 loading 再守卫（同 loadConversations：防会话戳变化早退卡死加载态）
+      const current = (): boolean => !messagePageDisposed && messagePageSession == getImSessionStamp();
+      let firstResponse: RequestResponse<any> | null = null;
+      let count = 0;
+      let total = -1;
+      const complete = await loadImGroupDirectory(current,
+        (records: UTSJSONObject[], first: boolean, response: RequestResponse<any>): void => {
+          if (first) {
+            firstResponse = response;
+            const data = apiResData<UTSJSONObject>(response) as UTSJSONObject | null;
+            if (data != null) total = readNumber(data, "total", -1);
+          }
+          for (let i = 0; i < records.length; i++) {
+            if (!isDisbandedConvRecord(records[i])) count++;
+          }
+        }, true);
       groupsLoading.value = false;
-      if (messagePageDisposed || messagePageSession != getImSessionStamp()) return;
-      if (apiResCode(res) != SUCCESS_CODE) {
-        // 失败静默：分类不展示，下次切入智联录自动重试
-        return;
-      }
-      myGroups.value = parseGroupRecords(res);
-      resolveConvRowsIcons(myGroups.value);
-      assignConvFallbacks(myGroups.value);
+      if (!complete || !current() || firstResponse == null) return;
+      myGroups.value = parseGroupRecords(firstResponse as RequestResponse<any>);
+      groupTotal.value = total >= 0 ? total : count;
       groupsLoaded.value = true;
-      // 欠账在成功回包后才清：在途/失败时保留，下次回页继续补拉
       groupsRefreshOwed = false;
-      // 列表缓存回写（records 原文 + total）
-      saveImGroupsCache(res);
+      saveImGroupsCache(firstResponse as RequestResponse<any>, groupTotal.value);
     } catch (_error) {
       groupsLoading.value = false;
     }
@@ -1874,8 +1914,8 @@
       conversations.value = copyRows(conversations.value);
     }
     resolveVisibleContactIcons();
-    resolveContactRowsIcons(pendingInContacts.value);
-    resolveContactRowsIcons(pendingOutContacts.value);
+
+
     assignContactFallbacks(acceptedContacts.value);
     assignContactFallbacks(pendingInContacts.value);
     assignContactFallbacks(pendingOutContacts.value);
@@ -1897,10 +1937,8 @@
       rows.push(readConvRow(cached.records[i], false));
     }
     myGroups.value = rows;
-    // total 实测 -1=未统计，回落本页条数（parseGroupRecords 同款口径）
-    groupTotal.value = cached.total > 0 ? cached.total : rows.length;
-    resolveConvRowsIcons(myGroups.value);
-    assignConvFallbacks(myGroups.value);
+    // 旧缓存可能只有首页且 total=-1；网络刷新补齐后会写入准确计数。
+    groupTotal.value = cached.total >= 0 ? cached.total : rows.length;
     groupsLoaded.value = true;
   }
 
@@ -2107,22 +2145,21 @@
   // 展示辅助纯函数已抽至 im-row-helpers.uts（Stage 1）；随 pane 组件化（Stage 4 起）
   // conv 侧包装已移除，此处仅剩智联录内联行仍用的本地 const 包装。
 
-  /** 展开/折叠我的群组（默认折叠，对齐 PC 端智联录交互）。 */
-  function toggleGroups(): void {
+  /** 我的团队入口：跳转团队列表页（不再在智联录内展开）。 */
+  function handleSpacesEntryClick(): void {
     if (pageTapSwallowed()) {
       return;
     }
-    flashRowPressed("grp-head");
-    groupsExpanded.value = !groupsExpanded.value;
+    spacesEntryOpened = true;
+    uni.navigateTo({ url: "/subpackages/pages/team-list/team-list" });
   }
 
-  /** 展开/折叠我的团队（默认折叠，交互同我的群组）。 */
-  function toggleSpaces(): void {
+  /** 我的群组入口：跳转群组列表页（不再在智联录内展开）。 */
+  function handleGroupsEntryClick(): void {
     if (pageTapSwallowed()) {
       return;
     }
-    flashRowPressed("sp-head");
-    spacesExpanded.value = !spacesExpanded.value;
+    uni.navigateTo({ url: "/subpackages/pages/group-list/group-list" });
   }
 
   function handleConvScrollLower(): void {
@@ -2317,6 +2354,11 @@
     pendingSheetAfterDrawer = "add-buddy";
   }
 
+  /** 气泡 - 语音笔记：等气泡关闭（closed）后打开录音层。 */
+  function handleVoiceNoteTap(): void {
+    pendingSheetAfterDrawer = "voice-note";
+  }
+
   /** 气泡 - 扫一扫：等气泡关闭后拉起系统扫码（结果分发见 scan-launcher）。 */
   function handleScanTap(): void {
     pendingSheetAfterDrawer = "scan";
@@ -2338,7 +2380,7 @@
     });
   }
 
-  /** 气泡关闭后：接续 pending 的动作（跳子包页 / 拉起扫码）。closed 由组件在
+  /** 气泡关闭后：接续 pending 的动作（跳子包页 / 打开录音层 / 拉起扫码）。closed 由组件在
    *  菜单项点击 / Android 返回时派发；页面在此收下显隐再消费 pending。 */
   function handleAddDrawerClosed(): void {
     addDrawerVisible.value = false;
@@ -2357,6 +2399,11 @@
       uni.navigateTo({ url: "/subpackages/pages/im-add-buddy/im-add-buddy" });
       return;
     }
+    if (pendingSheetAfterDrawer == "voice-note") {
+      pendingSheetAfterDrawer = "";
+      openPartnerVoiceDrawer();
+      return;
+    }
     if (pendingSheetAfterDrawer == "scan") {
       pendingSheetAfterDrawer = "";
       const proxy = scanLauncherRef.value as ComponentPublicInstance | null;
@@ -2371,7 +2418,7 @@
    *  unread=点击时行未读数快照（天然在清零前），>0 时详情页定位首条未读+水位清零；
    *  其余入口（通知栏/加好友等）不带该参 → 详情页走现状贴底。 */
   const conversationNavigation = createConversationNavigation("/pages/union-record/union-record",
-    (): boolean => messagePageVisible && !messagePageDisposed && !isAppInBackground() && messagePageSession == getImSessionStamp());
+    (): boolean => messagePageVisible.value && !messagePageDisposed && !isAppInBackground() && messagePageSession == getImSessionStamp());
 
   function openConversation(conv: ImConvRow): void {
     const ticket = conversationNavigation.begin("conversation");
@@ -2664,7 +2711,7 @@
   }
 
   /** 联系人行 touchstart（含已申请行）：公共判定 + 装填长按——已申请（status=3）=
-   *  撤回申请；正式联系（status=1）= 发消息/备注/删除。「我自己」置顶行不装填
+   *  撤回申请；正式联系（status=1）= 发消息/备注/删除。「我自己」不装填
    *  （发消息走点按；备注/删除联系人对自环会话无意义）。 */
   function handleContactRowTouchStart(contact: ImContactRow, eventValue: Any): void {
     handleRowTouchStart(`ct-${contact.userId}`, eventValue);
@@ -2856,42 +2903,6 @@
     }
   }
 
-  /**
-   * 点击团队：POST spaces/{spaceId}/enter（幂等 get-or-create，同 p2p 语义）拿
-   * convId 后进聊天页；convType 从响应取（团队会话=4），convId 雪花号经请求层
-   * 防精度解析保持精确。名称/头像用团队行的展示值，与联系人入口参数结构一致。
-   */
-  async function handleSpaceTap(space: ImSpaceRow): Promise<void> {
-    if (pageTapSwallowed()) {
-      return;
-    }
-    const ticket = conversationNavigation.begin("space");
-    if (ticket == 0) return;
-    flashRowPressed(`sp-${space.spaceId}`);
-    try {
-      const res = await apiImSpaceEnter(space.spaceId);
-      if (!conversationNavigation.canContinue(ticket)) return;
-      const dataRaw = apiResData<any>(res);
-      const dataObj = dataRaw != null ? (dataRaw as UTSJSONObject) : null;
-      const convId = dataObj != null ? readString(dataObj, "convId") : "";
-      if (apiResCode(res) != SUCCESS_CODE || convId.length == 0) {
-        conversationNavigation.resolveFailed(ticket);
-        uni.showToast({ title: t("Mobile.Message.openChatFailed"), icon: "none" });
-        return;
-      }
-      const convType = dataObj != null ? readNumber(dataObj, "convType", 4) : 4;
-      conversationNavigation.open(ticket,
-          `/pages/message/chat?convId=${convId}&convType=${convType}` +
-          `&name=${encodeURIComponent(space.name)}` +
-          `&avatar=${encodeURIComponent(space.icon)}`,
-      );
-    } catch (_error) {
-      if (!conversationNavigation.canContinue(ticket)) return;
-      conversationNavigation.resolveFailed(ticket);
-      uni.showToast({ title: t("Mobile.Message.openChatFailed"), icon: "none" });
-    }
-  }
-
   /** 申请已处理（同意/拒绝由详情卡片调接口）：整表刷新，pendingIn/角标自动重算。 */
   function handleContactRequestResolved(): void {
     loadContacts();
@@ -2999,43 +3010,9 @@
     }
   }
 
-  /** 我的团队折叠头：展开/折叠。 */
-  function handleSpacesHeadTouchEnd(eventValue: Any): void {
-    if (settleRowTouchEnd(eventValue) && !rowClickIntercept()) {
-      toggleSpaces();
-    }
-  }
-
-  function handleSpacesHeadClick(): void {
-    if (rowTapGuard.clickFallback()) {
-      toggleSpaces();
-    }
-  }
-
-  /** 团队行：点按进团队对话。 */
-  function handleSpaceRowTouchEnd(space: ImSpaceRow, eventValue: Any): void {
-    if (settleRowTouchEnd(eventValue) && !rowClickIntercept()) {
-      handleSpaceTap(space);
-    }
-  }
-
-  function handleSpaceRowClick(space: ImSpaceRow): void {
-    if (rowTapGuard.clickFallback()) {
-      handleSpaceTap(space);
-    }
-  }
-
-  /** 我的群组折叠头：展开/折叠。 */
-  function handleGroupsHeadTouchEnd(eventValue: Any): void {
-    if (settleRowTouchEnd(eventValue) && !rowClickIntercept()) {
-      toggleGroups();
-    }
-  }
-
-  function handleGroupsHeadClick(): void {
-    if (rowTapGuard.clickFallback()) {
-      toggleGroups();
-    }
+  /** 我的 Bot 入口：本版只提示，不展开列表。 */
+  function handleBotEntryClick(): void {
+    uni.showToast({ title: t("Mobile.Common.comingSoon"), icon: "none" });
   }
 
   /** 联系人行：点按 get-or-create 单聊后进详情页。 */
@@ -3328,24 +3305,14 @@
   }
 
   function handleContactAvatarLoaded(contact: ImContactRow): void {
-    contact.avatarLoaded = true;
     markIconLoaded(contact.avatarUrl);
     if (contact.avatarUrl.length > 0) {
       renderedIconUrls.add(contact.avatarUrl);
     }
-    iconBackfillDirty = true;
-    scheduleIconTableRefresh();
-  }
-
-  /** 团队 icon 渲染成功（@load）：字母退场 + 记已渲染缓存（语义同头像）。 */
-  function handleSpaceIconLoaded(space: ImSpaceRow): void {
-    space.iconLoaded = true;
-    markIconLoaded(space.icon);
-    if (space.icon.length > 0) {
-      renderedIconUrls.add(space.icon);
-    }
-    iconBackfillDirty = true;
-    scheduleIconTableRefresh();
+    if (contact.avatarLoaded && !contact.avatarFailed) return;
+    contact.avatarLoaded = true;
+    contact.avatarFailed = false;
+    markIconBackfill(true);
   }
 
   /** 头像真图渲染失败：先做有限重试，连续失败后才按原始 URL 记入负缓存。 */
@@ -3358,16 +3325,9 @@
 
   function handleContactAvatarError(contact: ImContactRow): void {
     contact.avatarFailed = true;
+    markIconBackfill(true);
     if (contact.avatarUrl.length > 0) {
       retryIconAfterLoadError(contact.avatarUrl);
-    }
-  }
-
-  /** 团队 icon 加载失败：先做有限重试，连续失败后回落字母渐变底。 */
-  function handleSpaceIconError(space: ImSpaceRow): void {
-    space.iconFailed = true;
-    if (space.icon.length > 0) {
-      retryIconAfterLoadError(space.icon);
     }
   }
 
@@ -3457,7 +3417,7 @@
         conversations.value.splice(rowIndex, 1, latestRow);
       }
     }
-    if (!messagePageVisible || isAppInBackground()) return;
+    if (!messagePageVisible.value || isAppInBackground()) return;
     const existing = findConvRowById(convId);
     const sendTime = readNumber(obj, "sendTime", 0);
     if (existing != null && sendTime > existing.lastMsgAt) {
@@ -3483,7 +3443,7 @@
     // 隐藏/后台只留欠账交给回页的 scheduleShowRefresh（此处不前向调用它：
     // scheduleShowRefresh 声明在下方，UTS 前向引用会报 error18）。
     // ★闸门 pending/未授权时不发包（首拉由 initWorkGate 放行后补跑）。
-    const visibleNow = messagePageVisible && !isAppInBackground() &&
+    const visibleNow = messagePageVisible.value && !isAppInBackground() &&
       !workGatePending.value && !workGateBlocked.value;
     if (contactLoaded.value) {
       contactRefreshOwed = true;
@@ -3503,7 +3463,7 @@
     }
     convRevision += 1;
     scheduleConvRefresh();
-    if (!messagePageVisible || isAppInBackground()) return;
+    if (!messagePageVisible.value || isAppInBackground()) return;
     const obj = payload as UTSJSONObject;
     const convId = readString(obj, "convId");
     if (convId.length == 0) {
@@ -3521,7 +3481,7 @@
     }
     convRevision += 1;
     scheduleConvRefresh();
-    if (!messagePageVisible || isAppInBackground()) return;
+    if (!messagePageVisible.value || isAppInBackground()) return;
     const obj = payload as UTSJSONObject;
     const convId = readString(obj, "convId");
     const unreadRaw = obj["unreadCount"];
@@ -3602,7 +3562,7 @@
     // 由回页的 scheduleShowRefresh 合并消费（本次可见时也不当场发包，避免每帧一拉；
     // 下次回页必刷，等价原「每次 onShow 重拉」的可见性，但不再每次切 tab 都付一次）。
     groupsRefreshOwed = true;
-    if (!messagePageVisible || isAppInBackground()) return;
+    if (!messagePageVisible.value || isAppInBackground()) return;
     const obj = payload as UTSJSONObject;
     let reason = readString(obj, "reason");
     if (reason.length == 0) {
@@ -3633,7 +3593,7 @@
     // 隐藏/后台不拉（问题3）：记一笔欠账，回页的 scheduleShowRefresh 消费一次。
     // 这正是「WS 事件驱动」的一半；原来每次 onShow 无条件重拉，数据量大时会和
     // 切 tab 动画抢主线程。
-    if (!messagePageVisible || isAppInBackground()) {
+    if (!messagePageVisible.value || isAppInBackground()) {
       contactRefreshOwed = true;
       return;
     }
@@ -3676,12 +3636,13 @@
 
   const onImSessionCleared = (_event: any): void => {
     conversationNavigation.cancel();
-    contactRenderLimit = CONTACT_LIST_BATCH_SIZE;
+    visibleContactRows = null;
     convRevision += 1;
     // 换账号/登出：欠账与待刷标记一并作废，避免旧账号的回填把新账号表刷一遍
     contactRefreshOwed = false;
     groupsRefreshOwed = false;
     iconBackfillDirty = false;
+    contactAvatarDirty = false;
     // 数据已清空 → loaded 同步复位，新账号的首次回页按「未加载」补首拉。
     // （不回页也由 WS MessagesSynced 记欠账兜底；不复位则旧 loaded=true 会
     //  让新策略判成「已加载、无需刷」而一直显示空表。）
@@ -3736,7 +3697,7 @@
     if (showRefreshTimer != 0) clearTimeout(showRefreshTimer);
     showRefreshTimer = setTimeout(() => {
       showRefreshTimer = 0;
-      if (messagePageDisposed || !messagePageVisible || isAppInBackground()) return;
+      if (messagePageDisposed || !messagePageVisible.value || isAppInBackground()) return;
       // 版本闸门未定/未授权：首拉由 initWorkGate 放行后补跑，这里不能再发请求
       //（原逻辑「已加载过才刷」天然不会在闸门前发包，新策略的「未加载即补首拉」
       // 必须补这道守卫，否则闸门 pending 期间切一下 tab 就会漏出 IM 请求）。
@@ -3776,10 +3737,11 @@
     cancelRowLongPress();
     clearMessageUiResources();
     messagePageDisposed = true;
-    messagePageVisible = false;
+    messagePageVisible.value = false;
     convRevision += 1;
     if (convRefreshTimer != 0) clearTimeout(convRefreshTimer);
     if (iconTableRefreshTimer != 0) clearTimeout(iconTableRefreshTimer);
+    if (contactIconResolveTimer != 0) clearTimeout(contactIconResolveTimer);
     if (showRefreshTimer != 0) clearTimeout(showRefreshTimer);
     if (locateAnchorTimer != 0) {
       clearTimeout(locateAnchorTimer);
@@ -3804,7 +3766,7 @@
     closeRowMenu();
     cancelRowLongPress();
     addDrawerVisible.value = false;
-    messagePageVisible = false;
+    messagePageVisible.value = false;
     // 草稿脏标记快照（问题1）：回页时版本号未变则跳过同步整表重建
     draftsVersionAtHide = chatDraftsVersion();
     if (convRefreshTimer != 0) clearTimeout(convRefreshTimer);
@@ -3813,6 +3775,8 @@
     // 取消，回页 onShow 重新调度兜底（隐藏期解析回填的头像由彼时刷出）
     if (iconTableRefreshTimer != 0) clearTimeout(iconTableRefreshTimer);
     iconTableRefreshTimer = 0;
+    if (contactIconResolveTimer != 0) clearTimeout(contactIconResolveTimer);
+    contactIconResolveTimer = 0;
     if (showRefreshTimer != 0) clearTimeout(showRefreshTimer);
     showRefreshTimer = 0;
     // 手势标记复位（手势不可能跨隐藏期存活；3s 自清之外的兜底）
@@ -3827,7 +3791,13 @@
   let hasShownOnce = false;
   onShow(() => {
     syncNativeTabBarState();
-    messagePageVisible = true;
+    messagePageVisible.value = true;
+    resolveVisibleContactIcons();
+    // 从团队列表页返回：静默刷新团队数量（该页可能刚创建了团队）
+    if (spacesEntryOpened) {
+      spacesEntryOpened = false;
+      loadSpaces();
+    }
     setCurrentPageNavigationBarTitle();
     scheduleTabImUnreadBadge();
     // 本端刚读过的会话：read 回包 unreadCleared 本地清行角标（不等 300ms 去抖全量刷新）
@@ -3888,10 +3858,10 @@
     flex-direction: column;
     flex: 1;
     height: 100%;
-    background-color: #f7f7f8;
+    background-color: $nuwax-page-bg;
   }
 
-  /* 页头样式（.im-header / .im-tab 族 / .im-action 族 / .im-header-line）已随 im-header-tabs
+  /* 页头样式（.im-header / .im-tab 族 / .im-action 族）已随 im-header-tabs
      组件迁移（Stage 3）；Android 加号补层切换 .im-action--covered 规则同迁（App 端
      scoped 样式按组件解析，跨组件不生效）。 */
 
@@ -3927,7 +3897,7 @@
   .im-body {
     flex: 1;
     min-height: 0;
-    background-color: #f7f7f8;
+    background-color: $nuwax-page-bg;
   }
 
   /* 列表态样式（.im-pane/.im-state/.im-foot）与行样式（.chat-item 全族等）已随
@@ -3960,12 +3930,12 @@
   page {
     height: 100%;
     overflow: hidden;
-    background-color: #f7f7f8;
+    background-color: $nuwax-page-bg;
   }
   uni-page-body {
     height: 100%;
     overflow: hidden;
-    background-color: #f7f7f8;
+    background-color: $nuwax-page-bg;
   }
   /* #endif */
   /* #ifdef MP-WEIXIN || MP-ALIPAY || MP-BAIDU || MP-TOUTIAO || MP-QQ || MP-LARK || MP-KUAISHOU || MP-JD */

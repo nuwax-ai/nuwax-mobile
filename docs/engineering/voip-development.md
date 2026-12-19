@@ -33,7 +33,7 @@ pnpm voip:ios:check  # Xcode 原生桥编译；不安装、不签名
 
 ## HBuilderX 与隔离
 
-本次本机 HX 为 **5.34.2026102909**。`scripts/local-base-env.sh` 旧默认 5.24 不适用，必须显式指定 5.34。所有 SDK 工作副本、资源、DerivedData、调试包放当前 worktree 的 `out/` 或 `unpackage/`；不能修改主 checkout 的 `unpackage/debug` 或共享 SDK 的 work 工程。
+本次本机 HX 为 **5.34.2026102909**。`scripts/local-base-env.sh` 没有显式设置时取 `custom-base.lock.json` 的 `sdkVersion`（当前 5.34），不再是旧的固定默认值。所有 SDK 工作副本、资源、DerivedData、调试包放当前 worktree 的 `out/` 或 `unpackage/`；不能修改主 checkout 的 `unpackage/debug` 或共享 SDK 的 work 工程。
 
 ```bash
 export NUWAX_HX_VERSION=5.34
@@ -77,7 +77,24 @@ assemble 入口先执行准备，再用 DevEco 自带的工具编译 HAP。准�
 
 在 HBuilderX 选择 **发行 → App-Harmony → 本地打包 → 生成安装包**。发行脚本根据默认发行目录或 `distPathBuild` 自动启用会议音频，从源码仓库的 `out/harmony-native-audio-rtc/libnuwax_harmony_rtc.so` 取库，并在首次打包时安装本地类型依赖。构建日志中可查看 `[meeting] 已装入鸿蒙会议原生音频库`。
 
-新打包机需先将经过验证的库放入上述目录，或运行 `pnpm meeting:harmony:audio:build` 生成。缺少库会终止发行。开发调试包如需启用相同通道，可在终端执行：
+新打包机先拉取已验证的库（不再是手工拷贝）：
+
+```bash
+pnpm meeting:harmony:audio:fetch   # = make meeting-rtc-fetch
+```
+
+脚本按 [harmony-rtc.lock.json](../../harmony-rtc.lock.json) 记录的版本与 sha256，从 `s3://nuwax-packages/mobile-harmony-rtc/versions/<版本>/` 下载 `libnuwax_harmony_rtc.so.gz`，校验后解压到 `out/harmony-native-audio-rtc/libnuwax_harmony_rtc.so`。`out/` 不入库，所以缺库时发行会终止——这是预期行为，避免打出没有后台原生音频的发行包。
+
+语音通话使用的 RTC 库必须支持远端参与者状态（导出 `NwRemotePresenceContractV1`）。原生库和 `HarmonyNativeVoice.ets` 需要一起更新；旧库只提供本机发送帧数，不能据此判断对方接听。鸿蒙打包会校验库文件哈希及原生库源码指纹，不匹配时中止。更新原生库时须重新构建和验证，发布新版本并同步锁文件的版本、文件哈希、字节数及源码指纹，供各机器按锁定版本获取。
+
+只有需要重建库本身时才运行 `pnpm meeting:harmony:audio:build`（需要 OpenHarmony SIG Go 1.24 工具链与 DevEco NDK）。维护者重建并验证真机后：
+
+```bash
+NUWAX_HARMONY_RTC_VERSION=1.0.0 pnpm meeting:harmony:audio:publish   # = make meeting-rtc-publish
+# 然后把 harmony-rtc.lock.json 的 version / sha256 更新为该版本并提交
+```
+
+开发调试包如需启用相同通道，可在终端执行：
 
 ```bash
 NUWAX_HARMONY_NATIVE_MEETING_AUDIO=1 \

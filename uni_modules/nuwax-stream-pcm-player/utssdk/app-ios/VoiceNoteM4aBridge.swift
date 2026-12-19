@@ -5,14 +5,8 @@
 //  segmentKey 格式：localId|index。单字符串跨桥，避免多参数转换失败。
 //
 import AVFoundation
-import CallKit
 import Foundation
 import UIKit
-
-/// 只要被设成 delegate，CXCallObserver.calls 才会更新。
-private final class CallWatch: NSObject, CXCallObserverDelegate {
-    func callObserver(_ callObserver: CXCallObserver, callChanged call: CXCall) {}
-}
 
 public class VoiceNoteM4aBridge {
     private var recorder: AVAudioRecorder?
@@ -27,8 +21,7 @@ public class VoiceNoteM4aBridge {
     /// 用户自己点的暂停。这种停止不能当成电话打断，否则挂断后又会自动录。
     private var userPaused = false
     private var resumeNotBefore = Date()
-    /// 飞书、微信语音不是系统电话。接通时同步封口，挂断通知里同步开下一段。
-    /// 静音播放用来让系统在后台把挂断通知送回来。静音文件不进录音。
+    /// 中断后仍有录音待恢复。
     private var keepAliveForInterrupt = false
     private var silencePlayer: AVAudioPlayer?
     private var silenceTimer: Timer?
@@ -40,48 +33,24 @@ public class VoiceNoteM4aBridge {
     private var wakeTask: UIBackgroundTaskIdentifier = .invalid
     /// 自己激活会话时会再收到一次 began。这段时间内不能把刚开的下一段又封掉。
     private var suppressBeganUntil = Date()
-    /// 这次暂停来自系统电话。电话没有 ended 通知时，靠通话列表变空来恢复。
-    private var holdIsPhone = false
-    /// 已经收到挂断。挂断前不能开下一段，否则计时和波浪会在通话中继续走。
+    /// 后台只有收到系统音频中断结束通知才能尝试续录。
     private var interruptEnded = false
-    /// 这次打断里离开过前台。回到录音页时即使没有挂断通知，也要继续录。
-    private var resignedDuringHold = false
-    /// 这次打断开始时（或第一次被发现时）App 已经在后台。飞书在后台挂断常常不再补 ended，
-    /// 只有「后台打断」允许回到前台后按挂断处理；前台打断仍只认系统 ended，避免通话中把计时打开。
-    private var holdInBackground = false
-    /// 录音期间退过后台。录音器在后台被系统悄悄停掉时，用来判断这是一次后台打断。
-    private var backgroundedWhileRecording = false
-    /// 最近一次看到其他 App 还在出声的时间。后台打断靠它确认通话真的结束，避免刚挂断就又去抢会话。
-    private var otherAudioSeenAt = Date.distantPast
-    /// 飞书、微信的来电通知。这时麦克风未必被拿走，先观察，占稳了再暂停。
-    private var thirdPartySuspect = false
-    /// 开始观察第三方来电的时间。前 0.8 秒不探麦克风，避免系统电话的通话列表还没更新就被探开。
-    private var suspectStartedAt = Date.distantPast
-    /// 麦克风连续被第三方占住的起点。没接听的铃声通常占不住这么久。
-    private var micOccupiedSince: Date?
-    /// 第三方通话里，其他 App 连续不再出声的起点。稳定后再尝试续录。
+    /// 中断发生时保留这一段。短暂的响铃结束后原录音器可以继续写。
+    private var suspectStartedAt: Date?
+    /// 其他音频停止并允许尝试续录后，等路由稳定再激活录音会话。
     private var micFreeSince: Date?
-    /// 已经看到过通话出声、收到挂断或路由切回。没有这个标记时不尝试开麦，避免通话静音间隙把录音打开。
-    private var micProbeArmed = false
-    /// 飞书占麦和挂断都靠它观察。系统电话不走这个定时器。
+    private var activatingSession = false
     private var watchTimer: Timer?
-    private var resignObserver: NSObjectProtocol?
     private var activeObserver: NSObjectProtocol?
-    private var backgroundObserver: NSObjectProtocol?
-    /// 不设置 delegate 时 calls 一直是空的，系统电话会被当成已经挂断。
-    private let callWatch = CallWatch()
-    private let callObserver = CXCallObserver()
     private var terminateObserver: NSObjectProtocol?
     private var routeObserver: NSObjectProtocol?
     /// 接通时先准备好下一段。挂断后在后台只调用 record()，避免重新创建录音器被系统拒绝。
     private var armedRecorder: AVAudioRecorder?
     private var armedPath = ""
-    private var resumeAttempt = 0
     private static weak var activeBridge: VoiceNoteM4aBridge?
 
     public init() {
         VoiceNoteM4aBridge.activeBridge = self
-        callObserver.setDelegate(callWatch, queue: .main)
         let center = NotificationCenter.default
         // 录音中划掉进程时，JS 的 onExit 经常来不及把 stop() 跑完。这里在进程退出前同步封口。
         terminateObserver = center.addObserver(
@@ -106,26 +75,12 @@ public class VoiceNoteM4aBridge {
             self?.handleRouteChange()
         }
         UIApplication.shared.beginReceivingRemoteControlEvents()
-        resignObserver = center.addObserver(
-            forName: UIApplication.willResignActiveNotification,
-            object: nil,
-            queue: nil
-        ) { [weak self] _ in
-            self?.noteLeftForeground()
-        }
         activeObserver = center.addObserver(
             forName: UIApplication.didBecomeActiveNotification,
             object: nil,
             queue: nil
         ) { [weak self] _ in
             self?.noteBecameActive()
-        }
-        backgroundObserver = center.addObserver(
-            forName: UIApplication.didEnterBackgroundNotification,
-            object: nil,
-            queue: nil
-        ) { [weak self] _ in
-            self?.noteEnteredBackground()
         }
     }
 
@@ -139,13 +94,7 @@ public class VoiceNoteM4aBridge {
         if let observer = routeObserver {
             NotificationCenter.default.removeObserver(observer)
         }
-        if let observer = resignObserver {
-            NotificationCenter.default.removeObserver(observer)
-        }
         if let observer = activeObserver {
-            NotificationCenter.default.removeObserver(observer)
-        }
-        if let observer = backgroundObserver {
             NotificationCenter.default.removeObserver(observer)
         }
         stopSilence()
@@ -205,8 +154,7 @@ public class VoiceNoteM4aBridge {
 
     private func startSegmentOnMain(_ segmentKey: String) -> String {
         lastError = ""
-        // 系统电话没挂断、或飞书还占着麦克风时，不能开下一段。
-        if phoneBusy() || (interruptHold && !holdIsPhone) || (interruptHold && !interruptEnded) {
+        if interruptHold {
             lastError = "音频仍被占用"
             return ""
         }
@@ -223,32 +171,23 @@ public class VoiceNoteM4aBridge {
             return ""
         }
         ignoreBeganUntil = Date().addingTimeInterval(1.5)
-        let holding = interruptHold
         guard activateSession() else {
             return ""
         }
         if openRecorder(path) {
-            interruptHold = false
-            holdInBackground = false
-            backgroundedWhileRecording = false
             userPaused = false
             startSilence()
             return path
         }
         // 第一次 record() 失败后，重新激活会话，再用去掉码率的参数试一次。
         guard activateSession() else {
-            interruptHold = holding
             return ""
         }
         if openRecorder(path) {
-            interruptHold = false
-            holdInBackground = false
-            backgroundedWhileRecording = false
             userPaused = false
             startSilence()
             return path
         }
-        interruptHold = holding
         return ""
     }
 
@@ -260,7 +199,8 @@ public class VoiceNoteM4aBridge {
             self.interruptEnded = false
             self.keepAliveForInterrupt = false
             self.pendingEvents.removeAll()
-            self.clearThirdPartyWatch()
+            self.clearInterruptionWatch()
+            self.endWake()
             self.stopSilence()
             // 用户暂停只停采集。不能在这里封口：挂断后续上的文件只有几秒，
             // 封口会用这段 currentTime 盖掉页面上已经走着的总时长。
@@ -277,22 +217,12 @@ public class VoiceNoteM4aBridge {
                 self.lastError = "录音器不存在"
                 return "0"
             }
-            if Date() < self.resumeNotBefore || self.sessionBusy() {
+            if Date() < self.resumeNotBefore || self.otherAudioBusy() {
                 self.lastError = "音频仍被占用"
                 return "0"
             }
             // 电话挂断后会话是停用的，要先激活再继续写同一个文件。
-            if !recorder.isRecording {
-                _ = self.activateSession()
-            }
-            if recorder.record() {
-                self.userPaused = false
-                self.interruptHold = false
-                self.pendingEvents.removeAll()
-                return "1"
-            }
-            _ = self.activateSession()
-            if recorder.record() {
+            if recorder.isRecording || (self.activateSession() && recorder.record()) {
                 self.userPaused = false
                 self.interruptHold = false
                 self.pendingEvents.removeAll()
@@ -308,16 +238,13 @@ public class VoiceNoteM4aBridge {
         return onMain {
             self.userPaused = false
             self.interruptHold = false
-            self.holdIsPhone = false
             self.interruptEnded = false
-            self.holdInBackground = false
-            self.backgroundedWhileRecording = false
             self.keepAliveForInterrupt = false
             self.pendingEvents.removeAll()
             self.discardArmedRecorder()
             self.resumeKey = ""
-            self.resignedDuringHold = false
-            self.clearThirdPartyWatch()
+            self.clearInterruptionWatch()
+            self.endWake()
             self.stopSilence()
             return self.closeRecorder()
         }
@@ -326,10 +253,9 @@ public class VoiceNoteM4aBridge {
     /// 电话或第三方语音打断。正在写的下一段不能再关。已经停掉的文件只补一次封口。
     public func sealForInterruption() -> String {
         return onMain {
-            if let recorder = self.recorder, recorder.isRecording {
+            if self.userPaused || self.recorder?.isRecording == true {
                 return "1"
             }
-            self.userPaused = false
             self.keepAliveForInterrupt = true
             self.startSilence()
             return self.closeRecorder()
@@ -368,53 +294,10 @@ public class VoiceNoteM4aBridge {
     }
 
     /// 来电、微信语音、飞书语音等抢走音频会话。返回一次 "began" 或 "ended"，读完即清。
-    /// 结束后系统经常不发 interruption ended，会话空出来后补一次结束。
+    /// 如果没收到中断结束通知，回到前台时再尝试恢复录音。
     public func takeInterruption() -> String {
         return onMain {
-            if self.otherAppPlaying() {
-                self.otherAudioSeenAt = Date()
-            }
-            // 录音器一直在正常录，说明之前那次退后台和这次打断无关。
-            if self.recorder?.isRecording == true && UIApplication.shared.applicationState == .active {
-                self.backgroundedWhileRecording = false
-            }
-            // 电话进来时经常没有 interruption 通知，录音器已经被系统停掉。页面仍在计时。
-            // 只有系统电话在这里立刻暂停。飞书来电先观察麦克风，占稳了再暂停。
-            let ready = Date() >= self.ignoreBeganUntil || self.sessionBusy()
-            if !self.userPaused && !self.interruptHold && !self.currentPath.isEmpty && ready {
-                if let recorder = self.recorder, !recorder.isRecording {
-                    if self.phoneBusy() {
-                        self.interruptBeganAt = Date()
-                        self.sealActiveFileForInterrupt()
-                        self.pushEvent("began")
-                        self.logState("m4a recorder stopped without interruption")
-                    } else {
-                        self.noteThirdPartySuspect()
-                    }
-                }
-            }
-            if self.interruptHold && self.phoneBusy() {
-                self.holdIsPhone = true
-            }
-            // 只有系统电话才在通话列表变空时补一次结束。飞书不走这里。
-            if self.interruptHold && self.holdIsPhone && self.interruptGraceDone() && !self.phoneBusy() {
-                self.interruptEnded = true
-                self.resumeRecordingAfterInterrupt()
-                self.pushEvent("ended")
-            }
-            if self.holdIsPhone {
-                // 后台打断经常收不到 ended，回到前台后按挂断处理，让下面的恢复流程去探麦克风。
-                self.adoptBackgroundHoldEndIfReady()
-                // 挂断通知已经到了，但当时在后台没能开录。回到前台再试一次。通话未结束不能试。
-                if self.interruptHold && self.interruptEnded && self.returnedToForeground() && !self.phoneBusy() {
-                    if !self.holdInBackground || !self.otherAppPlaying() {
-                        self.resumeRecordingAfterInterrupt()
-                        self.pushEvent("ended")
-                    }
-                }
-            } else {
-                self.watchThirdPartyAudio()
-            }
+            self.watchInterruptedAudio()
             if self.pendingEvents.isEmpty {
                 return ""
             }
@@ -451,82 +334,10 @@ public class VoiceNoteM4aBridge {
         return String(level)
     }
 
-    /// 打断期间离开过界面，并且现在已经回到前台。后台打断来不及标 resigned 时也算回来过。
-    private func returnedToForeground() -> Bool {
-        guard UIApplication.shared.applicationState == .active else {
-            return false
-        }
-        return resignedDuringHold || holdInBackground
-    }
-
-    private func noteLeftForeground() {
-        onMainVoid {
-            if self.interruptHold {
-                self.resignedDuringHold = true
-            }
-        }
-    }
-
-    /// 退到后台。录音器在后台被系统停掉时，这里留下「在后台录过」的标记，回到前台才知道要补一次结束。
-    private func noteEnteredBackground() {
-        onMainVoid {
-            if self.recorder?.isRecording == true || !self.currentPath.isEmpty {
-                self.backgroundedWhileRecording = true
-            }
-            if self.interruptHold {
-                self.resignedDuringHold = true
-            }
-            self.logState("entered background")
-        }
-    }
-
     private func noteBecameActive() {
         onMainVoid {
-            self.logState("became active")
-            if self.holdIsPhone {
-                self.adoptBackgroundHoldEndIfReady()
-                self.resumeAfterReturning()
-                return
-            }
-            if self.interruptHold && !self.phoneBusy() && !self.otherAppPlaying() {
-                self.micProbeArmed = true
-                if self.micFreeSince == nil {
-                    self.micFreeSince = Date()
-                }
-            }
-            self.watchThirdPartyAudio()
+            self.watchInterruptedAudio()
         }
-    }
-
-    /// 挂断通知到了但后台没开成。回到前台再试。人还在通话里时不能因为回到页面就继续计时。
-    private func resumeAfterReturning() {
-        guard interruptHold, interruptEnded, returnedToForeground(), !userPaused, !phoneBusy() else {
-            return
-        }
-        scheduleResumeAttempts()
-        pushEvent("ended")
-    }
-
-    /// 后台打断时飞书常常不再补 ended。回到前台、其他音频已经安静下来后，按挂断处理，
-    /// 让后面的恢复流程去试麦克风。前台打断不在这里放行，避免通话没挂断就把计时和波浪又打开。
-    private func adoptBackgroundHoldEndIfReady() {
-        guard interruptHold, !interruptEnded, holdInBackground, !userPaused, !phoneBusy() else {
-            return
-        }
-        if otherAppPlaying() {
-            otherAudioSeenAt = Date()
-            return
-        }
-        guard returnedToForeground(), interruptGraceDone() else {
-            return
-        }
-        // 通话中的安静间隙不算结束，要连续 2 秒没有其他音频才认。
-        guard Date().timeIntervalSince(otherAudioSeenAt) >= 2.0 else {
-            return
-        }
-        interruptEnded = true
-        pushEvent("ended")
-        NSLog("[voice-note] background hold: no ended notification, treating call as finished")
     }
 
     private func onMainVoid(_ work: @escaping () -> Void) {
@@ -544,7 +355,7 @@ public class VoiceNoteM4aBridge {
         let recording = recorder?.isRecording == true ? "1" : "0"
         let path = currentPath.isEmpty ? "-" : (currentPath as NSString).lastPathComponent
         NSLog(
-            "[voice-note] \(tag) app=\(app) hold=\(interruptHold) ended=\(interruptEnded) bgHold=\(holdInBackground) resigned=\(resignedDuringHold) userPaused=\(userPaused) recording=\(recording) armed=\(armedRecorder != nil) phone=\(phoneBusy()) other=\(otherAudioBusy()) playing=\(otherAppPlaying()) path=\(path)"
+            "[voice-note] \(tag) app=\(app) hold=\(interruptHold) ended=\(interruptEnded) userPaused=\(userPaused) recording=\(recording) other=\(otherAudioBusy()) path=\(path)"
         )
     }
 
@@ -560,148 +371,47 @@ public class VoiceNoteM4aBridge {
     }
 
     private func applyInterruption(_ notification: Notification) {
-        guard let info = notification.userInfo,
+        guard !userPaused, !activatingSession,
+              let info = notification.userInfo,
               let typeRaw = info[AVAudioSessionInterruptionTypeKey] as? UInt,
               let type = AVAudioSession.InterruptionType(rawValue: typeRaw) else {
             return
         }
-        beginWake()
         if type == .began {
-            logState("interruption began notification")
-            guard recorder != nil, !currentPath.isEmpty else {
-                logState("interruption began ignored: no active file")
+            guard Date() >= suppressBeganUntil || recorder?.isRecording != true else {
                 return
             }
-            // 开录时会话激活会自己发一次中断。真有电话或语音占用时不能忽略。
-            if userPaused {
-                logState("interruption began ignored: user paused")
-                return
+            interruptEnded = false
+            micFreeSince = nil
+            if !interruptHold {
+                noteInterruptedRecorder()
             }
-            if Date() < suppressBeganUntil {
-                logState("interruption began ignored: suppressed")
-                return
-            }
-            // 飞书挂断后 secondaryAudio 提示会残留。不能把它当成还在通话，否则会把刚续上的文件关掉。
-            if Date() < ignoreBeganUntil && !phoneBusy() && !otherAppPlaying() {
-                logState("interruption began ignored: session idle")
-                return
-            }
-            if phoneBusy() {
-                if !interruptHold {
-                    interruptBeganAt = Date()
-                }
-                // 系统电话立刻停。只 pause 的话，通话期间文件时间轴还在长。
-                sealActiveFileForInterrupt()
-                pushEvent("began")
-                return
-            }
-            if interruptHold {
-                micFreeSince = nil
-                return
-            }
-            // 响铃的 began 里会话已经被系统打断，这时激活麦克风通常会失败。
-            // 不能把这次失败当成接通，更不能在这里封口或新开文件。等回调结束后再看录音器还能不能写。
-            noteThirdPartySuspect()
-            logState("interruption began: keep current file, do not open another")
+            logState("audio interruption began")
             return
         }
-        silencePlayer?.play()
-        logState("interruption ended notification")
-        if phoneBusy() || holdIsPhone {
-            guard interruptHold else {
-                return
-            }
-            NSLog("[voice-note] interruption ended")
-            interruptEnded = true
-            if !phoneBusy() {
-                scheduleResumeAttempts()
-            }
-            pushEvent("ended")
+        if recorder?.isRecording == false {
+            noteInterruptedRecorder()
+        }
+        guard interruptHold || suspectStartedAt != nil else {
             return
         }
-        if !interruptHold {
-            // 响铃结束，麦克风没被占住。接着写原来的文件。新开文件会在接通时被掐成 0 秒或 1 秒。
-            _ = continueSameFile()
-            clearThirdPartyWatch()
-            logState("interruption ended: continue same file")
-            return
-        }
-        // 收到了挂断。前台或后台都在这次回调里续录。没收到这条通知时，不能在这里续。
-        NSLog("[voice-note] interruption ended")
         interruptEnded = true
-        micProbeArmed = true
-        logState("interruption ended: resume in foreground or background")
-        resumeRecordingAfterInterrupt()
-        if recorder?.isRecording != true {
-            scheduleResumeAttempts()
+        logState("audio interruption ended")
+        if interruptHold {
+            resumeRecordingAfterInterrupt()
+        } else if continueSameFile() {
+            interruptEnded = false
+            clearInterruptionWatch()
+            endWake()
         }
     }
 
-    /// 已经收到挂断后，路由切回本机时再试一次。接通过程中的路由变化不能当成挂断。
     private func handleRouteChange() {
-        if Thread.isMainThread {
-            resumeIfRouteFree()
-            return
-        }
-        DispatchQueue.main.sync {
-            self.resumeIfRouteFree()
+        onMainVoid {
+            self.watchInterruptedAudio()
         }
     }
 
-    private func resumeIfRouteFree() {
-        if !holdIsPhone && !phoneBusy() {
-            if interruptHold && !otherAppPlaying() {
-                micProbeArmed = true
-            }
-            watchThirdPartyAudio()
-            return
-        }
-        adoptBackgroundHoldEndIfReady()
-        guard interruptHold, interruptEnded, !userPaused, !phoneBusy(), !otherAudioBusy() else {
-            return
-        }
-        resumeRecordingAfterInterrupt()
-    }
-
-    private func scheduleResumeAttempts() {
-        resumeAttempt = 0
-        pumpResumeAttempt()
-    }
-
-    private func pumpResumeAttempt() {
-        guard interruptHold, interruptEnded, !userPaused, !phoneBusy() else {
-            return
-        }
-        resumeRecordingAfterInterrupt()
-        if !interruptHold || resumeAttempt >= 20 {
-            return
-        }
-        resumeAttempt += 1
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
-            self?.pumpResumeAttempt()
-        }
-    }
-
-    private func interruptGraceDone() -> Bool {
-        return Date().timeIntervalSince(interruptBeganAt) >= 0.8
-    }
-
-    /// 系统电话、FaceTime 还在通话中。
-    private func phoneBusy() -> Bool {
-        for call in callObserver.calls {
-            if !call.hasEnded {
-                return true
-            }
-        }
-        return false
-    }
-
-    /// 电话或第三方语音还占着会话时不要恢复。
-    private func sessionBusy() -> Bool {
-        return phoneBusy() || otherAudioBusy()
-    }
-
-    /// 电话或第三方语音还占着会话时不要恢复。
     private func otherAudioBusy() -> Bool {
         let session = AVAudioSession.sharedInstance()
         if session.isOtherAudioPlaying {
@@ -730,6 +440,9 @@ public class VoiceNoteM4aBridge {
     }
 
     private func activateSession() -> Bool {
+        guard !activatingSession else { return false }
+        activatingSession = true
+        defer { activatingSession = false }
         let session = AVAudioSession.sharedInstance()
         do {
             try session.setCategory(
@@ -790,40 +503,17 @@ public class VoiceNoteM4aBridge {
         guard keepAliveForInterrupt || silencePlayer != nil else {
             return
         }
-        if otherAppPlaying() {
-            otherAudioSeenAt = Date()
-        }
-        if !holdIsPhone && !phoneBusy() {
-            watchThirdPartyAudio()
-        } else {
-            // 系统电话：后台打断收不到 ended 时，回到前台靠这里补一次结束。
-            adoptBackgroundHoldEndIfReady()
-        }
-        if silencePlayer?.isPlaying != true && !phoneBusy() {
+        watchInterruptedAudio()
+        if !otherAppPlaying() && silencePlayer?.isPlaying != true {
             _ = silencePlayer?.play()
-        }
-        // 系统电话只有挂断之后才试。飞书由上面的麦克风观察决定，不在这里重试。
-        guard holdIsPhone, interruptHold, interruptEnded, !userPaused, !phoneBusy() else {
-            return
-        }
-        let holding = interruptHold
-        resumeRecordingAfterInterrupt()
-        if holding && !interruptHold {
-            pushEvent("ended")
         }
     }
 
-    /// 飞书、微信来电。先不暂停，等麦克风真的被占住。
-    private func noteThirdPartySuspect() {
-        if userPaused || interruptHold || phoneBusy() || currentPath.isEmpty {
+    private func noteInterruptedRecorder() {
+        guard !userPaused, !interruptHold, !currentPath.isEmpty, suspectStartedAt == nil else {
             return
         }
-        if !thirdPartySuspect {
-            thirdPartySuspect = true
-            suspectStartedAt = Date()
-            micOccupiedSince = nil
-            logState("third-party audio, waiting until microphone is held")
-        }
+        suspectStartedAt = Date()
         beginWake()
         startWatchTimer()
     }
@@ -837,7 +527,7 @@ public class VoiceNoteM4aBridge {
         if recorder.isRecording {
             return true
         }
-        if !activateSession() {
+        guard !otherAppPlaying(), activateSession() else {
             return false
         }
         if recorder.record() {
@@ -852,160 +542,69 @@ public class VoiceNoteM4aBridge {
             return
         }
         let timer = Timer(timeInterval: 0.4, repeats: true) { [weak self] _ in
-            self?.watchThirdPartyAudio()
+            self?.watchInterruptedAudio()
         }
         RunLoop.main.add(timer, forMode: .common)
         watchTimer = timer
     }
 
-    private func clearThirdPartyWatch() {
-        thirdPartySuspect = false
-        micOccupiedSince = nil
+    private func clearInterruptionWatch() {
+        suspectStartedAt = nil
         micFreeSince = nil
-        micProbeArmed = false
         watchTimer?.invalidate()
         watchTimer = nil
     }
 
-    /// 飞书占麦后暂停，挂断后前台和后台都续。系统电话不进这里。
-    private func watchThirdPartyAudio() {
-        if userPaused || holdIsPhone {
-            if holdIsPhone {
-                watchTimer?.invalidate()
-                watchTimer = nil
-            }
-            return
-        }
-        if phoneBusy() {
-            if !interruptHold && (thirdPartySuspect || !currentPath.isEmpty) && recorder?.isRecording != true {
-                thirdPartySuspect = false
-                micOccupiedSince = nil
-                interruptBeganAt = Date()
-                sealActiveFileForInterrupt()
-                pushEvent("began")
-                logState("phone appeared while watching third-party audio")
-            }
-            return
-        }
+    private func watchInterruptedAudio() {
+        guard !userPaused, !activatingSession else { return }
+        let canActivate = interruptEnded || UIApplication.shared.applicationState == .active
         if !interruptHold {
-            guard thirdPartySuspect else {
-                if watchTimer != nil && micFreeSince == nil {
-                    clearThirdPartyWatch()
-                }
+            // 录音器可能先于 iOS 音频中断通知停下来。
+            if recorder?.isRecording == false, Date() >= ignoreBeganUntil || otherAudioBusy() {
+                noteInterruptedRecorder()
+            }
+            guard let startedAt = suspectStartedAt,
+                  recorder?.isRecording != true,
+                  Date().timeIntervalSince(startedAt) >= 0.8 else { return }
+            // 短暂响铃后，如果原录音器能继续采集，就继续写同一个文件。
+            if canActivate && continueSameFile() {
+                interruptEnded = false
+                clearInterruptionWatch()
+                endWake()
                 return
             }
-            // 还在写原来的文件，说明响铃没占住麦克风。继续观察，不要清掉，接通后才能封口。
-            if recorder?.isRecording == true {
-                return
-            }
-            // 给系统电话留出进入通话列表的时间，这段时间不抢会话。
-            if Date().timeIntervalSince(suspectStartedAt) < 0.8 {
-                return
-            }
-            if continueSameFile() {
-                logState("microphone still ours, continue same file")
-                return
-            }
-            thirdPartySuspect = false
-            micOccupiedSince = nil
-            interruptBeganAt = Date()
-            sealActiveFileForInterrupt()
+            interruptBeganAt = startedAt
+            suspectStartedAt = nil
+            _ = closeRecorder()
+            interruptHold = true
+            keepAliveForInterrupt = true
+            startSilence()
             pushEvent("began")
-            logState("microphone held, pause")
+            logState("recorder stopped by audio interruption")
             return
         }
-        if otherAppPlaying() {
+        guard canActivate, !otherAppPlaying() else {
             micFreeSince = nil
-            micProbeArmed = true
             return
         }
-        if !micProbeArmed {
-            return
-        }
-        if micFreeSince == nil {
+        guard let freeSince = micFreeSince else {
             micFreeSince = Date()
             return
         }
-        if Date().timeIntervalSince(micFreeSince!) < 1.2 {
-            return
-        }
-        // 没有挂断通知时，只在回到录音页（App 已到前台）后续。收到 ended 则前台后台都续。
-        if !interruptEnded && UIApplication.shared.applicationState != .active {
-            logState("microphone check skipped: no ended and app is not foreground")
-            return
-        }
-        micProbeArmed = false
+        guard Date().timeIntervalSince(freeSince) >= 1.2 else { return }
         micFreeSince = nil
         resumeRecordingAfterInterrupt()
-        if interruptHold {
-            keepAliveForInterrupt = true
-            startSilence()
-        }
     }
 
-    /// 打断一开始就封口，不等页面轮询。飞书切走后页面代码不会再跑。
-    private func sealActiveFileForInterrupt() {
-        beginWake()
-        if !currentPath.isEmpty {
-            _ = closeRecorder()
-        }
-        interruptHold = true
-        interruptEnded = false
-        if phoneBusy() {
-            holdIsPhone = true
-        }
-        let state = UIApplication.shared.applicationState
-        if state == .background || backgroundedWhileRecording {
-            // 后台里被打断（或回到前台才发现被打断）：飞书不会补 ended，恢复要靠回到前台后试探麦克风。
-            holdInBackground = true
-        }
-        if state != .active {
-            resignedDuringHold = true
-        }
-        keepAliveForInterrupt = true
-        // 接通时不要 prepareToRecord。那一步就会在磁盘上建出还没写音频的 m4a。
-        discardArmedRecorder()
-        startSilence()
-        if !holdIsPhone {
-            startWatchTimer()
-        }
-        NSLog("[voice-note] interruption began")
-        logState("sealed for interruption")
-    }
-
-    /// 在挂断回调里直接开下一段。这时页面定时器通常是停的。
     private func resumeRecordingAfterInterrupt() {
-        if phoneBusy() {
-            return
-        }
-        // 没收到挂断通知时，后台不能开下一段。收到 interruption ended 后，前台后台都可以续。
-        if !holdIsPhone && !interruptEnded && UIApplication.shared.applicationState != .active {
-            logState("resume skipped: no ended and app is not foreground")
-            return
-        }
-        if let recorder = recorder, recorder.isRecording, !currentPath.isEmpty {
-            return
-        }
-        guard !segmentLocalId.isEmpty else {
+        guard interruptHold, !userPaused, !otherAppPlaying(), !segmentLocalId.isEmpty else {
             return
         }
         beginWake()
         ignoreBeganUntil = Date().addingTimeInterval(1.5)
-        logState("resume after interruption attempt")
-        // 先丢掉上次没录上的准备文件，避免它留在目录里。
-        discardArmedRecorder()
+        // 系统通话占用音频输入时，激活录音会话会失败。
         guard activateSession() else {
-            NSLog("[voice-note] resume failed: audio session not active")
-            lastError = "音频会话未激活"
-            keepAliveForInterrupt = true
-            startSilence()
-            return
-        }
-        // 别的 App 还在出声时不要建文件。会话激活成功也不代表麦克风已经回到自己手里。
-        if !holdIsPhone && otherAppPlaying() {
-            logState("resume skipped: other app still playing")
-            keepAliveForInterrupt = true
-            startSilence()
+            logState("resume deferred until the audio session can activate")
             return
         }
         if resumeKey.isEmpty {
@@ -1014,19 +613,12 @@ public class VoiceNoteM4aBridge {
             resumeKey = "\(segmentLocalId)|\(indexName)"
         }
         guard let path = preparePath(resumeKey) else {
-            NSLog("[voice-note] resume failed: bad path")
+            lastError = "录音路径无效"
             return
         }
         if openRecorder(path) {
             finishInterruptResume(path)
-            return
         }
-        NSLog("[voice-note] resume failed: recorder did not start")
-        if lastError.isEmpty {
-            lastError = "录音器未能开始"
-        }
-        keepAliveForInterrupt = true
-        startSilence()
     }
 
     /// 丢掉提前准备好的下一段。这个文件还没开始录，不能留在磁盘上被收成一段。
@@ -1042,14 +634,10 @@ public class VoiceNoteM4aBridge {
     private func finishInterruptResume(_ path: String) {
         resumeKey = ""
         interruptHold = false
-        holdIsPhone = false
         interruptEnded = false
-        resignedDuringHold = false
-        holdInBackground = false
-        backgroundedWhileRecording = false
         userPaused = false
         keepAliveForInterrupt = false
-        clearThirdPartyWatch()
+        clearInterruptionWatch()
         suppressBeganUntil = Date().addingTimeInterval(1.2)
         startSilence()
         discardArmedRecorder()

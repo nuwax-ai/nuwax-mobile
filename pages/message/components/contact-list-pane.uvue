@@ -1,7 +1,9 @@
 <template>
   <!--
     智联录 tab 列表（组件化 Stage 5 从 message-content 抽出，模板/样式原样迁移）：
-    五个 section（新的伙伴申请/已申请/我的团队/我的群组/正常联系人）+ 降级页脚。
+    六个 section（新的伙伴申请/已申请/我的团队入口/我的群组/我的 Bot（菜单暂时注释）/正常联系人）+ 降级页脚。
+    正常联系人按拼音首字母 A-Z 分组（# 末尾），右侧字母索引快速定位；「我自己」
+    也并入字母分组，不单独置顶。我的 Bot 菜单暂时下线，模板与逻辑保留方便恢复。
     纯展示组件——状态经 props 下发（单一事实源在页面），交互经 emit 上抛
     （守卫/判定/长按装填/导航全在页面处理器；行 id 命名 conv=convId、
     group=row-grp-、contact=ct-、space=sp-、申请行=in-/ct- 与抽离前一致）。
@@ -11,26 +13,31 @@
     - ★行测量协议：measureRow(domId) 组件作用域自测（$callMethod 调起），矩形
       原始数字经 row-rect 上抛（conv-list-pane / im-header-tabs 同机制）
   -->
+  <view class="contact-pane">
   <scroll-view
     id="partner-contact-scroll"
     class="im-pane"
     :direction="menuVisible && ROW_MENU_LOCK_SCROLL ? 'none' : 'vertical'"
     :show-scrollbar="false"
-    :lower-threshold="280"
-    @scroll="emitScroll"
-    @scrolltolower="showMoreContacts"
+    :scroll-into-view="letterAnchor"
+    @scroll="emitScroll($event)"
     @touchstart="emitPaneTouchStart($event)"
     @touchend="emitPaneTouchEnd($event)"
     @touchcancel="emitPaneTouchCancel($event)"
   >
     <!-- 滚动内容透明外壳，仅用于承载列表节点。内部节点未重排缩进以压缩 diff -->
     <view class="im-pane-body">
+    <!-- #ifdef APP-HARMONY -->
+    <view id="im-contact-window-origin" style="height: 0px; flex-shrink: 0;" />
+    <!-- #endif -->
     <!-- 新的伙伴入口行（PC DEV-413 对齐，微信「新的朋友」入口）：智联录最顶行，
          恒渲染——入口是导航不是数据，零记录的新用户也要能找到这一层（同「我的团队」
-         入口行判据，与「我的群组」有群才显示相反）；角标只数待我处理的申请
+         入口行判据）；「我的群组」加载完成后即使为空也显示（可进群组列表页创建/加入）；
+         角标只数待我处理的申请
          （pendingIn，status=2）且 >0 才显示——「0」角标会像有事要处理 -->
     <view
       class="group-header"
+      :style="partnerEntryStyle"
       :class="[pressedRowId == 'np-head' ? 'group-header--active' : '']"
       @click="emitNewPartnerClick"
       @touchstart="emitRowTouchStart('np-head', $event)"
@@ -44,10 +51,11 @@
         <text class="np-entry-badge__text">{{ pendingIn.length }}</text>
       </view>
       <view class="group-header__spacer" />
-      <!-- 进入类右箭头与发现页 discover__arrow 同风格：字符 ›、20px、浅灰 -->
+      <!-- 进入类右箭头与「我的」页面同风格：字符 ›、20px、#c0c0c0 细体 -->
       <view class="group-header__arrow">
         <text class="group-header__arrow-text">›</text>
       </view>
+      <view class="group-header__divider" />
     </view>
 
     <view v-if="loading && contactTotal == 0" class="im-state">
@@ -65,10 +73,11 @@
     <template v-else>
       <!-- 新的伙伴申请：对方申请了我，等我同意 -->
       <view v-if="pendingIn.length > 0" class="contact-group">
-        <text class="contact-group__title">{{ t("Mobile.Message.newRequests") }}</text>
-        <view v-for="(contact, index) in pendingIn" :key="'in-' + contact.userId">
+        <text class="contact-group__title" :style="requestTitleStyle">{{ t("Mobile.Message.newRequests") }}</text>
+        <view :style="pendingInWindow.beforeStyle" />
+        <view v-for="contact in visibleIn" :key="'in-' + contact.userId">
           <view
-            class="chat-item"
+            class="chat-item" :style="requestRowStyle"
             :class="[pressedRowId == 'in-' + contact.userId ? 'chat-item--active' : '']"
             @click="emitPendingInClick(contact)"
             @touchstart="emitRowTouchStart('in-' + contact.userId, $event)"
@@ -76,55 +85,34 @@
             @touchend="emitPendingInTouchEnd(contact, $event)"
             @touchcancel="emitRowTouchCancel"
           >
-            <view class="chat-item__avatar-wrap" :style="avatarBoxStyle">
-              <view
-                v-if="contact.avatarLoaded != true || contact.avatarFailed == true"
-                class="chat-item__avatar"
-                :style="{ backgroundImage: avatarGradient(contact.displayName) }"
-              >
-                <view class="chat-item__avatar-fallback">
-                  <text class="chat-item__avatar-fallback-text">{{ contact.fallbackLine1 }}</text>
-                </view>
-              </view>
-              <view
-                v-if="contact.avatarDisplay.length > 0 && contact.avatarFailed != true"
-                class="chat-item__avatar-clip"
-              >
-                <image
-                  class="chat-item__avatar chat-item__avatar--img"
-                  :src="contact.avatarDisplay"
-                  mode="aspectFill"
-                  :fade-show="false"
-                  @load="emitContactAvatarLoaded(contact)"
-                  @error="emitContactAvatarError(contact)"
-                />
-              </view>
-            </view>
-            <view class="chat-item__body">
-              <view class="chat-item__title-row">
-                <text class="chat-item__title text-ellipsis">{{ contact.displayName }}</text>
-                <view class="contact-tag contact-tag--warn">
-                  <text class="contact-tag__text contact-tag__text--warn">{{ t("Mobile.Message.statusWaitConfirm") }}</text>
-                </view>
-              </view>
-              <!-- 申请理由单行预览（空则不渲染，行高与无理由行一致；全文见点按后的详情卡片） -->
-              <text
-                v-if="contact.applyMsg.length > 0"
-                class="group-row__count text-ellipsis"
-              >{{ contact.applyMsg }}</text>
-            </view>
+            <contact-row-item
+              :owner-key="contact.userId"
+              :display-name="contact.displayName"
+              :fallback-line1="contact.fallbackLine1"
+              :avatar-url="contact.avatarUrl"
+              :avatar-display="contact.avatarDisplay"
+              :avatar-failed="contact.avatarFailed"
+              :avatar-active="avatarActive"
+              :subject-type="contact.subjectType"
+              :request-status="contact.status"
+              :apply-msg="contact.applyMsg"
+              @contact-avatar-loaded="emitContactAvatarLoaded(contact)"
+              @contact-avatar-error="emitContactAvatarError(contact)"
+            />
           </view>
         </view>
+        <view :style="pendingInWindow.afterStyle" />
       </view>
 
       <!-- 已申请：我申请了对方，等对方同意 -->
       <view v-if="pendingOut.length > 0" class="contact-group">
-        <text class="contact-group__title">{{ t("Mobile.Message.sentRequests") }}</text>
-        <view v-for="(contact, index) in pendingOut" :key="'out-' + contact.userId">
+        <text class="contact-group__title" :style="requestTitleStyle">{{ t("Mobile.Message.sentRequests") }}</text>
+        <view :style="pendingOutWindow.beforeStyle" />
+        <view v-for="contact in visibleOut" :key="'out-' + contact.userId">
           <!-- 行内容（长按弹操作气泡）：撤回申请（无确认，直接调接口） -->
           <view
             :id="'row-ct-' + contact.userId"
-            class="chat-item"
+            class="chat-item" :style="requestRowStyle"
             :class="[
               pressedRowId == 'ct-' + contact.userId ? 'chat-item--active' : '',
               menuVisible && menuRowId == 'ct-' + contact.userId ? 'chat-item--menu-on' : '',
@@ -135,212 +123,81 @@
             @touchend="emitPendingOutTouchEnd(contact, $event)"
             @touchcancel="emitRowTouchCancel"
           >
-            <view class="chat-item__avatar-wrap" :style="avatarBoxStyle">
-              <view
-                v-if="contact.avatarLoaded != true || contact.avatarFailed == true"
-                class="chat-item__avatar"
-                :style="{ backgroundImage: avatarGradient(contact.displayName) }"
-              >
-                <view class="chat-item__avatar-fallback">
-                  <text class="chat-item__avatar-fallback-text">{{ contact.fallbackLine1 }}</text>
-                </view>
-              </view>
-              <view
-                v-if="contact.avatarDisplay.length > 0 && contact.avatarFailed != true"
-                class="chat-item__avatar-clip"
-              >
-                <image
-                  class="chat-item__avatar chat-item__avatar--img"
-                  :src="contact.avatarDisplay"
-                  mode="aspectFill"
-                  :fade-show="false"
-                  @load="emitContactAvatarLoaded(contact)"
-                  @error="emitContactAvatarError(contact)"
-                />
-              </view>
-            </view>
-            <view class="chat-item__body">
-              <view class="chat-item__title-row">
-                <text class="chat-item__title text-ellipsis">{{ contact.displayName }}</text>
-                <view class="contact-tag contact-tag--muted">
-                  <text class="contact-tag__text contact-tag__text--muted">{{ t("Mobile.Message.statusWaitAccept") }}</text>
-                </view>
-              </view>
-            </view>
+            <contact-row-item
+              :owner-key="contact.userId"
+              :display-name="contact.displayName"
+              :fallback-line1="contact.fallbackLine1"
+              :avatar-url="contact.avatarUrl"
+              :avatar-display="contact.avatarDisplay"
+              :avatar-failed="contact.avatarFailed"
+              :avatar-active="avatarActive"
+              :subject-type="contact.subjectType"
+              :request-status="contact.status"
+              :apply-msg="contact.applyMsg"
+              @contact-avatar-loaded="emitContactAvatarLoaded(contact)"
+              @contact-avatar-error="emitContactAvatarError(contact)"
+            />
           </view>
         </view>
+        <view :style="pendingOutWindow.afterStyle" />
       </view>
 
-      <!-- 我的团队：折叠分类（spaces），点行 enter 团队对话；置于我的群组上方 -->
-      <view v-if="spacesLoaded && spaceTotal > 0" class="contact-group">
+      <!-- 我的团队：入口行，点击跳转团队列表页（不再在智联录内展开） -->
+      <view
+        class="group-header"
+        @click="emitSpacesEntryClick"
+      >
+        <image class="group-header__icon" :src="iconGroupSet" mode="aspectFit" />
+        <text class="group-header__title">{{ t("Mobile.Message.myTeams") }}</text>
+        <text class="group-header__count">{{ spaceTotal }}</text>
+        <view class="group-header__spacer" />
+        <view class="group-header__arrow">
+          <text class="group-header__arrow-text">›</text>
+        </view>
         <view
-          class="group-header"
-          :class="[pressedRowId == 'sp-head' ? 'group-header--active' : '']"
-          @click="emitSpacesHeadClick"
-          @touchstart="emitRowTouchStart('sp-head', $event)"
-          @touchmove="emitRowTouchMove($event)"
-          @touchend="emitSpacesHeadTouchEnd($event)"
-          @touchcancel="emitRowTouchCancel"
-        >
-          <image class="group-header__icon" :src="iconGroupSet" mode="aspectFit" />
-          <text class="group-header__title">{{ t("Mobile.Message.myTeams") }}</text>
-          <text class="group-header__count">{{ spaceTotal }}</text>
-          <view class="group-header__spacer" />
-          <!-- 收起 › / 展开同一字符旋转 90°：与发现页箭头同风格 -->
-          <view
-            class="group-header__arrow"
-            :class="{ 'group-header__arrow--open': spacesExpanded }"
-          >
-            <text class="group-header__arrow-text">›</text>
-          </view>
-        </view>
-        <view v-if="spacesExpanded">
-          <view v-for="(space, index) in spaces" :key="'sp-' + space.spaceId">
-            <!-- 布局同我的群组行：icon/名称/角色徽章 + 描述（无左滑操作） -->
-            <view
-              class="chat-item"
-              :class="[pressedRowId == 'sp-' + space.spaceId ? 'chat-item--active' : '']"
-              @click="emitSpaceRowClick(space)"
-              @touchstart="emitRowTouchStart('sp-' + space.spaceId, $event)"
-              @touchmove="emitRowTouchMove($event)"
-              @touchend="emitSpaceRowTouchEnd(space, $event)"
-              @touchcancel="emitRowTouchCancel"
-            >
-              <view class="chat-item__avatar-wrap" :style="avatarBoxStyle">
-                <view
-                  v-if="space.iconLoaded != true || space.iconFailed == true"
-                  :class="space.fallbackMerged ? 'chat-item__avatar chat-item__avatar--solid' : 'chat-item__avatar'"
-                  :style="{ backgroundImage: space.fallbackMerged ? 'none' : avatarGradient(space.name) }"
-                >
-                  <image
-                    v-if="space.fallbackMerged"
-                    class="chat-item__avatar-glyph"
-                    :src="avatarDefaultGroup"
-                    mode="aspectFit"
-                  />
-                  <view v-else class="chat-item__avatar-fallback">
-                    <text :class="space.fallbackLine2.length > 0 ? 'chat-item__avatar-fallback-text chat-item__avatar-fallback-text--sm' : 'chat-item__avatar-fallback-text'">{{ space.fallbackLine1 }}</text>
-                    <text v-if="space.fallbackLine2.length > 0" class="chat-item__avatar-fallback-text chat-item__avatar-fallback-text--sm">{{ space.fallbackLine2 }}</text>
-                  </view>
-                </view>
-                <view
-                  v-if="space.iconDisplay.length > 0 && space.iconFailed != true"
-                  class="chat-item__avatar-clip"
-                >
-                  <image
-                    class="chat-item__avatar chat-item__avatar--img"
-                    :src="space.iconDisplay"
-                    mode="aspectFill"
-                    :fade-show="false"
-                    @load="emitSpaceIconLoaded(space)"
-                    @error="emitSpaceIconError(space)"
-                  />
-                </view>
-              </view>
-              <view class="chat-item__body">
-                <view class="chat-item__title-row">
-                  <text class="chat-item__title text-ellipsis">{{ space.name }}</text>
-                  <view :class="spaceRoleTagClass(space)">
-                    <text :class="spaceRoleTextClass(space)">{{ spaceRoleText(space) }}</text>
-                  </view>
-                </view>
-                <text v-if="space.description.length > 0" class="group-row__count text-ellipsis">
-                  {{ space.description }}
-                </text>
-              </view>
-            </view>
-          </view>
-        </view>
+          v-if="groupsRowVisible || terminalRowVisible"
+          class="group-header__divider"
+        />
       </view>
 
-      <!-- 我的群组：折叠分类（含已从会话列表删除但仍在群内的群），点行进群聊；置于联系人上方 -->
-      <view v-if="groupsLoaded && groupTotal > 0" class="contact-group">
-        <view
-          class="group-header"
-          :class="[pressedRowId == 'grp-head' ? 'group-header--active' : '']"
-          @click="emitGroupsHeadClick"
-          @touchstart="emitRowTouchStart('grp-head', $event)"
-          @touchmove="emitRowTouchMove($event)"
-          @touchend="emitGroupsHeadTouchEnd($event)"
-          @touchcancel="emitRowTouchCancel"
-        >
+      <!-- 我的群组：入口行，点击跳转群组列表页（不再在智联录内展开） -->
+      <view v-if="groupsRowVisible" class="contact-group">
+        <view class="group-header" @click="emitGroupsEntryClick">
           <image class="group-header__icon" :src="iconGroupSet" mode="aspectFit" />
           <text class="group-header__title">{{ t("Mobile.Message.myGroups") }}</text>
           <text class="group-header__count">{{ groupTotal }}</text>
           <view class="group-header__spacer" />
-          <!-- 收起 › / 展开同一字符旋转 90°：与发现页箭头同风格 -->
-          <view
-            class="group-header__arrow"
-            :class="{ 'group-header__arrow--open': groupsExpanded }"
-          >
+          <view class="group-header__arrow">
             <text class="group-header__arrow-text">›</text>
           </view>
-        </view>
-        <view v-if="groupsExpanded">
-          <view v-for="(group, index) in groups" :key="'grp-' + group.convId">
-            <!-- 行内容（长按弹操作气泡）：打开会话 / 解散群聊（群主）/ 退出群聊（非群主） -->
-            <view
-              :id="'row-grp-' + group.convId"
-              class="chat-item"
-              :class="[
-                pressedRowId == group.convId ? 'chat-item--active' : '',
-                menuVisible && menuRowId == group.convId ? 'chat-item--menu-on' : '',
-              ]"
-              @click="emitGroupRowClick(group)"
-              @touchstart="emitGroupTouchStart(group, $event)"
-              @touchmove="emitRowTouchMove($event)"
-              @touchend="emitGroupRowTouchEnd(group, $event)"
-              @touchcancel="emitRowTouchCancel"
-            >
-              <view class="chat-item__avatar-wrap" :style="avatarBoxStyle">
-                <view
-                  v-if="group.avatarLoaded != true || group.avatarFailed == true"
-                  :class="group.fallbackMerged ? 'chat-item__avatar chat-item__avatar--solid' : 'chat-item__avatar'"
-                  :style="{ backgroundImage: group.fallbackMerged ? 'none' : avatarGradient(group.displayName) }"
-                >
-                  <image
-                    v-if="group.fallbackMerged"
-                    class="chat-item__avatar-glyph"
-                    :src="avatarDefaultGroup"
-                    mode="aspectFit"
-                  />
-                  <view v-else class="chat-item__avatar-fallback">
-                    <text :class="group.fallbackLine2.length > 0 ? 'chat-item__avatar-fallback-text chat-item__avatar-fallback-text--sm' : 'chat-item__avatar-fallback-text'">{{ group.fallbackLine1 }}</text>
-                    <text v-if="group.fallbackLine2.length > 0" class="chat-item__avatar-fallback-text chat-item__avatar-fallback-text--sm">{{ group.fallbackLine2 }}</text>
-                  </view>
-                </view>
-                <view
-                  v-if="group.avatarDisplay.length > 0 && group.avatarFailed != true"
-                  class="chat-item__avatar-clip"
-                >
-                  <image
-                    class="chat-item__avatar chat-item__avatar--img"
-                    :src="group.avatarDisplay"
-                    mode="aspectFill"
-                    :fade-show="false"
-                    @load="emitConvAvatarLoaded(group)"
-                    @error="emitConvAvatarError(group)"
-                  />
-                </view>
-              </view>
-              <view class="chat-item__body">
-                <view class="chat-item__title-row">
-                  <text class="chat-item__title text-ellipsis">{{ displayConvName(group) }}</text>
-                  <view v-if="group.myRole == 3" class="contact-tag contact-tag--owner">
-                    <text class="contact-tag__text contact-tag__text--owner">{{ t("Mobile.Message.groupOwner") }}</text>
-                  </view>
-                </view>
-                <text class="group-row__count">{{ groupMemberLabel(group) }}</text>
-              </view>
-            </view>
-          </view>
+          <view
+            v-if="terminalRowVisible"
+            class="group-header__divider"
+          />
         </view>
       </view>
+
+      <!-- 我的 Bot 菜单暂时下线（保留代码方便恢复）。
+      <view
+        v-if="botRowVisible"
+        class="group-header"
+        @click="emitBotEntryClick"
+      >
+        <image class="group-header__icon" :src="iconMyBot" mode="aspectFit" />
+        <text class="group-header__title">{{ t("Mobile.Message.myBots") }}</text>
+        <text class="group-header__count">{{ botCount }}</text>
+        <view class="group-header__spacer" />
+        <view class="group-header__arrow">
+          <text class="group-header__arrow-text">›</text>
+        </view>
+        <view v-if="terminalRowVisible" class="group-header__divider" />
+      </view>
+      -->
 
       <!-- 智能终端：仅指定企业域名，且 H5 / WEB 无原生终端不展示 -->
       <!-- #ifndef H5 || WEB -->
       <view
-        v-if="terminalEntryVisible"
+        v-if="terminalRowVisible"
         class="group-header"
         @click="openTerminal"
       >
@@ -348,45 +205,56 @@
         <text class="group-header__title">{{ t("Mobile.Mine.smartTerminal") }}</text>
         <text v-if="terminalCountVisible" class="group-header__count">{{ terminalCountText }}</text>
         <view class="group-header__spacer" />
-        <!-- 进入类右箭头与发现页 discover__arrow 同风格：字符 ›、20px、浅灰 -->
+        <!-- 进入类右箭头与「我的」页面同风格：字符 ›、20px、#c0c0c0 细体 -->
         <view class="group-header__arrow">
           <text class="group-header__arrow-text">›</text>
         </view>
       </view>
       <!-- #endif -->
 
-      <!-- 正常联系人：智能体（原「专家」标签）/ 用户 -->
-      <view v-if="contacts.length > 0" class="contact-group">
-        <text class="contact-group__title">{{ t("Mobile.Message.contactsTitle") }}</text>
-        <view v-for="(contact, index) in visibleContacts" :key="'ok-' + contact.userId">
-          <!-- 行内容（长按弹操作气泡）：发消息 / 修改备注 / 删除联系人 -->
+      <!-- 字母标题和联系人共用可见窗口，分隔线按完整分组计算。 -->
+      <view v-if="contacts.length > 0" id="contact-window-rows" class="contact-group">
+        <view :style="contactWindow.beforeStyle" />
+        <view v-for="entry in visibleEntries" :key="contactEntryKey(entry)">
+          <view v-if="entry.letter.length > 0" :id="anchorIdOf(entry.letter)" class="contact-letter">
+            <text class="contact-letter__title">{{ entry.letter }}</text>
+          </view>
           <view
-            :id="'row-ct-' + contact.userId"
+            v-else
+            :id="'row-ct-' + entry.contact.userId"
             class="chat-item"
+            :style="contactRowStyle"
             :class="[
-              pressedRowId == 'ct-' + contact.userId ? 'chat-item--active' : '',
-              menuVisible && menuRowId == 'ct-' + contact.userId ? 'chat-item--menu-on' : '',
+              pressedRowId == 'ct-' + entry.contact.userId ? 'chat-item--active' : '',
+              menuVisible && menuRowId == 'ct-' + entry.contact.userId ? 'chat-item--menu-on' : '',
             ]"
-            @click="emitContactRowClick(contact)"
-            @touchstart="emitContactTouchStart(contact, $event)"
+            @click="emitContactRowClick(entry.contact)"
+            @touchstart="emitContactTouchStart(entry.contact, $event)"
             @touchmove="emitRowTouchMove($event)"
-            @touchend="emitContactRowTouchEnd(contact, $event)"
+            @touchend="emitContactRowTouchEnd(entry.contact, $event)"
             @touchcancel="emitRowTouchCancel"
           >
-            <!-- 行内容已抽组件：只下发值型 props——值没变的行整体跳过重渲染，头像原位回填
-                 （display/loaded/failed 变化）仍会按 props 变更重渲；外壳保留测量 id / 手势。 -->
             <contact-row-item
-              :display-name="contact.displayName"
-              :fallback-line1="contact.fallbackLine1"
-              :avatar-display="contact.avatarDisplay"
-              :avatar-loaded="contact.avatarLoaded"
-              :avatar-failed="contact.avatarFailed"
-              :subject-type="contact.subjectType"
-              @contact-avatar-loaded="emitContactAvatarLoaded(contact)"
-              @contact-avatar-error="emitContactAvatarError(contact)"
+              :owner-key="entry.contact.userId"
+              :display-name="entry.contact.displayName"
+              :fallback-line1="entry.contact.fallbackLine1"
+              :avatar-url="entry.contact.avatarUrl"
+              :avatar-display="entry.contact.avatarDisplay"
+              :avatar-failed="entry.contact.avatarFailed"
+              :avatar-active="avatarActive"
+              :subject-type="entry.contact.subjectType"
+              @contact-avatar-loaded="emitContactAvatarLoaded(entry.contact)"
+              @contact-avatar-error="emitContactAvatarError(entry.contact)"
             />
+            <view v-if="entry.showDivider" class="chat-item__divider" />
           </view>
         </view>
+        <view :style="contactWindow.afterStyle" />
+      </view>
+
+      <!-- 底部计数始终位于列表占位之后，只在到达底部时可见。 -->
+      <view v-if="showFriendCountHint" class="friend-count-hint">
+        <text class="friend-count-hint__text">{{ friendCountText }}</text>
       </view>
 
       <!-- 降级 / 截断提示（语义不同：缺人 vs 截断，都要读） -->
@@ -400,35 +268,47 @@
     </template>
     </view>
   </scroll-view>
+  <!-- 右侧 A-Z 快速定位（只渲染有联系人的字母；# 有联系人时排最后） -->
+  <view
+    v-if="letters.length > 0"
+    class="letter-index"
+    @touchstart.stop="onLetterTouchStart($event)"
+    @touchmove.stop="onLetterTouchMove($event)"
+    @touchend.stop="onLetterTouchEnd"
+    @touchcancel.stop="onLetterTouchEnd"
+  >
+    <view
+      v-for="L in letters"
+      :key="L"
+      :class="letterDragLetter == L ? 'letter-index__item letter-index__item--active' : 'letter-index__item'"
+      hover-class="letter-index__item--active"
+      @click.stop="onLetterClick(L)"
+    >
+      <text class="letter-index__text">{{ L }}</text>
+    </view>
+  </view>
+  </view>
 </template>
 
 <script setup lang="uts">
-  import { computed, getCurrentInstance, ref, watch } from "vue";
+  import { computed, getCurrentInstance, nextTick, ref, watch } from "vue";
   // #ifndef H5 || WEB
   import { onShow } from "@dcloudio/uni-app";
   import { SUCCESS_CODE } from "@/constants/codes.constants";
   import { getApiBaseUrl } from "@/constants/config";
   import { apiVoxDeviceList } from "@/servers/vox/voxDevice";
   import { apiResCode, apiResData } from "@/utils/apiResponse";
-  import { toI18nParams } from "@/utils/i18n";
   // #endif
-  import { emptyI18nParams, t as translateFn } from "@/utils/i18n";
+  import { emptyI18nParams, t as translateFn, toI18nParams } from "@/utils/i18n";
   import { onTabPageHide, onTabPageShow } from "@/hooks/useMainTabLifecycle";
   import iconGroupSet from "@/static/icons/group_set.png";
   import iconNewPartner from "@/static/icons/new_partner.svg";
-  import avatarDefaultGroup from "@/static/images/avatar-default-group.png";
-  import { ImContactRow, ImConvRow, ImSpaceRow } from "./im-row-models.uts";
-  import { CONTACT_LIST_BATCH_SIZE } from "./im-row-helpers.uts";
+  import iconMyBot from "@/static/icons/my_bot.svg";
+  import { ImContactRow, ImConvRow } from "./im-row-models.uts";
+  import { IM_CONTACT_ROW_HEIGHT, ImRowSlots, ImRowWindow } from "@/utils/im/rowWindow";
+  import { buildContactDirectory, ContactDirectory, ContactDirectoryEntry, PARTNER_ENTRY_HEIGHT, REQUEST_ROW_HEIGHT, REQUEST_TITLE_HEIGHT, ContactPaneWindow } from "./contact-directory-window";
+  import { useReleaseDetachedDom } from "@/utils/harmonyDomRelease.uts";
   import ContactRowItem from "./contact-row-item.uvue";
-  import {
-    avatarBoxStyle as avatarBoxStyleOf,
-    avatarGradient as avatarGradientOf,
-    displayConvName as displayConvNameOf,
-    groupMemberLabel as groupMemberLabelOf,
-    spaceRoleTagClass as spaceRoleTagClassOf,
-    spaceRoleText as spaceRoleTextOf,
-    spaceRoleTextClass as spaceRoleTextClassOf,
-  } from "./im-row-helpers.uts";
 
   // 事件名须 kebab-case：App-Android 模板监听会把 camelCase 转小写导致收不到（add-menu-drawer 同规约）
   const emit = defineEmits<{
@@ -440,13 +320,15 @@
     "pane-touchstart": [e: UniTouchEvent];
     "pane-touchend": [e: UniTouchEvent];
     "pane-touchcancel": [e: UniTouchEvent];
-    /** 通用行 touchstart（无长按语义的行：申请行 in-/团队行 sp-/折叠头 sp-head/grp-head；
+    /** 通用行 touchstart（无长按语义的行：申请行 in-/群组折叠头 grp-head；
         页面 handleRowTouchStart(rowId, e)）。 */
     "row-touchstart": [rowId: string, e: UniTouchEvent];
     /** 联系人行 touchstart（页面 handleContactRowTouchStart：公共判定+装填长按）。 */
     "contact-touchstart": [contact: ImContactRow, e: UniTouchEvent];
     /** 群组行 touchstart（页面 handleGroupRowTouchStart：公共判定+装填长按）。 */
     "group-touchstart": [group: ImConvRow, e: UniTouchEvent];
+    /** 「我的 Bot」入口行点按（页面 handleBotEntryClick：当前仅提示，不展开列表）。 */
+    "bot-entry-click": [];
     /** 行 touchmove/touchcancel 公共（页面 handleRowTouchMove/handleRowTouchCancel）。 */
     "row-touchmove": [e: UniTouchEvent];
     "row-touchcancel": [];
@@ -459,15 +341,10 @@
     /** 「新的伙伴」入口行点按（页面 handleNewPartnerRowClick/TouchEnd：进记录页）。 */
     "new-partner-click": [];
     "new-partner-touchend": [e: UniTouchEvent];
-    /** 我的团队折叠头点按（页面 handleSpacesHeadClick/TouchEnd：展开/折叠）。 */
-    "spaces-head-click": [];
-    "spaces-head-touchend": [e: UniTouchEvent];
-    /** 团队行点按（页面 handleSpaceRowClick/TouchEnd：进团队对话）。 */
-    "space-row-click": [space: ImSpaceRow];
-    "space-row-touchend": [space: ImSpaceRow, e: UniTouchEvent];
-    /** 我的群组折叠头点按（页面 handleGroupsHeadClick/TouchEnd：展开/折叠）。 */
-    "groups-head-click": [];
-    "groups-head-touchend": [e: UniTouchEvent];
+    /** 我的团队入口行点按（页面 handleSpacesEntryClick：跳转团队列表页）。 */
+    "spaces-entry-click": [];
+    /** 我的群组入口行点按（页面 handleGroupsEntryClick：跳转群组列表页）。 */
+    "groups-entry-click": [];
     /** 群组行点按（页面 handleConvRowClick/handleConvRowTouchEnd：进群聊）。 */
     "group-row-click": [group: ImConvRow];
     "group-row-touchend": [group: ImConvRow, e: UniTouchEvent];
@@ -475,13 +352,11 @@
     "contact-row-click": [contact: ImContactRow];
     "contact-row-touchend": [contact: ImContactRow, e: UniTouchEvent];
     /** 头像/icon @load/@error（页面记缓存+整表重建；群组行复用 conv 语义）。 */
-    "contact-window-change": [limit: number];
+    "contact-window-change": [rows: ImContactRow[]];
     "contact-avatar-loaded": [contact: ImContactRow];
     "contact-avatar-error": [contact: ImContactRow];
     "conv-avatar-loaded": [conv: ImConvRow];
     "conv-avatar-error": [conv: ImConvRow];
-    "space-icon-loaded": [space: ImSpaceRow];
-    "space-icon-error": [space: ImSpaceRow];
     /** 行矩形测量结果（视口 px 原始数字；页面拼长按浮层气泡/蒙层）。 */
     "row-rect": [top: number, bottom: number, left: number];
   }>();
@@ -492,12 +367,14 @@
       pendingIn: ImContactRow[];
       /** 已申请行（我申请了对方）。 */
       pendingOut: ImContactRow[];
-      /** 我的团队行。 */
-      spaces: ImSpaceRow[];
       /** 我的群组行。 */
       groups: ImConvRow[];
-      /** 正常联系人行。 */
+      /** 正常联系人行（含页面合成的「我自己」，由本组件按首字母分组）。 */
       contacts: ImContactRow[];
+      avatarActive: boolean;
+      avatarRevision: number;
+      /** 好友总数（不含「我自己」；用于列表底部「N 个朋友」提示）。 */
+      friendCount: number;
       /** 联系人总数（含各分区，空表判定用）。 */
       contactTotal: number;
       spaceTotal: number;
@@ -505,12 +382,8 @@
       /** 首次加载中/失败（空表态文案）。 */
       loading: boolean;
       failed: boolean;
-      /** 团队/群组分区已加载（折叠头显隐）。 */
-      spacesLoaded: boolean;
+      /** 群组分区已加载（入口行显隐）。 */
       groupsLoaded: boolean;
-      /** 团队/群组分区展开态。 */
-      spacesExpanded: boolean;
-      groupsExpanded: boolean;
       /** 降级/截断页脚（语义不同都要读）。 */
       degraded: boolean;
       truncated: boolean;
@@ -524,18 +397,17 @@
     {
       pendingIn: [] as ImContactRow[],
       pendingOut: [] as ImContactRow[],
-      spaces: [] as ImSpaceRow[],
       groups: [] as ImConvRow[],
       contacts: [] as ImContactRow[],
+      avatarActive: true,
+      avatarRevision: 0,
+      friendCount: 0,
       contactTotal: 0,
       spaceTotal: 0,
       groupTotal: 0,
       loading: false,
       failed: false,
-      spacesLoaded: false,
       groupsLoaded: false,
-      spacesExpanded: false,
-      groupsExpanded: false,
       degraded: false,
       truncated: false,
       menuVisible: false,
@@ -544,31 +416,147 @@
     },
   );
 
-  const contactLimit = ref<number>(CONTACT_LIST_BATCH_SIZE);
-  const visibleContacts = computed<ImContactRow[]>((): ImContactRow[] => props.contacts.slice(0, contactLimit.value));
-
-  /**
-   * 本 pane 所属 Tab 是否处于激活态。false 时不允许再扩容渲染窗口：
-   * 隐藏面板的 scroll-view 在布局/可见性切换时可能补发 scrolltolower，之前会把
-   * 窗口永久加大（每切一次 tab 多挂 40 行原生节点），之后每次切换都变贵。
-   */
-  const tabVisible = ref<boolean>(false);
-  onTabPageShow((): void => { tabVisible.value = true; });
-  onTabPageHide((): void => { tabVisible.value = false; });
-
-  watch((): number => props.contacts.length, (count: number): void => {
-    if (count != 0 || contactLimit.value == CONTACT_LIST_BATCH_SIZE) return;
-    contactLimit.value = CONTACT_LIST_BATCH_SIZE;
-    emit("contact-window-change", contactLimit.value);
+  const contactRowStyle = "height: " + IM_CONTACT_ROW_HEIGHT + "px; box-sizing: border-box;";
+  const directory = computed<ContactDirectory>((): ContactDirectory => buildContactDirectory(props.contacts));
+  const letters = computed<string[]>((): string[] => directory.value.letters);
+  const letterAnchor = ref<string>("");
+  let contactViewportHeight = uni.getWindowInfo().windowHeight;
+  const partnerEntryStyle = "height: " + PARTNER_ENTRY_HEIGHT + "px; box-sizing: border-box;";
+  const requestRowStyle = "height: " + REQUEST_ROW_HEIGHT + "px; box-sizing: border-box;";
+  const requestTitleStyle = "height: " + REQUEST_TITLE_HEIGHT + "px; box-sizing: border-box;";
+  let contactScrollTop = 0;
+  let contactRowsOffset = -1;
+  function currentPaneWindow(): ContactPaneWindow {
+    return new ContactPaneWindow(directory.value, props.pendingIn.length, props.pendingOut.length,
+      contactRowsOffset, contactScrollTop, contactViewportHeight);
+  }
+  const paneWindow = ref<ContactPaneWindow>(currentPaneWindow());
+  const pendingInWindow = computed((): ImRowWindow => paneWindow.value.incoming);
+  const pendingOutWindow = computed((): ImRowWindow => paneWindow.value.outgoing);
+  const visibleIn = computed((): ImContactRow[] => props.pendingIn.slice(pendingInWindow.value.start, pendingInWindow.value.end));
+  const visibleOut = computed((): ImContactRow[] => props.pendingOut.slice(pendingOutWindow.value.start, pendingOutWindow.value.end));
+  const contactWindow = computed((): ImRowWindow => paneWindow.value.contacts);
+  const visibleEntries = computed<ContactDirectoryEntry[]>((): ContactDirectoryEntry[] =>
+    directory.value.entries.slice(contactWindow.value.start, contactWindow.value.end));
+  const contactSlots = new ImRowSlots();
+  const visibleContactSlots = computed<Map<string, number>>((): Map<string, number> => {
+    const ids: string[] = [];
+    const entries = visibleEntries.value;
+    for (let i = 0; i < entries.length; i++) {
+      if (entries[i].letter.length == 0) ids.push(entries[i].contact.userId);
+    }
+    return contactSlots.assign(ids);
   });
 
-  function showMoreContacts(): void {
-    // 隐藏页不扩容（见 tabVisible 注释）；同时兜住 scrolltolower 在隐藏态的误触发
-    if (!tabVisible.value) return;
-    if (contactLimit.value >= props.contacts.length) return;
-    contactLimit.value += CONTACT_LIST_BATCH_SIZE;
-    emit("contact-window-change", contactLimit.value);
+  useReleaseDetachedDom("im-contact-window-origin");
+
+  function contactEntryKey(entry: ContactDirectoryEntry): string {
+    if (entry.letter.length > 0) return "letter-" + entry.letter;
+    const userId = entry.contact.userId;
+    const slot = visibleContactSlots.value.get(userId);
+    return slot == null ? "contact-" + userId : "slot-" + slot;
   }
+  let tabVisible = false;
+
+  /** 「我的 Bot」数量（联系人中 subjectType≠1 的 Bot；页面合成的「我自己」恒为 1）。 */
+  const botCount = computed<number>((): number => {
+    let count = 0;
+    const list = props.contacts;
+    for (let i = 0; i < list.length; i++) {
+      if (list[i].subjectType != 1) {
+        count++;
+      }
+    }
+    return count;
+  });
+
+  /** 顶部分组行显隐：用于只给「最后一行可见入口」画分隔线（H5 无智能终端）。 */
+  // 我的群组是入口行（点进群组列表页），没有群时也要能进去创建/加入，加载完成后即显示。
+  const groupsRowVisible = computed<boolean>((): boolean => props.groupsLoaded || props.groupTotal > 0);
+  const botRowVisible = computed<boolean>((): boolean => botCount.value > 0);
+
+  /** 列表底部「N 个朋友」提示仅用于完整的联系人数据。 */
+  const FRIEND_COUNT_HINT_MIN = 10;
+  const showFriendCountHint = computed<boolean>((): boolean => {
+    return props.friendCount >= FRIEND_COUNT_HINT_MIN
+      && props.degraded != true
+      && props.truncated != true;
+  });
+  const friendCountText = computed<string>((): string => {
+    const m = new Map<string, string | number>();
+    m.set("count", props.friendCount);
+    return translateFn("Mobile.Message.contactFriendCount", toI18nParams(m), "");
+  });
+
+  function anchorIdOf(letter: string): string {
+    return `id-contact-${letter == "#" ? "hash" : letter}`;
+  }
+
+  function emitVisibleContacts(): void {
+    const rows = visibleIn.value.concat(visibleOut.value);
+    const entries = visibleEntries.value;
+    for (let i = 0; i < entries.length; i++) {
+      if (entries[i].letter.length == 0) rows.push(entries[i].contact);
+    }
+    emit("contact-window-change", rows);
+  }
+
+  function updateContactWindow(force: boolean = false, reportVisible: boolean = true): void {
+    const next = currentPaneWindow();
+    if (!force && next.matches(paneWindow.value)) return;
+    paneWindow.value = next;
+    if (tabVisible && reportVisible) emitVisibleContacts();
+  }
+
+  function measureContactWindow(): void {
+    if (!tabVisible) return;
+    const rows = uni.getElementById("contact-window-rows");
+    const pane = uni.getElementById("partner-contact-scroll");
+    if (pane == null) return;
+    const paneRect = pane.getBoundingClientRect();
+    if (paneRect.height <= 0) return;
+    contactViewportHeight = paneRect.height;
+    contactRowsOffset = rows == null ? -1 : Math.max(0, contactScrollTop + rows.getBoundingClientRect().top - paneRect.top);
+    updateContactWindow();
+  }
+
+  function scrollToLetter(letter: string): void {
+    if (contactRowsOffset < 0) measureContactWindow();
+    const index = directory.value.anchors.get(letter);
+    if (index == null || contactRowsOffset < 0) return;
+    contactScrollTop = contactRowsOffset + directory.value.offsets.at(index);
+    updateContactWindow();
+    letterAnchor.value = "";
+    nextTick((): void => { letterAnchor.value = anchorIdOf(letter); });
+  }
+
+  onTabPageShow((): void => {
+    tabVisible = true;
+    updateContactWindow(true);
+    nextTick(measureContactWindow);
+  });
+  onTabPageHide((): void => { tabVisible = false; });
+
+  // 原生端需要显式刷新可见行的属性，头像回填不改变分组几何。
+  watch((): number => props.avatarRevision, (): void => { updateContactWindow(true, false); });
+
+  watch(directory, (layout: ContactDirectory): void => {
+    if (layout.entries.length == 0) {
+      contactRowsOffset = -1;
+    }
+    updateContactWindow(true);
+    nextTick(measureContactWindow);
+  });
+  watch((): ImContactRow[] => props.pendingIn, (): void => { updateContactWindow(true); });
+  watch((): ImContactRow[] => props.pendingOut, (): void => { updateContactWindow(true); });
+  // Sections above the contacts can change height without a scroll event.
+  watch((): string => [
+    props.pendingIn.length, props.pendingOut.length,
+    groupsRowVisible.value ? 1 : 0, botRowVisible.value ? 1 : 0,
+  ].join(","), (): void => {
+    contactRowsOffset = -1;
+    nextTick(measureContactWindow);
+  });
 
   const t = (key: string): string => translateFn(key, emptyI18nParams(), "");
   /**
@@ -582,6 +570,11 @@
   // #endif
   // #ifndef APP-HARMONY
   const ROW_MENU_LOCK_SCROLL = true;
+  // #endif
+
+  // #ifdef H5 || WEB
+  /** H5/WEB 不渲染智能终端入口（模板块不编译），最后一个可见入口由 Bot/群组等决定。 */
+  const terminalRowVisible = false;
   // #endif
 
   // #ifndef H5 || WEB
@@ -608,6 +601,7 @@
     const host = currentApiHost();
     return host == "agent.nuwax.com" || host == "testagent.xspaceagi.com";
   });
+  const terminalRowVisible = computed((): boolean => terminalEntryVisible.value);
   const terminalCount = ref<number>(0);
   const terminalCountVisible = ref<boolean>(false);
   const terminalCountText = computed((): string => {
@@ -643,15 +637,6 @@
     fetchTerminalCount();
   });
   // #endif
-
-  // ★uvue 模板不能直接调用导入函数（invoke 解析失败）——本地 const 包装（Stage 1 同款）
-  const avatarBoxStyle = avatarBoxStyleOf;
-  const avatarGradient = (name: string): string => avatarGradientOf(name);
-  const displayConvName = (conv: ImConvRow): string => displayConvNameOf(conv);
-  const groupMemberLabel = (conv: ImConvRow): string => groupMemberLabelOf(conv);
-  const spaceRoleTagClass = (space: ImSpaceRow): string => spaceRoleTagClassOf(space);
-  const spaceRoleText = (space: ImSpaceRow): string => spaceRoleTextOf(space);
-  const spaceRoleTextClass = (space: ImSpaceRow): string => spaceRoleTextClassOf(space);
 
   const componentInstance = getCurrentInstance();
   function onRowRectMeasured(results: Array<any>): void {
@@ -694,13 +679,137 @@
     measureRow: measureRow as any,
   });
 
+  // ===== 字母导航滑动切换（微信式）：按住/滑过字母即切换锚点，不需要逐个点 =====
+  /** 单个字母项高度（px，与 .letter-index__item 同步），容器测量失败时兜底。 */
+  const LETTER_ITEM_HEIGHT = 16;
+  /** 字母导航容器在视口中的位置（touch clientY 同坐标系）；-1 = 未测到。 */
+  let letterIndexTop = -1;
+  let letterIndexHeight = 0;
+  /** 最近按下的 clientY：矩形异步量到后用它补算当前字母。 */
+  let letterTouchY = -1;
+  /** 最近一次滑动切换锚点的时间：滑动结束后的补发 click 不再重复定位。 */
+  let letterDragMovedAt = 0;
+  /** 当前滑动命中的字母：用于高亮与去重（同一字母不重复滚动）。 */
+  const letterDragLetter = ref<string>("");
+
+  function applyLetterAtY(y: number): void {
+    const list = letters.value;
+    if (list.length == 0 || letterIndexTop < 0) {
+      return;
+    }
+    let itemHeight = LETTER_ITEM_HEIGHT;
+    if (letterIndexHeight > 0) {
+      itemHeight = letterIndexHeight / list.length;
+    }
+    if (itemHeight <= 0) {
+      itemHeight = LETTER_ITEM_HEIGHT;
+    }
+    let index = Math.floor((y - letterIndexTop) / itemHeight);
+    if (index < 0) {
+      index = 0;
+    }
+    if (index > list.length - 1) {
+      index = list.length - 1;
+    }
+    const letter = list[index];
+    if (letter == letterDragLetter.value) {
+      return;
+    }
+    letterDragLetter.value = letter;
+    scrollToLetter(letter);
+  }
+
+  function measureLetterIndex(): void {
+    const proxy = componentInstance != null ? componentInstance.proxy : null;
+    if (proxy == null) {
+      return;
+    }
+    uni.createSelectorQuery()
+      .in(proxy)
+      .select(".letter-index")
+      .boundingClientRect()
+      .exec((results: Array<any>) => {
+        if (results.length == 0 || results[0] == null) {
+          letterIndexTop = -1;
+          letterIndexHeight = 0;
+          return;
+        }
+        const node = results[0] as NodeInfo;
+        letterIndexTop = node.top != null ? parseFloat(`${node.top}`) : -1;
+        letterIndexHeight = node.height != null ? parseFloat(`${node.height}`) : 0;
+        if (letterTouchY >= 0) {
+          applyLetterAtY(letterTouchY);
+        }
+      });
+  }
+
+  function letterTouchClientY(eventValue: UniTouchEvent): number {
+    if (eventValue.touches != null && eventValue.touches.length > 0) {
+      const y = eventValue.touches[0].clientY;
+      return y != null ? y : -1;
+    }
+    if (eventValue.changedTouches != null && eventValue.changedTouches.length > 0) {
+      const y = eventValue.changedTouches[0].clientY;
+      return y != null ? y : -1;
+    }
+    return -1;
+  }
+
+
+  function onLetterTouchStart(eventValue: Any): void {
+    letterDragLetter.value = "";
+    letterTouchY = letterTouchClientY(eventValue as UniTouchEvent);
+    // 列表/键盘/窗口变化会挪动容器：每次按下重测一次，量到后补应用
+    measureLetterIndex();
+    if (letterIndexTop >= 0 && letterTouchY >= 0) {
+      applyLetterAtY(letterTouchY);
+    }
+  }
+
+  function onLetterTouchMove(eventValue: Any): void {
+    const y = letterTouchClientY(eventValue as UniTouchEvent);
+    if (y < 0) {
+      return;
+    }
+    letterTouchY = y;
+    letterDragMovedAt = Date.now();
+    applyLetterAtY(y);
+  }
+
+  /** 单个字母点击（鼠标/触屏点按）：滑动后的补发 click 直接吞掉，避免跳回起点字母。 */
+  function onLetterClick(letter: string): void {
+    if (Date.now() - letterDragMovedAt < 400) {
+      return;
+    }
+    scrollToLetter(letter);
+  }
+
+  function onLetterTouchEnd(): void {
+    letterTouchY = -1;
+    letterDragLetter.value = "";
+  }
+
+  // 字母集合变化（首次加载/扩容）后重新量一次位置
+  watch((): number => letters.value.length, (_count: number): void => {
+    letterIndexTop = -1;
+    if (letters.value.length > 0) {
+      nextTick((): void => measureLetterIndex());
+    }
+  });
+
   // ===== 事件上抛薄包装（模板边界 $event 为 Any，进入前 as UniTouchEvent）=====
 
   function emitRetry(): void {
     emit("retry");
   }
 
-  function emitScroll(): void {
+  function emitScroll(eventValue: Any): void {
+    const e = eventValue as UniScrollEvent;
+    contactScrollTop = Math.max(0, e.detail.scrollTop);
+    if (tabVisible) {
+      if (contactRowsOffset < 0 && props.contacts.length > 0) measureContactWindow();
+      updateContactWindow();
+    }
     emit("scroll");
   }
 
@@ -726,6 +835,10 @@
 
   function emitGroupTouchStart(group: ImConvRow, eventValue: Any): void {
     emit("group-touchstart", group, eventValue as UniTouchEvent);
+  }
+
+  function emitBotEntryClick(): void {
+    emit("bot-entry-click");
   }
 
   function emitRowTouchMove(eventValue: Any): void {
@@ -760,28 +873,12 @@
     emit("new-partner-touchend", eventValue as UniTouchEvent);
   }
 
-  function emitSpacesHeadClick(): void {
-    emit("spaces-head-click");
+  function emitSpacesEntryClick(): void {
+    emit("spaces-entry-click");
   }
 
-  function emitSpacesHeadTouchEnd(eventValue: Any): void {
-    emit("spaces-head-touchend", eventValue as UniTouchEvent);
-  }
-
-  function emitSpaceRowClick(space: ImSpaceRow): void {
-    emit("space-row-click", space);
-  }
-
-  function emitSpaceRowTouchEnd(space: ImSpaceRow, eventValue: Any): void {
-    emit("space-row-touchend", space, eventValue as UniTouchEvent);
-  }
-
-  function emitGroupsHeadClick(): void {
-    emit("groups-head-click");
-  }
-
-  function emitGroupsHeadTouchEnd(eventValue: Any): void {
-    emit("groups-head-touchend", eventValue as UniTouchEvent);
+  function emitGroupsEntryClick(): void {
+    emit("groups-entry-click");
   }
 
   function emitGroupRowClick(group: ImConvRow): void {
@@ -816,29 +913,28 @@
     emit("conv-avatar-error", conv);
   }
 
-  function emitSpaceIconLoaded(space: ImSpaceRow): void {
-    emit("space-icon-loaded", space);
-  }
-
-  function emitSpaceIconError(space: ImSpaceRow): void {
-    emit("space-icon-error", space);
-  }
 </script>
 
 <style lang="scss" scoped>
   /* ★本样式块与 conv-list-pane 各持一份 .chat-item 全族（App 端 scoped 样式按
      组件解析，跨组件不生效）——改任一份必须同步另一份（R5 同步注释）。 */
 
+  /* 联系人 pane 外壳：滚动列表 + 右侧字母索引（索引条绝对定位在列表右侧） */
+  .contact-pane {
+    position: relative;
+    height: 100%;
+  }
+
   /* swiper-item 内列表：撑满页高（swiper-item 自身随 swiper 拉伸，子级须显式 100%） */
   .im-pane {
     height: 100%;
     /* 内容不足时下方露出的滚动视口区：与页面底色一致（Android 原生 scroll-view
        视口默认白底，仅给 .im-pane-body 设色只到内容高度撑不满）。 */
-    background-color: #f7f7f8;
+    background-color: $nuwax-page-bg;
   }
 
   /* 实际列表内容保持原来的白底；高度只随内容增长，让不足一屏的剩余区域露出
-     scroll-view 的 #f7f7f8。不要再设 min-height:100%，否则空白区也会被白底铺满。 */
+     scroll-view 的页面底色（$nuwax-page-bg）。不要再设 min-height:100%，否则空白区也会被白底铺满。 */
   .im-pane-body {
     background-color: #ffffff;
   }
@@ -869,123 +965,59 @@
     color: #c0bec8;
   }
 
-  /* ===== 会话 / 联系人通用行 ===== */
-  .chat-item {
+  /* 列表底部「N 个朋友」提示 */
+  .friend-count-hint {
+    padding: 16px 0 24px;
     display: flex;
     flex-direction: row;
     align-items: center;
-    padding: 10.5px 16px;
+    justify-content: center;
+    background-color: #ffffff;
   }
+
+  .friend-count-hint__text {
+    font-size: 13px;
+    line-height: 18px;
+    color: #b0aebc;
+  }
+
+  /* ===== 会话 / 联系人通用行 ===== */
+  .chat-item {
+    position: relative;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    /* 上下 9px + 38px 头像 = 行高 56px（联系人行与申请行同一口径；
+       高度由 IM_CONTACT_ROW_HEIGHT / REQUEST_ROW_HEIGHT 内联写死，此处只负责留白） */
+    padding: 9px 16px;
+  }
+
+  /* 联系人行分隔线：微信式内缩，从左内边距（16px）+ 头像盒（38px）+ 间距（12px）= 66px 处开始 */
+  /* #ifndef APP-IOS */
+  .chat-item__divider {
+    position: absolute;
+    left: 66px;
+    right: 0;
+    bottom: 0;
+    height: 0.5px;
+    background-color: #f0eff4;
+  }
+  /* #endif */
+  /* #ifdef APP-IOS */
+  /* iOS 的 0.5px 图层边缘不做抗锯齿，行高带小数时该层被就近取整成 0 物理像素 → 整行线消失。
+     改 1px 高 + 半透明：总墨量仍≈0.5px，几何上恒有 ≥1 物理像素可见。 */
+  .chat-item__divider {
+    position: absolute;
+    left: 66px;
+    right: 0;
+    bottom: 0;
+    height: 1px;
+    background-color: rgba(240, 239, 244, 0.6);
+  }
+  /* #endif */
 
   .chat-item--active {
     background-color: #eceaf3;
-  }
-
-  /* ★本族样式（avatar/body/title/contact-tag）与 contact-row-item.uvue 各持一份：
-     「正常联系人」行已组件化（该组件自带一份），申请行/团队行/群组行仍在本 pane 内联使用；
-     App 端 scoped 样式按组件解析，改任一份必须同步另一份（R5 同步）。 */
-
-  /* 头像盒：46px 定值（px 化后与内联 avatarBoxStyle 同值；历史 iOS 小数 pt 削边问题
-     随整数 px 消失——子层 100% 跟随 wrap，勿再重写尺寸） */
-  .chat-item__avatar-wrap {
-    position: relative;
-    width: 46px;
-    height: 46px;
-    margin-right: 14px;
-    flex-shrink: 0;
-  }
-
-  /* 宽高 100% 随 wrap 实际布局帧（尺寸真源只在 wrap，子层勿再重写 rpx/px） */
-  .chat-item__avatar {
-    width: 100%;
-    height: 100%;
-    border-radius: 50%;
-    display: flex;
-    flex-direction: row;
-    align-items: center;
-    justify-content: center;
-  }
-
-  /* 头像真图覆盖层：绝对定位于裁切容器内（真图 @load 后剪影兜底整层退场，仅加载期/失败期垫底）。
-     100% 随 clip 实际帧（尺寸真源唯一，见 wrap 注释） */
-  .chat-item__avatar--img {
-    position: absolute;
-    left: 0;
-    top: 0;
-    width: 100%;
-    height: 100%;
-    z-index: 1;
-  }
-
-  /* 真图裁切容器：app-android 上 <image> 自身 border-radius 对个别渲染路径（SVG
-     data URL / 本地临时文件）不生效，真机方形透出（H5 是背景图恒被裁，故正常）——
-     独立容器 border-radius+overflow 兜底裁切。不裁整个 avatar-wrap 是为避开未读
-     角标（位于圆外的方形角区，会被圆形裁切削掉）。z-index 1 同原覆盖层，低于角标 2。
-     宽高 100% 随 wrap 实际帧（wrap 已内联整 pt，见其注释——勿在此重写尺寸）。 */
-  .chat-item__avatar-clip {
-    position: absolute;
-    left: 0;
-    top: 0;
-    width: 100%;
-    height: 100%;
-    border-radius: 50%;
-    overflow: hidden;
-    z-index: 1;
-  }
-
-  /* 头像兜底取字（飞书规则）：个人=名末 2 字（单行）、群=前 4 字两行 2+2（同列表去重），
-     底色沿用五色渐变板（avatarGradient，红色与未读角标同色易混淆已移除）；「用户a，用户b」式拼名群无语义词可取 →
-     蓝底默认群剪影（--solid，backgroundImage 置 none 露出底色） */
-  .chat-item__avatar--solid {
-    background-color: #337eff;
-  }
-
-  /* 取字容器：两行 column 居中（个人单行时只有 line1） */
-  .chat-item__avatar-fallback {
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    justify-content: center;
-  }
-
-  .chat-item__avatar-fallback-text {
-    font-size: 16px;
-    line-height: 20px;
-    font-weight: 600;
-    color: #ffffff;
-  }
-
-  /* 两行（群 2+2）字号收小：17px×2 落在 46px 圈内不贴边 */
-  .chat-item__avatar-fallback-text--sm {
-    font-size: 13px;
-    line-height: 17px;
-  }
-
-  /* 默认群剪影 PNG：白色实心（透明底），28px 约占 46px 头像 6 成 */
-  .chat-item__avatar-glyph {
-    width: 28px;
-    height: 28px;
-  }
-
-  .chat-item__body {
-    flex: 1;
-    min-width: 0;
-    display: flex;
-    flex-direction: column;
-  }
-
-  .chat-item__title-row {
-    display: flex;
-    flex-direction: row;
-    align-items: center;
-  }
-
-  .chat-item__title {
-    flex: 1;
-    font-size: 17px;
-    line-height: 20.5px;
-    font-weight: 400;
-    color: #141416;
   }
 
   /* 长按浮层行高亮：取按压态同色（#eceaf3，状态一致优先）；气泡/蒙层样式在
@@ -1007,13 +1039,90 @@
     color: #94929c;
   }
 
+  /* 字母分组头：参考稿为整行浅灰底带，字母在左侧 */
+  .contact-letter {
+    height: 24px;
+    box-sizing: border-box;
+    padding: 4px 16px;
+    background-color: $nuwax-page-bg;
+  }
+
+  .contact-letter__title {
+    font-size: 11px;
+    line-height: 16px;
+    font-weight: 400;
+    color: #94929c;
+  }
+
+  /* 右侧 A-Z 快速定位：参考稿贴右下角、顶对齐；只渲染有联系人的字母 */
+  /* 字母导航在列表右侧垂直居中（相对 .contact-pane 的 100% 高度） */
+  .letter-index {
+    position: absolute;
+    right: 4px;
+    top: 50%;
+    transform: translateY(-50%);
+    z-index: 10;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+  }
+
+  .letter-index__item {
+    width: 20px;
+    height: 16px;
+    border-radius: 8px;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .letter-index__item--active {
+    background-color: #eef0f4;
+  }
+
+  .letter-index__text {
+    font-size: 10px;
+    line-height: 14px;
+    font-weight: 400;
+    color: #b0aebc;
+  }
+
   /* ===== 我的群组折叠分类 ===== */
   .group-header {
-    padding: 14px 16px;
+    position: relative;
+    /* 入口/分组行同联系人行口径 56px（与 PARTNER_ENTRY_HEIGHT 同步） */
+    height: 56px;
+    box-sizing: border-box;
+    padding: 0 16px;
     display: flex;
     flex-direction: row;
     align-items: center;
   }
+
+  /* 分组行分隔线：参考稿只画在内容下方，从图标右侧（内容起点）开始，不铺满整行 */
+  /* #ifndef APP-IOS */
+  .group-header__divider {
+    position: absolute;
+    left: 45px;
+    right: 0;
+    bottom: 0;
+    height: 0.5px;
+    background-color: #f0eff4;
+  }
+  /* #endif */
+  /* #ifdef APP-IOS */
+  /* iOS 的 0.5px 图层边缘不做抗锯齿，行高带小数时该层被就近取整成 0 物理像素 → 整行线消失。
+     改 1px 高 + 半透明：总墨量仍≈0.5px，几何上恒有 ≥1 物理像素可见。 */
+  .group-header__divider {
+    position: absolute;
+    left: 45px;
+    right: 0;
+    bottom: 0;
+    height: 1px;
+    background-color: rgba(240, 239, 244, 0.6);
+  }
+  /* #endif */
 
   .group-header--active {
     background-color: #f4f3f8;
@@ -1026,9 +1135,11 @@
     flex-shrink: 0;
   }
 
+  /* 分组标题（新的伙伴/我的团队/我的群组/智能终端）15px：低于联系人名 16px，
+     让 A-Z 联系人列表成为视觉主体 */
   .group-header__title {
-    font-size: 16px;
-    line-height: 22px;
+    font-size: 15px;
+    line-height: 21px;
     font-weight: 400;
     color: #1f2329;
   }
@@ -1037,14 +1148,14 @@
     margin-left: 6px;
     font-size: 14px;
     line-height: 20px;
-    color: #8f959e;
+    color: #a3a2ac;
   }
 
   .group-header__spacer {
     flex: 1;
   }
 
-  /* 与发现页 .discover__arrow 保持一致：字符 ›、20px、浅灰。
+  /* 与「我的」页面入口箭头保持一致：字符 ›、20px、#c0c0c0 细体。
      固定 20×20 盒 + flex 居中，展开时整盒旋转 90°（transform 不影响布局占位），
      收起与展开共用同一个字符，不引入第二套箭头资源。
      旋转放在 view 上：text 组件对 display/transform 的支持不如 view 稳。 */
@@ -1058,25 +1169,26 @@
     margin-left: 8px;
   }
 
+  /* 与「我的」页面同一套入口箭头：20px 字符 ›、#c0c0c0、细体、行高 1 */
   .group-header__arrow-text {
     font-size: 20px;
-    line-height: 20px;
-    color: #c9cdd4;
+    line-height: 1;
+    color: #c0c0c0;
+    font-weight: 300;
   }
 
   .group-header__arrow--open {
     transform: rotate(90deg);
   }
 
-  /* 「新的伙伴」入口行待处理角标：橙底白字胶囊（对齐 PC contact-partner-badge 色系；
-     与会话未读红角标区分——那个=新消息，这个=等我处理的申请） */
+  /* 「新的伙伴」入口行待处理角标：参考稿为红底白字胶囊（同会话未读红） */
   .np-entry-badge {
     margin-left: 6px;
     min-width: 18px;
     height: 18px;
     padding: 0 5px;
     border-radius: 9px;
-    background-color: #e0942e;
+    background-color: #ff4d4f;
     display: flex;
     flex-direction: row;
     align-items: center;
@@ -1090,78 +1202,16 @@
     color: #ffffff;
   }
 
-  .group-row__count {
-    margin-top: 4px;
-    font-size: 13.5px;
-    line-height: 19px;
-    color: #8f959e;
-  }
 
-  .contact-tag {
-    margin-left: 8px;
-    padding: 2px 8px;
-    border-radius: 5px;
-    flex-shrink: 0;
-    display: flex;
-    flex-direction: row;
-    align-items: center;
-    justify-content: center;
-  }
-
-  .contact-tag__text {
-    font-size: 11px;
-    line-height: 15px;
-  }
-
-  .contact-tag--expert {
-    background-color: #eef0ff;
-  }
-
-  .contact-tag__text--expert {
-    color: #5a67d9;
-  }
-
-  .contact-tag--user {
-    background-color: #f0eff4;
-  }
-
-  .contact-tag__text--user {
-    color: #94929c;
-  }
-
-  .contact-tag--warn {
-    background-color: #fff3e9;
-  }
-
-  .contact-tag__text--warn {
-    color: #e0942e;
-  }
-
-  .contact-tag--muted {
-    background-color: #f0eff4;
-  }
-
-  .contact-tag__text--muted {
-    color: #94929c;
-  }
-
-  /* 群主徽章：蓝紫色调，对齐 PC 端智联录群组列表 */
-  .contact-tag--owner {
-    background-color: #eef0ff;
-  }
-
-  .contact-tag__text--owner {
-    color: #5a67d9;
-  }
 </style>
 
-<style>
+<style lang="scss">
   /* 智联录列表滚动视口：H5 内置 .uni-scroll-view-content 默认白底，会遮住
      scroll-view 的新底色；该节点无 data-v，须非 scoped 并以 id 限定。实际内容的
      白底仍由上面的 .im-pane-body 提供。 */
   /* #ifdef H5 || WEB */
   #partner-contact-scroll .uni-scroll-view-content {
-    background-color: #f7f7f8;
+    background-color: $nuwax-page-bg;
   }
   /* #endif */
 </style>

@@ -1,0 +1,945 @@
+// #ifdef APP-ANDROID || APP-IOS
+import { getAuthSessionIdentity } from "@/utils/authSessionIdentity";
+// #endif
+import { getApiBaseUrl } from "@/constants/config";
+import { getImSessionStamp } from "@/utils/im/imSessionScope";
+import { getCachedMyInfo } from "@/utils/im/myInfoCache";
+import { ensureMediaCacheIdentity } from "@/utils/im/mediaCacheIdentity";
+import { recordDiagnosticMeasurements } from "@/utils/diagnostics/events";
+import { LocalMediaEntry, LocalMediaIndex, localMediaResourceKey } from "./localMediaIndex";
+import { LocalMediaSummary, mediaEntryUses, mediaUseMatches, summarizeLocalMedia } from "./localMediaManagement";
+
+export const LOCAL_MEDIA_CACHE_CLEARED = "local-media-cache-cleared";
+let localMediaCacheRevision = 0;
+export function getLocalMediaCacheRevision(): number { return localMediaCacheRevision; }
+
+// #ifdef APP
+// These files are disposable copies, never user downloads or gallery assets.
+const INDEX_FILE = "index-v1.json";
+const SLOT_A = "index-v2-a.json";
+const SLOT_B = "index-v2-b.json";
+const OWNED_PREFIX = "nuwax-cache-v1-";
+let indexLoaded = false;
+let indexAvailable = true;
+let indexWritable = true;
+let activeSlot = "";
+let indexGeneration = 0;
+const occupiedNames = new Set<string>();
+const unavailablePaths = new Set<string>();
+// New avatar files remain private until their shared index commit succeeds.
+const pendingAvatarPaths = new Set<string>();
+let batchedIndexTimer = 0;
+let batchedIndexWaiters: ((ok: boolean) => void)[] = [];
+let batchedIndexGuards: (() => void)[] = [];
+let lastMediaScrollAt = 0;
+const MEDIA_SCROLL_IDLE_MS = 300;
+let index = new LocalMediaIndex();
+// Unindexed legacy files cannot safely be identified as disposable. Count them instead.
+let unindexedEntries = 0;
+let serial = 0;
+const pending = new Map<string, Promise<string>>();
+const invalidationVersions = new Map<string, number>();
+let hits = 0;
+let misses = 0;
+let writes = 0;
+let bytesWritten = 0;
+let reportTimer = 0;
+
+function scheduleReport(): void {
+  if (reportTimer != 0) return;
+  reportTimer = setTimeout((): void => {
+    reportTimer = 0;
+    recordDiagnosticMeasurements("local_media_cache", "", `hits=${hits} misses=${misses} writes=${writes} bytes=${bytesWritten}`);
+    hits = 0; misses = 0; writes = 0; bytesWritten = 0;
+  }, 5000);
+}
+
+/** Identity comes only from the current authenticated IM session, never a stale profile. */
+function accountScope(): string {
+  const info = getCachedMyInfo();
+  if (info == null || info.userId.length == 0) return "";
+  return `${getApiBaseUrl()}|${info.userId}`;
+}
+
+function cacheDirectory(): string {
+  return `${uni.env.USER_DATA_PATH}/nuwax-media`;
+}
+
+function ensureDirectory(): void {
+  const fs = uni.getFileSystemManager();
+  const dir = cacheDirectory();
+  // #ifdef APP-IOS
+  // A missing path does not throw from accessSync across the iOS JS bridge.
+  const children = fs.readdirSync(uni.env.USER_DATA_PATH);
+  if (children == null || !children.includes("nuwax-media")) fs.mkdirSync(dir, true);
+  // #endif
+  // #ifndef APP-IOS
+  try { fs.accessSync(dir); } catch (_missing) { fs.mkdirSync(dir, true); }
+  // #endif
+}
+
+function isRecoverableName(name: string): boolean {
+  return /^nuwax-cache-v1-[0-9]+-[0-9]+\.[a-z0-9]{1,8}$/.test(name);
+}
+
+function isOwnedPath(path: string): boolean {
+  const prefix = `${cacheDirectory()}/`;
+  if (!path.startsWith(prefix)) return false;
+  const name = path.substring(prefix.length);
+  return /^[0-9]+-[0-9]+\.[a-z0-9]{1,8}$/.test(name) || isRecoverableName(name);
+}
+
+class IndexSnapshot {
+  generation: number = 0;
+  entries: LocalMediaEntry[] = [];
+}
+
+// Deterministic checksum over UTF-16 code units; detects torn and altered snapshots.
+function indexChecksum(text: string): string {
+  let a = 1;
+  let b = 0;
+  for (let i = 0; i < text.length; i++) {
+    a = (a + (text.charCodeAt(i) ?? 0)) % 65521;
+    b = (b + a) % 65521;
+  }
+  return `${a}:${b}`;
+}
+
+function parseEntries(raw: string): LocalMediaEntry[] | null {
+  try {
+    const root = JSON.parse<UTSJSONObject>(raw);
+    if (root == null || root["entries"] == null || !Array.isArray(root["entries"])) return null;
+    const rows = root["entries"] as UTSJSONObject[];
+    const result: LocalMediaEntry[] = [];
+    const paths = new Set<string>();
+    const keys = new Set<string>();
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i];
+      if (row == null || typeof row["key"] != "string" || typeof row["path"] != "string") return null;
+      const entry = new LocalMediaEntry();
+      entry.key = `${row["key"]}`;
+      entry.path = `${row["path"]}`;
+      entry.thumbnailSource = row["thumbnailSource"] != null ? `${row["thumbnailSource"]}` : "";
+      if (row["videoDuration"] != null) {
+        const duration = parseFloat(`${row["videoDuration"]}`);
+        if (Number.isFinite(duration) && duration > 0) entry.videoDuration = duration;
+      }
+      if (row["videoAspect"] != null) {
+        const aspect = parseFloat(`${row["videoAspect"]}`);
+        if (Number.isFinite(aspect) && aspect > 0) entry.videoAspect = aspect;
+      }
+      entry.kind = row["kind"] != null ? `${row["kind"]}` : "";
+      entry.bytes = row["bytes"] != null ? parseFloat(`${row["bytes"]}`) : 0;
+      entry.storedAt = row["storedAt"] != null ? parseFloat(`${row["storedAt"]}`) : 0;
+      if (row["conversations"] != null) {
+        if (!Array.isArray(row["conversations"])) return null;
+        entry.conversations = row["conversations"] as string[];
+        for (let j = 0; j < entry.conversations.length; j++) if (typeof entry.conversations[j] != "string") return null;
+      }
+      if (row["uses"] != null) {
+        if (!Array.isArray(row["uses"])) return null;
+        entry.uses = row["uses"] as string[];
+        for (let j = 0; j < entry.uses.length; j++) if (typeof entry.uses[j] != "string") return null;
+      }
+      if (entry.bytes <= 0 || !Number.isFinite(entry.bytes) || !Number.isFinite(entry.storedAt) ||
+          entry.storedAt <= 0 || !isOwnedPath(entry.path) || paths.has(entry.path) ||
+          (entry.key.length > 0 && keys.has(entry.key))) return null;
+      paths.add(entry.path);
+      if (entry.key.length > 0) keys.add(entry.key);
+      result.push(entry);
+    }
+    return result;
+  } catch (_error) { return null; }
+}
+
+function readSlot(name: string): IndexSnapshot | null {
+  try {
+    const raw = uni.getFileSystemManager().readFileSync(`${cacheDirectory()}/${name}`, "utf-8");
+    const root = JSON.parse<UTSJSONObject>(`${raw}`);
+    if (root == null || `${root["version"]}` != "2" || root["generation"] == null ||
+        typeof root["payload"] != "string" || typeof root["checksum"] != "string") return null;
+    const generation = parseFloat(`${root["generation"]}`);
+    if (!Number.isFinite(generation) || generation < 1 || generation > 9007199254740990 || Math.floor(generation) != generation) return null;
+    const payload = `${root["payload"]}`;
+    if (`${root["checksum"]}` != indexChecksum(`2|${generation}|${payload}`)) return null;
+    const entries = parseEntries(payload);
+    if (entries == null) return null;
+    const snapshot = new IndexSnapshot();
+    snapshot.generation = generation;
+    snapshot.entries = entries;
+    return snapshot;
+  } catch (_error) { return null; }
+}
+
+// #ifdef APP-ANDROID || APP-IOS
+// 仅保存本会话的资源键和缓存文件名。共享文件仍由原媒体索引管理，不复制图片。
+const AVATAR_PATHS_KEY = "IM_AVATAR_PATHS_V1";
+let avatarPathsScope = "";
+
+function avatarFileNames(entries: LocalMediaEntry[], scope: string, includePending: boolean = false): UTSJSONObject {
+  const names = {} as UTSJSONObject;
+  const prefix = scope + "\n";
+  const offset = cacheDirectory().length + 1;
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
+    if (!entry.key.startsWith(prefix)) continue;
+    if (!includePending && pendingAvatarPaths.has(entry.path)) continue;
+    let usedAsAvatar = entry.kind == "avatar";
+    for (let j = 0; j < entry.uses.length && !usedAsAvatar; j++) {
+      usedAsAvatar = entry.uses[j].startsWith("avatar|");
+    }
+    if (!usedAsAvatar) continue;
+    // #ifdef APP-ANDROID
+    // 旧下载器的缩略图可能串图，不能绕过隔离下载校验。
+    if (entry.thumbnailSource != "isolated") continue;
+    // #endif
+    names[entry.key.substring(prefix.length)] = entry.path.substring(offset);
+  }
+  return names;
+}
+
+function saveAvatarPaths(names: UTSJSONObject, scope: string): void {
+  try {
+    const session = getAuthSessionIdentity();
+    // 老会话的回退标识可能含 token，禁止落盘。
+    if (!session.startsWith("session-") || session.includes("|") || scope.length == 0) return;
+    const raw = JSON.stringify({ session: session, scope: scope, names: names } as UTSJSONObject);
+    if (raw != null) {
+      uni.setStorageSync(AVATAR_PATHS_KEY, raw);
+      avatarPathsScope = scope;
+    }
+  } catch (_error) {
+    try { uni.removeStorageSync(AVATAR_PATHS_KEY); } catch (_ignored) {}
+  }
+}
+
+function readAvatarFileNames(base: string, scope: string): UTSJSONObject | null {
+  if (indexLoaded && scope.length > 0) return avatarFileNames(index.entries, scope);
+  try {
+    const raw = uni.getStorageSync(AVATAR_PATHS_KEY);
+    const saved = raw != null ? JSON.parse<UTSJSONObject>(`${raw}`) : null;
+    if (saved != null && saved["names"] != null) {
+      const owner = `${saved["scope"]}`;
+      const session = getAuthSessionIdentity();
+      if (session.startsWith("session-") && saved["session"] == session &&
+          owner.startsWith(base + "|") && (scope.length == 0 || scope == owner)) {
+        avatarPathsScope = owner;
+        return saved["names"] as UTSJSONObject;
+      }
+    }
+  } catch (_error) { /* iOS 上缺键也可能抛错。 */ }
+  if (scope.length == 0) return null;
+  // 升级后首次启动只读已校验的双槽快照，不触发全目录 stat、迁移或清理。
+  const a = readSlot(SLOT_A);
+  const b = readSlot(SLOT_B);
+  if (a == null || b == null || Math.abs(a.generation - b.generation) != 1) return null;
+  const names = avatarFileNames(a.generation > b.generation ? a.entries : b.entries, scope);
+  saveAvatarPaths(names, scope);
+  return names;
+}
+
+/** 首屏只校验待展示的文件。没有本地身份或可信快照时，留给异步队列处理。 */
+export function readLocalAvatarPaths(requests: string[], storedUserId: string): Map<string, string> {
+  const result = new Map<string, string>();
+  if (requests.length == 0 || !indexAvailable) return result;
+  const base = getApiBaseUrl();
+  const info = getCachedMyInfo();
+  const userId = info != null ? info.userId : storedUserId;
+  const names = readAvatarFileNames(base, userId.length > 0 ? base + "|" + userId : "");
+  if (names == null) return result;
+  const directory = cacheDirectory();
+  for (let i = 0; i < requests.length; i++) {
+    const url = requests[i];
+    const resource = localMediaResourceKey(url, base);
+    if (resource.length == 0 || result.has(url)) continue;
+    try {
+      const name = names[resource];
+      if (typeof name != "string") continue;
+      const path = `${directory}/${name}`;
+      if (!isOwnedPath(path) || unavailablePaths.has(path)) continue;
+      const stats = uni.getFileSystemManager().statSync(path, false);
+      if (stats.length > 0 && stats[0].stats.size > 0) result.set(url, path);
+    } catch (_missing) { /* 文件可能已被系统回收。 */ }
+  }
+  return result;
+}
+// #endif
+
+function saveIndex(refreshAvatars: boolean = false, includePendingAvatars: boolean = false): boolean {
+  if (!indexAvailable || !indexWritable || indexGeneration >= 9007199254740990) return false;
+  try {
+    ensureDirectory();
+    const target = activeSlot == SLOT_A ? SLOT_B : SLOT_A;
+    const generation = indexGeneration + 1;
+    // UTS class instances can stringify as empty objects on Android. Persist
+    // plain records so every field survives a process restart.
+    const entries: UTSJSONObject[] = [];
+    const committedEntries: LocalMediaEntry[] = [];
+    for (let i = 0; i < index.entries.length; i++) {
+      const entry = index.entries[i];
+      if (!includePendingAvatars && pendingAvatarPaths.has(entry.path)) continue;
+      committedEntries.push(entry);
+      const record = { key: entry.key, path: entry.path, kind: entry.kind, bytes: entry.bytes,
+        storedAt: entry.storedAt, thumbnailSource: entry.thumbnailSource, conversations: entry.conversations, uses: entry.uses } as UTSJSONObject;
+      if (entry.videoDuration > 0) record["videoDuration"] = entry.videoDuration;
+      if (entry.videoAspect > 0) record["videoAspect"] = entry.videoAspect;
+      entries.push(record);
+    }
+    const payload = JSON.stringify({ entries: entries });
+    const checksum = indexChecksum(`2|${generation}|${payload}`);
+    const data = JSON.stringify({ version: 2, generation: generation, payload: payload, checksum: checksum });
+    const fs = uni.getFileSystemManager();
+    fs.writeFileSync(`${cacheDirectory()}/${target}`, data, "utf-8");
+    const readback = fs.readFileSync(`${cacheDirectory()}/${target}`, "utf-8");
+    if (`${readback}` != data || readSlot(target) == null) { indexWritable = false; return false; }
+    activeSlot = target;
+    indexGeneration = generation;
+    // #ifdef APP-ANDROID || APP-IOS
+    if (refreshAvatars) {
+      const scope = accountScope();
+      saveAvatarPaths(avatarFileNames(committedEntries, scope, includePendingAvatars), scope);
+    }
+    // #endif
+    return true;
+  } catch (_error) { indexWritable = false; return false; }
+}
+
+/** Keep synchronous index work out of an actively scrolling list. */
+export function noteLocalMediaScroll(): void { lastMediaScrollAt = Date.now(); }
+
+function flushBatchedIndex(): void {
+  batchedIndexTimer = 0;
+  const remaining = MEDIA_SCROLL_IDLE_MS - (Date.now() - lastMediaScrollAt);
+  if (remaining > 0) {
+    batchedIndexTimer = setTimeout((): void => { flushBatchedIndex(); }, remaining);
+    return;
+  }
+  const waiters = batchedIndexWaiters;
+  const guards = batchedIndexGuards;
+  batchedIndexWaiters = [];
+  batchedIndexGuards = [];
+  let ok = false;
+  try {
+    for (let i = 0; i < guards.length; i++) guards[i]();
+    ok = saveIndex(true, true);
+  } catch (_error) { /* All waiters must finish even when a guard fails. */ }
+  for (let i = 0; i < waiters.length; i++) waiters[i](ok);
+}
+
+/** Coalesce avatar writes and new conversation references into one durable snapshot. */
+function commitIndexSoon(guard: () => void): Promise<boolean> {
+  return new Promise<boolean>((resolve) => {
+    batchedIndexWaiters.push(resolve);
+    batchedIndexGuards.push(guard);
+    if (batchedIndexTimer == 0) batchedIndexTimer = setTimeout((): void => { flushBatchedIndex(); }, 100);
+  });
+}
+
+/** A cache hit is keyed by resource; references only govern selective cleanup. */
+function rememberPeekReference(entry: LocalMediaEntry, kind: string, conversation: string): void {
+  if (conversation.length == 0 || !indexWritable ||
+      (entry.conversations.includes(conversation) && entry.uses.includes(`${kind}|${conversation}`))) return;
+  index.addReference(entry, conversation, kind);
+  commitIndexSoon((): void => {}).then((ok: boolean): void => {
+    if (!ok) indexAvailable = false;
+  });
+}
+
+/** Recognize the failed first write produced by older Android builds. */
+function isEmptyRecordWrite(name: string, previousGeneration: number): boolean {
+  try {
+    const raw = uni.getFileSystemManager().readFileSync(`${cacheDirectory()}/${name}`, "utf-8");
+    const root = JSON.parse<UTSJSONObject>(`${raw}`);
+    if (root == null || `${root["version"]}` != "2" || typeof root["payload"] != "string") return false;
+    const generation = parseFloat(`${root["generation"]}`);
+    const payload = `${root["payload"]}`;
+    return generation == previousGeneration + 1 && payload == '{"entries":[{}]}' &&
+      `${root["checksum"]}` == indexChecksum(`2|${generation}|${payload}`);
+  } catch (_error) { return false; }
+}
+
+// #ifdef APP-ANDROID
+/** A staging collision leaves distinct resource keys with the same file length.
+ * Mark all candidates before replacing either, so a restart between repairs is safe. */
+function markLegacyThumbnailCollisions(): void {
+  const first = new Map<string, LocalMediaEntry>();
+  for (let i = 0; i < index.entries.length; i++) {
+    const entry = index.entries[i];
+    if (entry.thumbnailSource == "isolated" || entry.key.indexOf("?w=") < 0) continue;
+    const split = entry.key.indexOf("\n");
+    if (split < 0) continue;
+    const bucket = `${entry.key.substring(0, split)}\n${entry.bytes}`;
+    const previous = first.get(bucket);
+    if (previous == null) first.set(bucket, entry);
+    else { previous.thumbnailSource = "suspect"; entry.thumbnailSource = "suspect"; }
+  }
+}
+// #endif
+
+function loadIndex(): void {
+  if (indexLoaded) return;
+  indexLoaded = true;
+  try {
+    ensureDirectory();
+    const fs = uni.getFileSystemManager();
+    const names = fs.readdirSync(cacheDirectory());
+    if (names == null) { indexAvailable = false; return; }
+    for (let i = 0; i < names.length; i++) occupiedNames.add(names[i]);
+    const hasA = occupiedNames.has(SLOT_A);
+    const hasB = occupiedNames.has(SLOT_B);
+    const hasLegacy = occupiedNames.has(INDEX_FILE);
+    const hasLegacyNew = occupiedNames.has(`${INDEX_FILE}.new`);
+    const a = hasA ? readSlot(SLOT_A) : null;
+    const b = hasB ? readSlot(SLOT_B) : null;
+    // An invalid slot might be the newest interrupted commit. Never overwrite or
+    // delete anything in this uncertain state, even if the other slot is readable.
+    let uncertain = (hasA && a == null) || (hasB && b == null) ||
+      (a != null && b != null && Math.abs(a.generation - b.generation) != 1);
+    if (a == null && b == null && (hasA || hasB)) { indexAvailable = false; return; }
+    if (a != null && b != null && a.generation == b.generation) { indexAvailable = false; return; }
+    let selected: IndexSnapshot | null = null;
+    if (a != null && (b == null || a.generation > b.generation)) { selected = a; activeSlot = SLOT_A; }
+    else if (b != null) { selected = b; activeSlot = SLOT_B; }
+    let repairedEmptyWrite = false;
+    if (selected != null) {
+      indexGeneration = selected.generation;
+      for (let i = 0; i < selected.entries.length; i++) index.entries.push(selected.entries[i]);
+      // The old serializer failed readback before committing its first record.
+      // Repair only that exact shape when the previous snapshot is empty.
+      if (selected.entries.length == 0 && hasA && hasB && (a == null || b == null)) {
+        const invalidSlot = a == null ? SLOT_A : SLOT_B;
+        if (isEmptyRecordWrite(invalidSlot, selected.generation) && saveIndex()) {
+          uncertain = false;
+          repairedEmptyWrite = true;
+        }
+      }
+      // A missing slot might have held a later committed version. Preserve its
+      // possible files and recover reads only until the state is resolved.
+      if (uncertain || !hasA || !hasB) indexWritable = false;
+    } else if (hasLegacy) {
+      const raw = fs.readFileSync(`${cacheDirectory()}/${INDEX_FILE}`, "utf-8");
+      const entries = parseEntries(`${raw}`);
+      if (entries == null) { indexAvailable = false; return; }
+      for (let i = 0; i < entries.length; i++) index.entries.push(entries[i]);
+    } else if (hasLegacyNew) {
+      // A legacy candidate without the committed index cannot prove ownership.
+      indexAvailable = false;
+      return;
+    }
+    const indexedPaths = new Set<string>();
+    for (let i = 0; i < index.entries.length; i++) {
+      const entry = index.entries[i];
+      indexedPaths.add(entry.path);
+      // A missing or unreadable single file must not disable every other image.
+      // Preserve its metadata and both snapshots; an actual lookup will miss and
+      // replace the entry without deleting a file that may still be in use.
+      try {
+        const stats = fs.statSync(entry.path, false);
+        if (stats.length > 0 && Number.isFinite(stats[0].stats.size) && stats[0].stats.size > 0) entry.bytes = stats[0].stats.size;
+        else unavailablePaths.add(entry.path);
+      } catch (_error) { unavailablePaths.add(entry.path); }
+    }
+    // #ifdef APP-ANDROID
+    markLegacyThumbnailCollisions();
+    // #endif
+    // Count every cache-shaped file not in the selected snapshot, including files
+    // protected by the older slot, legacy index, pending legacy .new and orphans.
+    for (let i = 0; i < names.length; i++) {
+      const path = `${cacheDirectory()}/${names[i]}`;
+      if (!isOwnedPath(path) || indexedPaths.has(path)) continue;
+      const stats = fs.statSync(path, false);
+      if (stats.length == 0 || !Number.isFinite(stats[0].stats.size) || stats[0].stats.size < 0) { indexAvailable = false; return; }
+      unindexedEntries++;
+    }
+    if (selected == null && !hasLegacy && unindexedEntries > 0) { indexAvailable = false; return; }
+    // Preserve the unindexed files from the interrupted write on this launch.
+    if (repairedEmptyWrite) return;
+    // Establish two verified slots before any first copy or migration cleanup.
+    // Old index files are retained while migration creates verified snapshots.
+    if (indexWritable && !hasA && !hasB) {
+      if (!saveIndex() || !saveIndex()) { indexAvailable = false; return; }
+    }
+    if (!indexWritable) return;
+    // A previous interrupted commit may still reference files. Protect those
+    // files, but don't disable invalidated-entry cleanup for a valid .new.
+    const legacyPendingPaths = new Set<string>();
+    if (hasLegacyNew) {
+      const pendingRaw = fs.readFileSync(`${cacheDirectory()}/${INDEX_FILE}.new`, "utf-8");
+      const pendingEntries = parseEntries(`${pendingRaw}`);
+      if (pendingEntries == null) return;
+      for (let i = 0; i < pendingEntries.length; i++) legacyPendingPaths.add(pendingEntries[i].path);
+    }
+    if (hasLegacy) {
+      const legacyRaw = fs.readFileSync(`${cacheDirectory()}/${INDEX_FILE}`, "utf-8");
+      if (parseEntries(`${legacyRaw}`) == null) return;
+    }
+    // Only entries explicitly invalidated by the caller are retired. Age alone
+    // must never discard a valid local copy; commit removals to BOTH slots.
+    const retired: LocalMediaEntry[] = [];
+    for (let i = index.entries.length - 1; i >= 0; i--) {
+      const entry = index.entries[i];
+      if (entry.key.length > 0) continue;
+      retired.push(entry);
+      index.entries.splice(i, 1);
+    }
+    const failedRetiredPaths = new Set<string>();
+    if (retired.length > 0) {
+      if (!saveIndex() || !saveIndex()) { indexAvailable = false; return; }
+      for (let i = 0; i < retired.length; i++) {
+        const entry = retired[i];
+        if (legacyPendingPaths.has(entry.path)) {
+          unindexedEntries++; failedRetiredPaths.add(entry.path);
+          continue;
+        }
+        try { fs.unlinkSync(entry.path); occupiedNames.delete(entry.path.substring(cacheDirectory().length + 1)); }
+        catch (_error) { unindexedEntries++; failedRetiredPaths.add(entry.path); }
+      }
+    }
+    // Remove only new-format orphans absent from BOTH snapshots. At this point
+    // the snapshots have been validated; use the original slot path sets unless
+    // both slots were just replaced by the retired-entry transaction.
+    const protectedPaths = new Set<string>();
+    if (retired.length == 0) {
+      if (a != null) for (let i = 0; i < a.entries.length; i++) protectedPaths.add(a.entries[i].path);
+      if (b != null) for (let i = 0; i < b.entries.length; i++) protectedPaths.add(b.entries[i].path);
+    }
+    for (let i = 0; i < index.entries.length; i++) protectedPaths.add(index.entries[i].path);
+    legacyPendingPaths.forEach((path: string): void => { protectedPaths.add(path); });
+    const refreshedNames = fs.readdirSync(cacheDirectory());
+    if (refreshedNames == null) { indexAvailable = false; return; }
+    for (let i = 0; i < refreshedNames.length; i++) {
+      const name = refreshedNames[i];
+      const path = `${cacheDirectory()}/${name}`;
+      if (!isRecoverableName(name) || protectedPaths.has(path) || failedRetiredPaths.has(path)) continue;
+      const stats = fs.statSync(path, false);
+      if (stats.length == 0 || !Number.isFinite(stats[0].stats.size) || stats[0].stats.size < 0) { indexAvailable = false; return; }
+      try {
+        fs.unlinkSync(path);
+        occupiedNames.delete(name);
+        // Already-counted unindexed files are released; retired files were not.
+        if (!indexedPaths.has(path)) unindexedEntries--;
+      } catch (_error) { /* Preserve files that cannot be deleted. */ }
+    }
+  } catch (_error) { indexAvailable = false; }
+}
+
+function fileSize(path: string): Promise<number> {
+  return new Promise<number>((resolve) => {
+    try {
+      uni.getFileSystemManager().stat({ path: path, recursive: false,
+        success: (info) => { resolve(info.stats.length > 0 ? info.stats[0].stats.size : 0); },
+        fail: (_error) => { resolve(0); } });
+    } catch (_error) { resolve(0); }
+  });
+}
+
+function copyIntoCache(source: string, destination: string): Promise<boolean> {
+  return new Promise<boolean>((resolve) => {
+    try {
+      const fs = uni.getFileSystemManager();
+      ensureDirectory();
+      fs.copyFile({ srcPath: source, destPath: destination,
+        success: () => { resolve(true); }, fail: (_error) => { resolve(false); } });
+    } catch (_error) { resolve(false); }
+  });
+}
+
+function safeExtension(key: string): string {
+  const path = key.split("?")[0];
+  const dot = path.lastIndexOf(".");
+  if (dot < 0) return "bin";
+  const extension = path.substring(dot + 1).toLowerCase();
+  return /^[a-z0-9]{1,8}$/.test(extension) ? extension : "bin";
+}
+// #endif
+
+// Positions identify immutable byte blocks; never accept arbitrary query text as a variant.
+function supportedMediaVariant(variant: string): boolean {
+  return variant.length == 0 || variant == "chat-thumb-v1-448" || (variant == "video-cover-v1" || variant == "video-cover-v2") || /^video-block-v1-(0|[1-9][0-9]{0,15})$/.test(variant);
+}
+
+/** Forget a failed resource without deleting a file that a mounted view may still use. */
+export function invalidateLocalMediaFile(url: string, variant: string = ""): void {
+  // #ifdef APP
+  const scope = accountScope();
+  const resource = localMediaResourceKey(url, getApiBaseUrl());
+  if (scope.length == 0 || resource.length == 0 || !supportedMediaVariant(variant)) return;
+  const key = `${scope}\n${resource}${variant.length > 0 ? "\n" + variant : ""}`;
+  invalidationVersions.set(key, (invalidationVersions.get(key) ?? 0) + 1);
+  // Drop page-level resolved paths too; the owned file may be retained on disk
+  // while active views finish using it. Video byte blocks are not image paths.
+  if (!variant.startsWith("video-block-v1-")) localMediaCacheRevision++;
+  loadIndex();
+  if (!indexAvailable) return;
+  if (!indexWritable) { indexAvailable = false; return; }
+  const entry = index.find(key);
+  if (entry == null) return;
+  entry.key = "";
+  if (!saveIndex(true)) {
+    entry.key = key;
+    // A failed commit is ambiguous; prevent the stale entry from being reused
+    // in this process and leave both the file and snapshots for recovery.
+    indexAvailable = false;
+  }
+  // #endif
+}
+
+/** Summaries count physical files once; groups may overlap when resources are shared. */
+export function getLocalMediaSummary(): LocalMediaSummary {
+  // #ifdef APP
+  const scope = accountScope();
+  loadIndex();
+  if (!indexAvailable || scope.length == 0) return new LocalMediaSummary();
+  return summarizeLocalMedia(index.entries.filter((entry: LocalMediaEntry): boolean => !unavailablePaths.has(entry.path) && !pendingAvatarPaths.has(entry.path)), scope);
+  // #endif
+  // #ifndef APP
+  return new LocalMediaSummary();
+  // #endif
+}
+
+/** 0=success, 1=unavailable, 2=downloads in progress, 3=partially cleared. */
+export function clearLocalMedia(kind: string, conversation: string): number {
+  // #ifdef APP
+  const scope = accountScope();
+  if (scope.length == 0) return 1;
+  loadIndex();
+  if (!indexAvailable || !indexWritable) return 1;
+  // Do not delete or detach a path while an asynchronous downloader may commit it.
+  if (pending.size > 0) return 2;
+  const protectedPaths = new Set<string>();
+  if (occupiedNames.has(`${INDEX_FILE}.new`)) {
+    try {
+      const raw = uni.getFileSystemManager().readFileSync(`${cacheDirectory()}/${INDEX_FILE}.new`, "utf-8");
+      const entries = parseEntries(`${raw}`);
+      if (entries == null) return 1;
+      for (let i = 0; i < entries.length; i++) protectedPaths.add(entries[i].path);
+    } catch (_error) { return 1; }
+  }
+  const before = index.entries.slice();
+  const kept: LocalMediaEntry[] = [];
+  const removed: LocalMediaEntry[] = [];
+  const changedKeys: string[] = [];
+  let partial = false;
+  for (let i = 0; i < before.length; i++) {
+    const entry = before[i];
+    if (!entry.key.startsWith(`${scope}\n`)) { kept.push(entry); continue; }
+    const uses = mediaEntryUses(entry);
+    const remaining = uses.filter((use: string): boolean => !mediaUseMatches(use, kind, conversation));
+    if (remaining.length == uses.length) { kept.push(entry); continue; }
+    if (remaining.length == 0 && protectedPaths.has(entry.path)) {
+      partial = true; kept.push(entry); continue;
+    }
+    changedKeys.push(entry.key);
+    if (remaining.length == 0) { removed.push(entry); continue; }
+    const next = new LocalMediaEntry();
+    next.key = entry.key; next.path = entry.path; next.bytes = entry.bytes; next.storedAt = entry.storedAt;
+    next.thumbnailSource = entry.thumbnailSource;
+    next.videoDuration = entry.videoDuration;
+    next.videoAspect = entry.videoAspect;
+    next.uses = remaining;
+    next.kind = remaining[0].substring(0, remaining[0].indexOf("|"));
+    for (let j = 0; j < remaining.length; j++) {
+      const id = remaining[j].substring(remaining[j].indexOf("|") + 1);
+      if (id.length > 0 && !next.conversations.includes(id)) next.conversations.push(id);
+    }
+    kept.push(next);
+  }
+  if (changedKeys.length == 0) return partial ? 3 : 0;
+  index.entries.splice(0, index.entries.length);
+  for (let i = 0; i < kept.length; i++) index.entries.push(kept[i]);
+  // Both recoverable snapshots must forget a path before its file is removed.
+  if (!saveIndex(true) || !saveIndex()) {
+    index.entries.splice(0, index.entries.length);
+    for (let i = 0; i < before.length; i++) index.entries.push(before[i]);
+    indexAvailable = false;
+    return 1;
+  }
+  for (let i = 0; i < changedKeys.length; i++) {
+    const key = changedKeys[i];
+    invalidationVersions.set(key, (invalidationVersions.get(key) ?? 0) + 1);
+  }
+  const failed: LocalMediaEntry[] = [];
+  for (let i = 0; i < removed.length; i++) {
+    const entry = removed[i];
+    try { uni.getFileSystemManager().unlinkSync(entry.path); }
+    catch (_error) { failed.push(entry); partial = true; }
+  }
+  if (failed.length > 0) {
+    for (let i = 0; i < failed.length; i++) index.entries.push(failed[i]);
+    if (!saveIndex(true) || !saveIndex()) indexAvailable = false;
+  }
+  localMediaCacheRevision++;
+  try { uni.$emit(LOCAL_MEDIA_CACHE_CLEARED); } catch (_error) { /* Optional listeners. */ }
+  return partial ? 3 : 0;
+  // #endif
+  // #ifndef APP
+  return 1;
+  // #endif
+}
+
+// #ifdef APP
+function reusableMediaEntry(key: string, resource: string): LocalMediaEntry | null {
+  const entry = index.find(key);
+  if (entry == null) return null;
+  if (pendingAvatarPaths.has(entry.path)) return null;
+  // #ifdef APP-ANDROID
+  if (entry.thumbnailSource == "suspect") return null;
+  // A legacy avatar download may contain another user's image even if that user's entry is gone.
+  if (resource.startsWith("/api/user/avatar/") && entry.thumbnailSource != "isolated") return null;
+  // #endif
+  return entry;
+}
+
+// #ifdef APP-HARMONY
+/** Only consider the most recently stored screen images of the selected chat.
+ * Count ready images towards the limit too, so revisiting never walks older pages. */
+export function recentChatImageRequests(conversation: string, width: number, limit: number): string[] {
+  const requests: string[] = [];
+  if (!indexLoaded || !indexAvailable || !indexWritable || conversation.length == 0) return requests;
+  const scope = accountScope();
+  if (scope.length == 0) return requests;
+  const prefix = scope + "\n";
+  const suffix = "?w=" + width;
+  const use = "image|" + conversation;
+  for (let i = index.entries.length - 1; i >= 0 && requests.length < limit; i--) {
+    const entry = index.entries[i];
+    if (!entry.key.startsWith(prefix) || !entry.key.endsWith(suffix) || !entry.uses.includes(use)) continue;
+    const resource = entry.key.substring(prefix.length);
+    if (resource.startsWith("/api/f/s3/") && !unavailablePaths.has(entry.path)) requests.push(resource);
+  }
+  return requests;
+}
+// #endif
+
+/** A new Harmony cover format replaces thumbnails generated with distorted dimensions. */
+export function videoCoverCacheVariant(): string {
+  // #ifdef APP-HARMONY
+  return "video-cover-v2";
+  // #endif
+  // #ifndef APP-HARMONY
+  return "video-cover-v1";
+  // #endif
+}
+
+// #ifdef APP-ANDROID
+/** 完整的分段缓存仍然可离线播放。探测块带 8 字节总长度头，只统计实际媒体字节。 */
+export function hasCompleteVideoBlocks(url: string, size: number): boolean {
+  if (!indexLoaded || !indexAvailable || size <= 0) return false;
+  const resource = localMediaResourceKey(url, getApiBaseUrl());
+  const scope = accountScope();
+  if (resource.length == 0 || scope.length == 0) return false;
+  const prefix = `${scope}\n${resource}\nvideo-block-v1-`;
+  let cached = 0;
+  let probe = false;
+  for (let i = 0; i < index.entries.length; i++) {
+    const entry = index.entries[i];
+    if (!entry.key.startsWith(prefix) || unavailablePaths.has(entry.path)) continue;
+    if (entry.key == prefix + "0") {
+      if (entry.bytes == 9) probe = true;
+    } else cached += entry.bytes;
+  }
+  return probe && cached == size - 1;
+}
+// #endif
+
+/** Reuse the current account's cover hint by resource; row admission does not read disk. */
+function localVideoCoverEntry(url: string, conversation: string): LocalMediaEntry | null {
+  if (!indexLoaded || !indexAvailable) return null;
+  const resource = localMediaResourceKey(url, getApiBaseUrl());
+  const scope = accountScope();
+  if (resource.length == 0 || scope.length == 0) return null;
+  const entry = reusableMediaEntry(`${scope}\n${resource}\n${videoCoverCacheVariant()}`, resource);
+  if (entry == null || unavailablePaths.has(entry.path)) return null;
+  rememberPeekReference(entry, "video", conversation);
+  return entry;
+}
+
+export function peekLocalVideoAspect(url: string, conversation: string, path: string = ""): number {
+  const entry = localVideoCoverEntry(url, conversation);
+  return entry != null && (path.length == 0 || entry.path == path) ? entry.videoAspect : 0;
+}
+
+export function peekLocalVideoDuration(url: string, conversation: string, path: string): number {
+  const entry = localVideoCoverEntry(url, conversation);
+  return entry != null && entry.path == path ? entry.videoDuration : 0;
+}
+
+export function rememberLocalVideoMetadata(url: string, conversation: string, path: string, aspect: number, duration: number): void {
+  const entry = localVideoCoverEntry(url, conversation);
+  if (entry == null || entry.path != path) return;
+  const updateAspect = aspect > 0 && Number.isFinite(aspect) && entry.videoAspect != aspect;
+  const updateDuration = duration > 0 && Number.isFinite(duration) && entry.videoDuration != duration;
+  if (!updateAspect && !updateDuration) return;
+  if (updateAspect) entry.videoAspect = aspect;
+  if (updateDuration) entry.videoDuration = duration;
+  // Preserve the hint even when no other media is written before process exit.
+  // A read-only or damaged index stays read-only; the in-memory hint still works.
+  if (indexWritable) saveIndex();
+}
+
+/** Row admission reuses the resource immediately and batches cleanup references. */
+export function peekLocalChatImage(url: string, conversation: string, variant: string = ""): string {
+  if (!indexLoaded || !indexAvailable || !supportedMediaVariant(variant)) return "";
+  const resource = localMediaResourceKey(url, getApiBaseUrl());
+  if (resource.length == 0) return "";
+  const scope = accountScope();
+  if (scope.length == 0) return "";
+  const entry = reusableMediaEntry(`${scope}\n${resource}${variant.length > 0 ? "\n" + variant : ""}`, resource);
+  if (entry == null || unavailablePaths.has(entry.path)) return "";
+  rememberPeekReference(entry, "image", conversation);
+  hits++; scheduleReport();
+  return entry.path;
+}
+
+/** Preview is a user action: validate a synchronous hit before handing it to
+ * the system viewer, which cannot recover if the OS removed the file. */
+export function peekVerifiedLocalChatImage(url: string, conversation: string): string {
+  const path = peekLocalChatImage(url, conversation);
+  if (path.length == 0) return "";
+  try {
+    const stats = uni.getFileSystemManager().statSync(path, false);
+    if (stats.length > 0 && Number.isFinite(stats[0].stats.size) && stats[0].stats.size > 0) return path;
+  } catch (_error) { /* Treat a removed or unreadable file as a cache miss. */ }
+  unavailablePaths.add(path);
+  return "";
+}
+// #endif
+
+/** A cache-only lookup lets streaming players reuse completed files without triggering a download. */
+export async function lookupLocalMediaFile(url: string, kind: string, conversation: string, variant: string = ""): Promise<string> {
+  // #ifdef APP
+  const startStamp = getImSessionStamp();
+  if (accountScope().length == 0 && localMediaResourceKey(url, getApiBaseUrl()).length > 0) await ensureMediaCacheIdentity();
+  if (startStamp != getImSessionStamp()) return "";
+  const scope = accountScope();
+  const resource = localMediaResourceKey(url, getApiBaseUrl());
+  if (scope.length == 0 || resource.length == 0 || !supportedMediaVariant(variant)) return "";
+  const key = `${scope}\n${resource}${variant.length > 0 ? "\n" + variant : ""}`;
+  const stamp = getImSessionStamp();
+  const version = invalidationVersions.get(key) ?? 0;
+  loadIndex();
+  if (!indexAvailable) return "";
+  const entry = reusableMediaEntry(key, resource);
+  if (entry == null) return "";
+  if (await fileSize(entry.path) <= 0) { unavailablePaths.add(entry.path); return ""; }
+  unavailablePaths.delete(entry.path);
+  if (scope != accountScope() || stamp != getImSessionStamp() || (invalidationVersions.get(key) ?? 0) != version) return "";
+  const oldLength = entry.conversations.length + entry.uses.length;
+  index.addReference(entry, conversation, kind);
+  if (oldLength != entry.conversations.length + entry.uses.length) saveIndex(kind == "avatar");
+  // #ifdef APP-ANDROID || APP-IOS
+  // 升级首启若本地没有可确认的身份，首次异步命中时补建，避免以后的冷启动继续等接口。
+  if (kind == "avatar" && avatarPathsScope != scope) saveAvatarPaths(avatarFileNames(index.entries, scope), scope);
+  // #endif
+  hits++; scheduleReport();
+  return entry.path;
+  // #endif
+  // #ifndef APP
+  return "";
+  // #endif
+}
+
+/**
+ * Resolve one media file, sharing only completed local copies and in-flight work for this account.
+ * On file-system failure the original loader result remains usable.
+ */
+export async function resolveLocalMediaFile(url: string, kind: string, conversation: string,
+  fetchFile: () => Promise<string>, variant: string = ""): Promise<string> {
+  // #ifdef APP
+  const startStamp = getImSessionStamp();
+  if (accountScope().length == 0 && localMediaResourceKey(url, getApiBaseUrl()).length > 0) await ensureMediaCacheIdentity();
+  if (startStamp != getImSessionStamp()) return "";
+  const scope = accountScope();
+  const resource = localMediaResourceKey(url, getApiBaseUrl());
+  if (scope.length == 0 || resource.length == 0 || !supportedMediaVariant(variant)) return await fetchFile();
+  const key = `${scope}\n${resource}${variant.length > 0 ? "\n" + variant : ""}`;
+  const stamp = getImSessionStamp();
+  const version = invalidationVersions.get(key) ?? 0;
+  loadIndex();
+  if (!indexAvailable) return await fetchFile();
+  const cached = await lookupLocalMediaFile(url, kind, conversation, variant);
+  if ((invalidationVersions.get(key) ?? 0) != version) return "";
+  if (cached.length > 0) return cached;
+  if (scope != accountScope() || stamp != getImSessionStamp()) return "";
+  if (!indexWritable) return await fetchFile();
+  const entry = index.find(key);
+  misses++; scheduleReport();
+  // Token/epoch changes, including re-login as the same user, must not share old in-flight work.
+  const pendingKey = `${stamp}|${version}|${key}`;
+  const existing = pending.get(pendingKey);
+  if (existing != null) {
+    const result = await existing;
+    if (scope == accountScope() && stamp == getImSessionStamp() && (invalidationVersions.get(key) ?? 0) == version) {
+      const shared = index.find(key);
+      if (shared != null && shared.path == result) {
+        const oldLength = shared.conversations.length + shared.uses.length;
+        index.addReference(shared, conversation, kind);
+        if (oldLength != shared.conversations.length + shared.uses.length) saveIndex(kind == "avatar");
+      }
+    }
+    return (invalidationVersions.get(key) ?? 0) == version ? result : "";
+  }
+  const task = (async (): Promise<string> => {
+    const source = await fetchFile();
+    if (scope != accountScope() || stamp != getImSessionStamp() || (invalidationVersions.get(key) ?? 0) != version) return "";
+    if (source.length == 0 || source.startsWith("http:") || source.startsWith("https:") || source.startsWith("blob:")) return source;
+    const size = await fileSize(source);
+    if (scope != accountScope() || stamp != getImSessionStamp() || (invalidationVersions.get(key) ?? 0) != version) return "";
+    if (size <= 0) return source;
+    const extension = variant == "chat-thumb-v1-448" ? safeExtension(source) : (variant == "video-cover-v1" || variant == "video-cover-v2") ? "jpg" : (variant.startsWith("video-block-v1-") ? "blk" : safeExtension(resource));
+    let name = `${OWNED_PREFIX}${Date.now()}-${serial++}.${extension}`;
+    while (occupiedNames.has(name)) name = `${OWNED_PREFIX}${Date.now()}-${serial++}.${extension}`;
+    occupiedNames.add(name);
+    const path = `${cacheDirectory()}/${name}`;
+    if (!await copyIntoCache(source, path)) {
+      // A failed copy may have left a partial file; stop writes until startup reconciliation.
+      indexAvailable = false;
+      return source;
+    }
+    if (scope != accountScope() || stamp != getImSessionStamp() || (invalidationVersions.get(key) ?? 0) != version) {
+      try { uni.getFileSystemManager().unlinkSync(path); } catch (_e) { indexAvailable = false; }
+      return "";
+    }
+    // Keep old paths valid for currently mounted nodes until restart reconciliation.
+    if (entry != null) entry.key = "";
+    const next = new LocalMediaEntry();
+    // #ifdef APP-ANDROID
+    if (source.indexOf("/nuwax-thumb-") >= 0) next.thumbnailSource = "isolated";
+    // #endif
+    next.key = key; next.path = path; next.kind = kind; next.bytes = size; next.storedAt = Date.now();
+    if (entry != null) next.conversations = entry.conversations.slice();
+    if (entry != null) next.uses = entry.uses.slice();
+    index.addReference(next, conversation, kind);
+    if (kind == "avatar") pendingAvatarPaths.add(path);
+    index.entries.push(next);
+    let committed = false;
+    if (kind == "avatar") committed = await commitIndexSoon((): void => {
+      if (scope == accountScope() && stamp == getImSessionStamp() && (invalidationVersions.get(key) ?? 0) == version) return;
+      const position = index.entries.indexOf(next);
+      if (position >= 0 && next.key == key) {
+        index.entries.splice(position, 1);
+        if (entry != null && index.entries.includes(entry) && entry.key.length == 0) entry.key = key;
+      }
+    });
+    else committed = saveIndex(entry != null);
+    if (kind == "avatar") pendingAvatarPaths.delete(path);
+    if (!committed) {
+      const position = index.entries.indexOf(next);
+      if (position >= 0) index.entries.splice(position, 1);
+      if (entry != null && index.entries.includes(entry)) entry.key = key;
+      // Do not keep writing after a failed index commit, even if cleanup succeeds.
+      indexAvailable = false;
+      // Commit outcome is ambiguous: retain the file for restart reconciliation.
+      return source;
+    }
+    if (scope != accountScope() || stamp != getImSessionStamp() || (invalidationVersions.get(key) ?? 0) != version) return "";
+    writes++; bytesWritten += size; scheduleReport();
+    return path;
+  })();
+  pending.set(pendingKey, task);
+  try { return await task; } finally { pending.delete(pendingKey); }
+  // #endif
+  // #ifndef APP
+  return await fetchFile();
+  // #endif
+}

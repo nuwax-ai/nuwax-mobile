@@ -11,6 +11,7 @@ const LONG_FRAME_MS = 34;
 type RequestFrame = (callback: (timestamp: number) => void) => number;
 type CancelFrame = (id: number) => void;
 type DiagnosticFrameScheduler = { request: RequestFrame; cancel: CancelFrame };
+type FlushObserver = (preparedAt: number, completedAt: number, foregroundRevision: number, listInstance: string, stage: string) => void;
 let frameScheduler: DiagnosticFrameScheduler | null = null;
 const processStartedAt = Date.now();
 let listInstanceSequence = 0;
@@ -21,10 +22,13 @@ export function configureDiagnosticFrameScheduler(request: RequestFrame, cancel:
 }
 
 type ListDiagnosticPerformance = {
+  listInstance: string;
+  setStage: (stage: string) => void;
   start: () => void;
   startData: () => number;
   dataReady: (source: string, rows: number) => void;
   timedDataReady: (source: string, rows: number, startedAt: number, receivedAt: number, renderedRows: number) => void;
+  observeWindowFlush: (preparedAt: number) => void;
   scroll: (time: number) => void;
   stopScroll: () => void;
   dispose: () => void;
@@ -67,12 +71,14 @@ export function finishDiagnosticTabResponse(
   });
 }
 
-export function createListDiagnosticPerformance(route: string): ListDiagnosticPerformance {
+export function createListDiagnosticPerformance(route: string, onFlush: FlushObserver | null = null): ListDiagnosticPerformance {
   const listInstance = `${processStartedAt}-${++listInstanceSequence}`;
   let openedAt = 0;
   let openingRevision = 0;
+  let stage = "";
   let cacheLogged = false;
   let networkLogged = false;
+  let windowFlushPending = false;
   let frameId = 0;
   let nextSampleAt = 0;
   let firstScrollAt = 0;
@@ -86,7 +92,7 @@ export function createListDiagnosticPerformance(route: string): ListDiagnosticPe
   let longIntervals = 0;
 
   function start(): void {
-    openedAt = canSample() ? Date.now() : 0;
+    openedAt = onFlush != null || canSample() ? Date.now() : 0;
     openingRevision++;
     cacheLogged = false;
     networkLogged = false;
@@ -97,7 +103,7 @@ export function createListDiagnosticPerformance(route: string): ListDiagnosticPe
   }
 
   function timedDataReady(source: string, rows: number, dataStartedAt: number, receivedAt: number, renderedRows: number): void {
-    if (openedAt == 0 || !canSample()) return;
+    if (openedAt == 0 || isAppInBackground() || (onFlush == null && !canSample())) return;
     const cached = source == "cache";
     if (cached ? cacheLogged : networkLogged) return;
     if (cached) cacheLogged = true;
@@ -106,16 +112,36 @@ export function createListDiagnosticPerformance(route: string): ListDiagnosticPe
     const revision = openingRevision;
     const foreground = appForegroundRevision.value;
     const preparedAt = Date.now();
+    const commitStage = stage;
     const sourceMs = dataStartedAt > 0 ? Math.max(0, receivedAt - dataStartedAt) : 0;
     const prepareMs = receivedAt > 0 ? Math.max(0, preparedAt - receivedAt) : 0;
     nextTick((): void => {
-      if (openedAt == 0 || revision != openingRevision || foreground != appForegroundRevision.value || !canSample()) return;
+      if (openedAt == 0 || revision != openingRevision || foreground != appForegroundRevision.value || isAppInBackground()) return;
       const now = Date.now();
       const duration = now - startedAt;
-      if (duration < 0) return;
+      if (duration < 0 || now < preparedAt) return;
+      if (onFlush != null) onFlush(preparedAt, now, foreground, listInstance, commitStage);
+      if (!canSample()) return;
+      const stageField = commitStage.length == 0 ? "" : ` stage=${commitStage}`;
       recordDiagnosticMeasurements("list_initial_data", route,
         `source=${source} rows=${rows} ui_commit_ms=${duration} list_instance=${listInstance} rendered_rows=${renderedRows}` +
-        ` source_ms=${sourceMs} prepare_ms=${prepareMs} flush_ms=${Math.max(0, now - preparedAt)}`);
+        ` source_ms=${sourceMs} prepare_ms=${prepareMs} flush_ms=${Math.max(0, now - preparedAt)} foreground=${foreground}${stageField}`);
+    });
+  }
+
+  /** Observe one actual window update per Vue flush, even when local logging is disabled. */
+  function observeWindowFlush(preparedAt: number): void {
+    if (preparedAt <= 0 || openedAt == 0 || onFlush == null || windowFlushPending || isAppInBackground()) return;
+    const revision = openingRevision;
+    const foreground = appForegroundRevision.value;
+    const commitStage = stage;
+    windowFlushPending = true;
+    nextTick((): void => {
+      windowFlushPending = false;
+      if (openedAt == 0 || revision != openingRevision || foreground != appForegroundRevision.value ||
+          commitStage != stage || isAppInBackground()) return;
+      const completedAt = Date.now();
+      if (completedAt >= preparedAt) onFlush(preparedAt, completedAt, foreground, listInstance, commitStage);
     });
   }
 
@@ -200,12 +226,15 @@ export function createListDiagnosticPerformance(route: string): ListDiagnosticPe
   }
 
   return {
+    listInstance,
+    setStage: (value: string): void => { stage = value; },
     start: (): void => { start(); },
     startData: (): number => startData(),
     dataReady: (source: string, rows: number): void => { timedDataReady(source, rows, 0, 0, rows); },
     timedDataReady: (source: string, rows: number, startedAt: number, receivedAt: number, renderedRows: number): void => {
       timedDataReady(source, rows, startedAt, receivedAt, renderedRows);
     },
+    observeWindowFlush: (preparedAt: number): void => { observeWindowFlush(preparedAt); },
     scroll: (time: number): void => { scroll(time); },
     stopScroll: (): void => { stopScroll(); },
     dispose: (): void => { dispose(); },

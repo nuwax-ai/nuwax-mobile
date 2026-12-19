@@ -1,25 +1,31 @@
-import { readFileSync } from "node:fs";
-import { transformSync } from "esbuild";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { loadUtsClass } from "./runtimeHarness";
 
 beforeEach(() => vi.useFakeTimers());
 afterEach(() => vi.useRealTimers());
 function readFixture() {
-  const source = readFileSync("pages/message/chat.uvue", "utf8");
-  const code = transformSync(source.slice(source.indexOf("  let readReportTimer"), source.indexOf("  /** 距底余量")), { loader: "ts" }).code;
-  let active = true; let current = true;
-  const report = vi.fn(async (_conv: string, _seq: number) => ({ code: "ok" }));
+  let active = true;
+  let sameSession = true;
+  const report = vi.fn(async (_conv: string, seq: number) => ({ code: "ok", seq }));
   const badge = vi.fn();
-  const f = new Function("isChatActive", "isChatCurrent", "apiImReadReport", "refreshImUnreadBadge", `
-    let reportedReadSeq = 0;
-    const convId = { value: 'a' };
-    const apiResCode = r => r.code;
-    const SUCCESS_CODE = 'ok';
-    ${code}
-    return { reportReadIfNeeded, confirmed: () => reportedReadSeq };
-  `)(() => active, () => current, report, badge);
-  return { ...f, report, badge, hide: () => active = false, show: () => active = true, dispose: () => { active = false; current = false; } };
+  const Reporter = loadUtsClass("pages/message/components/chat-view-model/read-reporter.uts", "ChatReadReporter", {
+    SUCCESS_CODE: "ok",
+    apiImReadReport: report,
+    apiResCode: (result: { code: string }) => result.code,
+    confirmedConvReadSeq: (result: { seq?: number }, requested: number) => result.seq ?? requested,
+    noteConvReadFromReadReport: vi.fn(),
+    noteConvViewedLocally: vi.fn(),
+    refreshImUnreadBadge: badge,
+  });
+  const reporter = new Reporter(() => "a", () => active, () => sameSession);
+  return {
+    reportReadIfNeeded: (seq: number) => reporter.reportReadIfNeeded(seq),
+    leave: () => { active = false; reporter.clearTimer(); return reporter.flushReadReportOnLeave(); },
+    report, badge,
+    hide: () => { active = false; },
+    show: () => { active = true; },
+    switchAccount: () => { active = false; sameSession = false; },
+  };
 }
 
 describe("IM read lifecycle", () => {
@@ -35,30 +41,54 @@ describe("IM read lifecycle", () => {
     await vi.advanceTimersByTimeAsync(150);
     expect(f.report.mock.calls).toEqual([["a", 100], ["a", 200]]);
   });
-  it("retries the same watermark after failure and ignores an unloaded response", async () => {
+  it("retries the same watermark after failure and ignores a response from the previous account", async () => {
     const f = readFixture();
     f.report.mockRejectedValueOnce(new Error("offline"));
     f.reportReadIfNeeded(100); await vi.advanceTimersByTimeAsync(150);
-    expect(f.confirmed()).toBe(0);
+    expect(f.badge).not.toHaveBeenCalled();
     let finish: (v: any) => void = () => {};
     f.report.mockImplementationOnce(() => new Promise(resolve => finish = resolve));
     f.reportReadIfNeeded(100); await vi.advanceTimersByTimeAsync(150);
-    f.dispose(); finish({ code: "ok" }); await vi.advanceTimersByTimeAsync(1);
+    f.switchAccount(); finish({ code: "ok" }); await vi.advanceTimersByTimeAsync(1);
     expect(f.report).toHaveBeenCalledTimes(2);
-    expect(f.confirmed()).toBe(0); expect(f.badge).not.toHaveBeenCalled();
+    expect(f.badge).not.toHaveBeenCalled();
   });
-  it("serializes in-flight watermarks without losing the newest value", async () => {
-    const f = readFixture(); let finish: (v: any) => void = () => {};
-    f.report.mockImplementationOnce(() => new Promise(resolve => finish = resolve));
-    f.reportReadIfNeeded(10); await vi.advanceTimersByTimeAsync(150);
-    f.reportReadIfNeeded(20); f.reportReadIfNeeded(30);
-    expect(f.report).toHaveBeenCalledTimes(1);
-    finish({ code: "ok" }); await vi.advanceTimersByTimeAsync(1);
-    expect(f.report.mock.calls).toEqual([["a", 10], ["a", 30]]);
+  it("flushes a pending watermark when leaving the same account", async () => {
+    const f = readFixture();
+    f.reportReadIfNeeded(30);
+    await f.leave();
+    await vi.advanceTimersByTimeAsync(150);
+    expect(f.report.mock.calls).toEqual([["a", 30]]);
+    expect(f.badge).toHaveBeenCalledOnce();
   });
 });
 
 describe("IM cache account boundaries", () => {
+  it("invalidates the deleted conversation window and tracks deletion per conversation", () => {
+    let stamp = "a";
+    const api = loadUtsClass("utils/im/imChatCache.uts", "({getCachedChatRecords, setCachedChatRecords, removeCachedChatRecord, chatDeleteVersion})", { getImSessionStamp: () => stamp });
+    api.setCachedChatRecords("group", [{ msgId: "1" }, { msgId: "2" }]);
+    api.setCachedChatRecords("other", [{ msgId: "1" }]);
+    api.removeCachedChatRecord("group", "1");
+    expect(api.getCachedChatRecords("group")).toBeNull();
+    expect(api.getCachedChatRecords("other")).toEqual([{ msgId: "1" }]);
+    expect(api.chatDeleteVersion("group")).toBe(1);
+    expect(api.chatDeleteVersion("other")).toBe(0);
+    api.removeCachedChatRecord("group", "2");
+    expect(api.getCachedChatRecords("group")).toBeNull();
+    stamp = "b";
+    expect(api.chatDeleteVersion("group")).toBe(0);
+  });
+  it("stores pagination metadata and removes it with empty or evicted windows", () => {
+    const api = loadUtsClass("utils/im/imChatCache.uts", "({getCachedChatRecords, setCachedChatRecords, getCachedChatHasMore})", { getImSessionStamp: () => "a" });
+    api.setCachedChatRecords("group", [{ msgId: "1" }], true);
+    expect(api.getCachedChatHasMore("group")).toBe(true);
+    api.setCachedChatRecords("group", [{ msgId: "1" }], false);
+    expect(api.getCachedChatHasMore("group")).toBe(false);
+    api.setCachedChatRecords("group", [], false);
+    expect(api.getCachedChatRecords("group")).toBeNull();
+    expect(api.getCachedChatHasMore("group")).toBeNull();
+  });
   it("limits message windows and discards old-account data", () => {
     let stamp = "a";
     const api = loadUtsClass("utils/im/imChatCache.uts", "({getCachedChatRecords, setCachedChatRecords, getCachedChatScroll, setCachedChatScroll})", { getImSessionStamp: () => stamp });

@@ -1,0 +1,973 @@
+<template>
+  <view class="team-page">
+    <custom-nav-bar
+      :title="t('Mobile.Message.myTeams')"
+      backgroundColor="#FFFFFF"
+      hasSafetyZone
+      :showBack="true"
+      :centerTitle="true"
+    >
+    </custom-nav-bar>
+
+    <!-- 搜索：接口只回团队名称/描述，不提供成员搜索；置于页面背景上 -->
+    <view class="team-search">
+      <view class="team-search__box">
+        <svg-icon name="icon-Search" size="16" unit="px" color="#9999a3" />
+        <input
+          class="team-search__input"
+          v-model="query"
+          :placeholder="t('Mobile.Message.teamSearchPlaceholder')"
+          placeholder-style="color:#b0aebc"
+        />
+        <view v-if="query.length > 0" class="team-search__clear" @click="clearQuery">
+          <svg-icon name="icon-X" size="12" unit="px" color="#9999a3" />
+        </view>
+      </view>
+    </view>
+
+    <!-- 列表容器：中间内容区独立白底，页面其余部分透出背景色 -->
+    <view class="team-container">
+      <!-- 团队范围：全部 / 我创建的（Owner）/ 我加入的（其余角色）；数字为接口返回总量 -->
+      <view class="team-tabs">
+        <view
+          v-for="(tab, index) in teamTabs"
+          :key="tab.key"
+          class="team-tab"
+          @click="handleTabClick(tab.key)"
+        >
+          <view class="team-tab__main">
+            <text :class="tab.key == activeTab ? 'team-tab__label team-tab__label--on' : 'team-tab__label'">{{ tab.label }}</text>
+            <view :class="tab.key == activeTab ? 'team-tab__count team-tab__count--on' : 'team-tab__count'">
+              <text :class="tab.key == activeTab ? 'team-tab__count-text team-tab__count-text--on' : 'team-tab__count-text'">{{ tab.count }}</text>
+            </view>
+          </view>
+        </view>
+        <!-- 滑动指示条：单节点挂在行底部，translateX 过渡滑动（220ms，与
+             todo 页 tab 动画节奏一致）；位置由 measureTabs 实测写回，
+             替代原先各 Tab 指示条的 v-if 显隐切换 -->
+        <view v-if="tabIndicatorReady" class="team-tab__indicator" :style="tabIndicatorStyle" />
+      </view>
+      <view v-if="loading" class="team-state">
+        <text class="team-state__text">{{ t("Mobile.Page.loadingMore") }}</text>
+      </view>
+      <view v-else-if="loadFailed" class="team-state" @click="loadTeams">
+        <text class="team-state__text">{{ t("Mobile.Message.loadFailed") }}</text>
+      </view>
+      <!-- 左右横滑切 tab（directional-pager：禁 swiper 原生手势、由 tracker 判向，
+           避免和列表纵向滚动抢手势）；三页共用同一份接口数据，本地过滤不发请求 -->
+      <directional-pager
+        v-else
+        :current="activePagerIndex"
+        :count="teamTabs.length"
+        @change="handlePagerChange"
+      >
+        <swiper-item v-for="(tab, tabIndex) in teamTabs" :key="tab.key">
+          <!-- 空态放在滚动区外，直接撑满 swiper-item 后垂直居中（滚动区内 100% 高度不可靠） -->
+          <view v-if="tab.rows.length == 0" class="team-state team-state--fill">
+            <text class="team-state__text">{{ t("Mobile.Message.teamEmpty") }}</text>
+          </view>
+          <scroll-view v-else class="team-scroll" direction="vertical" :show-scrollbar="false">
+            <view class="team-list">
+              <view
+                v-for="(team, index) in tab.rows"
+                :key="team.spaceId"
+                :class="team.memberCount > 0 ? 'team-row' : 'team-row team-row--single'"
+                hover-class="team-row--active"
+                @click="handleTeamClick(team)"
+              >
+                <!-- 行分隔线（智联录同款）：从文字起始处内缩，第一行不画 -->
+                <view v-if="index > 0" class="team-row__divider" />
+                <view class="team-row__content">
+                  <!-- 头像渲染（同智联录群组行）：兜底层在真图 @load 前一直垫底，
+                       加载失败时直接露出兜底渐变/取字，不会出现 Android 上「失败后一片空白」 -->
+                  <view class="team-row__avatar-wrap">
+                    <view
+                      v-if="team.iconLoaded != true || team.iconFailed == true"
+                      :class="team.fallbackMerged ? 'team-row__avatar team-row__avatar--solid' : 'team-row__avatar'"
+                      :style="{ backgroundImage: team.fallbackMerged ? 'none' : avatarGradient(team.name) }"
+                    >
+                      <image
+                        v-if="team.fallbackMerged"
+                        class="team-row__avatar-glyph"
+                        :src="avatarDefaultGroup"
+                        mode="aspectFit"
+                      />
+                      <view v-else class="team-row__avatar-fallback">
+                        <text :class="team.fallbackLine2.length > 0 ? 'team-row__avatar-fallback-text team-row__avatar-fallback-text--sm' : 'team-row__avatar-fallback-text'">{{ team.fallbackLine1 }}</text>
+                        <text v-if="team.fallbackLine2.length > 0" class="team-row__avatar-fallback-text team-row__avatar-fallback-text--sm">{{ team.fallbackLine2 }}</text>
+                      </view>
+                    </view>
+                    <view
+                      v-if="team.iconDisplay.length > 0 && team.iconFailed != true"
+                      class="team-row__avatar-clip"
+                    >
+                      <image
+                        class="team-row__avatar team-row__avatar--img"
+                        :src="team.iconDisplay"
+                        mode="aspectFill"
+                        :fade-show="false"
+                        @load="handleIconLoaded(team)"
+                        @error="handleIconError(team)"
+                      />
+                    </view>
+                  </view>
+                  <view class="team-row__body">
+                    <text class="team-row__name text-ellipsis">{{ teamDisplayName(team) }}</text>
+                    <text
+                      v-if="teamMetaLine(team).length > 0"
+                      class="team-row__meta text-ellipsis"
+                    >{{ teamMetaLine(team) }}</text>
+                  </view>
+                  <!-- 角色徽章行内垂直居中（对齐参考稿：徽章在整行中部，紧邻箭头） -->
+                  <view v-if="showRoleBadge(team)" :class="spaceRoleTagClass(team)">
+                    <text :class="spaceRoleTextClass(team)">{{ spaceRoleText(team) }}</text>
+                  </view>
+                  <view class="team-row__arrow">
+                    <text class="team-row__arrow-text">›</text>
+                  </view>
+                </view>
+              </view>
+            </view>
+          </scroll-view>
+        </swiper-item>
+      </directional-pager>
+    </view>
+
+  </view>
+</template>
+
+<script setup lang="uts">
+  import { computed, getCurrentInstance, onMounted, ref } from "vue";
+  import { onLoad, onShow, onUnload } from "@dcloudio/uni-app";
+  import DirectionalPager from "@/components/directional-pager/directional-pager.uvue";
+  import { SUCCESS_CODE } from "@/constants/codes.constants";
+  import { apiImSpaceEnter, apiImSpaces } from "@/servers/im";
+  import { apiResCode, apiResData } from "@/utils/apiResponse";
+  import { readNumber, readString } from "@/utils/imChatAttachments";
+  import { imAvatarDisplayUrl, resolveImAvatarDisplay } from "@/utils/imAvatarDisplay";
+  import { createConversationNavigation } from "@/utils/im/conversationNavigation";
+  import { emptyI18nParams, t as translateFn, toI18nParams } from "@/utils/i18n";
+  import avatarDefaultGroup from "@/static/images/avatar-default-group.png";
+  import { ImSpaceRow } from "@/pages/message/components/im-row-models.uts";
+  import {
+    assignSpaceFallbacks,
+    avatarGradient as avatarGradientOf,
+    spaceRoleTagClass as spaceRoleTagClassOf,
+    spaceRoleText as spaceRoleTextOf,
+    spaceRoleTextClass as spaceRoleTextClassOf,
+  } from "@/pages/message/components/im-row-helpers.uts";
+
+  import { setCurrentPageNavigationBarTitle } from "@/utils/system";
+  const t = (key: string): string => translateFn(key, emptyI18nParams(), "");
+
+  /** 团队范围 tab 行。 */
+  class TeamTabItem {
+    key: string = "";
+    label: string = "";
+    count: number = 0;
+    /** 该 tab 在当前搜索词下的列表（三页共用接口数据，本地过滤）。 */
+    rows: ImSpaceRow[] = [];
+  }
+
+  const teams = ref<ImSpaceRow[]>([]);
+  const loading = ref<boolean>(false);
+  const loadFailed = ref<boolean>(false);
+  const query = ref<string>("");
+  /** 当前团队范围：all / created / joined。 */
+  const activeTab = ref<string>("all");
+
+  let pageDisposed = false;
+
+  /** 与群组列表一致：一次只放行一个进会话请求，防连点重复跳转。 */
+  const conversationNavigation = createConversationNavigation(
+    "/subpackages/pages/team-list/team-list",
+    (): boolean => !pageDisposed,
+  );
+
+  // App-Android 不追踪 ref 数组内实例属性的原地变更（ba6a72f18 消息列表同款平台缺陷）：
+  // @load/@error/异步换链写回后 v-for 行不重渲，头像会停在空白/失败图渲染上——
+  // 写回去抖合并一次整表重建赋值强制重渲（key 稳定，iOS/H5 无副作用）。
+  let rowsRefreshTimer = 0;
+
+  function scheduleRowsRefresh(): void {
+    if (rowsRefreshTimer != 0) {
+      return;
+    }
+    rowsRefreshTimer = setTimeout((): void => {
+      rowsRefreshTimer = 0;
+      if (pageDisposed) {
+        return;
+      }
+      const live = teams.value;
+      const copy: ImSpaceRow[] = [] as ImSpaceRow[];
+      for (let i = 0; i < live.length; i++) {
+        copy.push(live[i]);
+      }
+      teams.value = copy;
+    }, 30);
+  }
+
+  function teamDisplayName(team: ImSpaceRow): string {
+    return team.name.length > 0 ? team.name : t("Mobile.Message.unnamedTeam");
+  }
+
+  /** 副标题只保留成员数；团队描述不在列表展示（后端未返回 memberCount 时整行副标题隐藏）。 */
+  function teamMetaLine(team: ImSpaceRow): string {
+    let out = "";
+    if (team.memberCount > 0) {
+      const params = new Map<string, string | number>();
+      params.set("count", team.memberCount);
+      out = translateFn("Mobile.Message.teamMemberCount", toI18nParams(params), `${team.memberCount}`);
+    }
+    return out;
+  }
+
+  /** 角色徽章只给创建者/管理员（成员不打扰，参考稿普通团队行无徽章）。 */
+  function showRoleBadge(team: ImSpaceRow): boolean {
+    return team.currentUserRole == "Owner" || team.currentUserRole == "Admin";
+  }
+
+  /** 当前 tab 对应的 swiper 页索引。 */
+  const activePagerIndex = computed((): number => {
+    const tab = activeTab.value;
+    if (tab == "created") {
+      return 1;
+    }
+    if (tab == "joined") {
+      return 2;
+    }
+    return 0;
+  });
+
+  const pageInstance = getCurrentInstance();
+
+  // ===== 底部滑动指示条（同 todo 页 todo__tab-indicator 模式）=====
+  /** 指示条定宽（px），与 .team-tab__indicator 的 width 同值。 */
+  const TAB_INDICATOR_WIDTH = 24;
+
+  /** 首测完成前不渲染（v-if），避免从 0 位置飞入。 */
+  const tabIndicatorReady = ref<boolean>(false);
+  const tabIndicatorLeft = ref<number>(0);
+  const tabIndicatorStyle = computed((): UTSJSONObject => {
+    const style = new UTSJSONObject();
+    style["transform"] = `translateX(${tabIndicatorLeft.value}px)`;
+    return style;
+  });
+
+  /** 每个 Tab 相对行起点的 left / 宽（px）。非响应式：measureTabs 写，updateTabIndicator 读。 */
+  let tabMetricsLeft: number[] = [];
+  let tabMetricsWidth: number[] = [];
+
+  /**
+   * 把选中 Tab 的实测位置写进指示条（24px 定宽居中挂在其下）。
+   * 指示条与 pager 的 swiper（220ms，与 todo 页节奏一致）同帧开始滑动。
+   * （UTS 编译 Kotlin 无函数提升，函数间引用须单向：本函数只读已声明的
+   *   状态，测量函数在后面引用它；首测补量由调用方在 metrics 为空时触发。）
+   */
+  function updateTabIndicator(): void {
+    const index = activePagerIndex.value;
+    if (index < 0 || index >= tabMetricsLeft.length) {
+      return;
+    }
+    tabIndicatorLeft.value = tabMetricsLeft[index] + (tabMetricsWidth[index] - TAB_INDICATOR_WIDTH) / 2;
+    tabIndicatorReady.value = true;
+  }
+
+  /**
+   * 实测各 Tab 相对行起点的位置，作为指示条滑动定位的数据源。
+   * 节点未布局完时重试；Tab 为 flex:1 等宽，量一次即可长期使用。
+   */
+  function measureTabs(attempt: number): void {
+    if (pageInstance == null || pageInstance.proxy == null) {
+      return;
+    }
+    uni.createSelectorQuery()
+      .in(pageInstance.proxy)
+      .selectAll(".team-tab")
+      .boundingClientRect()
+      // 行的 rect 与 Tab 同一坐标系（视口），相减即得 Tab 在行内的位置
+      .select(".team-tabs")
+      .boundingClientRect()
+      .exec((results: Array<any>) => {
+        const ready = results.length >= 2 && Array.isArray(results[0]) && results[1] != null;
+        if (ready != true) {
+          if (attempt < 3) {
+            setTimeout((): void => {
+              measureTabs(attempt + 1);
+            }, 120);
+          }
+          return;
+        }
+        const tabRects = results[0] as NodeInfo[];
+        const rowRect = results[1] as NodeInfo;
+        if (tabRects.length == 0) {
+          if (attempt < 3) {
+            setTimeout((): void => {
+              measureTabs(attempt + 1);
+            }, 120);
+          }
+          return;
+        }
+        const rowLeft = rowRect.left != null ? parseFloat(`${rowRect.left}`) : 0;
+        const lefts: number[] = [];
+        const widths: number[] = [];
+        for (let i = 0; i < tabRects.length; i++) {
+          const w = tabRects[i].width != null ? parseFloat(`${tabRects[i].width}`) : 0;
+          const l = tabRects[i].left != null ? parseFloat(`${tabRects[i].left}`) : 0;
+          widths.push(w);
+          lefts.push(l - rowLeft);
+        }
+        tabMetricsLeft = lefts;
+        tabMetricsWidth = widths;
+        updateTabIndicator();
+      });
+  }
+
+  function scheduleMeasureTabs(): void {
+    setTimeout((): void => {
+      measureTabs(0);
+    }, 120);
+  }
+
+  /** 某个 tab + 当前搜索词下的团队列表：三页共用接口数据，本地过滤不发请求。 */
+  function teamsForTab(key: string): ImSpaceRow[] {
+    const q = query.value.trim().toLowerCase();
+    const list = teams.value;
+    const out: ImSpaceRow[] = [] as ImSpaceRow[];
+    for (let i = 0; i < list.length; i++) {
+      const team = list[i];
+      if (key == "created" && team.currentUserRole != "Owner") {
+        continue;
+      }
+      if (key == "joined" && team.currentUserRole == "Owner") {
+        continue;
+      }
+      if (q.length > 0 && teamDisplayName(team).toLowerCase().indexOf(q) < 0) {
+        continue;
+      }
+      out.push(team);
+    }
+    return out;
+  }
+
+  /** 左右横滑切页：索引映射回 tab，指示条随 activeTab 同帧开始滑动。 */
+  function handlePagerChange(index: number): void {
+    if (index == 0) {
+      activeTab.value = "all";
+    } else if (index == 1) {
+      activeTab.value = "created";
+    } else if (index == 2) {
+      activeTab.value = "joined";
+    }
+    updateTabIndicator();
+    // 首测未完成（onMounted 的测量还没量到）时借这次交互补量，否则指示条不出现
+    if (tabMetricsLeft.length == 0) {
+      scheduleMeasureTabs();
+    }
+  }
+
+  /** 点 Tab 切范围：pager 与指示条同帧开始滑动。 */
+  function handleTabClick(key: string): void {
+    if (activeTab.value == key) {
+      return;
+    }
+    activeTab.value = key;
+    updateTabIndicator();
+    // 同 handlePagerChange：首测未完成时补量
+    if (tabMetricsLeft.length == 0) {
+      scheduleMeasureTabs();
+    }
+  }
+
+  /**
+   * 三个范围 tab 及数量：Owner=我创建的，其余（Admin/成员）=我加入的。
+   * 数字取接口返回的全量，不受搜索影响；列表再按当前 tab + 搜索过滤。
+   */
+  const teamTabs = computed((): TeamTabItem[] => {
+    const list = teams.value;
+    let created = 0;
+    for (let i = 0; i < list.length; i++) {
+      if (list[i].currentUserRole == "Owner") {
+        created = created + 1;
+      }
+    }
+    const tabs: TeamTabItem[] = [];
+    const allTab = new TeamTabItem();
+    allTab.key = "all";
+    allTab.label = t("Mobile.Message.teamTabAll");
+    allTab.count = list.length;
+    allTab.rows = teamsForTab("all");
+    tabs.push(allTab);
+    const createdTab = new TeamTabItem();
+    createdTab.key = "created";
+    createdTab.label = t("Mobile.Message.teamTabCreated");
+    createdTab.count = created;
+    createdTab.rows = teamsForTab("created");
+    tabs.push(createdTab);
+    const joinedTab = new TeamTabItem();
+    joinedTab.key = "joined";
+    joinedTab.label = t("Mobile.Message.teamTabJoined");
+    joinedTab.count = list.length - created;
+    joinedTab.rows = teamsForTab("joined");
+    tabs.push(joinedTab);
+    return tabs;
+  });
+
+  // ★uvue 模板不能直接调用导入函数——本地 const 包装
+  const avatarGradient = (name: string): string => avatarGradientOf(name);
+  const spaceRoleTagClass = (space: ImSpaceRow): string => spaceRoleTagClassOf(space);
+  const spaceRoleText = (space: ImSpaceRow): string => spaceRoleTextOf(space);
+  const spaceRoleTextClass = (space: ImSpaceRow): string => spaceRoleTextClassOf(space);
+
+  function readSpaceRow(obj: UTSJSONObject): ImSpaceRow {
+    const row = new ImSpaceRow();
+    row.spaceId = readString(obj, "spaceId");
+    row.name = readString(obj, "name");
+    row.description = readString(obj, "description");
+    row.icon = readString(obj, "icon");
+    row.type = readString(obj, "type");
+    row.currentUserRole = readString(obj, "currentUserRole");
+    row.memberCount = readNumber(obj, "memberCount", 0);
+    return row;
+  }
+
+  /** 团队图标：同步取首帧地址，H5/鸿蒙受保护地址再异步换链。 */
+  function resolveTeamIcons(): void {
+    const rows = teams.value;
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i];
+      if (row.icon.length == 0) {
+        continue;
+      }
+      row.iconDisplay = imAvatarDisplayUrl(row.icon, 96);
+      resolveImAvatarDisplay(row.icon, 96).then((display: string): void => {
+        if (pageDisposed) {
+          return;
+        }
+        if (display.length > 0 && display != row.iconDisplay) {
+          row.iconDisplay = display;
+          row.iconFailed = false;
+          scheduleRowsRefresh();
+        }
+      });
+    }
+  }
+
+  async function loadTeams(): Promise<void> {
+    if (loading.value) {
+      return;
+    }
+    loading.value = true;
+    loadFailed.value = false;
+    try {
+      const res = await apiImSpaces();
+      if (pageDisposed) {
+        return;
+      }
+      loading.value = false;
+      if (apiResCode(res) != SUCCESS_CODE) {
+        loadFailed.value = true;
+        return;
+      }
+      const dataRaw = apiResData<any>(res);
+      const dataObj = dataRaw != null ? (dataRaw as UTSJSONObject) : null;
+      const itemsRaw = dataObj != null ? dataObj["items"] : null;
+      const rows: ImSpaceRow[] = [] as ImSpaceRow[];
+      if (itemsRaw != null) {
+        const items = itemsRaw as UTSJSONObject[];
+        for (let i = 0; i < items.length; i++) {
+          const row = readSpaceRow(items[i]);
+          if (row.spaceId.length > 0) {
+            rows.push(row);
+          }
+        }
+      }
+      teams.value = rows;
+      assignSpaceFallbacks(rows);
+      resolveTeamIcons();
+    } catch (_error) {
+      if (pageDisposed) {
+        return;
+      }
+      loading.value = false;
+      loadFailed.value = true;
+    }
+  }
+
+  function clearQuery(): void {
+    query.value = "";
+  }
+
+  function handleIconLoaded(team: ImSpaceRow): void {
+    team.iconLoaded = true;
+    team.iconFailed = false;
+    scheduleRowsRefresh();
+  }
+
+  function handleIconError(team: ImSpaceRow): void {
+    team.iconFailed = true;
+    scheduleRowsRefresh();
+  }
+
+  /**
+   * 点击团队：直接进团队 IM 会话，交互与「我的群组」点群项一致。
+   * spaceEnter 是幂等 get-or-create，返回会话摘要（convId / convType=4 / name）；
+   * 名称缺失时回落到团队行自身的名称。头像与未读不随跳转携带，由聊天页自行拉取。
+   */
+  async function handleTeamClick(team: ImSpaceRow): Promise<void> {
+    if (team.spaceId.length == 0) {
+      return;
+    }
+    const ticket = conversationNavigation.begin("team");
+    if (ticket == 0) {
+      return;
+    }
+    try {
+      // 失败在页内用 toast 提示，压制请求层的全局错误弹窗
+      const res = await apiImSpaceEnter(team.spaceId, "", true);
+      if (!conversationNavigation.canContinue(ticket)) {
+        return;
+      }
+      const dataRaw = apiResData<any>(res);
+      const dataObj = dataRaw != null ? (dataRaw as UTSJSONObject) : null;
+      const id = dataObj != null ? readString(dataObj, "convId") : "";
+      if (apiResCode(res) != SUCCESS_CODE || id.length == 0) {
+        conversationNavigation.resolveFailed(ticket);
+        uni.showToast({ title: t("Mobile.Message.openChatFailed"), icon: "none" });
+        return;
+      }
+      const convType = dataObj != null ? readNumber(dataObj, "convType", 4) : 4;
+      const summaryName = dataObj != null ? readString(dataObj, "name") : "";
+      const chatName = summaryName.length > 0 ? summaryName : teamDisplayName(team);
+      conversationNavigation.open(
+        ticket,
+        `/pages/message/chat?convId=${id}&convType=${convType}` +
+          `&name=${encodeURIComponent(chatName)}`,
+      );
+    } catch (_error) {
+      if (!conversationNavigation.canContinue(ticket)) {
+        return;
+      }
+      conversationNavigation.resolveFailed(ticket);
+      uni.showToast({ title: t("Mobile.Message.openChatFailed"), icon: "none" });
+    }
+  }
+
+
+  onMounted((): void => {
+    scheduleMeasureTabs();
+  });
+
+  onLoad((_options: any) => {
+    setCurrentPageNavigationBarTitle();
+    loadTeams();
+  });
+
+  onShow(() => {
+    // 从团队聊天页返回：复位进会话请求的在途锁（同时防重复点按/连点）
+    conversationNavigation.cancel();
+  });
+
+  onUnload(() => {
+    pageDisposed = true;
+    conversationNavigation.cancel();
+    if (rowsRefreshTimer != 0) {
+      clearTimeout(rowsRefreshTimer);
+      rowsRefreshTimer = 0;
+    }
+  });
+</script>
+
+<style lang="scss" scoped>
+  /* 整页背景色；列表容器白底浮在其上（参考稿：灰底 + 白色列表） */
+  .team-page {
+    display: flex;
+    flex-direction: column;
+    height: 100%;
+    background-color: $nuwax-page-bg;
+  }
+
+  /* 中间内容区容器：列表白底卡片，左右留出页面背景间距 */
+  .team-container {
+    flex: 1;
+    min-height: 0;
+    margin: 0 12px;
+    border-radius: 12px;
+    overflow: hidden;
+    background-color: #ffffff;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .team-search {
+    /* 搜索框上下与左右间距一致 */
+    padding: 12px;
+    background-color: transparent;
+  }
+
+  .team-search__box {
+    height: 38px;
+    padding: 0 12px;
+    border-radius: 10px;
+    background-color: #ffffff;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .team-search__input {
+    flex: 1;
+    min-width: 0;
+    margin-left: 8px;
+    font-size: 14px;
+    color: #141416;
+  }
+
+  .team-search__clear {
+    width: 24px;
+    height: 24px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  /* 团队范围 tabs：文字 + 数量，底部紫色指示条（与订单状态 tab 同款视觉） */
+  .team-tabs {
+    display: flex;
+    flex-direction: row;
+    align-items: stretch;
+    flex-shrink: 0;
+    /* 滑动指示条的定位基准 */
+    position: relative;
+    border-bottom-width: 1px;
+    border-bottom-style: solid;
+    border-bottom-color: #f2f3f5;
+  }
+
+  .team-tab {
+    flex: 1;
+    height: 46px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    position: relative;
+  }
+
+  .team-tab__main {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .team-tab__label {
+    font-size: 14px;
+    line-height: 20px;
+    color: #666666;
+    /* 选中色淡入淡出（时长与 todo 页 tab 同拍）；字重（600）是离散值无法过渡，随色同拍切换即可 */
+    transition: color 0.22s ease-out;
+  }
+
+  .team-tab__label--on {
+    color: #5147ff;
+    font-weight: 600;
+  }
+
+  .team-tab__count {
+    margin-left: 4px;
+    min-width: 16px;
+    height: 16px;
+    padding: 0 4px;
+    border-radius: 8px;
+    background-color: #f2f3f5;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    box-sizing: border-box;
+    /* 徽标底色随选中态淡入淡出（与 todo 页 tab 同拍） */
+    transition: background-color 0.22s ease-out;
+  }
+
+  .team-tab__count--on {
+    background-color: #eeedfe;
+  }
+
+  .team-tab__count-text {
+    font-size: 11px;
+    line-height: 14px;
+    color: #8a8a93;
+    transition: color 0.22s ease-out;
+  }
+
+  .team-tab__count-text--on {
+    color: #5147ff;
+  }
+
+  /* 滑动指示条：单节点绝对定位于行底部，translateX 过渡滑动。时长 220ms 与
+     todo 页的 tab 动画节奏一致（directional-pager 的 swiper 默认即 220ms），
+     横滑切页与点 Tab 时指示条、列表、文字色三者同拍移动；
+     位置来自 measureTabs 实测，个别端不支持 transform 过渡时退化为瞬移，不影响可用性 */
+  .team-tab__indicator {
+    position: absolute;
+    bottom: 0;
+    left: 0;
+    width: 24px;
+    height: 3px;
+    border-radius: 1.5px;
+    background-color: #5147ff;
+    transition-property: transform;
+    transition-duration: 220ms;
+    transition-timing-function: cubic-bezier(0.22, 0.61, 0.36, 1);
+  }
+
+  /* swiper-item 不是 flex 容器，滚动区用 100% 高度（同 im-msg-read-status 的 rs-list） */
+  .team-scroll {
+    height: 100%;
+  }
+
+  .team-state {
+    flex: 1;
+    min-height: 0;
+    padding: 0 24px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+  }
+
+  /* 空态在 swiper-item 内：不吃 flex，撑满整页高度后垂直居中 */
+  .team-state--fill {
+    flex: none;
+    height: 100%;
+  }
+
+  .team-state__text {
+    font-size: 14px;
+    line-height: 20px;
+    color: #94929c;
+  }
+
+  .team-list {
+    background-color: #ffffff;
+  }
+
+  /* 行外壳纵向：行内容 + 分隔线（分割线绝对定位钉在本行顶边，行定高时不会被内容挤走） */
+  .team-row {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    background-color: #ffffff;
+  }
+
+  /* 只有一行文案的行（无成员数副标题）：定高 50px（40px 头像 + 上下各 5px 内边距）；
+     有副标题的行仍按内容自适应高度。 */
+  .team-row--single {
+    height: 50px;
+    box-sizing: border-box;
+  }
+
+  .team-row--single .team-row__content {
+    padding-top: 5px;
+    padding-bottom: 5px;
+  }
+
+  /* 通栏行内容：图标 + 名称/副标题 + 角色徽章 + 箭头（参考稿列表样式） */
+  .team-row__content {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    padding: 8px 16px;
+  }
+
+  /* 行分隔线与智联录联系人行一致：从文字起始处（16 内边距 + 40 头像 + 12 间距）到右边。
+     定高行内不能再占文档流（会把内容挤出行外），故绝对定位钉在本行顶边。 */
+  /* #ifndef APP-IOS */
+  .team-row__divider {
+    position: absolute;
+    left: 68px;
+    right: 0;
+    top: 0;
+    height: 0.5px;
+    background-color: #f0f0f3;
+  }
+  /* #endif */
+  /* #ifdef APP-IOS */
+  /* iOS 的 0.5px 图层边缘不做抗锯齿，行高带小数时该层被就近取整成 0 物理像素 → 整行线消失。
+     改 1px 高 + 半透明：总墨量仍≈0.5px，几何上恒有 ≥1 物理像素可见。 */
+  .team-row__divider {
+    position: absolute;
+    left: 68px;
+    right: 0;
+    top: 0;
+    height: 1px;
+    background-color: rgba(240, 240, 243, 0.6);
+  }
+  /* #endif */
+
+  .team-row--active {
+    background-color: #f7f7f9;
+  }
+
+  /* 头像族样式与智联录联系人行（contact-list-pane / contact-row-item）保持一致：
+     40px 圆形、渐变两行兜底字、拼名群默认剪影、真图独立裁切层 */
+  .team-row__avatar-wrap {
+    position: relative;
+    width: 40px;
+    height: 40px;
+    margin-right: 12px;
+    flex-shrink: 0;
+  }
+
+  .team-row__avatar {
+    width: 100%;
+    height: 100%;
+    border-radius: 50%;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .team-row__avatar--img {
+    position: absolute;
+    left: 0;
+    top: 0;
+    width: 100%;
+    height: 100%;
+    z-index: 1;
+  }
+
+  .team-row__avatar-clip {
+    position: absolute;
+    left: 0;
+    top: 0;
+    width: 100%;
+    height: 100%;
+    border-radius: 50%;
+    overflow: hidden;
+    z-index: 1;
+  }
+
+  .team-row__avatar--solid {
+    background-color: #337eff;
+  }
+
+  .team-row__avatar-fallback {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+  }
+
+  /* 字号按 PC 比例（36px 圆 14/11 ⇒ 40px 圆 16/12） */
+  .team-row__avatar-fallback-text {
+    font-size: 16px;
+    line-height: 18px;
+    font-weight: 500;
+    color: #ffffff;
+  }
+
+  .team-row__avatar-fallback-text--sm {
+    font-size: 12px;
+    line-height: 14px;
+  }
+
+  .team-row__avatar-glyph {
+    width: 28px;
+    height: 28px;
+  }
+
+  .team-row__body {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .team-row__name {
+    width: 100%;
+    font-size: 14px;
+    line-height: 20px;
+    font-weight: 400;
+    color: #141416;
+  }
+
+  .team-row__meta {
+    margin-top: 5px;
+    font-size: 13px;
+    line-height: 18px;
+    color: #9a99a3;
+  }
+
+  .team-row__arrow {
+    margin-left: 8px;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  /* 与「我的」页面同一套入口箭头：20px 字符 ›、#c0c0c0、细体、行高 1 */
+  .team-row__arrow-text {
+    font-size: 20px;
+    color: #c0c0c0;
+    font-weight: 300;
+    line-height: 1;
+  }
+
+  /* 角色徽章（Owner/Admin/User，同智联录团队行色板） */
+  .contact-tag {
+    margin-left: 8px;
+    padding: 2px 8px;
+    border-radius: 5px;
+    flex-shrink: 0;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .contact-tag__text {
+    font-size: 11px;
+    line-height: 15px;
+  }
+
+  .contact-tag--owner {
+    background-color: #eef0ff;
+  }
+
+  .contact-tag__text--owner {
+    color: #5a67d9;
+  }
+
+  .contact-tag--warn {
+    background-color: #fff3e9;
+  }
+
+  .contact-tag__text--warn {
+    color: #e0942e;
+  }
+
+  .contact-tag--muted {
+    background-color: #f0eff4;
+  }
+
+  .contact-tag__text--muted {
+    color: #94929c;
+  }
+
+</style>
+
+<!-- H5：禁止页面级滚动，仅列表内部滚动 -->
+<style lang="scss">
+  /* #ifdef H5 */
+  page {
+    height: 100%;
+    overflow: hidden;
+  }
+  uni-page-body {
+    height: 100%;
+    overflow: hidden;
+  }
+  /* #endif */
+</style>

@@ -14,7 +14,11 @@
     </view>
 
     <!-- 记录列表：头像 + 发送者/时间 + 内容 -->
-    <scroll-view class="mfd-body" direction="vertical" :show-scrollbar="false">
+    <scroll-view id="mfd-body" class="mfd-body" direction="vertical" :show-scrollbar="false"
+      <!-- #ifdef APP -->
+      @scroll="scheduleVisibleVideoCovers"
+      <!-- #endif -->
+    >
       <view v-for="(it, i) in items" :key="i" class="mfd-row">
         <view class="mfd-row__avatar" :style="{ backgroundImage: avatarGradient(it.senderName) }">
           <!-- 真实头像（快照 senderAvatar；旧快照无此字段 → 渐变字母底兜底）。
@@ -58,24 +62,24 @@
                 @error="handleImageRenderError(img)"
               />
               <view v-else class="mfd-media__img" />
+              <!-- 细浅色描边：绝对定位叠层画线，不参与布局、不改图片尺寸（点击仍冒泡到 cell） -->
+              <view class="mfd-media__outline" />
             </view>
           </view>
-          <!-- 视频附件（kind=video / kind=file 实为视频）：内联原生 <video>（chat.uvue 同款
-               预载策略——onLoad 解析可播地址回填 playUrl ⇒ 常驻播放器首帧即封面，交给系统
-               播放键点播；未预载/失败回落深色占位卡：进度文案 / ▶ 手动重试）。
-               ★playUrl/videoLoadingId/videoLoadPercent 须在模板表达式直读（App-Android
-               方法调用绑定不收集方法体内依赖）；预载挂载后轻触视频任意位置切换播放/暂停
-               （原生中央播放键只覆盖中心小区域）。
-               ★App 三端行内关系统控制条、改用自绘条 <chat-video-bar>（系统条时间文案不可调
-               字号，时长一长就把全屏键挤出去），全屏态反过来开 controls（退出键挂在同一闸门后，
-               见 utils/chatVideoControl.uts）。
-               ★iOS 勿往 <video> 挂子组件（全屏切换子节点销毁闪退 #22070） -->
-          <view v-for="(v, k) in it.videos" :key="'v' + k" class="mfd-video" @click="handleVideoTap(v)">
+          <!-- App 只为可见视频准备图片与时长。点播后控制条与 video 同级，避免 iOS 全屏销毁子节点。 -->
+          <view v-for="(v, k) in it.videos" :key="'v' + k" :id="'mfd-cover-' + v.uid" class="mfd-video" @click="handleVideoTap(v)">
             <video
               v-if="v.playUrl.length > 0"
               :id="'mfdVideoPlayer-' + v.uid"
               class="mfd-video__player"
               :src="v.playUrl"
+              :loop="false"
+              <!-- #ifndef APP-IOS -->
+              :autoplay="videoStartId.length > 0 && videoStartId == v.uid"
+              <!-- #endif -->
+              <!-- #ifdef APP-IOS -->
+              @waiting="handleVideoWaiting(v.uid)"
+              <!-- #endif -->
               <!-- #ifdef APP -->
               :controls="videoFullscreen"
               <!-- #endif -->
@@ -93,7 +97,11 @@
               @fullscreenchange="handleVideoFullscreenChange(v.uid, $event)"
             ></video>
             <view v-else class="mfd-video__poster">
-              <!-- 预载中只显进度；未预载/失败显 ▶ 可点重试（成功即被 <video> 首帧顶替） -->
+              <!-- #ifdef APP -->
+              <image v-if="v.coverUrl.length > 0" class="mfd-video__cover" :src="v.coverUrl" mode="aspectFit" />
+              <chat-cover-loading v-if="v.uid == coverLoadingId && v.coverUrl.length == 0 && v.uid != videoStartId && v.uid != videoLoadingId" :label="t('Mobile.Message.videoCoverLoading')" />
+              <text v-if="v.duration > 0" class="mfd-video__duration">{{ videoDurationLabelOf(v) }}</text>
+              <!-- #endif -->
               <text v-if="v.uid == videoLoadingId && videoLoadPercent >= 0" class="mfd-video__hint">{{ t("Mobile.FileTree.downloading") }} {{ videoLoadPercent }}%</text>
               <text v-else-if="v.uid == videoLoadingId" class="mfd-video__hint">{{ t("Mobile.FileTree.downloading") }}</text>
               <view v-else class="mfd-video__play">
@@ -102,7 +110,7 @@
             </view>
             <!-- #ifdef APP -->
             <!-- 自绘控制条（chat.uvue 同款，放在 v-if/v-else 之后别顶开 poster 的 v-else） -->
-            <chat-video-bar v-if="v.playUrl.length > 0" :player-id="'mfdVideoPlayer-' + v.uid" />
+            <chat-video-bar v-if="v.playUrl.length > 0" :player-id="'mfdVideoPlayer-' + v.uid" @toggle="handleVideoTap(v)" />
             <!-- #endif -->
           </view>
           <!-- 语音附件（kind=audio）：声波气泡，点按播放/再点停止（chat.uvue 同款——页面级
@@ -153,17 +161,26 @@
 </template>
 
 <script setup lang="uts">
+  import { defaultAvatarInitial, defaultAvatarToneFill } from "@/utils/im/defaultAvatar.uts";
   import { objectI18nParams } from "@/utils/i18nParams";
 
   import { switchMainTab } from "@/utils/mainTabNavigation";
   import { isAppInBackground } from "@/utils/appLifecycle";
 
-  import { computed, ref } from "vue";
+  import { computed, nextTick, ref } from "vue";
   import { onHide, onLoad, onShow, onUnload } from "@dcloudio/uni-app";
   import { ImMergeItem, ImMergeMedia } from "@/types/interfaces/imMergeItem";
   import { takeImMergeRecord } from "@/utils/im/imMergeRecordSession";
   import { emptyI18nParams, t as translateFn } from "@/utils/i18n";
-  import { isRemoteSvgUrl, resolveDisplayImageUrl } from "@/utils/remoteSvgImage";
+  import { isRemoteSvgUrl, resolveCachedDisplayImageUrl, resolveDisplayImageUrl } from "@/utils/remoteSvgImage";
+  // #ifdef APP
+  import ChatCoverLoading from "@/components/chat-cover-loading/chat-cover-loading.uvue";
+  import { loadVideoCover } from "./components/chat-view-runtime/chat-video-cover";
+  import { ChatVideoRangeServer } from "@/utils/im/chatVideoRange";
+  import { getImSessionStamp } from "@/utils/im/imSessionScope";
+  import { deleteVideoCover } from "@/uni_modules/nuwax-video-cover";
+  import { invalidateLocalMediaFile } from "@/utils/im/localMediaCache";
+  // #endif
   import {
     buildAuthProtectedFileHeaders,
     extractFileNameFromUrl,
@@ -175,22 +192,29 @@
     resolveAuthProtectedFileFetchUrl,
   } from "@/utils/authProtectedFileUrl";
   import { getApiBaseUrl } from "@/constants/config";
+  // #ifdef APP-ANDROID || APP-IOS
+  import { localMediaResourceKey } from "@/utils/im/localMediaIndex";
+  // #endif
   import { handleExternalLinkInWebview } from "@/utils/system";
   import { openProtectedTextLink } from "@/utils/imProtectedTextLink";
   import { previewImageCompat } from "@/utils/appWebViewImagePreview";
   import { formatFileSize } from "@/utils/imFileCard";
-  import { findCjkAutolinkBoundary, isCjkTextCharacter } from "@/utils/markdownAutolink.uts";
+  import { findCjkAutolinkBoundary, isCjkTextCharacter, isUrlUnicodeChar } from "@/utils/markdownAutolink.uts";
   // 文件卡片点击分流（预览网关 / 真下载）：与聊天页、文件页签同一条实现
   import { openImFileOnTap } from "@/utils/imFileAction";
   // 视频播放态/进度/全屏态（模块级 ref）：自绘控制条 components/chat-video-bar 与页面事件共用
   import {
     chatVideoFullscreen,
+    formatVideoClock,
     confirmChatVideoFullscreen,
     isChatVideoPlaying,
     setChatVideoFullscreen,
     setChatVideoPlaying,
     updateChatVideoProgress,
   } from "@/utils/chatVideoControl.uts";
+  // #ifdef APP-ANDROID
+  import { finishAndroidVideoProgress } from "@/utils/chatVideoControl.uts";
+  // #endif
   // #ifdef APP
   import { isImFileDownloadedNow } from "@/subpackages/utils/fileTree";
   // #endif
@@ -333,6 +357,11 @@
    *  或失败回落原整段下载（temp/blob）。SVG 例外交给 resolveDisplayImageUrl 原管线。
    *  策略与聊天页 resolveChatImageProtected 逐条对齐（2026-11-13 反馈：详情页图不显示）。 */
   async function resolveMergeImageProtected(url: string, allowAk: boolean): Promise<string> {
+    // #ifdef APP-ANDROID || APP-IOS
+    const cached = await resolveCachedDisplayImageUrl(url, MERGE_IMG_DISPLAY_RPX, MERGE_IMG_DISPLAY_RPX, "image", convId.value);
+    if (pageDisposed) return "";
+    if (cached.length > 0) return cached;
+    // #endif
     let useAk = allowAk;
     // #ifdef APP-HARMONY
     useAk = false;
@@ -349,7 +378,7 @@
       // resolveDisplayImageUrl 失败回退原址（resolved == url 仅受保护地址有此语义）：
       // 单发失败会让缩略图永久停在灰块，点按也预览不出，故按头像链退避重试
       for (let attempt = 1; attempt <= MERGE_IMG_MAX_ATTEMPTS; attempt++) {
-        const resolved = await resolveDisplayImageUrl(url, MERGE_IMG_DISPLAY_RPX, MERGE_IMG_DISPLAY_RPX);
+        const resolved = await resolveDisplayImageUrl(url, MERGE_IMG_DISPLAY_RPX, MERGE_IMG_DISPLAY_RPX, "image", convId.value);
         if (resolved != url) {
           return resolved;
         }
@@ -364,7 +393,7 @@
       return url;
     }
     // #endif
-    return await resolveDisplayImageUrl(url, MERGE_IMG_DISPLAY_RPX, MERGE_IMG_DISPLAY_RPX);
+    return await resolveDisplayImageUrl(url, MERGE_IMG_DISPLAY_RPX, MERGE_IMG_DISPLAY_RPX, "image", convId.value);
   }
 
   /** 图片解析（缓存 + 在途去重）：CDN 直链原样返回；受保护地址换可展示地址，
@@ -392,6 +421,9 @@
           // ak 直链仍属 /api/f/ 判定：登记原址供 @error 自愈回落整段下载
           mergeImgAkOrigins.set(resolved, url);
         } else {
+          // #ifdef APP
+          if (!resolved.startsWith("http:") && !resolved.startsWith("https:")) mergeImgAkOrigins.set(resolved, url);
+          // #endif
           resolvedMediaUrls.push(resolved);
         }
       }
@@ -516,6 +548,11 @@
     if (mergeForeignLocalUrls.has(url)) {
       return false;
     }
+    // #ifdef APP-ANDROID || APP-IOS
+    if (!isRemoteSvgUrl(url) && localMediaResourceKey(url, getApiBaseUrl()).length > 0) {
+      return mergeImgAkOrigins.has(url);
+    }
+    // #endif
     // #ifdef APP-HARMONY
     return isAuthProtectedFileUrl(url) != true;
     // #endif
@@ -607,6 +644,9 @@
       return;
     }
     mergeImgSelfHealed.add(origin);
+    // #ifdef APP
+    if (!src.startsWith("http:") && !src.startsWith("https:")) invalidateLocalMediaFile(origin);
+    // #endif
     mergeImgResolved.delete(origin);
     mergeImgAkOrigins.delete(src);
     resolveMergeImage(origin, false)
@@ -644,7 +684,7 @@
       return false;
     }
     if (code >= 0x7f) {
-      return isCjkTextCharacter(String.fromCharCode(code));
+      return isCjkTextCharacter(String.fromCharCode(code)) || isUrlUnicodeChar(code);
     }
     if (code == 0x22 || code == 0x3c || code == 0x60 || code == 0x7b ||
         code == 0x7d || code == 0x7c || code == 0x5c || code == 0x5e) {
@@ -709,7 +749,8 @@
       while (end > start + protoLen) {
         const tail = text.charAt(end - 1);
         if (tail == "." || tail == "," || tail == ";" || tail == ":" || tail == "!" ||
-            tail == "?" || tail == ")" || tail == "]" || tail == "}" || tail == "'" || tail == "\"") {
+            tail == "?" || tail == ")" || tail == "]" || tail == "}" || tail == "'" ||
+            tail == "\"" || tail == "·") {
           end--;
         } else {
           break;
@@ -1004,6 +1045,15 @@
 
   /** 受保护地址解析中的 uid（占位卡显示「下载中」，模板直读）。 */
   const videoLoadingId = ref<string>("");
+  const videoStartId = ref<string>("");
+  const coverLoadingId = ref<string>("");
+  let fullscreenStartTimer = 0;
+
+  function cancelFullscreenStart(): void {
+    if (fullscreenStartTimer != 0) clearTimeout(fullscreenStartTimer);
+    fullscreenStartTimer = 0;
+  }
+
   /** 解析进度百分比（-1=不确定，无进度回调的平台只显「下载中」；模板直读）。 */
   const videoLoadPercent = ref<number>(-1);
   /** 任一视频是否全屏（模块级 ref，与自绘控制条共用：模板 :controls 直读——行内 false
@@ -1015,13 +1065,92 @@
   const videoRequests = new Map<string, Promise<string>>();
   /** 播放报错已自动重解析过的 uid（每页会话至多一次：ak 过期自愈够用，坏文件不无限循环）。 */
   const videoRetryIds = new Set<string>();
-  /** 批量预载防重入。 */
   let videoPreloadBusy = false;
+  // #ifdef APP
+  function videoDurationLabelOf(video: ImMergeMedia): string {
+    return formatVideoClock(video.duration);
+  }
+
+  const coverStamp = getImSessionStamp();
+  const coverFiles = new Set<string>();
+  const coverAttempts = new Set<string>();
+  const coverServer = new ChatVideoRangeServer((): boolean => !pageDisposed);
+  const coverVideos: ImMergeMedia[] = [];
+  let coverVisible = false;
+  let coverTimer = 0;
+  let coverPending = false;
+
+  async function prepareVisibleVideoCovers(): Promise<void> {
+    if (videoPreloadBusy) { coverPending = true; return; }
+    const body = uni.getElementById("mfd-body");
+    if (body == null) return;
+    const viewport = body.getBoundingClientRect();
+    const current = (): boolean => !pageDisposed && coverStamp == getImSessionStamp();
+    videoPreloadBusy = true;
+    try {
+      for (let i = 0; i < coverVideos.length; i++) {
+        if (!current() || !coverVisible || coverTimer != 0 || coverPending) break;
+        const v = coverVideos[i];
+        if (v.playUrl.length > 0 || coverAttempts.has(v.uid)) continue;
+        const element = uni.getElementById(`mfd-cover-${v.uid}`);
+        if (element == null) continue;
+        const box = element.getBoundingClientRect();
+        if (box.height <= 0 || box.top >= viewport.top + viewport.height || box.top + box.height <= viewport.top) continue;
+        coverAttempts.add(v.uid);
+        const cover = await loadVideoCover(v.url, convId.value, coverServer, current, coverFiles, "", "", v.duration, (loading: boolean): void => {
+          if (current()) coverLoadingId.value = loading && v.playUrl.length == 0 && videoStartId.value != v.uid ? v.uid : "";
+        });
+        if (cover != null && current()) {
+          if (cover.path.length > 0) v.coverUrl = cover.path;
+          v.duration = cover.duration;
+          scheduleMediaTableRefresh();
+        }
+      }
+    } finally {
+      videoPreloadBusy = false;
+      if (coverPending && current() && coverVisible) {
+        coverPending = false;
+        prepareVisibleVideoCovers();
+      }
+    }
+  }
+
+  function scheduleVisibleVideoCovers(): void {
+    if (coverTimer != 0) clearTimeout(coverTimer);
+    if (!coverVisible || coverVideos.length == 0) return;
+    coverTimer = setTimeout(() => {
+      coverTimer = 0;
+      if (coverVisible && !pageDisposed) prepareVisibleVideoCovers();
+    }, 100);
+  }
+  // #endif
 
   /** 指定条目的 <video> 元素（每条独立 id：预载后多条常驻，非单实例）。 */
   function getMfdVideoElement(uid: string): UniVideoElement | null {
     return uni.getElementById(`mfdVideoPlayer-${uid}`) as UniVideoElement | null;
   }
+
+  // #ifdef APP-IOS
+  let waitingStartId = "";
+  function handleVideoWaiting(uid: string): void {
+    if (waitingStartId != uid || videoStartId.value != uid || pageDisposed) return;
+    waitingStartId = "";
+    getMfdVideoElement(uid)?.play();
+  }
+
+  function startSelectedVideo(uid: string): void {
+    waitingStartId = uid;
+    const initial = getMfdVideoElement(uid);
+    if (initial == null) {
+      setTimeout((): void => {
+        if (videoStartId.value == uid && !pageDisposed) getMfdVideoElement(uid)?.play();
+      }, 350);
+    }
+    nextTick((): void => {
+      if (videoStartId.value == uid && !pageDisposed) getMfdVideoElement(uid)?.play();
+    });
+  }
+  // #endif
 
   /** 播放态/进度的状态 key = 播放器元素 id（自绘控制条按同一 key 读，
    *  见 utils/chatVideoControl.uts：进度不放页面 reactive）。 */
@@ -1031,6 +1160,8 @@
 
   /** 暂停所有已挂载视频（页面隐藏 / 播语音互斥；不清 src——回来仍停在该帧）。 */
   function pauseMfdVideos(): void {
+    videoStartId.value = "";
+    cancelFullscreenStart();
     const rows = items.value;
     for (let i = 0; i < rows.length; i++) {
       const vids = rows[i].videos;
@@ -1189,10 +1320,17 @@
       if (pageDisposed) {
         return;
       }
+      // #ifdef APP
+      updateChatVideoProgress(mfdVideoKeyOf(v.uid), 0, v.duration);
+      // #endif
       v.playUrl = src;
+      // #ifdef APP-IOS
+      if (videoStartId.value == v.uid) startSelectedVideo(v.uid);
+      // #endif
       scheduleMediaTableRefresh();
     } catch (_e) {
-      console.error("[MfdVideo] 预载失败 uid=" + v.uid + " url=" + v.url);
+      if (videoStartId.value == v.uid) videoStartId.value = "";
+      console.error("[MfdVideo] 预载失败 uid=" + v.uid);
     } finally {
       if (videoLoadingId.value == v.uid) {
         videoLoadingId.value = "";
@@ -1201,6 +1339,7 @@
     }
   }
 
+  // #ifndef APP
   /** 批量预载（onLoad 解析图片后调用）：从上往下逐条顺序预载（顺序下载避免多视频
    *  并发抢带宽；缓存命中零成本回填）。 */
   async function preloadMfdVideos(): Promise<void> {
@@ -1231,9 +1370,8 @@
     }
   }
 
-  /** 视频区点按：已挂载=轻触整面切换播放/暂停（原生中央播放键只覆盖中心小区域，
-   *  表面其余区域 5.13+ 基座不拦截触摸、会冒泡到本层——补齐微信同款整面轻触切换；
-   *  中央键/控制条仍归原生，各自消费各自的触摸不会双触发）；未挂载=占位卡 ▶ 手动预载。 */
+  // #endif
+
   function handleVideoTap(v: ImMergeMedia): void {
     if (v.url.length == 0) {
       return;
@@ -1243,36 +1381,32 @@
       uni.showToast({ title: t("Mobile.Message.videoPlayFailed"), icon: "none" });
       return;
     }
+    if (videoFullscreen.value) return;
+    stopMfdAudio();
+    if (coverLoadingId.value == v.uid) coverLoadingId.value = "";
     if (v.playUrl.length > 0) {
-      // 全屏态不接管：点按留给原生播放器弹左上角标题+返回顶栏（真机实测全屏触摸
-      // 仍会冒泡到本层，我们再 play/pause 会把顶栏弹出时机顶掉，只剩播放/暂停）
-      if (videoFullscreen.value) {
-        return;
-      }
       const el = getMfdVideoElement(v.uid);
       if (el == null) {
+        videoStartId.value = v.uid;
+        // #ifdef APP-IOS
+        startSelectedVideo(v.uid);
+        // #endif
         return;
       }
-      // 音视频互斥（语音侧见 handleAudioTap 开头）
-      stopMfdAudio();
-      if (isChatVideoPlaying(mfdVideoKeyOf(v.uid))) {
-        el.pause();
-      } else {
-        el.play();
-      }
+      videoStartId.value = "";
+      if (isChatVideoPlaying(mfdVideoKeyOf(v.uid))) el.pause();
+      else el.play();
       return;
     }
-    if (v.uid == videoLoadingId.value) {
-      return;
-    }
-    // 音视频互斥（语音侧见 handleAudioTap 开头）
-    stopMfdAudio();
-    preloadMfdVideoRow(v, true);
+    // 记住预载过程中的点按，只让选中的视频在挂载时起播。
+    videoStartId.value = v.uid;
+    if (v.uid != videoLoadingId.value) preloadMfdVideoRow(v, true);
   }
 
   /** 播放状态回写（video @play/@pause）：轻触切播放/暂停的方向依据，同时驱动
    *  自绘控制条的 ▶/❚❚（状态在 utils/chatVideoControl.uts，与聊天页共用一份）。 */
   function handleVideoPlaying(uid: string): void {
+    if (videoStartId.value == uid) videoStartId.value = "";
     setChatVideoPlaying(mfdVideoKeyOf(uid), true);
   }
 
@@ -1289,16 +1423,15 @@
     updateChatVideoProgress(mfdVideoKeyOf(uid), detail.currentTime, detail.duration);
   }
 
-  /** 播放结束：seek(0) 定格首帧当封面（自绘控制条的 ▶ 可直接重播）。
-   *  全屏态播完「停留在全屏页」——不主动 exitFullScreen（用户要求：播完不回上一页），
-   *  由用户自己点返回退全屏。 */
+  /** 全屏与行内均停在片尾，保留用户手动重播入口。 */
   function handleVideoEnded(uid: string): void {
-    setChatVideoPlaying(mfdVideoKeyOf(uid), false);
-    const el = getMfdVideoElement(uid);
-    if (el == null) {
-      return;
-    }
-    el.seek(0);
+    cancelFullscreenStart();
+    if (videoStartId.value == uid) videoStartId.value = "";
+    getMfdVideoElement(uid)?.pause();
+    handleVideoPaused(uid);
+    // #ifdef APP-ANDROID
+    finishAndroidVideoProgress(mfdVideoKeyOf(uid));
+    // #endif
   }
 
   /** 播放器报错：ak 流式直链可能过期或该端播放器不跟 302——作废该条解析缓存并自动
@@ -1307,6 +1440,7 @@
     console.error("[MfdVideo] 播放器报错 uid=" + v.uid);
     if (!videoRetryIds.has(v.uid) && isAuthProtectedFileUrl(v.url) && v.playUrl.length > 0) {
       videoRetryIds.add(v.uid);
+      if (videoStartId.value.length == 0 && isChatVideoPlaying(mfdVideoKeyOf(v.uid))) videoStartId.value = v.uid;
       setChatVideoPlaying(mfdVideoKeyOf(v.uid), false);
       videoResolved.delete(v.url);
       v.playUrl = "";
@@ -1314,6 +1448,7 @@
       preloadMfdVideoRow(v, false);
       return;
     }
+    if (videoStartId.value == v.uid) videoStartId.value = "";
     uni.showToast({ title: t("Mobile.Message.videoPlayFailed"), icon: "none" });
   }
 
@@ -1326,6 +1461,7 @@
     // 模板侧带额外参数时 $event 推断为 Any（UTS error17），入参显式收窄
     const event = eventValue as UniVideoFullScreenChangeEvent;
     // 以事件为准校准全屏态（进/出都覆盖），同时作废控制条那次乐观置位的看门狗
+    cancelFullscreenStart();
     confirmChatVideoFullscreen(event.detail.fullScreen);
     if (!event.detail.fullScreen) {
       return;
@@ -1334,12 +1470,14 @@
     if (el != null) {
       el.play();
     }
-    setTimeout((): void => {
+    fullscreenStartTimer = setTimeout((): void => {
+      fullscreenStartTimer = 0;
+      if (pageDisposed || !videoFullscreen.value || isChatVideoPlaying(mfdVideoKeyOf(uid))) return;
       const lateEl = getMfdVideoElement(uid);
       if (lateEl != null) {
         lateEl.play();
       }
-    }, 300);
+    }, 300) as number;
   }
 
   /** 文件卡片展示名（快照 fileName 优先，缺省从 URL 提取）。 */
@@ -1373,16 +1511,6 @@
       downloadTick.value = downloadTick.value + 1;
     });
   }
-
-  /** 头像字母底色渐变板（与聊天页 AVATAR_GRADIENTS / 搜索页同款五色系）。 */
-  const AVATAR_GRADIENTS: string[] = [
-    "linear-gradient(to bottom right, #8f9bf0, #5a67d9)",
-    "linear-gradient(to bottom right, #7fe0c8, #3fae94)",
-    "linear-gradient(to bottom right, #f0c06a, #e0942e)",
-    "linear-gradient(to bottom right, #7fb0f0, #4a7fd9)",
-    "linear-gradient(to bottom right, #f0b06a, #e08a2e)",
-  ];
-
   const displayTitle = computed((): string => {
     return title.value.length > 0 ? title.value : t("Mobile.Message.mergeForwardFallbackTitle");
   });
@@ -1392,21 +1520,13 @@
   }
 
   function avatarLetter(name: string): string {
-    const trimmed = name.trim();
-    if (trimmed.length == 0) {
-      return "#";
-    }
-    return trimmed.charAt(0).toUpperCase();
+    // 与 PC 对齐：显示名首码点、原样（不转大写），空名 `?`（utils/im/defaultAvatar.uts）
+    return defaultAvatarInitial(name);
   }
 
   function avatarGradient(name: string): string {
-    let sum = 0;
-    for (let i = 0; i < name.length; i++) {
-      const code = name.charCodeAt(i);
-      if (code == null) continue;
-      sum += code;
-    }
-    return AVATAR_GRADIENTS[sum % AVATAR_GRADIENTS.length];
+    // 与 PC 对齐：8 色确定性哈希（同一色首尾渐变 = 纯色，沿用 backgroundImage 绑定）
+    return defaultAvatarToneFill(name);
   }
 
   function pad2(n: number): string {
@@ -1497,6 +1617,9 @@
             foreignTotal++;
             console.error(`[MergeMedia] 视频地址是发送端本机路径，跨端不可用 url=${vids[mv].url}`);
           }
+          // #ifdef APP
+          if (vids[mv].url.length > 0 && !mergeForeignLocalUrls.has(vids[mv].url)) coverVideos.push(vids[mv]);
+          // #endif
         }
         const auds = rows[k].audios;
         for (let ma = 0; ma < auds.length; ma++) {
@@ -1509,16 +1632,28 @@
       }
       console.error(`[MergeRec] items=${rows.length} images=${imgTotal} foreign=${foreignTotal} firstUrl=${firstImgUrl}`);
       resolveMergeMedia();
+      // #ifndef APP
       preloadMfdVideos();
+      // #endif
     }
   });
 
   onShow((): void => {
+    // #ifdef APP
+    coverVisible = true;
+    scheduleVisibleVideoCovers();
+    // #endif
     // 从文件详情页返回时重估文件卡片下载状态（tick 自增驱动模板重渲，见 downloadTick）
     downloadTick.value = downloadTick.value + 1;
   });
 
   onHide((): void => {
+    // #ifdef APP
+    coverVisible = false;
+    coverPending = false;
+    if (coverTimer != 0) clearTimeout(coverTimer);
+    coverTimer = 0;
+    // #endif
     // 进子页停播（chat.uvue 同款：语音停、视频只暂停不清首帧）；息屏/锁屏/切后台
     // 不停语音——判后台放行续播，见 stopMfdAudioOnHideIfNeeded
     stopMfdAudioOnHideIfNeeded();
@@ -1529,6 +1664,12 @@
 
   onUnload((): void => {
     pageDisposed = true;
+    // #ifdef APP
+    if (coverTimer != 0) clearTimeout(coverTimer);
+    coverServer.close();
+    coverFiles.forEach((path: string): void => { deleteVideoCover(path); });
+    coverFiles.clear();
+    // #endif
     clearStopAudioOnHideTimer();
     destroyMfdAudio();
     pauseMfdVideos();
@@ -1549,7 +1690,7 @@
     display: flex;
     flex-direction: column;
     height: 100%;
-    background-color: #f2f3f5;
+    background-color: $nuwax-page-bg;
     /* #ifdef H5 */
     position: fixed;
     top: 0;
@@ -1705,6 +1846,8 @@
     width: 240rpx;
     height: 240rpx;
     margin: 4rpx 12rpx 4rpx 0;
+    /* 描边叠层定位基准（不改变原有尺寸/间距） */
+    position: relative;
   }
 
   .mfd-media__img {
@@ -1712,6 +1855,20 @@
     height: 240rpx;
     border-radius: 12rpx;
     background-color: #ecebf1;
+  }
+
+  /* 缩略图细描边：绝对定位铺满格子、只画 1px 浅色线，不占图片盒模型（布局零影响）。
+     不用 0.5px——iOS 会被取整成 0 导致整边消失（[[ios-halfpx-divider-vanishes]]）。 */
+  .mfd-media__outline {
+    position: absolute;
+    top: 0;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    border: 1px solid rgba(20, 20, 22, 0.1);
+    border-radius: 12rpx;
+    /* 纯装饰层不参与命中（点击由祖先 cell 接收） */
+    pointer-events: none;
   }
 
   /* ===== 视频附件（chat.uvue chat-video 同款）===== */
@@ -1743,11 +1900,31 @@
     justify-content: center;
   }
 
+  .mfd-video__cover {
+    position: absolute;
+    width: 100%;
+    height: 100%;
+    top: 0;
+    left: 0;
+  }
+  .mfd-video__duration {
+    position: absolute;
+    right: 6px;
+    bottom: 6px;
+    padding: 2px 5px;
+    border-radius: 4px;
+    background-color: $nuwax-video-control-bg;
+    font-size: 13px;
+    line-height: 17px;
+    color: #ffffff;
+  }
+
   .mfd-video__play {
-    width: 88rpx;
-    height: 88rpx;
-    border-radius: 44rpx;
-    background-color: rgba(255, 255, 255, 0.18);
+    width: 52px;
+    height: 52px;
+    border-radius: 26px;
+    background-color: $nuwax-video-control-bg;
+    border: 1.5px solid $nuwax-video-play-border;
     display: flex;
     flex-direction: row;
     align-items: center;

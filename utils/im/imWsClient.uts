@@ -1,3 +1,4 @@
+import { trackDiagnostic } from "@/utils/diagnostics/index";
 /**
  * nuwax-mobile IM WebSocket 客户端（单例）。
  *
@@ -28,6 +29,7 @@ import { clearNotificationsOnAppOpen } from "@/utils/notificationClear";
 import { applyBearerAuthorization } from "@/utils/authSession";
 import { isAppWebViewEmbedded } from "@/utils/appWebViewDetect";
 import { getImDeviceId, apiImSync, apiImDeviceRegister, apiImDeviceUnregister, imDevicePlatform, revokeManagedImPushBinding } from "@/servers/im";
+import { imLocalSeqSnapshot } from "./imSeqWatermarks";
 // #ifdef APP-ANDROID || APP-IOS || APP-HARMONY
 import { getImPushCid } from "@/utils/im/imPushClient";
 // #endif
@@ -200,7 +202,6 @@ class ImWsClientImpl {
   /** 最近一次 CONNECT_ACK 的 envelope（用于 status 转换后的副作用入口）。 */
   private connectTimerId: number | null = null;
   private pongTimerId: number | null = null;
-  private connectedToken: string = "";
   private networkAvailable: boolean = true;
   private syncRunning: boolean = false;
   private syncOwed: boolean = false;
@@ -273,6 +274,7 @@ class ImWsClientImpl {
    */
   pauseKeepalive(): void {
     imLog("pauseKeepalive");
+    trackDiagnostic("im.socket.lifecycle", { fields: `stage=pause state=${this.state} generation=${this.generation}` });
     this.inBackground = true;
     this.generation += 1;
     this.cancelReconnect();
@@ -291,6 +293,7 @@ class ImWsClientImpl {
   resumeKeepaliveAndReconnect(): void {
     imLog("resumeKeepaliveAndReconnect");
     const wasBackground = this.inBackground;
+    trackDiagnostic("im.socket.lifecycle", { fields: `stage=resume background=${wasBackground ? 1 : 0} state=${this.state} generation=${this.generation}` });
     this.inBackground = false;
     this.tokenRetryCount = 0;
     if (!wasBackground && (this.state == "connecting" || this.state == "open")) return;
@@ -365,7 +368,6 @@ class ImWsClientImpl {
     const url = buildImWsUrl(token);
     const headers = buildImWsHeaders(token);
     imLog("connect");
-    this.connectedToken = token;
     this.generation += 1;
     this.state = "connecting";
     this.emitState("connecting");
@@ -435,7 +437,11 @@ class ImWsClientImpl {
       ackEnv.op = IM_OP.MSG_RECV_ACK;
       ackEnv.reqId = newImReqId("ack");
       ackEnv.body = ackBody;
-      this.sendEnvelope(ackEnv);
+      const ackSent = this.sendEnvelope(ackEnv);
+      try {
+        const msgKind = env.body["msgType"] == "voip" ? "voip" : (env.body["msgType"] == "meeting_invite" ? "meeting" : "ordinary");
+        trackDiagnostic("im.message.receive", { fields: `kind=${msgKind} ack=${ackSent ? 1 : 0} background=${this.inBackground ? 1 : 0} generation=${this.generation}` });
+      } catch (_error) { /* Diagnostic parsing must not interrupt message dispatch. */ }
     }
 
     // CONNECT_ACK：状态机直接处理（启动心跳 + /sync 兜底），再交给 eventBus
@@ -456,6 +462,7 @@ class ImWsClientImpl {
 
     // 分发到 eventBus（CONNECT_ACK 也分发，ImWsEventBridge 会 emit ConnectionState=open）
     dispatchImEnvelope(env);
+    if (env.op === IM_OP.MSG_RECV) trackDiagnostic("im.message.dispatched", { fields: `background=${this.inBackground ? 1 : 0} generation=${this.generation}` });
   }
 
   private handleError(errMsg: string): void {
@@ -678,9 +685,9 @@ class ImWsClientImpl {
 
   // ---------------- HTTP 兜底 ----------------
 
-  private isCurrentSync(generation: number, token: string): boolean {
+  private isCurrentSync(generation: number, session: string): boolean {
     return generation == this.generation && !this.manualClosed && !this.inBackground
-      && this.state == "open" && token == readAccessToken();
+      && this.state == "open" && session == getImSessionStamp();
   }
 
   private async runSyncFallback(): Promise<void> {
@@ -692,15 +699,21 @@ class ImWsClientImpl {
     this.syncRunning = true;
     this.syncOwed = false;
     const generation = this.generation;
-    const token = this.connectedToken;
+    const session = getImSessionStamp();
     const seenCursors = new Set<string>();
     const params = new ApiImSyncParams();
     params.fullSync = false;
     params.limitPerConv = 100;
+    // ★必须带本地水位线：轻量模式下服务端只给 afterSeqs 里出现的会话返回消息，
+    // 不带 ⇒ messages 恒空，断线期间漏掉的消息永远补不回来（详情页不自动更新）。
+    const afterSeqs = imLocalSeqSnapshot();
+    if (afterSeqs != null) {
+      params.afterSeqs = afterSeqs;
+    }
     try {
-      while (this.isCurrentSync(generation, token)) {
+      while (this.isCurrentSync(generation, session)) {
         const res = await apiImSync(params);
-        if (!this.isCurrentSync(generation, token) || apiResCode(res) != SUCCESS_CODE) return;
+        if (!this.isCurrentSync(generation, session) || apiResCode(res) != SUCCESS_CODE) return;
         const raw = apiResData<any>(res);
         if (raw == null) return;
         const data = raw as UTSJSONObject;

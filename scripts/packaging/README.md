@@ -58,4 +58,4 @@ QA 变体标识仍然叫 `voip-business-qa`：`scripts/voip-native/prepare-busin
 
 ## HBuilderX 手动选择证书
 
-已有项目内 `.local-signing` 的同事执行一次 `pnpm signing:visible`，脚本会把签名目录移到项目同级的 `nuwax-mobile-signing`，并在原位置建立兼容链接。之后在 HBuilderX 的文件选择窗口直接打开这个可见目录即可，不需要显示隐藏文件；原有打包脚本和指向 `.local-signing` 的配置继续使用。脚本不会覆盖已有目标目录；如果设置了自定义签名路径，请继续使用自己的配置。签名目录在项目外，不要提交或分享证书和密钥。
+已有项目内 `.local-signing` 的同事执行一次 `pnpm signing:visible`，签名材料将迁到项目内可见的 `local-signing/`，原路径保留为兼容链接。HBuilderX 手动选择证书时直接进入项目下的 `local-signing/`。脚本不会覆盖已有目标目录，已有自定义签名路径保持不变；证书和密钥不得提交。

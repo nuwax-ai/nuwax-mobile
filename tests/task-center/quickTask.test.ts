@@ -55,7 +55,7 @@ it("任务选词只预填，发送时向原会话提交一条携带 Task 的文�
   expect(h.composer.guidePromptBizType.value).toBe("Task");
   h.composer.handleGuidePromptSelected("汇总本周工作");
   expect(h.composer.inputText.value).toBe("汇总本周工作");
-  expect(h.composer.quickCreateLabel.value).toBe("Mobile.ImCreate.task");
+  expect(h.composer.quickCreateLabel.value).toBe("Mobile.TaskCenter.taskAi");
   expect(h.composer.guidePromptVisible.value).toBe(false);
   expect(h.focus).toHaveBeenCalledOnce();
   expect(h.request).not.toHaveBeenCalled();

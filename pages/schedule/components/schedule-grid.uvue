@@ -45,19 +45,80 @@
         </view>
       </view>
 
-      <scroll-view class="span__scroll" direction="vertical" :show-scrollbar="false" :scroll-top="scrollTop" @scrolltolower="loadMoreGrid">
+      <scroll-view id="scheduleGridScroll" class="span__scroll" direction="vertical" :scroll-y="!dragLocked" :show-scrollbar="false" :scroll-top="scrollTop" @scroll="onGridScroll" @scrolltolower="loadMoreGrid">
         <view class="span__grid">
+          <!-- 左侧时间栏：选中时显示高亮起止时间，按住标签可整体拖动选中时段 -->
           <view class="span__hours">
             <view v-for="(label, index) in hourLabels" :key="index" class="span__hour">
               <text class="span__hour-text">{{ label }}</text>
             </view>
+            <view
+              v-if="selActive"
+              class="span__sel-tag"
+              :style="selStartTagStyle"
+              @touchstart.stop="onGutterTouchStart($event)"
+              @touchmove.stop.prevent="onDragTouchMove($event)"
+              @touchend.stop="onDragTouchEnd"
+              @touchcancel.stop="onDragTouchCancel"
+            >
+              <text class="span__sel-tag-text">{{ selStartLabel }}</text>
+            </view>
+            <view
+              v-if="selActive"
+              class="span__sel-tag"
+              :style="selEndTagStyle"
+              @touchstart.stop="onGutterTouchStart($event)"
+              @touchmove.stop.prevent="onDragTouchMove($event)"
+              @touchend.stop="onDragTouchEnd"
+              @touchcancel.stop="onDragTouchCancel"
+            >
+              <text class="span__sel-tag-text">{{ selEndLabel }}</text>
+            </view>
           </view>
-          <view class="span__cols">
+          <view id="scheduleGridCols" class="span__cols">
             <view v-for="(line, index) in hourLines" :key="index" class="span__line" :style="line.topStyle"></view>
-            <view v-for="(col, index) in columns" :key="index" class="span__col">
-              <view v-for="(block, blockIndex) in col.blocks" :key="blockIndex" :class="block.more ? 'span__block span__block--more' : 'span__block'" :style="block.boxStyle" @click="onOpen(block.id)">
+            <view v-for="(col, index) in columns" :key="index" class="span__col" @click="onColumnTap(index, $event)">
+              <view v-for="(block, blockIndex) in col.blocks" :key="blockIndex" :class="block.more ? 'span__block span__block--more' : 'span__block'" :style="block.boxStyle" @click.stop="onOpen(block.id)">
                 <text :class="block.more ? 'span__block-title span__block-title--more' : 'span__block-title'" :lines="1">{{ block.title }}</text>
                 <text v-if="block.showTime" class="span__block-time" :lines="1">{{ block.time }}</text>
+              </view>
+              <!-- 空白时段点选后生成的待创建框：上下边框拖改起止，中间拖整体平移，点框体进入新建 -->
+              <view
+                v-if="selActive && selCol == index"
+                class="span__sel"
+                :style="selBoxStyle"
+                @click.stop="onSelectionTap"
+                @touchstart.stop="onBoxTouchStart($event)"
+                @touchmove.stop.prevent="onDragTouchMove($event)"
+                @touchend.stop="onDragTouchEnd"
+                @touchcancel.stop="onDragTouchCancel"
+              >
+                <text class="span__sel-text" :lines="1">{{ t("Mobile.Discover.scheduleAddEvent") }}</text>
+              </view>
+              <!-- 圆点挂在列上而不是框内，避免超出框体的部分被父节点裁掉 -->
+              <view
+                v-if="selActive && selCol == index"
+                class="span__sel-handle span__sel-handle--start"
+                :style="selStartHandleStyle"
+                @click.stop="onHandleTap"
+                @touchstart.stop="onHandleTouchStart(0, $event)"
+                @touchmove.stop.prevent="onDragTouchMove($event)"
+                @touchend.stop="onDragTouchEnd"
+                @touchcancel.stop="onDragTouchCancel"
+              >
+                <view class="span__sel-knob"></view>
+              </view>
+              <view
+                v-if="selActive && selCol == index"
+                class="span__sel-handle span__sel-handle--end"
+                :style="selEndHandleStyle"
+                @click.stop="onHandleTap"
+                @touchstart.stop="onHandleTouchStart(1, $event)"
+                @touchmove.stop.prevent="onDragTouchMove($event)"
+                @touchend.stop="onDragTouchEnd"
+                @touchcancel.stop="onDragTouchCancel"
+              >
+                <view class="span__sel-knob"></view>
               </view>
             </view>
           </view>
@@ -102,9 +163,9 @@
 </template>
 
 <script setup lang="uts">
-  import { ref, watch, type ComponentPublicInstance } from "vue";
+  import { onUnmounted, ref, watch, type ComponentPublicInstance } from "vue";
   import { emptyI18nParams, t as translateFn } from "@/utils/i18n";
-  import { ScheduleItem, dayHead, gmtLabel, pad2, shiftDate, toIso, weekSpan } from "@/utils/scheduleBoard";
+  import { ScheduleItem, dayHead, gmtLabel, minutesLabel, pad2, shiftDate, toIso, weekSpan } from "@/utils/scheduleBoard";
   import { appendScheduleItems, fetchMySchedulePage, scheduleItemsOnDate } from "@/utils/scheduleRemote";
   import UniModalPopup from "@/components/uni-modal-popup/uni-modal-popup.uvue";
 
@@ -182,6 +243,8 @@
     shift: [delta: number];
     pick: [value: string];
     open: [id: string];
+    /** 空白时段点选后点框体：按所选日期与起止分钟（当天 0 点起算）进入新建。 */
+    create: [iso: string, startMin: number, endMin: number];
   }>();
 
   const weekdayKeys: string[] = [
@@ -427,6 +490,508 @@
     }
   }
 
+  // ===== 日/三日视图空白时段点选：生成待创建框，拖圆点调起止、拖左侧时间整体平移 =====
+  /** 时间轴内容总高度（px），与 .span__grid 的 1248px 一致。 */
+  const GRID_HEIGHT = 24 * HOUR_H;
+  const TOTAL_DAY_MIN = 24 * 60;
+  /** 点选/拖动均按 30 分钟吸附，与新建页时间选择器步长一致。 */
+  const SLOT_MIN = 30;
+  const GRID_COLS_ID = "scheduleGridCols";
+  const GRID_SCROLL_ID = "scheduleGridScroll";
+  /** 拖动跟到时间视口上下边缘内这个范围内时自动滚动时间轴。 */
+  const AUTO_SCROLL_EDGE = 56;
+  /** 自动滚动每 16ms 最多滚动的像素，贴边越近越快。 */
+  const AUTO_SCROLL_MAX_STEP = 6;
+
+  const selActive = ref<boolean>(false);
+  const selCol = ref<number>(-1);
+  const selDateIso = ref<string>("");
+  const selStartMin = ref<number>(0);
+  const selEndMin = ref<number>(0);
+  /** 拖动期间锁住 scroll-view 滚动，避免调时间时时间轴跟着滚动。 */
+  const dragLocked = ref<boolean>(false);
+  const selBoxStyle = ref<string>("");
+  const selStartLabel = ref<string>("");
+  const selEndLabel = ref<string>("");
+  const selStartTagStyle = ref<string>("");
+  const selEndTagStyle = ref<string>("");
+  const selStartHandleStyle = ref<string>("");
+  const selEndHandleStyle = ref<string>("");
+
+  /** 拖动会话状态："start" 调开始 / "end" 调结束 / "move" 整体平移。 */
+  let dragMode = "";
+  let dragStartY = 0;
+  let dragBaseStart = 0;
+  let dragBaseEnd = 0;
+  let dragMoved = false;
+  /** 本次拖动是否从框体开始，用于 Android 端在 touchend 里补发点击（触摸事件 stop 后系统不再合成 click）。 */
+  let dragFromBox = false;
+  /** 拖动结束后短暂吞掉补发的点击，避免误开新建页。 */
+  let suppressTapUntil = 0;
+  /** 时间轴当前滚动位置（px），只由 @scroll 同步，避免和自动滚动互相覆盖造成抖动。 */
+  let gridScrollTop = 0;
+  let dragStartScroll = 0;
+  let lastDragY = 0;
+  let autoScrollTimer = -1;
+  /** 自动滚动指令目标位置，按帧累加；实际滚动仍以 @scroll 回流为准。 */
+  let autoScrollTarget = 0;
+
+  function snapSlot(minutes: number): number {
+    return Math.round(minutes / SLOT_MIN) * SLOT_MIN;
+  }
+
+  function stopAutoScroll(): void {
+    if (autoScrollTimer >= 0) {
+      clearInterval(autoScrollTimer);
+      autoScrollTimer = -1;
+    }
+  }
+
+  onUnmounted((): void => {
+    stopAutoScroll();
+  });
+
+  function clearSelection(): void {
+    selActive.value = false;
+    selCol.value = -1;
+    selDateIso.value = "";
+    selStartMin.value = 0;
+    selEndMin.value = 0;
+    selBoxStyle.value = "";
+    selStartLabel.value = "";
+    selEndLabel.value = "";
+    selStartTagStyle.value = "";
+    selEndTagStyle.value = "";
+    selStartHandleStyle.value = "";
+    selEndHandleStyle.value = "";
+    stopAutoScroll();
+    dragMode = "";
+    dragMoved = false;
+    dragFromBox = false;
+    dragLocked.value = false;
+  }
+
+  function paintSelection(): void {
+    if (!selActive.value) {
+      return;
+    }
+    const startMin = selStartMin.value;
+    const endMin = selEndMin.value;
+    const top = Math.round((startMin * HOUR_H) / 60);
+    let height = Math.round(((endMin - startMin) * HOUR_H) / 60);
+    if (height < 26) {
+      height = 26;
+    }
+    selBoxStyle.value = "top:" + top + "px;height:" + height + "px;";
+    // 左侧时间文字按 30 分钟粒度更新，避免拖动时每一帧都刷新文字引起抖动
+    selStartLabel.value = minutesLabel(snapSlot(startMin));
+    selEndLabel.value = minutesLabel(snapSlot(endMin));
+    // 左侧蓝色时间标签与框上下边对齐（标签高 22px，上移半高让文字居中在时间线上）
+    let startTagTop = top - 11;
+    if (startTagTop < 0) {
+      startTagTop = 0;
+    }
+    let endTagTop = top + height - 11;
+    if (endTagTop > GRID_HEIGHT - 22) {
+      endTagTop = GRID_HEIGHT - 22;
+    }
+    selStartTagStyle.value = "top:" + startTagTop + "px;";
+    selEndTagStyle.value = "top:" + endTagTop + "px;";
+    // 圆点热区 28px，压在框的上/下边上，夹在时间轴范围内
+    let startHandleTop = top - 14;
+    if (startHandleTop < 0) {
+      startHandleTop = 0;
+    }
+    if (startHandleTop > GRID_HEIGHT - 28) {
+      startHandleTop = GRID_HEIGHT - 28;
+    }
+    let endHandleTop = top + height - 14;
+    if (endHandleTop < 0) {
+      endHandleTop = 0;
+    }
+    if (endHandleTop > GRID_HEIGHT - 28) {
+      endHandleTop = GRID_HEIGHT - 28;
+    }
+    selStartHandleStyle.value = "top:" + startHandleTop + "px;";
+    selEndHandleStyle.value = "top:" + endHandleTop + "px;";
+  }
+
+  function readTouchY(eventValue: any): number {
+    const e = eventValue as UniTouchEvent;
+    if (e.touches != null && e.touches.length > 0) {
+      const y = e.touches[0].clientY;
+      return y != null ? y : -1;
+    }
+    if (e.changedTouches != null && e.changedTouches.length > 0) {
+      const y = e.changedTouches[0].clientY;
+      return y != null ? y : -1;
+    }
+    return -1;
+  }
+
+  /** 点选空白位置：从点击所在的 30 分钟槽起，生成默认 30 分钟的待创建框。 */
+  function onColumnTap(index: number, eventValue: any): void {
+    if (Date.now() < suppressTapUntil) {
+      return;
+    }
+    const cols = columns.value;
+    if (index < 0 || index >= cols.length) {
+      return;
+    }
+    const el = uni.getElementById(GRID_COLS_ID) as UniElement | null;
+    if (el == null) {
+      return;
+    }
+    const pointer = eventValue as UniPointerEvent;
+    const rect = el.getBoundingClientRect();
+    let y = pointer.clientY - rect.top;
+    if (y < 0) {
+      y = 0;
+    }
+    const rawMin = (y / HOUR_H) * 60;
+    let startMin = Math.floor(rawMin / SLOT_MIN) * SLOT_MIN;
+    if (startMin < 0) {
+      startMin = 0;
+    }
+    if (startMin > TOTAL_DAY_MIN - SLOT_MIN) {
+      startMin = TOTAL_DAY_MIN - SLOT_MIN;
+    }
+    selActive.value = true;
+    selCol.value = index;
+    selDateIso.value = cols[index].iso;
+    selStartMin.value = startMin;
+    selEndMin.value = startMin + SLOT_MIN;
+    paintSelection();
+  }
+
+  function openCreateFromSelection(): void {
+    if (!selActive.value) {
+      return;
+    }
+    emit("create", selDateIso.value, selStartMin.value, selEndMin.value);
+  }
+
+  function onSelectionTap(): void {
+    if (!selActive.value || Date.now() < suppressTapUntil) {
+      return;
+    }
+    openCreateFromSelection();
+  }
+
+  /** 圆点上的轻点不触发新建，只有点框体才进入新建。 */
+  function onHandleTap(): void {
+  }
+
+  function beginDrag(mode: string, eventValue: any): void {
+    if (!selActive.value) {
+      return;
+    }
+    const y = readTouchY(eventValue);
+    if (y < 0) {
+      return;
+    }
+    dragMode = mode;
+    dragFromBox = false;
+    dragStartY = y;
+    lastDragY = y;
+    dragStartScroll = gridScrollTop;
+    autoScrollTarget = gridScrollTop;
+    dragBaseStart = selStartMin.value;
+    dragBaseEnd = selEndMin.value;
+    dragMoved = false;
+    dragLocked.value = true;
+  }
+
+  /** 按住框体：靠近上下边改起止时间，中间内容区整体平移。 */
+  function onBoxTouchStart(eventValue: any): void {
+    if (!selActive.value) {
+      return;
+    }
+    const y = readTouchY(eventValue);
+    if (y < 0) {
+      return;
+    }
+    const el = uni.getElementById(GRID_COLS_ID) as UniElement | null;
+    if (el == null) {
+      return;
+    }
+    const rect = el.getBoundingClientRect();
+    const boxTop = Math.round((selStartMin.value * HOUR_H) / 60);
+    let boxHeight = Math.round(((selEndMin.value - selStartMin.value) * HOUR_H) / 60);
+    if (boxHeight < 26) {
+      boxHeight = 26;
+    }
+    const localY = y - rect.top - boxTop;
+    const edgeBand = 10;
+    if (localY <= edgeBand) {
+      beginDrag("start", eventValue);
+    } else if (localY >= boxHeight - edgeBand) {
+      beginDrag("end", eventValue);
+    } else {
+      beginDrag("move", eventValue);
+    }
+    if (dragMode.length > 0) {
+      dragFromBox = true;
+    }
+  }
+
+  function onHandleTouchStart(which: number, eventValue: any): void {
+    beginDrag(which == 0 ? "start" : "end", eventValue);
+  }
+
+  function onGutterTouchStart(eventValue: any): void {
+    if (!selActive.value) {
+      return;
+    }
+    beginDrag("move", eventValue);
+  }
+
+  /** 按手指位移（含自动滚动带来的内容位移）更新选区，拖动过程按分钟连续跟手。 */
+  function applyDragDelta(deltaPx: number): void {
+    if (dragMode.length == 0) {
+      return;
+    }
+    const deltaMin = (deltaPx / HOUR_H) * 60;
+    if (dragMode == "start") {
+      let nextStart = Math.round(dragBaseStart + deltaMin);
+      if (nextStart < 0) {
+        nextStart = 0;
+      }
+      if (nextStart > dragBaseEnd - SLOT_MIN) {
+        nextStart = dragBaseEnd - SLOT_MIN;
+      }
+      selStartMin.value = nextStart;
+    } else if (dragMode == "end") {
+      let nextEnd = Math.round(dragBaseEnd + deltaMin);
+      if (nextEnd > TOTAL_DAY_MIN) {
+        nextEnd = TOTAL_DAY_MIN;
+      }
+      if (nextEnd < dragBaseStart + SLOT_MIN) {
+        nextEnd = dragBaseStart + SLOT_MIN;
+      }
+      selEndMin.value = nextEnd;
+    } else {
+      // 整体平移，保持时长不变
+      const duration = dragBaseEnd - dragBaseStart;
+      let nextStart = Math.round(dragBaseStart + deltaMin);
+      if (nextStart < 0) {
+        nextStart = 0;
+      }
+      if (nextStart + duration > TOTAL_DAY_MIN) {
+        nextStart = TOTAL_DAY_MIN - duration;
+      }
+      selStartMin.value = nextStart;
+      selEndMin.value = nextStart + duration;
+    }
+    paintSelection();
+  }
+
+  function onGridScroll(eventValue: any): void {
+    const e = eventValue as UniScrollEvent;
+    if (e.detail == null) {
+      return;
+    }
+    const top = e.detail.scrollTop;
+    if (top == null || top < 0) {
+      return;
+    }
+    gridScrollTop = top;
+    // 拖动中时间轴被自动滚动：选区随内容一起移动，手指不动也能跟到顶部/底部
+    if (dragMode.length > 0 && dragMoved) {
+      applyDragDelta(lastDragY - dragStartY + (gridScrollTop - dragStartScroll));
+    }
+  }
+
+  /** 当前拖动方向是否还能继续移动选区；不能时不再滚动时间轴，避免方框贴着边界被滚出视野。 */
+  function canAutoScroll(dir: number): boolean {
+    if (!selActive.value) {
+      return false;
+    }
+    const duration = dragBaseEnd - dragBaseStart;
+    if (dragMode == "start") {
+      if (dir < 0) {
+        return selStartMin.value > 0;
+      }
+      return selStartMin.value < dragBaseEnd - SLOT_MIN;
+    }
+    if (dragMode == "end") {
+      if (dir < 0) {
+        return selEndMin.value > dragBaseStart + SLOT_MIN;
+      }
+      return selEndMin.value < TOTAL_DAY_MIN;
+    }
+    if (dir < 0) {
+      return selStartMin.value > 0;
+    }
+    return selStartMin.value + duration < TOTAL_DAY_MIN;
+  }
+
+  /** 自动滚动一帧：手指贴近时间视口上下边缘时滚动时间轴，让选区能直接拖到 00:00 / 24:00。 */
+  function runAutoScrollTick(): void {
+    if (dragMode.length == 0 || !dragMoved) {
+      stopAutoScroll();
+      return;
+    }
+    const el = uni.getElementById(GRID_SCROLL_ID) as UniElement | null;
+    if (el == null) {
+      return;
+    }
+    const rect = el.getBoundingClientRect();
+    const viewHeight = rect.height;
+    const maxScroll = GRID_HEIGHT - viewHeight;
+    if (viewHeight <= 0 || maxScroll <= 0) {
+      return;
+    }
+    let scrollDelta = 0;
+    if (lastDragY < rect.top + AUTO_SCROLL_EDGE) {
+      let ratio = (rect.top + AUTO_SCROLL_EDGE - lastDragY) / AUTO_SCROLL_EDGE;
+      if (ratio > 1) {
+        ratio = 1;
+      }
+      let step = Math.round(AUTO_SCROLL_MAX_STEP * ratio);
+      if (step < 1) {
+        step = 1;
+      }
+      scrollDelta = -step;
+    } else if (lastDragY > rect.bottom - AUTO_SCROLL_EDGE) {
+      let ratio = (lastDragY - (rect.bottom - AUTO_SCROLL_EDGE)) / AUTO_SCROLL_EDGE;
+      if (ratio > 1) {
+        ratio = 1;
+      }
+      let step = Math.round(AUTO_SCROLL_MAX_STEP * ratio);
+      if (step < 1) {
+        step = 1;
+      }
+      scrollDelta = step;
+    }
+    if (scrollDelta == 0) {
+      return;
+    }
+    if (!canAutoScroll(scrollDelta)) {
+      return;
+    }
+    let nextScroll = autoScrollTarget + scrollDelta;
+    if (nextScroll < 0) {
+      nextScroll = 0;
+    }
+    if (nextScroll > maxScroll) {
+      nextScroll = maxScroll;
+    }
+    if (nextScroll == autoScrollTarget) {
+      return;
+    }
+    autoScrollTarget = nextScroll;
+    scrollTop.value = nextScroll;
+  }
+
+  function ensureAutoScroll(): void {
+    if (autoScrollTimer >= 0) {
+      return;
+    }
+    autoScrollTimer = setInterval((): void => {
+      runAutoScrollTick();
+    }, 16);
+  }
+
+  function onDragTouchMove(eventValue: any): void {
+    if (dragMode.length == 0) {
+      return;
+    }
+    const y = readTouchY(eventValue);
+    if (y < 0) {
+      return;
+    }
+    lastDragY = y;
+    const movePx = y - dragStartY;
+    if (!dragMoved && Math.abs(movePx) < 3) {
+      return;
+    }
+    dragMoved = true;
+    // 拖动过程按分钟连续跟手（不吸附），松手时再对齐到 30 分钟刻度，避免盒子一跳一跳
+    applyDragDelta(movePx + (gridScrollTop - dragStartScroll));
+    ensureAutoScroll();
+  }
+
+  /** 松手后把当前选区对齐到 30 分钟刻度，并维持最短 30 分钟与时间轴边界。 */
+  function snapSelectionAfterDrag(mode: string): void {
+    if (!selActive.value) {
+      return;
+    }
+    const start = selStartMin.value;
+    const end = selEndMin.value;
+    if (mode == "start") {
+      let nextStart = snapSlot(start);
+      if (nextStart < 0) {
+        nextStart = 0;
+      }
+      if (nextStart > end - SLOT_MIN) {
+        nextStart = end - SLOT_MIN;
+      }
+      selStartMin.value = nextStart;
+    } else if (mode == "end") {
+      let nextEnd = snapSlot(end);
+      if (nextEnd > TOTAL_DAY_MIN) {
+        nextEnd = TOTAL_DAY_MIN;
+      }
+      if (nextEnd < start + SLOT_MIN) {
+        nextEnd = start + SLOT_MIN;
+      }
+      selEndMin.value = nextEnd;
+    } else if (mode == "move") {
+      const duration = end - start;
+      let nextStart = snapSlot(start);
+      if (nextStart < 0) {
+        nextStart = 0;
+      }
+      if (nextStart + duration > TOTAL_DAY_MIN) {
+        nextStart = TOTAL_DAY_MIN - duration;
+      }
+      selStartMin.value = nextStart;
+      selEndMin.value = nextStart + duration;
+    }
+    paintSelection();
+  }
+
+  function onDragTouchEnd(): void {
+    if (dragMode.length == 0) {
+      return;
+    }
+    const mode = dragMode;
+    const moved = dragMoved;
+    const fromBox = dragFromBox;
+    stopAutoScroll();
+    dragMode = "";
+    dragMoved = false;
+    dragFromBox = false;
+    dragLocked.value = false;
+    if (moved) {
+      snapSelectionAfterDrag(mode);
+      suppressTapUntil = Date.now() + 300;
+    } else if (fromBox) {
+      // Android 端触摸事件带 .stop 后系统不会再合成 click，在 touchend 里自行判定轻点
+      suppressTapUntil = Date.now() + 400;
+      openCreateFromSelection();
+    }
+  }
+
+  /** 触摸被系统取消（不触发轻点新建）。 */
+  function onDragTouchCancel(): void {
+    if (dragMode.length == 0) {
+      return;
+    }
+    const mode = dragMode;
+    const moved = dragMoved;
+    stopAutoScroll();
+    dragMode = "";
+    dragMoved = false;
+    dragFromBox = false;
+    dragLocked.value = false;
+    if (moved) {
+      snapSelectionAfterDrag(mode);
+      suppressTapUntil = Date.now() + 300;
+    }
+  }
+
   async function rebuild(): Promise<void> {
     const year = props.year;
     const month = props.month;
@@ -434,6 +999,8 @@
     if (year <= 0 || month <= 0 || day <= 0) {
       return;
     }
+    // 切日期/切视图/数据刷新后旧的待创建框已失效
+    clearSelection();
     gridLoadToken = gridLoadToken + 1;
     const token = gridLoadToken;
     const span = props.days < 1 ? 1 : props.days;
@@ -780,6 +1347,30 @@
 
   .span__hours {
     width: 52px;
+    position: relative;
+  }
+
+  /* 选中时段在左侧时间栏的高亮起止时间：白底盖住原灰色整点标签，蓝字与框上下边对齐，按住可拖动平移 */
+  .span__sel-tag {
+    position: absolute;
+    left: 0;
+    right: 0;
+    height: 22px;
+    padding-right: 6px;
+    background-color: #ffffff;
+    z-index: 2;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: flex-end;
+  }
+
+  .span__sel-tag-text {
+    font-size: 11px;
+    font-weight: 600;
+    color: #5b4dff;
+    line-height: 14px;
+    text-align: right;
   }
 
   .span__hour {
@@ -853,6 +1444,61 @@
   .span__block-time {
     font-size: 9px;
     line-height: 11px;
+  }
+
+  /* 空白时段点选生成的待创建框 */
+  .span__sel {
+    position: absolute;
+    left: 0;
+    width: 100%;
+    border-radius: 6px;
+    border-width: 1px;
+    border-style: solid;
+    border-color: #5b4dff;
+    background-color: #eeedfe;
+    z-index: 6;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .span__sel-text {
+    font-size: 12px;
+    font-weight: 500;
+    color: #5b4dff;
+    line-height: 16px;
+    lines: 1;
+  }
+
+  /* 上下拖动圆点：28px 透明热区包 16px 圆点，手指更好按住 */
+  .span__sel-handle {
+    position: absolute;
+    width: 28px;
+    height: 28px;
+    z-index: 7;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .span__sel-handle--start {
+    right: 12px;
+  }
+
+  .span__sel-handle--end {
+    left: 12px;
+  }
+
+  .span__sel-knob {
+    width: 16px;
+    height: 16px;
+    border-radius: 8px;
+    border-width: 2px;
+    border-style: solid;
+    border-color: #5b4dff;
+    background-color: #ffffff;
   }
 
   /* 「+N」溢出色块弹出列表 */

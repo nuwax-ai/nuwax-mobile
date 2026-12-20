@@ -1,0 +1,343 @@
+/**
+ * 记忆模块接口。
+ * 当前承接 /api/memory/*，后续联系人等记忆接口也加在这里。
+ *
+ * 手动记一条：POST /api/memory/create（application/json）。请求体为 MemoryCreateReq。
+ * 记在云助理名下，来源=manual，保存后立即生效，无需确认。
+ * 校验：一级分类必须为 profile/preference/habit/fact/goal 之一；档案类（profile）必须填 fieldName；
+ * 内容最长 2000 字、字段名最长 100 字。传 contactId 时该联系人须归属当前用户且为普通联系人。
+ * 响应 data 为 MemoryItemDto。
+ *
+ * 记忆详情：POST /api/memory/detail（application/json）。请求体为 MemoryIdReq，只传 id。
+ * 记忆必须归属当前用户且在云助理名下，否则按不存在处理。响应 data 为 MemoryItemDto。
+ *
+ * 删除记忆：POST /api/memory/delete（application/json）。请求体为 MemoryIdReq，只传 id。
+ * 软删：status 置为 deleted；只能删云助理名下的记忆。响应 data 为是否成功（boolean）。
+ *
+ * 新建联系人：POST /api/memory/contact/create（application/json）。请求体为 MemoryContactCreateDTO。
+ * 普通联系人，归当前用户；称呼必填，最长 100 字；备注最长 500 字。响应 data 为 MemoryContactDTO。
+ *
+ * 编辑联系人：POST /api/memory/contact/update（application/json）。请求体为 MemoryContactUpdateDTO。
+ * null 字段不更新；称呼最长 100 字，备注最长 500 字。响应 data 为 MemoryContactDTO。
+ *
+ * 联系人列表：POST /api/memory/contact/list（application/json）。
+ * 只返回普通联系人（person），按修改时间倒序；memoryCount 只算云助理写的生效记忆。
+ * req 可不传，只用 keyword（模糊匹配称呼 / 备注），分页字段忽略。响应 data 为 MemoryContactDTO 数组。
+ *
+ * 删除联系人：POST /api/memory/contact/delete（application/json）。请求体为 MemoryIdReq，只传联系人 id。
+ * 软删联系人，并联动软删该联系人名下的全部记忆；响应 data 为联动删除的记忆条数（number）。
+ *
+ * 编辑记忆：POST /api/memory/update（application/json）。
+ * 请求体为 MemoryUpdateReq：只改传入的非 null 字段，null 字段不写入请求体。
+ * 校验：改分类时必须为合法一级分类；改成 / 保持档案类（profile）时 fieldName 不能为空；
+ * content 传空字符串会报错（不改请传 null）。
+ * 归属不是当前用户云助理的记忆按不存在处理；业务成功码 0000。
+ * 响应 data 为 MemoryItemDto；id、contactId 为 int64，按十进制字符串读取。
+ *
+ * 记忆首页汇总：POST /api/memory/summary（application/x-www-form-urlencoded，无请求参数）。
+ * 只统计云助理名下的生效记忆；用户还没有云助理时各项计数为 0。
+ * 响应 data 为 MemorySummaryDto：tabs 分类 Tab 计数、contactCount 联系人数（只算普通联系人）、
+ * recentAddedCount 最近 7 天云助理新增数（对话写入 + 推断，不含手动记录，与 /recent/list 同口径）。
+ * contactCount、recentAddedCount 为 int64，按十进制字符串读取。
+ *
+ * 最近新增列表：POST /api/memory/recent/list（application/json）。
+ * 云助理的生效记忆里最近 N 天（默认 7 天，可配置）新增的，排除用户手动记录的（manual），
+ * 不分分类、含联系人记忆，按创建时间倒序。req 可不传；只用 keyword/page/pageSize，
+ * 分类与 contactId 忽略。响应 data 为 MemoryListResultDto：total（int64）+ items（MemoryItemDto[]）。
+ *
+ * 记忆列表：POST /api/memory/list（application/json）。
+ * 只看云助理名下的生效记忆，按修改时间倒序；不传 contactId 时只返回本人记忆
+ * （联系人记忆在联系人详情页看）；category / subCategory / keyword 筛选，分页。
+ * 用户还没有云助理时返回空页。响应 data 同为 MemoryListResultDto。
+ */
+import request from "@/servers/useRequest";
+import type { RequestResponse } from "@/types/interfaces/request";
+import type { MemoryContactDTO, MemoryItemDto, MemoryListResultDto, MemorySummaryDto } from "@/types/interfaces/memory";
+import { MemoryContactCreateDTO, MemoryContactUpdateDTO, MemoryCreateReq, MemoryIdReq, MemoryListReq, MemoryUpdateReq } from "@/types/interfaces/memory";
+
+function isUnsignedIntLiteral(value: string): boolean {
+  if (value.length == 0) {
+    return false;
+  }
+  for (let i = 0; i < value.length; i++) {
+    const ch = value.charAt(i);
+    if (ch < "0" || ch > "9") {
+      return false;
+    }
+  }
+  return true;
+}
+
+function pushJsonString(parts: string[], key: string, value: string | null): void {
+  if (value == null) {
+    return;
+  }
+  parts.push(`"${key}":${JSON.stringify(value)}`);
+}
+
+function pushJsonBool(parts: string[], key: string, value: boolean | null): void {
+  if (value == null) {
+    return;
+  }
+  const literal = value == true ? "true" : "false";
+  parts.push(`"${key}":${literal}`);
+}
+
+function pushJsonInt(parts: string[], key: string, value: number | null): void {
+  if (value == null) {
+    return;
+  }
+  parts.push(`"${key}":${value}`);
+}
+
+/**
+ * 构建 MemoryCreateReq 请求体。只写出非 null 字段；
+ * contactId 按十进制数字字面量拼接，避免雪花 ID 经 number 丢精度。
+ */
+export function buildMemoryCreateBody(data: MemoryCreateReq): string {
+  const parts: string[] = [];
+  pushJsonString(parts, "category", data.category);
+  pushJsonString(parts, "subCategory", data.subCategory);
+  pushJsonString(parts, "fieldName", data.fieldName);
+  pushJsonString(parts, "content", data.content);
+  if (data.scopes != null) {
+    parts.push(`"scopes":${JSON.stringify(data.scopes)}`);
+  }
+  pushJsonString(parts, "strength", data.strength);
+  pushJsonBool(parts, "isSensitive", data.isSensitive);
+  if (data.contactId != null && isUnsignedIntLiteral(data.contactId)) {
+    parts.push(`"contactId":${data.contactId}`);
+  }
+  return `{${parts.join(",")}}`;
+}
+
+/**
+ * 构建 MemoryUpdateReq 请求体。
+ * 只写出非 null 字段；id 按十进制数字字面量拼接，避免雪花 ID 经 number 丢精度。
+ * content 传空字符串服务端会报错，调用方不改内容时须保持 null。
+ */
+export function buildMemoryUpdateBody(data: MemoryUpdateReq): string {
+  const parts: string[] = [];
+  if (isUnsignedIntLiteral(data.id)) {
+    parts.push(`"id":${data.id}`);
+  }
+  pushJsonString(parts, "category", data.category);
+  pushJsonString(parts, "subCategory", data.subCategory);
+  pushJsonString(parts, "fieldName", data.fieldName);
+  pushJsonString(parts, "content", data.content);
+  if (data.scopes != null) {
+    parts.push(`"scopes":${JSON.stringify(data.scopes)}`);
+  }
+  pushJsonString(parts, "strength", data.strength);
+  pushJsonBool(parts, "isSensitive", data.isSensitive);
+  return `{${parts.join(",")}}`;
+}
+
+/**
+ * 手动记一条（档案类需 fieldName；保存后立即生效，来源=手动记录）。
+ * 记在云助理名下，来源=manual，无需确认。
+ * 校验：一级分类必须为 profile/preference/habit/fact/goal 之一；档案类（profile）必须填 fieldName；
+ * 内容最长 2000 字、字段名最长 100 字。传 contactId 时该联系人须归属当前用户且为普通联系人。
+ * @param data 要创建的字段；不需要的字段保持 null
+ * @returns data 为 MemoryItemDto。业务成功码为 0000。id、contactId 按字符串读取
+ */
+export async function apiMemoryCreate(data: MemoryCreateReq): Promise<RequestResponse<MemoryItemDto>> {
+  return await request({
+    url: "/api/memory/create",
+    method: "POST",
+    data: buildMemoryCreateBody(data),
+  });
+}
+
+/**
+ * 编辑记忆（null 字段不更新）。
+ * 只改传入的非 null 字段。校验：改分类时必须为合法一级分类；改成 / 保持档案类时 fieldName 不能为空；
+ * content 传空字符串会报错（不改请传 null）。
+ * 归属不是当前用户云助理的记忆按不存在处理。
+ * @param data 只填需要修改的字段；其余保持 null
+ * @returns 更新后的记忆条目。业务成功码为 0000。id、contactId 按字符串读取
+ */
+export async function apiMemoryUpdate(data: MemoryUpdateReq): Promise<RequestResponse<MemoryItemDto>> {
+  return await request({
+    url: "/api/memory/update",
+    method: "POST",
+    data: buildMemoryUpdateBody(data),
+  });
+}
+
+/** 构建 MemoryIdReq 请求体（/detail、/delete、/contact/delete 共用）；id 不是十进制数字时输出 {}。 */
+export function buildMemoryIdBody(data: MemoryIdReq): string {
+  if (!isUnsignedIntLiteral(data.id)) {
+    return "{}";
+  }
+  return `{"id":${data.id}}`;
+}
+
+/** 构建 MemoryContactCreateDTO 请求体：null 字段不写入。 */
+export function buildMemoryContactCreateBody(data: MemoryContactCreateDTO): string {
+  const parts: string[] = [];
+  pushJsonString(parts, "name", data.name);
+  pushJsonString(parts, "remark", data.remark);
+  return `{${parts.join(",")}}`;
+}
+
+/** 构建 MemoryContactUpdateDTO 请求体：null 字段不写入；id 按十进制数字字面量拼接。 */
+export function buildMemoryContactUpdateBody(data: MemoryContactUpdateDTO): string {
+  const parts: string[] = [];
+  if (isUnsignedIntLiteral(data.id)) {
+    parts.push(`"id":${data.id}`);
+  }
+  pushJsonString(parts, "name", data.name);
+  pushJsonString(parts, "remark", data.remark);
+  return `{${parts.join(",")}}`;
+}
+
+/**
+ * 构建 MemoryListReq 请求体（/list、/recent/list、/contact/list 共用）。
+ * 只写出非 null 字段；contactId 按十进制数字字面量拼接，避免雪花 ID 经 number 丢精度。
+ */
+export function buildMemoryListBody(data: MemoryListReq | null): string {
+  if (data == null) {
+    return "{}";
+  }
+  const parts: string[] = [];
+  pushJsonString(parts, "category", data.category);
+  pushJsonString(parts, "subCategory", data.subCategory);
+  if (data.contactId != null && isUnsignedIntLiteral(data.contactId)) {
+    parts.push(`"contactId":${data.contactId}`);
+  }
+  pushJsonString(parts, "keyword", data.keyword);
+  pushJsonInt(parts, "page", data.page);
+  pushJsonInt(parts, "pageSize", data.pageSize);
+  return `{${parts.join(",")}}`;
+}
+
+/**
+ * 最近新增：最近 7 天内云助理新增的记忆（对话写入 + 推断），不分分类，新的在前。
+ * 排除用户手动记录的（manual），不分分类、含联系人记忆，按创建时间倒序。
+ * 只用 keyword / page / pageSize，分类与 contactId 忽略；req 可不传。
+ * @param data 查询条件，可不传
+ * @returns data 为 MemoryListResultDto。业务成功码为 0000。total 按字符串读取
+ */
+export async function apiMemoryRecentList(data: MemoryListReq | null = null): Promise<RequestResponse<MemoryListResultDto>> {
+  return await request({
+    url: "/api/memory/recent/list",
+    method: "POST",
+    data: buildMemoryListBody(data),
+  });
+}
+
+/**
+ * 记忆列表（本人记忆；contactId 非空时查联系人记忆；keyword 模糊匹配）。
+ * 只看云助理名下的生效记忆，按修改时间倒序；不传 contactId 时只返回本人记忆
+ * （联系人记忆在联系人详情页看）。用户还没有云助理时返回空页。
+ * category / subCategory 按一级 / 二级分类筛选；keyword 模糊匹配字段名 / 记忆内容；page 从 1 开始。
+ * @param data 查询条件，可不传
+ * @returns data 为 MemoryListResultDto。业务成功码为 0000。total 按字符串读取
+ */
+export async function apiMemoryList(data: MemoryListReq | null = null): Promise<RequestResponse<MemoryListResultDto>> {
+  return await request({
+    url: "/api/memory/list",
+    method: "POST",
+    data: buildMemoryListBody(data),
+  });
+}
+
+/**
+ * 记忆详情。请求体为 MemoryIdReq，只传 id。
+ * 记忆必须归属当前用户且在云助理名下，否则按不存在处理。
+ * @param data 记忆 ID
+ * @returns data 为 MemoryItemDto。业务成功码为 0000。id、contactId 按字符串读取
+ */
+export async function apiMemoryDetail(data: MemoryIdReq): Promise<RequestResponse<MemoryItemDto>> {
+  return await request({
+    url: "/api/memory/detail",
+    method: "POST",
+    data: buildMemoryIdBody(data),
+  });
+}
+
+/**
+ * 删除记忆（软删）：status 置为 deleted；只能删云助理名下的记忆。
+ * 请求体为 MemoryIdReq，只传 id。软删不做物理删除，详情 / 列表查询会按不存在处理。
+ * @param data 记忆 ID
+ * @returns data 为是否成功（boolean）。业务成功码为 0000
+ */
+export async function apiMemoryDelete(data: MemoryIdReq): Promise<RequestResponse<boolean>> {
+  return await request({
+    url: "/api/memory/delete",
+    method: "POST",
+    data: buildMemoryIdBody(data),
+  });
+}
+
+/**
+ * 新建联系人（普通联系人，归当前用户）。称呼必填，最长 100 字；备注最长 500 字。
+ * @param data 称呼与备注
+ * @returns data 为 MemoryContactDTO。业务成功码为 0000。id、tenantId、userId、agentId 按字符串读取
+ */
+export async function apiMemoryContactCreate(data: MemoryContactCreateDTO): Promise<RequestResponse<MemoryContactDTO>> {
+  return await request({
+    url: "/api/memory/contact/create",
+    method: "POST",
+    data: buildMemoryContactCreateBody(data),
+  });
+}
+
+/**
+ * 编辑联系人（备注 / 称呼）：null 字段不更新；称呼最长 100 字，备注最长 500 字。
+ * @param data 联系人 ID 及要修改的称呼 / 备注；不需要修改的字段保持 null
+ * @returns data 为 MemoryContactDTO。业务成功码为 0000。id、tenantId、userId、agentId 按字符串读取
+ */
+export async function apiMemoryContactUpdate(data: MemoryContactUpdateDTO): Promise<RequestResponse<MemoryContactDTO>> {
+  return await request({
+    url: "/api/memory/contact/update",
+    method: "POST",
+    data: buildMemoryContactUpdateBody(data),
+  });
+}
+
+/**
+ * 联系人列表（带生效记忆条数）。只返回普通联系人（person），按修改时间倒序；
+ * memoryCount 只算云助理写的生效记忆。req 可不传，只用 keyword（模糊匹配称呼 / 备注），分页字段忽略。
+ * @param data 查询条件，可不传
+ * @returns data 为 MemoryContactDTO 数组。业务成功码为 0000。id、tenantId、userId、agentId 按字符串读取
+ */
+export async function apiMemoryContactList(data: MemoryListReq | null = null): Promise<RequestResponse<MemoryContactDTO[]>> {
+  return await request({
+    url: "/api/memory/contact/list",
+    method: "POST",
+    data: buildMemoryListBody(data),
+  });
+}
+
+/**
+ * 不再记这个人：软删联系人，并联动软删该联系人名下的全部记忆。
+ * 请求体为 MemoryIdReq，只传联系人 id。
+ * @param data 联系人 ID
+ * @returns data 为联动删除的记忆条数（number）。业务成功码为 0000
+ */
+export async function apiMemoryContactDelete(data: MemoryIdReq): Promise<RequestResponse<number>> {
+  return await request({
+    url: "/api/memory/contact/delete",
+    method: "POST",
+    data: buildMemoryIdBody(data),
+  });
+}
+
+/**
+ * 记忆首页汇总：分类 Tab 计数 + 联系人数 + 最近新增数。
+ * 只统计云助理名下的生效记忆；用户还没有云助理时各项计数为 0。
+ * 无请求参数，Content-Type 为 application/x-www-form-urlencoded。
+ * @returns data 为 MemorySummaryDto。业务成功码为 0000。contactCount、recentAddedCount 按字符串读取
+ */
+export async function apiMemorySummary(): Promise<RequestResponse<MemorySummaryDto>> {
+  const header = new UTSJSONObject();
+  header["Content-Type"] = "application/x-www-form-urlencoded";
+  return await request({
+    url: "/api/memory/summary",
+    method: "POST",
+    header: header,
+    suppressErrorToast: true,
+  });
+}

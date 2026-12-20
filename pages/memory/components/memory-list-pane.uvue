@@ -1,0 +1,398 @@
+<template>
+  <!-- 单个记忆 Tab 的列表：记忆分类 / 联系人列表 / 联系人名下记忆共用 -->
+  <view class="memory-pane">
+    <!-- 空态放在滚动区外，flex:1 后在内容区垂直居中 -->
+    <view v-if="loaded && items.length == 0" class="memory-pane__empty">
+      <text class="memory-pane__empty-text">{{ emptyText }}</text>
+    </view>
+    <scroll-view
+      v-if="!(loaded && items.length == 0)"
+      class="memory-pane__scroll"
+      direction="vertical"
+      :show-scrollbar="false"
+      :refresher-enabled="true"
+      :refresher-triggered="refreshing"
+      @refresherrefresh="onRefresh"
+      @refresherrestore="onRefreshEnd"
+      @refresherabort="onRefreshEnd"
+      @scrolltolower="loadMore"
+    >
+      <view v-if="items.length > 0" class="memory-pane__card">
+        <view v-for="(item, index) in items" :key="item.id" class="memory-pane__row" @click="openRow(item)">
+          <text class="memory-pane__row-label text-ellipsis" :lines="1">{{ item.label }}</text>
+          <view class="memory-pane__row-main">
+            <text class="memory-pane__row-content" :lines="2">{{ item.content }}</text>
+            <view v-if="item.sensitive" class="memory-pane__sensitive">
+              <text class="memory-pane__sensitive-text">{{ t("Mobile.Memory.sensitive") }}</text>
+            </view>
+          </view>
+          <text v-if="item.meta.length > 0" class="memory-pane__row-meta">{{ item.meta }}</text>
+          <svg-icon name="icon-a-Chevronright" size="14" unit="px" color="#c9cdd4" />
+          <view v-if="index < items.length - 1" class="memory-pane__row-divider"></view>
+        </view>
+      </view>
+      <view v-if="loadingMore" class="memory-pane__loading">
+        <text class="memory-pane__loading-text">{{ t("Mobile.Page.loadingMore") }}</text>
+      </view>
+      <view class="memory-pane__scroll-space"></view>
+    </scroll-view>
+  </view>
+</template>
+
+<script setup lang="uts">
+  import { computed, onMounted, ref, watch } from "vue";
+  import { SUCCESS_CODE } from "@/constants/codes.constants";
+  import { apiResCode, apiResData } from "@/utils/apiResponse";
+  import { apiMemoryContactList, apiMemoryList } from "@/servers/memory.uts";
+  import { MemoryListReq } from "@/types/interfaces/memory";
+  import { emptyI18nParams, t as translateFn } from "@/utils/i18n";
+  import { MemoryRow, memoryParseContactRows, memoryParseList } from "../memoryHelpers.uts";
+
+  const props = withDefaults(
+    defineProps<{
+      /** 一级分类；空串且无 contactId 时表示联系人列表 */
+      category?: string;
+      /** 联系人 ID：非空时查该联系人名下的记忆 */
+      contactId?: string;
+      /** 当前是否可见（当前 Tab 或横滑预览目标） */
+      active?: boolean;
+      /** 页面 onShow 递增，触发当前可见 Tab 刷新 */
+      refreshToken?: number;
+      /** Tab 索引，随空态事件回传页面，用于控制提示文案显隐 */
+      paneIndex?: number;
+    }>(),
+    {
+      category: "",
+      contactId: "",
+      active: false,
+      refreshToken: 0,
+      paneIndex: -1,
+    },
+  );
+
+  const emit = defineEmits<{
+    (e: "refresh"): void;
+    (e: "empty", index: number, isEmpty: boolean): void;
+  }>();
+
+  const PAGE_SIZE = 20;
+  const t = (key: string): string => translateFn(key, emptyI18nParams(), "");
+
+  const items = ref<MemoryRow[]>([]);
+  const loaded = ref<boolean>(false);
+  const refreshing = ref<boolean>(false);
+  const loadingMore = ref<boolean>(false);
+  let currentPage = 1;
+  let hasMore = false;
+  let listSeq = 0;
+
+  /** 可选 prop 归一为普通字符串，避免 Android 未传值时直接读 length 触发空指针。 */
+  const categoryValue = computed((): string => {
+    const raw = props.category;
+    return raw == null ? "" : `${raw}`;
+  });
+
+  const contactIdValue = computed((): string => {
+    const raw = props.contactId;
+    return raw == null ? "" : `${raw}`;
+  });
+
+  const isContactList = computed((): boolean => contactIdValue.value.length == 0 && categoryValue.value.length == 0);
+
+  const emptyText = computed((): string => {
+    if (contactIdValue.value.length > 0) {
+      return t("Mobile.Memory.contactMemoriesEmpty");
+    }
+    if (isContactList.value) {
+      return t("Mobile.ContactPick.noContacts");
+    }
+    return t("Mobile.Memory.empty");
+  });
+
+  function notifyEmptyState(): void {
+    const raw = props.paneIndex;
+    let index = -1;
+    if (typeof raw == "number") {
+      index = raw as number;
+    } else if (raw != null) {
+      const parsed = parseInt(`${raw}`);
+      if (!isNaN(parsed)) {
+        index = parsed;
+      }
+    }
+    emit("empty", index, loaded.value && items.value.length == 0);
+  }
+
+  function buildListReq(pageNo: number): MemoryListReq {
+    const req = new MemoryListReq();
+    if (contactIdValue.value.length > 0) {
+      req.contactId = contactIdValue.value;
+    } else {
+      req.category = categoryValue.value;
+    }
+    req.page = pageNo;
+    req.pageSize = PAGE_SIZE;
+    return req;
+  }
+
+  async function reloadList(fromPull: boolean = false): Promise<void> {
+    const seq = ++listSeq;
+    currentPage = 1;
+    hasMore = false;
+    loadingMore.value = false;
+    if (isContactList.value) {
+      try {
+        const res = await apiMemoryContactList(null);
+        if (seq != listSeq) {
+          return;
+        }
+        items.value = apiResCode(res) == SUCCESS_CODE ? memoryParseContactRows(apiResData<any>(res)) : [];
+        loaded.value = true;
+        notifyEmptyState();
+      } catch (_e) {
+        if (seq == listSeq) {
+          items.value = [];
+          loaded.value = true;
+          notifyEmptyState();
+        }
+      }
+      if (fromPull && seq == listSeq) {
+        refreshing.value = false;
+      }
+      return;
+    }
+    try {
+      const res = await apiMemoryList(buildListReq(1));
+      if (seq != listSeq) {
+        return;
+      }
+      if (apiResCode(res) == SUCCESS_CODE) {
+        const pageData = memoryParseList(apiResData<any>(res));
+        items.value = pageData.rows;
+        hasMore = pageData.rows.length < pageData.total;
+      } else {
+        items.value = [];
+        hasMore = false;
+      }
+      loaded.value = true;
+      notifyEmptyState();
+    } catch (_e) {
+      if (seq == listSeq) {
+        items.value = [];
+        hasMore = false;
+        loaded.value = true;
+        notifyEmptyState();
+      }
+    }
+    if (fromPull && seq == listSeq) {
+      refreshing.value = false;
+    }
+  }
+
+  async function loadMore(): Promise<void> {
+    if (isContactList.value || !loaded.value || loadingMore.value || !hasMore) {
+      return;
+    }
+    loadingMore.value = true;
+    const seq = listSeq;
+    const nextPage = currentPage + 1;
+    try {
+      const res = await apiMemoryList(buildListReq(nextPage));
+      if (seq != listSeq) {
+        return;
+      }
+      if (apiResCode(res) == SUCCESS_CODE) {
+        const pageData = memoryParseList(apiResData<any>(res));
+        if (pageData.rows.length > 0) {
+          const merged: MemoryRow[] = [];
+          for (let i = 0; i < items.value.length; i++) {
+            merged.push(items.value[i]);
+          }
+          for (let i = 0; i < pageData.rows.length; i++) {
+            merged.push(pageData.rows[i]);
+          }
+          items.value = merged;
+          currentPage = nextPage;
+        }
+        hasMore = items.value.length < pageData.total && pageData.rows.length > 0;
+      } else {
+        hasMore = false;
+      }
+    } catch (_e) {
+      // 加载更多失败时保留已加载列表，等待下次触底重试
+    }
+    if (seq == listSeq) {
+      loadingMore.value = false;
+    }
+  }
+
+  function onRefresh(): void {
+    refreshing.value = true;
+    emit("refresh");
+    reloadList(true);
+  }
+
+  function onRefreshEnd(): void {
+    refreshing.value = false;
+  }
+
+  function openRow(item: MemoryRow): void {
+    if (item.kind == "contact") {
+      if (item.id.length == 0) {
+        return;
+      }
+      let url = "/pages/memory/memory?contactId=" + encodeURIComponent(item.id);
+      if (item.label.length > 0) {
+        url = url + "&contactName=" + encodeURIComponent(item.label);
+      }
+      uni.navigateTo({ url: url });
+      return;
+    }
+    if (item.id.length == 0) {
+      return;
+    }
+    uni.navigateTo({ url: "/pages/memory/memory-detail?id=" + encodeURIComponent(item.id) });
+  }
+
+  watch(
+    () => props.active,
+    (isActive: boolean): void => {
+      if (isActive) {
+        reloadList(false);
+      }
+    },
+  );
+
+  watch(
+    () => props.refreshToken,
+    (_token: number): void => {
+      if (props.active == true && loaded.value) {
+        reloadList(false);
+      }
+    },
+  );
+
+  onMounted((): void => {
+    if (props.active == true) {
+      reloadList(false);
+    }
+  });
+</script>
+
+<style lang="scss" scoped>
+  .memory-pane {
+    flex: 1;
+    width: 100%;
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .memory-pane__scroll {
+    flex: 1;
+    width: 100%;
+    height: 100%;
+    min-height: 0;
+  }
+
+  .memory-pane__empty {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .memory-pane__empty-text {
+    font-size: 14px;
+    color: #9a9aa3;
+  }
+
+  .memory-pane__card {
+    margin: 0 12px;
+    border-radius: 12px;
+    background-color: #ffffff;
+    overflow: hidden;
+  }
+
+  .memory-pane__row {
+    position: relative;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    min-height: 52px;
+    padding: 13px 14px;
+  }
+
+  .memory-pane__row-label {
+    width: 68px;
+    flex-shrink: 0;
+    margin-right: 12px;
+    font-size: 14px;
+    color: #8a8a93;
+    line-height: 20px;
+  }
+
+  .memory-pane__row-main {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .memory-pane__row-content {
+    flex: 1;
+    font-size: 15px;
+    line-height: 21px;
+    color: #1a1a1a;
+  }
+
+  .memory-pane__sensitive {
+    flex-shrink: 0;
+    margin-left: 8px;
+    padding: 1px 6px;
+    border-radius: 4px;
+    background-color: #ffecec;
+  }
+
+  .memory-pane__sensitive-text {
+    font-size: 11px;
+    line-height: 16px;
+    color: #e5484d;
+  }
+
+  .memory-pane__row-meta {
+    flex-shrink: 0;
+    margin-left: 8px;
+    font-size: 12px;
+    color: #9a9aa3;
+  }
+
+  .memory-pane__row-divider {
+    position: absolute;
+    left: 14px;
+    right: 0;
+    bottom: 0;
+    height: 1px;
+    background-color: #f2f2f5;
+  }
+
+  .memory-pane__loading {
+    padding: 12px 0;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .memory-pane__loading-text {
+    font-size: 12px;
+    color: #9a9aa3;
+  }
+
+  .memory-pane__scroll-space {
+    height: 12px;
+  }
+</style>

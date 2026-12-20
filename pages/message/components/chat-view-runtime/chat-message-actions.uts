@@ -8,7 +8,10 @@ import { apiImDeleteMsg, apiImMsgAddReaction, apiImRecentEmojis, apiImRecordEmoj
 import { apiFavoriteAddImMessage } from "@/servers/favorite";
 import { getCachedContactRemarks } from "@/utils/im/contactRemarkCache";
 import { FavoriteSourceMeta } from "@/utils/favoriteSourceMeta.uts";
-import { rememberFavoriteSource } from "@/utils/favoriteSourceStore";
+import { persistFavoriteVideoCover, rememberFavoriteSource } from "@/utils/favoriteSourceStore";
+// #ifdef APP
+import { buildVideoCover } from "@/uni_modules/nuwax-video-cover";
+// #endif
 import { RequestResponse } from "@/types/interfaces/request";
 import { MsgActionItem } from "@/types/interfaces/msgActionItem";
 import { apiResCode, apiResData, apiResMessage } from "@/utils/apiResponse";
@@ -1086,6 +1089,10 @@ export class ChatMessageActions {
     const meta = new FavoriteSourceMeta();
     meta.sourceName = this.favoriteSourceName();
     meta.sourceType = "im";
+    if (msg.videoUrl.length > 0) {
+      meta.videoUrl = msg.videoUrl;
+      meta.videoCoverPath = msg.videoCoverUrl;
+    }
     this.fillFavoriteLinkMeta(meta, msg);
     if (msg.msgType != "merge_forward") {
       return meta;
@@ -1133,6 +1140,29 @@ export class ChatMessageActions {
     return meta;
   }
 
+  /** 视频收藏封面：优先用聊天页已取到的首帧；缺失时用可播地址现场取一帧（仅 App）。 */
+  private resolveFavoriteVideoCover(msg: ImMsgRow): Promise<string> {
+    if (msg.videoUrl.length == 0) {
+      return Promise.resolve("");
+    }
+    if (msg.videoCoverUrl.length > 0) {
+      return Promise.resolve(msg.videoCoverUrl);
+    }
+    // #ifdef APP
+    const source = msg.videoPlayUrl.length > 0
+      ? msg.videoPlayUrl
+      : (msg.videoLocalSource.length > 0 ? msg.videoLocalSource : "");
+    if (source.length > 0) {
+      return new Promise<string>((resolve) => {
+        buildVideoCover(source, (path: string): void => {
+          resolve(path);
+        });
+      });
+    }
+    // #endif
+    return Promise.resolve("");
+  }
+
   /** 长按「收藏」：把当前 IM 消息收藏到我的收藏（source=im + convId + msgIds）。 */
   private async handleActionFavorite(msg: ImMsgRow): Promise<void> {
     const convId = this.view.session.convId.value;
@@ -1145,7 +1175,14 @@ export class ChatMessageActions {
       if (apiResCode(res) == SUCCESS_CODE) {
         const favoriteId = this.favoriteResultId(res);
         if (favoriteId.length > 0) {
-          rememberFavoriteSource(favoriteId, this.favoriteSourceMetaOf(msg));
+          const meta = this.favoriteSourceMetaOf(msg);
+          if (msg.videoUrl.length > 0) {
+            const cover = await this.resolveFavoriteVideoCover(msg);
+            if (cover.length > 0) {
+              meta.videoCoverPath = await persistFavoriteVideoCover(favoriteId, cover);
+            }
+          }
+          rememberFavoriteSource(favoriteId, meta);
         }
         uni.showToast({ title: t("Mobile.Message.favoriteSuccess"), icon: "none" });
       } else {

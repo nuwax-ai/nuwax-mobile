@@ -68,6 +68,8 @@ export class FavoriteRow {
   previewLines: string[] = [] as string[];
   /** 链接收藏的完整链接地址。 */
   linkUrl: string = "";
+  /** 是否展示链接地址行：仅纯链接展示，卡片类链接不展示地址。 */
+  showLinkUrl: boolean = false;
 }
 
 /** 标签及条数（摘要接口返回）。 */
@@ -276,6 +278,83 @@ function mergeTitleOf(local: FavoriteSourceMeta, myDisplayName: string): string 
   return translateFn("Mobile.Favorite.mergeRecordTitle", emptyI18nParams(), "");
 }
 
+function hostOfUrl(url: string): string {
+  let rest = url.trim().toLowerCase();
+  if (rest.indexOf("https://") == 0) {
+    rest = rest.substring(8);
+  } else if (rest.indexOf("http://") == 0) {
+    rest = rest.substring(7);
+  } else {
+    const scheme = rest.indexOf("://");
+    if (scheme >= 0) {
+      rest = rest.substring(scheme + 3);
+    }
+  }
+  const slash = rest.indexOf("/");
+  if (slash >= 0) rest = rest.substring(0, slash);
+  const query = rest.indexOf("?");
+  if (query >= 0) rest = rest.substring(0, query);
+  const hash = rest.indexOf("#");
+  if (hash >= 0) rest = rest.substring(0, hash);
+  const at = rest.lastIndexOf("@");
+  if (at >= 0) rest = rest.substring(at + 1);
+  const colon = rest.indexOf(":");
+  if (colon >= 0) rest = rest.substring(0, colon);
+  return rest;
+}
+
+/** 纯链接收藏：标题为空、标题本身是 URL，或标题只是链接域名（如 testagent.xspaceagi.com）。 */
+export function isPureLinkFavorite(row: FavoriteRow): boolean {
+  if (row.itemType != "link" || row.linkUrl.length == 0) {
+    return false;
+  }
+  const title = row.title.trim().toLowerCase();
+  if (title.length == 0) {
+    return true;
+  }
+  const url = row.linkUrl.trim().toLowerCase();
+  if (title == url) {
+    return true;
+  }
+  if (title.indexOf("http://") == 0 || title.indexOf("https://") == 0) {
+    return true;
+  }
+  const host = hostOfUrl(row.linkUrl);
+  if (host.length == 0) {
+    return false;
+  }
+  if (title == host) {
+    return true;
+  }
+  if (host.indexOf("www.") == 0 && title == host.substring(4)) {
+    return true;
+  }
+  return false;
+}
+
+/** 链接卡片正文展示：纯链接只展示链接地址，隐藏标题/摘要；否则恢复正常标题/摘要。 */
+export function syncFavoriteLinkText(row: FavoriteRow): void {
+  if (row.itemType != "link") {
+    return;
+  }
+  if (isPureLinkFavorite(row)) {
+    row.primaryText = "";
+    row.secondaryText = "";
+    row.previewLines = [] as string[];
+    row.showLinkUrl = row.linkUrl.length > 0;
+    return;
+  }
+  row.showLinkUrl = false;
+  row.primaryText = row.title.length > 0
+    ? row.title
+    : (row.summary.length > 0 ? row.summary : row.typeLabel);
+  if (row.title.length > 0 && row.summary.length > 0 && row.summary != row.title && row.summary != row.linkUrl) {
+    row.secondaryText = row.summary;
+  } else {
+    row.secondaryText = "";
+  }
+}
+
 /** 应用本地来源信息与当前用户昵称，重算卡片左下角展示与合并转发预览。 */
 export function applyFavoriteLocalMeta(
   row: FavoriteRow,
@@ -326,6 +405,10 @@ export function applyFavoriteLocalMeta(
     if (row.coverUrl.length == 0 && local != null && local.linkImageUrl.length > 0) {
       row.coverUrl = local.linkImageUrl;
     }
+    syncFavoriteLinkText(row);
+  }
+  if (row.itemType == "video" && local != null && row.coverUrl.length == 0 && local.videoCoverPath.length > 0) {
+    row.coverUrl = local.videoCoverPath;
   }
 
   if (row.isNote) {
@@ -408,6 +491,9 @@ export function mapFavoriteRow(raw: UTSJSONObject, now: Date): FavoriteRow {
     } else if (row.title.length > 0 && row.summary.length > 0 && row.summary != row.title) {
       row.secondaryText = row.summary;
     }
+  }
+  if (row.itemType == "link") {
+    syncFavoriteLinkText(row);
   }
   applyFavoriteLocalMeta(row, null, "");
   return row;
@@ -529,4 +615,102 @@ export function appendUniqueFavoriteRows(
     merged.push(row);
   }
   return merged;
+}
+
+/** 从收藏详情回包中提取链接地址（content 结构随 itemType 变化，做多候选键兼容）。 */
+export function extractFavoriteDetailLinkUrl(raw: any | null): string {
+  if (raw == null) {
+    return "";
+  }
+  let obj: UTSJSONObject | null = null;
+  if (typeof raw == "string") {
+    const text = `${raw}`.trim();
+    if (text.length > 0 && text.charAt(0) == "{") {
+      obj = JSON.parse(text) as UTSJSONObject | null;
+    }
+  } else {
+    obj = raw as UTSJSONObject;
+  }
+  if (obj == null) {
+    return "";
+  }
+  const keys = ["url", "linkUrl", "sourceUrl", "targetUrl", "href", "link"];
+  for (let i = 0; i < keys.length; i++) {
+    const direct = readText(obj, keys[i]).trim();
+    if (direct.length > 0) {
+      return direct;
+    }
+  }
+  const contentRaw = obj["content"];
+  if (contentRaw == null) {
+    return "";
+  }
+  let contentObj: UTSJSONObject | null = null;
+  if (typeof contentRaw == "string") {
+    const text = `${contentRaw}`.trim();
+    if (text.length > 0 && text.charAt(0) == "{") {
+      contentObj = JSON.parse(text) as UTSJSONObject | null;
+    }
+  } else {
+    contentObj = contentRaw as UTSJSONObject;
+  }
+  if (contentObj == null) {
+    return "";
+  }
+  for (let i = 0; i < keys.length; i++) {
+    const value = readText(contentObj, keys[i]).trim();
+    if (value.length > 0) {
+      return value;
+    }
+  }
+  return "";
+}
+
+/** 从收藏详情回包中提取来源 IM 会话 ID（sourceRef），用于补取来源会话名称。 */
+export function extractFavoriteDetailSourceRef(raw: any | null): string {
+  if (raw == null) {
+    return "";
+  }
+  let obj: UTSJSONObject | null = null;
+  if (typeof raw == "string") {
+    const text = `${raw}`.trim();
+    if (text.length > 0 && text.charAt(0) == "{") {
+      obj = JSON.parse(text) as UTSJSONObject | null;
+    }
+  } else {
+    obj = raw as UTSJSONObject;
+  }
+  if (obj == null) {
+    return "";
+  }
+  const keys = ["sourceRef", "convId", "conversationId"];
+  for (let i = 0; i < keys.length; i++) {
+    const direct = readText(obj, keys[i]).trim();
+    if (direct.length > 0 && direct != "0") {
+      return direct;
+    }
+  }
+  const contentRaw = obj["content"];
+  if (contentRaw == null) {
+    return "";
+  }
+  let contentObj: UTSJSONObject | null = null;
+  if (typeof contentRaw == "string") {
+    const text = `${contentRaw}`.trim();
+    if (text.length > 0 && text.charAt(0) == "{") {
+      contentObj = JSON.parse(text) as UTSJSONObject | null;
+    }
+  } else {
+    contentObj = contentRaw as UTSJSONObject;
+  }
+  if (contentObj == null) {
+    return "";
+  }
+  for (let i = 0; i < keys.length; i++) {
+    const value = readText(contentObj, keys[i]).trim();
+    if (value.length > 0 && value != "0") {
+      return value;
+    }
+  }
+  return "";
 }

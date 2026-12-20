@@ -5,11 +5,15 @@ import {
   buildFavoriteListBody,
   buildFavoriteTypeTabs,
   computeFavoriteHasMore,
+  extractFavoriteDetailLinkUrl,
+  extractFavoriteDetailSourceRef,
   formatFavoriteTime,
+  isPureLinkFavorite,
+  syncFavoriteLinkText,
   parseFavoriteListData,
   parseFavoriteSummaryTags,
 } from "@/utils/favorite.uts";
-import { apiFavoriteAddImMessage } from "@/servers/favorite.uts";
+import { apiFavoriteAddImMessage, apiFavoriteDelete, apiFavoriteDetail } from "@/servers/favorite.uts";
 import { FavoriteSourceMeta } from "@/utils/favoriteSourceMeta.uts";
 
 const requestMock = vi.hoisted(() => vi.fn());
@@ -283,6 +287,7 @@ describe("收藏列表", () => {
     }, now).rows[0];
     expect(fromServer.linkUrl).toBe("https://example.com/a/b?c=1");
     expect(fromServer.secondaryText).toBe("摘要");
+    expect(fromServer.showLinkUrl).toBe(false);
 
     const fromSummary = parseFavoriteListData({
       total: 1,
@@ -309,5 +314,94 @@ describe("收藏列表", () => {
     applyFavoriteLocalMeta(localRow, meta, "小明");
     expect(localRow.linkUrl).toBe("https://example.com/full");
     expect(localRow.coverUrl).toBe("https://example.com/cover.jpg");
+  });
+
+  it("删除收藏以 ids 数组提交雪花号", async () => {
+    requestMock.mockReset();
+    requestMock.mockResolvedValue({ code: "0000", data: 1 });
+    await apiFavoriteDelete(["225429701454200828", "225429701454200829"]);
+    expect(requestMock).toHaveBeenCalledWith({
+      url: "/api/favorite/delete",
+      method: "POST",
+      data: '{"ids":[225429701454200828,225429701454200829]}',
+      suppressErrorToast: true,
+    });
+    await expect(apiFavoriteDelete([])).rejects.toThrow();
+    await expect(apiFavoriteDelete(["abc"])).rejects.toThrow();
+    expect(requestMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("详情接口可补取链接地址，支持顶层或 content 内字段", async () => {
+    expect(extractFavoriteDetailLinkUrl({ url: "https://a.example/x" })).toBe("https://a.example/x");
+    expect(extractFavoriteDetailLinkUrl({ content: { linkUrl: "https://b.example/y" } })).toBe("https://b.example/y");
+    expect(extractFavoriteDetailLinkUrl({ content: '{"url":"https://c.example/z"}' })).toBe("https://c.example/z");
+
+    requestMock.mockReset();
+    requestMock.mockResolvedValue({ code: "0000", data: { id: "1", content: { url: "https://d.example" } } });
+    await apiFavoriteDetail("225429701454200828");
+    expect(requestMock).toHaveBeenCalledWith({
+      url: "/api/favorite/detail",
+      method: "POST",
+      data: '{"id":225429701454200828}',
+      suppressErrorToast: true,
+    });
+    await expect(apiFavoriteDetail("abc")).rejects.toThrow();
+  });
+
+  it("纯链接收藏（标题只是域名或 URL）只展示链接地址", () => {
+    const pure = parseFavoriteListData({
+      total: 1,
+      items: [{
+        id: "40",
+        itemType: "link",
+        title: "testagent.xspaceagi.com",
+        summary: "//testagent.xspaceagi.com/repo/doc/abc",
+        url: "https://testagent.xspaceagi.com/repo/doc/abc",
+        tags: [],
+      }],
+    }, now).rows[0];
+    expect(isPureLinkFavorite(pure)).toBe(true);
+    expect(pure.linkUrl).toBe("https://testagent.xspaceagi.com/repo/doc/abc");
+    expect(pure.primaryText).toBe("");
+    expect(pure.secondaryText).toBe("");
+    expect(pure.showLinkUrl).toBe(true);
+
+    const titled = parseFavoriteListData({
+      total: 1,
+      items: [{
+        id: "41",
+        itemType: "link",
+        title: "女娲平台发布说明",
+        summary: "本次更新内容",
+        url: "https://example.com/news/1",
+        tags: [],
+      }],
+    }, now).rows[0];
+    expect(isPureLinkFavorite(titled)).toBe(false);
+    expect(titled.primaryText).toBe("女娲平台发布说明");
+    expect(titled.secondaryText).toBe("本次更新内容");
+    expect(titled.showLinkUrl).toBe(false);
+
+    const detailFilled = parseFavoriteListData({
+      total: 1,
+      items: [{
+        id: "42",
+        itemType: "link",
+        title: "example.com",
+        summary: "",
+        tags: [],
+      }],
+    }, now).rows[0];
+    expect(detailFilled.primaryText).toBe("example.com");
+    detailFilled.linkUrl = "https://example.com/a/b";
+    syncFavoriteLinkText(detailFilled);
+    expect(detailFilled.primaryText).toBe("");
+    expect(detailFilled.showLinkUrl).toBe(true);
+  });
+
+  it("详情回包含 sourceRef 时可用于解析来源会话名", () => {
+    expect(extractFavoriteDetailSourceRef({ sourceRef: "225429701454200828" })).toBe("225429701454200828");
+    expect(extractFavoriteDetailSourceRef({ content: { convId: "123" } })).toBe("123");
+    expect(extractFavoriteDetailSourceRef({ sourceRef: "0" })).toBe("");
   });
 });

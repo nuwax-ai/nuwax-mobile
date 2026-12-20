@@ -17,7 +17,7 @@ function harness() {
   const scope = {
     ref, computed: (fn: () => unknown) => ({ get value() { return fn(); } }),
     SUCCESS_CODE: "0000", apiResData: (res: any) => res.data, apiResCode: (res: any) => res.code,
-    uni: { showToast: vi.fn(), hideKeyboard: vi.fn(), navigateTo: vi.fn(), $emit: vi.fn() }, t: (key: string) => key,
+    uni: { showToast: vi.fn(), showModal: vi.fn(), hideKeyboard: vi.fn(), navigateTo: vi.fn(), $emit: vi.fn() }, t: (key: string) => key,
     nextTick: (fn: () => void) => fn(), chatTodoComposeOn: ref(false), buildImQuickCreateDraft,
     ImQuickCreateRange, imChatPlusActions, findImCreationEntry, imMessageBizType, isWorkCommercialBlockedSync: () => false,
     readCachedTenantConfig: () => null, readDefaultIMAgentId: () => 0, readDefaultIMAgentUserId: () => "",
@@ -98,19 +98,20 @@ it("投递失败按原客户端消息 ID 重发 Task 文本，后续草稿不受
   expect(h.composer.inputText.value).toBe("下一条消息");
 });
 
-it("取消替换保留原草稿，已有回复和附件不会被示例带走", async () => {
+it("切换快速创建直接替换原草稿，已有回复和附件不会被示例带走", async () => {
   const h = harness();
   h.composer.inputText.value = "已有草稿";
-  h.composer.mayReplaceQuickCreateDraft = vi.fn(async () => false);
+  h.composer.openGuidePromptSheet("Task", "title");
   h.composer.handleGuidePromptSelected("工作汇总");
-  await Promise.resolve();
-  expect(h.composer.mayReplaceQuickCreateDraft).toHaveBeenCalledOnce();
+  await vi.waitFor(() => expect(h.composer.inputText.value).toBe("工作汇总"));
+  expect(h.uni.showModal).not.toHaveBeenCalled();
   h.composer.quoteTarget.value = { msgId: "reply" };
   h.view.attachments.stagedImages.value = ["local-image"];
   h.composer.openGuidePromptSheet("Task", "title");
   h.composer.handleGuidePromptSelected("工作汇总");
-  expect(h.composer.inputText.value).toBe("已有草稿");
-  expect(h.composer.quickCreateLabel.value).toBe("");
+  await Promise.resolve();
+  expect(h.composer.inputText.value).toBe("工作汇总");
+  expect(h.composer.quickCreateKind.value).toBe("task");
   expect(h.composer.quoteTarget.value.msgId).toBe("reply");
   expect(h.view.attachments.stagedImages.value).toEqual(["local-image"]);
   expect(h.request).not.toHaveBeenCalled();

@@ -75,6 +75,8 @@ export class ChatComposer {
   private readonly creationAssistantId = ref<number>(readDefaultIMAgentId(readCachedTenantConfig()));
   private readonly creationAssistantUserId = ref<string>(readDefaultIMAgentUserId(readCachedTenantConfig()));
   private readonly quickCreatePending = ref<boolean>(false);
+  /** 群聊云助理在成员里的提及名（驱动快速创建提示里的 @云舟 文案）。 */
+  readonly quickCreateAssistantName = ref<string>("");
   launchedBotCreation = false;
   readonly isCreationAssistant = computed((): boolean => {
     const session = this.view.session;
@@ -923,7 +925,64 @@ export class ChatComposer {
     }
     const opening = this.panelMode.value != "plus";
     this.setPanel(opening ? "plus" : "");
-    if (opening) this.refreshCreationAssistant();
+    if (opening) {
+      this.refreshCreationAssistant();
+      if (this.view.session.isGroupLike.value) this.refreshGroupCreationAssistant();
+    }
+  }
+
+  /**
+   * 解析群聊里云助理的 @ 名称（用于快速创建文案与草稿前缀）。
+   * 优先按租户默认 IM 智能体 userId 匹配群成员；拿不到 userId 或成员表没命中时，
+   * 再按智能体展示名匹配成员，仍找不到则回落智能体名本身（与群待办快速创建同口径）。
+   */
+  async resolveGroupAssistantMention(): Promise<string> {
+    const session = this.view.session;
+    if (!session.isGroupLike.value || !session.isChatCurrent()) return "";
+    const agentId = await resolveDefaultIMAgentId();
+    if (!session.isChatCurrent()) return "";
+    let uid = "";
+    if (agentId > 0) {
+      const config = readCachedTenantConfig();
+      if (readDefaultIMAgentId(config) == agentId) {
+        uid = readDefaultIMAgentUserId(config).trim();
+      }
+    }
+    let agentName = "";
+    if (agentId > 0) {
+      agentName = (await resolveDefaultIMAgentName(agentId)).trim();
+      if (!session.isChatCurrent()) return "";
+    }
+    if (agentName.length == 0) agentName = t("Mobile.Share.appName").trim();
+    if (session.members.value.length == 0) {
+      await session.loadMembers();
+    }
+    if (!session.isChatCurrent()) return "";
+    const all = session.members.value;
+    if (uid.length > 0) {
+      for (let i = 0; i < all.length; i++) {
+        const member = all[i];
+        const token = member.token.trim();
+        if (token.length > 0 && member.userId.trim() == uid) return token;
+      }
+    }
+    if (agentName.length > 0) {
+      for (let i = 0; i < all.length; i++) {
+        const member = all[i];
+        const token = member.token.trim();
+        if (token.length == 0) continue;
+        if (token == agentName || member.name.trim() == agentName || member.nickName.trim() == agentName) {
+          return token;
+        }
+      }
+      return agentName;
+    }
+    return "";
+  }
+
+  /** 群聊加号面板打开时解析群内默认云助理展示名，供「快速创建」提示动态展示 @名称。 */
+  async refreshGroupCreationAssistant(): Promise<void> {
+    this.quickCreateAssistantName.value = await this.resolveGroupAssistantMention();
   }
 
   async refreshCreationAssistant(): Promise<void> {
@@ -936,34 +995,18 @@ export class ChatComposer {
   }
 
   async quickCreateGroupToken(): Promise<string> {
-    const agentId = await resolveDefaultIMAgentId();
-    if (!this.view.session.isChatCurrent() || agentId <= 0) return "";
-    const config = readCachedTenantConfig();
-    if (readDefaultIMAgentId(config) != agentId) return "";
-    const uid = readDefaultIMAgentUserId(config);
-    if (uid.length == 0) return "";
-    await this.view.session.loadMembers();
+    const token = await this.resolveGroupAssistantMention();
     if (!this.view.session.isChatCurrent()) return "";
-    const all = this.view.session.members.value;
-    for (let i = 0; i < all.length; i++) {
-      const member = all[i];
-      if (member.userId != uid || member.token.length == 0) continue;
-      const mention = this.scanMentions("@" + member.token + " ");
-      if (!mention.all && mention.ids.length == 1 && mention.ids[0] == uid) return member.token;
-    }
-    return "";
+    if (token.length > 0) this.quickCreateAssistantName.value = token;
+    return token;
   }
 
-  mayReplaceQuickCreateDraft(): Promise<boolean> {
-    return new Promise<boolean>((resolve): void => {
-      uni.showModal({
-        title: t("Mobile.ImCreate.replaceDraft"),
-        confirmText: t("Mobile.Common.confirm"),
-        cancelText: t("Mobile.Common.cancel"),
-        success: (res): void => { resolve(res.confirm); },
-        fail: (): void => { resolve(false); },
-      });
-    });
+  /** 待办「自定义创建」在聊天页内直接打开新建待办弹层：先按入口口径校验并收起加号面板。 */
+  prepareInlineTodoCreate(): boolean {
+    if (this.panelMode.value != "plus" || this.view.gestures.pageTapSwallowed() || this.rejectIfMuted()) return false;
+    if (!this.isPlusTileAvailable("todo")) return false;
+    this.setPanel("");
+    return true;
   }
 
   handleImCreation(kind: string, mode: string, sample: string): void {
@@ -1073,8 +1116,8 @@ export class ChatComposer {
       const lead = sample.length > 0 ? sample : groupVote
         ? translateFn("Mobile.ImCreate.voteGroupLead", objectI18nParams({ group: this.view.session.titleName.value }), "")
         : t(entry.leadKey);
-      const draft = buildImQuickCreateDraft(lead, sample.length > 0 ? "" : "xx", token);
-      if (before.trim().length > 0 && before != draft.text && !(await this.mayReplaceQuickCreateDraft())) return;
+      // 快速创建只预填指令本身，不再在末尾追加占位 xx。
+      const draft = buildImQuickCreateDraft(lead, "", token);
       if (!this.view.session.isChatActive() || (fromPlus && this.panelMode.value != "plus") || this.inputText.value != before || this.composerLocked.value
         || this.editTarget.value != null || this.quoteTarget.value != null || this.view.attachments.stagedImages.value.length > 0) return;
       this.setPanel("");

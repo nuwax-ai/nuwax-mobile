@@ -1,16 +1,5 @@
 <template>
-  <uni-modal-popup
-    ref="popupRef"
-    position="bottom"
-    height="100%"
-    :show-header="false"
-    :body-scroll="false"
-    :mask-click="false"
-    :round="false"
-    :close-on-slide-down="false"
-    :z-index="1500"
-  >
-    <view class="cmp">
+  <view class="cmp">
       <view class="cmp__nav">
       <safety-zone />
       <view class="cmp__bar">
@@ -27,7 +16,7 @@
             <svg-icon name="icon-a-Chevronright" size="16" unit="px" color="#1f2329" />
           </view>
         </view>
-        <view class="cmp__icon" @click="onSwitch">
+        <view class="cmp__icon" @click="openContacts">
           <!-- 选择联系人：本地 PNG 缺包/加载失败时退回字体图标，避免按钮看不见 -->
           <image
             v-if="addContactIconOk"
@@ -119,13 +108,85 @@
         </view>
       </scroll-view>
       </view>
+
+      <uni-modal-popup
+        ref="contactPopupRef"
+        position="bottom"
+        height="78%"
+        :show-header="false"
+        :body-scroll="false"
+        :mask-click="true"
+        :round="true"
+        :close-on-slide-down="false"
+        :lazy-mount="true"
+        :unmount-on-close="true"
+        :z-index="1800"
+        @enter="onContactsEntered"
+        @afterenter="onContactsEntered"
+      >
+        <view class="contacts">
+          <view class="contacts__bar">
+            <text class="contacts__cancel" @click="closeContacts">{{ t("Mobile.Common.cancel") }}</text>
+            <view class="contacts__title">
+              <text class="contacts__title-text" :lines="1">{{ t("Mobile.Discover.schedulePickContact") }}</text>
+            </view>
+            <view class="contacts__cancel contacts__cancel--ghost"></view>
+          </view>
+          <view v-if="contactLoading && contacts.length == 0" class="contacts__state">
+            <text class="contacts__state-text">{{ t("Mobile.Page.loadingMore") }}</text>
+          </view>
+          <view v-else-if="contactFailed && contacts.length == 0" class="contacts__state" @click="loadContacts">
+            <text class="contacts__state-text">{{ t("Mobile.Message.loadFailed") }}</text>
+          </view>
+          <view v-else-if="contacts.length == 0" class="contacts__state">
+            <text class="contacts__state-text">{{ t("Mobile.Message.emptyContact") }}</text>
+          </view>
+          <scroll-view v-else class="contacts__list" direction="vertical" :show-scrollbar="false">
+            <view
+              v-for="(person, index) in contacts"
+              :key="index"
+              class="contacts__row"
+              @click="pickContact(person.userId)"
+            >
+              <!-- 与消息页鸿蒙头像一致：加载中只垫中性底占位；渐变字母兜底只在真失败/无头像时出现 -->
+              <view
+                class="contacts__avatar"
+                :style="person.avatarFailed == true || person.avatarRaw.length == 0 ? avatarStyle(person.name) : ''"
+              >
+                <text
+                  v-if="person.avatarFailed == true || person.avatarRaw.length == 0"
+                  class="contacts__letters"
+                >{{ avatarLetters(person.name) }}</text>
+                <image
+                  v-if="person.avatar.length > 0 && person.avatarFailed != true"
+                  class="contacts__avatar-img"
+                  :src="person.avatar"
+                  mode="aspectFill"
+                  @load="onContactAvatarLoaded"
+                  @error="onPickerAvatarError(person.userId)"
+                />
+              </view>
+              <view class="contacts__main">
+                <text class="contacts__name" :lines="1">{{ person.name }}</text>
+                <text v-if="person.remark.length > 0" class="contacts__remark" :lines="1">{{ person.remark }}</text>
+              </view>
+              <view :class="person.userId == targetUserId ? 'contacts__radio contacts__radio--on' : 'contacts__radio'">
+                <svg-icon v-if="person.userId == targetUserId" name="icon-Check" size="12" unit="px" color="#ffffff" />
+              </view>
+            </view>
+          </scroll-view>
+          <safety-zone />
+        </view>
+      </uni-modal-popup>
     </view>
-  </uni-modal-popup>
 </template>
 
 <script setup lang="uts">
-  import { ref, watch, type ComponentPublicInstance } from "vue";
+  import { ref, type ComponentPublicInstance } from "vue";
+  import { onLoad } from "@dcloudio/uni-app";
   import { emptyI18nParams, t as translateFn, toI18nParams } from "@/utils/i18n";
+  import { setCurrentPageNavigationBarTitle } from "@/utils/system";
+  import { apiImContacts } from "@/servers/im";
   import { gmtLabel, pad2, shiftDate, toIso } from "@/utils/scheduleBoard";
   import { avatarGradient } from "@/pages/message/components/im-row-helpers.uts";
   import { apiCalendarBusy } from "@/servers/calendar/calendar.uts";
@@ -156,18 +217,10 @@
     topStyle: string = "";
   }
 
-  const props = defineProps({
-    userId: { type: String, default: "" },
-    name: { type: String, default: "" },
-    avatar: { type: String, default: "" },
-    year: { type: Number, default: 0 },
-    month: { type: Number, default: 0 },
-    day: { type: Number, default: 0 },
-  });
-
-  const emit = defineEmits<{
-    "switch-contact": [];
-  }>();
+  /** 对比目标（真人联系人）：从日程页选联系人进入，或从真人单聊的日程菜单进入。 */
+  const targetUserId = ref<string>("");
+  const targetName = ref<string>("");
+  const targetAvatar = ref<string>("");
 
   const HOUR_H = 52;
   const t = (key: string): string => translateFn(key, emptyI18nParams(), "");
@@ -181,7 +234,6 @@
     hourLines.push(line);
   }
 
-  const popupRef = ref<any | null>(null);
   const viewYear = ref<number>(0);
   const viewMonth = ref<number>(0);
   const viewDay = ref<number>(0);
@@ -208,20 +260,11 @@
   const scrollTop = ref<number>(8 * HOUR_H);
   const showNow = ref<boolean>(false);
   const nowStyle = ref<string>("");
-  let opened = false;
   let loadToken = 0;
 
   /** 本地 PNG 缺包/加载失败时退回字体图标，避免「选择联系人」按钮整个看不见。 */
   function onAddContactIconError(): void {
     addContactIconOk.value = false;
-  }
-
-  function callPopup(method: string): void {
-    const proxy = popupRef.value as ComponentPublicInstance | null;
-    if (proxy == null) {
-      return;
-    }
-    proxy.$callMethod(method);
   }
 
   function lettersOf(name: string): string {
@@ -263,8 +306,8 @@
   }
 
   function syncPeople(): void {
-    contactName.value = singleLine(props.name);
-    const contactRaw = props.avatar;
+    contactName.value = singleLine(targetName.value);
+    const contactRaw = targetAvatar.value;
     contactAvatarRaw = contactRaw;
     contactAvatarFailed.value = false;
     nameAvatar.value = imAvatarDisplayUrl(contactRaw, COMPARE_AVATAR_SIZE);
@@ -276,8 +319,8 @@
         }
       });
     }
-    contactLetters.value = lettersOf(props.name);
-    contactAvatarStyle.value = "background-image: " + avatarGradient(props.name) + ";";
+    contactLetters.value = lettersOf(targetName.value);
+    contactAvatarStyle.value = "background-image: " + avatarGradient(targetName.value) + ";";
     const mine = getCachedMyInfo();
     const mineName = mine != null ? mine.displayName : "";
     const mineRaw = mine != null ? mine.avatar : "";
@@ -505,7 +548,7 @@
   }
 
   async function loadDay(): Promise<void> {
-    const userId = props.userId;
+    const userId = targetUserId.value;
     if (userId.length == 0) {
       return;
     }
@@ -545,37 +588,21 @@
     }
   }
 
-  function syncDateFromProps(): void {
-    viewYear.value = props.year;
-    viewMonth.value = props.month;
-    viewDay.value = props.day;
+  function initDate(year: number, month: number, day: number): void {
     const now = new Date();
-    if (viewYear.value <= 0 || viewMonth.value <= 0 || viewDay.value <= 0) {
+    if (year <= 0 || month <= 0 || day <= 0) {
       viewYear.value = now.getFullYear();
       viewMonth.value = now.getMonth() + 1;
       viewDay.value = now.getDate();
+    } else {
+      viewYear.value = year;
+      viewMonth.value = month;
+      viewDay.value = day;
     }
-  }
-
-  function open(): void {
-    if (!opened) {
-      syncDateFromProps();
-    }
-    syncPeople();
-    refreshDateText();
-    placeNow();
-    opened = true;
-    callPopup("open");
-    loadDay();
   }
 
   function close(): void {
-    opened = false;
-    callPopup("close");
-  }
-
-  function onSwitch(): void {
-    emit("switch-contact");
+    uni.navigateBack();
   }
 
   function shiftDay(delta: number): void {
@@ -615,18 +642,394 @@
     });
   }
 
-  watch((): string => props.userId + "|" + props.name + "|" + props.avatar, (_value: string): void => {
-    syncPeople();
-  });
+  // ===== 切换联系人：页面内的联系人选择弹层（沿用日程页联系人选择逻辑） =====
+  class PickerContact {
+    userId: string = "";
+    name: string = "";
+    avatar: string = "";
+    avatarRaw: string = "";
+    avatarFailed: boolean = false;
+    remark: string = "";
+  }
 
-  defineExpose({
-    open: open as any,
-    close: close as any,
+  const CONTACT_AVATAR_SIZE = 80;
+  const contactPopupRef = ref<any | null>(null);
+  const contacts = ref<PickerContact[]>([]);
+  const contactLoading = ref<boolean>(false);
+  const contactFailed = ref<boolean>(false);
+  let pendingContactAvatarFailures: string[] = [];
+  let contactRowsRefreshTimer = 0;
+  let contactsAvatarRebindTimer = 0;
+  let contactsAvatarRebindDone = false;
+  let lastContactAvatarLoadAt = 0;
+  /** 弹层打开次数：首次打开原生绘制正常，兜底重挂只在重开时启用。 */
+  let contactsPopupOpenCount = 0;
+
+  function copyContacts(rows: PickerContact[]): PickerContact[] {
+    const next: PickerContact[] = [];
+    for (let i = 0; i < rows.length; i++) {
+      const copy = new PickerContact();
+      copy.userId = rows[i].userId;
+      copy.name = rows[i].name;
+      copy.avatar = rows[i].avatar;
+      copy.avatarRaw = rows[i].avatarRaw;
+      copy.avatarFailed = rows[i].avatarFailed;
+      copy.remark = rows[i].remark;
+      next.push(copy);
+    }
+    return next;
+  }
+
+  function avatarLetters(name: string): string {
+    let cleaned = "";
+    for (let i = 0; i < name.length; i++) {
+      const ch = name.charAt(i);
+      if (ch != " " && ch != "\t" && ch != "　") {
+        cleaned += ch;
+      }
+    }
+    if (cleaned.length == 0) {
+      return "#";
+    }
+    let hasCjk = false;
+    for (let i = 0; i < cleaned.length; i++) {
+      const code = cleaned.charCodeAt(i);
+      if (code != null && code > 0x2e80) {
+        hasCjk = true;
+        break;
+      }
+    }
+    if (hasCjk && cleaned.length >= 2) {
+      return cleaned.substring(cleaned.length - 2);
+    }
+    return cleaned.charAt(0);
+  }
+
+  function avatarStyle(name: string): string {
+    return "background-image: " + avatarGradient(name) + ";";
+  }
+
+  function onContactAvatarLoaded(): void {
+    lastContactAvatarLoadAt = Date.now();
+  }
+
+  function onPickerAvatarError(userId: string): void {
+    if (userId.length == 0) {
+      return;
+    }
+    pendingContactAvatarFailures.push(userId);
+    if (contactRowsRefreshTimer != 0) {
+      return;
+    }
+    contactRowsRefreshTimer = setTimeout((): void => {
+      contactRowsRefreshTimer = 0;
+      const failed = pendingContactAvatarFailures;
+      pendingContactAvatarFailures = [];
+      const list = contacts.value;
+      let changed = false;
+      for (let i = 0; i < list.length; i++) {
+        if (list[i].avatarFailed) {
+          continue;
+        }
+        for (let j = 0; j < failed.length; j++) {
+          if (list[i].userId == failed[j]) {
+            list[i].avatarFailed = true;
+            changed = true;
+            break;
+          }
+        }
+      }
+      if (changed) {
+        contacts.value = copyContacts(list);
+      }
+    }, 50);
+  }
+
+  function resolveContactAvatars(): void {
+    const rows = contacts.value;
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i];
+      const raw = row.avatarRaw;
+      if (raw.length == 0 || (row.avatar.length > 0 && row.avatarFailed != true)) {
+        continue;
+      }
+      resolveImAvatarDisplay(raw, CONTACT_AVATAR_SIZE).then((resolved: string): void => {
+        if (resolved.length == 0 || resolved == raw) {
+          if (row.avatar.length == 0 && row.avatarFailed != true) {
+            row.avatarFailed = true;
+            contacts.value = copyContacts(contacts.value);
+          }
+          return;
+        }
+        if (resolved == row.avatar) {
+          return;
+        }
+        row.avatar = resolved;
+        row.avatarFailed = false;
+        contacts.value = copyContacts(contacts.value);
+      });
+    }
+  }
+
+  function readContactRows(raw: any | null): UTSJSONObject[] {
+    if (raw == null) {
+      return [];
+    }
+    return raw as UTSJSONObject[];
+  }
+
+  async function loadContacts(): Promise<void> {
+    if (contactLoading.value) {
+      return;
+    }
+    contactLoading.value = true;
+    contactFailed.value = false;
+    try {
+      const res = await apiImContacts();
+      if (apiResCode(res) != SUCCESS_CODE) {
+        contactFailed.value = true;
+        contactLoading.value = false;
+        return;
+      }
+      const dataRaw = apiResData<any>(res);
+      const data = dataRaw != null ? (dataRaw as UTSJSONObject) : null;
+      const items = data != null ? readContactRows(data["items"]) : [];
+      const next: PickerContact[] = [];
+      for (let i = 0; i < items.length; i++) {
+        const row = items[i];
+        const status = readText(row, "status");
+        if (status == "2" || status == "3") {
+          continue;
+        }
+        // 只放真人：subjectType=2 是智能体；缺省按真人处理。
+        const subjectType = readText(row, "subjectType");
+        if (subjectType.length > 0 && subjectType != "1") {
+          continue;
+        }
+        const userId = readText(row, "userId");
+        if (userId.length == 0) {
+          continue;
+        }
+        const display = readText(row, "displayName");
+        const nick = readText(row, "nickName");
+        const account = readText(row, "userName");
+        let name = display;
+        if (name.length == 0) {
+          name = nick;
+        }
+        if (name.length == 0) {
+          name = account;
+        }
+        const person = new PickerContact();
+        person.userId = userId;
+        person.name = name.length > 0 ? name : userId;
+        person.avatarRaw = readText(row, "avatar");
+        person.avatar = imAvatarDisplayUrl(person.avatarRaw, CONTACT_AVATAR_SIZE);
+        person.remark = readText(row, "remark");
+        next.push(person);
+      }
+      contacts.value = next;
+      resolveContactAvatars();
+    } catch (_error) {
+      contactFailed.value = true;
+    }
+    contactLoading.value = false;
+  }
+
+  function callContactPopup(method: string): void {
+    const proxy = contactPopupRef.value as ComponentPublicInstance | null;
+    if (proxy == null) {
+      return;
+    }
+    proxy.$callMethod(method);
+  }
+
+  /** 打开前清空头像展示地址（图片节点不建），弹层可见后再回填。 */
+  function blankContactAvatars(): void {
+    const rows = contacts.value;
+    if (rows.length == 0) {
+      return;
+    }
+    const next = copyContacts(rows);
+    for (let i = 0; i < next.length; i++) {
+      next[i].avatar = "";
+      next[i].avatarFailed = false;
+    }
+    contacts.value = next;
+  }
+
+  /** 弹层可见后回填头像地址：此时创建的图片节点才能在鸿蒙上正常绘制。 */
+  function rebindContactsAvatars(): void {
+    if (contactsAvatarRebindDone) {
+      return;
+    }
+    contactsAvatarRebindDone = true;
+    if (contactsAvatarRebindTimer != 0) {
+      clearTimeout(contactsAvatarRebindTimer);
+      contactsAvatarRebindTimer = 0;
+    }
+    const rows = contacts.value;
+    if (rows.length == 0) {
+      return;
+    }
+    const next = copyContacts(rows);
+    for (let i = 0; i < next.length; i++) {
+      next[i].avatar = imAvatarDisplayUrl(next[i].avatarRaw, CONTACT_AVATAR_SIZE);
+      next[i].avatarFailed = false;
+    }
+    contacts.value = next;
+    resolveContactAvatars();
+    if (contactsPopupOpenCount <= 1) {
+      return;
+    }
+    const rebindAt = Date.now();
+    setTimeout((): void => {
+      if (lastContactAvatarLoadAt >= rebindAt) {
+        return;
+      }
+      const live = contacts.value;
+      if (live.length == 0) {
+        return;
+      }
+      const blank = copyContacts(live);
+      for (let i = 0; i < blank.length; i++) {
+        blank[i].avatar = "";
+      }
+      contacts.value = blank;
+      setTimeout((): void => {
+        const restored = copyContacts(contacts.value);
+        for (let i = 0; i < restored.length; i++) {
+          restored[i].avatar = imAvatarDisplayUrl(restored[i].avatarRaw, CONTACT_AVATAR_SIZE);
+          restored[i].avatarFailed = false;
+        }
+        contacts.value = restored;
+        resolveContactAvatars();
+      }, 80);
+    }, 900);
+  }
+
+  function onContactsEntered(): void {
+    rebindContactsAvatars();
+  }
+
+  function openContacts(): void {
+    contactsPopupOpenCount++;
+    blankContactAvatars();
+    contactsAvatarRebindDone = false;
+    if (contactsAvatarRebindTimer != 0) {
+      clearTimeout(contactsAvatarRebindTimer);
+      contactsAvatarRebindTimer = 0;
+    }
+    contactsAvatarRebindTimer = setTimeout((): void => {
+      contactsAvatarRebindTimer = 0;
+      rebindContactsAvatars();
+    }, 700);
+    callContactPopup("open");
+    if (contacts.value.length == 0) {
+      loadContacts();
+    }
+  }
+
+  function closeContacts(): void {
+    if (contactsAvatarRebindTimer != 0) {
+      clearTimeout(contactsAvatarRebindTimer);
+      contactsAvatarRebindTimer = 0;
+    }
+    contactsAvatarRebindDone = false;
+    callContactPopup("close");
+  }
+
+  function pickContact(userId: string): void {
+    const list = contacts.value;
+    for (let i = 0; i < list.length; i++) {
+      if (list[i].userId == userId) {
+        targetUserId.value = userId;
+        targetName.value = list[i].name;
+        targetAvatar.value = list[i].avatarFailed == true ? "" : list[i].avatar;
+        const raw = list[i].avatarRaw;
+        if (targetAvatar.value.length == 0 && raw.length > 0) {
+          const pickedId = userId;
+          resolveImAvatarDisplay(raw, COMPARE_AVATAR_SIZE).then((resolved: string): void => {
+            if (resolved.length > 0 && resolved != raw && targetUserId.value == pickedId) {
+              targetAvatar.value = resolved;
+              syncPeople();
+            }
+          });
+        }
+        break;
+      }
+    }
+    closeContacts();
+    syncPeople();
+    loadDay();
+  }
+
+  function hasPercentEscape(value: string): boolean {
+    let index = 0;
+    while (index < value.length) {
+      if (value.charAt(index) != "%") {
+        index += 1;
+        continue;
+      }
+      if (index + 2 >= value.length) {
+        return false;
+      }
+      const h1 = value.charAt(index + 1);
+      const h2 = value.charAt(index + 2);
+      if ("0123456789abcdefABCDEF".indexOf(h1) < 0 || "0123456789abcdefABCDEF".indexOf(h2) < 0) {
+        return false;
+      }
+      index += 3;
+    }
+    return true;
+  }
+
+  function readOption(options: any | null, key: string): string {
+    if (options == null) {
+      return "";
+    }
+    const obj = options as UTSJSONObject;
+    const raw = obj[key];
+    if (raw == null) {
+      return "";
+    }
+    const value = `${raw}`.trim();
+    if (value.indexOf("%") < 0 || !hasPercentEscape(value)) {
+      return value;
+    }
+    try {
+      const decoded = decodeURIComponent(value);
+      return decoded != null ? decoded : value;
+    } catch (_error) {
+      return value;
+    }
+  }
+
+  function parseIntOrZero(text: string): number {
+    const value = parseInt(text);
+    return isNaN(value) ? 0 : value;
+  }
+
+  onLoad((options: any) => {
+    setCurrentPageNavigationBarTitle();
+    targetUserId.value = readOption(options, "userId");
+    targetName.value = readOption(options, "name");
+    targetAvatar.value = readOption(options, "avatar");
+    initDate(
+      parseIntOrZero(readOption(options, "year")),
+      parseIntOrZero(readOption(options, "month")),
+      parseIntOrZero(readOption(options, "day")),
+    );
+    syncPeople();
+    refreshDateText();
+    placeNow();
+    loadDay();
   });
 </script>
 
 <style scoped>
   .cmp {
+    flex: 1;
     height: 100%;
     display: flex;
     flex-direction: column;
@@ -944,5 +1347,151 @@
     height: 7px;
     border-radius: 4px;
     background-color: #f53f3f;
+  }
+
+  .contacts {
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+    background-color: #ffffff;
+  }
+
+  .contacts__bar {
+    height: 52px;
+    padding: 0 16px;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .contacts__cancel {
+    width: 48px;
+    font-size: 16px;
+    color: #1f2329;
+  }
+
+  .contacts__cancel--ghost {
+    color: rgba(0, 0, 0, 0);
+  }
+
+  .contacts__title {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .contacts__title-text {
+    font-size: 16px;
+    font-weight: 600;
+    color: #1f2329;
+    text-align: center;
+    lines: 1;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .contacts__state {
+    flex: 1;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .contacts__state-text {
+    font-size: 14px;
+    color: #86909c;
+  }
+
+  .contacts__list {
+    flex: 1;
+  }
+
+  .contacts__row {
+    padding: 10px 16px;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .contacts__avatar {
+    position: relative;
+    width: 44px;
+    height: 44px;
+    border-radius: 22px;
+    background-color: #f0eff5;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    overflow: hidden;
+    flex-shrink: 0;
+  }
+
+  .contacts__avatar-img {
+    position: absolute;
+    left: 0;
+    top: 0;
+    width: 44px;
+    height: 44px;
+  }
+
+  .contacts__letters {
+    font-size: 15px;
+    font-weight: 600;
+    color: #ffffff;
+  }
+
+  .contacts__main {
+    flex: 1;
+    min-width: 0;
+    margin-left: 12px;
+    margin-right: 12px;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .contacts__name {
+    width: 100%;
+    font-size: 16px;
+    font-weight: 600;
+    line-height: 22px;
+    color: #1f2329;
+    lines: 1;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .contacts__remark {
+    width: 100%;
+    margin-top: 2px;
+    font-size: 13px;
+    line-height: 18px;
+    color: #86909c;
+    lines: 1;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .contacts__radio {
+    width: 22px;
+    height: 22px;
+    border-radius: 11px;
+    border-width: 1.5px;
+    border-style: solid;
+    border-color: #d0d3d8;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+
+  .contacts__radio--on {
+    border-color: #1457f0;
+    background-color: #1457f0;
   }
 </style>

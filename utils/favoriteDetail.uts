@@ -1,0 +1,485 @@
+/**
+ * 收藏详情接口 (/api/favorite/detail) 回包解析辅助。
+ *
+ * 详情 DTO 顶层带 fileUrl / fileName / mimeType / fileKey / sourceRef / content；
+ * content 结构随 itemType 变化，这里对常见键做兼容读取：
+ * - 文本/链接/位置：content.text / url / location 等
+ * - 合并转发/聊天记录：content.items / messages / records / body.items
+ *   （item 结构兼容 IM merge_forward 快照与 ChatItem）
+ */
+import { ImMergeItem, ImMergeMedia } from "@/types/interfaces/imMergeItem";
+import { classifyKind, isValidKind } from "@/utils/imChatAttachments";
+
+export class FavoriteMergedRecord {
+  title: string = "";
+  convId: string = "";
+  items: ImMergeItem[] = [] as ImMergeItem[];
+}
+
+function parseJsonObject(raw: any | null): UTSJSONObject | null {
+  if (raw == null) {
+    return null;
+  }
+  if (typeof raw == "string") {
+    const text = `${raw}`.trim();
+    if (text.length == 0 || text.charAt(0) != "{") {
+      return null;
+    }
+    try {
+      return JSON.parse(text) as UTSJSONObject | null;
+    } catch (_e) {
+      return null;
+    }
+  }
+  if (Array.isArray(raw)) {
+    return null;
+  }
+  return raw as UTSJSONObject;
+}
+
+function toFieldText(value: any | null): string {
+  if (value == null) {
+    return "";
+  }
+  if (typeof value == "string") {
+    return `${value}`.trim();
+  }
+  if (typeof value == "number" || typeof value == "boolean") {
+    return `${value}`;
+  }
+  return "";
+}
+
+function readField(obj: UTSJSONObject, keys: string[]): string {
+  for (let i = 0; i < keys.length; i++) {
+    const text = toFieldText(obj[keys[i]]);
+    if (text.length > 0) {
+      return text;
+    }
+  }
+  return "";
+}
+
+function parseDetailObject(raw: any | null): UTSJSONObject | null {
+  return parseJsonObject(raw);
+}
+
+/** 读取 content 原始字段（对象 / JSON 字符串 / 数组）。 */
+function contentValueOf(raw: any | null): any | null {
+  const obj = parseDetailObject(raw);
+  if (obj == null) {
+    return null;
+  }
+  const content = obj["content"];
+  if (content == null) {
+    return null;
+  }
+  if (typeof content == "string") {
+    const text = `${content}`.trim();
+    if (text.length == 0) {
+      return null;
+    }
+    try {
+      return JSON.parse(text) as any;
+    } catch (_e) {
+      return text;
+    }
+  }
+  return content;
+}
+
+function contentObjectOf(raw: any | null): UTSJSONObject | null {
+  const content = contentValueOf(raw);
+  if (content == null) {
+    return null;
+  }
+  return parseJsonObject(content);
+}
+
+/** 详情里的文件访问地址（图片/视频/文件类）。 */
+export function extractFavoriteDetailFileUrl(raw: any | null): string {
+  const obj = parseDetailObject(raw);
+  if (obj != null) {
+    const direct = readField(obj, ["fileUrl", "fileURL"]);
+    if (direct.length > 0) {
+      return direct;
+    }
+  }
+  const content = contentObjectOf(raw);
+  if (content != null) {
+    const inner = readField(content, ["fileUrl", "fileURL", "url"]);
+    if (inner.length > 0) {
+      return inner;
+    }
+  }
+  // 兜底：只有 fileKey 时拼平台文件入口
+  if (obj != null) {
+    const key = readField(obj, ["fileKey"]);
+    if (key.length > 0) {
+      return key.indexOf("/") == 0 ? key : `/api/f/${key}`;
+    }
+  }
+  return "";
+}
+
+/** 详情里的文件名（优先 fileName，其次 content.fileName，最后调用方兜底标题）。 */
+export function extractFavoriteDetailFileName(raw: any | null, fallback: string = ""): string {
+  const obj = parseDetailObject(raw);
+  if (obj != null) {
+    const name = readField(obj, ["fileName", "filename"]);
+    if (name.length > 0) {
+      return name;
+    }
+  }
+  const content = contentObjectOf(raw);
+  if (content != null) {
+    const name = readField(content, ["fileName", "filename", "name"]);
+    if (name.length > 0) {
+      return name;
+    }
+  }
+  return fallback.trim();
+}
+
+/** 详情里的标题。 */
+export function extractFavoriteDetailTitle(raw: any | null): string {
+  const obj = parseDetailObject(raw);
+  if (obj == null) {
+    return "";
+  }
+  return readField(obj, ["title"]);
+}
+
+/** 详情里的 MIME 类型。 */
+export function extractFavoriteDetailMime(raw: any | null): string {
+  const obj = parseDetailObject(raw);
+  if (obj != null) {
+    const mime = readField(obj, ["mimeType", "mime"]);
+    if (mime.length > 0) {
+      return mime;
+    }
+  }
+  const content = contentObjectOf(raw);
+  if (content != null) {
+    return readField(content, ["mimeType", "mime"]);
+  }
+  return "";
+}
+
+/** 文本 / 位置类详情正文展示文案。 */
+export function extractFavoriteDetailBodyText(raw: any | null): string {
+  const obj = parseDetailObject(raw);
+  const content = contentObjectOf(raw);
+  if (content != null) {
+    const direct = readField(content, ["text", "content", "bodyText", "body"]);
+    if (direct.length > 0) {
+      return direct;
+    }
+    const locationRaw = content["location"];
+    const location = parseJsonObject(locationRaw);
+    if (location != null) {
+      const name = readField(location, ["name", "title"]);
+      const address = readField(location, ["address", "addr"]);
+      if (name.length > 0 && address.length > 0 && name != address) {
+        return `${name}\n${address}`;
+      }
+      if (name.length > 0) return name;
+      if (address.length > 0) return address;
+    }
+    const name = readField(content, ["name", "address"]);
+    if (name.length > 0) {
+      return name;
+    }
+  }
+  const contentVal = contentValueOf(raw);
+  if (contentVal != null && typeof contentVal == "string" && `${contentVal}`.trim().length > 0) {
+    return `${contentVal}`.trim();
+  }
+  if (obj != null) {
+    const summary = readField(obj, ["summary"]);
+    if (summary.length > 0) {
+      return summary;
+    }
+    return readField(obj, ["text"]);
+  }
+  return "";
+}
+
+/** 详情里的来源 IM 会话 ID。 */
+export function extractFavoriteDetailSourceRef(raw: any | null): string {
+  const obj = parseDetailObject(raw);
+  if (obj != null) {
+    const direct = readField(obj, ["sourceRef", "convId", "conversationId"]);
+    if (direct.length > 0 && direct != "0") {
+      return direct;
+    }
+  }
+  const content = contentObjectOf(raw);
+  if (content != null) {
+    const inner = readField(content, ["sourceRef", "convId", "conversationId"]);
+    if (inner.length > 0 && inner != "0") {
+      return inner;
+    }
+  }
+  return "";
+}
+
+function parseTimeValue(value: any | null): number {
+  if (value == null) {
+    return 0;
+  }
+  if (typeof value == "number") {
+    const n = value as number;
+    if (n <= 0 || n != n) {
+      return 0;
+    }
+    return n < 100000000000 ? Math.round(n * 1000) : Math.round(n);
+  }
+  const text = toFieldText(value);
+  if (text.length == 0) {
+    return 0;
+  }
+  const asNumber = parseFloat(text);
+  if (!isNaN(asNumber) && text.indexOf("-") < 0 && text.indexOf(":") < 0) {
+    return asNumber < 100000000000 ? Math.round(asNumber * 1000) : Math.round(asNumber);
+  }
+  let normalized = text;
+  const spaceIndex = normalized.indexOf(" ");
+  if (spaceIndex > 0 && normalized.indexOf("T") < 0) {
+    normalized = `${normalized.substring(0, spaceIndex)}T${normalized.substring(spaceIndex + 1)}`;
+  }
+  const date = new Date(normalized);
+  const ms = date.getTime();
+  return ms == ms && ms > 0 ? ms : 0;
+}
+
+function mediaKindOf(declared: string, msgType: string, mime: string, hint: string): string {
+  const lowerDeclared = declared.trim().toLowerCase();
+  if (isValidKind(lowerDeclared)) {
+    let kind = lowerDeclared;
+    if (kind == "file") {
+      const inferred = classifyKind(mime, hint);
+      if (inferred != "file") {
+        kind = inferred;
+      }
+    }
+    if (kind == "image" || kind == "video" || kind == "audio" || kind == "file") {
+      return kind;
+    }
+  }
+  const lowerType = msgType.trim().toLowerCase();
+  if (isValidKind(lowerType)) {
+    return lowerType;
+  }
+  if (lowerType == "image") return "image";
+  if (lowerType == "video") return "video";
+  if (lowerType == "audio") return "audio";
+  const inferred = classifyKind(mime, hint);
+  return inferred.length > 0 ? inferred : "file";
+}
+
+function pushMergeMedia(
+  target: ImMergeItem,
+  url: string,
+  kind: string,
+  fileName: string,
+  size: number,
+): void {
+  if (url.length == 0) {
+    return;
+  }
+  const media = new ImMergeMedia();
+  media.url = url;
+  media.kind = kind;
+  media.fileName = fileName;
+  media.size = size;
+  if (kind == "image") {
+    target.images.push(media);
+  } else if (kind == "video") {
+    target.videos.push(media);
+  } else if (kind == "audio") {
+    target.audios.push(media);
+  } else {
+    target.files.push(media);
+  }
+}
+
+function appendAttachment(target: ImMergeItem, attachmentRaw: any | null, msgType: string): void {
+  if (attachmentRaw == null) {
+    return;
+  }
+  if (typeof attachmentRaw == "string") {
+    const url = `${attachmentRaw}`.trim();
+    if (url.length > 0) {
+      pushMergeMedia(target, url, mediaKindOf("", msgType, "", url), "", 0);
+    }
+    return;
+  }
+  const att = parseJsonObject(attachmentRaw);
+  if (att == null) {
+    return;
+  }
+  let url = readField(att, ["url", "fileUrl", "fileURL", "src"]);
+  if (url.length == 0) {
+    const fileKey = readField(att, ["fileKey"]);
+    if (fileKey.length > 0) {
+      url = fileKey.indexOf("/") == 0 || fileKey.indexOf("http://") == 0 || fileKey.indexOf("https://") == 0
+        ? fileKey
+        : `/api/f/${fileKey}`;
+    }
+  }
+  if (url.length == 0) {
+    return;
+  }
+  const fileName = readField(att, ["fileName", "filename", "name"]);
+  const mime = readField(att, ["mime", "mimeType", "type"]);
+  const declared = readField(att, ["kind", "msgType", "fileType"]);
+  const hint = fileName.length > 0 ? fileName : url;
+  const size = parseFloat(readField(att, ["size"]));
+  pushMergeMedia(
+    target,
+    url,
+    mediaKindOf(declared, msgType, mime, hint),
+    fileName,
+    isNaN(size) ? 0 : size,
+  );
+}
+
+function appendGroupedMedia(target: ImMergeItem, item: UTSJSONObject, key: string, kind: string): void {
+  const raw = item[key];
+  if (raw == null || !Array.isArray(raw)) {
+    return;
+  }
+  const list = raw as any[];
+  for (let i = 0; i < list.length; i++) {
+    appendAttachment(target, list[i], kind);
+  }
+}
+
+function parseMergeRecordItem(raw: any | null): ImMergeItem | null {
+  const obj = parseJsonObject(raw);
+  if (obj == null) {
+    return null;
+  }
+  const item = new ImMergeItem();
+  item.senderName = readField(obj, ["senderName", "fromName", "name", "nickName", "userName"]);
+  item.senderAvatar = readField(obj, ["senderAvatar", "avatar"]);
+  const msgType = readField(obj, ["msgType", "msg_type", "type", "kind"]).toLowerCase();
+  let text = readField(obj, ["text", "content", "bodyText", "body", "message"]);
+  if (text.length == 0) {
+    const bodyRaw = obj["body"];
+    const body = parseJsonObject(bodyRaw);
+    if (body != null) {
+      text = readField(body, ["text", "content"]);
+    }
+  }
+  item.text = text;
+  item.preview = text;
+  item.sendTime = parseTimeValue(
+    obj["sendTime"] != null ? obj["sendTime"]
+      : (obj["sendTimestamp"] != null ? obj["sendTimestamp"]
+        : (obj["time"] != null ? obj["time"] : obj["created"])),
+  );
+
+  const attsRaw = obj["attachments"];
+  let hasAtt = false;
+  if (attsRaw != null && Array.isArray(attsRaw)) {
+    const atts = attsRaw as any[];
+    for (let i = 0; i < atts.length; i++) {
+      appendAttachment(item, atts[i], msgType);
+      hasAtt = true;
+    }
+  }
+  appendGroupedMedia(item, obj, "images", "image");
+  appendGroupedMedia(item, obj, "videos", "video");
+  appendGroupedMedia(item, obj, "audios", "audio");
+  appendGroupedMedia(item, obj, "files", "file");
+  if (item.images.length + item.videos.length + item.audios.length + item.files.length > 0) {
+    hasAtt = true;
+  }
+  if (item.preview.length == 0 && hasAtt) {
+    if (msgType.length > 0) {
+      item.preview = `[${msgType}]`;
+    } else if (item.images.length > 0) {
+      item.preview = "[image]";
+    } else if (item.videos.length > 0) {
+      item.preview = "[video]";
+    } else if (item.audios.length > 0) {
+      item.preview = "[audio]";
+    } else {
+      item.preview = "[file]";
+    }
+  }
+  return item;
+}
+
+function itemsArrayOf(raw: any | null): any[] | null {
+  const contentVal = contentValueOf(raw);
+  if (contentVal != null && Array.isArray(contentVal)) {
+    return contentVal as any[];
+  }
+  const detail = parseDetailObject(raw);
+  const content = contentObjectOf(raw);
+  const containerKeys = ["items", "messages", "records", "mergeItems", "chatItems", "list"];
+  if (content != null) {
+    for (let i = 0; i < containerKeys.length; i++) {
+      const arr = content[containerKeys[i]];
+      if (arr != null && Array.isArray(arr)) {
+        return arr as any[];
+      }
+    }
+    const nestedKeys = ["body", "merge", "data", "payload", "result"];
+    for (let n = 0; n < nestedKeys.length; n++) {
+      const nested = parseJsonObject(content[nestedKeys[n]]);
+      if (nested == null) {
+        continue;
+      }
+      for (let i = 0; i < containerKeys.length; i++) {
+        const arr = nested[containerKeys[i]];
+        if (arr != null && Array.isArray(arr)) {
+          return arr as any[];
+        }
+      }
+    }
+  }
+  if (detail != null) {
+    const direct = detail["items"];
+    if (direct != null && Array.isArray(direct)) {
+      return direct as any[];
+    }
+  }
+  return null;
+}
+
+/** 解析聊天记录/合并转发类收藏详情为合并转发详情页可用的记录结构。 */
+export function parseFavoriteDetailMergedRecord(raw: any | null): FavoriteMergedRecord {
+  const record = new FavoriteMergedRecord();
+  const detail = parseDetailObject(raw);
+  const content = contentObjectOf(raw);
+  record.convId = extractFavoriteDetailSourceRef(raw);
+  let title = "";
+  if (content != null) {
+    title = readField(content, ["title", "mergeTitle", "name"]);
+    if (title.length == 0) {
+      const bodyObj = parseJsonObject(content["body"]);
+      if (bodyObj != null) {
+        title = readField(bodyObj, ["title", "mergeTitle"]);
+      }
+    }
+  }
+  if (title.length == 0 && detail != null) {
+    title = readField(detail, ["title", "summary"]);
+  }
+  record.title = title;
+  const rawItems = itemsArrayOf(raw);
+  if (rawItems == null) {
+    return record;
+  }
+  for (let i = 0; i < rawItems.length; i++) {
+    const item = parseMergeRecordItem(rawItems[i]);
+    if (item != null) {
+      record.items.push(item);
+    }
+  }
+  return record;
+}

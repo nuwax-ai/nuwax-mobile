@@ -15,6 +15,12 @@ import {
 } from "@/utils/favorite.uts";
 import { apiFavoriteAddImMessage, apiFavoriteDelete, apiFavoriteDetail } from "@/servers/favorite.uts";
 import { FavoriteSourceMeta } from "@/utils/favoriteSourceMeta.uts";
+import {
+  extractFavoriteDetailBodyText,
+  extractFavoriteDetailFileUrl,
+  extractFavoriteDetailFileName,
+  parseFavoriteDetailMergedRecord,
+} from "@/utils/favoriteDetail.uts";
 
 const requestMock = vi.hoisted(() => vi.fn());
 vi.mock("@/servers/useRequest", () => ({ default: requestMock }));
@@ -403,5 +409,54 @@ describe("收藏列表", () => {
     expect(extractFavoriteDetailSourceRef({ sourceRef: "225429701454200828" })).toBe("225429701454200828");
     expect(extractFavoriteDetailSourceRef({ content: { convId: "123" } })).toBe("123");
     expect(extractFavoriteDetailSourceRef({ sourceRef: "0" })).toBe("");
+  });
+
+  it("收藏详情解析合并转发：兼容 merge 快照与 ChatItem 结构，媒体按类型归类", () => {
+    const record = parseFavoriteDetailMergedRecord({
+      sourceRef: "225429701454200828",
+      id: "1",
+      content: {
+        title: "研发群聊天记录",
+        items: [
+          { senderName: "张三", sendTime: 1700000000000, msgType: "text", text: "第一行" },
+          {
+            senderName: "李四",
+            time: "2026-12-20T10:00:00",
+            msgType: "image",
+            attachments: [{ url: "/api/f/a.jpg", kind: "image", fileName: "a.jpg" }],
+          },
+          {
+            senderName: "王五",
+            msgType: "file",
+            attachments: [{ url: "/api/f/doc.pdf", fileName: "需求.pdf", size: 1024 }],
+          },
+          {
+            senderName: "赵六",
+            attachments: [{ url: "https://example.com/v.mp4", fileName: "v.mp4", mime: "video/mp4" }],
+          },
+        ],
+      },
+    });
+    expect(record.title).toBe("研发群聊天记录");
+    expect(record.convId).toBe("225429701454200828");
+    expect(record.items).toHaveLength(4);
+    expect(record.items[0].text).toBe("第一行");
+    expect(record.items[1].sendTime).toBeGreaterThan(0);
+    expect(record.items[1].images[0].url).toBe("/api/f/a.jpg");
+    expect(record.items[2].files[0].fileName).toBe("需求.pdf");
+    expect(record.items[2].files[0].size).toBe(1024);
+    expect(record.items[3].videos[0].fileName).toBe("v.mp4");
+  });
+
+  it("收藏详情提取文件地址/名称与正文（含 content 兜底）", () => {
+    expect(extractFavoriteDetailFileUrl({ fileUrl: "/api/f/x.pdf" })).toBe("/api/f/x.pdf");
+    expect(extractFavoriteDetailFileUrl({ content: { url: "https://e.com/a.png" } })).toBe("https://e.com/a.png");
+    expect(extractFavoriteDetailFileUrl({ fileKey: "s3/abc" })).toBe("/api/f/s3/abc");
+    expect(extractFavoriteDetailFileName({ fileName: "a.pdf" }, "fallback")).toBe("a.pdf");
+    expect(extractFavoriteDetailFileName({ content: { fileName: "b.docx" } }, "fallback")).toBe("b.docx");
+    expect(extractFavoriteDetailBodyText({ content: { text: "笔记正文" } })).toBe("笔记正文");
+    expect(extractFavoriteDetailBodyText({
+      content: { location: { name: "公司", address: "高新区 1 号" } },
+    })).toBe("公司\n高新区 1 号");
   });
 });

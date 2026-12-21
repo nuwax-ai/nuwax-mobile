@@ -4,7 +4,7 @@ Android、iOS、HarmonyOS 在聊天列表沿用静态预览。点击位置卡片
 
 ## 运行与打包
 
-- 使用常规 `pnpm offline-h5:prepare` 或项目 HBuilderX CLI 封装时，预处理会从 HBuilderX 的 uniapp-cli-vite 插件复制 Vue 运行时及许可证。直接从 IDE 运行前先执行 `node scripts/prepare-im-location.mjs`。自定义安装目录用 `HX_APP_ROOT` 指向包含 plugins 的目录。
+- 使用常规 `pnpm offline-h5:prepare` 或项目 HBuilderX CLI 封装时，预处理会从 HBuilderX 的 uniapp-cli-vite 插件复制 Vue 运行时及许可证。常规 IDE App 编译通过 Vite 配置自动准备同一资源。脱离工程配置直接调用编译器时，先执行 `node scripts/prepare-im-location.mjs`。自定义安装目录用 `HX_APP_ROOT` 指向包含 plugins 的目录。
 - 开发环境「我的 → 消息卡片演示 → 位置 → 发送位置 · 模拟三人共享」。点击底部「发送位置」可用原型的五个示例地点演练选点、过滤、发卡和点卡查看。示例坐标仅供界面验证。点击共享卡可观察三枚移动头像、收起、退出和结束。演示只在页面内添加卡片，不请求系统定位、麦克风或 IM 发信。
 - 地图 HTML、脚本和 Vue 随包分发，底图仍需联网。排查包内容时核对 index.html、map.js、vue.runtime.global.prod.js 和 vue.LICENSE。
 
@@ -16,7 +16,7 @@ Android、iOS、HarmonyOS 在聊天列表沿用静态预览。点击位置卡片
 
 ## 发送与查看位置
 
-- 参考 [App v5 原型](https://agent.nuwax.com/static/file-preview.html?sk=86ce102597a941939f517fbb9ea02a7b) 和 [需求第 13 节](https://agent.nuwax.com/repo/doc/iKtTnvhVhWYAxJuT?toc=1)。App 普通单聊、群聊从「+ → 位置 → 发送位置」进入。系统定位模块和前台权限需要重新构建基座。参考 [uni.getLocation](https://doc.dcloud.net.cn/uni-app-x/api/get-location) 和 [鸿蒙定位配置](https://doc.dcloud.net.cn/uni-app-x/collocation/manifest-harmony.html)。
+- 参考 [App v5 原型](https://agent.nuwax.com/static/file-preview.html?sk=86ce102597a941939f517fbb9ea02a7b) 和 [需求第 13 节](https://agent.nuwax.com/repo/doc/iKtTnvhVhWYAxJuT?toc=1)。App 普通单聊、群聊从「+ → 位置」直接进入选点。实时共享入口暂不开放。系统定位模块和前台权限需要重新构建基座。参考 [uni.getLocation](https://doc.dcloud.net.cn/uni-app-x/api/get-location) 和 [鸿蒙定位配置](https://doc.dcloud.net.cn/uni-app-x/collocation/manifest-harmony.html)。
 - 选点页就绪后请求一次系统 WGS-84 坐标。Android 先申请前台粗略和精确位置，已有精确权限时直接定位。拒绝、仅授予粗略权限或定位 10 秒无回调时保留手动选点和搜索，可点定位按钮重试。系统坐标按 PC IM 的算法转换到 GCJ-02。地图点击和拖动结束由本地 Vue 通过 uni.webview 仅上报坐标，不能指示宿主发送消息。初始地图中心不能直接发送。
 - 搜索和逆解析经 servers/imLocation.uts 调用 IM 的 location/search 与 location/regeo。服务端代理仍依赖高德配置，空关键词没有附近接口。默认并行查询「地铁站」「小区」「大厦」「商场」，仅保留 3 公里内的地点，按距离排序，落点置顶，最多另列 20 项。相同坐标或相距不足 100 米的同名地点只保留一项。部分查询失败仍展示其余结果。每个选点页在上次查询中心 150 米范围内复用本页候选，重新按当前落点计算距离。一次未命中缓存的地图选点会产生 1 次逆解析和 4 次搜索，分类结果不覆盖全部周边业态。用户输入关键词后按原词搜索，携带地图中心作为排序参考。逆解析无结果时保留手选坐标。输入、拖图、点击候选都使旧查询失效。
 - 通过一次性编号绑定原会话，POST /api/instant-message/messages 使用 location 消息体。失败留在选点页，重试同一消息使用同一 clientMsgId。收到 msgId 和 seq 后交给 ChatOutbox 确认并更新会话列表。会话身份切换时销毁待处理数据。禁止将坐标、地点和搜索词写入诊断日志。

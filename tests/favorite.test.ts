@@ -48,6 +48,11 @@ import {
 import { buildFavoriteForwardItems } from "@/utils/favoriteForward.uts";
 import {
   applyNoteMarks,
+  noteDeltaPlainText,
+  noteDeltaToMarkdown,
+  noteMarkdownPlainText,
+  noteMarkdownToDelta,
+  noteMarkdownToRuns,
   extractFavoriteNoteFirstMedia,
   favoriteRowNoteContent,
   favoriteRowFileAttachmentUrl,
@@ -756,6 +761,40 @@ describe("收藏列表", () => {
     expect(applyNoteMarks("hello", true, false, false, false)).toBe("**hello**");
     expect(applyNoteMarks("1. hello", false, true, true, false)).toBe("1. *~~hello~~*");
     expect(applyNoteMarks(" ", true, true, true, true)).toBe(" ");
+  });
+
+  it("笔记富文本：Markdown 与编辑器 delta 互转并映射光标", () => {
+    const runs = noteMarkdownToRuns("**粗** ~~删~~ <u>下</u> *斜*\n2. 行");
+    expect(runs.map((r) => [r.text, r.bold, r.italic, r.strike, r.underline])).toEqual([
+      ["粗", true, false, false, false],
+      [" ", false, false, false, false],
+      ["删", false, false, true, false],
+      [" ", false, false, false, false],
+      ["下", false, false, false, true],
+      [" ", false, false, false, false],
+      ["斜", false, true, false, false],
+      ["\n", false, false, false, false],
+      ["2. 行", false, false, false, false],
+    ]);
+    expect(noteMarkdownPlainText("**粗体**\n<u>下划线</u>")).toBe("粗体\n下划线");
+
+    const delta = JSON.parse(JSON.stringify(noteMarkdownToDelta("**粗** 普通\n<u>下</u>"))) as any;
+    expect(delta.ops).toEqual([
+      { insert: "粗", attributes: { bold: true } },
+      { insert: " 普通" },
+      { insert: "\n" },
+      { insert: "下", attributes: { underline: true } },
+      { insert: "\n" },
+    ]);
+    expect(noteDeltaPlainText(delta)).toBe("粗 普通\n下");
+    expect(noteDeltaToMarkdown(delta).markdown).toBe("**粗** 普通\n<u>下</u>");
+    expect(noteDeltaToMarkdown(delta, 0).cursor).toBe(2);
+    expect(noteDeltaToMarkdown(delta, 1).cursor).toBe(5);
+    expect(noteDeltaToMarkdown({ ops: [{ insert: "\n" }] }).markdown).toBe("");
+
+    const marked = applyNoteMarks("hello", true, true, true, true);
+    const roundTrip = JSON.parse(JSON.stringify(noteMarkdownToDelta(marked))) as any;
+    expect(noteDeltaToMarkdown(roundTrip).markdown).toBe(marked);
   });
 
   it("Markdown 收藏按笔记归类并可读取完整正文", () => {

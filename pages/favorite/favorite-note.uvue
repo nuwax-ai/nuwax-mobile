@@ -41,41 +41,40 @@
     </view>
     <template v-else>
     <view v-if="editorBlocks.length == 1 && summaryAttachments.length == 0 && !noteRecordingCardVisible" class="note-editor-wrap">
-      <textarea
-        id="favorite-note-editor"
-        class="note-editor note-editor--full"
+      <favorite-note-editor
+        :editor-id="fullEditorId"
         :value="noteText"
         :placeholder="noteText.length == 0 ? t('Mobile.Favorite.notePlaceholder') : ''"
-        placeholder-style="color:#b0aebc;font-size:16px;line-height:24px;"
-        :maxlength="100000"
         :disabled="editSaving"
-        :show-confirm-bar="false"
-        :disable-default-padding="true"
-        :adjust-position="false"
-        :hold-keyboard="true"
-        @input="onFullNoteInput"
+        :auto-height="false"
+        :format-tick="formatTick"
+        :format-target="formatTarget"
+        :format-name="formatName"
+        :format-value="formatValue"
+        @change="onFullNoteChange"
         @focus="onEditorFocus"
         @blur="onEditorBlur"
+        @marks="onFullEditorMarks"
       />
     </view>
 
     <scroll-view v-else id="favorite-note-scroll" class="note-editor-scroll" direction="vertical" :show-scrollbar="false" :scroll-top="noteScrollTop" :scroll-into-view="noteScrollAnchor" @scroll="onNoteScroll">
       <view v-for="(block, index) in noteDisplayBlocks" :key="block.key">
-        <textarea
+        <favorite-note-editor
           v-if="block.kind == 'text'"
-          :id="'note-section-' + index"
-          class="note-editor note-editor--section"
+          :anchor-id="'note-section-' + index"
+          :editor-id="sectionEditorId(index)"
           :value="block.text"
-          :maxlength="100000"
           :disabled="editSaving"
           :auto-height="true"
-          :show-confirm-bar="false"
-          :disable-default-padding="true"
-          :adjust-position="false"
-          :hold-keyboard="true"
-          @input="onNoteSectionInput(block, index, $event)"
+          :format-tick="formatTick"
+          :format-target="formatTarget"
+          :format-name="formatName"
+          :format-value="formatValue"
+          @change="onNoteSectionChange(block, index, $event)"
           @focus="onSectionFocus(index)"
           @blur="onEditorBlur"
+          @marks="onSectionEditorMarks(index, $event)"
         />
         <view
           v-else-if="block.kind == 'recording'"
@@ -293,6 +292,7 @@
   import { computed, getCurrentInstance, onUnmounted, ref, watch, type ComponentPublicInstance } from "vue";
   import { onBackPress, onHide, onLoad, onShow, onUnload } from "@dcloudio/uni-app";
   import FavoriteNoteContent from "./components/favorite-note-content.uvue";
+  import FavoriteNoteEditor from "./components/favorite-note-editor.uvue";
   import CustomNavBar from "@/components/custom-nav-bar/custom-nav-bar.uvue";
   import VoiceRecorderButton from "@/components/conversation-input/voice-recorder-button/voice-recorder-button.uvue";
   import ChatVoiceMask from "@/components/chat-voice-mask/chat-voice-mask.uvue";
@@ -344,6 +344,8 @@
     splitFavoriteNoteEditor,
     noteListKindOf,
     toggleNoteListPrefix,
+    NoteEditorChange,
+    NoteEditorMarks,
   } from "@/utils/favoriteNote.uts";
 
   const t = (key: string): string => translateFn(key, emptyI18nParams(), "");
@@ -389,6 +391,24 @@
   const noteText = ref<string>("");
   const summaryAttachments = ref<string>("");
   const editorBlocks = computed((): FavoriteNoteBlock[] => splitFavoriteNoteEditor(noteText.value));
+  const fullEditorId = "favorite-note-editor-full";
+  function sectionEditorId(index: number): string {
+    return `favorite-note-editor-sec-${index}`;
+  }
+  /** 小程序端无富文本 editor，退回 textarea + 保存时包装 Markdown（与旧逻辑一致）。 */
+  function isRichEditorEnabled(): boolean {
+    // #ifdef MP-WEIXIN
+    return false;
+    // #endif
+    // #ifndef MP-WEIXIN
+    return true;
+    // #endif
+  }
+  const activeEditorId = ref<string>("favorite-note-editor-full");
+  const formatTick = ref<number>(0);
+  const formatTarget = ref<string>("");
+  const formatName = ref<string>("");
+  const formatValue = ref<boolean>(false);
   let insertSectionIndex = -1;
   let insertSectionCursor: number = -1;
   let fullNoteCursor: number = -1;
@@ -400,22 +420,22 @@
     noteText.value = current.substring(0, start) + current.substring(cutEnd);
   }
 
-  function onFullNoteInput(event: Any): void {
+  function onFullNoteChange(event: Any): void {
     if (editSaving.value) return;
-    const input = event as UniInputEvent;
-    const cursorValue = input.detail.cursor as number | null;
-    noteText.value = input.detail.value;
-    fullNoteCursor = cursorValue != null ? cursorValue : -1;
+    const change = event as NoteEditorChange;
+    noteText.value = change.value;
+    fullNoteCursor = change.cursor >= 0 ? change.cursor : -1;
     insertSectionIndex = -1;
     insertSectionCursor = -1;
+    activeEditorId.value = fullEditorId;
   }
 
-  function onNoteSectionInput(block: NoteDisplayBlock, index: number, event: Any): void {
+  function onNoteSectionChange(block: NoteDisplayBlock, index: number, event: Any): void {
     if (editSaving.value) return;
-    const input = event as UniInputEvent;
+    const change = event as NoteEditorChange;
     const current = noteText.value;
-    let value = input.detail.value;
-    const cursorValue = input.detail.cursor as number | null;
+    let value = change.value;
+    const cursorValue = change.cursor >= 0 ? change.cursor : -1;
     // 相邻附件之间的空段要补一个换行，保留下一条独立附件行。
     if (block.start == block.end && block.start < current.length && current.charAt(block.end) != "\n" && value.length > 0) {
       value += "\n";
@@ -428,7 +448,7 @@
     const sourceIndex = block.sourceIndex >= 0 ? block.sourceIndex : index;
     const sourceBlocks = editorBlocks.value;
     let cursorInSource: number = -1;
-    if (cursorValue != null) {
+    if (cursorValue >= 0) {
       let baseStart = block.start;
       if (sourceIndex >= 0 && sourceIndex < sourceBlocks.length) {
         baseStart = sourceBlocks[sourceIndex].start;
@@ -437,6 +457,7 @@
     }
     insertSectionIndex = sourceIndex;
     insertSectionCursor = cursorInSource;
+    activeEditorId.value = sectionEditorId(index);
   }
 
   const attachmentBubbleVisible = ref<boolean>(false);
@@ -836,13 +857,17 @@
 
   async function saveCurrentNote(): Promise<boolean> {
     if (editorLoading.value || editorFailed.value || noteText.value.trim().length == 0) return true;
-    const payloadText = applyNoteMarks(
-      noteText.value,
-      markBold.value,
-      markItalic.value,
-      markStrike.value,
-      markUnderline.value,
-    );
+    let payloadText = noteText.value;
+    if (!isRichEditorEnabled()) {
+      // 小程序端无富文本 editor：沿用旧口径，保存时按激活样式逐行包装 Markdown
+      payloadText = applyNoteMarks(
+        noteText.value,
+        markBold.value,
+        markItalic.value,
+        markStrike.value,
+        markUnderline.value,
+      );
+    }
     if (payloadText == lastSavedText) return true;
     if (payloadText.length > 100000) {
       uni.showToast({ title: t("Mobile.Favorite.invalidBody"), icon: "none" });
@@ -1134,6 +1159,7 @@
   function onSectionFocus(index: number): void {
     cancelBlurReset();
     focusedSectionIndex = index;
+    activeEditorId.value = sectionEditorId(index);
     const displayBlocks = noteDisplayBlocks.value;
     if (index >= 0 && index < displayBlocks.length && displayBlocks[index].kind == "text") {
       insertSectionIndex = displayBlocks[index].sourceIndex;
@@ -1151,6 +1177,7 @@
 
   function onEditorFocus(): void {
     cancelBlurReset();
+    activeEditorId.value = fullEditorId;
     insertSectionIndex = -1;
     insertSectionCursor = -1;
     fullNoteCursor = -1;
@@ -1286,17 +1313,52 @@
     noteText.value = next;
   }
 
+  function applyRichFormat(kind: string, value: boolean): void {
+    formatTarget.value = activeEditorId.value;
+    formatName.value = kind;
+    formatValue.value = value;
+    formatTick.value = formatTick.value + 1;
+  }
+
   function handleMarkToggle(kind: string): void {
+    let next = false;
     if (kind == "bold") {
-      markBold.value = !markBold.value;
+      next = !markBold.value;
+      markBold.value = next;
     } else if (kind == "italic") {
-      markItalic.value = !markItalic.value;
+      next = !markItalic.value;
+      markItalic.value = next;
     } else if (kind == "strike") {
-      markStrike.value = !markStrike.value;
+      next = !markStrike.value;
+      markStrike.value = next;
     } else {
-      markUnderline.value = !markUnderline.value;
+      next = !markUnderline.value;
+      markUnderline.value = next;
+    }
+    if (isRichEditorEnabled()) {
+      // 富文本编辑区：直接把样式作用到当前选区/光标后续输入，不再改保存文案
+      applyRichFormat(kind, next);
+      return;
     }
     scheduleSave();
+  }
+
+  function onFullEditorMarks(event: Any): void {
+    if (activeEditorId.value != fullEditorId) return;
+    const marks = event as NoteEditorMarks;
+    markBold.value = marks.bold;
+    markItalic.value = marks.italic;
+    markStrike.value = marks.strike;
+    markUnderline.value = marks.underline;
+  }
+
+  function onSectionEditorMarks(index: number, event: Any): void {
+    if (activeEditorId.value != sectionEditorId(index)) return;
+    const marks = event as NoteEditorMarks;
+    markBold.value = marks.bold;
+    markItalic.value = marks.italic;
+    markStrike.value = marks.strike;
+    markUnderline.value = marks.underline;
   }
 
   function handleListTap(kind: string): void {

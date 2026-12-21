@@ -77,12 +77,17 @@ it('stops a pending sync jump after the user starts reading history, but still a
   }
 });
 
-function entryLayout(platform: string, bottomTop: () => number | null, session: Record<string, unknown> = {}) {
+function entryLayout(platform: string, bottomTop: () => number | null, session: Record<string, unknown> = {},
+  lastRow?: () => { top: number, height: number } | null) {
   const Timeline = loadUtsClass('pages/message/components/chat-view-runtime/chat-timeline.uts', 'ChatTimeline', {
     ...chatTimelineImports, nextTick: (fn: () => void) => Promise.resolve().then(fn),
     createListDiagnosticPerformance: () => ({}),
     uni: { ...chatTimelineImports.uni, getElementById: (id: string) => {
       if (id === 'im-chat-body') return { getBoundingClientRect: () => ({ top: 100, height: 600 }) };
+      if (id.startsWith('msg-')) {
+        const rect = lastRow?.();
+        return rect ? { getBoundingClientRect: () => rect } : null;
+      }
       const top = bottomTop();
       return id === 'chat-bottom' && top != null ? { getBoundingClientRect: () => ({ top, height: 2 }) } : null;
     } },
@@ -93,6 +98,127 @@ function entryLayout(platform: string, bottomTop: () => number | null, session: 
   timeline.scheduleJumpLatestCheck = vi.fn();
   return timeline;
 }
+
+it.each(['APP-ANDROID', 'APP-IOS', 'APP-HARMONY'])('reveals a stable last row before the retry on %s', async platform => {
+  vi.useFakeTimers();
+  try {
+    const timeline = entryLayout(platform, () => 698, {}, () => ({ top: 600, height: 98 }));
+    timeline.scrollToBottom();
+    await vi.advanceTimersByTimeAsync(32);
+    expect(timeline.listSettled.value).toBe(false);
+    await vi.advanceTimersByTimeAsync(32);
+    expect(timeline.listSettled.value).toBe(true);
+    await vi.advanceTimersByTimeAsync(360);
+    expect(timeline.scheduleJumpLatestCheck).toHaveBeenCalledOnce();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it('waits for the final message to appear and stop resizing even when the anchor is visible', async () => {
+  vi.useFakeTimers();
+  try {
+    let row: { top: number, height: number } | null = null;
+    const timeline = entryLayout('APP-HARMONY', () => 698, {}, () => row);
+    timeline.scrollToBottom();
+    await vi.advanceTimersByTimeAsync(20);
+    row = { top: 600, height: 98 };
+    await vi.advanceTimersByTimeAsync(20);
+    row = { top: 300, height: 398 };
+    await vi.advanceTimersByTimeAsync(20);
+    expect(timeline.listSettled.value).toBe(false);
+    await vi.advanceTimersByTimeAsync(20);
+    expect(timeline.listSettled.value).toBe(true);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it('retries a measured offscreen row early and waits for two bottom samples', async () => {
+  vi.useFakeTimers();
+  try {
+    let top = 1200;
+    const timeline = entryLayout('APP-HARMONY', () => top, {},
+      () => top > 700 ? null : { top: top - 80, height: 80 });
+    let anchor = '', writes = 0;
+    Object.defineProperty(timeline.scrollAnchor, 'value', {
+      get: () => anchor,
+      set: (v: string) => { anchor = v; if (v && ++writes == 2) top = 698; },
+    });
+    timeline.scrollToBottom();
+    await vi.advanceTimersByTimeAsync(40);
+    expect(writes).toBe(2);
+    expect(timeline.listSettled.value).toBe(false);
+    await vi.advanceTimersByTimeAsync(25);
+    expect(timeline.listSettled.value).toBe(true);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it('confirms a last row that becomes measurable just before the retry deadline', async () => {
+  vi.useFakeTimers();
+  try {
+    let ready = false;
+    const timeline = entryLayout('APP-IOS', () => 698, {}, () => ready ? { top: 635, height: 63 } : null);
+    timeline.scrollToBottom();
+    await vi.advanceTimersByTimeAsync(130);
+    ready = true;
+    await vi.advanceTimersByTimeAsync(20);
+    expect(timeline.listSettled.value).toBe(false);
+    await vi.advanceTimersByTimeAsync(15);
+    expect(timeline.listSettled.value).toBe(true);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it.each([false, true])('keeps an in-flight bottom check only for unchanged sync (changed=%s)', async changed => {
+  vi.useFakeTimers();
+  try {
+    const timeline = entryLayout('APP-ANDROID', () => 698, { isChatCurrent: () => true },
+      () => ({ top: 600, height: 98 }));
+    timeline.resetNewMsgTipForEntry = vi.fn();
+    timeline.silentSyncLatest = async () => {
+      if (changed) timeline.messages.value = [new ImMsgRow(), new ImMsgRow()];
+    };
+    timeline.scrollToBottom();
+    await vi.advanceTimersByTimeAsync(25);
+    await timeline.settleAfterSync(true);
+    await vi.advanceTimersByTimeAsync(20);
+    expect(timeline.listSettled.value).toBe(!changed);
+    await vi.advanceTimersByTimeAsync(30);
+    expect(timeline.listSettled.value).toBe(true);
+    expect(timeline.scheduleJumpLatestCheck).toHaveBeenCalledOnce();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it('rejects stale entry probes on a new target, a cancelled entry or hidden preloading', async () => {
+  vi.useFakeTimers();
+  try {
+    const row = () => ({ top: 180, height: 70 });
+    const replaced = entryLayout('APP-IOS', () => 250, {}, row);
+    const cancelled = entryLayout('APP-ANDROID', () => 250, {}, row);
+    const preload = entryLayout('APP-HARMONY', () => 250, {
+      isChatActive: () => false, allowsHiddenEntrySettle: () => true,
+    }, row);
+    for (const timeline of [replaced, cancelled, preload]) timeline.scrollToBottom();
+    await vi.advanceTimersByTimeAsync(25);
+    replaced.scrollToAnchorWithSettle('msg-10');
+    cancelled.cancelSettle();
+    await vi.advanceTimersByTimeAsync(90);
+    for (const timeline of [replaced, cancelled, preload]) expect(timeline.listSettled.value).toBe(false);
+    await vi.advanceTimersByTimeAsync(300);
+    expect(replaced.scrollAnchor.value).toBe('msg-10');
+    expect(replaced.listSettled.value).toBe(true);
+    expect(preload.listSettled.value).toBe(true);
+    expect(cancelled.listSettled.value).toBe(false);
+  } finally {
+    vi.useRealTimers();
+  }
+});
 
 it('快捷任务卡在已显示的聊天里展开后重新贴底，用户改看历史后不再跟随回执', async () => {
   vi.useFakeTimers();

@@ -892,7 +892,7 @@ export class ChatTimeline {
    * 锚点定位 + 稳定重定位 + 揭幕（滚底 / 阅读位置恢复共用）。
    * App 端原生布局异步完成：一拍 nextTick 后 scroll-into-view 可能仍早于内容
    * 高度稳定（首屏整页消息/卡片渲染时定位失效，系统通知页全是卡片最明显）——
-   * 再补一拍延时清空重设同一锚点，强制 scroll-view 重新定位。期间锚点被其它
+   * 普通首屏已连续贴底时提前揭幕，否则延时清空重设同一锚点。期间锚点被其它
    * 滚动逻辑改走（如翻页定位 msg-*）则不抢。遮蔽期（listSettled=false）内
    * 全部跳变不可见，定位稳定后揭幕。
    */
@@ -916,6 +916,53 @@ export class ChatTimeline {
   }
 
   // #ifdef APP
+  // 未完成排版返回 null，底部在视口外返回空串，可见时返回末行布局供下一次比对。
+  private entryBottomLayout(): string | null {
+    const rows = this.messages.value;
+    if (rows.length == 0 || this.scrollAnchor.value != "chat-bottom" || !this.view.session.isChatActive()) return null;
+    const body = uni.getElementById("im-chat-body");
+    const end = uni.getElementById("chat-bottom");
+    if (body == null || end == null) return null;
+    const viewport = body.getBoundingClientRect();
+    const anchor = end.getBoundingClientRect();
+    if (viewport.height <= 0 || anchor.height <= 0) return null;
+    // 屏外末行可能拿到临时高度，不能用它阻塞首次补滚。
+    if (anchor.top < viewport.top || anchor.top + anchor.height > viewport.top + viewport.height + 1) return "";
+    const id = rows[rows.length - 1].msgId;
+    const last = uni.getElementById("msg-" + id);
+    if (last == null) return null;
+    const row = last.getBoundingClientRect();
+    if (row.height <= 0 || row.top + row.height <= viewport.top || row.top + row.height > anchor.top + 1) return null;
+    return `${id}:${viewport.height}:${anchor.top - viewport.top}:${row.top - viewport.top}:${row.height}`;
+  }
+
+  // 布局可测但未贴底时立即补滚一次。节点尚未就绪则维持原来的重定位期限。
+  private probeEntryBottom(version: number, deadline: number, previous: string, corrected: boolean, retry: () => void): void {
+    this.settleTimer = setTimeout((): void => {
+      this.settleTimer = 0;
+      if (version != this.settleVersion || !this.canSettleEntry()) return;
+      const layout = this.entryBottomLayout();
+      if (layout != null && layout.length > 0 && layout == previous) {
+        this.finishSettle();
+        return;
+      }
+      const remaining = Math.max(0, deadline - Date.now());
+      // 临近重定位期限才首次贴底时，允许再确认一拍，避免清掉刚生效的锚点。
+      if (remaining < 20 && (previous.length > 0 || layout == null || layout.length == 0)) {
+        this.settleTimer = setTimeout(retry, remaining);
+      } else if (layout == "" && !corrected) {
+        this.scrollAnchor.value = "";
+        nextTick((): void => {
+          if (version != this.settleVersion || !this.canSettleEntry()) return;
+          if (this.scrollAnchor.value == "") this.scrollAnchor.value = "chat-bottom";
+          this.probeEntryBottom(version, deadline, "", true, retry);
+        });
+      } else {
+        this.probeEntryBottom(version, deadline, layout ?? "", corrected, retry);
+      }
+    }, 20);
+  }
+
   /** scroll-into-view 写入后原生滚动仍可能滞后一帧。首屏及快捷任务卡片重排时等两次
    *  采样确认末端已在视口内，短会话同样成立。节点不可测时限次放行。 */
   private confirmChatBottom(version: number, attempt: number, wasVisible: boolean): void {
@@ -974,7 +1021,7 @@ export class ChatTimeline {
     nextTick(() => {
       if (!canSettle()) return;
       this.scrollAnchor.value = anchorId;
-      this.settleTimer = setTimeout(() => {
+      const retry = (): void => {
         this.settleTimer = 0;
         if (!canSettle()) return;
         if (this.scrollAnchor.value == anchorId) {
@@ -993,7 +1040,16 @@ export class ChatTimeline {
         } else {
           this.finishSettle();
         }
-      }, 150);
+      };
+      // #ifdef APP
+      if (anchorId == "chat-bottom" && !this.listSettled.value && this.messages.value.length > 0 &&
+          !this.unreadViewportRead && !this.unreadLocating && this.pendingJumpId.length == 0 &&
+          !this.jumpLocating && this.view.session.isChatActive()) {
+        this.probeEntryBottom(version, Date.now() + 150, "", false, retry);
+        return;
+      }
+      // #endif
+      this.settleTimer = setTimeout(retry, 150);
     });
   }
 
@@ -2127,12 +2183,20 @@ export class ChatTimeline {
 
   /** 静默同步完成后：进页时在底部的场景补滚到真最新（同步可能追加了新消息）。 */
   private async settleAfterSync(needBottom: boolean): Promise<void> {
+    // #ifdef APP
+    const before = this.messages.value;
+    // #endif
     await this.silentSyncLatest();
     if (!this.view.session.isChatCurrent()) return;
     if (needBottom && this.entryFollowLatest) {
       // 进页即贴底：同步补来的消息属于「进入时就在的最新一屏」，不该弹「N 条新消息」
       // （基线压到同步后的最大 seq，随后 scrollToBottom 的探测也不会再亮提示）
       this.resetNewMsgTipForEntry();
+      // #ifdef APP
+      // 无变更的静默同步不打断正在进行的首屏贴底。合并有变化时会替换消息数组。
+      if (!this.listSettled.value && this.messages.value === before && this.scrollAnchor.value == "chat-bottom" &&
+          this.settleTimer != 0) return;
+      // #endif
       this.scrollToBottom(true);
     }
   }

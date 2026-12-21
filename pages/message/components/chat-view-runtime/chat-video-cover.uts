@@ -1,0 +1,157 @@
+// #ifdef APP
+// #ifdef APP-HARMONY
+import { createVideoSample, deleteVideoSample } from "@/uni_modules/nuwax-video-cover";
+// #endif
+import { buildVideoCover, deleteVideoCover } from "@/uni_modules/nuwax-video-cover";
+import { getApiBaseUrl } from "@/constants/config";
+import { fetchAuthProtectedFileAkUrl, isAuthProtectedFileUrl, resolveAuthProtectedFileFetchUrl } from "@/utils/authProtectedFileUrl";
+import { ChatVideoRangeServer } from "@/utils/im/chatVideoRange";
+import { getImSessionStamp } from "@/utils/im/imSessionScope";
+import { localMediaResourceKey } from "@/utils/im/localMediaIndex";
+import { lookupLocalMediaFile, peekLocalVideoAspect, peekLocalVideoDuration, rememberLocalVideoMetadata, resolveLocalMediaFile, videoCoverCacheVariant } from "@/utils/im/localMediaCache";
+import { videoAspectRatio } from "../chat-view-model/video-layout";
+
+export type ChatVideoCover = { path: string; aspect: number; duration: number };
+
+async function readVideoCoverAspect(path: string): Promise<number> {
+  if (path.length == 0 || path.startsWith("http:") || path.startsWith("https:")) return 0;
+  try {
+    return await new Promise<number>((resolve) => {
+      uni.getImageInfo({
+        src: path,
+        success: (info) => { resolve(videoAspectRatio(info.width, info.height)); },
+        fail: () => { resolve(0); },
+      });
+    });
+  } catch (_error) { return 0; }
+}
+
+export async function resolveVideoCoverSource(url: string, conversation: string, server: ChatVideoRangeServer): Promise<string> {
+  const local = await lookupLocalMediaFile(url, "video", conversation);
+  if (local.length > 0) return local;
+  if (!isAuthProtectedFileUrl(url)) {
+    if (/^https?:\/\//i.test(url)) return await server.directCoverAddress(url);
+    return url;
+  }
+  const key = localMediaResourceKey(url, getApiBaseUrl());
+  if (key.length == 0) {
+    // 未知参数可能参与鉴权，不能剥掉后按普通 S3 资源复用。
+    const direct = url.indexOf("?") >= 0 ? resolveAuthProtectedFileFetchUrl(url) : await fetchAuthProtectedFileAkUrl(url);
+    return await server.directCoverAddress(direct);
+  }
+  if (/\.(m3u8|mpd)(\?|$)/i.test(key)) return "";
+  return await server.address(key, url, conversation, true);
+}
+
+/** 取帧时一起读秒数。旧缓存和选择器已带图片时只补元数据，绝不请求播放地址。 */
+export async function loadVideoCover(
+  url: string, conversation: string, server: ChatVideoRangeServer, active: () => boolean,
+  temporaryFiles: Set<string>, localSource: string, poster: string, knownDuration: number,
+  onLoading: (loading: boolean) => void,
+): Promise<ChatVideoCover | null> {
+  const stamp = getImSessionStamp();
+  const current = (): boolean => active() && stamp == getImSessionStamp();
+  let temporary = "";
+  let source = "";
+  let duration = Number.isFinite(knownDuration) && knownDuration > 0 ? knownDuration : 0;
+  let extracted = false;
+  // 只延迟提示，取帧和用户点播各自立即开始。
+  let shown = false;
+  const delay = setTimeout((): void => {
+    if (current()) {
+      shown = true;
+      onLoading(true);
+    }
+  }, 2000);
+  const extract = (input: string, metadataOnly: boolean): Promise<string> => {
+    return new Promise<string>((resolve) => {
+      extracted = true;
+      // 原生解码若未回调也要放行后面的封面。超时后的临时图片由回调回收。
+      let expired = false;
+      const timeout = setTimeout((): void => {
+        expired = true;
+        resolve("");
+      }, 12000);
+      buildVideoCover(input, (path: string, seconds: number): void => {
+        if (expired) {
+          if (path.length > 0) deleteVideoCover(path);
+          return;
+        }
+        clearTimeout(timeout);
+        if (seconds > 0 && Number.isFinite(seconds)) duration = seconds;
+        resolve(path);
+      }, metadataOnly);
+    });
+  };
+  try {
+    const result = await resolveLocalMediaFile(url, "video", conversation, async (): Promise<string> => {
+      if (!current()) return "";
+      if (localSource.length > 0) {
+        let legacy = false;
+        // #ifdef APP-HARMONY
+        legacy = poster.indexOf("/album_video_poster_") >= 0 && poster.indexOf("/album_video_poster_v2_") < 0;
+        // #endif
+        if (poster.length > 0 && !legacy) {
+          const ratio = await readVideoCoverAspect(poster);
+          if (ratio > 0) return poster;
+        }
+        if (!current()) return "";
+        temporary = await extract(localSource, false);
+        if (temporary.length > 0 || !current() || localSource == url) return temporary;
+      }
+      source = await resolveVideoCoverSource(url, conversation, server);
+      if (source.length == 0 || !current()) return "";
+      temporary = await extract(source, false);
+      // #ifdef APP-HARMONY
+      if (temporary.length == 0 && source.startsWith("http://127.0.0.1:") && current()) {
+        const offsets: number[] = [];
+        const buffers: ArrayBuffer[] = [];
+        const total = server.cachedCoverParts(source, offsets, buffers);
+        if (total > 0) {
+          const sample = createVideoSample(total, offsets, buffers);
+          if (sample.length > 0) {
+            try { temporary = await extract(sample, false); }
+            finally { deleteVideoSample(sample); }
+          }
+        }
+      }
+      // #endif
+      // #ifdef APP-IOS
+      // moov 位于片尾时，沿用同一封面分段限额重试一次。
+      if (temporary.length == 0 && source.startsWith("http://127.0.0.1:") && current()) {
+        temporary = await extract(source, false);
+      }
+      // #endif
+      return temporary;
+    }, videoCoverCacheVariant());
+    if (!current()) return null;
+    if (result.length == 0) {
+      if (duration <= 0) return null;
+      return { path: "", aspect: 0, duration: duration } as ChatVideoCover;
+    }
+    const cachedAspect = peekLocalVideoAspect(url, conversation, result);
+    const aspect = cachedAspect > 0 ? cachedAspect : await readVideoCoverAspect(result);
+    if (duration == 0) duration = peekLocalVideoDuration(url, conversation, result);
+    if (!extracted && duration == 0 && current()) {
+      try {
+        source = localSource.length > 0 ? localSource : await resolveVideoCoverSource(url, conversation, server);
+        if (source.length > 0 && current()) await extract(source, true);
+      } catch (_error) { /* 旧封面在离线时仍可用。 */ }
+    }
+    if (!current()) return null;
+    rememberLocalVideoMetadata(url, conversation, result, aspect, duration);
+    if (result == temporary) {
+      temporaryFiles.add(result);
+      temporary = "";
+    }
+    return { path: result, aspect: aspect, duration: duration } as ChatVideoCover;
+  } catch (_error) {
+    return null;
+  } finally {
+    clearTimeout(delay);
+    if (shown) onLoading(false);
+    if (temporary.length > 0) deleteVideoCover(temporary);
+    if (source.length > 0) server.releaseCover(source);
+  }
+}
+// #endif

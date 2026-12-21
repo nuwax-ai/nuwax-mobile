@@ -732,6 +732,11 @@ class MeetingRoomBridge(context: Context) {
     return connectedFlag
   }
 
+  fun isMicEnabled(): Boolean {
+    val publication = room?.localParticipant?.getTrackPublication(Track.Source.MICROPHONE) ?: return false
+    return !publication.muted && publication.track != null
+  }
+
   /**
    * 本机麦克风音量（0..1）。给页面画「说话音波」用：由页面每 ~250ms 拉一次，
    * 不走事件流（`room.events` 的重载问题还没解决，见文件头）。

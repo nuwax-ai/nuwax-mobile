@@ -55,3 +55,7 @@
 这两个变量改名前分别叫 `NUWAX_IOS_VOIP_PUSH_PROVIDER`、`NUWAX_VOIP_BUSINESS_HOST`。旧名仍然可用，两个都设时以新名为准。
 
 QA 变体标识仍然叫 `voip-business-qa`：`scripts/voip-native/prepare-business-qa.mjs` 把它写进 `nuwax-local-qa.json`，`prepare-ios.py` 再写进 Info.plist 的 `NuwaxBuildFlavor`。Android、鸿蒙的 VoIP 专用脚本也按这个值校验，要改得一起改。
+
+## HBuilderX 手动选择证书
+
+已有项目内 `.local-signing` 的同事执行一次 `pnpm signing:visible`，签名材料将迁到项目内可见的 `local-signing/`，原路径保留为兼容链接。HBuilderX 手动选择证书时直接进入项目下的 `local-signing/`。脚本不会覆盖已有目标目录，已有自定义签名路径保持不变；证书和密钥不得提交。

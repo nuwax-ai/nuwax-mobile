@@ -1,6 +1,6 @@
 <template>
   <view class="tasks-page">
-    <custom-nav-bar :title="t('Mobile.Common.tasks')" hasSafetyZone :show-back="true" />
+    <custom-nav-bar :title="t('Mobile.TaskCenter.taskAi')" hasSafetyZone :show-back="true" />
     <view class="tasks-tabs">
       <view class="tasks-tab" @click="selectTab(0)">
         <text class="tasks-tab-label" :class="tab == 0 ? 'tasks-tab-label--on' : ''">
@@ -65,7 +65,7 @@
         </view>
         <!-- 末页保留相同高度，避免滚到底时因内容缩短而回弹。 -->
         <view v-if="runs.length > 0 || hasMoreRuns" class="tasks-more tasks-footer" @click="loadMore">
-          <text v-if="hasMoreRuns" class="tasks-more-text">{{ loading ? t("Mobile.Common.loading") : t("Mobile.TaskCenter.loadMore") }}</text>
+          <text v-if="hasMoreRuns" class="tasks-more-text">{{ appending ? t("Mobile.Common.loading") : t("Mobile.TaskCenter.loadMore") }}</text>
         </view>
       </view>
       <view v-else>
@@ -313,7 +313,8 @@ import { apiSpaceList } from "@/servers/space";
 import { apiTenantConfig } from "@/servers/account";
 import { apiImConvDetail } from "@/servers/im";
 import { chatTaskScope, readChatPeerAgentId } from "@/utils/taskCenterEntry";
-import { readCachedTenantConfig, readDefaultIMAgentId } from "@/utils/tenantAgentConfig";
+import { readCachedTenantConfig, readDefaultIMAgentId, readDefaultIMAgentUserId, resolveDefaultIMAgentId } from "@/utils/tenantAgentConfig";
+import { getImSessionStamp } from "@/utils/im/imSessionScope";
 import { chooseTaskAction, taskActionLabels, TASK_CONVERSATION_CHANGED } from "@/utils/taskConversationActions";
 import eventBus from "@/utils/eventBus";
 import pinIcon from "@/static/icons/pin.svg";
@@ -351,6 +352,7 @@ class TaskRule {
 }
 const tab = ref<number>(0);
 const loading = ref<boolean>(false);
+const appending = ref<boolean>(false);
 const loaded = ref<boolean>(false);
 const runsFailed = ref<boolean>(false);
 const rulesFailed = ref<boolean>(false);
@@ -367,7 +369,9 @@ let loadedChatCount = 0;
 const personalSpace = ref<any | null>(null);
 const defaultAgentId = ref<number>(0);
 const scopedAgentId = ref<number>(0);
+const executionAgentId = ref<number>(0);
 const sourceConvId = ref<string>("");
+let taskSession = "";
 const editorPopup = ref<ComponentPublicInstance | null>(null);
 const openingRule = ref<boolean>(false);
 const menuRuleId = ref<string>("");
@@ -587,21 +591,22 @@ function compareRuns(a: TaskRun, b: TaskRun, now: Date): number {
   if (a.pinned != b.pinned) return a.pinned ? -1 : 1;
   return b.timestamp - a.timestamp;
 }
-async function loadRuns(append: boolean, epoch: number = pageEpoch): Promise<boolean> {
-  if (!append) {
-    loadedChatCount = 0;
-    logPage.value = 0;
-    hasMoreChats.value = true;
-    hasMoreLogs.value = personalSpace.value != null;
-    logsFailed.value = personalSpace.value == null;
-  }
+async function loadRuns(append: boolean, epoch: number = pageEpoch, refresh: boolean = false): Promise<boolean> {
+  const agentId = executionAgentId.value;
+  if (!(agentId > 0)) return false;
+  // 两路请求都结束才提交游标，避免进入详情打断请求后跳过一页。
+  let chatCount = append || refresh ? loadedChatCount : 0;
+  let nextLogPage = append ? logPage.value : 0;
+  let moreChats = !append || hasMoreChats.value;
+  let moreLogs = personalSpace.value != null && (!append || hasMoreLogs.value);
+  let logError = append ? logsFailed.value : personalSpace.value == null;
   const out: TaskRun[] = [];
   const seen = new Set<string>();
   if (append) {
     for (let i = 0; i < runs.value.length; i++) seen.add(runs.value[i].key);
   }
-  if (hasMoreChats.value) {
-    const page = await taskConversationPage(scopedAgentId.value, loadedChatCount, seen);
+  if (moreChats) {
+    const page = await taskConversationPage(agentId, chatCount, seen, refresh);
     if (epoch != pageEpoch || page == null) return false;
     const rows = page.rows;
     for (let i = 0; i < rows.length; i++) {
@@ -611,22 +616,22 @@ async function loadRuns(append: boolean, epoch: number = pageEpoch): Promise<boo
         seen.add(row.key);
       }
     }
-    hasMoreChats.value = page.hasMore;
-    loadedChatCount = page.count;
+    moreChats = page.hasMore;
+    chatCount = page.count;
   }
-  if (hasMoreLogs.value && personalSpace.value != null) {
+  if (moreLogs) {
     try {
       const filter = new UTSJSONObject();
       filter["spaceId"] = personalSpace.value;
       filter["from"] = "task_center";
-      if (scopedAgentId.value > 0) {
-        filter["targetType"] = "Agent";
-        filter["targetId"] = `${scopedAgentId.value}`;
-      }
+      filter["targetType"] = "Agent";
+      filter["targetId"] = `${agentId}`;
       const body = new UTSJSONObject();
       body["queryFilter"] = filter;
-      body["current"] = logPage.value + 1;
-      body["pageSize"] = 20;
+      body["current"] = nextLogPage + 1;
+      // 返回时一次更新已加载的日志范围，后续翻页仍按每页 20 条接续。
+      const pageSize = refresh ? Math.max(1, logPage.value) * 20 : 20;
+      body["pageSize"] = pageSize;
       const logRes = await apiTaskCenterLogList(body);
       if (epoch != pageEpoch) return false;
       if (apiResCode(logRes) == SUCCESS_CODE) {
@@ -634,30 +639,32 @@ async function loadRuns(append: boolean, epoch: number = pageEpoch): Promise<boo
         const logs = data != null ? objectRows(data["records"]) : ([] as UTSJSONObject[]);
         for (let i = 0; i < logs.length; i++) {
           const run = logToRun(logs[i]);
-          if (scopedAgentId.value > 0 && run.agentId != scopedAgentId.value) continue;
+          if (run.agentId != agentId) continue;
           if (run.logId.length > 0 && !seen.has(run.key)) {
             out.push(run);
             seen.add(run.key);
           }
         }
-        logPage.value++;
-        hasMoreLogs.value = logs.length == 20;
-        logsFailed.value = false;
+        nextLogPage = refresh ? Math.max(1, Math.ceil(logs.length / 20)) : nextLogPage + 1;
+        moreLogs = logs.length == pageSize;
+        logError = false;
       } else {
-        logsFailed.value = true;
-        hasMoreLogs.value = false;
+        logError = true;
+        moreLogs = false;
       }
     } catch (_error) {
       if (epoch != pageEpoch) return false;
-      logsFailed.value = true;
-      hasMoreLogs.value = false;
+      logError = true;
+      moreLogs = false;
     }
   }
+  if (refresh && logError && personalSpace.value != null) return false;
   if (!append) {
     for (let i = 0; i < rules.value.length; i++) {
       const rule = rules.value[i];
-      if (!rule.running) continue;
+      if (!rule.running || read(rule.raw, "targetType") != "Agent" || numberOf(rule.raw["targetId"]) != agentId) continue;
       const run = new TaskRun();
+      run.agentId = agentId;
       run.key = "active:" + rule.id;
       run.ruleId = rule.id;
       run.title = rule.title;
@@ -680,7 +687,12 @@ async function loadRuns(append: boolean, epoch: number = pageEpoch): Promise<boo
   } else {
     runs.value = out;
   }
-  hasMoreRuns.value = hasMoreChats.value || hasMoreLogs.value;
+  loadedChatCount = chatCount;
+  logPage.value = nextLogPage;
+  hasMoreChats.value = moreChats;
+  hasMoreLogs.value = moreLogs;
+  logsFailed.value = logError;
+  hasMoreRuns.value = moreChats || moreLogs;
   // #ifdef APP-ANDROID
   if (process.env.NODE_ENV == "development") console.log("[task-page] count=" + loadedChatCount + " added=" + out.length + " total=" + runs.value.length + " more=" + hasMoreRuns.value);
   // #endif
@@ -696,10 +708,15 @@ async function resolveTaskScope(epoch: number): Promise<boolean> {
     const data = apiResData<any>(res) as UTSJSONObject | null;
     if (data == null || read(data, "convId") != convId || numberOf(data["convType"]) != 1) return false;
     const config = readCachedTenantConfig();
-    const scope = chatTaskScope(read(data, "peerTag"), readChatPeerAgentId(data),
-      readDefaultIMAgentId(config), numberOf(read(config, "defaultAgentId")));
-    if (scope < 0) return false;
-    scopedAgentId.value = scope;
+    const tag = read(data, "peerTag");
+    let agentId = readChatPeerAgentId(data);
+    const peer = read(data, "peerUserId");
+    if (agentId <= 0 && peer.length > 0 && peer == readDefaultIMAgentUserId(config)) {
+      agentId = readDefaultIMAgentId(config);
+    }
+    if (agentId <= 0) return false;
+    scopedAgentId.value = chatTaskScope(tag, agentId, readDefaultIMAgentId(config), numberOf(read(config, "defaultAgentId")));
+    executionAgentId.value = agentId;
     sourceConvId.value = "";
     return true;
   } catch (_error) {
@@ -709,8 +726,8 @@ async function resolveTaskScope(epoch: number): Promise<boolean> {
 async function reload(): Promise<void> {
   if (loading.value) return;
   loading.value = true;
-  runsFailed.value = false;
-  rulesFailed.value = false;
+  const refreshRuns = loaded.value && !runsFailed.value;
+  const refreshRules = loaded.value && !rulesFailed.value;
   const epoch = pageEpoch;
   if (sourceConvId.value.length > 0) {
     const resolved = await resolveTaskScope(epoch);
@@ -721,32 +738,34 @@ async function reload(): Promise<void> {
       loading.value = false;
       return;
     }
+  } else if (executionAgentId.value <= 0) {
+    // 普通单聊的个人入口没有对端 Agent，使用租户默认 IM 助理。
+    const id = await resolveDefaultIMAgentId();
+    if (epoch != pageEpoch) return;
+    executionAgentId.value = id;
   }
+  // 返回原页面复用上下文，刷新完成前保留列表、滚动容器和分页状态。
+  let rulesOK = false;
+  let runsOK = false;
   try {
-    const context = await loadContext(epoch);
+    let context = loaded.value && personalSpace.value != null;
+    if (!context) context = await loadContext(epoch);
     if (epoch != pageEpoch) return;
-    rulesFailed.value = !context;
-    if (context) {
-      try {
-        const result = await loadRules(epoch);
-        if (epoch != pageEpoch) return;
-        rulesFailed.value = !result;
-      } catch (_error) {
-        if (epoch != pageEpoch) return;
-        rulesFailed.value = true;
-      }
-    }
+    if (context) rulesOK = await loadRules(epoch);
   } catch (_error) {
-    if (epoch != pageEpoch) return;
-    rulesFailed.value = true;
+    rulesOK = false;
   }
+  if (epoch != pageEpoch) return;
   try {
-    const result = await loadRuns(false, epoch);
-    if (epoch != pageEpoch) return;
-    runsFailed.value = !result;
+    runsOK = await loadRuns(false, epoch, refreshRuns);
   } catch (_error) {
-    if (epoch != pageEpoch) return;
-    runsFailed.value = true;
+    runsOK = false;
+  }
+  if (epoch != pageEpoch) return;
+  rulesFailed.value = !rulesOK && !refreshRules;
+  runsFailed.value = !runsOK && !refreshRuns;
+  if ((tab.value == 0 && refreshRuns && !runsOK) || (tab.value == 1 && refreshRules && !rulesOK)) {
+    toast(t("Mobile.TaskCenter.loadFailed"));
   }
   loaded.value = true;
   loading.value = false;
@@ -755,12 +774,16 @@ async function loadMore(): Promise<void> {
   if (tab.value != 0 || loading.value || !hasMoreRuns.value) return;
   const epoch = pageEpoch;
   loading.value = true;
+  appending.value = true;
   try {
     if (!(await loadRuns(true, epoch)) && epoch == pageEpoch) toast(t("Mobile.TaskCenter.loadFailed"));
   } catch (_error) {
     if (epoch == pageEpoch) toast(t("Mobile.TaskCenter.loadFailed"));
   } finally {
-    if (epoch == pageEpoch) loading.value = false;
+    if (epoch == pageEpoch) {
+      appending.value = false;
+      loading.value = false;
+    }
   }
 }
 function openLog(id: string): void {
@@ -917,7 +940,7 @@ function scheduleTestRefresh(epoch: number, remaining: number): void {
     if (!loading.value) {
       loading.value = true;
       try {
-        if ((await loadRules(epoch)) && epoch == pageEpoch) await loadRuns(false, epoch);
+        if ((await loadRules(epoch)) && epoch == pageEpoch) await loadRuns(false, epoch, true);
       } catch (_error) {
       } finally {
         if (epoch == pageEpoch) loading.value = false;
@@ -950,7 +973,7 @@ async function performRuleAction(row: TaskRule, action: number): Promise<void> {
     if (epoch != pageEpoch) return;
     if (!refreshed) rulesFailed.value = true;
     if (action == 1) {
-      await loadRuns(false, epoch);
+      await loadRuns(false, epoch, true);
       if (epoch == pageEpoch) scheduleTestRefresh(epoch, 5);
     }
   } catch (_error) {
@@ -1134,12 +1157,23 @@ onLoad((options: any): void => {
   tab.value = 0;
   if (options != null) {
     const query = options as UTSJSONObject;
-    scopedAgentId.value = numberOf(query["agentId"]);
+    scopedAgentId.value = readChatPeerAgentId(query);
+    executionAgentId.value = scopedAgentId.value > 0 ? scopedAgentId.value : numberOf(query["executionAgentId"]);
     sourceConvId.value = read(query, "sourceConvId");
   }
 });
 onShow((): void => {
   pageEpoch++;
+  const session = getImSessionStamp();
+  if (taskSession != session) {
+    taskSession = session;
+    loaded.value = false;
+    runs.value = [] as TaskRun[];
+    rules.value = [] as TaskRule[];
+    personalSpace.value = null;
+    defaultAgentId.value = 0;
+    hasMoreRuns.value = false;
+  }
   reload();
 });
 onHide((): void => {
@@ -1150,16 +1184,12 @@ onHide((): void => {
     testRefreshTimer = 0;
   }
   loading.value = false;
+  appending.value = false;
   if (refreshing.value) pullVersion.value++;
   refreshing.value = false;
   saving.value = false;
   ruleActionBusy.value = false;
   openingRule.value = false;
-  loaded.value = false;
-  runs.value = [] as TaskRun[];
-  rules.value = [] as TaskRule[];
-  personalSpace.value = null;
-  defaultAgentId.value = 0;
   menuRuleId.value = "";
 });
 </script>
@@ -1230,7 +1260,7 @@ onHide((): void => {
   margin-top: 18px;
   padding: 10px 18px;
   border-radius: 10px;
-  background-color: #5545ff;
+  background-color: #2a2a2e;
 }
 .tasks-empty-create-text {
   color: #fff;
@@ -1307,7 +1337,7 @@ onHide((): void => {
   margin-left: 8px;
   padding: 1px 5px;
   background-color: #eeedff;
-  color: #5147ff;
+  color: $nuwax-selection-color;
   font-size: 11px;
   line-height: 16px;
   font-weight: 600;
@@ -1549,7 +1579,7 @@ onHide((): void => {
   margin-right: 10px;
 }
 .tasks-button--primary {
-  background-color: #5545ff;
+  background-color: #2a2a2e;
 }
 .tasks-button--disabled {
   opacity: 0.45;

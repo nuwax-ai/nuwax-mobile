@@ -1,0 +1,157 @@
+<template>
+  <view>
+    <view v-for="(block, index) in blocks" :key="index" class="note-content__block">
+      <image
+        v-if="block.kind == 'image' && block.displayUrl.length > 0 && !block.failed"
+        class="note-content__image"
+        :src="block.displayUrl"
+        mode="widthFix"
+        @click="preview(block.displayUrl)"
+        @error="block.failed = true"
+      />
+      <text v-if="block.kind == 'image' && block.failed" class="note-content__status">
+        {{ t('Mobile.Favorite.mediaLoadFailed') }}
+      </text>
+      <view v-if="block.kind == 'video'" class="note-content__video-wrap">
+        <video
+          v-if="block.displayUrl.length > 0 && !block.failed"
+          class="note-content__video"
+          :src="block.displayUrl"
+          :controls="true"
+          object-fit="contain"
+          @error="block.failed = true"
+        ></video>
+        <view v-else class="note-content__video-placeholder">
+          <text class="note-content__status">
+            {{ t(block.failed ? 'Mobile.Favorite.mediaLoadFailed' : 'Mobile.Common.loading') }}
+          </text>
+        </view>
+      </view>
+      <view v-if="block.kind == 'file'" class="note-content__file" @click="openFile(block.url, block.text)">
+        <file-type-icon :file-name="block.text" :url="block.url" :size="30" unit="px" />
+        <text class="note-content__file-name">{{ fileLabel(block.text) }}</text>
+      </view>
+      <markdown-doc v-if="block.kind == 'text'" :text="block.text" :compact="false" :safe-links="true" />
+    </view>
+  </view>
+</template>
+
+<script setup lang="uts">
+  import { onUnmounted, ref, watch } from "vue";
+  import FileTypeIcon from "@/components/file-type-icon/file-type-icon.uvue";
+  import MarkdownDoc from "@/components/markdown-doc/markdown-doc.uvue";
+  import { getApiBaseUrl } from "@/constants/config";
+  import { releaseDisplayImageUrl, fetchAuthProtectedFileAkUrl, fetchAuthProtectedFileDisplayUrl, isAuthProtectedFileUrl } from "@/utils/authProtectedFileUrl";
+  import { previewImageCompat } from "@/utils/appWebViewImagePreview";
+  import { normalizeFavoriteCoverUrl } from "@/utils/favorite.uts";
+  import { favoriteMediaLabelKey, splitFavoriteNote } from "@/utils/favoriteNote.uts";
+  import { emptyI18nParams, t as translateFn } from "@/utils/i18n";
+  import { openImFileOnTap } from "@/utils/imFileAction";
+  import { resolveDisplayImageUrl } from "@/utils/remoteSvgImage";
+
+  class DisplayBlock {
+    kind: string = "";
+    text: string = "";
+    url: string = "";
+    displayUrl: string = "";
+    failed: boolean = false;
+  }
+
+  const props = withDefaults(defineProps<{ text: string; hideMediaNames?: boolean }>(), {
+    hideMediaNames: false,
+  });
+  const blocks = ref<DisplayBlock[]>([] as DisplayBlock[]);
+  let revision = 0;
+  const t = (key: string): string => translateFn(key, emptyI18nParams(), "");
+
+  function fileLabel(name: string): string {
+    const key = props.hideMediaNames ? favoriteMediaLabelKey(name) : "";
+    return key.length > 0 ? t(key) : name;
+  }
+
+  function resetImages(): void {
+    revision++;
+    for (let i = 0; i < blocks.value.length; i++) {
+      const block = blocks.value[i];
+      if (block.displayUrl.length > 0 && block.displayUrl != block.url) releaseDisplayImageUrl(block.displayUrl);
+    }
+  }
+
+  async function loadImages(version: number): Promise<void> {
+    for (let i = 0; version == revision && i < blocks.value.length; i++) {
+      const block = blocks.value[i];
+      if (block.kind == "image") {
+        try {
+          const url = await resolveDisplayImageUrl(block.url, 750, 1000, "image", "");
+          if (version != revision) {
+            if (url != block.url && url.length > 0) releaseDisplayImageUrl(url);
+            return;
+          }
+          block.displayUrl = url;
+          block.failed = url.length == 0;
+        } catch (_error) {
+          if (version == revision) block.failed = true;
+        }
+        continue;
+      }
+      if (block.kind != "video") continue;
+      try {
+        let playable = block.url;
+        if (isAuthProtectedFileUrl(block.url)) {
+          try {
+            playable = await fetchAuthProtectedFileAkUrl(block.url);
+          } catch (_eAk) {
+            playable = "";
+          }
+          if (playable.length == 0) {
+            playable = await fetchAuthProtectedFileDisplayUrl(block.url, "video", "");
+          }
+        }
+        if (version != revision) {
+          if (playable != block.url && playable.length > 0) releaseDisplayImageUrl(playable);
+          return;
+        }
+        block.displayUrl = playable;
+        block.failed = playable.length == 0;
+      } catch (_error) {
+        if (version == revision) block.failed = true;
+      }
+    }
+  }
+
+  function preview(url: string): void {
+    previewImageCompat([url] as string[], url);
+  }
+
+  function openFile(url: string, name: string): void {
+    openImFileOnTap(url, name, true);
+  }
+
+  watch((): string => props.text, (value: string): void => {
+    resetImages();
+    const parsed = splitFavoriteNote(value);
+    const next = [] as DisplayBlock[];
+    for (let i = 0; i < parsed.length; i++) {
+      const block = new DisplayBlock();
+      block.kind = parsed[i].kind;
+      block.text = parsed[i].text;
+      block.url = normalizeFavoriteCoverUrl(parsed[i].url, getApiBaseUrl());
+      next.push(block);
+    }
+    blocks.value = next;
+    loadImages(revision);
+  }, { immediate: true });
+
+  onUnmounted((): void => { resetImages(); });
+</script>
+
+<style scoped>
+  .note-content__block { margin-bottom: 8px; }
+  .note-content__image { width: 100%; border-radius: 8px; }
+  .note-content__video-wrap { width: 100%; border-radius: 8px; overflow: hidden; background-color: #f5f5f8; }
+  .note-content__video { width: 100%; height: 220px; }
+  .note-content__video-placeholder { height: 120px; align-items: center; justify-content: center; }
+  .note-content__status { color: #777582; font-size: 14px; }
+  .note-content__file { flex-direction: row; align-items: center; padding: 10px 12px; background-color: #f5f5f8; border-radius: 8px; }
+  .note-content__file-name { flex: 1; margin-left: 10px; font-size: 15px; color: #1f2329; }
+</style>

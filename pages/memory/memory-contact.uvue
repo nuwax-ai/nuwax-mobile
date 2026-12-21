@@ -1,0 +1,659 @@
+<template>
+  <!-- 记忆联系人详情：联系人信息、查看日程、分类记忆列表、给 TA 记一条 / 不再记这个人 -->
+  <view class="memory-contact">
+    <custom-nav-bar :title="pageTitle" className="border-b" hasSafetyZone :show-back="true" :center-title="true" />
+
+    <view class="memory-contact__header">
+      <view class="memory-contact__header-left">
+        <text class="memory-contact__name text-ellipsis" :lines="1">{{ contactName }}</text>
+        <view class="memory-contact__remark-row">
+          <text v-if="contactRemark.length > 0" class="memory-contact__remark text-ellipsis" :lines="1">{{ contactRemark }}</text>
+          <view class="memory-contact__edit-btn" @click="openEditContact">
+            <text class="memory-contact__edit-text">{{ t("Mobile.Memory.contactEditRemark") }}</text>
+          </view>
+        </view>
+      </view>
+      <view class="memory-contact__count-box">
+        <text class="memory-contact__count">{{ totalCountText }}</text>
+        <text class="memory-contact__count-unit">{{ t("Mobile.Memory.contactMemoryUnit") }}</text>
+      </view>
+    </view>
+
+    <view class="memory-contact__schedule" @click="openSchedule">
+      <view class="memory-contact__schedule-icon">
+        <!-- iconfont 日历字形左侧无留白（hmtx lsb 与字形 xMin 不一致），整体左偏约 2px，右移补偿后视觉居中 -->
+        <view class="memory-contact__schedule-glyph">
+          <svg-icon name="icon-Calendar" size="18" unit="px" color="#5147ff" />
+        </view>
+      </view>
+      <text class="memory-contact__schedule-title">{{ t("Mobile.Memory.contactScheduleTitle") }}</text>
+      <text class="memory-contact__schedule-hint">{{ t("Mobile.Memory.contactScheduleCompare") }}</text>
+      <svg-icon name="icon-a-Chevronright" size="14" unit="px" color="#c9cdd4" />
+    </view>
+
+    <view class="memory-contact__tabs">
+      <view v-for="(tab, index) in tabItems" :key="index" class="memory-contact__tab" @click="selectTab(index)">
+        <view class="memory-contact__tab-main">
+          <text class="memory-contact__tab-label" :class="index == activeIndex ? 'memory-contact__tab-label--on' : ''">{{ tab.label }}</text>
+          <text class="memory-contact__tab-count" :class="index == activeIndex ? 'memory-contact__tab-count--on' : ''">{{ tab.count }}</text>
+        </view>
+        <view class="memory-contact__tab-bar" :class="index == activeIndex ? 'memory-contact__tab-bar--on' : ''"></view>
+      </view>
+    </view>
+
+    <!-- 左右横滑切换分类（与记忆首页同款 directional-pager，避免与列表纵向滚动抢手势） -->
+    <view class="memory-contact__pager">
+      <directional-pager
+        class="memory-contact__pager-inner"
+        :current="activeIndex"
+        :count="tabItems.length"
+        @change="handlePagerChange"
+        @preview="handlePagerPreview"
+      >
+        <swiper-item v-for="(tab, index) in tabItems" :key="index">
+          <memory-list-pane
+            :category="categoryForIndex(index)"
+            :contact-id="contactIdValue"
+            :active="isTabActive(index)"
+            :refresh-token="refreshToken"
+            :pane-index="index"
+            :empty-title="t('Mobile.Memory.contactCategoryEmptyTitle')"
+            :empty-desc="categoryDescForIndex(index)"
+            @refresh="onPaneRefresh"
+            @edit="openEditMemory"
+          />
+        </swiper-item>
+      </directional-pager>
+    </view>
+
+    <!-- 页面底部操作：给 TA 记一条 / 不再记这个人 -->
+    <view class="memory-contact__bottom" :style="bottomStyle">
+      <view class="memory-contact__add" hover-class="memory-contact__add--active" :hover-stay-time="80" @click="openAddMemory">
+        <svg-icon name="icon-a-Pluscircle" size="18" unit="px" color="#5949df" />
+        <text class="memory-contact__add-text">{{ t("Mobile.Memory.contactAddMemory") }}</text>
+      </view>
+      <view class="memory-contact__delete" hover-class="memory-contact__delete--active" :hover-stay-time="80" @click="onDeleteContact">
+        <text class="memory-contact__delete-text">{{ t("Mobile.Memory.contactDelete") }}</text>
+      </view>
+    </view>
+
+    <memory-create-sheet
+      ref="memorySheetRef"
+      :contact-id="contactIdValue"
+      @saved="onMemoryChanged"
+      @deleted="onMemoryChanged"
+    />
+    <memory-contact-create-sheet ref="contactSheetRef" @saved="onContactSaved" />
+  </view>
+</template>
+
+<script setup lang="uts">
+  import { computed, ref, type ComponentPublicInstance } from "vue";
+  import { onLoad, onShow } from "@dcloudio/uni-app";
+  import DirectionalPager from "@/components/directional-pager/directional-pager.uvue";
+  import { SUCCESS_CODE } from "@/constants/codes.constants";
+  import { apiResCode, apiResData } from "@/utils/apiResponse";
+  import { apiMemoryContactDelete, apiMemoryContactList, apiMemoryList } from "@/servers/memory.uts";
+  import { MemoryIdReq, MemoryListReq } from "@/types/interfaces/memory";
+  import { emptyI18nParams, t as translateFn } from "@/utils/i18n";
+  import { getSafeAreaBottom, setCurrentPageNavigationBarTitle } from "@/utils/system";
+  import MemoryCreateSheet from "./components/memory-create-sheet.uvue";
+  import MemoryContactCreateSheet from "./components/memory-contact-create-sheet.uvue";
+  import MemoryListPane from "./components/memory-list-pane.uvue";
+  import {
+    MEMORY_CATEGORY_LABEL_KEYS,
+    MEMORY_CATEGORY_VALUES,
+    memoryParseList,
+    memoryReadCountText,
+    memoryReadText,
+  } from "./memoryHelpers.uts";
+
+  class ContactTabView {
+    label: string = "";
+    count: string = "";
+  }
+
+  const CATEGORY_DESC_KEYS: string[] = [
+    "Mobile.Memory.grantProfileDesc",
+    "Mobile.Memory.grantPreferenceDesc",
+    "Mobile.Memory.grantHabitDesc",
+    "Mobile.Memory.grantFactDesc",
+    "Mobile.Memory.grantGoalDesc",
+  ];
+
+  const t = (key: string): string => translateFn(key, emptyI18nParams(), "");
+
+  const contactIdValue = ref<string>("");
+  const contactName = ref<string>("");
+  const contactRemark = ref<string>("");
+  const fallbackMemoryCount = ref<string>("");
+  const targetUserId = ref<string>("");
+  const activeIndex = ref<number>(0);
+  const previewIndex = ref<number>(-1);
+  const categoryTotals = ref<string[]>(["0", "0", "0", "0", "0"]);
+  const refreshToken = ref<number>(0);
+  const deletingContact = ref<boolean>(false);
+  const memorySheetRef = ref<ComponentPublicInstance | null>(null);
+  const contactSheetRef = ref<ComponentPublicInstance | null>(null);
+  let infoSeq = 0;
+  let countsSeq = 0;
+
+  const pageTitle = computed((): string => contactName.value.length > 0 ? contactName.value : t("Mobile.Memory.tabContact"));
+
+  const tabItems = computed((): ContactTabView[] => {
+    const result: ContactTabView[] = [];
+    for (let i = 0; i < MEMORY_CATEGORY_LABEL_KEYS.length; i++) {
+      const tab = new ContactTabView();
+      tab.label = t(MEMORY_CATEGORY_LABEL_KEYS[i]);
+      tab.count = categoryTotals.value[i];
+      result.push(tab);
+    }
+    return result;
+  });
+
+  const totalCountText = computed((): string => {
+    let total = 0;
+    for (let i = 0; i < categoryTotals.value.length; i++) {
+      const value = parseInt(categoryTotals.value[i]);
+      if (!isNaN(value)) {
+        total = total + value;
+      }
+    }
+    if (total > 0) {
+      return `${total}`;
+    }
+    return fallbackMemoryCount.value.length > 0 ? fallbackMemoryCount.value : "0";
+  });
+
+  function categoryForIndex(index: number): string {
+    if (index < 0 || index >= MEMORY_CATEGORY_VALUES.length) {
+      return "";
+    }
+    return MEMORY_CATEGORY_VALUES[index];
+  }
+
+  function categoryDescForIndex(index: number): string {
+    if (index < 0 || index >= CATEGORY_DESC_KEYS.length) {
+      return "";
+    }
+    return t(CATEGORY_DESC_KEYS[index]);
+  }
+
+  function isTabActive(index: number): boolean {
+    return index == activeIndex.value || index == previewIndex.value;
+  }
+
+  const bottomStyle = computed((): string => {
+    let bottom = 12;
+    try {
+      const safe = getSafeAreaBottom();
+      if (safe > bottom) {
+        bottom = safe;
+      }
+    } catch (_e) {
+      // 取不到安全区时使用默认底距
+    }
+    return `padding-bottom: ${bottom}px;`;
+  });
+
+  function decodeQuery(raw: string): string {
+    if (raw.indexOf("%") < 0) {
+      return raw;
+    }
+    try {
+      const decoded = decodeURIComponent(raw);
+      if (decoded != null) {
+        return decoded;
+      }
+    } catch (_e) {
+      // 解码失败使用原文
+    }
+    return raw;
+  }
+
+  function buildCategoryReq(category: string, pageNo: number, size: number): MemoryListReq {
+    const req = new MemoryListReq();
+    req.contactId = contactIdValue.value;
+    req.category = category;
+    req.page = pageNo;
+    req.pageSize = size;
+    return req;
+  }
+
+  async function loadContactInfo(seq: number): Promise<void> {
+    if (contactIdValue.value.length == 0) {
+      return;
+    }
+    try {
+      const res = await apiMemoryContactList(null);
+      if (seq != infoSeq) {
+        return;
+      }
+      if (apiResCode(res) != SUCCESS_CODE) {
+        return;
+      }
+      const raw = apiResData<any>(res);
+      if (raw == null || !Array.isArray(raw)) {
+        return;
+      }
+      const list = raw as any[];
+      for (let i = 0; i < list.length; i++) {
+        const item = list[i];
+        if (item == null || typeof item != "object" || Array.isArray(item)) {
+          continue;
+        }
+        const obj = item as UTSJSONObject;
+        if (memoryReadText(obj, "id") != contactIdValue.value) {
+          continue;
+        }
+        const name = memoryReadText(obj, "name");
+        if (name.length > 0) {
+          contactName.value = name;
+        }
+        contactRemark.value = memoryReadText(obj, "remark");
+        fallbackMemoryCount.value = memoryReadCountText(obj["memoryCount"]);
+        const peerKeys: string[] = ["peerUserId", "targetUserId", "linkedUserId", "imUserId", "scheduleUserId"];
+        for (let k = 0; k < peerKeys.length; k++) {
+          const peer = memoryReadText(obj, peerKeys[k]);
+          if (peer.length > 0) {
+            targetUserId.value = peer;
+            break;
+          }
+        }
+        break;
+      }
+    } catch (_e) {
+      // 联系人信息刷新失败保留已有展示
+    }
+  }
+
+  async function loadCategoryCounts(seq: number): Promise<void> {
+    if (contactIdValue.value.length == 0) {
+      return;
+    }
+    const next: string[] = ["0", "0", "0", "0", "0"];
+    for (let i = 0; i < MEMORY_CATEGORY_VALUES.length; i++) {
+      try {
+        const res = await apiMemoryList(buildCategoryReq(MEMORY_CATEGORY_VALUES[i], 1, 1));
+        if (seq != countsSeq) {
+          return;
+        }
+        if (apiResCode(res) == SUCCESS_CODE) {
+          const pageData = memoryParseList(apiResData<any>(res));
+          next[i] = `${pageData.total}`;
+        }
+      } catch (_e) {
+        // 单个分类计数失败保留 0
+      }
+      if (seq != countsSeq) {
+        return;
+      }
+    }
+    categoryTotals.value = next;
+  }
+
+  function selectTab(index: number): void {
+    if (activeIndex.value == index) {
+      return;
+    }
+    previewIndex.value = -1;
+    activeIndex.value = index;
+  }
+
+  function handlePagerPreview(index: number): void {
+    previewIndex.value = index;
+  }
+
+  function handlePagerChange(index: number): void {
+    previewIndex.value = -1;
+    if (index == activeIndex.value) {
+      return;
+    }
+    activeIndex.value = index;
+  }
+
+  /** 当前可见列表下拉刷新：同步刷新联系人信息与各分类计数（列表本身由 pane 自己重拉）。 */
+  function onPaneRefresh(): void {
+    loadContactInfo(++infoSeq);
+    loadCategoryCounts(++countsSeq);
+  }
+
+  function openEditContact(): void {
+    const proxy = contactSheetRef.value as ComponentPublicInstance | null;
+    if (proxy != null) {
+      proxy.$callMethod("openEdit", contactIdValue.value, contactName.value, contactRemark.value);
+    }
+  }
+
+  /** 编辑联系人保存成功：直接用表单回传的称呼/备注更新展示，避免再调用联系人列表接口。 */
+  function onContactSaved(name: string, remark: string): void {
+    // 使在途的联系人信息请求失效，避免旧响应覆盖刚保存的结果
+    infoSeq++;
+    if (name.length > 0) {
+      contactName.value = name;
+    }
+    contactRemark.value = remark;
+  }
+
+  function onMemoryChanged(): void {
+    refreshToken.value = refreshToken.value + 1;
+    loadCategoryCounts(++countsSeq);
+    loadContactInfo(++infoSeq);
+  }
+
+  function openAddMemory(): void {
+    const proxy = memorySheetRef.value as ComponentPublicInstance | null;
+    if (proxy != null) {
+      proxy.$callMethod("open");
+    }
+  }
+
+  function openEditMemory(id: string): void {
+    if (id.length == 0) {
+      return;
+    }
+    const proxy = memorySheetRef.value as ComponentPublicInstance | null;
+    if (proxy != null) {
+      proxy.$callMethod("openEdit", id);
+    }
+  }
+
+  function openSchedule(): void {
+    if (targetUserId.value.length == 0) {
+      uni.showToast({ title: t("Mobile.Memory.contactNoScheduleTarget"), icon: "none" });
+      return;
+    }
+    uni.navigateTo({ url: "/pages/schedule/schedule-compare?userId=" + encodeURIComponent(targetUserId.value) });
+  }
+
+  async function onDeleteContact(): Promise<void> {
+    if (deletingContact.value || contactIdValue.value.length == 0) {
+      return;
+    }
+    deletingContact.value = true;
+    const req = new MemoryIdReq();
+    req.id = contactIdValue.value;
+    let ok = false;
+    try {
+      const res = await apiMemoryContactDelete(req);
+      ok = apiResCode(res) == SUCCESS_CODE;
+    } catch (_e) {
+      ok = false;
+    }
+    deletingContact.value = false;
+    if (ok) {
+      uni.navigateBack();
+      setTimeout((): void => {
+        uni.showToast({ title: t("Mobile.Memory.contactDeleted"), icon: "none" });
+      }, 220);
+    } else {
+      uni.showToast({ title: t("Mobile.Memory.deleteFailed"), icon: "none" });
+    }
+  }
+
+  onLoad((options: any) => {
+    setCurrentPageNavigationBarTitle();
+    if (options != null) {
+      const query = options as UTSJSONObject;
+      const idRaw = query["contactId"];
+      if (idRaw != null) {
+        contactIdValue.value = decodeQuery(`${idRaw}`.trim());
+      }
+      const nameRaw = query["name"];
+      if (nameRaw != null) {
+        contactName.value = decodeQuery(`${nameRaw}`.trim());
+      }
+      const remarkRaw = query["remark"];
+      if (remarkRaw != null) {
+        contactRemark.value = decodeQuery(`${remarkRaw}`.trim());
+      }
+    }
+  });
+
+  onShow(() => {
+    loadContactInfo(++infoSeq);
+    loadCategoryCounts(++countsSeq);
+    refreshToken.value = refreshToken.value + 1;
+  });
+</script>
+
+<style lang="scss" scoped>
+  .memory-contact {
+    flex: 1;
+    width: 100%;
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+    background-color: #ffffff;
+    /* #ifdef H5 */
+    height: 100vh;
+    /* #endif */
+  }
+
+  .memory-contact__header {
+    flex-shrink: 0;
+    padding: 16px 16px 8px;
+    display: flex;
+    flex-direction: row;
+    align-items: flex-start;
+  }
+
+  .memory-contact__header-left {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .memory-contact__name {
+    font-size: 16px;
+    font-weight: 600;
+    line-height: 22px;
+    color: #141416;
+  }
+
+  .memory-contact__remark-row {
+    margin-top: 6px;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .memory-contact__remark {
+    flex-shrink: 1;
+    font-size: 12px;
+    line-height: 17px;
+    color: #9a99a3;
+  }
+
+  .memory-contact__edit-btn {
+    flex-shrink: 0;
+    margin-left: 8px;
+    padding: 2px 7px;
+    border-radius: 6px;
+    border-width: 1px;
+    border-style: solid;
+    border-color: #ecebf1;
+  }
+
+  .memory-contact__edit-text {
+    font-size: 11px;
+    line-height: 15px;
+    color: #b0afb8;
+  }
+
+  .memory-contact__count-box {
+    flex-shrink: 0;
+    margin-left: 12px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+  }
+
+  .memory-contact__count {
+    font-size: 18px;
+    font-weight: 600;
+    line-height: 22px;
+    color: #3f3e48;
+  }
+
+  .memory-contact__count-unit {
+    margin-top: 2px;
+    font-size: 11px;
+    line-height: 17px;
+    color: #b0afb8;
+  }
+
+  .memory-contact__schedule {
+    flex-shrink: 0;
+    margin: 0 16px;
+    padding: 16px 0;
+    border-radius: 12px;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .memory-contact__schedule-icon {
+    width: 36px;
+    height: 36px;
+    margin-right: 10px;
+    border-radius: 10px;
+    background-color: rgba(81,71,255,.09);
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .memory-contact__schedule-glyph {
+    /* 字形左偏约 2px（18px 字号），右移让图标在圆角底内视觉居中 */
+    transform: translateX(2px);
+  }
+
+  .memory-contact__schedule-title {
+    flex: 1;
+    font-size: 14px;
+    font-weight: 500;
+    color: #141416;
+  }
+
+  .memory-contact__schedule-hint {
+    margin-right: 4px;
+    font-size: 12px;
+    color: #9a99a3;
+  }
+
+  .memory-contact__tabs {
+    flex-shrink: 0;
+    padding: 8px 16px 0;
+    display: flex;
+    flex-direction: row;
+    align-items: flex-end;
+  }
+
+  .memory-contact__tab {
+    margin-right: 20px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    flex-shrink: 0;
+  }
+
+  .memory-contact__tab-main {
+    padding-top: 4px;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .memory-contact__tab-label {
+    font-size: 14px;
+    line-height: 22px;
+    color: #8f8e98;
+  }
+
+  .memory-contact__tab-label--on {
+    color: #141416;
+    font-weight: 600;
+  }
+
+  .memory-contact__tab-count {
+    margin-left: 3px;
+    font-size: 12px;
+    line-height: 22px;
+    color: #c0c0c8;
+  }
+
+  .memory-contact__tab-count--on {
+    color: #8b8a93;
+  }
+
+  .memory-contact__tab-bar {
+    width: 16px;
+    height: 3px;
+    margin-top: 6px;
+    margin-bottom: 2px;
+    border-radius: 2px;
+    background-color: transparent;
+  }
+
+  .memory-contact__tab-bar--on {
+    background-color: #141416;
+  }
+
+  .memory-contact__pager {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+
+  .memory-contact__pager-inner {
+    flex: 1;
+    min-height: 0;
+  }
+
+  .memory-contact__bottom {
+    flex-shrink: 0;
+    padding: 8px 16px 0;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .memory-contact__add {
+    height: 48px;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .memory-contact__add--active {
+    opacity: 0.72;
+  }
+
+  .memory-contact__add-text {
+    margin-left: 6px;
+    font-size: 13px;
+    color: #6a5fd0;
+  }
+
+  .memory-contact__delete {
+    height: 44px;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .memory-contact__delete--active {
+    opacity: 0.72;
+  }
+
+  .memory-contact__delete-text {
+    font-size: 14px;
+    color: #e2483c;
+  }
+</style>

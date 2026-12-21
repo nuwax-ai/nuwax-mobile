@@ -173,13 +173,14 @@ function setupPicker() {
   let onLoad: (opts: any) => void;
   let ready: () => void;
   let locate: (opts: any) => void;
+  let locationFailure: (error: { errCode: number }) => void;
   const permission = vi.fn().mockResolvedValue(true);
   const searchImNearby = vi.fn().mockResolvedValue([sample]);
   const send = vi.fn();
   const back = vi.fn();
   const scope = {
     ref: (value: unknown) => ({ value }), computed: (getter: () => unknown) => ({ get value() { return getter(); } }),
-    uni: { getWindowInfo: () => ({ windowHeight: 800 }), getLocation: (opts: { success: typeof locate }) => { locate = opts.success; }, navigateBack: back, hideKeyboard() {} },
+    uni: { getWindowInfo: () => ({ windowHeight: 800 }), getLocation: (opts: { success: typeof locate; fail: typeof locationFailure }) => { locate = opts.success; locationFailure = opts.fail; }, navigateBack: back, hideKeyboard() {} },
     onReady: (fn: typeof ready) => { ready = fn; }, ensurePickLocationPermission: permission,
     onLoad: (fn: typeof onLoad) => { onLoad = fn; }, onShow() {}, onUnload() {}, onBackPress() {},
     IM_SESSION_CLEARED: "clear", eventBus: { on() {} }, getImSessionStamp: () => "A",
@@ -192,8 +193,19 @@ function setupPicker() {
   vi.useFakeTimers();
   const picker = new Function(...Object.keys(scope), code + "\nreturn { input, results, select, pickPoint, cancel, canSend, locate, notice };")(...Object.values(scope));
   onLoad!({ id: "1" });
-  return { picker, permission, ready: ready!, locationCallback: () => locate, send, back, old, reverse, searchImNearby };
+  return { picker, permission, ready: ready!, locationCallback: () => locate, locationFailure: () => locationFailure, send, back, old, reverse, searchImNearby };
 }
+
+it("系统定位关闭时提示开启系统设置，其他定位失败保留手动选点提示", async () => {
+  const { picker, ready, locationFailure } = setupPicker();
+  ready();
+  await vi.advanceTimersByTimeAsync(0);
+  locationFailure()({ errCode: 1505003 });
+  expect(picker.notice.value).toBe("Mobile.Location.systemDisabled");
+  await picker.locate();
+  locationFailure()({ errCode: 1505602 });
+  expect(picker.notice.value).toBe("Mobile.Location.manual");
+});
 
 it("页面就绪后申请，拒绝和定位超时均保留手动入口，迟到的坐标不触发查询", async () => {
   const { picker, permission, ready, locationCallback, searchImNearby, reverse } = setupPicker();

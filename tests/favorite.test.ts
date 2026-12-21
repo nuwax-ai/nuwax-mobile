@@ -109,7 +109,6 @@ describe("收藏列表", () => {
       "link",
       "chat_record",
       "text",
-      "location",
     ]);
     expect(tabs[0].itemTypes).toEqual(["image", "video"]);
     expect(tabs[3].itemTypes).toEqual(["chat_record"]);

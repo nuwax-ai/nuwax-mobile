@@ -5,7 +5,7 @@ import { ImMsgRow } from "@/pages/message/components/chat-view-model/message-typ
 import { imChatPlusActions } from "@/utils/im/imCreationEntries";
 import { parseImLocationCard } from "@/utils/im/imLocationCard";
 import { distanceMeters, nearbyPlaces, locationEnvelope, locationPoint, locationResults, systemLocationPoint } from "@/utils/im/imLocationPicker";
-import { loadUtsClass } from "./runtimeHarness";
+import { loadUtsClass, utsForPlatform } from "./runtimeHarness";
 
 const state = vi.hoisted(() => ({ stamp: "A", counter: 0 }));
 vi.mock("@/utils/im/imSessionScope", () => ({
@@ -159,10 +159,10 @@ it("Android 首次只申请前台定位，拒绝后不尝试系统定位，已�
   expect(requestSystemPermission).toHaveBeenCalledOnce();
 });
 
-function setupPicker(platform: "APP-ANDROID" | "APP-IOS" = "APP-ANDROID") {
+function setupPicker(platform: "APP-ANDROID" | "APP-IOS" | "APP-HARMONY" = "APP-ANDROID") {
   let script = readFileSync("subpackages/pages/im-location/pick.uvue", "utf8")
     .split('<script setup lang="uts">')[1].split("</script>")[0].replace(/^import .*$/gm, "");
-  if (platform === "APP-IOS") script = script.replace(/\/\/ #ifdef APP-ANDROID \|\| APP-HARMONY[\s\S]*?\/\/ #endif/, "");
+  script = utsForPlatform(script, platform);
   const code = transformSync(script, { loader: "ts" }).code;
   const delayed = () => {
     let resolve!: (data: any) => void;
@@ -176,6 +176,7 @@ function setupPicker(platform: "APP-ANDROID" | "APP-IOS" = "APP-ANDROID") {
   let show: () => void;
   let locate: (opts: any) => void;
   let locationFailure: (error: { errCode: number }) => void;
+  let locationOptions: any;
   const permission = vi.fn().mockResolvedValue(true);
   const searchImNearby = vi.fn().mockResolvedValue([sample]);
   const send = vi.fn();
@@ -186,7 +187,7 @@ function setupPicker(platform: "APP-ANDROID" | "APP-IOS" = "APP-ANDROID") {
   const getSystemSetting = vi.fn().mockReturnValue({ locationEnabled: true });
   const scope = {
     ref: (value: unknown) => ({ value }), computed: (getter: () => unknown) => ({ get value() { return getter(); } }),
-    uni: { getWindowInfo: () => ({ windowHeight: 800 }), getLocation: (opts: { success: typeof locate; fail: typeof locationFailure }) => { locate = opts.success; locationFailure = opts.fail; }, navigateBack: back, hideKeyboard() {}, showModal, openAppAuthorizeSetting, getAppAuthorizeSetting, getSystemSetting },
+    uni: { getWindowInfo: () => ({ windowHeight: 800 }), getLocation: (opts: { success: typeof locate; fail: typeof locationFailure }) => { locationOptions = opts; locate = opts.success; locationFailure = opts.fail; }, navigateBack: back, hideKeyboard() {}, showModal, openAppAuthorizeSetting, getAppAuthorizeSetting, getSystemSetting },
     onReady: (fn: typeof ready) => { ready = fn; }, ensurePickLocationPermission: permission,
     onLoad: (fn: typeof onLoad) => { onLoad = fn; }, onShow: (fn: typeof show) => { show = fn; }, onUnload() {}, onBackPress() {},
     IM_SESSION_CLEARED: "clear", eventBus: { on() {} }, getImSessionStamp: () => "A",
@@ -199,8 +200,39 @@ function setupPicker(platform: "APP-ANDROID" | "APP-IOS" = "APP-ANDROID") {
   vi.useFakeTimers();
   const picker = new Function(...Object.keys(scope), code + "\nreturn { input, results, select, pickPoint, cancel, canSend, locate, notice };")(...Object.values(scope));
   onLoad!({ id: "1" });
-  return { picker, permission, ready: ready!, show: show!, showModal, openAppAuthorizeSetting, getAppAuthorizeSetting, getSystemSetting, locationCallback: () => locate, locationFailure: () => locationFailure, send, back, old, reverse, searchImNearby };
+  return { picker, permission, ready: ready!, show: show!, showModal, openAppAuthorizeSetting, getAppAuthorizeSetting, getSystemSetting, locationOptions: () => locationOptions, locationCallback: () => locate, locationFailure: () => locationFailure, send, back, old, reverse, searchImNearby };
 }
+
+it("鸿蒙请求高精度定位并留出授权时间，超时后不接受迟到结果", async () => {
+  const { picker, ready, locationOptions, locationCallback, searchImNearby, reverse } = setupPicker("APP-HARMONY");
+  ready();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(locationOptions()).toMatchObject({ provider: "system", type: "wgs84", isHighAccuracy: true, highAccuracyExpireTime: 6000 });
+  await vi.advanceTimersByTimeAsync(10001);
+  expect(picker.notice.value).toBe("Mobile.Location.locating");
+  await vi.advanceTimersByTimeAsync(20000);
+  expect(picker.notice.value).toBe("Mobile.Location.manual");
+  reverse.resolve(sample);
+  locationCallback()(sample);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(searchImNearby).not.toHaveBeenCalled();
+  expect(picker.canSend.value).toBe(false);
+});
+
+it("鸿蒙拒绝高精度权限时提示设置，重试获准后可以选点", async () => {
+  const { picker, ready, locationFailure, locationCallback, showModal, reverse } = setupPicker("APP-HARMONY");
+  ready();
+  await vi.advanceTimersByTimeAsync(0);
+  locationFailure()({ errCode: 1505800 });
+  expect(picker.notice.value).toBe("Mobile.Location.permissionDenied");
+  expect(showModal).toHaveBeenCalledOnce();
+  expect(picker.canSend.value).toBe(false);
+  await picker.locate();
+  reverse.resolve(sample);
+  locationCallback()(sample);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(picker.canSend.value).toBe(true);
+});
 
 it("系统定位总开关关闭时直接提示，不发起授权或定位请求", async () => {
   const { picker, ready, permission, getSystemSetting, locationCallback } = setupPicker();

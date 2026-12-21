@@ -1,6 +1,7 @@
 import { spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { resolve } from 'node:path';
+import { homedir } from 'node:os';
 
 export function harmonyVoipSource(source) {
   return {
@@ -35,7 +36,16 @@ function prepareOfflineH5(source) {
   if (result.status !== 0) throw new Error('[offline-h5] 离线资源准备失败，请检查上方日志');
 }
 
-function prepareIosCloudPack(source, mode) {
+function prepareIosCloudPack(source) {
+  const dataDir = process.env.USER_DATA_PATH || resolve(homedir(), 'Library/Application Support/HBuilder X');
+  const selected = spawnSync('python3', [resolve(source, 'scripts/ios-broadcast/selected_cloud_mode.py'), source, dataDir], {
+    cwd: source, env: process.env, encoding: 'utf8',
+  });
+  if (selected.error) throw selected.error;
+  if (selected.status !== 0) throw new Error(selected.stderr.trim() || '[ios-cloud] 无法确认主 App 签名类型');
+  const mode = selected.stdout.trim();
+  if (!['debug', 'release'].includes(mode)) throw new Error('[ios-cloud] 无法确认主 App 签名类型');
+  console.log(`[ios-cloud] 根据主 App 描述文件选择${mode === 'debug' ? '开发' : '发行'}扩展签名。`);
   for (const [command, args, label] of [
     ['python3', [resolve(source, 'scripts/voice-note/prepare-live-activity-cloud.py'),
       ...(mode === 'release' ? ['--distribution'] : []), '--retag-version'], '录音扩展签名'],
@@ -46,6 +56,14 @@ function prepareIosCloudPack(source, mode) {
     if (result.error) throw result.error;
     if (result.status !== 0) throw new Error(`[ios-cloud] ${label}准备失败，请检查上方日志`);
   }
+  const verify = spawnSync('python3', [resolve(source, 'scripts/ios-broadcast/selected_cloud_mode.py'), source, dataDir, '--verify'], {
+    cwd: source, env: process.env, encoding: 'utf8',
+  });
+  if (verify.error) throw verify.error;
+  if (verify.status !== 0 || verify.stdout.trim() !== mode) {
+    throw new Error(verify.stderr.trim() || '[ios-cloud] 主 App 或扩展签名发生变化，请重新打包');
+  }
+  console.log('[ios-cloud] 主 App 与录音、会议扩展的描述文件已对齐。');
 }
 
 export default function config() {
@@ -53,7 +71,7 @@ export default function config() {
   const source = process.env.UNI_INPUT_DIR ?? import.meta.dirname;
   const iosPackMode = iosCloudPackMode(process.env);
   if (needsOfflineH5(process.env)) prepareOfflineH5(source);
-  if (iosPackMode) prepareIosCloudPack(source, iosPackMode);
+  if (iosPackMode) prepareIosCloudPack(source);
   if (harmony) {
     // Generate the local profile before HBuilderX copies harmony-configs into the native project.
     const preparation = spawnSync('/bin/bash', [

@@ -411,6 +411,29 @@ def configure_manifest() -> None:
     print(f"✓ uniappx AndroidManifest appid={APPID} dcloud_appkey=***")
 
 
+def configure_location_permissions() -> None:
+    """Apply the project manifest's location overrides to the offline host."""
+    project_manifest = ET.parse(PROJECT_ROOT / "AndroidManifest.xml").getroot()
+    host = PROJ / "app" / "src" / "main" / "AndroidManifest.xml"
+    android = "{http://schemas.android.com/apk/res/android}"
+    tools = "{http://schemas.android.com/tools}"
+    ET.register_namespace("android", android[1:-1])
+    ET.register_namespace("tools", tools[1:-1])
+    tree = ET.parse(host)
+    root = tree.getroot()
+    for name in ("android.permission.ACCESS_COARSE_LOCATION", "android.permission.ACCESS_FINE_LOCATION"):
+        source = next((p for p in project_manifest.findall("uses-permission") if p.get(android + "name") == name), None)
+        if source is None:
+            continue
+        current = next((p for p in root.findall("uses-permission") if p.get(android + "name") == name), None)
+        if current is None:
+            current = ET.Element("uses-permission", {android + "name": name})
+            root.insert(0, current)
+        current.set(tools + "remove", "android:maxSdkVersion")
+        current.attrib.pop(android + "maxSdkVersion", None)
+    tree.write(host, encoding="utf-8", xml_declaration=True)
+
+
 def upsert_style(
     resources: ET.Element,
     name: str,
@@ -1036,6 +1059,7 @@ def main() -> None:
     patch_sdk_libs_excludes(PROJ / "uniappx" / "build.gradle")
     patch_gradle_properties()
     configure_manifest()
+    configure_location_permissions()
     configure_app_name()
     configure_splash_screen()
     configure_launcher_icon()

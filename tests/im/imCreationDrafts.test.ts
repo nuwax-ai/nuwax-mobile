@@ -1,4 +1,4 @@
-import { expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import {
   clearImCreationDraft,
   findImVoteDuplicateOption,
@@ -67,4 +67,15 @@ it("草稿按服务、账号、会话和类型隔离，缺少上下文时不读�
   expect(readImCreationDraft(saved)).toBeNull();
   expect(imCreationDraftKey("https://one.test", "", "200", "vote")).toBe("");
   expect(writeImCreationDraft("", payload)).toBe(false);
+});
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
+
+it("H5 生产环境缺少 API 域名时使用当前页面 origin 作为草稿作用域", () => {
+  vi.stubGlobal("window", { location: { origin: "https://tenant.example" } });
+  const key = imCreationDraftKey("", "1", "200", "vote");
+  expect(key).toContain(encodeURIComponent("https://tenant.example"));
+  expect(key).not.toBe("");
 });

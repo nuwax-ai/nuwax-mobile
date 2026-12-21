@@ -86,6 +86,9 @@ const listDiagnostics = createListDiagnosticPerformance("/pages/example/example"
 | `custom.perf.pull_gesture` | 消息列表下拉智能体。用 `interaction` 串联 `start`（开始时是否已挂载、已初始化）、`wait` / `ready`（等待和就绪）、`commit`（开始展开）和 `entered`（展开结束且列表仍在前台）。`generation` 对应 `chat_lifecycle` 的预热组件代数。`rejected` / `aborted` 的 `reason` 说明入口拒绝或退出原因。`fallback` 记录回退原因，`fallback_opened` / `fallback_failed` 记录独立页面的跳转回调。`short`、`retreat`、`cancel` 分别表示距离不足、越线回拉和手势取消。`preview` 表示开始时使用轻量预览，`missing_shell` / `missing_chat` 表示移动期间曾取不到外层或已经请求挂载的背层节点。移动期间只在内存汇总，`moves` 和 `peak_px` 分别为移动事件数和最大位移。节点和动画状态不能证明设备实际绘制了消息内容。 |
 | `custom.perf.conversation_avatars` | App 消息列表头像汇总，用 `list_instance` 与首屏、滚动事件对齐。`stage` 标记列表显示、隐藏、回前台或定时汇总。记录图片层数、待加载数和峰值，加载成功、失败、取消、最长耗时，以及页面级缓存和待重试数量。 |
 | `custom.perf.im_work` | 采样预加载会话创建／重建／复用、消息列表刷新和头像地址解析／回填、聊天历史初始化／翻页／合并、已读回执、智能体标记重算和媒体刷新。每种工作每次回前台先记一笔，后续同一实例按 8 秒节流。 |
+| `custom.perf.chat_memory` | 鸿蒙聊天活动触发的进程采样。首次触发时采一次，此后约每 5 秒采样，最后一次聊天生命周期、窗口或投票事件后继续约 60 秒。进入后台或关闭诊断即停止。`idle_ms` 表示距最近一次相关事件的时间。 |
+| `custom.perf.pull_chat_target` | 鸿蒙下拉聊天的预热决策。`generation` 对应聊天预热代数。`action=create` 表示首次加载或恢复（`initial`、`restore`），`replace` 区分会话、类型或对端身份变化（`conversation`、`type`、`peer`），`reuse` 表示仅更新名称或头像（`presentation`）。不记录目标 ID、地址、名称或头像。 |
+| `custom.perf.vote_chat_return` | 投票卡发送后回到群聊。`back` 和 `delta` 记录退栈层数，`blocked` 表示退栈失败，`open` 表示栈中未找到目标群。 |
 | `custom.perf.chat_lifecycle` | 按 `list_instance` 关联会话初始化、显示、隐藏、回前台和销毁。预热入口用 `generation` 对应 `pull_chat_prepare` 或 `pull_chat_reuse` 的 `items`。可对照 `rows` 和 `live` 观察单实例的数据量与当前已初始化的实例数。 |
 | `custom.perf.chat_window` | 按实例汇总消息行渲染窗口。记录当前行数和采样窗口峰值，以及行键新增、移除、复用换绑的次数。`retired_rows_total` 为实例累计释放的行绑定数，覆盖离窗和同一消息的数据对象替换。每 8 秒随列表更新汇总，隐藏或销毁时结算。 |
 | `custom.perf.chat_history_anchor` | 长历史滚动停稳后记录首条可见消息索引，以及常驻、恢复、淘汰行数与历史原始记录体积。按 `list_instance` 和 `foreground` 与窗口采样对齐。 |
@@ -149,6 +152,12 @@ const listDiagnostics = createListDiagnosticPerformance("/pages/example/example"
 Android 日志写入由后台队列按提交顺序处理，时间仍为事件发生时的本机时间。队列最多等待 512 条，满时丢弃新日志并在后续写入 `custom.diagnostics.queue_overflow` 的 `count`；该数量只表示诊断日志丢弃，不表示业务消息丢失。回前台刷新、切换开关、列表、删除和导出文件操作都在后台执行。列表、删除和导出只在后台等待此前排队的记录，超时可能返回空列表或操作失败，可稍后重试。首次读取开关期间仅暂存应用就绪、前后台切换的事件名和发生时间，确认已开启才提交写入。关闭采集会使此前尚未写入的记录失效，进程异常退出时未落盘的记录也可能丢失。
 
 iOS 和鸿蒙共用异步文件队列。运行日志按约 4 KiB 或 750 ms 合批，跨日、退后台或收到 `app_error`、`page_error` 时也会提交当前批次。写入、轮转、读取、删除和导出前的文件检查按顺序执行，消息和通话无需等待文件操作。最多保留 32 个待处理的运行日志批次，队列满时丢弃新批次，单条超过 28 KiB 也会丢弃。后续写入的 `custom.diagnostics.queue_overflow` 用 `batches` 记录丢弃批次数，超长单条按一批计。关闭采集时跳过未开始的旧批次，正在写入的操作完成后再清目录。首次确认开关前只暂存应用就绪和前后台切换时间，早期业务日志可能缺失。系统立即挂起或终止进程时，已提交的日志也可能来不及写入。系统后续交付崩溃报告时先保存正文，再尝试追加已落盘的最近 40 条事件。缺少这些事件不代表没有发生崩溃。
+
+## 鸿蒙聊天内存对照
+
+开启诊断后先在消息页记录起点，固定一组会话反复进出，退出后停留在前台至少一分钟。再分开测试只改票和进群改票后返回。用同一进程的退出样本、静置样本与峰值比较，覆盖安装、重启和手动垃圾回收要分别标注。诊断关闭时不采集，不主动触发垃圾回收。
+
+`vm_used_kb` 和 `vm_total_kb` 是调用线程所在 Ark 虚拟机的已用和总堆大小，`native_alloc_kb` 是分配器报告的进程原生已分配量。API 20 及以上异步读取 `rss_kb`、`pss_kb`，不支持或读取失败的字段省略。这些数值有重叠，不相加。对齐 `chat_lifecycle` 的初始化和销毁、`pull_chat_target` 的代数及原因与投票事件。组件卸载、RSS 升高或某一次回落均不足以独立判定是否泄漏。
 
 ## 聊天投票卡片闪退排查
 

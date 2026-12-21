@@ -1,12 +1,12 @@
 # App 位置详情的本地 Vue 地图
 
-Android、iOS、HarmonyOS 在聊天列表沿用静态预览。点击位置卡片后，`subpackages/pages/im-location/im-location.uvue` 在独立页面挂载一个 WebView，加载随 App 打包的 `static/app/im-location/index.html`。H5 和小程序沿用原来的打开方式。
+Android、iOS、HarmonyOS 在聊天列表沿用静态预览。点击位置卡片后，`subpackages/pages/im-location/im-location.uvue` 在独立页面挂载一个 WebView，加载随 App 打包的 `static/im-location.html`。H5 和小程序沿用原来的打开方式。
 
 ## 运行与打包
 
 - 使用常规 `pnpm offline-h5:prepare` 或项目 HBuilderX CLI 封装时，预处理会从 HBuilderX 的 uniapp-cli-vite 插件复制 Vue 运行时及许可证。常规 IDE App 编译通过 Vite 配置自动准备同一资源。脱离工程配置直接调用编译器时，先执行 `node scripts/prepare-im-location.mjs`。自定义安装目录用 `HX_APP_ROOT` 指向包含 plugins 的目录。
 - 开发环境「我的 → 消息卡片演示 → 位置 → 发送位置 · 模拟三人共享」。点击底部「发送位置」可用原型的五个示例地点演练选点、过滤、发卡和点卡查看。示例坐标仅供界面验证。点击共享卡可观察三枚移动头像、收起、退出和结束。演示只在页面内添加卡片，不请求系统定位、麦克风或 IM 发信。
-- 地图 HTML、脚本和 Vue 随包分发，底图仍需联网。排查包内容时核对 index.html、map.js、vue.runtime.global.prod.js 和 vue.LICENSE。
+- 地图 HTML、脚本和 Vue 随包分发，底图仍需联网。入口位于 `static/`，使 iOS WebView 可读取 `app/im-location/`，并复用同目录的 `uni.webview.1.5.5.js`，不依赖可选的 offline-h5 包。排查包内容时核对 im-location.html、map.js、vue.runtime.global.prod.js、vue.LICENSE 和 static 根目录的桥接脚本。
 
 ## 与 PC IM 的接口对齐
 

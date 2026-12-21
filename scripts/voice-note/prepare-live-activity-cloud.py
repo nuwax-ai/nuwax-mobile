@@ -21,11 +21,12 @@ HBuilderX 云打包不会编译 Widget 源码，只消费预先编好、签好�
 
 项目里固定使用 ``nativeResources/ios/NuwaxVoiceNoteWidget.mobileprovision`` 这个文件名，
 开发/发行只是替换文件内容，``ios-extension.json`` 不需要跟着改。
-缺少 appex 时默认只单独编译 Widget Extension（不生成完整宿主、不跑页面资源/
-CocoaPods）；需要 Xcode + xcodegen。版本不一致时脚本会用 ``--retag-version``
-自动改写版本并重签。
+默认按源码、构建脚本、版本及描述文件指纹判断是否需要单独重编 Widget Extension
+（不生成完整宿主、不跑页面资源/CocoaPods）；重编需要 Xcode + xcodegen。显式
+指定的扩展由调用方负责确认源码版本，版本不一致时可用 ``--retag-version`` 重签。
 """
 import argparse
+import hashlib
 import json
 import os
 import plistlib
@@ -330,6 +331,31 @@ LIVE_ACTIVITY_ATTRIBUTES = (
 WIDGET_BUILD_DIR = ROOT / 'out/voice-note-live-activity-build'
 
 
+def widget_fingerprint(distribution, profile):
+    """Only reuse a widget built by this script for identical inputs."""
+    digest = hashlib.sha256()
+    files = [Path(__file__), ROOT / 'manifest.json', LIVE_ACTIVITY_ATTRIBUTES, Path(profile)]
+    files += sorted(path for path in LIVE_ACTIVITY_DIR.rglob('*') if path.is_file())
+    digest.update(b'distribution' if distribution else b'development')
+    for path in files:
+        digest.update(str(path).encode() + b'\0')
+        digest.update(hashlib.sha256(path.read_bytes()).digest())
+    return digest.hexdigest()
+
+
+def cached_widget(distribution, fingerprint):
+    configuration = 'Release' if distribution else 'Debug'
+    appex = WIDGET_BUILD_DIR / 'build' / (configuration + '-iphoneos') / APPEX_NAME
+    stamp = WIDGET_BUILD_DIR / 'source-fingerprint.json'
+    try:
+        data = json.loads(stamp.read_text())
+        if data == {'fingerprint': fingerprint} and appex.is_dir():
+            return appex
+    except (OSError, ValueError):
+        pass
+    return None
+
+
 def run_build_command(command, what):
     print('[voice-note] %s：%s' % (what, ' '.join(command)))
     result = subprocess.run(command, cwd=ROOT)
@@ -544,10 +570,20 @@ def main():
         fail('找不到扩展描述文件：%s\n签名材料可放在 nativeResources/ios/ 或 %s 下。'
              % (profile, SIGNING_HOME / 'ios-app'))
 
-    # 默认路径缺失时，只单独编译 Widget 扩展（显式 --appex / --check / --no-auto-build 除外）。
-    if not appex.is_dir() and args.appex is None and not args.check and not args.no_auto_build \
+    # 旧宿主产物没有源码来源记录，不能确认包含当前 Widget 代码。
+    # 默认只复用本脚本构建且输入指纹匹配的产物；显式指定及只检查路径保持原有行为。
+    fingerprint = None
+    rebuilt = False
+    if args.appex is None and not args.check and not args.no_auto_build \
             and not (args.distribution and args.allow_debug_appex):
-        appex = build_widget_appex(args.distribution, profile)
+        fingerprint = widget_fingerprint(args.distribution, profile)
+        appex = cached_widget(args.distribution, fingerprint)
+        if appex is None:
+            print('[voice-note] 扩展源码或构建输入已变化，重新编译。')
+            appex = build_widget_appex(args.distribution, profile)
+            rebuilt = True
+        else:
+            print('[voice-note] 扩展源码和构建输入未变化，复用已验证产物。')
 
     # 先确认 appex 存在，再进入 retag（retag 会读 Info.plist，缺失时只会抛原始 traceback）。
     if not appex.is_dir():
@@ -561,6 +597,10 @@ def main():
 
     embedded = check_appex(appex)
     check_profile(profile, embedded, os.environ.get('IOS_DEVELOPMENT_TEAM'), distribution=args.distribution)
+    if rebuilt:
+        if widget_fingerprint(args.distribution, profile) != fingerprint:
+            fail('编译期间扩展源码或签名输入发生变化，请重新打包。')
+        (WIDGET_BUILD_DIR / 'source-fingerprint.json').write_text(json.dumps({'fingerprint': fingerprint}) + '\n')
     version_name, version_code = manifest_version()
 
     if args.check:

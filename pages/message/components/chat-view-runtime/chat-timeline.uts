@@ -430,8 +430,18 @@ export class ChatTimeline {
   // 未测量前保守估计，避免把折叠长文当成多行，空系统消息不占预算。
   private initialTailStart(count: number): number {
     let start = count;
-    // 与 coversViewport 一致，顶部多留四分之一屏。
-    let remaining = this.chatViewport * 1.25;
+    // 与 coversViewport 一致，顶部多留四分之一屏。首批挂载常早于 80ms 的测量，
+    // 此时 chatViewport 还是整窗高度，包含标题和输入坞。只在前台首次取一次列表高度。
+    const overscan = 1.25;
+    if (count > 0 && this.chatRenderWindow.value.end == 0 && this.view.session.isChatActive()) {
+      const body = uni.getElementById("im-chat-body");
+      if (body != null) {
+        const height = body.getBoundingClientRect().height;
+        // 转场时可能只量到局部高度，至少留满原来的一屏，测不到仍用整窗加缓冲。
+        if (height > 0) this.chatViewport = Math.max(this.chatViewport / overscan, height);
+      }
+    }
+    let remaining = this.chatViewport * overscan;
     if (remaining <= 0) return 0;
     const rows = this.messages.value;
     while (start > 0 && remaining > 0) {
@@ -440,8 +450,13 @@ export class ChatTimeline {
       const measured = this.chatMeasuredHeights.get(row.msgId);
       if (measured != null) remaining -= measured;
       else if (!row.revoked && row.msgType != "system") {
-        // 对应最小视频高度 108、头像高度 38 和行间距 18，隐藏的空行不能算作可见高度。
-        if (row.videoUrl.length > 0 || row.imageUrl.length > 0 || row.imageAtts.length > 0) remaining -= 126;
+        // 独立视频复用已按封面比例计算的行高，不再把所有竖屏视频当作最矮的横屏视频。
+        // 图片只算主图，位置卡只算固定地图，富文本和未知卡片仍保守计入。
+        if (row.videoUrl.length > 0 && (row.msgType == "video" || row.msgType == "file")) {
+          remaining -= this.chatRowOffsets.at(start + 1) - this.chatRowOffsets.at(start);
+        } else if (row.msgType == "image" && row.imageUrl.length > 0) remaining -= pictureContentHeight(true, 0) + 18;
+        else if (row.msgType == "location" && row.locationValid) remaining -= 96 + 18;
+        else if (row.videoUrl.length > 0 || row.imageUrl.length > 0 || row.imageAtts.length > 0) remaining -= 126;
         else if (row.bodyText.length > 0 || row.audioUrl.length > 0 || row.linkAtts.length > 0) remaining -= 56;
       }
     }
@@ -471,6 +486,11 @@ export class ChatTimeline {
       // 网络首屏的消息 watch 可能早于 scrollToBottom，不能先挂载顶部再跳到底部。
       tail = (!this.listSettled.value || (anchoring && previous.start > 0)) &&
         (!anchoring || this.chatWindowAnchor == "chat-bottom");
+      // #ifdef APP-ANDROID || APP-IOS
+      // 这两端命中缓存时不等 onReady，首次 onPageShow 可能先于消息 watch。
+      // 先补齐高度索引，避免所有视频都按 0 高计入。已同步时只校验数组和条数。
+      if (tail) this.syncChatWindowRows();
+      // #endif
       if (tail) offset = this.chatRowOffsets.at(count);
       // 首屏只向上扩展，避免较高的行进出窗口反复改变滚动范围。翻页后恢复常规回收。
       expanding = !anchoring && previous.start > 0 && this.listSettled.value;

@@ -375,9 +375,11 @@ it("allows retrying failed older history pages without resetting the chat", asyn
   expect(timeline.loadFailed.value).toBe(true);
 });
 
-function firstPageFixture(platform: string) {
+function firstPageFixture(platform: string, bodyHeight = 0) {
   const Timeline = loadUtsClass('pages/message/components/chat-view-runtime/chat-timeline.uts', 'ChatTimeline', {
     ...chatTimelineImports,
+    uni: { ...chatTimelineImports.uni, getElementById: (id: string) =>
+      id === 'im-chat-body' && bodyHeight > 0 ? { getBoundingClientRect: () => ({ height: bodyHeight }) } : null },
     setTimeout: () => 1, createListDiagnosticPerformance: () => ({ observeWindowFlush: vi.fn() }),
   }, platform);
   const restore = vi.fn();
@@ -391,16 +393,18 @@ function firstPageFixture(platform: string) {
     msgId: String(i + 1), msgType: 'video', videoUrl: '/video/' + i, status: 1, videoAspect: 9 / 16,
   }));
   timeline.messages.value = rows;
-  timeline.syncChatWindowRows();
+  // Harmony waits for first paint. The other apps may run onPageShow before the rows watcher.
+  if (platform === 'APP-HARMONY') timeline.syncChatWindowRows();
   return { timeline, rows, restore };
 }
 
 it.each(['APP-ANDROID', 'APP-IOS', 'APP-HARMONY'])('mounts the latest viewport first and restores older rows on %s', platform => {
   const { timeline, rows, restore } = firstPageFixture(platform);
-  // A network page can notify the list before the bottom anchor is written.
-  timeline.updateChatWindow(true);
+  // Cached onPageShow or a network watcher can update the list before the anchor is written.
+  timeline.updateChatWindow(platform === 'APP-HARMONY');
   const { start, end } = timeline.chatRenderWindow.value;
-  expect(start).toBeGreaterThan(0);
+  // 800px viewport plus overscan fits three tall videos. Avoid mounting another screenful.
+  expect(end - start).toBe(3);
   expect(end).toBe(rows.length);
   expect(timeline.chatRows.value.count).toBe(20);
   expect(timeline.chatRows.value.entries[0].spacerStyle.height).toBe(timeline.chatRowOffsets.at(start) + 'px');
@@ -409,7 +413,8 @@ it.each(['APP-ANDROID', 'APP-IOS', 'APP-HARMONY'])('mounts the latest viewport f
   expect(restore).toHaveBeenCalledTimes(end - start);
   expect(timeline.isChatRowDetailed('1')).toBe(false);
   timeline.listSettled.value = true;
-  timeline.chatWindowAnchorUntil = 0;
+  // The first touch takes over the bottom anchor even during the entry transition.
+  expect(timeline.shouldPullHistoryFromTop()).toBe(false);
   timeline.chatScrolling.value = true;
   const nextOffset = (start - 1) * (320 + 18 + 23) + 34;
   timeline.chatLastScrollTop = nextOffset;
@@ -428,6 +433,35 @@ it.each(['APP-ANDROID', 'APP-IOS', 'APP-HARMONY'])('mounts the latest viewport f
   expect(restore).toHaveBeenCalledTimes(rows.length);
   timeline.putChatAnchorInWindow('msg-15');
   expect(timeline.isChatRowDetailed('15')).toBe(true);
+});
+
+it('uses the actual list height for text and falls back safely during transitions', () => {
+  for (const height of [0, 50, 640]) {
+    const { timeline, rows } = firstPageFixture('APP-HARMONY', height);
+    timeline.messages.value = rows.map(row => Object.assign(new ImMsgRow(), {
+      msgId: row.msgId, msgType: 'text', bodyText: 'hello',
+    }));
+    timeline.putChatAnchorInWindow('chat-bottom');
+    timeline.updateChatWindow(true);
+    const { start, end } = timeline.chatRenderWindow.value;
+    expect((end - start) * 56).toBeGreaterThanOrEqual(800);
+    if (height === 640) expect(end - start).toBeLessThan(18);
+    if (height === 0) expect((end - start) * 56).toBeGreaterThanOrEqual(1000);
+  }
+});
+
+it('expands the first window when measured rows are shorter than cached video estimates', () => {
+  const { timeline, rows } = firstPageFixture('APP-IOS');
+  timeline.putChatAnchorInWindow('chat-bottom');
+  const { start, end } = timeline.chatRenderWindow.value;
+  for (let i = start; i < end; i++) {
+    timeline.chatMeasuredHeights.set(rows[i].msgId, 126);
+    timeline.chatRowOffsets.setHeight(i, 126);
+  }
+  timeline.updateChatWindow();
+  const expanded = timeline.chatRenderWindow.value.start;
+  expect(expanded).toBeLessThan(start);
+  expect(timeline.chatRowOffsets.at(end) - timeline.chatRowOffsets.at(expanded)).toBeGreaterThanOrEqual(1000);
 });
 
 it('leaves short conversations and unread or search entry targets fully addressable', () => {

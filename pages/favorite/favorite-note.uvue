@@ -40,7 +40,7 @@
       <text>{{ t(editorLoading ? 'Mobile.Common.loading' : 'Mobile.Favorite.loadFailed') }}</text>
     </view>
     <template v-else>
-    <view v-if="editorBlocks.length == 1 && summaryAttachments.length == 0" class="note-editor-wrap">
+    <view v-if="editorBlocks.length == 1 && summaryAttachments.length == 0 && !noteRecordingCardVisible" class="note-editor-wrap">
       <textarea
         id="favorite-note-editor"
         class="note-editor note-editor--full"
@@ -57,19 +57,10 @@
         @focus="onEditorFocus"
         @blur="onEditorBlur"
       />
-      <view
-        v-if="noteRecordingCardVisible"
-        id="note-recording-card"
-        class="note-recording-card"
-        @click="openNoteRecordingConfirm"
-      >
-        <view class="note-recording-card__dot" :class="noteRecordingUploading ? 'note-recording-card__dot--paused' : ''" />
-        <text class="note-recording-card__text">{{ noteRecordingCardText }}</text>
-      </view>
     </view>
 
     <scroll-view v-else id="favorite-note-scroll" class="note-editor-scroll" direction="vertical" :show-scrollbar="false" :scroll-top="noteScrollTop" :scroll-into-view="noteScrollAnchor" @scroll="onNoteScroll">
-      <view v-for="(block, index) in editorBlocks" :key="index">
+      <view v-for="(block, index) in noteDisplayBlocks" :key="block.key">
         <textarea
           v-if="block.kind == 'text'"
           :id="'note-section-' + index"
@@ -87,6 +78,15 @@
           @blur="onEditorBlur"
         />
         <view
+          v-else-if="block.kind == 'recording'"
+          id="note-recording-card"
+          class="note-recording-card"
+          @click="openNoteRecordingConfirm"
+        >
+          <view class="note-recording-card__dot" :class="noteRecordingUploading ? 'note-recording-card__dot--paused' : ''" />
+          <text class="note-recording-card__text">{{ noteRecordingCardText }}</text>
+        </view>
+        <view
           v-else
           class="note-editor-attachment"
           @touchstart="onAttachmentTouchStart(block, $event)"
@@ -99,15 +99,6 @@
       </view>
       <view v-if="summaryAttachments.length > 0" class="note-content-padded">
         <favorite-note-content :text="summaryAttachments" />
-      </view>
-      <view
-        v-if="noteRecordingCardVisible"
-        id="note-recording-card"
-        class="note-recording-card"
-        @click="openNoteRecordingConfirm"
-      >
-        <view class="note-recording-card__dot" :class="noteRecordingUploading ? 'note-recording-card__dot--paused' : ''" />
-        <text class="note-recording-card__text">{{ noteRecordingCardText }}</text>
       </view>
     </scroll-view>
 
@@ -344,6 +335,7 @@
     blockFavoriteNoteMediaTap,
     extractFavoriteNoteFirstMedia,
     favoriteMediaLabelKey,
+    favoriteNoteHasAudio,
     favoriteNoteSummaryAttachments,
     favoriteRowFileAttachmentUrl,
     favoriteRowFileSize,
@@ -361,6 +353,17 @@
     key: string = "";
     label: string = "";
     icon: string = "";
+  }
+
+  /** 编辑区渲染块：在原始分段基础上可插入录音占位卡。 */
+  class NoteDisplayBlock {
+    key: string = "";
+    kind: string = "text";
+    text: string = "";
+    url: string = "";
+    start: number = 0;
+    end: number = 0;
+    sourceIndex: number = -1;
   }
 
   function makeTile(key: string, labelKey: string, icon: string): NotePlusTile {
@@ -407,7 +410,7 @@
     insertSectionCursor = -1;
   }
 
-  function onNoteSectionInput(block: FavoriteNoteBlock, index: number, event: Any): void {
+  function onNoteSectionInput(block: NoteDisplayBlock, index: number, event: Any): void {
     if (editSaving.value) return;
     const input = event as UniInputEvent;
     const current = noteText.value;
@@ -422,8 +425,18 @@
       value = "\n" + value;
     }
     noteText.value = current.substring(0, block.start) + value + current.substring(block.end);
-    insertSectionIndex = index;
-    insertSectionCursor = cursorValue != null ? cursorValue : -1;
+    const sourceIndex = block.sourceIndex >= 0 ? block.sourceIndex : index;
+    const sourceBlocks = editorBlocks.value;
+    let cursorInSource: number = -1;
+    if (cursorValue != null) {
+      let baseStart = block.start;
+      if (sourceIndex >= 0 && sourceIndex < sourceBlocks.length) {
+        baseStart = sourceBlocks[sourceIndex].start;
+      }
+      cursorInSource = cursorValue + (block.start - baseStart);
+    }
+    insertSectionIndex = sourceIndex;
+    insertSectionCursor = cursorInSource;
   }
 
   const attachmentBubbleVisible = ref<boolean>(false);
@@ -487,7 +500,7 @@
     }
   }
 
-  function onAttachmentTouchStart(block: FavoriteNoteBlock, eventValue: Any): void {
+  function onAttachmentTouchStart(block: NoteDisplayBlock, eventValue: Any): void {
     if (editSaving.value || attachmentBubbleVisible.value) return;
     clearAttachmentLongPressTimer();
     readAttachmentPressPoint(eventValue);
@@ -576,6 +589,86 @@
       return t("Mobile.Favorite.recordingUploading");
     }
     return `${t("Mobile.Favorite.noteRecorderInProgress")} ${noteRecordingTimeText.value}`;
+  });
+  const noteRecordingInsertOffset = ref<number>(-1);
+
+  function makeDisplayBlock(block: FavoriteNoteBlock, sourceIndex: number, text: string, start: number, end: number): NoteDisplayBlock {
+    const item = new NoteDisplayBlock();
+    item.key = `${block.kind}-${sourceIndex}-${start}`;
+    item.kind = block.kind;
+    item.text = text;
+    item.url = block.url;
+    item.start = start;
+    item.end = end;
+    item.sourceIndex = sourceIndex;
+    return item;
+  }
+
+  /** 录音卡片渲染在光标所在行：空行占当前行，有文案则落在当前行之后。 */
+  const noteDisplayBlocks = computed((): NoteDisplayBlock[] => {
+    const blocks = editorBlocks.value;
+    const result = [] as NoteDisplayBlock[];
+    if (!noteRecordingCardVisible.value) {
+      for (let i = 0; i < blocks.length; i++) {
+        const block = blocks[i];
+        result.push(makeDisplayBlock(block, i, block.text, block.start, block.end));
+      }
+      return result;
+    }
+    const current = noteText.value;
+    let offset = noteRecordingInsertOffset.value;
+    if (offset < 0 || offset > current.length) {
+      offset = current.length;
+    }
+    let lineStart: number = 0;
+    if (offset > 0) {
+      const prevNl = current.lastIndexOf("\n", offset - 1);
+      if (prevNl >= 0) lineStart = prevNl + 1;
+    }
+    let lineEnd: number = current.length;
+    if (offset < current.length) {
+      const nextNl = current.indexOf("\n", offset);
+      lineEnd = nextNl >= 0 ? nextNl : current.length;
+    } else {
+      lineEnd = offset;
+    }
+    const lineText = current.substring(lineStart, lineEnd);
+    const hasNewlineAfter = lineEnd < current.length && current.charAt(lineEnd) == "\n";
+    const splitBeforeEnd = lineText.trim().length == 0 ? lineStart : lineEnd;
+    const splitAfterStart = lineEnd + (hasNewlineAfter ? 1 : 0);
+    let inserted = false;
+    for (let i = 0; i < blocks.length; i++) {
+      const block = blocks[i];
+      if (!inserted && block.kind == "text" && lineStart >= block.start && lineStart <= block.end) {
+        let beforeEnd = splitBeforeEnd;
+        if (beforeEnd < block.start) beforeEnd = block.start;
+        if (beforeEnd > block.end) beforeEnd = block.end;
+        let afterStart = splitAfterStart;
+        if (afterStart < beforeEnd) afterStart = beforeEnd;
+        if (afterStart > block.end) afterStart = block.end;
+        if (beforeEnd > block.start) {
+          result.push(makeDisplayBlock(block, i, current.substring(block.start, beforeEnd), block.start, beforeEnd));
+        }
+        const recording = new NoteDisplayBlock();
+        recording.key = "recording";
+        recording.kind = "recording";
+        recording.sourceIndex = i;
+        result.push(recording);
+        inserted = true;
+        if (block.end > afterStart) {
+          result.push(makeDisplayBlock(block, i, current.substring(afterStart, block.end), afterStart, block.end));
+        }
+        continue;
+      }
+      result.push(makeDisplayBlock(block, i, block.text, block.start, block.end));
+    }
+    if (!inserted) {
+      const recording = new NoteDisplayBlock();
+      recording.key = "recording";
+      recording.kind = "recording";
+      result.push(recording);
+    }
+    return result;
   });
 
   let historyTexts: string[] = [""] as string[];
@@ -679,6 +772,7 @@
     }
     const existing = getFavoriteSourceMeta(id);
     const media = extractFavoriteNoteFirstMedia(savedText);
+    const hasAudio = favoriteNoteHasAudio(savedText);
     let cover = "";
     let isVideo = false;
     let sourceUrl = "";
@@ -697,10 +791,12 @@
       }
     }
     const meta = existing != null ? existing : new FavoriteSourceMeta();
-    if (meta.noteCoverUrl != cover || meta.noteCoverSourceUrl != sourceUrl || meta.noteCoverIsVideo != isVideo) {
+    if (meta.noteCoverUrl != cover || meta.noteCoverSourceUrl != sourceUrl ||
+      meta.noteCoverIsVideo != isVideo || meta.noteHasAudio != hasAudio) {
       meta.noteCoverUrl = cover;
       meta.noteCoverSourceUrl = sourceUrl;
       meta.noteCoverIsVideo = isVideo;
+      meta.noteHasAudio = hasAudio;
       rememberFavoriteSource(id, meta);
     }
   }
@@ -1038,7 +1134,12 @@
   function onSectionFocus(index: number): void {
     cancelBlurReset();
     focusedSectionIndex = index;
-    insertSectionIndex = index;
+    const displayBlocks = noteDisplayBlocks.value;
+    if (index >= 0 && index < displayBlocks.length && displayBlocks[index].kind == "text") {
+      insertSectionIndex = displayBlocks[index].sourceIndex;
+    } else {
+      insertSectionIndex = -1;
+    }
     insertSectionCursor = -1;
     editorFocused = true;
     addPanelVisible.value = false;
@@ -1135,12 +1236,7 @@
     return current.substring(0, lineEnd) + "\n" + text + (hasNewlineAfter ? "" : "\n") + current.substring(lineEnd);
   }
 
-  function appendTextBlock(block: string): void {
-    const text = block.trim();
-    if (text.length == 0) {
-      return;
-    }
-    const current = noteText.value;
+  function resolveInsertOffset(current: string): number {
     const blocks = editorBlocks.value;
     const sectionIndex = insertSectionIndex;
     let offset: number = current.length;
@@ -1160,6 +1256,16 @@
     }
     if (offset < 0) offset = 0;
     if (offset > current.length) offset = current.length;
+    return offset;
+  }
+
+  function appendTextBlock(block: string, forcedOffset: number = -1): void {
+    const text = block.trim();
+    if (text.length == 0) {
+      return;
+    }
+    const current = noteText.value;
+    let offset = forcedOffset >= 0 && forcedOffset <= current.length ? forcedOffset : resolveInsertOffset(current);
     let lineStart: number = 0;
     if (offset > 0) {
       const prevNl = current.lastIndexOf("\n", offset - 1);
@@ -1811,7 +1917,7 @@
         uni.showToast({ title: t("Mobile.FileUploader.uploadFailed"), icon: "none" });
         return;
       }
-      appendTextBlock(`![audio](${url})`);
+      appendTextBlock(`![audio](${url})`, noteRecordingInsertOffset.value);
       noteRecordingUploading.value = false;
     } catch (_e) {
       noteRecordingUploading.value = false;
@@ -1867,6 +1973,7 @@
       uni.showToast({ title: t("Mobile.Voice.recordFailed"), icon: "none" });
       return;
     }
+    noteRecordingInsertOffset.value = resolveInsertOffset(noteText.value);
     noteRecordingActive.value = true;
     noteRecordingConfirmVisible.value = false;
     noteRecordingElapsedMs.value = 0;
@@ -1882,6 +1989,7 @@
   function cleanupNoteRecording(): void {
     clearNoteRecordingTimer();
     noteRecordingConfirmVisible.value = false;
+    noteRecordingInsertOffset.value = -1;
     if (noteRecordingActive.value) {
       noteRecordingActive.value = false;
       cancelFavoriteNoteRecording();
@@ -2406,7 +2514,7 @@
   }
 
   .note-rec-modal-btn-text--primary {
-    color: #5d47c9;
+    color: #1457f0;
     font-weight: 600;
   }
 

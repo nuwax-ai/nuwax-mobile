@@ -683,7 +683,27 @@ describe("收藏列表", () => {
     const plainNote = parseFavoriteListData({
       items: [{ id: "64", itemType: "text", source: "direct", summary: "纯文字笔记" }],
     }, new Date()).rows[0];
-    expect(plainNote).toMatchObject({ isNote: true, primaryText: "纯文字笔记", noteHasMedia: false });
+    expect(plainNote).toMatchObject({ isNote: true, primaryText: "纯文字笔记", noteHasMedia: false, noteHasAudio: false });
+
+    const audioOnlyRow = parseFavoriteListData({
+      items: [{ id: "67", itemType: "text", source: "direct", title: "!audio", summary: "![audio](/api/f/voice)", tags: [] }],
+    }, new Date()).rows[0];
+    applyFavoriteLocalMeta(audioOnlyRow, null, "小明");
+    expect(audioOnlyRow).toMatchObject({ noteHasMedia: true, noteHasAudio: true, coverUrl: "", primaryText: "" });
+
+    const bareAudioRow = parseFavoriteListData({
+      items: [{ id: "69", itemType: "markdown", source: "direct", title: "audio", summary: "![audio](/api/f/voice)", tags: [] }],
+    }, new Date()).rows[0];
+    applyFavoriteLocalMeta(bareAudioRow, null, "小明");
+    expect(bareAudioRow).toMatchObject({ primaryText: "", secondaryText: "", noteHasAudio: true });
+
+    const audioMetaRow = parseFavoriteListData({
+      items: [{ id: "68", itemType: "text", source: "direct", title: "", summary: "", tags: [] }],
+    }, new Date()).rows[0];
+    const audioMeta = new FavoriteSourceMeta();
+    audioMeta.noteHasAudio = true;
+    applyFavoriteLocalMeta(audioMetaRow, audioMeta, "小明");
+    expect(audioMetaRow).toMatchObject({ noteHasMedia: true, noteHasAudio: true, coverUrl: "" });
   });
 
   it("笔记列表标题只保留纯文案，不展示资源附件假标题", () => {
@@ -702,7 +722,7 @@ describe("收藏列表", () => {
     expect(rows[3]).toMatchObject({ primaryText: "我的第二条", secondaryText: "" });
     expect(rows[4]).toMatchObject({ primaryText: "", secondaryText: "" });
     expect(rows[5]).toMatchObject({ primaryText: "正文标题", secondaryText: "" });
-    expect(rows[6]).toMatchObject({ primaryText: "image", secondaryText: "" });
+    expect(rows[6]).toMatchObject({ primaryText: "", secondaryText: "" });
   });
 
   it("收藏卡片隐藏资源 Markdown，保留正文、普通链接和首个封面", () => {

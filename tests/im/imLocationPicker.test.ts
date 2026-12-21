@@ -172,17 +172,21 @@ function setupPicker() {
   const reverse = delayed();
   let onLoad: (opts: any) => void;
   let ready: () => void;
+  let show: () => void;
   let locate: (opts: any) => void;
   let locationFailure: (error: { errCode: number }) => void;
   const permission = vi.fn().mockResolvedValue(true);
   const searchImNearby = vi.fn().mockResolvedValue([sample]);
   const send = vi.fn();
   const back = vi.fn();
+  const showModal = vi.fn();
+  const openAppAuthorizeSetting = vi.fn();
+  const getAppAuthorizeSetting = vi.fn().mockReturnValue({ locationAuthorized: "denied" });
   const scope = {
     ref: (value: unknown) => ({ value }), computed: (getter: () => unknown) => ({ get value() { return getter(); } }),
-    uni: { getWindowInfo: () => ({ windowHeight: 800 }), getLocation: (opts: { success: typeof locate; fail: typeof locationFailure }) => { locate = opts.success; locationFailure = opts.fail; }, navigateBack: back, hideKeyboard() {} },
+    uni: { getWindowInfo: () => ({ windowHeight: 800 }), getLocation: (opts: { success: typeof locate; fail: typeof locationFailure }) => { locate = opts.success; locationFailure = opts.fail; }, navigateBack: back, hideKeyboard() {}, showModal, openAppAuthorizeSetting, getAppAuthorizeSetting },
     onReady: (fn: typeof ready) => { ready = fn; }, ensurePickLocationPermission: permission,
-    onLoad: (fn: typeof onLoad) => { onLoad = fn; }, onShow() {}, onUnload() {}, onBackPress() {},
+    onLoad: (fn: typeof onLoad) => { onLoad = fn; }, onShow: (fn: typeof show) => { show = fn; }, onUnload() {}, onBackPress() {},
     IM_SESSION_CLEARED: "clear", eventBus: { on() {} }, getImSessionStamp: () => "A",
     takeLocationPick: () => ({ stamp: "A", demo: false, send }),
     translate: (key: string) => key, emptyI18nParams: () => ({}), locationPoint, systemLocationPoint,
@@ -193,7 +197,7 @@ function setupPicker() {
   vi.useFakeTimers();
   const picker = new Function(...Object.keys(scope), code + "\nreturn { input, results, select, pickPoint, cancel, canSend, locate, notice };")(...Object.values(scope));
   onLoad!({ id: "1" });
-  return { picker, permission, ready: ready!, locationCallback: () => locate, locationFailure: () => locationFailure, send, back, old, reverse, searchImNearby };
+  return { picker, permission, ready: ready!, show: show!, showModal, openAppAuthorizeSetting, getAppAuthorizeSetting, locationCallback: () => locate, locationFailure: () => locationFailure, send, back, old, reverse, searchImNearby };
 }
 
 it("系统定位关闭时提示开启系统设置，其他定位失败保留手动选点提示", async () => {
@@ -203,8 +207,30 @@ it("系统定位关闭时提示开启系统设置，其他定位失败保留手�
   locationFailure()({ errCode: 1505003 });
   expect(picker.notice.value).toBe("Mobile.Location.systemDisabled");
   await picker.locate();
+  locationFailure()({ errCode: 1505701 });
+  expect(picker.notice.value).toBe("Mobile.Location.engineUnavailable");
+  await picker.locate();
   locationFailure()({ errCode: 1505602 });
   expect(picker.notice.value).toBe("Mobile.Location.manual");
+});
+
+it("拒绝定位后可以跳过，前往设置并授权返回时自动重试", async () => {
+  const { picker, permission, ready, show, showModal, openAppAuthorizeSetting, getAppAuthorizeSetting, locationCallback } = setupPicker();
+  permission.mockResolvedValueOnce(false);
+  ready();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(showModal).toHaveBeenCalledOnce();
+  showModal.mock.calls[0][0].success({ confirm: false });
+  expect(openAppAuthorizeSetting).not.toHaveBeenCalled();
+  expect(picker.notice.value).toBe("Mobile.Location.permissionDenied");
+  permission.mockResolvedValueOnce(false);
+  await picker.locate();
+  showModal.mock.calls[1][0].success({ confirm: true });
+  expect(openAppAuthorizeSetting).toHaveBeenCalledOnce();
+  getAppAuthorizeSetting.mockReturnValue({ locationAuthorized: "authorized" });
+  show();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(locationCallback()).toBeDefined();
 });
 
 it("页面就绪后申请，拒绝和定位超时均保留手动入口，迟到的坐标不触发查询", async () => {
@@ -214,7 +240,7 @@ it("页面就绪后申请，拒绝和定位超时均保留手动入口，迟到�
   ready();
   await vi.advanceTimersByTimeAsync(0);
   expect(locationCallback()).toBeUndefined();
-  expect(picker.notice.value).toBe("Mobile.Location.manual");
+  expect(picker.notice.value).toBe("Mobile.Location.permissionDenied");
   expect(picker.canSend.value).toBe(false);
   await picker.locate();
   await vi.advanceTimersByTimeAsync(10001);

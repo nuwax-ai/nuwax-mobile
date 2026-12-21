@@ -63,6 +63,12 @@ it("从右上角抽屉开关点击任务，收起引导浮层并按 peerAgentId 
   expect(view.showToast).not.toHaveBeenCalled();
 });
 
+it("个人助理右侧菜单显示 AI 任务", async () => {
+  const view = chat({ peerTag: "CloudAssistant", peerUserId: "10000000001" });
+  await view.session.loadConvInfo();
+  expect(view.navigation.subpageTabs.value[0].label).toBe("Mobile.TaskCenter.taskAi");
+});
+
 it.each([
   [{ peerTag: "CloudAssistant", peerUserId: "10000000001" }, 1596],
   [{ peerTag: "CloudAssistant", peerUserId: "10000000001", peerAgentId: 4175 }, 4175],

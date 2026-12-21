@@ -83,3 +83,15 @@ it("本地无云助理时保持当前群会话不变", async () => {
   expect(h.navigateTo).not.toHaveBeenCalled();
   expect(h.showToast).not.toHaveBeenCalled();
 });
+
+it("云助理会话草稿写入失败时仍进入会话，不中断创建流程", async () => {
+  const h = harness({ id: 22, uid: "assistant-1", name: "小云" });
+  h.setChatDraft.mockImplementation(() => {
+    throw new Error("storage unavailable");
+  });
+  await h.composer.applyImQuickCreate("todo", "", true);
+  expect(h.request).toHaveBeenCalledWith("22", "", true);
+  const [nav] = h.navigateTo.mock.calls[0];
+  expect(nav.url).toContain("/pages/message/chat?convId=9001&convType=1");
+  expect(h.showToast).not.toHaveBeenCalled();
+});

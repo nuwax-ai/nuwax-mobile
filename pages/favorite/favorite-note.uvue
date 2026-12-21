@@ -64,7 +64,7 @@
           v-if="block.kind == 'text'"
           :id="'note-section-' + index"
           class="note-editor note-editor--section"
-          :value="block.text"
+          :value="sectionDisplayValue(index, block)"
           :maxlength="100000"
           :disabled="editSaving"
           :auto-height="true"
@@ -72,11 +72,18 @@
           :disable-default-padding="true"
           :adjust-position="false"
           :hold-keyboard="true"
-          @input="onNoteSectionInput(block, $event)"
+          @input="onNoteSectionInput(block, index, $event)"
           @focus="onSectionFocus(index)"
           @blur="onEditorBlur"
         />
-        <view v-else class="note-editor-attachment" @longpress="removeEditorAttachment(block)">
+        <view
+          v-else
+          class="note-editor-attachment"
+          @touchstart="onAttachmentTouchStart(block, $event)"
+          @touchmove="onAttachmentTouchMove($event)"
+          @touchend="onAttachmentTouchEnd"
+          @touchcancel="onAttachmentTouchEnd"
+        >
           <favorite-note-content :text="block.text" />
         </view>
       </view>
@@ -230,6 +237,35 @@
       </view>
     </view>
     </template>
+
+    <!-- 资源长按删除气泡：全屏透明蒙层兜底点外关闭 -->
+    <view
+      v-if="attachmentBubbleVisible"
+      class="note-bubble-mask"
+      @touchstart.stop="swallowAttachmentTouch"
+      @touchend.stop="onAttachmentBubbleMaskTouchEnd"
+      @touchcancel.stop="onAttachmentBubbleMaskTouchEnd"
+      @tap.stop="closeAttachmentBubble"
+    />
+    <view
+      v-if="attachmentBubbleVisible"
+      class="note-bubble"
+      :style="attachmentBubbleStyle"
+      @touchstart.stop="swallowAttachmentTouch"
+      @touchend.stop="swallowAttachmentTouch"
+      @touchcancel.stop="swallowAttachmentTouch"
+      @tap.stop="swallowAttachmentTouch"
+    >
+      <view
+        class="note-bubble-action"
+        hover-class="note-bubble-action--hover"
+        @click.stop="onAttachmentBubbleDelete"
+      >
+        <svg-icon name="icon-a-trashcan" size="20" unit="px" color="#ffffff" />
+        <text class="note-bubble-label">{{ t("Mobile.Common.delete") }}</text>
+      </view>
+      <view class="note-bubble-arrow" />
+    </view>
   </view>
 </template>
 
@@ -262,6 +298,7 @@
 // #endif
   import {
     applyNoteMarks,
+    blockFavoriteNoteMediaTap,
     extractFavoriteNoteFirstMedia,
     favoriteMediaLabelKey,
     favoriteNoteSummaryAttachments,
@@ -304,12 +341,47 @@
   const noteText = ref<string>("");
   const summaryAttachments = ref<string>("");
   const editorBlocks = computed((): FavoriteNoteBlock[] => splitFavoriteNoteEditor(noteText.value));
+  const NOTE_EMPTY_SENTINEL = "\u200b";
 
-  function onNoteSectionInput(block: FavoriteNoteBlock, event: Any): void {
+  function isAttachmentBlock(block: FavoriteNoteBlock): boolean {
+    return block.kind != "text";
+  }
+
+  /** 附件后的空文本段注入零宽占位符，让键盘退格能触发 @input 并删除上一个附件。 */
+  function sectionDisplayValue(index: number, block: FavoriteNoteBlock): string {
+    if (block.kind != "text") return "";
+    if (block.text.length > 0) return block.text;
+    const blocks = editorBlocks.value;
+    if (index > 0 && index < blocks.length && isAttachmentBlock(blocks[index - 1])) {
+      return NOTE_EMPTY_SENTINEL;
+    }
+    return "";
+  }
+
+  function removeAttachmentRange(start: number, end: number): void {
+    if (editSaving.value) return;
+    const current = noteText.value;
+    if (start < 0 || end > current.length || start >= end) return;
+    const cutEnd = current.charAt(end) == "\n" ? end + 1 : end;
+    noteText.value = current.substring(0, start) + current.substring(cutEnd);
+  }
+
+  function onNoteSectionInput(block: FavoriteNoteBlock, index: number, event: Any): void {
     if (editSaving.value) return;
     const input = event as UniInputEvent;
     const current = noteText.value;
-    let value = input.detail.value;
+    const raw = input.detail.value;
+    const hasSentinel = raw.indexOf(NOTE_EMPTY_SENTINEL) >= 0;
+    let value = hasSentinel ? raw.split(NOTE_EMPTY_SENTINEL).join("") : raw;
+    // 空文本段里退格删掉占位符：把上一个附件删掉
+    if (!hasSentinel && raw.length == 0 && block.text.length == 0) {
+      const blocks = editorBlocks.value;
+      if (index > 0 && index < blocks.length && isAttachmentBlock(blocks[index - 1])) {
+        const prev = blocks[index - 1];
+        removeAttachmentRange(prev.start, prev.end);
+        return;
+      }
+    }
     // 相邻附件之间的空段要补一个换行，保留下一条独立附件行。
     if (block.start == block.end && block.start < current.length && current.charAt(block.end) != "\n" && value.length > 0) {
       value += "\n";
@@ -322,10 +394,118 @@
   }
 
   function removeEditorAttachment(block: FavoriteNoteBlock): void {
-    if (editSaving.value) return;
-    const current = noteText.value;
-    const end = current.charAt(block.end) == "\n" ? block.end + 1 : block.end;
-    noteText.value = current.substring(0, block.start) + current.substring(end);
+    removeAttachmentRange(block.start, block.end);
+  }
+
+  const attachmentBubbleVisible = ref<boolean>(false);
+  const attachmentBubbleStyle = ref<string>("");
+  let attachmentLongPressTimer = 0;
+  let attachmentPressX = 0;
+  let attachmentPressY = 0;
+  let activeAttachmentStart = 0;
+  let activeAttachmentEnd = 0;
+  let attachmentLongPressFired = false;
+
+  function swallowAttachmentTouch(): void {}
+
+  function clearAttachmentLongPressTimer(): void {
+    if (attachmentLongPressTimer != 0) {
+      clearTimeout(attachmentLongPressTimer);
+      attachmentLongPressTimer = 0;
+    }
+  }
+
+  function closeAttachmentBubble(): void {
+    attachmentBubbleVisible.value = false;
+    attachmentBubbleStyle.value = "";
+  }
+
+  function openAttachmentBubble(x: number, y: number): void {
+    let winWidth = 375;
+    let winHeight = 667;
+    let safeTop = 0;
+    try {
+      const info = uni.getWindowInfo();
+      winWidth = info.windowWidth;
+      winHeight = info.windowHeight;
+      safeTop = info.safeAreaInsets.top;
+    } catch (_e) {
+      // 兜底默认尺寸
+    }
+    const width = 96 + 12;
+    let left = x - width / 2;
+    if (left < 8) left = 8;
+    if (left + width > winWidth - 8) left = winWidth - width - 8;
+    if (left < 8) left = 8;
+    let top = y - 76;
+    if (top < safeTop + 12) top = y + 24;
+    if (top + 60 > winHeight - 8) top = winHeight - 68;
+    if (top < safeTop + 8) top = safeTop + 8;
+    attachmentBubbleStyle.value = `left: ${Math.round(left)}px; top: ${Math.round(top)}px;`;
+    attachmentBubbleVisible.value = true;
+  }
+
+  function readAttachmentPressPoint(eventValue: Any): void {
+    const e = eventValue as UniTouchEvent;
+    if (e.touches.length > 0) {
+      attachmentPressX = e.touches[0].clientX;
+      attachmentPressY = e.touches[0].clientY;
+      return;
+    }
+    if (e.changedTouches != null && e.changedTouches.length > 0) {
+      attachmentPressX = e.changedTouches[0].clientX;
+      attachmentPressY = e.changedTouches[0].clientY;
+    }
+  }
+
+  function onAttachmentTouchStart(block: FavoriteNoteBlock, eventValue: Any): void {
+    if (editSaving.value || attachmentBubbleVisible.value) return;
+    clearAttachmentLongPressTimer();
+    readAttachmentPressPoint(eventValue);
+    activeAttachmentStart = block.start;
+    activeAttachmentEnd = block.end;
+    attachmentLongPressFired = false;
+    attachmentLongPressTimer = setTimeout((): void => {
+      attachmentLongPressTimer = 0;
+      attachmentLongPressFired = true;
+      openAttachmentBubble(attachmentPressX, attachmentPressY);
+    }, 450);
+  }
+
+  function onAttachmentTouchMove(eventValue: Any): void {
+    if (attachmentLongPressTimer == 0) return;
+    const e = eventValue as UniTouchEvent;
+    let x = attachmentPressX;
+    let y = attachmentPressY;
+    if (e.touches.length > 0) {
+      x = e.touches[0].clientX;
+      y = e.touches[0].clientY;
+    } else if (e.changedTouches != null && e.changedTouches.length > 0) {
+      x = e.changedTouches[0].clientX;
+      y = e.changedTouches[0].clientY;
+    }
+    if (Math.abs(x - attachmentPressX) > 10 || Math.abs(y - attachmentPressY) > 10) {
+      clearAttachmentLongPressTimer();
+    }
+  }
+
+  function onAttachmentTouchEnd(): void {
+    clearAttachmentLongPressTimer();
+    if (attachmentLongPressFired) {
+      attachmentLongPressFired = false;
+      blockFavoriteNoteMediaTap(700);
+    }
+  }
+
+  function onAttachmentBubbleMaskTouchEnd(): void {
+    closeAttachmentBubble();
+  }
+
+  function onAttachmentBubbleDelete(): void {
+    const start = activeAttachmentStart;
+    const end = activeAttachmentEnd;
+    closeAttachmentBubble();
+    removeAttachmentRange(start, end);
   }
   const editorLoading = ref<boolean>(false);
   const editorFailed = ref<boolean>(false);
@@ -1452,6 +1632,10 @@
   }
 
   onBackPress((options: OnBackPressOptions): boolean => {
+    if (attachmentBubbleVisible.value) {
+      closeAttachmentBubble();
+      return true;
+    }
     if (options.from == "navigateBack") return false;
     leaveNote();
     return true;
@@ -1488,6 +1672,8 @@
     // #endif
     stopAndroidImePolling();
     clearKeyboardEnsureTimers();
+    clearAttachmentLongPressTimer();
+    closeAttachmentBubble();
   });
 
   onUnmounted((): void => {
@@ -1503,6 +1689,8 @@
     // #endif
     stopAndroidImePolling();
     clearKeyboardEnsureTimers();
+    clearAttachmentLongPressTimer();
+    closeAttachmentBubble();
     stopRecordingTimer();
     alive = false;
   });
@@ -1828,6 +2016,61 @@
   }
 
   .note-recording-btn-text--stop {
+    color: #ffffff;
+  }
+
+  /* ===== 资源长按删除气泡 ===== */
+  .note-bubble-mask {
+    position: fixed;
+    left: 0;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 1200;
+    background-color: rgba(0, 0, 0, 0.01);
+  }
+
+  .note-bubble {
+    position: fixed;
+    z-index: 1201;
+    padding: 8px 4px 6px 4px;
+    border-radius: 10px;
+    background-color: #4a4a50;
+    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.24);
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .note-bubble-arrow {
+    position: absolute;
+    left: 50%;
+    bottom: -5px;
+    width: 10px;
+    height: 10px;
+    margin-left: -5px;
+    background-color: #4a4a50;
+    transform: rotate(45deg);
+  }
+
+  .note-bubble-action {
+    width: 96px;
+    padding: 4px 0;
+    border-radius: 6px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .note-bubble-action--hover {
+    background-color: rgba(255, 255, 255, 0.14);
+  }
+
+  .note-bubble-label {
+    margin-top: 4px;
+    font-size: 12px;
+    line-height: 16px;
     color: #ffffff;
   }
 </style>

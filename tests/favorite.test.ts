@@ -677,6 +677,25 @@ describe("收藏列表", () => {
     expect(plainNote).toMatchObject({ isNote: true, primaryText: "纯文字笔记", noteHasMedia: false });
   });
 
+  it("笔记列表标题只保留纯文案，不展示资源附件假标题", () => {
+    const rows = parseFavoriteListData({ items: [
+      { id: "71", itemType: "markdown", source: "direct", title: "!image", summary: "", tags: [] },
+      { id: "72", itemType: "markdown", source: "direct", title: "!video", summary: "!video", tags: [] },
+      { id: "73", itemType: "markdown", source: "direct", title: "!image", summary: "![image](/api/f/x)\n我的笔记", tags: [] },
+      { id: "74", itemType: "markdown", source: "direct", title: "!audio", summary: "我的第二条", tags: [] },
+      { id: "75", itemType: "markdown", source: "direct", title: "报告.pdf", summary: "[报告.pdf](/api/f/report)", tags: [] },
+      { id: "76", itemType: "markdown", source: "direct", title: "正文标题", summary: "![image](/api/f/x)", tags: [] },
+      { id: "77", itemType: "markdown", source: "direct", title: "image", summary: "![image](/api/f/x)", tags: [] },
+    ] }, new Date()).rows;
+    expect(rows[0]).toMatchObject({ primaryText: "", secondaryText: "" });
+    expect(rows[1]).toMatchObject({ primaryText: "", secondaryText: "" });
+    expect(rows[2]).toMatchObject({ primaryText: "我的笔记", secondaryText: "" });
+    expect(rows[3]).toMatchObject({ primaryText: "我的第二条", secondaryText: "" });
+    expect(rows[4]).toMatchObject({ primaryText: "", secondaryText: "" });
+    expect(rows[5]).toMatchObject({ primaryText: "正文标题", secondaryText: "" });
+    expect(rows[6]).toMatchObject({ primaryText: "image", secondaryText: "" });
+  });
+
   it("收藏卡片隐藏资源 Markdown，保留正文、普通链接和首个封面", () => {
     const note = [
       "说明 ![image](/api/f/cover(1)) 正文",

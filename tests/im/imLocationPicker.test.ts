@@ -182,9 +182,10 @@ function setupPicker() {
   const showModal = vi.fn();
   const openAppAuthorizeSetting = vi.fn();
   const getAppAuthorizeSetting = vi.fn().mockReturnValue({ locationAuthorized: "denied" });
+  const getSystemSetting = vi.fn().mockReturnValue({ locationEnabled: true });
   const scope = {
     ref: (value: unknown) => ({ value }), computed: (getter: () => unknown) => ({ get value() { return getter(); } }),
-    uni: { getWindowInfo: () => ({ windowHeight: 800 }), getLocation: (opts: { success: typeof locate; fail: typeof locationFailure }) => { locate = opts.success; locationFailure = opts.fail; }, navigateBack: back, hideKeyboard() {}, showModal, openAppAuthorizeSetting, getAppAuthorizeSetting },
+    uni: { getWindowInfo: () => ({ windowHeight: 800 }), getLocation: (opts: { success: typeof locate; fail: typeof locationFailure }) => { locate = opts.success; locationFailure = opts.fail; }, navigateBack: back, hideKeyboard() {}, showModal, openAppAuthorizeSetting, getAppAuthorizeSetting, getSystemSetting },
     onReady: (fn: typeof ready) => { ready = fn; }, ensurePickLocationPermission: permission,
     onLoad: (fn: typeof onLoad) => { onLoad = fn; }, onShow: (fn: typeof show) => { show = fn; }, onUnload() {}, onBackPress() {},
     IM_SESSION_CLEARED: "clear", eventBus: { on() {} }, getImSessionStamp: () => "A",
@@ -197,8 +198,18 @@ function setupPicker() {
   vi.useFakeTimers();
   const picker = new Function(...Object.keys(scope), code + "\nreturn { input, results, select, pickPoint, cancel, canSend, locate, notice };")(...Object.values(scope));
   onLoad!({ id: "1" });
-  return { picker, permission, ready: ready!, show: show!, showModal, openAppAuthorizeSetting, getAppAuthorizeSetting, locationCallback: () => locate, locationFailure: () => locationFailure, send, back, old, reverse, searchImNearby };
+  return { picker, permission, ready: ready!, show: show!, showModal, openAppAuthorizeSetting, getAppAuthorizeSetting, getSystemSetting, locationCallback: () => locate, locationFailure: () => locationFailure, send, back, old, reverse, searchImNearby };
 }
+
+it("系统定位总开关关闭时直接提示，不发起授权或定位请求", async () => {
+  const { picker, ready, permission, getSystemSetting, locationCallback } = setupPicker();
+  getSystemSetting.mockReturnValue({ locationEnabled: false });
+  ready();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(picker.notice.value).toBe("Mobile.Location.systemDisabled");
+  expect(permission).not.toHaveBeenCalled();
+  expect(locationCallback()).toBeUndefined();
+});
 
 it("系统定位关闭时提示开启系统设置，其他定位失败保留手动选点提示", async () => {
   const { picker, ready, locationFailure } = setupPicker();

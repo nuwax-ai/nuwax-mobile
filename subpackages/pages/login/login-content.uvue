@@ -137,6 +137,30 @@ const tenantConfigRevision = ref<number>(0);
 const loginPolicy = ref<string>("");
 const configLoading = ref<boolean>(false);
 let configGeneration = 0;
+let retryAfterRefresh = false;
+// #ifdef APP
+let networkListener: number | null = null;
+let wasOffline = false;
+let loginMounted = false;
+
+function onLoginNetworkChange(event: OnNetworkStatusChangeCallbackResult): void {
+  if (!loginMounted) return;
+  const reconnected = wasOffline && event.isConnected;
+  wasOffline = !event.isConnected;
+  if (wasOffline || currentFormType.value != "login" || loginPolicy.value.length > 0) return;
+  // 离线时发出的首个请求可能仍在等超时。恢复联网后以新请求为准。
+  if (reconnected && configLoading.value) {
+    configGeneration += 1;
+    configLoading.value = false;
+  }
+  if (configLoading.value) {
+    // 首次授权联网时可能只收到 connected，对在途请求仅在失败后补一次。
+    retryAfterRefresh = true;
+    return;
+  }
+  fetchTenantConfig();
+}
+// #endif
 // 已渲染配置的内容签名，用于判定接口返回的配置与当前渲染是否真的不同
 // #ifndef APP
 let tenantConfigSignature = tenantConfigSignatureOf(cachedTenantConfig);
@@ -198,6 +222,7 @@ function applyTenantConfig(data: any | null, siteChanged: boolean = false): void
 
 async function fetchTenantConfig(): Promise<void> {
   if (configLoading.value) return;
+  retryAfterRefresh = false;
   configLoading.value = true;
   const origin = getApiBaseUrl();
   const generation = configGeneration;
@@ -214,7 +239,14 @@ async function fetchTenantConfig(): Promise<void> {
     // 切站或卸载后，旧请求失败不能清除新站点的登录策略。
     if (generation == configGeneration) loginPolicy.value = "";
   } finally {
-    if (generation == configGeneration) configLoading.value = false;
+    if (generation == configGeneration) {
+      configLoading.value = false;
+      // #ifdef APP
+      if (retryAfterRefresh && !wasOffline && loginPolicy.value.length == 0 && currentFormType.value == "login") {
+        fetchTenantConfig();
+      }
+      // #endif
+    }
   }
 }
 
@@ -369,6 +401,10 @@ const handleInlineCodeLogin = async (
 
 onMounted(() => {
   recordDiagnosticLoginShown();
+  // #ifdef APP
+  loginMounted = true;
+  networkListener = uni.onNetworkStatusChange(onLoginNetworkChange);
+  // #endif
   // 首屏仅依赖本地配置；租户配置和语言请求不阻塞原生启动屏退出。
   fetchTenantConfig();
   // 登录页需主动加载语言列表；Android 无缓存时否则不会渲染语言入口。
@@ -377,10 +413,17 @@ onMounted(() => {
 
 onUnmounted(() => {
   configGeneration += 1;
+  // #ifdef APP
+  loginMounted = false;
+  const listener = networkListener;
+  if (listener != null) uni.offNetworkStatusChange(listener);
+  networkListener = null;
+  // #endif
 });
 
 // App 从后台回到前台时重新拉取租户配置，及时更新站点名、Logo 与登录策略等。
 watch((): number => appForegroundRevision.value, (): void => {
+  if (configLoading.value && loginPolicy.value.length == 0) retryAfterRefresh = true;
   fetchTenantConfig();
 });
 

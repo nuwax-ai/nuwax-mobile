@@ -12,6 +12,24 @@ vi.mock("@/utils/im/currentUserId", () => ({
 const home = "https://testagent.xspaceagi.com/home/chat/1696763/3994";
 const app = "https://testagent.xspaceagi.com/app/chat/4585/1697039";
 
+it("不同域名的 home/chat 任务链接按会话和智能体解析", () => {
+  for (const origin of ["https://testagent.xspaceagi.com", "https://agent.nuwax.com", "https://example.org:8443"]) {
+    const raw = origin + "/home/chat/1697197/4602";
+    expect(parseImTaskLinks(raw)).toEqual([{ raw, convId: "1697197", agentId: "4602" }]);
+  }
+});
+
+it("单条绝对任务链接在路径斜杠处换行时仍可解析，文本和数字换行不误合并", () => {
+  const url = "https://testagent.xspaceagi.com/home/chat/1697197/4602";
+  for (const wrapped of [
+    "https://testagent.xspaceagi.com/\nhome/chat/1697197/4602",
+    "https://testagent.xspaceagi.com/home\r\n/chat/1697197/4602",
+    "https://testagent.xspaceagi.com/home/chat/1697197/\n  4602",
+  ]) expect(parseImTaskLinks(wrapped)).toEqual([{ raw: url, convId: "1697197", agentId: "4602" }]);
+  expect(parseImTaskLinks("https://testagent.xspaceagi.com/home/chat/1697197/46\n02")).toEqual([]);
+  expect(parseImTaskLinks("说明\n" + url)).toEqual([]);
+});
+
 it("根据路由交换 ID，按正文顺序跨路由去重，保留回退原文", () => {
   const links = parseImTaskLinks("  " + app + "?a=b#c\n" + home + " /app/chat/3994/1696763");
   expect(links).toEqual([

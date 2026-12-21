@@ -38,13 +38,14 @@
 
 <script setup lang="uts">
 import { ref, computed } from "vue";
-import { onLoad, onShow, onUnload, onBackPress } from "@dcloudio/uni-app";
+import { onLoad, onReady, onShow, onUnload, onBackPress } from "@dcloudio/uni-app";
 import { t as translate, emptyI18nParams } from "@/utils/i18n";
 import { ImLocationCard } from "@/utils/im/imLocationCard";
-import { distanceMeters, distanceLabel, locationPoint, pointKey, systemLocationPoint } from "@/utils/im/imLocationPicker";
+import { distanceMeters, distanceLabel, nearbyPlaces, locationPoint, pointKey, systemLocationPoint } from "@/utils/im/imLocationPicker";
 import { LocationPickSession, takeLocationPick } from "@/utils/im/imLocationPickSession";
 import { getImSessionStamp, IM_SESSION_CLEARED } from "@/utils/im/imSessionScope";
-import { searchImPlaces, reverseImPlace } from "@/servers/imLocation";
+import { ensurePickLocationPermission } from "@/utils/im/imLocationPermission";
+import { searchImPlaces, searchImNearby, reverseImPlace } from "@/servers/imLocation";
 import eventBus from "@/utils/eventBus";
 import LocationWebMap from "./location-web-map.uvue";
 
@@ -68,6 +69,9 @@ let center: ImLocationCard | null = null;
 let home: ImLocationCard | null = null;
 let timer = 0;
 let revision = 0;
+let requestingPermission = false;
+let nearbyCenter: ImLocationCard | null = null;
+let nearbyCandidates: ImLocationCard[] = [];
 let demo = false;
 let disposed = false;
 
@@ -132,21 +136,23 @@ async function lookup(version: number): Promise<void> {
     if (demo) {
       items = examplePlaces().filter((item: ImLocationCard): boolean =>
         item.name.toLowerCase().includes(keyword.toLowerCase()) || item.address.includes(keyword));
-    } else if (keyword.length > 0 || origin != null) {
-      // The IM search API requires a non-empty keyword and only biases by distance.
-      items = await searchImPlaces(keyword.length > 0 ? keyword : "路", origin);
-      if (keyword.length == 0 && origin != null) {
-        const anchor = origin;
-        items = items.filter((item: ImLocationCard): boolean => distanceMeters(anchor, item) <= 3000);
-        items.sort((a: ImLocationCard, b: ImLocationCard): number => distanceMeters(anchor, a) - distanceMeters(anchor, b));
+    } else if (keyword.length > 0) {
+      items = await searchImPlaces(keyword, origin);
+    } else if (origin != null) {
+      // 只在本页复用最近一组候选，每次仍按新落点计算距离和排序。
+      const previous = nearbyCenter;
+      if (previous == null || distanceMeters(previous, origin) > 150) {
+        const candidates = await searchImNearby(origin);
+        if (!valid() || version != revision) return;
+        nearbyCenter = candidates.length > 0 ? origin : null;
+        nearbyCandidates = candidates;
       }
+      items = nearbyPlaces(origin, nearbyCandidates);
     }
   } catch (_error) { failed = true; }
   if (!valid() || version != revision) return;
-  if (keyword.length == 0 && origin != null && (!demo || items.findIndex((item: ImLocationCard): boolean => pointKey(item) == pointKey(origin)) < 0)) {
-    items = items.filter((item: ImLocationCard): boolean => pointKey(item) != pointKey(origin));
-    items.unshift(origin);
-  }
+  if (keyword.length == 0 && origin != null && items.findIndex((item: ImLocationCard): boolean =>
+    pointKey(item) == pointKey(origin)) < 0) items.unshift(origin);
   results.value = items;
   selected.value = keyword.length == 0 && origin != null ? items.findIndex((item: ImLocationCard): boolean =>
     pointKey(item) == pointKey(origin)) : -1;
@@ -208,8 +214,8 @@ function pickPoint(point: ImLocationCard): void {
   timer = setTimeout((): void => { timer = 0; resolvePoint(point, version); }, 220);
 }
 
-function locate(): void {
-  if (sending.value || !valid()) return;
+async function locate(): Promise<void> {
+  if (requestingPermission || sending.value || !valid()) return;
   if (demo) {
     uni.showToast({ title: t("Mobile.Location.recentered"), icon: "none" });
     return;
@@ -221,10 +227,25 @@ function locate(): void {
     if (!valid() || version != revision) return;
     notice.value = t("Mobile.Location.manual");
   };
+  requestingPermission = true;
+  let granted = false;
+  try { granted = await ensurePickLocationPermission(); } catch (_error) { granted = false; }
+  requestingPermission = false;
+  if (!valid() || version != revision) return;
+  if (!granted) { denied(); return; }
+  // 系统定位无回调时允许手选；超时后的迟到回调也不能抢回地图焦点。
+  timer = setTimeout((): void => {
+    timer = 0;
+    if (!valid() || version != revision) return;
+    denied();
+    revision += 1;
+  }, 10000);
   uni.getLocation({
     provider: "system", type: "wgs84",
     success: (res): void => {
       if (!valid() || version != revision) return;
+      clearTimeout(timer);
+      timer = 0;
       if (!Number.isFinite(res.latitude) || !Number.isFinite(res.longitude) ||
         Math.abs(res.latitude) > 90 || Math.abs(res.longitude) > 180) { denied(); return; }
       const point = systemLocationPoint(res.latitude, res.longitude);
@@ -233,7 +254,12 @@ function locate(): void {
       showMap(point);
       resolvePoint(point, version);
     },
-    fail: () => { denied(); }
+    fail: () => {
+      if (!valid() || version != revision) return;
+      clearTimeout(timer);
+      timer = 0;
+      denied();
+    }
   });
 }
 
@@ -278,8 +304,11 @@ onLoad((options: any): void => {
   } else {
     // An initial camera position is not a selected or sendable location.
     showMap(locationPoint(30.537333, 104.098958, "", ""));
-    locate();
   }
+});
+onReady((): void => {
+  // 页面已挂载再向当前 Activity 请求权限，避开切页时的旧 Activity。
+  if (!demo && revision == 0 && valid()) locate();
 });
 onShow((): void => { if (!valid()) uni.navigateBack(); });
 onBackPress((options: OnBackPressOptions): boolean => sending.value && options.from == "backbutton");

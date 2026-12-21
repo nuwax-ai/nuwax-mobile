@@ -1,8 +1,10 @@
+import { readFileSync } from "node:fs";
+import { transformSync } from "esbuild";
 import { afterEach, expect, it, vi } from "vitest";
 import { ImMsgRow } from "@/pages/message/components/chat-view-model/message-types.uts";
 import { imChatPlusActions } from "@/utils/im/imCreationEntries";
 import { parseImLocationCard } from "@/utils/im/imLocationCard";
-import { distanceMeters, locationEnvelope, locationPoint, locationResults, systemLocationPoint } from "@/utils/im/imLocationPicker";
+import { distanceMeters, nearbyPlaces, locationEnvelope, locationPoint, locationResults, systemLocationPoint } from "@/utils/im/imLocationPicker";
 import { loadUtsClass } from "./runtimeHarness";
 
 const state = vi.hoisted(() => ({ stamp: "A", counter: 0 }));
@@ -121,9 +123,41 @@ it("地图选点和搜索走 IM 代理，关键词经过编码，返回坐标不
   await expect(api.searchImPlaces("A", null)).rejects.toThrow();
 });
 
-it("旧搜索、逆解析和首次定位晚到均不能改写新选择，取消不会发送", async () => {
-  const { readFileSync } = await import("node:fs");
-  const { transformSync } = await import("esbuild");
+it("附近候选保留落点、合并重复项、按直线距离排序并过滤三公里外的地点", () => {
+  const anchor = locationPoint(30, 104, "地铁站", "站外");
+  const duplicate = locationPoint(30.0005, 104, "地铁站", "站内");
+  const building = locationPoint(30.002, 104, "写字楼", "");
+  const residential = locationPoint(30.01, 104, "小区", "");
+  const distant = locationPoint(30.03, 104, "商场", "");
+  expect(nearbyPlaces(anchor, [distant, residential, building, duplicate, { ...building, name: "别名" }, anchor]))
+    .toEqual([anchor, building, residential]);
+});
+
+it("分类查询部分出错仍返回有效地点，全部失败时向页面报告失败", async () => {
+  const request = vi.fn().mockRejectedValue(new Error("offline"))
+    .mockResolvedValueOnce({ code: "0000", data: [sample] });
+  const search = loadUtsClass("servers/imLocation.uts", "searchImNearby", {
+    request, locationResults, SUCCESS_CODE: "0000",
+    apiResData: (res: any) => res.data, apiResCode: (res: any) => res.code,
+  });
+  expect(await search(sample)).toEqual([sample]);
+  expect(new Set(request.mock.calls.map(([opts]) => opts.url)).size).toBeGreaterThan(1);
+  await expect(search(sample)).rejects.toThrow();
+});
+
+it("Android 首次只申请前台定位，拒绝后不尝试系统定位，已有权限不重复申请", async () => {
+  const requestSystemPermission = vi.fn((_activity, _perms, _ok, denied) => denied(false, []));
+  const checkSystemPermissionGranted = vi.fn().mockReturnValueOnce(false).mockReturnValue(true);
+  const ensure = loadUtsClass("utils/im/imLocationPermission.uts", "ensurePickLocationPermission", {
+    UTSAndroid: { getUniActivity: () => ({}), checkSystemPermissionGranted, requestSystemPermission },
+  }, "APP-ANDROID");
+  expect(await ensure()).toBe(false);
+  expect(requestSystemPermission.mock.calls[0][1]).toEqual(["android.permission.ACCESS_COARSE_LOCATION", "android.permission.ACCESS_FINE_LOCATION"]);
+  expect(await ensure()).toBe(true);
+  expect(requestSystemPermission).toHaveBeenCalledOnce();
+});
+
+function setupPicker() {
   const script = readFileSync("subpackages/pages/im-location/pick.uvue", "utf8")
     .split('<script setup lang="uts">')[1].split("</script>")[0].replace(/^import .*$/gm, "");
   const code = transformSync(script, { loader: "ts" }).code;
@@ -135,23 +169,66 @@ it("旧搜索、逆解析和首次定位晚到均不能改写新选择，取消�
   const old = delayed();
   const reverse = delayed();
   let onLoad: (opts: any) => void;
+  let ready: () => void;
   let locate: (opts: any) => void;
+  const permission = vi.fn().mockResolvedValue(true);
+  const searchImNearby = vi.fn().mockResolvedValue([sample]);
   const send = vi.fn();
   const back = vi.fn();
   const scope = {
     ref: (value: unknown) => ({ value }), computed: (getter: () => unknown) => ({ get value() { return getter(); } }),
     uni: { getWindowInfo: () => ({ windowHeight: 800 }), getLocation: (opts: { success: typeof locate }) => { locate = opts.success; }, navigateBack: back, hideKeyboard() {} },
+    onReady: (fn: typeof ready) => { ready = fn; }, ensurePickLocationPermission: permission,
     onLoad: (fn: typeof onLoad) => { onLoad = fn; }, onShow() {}, onUnload() {}, onBackPress() {},
     IM_SESSION_CLEARED: "clear", eventBus: { on() {} }, getImSessionStamp: () => "A",
     takeLocationPick: () => ({ stamp: "A", demo: false, send }),
     translate: (key: string) => key, emptyI18nParams: () => ({}), locationPoint, systemLocationPoint,
     pointKey: (point: typeof sample) => point.longitude + "," + point.latitude,
     searchImPlaces: (query: string) => query === "old" ? old.promise : Promise.resolve([sample]),
-    reverseImPlace: () => reverse.promise,
+    reverseImPlace: () => reverse.promise, searchImNearby, nearbyPlaces, distanceMeters,
   };
   vi.useFakeTimers();
-  const picker = new Function(...Object.keys(scope), code + "\nreturn { input, results, select, pickPoint, cancel, canSend };")(...Object.values(scope));
+  const picker = new Function(...Object.keys(scope), code + "\nreturn { input, results, select, pickPoint, cancel, canSend, locate, notice };")(...Object.values(scope));
   onLoad!({ id: "1" });
+  return { picker, permission, ready: ready!, locationCallback: () => locate, send, back, old, reverse, searchImNearby };
+}
+
+it("页面就绪后申请，拒绝和定位超时均保留手动入口，迟到的坐标不触发查询", async () => {
+  const { picker, permission, ready, locationCallback, searchImNearby, reverse } = setupPicker();
+  permission.mockResolvedValueOnce(false);
+  expect(permission).not.toHaveBeenCalled();
+  ready();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(locationCallback()).toBeUndefined();
+  expect(picker.notice.value).toBe("Mobile.Location.manual");
+  expect(picker.canSend.value).toBe(false);
+  await picker.locate();
+  await vi.advanceTimersByTimeAsync(10001);
+  expect(picker.notice.value).toBe("Mobile.Location.manual");
+  reverse.resolve(sample);
+  locationCallback()(sample);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(searchImNearby).not.toHaveBeenCalled();
+  expect(picker.canSend.value).toBe(false);
+});
+
+it("小幅拖图复用附近结果且保持新落点置顶，跨出缓存范围后重新查询", async () => {
+  const { picker, reverse, searchImNearby } = setupPicker();
+  reverse.resolve(null);
+  for (const offset of [0, 0.001, 0.003]) {
+    const point = locationPoint(sample.latitude + offset, sample.longitude, "落点", "");
+    picker.pickPoint(point);
+    await vi.advanceTimersByTimeAsync(230);
+    expect(picker.results.value[0]).toEqual(point);
+    expect(picker.canSend.value).toBe(true);
+    expect(searchImNearby).toHaveBeenCalledTimes(offset < 0.003 ? 1 : 2);
+  }
+});
+
+it("旧搜索、逆解析和首次定位晚到均不能改写新选择，取消不会发送", async () => {
+  const { picker, ready, locationCallback, send, back, old, reverse } = setupPicker();
+  ready();
+  await vi.advanceTimersByTimeAsync(0);
   picker.input({ detail: { value: "old" } });
   await vi.advanceTimersByTimeAsync(301);
   picker.pickPoint(locationPoint(30, 104, "", ""));
@@ -162,7 +239,7 @@ it("旧搜索、逆解析和首次定位晚到均不能改写新选择，取消�
   picker.select(0);
   old.resolve([]);
   reverse.resolve(locationPoint(30, 104, "old point", ""));
-  locate!({ latitude: 1, longitude: 1 });
+  locationCallback()({ latitude: 1, longitude: 1 });
   await vi.advanceTimersByTimeAsync(10);
   expect(picker.results.value).toEqual([sample]);
   expect(picker.canSend.value).toBe(true);

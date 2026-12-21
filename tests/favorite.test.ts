@@ -5,6 +5,7 @@ import {
   buildFavoriteListBody,
   buildFavoriteTypeTabs,
   collectFavoriteItemTypes,
+  filterFavoriteRowsByTags,
   computeFavoriteHasMore,
   extractFavoriteDetailLinkUrl,
   extractFavoriteDetailSourceRef,
@@ -87,16 +88,28 @@ vi.mock("@/utils/i18n", () => {
 const now = new Date(2026, 11, 19, 10, 0, 0);
 
 describe("收藏列表", () => {
-  it("类型快捷入口不含全部和聊天记录", () => {
+  it("收藏类型按快捷入口和展开面板的展示顺序排列", () => {
     const tabs = buildFavoriteTypeTabs();
     expect(tabs.map((tab) => tab.key)).toEqual([
       "media",
       "file",
       "link",
-      "location",
+      "chat_record",
       "text",
+      "location",
     ]);
     expect(tabs[0].itemTypes).toEqual(["image", "video"]);
+    expect(tabs[3].itemTypes).toEqual(["chat_record"]);
+  });
+
+  it("多标签匹配任意所选标签，保留原顺序且不重复", () => {
+    const rows = parseFavoriteListData({ items: [
+      { id: "31", tags: ["工作", "周报"] },
+      { id: "30", tags: ["个人"] },
+      { id: "29", tags: ["周报"] },
+      { id: "28", tags: ["工作"] },
+    ] }, now).rows;
+    expect(filterFavoriteRowsByTags(rows, ["工作", "周报"]).map((row) => row.id)).toEqual(["31", "29", "28"]);
   });
 
   it("请求体只带非空筛选项并保留类型数组", () => {

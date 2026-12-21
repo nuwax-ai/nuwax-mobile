@@ -113,6 +113,7 @@ describe("收藏列表", () => {
     ]);
     expect(tabs[0].itemTypes).toEqual(["image", "video"]);
     expect(tabs[3].itemTypes).toEqual(["chat_record"]);
+    expect(tabs[4].itemTypes).toEqual(["text", "markdown"]);
   });
 
   it("多标签匹配任意所选标签，保留原顺序且不重复", () => {
@@ -613,7 +614,7 @@ describe("收藏列表", () => {
   it("编辑笔记只替换附件两侧的文字，保留原始附件引用", () => {
     const source = "前文\n![image](/api/f/photo)\n[录音.mp3](/api/f/voice)\n后文";
     const blocks = splitFavoriteNoteEditor(source);
-    expect(blocks.map((block) => block.kind)).toEqual(["text", "image", "text", "file", "text"]);
+    expect(blocks.map((block) => block.kind)).toEqual(["text", "image", "text", "audio", "text"]);
     expect(blocks.map((block) => block.text)).toEqual([
       "前文", "![image](/api/f/photo)", "", "[录音.mp3](/api/f/voice)", "后文",
     ]);
@@ -625,6 +626,9 @@ describe("收藏列表", () => {
     const note = "前言\n![video](/api/f/clip)\n![image](/api/f/cover)";
     expect(splitFavoriteNote(note).map((block) => block.kind)).toEqual(["text", "video", "image"]);
     const media = extractFavoriteNoteFirstMedia(note);
+    const withAudio = "![audio](/api/f/voice)\n[clip.mp4](/api/f/clip)";
+    expect(splitFavoriteNote(withAudio).map((block) => block.kind)).toEqual(["audio", "video"]);
+    expect(extractFavoriteNoteFirstMedia(withAudio).kind).toBe("video");
     expect(media.kind).toBe("video");
     expect(media.url).toBe("/api/f/clip");
 
@@ -663,14 +667,22 @@ describe("收藏列表", () => {
     expect(applyNoteMarks(" ", true, true, true, true)).toBe(" ");
   });
 
-  it("笔记创建/更新接口按 direct+text 提交，更新只传 id 与 text", async () => {
+  it("Markdown 收藏按笔记归类并可读取完整正文", () => {
+    const note = parseFavoriteListData({ items: [{ id: "72", itemType: "markdown", summary: "文字" }] }, now).rows[0];
+    applyFavoriteLocalMeta(note, null, "作者");
+    expect(note.isNote).toBe(true);
+    expect(note.metaIcon).toBe("note");
+    expect(extractFavoriteEditableText({ content: { text: "文字\n![audio](/api/f/a)" } })).toBe("文字\n![audio](/api/f/a)");
+  });
+
+  it("新建笔记按 direct+markdown 提交，更新只传 id 与 text", async () => {
     requestMock.mockReset();
     requestMock.mockResolvedValue({ code: "0000", data: { id: "99" } });
     await apiFavoriteAddNote('带"引号"\n第二行');
     expect(requestMock).toHaveBeenCalledWith({
       url: "/api/favorite/add",
       method: "POST",
-      data: '{"source":"direct","itemType":"text","text":"带\\"引号\\"\\n第二行"}',
+      data: '{"source":"direct","itemType":"markdown","text":"带\\"引号\\"\\n第二行"}',
       suppressErrorToast: true,
     });
     requestMock.mockClear();

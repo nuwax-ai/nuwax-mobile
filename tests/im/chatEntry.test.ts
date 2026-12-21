@@ -99,29 +99,47 @@ function entryLayout(platform: string, bottomTop: () => number | null, session: 
   return timeline;
 }
 
-it.each(['APP-ANDROID', 'APP-IOS', 'APP-HARMONY'])('follows delayed vote card loading only while the entry still targets the bottom on %s', platform => {
+it.each(['APP-ANDROID', 'APP-IOS', 'APP-HARMONY'])('follows asynchronous message height changes only while the entry still targets the bottom on %s', platform => {
   const timeline = entryLayout(platform, () => 698);
   timeline.listSettled.value = true;
   timeline.scrollAnchor.value = 'chat-bottom';
   timeline.scrollToBottom = vi.fn();
   timeline.scheduleChatWindowMeasure = vi.fn();
-  timeline.handleVoteCardLoaded();
-  timeline.handleVoteCardLoaded();
+  timeline.handleChatContentResize();
+  timeline.handleChatContentResize();
   expect(timeline.scrollToBottom).toHaveBeenCalledTimes(2);
   expect(timeline.scrollToBottom).toHaveBeenCalledWith(true);
   timeline.entryFollowLatest = false;
-  timeline.handleVoteCardLoaded();
+  timeline.handleChatContentResize();
   timeline.entryFollowLatest = true;
   timeline.scrollAnchor.value = 'msg-10';
-  timeline.handleVoteCardLoaded();
+  timeline.handleChatContentResize();
   timeline.scrollAnchor.value = 'chat-bottom';
   timeline.unreadLocating = true;
-  timeline.handleVoteCardLoaded();
+  timeline.handleChatContentResize();
   timeline.unreadLocating = false;
+  timeline.historyLock.value = true;
+  timeline.handleChatContentResize();
+  timeline.historyLock.value = false;
   timeline.view.session.isChatActive = () => false;
-  timeline.handleVoteCardLoaded();
+  timeline.handleChatContentResize();
   expect(timeline.scrollToBottom).toHaveBeenCalledTimes(2);
-  expect(timeline.scheduleChatWindowMeasure).toHaveBeenCalledTimes(6);
+  expect(timeline.scheduleChatWindowMeasure).toHaveBeenCalledTimes(7);
+});
+
+it('resumes following resized content after the user explicitly returns to the latest message', () => {
+  const timeline = entryLayout('APP-ANDROID', () => 698);
+  timeline.view.gestures = { pageTapSwallowed: () => false };
+  timeline.listSettled.value = true;
+  timeline.entryFollowLatest = false;
+  timeline.scrollToBottom = vi.fn();
+  timeline.scheduleChatWindowMeasure = vi.fn();
+  timeline.handleJumpLatest();
+  expect(timeline.entryFollowLatest).toBe(true);
+  expect(timeline.scrollToBottom).toHaveBeenCalledOnce();
+  timeline.scrollAnchor.value = 'chat-bottom';
+  timeline.handleChatContentResize();
+  expect(timeline.scrollToBottom).toHaveBeenLastCalledWith(true);
 });
 
 it.each([false, true])('small unread entry follows the bottom only if user did not touch: %s', async touched => {

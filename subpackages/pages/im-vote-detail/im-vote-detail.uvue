@@ -38,6 +38,20 @@
               <view v-if="!resultsHidden" class="vd-bar">
                 <view :class="opt.selected ? 'vd-bar__fill vd-bar__fill--on' : 'vd-bar__fill'" :style="{ width: opt.barWidth }" />
               </view>
+              <view v-if="!resultsHidden && opt.voters.length > 0" class="vd-voters">
+                <view v-for="voter in opt.voters" :key="voter.userId" class="vd-voter">
+                  <view class="vd-voter__avatar">
+                    <image
+                      v-if="voter.avatarUrl.length > 0 && voter.avatarFailed != true"
+                      class="vd-voter__img"
+                      :src="voter.avatarUrl"
+                      mode="aspectFill"
+                      @error="markVoterAvatarFailed(opt.no, voter.userId)"
+                    />
+                    <im-default-avatar v-else :name="voter.displayName" :size="20" />
+                  </view>
+                </view>
+              </view>
             </view>
           </view>
           <text v-if="resultsHidden" class="vd-subtitle">{{ t("Mobile.ImVote.resultsHidden") }}</text>
@@ -50,7 +64,19 @@
         <view class="vd-card vd-card--rows">
           <view class="vd-row">
             <text class="vd-row__label">{{ t("Mobile.ImVote.creatorLabel") }}</text>
-            <text class="vd-row__value">{{ creatorName }}</text>
+            <view class="vd-creator">
+              <view class="vd-creator__avatar">
+                <image
+                  v-if="creatorAvatarUrl.length > 0 && creatorAvatarFailed != true"
+                  class="vd-creator__img"
+                  :src="creatorAvatarUrl"
+                  mode="aspectFill"
+                  @error="handleCreatorAvatarError"
+                />
+                <im-default-avatar v-else :name="creatorName" :size="24" />
+              </view>
+              <text class="vd-row__value vd-creator__name text-ellipsis" :lines="1">{{ creatorName }}</text>
+            </view>
           </view>
           <view class="vd-divider vd-divider--inset" />
           <view class="vd-row" hover-class="vd-row--active" @click="sendToChat">
@@ -110,22 +136,22 @@
 <script setup lang="uts">
   import { computed, onUnmounted, ref, type ComponentPublicInstance } from "vue";
   import { onLoad } from "@dcloudio/uni-app";
-  import { apiImConvMembersAll } from "@/servers/im";
   import {
     apiImVoteClose, apiImVoteDelete, apiImVoteDetail, apiImVoteSubmit,
     buildImVoteIdBody, buildImVoteSubmitBody, validateImVoteId,
   } from "@/servers/imVote/imVote";
   import SpinLoading from "@/subpackages/components/spin-loading/spin-loading.uvue";
   import CustomNavBar from "@/components/custom-nav-bar/custom-nav-bar.uvue";
+  import ImDefaultAvatar from "@/components/im-default-avatar/im-default-avatar.uvue";
   import { apiResCode, apiResData, apiResMessage } from "@/utils/apiResponse";
   import { SUCCESS_CODE } from "@/constants/codes.constants";
-  import { getCachedConvMembers, setCachedConvMembers } from "@/utils/im/convMembersCache";
   import { imFormatId } from "@/utils/im/imProtocol";
+  import { imAvatarDisplayUrl, resolveImAvatarDisplay } from "@/utils/imAvatarDisplay";
   import { ensureMyUserIdReady, resolveMyUserId } from "@/utils/im/currentUserId";
   import {
-    imVoteAnonymityLabel, imVoteFormatPercent, imVoteJoin, imVoteModeLabel,
+    imVoteAnonymityLabel, imVoteCreatorName, imVoteFormatPercent, imVoteJoin, imVoteModeLabel,
     imVoteNumber, imVoteNumberArray, imVoteObjectArray, imVoteParseTime,
-    imVoteRelativeTime, imVoteText,
+    imVoteRelativeTime, imVoteText, imVoteUserViews, ImVoteUserView,
   } from "@/utils/im/imVoteDisplay";
   import { imVoteApplyPendingVote } from "@/utils/im/imVoteTally";
   import { imVoteResultsHidden } from "@/utils/im/imVoteCard";
@@ -151,6 +177,8 @@
     percentText: string = "";
     barWidth: string = "0%";
     selected: boolean = false;
+    /** 实名投票该选项的投票人明细（匿名/隐藏结果为 null，保持空数组）。 */
+    voters: ImVoteUserView[] = [];
   }
 
   // ===== 页面入参 =====
@@ -172,6 +200,9 @@
   const footnoteText = ref("");
   const creatorName = ref("");
   const creatorId = ref("");
+  const creatorAvatarRaw = ref("");
+  const creatorAvatarUrl = ref("");
+  const creatorAvatarFailed = ref(false);
   const closing = ref(false);
   const myUserId = ref("");
   const hasVoted = ref(false);
@@ -224,43 +255,73 @@
   /** 仅在发起人且投票进行中时展示底部「结束投票」按钮。 */
   const canEndVote = computed((): boolean => isCreator.value && statusActive.value);
 
-  function memberNameFrom(records: UTSJSONObject[] | null, userId: string): string {
-    if (records == null) return "";
-    for (let i = 0; i < records.length; i++) {
-      const record = records[i];
-      if (imFormatId(record["userId"]) != userId) continue;
-      const nick = imVoteText(record, "nickName");
-      if (nick.length > 0) return nick;
-      const name = imVoteText(record, "name");
-      if (name.length > 0) return name;
-    }
-    return "";
+  function handleCreatorAvatarError(): void {
+    creatorAvatarFailed.value = true;
   }
 
-  /** 本页当前已解析过的发起人标识（group|uid），防止改票后刷新详情重复拉群成员。 */
-  let creatorResolvedKey = "";
-
-  /** 发起人昵称：优先成员缓存，未命中再拉群成员并回写缓存；仍无则回落「用户{id}」。 */
-  async function resolveCreatorName(group: string, uid: string): Promise<void> {
-    const key = group + "|" + uid;
-    if (creatorResolvedKey == key) return;
-    creatorResolvedKey = key;
-    creatorName.value = translateFn("Mobile.ImVote.userFallback", objectI18nParams({ id: uid }), "");
-    if (uid.length == 0) return;
-    const cached = getCachedConvMembers(group);
-    const cachedName = memberNameFrom(cached, uid);
-    if (cachedName.length > 0) {
-      creatorName.value = cachedName;
-      return;
-    }
-    if (group.length == 0) return;
+  /** 解析发起人头像展示地址（H5/鸿蒙受保护地址需异步换链）；失败时保留字母兜底。 */
+  async function resolveCreatorAvatar(raw: string): Promise<void> {
+    creatorAvatarRaw.value = raw;
+    creatorAvatarUrl.value = imAvatarDisplayUrl(raw, 48);
+    creatorAvatarFailed.value = false;
+    if (raw.length == 0 || creatorAvatarUrl.value.length > 0) return;
     try {
-      const records = await apiImConvMembersAll(group);
-      if (records != null) setCachedConvMembers(group, records);
-      const name = memberNameFrom(records, uid);
-      if (name.length > 0) creatorName.value = name;
+      const resolved = await resolveImAvatarDisplay(raw, 48);
+      if (!pageAlive || creatorAvatarRaw.value != raw) return;
+      if (resolved != raw) {
+        creatorAvatarUrl.value = resolved;
+        creatorAvatarFailed.value = false;
+      }
     } catch (_error) {
-      // 昵称解析失败保持占位文案，不阻断详情展示
+      // 头像解析失败不阻断详情展示
+    }
+  }
+
+  function markVoterAvatarFailed(no: number, userId: string): void {
+    const list = options.value;
+    for (let i = 0; i < list.length; i++) {
+      if (list[i].no != no) continue;
+      const voters = list[i].voters;
+      for (let j = 0; j < voters.length; j++) {
+        if (voters[j].userId == userId) {
+          voters[j].avatarFailed = true;
+          options.value = list.slice();
+          return;
+        }
+      }
+    }
+  }
+
+  /** 匿名投票、结果隐藏时不解析/展示投票人明细；实名可见时异步解析投票人头像。 */
+  function resolveVoterAvatars(): void {
+    const list = options.value;
+    for (let i = 0; i < list.length; i++) {
+      list[i].voters = list[i].voters.slice();
+    }
+    options.value = list.slice();
+    for (let i = 0; i < list.length; i++) {
+      const voters = list[i].voters;
+      for (let j = 0; j < voters.length; j++) {
+        const voter = voters[j];
+        const raw = voter.avatarRaw;
+        if (raw.length == 0 || voter.avatarUrl.length > 0) continue;
+        resolveImAvatarDisplay(raw, 40).then((resolved: string) => {
+          if (!pageAlive || resolved == raw) return;
+          const live = options.value;
+          for (let x = 0; x < live.length; x++) {
+            const rowVoters = live[x].voters;
+            for (let y = 0; y < rowVoters.length; y++) {
+              if (rowVoters[y].userId == voter.userId && rowVoters[y].avatarRaw == raw) {
+                rowVoters[y].avatarUrl = resolved;
+                rowVoters[y].avatarFailed = false;
+              }
+            }
+          }
+          options.value = live.slice();
+        }).catch((_error: any | null): void => {
+          // 头像解析失败保留字母兜底
+        });
+      }
     }
   }
 
@@ -342,7 +403,15 @@
     if (convId.value.length == 0) convId.value = group;
     const uid = imFormatId(data["creatorId"]);
     creatorId.value = uid;
-    if (uid.length > 0) resolveCreatorName(group, uid);
+    const dtoCreatorName = imVoteCreatorName(data);
+    if (dtoCreatorName.length > 0) {
+      creatorName.value = dtoCreatorName;
+    } else if (uid.length > 0) {
+      creatorName.value = translateFn("Mobile.ImVote.userFallback", objectI18nParams({ id: uid }), "");
+    } else {
+      creatorName.value = "";
+    }
+    resolveCreatorAvatar(imVoteText(data, "creatorAvatar"));
 
     // 副标题：单选/多选 · 实名/匿名 · 截止时间
     const subParts: string[] = [];
@@ -375,6 +444,13 @@
       opt.percent = imVoteNumber(row, "percent");
       opt.selected = selectedNos.value.indexOf(opt.no) >= 0;
       opt.countText = translateFn("Mobile.ImVote.voteCount", objectI18nParams({ count: opt.count }), "");
+      if (!resultsHidden.value && !anonymous) {
+        const voters = imVoteUserViews(row, "voters");
+        for (let j = 0; j < voters.length; j++) {
+          voters[j].avatarUrl = imAvatarDisplayUrl(voters[j].avatarRaw, 40);
+        }
+        opt.voters = voters;
+      }
       totalCount += opt.count;
       list.push(opt);
     }
@@ -389,6 +465,7 @@
     }
     options.value = list;
     totalVotes.value = totalCount;
+    resolveVoterAvatars();
 
     // 底部说明：参与人数 + 我投的是「…」
     updateFootnote();
@@ -860,6 +937,63 @@
     background-color: $nuwax-selection-color;
   }
 
+  .vd-voters {
+    margin-top: 8px;
+    margin-left: 32px;
+    flex-direction: row;
+    flex-wrap: wrap;
+    align-items: center;
+  }
+
+  .vd-voter {
+    flex-direction: row;
+    align-items: center;
+    margin-right: 6px;
+    margin-bottom: 4px;
+  }
+
+  .vd-voter__avatar {
+    width: 20px;
+    height: 20px;
+    border-radius: 10px;
+    overflow: hidden;
+    flex-shrink: 0;
+  }
+
+  .vd-voter__img {
+    width: 20px;
+    height: 20px;
+  }
+
+  .vd-creator {
+    flex: 1;
+    min-width: 0;
+    margin-left: 12px;
+    flex-direction: row;
+    align-items: center;
+    justify-content: flex-end;
+  }
+
+  .vd-creator__name {
+    flex: 1;
+    min-width: 0;
+    text-align: right;
+  }
+
+  .vd-creator__avatar {
+    width: 24px;
+    height: 24px;
+    border-radius: 12px;
+    overflow: hidden;
+    margin-right: 6px;
+    flex-shrink: 0;
+  }
+
+  .vd-creator__img {
+    width: 24px;
+    height: 24px;
+  }
+
   .vd-divider {
     margin-top: 6px;
     height: 1px;
@@ -889,6 +1023,7 @@
   }
 
   .vd-row__label {
+    flex-shrink: 0;
     font-size: 14px;
     line-height: 20px;
     font-weight: 500;

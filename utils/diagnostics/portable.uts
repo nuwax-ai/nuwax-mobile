@@ -1,3 +1,6 @@
+// #ifdef APP-HARMONY
+import { readDiagnosticChatMemory } from "@/uni_modules/nuwax-diagnostic-logs";
+// #endif
 import { startDiagnosticCrashObserver, stopDiagnosticCrashObserver } from "@/uni_modules/nuwax-diagnostic-logs";
 import {
   diagnosticFileInfo, readDiagnosticDirectory, readDiagnosticText,
@@ -313,6 +316,10 @@ export function portableDiagnosticLogsReady(): boolean {
 }
 
 export function setPortableDiagnosticLogsEnabled(active: boolean): Promise<boolean> {
+  // #ifdef APP-HARMONY
+  stopChatMemory();
+  chatMemoryBackground = false;
+  // #endif
   generation += 1;
   pendingCrashes.splice(0, pendingCrashes.length);
   const owner = generation;
@@ -342,8 +349,61 @@ export function canRecordPortableDiagnosticLogs(): boolean {
   return enabled;
 }
 
+// #ifdef APP-HARMONY
+// 只保留进程级标量，定时器不捕获页面。最后一次活动后再观察一分钟的回落。
+let chatMemoryTimer = 0;
+let chatMemoryRevision = 0;
+let chatMemoryLastActivity = 0;
+let chatMemoryBackground = false;
+
+function stopChatMemory(): void {
+  chatMemoryRevision++;
+  if (chatMemoryTimer != 0) clearTimeout(chatMemoryTimer);
+  chatMemoryTimer = 0;
+  chatMemoryLastActivity = 0;
+}
+
+async function sampleChatMemory(owner: number): Promise<void> {
+  if (!enabled || owner != chatMemoryRevision || chatMemoryBackground) return;
+  const now = Date.now();
+  const idle = Math.max(0, now - chatMemoryLastActivity);
+  try {
+    const fields = await readDiagnosticChatMemory();
+    if (enabled && owner == chatMemoryRevision && fields.length > 0 && /^[a-z0-9_= ]{1,180}$/.test(fields)) {
+      recordPortableDiagnosticEvent("custom.perf.chat_memory", 0, "", now, "", `idle_ms=${idle} ${fields}`);
+    }
+  } catch (_error) {}
+  if (owner != chatMemoryRevision || !enabled) return;
+  if (now - chatMemoryLastActivity >= 60000) {
+    chatMemoryLastActivity = 0;
+    return;
+  }
+  chatMemoryTimer = setTimeout((): void => {
+    chatMemoryTimer = 0;
+    void sampleChatMemory(owner);
+  }, 5000);
+}
+
+function observeChatActivity(name: string): void {
+  if (name == "app_background") {
+    chatMemoryBackground = true;
+    stopChatMemory();
+  } else if (name == "app_foreground") {
+    chatMemoryBackground = false;
+  } else if (!chatMemoryBackground && (name == "custom.perf.chat_lifecycle" ||
+      name == "custom.perf.chat_window" || name == "custom.im.vote_card")) {
+    const start = chatMemoryLastActivity == 0;
+    chatMemoryLastActivity = Date.now();
+    if (start) void sampleChatMemory(chatMemoryRevision);
+  }
+}
+// #endif
+
 export function recordPortableDiagnosticEvent(name: string, status: number, route: string, time: number, errorSummary: string, measurements: string): void {
   if (!enabled || !/^[A-Za-z][A-Za-z0-9_.-]{0,95}$/.test(name)) return;
+  // #ifdef APP-HARMONY
+  observeChatActivity(name);
+  // #endif
   const day = localDay(new Date(time));
   const page = /^\/?(?:pages|subpackages)\/[A-Za-z0-9_/-]{1,160}$/.test(route) ? ` route=${route}` : "";
   const code = status != 0 ? ` status=${status}` : "";

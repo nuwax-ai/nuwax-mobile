@@ -523,3 +523,20 @@ it("keeps visible rows complete throughout deep history pagination", () => {
   expect(visible.every((entry: { message: ImMsgRow }) => timeline.isChatRowDetailed(entry.message.msgId))).toBe(true);
   expect(timeline.messages.value).toHaveLength(500);
 });
+
+it("retries a failed first page once when reconnect precedes the failure callback", async () => {
+  const f = fixture(null);
+  f.history.mockImplementation(async () => {
+    f.timeline.handleRetry(true);
+    throw new Error("network");
+  });
+  await f.initHistory();
+  expect(f.history).toHaveBeenCalledTimes(2);
+  expect(f.timeline.loadFailed.value).toBe(true);
+  expect(f.timeline.loading.value).toBe(false);
+  f.history.mockResolvedValue(undefined);
+  f.timeline.handleRetry();
+  await Promise.resolve();
+  expect(f.history).toHaveBeenCalledTimes(3);
+  expect(f.timeline.loadFailed.value).toBe(false);
+});

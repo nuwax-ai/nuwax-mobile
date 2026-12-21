@@ -44,12 +44,49 @@ let misses = 0;
 let writes = 0;
 let bytesWritten = 0;
 let reportTimer = 0;
+let videoIndexTimer = 0;
+let dirtyVideoBlocks = 0;
+let videoIndexCommits = 0;
+let videoIndexMaxMs = 0;
+let videoIndexFailures = 0;
+
+// 新视频块可重新拉取。内存索引立即可读，最多积攒 8 块或 8 秒。
+// 异常退出后，双槽校验会清理尚未入索引的自有临时缓存。
+function resetVideoBatch(): void {
+  if (videoIndexTimer != 0) clearTimeout(videoIndexTimer);
+  videoIndexTimer = 0;
+  dirtyVideoBlocks = 0;
+}
+
+export function flushVideoBlockIndex(): void {
+  if (dirtyVideoBlocks == 0) return;
+  if (!saveIndex()) {
+    resetVideoBatch();
+    indexAvailable = false;
+    videoIndexFailures++;
+  }
+  scheduleReport();
+}
+
+function queueVideoBlockIndex(): void {
+  dirtyVideoBlocks++;
+  if (dirtyVideoBlocks >= 8) {
+    flushVideoBlockIndex();
+  } else if (videoIndexTimer == 0) {
+    videoIndexTimer = setTimeout((): void => {
+      videoIndexTimer = 0;
+      flushVideoBlockIndex();
+    }, 8000);
+  }
+}
 
 function scheduleReport(): void {
   if (reportTimer != 0) return;
   reportTimer = setTimeout((): void => {
     reportTimer = 0;
-    recordDiagnosticMeasurements("local_media_cache", "", `hits=${hits} misses=${misses} writes=${writes} bytes=${bytesWritten}`);
+    recordDiagnosticMeasurements("local_media_cache", "", `hits=${hits} misses=${misses} writes=${writes} bytes=${bytesWritten}` +
+      ` video_commits=${videoIndexCommits} index_max_ms=${videoIndexMaxMs} index_failures=${videoIndexFailures}`);
+    videoIndexCommits = 0; videoIndexMaxMs = 0; videoIndexFailures = 0;
     hits = 0; misses = 0; writes = 0; bytesWritten = 0;
   }, 5000);
 }
@@ -269,6 +306,7 @@ function saveIndex(refreshAvatars: boolean = false, includePendingAvatars: boole
   if (!indexAvailable || !indexWritable || indexGeneration >= 9007199254740990) return false;
   try {
     ensureDirectory();
+    const startedAt = Date.now();
     const target = activeSlot == SLOT_A ? SLOT_B : SLOT_A;
     const generation = indexGeneration + 1;
     // UTS class instances can stringify as empty objects on Android. Persist
@@ -294,6 +332,12 @@ function saveIndex(refreshAvatars: boolean = false, includePendingAvatars: boole
     if (`${readback}` != data || readSlot(target) == null) { indexWritable = false; return false; }
     activeSlot = target;
     indexGeneration = generation;
+    // 头像、失效或清理等其他成功提交也已包含本批视频块。
+    if (dirtyVideoBlocks > 0) {
+      videoIndexCommits++;
+      videoIndexMaxMs = Math.max(videoIndexMaxMs, Date.now() - startedAt);
+      resetVideoBatch();
+    }
     // #ifdef APP-ANDROID || APP-IOS
     if (refreshAvatars) {
       const scope = accountScope();
@@ -921,7 +965,10 @@ export async function resolveLocalMediaFile(url: string, kind: string, conversat
         if (entry != null && index.entries.includes(entry) && entry.key.length == 0) entry.key = key;
       }
     });
-    else committed = saveIndex(entry != null);
+    else if (kind == "video" && entry == null && variant.startsWith("video-block-v1-")) {
+      queueVideoBlockIndex();
+      committed = indexAvailable;
+    } else committed = saveIndex(entry != null);
     if (kind == "avatar") pendingAvatarPaths.delete(path);
     if (!committed) {
       const position = index.entries.indexOf(next);

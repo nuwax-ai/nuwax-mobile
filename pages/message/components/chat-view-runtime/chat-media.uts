@@ -26,7 +26,7 @@ import { finishAndroidVideoProgress } from "@/utils/chatVideoControl.uts";
 // #ifdef APP-ANDROID
 import { hasCompleteVideoBlocks } from "@/utils/im/localMediaCache";
 // #endif
-import { invalidateLocalMediaFile, lookupLocalMediaFile, peekLocalChatImage, peekLocalVideoAspect, rememberLocalVideoMetadata } from "@/utils/im/localMediaCache";
+import { flushVideoBlockIndex, invalidateLocalMediaFile, lookupLocalMediaFile, peekLocalChatImage, peekLocalVideoAspect, rememberLocalVideoMetadata } from "@/utils/im/localMediaCache";
 import { localMediaResourceKey } from "@/utils/im/localMediaIndex";
 import { getImSessionStamp } from "@/utils/im/imSessionScope";
 import { defaultAvatarInitial, defaultAvatarTone } from "@/utils/im/defaultAvatar.uts";
@@ -491,6 +491,7 @@ export class ChatMedia {
   /** 暂停所有已挂载视频（页面隐藏 / 播语音互斥；不清 src——回来仍停在该帧）。 */
   pauseChatVideos(): void {
     // #ifdef APP
+    if (this.videoServer != null) flushVideoBlockIndex();
     this.cancelVideoStartTimer();
     // #endif
     this.videoStartId.value = "";
@@ -903,7 +904,10 @@ export class ChatMedia {
     this.temporaryVideoCovers.forEach((path: string): void => { deleteVideoCover(path); });
     this.temporaryVideoCovers.clear();
     this.videoFrameAspects.clear();
-    if (this.videoServer != null) this.videoServer!.close();
+    if (this.videoServer != null) {
+      this.traceVideo("release");
+      this.videoServer!.close();
+    }
     this.videoServer = null;
     // #endif
     this.chatVideoUrls.forEach((url) => {
@@ -1856,6 +1860,13 @@ export class ChatMedia {
   // ===== 视频消息模板事件处理器（预载状态与函数见本页前段「视频预载」块） =====
   // 按 msgId 寻址各自 <video>（每行常驻实例）；置于语音块之后：点按互斥需 stopChatAudio。
 
+  private traceVideo(stage: string): void {
+    // #ifdef APP
+    recordDiagnosticMeasurements("chat_video", "/pages/message/chat",
+      `stage=${stage} list_instance=${this.view.timeline.historyDiagnostics.listInstance} preparing=${this.preparingVideoRows.size}`);
+    // #endif
+  }
+
   /** 播放状态回写（video @play/@pause）：轻触切播放/暂停的方向依据，同时驱动
    *  自绘控制条的 ▶/❚❚（状态在 utils/chatVideoControl.uts，跨页/跨行共用一份）。 */
   handleVideoPlaying(msgId: string): void {
@@ -1879,11 +1890,20 @@ export class ChatMedia {
     }
     // #endif
     if (this.videoStartId.value == msgId) this.videoStartId.value = "";
+    this.traceVideo("play");
     this.view.timeline.setChatVideoPinned(msgId, true);
     setChatVideoPlaying(this.chatVideoKeyOf(msgId), true);
   }
 
   handleVideoPaused(msgId: string): void {
+    this.traceVideo("pause");
+    this.settlePausedVideo(msgId);
+  }
+
+  private settlePausedVideo(msgId: string): void {
+    // #ifdef APP
+    if (this.videoServer != null) flushVideoBlockIndex();
+    // #endif
     this.view.timeline.setChatVideoPinned(msgId, false);
     setChatVideoPlaying(this.chatVideoKeyOf(msgId), false);
     // 暂停只改变播放态。不要清除取帧记录，否则连续暂停会反复入队。
@@ -1915,10 +1935,11 @@ export class ChatMedia {
 
   /** 保持当前全屏/行内状态。结束时回跳会使仍有播放意图的原生节点自动重播。 */
   handleVideoEnded(msgId: string): void {
+    this.traceVideo("ended");
     this.cancelChatVideoFullscreenSettle();
     if (this.videoStartId.value == msgId) this.videoStartId.value = "";
     this.getChatVideoElement(msgId)?.pause();
-    this.handleVideoPaused(msgId);
+    this.settlePausedVideo(msgId);
     // #ifdef APP-ANDROID
     finishAndroidVideoProgress(this.chatVideoKeyOf(msgId));
     // #endif
@@ -1929,6 +1950,7 @@ export class ChatMedia {
     console.error(`[ChatVideo] 播放器报错 msgId=${msgId}`);
     const row = this.videoRow(msgId);
     if (row == null || row.videoPlayUrl.length == 0) return;
+    this.traceVideo("error");
     let retry = isAuthProtectedFileUrl(row.videoUrl);
     // #ifdef APP
     if (this.videoStartId.value == msgId) this.cancelVideoStartTimer();
@@ -1942,7 +1964,7 @@ export class ChatMedia {
       if (this.videoStartId.value.length == 0 && isChatVideoPlaying(this.chatVideoKeyOf(msgId))) {
         this.videoStartId.value = msgId;
       }
-      this.handleVideoPaused(msgId);
+      this.settlePausedVideo(msgId);
       this.chatVideoResolved.delete(row.videoUrl);
       row.videoPlayUrl = "";
       // #ifdef APP-ANDROID
@@ -1952,7 +1974,7 @@ export class ChatMedia {
       return;
     }
     if (this.videoStartId.value == msgId) this.videoStartId.value = "";
-    this.handleVideoPaused(msgId);
+    this.settlePausedVideo(msgId);
     row.videoPlayUrl = "";
     this.chatVideoResolved.delete(row.videoUrl);
     this.scheduleChatMediaRefresh();

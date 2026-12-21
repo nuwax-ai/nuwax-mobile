@@ -1,12 +1,12 @@
 <template>
-  <view class="note-page">
+  <view class="note-page" :style="notePageStyle">
     <custom-nav-bar
-      :title="t(editing ? 'Mobile.Favorite.editBody' : 'Mobile.Favorite.noteTitle')"
+      :title="t('Mobile.Favorite.noteTitle')"
       className="border-b"
       hasSafetyZone
       :show-back="true"
-      :intercept-back="editing"
-      @back="goBackFromEdit"
+      intercept-back
+      @back="leaveNote"
     >
       <template #right>
         <view class="note-nav-actions">
@@ -24,23 +24,28 @@
           >
             <text class="note-nav-glyph">↷</text>
           </view>
-          <view v-if="editing && !editorLoading && !editorFailed" class="note-edit-save" @click="finishEdit">
-            <text class="note-edit-save-text">{{ t(editSaving ? 'Mobile.Common.saving' : 'Mobile.Common.done') }}</text>
-          </view>
         </view>
       </template>
     </custom-nav-bar>
 
-    <view v-if="editorLoading || editorFailed" class="note-edit-state" @click="retryEditLoad">
+    <scroll-view v-if="editorFailed && summaryAttachments.length > 0" class="note-editor-scroll" direction="vertical">
+      <view class="note-content-padded">
+        <favorite-note-content :text="summaryAttachments" />
+      </view>
+      <view class="note-edit-state" @click="retryEditLoad">
+        <text>{{ t('Mobile.Favorite.loadFailed') }}</text>
+      </view>
+    </scroll-view>
+    <view v-else-if="editorLoading || editorFailed" class="note-edit-state" @click="retryEditLoad">
       <text>{{ t(editorLoading ? 'Mobile.Common.loading' : 'Mobile.Favorite.loadFailed') }}</text>
     </view>
     <template v-else>
-    <view v-if="editorBlocks.length == 1" class="note-editor-wrap">
+    <view v-if="editorBlocks.length == 1 && summaryAttachments.length == 0" class="note-editor-wrap">
       <textarea
         id="favorite-note-editor"
-        class="note-editor"
+        class="note-editor note-editor--full"
         v-model="noteText"
-        :placeholder="t(editing ? 'Mobile.Favorite.editBody' : 'Mobile.Favorite.notePlaceholder')"
+        :placeholder="noteText.length == 0 ? t('Mobile.Favorite.notePlaceholder') : ''"
         placeholder-style="color:#b0aebc;font-size:16px;line-height:24px;"
         :maxlength="100000"
         :disabled="editSaving"
@@ -53,13 +58,13 @@
       />
     </view>
 
-    <scroll-view v-else class="note-editor-wrap" direction="vertical" :show-scrollbar="false">
+    <scroll-view v-else id="favorite-note-scroll" class="note-editor-scroll" direction="vertical" :show-scrollbar="false" :scroll-top="noteScrollTop" @scroll="onNoteScroll">
       <view v-for="(block, index) in editorBlocks" :key="index">
         <textarea
           v-if="block.kind == 'text'"
+          :id="'note-section-' + index"
           class="note-editor note-editor--section"
           :value="block.text"
-          :placeholder="index == editorBlocks.length - 1 ? t('Mobile.Favorite.notePlaceholder') : ''"
           :maxlength="100000"
           :disabled="editSaving"
           :auto-height="true"
@@ -68,17 +73,20 @@
           :adjust-position="false"
           :hold-keyboard="true"
           @input="onNoteSectionInput(block, $event)"
-          @focus="onEditorFocus"
+          @focus="onSectionFocus(index)"
           @blur="onEditorBlur"
         />
         <view v-else class="note-editor-attachment" @longpress="removeEditorAttachment(block)">
           <favorite-note-content :text="block.text" />
         </view>
       </view>
+      <view v-if="summaryAttachments.length > 0" class="note-content-padded">
+        <favorite-note-content :text="summaryAttachments" />
+      </view>
     </scroll-view>
 
     <!-- 底部格式工具栏：复用聊天页点击 Aa 后的格式横条（B/I/S/U + 有序/无序列表），右侧加号打开内容面板 -->
-    <view v-if="addPanelVisible != true" class="note-fontbar" :style="bottomBarStyle">
+    <view class="note-fontbar" :style="addPanelVisible ? '' : bottomBarStyle">
       <view
         class="note-fontbar__btn"
         :class="markBold ? 'note-fontbar__btn--on' : ''"
@@ -155,15 +163,14 @@
       </view>
       <view
         class="note-fontbar__btn"
-        hover-class="note-fontbar__btn--active"
-        @click="openAddPanel"
+        @click="toggleAddPanel"
       >
         <svg-icon name="icon-a-Pluscircle" size="24" unit="px" color="#8a8896" />
       </view>
     </view>
 
     <!-- 加号底部面板：照片（相册）与拍摄可用，其余入口后续开发 -->
-    <view v-else class="note-plus-panel" :style="bottomBarStyle">
+    <view v-if="addPanelVisible" class="note-plus-panel" :style="bottomBarStyle">
       <view class="note-plus-grid">
         <view
           v-for="tile in plusTiles"
@@ -227,7 +234,7 @@
 </template>
 
 <script setup lang="uts">
-  import { computed, onUnmounted, ref, watch } from "vue";
+  import { computed, getCurrentInstance, onUnmounted, ref, watch, type ComponentPublicInstance } from "vue";
   import { onBackPress, onHide, onLoad, onUnload } from "@dcloudio/uni-app";
   import FavoriteNoteContent from "./components/favorite-note-content.uvue";
   import CustomNavBar from "@/components/custom-nav-bar/custom-nav-bar.uvue";
@@ -257,6 +264,7 @@
     applyNoteMarks,
     extractFavoriteNoteFirstMedia,
     favoriteMediaLabelKey,
+    favoriteNoteSummaryAttachments,
     favoriteRowNoteLine,
     FavoriteNoteBlock,
     splitFavoriteNoteEditor,
@@ -265,6 +273,7 @@
   } from "@/utils/favoriteNote.uts";
 
   const t = (key: string): string => translateFn(key, emptyI18nParams(), "");
+  const pageInstance = getCurrentInstance();
 
   class NotePlusTile {
     key: string = "";
@@ -284,7 +293,6 @@
     const list = [] as NotePlusTile[];
     list.push(makeTile("photo", "Mobile.Chat.album", "icon-Image"));
     list.push(makeTile("shoot", "Mobile.Favorite.noteShoot", "icon-Camera"));
-    list.push(makeTile("location", "Mobile.Favorite.noteLocation", "icon-msg-pin"));
     list.push(makeTile("voice", "Mobile.Favorite.noteVoiceInput", "icon-Mic"));
     list.push(makeTile("favorite", "Mobile.Favorite.noteFavorite", "icon-Star"));
     list.push(makeTile("file", "Mobile.Favorite.noteFile", "icon-Folder"));
@@ -294,6 +302,7 @@
 
   const editSaving = ref<boolean>(false);
   const noteText = ref<string>("");
+  const summaryAttachments = ref<string>("");
   const editorBlocks = computed((): FavoriteNoteBlock[] => splitFavoriteNoteEditor(noteText.value));
 
   function onNoteSectionInput(block: FavoriteNoteBlock, event: Any): void {
@@ -318,7 +327,6 @@
     const end = current.charAt(block.end) == "\n" ? block.end + 1 : block.end;
     noteText.value = current.substring(0, block.start) + current.substring(end);
   }
-  const editing = ref<boolean>(false);
   const editorLoading = ref<boolean>(false);
   const editorFailed = ref<boolean>(false);
   const favoriteId = ref<string>("");
@@ -331,6 +339,8 @@
   const canUndo = ref<boolean>(false);
   const canRedo = ref<boolean>(false);
   const voiceInputVisible = ref<boolean>(false);
+  const keyboardHeight = ref<number>(0);
+  const pageLift = ref<number>(0);
   const recordingVisible = ref<boolean>(false);
   const recordingUploading = ref<boolean>(false);
   const recordingSeconds = ref<number>(0);
@@ -352,7 +362,7 @@
   const noteVideoPosters = new Map<string, string>();
 
   let saveTimer = 0;
-  let saving = false;
+  let saveTask: Promise<boolean> | null = null;
   let pendingSave = false;
   let lastSavedText = "";
   let alive = true;
@@ -367,7 +377,11 @@
       safeBottom = 0;
     }
     // #endif
-    return `padding-bottom: ${8 + safeBottom}px;`;
+    return `padding-bottom: ${8 + (keyboardHeight.value > 0 ? 0 : safeBottom)}px;`;
+  });
+
+  const notePageStyle = computed((): string => {
+    return `padding-bottom: ${pageLift.value}px;`;
   });
 
   function readText(obj: UTSJSONObject, key: string): string {
@@ -407,12 +421,12 @@
     uni.showToast({ title: t("Mobile.Favorite.noteSaveFailed"), icon: "none" });
   }
 
-  async function syncNoteCoverMeta(id: string): Promise<void> {
+  async function syncNoteCoverMeta(id: string, savedText: string): Promise<void> {
     if (id.length == 0) {
       return;
     }
     const existing = getFavoriteSourceMeta(id);
-    const media = extractFavoriteNoteFirstMedia(noteText.value);
+    const media = extractFavoriteNoteFirstMedia(savedText);
     let cover = "";
     let isVideo = false;
     let sourceUrl = "";
@@ -448,7 +462,12 @@
       const data = apiResData<any>(res);
       const text = extractFavoriteEditableText(data);
       const type = data != null ? readText(data as UTSJSONObject, "itemType") : "";
-      if (apiResCode(res) != SUCCESS_CODE || (type != "text" && type != "markdown") || text == null) {
+      if (apiResCode(res) != SUCCESS_CODE || data == null || (type != "text" && type != "markdown")) {
+        editorFailed.value = true;
+        return;
+      }
+      summaryAttachments.value = favoriteNoteSummaryAttachments(readText(data as UTSJSONObject, "summary"), text ?? "");
+      if (text == null) {
         editorFailed.value = true;
         return;
       }
@@ -467,42 +486,8 @@
     if (editorFailed.value && !editorLoading.value) loadForEdit();
   }
 
-  async function finishEdit(): Promise<void> {
-    if (editSaving.value || editorLoading.value || editorFailed.value) return;
-    const text = applyNoteMarks(noteText.value, markBold.value, markItalic.value, markStrike.value, markUnderline.value);
-    if (text == lastSavedText) {
-      uni.navigateBack();
-      return;
-    }
-    if (text.trim().length == 0 || text.length > 100000) {
-      uni.showToast({ title: t("Mobile.Favorite.invalidBody"), icon: "none" });
-      return;
-    }
-    editSaving.value = true;
-    try {
-      const res = await apiFavoriteUpdateNote(favoriteId.value, text);
-      if (!alive) return;
-      if (apiResCode(res) == SUCCESS_CODE) {
-        editSaving.value = false;
-        uni.navigateBack();
-      } else {
-        toastSaveFailed();
-      }
-    } catch (_error) {
-      if (alive) toastSaveFailed();
-    } finally {
-      editSaving.value = false;
-    }
-  }
-
-  async function saveNoteNow(): Promise<void> {
-    if (saving) {
-      pendingSave = true;
-      return;
-    }
-    if (noteText.value.trim().length == 0) {
-      return;
-    }
+  async function saveCurrentNote(): Promise<boolean> {
+    if (editorLoading.value || editorFailed.value || noteText.value.trim().length == 0) return true;
     const payloadText = applyNoteMarks(
       noteText.value,
       markBold.value,
@@ -510,76 +495,325 @@
       markStrike.value,
       markUnderline.value,
     );
-    if (favoriteId.value.length > 0 && payloadText == lastSavedText) {
-      return;
+    if (payloadText == lastSavedText) return true;
+    if (payloadText.length > 100000) {
+      uni.showToast({ title: t("Mobile.Favorite.invalidBody"), icon: "none" });
+      return false;
     }
-    saving = true;
     try {
       if (favoriteId.value.length == 0) {
         const res = await apiFavoriteAddNote(payloadText);
-        if (apiResCode(res) == SUCCESS_CODE) {
-          const id = extractFavoriteId(apiResData<any>(res));
-          if (id.length > 0) {
-            favoriteId.value = id;
-            lastSavedText = payloadText;
-            const meta = new FavoriteSourceMeta();
-            meta.sourceType = "direct";
-            rememberFavoriteSource(id, meta);
-            await syncNoteCoverMeta(id);
-          }
-        } else {
+        const id = apiResCode(res) == SUCCESS_CODE ? extractFavoriteId(apiResData<any>(res)) : "";
+        if (id.length == 0) {
           toastSaveFailed();
+          return false;
         }
+        favoriteId.value = id;
+        const meta = new FavoriteSourceMeta();
+        meta.sourceType = "direct";
+        rememberFavoriteSource(id, meta);
       } else {
         const res = await apiFavoriteUpdateNote(favoriteId.value, payloadText);
-        if (apiResCode(res) == SUCCESS_CODE) {
-          lastSavedText = payloadText;
-          await syncNoteCoverMeta(favoriteId.value);
-        } else {
+        if (apiResCode(res) != SUCCESS_CODE || apiResData<any>(res) === false) {
           toastSaveFailed();
+          return false;
         }
       }
-    } catch (_e) {
+    } catch (_error) {
       toastSaveFailed();
+      return false;
+    }
+    lastSavedText = payloadText;
+    try {
+      await syncNoteCoverMeta(favoriteId.value, payloadText);
+    } catch (_error) {
+      // 封面缓存失败时，列表仍可使用正文中的首个媒体引用。
+    }
+    return true;
+  }
+
+  async function savePendingChanges(): Promise<boolean> {
+    let saved = false;
+    do {
+      pendingSave = false;
+      saved = await saveCurrentNote();
+    } while (pendingSave);
+    return saved;
+  }
+
+  async function saveNoteNow(): Promise<boolean> {
+    const active = saveTask;
+    if (active != null) {
+      pendingSave = true;
+      return await active;
+    }
+    const task = savePendingChanges();
+    saveTask = task;
+    try {
+      return await task;
     } finally {
-      saving = false;
-      if (pendingSave) {
-        pendingSave = false;
-        saveNoteNow();
-      }
+      saveTask = null;
     }
   }
 
   function scheduleSave(): void {
-    if (editing.value) return;
-    if (noteText.value.trim().length == 0) {
-      return;
-    }
-    if (saveTimer != 0) {
-      clearTimeout(saveTimer);
-    }
+    if (editorLoading.value || editorFailed.value) return;
+    if (saveTimer != 0) clearTimeout(saveTimer);
     saveTimer = setTimeout((): void => {
       saveTimer = 0;
       saveNoteNow();
     }, 900);
   }
 
-  function flushPendingSave(): void {
-    if (editing.value) return;
+  function flushPendingSave(): Promise<boolean> {
     if (saveTimer != 0) {
       clearTimeout(saveTimer);
       saveTimer = 0;
     }
-    if (noteText.value.trim().length > 0) {
-      saveNoteNow();
+    return saveNoteNow();
+  }
+
+  const noteScrollTop = ref<number>(0);
+  let noteScrollCurrent = 0;
+  let focusedSectionIndex = -1;
+  let keyboardListenerId = 0;
+  let focusEnsureTimer = 0;
+  let keyboardEnsureTimer = 0;
+  let blurResetTimer = 0;
+  let androidImePollTimer = 0;
+  let editorFocused = false;
+  let baseWindowHeight = 0;
+
+  function readWindowHeightPx(): number {
+    try {
+      const h = uni.getWindowInfo().windowHeight;
+      return h > 0 ? h : 0;
+    } catch (_e) {
+      return 0;
     }
   }
 
-  function onEditorFocus(): void {
+  function updateBaseWindowHeight(): void {
+    const h = readWindowHeightPx();
+    if (h > 0) {
+      baseWindowHeight = h;
+    }
+  }
+
+  // #ifdef APP-ANDROID
+  function readAndroidImeHeight(): number {
+    try {
+      const activity = UTSAndroid.getUniActivity();
+      if (activity == null) return 0;
+      const win = activity.getWindow();
+      if (win == null) return 0;
+      const decor = win.getDecorView();
+      if (decor == null) return 0;
+      const insets = decor.getRootWindowInsets();
+      if (insets == null) return 0;
+      const ime = insets.getInsets(8);
+      if (ime == null || ime.bottom <= 0) return 0;
+      const height = UTSAndroid.devicePX2px(ime.bottom);
+      return height > 0 ? height : 0;
+    } catch (_error) {
+      return 0;
+    }
+  }
+  // #endif
+
+  /**
+   * 键盘高度落地：部分华为机不派发 onKeyboardHeightChange，由 WindowInsets 轮询补齐。
+   * 页面标注 softinputMode=adjustResize，但部分机型窗口并未真正收缩，此时按差额给页面垫底，
+   * 把格式栏与 scroll-view 视口顶到键盘上方；系统已收缩的机型不重复垫高。
+   */
+  function applyKeyboardHeight(height: number): void {
+    const next = height > 0 ? height : 0;
+    keyboardHeight.value = next;
+    if (next <= 0) {
+      pageLift.value = 0;
+      updateBaseWindowHeight();
+      return;
+    }
+    const currentWindow = readWindowHeightPx();
+    let lift = next;
+    if (baseWindowHeight > 0 && currentWindow > 0 && currentWindow < baseWindowHeight) {
+      const shrunk = baseWindowHeight - currentWindow;
+      lift = Math.max(0, next - shrunk);
+    }
+    if (pageLift.value != lift) {
+      pageLift.value = lift;
+    }
+  }
+
+  function onNoteScroll(event: UniScrollEvent): void {
+    noteScrollCurrent = event.detail.scrollTop;
+  }
+
+  /** 键盘弹起后滚动到聚焦段落，保证输入区不被键盘遮挡。 */
+  function ensureFocusedSectionVisible(): void {
+    const index = focusedSectionIndex;
+    if (index < 0 || pageInstance == null || pageInstance.proxy == null) {
+      return;
+    }
+    uni.createSelectorQuery()
+      .in(pageInstance.proxy)
+      .select("#favorite-note-scroll")
+      .boundingClientRect()
+      .select("#note-section-" + index)
+      .boundingClientRect()
+      .exec((results: Array<any>) => {
+        if (focusedSectionIndex != index) return;
+        const view = results.length > 0 ? results[0] as NodeInfo | null : null;
+        const block = results.length > 1 ? results[1] as NodeInfo | null : null;
+        if (view == null || block == null || view.top == null || view.height == null || block.top == null || block.height == null) {
+          return;
+        }
+        const viewTop = parseFloat(`${view.top}`);
+        const viewBottom = viewTop + parseFloat(`${view.height}`);
+        const blockTop = parseFloat(`${block.top}`);
+        const blockBottom = blockTop + parseFloat(`${block.height}`);
+        const margin = 16;
+        let delta = 0;
+        if (blockBottom > viewBottom - margin) {
+          delta = blockBottom - (viewBottom - margin);
+        } else if (blockTop < viewTop + margin) {
+          delta = blockTop - (viewTop + margin);
+        }
+        if (delta == 0) return;
+        const next = Math.max(0, noteScrollCurrent + delta);
+        if (next != noteScrollTop.value) {
+          noteScrollTop.value = next;
+        }
+      });
+  }
+
+  function scheduleKeyboardEnsure(delay: number): void {
+    if (focusEnsureTimer != 0) {
+      clearTimeout(focusEnsureTimer);
+      focusEnsureTimer = 0;
+    }
+    focusEnsureTimer = setTimeout((): void => {
+      focusEnsureTimer = 0;
+      ensureFocusedSectionVisible();
+    }, delay);
+  }
+
+  function stopAndroidImePolling(): void {
+    if (androidImePollTimer != 0) {
+      clearTimeout(androidImePollTimer);
+      androidImePollTimer = 0;
+    }
+  }
+
+  function clearKeyboardEnsureTimers(): void {
+    if (focusEnsureTimer != 0) {
+      clearTimeout(focusEnsureTimer);
+      focusEnsureTimer = 0;
+    }
+    if (keyboardEnsureTimer != 0) {
+      clearTimeout(keyboardEnsureTimer);
+      keyboardEnsureTimer = 0;
+    }
+    if (blurResetTimer != 0) {
+      clearTimeout(blurResetTimer);
+      blurResetTimer = 0;
+    }
+  }
+
+  // #ifdef APP-ANDROID
+  function pollAndroidImeHeight(): void {
+    androidImePollTimer = 0;
+    const height = readAndroidImeHeight();
+    const before = keyboardHeight.value;
+    applyKeyboardHeight(height);
+    if (height > 0) {
+      scheduleKeyboardEnsure(180);
+    } else if (before > 0) {
+      scheduleKeyboardEnsure(120);
+    }
+    if (editorFocused) {
+      const nextDelay = keyboardHeight.value > 0 ? 250 : 100;
+      androidImePollTimer = setTimeout((): void => {
+        pollAndroidImeHeight();
+      }, nextDelay);
+    }
+  }
+
+  function startAndroidImePolling(): void {
+    stopAndroidImePolling();
+    if (keyboardHeight.value > 0 && readAndroidImeHeight() <= 0) {
+      applyKeyboardHeight(0);
+    }
+    androidImePollTimer = setTimeout((): void => {
+      pollAndroidImeHeight();
+    }, 60);
+  }
+  // #endif
+
+  function onKeyboardHeightChangeForNote(res: any): void {
+    let height = 0;
+    try {
+      const obj = res as UTSJSONObject;
+      const raw = obj["height"];
+      if (raw != null) {
+        const parsed = parseFloat(`${raw}`);
+        if (!isNaN(parsed)) height = parsed;
+      }
+    } catch (_e) {
+      height = 0;
+    }
+    applyKeyboardHeight(height);
+    if (keyboardEnsureTimer != 0) {
+      clearTimeout(keyboardEnsureTimer);
+      keyboardEnsureTimer = 0;
+    }
+    if (height <= 0) return;
+    // 等页面垫底和布局稳定后再测量视口
+    keyboardEnsureTimer = setTimeout((): void => {
+      keyboardEnsureTimer = 0;
+      ensureFocusedSectionVisible();
+    }, 200);
+  }
+
+  function cancelBlurReset(): void {
+    if (blurResetTimer != 0) {
+      clearTimeout(blurResetTimer);
+      blurResetTimer = 0;
+    }
+  }
+
+  function onSectionFocus(index: number): void {
+    cancelBlurReset();
+    focusedSectionIndex = index;
+    editorFocused = true;
     addPanelVisible.value = false;
+    scheduleKeyboardEnsure(420);
+    // #ifdef APP-ANDROID
+    startAndroidImePolling();
+    // #endif
+  }
+
+  function onEditorFocus(): void {
+    cancelBlurReset();
+    editorFocused = true;
+    addPanelVisible.value = false;
+    // #ifdef APP-ANDROID
+    startAndroidImePolling();
+    // #endif
   }
 
   function onEditorBlur(): void {
+    editorFocused = false;
+    focusedSectionIndex = -1;
+    stopAndroidImePolling();
+    clearKeyboardEnsureTimers();
+    // 切换段落时焦点会先 blur 再 focus，稍作延迟避免页面垫底闪一下
+    blurResetTimer = setTimeout((): void => {
+      blurResetTimer = 0;
+      if (!editorFocused) {
+        applyKeyboardHeight(0);
+      }
+    }, 120);
     // 失焦时立即落盘，避免离页丢稿
     if (saveTimer != 0) {
       flushPendingSave();
@@ -666,9 +900,9 @@
     listKind.value = noteListKindOf(noteText.value);
   }
 
-  function openAddPanel(): void {
-    uni.hideKeyboard({ complete: () => {} });
-    addPanelVisible.value = true;
+  function toggleAddPanel(): void {
+    addPanelVisible.value = !addPanelVisible.value;
+    if (addPanelVisible.value) uni.hideKeyboard({ complete: () => {} });
   }
 
   function attachmentUploadNameOf(path: string, isVideo: boolean): string {
@@ -1206,19 +1440,33 @@
     scheduleSave();
   });
 
-  function goBackFromEdit(): void {
-    if (!editSaving.value) uni.navigateBack();
+  async function leaveNote(): Promise<void> {
+    if (editSaving.value) return;
+    editSaving.value = true;
+    try {
+      const saved = await flushPendingSave();
+      if (saved && alive) uni.navigateBack();
+    } finally {
+      editSaving.value = false;
+    }
   }
 
-  onBackPress((_options: OnBackPressOptions): boolean => editSaving.value);
+  onBackPress((options: OnBackPressOptions): boolean => {
+    if (options.from == "navigateBack") return false;
+    leaveNote();
+    return true;
+  });
 
   onLoad((options: OnLoadOptions): void => {
+    updateBaseWindowHeight();
     const id = (options as UTSJSONObject)["id"];
     if (id != null) {
-      editing.value = true;
       favoriteId.value = `${id}`;
       loadForEdit();
     }
+    // #ifdef APP
+    keyboardListenerId = uni.onKeyboardHeightChange(onKeyboardHeightChangeForNote);
+    // #endif
   });
 
   onHide((): void => {
@@ -1232,6 +1480,14 @@
       clearTimeout(saveTimer);
       saveTimer = 0;
     }
+    // #ifdef APP
+    if (keyboardListenerId != 0) {
+      uni.offKeyboardHeightChange(keyboardListenerId);
+      keyboardListenerId = 0;
+    }
+    // #endif
+    stopAndroidImePolling();
+    clearKeyboardEnsureTimers();
   });
 
   onUnmounted((): void => {
@@ -1239,22 +1495,20 @@
       clearTimeout(saveTimer);
       saveTimer = 0;
     }
+    // #ifdef APP
+    if (keyboardListenerId != 0) {
+      uni.offKeyboardHeightChange(keyboardListenerId);
+      keyboardListenerId = 0;
+    }
+    // #endif
+    stopAndroidImePolling();
+    clearKeyboardEnsureTimers();
     stopRecordingTimer();
     alive = false;
   });
 </script>
 
 <style lang="scss" scoped>
-  .note-edit-save {
-    height: 44px;
-    justify-content: center;
-    padding: 0 12px;
-  }
-  .note-edit-save-text {
-    color: #5d47c9;
-    font-size: 15px;
-    font-weight: 600;
-  }
   .note-edit-state {
     flex: 1;
     align-items: center;
@@ -1267,6 +1521,7 @@
     display: flex;
     flex-direction: column;
     background-color: #ffffff;
+    box-sizing: border-box;
   }
 
   .note-editor-wrap {
@@ -1277,10 +1532,14 @@
     background-color: #ffffff;
   }
 
-  .note-editor {
+  .note-editor-scroll {
     flex: 1;
+    height: 0;
+    background-color: #ffffff;
+  }
+
+  .note-editor {
     width: 100%;
-    height: 100%;
     box-sizing: border-box;
     padding: 14px 16px;
     font-size: 16px;
@@ -1289,14 +1548,26 @@
     background-color: #ffffff;
   }
 
-  /* ===== 底部格式工具栏（对齐聊天页 chat-fontbar 样式） ===== */
+  .note-editor--full {
+    flex: 1;
+    height: 100%;
+  }
+
   .note-editor--section {
-    flex: none;
     min-height: 28px;
   }
 
   .note-editor-attachment {
     position: relative;
+    padding-left: 16px;
+    padding-right: 16px;
+    box-sizing: border-box;
+  }
+
+  .note-content-padded {
+    padding-left: 16px;
+    padding-right: 16px;
+    box-sizing: border-box;
   }
 
   .note-fontbar {

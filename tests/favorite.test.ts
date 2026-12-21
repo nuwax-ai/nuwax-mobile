@@ -49,6 +49,7 @@ import {
   noteListKindOf,
   splitFavoriteNote,
   splitFavoriteNoteEditor,
+  favoriteNoteSummaryAttachments,
   toggleNoteListPrefix,
 } from "@/utils/favoriteNote.uts";
 
@@ -621,6 +622,20 @@ describe("收藏列表", () => {
       .toBe("前文\n![image](/api/f/photo)\n[录音.mp3](/api/f/voice)\n更新");
   });
 
+  it("详情中的同一行附件可渲染，摘要仅补充正文缺失的预览", () => {
+    const summary = "**![image](/api/f/s3/photo.jpg)** **对的对的** ![audio](/api/f/voice) ![video](/api/f/clip) [报告.pdf](/api/f/report)";
+    const blocks = splitFavoriteNoteEditor(summary);
+    expect(blocks.filter((block) => block.kind != "text").map((block) => [block.kind, block.url])).toEqual([
+      ["image", "/api/f/s3/photo.jpg"], ["audio", "/api/f/voice"], ["video", "/api/f/clip"], ["file", "/api/f/report"],
+    ]);
+    expect(blocks[2].text).toBe(" **对的对的** ");
+    expect(blocks.map((block) => block.text).join("")).toBe(summary);
+    const body = "完整正文\n![image](/api/f/s3/photo.jpg)";
+    expect(splitFavoriteNote(favoriteNoteSummaryAttachments(summary, body)).map((block) => block.kind)).toEqual(["audio", "video", "file"]);
+    expect(favoriteNoteSummaryAttachments(summary, summary)).toBe("");
+    expect(favoriteNoteSummaryAttachments("![image](/api/f/truncated", body)).toBe("");
+  });
+
   it("笔记里的视频附件独立成块，并作为列表卡片缩略图", () => {
     const note = "前言\n![video](/api/f/clip)\n![image](/api/f/cover)";
     expect(splitFavoriteNote(note).map((block) => block.kind)).toEqual(["text", "video", "image"]);
@@ -649,7 +664,36 @@ describe("收藏列表", () => {
     expect(fallbackRow.coverUrl).toBe("/api/f/clip");
     expect(fallbackRow.noteCoverIsVideo).toBe(true);
     expect(fallbackRow.noteHasMedia).toBe(true);
-    expect(fallbackRow.primaryText).not.toContain("![video]");
+    expect(fallbackRow.primaryText).toBe("");
+
+    const richNote = parseFavoriteListData({
+      items: [{ id: "63", itemType: "markdown", source: "direct", title: "旅行记录", summary: note }],
+    }, new Date()).rows[0];
+    expect(richNote).toMatchObject({ isNote: true, primaryText: "旅行记录", secondaryText: "前言", coverUrl: "/api/f/clip" });
+
+    const plainNote = parseFavoriteListData({
+      items: [{ id: "64", itemType: "text", source: "direct", summary: "纯文字笔记" }],
+    }, new Date()).rows[0];
+    expect(plainNote).toMatchObject({ isNote: true, primaryText: "纯文字笔记", noteHasMedia: false });
+  });
+
+  it("收藏卡片隐藏资源 Markdown，保留正文、普通链接和首个封面", () => {
+    const note = [
+      "说明 ![image](/api/f/cover(1)) 正文",
+      "- **![video](/api/f/clip)**",
+      "[录音](https://example.com/voice.m4a?download=1)",
+      "[附件](/api/f/report)",
+      "[参考](https://example.com/docs)",
+      "![image](/api/f/truncated",
+    ].join("\n");
+    const rows = parseFavoriteListData({ items: [
+      { id: "65", itemType: "markdown", title: "记录", summary: note, coverUrl: "/api/f/cover(1)" },
+      { id: "66", itemType: "video", title: "片段", summary: "![video](/api/f/clip) 视频说明" },
+      { id: "67", itemType: "chat_record", title: "聊天记录", summary: "![image](/api/f/cover)\n第一条\n第二条" },
+    ] }, new Date()).rows;
+    expect(rows[0]).toMatchObject({ primaryText: "记录", secondaryText: "说明  正文\n[参考](https://example.com/docs)", coverUrl: "/api/f/cover(1)", summary: note });
+    expect(rows[1].primaryText).toBe("视频说明");
+    expect(rows[2].previewLines).toEqual(["第一条", "第二条"]);
   });
 
   it("笔记工具栏：列表前缀切换与保存时按行包装样式", () => {

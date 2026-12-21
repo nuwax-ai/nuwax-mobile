@@ -406,22 +406,45 @@ class FavoriteNoteMediaRef {
   url: string = "";
 }
 
-/** 去掉笔记标题/摘要里可能夹带的附件 markdown 行，避免列表直接露出原始标记。 */
-function stripNoteAttachmentLines(text: string): string {
+/** 收藏卡片只显示正文和说明，附件引用留给封面与详情使用。 */
+function stripFavoritePreviewAttachments(text: string): string {
+  if (text.indexOf("](") < 0) return text;
   const lines = text.split("\n");
   const kept = [] as string[];
   for (let i = 0; i < lines.length; i++) {
-    const line = lines[i].trim();
-    const match = /^(?:\*|~|<u>)*(!?)\[(.*)\]\(([^\r\n]+)\)(?:\*|~|<\/u>)*$/.exec(line);
-    if (match != null) {
+    let rest = lines[i];
+    let visible = "";
+    let removed = false;
+    const attachment = /(!?)\[([^\]\r\n]*)\]\(((?:[^()\r\n]|\([^()\r\n]*\))*)\)/;
+    while (rest.length > 0) {
+      const match = attachment.exec(rest);
+      if (match == null) break;
+      const token: string = match[0] ?? "";
+      if (token.length == 0) break;
+      const start = rest.indexOf(token);
       const url = (match[3] ?? "").trim();
-      const image = match[1] == "!";
-      const safe = url.startsWith("https://") || url.startsWith("http://") || url.startsWith("/api/f/");
-      if (safe && (image || url.indexOf("/api/f/") >= 0)) {
-        continue;
+      const target = url.startsWith("<") ? url.substring(1) : url;
+      const remote = target.startsWith("https://") || target.startsWith("http://") || target.startsWith("//");
+      const uploaded = target.startsWith("/api/f/") || (remote && target.indexOf("/api/f/") >= 0);
+      const mediaFile = /\.(?:avif|bmp|gif|heic|heif|ico|jpe?g|png|svg|tiff?|webp|aac|amr|flac|m4a|mp3|ogg|opus|wav|3gp|avi|m4v|mkv|mov|mp4|mpeg|mpg|webm|wmv)(?:[?#>\s]|$)/i.test(target);
+      visible += rest.substring(0, start);
+      if (match[1] == "!" || uploaded || mediaFile) {
+        removed = true;
+      } else {
+        visible += token;
       }
+      rest = rest.substring(start + token.length);
     }
-    kept.push(lines[i]);
+    visible += rest;
+    // 服务端摘要可能截断附件地址，导致结尾的右括号缺失。
+    const truncated = /(?:!\[[^\]\r\n]*\]\([^)]*|\[[^\]\r\n]*\]\((?:https?:\/\/[^)\s]*?)?\/api\/f\/[^)]*)$/.exec(visible);
+    const truncatedToken: string = truncated != null ? (truncated[0] ?? "") : "";
+    if (truncatedToken.length > 0) {
+      visible = visible.substring(0, visible.lastIndexOf(truncatedToken));
+      removed = true;
+    }
+    if (removed && /^(?:(?:<\/?u>)|[\s*~_]|[-+]\s+|\d+[.)]\s+)*$/.test(visible)) continue;
+    kept.push(removed ? visible.trim() : visible);
   }
   return kept.join("\n");
 }
@@ -475,12 +498,10 @@ export function applyFavoriteLocalMeta(
       if (hasLocalMerge) {
         if (row.title.length == 0) row.primaryText = mergeTitleOf(local, myDisplayName);
         const lines = [] as string[];
-        if (local.mergePreview1.length > 0) {
-          lines.push(local.mergePreview1);
-        }
-        if (local.mergePreview2.length > 0) {
-          lines.push(local.mergePreview2);
-        }
+        const first = stripFavoritePreviewAttachments(local.mergePreview1).trim();
+        const second = stripFavoritePreviewAttachments(local.mergePreview2).trim();
+        if (first.length > 0) lines.push(first);
+        if (second.length > 0) lines.push(second);
         if (lines.length > 0) {
           row.previewLines = lines;
         }
@@ -527,20 +548,16 @@ export function applyFavoriteLocalMeta(
     if (noteCover.length > 0 && row.coverUrl.length == 0) {
       row.coverUrl = noteCover;
     }
-    const displayTitle = stripNoteAttachmentLines(row.title).trim();
-    const displaySummary = stripNoteAttachmentLines(row.summary).trim();
-    if (displayTitle != row.title || displaySummary != row.summary) {
-      row.primaryText = displayTitle.length > 0
-        ? displayTitle
-        : (displaySummary.length > 0 ? displaySummary : row.typeLabel);
-      row.secondaryText = displayTitle.length > 0 && displaySummary.length > 0 && displaySummary != displayTitle
-        ? displaySummary
-        : "";
-    }
+    const displayTitle = stripFavoritePreviewAttachments(row.title).trim();
+    const displaySummary = stripFavoritePreviewAttachments(row.summary).trim();
+    row.primaryText = displayTitle.length > 0 ? displayTitle : displaySummary;
+    row.secondaryText = displayTitle.length > 0 && displaySummary != displayTitle ? displaySummary : "";
     row.metaIcon = "note";
     row.metaLeftText = myDisplayName.length > 0 ? myDisplayName : row.typeLabel;
     return;
   }
+  row.primaryText = stripFavoritePreviewAttachments(row.primaryText).trim();
+  row.secondaryText = stripFavoritePreviewAttachments(row.secondaryText).trim();
   row.metaIcon = "";
   if (row.sourceName.length > 0) {
     row.metaLeftText = row.sourceName;
@@ -608,7 +625,7 @@ export function mapFavoriteRow(raw: UTSJSONObject, now: Date): FavoriteRow {
     // 合并转发/聊天记录：标题 + 最多两条消息预览（服务端若给摘要按行拆分）
     row.primaryText = row.title.length > 0 ? row.title : row.typeLabel;
     row.secondaryText = "";
-    row.previewLines = summaryPreviewLines(row.summary);
+    row.previewLines = summaryPreviewLines(stripFavoritePreviewAttachments(row.summary));
   } else {
     row.primaryText = row.title.length > 0
       ? row.title
@@ -626,7 +643,6 @@ export function mapFavoriteRow(raw: UTSJSONObject, now: Date): FavoriteRow {
     syncFavoriteLinkText(row);
   }
   applyFavoriteLocalMeta(row, null, "");
-  if (row.itemType == "text") syncFavoriteLinkText(row);
   return row;
 }
 

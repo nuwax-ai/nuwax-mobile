@@ -125,6 +125,7 @@
 	// Android 内嵌 H5 字体放大修复：强制 webview textZoom = 100%
 	import { fixAppWebviewTextZoom } from '@/subpackages/utils/webviewTextZoom'
 	import { RESIDENT_CHAT_EVENT, setResidentChatVisibleFlag, setResidentChatCoverActive, rememberResidentChatSession, isResidentChatVisible, hideResidentChat, navigateAfterResidentChatHidden, setResidentChatBackHandler, openResidentChat, getResidentChatPendingDraftJson, acknowledgeResidentChatPendingDraft } from '@/utils/residentChatShell'
+	import { ResidentChatVisibility } from './resident-chat-visibility.uts'
 	import { syncNativeTabBarState } from '@/utils/commonBusiness'
 	import { createChatOfflineH5Request, createChatWarmupRequest } from '@/utils/chatOfflineH5'
 	import { APP_FOREGROUND_EVENT, buildAppForegroundWebViewEvent } from '@/utils/appLifecycle.uts'
@@ -177,6 +178,7 @@
 	})
 	/** 覆盖层是否可见（隐藏时 web-view 仍挂载） */
 	const shellVisible = ref<boolean>(false)
+	const chatVisibility = new ResidentChatVisibility()
 	/**
 	 * 任务页是从发现 navigateTo 进来的普通页，聊天壳只盖在这一页上。
 	 * iOS 系统侧滑不走 onBackPress，会把整页弹回发现，mainTabBarCovered 也来不及清，底栏保持隐藏。
@@ -301,7 +303,7 @@
 			const ctx = appWebViewBridgeContext
 			if (ctx != null) {
 				ctx.evalJS(
-					"try{window.__nuwaxKeyboardHeight=0;window.dispatchEvent(new CustomEvent('nuwax:keyboardHeightChange',{detail:{height:0,safeAreaBottom:window.__nuwaxSafeAreaBottom||0}}));}catch(e){}",
+					"try{window.__nuwaxKeyboardHeight=0;if(window.__nuwaxKbPredictClose){window.__nuwaxKbPredictClose();}else{window.dispatchEvent(new CustomEvent('nuwax:keyboardHeightChange',{detail:{height:0,safeAreaBottom:window.__nuwaxSafeAreaBottom||0}}));}}catch(e){}",
 				)
 			}
 		} catch (_eKbClear) {
@@ -342,6 +344,7 @@
 		// 首次进会话：先弹 AI 数据处理隐私声明，确认后才加载会话 web-view。
 		// 弹窗挂在壳容器内：壳置为白底可见但 web-view 尚未创建（shellCreated 仍为 false）；opening-cover 层级在壳之上，须先撤掉。
 		if (!isAiPrivacyAcked()) {
+			chatVisibility.open()
 			pendingAiPrivacyAgentId = id
 			pendingAiPrivacyConversationId = conversationId
 			pendingAiPrivacyUrl = url
@@ -357,6 +360,7 @@
 		const scope = getOfflineH5ScopeKey()
 		const sameSession = currentId == id && currentConversationId == conversationId && loadedScopeKey == scope
 		if (sameSession && pendingRevealAfterLoad) return
+		const visibilityRevision = chatVisibility.open()
 		setResidentChatVisibleFlag(true)
 		hideTabBarSafe()
 		applyResidentChatPageSwipe(true)
@@ -386,7 +390,7 @@
 		// 容器骨架挂载后再揭开壳：立即置 shellVisible 会让 WebView 里残留的
 		// 上一个会话在骨架出现前闪现（换会话闪旧页的根因），等一轮渲染遮罩就位。
 		nextTick((): void => {
-			shellVisible.value = true
+			if (chatVisibility.isCurrent(visibilityRevision)) shellVisible.value = true
 		})
 		// 容器自行显示加载态；首页遮罩无需等待网络或页面 READY。
 		releaseOpeningCover()
@@ -443,6 +447,7 @@
 
 	/** 拒绝：不开会话，壳退场（web-view 从未加载，未发送任何数据）；底栏按当前模式重新校准 */
 	function handleAiPrivacyDecline(): void {
+		chatVisibility.close()
 		aiPrivacyModalOpen.value = false
 		pendingAiPrivacyAgentId = ""
 		pendingAiPrivacyConversationId = ""
@@ -462,6 +467,7 @@
 	}
 
 	function hideChatShellOnMain(restoreTabBar: boolean): void {
+		chatVisibility.close()
 		pendingRevealAfterLoad = false
 		pendingRevealId = ""
 		pendingRevealConversationId = ""
@@ -903,6 +909,7 @@
 	}
 
 	function handleOfflinePageReady(info: UTSJSONObject): void {
+		if (!chatVisibility.isActive()) return
 		const key = info["requestKey"] != null ? `${info["requestKey"]}` : ""
 		if (key == "warmup") return
 		const target = `chat:${currentId}:${currentConversationId}`
@@ -3316,6 +3323,7 @@
 	})
 
 	onUnmounted(() => {
+		chatVisibility.close()
 		if (warmupTimer != 0) clearTimeout(warmupTimer)
 		// 系统侧滑仍把任务页弹掉时，壳随页面卸载，必须清掉底栏遮挡，否则发现页底栏一直 height:0
 		if (shellVisible.value == true || isResidentChatVisible() == true) {

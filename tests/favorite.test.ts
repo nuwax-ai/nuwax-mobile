@@ -8,6 +8,7 @@ import {
   filterFavoriteRowsByTags,
   computeFavoriteHasMore,
   extractFavoriteDetailLinkUrl,
+  extractFavoritePlainLink,
   extractFavoriteDetailSourceRef,
   formatFavoriteTime,
   isPureLinkFavorite,
@@ -385,6 +386,35 @@ describe("收藏列表", () => {
       suppressErrorToast: true,
     });
     await expect(apiFavoriteDetail("abc")).rejects.toThrow();
+  });
+
+  it("纯链接消息用网址展示，保留带上下文的消息和笔记", () => {
+    const url = "https://baidu.com";
+    const markdown = "[https://baidu.com](https://baidu.com)";
+    const rows = parseFavoriteListData({ items: [
+      { id: "81", itemType: "text", source: "im", summary: markdown },
+      { id: "82", itemType: "link", title: markdown, url },
+      { id: "83", itemType: "text", source: "im", title: url, summary: "参考资料 " + url },
+      { id: "84", itemType: "text", source: "direct", summary: url },
+    ] }, now).rows;
+    expect(rows.map((row) => row.showLinkUrl)).toEqual([true, true, false, false]);
+    expect(rows[0].linkUrl).toBe(url);
+    expect(rows[0].primaryText).toBe("");
+    expect(rows[1].linkUrl).toBe(url);
+    const preview = parseFavoriteListData({ items: [{
+      id: "85", itemType: "link", title: "百度一下，你就知道",
+      summary: "中文搜索引擎", coverUrl: "https://baidu.com/cover.png", url,
+    }] }, now).rows[0];
+    const source = new FavoriteSourceMeta();
+    source.plainLinkUrl = extractFavoritePlainLink(markdown);
+    applyFavoriteLocalMeta(preview, source, "");
+    expect(preview.showLinkUrl).toBe(true);
+    expect(preview.linkUrl).toBe(url);
+    expect(preview.primaryText).toBe("");
+    expect(preview.secondaryText).toBe("");
+    expect(preview.coverUrl).toBe("");
+    expect(extractFavoritePlainLink("<" + url + ">")).toBe(url);
+    expect(extractFavoritePlainLink("[https://baidu.com](https://other.example)")).toBe("");
   });
 
   it("纯链接收藏（标题只是域名或 URL）只展示链接地址", () => {

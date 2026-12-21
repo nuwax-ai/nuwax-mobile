@@ -47,13 +47,23 @@ public final class VideoCoverBridge: NSObject {
             let done = DispatchSemaphore(value: 0)
             let lock = NSLock()
             var frame: CGImage?
-            generator.generateCGImagesAsynchronously(forTimes: [NSValue(time: .zero)]) { _, image, _, _, _ in
+            // 某些 HEVC 的编辑列表使零时刻不可取。共用截止时间，避免并行保留两张解码帧。
+            for time in [CMTime.zero, CMTime(value: 1, timescale: 4)] {
+              generator.generateCGImagesAsynchronously(forTimes: [NSValue(time: time)]) { _, image, _, _, _ in
+                lock.lock()
+                frame = image
+                lock.unlock()
+                done.signal()
+              }
+              if done.wait(timeout: deadline) == .timedOut {
+                generator.cancelAllCGImageGeneration()
+                break
+              }
               lock.lock()
-              frame = image
+              let found = frame != nil
               lock.unlock()
-              done.signal()
+              if found { break }
             }
-            if done.wait(timeout: deadline) == .timedOut { generator.cancelAllCGImageGeneration() }
             lock.lock()
             let image = frame
             lock.unlock()

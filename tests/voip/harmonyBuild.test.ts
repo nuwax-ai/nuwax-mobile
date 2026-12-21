@@ -254,6 +254,26 @@ export default class EntryAbility extends UniEntryAbility {
     expect(bridge).not.toContain('if (config.apiBaseUrl !== VoipBridge.nativeVoiceTestOrigin) return');
   });
 
+  it('pins the FFmpeg bridge and rejects incompatible installed AKI binaries', async () => {
+    const project = await fixture('export default class EntryAbility extends UniEntryAbility {}');
+    const dir = 'unpackage/app-harmony/uni_modules/nuwax-video-cover';
+    const namespace = dir + '/oh_modules/@ohos';
+    project.writeProject(dir + '/utssdk/app-harmony/SoftwareVideo.ets', '');
+    project.writeProject(namespace + '/ffmpeg-kit/oh-package.json5', '{}');
+    project.writeProject(namespace + '/aki/oh-package.json5', '{"version":"1.3.3"}');
+    project.write('deveco-fixture/tools/ohpm/bin/ohpm', '#!/bin/sh\nexit 0\n');
+    const run = () => spawnSync(process.execPath, ['scripts/prepare-voip-harmony.mjs', 'unpackage/app-harmony'], {
+      cwd: project.directory, encoding: 'utf8', env: { ...process.env, DEVECO_HOME: project.studio },
+    });
+    const failure = run();
+    expect(failure.status).not.toBe(0);
+    expect(failure.stderr).toContain('AKI 版本未生效');
+    expect(JSON5.parse(project.read('unpackage/app-harmony/oh-package.json5')).overrides['@ohos/aki']).toBe('1.2.25');
+    project.writeProject(namespace + '/aki/oh-package.json5', '{"version":"1.2.25"}');
+    const success = run();
+    expect(success.status, success.stderr).toBe(0);
+  });
+
   it('stages production native meeting audio in a standard Harmony project and is idempotent', async () => {
     const project = await fixture('export default class EntryAbility extends UniEntryAbility {}');
     for (let i = 0; i < 2; i++) {

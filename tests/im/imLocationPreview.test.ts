@@ -164,3 +164,46 @@ it("三人共享按秒更新头像，隐藏页面、切回单点和异常输入�
   update();
   expect(render!()).toBeNull();
 });
+
+it("选点地图双指和按钮缩放不误触选点，缩放后仍能拖动选点", () => {
+  const script = readFileSync(new URL("../../static/app/im-location/map.js", import.meta.url), "utf8");
+  const messages: any[] = [];
+  let render: () => any;
+  vm.runInNewContext(script, {
+    location: { hash: "#pick/104,30/1" },
+    document: { hidden: false, getElementById: () => ({ clientWidth: 380, clientHeight: 520 }), addEventListener() {} },
+    navigator: { language: "zh-CN" }, Date, setInterval, clearInterval,
+    ResizeObserver: class { observe() {} },
+    window: { addEventListener() {}, uni: { webView: { postMessage: (msg: any) => messages.push(msg.data) } } },
+    Vue: {
+      ref: (value: unknown) => ({ value }),
+      createApp: (component: any) => ({ mount: () => { render = component.setup(); } }),
+      h: (tag: string, props: unknown, children: unknown) => ({ tag, props, children }),
+      onMounted: (fn: () => void) => fn(), onUnmounted: () => {},
+    },
+  });
+  const zoom = () => Number(new URL(render!().children.find((n: any) => n?.tag === "img").props.src).searchParams.get("z"));
+  const event = (pointerId: number, clientX: number, clientY: number, type = "pointerup") => ({
+    pointerId, clientX, clientY, type, target: { closest: () => null }, currentTarget: { setPointerCapture() {} },
+  });
+  const send = (name: string, e: any) => render!().props[name](e);
+  const controls = () => render!().children.find((n: any) => n?.props?.class === "controls").children;
+  expect(zoom()).toBe(16);
+  controls()[0].props.onClick();
+  expect(zoom()).toBe(17);
+  controls()[1].props.onClick();
+  expect(zoom()).toBe(16);
+  send("onPointerdown", event(1, 100, 100));
+  send("onPointerdown", event(2, 200, 100));
+  send("onPointermove", event(2, 300, 100));
+  expect(zoom()).toBe(17);
+  send("onPointerup", event(2, 300, 100));
+  send("onPointermove", event(1, 130, 100));
+  send("onPointerup", event(1, 130, 100));
+  expect(messages).toEqual([]);
+  expect(render!().children.find((n: any) => n?.props?.class === "spot").props.style).toEqual({ left: "50%", top: "50%" });
+  send("onPointerdown", event(3, 100, 100));
+  send("onPointermove", event(3, 120, 100));
+  send("onPointerup", event(3, 120, 100));
+  expect(messages.map(message => message.type)).toEqual(["moving", "point"]);
+});

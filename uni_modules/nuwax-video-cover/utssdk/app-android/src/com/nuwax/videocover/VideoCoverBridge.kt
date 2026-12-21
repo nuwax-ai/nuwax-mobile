@@ -105,23 +105,29 @@ object VideoCoverBridge {
                 }
                 val ms = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
                 seconds = ms.coerceAtLeast(0L) / 1000.0
-                val frame = if (metadataOnly) null else if (Build.VERSION.SDK_INT >= 27) {
-                    retriever.getScaledFrameAtTime(0, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 320, 320)
-                } else {
-                    // API 26 has no scaled extraction; cap the source to bound the bitmap.
-                    val width = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toLongOrNull() ?: 0
-                    val height = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toLongOrNull() ?: 0
-                    if (width <= 0 || height <= 0 || width * height > 1024L * 1024L) null
-                    else retriever.getFrameAtTime(0, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-                }
+                // 部分视频的零时刻没有可用同步帧。失败后只让系统再选一次代表帧。
+                fun readFrame(time: Long): Bitmap? = try {
+                    if (Build.VERSION.SDK_INT >= 27) {
+                        retriever.getScaledFrameAtTime(time, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 320, 320)
+                    } else {
+                        // API 26 没有缩略图接口，重试也不能放宽原图的内存上限。
+                        val width = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toLongOrNull() ?: 0
+                        val height = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toLongOrNull() ?: 0
+                        if (width <= 0 || height <= 0 || width > 1024L * 1024L / height) null
+                        else retriever.getFrameAtTime(time, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                    }
+                } catch (_: RuntimeException) { null }
+                val frame = if (metadataOnly) null else readFrame(0) ?: readFrame(-1)
                 if (frame != null) {
                     try {
                         if ((directory.isDirectory || directory.mkdirs())) {
                             val file = File(directory, "${UUID.randomUUID()}.jpg")
-                            FileOutputStream(file).use { out ->
-                                if (frame.compress(Bitmap.CompressFormat.JPEG, 78, out)) result = file.absolutePath
-                            }
-                            if (result.isEmpty()) file.delete()
+                            try {
+                                val saved = FileOutputStream(file).use { out ->
+                                    frame.compress(Bitmap.CompressFormat.JPEG, 78, out)
+                                }
+                                if (saved) result = file.absolutePath
+                            } finally { if (result.isEmpty()) file.delete() }
                         }
                     } finally { frame.recycle() }
                 }

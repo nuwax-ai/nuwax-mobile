@@ -96,3 +96,36 @@ it.each([
   expect(composer.inputText.value).toBe(prompt);
   expect(composer.quickCreateLabel.value).toBe(label);
 });
+
+it("位置入口仅在当前聊天打开真实选点，禁言或会话失效时不进入", () => {
+  const pickLocation = vi.fn();
+  const Composer = loadUtsClass("pages/message/components/chat-view-runtime/chat-composer.uts", "ChatComposer", {
+    ref: (value: unknown) => ({ value }),
+    computed: (read: () => unknown) => ({ get value() { return read(); } }),
+    nextTick: (callback: () => void) => callback(),
+    ImQuickCreateRange, buildImQuickCreateDraft, findImCreationEntry, imChatPlusActions,
+    isWorkCommercialBlockedSync: () => false, readCachedTenantConfig: () => null,
+    readDefaultIMAgentId: () => 0, readDefaultIMAgentUserId: () => "",
+    chatTodoComposeOn: { value: false }, uni: { hideKeyboard: vi.fn() },
+    t: (key: string) => key,
+  }, "APP-ANDROID");
+  let current = true;
+  const composer = new Composer({
+    session: { isChatCurrent: () => current },
+    gestures: { pageTapSwallowed: () => false },
+    delivery: { pickLocation },
+    attachments: { stagedImages: { value: [] } },
+  });
+  composer.isPlusTileAvailable = () => true;
+  composer.rejectIfMuted = () => false;
+  composer.setPanel = vi.fn();
+  composer.panelMode.value = "plus";
+  expect(composer.handlePlusPanelTile("location")).toBe(true);
+  expect(pickLocation).toHaveBeenCalledOnce();
+  current = false;
+  composer.handlePlusPanelTile("location");
+  composer.rejectIfMuted = () => true;
+  current = true;
+  composer.handlePlusPanelTile("location");
+  expect(pickLocation).toHaveBeenCalledOnce();
+});

@@ -16,6 +16,13 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("reuses playback ranges and p
   for (let i = 0; i < video.length; i++) video[i] = (i * 7 + 11) % 251;
   const large = Buffer.alloc(10 * 1024 * 1024 + 177840, 41);
   const secondVideo = Buffer.from(video).reverse();
+  // 相同的 .mp4 后缀，只有第一条在尾部包含完整的 HEVC 配置。
+  video.writeUInt32BE(40, 47800);
+  video.write("hvcC", 47804);
+  video[47808] = 1;
+  secondVideo.writeUInt32BE(15, 64);
+  secondVideo.write("hvcC", 68);
+  secondVideo[72] = 1;
   const requested: Array<[number, number]> = [];
   let secondRequests = 0;
   const origin = httpServer((req, res) => {
@@ -156,6 +163,11 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("reuses playback ranges and p
     expect(invalid.status).toBe(416);
     await Promise.all([read(play, 0, 6000), read(play, 3500, 6200)]);
     await read(play, 42100, 47999);
+    if (platform === "APP-HARMONY") {
+      expect(session.server.isHevcPlayback(play)).toBe(true);
+      expect(session.server.isHevcPlayback(second)).toBe(false);
+      expect(session.server.isHevcPlayback(cover)).toBe(false);
+    }
     const first = requested.slice();
     expect(first.reduce((n, [s, e]) => n + e - s + 1, 0)).toBeLessThan(video.length);
     const ordered = first.slice().sort((a, b) => a[0] - b[0]);

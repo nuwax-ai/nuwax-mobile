@@ -12,6 +12,7 @@ import { readString } from "../chat-view-model/message-record";
 import { SUCCESS_CODE } from "@/constants/codes.constants";
 import { IM_CHAT_INPUT_METHOD } from "@/constants/common.constants";
 import { readCachedTenantConfig, readDefaultIMAgentId, readDefaultIMAgentUserId, resolveDefaultIMAgentId, resolveDefaultIMAgentName } from "@/utils/tenantAgentConfig";
+import { readCloudAssistantInfo } from "@/utils/im/cloudAssistant";
 import { consumeGroupTodoCompose } from "@/utils/chatTodoCompose";
 import { apiImCreateAgentConversation, apiImEditMsg } from "@/servers/im";
 import { GUIDE_BIZ_BOT_SCENE, GUIDE_BIZ_INSPIRATION, GUIDE_BIZ_LIGHT_APP, GUIDE_BIZ_TASK } from "@/servers/guideConfig.uts";
@@ -359,9 +360,13 @@ export class ChatComposer {
     // #ifndef H5 || WEB
     allowCall = true;
     // #endif
+    let allowLocation = false;
+    // #ifdef APP
+    allowLocation = true;
+    // #endif
     const actions = imChatPlusActions(session.convType.value, session.isGroupLike.value, session.peerTag.value,
       session.isAgentPeerConversation(), session.isBotCreationHost(), session.isSelfP2p.value,
-      session.isSystemConvLike.value, allowCall, !isWorkCommercialBlockedSync());
+      session.isSystemConvLike.value, allowCall, !isWorkCommercialBlockedSync(), allowLocation);
     const tiles: ChatPlusTile[] = [];
     for (let i = 0; i < actions.length; i++) {
       const action = actions[i];
@@ -377,6 +382,8 @@ export class ChatComposer {
         }
       } else if (action == "file") {
         tiles.push(this.makePlusTile(action, "Mobile.Chat.file", "icon-Folder", "", 1));
+      } else if (action == "location") {
+        tiles.push(this.makePlusTile(action, "Mobile.Message.locationCard", "", "/static/app/im-location/place.svg", 1));
       } else if (action == "library") {
         tiles.push(this.makePlusTile(action, "Mobile.Chat.material", "icon-book", "", 2));
       } else if (action == "task") {
@@ -931,58 +938,10 @@ export class ChatComposer {
     }
   }
 
-  /**
-   * 解析群聊里云助理的 @ 名称（用于快速创建文案与草稿前缀）。
-   * 优先按租户默认 IM 智能体 userId 匹配群成员；拿不到 userId 或成员表没命中时，
-   * 再按智能体展示名匹配成员，仍找不到则回落智能体名本身（与群待办快速创建同口径）。
-   */
-  async resolveGroupAssistantMention(): Promise<string> {
-    const session = this.view.session;
-    if (!session.isGroupLike.value || !session.isChatCurrent()) return "";
-    const agentId = await resolveDefaultIMAgentId();
-    if (!session.isChatCurrent()) return "";
-    let uid = "";
-    if (agentId > 0) {
-      const config = readCachedTenantConfig();
-      if (readDefaultIMAgentId(config) == agentId) {
-        uid = readDefaultIMAgentUserId(config).trim();
-      }
-    }
-    let agentName = "";
-    if (agentId > 0) {
-      agentName = (await resolveDefaultIMAgentName(agentId)).trim();
-      if (!session.isChatCurrent()) return "";
-    }
-    if (agentName.length == 0) agentName = t("Mobile.Share.appName").trim();
-    if (session.members.value.length == 0) {
-      await session.loadMembers();
-    }
-    if (!session.isChatCurrent()) return "";
-    const all = session.members.value;
-    if (uid.length > 0) {
-      for (let i = 0; i < all.length; i++) {
-        const member = all[i];
-        const token = member.token.trim();
-        if (token.length > 0 && member.userId.trim() == uid) return token;
-      }
-    }
-    if (agentName.length > 0) {
-      for (let i = 0; i < all.length; i++) {
-        const member = all[i];
-        const token = member.token.trim();
-        if (token.length == 0) continue;
-        if (token == agentName || member.name.trim() == agentName || member.nickName.trim() == agentName) {
-          return token;
-        }
-      }
-      return agentName;
-    }
-    return "";
-  }
-
-  /** 群聊加号面板打开时解析群内默认云助理展示名，供「快速创建」提示动态展示 @名称。 */
-  async refreshGroupCreationAssistant(): Promise<void> {
-    this.quickCreateAssistantName.value = await this.resolveGroupAssistantMention();
+  /** 群聊加号面板打开时从本地云助理列表读取展示名，供「快速创建」提示动态展示。 */
+  refreshGroupCreationAssistant(): void {
+    const assistant = readCloudAssistantInfo();
+    this.quickCreateAssistantName.value = assistant != null ? assistant.name : "";
   }
 
   async refreshCreationAssistant(): Promise<void> {
@@ -994,11 +953,40 @@ export class ChatComposer {
     this.creationAssistantUserId.value = this.creationAssistantId.value > 0 ? readDefaultIMAgentUserId(config) : "";
   }
 
-  async quickCreateGroupToken(): Promise<string> {
-    const token = await this.resolveGroupAssistantMention();
-    if (!this.view.session.isChatCurrent()) return "";
-    if (token.length > 0) this.quickCreateAssistantName.value = token;
-    return token;
+  /**
+   * 群聊待办/日程/投票快速创建：从本地 PERSONAL_ASSISTANT_LIST 取云助理，
+   * 打开云助理单聊页并预填指令草稿，由用户在云助理会话中发送创建。
+   */
+  async openCloudAssistantQuickCreate(kind: string, draftText: string, fromPlus: boolean): Promise<void> {
+    const assistant = readCloudAssistantInfo();
+    if (assistant == null || assistant.id <= 0) return;
+    try {
+      const res = await apiImCreateAgentConversation(`${assistant.id}`, "", true);
+      if (!this.view.session.isChatActive() || (fromPlus && this.panelMode.value != "plus")) return;
+      const raw = apiResCode(res) == SUCCESS_CODE ? apiResData<any>(res) : null;
+      const data = raw != null ? raw as UTSJSONObject : null;
+      const convId = data != null ? readString(data, "convId") : "";
+      if (convId.length == 0) {
+        uni.showToast({ title: t("Mobile.Message.openChatFailed"), icon: "none" });
+        return;
+      }
+      const responseName = data != null ? readString(data, "peerName") : "";
+      const displayName = responseName.length > 0
+        ? responseName
+        : (assistant.name.length > 0 ? assistant.name : t("Mobile.Message.tagCloudAssistant"));
+      const peerId = data != null ? readString(data, "peerUserId") : "";
+      setChatDraft(convId, draftText, [], [] as StagedImage[], kind);
+      this.setPanel("");
+      this.navigateImCreation("/pages/message/chat?convId=" + encodeURIComponent(convId)
+        + "&convType=1&name=" + encodeURIComponent(displayName)
+        + "&peerSubject=2&peerTag=CloudAssistant"
+        + "&agentId=" + assistant.id
+        + (peerId.length > 0 ? "&peerId=" + encodeURIComponent(peerId) : ""));
+    } catch (_error) {
+      if (this.view.session.isChatActive()) {
+        uni.showToast({ title: t("Mobile.Message.openChatFailed"), icon: "none" });
+      }
+    }
   }
 
   /** 待办「自定义创建」在聊天页内直接打开新建待办弹层：先按入口口径校验并收起加号面板。 */
@@ -1102,22 +1090,26 @@ export class ChatComposer {
       uni.showToast({ title: t("Mobile.ImCreate.finishDraft"), icon: "none" });
       return;
     }
-    const groupMention = this.view.session.isGroupLike.value && (kind == "vote" || kind == "todo" || kind == "schedule");
-    const groupVote = groupMention && kind == "vote";
+    const groupJump = this.view.session.isGroupLike.value && (kind == "vote" || kind == "todo" || kind == "schedule");
+    const groupVote = groupJump && kind == "vote";
     const before = this.inputText.value;
     this.quickCreatePending.value = true;
     try {
-      const token = groupMention ? await this.quickCreateGroupToken() : "";
       if (!this.view.session.isChatActive() || (fromPlus && this.panelMode.value != "plus")) return;
-      if (groupMention && (token.length == 0 || (groupVote && this.view.session.titleName.value.trim().length == 0))) {
-        uni.showToast({ title: t("Mobile.ImCreate.assistantUnavailable"), icon: "none" });
+      if (groupVote && this.view.session.titleName.value.trim().length == 0) {
+        uni.showToast({ title: t("Mobile.ImCreate.voteGroupRequired"), icon: "none" });
         return;
       }
       const lead = sample.length > 0 ? sample : groupVote
         ? translateFn("Mobile.ImCreate.voteGroupLead", objectI18nParams({ group: this.view.session.titleName.value }), "")
         : t(entry.leadKey);
+      if (groupJump) {
+        // 群聊快速创建跳转到云助理单聊页，由云助理在会话里完成创建。
+        await this.openCloudAssistantQuickCreate(kind, lead, fromPlus);
+        return;
+      }
       // 快速创建只预填指令本身，不再在末尾追加占位 xx。
-      const draft = buildImQuickCreateDraft(lead, "", token);
+      const draft = buildImQuickCreateDraft(lead, "", "");
       if (!this.view.session.isChatActive() || (fromPlus && this.panelMode.value != "plus") || this.inputText.value != before || this.composerLocked.value
         || this.editTarget.value != null || this.quoteTarget.value != null || this.view.attachments.stagedImages.value.length > 0) return;
       this.setPanel("");
@@ -1609,6 +1601,11 @@ export class ChatComposer {
       this.view.attachments.handlePickImage(kind);
     } else if (kind == "file") {
       this.view.attachments.handlePickFile();
+    // #ifdef APP
+    } else if (kind == "location") {
+      // 实时共享尚未接入真实会话，提测期间仅开放发送位置。
+      if (this.view.session.isChatCurrent()) this.view.delivery.pickLocation();
+    // #endif
     } else if (kind == "call") {
       this.view.navigation.handleHeaderAction("call");
     } else if (kind == "task") {

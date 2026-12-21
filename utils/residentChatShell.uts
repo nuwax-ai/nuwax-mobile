@@ -16,6 +16,7 @@ import { switchMainTab, resolveMainTabPagePath, mainTabBarCovered, stageTaskChat
 import { buildQueryParams, getCurrentPageFullPath } from "@/utils/common";
 import { getChatH5EntryUrl } from '@/utils/chatOfflineH5';
 import { consumePendingChatDraft, serializePendingChatDraft } from '@/utils/pendingChatDraft';
+import { t } from '@/utils/i18n';
 
 /** uni.$emit / $on 事件名：首页壳组件监听 */
 export const RESIDENT_CHAT_EVENT: string = "nuwax:resident-chat";
@@ -28,6 +29,13 @@ let pendingId: string = "";
 let pendingConversationId: string = "";
 let pendingPType: string = "";
 let hasPendingOpen: boolean = false;
+let pendingOpenRevision: number = 0;
+let pendingOpenTimer: number = 0;
+let pendingOpenStartedAt: number = 0;
+/** 一个宿主页面跳转未完成时，后续请求只替换目标，不重复压栈。 */
+let openingNavigationInFlight: boolean = false;
+let returnAfterOpeningNavigation: boolean = false;
+let openingNavigationRevision: number = 0;
 /** 壳是否可见（供首页 onBackPress / 其它原生逻辑查询） */
 let shellVisibleFlag: boolean = false;
 /**
@@ -86,11 +94,31 @@ export function setResidentChatVisibleFlag(visible: boolean): void {
  */
 type ResidentChatBackHandler = () => boolean;
 let residentChatBackHandler: ResidentChatBackHandler | null = null;
+let residentChatHostId: number = 0;
+let nextResidentChatHostId: number = 0;
+
+export function createResidentChatHostId(): number {
+  nextResidentChatHostId += 1;
+  return nextResidentChatHostId;
+}
 
 export function setResidentChatBackHandler(
-  handler: ResidentChatBackHandler | null,
+  handler: ResidentChatBackHandler,
+  hostId: number,
 ): void {
   residentChatBackHandler = handler;
+  residentChatHostId = hostId;
+}
+
+export function isResidentChatBackHandler(hostId: number): boolean {
+  return residentChatHostId == hostId && hostId > 0;
+}
+
+export function clearResidentChatBackHandler(hostId: number): boolean {
+  if (!isResidentChatBackHandler(hostId)) return false;
+  residentChatBackHandler = null;
+  residentChatHostId = 0;
+  return true;
 }
 
 /**
@@ -149,14 +177,6 @@ export function setResidentChatCoverActive(active: boolean): void {
   coverActiveFlag = active;
   mainTabBarCovered.value = shellVisibleFlag || active;
   uni.$emit(RESIDENT_CHAT_COVER_EVENT, active);
-}
-
-function hideTabBarSafe(): void {
-  try {
-    uni.hideTabBar({ animation: false });
-  } catch (_e) {
-    // ignore
-  }
 }
 
 /**
@@ -377,28 +397,32 @@ function emitHideShell(restoreTabBar: boolean): void {
   uni.$emit(RESIDENT_CHAT_EVENT, payload);
 }
 
-function clearCoverSoon(): void {
+function clearCoverSoon(revision: number): void {
   setTimeout((): void => {
-    setResidentChatCoverActive(false);
+    if (revision == pendingOpenRevision) setResidentChatCoverActive(false);
   }, 120);
 }
 
 /** navigateTo / redirectTo 分包页，成功后卸壳 */
-function navigateToReturnSubpackage(url: string): void {
+function navigateToReturnSubpackage(url: string, revision: number): void {
   uni.navigateTo({
     url: url,
     success: (_resNav: any | null) => {
+      if (revision != pendingOpenRevision) return;
       emitHideShell(false);
-      clearCoverSoon();
+      clearCoverSoon(revision);
     },
     fail: (_eNav: any | null) => {
+      if (revision != pendingOpenRevision) return;
       uni.redirectTo({
         url: url,
         success: (_resRed: any | null) => {
+          if (revision != pendingOpenRevision) return;
           emitHideShell(false);
-          clearCoverSoon();
+          clearCoverSoon(revision);
         },
         fail: (_eRed: any | null) => {
+          if (revision != pendingOpenRevision) return;
           emitHideShell(true);
           setResidentChatCoverActive(false);
         },
@@ -411,15 +435,15 @@ function navigateToReturnSubpackage(url: string): void {
  * 任务页只是 iOS 会话的载体。关掉会话时用源页替换它，
  * 否则源页会压在任务页上，侧滑先回到任务页。
  */
-function replaceTaskPageWith(url: string): void {
+function replaceTaskPageWith(url: string, revision: number): void {
   setResidentChatVisibleFlag(false);
   uni.redirectTo({
     url: url,
     success: (_res: any | null) => {
-      clearCoverSoon();
+      clearCoverSoon(revision);
     },
     fail: (_err: any | null) => {
-      navigateToReturnSubpackage(url);
+      if (revision == pendingOpenRevision) navigateToReturnSubpackage(url, revision);
     },
   });
 }
@@ -428,6 +452,12 @@ function replaceTaskPageWith(url: string): void {
  * 先跳回源页（壳仍盖住首页），成功后再卸壳 —— 避免左滑/返回先闪首页。
  */
 function navigateThenHideShell(): void {
+  cancelPendingResidentChat();
+  if (openingNavigationInFlight) {
+    returnAfterOpeningNavigation = true;
+    return;
+  }
+  const revision = pendingOpenRevision;
   const url = returnAfterHideUrl;
   const tabUrl = returnViaTabUrl;
   returnAfterHideUrl = "";
@@ -447,10 +477,12 @@ function navigateThenHideShell(): void {
     switchMainTab({
       url: pathOnly,
       success: (_res: any | null) => {
+        if (revision != pendingOpenRevision) return;
         emitHideShell(true);
-        clearCoverSoon();
+        clearCoverSoon(revision);
       },
       fail: (_e: any | null) => {
+        if (revision != pendingOpenRevision) return;
         emitHideShell(true);
         setResidentChatCoverActive(false);
       },
@@ -471,12 +503,13 @@ function navigateThenHideShell(): void {
       uni.navigateBack({
         delta: delta,
         success: (_resBack: any | null) => {
+          if (revision != pendingOpenRevision) return;
           setResidentChatVisibleFlag(false);
           emitHideShell(false);
-          clearCoverSoon();
+          clearCoverSoon(revision);
         },
         fail: (_eBack: any | null) => {
-          replaceTaskPageWith(url);
+          if (revision == pendingOpenRevision) replaceTaskPageWith(url, revision);
         },
         complete: (_resComplete: any | null) => {
           setTimeout((): void => {
@@ -486,38 +519,100 @@ function navigateThenHideShell(): void {
       });
       return;
     }
-    replaceTaskPageWith(url);
+    replaceTaskPageWith(url, revision);
     return;
   }
   if (tabUrl.length > 0) {
     switchMainTab({
       url: tabUrl,
       success: (_resTab: any | null) => {
+        if (revision != pendingOpenRevision) return;
         // 源 Tab 栈通常仍保留搜索页：直接卸壳，保留关键词与列表，避免叠一层空搜索。
         if (isTopPageMatchingReturnUrl(url)) {
           emitHideShell(false);
-          clearCoverSoon();
+          clearCoverSoon(revision);
           return;
         }
-        navigateToReturnSubpackage(url);
+        navigateToReturnSubpackage(url, revision);
       },
       fail: (_eTab: any | null) => {
-        navigateToReturnSubpackage(url);
+        if (revision == pendingOpenRevision) navigateToReturnSubpackage(url, revision);
       },
     });
     return;
   }
-  navigateToReturnSubpackage(url);
+  navigateToReturnSubpackage(url, revision);
 }
 
-function emitOpen(id: string, conversationId: string, pType: string = ""): void {
+function emitOpen(id: string, conversationId: string, pType: string, revision: number): void {
   const payload = new UTSJSONObject();
   payload["action"] = "open";
   payload["id"] = id;
   payload["conversationId"] = conversationId;
   payload["pType"] = pType;
+  payload["revision"] = revision;
   payload["url"] = buildResidentChatH5Url(id, conversationId, pType);
   uni.$emit(RESIDENT_CHAT_EVENT, payload);
+}
+
+function cancelPendingResidentChat(): void {
+  hasPendingOpen = false;
+  if (pendingOpenTimer != 0) clearTimeout(pendingOpenTimer);
+  pendingOpenTimer = 0;
+}
+
+/** 只有接收该代请求的当前宿主能消费它。 */
+export function acknowledgeResidentChatOpen(revision: number): boolean {
+  if (!hasPendingOpen || revision != pendingOpenRevision) return false;
+  cancelPendingResidentChat();
+  return true;
+}
+
+/** 打开失败时退回已存在的来源页，避免停在 iOS 空白中转页。 */
+function failPendingResidentChat(showFailure: boolean = true): void {
+  const revision = pendingOpenRevision;
+  cancelPendingResidentChat();
+  setResidentChatCoverActive(false);
+  if (showFailure) uni.showToast({ title: t("Mobile.Link.openFailed"), icon: "none" });
+  // 壳内切换失败时保留原会话，不要把用户带离聊天。
+  if (shellVisibleFlag) return;
+  if (openingNavigationInFlight) {
+    returnAfterOpeningNavigation = true;
+    return;
+  }
+  const url = returnAfterHideUrl;
+  if (url.length > 0 && isTopPageMatchingReturnUrl(url)) {
+    returnAfterHideUrl = "";
+    returnViaTabUrl = "";
+    return;
+  }
+  let delta = url.length > 0 ? findExistingReturnPageDelta(url) : 0;
+  if (url.length == 0) {
+    const pages = getCurrentPages();
+    if (pages.length >= 2) {
+      const top = `${pages[pages.length - 1].route}`;
+      const previous = `${pages[pages.length - 2].route}`;
+      if (top.indexOf("agent-detail") >= 0) delta = 1;
+      else if (top.indexOf("pages/index/index") >= 0 && previous.indexOf("agent-detail") >= 0 && pages.length >= 3) delta = 2;
+    }
+  }
+  if (delta > 0) {
+    acceptingResidentChatBack = true;
+    uni.navigateBack({
+      delta: delta,
+      success: (_res: any | null) => {
+        if (revision != pendingOpenRevision) return;
+        returnAfterHideUrl = "";
+        returnViaTabUrl = "";
+      },
+      fail: (_err: any | null) => {
+        if (revision == pendingOpenRevision && url.length > 0) navigateThenHideShell();
+      },
+      complete: (_res: any | null) => { acceptingResidentChatBack = false; },
+    });
+  } else if (url.length > 0) {
+    navigateThenHideShell();
+  }
 }
 
 /**
@@ -556,31 +651,53 @@ export function openResidentChat(
   pendingConversationId = conv;
   pendingPType = pType;
   hasPendingOpen = true;
+  pendingOpenRevision += 1;
+  if (pendingOpenTimer != 0) clearTimeout(pendingOpenTimer);
+  pendingOpenTimer = 0;
+  pendingOpenStartedAt = Date.now();
+  returnAfterOpeningNavigation = false;
+  if (openingNavigationInFlight) {
+    if (isCurrentPageIndex()) flushPendingResidentChat();
+    return;
+  }
   const sameSession = isSameResidentChatSession(idText, conv);
-  hideTabBarSafe();
   if (isCurrentPageIndex() || stageTaskChatHostActive.value) {
-    returnAfterHideUrl = "";
-    hasPendingOpen = false;
+    if (!shellVisibleFlag) returnAfterHideUrl = "";
     // 已在首页且同会话：直接揭开，勿先盖白遮罩再闪一下
     if (!sameSession) {
       setResidentChatCoverActive(true);
     }
-    emitOpen(idText, conv, pType);
+    flushPendingResidentChat();
     return;
   }
   // 跨 Tab / 分包回首页：过渡期仍盖白底，避免露出对话 Tab
   setResidentChatCoverActive(true);
   captureReturnPageBeforeSwitch();
+  openingNavigationInFlight = true;
+  openingNavigationRevision += 1;
+  const navigationRevision = openingNavigationRevision;
   // 任务页已是普通页面。success 里 flush，避免仅依赖 onShow 时序。
   uni.navigateTo({
     url: "/pages/index/index",
     success: (_res: any | null) => {
+      if (navigationRevision != openingNavigationRevision) return;
+      openingNavigationInFlight = false;
+      if (returnAfterOpeningNavigation) {
+        returnAfterOpeningNavigation = false;
+        failPendingResidentChat(false);
+        return;
+      }
       flushPendingResidentChat();
     },
     fail: (_err: any | null) => {
-      hasPendingOpen = false;
-      setResidentChatCoverActive(false);
-      emitOpen(idText, conv, pType);
+      if (navigationRevision != openingNavigationRevision) return;
+      openingNavigationInFlight = false;
+      if (returnAfterOpeningNavigation) {
+        returnAfterOpeningNavigation = false;
+        failPendingResidentChat(false);
+        return;
+      }
+      if (hasPendingOpen) failPendingResidentChat();
     },
   });
 }
@@ -592,8 +709,16 @@ export function flushPendingResidentChat(): void {
   if (!hasPendingOpen) {
     return;
   }
-  hasPendingOpen = false;
-  emitOpen(pendingId, pendingConversationId, pendingPType);
+  if (pendingOpenTimer != 0) clearTimeout(pendingOpenTimer);
+  pendingOpenTimer = 0;
+  const revision = pendingOpenRevision;
+  emitOpen(pendingId, pendingConversationId, pendingPType, revision);
+  if (!hasPendingOpen || revision != pendingOpenRevision) return;
+  if (Date.now() - pendingOpenStartedAt >= 5000) {
+    failPendingResidentChat();
+    return;
+  }
+  pendingOpenTimer = setTimeout((): void => { flushPendingResidentChat(); }, 150) as number;
 }
 
 /**
@@ -626,7 +751,10 @@ function resetResidentChatModuleState(): void {
   pendingId = "";
   pendingConversationId = "";
   pendingPType = "";
-  hasPendingOpen = false;
+  cancelPendingResidentChat();
+  returnAfterOpeningNavigation = false;
+  openingNavigationInFlight = false;
+  openingNavigationRevision += 1;
   setResidentChatVisibleFlag(false);
   loadedId = "";
   loadedConversationId = "";

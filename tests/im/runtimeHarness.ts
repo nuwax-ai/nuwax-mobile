@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import { transformSync } from "esbuild";
+import { videoBoxHeight } from "@/pages/message/components/chat-view-model/video-layout.uts";
 import { pictureContentHeight } from "@/pages/message/components/chat-view-model/picture-layout.uts";
 
 export function utsForPlatform(source: string, platform: string): string {
@@ -59,6 +60,8 @@ export const chatTimelineImports = {
   },
   chatForegroundPressure: { value: false },
   pictureContentHeight,
+  videoBoxHeight,
+  peekLocalVideoAspect: () => 0,
   isFileCardAtt: (name: string, _url: string) => name.length > 0,
   // IM sync 水位线（真实实现在 utils/im/imSeqWatermarks.uts，页面合并后推进）
   noteImLocalSeq: () => {},

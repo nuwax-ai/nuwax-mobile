@@ -249,6 +249,74 @@ it("allows retrying failed older history pages without resetting the chat", asyn
   expect(timeline.loadFailed.value).toBe(true);
 });
 
+function firstPageFixture(platform: string) {
+  const Timeline = loadUtsClass('pages/message/components/chat-view-runtime/chat-timeline.uts', 'ChatTimeline', {
+    ...chatTimelineImports,
+    setTimeout: () => 1, createListDiagnosticPerformance: () => ({ observeWindowFlush: vi.fn() }),
+  }, platform);
+  const restore = vi.fn();
+  const timeline = new Timeline({
+    session: { isChatActive: () => true, convId: { value: 'test' }, isGroupLike: { value: true } },
+    presentation: { isMine: () => false, dividerTimeOf: (i: number) => i === 0 ? '12:00' : '' },
+    gestures: { cancelChatRowPress: vi.fn() },
+    media: { restoreCachedChatWindowRow: restore, releaseChatWindowRow: vi.fn(), refreshChatWindowMedia: vi.fn() },
+  });
+  const rows = Array.from({ length: 20 }, (_, i) => Object.assign(new ImMsgRow(), {
+    msgId: String(i + 1), msgType: 'video', videoUrl: '/video/' + i, status: 1, videoAspect: 9 / 16,
+  }));
+  timeline.messages.value = rows;
+  timeline.syncChatWindowRows();
+  return { timeline, rows, restore };
+}
+
+it.each(['APP-ANDROID', 'APP-IOS', 'APP-HARMONY'])('mounts the latest viewport first and restores older rows on %s', platform => {
+  const { timeline, rows, restore } = firstPageFixture(platform);
+  // A network page can notify the list before the bottom anchor is written.
+  timeline.updateChatWindow(true);
+  const { start, end } = timeline.chatRenderWindow.value;
+  expect(start).toBeGreaterThan(0);
+  expect(end).toBe(rows.length);
+  expect(timeline.chatRows.value.count).toBe(20);
+  expect(timeline.chatRows.value.entries[0].spacerStyle.height).toBe(timeline.chatRowOffsets.at(start) + 'px');
+  expect(timeline.chatRows.value.entries.at(-1).message).toBe(rows.at(-1));
+  timeline.putChatAnchorInWindow('chat-bottom');
+  expect(restore).toHaveBeenCalledTimes(end - start);
+  expect(timeline.isChatRowDetailed('1')).toBe(false);
+  timeline.listSettled.value = true;
+  timeline.chatWindowAnchorUntil = 0;
+  timeline.chatScrolling.value = true;
+  const nextOffset = (start - 1) * (320 + 18 + 23) + 34;
+  timeline.chatLastScrollTop = nextOffset;
+  timeline.updateChatWindow();
+  const expanded = timeline.chatRenderWindow.value.start;
+  expect(expanded).toBeLessThan(start);
+  expect(timeline.chatRowOffsets.at(start - 1)).toBe(nextOffset);
+  timeline.chatLastScrollTop = timeline.chatRowOffsets.at(rows.length) - 800;
+  timeline.updateChatWindow();
+  expect(timeline.chatRenderWindow.value.start).toBe(expanded);
+  timeline.chatLastScrollTop = 0;
+  timeline.updateChatWindow();
+  expect(timeline.chatRows.value.entries[0].message).toBe(rows[0]);
+  expect(timeline.shouldPullHistoryFromTop()).toBe(true);
+  expect(timeline.chatRenderWindow.value.end).toBe(rows.length);
+  expect(restore).toHaveBeenCalledTimes(rows.length);
+  timeline.putChatAnchorInWindow('msg-15');
+  expect(timeline.isChatRowDetailed('15')).toBe(true);
+});
+
+it('leaves short conversations and unread or search entry targets fully addressable', () => {
+  for (const scenario of ['short', 'unread', 'search', 'collapsed']) {
+    const { timeline, rows } = firstPageFixture('APP-ANDROID');
+    if (scenario === 'short') rows.splice(3);
+    if (scenario === 'unread') timeline.unreadViewportRead = true;
+    if (scenario === 'search') timeline.pendingJumpId = '1';
+    if (scenario === 'collapsed') rows.slice(1).forEach(row => { row.revoked = true; });
+    timeline.syncChatWindowRows();
+    timeline.updateChatWindow(true);
+    expect(timeline.chatRenderWindow.value).toMatchObject({ start: 0, end: rows.length });
+  }
+});
+
 it('keeps the live history window bounded and tracks only actual window updates', () => {
   const observeWindowFlush = vi.fn();
   const Timeline = loadUtsClass('pages/message/components/chat-view-runtime/chat-timeline.uts', 'ChatTimeline', {

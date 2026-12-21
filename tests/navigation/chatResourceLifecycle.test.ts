@@ -55,6 +55,7 @@ function chatPage() {
     nextTick: (callback: () => void) => ticks.push(callback),
     clearAiContentHint() {},
     applyAiContentHintFromRoute() {},
+    registerVoteChatPage: () => () => {},
   });
   return {
     events,
@@ -301,30 +302,74 @@ it("opens the cloud assistant from the message pull and falls back when it is ab
   expect(emit).toHaveBeenNthCalledWith(1, "prepare-pull-chat", defaultUrl);
 });
 
+it("鸿蒙合并会话刷新期间的短暂切换，下拉时立即使用最新目标", () => {
+  vi.useFakeTimers();
+  const source = forPlatform(messageList, "APP-HARMONY");
+  const emit = vi.fn();
+  const target = { value: "first" };
+  const pull = execute(`
+    let messagePageDisposed = false;
+    let change;
+    function watch(_target, fn) { change = fn; }
+    ${source.slice(source.indexOf("  let pullTargetTimer"), source.indexOf("  function buildAgentChatUrl"))}
+    return { change, start: handlePullGestureStart };
+  `, { emit, pullChatTargetUrl: target });
+  pull.change("first", "");
+  expect(emit).toHaveBeenCalledWith("prepare-pull-chat", "first");
+  emit.mockClear();
+  target.value = "temporary";
+  pull.change(target.value, "first");
+  vi.advanceTimersByTime(100);
+  target.value = "second";
+  pull.change(target.value, "temporary");
+  vi.advanceTimersByTime(250);
+  expect(emit.mock.calls).toEqual([["prepare-pull-chat", "second"]]);
+  emit.mockClear();
+  target.value = "third";
+  pull.change(target.value, "second");
+  pull.start();
+  vi.advanceTimersByTime(300);
+  expect(emit.mock.calls).toEqual([["prepare-pull-chat", "third"], ["pull-gesture-start", true]]);
+});
+
 it("reuses the prepared chat when the message list returns to the same target", () => {
   const initialize = vi.fn();
   const unload = vi.fn();
+  const measurements = vi.fn();
+  const update = vi.fn();
   let promptSelection = 0;
   execute(`
     const harmonyPullCanOpenChat = true;
+    const pullChatRef = {value: { $callMethod: update }}, pullChatReady = true;
     let pullChatUrl = "", pullChatOptions = null, pullChatShown = false, stageChatEl = null;
     const stageAnimating = false, pullGestureActive = false, closeGestureActive = false;
     const pullChatPrepared = { value: false }, pullChatActive = { value: false }, pullChatKey = { value: 0 };
     ${body(messageList, "buildAgentChatUrl")}
-    ${["chatUrlParam", "makePullChatOptions", "mountPullChat", "preparePullChat"].map((name) => body(tabs, name)).join("\n")}
+    ${["chatUrlParam", "makePullChatOptions", "pullTargetChange", "tracePullTarget", "mountPullChat", "preparePullChat"].map((name) => body(tabs, name)).join("\n")}
     preparePullChat(buildAgentChatUrl(10, "same-chat", 1, "Agent", "20"));
     preparePullChat(buildAgentChatUrl(10, "same-chat", 1, "Agent", "20"));
+    preparePullChat(buildAgentChatUrl(10, "same-chat", 1, "New name", "20") + "&avatar=changed");
     preparePullChat(buildAgentChatUrl(10, "another-chat", 1, "Agent", "20"));
+    preparePullChat(buildAgentChatUrl(10, "another-chat", 1, "Agent", "21"));
   `, {
+    update,
     guidePromptQuery: () => `&guidePrompt=prompt-${++promptSelection}`,
     nextTick: (callback: () => void) => callback(),
     initPreparedChat: initialize,
     unloadPreparedChat: unload,
+    recordDiagnosticMeasurements: measurements,
     samplePullChatPrepare() {},
     samplePullChatReuse() {},
   });
-  expect(initialize.mock.calls).toEqual([[1, 0], [2, 0]]);
-  expect(unload).toHaveBeenCalledTimes(1);
+  expect(initialize.mock.calls).toEqual([[1, 0], [2, 0], [3, 0]]);
+  expect(unload).toHaveBeenCalledTimes(2);
+  expect(update.mock.calls).toEqual([["syncPullPresentation", "New name", "changed"]]);
+  expect(measurements.mock.calls.map(call => call[2])).toEqual([
+    "action=create reason=initial generation=1",
+    "action=reuse reason=presentation generation=1",
+    "action=replace reason=conversation generation=2",
+    "action=replace reason=peer generation=3",
+  ]);
 });
 
 it.each([
@@ -347,7 +392,7 @@ it.each([
     const currentShell = { value: shellNode as typeof shellNode | null };
     const source = forPlatform(tabs, platform);
     const methods = ["clearStageNodes", "resolveStageNodes", "resetPullStage",
-      "discardPreparedChat", "preparePullChat", "mountPullChat",
+      "discardPreparedChat", "preparePullChat", "mountPullChat", "pullTargetChange", "tracePullTarget", "chatUrlParam",
       "isPreparedChatCurrent", "initPreparedChat", "showPreparedChat", "handlePullGestureStart",
       "handlePullGestureMove", "applyPullFrame", "handlePullGestureEnd", "handlePullGestureCancel"];
     if (platform === "APP-HARMONY") methods.push("finishHarmonyPullFeedback", "clearHarmonyPullSettleTimer",
@@ -377,7 +422,7 @@ it.each([
     `, {
       props: { visible: true }, showCommercialTabs: { value: true }, isAppInBackground: () => false,
       nextTick: (fn: () => void) => ticks.push(fn),
-      makePullChatOptions: () => ({ convId: "42" }), samplePullChatPrepare: mount,
+      makePullChatOptions: () => ({ convId: "42" }), samplePullChatPrepare: mount, recordDiagnosticMeasurements() {},
       samplePullChatReuse() {},
       pullPreviewUrl: previewUrl, pullPreviewEl: { value: null }, pullShellEl: currentShell,
       pullDiagnostics: { start() {}, move() {}, record() {}, reject() {} }, pullShellFallback: fallback, uni: { getElementById: () => null },

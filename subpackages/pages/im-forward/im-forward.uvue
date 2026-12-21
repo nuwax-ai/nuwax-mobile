@@ -220,6 +220,7 @@
   import eventBus from "@/utils/eventBus";
   import { EVENT_TYPE } from "@/constants/event.constants";
   import { ImForwardAttachment, ImForwardItem, ImForwardSession, isValidImForwardTargets, takeImForwardSession } from "@/utils/im/imForwardSession";
+  import { ImForwardFavoriteItem } from "@/types/interfaces/favoriteForward.uts";
   import { finishIncomingShare, returnToIncomingSourceApp } from "@/utils/share/incomingShare";
   import { loadSharedLinkPreview, SharedLinkPreview, siteNameOfUrl } from "@/utils/share/linkPreview";
   import { generateFileUid, uploadSingleFile } from "@/utils/fileUploader";
@@ -302,6 +303,9 @@
       }
       return s.shareBody;
     }
+    if (s.mode == "favorite") {
+      return tCount("Mobile.Message.multiSelectedCount", s.favoriteCount > 0 ? s.favoriteCount : s.favorites.length);
+    }
     return tCount("Mobile.Message.multiSelectedCount", s.items.length);
   });
 
@@ -377,6 +381,18 @@
 
   function isLinkCardMode(s: ImForwardSession): boolean {
     return s.mode == "incoming_share" && linkCardUrl.value.length > 0 && s.attachments.length == 0;
+  }
+
+  /** 收藏链接卡片 body（与系统分享进来链卡片同字段口径，标题/描述/站点取自收藏本身）。 */
+  function buildFavoriteCardBody(item: ImForwardFavoriteItem): string {
+    const title = item.title.trim().length > 0 ? item.title.trim() : item.url;
+    let body = `{"kind":"link","title":${JSON.stringify(title)},"desc":${JSON.stringify(item.text.trim())},"actionUrl":${JSON.stringify(item.url)}`;
+    const host = siteNameOfUrl(item.url);
+    if (host.length > 0) {
+      body += `,"sourceName":${JSON.stringify(host)},"sourceHost":${JSON.stringify(host)},"fields":[{"label":"","value":${JSON.stringify(host)}}]`;
+    }
+    body += "}";
+    return body;
   }
 
   function buildLinkCardBody(): string {
@@ -471,15 +487,53 @@
     return isNaN(parsed) ? fallback : parsed;
   }
 
+  function copyTarget(row: FwTarget): FwTarget {
+    const out = new FwTarget();
+    out.kind = row.kind;
+    out.key = row.key;
+    out.convId = row.convId;
+    out.userId = row.userId;
+    out.peerUserId = row.peerUserId;
+    out.convType = row.convType;
+    out.name = row.name;
+    out.sub = row.sub;
+    out.avatarRaw = row.avatarRaw;
+    out.avatar = row.avatar;
+    out.avatarFailed = row.avatarFailed;
+    out.isGroup = row.isGroup;
+    return out;
+  }
+
+  /** 换行身份写回头像展示态：Android 上类实例字段原地改不触发渲染刷新（my-bots 同款），
+   *  失败回退默认头像、异步解析救回都必须整表换新数组才会上屏。 */
+  function applyRowAvatarState(key: string, avatar: string, failed: boolean): void {
+    const live = rows.value;
+    const next: FwTarget[] = [];
+    for (let i = 0; i < live.length; i++) {
+      const current = live[i];
+      if (current.key != key) {
+        next.push(current);
+        continue;
+      }
+      if (current.avatar == avatar && current.avatarFailed == failed) {
+        next.push(current);
+        continue;
+      }
+      const updated = copyTarget(current);
+      updated.avatar = avatar;
+      updated.avatarFailed = failed;
+      next.push(updated);
+    }
+    rows.value = next;
+  }
+
   function handleAvatarError(row: FwTarget): void {
-    row.avatarFailed = true;
+    applyRowAvatarState(row.key, row.avatar, true);
   }
 
   // ===== 目标行构建 =====
 
-  /** 批量解析头像展示地址（/api/f/ 受保护与远程 SVG；H5 裸连 <img> 会被 ORB 拦）。
-   * ★须在 rows.value 赋值后调、行取自 ref 数组（响应式代理实例），异步写回才会触发
-   * 渲染刷新——建行期 new 出的裸实例上写回不刷新（message.uvue resolveConvRowsIcons 同款）。 */
+  /** 批量解析头像展示地址（/api/f/ 受保护与远程 SVG；H5 裸连 <img> 会被 ORB 拦）。 */
   function resolveRowAvatars(): void {
     const live = rows.value;
     for (let i = 0; i < live.length; i++) {
@@ -488,10 +542,10 @@
       if (raw.length == 0 || row.avatar.length > 0) {
         continue;
       }
+      const key = row.key;
       resolveImAvatarDisplay(raw, 72).then((resolved: string) => {
-        if (resolved != raw && resolved != row.avatar) {
-          row.avatar = resolved;
-          row.avatarFailed = false; // 首帧失败可能已标死字母兜底，解析成功救回
+        if (resolved != raw) {
+          applyRowAvatarState(key, resolved, false); // 首帧失败可能已标死字母兜底，解析成功救回
         }
       });
     }
@@ -830,6 +884,19 @@
     return out + "…";
   }
 
+  function isDecimalDigits(value: string): boolean {
+    if (value.length == 0) {
+      return false;
+    }
+    for (let i = 0; i < value.length; i++) {
+      const code = value.charCodeAt(i);
+      if (code == null || code < 48 || code > 57) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   /** merge 快照 items → JSON 数组字符串（契约见 servers/im.uts apiImSendMergeForwardMsg：
    *  senderName/sendTime/msgType 必填，text ≤500 码点已截好，attachments 已滤空 url）。 */
   function buildItemsJson(items: ImForwardItem[]): string {
@@ -840,6 +907,10 @@
       }
       const it = items[i];
       json += `{"senderName":${JSON.stringify(it.senderName)},"sendTime":${it.sendTime},"msgType":"${it.msgType}"`;
+      if (isDecimalDigits(it.senderId)) {
+        // 雪花号原样拼数字字面量：服务端要求正整数，经 number/JSON.stringify 会丢精度
+        json += `,"senderId":${it.senderId}`;
+      }
       if (it.senderAvatar.length > 0) {
         json += `,"senderAvatar":${JSON.stringify(it.senderAvatar)}`;
       }
@@ -1187,6 +1258,73 @@
               }
             }
           }
+        }
+        if (!targetOk) {
+          anyFail = true;
+        }
+        if (sentAny) {
+          notifyConversationListRefresh(targetConvId);
+        }
+      }
+    } else if (s.mode == "favorite") {
+      // 收藏逐条转发：每条收藏独立发一条普通消息（文本 / 链接卡片 / 媒体 / 合并记录），
+      // 串行发送避免并发触发 IM_20005 限流。
+      for (let i = 0; i < targetConvIds.length; i++) {
+        if (deadTargets.indexOf(targetConvIds[i]) >= 0) {
+          continue;
+        }
+        const targetConvId = targetConvIds[i];
+        let targetOk = true;
+        let sentAny = false;
+        for (let m = 0; m < s.favorites.length; m++) {
+          const fav = s.favorites[m];
+          let ok = true;
+          if (fav.kind == "card") {
+            try {
+              const res = await apiImSendCardMsg(targetConvId, generateUUID(), buildFavoriteCardBody(fav));
+              ok = apiResCode(res) == SUCCESS_CODE;
+            } catch (_error) {
+              ok = false;
+            }
+          } else if (fav.kind == "image" || fav.kind == "video" || fav.kind == "audio" || fav.kind == "file") {
+            try {
+              const res = await apiImSendMediaMsg(
+                targetConvId,
+                fav.kind,
+                fav.url,
+                fav.fileName,
+                fav.fileSize,
+                fav.mime,
+                generateUUID(),
+              );
+              ok = apiResCode(res) == SUCCESS_CODE;
+            } catch (_error2) {
+              ok = false;
+            }
+          } else if (fav.kind == "merge_forward" && fav.mergeItemsJson.length > 2) {
+            try {
+              const res = await apiImSendMergeForwardMsg(targetConvId, fav.mergeTitle, fav.mergeItemsJson, generateUUID());
+              ok = apiResCode(res) == SUCCESS_CODE;
+            } catch (_error3) {
+              ok = false;
+            }
+          } else {
+            const text = fav.text.trim();
+            if (text.length == 0) {
+              continue;
+            }
+            try {
+              const res = await apiImSendTextMsg(targetConvId, text, generateUUID());
+              ok = apiResCode(res) == SUCCESS_CODE;
+            } catch (_error4) {
+              ok = false;
+            }
+          }
+          if (!ok) {
+            targetOk = false;
+            break;
+          }
+          sentAny = true;
         }
         if (!targetOk) {
           anyFail = true;

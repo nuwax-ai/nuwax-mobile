@@ -1,0 +1,496 @@
+<template>
+  <view :id="anchorId" class="note-rich-editor" :class="autoHeight ? 'note-rich-editor--auto' : 'note-rich-editor--fill'">
+    <!-- #ifndef MP-WEIXIN -->
+    <editor
+      ref="editorRef"
+      :id="editorId"
+      class="note-rich-editor__input"
+      :style="editorStyle"
+      :type="null"
+      :read-only="disabled"
+      :placeholder="placeholder"
+      @ready="handleEditorReady"
+      @input="handleEditorInput"
+      @focus="handleFocus"
+      @blur="handleBlur"
+      @statuschange="handleStatusChange"
+    />
+    <!-- #endif -->
+    <!-- #ifdef MP-WEIXIN -->
+    <textarea
+      :id="editorId"
+      class="note-rich-editor__textarea"
+      :value="value"
+      :placeholder="placeholder"
+      :maxlength="100000"
+      :disabled="disabled"
+      :auto-height="autoHeight"
+      :show-confirm-bar="false"
+      :disable-default-padding="true"
+      :adjust-position="false"
+      :hold-keyboard="true"
+      @input="handleTextareaInput"
+      @focus="handleFocus"
+      @blur="handleBlur"
+    />
+    <!-- #endif -->
+  </view>
+</template>
+
+<script setup lang="uts">
+  import { computed, getCurrentInstance, onUnmounted, ref, watch } from "vue";
+  import {
+    noteDeltaPlainText,
+    noteDeltaToMarkdown,
+    noteMarkdownPlainText,
+    noteMarkdownToDelta,
+    NoteEditorChange,
+    NoteEditorMarks,
+  } from "@/utils/favoriteNote.uts";
+
+  const props = withDefaults(defineProps<{
+    editorId: string;
+    anchorId?: string;
+    value?: string;
+    placeholder?: string;
+    disabled?: boolean;
+    autoHeight?: boolean;
+    formatTick?: number;
+    formatTarget?: string;
+    formatName?: string;
+    formatValue?: boolean;
+  }>(), {
+    anchorId: "",
+    value: "",
+    placeholder: "",
+    disabled: false,
+    autoHeight: false,
+    formatTick: 0,
+    formatTarget: "",
+    formatName: "",
+    formatValue: false,
+  });
+
+  const emit = defineEmits<{
+    (e: "change", change: NoteEditorChange): void;
+    (e: "focus"): void;
+    (e: "blur"): void;
+    (e: "marks", marks: NoteEditorMarks): void;
+  }>();
+
+  const componentInstance = getCurrentInstance();
+  const editorRef = ref<UniEditorElement | null>(null);
+  let editorContext: EditorContext | null = null;
+  let editorReady = false;
+  let localMarkdown = "";
+  let localPlainText = "";
+  let syncingContent = false;
+  let styleRetryTimer = 0;
+  let pendingFormatName = "";
+
+  /** 按可见文本估算多段笔记的编辑区高度（App 原生 editor 无 auto-height）。 */
+  function estimateHeightFromPlain(plainText: string): number {
+    let winWidth = 375;
+    try {
+      const info = uni.getWindowInfo();
+      if (info.windowWidth > 0) winWidth = info.windowWidth;
+    } catch (_e) {
+      winWidth = 375;
+    }
+    const avail = Math.max(80, winWidth - 32);
+    const lines = plainText.split("\n");
+    let rowCount = 0;
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      let width = 0;
+      for (let j = 0; j < line.length; j++) {
+        const codeValue = line.charCodeAt(j);
+        const code = codeValue != null ? codeValue : 0;
+        width += code > 0x2e7f ? 16.4 : 8.8;
+      }
+      let rows = Math.ceil((width * 1.06 + 1) / avail);
+      if (rows < 1) rows = 1;
+      rowCount += rows;
+    }
+    if (rowCount < 1) rowCount = 1;
+    return rowCount * 24 + 28;
+  }
+
+  const measuredHeight = ref<number>(52);
+  measuredHeight.value = estimateHeightFromPlain(noteMarkdownPlainText(props.value));
+
+  const editorStyle = computed((): UTSJSONObject => {
+    const style = new UTSJSONObject();
+    // iOS 上连字符键会被忽略，须用驼峰键关闭 editor 默认 200px 最小高度
+    style["minHeight"] = "0px";
+    if (props.autoHeight) {
+      const h = measuredHeight.value;
+      style["height"] = `${h}px`;
+      style["maxHeight"] = `${h}px`;
+    } else {
+      style["height"] = "100%";
+    }
+    return style;
+  });
+
+  function resolveEditorElement(): UniEditorElement | null {
+    const current = editorRef.value;
+    if (current != null) return current;
+    const element = uni.getElementById(props.editorId);
+    return element != null ? element as UniEditorElement : null;
+  }
+
+  function applyFormatInWeb(name: string, value: boolean): void {
+    // #ifdef H5 || WEB
+    const selector = `#${props.editorId}.ql-container, #${props.editorId} .ql-container`;
+    const root = document.querySelector(selector) as any | null;
+    if (root == null) return;
+    let q: any | null = null;
+    if (root.__quill != null) {
+      q = root.__quill;
+    } else {
+      const ctor = (window as any).Quill;
+      if (ctor != null && ctor.find != null) {
+        q = ctor.find(root);
+      }
+    }
+    if (q == null) return;
+    try {
+      if (document.activeElement != q.root) {
+        q.focus();
+      }
+      q.format(name, value);
+    } catch (_e) {
+      // 编辑器尚未挂载完成时忽略，下次输入后在编辑器内手动格式化
+    }
+    // #endif
+  }
+
+  function refreshEditorContents(): void {
+    if (editorContext == null || !editorReady) return;
+    editorContext!.getContents({
+      success: (res: UniEditorElementGetContentsOptionsRes): void => {
+        if (syncingContent) return;
+        const converted = noteDeltaToMarkdown(res.delta, -1);
+        if (converted.markdown == localMarkdown) return;
+        localPlainText = converted.plainText;
+        localMarkdown = converted.markdown;
+        if (props.autoHeight) {
+          const nextHeight = estimateHeightFromPlain(converted.plainText);
+          if (nextHeight != measuredHeight.value) {
+            measuredHeight.value = nextHeight;
+          }
+        }
+        const change = new NoteEditorChange();
+        change.value = converted.markdown;
+        change.cursor = -1;
+        emit("change", change);
+      },
+      fail: (_error: UniEditorElementOptionsFailRes): void => {},
+    });
+  }
+
+  function applyFormatScript(name: string, value: boolean): void {
+    const boolLiteral = value ? "true" : "false";
+    const js = `(function(){var root=document.querySelector('.ql-container');var q=root&&(root.__quill||(window.Quill&&window.Quill.find(root)));if(!q)return;try{if(document.activeElement!==q.root){q.focus();}q.format('${name}',${boolLiteral});}catch(e){}})();`;
+    // #ifdef APP
+    const editor = resolveEditorElement();
+    const web = editor != null ? editor.querySelector("web-view") : null;
+    if (web != null) (web as UniWebViewElement).evalJS(js);
+    // #endif
+    // #ifdef H5 || WEB
+    applyFormatInWeb(name, value);
+    // #endif
+    refreshEditorContents();
+  }
+
+  function buildInjectStyleScript(): string {
+    const common = ".ql-container{height:100%!important;min-height:0!important;max-height:100%!important;border:0!important}.ql-editor{box-sizing:border-box!important;padding:14px 16px!important;font-size:16px!important;line-height:24px!important;font-weight:400!important;font-family:sans-serif!important;color:#1f2329!important;background-color:#ffffff!important;-webkit-text-size-adjust:100%}.ql-editor.ql-blank::before{font-style:normal!important;font-weight:400!important;color:#b0aebc!important;font-size:16px!important;line-height:24px!important;left:16px!important;right:16px!important;top:14px!important}";
+    const layout = props.autoHeight
+      ? ".ql-container{height:auto!important;min-height:0!important;max-height:none!important;overflow:hidden!important}.ql-editor{height:auto!important;min-height:0!important;max-height:none!important;overflow-y:hidden!important}"
+      : ".ql-editor{height:100%!important;min-height:0!important;max-height:100%!important;overflow-y:auto!important}.ql-editor::-webkit-scrollbar{display:none!important;width:0!important;height:0!important}";
+    return `(function installStyle(attempt){var root=document.querySelector('.ql-container'),input=document.querySelector('.ql-editor');if(!document.head||!root||!input){if((attempt||0)<20)setTimeout(function(){installStyle((attempt||0)+1)},50);return;}var style=document.getElementById('nuwax-note-rich-editor-style');if(!style){style=document.createElement('style');style.id='nuwax-note-rich-editor-style';document.head.appendChild(style);}style.textContent=${JSON.stringify(common + layout)};})();`;
+  }
+
+  function injectEditorStyle(attempt: number): void {
+    // #ifdef APP
+    const editor = resolveEditorElement();
+    const web = editor != null ? editor.querySelector("web-view") : null;
+    if (web != null) {
+      (web as UniWebViewElement).evalJS(buildInjectStyleScript());
+      return;
+    }
+    if (attempt < 10) {
+      styleRetryTimer = setTimeout((): void => {
+        styleRetryTimer = 0;
+        injectEditorStyle(attempt + 1);
+      }, 120) as number;
+    }
+    // #endif
+  }
+
+  /** 程序化回填内容后把光标落到正文末尾（仅在编辑器原本持焦时，静默不动键盘）。 */
+  function moveCursorToEndSilently(): void {
+    // #ifdef APP
+    const editor = resolveEditorElement();
+    const web = editor != null ? editor.querySelector("web-view") : null;
+    if (web != null) {
+      (web as UniWebViewElement).evalJS("(function(){var root=document.querySelector('.ql-container');var q=root&&(root.__quill||(window.Quill&&window.Quill.find(root)));if(!q)return;try{if(document.activeElement===q.root){q.setSelection(Math.max(0,q.getLength()-1),0,'silent');}}catch(e){}})();");
+    }
+    // #endif
+    // #ifdef H5 || WEB
+    const selector = `#${props.editorId}.ql-container, #${props.editorId} .ql-container`;
+    const root = document.querySelector(selector) as any | null;
+    if (root != null) {
+      let q: any | null = null;
+      if (root.__quill != null) {
+        q = root.__quill;
+      } else {
+        const ctor = (window as any).Quill;
+        if (ctor != null && ctor.find != null) {
+          q = ctor.find(root);
+        }
+      }
+      if (q != null && document.activeElement == q.root) {
+        try {
+          q.setSelection(Math.max(0, q.getLength() - 1), 0, "silent");
+        } catch (_e) {
+          // 忽略选区设置失败
+        }
+      }
+    }
+    // #endif
+  }
+
+  function applyEditorMarkdown(markdown: string): void {
+    if (editorContext == null || !editorReady) return;
+    const delta = noteMarkdownToDelta(markdown);
+    syncingContent = true;
+    editorContext!.setContents({
+      delta: delta,
+      complete: (_res: any): void => {
+        syncingContent = false;
+        moveCursorToEndSilently();
+      },
+    });
+  }
+
+  function handleEditorReady(): void {
+    injectEditorStyle(0);
+    if (componentInstance == null || componentInstance.proxy == null) return;
+    uni.createEditorContextAsync({
+      id: props.editorId,
+      component: componentInstance.proxy,
+      success: (context: EditorContext): void => {
+        editorContext = context;
+        editorReady = true;
+        localMarkdown = props.value;
+        localPlainText = noteMarkdownPlainText(props.value);
+        applyEditorMarkdown(props.value);
+        if (pendingFormatName.length > 0) {
+          const name = pendingFormatName;
+          pendingFormatName = "";
+          applyFormatScript(name, props.formatValue);
+        }
+      },
+      fail: (_error: UniError): void => {},
+    });
+  }
+
+  function handleEditorInput(event: UniEditorInputEvent): void {
+    if (syncingContent) return;
+    const delta = event.detail.delta;
+    const plain = noteDeltaPlainText(delta);
+    // 与聊天页同口径：新旧纯文本后缀差分推导光标位置；纯样式变更不动光标
+    let cursorPlain = -1;
+    if (plain != localPlainText) {
+      let suffix = 0;
+      while (suffix < localPlainText.length && suffix < plain.length &&
+        localPlainText.charAt(localPlainText.length - suffix - 1) == plain.charAt(plain.length - suffix - 1)) {
+        suffix++;
+      }
+      cursorPlain = plain.length - suffix;
+      if (cursorPlain < 0) cursorPlain = 0;
+      if (cursorPlain > plain.length) cursorPlain = plain.length;
+    }
+    const converted = noteDeltaToMarkdown(delta, cursorPlain);
+    localPlainText = converted.plainText;
+    localMarkdown = converted.markdown;
+    if (props.autoHeight) {
+      const nextHeight = estimateHeightFromPlain(converted.plainText);
+      if (nextHeight != measuredHeight.value) {
+        measuredHeight.value = nextHeight;
+      }
+    }
+    const change = new NoteEditorChange();
+    change.value = converted.markdown;
+    change.cursor = cursorPlain < 0 ? -1 : converted.cursor;
+    emit("change", change);
+  }
+
+  function handleTextareaInput(event: Any): void {
+    if (syncingContent) return;
+    const input = event as UniInputEvent;
+    const cursorValue = input.detail.cursor as number | null;
+    localMarkdown = input.detail.value;
+    localPlainText = input.detail.value;
+    const change = new NoteEditorChange();
+    change.value = input.detail.value;
+    change.cursor = cursorValue != null ? cursorValue : -1;
+    emit("change", change);
+  }
+
+  function handleStatusChange(event: UniEditorStatusChangeEvent): void {
+    const detail = event.detail;
+    const marks = new NoteEditorMarks();
+    marks.editorId = props.editorId;
+    marks.bold = detail.bold == true;
+    marks.italic = detail.italic == true;
+    marks.strike = detail.strike == true;
+    marks.underline = detail.underline == true;
+    emit("marks", marks);
+  }
+
+  function handleFocus(): void {
+    emit("focus");
+  }
+
+  function handleBlur(): void {
+    emit("blur");
+  }
+
+  watch((): string => props.value, (value: string): void => {
+    if (value == localMarkdown) return;
+    localMarkdown = value;
+    localPlainText = noteMarkdownPlainText(value);
+    if (props.autoHeight) {
+      const nextHeight = estimateHeightFromPlain(localPlainText);
+      if (nextHeight != measuredHeight.value) {
+        measuredHeight.value = nextHeight;
+      }
+    }
+    applyEditorMarkdown(value);
+  });
+
+  watch((): number => props.formatTick, (_tick: number): void => {
+    if (props.formatTarget != props.editorId) return;
+    if (props.formatName.length == 0) return;
+    if (!editorReady) {
+      pendingFormatName = props.formatName;
+      return;
+    }
+    applyFormatScript(props.formatName, props.formatValue);
+  });
+
+  onUnmounted((): void => {
+    if (styleRetryTimer != 0) {
+      clearTimeout(styleRetryTimer);
+      styleRetryTimer = 0;
+    }
+    editorContext = null;
+    editorReady = false;
+  });
+</script>
+
+<style lang="scss" scoped>
+  .note-rich-editor {
+    width: 100%;
+    background-color: #ffffff;
+  }
+
+  .note-rich-editor--fill {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .note-rich-editor--auto {
+    min-height: 52px;
+  }
+
+  .note-rich-editor__input {
+    width: 100%;
+    min-height: 0px;
+    border: none;
+    background-color: #ffffff;
+    color: #1f2329;
+    font-size: 16px;
+    line-height: 24px;
+    box-sizing: border-box;
+  }
+
+  .note-rich-editor--fill .note-rich-editor__input {
+    flex: 1;
+    height: 100%;
+    min-height: 0px;
+  }
+
+  /* #ifdef H5 || WEB */
+  :deep(.note-rich-editor__input .ql-container) {
+    height: 100% !important;
+    min-height: 0 !important;
+    max-height: 100% !important;
+    border: none !important;
+    background-color: #ffffff !important;
+  }
+
+  .note-rich-editor--auto :deep(.note-rich-editor__input .ql-container) {
+    height: auto !important;
+    max-height: none !important;
+    overflow: hidden !important;
+  }
+
+  :deep(.note-rich-editor__input .ql-editor) {
+    padding: 14px 16px !important;
+    font-size: 16px !important;
+    line-height: 24px !important;
+    color: #1f2329 !important;
+    min-height: 0 !important;
+    box-sizing: border-box !important;
+    background-color: #ffffff !important;
+    -webkit-text-size-adjust: 100% !important;
+  }
+
+  .note-rich-editor--fill :deep(.note-rich-editor__input .ql-editor) {
+    height: 100% !important;
+    max-height: 100% !important;
+    overflow-y: auto !important;
+  }
+
+  .note-rich-editor--auto :deep(.note-rich-editor__input .ql-editor) {
+    height: auto !important;
+    max-height: none !important;
+    overflow-y: hidden !important;
+  }
+
+  :deep(.note-rich-editor__input .ql-editor.ql-blank::before) {
+    left: 16px !important;
+    right: 16px !important;
+    top: 14px !important;
+    font-style: normal !important;
+    font-weight: 400 !important;
+    color: #b0aebc !important;
+    font-size: 16px !important;
+    line-height: 24px !important;
+  }
+  /* #endif */
+
+  /* #ifdef MP-WEIXIN */
+  .note-rich-editor__textarea {
+    width: 100%;
+    box-sizing: border-box;
+    padding: 14px 16px;
+    font-size: 16px;
+    line-height: 24px;
+    color: #1f2329;
+    background-color: #ffffff;
+  }
+
+  .note-rich-editor--fill .note-rich-editor__textarea {
+    flex: 1;
+    height: 100%;
+    min-height: 0;
+  }
+  /* #endif */
+</style>

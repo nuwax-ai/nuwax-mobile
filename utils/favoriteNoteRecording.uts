@@ -1,0 +1,452 @@
+/**
+ * 笔记页录音：复用消息页语音笔记的原生 m4a 录音器与后台保活能力。
+ * App：VoiceNoteM4aRecorder（每段 m4a）+ 前台服务/长时任务/AudioSession 持续录制，支持退后台与息屏。
+ * 小程序：沿用 uni.getRecorderManager 录制 mp3。
+ */
+import { emptyI18nParams, t as translateFn } from "@/utils/i18n";
+import { pageSystemOverlay } from "@/utils/pageSystemOverlay.uts";
+import { MicrophonePermissionHelper } from "@/utils/permissionHelper";
+// #ifdef APP
+import {
+  VoiceNoteM4aRecorder,
+  beginVoiceNoteBackground,
+  endVoiceNoteBackground,
+  hideVoiceNoteNotify,
+  pollVoiceNoteNotifyAction,
+  updateVoiceNoteNotify,
+} from "@/uni_modules/nuwax-stream-pcm-player";
+// #endif
+// #ifdef APP-HARMONY
+import { openHarmonyMicPermissionSettings } from "@/uni_modules/nuwax-stream-pcm-player";
+// #endif
+// #ifdef APP-IOS
+import { StreamPcmRecorder } from "@/uni_modules/nuwax-stream-pcm-player";
+// #endif
+
+export class FavoriteNoteRecordResult {
+  ok: boolean = false;
+  path: string = "";
+  durationMs: number = 0;
+  extension: string = "m4a";
+}
+
+let active = false;
+let startedAtMs = 0;
+let activePath = "";
+let recorder: VoiceNoteM4aRecorder | null = null;
+let recordManager: RecorderManager | null = null;
+let managerStopHandler: ((res: any | null) => void) | null = null;
+let managerErrorHandler: ((err: any) => void) | null = null;
+let pendingStopResolve: ((path: string) => void) | null = null;
+
+function t(key: string): string {
+  return translateFn(key, emptyI18nParams(), "");
+}
+
+function showMicSettings(): void {
+  // #ifdef APP-ANDROID
+  const activity = UTSAndroid.getUniActivity();
+  if (activity != null) {
+    pageSystemOverlay.begin("android.permissionSettings", true);
+    UTSAndroid.gotoSystemPermissionActivity(activity, ["android.permission.RECORD_AUDIO"] as string[]);
+  }
+  // #endif
+  // #ifdef APP-HARMONY
+  pageSystemOverlay.begin("harmony.permissionSettings", true);
+  openHarmonyMicPermissionSettings();
+  // #endif
+  // #ifdef APP-IOS
+  pageSystemOverlay.begin("ios.authorizeSetting", true);
+  uni.openAppAuthorizeSetting({});
+  // #endif
+  // #ifdef MP-WEIXIN || MP-ALIPAY || MP-BAIDU || MP-TOUTIAO || MP-QQ
+  uni.openSetting({});
+  // #endif
+  // #ifdef H5 || WEB
+  MicrophonePermissionHelper.showGuide();
+  // #endif
+}
+
+function showMicGuide(): void {
+  uni.showModal({
+    title: t("Mobile.Voice.permissionRequired"),
+    content: t("Mobile.Voice.permissionContent"),
+    confirmText: t("Mobile.Voice.goToSettings"),
+    cancelText: t("Mobile.Common.cancel"),
+    success: (res) => {
+      if (res.confirm == true) {
+        showMicSettings();
+      }
+    },
+  });
+}
+
+/** 确保麦克风权限：已授权直接返回，首次弹系统窗，拒绝后引导系统设置。 */
+export async function ensureFavoriteNoteRecordPermission(): Promise<boolean> {
+  // #ifdef APP-ANDROID
+  const activity = UTSAndroid.getUniActivity();
+  if (activity == null) {
+    return false;
+  }
+  const permissions = ["android.permission.RECORD_AUDIO"] as string[];
+  if (UTSAndroid.checkSystemPermissionGranted(activity, permissions)) {
+    return true;
+  }
+  return await new Promise<boolean>((resolve) => {
+    pageSystemOverlay.begin("android.recordPermission", true);
+    UTSAndroid.requestSystemPermission(
+      activity,
+      permissions,
+      (allGranted: boolean, _granted: string[]) => {
+        pageSystemOverlay.end();
+        resolve(allGranted);
+      },
+      (doNotAskAgain: boolean, _denied: string[]) => {
+        pageSystemOverlay.end();
+        if (doNotAskAgain == true) {
+          showMicGuide();
+        }
+        resolve(false);
+      },
+    );
+  });
+  // #endif
+
+  // #ifdef APP-IOS
+  const authSetting = uni.getAppAuthorizeSetting();
+  if (authSetting.microphoneAuthorized == "authorized") {
+    return true;
+  }
+  if (authSetting.microphoneAuthorized == "denied") {
+    showMicGuide();
+    return false;
+  }
+  const probe = new StreamPcmRecorder();
+  pageSystemOverlay.begin("ios.recordPermission", true);
+  probe.requestRecordPermission();
+  return await new Promise<boolean>((resolve) => {
+    let pollTimer = 0;
+    pollTimer = setInterval(() => {
+      if (probe.permissionResolved()) {
+        clearInterval(pollTimer);
+        pollTimer = 0;
+        pageSystemOverlay.end();
+        const granted = probe.permissionGranted();
+        if (granted != true) {
+          showMicGuide();
+        }
+        resolve(granted);
+      }
+    }, 50);
+    setTimeout(() => {
+      if (pollTimer != 0) {
+        clearInterval(pollTimer);
+        pollTimer = 0;
+        pageSystemOverlay.end();
+        resolve(false);
+      }
+    }, 60000);
+  });
+  // #endif
+
+  // #ifdef APP-HARMONY
+  return await new Promise<boolean>((resolve) => {
+    pageSystemOverlay.begin("harmony.recordPermission", true);
+    UTSHarmony.requestSystemPermission(
+      ["ohos.permission.MICROPHONE"] as string[],
+      (allRight: boolean, _granted: string[]) => {
+        pageSystemOverlay.end();
+        resolve(allRight);
+      },
+      (doNotAskAgain: boolean, _denied: string[]) => {
+        pageSystemOverlay.end();
+        if (doNotAskAgain == true) {
+          showMicGuide();
+        }
+        resolve(false);
+      },
+    );
+  });
+  // #endif
+
+  // #ifdef MP-WEIXIN || MP-ALIPAY || MP-BAIDU || MP-TOUTIAO || MP-QQ
+  return await new Promise<boolean>((resolve) => {
+    uni.getSetting({
+      success: (res) => {
+        const setting = res.authSetting as UTSJSONObject;
+        if (setting["scope.record"] == true) {
+          resolve(true);
+          return;
+        }
+        if (setting["scope.record"] == false) {
+          showMicGuide();
+          resolve(false);
+          return;
+        }
+        uni.authorize({
+          scope: "scope.record",
+          success: () => {
+            resolve(true);
+          },
+          fail: () => {
+            resolve(false);
+          },
+        });
+      },
+      fail: () => {
+        resolve(false);
+      },
+    });
+  });
+  // #endif
+
+  // #ifdef H5 || WEB
+  const state = await MicrophonePermissionHelper.check();
+  if (state == "granted") {
+    return true;
+  }
+  if (state == "denied") {
+    showMicGuide();
+    return false;
+  }
+  const granted = await MicrophonePermissionHelper.request();
+  if (granted != true) {
+    const after = await MicrophonePermissionHelper.check();
+    if (after == "denied") {
+      showMicGuide();
+    }
+  }
+  return granted;
+  // #endif
+  return false;
+}
+
+export function isFavoriteNoteRecording(): boolean {
+  return active;
+}
+
+export function favoriteNoteRecordingElapsedMs(): number {
+  if (!active || startedAtMs <= 0) return 0;
+  return Math.max(0, Date.now() - startedAtMs);
+}
+
+export function favoriteNoteRecordingExtension(): string {
+  // #ifdef MP-WEIXIN
+  return "mp3";
+  // #endif
+  return "m4a";
+}
+
+export function isFavoriteNoteRecordingSupported(): boolean {
+  // #ifdef APP || MP-WEIXIN
+  return true;
+  // #endif
+  return false;
+}
+
+export function updateFavoriteNoteRecordingBackground(elapsedMs: number): void {
+  // #ifdef APP
+  try {
+    updateVoiceNoteNotify(true, elapsedMs);
+  } catch (_e) {
+    // ignore
+  }
+  // #endif
+}
+
+export function pollFavoriteNoteRecordingNotifyAction(): string {
+  // #ifdef APP
+  try {
+    return pollVoiceNoteNotifyAction();
+  } catch (_e) {
+    return "";
+  }
+  // #endif
+  return "";
+}
+
+function releaseManagerCallbacks(): void {
+  const manager = recordManager;
+  if (manager == null) return;
+  try {
+    if (managerStopHandler != null) manager.offStop(managerStopHandler);
+    if (managerErrorHandler != null) manager.offError(managerErrorHandler);
+  } catch (_e) {
+    // ignore
+  }
+  managerStopHandler = null;
+  managerErrorHandler = null;
+  recordManager = null;
+}
+
+export async function startFavoriteNoteRecording(): Promise<boolean> {
+  if (active) return true;
+  // #ifdef APP
+  if (recorder == null) {
+    recorder = new VoiceNoteM4aRecorder();
+  }
+  const stamp = `${Date.now()}`;
+  let path = "";
+  try {
+    path = await recorder!.start(`favorite-note-${stamp}`, stamp);
+  } catch (_e) {
+    path = "";
+  }
+  if (path.length == 0) {
+    return false;
+  }
+  activePath = path;
+  active = true;
+  startedAtMs = Date.now();
+  try {
+    beginVoiceNoteBackground();
+  } catch (_e) {
+    // 后台保活失败不阻断录音
+  }
+  updateFavoriteNoteRecordingBackground(0);
+  return true;
+  // #endif
+  // #ifdef MP-WEIXIN
+  try {
+    const manager = uni.getRecorderManager();
+    recordManager = manager;
+    managerStopHandler = (res: any | null): void => {
+      let path = "";
+      if (res != null) {
+        try {
+          const obj = res as UTSJSONObject;
+          const raw = obj["tempFilePath"];
+          if (raw != null) path = `${raw}`;
+        } catch (_e) {
+          path = "";
+        }
+      }
+      const resolve = pendingStopResolve;
+      pendingStopResolve = null;
+      if (resolve != null) resolve(path);
+    };
+    managerErrorHandler = (_err: any): void => {
+      const resolve = pendingStopResolve;
+      pendingStopResolve = null;
+      if (resolve != null) resolve("");
+    };
+    manager.onStop(managerStopHandler);
+    manager.onError(managerErrorHandler);
+    manager.start({
+      duration: 3600000,
+      sampleRate: 16000,
+      numberOfChannels: 1,
+      format: "mp3",
+    });
+    active = true;
+    startedAtMs = Date.now();
+    return true;
+  } catch (_e) {
+    active = false;
+    releaseManagerCallbacks();
+    return false;
+  }
+  // #endif
+  return false;
+}
+
+async function stopNativeRecorder(): Promise<string> {
+  // #ifdef APP
+  const stopRecorder = recorder;
+  if (stopRecorder == null) {
+    return "";
+  }
+  try {
+    const ok = await stopRecorder.stop();
+    if (ok == "1") {
+      return activePath;
+    }
+    try {
+      const sealed = await stopRecorder.seal(activePath);
+      return sealed == "1" ? activePath : "";
+    } catch (_sealError) {
+      return "";
+    }
+  } catch (_stopError) {
+    return "";
+  }
+  // #endif
+  // #ifdef MP-WEIXIN
+  return new Promise<string>((resolve) => {
+    const manager = recordManager;
+    if (manager == null) {
+      resolve("");
+      return;
+    }
+    pendingStopResolve = resolve;
+    try {
+      manager.stop();
+    } catch (_e) {
+      pendingStopResolve = null;
+      resolve("");
+    }
+  });
+  // #endif
+  // #ifndef APP || MP-WEIXIN
+  return "";
+  // #endif
+}
+
+function teardownBackground(): void {
+  // #ifdef APP
+  try {
+    hideVoiceNoteNotify();
+  } catch (_e) {
+    // ignore
+  }
+  try {
+    endVoiceNoteBackground();
+  } catch (_e) {
+    // ignore
+  }
+  // #endif
+}
+
+export async function stopFavoriteNoteRecording(): Promise<FavoriteNoteRecordResult> {
+  const result = new FavoriteNoteRecordResult();
+  result.extension = favoriteNoteRecordingExtension();
+  if (!active) return result;
+  active = false;
+  const startedAt = startedAtMs;
+  const path = await stopNativeRecorder();
+  const duration = startedAt > 0 ? Math.max(0, Date.now() - startedAt) : 0;
+  startedAtMs = 0;
+  let closedDuration = 0;
+  // #ifdef APP
+  try {
+    if (recorder != null) {
+      closedDuration = recorder!.takeClosedDurationMs();
+    }
+  } catch (_e) {
+    closedDuration = 0;
+  }
+  // #endif
+  activePath = "";
+  // #ifdef MP-WEIXIN
+  releaseManagerCallbacks();
+  // #endif
+  teardownBackground();
+  result.path = path;
+  result.durationMs = closedDuration > 0 ? closedDuration : duration;
+  result.ok = path.length > 0;
+  return result;
+}
+
+export async function cancelFavoriteNoteRecording(): Promise<void> {
+  if (!active) return;
+  const path = await stopFavoriteNoteRecording();
+  // #ifdef MP-WEIXIN
+  if (path.ok) {
+    try {
+      uni.getFileSystemManager().unlink({ filePath: path.path, success: () => {}, fail: () => {} });
+    } catch (_e) {
+      // ignore
+    }
+  }
+  // #endif
+}

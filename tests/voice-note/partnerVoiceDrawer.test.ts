@@ -1,3 +1,4 @@
+import { loadUtsClass } from "../im/runtimeHarness";
 import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
 import { transformSync } from "esbuild";
@@ -47,15 +48,26 @@ function setup() {
     },
     end(dx: number, pageFirst = false) {
       now += 10;
-      const event = { changedTouches: [point(dx)] };
+      const event = { changedTouches: [point(dx)], preventDefault: vi.fn() };
       if (pageFirst) api.handlePageTouchEnd(event);
       api.handleConvRowTouchEnd(row, event);
       if (!pageFirst) api.handlePageTouchEnd(event);
+      return event;
     },
     cancel(dx: number) { api.handlePageTouchCancel({ changedTouches: [point(dx)] }); },
     click() { api.handleConvRowClick(row); },
   };
 }
+
+it("prevents the touch-generated click before opening a conversation", () => {
+  const gesture = setup();
+  gesture.start();
+  const event = gesture.end(0);
+  expect(event.preventDefault).toHaveBeenCalledOnce();
+  expect(event.preventDefault.mock.invocationCallOrder[0]).toBeLessThan(
+    gesture.openConversation.mock.invocationCallOrder[0],
+  );
+});
 
 it.each([3, 6])("lets a row tap through after %i px of rightward movement", (distance) => {
   const gesture = setup();
@@ -97,4 +109,49 @@ it("does not start a drawer swipe from a cancel event", () => {
   gesture.cancel(7);
   expect(gesture.api.partnerVoiceOffset.value).toBe(0);
   expect(gesture.api.partnerVoiceDragging.value).toBe(false);
+});
+
+it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("%s 丢失抬手后恢复竖滑，切走时保留已打开的录音", platform => {
+  vi.useFakeTimers();
+  try {
+    const v = loadUtsClass("utils/voice-note/partnerVoiceDrawer.uts", `({
+      beginPartnerVoiceDrag, movePartnerVoiceDrag, endPartnerVoiceDrag, cancelPartnerVoiceDrag,
+      partnerVoiceScrollLock, partnerVoiceDragging, partnerVoiceOpen, partnerVoiceAlive, partnerVoiceOffset,
+      setPartnerVoiceRecording, partnerVoiceRecording
+    })`, {
+      ref: (value: unknown) => ({ value }), nextTick: (fn: () => void) => fn(),
+      uni: { getWindowInfo: () => ({ windowWidth: 390 }), vibrateShort: vi.fn() },
+    }, platform);
+    v.beginPartnerVoiceDrag(10, 100);
+    v.movePartnerVoiceDrag(80, 100);
+    vi.advanceTimersByTime(300);
+    v.movePartnerVoiceDrag(90, 100);
+    vi.advanceTimersByTime(300);
+    expect(v.partnerVoiceScrollLock.value).toBe(true);
+    vi.advanceTimersByTime(500);
+    expect(v.partnerVoiceScrollLock.value).toBe(false);
+    expect(v.partnerVoiceOffset.value).toBe(0);
+    const vertical = v.beginPartnerVoiceDrag(100, 100);
+    expect(v.movePartnerVoiceDrag(100, 20)).toBe(false);
+    v.endPartnerVoiceDrag(100, 20, vertical);
+
+    const open = v.beginPartnerVoiceDrag(0, 100);
+    v.movePartnerVoiceDrag(250, 100);
+    v.endPartnerVoiceDrag(250, 100, open);
+    vi.runAllTimers();
+    expect(v.partnerVoiceOpen.value).toBe(true);
+    v.setPartnerVoiceRecording(true);
+    const closing = v.beginPartnerVoiceDrag(390, 100);
+    v.movePartnerVoiceDrag(0, 100);
+    v.cancelPartnerVoiceDrag();
+    v.endPartnerVoiceDrag(0, 100, closing);
+    vi.runAllTimers();
+    expect(v.partnerVoiceOffset.value).toBe(390);
+    expect(v.partnerVoiceDragging.value).toBe(false);
+    expect(v.partnerVoiceScrollLock.value).toBe(false);
+    expect(v.partnerVoiceAlive.value).toBe(true);
+    expect(v.partnerVoiceRecording.value).toBe(true);
+  } finally {
+    vi.useRealTimers();
+  }
 });

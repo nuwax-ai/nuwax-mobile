@@ -14,9 +14,13 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("records request context with
   const [name, , route, , , fields] = write.mock.calls[0];
   expect([name, route]).toEqual(["request_failed", "pages/message/chat"]);
   expect(fields).toMatch(/^group=im_messages kind=timeout err_code=600003 duration_ms=\d+$/);
+  for (const operation of ["submit", "detail"]) {
+    report("pages/message/chat", "/api/vote/" + operation + "?id=secret", Date.now(), "5", "timeout secret");
+    expect(write.mock.lastCall![5]).toMatch(new RegExp("^group=im_vote_" + operation + " kind=timeout err_code=5 duration_ms=\\d+$"));
+  }
   enabled = false;
   reportHistory();
-  expect(write).toHaveBeenCalledOnce();
+  expect(write).toHaveBeenCalledTimes(3);
 });
 
 it("keeps the Harmony crash report if one attachment fails and recovers safe frames from the next", async () => {

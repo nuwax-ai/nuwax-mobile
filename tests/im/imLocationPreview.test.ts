@@ -1,0 +1,166 @@
+import { readFileSync } from "node:fs";
+import { stripTypeScriptTypes } from "node:module";
+import vm from "node:vm";
+import { afterEach, expect, it, vi } from "vitest";
+
+const session = vi.hoisted(() => ({ stamp: "one" }));
+vi.mock("@/utils/im/imSessionScope", () => ({
+  getImSessionStamp: () => session.stamp, IM_SESSION_CLEARED: "session-cleared",
+}));
+import { locationMapUrl, openLocationPreview, takeLocationPreview } from "@/utils/im/imLocationPreview";
+import { ImLocationCard, imLocationMarkerUrl } from "@/utils/im/imLocationCard";
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.useRealTimers();
+});
+
+it("keeps locations out of routes, ignores double taps and expires stale or cross-account requests", () => {
+  vi.useFakeTimers();
+  const navigateTo = vi.fn();
+  vi.stubGlobal("uni", { navigateTo });
+  const point = Object.assign(new ImLocationCard(), { latitude: 30.537333, longitude: 104.098958, name: "Private place" });
+  const id = (index: number) => {
+    const url = navigateTo.mock.calls[index][0].url;
+    expect(url).toMatch(/^\/subpackages\/pages\/im-location\/im-location\?id=\d+$/);
+    return url.split("=")[1];
+  };
+  openLocationPreview(point, false);
+  openLocationPreview(new ImLocationCard(), true);
+  expect(navigateTo).toHaveBeenCalledTimes(1);
+  expect(takeLocationPreview("bogus")).toBeNull();
+  expect(takeLocationPreview(id(0))).toMatchObject({ point, demo: false });
+  expect(takeLocationPreview(id(0))).toBeNull();
+  openLocationPreview(point, false);
+  session.stamp = "two";
+  expect(takeLocationPreview(id(1))).toBeNull();
+  openLocationPreview(point, false);
+  vi.advanceTimersByTime(10001);
+  expect(takeLocationPreview(id(2))).toBeNull();
+});
+
+it("跳转失败立即释放请求，过期回调和聊天行复用不会覆盖下一次预览", () => {
+  vi.useFakeTimers();
+  const navigateTo = vi.fn();
+  vi.stubGlobal("uni", { navigateTo });
+  const point = Object.assign(new ImLocationCard(), { name: "A" });
+  openLocationPreview(point, false);
+  const fail = navigateTo.mock.calls[0][0].fail;
+  fail();
+  openLocationPreview(point, false);
+  fail();
+  point.name = "B";
+  const id = navigateTo.mock.calls[1][0].url.split("=")[1];
+  expect(takeLocationPreview(id)?.point.name).toBe("A");
+});
+
+const demoUrl = locationMapUrl(new ImLocationCard(), true);
+
+it("演示使用本地标识，不传入消息地点，高德外链仅用于复制", () => {
+  const point = Object.assign(new ImLocationCard(), { name: "A&key=x#B", address: "private", longitude: 104, latitude: 30 });
+  const path = "/static/app/im-location/index.html#";
+  expect(locationMapUrl(point, false)).toBe(path + "104.000000,30.000000");
+  expect(locationMapUrl(point, true)).toBe(demoUrl);
+  expect(demoUrl).toBe(path + "demo");
+  const link = new URL(imLocationMarkerUrl(point));
+  expect(link.origin + link.pathname).toBe("https://uri.amap.com/marker");
+  expect(Object.fromEntries(link.searchParams)).toEqual({
+    position: "104,30", name: point.name, coordinate: "gaode", callnative: "0", src: "nuwax-im",
+  });
+});
+
+function mountMap() {
+  const script = readFileSync(new URL("../../subpackages/pages/im-location/location-web-map.uvue", import.meta.url), "utf8")
+    .split('<script setup lang="uts">')[1].split("</script>")[0].replace(/^import .*$/gm, "");
+  const hooks: Record<string, () => void> = {};
+  const map = vm.runInNewContext(stripTypeScriptTypes(script) + "\n;({loaded,loadError,failed})", {
+    defineEmits: () => vi.fn(),
+    defineProps: () => ({ source: demoUrl }),
+    ref: (value: unknown) => ({ value }),
+    onMounted: (fn: () => void) => { hooks.mount = fn; },
+    onUnmounted: (fn: () => void) => { hooks.unmount = fn; },
+    setTimeout, clearTimeout,
+  });
+  hooks.mount();
+  return { ...map, unmount: hooks.unmount };
+}
+
+it("忽略瓦片错误，入口失败或超时显示兜底，刷新后旧定时器不会影响新页面", () => {
+  vi.useFakeTimers();
+  const map = mountMap();
+  map.loadError({ detail: { url: "https://example.com/tile", fullUrl: demoUrl } });
+  vi.advanceTimersByTime(1);
+  expect(map.failed.value).toBe(false);
+  map.loadError({ detail: { url: "file:///bundle/static/app/im-location/index.html", fullUrl: "file:///bundle/" } });
+  vi.advanceTimersByTime(1);
+  expect(map.failed.value).toBe(true);
+  map.unmount();
+  const timeout = mountMap();
+  const closed = mountMap();
+  closed.unmount();
+  const retry = mountMap();
+  retry.loaded();
+  vi.advanceTimersByTime(15001);
+  expect(timeout.failed.value).toBe(true);
+  expect(closed.failed.value).toBe(false);
+  expect(retry.failed.value).toBe(false);
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+it("三人共享按秒更新头像，隐藏页面、切回单点和异常输入停止更新", () => {
+  const script = readFileSync(new URL("../../static/app/im-location/map.js", import.meta.url), "utf8");
+  const location = { hash: "#104.098958,30.537333" };
+  vi.useFakeTimers();
+  vi.setSystemTime(0);
+  let update = () => {};
+  let visibility = () => {};
+  const page = {
+    hidden: false,
+    getElementById: () => ({ clientWidth: 380, clientHeight: 520 }),
+    addEventListener: (_name: string, fn: () => void) => { visibility = fn; },
+  };
+  let render: () => any;
+  vm.runInNewContext(script, {
+    location,
+    document: page, navigator: { language: "zh-CN" }, Date, setInterval, clearInterval,
+    ResizeObserver: class { observe() {} },
+    window: { addEventListener: (name: string, fn: () => void) => { if (name === "hashchange") update = fn; } },
+    Vue: {
+      ref: (value: unknown) => ({ value }),
+      createApp: (component: any) => ({ mount: () => { render = component.setup(); } }),
+      h: (tag: string, props: unknown, children: unknown) => ({ tag, props, children }),
+      onMounted: (fn: () => void) => fn(), onUnmounted: () => {},
+    },
+  });
+  const pins = () => render().children.filter((node: any) => node?.tag === "span");
+  expect(pins()).toHaveLength(1);
+  location.hash = "#" + demoUrl.split("#")[1];
+  update();
+  expect(pins()).toHaveLength(3);
+  expect(pins()[0].props.style).toEqual({ left: "190px", top: "260px" });
+  const transforms = () => pins().map((pin: any) => pin.children.props.style.transform);
+  const first = transforms();
+  // At t=0 the local avatar is 40px west of its anchor. Locate must center
+  // the moving participant, rather than the original sample coordinate.
+  render!().children.find((node: any) => node?.tag === "button").props.onClick();
+  expect(pins()[0].props.style.left).toBe("230px");
+  vi.advanceTimersByTime(1000);
+  expect(transforms().every((value: string, i: number) => value !== first[i])).toBe(true);
+  page.hidden = true;
+  visibility();
+  expect(vi.getTimerCount()).toBe(0);
+  page.hidden = false;
+  visibility();
+  expect(vi.getTimerCount()).toBe(1);
+  location.hash = "#104.098958,30.537333";
+  update();
+  expect(pins()).toHaveLength(1);
+  expect(vi.getTimerCount()).toBe(0);
+  location.hash = "#104,30;105,30;106,30";
+  update();
+  expect(pins().every((pin: any) => pin.props.class === "pin")).toBe(true);
+  expect(vi.getTimerCount()).toBe(0);
+  location.hash = "#999,30;bad";
+  update();
+  expect(render!()).toBeNull();
+});

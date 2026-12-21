@@ -65,7 +65,7 @@ function setup(consent = true, initialToken = '', platforms?: string[]) {
   Object.assign(context, evaluate('utils/appEntryState.uts', [
     'appEntryStage', 'appEntryLoginReturn', 'attachAppEntry', 'detachAppEntry',
     'resolveAppEntryStage', 'activateAppEntryMain', 'hasAppEntryToken',
-    'isAppEntryLogin', 'showAppEntryLogin', 'takeAppEntryColdStart',
+    'isAppEntryLogin', 'showAppEntryLogin', 'takeAppEntryColdStart', 'markAppEntryReady', 'isAppEntryMainReady',
   ], context, platforms));
   // 底栏版本在模块加载时读租户配置缓存（applyCachedMainTabEdition），缓存读取用真实实现。
   Object.assign(context, evaluate('utils/workCommercial.uts', ['readCachedWorkCommercialEdition'], context, platforms));
@@ -138,6 +138,23 @@ describe('根页面冷启动生命周期', () => {
     const page = evaluate('pages/tab-shell/tab-shell.uvue', ['acceptPrivacy', 'pageVisible'], api);
     return { ...f, hooks, callbacks, page };
   }
+  it('推送只在当前根页实际就绪且已经进入主界面时放行', () => {
+    const f = root(true, 'token');
+    f.hooks.onLoad({}); f.hooks.onShow();
+    expect(f.api.isAppEntryMainReady()).toBe(false);
+    f.hooks.onReady();
+    expect(f.api.isAppEntryMainReady()).toBe(true);
+    f.api.showAppEntryLogin('');
+    expect(f.api.isAppEntryMainReady()).toBe(false);
+    const next = f.api.attachAppEntry();
+    f.hooks.onReady();
+    expect(f.api.isAppEntryMainReady()).toBe(false);
+    f.api.markAppEntryReady(next);
+    f.hooks.onUnload();
+    expect(f.api.isAppEntryMainReady()).toBe(true);
+    f.api.detachAppEntry(next);
+    expect(f.api.isAppEntryMainReady()).toBe(false);
+  });
   it.each(['', 'saved-token'])('普通冷启动 Token=%s 不进行跨页面跳转，首屏不等接口', token => {
     const f = root(true, token);
     f.hooks.onLoad({}); f.hooks.onShow(); f.hooks.onReady(); f.settle();

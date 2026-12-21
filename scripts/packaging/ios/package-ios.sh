@@ -51,6 +51,11 @@ export NUWAX_IOS_PUSH_PROVIDER="${NUWAX_IOS_PUSH_PROVIDER:-${NUWAX_IOS_VOIP_PUSH
 if [[ "$NUWAX_IOS_PUSH_PROVIDER" == unipush ]]; then
   : "${NUWAX_IOS_UNIPUSH_CLIENT_IPA:?Set NUWAX_IOS_UNIPUSH_CLIENT_IPA to a trusted base for com.nuwax.app}"
 fi
+if [[ "${NUWAX_IOS_FORMAL:-0}" == 1 ]]; then
+  python3 scripts/ios-share/prepare_local.py --mode distribution
+elif [[ -n "${NUWAX_IOS_QA_PROJECT:-}" || "${NUWAX_IOS_STANDALONE:-0}" == 1 ]]; then
+  python3 scripts/ios-share/prepare_local.py --mode development
+fi
 if [[ -z "${UNIAPPX_SDK_ROOT:-}" ]]; then
   bash scripts/packaging/ios/fetch-ios-sdk.sh
   export UNIAPPX_SDK_ROOT="$repo_root/out/ios-sdk/UniAppX-iOS@5.34"

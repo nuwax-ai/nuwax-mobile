@@ -17,7 +17,14 @@ async function writeCover(frame: image.PixelMap): Promise<string> {
     const name = `nuwax_video_cover_${Date.now()}_${Math.random()}.jpg`;
     const target = `${UTSHarmony.getUIAbilityContext().getApplicationContext().filesDir}/${name}`;
     const output = fs.openSync(target, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
-    try { fs.writeSync(output.fd, bytes); } finally { fs.closeSync(output); }
+    try {
+      try {
+        if (fs.writeSync(output.fd, bytes) != bytes.byteLength) throw new Error("VIDEO_COVER_WRITE");
+      } finally { fs.closeSync(output); }
+    } catch (_error) {
+      try { fs.unlinkSync(target); } catch (_missing) {}
+      return "";
+    }
     return `unifile://usr/${name}`;
   } finally { packer.release(); }
 }
@@ -26,7 +33,7 @@ class CoverInfo {
   seconds: number = 0;
 }
 
-async function extractFrame(extractor: media.AVMetadataExtractor, info: CoverInfo, metadataOnly: boolean): Promise<string> {
+async function extractFrame(extractor: media.AVMetadataExtractor, info: CoverInfo, metadataOnly: boolean, alternate: boolean = false): Promise<string> {
   const metadata = await extractor.fetchMetadata();
   const ms = metadata.duration != null ? parseFloat(metadata.duration!) : 0;
   if (Number.isFinite(ms) && ms > 0) info.seconds = ms / 1000;
@@ -39,7 +46,10 @@ async function extractFrame(extractor: media.AVMetadataExtractor, info: CoverInf
   if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) return "";
   const scale = Math.min(1, 320 / Math.max(width, height));
   const params: media.PixelMapParams = { width: Math.max(1, Math.floor(width * scale)), height: Math.max(1, Math.floor(height * scale)) };
-  const frame = await extractor.fetchFrameByTime(0, media.AVImageQueryOptions.AV_IMAGE_QUERY_NEXT_SYNC, params);
+  // 本地缩略图接口已尝试过零秒。复用备用提帧路径，短片最多取到时长的一半。
+  const timeUs = alternate && info.seconds > 0 ? Math.min(250000, Math.floor(info.seconds * 500000)) : 0;
+  const mode = timeUs > 0 ? media.AVImageQueryOptions.AV_IMAGE_QUERY_CLOSEST_SYNC : media.AVImageQueryOptions.AV_IMAGE_QUERY_NEXT_SYNC;
+  const frame = await extractor.fetchFrameByTime(timeUs, mode, params);
   try { return await writeCover(frame); } finally { frame.release(); }
 }
 
@@ -80,10 +90,10 @@ async function createCover(source: string, info: CoverInfo, metadataOnly: boolea
         try {
           const cover = await extractLocalScaledCover(path);
           try { await extractFrame(extractor, info, true); } catch (_error) {}
-          return cover;
+          if (cover.length > 0) return cover;
         } catch (_error) {}
       }
-      return await extractFrame(extractor, info, metadataOnly);
+      return await extractFrame(extractor, info, metadataOnly, true);
     } finally {
       try { await extractor.release(); } catch (_releaseError) {}
       if (fd >= 0) fs.closeSync(fd);

@@ -66,6 +66,7 @@ it("从右上角抽屉开关点击任务，收起引导浮层并按 peerAgentId 
 it("女娲会话在详情未返回原生 ID 时也能进入个人任务页", async () => {
   const view = chat({ peerTag: "CloudAssistant", peerUserId: "10000000001" });
   await view.session.loadConvInfo();
+  expect(view.navigation.subpageTabs.value[0].label).toBe("Mobile.TaskCenter.taskAi");
   view.tap();
   expect(view.navigateTo).toHaveBeenCalledExactlyOnceWith({ url: "/pages/task-center/task-center" });
 });

@@ -36,6 +36,7 @@ import {
 } from "@/utils/favoriteDetail.uts";
 import {
   applyNoteMarks,
+  extractFavoriteNoteFirstMedia,
   favoriteRowNoteLine,
   noteListKindOf,
   splitFavoriteNote,
@@ -541,6 +542,34 @@ describe("收藏列表", () => {
     ]);
     expect(source.slice(0, blocks[4].start) + "更新" + source.slice(blocks[4].end))
       .toBe("前文\n![image](/api/f/photo)\n[录音.mp3](/api/f/voice)\n更新");
+  });
+
+  it("笔记里的视频附件独立成块，并作为列表卡片缩略图", () => {
+    const note = "前言\n![video](/api/f/clip)\n![image](/api/f/cover)";
+    expect(splitFavoriteNote(note).map((block) => block.kind)).toEqual(["text", "video", "image"]);
+    const media = extractFavoriteNoteFirstMedia(note);
+    expect(media.kind).toBe("video");
+    expect(media.url).toBe("/api/f/clip");
+
+    const row = parseFavoriteListData({
+      items: [{ id: "61", itemType: "text", source: "direct", title: "旅行记录", summary: "前言", tags: [] }],
+    }, new Date()).rows[0];
+    const meta = new FavoriteSourceMeta();
+    meta.noteCoverUrl = "/api/f/cover";
+    meta.noteCoverIsVideo = true;
+    applyFavoriteLocalMeta(row, meta, "小明");
+    expect(row.coverUrl).toBe("/api/f/cover");
+    expect(row.noteCoverIsVideo).toBe(true);
+    expect(row.noteHasMedia).toBe(true);
+
+    const fallbackRow = parseFavoriteListData({
+      items: [{ id: "62", itemType: "text", source: "direct", title: "", summary: "![video](/api/f/clip)", tags: [] }],
+    }, new Date()).rows[0];
+    applyFavoriteLocalMeta(fallbackRow, null, "小明");
+    expect(fallbackRow.coverUrl).toBe("/api/f/clip");
+    expect(fallbackRow.noteCoverIsVideo).toBe(true);
+    expect(fallbackRow.noteHasMedia).toBe(true);
+    expect(fallbackRow.primaryText).not.toContain("![video]");
   });
 
   it("笔记工具栏：列表前缀切换与保存时按行包装样式", () => {

@@ -71,11 +71,8 @@
           @focus="onEditorFocus"
           @blur="onEditorBlur"
         />
-        <view v-else class="note-editor-attachment">
+        <view v-else class="note-editor-attachment" @longpress="removeEditorAttachment(block)">
           <favorite-note-content :text="block.text" />
-          <view class="note-editor-attachment__remove" @click="removeEditorAttachment(block)">
-            <svg-icon name="icon-X" size="14" unit="px" color="#33333c" />
-          </view>
         </view>
       </view>
     </scroll-view>
@@ -243,10 +240,23 @@
   import { apiResCode, apiResData } from "@/utils/apiResponse";
   import { emptyI18nParams, t as translateFn } from "@/utils/i18n";
   import { FavoriteSourceMeta } from "@/utils/favoriteSourceMeta.uts";
-  import { rememberFavoriteSource } from "@/utils/favoriteSourceStore.uts";
+  import { getFavoriteSourceMeta, persistFavoriteVideoCover, rememberFavoriteSource } from "@/utils/favoriteSourceStore.uts";
   import { enforceUploadSizeLimit, generateFileUid, uploadSingleFile } from "@/utils/fileUploader";
   import {
+    ensureAlbumMediaPermission,
+    ensureCameraPermission,
+    guideCameraPermissionSettings,
+    guideMixAlbumPermissionSettings,
+    isPermissionDeniedError,
+    MediaPermissionResult,
+  } from "@/pages/message/components/chat-view-model/media-permissions";
+// #ifdef APP-HARMONY
+  import { pickHarmonyAlbumMedia } from "@/uni_modules/nuwax-harmony-album-picker";
+// #endif
+  import {
     applyNoteMarks,
+    extractFavoriteNoteFirstMedia,
+    favoriteMediaLabelKey,
     favoriteRowNoteLine,
     FavoriteNoteBlock,
     splitFavoriteNoteEditor,
@@ -272,7 +282,7 @@
 
   const plusTiles = computed((): NotePlusTile[] => {
     const list = [] as NotePlusTile[];
-    list.push(makeTile("photo", "Mobile.Favorite.notePhoto", "icon-Image"));
+    list.push(makeTile("photo", "Mobile.Chat.album", "icon-Image"));
     list.push(makeTile("shoot", "Mobile.Favorite.noteShoot", "icon-Camera"));
     list.push(makeTile("location", "Mobile.Favorite.noteLocation", "icon-msg-pin"));
     list.push(makeTile("voice", "Mobile.Favorite.noteVoiceInput", "icon-Mic"));
@@ -339,6 +349,7 @@
   let recordingTimer = 0;
   let recordingManager: RecorderManager | null = null;
   let recordingCanceled = false;
+  const noteVideoPosters = new Map<string, string>();
 
   let saveTimer = 0;
   let saving = false;
@@ -394,6 +405,38 @@
     }
     lastFailToastAt = now;
     uni.showToast({ title: t("Mobile.Favorite.noteSaveFailed"), icon: "none" });
+  }
+
+  async function syncNoteCoverMeta(id: string): Promise<void> {
+    if (id.length == 0) {
+      return;
+    }
+    const existing = getFavoriteSourceMeta(id);
+    const media = extractFavoriteNoteFirstMedia(noteText.value);
+    let cover = "";
+    let isVideo = false;
+    let sourceUrl = "";
+    if (media.url.length > 0) {
+      sourceUrl = media.url;
+      if (media.kind == "video") {
+        isVideo = true;
+        const poster = noteVideoPosters.get(media.url);
+        if (poster != null && poster.length > 0) {
+          cover = await persistFavoriteVideoCover(id, poster);
+        } else if (existing != null && existing.noteCoverSourceUrl == media.url) {
+          cover = existing.noteCoverUrl;
+        }
+      } else {
+        cover = media.url;
+      }
+    }
+    const meta = existing != null ? existing : new FavoriteSourceMeta();
+    if (meta.noteCoverUrl != cover || meta.noteCoverSourceUrl != sourceUrl || meta.noteCoverIsVideo != isVideo) {
+      meta.noteCoverUrl = cover;
+      meta.noteCoverSourceUrl = sourceUrl;
+      meta.noteCoverIsVideo = isVideo;
+      rememberFavoriteSource(id, meta);
+    }
   }
 
   async function loadForEdit(): Promise<void> {
@@ -481,6 +524,7 @@
             const meta = new FavoriteSourceMeta();
             meta.sourceType = "direct";
             rememberFavoriteSource(id, meta);
+            await syncNoteCoverMeta(id);
           }
         } else {
           toastSaveFailed();
@@ -489,6 +533,7 @@
         const res = await apiFavoriteUpdateNote(favoriteId.value, payloadText);
         if (apiResCode(res) == SUCCESS_CODE) {
           lastSavedText = payloadText;
+          await syncNoteCoverMeta(favoriteId.value);
         } else {
           toastSaveFailed();
         }
@@ -625,75 +670,195 @@
     addPanelVisible.value = true;
   }
 
-  function appendImageToNote(url: string): void {
-    if (url.length == 0) {
+  function attachmentUploadNameOf(path: string, isVideo: boolean): string {
+    const segments = path.split("/");
+    let name = segments.length > 0 ? segments[segments.length - 1] : "";
+    if (name.length == 0) {
+      name = isVideo ? "video" : "image";
+    }
+    if (name.indexOf(".") < 0) {
+      name = `${name}${isVideo ? ".mp4" : ".jpg"}`;
+    }
+    return name;
+  }
+
+  function attachmentUrlOf(fileKey: string, fileUrl: string): string {
+    if (fileKey.length > 0) {
+      return fileKey.indexOf("/") == 0 || fileKey.indexOf("http://") == 0 || fileKey.indexOf("https://") == 0
+        ? fileKey
+        : `/api/f/${fileKey}`;
+    }
+    return fileUrl;
+  }
+
+  async function uploadPickedMedia(paths: string[], isVideos: boolean[], posters: string[]): Promise<void> {
+    if (paths.length == 0) {
       return;
     }
-    appendTextBlock(`![image](${url})`);
-  }
-
-  async function uploadPickedImage(path: string): Promise<void> {
     uni.showLoading({ title: "" });
     try {
-      const result = await uploadSingleFile(path, generateFileUid(), null, "");
-      uni.hideLoading();
-      if (!result.success || result.file == null) {
-        let reason = t("Mobile.FileUploader.uploadFailed");
-        if (result.error != null) {
-          const errText = `${result.error}`;
-          if (errText.length > 0) {
-            reason = errText;
+      for (let i = 0; i < paths.length; i++) {
+        const isVideo = isVideos[i] == true;
+        const displayName = attachmentUploadNameOf(paths[i], isVideo);
+        const result = await uploadSingleFile(paths[i], generateFileUid(), null, displayName);
+        if (!result.success || result.file == null) {
+          let reason = t("Mobile.FileUploader.uploadFailed");
+          if (result.error != null) {
+            const errText = `${result.error}`;
+            if (errText.length > 0) reason = errText;
           }
+          uni.showToast({ title: reason, icon: "none" });
+          continue;
         }
-        uni.showToast({ title: reason, icon: "none" });
-        return;
+        const file = result.file!!;
+        let fileKey = "";
+        if (file.key != null) {
+          fileKey = `${file.key}`;
+        }
+        const url = attachmentUrlOf(fileKey, file.url);
+        if (url.length == 0) {
+          uni.showToast({ title: t("Mobile.FileUploader.uploadFailed"), icon: "none" });
+          continue;
+        }
+        if (isVideo) {
+          const poster = posters.length > i ? posters[i] : "";
+          if (poster.length > 0) {
+            noteVideoPosters.set(url, poster);
+          }
+          appendTextBlock(`![video](${url})`);
+        } else {
+          appendTextBlock(`![image](${url})`);
+        }
       }
-      const file = result.file!!;
-      let fileKey = "";
-      if (file.key != null) {
-        fileKey = `${file.key}`;
-      }
-      const fileUrl = file.url.length > 0 ? file.url : (fileKey.length > 0 ? `/api/f/${fileKey}` : "");
-      if (fileUrl.length == 0) {
-        uni.showToast({ title: t("Mobile.FileUploader.uploadFailed"), icon: "none" });
-        return;
-      }
-      appendImageToNote(fileUrl);
     } catch (_e) {
-      uni.hideLoading();
       uni.showToast({ title: t("Mobile.FileUploader.uploadFailed"), icon: "none" });
+    } finally {
+      uni.hideLoading();
     }
   }
 
-  function pickImage(source: string): void {
-    const sourceTypes = source == "camera"
-      ? (["camera"] as ("album" | "camera")[])
-      : (["album"] as ("album" | "camera")[]);
-    uni.chooseImage({
-      sourceType: sourceTypes,
-      sizeType: ["compressed"],
-      count: 1,
-      success: (res) => {
-        const tempFiles = res.tempFiles;
-        const paths = res.tempFilePaths;
-        let path = "";
-        if (paths != null && paths.length > 0) {
-          const p = paths[0];
-          if (p != null && `${p}`.length > 0) {
-            path = `${p}`;
+  function pickCameraImage(): void {
+    ensureCameraPermission().then((result: MediaPermissionResult): void => {
+      if (result.granted != true) {
+        if (result.deniedForever == true) {
+          guideCameraPermissionSettings();
+        }
+        return;
+      }
+      uni.chooseImage({
+        sourceType: ["camera"],
+        sizeType: ["compressed"],
+        count: 1,
+        success: (res) => {
+          const tempFiles = res.tempFiles;
+          const paths = res.tempFilePaths;
+          let path = "";
+          if (paths != null && paths.length > 0) {
+            const p = paths[0];
+            if (p != null && `${p}`.length > 0) {
+              path = `${p}`;
+            }
           }
-        }
-        if (path.length == 0 && tempFiles != null && tempFiles.length > 0) {
-          const f = tempFiles[0];
-          if (f != null && f.path != null && `${f.path}`.length > 0) {
-            path = `${f.path}`;
+          if (path.length == 0 && tempFiles != null && tempFiles.length > 0) {
+            const f = tempFiles[0];
+            if (f != null && f.path != null && `${f.path}`.length > 0) {
+              path = `${f.path}`;
+            }
           }
+          if (path.length > 0) {
+            uploadPickedMedia([path] as string[], [false] as boolean[], [""] as string[]);
+          }
+        },
+        fail: (_err) => {},
+      });
+    });
+  }
+
+  function pickAlbumMedia(): void {
+    ensureAlbumMediaPermission("mix").then((result: MediaPermissionResult): void => {
+      if (result.granted != true) {
+        if (result.deniedForever == true) {
+          guideMixAlbumPermissionSettings();
         }
-        if (path.length > 0) {
-          uploadPickedImage(path);
-        }
-      },
-      fail: (_err) => {},
+        return;
+      }
+      // #ifdef APP-HARMONY
+      pickHarmonyAlbumMedia(
+        9,
+        (paths: string[], isVideos: boolean[], posters: string[]): void => {
+          uploadPickedMedia(paths, isVideos, posters);
+        },
+        (_code: string, _message: string): void => {},
+      );
+      return;
+      // #endif
+      // #ifdef APP-ANDROID || APP-IOS || MP-WEIXIN
+      uni.chooseMedia({
+        sourceType: ["album"],
+        mediaType: ["image", "video"],
+        count: 9,
+        success: (res) => {
+          const files = res.tempFiles;
+          if (files == null || files.length == 0) {
+            return;
+          }
+          const paths = [] as string[];
+          const isVideos = [] as boolean[];
+          const posters = [] as string[];
+          for (let i = 0; i < files.length; i++) {
+            const f = files[i];
+            if (f == null || f.tempFilePath == null || `${f.tempFilePath}`.length == 0) {
+              continue;
+            }
+            paths.push(`${f.tempFilePath}`);
+            isVideos.push(f.fileType == "video");
+            posters.push(f.thumbTempFilePath != null ? `${f.thumbTempFilePath}` : "");
+          }
+          uploadPickedMedia(paths, isVideos, posters);
+        },
+        fail: (err) => {
+          const message = err.errMsg != null ? err.errMsg : "";
+          if (err.errCode == 1101005 || isPermissionDeniedError(message)) {
+            guideMixAlbumPermissionSettings();
+          }
+        },
+      });
+      return;
+      // #endif
+      // #ifdef H5 || WEB
+      uni.chooseFile({
+        type: "file",
+        count: 9,
+        success: (res) => {
+          const tempFiles = res.tempFiles;
+          if (tempFiles == null || tempFiles.length == 0) {
+            return;
+          }
+          const paths = [] as string[];
+          const isVideos = [] as boolean[];
+          const posters = [] as string[];
+          for (let i = 0; i < tempFiles.length; i++) {
+            const f = tempFiles[i];
+            if (f == null || f.path == null || `${f.path}`.length == 0) {
+              continue;
+            }
+            const path = `${f.path}`;
+            const name = f.name != null && `${f.name}`.length > 0
+              ? `${f.name}`
+              : (path.split("/").pop() ?? "");
+            const labelKey = favoriteMediaLabelKey(name);
+            if (labelKey != "Mobile.Favorite.typeImage" && labelKey != "Mobile.Favorite.typeVideo") {
+              continue;
+            }
+            paths.push(path);
+            isVideos.push(labelKey == "Mobile.Favorite.typeVideo");
+            posters.push("");
+          }
+          uploadPickedMedia(paths, isVideos, posters);
+        },
+        fail: (_err) => {},
+      });
+      // #endif
     });
   }
 
@@ -1004,11 +1169,11 @@
   function onPlusTile(key: string): void {
     addPanelVisible.value = false;
     if (key == "photo") {
-      pickImage("album");
+      pickAlbumMedia();
       return;
     }
     if (key == "shoot") {
-      pickImage("camera");
+      pickCameraImage();
       return;
     }
     if (key == "favorite") {
@@ -1131,19 +1296,6 @@
 
   .note-editor-attachment {
     position: relative;
-    padding-right: 36px;
-  }
-
-  .note-editor-attachment__remove {
-    position: absolute;
-    top: 2px;
-    right: 0;
-    width: 32px;
-    height: 32px;
-    border-radius: 16px;
-    background-color: #f5f5f8;
-    align-items: center;
-    justify-content: center;
   }
 
   .note-fontbar {

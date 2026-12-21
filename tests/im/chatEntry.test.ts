@@ -208,19 +208,35 @@ it.each(['APP-ANDROID', 'APP-IOS', 'APP-HARMONY'])('resumes the pending first an
       historyDiagnostics: { stopScroll: noop }, recordChatLifecycle: noop, endLocateLoading: noop,
       markNewMsgTipSeen: noop, saveScrollMemo: noop,
     });
+    const Gestures = loadUtsClass('pages/message/components/chat-view-runtime/chat-gestures.uts', 'ChatGestures', {
+      ...chatTimelineImports, startChatVideoBackSwipe: noop, finishChatVideoBackSwipe: noop,
+      resetChatSwipeClickGuard: noop, markChatSwipeClickSwallowed: noop,
+    }, platform);
+    const longPress = vi.fn();
+    const gestures = new Gestures({ timeline, messageActions: { handleMsgLongPress: longPress } });
+    const drawer = vi.fn();
+    gestures.moreDrawerRef.value = { $callMethod: drawer };
     const session = new Session({
       timeline, composer: { closeGuidePromptSheet: noop, flushChatDraft: noop, toolPressedKey: {} },
       media: { cancelChatVideoFullscreenSettle: noop, chatAudio: { onHide: noop }, pauseChatVideos: noop },
-      voiceInput: { stopVoiceWaveTimer: noop, voiceStage: { value: 'editing' } }, gestures: {},
+      voiceInput: { stopVoiceWaveTimer: noop, voiceStage: { value: 'editing' } }, gestures,
       realtime: { readReporter: { clearTimer: noop, flushReadReportOnLeave: noop } },
       keyboard: { stopAndroidImePolling: noop, clearKbWatchdog: noop, cancelIosKbDebounce: noop, cancelIosKbShortHold: noop },
     });
     session.pageVisible = true;
+    const finger = { identifier: 1, screenX: 40, screenY: 110, clientX: 40, clientY: 110 };
+    gestures.handlePageTouchStart({ touches: [finger] });
+    gestures.handlePageTouchEnd({ touches: [], changedTouches: [{ ...finger, screenY: 60 }] });
+    expect(gestures.pageTapSwallowed()).toBe(true);
+    gestures.handleMsgTouchStart({ msgId: '10' }, { touches: [finger] });
     timeline.scrollToBottom();
     timeline.scrollToAnchorWithSettle('msg-10');
     // Both writes are queued. Hide after the old value is cleared but before nextTick.
     session.onPageHide();
-    await vi.advanceTimersByTimeAsync(400);
+    expect(drawer).toHaveBeenCalledWith('dismiss');
+    expect(gestures.pageTapSwallowed()).toBe(false);
+    await vi.advanceTimersByTimeAsync(600);
+    expect(longPress).not.toHaveBeenCalled();
     expect(timeline.listSettled.value).toBe(false);
     expect(timeline.deferredAnchor).toBe('msg-10');
     session.pageVisible = true;

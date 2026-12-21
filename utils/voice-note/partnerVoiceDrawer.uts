@@ -130,11 +130,14 @@ function unmountPartnerVoiceSurface(): void {
 
 /** 录音铺满整屏时，伙伴页（含底栏）右移一整屏。 */
 export function partnerVoiceMaxOffset(): number {
-  const width = Math.round(uni.getWindowInfo().windowWidth);
+  let width = 0;
+  try {
+    width = Math.round(uni.getWindowInfo().windowWidth);
+  } catch (_windowNotReady) {}
   // tab-shell setup 首拍在部分 Android 设备上早于窗口尺寸就绪，windowWidth 会短暂为 0。
   // 兜底 240 只能用于这一拍，不能写进缓存；否则华为 362dp 宽屏会永久只渲染 240dp，
   // 右侧露出 Stage 灰底。后续 onReady/onResize 重算时用真实宽度覆盖缓存。
-  if (width >= 240) {
+  if (Number.isFinite(width) && width >= 240) {
     maxOffsetPx = width;
     return maxOffsetPx;
   }
@@ -247,7 +250,7 @@ function beginPartnerVoiceSettle(open: boolean): void {
   settleTimer = setTimeout(() => {
     stepPartnerVoiceSettle(serial, epoch);
   }, 16);
-  const fallbackMs = settleDuration + partnerVoiceSettleFallbackMs + (partnerVoiceMoveIdleMs > 0 ? 400 : 400);
+  const fallbackMs = settleDuration + partnerVoiceSettleFallbackMs + 400;
   setTimeout(() => {
     if (serial != settleSerial || epoch != gestureEpoch) {
       return;
@@ -272,8 +275,40 @@ function partnerVoiceRestingOpen(offset: number): boolean {
   return offset >= max * partnerVoiceCommitRatio;
 }
 
+/** 只撤销未完成的拖动，保留面板挂载、录音会话和最近一次已提交的开关方向。 */
+export function cancelPartnerVoiceDrag(): void {
+  cancelPartnerVoiceRestWatch();
+  partnerVoiceClaimed = false;
+  if (!tracking && !partnerVoiceDragging.value && !partnerVoiceScrollLock.value) return;
+  dragToken += 1;
+  gestureEpoch += 1;
+  settleSerial += 1;
+  settlePaused = false;
+  hasPendingSettle = false;
+  velocity = 0;
+  partnerVoiceFromRecord.value = false;
+  finishPartnerVoiceSettle(partnerVoiceOpen.value);
+}
+
+/** 横向已锁定后才计时。连续滑动只更新最后一帧时间，不逐帧重建定时器。 */
+function watchPartnerVoiceRest(delay: number): void {
+  const token = dragToken;
+  restWatchTimer = setTimeout((): void => {
+    if (token != dragToken) return;
+    restWatchTimer = 0;
+    if (!tracking || !partnerVoiceDragging.value) return;
+    const elapsed = Date.now() - lastMoveAt;
+    if (elapsed >= 0 && elapsed < partnerVoiceMoveIdleMs) {
+      watchPartnerVoiceRest(partnerVoiceMoveIdleMs - elapsed);
+      return;
+    }
+    cancelPartnerVoiceDrag();
+  }, delay);
+}
+
 function notePartnerVoiceMotion(): void {
   lastMoveAt = Date.now();
+  if (partnerVoiceDragging.value && restWatchTimer == 0) watchPartnerVoiceRest(partnerVoiceMoveIdleMs);
 }
 
 /** 宽度变化后，已打开的录音层继续铺满；没有手指按下时不许停在半路。 */
@@ -393,6 +428,7 @@ export function beginPartnerVoiceDrag(x: number, y: number): number {
   }
   cancelPartnerVoiceAliveTimer();
   const stolen = tracking;
+  cancelPartnerVoiceRestWatch();
   dragToken = dragToken + 1;
   lastBeginAt = now;
   notePartnerVoiceMotion();
@@ -420,7 +456,6 @@ export function beginPartnerVoiceDrag(x: number, y: number): number {
   settleSerial = settleSerial + 1;
   cancelPartnerVoiceSettleTimer();
   partnerVoiceSettling.value = false;
-  cancelPartnerVoiceRestWatch();
   return dragToken;
 }
 
@@ -649,6 +684,7 @@ export function endPartnerVoiceDrag(x: number, y: number, token: number): void {
       applyPartnerVoiceOffset(startOffset + dx);
     }
   }
+  cancelPartnerVoiceRestWatch();
   const wasHorizontal = axis == "h";
   if (wasHorizontal) {
     syncPartnerVoiceHaptic();

@@ -42,7 +42,7 @@ function chatPage() {
     .replace(/^\s*import .*;\r?$/gm, "");
   const events: Record<string, (options?: unknown) => void> = {};
   const bindings = Object.fromEntries(
-    ["onLoad", "onReady", "onShow", "onHide", "onUnload", "onBackPress", "onUnmounted"]
+    ["onLoad", "onReady", "onShow", "onHide", "onUnload", "onBackPress", "onUnmounted", "onResize"]
       .map((name) => [name, (callback: (options?: unknown) => void) => { events[name] = callback; }]),
   );
   const ticks: (() => void)[] = [];
@@ -50,6 +50,7 @@ function chatPage() {
   const method = vi.fn();
   execute(script, {
     ...bindings,
+    usePageSafeAreaTop: () => vi.fn(),
     ref: () => current,
     nextTick: (callback: () => void) => ticks.push(callback),
     clearAiContentHint() {},
@@ -88,35 +89,97 @@ function tabStage(platform: string, prepared: boolean) {
   const getElementById = vi.fn(() => ({ style: { setProperty } }));
   const nativeScroll = vi.fn();
   const source = forPlatform(tabs.split('<script setup lang="uts">')[1], platform);
-  const methods = ["showContent", "hideContent"];
+  const win = { windowHeight: 700 };
+  const harmonyShellStyle = { value: "" };
+  const pullChatActive = { value: prepared };
+  const pullTaskActive = { value: false };
+  const methods = ["showContent", "hideContent", "refreshVisibleLayout", "syncRestingStage", "screenHeight",
+    "cancelUncommittedPull", "handleTaskPullStart", "handleTaskPullMove", "paintTaskPull", "resetTaskStage"];
+  if (platform === "APP-HARMONY") methods.push("finishHarmonyStageCommit", "harmonyTransition", "hideHarmonyChatForTask", "restoreHarmonyChatAfterTask");
+  else methods.push("translatePullShell", "clearShellTransform", "placeShellHome");
   if (platform !== "APP-HARMONY") methods.push("setStageHitTesting");
   const api = execute(`
     let safeArea = { value: null }, contentMounted = true, contentReady = true, stageAnimating = false;
-    let chatPressureRecoveryTimer = 0, contentVisibilityRevision = 0, stageShellEl = null, stageChatEl = null;
+    let chatPressureRecoveryTimer = 0, contentVisibilityRevision = 0, stageShellEl = node, stageChatEl = null;
+    const stageTabBarEl = null, stageShellFadeEl = null, stagePullHintEl = null, stageScrimEl = null;
+    let pullGestureActive = false, taskPulling = false, taskCloseActive = false, closeGestureActive = false, recordDragToken = 0;
+    let taskArmed = false, taskReachedTrigger = false, taskHapticFired = false, harmonyChatHiddenForTask = false;
+    const harmonyTabBarStyle = {}, harmonyChatStyle = {}, harmonyTaskStyle = {}, harmonyShellFadeStyle = {};
+    const harmonyScrimStyle = {}, harmonyPullHintStyle = {}, pullStageTask = {}, pullHintReached = {};
+    const PULL_TRIGGER_PX = 132, PULL_CHAT_BASE_SCALE = .7, SCRIM_DIM_OPACITY = .3, pullHintTopPx = 0, PULL_HINT_BACKGROUND_COLOR = "";
     ${methods.map((name) => body(source, name)).join("\n")}
-    return { show: showContent, hide: hideContent };
+    return { show: showContent, hide: hideContent, start: handleTaskPullStart, move: handleTaskPullMove,
+      cancel: cancelUncommittedPull, pulling: () => taskPulling };
   `, {
     props,
     showCommercialTabs: { value: true },
     pullChatPrepared: { value: prepared },
-    pullChatActive: { value: true },
+    pullChatActive, pullTaskActive, pullTaskPrepared: { value: true }, activeIndex: { value: 2 },
+    pullShellEl: { value: null }, pullShellFallback: { value: "" }, node: { style: { setProperty } }, harmonyShellStyle,
+    partnerVoiceAlive: { value: false }, cancelPartnerVoiceDrag() {}, syncPageTop() {}, setNodeTransition() {},
+    invalidateShellHome() {}, clearStageAnimationTimer() {}, resolveStageNodes() {}, setStageTransition() {},
+    taskBackNode: () => null, pullHintProgress: () => 0, scheduleClearShellTransform() {},
     mainTabPageVisible: { value: false },
     mainTabActivePath: { value: "/pages/message/message" },
     nextTick: (callback: () => void) => ticks.push(callback),
     isAppInBackground: () => false,
-    uni: { getElementById },
+    uni: { getElementById, getWindowInfo: () => win },
     syncMainTabEdition() {}, readMainTabSafeArea() {}, syncNativeTabBarState() {}, syncMainTabLocation() {},
     recordDiagnosticTabShow() {}, showPreparedChat() {}, promptLoginGuide() {}, peekLoginCheckPending: () => false,
     hidePreparedChat() {}, scheduleChatPressureRecovery() {}, setAndroidScrollInteractionEnabled: nativeScroll,
   });
-  return { ...api, props, nativeScroll, getElementById, setProperty, flush: () => ticks.splice(0).forEach((callback) => callback()) };
+  return { ...api, props, win, pullTaskActive, harmonyShellStyle, nativeScroll, getElementById, setProperty, flush: () => ticks.splice(0).forEach((callback) => callback()) };
 }
 
-it("restores a prepared Harmony chat with no DOM lookup", () => {
-  const tab = tabStage("APP-HARMONY", true);
+const platforms = ["APP-IOS", "APP-ANDROID", "APP-HARMONY"];
+it.each(platforms)("%s 隐藏或切换 Tab 会撤销发现页未提交的下拉并忽略迟到位移", platform => {
+  const tab = tabStage(platform, false);
+  tab.start();
+  tab.move(84);
+  expect(tab.pulling()).toBe(true);
+  tab.props.visible = false;
+  tab.hide();
+  tab.start();
+  tab.props.visible = true;
   tab.show();
   tab.flush();
-  expect(tab.getElementById).not.toHaveBeenCalled();
+  tab.move(120);
+  expect(tab.pulling()).toBe(false);
+  if (platform === "APP-HARMONY") expect(tab.harmonyShellStyle.value).toContain("transform: none; pointer-events: auto");
+  else expect(tab.setProperty).toHaveBeenLastCalledWith("pointer-events", "auto");
+  tab.start();
+  tab.move(84);
+  tab.cancel();
+  expect(tab.pulling()).toBe(false);
+});
+
+it.each(platforms)("%s 仅恢复当前已提交层，隐藏期间改变高度后重新校准", platform => {
+  vi.useFakeTimers();
+  for (const chat of [true, false]) {
+    const tab = tabStage(platform, chat);
+    tab.pullTaskActive.value = !chat;
+    tab.show();
+    tab.props.visible = false;
+    tab.hide();
+    tab.flush();
+    expect(tab.setProperty).not.toHaveBeenCalled();
+    tab.win.windowHeight = 0;
+    tab.props.visible = true;
+    tab.show();
+    tab.flush();
+    expect(tab.setProperty).not.toHaveBeenCalled();
+    expect(tab.harmonyShellStyle.value).toBe("");
+    tab.win.windowHeight = 840;
+    vi.advanceTimersByTime(150);
+    if (platform === "APP-HARMONY") {
+      expect(tab.getElementById).not.toHaveBeenCalled();
+      expect(tab.harmonyShellStyle.value).toContain("translateY(840px); pointer-events: none");
+    } else {
+      expect(tab.setProperty).toHaveBeenCalledWith("transform", "translateY(840px)");
+      expect(tab.setProperty).toHaveBeenCalledWith("pointer-events", "none");
+    }
+    if (chat) expect(tab.nativeScroll).toHaveBeenLastCalledWith("im-chat-body", true);
+  }
 });
 
 it("ends each Harmony top pull once and drops canceled or horizontal gestures", () => {
@@ -303,7 +366,7 @@ it.each([
       const pullChatRef = { value: null }, PULL_TRIGGER_PX = 182, PULL_FAST_MIN_PX = 142, PULL_FAST_VELOCITY = 900;
       let stageShellEl = null, stageTaskEl = null;
       let stageShellFadeEl = null, stageScrimEl = null, stagePullHintEl = null, stageTabBarEl = null;
-      const pullTaskPrepared = { value: false };
+      const pullTaskPrepared = { value: false }, pullTaskActive = { value: false }, taskPulling = false;
       let stageAnimationTimer = 0;
       const STAGE_DURATION_MS = 200;
       function unloadPreparedChat() { pullChatReady = false; pullChatRef.value = null; }
@@ -531,4 +594,52 @@ it("ignores a duplicate end event after a completed swipe", () => {
   gestures.handlePageTouchEnd({ touches: [], changedTouches: [finger(250, 402, 1)] });
   gestures.handlePageTouchEnd({ touches: [], changedTouches: [finger(45, 402, 0)] });
   expect(calls.some((call) => call.name === "open" || call.name === "close")).toBe(false);
+});
+
+it.each(platforms)("%s 隐藏时立即移除透明抽屉的触摸拦截，恢复后可再次正常展开", platform => {
+  vi.useFakeTimers();
+  const source = forPlatform(readFileSync("components/chat-more-drawer/chat-more-drawer.uvue", "utf8"), platform);
+  const drawer = execute(source.slice(source.indexOf("  const rendered = ref"), source.indexOf("  function handleAction(")) + `
+    return { beginOpenDrag, updateOpenDrag, endOpenDrag, dismiss, open, layerActive, maskOpacity };
+  `, {
+    ref: (value: unknown) => ({ value }), computed: (get: () => unknown) => ({ get value() { return get(); } }),
+    setChatMoreDrawerShown: vi.fn(), uni: { getWindowInfo: () => ({ windowWidth: 390 }) },
+  });
+  drawer.beginOpenDrag();
+  drawer.updateOpenDrag(30);
+  drawer.updateOpenDrag(0);
+  expect(Number(drawer.maskOpacity.value)).toBe(0);
+  expect(drawer.layerActive.value).toBe(true);
+  drawer.dismiss();
+  drawer.endOpenDrag(false);
+  vi.runAllTimers();
+  expect(drawer.layerActive.value).toBe(false);
+  drawer.open();
+  vi.runAllTimers();
+  expect(drawer.maskOpacity.value).toBe("1");
+  expect(drawer.layerActive.value).toBe(true);
+});
+
+it("iOS 仅列表收到取消事件时结束抽屉跟手，下一次单指仍可翻页", () => {
+  const Gestures = loadUtsClass("pages/message/components/chat-view-runtime/chat-gestures.uts", "ChatGestures", {
+    ref: (value: unknown) => ({ value }), resetChatSwipeClickGuard: vi.fn(), startChatVideoBackSwipe: vi.fn(),
+    finishChatVideoBackSwipe: vi.fn(), markChatSwipeClickSwallowed: vi.fn(), uni: { hideKeyboard: vi.fn() },
+  }, "APP-IOS");
+  const load = vi.fn(), drawer = vi.fn();
+  const g = new Gestures({
+    timeline: { shouldPullHistoryFromTop: () => true, handleLoadOlder: load },
+    keyboard: { dismissInputLift() {} },
+  });
+  g.moreDrawerRef.value = { $callMethod: drawer };
+  const first = finger(200, 300, 1);
+  g.handleBodyTouchStart({ touches: [first] });
+  g.handlePageTouchMove({ touches: [finger(170, 300, 1)], preventDefault() {} });
+  g.handlePageTouchCancel({ touches: [], changedTouches: [first] }, true);
+  expect(drawer).toHaveBeenLastCalledWith("endOpenDrag", false);
+  g.resetPageGestures();
+  g.handleBodyTouchEnd({ touches: [], changedTouches: [finger(200, 370, 1)] });
+  expect(load).not.toHaveBeenCalled();
+  g.handleBodyTouchStart({ touches: [finger(200, 300, 2)] });
+  g.handleBodyTouchEnd({ touches: [], changedTouches: [finger(200, 370, 2)] });
+  expect(load).toHaveBeenCalledExactlyOnceWith(true);
 });

@@ -534,6 +534,13 @@ export class ChatTimeline {
   }
 
 
+  // onPageShow 与 App 恢复先后顺序不固定。只消费已挂起的目标，重复通知不重置阅读位置。
+  resumeDeferredAnchor(): void {
+    if (this.deferredAnchor.length > 0 && this.view.session.isChatActive()) {
+      this.scrollToAnchorWithSettle(this.deferredAnchor);
+    }
+  }
+
   watchChatWindow(): void {
     watch((): boolean => this.chatRenderProtected.value, (active: boolean): void => {
       if (!this.view.session.isChatCurrent()) return;
@@ -546,7 +553,9 @@ export class ChatTimeline {
       }
     });
     watch((): number => appForegroundRevision.value, (): void => {
-      if (this.view.session.isChatCurrent() && this.view.session.chatInitialized) this.recordChatLifecycle("resume");
+      if (!this.view.session.isChatCurrent() || !this.view.session.chatInitialized) return;
+      this.recordChatLifecycle("resume");
+      this.resumeDeferredAnchor();
     });
     watch((): ChatWindowView | null => this.captureChatWindow.value ? this.chatRows.value : null,
       (window: ChatWindowView | null): void => {
@@ -602,7 +611,15 @@ export class ChatTimeline {
     this.chatPlayingVideos.value = [];
   }
 
+  // 同一轮触摸可能同时触发 scroll、scrolltoupper 和 touchend。消费一次后，
+  // 位置校正引发的后续事件不能连翻。原生接管手势可能派发 cancel，保留惯性滚动窗口。
+  private readonly HISTORY_GESTURE_MS = 1500;
+  private historyGestureUntil = 0;
+
   shouldPullHistoryFromTop(): boolean {
+    // #ifdef APP
+    this.historyGestureUntil = this.listSettled.value && !this.historyLock.value ? Date.now() + this.HISTORY_GESTURE_MS : 0;
+    // #endif
     this.chatWindowAnchorUntil = 0;
     return this.listSettled.value && this.chatRenderWindow.value.start == 0 &&
       this.chatLastScrollTop <= this.chatRowsOrigin + 50;
@@ -1048,6 +1065,7 @@ export class ChatTimeline {
   // #endif
 
   scrollToAnchorWithSettle(anchorId: string, followLatest: boolean = false): void {
+    this.historyGestureUntil = 0;
     this.cancelSettle();
     if (!this.canSettleEntry()) {
       this.deferredAnchor = anchorId;
@@ -1247,6 +1265,8 @@ export class ChatTimeline {
     if (this.historyLock.value != true) return;
     this.historyLock.value = false;
     // #ifdef APP-IOS
+    // 未安装守卫时原生布局还没更新，不能用旧 scrollTop 覆盖刚设置的回退锚点。
+    if (reason == "no-anchor") return;
     // 程序化锚点补偿可能不派发 scroll；解锁时同步实际位置和消息窗口。
     if (this.view.session.isChatActive()) {
       const body = uni.getElementById("im-chat-body");
@@ -1260,6 +1280,8 @@ export class ChatTimeline {
   }
 
   private engageHistoryLock(): void {
+    // 上一页的校正回调必须在本次加锁前结束，避免旧回调误解新锁。
+    this.releasePrependAnchor();
     this.historyLock.value = true;
     if (this.historyLockCapTimer != 0) clearTimeout(this.historyLockCapTimer);
     this.historyLockCapTimer = setTimeout((): void => {
@@ -1301,6 +1323,7 @@ export class ChatTimeline {
   }
 
   cancelChatScrollSettle(): void {
+    this.historyGestureUntil = 0;
     if (this.chatScrollIdleTimer != 0) clearTimeout(this.chatScrollIdleTimer);
     if (this.scrollMemoSaveTimer != 0) clearTimeout(this.scrollMemoSaveTimer);
     if (this.chatWindowScrollTimer != 0) clearTimeout(this.chatWindowScrollTimer);
@@ -1312,6 +1335,7 @@ export class ChatTimeline {
 
   handleChatScroll(e: UniScrollEvent): void {
     if (!this.view.session.isChatActive()) return;
+    const previousTop = this.chatLastScrollTop;
     this.chatLastScrollTop = Math.max(0, e.detail.scrollTop);
     this.chatLastScrollAt = Date.now();
     this.historyDiagnostics.scroll(this.chatLastScrollAt);
@@ -1334,17 +1358,15 @@ export class ChatTimeline {
     }
     // 「回到底部」浮钮节流探测（在读历史→亮，滚回贴底→灭）
     this.scheduleJumpLatestCheck(250);
-    // 位置型翻页兜底：iOS/鸿蒙 scrolltoupper 边沿触发不可靠（翻页校正后停留位置
-    // 常不再过阈，真机需多次下拉才触发；Android 原生路径正常）。滚动事件实时判
-    // scrollTop 过阈即拉页，全部门控在 handleLoadOlder（loadingOlder/hasMore/
-    // unreadLocating），高频路径仅布尔早退。阈值与模板 :upper-threshold="50" 同源。
-    // ★双闸缺一不可（真机实锤：裸 scrollTop 判定致 Android 进页整页空白）：
-    //  - listSettled：进页揭幕前程序滚动（Android 必发 @scroll）的早期事件 scrollTop
-    //    也小，放行会 cancelSettle 打断揭幕 → listSettled 永假 → 全列表 veiled 空白；
-    //  - deltaY<=0：只认朝顶位移。「回到底部」等程序向下滚动从顶部出发同样穿过小
-    //    scrollTop 区；翻页锚定校正回写的位移事件（contentOffset 增大）也在此拦掉，
-    //    防自动连环拉页。
-    if (this.listSettled.value && this.historyLock.value != true && this.chatLastScrollTop <= this.chatRowsOrigin + 50 && e.detail.deltaY <= 0) {
+    // 部分原生列表不会重复派发 scrolltoupper。以实际向顶移动补触发，不把布局的零位移当作上翻。
+    let towardTop = e.detail.deltaY <= 0;
+    // #ifdef APP
+    towardTop = e.detail.deltaY < 0 || (e.detail.deltaY == 0 && this.chatLastScrollTop < previousTop);
+    if (towardTop && this.chatLastScrollAt < this.historyGestureUntil) {
+      this.historyGestureUntil = this.chatLastScrollAt + this.HISTORY_GESTURE_MS;
+    }
+    // #endif
+    if (this.listSettled.value && !this.historyLock.value && this.chatLastScrollTop <= this.chatRowsOrigin + 50 && towardTop) {
       const trigger = this.loadOlderHook;
       if (trigger != null) trigger();
     }
@@ -1474,7 +1496,7 @@ export class ChatTimeline {
   }
 
   /** 在非响应式数组上构造整页，再一次提交。按 msgId 去重，保持原有行对象和 key。 */
-  private prependHistoryRecords(records: UTSJSONObject[]): boolean {
+  private prependHistoryRecords(records: UTSJSONObject[], preserveAnchor: string = ""): boolean {
     if (!this.view.session.isChatCurrent()) return false;
     if (records.length == 0) return false;
     this.historyCache.rememberRecords(records);
@@ -1497,6 +1519,8 @@ export class ChatTimeline {
     if (rows.length > 0 && compareChatRows(fresh[fresh.length - 1], rows[0]) > 0) {
       merged.sort((a: ImMsgRow, b: ImMsgRow): number => compareChatRows(a, b));
     }
+    // 确定有新行才在变更布局前安装守卫。空页、重复页无需锁住列表等待布局。
+    if (preserveAnchor.length > 0 && this.view.session.isChatActive()) this.engagePrependAnchor(preserveAnchor);
     this.messages.value = merged;
     return true;
   }
@@ -1600,17 +1624,10 @@ export class ChatTimeline {
         const records = recordsRaw as UTSJSONObject[];
         recordCount = records.length;
         this.historyGaps.noteHistoryPage(records);
-        // 翻页的消息与锚点同批提交，不能先渲染新增的顶部消息，再 nextTick 拉回。
-        // 守卫：Android 原生 preDraw 补偿 / iOS·H5 rAF 轮询（精确回位）；鸿蒙元素滚动 API
-        // 缺口 + 模板捕获顶限（255 硬限）不可绑 scroll-top，走 scroll-into-view 兜底——
-        // 必须用 settle 惯用法等布局完成再落锚（同 flush 设值会在新内容布局前应用、落在旧偏移）。
-        if (preserveAnchor.length > 0 && this.view.session.isChatActive()) {
-          this.engagePrependAnchor(preserveAnchor);
-        }
         if (beforeSeq > 0) {
           // 翻页批量拼接后，同一轮更新锚点与渲染窗口。
           this.sampleChatPrepend(this.chatWorkStage(), this.messages.value.length, records.length, this.view.session.chatUiTimerCount());
-          const prepended = this.prependHistoryRecords(records);
+          const prepended = this.prependHistoryRecords(records, preserveAnchor);
           if (prepended && preserveAnchor.length > 0) this.putChatAnchorInWindow(preserveAnchor);
         } else {
           this.mergeSyncedMessages(records);
@@ -1629,7 +1646,32 @@ export class ChatTimeline {
     }
   }
 
-  async handleLoadOlder(): Promise<void> {
+  /** 正常翻页与搜索回翻共用。只有真正安装了位置校正守卫才交由其回调解锁。 */
+  private async loadOlderPage(beforeSeq: number, anchorId: string): Promise<void> {
+    if (anchorId.length > 0) {
+      // #ifdef APP-IOS
+      this.engageHistoryLock();
+      // #endif
+      this.loadingOlder.value = true;
+    }
+    try {
+      await this.loadHistory(beforeSeq, anchorId);
+    } catch (_error) {
+      // #ifdef APP-IOS
+      this.releaseHistoryLock("error");
+      // #endif
+    } finally {
+      this.loadingOlder.value = false;
+      // #ifdef APP-IOS
+      if (anchorId.length > 0 && this.cancelPrependAnchor == null) this.releaseHistoryLock("no-anchor");
+      // #endif
+    }
+  }
+
+  async handleLoadOlder(fromScroll: boolean = false): Promise<void> {
+    // #ifdef APP
+    if (fromScroll && (!this.listSettled.value || Date.now() >= this.historyGestureUntil)) return;
+    // #endif
     // 未读定位翻页中：用户未触摸（遮蔽定位窗内 scrolltoupper 是定位滚动误触发）
     if (this.unreadLocating) return;
     // 搜索/引用定位中同理：直达/回翻的滚动与遮蔽期事件同样不是用户意图
@@ -1645,6 +1687,7 @@ export class ChatTimeline {
     }
     // 翻页取历史页最小 seq，展示首行可能来自更高的号段。
     // 锚点行=视口内第一条可见行（微信式：守卫保持用户正在看的行，而非列表首行）
+    this.historyGestureUntil = 0;
     const anchorRow = this.firstVisibleRowKey();
     if (anchorRow.historyReservedHeight > 0) {
       this.historyCache.retry();
@@ -1655,26 +1698,13 @@ export class ChatTimeline {
     this.entryFollowLatest = false;
     this.cancelSettle();
     this.scrollAnchor.value = "";
-    // #ifdef APP-IOS
-    this.engageHistoryLock();
-    // #endif
-    this.loadingOlder.value = true;
-    try {
-      await this.loadHistory(oldestSeq, `msg-${firstKey}`);
-      if (!this.view.session.isChatCurrent()) return;
-      this.loadingOlder.value = false;
-    } catch (_error) {
-      this.loadingOlder.value = false;
-      // #ifdef APP-IOS
-      this.releaseHistoryLock("error");
-      // #endif
-    }
+    await this.loadOlderPage(oldestSeq, `msg-${firstKey}`);
   }
 
   // 位置型翻页兜底接线（handleChatScroll 顶部触发用，见 loadOlderHook 注释）
   bindOlderLoader(): void {
     this.loadOlderHook = (): void => {
-      this.handleLoadOlder();
+      this.handleLoadOlder(true);
     };
   }
 
@@ -1893,21 +1923,7 @@ export class ChatTimeline {
   private async runLocatedPage(beforeSeq: number): Promise<void> {
     const anchorId = this.listSettled.value && this.view.session.isChatActive() ? `msg-${this.firstVisibleRowKey().msgId}` : "";
     this.scrollAnchor.value = "";
-    if (anchorId.length > 0) {
-      // #ifdef APP-IOS
-      this.engageHistoryLock();
-      // #endif
-      this.loadingOlder.value = true;
-    }
-    try {
-      await this.loadHistory(beforeSeq, anchorId);
-    } catch (_error) {
-      // #ifdef APP-IOS
-      this.releaseHistoryLock("error");
-      // #endif
-    } finally {
-      this.loadingOlder.value = false;
-    }
+    await this.loadOlderPage(beforeSeq, anchorId);
   }
 
   private async fetchJumpWindow(jumpSeq: number): Promise<void> {

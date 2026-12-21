@@ -62,9 +62,7 @@ export class ChatSession {
 
   readonly titleName = ref<string>("");
 
-  /** 顶部标题是否由入口参数给定（列表 / 搜索 / 智联录等入口都会带 name）。
-   *  false = 推送点击进来（云函数 payload 只带 convId/convType，没有 name/avatar）：
-   *  先落「会话」占位，进页后由 loadConvInfo 用会话详情回填（见该函数内标题兜底）。 */
+  // 列表与搜索保留入口快照。推送缺名时的缓存只作占位，允许详情纠正。
   private titleFromEntry = false;
 
   readonly peerAvatar = ref<string>("");
@@ -437,21 +435,6 @@ export class ChatSession {
   }
 
   /** URL 入参读取（列表页 encodeURIComponent 写入；路由层已解码时直接使用明文）。 */
-  private cachedPeerTag(convId: string): string {
-    if (convId.length == 0) return "";
-    try {
-      const cached = readImConvCache();
-      if (cached == null) return "";
-      for (let i = 0; i < cached.records.length; i++) {
-        const rec = cached.records[i];
-        if (readString(rec, "convId") == convId) return readString(rec, "peerTag");
-      }
-    } catch (_e) {
-      // 缓存读失败：角色未知，由详情/默认智能体判定兜底
-    }
-    return "";
-  }
-
   private readOption(options: any | null, key: string): string {
     if (options == null) {
       return "";
@@ -470,6 +453,44 @@ export class ChatSession {
       return decoded != null ? decoded : value;
     } catch (_e) {
       return value;
+    }
+  }
+
+  private conversationTitle(record: UTSJSONObject): string {
+    const name = readString(record, "name");
+    if (this.isGroupLike.value) return name;
+    const peerId = readString(record, "peerUserId");
+    const remarks = getCachedContactRemarks();
+    if (remarks != null && peerId.length > 0) {
+      const remark = remarks.get(peerId);
+      if (remark != null && remark.length > 0) return remark;
+    }
+    const peerName = readString(record, "peerName");
+    return peerName.length > 0 ? peerName : name;
+  }
+
+  private applyEntryIdentity(options: any): void {
+    this.convId.value = this.readOption(options, "convId");
+    const parsedType = parseFloat(this.readOption(options, "convType"));
+    this.convType.value = isNaN(parsedType) ? 1 : parsedType;
+    this.peerTag.value = this.readOption(options, "peerTag");
+    const name = this.readOption(options, "name");
+    this.titleFromEntry = name.trim().length > 0;
+    this.titleName.value = this.titleFromEntry ? name : "";
+    if (this.convId.value.length == 0 || (this.titleFromEntry && this.peerTag.value.length > 0)) return;
+    // 与角色共用一次读取。readImConvCache 已校验登录归属与有效期，通知标题可能是发件人。
+    try {
+      const cached = readImConvCache();
+      if (cached == null) return;
+      for (let i = 0; i < cached.records.length; i++) {
+        const rec = cached.records[i];
+        if (readString(rec, "convId") != this.convId.value) continue;
+        if (this.peerTag.value.length == 0) this.peerTag.value = readString(rec, "peerTag");
+        if (!this.titleFromEntry) this.titleName.value = this.conversationTitle(rec);
+        return;
+      }
+    } catch (_e) {
+      // 损坏的缓存不能中断进页，仍由详情回填。
     }
   }
 
@@ -679,28 +700,8 @@ export class ChatSession {
               cacheDefaultAgentName(agentForName, readString(dataObj, "peerName"));
             }
           }
-          // 标题兜底（推送点击入口没带 name）：用会话详情回填，否则顶部一直显示「会话」。
-          // 群聊=群名 name；单聊=我方备注 > 对端昵称 peerName（详情 name 对单聊为空）。
-          // ★只在入口没给名时动手，列表/搜索等入口的标题（含当时快照）不被覆盖；
-          //   例外是 forceTitle（子页返回，群名可能刚被改过，见函数注释）。
           if (!this.titleFromEntry || forceTitle) {
-            let resolvedTitle = "";
-            if (this.isGroupLike.value) {
-              resolvedTitle = readString(dataObj, "name");
-            } else {
-              const remarkMap = getCachedContactRemarks();
-              const peerUid = this.peerUserIdFromDetail.value;
-              if (remarkMap != null && peerUid.length > 0) {
-                const remark = remarkMap.get(peerUid);
-                if (remark != null && remark.length > 0) {
-                  resolvedTitle = remark;
-                }
-              }
-              if (resolvedTitle.length == 0) {
-                const peerName = readString(dataObj, "peerName");
-                resolvedTitle = peerName.length > 0 ? peerName : readString(dataObj, "name");
-              }
-            }
+            const resolvedTitle = this.conversationTitle(dataObj);
             if (resolvedTitle.length > 0) {
               this.titleName.value = resolvedTitle;
               this.titleFromEntry = true;
@@ -864,10 +865,7 @@ export class ChatSession {
     if (!this.isChatCurrent() || this.chatInitialized) return;
     this.chatInitialized = true;
     this.view.timeline.historyDiagnostics.start();
-    this.convId.value = this.readOption(options, "convId");
-    let entryPeerTag = this.readOption(options, "peerTag");
-    if (entryPeerTag.length == 0) entryPeerTag = this.cachedPeerTag(this.convId.value);
-    this.peerTag.value = entryPeerTag;
+    this.applyEntryIdentity(options);
     this.view.composer.launchedBotCreation = this.readOption(options, "imCreate") == "bot";
     this.view.gestures.pullEntryDialog = this.readOption(options, "pullEntry") == "1";
     const generation = parseInt(this.readOption(options, "pullGeneration"));
@@ -904,9 +902,6 @@ export class ChatSession {
         this.view.attachments.stagedImages.value = restored;
       }
     }
-    const convTypeRaw = this.readOption(options, "convType");
-    const parsedType = parseFloat(convTypeRaw);
-    this.convType.value = isNaN(parsedType) ? 1 : parsedType;
     this.prefetchChatGuides(true);
     // 合规提示首帧判定：列表/智联录入口已把对端主体类型同步算好带过来（peerSubject，
     // 1=人其余=智能体；0/缺参=未知）。在这里（首帧前）就定死，布局不跳；
@@ -917,12 +912,6 @@ export class ChatSession {
     const entryAgentIdRaw = parseFloat(this.readOption(options, "agentId"));
     this.agentIdFromDetail.value = isNaN(entryAgentIdRaw) || entryAgentIdRaw <= 0 ? 0 : Math.floor(entryAgentIdRaw);
     this.applyAiContentHint();
-    const name = this.readOption(options, "name");
-    // ★缺 name（离线推送点击）时标题**先留空**，等 loadConvInfo 的会话详情回包再回填，
-    //   不写「会话」占位（否则先闪一下通用文案再变真名）；有 name 的入口（列表/搜索）
-    //   保持原状，不再多余请求覆盖。titleFromEntry=false 是回填的开关。
-    this.titleFromEntry = name.length > 0;
-    this.titleName.value = name;
     this.peerAvatar.value = this.readOption(options, "avatar");
     rememberChatDraftConversation(
       this.convId.value,
@@ -1297,7 +1286,7 @@ export class ChatSession {
     this.view.timeline.updateChatWindow();
     this.view.timeline.scheduleChatWindowMeasure();
     this.view.media.refreshChatWindowMedia();
-    if (this.view.timeline.deferredAnchor.length > 0) this.view.timeline.scrollToAnchorWithSettle(this.view.timeline.deferredAnchor);
+    this.view.timeline.resumeDeferredAnchor();
     this.view.timeline.reportReadAuto();
     // Android：进子页返回的 show/hide 周期里原生 gravity 可能被重置回 top，
     // 未重新聚焦前 placeholder 会贴上沿，返回时按拍兜底重设（textarea 卸载时逐拍空转）

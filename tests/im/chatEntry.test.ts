@@ -863,3 +863,42 @@ it("retries a failed first page once when reconnect precedes the failure callbac
   expect(f.history).toHaveBeenCalledTimes(3);
   expect(f.timeline.loadFailed.value).toBe(false);
 });
+
+it.each(['APP-IOS', 'APP-ANDROID', 'APP-HARMONY'])('%s 在页面先于 App 恢复时重放一次挂起的定位，不抢走已显示会话的阅读位置', async platform => {
+  vi.useFakeTimers();
+  try {
+    let active = false;
+    const revision = { value: 0 };
+    let resume: () => void;
+    const Timeline = loadUtsClass('pages/message/components/chat-view-runtime/chat-timeline.uts', 'ChatTimeline', {
+      ...chatTimelineImports, createListDiagnosticPerformance: () => ({}), nextTick: (fn: () => void) => Promise.resolve().then(fn),
+      appForegroundRevision: revision,
+      watch: (get: () => unknown, cb: () => void) => {
+        const before = get();
+        revision.value++;
+        if (get() !== before) resume = cb;
+      },
+    }, platform);
+    const timeline = new Timeline({ session: {
+      isChatCurrent: () => true, chatInitialized: true, isChatActive: () => active, allowsHiddenEntrySettle: () => false,
+    } });
+    timeline.recordChatLifecycle = vi.fn();
+    timeline.putChatAnchorInWindow = vi.fn();
+    timeline.scheduleJumpLatestCheck = vi.fn();
+    timeline.watchChatWindow();
+    timeline.scrollToAnchorWithSettle('msg-10');
+    resume!();
+    expect(timeline.deferredAnchor).toBe('msg-10');
+    active = true;
+    resume!();
+    resume!();
+    await vi.advanceTimersByTimeAsync(400);
+    expect(timeline.listSettled.value).toBe(true);
+    expect(timeline.scrollAnchor.value).toBe('msg-10');
+    timeline.entryFollowLatest = false;
+    resume!();
+    expect(timeline.putChatAnchorInWindow).toHaveBeenCalledTimes(1);
+  } finally {
+    vi.useRealTimers();
+  }
+});

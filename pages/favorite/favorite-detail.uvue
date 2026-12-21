@@ -5,7 +5,13 @@
       className="border-b"
       hasSafetyZone
       :show-back="true"
-    />
+    >
+      <template #right>
+        <view v-if="!loading && !loadFailed" class="fd-more" @click="openActions">
+          <svg-icon name="icon-More" size="22" unit="px" color="#33333c" />
+        </view>
+      </template>
+    </custom-nav-bar>
 
     <view v-if="loading" class="fd-state">
       <text class="fd-state-text">{{ t("Mobile.Common.loading") }}</text>
@@ -27,7 +33,7 @@
           class="fd-image"
           :src="imageSrc"
           mode="widthFix"
-          :alt="detailTitle.length > 0 ? detailTitle : t('Mobile.Favorite.typeImage')"
+          :alt="t('Mobile.Favorite.typeImage')"
           @click="onImageTap"
           @error="onImageError"
         />
@@ -60,7 +66,7 @@
       <view v-else-if="itemType == 'file'" class="fd-file-wrap">
         <view class="fd-file-card" hover-class="fd-file-card--active" @click="onFileTap">
           <view class="fd-file-main">
-            <text class="fd-file-name text-ellipsis">{{ fileName.length > 0 ? fileName : detailTitle }}</text>
+            <text class="fd-file-name text-ellipsis">{{ fileDisplayName }}</text>
             <text v-if="fileMeta.length > 0" class="fd-file-meta">{{ fileMeta }}</text>
           </view>
           <file-type-icon :file-name="fileName.length > 0 ? fileName : detailTitle" :url="fileUrl" :size="44" unit="px" />
@@ -70,12 +76,18 @@
       <!-- 文本 / 笔记 / 位置等 -->
       <view v-else class="fd-text-wrap">
         <text
-          v-if="detailTitle.length > 0 && detailTitle != bodyText"
+          v-if="showTextTitle"
           class="fd-title"
         >{{ detailTitle }}</text>
-        <text v-if="bodyText.length > 0" class="fd-text">{{ bodyText }}</text>
+        <favorite-note-content v-if="isNote && bodyText.length > 0" :text="bodyText" hide-media-names />
+        <text v-else-if="bodyText.length > 0" class="fd-text">{{ bodyText }}</text>
       </view>
 
+      <view v-if="tags.length > 0" class="fd-tags">
+        <view v-for="tag in tags" :key="tag" class="fd-tag" @click="openEditor('tags')">
+          <text class="fd-tag-text">#{{ tag }}</text>
+        </view>
+      </view>
       <view class="fd-bottom-space" />
     </scroll-view>
   </view>
@@ -83,8 +95,10 @@
 
 <script setup lang="uts">
   import { computed, nextTick, ref } from "vue";
-  import { onLoad, onUnload } from "@dcloudio/uni-app";
+  import { onLoad, onShow, onUnload } from "@dcloudio/uni-app";
   import CustomNavBar from "@/components/custom-nav-bar/custom-nav-bar.uvue";
+  import { favoriteMediaLabelKey } from "@/utils/favoriteNote.uts";
+  import FavoriteNoteContent from "./components/favorite-note-content.uvue";
   import FileTypeIcon from "@/components/file-type-icon/file-type-icon.uvue";
   import { apiFavoriteDetail } from "@/servers/favorite";
   import { SUCCESS_CODE } from "@/constants/codes.constants";
@@ -101,9 +115,10 @@
   import { previewImageCompat } from "@/utils/appWebViewImagePreview";
   import { openImFileOnTap } from "@/utils/imFileAction";
   import { formatFileSize } from "@/utils/imFileCard";
-  import { formatFavoriteTime, normalizeFavoriteCoverUrl } from "@/utils/favorite";
+  import { formatFavoriteTime, normalizeFavoriteCoverUrl, readFavoriteTags } from "@/utils/favorite";
   import {
     extractFavoriteDetailBodyText,
+    extractFavoriteEditableText,
     extractFavoriteDetailFileUrl,
     extractFavoriteDetailFileName,
     extractFavoriteDetailMime,
@@ -121,12 +136,27 @@
   const itemType = ref<string>("");
   const detailTitle = ref<string>("");
   const bodyText = ref<string>("");
+  const isNote = ref<boolean>(false);
+  let passedNote = false;
+  const showTextTitle = computed((): boolean => {
+    const title = detailTitle.value;
+    if (title.length == 0 || title == bodyText.value.trim()) return false;
+    return !isNote.value || !bodyText.value.trim().startsWith(title);
+  });
+  const tags = ref<string[]>([] as string[]);
+  let refreshOnShow = false;
   const imageSrc = ref<string>("");
   const imageFailed = ref<boolean>(false);
   const videoUrl = ref<string>("");
   const videoLoading = ref<boolean>(false);
   const fileUrl = ref<string>("");
   const fileName = ref<string>("");
+  const fileMime = ref<string>("");
+  const fileDisplayName = computed((): string => {
+    const name = fileName.value.length > 0 ? fileName.value : detailTitle.value;
+    const mediaLabelKey = favoriteMediaLabelKey(name, fileMime.value);
+    return mediaLabelKey.length > 0 ? t(mediaLabelKey) : name;
+  });
   const fileMeta = ref<string>("");
   const createdText = ref<string>("");
 
@@ -258,6 +288,13 @@
     }
   }
 
+  function releaseResolvedUrls(): void {
+    for (let i = 0; i < resolvedUrls.length; i++) {
+      releaseDisplayImageUrl(resolvedUrls[i]);
+    }
+    resolvedUrls.length = 0;
+  }
+
   async function loadDetail(): Promise<void> {
     if (id.value.length == 0) {
       loading.value = false;
@@ -266,6 +303,7 @@
     }
     loading.value = true;
     loadFailed.value = false;
+    releaseResolvedUrls();
     imageSrc.value = "";
     imageFailed.value = false;
     videoUrl.value = "";
@@ -293,6 +331,9 @@
       const detailType = readText(dataObj, "itemType");
       itemType.value = detailType.length > 0 ? detailType : passedType.value;
       detailTitle.value = extractFavoriteDetailTitle(dataVal);
+      const source = readText(dataObj, "source");
+      isNote.value = itemType.value == "text" && (source == "direct" || (source.length == 0 && passedNote));
+      tags.value = readFavoriteTags(dataObj);
       const createdRaw = readText(dataObj, "created");
       if (createdRaw.length > 0) {
         createdText.value = formatFavoriteTime(createdRaw, new Date());
@@ -300,6 +341,7 @@
       fileUrl.value = extractFavoriteDetailFileUrl(dataVal);
       fileName.value = extractFavoriteDetailFileName(dataVal, detailTitle.value);
       const mime = extractFavoriteDetailMime(dataVal);
+      fileMime.value = mime;
       const sizeRaw = readText(dataObj, "fileSize");
       const sizeNum = sizeRaw.length > 0 ? parseFloat(sizeRaw) : 0;
       const sizeText = !isNaN(sizeNum) ? formatFileSize(sizeNum) : "";
@@ -321,7 +363,8 @@
           fileMeta.value = mime;
         }
       } else {
-        bodyText.value = extractFavoriteDetailBodyText(dataVal);
+        const noteText = isNote.value ? extractFavoriteEditableText(dataVal) : null;
+        bodyText.value = noteText != null ? noteText : extractFavoriteDetailBodyText(dataVal);
       }
     } catch (_e) {
       if (alive) {
@@ -381,9 +424,38 @@
     openImFileOnTap(fileUrl.value, fileName.value.length > 0 ? fileName.value : detailTitle.value, true);
   }
 
+  function openEditor(mode: string): void {
+    const itemId = encodeURIComponent(id.value);
+    const url = mode == "text"
+      ? "/pages/favorite/favorite-note?id=" + itemId
+      : "/pages/favorite/favorite-edit?mode=" + mode + "&id=" + itemId;
+    uni.navigateTo({ url: url, success: () => { refreshOnShow = true; } });
+  }
+
+  function openActions(): void {
+    const actions = [t("Mobile.Favorite.editTags"), t("Mobile.Favorite.editTitle")] as string[];
+    if (itemType.value == "text") actions.push(t("Mobile.Favorite.editBody"));
+    uni.showActionSheet({
+      itemList: actions,
+      success: (result) => {
+        if (result.tapIndex == 0) openEditor("tags");
+        if (result.tapIndex == 1) openEditor("title");
+        if (result.tapIndex == 2) openEditor("text");
+      },
+    });
+  }
+
+  onShow((): void => {
+    if (refreshOnShow) {
+      refreshOnShow = false;
+      loadDetail();
+    }
+  });
+
   onLoad((options: OnLoadOptions): void => {
     id.value = readOption(options, "id");
     passedType.value = readOption(options, "type");
+    passedNote = readOption(options, "note") == "1";
     sourceName.value = readOption(options, "sourceName");
     passedDate.value = readOption(options, "date");
     loadDetail();
@@ -391,14 +463,33 @@
 
   onUnload((): void => {
     alive = false;
-    for (let i = 0; i < resolvedUrls.length; i++) {
-      releaseDisplayImageUrl(resolvedUrls[i]);
-    }
-    resolvedUrls.length = 0;
+    releaseResolvedUrls();
   });
 </script>
 
 <style lang="scss" scoped>
+  .fd-more {
+    width: 44px;
+    height: 44px;
+    align-items: center;
+    justify-content: center;
+  }
+  .fd-tags {
+    flex-direction: row;
+    flex-wrap: wrap;
+    margin: 16px 16px 0;
+  }
+  .fd-tag {
+    padding: 6px 10px;
+    border-radius: 12px;
+    background-color: #f3f2f6;
+    margin-right: 8px;
+    margin-bottom: 8px;
+  }
+  .fd-tag-text {
+    color: #5d47c9;
+    font-size: 13px;
+  }
   .fd-page {
     flex: 1;
     height: 100%;

@@ -4,6 +4,7 @@ import {
   applyFavoriteLocalMeta,
   buildFavoriteListBody,
   buildFavoriteTypeTabs,
+  collectFavoriteItemTypes,
   computeFavoriteHasMore,
   extractFavoriteDetailLinkUrl,
   extractFavoriteDetailSourceRef,
@@ -13,14 +14,32 @@ import {
   parseFavoriteListData,
   parseFavoriteSummaryTags,
 } from "@/utils/favorite.uts";
-import { apiFavoriteAddImMessage, apiFavoriteDelete, apiFavoriteDetail } from "@/servers/favorite.uts";
+import {
+  apiFavoriteAddImMessage,
+  apiFavoriteAddNote,
+  apiFavoriteDelete,
+  apiFavoriteDeleteTag,
+  apiFavoriteDetail,
+  apiFavoriteRenameTag,
+  apiFavoriteUpdate,
+  apiFavoriteUpdateNote,
+} from "@/servers/favorite.uts";
 import { FavoriteSourceMeta } from "@/utils/favoriteSourceMeta.uts";
 import {
   extractFavoriteDetailBodyText,
+  extractFavoriteEditableText,
   extractFavoriteDetailFileUrl,
   extractFavoriteDetailFileName,
   parseFavoriteDetailMergedRecord,
 } from "@/utils/favoriteDetail.uts";
+import {
+  applyNoteMarks,
+  favoriteRowNoteLine,
+  noteListKindOf,
+  splitFavoriteNote,
+  splitFavoriteNoteEditor,
+  toggleNoteListPrefix,
+} from "@/utils/favoriteNote.uts";
 
 const requestMock = vi.hoisted(() => vi.fn());
 vi.mock("@/servers/useRequest", () => ({ default: requestMock }));
@@ -68,7 +87,7 @@ vi.mock("@/utils/i18n", () => {
 const now = new Date(2026, 11, 19, 10, 0, 0);
 
 describe("收藏列表", () => {
-  it("类型页签不含全部，默认首项为图片与视频", () => {
+  it("类型快捷入口不含全部和聊天记录", () => {
     const tabs = buildFavoriteTypeTabs();
     expect(tabs.map((tab) => tab.key)).toEqual([
       "media",
@@ -76,16 +95,17 @@ describe("收藏列表", () => {
       "link",
       "location",
       "text",
-      "chat_record",
     ]);
     expect(tabs[0].itemTypes).toEqual(["image", "video"]);
   });
 
   it("请求体只带非空筛选项并保留类型数组", () => {
-    const withFilters = buildFavoriteListBody(2, 20, ["image", "video"], " 工作 ", " 周报 ");
+    const tabs = buildFavoriteTypeTabs();
+    const types = collectFavoriteItemTypes([tabs[0], tabs[1]]);
+    const withFilters = buildFavoriteListBody(2, 20, types, " 工作 ", " 周报 ");
     expect(withFilters["page"]).toBe(2);
     expect(withFilters["pageSize"]).toBe(20);
-    expect(withFilters["itemTypes"]).toEqual(["image", "video"]);
+    expect(withFilters["itemTypes"]).toEqual(["image", "video", "file"]);
     expect(withFilters["tag"]).toBe("工作");
     expect(withFilters["keyword"]).toBe("周报");
 
@@ -243,7 +263,7 @@ describe("收藏列表", () => {
     expect(localRow.metaIcon).toBe("");
   });
 
-  it("合并转发：群聊显示群聊的聊天记录，私聊显示双方聊天记录，最多两条预览与右侧媒体", () => {
+  it("合并转发：保留收藏标题，无标题时生成默认标题，显示预览与媒体", () => {
     const groupRow = parseFavoriteListData({
       total: 1,
       items: [{ id: "20", itemType: "chat_record", title: "自定义标题", summary: "", tags: [] }],
@@ -256,7 +276,7 @@ describe("收藏列表", () => {
     groupMeta.mergePreview2 = "李四：第二条";
     groupMeta.mergeImageUrl = "/api/f/img-key";
     applyFavoriteLocalMeta(groupRow, groupMeta, "小明");
-    expect(groupRow.primaryText).toBe("群聊的聊天记录");
+    expect(groupRow.primaryText).toBe("自定义标题");
     expect(groupRow.previewLines).toEqual(["张三：第一条", "李四：第二条"]);
     expect(groupRow.coverUrl).toBe("/api/f/img-key");
     expect(groupRow.metaLeftText).toBe("研发群");
@@ -458,5 +478,114 @@ describe("收藏列表", () => {
     expect(extractFavoriteDetailBodyText({
       content: { location: { name: "公司", address: "高新区 1 号" } },
     })).toBe("公司\n高新区 1 号");
+  });
+
+  it("笔记阅读按顺序显示正文、图片和平台附件，代码示例保留为正文", () => {
+    const note = ["**第一段**", "![image](/api/f/cover)", "[报告(终稿).pdf](/api/f/report)", "~~~md", "![示例](/api/f/demo)", "~~~", "第二段"].join("\n");
+    const blocks = splitFavoriteNote(note);
+    expect(blocks.map((block) => block.kind)).toEqual(["text", "image", "file", "text"]);
+    expect(blocks[1].url).toBe("/api/f/cover");
+    expect(blocks[2].text).toBe("报告(终稿).pdf");
+    expect(blocks[3].text).toContain("![示例](/api/f/demo)");
+  });
+
+  it("编辑笔记只替换附件两侧的文字，保留原始附件引用", () => {
+    const source = "前文\n![image](/api/f/photo)\n[录音.mp3](/api/f/voice)\n后文";
+    const blocks = splitFavoriteNoteEditor(source);
+    expect(blocks.map((block) => block.kind)).toEqual(["text", "image", "text", "file", "text"]);
+    expect(blocks.map((block) => block.text)).toEqual([
+      "前文", "![image](/api/f/photo)", "", "[录音.mp3](/api/f/voice)", "后文",
+    ]);
+    expect(source.slice(0, blocks[4].start) + "更新" + source.slice(blocks[4].end))
+      .toBe("前文\n![image](/api/f/photo)\n[录音.mp3](/api/f/voice)\n更新");
+  });
+
+  it("笔记工具栏：列表前缀切换与保存时按行包装样式", () => {
+    expect(toggleNoteListPrefix("第一行", "ol")).toBe("1. 第一行");
+    expect(noteListKindOf("1. 第一行")).toBe("ol");
+    expect(toggleNoteListPrefix("1. 第一行", "ul")).toBe("- 第一行");
+    expect(noteListKindOf("- 第一行")).toBe("ul");
+    expect(toggleNoteListPrefix("- 第一行", "ul")).toBe("第一行");
+    expect(toggleNoteListPrefix("a\n- b", "ol")).toBe("a\n1. b");
+    expect(noteListKindOf("a\n1. b")).toBe("ol");
+
+    expect(applyNoteMarks("hello", true, false, false, false)).toBe("**hello**");
+    expect(applyNoteMarks("1. hello", false, true, true, false)).toBe("1. *~~hello~~*");
+    expect(applyNoteMarks(" ", true, true, true, true)).toBe(" ");
+  });
+
+  it("笔记创建/更新接口按 direct+text 提交，更新只传 id 与 text", async () => {
+    requestMock.mockReset();
+    requestMock.mockResolvedValue({ code: "0000", data: { id: "99" } });
+    await apiFavoriteAddNote('带"引号"\n第二行');
+    expect(requestMock).toHaveBeenCalledWith({
+      url: "/api/favorite/add",
+      method: "POST",
+      data: '{"source":"direct","itemType":"text","text":"带\\"引号\\"\\n第二行"}',
+      suppressErrorToast: true,
+    });
+    requestMock.mockClear();
+    await apiFavoriteUpdateNote("225429701454200828", "更新正文");
+    expect(requestMock).toHaveBeenCalledWith({
+      url: "/api/favorite/update",
+      method: "POST",
+      data: '{"id":225429701454200828,"text":"更新正文"}',
+      suppressErrorToast: true,
+    });
+  });
+
+  it("单条收藏移除最后一个标签时提交空数组，其他字段省略", async () => {
+    requestMock.mockClear();
+    await apiFavoriteUpdate("225429701454200828", null, null, []);
+    expect(requestMock).toHaveBeenCalledWith(expect.objectContaining({
+      url: "/api/favorite/update",
+      data: '{"id":225429701454200828,"tags":[]}',
+    }));
+    await apiFavoriteUpdate("225429701454200828", "收藏标题", null, null);
+    expect(requestMock).toHaveBeenLastCalledWith(expect.objectContaining({
+      url: "/api/favorite/update",
+      data: '{"id":225429701454200828,"title":"收藏标题"}',
+    }));
+  });
+
+  it("全局标签管理使用独立接口和标签名，不调用删除收藏接口", async () => {
+    requestMock.mockClear();
+    await apiFavoriteRenameTag("项目 A", "项目 B");
+    await apiFavoriteDeleteTag("项目 B");
+    expect(requestMock).toHaveBeenNthCalledWith(1, expect.objectContaining({
+      url: "/api/favorite/tag/rename",
+      data: { oldName: "项目 A", newName: "项目 B" },
+    }));
+    expect(requestMock).toHaveBeenNthCalledWith(2, expect.objectContaining({
+      url: "/api/favorite/tag/delete",
+      data: { name: "项目 B" },
+    }));
+  });
+
+  it("重新编辑文本时保留原正文，仅有摘要时不允许回写", () => {
+    const original = "  **预览**\n\n![图片](https://e.com/a.png)\n";
+    expect(extractFavoriteEditableText({ content: { text: original } })).toBe(original);
+    expect(extractFavoriteEditableText({ content: JSON.stringify({ text: original }) })).toBe(original);
+    expect(extractFavoriteEditableText({ summary: "预览" })).toBeNull();
+  });
+
+  it("收藏选择后插入笔记的文本：链接取地址，聊天记录取标题与两条预览", () => {
+    const linkRow = parseFavoriteListData({
+      total: 1,
+      items: [{ id: "50", itemType: "link", title: "纯链接", summary: "", url: "https://e.com/a", tags: [] }],
+    }, now).rows[0];
+    expect(favoriteRowNoteLine(linkRow)).toBe("https://e.com/a");
+
+    const textRow = parseFavoriteListData({
+      total: 1,
+      items: [{ id: "51", itemType: "text", title: "", summary: "笔记正文", tags: [] }],
+    }, now).rows[0];
+    expect(favoriteRowNoteLine(textRow)).toBe("笔记正文");
+
+    const recordRow = parseFavoriteListData({
+      total: 1,
+      items: [{ id: "52", itemType: "chat_record", title: "群聊的聊天记录", summary: "张三：一\n李四：二\n王五：三", tags: [] }],
+    }, now).rows[0];
+    expect(favoriteRowNoteLine(recordRow)).toBe("群聊的聊天记录\n张三：一\n李四：二");
   });
 });

@@ -1,15 +1,19 @@
 <template>
-  <!-- 收藏列表：参考微信收藏页（顶栏 + 搜索 + 类型页签 + 标签筛选 + 分页卡片列表）。
-       长按操作、点击详情与右上角新建暂未实现，仅保留入口外观。 -->
   <view class="favorite">
     <custom-nav-bar
-      :title="t('Mobile.Favorite.title')"
+      :title="navTitle"
       className="border-b"
       hasSafetyZone
       :show-back="true"
     >
       <template #right>
-        <view class="favorite__add" @click="onPlusTap">
+        <view v-if="selectMode" class="favorite__select-confirm" @click="confirmFavoritePick">
+          <text
+            class="favorite__select-confirm-text"
+            :class="selectedKeys.length > 0 ? 'favorite__select-confirm-text--on' : ''"
+          >{{ selectConfirmText }}</text>
+        </view>
+        <view v-else class="favorite__add" @click="onPlusTap">
           <svg-icon name="icon-a-Pluscircle" size="22" unit="px" color="#8a8a93" />
         </view>
       </template>
@@ -19,26 +23,37 @@
     <view class="favorite__search">
       <view class="favorite__search-box">
         <svg-icon name="icon-Search" size="16" unit="px" color="#9999a3" />
-        <input
-          class="favorite__search-input"
-          v-model="keyword"
-          :placeholder="t('Mobile.Favorite.searchPlaceholder')"
-          placeholder-style="color:#b0aebc;font-size:15px;"
-          confirm-type="search"
-          @confirm="onSearchConfirm"
-        />
-        <svg-icon
-          v-if="keyword.length > 0"
-          name="icon-a-Xcircle-fill"
-          customClass="favorite__search-clear"
-          size="16"
-          unit="px"
-          @click="clearKeyword"
-        />
+        <view
+          v-for="tab in selectedTypeTabs"
+          :key="tab.key"
+          class="favorite__search-chip"
+          @click="removeTypeTab(tab.key)"
+        >
+          <text class="favorite__search-chip-text">{{ t(tab.labelKey) }}</text>
+          <svg-icon name="icon-X" size="12" unit="px" color="#6552bd" />
+        </view>
+        <view class="favorite__search-field">
+          <input
+            class="favorite__search-input"
+            v-model="keyword"
+            :placeholder="t('Mobile.Favorite.searchPlaceholder')"
+            placeholder-style="color:#b0aebc;font-size:15px;"
+            confirm-type="search"
+            @confirm="onSearchConfirm"
+          />
+          <svg-icon
+            v-if="keyword.length > 0"
+            name="icon-a-Xcircle-fill"
+            customClass="favorite__search-clear"
+            size="16"
+            unit="px"
+            @click="clearKeyword"
+          />
+        </view>
       </view>
     </view>
 
-    <!-- 类型页签：横向滚动，避免窄屏裁切 -->
+    <!-- 类型快捷入口：点击后在搜索框内添加对应标签。 -->
     <view class="favorite__tabs-wrap">
       <scroll-view
         class="favorite__tabs"
@@ -49,16 +64,12 @@
       >
         <view class="favorite__tab-row" :style="tabRowStyle">
           <view
-            v-for="(tab, index) in tabs"
+            v-for="tab in tabs"
             :key="tab.key"
             class="favorite__tab"
-            @click="selectTab(index)"
+            @click="addTypeTab(tab)"
           >
-            <text
-              class="favorite__tab-label"
-              :class="index == activeTabIndex ? 'favorite__tab-label--on' : ''"
-            >{{ t(tab.labelKey) }}</text>
-            <view v-if="index == activeTabIndex" class="favorite__tab-bar"></view>
+            <text class="favorite__tab-label">{{ t(tab.labelKey) }}</text>
           </view>
         </view>
       </scroll-view>
@@ -80,6 +91,9 @@
     <!-- 标签筛选：点击右侧箭头展开，服务端 tag 精确筛选 -->
     <view v-if="tagPanelOpen" class="favorite__tag-panel">
       <view class="favorite__tag-list">
+        <view v-if="!selectMode" class="favorite__tag-chip" @click="openTagManagement">
+          <text class="favorite__tag-chip-text">{{ t("Mobile.Favorite.manageTags") }}</text>
+        </view>
         <view
           class="favorite__tag-chip"
           :class="activeTag.length == 0 ? 'favorite__tag-chip--on' : ''"
@@ -156,6 +170,19 @@
           @click="onCardTap(item)"
         >
           <view class="favorite__card-main">
+            <view
+              v-if="selectMode"
+              class="favorite__select"
+              :class="selectedKeys.indexOf(item.key) >= 0 ? 'favorite__select--on' : ''"
+            >
+              <svg-icon
+                v-if="selectedKeys.indexOf(item.key) >= 0"
+                name="icon-Check"
+                size="12"
+                unit="px"
+                color="#ffffff"
+              />
+            </view>
             <!-- 图片/视频缩略图置左，与下方来源用户名/群名左对齐 -->
             <view v-if="item.isMedia" class="favorite__card-cover-left">
               <favorite-cover
@@ -352,8 +379,10 @@
   import {
     extractFavoriteDetailFileUrl,
     extractFavoriteDetailFileName,
+    extractFavoriteDetailTitle,
     parseFavoriteDetailMergedRecord,
   } from "@/utils/favoriteDetail.uts";
+  import { deliverFavoritePickerResult } from "@/utils/favoritePicker.uts";
   import { getCachedMyInfo } from "@/utils/im/myInfoCache.uts";
   import {
     getFavoriteSourceMeta,
@@ -371,6 +400,7 @@
     appendUniqueFavoriteRows,
     applyFavoriteLocalMeta,
     buildFavoriteListBody,
+    collectFavoriteItemTypes,
     buildFavoriteTypeTabs,
     computeFavoriteHasMore,
     extractFavoriteDetailLinkUrl,
@@ -386,12 +416,14 @@
   const SEARCH_DEBOUNCE_MS = 300;
 
   const tabs = ref<FavoriteTypeTab[]>(buildFavoriteTypeTabs());
-  const activeTabIndex = ref<number>(-1);
+  const selectedTypeTabs = ref<FavoriteTypeTab[]>([] as FavoriteTypeTab[]);
   const keyword = ref<string>("");
   const appliedKeyword = ref<string>("");
   const activeTag = ref<string>("");
   const tags = ref<FavoriteTagCount[]>([] as FavoriteTagCount[]);
   const tagPanelOpen = ref<boolean>(false);
+  const selectMode = ref<boolean>(false);
+  const selectedKeys = ref<string[]>([] as string[]);
 
   /** 当前登录用户展示名（直接添加的笔记左下角显示用）。 */
   const myDisplayName = ref<string>("");
@@ -416,6 +448,7 @@
   let componentUnmounted = false;
 
   let loadSeq = 0;
+  let summarySeq = 0;
   let searchTimer = 0;
 
   // ===== 长按卡片气泡 / 删除确认 =====
@@ -427,6 +460,16 @@
 
   const bubbleActions = computed((): FavoriteBubbleAction[] => {
     const list = [] as FavoriteBubbleAction[];
+    const editTags = new FavoriteBubbleAction();
+    editTags.key = "tags";
+    editTags.label = t("Mobile.Favorite.editTags");
+    editTags.icon = "icon-tag";
+    list.push(editTags);
+    const editTitle = new FavoriteBubbleAction();
+    editTitle.key = "title";
+    editTitle.label = t("Mobile.Favorite.editTitle");
+    editTitle.icon = "icon-Edit";
+    list.push(editTitle);
     const del = new FavoriteBubbleAction();
     del.key = "delete";
     del.label = t("Mobile.Common.delete");
@@ -536,21 +579,24 @@
     }, 120);
   }
 
+  const navTitle = computed((): string => {
+    return selectMode.value ? t("Mobile.Favorite.selectTitle") : t("Mobile.Favorite.title");
+  });
+
+  const selectConfirmText = computed((): string => {
+    const count = selectedKeys.value.length;
+    if (count > 0) {
+      return `${t("Mobile.Common.confirm")}(${count})`;
+    }
+    return t("Mobile.Common.confirm");
+  });
+
   const emptyTextKey = computed((): string => {
-    if (appliedKeyword.value.length > 0 || activeTag.value.length > 0 || activeTabIndex.value >= 0) {
+    if (appliedKeyword.value.length > 0 || activeTag.value.length > 0 || selectedTypeTabs.value.length > 0) {
       return "Mobile.Favorite.emptySearch";
     }
     return "Mobile.Favorite.empty";
   });
-
-  function currentTabTypes(): string[] {
-    const list = tabs.value;
-    const index = activeTabIndex.value;
-    if (index < 0 || index >= list.length) {
-      return [] as string[];
-    }
-    return list[index].itemTypes;
-  }
 
   function clearSearchTimer(): void {
     if (searchTimer != 0) {
@@ -766,7 +812,7 @@
     const body = buildFavoriteListBody(
       1,
       PAGE_SIZE,
-      currentTabTypes(),
+      collectFavoriteItemTypes(selectedTypeTabs.value),
       activeTag.value,
       appliedKeyword.value,
     );
@@ -818,7 +864,7 @@
     const body = buildFavoriteListBody(
       nextPage,
       PAGE_SIZE,
-      currentTabTypes(),
+      collectFavoriteItemTypes(selectedTypeTabs.value),
       activeTag.value,
       appliedKeyword.value,
     );
@@ -855,14 +901,32 @@
     }
   }
 
+  function selectTag(tagName: string): void {
+    if (tagName == activeTag.value) {
+      tagPanelOpen.value = false;
+      return;
+    }
+    activeTag.value = tagName;
+    tagPanelOpen.value = false;
+    clearSearchTimer();
+    appliedKeyword.value = keyword.value.trim();
+    reloadList(true, false);
+    scrollToTop();
+  }
+
   async function loadSummary(): Promise<void> {
+    const seq = ++summarySeq;
     try {
       const res = await apiFavoriteSummary();
-      if (apiResCode(res) != SUCCESS_CODE) {
+      if (seq != summarySeq || componentUnmounted || apiResCode(res) != SUCCESS_CODE) {
         return;
       }
       const parsed = parseFavoriteSummaryTags(apiResData<any>(res));
       tags.value = parsed;
+      const selectedTag = activeTag.value;
+      if (selectedTag.length > 0 && !parsed.some((tag: FavoriteTagCount): boolean => tag.tagName == selectedTag)) {
+        selectTag("");
+      }
       if (tags.value.length == 0) {
         tagPanelOpen.value = false;
       }
@@ -898,15 +962,22 @@
     keyword.value = "";
   }
 
-  function selectTab(index: number): void {
-    // 无「全部」页签：默认不选中任何页签（看全部）；再点已选中页签取消筛选回到全部
-    const nextIndex = index == activeTabIndex.value ? -1 : index;
-    activeTabIndex.value = nextIndex;
+  function applyTypeTabs(next: FavoriteTypeTab[]): void {
+    selectedTypeTabs.value = next;
     clearSearchTimer();
     appliedKeyword.value = keyword.value.trim();
     reloadList(true, false);
     scrollToTop();
-    scheduleMeasureTabRow();
+  }
+
+  function addTypeTab(tab: FavoriteTypeTab): void {
+    const current = selectedTypeTabs.value;
+    if (current.some((entry: FavoriteTypeTab): boolean => entry.key == tab.key)) return;
+    applyTypeTabs(current.concat([tab] as FavoriteTypeTab[]));
+  }
+
+  function removeTypeTab(key: string): void {
+    applyTypeTabs(selectedTypeTabs.value.filter((entry: FavoriteTypeTab): boolean => entry.key != key));
   }
 
   function toggleTagPanel(): void {
@@ -914,19 +985,6 @@
       return;
     }
     tagPanelOpen.value = !tagPanelOpen.value;
-  }
-
-  function selectTag(tagName: string): void {
-    if (tagName == activeTag.value) {
-      tagPanelOpen.value = false;
-      return;
-    }
-    activeTag.value = tagName;
-    tagPanelOpen.value = false;
-    clearSearchTimer();
-    appliedKeyword.value = keyword.value.trim();
-    reloadList(true, false);
-    scrollToTop();
   }
 
   function swallowTouch(): void {}
@@ -977,7 +1035,7 @@
     } catch (_e) {
       // 兜底默认尺寸
     }
-    const width = bubbleActions.value.length * 56 + 12;
+    const width = bubbleActions.value.length * 96 + 12;
     let left = x - width / 2;
     if (left < 8) left = 8;
     if (left + width > winWidth - 8) left = winWidth - width - 8;
@@ -991,6 +1049,9 @@
   }
 
   function onCardTouchStart(item: FavoriteRow, eventValue: Any): void {
+    if (selectMode.value) {
+      return;
+    }
     clearLongPressTimer();
     readPressPoint(eventValue);
     const key = item.key;
@@ -1039,6 +1100,14 @@
   }
 
   function onBubbleAction(key: string): void {
+    if (key == "tags" || key == "title") {
+      const itemId = activeCardId.value;
+      closeBubble();
+      if (itemId.length > 0) {
+        uni.navigateTo({ url: "/pages/favorite/favorite-edit?mode=" + key + "&id=" + encodeURIComponent(itemId) });
+      }
+      return;
+    }
     if (key == "delete") {
       if (activeCardId.value.length == 0) {
         closeBubble();
@@ -1183,9 +1252,9 @@
         return;
       }
       const session = new ImMergeRecordSession();
-      session.title = record.title.length > 0
-        ? record.title
-        : (item.primaryText.length > 0 ? item.primaryText : t("Mobile.Message.mergeForwardFallbackTitle"));
+      const fallbackTitle = item.primaryText.length > 0 ? item.primaryText : t("Mobile.Message.mergeForwardFallbackTitle");
+      const savedTitle = extractFavoriteDetailTitle(data);
+      session.title = savedTitle.length > 0 ? savedTitle : (record.title.length > 0 ? record.title : fallbackTitle);
       session.convId = record.convId;
       session.items = record.items;
       openImMergeRecord(session);
@@ -1195,7 +1264,43 @@
     });
   }
 
+  function toggleFavoriteSelect(key: string): void {
+    const current = selectedKeys.value;
+    const next = [] as string[];
+    let found = false;
+    for (let i = 0; i < current.length; i++) {
+      if (current[i] == key) {
+        found = true;
+      } else {
+        next.push(current[i]);
+      }
+    }
+    if (!found) {
+      next.push(key);
+    }
+    selectedKeys.value = next;
+  }
+
+  function confirmFavoritePick(): void {
+    if (selectedKeys.value.length == 0) {
+      return;
+    }
+    const picked = [] as FavoriteRow[];
+    const list = items.value;
+    for (let i = 0; i < list.length; i++) {
+      if (selectedKeys.value.indexOf(list[i].key) >= 0) {
+        picked.push(list[i]);
+      }
+    }
+    deliverFavoritePickerResult(picked);
+    uni.navigateBack({ delta: 1 });
+  }
+
   function onCardTap(item: FavoriteRow): void {
+    if (selectMode.value) {
+      toggleFavoriteSelect(item.key);
+      return;
+    }
     if (bubbleVisible.value || deleteSheetVisible.value) {
       return;
     }
@@ -1217,7 +1322,7 @@
     const sourceDisplay = item.sourceName.length > 0 ? item.sourceName : item.metaLeftText;
     const url =
       `/pages/favorite/favorite-detail?id=${encodeURIComponent(item.id)}` +
-      `&type=${encodeURIComponent(item.itemType)}` +
+      `&type=${encodeURIComponent(item.itemType)}&note=${item.isNote ? "1" : "0"}` +
       `&sourceName=${encodeURIComponent(sourceDisplay)}` +
       `&date=${encodeURIComponent(item.timeText)}`;
     uni.navigateTo({ url: url });
@@ -1234,18 +1339,15 @@
   }
 
   function onPlusTap(): void {
-    uni.showToast({
-      title: t("Mobile.Favorite.comingSoon"),
-      icon: "none",
-    });
+    uni.navigateTo({ url: "/pages/favorite/favorite-note" });
   }
 
-  /** 标签点击占位：后续接入按标签筛选/标签管理。 */
-  function onTagTap(_tagName: string): void {
-    uni.showToast({
-      title: t("Mobile.Favorite.comingSoon"),
-      icon: "none",
-    });
+  function openTagManagement(): void {
+    uni.navigateTo({ url: "/pages/favorite/favorite-edit?mode=manage" });
+  }
+
+  function onTagTap(tagName: string): void {
+    selectTag(tagName);
   }
 
   watch(keyword, (value: string): void => {
@@ -1258,6 +1360,13 @@
 
   onLoad((_options: OnLoadOptions): void => {
     setCurrentPageNavigationBarTitle();
+    if (_options != null) {
+      const optionsObj = _options as UTSJSONObject;
+      const modeRaw = optionsObj["mode"];
+      if (modeRaw != null && `${modeRaw}` == "select") {
+        selectMode.value = true;
+      }
+    }
   });
 
   onShow((): void => {
@@ -1323,19 +1432,43 @@
   .favorite__search-box {
     flex: 1;
     width: 100%;
-    height: 36px;
-    padding: 0 12px;
+    min-height: 36px;
+    padding: 4px 12px;
     border-radius: 8px;
     background-color: #ffffff;
     display: flex;
     flex-direction: row;
+    flex-wrap: wrap;
     align-items: center;
     box-sizing: border-box;
   }
 
+  .favorite__search-chip {
+    flex-direction: row;
+    align-items: center;
+    min-height: 26px;
+    margin: 2px 0 2px 6px;
+    padding: 0 7px;
+    border-radius: 5px;
+    background-color: #eeeafd;
+  }
+
+  .favorite__search-chip-text {
+    margin-right: 5px;
+    font-size: 13px;
+    color: #6552bd;
+  }
+
+  .favorite__search-field {
+    flex-grow: 1;
+    min-width: 120px;
+    height: 28px;
+    flex-direction: row;
+    align-items: center;
+  }
+
   .favorite__search-input {
     flex: 1;
-    width: 100%;
     min-width: 0;
     margin: 0 8px;
     font-size: 15px;
@@ -1397,22 +1530,6 @@
     font-size: 15px;
     color: #6f6e79;
     line-height: 22px;
-  }
-
-  .favorite__tab-label--on {
-    font-weight: 600;
-    color: #141416;
-  }
-
-  .favorite__tab-bar {
-    position: absolute;
-    left: 50%;
-    bottom: 2px;
-    width: 18px;
-    height: 3px;
-    margin-left: -9px;
-    border-radius: 2px;
-    background-color: #1f2329;
   }
 
   .favorite__tag-toggle {
@@ -1711,6 +1828,44 @@
     background-color: #f7f7f9;
   }
 
+  .favorite__select-confirm {
+    height: 44px;
+    padding: 0 12px;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .favorite__select-confirm-text {
+    font-size: 15px;
+    color: #b0aebc;
+  }
+
+  .favorite__select-confirm-text--on {
+    color: #337eff;
+    font-weight: 500;
+  }
+
+  .favorite__select {
+    width: 20px;
+    height: 20px;
+    margin-right: 10px;
+    border-radius: 10px;
+    border-width: 1.5px;
+    border-style: solid;
+    border-color: #c9cdd4;
+    flex-shrink: 0;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .favorite__select--on {
+    background-color: #337eff;
+    border-color: #337eff;
+  }
+
   .favorite__bubble-mask {
     position: fixed;
     left: 0;
@@ -1746,7 +1901,7 @@
   }
 
   .favorite__bubble-action {
-    width: 56px;
+    width: 96px;
     padding: 4px 0;
     border-radius: 6px;
     display: flex;

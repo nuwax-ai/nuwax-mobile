@@ -1,0 +1,276 @@
+<template>
+  <view class="favorite-editor">
+    <custom-nav-bar :title="pageTitle" hasSafetyZone :show-back="true" :intercept-back="true" @back="goBack">
+      <template #right>
+        <view v-if="!isManage && !loading && !failed" class="editor-nav-action" @click="save">
+          <text class="editor-action-text">{{ t(saving ? 'Mobile.Common.saving' : 'Mobile.Common.done') }}</text>
+        </view>
+      </template>
+    </custom-nav-bar>
+    <view v-if="loading || failed" class="editor-state" @click="retryLoad">
+      <text class="editor-muted">{{ t(loading ? 'Mobile.Common.loading' : 'Mobile.Favorite.loadFailed') }}</text>
+    </view>
+    <scroll-view v-else class="editor-body" direction="vertical">
+      <view v-if="isTitle" class="editor-section">
+        <input v-model="title" class="editor-input" :disabled="saving" :maxlength="255" confirm-type="done" @confirm="save" />
+      </view>
+      <view v-else-if="isManage" class="editor-section">
+        <text v-if="available.length == 0" class="editor-muted">{{ t('Mobile.Favorite.noTags') }}</text>
+        <view v-for="tag in available" :key="tag.tagName" class="editor-tag-row" @click="openTagActions(tag.tagName)">
+          <view class="editor-row-name">
+            <text class="editor-tag-name">{{ tag.tagName }}</text>
+            <text class="editor-muted">{{ tag.count }}</text>
+          </view>
+          <svg-icon name="icon-More" size="20" unit="px" color="#8a8a93" />
+        </view>
+      </view>
+      <view v-else class="editor-section">
+        <view class="editor-chips" v-if="selected.length > 0">
+          <view v-for="tag in selected" :key="tag" class="editor-chip editor-chip--selected" @click="toggleTag(tag)">
+            <text class="editor-selected-text">{{ tag }} ×</text>
+          </view>
+        </view>
+        <view class="editor-entry">
+          <input v-model="draft" class="editor-input editor-entry-input" :disabled="saving" :maxlength="50" :placeholder="t('Mobile.Favorite.tagName')" confirm-type="done" @confirm="addDraft" />
+          <view class="editor-entry-button" @click="addDraft"><text class="editor-action-text">{{ t('Mobile.Favorite.addTag') }}</text></view>
+        </view>
+        <text v-if="available.length > 0" class="editor-caption">{{ t('Mobile.Favorite.existingTags') }}</text>
+        <view v-if="available.length > 0" class="editor-chips">
+          <view v-for="tag in available" :key="tag.tagName" class="editor-chip" :class="selected.includes(tag.tagName) ? 'editor-chip--selected' : ''" @click="toggleTag(tag.tagName)">
+            <text :class="selected.includes(tag.tagName) ? 'editor-selected-text' : 'editor-tag-name'">{{ tag.tagName }}</text>
+          </view>
+        </view>
+      </view>
+    </scroll-view>
+  </view>
+</template>
+
+<script setup lang="uts">
+  import { computed, ref } from "vue";
+  import { onBackPress, onLoad } from "@dcloudio/uni-app";
+  import CustomNavBar from "@/components/custom-nav-bar/custom-nav-bar.uvue";
+  import { apiFavoriteDeleteTag, apiFavoriteDetail, apiFavoriteRenameTag, apiFavoriteSummary, apiFavoriteUpdate } from "@/servers/favorite";
+  import { SUCCESS_CODE } from "@/constants/codes.constants";
+  import { apiResCode, apiResData, apiResMessage } from "@/utils/apiResponse";
+  import { emptyI18nParams, t as translateFn } from "@/utils/i18n";
+  import { FavoriteTagCount, parseFavoriteSummaryTags, readFavoriteTags } from "@/utils/favorite.uts";
+  import { extractFavoriteDetailTitle } from "@/utils/favoriteDetail.uts";
+
+  const t = (key: string): string => translateFn(key, emptyI18nParams(), "");
+  const mode = ref<string>("tags");
+  const id = ref<string>("");
+  const draft = ref<string>("");
+  const title = ref<string>("");
+  const selected = ref<string[]>([] as string[]);
+  const available = ref<FavoriteTagCount[]>([] as FavoriteTagCount[]);
+  const loading = ref<boolean>(true);
+  const failed = ref<boolean>(false);
+  const saving = ref<boolean>(false);
+  const isManage = computed((): boolean => mode.value == "manage");
+  const isTitle = computed((): boolean => mode.value == "title");
+  const pageTitle = computed((): string => t(isManage.value ? "Mobile.Favorite.manageTags" : isTitle.value ? "Mobile.Favorite.editTitle" : "Mobile.Favorite.editTags"));
+  let originalTitle = "";
+  let originalTags = [] as string[];
+
+  function showSaveError(message: string): void {
+    uni.showToast({ title: message.length > 0 ? message : t("Mobile.Favorite.noteSaveFailed"), icon: "none" });
+  }
+
+  function toast(key: string): void {
+    uni.showToast({ title: t(key), icon: "none" });
+  }
+
+  async function loadAvailableTags(): Promise<void> {
+    try {
+      const res = await apiFavoriteSummary();
+      if (apiResCode(res) == SUCCESS_CODE) {
+        available.value = parseFavoriteSummaryTags(apiResData<any>(res));
+        return;
+      }
+    } catch (_error) {
+      // 单条收藏仍可直接新增或移除标签。
+    }
+    if (isManage.value) failed.value = true;
+  }
+
+  async function load(): Promise<void> {
+    loading.value = true;
+    failed.value = false;
+    try {
+      if (!isManage.value) {
+        const res = await apiFavoriteDetail(id.value);
+        const detail = apiResData<any>(res);
+        if (apiResCode(res) != SUCCESS_CODE || detail == null) {
+          failed.value = true;
+          return;
+        }
+        originalTitle = extractFavoriteDetailTitle(detail);
+        title.value = originalTitle;
+        originalTags = readFavoriteTags(detail as UTSJSONObject);
+        selected.value = originalTags.slice();
+      }
+      if (!isTitle.value) {
+        await loadAvailableTags();
+      }
+    } catch (_error) {
+      failed.value = true;
+    } finally {
+      loading.value = false;
+    }
+  }
+
+  function retryLoad(): void {
+    if (failed.value && !loading.value) load();
+  }
+
+  function toggleTag(name: string): void {
+    if (saving.value) return;
+    const index = selected.value.indexOf(name);
+    if (index >= 0) {
+      selected.value.splice(index, 1);
+      return;
+    }
+    if (selected.value.length >= 20) {
+      toast("Mobile.Favorite.tagLimit");
+      return;
+    }
+    selected.value.push(name);
+  }
+
+  function addDraft(): boolean {
+    if (saving.value) return false;
+    const name = draft.value.trim();
+    if (name.length == 0) return true;
+    if (!selected.value.includes(name)) {
+      if (selected.value.length >= 20) {
+        toast("Mobile.Favorite.tagLimit");
+        return false;
+      }
+      selected.value.push(name);
+    }
+    draft.value = "";
+    return true;
+  }
+
+  async function save(): Promise<void> {
+    if (loading.value || failed.value || saving.value) return;
+    const nextTitle = title.value.trim();
+    if (isTitle.value && nextTitle.length == 0) {
+      toast("Mobile.Favorite.titleRequired");
+      return;
+    }
+    if (!isTitle.value && !addDraft()) return;
+    const unchanged = isTitle.value ? nextTitle == originalTitle : JSON.stringify(originalTags) == JSON.stringify(selected.value);
+    if (unchanged) {
+      uni.navigateBack();
+      return;
+    }
+    saving.value = true;
+    try {
+      const res = await apiFavoriteUpdate(id.value, isTitle.value ? nextTitle : null, null, isTitle.value ? null : selected.value.slice());
+      if (apiResCode(res) == SUCCESS_CODE) {
+        saving.value = false;
+        uni.navigateBack();
+      } else {
+        showSaveError(apiResMessage(res));
+      }
+    } catch (_error) {
+      toast("Mobile.Favorite.noteSaveFailed");
+    } finally {
+      saving.value = false;
+    }
+  }
+
+  async function mutateTag(name: string, replacement: string | null): Promise<void> {
+    if (saving.value) return;
+    saving.value = true;
+    try {
+      const res = replacement == null ? await apiFavoriteDeleteTag(name) : await apiFavoriteRenameTag(name, replacement);
+      if (apiResCode(res) != SUCCESS_CODE || apiResData<any>(res) == false) {
+        showSaveError(apiResMessage(res));
+        return;
+      }
+      await load();
+    } catch (_error) {
+      toast("Mobile.Favorite.noteSaveFailed");
+    } finally {
+      saving.value = false;
+    }
+  }
+
+  function openTagActions(name: string): void {
+    if (saving.value) return;
+    uni.showActionSheet({
+      itemList: [t("Mobile.Favorite.renameTag"), t("Mobile.Favorite.deleteTag")],
+      success: (result) => {
+        if (result.tapIndex == 0) {
+          uni.showModal({
+            title: t("Mobile.Favorite.renameTag"),
+            content: name,
+            editable: true,
+            placeholderText: t("Mobile.Favorite.tagName"),
+            cancelText: t("Mobile.Common.cancel"),
+            confirmText: t("Mobile.Common.done"),
+            success: (reply) => {
+              if (!reply.confirm) return;
+              const newName = reply.content != null ? reply.content.trim() : "";
+              if (newName.length == 0 || newName.length > 50) {
+                toast("Mobile.Favorite.invalidTagName");
+              } else if (newName != name) {
+                mutateTag(name, newName);
+              }
+            },
+          });
+        } else if (result.tapIndex == 1) {
+          uni.showModal({
+            title: t("Mobile.Favorite.deleteTag"),
+            content: t("Mobile.Favorite.deleteTagConfirm"),
+            cancelText: t("Mobile.Common.cancel"),
+            confirmText: t("Mobile.Common.delete"),
+            confirmColor: "#d83b4d",
+            success: (reply) => {
+              if (reply.confirm) mutateTag(name, null);
+            },
+          });
+        }
+      },
+    });
+  }
+
+  function goBack(): void {
+    if (!saving.value) uni.navigateBack();
+  }
+
+  onBackPress((_options: OnBackPressOptions): boolean => saving.value);
+
+  onLoad((options: OnLoadOptions): void => {
+    const query = options as UTSJSONObject;
+    const requestedMode = query["mode"];
+    const requestedId = query["id"];
+    if (requestedMode != null) mode.value = `${requestedMode}`;
+    if (requestedId != null) id.value = `${requestedId}`;
+    load();
+  });
+</script>
+
+<style scoped lang="scss">
+  .favorite-editor { flex: 1; height: 100%; background-color: #fff; }
+  .editor-nav-action { min-height: 44px; padding: 0 16px; justify-content: center; }
+  .editor-action-text { color: #5d47c9; font-size: 15px; font-weight: 600; }
+  .editor-body { flex: 1; }
+  .editor-section { padding: 16px; }
+  .editor-state { flex: 1; align-items: center; justify-content: center; }
+  .editor-muted { color: #777582; font-size: 14px; }
+  .editor-input { height: 44px; border-radius: 8px; background-color: #f5f5f8; padding: 0 12px; font-size: 16px; }
+  .editor-entry { flex-direction: row; align-items: center; }
+  .editor-entry-input { flex: 1; }
+  .editor-entry-button { padding: 12px; }
+  .editor-chips { flex-direction: row; flex-wrap: wrap; }
+  .editor-chip { max-width: 100%; margin-right: 8px; margin-bottom: 8px; padding: 8px 12px; border-radius: 16px; background-color: #f3f2f6; }
+  .editor-chip--selected { background-color: #eeeafd; }
+  .editor-selected-text { color: #5d47c9; font-size: 14px; }
+  .editor-caption { color: #777582; margin-top: 24px; margin-bottom: 10px; font-size: 14px; }
+  .editor-tag-row { min-height: 52px; padding: 8px 0; flex-direction: row; align-items: center; justify-content: space-between; border-bottom: 1px solid #f0eff3; }
+  .editor-row-name { flex: 1; margin-right: 12px; }
+  .editor-tag-name { color: #24232b; font-size: 15px; }
+</style>

@@ -10,6 +10,32 @@ function deferred<T>() {
 
 afterEach(() => vi.useRealTimers());
 
+it("首次查询未找到时保留链接并重试，新任务出现后恢复卡片，卸载后停止", async () => {
+  vi.useFakeTimers();
+  const loadCard = vi.fn().mockResolvedValueOnce(null).mockResolvedValueOnce({ title: "新任务", status: "COMPLETE", time: 0 });
+  let unmount = () => {};
+  const source = readFileSync("components/im-message-cards/chat-task-link-card.uvue", "utf8")
+    .split('<script setup lang="uts">')[1].split("</script>")[0]
+    .replace(/^import[\s\S]*?from\s+["'][^"']+["'];\s*$/gm, "");
+  const code = transformSync(source, { loader: "ts" }).code;
+  const scope = {
+    computed: (fn: () => unknown) => ({ get value() { return fn(); } }),
+    ref: (value: unknown) => ({ value }), onUnmounted: (fn: () => void) => { unmount = fn; },
+    defineProps: () => ({ link: { raw: "/home/chat/1/2", convId: "1", agentId: "2" }, preview: null }),
+    defineEmits: () => () => {}, loadImTaskCard: loadCard,
+    eventBus: { on: () => {}, off: () => {} }, EVENT_TYPE: { ImCustomEvent: "custom" }, t: (key: string) => key,
+  };
+  const card = new Function(...Object.keys(scope), `${code}; return { failed, title };`)(...Object.values(scope));
+  await Promise.resolve();
+  expect(card.failed.value).toBe(true);
+  await vi.advanceTimersByTimeAsync(3000);
+  expect(card.failed.value).toBe(false);
+  expect(card.title.value).toBe("新任务");
+  unmount();
+  await vi.advanceTimersByTimeAsync(15000);
+  expect(loadCard).toHaveBeenCalledTimes(2);
+});
+
 it("运行中定时刷新，终态事件不会被较早的请求覆盖并停止后续轮询", async () => {
   vi.useFakeTimers();
   const slow = deferred<{ title: string; status: string; time: number } | null>();

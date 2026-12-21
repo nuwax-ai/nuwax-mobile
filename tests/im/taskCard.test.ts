@@ -110,6 +110,16 @@ it("列表未满且无匹配项时直接降级，不额外查询会话详情", a
   expect(state.request).toHaveBeenCalledTimes(1);
 });
 
+it("缓存列表未包含新任务时重新拉取并展示新任务", async () => {
+  state.request.mockClear();
+  const [oldLink, newLink] = parseImTaskLinks("/home/chat/8401/8400 /home/chat/8402/8400");
+  state.request.mockResolvedValueOnce({ code: "0000", data: [{ id: 8401, topic: "旧任务" }] });
+  expect((await loadImTaskCard(oldLink))?.title).toBe("旧任务");
+  state.request.mockResolvedValueOnce({ code: "0000", data: [{ id: 8402, topic: "新任务" }] });
+  expect((await loadImTaskCard(newLink))?.title).toBe("新任务");
+  expect(state.request).toHaveBeenCalledTimes(2);
+});
+
 it("历史任务查询失败可重试，账号切换丢弃旧详情", async () => {
   state.request.mockClear();
   const [link] = parseImTaskLinks("/home/chat/8201/8202");

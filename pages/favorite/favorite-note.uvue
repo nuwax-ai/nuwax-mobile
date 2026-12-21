@@ -197,8 +197,7 @@
     <!-- 语音输入浮层（复用会话页按住说话 + 实时 ASR；结果转文字插入笔记） -->
     <view v-if="voiceInputVisible" class="note-voice-layer" @touchstart.stop>
       <view class="note-voice-panel" :style="bottomBarStyle">
-        <view class="note-voice-head">
-          <text class="note-voice-title">{{ t("Mobile.Voice.holdToTalk") }}</text>
+        <view class="note-voice-head note-voice-head--close-only">
           <view class="note-voice-close" @click="closeVoiceInput">
             <svg-icon name="icon-X" size="14" unit="px" color="#8a8896" />
           </view>
@@ -218,6 +217,13 @@
         />
       </view>
     </view>
+
+    <!-- 按住说话全屏蒙层（复用会话页：按住波形 / 识别中 / 识别编辑卡，可选发文案或发语音） -->
+    <chat-voice-mask
+      :model="voiceMaskView"
+      @action="onVoiceMaskAction"
+      @draft="onVoiceMaskDraft"
+    />
 
     <!-- 录音浮层 -->
     <view v-if="recordingVisible" class="note-voice-layer" @touchstart.stop>
@@ -275,6 +281,9 @@
   import FavoriteNoteContent from "./components/favorite-note-content.uvue";
   import CustomNavBar from "@/components/custom-nav-bar/custom-nav-bar.uvue";
   import VoiceRecorderButton from "@/components/conversation-input/voice-recorder-button/voice-recorder-button.uvue";
+  import ChatVoiceMask from "@/components/chat-voice-mask/chat-voice-mask.uvue";
+  import { ChatVoiceMaskModel } from "@/components/chat-voice-mask/chatVoiceMask.uts";
+  import { pcmToWavFile, PcmToWavResult } from "@/utils/voice/pcmToWav";
   import { FavoriteRow } from "@/utils/favorite.uts";
   import { extractFavoriteEditableText } from "@/utils/favoriteDetail.uts";
   import { setFavoritePickerHandler } from "@/utils/favoritePicker.uts";
@@ -283,6 +292,7 @@
   import { apiResCode, apiResData } from "@/utils/apiResponse";
   import { emptyI18nParams, t as translateFn } from "@/utils/i18n";
   import { FavoriteSourceMeta } from "@/utils/favoriteSourceMeta.uts";
+  import { rememberFavoriteNoteFileSize } from "@/utils/favoriteNoteFileSize.uts";
   import { getFavoriteSourceMeta, persistFavoriteVideoCover, rememberFavoriteSource } from "@/utils/favoriteSourceStore.uts";
   import { enforceUploadSizeLimit, generateFileUid, uploadSingleFile } from "@/utils/fileUploader";
   import {
@@ -302,7 +312,9 @@
     extractFavoriteNoteFirstMedia,
     favoriteMediaLabelKey,
     favoriteNoteSummaryAttachments,
-    favoriteRowNoteLine,
+    favoriteRowFileAttachmentUrl,
+    favoriteRowFileSize,
+    favoriteRowNoteContent,
     FavoriteNoteBlock,
     splitFavoriteNoteEditor,
     noteListKindOf,
@@ -521,6 +533,15 @@
   const voiceInputVisible = ref<boolean>(false);
   const keyboardHeight = ref<number>(0);
   const pageLift = ref<number>(0);
+  const voiceStage = ref<string>("idle");
+  const voiceWillCancel = ref<boolean>(false);
+  const voiceDraftText = ref<string>("");
+  const voiceDraftFocus = ref<boolean>(false);
+  const voicePcmPath = ref<string>("");
+  const voicePcmDurationMs = ref<number>(0);
+  const voicePcmFileSize = ref<number>(0);
+  const voiceAudioSending = ref<boolean>(false);
+  const voiceWaveBars = ref<number[]>([] as number[]);
   const recordingVisible = ref<boolean>(false);
   const recordingUploading = ref<boolean>(false);
   const recordingSeconds = ref<number>(0);
@@ -561,7 +582,35 @@
   });
 
   const notePageStyle = computed((): string => {
+    if (voiceStage.value == "editing" && pageLift.value > 0) {
+      return `transform: translateY(-${pageLift.value}px);`;
+    }
     return `padding-bottom: ${pageLift.value}px;`;
+  });
+
+  const voiceMaskHint = computed((): string => {
+    if (voiceWillCancel.value == true) {
+      return t("Mobile.CreateHub.releaseToCancel");
+    }
+    return t("Mobile.Voice.releaseToTranscribe");
+  });
+
+  const voiceMaskView = computed((): ChatVoiceMaskModel => {
+    const heights = [] as number[];
+    for (let i = 0; i < voiceWaveBars.value.length; i++) {
+      heights.push(voiceWaveBars.value[i]);
+    }
+    const draft = voiceDraftText.value;
+    return new ChatVoiceMaskModel(
+      voiceStage.value,
+      voiceWillCancel.value == true,
+      voiceMaskHint.value,
+      heights,
+      draft,
+      voiceDraftFocus.value == true,
+      voicePcmPath.value.length > 0,
+      draft.trim().length > 0 && voiceAudioSending.value != true,
+    );
   });
 
   function readText(obj: UTSJSONObject, key: string): string {
@@ -1277,16 +1326,40 @@
     });
   }
 
-  function appendSelectedFavorites(rows: FavoriteRow[]): void {
+  async function appendSelectedFavorites(rows: FavoriteRow[]): Promise<void> {
     if (rows.length == 0) {
       return;
     }
+    uni.showLoading({ title: "" });
     const parts = [] as string[];
-    for (let i = 0; i < rows.length; i++) {
-      const line = favoriteRowNoteLine(rows[i]).trim();
-      if (line.length > 0) {
-        parts.push(line);
+    try {
+      for (let i = 0; i < rows.length; i++) {
+        const row = rows[i];
+        let detail: any | null = null;
+        if (row.id.length > 0) {
+          try {
+            const res = await apiFavoriteDetail(row.id);
+            if (apiResCode(res) == SUCCESS_CODE) {
+              detail = apiResData<any>(res);
+            }
+          } catch (_e) {
+            detail = null;
+          }
+        }
+        const line = favoriteRowNoteContent(row, detail).trim();
+        if (line.length > 0) {
+          parts.push(line);
+        }
+        const fileUrl = favoriteRowFileAttachmentUrl(row, detail);
+        if (fileUrl.length > 0) {
+          const size = favoriteRowFileSize(row, detail);
+          if (size > 0) {
+            rememberFavoriteNoteFileSize(fileUrl, size);
+          }
+        }
       }
+    } finally {
+      uni.hideLoading();
     }
     if (parts.length > 0) {
       appendTextBlock(parts.join("\n"));
@@ -1300,7 +1373,7 @@
     uni.navigateTo({ url: "/pages/favorite/favorite?mode=select" });
   }
 
-  async function uploadPickedFiles(paths: string[], names: string[]): Promise<void> {
+  async function uploadPickedFiles(paths: string[], names: string[], localSizes: number[]): Promise<void> {
     if (paths.length == 0) {
       return;
     }
@@ -1308,6 +1381,7 @@
     try {
       for (let i = 0; i < paths.length; i++) {
         const name = names[i].length > 0 ? names[i] : "file";
+        const localSize = i < localSizes.length ? localSizes[i] : 0;
         const result = await uploadSingleFile(paths[i], generateFileUid(), null, name);
         if (!result.success || result.file == null) {
           let reason = t("Mobile.FileUploader.uploadFailed");
@@ -1324,7 +1398,12 @@
           fileKey = `${file.key}`;
         }
         const url = fileKey.length > 0 ? `/api/f/${fileKey}` : file.url;
+        // 选文件时 chooseFile 已带本地大小，优先用它，不依赖上传响应
+        const sizeBytes = localSize > 0 ? localSize : file.size;
         if (url.length > 0) {
+          if (sizeBytes > 0) {
+            rememberFavoriteNoteFileSize(url, sizeBytes);
+          }
           appendTextBlock(`[${name}](${url})`);
         }
       }
@@ -1347,6 +1426,7 @@
         }
         const paths = [] as string[];
         const names = [] as string[];
+        const sizes = [] as number[];
         for (let i = 0; i < tempFiles.length; i++) {
           const f = tempFiles[i];
           if (f == null || f.path == null || `${f.path}`.length == 0) {
@@ -1365,8 +1445,9 @@
           }
           paths.push(path);
           names.push(resolvedName);
+          sizes.push(f.size);
         }
-        uploadPickedFiles(paths, names);
+        uploadPickedFiles(paths, names, sizes);
       },
       fail: (_err) => {},
     });
@@ -1376,39 +1457,239 @@
     // #endif
   }
 
-  function openVoiceInput(): void {
-    addPanelVisible.value = false;
-    uni.hideKeyboard({ complete: () => {} });
-    voiceInputVisible.value = true;
+  let noteVoiceWaveTimer = 0;
+
+  function computeNoteWaveBarHeight(index: number, numBars: number): number {
+    const mid = (numBars - 1) / 2;
+    const dist = Math.abs(index - mid) / mid;
+    const envelope = 1 - dist * dist;
+    const base = 4 + envelope * 26;
+    const jitter = Math.random() * (4 + envelope * 8);
+    return base + jitter;
+  }
+
+  function initNoteWaveform(): void {
+    const numBars = 42;
+    const arr = [] as number[];
+    for (let index = 0; index < numBars; index++) {
+      arr.push(computeNoteWaveBarHeight(index, numBars));
+    }
+    voiceWaveBars.value = arr;
+  }
+
+  function updateNoteWaveform(): void {
+    const total = voiceWaveBars.value.length;
+    const arr = [] as number[];
+    for (let index = 0; index < total; index++) {
+      arr.push(computeNoteWaveBarHeight(index, total));
+    }
+    voiceWaveBars.value = arr;
+  }
+
+  function startNoteVoiceWaveTimer(): void {
+    if (noteVoiceWaveTimer != 0) {
+      clearInterval(noteVoiceWaveTimer);
+    }
+    noteVoiceWaveTimer = setInterval((): void => {
+      updateNoteWaveform();
+    }, 150);
+  }
+
+  function stopNoteVoiceWaveTimer(): void {
+    if (noteVoiceWaveTimer != 0) {
+      clearInterval(noteVoiceWaveTimer);
+      noteVoiceWaveTimer = 0;
+    }
+  }
+
+  function resetNoteVoiceState(): void {
+    stopNoteVoiceWaveTimer();
+    voiceStage.value = "idle";
+    voiceWillCancel.value = false;
+    voiceDraftText.value = "";
+    voiceDraftFocus.value = false;
+    voicePcmPath.value = "";
+    voicePcmDurationMs.value = 0;
+    voicePcmFileSize.value = 0;
+    voiceAudioSending.value = false;
   }
 
   function closeVoiceInput(): void {
     voiceInputVisible.value = false;
+    editorFocused = false;
+    stopAndroidImePolling();
+    clearKeyboardEnsureTimers();
+    applyKeyboardHeight(0);
+    resetNoteVoiceState();
+    uni.hideKeyboard({ complete: () => {} });
   }
 
-  function onVoiceProcessing(): void {}
-
-  function onVoiceVisualActive(_active: boolean): void {}
-
-  function onVoiceCancelZone(_active: boolean): void {}
+  function openVoiceInput(): void {
+    addPanelVisible.value = false;
+    uni.hideKeyboard({ complete: () => {} });
+    resetNoteVoiceState();
+    voiceInputVisible.value = true;
+  }
 
   function insertVoiceText(text: string): void {
     const cleaned = text.trim();
-    voiceInputVisible.value = false;
     if (cleaned.length > 0) {
       appendTextBlock(cleaned);
     }
+    closeVoiceInput();
   }
 
-  function onVoiceLiveResult(text: string, _pcmPath: string, _durationMs: number, _fileSize: number): void {
+  async function uploadVoiceWavFile(wavPath: string): Promise<void> {
+    try {
+      const name = `语音_${Date.now()}.wav`;
+      const result = await uploadSingleFile(wavPath, generateFileUid(), null, name);
+      if (!result.success || result.file == null) {
+        voiceAudioSending.value = false;
+        uni.showToast({ title: t("Mobile.FileUploader.uploadFailed"), icon: "none" });
+        return;
+      }
+      const file = result.file!!;
+      let fileKey = "";
+      if (file.key != null) {
+        fileKey = `${file.key}`;
+      }
+      const url = attachmentUrlOf(fileKey, file.url);
+      if (url.length == 0) {
+        voiceAudioSending.value = false;
+        uni.showToast({ title: t("Mobile.FileUploader.uploadFailed"), icon: "none" });
+        return;
+      }
+      appendTextBlock(`![audio](${url})`);
+      closeVoiceInput();
+    } catch (_e) {
+      voiceAudioSending.value = false;
+      uni.showToast({ title: t("Mobile.FileUploader.uploadFailed"), icon: "none" });
+    }
+  }
+
+  function handleNoteVoiceSendAudio(): void {
+    if (voiceAudioSending.value) return;
+    const pcmPath = voicePcmPath.value;
+    if (pcmPath.length == 0) return;
+    voiceAudioSending.value = true;
+    pcmToWavFile(pcmPath, (wav: PcmToWavResult): void => {
+      if (wav.ok != true) {
+        voiceAudioSending.value = false;
+        uni.showToast({ title: t("Mobile.Voice.recordFailed"), icon: "none" });
+        return;
+      }
+      uploadVoiceWavFile(wav.wavPath);
+    });
+  }
+
+  function handleNoteVoiceCancel(): void {
+    if (voiceAudioSending.value) return;
+    closeVoiceInput();
+  }
+
+  function handleNoteVoiceConfirm(): void {
+    if (voiceAudioSending.value) return;
+    const text = voiceDraftText.value.trim();
+    if (text.length == 0) return;
     insertVoiceText(text);
   }
 
+  function onVoiceMaskDraft(value: string): void {
+    voiceDraftText.value = value;
+  }
+
+  function onVoiceMaskAction(kind: string): void {
+    if (kind == "focus") {
+      editorFocused = true;
+      // #ifdef APP-ANDROID
+      startAndroidImePolling();
+      // #endif
+      return;
+    }
+    if (kind == "blur") {
+      voiceDraftFocus.value = false;
+      editorFocused = false;
+      stopAndroidImePolling();
+      applyKeyboardHeight(0);
+      return;
+    }
+    if (kind == "cardtap") {
+      if (voiceDraftFocus.value) return;
+      voiceDraftFocus.value = false;
+      setTimeout((): void => {
+        if (voiceStage.value == "editing") {
+          voiceDraftFocus.value = true;
+        }
+      }, 50);
+      return;
+    }
+    if (kind == "cancel") {
+      handleNoteVoiceCancel();
+      return;
+    }
+    if (kind == "sendAudio") {
+      handleNoteVoiceSendAudio();
+      return;
+    }
+    if (kind == "confirm") {
+      handleNoteVoiceConfirm();
+    }
+  }
+
+  function onVoiceProcessing(): void {
+    if (voiceStage.value == "recording") {
+      voiceStage.value = "processing";
+      voiceWillCancel.value = false;
+      stopNoteVoiceWaveTimer();
+    }
+  }
+
+  function onVoiceVisualActive(active: boolean): void {
+    if (active == true) {
+      if (voiceStage.value == "idle") {
+        voiceStage.value = "recording";
+        voiceWillCancel.value = false;
+        if (voiceWaveBars.value.length == 0) {
+          initNoteWaveform();
+        }
+        startNoteVoiceWaveTimer();
+      }
+      return;
+    }
+    if (voiceStage.value == "recording") {
+      voiceStage.value = "idle";
+      voiceWillCancel.value = false;
+      stopNoteVoiceWaveTimer();
+    }
+  }
+
+  function onVoiceCancelZone(active: boolean): void {
+    voiceWillCancel.value = active;
+  }
+
+  function onVoiceLiveResult(text: string, pcmPath: string, durationMs: number, fileSize: number): void {
+    voiceDraftText.value = text;
+    voicePcmPath.value = pcmPath;
+    voicePcmDurationMs.value = durationMs;
+    voicePcmFileSize.value = fileSize;
+    voiceStage.value = "editing";
+    stopNoteVoiceWaveTimer();
+  }
+
   function onVoiceRecordStop(text: string): void {
+    if (voiceStage.value == "editing") {
+      voiceDraftText.value = text;
+      return;
+    }
     insertVoiceText(text);
   }
 
   function onVoiceError(error: any): void {
+    if (voiceStage.value == "processing" || voiceStage.value == "editing") {
+      closeVoiceInput();
+    } else {
+      resetNoteVoiceState();
+    }
     let message = t("Mobile.Voice.recordFailed");
     try {
       const err = error as Error;
@@ -1674,6 +1955,7 @@
     clearKeyboardEnsureTimers();
     clearAttachmentLongPressTimer();
     closeAttachmentBubble();
+    stopNoteVoiceWaveTimer();
   });
 
   onUnmounted((): void => {
@@ -1691,6 +1973,7 @@
     clearKeyboardEnsureTimers();
     clearAttachmentLongPressTimer();
     closeAttachmentBubble();
+    stopNoteVoiceWaveTimer();
     stopRecordingTimer();
     alive = false;
   });
@@ -1710,6 +1993,7 @@
     flex-direction: column;
     background-color: #ffffff;
     box-sizing: border-box;
+    position: relative;
   }
 
   .note-editor-wrap {
@@ -1932,12 +2216,12 @@
     left: 0;
     right: 0;
     bottom: 0;
-    z-index: 1400;
+    z-index: 990;
     background-color: rgba(0, 0, 0, 0.04);
   }
 
   .note-voice-panel {
-    background-color: #ffffff;
+    background-color: #f2f3f5;
     padding-top: 12px;
     padding-left: 16px;
     padding-right: 16px;
@@ -1961,6 +2245,10 @@
     font-size: 14px;
     line-height: 20px;
     color: #55535f;
+  }
+
+  .note-voice-head--close-only {
+    justify-content: flex-end;
   }
 
   .note-voice-close {

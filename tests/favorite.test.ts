@@ -45,6 +45,9 @@ import {
 import {
   applyNoteMarks,
   extractFavoriteNoteFirstMedia,
+  favoriteRowNoteContent,
+  favoriteRowFileAttachmentUrl,
+  favoriteRowFileSize,
   favoriteRowNoteLine,
   noteListKindOf,
   splitFavoriteNote,
@@ -790,6 +793,44 @@ describe("收藏列表", () => {
     expect(extractFavoriteEditableText({ content: { text: original } })).toBe(original);
     expect(extractFavoriteEditableText({ content: JSON.stringify({ text: original }) })).toBe(original);
     expect(extractFavoriteEditableText({ summary: "预览" })).toBeNull();
+  });
+
+  it("收藏选择后插入笔记：资源转成附件 Markdown，笔记取完整正文，链接取地址", () => {
+    const linkRow = parseFavoriteListData({
+      total: 1,
+      items: [{ id: "81", itemType: "link", title: "卡片", summary: "摘要", url: "https://e.com/card", tags: [] }],
+    }, now).rows[0];
+    expect(favoriteRowNoteContent(linkRow, { itemType: "link", content: { url: "https://e.com/detail" } })).toBe("https://e.com/detail");
+    expect(favoriteRowNoteContent(linkRow, null)).toBe("https://e.com/card");
+
+    const noteRow = parseFavoriteListData({
+      total: 1,
+      items: [{ id: "82", itemType: "markdown", source: "direct", title: "截断", summary: "预览", tags: [] }],
+    }, now).rows[0];
+    expect(favoriteRowNoteContent(noteRow, { itemType: "markdown", content: { text: "完整正文\n![image](/api/f/a.jpg)" } }))
+      .toBe("完整正文\n![image](/api/f/a.jpg)");
+
+    const imageRow = parseFavoriteListData({
+      total: 1,
+      items: [{ id: "83", itemType: "image", title: "图", coverUrl: "/api/f/cover.jpg", tags: [] }],
+    }, now).rows[0];
+    expect(favoriteRowNoteContent(imageRow, { itemType: "image", fileUrl: "/api/f/a.jpg" })).toBe("![image](/api/f/a.jpg)");
+    expect(favoriteRowNoteContent(imageRow, null)).toBe("![image](/api/f/cover.jpg)");
+
+    const videoRow = parseFavoriteListData({
+      total: 1,
+      items: [{ id: "84", itemType: "video", title: "视频", summary: "", tags: [] }],
+    }, now).rows[0];
+    expect(favoriteRowNoteContent(videoRow, { itemType: "video", videoUrl: "https://e.com/v.mp4" })).toBe("![video](https://e.com/v.mp4)");
+
+    const fileRow = parseFavoriteListData({
+      total: 1,
+      items: [{ id: "85", itemType: "file", title: "报告", summary: "", fileSize: 100, tags: [] }],
+    }, now).rows[0];
+    const fileDetail = { itemType: "file", fileUrl: "/api/f/report", fileName: "报告.pdf", fileSize: "86016" };
+    expect(favoriteRowNoteContent(fileRow, fileDetail)).toBe("[报告.pdf](/api/f/report)");
+    expect(favoriteRowFileAttachmentUrl(fileRow, fileDetail)).toBe("/api/f/report");
+    expect(favoriteRowFileSize(fileRow, fileDetail)).toBe(86016);
   });
 
   it("收藏选择后插入笔记的文本：链接取地址，聊天记录取标题与两条预览", () => {

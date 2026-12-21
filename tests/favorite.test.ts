@@ -619,11 +619,11 @@ describe("收藏列表", () => {
   it("编辑笔记只替换附件两侧的文字，保留原始附件引用", () => {
     const source = "前文\n![image](/api/f/photo)\n[录音.mp3](/api/f/voice)\n后文";
     const blocks = splitFavoriteNoteEditor(source);
-    expect(blocks.map((block) => block.kind)).toEqual(["text", "image", "text", "audio", "text"]);
+    expect(blocks.map((block) => block.kind)).toEqual(["text", "image", "audio", "text"]);
     expect(blocks.map((block) => block.text)).toEqual([
-      "前文", "![image](/api/f/photo)", "", "[录音.mp3](/api/f/voice)", "后文",
+      "前文", "![image](/api/f/photo)", "[录音.mp3](/api/f/voice)", "后文",
     ]);
-    expect(source.slice(0, blocks[4].start) + "更新" + source.slice(blocks[4].end))
+    expect(source.slice(0, blocks[3].start) + "更新" + source.slice(blocks[3].end))
       .toBe("前文\n![image](/api/f/photo)\n[录音.mp3](/api/f/voice)\n更新");
   });
 
@@ -633,7 +633,7 @@ describe("收藏列表", () => {
     expect(blocks.filter((block) => block.kind != "text").map((block) => [block.kind, block.url])).toEqual([
       ["image", "/api/f/s3/photo.jpg"], ["audio", "/api/f/voice"], ["video", "/api/f/clip"], ["file", "/api/f/report"],
     ]);
-    expect(blocks[2].text).toBe(" **对的对的** ");
+    expect(blocks[1].text).toBe(" **对的对的** ");
     expect(blocks.map((block) => block.text).join("")).toBe(summary);
     const body = "完整正文\n![image](/api/f/s3/photo.jpg)";
     expect(splitFavoriteNote(favoriteNoteSummaryAttachments(summary, body)).map((block) => block.kind)).toEqual(["audio", "video", "file"]);

@@ -44,7 +44,7 @@
       <textarea
         id="favorite-note-editor"
         class="note-editor note-editor--full"
-        v-model="noteText"
+        :value="noteText"
         :placeholder="noteText.length == 0 ? t('Mobile.Favorite.notePlaceholder') : ''"
         placeholder-style="color:#b0aebc;font-size:16px;line-height:24px;"
         :maxlength="100000"
@@ -53,18 +53,28 @@
         :disable-default-padding="true"
         :adjust-position="false"
         :hold-keyboard="true"
+        @input="onFullNoteInput"
         @focus="onEditorFocus"
         @blur="onEditorBlur"
       />
+      <view
+        v-if="noteRecordingCardVisible"
+        id="note-recording-card"
+        class="note-recording-card"
+        @click="openNoteRecordingConfirm"
+      >
+        <view class="note-recording-card__dot" :class="noteRecordingUploading ? 'note-recording-card__dot--paused' : ''" />
+        <text class="note-recording-card__text">{{ noteRecordingCardText }}</text>
+      </view>
     </view>
 
-    <scroll-view v-else id="favorite-note-scroll" class="note-editor-scroll" direction="vertical" :show-scrollbar="false" :scroll-top="noteScrollTop" @scroll="onNoteScroll">
+    <scroll-view v-else id="favorite-note-scroll" class="note-editor-scroll" direction="vertical" :show-scrollbar="false" :scroll-top="noteScrollTop" :scroll-into-view="noteScrollAnchor" @scroll="onNoteScroll">
       <view v-for="(block, index) in editorBlocks" :key="index">
         <textarea
           v-if="block.kind == 'text'"
           :id="'note-section-' + index"
           class="note-editor note-editor--section"
-          :value="sectionDisplayValue(index, block)"
+          :value="block.text"
           :maxlength="100000"
           :disabled="editSaving"
           :auto-height="true"
@@ -89,6 +99,15 @@
       </view>
       <view v-if="summaryAttachments.length > 0" class="note-content-padded">
         <favorite-note-content :text="summaryAttachments" />
+      </view>
+      <view
+        v-if="noteRecordingCardVisible"
+        id="note-recording-card"
+        class="note-recording-card"
+        @click="openNoteRecordingConfirm"
+      >
+        <view class="note-recording-card__dot" :class="noteRecordingUploading ? 'note-recording-card__dot--paused' : ''" />
+        <text class="note-recording-card__text">{{ noteRecordingCardText }}</text>
       </view>
     </scroll-view>
 
@@ -195,9 +214,15 @@
     </view>
 
     <!-- 语音输入浮层（复用会话页按住说话 + 实时 ASR；结果转文字插入笔记） -->
-    <view v-if="voiceInputVisible" class="note-voice-layer" @touchstart.stop>
+    <view
+      v-if="voiceInputVisible"
+      class="note-voice-layer"
+      :class="voiceStage == 'processing' || voiceStage == 'editing' ? 'note-voice-layer--hidden' : ''"
+      @touchstart.stop
+    >
       <view class="note-voice-panel" :style="bottomBarStyle">
-        <view class="note-voice-head note-voice-head--close-only">
+        <view class="note-voice-head">
+          <text class="note-voice-title">{{ t("Mobile.Favorite.noteVoiceInput") }}</text>
           <view class="note-voice-close" @click="closeVoiceInput">
             <svg-icon name="icon-X" size="14" unit="px" color="#8a8896" />
           </view>
@@ -225,23 +250,6 @@
       @draft="onVoiceMaskDraft"
     />
 
-    <!-- 录音浮层 -->
-    <view v-if="recordingVisible" class="note-voice-layer" @touchstart.stop>
-      <view class="note-voice-panel" :style="bottomBarStyle">
-        <view class="note-voice-head">
-          <text class="note-voice-title">{{ recordingUploading ? t("Mobile.Favorite.recordingUploading") : t("Mobile.Favorite.noteRecording") }}</text>
-          <text class="note-recording-time">{{ recordingTimeText }}</text>
-        </view>
-        <view class="note-recording-actions">
-          <view class="note-recording-btn note-recording-btn--cancel" @click="cancelRecording">
-            <text class="note-recording-btn-text">{{ t("Mobile.Common.cancel") }}</text>
-          </view>
-          <view class="note-recording-btn note-recording-btn--stop" @click="stopRecording">
-            <text class="note-recording-btn-text note-recording-btn-text--stop">{{ t("Mobile.Favorite.recordingStop") }}</text>
-          </view>
-        </view>
-      </view>
-    </view>
     </template>
 
     <!-- 资源长按删除气泡：全屏透明蒙层兜底点外关闭 -->
@@ -272,18 +280,43 @@
       </view>
       <view class="note-bubble-arrow" />
     </view>
+
+    <!-- 完成当前录音确认弹窗 -->
+    <view v-if="noteRecordingConfirmVisible" class="note-rec-modal-mask" @tap="closeNoteRecordingConfirm">
+      <view class="note-rec-modal-panel" @tap.stop>
+        <text class="note-rec-modal-title">{{ t("Mobile.Favorite.noteRecorderFinishTitle") }}</text>
+        <view class="note-rec-modal-actions">
+          <view class="note-rec-modal-btn note-rec-modal-btn--cancel" hover-class="note-rec-modal-btn--hover" @tap="closeNoteRecordingConfirm">
+            <text class="note-rec-modal-btn-text">{{ t("Mobile.Common.cancel") }}</text>
+          </view>
+          <view class="note-rec-modal-btn" hover-class="note-rec-modal-btn--hover" @tap="confirmFinishNoteRecording">
+            <text class="note-rec-modal-btn-text note-rec-modal-btn-text--primary">{{ t("Mobile.Common.done") }}</text>
+          </view>
+        </view>
+      </view>
+    </view>
   </view>
 </template>
 
 <script setup lang="uts">
   import { computed, getCurrentInstance, onUnmounted, ref, watch, type ComponentPublicInstance } from "vue";
-  import { onBackPress, onHide, onLoad, onUnload } from "@dcloudio/uni-app";
+  import { onBackPress, onHide, onLoad, onShow, onUnload } from "@dcloudio/uni-app";
   import FavoriteNoteContent from "./components/favorite-note-content.uvue";
   import CustomNavBar from "@/components/custom-nav-bar/custom-nav-bar.uvue";
   import VoiceRecorderButton from "@/components/conversation-input/voice-recorder-button/voice-recorder-button.uvue";
   import ChatVoiceMask from "@/components/chat-voice-mask/chat-voice-mask.uvue";
   import { ChatVoiceMaskModel } from "@/components/chat-voice-mask/chatVoiceMask.uts";
   import { pcmToWavFile, PcmToWavResult } from "@/utils/voice/pcmToWav";
+  import {
+    cancelFavoriteNoteRecording,
+    ensureFavoriteNoteRecordPermission,
+    favoriteNoteRecordingElapsedMs,
+    isFavoriteNoteRecordingSupported,
+    pollFavoriteNoteRecordingNotifyAction,
+    startFavoriteNoteRecording,
+    stopFavoriteNoteRecording,
+    updateFavoriteNoteRecordingBackground,
+  } from "@/utils/favoriteNoteRecording.uts";
   import { FavoriteRow } from "@/utils/favorite.uts";
   import { extractFavoriteEditableText } from "@/utils/favoriteDetail.uts";
   import { setFavoritePickerHandler } from "@/utils/favoritePicker.uts";
@@ -353,23 +386,9 @@
   const noteText = ref<string>("");
   const summaryAttachments = ref<string>("");
   const editorBlocks = computed((): FavoriteNoteBlock[] => splitFavoriteNoteEditor(noteText.value));
-  const NOTE_EMPTY_SENTINEL = "\u200b";
-
-  function isAttachmentBlock(block: FavoriteNoteBlock): boolean {
-    return block.kind != "text";
-  }
-
-  /** 附件后的空文本段注入零宽占位符，让键盘退格能触发 @input 并删除上一个附件。 */
-  function sectionDisplayValue(index: number, block: FavoriteNoteBlock): string {
-    if (block.kind != "text") return "";
-    if (block.text.length > 0) return block.text;
-    const blocks = editorBlocks.value;
-    if (index > 0 && index < blocks.length && isAttachmentBlock(blocks[index - 1])) {
-      return NOTE_EMPTY_SENTINEL;
-    }
-    return "";
-  }
-
+  let insertSectionIndex = -1;
+  let insertSectionCursor: number = -1;
+  let fullNoteCursor: number = -1;
   function removeAttachmentRange(start: number, end: number): void {
     if (editSaving.value) return;
     const current = noteText.value;
@@ -378,22 +397,22 @@
     noteText.value = current.substring(0, start) + current.substring(cutEnd);
   }
 
+  function onFullNoteInput(event: Any): void {
+    if (editSaving.value) return;
+    const input = event as UniInputEvent;
+    const cursorValue = input.detail.cursor as number | null;
+    noteText.value = input.detail.value;
+    fullNoteCursor = cursorValue != null ? cursorValue : -1;
+    insertSectionIndex = -1;
+    insertSectionCursor = -1;
+  }
+
   function onNoteSectionInput(block: FavoriteNoteBlock, index: number, event: Any): void {
     if (editSaving.value) return;
     const input = event as UniInputEvent;
     const current = noteText.value;
-    const raw = input.detail.value;
-    const hasSentinel = raw.indexOf(NOTE_EMPTY_SENTINEL) >= 0;
-    let value = hasSentinel ? raw.split(NOTE_EMPTY_SENTINEL).join("") : raw;
-    // 空文本段里退格删掉占位符：把上一个附件删掉
-    if (!hasSentinel && raw.length == 0 && block.text.length == 0) {
-      const blocks = editorBlocks.value;
-      if (index > 0 && index < blocks.length && isAttachmentBlock(blocks[index - 1])) {
-        const prev = blocks[index - 1];
-        removeAttachmentRange(prev.start, prev.end);
-        return;
-      }
-    }
+    let value = input.detail.value;
+    const cursorValue = input.detail.cursor as number | null;
     // 相邻附件之间的空段要补一个换行，保留下一条独立附件行。
     if (block.start == block.end && block.start < current.length && current.charAt(block.end) != "\n" && value.length > 0) {
       value += "\n";
@@ -403,10 +422,8 @@
       value = "\n" + value;
     }
     noteText.value = current.substring(0, block.start) + value + current.substring(block.end);
-  }
-
-  function removeEditorAttachment(block: FavoriteNoteBlock): void {
-    removeAttachmentRange(block.start, block.end);
+    insertSectionIndex = index;
+    insertSectionCursor = cursorValue != null ? cursorValue : -1;
   }
 
   const attachmentBubbleVisible = ref<boolean>(false);
@@ -542,24 +559,30 @@
   const voicePcmFileSize = ref<number>(0);
   const voiceAudioSending = ref<boolean>(false);
   const voiceWaveBars = ref<number[]>([] as number[]);
-  const recordingVisible = ref<boolean>(false);
-  const recordingUploading = ref<boolean>(false);
-  const recordingSeconds = ref<number>(0);
-  const recordingTimeText = computed((): string => {
-    const sec = recordingSeconds.value;
+  const noteRecordingActive = ref<boolean>(false);
+  const noteRecordingUploading = ref<boolean>(false);
+  const noteRecordingConfirmVisible = ref<boolean>(false);
+  const noteRecordingElapsedMs = ref<number>(0);
+  const noteRecordingCardVisible = computed((): boolean => noteRecordingActive.value || noteRecordingUploading.value);
+  const noteRecordingTimeText = computed((): string => {
+    const sec = Math.floor(noteRecordingElapsedMs.value / 1000);
     const m = Math.floor(sec / 60);
     const s = sec % 60;
     const ss = s < 10 ? `0${s}` : `${s}`;
     return `${m}:${ss}`;
+  });
+  const noteRecordingCardText = computed((): string => {
+    if (noteRecordingUploading.value) {
+      return t("Mobile.Favorite.recordingUploading");
+    }
+    return `${t("Mobile.Favorite.noteRecorderInProgress")} ${noteRecordingTimeText.value}`;
   });
 
   let historyTexts: string[] = [""] as string[];
   let historyIndex = 0;
   let lastEditAt = 0;
   let expectedHistoryValue: string | null = null;
-  let recordingTimer = 0;
-  let recordingManager: RecorderManager | null = null;
-  let recordingCanceled = false;
+  let noteRecordingTimer = 0;
   const noteVideoPosters = new Map<string, string>();
 
   let saveTimer = 0;
@@ -803,6 +826,7 @@
   }
 
   const noteScrollTop = ref<number>(0);
+  const noteScrollAnchor = ref<string>("");
   let noteScrollCurrent = 0;
   let focusedSectionIndex = -1;
   let keyboardListenerId = 0;
@@ -1014,6 +1038,8 @@
   function onSectionFocus(index: number): void {
     cancelBlurReset();
     focusedSectionIndex = index;
+    insertSectionIndex = index;
+    insertSectionCursor = -1;
     editorFocused = true;
     addPanelVisible.value = false;
     scheduleKeyboardEnsure(420);
@@ -1024,6 +1050,9 @@
 
   function onEditorFocus(): void {
     cancelBlurReset();
+    insertSectionIndex = -1;
+    insertSectionCursor = -1;
+    fullNoteCursor = -1;
     editorFocused = true;
     addPanelVisible.value = false;
     // #ifdef APP-ANDROID
@@ -1095,17 +1124,58 @@
     applyHistoryText(historyTexts[historyIndex]);
   }
 
+  /** 当前行空则插入当前行，当前行有文案则插入下一行。 */
+  /** 当前行空则插入当前行，当前行有文案则插入下一行。 */
+  function insertNoteTextAtCurrentLine(current: string, lineStart: number, lineEnd: number, text: string): string {
+    const lineText = current.substring(lineStart, lineEnd);
+    const hasNewlineAfter = lineEnd < current.length && current.charAt(lineEnd) == "\n";
+    if (lineText.trim().length == 0) {
+      return current.substring(0, lineStart) + text + (hasNewlineAfter ? current.substring(lineEnd) : "\n");
+    }
+    return current.substring(0, lineEnd) + "\n" + text + (hasNewlineAfter ? "" : "\n") + current.substring(lineEnd);
+  }
+
   function appendTextBlock(block: string): void {
     const text = block.trim();
     if (text.length == 0) {
       return;
     }
     const current = noteText.value;
-    let next = current;
-    if (current.length > 0 && !current.endsWith("\n")) {
-      next += "\n";
+    const blocks = editorBlocks.value;
+    const sectionIndex = insertSectionIndex;
+    let offset: number = current.length;
+    if (sectionIndex >= 0 && sectionIndex < blocks.length && blocks[sectionIndex].kind == "text") {
+      const target = blocks[sectionIndex];
+      if (target.text.length == 0) {
+        offset = target.start;
+      } else {
+        let blockCursor: number = insertSectionCursor;
+        if (blockCursor < 0 || blockCursor > target.text.length) {
+          blockCursor = target.text.length;
+        }
+        offset = target.start + blockCursor;
+      }
+    } else if (fullNoteCursor >= 0 && fullNoteCursor <= current.length) {
+      offset = fullNoteCursor;
     }
-    next += text + "\n";
+    if (offset < 0) offset = 0;
+    if (offset > current.length) offset = current.length;
+    let lineStart: number = 0;
+    if (offset > 0) {
+      const prevNl = current.lastIndexOf("\n", offset - 1);
+      if (prevNl >= 0) lineStart = prevNl + 1;
+    }
+    let lineEnd: number = current.length;
+    if (offset < current.length) {
+      const nextNl = current.indexOf("\n", offset);
+      lineEnd = nextNl >= 0 ? nextNl : current.length;
+    } else {
+      lineEnd = offset;
+    }
+    const next = insertNoteTextAtCurrentLine(current, lineStart, lineEnd, text);
+    insertSectionIndex = -1;
+    insertSectionCursor = -1;
+    fullNoteCursor = -1;
     lastEditAt = 0;
     noteText.value = next;
   }
@@ -1702,60 +1772,31 @@
     uni.showToast({ title: message, icon: "none" });
   }
 
-  function stopRecordingTimer(): void {
-    if (recordingTimer != 0) {
-      clearInterval(recordingTimer);
-      recordingTimer = 0;
+  function clearNoteRecordingTimer(): void {
+    if (noteRecordingTimer != 0) {
+      clearInterval(noteRecordingTimer);
+      noteRecordingTimer = 0;
     }
   }
 
-  function startRecordingTimer(): void {
-    stopRecordingTimer();
-    recordingSeconds.value = 0;
-    recordingTimer = setInterval((): void => {
-      recordingSeconds.value = recordingSeconds.value + 1;
-    }, 1000);
-  }
-
-  function readRecorderPath(res: any | null): string {
-    if (res == null) {
-      return "";
-    }
-    try {
-      const obj = res as UTSJSONObject;
-      const pathVal = obj["tempFilePath"];
-      if (pathVal != null) {
-        return `${pathVal}`;
-      }
-    } catch (_e) {
-      // 继续尝试 JSON 转接
-    }
-    try {
-      const jsonStr = JSON.stringify(res);
-      if (jsonStr != null && jsonStr.length > 2) {
-        const obj = JSON.parse(jsonStr) as UTSJSONObject | null;
-        if (obj != null) {
-          const pathVal = obj["tempFilePath"];
-          if (pathVal != null) {
-            return `${pathVal}`;
-          }
-        }
-      }
-    } catch (_e2) {
-      // ignore
-    }
-    return "";
-  }
-
-  async function uploadRecordedAudio(path: string): Promise<void> {
-    if (path.length == 0) {
+  async function finishNoteRecording(): Promise<void> {
+    if (!noteRecordingActive.value || noteRecordingUploading.value) return;
+    noteRecordingActive.value = false;
+    noteRecordingConfirmVisible.value = false;
+    clearNoteRecordingTimer();
+    noteRecordingUploading.value = true;
+    const stopped = await stopFavoriteNoteRecording();
+    if (!stopped.ok || stopped.path.length == 0) {
+      noteRecordingUploading.value = false;
+      uni.showToast({ title: t("Mobile.Voice.recordFailed"), icon: "none" });
       return;
     }
-    recordingUploading.value = true;
     try {
-      const name = `录音_${Date.now()}.mp3`;
-      const result = await uploadSingleFile(path, generateFileUid(), null, name);
+      const ext = stopped.extension.length > 0 ? stopped.extension : "m4a";
+      const name = `录音_${Date.now()}.${ext}`;
+      const result = await uploadSingleFile(stopped.path, generateFileUid(), null, name);
       if (!result.success || result.file == null) {
+        noteRecordingUploading.value = false;
         uni.showToast({ title: t("Mobile.FileUploader.uploadFailed"), icon: "none" });
         return;
       }
@@ -1764,101 +1805,86 @@
       if (file.key != null) {
         fileKey = `${file.key}`;
       }
-      const url = fileKey.length > 0 ? `/api/f/${fileKey}` : file.url;
-      if (url.length > 0) {
-        appendTextBlock(`![audio](${url})`);
-      }
-    } catch (_e) {
-      uni.showToast({ title: t("Mobile.FileUploader.uploadFailed"), icon: "none" });
-    } finally {
-      recordingUploading.value = false;
-    }
-  }
-
-  function startAudioRecording(): void {
-    addPanelVisible.value = false;
-    uni.hideKeyboard({ complete: () => {} });
-    // #ifdef APP-ANDROID || APP-IOS || MP-WEIXIN
-    if (recordingVisible.value) {
-      return;
-    }
-    recordingCanceled = false;
-    recordingUploading.value = false;
-    recordingVisible.value = true;
-    recordingSeconds.value = 0;
-    const manager = uni.getRecorderManager();
-    recordingManager = manager;
-    manager.onStart((_res: any | null): void => {
-      startRecordingTimer();
-    });
-    manager.onStop((res: any | null): void => {
-      stopRecordingTimer();
-      recordingVisible.value = false;
-      recordingUploading.value = false;
-      if (recordingCanceled) {
-        recordingCanceled = false;
+      const url = attachmentUrlOf(fileKey, file.url);
+      if (url.length == 0) {
+        noteRecordingUploading.value = false;
+        uni.showToast({ title: t("Mobile.FileUploader.uploadFailed"), icon: "none" });
         return;
       }
-      const path = readRecorderPath(res);
-      if (path.length > 0) {
-        uploadRecordedAudio(path);
-      }
-    });
-    manager.onError((_err: any): void => {
-      stopRecordingTimer();
-      recordingVisible.value = false;
-      recordingUploading.value = false;
-      recordingCanceled = false;
+      appendTextBlock(`![audio](${url})`);
+      noteRecordingUploading.value = false;
+    } catch (_e) {
+      noteRecordingUploading.value = false;
+      uni.showToast({ title: t("Mobile.FileUploader.uploadFailed"), icon: "none" });
+    }
+  }
+
+  function noteRecordingTick(): void {
+    if (!noteRecordingActive.value) return;
+    const elapsed = favoriteNoteRecordingElapsedMs();
+    noteRecordingElapsedMs.value = elapsed;
+    updateFavoriteNoteRecordingBackground(elapsed);
+    const action = pollFavoriteNoteRecordingNotifyAction();
+    if (action == "finish") {
+      finishNoteRecording();
+    }
+  }
+
+  function startNoteRecordingTimer(): void {
+    clearNoteRecordingTimer();
+    noteRecordingTick();
+    noteRecordingTimer = setInterval((): void => {
+      noteRecordingTick();
+    }, 500);
+  }
+
+  function openNoteRecordingConfirm(): void {
+    if (!noteRecordingActive.value || noteRecordingUploading.value) return;
+    noteRecordingConfirmVisible.value = true;
+  }
+
+  function closeNoteRecordingConfirm(): void {
+    noteRecordingConfirmVisible.value = false;
+  }
+
+  function confirmFinishNoteRecording(): void {
+    noteRecordingConfirmVisible.value = false;
+    finishNoteRecording();
+  }
+
+  async function startAudioRecording(): Promise<void> {
+    addPanelVisible.value = false;
+    uni.hideKeyboard({ complete: () => {} });
+    if (noteRecordingActive.value || noteRecordingUploading.value) return;
+    if (!isFavoriteNoteRecordingSupported()) {
+      uni.showToast({ title: t("Mobile.Favorite.comingSoon"), icon: "none" });
+      return;
+    }
+    const permitted = await ensureFavoriteNoteRecordPermission();
+    if (!permitted) return;
+    const ok = await startFavoriteNoteRecording();
+    if (!ok) {
       uni.showToast({ title: t("Mobile.Voice.recordFailed"), icon: "none" });
-    });
-    const options = {
-      duration: 600000,
-      sampleRate: 44100,
-      numberOfChannels: 1,
-      encodeBitRate: 192000,
-      format: "mp3",
-    } as RecorderManagerStartOptions;
-    manager.start(options);
-    // #endif
-    // #ifndef APP-ANDROID || APP-IOS || MP-WEIXIN
-    uni.showToast({ title: t("Mobile.Favorite.comingSoon"), icon: "none" });
-    // #endif
-  }
-
-  function stopRecording(): void {
-    if (recordingUploading.value) {
       return;
     }
-    const manager = recordingManager;
-    if (manager != null) {
-      try {
-        manager.stop();
-      } catch (_e) {
-        stopRecordingTimer();
-        recordingVisible.value = false;
+    noteRecordingActive.value = true;
+    noteRecordingConfirmVisible.value = false;
+    noteRecordingElapsedMs.value = 0;
+    startNoteRecordingTimer();
+    noteScrollAnchor.value = "";
+    setTimeout((): void => {
+      if (noteRecordingCardVisible.value) {
+        noteScrollAnchor.value = "note-recording-card";
       }
-    } else {
-      stopRecordingTimer();
-      recordingVisible.value = false;
-    }
+    }, 80);
   }
 
-  function cancelRecording(): void {
-    if (recordingUploading.value) {
-      return;
-    }
-    recordingCanceled = true;
-    const manager = recordingManager;
-    if (manager != null) {
-      try {
-        manager.stop();
-      } catch (_e) {
-        stopRecordingTimer();
-        recordingVisible.value = false;
-      }
-    } else {
-      stopRecordingTimer();
-      recordingVisible.value = false;
+  function cleanupNoteRecording(): void {
+    clearNoteRecordingTimer();
+    noteRecordingConfirmVisible.value = false;
+    if (noteRecordingActive.value) {
+      noteRecordingActive.value = false;
+      cancelFavoriteNoteRecording();
     }
   }
 
@@ -1913,6 +1939,10 @@
   }
 
   onBackPress((options: OnBackPressOptions): boolean => {
+    if (noteRecordingConfirmVisible.value) {
+      closeNoteRecordingConfirm();
+      return true;
+    }
     if (attachmentBubbleVisible.value) {
       closeAttachmentBubble();
       return true;
@@ -1932,6 +1962,15 @@
     // #ifdef APP
     keyboardListenerId = uni.onKeyboardHeightChange(onKeyboardHeightChangeForNote);
     // #endif
+  });
+
+  onShow((): void => {
+    if (noteRecordingActive.value) {
+      noteRecordingTick();
+      if (noteRecordingTimer == 0) {
+        startNoteRecordingTimer();
+      }
+    }
   });
 
   onHide((): void => {
@@ -1956,6 +1995,7 @@
     clearAttachmentLongPressTimer();
     closeAttachmentBubble();
     stopNoteVoiceWaveTimer();
+    cleanupNoteRecording();
   });
 
   onUnmounted((): void => {
@@ -1974,7 +2014,7 @@
     clearAttachmentLongPressTimer();
     closeAttachmentBubble();
     stopNoteVoiceWaveTimer();
-    stopRecordingTimer();
+    cleanupNoteRecording();
     alive = false;
   });
 </script>
@@ -2247,8 +2287,9 @@
     color: #55535f;
   }
 
-  .note-voice-head--close-only {
-    justify-content: flex-end;
+  .note-voice-layer--hidden {
+    opacity: 0;
+    pointer-events: none;
   }
 
   .note-voice-close {
@@ -2265,46 +2306,108 @@
     margin-bottom: 6px;
   }
 
-  .note-recording-time {
-    font-size: 15px;
-    font-weight: 600;
-    color: #fa5151;
-  }
-
-  .note-recording-actions {
+  /* ===== 笔记录音卡片与完成确认弹窗 ===== */
+  .note-recording-card {
+    margin: 8px 16px 12px 16px;
+    padding: 18px 16px;
+    border-width: 1px;
+    border-style: dashed;
+    border-color: #d9d9d9;
+    border-radius: 8px;
+    background-color: #ffffff;
     display: flex;
     flex-direction: row;
     align-items: center;
-    margin-bottom: 6px;
   }
 
-  .note-recording-btn {
+  .note-recording-card__dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 4px;
+    background-color: #fa5151;
+    margin-right: 10px;
+    flex-shrink: 0;
+  }
+
+  .note-recording-card__dot--paused {
+    background-color: #b0aebc;
+  }
+
+  .note-recording-card__text {
+    font-size: 16px;
+    line-height: 22px;
+    color: #1f2329;
+  }
+
+  .note-rec-modal-mask {
+    position: fixed;
+    left: 0;
+    right: 0;
+    top: 0;
+    bottom: 0;
+    z-index: 1500;
+    background-color: rgba(0, 0, 0, 0.5);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .note-rec-modal-panel {
+    width: 300px;
+    box-sizing: border-box;
+    background-color: #ffffff;
+    border-radius: 12px;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+
+  .note-rec-modal-title {
+    margin-top: 22px;
+    padding: 0 20px;
+    font-size: 16px;
+    font-weight: 600;
+    line-height: 22px;
+    color: #1a1a1a;
+    text-align: center;
+  }
+
+  .note-rec-modal-actions {
+    margin-top: 20px;
+    display: flex;
+    flex-direction: row;
+    border-top-width: 1px;
+    border-top-style: solid;
+    border-top-color: #f0f0f0;
+  }
+
+  .note-rec-modal-btn {
     flex: 1;
-    height: 44px;
-    margin-left: 6px;
-    margin-right: 6px;
-    border-radius: 22px;
+    height: 50px;
     display: flex;
     flex-direction: row;
     align-items: center;
     justify-content: center;
   }
 
-  .note-recording-btn--cancel {
-    background-color: #f4f4f7;
+  .note-rec-modal-btn--cancel {
+    border-right-width: 1px;
+    border-right-style: solid;
+    border-right-color: #f0f0f0;
   }
 
-  .note-recording-btn--stop {
-    background-color: #fa5151;
+  .note-rec-modal-btn--hover {
+    background-color: #f5f5f8;
   }
 
-  .note-recording-btn-text {
-    font-size: 15px;
-    color: #1f2329;
+  .note-rec-modal-btn-text {
+    font-size: 16px;
+    color: #1a1a1a;
   }
 
-  .note-recording-btn-text--stop {
-    color: #ffffff;
+  .note-rec-modal-btn-text--primary {
+    color: #5d47c9;
+    font-weight: 600;
   }
 
   /* ===== 资源长按删除气泡 ===== */

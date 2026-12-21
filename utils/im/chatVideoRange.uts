@@ -13,6 +13,18 @@ const UNSUPPORTED = "VIDEO_RANGE_UNSUPPORTED";
 const MAX_BLOCK = 512 * 1024;
 let tempSerial = 0;
 
+// hvcC 的 configurationVersion 为 1，后面至少有 22 字节的固定字段。
+// 只探测 MP4/MOV 索引块，不能从扩展名或播放器的通用错误码猜测编码。
+export function hasHevcConfig(buffer: ArrayBuffer): boolean {
+  const bytes = new Uint8Array(buffer);
+  for (let i = 4; i + 5 <= bytes.length; i++) {
+    if (bytes[i] != 104 || bytes[i + 1] != 118 || bytes[i + 2] != 99 || bytes[i + 3] != 67 || bytes[i + 4] != 1) continue;
+    const length = new DataView(buffer).getUint32(i - 4);
+    if (length >= 31 && length <= 65536 && i - 4 + length <= bytes.length) return true;
+  }
+  return false;
+}
+
 function positiveSize(value: number): boolean {
   return Number.isFinite(value) && value >= 1 && value <= 9007199254740991 && Math.floor(value) == value;
 }
@@ -301,6 +313,57 @@ export class ChatVideoRangeServer {
     return source.coverTotal;
   }
   // #endif
+
+  // 仅在点击后起播失败时使用。复用已校验的分块，不向转码器传递网络地址或凭据。
+  async stageHevc(address: string, active: () => boolean, progress: (percent: number) => void): Promise<string> {
+    const prefix = this.root + "/play/";
+    if (this.root.length == 0 || !address.startsWith(prefix) || !this.current() || !active()) return "";
+    const source = this.sources.get(address.substring(prefix.length));
+    if (source == null || source.directCover || !source.played) return "";
+    const current = (): boolean => this.current() && active();
+    let path = "";
+    const fs = uni.getFileSystemManager();
+    try {
+      const probe = await source.block(0, 1, 0);
+      const total = probe.total;
+      if (!current() || total < 32 || total > 128 * 1024 * 1024) return "";
+      const size = blockLength(total);
+      const last = 1 + Math.floor((total - 2) / size) * size;
+      let hevc = false;
+      const positions = [1, last, last - size];
+      for (let i = 0; i < positions.length; i++) {
+        const start = positions[i];
+        if (!current() || start < 1) return "";
+        const part = await source.block(start, Math.min(size, total - start), total);
+        if (hasHevcConfig(part.bytes)) { hevc = true; break; }
+      }
+      if (!hevc || !current()) return "";
+      path = `${uni.env.CACHE_PATH}/nuwax_compat_in_${Date.now()}_${tempSerial++}.mp4`;
+      // #ifdef APP-HARMONY
+      fs.writeFileSync(path, probe.bytes);
+      // #endif
+      // #ifndef APP-HARMONY
+      fs.writeFileSync(path, probe.bytes, null);
+      // #endif
+      for (let start = 1; start < total; start += size) {
+        if (!current()) return "";
+        const block = await source.block(start, Math.min(size, total - start), total);
+        if (!current()) return "";
+        // #ifdef APP-HARMONY
+        fs.appendFileSync(path, block.bytes);
+        // #endif
+        // #ifndef APP-HARMONY
+        fs.appendFileSync(path, block.bytes, null);
+        // #endif
+        progress(Math.floor(100 * (start + block.bytes.byteLength) / total));
+      }
+      const result = path;
+      path = "";
+      return result;
+    } finally {
+      if (path.length > 0) { try { fs.unlinkSync(path); } catch (_) {} }
+    }
+  }
 
   releaseCover(address: string): void {
     const prefix = this.root + "/cover/";

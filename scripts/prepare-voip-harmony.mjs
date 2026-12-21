@@ -199,17 +199,40 @@ if (voiceQaLibrary) {
 if (meetingAudioEnabled) {
   const stagedAbility = await readFile(abilityPath, 'utf8');
   await stageMeetingNativeAudio(project, meetingAudioLibrary, abilityPath, stagedAbility);
-  // HBuilderX can run ohpm before this hook adds the Entry dependency on a clean export.
-  if ((distribution || standardDevelopment) && !(await stat(`${project}/entry/oh_modules/libnuwax_harmony_rtc.so/index.d.ts`).catch(() => null))?.isFile()) {
-    const studio = process.env.DEVECO_HOME || '/Applications/DevEco-Studio.app/Contents';
-    const ohpm = resolve(studio, 'tools/ohpm/bin/ohpm');
-    const install = spawnSync(ohpm, ['install', '--all'], {
-      cwd: project, stdio: 'inherit', env: { ...process.env, PATH: dirname(process.execPath) + delimiter + (process.env.PATH || '') },
-    });
-    if (install.error) throw install.error;
-    if (install.status !== 0) throw new Error('[meeting] ohpm 安装鸿蒙 RTC 依赖失败');
-  }
   console.log('[meeting] 已装入鸿蒙会议原生音频库 libnuwax_harmony_rtc.so');
+}
+// HBuilderX 首次导出时会在这个钩子之前运行 ohpm。ffmpeg-kit 1.0.0
+// 的原生桥在 AKI 1.3.3 创建会话时崩溃，直接依赖会被 ^1.2.25 合并升级。
+// 在生成工程根目录固定传递依赖，并检查实际链接到的版本。
+const cover = resolve(project, 'uni_modules/nuwax-video-cover');
+const kit = resolve(cover, 'oh_modules/@ohos/ffmpeg-kit');
+const pinnedAki = '1.2.25';
+const usesKit = (await stat(resolve(cover, 'utssdk/app-harmony/SoftwareVideo.ets')).catch(() => null))?.isFile();
+async function correctBridge() {
+  const path = await realpath(kit).catch(() => null);
+  if (!path) return false;
+  const metadata = await readFile(resolve(dirname(path), 'aki/oh-package.json5'), 'utf8').catch(() => '{}');
+  return JSON5.parse(metadata).version === pinnedAki;
+}
+if (usesKit) {
+  const path = resolve(project, 'oh-package.json5');
+  const pkg = JSON5.parse(await readFile(path, 'utf8'));
+  if (pkg.overrides?.['@ohos/aki'] !== pinnedAki) {
+    pkg.overrides = { ...pkg.overrides, '@ohos/aki': pinnedAki };
+    await writeJsonAtomically(path, pkg);
+  }
+}
+const missingAudio = meetingAudioEnabled && (distribution || standardDevelopment) &&
+  !(await stat(`${project}/entry/oh_modules/libnuwax_harmony_rtc.so/index.d.ts`).catch(() => null))?.isFile();
+if (missingAudio || (usesKit && !await correctBridge())) {
+  const studio = process.env.DEVECO_HOME || '/Applications/DevEco-Studio.app/Contents';
+  const ohpm = resolve(studio, 'tools/ohpm/bin/ohpm');
+  const install = spawnSync(ohpm, ['install', '--all'], {
+    cwd: project, stdio: 'inherit', env: { ...process.env, PATH: dirname(process.execPath) + delimiter + (process.env.PATH || '') },
+  });
+  if (install.error) throw install.error;
+  if (install.status !== 0) throw new Error('[harmony] ohpm 安装原生依赖失败');
+  if (usesKit && !await correctBridge()) throw new Error('[video] FFmpeg 所需的 AKI 版本未生效');
 }
 ensureShareSkill(config);
 ensureSharePermission(config);

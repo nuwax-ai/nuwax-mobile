@@ -9,6 +9,10 @@ const ref = <T>(value: T) => ({ value });
 function setup(platform: string, complete = false) {
   let stamp = "account-a";
   const downloadFile = vi.fn();
+  const remove = vi.fn();
+  const toast = vi.fn();
+  const convert = vi.fn(async (_input: string) => "/cache/compatible.mp4");
+  const compressVideo = vi.fn(({ src, success }) => convert(src).then(tempFilePath => success({ tempFilePath })));
   const control = loadUtsClass("utils/chatVideoControl.uts",
     "({ chatVideoCurrentRef, updateChatVideoProgress, finishAndroidVideoProgress })", { ref }, "APP-ANDROID");
   const progress = vi.fn(control.updateChatVideoProgress);
@@ -27,7 +31,8 @@ function setup(platform: string, complete = false) {
     recordDiagnosticMeasurements: vi.fn(), flushVideoBlockIndex: vi.fn(),
     ref, ChatAudioPlayback: class {}, ChatThumbnailCache: class {}, IMAGE_CHAT_WIDTH: 448, IMAGE_AVATAR_WIDTH: 192,
     chatVideoFullscreen: ref(false), createImWorkSampler: () => () => {},
-    nextTick, uni: { downloadFile, getElementById: element },
+    nextTick, compatibleVideo: convert, t: (key: string) => key,
+    uni: { compressVideo, downloadFile, getElementById: element, getFileSystemManager: () => ({ unlinkSync: remove }), showToast: toast },
     hasCompleteVideoBlocks: () => complete,
     ChatVideoRangeServer: class { address = address; close() {} },
     lookupLocalMediaFile: lookup, resolveLocalMediaFile: resolve,
@@ -50,7 +55,7 @@ function setup(platform: string, complete = false) {
   media.stopChatAudio = vi.fn();
   const row = Object.assign(new ImMsgRow(), { msgId: "v", videoUrl: "/api/f/s3/v.mp4", videoPlayUrl: "stream", videoSize: 1024 });
   Object.assign(media.view.timeline, { messages: ref([row]), chatRowIndices: new Map([[row.msgId, 0]]), setChatVideoPinned: vi.fn() });
-  return { media, row, control, lookup, resolve, sign, downloadFile, address, play, pause, seek, element, timer, progress, switchAccount: () => { stamp = "account-b"; } };
+  return { media, row, remove, toast, convert, control, lookup, resolve, sign, downloadFile, address, play, pause, seek, element, timer, progress, switchAccount: () => { stamp = "account-b"; } };
 }
 
 it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("prepares multiple visible covers serially during pressure on %s", async (platform) => {
@@ -228,6 +233,59 @@ it("transfers a tap across upload confirmation and recovers a silent local playe
 });
 
 describe.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("video cache on %s", (platform) => {
+  it("plays a converted HEVC copy on the same tap and never loops when the copy fails", async () => {
+    const s = setup(platform);
+    const err = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      s.media.videoServer = { stageHevc: vi.fn(async () => "/cache/input.mp4") };
+      Object.assign(s.row, { videoStarting: true, videoPlayUrl: "http://127.0.0.1:1234/secret/play/1", videoCoverUrl: "/cover.jpg" });
+      s.media.videoStartId.value = s.row.msgId;
+      s.media.handleVideoError(s.row.msgId, true);
+      await vi.waitFor(() => expect(s.play).toHaveBeenCalledOnce());
+      expect(s.row.videoPlayUrl).toBe("/cache/compatible.mp4");
+      expect(s.remove).toHaveBeenCalledWith("/cache/input.mp4");
+      expect(s.sign).not.toHaveBeenCalled();
+      s.media.handleVideoError(s.row.msgId, true);
+      expect(s.toast).toHaveBeenCalledWith(expect.objectContaining({ title: "Mobile.Message.videoCodecUnsupported" }));
+      expect(s.convert).toHaveBeenCalledOnce();
+      expect(s.remove).toHaveBeenCalledWith("/cache/compatible.mp4");
+      expect(s.row.videoStarting).toBe(false);
+    } finally { err.mockRestore(); }
+  });
+
+  it("caches only a copy that actually starts and skips conversion on reentry", async () => {
+    const s = setup(platform);
+    Object.assign(s.row, { videoStarting: true, videoPlayUrl: "/cache/converted.mp4" });
+    s.media.compatibleFiles.add(s.row.videoPlayUrl);
+    s.media.videoStartId.value = s.row.msgId;
+    expect(s.resolve).not.toHaveBeenCalled();
+    s.media.handleVideoPlaying(s.row.msgId);
+    expect(s.resolve).toHaveBeenCalledWith(s.row.videoUrl, "video", "conv", expect.any(Function), "video-compat-v1");
+    const replay = setup(platform);
+    replay.lookup.mockResolvedValueOnce("/cache/owned.mp4");
+    expect(await replay.media.resolveChatVideo(s.row.videoUrl, null)).toBe("/cache/owned.mp4");
+    expect(replay.lookup).toHaveBeenCalledWith(s.row.videoUrl, "video", "conv", "video-compat-v1");
+    expect(replay.convert).not.toHaveBeenCalled();
+    expect(replay.address).not.toHaveBeenCalled();
+  });
+
+  it("deletes late compatibility output instead of playing it after the account changes", async () => {
+    const s = setup(platform);
+    let finish!: (path: string) => void;
+    s.convert.mockImplementation(() => new Promise(resolve => { finish = resolve; }));
+    s.media.videoServer = { stageHevc: vi.fn(async () => "/cache/input.mp4") };
+    Object.assign(s.row, { videoStarting: true, videoPlayUrl: "http://127.0.0.1:1234/secret/play/1" });
+    s.media.videoStartId.value = s.row.msgId;
+    const task = s.media.recoverHevc(s.row);
+    await vi.waitFor(() => expect(s.convert).toHaveBeenCalledOnce());
+    s.switchAccount();
+    finish("/cache/stale.mp4");
+    await task;
+    expect(s.play).not.toHaveBeenCalled();
+    expect(s.remove).toHaveBeenCalledWith("/cache/stale.mp4");
+    expect(s.remove).toHaveBeenCalledWith("/cache/input.mp4");
+  });
+
   it("uses the range source on tap, and reuses a legacy complete file", async () => {
     const s = setup(platform);
     expect(await s.media.resolveChatVideo(s.row.videoUrl, null)).toContain("/play/1");

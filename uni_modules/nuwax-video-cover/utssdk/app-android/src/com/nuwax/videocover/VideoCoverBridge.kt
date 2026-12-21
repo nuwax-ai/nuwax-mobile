@@ -106,7 +106,11 @@ object VideoCoverBridge {
                 val ms = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
                 seconds = ms.coerceAtLeast(0L) / 1000.0
                 val frame = if (metadataOnly) null else if (Build.VERSION.SDK_INT >= 27) {
-                    retriever.getScaledFrameAtTime(0, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 320, 320)
+                    // 部分 HEVC 文件首个时间戳早于可用同步帧。失败时让系统选代表帧，仍限制输出尺寸。
+                    fun scaled(time: Long): Bitmap? = try {
+                        retriever.getScaledFrameAtTime(time, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 320, 320)
+                    } catch (_: RuntimeException) { null }
+                    scaled(0) ?: scaled(-1)
                 } else {
                     // API 26 has no scaled extraction; cap the source to bound the bitmap.
                     val width = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toLongOrNull() ?: 0

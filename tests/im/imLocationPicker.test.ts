@@ -39,6 +39,8 @@ it("构造可由聊天卡解码的 GCJ-02 消息，保留会话长整型及 JSON
   const sent = JSON.parse(wire);
   expect(sent).toMatchObject({ msgType: "location", clientMsgId: "client", deviceId: "device", body: { provider: "amap" } });
   expect(parseImLocationCard(sent.body)).toEqual({ ...sample, latitude: 30.537333, longitude: 104.098958 });
+  const unnamed = JSON.parse(locationEnvelope(id, "client", "device", locationPoint(30.5, 104.1, "", "  ")));
+  expect(unnamed.body).toEqual({ latitude: 30.5, longitude: 104.1, provider: "amap" });
   expect(locationEnvelope("12,3", "client", "dev", sample)).toBe("");
   expect(locationEnvelope(id, "client", "dev", { ...sample, latitude: NaN })).toBe("");
   expect(locationResults([{}, null, sample, { ...sample, latitude: "0" }])).toEqual([sample]);

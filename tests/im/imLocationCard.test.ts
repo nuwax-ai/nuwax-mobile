@@ -10,6 +10,16 @@ describe("位置消息卡片", () => {
       expect(parseImLocationCard(bad)).toBeNull();
     }
   });
+  it("与 PC 一致处理无名称的位置和多个坐标参数", () => {
+    const unnamed = parseImLocationCard({ latitude: 30.5, longitude: 104.1 })!;
+    expect(new URL(imLocationMarkerUrl(unnamed)).searchParams.get("name")).toBe("位置");
+    expect(parseImAmapLinks("https://uri.amap.com/marker?lat=bad&latitude=30.12345678&lon=no&lng=104.12345678"))
+      .toMatchObject([{ latitude: 30.123457, longitude: 104.123457 }]);
+    expect(parseImAmapLinks("https://uri.amap.com/marker?lat=bad&position=%20104.1%20%2C%2030.5%20"))
+      .toMatchObject([{ latitude: 30.5, longitude: 104.1 }]);
+    expect(parseImAmapLinks("https://uri.amap.com/marker?lat=1e2&lng=104")).toEqual([]);
+    expect(parseImAmapLinks("https://uri.amap.com/marker?lat=90.0000004&lng=104")).toEqual([]);
+  });
   it("只将独占正文的有效高德链接转换为卡片", () => {
     expect(parseImAmapLinks("https://uri.amap.com/marker?position=104.1%2C30.5&name=%E9%99%86%E8%82%96")).toMatchObject([
       { latitude: 30.5, longitude: 104.1, name: "陆肖" },

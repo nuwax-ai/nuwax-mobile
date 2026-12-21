@@ -24,6 +24,7 @@ function setup(platform: string, complete = false) {
   const resolve = vi.fn((_url, _kind, _conv, fetch) => fetch());
   const sign = vi.fn(async (url: string, _forDownload?: boolean) => `https://example.com${url}?ak=stream`);
   const Media = loadVideoMedia({
+    recordDiagnosticMeasurements: vi.fn(), flushVideoBlockIndex: vi.fn(),
     ref, ChatAudioPlayback: class {}, ChatThumbnailCache: class {}, IMAGE_CHAT_WIDTH: 448, IMAGE_AVATAR_WIDTH: 192,
     chatVideoFullscreen: ref(false), createImWorkSampler: () => () => {},
     nextTick, uni: { downloadFile, getElementById: element },
@@ -116,7 +117,9 @@ it("discards a cover completed after chat release", async () => {
   const row = Object.assign(new ImMsgRow(), { msgId: "old", videoUrl: "/api/f/s3/old.mp4" });
   let finish!: (path: string) => void;
   const remove = vi.fn();
+  const trace = vi.fn();
   const Media = loadVideoMedia({
+    recordDiagnosticMeasurements: trace,
     ref, ChatAudioPlayback: class {}, IMAGE_CHAT_WIDTH: 448, IMAGE_AVATAR_WIDTH: 192,
     chatVideoFullscreen: ref(false), createImWorkSampler: () => () => {},
     getImSessionStamp: () => "session", getApiBaseUrl: () => "https://example.com",
@@ -131,6 +134,7 @@ it("discards a cover completed after chat release", async () => {
   media.refreshVideoCovers();
   await vi.waitFor(() => expect(finish).toBeTypeOf("function"));
   media.releaseChatVideos();
+  expect(trace).toHaveBeenCalledWith("chat_video", "/pages/message/chat", expect.stringContaining("stage=release"));
   finish("/tmp/old-cover.jpg");
   await vi.waitFor(() => expect(remove).toHaveBeenCalledWith("/tmp/old-cover.jpg"));
   expect(row.videoCoverUrl).toBe("");

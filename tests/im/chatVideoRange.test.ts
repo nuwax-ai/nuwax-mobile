@@ -2,6 +2,7 @@ import { createServer as httpServer } from "node:http";
 import { createServer as tcpServer, type Socket } from "node:net";
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
+import { transformSync } from "esbuild";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
@@ -96,7 +97,7 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("reuses playback ranges and p
   const sign = vi.fn(async (url: string) => host + (url.includes("movie2") ? "/signed2" : "/signed"));
   function open() {
     const cache = loadUtsClass("utils/im/localMediaCache.uts",
-      "({ resolveLocalMediaFile, invalidateLocalMediaFile, lookupLocalMediaFile, clearLocalMedia" +
+      "({ flushVideoBlockIndex, resolveLocalMediaFile, invalidateLocalMediaFile, lookupLocalMediaFile, clearLocalMedia" +
         (platform === "APP-ANDROID" ? ", hasCompleteVideoBlocks" : "") + " })", state, platform);
     const RangeServer = loadUtsClass("utils/im/chatVideoRange.uts", "ChatVideoRangeServer", {
       ...state, ...cache, ...transport, fetchAuthProtectedFileAkUrl: sign,
@@ -200,4 +201,26 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("reuses playback ranges and p
     origin.close();
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+it("settles a stalled Harmony socket write once even if native success arrives after timeout", async () => {
+  vi.useFakeTimers();
+  try {
+    const source = fs.readFileSync("uni_modules/nuwax-video-stream/utssdk/app-harmony/index.uts", "utf8")
+      .replace(/^import .*$/gm, "").replace(/^@UTSJS.keepAlive$/gm, "").replace(/^export /gm, "");
+    const { code } = transformSync(source, { loader: "ts" });
+    const bridge = new Function(code + ";return {clients, writeVideoSocket};")();
+    let complete!: () => void;
+    const close = vi.fn(async () => {});
+    const done = vi.fn();
+    bridge.clients.set("client", { close, send: () => new Promise<void>(resolve => { complete = resolve; }) });
+    bridge.writeVideoSocket("client", new ArrayBuffer(16), done);
+    await vi.advanceTimersByTimeAsync(30000);
+    expect(done).toHaveBeenCalledExactlyOnceWith(false);
+    expect(bridge.clients.size).toBe(0);
+    complete();
+    await Promise.resolve();
+    expect(close).toHaveBeenCalledOnce();
+    expect(done).toHaveBeenCalledOnce();
+  } finally { vi.useRealTimers(); }
 });

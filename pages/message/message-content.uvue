@@ -756,6 +756,7 @@
   let conversationAvatarGeneration = 0;
   // #endif
   const failedIconUrls = new Set<string>();
+  const iconRetryAfter = new Map<string, number>();
   const renderedIconUrls = new Set<string>();
   // 覆盖安装后的首次冷启动可能遇到 token/网络/原生网络栈尚未稳定；
   // 受保护头像解析失败时延迟重试，避免一次瞬时失败被永久留在本页。
@@ -1134,6 +1135,7 @@
     const currentCount = iconLoadRetryCounts.get(rawUrl) ?? 0;
     if (currentCount >= MAX_ICON_LOAD_RETRIES) {
       failedIconUrls.add(rawUrl);
+      iconRetryAfter.set(rawUrl, Date.now() + 60000);
       return;
     }
     iconLoadRetryCounts.set(rawUrl, currentCount + 1);
@@ -1168,7 +1170,36 @@
       iconLoadRetryTimers.delete(rawUrl);
     }
     iconLoadRetryCounts.delete(rawUrl);
+    iconRetryAfter.delete(rawUrl);
     failedIconUrls.delete(rawUrl);
+  }
+
+  // 临时断网不应让整次登录都只显示默认头像。只在回页后放行冷却结束的会话行，
+  // 仍走已有的分批解析队列，不为后台页创建轮询任务。
+  function retryCooledConversationAvatars(): void {
+    if (iconRetryAfter.size == 0 || messagePageDisposed || messagePageSession != getImSessionStamp()) return;
+    const now = Date.now();
+    const rows = conversations.value;
+    const retry = new Set<string>();
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i];
+      const url = row.avatarUrl;
+      const after = iconRetryAfter.get(url);
+      if (after == null || after > now || !row.avatarFailed) continue;
+      retry.add(url);
+      row.avatarDisplay = "";
+      row.avatarFailed = false;
+      row.avatarLoaded = false;
+      scheduleConvIconRowRefresh(row.convId);
+    }
+    retry.forEach((url: string): void => {
+      iconRetryAfter.delete(url);
+      failedIconUrls.delete(url);
+      iconLoadRetryCounts.delete(url);
+      const cached = resolvedIconCache.get(url);
+      resolvedIconCache.delete(url);
+      if (cached != null) releaseDisplayImageUrl(cached);
+    });
   }
 
   function readConvRow(obj: UTSJSONObject, directAvatar: boolean): ImConvRow {
@@ -3936,6 +3967,7 @@
     resolvedIconCache.forEach((url: string) => { releaseDisplayImageUrl(url); });
     resolvedIconCache.clear();
     failedIconUrls.clear();
+    iconRetryAfter.clear();
     renderedIconUrls.clear();
     if (pressedRowTimer != 0) clearTimeout(pressedRowTimer);
     if (pageTouchResetTimer != 0) clearTimeout(pageTouchResetTimer);
@@ -4126,6 +4158,8 @@
       resolvedIconCache.forEach((url: string): void => { releaseDisplayImageUrl(url); });
       resolvedIconCache.clear();
       failedIconUrls.clear();
+      iconRetryAfter.clear();
+      iconLoadRetryCounts.clear();
       renderedIconUrls.clear();
       const rows = conversations.value;
       for (let i = 0; i < rows.length; i++) {
@@ -4185,6 +4219,7 @@
       // 草稿分支已深克隆过（标题同批重求值），这里只补「仅名字变了」的场景
       conversations.value = cloneConvRows(conversations.value);
     }
+    retryCooledConversationAvatars();
     // 头像仍逐行补刷，日期文案在本地日期或语言变更时整表重算。
     scheduleDirtyConvIconRows();
     if (listDisplayKey != conversationDisplayKey()) scheduleIconTableRefresh();

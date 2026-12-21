@@ -245,3 +245,21 @@ it("refreshes three loaded pages atomically and preserves the visible conversati
   const neighbour = old[firstIndex + 1];
   expect(withoutAnchor.indexOf(neighbour) * 68 - nextApplied).toBe(remote.indexOf(neighbour) * 68 - applied);
 });
+
+it("allows failed avatars to resolve again on a later visit without touching healthy rows", () => {
+  const row = (avatarUrl: string, avatarFailed = true) => ({ avatarUrl, avatarFailed, avatarDisplay: "old", convId: avatarUrl });
+  const rows = [row("expired"), row("expired"), row("cooling"), row("healthy", false)];
+  const scope = {
+    iconRetryAfter: new Map([["expired", Date.now()-1], ["cooling", Date.now()+60000]]),
+    failedIconUrls: new Set(["expired", "cooling"]), iconLoadRetryCounts: new Map([["expired", 2]]),
+    resolvedIconCache: new Map([["expired", "old"]]), releaseDisplayImageUrl: vi.fn(),
+    messagePageDisposed: false, messagePageSession: "current", getImSessionStamp: () => "current",
+    conversations: { value: rows }, scheduleConvIconRowRefresh: vi.fn(),
+  };
+  const code = transformSync(extract("retryCooledConversationAvatars"), { loader: "ts" }).code;
+  new Function(...Object.keys(scope), code + "retryCooledConversationAvatars();")(...Object.values(scope));
+  expect(rows.map(r => r.avatarDisplay)).toEqual(["", "", "old", "old"]);
+  expect(scope.failedIconUrls).toEqual(new Set(["cooling"]));
+  expect(scope.releaseDisplayImageUrl).toHaveBeenCalledOnce();
+  expect(scope.iconLoadRetryCounts.has("expired")).toBe(false);
+});

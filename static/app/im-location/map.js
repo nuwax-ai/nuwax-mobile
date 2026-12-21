@@ -73,6 +73,9 @@
         window.removeEventListener('hashchange', onPointsChanged);
       });
       let drag = null;
+      const pointers = new Map();
+      let pinch = null;
+      let pinchHadDrag = false;
       function notifyPick(type) {
         const bridge = window.uni?.webView ?? window.uni;
         if (!bridge?.postMessage) return;
@@ -80,12 +83,30 @@
         bridge.postMessage({data:{type, latitude, longitude:x.value * 360 - 180}});
       }
       function begin(e) {
-        if (!e.isPrimary || e.target.closest('button')) return;
+        if (e.target.closest('button')) return;
         e.currentTarget.setPointerCapture(e.pointerId);
-        drag = {x:x.value, y:y.value, left:e.clientX, top:e.clientY, moved:false};
+        pointers.set(e.pointerId, {x:e.clientX, y:e.clientY});
+        if (pointers.size === 1 && !pinch) {
+          drag = {id:e.pointerId, x:x.value, y:y.value, left:e.clientX, top:e.clientY, moved:false};
+        } else if (pointers.size === 2 && !pinch) {
+          const [a, b] = [...pointers.values()];
+          pinchHadDrag = !!drag?.moved;
+          pinch = {distance:Math.max(1, Math.hypot(a.x - b.x, a.y - b.y)), zoom:zoom.value};
+          drag = null;
+        }
       }
       function move(e) {
-        if (!drag || !e.isPrimary) return;
+        if (!pointers.has(e.pointerId)) return;
+        pointers.set(e.pointerId, {x:e.clientX, y:e.clientY});
+        if (pinch) {
+          if (pointers.size === 2) {
+            const [a, b] = [...pointers.values()];
+            const distance = Math.max(1, Math.hypot(a.x - b.x, a.y - b.y));
+            changeZoom(pinch.zoom + Math.round(Math.log2(distance / pinch.distance)) - zoom.value);
+          }
+          return;
+        }
+        if (!drag || drag.id !== e.pointerId) return;
         if (!drag.moved && Math.hypot(drag.left - e.clientX, drag.top - e.clientY) < 4) return;
         if (!drag.moved && isPicker()) notifyPick('moving');
         drag.moved = true;
@@ -94,7 +115,17 @@
         y.value = Math.max(0, Math.min(1, drag.y + (drag.top - e.clientY) / size));
       }
       function end(e) {
-        if (!drag || !e.isPrimary) return;
+        if (!pointers.has(e.pointerId)) return;
+        pointers.delete(e.pointerId);
+        if (pinch) {
+          if (pointers.size === 0) {
+            if (pinchHadDrag && isPicker()) notifyPick('point');
+            pinch = null;
+            pinchHadDrag = false;
+          }
+          return;
+        }
+        if (!drag || drag.id !== e.pointerId) return;
         if (isPicker()) {
           if (!drag.moved && e.type === 'pointerup') {
             const size = 256 * 2 ** zoom.value;
@@ -156,10 +187,10 @@
           }, h('svg', {width:21, height:21, viewBox:'0 0 24 24', fill:'none', stroke:'currentColor', 'stroke-width':1.9}, [
             h('circle', {cx:12, cy:12, r:7.5}), h('circle', {cx:12, cy:12, r:2.5, fill:'currentColor'}),
             h('path', {d:'M12 1v4M12 19v4M1 12h4M19 12h4'})
-          ])) : isPicker() ? null : h('div', {class:'controls'}, [
-            h('button', {disabled:z >= 18, onClick:() => changeZoom(1)}, '+'),
-            h('button', {disabled:z <= 4, onClick:() => changeZoom(-1)}, '−'),
-            h('button', {onClick:reset}, '◎')
+          ])) : h('div', {class:'controls'}, [
+            h('button', {disabled:z >= 18, onClick:() => changeZoom(1), 'aria-label':navigator.language.startsWith('zh') ? '放大地图' : 'Zoom in'}, '+'),
+            h('button', {disabled:z <= 4, onClick:() => changeZoom(-1), 'aria-label':navigator.language.startsWith('zh') ? '缩小地图' : 'Zoom out'}, '−'),
+            isPicker() ? null : h('button', {onClick:reset}, '◎')
           ])
         ]);
       };

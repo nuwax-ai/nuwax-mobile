@@ -651,6 +651,8 @@ export class ChatTimeline {
 
   private settleVersion = 0;
 
+  // scroll-into-view 重写前会先置空。跨 nextTick 保留本次定位目标，供离页时挂起。
+  private settlingAnchor = "";
   deferredAnchor = "";
 
   private cancelPrependAnchor: (() => void) | null = null;
@@ -916,7 +918,10 @@ export class ChatTimeline {
    * 滚动逻辑改走（如翻页定位 msg-*）则不抢。遮蔽期（listSettled=false）内
    * 全部跳变不可见，定位稳定后揭幕。
    */
-  cancelSettle(): void {
+  cancelSettle(preserveEntry: boolean = false): void {
+    if (!preserveEntry) this.deferredAnchor = "";
+    else if (!this.listSettled.value && this.settlingAnchor.length > 0) this.deferredAnchor = this.settlingAnchor;
+    this.settlingAnchor = "";
     this.settleVersion += 1;
     if (this.settleTimer != 0) {
       clearTimeout(this.settleTimer);
@@ -925,6 +930,25 @@ export class ChatTimeline {
   }
 
   private finishSettle(): void {
+    // #ifdef APP
+    // 回前台时原生列表可能已经贴底却没有派发 scroll。若一直沿用 0，锚点保护到期后
+    // 窗口会误判在顶部，补挂全部前置行，估高差会把已显示的消息挤出视口。
+    // 只校准首屏内部坐标，不写原生滚动位置，用户接管后不再校准。
+    if (!this.listSettled.value && this.settlingAnchor == "chat-bottom" && this.entryFollowLatest &&
+        this.chatRenderWindow.value.start > 0 && this.chatLastScrollTop == 0 && this.view.session.isChatActive()) {
+      const body = uni.getElementById("im-chat-body");
+      const origin = uni.getElementById("chat-window-origin");
+      if (body != null && origin != null) {
+        const viewport = body.getBoundingClientRect();
+        const offset = viewport.top - origin.getBoundingClientRect().top;
+        if (viewport.height > 0 && offset > 0) {
+          this.chatLastScrollTop = Math.max(offset, body.scrollTop);
+          this.chatRowsOrigin = this.chatLastScrollTop - offset;
+        }
+      }
+    }
+    // #endif
+    this.settlingAnchor = "";
     this.listSettled.value = true;
     // 程序化定位不必然派发 @scroll，落定后主动校准浮钮。
     this.scheduleJumpLatestCheck(60);
@@ -1029,7 +1053,7 @@ export class ChatTimeline {
       this.deferredAnchor = anchorId;
       return;
     }
-    this.deferredAnchor = "";
+    this.settlingAnchor = anchorId;
     this.putChatAnchorInWindow(anchorId);
     const version = this.settleVersion;
     // 静默同步或快捷任务补滚排队后，用户可能已开始翻历史。首屏揭幕前仍需完成定位。

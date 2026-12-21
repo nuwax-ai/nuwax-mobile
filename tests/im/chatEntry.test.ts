@@ -195,6 +195,46 @@ it.each([false, true])('keeps an in-flight bottom check only for unchanged sync 
   }
 });
 
+it.each(['APP-ANDROID', 'APP-IOS', 'APP-HARMONY'])('resumes the pending first anchor after a hide between native writes on %s', async platform => {
+  vi.useFakeTimers();
+  try {
+    const noop = () => {};
+    const Session = loadUtsClass('pages/message/components/chat-view-runtime/chat-session.uts', 'ChatSession', {
+      ...chatTimelineImports, getImSessionStamp: () => 's', unbindChatTabsContext: noop,
+      cancelAndroidChatVideoInlineLayout: noop, clearChatNewMsgTipJumpHandler: noop, setChatVideoFullscreen: noop,
+    }, platform);
+    const timeline = entryLayout(platform, () => 698, {}, () => ({ top: 600, height: 98 }));
+    Object.assign(timeline, {
+      historyDiagnostics: { stopScroll: noop }, recordChatLifecycle: noop, endLocateLoading: noop,
+      markNewMsgTipSeen: noop, saveScrollMemo: noop,
+    });
+    const session = new Session({
+      timeline, composer: { closeGuidePromptSheet: noop, flushChatDraft: noop, toolPressedKey: {} },
+      media: { cancelChatVideoFullscreenSettle: noop, chatAudio: { onHide: noop }, pauseChatVideos: noop },
+      voiceInput: { stopVoiceWaveTimer: noop, voiceStage: { value: 'editing' } }, gestures: {},
+      realtime: { readReporter: { clearTimer: noop, flushReadReportOnLeave: noop } },
+      keyboard: { stopAndroidImePolling: noop, clearKbWatchdog: noop, cancelIosKbDebounce: noop, cancelIosKbShortHold: noop },
+    });
+    session.pageVisible = true;
+    timeline.scrollToBottom();
+    timeline.scrollToAnchorWithSettle('msg-10');
+    // Both writes are queued. Hide after the old value is cleared but before nextTick.
+    session.onPageHide();
+    await vi.advanceTimersByTimeAsync(400);
+    expect(timeline.listSettled.value).toBe(false);
+    expect(timeline.deferredAnchor).toBe('msg-10');
+    session.pageVisible = true;
+    timeline.scrollToAnchorWithSettle(timeline.deferredAnchor);
+    await vi.advanceTimersByTimeAsync(400);
+    expect(timeline.scrollAnchor.value).toBe('msg-10');
+    expect(timeline.listSettled.value).toBe(true);
+    session.onPageHide();
+    expect(timeline.deferredAnchor).toBe('');
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 it('rejects stale entry probes on a new target, a cancelled entry or hidden preloading', async () => {
   vi.useFakeTimers();
   try {
@@ -375,11 +415,14 @@ it("allows retrying failed older history pages without resetting the chat", asyn
   expect(timeline.loadFailed.value).toBe(true);
 });
 
-function firstPageFixture(platform: string, bodyHeight = 0) {
+function firstPageFixture(platform: string, bodyHeight = 0, rowOffset = 0) {
   const Timeline = loadUtsClass('pages/message/components/chat-view-runtime/chat-timeline.uts', 'ChatTimeline', {
     ...chatTimelineImports,
-    uni: { ...chatTimelineImports.uni, getElementById: (id: string) =>
-      id === 'im-chat-body' && bodyHeight > 0 ? { getBoundingClientRect: () => ({ height: bodyHeight }) } : null },
+    uni: { ...chatTimelineImports.uni, getElementById: (id: string) => {
+      if (id === 'chat-window-origin') return { getBoundingClientRect: () => ({ top: 90 - rowOffset }) };
+      if (id === 'im-chat-body' && bodyHeight > 0) return { scrollTop: 0, getBoundingClientRect: () => ({ top: 90, height: bodyHeight }) };
+      return null;
+    } },
     setTimeout: () => 1, createListDiagnosticPerformance: () => ({ observeWindowFlush: vi.fn() }),
   }, platform);
   const restore = vi.fn();
@@ -433,6 +476,24 @@ it.each(['APP-ANDROID', 'APP-IOS', 'APP-HARMONY'])('mounts the latest viewport f
   expect(restore).toHaveBeenCalledTimes(rows.length);
   timeline.putChatAnchorInWindow('msg-15');
   expect(timeline.isChatRowDetailed('15')).toBe(true);
+});
+
+it.each(['APP-HARMONY', 'APP-ANDROID', 'APP-IOS'])('keeps the visible tail after a silent native scroll on %s', platform => {
+  const { timeline, restore } = firstPageFixture(platform, 640, 20 * 361 + 34 - 640);
+  timeline.scheduleJumpLatestCheck = vi.fn();
+  timeline.putChatAnchorInWindow('chat-bottom');
+  timeline.settlingAnchor = 'chat-bottom';
+  const mounted = restore.mock.calls.length;
+  timeline.finishSettle();
+  timeline.cancelChatWindowMeasure();
+  timeline.measureChatWindow();
+  timeline.updateChatWindow(true);
+  expect(restore).toHaveBeenCalledTimes(mounted);
+  expect(timeline.shouldPullHistoryFromTop()).toBe(false);
+  timeline.chatLastScrollTop = 0;
+  timeline.chatScrolling.value = true;
+  timeline.updateChatWindow();
+  expect(timeline.chatRenderWindow.value.start).toBe(0);
 });
 
 it('uses the actual list height for text and falls back safely during transitions', () => {

@@ -159,9 +159,10 @@ it("Android 首次只申请前台定位，拒绝后不尝试系统定位，已�
   expect(requestSystemPermission).toHaveBeenCalledOnce();
 });
 
-function setupPicker() {
-  const script = readFileSync("subpackages/pages/im-location/pick.uvue", "utf8")
+function setupPicker(platform: "APP-ANDROID" | "APP-IOS" = "APP-ANDROID") {
+  let script = readFileSync("subpackages/pages/im-location/pick.uvue", "utf8")
     .split('<script setup lang="uts">')[1].split("</script>")[0].replace(/^import .*$/gm, "");
+  if (platform === "APP-IOS") script = script.replace(/\/\/ #ifdef APP-ANDROID \|\| APP-HARMONY[\s\S]*?\/\/ #endif/, "");
   const code = transformSync(script, { loader: "ts" }).code;
   const delayed = () => {
     let resolve!: (data: any) => void;
@@ -209,6 +210,18 @@ it("系统定位总开关关闭时直接提示，不发起授权或定位请求"
   expect(picker.notice.value).toBe("Mobile.Location.systemDisabled");
   expect(permission).not.toHaveBeenCalled();
   expect(locationCallback()).toBeUndefined();
+});
+
+it("iOS 系统开关预检查不阻断定位，并按实际定位错误提示", async () => {
+  const { picker, ready, permission, getSystemSetting, locationCallback, locationFailure } = setupPicker("APP-IOS");
+  getSystemSetting.mockReturnValue({ locationEnabled: false });
+  ready();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(getSystemSetting).not.toHaveBeenCalled();
+  expect(permission).toHaveBeenCalledOnce();
+  expect(locationCallback()).toBeDefined();
+  locationFailure()({ errCode: 1505003 });
+  expect(picker.notice.value).toBe("Mobile.Location.systemDisabled");
 });
 
 it("系统定位关闭时提示开启系统设置，其他定位失败保留手动选点提示", async () => {

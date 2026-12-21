@@ -5,7 +5,7 @@ import { SUCCESS_CODE } from "@/constants/codes.constants";
 import { apiImConvEnsureSpace, apiImConvPins } from "@/servers/im";
 import { ChatSubpageTab } from "@/types/interfaces/chatSubpageTab";
 import { CHAT_TAB_LIBRARY, CHAT_TAB_TASK, CHAT_TAB_VOTE, chatTabDefOf, isChatTabAllowedIn } from "@/utils/im/chatSubpageTabs";
-import { readCachedTenantConfig, readDefaultIMAgentId } from "@/utils/tenantAgentConfig";
+import { readCachedTenantConfig, readDefaultIMAgentId, readDefaultIMAgentUserId } from "@/utils/tenantAgentConfig";
 import { bindChatTabsContext, ChatTabsContext, chatCustomLinks, chatCustomLinksConvId, chatTabPrefs, currentChatTabsContext } from "@/utils/im/chatTabsStore";
 import { CUSTOM_TAB_KEY_PREFIX, customLinkIdOfKey, isCustomLinkTabKey } from "@/utils/im/chatCustomTabs";
 import { apiResCode, apiResData } from "@/utils/apiResponse";
@@ -515,10 +515,22 @@ export class ChatNavigation {
   private handleSubpageSelect(id: string): void {
     if (id == CHAT_TAB_TASK) {
       if (!canOpenChatTasks(this.view.session.isGroupLike.value, this.view.session.isSystemConvLike.value)) return;
-      const agentId = this.taskScopedAgentId();
-      // 详情慢于点击时先打开任务页，再由任务页补查。不能退回全部任务。
-      const query = agentId < 0 ? "?sourceConvId=" + encodeURIComponent(this.view.session.convId.value)
-        : agentId > 0 ? `?agentId=${agentId}` : "";
+      const session = this.view.session;
+      const scope = this.taskScopedAgentId();
+      // 主助理仍使用个人自动化入口，但执行记录始终绑定本次单聊的智能体。
+      let agentId = session.taskAgentId();
+      if (agentId <= 0 && session.isCloudAssistant()) {
+        const config = readCachedTenantConfig();
+        const peer = session.peerUserIdFromDetail.value;
+        if (peer.length > 0 && peer == readDefaultIMAgentUserId(config)) agentId = readDefaultIMAgentId(config);
+      }
+      let query = "";
+      if (scope > 0) query = `?agentId=${scope}`;
+      else if (agentId > 0) query = `?executionAgentId=${agentId}`;
+      else if (scope < 0 || session.isCloudAssistant() || session.peerUserIdFromDetail.value.length == 0) {
+        // 详情慢于点击时先打开任务页，补查成功前不发列表请求。
+        query = "?sourceConvId=" + encodeURIComponent(session.convId.value);
+      }
       uni.navigateTo({ url: "/pages/task-center/task-center" + query });
       return;
     }
@@ -547,6 +559,31 @@ export class ChatNavigation {
       return;
     }
     if (id == "schedule") {
+      const session = this.view.session;
+      // 真人单聊：进「对方与我」日程对比页；智能体单聊与群聊保持原日程页逻辑。
+      if (
+        session.convType.value == 1 &&
+        !session.isGroupLike.value &&
+        !session.isSystemConvLike.value &&
+        !session.isSelfP2p.value &&
+        !session.isAgentPeerConversation() &&
+        session.peerUserIdFromDetail.value.length > 0
+      ) {
+        const now = new Date();
+        let compareUrl = "/pages/schedule/schedule-compare?userId=" + encodeURIComponent(session.peerUserIdFromDetail.value);
+        compareUrl = compareUrl + "&name=" + encodeURIComponent(session.titleName.value);
+        compareUrl = compareUrl + "&avatar=" + encodeURIComponent(session.peerAvatar.value);
+        compareUrl =
+          compareUrl +
+          "&year=" +
+          now.getFullYear() +
+          "&month=" +
+          (now.getMonth() + 1) +
+          "&day=" +
+          now.getDate();
+        uni.navigateTo({ url: compareUrl });
+        return;
+      }
       // 日程页：群会话带 groupConvId（列表按来源群过滤、新建沿用该群），单聊进个人日程
       let scheduleUrl = "/pages/schedule/schedule";
       if (this.view.session.convId.value.length > 0 && this.view.session.isGroupLike.value) {

@@ -20,7 +20,7 @@ if app is None or not app.is_dir():
     sys.exit('usage: embed-ios-share.py <host .app>')
 
 workspace = Path(os.environ.get('NUWAX_WORKSPACE_ROOT') or Path.home() / 'workspace').expanduser()
-project_signing = ROOT / '.local-signing'
+project_signing = ROOT / ('local-signing' if (ROOT / 'local-signing').is_dir() else '.local-signing')
 signing_home = Path(os.environ.get('NUWAX_SIGNING_HOME') or (project_signing if project_signing.is_dir() else workspace / 'nuwax-signing')).expanduser()
 candidates = [
     Path(os.environ['NUWAX_IOS_SHARE_APPEX']).expanduser() if os.environ.get('NUWAX_IOS_SHARE_APPEX') else None,

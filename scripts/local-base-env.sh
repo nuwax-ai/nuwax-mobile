@@ -15,7 +15,9 @@
 
 _NUWAX_LB_ENV_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
 _NUWAX_REPO_ROOT="$(cd "$_NUWAX_LB_ENV_DIR/.." && pwd)"
-if [[ -z "${NUWAX_SIGNING_HOME:-}" && -d "$_NUWAX_REPO_ROOT/.local-signing" ]]; then
+if [[ -z "${NUWAX_SIGNING_HOME:-}" && -d "$_NUWAX_REPO_ROOT/local-signing" ]]; then
+  export NUWAX_SIGNING_HOME="$_NUWAX_REPO_ROOT/local-signing"
+elif [[ -z "${NUWAX_SIGNING_HOME:-}" && -d "$_NUWAX_REPO_ROOT/.local-signing" ]]; then
   export NUWAX_SIGNING_HOME="$_NUWAX_REPO_ROOT/.local-signing"
 fi
 

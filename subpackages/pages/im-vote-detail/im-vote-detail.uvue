@@ -193,9 +193,14 @@
   let voteSyncing = false;
   let hasPendingVote = false;
   let pendingNos: number[] = [];
+  /** 连续切换选项时的提交防抖计时器。 */
+  let submitDebounceTimer = 0;
+  const VOTE_SUBMIT_DEBOUNCE_MS = 400;
   /** 改票成功后的详情刷新防抖计时器。 */
   let detailRefreshTimer = 0;
-  const DETAIL_REFRESH_DEBOUNCE_MS = 300;
+  /** 连续切换选项时，以最后一次切换时间起算，停手 1 秒后才拉详情。 */
+  const DETAIL_REFRESH_DEBOUNCE_MS = 1000;
+  let lastVoteChangeAt = 0;
   /** 详情请求序号：选择变化时递增，丢弃过期的详情响应。 */
   let detailRequestSeq = 0;
   let pageAlive = true;
@@ -269,12 +274,14 @@
     const list = options.value;
     const footParts: string[] = [];
     footParts.push(translateFn("Mobile.ImVote.metaParticipated", objectI18nParams({ count: previewVotedCount() }), ""));
-    if (myVoteNos.value.length > 0) {
+    // 用当前勾选即时展示「我投的是」，不等待防抖提交与详情返回。
+    const chosen = selectedNos.value;
+    if (chosen.length > 0) {
       const joiner = t("Mobile.ImVote.choiceJoiner");
       let choice = "";
       for (let i = 0; i < list.length; i++) {
         const opt = list[i];
-        if (myVoteNos.value.indexOf(opt.no) < 0) continue;
+        if (chosen.indexOf(opt.no) < 0) continue;
         if (choice.length > 0) choice += joiner;
         choice += opt.content;
       }
@@ -386,7 +393,15 @@
     updateFootnote();
   }
 
+  function clearDetailRefreshTimer(): void {
+    if (detailRefreshTimer != 0) {
+      clearTimeout(detailRefreshTimer);
+      detailRefreshTimer = 0;
+    }
+  }
+
   async function loadDetail(): Promise<void> {
+    clearDetailRefreshTimer();
     if (voteId.value.length == 0 || !validateImVoteId(voteId.value)) return;
     // 先确保当前账号身份就绪，否则 H5 冷启动时 isCreator 误判为非发起人，右上角菜单不展示
     await ensureMyUserIdReady();
@@ -417,21 +432,23 @@
     }
   }
 
-  function clearDetailRefreshTimer(): void {
-    if (detailRefreshTimer != 0) {
-      clearTimeout(detailRefreshTimer);
-      detailRefreshTimer = 0;
+  function clearSubmitDebounceTimer(): void {
+    if (submitDebounceTimer != 0) {
+      clearTimeout(submitDebounceTimer);
+      submitDebounceTimer = 0;
     }
   }
 
-  /** 改票成功后防抖拉取最新详情，避免连续切换触发多次详情请求。 */
+  /** 改票成功后防抖拉取最新详情：连续切换只在最后一次切换停手后才请求一次。 */
   function scheduleDetailRefresh(): void {
     if (!pageAlive) return;
     clearDetailRefreshTimer();
+    const elapsed = Date.now() - lastVoteChangeAt;
+    const delay = elapsed >= DETAIL_REFRESH_DEBOUNCE_MS ? 0 : DETAIL_REFRESH_DEBOUNCE_MS - elapsed;
     detailRefreshTimer = setTimeout((): void => {
       detailRefreshTimer = 0;
-      loadDetail();
-    }, DETAIL_REFRESH_DEBOUNCE_MS) as number;
+      if (pageAlive && !voteSyncing) loadDetail();
+    }, delay) as number;
   }
 
   /** 接口失败：取消待提交目标，恢复到最近一次成功的选项与投票状态。 */
@@ -441,6 +458,7 @@
   }
 
   function handleVoteSubmitFailure(message: string): void {
+    clearSubmitDebounceTimer();
     voteSyncing = false;
     hasPendingVote = false;
     pendingNos = [];
@@ -491,6 +509,16 @@
     sendVoteRequest(targetNos);
   }
 
+  /** 提交防抖：连续切换只在停手 400ms 后提交最终选择，避免每次切换都请求 submit。 */
+  function scheduleVoteSubmit(): void {
+    clearSubmitDebounceTimer();
+    submitDebounceTimer = setTimeout((): void => {
+      submitDebounceTimer = 0;
+      if (!pageAlive || !canVote.value) return;
+      submitSelection(selectedNos.value.slice());
+    }, VOTE_SUBMIT_DEBOUNCE_MS) as number;
+  }
+
   function toggleOption(no: number): void {
     if (!canVote.value) return;
     let next: number[] = [];
@@ -514,10 +542,11 @@
     }
     // 先本地乐观计算票数/比例，同时使进行中的旧详情响应失效
     clearDetailRefreshTimer();
+    lastVoteChangeAt = Date.now();
     detailRequestSeq++;
     selectedNos.value = next;
     refreshVotePreview();
-    submitSelection(next);
+    scheduleVoteSubmit();
   }
 
   /** 从页面栈项读取会话 ID（与 todo-detail 同构）。 */
@@ -589,6 +618,7 @@
 
   async function doDelete(): Promise<void> {
     if (actionBusy) return;
+    clearSubmitDebounceTimer();
     actionBusy = true;
     try {
       const res = await apiImVoteDelete(buildImVoteIdBody(voteId.value));
@@ -613,6 +643,7 @@
   /** 调用 /api/vote/close 结束投票，成功后刷新详情（状态变为已结束，底部按钮自动隐藏）。 */
   async function doEndVote(): Promise<void> {
     if (closing.value) return;
+    clearSubmitDebounceTimer();
     closing.value = true;
     try {
       const res = await apiImVoteClose(buildImVoteIdBody(voteId.value));
@@ -717,6 +748,7 @@
     if (sheetActionTimer != 0) clearTimeout(sheetActionTimer);
     sheetActionTimer = 0;
     clearDetailRefreshTimer();
+    clearSubmitDebounceTimer();
     detailRequestSeq++;
   });
 </script>

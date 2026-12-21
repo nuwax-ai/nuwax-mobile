@@ -198,6 +198,46 @@ it("keeps Harmony Discover top pulls on one gesture path through release and can
   expect(callDrawerMethod).toHaveBeenLastCalledWith("endOpenDrag", false, true);
 });
 
+it("opens the cloud assistant from the message pull and falls back when it is absent", () => {
+  const source = forPlatform(messageList, "APP-ANDROID");
+  const start = source.indexOf("  const pullChatTargetUrl =");
+  const targetSelection = source.slice(start, source.indexOf("  function buildAgentChatUrl", start));
+  const defaultUrl = "/pages/message/chat?convId=default&convType=1&agentId=10&pullEntry=1";
+  const cloud = { convId: "9123456789123456789", convType: 1, tag: "CloudAssistant",
+    displayName: "云助理 & 工作", avatarUrl: "", peerAgentId: 0, peerUserId: "20" };
+  const conversations = { value: [{ ...cloud, convType: 2 }, { ...cloud, tag: "CloudBot" }] };
+  const emit = vi.fn();
+  const pull = execute(`
+    ${body(source, "buildCloudAssistantPullUrl")}
+    ${targetSelection}
+    const pullChatKey = { value: 0 };
+    ${body(tabs, "chatUrlParam")}
+    ${body(tabs, "makePullChatOptions")}
+    return { start: handlePullGestureStart, options: makePullChatOptions };
+  `, {
+    conversations, emit, defaultPullChatUrl: { value: defaultUrl },
+    computed: (get: () => unknown) => ({ get value() { return get(); } }),
+    watch() {},
+    displayConvName: (row: typeof cloud) => row.displayName,
+  });
+
+  pull.start();
+  expect(emit.mock.calls).toEqual([["prepare-pull-chat", defaultUrl], ["pull-gesture-start", true]]);
+  emit.mockClear();
+  conversations.value.push(cloud);
+  pull.start();
+  const [prepare, startGesture] = emit.mock.calls;
+  expect(prepare[0]).toBe("prepare-pull-chat");
+  expect(pull.options(prepare[1])).toMatchObject({
+    convId: cloud.convId, name: cloud.displayName, peerSubject: "2", peerTag: "CloudAssistant", peerId: "20",
+  });
+  expect(startGesture).toEqual(["pull-gesture-start", true]);
+  emit.mockClear();
+  conversations.value.pop();
+  pull.start();
+  expect(emit).toHaveBeenNthCalledWith(1, "prepare-pull-chat", defaultUrl);
+});
+
 it("reuses the prepared chat when the message list returns to the same target", () => {
   const initialize = vi.fn();
   const unload = vi.fn();

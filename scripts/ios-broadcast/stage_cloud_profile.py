@@ -73,7 +73,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('mode', choices=['debug', 'release'])
     args = parser.parse_args()
-    local = ROOT / '.local-signing'
+    local = ROOT / ('local-signing' if (ROOT / 'local-signing').is_dir() else '.local-signing')
     signing = Path(os.environ.get('NUWAX_SIGNING_HOME') or (local if local.is_dir() else Path.home() / 'workspace/nuwax-signing'))
     try:
         stage(signing, args.mode, ROOT / 'nativeResources/ios/MeetingBroadcast.mobileprovision')

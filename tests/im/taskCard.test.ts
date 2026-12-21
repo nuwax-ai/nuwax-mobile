@@ -12,6 +12,24 @@ vi.mock("@/utils/im/currentUserId", () => ({
 const home = "https://testagent.xspaceagi.com/home/chat/1696763/3994";
 const app = "https://testagent.xspaceagi.com/app/chat/4585/1697039";
 
+it("不同域名的 home/chat 任务链接按会话和智能体解析", () => {
+  for (const origin of ["https://testagent.xspaceagi.com", "https://agent.nuwax.com", "https://example.org:8443"]) {
+    const raw = origin + "/home/chat/1697197/4602";
+    expect(parseImTaskLinks(raw)).toEqual([{ raw, convId: "1697197", agentId: "4602" }]);
+  }
+});
+
+it("单条绝对任务链接在路径斜杠处换行时仍可解析，文本和数字换行不误合并", () => {
+  const url = "https://testagent.xspaceagi.com/home/chat/1697197/4602";
+  for (const wrapped of [
+    "https://testagent.xspaceagi.com/\nhome/chat/1697197/4602",
+    "https://testagent.xspaceagi.com/home\r\n/chat/1697197/4602",
+    "https://testagent.xspaceagi.com/home/chat/1697197/\n  4602",
+  ]) expect(parseImTaskLinks(wrapped)).toEqual([{ raw: url, convId: "1697197", agentId: "4602" }]);
+  expect(parseImTaskLinks("https://testagent.xspaceagi.com/home/chat/1697197/46\n02")).toEqual([]);
+  expect(parseImTaskLinks("说明\n" + url)).toEqual([]);
+});
+
 it("根据路由交换 ID，按正文顺序跨路由去重，保留回退原文", () => {
   const links = parseImTaskLinks("  " + app + "?a=b#c\n" + home + " /app/chat/3994/1696763");
   expect(links).toEqual([
@@ -108,6 +126,16 @@ it("列表未满且无匹配项时直接降级，不额外查询会话详情", a
   state.request.mockResolvedValueOnce({ code: "0000", data: [{ id: 8300, agentId: 8302 }] });
   expect(await loadImTaskCard(link)).toBeNull();
   expect(state.request).toHaveBeenCalledTimes(1);
+});
+
+it("缓存列表未包含新任务时重新拉取并展示新任务", async () => {
+  state.request.mockClear();
+  const [oldLink, newLink] = parseImTaskLinks("/home/chat/8401/8400 /home/chat/8402/8400");
+  state.request.mockResolvedValueOnce({ code: "0000", data: [{ id: 8401, topic: "旧任务" }] });
+  expect((await loadImTaskCard(oldLink))?.title).toBe("旧任务");
+  state.request.mockResolvedValueOnce({ code: "0000", data: [{ id: 8402, topic: "新任务" }] });
+  expect((await loadImTaskCard(newLink))?.title).toBe("新任务");
+  expect(state.request).toHaveBeenCalledTimes(2);
 });
 
 it("历史任务查询失败可重试，账号切换丢弃旧详情", async () => {

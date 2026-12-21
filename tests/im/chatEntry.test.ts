@@ -99,6 +99,43 @@ function entryLayout(platform: string, bottomTop: () => number | null, session: 
   return timeline;
 }
 
+it.each(['APP-ANDROID', 'APP-IOS', 'APP-HARMONY'])('follows delayed vote card loading only while the entry still targets the bottom on %s', platform => {
+  const timeline = entryLayout(platform, () => 698);
+  timeline.listSettled.value = true;
+  timeline.scrollAnchor.value = 'chat-bottom';
+  timeline.scrollToBottom = vi.fn();
+  timeline.scheduleChatWindowMeasure = vi.fn();
+  timeline.handleVoteCardLoaded();
+  timeline.handleVoteCardLoaded();
+  expect(timeline.scrollToBottom).toHaveBeenCalledTimes(2);
+  expect(timeline.scrollToBottom).toHaveBeenCalledWith(true);
+  timeline.entryFollowLatest = false;
+  timeline.handleVoteCardLoaded();
+  timeline.entryFollowLatest = true;
+  timeline.scrollAnchor.value = 'msg-10';
+  timeline.handleVoteCardLoaded();
+  timeline.scrollAnchor.value = 'chat-bottom';
+  timeline.unreadLocating = true;
+  timeline.handleVoteCardLoaded();
+  timeline.unreadLocating = false;
+  timeline.view.session.isChatActive = () => false;
+  timeline.handleVoteCardLoaded();
+  expect(timeline.scrollToBottom).toHaveBeenCalledTimes(2);
+  expect(timeline.scheduleChatWindowMeasure).toHaveBeenCalledTimes(6);
+});
+
+it.each([false, true])('small unread entry follows the bottom only if user did not touch: %s', async touched => {
+  const timeline = entryLayout('APP-ANDROID', () => 698);
+  timeline.view.session.isChatCurrent = () => true;
+  timeline.unreadViewportRead = true;
+  timeline.entryUnreadSnapshot = 1;
+  timeline.entryUserTouched = touched;
+  timeline.scrollToBottom = vi.fn();
+  await timeline.locateFirstUnread();
+  expect(timeline.scrollToBottom).toHaveBeenCalledOnce();
+  expect(timeline.entryFollowLatest).toBe(!touched);
+});
+
 it.each(['APP-ANDROID', 'APP-IOS', 'APP-HARMONY'])('reveals a stable last row before the retry on %s', async platform => {
   vi.useFakeTimers();
   try {

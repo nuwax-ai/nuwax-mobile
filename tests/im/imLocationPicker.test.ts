@@ -214,6 +214,22 @@ it("页面就绪后申请，拒绝和定位超时均保留手动入口，迟到�
   expect(picker.canSend.value).toBe(false);
 });
 
+it("首次授权完成后自动定位并刷新附近列表", async () => {
+  const { picker, permission, ready, locationCallback, searchImNearby, reverse } = setupPicker();
+  let allow!: (granted: boolean) => void;
+  permission.mockImplementationOnce(() => new Promise<boolean>(resolve => { allow = resolve; }));
+  ready();
+  expect(locationCallback()).toBeUndefined();
+  allow(true);
+  await vi.advanceTimersByTimeAsync(0);
+  reverse.resolve(sample);
+  locationCallback()(sample);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(searchImNearby).toHaveBeenCalledOnce();
+  expect(picker.results.value.length).toBeGreaterThan(0);
+  expect(picker.canSend.value).toBe(true);
+});
+
 it("小幅拖图复用附近结果且保持新落点置顶，跨出缓存范围后重新查询", async () => {
   const { picker, reverse, searchImNearby } = setupPicker();
   reverse.resolve(null);

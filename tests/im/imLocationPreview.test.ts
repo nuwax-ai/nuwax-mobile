@@ -58,7 +58,7 @@ const demoUrl = locationMapUrl(new ImLocationCard(), true);
 
 it("演示使用本地标识，不传入消息地点，高德外链仅用于复制", () => {
   const point = Object.assign(new ImLocationCard(), { name: "A&key=x#B", address: "private", longitude: 104, latitude: 30 });
-  const path = "/static/app/im-location/index.html#";
+  const path = "/static/app/im-location/index.html?local=1#";
   expect(locationMapUrl(point, false)).toBe(path + "104.000000,30.000000");
   expect(locationMapUrl(point, true)).toBe(demoUrl);
   expect(demoUrl).toBe(path + "demo");

@@ -12,7 +12,7 @@ import { readString } from "../chat-view-model/message-record";
 import { SUCCESS_CODE } from "@/constants/codes.constants";
 import { IM_CHAT_INPUT_METHOD } from "@/constants/common.constants";
 import { readCachedTenantConfig, readDefaultIMAgentId, readDefaultIMAgentUserId, resolveDefaultIMAgentId, resolveDefaultIMAgentName } from "@/utils/tenantAgentConfig";
-import { chatTodoComposeOn, consumeGroupTodoCompose } from "@/utils/chatTodoCompose";
+import { consumeGroupTodoCompose } from "@/utils/chatTodoCompose";
 import { apiImCreateAgentConversation, apiImEditMsg } from "@/servers/im";
 import { GUIDE_BIZ_BOT_SCENE, GUIDE_BIZ_INSPIRATION, GUIDE_BIZ_LIGHT_APP, GUIDE_BIZ_TASK } from "@/servers/guideConfig.uts";
 import { invalidateCachedChatRecords } from "@/utils/im/imChatCache";
@@ -20,11 +20,10 @@ import eventBus from "@/utils/eventBus";
 import { EVENT_TYPE } from "@/constants/event.constants";
 import { chatMuteKindOf, chatMuteRejectText, CHAT_MUTE_ALL, CHAT_MUTE_NONE } from "@/utils/im/chatMuteState";
 import { apiResCode, apiResData, apiResMessage } from "@/utils/apiResponse";
-import { CHAT_DRAFTS_CHANGED, getChatDraft, getChatDraftRevision, isChatTaskDraft, setChatDraft } from "@/utils/im/chatDrafts";
+import { CHAT_DRAFTS_CHANGED, getChatDraft, getChatDraftQuickCreateKind, getChatDraftRevision, setChatDraft } from "@/utils/im/chatDrafts";
 import { ChatStagedMedia as StagedImage } from "@/utils/im/chatStagedMedia";
 import { isWorkCommercialBlockedSync } from "@/utils/workCommercial";
 import { resolveRepoRequestOrigin } from "@/utils/repoLibraryLink";
-import { createImQuickTask, quickTaskAgent } from "@/utils/im/imQuickTask";
 import type { ChatViewRuntime } from "./chat-view-runtime";
 import { chatInputPlaceholderFor, t } from "./chat-text";
 
@@ -76,6 +75,8 @@ export class ChatComposer {
   private readonly creationAssistantId = ref<number>(readDefaultIMAgentId(readCachedTenantConfig()));
   private readonly creationAssistantUserId = ref<string>(readDefaultIMAgentUserId(readCachedTenantConfig()));
   private readonly quickCreatePending = ref<boolean>(false);
+  /** 群聊云助理在成员里的提及名（驱动快速创建提示里的 @云舟 文案）。 */
+  readonly quickCreateAssistantName = ref<string>("");
   launchedBotCreation = false;
   readonly isCreationAssistant = computed((): boolean => {
     const session = this.view.session;
@@ -112,7 +113,6 @@ export class ChatComposer {
     });
     watch(this.inputText, (value: string): void => {
       if (value.trim().length == 0) {
-        chatTodoComposeOn.value = false;
         this.clearQuickCreate();
       }
     });
@@ -146,16 +146,14 @@ export class ChatComposer {
   private adoptStoredDraft(): void {
     const convId = this.view.session.convId.value;
     const draft = getChatDraft(convId);
-    if (draft != this.inputText.value) {
+    const storedKind = getChatDraftQuickCreateKind(convId);
+    const kind = findImCreationEntry(storedKind) != null ? storedKind : "";
+    if (draft != this.inputText.value || kind != this.quickCreateKind.value) {
       this.clearQuickCreate();
       this.inputText.value = draft;
+      this.quickCreateKind.value = kind;
     }
-    if (isChatTaskDraft(convId)) {
-      this.quickCreateKind.value = "task";
-      this.voiceMode.value = false;
-    } else if (this.quickCreateKind.value == "task") {
-      this.clearQuickCreate();
-    }
+    if (kind.length > 0) this.voiceMode.value = false;
     this.noteDraftRev();
   }
 
@@ -170,7 +168,7 @@ export class ChatComposer {
   }
 
   private stagedDraftFingerprint(): string {
-    let fp = (this.quickCreateKind.value == "task" ? "1" : "0") + this.inputText.value;
+    let fp = `${this.quickCreateKind.value}\u0001${this.inputText.value}`;
     const staged = this.view.attachments.stagedImages.value;
     for (let i = 0; i < staged.length; i++) {
       fp = `${fp}\u0001${staged[i].kind}:${staged[i].localPath}`;
@@ -179,7 +177,7 @@ export class ChatComposer {
   }
 
   private saveComposerDraft(): void {
-    setChatDraft(this.view.session.convId.value, this.inputText.value, [], this.stagedDraftMedia(), this.quickCreateKind.value == "task");
+    setChatDraft(this.view.session.convId.value, this.inputText.value, [], this.stagedDraftMedia(), this.quickCreateKind.value);
     this.noteDraftRev();
   }
 
@@ -388,7 +386,7 @@ export class ChatComposer {
       } else if (action == "library") {
         tiles.push(this.makePlusTile(action, "Mobile.Chat.material", "icon-book", "", 2));
       } else if (action == "task") {
-        tiles.push(this.makePlusTile(action, "Mobile.Common.tasks", "icon-task", "", 1));
+        tiles.push(this.makePlusTile(action, "Mobile.TaskCenter.taskAi", "icon-task", "", 1));
       } else if (action == "inspiration") {
         tiles.push(this.makePlusTile(action, "Mobile.Chat.inspiration", "icon-stars", "", 0));
       } else {
@@ -419,21 +417,22 @@ export class ChatComposer {
     }
   }
 
-  /** 任务选词只准备可编辑的草稿，创建和发送链接统一由发送键触发。 */
+  /** 任务选词只预填草稿，发送复用 IM 组件消息流程。 */
   handleGuidePromptSelected(prompt: string): void {
     if (!this.guidePromptVisible.value) return;
     this.closeGuidePromptSheet();
     const value = prompt.trim();
     if (value.length == 0) return;
-    if (this.guidePromptBizType.value == GUIDE_BIZ_TASK) {
+    const bizType = this.guidePromptBizType.value;
+    if (bizType == GUIDE_BIZ_TASK) {
       if (this.isPlusTileAvailable("task")) void this.applyImQuickCreate("task", value, false);
       return;
     }
-    if (this.guidePromptBizType.value == GUIDE_BIZ_LIGHT_APP) {
-      this.voiceMode.value = false;
-    }
+    this.voiceMode.value = false;
     this.clearQuickCreate();
     this.inputText.value = value;
+    if (bizType == GUIDE_BIZ_LIGHT_APP) this.quickCreateKind.value = "lightApp";
+    if (bizType == GUIDE_BIZ_BOT_SCENE) this.quickCreateKind.value = "bot";
     // iOS：整体改写正文后原生光标会复位到 0，须钉到末尾；Android 框架自动贴末尾；
     // 鸿蒙由输入框组件的内容 watch 静默把选区钉到正文末尾。
     this.pinIosInputCaretAtEnd(value);
@@ -481,7 +480,6 @@ export class ChatComposer {
   readonly canSend = computed(
     (): boolean => {
       if (this.composerLocked.value) return false;
-      if (this.quickCreateKind.value == "task") return !this.quickCreatePending.value && this.inputText.value.trim().length > 0;
       return this.inputText.value.trim().length > 0 || this.view.attachments.stagedImages.value.length > 0;
     },
   );
@@ -933,7 +931,64 @@ export class ChatComposer {
     }
     const opening = this.panelMode.value != "plus";
     this.setPanel(opening ? "plus" : "");
-    if (opening) this.refreshCreationAssistant();
+    if (opening) {
+      this.refreshCreationAssistant();
+      if (this.view.session.isGroupLike.value) this.refreshGroupCreationAssistant();
+    }
+  }
+
+  /**
+   * 解析群聊里云助理的 @ 名称（用于快速创建文案与草稿前缀）。
+   * 优先按租户默认 IM 智能体 userId 匹配群成员；拿不到 userId 或成员表没命中时，
+   * 再按智能体展示名匹配成员，仍找不到则回落智能体名本身（与群待办快速创建同口径）。
+   */
+  async resolveGroupAssistantMention(): Promise<string> {
+    const session = this.view.session;
+    if (!session.isGroupLike.value || !session.isChatCurrent()) return "";
+    const agentId = await resolveDefaultIMAgentId();
+    if (!session.isChatCurrent()) return "";
+    let uid = "";
+    if (agentId > 0) {
+      const config = readCachedTenantConfig();
+      if (readDefaultIMAgentId(config) == agentId) {
+        uid = readDefaultIMAgentUserId(config).trim();
+      }
+    }
+    let agentName = "";
+    if (agentId > 0) {
+      agentName = (await resolveDefaultIMAgentName(agentId)).trim();
+      if (!session.isChatCurrent()) return "";
+    }
+    if (agentName.length == 0) agentName = t("Mobile.Share.appName").trim();
+    if (session.members.value.length == 0) {
+      await session.loadMembers();
+    }
+    if (!session.isChatCurrent()) return "";
+    const all = session.members.value;
+    if (uid.length > 0) {
+      for (let i = 0; i < all.length; i++) {
+        const member = all[i];
+        const token = member.token.trim();
+        if (token.length > 0 && member.userId.trim() == uid) return token;
+      }
+    }
+    if (agentName.length > 0) {
+      for (let i = 0; i < all.length; i++) {
+        const member = all[i];
+        const token = member.token.trim();
+        if (token.length == 0) continue;
+        if (token == agentName || member.name.trim() == agentName || member.nickName.trim() == agentName) {
+          return token;
+        }
+      }
+      return agentName;
+    }
+    return "";
+  }
+
+  /** 群聊加号面板打开时解析群内默认云助理展示名，供「快速创建」提示动态展示 @名称。 */
+  async refreshGroupCreationAssistant(): Promise<void> {
+    this.quickCreateAssistantName.value = await this.resolveGroupAssistantMention();
   }
 
   async refreshCreationAssistant(): Promise<void> {
@@ -946,34 +1001,18 @@ export class ChatComposer {
   }
 
   async quickCreateGroupToken(): Promise<string> {
-    const agentId = await resolveDefaultIMAgentId();
-    if (!this.view.session.isChatCurrent() || agentId <= 0) return "";
-    const config = readCachedTenantConfig();
-    if (readDefaultIMAgentId(config) != agentId) return "";
-    const uid = readDefaultIMAgentUserId(config);
-    if (uid.length == 0) return "";
-    await this.view.session.loadMembers();
+    const token = await this.resolveGroupAssistantMention();
     if (!this.view.session.isChatCurrent()) return "";
-    const all = this.view.session.members.value;
-    for (let i = 0; i < all.length; i++) {
-      const member = all[i];
-      if (member.userId != uid || member.token.length == 0) continue;
-      const mention = this.scanMentions("@" + member.token + " ");
-      if (!mention.all && mention.ids.length == 1 && mention.ids[0] == uid) return member.token;
-    }
-    return "";
+    if (token.length > 0) this.quickCreateAssistantName.value = token;
+    return token;
   }
 
-  mayReplaceQuickCreateDraft(): Promise<boolean> {
-    return new Promise<boolean>((resolve): void => {
-      uni.showModal({
-        title: t("Mobile.ImCreate.replaceDraft"),
-        confirmText: t("Mobile.Common.confirm"),
-        cancelText: t("Mobile.Common.cancel"),
-        success: (res): void => { resolve(res.confirm); },
-        fail: (): void => { resolve(false); },
-      });
-    });
+  /** 待办「自定义创建」在聊天页内直接打开新建待办弹层：先按入口口径校验并收起加号面板。 */
+  prepareInlineTodoCreate(): boolean {
+    if (this.panelMode.value != "plus" || this.view.gestures.pageTapSwallowed() || this.rejectIfMuted()) return false;
+    if (!this.isPlusTileAvailable("todo")) return false;
+    this.setPanel("");
+    return true;
   }
 
   handleImCreation(kind: string, mode: string, sample: string): void {
@@ -1083,13 +1122,12 @@ export class ChatComposer {
       const lead = sample.length > 0 ? sample : groupVote
         ? translateFn("Mobile.ImCreate.voteGroupLead", objectI18nParams({ group: this.view.session.titleName.value }), "")
         : t(entry.leadKey);
-      const draft = buildImQuickCreateDraft(lead, sample.length > 0 ? "" : "xx", token);
-      if (before.trim().length > 0 && before != draft.text && !(await this.mayReplaceQuickCreateDraft())) return;
+      // 快速创建只预填指令本身，不再在末尾追加占位 xx。
+      const draft = buildImQuickCreateDraft(lead, "", token);
       if (!this.view.session.isChatActive() || (fromPlus && this.panelMode.value != "plus") || this.inputText.value != before || this.composerLocked.value
         || this.editTarget.value != null || this.quoteTarget.value != null || this.view.attachments.stagedImages.value.length > 0) return;
       this.setPanel("");
       this.voiceMode.value = false;
-      chatTodoComposeOn.value = false;
       this.inputText.value = draft.text;
       this.quickCreateKind.value = kind;
       nextTick((): void => {
@@ -1559,49 +1597,7 @@ export class ChatComposer {
   taskGuideContext(): string {
     const session = this.view.session;
     if (session.convId.value.length == 0 || !this.isPlusTileAvailable("task")) return "";
-    return session.convId.value + ":" + session.convType.value + ":" + session.convSpaceId.value;
-  }
-
-  async startQuickTask(prompt: string): Promise<void> {
-    const session = this.view.session;
-    const convId = session.convId.value;
-    const isCurrent = (): boolean => session.isChatCurrent() && session.convId.value == convId;
-    if (this.quickCreatePending.value || !session.isChatActive() || convId.length == 0 || prompt.length == 0 ||
-        !this.isPlusTileAvailable("task") || this.rejectIfMuted()) return;
-    this.quickCreatePending.value = true;
-    this.closeGuidePromptSheet();
-    // 创建会话和等待首包可能耗时数秒。先回到消息末尾，链接入列后再跟随新卡片。
-    this.view.timeline.entryFollowLatest = true;
-    this.view.timeline.scrollToBottom(true);
-    uni.showToast({ title: t("Mobile.TaskCenter.creating"), icon: "none" });
-    try {
-      if (this.view.navigation.taskScopedAgentId() < 0) await session.loadConvInfo();
-      if (!isCurrent()) return;
-      const scope = this.view.navigation.taskScopedAgentId();
-      const agentId = await quickTaskAgent(scope);
-      if (!isCurrent()) return;
-      if (agentId <= 0) {
-        uni.showToast({ title: t("Mobile.TaskCenter.noAgent"), icon: "none" });
-        return;
-      }
-      const link = await createImQuickTask(agentId, prompt, resolveRepoRequestOrigin(), isCurrent);
-      if (!isCurrent()) return;
-      if (link.length == 0) {
-        uni.showToast({ title: t("Mobile.TaskCenter.startUnconfirmed"), icon: "none" });
-        return;
-      }
-      this.view.delivery.sendTaskLink(link);
-      // 等待首包时用户可能已修改草稿或切到其他引导，不能清掉新的输入。
-      if (this.quickCreateKind.value == "task" && this.inputText.value.trim() == prompt) {
-        this.clearQuickCreate();
-        this.inputText.value = "";
-        this.flushChatDraft();
-      }
-    } catch (_error) {
-      if (isCurrent()) uni.showToast({ title: t("Mobile.TaskCenter.startUnconfirmed"), icon: "none" });
-    } finally {
-      this.quickCreatePending.value = false;
-    }
+    return session.convId.value + ":" + session.convType.value + ":" + session.convSpaceId.value + ":" + session.taskGuideRevision.value;
   }
 
   /** 直接操作返回 true，表单和引导入口交给创建组件。 */
@@ -1635,7 +1631,7 @@ export class ChatComposer {
     } else if (kind == "call") {
       this.view.navigation.handleHeaderAction("call");
     } else if (kind == "task") {
-      this.openGuidePromptSheet(GUIDE_BIZ_TASK, "Mobile.TaskCenter.startTask");
+      this.openGuidePromptSheet(GUIDE_BIZ_TASK, "Mobile.TaskCenter.taskAi");
     } else if (kind == "inspiration") {
       this.openGuidePromptSheet(GUIDE_BIZ_INSPIRATION, "Mobile.Chat.inspiration");
     }
@@ -1712,8 +1708,9 @@ export class ChatComposer {
     if (token.length == 0) {
       token = agentName;
     }
+    this.clearQuickCreate();
     this.inputText.value = "@" + token + " " + t("Mobile.Discover.todoQuickComposeLead");
-    chatTodoComposeOn.value = true;
+    this.quickCreateKind.value = "todo";
     if (this.voiceMode.value) {
       this.voiceMode.value = false;
     }

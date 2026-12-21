@@ -28,7 +28,7 @@ import { defaultAvatarInitial, defaultAvatarTone } from "@/utils/im/defaultAvata
 // #ifdef APP-ANDROID
 import { hasCompleteVideoBlocks } from "@/utils/im/localMediaCache";
 // #endif
-import { invalidateLocalMediaFile, lookupLocalMediaFile, peekLocalChatImage, peekLocalVideoAspect, rememberLocalVideoMetadata } from "@/utils/im/localMediaCache";
+import { flushVideoBlockIndex, invalidateLocalMediaFile, lookupLocalMediaFile, peekLocalChatImage, peekLocalVideoAspect, rememberLocalVideoMetadata } from "@/utils/im/localMediaCache";
 import { localMediaResourceKey } from "@/utils/im/localMediaIndex";
 import { getImSessionStamp } from "@/utils/im/imSessionScope";
 import { getApiBaseUrl } from "@/constants/config";
@@ -470,6 +470,8 @@ export class ChatMedia {
     // #ifdef APP-IOS
     if (timeout == 0) timeout = src.startsWith("http://127.0.0.1:") ? 4000 : 15000;
     // #endif
+    // 重试后原生播放器也可能既不播放又不上报错误，避免一直显示加载中。
+    if (timeout == 0 && this.videoRetryIds.has(msgId)) timeout = 15000;
     if (timeout > 0 && row.videoStarting) {
       this.videoStartTimer = this.view.session.scheduleChatUiTimeout((): void => {
         this.videoStartTimer = 0;
@@ -492,6 +494,7 @@ export class ChatMedia {
   /** 暂停所有已挂载视频（页面隐藏 / 播语音互斥；不清 src——回来仍停在该帧）。 */
   pauseChatVideos(): void {
     // #ifdef APP
+    if (this.videoServer != null) flushVideoBlockIndex();
     this.cancelVideoStartTimer();
     // #endif
     this.videoStartId.value = "";
@@ -887,6 +890,7 @@ export class ChatMedia {
 
   /** 卸载释放：H5 blob 统一 revoke、缓存表清空（对齐 releaseChatImages）。 */
   releaseChatVideos(): void {
+    this.cancelChatVideoFullscreenSettle();
     // #ifdef APP
     this.cancelVideoStartTimer();
     // #endif
@@ -904,7 +908,10 @@ export class ChatMedia {
     this.temporaryVideoCovers.forEach((path: string): void => { deleteVideoCover(path); });
     this.temporaryVideoCovers.clear();
     this.videoFrameAspects.clear();
-    if (this.videoServer != null) this.videoServer!.close();
+    if (this.videoServer != null) {
+      this.traceVideo("release");
+      this.videoServer!.close();
+    }
     this.videoServer = null;
     // #endif
     this.chatVideoUrls.forEach((url) => {
@@ -1857,6 +1864,13 @@ export class ChatMedia {
   // ===== 视频消息模板事件处理器（预载状态与函数见本页前段「视频预载」块） =====
   // 按 msgId 寻址各自 <video>（每行常驻实例）；置于语音块之后：点按互斥需 stopChatAudio。
 
+  private traceVideo(stage: string): void {
+    // #ifdef APP
+    recordDiagnosticMeasurements("chat_video", "/pages/message/chat",
+      `stage=${stage} list_instance=${this.view.timeline.historyDiagnostics.listInstance} preparing=${this.preparingVideoRows.size}`);
+    // #endif
+  }
+
   /** 播放状态回写（video @play/@pause）：轻触切播放/暂停的方向依据，同时驱动
    *  自绘控制条的 ▶/❚❚（状态在 utils/chatVideoControl.uts，跨页/跨行共用一份）。 */
   handleVideoPlaying(msgId: string): void {
@@ -1866,7 +1880,9 @@ export class ChatMedia {
     }
     // #ifdef APP
     const row = this.videoRow(msgId);
-    if (row != null && row.videoStarting) {
+    // 已卸载或报错后迟到的 play 不能重新钉住消息。
+    if (row == null || row.videoPlayUrl.length == 0) return;
+    if (row.videoStarting) {
       // 上一个视频的原生起播可能晚于切换点播或页面隐藏。
       if (this.videoStartId.value.length > 0 && this.videoStartId.value != msgId) {
         this.getChatVideoElement(msgId)?.pause();
@@ -1880,11 +1896,20 @@ export class ChatMedia {
     }
     // #endif
     if (this.videoStartId.value == msgId) this.videoStartId.value = "";
+    this.traceVideo("play");
     this.view.timeline.setChatVideoPinned(msgId, true);
     setChatVideoPlaying(this.chatVideoKeyOf(msgId), true);
   }
 
   handleVideoPaused(msgId: string): void {
+    this.traceVideo("pause");
+    this.settlePausedVideo(msgId);
+  }
+
+  private settlePausedVideo(msgId: string): void {
+    // #ifdef APP
+    if (this.videoServer != null) flushVideoBlockIndex();
+    // #endif
     this.view.timeline.setChatVideoPinned(msgId, false);
     setChatVideoPlaying(this.chatVideoKeyOf(msgId), false);
     // 暂停只改变播放态。不要清除取帧记录，否则连续暂停会反复入队。
@@ -1916,48 +1941,93 @@ export class ChatMedia {
 
   /** 保持当前全屏/行内状态。结束时回跳会使仍有播放意图的原生节点自动重播。 */
   handleVideoEnded(msgId: string): void {
+    this.traceVideo("ended");
     this.cancelChatVideoFullscreenSettle();
     if (this.videoStartId.value == msgId) this.videoStartId.value = "";
     this.getChatVideoElement(msgId)?.pause();
-    this.handleVideoPaused(msgId);
+    this.settlePausedVideo(msgId);
     // #ifdef APP-ANDROID
     finishAndroidVideoProgress(this.chatVideoKeyOf(msgId));
     // #endif
   }
 
-  /** Retry the player once. The App range source can refresh AK and reuse persisted blocks. */
-  handleVideoError(msgId: string): void {
-    console.error(`[ChatVideo] 播放器报错 msgId=${msgId}`);
+  // #ifdef APP
+  private unsupportedVideo(event: UniVideoErrorEvent): boolean {
+    const detail = event.detail;
+    // 统一错误码 100001 是网络异常。其余大类也不足以断定设备不支持解码。
+    if (detail == null || detail.errCode == 100001) return false;
+    let reason = `${detail.errCode} ${detail.errMsg}`;
+    // Android 原生 VideoError 未暴露 cause；其他平台保留底层错误信息。
+    // #ifndef APP-ANDROID
+    const cause = detail.cause;
+    if (cause != null) reason += ` ${cause.message}`;
+    // #endif
+    reason = reason.toLowerCase();
+    return reason.includes("331350546") || reason.includes("unsupport video decoder") ||
+      reason.includes("error_code_decoding_format_unsupported") || reason.includes("error_code_decoding_format_exceeds_capabilities") ||
+      reason.includes("averrordecodernotfound") || (reason.includes("avfoundationerrordomain") && reason.includes("-11833")) ||
+      reason.includes("unsupported video codec") || reason.includes("unsupported video format");
+  }
+  // #endif
+
+  handleVideoError(msgId: string, eventValue: Any | null = null): void {
     const row = this.videoRow(msgId);
     if (row == null || row.videoPlayUrl.length == 0) return;
+    let unsupported = false;
     let retry = isAuthProtectedFileUrl(row.videoUrl);
     // #ifdef APP
+    if (!this.view.session.isChatCurrent()) return;
     if (this.videoStartId.value == msgId) this.cancelVideoStartTimer();
     if (row.videoLocalSource.length > 0 && row.videoPlayUrl == row.videoLocalSource) {
       row.videoLocalSource = "";
       retry = true;
     }
+    unsupported = eventValue != null && this.unsupportedVideo(eventValue as UniVideoErrorEvent);
+    row.videoStarting = false;
+    this.chatMediaRevision.value++;
     // #endif
-    if (retry && !this.videoRetryIds.has(msgId)) {
+    const active = this.view.session.isChatActive() && (this.videoStartId.value.length == 0 || this.videoStartId.value == msgId);
+    let canRetry = active && !unsupported && retry && !this.videoRetryIds.has(msgId);
+    // #ifdef APP
+    canRetry = canRetry && (this.videoStartId.value == msgId || isChatVideoPlaying(this.chatVideoKeyOf(msgId)));
+    // #endif
+    let hevc = false;
+    // #ifdef APP-HARMONY
+    if (!canRetry && !unsupported && this.videoServer != null) {
+      hevc = this.videoServer!.isHevcPlayback(row.videoPlayUrl);
+    }
+    // #endif
+    // 原始错误可能含签名地址，只记录归类后的阶段。
+    this.traceVideo(unsupported ? "unsupported" : (hevc ? "hevc_error" : "error"));
+    if (canRetry && this.videoStartId.value.length == 0 && isChatVideoPlaying(this.chatVideoKeyOf(msgId))) {
+      this.videoStartId.value = msgId;
+    }
+    this.settlePausedVideo(msgId);
+    this.chatVideoResolved.delete(row.videoUrl);
+    row.videoPlayUrl = "";
+    if (canRetry) {
       this.videoRetryIds.add(msgId);
-      if (this.videoStartId.value.length == 0 && isChatVideoPlaying(this.chatVideoKeyOf(msgId))) {
-        this.videoStartId.value = msgId;
-      }
-      this.handleVideoPaused(msgId);
-      this.chatVideoResolved.delete(row.videoUrl);
-      row.videoPlayUrl = "";
-      // #ifdef APP-ANDROID
-      this.chatMediaRevision.value++;
+      // #ifdef APP
+      // 本地分段服务可能返回同一地址，先提交空 src 卸载旧节点，再重新挂载。
+      const url = row.videoUrl;
+      nextTick((): void => {
+        if (this.view.session.isChatActive() && this.videoStartId.value == msgId && this.videoRetryIds.has(msgId) &&
+            row.videoPlayUrl.length == 0 && row.videoUrl == url && !isVoipAudioOccupied()) {
+          this.preloadChatVideoRow(msgId, url, false);
+        }
+      });
       // #endif
+      // #ifndef APP
       this.preloadChatVideoRow(msgId, row.videoUrl, false);
+      // #endif
       return;
     }
     if (this.videoStartId.value == msgId) this.videoStartId.value = "";
-    this.handleVideoPaused(msgId);
-    row.videoPlayUrl = "";
-    this.chatVideoResolved.delete(row.videoUrl);
     this.scheduleChatMediaRefresh();
-    uni.showToast({ title: t("Mobile.Message.videoPlayFailed"), icon: "none" });
+    if (!active) return;
+    const title = unsupported ? t("Mobile.Message.videoCodecUnsupported") :
+      (hevc ? t("Mobile.Message.videoHevcFailed") : t("Mobile.Message.videoPlayFailed"));
+    uni.showToast({ title: title, icon: "none" });
   }
 
   /** 原生全屏状态回写；Android 返回布局由全屏前安装的原生绘制守卫处理。 */

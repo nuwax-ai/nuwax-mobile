@@ -1,0 +1,218 @@
+import { nextTick, ref } from "vue";
+import { apiImVoteDetail, apiImVoteSubmit, buildImVoteIdBody, buildImVoteSubmitBody, validateImVoteId } from "@/servers/imVote/imVote";
+import { apiResData, apiResMessage, isApiSuccess } from "@/utils/apiResponse";
+import { trackDiagnostic } from "@/utils/diagnostics/index";
+import { emptyI18nParams, t } from "@/utils/i18n";
+import { EVENT_TYPE } from "@/constants/event.constants";
+import eventBus from "@/utils/eventBus";
+import { getImSessionStamp } from "./imSessionScope";
+import { ImVoteCardView, imVoteCardSelection, parseImVoteCard } from "./imVoteCard";
+
+// 沿用提交成功后的回推抑制时间。同一投票的所有卡片共用该时间窗。
+const VOTE_CHANGED_SUPPRESS_MS = 3000;
+let nextInstance = 0;
+const activeCards = new Map<string, ImVoteCardState>();
+
+function sameSelection(a: number[], b: number[]): boolean {
+  if (a.length != b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (b.indexOf(a[i]) < 0) return false;
+  }
+  return true;
+}
+
+/** 同一登录会话的同一投票只监听一次推送。多个消息行共享勾选、请求队列和结果。 */
+export class ImVoteCardState {
+  readonly view = ref<ImVoteCardView>(new ImVoteCardView());
+  readonly selected = ref<number[]>([]);
+  readonly loading = ref(true);
+  readonly failed = ref(false);
+  private readonly id: string;
+  private readonly stamp: string;
+  private readonly instance: number;
+  private cards = 0;
+  private running = false;
+  private submitting = false;
+  private pending: number[] = [];
+  private refreshPending = false;
+  private skipPushUntil = 0;
+  private step = 0;
+
+  constructor(id: string, stamp: string) {
+    this.id = id;
+    this.stamp = stamp;
+    nextInstance++;
+    this.instance = nextInstance;
+  }
+
+  private current(): boolean {
+    return this.cards > 0 && this.stamp == getImSessionStamp();
+  }
+
+  // 仅记录进程内序号、阶段和耗时。投票、会话、选项和接口原文均不进入日志。
+  private trace(stage: string, result: string, started: number = 0): void {
+    this.step++;
+    const fields = `instance=${this.instance} step=${this.step} cards=${this.cards} stage=${stage} result=${result} pending=${this.pending.length > 0 ? 1 : 0}`;
+    if (started > 0) trackDiagnostic("im.vote_card", { fields, durationMs: Date.now() - started });
+    else trackDiagnostic("im.vote_card", { fields });
+  }
+
+  attach(): void {
+    this.cards++;
+    this.trace("mount", this.cards == 1 ? "first" : "shared");
+    if (this.cards > 1) return;
+    if (!validateImVoteId(this.id)) {
+      this.loading.value = false;
+      this.failed.value = true;
+      this.trace("detail", "invalid_id");
+      return;
+    }
+    eventBus.on(`${EVENT_TYPE.ImCustomEvent}`, this.onPush);
+    this.refreshPending = true;
+    void this.sync();
+  }
+
+  release(): void {
+    if (this.cards == 0) return;
+    this.cards--;
+    this.trace("unmount", this.cards == 0 ? "last" : "shared");
+    if (this.cards > 0) return;
+    eventBus.off(`${EVENT_TYPE.ImCustomEvent}`, this.onPush);
+    activeCards.delete(this.stamp + "|" + this.id);
+  }
+
+  private readonly onPush = (raw: any): void => {
+    if (raw == null || typeof raw != "object") return;
+    const event = raw as UTSJSONObject;
+    if (event["eventType"] != "vote_changed") return;
+    const payload = event["payload"];
+    if (payload == null || typeof payload != "object") return;
+    const id = (payload as UTSJSONObject)["voteId"];
+    if (id == null || `${id}` != this.id || !this.current()) return;
+    if (this.submitting || Date.now() < this.skipPushUntil) {
+      this.trace("push", "suppressed");
+      return;
+    }
+    // 正在拉详情时收到多条变更，最多补查一次，以免旧响应覆盖新状态。
+    this.trace("push", this.running ? "merged" : "refresh");
+    this.refreshPending = true;
+    void this.sync();
+  };
+
+  retry(): void {
+    if (!this.current() || this.running || !validateImVoteId(this.id)) return;
+    this.trace("retry", "refresh");
+    this.refreshPending = true;
+    void this.sync();
+  }
+
+  cast(no: number): void {
+    if (this.loading.value || this.failed.value || !this.current()) return;
+    const model = this.view.value;
+    if (model.ended) { this.trace("tap", "ended"); return; }
+    if (model.deadline > 0 && model.deadline <= Date.now()) {
+      this.trace("tap", "expired");
+      this.retry();
+      return;
+    }
+    const choices = imVoteCardSelection(model, no, this.selected.value);
+    if (choices.length == 0 || sameSelection(choices, this.selected.value)) {
+      this.trace("tap", "unchanged");
+      return;
+    }
+    // 勾选即时反馈，多选在上次点击的目标上继续切换。票数和比例始终来自详情。
+    this.pending = choices;
+    this.trace("tap", this.running ? "queued" : "accepted");
+    this.selected.value = choices;
+    void this.sync();
+  }
+
+  private async submit(target: number[]): Promise<void> {
+    const started = Date.now();
+    this.submitting = true;
+    this.trace("submit", "start");
+    let message = "";
+    try {
+      const res = await apiImVoteSubmit(buildImVoteSubmitBody(this.id, target));
+      if (!this.current()) { this.trace("submit", "stale", started); return; }
+      if (isApiSuccess(res)) {
+        this.trace("submit", "ok", started);
+        this.skipPushUntil = Date.now() + VOTE_CHANGED_SUPPRESS_MS;
+        if (sameSelection(this.pending, target)) this.pending = [];
+        return;
+      }
+      this.trace("submit", "rejected", started);
+      message = apiResMessage(res);
+    } catch (_error) {
+      this.trace("submit", "error", started);
+    } finally {
+      this.submitting = false;
+    }
+    if (this.current() && this.pending.length == 0) {
+      uni.showToast({ title: message.length > 0 ? message : t("Mobile.Common.operationFailed", emptyI18nParams(), ""), icon: "none" });
+    }
+  }
+
+  private async load(): Promise<void> {
+    const started = Date.now();
+    this.trace("detail", "start");
+    try {
+      const res = await apiImVoteDetail(buildImVoteIdBody(this.id));
+      if (!this.current() || this.pending.length > 0) { this.trace("detail", "stale", started); return; }
+      const raw = apiResData<any>(res);
+      const data = raw != null && typeof raw == "object" && !Array.isArray(raw) ? (raw as UTSJSONObject) : null;
+      if (!isApiSuccess(res) || data == null || data["id"] == null || `${data["id"]}` != this.id) {
+        this.failed.value = true;
+        this.trace("detail", "rejected", started);
+        return;
+      }
+      const model = parseImVoteCard(data, Date.now());
+      this.trace("detail", "ok", started);
+      const applied = Date.now();
+      this.view.value = model;
+      this.selected.value = model.myVotes.slice();
+      this.failed.value = false;
+      nextTick((): void => {
+        if (this.cards > 0) this.trace("flush", "done", applied);
+      });
+    } catch (_error) {
+      if (this.current() && this.pending.length == 0) this.failed.value = true;
+      this.trace("detail", "error", started);
+    } finally {
+      if (this.current()) this.loading.value = false;
+    }
+  }
+
+  /** 一个串行循环只保留最新目标。提交或重查期间的新点击都由下一轮处理。 */
+  private async sync(): Promise<void> {
+    if (this.running) return;
+    this.running = true;
+    try {
+      while ((this.pending.length > 0 || this.refreshPending) && this.current()) {
+        if (this.pending.length > 0) {
+          const target = this.pending;
+          this.pending = [];
+          this.refreshPending = true;
+          await this.submit(target);
+        } else {
+          this.refreshPending = false;
+          await this.load();
+        }
+      }
+    } finally {
+      this.running = false;
+    }
+  }
+}
+
+export function acquireImVoteCard(id: string): ImVoteCardState {
+  const stamp = getImSessionStamp();
+  const key = stamp + "|" + id;
+  let state = activeCards.get(key);
+  if (state == null) {
+    state = new ImVoteCardState(id, stamp);
+    activeCards.set(key, state);
+  }
+  state.attach();
+  return state;
+}

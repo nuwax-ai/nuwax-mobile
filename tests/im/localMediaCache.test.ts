@@ -132,7 +132,7 @@ function recoveryHarness(initialIndex: string | null, initialFiles: Record<strin
   const open = () => loadUtsClass("utils/im/localMediaCache.uts", `({
     readLocalAvatarPaths: typeof readLocalAvatarPaths == 'function' ? readLocalAvatarPaths : null,
     recentChatImageRequests: typeof recentChatImageRequests == 'function' ? recentChatImageRequests : null,
-    resolveLocalMediaFile, peekLocalChatImage, peekVerifiedLocalChatImage, peekLocalVideoAspect, peekLocalVideoDuration, rememberLocalVideoMetadata, lookupLocalMediaFile, invalidateLocalMediaFile, getLocalMediaSummary, clearLocalMedia, noteLocalMediaScroll
+    flushVideoBlockIndex, resolveLocalMediaFile, peekLocalChatImage, peekVerifiedLocalChatImage, peekLocalVideoAspect, peekLocalVideoDuration, rememberLocalVideoMetadata, lookupLocalMediaFile, invalidateLocalMediaFile, getLocalMediaSummary, clearLocalMedia, noteLocalMediaScroll
   })`, {
     uni: { env: { USER_DATA_PATH: "/data" }, getFileSystemManager: () => fs,
       getStorageSync: key => settings.get(key), setStorageSync: (key, value) => settings.set(key, value),
@@ -140,7 +140,7 @@ function recoveryHarness(initialIndex: string | null, initialFiles: Record<strin
     getAuthSessionIdentity: () => identity.session,
     getApiBaseUrl: () => identity.origin, getImSessionStamp: getSessionStamp,
     getCachedMyInfo: () => identity.user ? { userId: identity.user } : null, recordDiagnosticMeasurements: vi.fn(),
-    LocalMediaEntry: EntryClass, LocalMediaIndex, localMediaResourceKey, setTimeout: (fn: () => void, ms: number) => ms <= 300 ? setTimeout(fn, ms) : 1,
+    LocalMediaEntry: EntryClass, LocalMediaIndex, localMediaResourceKey, setTimeout: (fn: () => void, ms: number) => ms <= 300 || ms === 8000 ? setTimeout(fn, ms) : 0,
     LocalMediaGroup, LocalMediaSummary, mediaEntryUses, mediaUseMatches, summarizeLocalMedia,
   }, platform);
   return { dir, indexPath, files, storage, fs, open, settings, identity };
@@ -871,4 +871,45 @@ it("keeps the bounded Harmony copy separate across restart and clears both with 
   expect(next.peekLocalChatImage(url, "chat", "chat-thumb-v1-448")).toBe("");
   expect(h.files.has(thumb)).toBe(false);
   expect(h.files.has(source)).toBe(false);
+});
+
+it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("batches sequential video blocks and commits the idle tail on %s", async platform => {
+  vi.useFakeTimers();
+  try {
+    const h = recoveryHarness(null, {}, () => "session", LocalMediaEntry, platform);
+    const api = h.open();
+    api.getLocalMediaSummary();
+    const write = vi.spyOn(h.fs, "writeFileSync");
+    const video = "/api/f/s3/demo.mp4";
+    const save = (n: number) => api.resolveLocalMediaFile(video, "video", "chat", async () => "/tmp/source", "video-block-v1-" + n);
+    for (let i = 0; i < 17; i++) await save(i);
+    expect(write).toHaveBeenCalledTimes(2);
+    expect(await api.lookupLocalMediaFile(video, "video", "chat", "video-block-v1-16")).toMatch(/\.blk$/);
+    await vi.advanceTimersByTimeAsync(8000);
+    expect(write).toHaveBeenCalledTimes(3);
+    expect(latestEntries(h.storage, h.dir).entries).toHaveLength(17);
+    await save(18);
+    expect(api.clearLocalMedia("video", "chat")).toBe(0);
+    await vi.advanceTimersByTimeAsync(9000);
+    expect(await h.open().lookupLocalMediaFile(video, "video", "chat", "video-block-v1-18")).toBe("");
+  } finally { vi.useRealTimers(); }
+});
+
+it("preserves committed media across an interrupted video batch and a failed flush", async () => {
+  vi.useFakeTimers();
+  try {
+    const h = recoveryHarness(null, {});
+    const api = h.open();
+    const url = "/api/f/s3/demo.mp4";
+    const load = async () => "/tmp/source";
+    const saved = await api.resolveLocalMediaFile(url, "video", "chat", load, "video-block-v1-1");
+    api.flushVideoBlockIndex();
+    const tail = await api.resolveLocalMediaFile(url, "video", "chat", load, "video-block-v1-2");
+    vi.spyOn(h.fs, "writeFileSync").mockImplementationOnce(() => { throw new Error("disk full"); });
+    api.flushVideoBlockIndex();
+    const restarted = h.open();
+    expect(await restarted.lookupLocalMediaFile(url, "video", "chat", "video-block-v1-1")).toBe(saved);
+    expect(await restarted.lookupLocalMediaFile(url, "video", "chat", "video-block-v1-2")).toBe("");
+    expect(h.files.has(tail)).toBe(false);
+  } finally { vi.useRealTimers(); }
 });

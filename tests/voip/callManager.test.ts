@@ -259,6 +259,15 @@ describe('incoming actions and event isolation', () => {
     expect(uni.hideKeyboard).toHaveBeenCalledBefore(vi.mocked(uni.navigateTo));
   });
 
+  it.each([['mediaFailed', 'mediaFailed'], ['ended', 'ended'], ['sensitive-data', 'other']])(
+    'records only approved native end reasons (%s)', async (reason, expected) => {
+      await incoming();
+      event({ type: 'localEnded', callId: 'incoming', reason });
+      await vi.advanceTimersByTimeAsync(100);
+      expect(diagnostics.track).toHaveBeenCalledWith('media.session.end',
+        expect.objectContaining({ fields: expect.stringContaining(` reason=${expected} `) }));
+    });
+
   it('does not accept a call that ended during the permission request', async () => {
     await incoming(); const permission = deferred<boolean>(); fake.permissions.mockReturnValue(permission.promise);
     const answering = answerVoipCall('audio');

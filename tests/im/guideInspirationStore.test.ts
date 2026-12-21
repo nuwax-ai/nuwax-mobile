@@ -15,15 +15,16 @@ function loadStore(apiGuideConfigPage: (...args: any[]) => Promise<any>) {
   );
 }
 
-it("按 categoryName 分组灵感提示词，空分类归入其他且忽略空 prompt", async () => {
+it("按分类保留灵感名称和对应提示词，过滤缺少名称或提示词的配置", async () => {
   const api = vi.fn(async () => ({
     code: "0000",
     data: {
       records: [
-        { id: 1, bizType: "Inspiration", prompt: " 写周报 ", categoryName: "办公" },
-        { id: 2, bizType: "Inspiration", prompt: "做旅行计划", categoryName: null },
-        { id: 3, bizType: "Inspiration", prompt: "   ", categoryName: "办公" },
-        { id: 4, bizType: "Inspiration", prompt: "整理会议纪要", categoryName: "办公" },
+        { name: " 本周总结 ", prompt: " 写周报 ", categoryName: "办公" },
+        { name: "出游安排", prompt: "做旅行计划", categoryName: null },
+        { name: "无提示词", prompt: "   ", categoryName: "办公" },
+        { name: "   ", prompt: "没有名称", categoryName: "办公" },
+        { name: "会后跟进", prompt: "整理会议纪要", categoryName: "办公" },
       ],
     },
   }));
@@ -31,8 +32,11 @@ it("按 categoryName 分组灵感提示词，空分类归入其他且忽略空 p
   const categories = await store.loadGuideInspiration();
   expect(api).toHaveBeenCalledWith("Inspiration", 1, 100);
   expect(categories.map((c: any) => c.name)).toEqual(["办公", "其他"]);
-  expect(categories[0].items.map((i: any) => i.prompt)).toEqual(["写周报", "整理会议纪要"]);
-  expect(categories[1].items.map((i: any) => i.prompt)).toEqual(["做旅行计划"]);
+  expect(categories[0].items.map(({ name, prompt }: any) => [name, prompt])).toEqual([
+    ["本周总结", "写周报"],
+    ["会后跟进", "整理会议纪要"],
+  ]);
+  expect(categories[1].items.map(({ name, prompt }: any) => [name, prompt])).toEqual([["出游安排", "做旅行计划"]]);
   // 缓存命中不再发请求
   const again = await store.loadGuideInspiration();
   expect(again).toHaveLength(2);
@@ -42,7 +46,7 @@ it("按 categoryName 分组灵感提示词，空分类归入其他且忽略空 p
 it("接口失败不写缓存，下次调用可重试", async () => {
   const api = vi.fn()
     .mockResolvedValueOnce({ code: "4030", data: null })
-    .mockResolvedValueOnce({ code: "0000", data: { records: [{ prompt: "复盘", categoryName: "办公" }] } });
+    .mockResolvedValueOnce({ code: "0000", data: { records: [{ name: "复盘模板", prompt: "复盘", categoryName: "办公" }] } });
   const store = loadStore(api);
   expect(await store.loadGuideInspiration()).toEqual([]);
   expect(store.readCachedGuideInspiration()).toBeNull();
@@ -56,7 +60,7 @@ it("失效缓存后重新拉取，旧在途回包不覆盖新缓存", async () =
   const first = new Promise<any>((resolve) => { resolveFirst = resolve; });
   const api = vi.fn()
     .mockReturnValueOnce(first)
-    .mockResolvedValueOnce({ code: "0000", data: { records: [{ prompt: "新灵感", categoryName: "办公" }] } });
+    .mockResolvedValueOnce({ code: "0000", data: { records: [{ name: "新名称", prompt: "新灵感", categoryName: "办公" }] } });
   const store = loadStore(api);
   const stale = store.loadGuideInspiration();
   expect(store.readCachedGuideInspiration()).toBeNull();
@@ -71,7 +75,7 @@ it("失效缓存后重新拉取，旧在途回包不覆盖新缓存", async () =
   expect(api).toHaveBeenCalledTimes(2);
 
   // 旧请求晚到：仍返回给自己调用方，但缓存保持新数据且不影响后续命中
-  resolveFirst({ code: "0000", data: { records: [{ prompt: "旧灵感", categoryName: "办公" }] } });
+  resolveFirst({ code: "0000", data: { records: [{ name: "旧名称", prompt: "旧灵感", categoryName: "办公" }] } });
   await stale;
   expect(store.readCachedGuideInspiration()?.[0].items[0].prompt).toBe("新灵感");
   const again = await store.loadGuideInspiration();

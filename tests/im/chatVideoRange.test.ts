@@ -2,6 +2,7 @@ import { createServer as httpServer } from "node:http";
 import { createServer as tcpServer, type Socket } from "node:net";
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
+import { transformSync } from "esbuild";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
@@ -15,6 +16,13 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("reuses playback ranges and p
   for (let i = 0; i < video.length; i++) video[i] = (i * 7 + 11) % 251;
   const large = Buffer.alloc(10 * 1024 * 1024 + 177840, 41);
   const secondVideo = Buffer.from(video).reverse();
+  // 相同的 .mp4 后缀，只有第一条在尾部包含完整的 HEVC 配置。
+  video.writeUInt32BE(40, 47800);
+  video.write("hvcC", 47804);
+  video[47808] = 1;
+  secondVideo.writeUInt32BE(15, 64);
+  secondVideo.write("hvcC", 68);
+  secondVideo[72] = 1;
   const requested: Array<[number, number]> = [];
   let secondRequests = 0;
   const origin = httpServer((req, res) => {
@@ -96,7 +104,7 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("reuses playback ranges and p
   const sign = vi.fn(async (url: string) => host + (url.includes("movie2") ? "/signed2" : "/signed"));
   function open() {
     const cache = loadUtsClass("utils/im/localMediaCache.uts",
-      "({ resolveLocalMediaFile, invalidateLocalMediaFile, lookupLocalMediaFile, clearLocalMedia" +
+      "({ flushVideoBlockIndex, resolveLocalMediaFile, invalidateLocalMediaFile, lookupLocalMediaFile, clearLocalMedia" +
         (platform === "APP-ANDROID" ? ", hasCompleteVideoBlocks" : "") + " })", state, platform);
     const RangeServer = loadUtsClass("utils/im/chatVideoRange.uts", "ChatVideoRangeServer", {
       ...state, ...cache, ...transport, fetchAuthProtectedFileAkUrl: sign,
@@ -155,6 +163,11 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("reuses playback ranges and p
     expect(invalid.status).toBe(416);
     await Promise.all([read(play, 0, 6000), read(play, 3500, 6200)]);
     await read(play, 42100, 47999);
+    if (platform === "APP-HARMONY") {
+      expect(session.server.isHevcPlayback(play)).toBe(true);
+      expect(session.server.isHevcPlayback(second)).toBe(false);
+      expect(session.server.isHevcPlayback(cover)).toBe(false);
+    }
     const first = requested.slice();
     expect(first.reduce((n, [s, e]) => n + e - s + 1, 0)).toBeLessThan(video.length);
     const ordered = first.slice().sort((a, b) => a[0] - b[0]);
@@ -200,4 +213,26 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("reuses playback ranges and p
     origin.close();
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+it("settles a stalled Harmony socket write once even if native success arrives after timeout", async () => {
+  vi.useFakeTimers();
+  try {
+    const source = fs.readFileSync("uni_modules/nuwax-video-stream/utssdk/app-harmony/index.uts", "utf8")
+      .replace(/^import .*$/gm, "").replace(/^@UTSJS.keepAlive$/gm, "").replace(/^export /gm, "");
+    const { code } = transformSync(source, { loader: "ts" });
+    const bridge = new Function(code + ";return {clients, writeVideoSocket};")();
+    let complete!: () => void;
+    const close = vi.fn(async () => {});
+    const done = vi.fn();
+    bridge.clients.set("client", { close, send: () => new Promise<void>(resolve => { complete = resolve; }) });
+    bridge.writeVideoSocket("client", new ArrayBuffer(16), done);
+    await vi.advanceTimersByTimeAsync(30000);
+    expect(done).toHaveBeenCalledExactlyOnceWith(false);
+    expect(bridge.clients.size).toBe(0);
+    complete();
+    await Promise.resolve();
+    expect(close).toHaveBeenCalledOnce();
+    expect(done).toHaveBeenCalledOnce();
+  } finally { vi.useRealTimers(); }
 });

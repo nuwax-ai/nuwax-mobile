@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { imChatPlusActions, imCreationFormUrl } from "@/utils/im/imCreationEntries.uts";
+import { imChatPlusActions, imCreationFormUrl, imMessageBizType } from "@/utils/im/imCreationEntries.uts";
 
 const common = ["album", "camera", "call", "file"];
 const groupActions = [...common, "library", "vote", "todo", "schedule"];
@@ -31,4 +31,11 @@ it("把待办、日程指向现有真实创建页，保留群会话 ID 的精度
   expect(imCreationFormUrl("schedule", "7890123456789012345"))
     .toBe("/pages/schedule/schedule-create?groupConvId=7890123456789012345");
   for (const kind of ["vote", "lightApp", "bot"]) expect(imCreationFormUrl(kind, "")).toBe("");
+});
+
+it("创建入口映射到 IM 消息组件 bizType，普通入口不带", () => {
+  expect(["vote", "task", "lightApp", "todo", "schedule", "bot"].map(imMessageBizType))
+    .toEqual(["Vote", "Task", "lightApp", "Todo", "Calendar", "Bot"]);
+  expect(imMessageBizType("inspiration")).toBe("");
+  expect(imMessageBizType("")).toBe("");
 });

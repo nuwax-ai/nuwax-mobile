@@ -2,7 +2,7 @@
 import { readVideoRange, listenVideoRequests, startVideoServer, stopVideoServer, writeVideoSocket, endVideoSocket } from "@/uni_modules/nuwax-video-stream";
 import { fetchAuthProtectedFileAkUrl } from "@/utils/authProtectedFileUrl";
 import { getImSessionStamp } from "./imSessionScope";
-import { invalidateLocalMediaFile, lookupLocalMediaFile, resolveLocalMediaFile } from "./localMediaCache";
+import { flushVideoBlockIndex, invalidateLocalMediaFile, lookupLocalMediaFile, resolveLocalMediaFile } from "./localMediaCache";
 
 // Internal transport failure codes; the player owns the localized error UI.
 const CLOSED = "VIDEO_CLOSED";
@@ -12,6 +12,24 @@ const UNSUPPORTED = "VIDEO_RANGE_UNSUPPORTED";
 
 const MAX_BLOCK = 512 * 1024;
 let tempSerial = 0;
+
+// #ifdef APP-HARMONY
+// 鸿蒙播放器的 error 事件会丢失系统错误码。仅在已经读到的索引块里识别 hvcC，
+// 不发起额外请求、不保存媒体内容，识别结果仅用于失败提示。
+function hasHevcConfig(buffer: ArrayBuffer): boolean {
+  const bytes = new Uint8Array(buffer);
+  const data = new DataView(buffer);
+  let i = bytes.indexOf(104, 4);
+  while (i >= 0 && i + 27 <= bytes.length) {
+    if (bytes[i + 1] == 118 && bytes[i + 2] == 99 && bytes[i + 3] == 67 && bytes[i + 4] == 1) {
+      const length = data.getUint32(i - 4);
+      if (length >= 31 && i - 4 + length <= bytes.length) return true;
+    }
+    i = bytes.indexOf(104, i + 1);
+  }
+  return false;
+}
+// #endif
 
 function positiveSize(value: number): boolean {
   return Number.isFinite(value) && value >= 1 && value <= 9007199254740991 && Math.floor(value) == value;
@@ -68,6 +86,8 @@ class VideoRangeSource {
   // 网络解码失败后让本地解码器复用已到达的头尾分段，不补拉缺失区间。
   readonly coverParts = new Map<number, ArrayBuffer>();
   coverTotal = 0;
+  hevc = false;
+  readonly inspected = new Set<number>();
   // #endif
   played = false;
   constructor(readonly key: string, readonly url: string, readonly conversation: string, readonly current: () => boolean, readonly directCover: boolean = false) {}
@@ -289,6 +309,12 @@ export class ChatVideoRangeServer {
   }
 
   // #ifdef APP-HARMONY
+  isHevcPlayback(address: string): boolean {
+    const prefix = this.root + "/play/";
+    if (this.root.length == 0 || !this.current() || !address.startsWith(prefix)) return false;
+    return this.sources.get(address.substring(prefix.length))?.hevc == true;
+  }
+
   cachedCoverParts(address: string, offsets: number[], buffers: ArrayBuffer[]): number {
     const prefix = this.root + "/cover/";
     if (!this.current() || !address.startsWith(prefix)) return 0;
@@ -373,13 +399,21 @@ export class ChatVideoRangeServer {
       const block = start == 0 ? probe : (cacheOnly ? await source.cachedBlock(start, length, total) : await source.block(start, length, total));
       if (block == null) return;
       // #ifdef APP-HARMONY
+      if (route[2] == "play" && !source.hevc && (start == 1 || start >= tail) && !source.inspected.has(start)) {
+        source.inspected.add(start);
+        source.hevc = hasHevcConfig(block.bytes);
+      }
       if (route[2] == "cover" && !cacheOnly && !source.played) {
         source.coverTotal = total;
         source.coverParts.set(start, block.bytes);
       }
       // #endif
       const end = Math.min(last + 1, start + length);
-      if (!this.current() || !await send(id, block.bytes.slice(pos - start, end - start))) return;
+      if (!this.current()) return;
+      // 三端发送接口只读。完整分块直接传递，非对齐的 Range 仍严格裁剪。
+      const payload = pos == start && end - start == block.bytes.byteLength
+        ? block.bytes : block.bytes.slice(pos - start, end - start);
+      if (!await send(id, payload)) return;
       pos = end;
     }
   }
@@ -389,6 +423,7 @@ export class ChatVideoRangeServer {
     if (this.root.length > 0) { listeners.delete(this.root); stopVideoServer(this.root); }
     this.sources.clear();
     this.names.clear();
+    flushVideoBlockIndex();
   }
 }
 // #endif

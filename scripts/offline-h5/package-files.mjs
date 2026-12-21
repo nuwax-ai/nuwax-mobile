@@ -15,7 +15,7 @@ export function sourceFingerprint(root) {
   const entries = [];
   function walk(dir) {
     for (const name of fs.readdirSync(dir).sort()) {
-      if (['.git', 'node_modules', 'unpackage', '.hbuilderx', '.diag', '.local-signing'].includes(name)) continue;
+      if (['.git', 'node_modules', 'unpackage', '.hbuilderx', '.diag', '.local-signing', 'local-signing'].includes(name)) continue;
       const file = path.join(dir, name);
       const relative = path.relative(root, file).split(path.sep).join('/');
       if (relative === 'out' || relative.startsWith('static/app/')) continue;

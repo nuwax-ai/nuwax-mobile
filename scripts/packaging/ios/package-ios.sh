@@ -3,14 +3,16 @@
 set -euo pipefail
 repo_root="$(cd "$(dirname "$0")/../../.." && pwd)"
 cd "$repo_root"
-if [[ -z "${NUWAX_SIGNING_HOME:-}" && -d "$repo_root/.local-signing" ]]; then
+if [[ -z "${NUWAX_SIGNING_HOME:-}" && -d "$repo_root/local-signing" ]]; then
+  export NUWAX_SIGNING_HOME="$repo_root/local-signing"
+elif [[ -z "${NUWAX_SIGNING_HOME:-}" && -d "$repo_root/.local-signing" ]]; then
   export NUWAX_SIGNING_HOME="$repo_root/.local-signing"
 fi
 if [[ -z "${NUWAX_SIGNING_ENV:-}" && -f "$repo_root/scripts/local-secrets.env" ]]; then
   NUWAX_SIGNING_ENV="$repo_root/scripts/local-secrets.env"
 fi
 NUWAX_SIGNING_ENV="${NUWAX_SIGNING_ENV:-${NUWAX_SIGNING_HOME:-$HOME/workspace/nuwax-signing}/local-secrets.env}"
-if [[ ! -f "$NUWAX_SIGNING_ENV" && "$NUWAX_SIGNING_ENV" == "$repo_root/.local-signing/local-secrets.env" ]]; then
+if [[ ! -f "$NUWAX_SIGNING_ENV" && ( "$NUWAX_SIGNING_ENV" == "$repo_root/.local-signing/local-secrets.env" || "$NUWAX_SIGNING_ENV" == "$repo_root/local-signing/local-secrets.env" ) ]]; then
   NUWAX_SIGNING_ENV="$HOME/workspace/nuwax-signing/local-secrets.env"
 fi
 if [[ -f "$NUWAX_SIGNING_ENV" ]]; then
@@ -48,6 +50,11 @@ fi
 export NUWAX_IOS_PUSH_PROVIDER="${NUWAX_IOS_PUSH_PROVIDER:-${NUWAX_IOS_VOIP_PUSH_PROVIDER:-unipush}}"
 if [[ "$NUWAX_IOS_PUSH_PROVIDER" == unipush ]]; then
   : "${NUWAX_IOS_UNIPUSH_CLIENT_IPA:?Set NUWAX_IOS_UNIPUSH_CLIENT_IPA to a trusted base for com.nuwax.app}"
+fi
+if [[ "${NUWAX_IOS_FORMAL:-0}" == 1 ]]; then
+  python3 scripts/ios-share/prepare_local.py --mode distribution
+elif [[ -n "${NUWAX_IOS_QA_PROJECT:-}" || "${NUWAX_IOS_STANDALONE:-0}" == 1 ]]; then
+  python3 scripts/ios-share/prepare_local.py --mode development
 fi
 if [[ -z "${UNIAPPX_SDK_ROOT:-}" ]]; then
   bash scripts/packaging/ios/fetch-ios-sdk.sh

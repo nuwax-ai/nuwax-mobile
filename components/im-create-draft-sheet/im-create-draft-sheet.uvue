@@ -156,7 +156,7 @@
 
 <script setup lang="uts">
   import { NUWAX_SELECTION_COLOR } from "@/constants/ui-colors.uts";
-  import { computed, nextTick, onUnmounted, ref, type ComponentPublicInstance } from "vue";
+  import { computed, onUnmounted, ref, type ComponentPublicInstance } from "vue";
   import TodoDuePicker from "@/components/todo-due-picker/todo-due-picker.uvue";
   import SpinLoading from "@/subpackages/components/spin-loading/spin-loading.uvue";
   import {
@@ -183,6 +183,12 @@
 
   const popupRef = ref<ComponentPublicInstance | null>(null);
   const deadlinePickerRef = ref<ComponentPublicInstance | null>(null);
+  /** closeImmediately 的 afterleave 兜底时长（正常无动画，afterleave 紧随关闭触发）。 */
+  const POPUP_LEAVE_FALLBACK_MS = 400;
+  /** 无动画关闭创建弹层后待返回的群会话；空串表示无待办。 */
+  let pendingReturnConv = "";
+  let pendingReturnSession = "";
+  let pendingReturnTimer = 0;
   const kind = ref("");
   const groupConvId = ref("");
   const submitting = ref(false);
@@ -279,24 +285,52 @@
     if (popup != null) popup.$callMethod("close");
   }
 
+  function clearPendingReturnTimer(): void {
+    if (pendingReturnTimer != 0) {
+      clearTimeout(pendingReturnTimer);
+      pendingReturnTimer = 0;
+    }
+  }
+
+  function resetPendingReturn(): void {
+    clearPendingReturnTimer();
+    pendingReturnConv = "";
+    pendingReturnSession = "";
+  }
+
+  /** 弹层关闭流程结束后再返回群聊；会话已切换时放弃。 */
+  function finishPendingReturn(): void {
+    clearPendingReturnTimer();
+    const conv = pendingReturnConv;
+    const session = pendingReturnSession;
+    pendingReturnConv = "";
+    pendingReturnSession = "";
+    if (conv.length == 0 || session != getImSessionStamp()) return;
+    openSentGroupChat(conv);
+  }
+
   /**
-   * 弹层随页面一起退栈：不播放关闭动画，直接卸载 page-container 后立刻返回群聊。
+   * 无关闭动画地结束创建弹层，并在其关闭流程走完后直接退回群聊。
    * Android 上 page-container 打开时会拦截 navigateBack（只关弹层不退页面），
-   * 必须先卸载；等 nextTick 同步到原生视图后再退栈，视觉上页面直接回到群聊。
+   * H5 上其 onBackPress 钩子挂在页面实例上，都须等 page-container 关闭完成后再退栈。
    */
   function closePopupThenReturn(conv: string): void {
     const popup = popupRef.value;
-    if (popup != null) popup.$callMethod("closeImmediately");
-    const sessionStamp = getImSessionStamp();
-    nextTick((): void => {
-      if (sessionStamp != getImSessionStamp()) return;
+    if (popup == null) {
       openSentGroupChat(conv);
-    });
+      return;
+    }
+    resetPendingReturn();
+    pendingReturnConv = conv;
+    pendingReturnSession = getImSessionStamp();
+    pendingReturnTimer = setTimeout(finishPendingReturn, POPUP_LEAVE_FALLBACK_MS) as number;
+    popup.$callMethod("closeImmediately");
   }
 
   /** 弹窗完全关闭后再解除提交锁，避免关闭动画期间按钮仍可触发重复创建/更新。 */
   function onPopupAfterLeave(): void {
     submitting.value = false;
+    finishPendingReturn();
   }
 
   /** 表单校验/接口错误统一走轻提示，不再在底部按钮上方展示文字。 */
@@ -422,6 +456,7 @@
     if (formFields.length == 0 || popup == null) return null;
     formGeneration++;
     submitting.value = false;
+    resetPendingReturn();
     kind.value = type;
     groupConvId.value = groupId;
     draftKey = "";
@@ -787,7 +822,10 @@
     uni.showToast({ title: t("Mobile.ImCreate.draftSaved"), icon: "none" });
   }
 
-  onUnmounted((): void => { formGeneration++; });
+  onUnmounted((): void => {
+    formGeneration++;
+    resetPendingReturn();
+  });
   defineExpose({ open, openVoteUpdate });
 </script>
 

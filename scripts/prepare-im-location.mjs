@@ -1,4 +1,4 @@
-import { copyFileSync, existsSync } from 'node:fs';
+import { copyFileSync, existsSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -16,5 +16,5 @@ const vue = [
 if (!vue) throw new Error('Set HX_APP_ROOT to the HBuilderX directory containing plugins/uniapp-cli-vite.');
 copyFileSync(join(vue, 'dist/vue.runtime.global.prod.js'), join(target, 'vue.runtime.global.prod.js'));
 copyFileSync(join(vue, 'LICENSE'), join(target, 'vue.LICENSE'));
-// iOS WKWebView 仅允许读取 HTML 所在目录，桥接脚本需要放在同一目录。
-copyFileSync(fileURLToPath(new URL('../static/uni.webview.1.5.5.js', import.meta.url)), join(target, 'uni.webview.1.5.5.js'));
+// 清理旧版本生成的副本，地图复用 static 根目录的桥接脚本。
+rmSync(join(target, 'uni.webview.1.5.5.js'), { force: true });

@@ -132,6 +132,7 @@ describe('Harmony generated VoIP host', () => {
     mkdirSync(join(directory, 'scripts'));
     writeFileSync(join(compiler, 'index.js'), 'exports.default = () => ({ name: "uni:test" });');
     writeFileSync(join(directory, 'scripts/local-base-env.sh'), 'printf "%s\\n" "$@" > signing-prepared.txt');
+    writeFileSync(join(directory, 'scripts/prepare-offline-h5.mjs'), '');
     vi.stubEnv('UNI_CLI_CONTEXT', directory);
     vi.stubEnv('UNI_INPUT_DIR', directory);
     vi.stubEnv('UNI_PLATFORM', platform);
@@ -164,18 +165,21 @@ describe('Harmony generated VoIP host', () => {
     const project = join(directory, 'unpackage', 'dist', stage, 'app-harmony');
     mkdirSync(dirname(project), { recursive: true });
     renameSync(join(directory, 'unpackage/app-harmony'), project);
-    if (stage === 'build') {
-      expect(() => applyBuildHook(project, studio)).toThrow('鸿蒙通话资源准备失败');
-      write('out/harmony-native-audio-rtc/libnuwax_harmony_rtc.so', 'fixture NwRemotePresenceContractV1');
-    }
+    expect(() => applyBuildHook(project, studio)).toThrow('鸿蒙通话资源准备失败');
+    write('scripts/fetch-harmony-rtc-s3.sh', '#!/bin/sh\nmkdir -p out/harmony-native-audio-rtc\ncp native-voice-fixture.so out/harmony-native-audio-rtc/libnuwax_harmony_rtc.so\n');
     applyBuildHook(project, studio);
     const rtc = join(project, 'entry/libs/arm64-v8a/libnuwax_harmony_rtc.so');
-    expect(existsSync(rtc)).toBe(stage === 'build');
-    if (stage === 'build') {
-      expect(readFileSync(rtc, 'utf8')).toBe('fixture NwRemotePresenceContractV1');
-      expect(existsSync(join(project, 'entry/oh_modules/libnuwax_harmony_rtc.so/index.d.ts'))).toBe(true);
-      applyBuildHook(project, studio);
-    }
+    expect(readFileSync(rtc, 'utf8')).toBe('fixture NwRemotePresenceContractV1');
+    expect(existsSync(join(project, 'entry/oh_modules/libnuwax_harmony_rtc.so/index.d.ts'))).toBe(true);
+    const missingOverride = spawnSync(process.execPath, ['scripts/prepare-voip-harmony.mjs', project], {
+      cwd: directory, encoding: 'utf8', env: {
+        ...process.env, DEVECO_HOME: studio, NUWAX_HARMONY_VOICE_LIBRARY: '',
+        NUWAX_HARMONY_NATIVE_MEETING_AUDIO: '', NUWAX_HARMONY_RTC_LIBRARY: 'missing-custom.so',
+      },
+    });
+    expect(missingOverride.status).not.toBe(0);
+    expect(missingOverride.stderr).toContain('找不到鸿蒙 RTC 库');
+    applyBuildHook(project, studio);
 
     expect(readFileSync(join(project, 'build-profile.json5'), 'utf8')).toBe(signing);
     expect(readFileSync(join(project, 'entry/src/main/module.json5'), 'utf8')).toContain(listener);

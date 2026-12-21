@@ -96,13 +96,13 @@ async function deliverCrashes(groups: hiAppEvent.AppEventGroup[], owner: hiAppEv
       const time = Number(event.params['time']);
       const pid = Number(event.params['pid']);
       if (!Number.isFinite(time)) continue;
-      const rawException = event.params['exception'];
+      const rawException = event.params['exception'] as CrashException | string | undefined;
       let exception: CrashException | undefined;
       const frames = new CrashFrames();
       if (typeof rawException === 'string') {
         try { exception = JSON.parse(rawException) as CrashException; }
         catch (_) { frames.add(rawException); }
-      } else if (rawException) exception = rawException as CrashException;
+      } else if (rawException) exception = rawException;
       const rawType = String(event.params['crash_type']);
       const kind = /^[A-Za-z0-9_-]{1,40}$/.test(rawType) ? rawType : 'unknown';
       const rawVersion = String(event.params['bundle_version']);
@@ -110,8 +110,8 @@ async function deliverCrashes(groups: hiAppEvent.AppEventGroup[], owner: hiAppEv
       const errorName = exception?.name ?? '';
       const name = /^[A-Za-z0-9_.$-]{1,160}$/.test(errorName) ? errorName : 'unknown';
       if (typeof exception?.stack === 'string') frames.add(exception.stack);
-      const external = event.params['external_log'];
-      if (Array.isArray(external)) await frames.appendFiles(external as string[]);
+      const external = event.params['external_log'] as string[] | string | undefined;
+      if (Array.isArray(external)) await frames.appendFiles(external);
       else if (typeof external === 'string') await frames.appendFiles([external]);
       const context = crashContext(event.params as Record<string, hiAppEvent.ParamType>);
       if (watcher !== owner) return;

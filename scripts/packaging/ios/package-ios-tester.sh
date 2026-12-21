@@ -17,6 +17,14 @@ if [[ ! -f "$NUWAX_SIGNING_ENV" && ( "$NUWAX_SIGNING_ENV" == "$repo_root/.local-
 fi
 export HX_CLI="${HX_CLI:-/Applications/HBuilderX.app/Contents/MacOS/cli}"
 [[ -x "$HX_CLI" ]] || { echo 'Install HBuilderX 5.34 or set HX_CLI.' >&2; exit 1; }
+if [[ -f "$NUWAX_SIGNING_ENV" ]]; then
+  set -a
+  source "$NUWAX_SIGNING_ENV"
+  set +a
+fi
+share_mode=development
+[[ "${NUWAX_IOS_FORMAL:-0}" != 1 ]] || share_mode=distribution
+python3 scripts/ios-share/prepare_local.py --mode "$share_mode" --check
 bash scripts/hx-cli.sh publish app --type appResource --project "$repo_root"
 test -f "$repo_root/unpackage/resources/app-ios/__UNI__8BF05E4/www/app-service.js"
 unset NUWAX_IOS_QA_PROJECT

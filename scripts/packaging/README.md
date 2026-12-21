@@ -47,6 +47,8 @@
 
 每种包在 `out/ios-packages/` 下另有一个 `-latest.ipa` 软链指向最新的一份。iOS 离线 SDK 默认下载到 `out/ios-sdk/`；已经设置 `UNIAPPX_SDK_ROOT` 时用它指向的目录。
 
+测试包和正式包会自动编译、签名并嵌入 iOS 分享扩展。请将 `com.nuwax.app.share` 的描述文件放在 `local-signing/ios-app/`：测试包使用 `NuwaxShareDevelopment.mobileprovision`，正式包使用 `NuwaxShareDistribution.mobileprovision`；也可以通过 `NUWAX_IOS_SHARE_PROFILE` 指定路径。脚本还会查找 Xcode 已安装的匹配描述文件，并检查 App ID、App Group、有效期及签名模式。开发描述文件须包含目标设备；需要新增设备时，请在 Apple 开发者账号更新描述文件并重新下载。签名材料通过团队安全渠道获取，不要提交到仓库。测试包会在 HBuilderX 编译之前预检；明确设置 `NUWAX_IOS_SHARE_APPEX` 时使用指定的已签名扩展并验证版本和描述文件。
+
 | 环境变量 | 作用 | 默认值 |
 |---|---|---|
 | `NUWAX_IOS_PUSH_PROVIDER` | 推送通道，`apns` 或 `unipush` | `package-ios.sh` 里是 `unipush`；绕过它直接调 `ios_push_config.py`（VoIP 设备测试包）时是 `apns` |

@@ -20,6 +20,7 @@ import {
   parseFavoriteSummaryTags,
 } from "@/utils/favorite.uts";
 import {
+  apiFavoriteAddChatRecord,
   apiFavoriteAddImMessage,
   apiFavoriteAddNote,
   apiFavoriteDelete,
@@ -35,6 +36,8 @@ import { getFavoriteRevision } from "@/servers/favorite.uts";
 import {
   extractFavoriteDetailBodyText,
   extractFavoriteDetailSenderAvatar,
+  buildFavoriteChatRecordItemsJson,
+  resolveMergeItemSenderId,
   extractFavoriteEditableText,
   extractFavoriteDetailFileUrl,
   extractFavoriteVideoCoverUrl,
@@ -501,7 +504,7 @@ describe("收藏列表", () => {
       content: {
         title: "研发群聊天记录",
         items: [
-          { senderName: "张三", sender: { avatarUrl: "/api/user/avatar/1/a" }, sendTime: 1700000000000, msgType: "text", text: "第一行" },
+          { senderId: 1001, senderName: "张三", sender: { avatarUrl: "/api/user/avatar/1/a" }, sendTime: 1700000000000, msgType: "text", text: "第一行" },
           {
             senderName: "李四",
             time: "2026-12-20T10:00:00",
@@ -525,6 +528,7 @@ describe("收藏列表", () => {
     expect(record.items).toHaveLength(4);
     expect(record.items[0].text).toBe("第一行");
     expect(record.items[0].senderAvatar).toBe("/api/user/avatar/1/a");
+    expect(record.items[0].senderId).toBe("1001");
     expect(extractFavoriteDetailSenderAvatar({ content: { senderAvatarUrl: "/api/user/avatar/2/b" } })).toBe("/api/user/avatar/2/b");
     expect(record.items[1].sendTime).toBeGreaterThan(0);
     expect(record.items[1].images[0].url).toBe("/api/f/a.jpg");
@@ -936,5 +940,44 @@ describe("收藏列表", () => {
     expect(items[0]).toMatchObject({ senderName: "张三", msgType: "text", text: "你好" });
     expect(items[1]).toMatchObject({ senderName: "李四", msgType: "image" });
     expect(items[1].attachments).toEqual([{ kind: "image", url: "/api/f/a.jpg", fileName: "a.jpg" }]);
+  });
+
+  it("合并转发收藏 items：带 senderId 与附件，旧快照可从头像地址反推 senderId", () => {
+    const record = parseFavoriteDetailMergedRecord({
+      content: {
+        items: [
+          { senderId: 11, senderName: "张三", sendTime: 1700000000000, msgType: "image", text: "", attachments: [{ url: "https://e.com/api/f/a.jpg", fileName: "a.jpg", kind: "image" }] },
+          { senderName: "李四", sender: { avatarUrl: "https://e.com/api/user/avatar/1794215421/hash" }, sendTime: 1700000001000, msgType: "text", text: "你好" },
+          { senderName: "王五", senderAvatar: "/var/mobile/local-avatar.jpg", sendTime: 0, text: "本地头像" },
+        ],
+      },
+    });
+    expect(resolveMergeItemSenderId(record.items[0])).toBe("11");
+    expect(resolveMergeItemSenderId(record.items[1])).toBe("1794215421");
+    expect(resolveMergeItemSenderId(record.items[2])).toBe("");
+
+    const json = buildFavoriteChatRecordItemsJson(record.items, "未知用户");
+    const arr = JSON.parse(json) as Array<Record<string, any>>;
+    expect(arr).toHaveLength(3);
+    expect(arr[0]).toMatchObject({ role: "USER", senderId: 11, senderName: "张三" });
+    expect(arr[0].attachments).toEqual([
+      { fileUrl: "https://e.com/api/f/a.jpg", fileName: "a.jpg", mimeType: "image/jpeg" },
+    ]);
+    expect(arr[1]).toMatchObject({ senderId: 1794215421, senderName: "李四", text: "你好" });
+    expect(typeof arr[1].time).toBe("string");
+    expect(arr[2].senderId).toBeUndefined();
+    expect(arr[2].senderName).toBe("王五");
+    expect(json.indexOf('"senderId":1794215421')).toBeGreaterThan(0);
+
+    requestMock.mockClear();
+    requestMock.mockResolvedValue({ code: "0000", data: { id: 7 } });
+    return apiFavoriteAddChatRecord(json, "群聊的聊天记录").then(() => {
+      expect(requestMock).toHaveBeenCalledWith({
+        url: "/api/favorite/add",
+        method: "POST",
+        data: `{"source":"direct","itemType":"chat_record","title":"群聊的聊天记录","items":${json}}`,
+        suppressErrorToast: true,
+      });
+    });
   });
 });

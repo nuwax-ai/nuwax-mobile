@@ -430,6 +430,7 @@ function parseMergeRecordItem(raw: any | null): ImMergeItem | null {
     return null;
   }
   const item = new ImMergeItem();
+  item.senderId = readField(obj, ["senderId", "sender_id", "fromUserId", "userId"]);
   item.senderName = readField(obj, ["senderName", "fromName", "name", "nickName", "userName"]);
   item.senderAvatar = readFavoriteSenderAvatar(obj);
   const msgType = readField(obj, ["msgType", "msg_type", "type", "kind"]).toLowerCase();
@@ -550,4 +551,169 @@ export function parseFavoriteDetailMergedRecord(raw: any | null): FavoriteMerged
     }
   }
   return record;
+}
+
+function isDecimalIdText(value: string): boolean {
+  if (value.length == 0) {
+    return false;
+  }
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code == null || code < 48 || code > 57) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/** 旧快照没有 senderId 时从矩阵头像地址 /api/user/avatar/{userId} 反推发言人 userId。 */
+function senderIdFromAvatarUrl(avatar: string): string {
+  const marker = "/api/user/avatar/";
+  const idx = avatar.indexOf(marker);
+  if (idx < 0) {
+    return "";
+  }
+  let rest = avatar.substring(idx + marker.length);
+  const queryIdx = rest.indexOf("?");
+  if (queryIdx >= 0) rest = rest.substring(0, queryIdx);
+  const hashIdx = rest.indexOf("#");
+  if (hashIdx >= 0) rest = rest.substring(0, hashIdx);
+  const slashIdx = rest.indexOf("/");
+  if (slashIdx >= 0) rest = rest.substring(0, slashIdx);
+  return isDecimalIdText(rest) ? rest : "";
+}
+
+/** 合并记录条目可用的发言人 userId（字符串雪花号；空=无法确定）。 */
+export function resolveMergeItemSenderId(item: ImMergeItem): string {
+  const raw = item.senderId.trim();
+  if (isDecimalIdText(raw)) {
+    return raw;
+  }
+  return senderIdFromAvatarUrl(item.senderAvatar.trim());
+}
+
+function canUseFavoriteAttachmentUrl(url: string): boolean {
+  const u = url.trim();
+  if (u.length == 0) return false;
+  if (u.indexOf("http://") == 0 || u.indexOf("https://") == 0) {
+    return u.indexOf("/data/storage/") < 0 && u.indexOf("/storage/emulated/") < 0;
+  }
+  if (u.indexOf("/") != 0 || u.indexOf("//") == 0) return false;
+  if (u.indexOf("/data/") == 0 || u.indexOf("/storage/") == 0 ||
+      u.indexOf("/var/") == 0 || u.indexOf("/private/") == 0) {
+    return false;
+  }
+  return true;
+}
+
+function favoriteAttachmentMime(kind: string, hint: string): string {
+  const lower = hint.toLowerCase();
+  let ext = "";
+  const dot = lower.lastIndexOf(".");
+  if (dot >= 0) {
+    ext = lower.substring(dot);
+  }
+  if (kind == "image") {
+    if (ext == ".png") return "image/png";
+    if (ext == ".gif") return "image/gif";
+    if (ext == ".webp") return "image/webp";
+    if (ext == ".bmp") return "image/bmp";
+    if (ext == ".heic" || ext == ".heif") return "image/heic";
+    if (ext == ".svg") return "image/svg+xml";
+    return "image/jpeg";
+  }
+  if (kind == "video") {
+    if (ext == ".mov") return "video/quicktime";
+    if (ext == ".webm") return "video/webm";
+    return "video/mp4";
+  }
+  if (kind == "audio") {
+    if (ext == ".mp3") return "audio/mpeg";
+    if (ext == ".m4a") return "audio/mp4";
+    if (ext == ".amr") return "audio/amr";
+    if (ext == ".ogg" || ext == ".opus") return "audio/ogg";
+    return "audio/wav";
+  }
+  if (ext == ".pdf") return "application/pdf";
+  if (ext == ".txt") return "text/plain";
+  if (ext == ".zip") return "application/zip";
+  return "application/octet-stream";
+}
+
+function appendFavoriteChatRecordAttachment(parts: string[], media: ImMergeMedia, kind: string): void {
+  const url = media.url.trim();
+  if (!canUseFavoriteAttachmentUrl(url)) {
+    return;
+  }
+  const fileName = media.fileName.trim();
+  let att = `{"fileUrl":${JSON.stringify(url)}`;
+  if (fileName.length > 0) {
+    att += `,"fileName":${JSON.stringify(fileName)}`;
+  }
+  const hint = fileName.length > 0 ? fileName : url;
+  att += `,"mimeType":${JSON.stringify(favoriteAttachmentMime(kind, hint))}`;
+  att += "}";
+  parts.push(att);
+}
+
+function favoriteChatItemTime(ms: number): string {
+  if (ms <= 0) {
+    return "";
+  }
+  try {
+    const date = new Date(ms);
+    const stamp = date.getTime();
+    if (stamp != stamp) {
+      return "";
+    }
+    return date.toISOString();
+  } catch (_e) {
+    return "";
+  }
+}
+
+/**
+ * 合并记录条目 → 新增收藏接口 source=direct + itemType=chat_record 的 items JSON。
+ * 每条带 senderId（服务端据此在详情里补发言人真实头像）；
+ * 附件转成 ChatItem.Attachment（fileUrl/fileName/mimeType），本机不可跨端地址丢弃。
+ */
+export function buildFavoriteChatRecordItemsJson(items: ImMergeItem[], fallbackSenderName: string): string {
+  const parts = [] as string[];
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i];
+    const attParts = [] as string[];
+    for (let j = 0; j < item.images.length; j++) {
+      appendFavoriteChatRecordAttachment(attParts, item.images[j], "image");
+    }
+    for (let j = 0; j < item.videos.length; j++) {
+      appendFavoriteChatRecordAttachment(attParts, item.videos[j], "video");
+    }
+    for (let j = 0; j < item.audios.length; j++) {
+      appendFavoriteChatRecordAttachment(attParts, item.audios[j], "audio");
+    }
+    for (let j = 0; j < item.files.length; j++) {
+      appendFavoriteChatRecordAttachment(attParts, item.files[j], "file");
+    }
+    let senderName = item.senderName.trim();
+    if (senderName.length == 0) {
+      senderName = fallbackSenderName;
+    }
+    let obj = `{"role":"USER"`;
+    const senderId = resolveMergeItemSenderId(item);
+    if (senderId.length > 0) {
+      obj += `,"senderId":${senderId}`;
+    }
+    obj += `,"senderName":${JSON.stringify(senderName)}`;
+    const time = favoriteChatItemTime(item.sendTime);
+    if (time.length > 0) {
+      obj += `,"time":${JSON.stringify(time)}`;
+    }
+    obj += `,"text":${JSON.stringify(item.text)}`;
+    if (attParts.length > 0) {
+      obj += `,"attachments":[${attParts.join(",")}]`;
+    }
+    obj += "}";
+    parts.push(obj);
+  }
+  return `[${parts.join(",")}]`;
 }

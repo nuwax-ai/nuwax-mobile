@@ -1,0 +1,478 @@
+/**
+ * 收藏逐条转发：把收藏（列表行 + 详情）归一成 im-forward 页可直接发送的消息形态。
+ *
+ * 与聊天消息转发不同，收藏没有可被服务端 /forward 复制的原 msgId，所以由本模块
+ * 组装成普通消息逐条发送：
+ * - 文本 / 位置 → text
+ * - 笔记 → 按正文块与附件块拆成多条：文本 → text，附件 → image / video / audio / file
+ *   （笔记里的 `![image](url)` 等 Markdown 语法聊天端不会渲染成资源，必须转成真实媒体消息）
+ * - 链接 → link 卡片（card）
+ * - 图片 / 视频 / 文件 → 对应 media（image / video / file）
+ * - 合并转发 / 聊天记录 → merge_forward 快照（条目超限或解析不到时降级为文本）
+ */
+import { FavoriteRow, extractFavoriteDetailLinkUrl, extractFavoritePlainLink } from "@/utils/favorite.uts";
+import {
+  extractFavoriteDetailBodyText,
+  extractFavoriteDetailFileUrl,
+  extractFavoriteDetailFileName,
+  extractFavoriteDetailMime,
+  extractFavoriteDetailTitle,
+  extractFavoriteEditableText,
+  extractFavoriteVideoUrl,
+  parseFavoriteDetailMergedRecord,
+} from "@/utils/favoriteDetail.uts";
+import { ImMergeItem, ImMergeMedia } from "@/types/interfaces/imMergeItem";
+import { ImForwardFavoriteItem } from "@/types/interfaces/favoriteForward.uts";
+import { FavoriteNoteBlock, splitFavoriteNote } from "@/utils/favoriteNote.uts";
+import { emptyI18nParams, t as translateFn } from "@/utils/i18n";
+
+/** 合并转发单条 text 上限（码点；服务端拒绝不截断，构建侧必须截好）。 */
+const FORWARD_TEXT_MAX_CPS = 500;
+/** 合并转发条目上限（服务端 ImMergeForwardBodies MAX_ITEMS=50，超限拒绝不截断）。 */
+const MERGE_ITEMS_MAX = 50;
+
+function parseDetailObject(raw: any | null): UTSJSONObject | null {
+  if (raw == null) {
+    return null;
+  }
+  if (typeof raw == "string") {
+    const text = `${raw}`.trim();
+    if (text.length == 0 || text.charAt(0) != "{") {
+      return null;
+    }
+    try {
+      return JSON.parse(text) as UTSJSONObject | null;
+    } catch (_e) {
+      return null;
+    }
+  }
+  if (Array.isArray(raw)) {
+    return null;
+  }
+  try {
+    return raw as UTSJSONObject;
+  } catch (_e2) {
+    return null;
+  }
+}
+
+function readText(obj: UTSJSONObject | null, key: string): string {
+  if (obj == null) {
+    return "";
+  }
+  const value = obj[key];
+  if (value == null) {
+    return "";
+  }
+  return `${value}`.trim();
+}
+
+function readFileSize(detail: UTSJSONObject | null, row: FavoriteRow): number {
+  const raw = readText(detail, "fileSize");
+  if (raw.length > 0) {
+    const n = parseFloat(raw);
+    if (!isNaN(n) && n > 0) {
+      return Math.round(n);
+    }
+  }
+  return row.fileSize > 0 ? Math.round(row.fileSize) : 0;
+}
+
+/** 可跨端取用的服务端地址：http(s) 绝对地址或站内根相对路径；本机沙箱路径不可转发。 */
+function isSendableMediaUrl(url: string): boolean {
+  const u = url.trim();
+  if (u.length == 0) {
+    return false;
+  }
+  if (u.indexOf("http://") == 0 || u.indexOf("https://") == 0) {
+    return u.indexOf("/data/storage/") < 0 && u.indexOf("/storage/emulated/") < 0;
+  }
+  if (u.indexOf("/") != 0 || u.indexOf("//") == 0) {
+    return false;
+  }
+  if (u.indexOf("/data/") == 0 || u.indexOf("/storage/") == 0 ||
+      u.indexOf("/var/") == 0 || u.indexOf("/private/") == 0) {
+    return false;
+  }
+  return true;
+}
+
+// ---- 码点截断（与 forward-snapshot 同语义：代理对不劈开，输出 ≤ max） ----
+
+function cpLenAt(src: string, i: number): number {
+  const code = src.charCodeAt(i) ?? -1;
+  if (code >= 0xd800 && code <= 0xdbff && i + 1 < src.length) {
+    const next = src.charCodeAt(i + 1) ?? -1;
+    if (next >= 0xdc00 && next <= 0xdfff) {
+      return 2;
+    }
+  }
+  return 1;
+}
+
+function codePointCount(src: string): number {
+  let n = 0;
+  let i = 0;
+  while (i < src.length) {
+    i += cpLenAt(src, i);
+    n++;
+  }
+  return n;
+}
+
+function truncateCodePoints(src: string, max: number): string {
+  if (max <= 0) {
+    return "";
+  }
+  if (codePointCount(src) <= max) {
+    return src;
+  }
+  const keep = max - 1;
+  let out = "";
+  let i = 0;
+  let n = 0;
+  while (i < src.length && n < keep) {
+    const l = cpLenAt(src, i);
+    out += src.substring(i, i + l);
+    i += l;
+    n++;
+  }
+  return out + "…";
+}
+
+function appendMediaAttachments(parts: string[], mediaList: ImMergeMedia[], kind: string): void {
+  for (let i = 0; i < mediaList.length; i++) {
+    const media = mediaList[i];
+    const url = media.url.trim();
+    if (!isSendableMediaUrl(url)) {
+      continue;
+    }
+    let att = `{"kind":"${kind}","url":${JSON.stringify(url)}`;
+    const name = media.fileName.trim();
+    if (name.length > 0) {
+      att += `,"fileName":${JSON.stringify(name)}`;
+    }
+    if (media.size > 0) {
+      att += `,"size":${Math.round(media.size)}`;
+    }
+    att += "}";
+    parts.push(att);
+  }
+}
+
+function buildMergeItemJson(item: ImMergeItem, fallbackSenderName: string): string {
+  const attParts = [] as string[];
+  appendMediaAttachments(attParts, item.images, "image");
+  appendMediaAttachments(attParts, item.videos, "video");
+  appendMediaAttachments(attParts, item.audios, "audio");
+  appendMediaAttachments(attParts, item.files, "file");
+
+  let msgType = "text";
+  if (item.images.length > 0) {
+    msgType = "image";
+  } else if (item.videos.length > 0) {
+    msgType = "video";
+  } else if (item.audios.length > 0) {
+    msgType = "audio";
+  } else if (item.files.length > 0) {
+    msgType = "file";
+  }
+
+  let senderName = item.senderName.trim();
+  if (senderName.length == 0) {
+    senderName = fallbackSenderName;
+  }
+  const sendTime = item.sendTime > 0 ? Math.round(item.sendTime) : Date.now();
+  const text = truncateCodePoints(item.text, FORWARD_TEXT_MAX_CPS);
+
+  let json = `{"senderName":${JSON.stringify(senderName)},"sendTime":${sendTime},"msgType":"${msgType}"`;
+  const avatar = item.senderAvatar.trim();
+  if (isSendableMediaUrl(avatar)) {
+    json += `,"senderAvatar":${JSON.stringify(avatar)}`;
+  }
+  if (text.length > 0) {
+    json += `,"text":${JSON.stringify(text)}`;
+  }
+  if (attParts.length > 0) {
+    json += `,"attachments":[${attParts.join(",")}]`;
+  }
+  json += "}";
+  return json;
+}
+
+/** 合并记录条目 → 合并转发 items 数组 JSON（空数组返回 "[]"）。 */
+export function buildFavoriteMergeItemsJson(recordItems: ImMergeItem[]): string {
+  const parts = [] as string[];
+  const fallbackSenderName = translateFn("Mobile.Message.imSearchUnknownUser", emptyI18nParams(), "未知用户");
+  const limit = recordItems.length < MERGE_ITEMS_MAX ? recordItems.length : MERGE_ITEMS_MAX;
+  for (let i = 0; i < limit; i++) {
+    const item = recordItems[i];
+    const json = buildMergeItemJson(item, fallbackSenderName);
+    if (json.length > 0) {
+      parts.push(json);
+    }
+  }
+  if (parts.length == 0) {
+    return "[]";
+  }
+  return `[${parts.join(",")}]`;
+}
+
+function favoriteTextFallback(row: FavoriteRow, detail: any | null, isNote: boolean, itemType: string): string {
+  if (isNote) {
+    const editable = detail != null ? extractFavoriteEditableText(detail) : null;
+    if (editable != null && editable.trim().length > 0) {
+      return editable;
+    }
+    const body = detail != null ? extractFavoriteDetailBodyText(detail) : "";
+    if (body.length > 0) {
+      return body;
+    }
+    if (row.summary.trim().length > 0) {
+      return row.summary.trim();
+    }
+    if (row.title.trim().length > 0) {
+      return row.title.trim();
+    }
+    return row.primaryText.trim();
+  }
+  if (itemType == "chat_record") {
+    const lines = [] as string[];
+    if (row.primaryText.trim().length > 0) {
+      lines.push(row.primaryText.trim());
+    }
+    for (let i = 0; i < row.previewLines.length; i++) {
+      if (row.previewLines[i].trim().length > 0) {
+        lines.push(row.previewLines[i].trim());
+      }
+    }
+    if (lines.length > 0) {
+      return lines.join("\n");
+    }
+  }
+  const body = detail != null ? extractFavoriteDetailBodyText(detail) : "";
+  if (body.length > 0) {
+    return body;
+  }
+  if (row.primaryText.trim().length > 0) {
+    return row.primaryText.trim();
+  }
+  if (row.summary.trim().length > 0) {
+    return row.summary.trim();
+  }
+  if (row.title.trim().length > 0) {
+    return row.title.trim();
+  }
+  return "";
+}
+
+function isGenericMediaLabel(label: string): boolean {
+  const k = label.trim().toLowerCase();
+  return k.length == 0 || k == "image" || k == "video" || k == "audio" || k == "file";
+}
+
+/** 笔记里的图片/视频/音频/文件附件 → 对应媒体消息（聊天端才会渲染成资源）。 */
+function buildNoteMediaItem(block: FavoriteNoteBlock, noteId: string): ImForwardFavoriteItem | null {
+  const url = block.url.trim();
+  if (!isSendableMediaUrl(url)) {
+    return null;
+  }
+  const label = block.text.trim();
+  const item = new ImForwardFavoriteItem();
+  item.id = noteId;
+  item.url = url;
+  if (block.kind == "image") {
+    item.kind = "image";
+    item.fileName = !isGenericMediaLabel(label) ? label : "image.jpg";
+    item.mime = "image/jpeg";
+  } else if (block.kind == "video") {
+    item.kind = "video";
+    item.fileName = !isGenericMediaLabel(label) ? label : "video.mp4";
+    item.mime = "video/mp4";
+  } else if (block.kind == "audio") {
+    item.kind = "audio";
+    item.fileName = !isGenericMediaLabel(label) ? label : "audio.wav";
+    item.mime = "audio/wav";
+  } else {
+    item.kind = "file";
+    item.fileName = label.length > 0 ? label : "file";
+    item.mime = "application/octet-stream";
+  }
+  return item;
+}
+
+function pushNoteTextItem(items: ImForwardFavoriteItem[], noteId: string, raw: string): void {
+  const text = raw.trim();
+  if (text.length == 0) {
+    return;
+  }
+  const item = new ImForwardFavoriteItem();
+  item.id = noteId;
+  item.kind = "text";
+  item.text = text;
+  items.push(item);
+}
+
+/** 笔记正文按块拆分：文本块发 text，附件块发对应媒体消息，保持原有先后顺序。 */
+function buildNoteForwardItems(noteId: string, noteText: string): ImForwardFavoriteItem[] {
+  const items = [] as ImForwardFavoriteItem[];
+  const blocks = splitFavoriteNote(noteText);
+  let hasAttachment = false;
+  for (let i = 0; i < blocks.length; i++) {
+    if (blocks[i].kind != "text") {
+      hasAttachment = true;
+      break;
+    }
+  }
+  if (!hasAttachment) {
+    pushNoteTextItem(items, noteId, noteText);
+    return items;
+  }
+  let pendingText = "";
+  for (let i = 0; i < blocks.length; i++) {
+    const block = blocks[i];
+    if (block.kind == "text") {
+      if (pendingText.length > 0) {
+        pendingText += "\n";
+      }
+      pendingText += block.text;
+      continue;
+    }
+    pushNoteTextItem(items, noteId, pendingText);
+    pendingText = "";
+    const media = buildNoteMediaItem(block, noteId);
+    if (media != null) {
+      items.push(media);
+    }
+  }
+  pushNoteTextItem(items, noteId, pendingText);
+  return items;
+}
+
+/**
+ * 收藏行 + 详情 → 可逐条发送的消息列表（笔记会拆成文字 + 资源多条；其余类型一条）。
+ * 详情可为空（详情接口失败时用列表字段兜底）；完全取不到内容时返回空数组。
+ */
+export function buildFavoriteForwardItems(row: FavoriteRow, detail: any | null): ImForwardFavoriteItem[] {
+  const items = [] as ImForwardFavoriteItem[];
+  const detailObj = parseDetailObject(detail);
+  const detailType = readText(detailObj, "itemType");
+  const itemType = detailType.length > 0 ? detailType : row.itemType;
+  const detailSource = readText(detailObj, "source");
+  const source = detailSource.length > 0 ? detailSource : row.sourceType;
+  const isNote = itemType == "markdown" ||
+    (itemType == "text" && (source == "direct" || (source.length == 0 && row.isNote)));
+
+  if (isNote) {
+    let noteText = "";
+    if (detail != null) {
+      const editable = extractFavoriteEditableText(detail);
+      if (editable != null && editable.trim().length > 0) {
+        noteText = editable;
+      } else {
+        noteText = extractFavoriteDetailBodyText(detail);
+      }
+    }
+    if (noteText.trim().length == 0) {
+      noteText = favoriteTextFallback(row, detail, true, itemType);
+    }
+    const noteItems = buildNoteForwardItems(row.id, noteText);
+    if (noteItems.length > 0) {
+      return noteItems;
+    }
+  }
+
+  const item = new ImForwardFavoriteItem();
+  item.id = row.id;
+
+  if (itemType == "image") {
+    let url = extractFavoriteDetailFileUrl(detail);
+    if (!isSendableMediaUrl(url) && isSendableMediaUrl(row.linkUrl)) url = row.linkUrl.trim();
+    if (!isSendableMediaUrl(url) && isSendableMediaUrl(row.coverUrl)) url = row.coverUrl.trim();
+    if (isSendableMediaUrl(url)) {
+      item.kind = "image";
+      item.url = url;
+      item.fileName = extractFavoriteDetailFileName(detail, row.title);
+      item.fileSize = readFileSize(detailObj, row);
+      const mime = extractFavoriteDetailMime(detail);
+      item.mime = mime.length > 0 ? mime : "image/jpeg";
+      items.push(item);
+      return items;
+    }
+  }
+
+  if (itemType == "video") {
+    let url = extractFavoriteVideoUrl(detail);
+    if (!isSendableMediaUrl(url) && isSendableMediaUrl(row.linkUrl)) url = row.linkUrl.trim();
+    if (isSendableMediaUrl(url)) {
+      item.kind = "video";
+      item.url = url;
+      const name = extractFavoriteDetailFileName(detail, row.title);
+      item.fileName = name.length > 0 ? name : "video.mp4";
+      item.fileSize = readFileSize(detailObj, row);
+      const mime = extractFavoriteDetailMime(detail);
+      item.mime = mime.length > 0 ? mime : "video/mp4";
+      items.push(item);
+      return items;
+    }
+  }
+
+  if (itemType == "file") {
+    let url = extractFavoriteDetailFileUrl(detail);
+    if (!isSendableMediaUrl(url) && isSendableMediaUrl(row.linkUrl)) url = row.linkUrl.trim();
+    if (isSendableMediaUrl(url)) {
+      item.kind = "file";
+      item.url = url;
+      const fallbackName = row.fileName.length > 0 ? row.fileName : row.title;
+      const name = extractFavoriteDetailFileName(detail, fallbackName);
+      item.fileName = name.length > 0 ? name : "file";
+      item.fileSize = readFileSize(detailObj, row);
+      const mime = extractFavoriteDetailMime(detail);
+      item.mime = mime.length > 0 ? mime : "application/octet-stream";
+      items.push(item);
+      return items;
+    }
+  }
+
+  if (itemType == "link") {
+    let url = extractFavoriteDetailLinkUrl(detail);
+    if (url.length == 0) url = row.linkUrl;
+    if (url.length == 0) url = row.plainLinkUrl;
+    if (url.length == 0) url = extractFavoritePlainLink(row.title);
+    if (url.length == 0) url = extractFavoritePlainLink(row.summary);
+    url = url.trim();
+    if (url.length > 0) {
+      item.kind = "card";
+      item.url = url;
+      const detailTitle = extractFavoriteDetailTitle(detail);
+      const title = detailTitle.length > 0 ? detailTitle : row.title.trim();
+      item.title = title.length > 0 ? title : url;
+      item.text = row.summary.trim().length > 0 && row.summary.trim() != item.title ? row.summary.trim() : "";
+      items.push(item);
+      return items;
+    }
+  }
+
+  if (itemType == "chat_record") {
+    const record = parseFavoriteDetailMergedRecord(detail);
+    if (record.items.length > 0) {
+      const itemsJson = buildFavoriteMergeItemsJson(record.items);
+      if (itemsJson != "[]") {
+        item.kind = "merge_forward";
+        item.mergeItemsJson = itemsJson;
+        const detailTitle = extractFavoriteDetailTitle(detail);
+        item.mergeTitle = detailTitle.length > 0 ? detailTitle : (row.primaryText.trim().length > 0 ? row.primaryText.trim() : row.title.trim());
+        items.push(item);
+        return items;
+      }
+    }
+  }
+
+  const text = favoriteTextFallback(row, detail, isNote, itemType);
+  if (text.trim().length > 0) {
+    item.kind = "text";
+    item.text = text;
+    items.push(item);
+  }
+  return items;
+}

@@ -42,6 +42,7 @@ import {
   extractFavoriteDetailFileName,
   parseFavoriteDetailMergedRecord,
 } from "@/utils/favoriteDetail.uts";
+import { buildFavoriteForwardItems } from "@/utils/favoriteForward.uts";
 import {
   applyNoteMarks,
   extractFavoriteNoteFirstMedia,
@@ -81,6 +82,7 @@ vi.mock("@/utils/i18n", () => {
     "Mobile.Favorite.mergeGroupTitle": "群聊的聊天记录",
     "Mobile.Favorite.mergeP2pTitle": "{a}和{b}的聊天记录",
     "Mobile.Favorite.mergeRecordTitle": "聊天记录",
+    "Mobile.Message.imSearchUnknownUser": "未知用户",
   };
   const paramsToRecord = (params: unknown): Record<string, string | number> => {
     if (params instanceof Map) {
@@ -851,5 +853,88 @@ describe("收藏列表", () => {
       items: [{ id: "52", itemType: "chat_record", title: "群聊的聊天记录", summary: "张三：一\n李四：二\n王五：三", tags: [] }],
     }, now).rows[0];
     expect(favoriteRowNoteLine(recordRow)).toBe("群聊的聊天记录\n张三：一\n李四：二");
+  });
+
+  it("收藏逐条转发：笔记正文与资源拆条，链接与媒体归一成对应消息形态", () => {
+    const noteRow = parseFavoriteListData({
+      total: 1,
+      items: [{ id: "91", itemType: "markdown", source: "direct", title: "笔记", summary: "摘要", tags: [] }],
+    }, now).rows[0];
+    const noteItems = buildFavoriteForwardItems(noteRow, {
+      itemType: "markdown",
+      content: { text: "完整正文\n![image](/api/f/a.jpg)\n![audio](/api/f/voice)\n[报告.pdf](/api/f/report)" },
+    });
+    expect(noteItems.map((item) => item.kind)).toEqual(["text", "image", "audio", "file"]);
+    expect(noteItems[0].text).toBe("完整正文");
+    expect(noteItems[1]).toMatchObject({ kind: "image", url: "/api/f/a.jpg", mime: "image/jpeg" });
+    expect(noteItems[2]).toMatchObject({ kind: "audio", url: "/api/f/voice", mime: "audio/wav" });
+    expect(noteItems[3]).toMatchObject({ kind: "file", url: "/api/f/report", fileName: "报告.pdf" });
+
+    const linkRow = parseFavoriteListData({
+      total: 1,
+      items: [{ id: "92", itemType: "link", title: "示例链接", summary: "链接说明", tags: [] }],
+    }, now).rows[0];
+    const linkItems = buildFavoriteForwardItems(linkRow, { itemType: "link", url: "https://e.com/doc", title: "详情标题" });
+    expect(linkItems).toHaveLength(1);
+    expect(linkItems[0].kind).toBe("card");
+    expect(linkItems[0].title).toBe("详情标题");
+    expect(linkItems[0].url).toBe("https://e.com/doc");
+    expect(linkItems[0].text).toBe("链接说明");
+
+    const imageRow = parseFavoriteListData({
+      total: 1,
+      items: [{ id: "93", itemType: "image", title: "图", tags: [] }],
+    }, now).rows[0];
+    const imageItems = buildFavoriteForwardItems(imageRow, { itemType: "image", fileUrl: "/api/f/a.jpg", fileName: "a.jpg", mimeType: "image/png" });
+    expect(imageItems).toHaveLength(1);
+    expect(imageItems[0]).toMatchObject({ kind: "image", url: "/api/f/a.jpg", fileName: "a.jpg", mime: "image/png" });
+
+    const fileRow = parseFavoriteListData({
+      total: 1,
+      items: [{ id: "94", itemType: "file", title: "报告", summary: "", fileSize: 100, tags: [] }],
+    }, now).rows[0];
+    const fileItems = buildFavoriteForwardItems(fileRow, { itemType: "file", fileUrl: "/api/f/report", fileName: "报告.pdf", fileSize: "86016" });
+    expect(fileItems).toHaveLength(1);
+    expect(fileItems[0]).toMatchObject({
+      kind: "file",
+      url: "/api/f/report",
+      fileName: "报告.pdf",
+      fileSize: 86016,
+      mime: "application/octet-stream",
+    });
+  });
+
+  it("收藏逐条转发：聊天记录转合并转发快照，不把本机路径写进快照", () => {
+    const recordRow = parseFavoriteListData({
+      total: 1,
+      items: [{ id: "95", itemType: "chat_record", title: "群聊的聊天记录", summary: "", tags: [] }],
+    }, now).rows[0];
+    const detail = {
+      itemType: "chat_record",
+      content: {
+        items: [
+          { senderName: "张三", sendTime: 1700000000000, msgType: "text", text: "你好" },
+          {
+            senderName: "李四",
+            sendTime: 1700000001000,
+            msgType: "image",
+            attachments: [
+              { kind: "image", url: "/api/f/a.jpg", fileName: "a.jpg" },
+              { kind: "image", url: "/data/storage/el2/base/cache/local.jpg", fileName: "local.jpg" },
+            ],
+          },
+        ],
+      },
+    };
+    const merged = buildFavoriteForwardItems(recordRow, detail);
+    expect(merged).toHaveLength(1);
+    const item = merged[0];
+    expect(item.kind).toBe("merge_forward");
+    expect(item.mergeTitle).toBe("群聊的聊天记录");
+    const items = JSON.parse(item.mergeItemsJson ?? "[]") as Array<Record<string, unknown>>;
+    expect(items).toHaveLength(2);
+    expect(items[0]).toMatchObject({ senderName: "张三", msgType: "text", text: "你好" });
+    expect(items[1]).toMatchObject({ senderName: "李四", msgType: "image" });
+    expect(items[1].attachments).toEqual([{ kind: "image", url: "/api/f/a.jpg", fileName: "a.jpg" }]);
   });
 });

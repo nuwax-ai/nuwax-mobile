@@ -136,11 +136,27 @@ it("普通会话未命中时按个人空间、智能体及会话精确匹配定�
   state.request.mockResolvedValueOnce({ code: "0000", data: [{ id: 55, type: "Personal" }] });
   state.request.mockResolvedValueOnce({ code: "0000", data: { records: [
     { conversationId: 1697197, targetType: "Agent", targetId: 999, from: "task_center", input: "错误记录" },
-    { conversationId: 1697197, targetType: "Agent", targetId: 4602, from: "task_center", input: "定时语音提醒", createTime: 600 },
+    { conversationId: 1697197, targetType: "Agent", targetId: 4602, from: "task_center", input: "内部执行指令", resultCode: "0000", createTime: 600 },
   ] } });
-  expect(await loadImTaskCard(link)).toEqual({ title: "定时语音提醒", status: "", time: 600 });
+  state.request.mockResolvedValueOnce({ code: "0000", data: [
+    { targetType: "Agent", targetId: 4602, params: { conversationId: 1697197 }, taskName: "语音提醒" },
+  ] });
+  expect(await loadImTaskCard(link)).toEqual({ title: "语音提醒", status: "COMPLETE", time: 600 });
   expect(state.request.mock.calls[2][0]).toMatchObject({ url: "/api/requestLogs/list", suppressErrorToast: true,
     data: { queryFilter: { spaceId: 55, from: "task_center", targetType: "Agent", targetId: "4602", conversationId: "1697197" }, current: 1, pageSize: 20 } });
+});
+
+it.each([["0001", "FAILED"], ["", "UNKNOWN"]])("定时记录结果码 %s 正确映射且无匹配规则时不泄露执行指令", async (code, status) => {
+  state.request.mockClear();
+  const id = code ? "8601" : "8603";
+  const [link] = parseImTaskLinks(`/home/chat/${id}/8602`);
+  state.request.mockResolvedValueOnce({ code: "0000", data: [] });
+  state.request.mockResolvedValueOnce({ code: "0000", data: [{ id: 55, type: "Personal" }] });
+  state.request.mockResolvedValueOnce({ code: "0000", data: { records: [
+    { conversationId: id, targetType: "Agent", targetId: 8602, from: "task_center", input: "内部指令 /home/user/秘密", resultCode: code },
+  ] } });
+  state.request.mockResolvedValueOnce({ code: "0000", data: [{ targetType: "Agent", targetId: 8602, params: { conversationId: "999" }, taskName: "其他任务" }] });
+  expect(await loadImTaskCard(link)).toEqual({ title: "", status, time: 0 });
 });
 
 it("定时记录的会话、智能体或来源不一致时保留原链接", async () => {

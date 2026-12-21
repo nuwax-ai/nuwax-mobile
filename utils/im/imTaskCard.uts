@@ -4,7 +4,8 @@ import { ensureMyUserIdReady, resolveMyUserId } from "@/utils/im/currentUserId";
 import { getImSessionStamp } from "@/utils/im/imSessionScope";
 import { taskField, taskTimestamp } from "@/utils/taskExecution";
 import { apiSpaceList } from "@/servers/space";
-import { apiTaskCenterLogList } from "@/servers/task-center";
+import { apiTaskCenterList, apiTaskCenterLogList } from "@/servers/task-center";
+import { cloneTaskCenterParams } from "@/utils/taskCenterParams";
 
 export class ImTaskLink {
   raw: string = "";
@@ -101,9 +102,29 @@ async function fetchScheduledTask(link: ImTaskLink, stamp: string): Promise<ImTa
     if (detailId(row, "conversationId") != link.convId || detailId(row, "targetId") != link.agentId ||
         taskField(row, "targetType") != "Agent" || taskField(row, "from") != "task_center") continue;
     const meta = new ImTaskMeta();
-    meta.title = taskField(row, "input").trim();
-    if (meta.title.length == 0) meta.title = taskField(row, "targetName").trim();
+    // input 是执行指令，不是面向用户的标题，绝不能放进卡片。
+    const resultCode = taskField(row, "resultCode").trim();
+    meta.status = resultCode == "0000" ? "COMPLETE" : resultCode.length > 0 ? "FAILED" : "UNKNOWN";
     meta.time = taskTimestamp(taskField(row, "createTime"));
+    try {
+      const rulesRes = await apiTaskCenterList(`${spaceId}`, true);
+      if (stamp != getImSessionStamp()) return null;
+      const rules = isApiSuccess(rulesRes) ? apiResData<any>(rulesRes) : null;
+      if (Array.isArray(rules)) {
+        let name = "";
+        let matches = 0;
+        for (let j = 0; j < rules.length; j++) {
+          const rule = rules[j] as UTSJSONObject;
+          const params = cloneTaskCenterParams(rule["params"]);
+          if (taskField(rule, "targetType") != "Agent" || detailId(rule, "targetId") != link.agentId ||
+              detailId(params, "conversationId") != link.convId) continue;
+          matches++;
+          name = taskField(rule, "taskName").trim();
+        }
+        // 名称只接受短的单行文本；无法唯一确定时使用组件的通用标题。
+        if (matches == 1 && name.length > 0 && name.length <= 40 && name.indexOf("\n") < 0 && name.indexOf("\r") < 0) meta.title = name;
+      }
+    } catch (_error) { /* 名称不可用时保留通用标题和执行状态。 */ }
     return meta;
   }
   return null;
@@ -131,7 +152,8 @@ function taskMeta(row: UTSJSONObject): ImTaskMeta {
 }
 
 // 数字 ID 若已超出 JS 安全范围则不能用于身份比对；字符串保留服务端精度。
-function detailId(row: UTSJSONObject, key: string): string {
+function detailId(row: UTSJSONObject | null, key: string): string {
+  if (row == null) return "";
   const value = row[key];
   if (typeof value == "number" && ((value as number) > 9007199254740991 || (value as number) < 0)) return "";
   return taskField(row, key);

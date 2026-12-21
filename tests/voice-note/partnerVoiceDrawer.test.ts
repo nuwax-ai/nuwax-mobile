@@ -48,15 +48,26 @@ function setup() {
     },
     end(dx: number, pageFirst = false) {
       now += 10;
-      const event = { changedTouches: [point(dx)] };
+      const event = { changedTouches: [point(dx)], preventDefault: vi.fn() };
       if (pageFirst) api.handlePageTouchEnd(event);
       api.handleConvRowTouchEnd(row, event);
       if (!pageFirst) api.handlePageTouchEnd(event);
+      return event;
     },
     cancel(dx: number) { api.handlePageTouchCancel({ changedTouches: [point(dx)] }); },
     click() { api.handleConvRowClick(row); },
   };
 }
+
+it("prevents the touch-generated click before opening a conversation", () => {
+  const gesture = setup();
+  gesture.start();
+  const event = gesture.end(0);
+  expect(event.preventDefault).toHaveBeenCalledOnce();
+  expect(event.preventDefault.mock.invocationCallOrder[0]).toBeLessThan(
+    gesture.openConversation.mock.invocationCallOrder[0],
+  );
+});
 
 it.each([3, 6])("lets a row tap through after %i px of rightward movement", (distance) => {
   const gesture = setup();

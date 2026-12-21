@@ -13,7 +13,10 @@
       </template>
     </custom-nav-bar>
 
-    <view v-if="loading" class="fd-state">
+    <view v-if="loading && videoPoster.length > 0" class="fd-video-wrap">
+      <image class="fd-video" :src="videoPoster" mode="aspectFit" />
+    </view>
+    <view v-else-if="loading" class="fd-state">
       <text class="fd-state-text">{{ t("Mobile.Common.loading") }}</text>
     </view>
     <view v-else-if="loadFailed" class="fd-state" @click="loadDetail">
@@ -22,6 +25,7 @@
     <scroll-view v-else class="fd-body" direction="vertical" :show-scrollbar="false">
       <view v-if="sourceLine.length > 0" class="fd-source-row">
         <view class="fd-source-line" />
+        <image v-if="sourceAvatar.length > 0" :key="sourceAvatar" class="fd-source-avatar" :src="sourceAvatar" mode="aspectFill" @error="onSourceAvatarError" />
         <text class="fd-source-text">{{ sourceLine }}</text>
         <view class="fd-source-line" />
       </view>
@@ -49,6 +53,7 @@
           id="favoriteDetailVideo"
           class="fd-video"
           :src="videoUrl"
+          :poster="videoPoster"
           :autoplay="true"
           :muted="true"
           :controls="true"
@@ -57,6 +62,7 @@
           @click="onVideoTap"
           @error="onVideoError"
         ></video>
+        <image v-else-if="videoLoading && videoPoster.length > 0" class="fd-video" :src="videoPoster" mode="aspectFit" />
         <view v-else class="fd-video-placeholder">
           <text class="fd-placeholder-text">{{ videoLoading ? t("Mobile.Common.loading") : t("Mobile.Favorite.mediaLoadFailed") }}</text>
         </view>
@@ -118,13 +124,20 @@
   import { resolveDisplayImageUrl } from "@/utils/remoteSvgImage";
   import { previewImageCompat } from "@/utils/appWebViewImagePreview";
   import { openImCardLink } from "@/utils/im/imCardRoute";
+  import { apiUserInfo } from "@/servers/account";
+  import { getCachedMyInfo } from "@/utils/im/myInfoCache.uts";
+  import { resolveImAvatarDisplay } from "@/utils/imAvatarDisplay.uts";
+  import { getFavoriteSourceMeta, takeFavoriteDetailVideoPoster } from "@/utils/favoriteSourceStore.uts";
   import { openImFileOnTap } from "@/utils/imFileAction";
   import { formatFileSize } from "@/utils/imFileCard";
   import { extractFavoriteDetailLinkUrl, extractFavoritePlainLink, formatFavoriteTime, normalizeFavoriteCoverUrl, readFavoriteTags } from "@/utils/favorite";
   import {
     extractFavoriteDetailBodyText,
+    extractFavoriteDetailSenderAvatar,
     extractFavoriteEditableText,
     extractFavoriteDetailFileUrl,
+    extractFavoriteVideoUrl,
+    extractFavoriteVideoCoverUrl,
     extractFavoriteDetailFileName,
     extractFavoriteDetailMime,
     extractFavoriteDetailTitle,
@@ -135,6 +148,8 @@
   const id = ref<string>("");
   const passedType = ref<string>("");
   const sourceName = ref<string>("");
+  const sourceAvatar = ref<string>("");
+  let sourceAvatarSeq = 0;
   const passedDate = ref<string>("");
   const loading = ref<boolean>(true);
   const loadFailed = ref<boolean>(false);
@@ -159,6 +174,8 @@
   const imageSrc = ref<string>("");
   const imageFailed = ref<boolean>(false);
   const videoUrl = ref<string>("");
+  const videoPoster = ref<string>("");
+  let listVideoPoster = "";
   const videoLoading = ref<boolean>(false);
   const fileUrl = ref<string>("");
   const fileName = ref<string>("");
@@ -259,6 +276,21 @@
     });
   }
 
+  async function resolveVideoPoster(rawUrl: string): Promise<string> {
+    const url = rawUrl.startsWith("/api/") ? normalizeFavoriteCoverUrl(rawUrl, getApiBaseUrl()) : rawUrl;
+    if (!isAuthProtectedFileUrl(url)) return url;
+    try {
+      const resolved = await resolveDisplayImageUrl(url, 750, 1000, "image", "");
+      if (resolved.startsWith("blob:")) {
+        if (!alive) releaseDisplayImageUrl(resolved);
+        else resolvedUrls.push(resolved);
+      }
+      return resolved;
+    } catch (_error) {
+      return "";
+    }
+  }
+
   async function prepareVideo(rawUrl: string): Promise<void> {
     const url = normalizeFavoriteCoverUrl(rawUrl, getApiBaseUrl());
     if (url.length == 0) {
@@ -306,6 +338,37 @@
     resolvedUrls.length = 0;
   }
 
+  function onSourceAvatarError(): void {
+    sourceAvatar.value = "";
+  }
+
+  async function loadSourceAvatar(detail: any | null, note: boolean): Promise<void> {
+    const seq = ++sourceAvatarSeq;
+    try {
+      let avatar = "";
+      if (note) {
+        const cached = getCachedMyInfo();
+        if (cached != null) avatar = cached.avatar;
+        if (avatar.length == 0) {
+          const res = await apiUserInfo(true);
+          const data = apiResData<any>(res);
+          if (apiResCode(res) == SUCCESS_CODE && data != null) avatar = readText(data as UTSJSONObject, "avatar");
+        }
+      } else {
+        avatar = extractFavoriteDetailSenderAvatar(detail);
+        if (avatar.length == 0) {
+          const cached = getFavoriteSourceMeta(id.value);
+          if (cached != null) avatar = cached.senderAvatar;
+        }
+      }
+      if (avatar.length == 0 || !alive || seq != sourceAvatarSeq) return;
+      const resolved = await resolveImAvatarDisplay(avatar, 36);
+      if (alive && seq == sourceAvatarSeq) sourceAvatar.value = resolved;
+    } catch (_error) {
+      // 头像加载失败时保留来源文字。
+    }
+  }
+
   async function loadDetail(): Promise<void> {
     if (id.value.length == 0) {
       loading.value = false;
@@ -318,6 +381,8 @@
     imageSrc.value = "";
     imageFailed.value = false;
     videoUrl.value = "";
+    videoPoster.value = listVideoPoster.startsWith("/api/") ? normalizeFavoriteCoverUrl(listVideoPoster, getApiBaseUrl()) : listVideoPoster;
+    if (isAuthProtectedFileUrl(videoPoster.value)) videoPoster.value = "";
     videoLoading.value = false;
     fileUrl.value = "";
     fileName.value = "";
@@ -346,6 +411,7 @@
       const source = readText(dataObj, "source");
       isNote.value = itemType.value == "text" && (source == "direct" || (source.length == 0 && passedNote));
       tags.value = readFavoriteTags(dataObj);
+      loadSourceAvatar(dataVal, isNote.value);
       const createdRaw = readText(dataObj, "created");
       if (createdRaw.length > 0) {
         createdText.value = formatFavoriteTime(createdRaw, new Date());
@@ -365,9 +431,13 @@
         }
         await prepareImage(imageUrl);
       } else if (itemType.value == "video") {
-        let videoSource = fileUrl.value;
-        if (videoSource.length == 0) {
-          videoSource = readText(dataObj, "coverUrl");
+        const videoSource = extractFavoriteVideoUrl(dataVal);
+        const detailPoster = extractFavoriteVideoCoverUrl(dataVal);
+        const poster = listVideoPoster.length > 0 ? listVideoPoster : detailPoster;
+        if (poster != videoSource) {
+          const resolved = await resolveVideoPoster(poster);
+          if (!alive) return;
+          videoPoster.value = resolved;
         }
         await prepareVideo(videoSource);
       } else if (itemType.value == "file") {
@@ -476,6 +546,7 @@
 
   onLoad((options: OnLoadOptions): void => {
     id.value = readOption(options, "id");
+    listVideoPoster = takeFavoriteDetailVideoPoster(id.value);
     passedType.value = readOption(options, "type");
     passedNote = readOption(options, "note") == "1";
     passedPlainLinkUrl = extractFavoritePlainLink(readOption(options, "plainUrl"));
@@ -550,6 +621,13 @@
     flex: 1;
     height: 1px;
     background-color: #f0f0f0;
+  }
+
+  .fd-source-avatar {
+    width: 18px;
+    height: 18px;
+    margin-left: 10px;
+    border-radius: 9px;
   }
 
   .fd-source-text {

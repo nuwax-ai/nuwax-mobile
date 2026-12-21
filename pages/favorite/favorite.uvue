@@ -155,16 +155,11 @@
                 />
                 <view v-else class="favorite__card-media-placeholder">
                   <svg-icon
-                    v-if="item.itemType == 'video' || item.noteCoverIsVideo"
-                    name="icon-VideoCamera"
-                    size="24"
-                    unit="px"
-                    color="#86909c"
-                  />
-                  <svg-icon v-else name="icon-Image" size="24" unit="px" color="#86909c" />
+                    v-if="item.itemType != 'video' && !item.noteCoverIsVideo"
+                    name="icon-Image" size="24" unit="px" color="#86909c" />
                 </view>
                 <view
-                  v-if="(item.itemType == 'video' || item.noteCoverIsVideo) && item.coverUrl.length > 0"
+                  v-if="item.itemType == 'video' || item.noteCoverIsVideo"
                   class="favorite__video-play"
                 >
                   <image
@@ -381,7 +376,15 @@
   import FileTypeIcon from "@/components/file-type-icon/file-type-icon.uvue";
   import UniModalPopup from "@/components/uni-modal-popup/uni-modal-popup.uvue";
   import FavoriteCover from "./components/favorite-cover.uvue";
-  import { apiFavoriteDelete, apiFavoriteDetail, apiFavoriteList, apiFavoriteSummary } from "@/servers/favorite";
+  import { getCachedThumbSrc } from "@/components/im-file-thumb/thumb-slot.uts";
+  import { getApiBaseUrl } from "@/constants/config";
+  import { getImSessionStamp } from "@/utils/im/imSessionScope";
+  // #ifdef APP
+  import { deleteVideoCover } from "@/uni_modules/nuwax-video-cover";
+  import { ChatVideoRangeServer } from "@/utils/im/chatVideoRange";
+  import { loadVideoCover } from "@/pages/message/components/chat-view-runtime/chat-video-cover.uts";
+  // #endif
+  import { apiFavoriteDelete, apiFavoriteDetail, apiFavoriteList, apiFavoriteSummary, getFavoriteRevision } from "@/servers/favorite";
   import { apiUserInfo } from "@/servers/account";
   import { apiImConvDetail } from "@/servers/im";
   import { getCachedContactRemarks } from "@/utils/im/contactRemarkCache.uts";
@@ -391,6 +394,8 @@
   import {
     extractFavoriteDetailFileUrl,
     extractFavoriteDetailFileName,
+    extractFavoriteVideoCoverUrl,
+    extractFavoriteVideoUrl,
     extractFavoriteDetailTitle,
     extractFavoriteEditableText,
     parseFavoriteDetailMergedRecord,
@@ -401,6 +406,7 @@
     getFavoriteSourceMeta,
     rememberFavoriteLinkUrl,
     rememberFavoriteSourceName,
+    setFavoriteDetailVideoPoster,
   } from "@/utils/favoriteSourceStore.uts";
   import { SUCCESS_CODE } from "@/constants/codes.constants";
   import { apiResCode, apiResData, apiResMessage } from "@/utils/apiResponse";
@@ -420,9 +426,12 @@
     extractFavoriteDetailLinkUrl,
     extractFavoritePlainLink,
     extractFavoriteDetailSourceRef,
+    readFavoriteSourceName,
+    normalizeFavoriteCoverUrl,
     parseFavoriteListData,
     parseFavoriteSummaryTags,
     syncFavoriteLinkText,
+    reuseFavoriteListDetails,
   } from "@/utils/favorite";
 
   const t = (key: string): string => translateFn(key, emptyI18nParams(), "");
@@ -480,6 +489,15 @@
   let componentUnmounted = false;
 
   let loadSeq = 0;
+  let requestedRevision = -1;
+  let listSession = "";
+  let videoCoverQueue = [] as FavoriteRow[];
+  let videoCoverBusy = false;
+  let videoCoverSeq = 0;
+  // #ifdef APP
+  const temporaryVideoCovers = new Set<string>();
+  const videoCoverServer = new ChatVideoRangeServer((): boolean => !componentUnmounted);
+  // #endif
   let summarySeq = 0;
   let searchTimer = 0;
 
@@ -761,73 +779,129 @@
     }
   }
 
-  /**
-   * 链接收藏的 URL 与来源会话名不在列表 DTO 中：本地元数据缺失（如另一端收藏或旧版本收藏）时，
-   * 逐条查详情补取链接地址与 sourceRef，并按会话详情解析用户名/群名写回本地缓存。
-   */
-  async function enrichMissingLinkUrls(rows: FavoriteRow[]): Promise<void> {
-    const targets = [] as FavoriteRow[];
-    for (let i = 0; i < rows.length; i++) {
-      const row = rows[i];
-      if (row.itemType == "link" && row.id.length > 0 && !row.showLinkUrl) {
-        targets.push(row);
-      }
+  /** 从收藏快照或来源会话恢复显示名称，缓存命中时列表无需再次请求。 */
+  async function restoreFavoriteSourceName(row: FavoriteRow, data: any | null, current: () => boolean): Promise<void> {
+    if (row.sourceName.length > 0 || !current()) return;
+    let name = data != null ? readFavoriteSourceName(data as UTSJSONObject) : "";
+    if (name.length == 0) {
+      const sourceRef = row.sourceRef.length > 0 && row.sourceRef != "0" ? row.sourceRef : extractFavoriteDetailSourceRef(data);
+      if (sourceRef.length > 0) name = await resolveFavoriteSourceName(sourceRef);
     }
-    if (targets.length == 0) {
-      return;
+    if (name.length == 0 || !current()) return;
+    row.sourceName = name;
+    rememberFavoriteSourceName(row.id, name);
+    const live = items.value.find((entry: FavoriteRow): boolean => entry.key == row.key);
+    if (live != null && live.sourceName.length == 0) {
+      live.sourceName = name;
+      live.metaLeftText = name;
+      items.value = items.value.slice();
     }
+  }
+
+  async function enrichFavoriteSourcesAndLinks(rows: FavoriteRow[], seq: number): Promise<void> {
+    const stamp = getImSessionStamp();
+    const current = (): boolean => !componentUnmounted && seq == loadSeq && stamp == getImSessionStamp();
     let changed = false;
-    for (let i = 0; i < targets.length; i++) {
-      if (componentUnmounted) {
-        return;
-      }
-      const row = targets[i];
+    for (let i = 0; i < rows.length; i++) {
+      if (!current()) return;
+      const row = rows[i];
+      if (row.id.length == 0) continue;
+      const enrichLink = row.itemType == "link" && !row.showLinkUrl;
+      // 缺封面的视频由取帧队列复用同一次收藏详情请求。
+      const needsSource = row.sourceName.length == 0 &&
+        (row.itemType == "link" || row.itemType == "chat_record" || (row.itemType == "video" && row.coverUrl.length > 0));
+      if (!enrichLink && !needsSource) continue;
       try {
+        if (needsSource && !enrichLink && row.sourceRef.length > 0 && row.sourceRef != "0") {
+          await restoreFavoriteSourceName(row, null, current);
+          if (!current()) return;
+          if (row.sourceName.length > 0) continue;
+        }
         const res = await apiFavoriteDetail(row.id);
-        if (componentUnmounted) {
-          return;
-        }
-        if (apiResCode(res) != SUCCESS_CODE) {
-          continue;
-        }
+        if (!current()) return;
+        if (apiResCode(res) != SUCCESS_CODE) continue;
         const data = apiResData<any>(res);
-        const originalText = extractFavoriteEditableText(data);
-        if (originalText != null && row.plainLinkUrl.length == 0) {
-          const plainUrl = extractFavoritePlainLink(originalText);
-          if (plainUrl.length > 0) {
-            row.plainLinkUrl = plainUrl;
-            changed = true;
-          }
-        }
-        const url = extractFavoriteDetailLinkUrl(data);
-        if (url.length > 0 && row.linkUrl.length == 0) {
-          row.linkUrl = url;
-          rememberFavoriteLinkUrl(row.id, url);
-          changed = true;
-        }
-        if (row.sourceName.length == 0) {
-          const sourceRef = extractFavoriteDetailSourceRef(data);
-          if (sourceRef.length > 0) {
-            const sourceName = await resolveFavoriteSourceName(sourceRef);
-            if (componentUnmounted) {
-              return;
-            }
-            if (sourceName.length > 0) {
-              row.sourceName = sourceName;
-              rememberFavoriteSourceName(row.id, sourceName);
+        if (enrichLink) {
+          const originalText = extractFavoriteEditableText(data);
+          if (originalText != null && row.plainLinkUrl.length == 0) {
+            const plainUrl = extractFavoritePlainLink(originalText);
+            if (plainUrl.length > 0) {
+              row.plainLinkUrl = plainUrl;
+              rememberFavoriteLinkUrl(row.id, plainUrl, true);
               changed = true;
             }
           }
+          const url = extractFavoriteDetailLinkUrl(data);
+          if (url.length > 0 && row.linkUrl.length == 0) {
+            row.linkUrl = url;
+            rememberFavoriteLinkUrl(row.id, url);
+            changed = true;
+          }
+          syncFavoriteLinkText(row);
+          applyFavoriteLocalMeta(row, getFavoriteSourceMeta(row.id), myDisplayName.value);
         }
-        syncFavoriteLinkText(row);
-        applyFavoriteLocalMeta(row, getFavoriteSourceMeta(row.id), myDisplayName.value);
+        if (needsSource) await restoreFavoriteSourceName(row, data, current);
       } catch (_e) {
-        // 单条详情失败不影响其他行
+        // 单条详情失败不影响其他行。
       }
     }
-    if (changed && !componentUnmounted) {
-      const list = items.value;
-      items.value = list.slice();
+    if (changed && current()) items.value = items.value.slice();
+  }
+
+  async function resolveFavoriteVideoCover(row: FavoriteRow, current: () => boolean): Promise<string> {
+    const res = await apiFavoriteDetail(row.id);
+    if (!current() || apiResCode(res) != SUCCESS_CODE) return "";
+    const data = apiResData<any>(res);
+    restoreFavoriteSourceName(row, data, current);
+    const poster = extractFavoriteVideoCoverUrl(data);
+    const video = extractFavoriteVideoUrl(data);
+    if (poster.length > 0 && poster != video) return poster;
+    // #ifdef APP
+    const url = normalizeFavoriteCoverUrl(video, getApiBaseUrl());
+    if (!/^https?:\/\//i.test(url)) return "";
+    const conversation = extractFavoriteDetailSourceRef(data);
+    const cover = await loadVideoCover(url, conversation, videoCoverServer, current,
+      temporaryVideoCovers, "", "", 0, (_loading: boolean): void => {});
+    if (cover != null && current()) return cover.path;
+    // #endif
+    return "";
+  }
+
+  async function enqueueFavoriteVideoCovers(rows: FavoriteRow[], seq: number): Promise<void> {
+    if (seq != loadSeq || componentUnmounted) return;
+    if (videoCoverSeq != seq) {
+      videoCoverQueue = [] as FavoriteRow[];
+      videoCoverSeq = seq;
+    }
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i];
+      if (row.itemType == "video" && row.id.length > 0 && row.coverUrl.length == 0) videoCoverQueue.push(row);
+    }
+    if (videoCoverBusy || videoCoverQueue.length == 0) return;
+    videoCoverBusy = true;
+    const stamp = getImSessionStamp();
+    try {
+      while (!componentUnmounted && stamp == getImSessionStamp() && videoCoverQueue.length > 0) {
+        const row = videoCoverQueue.shift();
+        if (row == null) break;
+        const jobSeq = videoCoverSeq;
+        const current = (): boolean => !componentUnmounted && jobSeq == loadSeq && stamp == getImSessionStamp();
+        if (!current()) continue;
+        try {
+          const poster = await resolveFavoriteVideoCover(row, current);
+          if (poster.length > 0 && current()) {
+            const live = items.value.find((entry: FavoriteRow): boolean => entry.key == row.key);
+            if (live != null && live.coverUrl.length == 0) {
+              live.coverUrl = poster;
+              items.value = items.value.slice();
+            }
+          }
+        } catch (_error) {
+          // 单条封面失败仍保留播放入口。
+        }
+      }
+    } finally {
+      videoCoverBusy = false;
     }
   }
 
@@ -863,11 +937,15 @@
 
   async function reloadList(clearExisting: boolean, fromRefresh: boolean = false): Promise<void> {
     const seq = ++loadSeq;
+    const stamp = getImSessionStamp();
+    const sameSession = listSession == stamp;
+    listSession = stamp;
+    requestedRevision = getFavoriteRevision();
     loading.value = true;
     loadingMore.value = false;
     loadFailed.value = false;
     loadMoreFailed.value = false;
-    if (clearExisting) {
+    if (clearExisting || !sameSession) {
       items.value = [] as FavoriteRow[];
       page.value = 1;
       hasMore.value = true;
@@ -875,21 +953,25 @@
     }
     try {
       const result = await fetchFavoriteSearchPage(1, seq);
-      if (seq != loadSeq) return;
+      if (seq != loadSeq || stamp != getImSessionStamp()) return;
       if (result == null) {
+        requestedRevision = -1;
         if (items.value.length == 0) {
           loadFailed.value = true;
         }
         return;
       }
+      reuseFavoriteListDetails(result.rows, items.value);
       const rows = applyRowsLocalMeta(result.rows);
       items.value = rows;
-      enrichMissingLinkUrls(rows);
+      enrichFavoriteSourcesAndLinks(rows, seq);
+      enqueueFavoriteVideoCovers(rows, seq);
       page.value = result.page;
       hasMore.value = result.hasMore;
       loaded.value = true;
     } catch (_e) {
-      if (seq != loadSeq) return;
+      if (seq != loadSeq || stamp != getImSessionStamp()) return;
+      requestedRevision = -1;
       if (items.value.length == 0) {
         loadFailed.value = true;
       }
@@ -921,7 +1003,8 @@
       const incomingRows = applyRowsLocalMeta(result.rows);
       const merged = appendUniqueFavoriteRows(items.value, incomingRows);
       items.value = merged;
-      enrichMissingLinkUrls(incomingRows);
+      enrichFavoriteSourcesAndLinks(incomingRows, seq);
+      enqueueFavoriteVideoCovers(incomingRows, seq);
       page.value = result.page;
       hasMore.value = result.hasMore;
     } catch (_e) {
@@ -1279,6 +1362,11 @@
       `&sourceName=${encodeURIComponent(sourceDisplay)}` +
       `&date=${encodeURIComponent(item.timeText)}`;
     const plainUrl = item.showLinkUrl ? item.linkUrl : "";
+    if (item.itemType == "video") {
+      const cover = normalizeFavoriteCoverUrl(item.coverUrl, getApiBaseUrl());
+      const renderedCover = cover.length > 0 ? getCachedThumbSrc(cover) : null;
+      setFavoriteDetailVideoPoster(item.id, renderedCover != null && renderedCover.length > 0 ? renderedCover : cover);
+    }
     uni.navigateTo({ url: url + "&plainUrl=" + encodeURIComponent(plainUrl) });
   }
 
@@ -1305,7 +1393,10 @@
       }
       item.linkUrl = url;
       const originalText = extractFavoriteEditableText(data);
-      if (originalText != null) item.plainLinkUrl = extractFavoritePlainLink(originalText);
+      if (originalText != null) {
+        item.plainLinkUrl = extractFavoritePlainLink(originalText);
+        if (item.plainLinkUrl.length > 0) rememberFavoriteLinkUrl(item.id, item.plainLinkUrl, true);
+      }
       syncFavoriteLinkText(item);
       if (item.showLinkUrl) {
         openFavoriteDetail(item);
@@ -1477,12 +1568,21 @@
     }
   });
 
+  function refreshFavoriteListIfNeeded(): void {
+    const sessionChanged = listSession != getImSessionStamp();
+    if (!sessionChanged && requestedRevision == getFavoriteRevision()) return;
+    if (sessionChanged) {
+      convTitleCache.clear();
+      myDisplayName.value = "";
+      loadMyDisplayName();
+    }
+    reloadList(!loaded.value || sessionChanged, false);
+    loadSummary();
+  }
+
   onShow((): void => {
     setCurrentPageNavigationBarTitle();
-    loadSummary();
-    loadMyDisplayName();
-    // 从消息页收藏后返回本页 / 页面再次可见时同步最新数据；已有数据时静默刷新不清空列表
-    reloadList(!loaded.value, false);
+    refreshFavoriteListIfNeeded();
     scheduleMeasureTabRow();
   });
 
@@ -1492,6 +1592,12 @@
 
   onUnmounted((): void => {
     componentUnmounted = true;
+    videoCoverQueue = [] as FavoriteRow[];
+    // #ifdef APP
+    videoCoverServer.close();
+    temporaryVideoCovers.forEach((path: string): void => { deleteVideoCover(path); });
+    temporaryVideoCovers.clear();
+    // #endif
     clearTagPanelTimer();
     clearTypeFlash();
     clearSearchTimer();

@@ -5,11 +5,66 @@
  * 消息时本端已知这些信息，按收藏 ID 落本地，列表加载时回填。
  * 若服务端后续在列表项中返回 source/sourceName 等字段，服务端字段优先。
  */
+import { getAuthSessionIdentity } from "@/utils/authSessionIdentity";
 import { getImSessionStamp } from "@/utils/im/imSessionScope";
+import { readStorageString } from "@/utils/readStorageString";
 import { FavoriteSourceMeta } from "@/utils/favoriteSourceMeta.uts";
 
 function storageKeyOf(favoriteId: string): string {
-  return `favorite_source_meta_${getImSessionStamp()}_${favoriteId}`;
+  return "favorite_source_meta_v2_" + getAuthSessionIdentity() + "_" + favoriteId;
+}
+
+let favoriteLegacyOwner = "";
+let favoriteLegacyKeys = [] as string[];
+
+function readFavoriteSourceStorage(favoriteId: string): string | null {
+  const key = storageKeyOf(favoriteId);
+  const current = readStorageString(key);
+  if (current.length > 0) return current;
+  const owner = getAuthSessionIdentity();
+  const suffix = "|" + owner + "_" + favoriteId;
+  if (owner.length == 0 || owner == "|") return null;
+  if (favoriteLegacyOwner != owner) {
+    favoriteLegacyKeys = uni.getStorageInfoSync().keys;
+    favoriteLegacyOwner = owner;
+  }
+  const keys = favoriteLegacyKeys;
+  let latestEpoch = -1;
+  let legacyKey = "";
+  const prefix = "favorite_source_meta_";
+  for (let i = 0; i < keys.length; i++) {
+    const candidate = keys[i];
+    if (!candidate.startsWith(prefix) || !candidate.endsWith(suffix)) continue;
+    const epoch = candidate.substring(prefix.length, candidate.length - suffix.length);
+    if (!/^[0-9]+$/.test(epoch)) continue;
+    const number = parseInt(epoch);
+    if (number > latestEpoch) {
+      latestEpoch = number;
+      legacyKey = candidate;
+    }
+  }
+  if (legacyKey.length == 0) return null;
+  const legacy = readStorageString(legacyKey);
+  if (legacy.length > 0) uni.setStorageSync(key, legacy);
+  return legacy;
+}
+
+let videoPosterFavoriteId = "";
+let videoPosterSession = "";
+let videoPosterUrl = "";
+
+export function setFavoriteDetailVideoPoster(id: string, poster: string): void {
+  videoPosterFavoriteId = id;
+  videoPosterSession = getImSessionStamp();
+  videoPosterUrl = poster;
+}
+
+export function takeFavoriteDetailVideoPoster(id: string): string {
+  const poster = videoPosterFavoriteId == id && videoPosterSession == getImSessionStamp() ? videoPosterUrl : "";
+  videoPosterFavoriteId = "";
+  videoPosterSession = "";
+  videoPosterUrl = "";
+  return poster;
 }
 
 function readText(obj: UTSJSONObject, key: string): string {
@@ -27,6 +82,7 @@ export function rememberFavoriteSource(favoriteId: string, meta: FavoriteSourceM
     const payload = new UTSJSONObject();
     payload["sourceName"] = meta.sourceName.trim();
     payload["sourceType"] = meta.sourceType.trim();
+    payload["senderAvatar"] = meta.senderAvatar.trim();
     payload["mergeIsGroup"] = meta.mergeIsGroup;
     payload["mergePeerName"] = meta.mergePeerName.trim();
     payload["mergeMyName"] = meta.mergeMyName.trim();
@@ -59,7 +115,7 @@ export function getFavoriteSourceMeta(favoriteId: string): FavoriteSourceMeta | 
     return null;
   }
   try {
-    const raw = uni.getStorageSync(storageKeyOf(id));
+    const raw = readFavoriteSourceStorage(id);
     if (raw == null) {
       return null;
     }
@@ -77,6 +133,7 @@ export function getFavoriteSourceMeta(favoriteId: string): FavoriteSourceMeta | 
     const meta = new FavoriteSourceMeta();
     meta.sourceName = readText(obj, "sourceName").trim();
     meta.sourceType = readText(obj, "sourceType").trim();
+    meta.senderAvatar = readText(obj, "senderAvatar").trim();
     meta.mergeIsGroup = obj["mergeIsGroup"] == true;
     meta.mergePeerName = readText(obj, "mergePeerName").trim();
     meta.mergeMyName = readText(obj, "mergeMyName").trim();
@@ -93,7 +150,7 @@ export function getFavoriteSourceMeta(favoriteId: string): FavoriteSourceMeta | 
     meta.noteCoverUrl = readText(obj, "noteCoverUrl").trim();
     meta.noteCoverSourceUrl = readText(obj, "noteCoverSourceUrl").trim();
     meta.noteCoverIsVideo = obj["noteCoverIsVideo"] == true;
-    const empty = meta.sourceName.length == 0 && meta.sourceType.length == 0 &&
+    const empty = meta.sourceName.length == 0 && meta.sourceType.length == 0 && meta.senderAvatar.length == 0 &&
       meta.mergePreview1.length == 0 && meta.mergePreview2.length == 0 &&
       meta.mergeImageUrl.length == 0 && meta.mergeFileName.length == 0 &&
       meta.mergePeerName.length == 0 && meta.mergeMyName.length == 0 && meta.mergeIsGroup != true &&
@@ -173,7 +230,7 @@ export function persistFavoriteVideoCover(favoriteId: string, sourcePath: string
 }
 
 /** 补记链接地址（详情接口回补后写入本地，避免重复请求）。 */
-export function rememberFavoriteLinkUrl(favoriteId: string, linkUrl: string): void {
+export function rememberFavoriteLinkUrl(favoriteId: string, linkUrl: string, plain: boolean = false): void {
   const id = favoriteId.trim();
   const url = linkUrl.trim();
   if (id.length == 0 || url.length == 0) {
@@ -182,6 +239,7 @@ export function rememberFavoriteLinkUrl(favoriteId: string, linkUrl: string): vo
   const existing = getFavoriteSourceMeta(id);
   const meta = existing != null ? existing : new FavoriteSourceMeta();
   meta.linkUrl = url;
+  if (plain) meta.plainLinkUrl = url;
   rememberFavoriteSource(id, meta);
 }
 

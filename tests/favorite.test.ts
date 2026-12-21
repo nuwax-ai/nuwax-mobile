@@ -2,6 +2,8 @@ import { describe, expect, it, vi } from "vitest";
 import {
   appendUniqueFavoriteRows,
   applyFavoriteLocalMeta,
+  reuseFavoriteListDetails,
+  normalizeFavoriteCoverUrl,
   buildFavoriteListBody,
   buildFavoriteTypeTabs,
   collectFavoriteItemTypes,
@@ -10,6 +12,7 @@ import {
   extractFavoriteDetailLinkUrl,
   extractFavoritePlainLink,
   extractFavoriteDetailSourceRef,
+  readFavoriteSourceName,
   formatFavoriteTime,
   isPureLinkFavorite,
   syncFavoriteLinkText,
@@ -27,10 +30,15 @@ import {
   apiFavoriteUpdateNote,
 } from "@/servers/favorite.uts";
 import { FavoriteSourceMeta } from "@/utils/favoriteSourceMeta.uts";
+import { getFavoriteSourceMeta } from "@/utils/favoriteSourceStore.uts";
+import { getFavoriteRevision } from "@/servers/favorite.uts";
 import {
   extractFavoriteDetailBodyText,
+  extractFavoriteDetailSenderAvatar,
   extractFavoriteEditableText,
   extractFavoriteDetailFileUrl,
+  extractFavoriteVideoCoverUrl,
+  extractFavoriteVideoUrl,
   extractFavoriteDetailFileName,
   parseFavoriteDetailMergedRecord,
 } from "@/utils/favoriteDetail.uts";
@@ -43,6 +51,9 @@ import {
   splitFavoriteNoteEditor,
   toggleNoteListPrefix,
 } from "@/utils/favoriteNote.uts";
+
+vi.mock("@/utils/authSessionIdentity", () => ({ getAuthSessionIdentity: () => "favorite-test-account" }));
+vi.mock("@/utils/im/imSessionScope", () => ({ getImSessionStamp: () => "0|favorite-test-account" }));
 
 const requestMock = vi.hoisted(() => vi.fn());
 vi.mock("@/servers/useRequest", () => ({ default: requestMock }));
@@ -473,6 +484,8 @@ describe("收藏列表", () => {
     expect(extractFavoriteDetailSourceRef({ sourceRef: "225429701454200828" })).toBe("225429701454200828");
     expect(extractFavoriteDetailSourceRef({ content: { convId: "123" } })).toBe("123");
     expect(extractFavoriteDetailSourceRef({ sourceRef: "0" })).toBe("");
+    expect(readFavoriteSourceName({ itemType: "video", conversationName: "产品群" })).toBe("产品群");
+    expect(readFavoriteSourceName({ itemType: "video", title: "视频" })).toBe("");
   });
 
   it("收藏详情解析合并转发：兼容 merge 快照与 ChatItem 结构，媒体按类型归类", () => {
@@ -482,7 +495,7 @@ describe("收藏列表", () => {
       content: {
         title: "研发群聊天记录",
         items: [
-          { senderName: "张三", sendTime: 1700000000000, msgType: "text", text: "第一行" },
+          { senderName: "张三", sender: { avatarUrl: "/api/user/avatar/1/a" }, sendTime: 1700000000000, msgType: "text", text: "第一行" },
           {
             senderName: "李四",
             time: "2026-12-20T10:00:00",
@@ -505,11 +518,75 @@ describe("收藏列表", () => {
     expect(record.convId).toBe("225429701454200828");
     expect(record.items).toHaveLength(4);
     expect(record.items[0].text).toBe("第一行");
+    expect(record.items[0].senderAvatar).toBe("/api/user/avatar/1/a");
+    expect(extractFavoriteDetailSenderAvatar({ content: { senderAvatarUrl: "/api/user/avatar/2/b" } })).toBe("/api/user/avatar/2/b");
     expect(record.items[1].sendTime).toBeGreaterThan(0);
     expect(record.items[1].images[0].url).toBe("/api/f/a.jpg");
     expect(record.items[2].files[0].fileName).toBe("需求.pdf");
     expect(record.items[2].files[0].size).toBe(1024);
     expect(record.items[3].videos[0].fileName).toBe("v.mp4");
+  });
+
+  it("restores an original URL saved before the session counter restarted", () => {
+    const values = new Map<string, string>([
+      ["favorite_source_meta_3|favorite-test-account_42", '{"plainLinkUrl":"https://baidu.com"}'],
+      ["favorite_source_meta_5|other-account_42", '{"plainLinkUrl":"https://example.com"}'],
+    ]);
+    const originalUni = globalThis.uni;
+    vi.stubGlobal("uni", {
+      ...originalUni,
+      getStorageInfoSync: () => ({ keys: [...values.keys()] }),
+      getStorageSync: (key: string) => values.get(key) ?? "",
+      setStorageSync: (key: string, value: string) => { values.set(key, value); },
+    });
+    try {
+      expect(getFavoriteSourceMeta("42")?.plainLinkUrl).toBe("https://baidu.com");
+      values.delete("favorite_source_meta_3|favorite-test-account_42");
+      expect(getFavoriteSourceMeta("42")?.plainLinkUrl).toBe("https://baidu.com");
+    } finally {
+      vi.stubGlobal("uni", originalUni);
+    }
+  });
+
+  it("marks the list stale only after a successful favorite write", async () => {
+    const before = getFavoriteRevision();
+    requestMock.mockResolvedValueOnce({ code: "0000", data: false });
+    await apiFavoriteDeleteTag("work");
+    expect(getFavoriteRevision()).toBe(before);
+    requestMock.mockResolvedValueOnce({ code: "0000", data: true });
+    await apiFavoriteDeleteTag("work");
+    expect(getFavoriteRevision()).toBe(before + 1);
+  });
+
+  it("收藏列表刷新沿用已解析的封面和纯链接，更新标题与标签", () => {
+    const previous = parseFavoriteListData({ items: [
+      { id: "42", itemType: "video", sourceName: "产品群", coverUrl: "/cache/cover.jpg" },
+      { id: "43", itemType: "link", title: "原网页标题" },
+    ] }, now).rows;
+    previous[1].plainLinkUrl = "https://baidu.com";
+    const refreshed = parseFavoriteListData({ items: [
+      { id: "42", itemType: "video", title: "新标题", tags: ["工作"] },
+      { id: "43", itemType: "link", title: "网页标题", summary: "网页描述" },
+    ] }, now).rows;
+    reuseFavoriteListDetails(refreshed, previous);
+    expect(refreshed[0].coverUrl).toBe("/cache/cover.jpg");
+    expect(normalizeFavoriteCoverUrl("/data/user/0/app/cache/poster.jpg", "https://api.example")).toBe("/data/user/0/app/cache/poster.jpg");
+    expect(normalizeFavoriteCoverUrl("/api/f/poster.jpg", "https://api.example")).toBe("https://api.example/api/f/poster.jpg");
+    expect(refreshed[0].sourceName).toBe("产品群");
+    expect(refreshed[0].title).toBe("新标题");
+    expect(refreshed[0].tags).toEqual(["工作"]);
+    expect(refreshed[1].showLinkUrl).toBe(true);
+    expect(refreshed[1].linkUrl).toBe("https://baidu.com");
+  });
+
+  it("视频收藏可通过详情恢复服务端封面或用于取帧的视频地址", () => {
+    const withPoster = { fileUrl: "/api/f/video.mp4", content: { posterUrl: "/api/f/poster.jpg" } };
+    expect(extractFavoriteVideoCoverUrl(withPoster)).toBe("/api/f/poster.jpg");
+    expect(extractFavoriteVideoUrl(withPoster)).toBe("/api/f/video.mp4");
+    const withoutPoster = { content: JSON.stringify({ fileKey: "videos/original.mp4" }) };
+    expect(extractFavoriteVideoCoverUrl(withoutPoster)).toBe("");
+    expect(extractFavoriteVideoUrl(withoutPoster)).toBe("/api/f/videos/original.mp4");
+    expect(extractFavoriteVideoUrl({ coverUrl: "/api/f/poster.jpg" })).toBe("");
   });
 
   it("收藏详情提取文件地址/名称与正文（含 content 兜底）", () => {

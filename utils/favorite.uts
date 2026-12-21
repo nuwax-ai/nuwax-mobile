@@ -451,6 +451,280 @@ function stripFavoritePreviewAttachments(text: string): string {
   return kept.join("\n");
 }
 
+class FavoriteInlineLink {
+  label: string = "";
+  end: number = 0;
+}
+
+function isFavoriteWordCharAt(line: string, index: number): boolean {
+  if (index < 0 || index >= line.length) return false;
+  const ch = line.charAt(index);
+  return (ch >= "0" && ch <= "9") || (ch >= "A" && ch <= "Z") || (ch >= "a" && ch <= "z") || ch == "_";
+}
+
+function isFavoriteInlineHtmlTag(inner: string): boolean {
+  let tag = inner.trim().toLowerCase();
+  if (tag.startsWith("/")) tag = tag.substring(1);
+  const space = tag.indexOf(" ");
+  if (space >= 0) tag = tag.substring(0, space);
+  if (tag.endsWith("/")) tag = tag.substring(0, tag.length - 1);
+  return tag == "u" || tag == "b" || tag == "strong" || tag == "i" || tag == "em" ||
+    tag == "s" || tag == "del" || tag == "strike" || tag == "code" || tag == "span" ||
+    tag == "br" || tag == "p" || tag == "div" || tag == "sup" || tag == "sub" ||
+    tag == "a" || tag == "mark";
+}
+
+function parseFavoriteInlineLink(line: string, openBracket: number): FavoriteInlineLink | null {
+  const closeBracket = line.indexOf("]", openBracket + 1);
+  if (closeBracket < 0) return null;
+  if (closeBracket + 1 >= line.length || line.charAt(closeBracket + 1) != "(") return null;
+  let depth = 1;
+  let i = closeBracket + 2;
+  while (i < line.length) {
+    const c = line.charAt(i);
+    if (c == "(") {
+      depth++;
+    } else if (c == ")") {
+      depth--;
+      if (depth == 0) break;
+    }
+    i++;
+  }
+  if (depth != 0 || i >= line.length) return null;
+  const result = new FavoriteInlineLink();
+  const label = line.substring(openBracket + 1, closeBracket).trim();
+  const url = line.substring(closeBracket + 2, i).trim();
+  result.label = label.length > 0 ? label : url;
+  result.end = i + 1;
+  return result;
+}
+
+/** 去掉单行里的行内 Markdown 标记：**、*、~~、`、链接语法、HTML 标签等。 */
+function stripFavoriteMarkdownInline(line: string): string {
+  let out = "";
+  let i = 0;
+  const n = line.length;
+  while (i < n) {
+    const ch = line.charAt(i);
+    if (ch == "\\" && i + 1 < n) {
+      out += line.charAt(i + 1);
+      i += 2;
+      continue;
+    }
+    if (ch == "<") {
+      const close = line.indexOf(">", i + 1);
+      if (close > i && isFavoriteInlineHtmlTag(line.substring(i + 1, close))) {
+        i = close + 1;
+        continue;
+      }
+    }
+    if (ch == "!" && i + 1 < n && line.charAt(i + 1) == "[") {
+      const parsed = parseFavoriteInlineLink(line, i + 1);
+      if (parsed != null) {
+        i = parsed.end;
+        continue;
+      }
+    }
+    if (ch == "[") {
+      const parsed = parseFavoriteInlineLink(line, i);
+      if (parsed != null) {
+        out += stripFavoriteMarkdownInline(parsed.label);
+        i = parsed.end;
+        continue;
+      }
+    }
+    if (ch == "*" || ch == "~" || ch == "`" || ch == "_") {
+      let run = 1;
+      while (i + run < n && line.charAt(i + run) == ch) {
+        run++;
+      }
+      let delimiter = "";
+      if (ch == "_") {
+        if (run >= 2) {
+          delimiter = "__";
+        } else if (!(isFavoriteWordCharAt(line, i - 1) && isFavoriteWordCharAt(line, i + 1))) {
+          delimiter = "_";
+        }
+      } else if (ch == "~") {
+        if (run >= 2) delimiter = "~~";
+      } else if (ch == "`") {
+        delimiter = run >= 2 ? "``" : "`";
+      } else {
+        if (run >= 3) delimiter = "***";
+        else if (run >= 2) delimiter = "**";
+        else delimiter = "*";
+      }
+      if (delimiter.length > 0) {
+        const close = line.indexOf(delimiter, i + delimiter.length);
+        if (close >= i + delimiter.length) {
+          out += stripFavoriteMarkdownInline(line.substring(i + delimiter.length, close));
+          i = close + delimiter.length;
+          continue;
+        }
+      }
+      out += line.substring(i, i + run);
+      i += run;
+      continue;
+    }
+    out += ch;
+    i++;
+  }
+  return out;
+}
+
+/** 去掉行首/行尾残留的未闭合 Markdown 标记（如摘要被截断后只剩开头的 **）。 */
+function trimFavoriteDanglingMarkers(text: string): string {
+  let start: number = 0;
+  let end: number = text.length;
+  while (start < end) {
+    const ch = text.charAt(start);
+    if (ch == "*" || ch == "`") {
+      start = start + 1;
+      continue;
+    }
+    if ((ch == "_" || ch == "~") && start + 1 < end && text.charAt(start + 1) == ch) {
+      start = start + 2;
+      continue;
+    }
+    break;
+  }
+  while (end > start) {
+    const ch = text.charAt(end - 1);
+    if (ch == "*" || ch == "`") {
+      end = end - 1;
+      continue;
+    }
+    if ((ch == "_" || ch == "~") && end - 2 >= start && text.charAt(end - 2) == ch) {
+      end = end - 2;
+      continue;
+    }
+    break;
+  }
+  return text.substring(start, end).trim();
+}
+
+function isFavoriteMarkdownRule(trimmed: string): boolean {
+  let marks = 0;
+  let marker = "";
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch = trimmed.charAt(i);
+    if (ch == " " || ch == "\t") continue;
+    if (ch != "-" && ch != "*" && ch != "_") return false;
+    if (marker.length == 0) marker = ch;
+    else if (marker != ch) return false;
+    marks++;
+  }
+  return marks >= 3;
+}
+
+function isFavoriteTableDivider(trimmed: string): boolean {
+  if (!trimmed.startsWith("|")) return false;
+  let dashes = 0;
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch = trimmed.charAt(i);
+    if (ch == "-") {
+      dashes++;
+    } else if (ch != "|" && ch != ":" && ch != " " && ch != "\t") {
+      return false;
+    }
+  }
+  return dashes > 0;
+}
+
+/** 去掉行首块级 Markdown 前缀：引用、标题、有序/无序列表、任务列表。 */
+function stripFavoriteBlockPrefix(line: string): string {
+  let pos = 0;
+  let guard = 0;
+  while (pos < line.length && guard < 8) {
+    guard++;
+    let i = pos;
+    while (i < line.length && (line.charAt(i) == " " || line.charAt(i) == "\t")) {
+      i++;
+    }
+    if (i >= line.length) return "";
+    const ch = line.charAt(i);
+    if (ch == ">") {
+      pos = i + 1;
+      if (pos < line.length && line.charAt(pos) == " ") pos++;
+      continue;
+    }
+    if (ch == "#") {
+      let j = i;
+      while (j < line.length && line.charAt(j) == "#") {
+        j++;
+      }
+      if (j - i <= 6 && j < line.length && (line.charAt(j) == " " || line.charAt(j) == "\t")) {
+        pos = j + 1;
+        continue;
+      }
+      return line.substring(i);
+    }
+    if ((ch == "-" || ch == "+" || ch == "*") && i + 1 < line.length &&
+      (line.charAt(i + 1) == " " || line.charAt(i + 1) == "\t")) {
+      pos = i + 2;
+      continue;
+    }
+    if (ch >= "0" && ch <= "9") {
+      let j = i;
+      while (j < line.length && line.charAt(j) >= "0" && line.charAt(j) <= "9") {
+        j++;
+      }
+      if (j - i <= 9 && j + 1 < line.length && (line.charAt(j) == "." || line.charAt(j) == ")") &&
+        (line.charAt(j + 1) == " " || line.charAt(j + 1) == "\t")) {
+        pos = j + 2;
+        continue;
+      }
+      return line.substring(i);
+    }
+    if (ch == "[" && i + 3 < line.length && line.charAt(i + 2) == "]" &&
+      line.charAt(i + 1) != "]" && (line.charAt(i + 3) == " " || line.charAt(i + 3) == "\t")) {
+      const mark = line.charAt(i + 1).toLowerCase();
+      if (mark == " " || mark == "x") {
+        pos = i + 4;
+        continue;
+      }
+    }
+    return line.substring(i);
+  }
+  return line.substring(pos);
+}
+
+/**
+ * 收藏列表卡片展示用纯文本：去掉 Markdown 语法符号（标题 #、列表 - / 1.、引用 >、
+ * 粗斜体 ** * ~~、行内代码 `、链接 [文案](url)、HTML 标签、代码围栏与表格竖线等），
+ * 只保留用户可读文案。原始 Markdown 正文不受影响。
+ */
+export function favoriteCardPlainText(text: string): string {
+  if (text.length == 0) return "";
+  const lines = text.split("\n");
+  const kept = [] as string[];
+  let inFence = false;
+  for (let li = 0; li < lines.length; li++) {
+    const trimmed = lines[li].trim();
+    if (trimmed.startsWith("```") || trimmed.startsWith("~~~")) {
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence) {
+      if (trimmed.length > 0) kept.push(trimmed);
+      continue;
+    }
+    if (trimmed.length == 0) continue;
+    if (isFavoriteMarkdownRule(trimmed)) continue;
+    if (isFavoriteTableDivider(trimmed)) continue;
+    let line = stripFavoriteBlockPrefix(trimmed);
+    if (line.length == 0) continue;
+    if (line.startsWith("|")) {
+      let row = line.startsWith("|") ? line.substring(1) : line;
+      if (row.endsWith("|")) row = row.substring(0, row.length - 1);
+      line = row.replaceAll("|", " ").trim();
+    }
+    const plain = trimFavoriteDanglingMarkers(stripFavoriteMarkdownInline(line).trim());
+    if (plain.length > 0) kept.push(plain);
+  }
+  return kept.join("\n");
+}
+
 /** 收集笔记 Markdown 里资源附件（图片/视频/音频/上传文件）的展示标签。 */
 function favoriteNoteAttachmentLabels(markdown: string): string[] {
   const labels = [] as string[];
@@ -646,16 +920,22 @@ export function applyFavoriteLocalMeta(
       row.coverUrl = noteCover;
     }
     const noteLabels = favoriteNoteAttachmentLabels(`${row.title}\n${row.summary}`);
-    const displayTitle = stripFavoriteNoteAttachmentTitle(stripFavoritePreviewAttachments(row.title).trim(), noteLabels);
-    const displaySummary = stripFavoriteNoteAttachmentTitle(stripFavoritePreviewAttachments(row.summary).trim(), noteLabels);
+    const displayTitle = favoriteCardPlainText(stripFavoriteNoteAttachmentTitle(stripFavoritePreviewAttachments(row.title).trim(), noteLabels)).trim();
+    const displaySummary = favoriteCardPlainText(stripFavoriteNoteAttachmentTitle(stripFavoritePreviewAttachments(row.summary).trim(), noteLabels)).trim();
     row.primaryText = displayTitle.length > 0 ? displayTitle : displaySummary;
     row.secondaryText = displayTitle.length > 0 && displaySummary != displayTitle ? displaySummary : "";
     row.metaIcon = "note";
     row.metaLeftText = myDisplayName.length > 0 ? myDisplayName : row.typeLabel;
     return;
   }
-  row.primaryText = stripFavoritePreviewAttachments(row.primaryText).trim();
-  row.secondaryText = stripFavoritePreviewAttachments(row.secondaryText).trim();
+  row.primaryText = favoriteCardPlainText(stripFavoritePreviewAttachments(row.primaryText)).trim();
+  row.secondaryText = favoriteCardPlainText(stripFavoritePreviewAttachments(row.secondaryText)).trim();
+  const plainPreviews = [] as string[];
+  for (let i = 0; i < row.previewLines.length; i++) {
+    const line = favoriteCardPlainText(row.previewLines[i]).trim();
+    if (line.length > 0) plainPreviews.push(line);
+  }
+  row.previewLines = plainPreviews;
   row.metaIcon = "";
   if (row.sourceName.length > 0) {
     row.metaLeftText = row.sourceName;

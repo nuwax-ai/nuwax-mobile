@@ -744,9 +744,48 @@ describe("收藏列表", () => {
       { id: "66", itemType: "video", title: "片段", summary: "![video](/api/f/clip) 视频说明" },
       { id: "67", itemType: "chat_record", title: "聊天记录", summary: "![image](/api/f/cover)\n第一条\n第二条" },
     ] }, new Date()).rows;
-    expect(rows[0]).toMatchObject({ primaryText: "记录", secondaryText: "说明  正文\n[参考](https://example.com/docs)", coverUrl: "/api/f/cover(1)", summary: note });
+    expect(rows[0]).toMatchObject({ primaryText: "记录", secondaryText: "说明  正文\n参考", coverUrl: "/api/f/cover(1)", summary: note });
     expect(rows[1].primaryText).toBe("视频说明");
     expect(rows[2].previewLines).toEqual(["第一条", "第二条"]);
+  });
+
+  it("收藏卡片去掉 Markdown 语法符号，原始正文保留", () => {
+    const note = [
+      "# 标题 **重点**",
+      "> 引用 `code` 与 [链接](https://example.com/a(1))",
+      "- 第一项 ~~删除~~ *斜体*",
+      "2. __加粗__ 与 <u>下划线</u>",
+      "| 列一 | 列二 |",
+      "| --- | --- |",
+      "| a | b |",
+      "```",
+      "**代码块原样**",
+      "```",
+    ].join("\n");
+    const rows = parseFavoriteListData({ items: [
+      { id: "90", itemType: "markdown", title: "**粗标题** #tag", summary: note },
+      { id: "91", itemType: "text", title: "文本", summary: "**加粗** 和 *斜体*，普通 2*3 保留" },
+    ] }, new Date()).rows;
+    expect(rows[0].primaryText).toBe("粗标题 #tag");
+    expect(rows[0].secondaryText).toBe([
+      "标题 重点",
+      "引用 code 与 链接",
+      "第一项 删除 斜体",
+      "加粗 与 下划线",
+      "列一   列二",
+      "a   b",
+      "**代码块原样**",
+    ].join("\n"));
+    expect(rows[0].summary).toBe(note);
+    expect(rows[1].primaryText).toBe("文本");
+    expect(rows[1].secondaryText).toBe("加粗 和 斜体，普通 2*3 保留");
+
+    const truncated = parseFavoriteListData({ items: [
+      { id: "92", itemType: "markdown", title: "**截断标题", summary: "**截断摘要\n正文**" },
+      { id: "93", itemType: "link", title: "链接", summary: "带薪年假美滋滋~" },
+    ] }, new Date()).rows;
+    expect(truncated[0]).toMatchObject({ primaryText: "截断标题", secondaryText: "截断摘要\n正文" });
+    expect(truncated[1].secondaryText).toBe("带薪年假美滋滋~");
   });
 
   it("笔记工具栏：列表前缀切换与保存时按行包装样式", () => {

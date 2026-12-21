@@ -364,7 +364,9 @@ describe.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("video cache on %s", (p
     s.media.videoStartId.value = s.row.msgId;
     const error = platform === "APP-HARMONY" ? "331350546 VID_DEC_ERR-video/hevc-unsupport interface" :
       platform === "APP-IOS" ? "AVFoundationErrorDomain Code=-11833" : "ERROR_CODE_DECODING_FORMAT_UNSUPPORTED";
-    const detail = { errCode: 300001, errMsg: "player failed ?ak=secret", cause: { message: error } };
+    const detail = platform === "APP-ANDROID"
+      ? { errCode: 300001, errMsg: `${error} ?ak=secret` }
+      : { errCode: 300001, errMsg: "player failed ?ak=secret", cause: { message: error } };
     s.media.handleVideoError(s.row.msgId, { detail });
     s.media.handleVideoError(s.row.msgId, { detail });
     s.media.handleVideoPlaying(s.row.msgId);

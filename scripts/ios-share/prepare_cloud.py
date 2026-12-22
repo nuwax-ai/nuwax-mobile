@@ -33,6 +33,7 @@ EXTENSION_CONFIG = ROOT / 'nativeResources/ios/ios-extension.json'
 PROFILE_DIR = ROOT / 'nativeResources/ios'
 DEV_PROFILE = 'NuwaxShareDevelopment.mobileprovision'
 DIST_PROFILE = 'NuwaxShareDistribution.mobileprovision'
+CLOUD_PROFILE = 'NuwaxShare.mobileprovision'
 BUILD_DIR = ROOT / 'out/ios-share-build'
 SIGNING_HOME = Path(os.environ.get('NUWAX_SIGNING_HOME') or (ROOT / 'local-signing' if (ROOT / 'local-signing').is_dir() else ROOT / '.local-signing' if (ROOT / '.local-signing').is_dir() else Path.home() / 'workspace/nuwax-signing'))
 
@@ -346,10 +347,11 @@ def stage(appex, profile_path, mode):
     profile = validate_profile(profile_path, mode)
     validate_appex(appex, profile)
 
-    destination_profile = PROFILE_DIR / profile_path.name
+    destination_profile = PROFILE_DIR / CLOUD_PROFILE
     destination_profile.parent.mkdir(parents=True, exist_ok=True)
     if profile_path != destination_profile.resolve():
         shutil.copyfile(profile_path, destination_profile)
+    os.chmod(destination_profile, 0o600)
 
     plugin_plugins = PLUGIN / 'Plugins'
     plugin_plugins.mkdir(parents=True, exist_ok=True)
@@ -364,7 +366,7 @@ def stage(appex, profile_path, mode):
     config = json.loads(EXTENSION_CONFIG.read_text()) if EXTENSION_CONFIG.exists() else {}
     config[APPEX_NAME] = {
         'identifier': BUNDLE_ID,
-        'profile': destination_profile.name,
+        'profile': CLOUD_PROFILE,
         'entitlements': {'com.apple.security.application-groups': [GROUP]},
     }
     EXTENSION_CONFIG.write_text(json.dumps(config, ensure_ascii=False, indent=2) + '\n')
@@ -376,10 +378,12 @@ def stage(appex, profile_path, mode):
 
 def clean():
     appex = PLUGIN / 'Plugins' / APPEX_NAME
+    profile = PROFILE_DIR / CLOUD_PROFILE
     removed = []
-    if appex.exists():
-        shutil.rmtree(appex)
-        removed.append(str(appex.relative_to(ROOT)))
+    for item in (appex, profile):
+        if item.exists():
+            shutil.rmtree(item) if item.is_dir() else item.unlink()
+            removed.append(str(item.relative_to(ROOT)))
     plugins_dir = PLUGIN / 'Plugins'
     if plugins_dir.is_dir() and not any(plugins_dir.iterdir()):
         plugins_dir.rmdir()
@@ -390,7 +394,7 @@ def clean():
         print('已清理分享扩展材料：' + '、'.join(removed))
     else:
         print('没有需要清理的分享扩展材料')
-    print('ios-extension.json 节点保留，下次执行开发 / 正式命令会自动切换 profile。')
+    print('ios-extension.json 节点保留，下次执行开发 / 正式命令会重新准备固定名称的描述文件。')
 
 
 def main():

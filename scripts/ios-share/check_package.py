@@ -15,8 +15,7 @@ APPEX_NAME = 'NuwaxShare.appex'
 BUNDLE_ID = 'com.nuwax.app.share'
 GROUP = 'group.com.nuwax.app'
 EXTENSION_CONFIG = ROOT / 'nativeResources/ios/ios-extension.json'
-DEV_PROFILE = 'NuwaxShareDevelopment.mobileprovision'
-DIST_PROFILE = 'NuwaxShareDistribution.mobileprovision'
+CLOUD_PROFILE = 'NuwaxShare.mobileprovision'
 
 
 def decode_profile(raw):
@@ -78,9 +77,8 @@ def audit_staged(mode):
         errors.append('nativeResources/ios/ios-extension.json 缺少分享扩展节点')
     else:
         profile_name = node.get('profile', '')
-        expected = DEV_PROFILE if mode == 'development' else DIST_PROFILE
-        if profile_name != expected:
-            errors.append(f'ios-extension.json profile={profile_name}，当前模式 {mode} 预期 {expected}')
+        if profile_name != CLOUD_PROFILE:
+            errors.append(f'ios-extension.json profile={profile_name}，预期固定文件 {CLOUD_PROFILE}')
         profile_path = ROOT / 'nativeResources/ios' / profile_name
         if not profile_path.is_file():
             errors.append('缺少描述文件：' + str(profile_path))

@@ -51,7 +51,7 @@ class SelectedCloudModeTests(unittest.TestCase):
             settings.write_text(json.dumps({'appPack': {'IOS_PROFILE': str(profile), 'IOS_CERTFILE': 'app.p12'}}))
             (root / 'nativeResources/ios').mkdir(parents=True)
             (root / 'nativeResources/ios/ios-extension.json').write_text(json.dumps({
-                'NuwaxShare.appex': {'identifier': 'com.nuwax.app.share', 'profile': 'NuwaxShareDevelopment.mobileprovision'},
+                'NuwaxShare.appex': {'identifier': 'com.nuwax.app.share', 'profile': 'NuwaxShare.mobileprovision'},
             }))
             share_info = root / 'uni_modules/nuwax-share-target/utssdk/app-ios/Plugins/NuwaxShare.appex/Info.plist'
             share_info.parent.mkdir(parents=True)
@@ -63,7 +63,7 @@ class SelectedCloudModeTests(unittest.TestCase):
             entries = {'host.mobileprovision': make('', [b'cert'], ['a', 'b']),
                        'NuwaxVoiceNoteWidget.mobileprovision': make('.voicenote', [b'cert'], ['a', 'b']),
                        'MeetingBroadcast.mobileprovision': make('.broadcast', [b'cert'], ['a', 'b']),
-                       'NuwaxShareDevelopment.mobileprovision': make('.share', [b'cert'], ['a', 'b'])}
+                       'NuwaxShare.mobileprovision': make('.share', [b'cert'], ['a', 'b'])}
             def decode(command, **kwargs):
                 return SimpleNamespace(stdout=plistlib.dumps(entries[Path(command[-1]).name]))
             with patch.object(module.subprocess, 'run', side_effect=decode):
@@ -76,12 +76,12 @@ class SelectedCloudModeTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, '未覆盖'):
                     module.selected_mode(root, user_data, True)
                 entries['MeetingBroadcast.mobileprovision']['ProvisionedDevices'] = ['a', 'b']
-                entries['NuwaxShareDevelopment.mobileprovision']['DeveloperCertificates'] = [b'other']
-                with self.assertRaisesRegex(ValueError, 'NuwaxShareDevelopment.mobileprovision 与主 App 描述文件没有共同证书'):
+                entries['NuwaxShare.mobileprovision']['DeveloperCertificates'] = [b'other']
+                with self.assertRaisesRegex(ValueError, 'NuwaxShare.mobileprovision 与主 App 描述文件没有共同证书'):
                     module.selected_mode(root, user_data, True)
-                entries['NuwaxShareDevelopment.mobileprovision']['DeveloperCertificates'] = [b'cert']
+                entries['NuwaxShare.mobileprovision']['DeveloperCertificates'] = [b'cert']
                 (root / 'nativeResources/ios/ios-extension.json').write_text(json.dumps({
-                    'NuwaxShare.appex': {'identifier': 'com.nuwax.app.share', 'profile': 'NuwaxShareDistribution.mobileprovision'},
+                    'NuwaxShare.appex': {'identifier': 'com.nuwax.app.share', 'profile': 'NuwaxShareDevelopment.mobileprovision'},
                 }))
                 with self.assertRaisesRegex(ValueError, '配置与当前主 App 签名模式不匹配'):
                     module.selected_mode(root, user_data, True)
@@ -98,7 +98,7 @@ class SelectedCloudModeTests(unittest.TestCase):
             settings.write_text(json.dumps({'appPack': {'IOS_PROFILE': str(profile), 'IOS_CERTFILE': 'app.p12'}}))
             (root / 'nativeResources/ios').mkdir(parents=True)
             (root / 'nativeResources/ios/ios-extension.json').write_text(json.dumps({
-                'NuwaxShare.appex': {'identifier': 'com.nuwax.app.share', 'profile': 'NuwaxShareDistribution.mobileprovision'},
+                'NuwaxShare.appex': {'identifier': 'com.nuwax.app.share', 'profile': 'NuwaxShare.mobileprovision'},
             }))
             share_info = root / 'uni_modules/nuwax-share-target/utssdk/app-ios/Plugins/NuwaxShare.appex/Info.plist'
             share_info.parent.mkdir(parents=True)
@@ -110,7 +110,7 @@ class SelectedCloudModeTests(unittest.TestCase):
             entries = {'host.mobileprovision': make(''),
                        'NuwaxVoiceNoteWidget.mobileprovision': make('.voicenote'),
                        'MeetingBroadcast.mobileprovision': make('.broadcast'),
-                       'NuwaxShareDistribution.mobileprovision': make('.share')}
+                       'NuwaxShare.mobileprovision': make('.share')}
             def decode(command, **kwargs):
                 return SimpleNamespace(stdout=plistlib.dumps(entries[Path(command[-1]).name]))
             with patch.object(module.subprocess, 'run', side_effect=decode):

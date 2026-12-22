@@ -34,7 +34,7 @@ def selected_mode(root, user_data, verify=False):
     else:
         raise ValueError('不支持此主 App 描述文件类型；请选择开发或 App Store 发行描述文件')
     if verify:
-        share_profile = 'NuwaxShareDistribution.mobileprovision' if mode == 'release' else 'NuwaxShareDevelopment.mobileprovision'
+        share_profile = 'NuwaxShare.mobileprovision'
         for name, bundle in [('NuwaxVoiceNoteWidget.mobileprovision', 'voicenote'),
                              ('MeetingBroadcast.mobileprovision', 'broadcast'),
                              (share_profile, 'share')]:

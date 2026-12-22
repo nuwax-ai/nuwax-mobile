@@ -7,6 +7,9 @@ import { ImForwardItem, ImForwardSession, isValidImForwardTargets } from "@/util
 import { parseImLocationCard } from "@/utils/im/imLocationCard";
 import { parseImTaskLinks } from "@/utils/im/imTaskCard";
 import { buildForwardSnapshot } from "@/pages/message/components/chat-view-model/forward-snapshot.uts";
+import { buildFavoriteForwardItems } from "@/utils/favoriteForward.uts";
+import { FavoriteRow } from "@/utils/favorite.uts";
+import { locationEnvelope } from "@/utils/im/imLocationPicker.uts";
 
 vi.mock("@/utils/im/imSessionScope", () => ({ getImSessionStamp: () => "s" }));
 vi.mock("@/utils/system", () => ({ navigateToPageOnce: vi.fn() }));
@@ -47,7 +50,7 @@ it("位置长按转发保留源消息身份，坐标异常、撤回和未确认�
   expect(open).toHaveBeenCalledOnce();
 });
 
-function submitLocation(session: ImForwardSession, failures: unknown[] = []) {
+function submitLocation(session: ImForwardSession, failures: unknown[] = [], extra: Record<string, unknown> = {}) {
   const page = readFileSync("subpackages/pages/im-forward/im-forward.uvue", "utf8");
   const body = page.slice(page.indexOf("  async function handleSubmit()"), page.indexOf("\n  onLoad("));
   const forward = vi.fn(async () => ({ code: "0000", data: { failures } }));
@@ -64,6 +67,7 @@ function submitLocation(session: ImForwardSession, failures: unknown[] = []) {
     readString: (obj: any, key: string) => String(obj[key] ?? ""),
     notifyConversationListRefresh: notify, uni: { showToast: toast }, t: (key: string) => key,
     setTimeout, handleBack: vi.fn(),
+    ...extra,
   };
   const code = transformSync(body, { loader: "ts" }).code;
   const submit = new Function(...Object.keys(state), code + ";return handleSubmit;")(...Object.values(state));
@@ -90,6 +94,40 @@ it("位置转发页对群和用户派发原消息，接收消息仍可解码为�
     expect(received.locationValid).toBe(true);
     expect(received.location).toEqual(row.location);
   }
+});
+
+it("收藏位置转发给群和用户时发送真实 location 消息，接收端可渲染位置卡片", async () => {
+  vi.useFakeTimers();
+  const row = Object.assign(new FavoriteRow(), { id: "148", itemType: "location", title: "体育馆" });
+  const session = new ImForwardSession();
+  session.mode = "favorite";
+  session.favorites = buildFavoriteForwardItems(row, { itemType: "location", source: "im", content: {
+    lat: 30.5, lng: 104.1, coordType: "gcj02", name: "体育馆", address: "示例路",
+  } });
+  const request = vi.fn(async () => ({ code: "0000" }));
+  const sendImPlace = loadUtsClass("servers/imLocation.uts", "sendImPlace", {
+    request, locationEnvelope, getImDeviceId: () => "device",
+  });
+  const text = vi.fn();
+  const flow = submitLocation(session, [], { sendImPlace, generateUUID: () => "client", apiImSendTextMsg: text });
+  await flow.submit();
+  expect(text).not.toHaveBeenCalled();
+  expect(request).toHaveBeenCalledTimes(2);
+  const decode = loadUtsClass("pages/message/components/chat-view-model/message-record.uts", "decodeMessageRecord", {
+    ImMsgRow, parseImLocationCard, applyChatRichText: () => {}, parseAgentStatusDetail: () => [],
+    aggregateAgentStatus: () => ({ has: false }),
+  });
+  expect(request.mock.calls.map(([options]) => JSON.parse(options.data).convId)).toEqual([300, 400]);
+  for (const [options] of request.mock.calls) {
+    expect(options.url).toBe("/api/instant-message/messages");
+    const sent = JSON.parse(options.data);
+    expect(sent).toMatchObject({ msgType: "location", body: {
+      latitude: 30.5, longitude: 104.1, name: "体育馆", address: "示例路", provider: "amap",
+    } });
+    expect(decode(sent, [], () => "")).toMatchObject({ locationValid: true,
+      location: { latitude: 30.5, longitude: 104.1, name: "体育馆", address: "示例路" } });
+  }
+  expect(flow.notify.mock.calls).toEqual([["300"], ["400"]]);
 });
 
 it("位置转发的单个目标失败时保留其他目标结果并提示部分失败", async () => {

@@ -9,7 +9,7 @@ import { loadUtsClass } from "./runtimeHarness";
 import { parseFavoriteListData } from "@/utils/favorite.uts";
 import { extractFavoriteLocation } from "@/utils/favoriteDetail.uts";
 import { ImLocationCard } from "@/utils/im/imLocationCard";
-import { openLocationPreview, takeLocationPreview } from "@/utils/im/imLocationPreview";
+import { openFavoriteLocationPreview, takeLocationPreview } from "@/utils/im/imLocationPreview";
 
 function actionsWithScope() {
   const Actions = loadUtsClass("pages/message/components/chat-view-runtime/chat-message-actions.uts", "ChatMessageActions", {
@@ -86,14 +86,15 @@ it("会话位置长按收藏调用来源消息接口，收藏列表和详情沿�
   expect(add).toHaveBeenCalledWith("100", "200");
   expect(toast).toHaveBeenCalledWith({ title: "Mobile.Message.favoriteSuccess", icon: "none" });
   const favorite = { id: "300", source: "im", itemType: "location", sourceRef: "100",
-    content: { location: point, origin: { senderId: "1", senderName: "发送人" } } };
+    content: { lat: point.latitude, lng: point.longitude, coordType: "gcj02", name: point.name,
+      address: point.address, origin: { senderId: "1", senderName: "发送人" } } };
   const listRow = parseFavoriteListData({ items: [favorite] }, new Date()).rows[0];
   expect(listRow).toMatchObject({ location: point, isNote: false, itemType: "location" });
   expect(extractFavoriteLocation(favorite)).toEqual(point);
   const navigateTo = vi.fn();
   vi.stubGlobal("uni", { navigateTo });
   try {
-    openLocationPreview(listRow.location!, false, "", "", "", true);
+    openFavoriteLocationPreview(listRow.location!);
     const id = navigateTo.mock.calls[0][0].url.split("=")[1];
     expect(takeLocationPreview(id)).toMatchObject({ point, favorited: true });
   } finally {

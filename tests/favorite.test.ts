@@ -128,10 +128,12 @@ describe("收藏列表", () => {
       "link",
       "chat_record",
       "text",
+      "location",
     ]);
     expect(tabs[0].itemTypes).toEqual(["image", "video"]);
     expect(tabs[3].itemTypes).toEqual(["chat_record"]);
     expect(tabs[4].itemTypes).toEqual(["text", "markdown"]);
+    expect(tabs[5]).toMatchObject({ labelKey: "Mobile.Favorite.typeLocation", itemTypes: ["location"] });
   });
 
   it("多标签匹配任意所选标签，保留原顺序且不重复", () => {
@@ -158,6 +160,10 @@ describe("收藏列表", () => {
     expect(all["itemTypes"]).toBeUndefined();
     expect(all["tag"]).toBeUndefined();
     expect(all["keyword"]).toBeUndefined();
+
+    const location = tabs.find((tab) => tab.key == "location")!;
+    const locationFilter = buildFavoriteListBody(1, 20, collectFavoriteItemTypes([location]), "", "");
+    expect(locationFilter["itemTypes"]).toEqual(["location"]);
   });
 
   it("列表项映射：int64 id 保留为字符串，文件/链接/文本字段各取所需", () => {
@@ -1180,4 +1186,36 @@ it("extracts valid location content across list/detail shapes and preserves hydr
   const legacy = parseFavoriteListData({ items: [{ id: "91", itemType: "text", source: "direct",
     summary: "https://uri.amap.com/marker?position=104.1,30.5&name=广场" }] }, new Date()).rows[0];
   expect(legacy).toMatchObject({ itemType: "location", location: { latitude: 30.5, longitude: 104.1 }, isNote: false });
+});
+
+it("renders IM location favorites from the server lat/lng contract", () => {
+  const location = { lat: 30.5, lng: 104.1, coordType: "gcj02", name: "体育馆", address: "示例路313号" };
+  const content = { ...location, origin: { senderId: "55", senderName: "发送人", time: "2026-12-22T11:05:10Z" } };
+  const detail = { id: "148", itemType: "location", source: "im", sourceRef: "100",
+    title: location.name, summary: location.address, content };
+  const expected = { latitude: location.lat, longitude: location.lng, name: location.name, address: location.address };
+  for (const value of [content, JSON.stringify(content), { location }]) {
+    expect(extractFavoriteLocation({ ...detail, content: value })).toMatchObject(expected);
+  }
+  const row = parseFavoriteListData({ items: [detail] }, now).rows[0];
+  expect(row).toMatchObject({ itemType: "location", location: expected, isNote: false });
+  for (const value of [{ lat: "30.5", lng: 104.1 }, { lat: 91, lng: 104.1 }, { lat: 30.5 },
+    { lat: 30.5, lng: Infinity }]) {
+    expect(extractFavoriteLocation({ ...detail, content: value })).toBeNull();
+  }
+});
+
+it("forwards location favorites with coordinates and retains hydrated locations when detail fails", () => {
+  const point = { latitude: 30.5, longitude: 104.1, name: "体育馆", address: "示例路" };
+  const detail = { itemType: "location", source: "im", content: {
+    lat: point.latitude, lng: point.longitude, coordType: "gcj02", name: point.name, address: point.address,
+  } };
+  const row = parseFavoriteListData({ items: [{ id: "148", itemType: "location", title: point.name }] }, now).rows[0];
+  const forwarded = buildFavoriteForwardItems(row, detail);
+  expect(forwarded).toHaveLength(1);
+  expect(forwarded[0]).toMatchObject({ kind: "location", location: point, text: "" });
+  row.location = extractFavoriteLocation(detail);
+  expect(buildFavoriteForwardItems(row, null)[0]).toMatchObject({ kind: "location", location: point });
+  row.location = null;
+  expect(buildFavoriteForwardItems(row, null)).toEqual([]);
 });

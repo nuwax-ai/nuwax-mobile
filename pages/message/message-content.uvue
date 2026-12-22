@@ -143,6 +143,7 @@
   import { canRecordLocalDiagnosticLogs } from "@/utils/diagnostics/reports";
   import { createImWorkSampler } from "@/utils/diagnostics/imWork";
   import { useMainTabLifecycle } from "@/hooks/useMainTabLifecycle";
+  import { mainTabActivePath, mainTabPageVisible, mainTabShellVisible, recoverMainTabShellVisibility } from "@/utils/mainTabNavigation";
   import { createConversationNavigation } from "@/utils/im/conversationNavigation";
   import { SUCCESS_CODE } from "@/constants/codes.constants";
   import { hasLoginSession } from "@/utils/authSession";
@@ -287,7 +288,8 @@
   function handlePullGestureCancel(): void { emit("pull-gesture-cancel"); }
 
   const messagePageSession = getImSessionStamp();
-  const messagePageVisible = ref<boolean>(false);
+  // 可见性直接由共享显隐状态派生，避免 onShow/onHide 边沿事件丢失后本地标志永久卡在 false。
+  const messagePageVisible = computed((): boolean => mainTabPageVisible.value && mainTabActivePath.value == "/pages/message/message");
   let messagePageDisposed = false;
   let convRevision = 0;
   let convRefreshTimer = 0;
@@ -2329,11 +2331,21 @@
   let pageTouchSwallowed = false;
   let pageTouchResetTimer = 0;
 
+  /** 触摸已落到消息页上即证明本页实际在屏：补回可能丢失的主容器显隐，
+   *  避免页面 onHide/onShow 漏事件后导航守卫按 source_inactive 永久拦截点击。 */
+  function recoverMessagePageVisibilityOnTouch(): void {
+    if (messagePageVisible.value || messagePageDisposed || isAppInBackground()) return;
+    if (messagePageSession != getImSessionStamp()) return;
+    if (mainTabActivePath.value != "/pages/message/message") return;
+    recoverMainTabShellVisibility();
+  }
+
   function handlePageTouchStart(eventValue: Any): void {
     const e = eventValue as UniTouchEvent;
     if (e.touches.length == 0) {
       return;
     }
+    recoverMessagePageVisibilityOnTouch();
     // 手势活跃窗口开启（问题2）：定时器驱动的整表刷新在此窗口内自动延后
     //（幂等：pane 与页面根的重复派发重复置位无副作用，见声明处注释）
     markPageTouchActive();
@@ -2700,12 +2712,14 @@
       }
       return;
     }
+    recoverMessagePageVisibilityOnTouch();
     const ticket = trace.length > 0 ? conversationNavigation.beginTraced("conversation", trace) : conversationNavigation.begin("conversation");
     if (ticket == 0) {
       if (trace.length > 0) {
         recordConversationTap(trace, "navigation_guard",
           `visible=${messagePageVisible.value ? 1 : 0} disposed=${messagePageDisposed ? 1 : 0}` +
-          ` background=${isAppInBackground() ? 1 : 0} session_current=${messagePageSession == getImSessionStamp() ? 1 : 0}`);
+          ` background=${isAppInBackground() ? 1 : 0} session_current=${messagePageSession == getImSessionStamp() ? 1 : 0}` +
+          ` shell_visible=${mainTabShellVisible.value ? 1 : 0} tab_active=${mainTabActivePath.value == "/pages/message/message" ? 1 : 0}`);
       }
       return;
     }
@@ -4109,7 +4123,6 @@
     clearMessageUiResources();
     messagePageDisposed = true;
     cancelPullTargetTimer();
-    messagePageVisible.value = false;
     convRevision += 1;
     if (convRefreshTimer != 0) clearTimeout(convRefreshTimer);
     if (iconTableRefreshTimer != 0) clearTimeout(iconTableRefreshTimer);
@@ -4140,7 +4153,6 @@
     closeRowMenu();
     cancelRowLongPress();
     addDrawerVisible.value = false;
-    messagePageVisible.value = false;
     // 草稿脏标记快照（问题1）：回页时版本号未变则跳过同步整表重建
     draftsVersionAtHide = chatDraftsVersion();
     // 联系人展示名索引快照：回页时版本号变了才重建会话行（资料页改完备注）
@@ -4176,7 +4188,6 @@
   onShow(() => {
     syncNativeTabBarState();
     conversationTapTrace = "";
-    messagePageVisible.value = true;
     const currentMediaRevision = getLocalMediaCacheRevision();
     if (localMediaRevision != currentMediaRevision) {
       localMediaRevision = currentMediaRevision;

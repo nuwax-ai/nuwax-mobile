@@ -49,3 +49,23 @@ it("冲突查询列表只取时间重叠的进行中工作日程，并静默失�
     suppressErrorToast: true, suppressAuthRedirect: true,
   }));
 });
+
+it("参与人退出日程按 id 与 scope 请求并保留长 ID", async () => {
+  const { apiCalendarParticipantLeave } = await import("@/servers/calendar/calendar");
+  state.request.mockClear();
+  const req = new CalendarIdReq();
+  req.id = "1931463741537304579";
+  req.scope = "FOLLOWING";
+  await apiCalendarParticipantLeave(req);
+  expect(state.request).toHaveBeenCalledWith(expect.objectContaining({
+    url: "/api/calendar/participant/leave",
+    method: "POST",
+    data: '{"id":1931463741537304579,"scope":"FOLLOWING"}',
+  }));
+  state.request.mockClear();
+  req.scope = null;
+  await apiCalendarParticipantLeave(req);
+  expect(state.request).toHaveBeenCalledWith(expect.objectContaining({
+    data: '{"id":1931463741537304579}',
+  }));
+});

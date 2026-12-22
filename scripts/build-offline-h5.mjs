@@ -4,8 +4,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { sourceFingerprint, verifyResourcePackage } from './offline-h5/package-files.mjs';
+import { nestedCompilerEnv, sanitizeCompileOutput } from './offline-h5/compile-output.mjs';
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 // HX 根：env 优先；否则按「经 HBuilderX 内置 node 运行」推导（plugins/node/node[.exe] 上溯三级，
 // Windows/Mac 同深度），最后回落各平台默认安装路径——用系统 node（nvm/fnm/系统包）直接跑
@@ -95,11 +96,39 @@ function copyProjectInput() {
   }
 }
 
+function runCompiler(command, args, options) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(command, args, { ...options, stdio: ['ignore', 'pipe', 'pipe'] });
+    const forward = (stream, target) => {
+      let buffer = '';
+      stream.setEncoding('utf8');
+      const flush = (line) => { if (line) target.write(sanitizeCompileOutput(line) + '\n'); };
+      stream.on('data', (chunk) => {
+        buffer += chunk;
+        const lines = buffer.split(/\r?\n/);
+        buffer = lines.pop();
+        lines.forEach(flush);
+      });
+      stream.on('end', () => { flush(buffer); buffer = ''; });
+    };
+    forward(child.stdout, process.stdout);
+    forward(child.stderr, process.stderr);
+    child.on('error', reject);
+    child.on('close', (code, signal) => {
+      if (code === 0) resolve();
+      else reject(new Error(`离线 H5 编译失败（exit=${code}${signal ? `, signal=${signal}` : ''}）`));
+    });
+  });
+}
+
 fs.mkdirSync(path.dirname(stage), { recursive: true });
 try {
   copyProjectInput();
   fs.rmSync(webOutput, { recursive: true, force: true });
-  execFileSync(node, [compiler, 'build', '-p', 'h5'], { cwd: buildRoot, stdio: 'inherit', env: { ...process.env, NODE_ENV: 'production', HX_APP_ROOT: hxRoot, UNI_INPUT_DIR: buildRoot, UNI_OUTPUT_DIR: webOutput, UNI_APP_X: 'true', UNI_PLATFORM: 'h5', UNI_UTS_PLATFORM: 'web', RUN_BY_HBUILDERX: '1' } });
+  await runCompiler(node, [compiler, 'build', '-p', 'h5'], {
+    cwd: buildRoot,
+    env: nestedCompilerEnv(process.env, { NODE_ENV: 'production', HX_APP_ROOT: hxRoot, UNI_INPUT_DIR: buildRoot, UNI_OUTPUT_DIR: webOutput, UNI_APP_X: 'true', UNI_PLATFORM: 'h5', UNI_UTS_PLATFORM: 'web', RUN_BY_HBUILDERX: '1' }),
+  });
   if (sourceFingerprint(root) !== before) throw new Error('源码在编译期间发生变化，请重新构建');
   fs.writeFileSync(path.join(root, 'unpackage/offline-h5-source.json'), JSON.stringify({ sourceFingerprint: before }));
   execFileSync(process.execPath, [path.join(root, 'scripts/offline-h5/derive-uni-app-x.mjs')], { stdio: 'inherit', env: { ...process.env, WEB_DIST: webOutput, ESBUILD_BIN: esbuildBin } });

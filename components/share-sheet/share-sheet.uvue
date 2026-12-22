@@ -14,6 +14,9 @@
     :z-index="10050"
     overlay-style="background-color: rgba(0, 0, 0, 0.45);"
     @update-visible="onPopupVisible"
+    @enter="onSheetAfterEnter"
+    @afterenter="onSheetAfterEnter"
+    @afterleave="onSheetAfterLeave"
   >
     <view class="share-sheet" @tap.stop="onSheetTap">
       <view class="share-panel">
@@ -30,7 +33,7 @@
             >
               <view class="share-avatar-wrap">
                 <view
-                  v-if="item.avatarLoaded != true || item.avatarFailed == true"
+                  v-if="showAvatarFallback(item)"
                   class="share-avatar"
                   :style="{ backgroundImage: item.gradient }"
                 >
@@ -40,10 +43,11 @@
                   </view>
                 </view>
                 <view
-                  v-if="item.avatarDisplay.length > 0 && item.avatarFailed != true"
+                  v-if="avatarImgOn && item.avatarDisplay.length > 0 && item.avatarFailed != true"
                   class="share-avatar share-avatar--clip"
                 >
                   <image
+                    :key="item.key + '|' + item.avatarDisplay"
                     class="share-avatar__img"
                     :src="item.avatarDisplay"
                     mode="aspectFill"
@@ -120,6 +124,7 @@
   import { emptyI18nParams, t as translateFn, toI18nParams } from "@/utils/i18n";
   import { isAuthProtectedFileUrl, resolveAuthProtectedFileFetchUrl } from "@/utils/authProtectedFileUrl";
   import { isBundledStaticPath, resolveBundledStaticUrl, resolveDisplayImageUrl } from "@/utils/remoteSvgImage";
+  import { imAvatarDisplayUrl, resolveImAvatarDisplay } from "@/utils/imAvatarDisplay";
   import { readImConvCache } from "@/utils/im/imListCache";
   import { openExternalUrl } from "@/utils/openExternalUrl";
   import { getSafeAreaBottom } from "@/utils/system";
@@ -163,8 +168,22 @@
   }
 
 
+  /**
+   * 鸿蒙：<image> 节点在弹层滑入动画帧/隐藏态创建时不会补绘（UniImageElement 建出来即 Hidden）。
+   * 参考新建待办责任人头像：等弹层落位（afterenter）后再放行真图，离开时复位，下次打开重新等落位。
+   */
+  function avatarImgInitiallyOn(): boolean {
+    // #ifdef APP-HARMONY
+    return false;
+    // #endif
+    // #ifndef APP-HARMONY
+    return true;
+    // #endif
+  }
+
   const visible = ref<boolean>(false);
   const popupRef = ref<any | null>(null);
+  const avatarImgOn = ref<boolean>(avatarImgInitiallyOn());
   const safeBottom = ref<number>(getSafeAreaBottom());
   const sending = ref<boolean>(false);
   const recents = ref<ShareRecent[]>([]);
@@ -255,7 +274,49 @@
     return defaultAvatarToneFill(name);
   }
 
-  /** 受保护头像换成可展示地址后再绑定。换不出来就保持字母，不把原地址绑上去。 */
+  const AVATAR_DISPLAY_SIZE = 104;
+
+  function showAvatarFallback(item: ShareRecent): boolean {
+    // #ifdef APP-HARMONY
+    // 鸿蒙端弹层落位后直接绑定真图，不再因 load 前状态先闪兜底；仅无头像或加载失败时兜底。
+    return item.avatarFailed == true || item.avatarUrl.length == 0;
+    // #endif
+    // #ifndef APP-HARMONY
+    return item.avatarLoaded != true || item.avatarFailed == true;
+    // #endif
+  }
+
+  function writeRecentAvatar(key: string, raw: string, resolved: string): void {
+    const live = recents.value;
+    const next: ShareRecent[] = [];
+    for (let j = 0; j < live.length; j++) {
+      const row = live[j];
+      if (row.key == key && row.avatarUrl == raw) {
+        row.avatarDisplay = resolved;
+        row.avatarFailed = false;
+        row.avatarLoaded = false;
+      }
+      next.push(row);
+    }
+    recents.value = next;
+  }
+
+  function markRecentAvatarFailed(key: string, raw: string): void {
+    const live = recents.value;
+    const next: ShareRecent[] = [];
+    for (let j = 0; j < live.length; j++) {
+      const row = live[j];
+      if (row.key == key && row.avatarUrl == raw) {
+        row.avatarDisplay = "";
+        row.avatarFailed = true;
+        row.avatarLoaded = false;
+      }
+      next.push(row);
+    }
+    recents.value = next;
+  }
+
+  /** 受保护头像换成可展示地址后再绑定。换不出来就标记失败走兜底，不把原地址绑上去。 */
   function resolveRecentAvatars(): void {
     const list = recents.value;
     for (let i = 0; i < list.length; i++) {
@@ -263,21 +324,22 @@
       const raw = item.avatarUrl;
       if (raw.length == 0 || item.avatarDisplay.length > 0) continue;
       const key = item.key;
-      resolveDisplayImageUrl(raw, 104, 104).then((resolved: string) => {
-        if (resolved.length == 0 || resolved == raw) return;
-        const live = recents.value;
-        const next: ShareRecent[] = [];
-        for (let j = 0; j < live.length; j++) {
-          const row = live[j];
-          if (row.key == key && row.avatarUrl == raw) {
-            row.avatarDisplay = resolved;
-            row.avatarFailed = false;
-            row.avatarLoaded = false;
-          }
-          next.push(row);
+      // #ifdef APP-HARMONY
+      // 使用统一头像缓存：再次打开面板时可同步取到已换好的展示地址，直接渲染真图。
+      resolveImAvatarDisplay(raw, AVATAR_DISPLAY_SIZE).then((resolved: string) => {
+        if (resolved.length == 0 || resolved == raw) {
+          markRecentAvatarFailed(key, raw);
+          return;
         }
-        recents.value = next;
+        writeRecentAvatar(key, raw, resolved);
       });
+      // #endif
+      // #ifndef APP-HARMONY
+      resolveDisplayImageUrl(raw, AVATAR_DISPLAY_SIZE, AVATAR_DISPLAY_SIZE).then((resolved: string) => {
+        if (resolved.length == 0 || resolved == raw) return;
+        writeRecentAvatar(key, raw, resolved);
+      });
+      // #endif
     }
   }
 
@@ -317,6 +379,8 @@
           item.avatarUrl = avatarRaw;
           let directBind = avatarRaw.length > 0;
           // #ifdef APP-HARMONY
+          // 从统一头像缓存同步取已换好的展示地址，再次打开可直接出真图、不先闪兜底。
+          if (avatarRaw.length > 0) item.avatarDisplay = imAvatarDisplayUrl(avatarRaw, AVATAR_DISPLAY_SIZE);
           // 与伙伴页一致：鸿蒙不把受保护地址直接绑给 image，等换成可展示地址后再显示。
           if (isAuthProtectedFileUrl(avatarRaw)) directBind = false;
           // #endif
@@ -507,6 +571,20 @@
     dismissShareSheet();
   }
 
+  /** 弹层可见即放行最近会话头像真图（鸿蒙 image 闸门，见 avatarImgInitiallyOn 注释）；enter 与 afterenter 兜底任一时机先到。 */
+  function onSheetAfterEnter(): void {
+    // #ifdef APP-HARMONY
+    avatarImgOn.value = true;
+    // #endif
+  }
+
+  /** 弹层关闭后复位闸门；下次打开重新在 afterenter 时创建图片节点。 */
+  function onSheetAfterLeave(): void {
+    // #ifdef APP-HARMONY
+    avatarImgOn.value = false;
+    // #endif
+  }
+
   /** 点遮罩或 page-container 自己关掉时，同步收起分享状态。 */
   function onPopupVisible(shown: boolean): void {
     if (shown == true) return;
@@ -648,6 +726,8 @@
   .share-avatar-wrap {
     width: 52px;
     height: 52px;
+    border-radius: 50%;
+    overflow: hidden;
     position: relative;
   }
 
@@ -659,7 +739,10 @@
     display: flex;
     align-items: center;
     justify-content: center;
-    position: relative;
+    position: absolute;
+    top: 0;
+    left: 0;
+    z-index: 0;
   }
 
   .share-avatar--clip {
@@ -667,6 +750,7 @@
     position: absolute;
     top: 0;
     left: 0;
+    z-index: 1;
   }
 
   .share-avatar--action {

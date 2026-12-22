@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { stripTypeScriptTypes } from "node:module";
 import vm from "node:vm";
 import { afterEach, expect, it, vi } from "vitest";
@@ -58,7 +58,7 @@ const demoUrl = locationMapUrl(new ImLocationCard(), true);
 
 it("演示使用本地标识，不传入消息地点，高德外链仅用于复制", () => {
   const point = Object.assign(new ImLocationCard(), { name: "A&key=x#B", address: "private", longitude: 104, latitude: 30 });
-  const path = "/static/app/im-location/index.html?local=1#";
+  const path = "/static/im-location.html?local=1#";
   expect(locationMapUrl(point, false)).toBe(path + "104.000000,30.000000");
   expect(locationMapUrl(point, true)).toBe(demoUrl);
   expect(demoUrl).toBe(path + "demo");
@@ -67,6 +67,22 @@ it("演示使用本地标识，不传入消息地点，高德外链仅用于复�
   expect(Object.fromEntries(link.searchParams)).toEqual({
     position: "104,30", name: point.name, coordinate: "gaode", callnative: "0", src: "nuwax-im",
   });
+});
+
+it("地图入口复用已有桥接脚本，全部资源位于 iOS WebView 允许读取的目录", () => {
+  const html = readFileSync("static/im-location.html", "utf8");
+  const entry = new URL("file:///bundle/static/im-location.html?local=1#pick/104,30/1");
+  const base = new URL(html.match(/<base href="([^"]+)">/)![1], entry);
+  const scripts = [...html.matchAll(/<script src="([^"]+)"><\/script>/g)].map((match) => new URL(match[1], base));
+  expect(scripts.map((url) => url.pathname)).toEqual([
+    "/bundle/static/uni.webview.1.5.5.js",
+    "/bundle/static/app/im-location/vue.runtime.global.prod.js",
+    "/bundle/static/app/im-location/map.js",
+  ]);
+  expect(scripts.every((url) => url.pathname.startsWith("/bundle/static/"))).toBe(true);
+  expect(existsSync("static/uni.webview.1.5.5.js")).toBe(true);
+  expect(scripts.some((url) => url.pathname.includes("offline-h5"))).toBe(false);
+  expect(new URL("pin.svg", base).pathname).toBe("/bundle/static/app/im-location/pin.svg");
 });
 
 function mountMap() {
@@ -91,7 +107,7 @@ it("忽略瓦片错误，入口失败或超时显示兜底，刷新后旧定时�
   map.loadError({ detail: { url: "https://example.com/tile", fullUrl: demoUrl } });
   vi.advanceTimersByTime(1);
   expect(map.failed.value).toBe(false);
-  map.loadError({ detail: { url: "file:///bundle/static/app/im-location/index.html", fullUrl: "file:///bundle/" } });
+  map.loadError({ detail: { url: "file:///bundle/static/im-location.html?local=1", fullUrl: "file:///bundle/" } });
   vi.advanceTimersByTime(1);
   expect(map.failed.value).toBe(true);
   map.unmount();
@@ -163,4 +179,47 @@ it("三人共享按秒更新头像，隐藏页面、切回单点和异常输入�
   location.hash = "#999,30;bad";
   update();
   expect(render!()).toBeNull();
+});
+
+it("选点地图双指和按钮缩放不误触选点，缩放后仍能拖动选点", () => {
+  const script = readFileSync(new URL("../../static/app/im-location/map.js", import.meta.url), "utf8");
+  const messages: any[] = [];
+  let render: () => any;
+  vm.runInNewContext(script, {
+    location: { hash: "#pick/104,30/1" },
+    document: { hidden: false, getElementById: () => ({ clientWidth: 380, clientHeight: 520 }), addEventListener() {} },
+    navigator: { language: "zh-CN" }, Date, setInterval, clearInterval,
+    ResizeObserver: class { observe() {} },
+    window: { addEventListener() {}, uni: { webView: { postMessage: (msg: any) => messages.push(msg.data) } } },
+    Vue: {
+      ref: (value: unknown) => ({ value }),
+      createApp: (component: any) => ({ mount: () => { render = component.setup(); } }),
+      h: (tag: string, props: unknown, children: unknown) => ({ tag, props, children }),
+      onMounted: (fn: () => void) => fn(), onUnmounted: () => {},
+    },
+  });
+  const zoom = () => Number(new URL(render!().children.find((n: any) => n?.tag === "img").props.src).searchParams.get("z"));
+  const event = (pointerId: number, clientX: number, clientY: number, type = "pointerup") => ({
+    pointerId, clientX, clientY, type, target: { closest: () => null }, currentTarget: { setPointerCapture() {} },
+  });
+  const send = (name: string, e: any) => render!().props[name](e);
+  const controls = () => render!().children.find((n: any) => n?.props?.class === "controls").children;
+  expect(zoom()).toBe(16);
+  controls()[0].props.onClick();
+  expect(zoom()).toBe(17);
+  controls()[1].props.onClick();
+  expect(zoom()).toBe(16);
+  send("onPointerdown", event(1, 100, 100));
+  send("onPointerdown", event(2, 200, 100));
+  send("onPointermove", event(2, 300, 100));
+  expect(zoom()).toBe(17);
+  send("onPointerup", event(2, 300, 100));
+  send("onPointermove", event(1, 130, 100));
+  send("onPointerup", event(1, 130, 100));
+  expect(messages).toEqual([]);
+  expect(render!().children.find((n: any) => n?.props?.class === "spot").props.style).toEqual({ left: "50%", top: "50%" });
+  send("onPointerdown", event(3, 100, 100));
+  send("onPointermove", event(3, 120, 100));
+  send("onPointerup", event(3, 120, 100));
+  expect(messages.map(message => message.type)).toEqual(["moving", "point"]);
 });

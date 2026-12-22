@@ -5,7 +5,7 @@ import { appendDiagnosticEvent, describeDiagnosticError } from "@/uni_modules/nu
 // #ifdef APP-IOS || APP-HARMONY
 import { recordPortableDiagnosticEvent, recordPortableStartupEvent } from "./portable";
 // #endif
-import { canRecordLocalDiagnosticLogs, localDiagnosticLogsReady } from "./reports";
+import { canRecordLocalDiagnosticLogs, localDiagnosticLogsReady, localDiagnosticSettingsRevision } from "./reports";
 
 import type { DiagnosticDetails, DiagnosticEvent, DiagnosticEventSink } from "./types";
 
@@ -147,6 +147,44 @@ function requestGroup(url: string): string {
   if (path.startsWith("/api/instant-message/")) return "im_other";
   if (path.startsWith("/api/f/")) return "file";
   return "other";
+}
+
+type RequestVolume = { count: number; failed: number; slow: number; maxMs: number; nextAt: number };
+const requestVolumes = new Map<string, RequestVolume>();
+let requestVolumeRevision = -1;
+
+/** Aggregate completed useRequest calls by fixed category; never record a URL or start a timer. */
+export function recordRequestVolume(route: string, url: string, startedAt: number, failed: boolean): void {
+  // #ifdef APP
+  try {
+    if (!canRecordLocalDiagnosticLogs()) return;
+    const revision = localDiagnosticSettingsRevision();
+    if (revision != requestVolumeRevision) {
+      requestVolumeRevision = revision;
+      requestVolumes.clear();
+    }
+    const group = requestGroup(url);
+    const now = Date.now();
+    let sample = requestVolumes.get(group);
+    if (sample == null) {
+      sample = { count: 0, failed: 0, slow: 0, maxMs: 0, nextAt: 0 } as RequestVolume;
+      requestVolumes.set(group, sample);
+    }
+    const elapsed = Math.max(0, now - startedAt);
+    sample.count++;
+    if (failed) sample.failed++;
+    if (elapsed >= 2000) sample.slow++;
+    sample.maxMs = Math.max(sample.maxMs, elapsed);
+    if (now < sample.nextAt) return;
+    recordDiagnosticMeasurements("request_volume", route,
+      `group=${group} completed=${sample.count} failed=${sample.failed} slow=${sample.slow} max_ms=${sample.maxMs}`);
+    sample.count = 0;
+    sample.failed = 0;
+    sample.slow = 0;
+    sample.maxMs = 0;
+    sample.nextAt = now + 10000;
+  } catch (_error) {}
+  // #endif
 }
 
 export function recordRequestFailure(route: string, url: string, startedAt: number, code: string, message: string): void {

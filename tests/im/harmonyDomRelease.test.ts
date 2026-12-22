@@ -106,6 +106,44 @@ describe("Harmony release queue", () => {
     return { queue, disposed, wait };
   }
 
+  it("reports batch counts only with diagnostics enabled and never interrupts release", () => {
+    const wait = holder();
+    const events: unknown[][] = [];
+    let enabled = true;
+    const telemetry = {
+      enabled: (): boolean => enabled,
+      report: (...args: unknown[]): void => { events.push(args); },
+    };
+    const disposed: string[] = [];
+    const queue = new Core.ReleaseQueue((node: FakeNode): void => {
+      if (node.name === "broken") throw new Error("ignored");
+      disposed.push(node.name!);
+    }, wait.defer, telemetry);
+    const connected = element("connected", "VIEW");
+    queue.add([detached("good")[0], connected, detached("broken")[0]]);
+    runAll(wait.tasks);
+    expect(disposed).toEqual(["good"]);
+    expect(events[0].slice(0, 5)).toEqual(["queued", 3, 0, 0, 0]);
+    expect(events[1].slice(0, 5)).toEqual(["flushed", 3, 1, 1, 1]);
+    enabled = false;
+    queue.add(detached("disabled"));
+    runAll(wait.tasks);
+    expect(events).toHaveLength(2);
+    expect(disposed).toEqual(["good", "disabled"]);
+
+    const badTelemetry = { enabled: (): boolean => { throw new Error("ignored"); }, report: (): void => {} };
+    const another = new Core.ReleaseQueue((node: FakeNode): void => { disposed.push(node.name!); }, wait.defer, badTelemetry);
+    another.add(detached("still-released"));
+    runAll(wait.tasks);
+    expect(disposed).toContain("still-released");
+
+    const throwingReport = { enabled: (): boolean => true, report: (): void => { throw new Error("ignored"); } };
+    const last = new Core.ReleaseQueue((node: FakeNode): void => { disposed.push(node.name!); }, wait.defer, throwingReport);
+    last.add(detached("report-failed"));
+    runAll(wait.tasks);
+    expect(disposed).toContain("report-failed");
+  });
+
   it("hands queued nodes to the deferred task", () => {
     const { queue, disposed, wait } = setup();
     queue.add(detached("a", "b"));
@@ -397,6 +435,35 @@ describe("Harmony detached DOM release", () => {
     expect(labelled(disposed)).toEqual(["avatar", "name", "bubble", "picture", "tail", "row"]);
     runAll(wait.tasks);
     expect(disposed).toHaveLength(6);
+  });
+
+  it("releases nodes added and removed by an independently updating vote card", () => {
+    const loading = element("loading", "TEXT");
+    const card = element("vote-card", "VIEW", [loading]);
+    const row = element("row", "VIEW", [card]);
+    element("slot", "VIEW", [row]);
+    const disposed: FakeNode[] = [];
+    const wait = holder();
+    const queue = new Core.ReleaseQueue(tracking(disposed).dispose, wait.defer);
+    const rowRelease = new Core.DetachedDomReleaser((): FakeNode => row, queue);
+    const cardRelease = new Core.DetachedDomReleaser((): FakeNode => card, queue);
+    rowRelease.sweep();
+    cardRelease.sweep();
+
+    // 详情加载完成：卡片更新，不触发消息行更新。
+    remove(loading);
+    const retry = element("retry", "TEXT");
+    retry.parentNode = card;
+    card.children.push(retry);
+    cardRelease.sweep();
+    runAll(wait.tasks);
+    expect(labelled(disposed)).toEqual(["loading"]);
+
+    // 重试节点又被卡片自己的渲染移除，消息行自首次挂载以来仍未更新。
+    remove(retry);
+    cardRelease.sweep();
+    runAll(wait.tasks);
+    expect(labelled(disposed)).toEqual(["loading", "retry"]);
   });
 
   it("also releases nodes a child removed after the last sweep when the owner unmounts", () => {

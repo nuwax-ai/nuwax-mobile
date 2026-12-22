@@ -87,6 +87,8 @@ const listDiagnostics = createListDiagnosticPerformance("/pages/example/example"
 | `custom.perf.conversation_avatars` | App 消息列表头像汇总，用 `list_instance` 与首屏、滚动事件对齐。`stage` 标记列表显示、隐藏、回前台或定时汇总。记录图片层数、待加载数和峰值，加载成功、失败、取消、最长耗时，以及页面级缓存和待重试数量。 |
 | `custom.perf.im_work` | 采样预加载会话创建／重建／复用、消息列表刷新和头像地址解析／回填、聊天历史初始化／翻页／合并、已读回执、智能体标记重算和媒体刷新。每种工作每次回前台先记一笔，后续同一实例按 8 秒节流。 |
 | `custom.perf.chat_memory` | 鸿蒙聊天活动触发的进程采样。首次触发时采一次，此后约每 5 秒采样，最后一次聊天生命周期、窗口或投票事件后继续约 60 秒。进入后台或关闭诊断即停止。`idle_ms` 表示距最近一次相关事件的时间。 |
+| `custom.perf.request_volume` | Android、iOS 和鸿蒙按固定接口类别汇总统一请求层 `useRequest` 已完成的请求。`completed`、`failed` 为完成数和网络失败或 HTTP 400 以上的数量，`slow` 为耗时至少 2 秒的数量，`max_ms` 为最长耗时。每个类别首个完成事件立即记录，后续最多每 10 秒随完成事件汇总，不启动计时器；低频请求的待汇总数据要等下次同类别完成。直接调用 `uni.request` 的其他路径不在统计中，也不记录 URL、请求参数或内容。 |
+| `custom.perf.chat_dom_release` | 鸿蒙聊天离屏节点释放队列的批次采样。`stage=queued` 的 `pending` 为排队节点数，`stage=flushed` 为本批处理前的节点数；`processed` 是释放回调正常返回的次数（包含重复节点的幂等跳过），`skipped` 是重新连接而跳过的节点数，`failed` 是释放回调抛异常数。`wait_ms` 是该批等待时长，`run_ms` 是本批处理时长。入队和成功处理各最多每 8 秒记录一次，失败批次立即记录；不新增定时器，不记录消息或节点内容。 |
 | `custom.perf.pull_chat_target` | 鸿蒙下拉聊天的预热决策。`generation` 对应聊天预热代数。`action=create` 表示首次加载或恢复（`initial`、`restore`），`replace` 区分会话、类型或对端身份变化（`conversation`、`type`、`peer`），`reuse` 表示仅更新名称或头像（`presentation`）。不记录目标 ID、地址、名称或头像。 |
 | `custom.perf.vote_chat_return` | 投票卡发送后回到群聊。`back` 和 `delta` 记录退栈层数，`blocked` 表示退栈失败，`open` 表示栈中未找到目标群。 |
 | `custom.perf.chat_lifecycle` | 按 `list_instance` 关联会话初始化、显示、隐藏、回前台和销毁。预热入口用 `generation` 对应 `pull_chat_prepare` 或 `pull_chat_reuse` 的 `items`。可对照 `rows` 和 `live` 观察单实例的数据量与当前已初始化的实例数。 |
@@ -157,7 +159,7 @@ iOS 和鸿蒙共用异步文件队列。运行日志按约 4 KiB 或 750 ms 合�
 
 开启诊断后先在消息页记录起点，固定一组会话反复进出，退出后停留在前台至少一分钟。再分开测试只改票和进群改票后返回。用同一进程的退出样本、静置样本与峰值比较，覆盖安装、重启和手动垃圾回收要分别标注。诊断关闭时不采集，不主动触发垃圾回收。
 
-`vm_used_kb` 和 `vm_total_kb` 是调用线程所在 Ark 虚拟机的已用和总堆大小，`native_alloc_kb` 是分配器报告的进程原生已分配量。API 20 及以上异步读取 `rss_kb`、`pss_kb`，不支持或读取失败的字段省略。这些数值有重叠，不相加。对齐 `chat_lifecycle` 的初始化和销毁、`pull_chat_target` 的代数及原因与投票事件。组件卸载、RSS 升高或某一次回落均不足以独立判定是否泄漏。
+`vm_used_kb` 和 `vm_total_kb` 是调用线程所在 Ark 虚拟机的已用和总堆大小，`vm_limit_kb` 是首次采样时查询到的该虚拟机堆上限，进程内缓存一次；`native_alloc_kb` 是分配器报告的进程原生已分配量。API 20 及以上异步读取 `rss_kb`、`pss_kb`，不支持或读取失败的字段省略。这些数值有重叠，不相加。对齐 `chat_lifecycle` 的初始化和销毁、`pull_chat_target` 的代数及原因、`request_volume` 与 `chat_dom_release` 批次和投票事件。组件卸载、RSS 升高或某一次回落均不足以独立判定是否泄漏。
 
 ## 聊天投票卡片闪退排查
 

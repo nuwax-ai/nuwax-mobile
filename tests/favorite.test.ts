@@ -83,7 +83,8 @@ vi.mock("@/utils/i18n", () => {
     "Mobile.Favorite.typeFile": "文件",
     "Mobile.Favorite.typeLink": "链接",
     "Mobile.Favorite.typeLocation": "位置",
-    "Mobile.Favorite.typeText": "笔记",
+    "Mobile.Favorite.typeText": "文本",
+    "Mobile.Favorite.typeMarkdown": "富文本",
     "Mobile.Favorite.typeChatRecord": "聊天记录",
     "Mobile.Favorite.typeImage": "图片",
     "Mobile.Favorite.typeVideo": "视频",
@@ -128,12 +129,14 @@ describe("收藏列表", () => {
       "link",
       "chat_record",
       "text",
+      "markdown",
       "location",
     ]);
     expect(tabs[0].itemTypes).toEqual(["image", "video"]);
     expect(tabs[3].itemTypes).toEqual(["chat_record"]);
-    expect(tabs[4].itemTypes).toEqual(["text", "markdown"]);
-    expect(tabs[5]).toMatchObject({ labelKey: "Mobile.Favorite.typeLocation", itemTypes: ["location"] });
+    expect(tabs[4]).toMatchObject({ labelKey: "Mobile.Favorite.typeText", itemTypes: ["text"] });
+    expect(tabs[5]).toMatchObject({ labelKey: "Mobile.Favorite.typeMarkdown", itemTypes: ["markdown"] });
+    expect(tabs[6]).toMatchObject({ labelKey: "Mobile.Favorite.typeLocation", itemTypes: ["location"] });
   });
 
   it("多标签匹配任意所选标签，保留原顺序且不重复", () => {
@@ -276,7 +279,7 @@ describe("收藏列表", () => {
     expect(formatFavoriteTime("2025-08-24T08:00:00", today)).toBe("2025年8月24日");
   });
 
-  it("来源文案：会话名优先，笔记显示笔记图标与当前用户名", () => {
+  it("来源文案：会话名优先，笔记显示当前用户名且不带图标", () => {
     const sourceRow = parseFavoriteListData({
       total: 1,
       items: [{
@@ -299,7 +302,7 @@ describe("收藏列表", () => {
     }, now).rows[0];
     applyFavoriteLocalMeta(noteRow, null, "小明");
     expect(noteRow.isNote).toBe(true);
-    expect(noteRow.metaIcon).toBe("note");
+    expect(noteRow.metaIcon).toBe("");
     expect(noteRow.metaLeftText).toBe("小明");
 
     const localRow = parseFavoriteListData({
@@ -878,7 +881,8 @@ describe("收藏列表", () => {
     const note = parseFavoriteListData({ items: [{ id: "72", itemType: "markdown", summary: "文字" }] }, now).rows[0];
     applyFavoriteLocalMeta(note, null, "作者");
     expect(note.isNote).toBe(true);
-    expect(note.metaIcon).toBe("note");
+    expect(note.typeLabel).toBe("富文本");
+    expect(note.metaIcon).toBe("");
     expect(extractFavoriteEditableText({ content: { text: "文字\n![audio](/api/f/a)" } })).toBe("文字\n![audio](/api/f/a)");
   });
 

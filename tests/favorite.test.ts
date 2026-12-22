@@ -12,6 +12,8 @@ import {
   extractFavoriteDetailLinkUrl,
   extractFavoritePlainLink,
   extractFavoriteDetailSourceRef,
+  favoriteNoteNeedsVideoCover,
+  isVideoMediaFileUrl,
   readFavoriteSourceName,
   formatFavoriteTime,
   isPureLinkFavorite,
@@ -679,6 +681,33 @@ describe("收藏列表", () => {
     expect(fallbackRow.noteCoverIsVideo).toBe(true);
     expect(fallbackRow.noteHasMedia).toBe(true);
     expect(fallbackRow.primaryText).toBe("");
+
+    // 本地首帧缩略图优先于正文首个媒体引用（视频原地址当图片加载必失败）。
+    const localVideoMeta = new FavoriteSourceMeta();
+    localVideoMeta.noteCoverUrl = "unifile://usr/nuwax-favorite-cover/video-62.jpg";
+    localVideoMeta.noteCoverIsVideo = true;
+    applyFavoriteLocalMeta(fallbackRow, localVideoMeta, "小明");
+    expect(fallbackRow.coverUrl).toBe("unifile://usr/nuwax-favorite-cover/video-62.jpg");
+    expect(fallbackRow.noteCoverIsVideo).toBe(true);
+
+    // 富文本/插入视频笔记无本地首帧时保留视频原址，由列表补取封面。
+    const missingCoverRow = parseFavoriteListData({
+      items: [{ id: "131", itemType: "markdown", source: "direct", title: "标题", summary: "正文\n![video](/api/f/clip.mp4)", tags: [] }],
+    }, new Date()).rows[0];
+    expect(isVideoMediaFileUrl("/api/f/clip.mp4")).toBe(true);
+    expect(isVideoMediaFileUrl("/api/f/cover.jpg")).toBe(false);
+    expect(favoriteNoteNeedsVideoCover(missingCoverRow)).toBe(true);
+    const missingMeta = new FavoriteSourceMeta();
+    missingMeta.noteCoverSourceUrl = "/api/f/clip.mp4";
+    missingMeta.noteCoverIsVideo = true;
+    applyFavoriteLocalMeta(missingCoverRow, missingMeta, "小明");
+    expect(missingCoverRow.noteVideoUrl).toBe("/api/f/clip.mp4");
+    expect(missingCoverRow.coverUrl).toBe("/api/f/clip.mp4");
+    expect(favoriteNoteNeedsVideoCover(missingCoverRow)).toBe(true);
+    localVideoMeta.noteCoverSourceUrl = "/api/f/clip.mp4";
+    applyFavoriteLocalMeta(fallbackRow, localVideoMeta, "小明");
+    expect(fallbackRow.noteVideoUrl).toBe("/api/f/clip.mp4");
+    expect(favoriteNoteNeedsVideoCover(fallbackRow)).toBe(false);
 
     const richNote = parseFavoriteListData({
       items: [{ id: "63", itemType: "markdown", source: "direct", title: "旅行记录", summary: note }],

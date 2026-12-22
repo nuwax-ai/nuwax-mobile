@@ -814,6 +814,9 @@ import LiveKitClient
     private func maybeReady() {
         if connected && peerReady && !readySent, let id = snapshot?["callId"] as? String {
             readySent = true; let run = generation
+            if snapshot?["mediaType"] as? String == "audio" {
+                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+            }
             Task { guard run == self.generation, self.snapshot?["callId"] as? String == id else { return }; _ = await self.action("ready") }
         }
     }

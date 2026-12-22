@@ -48,7 +48,10 @@
       :siteLogo="tenantConfigSiteLogo"
       :redirectUrl="redirectUrl"
       :isEnterpriseDomain="isEnterpriseDomain"
-      :submitting="inlineCodeLoginLoading"
+      :submitting="inlineCodeLoginLoading || domainValidating"
+      :loginPolicy="loginPolicy"
+      :configLoading="configLoading"
+      @retry-config="fetchTenantConfig"
       @show-verify="handleShowVerify"
       @code-login="handleInlineCodeLogin"
       @enterprise-login="handleEnterpriseLogin"
@@ -68,7 +71,7 @@
 </template>
 
 <script setup lang="uts">
-import { ref, computed, onMounted, watch } from "vue";
+import { ref, computed, onMounted, onUnmounted, watch } from "vue";
 import { SUCCESS_CODE, AGENT_NOT_EXIST } from "@/constants/codes.constants";
 import { TENANT_CONFIG_INFO } from "@/constants/home.constants";
 import {
@@ -91,6 +94,7 @@ import { useI18n, emptyI18nParams } from "@/utils/i18n";
 import { apiResCode, apiResData, apiResMessage } from "@/utils/apiResponse";
 import { clearAccessToken, saveAccessToken } from "@/utils/authSession";
 import { AUTH_TRACE_SITE_SWITCHED, recordDiagnosticLoginShown, trackDiagnostic } from "@/utils/diagnostics/index";
+import { appLoginPolicy } from "@/utils/aliyunCaptcha";
 import { appForegroundRevision } from "@/utils/appLifecycle";
 // #ifdef H5 || WEB
 import { finishBrowserLogin } from "@/utils/idpNavigation";
@@ -129,8 +133,38 @@ watch((): string => props.initialRedirect, (target: string) => { redirectUrl.val
 const cachedTenantConfig = readCachedTenantConfig();
 const tenantConfigInfo = ref<any | null>(cachedTenantConfig);
 const tenantConfigRevision = ref<number>(0);
+// 缓存可用于首屏品牌展示，不能据此判断当前站点是否允许免滑块发码。
+const loginPolicy = ref<string>("");
+const configLoading = ref<boolean>(false);
+let configGeneration = 0;
+let retryAfterRefresh = false;
+// #ifdef APP
+let networkListener: number | null = null;
+let wasOffline = false;
+let loginMounted = false;
+
+function onLoginNetworkChange(event: OnNetworkStatusChangeCallbackResult): void {
+  if (!loginMounted) return;
+  const reconnected = wasOffline && event.isConnected;
+  wasOffline = !event.isConnected;
+  if (wasOffline || currentFormType.value != "login" || loginPolicy.value.length > 0) return;
+  // 离线时发出的首个请求可能仍在等超时。恢复联网后以新请求为准。
+  if (reconnected && configLoading.value) {
+    configGeneration += 1;
+    configLoading.value = false;
+  }
+  if (configLoading.value) {
+    // 首次授权联网时可能只收到 connected，对在途请求仅在失败后补一次。
+    retryAfterRefresh = true;
+    return;
+  }
+  fetchTenantConfig();
+}
+// #endif
 // 已渲染配置的内容签名，用于判定接口返回的配置与当前渲染是否真的不同
+// #ifndef APP
 let tenantConfigSignature = tenantConfigSignatureOf(cachedTenantConfig);
+// #endif
 const domainInput = ref<string>("");
 const domainError = ref<string>("");
 const domainValidating = ref<boolean>(false);
@@ -154,7 +188,16 @@ const tenantConfigSiteLogo = computed((): string => {
   return raw != null ? `${raw}` : "";
 });
 
-function applyTenantConfig(data: any | null): void {
+function applyTenantConfig(data: any | null, siteChanged: boolean = false): void {
+  if (siteChanged) {
+    configGeneration += 1;
+    configLoading.value = false;
+  }
+  // #ifdef APP
+  loginPolicy.value = appLoginPolicy(data != null ? data as UTSJSONObject : null);
+  // 同站刷新保留已输入的账号、倒计时和常驻 WebView。切站才清空表单。
+  if (siteChanged) tenantConfigRevision.value += 1;
+  // #endif
   const nextSignature = tenantConfigSignatureOf(data);
   tenantConfigInfo.value = data;
   if (data != null) {
@@ -168,30 +211,43 @@ function applyTenantConfig(data: any | null): void {
     uni.removeStorageSync(TENANT_CONFIG_INFO);
     uni.setNavigationBarTitle({ title: t("Mobile.Auth.appTitle") });
   }
-  // Android 下子组件对 UTSJSONObject prop 的深层更新可能不会立即重绘，
-  // 通过版本键重建登录布局，确保 Logo、站点名和登录配置整体更新。
-  // 但重建即整页重排+重渲染：冷启动「缓存配置首帧 → 接口返回同一份配置」若无差别重建，
-  // 会白闪一次，故仅在配置内容真正变化时才升版本号。
+  // #ifndef APP
+  // H5 和小程序仍按配置变化重建验证码组件。
   if (nextSignature != tenantConfigSignature) {
     tenantConfigSignature = nextSignature;
     tenantConfigRevision.value = tenantConfigRevision.value + 1;
   }
+  // #endif
 }
 
-async function fetchTenantConfig(baseUrl: string | null = null): Promise<boolean> {
+async function fetchTenantConfig(): Promise<void> {
+  if (configLoading.value) return;
+  retryAfterRefresh = false;
+  configLoading.value = true;
+  const origin = getApiBaseUrl();
+  const generation = configGeneration;
   try {
-    const res = baseUrl != null
-      ? await apiTenantConfigWithUrl(baseUrl)
-      : await apiTenantConfig();
+    const res = await apiTenantConfig();
+    if (generation != configGeneration) return;
     const data = apiResData<any>(res);
-    if (apiResCode(res) == SUCCESS_CODE && data != null) {
+    if (origin == getApiBaseUrl() && apiResCode(res) == SUCCESS_CODE && data != null) {
       applyTenantConfig(data);
-      return true;
+    } else {
+      loginPolicy.value = "";
     }
-  } catch (error) {
-    console.error("获取租户配置失败", error);
+  } catch (_error) {
+    // 切站或卸载后，旧请求失败不能清除新站点的登录策略。
+    if (generation == configGeneration) loginPolicy.value = "";
+  } finally {
+    if (generation == configGeneration) {
+      configLoading.value = false;
+      // #ifdef APP
+      if (retryAfterRefresh && !wasOffline && loginPolicy.value.length == 0 && currentFormType.value == "login") {
+        fetchTenantConfig();
+      }
+      // #endif
+    }
   }
-  return false;
 }
 
 const handleEnterpriseLogin = () => {
@@ -227,7 +283,7 @@ const handlePersonalLogin = async () => {
     resetApiBaseUrl();
     domainConfigured.value = false;
     domainInput.value = defaultBaseUrl;
-    applyTenantConfig(config);
+    applyTenantConfig(config, true);
     await ensureLangList();
     uni.showToast({
       title: t("Mobile.Auth.personalLoginSwitched"),
@@ -269,7 +325,7 @@ const handleValidateDomain = async () => {
     domainConfigured.value = true;
     domainInput.value = normalized;
     // 使用本次目标域名 /api/tenant/config 返回的完整配置刷新登录页。
-    applyTenantConfig(configData);
+    applyTenantConfig(configData, true);
     await ensureLangList();
     currentFormType.value = "login";
     uni.showToast({ title: t("Mobile.Auth.domainValidateSuccess"), icon: "none" });
@@ -345,14 +401,29 @@ const handleInlineCodeLogin = async (
 
 onMounted(() => {
   recordDiagnosticLoginShown();
+  // #ifdef APP
+  loginMounted = true;
+  networkListener = uni.onNetworkStatusChange(onLoginNetworkChange);
+  // #endif
   // 首屏仅依赖本地配置；租户配置和语言请求不阻塞原生启动屏退出。
   fetchTenantConfig();
   // 登录页需主动加载语言列表；Android 无缓存时否则不会渲染语言入口。
   ensureLangList();
 });
 
+onUnmounted(() => {
+  configGeneration += 1;
+  // #ifdef APP
+  loginMounted = false;
+  const listener = networkListener;
+  if (listener != null) uni.offNetworkStatusChange(listener);
+  networkListener = null;
+  // #endif
+});
+
 // App 从后台回到前台时重新拉取租户配置，及时更新站点名、Logo 与登录策略等。
 watch((): number => appForegroundRevision.value, (): void => {
+  if (configLoading.value && loginPolicy.value.length == 0) retryAfterRefresh = true;
   fetchTenantConfig();
 });
 

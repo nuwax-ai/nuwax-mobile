@@ -129,13 +129,20 @@
       @change="handleImageCaptchaChange"
     />
 
+    <!-- #ifdef APP -->
+    <view v-if="configUnavailable" class="login-config-status">
+      <text v-if="configLoading" class="login-config-text">{{ t("Mobile.Common.loading") }}</text>
+      <text v-else class="login-config-retry" @tap="retryConfig">{{ t("Mobile.Auth.retryLoginConfig") }}</text>
+    </view>
+    <!-- #endif -->
+
     <agreement-checkbox v-model="agreeTerms" />
 
     <button
       class="login-btn"
       @click="onFinish"
       :loading="isSubmitting"
-      :disabled="isSubmitting"
+      :disabled="isSubmitting || (!isCaptchaVerify && configUnavailable)"
     >{{ loginButtonText }}</button>
 
     <!-- #ifdef H5 || WEB -->
@@ -166,6 +173,7 @@
         id="login-aliyun-captcha-webview"
         class="app-captcha-webview"
         :src="appCaptchaUrl"
+        @load="handleAppCaptchaLoad"
         @message="handleAppCaptchaMessage"
       ></web-view>
     </view>
@@ -190,7 +198,7 @@
 </template>
 
 <script setup lang="uts">
-  import { ref, computed, onMounted, onUnmounted } from "vue";
+  import { ref, computed, onMounted, onUnmounted, watch, getCurrentInstance } from "vue";
   // #ifdef APP
   import { onResize } from "@dcloudio/uni-app";
   // #endif
@@ -204,7 +212,7 @@
   import { apiErrorMessage } from "@/utils/apiResponse";
   import { redirectTo } from "@/utils/common";
   import { getApiBaseUrl } from "@/constants/config";
-  import { extractCaptchaVerifyParam, H5_CAPTCHA_SETTLE_EVENT } from "@/utils/aliyunCaptcha";
+  import { appCaptchaResult, LEGACY_CAPTCHA_ROUND_SCRIPT, H5_CAPTCHA_SETTLE_EVENT } from "@/utils/aliyunCaptcha";
   import { saveAccessToken } from "@/utils/authSession";
   import { notifyImSessionReady } from "@/utils/im/imSessionScope";
   import { useI18n, emptyI18nParams } from "@/utils/i18n";
@@ -267,10 +275,12 @@
     isPopup?: boolean;
     isEnterpriseDomain?: boolean;
     submitting?: boolean;
+    loginPolicy: string;
+    configLoading: boolean;
   }
   const props = defineProps<LoginFormProps>();
 
-  const emit = defineEmits(["show-verify", "code-login", "login-success", "enterprise-login", "personal-login"]);
+  const emit = defineEmits(["retry-config", "show-verify", "code-login", "login-success", "enterprise-login", "personal-login"]);
 
   /** 从租户配置中解析站点名（props 透传后 App 端方括号访问可能失效，走 JSON 往返兜底） */
   function resolveSiteName(
@@ -314,8 +324,24 @@
 
   // 默认值通过 computed 读取
   const tenantConfigInfoVal = computed((): UTSJSONObject | null => {
+    // #ifdef APP
+    return props.loginPolicy.length > 0 ? JSON.parse<UTSJSONObject>(props.loginPolicy) : null;
+    // #endif
+    // #ifndef APP
     return props.tenantConfigInfo != null ? props.tenantConfigInfo : null;
+    // #endif
   });
+  const configUnavailable = computed((): boolean => {
+    // #ifdef APP
+    return props.configLoading || tenantConfigInfoVal.value == null;
+    // #endif
+    // #ifndef APP
+    return false;
+    // #endif
+  });
+  const retryConfig = (): void => {
+    if (!props.configLoading) emit("retry-config");
+  };
   const siteNameVal = computed((): string => {
     const propName = props.siteName != null ? props.siteName : null;
     const config = props.tenantConfigInfo != null ? props.tenantConfigInfo : null;
@@ -445,30 +471,25 @@
   // 改写 src 让同一个 webview 实例重新加载验证码页。
   const appCaptchaAlive = ref<boolean>(false);
   const showAppCaptcha = ref<boolean>(false);
-  const appCaptchaReloadToken = ref<number>(0);
-  // 当前这次打开正在等待的加载序号。关掉弹层或已经收下参数后置 0，
-  // 避免重载时上一份验证码页卸载再吐出的 postMessage 被当成新结果。
-  let appCaptchaPendingSession = 0;
-  // 本页已交给发码或登录接口的参数。阿里云参数只能用一次。
-  const usedAppCaptchaParams: string[] = [];
-
-  // 阿里云验证码页地址
-  const appCaptchaUrl = computed((): string => {
-    const base = `${getApiBaseUrl()}/static/aliyun-captcha.html?t=${appCaptchaReloadToken.value}`;
+  // 只在用户打开滑块时设置 src，后台刷新配置不能重载一个已隐藏的验证码页。
+  const appCaptchaUrl = ref<string>("");
+  // 仅比较实际策略字段，避免 iOS 字典序列化顺序不同导致同一策略被作废。
+  const captchaPolicyKey = computed((): string => {
     const config = tenantConfigInfoVal.value;
-    if (config == null) {
-      return base;
-    }
-    const sceneRaw = config["captchaSceneId"];
-    const prefixRaw = config["captchaPrefix"];
-    const captchaSceneId = sceneRaw != null ? `${sceneRaw}` : "";
-    const captchaPrefix = prefixRaw != null ? `${prefixRaw}` : "";
-    // 两个字段都有值才拼进验证码页地址；任一为空则沿用原来的地址。
-    if (captchaSceneId.length == 0 || captchaPrefix.length == 0) {
-      return base;
-    }
-    return `${base}&captchaPrefix=${captchaPrefix}&captchaSceneId=${captchaSceneId}`;
+    if (config == null) return "";
+    return JSON.stringify([
+      `${config["openCaptcha"]}`, `${config["captchaSceneId"]}`, `${config["captchaPrefix"]}`,
+      `${config["openImageCaptcha"] ?? 0}`, `${config["authType"] ?? 0}`,
+    ]) ?? "";
   });
+  let pendingCaptchaPolicy = "";
+  let pendingCaptchaRound = "";
+  let deferredCaptchaParam = "";
+  let deferredCaptchaTimer: number | null = null;
+  let deferredCaptchaUntil = 0;
+  const captchaRefreshWaitMs = 3000;
+  let captchaSequence = 0;
+  const usedAppCaptchaParams: string[] = [];
   // #endif
 
   // 分段器相关数据
@@ -565,7 +586,7 @@
   };
 
   const canSendCode = computed((): boolean => {
-    if (loading.value || codeCountdown.value > 0) return false;
+    if (configUnavailable.value || isSubmitting.value || codeCountdown.value > 0) return false;
     return isTenantEmailAuth.value
       ? !isInvalidEmailFormat(emailNumber.value.trim())
       : !isInvalidPhoneFormat(phoneNumber.value);
@@ -844,20 +865,47 @@
 
   // ====== App 端阿里云验证码弹层（Android / iOS / 鸿蒙同一实现） ======
   // #ifdef APP
-  const openAppCaptcha = () => {
-    // 每次打开都换 token 触发 src 变更，让常驻的 webview 重新加载验证码页；
-    // 不用 v-if 重建，避免 iOS 端 WKWebView 建销竞态闪退。
-    appCaptchaReloadToken.value = appCaptchaReloadToken.value + 1;
-    appCaptchaPendingSession = appCaptchaReloadToken.value;
+  const loginInstance = getCurrentInstance();
+  function handleAppCaptchaLoad(): void {
+    if (!showAppCaptcha.value) return;
+    try {
+      const ctx = uni.createWebviewContext("login-aliyun-captcha-webview", loginInstance != null ? loginInstance.proxy : null);
+      if (ctx != null) ctx.evalJS(LEGACY_CAPTCHA_ROUND_SCRIPT);
+    } catch (_error) {
+      // 新版页面直接回传轮次，旧页面桥接失败时也不可接收无轮次结果。
+    }
+  }
+
+  const openAppCaptcha = (scene: string, prefix: string) => {
+    captchaSequence += 1;
+    pendingCaptchaPolicy = captchaPolicyKey.value;
+    pendingCaptchaRound = `${Date.now()}-${captchaSequence}`;
+    const base = `${getApiBaseUrl()}/static/aliyun-captcha.html?captchaRound=${pendingCaptchaRound}`;
+    appCaptchaUrl.value = `${base}&captchaPrefix=${encodeURIComponent(prefix)}&captchaSceneId=${encodeURIComponent(scene)}`;
     appCaptchaAlive.value = true;
     showAppCaptcha.value = true;
   };
 
-  const closeAppCaptcha = () => {
+  function clearPendingCaptcha(): void {
+    const timer = deferredCaptchaTimer;
+    if (timer != null) clearTimeout(timer);
+    deferredCaptchaTimer = null;
+    deferredCaptchaParam = "";
+    deferredCaptchaUntil = 0;
+    pendingCaptchaPolicy = "";
+    pendingCaptchaRound = "";
     showAppCaptcha.value = false;
-    appCaptchaPendingSession = 0;
+  }
+
+  const closeAppCaptcha = () => {
+    clearPendingCaptcha();
     loading.value = false;
   };
+
+  watch((): string => captchaPolicyKey.value, (): void => {
+    if (showAppCaptcha.value) closeAppCaptcha();
+    refreshImageCaptcha();
+  });
 
   function isUsedAppCaptchaParam(param: string): boolean {
     for (let i = 0; i < usedAppCaptchaParams.length; i++) {
@@ -868,32 +916,42 @@
     return false;
   }
 
+  function finishAppCaptcha(timedOut: boolean = false): void {
+    if (deferredCaptchaParam.length == 0 || !showAppCaptcha.value) return;
+    if (timedOut || pendingCaptchaPolicy != captchaPolicyKey.value || Date.now() >= deferredCaptchaUntil) {
+      closeAppCaptcha();
+      uni.showToast({ title: t("Mobile.Auth.captchaVerifyFailed"), icon: "none" });
+      return;
+    }
+    if (props.configLoading) return;
+    const param = deferredCaptchaParam;
+    clearPendingCaptcha();
+    handlerSuccess(param);
+  }
+
+  watch((): boolean => props.configLoading, (loadingConfig: boolean): void => {
+    if (!loadingConfig) finishAppCaptcha();
+  });
+
   const handleAppCaptchaMessage = (event: UniWebViewMessageEvent) => {
-    // 弹层未打开，或这次加载的结果已经收下，都不再处理。
-    // 重载 web-view 时，上一份页面卸载可能把用过的 postMessage 再吐出来。
-    if (!showAppCaptcha.value || appCaptchaPendingSession == 0) {
-      return;
-    }
-    if (appCaptchaReloadToken.value != appCaptchaPendingSession) {
-      return;
-    }
+    if (!showAppCaptcha.value || pendingCaptchaRound.length == 0 || deferredCaptchaParam.length > 0) return;
     const messages = event.detail.data;
-    let captchaVerifyParam = "";
     for (let i = messages.length - 1; i >= 0; i--) {
-      const param = extractCaptchaVerifyParam(messages[i] as any);
-      if (param.length == 0 || isUsedAppCaptchaParam(param)) {
-        continue;
+      const param = appCaptchaResult(messages[i], pendingCaptchaRound);
+      if (param.trim().length == 0 || param == "[object Object]" || isUsedAppCaptchaParam(param)) continue;
+      usedAppCaptchaParams.push(param);
+      deferredCaptchaParam = param;
+      // 刷新时只暂存当前轮一次回调。等待过久或退后台导致定时器暂停时均要求重验。
+      deferredCaptchaUntil = Date.now() + captchaRefreshWaitMs;
+      if (props.configLoading) {
+        const round = pendingCaptchaRound;
+        deferredCaptchaTimer = setTimeout(() => {
+          if (pendingCaptchaRound == round) finishAppCaptcha(true);
+        }, captchaRefreshWaitMs);
       }
-      captchaVerifyParam = param;
-      break;
-    }
-    if (captchaVerifyParam.length == 0) {
+      finishAppCaptcha();
       return;
     }
-    usedAppCaptchaParams.push(captchaVerifyParam);
-    appCaptchaPendingSession = 0;
-    showAppCaptcha.value = false;
-    handlerSuccess(captchaVerifyParam);
   };
   // #endif
 
@@ -946,6 +1004,9 @@
   });
 
   onUnmounted(() => {
+    // #ifdef APP
+    clearPendingCaptcha();
+    // #endif
     // #ifdef MP-WEIXIN
     uni.$off(captchaResultEvent, handleCaptchaVerifyResult);
     // #endif
@@ -954,6 +1015,10 @@
 
   // ====== 执行登录 / 触发验证码 ======
   const doLogin = () => {
+    if (configUnavailable.value) {
+      loading.value = false;
+      return;
+    }
     if (!validateImageCaptcha()) {
       loading.value = false;
       return;
@@ -995,7 +1060,7 @@
       // #endif
       // #ifdef APP
       // App 三端：页内弹层加载验证码页，校验结果经 web-view message 回传。
-      openAppCaptcha();
+      openAppCaptcha(captchaSceneId, captchaPrefix);
       // #endif
       // #ifdef MP-WEIXIN
       // 小程序：跳独立验证码页，校验结果经全局事件回传。
@@ -1048,7 +1113,7 @@
 
   // ====== 登录按钮点击 ======
   const onFinish = () => {
-    if (isSubmitting.value) return;
+    if (isSubmitting.value || (!isCaptchaVerify.value && configUnavailable.value)) return;
     if (!agreeTerms.value) {
       uni.showModal({
         title: t("Mobile.Common.tip"),
@@ -1098,6 +1163,19 @@
 </script>
 
 <style lang="scss" scoped>
+  .login-config-status {
+    align-items: center;
+    margin-top: 12px;
+  }
+  .login-config-text, .login-config-retry {
+    font-size: 14px;
+    line-height: 24px;
+    color: #666666;
+  }
+  .login-config-retry {
+    text-decoration: underline;
+  }
+
   .container {
     width: 100%;
     /* #ifdef APP */

@@ -17,6 +17,23 @@ const prepareVoip: HvigorPlugin = {
     });
     if (result.error) throw result.error;
     if (result.status !== 0) throw new Error('[voip] 鸿蒙通话资源准备失败，请检查上方日志和项目 pnpm 依赖');
+
+  },
+};
+
+const prepareNetwork: HvigorPlugin = {
+  pluginId: 'nuwax-prepare-harmony-network',
+  apply(node) {
+    const project = node.getNodePath();
+    const source = findSource(project);
+    // ohpm has unpacked the runtime before Hvigor starts. Patch its checked
+    // source before ArkTS compilation, for both local runs and release builds.
+    const result = spawnSync(process.execPath, [join(source, 'scripts', 'harmony-network-shared-chain.mjs'), project], {
+      cwd: source,
+      stdio: 'inherit',
+    });
+    if (result.error) throw result.error;
+    if (result.status !== 0) throw new Error('[harmony-network] 鸿蒙网络运行时修复准备失败，请检查上方日志');
   },
 };
 
@@ -39,4 +56,4 @@ function findSource(project: string): string {
   throw new Error('[voip] 找不到 uni-app x 项目源码，请在 HBuilderX 清理项目编译缓存后重新生成鸿蒙工程');
 }
 
-export default { system: appTasks, plugins: [prepareVoip] };
+export default { system: appTasks, plugins: [prepareVoip, prepareNetwork] };

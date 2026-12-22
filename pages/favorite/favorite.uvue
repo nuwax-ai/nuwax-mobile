@@ -307,8 +307,13 @@
                   </view>
                 </view>
                 <view v-for="tag in tags" :key="tag.tagName" class="favorite__filter-cell">
-                  <view class="favorite__filter-tile" :class="activeTags.includes(tag.tagName) ? 'favorite__filter-tile--active' : ''" @click="selectTag(tag.tagName)">
-                    <text class="favorite__filter-tile-text text-ellipsis" :class="activeTags.includes(tag.tagName) ? 'favorite__filter-tile-text--active' : ''">{{ tag.tagName }}</text>
+                  <view
+                    class="favorite__filter-tile"
+                    :class="activeTags.includes(tag.tagName) || activeBubbleTag == tag.tagName ? 'favorite__filter-tile--active' : ''"
+                    @click="onFilterTagTap(tag.tagName)"
+                    @longpress.stop="onFilterTagLongPress(tag.tagName, $event)"
+                  >
+                    <text class="favorite__filter-tile-text favorite__filter-tag-text" :class="activeTags.includes(tag.tagName) ? 'favorite__filter-tile-text--active' : ''">{{ tag.tagName }}</text>
                   </view>
                 </view>
               </view>
@@ -327,14 +332,14 @@
       </button>
     </view>
 
-    <!-- 长按卡片操作气泡：全屏透明蒙层兜底点外关闭；气泡深灰底、操作项横排（icon 上文案下） -->
+    <!-- 长按操作气泡：全屏透明蒙层兜底点外关闭；气泡深灰底、操作项横排（icon 上文案下） -->
     <view
       v-if="bubbleVisible"
       class="favorite__bubble-mask"
       @touchstart.stop="swallowTouch"
       @touchend.stop="onBubbleMaskTouchEnd"
       @touchcancel.stop="onBubbleMaskTouchEnd"
-      @tap.stop="closeBubble"
+      @tap.stop="onBubbleMaskTouchEnd"
     />
     <view
       v-if="bubbleVisible"
@@ -355,7 +360,7 @@
         <svg-icon :name="action.icon" size="20" unit="px" color="#ffffff" />
         <text class="favorite__bubble-label">{{ action.label }}</text>
       </view>
-      <view class="favorite__bubble-arrow" />
+      <view class="favorite__bubble-arrow" :class="bubbleBelow ? 'favorite__bubble-arrow--top' : ''" :style="bubbleArrowStyle" />
     </view>
 
     <!-- 删除确认底部弹窗：标题 + 红色删除 + 取消 -->
@@ -413,7 +418,7 @@
   import { ChatVideoRangeServer } from "@/utils/im/chatVideoRange";
   import { loadVideoCover } from "@/pages/message/components/chat-view-runtime/chat-video-cover.uts";
   // #endif
-  import { apiFavoriteDelete, apiFavoriteDetail, apiFavoriteList, apiFavoriteSummary, getFavoriteRevision } from "@/servers/favorite";
+  import { apiFavoriteDelete, apiFavoriteDeleteTag, apiFavoriteDetail, apiFavoriteList, apiFavoriteSummary, getFavoriteRevision } from "@/servers/favorite";
   import { apiUserInfo } from "@/servers/account";
   import { apiImConvDetail } from "@/servers/im";
   import { getCachedContactRemarks } from "@/utils/im/contactRemarkCache.uts";
@@ -543,14 +548,26 @@
   let summarySeq = 0;
   let searchTimer = 0;
 
-  // ===== 长按卡片气泡 / 删除确认 =====
+  // ===== 长按气泡 / 删除确认 =====
   class FavoriteBubbleAction {
     key: string = "";
     label: string = "";
     icon: string = "";
   }
 
+  const activeBubbleTag = ref<string>("");
   const bubbleActions = computed((): FavoriteBubbleAction[] => {
+    if (activeBubbleTag.value.length > 0) {
+      const rename = new FavoriteBubbleAction();
+      rename.key = "renameTag";
+      rename.label = t("Mobile.Favorite.renameTagAction");
+      rename.icon = "icon-Edit";
+      const del = new FavoriteBubbleAction();
+      del.key = "deleteTag";
+      del.label = t("Mobile.Common.delete");
+      del.icon = "icon-a-trashcan";
+      return [rename, del] as FavoriteBubbleAction[];
+    }
     const list = [] as FavoriteBubbleAction[];
     const forward = new FavoriteBubbleAction();
     forward.key = "forward";
@@ -577,6 +594,8 @@
 
   const bubbleVisible = ref<boolean>(false);
   const bubbleStyle = ref<string>("");
+  const bubbleArrowStyle = ref<string>("");
+  const bubbleBelow = ref<boolean>(false);
   const activeCardKey = ref<string>("");
   const activeCardId = ref<string>("");
 
@@ -1086,8 +1105,16 @@
     tagPanelTimer = 0;
   }
 
+  function closeBubble(): void {
+    bubbleVisible.value = false;
+    activeCardKey.value = "";
+    activeCardId.value = "";
+    activeBubbleTag.value = "";
+  }
+
   function closeTagPanel(): void {
     if (!tagPanelMounted.value) return;
+    if (activeBubbleTag.value.length > 0) closeBubble();
     clearTagPanelTimer();
     tagPanelOpen.value = false;
     tagPanelTimer = setTimeout((): void => {
@@ -1245,13 +1272,7 @@
     }
   }
 
-  function openCardBubble(key: string, id: string, x: number, y: number): void {
-    if (key.length == 0 || id.length == 0) {
-      return;
-    }
-    lastLongPressAt = Date.now();
-    activeCardKey.value = key;
-    activeCardId.value = id;
+  function showBubble(x: number, y: number): void {
     let winWidth = 375;
     let winHeight = 667;
     let safeTop = 0;
@@ -1263,17 +1284,42 @@
     } catch (_e) {
       // 兜底默认尺寸
     }
-    const width = bubbleActions.value.length * 80 + 12;
+    const width = bubbleActions.value.length * 80 + 8;
     let left = x - width / 2;
     if (left < 8) left = 8;
     if (left + width > winWidth - 8) left = winWidth - width - 8;
     if (left < 8) left = 8;
-    let top = y - 76;
-    if (top < safeTop + 12) top = y + 24;
-    if (top + 60 > winHeight - 8) top = winHeight - 68;
-    if (top < safeTop + 8) top = safeTop + 8;
-    bubbleStyle.value = `left: ${Math.round(left)}px; top: ${Math.round(top)}px;`;
+    const height = 62;
+    bubbleBelow.value = y - 76 < safeTop + 12 && y + 24 + height <= winHeight - 8;
+    const top = Math.max(safeTop + 8, Math.min(bubbleBelow.value ? y + 24 : y - 76, winHeight - height - 8));
+    bubbleStyle.value = "left: " + Math.round(left) + "px; top: " + Math.round(top) + "px;";
+    bubbleArrowStyle.value = "left: " + Math.round(Math.max(12, Math.min(x - left, width - 12))) + "px;";
     bubbleVisible.value = true;
+  }
+
+  function openCardBubble(key: string, id: string, x: number, y: number): void {
+    if (key.length == 0 || id.length == 0) {
+      return;
+    }
+    lastLongPressAt = Date.now();
+    activeCardKey.value = key;
+    activeCardId.value = id;
+    showBubble(x, y);
+  }
+
+  function onFilterTagLongPress(name: string, eventValue: Any): void {
+    if (!tagPanelOpen.value || selectMode.value || bulkMode.value || deleteSheetVisible.value) return;
+    const event = eventValue as UniTouchEvent;
+    if (event.touches.length == 0 && (event.changedTouches == null || event.changedTouches.length == 0)) return;
+    readPressPoint(event);
+    lastLongPressAt = Date.now();
+    activeBubbleTag.value = name;
+    showBubble(pressStartX, pressStartY);
+  }
+
+  function onFilterTagTap(name: string): void {
+    if (bubbleVisible.value || Date.now() - lastLongPressAt < 350) return;
+    selectTag(name);
   }
 
   function cardHasBody(item: FavoriteRow): boolean {
@@ -1320,13 +1366,8 @@
     clearLongPressTimer();
   }
 
-  function closeBubble(): void {
-    bubbleVisible.value = false;
-    activeCardKey.value = "";
-    activeCardId.value = "";
-  }
-
   function onBubbleMaskTouchEnd(): void {
+    if (activeBubbleTag.value.length > 0 && Date.now() - lastLongPressAt < 350) return;
     closeBubble();
   }
 
@@ -1404,7 +1445,45 @@
     openFavoriteForward(built, rows.length);
   }
 
+  async function deleteTag(name: string): Promise<void> {
+    const stamp = listSession;
+    if (deleting.value || deleteSheetVisible.value || name.length == 0 || stamp != getImSessionStamp()) return;
+    deleting.value = true;
+    try {
+      const res = await apiFavoriteDeleteTag(name);
+      if (componentUnmounted || stamp != getImSessionStamp()) return;
+      if (apiResCode(res) != SUCCESS_CODE || apiResData<any>(res) === false) {
+        const message = apiResMessage(res);
+        uni.showToast({ title: message.length > 0 ? message : t("Mobile.Favorite.deleteFailed"), icon: "none" });
+        return;
+      }
+      tags.value = tags.value.filter((tag: FavoriteTagCount): boolean => tag.tagName != name);
+      if (activeTags.value.includes(name)) {
+        applyTagSelection(activeTags.value.filter((tag: string): boolean => tag != name));
+      } else {
+        reloadList(false, false);
+      }
+      loadSummary();
+    } catch (_e) {
+      if (!componentUnmounted && stamp == getImSessionStamp()) {
+        uni.showToast({ title: t("Mobile.Favorite.deleteFailed"), icon: "none" });
+      }
+    } finally {
+      deleting.value = false;
+    }
+  }
+
   function onBubbleAction(key: string): void {
+    const tagName = activeBubbleTag.value;
+    if (tagName.length > 0) {
+      closeBubble();
+      if (key == "renameTag") {
+        uni.navigateTo({ url: "/pages/favorite/favorite-tag-rename?name=" + encodeURIComponent("tag:" + tagName) });
+      } else if (key == "deleteTag") {
+        deleteTag(tagName);
+      }
+      return;
+    }
     if (key == "forward") {
       const itemId = activeCardId.value;
       closeBubble();
@@ -2092,6 +2171,21 @@
     font-size: 14px;
   }
 
+  .favorite__filter-tag-text {
+    line-height: 18px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    // #ifdef APP
+    lines: 2;
+    // #endif
+    // #ifndef APP
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    overflow-wrap: anywhere;
+    // #endif
+  }
+
   .favorite__filter-tile-text--active {
     color: #000000;
   }
@@ -2436,6 +2530,11 @@
     margin-left: -5px;
     background-color: #4a4a50;
     transform: rotate(45deg);
+  }
+
+  .favorite__bubble-arrow--top {
+    top: -5px;
+    bottom: auto;
   }
 
   .favorite__bubble-action {

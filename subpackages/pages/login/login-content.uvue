@@ -95,7 +95,7 @@ import { apiResCode, apiResData, apiResMessage } from "@/utils/apiResponse";
 import { clearAccessToken, saveAccessToken } from "@/utils/authSession";
 import { AUTH_TRACE_SITE_SWITCHED, recordDiagnosticLoginShown, trackDiagnostic } from "@/utils/diagnostics/index";
 import { appLoginPolicy } from "@/utils/aliyunCaptcha";
-import { appForegroundRevision } from "@/utils/appLifecycle";
+import { appForegroundRevision, isAppInBackground } from "@/utils/appLifecycle";
 // #ifdef H5 || WEB
 import { finishBrowserLogin } from "@/utils/idpNavigation";
 // #endif
@@ -142,6 +142,29 @@ let retryAfterRefresh = false;
 let networkListener: number | null = null;
 let wasOffline = false;
 let loginMounted = false;
+let configRetryTimer: number | null = null;
+let configRetryDelay = 2000;
+
+function cancelConfigRetry(): void {
+  const timer = configRetryTimer;
+  if (timer != null) clearTimeout(timer);
+  configRetryTimer = null;
+}
+
+// 断网冷启动可能漏掉联网事件，或者收到事件时网络仍不可用。
+// 只在登录页重试失败的配置请求，不重放用户的发码或登录动作。
+function scheduleConfigRetry(): void {
+  if (!loginMounted || currentFormType.value != "login" || isAppInBackground()) return;
+  const generation = configGeneration;
+  const origin = getApiBaseUrl();
+  configRetryTimer = setTimeout(() => {
+    configRetryTimer = null;
+    if (!loginMounted || currentFormType.value != "login" || isAppInBackground()) return;
+    if (generation != configGeneration || origin != getApiBaseUrl() || loginPolicy.value.length > 0) return;
+    fetchTenantConfig();
+  }, configRetryDelay);
+  configRetryDelay = Math.min(configRetryDelay * 2, 10000);
+}
 
 function onLoginNetworkChange(event: OnNetworkStatusChangeCallbackResult): void {
   if (!loginMounted) return;
@@ -194,6 +217,8 @@ function applyTenantConfig(data: any | null, siteChanged: boolean = false): void
     configLoading.value = false;
   }
   // #ifdef APP
+  cancelConfigRetry();
+  configRetryDelay = 2000;
   loginPolicy.value = appLoginPolicy(data != null ? data as UTSJSONObject : null);
   // 同站刷新保留已输入的账号、倒计时和常驻 WebView。切站才清空表单。
   if (siteChanged) tenantConfigRevision.value += 1;
@@ -222,6 +247,10 @@ function applyTenantConfig(data: any | null, siteChanged: boolean = false): void
 
 async function fetchTenantConfig(): Promise<void> {
   if (configLoading.value) return;
+  // #ifdef APP
+  cancelConfigRetry();
+  let requestFailed = false;
+  // #endif
   retryAfterRefresh = false;
   configLoading.value = true;
   const origin = getApiBaseUrl();
@@ -237,6 +266,9 @@ async function fetchTenantConfig(): Promise<void> {
     }
   } catch (_error) {
     // 切站或卸载后，旧请求失败不能清除新站点的登录策略。
+    // #ifdef APP
+    requestFailed = true;
+    // #endif
     if (generation == configGeneration) loginPolicy.value = "";
   } finally {
     if (generation == configGeneration) {
@@ -244,6 +276,8 @@ async function fetchTenantConfig(): Promise<void> {
       // #ifdef APP
       if (retryAfterRefresh && !wasOffline && loginPolicy.value.length == 0 && currentFormType.value == "login") {
         fetchTenantConfig();
+      } else if (requestFailed && origin == getApiBaseUrl()) {
+        scheduleConfigRetry();
       }
       // #endif
     }
@@ -259,6 +293,9 @@ const handleEnterpriseLogin = () => {
 const handleDomainBack = () => {
   domainError.value = "";
   currentFormType.value = "login";
+  // #ifdef APP
+  if (loginPolicy.value.length == 0) fetchTenantConfig();
+  // #endif
 };
 
 const handleClearDomain = () => {
@@ -415,6 +452,7 @@ onUnmounted(() => {
   configGeneration += 1;
   // #ifdef APP
   loginMounted = false;
+  cancelConfigRetry();
   const listener = networkListener;
   if (listener != null) uni.offNetworkStatusChange(listener);
   networkListener = null;

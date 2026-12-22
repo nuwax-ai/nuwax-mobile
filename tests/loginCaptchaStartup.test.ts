@@ -32,6 +32,7 @@ function mount() {
   const cleanup: (() => void)[] = [];
   const updates: (() => void)[] = [];
   const appForegroundRevision = { value: 0 };
+  const isAppInBackground = vi.fn(() => false);
   function watch(read: () => unknown, changed: (next: unknown) => void) {
     let previous = read();
     updates.push(() => {
@@ -46,7 +47,7 @@ function mount() {
     getCurrentInstance: noop, appLoginPolicy, appCaptchaResult, isImageCaptchaEnabled, imageCaptchaValidationKey,
     apiResCode, apiResData, LoginFieldType, SendCode, apiTenantConfig, apiSendCode, apiLogin,
     SUCCESS_CODE: '0000', TENANT_CONFIG_INFO: 'config',
-    appForegroundRevision, setTimeout, clearTimeout, Date,
+    appForegroundRevision, isAppInBackground, setTimeout, clearTimeout, Date,
     uni: {
       onNetworkStatusChange: (fn: typeof network) => { network = fn; return 17; },
       offNetworkStatusChange,
@@ -75,10 +76,55 @@ function mount() {
   const foreground = () => { appForegroundRevision.value++; flush(); };
   const online = (isConnected: boolean) => network({ isConnected });
   const unmount = () => cleanup.forEach(fn => fn());
-  return { start, page, child, post, round, flush, online, unmount, foreground, offNetworkStatusChange, apiTenantConfig, apiSendCode, apiLogin };
+  return { start, page, child, post, round, flush, online, unmount, foreground, isAppInBackground, offNetworkStatusChange, apiTenantConfig, apiSendCode, apiLogin };
 }
 
 describe('NW-049 App 首次发码', () => {
+  it('断网启动且一直没有联网回调，延迟恢复后保留输入，用户点击才出现滑块', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const f = mount();
+      f.apiTenantConfig.mockRejectedValue(new Error('offline'));
+      f.start();
+      await settle();
+      await vi.advanceTimersByTimeAsync(90000);
+      expect(f.page.loginPolicy.value).toBe('');
+      expect(f.apiTenantConfig.mock.calls.length).toBeLessThan(15);
+      f.apiTenantConfig.mockResolvedValue(ok(enabled));
+      await vi.advanceTimersByTimeAsync(10000);
+      expect(f.page.loginPolicy.value).not.toBe('');
+      expect(f.child.phoneNumber.value).toBe('13000000000');
+      expect(f.child.showAppCaptcha.value).toBe(false);
+      expect(vi.getTimerCount()).toBe(0);
+      f.child.handleGetCode();
+      expect(f.child.showAppCaptcha.value).toBe(true);
+      expect(f.apiSendCode).not.toHaveBeenCalled();
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('联网过早再次失败，后台暂停重试，回前台刷新，卸载后取消', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const f = mount();
+      f.apiTenantConfig.mockRejectedValue(new Error('offline'));
+      f.start();
+      await settle();
+      f.online(true);
+      await settle();
+      f.isAppInBackground.mockReturnValue(true);
+      await vi.advanceTimersByTimeAsync(15000);
+      expect(f.apiTenantConfig).toHaveBeenCalledTimes(2);
+      f.isAppInBackground.mockReturnValue(false);
+      f.foreground();
+      await settle();
+      expect(f.apiTenantConfig).toHaveBeenCalledTimes(3);
+      expect(vi.getTimerCount()).toBe(1);
+      f.unmount();
+      expect(vi.getTimerCount()).toBe(0);
+      expect(f.apiSendCode).not.toHaveBeenCalled();
+    } finally { vi.useRealTimers(); }
+  });
+
   it('缓存关闭、首拉失败，恢复后原地重试只取一次策略，滑块通过才发一次', async () => {
     const f = mount();
     f.apiTenantConfig.mockRejectedValueOnce(new Error('offline')).mockResolvedValueOnce(ok(enabled));
@@ -229,6 +275,7 @@ describe('NW-049 App 首次发码', () => {
         expect(f.apiSendCode).toHaveBeenCalledTimes(mode === 'same' ? 1 : 0);
         if (mode === 'same') expect(f.apiSendCode.mock.calls[0][0].captchaVerifyParam).toBe('first');
         expect(f.child.showAppCaptcha.value).toBe(false);
+        if (mode === 'failure') f.unmount();
         expect(vi.getTimerCount()).toBe(0);
       } finally { vi.useRealTimers(); }
     },

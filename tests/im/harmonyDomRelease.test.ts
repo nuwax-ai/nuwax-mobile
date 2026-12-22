@@ -399,6 +399,35 @@ describe("Harmony detached DOM release", () => {
     expect(disposed).toHaveLength(6);
   });
 
+  it("releases nodes added and removed by an independently updating vote card", () => {
+    const loading = element("loading", "TEXT");
+    const card = element("vote-card", "VIEW", [loading]);
+    const row = element("row", "VIEW", [card]);
+    element("slot", "VIEW", [row]);
+    const disposed: FakeNode[] = [];
+    const wait = holder();
+    const queue = new Core.ReleaseQueue(tracking(disposed).dispose, wait.defer);
+    const rowRelease = new Core.DetachedDomReleaser((): FakeNode => row, queue);
+    const cardRelease = new Core.DetachedDomReleaser((): FakeNode => card, queue);
+    rowRelease.sweep();
+    cardRelease.sweep();
+
+    // 详情加载完成：卡片更新，不触发消息行更新。
+    remove(loading);
+    const retry = element("retry", "TEXT");
+    retry.parentNode = card;
+    card.children.push(retry);
+    cardRelease.sweep();
+    runAll(wait.tasks);
+    expect(labelled(disposed)).toEqual(["loading"]);
+
+    // 重试节点又被卡片自己的渲染移除，消息行自首次挂载以来仍未更新。
+    remove(retry);
+    cardRelease.sweep();
+    runAll(wait.tasks);
+    expect(labelled(disposed)).toEqual(["loading", "retry"]);
+  });
+
   it("also releases nodes a child removed after the last sweep when the owner unmounts", () => {
     const row = chatRow();
     const picture = row.children[2];

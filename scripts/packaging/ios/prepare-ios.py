@@ -111,7 +111,9 @@ int main(int argc, char * argv[]) {
 }
 @end
 ''')
+from ios_url_schemes import merge_query_schemes
 info=plistlib.loads((APP/'Info.plist').read_bytes())
+merge_query_schemes(info, MANIFEST)
 version=json.loads((RES/'__UNI__8BF05E4/www/manifest.json').read_text())['version']
 info.update(CFBundleIdentifier='$(PRODUCT_BUNDLE_IDENTIFIER)',CFBundleExecutable='$(EXECUTABLE_NAME)',CFBundleName='$(PRODUCT_NAME)',CFBundlePackageType='APPL',CFBundleInfoDictionaryVersion='6.0',
  CFBundleDisplayName='Nuwax VoIP Test',CFBundleShortVersionString=str(version['name']),CFBundleVersion=str(version['code']),NuwaxVoipDeviceTest=True,

@@ -9,10 +9,32 @@
  */
 import { ImMergeItem, ImMergeMedia } from "@/types/interfaces/imMergeItem";
 import { classifyKind, isValidKind } from "@/utils/imChatAttachments";
+import { ImLocationCard, parseImLocationCard } from "@/utils/im/imLocationCard";
+import { parseSharedLocation } from "@/utils/share/sharedLocation";
+
+/** Location content can be a JSON string, a nested location, or the point itself. */
+export function extractFavoriteLocation(raw: any | null): ImLocationCard | null {
+  const obj = parseDetailObject(raw);
+  if (obj == null) return null;
+  const content = contentObjectOf(raw);
+  const candidates: any[] = [obj["location"], content != null ? content["location"] : null, content, obj];
+  for (let i = 0; i < candidates.length; i++) {
+    const candidate = parseJsonObject(candidates[i]);
+    const point = parseImLocationCard(candidate);
+    if (point != null) return point;
+  }
+  // Older direct shares may have stored an explicit map URI as text/link.
+  const type = readField(obj, ["itemType"]);
+  if (type != "location" && readField(obj, ["source"]) != "direct") return null;
+  const text = content != null ? readField(content, ["url", "text"]) : "";
+  return parseSharedLocation(text.length > 0 ? text : readField(obj, ["url", "summary"]));
+}
 
 export class FavoriteMergedRecord {
   title: string = "";
   convId: string = "";
+  conversationType: string = "";
+  conversationAvatar: string = "";
   items: ImMergeItem[] = [] as ImMergeItem[];
 }
 
@@ -114,7 +136,8 @@ export function extractFavoriteDetailFileUrl(raw: any | null): string {
   }
   // 兜底：只有 fileKey 时拼平台文件入口
   if (obj != null) {
-    const key = readField(obj, ["fileKey"]);
+    let key = readField(obj, ["fileKey"]);
+    if (key.length == 0 && content != null) key = readField(content, ["fileKey"]);
     if (key.length > 0) {
       return key.indexOf("/") == 0 ? key : `/api/f/${key}`;
     }
@@ -414,14 +437,32 @@ function readFavoriteSenderAvatar(obj: UTSJSONObject): string {
   return sender != null ? readField(sender, ["avatar", "avatarUrl"]) : "";
 }
 
-export function extractFavoriteDetailSenderAvatar(raw: any | null): string {
-  const detail = parseDetailObject(raw);
-  if (detail != null) {
-    const avatar = readFavoriteSenderAvatar(detail);
-    if (avatar.length > 0) return avatar;
-  }
+export class FavoriteMessageOrigin {
+  senderId: string = "";
+  senderName: string = "";
+  senderAvatar: string = "";
+  sendTime: number = 0;
+}
+
+export function extractFavoriteMessageOrigin(raw: any | null): FavoriteMessageOrigin {
+  const result = new FavoriteMessageOrigin();
   const content = contentObjectOf(raw);
-  return content != null ? readFavoriteSenderAvatar(content) : "";
+  const detail = parseDetailObject(raw);
+  if (detail != null && readField(detail, ["itemType"]) == "chat_record") return result;
+  const origin = content != null ? parseJsonObject(content["origin"]) : null;
+  if (origin != null) {
+    result.senderId = readField(origin, ["senderId"]);
+    result.senderName = readField(origin, ["senderName"]);
+    result.senderAvatar = readFavoriteSenderAvatar(origin);
+    result.sendTime = parseTimeValue(origin["time"]);
+  }
+  if (result.senderAvatar.length == 0 && detail != null) result.senderAvatar = readFavoriteSenderAvatar(detail);
+  if (result.senderAvatar.length == 0 && content != null) result.senderAvatar = readFavoriteSenderAvatar(content);
+  return result;
+}
+
+export function extractFavoriteDetailSenderAvatar(raw: any | null): string {
+  return extractFavoriteMessageOrigin(raw).senderAvatar;
 }
 
 function parseMergeRecordItem(raw: any | null): ImMergeItem | null {
@@ -520,6 +561,11 @@ function itemsArrayOf(raw: any | null): any[] | null {
   return null;
 }
 
+export function favoriteConversationTitle(raw: any | null): string {
+  const content = contentObjectOf(raw);
+  return content != null ? readField(content, ["conversationTitle"]) : "";
+}
+
 /** 解析聊天记录/合并转发类收藏详情为合并转发详情页可用的记录结构。 */
 export function parseFavoriteDetailMergedRecord(raw: any | null): FavoriteMergedRecord {
   const record = new FavoriteMergedRecord();
@@ -528,7 +574,9 @@ export function parseFavoriteDetailMergedRecord(raw: any | null): FavoriteMerged
   record.convId = extractFavoriteDetailSourceRef(raw);
   let title = "";
   if (content != null) {
-    title = readField(content, ["title", "mergeTitle", "name"]);
+    title = readField(content, ["conversationTitle", "title", "mergeTitle", "name"]);
+    record.conversationType = readField(content, ["conversationType"]);
+    record.conversationAvatar = readField(content, ["conversationAvatar"]);
     if (title.length == 0) {
       const bodyObj = parseJsonObject(content["body"]);
       if (bodyObj != null) {

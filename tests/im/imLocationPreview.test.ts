@@ -60,6 +60,9 @@ it("链接位置保留来源消息供收藏，但不把文本消息当作位置�
   openLocationPreview(new ImLocationCard(), false, "123", "", "456");
   const id = navigateTo.mock.calls[0][0].url.split("=")[1];
   expect(takeLocationPreview(id)).toMatchObject({ convId: "123", msgId: "", favoriteMsgId: "456" });
+  openLocationPreview(new ImLocationCard(), false, "", "", "", true);
+  const favoriteId = navigateTo.mock.calls[1][0].url.split("=")[1];
+  expect(takeLocationPreview(favoriteId)).toMatchObject({ favorited: true, convId: "", msgId: "" });
 });
 
 const demoUrl = locationMapUrl(new ImLocationCard(), true);

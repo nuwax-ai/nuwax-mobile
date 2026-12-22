@@ -23,6 +23,7 @@ import {
 } from "@/utils/favorite.uts";
 import {
   apiFavoriteAddChatRecord,
+  apiFavoriteAddDirect,
   apiFavoriteAddImMessage,
   apiFavoriteAddNote,
   apiFavoriteDelete,
@@ -37,7 +38,9 @@ import { getFavoriteSourceMeta } from "@/utils/favoriteSourceStore.uts";
 import { getFavoriteRevision } from "@/servers/favorite.uts";
 import {
   extractFavoriteDetailBodyText,
+  extractFavoriteLocation,
   extractFavoriteDetailSenderAvatar,
+  extractFavoriteMessageOrigin,
   buildFavoriteChatRecordItemsJson,
   resolveMergeItemSenderId,
   extractFavoriteEditableText,
@@ -1107,4 +1110,74 @@ describe("收藏列表", () => {
       });
     });
   });
+});
+
+it("sends direct resource fields and itemType to the favorite endpoint", async () => {
+  requestMock.mockResolvedValue({ code: "0000", data: { id: "1" } });
+  await apiFavoriteAddDirect("video", { fileKey: "clip.mp4", fileUrl: "/api/f/clip.mp4", mimeType: "video/mp4" });
+  expect(requestMock).toHaveBeenLastCalledWith({
+    url: "/api/favorite/add", method: "POST", suppressErrorToast: true,
+    data: { source: "direct", itemType: "video", fileKey: "clip.mp4", fileUrl: "/api/f/clip.mp4", mimeType: "video/mp4" },
+  });
+});
+
+it("hides the placeholder in new and legacy direct media favorites", () => {
+  const rows = parseFavoriteListData({ items: [
+    { id: "1", source: "direct", itemType: "image", summary: "分享", fileKey: "photo.png" },
+    { id: "2", source: "direct", itemType: "markdown", title: "分享", summary: "分享\n\n![video](/api/f/clip.mp4)" },
+    { id: "3", source: "direct", itemType: "text", summary: "分享" },
+  ] }, new Date()).rows;
+  expect(rows[0]).toMatchObject({ primaryText: "", coverUrl: "/api/f/photo.png" });
+  expect(rows[1]).toMatchObject({ primaryText: "", secondaryText: "", noteCoverIsVideo: true });
+  expect(rows[2].primaryText).toBe("分享");
+});
+
+it("reads senders from origin for single messages and from each item for merged records", () => {
+  const time = "2026-12-20T10:00:00Z";
+  const sender = { senderId: "225429701454200828", senderName: "雷哥", senderAvatar: "/api/f/avatar", time };
+  const single = { itemType: "text", content: JSON.stringify({ text: "你好", origin: sender }) };
+  expect(extractFavoriteMessageOrigin(single)).toMatchObject({ senderId: sender.senderId, senderName: sender.senderName, senderAvatar: sender.senderAvatar, sendTime: Date.parse(time) });
+  expect(readFavoriteSourceName(single)).toBe("雷哥");
+  const merged = { itemType: "chat_record", content: { conversationTitle: "产品群", conversationType: "GROUP",
+    conversationAvatar: "/api/f/group", items: [{ ...sender, role: "USER", text: "你好", attachments: [], location: null }] } };
+  expect(readFavoriteSourceName(merged)).toBe("产品群");
+  expect(parseFavoriteDetailMergedRecord(merged)).toMatchObject({
+    title: "产品群", conversationType: "GROUP", conversationAvatar: "/api/f/group", items: [
+      { senderId: sender.senderId, senderName: sender.senderName, senderAvatar: sender.senderAvatar, sendTime: Date.parse(time) },
+    ],
+  });
+});
+
+
+it("presents direct article links and recoverable older favorites as cards", () => {
+  const url = "https://m.toutiao.com/is/example/";
+  const rows = parseFavoriteListData({ items: [
+    { id: "71", source: "direct", itemType: "link", content: { actionUrl: url } },
+    { id: "72", source: "direct", itemType: "text", title: "文章标题", summary: "推荐阅读 " + url + "。" },
+    { id: "73", source: "direct", itemType: "markdown", summary: "[文章标题](" + url + ")" },
+    { id: "74", source: "direct", itemType: "markdown", summary: "说明\n![image](/api/f/cover.jpg)" },
+  ] }, new Date()).rows;
+  expect(rows.slice(0, 3).map(row => [row.linkUrl, row.showSharedLinkCard, row.isNote])).toEqual(
+    Array.from({ length: 3 }, () => [url, true, false]));
+  expect(rows[0].primaryText).toBe("m.toutiao.com");
+  expect(rows[2].primaryText).toBe("文章标题");
+  expect(rows[3].isNote).toBe(true);
+});
+
+it("extracts valid location content across list/detail shapes and preserves hydrated points", () => {
+  const point = { latitude: 30.5, longitude: 104.1, name: "广场", address: "成都" };
+  for (const content of [point, { location: point }, JSON.stringify({ location: JSON.stringify(point) })]) {
+    expect(extractFavoriteLocation({ itemType: "location", content })).toMatchObject(point);
+  }
+  expect(extractFavoriteLocation({ itemType: "location", location: point })).toMatchObject(point);
+  expect(extractFavoriteLocation({ itemType: "location", content: { location: { name: "缺少坐标" } } })).toBeNull();
+  expect(extractFavoriteLocation({ itemType: "location", content: { latitude: 91, longitude: 104 } })).toBeNull();
+  const previous = parseFavoriteListData({ items: [{ id: "90", itemType: "location", content: { location: point } }] }, new Date()).rows;
+  expect(previous[0]).toMatchObject({ location: point, isNote: false, typeLabel: "位置" });
+  const next = parseFavoriteListData({ items: [{ id: "90", itemType: "location" }] }, new Date()).rows;
+  reuseFavoriteListDetails(next, previous);
+  expect(next[0].location).toMatchObject(point);
+  const legacy = parseFavoriteListData({ items: [{ id: "91", itemType: "text", source: "direct",
+    summary: "https://uri.amap.com/marker?position=104.1,30.5&name=广场" }] }, new Date()).rows[0];
+  expect(legacy).toMatchObject({ itemType: "location", location: { latitude: 30.5, longitude: 104.1 }, isNote: false });
 });

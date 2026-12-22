@@ -8,6 +8,10 @@
  */
 import { t as translateFn, emptyI18nParams, toI18nParams } from "@/utils/i18n";
 import { formatFileSize, fileTypeLabelOf } from "@/utils/imFileCard";
+import { extractFavoriteMessageOrigin, favoriteConversationTitle, extractFavoriteDetailFileUrl, extractFavoriteLocation } from "@/utils/favoriteDetail.uts";
+import { ImLocationCard } from "@/utils/im/imLocationCard";
+import { isIncomingSharePlaceholder } from "@/utils/share/sharePlaceholder";
+import { singleSharedHttpUrl, sharedLinkCaption, siteNameOfUrl } from "@/utils/share/linkPreview";
 import { FavoriteSourceMeta } from "@/utils/favoriteSourceMeta.uts";
 
 /** 顶部分类页签。itemTypes 为空数组表示不限制类型（全部）。 */
@@ -78,6 +82,9 @@ export class FavoriteRow {
   /** 是否展示链接地址行：仅纯链接展示，卡片类链接不展示地址。 */
   showLinkUrl: boolean = false;
   plainLinkUrl: string = "";
+  showSharedLinkCard: boolean = false;
+  linkSite: string = "";
+  location: ImLocationCard | null = null;
 }
 
 /** 标签及条数（摘要接口返回）。 */
@@ -240,6 +247,10 @@ export function readFavoriteTags(raw: UTSJSONObject): string[] {
 
 /** 读取服务端可能返回的来源字段（列表 DTO 若补充 source/sourceName 时自动生效）。 */
 export function readFavoriteSourceName(raw: UTSJSONObject): string {
+  const serverName = readText(raw, "itemType") == "chat_record"
+    ? favoriteConversationTitle(raw)
+    : extractFavoriteMessageOrigin(raw).senderName;
+  if (serverName.length > 0) return serverName;
   const candidates = [
     "sourceName",
     "convName",
@@ -363,6 +374,18 @@ export function isPureLinkFavorite(row: FavoriteRow): boolean {
 
 /** 链接卡片正文展示：纯链接只展示链接地址，隐藏标题/摘要；否则恢复正常标题/摘要。 */
 export function syncFavoriteLinkText(row: FavoriteRow): void {
+  if (row.showSharedLinkCard) {
+    row.showLinkUrl = false;
+    row.linkSite = siteNameOfUrl(row.linkUrl);
+    const title = sharedLinkCaption(row.title, row.linkUrl);
+    const markdownLink = /^\[([^\]\r\n]+)\]\((https?:\/\/[^\s]+)\)$/i.exec(row.summary);
+    const summary = markdownLink != null && (markdownLink[2] ?? "") == row.linkUrl
+      ? sharedLinkCaption(markdownLink[1] ?? "", row.linkUrl) : sharedLinkCaption(row.summary, row.linkUrl);
+    row.primaryText = title.length > 0 && !isIncomingSharePlaceholder(title)
+      ? title : (summary.length > 0 && !isIncomingSharePlaceholder(summary) ? summary : row.linkSite);
+    row.secondaryText = summary != row.primaryText && !isIncomingSharePlaceholder(summary) ? summary : "";
+    return;
+  }
   if (row.plainLinkUrl.length > 0 && (row.itemType == "link" || (row.itemType == "text" && !row.isNote))) {
     row.linkUrl = row.plainLinkUrl;
     row.primaryText = "";
@@ -849,7 +872,7 @@ export function applyFavoriteLocalMeta(
   if (row.sourceType.length == 0 && localSourceType.length > 0) {
     row.sourceType = localSourceType;
   }
-  row.isNote = row.itemType == "markdown" || (row.sourceType == "direct" && row.itemType == "text");
+  row.isNote = !row.showSharedLinkCard && (row.itemType == "markdown" || (row.sourceType == "direct" && row.itemType == "text"));
 
   if (row.itemType == "chat_record") {
     row.secondaryText = "";
@@ -879,7 +902,7 @@ export function applyFavoriteLocalMeta(
   if (local != null && local.plainLinkUrl.length > 0) {
     row.plainLinkUrl = local.plainLinkUrl;
   }
-  if (row.itemType == "text" && !row.isNote) syncFavoriteLinkText(row);
+  if (row.showSharedLinkCard || (row.itemType == "text" && !row.isNote)) syncFavoriteLinkText(row);
   if (row.itemType == "text" && row.isNote && row.showLinkUrl) {
     row.showLinkUrl = false;
     row.primaryText = row.title.length > 0 ? row.title : row.summary;
@@ -929,12 +952,17 @@ export function applyFavoriteLocalMeta(
       row.coverUrl = noteCover;
     }
     const noteLabels = favoriteNoteAttachmentLabels(`${row.title}\n${row.summary}`);
-    const displayTitle = favoriteCardPlainText(stripFavoriteNoteAttachmentTitle(stripFavoritePreviewAttachments(row.title).trim(), noteLabels)).trim();
-    const displaySummary = favoriteCardPlainText(stripFavoriteNoteAttachmentTitle(stripFavoritePreviewAttachments(row.summary).trim(), noteLabels)).trim();
+    let displayTitle = favoriteCardPlainText(stripFavoriteNoteAttachmentTitle(stripFavoritePreviewAttachments(row.title).trim(), noteLabels)).trim();
+    let displaySummary = favoriteCardPlainText(stripFavoriteNoteAttachmentTitle(stripFavoritePreviewAttachments(row.summary).trim(), noteLabels)).trim();
+    if (row.sourceType == "direct" && noteHasMedia) {
+      if (isIncomingSharePlaceholder(displayTitle)) displayTitle = "";
+      if (isIncomingSharePlaceholder(displaySummary)) displaySummary = "";
+    }
     row.primaryText = displayTitle.length > 0 ? displayTitle : displaySummary;
     row.secondaryText = displayTitle.length > 0 && displaySummary != displayTitle ? displaySummary : "";
     row.metaIcon = "note";
-    row.metaLeftText = myDisplayName.length > 0 ? myDisplayName : row.typeLabel;
+    row.metaLeftText = row.sourceName.length > 0 ? row.sourceName
+      : (myDisplayName.length > 0 ? myDisplayName : row.typeLabel);
     return;
   }
   row.primaryText = favoriteCardPlainText(stripFavoritePreviewAttachments(row.primaryText)).trim();
@@ -983,7 +1011,21 @@ export function mapFavoriteRow(raw: UTSJSONObject, now: Date): FavoriteRow {
     row.sourceType = "im";
   }
   row.sourceName = readFavoriteSourceName(raw);
+  row.location = extractFavoriteLocation(raw);
+  if (row.location != null) {
+    row.itemType = "location";
+    row.typeLabel = translateFn(favoriteTypeLabelKey("location"), emptyI18nParams(), "");
+  }
   row.isNote = row.itemType == "markdown" || (row.sourceType == "direct" && row.itemType == "text");
+  if (row.sourceType == "direct" && (row.itemType == "link" || row.itemType == "text" || row.itemType == "markdown")) {
+    if (row.linkUrl.length == 0) row.linkUrl = extractFavoriteDetailLinkUrl(raw);
+    // 旧版单链接收藏可能存成一行 Markdown 链接。含附件或多段正文的笔记沿用笔记展示。
+    const legacyLink = row.itemType == "markdown" ? /^\[([^\]\r\n]+)\]\((https?:\/\/[^\s]+)\)$/i.exec(row.summary) : null;
+    if (legacyLink != null && row.linkUrl.length == 0) row.linkUrl = legacyLink[2] ?? "";
+    if (row.linkUrl.length == 0 && row.itemType != "markdown") row.linkUrl = singleSharedHttpUrl(row.summary + "\n" + row.title);
+    row.showSharedLinkCard = row.linkUrl.length > 0 && (row.itemType != "markdown" || legacyLink != null);
+    if (row.showSharedLinkCard) row.isNote = false;
+  }
   if (row.itemType == "link" && row.linkUrl.length == 0) {
     row.linkUrl = extractFavoritePlainLink(row.title);
     if (row.linkUrl.length == 0) row.linkUrl = extractFavoritePlainLink(row.summary);
@@ -1004,9 +1046,11 @@ export function mapFavoriteRow(raw: UTSJSONObject, now: Date): FavoriteRow {
   }
 
   row.isMedia = row.itemType == "image" || row.itemType == "video";
+  if (row.itemType == "image" && row.coverUrl.length == 0) row.coverUrl = extractFavoriteDetailFileUrl(raw);
   if (row.isMedia) {
     // 图片/视频不展示图片名称；如接口带摘要且与标题不同，作为说明文字保留
-    row.primaryText = row.summary.length > 0 && row.summary != row.title ? row.summary : "";
+    row.primaryText = row.summary.length > 0 && row.summary != row.title &&
+      !(row.sourceType == "direct" && isIncomingSharePlaceholder(row.summary)) ? row.summary : "";
     row.secondaryText = "";
   } else if (row.itemType == "chat_record") {
     // 合并转发/聊天记录：标题 + 最多两条消息预览（服务端若给摘要按行拆分）
@@ -1172,9 +1216,14 @@ export function reuseFavoriteListDetails(rows: FavoriteRow[], previous: Favorite
     const cached = byKey.get(row.key);
     if (cached == null || cached.itemType != row.itemType) continue;
     if (row.sourceName.length == 0) row.sourceName = cached.sourceName;
+    if (row.itemType == "location" && row.location == null) row.location = cached.location;
     if (row.itemType == "video" && row.coverUrl.length == 0) row.coverUrl = cached.coverUrl;
-    if (row.itemType == "link") {
+    if (row.itemType == "link" || row.showSharedLinkCard) {
       if (row.linkUrl.length == 0) row.linkUrl = cached.linkUrl;
+      if (row.showSharedLinkCard && cached.showSharedLinkCard && row.linkUrl == cached.linkUrl) {
+        if (row.coverUrl.length == 0) row.coverUrl = cached.coverUrl;
+
+      }
       if (row.plainLinkUrl.length == 0) row.plainLinkUrl = cached.plainLinkUrl;
       syncFavoriteLinkText(row);
     }
@@ -1224,7 +1273,7 @@ export function extractFavoriteDetailLinkUrl(raw: any | null): string {
   if (obj == null) {
     return "";
   }
-  const keys = ["url", "linkUrl", "sourceUrl", "targetUrl", "href", "link"];
+  const keys = ["url", "linkUrl", "sourceUrl", "targetUrl", "actionUrl", "href", "link"];
   for (let i = 0; i < keys.length; i++) {
     const direct = readText(obj, keys[i]).trim();
     if (direct.length > 0) {

@@ -3,10 +3,27 @@
     <custom-nav-bar :title="t('Mobile.Auth.appTitle')" hasSafetyZone center-title :show-back="!saving && !forwarding" />
     <scroll-view class="incoming-share__body" direction="vertical">
       <view v-if="session != null" class="incoming-share__content">
-        <view class="incoming-share__preview">
-          <image v-if="imagePath.length > 0" class="incoming-share__image" :src="imagePath" mode="aspectFit" />
+        <view v-if="location != null" class="incoming-share__preview">
+          <chat-location-card :location="location!" :allow-tiles="true" hide-sent @open="previewLocation" />
+        </view>
+        <view v-else-if="linkUrl.length > 0" class="incoming-share__preview">
+          <view class="incoming-share__link">
+            <view class="incoming-share__link-text">
+              <text class="incoming-share__link-title" :lines="2">{{ linkTitle }}</text>
+              <text v-if="linkDescription.length > 0" class="incoming-share__link-description" :lines="2">{{ linkDescription }}</text>
+              <text class="incoming-share__link-source" :lines="1">{{ linkSource }}</text>
+            </view>
+            <image v-if="linkCoverUrl.length > 0 && !linkCoverFailed"
+              class="incoming-share__link-cover" :src="linkCoverUrl" mode="aspectFill" @error="linkCoverFailed = true" />
+            <view v-else class="incoming-share__link-cover incoming-share__link-icon">
+              <svg-icon name="icon-Link" size="24" unit="px" color="#686872" />
+            </view>
+          </view>
+        </view>
+        <view v-else-if="showPreview" class="incoming-share__preview">
+          <image v-if="previewPath.length > 0" class="incoming-share__image" :src="previewPath" mode="aspectFit" @error="hideMediaPreview" />
           <text v-if="previewText.length > 0" class="incoming-share__text">{{ previewText }}</text>
-          <view v-else-if="imagePath.length == 0 && previewFileName.length > 0" class="incoming-share__file-icon">
+          <view v-else-if="previewPath.length == 0 && previewFileName.length > 0" class="incoming-share__file-icon">
             <file-type-icon :file-name="previewFileName" size="60" unit="px" />
           </view>
         </view>
@@ -44,9 +61,18 @@ import { ref, computed } from "vue";
 import { onLoad, onReady, onUnload, onBackPress } from "@dcloudio/uni-app";
 import FileTypeIcon from "@/components/file-type-icon/file-type-icon.uvue";
 import { t as translateFn, emptyI18nParams } from "@/utils/i18n";
-import { ImForwardSession, takeImForwardSession, openImForward } from "@/utils/im/imForwardSession";
+import { ImForwardAttachment, ImForwardSession, takeImForwardSession, openImForward } from "@/utils/im/imForwardSession";
 import { finishIncomingShare } from "@/utils/share/incomingShare";
+import { isIncomingSharePlaceholder } from "@/utils/share/sharePlaceholder";
+import { loadSharedLinkPreview, SharedLinkPreview, siteNameOfUrl, singleSharedHttpUrl, sharedLinkCaption } from "@/utils/share/linkPreview";
 import { IncomingShareFavorite } from "@/utils/share/incomingShareFavorite";
+import ChatLocationCard from "@/components/im-message-cards/chat-location-card.uvue";
+import { ImLocationCard } from "@/utils/im/imLocationCard";
+import { openLocationPreview } from "@/utils/im/imLocationPreview";
+import { getImSessionStamp } from "@/utils/im/imSessionScope";
+// #ifdef APP
+import { buildVideoCover, deleteVideoCover } from "@/uni_modules/nuwax-video-cover";
+// #endif
 
 const t = (key: string): string => translateFn(key, emptyI18nParams(), "");
 const session = ref<ImForwardSession | null>(null);
@@ -54,26 +80,107 @@ const saving = ref(false);
 const forwarding = ref(false);
 const saved = ref(false);
 const errorText = ref("");
+const previewPath = ref("");
+const linkPreview = ref<SharedLinkPreview | null>(null);
+const linkCoverFailed = ref(false);
+const location = ref<ImLocationCard | null>(null);
+function previewLocation(): void {
+  const point = location.value;
+  if (point != null && !saving.value && !forwarding.value) openLocationPreview(point, false);
+}
+const linkCoverUrl = computed((): string => {
+  const preview = linkPreview.value;
+  return preview != null ? preview.imageUrl : "";
+});
 let favorite: IncomingShareFavorite | null = null;
 let transferred = false;
 let disposed = false;
+let videoCoverPath = "";
 
-const imagePath = computed((): string => {
+const linkUrl = computed((): string => {
+  const current = session.value;
+  return current != null && current.attachments.length == 0 && !current.shareHasMarkdown
+    ? singleSharedHttpUrl(current.shareBody) : "";
+});
+const linkSource = computed((): string => {
+  const preview = linkPreview.value;
+  if (preview != null && preview.siteName.length > 0) return preview.siteName;
+  const current = session.value;
+  return current != null && current.sourceAppName.length > 0 ? current.sourceAppName : siteNameOfUrl(linkUrl.value);
+});
+const linkTitle = computed((): string => {
+  const preview = linkPreview.value;
+  if (preview != null && preview.title.length > 0) return preview.title;
+  const current = session.value;
+  if (current != null && current.linkTitle.length > 0 && !isIncomingSharePlaceholder(current.linkTitle)) return current.linkTitle;
+  return siteNameOfUrl(linkUrl.value);
+});
+const linkDescription = computed((): string => {
+  const preview = linkPreview.value;
+  if (preview != null && preview.desc.length > 0) return preview.desc;
   const current = session.value;
   if (current == null) return "";
+  const caption = sharedLinkCaption(current.shareBody, linkUrl.value);
+  return caption != linkTitle.value && !isIncomingSharePlaceholder(caption) ? caption : "";
+});
+
+const mediaPreview = computed((): ImForwardAttachment | null => {
+  const current = session.value;
+  if (current == null) return null;
   for (let i = 0; i < current.attachments.length; i++) {
-    if (current.attachments[i].kind == "image") return current.attachments[i].localPath;
+    const attachment = current.attachments[i];
+    if (attachment.kind == "image" || attachment.kind == "video") return attachment;
   }
-  return "";
+  return null;
 });
 const previewText = computed((): string => {
   const current = session.value;
-  return current != null ? current.shareBody.substring(0, 500) : "";
+  if (current == null) return "";
+  const text = current.shareBody.trim();
+  if (isIncomingSharePlaceholder(text)) return "";
+  return text.substring(0, 500);
 });
 const previewFileName = computed((): string => {
   const current = session.value;
   return current != null && current.attachments.length > 0 ? current.attachments[0].fileName : "";
 });
+const showPreview = computed((): boolean => {
+  if (mediaPreview.value != null) return previewPath.value.length > 0;
+  return previewText.value.length > 0 || previewFileName.value.length > 0;
+});
+
+function hideMediaPreview(): void {
+  previewPath.value = "";
+  // #ifdef APP
+  const path = videoCoverPath;
+  videoCoverPath = "";
+  if (path.length > 0) deleteVideoCover(path);
+  // #endif
+}
+
+function loadMediaPreview(): void {
+  const attachment = mediaPreview.value;
+  if (attachment == null) return;
+  if (attachment.kind == "image") {
+    previewPath.value = attachment.localPath;
+    return;
+  }
+  // #ifdef APP
+  try {
+    buildVideoCover(attachment.localPath, (path: string, _seconds: number): void => {
+      if (path.length == 0) return;
+      if (disposed || saved.value) {
+        deleteVideoCover(path);
+        return;
+      }
+      videoCoverPath = path;
+      previewPath.value = path;
+    }, false);
+  } catch (_error) {
+    // 取帧失败时预览区保持隐藏，仍可转发和收藏原文件。
+  }
+  // #endif
+}
 
 function forwardShare(): void {
   const current = session.value;
@@ -106,7 +213,7 @@ async function favoriteShare(): Promise<void> {
   saving.value = true;
   errorText.value = "";
   try {
-    await task.save(current);
+    await task.save(current, linkPreview.value);
     saved.value = true;
     finishIncomingShare(current.shareId, true);
     if (!disposed) {
@@ -123,21 +230,40 @@ async function favoriteShare(): Promise<void> {
   }
 }
 
-onLoad((_options: OnLoadOptions) => {
-  session.value = takeImForwardSession();
-  if (session.value != null) favorite = new IncomingShareFavorite();
-});
-onReady(() => {
+async function initIncomingShare(): Promise<void> {
   const current = session.value;
   if (current == null) {
     uni.navigateBack();
   } else if (current.incomingAction == "favorite") {
     void favoriteShare();
+  } else {
+    const task = favorite;
+    const stamp = getImSessionStamp();
+    const point = task != null ? await task.location(current) : null;
+    if (disposed || stamp != getImSessionStamp()) return;
+    location.value = point;
+    if (location.value != null) return;
+    if (linkUrl.value.length > 0) {
+      loadSharedLinkPreview(linkUrl.value).then((preview: SharedLinkPreview | null): void => {
+        if (!disposed && stamp == getImSessionStamp()) linkPreview.value = preview;
+      });
+    } else {
+      loadMediaPreview();
+    }
   }
+}
+
+onLoad((_options: OnLoadOptions) => {
+  session.value = takeImForwardSession();
+  if (session.value != null) favorite = new IncomingShareFavorite();
+});
+onReady(() => {
+  void initIncomingShare();
 });
 onBackPress((_options: OnBackPressOptions): boolean => saving.value || forwarding.value);
 onUnload(() => {
   disposed = true;
+  hideMediaPreview();
   const current = session.value;
   if (current != null && !transferred && !saving.value && !saved.value) finishIncomingShare(current.shareId, true);
 });
@@ -160,6 +286,40 @@ onUnload(() => {
   border-radius: 12px;
   background-color: $uni-bg-color;
 }
+.incoming-share__link {
+  flex-direction: row;
+  align-items: center;
+}
+.incoming-share__link-text {
+  flex: 1;
+  min-width: 0;
+  margin-right: 12px;
+}
+.incoming-share__link-title {
+  font-size: 16px;
+  font-weight: 600;
+  color: $uni-text-color;
+}
+.incoming-share__link-description {
+  margin-top: 4px;
+  font-size: 13px;
+  color: $uni-text-color-grey;
+}
+.incoming-share__link-source {
+  margin-top: 6px;
+  font-size: 12px;
+  color: $uni-text-color-grey;
+}
+.incoming-share__link-cover {
+  width: 64px;
+  height: 64px;
+  border-radius: 8px;
+}
+.incoming-share__link-icon {
+  align-items: center;
+  justify-content: center;
+  background-color: $uni-bg-color-grey;
+}
 .incoming-share__image {
   width: 100%;
   height: 200px;
@@ -179,8 +339,8 @@ onUnload(() => {
   background-color: $uni-bg-color;
 }
 .incoming-share__action {
-  min-height: 60px;
-  padding: 12px 16px;
+  min-height: 56px;
+  padding: 0 16px;
   flex-direction: row;
   align-items: center;
 }

@@ -27,6 +27,10 @@ class ShareTargetActivity : Activity() {
             finish()
             return
         }
+        importShare(shareIntent)
+    }
+
+    private fun importShare(shareIntent: Intent) {
         val appContext = applicationContext
         val source = resolveSourceApp()
         val ref = WeakReference(this)

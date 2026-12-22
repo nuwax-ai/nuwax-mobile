@@ -43,3 +43,26 @@ it("关闭诊断时丢弃仍在读取的进程数据", async () => {
   expect(meter.samples).toEqual([]);
   expect(vi.getTimerCount()).toBe(0);
 });
+
+it("鸿蒙堆上限只查询一次，失败不影响已有内存采样", async () => {
+  const getLimit = vi.fn(() => ({ vmHeapLimit: 524288n }));
+  const hidebug = {
+    getAppVMMemoryInfo: () => ({ heapUsed: 1024n, totalHeap: 2048n }),
+    getAppMemoryLimit: getLimit,
+    getNativeHeapAllocatedSize: () => 4096n,
+    getAppNativeMemInfoAsync: async () => ({ rss: 4096, pss: 3072 }),
+  };
+  const read = loadUtsClass("uni_modules/nuwax-diagnostic-logs/utssdk/app-harmony/DiagnosticMemory.ets", "readChatMemory", {
+    hidebug, deviceInfo: { sdkApiVersion: 20 },
+  });
+  expect(await read()).toContain("vm_limit_kb=524288");
+  expect(await read()).toContain("vm_used_kb=1024");
+  expect(getLimit).toHaveBeenCalledTimes(1);
+
+  const unavailable = loadUtsClass("uni_modules/nuwax-diagnostic-logs/utssdk/app-harmony/DiagnosticMemory.ets", "readChatMemory", {
+    hidebug: { ...hidebug, getAppMemoryLimit: () => { throw new Error("unavailable"); } },
+    deviceInfo: { sdkApiVersion: 20 },
+  });
+  expect(await unavailable()).toContain("vm_used_kb=1024");
+  expect(await unavailable()).not.toContain("vm_limit_kb");
+});

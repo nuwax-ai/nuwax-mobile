@@ -1,4 +1,8 @@
 import { getCurrentInstance, onMounted, onUnmounted, onUpdated } from "vue";
+// #ifdef APP-HARMONY
+import { recordDiagnosticMeasurements } from "@/utils/diagnostics/events";
+import { canRecordLocalDiagnosticLogs } from "@/utils/diagnostics/reports";
+// #endif
 
 /**
  * 鸿蒙：节点离屏后显式释放整棵子树。
@@ -35,6 +39,11 @@ type Defer = (task: () => void) => void;
 
 interface ReleaseBatch {
   add(nodes: ReleaseCandidate[]): void;
+}
+
+interface ReleaseTelemetry {
+  enabled(): boolean;
+  report(stage: string, pending: number, processed: number, skipped: number, failed: number, waitMs: number, runMs: number): void;
 }
 
 /** 子树深度上限，防御环状引用造成的死循环。 */
@@ -231,8 +240,27 @@ function afterNativeRender(document: NativeDocument | null, frames: number, task
 const pageReleaseQueues = new WeakMap<NativeDocument, Map<string, ReleaseQueue>>();
 
 function createNativeReleaseQueue(document: NativeDocument | null, anchorId: string): ReleaseQueue {
+  // 一页的多个消息行共享队列。只对聊天队列采样，禁用诊断时不计时、不逐节点计数。
+  let nextQueuedAt = 0;
+  let nextFlushedAt = 0;
+  const telemetry: ReleaseTelemetry | null = anchorId != "chat-window-origin" ? null : {
+    enabled: (): boolean => canRecordLocalDiagnosticLogs(),
+    report: (stage: string, pending: number, processed: number, skipped: number, failed: number, waitMs: number, runMs: number): void => {
+      const now = Date.now();
+      if (stage == "queued") {
+        if (now < nextQueuedAt) return;
+        nextQueuedAt = now + 8000;
+      } else {
+        if (failed == 0 && now < nextFlushedAt) return;
+        nextFlushedAt = now + 8000;
+      }
+      recordDiagnosticMeasurements("chat_dom_release", "/pages/message/chat",
+        `stage=${stage} pending=${pending} processed=${processed} skipped=${skipped} failed=${failed}` +
+        ` wait_ms=${waitMs} run_ms=${runMs}`);
+    },
+  } as ReleaseTelemetry;
   return new ReleaseQueue((node: ReleaseCandidate): void => { disposeElement(node, anchorId); },
-    (task: () => void): void => { afterNativeRender(document, RELEASE_FRAMES, task); });
+    (task: () => void): void => { afterNativeRender(document, RELEASE_FRAMES, task); }, telemetry);
 }
 
 function enqueueNativeRelease(root: ReleaseCandidate | null, anchorId: string, nodes: ReleaseCandidate[]): void {
@@ -265,10 +293,21 @@ export class ReleaseQueue {
   private flushScheduled: boolean = false;
   private readonly dispose: Dispose;
   private readonly defer: Defer;
+  private readonly telemetry: ReleaseTelemetry | null;
+  private queuedAt: number = 0;
 
-  constructor(dispose: Dispose, defer: Defer) {
+  constructor(dispose: Dispose, defer: Defer, telemetry: ReleaseTelemetry | null = null) {
     this.dispose = dispose;
     this.defer = defer;
+    this.telemetry = telemetry;
+  }
+
+  private telemetryEnabled(): boolean {
+    try { return this.telemetry != null && this.telemetry.enabled(); } catch (e) { return false; }
+  }
+
+  private report(stage: string, pending: number, processed: number, skipped: number, failed: number, waitMs: number, runMs: number): void {
+    try { this.telemetry?.report(stage, pending, processed, skipped, failed, waitMs, runMs); } catch (e) {}
   }
 
   /** 排队一批节点。 */
@@ -276,6 +315,11 @@ export class ReleaseQueue {
     if (nodes.length == 0) return;
     for (let i = 0; i < nodes.length; i++) {
       this.pending.push(nodes[i]);
+    }
+    if (this.telemetryEnabled()) {
+      const now = Date.now();
+      if (!this.flushScheduled) this.queuedAt = now;
+      this.report("queued", this.pending.length, 0, 0, 0, 0, 0);
     }
     if (this.flushScheduled) return;
     this.flushScheduled = true;
@@ -288,15 +332,31 @@ export class ReleaseQueue {
   private releasePending(): void {
     const nodes = this.pending;
     this.pending = [];
+    const capture = this.telemetryEnabled();
+    const started = capture ? Date.now() : 0;
+    const queuedAt = this.queuedAt;
+    this.queuedAt = 0;
+    let processed = 0;
+    let skipped = 0;
+    let failed = 0;
     for (let i = 0; i < nodes.length; i++) {
       const node = nodes[i];
       try {
         // 释放前又接回文档的节点不动它。
-        if (node.isConnected) continue;
+        if (node.isConnected) {
+          if (capture) skipped++;
+          continue;
+        }
         this.dispose(node);
+        if (capture) processed++;
       } catch (e) {
+        if (capture) failed++;
         // 单个节点释放失败不影响其余节点。
       }
+    }
+    if (capture) {
+      this.report("flushed", nodes.length, processed, skipped, failed,
+        queuedAt > 0 ? Math.max(0, started - queuedAt) : 0, Math.max(0, Date.now() - started));
     }
   }
 }

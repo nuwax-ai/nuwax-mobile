@@ -34,8 +34,10 @@ def selected_mode(root, user_data, verify=False):
     else:
         raise ValueError('不支持此主 App 描述文件类型；请选择开发或 App Store 发行描述文件')
     if verify:
+        share_profile = 'NuwaxShareDistribution.mobileprovision' if mode == 'release' else 'NuwaxShareDevelopment.mobileprovision'
         for name, bundle in [('NuwaxVoiceNoteWidget.mobileprovision', 'voicenote'),
-                             ('MeetingBroadcast.mobileprovision', 'broadcast')]:
+                             ('MeetingBroadcast.mobileprovision', 'broadcast'),
+                             (share_profile, 'share')]:
             path = root / 'nativeResources/ios' / name
             extension = plistlib.loads(subprocess.run(['security', 'cms', '-D', '-i', str(path)], capture_output=True, check=True).stdout)
             ext_ent = extension.get('Entitlements', {})
@@ -47,6 +49,15 @@ def selected_mode(root, user_data, verify=False):
                 raise ValueError(name + ' 与主 App 描述文件没有共同证书')
             if mode == 'debug' and not set(info.get('ProvisionedDevices', [])) <= set(extension.get('ProvisionedDevices', [])):
                 raise ValueError(name + ' 未覆盖主 App 的全部开发设备')
+        try:
+            config = json.loads((root / 'nativeResources/ios/ios-extension.json').read_text())
+        except (OSError, ValueError) as error:
+            raise ValueError('无法读取 ios-extension.json：%s' % error)
+        node = config.get('NuwaxShare.appex') if isinstance(config, dict) else None
+        if not isinstance(node, dict) or node.get('identifier') != 'com.nuwax.app.share' or node.get('profile') != share_profile:
+            raise ValueError('NuwaxShare.appex 配置与当前主 App 签名模式不匹配')
+        if not (root / 'uni_modules/nuwax-share-target/utssdk/app-ios/Plugins/NuwaxShare.appex/Info.plist').is_file():
+            raise ValueError('缺少分享扩展云打包产物 NuwaxShare.appex')
     return mode
 
 

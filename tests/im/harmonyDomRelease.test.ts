@@ -106,6 +106,44 @@ describe("Harmony release queue", () => {
     return { queue, disposed, wait };
   }
 
+  it("reports batch counts only with diagnostics enabled and never interrupts release", () => {
+    const wait = holder();
+    const events: unknown[][] = [];
+    let enabled = true;
+    const telemetry = {
+      enabled: (): boolean => enabled,
+      report: (...args: unknown[]): void => { events.push(args); },
+    };
+    const disposed: string[] = [];
+    const queue = new Core.ReleaseQueue((node: FakeNode): void => {
+      if (node.name === "broken") throw new Error("ignored");
+      disposed.push(node.name!);
+    }, wait.defer, telemetry);
+    const connected = element("connected", "VIEW");
+    queue.add([detached("good")[0], connected, detached("broken")[0]]);
+    runAll(wait.tasks);
+    expect(disposed).toEqual(["good"]);
+    expect(events[0].slice(0, 5)).toEqual(["queued", 3, 0, 0, 0]);
+    expect(events[1].slice(0, 5)).toEqual(["flushed", 3, 1, 1, 1]);
+    enabled = false;
+    queue.add(detached("disabled"));
+    runAll(wait.tasks);
+    expect(events).toHaveLength(2);
+    expect(disposed).toEqual(["good", "disabled"]);
+
+    const badTelemetry = { enabled: (): boolean => { throw new Error("ignored"); }, report: (): void => {} };
+    const another = new Core.ReleaseQueue((node: FakeNode): void => { disposed.push(node.name!); }, wait.defer, badTelemetry);
+    another.add(detached("still-released"));
+    runAll(wait.tasks);
+    expect(disposed).toContain("still-released");
+
+    const throwingReport = { enabled: (): boolean => true, report: (): void => { throw new Error("ignored"); } };
+    const last = new Core.ReleaseQueue((node: FakeNode): void => { disposed.push(node.name!); }, wait.defer, throwingReport);
+    last.add(detached("report-failed"));
+    runAll(wait.tasks);
+    expect(disposed).toContain("report-failed");
+  });
+
   it("hands queued nodes to the deferred task", () => {
     const { queue, disposed, wait } = setup();
     queue.add(detached("a", "b"));

@@ -54,6 +54,14 @@ it("跳转失败立即释放请求，过期回调和聊天行复用不会覆盖�
   expect(takeLocationPreview(id)?.point.name).toBe("A");
 });
 
+it("链接位置保留来源消息供收藏，但不把文本消息当作位置消息转发", () => {
+  const navigateTo = vi.fn();
+  vi.stubGlobal("uni", { navigateTo });
+  openLocationPreview(new ImLocationCard(), false, "123", "", "456");
+  const id = navigateTo.mock.calls[0][0].url.split("=")[1];
+  expect(takeLocationPreview(id)).toMatchObject({ convId: "123", msgId: "", favoriteMsgId: "456" });
+});
+
 const demoUrl = locationMapUrl(new ImLocationCard(), true);
 
 it("演示使用本地标识，不传入消息地点，高德外链仅用于复制", () => {

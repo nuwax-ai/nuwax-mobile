@@ -5,9 +5,9 @@ import ImageIO
 
 /// Share Extension 入口：解析系统分享的文本 / 链接 / 图片 / 视频 / 文件，写入 App Group 收件箱。
 ///
-/// 交互对齐飞书分享扩展：顶部展示分享内容预览卡片，底部提供「发送给伙伴或群」动作。
+/// 交互对齐飞书分享扩展：顶部展示分享内容预览卡片，底部提供「转发给伙伴」和「收藏」动作。
 /// 点击发送后写入 App Group，并通过 nuwax://share-forward?id=<shareId> 尽力拉起主 App；
-/// 主 App 读取指定分享并直接进入 im-forward 选人页。无法唤起时回落到手动打开提示，内容不丢失。
+/// 主 App 读取指定分享并执行所选操作。无法唤起时回落到手动打开提示，内容不丢失。
 final class ShareViewController: UIViewController {
   private typealias OpenURLIMP = @convention(c) (AnyObject, Selector, URL, NSDictionary?, AnyObject?) -> Void
   private typealias SharedAppIMP = @convention(c) (AnyClass, Selector) -> Unmanaged<AnyObject>?
@@ -26,6 +26,7 @@ final class ShareViewController: UIViewController {
   private var totalBytes: Int64 = 0
   private var saved = false
   private var saving = false
+  private var shareAction = "forward"
   private var openAttempt = 0
   private var metadataTask: URLSessionDataTask?
   private var imageTask: URLSessionDataTask?
@@ -45,6 +46,7 @@ final class ShareViewController: UIViewController {
   private let spinner = UIActivityIndicatorView(style: .medium)
   private let statusLabel = UILabel()
   private let sendButton = UIButton(type: .system)
+  private let favoriteButton = UIButton(type: .system)
   private let doneButton = UIButton(type: .system)
 
   override func viewDidLoad() {
@@ -270,8 +272,11 @@ final class ShareViewController: UIViewController {
     statusLabel.textColor = .secondaryLabel
     statusLabel.isHidden = true
 
-    configureActionButton(sendButton, title: "发送给伙伴或群", icon: "person.2.fill", primary: true)
+    configureActionButton(sendButton, title: "转发给伙伴", icon: "person.2.fill", primary: true)
     sendButton.addTarget(self, action: #selector(onSendToConversation), for: .touchUpInside)
+
+    configureActionButton(favoriteButton, title: "收藏", icon: "star", primary: false)
+    favoriteButton.addTarget(self, action: #selector(onFavorite), for: .touchUpInside)
 
     doneButton.setTitle("完成", for: .normal)
     doneButton.titleLabel?.font = .systemFont(ofSize: 16)
@@ -280,7 +285,7 @@ final class ShareViewController: UIViewController {
     doneButton.addTarget(self, action: #selector(onDone), for: .touchUpInside)
 
     setActionsEnabled(false)
-    [previewCard, spinner, statusLabel, sendButton, doneButton].forEach {
+    [previewCard, spinner, statusLabel, sendButton, favoriteButton, doneButton].forEach {
       contentStack.addArrangedSubview($0)
     }
   }
@@ -310,10 +315,8 @@ final class ShareViewController: UIViewController {
   private func setActionsEnabled(_ enabled: Bool) {
     sendButton.isEnabled = enabled
     sendButton.alpha = enabled ? 1.0 : 0.5
-  }
-
-  private func currentShareId() -> String {
-    return shareDir?.lastPathComponent ?? ""
+    favoriteButton.isEnabled = enabled
+    favoriteButton.alpha = enabled ? 1.0 : 0.5
   }
 
   @discardableResult
@@ -327,19 +330,30 @@ final class ShareViewController: UIViewController {
         createdAt: Int64(Date().timeIntervalSince1970 * 1000),
         items: items,
         sourceAppId: sourceAppId.isEmpty ? nil : sourceAppId,
-        sourceAppName: sourceAppName.isEmpty ? nil : sourceAppName
+        sourceAppName: sourceAppName.isEmpty ? nil : sourceAppName,
+        action: shareAction
       )
       try ShareInboxWriter.writeManifest(manifest, to: dir)
       saved = true
       return true
     } catch {
+      statusLabel.isHidden = false
       statusLabel.text = "保存失败，请重试"
       return false
     }
   }
 
   @objc private func onSendToConversation() {
+    openSelectedAction("forward")
+  }
+
+  @objc private func onFavorite() {
+    openSelectedAction("favorite")
+  }
+
+  private func openSelectedAction(_ action: String) {
     guard !saving, let dir = shareDir, !items.isEmpty else { return }
+    shareAction = action
     captureSourceApp()
     guard writeManifestIfNeeded() else { return }
     saving = true
@@ -356,12 +370,15 @@ final class ShareViewController: UIViewController {
     }
   }
 
-  private func showOpenFallback(_ message: String = "内容已准备好\n请打开女娲伙伴完成发送") {
+  private func showOpenFallback() {
     saving = false
     sendButton.isHidden = true
+    favoriteButton.isHidden = true
     doneButton.isHidden = false
     statusLabel.isHidden = false
-    statusLabel.text = message
+    statusLabel.text = shareAction == "favorite"
+      ? "内容已准备好\n请打开女娲伙伴完成收藏"
+      : "内容已准备好\n请打开女娲伙伴完成发送"
   }
 
   /// 通过 responder chain 找到 UIApplication 后调用现代 openURL:options:completionHandler:。
@@ -503,6 +520,7 @@ final class ShareViewController: UIViewController {
     previewSourceLabel.text = ""
     statusLabel.text = ""
     sendButton.isHidden = true
+    favoriteButton.isHidden = true
     doneButton.isHidden = false
   }
 

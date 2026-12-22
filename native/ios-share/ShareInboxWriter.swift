@@ -27,11 +27,13 @@ struct ShareManifest: Encodable {
   let id: String
   let createdAt: Int64
   let items: [ShareItem]
+  let action: String
   let sourceAppId: String?
   let sourceAppName: String?
 
   init(schemaVersion: Int, id: String, createdAt: Int64, items: [ShareItem],
-       sourceAppId: String? = nil, sourceAppName: String? = nil) {
+       sourceAppId: String? = nil, sourceAppName: String? = nil, action: String = "forward") {
+    self.action = action
     self.schemaVersion = schemaVersion
     self.id = id
     self.createdAt = createdAt

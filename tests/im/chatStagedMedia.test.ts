@@ -42,7 +42,7 @@ function chatHarness() {
     gestures: { pageTapSwallowed: () => false },
     // 发送成功后的资料库授权会读这几个会话字段（取值随意，断言里原样核对）。
     session,
-    timeline: { messages, maxSeq: () => 20, scrollToBottom() {} },
+    timeline: { messages, maxSeq: () => 20, appendOutgoingMessage(row: Row) { messages.value.push(row); }, scrollToBottom() {} },
     presentation: { applyRichToRow() {} },
     realtime: { reportReadIfNeeded() {}, refreshReadStatus() {} },
     media, attachments: null as any,

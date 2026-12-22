@@ -4,6 +4,7 @@ import { isWorkCommercialBlockedSync } from "@/utils/workCommercial";
 import { ImRowOffsets, ImRowSlots, ImRowWindow } from "@/utils/im/rowWindow";
 import { appForegroundRevision } from "@/utils/appLifecycle";
 import { canCheckChatPressureRecovery, chatForegroundPressure, observeChatFlush, recoverChatPressureAtLowWater } from "@/utils/im/chatFlushPressure";
+import { removeFailedSend } from "@/utils/im/chatFailedSends";
 import { createImWorkSampler } from "@/utils/diagnostics/imWork";
 import { ChatPerformance } from "@/utils/diagnostics/chatPerformance";
 import { recordDiagnosticMeasurements } from "@/utils/diagnostics/events";
@@ -720,6 +721,15 @@ export class ChatTimeline {
     return this.latestMessageSeq.value;
   }
 
+  /** 用当前末行作为发送时间下界，设备时钟偏慢时，后续同步排序也不能把占位排进历史。 */
+  appendOutgoingMessage(row: ImMsgRow): void {
+    const rows = this.messages.value;
+    row.sendTime = Math.max(Date.now(), rows.length > 0 ? rows[rows.length - 1].sendTime : 0);
+    row.anchorSeq = this.maxSeq();
+    row.status = 0;
+    rows.push(row);
+  }
+
   /** 把本页条数写进模块 ref（组件渲染源）。★仅本页可见时写：聊天页可叠栈
    *  （会话 A 未销毁、上面压着会话 B），A 离页后仍会收 WS 消息并跑探测——此时写
    *  模块 ref 会串到 B 的提示上（A 自己的值走 onShow 回填）。 */
@@ -1415,7 +1425,7 @@ export class ChatTimeline {
     const changed = new Set<string>();
     for (let i = 0; i < rows.length; i++) {
       indices.set(rows[i].msgId, i);
-      if (rows[i].clientMsgId.length > 0) clientIndices.set(rows[i].clientMsgId, i);
+      if (rows[i].local && rows[i].seq <= 0 && rows[i].clientMsgId.length > 0) clientIndices.set(rows[i].clientMsgId, i);
     }
     // 本会话已持有的最大 seq：并入后推进 sync 水位线（断线重连补拉只拉这之后的消息）
     let maxSeq = 0;
@@ -1427,7 +1437,13 @@ export class ChatTimeline {
       const recordSeq = readNumber(record, "seq", 0);
       if (recordSeq > maxSeq) maxSeq = recordSeq;
       let index = indices.get(msgId);
-      if (index == null) index = clientIndices.get(readString(record, "clientMsgId"));
+      // clientMsgId 仅在同会话、同发送者内唯一。同步可能先于发送接口返回。
+      if (index == null && clientIndices.size > 0) {
+        const senderId = readString(record, "senderId");
+        if (senderId.length > 0 && senderId == this.view.session.myUserId.value) {
+          index = clientIndices.get(readString(record, "clientMsgId"));
+        }
+      }
       const revision = Math.max(readNumber(record, "editTime", 0), readNumber(record, "revokeTime", 0));
       const revoked = readNumber(record, "msgStatus", 1) == 2;
       if (index != null) {
@@ -1467,12 +1483,15 @@ export class ChatTimeline {
           fresh.agentDetail = agentKeep;
           applyAgentStatusToRow(fresh);
         }
+        if (previous.local && previous.seq <= 0 && previous.clientMsgId.length > 0) {
+          clientIndices.delete(previous.clientMsgId);
+          removeFailedSend(this.view.session.convId.value, previous.clientMsgId);
+        }
         rows[index] = fresh;
         indices.set(msgId, index);
       } else {
         indices.set(msgId, rows.length);
         const row = this.view.presentation.readMsgRow(record, true);
-        if (row.clientMsgId.length > 0) clientIndices.set(row.clientMsgId, rows.length);
         rows.push(row);
       }
       changed.add(msgId);
@@ -2182,12 +2201,20 @@ export class ChatTimeline {
    * @param autoScroll true=实时消息插到末尾时滚到底（WS 下行）；false=静默同步不打断用户浏览
    */
   insertTimelineMessage(row: ImMsgRow, autoScroll: boolean): void {
-    const rows = this.messages.value;
-    // 去重
+    let rows = this.messages.value;
+    const ownEcho = row.clientMsgId.length > 0 && this.view.presentation.isMine(row);
+    let pending = -1;
     for (let i = 0; i < rows.length; i++) {
       if (rows[i].msgId == row.msgId) {
         return;
       }
+      if (ownEcho && rows[i].local && rows[i].seq <= 0 && rows[i].clientMsgId == row.clientMsgId) pending = i;
+    }
+    // 同一条消息先经实时通道到达时，一次性替换占位，不同时渲染两份。
+    if (pending >= 0) {
+      rows = rows.slice();
+      rows.splice(pending, 1);
+      removeFailedSend(this.view.session.convId.value, row.clientMsgId);
     }
     const insertAt = chatInsertIndex(rows, row);
     rows.splice(insertAt, 0, row);

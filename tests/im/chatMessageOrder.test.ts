@@ -2,12 +2,18 @@ import { expect, it, vi } from "vitest";
 import { ImMsgRow } from "../../pages/message/components/chat-view-model/message-types.uts";
 import { chatOrder, chatTimelineImports, loadUtsClass } from "./runtimeHarness";
 
-it("keeps confirmed and pending messages in sequence order when confirmations arrive out of order", () => {
+it("keeps a pending question before its reply and the next send when confirmations arrive in reverse", () => {
   const rows = { value: [
     Object.assign(new ImMsgRow(), { msgId: "old", seq: 10, sendTime: 10 }),
-    Object.assign(new ImMsgRow(), { msgId: "local-a", clientMsgId: "a", local: true, seq: 0, status: 0, sendTime: 11 }),
-    Object.assign(new ImMsgRow(), { msgId: "local-b", clientMsgId: "b", local: true, seq: 0, status: 0, sendTime: 12 }),
+    Object.assign(new ImMsgRow(), { msgId: "local-a", clientMsgId: "a", local: true, anchorSeq: 10, status: 0, sendTime: 11 }),
   ] };
+  const ids = () => rows.value.map(row => row.msgId);
+  const reply = Object.assign(new ImMsgRow(), { msgId: "reply-a", seq: 12, sendTime: 12 });
+  rows.value.splice(chatOrder.chatInsertIndex(rows.value, reply), 0, reply);
+  expect(ids()).toEqual(["old", "local-a", "reply-a"]);
+  rows.value.push(Object.assign(new ImMsgRow(), {
+    msgId: "local-b", clientMsgId: "b", local: true, anchorSeq: 12, status: 0, sendTime: 13,
+  }));
   const initial = rows.value;
   const removed = vi.fn();
   const Outbox = loadUtsClass("pages/message/components/chat-view-model/outbox.uts", "ChatOutbox", {
@@ -15,11 +21,11 @@ it("keeps confirmed and pending messages in sequence order when confirmations ar
     removeFailedSend: removed, ...chatOrder,
   });
   const outbox = new Outbox({ value: "group" }, rows);
-  outbox.replaceByClientMsgId(Object.assign(new ImMsgRow(), { msgId: "b", clientMsgId: "b", seq: 12, sendTime: 12 }));
-  expect(rows.value.map((row: ImMsgRow) => row.msgId)).toEqual(["old", "b", "local-a"]);
+  outbox.replaceByClientMsgId(Object.assign(new ImMsgRow(), { msgId: "b", clientMsgId: "b", seq: 13, sendTime: 13 }));
+  expect(ids()).toEqual(["old", "local-a", "reply-a", "b"]);
   expect(rows.value).not.toBe(initial);
   outbox.replaceByClientMsgId(Object.assign(new ImMsgRow(), { msgId: "a", clientMsgId: "a", seq: 11, sendTime: 11 }));
-  expect(rows.value.map((row: ImMsgRow) => row.msgId)).toEqual(["old", "a", "b"]);
+  expect(ids()).toEqual(["old", "a", "reply-a", "b"]);
   expect(removed).toHaveBeenCalledTimes(2);
 });
 
@@ -62,7 +68,7 @@ it("updates a reopened chat when a media send settles on the previous page", () 
   expect(reopenedRows.value[0]).toMatchObject({ msgId: "server-image", status: 1 });
 });
 
-it("places incoming messages after failed anchored sends and before pending sends", () => {
+it("places a late older reply after a failed send and before a newer pending send", () => {
   const Timeline = loadUtsClass("pages/message/components/chat-view-runtime/chat-timeline.uts", "ChatTimeline", {
     ...chatTimelineImports, createListDiagnosticPerformance: () => ({}),
   }, "APP-HARMONY");
@@ -72,7 +78,7 @@ it("places incoming messages after failed anchored sends and before pending send
   timeline.messages.value = [
     Object.assign(new ImMsgRow(), { msgId: "old", seq: 10, sendTime: 10 }),
     Object.assign(new ImMsgRow(), { msgId: "failed", local: true, status: 2, anchorSeq: 10, seq: 0, sendTime: 11 }),
-    Object.assign(new ImMsgRow(), { msgId: "pending", local: true, status: 0, seq: 0, sendTime: 13 }),
+    Object.assign(new ImMsgRow(), { msgId: "pending", local: true, status: 0, anchorSeq: 10, seq: 0, sendTime: 13 }),
   ];
   timeline.insertTimelineMessage(Object.assign(new ImMsgRow(), { msgId: "new", seq: 11, sendTime: 12 }), false);
   expect(timeline.messages.value.map((row: ImMsgRow) => row.msgId)).toEqual(["old", "failed", "new", "pending"]);

@@ -587,7 +587,7 @@ it("ignores two-finger taps on the chat body so the drawer cannot open from fing
   const { gestures, calls } = loadChatGestures();
   const right = finger(300, 400, 1);
   const left = finger(200, 400, 0);
-  gestures.handlePageTouchStart({ touches: [right] });
+  gestures.handleBodyTouchStart({ touches: [right] });
   gestures.handlePageTouchStart({ touches: [right, left] });
   gestures.handlePageTouchMove({ touches: [right, left] });
   gestures.handlePageTouchEnd({ touches: [right], changedTouches: [left] });
@@ -598,7 +598,7 @@ it("ignores two-finger taps on the chat body so the drawer cannot open from fing
 it("cancels an in-progress drawer drag when a second finger lands", () => {
   const { gestures, calls } = loadChatGestures();
   const first = finger(300, 400, 1);
-  gestures.handlePageTouchStart({ touches: [first] });
+  gestures.handleBodyTouchStart({ touches: [first] });
   gestures.handlePageTouchMove({ touches: [finger(260, 402, 1)] });
   expect(calls.map((call) => call.name)).toEqual(["beginOpenDrag", "updateOpenDrag"]);
   gestures.handlePageTouchStart({ touches: [finger(260, 402, 1), finger(120, 402, 0)] });
@@ -609,13 +609,27 @@ it("cancels an in-progress drawer drag when a second finger lands", () => {
 
 it("still follows a single-finger left swipe after a two-finger tap ends", () => {
   const { gestures, calls } = loadChatGestures();
-  gestures.handlePageTouchStart({ touches: [finger(300, 400, 1)] });
+  gestures.handleBodyTouchStart({ touches: [finger(300, 400, 1)] });
   gestures.handlePageTouchStart({ touches: [finger(300, 400, 1), finger(200, 400, 0)] });
   gestures.handlePageTouchEnd({ touches: [], changedTouches: [finger(200, 400, 0)] });
-  gestures.handlePageTouchStart({ touches: [finger(300, 400, 1)] });
+  gestures.handleBodyTouchStart({ touches: [finger(300, 400, 1)] });
   gestures.handlePageTouchMove({ touches: [finger(250, 402, 1)] });
   gestures.handlePageTouchEnd({ touches: [], changedTouches: [finger(250, 402, 1)] });
   expect(calls.map((call) => call.name)).toEqual(["beginOpenDrag", "updateOpenDrag", "updateOpenDrag", "endOpenDrag"]);
+});
+
+it("only opens the drawer from a left swipe that starts in the chat body", () => {
+  const root = loadChatGestures();
+  root.gestures.handlePageTouchStart({ touches: [finger(300, 400, 1)] });
+  root.gestures.handlePageTouchMove({ touches: [finger(250, 402, 1)] });
+  root.gestures.handlePageTouchEnd({ touches: [], changedTouches: [finger(250, 402, 1)] });
+  expect(root.calls).toEqual([]);
+
+  const body = loadChatGestures();
+  body.gestures.handleBodyTouchStart({ touches: [finger(300, 400, 1)] });
+  body.gestures.handlePageTouchMove({ touches: [finger(250, 402, 1)] });
+  body.gestures.handlePageTouchEnd({ touches: [], changedTouches: [finger(250, 402, 1)] });
+  expect(body.calls.map((call) => call.name)).toEqual(["beginOpenDrag", "updateOpenDrag", "updateOpenDrag", "endOpenDrag"]);
 });
 
 it("ignores split multi-touch events from Android where each finger arrives in its own touches array", () => {

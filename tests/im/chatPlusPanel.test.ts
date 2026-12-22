@@ -11,6 +11,10 @@ function createComposer(group = true) {
     findImCreationEntry,
     imChatPlusActions,
     isWorkCommercialBlockedSync: () => false,
+    readDefaultIMAgentId: () => 0,
+    readDefaultIMAgentUserId: () => "",
+    readCachedTenantConfig: () => null,
+    chatTodoComposeOn: { value: false },
   }, "APP-ANDROID");
   return new Composer({
     session: {

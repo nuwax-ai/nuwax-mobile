@@ -54,6 +54,7 @@ function chatPage() {
     ref: () => current,
     nextTick: (callback: () => void) => ticks.push(callback),
     clearAiContentHint() {},
+    ensureCloudAssistantCache: () => Promise.resolve(),
     applyAiContentHintFromRoute() {},
     registerVoteChatPage: () => () => {},
   });

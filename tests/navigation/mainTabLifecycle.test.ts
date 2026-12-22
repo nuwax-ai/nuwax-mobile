@@ -29,12 +29,21 @@ function navigation(custom = true, routes = ["pages/tab-shell/tab-shell"], ios =
   Object.assign(context, runInNewContext(compile("utils/workCommercial.uts", ["readCachedWorkCommercialEdition"]), context));
   const api = runInNewContext(compile("utils/mainTabNavigation.uts", [
     "MAIN_TAB_PATHS", "PERSONAL_MAIN_TAB_PATHS", "mainTabEdition", "mainTabActivePath", "mainTabPageVisible",
+    "mainTabShellVisible", "recoverMainTabShellVisibility",
     "visibleMainTabPaths", "isMainTabPath", "switchMainTab", "resolveMainTabPagePath",
   ], ios), context);
   return { ...context, ...api, settle: () => nextTicks.splice(0).forEach(callback => callback()) };
 }
 
 describe("常驻主界面路由", () => {
+  it("主容器显隐卡在隐藏时可由真实触摸恢复", () => {
+    const page = navigation();
+    expect(page.mainTabShellVisible.value).toBe(false);
+    page.recoverMainTabShellVisibility();
+    expect(page.mainTabShellVisible.value).toBe(true);
+    expect(page.mainTabPageVisible.value).toBe(true);
+  });
+
   it("切 Tab 只修改内容，保留容器；成功回调在响应式更新后执行", () => {
     const page = navigation();
     const success = vi.fn(); const complete = vi.fn();

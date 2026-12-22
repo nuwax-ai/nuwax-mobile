@@ -6,6 +6,7 @@ import path from 'node:path';
 import vm from 'node:vm';
 import { createRequire } from 'node:module';
 import { digest, RESOURCE_LIST_FILE, verifyResourcePackage } from './package-files.mjs';
+import { nestedCompilerEnv, sanitizeCompileOutput } from './compile-output.mjs';
 const require = createRequire(import.meta.url);
 const hx = process.env.HX_APP_ROOT || '/Applications/HBuilderX.app/Contents/HBuilderX';
 const { transformSync } = require(path.join(hx, 'plugins/uniapp-cli-vite/node_modules/esbuild'));
@@ -441,4 +442,38 @@ test('native resource errors preserve local ready; entry errors still fall back'
   vm.runInNewContext(handlerJs, sandbox);
   sandbox.handleDocumentError({ detail: { fullUrl: 'file:///app/static/app/offline-h5/index.html?a=1#/chat', errCode: 100002 } });
   assert.equal(session.phase, 'loading-remote');
+});
+
+test('nested H5 compile output cannot be mistaken for the outer App compile result', () => {
+  // HBuilderX 按子进程 stdout 行判断外层 App 编译状态（Build complete / Build failed …）。
+  const outerMarkers = [
+    'Build complete.', 'DONE  Build complete.', 'hot updated', 'DONE  Restart required.',
+    'Build failed with errors.', 'Build optimizing', '正在编译中...', 'Compiling...',
+    '%HXRunUniAPPPluginName%', '%AndroidClassStart%', '%AndroidClassEnd%',
+    '本次代码变更，编译结果未发生变化，跳过同步手机端程序文件。',
+    'The compilation outcome remains unchanged; there is no need to synchronize.',
+  ];
+  for (const marker of outerMarkers) {
+    const sanitized = sanitizeCompileOutput(marker + ' tail');
+    assert.ok(sanitized.startsWith('[offline-h5] '));
+    for (const candidate of outerMarkers) assert.equal(sanitized.includes(candidate), false, `${marker} -> ${candidate}`);
+    assert.equal(sanitized.trim().startsWith('- '), false);
+  }
+  assert.equal(sanitizeCompileOutput('- Local: http://localhost:5173/').trim().startsWith('- Local:'), false);
+  assert.equal(sanitizeCompileOutput('- Network: http://192.168.1.2:5173/').trim().startsWith('- Network:'), false);
+});
+
+test('nested H5 compile env drops outer App session variables but keeps explicit overrides', () => {
+  const env = nestedCompilerEnv({
+    PATH: '/bin', HX_APP_ROOT: '/hx', UNI_APP_PLATFORM: 'android', UNI_APP_PACK_TYPE: 'release',
+    UNI_SOCKET_PORT: '1234', HX_RUN_DEVICE_TYPE: 'android', HX_DEPENDENCIES_DIR: '/cache/app',
+    UNI_PLATFORM: 'app', UNI_OUTPUT_DIR: '/app/out', UNI_APPID: '__UNI__8BF05E4',
+  }, { UNI_PLATFORM: 'h5', UNI_OUTPUT_DIR: '/web/out' });
+  assert.equal(env.PATH, '/bin');
+  assert.equal(env.HX_APP_ROOT, '/hx');
+  assert.equal(env.UNI_PLATFORM, 'h5');
+  assert.equal(env.UNI_OUTPUT_DIR, '/web/out');
+  for (const key of ['UNI_APP_PLATFORM', 'UNI_APP_PACK_TYPE', 'UNI_SOCKET_PORT', 'HX_RUN_DEVICE_TYPE', 'HX_DEPENDENCIES_DIR', 'UNI_APPID']) {
+    assert.equal(key in env, false, key);
+  }
 });

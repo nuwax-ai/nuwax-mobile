@@ -12,6 +12,24 @@ vi.mock("@/utils/im/currentUserId", () => ({
 const home = "https://testagent.xspaceagi.com/home/chat/1696763/3994";
 const app = "https://testagent.xspaceagi.com/app/chat/4585/1697039";
 
+it("不同域名的 home/chat 任务链接按会话和智能体解析", () => {
+  for (const origin of ["https://testagent.xspaceagi.com", "https://agent.nuwax.com", "https://example.org:8443"]) {
+    const raw = origin + "/home/chat/1697197/4602";
+    expect(parseImTaskLinks(raw)).toEqual([{ raw, convId: "1697197", agentId: "4602" }]);
+  }
+});
+
+it("单条绝对任务链接在路径斜杠处换行时仍可解析，文本和数字换行不误合并", () => {
+  const url = "https://testagent.xspaceagi.com/home/chat/1697197/4602";
+  for (const wrapped of [
+    "https://testagent.xspaceagi.com/\nhome/chat/1697197/4602",
+    "https://testagent.xspaceagi.com/home\r\n/chat/1697197/4602",
+    "https://testagent.xspaceagi.com/home/chat/1697197/\n  4602",
+  ]) expect(parseImTaskLinks(wrapped)).toEqual([{ raw: url, convId: "1697197", agentId: "4602" }]);
+  expect(parseImTaskLinks("https://testagent.xspaceagi.com/home/chat/1697197/46\n02")).toEqual([]);
+  expect(parseImTaskLinks("说明\n" + url)).toEqual([]);
+});
+
 it("根据路由交换 ID，按正文顺序跨路由去重，保留回退原文", () => {
   const links = parseImTaskLinks("  " + app + "?a=b#c\n" + home + " /app/chat/3994/1696763");
   expect(links).toEqual([
@@ -102,12 +120,65 @@ it("详情查找不展示其他用户、其他智能体或不属于原列表范�
   expect((await loadImTaskCard(link))?.title).toBe("项目任务");
 });
 
-it("列表未满且无匹配项时直接降级，不额外查询会话详情", async () => {
+it("列表未命中且无法获取个人空间时降级，不查询会话详情", async () => {
   state.request.mockClear();
   const [link] = parseImTaskLinks("/home/chat/8301/8302");
   state.request.mockResolvedValueOnce({ code: "0000", data: [{ id: 8300, agentId: 8302 }] });
   expect(await loadImTaskCard(link)).toBeNull();
-  expect(state.request).toHaveBeenCalledTimes(1);
+  expect(state.request).toHaveBeenCalledTimes(2);
+  expect(state.request.mock.calls[1][0].url).toBe("/api/space/list");
+});
+
+it("普通会话未命中时按个人空间、智能体及会话精确匹配定时执行记录", async () => {
+  state.request.mockClear();
+  const [link] = parseImTaskLinks("https://testagent.xspaceagi.com/home/chat/1697197/4602");
+  state.request.mockResolvedValueOnce({ code: "0000", data: [] });
+  state.request.mockResolvedValueOnce({ code: "0000", data: [{ id: 55, type: "Personal" }] });
+  state.request.mockResolvedValueOnce({ code: "0000", data: { records: [
+    { conversationId: 1697197, targetType: "Agent", targetId: 999, from: "task_center", input: "错误记录" },
+    { conversationId: 1697197, targetType: "Agent", targetId: 4602, from: "task_center", input: "内部执行指令", resultCode: "0000", createTime: 600 },
+  ] } });
+  state.request.mockResolvedValueOnce({ code: "0000", data: [
+    { targetType: "Agent", targetId: 4602, params: { conversationId: 1697197 }, taskName: "语音提醒" },
+  ] });
+  expect(await loadImTaskCard(link)).toEqual({ title: "语音提醒", status: "COMPLETE", time: 600 });
+  expect(state.request.mock.calls[2][0]).toMatchObject({ url: "/api/requestLogs/list", suppressErrorToast: true,
+    data: { queryFilter: { spaceId: 55, from: "task_center", targetType: "Agent", targetId: "4602", conversationId: "1697197" }, current: 1, pageSize: 20 } });
+});
+
+it.each([["0001", "FAILED"], ["", "UNKNOWN"]])("定时记录结果码 %s 正确映射且无匹配规则时不泄露执行指令", async (code, status) => {
+  state.request.mockClear();
+  const id = code ? "8601" : "8603";
+  const [link] = parseImTaskLinks(`/home/chat/${id}/8602`);
+  state.request.mockResolvedValueOnce({ code: "0000", data: [] });
+  state.request.mockResolvedValueOnce({ code: "0000", data: [{ id: 55, type: "Personal" }] });
+  state.request.mockResolvedValueOnce({ code: "0000", data: { records: [
+    { conversationId: id, targetType: "Agent", targetId: 8602, from: "task_center", input: "内部指令 /home/user/秘密", resultCode: code },
+  ] } });
+  state.request.mockResolvedValueOnce({ code: "0000", data: [{ targetType: "Agent", targetId: 8602, params: { conversationId: "999" }, taskName: "其他任务" }] });
+  expect(await loadImTaskCard(link)).toEqual({ title: "", status, time: 0 });
+});
+
+it("定时记录的会话、智能体或来源不一致时保留原链接", async () => {
+  state.request.mockClear();
+  const [link] = parseImTaskLinks("/home/chat/8501/8502");
+  state.request.mockResolvedValueOnce({ code: "0000", data: [] });
+  state.request.mockResolvedValueOnce({ code: "0000", data: [{ id: 55, type: "Personal" }] });
+  const row = { conversationId: 8501, targetType: "Agent", targetId: 8502, from: "task_center", input: "其他记录" };
+  state.request.mockResolvedValueOnce({ code: "0000", data: { records: [
+    { ...row, conversationId: 8500 }, { ...row, targetId: 8500 }, { ...row, from: "other" },
+  ] } });
+  expect(await loadImTaskCard(link)).toBeNull();
+});
+
+it("缓存列表未包含新任务时重新拉取并展示新任务", async () => {
+  state.request.mockClear();
+  const [oldLink, newLink] = parseImTaskLinks("/home/chat/8401/8400 /home/chat/8402/8400");
+  state.request.mockResolvedValueOnce({ code: "0000", data: [{ id: 8401, topic: "旧任务" }] });
+  expect((await loadImTaskCard(oldLink))?.title).toBe("旧任务");
+  state.request.mockResolvedValueOnce({ code: "0000", data: [{ id: 8402, topic: "新任务" }] });
+  expect((await loadImTaskCard(newLink))?.title).toBe("新任务");
+  expect(state.request).toHaveBeenCalledTimes(2);
 });
 
 it("历史任务查询失败可重试，账号切换丢弃旧详情", async () => {

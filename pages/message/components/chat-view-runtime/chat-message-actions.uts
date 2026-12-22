@@ -5,6 +5,16 @@ import { parseReactions, readString } from "../chat-view-model/message-record";
 import { buildForwardSnapshot } from "../chat-view-model/forward-snapshot";
 import { SUCCESS_CODE } from "@/constants/codes.constants";
 import { apiImDeleteMsg, apiImMsgAddReaction, apiImRecentEmojis, apiImRecordEmojiUsage, apiImMsgRemoveReaction, apiImMsgRunAction, apiImPinMsg, apiImRevokeMsg, apiImUnpinMsg } from "@/servers/im";
+import { apiFavoriteAddChatRecord, apiFavoriteAddImMessage } from "@/servers/favorite";
+import { getCachedContactRemarks } from "@/utils/im/contactRemarkCache";
+import { extractFavoritePlainLink } from "@/utils/favorite";
+import { buildFavoriteChatRecordItemsJson } from "@/utils/favoriteDetail.uts";
+import { FavoriteSourceMeta } from "@/utils/favoriteSourceMeta.uts";
+import { persistFavoriteVideoCover, rememberFavoriteSource } from "@/utils/favoriteSourceStore";
+// #ifdef APP
+import { buildVideoCover } from "@/uni_modules/nuwax-video-cover";
+// #endif
+import { RequestResponse } from "@/types/interfaces/request";
 import { MsgActionItem } from "@/types/interfaces/msgActionItem";
 import { apiResCode, apiResData, apiResMessage } from "@/utils/apiResponse";
 // #ifdef APP-HARMONY
@@ -816,6 +826,17 @@ export class ChatMessageActions {
     return this.view.presentation.isMine(msg) && (this.view.presentation.isConfirmedRow(msg) || msg.status == 2);
   }
 
+  /** 收藏到「我的-收藏」：仅服务端已确认的消息（本地占位/发送中行没有服务端 msgId）。 */
+  private canFavoriteMsg(msg: ImMsgRow): boolean {
+    if (msg.revoked || msg.msgType == "system" || msg.status != 1) {
+      return false;
+    }
+    if (this.view.session.convId.value.length == 0) {
+      return false;
+    }
+    return msg.msgId.length > 0 && this.view.presentation.isConfirmedRow(msg);
+  }
+
   /** 动作列表；撤回=红色破坏性操作。 */
   /**
    * 长按面板图标地址（**兜底路径**）：面板实际按 key 走 iconfont 字形渲染（引用/PIN/
@@ -851,6 +872,12 @@ export class ChatMessageActions {
       quote.label = t("Mobile.Message.actionQuote");
       quote.icon = this.msgActionIcon("icon-msg-quote-action");
       acts.push(quote);
+    }
+    if (this.canFavoriteMsg(msg)) {
+      const favorite = new MsgActionItem();
+      favorite.key = "favorite";
+      favorite.label = t("Mobile.Message.actionFavorite");
+      acts.push(favorite);
     }
     // 转发 / 多选：六型白名单内正常消息（merge_forward 禁嵌套不出现这两项）
     if (this.canForwardSingle(msg)) {
@@ -948,7 +975,7 @@ export class ChatMessageActions {
     if (systemRow) {
       return;
     }
-    if (this.hasQuotableBody(msg) != true && this.canPinMsg() != true && this.canEditMsg(msg) != true && this.canRevokeMsg(msg) != true && this.canDeleteMsg(msg) != true && this.canReactMsg(msg) != true && this.canForwardSingle(msg) != true) {
+    if (this.hasQuotableBody(msg) != true && this.canPinMsg() != true && this.canEditMsg(msg) != true && this.canRevokeMsg(msg) != true && this.canDeleteMsg(msg) != true && this.canReactMsg(msg) != true && this.canForwardSingle(msg) != true && this.canFavoriteMsg(msg) != true) {
       return;
     }
     const acts = this.buildActionsFor(msg);
@@ -970,6 +997,219 @@ export class ChatMessageActions {
     const proxy = this.actionSheetRef.value as ComponentPublicInstance | null;
     if (proxy != null) {
       proxy.$callMethod("open");
+    }
+  }
+
+  /** 当前会话的展示名：单聊备注优先，其次会话标题（对端昵称）；群聊为群名称。 */
+  private favoriteSourceName(): string {
+    const session = this.view.session;
+    if (session.isGroupLike.value != true) {
+      const peerUid = session.peerUserIdFromDetail.value;
+      if (peerUid.length > 0) {
+        const remarks = getCachedContactRemarks();
+        if (remarks != null) {
+          const remark = remarks.get(peerUid);
+          if (remark != null && remark.length > 0) {
+            return remark;
+          }
+        }
+      }
+    }
+    return session.titleName.value;
+  }
+
+  private favoriteResultId(res: RequestResponse<any> | null): string {
+    const dataVal = apiResData<any>(res);
+    if (dataVal == null) {
+      return "";
+    }
+    let dataObj: UTSJSONObject | null = null;
+    if (typeof dataVal == "string") {
+      const text = `${dataVal}`.trim();
+      if (text.length > 0 && text.charAt(0) == "{") {
+        dataObj = JSON.parse(text) as UTSJSONObject | null;
+      }
+    } else {
+      dataObj = dataVal as UTSJSONObject;
+    }
+    if (dataObj == null) {
+      return "";
+    }
+    const idRaw = dataObj["id"];
+    return idRaw != null ? `${idRaw}` : "";
+  }
+
+  private mergeFavoriteLine(senderName: string, preview: string): string {
+    const sender = senderName.trim();
+    const text = preview.trim();
+    if (sender.length > 0 && text.length > 0) {
+      return `${sender}：${text}`;
+    }
+    if (text.length > 0) {
+      return text;
+    }
+    return sender;
+  }
+
+  private extractFirstHttpUrl(text: string): string {
+    const lower = text.toLowerCase();
+    let start = lower.indexOf("http://");
+    const httpsIdx = lower.indexOf("https://");
+    if (start < 0 || (httpsIdx >= 0 && httpsIdx < start)) {
+      start = httpsIdx;
+    }
+    if (start < 0) {
+      return "";
+    }
+    let out = "";
+    for (let i = start; i < text.length; i++) {
+      const ch = text.charAt(i);
+      if (ch == " " || ch == "\n" || ch == "\r" || ch == "\t" || ch == "\"" || ch == "<" || ch == ">" || ch == ")" || ch == "]" || ch == "）" || ch == "，" || ch == "。" || ch == "、") {
+        break;
+      }
+      out += ch;
+    }
+    return out.trim();
+  }
+
+  private fillFavoriteLinkMeta(meta: FavoriteSourceMeta, msg: ImMsgRow): void {
+    if (msg.cardActionUrl.length > 0) {
+      meta.linkUrl = msg.cardActionUrl;
+      meta.linkImageUrl = msg.cardImageUrl;
+      return;
+    }
+    if (msg.linkAtts.length > 0 && msg.linkAtts[0].url.length > 0) {
+      meta.linkUrl = msg.linkAtts[0].url;
+    }
+    if (meta.linkUrl.length == 0) {
+      meta.linkUrl = this.extractFirstHttpUrl(msg.bodyText);
+    }
+  }
+
+  /** 收藏成功时组装本地来源补充信息（会话名 + 合并转发预览/图片/文件 + 链接地址/图片）。 */
+  private favoriteSourceMetaOf(msg: ImMsgRow): FavoriteSourceMeta {
+    const meta = new FavoriteSourceMeta();
+    meta.sourceName = this.favoriteSourceName();
+    meta.sourceType = "im";
+    meta.senderAvatar = msg.senderAvatar;
+    if (msg.videoUrl.length > 0) {
+      meta.videoUrl = msg.videoUrl;
+      meta.videoCoverPath = msg.videoCoverUrl;
+    }
+    this.fillFavoriteLinkMeta(meta, msg);
+    if (msg.msgType != "merge_forward") {
+      meta.plainLinkUrl = extractFavoritePlainLink(msg.bodyText);
+      return meta;
+    }
+    const session = this.view.session;
+    meta.mergeIsGroup = session.isGroupLike.value == true;
+    meta.mergePeerName = meta.sourceName;
+    meta.mergeMyName = session.myDisplayName.value;
+
+    const lines = [] as string[];
+    if (msg.mergeAllItems.length > 0) {
+      for (let i = 0; i < msg.mergeAllItems.length && lines.length < 2; i++) {
+        const item = msg.mergeAllItems[i];
+        const line = this.mergeFavoriteLine(item.senderName, item.preview);
+        if (line.length > 0) {
+          lines.push(line);
+        }
+      }
+      for (let i = 0; i < msg.mergeAllItems.length; i++) {
+        const item = msg.mergeAllItems[i];
+        if (meta.mergeImageUrl.length == 0 && item.images.length > 0) {
+          meta.mergeImageUrl = item.images[0].url;
+        }
+        if (meta.mergeFileName.length == 0 && item.files.length > 0) {
+          const file = item.files[0];
+          meta.mergeFileName = file.fileName.length > 0 ? file.fileName : file.url;
+          meta.mergeFileUrl = file.url;
+        }
+      }
+    } else {
+      for (let i = 0; i < msg.mergeItems.length && lines.length < 2; i++) {
+        const item = msg.mergeItems[i];
+        const line = this.mergeFavoriteLine(item.senderName, item.preview);
+        if (line.length > 0) {
+          lines.push(line);
+        }
+      }
+    }
+    if (lines.length > 0) {
+      meta.mergePreview1 = lines[0];
+    }
+    if (lines.length > 1) {
+      meta.mergePreview2 = lines[1];
+    }
+    return meta;
+  }
+
+  /** 视频收藏封面：优先用聊天页已取到的首帧；缺失时用可播地址现场取一帧（仅 App）。 */
+  private resolveFavoriteVideoCover(msg: ImMsgRow): Promise<string> {
+    if (msg.videoUrl.length == 0) {
+      return Promise.resolve("");
+    }
+    if (msg.videoCoverUrl.length > 0) {
+      return Promise.resolve(msg.videoCoverUrl);
+    }
+    // #ifdef APP
+    const source = msg.videoPlayUrl.length > 0
+      ? msg.videoPlayUrl
+      : (msg.videoLocalSource.length > 0 ? msg.videoLocalSource : "");
+    if (source.length > 0) {
+      return new Promise<string>((resolve) => {
+        buildVideoCover(source, (path: string, _seconds: number): void => {
+          resolve(path);
+        }, false);
+      });
+    }
+    // #endif
+    return Promise.resolve("");
+  }
+
+  /** 长按「收藏」：把当前 IM 消息收藏到我的收藏（source=im + convId + msgIds）。 */
+  private async handleActionFavorite(msg: ImMsgRow): Promise<void> {
+    const convId = this.view.session.convId.value;
+    if (convId.length == 0 || msg.msgId.length == 0) {
+      return;
+    }
+    try {
+      let res: RequestResponse<any>;
+      if (msg.msgType == "merge_forward" && msg.mergeAllItems.length > 0) {
+        // 合并转发内层条目的 senderId 不走 source=im：服务端转存会丢 senderId，
+        // 改传 chat_record items（带 senderId）让详情补出每条发言人的真实头像。
+        const itemsJson = buildFavoriteChatRecordItemsJson(
+          msg.mergeAllItems,
+          t("Mobile.Message.imSearchUnknownUser"),
+        );
+        const title = msg.mergeTitle.trim().length > 0
+          ? msg.mergeTitle.trim()
+          : t("Mobile.Message.mergeForwardFallbackTitle");
+        res = await apiFavoriteAddChatRecord(itemsJson, title);
+      } else {
+        res = await apiFavoriteAddImMessage(convId, msg.msgId);
+      }
+      if (!this.view.session.isChatCurrent()) return;
+      if (apiResCode(res) == SUCCESS_CODE) {
+        const favoriteId = this.favoriteResultId(res);
+        if (favoriteId.length > 0) {
+          const meta = this.favoriteSourceMetaOf(msg);
+          if (msg.videoUrl.length > 0) {
+            const cover = await this.resolveFavoriteVideoCover(msg);
+            if (cover.length > 0) {
+              meta.videoCoverPath = await persistFavoriteVideoCover(favoriteId, cover);
+            }
+          }
+          rememberFavoriteSource(favoriteId, meta);
+        }
+        uni.showToast({ title: t("Mobile.Message.favoriteSuccess"), icon: "none" });
+      } else {
+        const message = apiResMessage(res);
+        uni.showToast({ title: message.length > 0 ? message : t("Mobile.Message.favoriteFailed"), icon: "none" });
+      }
+    } catch (_error) {
+      if (!this.view.session.isChatCurrent()) return;
+      uni.showToast({ title: t("Mobile.Message.favoriteFailed"), icon: "none" });
     }
   }
 
@@ -1174,6 +1414,8 @@ export class ChatMessageActions {
     }
     if (key == "quote") {
       this.view.composer.enterQuoteMode(msg);
+    } else if (key == "favorite") {
+      this.handleActionFavorite(msg);
     } else if (key == "selectCopy") {
       this.openBodyTextSheet(msg, false);
     } else if (key == "pin") {

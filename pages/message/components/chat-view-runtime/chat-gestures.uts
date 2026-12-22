@@ -84,6 +84,10 @@ export class ChatGestures {
   /** 本轮手势已由跟手通道收尾（touchend 可能因冒泡被派发两次：别再走 60px 兜底改判）。 */
   private moreDrawerDragHandled = false;
 
+  /** 本轮手势是否起于会话消息主体（消息列表）：只有主体左滑才允许拉出右侧抽屉，
+   *  顶栏/输入坞/加号面板/表情面板/展开输入面板等区域的左滑一律不触发。 */
+  private moreDrawerSwipeOriginBody = false;
+
   /**
    * 本轮手势出现过第二根手指（双指点击 / 交叉点）：整轮不再判抽屉左滑与 60px 兜底。
    * ★真机日志（2026-12-15）：Android 多指时每根手指的 touchstart/touchmove/touchend
@@ -146,6 +150,11 @@ export class ChatGestures {
    *  ★不要等到 touchend 才判定——那样只能播一段 240ms 滑入动画，看起来「松手后才出来」。 */
   private followMoreDrawerDrag(dx: number, dy: number): boolean {
     if (this.moreDrawerDragRejected) return false;
+    // 仅会话消息主体内的左滑才拉出抽屉（其余区域左滑不触发页面级跟手）
+    if (!this.moreDrawerSwipeOriginBody) {
+      this.moreDrawerDragRejected = true;
+      return false;
+    }
     if (!this.moreDrawerDragging) {
       // 纵向意图优先留给列表滚动（保留原有纵滚体验）
       if (Math.abs(dy) > 8 && Math.abs(dy) >= Math.abs(dx)) {
@@ -197,6 +206,9 @@ export class ChatGestures {
     this.pageMultiTouch = false;
     this.pageTouchCancelled = false;
     this.pageTouchId = touchId;
+    // 页面根节点收到的起手默认不在消息主体内（消息主体的起手由 handleBodyTouchStart 显式放行）
+    this.moreDrawerSwipeOriginBody = false;
+    this.view.timeline.entryUserTouched = true;
     this.view.timeline.entryFollowLatest = false;
     // 背层会话实例会跨多次下拉复用。每轮新触摸先清掉上一轮可能因原生
     // scroll-view cancel / 空 changedTouches 而未收尾的 Stage 状态。
@@ -358,8 +370,10 @@ export class ChatGestures {
     } else if (!this.moreDrawerDragHandled && Math.abs(dx) >= 60 && Math.abs(dx) >= Math.abs(dy) * 1.2) {
       // 兜底（mid-move 全被原生吞掉的设备）：仍按最终位移直接开/合（幂等）
       if (dx < 0) {
-        uni.hideKeyboard({ complete: () => {} });
-        this.callMoreDrawer("open");
+        if (this.moreDrawerSwipeOriginBody) {
+          uni.hideKeyboard({ complete: () => {} });
+          this.callMoreDrawer("open");
+        }
       } else {
         this.callMoreDrawer("close");
       }
@@ -422,7 +436,11 @@ export class ChatGestures {
   handlePageTouchCancel(eventValue: Any, fromBody: boolean): void {
     if (fromBody) this.historyPullFromTop = false;
     finishChatVideoBackSwipe(eventValue);
+    // iOS 列表接管滚动时，取消事件可能只到达列表。允许这里完成抽屉收尾，
+    // 后续冒泡到根节点时 moreDrawerDragging 已复位，不会重复提交。
+    // #ifndef APP-IOS
     if (fromBody) return;
+    // #endif
     const e = eventValue as UniTouchEvent;
     let endedId = -1;
     if (e.changedTouches != null && e.changedTouches.length > 0) {
@@ -809,10 +827,36 @@ export class ChatGestures {
    */
   private historyPullFromTop = false;
 
+  /** 旧页面的触点、吞击和长按不能跨显隐存活。保留历史锚点、输入草稿与录音。 */
+  resetPageGestures(): void {
+    this.historyPullFromTop = false;
+    this.pageTouchId = -1;
+    this.pageTouchCancelled = false;
+    this.pageMultiTouch = false;
+    this.moreDrawerDragging = false;
+    this.moreDrawerDragRejected = false;
+    this.moreDrawerDragHandled = false;
+    this.moreDrawerSwipeOriginBody = false;
+    this.resetStageSwipe();
+    if (this.pageTouchResetTimer != 0) clearTimeout(this.pageTouchResetTimer);
+    this.pageTouchResetTimer = 0;
+    this.pageTouchSwallowed = false;
+    this.clearPressTouch();
+    this.handleMsgTouchEnd();
+    this.rowPressFired = false;
+    if (this.avatarPressTimer != 0) clearTimeout(this.avatarPressTimer);
+    this.avatarPressTimer = 0;
+    this.avatarPressTarget = null;
+    this.avatarPressMoved = false;
+    this.avatarPressStartMs = 0;
+  }
+
   handleBodyTouchStart(eventValue: Any): void {
     this.historyPullFromTop = this.view.timeline.shouldPullHistoryFromTop();
     this.view.keyboard.dismissInputLift();
     this.handlePageTouchStart(eventValue);
+    // handlePageTouchStart 默认置 false；消息主体起手显式放行抽屉跟手
+    this.moreDrawerSwipeOriginBody = true;
   }
 
   handleBodyTouchEnd(eventValue: Any): void {
@@ -823,7 +867,7 @@ export class ChatGestures {
       const point = event.changedTouches[0];
       const dx = this.stagePointX(point.screenX, point.clientX) - this.pageTouchStartX;
       const dy = this.stagePointY(point.screenY, point.clientY) - this.pageTouchStartY;
-      if (dy >= 32 && dy > Math.abs(dx) * 1.2) this.view.timeline.handleLoadOlder();
+      if (dy >= 32 && dy > Math.abs(dx) * 1.2) this.view.timeline.handleLoadOlder(true);
     }
     this.handlePageTouchEnd(eventValue);
   }

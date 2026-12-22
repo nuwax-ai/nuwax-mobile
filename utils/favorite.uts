@@ -1,0 +1,1306 @@
+/**
+ * 收藏列表页的数据模型与纯函数。
+ *
+ * 接口契约见 /api/favorite/list、/api/favorite/summary：
+ * - itemType：text / image / video / file / link / location / chat_record
+ * - id 为 int64 雪花号，请求层已保精度，页面统一按字符串保存
+ * - coverUrl 可能为受保护 /api/f/ 地址，展示前需经 favorite-cover 解析鉴权
+ */
+import { t as translateFn, emptyI18nParams, toI18nParams } from "@/utils/i18n";
+import { formatFileSize, fileTypeLabelOf } from "@/utils/imFileCard";
+import { FavoriteSourceMeta } from "@/utils/favoriteSourceMeta.uts";
+
+/** 顶部分类页签。itemTypes 为空数组表示不限制类型（全部）。 */
+export class FavoriteTypeTab {
+  key: string = "";
+  labelKey: string = "";
+  itemTypes: string[] = [];
+
+  constructor(key: string, labelKey: string, itemTypes: string[]) {
+    this.key = key;
+    this.labelKey = labelKey;
+    this.itemTypes = itemTypes;
+  }
+}
+
+export function buildFavoriteTypeTabs(): FavoriteTypeTab[] {
+  return [
+    new FavoriteTypeTab("media", "Mobile.Favorite.typeMedia", ["image", "video"] as string[]),
+    new FavoriteTypeTab("file", "Mobile.Favorite.typeFile", ["file"] as string[]),
+    new FavoriteTypeTab("link", "Mobile.Favorite.typeLink", ["link"] as string[]),
+    new FavoriteTypeTab("chat_record", "Mobile.Favorite.typeChatRecord", ["chat_record"] as string[]),
+    new FavoriteTypeTab("text", "Mobile.Favorite.typeText", ["text", "markdown"] as string[]),
+  ];
+}
+
+/** 列表卡片视图模型。所有展示文案在映射阶段算好，模板只读字段。 */
+export class FavoriteRow {
+  key: string = "";
+  id: string = "";
+  itemType: string = "";
+  title: string = "";
+  summary: string = "";
+  coverUrl: string = "";
+  fileSize: number = 0;
+  created: string = "";
+  fileName: string = "";
+  typeLabel: string = "";
+  primaryText: string = "";
+  secondaryText: string = "";
+  /** 底部左下角来源文案：会话用户名/群名、笔记作者或类型兜底。 */
+  metaLeftText: string = "";
+  /** 底部来源图标：note = 笔记图标；空 = 不显示。 */
+  metaIcon: string = "";
+  timeText: string = "";
+  tagsText: string = "";
+  tags: string[] = [] as string[];
+  /** 来源类型：im=站内消息；direct=直接添加内容（如笔记）；空=未知。 */
+  sourceType: string = "";
+  sourceRef: string = "";
+  /** 来源会话名/群名（备注优先）。 */
+  sourceName: string = "";
+  /** 是否为直接添加的纯文本笔记。 */
+  isNote: boolean = false;
+  /** 笔记首个媒体附件为视频时，列表缩略图叠加播放角标。 */
+  noteCoverIsVideo: boolean = false;
+  /** 笔记首个视频附件原地址（本地无首帧时供列表补取封面）。 */
+  noteVideoUrl: string = "";
+  /** 笔记包含图片/视频附件（即使暂时没有封面也保留占位缩略图）。 */
+  noteHasMedia: boolean = false;
+  /** 笔记包含音频/录音附件（无封面时列表展示音频图标）。 */
+  noteHasAudio: boolean = false;
+  /** 图片/视频：缩略图置左，不展示图片名称。 */
+  isMedia: boolean = false;
+  /** 合并转发/聊天记录预览行（最多两条）。 */
+  previewLines: string[] = [] as string[];
+  /** 链接收藏的完整链接地址。 */
+  linkUrl: string = "";
+  /** 是否展示链接地址行：仅纯链接展示，卡片类链接不展示地址。 */
+  showLinkUrl: boolean = false;
+  plainLinkUrl: string = "";
+}
+
+/** 标签及条数（摘要接口返回）。 */
+export class FavoriteTagCount {
+  tagName: string = "";
+  count: number = 0;
+}
+
+/** 收藏列表分页结果。 */
+export class FavoriteListPage {
+  total: number = 0;
+  rows: FavoriteRow[] = [] as FavoriteRow[];
+}
+
+function readText(raw: UTSJSONObject, key: string): string {
+  const value = raw[key];
+  return value != null ? `${value}` : "";
+}
+
+function readNumber(raw: UTSJSONObject, key: string): number {
+  const value = raw[key];
+  if (value == null) {
+    return 0;
+  }
+  const parsed = parseFloat(`${value}`);
+  return parsed != parsed ? 0 : parsed;
+}
+
+/** 收藏类型 → 单条卡片上的类型文案 key。 */
+export function favoriteTypeLabelKey(itemType: string): string {
+  if (itemType == "markdown") return "Mobile.Favorite.typeText";
+  if (itemType == "image") {
+    return "Mobile.Favorite.typeImage";
+  }
+  if (itemType == "video") {
+    return "Mobile.Favorite.typeVideo";
+  }
+  if (itemType == "file") {
+    return "Mobile.Favorite.typeFile";
+  }
+  if (itemType == "link") {
+    return "Mobile.Favorite.typeLink";
+  }
+  if (itemType == "location") {
+    return "Mobile.Favorite.typeLocation";
+  }
+  if (itemType == "text") {
+    return "Mobile.Favorite.typeText";
+  }
+  if (itemType == "chat_record") {
+    return "Mobile.Favorite.typeChatRecord";
+  }
+  return "Mobile.Favorite.typeUnknown";
+}
+
+/** 补全根相对封面地址；已带协议/data/blob 的保持原样。 */
+export function normalizeFavoriteCoverUrl(raw: string, apiBaseUrl: string): string {
+  const url = raw.trim();
+  if (url.length == 0) {
+    return "";
+  }
+  if (
+    url.indexOf("http://") == 0 ||
+    url.indexOf("https://") == 0 ||
+    url.indexOf("data:") == 0 ||
+    url.indexOf("blob:") == 0
+  ) {
+    return url;
+  }
+  // 原生取帧缓存返回绝对文件路径，与服务端根相对路径分开处理。
+  if (url.startsWith("/data/user/") || url.startsWith("/data/data/") || url.startsWith("/data/storage/") ||
+      url.startsWith("/var/mobile/") || url.startsWith("/private/var/") || url.startsWith("/storage/emulated/")) {
+    return url;
+  }
+  if (url.indexOf("/") == 0) {
+    return `${apiBaseUrl}${url}`;
+  }
+  return url;
+}
+
+/** 收藏时间展示：今天 / 昨天 / 当年「10月24日」 / 跨年「2025年10月24日」，只到日期。 */
+export function formatFavoriteTime(created: string, now: Date): string {
+  let text = created.trim();
+  if (text.length == 0) {
+    return "";
+  }
+  // 兼容 "2026-10-24 10:12:00"（部分平台对空格分隔日期解析不稳定）
+  const spaceIndex = text.indexOf(" ");
+  if (spaceIndex > 0 && text.indexOf("T") < 0) {
+    text = `${text.substring(0, spaceIndex)}T${text.substring(spaceIndex + 1)}`;
+  }
+  let year = 0;
+  let month = 0;
+  let day = 0;
+  const date = new Date(text);
+  if (date.getTime() != date.getTime()) {
+    // 兜底：取日期前缀 YYYY-MM-DD，避免时间解析失败时丢弃展示
+    if (text.length < 10) {
+      return "";
+    }
+    const yearNum = parseFloat(text.substring(0, 4));
+    const monthNum = parseFloat(text.substring(5, 7));
+    const dayNum = parseFloat(text.substring(8, 10));
+    if (yearNum != yearNum || monthNum != monthNum || dayNum != dayNum) {
+      return "";
+    }
+    year = yearNum;
+    month = monthNum;
+    day = dayNum;
+  } else {
+    year = date.getFullYear();
+    month = date.getMonth() + 1;
+    day = date.getDate();
+  }
+  const nowYear = now.getFullYear();
+  const nowMonth = now.getMonth() + 1;
+  const nowDay = now.getDate();
+  if (year == nowYear && month == nowMonth && day == nowDay) {
+    return translateFn("Mobile.Favorite.dateToday", emptyI18nParams(), "");
+  }
+  const yesterday = new Date(nowYear, now.getMonth(), now.getDate() - 1);
+  if (
+    year == yesterday.getFullYear() &&
+    month == yesterday.getMonth() + 1 &&
+    day == yesterday.getDate()
+  ) {
+    return translateFn("Mobile.Favorite.dateYesterday", emptyI18nParams(), "");
+  }
+  const params = new Map<string, string | number>();
+  if (year == nowYear) {
+    params.set("month", month);
+    params.set("day", day);
+    return translateFn("Mobile.Favorite.dateMonthDay", toI18nParams(params), "");
+  }
+  params.set("year", year);
+  params.set("month", month);
+  params.set("day", day);
+  return translateFn("Mobile.Favorite.dateYearMonthDay", toI18nParams(params), "");
+}
+
+export function readFavoriteTags(raw: UTSJSONObject): string[] {
+  const out = [] as string[];
+  const rawTags = raw["tags"];
+  if (rawTags == null || !Array.isArray(rawTags)) {
+    return out;
+  }
+  const tags = rawTags as any[];
+  for (let i = 0; i < tags.length; i++) {
+    const value = tags[i];
+    if (value == null) {
+      continue;
+    }
+    const name = `${value}`.trim();
+    if (name.length > 0) {
+      out.push(name);
+    }
+  }
+  return out;
+}
+
+/** 读取服务端可能返回的来源字段（列表 DTO 若补充 source/sourceName 时自动生效）。 */
+export function readFavoriteSourceName(raw: UTSJSONObject): string {
+  const candidates = [
+    "sourceName",
+    "convName",
+    "conversationName",
+    "groupName",
+    "peerName",
+    "remarkName",
+    "sourceTitle",
+    "userName",
+    "senderName",
+  ];
+  for (let i = 0; i < candidates.length; i++) {
+    const value = readText(raw, candidates[i]).trim();
+    if (value.length > 0) {
+      return value;
+    }
+  }
+  return "";
+}
+
+function summaryPreviewLines(summary: string): string[] {
+  const out = [] as string[];
+  const text = summary.trim();
+  if (text.length == 0) {
+    return out;
+  }
+  const normalized = text.replaceAll("\r\n", "\n");
+  const parts = normalized.split("\n");
+  for (let i = 0; i < parts.length && out.length < 2; i++) {
+    const line = parts[i].trim();
+    if (line.length > 0) {
+      out.push(line);
+    }
+  }
+  return out;
+}
+
+function mergeTitleOf(local: FavoriteSourceMeta, myDisplayName: string): string {
+  if (local.mergeIsGroup) {
+    return translateFn("Mobile.Favorite.mergeGroupTitle", emptyI18nParams(), "");
+  }
+  const a = local.mergeMyName.length > 0 ? local.mergeMyName : myDisplayName;
+  const b = local.mergePeerName;
+  if (a.length > 0 && b.length > 0) {
+    const params = new Map<string, string | number>();
+    params.set("a", a);
+    params.set("b", b);
+    return translateFn("Mobile.Favorite.mergeP2pTitle", toI18nParams(params), "");
+  }
+  return translateFn("Mobile.Favorite.mergeRecordTitle", emptyI18nParams(), "");
+}
+
+function hostOfUrl(url: string): string {
+  let rest = url.trim().toLowerCase();
+  if (rest.indexOf("https://") == 0) {
+    rest = rest.substring(8);
+  } else if (rest.indexOf("http://") == 0) {
+    rest = rest.substring(7);
+  } else {
+    const scheme = rest.indexOf("://");
+    if (scheme >= 0) {
+      rest = rest.substring(scheme + 3);
+    }
+  }
+  const slash = rest.indexOf("/");
+  if (slash >= 0) rest = rest.substring(0, slash);
+  const query = rest.indexOf("?");
+  if (query >= 0) rest = rest.substring(0, query);
+  const hash = rest.indexOf("#");
+  if (hash >= 0) rest = rest.substring(0, hash);
+  const at = rest.lastIndexOf("@");
+  if (at >= 0) rest = rest.substring(at + 1);
+  const colon = rest.indexOf(":");
+  if (colon >= 0) rest = rest.substring(0, colon);
+  return rest;
+}
+
+/** 识别只有网址的消息，兼容裸地址、自动链接和以地址为文案的 Markdown。 */
+export function extractFavoritePlainLink(text: string): string {
+  const value = text.trim();
+  if (/^https?:\/\/[^\s<>`"\\]+$/i.test(value)) return value;
+  if (value.startsWith("<") && value.endsWith(">")) {
+    const url = value.substring(1, value.length - 1);
+    if (/^https?:\/\/[^\s<>`"\\]+$/i.test(url)) return url;
+  }
+  const match = /^\[(https?:\/\/[^\s<>\]]+)\]\((https?:\/\/[^\s<>]+)\)$/i.exec(value);
+  if (match == null) return "";
+  const label = match[1] ?? "";
+  const url = match[2] ?? "";
+  return label == url && /^https?:\/\/[^\s<>`"\\]+$/i.test(url) ? url : "";
+}
+
+/** 纯链接收藏：标题为空、标题本身是 URL，或标题只是链接域名（如 testagent.xspaceagi.com）。 */
+export function isPureLinkFavorite(row: FavoriteRow): boolean {
+  if (row.itemType != "link" || row.linkUrl.length == 0) {
+    return false;
+  }
+  const title = row.title.trim().toLowerCase();
+  if (title.length == 0) {
+    return true;
+  }
+  const url = row.linkUrl.trim().toLowerCase();
+  if (title == url || extractFavoritePlainLink(row.title).length > 0) {
+    return true;
+  }
+  if (title.indexOf("http://") == 0 || title.indexOf("https://") == 0) {
+    return true;
+  }
+  const host = hostOfUrl(row.linkUrl);
+  if (host.length == 0) {
+    return false;
+  }
+  if (title == host) {
+    return true;
+  }
+  if (host.indexOf("www.") == 0 && title == host.substring(4)) {
+    return true;
+  }
+  return false;
+}
+
+/** 链接卡片正文展示：纯链接只展示链接地址，隐藏标题/摘要；否则恢复正常标题/摘要。 */
+export function syncFavoriteLinkText(row: FavoriteRow): void {
+  if (row.plainLinkUrl.length > 0 && (row.itemType == "link" || (row.itemType == "text" && !row.isNote))) {
+    row.linkUrl = row.plainLinkUrl;
+    row.primaryText = "";
+    row.secondaryText = "";
+    row.previewLines = [] as string[];
+    row.coverUrl = "";
+    row.showLinkUrl = true;
+    return;
+  }
+  if (row.itemType == "text" && !row.isNote) {
+    // 有摘要时以摘要为准，避免把只以网址为标题的长消息误判成纯链接。
+    const text = row.summary.length > 0 ? row.summary : row.title;
+    const url = extractFavoritePlainLink(text);
+    row.showLinkUrl = url.length > 0;
+    if (row.showLinkUrl) {
+      row.linkUrl = url;
+      row.primaryText = "";
+      row.secondaryText = "";
+    }
+    return;
+  }
+  if (row.itemType != "link") {
+    return;
+  }
+  if (isPureLinkFavorite(row)) {
+    row.primaryText = "";
+    row.secondaryText = "";
+    row.previewLines = [] as string[];
+    row.showLinkUrl = row.linkUrl.length > 0;
+    return;
+  }
+  row.showLinkUrl = false;
+  row.primaryText = row.title.length > 0
+    ? row.title
+    : (row.summary.length > 0 ? row.summary : row.typeLabel);
+  if (row.title.length > 0 && row.summary.length > 0 && row.summary != row.title && row.summary != row.linkUrl) {
+    row.secondaryText = row.summary;
+  } else {
+    row.secondaryText = "";
+  }
+}
+
+class FavoriteNoteMediaRef {
+  kind: string = "";
+  url: string = "";
+}
+
+/** 收藏卡片只显示正文和说明，附件引用留给封面与详情使用。 */
+function stripFavoritePreviewAttachments(text: string): string {
+  if (text.indexOf("](") < 0) return text;
+  const lines = text.split("\n");
+  const kept = [] as string[];
+  for (let i = 0; i < lines.length; i++) {
+    let rest = lines[i];
+    let visible = "";
+    let removed = false;
+    const attachment = /(!?)\[([^\]\r\n]*)\]\(((?:[^()\r\n]|\([^()\r\n]*\))*)\)/;
+    while (rest.length > 0) {
+      const match = attachment.exec(rest);
+      if (match == null) break;
+      const token: string = match[0] ?? "";
+      if (token.length == 0) break;
+      const start = rest.indexOf(token);
+      const url = (match[3] ?? "").trim();
+      const target = url.startsWith("<") ? url.substring(1) : url;
+      const remote = target.startsWith("https://") || target.startsWith("http://") || target.startsWith("//");
+      const uploaded = target.startsWith("/api/f/") || (remote && target.indexOf("/api/f/") >= 0);
+      const mediaFile = /\.(?:avif|bmp|gif|heic|heif|ico|jpe?g|png|svg|tiff?|webp|aac|amr|flac|m4a|mp3|ogg|opus|wav|3gp|avi|m4v|mkv|mov|mp4|mpeg|mpg|webm|wmv)(?:[?#>\s]|$)/i.test(target);
+      visible += rest.substring(0, start);
+      if (match[1] == "!" || uploaded || mediaFile) {
+        removed = true;
+      } else {
+        visible += token;
+      }
+      rest = rest.substring(start + token.length);
+    }
+    visible += rest;
+    // 服务端摘要可能截断附件地址，导致结尾的右括号缺失。
+    const truncated = /(?:!\[[^\]\r\n]*\]\([^)]*|\[[^\]\r\n]*\]\((?:https?:\/\/[^)\s]*?)?\/api\/f\/[^)]*)$/.exec(visible);
+    const truncatedToken: string = truncated != null ? (truncated[0] ?? "") : "";
+    if (truncatedToken.length > 0) {
+      visible = visible.substring(0, visible.lastIndexOf(truncatedToken));
+      removed = true;
+    }
+    if (removed && /^(?:(?:<\/?u>)|[\s*~_]|[-+]\s+|\d+[.)]\s+)*$/.test(visible)) continue;
+    kept.push(removed ? visible.trim() : visible);
+  }
+  return kept.join("\n");
+}
+
+class FavoriteInlineLink {
+  label: string = "";
+  end: number = 0;
+}
+
+function isFavoriteWordCharAt(line: string, index: number): boolean {
+  if (index < 0 || index >= line.length) return false;
+  const ch = line.charAt(index);
+  return (ch >= "0" && ch <= "9") || (ch >= "A" && ch <= "Z") || (ch >= "a" && ch <= "z") || ch == "_";
+}
+
+function isFavoriteInlineHtmlTag(inner: string): boolean {
+  let tag = inner.trim().toLowerCase();
+  if (tag.startsWith("/")) tag = tag.substring(1);
+  const space = tag.indexOf(" ");
+  if (space >= 0) tag = tag.substring(0, space);
+  if (tag.endsWith("/")) tag = tag.substring(0, tag.length - 1);
+  return tag == "u" || tag == "b" || tag == "strong" || tag == "i" || tag == "em" ||
+    tag == "s" || tag == "del" || tag == "strike" || tag == "code" || tag == "span" ||
+    tag == "br" || tag == "p" || tag == "div" || tag == "sup" || tag == "sub" ||
+    tag == "a" || tag == "mark";
+}
+
+function parseFavoriteInlineLink(line: string, openBracket: number): FavoriteInlineLink | null {
+  const closeBracket = line.indexOf("]", openBracket + 1);
+  if (closeBracket < 0) return null;
+  if (closeBracket + 1 >= line.length || line.charAt(closeBracket + 1) != "(") return null;
+  let depth = 1;
+  let i = closeBracket + 2;
+  while (i < line.length) {
+    const c = line.charAt(i);
+    if (c == "(") {
+      depth++;
+    } else if (c == ")") {
+      depth--;
+      if (depth == 0) break;
+    }
+    i++;
+  }
+  if (depth != 0 || i >= line.length) return null;
+  const result = new FavoriteInlineLink();
+  const label = line.substring(openBracket + 1, closeBracket).trim();
+  const url = line.substring(closeBracket + 2, i).trim();
+  result.label = label.length > 0 ? label : url;
+  result.end = i + 1;
+  return result;
+}
+
+/** 去掉单行里的行内 Markdown 标记：**、*、~~、`、链接语法、HTML 标签等。 */
+function stripFavoriteMarkdownInline(line: string): string {
+  let out = "";
+  let i = 0;
+  const n = line.length;
+  while (i < n) {
+    const ch = line.charAt(i);
+    if (ch == "\\" && i + 1 < n) {
+      out += line.charAt(i + 1);
+      i += 2;
+      continue;
+    }
+    if (ch == "<") {
+      const close = line.indexOf(">", i + 1);
+      if (close > i && isFavoriteInlineHtmlTag(line.substring(i + 1, close))) {
+        i = close + 1;
+        continue;
+      }
+    }
+    if (ch == "!" && i + 1 < n && line.charAt(i + 1) == "[") {
+      const parsed = parseFavoriteInlineLink(line, i + 1);
+      if (parsed != null) {
+        i = parsed.end;
+        continue;
+      }
+    }
+    if (ch == "[") {
+      const parsed = parseFavoriteInlineLink(line, i);
+      if (parsed != null) {
+        out += stripFavoriteMarkdownInline(parsed.label);
+        i = parsed.end;
+        continue;
+      }
+    }
+    if (ch == "*" || ch == "~" || ch == "`" || ch == "_") {
+      let run = 1;
+      while (i + run < n && line.charAt(i + run) == ch) {
+        run++;
+      }
+      let delimiter = "";
+      if (ch == "_") {
+        if (run >= 2) {
+          delimiter = "__";
+        } else if (!(isFavoriteWordCharAt(line, i - 1) && isFavoriteWordCharAt(line, i + 1))) {
+          delimiter = "_";
+        }
+      } else if (ch == "~") {
+        if (run >= 2) delimiter = "~~";
+      } else if (ch == "`") {
+        delimiter = run >= 2 ? "``" : "`";
+      } else {
+        if (run >= 3) delimiter = "***";
+        else if (run >= 2) delimiter = "**";
+        else delimiter = "*";
+      }
+      if (delimiter.length > 0) {
+        const close = line.indexOf(delimiter, i + delimiter.length);
+        if (close >= i + delimiter.length) {
+          out += stripFavoriteMarkdownInline(line.substring(i + delimiter.length, close));
+          i = close + delimiter.length;
+          continue;
+        }
+      }
+      out += line.substring(i, i + run);
+      i += run;
+      continue;
+    }
+    out += ch;
+    i++;
+  }
+  return out;
+}
+
+/** 去掉行首/行尾残留的未闭合 Markdown 标记（如摘要被截断后只剩开头的 **）。 */
+function trimFavoriteDanglingMarkers(text: string): string {
+  let start: number = 0;
+  let end: number = text.length;
+  while (start < end) {
+    const ch = text.charAt(start);
+    if (ch == "*" || ch == "`") {
+      start = start + 1;
+      continue;
+    }
+    if ((ch == "_" || ch == "~") && start + 1 < end && text.charAt(start + 1) == ch) {
+      start = start + 2;
+      continue;
+    }
+    break;
+  }
+  while (end > start) {
+    const ch = text.charAt(end - 1);
+    if (ch == "*" || ch == "`") {
+      end = end - 1;
+      continue;
+    }
+    if ((ch == "_" || ch == "~") && end - 2 >= start && text.charAt(end - 2) == ch) {
+      end = end - 2;
+      continue;
+    }
+    break;
+  }
+  return text.substring(start, end).trim();
+}
+
+function isFavoriteMarkdownRule(trimmed: string): boolean {
+  let marks = 0;
+  let marker = "";
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch = trimmed.charAt(i);
+    if (ch == " " || ch == "\t") continue;
+    if (ch != "-" && ch != "*" && ch != "_") return false;
+    if (marker.length == 0) marker = ch;
+    else if (marker != ch) return false;
+    marks++;
+  }
+  return marks >= 3;
+}
+
+function isFavoriteTableDivider(trimmed: string): boolean {
+  if (!trimmed.startsWith("|")) return false;
+  let dashes = 0;
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch = trimmed.charAt(i);
+    if (ch == "-") {
+      dashes++;
+    } else if (ch != "|" && ch != ":" && ch != " " && ch != "\t") {
+      return false;
+    }
+  }
+  return dashes > 0;
+}
+
+/** 去掉行首块级 Markdown 前缀：引用、标题、有序/无序列表、任务列表。 */
+function stripFavoriteBlockPrefix(line: string): string {
+  let pos = 0;
+  let guard = 0;
+  while (pos < line.length && guard < 8) {
+    guard++;
+    let i = pos;
+    while (i < line.length && (line.charAt(i) == " " || line.charAt(i) == "\t")) {
+      i++;
+    }
+    if (i >= line.length) return "";
+    const ch = line.charAt(i);
+    if (ch == ">") {
+      pos = i + 1;
+      if (pos < line.length && line.charAt(pos) == " ") pos++;
+      continue;
+    }
+    if (ch == "#") {
+      let j = i;
+      while (j < line.length && line.charAt(j) == "#") {
+        j++;
+      }
+      if (j - i <= 6 && j < line.length && (line.charAt(j) == " " || line.charAt(j) == "\t")) {
+        pos = j + 1;
+        continue;
+      }
+      return line.substring(i);
+    }
+    if ((ch == "-" || ch == "+" || ch == "*") && i + 1 < line.length &&
+      (line.charAt(i + 1) == " " || line.charAt(i + 1) == "\t")) {
+      pos = i + 2;
+      continue;
+    }
+    if (ch >= "0" && ch <= "9") {
+      let j = i;
+      while (j < line.length && line.charAt(j) >= "0" && line.charAt(j) <= "9") {
+        j++;
+      }
+      if (j - i <= 9 && j + 1 < line.length && (line.charAt(j) == "." || line.charAt(j) == ")") &&
+        (line.charAt(j + 1) == " " || line.charAt(j + 1) == "\t")) {
+        pos = j + 2;
+        continue;
+      }
+      return line.substring(i);
+    }
+    if (ch == "[" && i + 3 < line.length && line.charAt(i + 2) == "]" &&
+      line.charAt(i + 1) != "]" && (line.charAt(i + 3) == " " || line.charAt(i + 3) == "\t")) {
+      const mark = line.charAt(i + 1).toLowerCase();
+      if (mark == " " || mark == "x") {
+        pos = i + 4;
+        continue;
+      }
+    }
+    return line.substring(i);
+  }
+  return line.substring(pos);
+}
+
+/**
+ * 收藏列表卡片展示用纯文本：去掉 Markdown 语法符号（标题 #、列表 - / 1.、引用 >、
+ * 粗斜体 ** * ~~、行内代码 `、链接 [文案](url)、HTML 标签、代码围栏与表格竖线等），
+ * 只保留用户可读文案。原始 Markdown 正文不受影响。
+ */
+export function favoriteCardPlainText(text: string): string {
+  if (text.length == 0) return "";
+  const lines = text.split("\n");
+  const kept = [] as string[];
+  let inFence = false;
+  for (let li = 0; li < lines.length; li++) {
+    const trimmed = lines[li].trim();
+    if (trimmed.startsWith("```") || trimmed.startsWith("~~~")) {
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence) {
+      if (trimmed.length > 0) kept.push(trimmed);
+      continue;
+    }
+    if (trimmed.length == 0) continue;
+    if (isFavoriteMarkdownRule(trimmed)) continue;
+    if (isFavoriteTableDivider(trimmed)) continue;
+    let line = stripFavoriteBlockPrefix(trimmed);
+    if (line.length == 0) continue;
+    if (line.startsWith("|")) {
+      let row = line.startsWith("|") ? line.substring(1) : line;
+      if (row.endsWith("|")) row = row.substring(0, row.length - 1);
+      line = row.replaceAll("|", " ").trim();
+    }
+    const plain = trimFavoriteDanglingMarkers(stripFavoriteMarkdownInline(line).trim());
+    if (plain.length > 0) kept.push(plain);
+  }
+  return kept.join("\n");
+}
+
+/** 收集笔记 Markdown 里资源附件（图片/视频/音频/上传文件）的展示标签。 */
+function favoriteNoteAttachmentLabels(markdown: string): string[] {
+  const labels = [] as string[];
+  if (markdown.indexOf("](") < 0) return labels;
+  const attachment = /(!?)\[([^\]\r\n]*)\]\(((?:[^()\r\n]|\([^()\r\n]*\))*)\)/;
+  const lines = markdown.split("\n");
+  for (let i = 0; i < lines.length; i++) {
+    let rest = lines[i];
+    while (rest.length > 0) {
+      const match = attachment.exec(rest);
+      if (match == null) break;
+      const token: string = match[0] ?? "";
+      if (token.length == 0) break;
+      const start = rest.indexOf(token);
+      const url = (match[3] ?? "").trim();
+      const target = url.startsWith("<") ? url.substring(1) : url;
+      const remote = target.startsWith("https://") || target.startsWith("http://") || target.startsWith("//");
+      const uploaded = target.startsWith("/api/f/") || (remote && target.indexOf("/api/f/") >= 0);
+      const mediaFile = /\.(?:avif|bmp|gif|heic|heif|ico|jpe?g|png|svg|tiff?|webp|aac|amr|flac|m4a|mp3|ogg|opus|wav|3gp|avi|m4v|mkv|mov|mp4|mpeg|mpg|webm|wmv)(?:[?#>\s]|$)/i.test(target);
+      if (match[1] == "!" || uploaded || mediaFile) {
+        const label = (match[2] ?? "").trim().toLowerCase();
+        if (label.length > 0 && !labels.includes(label)) {
+          labels.push(label);
+        }
+      }
+      rest = rest.substring(start + token.length);
+    }
+  }
+  return labels;
+}
+
+function isFavoriteNoteResourceLabel(label: string): boolean {
+  return label == "image" || label == "video" || label == "audio" || label == "file" ||
+    label == "图片" || label == "视频" || label == "音频" || label == "文件" || label == "录音";
+}
+
+/** 过滤服务端从附件引用回填的假标题（如 "!image"、文件附件名），只保留纯文案。 */
+function stripFavoriteNoteAttachmentTitle(text: string, labels: string[]): string {
+  const raw = text.trim();
+  if (raw.length == 0) return "";
+  const normalized = raw.replace(/^[\s*_~`]+/, "").replace(/[\s*_~`]+$/, "");
+  if (normalized.length == 0) return "";
+  const lower = normalized.toLowerCase();
+  let wrapped = false;
+  let bare = lower;
+  if (bare.startsWith("!")) {
+    wrapped = true;
+    bare = bare.substring(1).trim();
+  }
+  if (bare.startsWith("[") && bare.endsWith("]")) {
+    wrapped = true;
+    bare = bare.substring(1, bare.length - 1).trim();
+  }
+  if (wrapped && (isFavoriteNoteResourceLabel(bare) || labels.includes(bare))) {
+    return "";
+  }
+  // 服务端回填的裸资源文案（如 "audio"、"image"）与正文附件标签一致时同样过滤掉
+  if (!wrapped && labels.includes(lower)) {
+    return "";
+  }
+  return raw;
+}
+
+/** 判断笔记摘要/正文是否包含音频附件引用。 */
+function noteHasAudioAttachment(text: string): boolean {
+  if (text.indexOf("](") < 0) return false;
+  const attachment = /(!?)\[([^\]\r\n]*)\]\(((?:[^()\r\n]|\([^()\r\n]*\))+)\)/;
+  const audioMedia = /\.(?:aac|amr|flac|m4a|mp3|oga|ogg|opus|wav|wma)(?:[?#>\s]|$)/i;
+  const lines = text.split("\n");
+  for (let i = 0; i < lines.length; i++) {
+    let rest = lines[i];
+    while (rest.length > 0) {
+      const match = attachment.exec(rest);
+      if (match == null) break;
+      const token: string = match[0] ?? "";
+      if (token.length == 0) break;
+      const start = rest.indexOf(token);
+      if (start < 0) break;
+      rest = rest.substring(start + token.length);
+      const label = (match[2] ?? "").trim().toLowerCase();
+      const url = (match[3] ?? "").trim();
+      const embedded = match[1] == "!";
+      if (embedded && label == "audio") return true;
+      if (audioMedia.test(label) || audioMedia.test(url)) return true;
+    }
+  }
+  return false;
+}
+
+/** 从笔记摘要/正文片段里取首个图片或视频引用，作为列表缩略图兜底。 */
+function firstNoteMediaRef(text: string): FavoriteNoteMediaRef {
+  const ref = new FavoriteNoteMediaRef();
+  const lines = text.split("\n");
+  for (let i = 0; i < lines.length; i++) {
+    const match = /^!\[(.*)\]\(([^\r\n]+)\)$/.exec(lines[i].trim());
+    if (match == null) continue;
+    const url = (match[2] ?? "").trim();
+    const safe = url.startsWith("https://") || url.startsWith("http://") || url.startsWith("/api/f/");
+    if (!safe) continue;
+    const kind = (match[1] ?? "").trim().toLowerCase();
+    if (kind == "audio") continue;
+    ref.kind = kind == "video" ? "video" : "image";
+    ref.url = url;
+    return ref;
+  }
+  return ref;
+}
+
+/** 应用本地来源信息与当前用户昵称，重算卡片左下角展示与合并转发预览。 */
+export function applyFavoriteLocalMeta(
+  row: FavoriteRow,
+  local: FavoriteSourceMeta | null,
+  myDisplayName: string,
+): void {
+  const localSourceName = local != null ? local.sourceName : "";
+  const localSourceType = local != null ? local.sourceType : "";
+  if (row.sourceName.length == 0 && localSourceName.length > 0) {
+    row.sourceName = localSourceName;
+  }
+  if (row.sourceType.length == 0 && localSourceType.length > 0) {
+    row.sourceType = localSourceType;
+  }
+  row.isNote = row.itemType == "markdown" || (row.sourceType == "direct" && row.itemType == "text");
+
+  if (row.itemType == "chat_record") {
+    row.secondaryText = "";
+    if (local != null) {
+      if (row.coverUrl.length == 0 && local.mergeImageUrl.length > 0) {
+        row.coverUrl = local.mergeImageUrl;
+      }
+      if (local.mergeFileName.length > 0) {
+        row.fileName = local.mergeFileName;
+      }
+      const hasLocalMerge = local.mergeIsGroup || local.mergePeerName.length > 0 ||
+        local.mergeMyName.length > 0 || local.mergePreview1.length > 0 || local.mergePreview2.length > 0;
+      if (hasLocalMerge) {
+        if (row.title.length == 0) row.primaryText = mergeTitleOf(local, myDisplayName);
+        const lines = [] as string[];
+        const first = stripFavoritePreviewAttachments(local.mergePreview1).trim();
+        const second = stripFavoritePreviewAttachments(local.mergePreview2).trim();
+        if (first.length > 0) lines.push(first);
+        if (second.length > 0) lines.push(second);
+        if (lines.length > 0) {
+          row.previewLines = lines;
+        }
+      }
+    }
+  }
+
+  if (local != null && local.plainLinkUrl.length > 0) {
+    row.plainLinkUrl = local.plainLinkUrl;
+  }
+  if (row.itemType == "text" && !row.isNote) syncFavoriteLinkText(row);
+  if (row.itemType == "text" && row.isNote && row.showLinkUrl) {
+    row.showLinkUrl = false;
+    row.primaryText = row.title.length > 0 ? row.title : row.summary;
+    row.secondaryText = row.summary != row.primaryText ? row.summary : "";
+  }
+  if (row.itemType == "link") {
+    if (row.linkUrl.length == 0 && local != null && local.linkUrl.length > 0) {
+      row.linkUrl = local.linkUrl;
+    }
+    if (row.coverUrl.length == 0 && local != null && local.linkImageUrl.length > 0) {
+      row.coverUrl = local.linkImageUrl;
+    }
+    syncFavoriteLinkText(row);
+  }
+  if (row.itemType == "video" && local != null && row.coverUrl.length == 0 && local.videoCoverPath.length > 0) {
+    row.coverUrl = local.videoCoverPath;
+  }
+
+  if (row.isNote) {
+    const localNoteCover = local != null ? local.noteCoverUrl.trim() : "";
+    const hasLocalNoteCover = localNoteCover.length > 0;
+    let noteVideoUrl = local != null && local.noteCoverIsVideo ? local.noteCoverSourceUrl.trim() : "";
+    let noteCover = localNoteCover;
+    let noteCoverIsVideo = local != null && local.noteCoverIsVideo;
+    let noteHasAudio = local != null && local.noteHasAudio;
+    let noteHasMedia = noteCover.length > 0 || noteCoverIsVideo || noteHasAudio;
+    if (noteCover.length == 0) {
+      const media = firstNoteMediaRef(`${row.title}\n${row.summary}`);
+      if (media.url.length > 0) {
+        noteCover = media.url;
+        noteCoverIsVideo = media.kind == "video";
+        noteHasMedia = true;
+        if (noteCoverIsVideo && noteVideoUrl.length == 0) noteVideoUrl = media.url;
+      }
+    }
+    if (!noteHasAudio) {
+      noteHasAudio = noteHasAudioAttachment(`${row.title}\n${row.summary}`);
+    }
+    if (noteHasAudio) noteHasMedia = true;
+    row.noteHasMedia = noteHasMedia;
+    row.noteCoverIsVideo = noteCoverIsVideo;
+    row.noteHasAudio = noteHasAudio;
+    row.noteVideoUrl = noteCoverIsVideo ? noteVideoUrl : "";
+    // 本地封面（视频首帧/笔记媒体）优先于正文首个媒体引用：正文引用可能是视频原地址，
+    // 当图片加载必失败；服务端封面同理不能盖掉已落盘的首帧缩略图。
+    if ((hasLocalNoteCover && noteCover.length > 0) || (noteCover.length > 0 && row.coverUrl.length == 0)) {
+      row.coverUrl = noteCover;
+    }
+    const noteLabels = favoriteNoteAttachmentLabels(`${row.title}\n${row.summary}`);
+    const displayTitle = favoriteCardPlainText(stripFavoriteNoteAttachmentTitle(stripFavoritePreviewAttachments(row.title).trim(), noteLabels)).trim();
+    const displaySummary = favoriteCardPlainText(stripFavoriteNoteAttachmentTitle(stripFavoritePreviewAttachments(row.summary).trim(), noteLabels)).trim();
+    row.primaryText = displayTitle.length > 0 ? displayTitle : displaySummary;
+    row.secondaryText = displayTitle.length > 0 && displaySummary != displayTitle ? displaySummary : "";
+    row.metaIcon = "note";
+    row.metaLeftText = myDisplayName.length > 0 ? myDisplayName : row.typeLabel;
+    return;
+  }
+  row.primaryText = favoriteCardPlainText(stripFavoritePreviewAttachments(row.primaryText)).trim();
+  row.secondaryText = favoriteCardPlainText(stripFavoritePreviewAttachments(row.secondaryText)).trim();
+  const plainPreviews = [] as string[];
+  for (let i = 0; i < row.previewLines.length; i++) {
+    const line = favoriteCardPlainText(row.previewLines[i]).trim();
+    if (line.length > 0) plainPreviews.push(line);
+  }
+  row.previewLines = plainPreviews;
+  row.metaIcon = "";
+  if (row.sourceName.length > 0) {
+    row.metaLeftText = row.sourceName;
+    return;
+  }
+  row.metaLeftText = row.typeLabel;
+}
+
+export function mapFavoriteRow(raw: UTSJSONObject, now: Date): FavoriteRow {
+  const row = new FavoriteRow();
+  const id = readText(raw, "id");
+  row.id = id;
+  row.key = id.length > 0 ? `fav-${id}` : `fav-${readText(raw, "created")}-${readText(raw, "title")}`;
+  row.itemType = readText(raw, "itemType");
+  row.title = readText(raw, "title").trim();
+  row.summary = readText(raw, "summary").trim();
+  row.coverUrl = readText(raw, "coverUrl").trim();
+  row.fileSize = readNumber(raw, "fileSize");
+  row.created = readText(raw, "created");
+  row.fileName = row.itemType == "file" ? row.title : "";
+  row.typeLabel = translateFn(favoriteTypeLabelKey(row.itemType), emptyI18nParams(), "");
+  row.timeText = formatFavoriteTime(row.created, now);
+  row.linkUrl = readText(raw, "url").trim();
+  if (row.linkUrl.length == 0) row.linkUrl = readText(raw, "linkUrl").trim();
+  if (row.linkUrl.length == 0) row.linkUrl = readText(raw, "contentUrl").trim();
+  if (row.linkUrl.length == 0) row.linkUrl = readText(raw, "sourceUrl").trim();
+  row.tags = readFavoriteTags(raw);
+  const tagTexts = [] as string[];
+  for (let i = 0; i < row.tags.length; i++) {
+    tagTexts.push(`#${row.tags[i]}`);
+  }
+  row.tagsText = tagTexts.join(" ");
+  row.sourceType = readText(raw, "source").trim();
+  row.sourceRef = readText(raw, "sourceRef").trim();
+  if (row.sourceType.length == 0 && row.sourceRef.length > 0) {
+    row.sourceType = "im";
+  }
+  row.sourceName = readFavoriteSourceName(raw);
+  row.isNote = row.itemType == "markdown" || (row.sourceType == "direct" && row.itemType == "text");
+  if (row.itemType == "link" && row.linkUrl.length == 0) {
+    row.linkUrl = extractFavoritePlainLink(row.title);
+    if (row.linkUrl.length == 0) row.linkUrl = extractFavoritePlainLink(row.summary);
+  }
+
+  let fileMeta = "";
+  if (row.itemType == "file") {
+    const rawTypeLabel = fileTypeLabelOf(row.title, row.coverUrl);
+    const typeLabel = rawTypeLabel == "?" ? "" : rawTypeLabel.trim();
+    const sizeText = formatFileSize(row.fileSize);
+    if (typeLabel.length > 0 && sizeText.length > 0) {
+      fileMeta = `${typeLabel} ${sizeText}`;
+    } else if (typeLabel.length > 0) {
+      fileMeta = typeLabel;
+    } else {
+      fileMeta = sizeText;
+    }
+  }
+
+  row.isMedia = row.itemType == "image" || row.itemType == "video";
+  if (row.isMedia) {
+    // 图片/视频不展示图片名称；如接口带摘要且与标题不同，作为说明文字保留
+    row.primaryText = row.summary.length > 0 && row.summary != row.title ? row.summary : "";
+    row.secondaryText = "";
+  } else if (row.itemType == "chat_record") {
+    // 合并转发/聊天记录：标题 + 最多两条消息预览（服务端若给摘要按行拆分）
+    row.primaryText = row.title.length > 0 ? row.title : row.typeLabel;
+    row.secondaryText = "";
+    row.previewLines = summaryPreviewLines(stripFavoritePreviewAttachments(row.summary));
+  } else {
+    row.primaryText = row.title.length > 0
+      ? row.title
+      : (row.summary.length > 0 ? row.summary : row.typeLabel);
+    if (row.itemType == "file") {
+      row.secondaryText = fileMeta;
+    } else if (row.itemType == "link" && row.linkUrl.length == 0 &&
+      (row.summary.indexOf("http://") == 0 || row.summary.indexOf("https://") == 0)) {
+      row.linkUrl = row.summary;
+    } else if (row.title.length > 0 && row.summary.length > 0 && row.summary != row.title) {
+      row.secondaryText = row.summary;
+    }
+  }
+  if (row.itemType == "link") {
+    syncFavoriteLinkText(row);
+  }
+  applyFavoriteLocalMeta(row, null, "");
+  return row;
+}
+
+export function parseFavoriteListData(raw: any | null, now: Date): FavoriteListPage {
+  const page = new FavoriteListPage();
+  if (raw == null) {
+    return page;
+  }
+  const obj = raw as UTSJSONObject;
+  page.total = readNumber(obj, "total");
+  const itemsRaw = obj["items"];
+  if (itemsRaw == null) {
+    return page;
+  }
+  const items = itemsRaw as any[];
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i];
+    if (item == null) {
+      continue;
+    }
+    page.rows.push(mapFavoriteRow(item as UTSJSONObject, now));
+  }
+  return page;
+}
+
+export function parseFavoriteSummaryTags(raw: any | null): FavoriteTagCount[] {
+  const out = [] as FavoriteTagCount[];
+  if (raw == null) {
+    return out;
+  }
+  const obj = raw as UTSJSONObject;
+  const tagsRaw = obj["tags"];
+  if (tagsRaw == null) {
+    return out;
+  }
+  const tags = tagsRaw as any[];
+  for (let i = 0; i < tags.length; i++) {
+    const itemRaw = tags[i];
+    if (itemRaw == null) {
+      continue;
+    }
+    const tagObj = itemRaw as UTSJSONObject;
+    const name = readText(tagObj, "tagName").trim();
+    if (name.length == 0) {
+      continue;
+    }
+    const tag = new FavoriteTagCount();
+    tag.tagName = name;
+    tag.count = readNumber(tagObj, "count");
+    out.push(tag);
+  }
+  return out;
+}
+
+/** 类型标签之间取并集，与关键词和收藏标签一起交给服务端筛选。 */
+export function collectFavoriteItemTypes(tabs: FavoriteTypeTab[]): string[] {
+  const itemTypes = [] as string[];
+  for (let i = 0; i < tabs.length; i++) {
+    const types = tabs[i].itemTypes;
+    for (let j = 0; j < types.length; j++) {
+      const type = types[j];
+      if (!itemTypes.includes(type)) itemTypes.push(type);
+    }
+  }
+  return itemTypes;
+}
+
+/** 构造 /api/favorite/list 请求体；空筛选项不传，与接口「不传=全部」一致。 */
+export function buildFavoriteListBody(
+  page: number,
+  pageSize: number,
+  itemTypes: string[],
+  tag: string,
+  keyword: string,
+): UTSJSONObject {
+  const body = new UTSJSONObject();
+  body["page"] = page;
+  body["pageSize"] = pageSize;
+  if (itemTypes.length > 0) {
+    body["itemTypes"] = itemTypes;
+  }
+  const cleanTag = tag.trim();
+  if (cleanTag.length > 0) {
+    body["tag"] = cleanTag;
+  }
+  const cleanKeyword = keyword.trim();
+  if (cleanKeyword.length > 0) {
+    body["keyword"] = cleanKeyword;
+  }
+  return body;
+}
+
+/** 多标签筛选命中任意一个所选标签，保留接口返回顺序。 */
+export function filterFavoriteRowsByTags(rows: FavoriteRow[], tags: string[]): FavoriteRow[] {
+  const matched = [] as FavoriteRow[];
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i];
+    if (row.tags.some((name: string): boolean => tags.includes(name))) matched.push(row);
+  }
+  return matched;
+}
+
+/** 是否还有下一页：total 为 0 时以本页是否满页兜底。 */
+export function computeFavoriteHasMore(
+  loadedCount: number,
+  receivedCount: number,
+  totalCount: number,
+  pageSize: number,
+): boolean {
+  if (receivedCount <= 0) {
+    return false;
+  }
+  if (totalCount > 0) {
+    return loadedCount < totalCount;
+  }
+  return receivedCount >= pageSize;
+}
+
+/** 视频文件地址（含受保护 /api/f/...mp4）：不能直接当图片封面加载。 */
+export function isVideoMediaFileUrl(url: string): boolean {
+  const clean = url.trim().split("?")[0].split("#")[0].toLowerCase();
+  return /\.(3gp|avi|m4v|mkv|mov|mp4|mpeg|mpg|webm|wmv)$/.test(clean);
+}
+
+/** 笔记视频缺少可用首帧封面（无本地海报，或封面仍是视频原地址）时需要列表补取。 */
+export function favoriteNoteNeedsVideoCover(row: FavoriteRow): boolean {
+  if (!row.isNote || !row.noteCoverIsVideo || row.id.length == 0) return false;
+  const cover = row.coverUrl.trim();
+  if (cover.length == 0) return true;
+  if (row.noteVideoUrl.length > 0 && cover == row.noteVideoUrl) return true;
+  return isVideoMediaFileUrl(cover);
+}
+
+/** 新列表保留已补齐的展示字段，标题和标签沿用服务端新值。 */
+export function reuseFavoriteListDetails(rows: FavoriteRow[], previous: FavoriteRow[]): void {
+  const byKey = new Map<string, FavoriteRow>();
+  for (let i = 0; i < previous.length; i++) byKey.set(previous[i].key, previous[i]);
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i];
+    const cached = byKey.get(row.key);
+    if (cached == null || cached.itemType != row.itemType) continue;
+    if (row.sourceName.length == 0) row.sourceName = cached.sourceName;
+    if (row.itemType == "video" && row.coverUrl.length == 0) row.coverUrl = cached.coverUrl;
+    if (row.itemType == "link") {
+      if (row.linkUrl.length == 0) row.linkUrl = cached.linkUrl;
+      if (row.plainLinkUrl.length == 0) row.plainLinkUrl = cached.plainLinkUrl;
+      syncFavoriteLinkText(row);
+    }
+  }
+}
+
+/** 追加下一页并按 key 去重（数据在翻页期间新增时避免同一条重复出现）。 */
+export function appendUniqueFavoriteRows(
+  existing: FavoriteRow[],
+  incoming: FavoriteRow[],
+): FavoriteRow[] {
+  const merged = [] as FavoriteRow[];
+  const seen = new Set<string>();
+  for (let i = 0; i < existing.length; i++) {
+    const row = existing[i];
+    if (seen.has(row.key)) {
+      continue;
+    }
+    seen.add(row.key);
+    merged.push(row);
+  }
+  for (let i = 0; i < incoming.length; i++) {
+    const row = incoming[i];
+    if (seen.has(row.key)) {
+      continue;
+    }
+    seen.add(row.key);
+    merged.push(row);
+  }
+  return merged;
+}
+
+/** 从收藏详情回包中提取链接地址（content 结构随 itemType 变化，做多候选键兼容）。 */
+export function extractFavoriteDetailLinkUrl(raw: any | null): string {
+  if (raw == null) {
+    return "";
+  }
+  let obj: UTSJSONObject | null = null;
+  if (typeof raw == "string") {
+    const text = `${raw}`.trim();
+    if (text.length > 0 && text.charAt(0) == "{") {
+      obj = JSON.parse(text) as UTSJSONObject | null;
+    }
+  } else {
+    obj = raw as UTSJSONObject;
+  }
+  if (obj == null) {
+    return "";
+  }
+  const keys = ["url", "linkUrl", "sourceUrl", "targetUrl", "href", "link"];
+  for (let i = 0; i < keys.length; i++) {
+    const direct = readText(obj, keys[i]).trim();
+    if (direct.length > 0) {
+      return direct;
+    }
+  }
+  const contentRaw = obj["content"];
+  if (contentRaw == null) {
+    return "";
+  }
+  let contentObj: UTSJSONObject | null = null;
+  if (typeof contentRaw == "string") {
+    const text = `${contentRaw}`.trim();
+    if (text.length > 0 && text.charAt(0) == "{") {
+      contentObj = JSON.parse(text) as UTSJSONObject | null;
+    }
+  } else {
+    contentObj = contentRaw as UTSJSONObject;
+  }
+  if (contentObj == null) {
+    return "";
+  }
+  for (let i = 0; i < keys.length; i++) {
+    const value = readText(contentObj, keys[i]).trim();
+    if (value.length > 0) {
+      return value;
+    }
+  }
+  return "";
+}
+
+/** 从收藏详情回包中提取来源 IM 会话 ID（sourceRef），用于补取来源会话名称。 */
+export function extractFavoriteDetailSourceRef(raw: any | null): string {
+  if (raw == null) {
+    return "";
+  }
+  let obj: UTSJSONObject | null = null;
+  if (typeof raw == "string") {
+    const text = `${raw}`.trim();
+    if (text.length > 0 && text.charAt(0) == "{") {
+      obj = JSON.parse(text) as UTSJSONObject | null;
+    }
+  } else {
+    obj = raw as UTSJSONObject;
+  }
+  if (obj == null) {
+    return "";
+  }
+  const keys = ["sourceRef", "convId", "conversationId"];
+  for (let i = 0; i < keys.length; i++) {
+    const direct = readText(obj, keys[i]).trim();
+    if (direct.length > 0 && direct != "0") {
+      return direct;
+    }
+  }
+  const contentRaw = obj["content"];
+  if (contentRaw == null) {
+    return "";
+  }
+  let contentObj: UTSJSONObject | null = null;
+  if (typeof contentRaw == "string") {
+    const text = `${contentRaw}`.trim();
+    if (text.length > 0 && text.charAt(0) == "{") {
+      contentObj = JSON.parse(text) as UTSJSONObject | null;
+    }
+  } else {
+    contentObj = contentRaw as UTSJSONObject;
+  }
+  if (contentObj == null) {
+    return "";
+  }
+  for (let i = 0; i < keys.length; i++) {
+    const value = readText(contentObj, keys[i]).trim();
+    if (value.length > 0 && value != "0") {
+      return value;
+    }
+  }
+  return "";
+}

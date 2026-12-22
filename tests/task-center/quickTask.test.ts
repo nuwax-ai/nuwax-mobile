@@ -1,184 +1,131 @@
 import { expect, it, vi } from "vitest";
 import { loadUtsClass } from "../im/runtimeHarness";
-import { taskField } from "@/utils/taskExecution.uts";
-import { ImQuickCreateRange } from "@/utils/im/imQuickCreate.uts";
-import { imChatPlusActions, findImCreationEntry } from "@/utils/im/imCreationEntries.uts";
-import { ImMsgRow } from "@/pages/message/components/chat-view-model/message-types.uts";
-import { parseImTaskLinks, loadImTaskCard, rememberCreatedTask } from "@/utils/im/imTaskCard.uts";
-
-const request = vi.hoisted(() => vi.fn());
-vi.mock("@/servers/useRequest", () => ({ default: request }));
-vi.mock("@/utils/im/imSessionScope", () => ({ getImSessionStamp: () => "session" }));
-vi.mock("@/utils/im/currentUserId", () => ({ resolveMyUserId: () => "101", ensureMyUserIdReady: async () => "101" }));
-
-const base = {
-  taskField, UTSJSONObject: Object, SUCCESS_CODE: "0000",
-  apiResData: (res: any) => res.data, apiResCode: (res: any) => res.code,
-  isApiSuccess: (res: any) => res.code === "0000",
-};
+import { buildImQuickCreateDraft, ImQuickCreateRange } from "@/utils/im/imQuickCreate.uts";
+import { imChatPlusActions, findImCreationEntry, imMessageBizType } from "@/utils/im/imCreationEntries.uts";
+import { ImMentionScan, ImMsgRow } from "@/pages/message/components/chat-view-model/message-types.uts";
 
 function harness() {
   const ref = (value: unknown) => ({ value });
-  const create = vi.fn(async () => ({ code: "0000", data: { id: "902", agentId: 1596 } }));
-  const detail = vi.fn(async () => ({ code: "0000", data: { id: 902, agentId: 1596, taskStatus: "CREATE" } }));
-  const update = vi.fn();
-  const send = vi.fn(async () => ({ code: "0000", data: {} }));
-  const emit = vi.fn();
+  const request = vi.fn(async (_options: { url: string; method: string; data: string }) => ({ code: "0000", data: {} }));
+  // 只替换网络传输，验证从聊天入口到 IM 请求正文的实际序列化。
+  const apiImSendTextMsg = loadUtsClass("servers/im.uts", "apiImSendTextMsg", {
+    request, uni: { getStorageSync: () => "device" }, IM_DEVICE_BASE_ID_STORAGE_KEY: "device-key",
+  }, "APP-ANDROID");
   const failed = vi.fn();
   const journal = vi.fn();
-  const service = vi.fn(async (_body: any, onChunk: (chunk: string) => void, ...args: any[]) => {
-    args[4]();
-    emit.mockImplementation((value: any) => onChunk(JSON.stringify({ data: {}, ...value })));
-  });
-  const task = loadUtsClass("utils/im/imQuickTask.uts", "({ createImQuickTask, quickTaskAgent })", {
-    ...base, apiAgentConversationCreate: create, ensureConversationTitleFromPrompt: update,
-    apiTaskCardConversationDetail: detail,
-    readCachedTenantConfig: () => ({ defaultAgentId: "1596" }),
-    ChatService: class { sendMessage = service; }, rememberCreatedTask,
-  });
+  const focus = vi.fn();
   const scope = {
-    ...base, ...task, ref, computed: (fn: () => unknown) => ({ get value() { return fn(); } }),
-    uni: { showToast: vi.fn(), hideKeyboard: vi.fn(), navigateTo: vi.fn() }, t: (key: string) => key,
-    ImQuickCreateRange, imChatPlusActions, findImCreationEntry, isWorkCommercialBlockedSync: () => false,
+    ref, computed: (fn: () => unknown) => ({ get value() { return fn(); } }),
+    SUCCESS_CODE: "0000", apiResData: (res: any) => res.data, apiResCode: (res: any) => res.code,
+    uni: { showToast: vi.fn(), showModal: vi.fn(), hideKeyboard: vi.fn(), navigateTo: vi.fn(), $emit: vi.fn() }, t: (key: string) => key,
+    nextTick: (fn: () => void) => fn(), chatTodoComposeOn: ref(false), buildImQuickCreateDraft,
+    ImQuickCreateRange, imChatPlusActions, findImCreationEntry, imMessageBizType, isWorkCommercialBlockedSync: () => false,
     readCachedTenantConfig: () => null, readDefaultIMAgentId: () => 0, readDefaultIMAgentUserId: () => "",
-    GUIDE_BIZ_TASK: "Task", GUIDE_BIZ_LIGHT_APP: "LightApp", GUIDE_BIZ_INSPIRATION: "Inspiration",
-    resolveRepoRequestOrigin: () => "https://test.example.com",
-    ImMsgRow, generateUUID: () => "key", apiImSendTextMsg: send,
+    GUIDE_BIZ_TASK: "Task", GUIDE_BIZ_LIGHT_APP: "LightApp", GUIDE_BIZ_INSPIRATION: "Inspiration", GUIDE_BIZ_BOT_SCENE: "BotScene",
+    ImMentionScan, ImMsgRow, generateUUID: () => "key", apiImSendTextMsg,
     ChatOutbox: class { journalOutgoingRow = journal; markRowFailed = failed; replaceByClientMsgId = vi.fn(); },
     buildConfirmedRow: (_data: unknown, row: unknown) => row, grantRepoDocAccessAfterSend: vi.fn(),
     apiResMessage: () => "",
   };
   const runtime = "pages/message/components/chat-view-runtime/";
-  const Composer = loadUtsClass(runtime + "chat-composer.uts", "ChatComposer", scope, "H5");
-  const Delivery = loadUtsClass(runtime + "chat-delivery.uts", "ChatDelivery", scope, "H5");
+  const Composer = loadUtsClass(runtime + "chat-composer.uts", "ChatComposer", scope, "APP-ANDROID");
+  const Delivery = loadUtsClass(runtime + "chat-delivery.uts", "ChatDelivery", scope, "APP-ANDROID");
   const view: any = {
     session: {
-      convType: ref(1), convId: ref("original"), peerTag: ref("CloudAssistant"), isAgentPeerConversation: () => true,
+      convType: ref(1), convId: ref("42"), peerTag: ref("CloudAssistant"), isAgentPeerConversation: () => true,
       isGroupLike: ref(false), isSystemConvLike: ref(false), isSelfP2p: ref(false), isBotCreationHost: () => true,
       convDisbanded: ref(false), isChatActive: () => true, isChatCurrent: () => true, convSpaceId: ref(""),
       peerUserIdFromDetail: ref("200000000003"),
     },
-    navigation: { taskScopedAgentId: () => 0 },
     gestures: { pageTapSwallowed: () => false }, presentation: { applyRichToRow: vi.fn() },
-    attachments: { stagedImages: ref(["local-image"]) },
+    attachments: { stagedImages: ref([]) }, keyboard: { focusChatInput: focus },
     timeline: { messages: ref([]), maxSeq: () => 42, scrollToBottom: vi.fn() },
     realtime: { reportReadIfNeeded: vi.fn(), refreshReadStatus: vi.fn() },
   };
   const composer = new Composer(view);
   view.composer = composer;
   view.delivery = new Delivery(view);
-  composer.inputText.value = "已有草稿";
-  composer.quoteTarget.value = { msgId: "reply" };
   composer.panelMode.value = "plus";
   composer.handlePlusPanelTile("task");
-  return { view, composer, create, detail, service, send, emit, update, journal, failed, uni: scope.uni };
+  return { view, composer, request, journal, failed, focus, uni: scope.uni };
 }
 
-it("加号任务复用引导浮层，提示词只发给独立任务，收到有效回包才在原 IM 发一条可渲染链接", async () => {
+it("任务选词只预填，发送时向原会话提交一条携带 Task 的文本消息", () => {
   const h = harness();
-  expect(h.composer.guidePromptVisible.value).toBe(true);
   expect(h.composer.guidePromptBizType.value).toBe("Task");
-  h.view.timeline.entryFollowLatest = false;
-  h.composer.handleGuidePromptSelected("每周汇总本周工作");
-  h.composer.handleGuidePromptSelected("重复点击");
-  expect(h.view.timeline.entryFollowLatest).toBe(true);
-  expect(h.view.timeline.scrollToBottom).toHaveBeenCalledExactlyOnceWith(true);
-  await vi.waitFor(() => expect(h.service).toHaveBeenCalledOnce());
-  expect(h.create).toHaveBeenCalledExactlyOnceWith({ agentId: 1596, devMode: false });
-  expect(h.service.mock.calls[0][0]).toMatchObject({ conversationId: 902, message: "每周汇总本周工作", attachments: [] });
-  h.emit({ eventType: "HEART_BEAT" });
-  expect(h.send).not.toHaveBeenCalled();
-  h.emit({ eventType: "PROCESSING" });
-  h.emit({ eventType: "MESSAGE" });
-  await vi.waitFor(() => expect(h.send).toHaveBeenCalledOnce());
-  const url = "https://test.example.com/home/chat/902/1596";
-  expect(h.send).toHaveBeenCalledWith("original", url, "key", null, false, "");
-  expect(h.view.timeline.scrollToBottom.mock.calls).toEqual([[true], [true], [true]]);
-  expect(h.journal).toHaveBeenCalledOnce();
-  expect(h.failed).not.toHaveBeenCalled();
-  expect(h.update).toHaveBeenCalledExactlyOnceWith(902, "每周汇总本周工作");
-  expect(h.composer.inputText.value).toBe("已有草稿");
+  h.composer.handleGuidePromptSelected("汇总本周工作");
+  expect(h.composer.inputText.value).toBe("汇总本周工作");
+  expect(h.composer.quickCreateLabel.value).toBe("Mobile.TaskCenter.taskAi");
+  expect(h.composer.guidePromptVisible.value).toBe(false);
+  expect(h.focus).toHaveBeenCalledOnce();
+  expect(h.request).not.toHaveBeenCalled();
+  const text = '汇总本周“项目”进展\n列出 "风险"';
+  h.composer.inputText.value = text;
+  h.view.delivery.handleSend();
+  h.view.delivery.handleSend();
+  expect(h.request).toHaveBeenCalledOnce();
+  const [options] = h.request.mock.calls[0];
+  expect(options).toMatchObject({ url: "/api/instant-message/messages", method: "POST" });
+  expect(JSON.parse(options.data)).toEqual({
+    convId: 42, msgType: "text", clientMsgId: "key", deviceId: "device", bizType: "Task", body: { text },
+  });
+  expect(h.composer.inputText.value).toBe("");
+  expect(h.view.timeline.scrollToBottom).toHaveBeenCalled();
+  expect(h.journal).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ bodyText: text, bizType: "Task" }));
+  expect(h.uni.showToast).not.toHaveBeenCalled();
+});
+
+it("关闭任务标签后同一段文字按无 bizType 的普通消息发送", () => {
+  const h = harness();
+  h.composer.handleGuidePromptSelected("工作汇总");
+  h.composer.clearQuickCreate();
+  h.view.delivery.handleSend();
+  const payload = JSON.parse(h.request.mock.calls[0][0].data);
+  expect(payload).toMatchObject({ msgType: "text", body: { text: "工作汇总" } });
+  expect(payload).not.toHaveProperty("bizType");
+});
+
+it("投递失败按原客户端消息 ID 重发 Task 文本，后续草稿不受回执影响", async () => {
+  const h = harness();
+  h.composer.handleGuidePromptSelected("工作汇总");
+  h.request.mockRejectedValueOnce(new Error("offline"));
+  h.view.delivery.handleSend();
+  h.composer.inputText.value = "下一条消息";
+  await vi.waitFor(() => expect(h.failed).toHaveBeenCalledWith("key"));
+  await h.view.delivery.sendWithRow(h.journal.mock.calls[0][0]);
+  expect(h.request).toHaveBeenCalledTimes(2);
+  expect(h.request.mock.calls[1]).toEqual(h.request.mock.calls[0]);
+  expect(h.composer.inputText.value).toBe("下一条消息");
+});
+
+it("切换快速创建直接替换原草稿，已有回复和附件不会被示例带走", async () => {
+  const h = harness();
+  h.composer.inputText.value = "已有草稿";
+  h.composer.openGuidePromptSheet("Task", "title");
+  h.composer.handleGuidePromptSelected("工作汇总");
+  await vi.waitFor(() => expect(h.composer.inputText.value).toBe("工作汇总"));
+  expect(h.uni.showModal).not.toHaveBeenCalled();
+  h.composer.quoteTarget.value = { msgId: "reply" };
+  h.view.attachments.stagedImages.value = ["local-image"];
+  h.composer.openGuidePromptSheet("Task", "title");
+  h.composer.handleGuidePromptSelected("工作汇总");
+  await Promise.resolve();
+  expect(h.composer.inputText.value).toBe("工作汇总");
+  expect(h.composer.quickCreateKind.value).toBe("task");
   expect(h.composer.quoteTarget.value.msgId).toBe("reply");
   expect(h.view.attachments.stagedImages.value).toEqual(["local-image"]);
-  expect(h.uni.navigateTo).not.toHaveBeenCalled();
-  expect(await loadImTaskCard(parseImTaskLinks(url)[0])).toMatchObject({ title: "每周汇总本周工作", status: "EXECUTING" });
-  expect(request).not.toHaveBeenCalled();
+  expect(h.request).not.toHaveBeenCalled();
 });
 
-it("当前会话已切换，旧任务的回调不能把链接发到新会话", async () => {
+it("切换到灵感、轻应用或 Bot 后不沿用任务标签，也不自动发送", () => {
   const h = harness();
-  const pending = h.composer.startQuickTask("测试");
-  await vi.waitFor(() => expect(h.service).toHaveBeenCalledOnce());
-  h.view.session.convId.value = "another";
-  h.emit({ eventType: "MESSAGE" });
-  await pending;
-  expect(h.send).not.toHaveBeenCalled();
-  expect(h.journal).not.toHaveBeenCalled();
-});
-
-it("仅收到心跳时按原会话回读确认执行，迟到的有效事件不会重复投递", async () => {
-  vi.useFakeTimers();
-  try {
-    const h = harness();
-    h.detail.mockResolvedValueOnce({ code: "0000", data: { id: 902, agentId: 1596, taskStatus: "EXECUTING" } });
-    const pending = h.composer.startQuickTask("测试");
-    await vi.advanceTimersByTimeAsync(100);
-    h.emit({ eventType: "HEART_BEAT" });
-    await vi.advanceTimersByTimeAsync(15000);
-    await pending;
-    h.emit({ eventType: "MESSAGE" });
-    expect(h.detail).toHaveBeenCalledExactlyOnceWith(902);
-    expect(h.service).toHaveBeenCalledOnce();
-    expect(h.send).toHaveBeenCalledOnce();
-    expect(h.composer.quickCreatePending).toBe(false);
-  } finally {
-    vi.useRealTimers();
-  }
-});
-
-it("指定智能体按当前会话创建，接口返回其他归属时不能发送提示词或链接", async () => {
-  const h = harness();
-  h.view.navigation.taskScopedAgentId = () => 4175;
-  await h.composer.startQuickTask("测试");
-  expect(h.create).toHaveBeenCalledExactlyOnceWith({ agentId: 4175, devMode: false });
-  expect(h.service).not.toHaveBeenCalled();
-  expect(h.send).not.toHaveBeenCalled();
-});
-
-it("共用浮层的灵感和轻应用仍只预填输入框", () => {
-  const h = harness();
-  for (const kind of ["Inspiration", "LightApp"]) {
+  h.composer.handleGuidePromptSelected("任务提示词");
+  for (const [kind, label] of [["LightApp", "lightApp"], ["BotScene", "bot"], ["Inspiration", ""]]) {
     h.composer.openGuidePromptSheet(kind, "title");
     h.composer.handleGuidePromptSelected(kind + " prompt");
     expect(h.composer.inputText.value).toBe(kind + " prompt");
+    expect(h.composer.quickCreateKind.value).toBe(label);
     expect(h.composer.guidePromptVisible.value).toBe(false);
   }
-  expect(h.create).not.toHaveBeenCalled();
-  expect(h.send).not.toHaveBeenCalled();
-});
-
-it("首包报错且回读未执行时不发链接，不自动重放提示词", async () => {
-  const h = harness();
-  const pending = h.composer.startQuickTask("测试");
-  await vi.waitFor(() => expect(h.service).toHaveBeenCalledOnce());
-  h.emit({ eventType: "ERROR", error: "rejected" });
-  await pending;
-  expect(h.detail).toHaveBeenCalledWith(902);
-  expect(h.service).toHaveBeenCalledOnce();
-  expect(h.send).not.toHaveBeenCalled();
-  expect(h.composer.quickCreatePending).toBe(false);
-});
-
-it("IM 投递失败重试只重发原地址和幂等键，不再次创建或执行", async () => {
-  const h = harness();
-  h.send.mockRejectedValueOnce(new Error("offline"));
-  const pending = h.composer.startQuickTask("测试");
-  await vi.waitFor(() => expect(h.service).toHaveBeenCalledOnce());
-  h.emit({ eventType: "PROCESSING" });
-  await pending;
-  expect(h.failed).toHaveBeenCalledWith("key");
-  await h.view.delivery.sendWithRow(h.journal.mock.calls[0][0]);
-  expect(h.send.mock.calls[1]).toEqual(h.send.mock.calls[0]);
-  expect(h.create).toHaveBeenCalledOnce();
-  expect(h.service).toHaveBeenCalledOnce();
+  expect(h.request).not.toHaveBeenCalled();
 });

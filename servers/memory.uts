@@ -34,16 +34,19 @@
  * 归属不是当前用户云助理的记忆按不存在处理；业务成功码 0000。
  * 响应 data 为 MemoryItemDto；id、contactId 为 int64，按十进制字符串读取。
  *
- * 记忆首页汇总：POST /api/memory/summary（application/x-www-form-urlencoded，无请求参数）。
- * 只统计云助理名下的生效记忆；用户还没有云助理时各项计数为 0。
+ * 记忆汇总：POST /api/memory/summary（application/json；首页 - 联系人页两用）。
+ * 请求体为 MemorySummaryReq（contactId 可不传）。只统计云助理名下的生效记忆；用户还没有云助理时 tabs 各项为 0。
+ * 不传 contactId = 首页口径：tabs 只算用户本人名下的记忆（挂在联系人名下的不算）。
+ * 传 contactId = 联系人页口径：tabs 只算该联系人名下的，contactCount / recentAddedCount 返回 null；
+ * 联系人须归属当前用户且为普通联系人。
  * 响应 data 为 MemorySummaryDto：tabs 分类 Tab 计数、contactCount 联系人数（只算普通联系人）、
  * recentAddedCount 最近 7 天云助理新增数（对话写入 + 推断，不含手动记录，与 /recent/list 同口径）。
  * contactCount、recentAddedCount 为 int64，按十进制字符串读取。
  *
  * 最近新增列表：POST /api/memory/recent/list（application/json）。
  * 云助理的生效记忆里最近 N 天（默认 7 天，可配置）新增的，排除用户手动记录的（manual），
- * 不分分类、含联系人记忆，按创建时间倒序。req 可不传；只用 keyword/page/pageSize，
- * 分类与 contactId 忽略。响应 data 为 MemoryListResultDto：total（int64）+ items（MemoryItemDto[]）。
+ * 含联系人记忆，按创建时间倒序。req 可不传；支持 category 按一级分类筛选，以及 keyword/page/pageSize，
+ * contactId 忽略。响应 data 为 MemoryListResultDto：total（int64）+ items（MemoryItemDto[]）。
  *
  * 记忆列表：POST /api/memory/list（application/json）。
  * 只看云助理名下的生效记忆，按修改时间倒序；不传 contactId 时只返回本人记忆
@@ -52,8 +55,8 @@
  */
 import request from "@/servers/useRequest";
 import type { RequestResponse } from "@/types/interfaces/request";
-import type { MemoryContactDTO, MemoryItemDto, MemoryListResultDto, MemorySummaryDto } from "@/types/interfaces/memory";
-import { MemoryContactCreateDTO, MemoryContactUpdateDTO, MemoryCreateReq, MemoryIdReq, MemoryListReq, MemoryUpdateReq } from "@/types/interfaces/memory";
+import type { MemoryContactDTO, MemoryGrantDto, MemoryItemDto, MemoryListResultDto, MemorySummaryDto } from "@/types/interfaces/memory";
+import { MemoryContactCreateDTO, MemoryContactUpdateDTO, MemoryCreateReq, MemoryGrantAgentReq, MemoryGrantSaveReq, MemoryIdReq, MemoryListReq, MemorySummaryReq, MemoryUpdateReq } from "@/types/interfaces/memory";
 
 function isUnsignedIntLiteral(value: string): boolean {
   if (value.length == 0) {
@@ -213,9 +216,9 @@ export function buildMemoryListBody(data: MemoryListReq | null): string {
 }
 
 /**
- * 最近新增：最近 7 天内云助理新增的记忆（对话写入 + 推断），不分分类，新的在前。
- * 排除用户手动记录的（manual），不分分类、含联系人记忆，按创建时间倒序。
- * 只用 keyword / page / pageSize，分类与 contactId 忽略；req 可不传。
+ * 最近新增：最近 7 天内云助理新增的记忆（对话写入 + 推断），新的在前。
+ * 排除用户手动记录的（manual），含联系人记忆，按创建时间倒序。
+ * 支持 category / keyword / page / pageSize（contactId 忽略）；req 可不传。
  * @param data 查询条件，可不传
  * @returns data 为 MemoryListResultDto。业务成功码为 0000。total 按字符串读取
  */
@@ -326,18 +329,130 @@ export async function apiMemoryContactDelete(data: MemoryIdReq): Promise<Request
 }
 
 /**
- * 记忆首页汇总：分类 Tab 计数 + 联系人数 + 最近新增数。
- * 只统计云助理名下的生效记忆；用户还没有云助理时各项计数为 0。
- * 无请求参数，Content-Type 为 application/x-www-form-urlencoded。
+ * 构建 MemorySummaryReq 请求体（/api/memory/summary）：
+ * contactId 按十进制数字字面量拼接，避免 int64 经 number 丢精度；未传时不提交。
+ */
+export function buildMemorySummaryBody(data: MemorySummaryReq | null): string {
+  const parts: string[] = [];
+  if (data != null && data.contactId != null && isUnsignedIntLiteral(data.contactId)) {
+    parts.push(`"contactId":${data.contactId}`);
+  }
+  return `{${parts.join(",")}}`;
+}
+
+/**
+ * 记忆汇总（首页 - 联系人页两用）：分类 Tab 计数 + 联系人数 + 最近新增数。
+ * 只统计云助理名下的生效记忆；用户还没有云助理时 tabs 各项为 0。
+ * 不传 contactId = 首页口径（tabs 只算本人名下）；
+ * 传 contactId = 联系人页口径（tabs 只算该联系人名下，contactCount / recentAddedCount 返回 null）。
+ * @param data 汇总入参，可不传（MemorySummaryReq）
  * @returns data 为 MemorySummaryDto。业务成功码为 0000。contactCount、recentAddedCount 按字符串读取
  */
-export async function apiMemorySummary(): Promise<RequestResponse<MemorySummaryDto>> {
-  const header = new UTSJSONObject();
-  header["Content-Type"] = "application/x-www-form-urlencoded";
+export async function apiMemorySummary(data: MemorySummaryReq | null = null): Promise<RequestResponse<MemorySummaryDto>> {
   return await request({
     url: "/api/memory/summary",
     method: "POST",
-    header: header,
+    data: buildMemorySummaryBody(data),
     suppressErrorToast: true,
+  });
+}
+
+// ==================== 记忆授权（/api/memory/grant/*） ====================
+
+/**
+ * 构建 MemoryGrantSaveReq 请求体：agentId 按十进制数字字面量拼接，categories 按字符串数组写出。
+ * 权限项按接口文档使用 canView / allowOthers / allowSensitive；未设置的字段不提交（服务端按 false 处理）。
+ * canView 只负责查看权限，其余读取范围按各自勾选值提交，不随 canView 清空（服务端在 canView=false 时视为不生效）。
+ */
+export function buildMemoryGrantSaveBody(data: MemoryGrantSaveReq): string {
+  const parts: string[] = [];
+  if (isUnsignedIntLiteral(data.agentId)) {
+    parts.push(`"agentId":${data.agentId}`);
+  }
+  const canView = data.canView;
+  if (canView != null) {
+    pushJsonBool(parts, "canView", canView as boolean);
+  }
+  const categories = data.categories;
+  if (categories != null) {
+    parts.push(`"categories":${JSON.stringify(categories as string[])}`);
+  }
+  const allowOthers = data.allowOthers;
+  if (allowOthers != null) {
+    pushJsonBool(parts, "allowOthers", allowOthers as boolean);
+  }
+  const allowSensitive = data.allowSensitive;
+  if (allowSensitive != null) {
+    pushJsonBool(parts, "allowSensitive", allowSensitive as boolean);
+  }
+  return `{${parts.join(",")}}`;
+}
+
+/**
+ * 记忆授权列表（POST /api/memory/grant/list，application/x-www-form-urlencoded，无请求参数）。
+ * 返回当前用户给各智能体的授权，按修改时间倒序（最近修改在前）；
+ * 智能体已删除的授权记录会被自动清掉，不在列表里。
+ * 响应 data 为 MemoryGrantDto 数组（或 { items } 包装，页面解析时兼容）。
+ */
+export async function apiMemoryGrantList(): Promise<RequestResponse<MemoryGrantDto[]>> {
+  const header = new UTSJSONObject();
+  header["Content-Type"] = "application/x-www-form-urlencoded";
+  return await request({
+    url: "/api/memory/grant/list",
+    method: "POST",
+    header: header,
+  });
+}
+
+/** 构建 MemoryGrantAgentReq 请求体（/detail、/revoke 共用）；agentId 为十进制数字时按原始数字写出。 */
+export function buildMemoryGrantAgentBody(data: MemoryGrantAgentReq): string {
+  const parts: string[] = [];
+  if (isUnsignedIntLiteral(data.agentId)) {
+    parts.push(`"agentId":${data.agentId}`);
+  }
+  return `{${parts.join(",")}}`;
+}
+
+/**
+ * 记忆授权详情（POST /api/memory/grant/detail，application/json）。
+ * 按智能体 ID 查授权配置；没有授权记录时返回 canView=false、categories 为空、其余权限为 false 的默认配置；
+ * 智能体不存在或已删除时报错。
+ * @param data 按智能体 ID 查询（MemoryGrantAgentReq）
+ * @returns data 为 MemoryGrantDto。业务成功码为 0000
+ */
+export async function apiMemoryGrantDetail(data: MemoryGrantAgentReq): Promise<RequestResponse<MemoryGrantDto>> {
+  return await request({
+    url: "/api/memory/grant/detail",
+    method: "POST",
+    data: buildMemoryGrantAgentBody(data),
+  });
+}
+
+/**
+ * 保存某智能体的记忆授权（POST /api/memory/grant/save，新增或全量覆盖）。
+ * 未传的权限项一律按 false 处理；categories 由服务端只保留合法一级分类并去重。
+ * agentId 不能是云助理自己；canView 只负责查看权限，关闭时其余读取范围不生效。
+ * @param data 授权保存入参（MemoryGrantSaveReq）
+ * @returns data 为保存后的授权信息 MemoryGrantDto。业务成功码为 0000
+ */
+export async function apiMemoryGrantSave(data: MemoryGrantSaveReq): Promise<RequestResponse<MemoryGrantDto>> {
+  return await request({
+    url: "/api/memory/grant/save",
+    method: "POST",
+    data: buildMemoryGrantSaveBody(data),
+  });
+}
+
+/**
+ * 撤销授权（POST /api/memory/grant/revoke）。
+ * 删除授权记录，等同于从未授权过；没有授权记录时也返回成功（幂等）。
+ * @param data 按智能体 ID 撤销（MemoryGrantAgentReq）
+ * @returns data 为是否成功（boolean）。业务成功码为 0000
+ */
+export async function apiMemoryGrantRevoke(data: MemoryGrantAgentReq): Promise<RequestResponse<boolean>> {
+  return await request({
+    url: "/api/memory/grant/revoke",
+    method: "POST",
+    data: buildMemoryGrantAgentBody(data),
   });
 }

@@ -11,8 +11,8 @@ import { isBundledStaticPath, isRemoteSvgUrl, resolveBundledStaticUrl, resolveCa
 import { IMAGE_AVATAR_WIDTH, IMAGE_CHAT_WIDTH, imageWidthVariant } from "@/utils/im/imageWidthVariant";
 // #ifdef APP
 import { ChatVideoRangeServer } from "@/utils/im/chatVideoRange";
-import { buildVideoCover, deleteVideoCover } from "@/uni_modules/nuwax-video-cover";
-import { videoAspectRatio } from "../chat-view-model/video-layout";
+import { deleteVideoCover } from "@/uni_modules/nuwax-video-cover";
+import { ChatVideoCover, loadVideoCover } from "./chat-video-cover";
 // #endif
 // #ifdef APP-HARMONY
 import { ChatThumbnailCache } from "@/utils/im/chatThumbnailCache";
@@ -25,7 +25,10 @@ import { finishAndroidVideoProgress } from "@/utils/chatVideoControl.uts";
 // #endif
 import { defaultAvatarInitial, defaultAvatarTone } from "@/utils/im/defaultAvatar.uts";
 // #ifdef APP
-import { invalidateLocalMediaFile, lookupLocalMediaFile, peekLocalChatImage, peekLocalVideoAspect, rememberLocalVideoAspect, resolveLocalMediaFile } from "@/utils/im/localMediaCache";
+// #ifdef APP-ANDROID
+import { hasCompleteVideoBlocks } from "@/utils/im/localMediaCache";
+// #endif
+import { flushVideoBlockIndex, invalidateLocalMediaFile, lookupLocalMediaFile, peekLocalChatImage, peekLocalVideoAspect, rememberLocalVideoMetadata } from "@/utils/im/localMediaCache";
 import { localMediaResourceKey } from "@/utils/im/localMediaIndex";
 import { getImSessionStamp } from "@/utils/im/imSessionScope";
 import { getApiBaseUrl } from "@/constants/config";
@@ -37,10 +40,6 @@ import { isVoipAudioOccupied } from "@/features/voip/audioFocus";
 import type { ChatViewRuntime } from "./chat-view-runtime";
 import { t } from "./chat-text";
 
-
-// #ifdef APP
-type ChatVideoCover = { path: string; aspect: number };
-// #endif
 
 /** 受保护媒体、头像、视频和语音的加载与播放。 */
 export class ChatMedia {
@@ -471,6 +470,8 @@ export class ChatMedia {
     // #ifdef APP-IOS
     if (timeout == 0) timeout = src.startsWith("http://127.0.0.1:") ? 4000 : 15000;
     // #endif
+    // 重试后原生播放器也可能既不播放又不上报错误，避免一直显示加载中。
+    if (timeout == 0 && this.videoRetryIds.has(msgId)) timeout = 15000;
     if (timeout > 0 && row.videoStarting) {
       this.videoStartTimer = this.view.session.scheduleChatUiTimeout((): void => {
         this.videoStartTimer = 0;
@@ -493,6 +494,7 @@ export class ChatMedia {
   /** 暂停所有已挂载视频（页面隐藏 / 播语音互斥；不清 src——回来仍停在该帧）。 */
   pauseChatVideos(): void {
     // #ifdef APP
+    if (this.videoServer != null) flushVideoBlockIndex();
     this.cancelVideoStartTimer();
     // #endif
     this.videoStartId.value = "";
@@ -511,11 +513,15 @@ export class ChatMedia {
   // #ifdef APP
   private videoServer: ChatVideoRangeServer | null = null;
 
-  private async rangeVideoAddress(url: string, cover: boolean): Promise<string> {
+  private ensureVideoServer(): ChatVideoRangeServer {
+    if (this.videoServer == null) this.videoServer = new ChatVideoRangeServer((): boolean => this.view.session.isChatCurrent());
+    return this.videoServer!;
+  }
+
+  private async rangeVideoAddress(url: string): Promise<string> {
     const key = localMediaResourceKey(url, getApiBaseUrl());
     if (key.length == 0 || /\.(m3u8|mpd)(\?|$)/i.test(key)) return "";
-    if (this.videoServer == null) this.videoServer = new ChatVideoRangeServer((): boolean => this.view.session.isChatCurrent());
-    return await this.videoServer!.address(key, url, this.view.session.convId.value, cover);
+    return await this.ensureVideoServer().address(key, url, this.view.session.convId.value, false);
   }
   // #endif
   // #ifndef APP
@@ -545,7 +551,7 @@ export class ChatMedia {
     }
     // #endif
     if (key.length > 0) {
-      const address = await this.rangeVideoAddress(url, false);
+      const address = await this.rangeVideoAddress(url);
       if (address.length > 0) return address;
     }
     // Unknown parameters, including SK, must survive the uncached direct request.
@@ -572,6 +578,7 @@ export class ChatMedia {
     onProgress: ((percent: number) => void) | null,
     allowAk: boolean = true,
     onRemote: (() => void) | null = null,
+    preferStream: boolean = false,
   ): Promise<string> {
     // #ifdef APP
     const stamp = getImSessionStamp();
@@ -582,6 +589,18 @@ export class ChatMedia {
     if (isAuthProtectedFileUrl(url) != true) {
       return url;
     }
+    // #ifdef APP-ANDROID
+    // 高码率视频逐段落盘容易跟不上播放。由原生播放器连续读取，失败时仍有分段源兜底。
+    if (preferStream && localMediaResourceKey(url, getApiBaseUrl()).length > 0) {
+      try {
+        const stream = await fetchAuthProtectedFileAkUrl(url);
+        if (stamp != getImSessionStamp() || !this.view.session.isChatCurrent()) return "";
+        if (stream.length > 0) return stream;
+      } catch (_error) {
+        if (stamp != getImSessionStamp() || !this.view.session.isChatCurrent()) return "";
+      }
+    }
+    // #endif
     const cached = this.chatVideoResolved.get(url);
     if (cached != null) {
       return cached;
@@ -617,113 +636,23 @@ export class ChatMedia {
   // 未知比例只是占位；封面尺寸就绪后以实际封面比例为准。
   private readonly videoFrameAspects = new Map<string, number>();
 
-  /** 新取帧和旧缓存都只读本地小图的尺寸，不为量尺寸下载视频。 */
-  private async readVideoCoverAspect(path: string): Promise<number> {
-    if (path.length == 0 || path.startsWith("http:") || path.startsWith("https:")) return 0;
-    try {
-      return await new Promise<number>((resolve) => {
-        uni.getImageInfo({
-          src: path,
-          success: (info) => { resolve(videoAspectRatio(info.width, info.height)); },
-          fail: () => { resolve(0); },
-        });
-      });
-    } catch (_error) { return 0; }
-  }
-
+  // 实时消息可位于窗口外，只保留 ID，开始前重查行以跳过已撤回/删除的消息。
+  private readonly incomingVideoIds: string[] = [];
   private readonly videoCoverAttempts = new Set<string>();
   private readonly temporaryVideoCovers = new Set<string>();
   private videoCoverBusy = false;
   private videoCoverGeneration = 0;
 
-  private async resolveVideoCoverSource(url: string): Promise<string> {
-    const local = await lookupLocalMediaFile(url, "video", this.view.session.convId.value);
-    if (local.length > 0) return local;
-    if (!isAuthProtectedFileUrl(url)) return url;
-    if (localMediaResourceKey(url, getApiBaseUrl()).length == 0) {
-      // Unknown parameters may affect authorization or the resource identity.
-      // Preserve them verbatim instead of refreshing an AK from the bare path.
-      if (url.indexOf("?") >= 0) return resolveAuthProtectedFileFetchUrl(url);
-      // Legacy protected file paths need AK authentication but cannot be safely
-      // persisted under the immutable S3 cache key contract.
-      return await fetchAuthProtectedFileAkUrl(url);
-    }
-    return await this.rangeVideoAddress(url, true);
-  }
-
-  private extractVideoCover(source: string): Promise<string> {
-    return new Promise<string>((resolve) => {
-      buildVideoCover(source, (path: string): void => { resolve(path); });
-    });
-  }
-
-  private async prepareVideoCover(url: string, generation: number, localSource: string, poster: string): Promise<ChatVideoCover | null> {
-    const stamp = getImSessionStamp();
-    const conversation = this.view.session.convId.value;
-    let temporary = "";
-    let source = "";
-    let coverVariant = "video-cover-v1";
-    // #ifdef APP-HARMONY
-    coverVariant = "video-cover-v2";
-    // #endif
-    try {
-      const result = await resolveLocalMediaFile(url, "video", conversation, async (): Promise<string> => {
-        if (!this.view.session.isChatCurrent() || generation != this.videoCoverGeneration || stamp != getImSessionStamp()) return "";
-        // 选择器和已有封面归原持有者管理，只有本次取帧生成的文件才进 temporary。
-        if (localSource.length > 0) {
-          const localCover = this.videoCovers.get(localSource);
-          const preview = localCover != null ? localCover.path : poster;
-          let legacyPickerPoster = false;
-          // #ifdef APP-HARMONY
-          legacyPickerPoster = preview.indexOf("/album_video_poster_") >= 0 && preview.indexOf("/album_video_poster_v2_") < 0;
-          // #endif
-          if (preview.length > 0 && !legacyPickerPoster) {
-            const ratio = await this.readVideoCoverAspect(preview);
-            if (ratio > 0) return preview;
-          }
-          if (!this.view.session.isChatCurrent() || generation != this.videoCoverGeneration || stamp != getImSessionStamp()) return "";
-          temporary = await this.extractVideoCover(localSource);
-          if (temporary.length > 0) return temporary;
-          if (!this.view.session.isChatCurrent() || generation != this.videoCoverGeneration || stamp != getImSessionStamp()) return "";
-        }
-        source = await this.resolveVideoCoverSource(url);
-        if (source.length == 0 || !this.view.session.isChatCurrent() || generation != this.videoCoverGeneration || stamp != getImSessionStamp()) return "";
-        temporary = await this.extractVideoCover(source);
-        // #ifdef APP-IOS
-        // moov 在片尾时，首次探测可能在读到尾段前终止。只重试一次，沿用封面分段限额。
-        if (temporary.length == 0 && source.startsWith("http://127.0.0.1:") &&
-            this.view.session.isChatActive() && generation == this.videoCoverGeneration && stamp == getImSessionStamp()) {
-          temporary = await this.extractVideoCover(source);
-        }
-        // #endif
-        return temporary;
-      }, coverVariant);
-      if (temporary.length > 0 && result != temporary) deleteVideoCover(temporary);
-      // A verified persisted hint avoids decoding the same cached cover again.
-      const cachedAspect = peekLocalVideoAspect(url, conversation, result);
-      const aspect = cachedAspect > 0 ? cachedAspect : await this.readVideoCoverAspect(result);
-      if (!this.view.session.isChatCurrent() || generation != this.videoCoverGeneration || stamp != getImSessionStamp() ||
-          conversation != this.view.session.convId.value) {
-        if (temporary.length > 0 && result == temporary) deleteVideoCover(temporary);
-        return null;
-      }
-      if (temporary.length > 0 && result == temporary) this.temporaryVideoCovers.add(temporary);
-      if (aspect > 0) rememberLocalVideoAspect(url, conversation, result, aspect);
-      return result.length > 0 ? { path: result, aspect: aspect } as ChatVideoCover : null;
-    } catch (_error) {
-      if (temporary.length > 0) deleteVideoCover(temporary);
-      return null;
-    } finally {
-      if (source.length > 0) this.videoServer?.releaseCover(source);
-    }
-  }
-
   private restoreVideoCover(row: ImMsgRow): boolean {
     const known = this.videoCovers.get(row.videoUrl);
     if (known == null) return false;
     let changed = false;
-    if (row.videoCoverUrl != known.path) {
+    if (known.path.length > 0 && row.videoCoverUrl != known.path) {
       row.videoCoverUrl = known.path;
+      changed = true;
+    }
+    if (known.duration > 0 && row.videoDuration != known.duration) {
+      row.videoDuration = known.duration;
       changed = true;
     }
     if (known.aspect > 0) {
@@ -743,7 +672,7 @@ export class ChatMedia {
     let candidate: ImMsgRow | null = null;
     for (let i = Math.min(range.end, rows.length) - 1; i >= range.start; i--) {
       const row = rows[i];
-      if (row.videoUrl.length == 0) continue;
+      if (row.videoUrl.length == 0 || row.revoked) continue;
       if (this.restoreVideoCover(row)) {
         this.scheduleChatMediaRefresh();
       } else if (candidate == null && !this.videoCoverAttempts.has(row.videoUrl) &&
@@ -751,13 +680,34 @@ export class ChatMedia {
         candidate = row;
       }
     }
-    if (candidate == null || this.videoCoverBusy) return;
+    if (this.videoCoverBusy) return;
+    while (candidate == null && this.incomingVideoIds.length > 0) {
+      const incoming = this.videoRow(this.incomingVideoIds.splice(0, 1)[0]);
+      if (incoming != null && !incoming.revoked && incoming.videoUrl.length > 0 && !this.videoCoverAttempts.has(incoming.videoUrl)) {
+        candidate = incoming;
+      }
+    }
+    if (candidate == null) return;
     const url = candidate.videoUrl;
     const generation = this.videoCoverGeneration;
     this.videoCoverAttempts.add(url);
     this.videoCoverBusy = true;
     const localSource = candidate.videoLocalSource.length > 0 ? candidate.videoLocalSource : (candidate.local ? candidate.localPath : "");
-    this.prepareVideoCover(url, generation, localSource, candidate.videoCoverUrl).then((cover: ChatVideoCover | null): void => {
+    const localCover = this.videoCovers.get(localSource);
+    const poster = localCover != null ? localCover.path : candidate.videoCoverUrl;
+    const duration = localCover != null && localCover.duration > 0 ? localCover.duration : candidate.videoDuration;
+    const conversation = this.view.session.convId.value;
+    const current = (): boolean => generation == this.videoCoverGeneration && this.view.session.isChatCurrent() &&
+      this.view.session.convId.value == conversation;
+    const target = candidate;
+    loadVideoCover(url, conversation, this.ensureVideoServer(), current, this.temporaryVideoCovers,
+      localSource, poster, duration, (loading: boolean): void => {
+        if (loading && (target.videoPlayUrl.length > 0 || target.videoCoverUrl.length > 0 ||
+            this.videoStartId.value == target.msgId || target.videoUrl != url)) return;
+        if (target.videoCoverLoading == loading) return;
+        target.videoCoverLoading = loading;
+        if (current()) this.scheduleChatMediaRefresh();
+      }).then((cover: ChatVideoCover | null): void => {
       if (generation != this.videoCoverGeneration || !this.view.session.isChatCurrent()) return;
       if (cover != null) {
         if (this.videoCovers.size >= 64) {
@@ -776,6 +726,12 @@ export class ChatMedia {
       this.videoCoverBusy = false;
       this.refreshVideoCovers();
     });
+  }
+
+  queueIncomingVideo(row: ImMsgRow): void {
+    if (row.videoUrl.length == 0 || row.revoked || this.videoCoverAttempts.has(row.videoUrl) || this.incomingVideoIds.includes(row.msgId)) return;
+    this.incomingVideoIds.push(row.msgId);
+    this.refreshVideoCovers();
   }
 
   private pruneTemporaryVideoCovers(): void {
@@ -811,6 +767,14 @@ export class ChatMedia {
     const version = ++this.videoPreparationVersion;
     this.preparingVideoRows.set(msgId, version);
     try {
+      let preferStream = false;
+      // #ifdef APP-ANDROID
+      const target = this.videoRow(msgId);
+      if (allowAk && localSource.length == 0 && target != null && target.videoUrl == url &&
+          target.videoSize >= 1024 * 1024 * (target.videoDuration > 0 ? target.videoDuration : 8)) {
+        preferStream = !hasCompleteVideoBlocks(url, target.videoSize);
+      }
+      // #endif
       const src = localSource.length > 0 ? localSource : await this.resolveChatVideo(url, (percent: number): void => {
         // 进度只归属于当前等待的那条（快速换点另一条时旧回调静默）
         if (this.videoLoadingId.value == msgId && this.preparingVideoRows.get(msgId) == version) {
@@ -820,7 +784,7 @@ export class ChatMedia {
         if (!this.view.session.isChatCurrent() || this.preparingVideoRows.get(msgId) != version) return;
         this.videoLoadingId.value = msgId;
         this.videoLoadPercent.value = -1;
-      });
+      }, preferStream);
       if (!this.view.session.isChatCurrent() || this.preparingVideoRows.get(msgId) != version) return;
       const row = this.videoRow(msgId);
       if (automaticBinding > 0 && (row == null || timeline.chatRowBindingOf(row) != automaticBinding ||
@@ -838,7 +802,7 @@ export class ChatMedia {
       // #ifdef APP
       // 同一个 msgId 重进会话时会复用控制条进度。只在新挂载时清零，暂停续播不经过这里。
       row.videoStarting = row.videoPlayUrl.length == 0;
-      if (row.videoStarting) updateChatVideoProgress(this.chatVideoKeyOf(msgId), 0, 0);
+      if (row.videoStarting) updateChatVideoProgress(this.chatVideoKeyOf(msgId), 0, row.videoDuration);
       // #endif
       row.videoPlayUrl = src;
       if (automaticBinding > 0) this.autoRenderedVideoId = msgId;
@@ -873,6 +837,7 @@ export class ChatMedia {
   // #ifdef APP
   /** 用户点播放时上传尚未完成，确认替换节点后把未完成的点击交给新行。 */
   continueSentVideo(previousId: string, row: ImMsgRow): void {
+    this.queueIncomingVideo(row);
     if (this.videoStartId.value != previousId || !this.view.session.isChatActive() || isVoipAudioOccupied()) return;
     this.videoStartId.value = row.msgId;
     this.preloadChatVideoRow(row.msgId, row.videoUrl, true, 0, row.videoLocalSource);
@@ -925,6 +890,7 @@ export class ChatMedia {
 
   /** 卸载释放：H5 blob 统一 revoke、缓存表清空（对齐 releaseChatImages）。 */
   releaseChatVideos(): void {
+    this.cancelChatVideoFullscreenSettle();
     // #ifdef APP
     this.cancelVideoStartTimer();
     // #endif
@@ -938,10 +904,14 @@ export class ChatMedia {
     this.videoCoverBusy = false;
     this.videoCovers.clear();
     this.videoCoverAttempts.clear();
+    this.incomingVideoIds.splice(0, this.incomingVideoIds.length);
     this.temporaryVideoCovers.forEach((path: string): void => { deleteVideoCover(path); });
     this.temporaryVideoCovers.clear();
     this.videoFrameAspects.clear();
-    if (this.videoServer != null) this.videoServer!.close();
+    if (this.videoServer != null) {
+      this.traceVideo("release");
+      this.videoServer!.close();
+    }
     this.videoServer = null;
     // #endif
     this.chatVideoUrls.forEach((url) => {
@@ -1107,10 +1077,14 @@ export class ChatMedia {
   }
 
   private harmonyAvatarNeedsThumbnail(url: string): boolean {
+    // 包内静态资源（/static/...）是 App 打包文件，不是站内 HTTP 路径：补成 API origin
+    // 只会取到 SPA 的 index.html（200 text/html），<image> 解码失败落字母兜底。
+    // 典型来源：云助理/个人智能体内置头像 /static/images/bot-avatars/*.jpg。
+    if (isBundledStaticPath(url)) return false;
     if (this.isHarmonyAvatarNeedsFetch(url)) return true;
     if (isRemoteSvgUrl(url)) return false;
     return url.startsWith("https://") || url.startsWith("http://")
-      || url.startsWith("/data/") || url.startsWith("file://") || url.startsWith("/static/");
+      || url.startsWith("/data/") || url.startsWith("file://");
   }
 
   private resolveHarmonyAvatarThumbnail(url: string): Promise<string> {
@@ -1121,7 +1095,7 @@ export class ChatMedia {
         return resolveDisplayImageUrl(requestUrl, this.AVATAR_DISPLAY_PX, this.AVATAR_DISPLAY_PX, "avatar", this.view.session.convId.value);
       }
       if (this.isHarmonyAvatarNeedsFetch(url)) return fetchAuthProtectedFileDisplayUrl(url, "avatar", this.view.session.convId.value);
-      return Promise.resolve(url.startsWith("/static/") ? resolveAuthProtectedFileFetchUrl(url) : requestUrl);
+      return Promise.resolve(isBundledStaticPath(url) ? resolveBundledStaticUrl(url) : requestUrl);
     });
   }
 
@@ -1894,6 +1868,13 @@ export class ChatMedia {
   // ===== 视频消息模板事件处理器（预载状态与函数见本页前段「视频预载」块） =====
   // 按 msgId 寻址各自 <video>（每行常驻实例）；置于语音块之后：点按互斥需 stopChatAudio。
 
+  private traceVideo(stage: string): void {
+    // #ifdef APP
+    recordDiagnosticMeasurements("chat_video", "/pages/message/chat",
+      `stage=${stage} list_instance=${this.view.timeline.historyDiagnostics.listInstance} preparing=${this.preparingVideoRows.size}`);
+    // #endif
+  }
+
   /** 播放状态回写（video @play/@pause）：轻触切播放/暂停的方向依据，同时驱动
    *  自绘控制条的 ▶/❚❚（状态在 utils/chatVideoControl.uts，跨页/跨行共用一份）。 */
   handleVideoPlaying(msgId: string): void {
@@ -1903,7 +1884,9 @@ export class ChatMedia {
     }
     // #ifdef APP
     const row = this.videoRow(msgId);
-    if (row != null && row.videoStarting) {
+    // 已卸载或报错后迟到的 play 不能重新钉住消息。
+    if (row == null || row.videoPlayUrl.length == 0) return;
+    if (row.videoStarting) {
       // 上一个视频的原生起播可能晚于切换点播或页面隐藏。
       if (this.videoStartId.value.length > 0 && this.videoStartId.value != msgId) {
         this.getChatVideoElement(msgId)?.pause();
@@ -1917,20 +1900,23 @@ export class ChatMedia {
     }
     // #endif
     if (this.videoStartId.value == msgId) this.videoStartId.value = "";
+    this.traceVideo("play");
     this.view.timeline.setChatVideoPinned(msgId, true);
     setChatVideoPlaying(this.chatVideoKeyOf(msgId), true);
   }
 
   handleVideoPaused(msgId: string): void {
+    this.traceVideo("pause");
+    this.settlePausedVideo(msgId);
+  }
+
+  private settlePausedVideo(msgId: string): void {
+    // #ifdef APP
+    if (this.videoServer != null) flushVideoBlockIndex();
+    // #endif
     this.view.timeline.setChatVideoPinned(msgId, false);
     setChatVideoPlaying(this.chatVideoKeyOf(msgId), false);
-    // #ifdef APP
-    const row = this.videoRow(msgId);
-    if (row != null && row.videoCoverUrl.length == 0 && this.videoCoverAttempts.has(row.videoUrl)) {
-      this.videoCoverAttempts.delete(row.videoUrl);
-      this.refreshVideoCovers();
-    }
-    // #endif
+    // 暂停只改变播放态。不要清除取帧记录，否则连续暂停会反复入队。
   }
 
   /** 播放进度回写（video @timeupdate，单位秒）：喂给控制条的时间文案/进度条。
@@ -1941,52 +1927,111 @@ export class ChatMedia {
     const event = eventValue as UniVideoTimeUpdateEvent;
     const detail = event.detail;
     updateChatVideoProgress(this.chatVideoKeyOf(msgId), detail.currentTime, detail.duration);
+    // #ifdef APP
+    // 旧缓存或取帧失败时，由播放器首次给出的有效时长补齐，后续进度只更新控制条。
+    if (detail.duration > 0 && Number.isFinite(detail.duration)) {
+      const row = this.videoRow(msgId);
+      if (row != null && row.videoDuration <= 0) {
+        row.videoDuration = detail.duration;
+        const cover = this.videoCovers.get(row.videoUrl);
+        if (cover != null && cover.duration <= 0) {
+          cover.duration = detail.duration;
+          rememberLocalVideoMetadata(row.videoUrl, this.view.session.convId.value, cover.path, cover.aspect, detail.duration);
+        }
+      }
+    }
+    // #endif
   }
 
   /** 保持当前全屏/行内状态。结束时回跳会使仍有播放意图的原生节点自动重播。 */
   handleVideoEnded(msgId: string): void {
+    this.traceVideo("ended");
     this.cancelChatVideoFullscreenSettle();
     if (this.videoStartId.value == msgId) this.videoStartId.value = "";
     this.getChatVideoElement(msgId)?.pause();
-    this.handleVideoPaused(msgId);
+    this.settlePausedVideo(msgId);
     // #ifdef APP-ANDROID
     finishAndroidVideoProgress(this.chatVideoKeyOf(msgId));
     // #endif
   }
 
-  /** Retry the player once. The App range source can refresh AK and reuse persisted blocks. */
-  handleVideoError(msgId: string): void {
-    console.error(`[ChatVideo] 播放器报错 msgId=${msgId}`);
+  // #ifdef APP
+  private unsupportedVideo(event: UniVideoErrorEvent): boolean {
+    const detail = event.detail;
+    // 统一错误码 100001 是网络异常。其余大类也不足以断定设备不支持解码。
+    if (detail == null || detail.errCode == 100001) return false;
+    let reason = `${detail.errCode} ${detail.errMsg}`;
+    // Android 原生 VideoError 未暴露 cause；其他平台保留底层错误信息。
+    // #ifndef APP-ANDROID
+    const cause = detail.cause;
+    if (cause != null) reason += ` ${cause.message}`;
+    // #endif
+    reason = reason.toLowerCase();
+    return reason.includes("331350546") || reason.includes("unsupport video decoder") ||
+      reason.includes("error_code_decoding_format_unsupported") || reason.includes("error_code_decoding_format_exceeds_capabilities") ||
+      reason.includes("averrordecodernotfound") || (reason.includes("avfoundationerrordomain") && reason.includes("-11833")) ||
+      reason.includes("unsupported video codec") || reason.includes("unsupported video format");
+  }
+  // #endif
+
+  handleVideoError(msgId: string, eventValue: Any | null = null): void {
     const row = this.videoRow(msgId);
     if (row == null || row.videoPlayUrl.length == 0) return;
+    let unsupported = false;
     let retry = isAuthProtectedFileUrl(row.videoUrl);
     // #ifdef APP
+    if (!this.view.session.isChatCurrent()) return;
     if (this.videoStartId.value == msgId) this.cancelVideoStartTimer();
     if (row.videoLocalSource.length > 0 && row.videoPlayUrl == row.videoLocalSource) {
       row.videoLocalSource = "";
       retry = true;
     }
+    unsupported = eventValue != null && this.unsupportedVideo(eventValue as UniVideoErrorEvent);
+    row.videoStarting = false;
+    this.chatMediaRevision.value++;
     // #endif
-    if (retry && !this.videoRetryIds.has(msgId)) {
+    const active = this.view.session.isChatActive() && (this.videoStartId.value.length == 0 || this.videoStartId.value == msgId);
+    let canRetry = active && !unsupported && retry && !this.videoRetryIds.has(msgId);
+    // #ifdef APP
+    canRetry = canRetry && (this.videoStartId.value == msgId || isChatVideoPlaying(this.chatVideoKeyOf(msgId)));
+    // #endif
+    let hevc = false;
+    // #ifdef APP-HARMONY
+    if (!canRetry && !unsupported && this.videoServer != null) {
+      hevc = this.videoServer!.isHevcPlayback(row.videoPlayUrl);
+    }
+    // #endif
+    // 原始错误可能含签名地址，只记录归类后的阶段。
+    this.traceVideo(unsupported ? "unsupported" : (hevc ? "hevc_error" : "error"));
+    if (canRetry && this.videoStartId.value.length == 0 && isChatVideoPlaying(this.chatVideoKeyOf(msgId))) {
+      this.videoStartId.value = msgId;
+    }
+    this.settlePausedVideo(msgId);
+    this.chatVideoResolved.delete(row.videoUrl);
+    row.videoPlayUrl = "";
+    if (canRetry) {
       this.videoRetryIds.add(msgId);
-      if (this.videoStartId.value.length == 0 && isChatVideoPlaying(this.chatVideoKeyOf(msgId))) {
-        this.videoStartId.value = msgId;
-      }
-      this.handleVideoPaused(msgId);
-      this.chatVideoResolved.delete(row.videoUrl);
-      row.videoPlayUrl = "";
-      // #ifdef APP-ANDROID
-      this.chatMediaRevision.value++;
+      // #ifdef APP
+      // 本地分段服务可能返回同一地址，先提交空 src 卸载旧节点，再重新挂载。
+      const url = row.videoUrl;
+      nextTick((): void => {
+        if (this.view.session.isChatActive() && this.videoStartId.value == msgId && this.videoRetryIds.has(msgId) &&
+            row.videoPlayUrl.length == 0 && row.videoUrl == url && !isVoipAudioOccupied()) {
+          this.preloadChatVideoRow(msgId, url, false);
+        }
+      });
       // #endif
+      // #ifndef APP
       this.preloadChatVideoRow(msgId, row.videoUrl, false);
+      // #endif
       return;
     }
     if (this.videoStartId.value == msgId) this.videoStartId.value = "";
-    this.handleVideoPaused(msgId);
-    row.videoPlayUrl = "";
-    this.chatVideoResolved.delete(row.videoUrl);
     this.scheduleChatMediaRefresh();
-    uni.showToast({ title: t("Mobile.Message.videoPlayFailed"), icon: "none" });
+    if (!active) return;
+    const title = unsupported ? t("Mobile.Message.videoCodecUnsupported") :
+      (hevc ? t("Mobile.Message.videoHevcFailed") : t("Mobile.Message.videoPlayFailed"));
+    uni.showToast({ title: title, icon: "none" });
   }
 
   /** 原生全屏状态回写；Android 返回布局由全屏前安装的原生绘制守卫处理。 */
@@ -2033,6 +2078,7 @@ export class ChatMedia {
     }
     if (msg.videoUrl.length == 0 || this.videoFullscreen.value || isVoipAudioOccupied()) return;
     this.stopChatAudio();
+    msg.videoCoverLoading = false;
     if (msg.videoPlayUrl.length > 0) {
       const el = this.getChatVideoElement(msg.msgId);
       if (el != null) {
@@ -2430,15 +2476,17 @@ export class ChatMedia {
     if (isAuthProtectedFileUrl(url)) return "";
     // #endif
     // #ifdef APP-HARMONY
+    // 包内静态资源（/static/...）：直接绑包内路径，不能补成 API origin
+    //（服务端回 SPA index.html，<image> 解码失败；云助理内置头像即此路径）。
+    if (isBundledStaticPath(url)) return resolveBundledStaticUrl(url);
     // 重挂窗口内（旧节点先卸载）与重挂次数用尽（再挂也画不出，只会反复 @error）都不挂。
     if (this.avatarSuppressedUrls.has(url) || this.avatarDeadUrls.has(url)) return "";
     // 同源 /api/ 路径（用户头像 /api/user/avatar/…）鸿蒙直连不上鉴权：未解析前不挂节点，
     // 等 Bearer 下载换 temp 回填（挂着必失败，还会把字母兜底标死）。
     if (this.harmonyAvatarNeedsThumbnail(url)) return "";
-    // 站点根相对地址在 App <image> 里按「本地文件」解析必失败（H5 按页面源解析故正常，
-    // 正是「H5 对、鸿蒙错」的分端差异）：其余 /static/ 等补全再绑。
-    // 只补这两种前缀——沙箱绝对路径（/data/storage/…）本身就是可展示地址，不能动。
-    if (url.indexOf("/api/") == 0 || url.indexOf("/static/") == 0) {
+    // 站点根相对 /api/ 地址在 App <image> 里按「本地文件」解析必失败，补全再绑。
+    // 沙箱绝对路径（/data/storage/…）本身就是可展示地址，不能动。
+    if (url.indexOf("/api/") == 0) {
       return resolveAuthProtectedFileFetchUrl(url);
     }
     // #endif

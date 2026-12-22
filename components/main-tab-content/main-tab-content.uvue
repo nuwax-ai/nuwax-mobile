@@ -145,7 +145,8 @@
   import ExpertListContent from "@/pages/expert-list/expert-list-content.uvue";
   import AppDevContent from "@/pages/app-dev/app-dev-content.uvue";
   import MineContent from "@/pages/mine/mine-content.uvue";
-  import { mainTabActivePath, mainTabEdition, mainTabPageVisible, setMainTabEdition, stageTaskChatHostActive, syncMainTabLocation, visibleMainTabPaths } from "@/utils/mainTabNavigation";
+  import { mainTabActivePath, mainTabEdition, mainTabPageVisible, mainTabShellVisible, setMainTabEdition, stageTaskChatHostActive, syncMainTabLocation, visibleMainTabPaths } from "@/utils/mainTabNavigation";
+  import { recordDiagnosticMeasurements } from "@/utils/diagnostics/events";
   import { PullGestureDiagnostics } from "@/utils/diagnostics/pullGesture";
   import { createImWorkSampler } from "@/utils/diagnostics/imWork";
   import { canCheckChatPressureRecovery, recoverChatPressureAtLowWater } from "@/utils/im/chatFlushPressure";
@@ -158,7 +159,7 @@
   import { getStatusBarHeight } from "@/utils/system.uts";
   import { readMainTabSafeArea, type MainTabSafeArea } from "@/utils/mainTabSafeArea";
   import { MAIN_TAB_BAR_ITEMS_HEIGHT_PX, mainTabBarTotalHeight } from "@/utils/mainTabBarMetrics";
-  import { isAppInBackground } from "@/utils/appLifecycle";
+  import { appForegroundRevision, isAppInBackground } from "@/utils/appLifecycle";
   import {
     LOGIN_GUIDE_FAILED,
     LOGIN_GUIDE_NONE,
@@ -189,6 +190,8 @@
   import {
     beginPartnerVoiceDrag,
     closePartnerVoiceDrawer,
+    cancelPartnerVoiceDrag,
+    syncPartnerVoiceOffsetToWidth,
     dismissPartnerVoiceDrawer,
     endPartnerVoiceDrag,
     movePartnerVoiceDrag,
@@ -206,6 +209,10 @@
   } from "@/utils/voice-note/partnerVoiceDrawer";
   import { disableAndroidOverScroll, setAndroidScrollInteractionEnabled } from "@/utils/im/stageSwipeConfig";
   // 页面所有者转发显隐、首帧、返回和尺寸变化，内容组件不注册页面钩子。
+  // #ifdef APP
+  import { usePageSafeAreaTop } from "@/hooks/usePageSafeAreaTop";
+  const syncPageTop = usePageSafeAreaTop();
+  // #endif
   const props = defineProps<{ visible: boolean; pageReady: boolean }>();
   // #ifdef APP-HARMONY
   // 首帧放行信号下发给发现页内容（discover-content 的资料库图标）：鸿蒙首帧窗内
@@ -662,8 +669,7 @@
     harmonyPullHintStyle.value = "top: " + pullHintTopPx + "px; transform: translateY(-2px); background-color: " + PULL_HINT_BACKGROUND_COLOR + "; opacity: 0; " + harmonyTransition(PULL_COMMIT_DURATION_MS, "opacity");
   }
 
-  function finishHarmonyStageCommit(): void {
-    const height = Math.max(1, uni.getWindowInfo().windowHeight);
+  function finishHarmonyStageCommit(height: number): void {
     harmonyShellStyle.value = "transform: translateY(" + height + "px); pointer-events: none; " + harmonyTransition(0, "transform");
     if (!harmonyChatHiddenForTask) {
       harmonyChatStyle.value = "transform: none; opacity: 1; pointer-events: auto;";
@@ -758,7 +764,7 @@
   function screenWidth(): number { return Math.max(1, uni.getWindowInfo().windowWidth); }
 
   function canActivateBottomTab(): boolean {
-    return props.visible && !stageAnimating && !pullChatActive.value && !pullTaskActive.value;
+    return (props.visible || mainTabShellVisible.value) && !stageAnimating && !pullChatActive.value && !pullTaskActive.value;
   }
 
   let editionSyncing = false;
@@ -832,7 +838,7 @@
     if (stageChatEl == null) stageChatEl = uni.getElementById("partner-pull-chat") as UniElement | null;
     const shell = stageShellEl;
     const chat = stageChatEl;
-    if (shell != null) shell.style.setProperty("pointer-events", chatVisible ? "none" : "auto");
+    if (shell != null) shell.style.setProperty("pointer-events", chatVisible || pullTaskActive.value ? "none" : "auto");
     if (chat != null) chat.style.setProperty("pointer-events", chatVisible ? "auto" : "none");
   }
   // #endif
@@ -1081,6 +1087,52 @@
     }
   }
 
+  /** 只校准已经落定的层。隐藏期 resize 不可靠，恢复后重新读取窗口高度。 */
+  function syncRestingStage(retry: boolean = true): void {
+    if (!contentMounted || !props.visible || isAppInBackground() || !showCommercialTabs.value) return;
+    if (stageAnimating || taskPulling || pullGestureActive || closeGestureActive || taskCloseActive) return;
+    const chat = pullChatActive.value;
+    const task = pullTaskActive.value;
+    // 窗口尚未就绪时保留原有位置，避免把已展开的页面重新盖住。
+    let height = 0;
+    if (chat || task) {
+      try {
+        height = uni.getWindowInfo().windowHeight;
+      } catch (_windowNotReady) {}
+      if (!Number.isFinite(height) || height <= 0) {
+        if (retry) {
+          const revision = contentVisibilityRevision;
+          setTimeout((): void => {
+            if (revision == contentVisibilityRevision) syncRestingStage(false);
+          }, 120);
+        }
+        return;
+      }
+    }
+    // #ifdef APP-HARMONY
+    if (chat) finishHarmonyStageCommit(height);
+    else if (task) {
+      harmonyShellStyle.value = "transform: translateY(" + height + "px); pointer-events: none; " + harmonyTransition(0, "transform");
+      harmonyTaskStyle.value = "transform: none; opacity: 1; pointer-events: auto;";
+    } else {
+      harmonyShellStyle.value = "transform: none; pointer-events: auto; " + harmonyTransition(0, "transform");
+    }
+    // #endif
+    // #ifndef APP-HARMONY
+    if (pullShellEl.value != null) stageShellEl = pullShellEl.value;
+    setStageHitTesting(chat);
+    const shell = stageShellEl;
+    if (chat || task) {
+      translatePullShell(height, 0);
+    } else {
+      clearShellTransform();
+    }
+    if (shell != null && !pullChatPrepared.value) {
+      shell.style.setProperty("pointer-events", task ? "none" : "auto");
+    }
+    // #endif
+  }
+
   function commitPullStage(): void {
     const reportOutcome = pullDiagnostics.outcomeReporter();
     pullDiagnostics.record("commit");
@@ -1129,12 +1181,7 @@
       pullHintReached.value = false;
       pullHapticFired = false;
       setStageTransition(0);
-      // #ifndef APP-HARMONY
-      setStageHitTesting(true);
-      // #endif
-      // #ifdef APP-HARMONY
-      finishHarmonyStageCommit();
-      // #endif
+      syncRestingStage();
       if (reportOutcome != null) reportOutcome(props.visible && !isAppInBackground() ? "entered" : "entry_interrupted");
     }, PULL_COMMIT_DURATION_MS);
   }
@@ -1407,6 +1454,7 @@
     const scrim = stageScrimEl;
     const pullHint = stagePullHintEl;
     const tabBar = stageTabBarEl;
+    if (shell != null) shell.style.setProperty("pointer-events", "auto");
     if (!animated) placeShellHome(0);
     else if (shell != null) {
       shell.style.setProperty("transition-duration", duration + "ms");
@@ -1501,18 +1549,16 @@
       taskReachedTrigger = false;
       taskHapticFired = false;
       pullHintReached.value = false;
-      // #ifdef APP-HARMONY
-      harmonyShellStyle.value = "transform: translateY(" + screenHeight() + "px); pointer-events: none; " + harmonyTransition(0, "transform");
-      harmonyTaskStyle.value = "transform: none; opacity: 1; pointer-events: auto;";
-      // #endif
       // #ifndef APP-HARMONY
       setStageTransition(0);
       clearTaskLayerTransform();
       // #endif
+      syncRestingStage();
     }, PULL_COMMIT_DURATION_MS);
   }
 
   function handleTaskPullStart(): void {
+    if (!props.visible || isAppInBackground() || !showCommercialTabs.value || pullGestureActive || taskPulling) return;
     if (!pullTaskPrepared.value || pullTaskActive.value || pullChatActive.value || stageAnimating || activeIndex.value != 2) return;
     invalidateShellHome();
     clearStageAnimationTimer();
@@ -1651,6 +1697,7 @@
       name: chatUrlParam(url, "name"),
       avatar: chatUrlParam(url, "avatar"),
       peerSubject: chatUrlParam(url, "peerSubject"),
+      peerTag: chatUrlParam(url, "peerTag"),
       agentId: chatUrlParam(url, "agentId"),
       peerId: chatUrlParam(url, "peerId"),
       pullEntry: "1",
@@ -1775,7 +1822,28 @@
     // #endif
   }
 
+  function pullTargetChange(url: string): string {
+    if (!pullChatPrepared.value) return pullChatKey.value == 0 ? "initial" : "restore";
+    if (url == pullChatUrl) return "same";
+    const id = chatUrlParam(url, "convId");
+    if (id.length == 0 || id != chatUrlParam(pullChatUrl, "convId")) return "conversation";
+    if (chatUrlParam(url, "convType") != chatUrlParam(pullChatUrl, "convType")) return "type";
+    const identity = ["peerSubject", "peerTag", "agentId", "peerId"];
+    for (let i = 0; i < identity.length; i++) {
+      if (chatUrlParam(url, identity[i]) != chatUrlParam(pullChatUrl, identity[i])) return "peer";
+    }
+    return "presentation";
+  }
+
+  function tracePullTarget(action: string, reason: string, generation: number): void {
+    // #ifdef APP-HARMONY
+    recordDiagnosticMeasurements("pull_chat_target", "/pages/tab-shell/tab-shell",
+      `action=${action} reason=${reason} generation=${generation}`);
+    // #endif
+  }
+
   function mountPullChat(url: string): void {
+    tracePullTarget(pullChatPrepared.value ? "replace" : "create", pullTargetChange(url), pullChatKey.value + 1);
     samplePullChatPrepare(pullChatPrepared.value ? "replace" : "create", 0, pullChatKey.value + 1, 0);
     if (pullChatPrepared.value) unloadPreparedChat();
     pullChatUrl = url;
@@ -1804,10 +1872,26 @@
     // 当前会话正在展开或已经展示时，不允许接口晚回包重建背层组件。
     // 目标配置变化留到回到伙伴页后再应用，避免 active 被重置导致瞬间闪回列表。
     if (stageAnimating || pullGestureActive || pullChatActive.value || closeGestureActive) return;
+    if (pullTargetChange(url) == "presentation") {
+      // 名称、头像变更只更新展示字段，保留已加载的消息、滚动位置和订阅。
+      pullChatUrl = url;
+      const name = chatUrlParam(url, "name");
+      const avatar = chatUrlParam(url, "avatar");
+      const options = pullChatOptions;
+      if (options != null) {
+        options["name"] = name;
+        options["avatar"] = avatar;
+      }
+      const proxy = pullChatRef.value as ComponentPublicInstance | null;
+      if (proxy != null && pullChatReady) proxy.$callMethod("syncPullPresentation", name, avatar);
+      tracePullTarget("reuse", "presentation", pullChatKey.value);
+      return;
+    }
     mountPullChat(url);
   }
 
   function handlePullGestureStart(entryReady: boolean = true): void {
+    if (!props.visible || isAppInBackground() || !showCommercialTabs.value || pullTaskActive.value || taskPulling) return;
     if (pullChatActive.value || stageAnimating || pullGestureActive || activeIndex.value != 0) {
       pullDiagnostics.reject(activeIndex.value != 0 ? "inactive_tab" : "stage_busy");
       return;
@@ -1944,7 +2028,14 @@
 
   watch((): boolean => canRecoverChatPressureOnList(), (): void => { scheduleChatPressureRecovery(); });
 
+  function cancelUncommittedPull(): void {
+    if (stageAnimating || pullChatActive.value || pullTaskActive.value) return;
+    if (taskPulling) resetTaskStage(false);
+    if (pullGestureActive) resetPullStage(false);
+  }
+
   watch((): string => mainTabActivePath.value, (path: string) => {
+    cancelUncommittedPull();
     // 覆盖底栏点击之外的程序化切换、登录回跳和 tab-shell?tab=... 冷启动直达。
     if (path == "/pages/union-record/union-record") unionRecordVisited.value = true;
     if (path == "/pages/discover/discover") pullTaskPrepared.value = true;
@@ -2041,9 +2132,27 @@
       });
   }
 
+  function refreshVisibleLayout(): void {
+    contentVisibilityRevision += 1;
+    safeArea.value = readMainTabSafeArea();
+    if (!contentMounted || !props.visible) return;
+    // #ifdef APP
+    syncPageTop(true);
+    // #endif
+    const revision = contentVisibilityRevision;
+    nextTick((): void => {
+      if (!contentMounted || !props.visible || revision != contentVisibilityRevision || isAppInBackground()) return;
+      if (partnerVoiceAlive.value && !partnerVoiceDragging.value && !partnerVoiceSettling.value) {
+        syncPartnerVoiceOffsetToWidth();
+        paintVoiceCover(0, false);
+      }
+      syncRestingStage();
+    });
+  }
+
   function showContent(): void {
     syncMainTabEdition();
-    safeArea.value = readMainTabSafeArea();
+    refreshVisibleLayout();
     syncNativeTabBarState();
     mainTabPageVisible.value = true;
     syncMainTabLocation();
@@ -2056,16 +2165,6 @@
       setAndroidScrollInteractionEnabled("im-chat-body", chatVisible);
       if (chatVisible) showPreparedChat();
     }
-    // 鸿蒙壳层和聊天层的 pointer-events 由过渡样式维护，恢复前台无需查节点。
-    // #ifndef APP-HARMONY
-    if (hasPreparedChat) {
-      const revision = contentVisibilityRevision;
-      nextTick((): void => {
-        if (!contentMounted || !props.visible || revision != contentVisibilityRevision || isAppInBackground() || stageAnimating) return;
-        setStageHitTesting(pullChatActive.value);
-      });
-    }
-    // #endif
     if (contentReady) {
       // 引导页完成后标记已清：复位跳转中状态，避免下次登录被挡
       if (peekLoginCheckPending() != true) loginGuidePrompting = false;
@@ -2077,14 +2176,19 @@
   function readyContent(): void {
     if (!contentMounted || !props.pageReady || contentReady) return;
     contentReady = true;
-    safeArea.value = readMainTabSafeArea();
+    refreshVisibleLayout();
     nextTick((): void => {
       if (contentMounted && props.visible) promptLoginGuide();
     });
   }
 
   function hideContent(): void {
-    if (pullGestureActive && !stageAnimating && !pullChatActive.value) resetPullStage(false);
+    // #ifdef APP
+    syncPageTop(false);
+    // #endif
+    cancelUncommittedPull();
+    recordDragToken = 0;
+    cancelPartnerVoiceDrag();
     if (chatPressureRecoveryTimer != 0) clearTimeout(chatPressureRecoveryTimer);
     chatPressureRecoveryTimer = 0;
     contentVisibilityRevision += 1;
@@ -2103,6 +2207,15 @@
   watch((): boolean => props.visible, (visible: boolean) => {
     if (!contentMounted) return;
     if (visible) showContent(); else hideContent();
+  });
+  watch((): number => appForegroundRevision.value, (): void => {
+    if (!contentMounted || !props.visible) return;
+    // 显隐状态可能因页面 onShow 丢失停在隐藏：回前台时若主容器已可见则补跑 showContent。
+    if (!mainTabPageVisible.value) {
+      showContent();
+      return;
+    }
+    refreshVisibleLayout();
   });
   watch((): boolean => props.pageReady, (_ready: boolean) => { readyContent(); });
   watch((): boolean => showCommercialTabs.value, (commercial: boolean) => {
@@ -2165,27 +2278,7 @@
   }
 
   function onPageResize(options: OnResizeOptions): void {
-    safeArea.value = readMainTabSafeArea();
-    if (props.visible && showCommercialTabs.value && pullChatActive.value && !closeGestureActive) {
-      // #ifdef APP-HARMONY
-      harmonyShellStyle.value = "transform: translateY(" + screenHeight() + "px); pointer-events: none; " + harmonyTransition(0, "transform");
-      // #endif
-      // #ifndef APP-HARMONY
-      if (stageShellEl == null) stageShellEl = uni.getElementById("partner-pull-shell") as UniElement | null;
-      const shell = stageShellEl;
-      if (shell != null) shell.style.setProperty("transform", "translateY(" + screenHeight() + "px)");
-      // #endif
-    }
-    if (props.visible && showCommercialTabs.value && pullTaskActive.value && !taskCloseActive) {
-      // #ifdef APP-HARMONY
-      harmonyShellStyle.value = "transform: translateY(" + screenHeight() + "px); pointer-events: none; " + harmonyTransition(0, "transform");
-      // #endif
-      // #ifndef APP-HARMONY
-      if (stageShellEl == null) stageShellEl = uni.getElementById("partner-pull-shell") as UniElement | null;
-      const taskShell = stageShellEl;
-      if (taskShell != null) taskShell.style.setProperty("transform", "translateY(" + screenHeight() + "px)");
-      // #endif
-    }
+    refreshVisibleLayout();
     dispatchMainTabResize(mainTabActivePath.value, options);
   }
 

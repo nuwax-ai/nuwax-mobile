@@ -11,6 +11,8 @@ function loadUtsClass(path: string, name: string, scope: Record<string, unknown>
     peekLocalChatImage: () => "", lookupLocalMediaFile: async () => "", isRemoteSvgUrl: () => false,
     isAuthProtectedFileUrl: (url: string) => url.startsWith("/api/f/"),
     resolveCachedDisplayImageUrl: async () => "",
+    isBundledStaticPath: (url: string) => url.startsWith("/static/"),
+    resolveBundledStaticUrl: (url: string) => url,
     invalidateLocalMediaFile: vi.fn(), releaseDisplayImageUrl: vi.fn(), ...scope,
   }, platform);
 }
@@ -36,6 +38,33 @@ it.each(["APP-HARMONY", "APP-ANDROID", "APP-IOS"])("keeps sent local previews wh
   media.resolveSentImageRemote(row, row.imageUrl, "/api/f/main.jpg", Promise.resolve("/cache/main.jpg"));
   await Promise.resolve();
   expect(row.imageUrl).toBe("/cache/main.jpg");
+});
+
+it("keeps bundled static avatars local in Harmony chat instead of prefixing the API origin", () => {
+  const ref = <T>(value: T) => ({ value });
+  const Media = loadUtsClass("pages/message/components/chat-view-runtime/chat-media.uts", "ChatMedia", {
+    ref, ChatAudioPlayback: class {}, chatVideoFullscreen: ref(false), createImWorkSampler: () => () => {},
+    ChatThumbnailCache, IMAGE_CHAT_WIDTH, IMAGE_AVATAR_WIDTH, imageWidthVariant,
+    getApiBaseUrl: () => "https://api.test",
+    isBundledStaticPath: (url: string) => url.startsWith("/static/"),
+    resolveBundledStaticUrl: (url: string) => url,
+    resolveAuthProtectedFileFetchUrl: (url: string) => "https://api.test" + url,
+  }, "APP-HARMONY");
+  const media = new Media({
+    session: {
+      convId: ref("c"), myAvatar: ref(""), peerAvatar: ref(""), myAvatarFailed: ref(false),
+      isChatCurrent: () => true, isChatActive: () => true, isGroupLike: ref(true),
+    },
+    timeline: {
+      historyDiagnostics: { listInstance: "test" }, chatRenderProtected: ref(false),
+      chatScrolling: ref(false), messages: ref([]), chatRenderWindow: ref({ start: 0, end: 0 }),
+    },
+  });
+  const row = Object.assign(new ImMsgRow(), { senderAvatar: "/static/images/bot-avatars/nuwa-default.jpg" });
+  expect(media.avatarSrcOf(row)).toBe("/static/images/bot-avatars/nuwa-default.jpg");
+  const resolveThumbnail = vi.spyOn(media, "resolveChatThumbnail");
+  media.resolveChatAvatarUrl("/static/images/bot-avatars/nuwa-default.jpg");
+  expect(resolveThumbnail).not.toHaveBeenCalled();
 });
 
 it.each(["APP-HARMONY", "APP-ANDROID", "APP-IOS"])("uses a sent image width variant while preserving its original on %s", async (platform) => {

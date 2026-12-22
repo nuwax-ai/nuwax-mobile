@@ -16,6 +16,7 @@ import { promptAction } from '@kit.ArkUI'
 
 /** 来电/会议邀请在震动模式下由端上循环震动，usage 与系统来电一致。 */
 const INCOMING_VIBRATION_ATTRIBUTE: vibrator.VibrateAttribute = { usage: 'ring' }
+const CONNECTED_VIBRATION_ATTRIBUTE: vibrator.VibrateAttribute = { usage: 'communication' }
 
 export interface CallData {
   callId: string; convId: string; version: number; state: string; callerId: string; calleeId: string;
@@ -986,6 +987,11 @@ export class VoipBridge {
       } else VoipBridge.emit(event.type, event.code, undefined, '', event.enabled)
       if (VoipBridge.current?.callId === call.callId && VoipBridge.connected && VoipBridge.peerReady && !VoipBridge.readySent) {
         VoipBridge.readySent = true
+        if (VoipBridge.current?.mediaType === 'audio') {
+          try {
+            vibrator.startVibration({ type: 'time', duration: 60 }, CONNECTED_VIBRATION_ATTRIBUTE).catch(() => {})
+          } catch (_) {}
+        }
         VoipBridge.reportState(voipCall.VoipCallState.VOIP_CALL_STATE_ACTIVE, VoipBridge.nativeId, call.mediaType)
         VoipBridge.action('ready')
       }

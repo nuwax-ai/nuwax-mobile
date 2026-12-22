@@ -10,6 +10,9 @@ import { ACCESS_TOKEN } from "@/constants/home.constants";
 import { isAppWebViewEmbedded, applyXClientTypeHeader } from "@/utils/appWebViewDetect";
 import { downloadAuthProtectedFileToTemp, errorReasonText, isAuthProtectedFileUrl, resolveAuthProtectedFileFetchUrl } from "@/utils/authProtectedFileUrl";
 import { t as translateFn, emptyI18nParams } from "@/utils/i18n";
+// #ifdef APP-ANDROID
+import { favoriteResource } from "@/utils/share/favoriteResource";
+// #endif
 import { objectI18nParams } from "@/utils/i18nParams";
 
 const t = (key: string): string => translateFn(key, emptyI18nParams(), "");
@@ -290,7 +293,7 @@ export function tryOpenAppWebViewImagePreview(options: any): boolean {
  * 与 uni.previewImage 同语义；相对路径转为绝对地址后再预览。
  * H5 走自绘遮罩（含下载），其它端走官方预览。
  */
-export function previewImageCompat(urls: string[], current: string): void {
+export function previewImageCompat(urls: string[], current: string, canFavorite: boolean = true, resourceUrls: string[] | null = null): void {
   const absUrls = normalizePreviewImageUrls(urls);
   const absCurrent = normalizePreviewImageUrl(current);
   if (absUrls.length == 0) return;
@@ -298,9 +301,32 @@ export function previewImageCompat(urls: string[], current: string): void {
     return;
   }
   // #ifdef APP
+  let actions: LongPressActionsOptions | null = null;
+  // #ifdef APP-ANDROID
+  if (canFavorite) {
+    actions = {
+      itemList: [t("Mobile.ImagePreview.saveImage"), t("Mobile.Share.favorite")],
+      itemColor: null,
+      success: (result: LongPressActionsSuccessResult): void => {
+        const index = result.index;
+        if (index < 0 || index >= absUrls.length) return;
+        const selected = absUrls[index];
+        if (result.tapIndex == 0) {
+          void saveSelectedPreviewImage(selected);
+        } else if (result.tapIndex == 1) {
+          const original = resourceUrls != null && index < resourceUrls.length ? resourceUrls[index] : selected;
+          void favoriteResource(original, "", "image", true);
+        }
+      },
+      fail: null,
+      complete: null,
+    };
+  }
+  // #endif
   uni.previewImage({
     urls: absUrls,
     current: previewImageIndex(absUrls, absCurrent),
+    longPressActions: actions,
     fail: (error) => {
       if (error.errCode == 1101001) return;
       console.warn("[image-preview] App preview failed:", error.errMsg);
@@ -316,6 +342,24 @@ export function previewImageCompat(urls: string[], current: string): void {
   });
   // #endif
 }
+
+// #ifdef APP-ANDROID
+async function saveSelectedPreviewImage(url: string): Promise<void> {
+  if (isAlreadyAbsoluteMediaUrl(url) && !url.startsWith("http://") && !url.startsWith("https://")) {
+    uni.saveImageToPhotosAlbum({
+      filePath: url,
+      success: () => { albumSaveToast(t("Mobile.ImagePreview.savedToAlbum"), "success", true); },
+      fail: () => { albumSaveToast(t("Mobile.ImagePreview.saveToAlbumFailed"), "none", true); },
+    });
+    return;
+  }
+  try {
+    await savePreviewImageToAlbumInApp(url, true);
+  } catch (_error) {
+    // 保存工具已反馈错误。
+  }
+}
+// #endif
 
 function previewWithNormalizedOptions(options: any): void {
   if (options == null) {
@@ -920,7 +964,7 @@ export function saveDataUrlImageToAlbumInApp(dataUrl: string, fileName: string):
       },
       fail: (err) => {
         // 写盘失败的端：降级系统预览，用户长按自带保存
-        previewImageCompat([dataUrl], dataUrl);
+        previewImageCompat([dataUrl], dataUrl, false);
         uni.showToast({
           title: t("Mobile.Qr.saveFallbackPreview"),
           icon: "none",

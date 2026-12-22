@@ -132,6 +132,9 @@ for scenes in info.get('UIApplicationSceneManifest',{}).get('UISceneConfiguratio
 if FULL_APP:
  info.pop('NuwaxVoipDeviceTest',None)
  info['CFBundleDisplayName']=MANIFEST['name']
+ # 根 Info.plist 同时用于云打包和离线宿主，定位用途说明必须随真实 App 一起签名。
+ location_usage=plistlib.loads((ROOT/'Info.plist').read_bytes()).get('NSLocationWhenInUseUsageDescription')
+ if location_usage: info['NSLocationWhenInUseUsageDescription']=location_usage
  info['uniapp-x']['ipatype']=2 if STANDALONE else 1
  if QA_PROJECT:
   info['NuwaxBuildFlavor']='voip-business-qa'

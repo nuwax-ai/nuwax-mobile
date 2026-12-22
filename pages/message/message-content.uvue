@@ -26,7 +26,7 @@
         <conv-list-pane
           ref="convPaneRef"
           :conversations="conversations"
-          :avatar-active="messagePageVisible"
+          :page-active="messagePageVisible"
           :loading="convInitialLoading"
           :failed="convFailed"
           :loading-more="convLoadingMoreIndicator"
@@ -143,6 +143,7 @@
   import { canRecordLocalDiagnosticLogs } from "@/utils/diagnostics/reports";
   import { createImWorkSampler } from "@/utils/diagnostics/imWork";
   import { useMainTabLifecycle } from "@/hooks/useMainTabLifecycle";
+  import { mainTabActivePath, mainTabPageVisible, mainTabShellVisible, recoverMainTabShellVisibility } from "@/utils/mainTabNavigation";
   import { createConversationNavigation } from "@/utils/im/conversationNavigation";
   import { SUCCESS_CODE } from "@/constants/codes.constants";
   import { hasLoginSession } from "@/utils/authSession";
@@ -287,7 +288,8 @@
   function handlePullGestureCancel(): void { emit("pull-gesture-cancel"); }
 
   const messagePageSession = getImSessionStamp();
-  const messagePageVisible = ref<boolean>(false);
+  // 可见性直接由共享显隐状态派生，避免 onShow/onHide 边沿事件丢失后本地标志永久卡在 false。
+  const messagePageVisible = computed((): boolean => mainTabPageVisible.value && mainTabActivePath.value == "/pages/message/message");
   let messagePageDisposed = false;
   let convRevision = 0;
   let convRefreshTimer = 0;
@@ -756,6 +758,7 @@
   let conversationAvatarGeneration = 0;
   // #endif
   const failedIconUrls = new Set<string>();
+  const iconRetryAfter = new Map<string, number>();
   const renderedIconUrls = new Set<string>();
   // 覆盖安装后的首次冷启动可能遇到 token/网络/原生网络栈尚未稳定；
   // 受保护头像解析失败时延迟重试，避免一次瞬时失败被永久留在本页。
@@ -1134,6 +1137,7 @@
     const currentCount = iconLoadRetryCounts.get(rawUrl) ?? 0;
     if (currentCount >= MAX_ICON_LOAD_RETRIES) {
       failedIconUrls.add(rawUrl);
+      iconRetryAfter.set(rawUrl, Date.now() + 60000);
       return;
     }
     iconLoadRetryCounts.set(rawUrl, currentCount + 1);
@@ -1168,7 +1172,36 @@
       iconLoadRetryTimers.delete(rawUrl);
     }
     iconLoadRetryCounts.delete(rawUrl);
+    iconRetryAfter.delete(rawUrl);
     failedIconUrls.delete(rawUrl);
+  }
+
+  // 临时断网不应让整次登录都只显示默认头像。只在回页后放行冷却结束的会话行，
+  // 仍走已有的分批解析队列，不为后台页创建轮询任务。
+  function retryCooledConversationAvatars(): void {
+    if (iconRetryAfter.size == 0 || messagePageDisposed || messagePageSession != getImSessionStamp()) return;
+    const now = Date.now();
+    const rows = conversations.value;
+    const retry = new Set<string>();
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i];
+      const url = row.avatarUrl;
+      const after = iconRetryAfter.get(url);
+      if (after == null || after > now || !row.avatarFailed) continue;
+      retry.add(url);
+      row.avatarDisplay = "";
+      row.avatarFailed = false;
+      row.avatarLoaded = false;
+      scheduleConvIconRowRefresh(row.convId);
+    }
+    retry.forEach((url: string): void => {
+      iconRetryAfter.delete(url);
+      failedIconUrls.delete(url);
+      iconLoadRetryCounts.delete(url);
+      const cached = resolvedIconCache.get(url);
+      resolvedIconCache.delete(url);
+      if (cached != null) releaseDisplayImageUrl(cached);
+    });
   }
 
   function readConvRow(obj: UTSJSONObject, directAvatar: boolean): ImConvRow {
@@ -2075,11 +2108,11 @@
     }
   }
 
-  // ===== 下拉进入默认智能体会话 =====
+  // ===== 下拉进入会话 =====
   // 这里只负责解析接口目标、预建会话和预取历史。手势与动画统一由 tab-shell 的双屏 Stage 管理。
   const pullEntryAgentId = ref<number>(readDefaultIMAgentId(readCachedTenantConfig()));
   const pullEntryAgentName = ref<string>(readCachedDefaultAgentName(pullEntryAgentId.value));
-  const pullChatPrepared = ref<boolean>(false);
+  const defaultPullChatUrl = ref<string>("");
   let prefetchAgentId = 0;
   let prefetchConvId = "";
   let prefetchConvType = 1;
@@ -2090,8 +2123,60 @@
   let prefetchInFlight = false;
   const PULL_PREFETCH_TTL_MS = 5 * 60 * 1000;
 
-  const pullEntryEnabled = computed((): boolean => pullChatPrepared.value && pullEntryAgentId.value > 0);
-  function handlePullGestureStart(): void { emit("pull-gesture-start", pullEntryEnabled.value); }
+  // #ifdef APP
+  function buildCloudAssistantPullUrl(row: ImConvRow): string {
+    return `/pages/message/chat?convId=${encodeURIComponent(row.convId)}&convType=1` +
+      `&name=${encodeURIComponent(displayConvName(row))}&avatar=${encodeURIComponent(row.avatarUrl)}` +
+      `&peerSubject=2&peerTag=${encodeURIComponent(row.tag)}` +
+      (row.peerAgentId > 0 ? `&agentId=${row.peerAgentId}` : "") +
+      (row.peerUserId.length > 0 ? `&peerId=${encodeURIComponent(row.peerUserId)}` : "") +
+      "&pullEntry=1";
+  }
+  // #endif
+
+  const pullChatTargetUrl = computed((): string => {
+    // #ifdef APP
+    const rows = conversations.value;
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i];
+      if (row.convType == 1 && row.tag == "CloudAssistant" && row.convId.length > 0) {
+        return buildCloudAssistantPullUrl(row);
+      }
+    }
+    // #endif
+    return defaultPullChatUrl.value;
+  });
+  const pullEntryEnabled = computed((): boolean => pullChatTargetUrl.value.length > 0);
+
+  // 刷新会话列表时云助理可能短暂消失，再由缓存或下一批数据补齐。
+  // 鸿蒙只合并后续变更。首次预热、用户实际下拉均立即使用当前目标。
+  let pullTargetTimer = 0;
+  function cancelPullTargetTimer(): void {
+    if (pullTargetTimer != 0) clearTimeout(pullTargetTimer);
+    pullTargetTimer = 0;
+  }
+  watch(pullChatTargetUrl, (url: string, previous: string): void => {
+    cancelPullTargetTimer();
+    if (url.length == 0 || messagePageDisposed) return;
+    // #ifdef APP-HARMONY
+    if (previous.length > 0) {
+      pullTargetTimer = setTimeout((): void => {
+        pullTargetTimer = 0;
+        if (!messagePageDisposed && pullChatTargetUrl.value == url) emit("prepare-pull-chat", url);
+      }, 250);
+      return;
+    }
+    // #endif
+    emit("prepare-pull-chat", url);
+  });
+
+  function handlePullGestureStart(): void {
+    cancelPullTargetTimer();
+    const url = pullChatTargetUrl.value;
+    // 目标可能在上一轮手势或会话打开期间更新，起手前同步给会话层。
+    if (url.length > 0) emit("prepare-pull-chat", url);
+    emit("pull-gesture-start", url.length > 0);
+  }
 
   function buildAgentChatUrl(agentId: number, convId: string, convType: number, name: string, peerUserId: string): string {
     // Stage 用完整 URL 去重，只传会话初始化实际使用的参数。
@@ -2126,8 +2211,7 @@
   function preparePullChatFromPrefetch(agentId: number): void {
     if (!isPrefetchUsable(agentId)) return;
     const name = prefetchName.length > 0 ? prefetchName : pullEntryAgentName.value;
-    emit("prepare-pull-chat", buildAgentChatUrl(agentId, prefetchConvId, prefetchConvType, name, prefetchPeerId));
-    pullChatPrepared.value = true;
+    defaultPullChatUrl.value = buildAgentChatUrl(agentId, prefetchConvId, prefetchConvType, name, prefetchPeerId);
   }
 
   // #ifndef APP-HARMONY
@@ -2187,7 +2271,7 @@
     if (agentId <= 0 || messagePageDisposed) return;
     if (pullEntryAgentId.value != agentId) {
       pullEntryAgentId.value = agentId;
-      pullChatPrepared.value = false;
+      defaultPullChatUrl.value = "";
     }
     const cachedName = readCachedDefaultAgentName(agentId);
     pullEntryAgentName.value = cachedName;
@@ -2247,11 +2331,21 @@
   let pageTouchSwallowed = false;
   let pageTouchResetTimer = 0;
 
+  /** 触摸已落到消息页上即证明本页实际在屏：补回可能丢失的主容器显隐，
+   *  避免页面 onHide/onShow 漏事件后导航守卫按 source_inactive 永久拦截点击。 */
+  function recoverMessagePageVisibilityOnTouch(): void {
+    if (messagePageVisible.value || messagePageDisposed || isAppInBackground()) return;
+    if (messagePageSession != getImSessionStamp()) return;
+    if (mainTabActivePath.value != "/pages/message/message") return;
+    recoverMainTabShellVisibility();
+  }
+
   function handlePageTouchStart(eventValue: Any): void {
     const e = eventValue as UniTouchEvent;
     if (e.touches.length == 0) {
       return;
     }
+    recoverMessagePageVisibilityOnTouch();
     // 手势活跃窗口开启（问题2）：定时器驱动的整表刷新在此窗口内自动延后
     //（幂等：pane 与页面根的重复派发重复置位无副作用，见声明处注释）
     markPageTouchActive();
@@ -2618,12 +2712,14 @@
       }
       return;
     }
+    recoverMessagePageVisibilityOnTouch();
     const ticket = trace.length > 0 ? conversationNavigation.beginTraced("conversation", trace) : conversationNavigation.begin("conversation");
     if (ticket == 0) {
       if (trace.length > 0) {
         recordConversationTap(trace, "navigation_guard",
           `visible=${messagePageVisible.value ? 1 : 0} disposed=${messagePageDisposed ? 1 : 0}` +
-          ` background=${isAppInBackground() ? 1 : 0} session_current=${messagePageSession == getImSessionStamp() ? 1 : 0}`);
+          ` background=${isAppInBackground() ? 1 : 0} session_current=${messagePageSession == getImSessionStamp() ? 1 : 0}` +
+          ` shell_visible=${mainTabShellVisible.value ? 1 : 0} tab_active=${mainTabActivePath.value == "/pages/message/message" ? 1 : 0}`);
       }
       return;
     }
@@ -3221,6 +3317,10 @@
       return;
     }
     if (settleRowTouchEnd(eventValue, trace) && !rowClickIntercept(trace)) {
+      // #ifdef H5
+      // touchend 切页后浏览器可能把同一次触摸的合成 click 派给新页面。
+      e.preventDefault();
+      // #endif
       handleConvClick(conv, trace);
     }
   }
@@ -3904,6 +4004,7 @@
     resolvedIconCache.forEach((url: string) => { releaseDisplayImageUrl(url); });
     resolvedIconCache.clear();
     failedIconUrls.clear();
+    iconRetryAfter.clear();
     renderedIconUrls.clear();
     if (pressedRowTimer != 0) clearTimeout(pressedRowTimer);
     if (pageTouchResetTimer != 0) clearTimeout(pageTouchResetTimer);
@@ -4021,7 +4122,7 @@
     cancelRowLongPress();
     clearMessageUiResources();
     messagePageDisposed = true;
-    messagePageVisible.value = false;
+    cancelPullTargetTimer();
     convRevision += 1;
     if (convRefreshTimer != 0) clearTimeout(convRefreshTimer);
     if (iconTableRefreshTimer != 0) clearTimeout(iconTableRefreshTimer);
@@ -4052,7 +4153,6 @@
     closeRowMenu();
     cancelRowLongPress();
     addDrawerVisible.value = false;
-    messagePageVisible.value = false;
     // 草稿脏标记快照（问题1）：回页时版本号未变则跳过同步整表重建
     draftsVersionAtHide = chatDraftsVersion();
     // 联系人展示名索引快照：回页时版本号变了才重建会话行（资料页改完备注）
@@ -4068,6 +4168,13 @@
     if (showRefreshTimer != 0) clearTimeout(showRefreshTimer);
     showRefreshTimer = 0;
     // 手势标记复位（手势不可能跨隐藏期存活；3s 自清之外的兜底）
+    voiceDragToken = 0;
+    voiceDragClaimed = false;
+    voiceDragEndedAt = 0;
+    pageTouchStartAt = 0;
+    pageTouchSwallowed = false;
+    if (pageTouchResetTimer != 0) clearTimeout(pageTouchResetTimer);
+    pageTouchResetTimer = 0;
     pageTouchActive = false;
     if (pageTouchIdleTimer != 0) clearTimeout(pageTouchIdleTimer);
     pageTouchIdleTimer = 0;
@@ -4081,7 +4188,6 @@
   onShow(() => {
     syncNativeTabBarState();
     conversationTapTrace = "";
-    messagePageVisible.value = true;
     const currentMediaRevision = getLocalMediaCacheRevision();
     if (localMediaRevision != currentMediaRevision) {
       localMediaRevision = currentMediaRevision;
@@ -4094,6 +4200,8 @@
       resolvedIconCache.forEach((url: string): void => { releaseDisplayImageUrl(url); });
       resolvedIconCache.clear();
       failedIconUrls.clear();
+      iconRetryAfter.clear();
+      iconLoadRetryCounts.clear();
       renderedIconUrls.clear();
       const rows = conversations.value;
       for (let i = 0; i < rows.length; i++) {
@@ -4153,6 +4261,7 @@
       // 草稿分支已深克隆过（标题同批重求值），这里只补「仅名字变了」的场景
       conversations.value = cloneConvRows(conversations.value);
     }
+    retryCooledConversationAvatars();
     // 头像仍逐行补刷，日期文案在本地日期或语言变更时整表重算。
     scheduleDirtyConvIconRows();
     if (listDisplayKey != conversationDisplayKey()) scheduleIconTableRefresh();

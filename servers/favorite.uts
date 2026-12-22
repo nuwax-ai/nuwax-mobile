@@ -1,0 +1,187 @@
+/** 收藏相关接口。对齐服务端 /api/favorite/* 契约。 */
+import { SUCCESS_CODE } from "@/constants/codes.constants";
+import { apiResCode, apiResData } from "@/utils/apiResponse";
+import request from "@/servers/useRequest";
+import { RequestResponse } from "@/types/interfaces/request";
+
+/** 列表离开页面期间，记录已成功提交的收藏变更。 */
+let favoriteRevision = 0;
+
+export function getFavoriteRevision(): number {
+  return favoriteRevision;
+}
+
+async function writeFavorite(url: string, data: any): Promise<RequestResponse<any>> {
+  const res = (await request({ url: url, method: "POST", data: data, suppressErrorToast: true })) as RequestResponse<any>;
+  if (apiResCode(res) == SUCCESS_CODE && apiResData<any>(res) !== false) {
+    favoriteRevision++;
+  }
+  return res;
+}
+
+/** 收藏列表：按收藏时间倒序，支持类型、标签、关键词筛选与分页。 */
+export async function apiFavoriteList(data: UTSJSONObject): Promise<RequestResponse<any>> {
+  return await request({
+    url: "/api/favorite/list",
+    method: "POST",
+    data: data,
+    suppressErrorToast: true,
+  });
+}
+
+/** 收藏首页汇总：各类型条数与标签（含条数）。当前列表页用于取标签筛选。 */
+export async function apiFavoriteSummary(): Promise<RequestResponse<any>> {
+  return await request({
+    url: "/api/favorite/summary",
+    method: "POST",
+    suppressErrorToast: true,
+  });
+}
+
+function isDecimalId(value: string): boolean {
+  if (value.length == 0) {
+    return false;
+  }
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code == null || code < 48 || code > 57) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * 新增收藏：来源为站内 IM 消息（source=im + convId + msgIds）。
+ * convId / msgId 是 int64 雪花号，以原始数字拼进 JSON 字符串直传，避免经 JS number 丢精度。
+ */
+export async function apiFavoriteAddImMessage(
+  convId: string,
+  msgId: string,
+): Promise<RequestResponse<any>> {
+  const safeConvId = convId.trim();
+  const safeMsgId = msgId.trim();
+  if (!isDecimalId(safeConvId) || !isDecimalId(safeMsgId)) {
+    const reason = "invalid favorite message id";
+    return Promise.reject(new Error(reason));
+  }
+  const payload = `{"source":"im","convId":${safeConvId},"msgIds":[${safeMsgId}]}`;
+  return await writeFavorite("/api/favorite/add", payload);
+}
+
+/**
+ * 删除收藏（POST /api/favorite/delete）：{ ids: [收藏ID...] }。
+ * 收藏 ID 为 int64 雪花号，以原始数字拼入 JSON 数组直传，避免精度丢失。
+ */
+export async function apiFavoriteDelete(ids: string[]): Promise<RequestResponse<any>> {
+  const digits = [] as string[];
+  for (let i = 0; i < ids.length; i++) {
+    const id = ids[i].trim();
+    if (!isDecimalId(id)) {
+      const reason = "invalid favorite id";
+      return Promise.reject(new Error(reason));
+    }
+    digits.push(id);
+  }
+  if (digits.length == 0) {
+    const reason = "empty favorite ids";
+    return Promise.reject(new Error(reason));
+  }
+  const payload = `{"ids":[${digits.join(",")}]}`;
+  return await writeFavorite("/api/favorite/delete", payload);
+}
+
+/** 收藏详情（POST /api/favorite/detail）：{ id }。用于列表缺字段时补取链接地址等详情。 */
+export async function apiFavoriteDetail(id: string): Promise<RequestResponse<any>> {
+  const safeId = id.trim();
+  if (!isDecimalId(safeId)) {
+    const reason = "invalid favorite id";
+    return Promise.reject(new Error(reason));
+  }
+  const payload = `{"id":${safeId}}`;
+  return await request({
+    url: "/api/favorite/detail",
+    method: "POST",
+    data: payload,
+    suppressErrorToast: true,
+  });
+}
+
+function jsonStringLiteral(text: string): string {
+  const encoded = JSON.stringify(text);
+  if (encoded != null) {
+    return `${encoded}`;
+  }
+  // 极端兜底：至少保证 JSON 合法
+  let out = "";
+  for (let i = 0; i < text.length; i++) {
+    const ch = text.charAt(i);
+    if (ch == "\\") out += "\\\\";
+    else if (ch == "\"") out += "\\\"";
+    else if (ch == "\n") out += "\\n";
+    else if (ch == "\r") out += "\\r";
+    else if (ch == "\t") out += "\\t";
+    else out += ch;
+  }
+  return `"${out}"`;
+}
+
+/**
+ * 新增聊天记录收藏：source=direct + itemType=chat_record。
+ * itemsJson 由 buildFavoriteChatRecordItemsJson 拼好，每项可带 senderId（服务端据此
+ * 在详情里补发言人真实头像）。合并转发消息收藏走这里——source=im 路径不会保留内层 senderId。
+ */
+export async function apiFavoriteAddChatRecord(
+  itemsJson: string,
+  title: string = "",
+): Promise<RequestResponse<any>> {
+  const trimmed = itemsJson.trim();
+  if (trimmed.length < 2 || trimmed.charAt(0) != "[" || trimmed.charAt(trimmed.length - 1) != "]") {
+    const reason = "invalid chat record items";
+    return Promise.reject(new Error(reason));
+  }
+  let payload = `{"source":"direct","itemType":"chat_record"`;
+  const safeTitle = title.trim();
+  if (safeTitle.length > 0) {
+    payload += `,"title":${jsonStringLiteral(safeTitle)}`;
+  }
+  payload += `,"items":${trimmed}}`;
+  return await writeFavorite("/api/favorite/add", payload);
+}
+
+/** 新增 Markdown 笔记：source=direct + itemType=markdown，正文仍用 text。 */
+export async function apiFavoriteAddNote(text: string): Promise<RequestResponse<any>> {
+  const payload = `{"source":"direct","itemType":"markdown","text":${jsonStringLiteral(text)}}`;
+  return await writeFavorite("/api/favorite/add", payload);
+}
+
+/** 更新收藏指定字段。tags 传空数组时清空，传 null 时保留。 */
+export async function apiFavoriteUpdate(
+  id: string,
+  title: string | null,
+  text: string | null,
+  tags: string[] | null,
+): Promise<RequestResponse<any>> {
+  const safeId = id.trim();
+  if (!isDecimalId(safeId)) {
+    const reason = "invalid favorite id";
+    return Promise.reject(new Error(reason));
+  }
+  const fields: string[] = [`{"id":${safeId}`];
+  if (title != null) fields.push(`"title":${jsonStringLiteral(title)}`);
+  if (text != null) fields.push(`"text":${jsonStringLiteral(text)}`);
+  if (tags != null) fields.push(`"tags":${JSON.stringify(tags)}`);
+  return await writeFavorite("/api/favorite/update", `${fields.join(",")}}`);
+}
+
+export async function apiFavoriteUpdateNote(id: string, text: string): Promise<RequestResponse<any>> {
+  return await apiFavoriteUpdate(id, null, text, null);
+}
+
+export async function apiFavoriteRenameTag(oldName: string, newName: string): Promise<RequestResponse<any>> {
+  return await writeFavorite("/api/favorite/tag/rename", { oldName: oldName, newName: newName } as UTSJSONObject);
+}
+
+export async function apiFavoriteDeleteTag(name: string): Promise<RequestResponse<any>> {
+  return await writeFavorite("/api/favorite/tag/delete", { name: name } as UTSJSONObject);
+}

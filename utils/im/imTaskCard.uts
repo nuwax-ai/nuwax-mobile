@@ -3,6 +3,9 @@ import { apiResData, isApiSuccess } from "@/utils/apiResponse";
 import { ensureMyUserIdReady, resolveMyUserId } from "@/utils/im/currentUserId";
 import { getImSessionStamp } from "@/utils/im/imSessionScope";
 import { taskField, taskTimestamp } from "@/utils/taskExecution";
+import { apiSpaceList } from "@/servers/space";
+import { apiTaskCenterList, apiTaskCenterLogList } from "@/servers/task-center";
+import { cloneTaskCenterParams } from "@/utils/taskCenterParams";
 
 export class ImTaskLink {
   raw: string = "";
@@ -18,6 +21,16 @@ export class ImTaskMeta {
 
 // 与 PC taskLink 一致，整条消息必须只含任务链接；两个路由的 ID 顺序相反。
 export function parseImTaskLinks(text: string): ImTaskLink[] {
+  const result = parseImTaskLinksExact(text);
+  if (result.length > 0 || text.indexOf("\n") < 0) return result;
+  // 仅合并路径斜杠前后的换行，避免把两条消息或被换行分隔的数字拼成错误 ID。
+  const joined = text.trim().replace(/\r?\n[ \t]*(?=\/)/g, "").replace(/\/\r?\n[ \t]*/g, "/");
+  // 只接受完整的单条绝对链接；混合文本和多条消息仍保留原样。
+  if (!/^https?:\/\/[^\s/?#@<>"'\\]+\/(?:home|app)\/chat\/\d+\/\d+(?:[?#][^\s<>"']*)?$/.test(joined)) return result;
+  return parseImTaskLinksExact(joined);
+}
+
+function parseImTaskLinksExact(text: string): ImTaskLink[] {
   const empty: ImTaskLink[] = [];
   if (text.indexOf("/chat/") < 0) return empty;
   const parts = text.trim().split(/\s+/);
@@ -55,17 +68,78 @@ const cache = new Map<string, TaskCardList>();
 const pending = new Map<string, Promise<TaskCardList | null>>();
 const detailCache = new Map<string, TaskCardEntry>();
 const detailPending = new Map<string, Promise<ImTaskMeta | null>>();
+const logPending = new Map<string, Promise<ImTaskMeta | null>>();
 
-// 新会话在异步命名完成前不一定出现在列表里，首屏用当前登录会话刚创建的记录。
-// 后续强刷仍走受权限和归属校验的详情接口。
-export function rememberCreatedTask(agentId: number, conversationId: number, title: string, status: string): void {
-  const entry = new TaskCardEntry();
-  entry.at = Date.now();
-  entry.meta.title = title;
-  entry.meta.time = entry.at;
-  entry.meta.status = status;
-  if (detailCache.size >= 256) detailCache.clear();
-  detailCache.set(getImSessionStamp() + "|" + agentId + "|" + conversationId, entry);
+// 定时任务的执行记录不一定出现在普通会话列表中；只使用当前账号个人空间的精确匹配。
+async function fetchScheduledTask(link: ImTaskLink, stamp: string): Promise<ImTaskMeta | null> {
+  const spacesRes = await apiSpaceList(true);
+  if (stamp != getImSessionStamp() || !isApiSuccess(spacesRes)) return null;
+  const spaces = apiResData<any>(spacesRes);
+  if (!Array.isArray(spaces)) return null;
+  let spaceId: any | null = null;
+  for (let i = 0; i < spaces.length; i++) {
+    const space = spaces[i] as UTSJSONObject;
+    if (taskField(space, "type") == "Personal") { spaceId = space["id"]; break; }
+  }
+  if (spaceId == null) return null;
+  const filter = new UTSJSONObject();
+  filter["spaceId"] = spaceId;
+  filter["from"] = "task_center";
+  filter["targetType"] = "Agent";
+  filter["targetId"] = link.agentId;
+  filter["conversationId"] = link.convId;
+  const body = new UTSJSONObject();
+  body["queryFilter"] = filter;
+  body["current"] = 1;
+  body["pageSize"] = 20;
+  const res = await apiTaskCenterLogList(body, true);
+  if (stamp != getImSessionStamp() || !isApiSuccess(res)) return null;
+  const data = apiResData<any>(res) as UTSJSONObject | null;
+  const records = data != null ? data["records"] : null;
+  if (!Array.isArray(records)) return null;
+  for (let i = 0; i < records.length; i++) {
+    const row = records[i] as UTSJSONObject;
+    if (detailId(row, "conversationId") != link.convId || detailId(row, "targetId") != link.agentId ||
+        taskField(row, "targetType") != "Agent" || taskField(row, "from") != "task_center") continue;
+    const meta = new ImTaskMeta();
+    // input 是执行指令，不是面向用户的标题，绝不能放进卡片。
+    const resultCode = taskField(row, "resultCode").trim();
+    meta.status = resultCode == "0000" ? "COMPLETE" : resultCode.length > 0 ? "FAILED" : "UNKNOWN";
+    meta.time = taskTimestamp(taskField(row, "createTime"));
+    try {
+      const rulesRes = await apiTaskCenterList(`${spaceId}`, true);
+      if (stamp != getImSessionStamp()) return null;
+      const rules = isApiSuccess(rulesRes) ? apiResData<any>(rulesRes) : null;
+      if (Array.isArray(rules)) {
+        let name = "";
+        let matches = 0;
+        for (let j = 0; j < rules.length; j++) {
+          const rule = rules[j] as UTSJSONObject;
+          const params = cloneTaskCenterParams(rule["params"]);
+          if (taskField(rule, "targetType") != "Agent" || detailId(rule, "targetId") != link.agentId ||
+              detailId(params, "conversationId") != link.convId) continue;
+          matches++;
+          name = taskField(rule, "taskName").trim();
+        }
+        // 名称只接受短的单行文本；无法唯一确定时使用组件的通用标题。
+        if (matches == 1 && name.length > 0 && name.length <= 40 && name.indexOf("\n") < 0 && name.indexOf("\r") < 0) meta.title = name;
+      }
+    } catch (_error) { /* 名称不可用时保留通用标题和执行状态。 */ }
+    return meta;
+  }
+  return null;
+}
+
+async function loadScheduledTask(link: ImTaskLink, stamp: string): Promise<ImTaskMeta | null> {
+  const key = stamp + "|" + link.agentId + "|" + link.convId;
+  let request = logPending.get(key);
+  if (request == null) {
+    request = fetchScheduledTask(link, stamp).catch((_error: any | null): ImTaskMeta | null => null);
+    logPending.set(key, request);
+    request.then((_meta: ImTaskMeta | null): void => { logPending.delete(key); });
+  }
+  const meta = await request;
+  return stamp == getImSessionStamp() ? meta : null;
 }
 
 function taskMeta(row: UTSJSONObject): ImTaskMeta {
@@ -78,7 +152,8 @@ function taskMeta(row: UTSJSONObject): ImTaskMeta {
 }
 
 // 数字 ID 若已超出 JS 安全范围则不能用于身份比对；字符串保留服务端精度。
-function detailId(row: UTSJSONObject, key: string): string {
+function detailId(row: UTSJSONObject | null, key: string): string {
+  if (row == null) return "";
   const value = row[key];
   if (typeof value == "number" && ((value as number) > 9007199254740991 || (value as number) < 0)) return "";
   return taskField(row, key);
@@ -161,7 +236,11 @@ export async function loadImTaskCard(link: ImTaskLink, force: boolean = false): 
   if (!force && cached != null && Date.now() - cached.at < 60000) {
     const hit = cached.items.get(link.convId);
     if (hit != null) return hit;
-    return cached.mayHaveMore ? await loadDetail(link, stamp) : null;
+    if (cached.mayHaveMore) {
+      const meta = await loadDetail(link, stamp);
+      return meta != null ? meta : await loadScheduledTask(link, stamp);
+    }
+    // 新建任务可能晚于缓存生成，未命中时重新拉取列表。
   }
   let request = pending.get(key);
   if (request == null) {
@@ -173,7 +252,11 @@ export async function loadImTaskCard(link: ImTaskLink, force: boolean = false): 
   if (list == null || stamp != getImSessionStamp()) return null;
   const hit = list.items.get(link.convId);
   if (hit != null) return hit;
-  return list.mayHaveMore ? await loadDetail(link, stamp) : null;
+  if (list.mayHaveMore) {
+    const meta = await loadDetail(link, stamp);
+    if (meta != null) return meta;
+  }
+  return await loadScheduledTask(link, stamp);
 }
 
 /** Task status events use the task conversation ID, not the chat conversation ID. */

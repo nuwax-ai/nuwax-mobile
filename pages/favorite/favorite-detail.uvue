@@ -1,0 +1,748 @@
+<template>
+  <view class="fd-page">
+    <custom-nav-bar
+      :title="t('Mobile.Favorite.detailTitle')"
+      className="border-b"
+      hasSafetyZone
+      :show-back="true"
+    ></custom-nav-bar>
+
+    <view v-if="loading && videoPoster.length > 0" class="fd-video-wrap">
+      <image class="fd-video" :src="videoPoster" mode="aspectFit" />
+    </view>
+    <view v-else-if="loading" class="fd-state">
+      <text class="fd-state-text">{{ t("Mobile.Common.loading") }}</text>
+    </view>
+    <view v-else-if="loadFailed" class="fd-state" @click="loadDetail">
+      <text class="fd-state-text">{{ t("Mobile.Favorite.loadFailed") }}</text>
+    </view>
+    <scroll-view v-else class="fd-body" direction="vertical" :show-scrollbar="false">
+      <view v-if="sourceLine.length > 0" class="fd-source-row">
+        <view class="fd-source-line" />
+        <image v-if="sourceAvatar.length > 0" :key="sourceAvatar" class="fd-source-avatar" :src="sourceAvatar" mode="aspectFill" @error="onSourceAvatarError" />
+        <text class="fd-source-text">{{ sourceLine }}</text>
+        <view class="fd-source-line" />
+      </view>
+
+      <!-- 图片：点击预览 -->
+      <view v-if="itemType == 'image'" class="fd-image-wrap">
+        <image
+          v-if="imageSrc.length > 0 && imageFailed != true"
+          class="fd-image"
+          :src="imageSrc"
+          mode="widthFix"
+          :alt="t('Mobile.Favorite.typeImage')"
+          @click="onImageTap"
+          @error="onImageError"
+        />
+        <view v-else class="fd-placeholder">
+          <text class="fd-placeholder-text">{{ t("Mobile.Favorite.mediaLoadFailed") }}</text>
+        </view>
+      </view>
+
+      <!-- 视频：进入自动静音播放，点击全屏 -->
+      <view v-else-if="itemType == 'video'" class="fd-video-wrap">
+        <video
+          v-if="videoUrl.length > 0"
+          id="favoriteDetailVideo"
+          class="fd-video"
+          :src="videoUrl"
+          :poster="videoPoster"
+          :autoplay="true"
+          :muted="true"
+          :controls="true"
+          :loop="false"
+          object-fit="contain"
+          @click="onVideoTap"
+          @error="onVideoError"
+        ></video>
+        <image v-else-if="videoLoading && videoPoster.length > 0" class="fd-video" :src="videoPoster" mode="aspectFit" />
+        <view v-else class="fd-video-placeholder">
+          <text class="fd-placeholder-text">{{ videoLoading ? t("Mobile.Common.loading") : t("Mobile.Favorite.mediaLoadFailed") }}</text>
+        </view>
+      </view>
+
+      <!-- 文件兜底（列表点击已直接分流；详情页兼容展示） -->
+      <view v-else-if="itemType == 'file'" class="fd-file-wrap">
+        <view class="fd-file-card" hover-class="fd-file-card--active" @click="onFileTap">
+          <view class="fd-file-main">
+            <text class="fd-file-name text-ellipsis">{{ fileDisplayName }}</text>
+            <text v-if="fileMeta.length > 0" class="fd-file-meta">{{ fileMeta }}</text>
+          </view>
+          <file-type-icon :file-name="fileName.length > 0 ? fileName : detailTitle" :url="fileUrl" :size="44" unit="px" />
+        </view>
+      </view>
+
+      <view v-else-if="plainLinkUrl.length > 0" class="fd-text-wrap">
+        <text class="fd-text fd-link" @click="onPlainLinkTap">{{ plainLinkUrl }}</text>
+      </view>
+
+      <!-- 文本 / 笔记 / 位置等 -->
+      <view v-else class="fd-text-wrap">
+        <text
+          v-if="showTextTitle"
+          class="fd-title"
+        >{{ detailTitle }}</text>
+        <favorite-note-content v-if="isNote && bodyText.length > 0" :text="bodyText" hide-media-names />
+        <text v-else-if="bodyText.length > 0" class="fd-text">{{ bodyText }}</text>
+      </view>
+
+      <view v-if="tags.length > 0" class="fd-tags">
+        <view v-for="tag in tags" :key="tag" class="fd-tag" @click="openEditor('tags')">
+          <text class="fd-tag-text">#{{ tag }}</text>
+        </view>
+      </view>
+      <view class="fd-bottom-space" />
+    </scroll-view>
+  </view>
+</template>
+
+<script setup lang="uts">
+  import { computed, nextTick, ref } from "vue";
+  import { onLoad, onShow, onUnload } from "@dcloudio/uni-app";
+  import CustomNavBar from "@/components/custom-nav-bar/custom-nav-bar.uvue";
+  import { favoriteMediaLabelKey } from "@/utils/favoriteNote.uts";
+  import FavoriteNoteContent from "./components/favorite-note-content.uvue";
+  import FileTypeIcon from "@/components/file-type-icon/file-type-icon.uvue";
+  import { apiFavoriteDetail } from "@/servers/favorite";
+  import { SUCCESS_CODE } from "@/constants/codes.constants";
+  import { apiResCode, apiResData } from "@/utils/apiResponse";
+  import { emptyI18nParams, t as translateFn, toI18nParams } from "@/utils/i18n";
+  import { getApiBaseUrl } from "@/constants/config";
+  import {
+    fetchAuthProtectedFileAkUrl,
+    fetchAuthProtectedFileDisplayUrl,
+    isAuthProtectedFileUrl,
+    releaseDisplayImageUrl,
+  } from "@/utils/authProtectedFileUrl";
+  import { resolveDisplayImageUrl } from "@/utils/remoteSvgImage";
+  import { previewImageCompat } from "@/utils/appWebViewImagePreview";
+  import { openImCardLink } from "@/utils/im/imCardRoute";
+  import { apiUserInfo } from "@/servers/account";
+  import { getCachedMyInfo } from "@/utils/im/myInfoCache.uts";
+  import { resolveImAvatarDisplay } from "@/utils/imAvatarDisplay.uts";
+  import { getFavoriteSourceMeta, takeFavoriteDetailVideoPoster } from "@/utils/favoriteSourceStore.uts";
+  import { openImFileOnTap } from "@/utils/imFileAction";
+  import { formatFileSize } from "@/utils/imFileCard";
+  import { extractFavoriteDetailLinkUrl, extractFavoritePlainLink, formatFavoriteTime, normalizeFavoriteCoverUrl, readFavoriteTags } from "@/utils/favorite";
+  import {
+    extractFavoriteDetailBodyText,
+    extractFavoriteDetailSenderAvatar,
+    extractFavoriteEditableText,
+    extractFavoriteDetailFileUrl,
+    extractFavoriteVideoUrl,
+    extractFavoriteVideoCoverUrl,
+    extractFavoriteDetailFileName,
+    extractFavoriteDetailMime,
+    extractFavoriteDetailTitle,
+  } from "@/utils/favoriteDetail.uts";
+
+  const t = (key: string): string => translateFn(key, emptyI18nParams(), "");
+
+  const id = ref<string>("");
+  const passedType = ref<string>("");
+  const sourceName = ref<string>("");
+  const sourceAvatar = ref<string>("");
+  let sourceAvatarSeq = 0;
+  const passedDate = ref<string>("");
+  const loading = ref<boolean>(true);
+  const loadFailed = ref<boolean>(false);
+  const itemType = ref<string>("");
+  const detailTitle = ref<string>("");
+  const bodyText = ref<string>("");
+  const plainLinkUrl = ref<string>("");
+
+  function onPlainLinkTap(): void {
+    openImCardLink(plainLinkUrl.value);
+  }
+  const isNote = ref<boolean>(false);
+  let passedNote = false;
+  let passedPlainLinkUrl = "";
+  const showTextTitle = computed((): boolean => {
+    const title = detailTitle.value;
+    if (title.length == 0 || title == bodyText.value.trim()) return false;
+    return !isNote.value || !bodyText.value.trim().startsWith(title);
+  });
+  const tags = ref<string[]>([] as string[]);
+  let refreshOnShow = false;
+  const imageSrc = ref<string>("");
+  const imageFailed = ref<boolean>(false);
+  const videoUrl = ref<string>("");
+  const videoPoster = ref<string>("");
+  let listVideoPoster = "";
+  const videoLoading = ref<boolean>(false);
+  const fileUrl = ref<string>("");
+  const fileName = ref<string>("");
+  const fileMime = ref<string>("");
+  const fileDisplayName = computed((): string => {
+    const name = fileName.value.length > 0 ? fileName.value : detailTitle.value;
+    const mediaLabelKey = favoriteMediaLabelKey(name, fileMime.value);
+    return mediaLabelKey.length > 0 ? t(mediaLabelKey) : name;
+  });
+  const fileMeta = ref<string>("");
+  const createdText = ref<string>("");
+
+  const resolvedUrls: string[] = [];
+  let alive = true;
+
+  const sourceLine = computed((): string => {
+    const parts = [] as string[];
+    if (sourceName.value.length > 0) {
+      parts.push(sourceName.value);
+    }
+    const date = passedDate.value.length > 0 ? passedDate.value : createdText.value;
+    if (date.length > 0) {
+      parts.push(date);
+    }
+    if (parts.length == 0) {
+      return "";
+    }
+    const params = new Map<string, string | number>();
+    params.set("text", parts.join(" "));
+    return translateFn("Mobile.Favorite.detailFrom", toI18nParams(params), "");
+  });
+
+  function readOption(options: any, key: string): string {
+    if (options == null) {
+      return "";
+    }
+    const obj = options as UTSJSONObject;
+    const raw = obj[key];
+    if (raw == null) {
+      return "";
+    }
+    let text = `${raw}`;
+    try {
+      if (text.indexOf("%") >= 0) {
+        const decoded: string | null = decodeURIComponent(text);
+        if (decoded != null) {
+          if (decoded.length > 0) {
+            text = decoded;
+          }
+        }
+      }
+    } catch (_e) {
+      // 非法转义保持原样
+    }
+    return text.trim();
+  }
+
+  function readText(obj: UTSJSONObject, key: string): string {
+    const value = obj[key];
+    return value != null ? `${value}`.trim() : "";
+  }
+
+  async function prepareImage(rawUrl: string): Promise<void> {
+    const url = normalizeFavoriteCoverUrl(rawUrl, getApiBaseUrl());
+    if (url.length == 0) {
+      return;
+    }
+    try {
+      const resolved = await resolveDisplayImageUrl(url, 750, 1000, "image", "");
+      if (!alive) {
+        releaseDisplayImageUrl(resolved);
+        return;
+      }
+      const src = resolved.length > 0 ? resolved : url;
+      imageSrc.value = src;
+      if (src != url) {
+        resolvedUrls.push(src);
+      }
+    } catch (_e) {
+      if (alive) {
+        imageSrc.value = url;
+      }
+    }
+  }
+
+  function startVideoPlayback(): void {
+    nextTick((): void => {
+      // #ifdef APP || WEB
+      const el = uni.getElementById("favoriteDetailVideo") as UniVideoElement | null;
+      if (el != null) {
+        try {
+          el.play();
+        } catch (_e) {
+          // 自动播放失败由用户点击继续
+        }
+      }
+      // #endif
+    });
+  }
+
+  async function resolveVideoPoster(rawUrl: string): Promise<string> {
+    const url = rawUrl.startsWith("/api/") ? normalizeFavoriteCoverUrl(rawUrl, getApiBaseUrl()) : rawUrl;
+    if (!isAuthProtectedFileUrl(url)) return url;
+    try {
+      const resolved = await resolveDisplayImageUrl(url, 750, 1000, "image", "");
+      if (resolved.startsWith("blob:")) {
+        if (!alive) releaseDisplayImageUrl(resolved);
+        else resolvedUrls.push(resolved);
+      }
+      return resolved;
+    } catch (_error) {
+      return "";
+    }
+  }
+
+  async function prepareVideo(rawUrl: string): Promise<void> {
+    const url = normalizeFavoriteCoverUrl(rawUrl, getApiBaseUrl());
+    if (url.length == 0) {
+      return;
+    }
+    videoLoading.value = true;
+    try {
+      if (isAuthProtectedFileUrl(url)) {
+        let playable = "";
+        try {
+          playable = await fetchAuthProtectedFileAkUrl(url);
+        } catch (_e) {
+          playable = "";
+        }
+        if (playable.length == 0) {
+          playable = await fetchAuthProtectedFileDisplayUrl(url, "video", "");
+        }
+        if (!alive) {
+          releaseDisplayImageUrl(playable);
+          return;
+        }
+        videoUrl.value = playable;
+        if (playable.length > 0 && playable != url && playable.indexOf("blob:") == 0) {
+          resolvedUrls.push(playable);
+        }
+      } else {
+        videoUrl.value = url;
+      }
+      startVideoPlayback();
+    } catch (_e) {
+      if (alive) {
+        videoUrl.value = "";
+      }
+    } finally {
+      if (alive) {
+        videoLoading.value = false;
+      }
+    }
+  }
+
+  function releaseResolvedUrls(): void {
+    for (let i = 0; i < resolvedUrls.length; i++) {
+      releaseDisplayImageUrl(resolvedUrls[i]);
+    }
+    resolvedUrls.length = 0;
+  }
+
+  function onSourceAvatarError(): void {
+    sourceAvatar.value = "";
+  }
+
+  async function loadSourceAvatar(detail: any | null, note: boolean): Promise<void> {
+    const seq = ++sourceAvatarSeq;
+    try {
+      let avatar = "";
+      if (note) {
+        const cached = getCachedMyInfo();
+        if (cached != null) avatar = cached.avatar;
+        if (avatar.length == 0) {
+          const res = await apiUserInfo(true);
+          const data = apiResData<any>(res);
+          if (apiResCode(res) == SUCCESS_CODE && data != null) avatar = readText(data as UTSJSONObject, "avatar");
+        }
+      } else {
+        avatar = extractFavoriteDetailSenderAvatar(detail);
+        if (avatar.length == 0) {
+          const cached = getFavoriteSourceMeta(id.value);
+          if (cached != null) avatar = cached.senderAvatar;
+        }
+      }
+      if (avatar.length == 0 || !alive || seq != sourceAvatarSeq) return;
+      const resolved = await resolveImAvatarDisplay(avatar, 36);
+      if (alive && seq == sourceAvatarSeq) sourceAvatar.value = resolved;
+    } catch (_error) {
+      // 头像加载失败时保留来源文字。
+    }
+  }
+
+  async function loadDetail(): Promise<void> {
+    if (id.value.length == 0) {
+      loading.value = false;
+      loadFailed.value = true;
+      return;
+    }
+    loading.value = true;
+    loadFailed.value = false;
+    releaseResolvedUrls();
+    imageSrc.value = "";
+    imageFailed.value = false;
+    videoUrl.value = "";
+    videoPoster.value = listVideoPoster.startsWith("/api/") ? normalizeFavoriteCoverUrl(listVideoPoster, getApiBaseUrl()) : listVideoPoster;
+    if (isAuthProtectedFileUrl(videoPoster.value)) videoPoster.value = "";
+    videoLoading.value = false;
+    fileUrl.value = "";
+    fileName.value = "";
+    fileMeta.value = "";
+    bodyText.value = "";
+    plainLinkUrl.value = "";
+    detailTitle.value = "";
+    try {
+      const res = await apiFavoriteDetail(id.value);
+      if (!alive) {
+        return;
+      }
+      if (apiResCode(res) != SUCCESS_CODE) {
+        loadFailed.value = true;
+        return;
+      }
+      const dataVal = apiResData<any>(res);
+      if (dataVal == null) {
+        loadFailed.value = true;
+        return;
+      }
+      const dataObj = dataVal as UTSJSONObject;
+      const detailType = readText(dataObj, "itemType");
+      itemType.value = detailType.length > 0 ? detailType : passedType.value;
+      detailTitle.value = extractFavoriteDetailTitle(dataVal);
+      const source = readText(dataObj, "source");
+      isNote.value = itemType.value == "markdown" ||
+        (itemType.value == "text" && (source == "direct" || (source.length == 0 && passedNote)));
+      tags.value = readFavoriteTags(dataObj);
+      loadSourceAvatar(dataVal, isNote.value);
+      const createdRaw = readText(dataObj, "created");
+      if (createdRaw.length > 0) {
+        createdText.value = formatFavoriteTime(createdRaw, new Date());
+      }
+      fileUrl.value = extractFavoriteDetailFileUrl(dataVal);
+      fileName.value = extractFavoriteDetailFileName(dataVal, detailTitle.value);
+      const mime = extractFavoriteDetailMime(dataVal);
+      fileMime.value = mime;
+      const sizeRaw = readText(dataObj, "fileSize");
+      const sizeNum = sizeRaw.length > 0 ? parseFloat(sizeRaw) : 0;
+      const sizeText = !isNaN(sizeNum) ? formatFileSize(sizeNum) : "";
+      fileMeta.value = sizeText;
+      if (itemType.value == "image") {
+        let imageUrl = fileUrl.value;
+        if (imageUrl.length == 0) {
+          imageUrl = readText(dataObj, "coverUrl");
+        }
+        await prepareImage(imageUrl);
+      } else if (itemType.value == "video") {
+        const videoSource = extractFavoriteVideoUrl(dataVal);
+        const detailPoster = extractFavoriteVideoCoverUrl(dataVal);
+        const poster = listVideoPoster.length > 0 ? listVideoPoster : detailPoster;
+        if (poster != videoSource) {
+          const resolved = await resolveVideoPoster(poster);
+          if (!alive) return;
+          videoPoster.value = resolved;
+        }
+        await prepareVideo(videoSource);
+      } else if (itemType.value == "file") {
+        if (fileMeta.value.length == 0 && mime.length > 0) {
+          fileMeta.value = mime;
+        }
+      } else {
+        const noteText = isNote.value ? extractFavoriteEditableText(dataVal) : null;
+        bodyText.value = noteText != null ? noteText : extractFavoriteDetailBodyText(dataVal);
+        if (!isNote.value && passedPlainLinkUrl.length > 0 && (itemType.value == "link" || itemType.value == "text")) {
+          plainLinkUrl.value = passedPlainLinkUrl;
+        } else if (itemType.value == "link") {
+          const url = extractFavoriteDetailLinkUrl(dataVal);
+          const textUrl = extractFavoritePlainLink(bodyText.value);
+          plainLinkUrl.value = url.length > 0 ? url : (textUrl.length > 0 ? textUrl : extractFavoritePlainLink(detailTitle.value));
+        } else if (itemType.value == "text" && !isNote.value) {
+          const text = bodyText.value.length > 0 ? bodyText.value : detailTitle.value;
+          plainLinkUrl.value = extractFavoritePlainLink(text);
+        }
+      }
+    } catch (_e) {
+      if (alive) {
+        loadFailed.value = true;
+      }
+    } finally {
+      if (alive) {
+        loading.value = false;
+      }
+    }
+  }
+
+  function onImageTap(): void {
+    if (imageSrc.value.length == 0 || imageFailed.value) {
+      return;
+    }
+    previewImageCompat([imageSrc.value], imageSrc.value);
+  }
+
+  function onImageError(): void {
+    imageFailed.value = true;
+  }
+
+  function onVideoTap(): void {
+    if (videoUrl.value.length == 0) {
+      return;
+    }
+    // #ifdef APP || WEB
+    const el = uni.getElementById("favoriteDetailVideo") as UniVideoElement | null;
+    if (el != null) {
+      try {
+        const options: RequestFullScreenOptions = { direction: 0 };
+        el.requestFullScreen(options);
+      } catch (_e) {
+        // 全屏失败保留行内播放
+      }
+      return;
+    }
+    // #endif
+    // #ifndef APP
+    try {
+      uni.createVideoContext("favoriteDetailVideo").requestFullScreen({ direction: 0 });
+    } catch (_e2) {
+      // 忽略
+    }
+    // #endif
+  }
+
+  function onVideoError(): void {
+    uni.showToast({ title: t("Mobile.Message.videoPlayFailed"), icon: "none" });
+  }
+
+  function onFileTap(): void {
+    if (fileUrl.value.length == 0) {
+      return;
+    }
+    openImFileOnTap(fileUrl.value, fileName.value.length > 0 ? fileName.value : detailTitle.value, true);
+  }
+
+  function openEditor(mode: string): void {
+    const itemId = encodeURIComponent(id.value);
+    const url = mode == "text"
+      ? "/pages/favorite/favorite-note?id=" + itemId
+      : "/pages/favorite/favorite-edit?mode=" + mode + "&id=" + itemId;
+    uni.navigateTo({ url: url, success: () => { refreshOnShow = true; } });
+  }
+
+  onShow((): void => {
+    if (refreshOnShow) {
+      refreshOnShow = false;
+      loadDetail();
+    }
+  });
+
+  onLoad((options: OnLoadOptions): void => {
+    id.value = readOption(options, "id");
+    listVideoPoster = takeFavoriteDetailVideoPoster(id.value);
+    passedType.value = readOption(options, "type");
+    passedNote = readOption(options, "note") == "1";
+    passedPlainLinkUrl = extractFavoritePlainLink(readOption(options, "plainUrl"));
+    sourceName.value = readOption(options, "sourceName");
+    passedDate.value = readOption(options, "date");
+    loadDetail();
+  });
+
+  onUnload((): void => {
+    alive = false;
+    releaseResolvedUrls();
+  });
+</script>
+
+<style lang="scss" scoped>
+  .fd-tags {
+    flex-direction: row;
+    flex-wrap: wrap;
+    margin: 16px 16px 0;
+  }
+  .fd-tag {
+    padding: 6px 10px;
+    border-radius: 12px;
+    background-color: #f3f2f6;
+    margin-right: 8px;
+    margin-bottom: 8px;
+  }
+  .fd-tag-text {
+    color: #5d47c9;
+    font-size: 13px;
+  }
+  .fd-page {
+    flex: 1;
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+    background-color: #ffffff;
+  }
+
+  .fd-state {
+    flex: 1;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .fd-state-text {
+    font-size: 14px;
+    color: #86909c;
+  }
+
+  .fd-body {
+    flex: 1;
+    height: 0;
+  }
+
+  .fd-source-row {
+    padding: 14px 20px 10px 20px;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .fd-source-line {
+    flex: 1;
+    height: 1px;
+    background-color: #f0f0f0;
+  }
+
+  .fd-source-avatar {
+    width: 18px;
+    height: 18px;
+    margin-left: 10px;
+    border-radius: 9px;
+  }
+
+  .fd-source-text {
+    margin-left: 10px;
+    margin-right: 10px;
+    font-size: 12px;
+    line-height: 18px;
+    color: #a4a3ad;
+  }
+
+  .fd-image-wrap {
+    padding: 8px 16px 20px 16px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+  }
+
+  .fd-image {
+    width: 100%;
+    border-radius: 8px;
+  }
+
+  .fd-placeholder {
+    width: 100%;
+    height: 180px;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+    background-color: #f5f6f8;
+    border-radius: 8px;
+  }
+
+  .fd-placeholder-text {
+    font-size: 14px;
+    color: #86909c;
+  }
+
+  .fd-video-wrap {
+    width: 100%;
+    padding: 8px 0 20px 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    background-color: #000000;
+  }
+
+  .fd-video {
+    width: 100%;
+    height: 240px;
+  }
+
+  .fd-video-placeholder {
+    width: 100%;
+    height: 240px;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .fd-file-wrap {
+    padding: 16px;
+  }
+
+  .fd-file-card {
+    padding: 14px 16px;
+    border-radius: 12px;
+    background-color: #f7f7f9;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .fd-file-card--active {
+    background-color: #eeeef2;
+  }
+
+  .fd-file-main {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    margin-right: 12px;
+  }
+
+  .fd-file-name {
+    font-size: 15px;
+    line-height: 22px;
+    color: #141416;
+  }
+
+  .fd-file-meta {
+    margin-top: 4px;
+    font-size: 13px;
+    color: #86909c;
+  }
+
+  .fd-text-wrap {
+    padding: 8px 20px 20px 20px;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .fd-title {
+    font-size: 17px;
+    line-height: 24px;
+    font-weight: 500;
+    color: #141416;
+    margin-bottom: 8px;
+  }
+
+  .fd-text {
+    font-size: 16px;
+    line-height: 24px;
+    color: #1f2329;
+  }
+
+  .fd-link {
+    color: #526383;
+  }
+
+  .fd-bottom-space {
+    height: 24px;
+  }
+</style>
+
+<!-- H5：禁止页面级滚动，仅内容内部滚动 -->
+<style lang="scss">
+  /* #ifdef H5 */
+  page {
+    height: 100%;
+    overflow: hidden;
+    overscroll-behavior: none;
+  }
+  uni-page-body {
+    height: 100%;
+    overflow: hidden;
+    overscroll-behavior: none;
+  }
+  /* #endif */
+</style>

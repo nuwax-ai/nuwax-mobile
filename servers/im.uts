@@ -902,6 +902,9 @@ export async function apiImMessages(
  * - ★顺序新→旧（服务端 seq DESC 原序；与 messages 接口「客户端再反转」刻意相反，
  *   拿到后不得再反转）
  * - beforeSeq 是翻页游标 = 上一页 nextCursor（本页最小 seq 的字符串形态），首页传空串
+ * - ★kind 可选分类过滤：image | file | video | audio，空串 = 不过滤（全部）。
+ *   服务端按类型收行（声明为该类型，或 kind=file/未知但后缀属该媒体类型），
+ *   各分类的分页游标互相独立；不传时行为与改造前一致
  * - ★空页 + hasMore=true 是合法形态（一整页原始消息全被撤回/清空被过滤掉），
  *   调用方须自动续拉（须有上限防请求泵），不能把空页当「翻完了」
  * - limit 服务端 clamp 到 [20,100]
@@ -913,6 +916,7 @@ export async function apiImConvFiles(
   convId: string,
   beforeSeq: string,
   limit: number,
+  kind: string,
 ): Promise<RequestResponse<any>> {
   const data = new UTSJSONObject();
   data["limit"] = limit;
@@ -920,6 +924,9 @@ export async function apiImConvFiles(
     // nextCursor 原样回传（字符串形态的 seq），不做 Number() 转换——
     // 转换在「游标是字符串」这件事上零收益、纯风险面（同 PC 端注释）
     data["beforeSeq"] = beforeSeq;
+  }
+  if (kind.length > 0) {
+    data["kind"] = kind;
   }
   return await request({
     url: `/api/instant-message/conversations/${convId}/files`,
@@ -966,6 +973,7 @@ export async function apiImSendTextMsg(
   mentionUserIds: string[] | null = null,
   mentionAll: boolean = false,
   replyToMsgId: string = "",
+  bizType: string = "",
 ): Promise<RequestResponse<any>> {
   // 文本经 JSON.stringify 转义；clientMsgId/deviceId 是自家生成的安全字符，无需转义
   // mentionUserIds/mentionAll（@提及元数据）与 PC 端 onSend 同契约（nuwax-im-web
@@ -973,6 +981,7 @@ export async function apiImSendTextMsg(
   // 随请求顶层字段一并上报；mentionUserIds 元素是 int64，join 后以原始数字直传
   // （同 apiImCreateGroup 的 memberUserIds 拼法）。
   // replyToMsgId 非空 = 引用回复（SendMessageRequest.replyToMsgId），int64 直传。
+  // bizType 非空 = 组件消息（Task / lightApp / Bot / Vote / Todo / Calendar），顶层字段直传。
   let payload =
     `{"convId":${convId},"msgType":"text","clientMsgId":"${clientMsgId}","deviceId":"${getImDeviceId()}"`;
   if (replyToMsgId.length > 0) {
@@ -983,6 +992,9 @@ export async function apiImSendTextMsg(
   }
   if (mentionAll) {
     payload += `,"mentionAll":true`;
+  }
+  if (bizType.length > 0) {
+    payload += `,"bizType":${JSON.stringify(bizType)}`;
   }
   payload += `,"body":{"text":${JSON.stringify(text)}}}`;
   return await request({
@@ -1143,12 +1155,16 @@ export async function apiImSendMediaMsg(
   clientMsgId: string,
   replyToMsgId: string = "",
   durationSec: number = -1,
+  bizType: string = "",
 ): Promise<RequestResponse<any>> {
   // url/fileName/mime 可能含用户可控字符，一律 JSON.stringify 转义；replyToMsgId 同 apiImSendTextMsg
   let payload =
     `{"convId":${convId},"msgType":"${msgType}","clientMsgId":"${clientMsgId}","deviceId":"${getImDeviceId()}"`;
   if (replyToMsgId.length > 0) {
     payload += `,"replyToMsgId":${replyToMsgId}`;
+  }
+  if (bizType.length > 0) {
+    payload += `,"bizType":${JSON.stringify(bizType)}`;
   }
   // ★结尾 }：先闭 body 对象再闭根对象；duration 仅语音携带（手拼 JSON 花括号教训见 uts-handbuilt-json-braces）
   payload += `,"body":{"url":${JSON.stringify(url)},"fileName":${JSON.stringify(fileName)},"size":${size},"mime":${JSON.stringify(mime)}`;
@@ -1185,6 +1201,7 @@ export async function apiImSendRichTextMsg(
   mentionUserIds: string[] | null = null,
   mentionAll: boolean = false,
   replyToMsgId: string = "",
+  bizType: string = "",
 ): Promise<RequestResponse<any>> {
   // text 经 JSON.stringify 转义；attsJson 已由调用方转义；信封逐字段同 apiImSendTextMsg
   let payload =
@@ -1197,6 +1214,9 @@ export async function apiImSendRichTextMsg(
   }
   if (mentionAll) {
     payload += `,"mentionAll":true`;
+  }
+  if (bizType.length > 0) {
+    payload += `,"bizType":${JSON.stringify(bizType)}`;
   }
   // ★结尾三重 }:第一个闭合 ${} 插值、第二个闭合 body 对象、第三个闭合根对象
   // （少一个就是「请求体格式错误」——服务端 Jackson 直接解析失败）
@@ -2083,7 +2103,8 @@ export async function apiImForwardMsg(
  *   msgType(六型白名单 text/rich_text/image/file/audio/video，小写), text?(≤500 码点，
  *   ★服务端拒绝不截断，构建侧必须自行截好), attachments?([{kind,url(必填非空),fileName,size}])}]}
  *   1 ≤ items ≤ 50；禁嵌套（merge_forward 不可作为 item）
- * - ★刻意不带 senderId：雪花 ID 超 2^53，JS number 丢精度、字符串又被拒 ⇒ 缺席
+ * - senderId（可选）：服务端要求为正整数 JSON；构建侧按雪花号字符串原样拼数字字面量
+ *   直传（避免 JS number 丢精度、字符串被拒），用于详情/收藏补发言人真实头像
  * - itemsJson 由调用方（chat.uvue buildMergeItemsJson）按上述契约拼好传入；
  *   本函数只负责套信封（convId int64 原始数字直传 + clientMsgId 幂等键 + deviceId）
  * - digest 服务端给 [聊天记录] 占位符；本地乐观行同文案

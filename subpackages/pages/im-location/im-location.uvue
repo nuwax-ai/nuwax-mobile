@@ -1,0 +1,275 @@
+<template>
+  <view class="page">
+    <view class="map">
+      <location-web-map v-if="source.length > 0" :source="source" />
+      <view class="top" :style="{ top: top }">
+        <view class="back" @click="back"><image class="icon" src="/static/app/im-location/back.svg" /></view>
+      </view>
+    </view>
+    <view class="sheet">
+      <view class="grip" />
+      <text class="name" :lines="2">{{ name }}</text>
+      <text class="address" :lines="4">{{ address }}</text>
+      <view class="meta">
+        <text class="distance" @click="measure">{{ distance }}</text>
+        <text v-if="demo" class="metric">{{ drive }}</text>
+        <text v-if="demo" class="metric">{{ walk }}</text>
+      </view>
+      <view class="actions">
+        <view class="action primary" @click="navigate">
+          <image class="icon" src="/static/app/im-location/navigate.svg" />
+          <text class="label accent">{{ t('Mobile.Location.navigate') }}</text>
+        </view>
+        <view class="action" @click="taxi">
+          <image class="icon" src="/static/app/im-location/car.svg" />
+          <text class="label">{{ t('Mobile.Location.taxi') }}</text>
+        </view>
+        <view class="action" @click="favorite">
+          <image class="icon" src="/static/app/im-location/star.svg" />
+          <text class="label">{{ t('Mobile.Location.favorite') }}</text>
+        </view>
+        <view class="action" @click="more">
+          <image class="icon" src="/static/app/im-location/more.svg" />
+          <text class="label">{{ t('Mobile.Location.more') }}</text>
+        </view>
+      </view>
+    </view>
+    <view v-if="panel.length > 0" class="mask" @click="closePanel">
+      <view class="menu" @click.stop="noop">
+        <template v-if="panel == 'nav'">
+          <text class="heading">{{ t('Mobile.Location.chooseMap') }}</text>
+          <text class="option" @click="routeTo('amap')">{{ t('Mobile.Location.amap') }}</text>
+          <text class="option" @click="routeTo('baidu')">{{ t('Mobile.Location.baidu') }}</text>
+          <text class="option" @click="routeTo('tencent')">{{ t('Mobile.Location.tencent') }}</text>
+        </template>
+        <template v-else-if="panel == 'more'">
+          <text class="option" @click="share">{{ t('Mobile.Location.sharePoint') }}</text>
+          <text class="option" @click="forward">{{ t('Mobile.Location.forward') }}</text>
+        </template>
+        <template v-else>
+          <text class="heading">{{ panelTitle }}</text>
+          <view class="summary">
+            <text class="summary-title" :lines="2">{{ name }}</text>
+            <text class="summary-address" :lines="2">{{ address }}</text>
+          </view>
+          <text class="link" :lines="3">{{ copyValue }}</text>
+          <text class="option accent" @click="copy">{{ t('Mobile.Location.copy') }}</text>
+        </template>
+        <text class="option muted" @click="closePanel">{{ t('Mobile.Common.cancel') }}</text>
+      </view>
+    </view>
+  </view>
+</template>
+
+<script setup lang="uts">
+import { ref, computed } from "vue";
+import { onLoad, onShow, onHide, onUnload, onBackPress } from "@dcloudio/uni-app";
+import { emptyI18nParams, t as translate } from "@/utils/i18n";
+import { objectI18nParams } from "@/utils/i18nParams";
+import eventBus from "@/utils/eventBus";
+import { getImSessionStamp, IM_SESSION_CLEARED } from "@/utils/im/imSessionScope";
+import { ImLocationCard, imLocationMarkerUrl } from "@/utils/im/imLocationCard";
+import { LocationPreview, takeLocationPreview, locationMapUrl } from "@/utils/im/imLocationPreview";
+import { locationPoint, systemLocationPoint, distanceMeters, distanceLabel, pointKey } from "@/utils/im/imLocationPicker";
+import { forwardPlace, findTaxiChat, draftTaxiRequest } from "@/utils/im/imLocationActions";
+import LocationWebMap from "./location-web-map.uvue";
+import { locationNavigationUrl } from "@/utils/im/imLocationNavigation";
+// #ifdef APP-ANDROID
+import { openPayUrlNative } from "@/uni_modules/nuwax-android-native-pay";
+// #endif
+// #ifdef APP-IOS
+import { openIosMapUrl } from "@/uni_modules/nuwax-ios-open-url";
+// #endif
+// #ifdef APP-HARMONY
+import type { Want } from "@kit.AbilityKit";
+// #endif
+
+const top = (Math.max(28, uni.getWindowInfo().statusBarHeight ?? 0) + 10).toString() + "px";
+const point = ref<ImLocationCard>(new ImLocationCard());
+const source = ref("");
+const demo = ref(false);
+const panel = ref("");
+const panelTitle = ref("");
+const copyValue = ref("");
+const meters = ref(-1);
+let request: LocationPreview | null = null;
+let visible = false;
+let busy = false;
+
+function t(key: string): string {
+  return translate(key, emptyI18nParams(), "");
+}
+
+const name = computed((): string => point.value.name.length > 0 ? point.value.name : t("Mobile.Message.locationCard"));
+const address = computed((): string => point.value.address.length > 0 ? point.value.address : pointKey(point.value));
+const distance = computed((): string => meters.value < 0 ? t("Mobile.Location.measure") :
+  translate("Mobile.Location.distance", objectI18nParams({ distance: distanceLabel(meters.value) }), ""));
+// These are visual fixtures, never show straight-line estimates as routing data in real chats.
+const drive = computed((): string => translate("Mobile.Location.drive", objectI18nParams({ minutes: Math.max(1, Math.ceil(meters.value / 500)) }), ""));
+const walk = computed((): string => translate("Mobile.Location.walk", objectI18nParams({ minutes: Math.max(1, Math.ceil(meters.value / 80)) }), ""));
+
+function valid(): boolean {
+  const preview = request;
+  return visible && preview != null && preview.stamp == getImSessionStamp();
+}
+
+function back(): void { uni.navigateBack(); }
+function noop(): void {}
+function closePanel(): void { panel.value = ""; }
+function more(): void { panel.value = "more"; }
+function navigate(): void { panel.value = "nav"; }
+function toast(text: string): void {
+  if (valid()) uni.showToast({ title: text, icon: "none" });
+}
+
+function clearPreview(_data: any): void {
+  request = null;
+  point.value = new ImLocationCard();
+  source.value = "";
+  copyValue.value = "";
+  closePanel();
+  if (visible) back();
+}
+
+function measure(): void {
+  if (busy || demo.value || !valid()) return;
+  busy = true;
+  uni.getLocation({
+    provider: "system", type: "wgs84",
+    success: (result): void => {
+      if (valid()) meters.value = distanceMeters(systemLocationPoint(result.latitude, result.longitude), point.value);
+    },
+    fail: () => { toast(t("Mobile.Location.unavailable")); },
+    complete: () => { busy = false; }
+  });
+}
+
+function routeTo(app: string): void {
+  closePanel();
+  if (!valid()) return;
+  let ios = false;
+  // #ifdef APP-IOS
+  ios = true;
+  // #endif
+  // #ifdef H5
+  ios = /iPhone|iPad|iPod/i.test(window.navigator.userAgent);
+  // #endif
+  const url = locationNavigationUrl(app, point.value, name.value, ios);
+  if (url.length == 0) return;
+  // #ifdef APP-ANDROID
+  openPayUrlNative(url).catch((_error: any | null): void => { toast(t("Mobile.Location.openMapFailed")); });
+  // #endif
+  // #ifdef APP-IOS
+  if (!openIosMapUrl(url)) toast(t("Mobile.Location.openMapFailed"));
+  // #endif
+  // #ifdef APP-HARMONY
+  const want: Want = { action: "ohos.want.action.viewData", entities: ["entity.system.browsable"], uri: url };
+  UTSHarmony.getUIAbilityContext().startAbility(want).catch((_error: any | null): void => { toast(t("Mobile.Location.openMapFailed")); });
+  // #endif
+  // #ifdef H5
+  window.location.href = url;
+  // #endif
+  // #ifdef MP-WEIXIN
+  toast(t("Mobile.Location.openMapUnsupported"));
+  // #endif
+}
+
+function favorite(): void { toast(t("Mobile.Location.saved")); }
+
+function showCopy(title: string, text: string): void {
+  panelTitle.value = title;
+  copyValue.value = text;
+  panel.value = "copy";
+}
+
+function share(): void {
+  showCopy(t("Mobile.Location.sharePoint"), imLocationMarkerUrl(point.value));
+}
+
+function copy(): void {
+  if (!valid()) return;
+  uni.setClipboardData({
+    data: copyValue.value,
+    success: (): void => { closePanel(); toast(t("Mobile.Common.copySuccess")); },
+    fail: (): void => { toast(t("Mobile.Common.copyFailed")); }
+  });
+}
+
+function forward(): void {
+  const preview = request;
+  if (!valid() || preview == null) return;
+  closePanel();
+  if (demo.value) { toast(t("Mobile.Location.demoOnly")); return; }
+  if (!forwardPlace(preview)) showCopy(t("Mobile.Location.noForward"), imLocationMarkerUrl(point.value));
+}
+
+async function taxi(): Promise<void> {
+  if (busy || !valid()) return;
+  const text = translate("Mobile.Location.taxiDraft", objectI18nParams({ place: name.value }), "");
+  if (demo.value) { showCopy(t("Mobile.Location.demoOnly"), text); return; }
+  busy = true;
+  let id = "";
+  try { id = await findTaxiChat(getImSessionStamp()); } catch (_error) {}
+  busy = false;
+  if (!valid()) return;
+  if (!draftTaxiRequest(id, text, t("Mobile.Message.tagCloudAssistant"))) {
+    showCopy(id.length == 0 ? t("Mobile.Location.assistantUnavailable") : t("Mobile.Location.keepDraft"), text);
+  }
+}
+
+onLoad((options: any): void => {
+  if (options == null) return;
+  const id = (options as UTSJSONObject)["id"];
+  if (typeof id != "string") return;
+  const preview = takeLocationPreview(id as string);
+  if (preview == null) return;
+  request = preview;
+  point.value = preview.point;
+  demo.value = preview.demo;
+  if (demo.value) meters.value = distanceMeters(locationPoint(30.537333, 104.097915, "", ""), preview.point);
+  source.value = locationMapUrl(preview.point, false);
+  eventBus.on(IM_SESSION_CLEARED, clearPreview);
+});
+onShow((): void => {
+  visible = true;
+  if (!valid()) clearPreview({} as UTSJSONObject);
+});
+onBackPress((_options: OnBackPressOptions): boolean => {
+  if (panel.value.length == 0) return false;
+  closePanel();
+  return true;
+});
+onHide((): void => { visible = false; });
+onUnload((): void => {
+  visible = false;
+  request = null;
+  eventBus.off(IM_SESSION_CLEARED, clearPreview);
+});
+</script>
+
+<style lang="scss" scoped>
+.page { flex: 1; background-color: #eef0ee; }
+.map { flex: 1; }
+.top { position: absolute; left: 16px; right: 16px; flex-direction: row; justify-content: space-between; }
+.back { border-radius: 16px; height: 32px; min-width: 32px; align-items: center; justify-content: center; background-color: #ffffff; box-shadow: 0 2px 8px rgba(30,30,50,0.14); }
+.sheet, .menu { border-radius: 22px 22px 0 0; background-color: #ffffff; padding: 10px 0 34px; }
+.grip { width: 38px; height: 4px; border-radius: 2px; background-color: #e3e2e9; align-self: center; margin-bottom: 10px; }
+.name { padding: 0 20px; font-size: 21px; line-height: 29px; font-weight: 600; color: #141416; }
+.address { padding: 6px 20px 0; font-size: 13.5px; line-height: 20px; color: #8e8d98; }
+.meta { flex-direction: row; align-items: center; padding: 12px 20px 0; flex-wrap: wrap; }
+.metric, .distance { font-size: 12.5px; color: #6f6e79; margin-right: 14px; }
+.actions { flex-direction: row; padding: 16px 12px 0; }
+.action { flex: 1; height: 52px; margin: 0 4px; background-color: #f4f4f6; border-radius: 12px; align-items: center; justify-content: center; }
+.primary { background-color: #eaf0ff; }
+.icon { width: 19px; height: 19px; }
+.label { margin-top: 4px; color: #3f3e48; font-size: 12px; font-weight: 500; }
+.mask { position: absolute; top: 0; left: 0; bottom: 0; right: 0; background-color: rgba(12,12,18,0.32); justify-content: flex-end; }
+.heading { font-size: 14px; color: #797883; padding: 12px; text-align: center; }
+.option { font-size: 16px; text-align: center; color: #141416; padding: 15px; border-bottom: 1px solid #f2f2f5; }
+.summary { margin: 8px 16px; padding: 12px; border-radius: 12px; background-color: #f6f6f9; }
+.summary-title { color: #141416; font-size: 15px; font-weight: 600; }
+.summary-address, .link { font-size: 12px; color: #8e8d98; margin-top: 5px; }
+.link { margin: 8px 24px; }
+.accent { color: $nuwax-selection-color; }
+.muted { color: #797883; }
+</style>

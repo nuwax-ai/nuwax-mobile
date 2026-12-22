@@ -1,0 +1,2782 @@
+<template>
+  <view class="note-page" :style="notePageStyle">
+    <custom-nav-bar
+      :title="t('Mobile.Favorite.noteTitle')"
+      className="border-b"
+      hasSafetyZone
+      :show-back="true"
+      intercept-back
+      @back="leaveNote"
+    >
+      <template #right>
+        <view class="note-nav-actions">
+          <view
+            class="note-nav-btn"
+            :class="canUndo ? '' : 'note-nav-btn--disabled'"
+            @click="undoNote"
+          >
+            <text class="note-nav-glyph">↶</text>
+          </view>
+          <view
+            class="note-nav-btn"
+            :class="canRedo ? '' : 'note-nav-btn--disabled'"
+            @click="redoNote"
+          >
+            <text class="note-nav-glyph">↷</text>
+          </view>
+        </view>
+      </template>
+    </custom-nav-bar>
+
+    <scroll-view v-if="editorFailed && summaryAttachments.length > 0" class="note-editor-scroll" direction="vertical">
+      <view class="note-content-padded">
+        <favorite-note-content :text="summaryAttachments" />
+      </view>
+      <view class="note-edit-state" @click="retryEditLoad">
+        <text>{{ t('Mobile.Favorite.loadFailed') }}</text>
+      </view>
+    </scroll-view>
+    <view v-else-if="editorLoading || editorFailed" class="note-edit-state" @click="retryEditLoad">
+      <text>{{ t(editorLoading ? 'Mobile.Common.loading' : 'Mobile.Favorite.loadFailed') }}</text>
+    </view>
+    <template v-else>
+    <view v-if="editorBlocks.length == 1 && summaryAttachments.length == 0 && !noteRecordingCardVisible" class="note-editor-wrap">
+      <favorite-note-editor
+        :editor-id="fullEditorId"
+        :value="noteText"
+        :placeholder="noteText.length == 0 ? t('Mobile.Favorite.notePlaceholder') : ''"
+        :disabled="editSaving"
+        :auto-height="false"
+        :format-tick="formatTick"
+        :format-target="formatTarget"
+        :format-name="formatName"
+        :format-value="formatValue"
+        @change="onFullNoteChange"
+        @focus="onEditorFocus"
+        @blur="onEditorBlur"
+        @marks="onFullEditorMarks"
+      />
+    </view>
+
+    <scroll-view v-else id="favorite-note-scroll" class="note-editor-scroll" direction="vertical" :show-scrollbar="false" :scroll-top="noteScrollTop" :scroll-into-view="noteScrollAnchor" @scroll="onNoteScroll">
+      <view v-for="(block, index) in noteDisplayBlocks" :key="block.key">
+        <favorite-note-editor
+          v-if="block.kind == 'text'"
+          :anchor-id="'note-section-' + index"
+          :editor-id="sectionEditorId(index)"
+          :value="block.text"
+          :disabled="editSaving"
+          :auto-height="true"
+          :format-tick="formatTick"
+          :format-target="formatTarget"
+          :format-name="formatName"
+          :format-value="formatValue"
+          @change="onNoteSectionChange(block, index, $event)"
+          @focus="onSectionFocus(index)"
+          @blur="onEditorBlur"
+          @marks="onSectionEditorMarks(index, $event)"
+        />
+        <view
+          v-else-if="block.kind == 'recording'"
+          id="note-recording-card"
+          class="note-recording-card"
+          @click="openNoteRecordingConfirm"
+        >
+          <view class="note-recording-card__dot" :class="noteRecordingUploading ? 'note-recording-card__dot--paused' : ''" />
+          <text class="note-recording-card__text">{{ noteRecordingCardText }}</text>
+        </view>
+        <view
+          v-else
+          class="note-editor-attachment"
+          @touchstart="onAttachmentTouchStart(block, $event)"
+          @touchmove="onAttachmentTouchMove($event)"
+          @touchend="onAttachmentTouchEnd"
+          @touchcancel="onAttachmentTouchEnd"
+        >
+          <favorite-note-content :text="block.text" />
+        </view>
+      </view>
+      <view v-if="summaryAttachments.length > 0" class="note-content-padded">
+        <favorite-note-content :text="summaryAttachments" />
+      </view>
+      <view v-if="scrollTailStyle.length > 0" :style="scrollTailStyle" />
+    </scroll-view>
+
+    <!-- 底部格式工具栏：复用聊天页点击 Aa 后的格式横条（B/I/S/U + 有序/无序列表），右侧加号打开内容面板 -->
+    <view class="note-fontbar" :style="addPanelVisible ? '' : noteFontbarStyle">
+      <view
+        class="note-fontbar__btn"
+        :class="markBold ? 'note-fontbar__btn--on' : ''"
+        hover-class="note-fontbar__btn--active"
+        @click="handleMarkToggle('bold')"
+      >
+        <text class="note-fontbar__glyph note-fontbar__glyph--b">B</text>
+      </view>
+      <view
+        class="note-fontbar__btn"
+        :class="markItalic ? 'note-fontbar__btn--on' : ''"
+        hover-class="note-fontbar__btn--active"
+        @click="handleMarkToggle('italic')"
+      >
+        <text class="note-fontbar__glyph note-fontbar__glyph--i">I</text>
+      </view>
+      <view
+        class="note-fontbar__btn"
+        :class="markStrike ? 'note-fontbar__btn--on' : ''"
+        hover-class="note-fontbar__btn--active"
+        @click="handleMarkToggle('strike')"
+      >
+        <text class="note-fontbar__glyph note-fontbar__glyph--s">S</text>
+      </view>
+      <view
+        class="note-fontbar__btn"
+        :class="markUnderline ? 'note-fontbar__btn--on' : ''"
+        hover-class="note-fontbar__btn--active"
+        @click="handleMarkToggle('underline')"
+      >
+        <text class="note-fontbar__glyph note-fontbar__glyph--u">U</text>
+      </view>
+      <view
+        class="note-fontbar__btn"
+        :class="listKind == 'ol' ? 'note-fontbar__btn--on' : ''"
+        hover-class="note-fontbar__btn--active"
+        @click="handleListTap('ol')"
+      >
+        <view class="note-ex-li">
+          <view class="note-ex-li-row">
+            <text class="note-ex-ol-num">1</text>
+            <view class="note-ex-li-line" />
+          </view>
+          <view class="note-ex-li-row">
+            <text class="note-ex-ol-num">2</text>
+            <view class="note-ex-li-line" />
+          </view>
+          <view class="note-ex-li-row">
+            <text class="note-ex-ol-num">3</text>
+            <view class="note-ex-li-line" />
+          </view>
+        </view>
+      </view>
+      <view
+        class="note-fontbar__btn"
+        :class="listKind == 'ul' ? 'note-fontbar__btn--on' : ''"
+        hover-class="note-fontbar__btn--active"
+        @click="handleListTap('ul')"
+      >
+        <view class="note-ex-li">
+          <view class="note-ex-li-row">
+            <view class="note-ex-li-dot" />
+            <view class="note-ex-li-line" />
+          </view>
+          <view class="note-ex-li-row">
+            <view class="note-ex-li-dot" />
+            <view class="note-ex-li-line" />
+          </view>
+          <view class="note-ex-li-row">
+            <view class="note-ex-li-dot" />
+            <view class="note-ex-li-line" />
+          </view>
+        </view>
+      </view>
+      <view
+        class="note-fontbar__btn"
+        @click="toggleAddPanel"
+      >
+        <svg-icon name="icon-a-Pluscircle" size="24" unit="px" color="#8a8896" />
+      </view>
+    </view>
+
+    <!-- 加号底部面板：照片（相册）与拍摄可用，其余入口后续开发 -->
+    <view v-if="addPanelVisible" class="note-plus-panel" :style="bottomBarStyle">
+      <view class="note-plus-grid">
+        <view
+          v-for="tile in plusTiles"
+          :key="tile.key"
+          class="note-plus-item"
+          hover-class="note-plus-item--active"
+          @click="onPlusTile(tile.key)"
+        >
+          <view class="note-plus-item__icon">
+            <svg-icon :name="tile.icon" size="24" unit="px" color="#1f2329" />
+          </view>
+          <text class="note-plus-item__label">{{ tile.label }}</text>
+        </view>
+      </view>
+    </view>
+
+    <!-- 语音输入浮层（复用会话页按住说话 + 实时 ASR；结果转文字插入笔记） -->
+    <view
+      v-if="voiceInputVisible"
+      class="note-voice-layer"
+      :class="voiceStage == 'processing' || voiceStage == 'editing' ? 'note-voice-layer--hidden' : ''"
+      @touchstart.stop
+    >
+      <view class="note-voice-panel" :style="bottomBarStyle">
+        <view class="note-voice-head">
+          <text class="note-voice-title">{{ t("Mobile.Favorite.noteVoiceInput") }}</text>
+          <view class="note-voice-close" @click="closeVoiceInput">
+            <svg-icon name="icon-X" size="14" unit="px" color="#8a8896" />
+          </view>
+        </view>
+        <voice-recorder-button
+          class="note-voice-btn"
+          :duration="600000"
+          :enable-asr="true"
+          :live-asr="true"
+          :height-px="44"
+          @onLiveProcessing="onVoiceProcessing"
+          @onLiveResult="onVoiceLiveResult"
+          @onRecordStop="onVoiceRecordStop"
+          @onError="onVoiceError"
+          @onVisualActive="onVoiceVisualActive"
+          @onCancelZoneChange="onVoiceCancelZone"
+        />
+      </view>
+    </view>
+
+    <!-- 按住说话全屏蒙层（复用会话页：按住波形 / 识别中 / 识别编辑卡，可选发文案或发语音） -->
+    <chat-voice-mask
+      :model="voiceMaskView"
+      @action="onVoiceMaskAction"
+      @draft="onVoiceMaskDraft"
+    />
+
+    </template>
+
+    <!-- 资源长按删除气泡：全屏透明蒙层兜底点外关闭 -->
+    <view
+      v-if="attachmentBubbleVisible"
+      class="note-bubble-mask"
+      @touchstart.stop="swallowAttachmentTouch"
+      @touchend.stop="onAttachmentBubbleMaskTouchEnd"
+      @touchcancel.stop="onAttachmentBubbleMaskTouchEnd"
+      @tap.stop="closeAttachmentBubble"
+    />
+    <view
+      v-if="attachmentBubbleVisible"
+      class="note-bubble"
+      :style="attachmentBubbleStyle"
+      @touchstart.stop="swallowAttachmentTouch"
+      @touchend.stop="swallowAttachmentTouch"
+      @touchcancel.stop="swallowAttachmentTouch"
+      @tap.stop="swallowAttachmentTouch"
+    >
+      <view
+        class="note-bubble-action"
+        hover-class="note-bubble-action--hover"
+        @click.stop="onAttachmentBubbleDelete"
+      >
+        <svg-icon name="icon-a-trashcan" size="20" unit="px" color="#ffffff" />
+        <text class="note-bubble-label">{{ t("Mobile.Common.delete") }}</text>
+      </view>
+      <view class="note-bubble-arrow" />
+    </view>
+
+    <!-- 完成当前录音确认弹窗 -->
+    <view v-if="noteRecordingConfirmVisible" class="note-rec-modal-mask" @tap="closeNoteRecordingConfirm">
+      <view class="note-rec-modal-panel" @tap.stop>
+        <text class="note-rec-modal-title">{{ t("Mobile.Favorite.noteRecorderFinishTitle") }}</text>
+        <view class="note-rec-modal-actions">
+          <view class="note-rec-modal-btn note-rec-modal-btn--cancel" hover-class="note-rec-modal-btn--hover" @tap="closeNoteRecordingConfirm">
+            <text class="note-rec-modal-btn-text">{{ t("Mobile.Common.cancel") }}</text>
+          </view>
+          <view class="note-rec-modal-btn" hover-class="note-rec-modal-btn--hover" @tap="confirmFinishNoteRecording">
+            <text class="note-rec-modal-btn-text note-rec-modal-btn-text--primary">{{ t("Mobile.Common.done") }}</text>
+          </view>
+        </view>
+      </view>
+    </view>
+  </view>
+</template>
+
+<script setup lang="uts">
+  import { computed, getCurrentInstance, onUnmounted, ref, watch, type ComponentPublicInstance } from "vue";
+  import { onBackPress, onHide, onLoad, onShow, onUnload } from "@dcloudio/uni-app";
+  import FavoriteNoteContent from "./components/favorite-note-content.uvue";
+  import FavoriteNoteEditor from "./components/favorite-note-editor.uvue";
+  import CustomNavBar from "@/components/custom-nav-bar/custom-nav-bar.uvue";
+  import VoiceRecorderButton from "@/components/conversation-input/voice-recorder-button/voice-recorder-button.uvue";
+  import ChatVoiceMask from "@/components/chat-voice-mask/chat-voice-mask.uvue";
+  import { ChatVoiceMaskModel } from "@/components/chat-voice-mask/chatVoiceMask.uts";
+  import { pcmToWavFile, PcmToWavResult } from "@/utils/voice/pcmToWav";
+  import {
+    cancelFavoriteNoteRecording,
+    ensureFavoriteNoteRecordPermission,
+    favoriteNoteRecordingElapsedMs,
+    isFavoriteNoteRecordingSupported,
+    pollFavoriteNoteRecordingNotifyAction,
+    startFavoriteNoteRecording,
+    stopFavoriteNoteRecording,
+    updateFavoriteNoteRecordingBackground,
+  } from "@/utils/favoriteNoteRecording.uts";
+  import { FavoriteRow } from "@/utils/favorite.uts";
+  import { extractFavoriteEditableText } from "@/utils/favoriteDetail.uts";
+  import { setFavoritePickerHandler } from "@/utils/favoritePicker.uts";
+  import { apiFavoriteAddNote, apiFavoriteDetail, apiFavoriteUpdateNote } from "@/servers/favorite";
+  import { SUCCESS_CODE } from "@/constants/codes.constants";
+  import { apiResCode, apiResData } from "@/utils/apiResponse";
+  import { emptyI18nParams, t as translateFn } from "@/utils/i18n";
+  import { FavoriteSourceMeta } from "@/utils/favoriteSourceMeta.uts";
+  import { rememberFavoriteNoteFileSize } from "@/utils/favoriteNoteFileSize.uts";
+  import { getFavoriteSourceMeta, persistFavoriteVideoCover, rememberFavoriteSource } from "@/utils/favoriteSourceStore.uts";
+  import { enforceUploadSizeLimit, generateFileUid, uploadSingleFile } from "@/utils/fileUploader";
+  import {
+    ensureAlbumMediaPermission,
+    ensureCameraPermission,
+    guideCameraPermissionSettings,
+    guideMixAlbumPermissionSettings,
+    isPermissionDeniedError,
+    MediaPermissionResult,
+  } from "@/pages/message/components/chat-view-model/media-permissions";
+// #ifdef APP-HARMONY
+  import { pickHarmonyAlbumMedia } from "@/uni_modules/nuwax-harmony-album-picker";
+// #endif
+// #ifdef APP
+  import { buildVideoCover } from "@/uni_modules/nuwax-video-cover";
+// #endif
+  import {
+    applyNoteMarks,
+    blockFavoriteNoteMediaTap,
+    extractFavoriteNoteFirstMedia,
+    favoriteMediaLabelKey,
+    favoriteNoteHasAudio,
+    favoriteNoteSummaryAttachments,
+    favoriteRowFileAttachmentUrl,
+    favoriteRowFileSize,
+    favoriteRowNoteContent,
+    FavoriteNoteBlock,
+    splitFavoriteNoteEditor,
+    noteListKindOf,
+    toggleNoteListPrefix,
+    NoteEditorChange,
+    NoteEditorMarks,
+  } from "@/utils/favoriteNote.uts";
+
+  const t = (key: string): string => translateFn(key, emptyI18nParams(), "");
+  const pageInstance = getCurrentInstance();
+
+  class NotePlusTile {
+    key: string = "";
+    label: string = "";
+    icon: string = "";
+  }
+
+  /** 编辑区渲染块：在原始分段基础上可插入录音占位卡。 */
+  class NoteDisplayBlock {
+    key: string = "";
+    kind: string = "text";
+    text: string = "";
+    url: string = "";
+    start: number = 0;
+    end: number = 0;
+    sourceIndex: number = -1;
+  }
+
+  function makeTile(key: string, labelKey: string, icon: string): NotePlusTile {
+    const tile = new NotePlusTile();
+    tile.key = key;
+    tile.label = t(labelKey);
+    tile.icon = icon;
+    return tile;
+  }
+
+  const plusTiles = computed((): NotePlusTile[] => {
+    const list = [] as NotePlusTile[];
+    list.push(makeTile("photo", "Mobile.Chat.album", "icon-Image"));
+    list.push(makeTile("shoot", "Mobile.Favorite.noteShoot", "icon-Camera"));
+    list.push(makeTile("voice", "Mobile.Favorite.noteVoiceInput", "icon-Mic"));
+    list.push(makeTile("favorite", "Mobile.Favorite.noteFavorite", "icon-Star"));
+    list.push(makeTile("file", "Mobile.Favorite.noteFile", "icon-Folder"));
+    list.push(makeTile("recording", "Mobile.Favorite.noteRecording", "icon-voice"));
+    return list;
+  });
+
+  const editSaving = ref<boolean>(false);
+  const noteText = ref<string>("");
+  const summaryAttachments = ref<string>("");
+  const editorBlocks = computed((): FavoriteNoteBlock[] => splitFavoriteNoteEditor(noteText.value));
+  const fullEditorId = "favorite-note-editor-full";
+  function sectionEditorId(index: number): string {
+    return `favorite-note-editor-sec-${index}`;
+  }
+  /** 小程序端无富文本 editor，退回 textarea + 保存时包装 Markdown（与旧逻辑一致）。 */
+  function isRichEditorEnabled(): boolean {
+    // #ifdef MP-WEIXIN
+    return false;
+    // #endif
+    // #ifndef MP-WEIXIN
+    return true;
+    // #endif
+  }
+  const activeEditorId = ref<string>("favorite-note-editor-full");
+  const formatTick = ref<number>(0);
+  const formatTarget = ref<string>("");
+  const formatName = ref<string>("");
+  const formatValue = ref<boolean>(false);
+  let insertSectionIndex = -1;
+  let insertSectionCursor: number = -1;
+  let fullNoteCursor: number = -1;
+  function removeAttachmentRange(start: number, end: number): void {
+    if (editSaving.value) return;
+    const current = noteText.value;
+    if (start < 0 || end > current.length || start >= end) return;
+    const cutEnd = current.charAt(end) == "\n" ? end + 1 : end;
+    noteText.value = current.substring(0, start) + current.substring(cutEnd);
+  }
+
+  function onFullNoteChange(event: Any): void {
+    if (editSaving.value) return;
+    const change = event as NoteEditorChange;
+    noteText.value = change.value;
+    fullNoteCursor = change.cursor >= 0 ? change.cursor : -1;
+    insertSectionIndex = -1;
+    insertSectionCursor = -1;
+    activeEditorId.value = fullEditorId;
+  }
+
+  function onNoteSectionChange(block: NoteDisplayBlock, index: number, event: Any): void {
+    if (editSaving.value) return;
+    const change = event as NoteEditorChange;
+    const current = noteText.value;
+    let value = change.value;
+    const cursorValue = change.cursor >= 0 ? change.cursor : -1;
+    // 相邻附件之间的空段要补一个换行，保留下一条独立附件行。
+    if (block.start == block.end && block.start < current.length && current.charAt(block.end) != "\n" && value.length > 0) {
+      value += "\n";
+    }
+    // 兼容历史笔记最后一个附件后没有换行的情况。
+    if (block.start == current.length && current.length > 0 && !current.endsWith("\n") && value.length > 0) {
+      value = "\n" + value;
+    }
+    noteText.value = current.substring(0, block.start) + value + current.substring(block.end);
+    const sourceIndex = block.sourceIndex >= 0 ? block.sourceIndex : index;
+    const sourceBlocks = editorBlocks.value;
+    let cursorInSource: number = -1;
+    if (cursorValue >= 0) {
+      let baseStart = block.start;
+      if (sourceIndex >= 0 && sourceIndex < sourceBlocks.length) {
+        baseStart = sourceBlocks[sourceIndex].start;
+      }
+      cursorInSource = cursorValue + (block.start - baseStart);
+    }
+    insertSectionIndex = sourceIndex;
+    insertSectionCursor = cursorInSource;
+    activeEditorId.value = sectionEditorId(index);
+  }
+
+  const attachmentBubbleVisible = ref<boolean>(false);
+  const attachmentBubbleStyle = ref<string>("");
+  let attachmentLongPressTimer = 0;
+  let attachmentPressX = 0;
+  let attachmentPressY = 0;
+  let activeAttachmentStart = 0;
+  let activeAttachmentEnd = 0;
+  let attachmentLongPressFired = false;
+
+  function swallowAttachmentTouch(): void {}
+
+  function clearAttachmentLongPressTimer(): void {
+    if (attachmentLongPressTimer != 0) {
+      clearTimeout(attachmentLongPressTimer);
+      attachmentLongPressTimer = 0;
+    }
+  }
+
+  function closeAttachmentBubble(): void {
+    attachmentBubbleVisible.value = false;
+    attachmentBubbleStyle.value = "";
+  }
+
+  function openAttachmentBubble(x: number, y: number): void {
+    let winWidth = 375;
+    let winHeight = 667;
+    let safeTop = 0;
+    try {
+      const info = uni.getWindowInfo();
+      winWidth = info.windowWidth;
+      winHeight = info.windowHeight;
+      safeTop = info.safeAreaInsets.top;
+    } catch (_e) {
+      // 兜底默认尺寸
+    }
+    const width = 96 + 12;
+    let left = x - width / 2;
+    if (left < 8) left = 8;
+    if (left + width > winWidth - 8) left = winWidth - width - 8;
+    if (left < 8) left = 8;
+    let top = y - 76;
+    if (top < safeTop + 12) top = y + 24;
+    if (top + 60 > winHeight - 8) top = winHeight - 68;
+    if (top < safeTop + 8) top = safeTop + 8;
+    attachmentBubbleStyle.value = `left: ${Math.round(left)}px; top: ${Math.round(top)}px;`;
+    attachmentBubbleVisible.value = true;
+  }
+
+  function readAttachmentPressPoint(eventValue: Any): void {
+    const e = eventValue as UniTouchEvent;
+    if (e.touches.length > 0) {
+      attachmentPressX = e.touches[0].clientX;
+      attachmentPressY = e.touches[0].clientY;
+      return;
+    }
+    if (e.changedTouches != null && e.changedTouches.length > 0) {
+      attachmentPressX = e.changedTouches[0].clientX;
+      attachmentPressY = e.changedTouches[0].clientY;
+    }
+  }
+
+  function onAttachmentTouchStart(block: NoteDisplayBlock, eventValue: Any): void {
+    if (editSaving.value || attachmentBubbleVisible.value) return;
+    clearAttachmentLongPressTimer();
+    readAttachmentPressPoint(eventValue);
+    activeAttachmentStart = block.start;
+    activeAttachmentEnd = block.end;
+    attachmentLongPressFired = false;
+    attachmentLongPressTimer = setTimeout((): void => {
+      attachmentLongPressTimer = 0;
+      attachmentLongPressFired = true;
+      openAttachmentBubble(attachmentPressX, attachmentPressY);
+    }, 450);
+  }
+
+  function onAttachmentTouchMove(eventValue: Any): void {
+    if (attachmentLongPressTimer == 0) return;
+    const e = eventValue as UniTouchEvent;
+    let x = attachmentPressX;
+    let y = attachmentPressY;
+    if (e.touches.length > 0) {
+      x = e.touches[0].clientX;
+      y = e.touches[0].clientY;
+    } else if (e.changedTouches != null && e.changedTouches.length > 0) {
+      x = e.changedTouches[0].clientX;
+      y = e.changedTouches[0].clientY;
+    }
+    if (Math.abs(x - attachmentPressX) > 10 || Math.abs(y - attachmentPressY) > 10) {
+      clearAttachmentLongPressTimer();
+    }
+  }
+
+  function onAttachmentTouchEnd(): void {
+    clearAttachmentLongPressTimer();
+    if (attachmentLongPressFired) {
+      attachmentLongPressFired = false;
+      blockFavoriteNoteMediaTap(700);
+    }
+  }
+
+  function onAttachmentBubbleMaskTouchEnd(): void {
+    closeAttachmentBubble();
+  }
+
+  function onAttachmentBubbleDelete(): void {
+    const start = activeAttachmentStart;
+    const end = activeAttachmentEnd;
+    closeAttachmentBubble();
+    removeAttachmentRange(start, end);
+  }
+  const editorLoading = ref<boolean>(false);
+  const editorFailed = ref<boolean>(false);
+  const favoriteId = ref<string>("");
+  const addPanelVisible = ref<boolean>(false);
+  const markBold = ref<boolean>(false);
+  const markItalic = ref<boolean>(false);
+  const markStrike = ref<boolean>(false);
+  const markUnderline = ref<boolean>(false);
+  const listKind = ref<string>("");
+  const canUndo = ref<boolean>(false);
+  const canRedo = ref<boolean>(false);
+  const voiceInputVisible = ref<boolean>(false);
+  const keyboardHeight = ref<number>(0);
+  const pageLift = ref<number>(0);
+  const voiceStage = ref<string>("idle");
+  const voiceWillCancel = ref<boolean>(false);
+  const voiceDraftText = ref<string>("");
+  const voiceDraftFocus = ref<boolean>(false);
+  const voicePcmPath = ref<string>("");
+  const voicePcmDurationMs = ref<number>(0);
+  const voicePcmFileSize = ref<number>(0);
+  const voiceAudioSending = ref<boolean>(false);
+  const voiceWaveBars = ref<number[]>([] as number[]);
+  const noteRecordingActive = ref<boolean>(false);
+  const noteRecordingUploading = ref<boolean>(false);
+  const noteRecordingConfirmVisible = ref<boolean>(false);
+  const noteRecordingElapsedMs = ref<number>(0);
+  const noteRecordingCardVisible = computed((): boolean => noteRecordingActive.value || noteRecordingUploading.value);
+  const noteRecordingTimeText = computed((): string => {
+    const sec = Math.floor(noteRecordingElapsedMs.value / 1000);
+    const m = Math.floor(sec / 60);
+    const s = sec % 60;
+    const ss = s < 10 ? `0${s}` : `${s}`;
+    return `${m}:${ss}`;
+  });
+  const noteRecordingCardText = computed((): string => {
+    if (noteRecordingUploading.value) {
+      return t("Mobile.Favorite.recordingUploading");
+    }
+    return `${t("Mobile.Favorite.noteRecorderInProgress")} ${noteRecordingTimeText.value}`;
+  });
+  const noteRecordingInsertOffset = ref<number>(-1);
+
+  function makeDisplayBlock(block: FavoriteNoteBlock, sourceIndex: number, text: string, start: number, end: number): NoteDisplayBlock {
+    const item = new NoteDisplayBlock();
+    item.key = `${block.kind}-${sourceIndex}-${start}`;
+    item.kind = block.kind;
+    item.text = text;
+    item.url = block.url;
+    item.start = start;
+    item.end = end;
+    item.sourceIndex = sourceIndex;
+    return item;
+  }
+
+  /** 录音卡片渲染在光标所在行：空行占当前行，有文案则落在当前行之后。 */
+  const noteDisplayBlocks = computed((): NoteDisplayBlock[] => {
+    const blocks = editorBlocks.value;
+    const result = [] as NoteDisplayBlock[];
+    if (!noteRecordingCardVisible.value) {
+      for (let i = 0; i < blocks.length; i++) {
+        const block = blocks[i];
+        result.push(makeDisplayBlock(block, i, block.text, block.start, block.end));
+      }
+      return result;
+    }
+    const current = noteText.value;
+    let offset = noteRecordingInsertOffset.value;
+    if (offset < 0 || offset > current.length) {
+      offset = current.length;
+    }
+    let lineStart: number = 0;
+    if (offset > 0) {
+      const prevNl = current.lastIndexOf("\n", offset - 1);
+      if (prevNl >= 0) lineStart = prevNl + 1;
+    }
+    let lineEnd: number = current.length;
+    if (offset < current.length) {
+      const nextNl = current.indexOf("\n", offset);
+      lineEnd = nextNl >= 0 ? nextNl : current.length;
+    } else {
+      lineEnd = offset;
+    }
+    const lineText = current.substring(lineStart, lineEnd);
+    const hasNewlineAfter = lineEnd < current.length && current.charAt(lineEnd) == "\n";
+    const splitBeforeEnd = lineText.trim().length == 0 ? lineStart : lineEnd;
+    const splitAfterStart = lineEnd + (hasNewlineAfter ? 1 : 0);
+    let inserted = false;
+    for (let i = 0; i < blocks.length; i++) {
+      const block = blocks[i];
+      if (!inserted && block.kind == "text" && lineStart >= block.start && lineStart <= block.end) {
+        let beforeEnd = splitBeforeEnd;
+        if (beforeEnd < block.start) beforeEnd = block.start;
+        if (beforeEnd > block.end) beforeEnd = block.end;
+        let afterStart = splitAfterStart;
+        if (afterStart < beforeEnd) afterStart = beforeEnd;
+        if (afterStart > block.end) afterStart = block.end;
+        if (beforeEnd > block.start) {
+          result.push(makeDisplayBlock(block, i, current.substring(block.start, beforeEnd), block.start, beforeEnd));
+        }
+        const recording = new NoteDisplayBlock();
+        recording.key = "recording";
+        recording.kind = "recording";
+        recording.sourceIndex = i;
+        result.push(recording);
+        inserted = true;
+        if (block.end > afterStart) {
+          result.push(makeDisplayBlock(block, i, current.substring(afterStart, block.end), afterStart, block.end));
+        }
+        continue;
+      }
+      result.push(makeDisplayBlock(block, i, block.text, block.start, block.end));
+    }
+    if (!inserted) {
+      const recording = new NoteDisplayBlock();
+      recording.key = "recording";
+      recording.kind = "recording";
+      result.push(recording);
+    }
+    return result;
+  });
+
+  let historyTexts: string[] = [""] as string[];
+  let historyIndex = 0;
+  let lastEditAt = 0;
+  let expectedHistoryValue: string | null = null;
+  let noteRecordingTimer = 0;
+  const noteVideoPosters = new Map<string, string>();
+  const noteVideoPaths = new Map<string, string>();
+
+  let saveTimer = 0;
+  let saveTask: Promise<boolean> | null = null;
+  let pendingSave = false;
+  let lastSavedText = "";
+  let alive = true;
+  let lastFailToastAt = 0;
+
+  const bottomBarStyle = computed((): string => {
+    let safeBottom = 0;
+    // #ifdef APP
+    try {
+      safeBottom = uni.getWindowInfo().safeAreaInsets.bottom;
+    } catch (_e) {
+      safeBottom = 0;
+    }
+    // #endif
+    return `padding-bottom: ${8 + (keyboardHeight.value > 0 ? 0 : safeBottom)}px;`;
+  });
+
+  const notePageStyle = computed((): string => {
+    if (voiceStage.value == "editing" && pageLift.value > 0) {
+      return `transform: translateY(-${pageLift.value}px);`;
+    }
+    // #ifdef APP-HARMONY
+    // 鸿蒙：页面根不缩高（见 applyKeyboardHeight 注释），避免 scroll-view 收缩把
+    // 聚焦的 editor（ArkWeb）裁成不可见后自动暂停、丢焦、收键盘形成抖动循环。
+    return "";
+    // #endif
+    // #ifndef APP-HARMONY
+    return `padding-bottom: ${pageLift.value}px;`;
+    // #endif
+  });
+
+  /** 鸿蒙键盘弹起时给 scroll-view 内容尾部垫高，让聚焦段落能滚到键盘上方。 */
+  const scrollTailStyle = computed((): string => {
+    let tail = 0;
+    // #ifdef APP-HARMONY
+    tail = pageLift.value;
+    // #endif
+    if (tail <= 0) return "";
+    return `height: ${tail}px;`;
+  });
+
+  /** 底部工具栏让位：鸿蒙改用 transform 上移，保持 scroll-view 高度不变。 */
+  const noteFontbarStyle = computed((): string => {
+    const base = bottomBarStyle.value;
+    // #ifdef APP-HARMONY
+    // 让位高度在键盘动画开始时一次性到达，工具栏若瞬移会跑到键盘前面露出缝隙；
+    // 用与聊天页一致的 250ms 过渡跟随键盘升降，收起方向也要有 transform 才能补间。
+    const lift = pageLift.value > 0 ? pageLift.value : 0;
+    return `${base} transform: translateY(-${lift}px); transition-property: transform; transition-duration: 250ms; transition-timing-function: cubic-bezier(0.2, 0.9, 0.2, 1);`;
+    // #endif
+    // #ifndef APP-HARMONY
+    return base;
+    // #endif
+  });
+
+  const voiceMaskHint = computed((): string => {
+    if (voiceWillCancel.value == true) {
+      return t("Mobile.CreateHub.releaseToCancel");
+    }
+    return t("Mobile.Voice.releaseToTranscribe");
+  });
+
+  const voiceMaskView = computed((): ChatVoiceMaskModel => {
+    const heights = [] as number[];
+    for (let i = 0; i < voiceWaveBars.value.length; i++) {
+      heights.push(voiceWaveBars.value[i]);
+    }
+    const draft = voiceDraftText.value;
+    return new ChatVoiceMaskModel(
+      voiceStage.value,
+      voiceWillCancel.value == true,
+      voiceMaskHint.value,
+      heights,
+      draft,
+      voiceDraftFocus.value == true,
+      voicePcmPath.value.length > 0,
+      draft.trim().length > 0 && voiceAudioSending.value != true,
+    );
+  });
+
+  function readText(obj: UTSJSONObject, key: string): string {
+    const value = obj[key];
+    return value != null ? `${value}`.trim() : "";
+  }
+
+  function extractFavoriteId(dataVal: any | null): string {
+    if (dataVal == null) {
+      return "";
+    }
+    let obj: UTSJSONObject | null = null;
+    if (typeof dataVal == "string") {
+      const text = `${dataVal}`.trim();
+      if (text.length > 0 && text.charAt(0) == "{") {
+        try {
+          obj = JSON.parse(text) as UTSJSONObject | null;
+        } catch (_e) {
+          obj = null;
+        }
+      }
+    } else {
+      obj = dataVal as UTSJSONObject;
+    }
+    if (obj == null) {
+      return "";
+    }
+    return readText(obj, "id");
+  }
+
+  function toastSaveFailed(): void {
+    const now = Date.now();
+    if (now - lastFailToastAt < 3000) {
+      return;
+    }
+    lastFailToastAt = now;
+    uni.showToast({ title: t("Mobile.Favorite.noteSaveFailed"), icon: "none" });
+  }
+
+  /** 相册选择器未产出首帧时（鸿蒙自取帧失败）用本地视频文件补取一帧，保证列表有封面。 */
+  function extractVideoCoverFromFile(videoPath: string): Promise<string> {
+    // #ifdef APP
+    return new Promise<string>((resolve) => {
+      if (videoPath.length == 0) {
+        resolve("");
+        return;
+      }
+      let settled = false;
+      let timer = 0;
+      const finish = (path: string): void => {
+        if (settled) return;
+        settled = true;
+        if (timer != 0) {
+          clearTimeout(timer);
+          timer = 0;
+        }
+        resolve(path);
+      };
+      timer = setTimeout((): void => {
+        timer = 0;
+        finish("");
+      }, 8000) as number;
+      try {
+        buildVideoCover(videoPath, (path: string, _seconds: number): void => {
+          finish(path);
+        }, false);
+      } catch (_e) {
+        finish("");
+      }
+    });
+    // #endif
+    // #ifndef APP
+    return Promise.resolve("");
+    // #endif
+  }
+
+  /** 落盘封面的稳定副本；原生拷贝异常挂起时按原首帧路径返回，不阻塞退出保存。 */
+  function persistCoverWithTimeout(id: string, poster: string): Promise<string> {
+    return new Promise<string>((resolve) => {
+      let settled = false;
+      let timer = 0;
+      const finish = (path: string): void => {
+        if (settled) return;
+        settled = true;
+        if (timer != 0) {
+          clearTimeout(timer);
+          timer = 0;
+        }
+        resolve(path);
+      };
+      timer = setTimeout((): void => {
+        timer = 0;
+        finish("");
+      }, 3000) as number;
+      try {
+        persistFavoriteVideoCover(id, poster).then((path: string): void => {
+          finish(path);
+        }).catch((_e: any | null): void => {
+          finish("");
+        });
+      } catch (_e) {
+        finish("");
+      }
+    });
+  }
+
+  async function syncNoteCoverMeta(id: string, savedText: string): Promise<void> {
+    if (id.length == 0) {
+      return;
+    }
+    const existing = getFavoriteSourceMeta(id);
+    const media = extractFavoriteNoteFirstMedia(savedText);
+    const hasAudio = favoriteNoteHasAudio(savedText);
+    let cover = "";
+    let pendingPoster = "";
+    let isVideo = false;
+    let sourceUrl = "";
+    if (media.url.length > 0) {
+      sourceUrl = media.url;
+      if (media.kind == "video") {
+        isVideo = true;
+        let poster = noteVideoPosters.get(media.url) ?? "";
+        if (poster.length == 0) {
+          const videoPath = noteVideoPaths.get(media.url) ?? "";
+          if (videoPath.length > 0) {
+            poster = await extractVideoCoverFromFile(videoPath);
+            if (poster.length > 0) noteVideoPosters.set(media.url, poster);
+          }
+        }
+        if (poster.length > 0) {
+          // 先写入可直接展示的首帧路径，再异步落稳定副本并回写，避免列表先于副本完成时丢封面。
+          pendingPoster = poster;
+          cover = poster;
+        } else if (existing != null && existing.noteCoverSourceUrl == media.url) {
+          cover = existing.noteCoverUrl;
+        }
+      } else {
+        cover = media.url;
+      }
+    }
+    const meta = existing != null ? existing : new FavoriteSourceMeta();
+    if (meta.noteCoverUrl != cover || meta.noteCoverSourceUrl != sourceUrl ||
+      meta.noteCoverIsVideo != isVideo || meta.noteHasAudio != hasAudio) {
+      meta.noteCoverUrl = cover;
+      meta.noteCoverSourceUrl = sourceUrl;
+      meta.noteCoverIsVideo = isVideo;
+      meta.noteHasAudio = hasAudio;
+      rememberFavoriteSource(id, meta);
+    }
+    if (pendingPoster.length > 0) {
+      const stableCover = await persistCoverWithTimeout(id, pendingPoster);
+      if (stableCover.length > 0 && stableCover != cover) {
+        meta.noteCoverUrl = stableCover;
+        rememberFavoriteSource(id, meta);
+      }
+    }
+  }
+
+  async function loadForEdit(): Promise<void> {
+    editorLoading.value = true;
+    editorFailed.value = false;
+    try {
+      const res = await apiFavoriteDetail(favoriteId.value);
+      if (!alive) return;
+      const data = apiResData<any>(res);
+      const text = extractFavoriteEditableText(data);
+      const type = data != null ? readText(data as UTSJSONObject, "itemType") : "";
+      if (apiResCode(res) != SUCCESS_CODE || data == null || (type != "text" && type != "markdown")) {
+        editorFailed.value = true;
+        return;
+      }
+      summaryAttachments.value = favoriteNoteSummaryAttachments(readText(data as UTSJSONObject, "summary"), text ?? "");
+      if (text == null) {
+        editorFailed.value = true;
+        return;
+      }
+      lastSavedText = text;
+      historyTexts = [text] as string[];
+      expectedHistoryValue = text;
+      noteText.value = text;
+    } catch (_error) {
+      editorFailed.value = true;
+    } finally {
+      editorLoading.value = false;
+    }
+  }
+
+  function retryEditLoad(): void {
+    if (editorFailed.value && !editorLoading.value) loadForEdit();
+  }
+
+  async function saveCurrentNote(): Promise<boolean> {
+    if (editorLoading.value || editorFailed.value || noteText.value.trim().length == 0) return true;
+    let payloadText = noteText.value;
+    if (!isRichEditorEnabled()) {
+      // 小程序端无富文本 editor：沿用旧口径，保存时按激活样式逐行包装 Markdown
+      payloadText = applyNoteMarks(
+        noteText.value,
+        markBold.value,
+        markItalic.value,
+        markStrike.value,
+        markUnderline.value,
+      );
+    }
+    if (payloadText == lastSavedText) return true;
+    if (payloadText.length > 100000) {
+      uni.showToast({ title: t("Mobile.Favorite.invalidBody"), icon: "none" });
+      return false;
+    }
+    try {
+      if (favoriteId.value.length == 0) {
+        const res = await apiFavoriteAddNote(payloadText);
+        const id = apiResCode(res) == SUCCESS_CODE ? extractFavoriteId(apiResData<any>(res)) : "";
+        if (id.length == 0) {
+          toastSaveFailed();
+          return false;
+        }
+        favoriteId.value = id;
+        const meta = new FavoriteSourceMeta();
+        meta.sourceType = "direct";
+        rememberFavoriteSource(id, meta);
+      } else {
+        const res = await apiFavoriteUpdateNote(favoriteId.value, payloadText);
+        if (apiResCode(res) != SUCCESS_CODE || apiResData<any>(res) === false) {
+          toastSaveFailed();
+          return false;
+        }
+      }
+    } catch (_error) {
+      toastSaveFailed();
+      return false;
+    }
+    lastSavedText = payloadText;
+    try {
+      await syncNoteCoverMeta(favoriteId.value, payloadText);
+    } catch (_error) {
+      // 封面缓存失败时，列表仍可使用正文中的首个媒体引用。
+    }
+    return true;
+  }
+
+  async function savePendingChanges(): Promise<boolean> {
+    let saved = false;
+    do {
+      pendingSave = false;
+      saved = await saveCurrentNote();
+    } while (pendingSave);
+    return saved;
+  }
+
+  async function saveNoteNow(): Promise<boolean> {
+    const active = saveTask;
+    if (active != null) {
+      pendingSave = true;
+      return await active;
+    }
+    const task = savePendingChanges();
+    saveTask = task;
+    try {
+      return await task;
+    } finally {
+      saveTask = null;
+    }
+  }
+
+  function scheduleSave(): void {
+    if (editorLoading.value || editorFailed.value) return;
+    if (saveTimer != 0) clearTimeout(saveTimer);
+    saveTimer = setTimeout((): void => {
+      saveTimer = 0;
+      saveNoteNow();
+    }, 900);
+  }
+
+  function flushPendingSave(): Promise<boolean> {
+    if (saveTimer != 0) {
+      clearTimeout(saveTimer);
+      saveTimer = 0;
+    }
+    return saveNoteNow();
+  }
+
+  const noteScrollTop = ref<number>(0);
+  const noteScrollAnchor = ref<string>("");
+  let noteScrollCurrent = 0;
+  let focusedSectionIndex = -1;
+  let keyboardListenerId = 0;
+  let focusEnsureTimer = 0;
+  let keyboardEnsureTimer = 0;
+  let blurResetTimer = 0;
+  let androidImePollTimer = 0;
+  let editorFocused = false;
+  let baseWindowHeight = 0;
+
+  function readWindowHeightPx(): number {
+    try {
+      const h = uni.getWindowInfo().windowHeight;
+      return h > 0 ? h : 0;
+    } catch (_e) {
+      return 0;
+    }
+  }
+
+  function updateBaseWindowHeight(): void {
+    const h = readWindowHeightPx();
+    if (h > 0) {
+      baseWindowHeight = h;
+    }
+  }
+
+  // #ifdef APP-ANDROID
+  function readAndroidImeHeight(): number {
+    try {
+      const activity = UTSAndroid.getUniActivity();
+      if (activity == null) return 0;
+      const win = activity.getWindow();
+      if (win == null) return 0;
+      const decor = win.getDecorView();
+      if (decor == null) return 0;
+      const insets = decor.getRootWindowInsets();
+      if (insets == null) return 0;
+      const ime = insets.getInsets(8);
+      if (ime == null || ime.bottom <= 0) return 0;
+      const height = UTSAndroid.devicePX2px(ime.bottom);
+      return height > 0 ? height : 0;
+    } catch (_error) {
+      return 0;
+    }
+  }
+  // #endif
+
+  /**
+   * 键盘高度落地：部分华为机不派发 onKeyboardHeightChange，由 WindowInsets 轮询补齐。
+   * 页面标注 softinputMode=adjustResize，但部分机型窗口并未真正收缩，此时按差额给页面垫底，
+   * 把格式栏与 scroll-view 视口顶到键盘上方；系统已收缩的机型不重复垫高。
+   * 鸿蒙例外：不给页面根垫底（不让 scroll-view 变矮），改为底栏 transform 上移 +
+   * 滚动内容尾部留白。多段笔记里聚焦的空编辑区常贴在底部，scroll-view 一旦收缩会被裁成
+   * 0 可见面积，ArkWeb 自动暂停 editor → 丢焦收键盘 → 让位回退 → 恢复可见重新聚焦，
+   * 表现为键盘持续抖动加载不出来。
+   */
+  function applyKeyboardHeight(height: number): void {
+    const next = height > 0 ? height : 0;
+    keyboardHeight.value = next;
+    if (next <= 0) {
+      pageLift.value = 0;
+      updateBaseWindowHeight();
+      return;
+    }
+    const currentWindow = readWindowHeightPx();
+    let lift = next;
+    if (baseWindowHeight > 0 && currentWindow > 0 && currentWindow < baseWindowHeight) {
+      const shrunk = baseWindowHeight - currentWindow;
+      lift = Math.max(0, next - shrunk);
+    }
+    if (pageLift.value != lift) {
+      pageLift.value = lift;
+    }
+  }
+
+  function onNoteScroll(event: UniScrollEvent): void {
+    noteScrollCurrent = event.detail.scrollTop;
+  }
+
+  /** 键盘弹起后滚动到聚焦段落，保证输入区不被键盘遮挡。 */
+  function ensureFocusedSectionVisible(): void {
+    const index = focusedSectionIndex;
+    if (index < 0 || pageInstance == null || pageInstance.proxy == null) {
+      return;
+    }
+    uni.createSelectorQuery()
+      .in(pageInstance.proxy)
+      .select("#favorite-note-scroll")
+      .boundingClientRect()
+      .select("#note-section-" + index)
+      .boundingClientRect()
+      .exec((results: Array<any>) => {
+        if (focusedSectionIndex != index) return;
+        const view = results.length > 0 ? results[0] as NodeInfo | null : null;
+        const block = results.length > 1 ? results[1] as NodeInfo | null : null;
+        if (view == null || block == null || view.top == null || view.height == null || block.top == null || block.height == null) {
+          return;
+        }
+        const viewTop = parseFloat(`${view.top}`);
+        let viewBottom = viewTop + parseFloat(`${view.height}`);
+        // #ifdef APP-HARMONY
+        // 鸿蒙下 scroll-view 高度不变，底栏被 transform 顶上去让出键盘区域，按键盘让位扣除。
+        viewBottom -= pageLift.value;
+        // #endif
+        const blockTop = parseFloat(`${block.top}`);
+        const blockBottom = blockTop + parseFloat(`${block.height}`);
+        const margin = 16;
+        let delta = 0;
+        if (blockBottom > viewBottom - margin) {
+          delta = blockBottom - (viewBottom - margin);
+        } else if (blockTop < viewTop + margin) {
+          delta = blockTop - (viewTop + margin);
+        }
+        if (delta == 0) return;
+        const next = Math.max(0, noteScrollCurrent + delta);
+        if (next != noteScrollTop.value) {
+          noteScrollTop.value = next;
+        }
+      });
+  }
+
+  function scheduleKeyboardEnsure(delay: number): void {
+    if (focusEnsureTimer != 0) {
+      clearTimeout(focusEnsureTimer);
+      focusEnsureTimer = 0;
+    }
+    focusEnsureTimer = setTimeout((): void => {
+      focusEnsureTimer = 0;
+      ensureFocusedSectionVisible();
+    }, delay);
+  }
+
+  function stopAndroidImePolling(): void {
+    if (androidImePollTimer != 0) {
+      clearTimeout(androidImePollTimer);
+      androidImePollTimer = 0;
+    }
+  }
+
+  function clearKeyboardEnsureTimers(): void {
+    if (focusEnsureTimer != 0) {
+      clearTimeout(focusEnsureTimer);
+      focusEnsureTimer = 0;
+    }
+    if (keyboardEnsureTimer != 0) {
+      clearTimeout(keyboardEnsureTimer);
+      keyboardEnsureTimer = 0;
+    }
+    if (blurResetTimer != 0) {
+      clearTimeout(blurResetTimer);
+      blurResetTimer = 0;
+    }
+  }
+
+  // #ifdef APP-ANDROID
+  function pollAndroidImeHeight(): void {
+    androidImePollTimer = 0;
+    const height = readAndroidImeHeight();
+    const before = keyboardHeight.value;
+    applyKeyboardHeight(height);
+    if (height > 0) {
+      scheduleKeyboardEnsure(180);
+    } else if (before > 0) {
+      scheduleKeyboardEnsure(120);
+    }
+    if (editorFocused) {
+      const nextDelay = keyboardHeight.value > 0 ? 250 : 100;
+      androidImePollTimer = setTimeout((): void => {
+        pollAndroidImeHeight();
+      }, nextDelay);
+    }
+  }
+
+  function startAndroidImePolling(): void {
+    stopAndroidImePolling();
+    if (keyboardHeight.value > 0 && readAndroidImeHeight() <= 0) {
+      applyKeyboardHeight(0);
+    }
+    androidImePollTimer = setTimeout((): void => {
+      pollAndroidImeHeight();
+    }, 60);
+  }
+  // #endif
+
+  function onKeyboardHeightChangeForNote(res: any): void {
+    let height = 0;
+    try {
+      const obj = res as UTSJSONObject;
+      const raw = obj["height"];
+      if (raw != null) {
+        const parsed = parseFloat(`${raw}`);
+        if (!isNaN(parsed)) height = parsed;
+      }
+    } catch (_e) {
+      height = 0;
+    }
+    applyKeyboardHeight(height);
+    if (keyboardEnsureTimer != 0) {
+      clearTimeout(keyboardEnsureTimer);
+      keyboardEnsureTimer = 0;
+    }
+    if (height <= 0) return;
+    // 等页面垫底和布局稳定后再测量视口
+    keyboardEnsureTimer = setTimeout((): void => {
+      keyboardEnsureTimer = 0;
+      ensureFocusedSectionVisible();
+    }, 200);
+  }
+
+  function cancelBlurReset(): void {
+    if (blurResetTimer != 0) {
+      clearTimeout(blurResetTimer);
+      blurResetTimer = 0;
+    }
+  }
+
+  function onSectionFocus(index: number): void {
+    cancelBlurReset();
+    focusedSectionIndex = index;
+    activeEditorId.value = sectionEditorId(index);
+    const displayBlocks = noteDisplayBlocks.value;
+    if (index >= 0 && index < displayBlocks.length && displayBlocks[index].kind == "text") {
+      insertSectionIndex = displayBlocks[index].sourceIndex;
+    } else {
+      insertSectionIndex = -1;
+    }
+    insertSectionCursor = -1;
+    editorFocused = true;
+    addPanelVisible.value = false;
+    scheduleKeyboardEnsure(420);
+    // #ifdef APP-ANDROID
+    startAndroidImePolling();
+    // #endif
+  }
+
+  function onEditorFocus(): void {
+    cancelBlurReset();
+    activeEditorId.value = fullEditorId;
+    insertSectionIndex = -1;
+    insertSectionCursor = -1;
+    fullNoteCursor = -1;
+    editorFocused = true;
+    addPanelVisible.value = false;
+    // #ifdef APP-ANDROID
+    startAndroidImePolling();
+    // #endif
+  }
+
+  function onEditorBlur(): void {
+    editorFocused = false;
+    focusedSectionIndex = -1;
+    stopAndroidImePolling();
+    clearKeyboardEnsureTimers();
+    // 切换段落时焦点会先 blur 再 focus，稍作延迟避免页面垫底闪一下
+    blurResetTimer = setTimeout((): void => {
+      blurResetTimer = 0;
+      if (!editorFocused) {
+        applyKeyboardHeight(0);
+      }
+    }, 120);
+    // 失焦时立即落盘，避免离页丢稿
+    if (saveTimer != 0) {
+      flushPendingSave();
+    }
+  }
+
+  function updateHistoryButtons(): void {
+    canUndo.value = historyIndex > 0;
+    canRedo.value = historyIndex < historyTexts.length - 1;
+  }
+
+  function recordHistory(value: string): void {
+    const now = Date.now();
+    if (lastEditAt > 0 && now - lastEditAt < 700 && historyIndex == historyTexts.length - 1) {
+      historyTexts[historyIndex] = value;
+    } else {
+      const next = [] as string[];
+      for (let i = 0; i <= historyIndex && i < historyTexts.length; i++) {
+        next.push(historyTexts[i]);
+      }
+      next.push(value);
+      historyTexts = next;
+      historyIndex = next.length - 1;
+    }
+    lastEditAt = now;
+    updateHistoryButtons();
+  }
+
+  function applyHistoryText(value: string): void {
+    expectedHistoryValue = value;
+    noteText.value = value;
+    lastEditAt = 0;
+    updateHistoryButtons();
+    scheduleSave();
+  }
+
+  function undoNote(): void {
+    if (historyIndex <= 0) {
+      return;
+    }
+    historyIndex--;
+    applyHistoryText(historyTexts[historyIndex]);
+  }
+
+  function redoNote(): void {
+    if (historyIndex >= historyTexts.length - 1) {
+      return;
+    }
+    historyIndex++;
+    applyHistoryText(historyTexts[historyIndex]);
+  }
+
+  /** 当前行空则插入当前行，当前行有文案则插入下一行。 */
+  /** 当前行空则插入当前行，当前行有文案则插入下一行。 */
+  function insertNoteTextAtCurrentLine(current: string, lineStart: number, lineEnd: number, text: string): string {
+    const lineText = current.substring(lineStart, lineEnd);
+    const hasNewlineAfter = lineEnd < current.length && current.charAt(lineEnd) == "\n";
+    if (lineText.trim().length == 0) {
+      return current.substring(0, lineStart) + text + (hasNewlineAfter ? current.substring(lineEnd) : "\n");
+    }
+    return current.substring(0, lineEnd) + "\n" + text + (hasNewlineAfter ? "" : "\n") + current.substring(lineEnd);
+  }
+
+  function resolveInsertOffset(current: string): number {
+    const blocks = editorBlocks.value;
+    const sectionIndex = insertSectionIndex;
+    let offset: number = current.length;
+    if (sectionIndex >= 0 && sectionIndex < blocks.length && blocks[sectionIndex].kind == "text") {
+      const target = blocks[sectionIndex];
+      if (target.text.length == 0) {
+        offset = target.start;
+      } else {
+        let blockCursor: number = insertSectionCursor;
+        if (blockCursor < 0 || blockCursor > target.text.length) {
+          blockCursor = target.text.length;
+        }
+        offset = target.start + blockCursor;
+      }
+    } else if (fullNoteCursor >= 0 && fullNoteCursor <= current.length) {
+      offset = fullNoteCursor;
+    }
+    if (offset < 0) offset = 0;
+    if (offset > current.length) offset = current.length;
+    return offset;
+  }
+
+  function appendTextBlock(block: string, forcedOffset: number = -1): void {
+    const text = block.trim();
+    if (text.length == 0) {
+      return;
+    }
+    const current = noteText.value;
+    let offset = forcedOffset >= 0 && forcedOffset <= current.length ? forcedOffset : resolveInsertOffset(current);
+    let lineStart: number = 0;
+    if (offset > 0) {
+      const prevNl = current.lastIndexOf("\n", offset - 1);
+      if (prevNl >= 0) lineStart = prevNl + 1;
+    }
+    let lineEnd: number = current.length;
+    if (offset < current.length) {
+      const nextNl = current.indexOf("\n", offset);
+      lineEnd = nextNl >= 0 ? nextNl : current.length;
+    } else {
+      lineEnd = offset;
+    }
+    const next = insertNoteTextAtCurrentLine(current, lineStart, lineEnd, text);
+    insertSectionIndex = -1;
+    insertSectionCursor = -1;
+    fullNoteCursor = -1;
+    lastEditAt = 0;
+    noteText.value = next;
+  }
+
+  function applyRichFormat(kind: string, value: boolean): void {
+    formatTarget.value = activeEditorId.value;
+    formatName.value = kind;
+    formatValue.value = value;
+    formatTick.value = formatTick.value + 1;
+  }
+
+  function handleMarkToggle(kind: string): void {
+    let next = false;
+    if (kind == "bold") {
+      next = !markBold.value;
+      markBold.value = next;
+    } else if (kind == "italic") {
+      next = !markItalic.value;
+      markItalic.value = next;
+    } else if (kind == "strike") {
+      next = !markStrike.value;
+      markStrike.value = next;
+    } else {
+      next = !markUnderline.value;
+      markUnderline.value = next;
+    }
+    if (isRichEditorEnabled()) {
+      // 富文本编辑区：直接把样式作用到当前选区/光标后续输入，不再改保存文案
+      applyRichFormat(kind, next);
+      return;
+    }
+    scheduleSave();
+  }
+
+  function onFullEditorMarks(event: Any): void {
+    if (activeEditorId.value != fullEditorId) return;
+    const marks = event as NoteEditorMarks;
+    markBold.value = marks.bold;
+    markItalic.value = marks.italic;
+    markStrike.value = marks.strike;
+    markUnderline.value = marks.underline;
+  }
+
+  function onSectionEditorMarks(index: number, event: Any): void {
+    if (activeEditorId.value != sectionEditorId(index)) return;
+    const marks = event as NoteEditorMarks;
+    markBold.value = marks.bold;
+    markItalic.value = marks.italic;
+    markStrike.value = marks.strike;
+    markUnderline.value = marks.underline;
+  }
+
+  function handleListTap(kind: string): void {
+    lastEditAt = 0;
+    noteText.value = toggleNoteListPrefix(noteText.value, kind);
+    listKind.value = noteListKindOf(noteText.value);
+  }
+
+  function toggleAddPanel(): void {
+    addPanelVisible.value = !addPanelVisible.value;
+    if (addPanelVisible.value) uni.hideKeyboard({ complete: () => {} });
+  }
+
+  function attachmentUploadNameOf(path: string, isVideo: boolean): string {
+    const segments = path.split("/");
+    let name = segments.length > 0 ? segments[segments.length - 1] : "";
+    if (name.length == 0) {
+      name = isVideo ? "video" : "image";
+    }
+    if (name.indexOf(".") < 0) {
+      name = `${name}${isVideo ? ".mp4" : ".jpg"}`;
+    }
+    return name;
+  }
+
+  function attachmentUrlOf(fileKey: string, fileUrl: string): string {
+    if (fileKey.length > 0) {
+      return fileKey.indexOf("/") == 0 || fileKey.indexOf("http://") == 0 || fileKey.indexOf("https://") == 0
+        ? fileKey
+        : `/api/f/${fileKey}`;
+    }
+    return fileUrl;
+  }
+
+  async function uploadPickedMedia(paths: string[], isVideos: boolean[], posters: string[]): Promise<void> {
+    if (paths.length == 0) {
+      return;
+    }
+    uni.showLoading({ title: "" });
+    try {
+      for (let i = 0; i < paths.length; i++) {
+        const isVideo = isVideos[i] == true;
+        const displayName = attachmentUploadNameOf(paths[i], isVideo);
+        const result = await uploadSingleFile(paths[i], generateFileUid(), null, displayName);
+        if (!result.success || result.file == null) {
+          let reason = t("Mobile.FileUploader.uploadFailed");
+          if (result.error != null) {
+            const errText = `${result.error}`;
+            if (errText.length > 0) reason = errText;
+          }
+          uni.showToast({ title: reason, icon: "none" });
+          continue;
+        }
+        const file = result.file!!;
+        let fileKey = "";
+        if (file.key != null) {
+          fileKey = `${file.key}`;
+        }
+        const url = attachmentUrlOf(fileKey, file.url);
+        if (url.length == 0) {
+          uni.showToast({ title: t("Mobile.FileUploader.uploadFailed"), icon: "none" });
+          continue;
+        }
+        if (isVideo) {
+          const poster = posters.length > i ? posters[i] : "";
+          if (poster.length > 0) {
+            noteVideoPosters.set(url, poster);
+          }
+          noteVideoPaths.set(url, paths[i]);
+          appendTextBlock(`![video](${url})`);
+        } else {
+          appendTextBlock(`![image](${url})`);
+        }
+      }
+    } catch (_e) {
+      uni.showToast({ title: t("Mobile.FileUploader.uploadFailed"), icon: "none" });
+    } finally {
+      uni.hideLoading();
+    }
+  }
+
+  function pickCameraImage(): void {
+    ensureCameraPermission().then((result: MediaPermissionResult): void => {
+      if (result.granted != true) {
+        if (result.deniedForever == true) {
+          guideCameraPermissionSettings();
+        }
+        return;
+      }
+      uni.chooseImage({
+        sourceType: ["camera"],
+        sizeType: ["compressed"],
+        count: 1,
+        success: (res) => {
+          const tempFiles = res.tempFiles;
+          const paths = res.tempFilePaths;
+          let path = "";
+          if (paths != null && paths.length > 0) {
+            const p = paths[0];
+            if (p != null && `${p}`.length > 0) {
+              path = `${p}`;
+            }
+          }
+          if (path.length == 0 && tempFiles != null && tempFiles.length > 0) {
+            const f = tempFiles[0];
+            if (f != null && f.path != null && `${f.path}`.length > 0) {
+              path = `${f.path}`;
+            }
+          }
+          if (path.length > 0) {
+            uploadPickedMedia([path] as string[], [false] as boolean[], [""] as string[]);
+          }
+        },
+        fail: (_err) => {},
+      });
+    });
+  }
+
+  function pickAlbumMedia(): void {
+    ensureAlbumMediaPermission("mix").then((result: MediaPermissionResult): void => {
+      if (result.granted != true) {
+        if (result.deniedForever == true) {
+          guideMixAlbumPermissionSettings();
+        }
+        return;
+      }
+      // #ifdef APP-HARMONY
+      pickHarmonyAlbumMedia(
+        9,
+        (paths: string[], isVideos: boolean[], posters: string[]): void => {
+          uploadPickedMedia(paths, isVideos, posters);
+        },
+        (_code: string, _message: string): void => {},
+      );
+      return;
+      // #endif
+      // #ifdef APP-ANDROID || APP-IOS || MP-WEIXIN
+      uni.chooseMedia({
+        sourceType: ["album"],
+        mediaType: ["image", "video"],
+        count: 9,
+        success: (res) => {
+          const files = res.tempFiles;
+          if (files == null || files.length == 0) {
+            return;
+          }
+          const paths = [] as string[];
+          const isVideos = [] as boolean[];
+          const posters = [] as string[];
+          for (let i = 0; i < files.length; i++) {
+            const f = files[i];
+            if (f == null || f.tempFilePath == null || `${f.tempFilePath}`.length == 0) {
+              continue;
+            }
+            paths.push(`${f.tempFilePath}`);
+            isVideos.push(f.fileType == "video");
+            posters.push(f.thumbTempFilePath != null ? `${f.thumbTempFilePath}` : "");
+          }
+          uploadPickedMedia(paths, isVideos, posters);
+        },
+        fail: (err) => {
+          const message = err.errMsg != null ? err.errMsg : "";
+          if (err.errCode == 1101005 || isPermissionDeniedError(message)) {
+            guideMixAlbumPermissionSettings();
+          }
+        },
+      });
+      return;
+      // #endif
+      // #ifdef H5 || WEB
+      uni.chooseFile({
+        type: "file",
+        count: 9,
+        success: (res) => {
+          const tempFiles = res.tempFiles;
+          if (tempFiles == null || tempFiles.length == 0) {
+            return;
+          }
+          const paths = [] as string[];
+          const isVideos = [] as boolean[];
+          const posters = [] as string[];
+          for (let i = 0; i < tempFiles.length; i++) {
+            const f = tempFiles[i];
+            if (f == null || f.path == null || `${f.path}`.length == 0) {
+              continue;
+            }
+            const path = `${f.path}`;
+            const name = f.name != null && `${f.name}`.length > 0
+              ? `${f.name}`
+              : (path.split("/").pop() ?? "");
+            const labelKey = favoriteMediaLabelKey(name);
+            if (labelKey != "Mobile.Favorite.typeImage" && labelKey != "Mobile.Favorite.typeVideo") {
+              continue;
+            }
+            paths.push(path);
+            isVideos.push(labelKey == "Mobile.Favorite.typeVideo");
+            posters.push("");
+          }
+          uploadPickedMedia(paths, isVideos, posters);
+        },
+        fail: (_err) => {},
+      });
+      // #endif
+    });
+  }
+
+  async function appendSelectedFavorites(rows: FavoriteRow[]): Promise<void> {
+    if (rows.length == 0) {
+      return;
+    }
+    uni.showLoading({ title: "" });
+    const parts = [] as string[];
+    try {
+      for (let i = 0; i < rows.length; i++) {
+        const row = rows[i];
+        let detail: any | null = null;
+        if (row.id.length > 0) {
+          try {
+            const res = await apiFavoriteDetail(row.id);
+            if (apiResCode(res) == SUCCESS_CODE) {
+              detail = apiResData<any>(res);
+            }
+          } catch (_e) {
+            detail = null;
+          }
+        }
+        const line = favoriteRowNoteContent(row, detail).trim();
+        if (line.length > 0) {
+          parts.push(line);
+        }
+        const fileUrl = favoriteRowFileAttachmentUrl(row, detail);
+        if (fileUrl.length > 0) {
+          const size = favoriteRowFileSize(row, detail);
+          if (size > 0) {
+            rememberFavoriteNoteFileSize(fileUrl, size);
+          }
+        }
+      }
+    } finally {
+      uni.hideLoading();
+    }
+    if (parts.length > 0) {
+      appendTextBlock(parts.join("\n"));
+    }
+  }
+
+  function openFavoritePicker(): void {
+    setFavoritePickerHandler((rows: FavoriteRow[]): void => {
+      appendSelectedFavorites(rows);
+    });
+    uni.navigateTo({ url: "/pages/favorite/favorite?mode=select" });
+  }
+
+  async function uploadPickedFiles(paths: string[], names: string[], localSizes: number[]): Promise<void> {
+    if (paths.length == 0) {
+      return;
+    }
+    uni.showLoading({ title: "" });
+    try {
+      for (let i = 0; i < paths.length; i++) {
+        const name = names[i].length > 0 ? names[i] : "file";
+        const localSize = i < localSizes.length ? localSizes[i] : 0;
+        const result = await uploadSingleFile(paths[i], generateFileUid(), null, name);
+        if (!result.success || result.file == null) {
+          let reason = t("Mobile.FileUploader.uploadFailed");
+          if (result.error != null) {
+            const errText = `${result.error}`;
+            if (errText.length > 0) reason = errText;
+          }
+          uni.showToast({ title: reason, icon: "none" });
+          continue;
+        }
+        const file = result.file!!;
+        let fileKey = "";
+        if (file.key != null) {
+          fileKey = `${file.key}`;
+        }
+        const url = fileKey.length > 0 ? `/api/f/${fileKey}` : file.url;
+        // 选文件时 chooseFile 已带本地大小，优先用它，不依赖上传响应
+        const sizeBytes = localSize > 0 ? localSize : file.size;
+        if (url.length > 0) {
+          if (sizeBytes > 0) {
+            rememberFavoriteNoteFileSize(url, sizeBytes);
+          }
+          appendTextBlock(`[${name}](${url})`);
+        }
+      }
+    } catch (_e) {
+      uni.showToast({ title: t("Mobile.FileUploader.uploadFailed"), icon: "none" });
+    } finally {
+      uni.hideLoading();
+    }
+  }
+
+  function pickFiles(): void {
+    // #ifdef H5 || WEB || APP-ANDROID || APP-HARMONY || APP-IOS
+    uni.chooseFile({
+      type: "file",
+      count: 5,
+      success: (res) => {
+        const tempFiles = res.tempFiles;
+        if (tempFiles == null) {
+          return;
+        }
+        const paths = [] as string[];
+        const names = [] as string[];
+        const sizes = [] as number[];
+        for (let i = 0; i < tempFiles.length; i++) {
+          const f = tempFiles[i];
+          if (f == null || f.path == null || `${f.path}`.length == 0) {
+            continue;
+          }
+          const path = `${f.path}`;
+          let resolvedName = "";
+          if (f.name != null && `${f.name}`.length > 0) {
+            resolvedName = `${f.name}`;
+          } else {
+            const parts = path.split("/");
+            resolvedName = parts.length > 0 ? parts[parts.length - 1] : "file";
+          }
+          if (!enforceUploadSizeLimit(resolvedName, f.size)) {
+            continue;
+          }
+          paths.push(path);
+          names.push(resolvedName);
+          sizes.push(f.size);
+        }
+        uploadPickedFiles(paths, names, sizes);
+      },
+      fail: (_err) => {},
+    });
+    // #endif
+    // #ifndef H5 || WEB || APP-ANDROID || APP-HARMONY || APP-IOS
+    uni.showToast({ title: t("Mobile.Favorite.comingSoon"), icon: "none" });
+    // #endif
+  }
+
+  let noteVoiceWaveTimer = 0;
+
+  function computeNoteWaveBarHeight(index: number, numBars: number): number {
+    const mid = (numBars - 1) / 2;
+    const dist = Math.abs(index - mid) / mid;
+    const envelope = 1 - dist * dist;
+    const base = 4 + envelope * 26;
+    const jitter = Math.random() * (4 + envelope * 8);
+    return base + jitter;
+  }
+
+  function initNoteWaveform(): void {
+    const numBars = 42;
+    const arr = [] as number[];
+    for (let index = 0; index < numBars; index++) {
+      arr.push(computeNoteWaveBarHeight(index, numBars));
+    }
+    voiceWaveBars.value = arr;
+  }
+
+  function updateNoteWaveform(): void {
+    const total = voiceWaveBars.value.length;
+    const arr = [] as number[];
+    for (let index = 0; index < total; index++) {
+      arr.push(computeNoteWaveBarHeight(index, total));
+    }
+    voiceWaveBars.value = arr;
+  }
+
+  function startNoteVoiceWaveTimer(): void {
+    if (noteVoiceWaveTimer != 0) {
+      clearInterval(noteVoiceWaveTimer);
+    }
+    noteVoiceWaveTimer = setInterval((): void => {
+      updateNoteWaveform();
+    }, 150);
+  }
+
+  function stopNoteVoiceWaveTimer(): void {
+    if (noteVoiceWaveTimer != 0) {
+      clearInterval(noteVoiceWaveTimer);
+      noteVoiceWaveTimer = 0;
+    }
+  }
+
+  function resetNoteVoiceState(): void {
+    stopNoteVoiceWaveTimer();
+    voiceStage.value = "idle";
+    voiceWillCancel.value = false;
+    voiceDraftText.value = "";
+    voiceDraftFocus.value = false;
+    voicePcmPath.value = "";
+    voicePcmDurationMs.value = 0;
+    voicePcmFileSize.value = 0;
+    voiceAudioSending.value = false;
+  }
+
+  function closeVoiceInput(): void {
+    voiceInputVisible.value = false;
+    editorFocused = false;
+    stopAndroidImePolling();
+    clearKeyboardEnsureTimers();
+    applyKeyboardHeight(0);
+    resetNoteVoiceState();
+    uni.hideKeyboard({ complete: () => {} });
+  }
+
+  function openVoiceInput(): void {
+    addPanelVisible.value = false;
+    uni.hideKeyboard({ complete: () => {} });
+    resetNoteVoiceState();
+    voiceInputVisible.value = true;
+  }
+
+  function insertVoiceText(text: string): void {
+    const cleaned = text.trim();
+    if (cleaned.length > 0) {
+      appendTextBlock(cleaned);
+    }
+    closeVoiceInput();
+  }
+
+  async function uploadVoiceWavFile(wavPath: string): Promise<void> {
+    try {
+      const name = `语音_${Date.now()}.wav`;
+      const result = await uploadSingleFile(wavPath, generateFileUid(), null, name);
+      if (!result.success || result.file == null) {
+        voiceAudioSending.value = false;
+        uni.showToast({ title: t("Mobile.FileUploader.uploadFailed"), icon: "none" });
+        return;
+      }
+      const file = result.file!!;
+      let fileKey = "";
+      if (file.key != null) {
+        fileKey = `${file.key}`;
+      }
+      const url = attachmentUrlOf(fileKey, file.url);
+      if (url.length == 0) {
+        voiceAudioSending.value = false;
+        uni.showToast({ title: t("Mobile.FileUploader.uploadFailed"), icon: "none" });
+        return;
+      }
+      appendTextBlock(`![audio](${url})`);
+      closeVoiceInput();
+    } catch (_e) {
+      voiceAudioSending.value = false;
+      uni.showToast({ title: t("Mobile.FileUploader.uploadFailed"), icon: "none" });
+    }
+  }
+
+  function handleNoteVoiceSendAudio(): void {
+    if (voiceAudioSending.value) return;
+    const pcmPath = voicePcmPath.value;
+    if (pcmPath.length == 0) return;
+    voiceAudioSending.value = true;
+    pcmToWavFile(pcmPath, (wav: PcmToWavResult): void => {
+      if (wav.ok != true) {
+        voiceAudioSending.value = false;
+        uni.showToast({ title: t("Mobile.Voice.recordFailed"), icon: "none" });
+        return;
+      }
+      uploadVoiceWavFile(wav.wavPath);
+    });
+  }
+
+  function handleNoteVoiceCancel(): void {
+    if (voiceAudioSending.value) return;
+    closeVoiceInput();
+  }
+
+  function handleNoteVoiceConfirm(): void {
+    if (voiceAudioSending.value) return;
+    const text = voiceDraftText.value.trim();
+    if (text.length == 0) return;
+    insertVoiceText(text);
+  }
+
+  function onVoiceMaskDraft(value: string): void {
+    voiceDraftText.value = value;
+  }
+
+  function onVoiceMaskAction(kind: string): void {
+    if (kind == "focus") {
+      editorFocused = true;
+      // #ifdef APP-ANDROID
+      startAndroidImePolling();
+      // #endif
+      return;
+    }
+    if (kind == "blur") {
+      voiceDraftFocus.value = false;
+      editorFocused = false;
+      stopAndroidImePolling();
+      applyKeyboardHeight(0);
+      return;
+    }
+    if (kind == "cardtap") {
+      if (voiceDraftFocus.value) return;
+      voiceDraftFocus.value = false;
+      setTimeout((): void => {
+        if (voiceStage.value == "editing") {
+          voiceDraftFocus.value = true;
+        }
+      }, 50);
+      return;
+    }
+    if (kind == "cancel") {
+      handleNoteVoiceCancel();
+      return;
+    }
+    if (kind == "sendAudio") {
+      handleNoteVoiceSendAudio();
+      return;
+    }
+    if (kind == "confirm") {
+      handleNoteVoiceConfirm();
+    }
+  }
+
+  function onVoiceProcessing(): void {
+    if (voiceStage.value == "recording") {
+      voiceStage.value = "processing";
+      voiceWillCancel.value = false;
+      stopNoteVoiceWaveTimer();
+    }
+  }
+
+  function onVoiceVisualActive(active: boolean): void {
+    if (active == true) {
+      if (voiceStage.value == "idle") {
+        voiceStage.value = "recording";
+        voiceWillCancel.value = false;
+        if (voiceWaveBars.value.length == 0) {
+          initNoteWaveform();
+        }
+        startNoteVoiceWaveTimer();
+      }
+      return;
+    }
+    if (voiceStage.value == "recording") {
+      voiceStage.value = "idle";
+      voiceWillCancel.value = false;
+      stopNoteVoiceWaveTimer();
+    }
+  }
+
+  function onVoiceCancelZone(active: boolean): void {
+    voiceWillCancel.value = active;
+  }
+
+  function onVoiceLiveResult(text: string, pcmPath: string, durationMs: number, fileSize: number): void {
+    voiceDraftText.value = text;
+    voicePcmPath.value = pcmPath;
+    voicePcmDurationMs.value = durationMs;
+    voicePcmFileSize.value = fileSize;
+    voiceStage.value = "editing";
+    stopNoteVoiceWaveTimer();
+  }
+
+  function onVoiceRecordStop(text: string): void {
+    if (voiceStage.value == "editing") {
+      voiceDraftText.value = text;
+      return;
+    }
+    insertVoiceText(text);
+  }
+
+  function onVoiceError(error: any): void {
+    if (voiceStage.value == "processing" || voiceStage.value == "editing") {
+      closeVoiceInput();
+    } else {
+      resetNoteVoiceState();
+    }
+    let message = t("Mobile.Voice.recordFailed");
+    try {
+      const err = error as Error;
+      if (err.message != null && err.message.length > 0) {
+        message = err.message;
+      }
+    } catch (_e) {
+      // 保留兜底文案
+    }
+    uni.showToast({ title: message, icon: "none" });
+  }
+
+  function clearNoteRecordingTimer(): void {
+    if (noteRecordingTimer != 0) {
+      clearInterval(noteRecordingTimer);
+      noteRecordingTimer = 0;
+    }
+  }
+
+  async function finishNoteRecording(): Promise<void> {
+    if (!noteRecordingActive.value || noteRecordingUploading.value) return;
+    noteRecordingActive.value = false;
+    noteRecordingConfirmVisible.value = false;
+    clearNoteRecordingTimer();
+    noteRecordingUploading.value = true;
+    const stopped = await stopFavoriteNoteRecording();
+    if (!stopped.ok || stopped.path.length == 0) {
+      noteRecordingUploading.value = false;
+      uni.showToast({ title: t("Mobile.Voice.recordFailed"), icon: "none" });
+      return;
+    }
+    try {
+      const ext = stopped.extension.length > 0 ? stopped.extension : "m4a";
+      const name = `录音_${Date.now()}.${ext}`;
+      const result = await uploadSingleFile(stopped.path, generateFileUid(), null, name);
+      if (!result.success || result.file == null) {
+        noteRecordingUploading.value = false;
+        uni.showToast({ title: t("Mobile.FileUploader.uploadFailed"), icon: "none" });
+        return;
+      }
+      const file = result.file!!;
+      let fileKey = "";
+      if (file.key != null) {
+        fileKey = `${file.key}`;
+      }
+      const url = attachmentUrlOf(fileKey, file.url);
+      if (url.length == 0) {
+        noteRecordingUploading.value = false;
+        uni.showToast({ title: t("Mobile.FileUploader.uploadFailed"), icon: "none" });
+        return;
+      }
+      appendTextBlock(`![audio](${url})`, noteRecordingInsertOffset.value);
+      noteRecordingUploading.value = false;
+    } catch (_e) {
+      noteRecordingUploading.value = false;
+      uni.showToast({ title: t("Mobile.FileUploader.uploadFailed"), icon: "none" });
+    }
+  }
+
+  function noteRecordingTick(): void {
+    if (!noteRecordingActive.value) return;
+    const elapsed = favoriteNoteRecordingElapsedMs();
+    noteRecordingElapsedMs.value = elapsed;
+    updateFavoriteNoteRecordingBackground(elapsed);
+    const action = pollFavoriteNoteRecordingNotifyAction();
+    if (action == "finish") {
+      finishNoteRecording();
+    }
+  }
+
+  function startNoteRecordingTimer(): void {
+    clearNoteRecordingTimer();
+    noteRecordingTick();
+    noteRecordingTimer = setInterval((): void => {
+      noteRecordingTick();
+    }, 500);
+  }
+
+  function openNoteRecordingConfirm(): void {
+    if (!noteRecordingActive.value || noteRecordingUploading.value) return;
+    noteRecordingConfirmVisible.value = true;
+  }
+
+  function closeNoteRecordingConfirm(): void {
+    noteRecordingConfirmVisible.value = false;
+  }
+
+  function confirmFinishNoteRecording(): void {
+    noteRecordingConfirmVisible.value = false;
+    finishNoteRecording();
+  }
+
+  async function startAudioRecording(): Promise<void> {
+    addPanelVisible.value = false;
+    uni.hideKeyboard({ complete: () => {} });
+    if (noteRecordingActive.value || noteRecordingUploading.value) return;
+    if (!isFavoriteNoteRecordingSupported()) {
+      uni.showToast({ title: t("Mobile.Favorite.comingSoon"), icon: "none" });
+      return;
+    }
+    const permitted = await ensureFavoriteNoteRecordPermission();
+    if (!permitted) return;
+    const ok = await startFavoriteNoteRecording();
+    if (!ok) {
+      uni.showToast({ title: t("Mobile.Voice.recordFailed"), icon: "none" });
+      return;
+    }
+    noteRecordingInsertOffset.value = resolveInsertOffset(noteText.value);
+    noteRecordingActive.value = true;
+    noteRecordingConfirmVisible.value = false;
+    noteRecordingElapsedMs.value = 0;
+    startNoteRecordingTimer();
+    noteScrollAnchor.value = "";
+    setTimeout((): void => {
+      if (noteRecordingCardVisible.value) {
+        noteScrollAnchor.value = "note-recording-card";
+      }
+    }, 80);
+  }
+
+  function cleanupNoteRecording(): void {
+    clearNoteRecordingTimer();
+    noteRecordingConfirmVisible.value = false;
+    noteRecordingInsertOffset.value = -1;
+    if (noteRecordingActive.value) {
+      noteRecordingActive.value = false;
+      cancelFavoriteNoteRecording();
+    }
+  }
+
+  function onPlusTile(key: string): void {
+    addPanelVisible.value = false;
+    if (key == "photo") {
+      pickAlbumMedia();
+      return;
+    }
+    if (key == "shoot") {
+      pickCameraImage();
+      return;
+    }
+    if (key == "favorite") {
+      openFavoritePicker();
+      return;
+    }
+    if (key == "file") {
+      pickFiles();
+      return;
+    }
+    if (key == "voice") {
+      openVoiceInput();
+      return;
+    }
+    if (key == "recording") {
+      startAudioRecording();
+      return;
+    }
+    uni.showToast({ title: t("Mobile.Favorite.comingSoon"), icon: "none" });
+  }
+
+  watch(noteText, (value: string): void => {
+    listKind.value = noteListKindOf(value);
+    if (expectedHistoryValue != null && value == expectedHistoryValue) {
+      expectedHistoryValue = null;
+    } else {
+      recordHistory(value);
+    }
+    scheduleSave();
+  });
+
+  async function leaveNote(): Promise<void> {
+    if (editSaving.value) return;
+    editSaving.value = true;
+    try {
+      const saved = await flushPendingSave();
+      if (saved && alive) uni.navigateBack();
+    } finally {
+      editSaving.value = false;
+    }
+  }
+
+  onBackPress((options: OnBackPressOptions): boolean => {
+    if (noteRecordingConfirmVisible.value) {
+      closeNoteRecordingConfirm();
+      return true;
+    }
+    if (attachmentBubbleVisible.value) {
+      closeAttachmentBubble();
+      return true;
+    }
+    if (options.from == "navigateBack") return false;
+    leaveNote();
+    return true;
+  });
+
+  onLoad((options: OnLoadOptions): void => {
+    updateBaseWindowHeight();
+    const id = (options as UTSJSONObject)["id"];
+    if (id != null) {
+      favoriteId.value = `${id}`;
+      loadForEdit();
+    }
+    // #ifdef APP
+    keyboardListenerId = uni.onKeyboardHeightChange(onKeyboardHeightChangeForNote);
+    // #endif
+  });
+
+  onShow((): void => {
+    if (noteRecordingActive.value) {
+      noteRecordingTick();
+      if (noteRecordingTimer == 0) {
+        startNoteRecordingTimer();
+      }
+    }
+  });
+
+  onHide((): void => {
+    flushPendingSave();
+  });
+
+  onUnload((): void => {
+    flushPendingSave();
+    alive = false;
+    if (saveTimer != 0) {
+      clearTimeout(saveTimer);
+      saveTimer = 0;
+    }
+    // #ifdef APP
+    if (keyboardListenerId != 0) {
+      uni.offKeyboardHeightChange(keyboardListenerId);
+      keyboardListenerId = 0;
+    }
+    // #endif
+    stopAndroidImePolling();
+    clearKeyboardEnsureTimers();
+    clearAttachmentLongPressTimer();
+    closeAttachmentBubble();
+    stopNoteVoiceWaveTimer();
+    cleanupNoteRecording();
+  });
+
+  onUnmounted((): void => {
+    if (saveTimer != 0) {
+      clearTimeout(saveTimer);
+      saveTimer = 0;
+    }
+    // #ifdef APP
+    if (keyboardListenerId != 0) {
+      uni.offKeyboardHeightChange(keyboardListenerId);
+      keyboardListenerId = 0;
+    }
+    // #endif
+    stopAndroidImePolling();
+    clearKeyboardEnsureTimers();
+    clearAttachmentLongPressTimer();
+    closeAttachmentBubble();
+    stopNoteVoiceWaveTimer();
+    cleanupNoteRecording();
+    alive = false;
+  });
+</script>
+
+<style lang="scss" scoped>
+  .note-edit-state {
+    flex: 1;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .note-page {
+    flex: 1;
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+    background-color: #ffffff;
+    box-sizing: border-box;
+    position: relative;
+  }
+
+  .note-editor-wrap {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    background-color: #ffffff;
+  }
+
+  .note-editor-scroll {
+    flex: 1;
+    height: 0;
+    background-color: #ffffff;
+  }
+
+  .note-editor {
+    width: 100%;
+    box-sizing: border-box;
+    padding: 14px 16px;
+    font-size: 16px;
+    line-height: 24px;
+    color: #1f2329;
+    background-color: #ffffff;
+  }
+
+  .note-editor--full {
+    flex: 1;
+    height: 100%;
+  }
+
+  .note-editor--section {
+    min-height: 28px;
+  }
+
+  .note-editor-attachment {
+    position: relative;
+    padding-left: 16px;
+    padding-right: 16px;
+    box-sizing: border-box;
+  }
+
+  .note-content-padded {
+    padding-left: 16px;
+    padding-right: 16px;
+    box-sizing: border-box;
+  }
+
+  .note-fontbar {
+    flex-shrink: 0;
+    padding: 6px 10px;
+    background-color: #ffffff;
+    border-top-width: 1px;
+    border-top-style: solid;
+    border-top-color: #f0f0f0;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .note-fontbar__btn {
+    width: 42px;
+    height: 42px;
+    border-radius: 21px;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+
+  .note-fontbar__btn--active {
+    background-color: #e9eaef;
+  }
+
+  .note-fontbar__btn--on {
+    background-color: rgba(51, 126, 255, 0.14);
+  }
+
+  .note-fontbar__glyph {
+    font-size: 19px;
+    line-height: 25px;
+    font-weight: 600;
+    color: #8a8896;
+  }
+
+  .note-fontbar__glyph--b {
+    font-weight: 800;
+  }
+
+  .note-fontbar__glyph--i {
+    font-family: Georgia, 'Times New Roman', serif;
+    font-style: italic;
+    font-weight: 500;
+  }
+
+  .note-fontbar__glyph--s {
+    text-decoration-line: line-through;
+  }
+
+  .note-fontbar__glyph--u {
+    text-decoration-line: underline;
+  }
+
+  .note-ex-li {
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+  }
+
+  .note-ex-li-row {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    height: 7px;
+    margin: 1px 0;
+  }
+
+  .note-ex-li-dot {
+    width: 4px;
+    height: 4px;
+    border-radius: 2px;
+    background-color: #6b6976;
+    margin-right: 4px;
+  }
+
+  .note-ex-li-line {
+    width: 10px;
+    height: 2px;
+    border-radius: 1px;
+    background-color: #9a98a5;
+  }
+
+  .note-ex-ol-num {
+    width: 8px;
+    margin-right: 2px;
+    font-size: 6.5px;
+    line-height: 7px;
+    font-weight: 600;
+    color: #8a8896;
+    text-align: center;
+  }
+
+  /* ===== 加号底部面板 ===== */
+  .note-plus-panel {
+    flex-shrink: 0;
+    padding-top: 12px;
+    padding-left: 8px;
+    padding-right: 8px;
+    background-color: #f7f7f9;
+  }
+
+  .note-plus-grid {
+    display: flex;
+    flex-direction: row;
+    flex-wrap: wrap;
+  }
+
+  .note-plus-item {
+    width: 25%;
+    padding-top: 8px;
+    padding-bottom: 12px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+  }
+
+  .note-plus-item--active {
+    opacity: 0.75;
+  }
+
+  .note-plus-item__icon {
+    width: 60px;
+    height: 60px;
+    border-radius: 12px;
+    background-color: #ffffff;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .note-plus-item__label {
+    margin-top: 8px;
+    font-size: 12px;
+    line-height: 17px;
+    color: #55535f;
+  }
+
+  /* ===== 顶部撤销/重做 ===== */
+  .note-nav-actions {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .note-nav-btn {
+    width: 40px;
+    height: 44px;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .note-nav-btn--disabled {
+    opacity: 0.28;
+  }
+
+  .note-nav-glyph {
+    font-size: 22px;
+    line-height: 26px;
+    color: #55535f;
+  }
+
+  /* ===== 语音输入 / 录音 底部浮层 ===== */
+  .note-voice-layer {
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 990;
+    background-color: rgba(0, 0, 0, 0.04);
+  }
+
+  .note-voice-panel {
+    background-color: #f2f3f5;
+    padding-top: 12px;
+    padding-left: 16px;
+    padding-right: 16px;
+    border-top-left-radius: 14px;
+    border-top-right-radius: 14px;
+    box-shadow: 0 -4px 16px rgba(0, 0, 0, 0.08);
+    display: flex;
+    flex-direction: column;
+  }
+
+  .note-voice-head {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 10px;
+  }
+
+  .note-voice-title {
+    flex: 1;
+    font-size: 14px;
+    line-height: 20px;
+    color: #55535f;
+  }
+
+  .note-voice-layer--hidden {
+    opacity: 0;
+    pointer-events: none;
+  }
+
+  .note-voice-close {
+    width: 32px;
+    height: 32px;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .note-voice-btn {
+    width: 100%;
+    margin-bottom: 6px;
+  }
+
+  /* ===== 笔记录音卡片与完成确认弹窗 ===== */
+  .note-recording-card {
+    margin: 8px 16px 12px 16px;
+    padding: 18px 16px;
+    border-width: 1px;
+    border-style: dashed;
+    border-color: #d9d9d9;
+    border-radius: 8px;
+    background-color: #ffffff;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .note-recording-card__dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 4px;
+    background-color: #fa5151;
+    margin-right: 10px;
+    flex-shrink: 0;
+  }
+
+  .note-recording-card__dot--paused {
+    background-color: #b0aebc;
+  }
+
+  .note-recording-card__text {
+    font-size: 16px;
+    line-height: 22px;
+    color: #1f2329;
+  }
+
+  .note-rec-modal-mask {
+    position: fixed;
+    left: 0;
+    right: 0;
+    top: 0;
+    bottom: 0;
+    z-index: 1500;
+    background-color: rgba(0, 0, 0, 0.5);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .note-rec-modal-panel {
+    width: 300px;
+    box-sizing: border-box;
+    background-color: #ffffff;
+    border-radius: 12px;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+
+  .note-rec-modal-title {
+    margin-top: 22px;
+    padding: 0 20px;
+    font-size: 16px;
+    font-weight: 600;
+    line-height: 22px;
+    color: #1a1a1a;
+    text-align: center;
+  }
+
+  .note-rec-modal-actions {
+    margin-top: 20px;
+    display: flex;
+    flex-direction: row;
+    border-top-width: 1px;
+    border-top-style: solid;
+    border-top-color: #f0f0f0;
+  }
+
+  .note-rec-modal-btn {
+    flex: 1;
+    height: 50px;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .note-rec-modal-btn--cancel {
+    border-right-width: 1px;
+    border-right-style: solid;
+    border-right-color: #f0f0f0;
+  }
+
+  .note-rec-modal-btn--hover {
+    background-color: #f5f5f8;
+  }
+
+  .note-rec-modal-btn-text {
+    font-size: 16px;
+    color: #1a1a1a;
+  }
+
+  .note-rec-modal-btn-text--primary {
+    color: #1457f0;
+    font-weight: 600;
+  }
+
+  /* ===== 资源长按删除气泡 ===== */
+  .note-bubble-mask {
+    position: fixed;
+    left: 0;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 1200;
+    background-color: rgba(0, 0, 0, 0.01);
+  }
+
+  .note-bubble {
+    position: fixed;
+    z-index: 1201;
+    padding: 8px 4px 6px 4px;
+    border-radius: 10px;
+    background-color: #4a4a50;
+    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.24);
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .note-bubble-arrow {
+    position: absolute;
+    left: 50%;
+    bottom: -5px;
+    width: 10px;
+    height: 10px;
+    margin-left: -5px;
+    background-color: #4a4a50;
+    transform: rotate(45deg);
+  }
+
+  .note-bubble-action {
+    width: 96px;
+    padding: 4px 0;
+    border-radius: 6px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .note-bubble-action--hover {
+    background-color: rgba(255, 255, 255, 0.14);
+  }
+
+  .note-bubble-label {
+    margin-top: 4px;
+    font-size: 12px;
+    line-height: 16px;
+    color: #ffffff;
+  }
+</style>
+
+<!-- H5：禁止页面级滚动 -->
+<style lang="scss">
+  /* #ifdef H5 */
+  page {
+    height: 100%;
+    overflow: hidden;
+    overscroll-behavior: none;
+  }
+  uni-page-body {
+    height: 100%;
+    overflow: hidden;
+    overscroll-behavior: none;
+  }
+  /* #endif */
+</style>

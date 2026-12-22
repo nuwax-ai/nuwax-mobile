@@ -10,8 +10,10 @@ const source = readFileSync(new URL('../utils/appWebViewImagePreview.uts', impor
 
 function createPreviewHarness() {
   const previews = [];
+  const favorites = [];
   const context = vm.createContext({
     getApiBaseUrl: () => 'https://api.example.test',
+    favoriteResource: (...args) => favorites.push(args),
     ACCESS_TOKEN: 'ACCESS_TOKEN',
     translateFn: () => '图片预览失败',
     emptyI18nParams: () => ({}),
@@ -19,7 +21,7 @@ function createPreviewHarness() {
     window: { location: { protocol: 'https:', host: 'site.example.test', origin: 'https://site.example.test' } },
   });
   vm.runInContext(stripTypeScriptTypes(source), context);
-  return { context, previews };
+  return { context, previews, favorites };
 }
 
 test('App 预览按 URL 选中正确图片，但向原生 API 传索引', () => {
@@ -31,6 +33,15 @@ test('App 预览按 URL 选中正确图片，但向原生 API 传索引', () => 
     'https://api.example.test/api/f/one',
     'https://api.example.test/api/f/two',
   ]);
+});
+
+test('预览长按收藏使用滑动后选中的图片', () => {
+  const { context, previews, favorites } = createPreviewHarness();
+  context.previewImageCompat(['/api/f/first', '/cache/second'], '/api/f/first', true, ['/api/f/first', '/api/f/second']);
+  const actions = previews[0].longPressActions;
+  actions.success({ tapIndex: 1, index: -1 });
+  actions.success({ tapIndex: 1, index: 1 });
+  assert.deepEqual(favorites, [['/api/f/second', '', 'image', true]]);
 });
 
 test('原生临时路径不会被误拼成站点 URL', () => {

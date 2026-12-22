@@ -9,6 +9,7 @@
     :mask-click="kind == 'vote' && !voteEditing"
     :lazy-mount="true"
     :z-index="1710"
+    @afterleave="onPopupAfterLeave"
   >
     <view class="draft-sheet">
       <scroll-view class="draft-sheet__scroll" direction="vertical">
@@ -51,11 +52,18 @@
             <text v-if="voteLocked" class="draft-field__hint">{{ t("Mobile.ImCreate.voteLockedHint") }}</text>
             <view v-for="(option, index) in voteOptions" :key="option.id" class="draft-option">
               <view class="draft-option__row">
-                <view class="draft-option__marker" />
-                <input :value="option.label" class="draft-field__input draft-option__input" :maxlength="100" :disabled="voteLocked" :placeholder="t('Mobile.ImCreate.optionPlaceholder')" @input="onOptionInput(index, $event)" />
-                <view v-if="!voteLocked && voteOptions.length > 2" class="draft-option__button" hover-class="draft-chip--pressed" @click="removeOption(index)">
-                  <svg-icon name="icon-X" size="14" unit="px" color="#c2c1ca" />
+                <view
+                  v-if="!voteLocked && voteOptions.length > 2"
+                  class="draft-option__marker draft-option__marker--active"
+                  hover-class="draft-option__marker--pressed"
+                  @click="removeOption(index)"
+                >
+                  <view class="draft-option__marker-bar" />
                 </view>
+                <view v-else class="draft-option__marker">
+                  <view class="draft-option__marker-bar" />
+                </view>
+                <input :value="option.label" class="draft-field__input draft-option__input" :maxlength="100" :disabled="voteLocked" :placeholder="t('Mobile.ImCreate.optionPlaceholder')" @input="onOptionInput(index, $event)" />
               </view>
             </view>
             <view
@@ -67,7 +75,7 @@
               @touchcancel="onAddTouchEnd"
               @click="addOption"
             >
-              <svg-icon name="icon-a-Pluscircle" size="18" unit="px" color="#5949df" />
+              <svg-icon name="icon-a-Pluscircle" size="18" unit="px" color="#1f2329" />
               <text class="draft-add__text">{{ t("Mobile.ImCreate.addOption") }}</text>
             </view>
           </view>
@@ -157,6 +165,7 @@
     validateImVoteCreate, validateImVoteUpdate, validateImVoteId,
   } from "@/servers/imVote/imVote";
   import { apiErrorMessage, apiResCode, apiResMessage } from "@/utils/apiResponse";
+  import { isTopChatPage, openSentGroupChat } from "@/utils/im/imVoteChatStack";
   import { sendImVoteReference } from "@/utils/im/imVoteRefSend";
   import { getImSessionStamp } from "@/utils/im/imSessionScope";
   import { SUCCESS_CODE } from "@/constants/codes.constants";
@@ -166,7 +175,7 @@
   import { findImCreationEntry } from "@/utils/im/imCreationEntries";
   import {
     ImCreationField, ImVoteDraftOption, imCreationFields,
-    clearImCreationDraft, findImVoteDuplicateOption, readImCreationDraft, validateImVoteOptions, writeImCreationDraft,
+    findImVoteDuplicateOption, readImCreationDraft, validateImVoteOptions, writeImCreationDraft,
   } from "@/utils/im/imCreationDrafts";
 
   /** 群投票创建/更新成功后上抛，宿主（投票列表页）据此刷新列表；聊天页宿主不监听，行为不变。 */
@@ -174,6 +183,12 @@
 
   const popupRef = ref<ComponentPublicInstance | null>(null);
   const deadlinePickerRef = ref<ComponentPublicInstance | null>(null);
+  /** closeImmediately 的 afterleave 兜底时长（正常无动画，afterleave 紧随关闭触发）。 */
+  const POPUP_LEAVE_FALLBACK_MS = 400;
+  /** 无动画关闭创建弹层后待返回的群会话；空串表示无待办。 */
+  let pendingReturnConv = "";
+  let pendingReturnSession = "";
+  let pendingReturnTimer = 0;
   const kind = ref("");
   const groupConvId = ref("");
   const submitting = ref(false);
@@ -192,6 +207,10 @@
   const botTools: string[] = ["knowledge", "search", "files", "code", "browser"];
   let draftKey = "";
   let nextOptionId = 1;
+  /** 只有本地保存草稿的 bot / 轻应用读写 storage；投票新建/编辑一律不读写本地草稿。 */
+  function usesLocalDraft(type: string): boolean {
+    return type == "bot" || type == "lightApp";
+  }
   /** 编辑模式：voteId 非空表示在更新已创建的投票，提交走 /api/vote/update，不读写本地草稿。 */
   const voteId = ref("");
   const voteLocked = ref(false);
@@ -261,62 +280,57 @@
     return translate(key, emptyI18nParams(), "");
   }
 
-  /** 从页面栈项读取会话 ID（与投票详情页同构）。 */
-  function stackedConvId(page: UniPage): string {
-    try {
-      const opts = page.options;
-      if (opts == null || opts["convId"] == null) return "";
-      const raw = `${opts["convId"]}`.trim();
-      if (raw.length == 0 || raw == "null" || raw == "undefined") return "";
-      return raw;
-    } catch (_error) {
-      return "";
-    }
-  }
-
-  function groupChatUrl(conv: string): string {
-    return `/pages/message/chat?convId=${conv}&convType=2`;
-  }
-
-  /** 当前栈顶是否就是本群 IM 聊天页（加号面板入口）。 */
-  function isTopChatPage(conv: string): boolean {
-    const pages = getCurrentPages();
-    if (pages.length == 0) return false;
-    const top = pages[pages.length - 1];
-    const topRoute = top.route != null ? `${top.route}` : "";
-    if (topRoute != "pages/message/chat") return false;
-    const topConv = stackedConvId(top);
-    return topConv == conv || topConv.length == 0;
-  }
-
   function closePopup(): void {
     const popup = popupRef.value;
     if (popup != null) popup.$callMethod("close");
   }
 
+  function clearPendingReturnTimer(): void {
+    if (pendingReturnTimer != 0) {
+      clearTimeout(pendingReturnTimer);
+      pendingReturnTimer = 0;
+    }
+  }
+
+  function resetPendingReturn(): void {
+    clearPendingReturnTimer();
+    pendingReturnConv = "";
+    pendingReturnSession = "";
+  }
+
+  /** 弹层关闭流程结束后再返回群聊；会话已切换时放弃。 */
+  function finishPendingReturn(): void {
+    clearPendingReturnTimer();
+    const conv = pendingReturnConv;
+    const session = pendingReturnSession;
+    pendingReturnConv = "";
+    pendingReturnSession = "";
+    if (conv.length == 0 || session != getImSessionStamp()) return;
+    openSentGroupChat(conv);
+  }
+
   /**
-   * 创建并发送卡片成功后的跳转：
-   * - 当前就在本群 IM 聊天页（从加号面板打开）：无需跳转；
-   * - 从投票列表页进入：直接返回栈内该群聊天页（不先关弹窗），栈里没有则打开该群聊天页。
+   * 无关闭动画地结束创建弹层，并在其关闭流程走完后直接退回群聊。
+   * Android 上 page-container 打开时会拦截 navigateBack（只关弹层不退页面），
+   * H5 上其 onBackPress 钩子挂在页面实例上，都须等 page-container 关闭完成后再退栈。
    */
-  function openSentGroupChat(conv: string): void {
-    if (isTopChatPage(conv)) return;
-    const pages = getCurrentPages();
-    if (pages.length == 0) return;
-    for (let i = pages.length - 2; i >= 0; i--) {
-      const page = pages[i];
-      const route = page.route != null ? `${page.route}` : "";
-      if (route != "pages/message/chat" || stackedConvId(page) != conv) continue;
-      uni.navigateBack({
-        delta: pages.length - 1 - i,
-        success: () => {},
-        fail: () => {
-          uni.navigateTo({ url: groupChatUrl(conv) });
-        },
-      });
+  function closePopupThenReturn(conv: string): void {
+    const popup = popupRef.value;
+    if (popup == null) {
+      openSentGroupChat(conv);
       return;
     }
-    uni.navigateTo({ url: groupChatUrl(conv) });
+    resetPendingReturn();
+    pendingReturnConv = conv;
+    pendingReturnSession = getImSessionStamp();
+    pendingReturnTimer = setTimeout(finishPendingReturn, POPUP_LEAVE_FALLBACK_MS) as number;
+    popup.$callMethod("closeImmediately");
+  }
+
+  /** 弹窗完全关闭后再解除提交锁，避免关闭动画期间按钮仍可触发重复创建/更新。 */
+  function onPopupAfterLeave(): void {
+    submitting.value = false;
+    finishPendingReturn();
   }
 
   /** 表单校验/接口错误统一走轻提示，不再在底部按钮上方展示文字。 */
@@ -442,6 +456,7 @@
     if (formFields.length == 0 || popup == null) return null;
     formGeneration++;
     submitting.value = false;
+    resetPendingReturn();
     kind.value = type;
     groupConvId.value = groupId;
     draftKey = "";
@@ -464,14 +479,11 @@
   }
 
   function open(type: string, key: string, groupId: string = ""): void {
-    if (key.length == 0) {
-      uni.showToast({ title: t("Mobile.ImCreate.draftUnavailable"), icon: "none" });
-      return;
-    }
     const popup = resetForm(type, groupId);
     if (popup == null) return;
-    draftKey = key;
-    const saved = readImCreationDraft(key);
+    // 投票新建/编辑不读写本地草稿；bot / 轻应用保存草稿时才需要 key。
+    draftKey = usesLocalDraft(kind.value) ? key : "";
+    const saved = kind.value == "vote" ? null : readImCreationDraft(draftKey);
     if (saved != null) {
       const formFields = fields.value;
       for (let i = 0; i < formFields.length; i++) formFields[i].value = textValue(saved, formFields[i].key);
@@ -547,7 +559,7 @@
   }
 
   function removeOption(index: number): void {
-    if (voteOptions.value.length <= 2) return;
+    if (voteLocked.value || voteOptions.value.length <= 2) return;
     voteOptions.value = voteOptions.value.filter((_option: ImVoteDraftOption, i: number): boolean => i != index);
   }
 
@@ -653,6 +665,7 @@
     }
     const body = buildImVoteUpdateBody(voteId.value, title, voteOptions.value, multiple.value, anonymous.value, deadlineAt.value, voteLink.value, voteLocked.value);
     const generation = formGeneration;
+    let updateSucceeded = false;
     submitting.value = true;
     try {
       const response = await apiImVoteUpdate(body);
@@ -661,6 +674,7 @@
         showApiMessage(apiResMessage(response));
         return;
       }
+      updateSucceeded = true;
       const popup = popupRef.value;
       if (popup != null) popup.$callMethod("close");
       uni.showToast({ title: t("Mobile.ImCreate.voteUpdated"), icon: "none" });
@@ -668,7 +682,8 @@
     } catch (_error) {
       if (generation == formGeneration) showApiMessage(apiErrorMessage(_error));
     } finally {
-      if (generation == formGeneration) submitting.value = false;
+      // 成功后保持锁定到弹窗收起/下次 resetForm，防止关闭动画期间重复提交。
+      if (generation == formGeneration && !updateSucceeded) submitting.value = false;
     }
   }
 
@@ -740,6 +755,7 @@
       const generation = formGeneration;
       const targetConvId = groupConvId.value;
       const sessionStamp = getImSessionStamp();
+      let createSucceeded = false;
       submitting.value = true;
       try {
         const response = await apiImVoteCreate(body);
@@ -748,10 +764,10 @@
           showApiMessage(apiResMessage(response));
           return;
         }
+        createSucceeded = true;
         let voteId = imVoteCreatedIdFromResponse(response);
-        // 加号面板入口：先关弹窗再发卡；投票列表入口：发卡成功后直接回聊天页，由页面返回带走弹窗，避免先关弹窗闪现列表
+        // 加号面板入口：先关弹窗再发卡；投票列表入口：发卡成功后直接退回聊天页，弹层随页面一起消失
         const openedInChat = isTopChatPage(targetConvId);
-        clearImCreationDraft(draftKey);
         if (openedInChat) closePopup();
         emit("voteChanged");
         // 创建响应未带回投票 ID（或形态不符）时，按群投票列表兜底定位刚创建的投票，确保卡片仍能发出
@@ -773,7 +789,11 @@
           const sent = await sendImVoteReference(targetConvId, voteId);
           if (sessionStamp == getImSessionStamp()) {
             if (apiResCode(sent) == SUCCESS_CODE) {
-              openSentGroupChat(targetConvId);
+              if (openedInChat) {
+                openSentGroupChat(targetConvId);
+              } else {
+                closePopupThenReturn(targetConvId);
+              }
             } else {
               if (!openedInChat) closePopup();
               uni.showToast({ title: t("Mobile.ImVote.createdNotSent"), icon: "none" });
@@ -788,13 +808,13 @@
       } catch (_error) {
         if (generation == formGeneration && sessionStamp == getImSessionStamp()) showApiMessage(apiErrorMessage(_error));
       } finally {
-        if (generation == formGeneration) submitting.value = false;
+        // 创建成功后服务端已落库，保持锁定直到弹窗收起/下次 resetForm，避免收尾阶段重复创建。
+        if (generation == formGeneration && !createSucceeded) submitting.value = false;
       }
       return;
     }
     if (kind.value == "bot") writeBotFields(payload);
     if (!writeImCreationDraft(draftKey, payload)) {
-      showMessage("Mobile.ImCreate.draftUnavailable");
       return;
     }
     const popup = popupRef.value;
@@ -802,7 +822,10 @@
     uni.showToast({ title: t("Mobile.ImCreate.draftSaved"), icon: "none" });
   }
 
-  onUnmounted((): void => { formGeneration++; });
+  onUnmounted((): void => {
+    formGeneration++;
+    resetPendingReturn();
+  });
   defineExpose({ open, openVoteUpdate });
 </script>
 
@@ -828,11 +851,14 @@
   .draft-option { margin-top: 7px; }
   /* Android 端 flex gap 不生效：圆圈与输入框、删除键间距改用 margin 控制（与 H5 一致） */
   .draft-option__row { flex-direction: row; align-items: center; }
-  .draft-option__marker { width: 16px; height: 16px; flex: none; margin-right: 10px; border: 2px solid #c5c2ce; border-radius: 8px; }
+  /* 选项前缀圆圈：两项以下/锁定态为灰色不可删，超过两项可点击红色减号删除 */
+  .draft-option__marker { width: 18px; height: 18px; flex: none; margin-right: 10px; border-radius: 9px; background-color: #c5c8cf; align-items: center; justify-content: center; }
+  .draft-option__marker--active { background-color: #ff5a5a; }
+  .draft-option__marker--pressed { opacity: 0.7; }
+  .draft-option__marker-bar { width: 8px; height: 2px; border-radius: 1px; background-color: #ffffff; }
   .draft-option__input { flex: 1; min-width: 0; margin-top: 0; }
-  .draft-option__button { width: 28px; height: 28px; flex: none; margin-left: 10px; align-items: center; justify-content: center; color: #c2c1ca; cursor: pointer; }
   .draft-add { min-height: 40px; flex-direction: row; align-items: center; align-self: flex-start; }
-  .draft-add__text { margin-left: 6px; color: #5147ff; font-size: 14px; }
+  .draft-add__text { margin-left: 6px; color: $nuwax-selection-color; font-size: 14px; }
   .draft-add--disabled { opacity: 0.45; }
   .draft-add--pressed { background-color: #eae7f5; }
   .draft-toggle { min-height: 52px; flex-direction: row; justify-content: space-between; align-items: center; border-bottom: 1px solid #eeedf1; }

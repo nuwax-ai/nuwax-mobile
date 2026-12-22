@@ -1,0 +1,77 @@
+import { apiFavoriteAddNote } from "@/servers/favorite";
+import { getApiBaseUrl } from "@/constants/config";
+import { apiResCode, apiResData } from "@/utils/apiResponse";
+import { SUCCESS_CODE } from "@/constants/codes.constants";
+import { hasLoginSession } from "@/utils/authSession";
+import { getImSessionStamp } from "@/utils/im/imSessionScope";
+import { generateFileUid, uploadSingleFile } from "@/utils/fileUploader";
+import { removeQueryCompat } from "@/utils/common";
+import { t as translateFn, emptyI18nParams } from "@/utils/i18n";
+
+const t = (key: string): string => translateFn(key, emptyI18nParams(), "");
+
+export function favoriteAttachmentBlock(kind: string, name: string, url: string): string {
+  const safeUrl = url.replace(/\(/g, "%28").replace(/\)/g, "%29").replace(/\s/g, "%20");
+  if (kind == "image" || kind == "video" || kind == "audio") return `![${kind}](${safeUrl})`;
+  const label = (name.trim().length > 0 ? name.trim() : safeUrl).replace(/\[/g, "（").replace(/\]/g, "）").replace(/[\r\n]/g, " ");
+  return `[${label}](${safeUrl})`;
+}
+
+export async function saveFavoriteBody(body: string): Promise<void> {
+  if (body.trim().length == 0 || body.length > 100000) {
+    throw new Error(t("Mobile.Favorite.invalidBody"));
+  }
+  const response = await apiFavoriteAddNote(body);
+  const data = apiResData<any>(response);
+  if (apiResCode(response) != SUCCESS_CODE || data == null || data === false) {
+    throw new Error(t("Mobile.Message.favoriteFailed"));
+  }
+}
+
+/** 保存站内文件的常驻路径，外链保留资源自身的有效查询参数。 */
+export function favoriteResourceUrl(raw: string): string {
+  const url = removeQueryCompat(raw.trim(), "_ticket");
+  const base = getApiBaseUrl().replace(/\/$/, "");
+  const relative = base.length > 0 && url.startsWith(base + "/") ? url.substring(base.length) : url;
+  if (relative.startsWith("/api/f/")) return relative.split("?")[0].split("#")[0];
+  return url.startsWith("https://") || url.startsWith("http://") ? url : "";
+}
+
+let savingResource = false;
+
+export async function favoriteResource(raw: string, title: string, kind: string = "file", abovePreview: boolean = false): Promise<void> {
+  if (savingResource) return;
+  if (!hasLoginSession()) {
+    showFavoriteFeedback(t("Mobile.Share.loginRequired"), abovePreview);
+    return;
+  }
+  savingResource = true;
+  const stamp = getImSessionStamp();
+  try {
+    let url = favoriteResourceUrl(raw);
+    if (url.length == 0 && raw.length > 0 && kind == "image" && !raw.startsWith("data:") && !raw.startsWith("blob:")) {
+      const result = await uploadSingleFile(raw, generateFileUid(), null, title);
+      const file = result.file;
+      if (result.success && file != null) {
+        const key = file.key;
+        url = key != null && `${key}`.length > 0 && !`${key}`.includes("://") && !`${key}`.startsWith("/")
+          ? `/api/f/${key}`
+          : favoriteResourceUrl(key != null && `${key}`.length > 0 ? `${key}` : file.url);
+      }
+    }
+    if (url.length == 0 || stamp != getImSessionStamp()) {
+      throw new Error(t("Mobile.Message.favoriteFailed"));
+    }
+    await saveFavoriteBody(favoriteAttachmentBlock(kind, title, url));
+    if (stamp == getImSessionStamp()) showFavoriteFeedback(t("Mobile.Message.favoriteSuccess"), abovePreview);
+  } catch (_error) {
+    if (stamp == getImSessionStamp()) showFavoriteFeedback(t("Mobile.Message.favoriteFailed"), abovePreview);
+  } finally {
+    savingResource = false;
+  }
+}
+
+function showFavoriteFeedback(title: string, abovePreview: boolean): void {
+  if (abovePreview) uni.showToast({ title: title, icon: "none", position: "center" });
+  else uni.showToast({ title: title, icon: "none" });
+}

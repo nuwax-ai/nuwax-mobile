@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { iosCloudPackMode, needsOfflineH5 } from '../../vite.config.mjs';
+import { iosCloudPackMode, iosCloudPrepSteps, needsOfflineH5 } from '../../vite.config.mjs';
 
 const ios = { UNI_PLATFORM: 'app', UNI_APP_PLATFORM: 'ios', UNI_APP_PACK_TYPE: 'release' };
 test('only iOS cloud builds trigger preparation, using the selected signing mode', () => {
@@ -10,6 +10,16 @@ test('only iOS cloud builds trigger preparation, using the selected signing mode
   assert.equal(iosCloudPackMode({ ...ios, UNI_PLATFORM: 'h5' }), null);
   assert.equal(iosCloudPackMode({ ...ios, UNI_APP_PACK_TYPE: undefined }), null);
   assert.equal(iosCloudPackMode({ ...ios, UNI_COMPILE_TARGET: 'ext-api' }), null);
+});
+
+test('iOS 云打包自动准备分享扩展，并按主 App 签名类型切换扩展模式', () => {
+  for (const [mode, shareMode] of [['debug', 'development'], ['release', 'distribution']]) {
+    const steps = iosCloudPrepSteps('/repo', mode);
+    const share = steps.find(([, args]) => args.some((arg) => arg.endsWith('/scripts/ios-share/prepare_cloud.py')));
+    assert.ok(share, mode);
+    assert.equal(share[2], '分享扩展签名');
+    assert.deepEqual(share[1].slice(-2), ['--mode', shareMode]);
+  }
 });
 
 test('App 运行和打包自动准备离线资源，H5 子编译不递归', () => {

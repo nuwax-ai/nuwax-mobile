@@ -103,6 +103,8 @@ object ShareInbox {
                     .put("id", id)
                     .put("createdAt", createdAt)
                     .put("items", outItems)
+                val shareAction = manifest.optString("action", "")
+                if (shareAction == "forward" || shareAction == "favorite") payload.put("action", shareAction)
                 val sourceAppId = manifest.optString("sourceAppId", "")
                 if (sourceAppId.isNotEmpty()) payload.put("sourceAppId", sourceAppId)
                 val sourceAppName = manifest.optString("sourceAppName", "")

@@ -21,6 +21,7 @@ function loadIncomingShare(options: {
   includeScheme?: boolean;
 }) {
   const opened: any[] = [];
+  const forwarded: any[] = [];
   const finished: Array<{ id: string; deleteFiles: boolean }> = [];
   const scope = {
     ...(forward as Record<string, unknown>),
@@ -35,6 +36,10 @@ function loadIncomingShare(options: {
     finishShare: (id: string, deleteFiles: boolean) => finished.push({ id, deleteFiles }),
     returnToSourceApp: vi.fn(() => true),
     openImForward: (session: any) => {
+      forwarded.push(session);
+      return true;
+    },
+    openIncomingShare: (session: any) => {
       opened.push(session);
       return true;
     },
@@ -48,11 +53,11 @@ function loadIncomingShare(options: {
     scope,
     options.platform ?? "APP-ANDROID",
   ) as any;
-  return { api, opened, finished, scope };
+  return { api, opened, forwarded, finished, scope };
 }
 
 describe("incoming share", () => {
-  it("maps text, url and attachments into an ImForwardSession and opens im-forward", async () => {
+  it.each(["APP-ANDROID", "APP-HARMONY"])("opens the share actions with the imported content on %s", async (platform) => {
     const raw = JSON.stringify([
       {
         id: "share-1",
@@ -72,11 +77,12 @@ describe("incoming share", () => {
         ],
       },
     ]);
-    const { api, opened, finished, scope } = loadIncomingShare({ raw });
+    const { api, opened, forwarded, finished, scope } = loadIncomingShare({ raw, platform });
     await expect(api.consumePendingIncomingShare()).resolves.toBe(true);
     expect(scope.cleanupStaleShares).toHaveBeenCalledOnce();
     expect(finished).toEqual([]);
     expect(opened).toHaveLength(1);
+    expect(forwarded).toEqual([]);
     const session = opened[0];
     expect(session.mode).toBe("incoming_share");
     expect(session.shareId).toBe("share-1");
@@ -96,7 +102,7 @@ describe("incoming share", () => {
     });
   });
 
-  it("does not open im-forward twice while the same share is still presenting", async () => {
+  it("does not show share actions twice while the same share is still presenting", async () => {
     const raw = JSON.stringify([{ id: "share-dup", items: [{ kind: "text", text: "hello" }] }]);
     const { api, opened } = loadIncomingShare({ raw });
     await expect(api.consumePendingIncomingShare()).resolves.toBe(true);
@@ -168,6 +174,20 @@ describe("incoming share", () => {
     await expect(api.consumePendingIncomingShare()).resolves.toBe(true);
     expect(opened).toHaveLength(1);
     expect(opened[0].shareId).toBe("share-target");
+  });
+
+  it.each(["APP-ANDROID", "APP-IOS"])("honors the native share action on %s", async (platform) => {
+    const text = { kind: "text", text: "shared text" };
+    const forward = loadIncomingShare({ platform, raw: JSON.stringify([{ id: "s", action: "forward", items: [text] }]) });
+    await expect(forward.api.consumePendingIncomingShare()).resolves.toBe(true);
+    expect(forward.forwarded[0]).toMatchObject({ shareId: "s", incomingAction: "forward" });
+    expect(forward.opened).toEqual([]);
+
+    const favorite = loadIncomingShare({ platform, raw: JSON.stringify([{ id: "s", action: "favorite", items: [text] }]) });
+    await expect(favorite.api.consumePendingIncomingShare()).resolves.toBe(true);
+    expect(favorite.opened[0]).toMatchObject({ shareId: "s", incomingAction: "favorite" });
+    expect(favorite.forwarded).toEqual([]);
+    expect(favorite.finished).toEqual([]);
   });
 
   it("forwards return-to-source requests to the native bridge", () => {

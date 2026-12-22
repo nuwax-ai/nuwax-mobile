@@ -77,12 +77,17 @@ it('stops a pending sync jump after the user starts reading history, but still a
   }
 });
 
-function entryLayout(platform: string, bottomTop: () => number | null, session: Record<string, unknown> = {}) {
+function entryLayout(platform: string, bottomTop: () => number | null, session: Record<string, unknown> = {},
+  lastRow?: () => { top: number, height: number } | null) {
   const Timeline = loadUtsClass('pages/message/components/chat-view-runtime/chat-timeline.uts', 'ChatTimeline', {
     ...chatTimelineImports, nextTick: (fn: () => void) => Promise.resolve().then(fn),
     createListDiagnosticPerformance: () => ({}),
     uni: { ...chatTimelineImports.uni, getElementById: (id: string) => {
       if (id === 'im-chat-body') return { getBoundingClientRect: () => ({ top: 100, height: 600 }) };
+      if (id.startsWith('msg-')) {
+        const rect = lastRow?.();
+        return rect ? { getBoundingClientRect: () => rect } : null;
+      }
       const top = bottomTop();
       return id === 'chat-bottom' && top != null ? { getBoundingClientRect: () => ({ top, height: 2 }) } : null;
     } },
@@ -93,6 +98,238 @@ function entryLayout(platform: string, bottomTop: () => number | null, session: 
   timeline.scheduleJumpLatestCheck = vi.fn();
   return timeline;
 }
+
+it.each(['APP-ANDROID', 'APP-IOS', 'APP-HARMONY'])('follows asynchronous message height changes only while the entry still targets the bottom on %s', platform => {
+  const timeline = entryLayout(platform, () => 698);
+  timeline.listSettled.value = true;
+  timeline.scrollAnchor.value = 'chat-bottom';
+  timeline.scrollToBottom = vi.fn();
+  timeline.scheduleChatWindowMeasure = vi.fn();
+  timeline.handleChatContentResize();
+  timeline.handleChatContentResize();
+  expect(timeline.scrollToBottom).toHaveBeenCalledTimes(2);
+  expect(timeline.scrollToBottom).toHaveBeenCalledWith(true);
+  timeline.entryFollowLatest = false;
+  timeline.handleChatContentResize();
+  timeline.entryFollowLatest = true;
+  timeline.scrollAnchor.value = 'msg-10';
+  timeline.handleChatContentResize();
+  timeline.scrollAnchor.value = 'chat-bottom';
+  timeline.unreadLocating = true;
+  timeline.handleChatContentResize();
+  timeline.unreadLocating = false;
+  timeline.historyLock.value = true;
+  timeline.handleChatContentResize();
+  timeline.historyLock.value = false;
+  timeline.view.session.isChatActive = () => false;
+  timeline.handleChatContentResize();
+  expect(timeline.scrollToBottom).toHaveBeenCalledTimes(2);
+  expect(timeline.scheduleChatWindowMeasure).toHaveBeenCalledTimes(7);
+});
+
+it('resumes following resized content after the user explicitly returns to the latest message', () => {
+  const timeline = entryLayout('APP-ANDROID', () => 698);
+  timeline.view.gestures = { pageTapSwallowed: () => false };
+  timeline.listSettled.value = true;
+  timeline.entryFollowLatest = false;
+  timeline.scrollToBottom = vi.fn();
+  timeline.scheduleChatWindowMeasure = vi.fn();
+  timeline.handleJumpLatest();
+  expect(timeline.entryFollowLatest).toBe(true);
+  expect(timeline.scrollToBottom).toHaveBeenCalledOnce();
+  timeline.scrollAnchor.value = 'chat-bottom';
+  timeline.handleChatContentResize();
+  expect(timeline.scrollToBottom).toHaveBeenLastCalledWith(true);
+});
+
+it.each([false, true])('small unread entry follows the bottom only if user did not touch: %s', async touched => {
+  const timeline = entryLayout('APP-ANDROID', () => 698);
+  timeline.view.session.isChatCurrent = () => true;
+  timeline.unreadViewportRead = true;
+  timeline.entryUnreadSnapshot = 1;
+  timeline.entryUserTouched = touched;
+  timeline.scrollToBottom = vi.fn();
+  await timeline.locateFirstUnread();
+  expect(timeline.scrollToBottom).toHaveBeenCalledOnce();
+  expect(timeline.entryFollowLatest).toBe(!touched);
+});
+
+it.each(['APP-ANDROID', 'APP-IOS', 'APP-HARMONY'])('reveals a stable last row before the retry on %s', async platform => {
+  vi.useFakeTimers();
+  try {
+    const timeline = entryLayout(platform, () => 698, {}, () => ({ top: 600, height: 98 }));
+    timeline.scrollToBottom();
+    await vi.advanceTimersByTimeAsync(32);
+    expect(timeline.listSettled.value).toBe(false);
+    await vi.advanceTimersByTimeAsync(32);
+    expect(timeline.listSettled.value).toBe(true);
+    await vi.advanceTimersByTimeAsync(360);
+    expect(timeline.scheduleJumpLatestCheck).toHaveBeenCalledOnce();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it('waits for the final message to appear and stop resizing even when the anchor is visible', async () => {
+  vi.useFakeTimers();
+  try {
+    let row: { top: number, height: number } | null = null;
+    const timeline = entryLayout('APP-HARMONY', () => 698, {}, () => row);
+    timeline.scrollToBottom();
+    await vi.advanceTimersByTimeAsync(20);
+    row = { top: 600, height: 98 };
+    await vi.advanceTimersByTimeAsync(20);
+    row = { top: 300, height: 398 };
+    await vi.advanceTimersByTimeAsync(20);
+    expect(timeline.listSettled.value).toBe(false);
+    await vi.advanceTimersByTimeAsync(20);
+    expect(timeline.listSettled.value).toBe(true);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it('retries a measured offscreen row early and waits for two bottom samples', async () => {
+  vi.useFakeTimers();
+  try {
+    let top = 1200;
+    const timeline = entryLayout('APP-HARMONY', () => top, {},
+      () => top > 700 ? null : { top: top - 80, height: 80 });
+    let anchor = '', writes = 0;
+    Object.defineProperty(timeline.scrollAnchor, 'value', {
+      get: () => anchor,
+      set: (v: string) => { anchor = v; if (v && ++writes == 2) top = 698; },
+    });
+    timeline.scrollToBottom();
+    await vi.advanceTimersByTimeAsync(40);
+    expect(writes).toBe(2);
+    expect(timeline.listSettled.value).toBe(false);
+    await vi.advanceTimersByTimeAsync(25);
+    expect(timeline.listSettled.value).toBe(true);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it('confirms a last row that becomes measurable just before the retry deadline', async () => {
+  vi.useFakeTimers();
+  try {
+    let ready = false;
+    const timeline = entryLayout('APP-IOS', () => 698, {}, () => ready ? { top: 635, height: 63 } : null);
+    timeline.scrollToBottom();
+    await vi.advanceTimersByTimeAsync(130);
+    ready = true;
+    await vi.advanceTimersByTimeAsync(20);
+    expect(timeline.listSettled.value).toBe(false);
+    await vi.advanceTimersByTimeAsync(15);
+    expect(timeline.listSettled.value).toBe(true);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it.each([false, true])('keeps an in-flight bottom check only for unchanged sync (changed=%s)', async changed => {
+  vi.useFakeTimers();
+  try {
+    const timeline = entryLayout('APP-ANDROID', () => 698, { isChatCurrent: () => true },
+      () => ({ top: 600, height: 98 }));
+    timeline.resetNewMsgTipForEntry = vi.fn();
+    timeline.silentSyncLatest = async () => {
+      if (changed) timeline.messages.value = [new ImMsgRow(), new ImMsgRow()];
+    };
+    timeline.scrollToBottom();
+    await vi.advanceTimersByTimeAsync(25);
+    await timeline.settleAfterSync(true);
+    await vi.advanceTimersByTimeAsync(20);
+    expect(timeline.listSettled.value).toBe(!changed);
+    await vi.advanceTimersByTimeAsync(30);
+    expect(timeline.listSettled.value).toBe(true);
+    expect(timeline.scheduleJumpLatestCheck).toHaveBeenCalledOnce();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it.each(['APP-ANDROID', 'APP-IOS', 'APP-HARMONY'])('resumes the pending first anchor after a hide between native writes on %s', async platform => {
+  vi.useFakeTimers();
+  try {
+    const noop = () => {};
+    const Session = loadUtsClass('pages/message/components/chat-view-runtime/chat-session.uts', 'ChatSession', {
+      ...chatTimelineImports, getImSessionStamp: () => 's', unbindChatTabsContext: noop,
+      cancelAndroidChatVideoInlineLayout: noop, clearChatNewMsgTipJumpHandler: noop, setChatVideoFullscreen: noop,
+    }, platform);
+    const timeline = entryLayout(platform, () => 698, {}, () => ({ top: 600, height: 98 }));
+    Object.assign(timeline, {
+      historyDiagnostics: { stopScroll: noop }, recordChatLifecycle: noop, endLocateLoading: noop,
+      markNewMsgTipSeen: noop, saveScrollMemo: noop,
+    });
+    const Gestures = loadUtsClass('pages/message/components/chat-view-runtime/chat-gestures.uts', 'ChatGestures', {
+      ...chatTimelineImports, startChatVideoBackSwipe: noop, finishChatVideoBackSwipe: noop,
+      resetChatSwipeClickGuard: noop, markChatSwipeClickSwallowed: noop,
+    }, platform);
+    const longPress = vi.fn();
+    const gestures = new Gestures({ timeline, messageActions: { handleMsgLongPress: longPress } });
+    const drawer = vi.fn();
+    gestures.moreDrawerRef.value = { $callMethod: drawer };
+    const session = new Session({
+      timeline, composer: { closeGuidePromptSheet: noop, flushChatDraft: noop, toolPressedKey: {} },
+      media: { cancelChatVideoFullscreenSettle: noop, chatAudio: { onHide: noop }, pauseChatVideos: noop },
+      voiceInput: { stopVoiceWaveTimer: noop, voiceStage: { value: 'editing' } }, gestures,
+      realtime: { readReporter: { clearTimer: noop, flushReadReportOnLeave: noop } },
+      keyboard: { stopAndroidImePolling: noop, clearKbWatchdog: noop, cancelIosKbDebounce: noop, cancelIosKbShortHold: noop },
+    });
+    session.pageVisible = true;
+    const finger = { identifier: 1, screenX: 40, screenY: 110, clientX: 40, clientY: 110 };
+    gestures.handlePageTouchStart({ touches: [finger] });
+    gestures.handlePageTouchEnd({ touches: [], changedTouches: [{ ...finger, screenY: 60 }] });
+    expect(gestures.pageTapSwallowed()).toBe(true);
+    gestures.handleMsgTouchStart({ msgId: '10' }, { touches: [finger] });
+    timeline.scrollToBottom();
+    timeline.scrollToAnchorWithSettle('msg-10');
+    // Both writes are queued. Hide after the old value is cleared but before nextTick.
+    session.onPageHide();
+    expect(drawer).toHaveBeenCalledWith('dismiss');
+    expect(gestures.pageTapSwallowed()).toBe(false);
+    await vi.advanceTimersByTimeAsync(600);
+    expect(longPress).not.toHaveBeenCalled();
+    expect(timeline.listSettled.value).toBe(false);
+    expect(timeline.deferredAnchor).toBe('msg-10');
+    session.pageVisible = true;
+    timeline.scrollToAnchorWithSettle(timeline.deferredAnchor);
+    await vi.advanceTimersByTimeAsync(400);
+    expect(timeline.scrollAnchor.value).toBe('msg-10');
+    expect(timeline.listSettled.value).toBe(true);
+    session.onPageHide();
+    expect(timeline.deferredAnchor).toBe('');
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it('rejects stale entry probes on a new target, a cancelled entry or hidden preloading', async () => {
+  vi.useFakeTimers();
+  try {
+    const row = () => ({ top: 180, height: 70 });
+    const replaced = entryLayout('APP-IOS', () => 250, {}, row);
+    const cancelled = entryLayout('APP-ANDROID', () => 250, {}, row);
+    const preload = entryLayout('APP-HARMONY', () => 250, {
+      isChatActive: () => false, allowsHiddenEntrySettle: () => true,
+    }, row);
+    for (const timeline of [replaced, cancelled, preload]) timeline.scrollToBottom();
+    await vi.advanceTimersByTimeAsync(25);
+    replaced.scrollToAnchorWithSettle('msg-10');
+    cancelled.cancelSettle();
+    await vi.advanceTimersByTimeAsync(90);
+    for (const timeline of [replaced, cancelled, preload]) expect(timeline.listSettled.value).toBe(false);
+    await vi.advanceTimersByTimeAsync(300);
+    expect(replaced.scrollAnchor.value).toBe('msg-10');
+    expect(replaced.listSettled.value).toBe(true);
+    expect(preload.listSettled.value).toBe(true);
+    expect(cancelled.listSettled.value).toBe(false);
+  } finally {
+    vi.useRealTimers();
+  }
+});
 
 it('快捷任务卡在已显示的聊天里展开后重新贴底，用户改看历史后不再跟随回执', async () => {
   vi.useFakeTimers();
@@ -247,6 +484,129 @@ it("allows retrying failed older history pages without resetting the chat", asyn
 
   await timeline.loadHistory(0);
   expect(timeline.loadFailed.value).toBe(true);
+});
+
+function firstPageFixture(platform: string, bodyHeight = 0, rowOffset = 0) {
+  const Timeline = loadUtsClass('pages/message/components/chat-view-runtime/chat-timeline.uts', 'ChatTimeline', {
+    ...chatTimelineImports,
+    uni: { ...chatTimelineImports.uni, getElementById: (id: string) => {
+      if (id === 'chat-window-origin') return { getBoundingClientRect: () => ({ top: 90 - rowOffset }) };
+      if (id === 'im-chat-body' && bodyHeight > 0) return { scrollTop: 0, getBoundingClientRect: () => ({ top: 90, height: bodyHeight }) };
+      return null;
+    } },
+    setTimeout: () => 1, createListDiagnosticPerformance: () => ({ observeWindowFlush: vi.fn() }),
+  }, platform);
+  const restore = vi.fn();
+  const timeline = new Timeline({
+    session: { isChatActive: () => true, convId: { value: 'test' }, isGroupLike: { value: true } },
+    presentation: { isMine: () => false, dividerTimeOf: (i: number) => i === 0 ? '12:00' : '' },
+    gestures: { cancelChatRowPress: vi.fn() },
+    media: { restoreCachedChatWindowRow: restore, releaseChatWindowRow: vi.fn(), refreshChatWindowMedia: vi.fn() },
+  });
+  const rows = Array.from({ length: 20 }, (_, i) => Object.assign(new ImMsgRow(), {
+    msgId: String(i + 1), msgType: 'video', videoUrl: '/video/' + i, status: 1, videoAspect: 9 / 16,
+  }));
+  timeline.messages.value = rows;
+  // Harmony waits for first paint. The other apps may run onPageShow before the rows watcher.
+  if (platform === 'APP-HARMONY') timeline.syncChatWindowRows();
+  return { timeline, rows, restore };
+}
+
+it.each(['APP-ANDROID', 'APP-IOS', 'APP-HARMONY'])('mounts the latest viewport first and restores older rows on %s', platform => {
+  const { timeline, rows, restore } = firstPageFixture(platform);
+  // Cached onPageShow or a network watcher can update the list before the anchor is written.
+  timeline.updateChatWindow(platform === 'APP-HARMONY');
+  const { start, end } = timeline.chatRenderWindow.value;
+  // 800px viewport plus overscan fits three tall videos. Avoid mounting another screenful.
+  expect(end - start).toBe(3);
+  expect(end).toBe(rows.length);
+  expect(timeline.chatRows.value.count).toBe(20);
+  expect(timeline.chatRows.value.entries[0].spacerStyle.height).toBe(timeline.chatRowOffsets.at(start) + 'px');
+  expect(timeline.chatRows.value.entries.at(-1).message).toBe(rows.at(-1));
+  timeline.putChatAnchorInWindow('chat-bottom');
+  expect(restore).toHaveBeenCalledTimes(end - start);
+  expect(timeline.isChatRowDetailed('1')).toBe(false);
+  timeline.listSettled.value = true;
+  // The first touch takes over the bottom anchor even during the entry transition.
+  expect(timeline.shouldPullHistoryFromTop()).toBe(false);
+  timeline.chatScrolling.value = true;
+  const nextOffset = (start - 1) * (320 + 18 + 23) + 34;
+  timeline.chatLastScrollTop = nextOffset;
+  timeline.updateChatWindow();
+  const expanded = timeline.chatRenderWindow.value.start;
+  expect(expanded).toBeLessThan(start);
+  expect(timeline.chatRowOffsets.at(start - 1)).toBe(nextOffset);
+  timeline.chatLastScrollTop = timeline.chatRowOffsets.at(rows.length) - 800;
+  timeline.updateChatWindow();
+  expect(timeline.chatRenderWindow.value.start).toBe(expanded);
+  timeline.chatLastScrollTop = 0;
+  timeline.updateChatWindow();
+  expect(timeline.chatRows.value.entries[0].message).toBe(rows[0]);
+  expect(timeline.shouldPullHistoryFromTop()).toBe(true);
+  expect(timeline.chatRenderWindow.value.end).toBe(rows.length);
+  expect(restore).toHaveBeenCalledTimes(rows.length);
+  timeline.putChatAnchorInWindow('msg-15');
+  expect(timeline.isChatRowDetailed('15')).toBe(true);
+});
+
+it.each(['APP-HARMONY', 'APP-ANDROID', 'APP-IOS'])('keeps the visible tail after a silent native scroll on %s', platform => {
+  const { timeline, restore } = firstPageFixture(platform, 640, 20 * 361 + 34 - 640);
+  timeline.scheduleJumpLatestCheck = vi.fn();
+  timeline.putChatAnchorInWindow('chat-bottom');
+  timeline.settlingAnchor = 'chat-bottom';
+  const mounted = restore.mock.calls.length;
+  timeline.finishSettle();
+  timeline.cancelChatWindowMeasure();
+  timeline.measureChatWindow();
+  timeline.updateChatWindow(true);
+  expect(restore).toHaveBeenCalledTimes(mounted);
+  expect(timeline.shouldPullHistoryFromTop()).toBe(false);
+  timeline.chatLastScrollTop = 0;
+  timeline.chatScrolling.value = true;
+  timeline.updateChatWindow();
+  expect(timeline.chatRenderWindow.value.start).toBe(0);
+});
+
+it('uses the actual list height for text and falls back safely during transitions', () => {
+  for (const height of [0, 50, 640]) {
+    const { timeline, rows } = firstPageFixture('APP-HARMONY', height);
+    timeline.messages.value = rows.map(row => Object.assign(new ImMsgRow(), {
+      msgId: row.msgId, msgType: 'text', bodyText: 'hello',
+    }));
+    timeline.putChatAnchorInWindow('chat-bottom');
+    timeline.updateChatWindow(true);
+    const { start, end } = timeline.chatRenderWindow.value;
+    expect((end - start) * 56).toBeGreaterThanOrEqual(800);
+    if (height === 640) expect(end - start).toBeLessThan(18);
+    if (height === 0) expect((end - start) * 56).toBeGreaterThanOrEqual(1000);
+  }
+});
+
+it('expands the first window when measured rows are shorter than cached video estimates', () => {
+  const { timeline, rows } = firstPageFixture('APP-IOS');
+  timeline.putChatAnchorInWindow('chat-bottom');
+  const { start, end } = timeline.chatRenderWindow.value;
+  for (let i = start; i < end; i++) {
+    timeline.chatMeasuredHeights.set(rows[i].msgId, 126);
+    timeline.chatRowOffsets.setHeight(i, 126);
+  }
+  timeline.updateChatWindow();
+  const expanded = timeline.chatRenderWindow.value.start;
+  expect(expanded).toBeLessThan(start);
+  expect(timeline.chatRowOffsets.at(end) - timeline.chatRowOffsets.at(expanded)).toBeGreaterThanOrEqual(1000);
+});
+
+it('leaves short conversations and unread or search entry targets fully addressable', () => {
+  for (const scenario of ['short', 'unread', 'search', 'collapsed']) {
+    const { timeline, rows } = firstPageFixture('APP-ANDROID');
+    if (scenario === 'short') rows.splice(3);
+    if (scenario === 'unread') timeline.unreadViewportRead = true;
+    if (scenario === 'search') timeline.pendingJumpId = '1';
+    if (scenario === 'collapsed') rows.slice(1).forEach(row => { row.revoked = true; });
+    timeline.syncChatWindowRows();
+    timeline.updateChatWindow(true);
+    expect(timeline.chatRenderWindow.value).toMatchObject({ start: 0, end: rows.length });
+  }
 });
 
 it('keeps the live history window bounded and tracks only actual window updates', () => {
@@ -556,4 +916,60 @@ it("keeps visible rows complete throughout deep history pagination", () => {
   expect(visible.some((entry: { message: ImMsgRow }) => entry.message.msgId === "400")).toBe(true);
   expect(visible.every((entry: { message: ImMsgRow }) => timeline.isChatRowDetailed(entry.message.msgId))).toBe(true);
   expect(timeline.messages.value).toHaveLength(500);
+});
+
+it("retries a failed first page once when reconnect precedes the failure callback", async () => {
+  const f = fixture(null);
+  f.history.mockImplementation(async () => {
+    f.timeline.handleRetry(true);
+    throw new Error("network");
+  });
+  await f.initHistory();
+  expect(f.history).toHaveBeenCalledTimes(2);
+  expect(f.timeline.loadFailed.value).toBe(true);
+  expect(f.timeline.loading.value).toBe(false);
+  f.history.mockResolvedValue(undefined);
+  f.timeline.handleRetry();
+  await Promise.resolve();
+  expect(f.history).toHaveBeenCalledTimes(3);
+  expect(f.timeline.loadFailed.value).toBe(false);
+});
+
+it.each(['APP-IOS', 'APP-ANDROID', 'APP-HARMONY'])('%s 在页面先于 App 恢复时重放一次挂起的定位，不抢走已显示会话的阅读位置', async platform => {
+  vi.useFakeTimers();
+  try {
+    let active = false;
+    const revision = { value: 0 };
+    let resume: () => void;
+    const Timeline = loadUtsClass('pages/message/components/chat-view-runtime/chat-timeline.uts', 'ChatTimeline', {
+      ...chatTimelineImports, createListDiagnosticPerformance: () => ({}), nextTick: (fn: () => void) => Promise.resolve().then(fn),
+      appForegroundRevision: revision,
+      watch: (get: () => unknown, cb: () => void) => {
+        const before = get();
+        revision.value++;
+        if (get() !== before) resume = cb;
+      },
+    }, platform);
+    const timeline = new Timeline({ session: {
+      isChatCurrent: () => true, chatInitialized: true, isChatActive: () => active, allowsHiddenEntrySettle: () => false,
+    } });
+    timeline.recordChatLifecycle = vi.fn();
+    timeline.putChatAnchorInWindow = vi.fn();
+    timeline.scheduleJumpLatestCheck = vi.fn();
+    timeline.watchChatWindow();
+    timeline.scrollToAnchorWithSettle('msg-10');
+    resume!();
+    expect(timeline.deferredAnchor).toBe('msg-10');
+    active = true;
+    resume!();
+    resume!();
+    await vi.advanceTimersByTimeAsync(400);
+    expect(timeline.listSettled.value).toBe(true);
+    expect(timeline.scrollAnchor.value).toBe('msg-10');
+    timeline.entryFollowLatest = false;
+    resume!();
+    expect(timeline.putChatAnchorInWindow).toHaveBeenCalledTimes(1);
+  } finally {
+    vi.useRealTimers();
+  }
 });

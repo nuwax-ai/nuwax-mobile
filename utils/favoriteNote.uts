@@ -1,0 +1,799 @@
+/**
+ * 笔记编辑器的轻量格式逻辑（与聊天页格式横条同口径）：
+ * - B/I/S/U 状态在保存时按行包装 Markdown 标记
+ * - 有序 / 无序列表作用于最后一行前缀
+ */
+import { FavoriteRow, extractFavoriteDetailLinkUrl } from "@/utils/favorite.uts";
+import {
+  extractFavoriteDetailBodyText,
+  extractFavoriteDetailFileUrl,
+  extractFavoriteDetailFileName,
+  extractFavoriteEditableText,
+  extractFavoriteVideoUrl,
+} from "@/utils/favoriteDetail.uts";
+function olPrefixLen(line: string): number {
+  let i = 0;
+  while (i < line.length && i < 3 && line.charAt(i) >= "0" && line.charAt(i) <= "9") {
+    i++;
+  }
+  if (i > 0 && i + 1 < line.length && line.charAt(i) == "." && line.charAt(i + 1) == " ") {
+    return i + 2;
+  }
+  return 0;
+}
+
+function ulPrefixLen(line: string): number {
+  if (line.length >= 2 && line.charAt(0) == "-" && line.charAt(1) == " ") {
+    return 2;
+  }
+  return 0;
+}
+
+export function applyNoteMarks(
+  text: string,
+  bold: boolean,
+  italic: boolean,
+  strike: boolean,
+  underline: boolean,
+): string {
+  if (!bold && !italic && !strike && !underline) {
+    return text;
+  }
+  const lines = text.split("\n");
+  for (let i = 0; i < lines.length; i++) {
+    const rawLine = lines[i];
+    if (rawLine.trim().length == 0) {
+      continue;
+    }
+    const olCut = olPrefixLen(rawLine);
+    const ulCut = ulPrefixLen(rawLine);
+    const cut = olCut > 0 ? olCut : ulCut;
+    const prefix = rawLine.substring(0, cut);
+    let l = rawLine.substring(cut);
+    if (underline) {
+      l = `<u>${l}</u>`;
+    }
+    if (strike) {
+      l = `~~${l}~~`;
+    }
+    if (italic) {
+      l = `*${l}*`;
+    }
+    if (bold) {
+      l = `**${l}**`;
+    }
+    lines[i] = prefix + l;
+  }
+  return lines.join("\n");
+}
+
+/** 富文本编辑器行内样式片段（Markdown ↔ Quill delta 互转用）。 */
+export class NoteEditorRun {
+  text: string = "";
+  bold: boolean = false;
+  italic: boolean = false;
+  strike: boolean = false;
+  underline: boolean = false;
+}
+
+/** delta 转回 Markdown 的结果：含可见纯文本与映射后的 Markdown 光标位置。 */
+export class NoteEditorDeltaResult {
+  markdown: string = "";
+  plainText: string = "";
+  cursor: number = 0;
+}
+
+/** 编辑器选区/光标处的样式态（同步底部 B/I/S/U 高亮）。 */
+export class NoteEditorMarks {
+  editorId: string = "";
+  bold: boolean = false;
+  italic: boolean = false;
+  strike: boolean = false;
+  underline: boolean = false;
+}
+
+/** 笔记富文本编辑器内容变更（value 为 Markdown 文本，cursor 为 Markdown 坐标）。 */
+export class NoteEditorChange {
+  value: string = "";
+  cursor: number = -1;
+}
+
+function appendNoteRun(
+  runs: NoteEditorRun[],
+  text: string,
+  bold: boolean,
+  italic: boolean,
+  strike: boolean,
+  underline: boolean,
+): void {
+  if (text.length == 0) {
+    return;
+  }
+  if (runs.length > 0) {
+    const last = runs[runs.length - 1];
+    if (last.bold == bold && last.italic == italic && last.strike == strike && last.underline == underline &&
+      !last.text.includes("\n") && !text.includes("\n")) {
+      last.text += text;
+      return;
+    }
+  }
+  const run = new NoteEditorRun();
+  run.text = text;
+  run.bold = bold;
+  run.italic = italic;
+  run.strike = strike;
+  run.underline = underline;
+  runs.push(run);
+}
+
+/** 把笔记 Markdown 行内标记（**、*、~~、<u>）解析成带样式的可见文本片段。 */
+export function noteMarkdownToRuns(text: string): NoteEditorRun[] {
+  const runs = [] as NoteEditorRun[];
+  const lines = text.split("\n");
+  for (let li = 0; li < lines.length; li++) {
+    const line = lines[li];
+    let bold = false;
+    let italic = false;
+    let strike = false;
+    let underline = false;
+    let buffer = "";
+    let i = 0;
+    while (i < line.length) {
+      const ch = line.charAt(i);
+      if (ch == "<") {
+        const next3 = line.substring(i, i + 3).toLowerCase();
+        const next4 = line.substring(i, i + 4).toLowerCase();
+        if (next3 == "<u>") {
+          if (buffer.length > 0) {
+            appendNoteRun(runs, buffer, bold, italic, strike, underline);
+            buffer = "";
+          }
+          underline = true;
+          i += 3;
+          continue;
+        }
+        if (next4 == "</u>") {
+          if (buffer.length > 0) {
+            appendNoteRun(runs, buffer, bold, italic, strike, underline);
+            buffer = "";
+          }
+          underline = false;
+          i += 4;
+          continue;
+        }
+      }
+      if (ch == "~" && i + 1 < line.length && line.charAt(i + 1) == "~") {
+        if (buffer.length > 0) {
+          appendNoteRun(runs, buffer, bold, italic, strike, underline);
+          buffer = "";
+        }
+        strike = !strike;
+        i += 2;
+        continue;
+      }
+      if (ch == "*") {
+        if (buffer.length > 0) {
+          appendNoteRun(runs, buffer, bold, italic, strike, underline);
+          buffer = "";
+        }
+        if (i + 1 < line.length && line.charAt(i + 1) == "*") {
+          bold = !bold;
+          i += 2;
+        } else {
+          italic = !italic;
+          i += 1;
+        }
+        continue;
+      }
+      buffer += ch;
+      i++;
+    }
+    if (buffer.length > 0) {
+      appendNoteRun(runs, buffer, bold, italic, strike, underline);
+    }
+    if (li + 1 < lines.length) {
+      appendNoteRun(runs, "\n", false, false, false, false);
+    }
+  }
+  return runs;
+}
+
+/** 笔记 Markdown 的可见纯文本（去掉行内标记，保留换行）。 */
+export function noteMarkdownPlainText(text: string): string {
+  const runs = noteMarkdownToRuns(text);
+  let out = "";
+  for (let i = 0; i < runs.length; i++) {
+    out += runs[i].text;
+  }
+  return out;
+}
+
+function noteMarkdownOpenLen(bold: boolean, italic: boolean, strike: boolean, underline: boolean): number {
+  let n = 0;
+  if (underline) n += 3;
+  if (strike) n += 2;
+  if (italic) n += 1;
+  if (bold) n += 2;
+  return n;
+}
+
+function noteMarkdownWrapRun(
+  text: string,
+  bold: boolean,
+  italic: boolean,
+  strike: boolean,
+  underline: boolean,
+): string {
+  let out = text;
+  if (underline) out = `<u>${out}</u>`;
+  if (strike) out = `~~${out}~~`;
+  if (italic) out = `*${out}*`;
+  if (bold) out = `**${out}**`;
+  return out;
+}
+
+function noteAttrEnabled(attrs: any | null, key: string): boolean {
+  if (attrs == null) return false;
+  let value: any | null = null;
+  try {
+    value = (attrs as UTSJSONObject)[key];
+  } catch (_e) {
+    return false;
+  }
+  if (value == null || value == false) return false;
+  if (typeof value == "boolean") return `${value}` == "true";
+  return `${value}` == "true" || `${value}` == "1";
+}
+
+/** 把笔记 Markdown 转成 Quill delta：行内样式落到 attributes，行尾保留换行节点。 */
+export function noteMarkdownToDelta(markdown: string): UTSJSONObject {
+  const runs = noteMarkdownToRuns(markdown);
+  const ops = [] as UTSJSONObject[];
+  for (let i = 0; i < runs.length; i++) {
+    const run = runs[i];
+    const parts = run.text.split("\n");
+    for (let p = 0; p < parts.length; p++) {
+      const part = parts[p];
+      if (part.length > 0) {
+        const op = new UTSJSONObject();
+        op["insert"] = part;
+        let attrs: UTSJSONObject | null = null;
+        if (run.bold) {
+          if (attrs == null) attrs = new UTSJSONObject();
+          attrs["bold"] = true;
+        }
+        if (run.italic) {
+          if (attrs == null) attrs = new UTSJSONObject();
+          attrs["italic"] = true;
+        }
+        if (run.strike) {
+          if (attrs == null) attrs = new UTSJSONObject();
+          attrs["strike"] = true;
+        }
+        if (run.underline) {
+          if (attrs == null) attrs = new UTSJSONObject();
+          attrs["underline"] = true;
+        }
+        if (attrs != null) op["attributes"] = attrs;
+        ops.push(op);
+      }
+      if (p + 1 < parts.length) {
+        const nl = new UTSJSONObject();
+        nl["insert"] = "\n";
+        ops.push(nl);
+      }
+    }
+  }
+  const terminal = new UTSJSONObject();
+  terminal["insert"] = "\n";
+  ops.push(terminal);
+  const delta = new UTSJSONObject();
+  delta["ops"] = ops;
+  return delta;
+}
+
+class NoteDeltaMarkdownBuilder {
+  markdown: string = "";
+  plain: string = "";
+  cursorPlain: number = -1;
+  cursorMarkdown: number = 0;
+  cursorSet: boolean = false;
+  pendingText: string = "";
+  pendingBold: boolean = false;
+  pendingItalic: boolean = false;
+  pendingStrike: boolean = false;
+  pendingUnderline: boolean = false;
+
+  placeCursor(): void {
+    if (this.cursorSet || this.cursorPlain < 0) return;
+    if (this.cursorPlain >= this.plain.length && this.cursorPlain < this.plain.length + this.pendingText.length) {
+      const offset = this.cursorPlain - this.plain.length;
+      this.cursorMarkdown = this.markdown.length +
+        noteMarkdownOpenLen(this.pendingBold, this.pendingItalic, this.pendingStrike, this.pendingUnderline) + offset;
+      this.cursorSet = true;
+    }
+  }
+
+  flush(): void {
+    if (this.pendingText.length == 0) return;
+    this.placeCursor();
+    this.markdown += noteMarkdownWrapRun(
+      this.pendingText,
+      this.pendingBold,
+      this.pendingItalic,
+      this.pendingStrike,
+      this.pendingUnderline,
+    );
+    this.plain += this.pendingText;
+    this.pendingText = "";
+  }
+
+  appendSegment(text: string, bold: boolean, italic: boolean, strike: boolean, underline: boolean): void {
+    if (text.length == 0) return;
+    if (this.pendingText.length > 0 && (this.pendingBold != bold || this.pendingItalic != italic ||
+      this.pendingStrike != strike || this.pendingUnderline != underline)) {
+      this.flush();
+    }
+    this.pendingBold = bold;
+    this.pendingItalic = italic;
+    this.pendingStrike = strike;
+    this.pendingUnderline = underline;
+    this.pendingText += text;
+  }
+
+  appendText(text: string, bold: boolean, italic: boolean, strike: boolean, underline: boolean): void {
+    if (text.length == 0) return;
+    let start = 0;
+    for (let i = 0; i <= text.length; i++) {
+      if (i == text.length || text.charAt(i) == "\n") {
+        const segment = text.substring(start, i);
+        if (segment.length > 0) {
+          this.appendSegment(segment, bold, italic, strike, underline);
+        }
+        if (i < text.length) {
+          this.flush();
+          this.markdown += "\n";
+          this.plain += "\n";
+        }
+        start = i + 1;
+      }
+    }
+  }
+
+  finish(): NoteEditorDeltaResult {
+    this.flush();
+    if (!this.cursorSet) {
+      if (this.cursorPlain < 0) {
+        this.cursorMarkdown = 0;
+      } else {
+        this.cursorMarkdown = this.markdown.length;
+      }
+    }
+    if (this.markdown.endsWith("\n")) {
+      this.markdown = this.markdown.substring(0, this.markdown.length - 1);
+    }
+    if (this.plain.endsWith("\n")) {
+      this.plain = this.plain.substring(0, this.plain.length - 1);
+    }
+    let cursor = this.cursorMarkdown;
+    if (cursor < 0) cursor = 0;
+    if (cursor > this.markdown.length) cursor = this.markdown.length;
+    const result = new NoteEditorDeltaResult();
+    result.markdown = this.markdown;
+    result.plainText = this.plain;
+    result.cursor = cursor;
+    return result;
+  }
+}
+
+function noteDeltaOpsOf(delta: any | null): any[] | null {
+  if (delta == null) return null;
+  let opsRaw: any | null = null;
+  try {
+    opsRaw = (delta as UTSJSONObject)["ops"];
+  } catch (_e) {
+    return null;
+  }
+  if (opsRaw == null || !Array.isArray(opsRaw)) return null;
+  return opsRaw as any[];
+}
+
+/** 把 Quill delta 转回笔记 Markdown；可选传入可见文本坐标的光标，映射为 Markdown 坐标。 */
+export function noteDeltaToMarkdown(delta: any | null, cursorPlain: number = -1): NoteEditorDeltaResult {
+  const builder = new NoteDeltaMarkdownBuilder();
+  builder.cursorPlain = cursorPlain;
+  const ops = noteDeltaOpsOf(delta);
+  if (ops == null) {
+    return builder.finish();
+  }
+  for (let i = 0; i < ops.length; i++) {
+    const op = ops[i] as UTSJSONObject | null;
+    if (op == null) continue;
+    let insertRaw: any | null = null;
+    try {
+      insertRaw = op["insert"];
+    } catch (_e) {
+      insertRaw = null;
+    }
+    if (insertRaw == null || typeof insertRaw != "string") continue;
+    let attrs: any | null = null;
+    try {
+      attrs = op["attributes"];
+    } catch (_e) {
+      attrs = null;
+    }
+    const bold = noteAttrEnabled(attrs, "bold");
+    const italic = noteAttrEnabled(attrs, "italic");
+    const strike = noteAttrEnabled(attrs, "strike");
+    const underline = noteAttrEnabled(attrs, "underline");
+    builder.appendText(`${insertRaw}`, bold, italic, strike, underline);
+  }
+  return builder.finish();
+}
+
+/** delta 的可见纯文本（去掉 Quill 末尾换行）。 */
+export function noteDeltaPlainText(delta: any | null): string {
+  const result = noteDeltaToMarkdown(delta);
+  return result.plainText;
+}
+
+export function noteListKindOf(text: string): string {
+  const lines = text.split("\n");
+  const tail = lines.length > 0 ? lines[lines.length - 1] : "";
+  if (olPrefixLen(tail) > 0) {
+    return "ol";
+  }
+  if (ulPrefixLen(tail) > 0) {
+    return "ul";
+  }
+  return "";
+}
+
+export function toggleNoteListPrefix(text: string, kind: string): string {
+  const lines = text.split("\n");
+  const last = lines.length - 1;
+  const line = lines[last];
+  const olCut = olPrefixLen(line);
+  const ulCut = ulPrefixLen(line);
+  const cut = olCut > 0 ? olCut : ulCut;
+  const rest = cut > 0 ? line.substring(cut) : line;
+  if (kind == "ol") {
+    if (olCut > 0) {
+      lines[last] = rest;
+    } else {
+      let n = 0;
+      for (let i = last - 1; i >= 0; i--) {
+        if (olPrefixLen(lines[i]) > 0 || ulPrefixLen(lines[i]) > 0) {
+          n++;
+        } else {
+          break;
+        }
+      }
+      lines[last] = `${n + 1}. ${rest}`;
+    }
+  } else {
+    if (ulCut > 0) {
+      lines[last] = rest;
+    } else {
+      lines[last] = `- ${rest}`;
+    }
+  }
+  return lines.join("\n");
+}
+
+/** 从收藏选择页选中的一行转为插入笔记的文本。 */
+export function favoriteRowNoteLine(row: FavoriteRow): string {
+  if (row.itemType == "link") {
+    if (row.linkUrl.length > 0) {
+      return row.linkUrl;
+    }
+  }
+  if (row.itemType == "chat_record") {
+    const parts = [] as string[];
+    if (row.primaryText.length > 0) {
+      parts.push(row.primaryText);
+    }
+    for (let i = 0; i < row.previewLines.length && i < 2; i++) {
+      if (row.previewLines[i].length > 0) {
+        parts.push(row.previewLines[i]);
+      }
+    }
+    if (parts.length > 0) {
+      return parts.join("\n");
+    }
+  }
+  if (row.itemType == "text") {
+    if (row.summary.length > 0) {
+      return row.summary;
+    }
+    if (row.title.length > 0) {
+      return row.title;
+    }
+  }
+  if (row.linkUrl.length > 0) {
+    return row.linkUrl;
+  }
+  if (row.title.length > 0) {
+    return row.title;
+  }
+  return row.primaryText;
+}
+
+function readDetailField(raw: any | null, key: string): string {
+  if (raw == null) return "";
+  try {
+    const obj = raw as UTSJSONObject;
+    const value = obj[key];
+    return value != null ? `${value}`.trim() : "";
+  } catch (_e) {
+    return "";
+  }
+}
+
+function isSafeNoteAttachmentUrl(url: string): boolean {
+  return url.startsWith("https://") || url.startsWith("http://") || url.startsWith("/api/f/");
+}
+
+function favoriteRowItemType(row: FavoriteRow, detail: any | null): string {
+  const detailType = readDetailField(detail, "itemType");
+  return detailType.length > 0 ? detailType : row.itemType;
+}
+
+/** 收藏中的文件附件最终落地地址（详情优先，列表字段兜底）。 */
+export function favoriteRowFileAttachmentUrl(row: FavoriteRow, detail: any | null = null): string {
+  if (favoriteRowItemType(row, detail) != "file") return "";
+  const detailUrl = detail != null ? extractFavoriteDetailFileUrl(detail) : "";
+  if (isSafeNoteAttachmentUrl(detailUrl)) return detailUrl;
+  if (isSafeNoteAttachmentUrl(row.linkUrl)) return row.linkUrl;
+  return "";
+}
+
+/** 收藏文件附件大小：详情/列表字段优先，缺失返回 0。 */
+export function favoriteRowFileSize(row: FavoriteRow, detail: any | null = null): number {
+  const raw = readDetailField(detail, "fileSize");
+  if (raw.length > 0) {
+    const n = parseFloat(raw);
+    if (!isNaN(n) && n > 0) return n;
+  }
+  return row.fileSize > 0 ? row.fileSize : 0;
+}
+
+/**
+ * 从收藏选择页选中的一行转为可插入笔记的 Markdown/文本：
+ * - 笔记：完整正文（含已有附件 Markdown）；
+ * - 链接收藏：直接返回链接地址；
+ * - 图片/视频/文件：转为对应附件 Markdown，插入后按笔记资源渲染并支持点击/长按；
+ * - 文本/聊天记录：沿用原有文本拼接。
+ */
+export function favoriteRowNoteContent(row: FavoriteRow, detail: any | null = null): string {
+  const itemType = favoriteRowItemType(row, detail);
+  const isNote = row.isNote || itemType == "markdown";
+  if (isNote) {
+    const detailText = detail != null ? extractFavoriteEditableText(detail) : null;
+    if (detailText != null && detailText.trim().length > 0) return detailText;
+    if (row.summary.trim().length > 0) return row.summary;
+    if (row.title.trim().length > 0) return row.title;
+    return row.primaryText;
+  }
+  if (itemType == "link") {
+    const detailUrl = detail != null ? extractFavoriteDetailLinkUrl(detail) : "";
+    if (detailUrl.length > 0) return detailUrl;
+    if (row.linkUrl.length > 0) return row.linkUrl;
+    if (row.plainLinkUrl.length > 0) return row.plainLinkUrl;
+    return favoriteRowNoteLine(row);
+  }
+  if (itemType == "image") {
+    let url = detail != null ? extractFavoriteDetailFileUrl(detail) : "";
+    if (!isSafeNoteAttachmentUrl(url) && isSafeNoteAttachmentUrl(row.linkUrl)) url = row.linkUrl;
+    if (!isSafeNoteAttachmentUrl(url) && isSafeNoteAttachmentUrl(row.coverUrl)) url = row.coverUrl;
+    if (isSafeNoteAttachmentUrl(url)) return `![image](${url})`;
+    return favoriteRowNoteLine(row);
+  }
+  if (itemType == "video") {
+    let url = detail != null ? extractFavoriteVideoUrl(detail) : "";
+    if (!isSafeNoteAttachmentUrl(url) && isSafeNoteAttachmentUrl(row.linkUrl)) url = row.linkUrl;
+    if (isSafeNoteAttachmentUrl(url)) return `![video](${url})`;
+    return favoriteRowNoteLine(row);
+  }
+  if (itemType == "audio") {
+    let url = detail != null ? extractFavoriteDetailFileUrl(detail) : "";
+    if (!isSafeNoteAttachmentUrl(url) && detail != null) url = extractFavoriteVideoUrl(detail);
+    if (!isSafeNoteAttachmentUrl(url) && isSafeNoteAttachmentUrl(row.linkUrl)) url = row.linkUrl;
+    if (isSafeNoteAttachmentUrl(url)) return `![audio](${url})`;
+    return favoriteRowNoteLine(row);
+  }
+  if (itemType == "file") {
+    const url = favoriteRowFileAttachmentUrl(row, detail);
+    if (url.length > 0) {
+      let fileName = detail != null ? extractFavoriteDetailFileName(detail, "") : "";
+      if (fileName.length == 0) fileName = row.fileName.length > 0 ? row.fileName : row.title;
+      if (fileName.length == 0) fileName = "file";
+      return `[${fileName}](${url})`;
+    }
+    return favoriteRowNoteLine(row);
+  }
+  if (itemType == "text") {
+    const detailText = detail != null ? extractFavoriteDetailBodyText(detail) : "";
+    if (detailText.trim().length > 0) return detailText;
+    return favoriteRowNoteLine(row);
+  }
+  return favoriteRowNoteLine(row);
+}
+
+/** 详情页用类型名称替代媒体文件名。普通文档保留名称。 */
+export function favoriteMediaLabelKey(name: string, mimeType: string = ""): string {
+  const mime = mimeType.trim().toLowerCase();
+  const file = name.trim().toLowerCase();
+  if (mime.startsWith("image/") || /\.(avif|bmp|gif|heic|heif|ico|jpe?g|png|svg|tiff?|webp)$/.test(file)) {
+    return "Mobile.Favorite.typeImage";
+  }
+  if (mime.startsWith("audio/") || /\.(aac|amr|flac|m4a|mp3|oga|ogg|opus|wav|wma)$/.test(file)) {
+    return "Mobile.Favorite.noteRecording";
+  }
+  if (mime.startsWith("video/") || /\.(3gp|avi|m4v|mkv|mov|mp4|mpeg|mpg|webm|wmv)$/.test(file)) {
+    return "Mobile.Favorite.typeVideo";
+  }
+  return "";
+}
+
+export class FavoriteNoteBlock {
+  kind: string = "text";
+  text: string = "";
+  url: string = "";
+  start: number = 0;
+  end: number = 0;
+}
+
+/** 笔记里的首个图片/视频附件（列表卡片缩略图用）。 */
+export class FavoriteNoteMedia {
+  kind: string = "";
+  url: string = "";
+}
+
+function appendNoteParagraph(blocks: FavoriteNoteBlock[], text: string): void {
+  if (text.trim().length == 0) return;
+  const block = new FavoriteNoteBlock();
+  block.text = text;
+  blocks.push(block);
+}
+
+/** 识别独立或与正文同一行的附件，保留原始编辑范围。 */
+export function splitFavoriteNote(text: string): FavoriteNoteBlock[] {
+  const blocks = [] as FavoriteNoteBlock[];
+  const lines = text.split("\n");
+  const attachment = /(?:\*|~|<u>)*(!?)\[([^\]\r\n]*)\]\(((?:[^()\r\n]|\([^()\r\n]*\))+)\)(?:\*|~|<\/u>)*/;
+  let fence = "";
+  let offset = 0;
+  let paragraphStart = 0;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const lineStart = offset;
+    offset += line.length + (i + 1 < lines.length ? 1 : 0);
+    const trimmed = line.trim();
+    if (trimmed.startsWith("```") || trimmed.startsWith("~~~")) {
+      const marker = trimmed.substring(0, 3);
+      if (fence == marker) fence = "";
+      else if (fence.length == 0) fence = marker;
+      continue;
+    }
+    if (fence.length > 0 || line.indexOf("](") < 0) continue;
+    let cursor = 0;
+    while (cursor < line.length) {
+      const remaining = line.substring(cursor);
+      const match = attachment.exec(remaining);
+      if (match == null) break;
+      const token: string = match[0] ?? "";
+      if (token.length == 0) break;
+      const start = cursor + remaining.indexOf(token);
+      const end = start + token.length;
+      cursor = end;
+      const url = (match[3] ?? "").trim();
+      if (!(url.startsWith("https://") || url.startsWith("http://") || url.startsWith("/api/f/"))) continue;
+      const label = (match[2] ?? "").trim();
+      const embedded = match[1] == "!";
+      let mediaType = favoriteMediaLabelKey(label);
+      if (mediaType.length == 0) mediaType = favoriteMediaLabelKey(url.split("?")[0].split("#")[0]);
+      if (!embedded && url.indexOf("/api/f/") < 0 && mediaType.length == 0) continue;
+
+      const block = new FavoriteNoteBlock();
+      const kind = label.toLowerCase();
+      if ((embedded && kind == "video") || mediaType == "Mobile.Favorite.typeVideo") block.kind = "video";
+      else if ((embedded && kind == "audio") || mediaType == "Mobile.Favorite.noteRecording") block.kind = "audio";
+      else if (embedded || mediaType == "Mobile.Favorite.typeImage") block.kind = "image";
+      else block.kind = "file";
+      block.text = label;
+      block.url = url;
+      block.start = lineStart + (line.substring(0, start).trim().length == 0 ? 0 : start);
+      block.end = lineStart + (line.substring(end).trim().length == 0 ? line.length : end);
+      const paragraphEnd = block.start > paragraphStart && text.charAt(block.start - 1) == "\n" ? block.start - 1 : block.start;
+      appendNoteParagraph(blocks, text.substring(paragraphStart, paragraphEnd));
+      blocks.push(block);
+      paragraphStart = text.charAt(block.end) == "\n" ? block.end + 1 : block.end;
+    }
+  }
+  appendNoteParagraph(blocks, text.substring(paragraphStart));
+  return blocks;
+}
+
+/** 只提取完整且正文没有的附件引用，供详情摘要补充预览。 */
+export function favoriteNoteSummaryAttachments(summary: string, body: string): string {
+  const existing = new Set<string>();
+  const bodyBlocks = splitFavoriteNote(body);
+  for (let i = 0; i < bodyBlocks.length; i++) {
+    if (bodyBlocks[i].url.length > 0) existing.add(bodyBlocks[i].url);
+  }
+  const preview = [] as string[];
+  const summaryBlocks = splitFavoriteNote(summary);
+  for (let i = 0; i < summaryBlocks.length; i++) {
+    const block = summaryBlocks[i];
+    if (block.url.length == 0 || existing.has(block.url)) continue;
+    existing.add(block.url);
+    preview.push(summary.substring(block.start, block.end));
+  }
+  return preview.join("\n");
+}
+
+/** 笔记是否包含音频/录音附件。 */
+export function favoriteNoteHasAudio(text: string): boolean {
+  const blocks = splitFavoriteNote(text);
+  for (let i = 0; i < blocks.length; i++) {
+    if (blocks[i].kind == "audio") return true;
+  }
+  return false;
+}
+
+export function extractFavoriteNoteFirstMedia(text: string): FavoriteNoteMedia {
+  const media = new FavoriteNoteMedia();
+  const blocks = splitFavoriteNote(text);
+  for (let i = 0; i < blocks.length; i++) {
+    const block = blocks[i];
+    if (block.kind == "image" || block.kind == "video") {
+      media.kind = block.kind;
+      media.url = block.url;
+      return media;
+    }
+  }
+  return media;
+}
+
+/** 正文分段可编辑，附件行以原始范围保留在保存用的文本中。 */
+export function splitFavoriteNoteEditor(text: string): FavoriteNoteBlock[] {
+  const parsed = splitFavoriteNote(text);
+  const blocks = [] as FavoriteNoteBlock[];
+  let start = 0;
+  for (let i = 0; i < parsed.length; i++) {
+    const block = parsed[i];
+    if (block.kind == "text") continue;
+    const section = new FavoriteNoteBlock();
+    section.start = start;
+    section.end = block.start > start && text.charAt(block.start - 1) == "\n" ? block.start - 1 : block.start;
+    section.text = text.substring(section.start, section.end);
+    // 相邻附件间没有实际文案时不生成空文本段，避免插入新资源后残留空行。
+    if (section.text.length > 0) {
+      blocks.push(section);
+    }
+    block.text = text.substring(block.start, block.end);
+    blocks.push(block);
+    start = text.charAt(block.end) == "\n" ? block.end + 1 : block.end;
+  }
+  const tail = new FavoriteNoteBlock();
+  tail.start = start;
+  tail.end = text.length;
+  tail.text = text.substring(start);
+  blocks.push(tail);
+  return blocks;
+}
+
+// 长按资源气泡弹出后，抬手可能仍触发子组件的点击预览：短时间内屏蔽媒体点击。
+let favoriteNoteMediaTapBlockedUntil = 0;
+
+export function blockFavoriteNoteMediaTap(durationMs: number = 600): void {
+  const until = Date.now() + (durationMs > 0 ? durationMs : 600);
+  if (until > favoriteNoteMediaTapBlockedUntil) {
+    favoriteNoteMediaTapBlockedUntil = until;
+  }
+}
+
+export function isFavoriteNoteMediaTapBlocked(): boolean {
+  return Date.now() < favoriteNoteMediaTapBlockedUntil;
+}

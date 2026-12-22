@@ -39,7 +39,7 @@ describe("会话任务入口", () => {
     const schedule = chatTabDefOf(CHAT_TAB_SCHEDULE)!;
     expect(isChatTabAllowedIn(schedule, false, false, false)).toBe(true);
     expect(isChatTabAllowedIn(schedule, false, true, false)).toBe(true);
-    expect(isChatTabAllowedIn(schedule, true, false, false)).toBe(false);
+    expect(isChatTabAllowedIn(schedule, true, false, false)).toBe(true);
     expect(isChatTabAllowedIn(schedule, false, false, true)).toBe(false);
   });
 

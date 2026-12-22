@@ -257,3 +257,16 @@ it("samples history-page timing and retains failures inside the sample interval"
   expect(fixture.record.mock.calls[1][2]).toContain("result=failed source_ms=400 apply_ms=0");
   chat.lifecycle("dispose", "hidden", 60);
 });
+
+it("samples mounted chat rows at commit without changing the initial data count or timing", async () => {
+  let mounted = 0;
+  const list = createListDiagnosticPerformance("/pages/message/chat", null, () => mounted);
+  list.start();
+  now += 40;
+  list.timedDataReady("cache", 20, now, now, 20);
+  mounted = 8;
+  now += 70;
+  await Promise.resolve();
+  expect(fixture.record).toHaveBeenCalledWith("list_initial_data", "/pages/message/chat",
+    expect.stringMatching(/rows=20 ui_commit_ms=110 .*rendered_rows=8 .*flush_ms=70/));
+});

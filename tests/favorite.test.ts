@@ -829,6 +829,16 @@ describe("收藏列表", () => {
     expect(truncated[1].secondaryText).toBe("带薪年假美滋滋~");
   });
 
+  it("笔记卡片隐藏行中被摘要截断的粗体标记并保留原文", () => {
+    const summary = "您婆婆哦**信心";
+    const rows = parseFavoriteListData({ items: [
+      { id: "94", itemType: "markdown", title: "记录 ***粗斜体", summary },
+      { id: "95", itemType: "text", title: "算式", summary: "计算 2**3 的值" },
+    ] }, new Date()).rows;
+    expect(rows[0]).toMatchObject({ primaryText: "记录 粗斜体", secondaryText: "您婆婆哦信心", summary });
+    expect(rows[1].secondaryText).toBe("计算 2**3 的值");
+  });
+
   it("笔记工具栏：列表前缀切换与保存时按行包装样式", () => {
     expect(toggleNoteListPrefix("第一行", "ol")).toBe("1. 第一行");
     expect(noteListKindOf("1. 第一行")).toBe("ol");

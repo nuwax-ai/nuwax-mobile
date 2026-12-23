@@ -23,13 +23,14 @@ function setup(platform: string) {
   const preview = vi.fn();
   const native = vi.fn(() => true);
   const save = vi.fn(async () => {});
+  const favorite = vi.fn(async () => {});
   const uni = { getSystemInfoSync: () => ({ windowWidth: 400, pixelRatio: 3 }), getFileSystemManager: () => ({ statSync: () => [{ stats: { size: 10 } }] }), showLoading: vi.fn(), hideLoading: vi.fn(), showToast: vi.fn(), showActionSheet: vi.fn() };
   const Preview = loadUtsClass("pages/message/components/chat-view-runtime/chat-media-preview.uts", "ChatMediaPreview", {
     ref: (value: unknown) => ({ value }), uni, t: (key: string) => key,
     isRemoteSvgUrl: () => false, isAuthProtectedFileUrl: (url: string) => url.startsWith("/api/f/"),
     getImSessionStamp: () => stamp, getLocalMediaCacheRevision: () => 0, resolveLocalMediaFile: cache, lookupLocalMediaFile: lookup, peekVerifiedLocalChatImage: (url: string) => entries.get(`${stamp}|${url}`) ?? "", IMAGE_CHAT_WIDTH: 448, imageWidthVariant: (url: string, width: number) => url.startsWith("/api/f/s3/") ? `${url}?w=${width}` : url, fetchAuthProtectedFileAkUrl: sign,
     downloadAuthProtectedFileToTemp: download, downloadPreviewImageToTemp: nativeDownload,
-    previewImageCompat: preview, openNativeImageViewer: native, savePreviewImageToAlbumInApp: save,
+    previewImageCompat: preview, openNativeImageViewer: native, savePreviewImageToAlbumInApp: save, favoriteResource: favorite,
   }, platform);
   const convId = { value: "conversation" };
   const view = new Preview({
@@ -37,7 +38,7 @@ function setup(platform: string) {
     timeline: { messages: { value: [row] } }, media: { chatMediaOrigins: new Map([[thumbnail, origin]]) },
     gestures: { rowPressFired: false, pageTapSwallowed: () => false }, messageActions: { multiGuard: () => false },
   });
-  return { row, view, origin, entries, cache, lookup, sign, download, nativeDownload, preview, native, save, uni, switchAccount: () => { stamp = "bob"; }, leave: () => { convId.value = "other"; } };
+  return { row, view, origin, entries, cache, lookup, sign, download, nativeDownload, preview, native, save, favorite, uni, switchAccount: () => { stamp = "bob"; }, leave: () => { convId.value = "other"; } };
 }
 
 it("uses the Android original cache without changing native viewer or local files", async () => {
@@ -139,11 +140,43 @@ it("loads the original on zoom and never replaces it with a late preview", async
   expect(s.view.harmonyPreviewUpgrade.value).toBe("/cache/original.jpg");
 });
 
-it("saves the original resource, and ignores a save after changing account", () => {
+it("runs Harmony preview actions on the original image through the in-page menu", () => {
   const s = setup("APP-HARMONY");
   s.entries.set(`alice|${s.origin}?w=448`, "/cache/bubble.jpg");
   s.view.handleImageMsgTap(s.row);
-  s.view.saveHarmonyPreviewImage();
+  s.view.openHarmonyPreviewActions();
+  expect(s.view.harmonyPreviewActionsVisible.value).toBe(true);
+  expect(s.uni.showActionSheet).not.toHaveBeenCalled();
+  expect(s.view.harmonyPreviewBase.value).toBe("/cache/bubble.jpg");
+  s.view.selectHarmonyPreviewAction(0);
+  expect(s.save).toHaveBeenCalledWith(s.origin);
+  expect(s.view.harmonyPreviewActionsVisible.value).toBe(false);
+  s.view.openHarmonyPreviewActions();
+  s.view.selectHarmonyPreviewAction(1);
+  expect(s.favorite).toHaveBeenCalledWith(s.origin, "", "image");
+  expect(s.view.harmonyPreviewVisible.value).toBe(true);
+});
+
+it.each(["dismiss", "change image", "change account"])("ignores a Harmony preview action after %s", (change) => {
+  const s = setup("APP-HARMONY");
+  s.entries.set(`alice|${s.origin}`, "/cache/original.jpg");
+  s.view.view.timeline.messages.value.push(Object.assign(new ImMsgRow(), { msgType: "image", imageUrl: "/local/other.jpg" }));
+  s.view.handleImageMsgTap(s.row);
+  s.view.openHarmonyPreviewActions();
+  if (change === "dismiss") expect(s.view.dismissHarmonyPreviewActions()).toBe(true);
+  if (change === "change image") s.view.showHarmonyPreviewImage(1);
+  if (change === "change account") s.switchAccount();
+  s.view.selectHarmonyPreviewAction(0);
+  expect(s.save).not.toHaveBeenCalled();
+  expect(s.view.harmonyPreviewActionsVisible.value).toBe(false);
+  expect(s.view.harmonyPreviewVisible.value).toBe(true);
+});
+
+it("uses the native action sheet on iOS and ignores a save after changing account", () => {
+  const s = setup("APP-IOS");
+  s.entries.set(`alice|${s.origin}`, "/cache/original.jpg");
+  s.view.handleImageMsgTap(s.row);
+  s.view.openHarmonyPreviewActions();
   const callback = s.uni.showActionSheet.mock.calls[0][0].success;
   callback({ tapIndex: 0 });
   expect(s.save).toHaveBeenCalledWith(s.origin);

@@ -1,0 +1,1 @@
+import{az as s}from"./index-ueWNg8ed.js";class t{constructor(){this.userId="",this.displayName="",this.avatar=""}}let a=null,n="";function r(){n!=s()&&(a=null,n=s())}function e(s,n,e){if(r(),0==s.length)return null;const i=new t;i.userId=s,i.displayName=n,i.avatar=e,a=i}function i(){return r(),a}export{t as C,i as g,e as s};

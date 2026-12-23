@@ -1,1 +1,0 @@
-import{d as e,u as s,a as t,b as a,n,g as r,dr as l,_ as u}from"./index-IhuCSo-y.js";const d=e({__name:"safety-zone",props:{addHeight:{type:Number,default:0}},setup(e){const d=l();return(l=null,o=null)=>{const p=u;return s(d)>0?(t(),a(p,new UTSJSONObject({key:0,style:n({height:s(d)+e.addHeight+"px"})}),null,8,["style"])):r("",!0)}}});export{d as _};

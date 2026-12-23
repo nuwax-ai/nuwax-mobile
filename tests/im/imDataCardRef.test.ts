@@ -34,3 +34,13 @@ it("发送投票保留 int64 精度和安全转义，拒绝错误标识", async 
   expect(buildImVoteRefEnvelope("1,\"msgType\":\"text\"", "1", "c", "d")).toBeNull();
   expect(buildImVoteRefEnvelope("1", "9223372036854775808", "c", "d")).toBeNull();
 });
+
+it("发送待办引用只带 cardType 与 dataId，并保留会话雪花号", async () => {
+  const { buildImTodoRefEnvelope } = await import("@/utils/im/imDataCardRef");
+  const payload = buildImTodoRefEnvelope("238932773211996160", "3559", "client-1", "device-1");
+  expect(payload).toContain('"convId":238932773211996160');
+  expect(payload).toContain('"msgType":"todo"');
+  expect(JSON.parse(payload!).body).toEqual({ cardType: "todo", dataId: "3559" });
+  expect(payload).not.toContain('"kind":"todo"');
+  expect(buildImTodoRefEnvelope("1", "0", "c", "d")).toBeNull();
+});

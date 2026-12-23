@@ -1,6 +1,12 @@
 <template>
   <!-- 单个记忆 Tab 的列表：记忆分类 / 联系人列表 / 联系人名下记忆共用 -->
-  <view class="memory-pane">
+  <view
+    class="memory-pane"
+    @touchstart="onPaneTouchStart"
+    @touchmove="onPaneTouchMove"
+    @touchend="onPaneTouchEnd"
+    @touchcancel="onPaneTouchCancel"
+  >
     <!-- 首次加载 loading：列表尚未就绪且无数据时展示 -->
     <view v-if="(loading || !loaded) && items.length == 0" class="memory-pane__state">
       <text class="memory-pane__state-text">{{ t("Mobile.Common.loading") }}</text>
@@ -25,6 +31,7 @@
       @refresherrestore="onRefreshEnd"
       @refresherabort="onRefreshEnd"
       @scrolltolower="loadMore"
+      @touchmove="onPaneTouchMove"
     >
       <!-- 联系人 Tab：称呼 + 备注，右侧记忆条数 -->
       <view v-if="isContactList && items.length > 0" class="memory-pane__card">
@@ -54,7 +61,9 @@
             </view>
           </view>
           <text v-if="item.meta.length > 0" class="memory-pane__row-meta">{{ item.meta }}</text>
-          <svg-icon name="icon-a-Chevronright" size="14" unit="px" color="#c9cdd4" />
+          <view class="memory-pane__arrow">
+            <svg-icon name="icon-a-Chevronright" size="14" unit="px" color="#c9cdd4" />
+          </view>
           <view v-if="index < items.length - 1" class="memory-pane__row-divider"></view>
         </view>
       </view>
@@ -77,7 +86,7 @@
             <view class="memory-pane__cat-title-row">
               <text class="memory-pane__cat-title text-ellipsis" :lines="1">{{ item.content }}</text>
             </view>
-            <view v-if="item.sensitive || scopeTagsFor(item).length > 0 || hasStrengthTag(item) || metaTextFor(item).length > 0" class="memory-pane__cat-sub">
+            <view v-if="item.sensitive || scopeTagsFor(item).length > 0 || hasStrengthTag(item) || hasMetaInfo(item)" class="memory-pane__cat-sub">
               <view v-if="item.sensitive" class="memory-pane__cat-sensitive">
                 <text class="memory-pane__cat-sensitive-text">{{ t("Mobile.Memory.sensitive") }}</text>
               </view>
@@ -87,10 +96,15 @@
               <view v-if="hasStrengthTag(item)" class="memory-pane__cat-tag" :class="strengthTagClass(item)">
                 <text class="memory-pane__cat-tag-text" :class="strengthTagTextClass(item)">{{ strengthTagText(item) }}</text>
               </view>
-              <text v-if="metaTextFor(item).length > 0" class="memory-pane__cat-meta text-ellipsis" :lines="1">{{ metaTextFor(item) }}</text>
+              <view v-if="hasMetaInfo(item)" class="memory-pane__cat-meta-row">
+                <text v-if="sourceTextFor(item).length > 0" class="memory-pane__cat-meta text-ellipsis" :lines="1">{{ sourceTextFor(item) }}</text>
+                <text v-if="metaDateTextFor(item).length > 0" class="memory-pane__cat-meta-date">{{ metaDateTextFor(item) }}</text>
+              </view>
             </view>
           </view>
-          <svg-icon name="icon-a-Chevronright" size="14" unit="px" color="#c9cdd4" />
+          <view class="memory-pane__arrow">
+            <svg-icon name="icon-a-Chevronright" size="14" unit="px" color="#c9cdd4" />
+          </view>
         </view>
       </view>
       <view v-if="loadingMore" class="memory-pane__loading">
@@ -123,6 +137,8 @@
     memoryParseContactRows,
     memoryParseList,
     memoryPrimaryScope,
+    blockMemoryRowTap,
+    isMemoryRowTapBlocked,
   } from "../memoryHelpers.uts";
 
   const props = withDefaults(
@@ -171,6 +187,10 @@
   let currentPage = 1;
   let hasMore = false;
   let listSeq = 0;
+  let paneTouchStartX = 0;
+  let paneTouchStartY = 0;
+  let paneTouchTracking = false;
+  let paneTouchMoved = false;
 
   /** 可选 prop 归一为普通字符串，避免 Android 未传值时直接读 length 触发空指针。 */
   const categoryValue = computed((): string => {
@@ -281,16 +301,24 @@
     return translateFn("Mobile.Memory.createdMonthDay", toI18nParams(params), "");
   }
 
-  function metaTextFor(item: MemoryRow): string {
-    const parts: string[] = [];
-    if (item.sourceType.length > 0) {
-      parts.push(item.sourceType == "manual" ? t("Mobile.Memory.sourceManualShort") : item.sourceType);
+  function sourceTextFor(item: MemoryRow): string {
+    if (item.sourceType.length == 0) {
+      return "";
     }
+    return item.sourceType == "manual" ? t("Mobile.Memory.sourceManualShort") : item.sourceType;
+  }
+
+  /** 日期单独成元素不参与省略；来源存在时前面带分隔点。 */
+  function metaDateTextFor(item: MemoryRow): string {
     const dateText = createdDateLabel(item.created);
-    if (dateText.length > 0) {
-      parts.push(dateText);
+    if (dateText.length == 0) {
+      return "";
     }
-    return parts.join(" · ");
+    return sourceTextFor(item).length > 0 ? `· ${dateText}` : dateText;
+  }
+
+  function hasMetaInfo(item: MemoryRow): boolean {
+    return sourceTextFor(item).length > 0 || metaDateTextFor(item).length > 0;
   }
 
   const emptyTitleValue = computed((): string => {
@@ -460,11 +488,70 @@
     refreshing.value = false;
   }
 
+  function onPaneTouchStart(event: UniTouchEvent): void {
+    if (event == null || event.touches == null || event.touches.length == 0) {
+      paneTouchTracking = false;
+      paneTouchMoved = false;
+      return;
+    }
+    const touch = event.touches[0];
+    paneTouchStartX = touch.clientX;
+    paneTouchStartY = touch.clientY;
+    paneTouchTracking = true;
+    paneTouchMoved = false;
+  }
+
+  function finishPaneTouch(event: UniTouchEvent): void {
+    if (!paneTouchTracking) {
+      return;
+    }
+    paneTouchTracking = false;
+    let moved = paneTouchMoved;
+    paneTouchMoved = false;
+    if (!moved && event != null && event.changedTouches != null && event.changedTouches.length > 0) {
+      const touch = event.changedTouches[0];
+      const dx = Math.abs(touch.clientX - paneTouchStartX);
+      const dy = Math.abs(touch.clientY - paneTouchStartY);
+      moved = dx > 10 || dy > 10;
+    }
+    if (moved) {
+      blockMemoryRowTap();
+    }
+  }
+
+  function onPaneTouchEnd(event: UniTouchEvent): void {
+    finishPaneTouch(event);
+  }
+
+  function onPaneTouchCancel(event: UniTouchEvent): void {
+    finishPaneTouch(event);
+  }
+
+  /** 触摸位移超阈值即提前屏蔽行点击，避免 swiper 横滑或列表纵滚抬手后派生点击误开弹窗。 */
+  function onPaneTouchMove(event: UniTouchEvent): void {
+    if (!paneTouchTracking || event == null || event.touches == null || event.touches.length == 0) {
+      return;
+    }
+    const touch = event.touches[0];
+    const dx = Math.abs(touch.clientX - paneTouchStartX);
+    const dy = Math.abs(touch.clientY - paneTouchStartY);
+    if (dx > 10 || dy > 10) {
+      paneTouchMoved = true;
+      blockMemoryRowTap(200);
+    }
+  }
+
   function onAddContact(): void {
+    if (isMemoryRowTapBlocked()) {
+      return;
+    }
     emit("add-contact");
   }
 
   function openRow(item: MemoryRow): void {
+    if (isMemoryRowTapBlocked()) {
+      return;
+    }
     if (item.kind == "contact") {
       if (item.id.length == 0) {
         return;
@@ -660,6 +747,15 @@
     padding: 14px 0;
   }
 
+  .memory-pane__arrow {
+    flex-shrink: 0;
+    margin-left: 8px;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+  }
+
   .memory-pane__cat-icon {
     width: 34px;
     height: 34px;
@@ -710,11 +806,13 @@
     margin-top: 6px;
     display: flex;
     flex-direction: row;
-    flex-wrap: wrap;
+    flex-wrap: nowrap;
     align-items: center;
+    overflow: hidden;
   }
 
   .memory-pane__cat-tag {
+    flex-shrink: 0;
     margin-right: 6px;
     margin-bottom: 2px;
     padding: 2px 8px;
@@ -723,6 +821,7 @@
   }
 
   .memory-pane__cat-sensitive {
+    flex-shrink: 0;
     margin-right: 6px;
     margin-bottom: 2px;
     padding: 2px 8px;
@@ -768,17 +867,35 @@
     color: #9a99a3;
   }
 
+  .memory-pane__cat-meta-row {
+    flex: 1;
+    min-width: 0;
+    margin-bottom: 2px;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    overflow: hidden;
+  }
+
   .memory-pane__cat-meta {
+    flex-grow: 0;
     flex-shrink: 1;
     min-width: 0;
-    max-width: 100%;
-    margin-bottom: 2px;
+    margin-right: 4px;
     font-size: 12px;
     line-height: 17px;
     color: #9a99a3;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+  }
+
+  .memory-pane__cat-meta-date {
+    flex-shrink: 0;
+    font-size: 12px;
+    line-height: 17px;
+    color: #9a99a3;
+    white-space: nowrap;
   }
 
   .memory-pane__loading {

@@ -72,8 +72,15 @@ async function nuwaxDownloadFinish(webDownloadItem: harmonyWebView.WebDownloadIt
 function nuwaxTelRequest(request: harmonyWebView.WebSchemeHandlerRequest): boolean {
   const url = request.getRequestUrl();
   const phoneNumber = url.replace('tel:', '').trim();
-  call.makeCall(phoneNumber);
+  try {
+    call.makeCall(phoneNumber).catch(nuwaxTelFailed);
+  } catch (_error) {
+    console.warn('[harmony-webview] telephone request failed');
+  }
   return true;
+}
+function nuwaxTelFailed(_error: Error): void {
+  console.warn('[harmony-webview] telephone request failed');
 }
 export function createDownloadDelegate(): harmonyWebView.WebDownloadDelegate {
   const delegate = new harmonyWebView.WebDownloadDelegate();

@@ -15,7 +15,8 @@ function harness() {
   const open = vi.fn(async (path: string) => ({ fd: path }));
   const copyFile = vi.fn(async () => {});
   const close = vi.fn(async () => {});
-  const makeCall = vi.fn();
+  const makeCall = vi.fn(async () => {});
+  const warn = vi.fn();
   class Delegate {
     before: any; failed: any; finish: any;
     onBeforeDownload(cb: any) { this.before = cb; }
@@ -32,9 +33,9 @@ function harness() {
     harmonyWebView: { WebDownloadDelegate: Delegate, WebSchemeHandler: Handler },
     picker: { DocumentSaveOptions: Options, DocumentViewPicker: Picker },
     fs: { OpenMode: { READ_ONLY: 1, CREATE: 2, WRITE_ONLY: 4 }, open, copyFile, close },
-    getAbilityContext: () => ({}), getEnv: () => ({ TEMP_PATH: '/tmp' }), call: { makeCall },
+    getAbilityContext: () => ({}), getEnv: () => ({ TEMP_PATH: '/tmp' }), call: { makeCall }, console: { warn },
   });
-  return { api, save, open, copyFile, close, makeCall };
+  return { api, save, open, copyFile, close, makeCall, warn };
 }
 
 describe('鸿蒙 WebView 共享回调', () => {
@@ -55,6 +56,17 @@ describe('鸿蒙 WebView 共享回调', () => {
     expect(b.before).toBeTypeOf('function');
     expect(tb.start({ getRequestUrl: () => 'tel:10010' })).toBe(true);
     expect(makeCall).toHaveBeenLastCalledWith('10010');
+  });
+
+  it('拨号同步异常及异步拒绝均被处理，日志不包含电话号码', async () => {
+    const h = harness();
+    h.makeCall.mockImplementationOnce(() => { throw new Error('blocked'); })
+      .mockRejectedValueOnce(new Error('denied'));
+    const handler = h.api.createTelSchemeHandler();
+    expect(handler.start({ getRequestUrl: () => 'tel:10086' })).toBe(true);
+    expect(handler.start({ getRequestUrl: () => 'tel:10010' })).toBe(true);
+    await vi.waitFor(() => expect(h.warn).toHaveBeenCalledTimes(2));
+    expect(JSON.stringify(h.warn.mock.calls)).not.toMatch(/10086|10010/);
   });
 
   it('并发下载以 GUID 区分保存路径，完成后各自复制并关闭文件', async () => {

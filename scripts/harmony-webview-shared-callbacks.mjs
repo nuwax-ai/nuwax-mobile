@@ -8,8 +8,9 @@ const ORIGINAL_SHA256 = '518da5790cb74a31a2af6a2051925ae0d30ba47f308afebf6e4b6cd
 const PREVIOUS_PATCHED_SHA256 = [
   'e8184a9d55fb84d6f7f271b558f4dda0e4ffb5203f0c6c1b1ddf955dfdbfb95e',
   '5761f2e3ea1ea0cd63eb98edac1069a11ee5d812094b72b78653da36f7facb47',
+  '204c68e263dbb3f4366cd1ffefc91e2d8abe89a2e6d08645b83dec645109e16f',
 ];
-const PATCHED_SHA256 = '204c68e263dbb3f4366cd1ffefc91e2d8abe89a2e6d08645b83dec645109e16f';
+const PATCHED_SHA256 = '4e66a1c02cdf0c7bbfb62d8f9b295b04ad8b198d495a15137a71857804dea0c5';
 const digest = value => createHash('sha256').update(value).digest('hex');
 const patchFile = join(dirname(fileURLToPath(import.meta.url)), 'harmony-webview-shared-callbacks.ets');
 

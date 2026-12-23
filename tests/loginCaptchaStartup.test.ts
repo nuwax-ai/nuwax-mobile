@@ -26,6 +26,10 @@ function mount() {
   const apiTenantConfigWithUrl = vi.fn();
   const apiSendCode = vi.fn().mockResolvedValue({ code: '0001', message: 'rejected' });
   const apiLogin = vi.fn();
+  const clearAccessToken = vi.fn();
+  const saveAccessToken = vi.fn();
+  const redirectTo = vi.fn();
+  const showToast = vi.fn();
   const noop = () => {};
   let start!: () => void;
   let network!: (event: { isConnected: boolean }) => void;
@@ -53,14 +57,14 @@ function mount() {
     uni: {
       onNetworkStatusChange: (fn: typeof network) => { network = fn; return 17; },
       offNetworkStatusChange,
-      getStorageSync: () => '{"openCaptcha":0}', setStorageSync: noop, showToast: noop },
+      getStorageSync: () => '{"openCaptcha":0}', setStorageSync: noop, showToast },
     defineProps: () => ({}), ref: (value: unknown) => ({ value }),
     computed: (get: () => unknown) => ({ get value() { return get(); } }),
     onMounted: (fn: () => void) => { start = fn; }, onUnmounted: (fn: () => void) => cleanup.push(fn), watch, onResize: noop,
     getApiBaseUrl: () => baseUrl, getDefaultApiBaseUrl: () => 'https://example.test', hasConfiguredApiBaseUrl: () => false,
     normalizeApiBaseUrl: (url: string) => url, setApiBaseUrl: (url: string) => { baseUrl = url; return true; },
     resetApiBaseUrl: () => { baseUrl = 'https://example.test'; },
-    clearAccessToken: noop, trackDiagnostic: noop, AUTH_TRACE_SITE_SWITCHED: 'site-switch',
+    clearAccessToken, saveAccessToken, redirectTo, trackDiagnostic: noop, AUTH_TRACE_SITE_SWITCHED: 'site-switch',
     emptyI18nParams: noop, useI18n: () => ({ t: noop, ensureLangList: noop }), recordDiagnosticLoginShown: noop,
   };
   const page = runInNewContext(content, env);
@@ -81,7 +85,9 @@ function mount() {
   const foreground = () => { appForegroundRevision.value++; flush(); };
   const online = (isConnected: boolean) => network({ isConnected });
   const unmount = () => cleanup.forEach(fn => fn());
-  return { start, page, child, post, round, flush, online, unmount, foreground, isAppInBackground, offNetworkStatusChange, apiTenantConfig, apiTenantConfigWithUrl, apiSendCode, apiLogin };
+  return { start, page, child, post, round, flush, online, unmount, foreground, isAppInBackground, offNetworkStatusChange,
+    apiTenantConfig, apiTenantConfigWithUrl, apiSendCode, apiLogin, clearAccessToken, saveAccessToken, redirectTo, showToast,
+    getBaseUrl: () => baseUrl, setBaseUrl: (value: string) => { baseUrl = value; } };
 }
 
 describe('NW-049 App 首次发码', () => {
@@ -157,6 +163,89 @@ describe('NW-049 App 首次发码', () => {
       expect(f.page.loginPolicy.value).not.toBe('');
       expect(f.apiSendCode).not.toHaveBeenCalled();
       f.unmount();
+    } finally { vi.useRealTimers(); }
+  });
+
+  it.each(['enterprise', 'personal'])('离开页面后 %s 站点验证迟到，不修改站点或登录态', async site => {
+    const f = mount();
+    if (site === 'personal') {
+      f.setBaseUrl('https://enterprise.example.test');
+      f.page.domainConfigured.value = true;
+    }
+    f.apiTenantConfig.mockResolvedValue(ok(enabled));
+    f.start();
+    await settle();
+    let complete!: (value: object) => void;
+    f.apiTenantConfigWithUrl.mockReturnValueOnce(new Promise(resolve => { complete = resolve; }));
+    const before = f.getBaseUrl();
+    let validation: Promise<void>;
+    if (site === 'enterprise') {
+      f.page.handleEnterpriseLogin();
+      f.page.domainInput.value = 'https://new.example.test';
+      validation = f.page.handleValidateDomain();
+    } else {
+      validation = f.page.handlePersonalLogin();
+    }
+    f.unmount();
+    complete(ok(enabled));
+    await validation;
+    expect(f.getBaseUrl()).toBe(before);
+    expect(f.clearAccessToken).not.toHaveBeenCalled();
+    expect(f.showToast).not.toHaveBeenCalled();
+    expect(f.apiSendCode).not.toHaveBeenCalled();
+  });
+
+  it.each(['code', 'password'])('离开页面后 %s 请求返回，不提示、倒计时或登录', async mode => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
+    try {
+      const f = mount();
+      f.apiTenantConfig.mockResolvedValue(ok(enabled));
+      f.start();
+      await settle();
+      let complete!: (value: object) => void;
+      const pending = new Promise(resolve => { complete = resolve; });
+      if (mode === 'password') {
+        f.apiLogin.mockReturnValueOnce(pending);
+        f.child.handleLoginTypeChange('password', 0);
+        f.child.account.value = 'test';
+        f.child.password.value = 'example';
+        f.child.submitCurrentLogin();
+      } else {
+        f.apiSendCode.mockReturnValueOnce(pending);
+        f.child.handleGetCode();
+      }
+      f.post('verified');
+      expect(mode === 'password' ? f.apiLogin : f.apiSendCode).toHaveBeenCalledOnce();
+      f.unmount();
+      complete(ok({ token: 'test-token' }));
+      await settle();
+      expect(f.showToast).not.toHaveBeenCalled();
+      expect(f.saveAccessToken).not.toHaveBeenCalled();
+      expect(f.redirectTo).not.toHaveBeenCalled();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('密码登录成功提示后离开页面，取消尚未执行的保存和跳转', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const f = mount();
+      f.apiTenantConfig.mockResolvedValue(ok(enabled));
+      f.apiLogin.mockResolvedValue(ok({ token: 'test-token' }));
+      f.start();
+      await settle();
+      f.child.handleLoginTypeChange('password', 0);
+      f.child.account.value = 'test';
+      f.child.password.value = 'example';
+      f.child.submitCurrentLogin();
+      f.post('verified');
+      await settle();
+      expect(f.showToast).toHaveBeenCalledOnce();
+      f.unmount();
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(f.saveAccessToken).not.toHaveBeenCalled();
+      expect(f.redirectTo).not.toHaveBeenCalled();
+      expect(vi.getTimerCount()).toBe(0);
     } finally { vi.useRealTimers(); }
   });
 

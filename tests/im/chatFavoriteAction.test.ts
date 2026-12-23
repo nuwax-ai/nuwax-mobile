@@ -68,6 +68,22 @@ it("普通消息、链接卡片与撤回/未确认行保持原有收藏判定", 
   expect(actions.canFavoriteMsg(row({ msgType: "system" }))).toBe(false);
 });
 
+it("合并转发消息收藏仍走按消息收藏接口，不传 chat_record", async () => {
+  const add = vi.fn(async () => ({ code: "0000", data: null }));
+  const addChatRecord = vi.fn(async () => ({ code: "0000", data: null }));
+  const Actions = loadUtsClass("pages/message/components/chat-view-runtime/chat-message-actions.uts", "ChatMessageActions", {
+    ref: (value: unknown) => ({ value }), computed: (read: () => unknown) => ({ get value() { return read(); } }),
+    parseImTaskLinks, apiFavoriteAddImMessage: add, apiFavoriteAddChatRecord: addChatRecord,
+    apiResCode: (res: any) => res.code, apiResData: (res: any) => res.data, SUCCESS_CODE: "0000",
+    uni: { showToast: vi.fn() }, t: (key: string) => key,
+  }, "APP-ANDROID");
+  const actions = new Actions({ session: { convId: { value: "100" }, isChatCurrent: () => true },
+    presentation: { isConfirmedRow: () => true, isMine: () => true } });
+  await actions.handleActionFavorite(row({ msgId: "200", msgType: "merge_forward", mergeAllItems: [{ text: "hi" }] }));
+  expect(add).toHaveBeenCalledWith("100", "200");
+  expect(addChatRecord).not.toHaveBeenCalled();
+});
+
 it("会话位置长按收藏调用来源消息接口，收藏列表和详情沿用原位置", async () => {
   const point = Object.assign(new ImLocationCard(), { latitude: 30.5, longitude: 104.1, name: "广场", address: "成都" });
   const add = vi.fn(async () => ({ code: "0000", data: null }));

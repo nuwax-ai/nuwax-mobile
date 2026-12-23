@@ -141,3 +141,18 @@ it("位置转发的单个目标失败时保留其他目标结果并提示部分�
   expect(flow.notify.mock.calls).toEqual([["400"]]);
   expect(flow.toast).toHaveBeenCalledWith({ title: "Mobile.Message.forwardPartialFail", icon: "none" });
 });
+
+it("合并转发快照与发送请求携带发言人 senderId、senderType", () => {
+  const row = Object.assign(new ImMsgRow(), {
+    msgId: "200", msgType: "text", bodyText: "你好", senderId: "12345", senderType: 2,
+    senderName: "小屿", sendTime: 123, status: 1,
+  });
+  const snapshot = buildForwardSnapshot(row, new Map(), () => "你好");
+  const page = readFileSync("subpackages/pages/im-forward/im-forward.uvue", "utf8");
+  const helpers = page.slice(page.indexOf("  function isDecimalDigits"), page.indexOf("  /** 当前列表里按 key 找行"));
+  const buildItemsJson = new Function(`${transformSync(helpers, { loader: "ts" }).code};return buildItemsJson;`)();
+  const items = JSON.parse(buildItemsJson([snapshot]));
+  expect(items[0]).toMatchObject({
+    senderId: 12345, senderType: 2, senderName: "小屿", msgType: "text", text: "你好",
+  });
+});

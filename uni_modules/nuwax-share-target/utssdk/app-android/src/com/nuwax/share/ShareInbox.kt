@@ -69,11 +69,12 @@ object ShareInbox {
                 val outItems = JSONArray()
                 for (i in 0 until rawItems.length()) {
                     val item = rawItems.optJSONObject(i) ?: continue
-                    when (item.optString("kind", "")) {
-                        "text" -> {
+                    val kind = item.optString("kind", "")
+                    when (kind) {
+                        "text", "markdown" -> {
                             val text = item.optString("text", "")
                             if (text.isEmpty()) continue
-                            outItems.put(JSONObject().put("kind", "text").put("text", text))
+                            outItems.put(JSONObject().put("kind", kind).put("text", text))
                         }
                         "url" -> {
                             val url = item.optString("url", "")
@@ -103,6 +104,8 @@ object ShareInbox {
                     .put("id", id)
                     .put("createdAt", createdAt)
                     .put("items", outItems)
+                val shareAction = manifest.optString("action", "")
+                if (shareAction == "forward" || shareAction == "favorite") payload.put("action", shareAction)
                 val sourceAppId = manifest.optString("sourceAppId", "")
                 if (sourceAppId.isNotEmpty()) payload.put("sourceAppId", sourceAppId)
                 val sourceAppName = manifest.optString("sourceAppName", "")
@@ -200,15 +203,21 @@ object ShareInbox {
             subjectRaw.isNotEmpty() -> subjectRaw
             else -> ""
         }
-        if (text.isNotEmpty() && items.length() < MAX_ITEMS) {
-            val urlMatch = Regex("https?://[^\\s]+").find(textRaw)?.value
-            if (urlMatch != null) {
-                val title = subjectRaw.ifEmpty { textRaw.replace(urlMatch, "").trim() }
-                val urlItem = JSONObject().put("kind", "url").put("url", urlMatch.take(MAX_TEXT_LENGTH))
+        val htmlRaw = intent.getCharSequenceExtra(Intent.EXTRA_HTML_TEXT)?.toString().orEmpty()
+        if (text.isNotEmpty() || htmlRaw.isNotEmpty()) {
+            val markdown = intent.type == "text/markdown"
+            val urlPattern = Regex("""https?://[^\s<>"']+""", RegexOption.IGNORE_CASE)
+            val urlMatch = if (markdown) null else urlPattern.find(text)?.value
+                ?: Regex("""href\s*=\s*["'](https?://[^\s<>"']+)""", RegexOption.IGNORE_CASE)
+                    .find(htmlRaw)?.groupValues?.get(1)?.replace("&amp;", "&")
+            val shareUrl = urlMatch?.trimEnd('，', '。', '；', '！', '、', '）', '】', '》')
+            if (!shareUrl.isNullOrEmpty()) {
+                val title = subjectRaw.ifEmpty { text.replace(urlMatch ?: shareUrl, "").trim() }
+                val urlItem = JSONObject().put("kind", "url").put("url", shareUrl.take(MAX_TEXT_LENGTH))
                 if (title.isNotEmpty()) urlItem.put("text", title.take(MAX_TEXT_LENGTH))
                 items.put(urlItem)
-            } else {
-                items.put(JSONObject().put("kind", "text").put("text", text.take(MAX_TEXT_LENGTH)))
+            } else if (text.isNotEmpty()) {
+                items.put(JSONObject().put("kind", if (markdown) "markdown" else "text").put("text", text.take(MAX_TEXT_LENGTH)))
             }
         }
 
@@ -239,7 +248,7 @@ object ShareInbox {
         for (uri in candidateUris) {
             if (items.length() >= MAX_ITEMS) break
             if (!uris.add(uri.toString())) continue
-            val copied = copyUri(context, uri, filesDir, totalBytes) ?: continue
+            val copied = copyUri(context, uri, filesDir, totalBytes, intent.type) ?: continue
             totalBytes += copied.second
             items.put(JSONObject()
                 .put("kind", copied.first.kind)
@@ -281,15 +290,22 @@ object ShareInbox {
 
     private data class CopiedFile(val kind: String, val displayName: String, val storedName: String, val mime: String)
 
-    private fun copyUri(context: Context, uri: Uri, filesDir: File, alreadyBytes: Long): Pair<CopiedFile, Long>? {
+    private fun copyUri(context: Context, uri: Uri, filesDir: File, alreadyBytes: Long, intentMime: String?): Pair<CopiedFile, Long>? {
         val resolver = context.contentResolver
-        val mime = runCatching { resolver.getType(uri) }.getOrNull()?.takeIf { it.isNotBlank() }
-            ?: "application/octet-stream"
         var displayName = queryDisplayName(context, uri)
         if (displayName.isEmpty()) {
             displayName = uri.lastPathSegment?.substringAfterLast('/') ?: "shared"
         }
         displayName = sanitizeDisplayName(displayName)
+        val resolverMime = runCatching { resolver.getType(uri) }.getOrNull()
+        val nameMime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(displayName.substringAfterLast('.', "").lowercase(Locale.ROOT))
+        val mime = sequenceOf(resolverMime, nameMime, intentMime)
+            .filterNotNull()
+            .map { it.substringBefore(';').trim().lowercase(Locale.ROOT) }
+            .firstOrNull { it.contains('/') && !it.contains('*') && it != "application/octet-stream" }
+            ?: sequenceOf(resolverMime, intentMime).filterNotNull()
+                .firstOrNull { it == "image/*" || it == "video/*" || it == "audio/*" }
+            ?: "application/octet-stream"
         val ext = extensionFor(displayName, mime)
         val storedName = "${UUID.randomUUID().toString().replace("-", "")}.$ext"
         val dest = File(filesDir, storedName)

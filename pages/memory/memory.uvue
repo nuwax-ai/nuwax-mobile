@@ -80,7 +80,7 @@
     </view>
 
     <view class="memory__bottom" :style="bottomStyle">
-      <view class="memory__recent" @click="openRecent">
+      <view v-if="hasRecentMemories" class="memory__recent" @click="openRecent">
         <view class="memory__recent-icon">
           <!-- iconfont 时钟字形 hmtx lsb 与字形 xMin 不一致，渲染左偏约 1px，右移补偿后视觉居中 -->
           <view class="memory__recent-glyph">
@@ -99,6 +99,7 @@
     <memory-create-sheet
       ref="createSheetRef"
       :contact-id="contactIdValue"
+      :contact-name="contactNameValue"
       @saved="onMemoryCreated"
       @deleted="onMemoryCreated"
     />
@@ -115,8 +116,8 @@
   import MemoryContactCreateSheet from "./components/memory-contact-create-sheet.uvue";
   import { SUCCESS_CODE } from "@/constants/codes.constants";
   import { apiResCode, apiResData } from "@/utils/apiResponse";
-  import { apiMemoryRecentList, apiMemorySummary } from "@/servers/memory.uts";
-  import { MemoryListReq, MemorySummaryReq } from "@/types/interfaces/memory";
+  import { apiMemorySummary } from "@/servers/memory.uts";
+  import { MemorySummaryReq } from "@/types/interfaces/memory";
   import { emptyI18nParams, t as translateFn, toI18nParams } from "@/utils/i18n";
   import { getSafeAreaBottom, setCurrentPageNavigationBarTitle } from "@/utils/system";
   import {
@@ -150,9 +151,6 @@
    */
   const emptyTabs = ref<boolean[]>([true, true, true, true, true, true]);
   const recentCount = ref<string>("0");
-  /** 首页汇总返回的最近新增数（不分分类），联系人 Tab / 联系人模式使用。 */
-  const summaryRecentCount = ref<string>("0");
-  let recentCountSeq = 0;
   const tabScrollInto = ref<string>("");
   const tabRowWidthPx = ref<number>(0);
   const pageInstance = getCurrentInstance();
@@ -213,6 +211,11 @@
       style["width"] = `${tabRowWidthPx.value}px`;
     }
     return style;
+  });
+
+  const hasRecentMemories = computed((): boolean => {
+    const count = parseInt(recentCount.value);
+    return !isNaN(count) && count > 0;
   });
 
   const recentText = computed((): string => {
@@ -311,42 +314,8 @@
     }
     next[CONTACT_TAB_INDEX] = memoryReadCountText(obj["contactCount"]);
     tabCounts.value = next;
-    summaryRecentCount.value = memoryReadCountText(obj["recentAddedCount"]);
+    recentCount.value = memoryReadCountText(obj["recentAddedCount"]);
     scheduleMeasureTabRow();
-  }
-
-  /** 按当前顶部 Tab 刷新底部「最近新增 N 条」：分类 Tab 用 recent/list 的 category 过滤统计。 */
-  async function loadRecentCountForTab(): Promise<void> {
-    const seq = ++recentCountSeq;
-    if (contactMode.value || activeIndex.value < 0 || activeIndex.value >= MEMORY_CATEGORY_VALUES.length) {
-      // 联系人 Tab / 联系人模式没有记忆分类口径，沿用首页汇总值
-      recentCount.value = summaryRecentCount.value;
-      return;
-    }
-    const req = new MemoryListReq();
-    req.category = MEMORY_CATEGORY_VALUES[activeIndex.value];
-    req.page = 1;
-    req.pageSize = 1;
-    try {
-      const res = await apiMemoryRecentList(req);
-      if (seq != recentCountSeq) {
-        return;
-      }
-      if (apiResCode(res) != SUCCESS_CODE) {
-        recentCount.value = summaryRecentCount.value;
-        return;
-      }
-      const raw = apiResData<any>(res);
-      if (raw == null || typeof raw != "object" || Array.isArray(raw)) {
-        recentCount.value = summaryRecentCount.value;
-        return;
-      }
-      recentCount.value = memoryReadCountText((raw as UTSJSONObject)["total"]);
-    } catch (_e) {
-      if (seq == recentCountSeq) {
-        recentCount.value = summaryRecentCount.value;
-      }
-    }
   }
 
   async function loadSummary(): Promise<void> {
@@ -362,7 +331,6 @@
         return;
       }
       parseSummary(apiResData<any>(res));
-      void loadRecentCountForTab();
     } catch (_e) {
       // 汇总失败不阻断列表展示，保留上一次计数
     }
@@ -379,7 +347,6 @@
     previewIndex.value = -1;
     activeIndex.value = index;
     scrollTabIntoView(index);
-    void loadRecentCountForTab();
   }
 
   function handlePagerPreview(index: number): void {
@@ -393,7 +360,6 @@
     }
     activeIndex.value = index;
     scrollTabIntoView(index);
-    void loadRecentCountForTab();
   }
 
   function onPaneRefresh(): void {
@@ -412,24 +378,27 @@
   }
 
   function openRecent(): void {
-    let url = "/pages/memory/memory-recent";
-    if (!contactMode.value && activeIndex.value >= 0 && activeIndex.value < MEMORY_CATEGORY_VALUES.length) {
-      url = url + "?category=" + encodeURIComponent(MEMORY_CATEGORY_VALUES[activeIndex.value]);
-    }
-    uni.navigateTo({ url });
+    uni.navigateTo({ url: "/pages/memory/memory-recent" });
   }
 
   function openCreate(): void {
     const proxy = createSheetRef.value as ComponentPublicInstance | null;
     if (proxy != null) {
-      proxy.$callMethod("open");
+      const category = !contactMode.value && activeIndex.value >= 0 && activeIndex.value < MEMORY_CATEGORY_VALUES.length
+        ? MEMORY_CATEGORY_VALUES[activeIndex.value]
+        : "";
+      proxy.$callMethod("open", category);
     }
   }
 
-  function openEditSheet(id: string): void {
+  function openEditSheet(payload: UTSJSONObject): void {
+    const id = memoryReadText(payload, "id");
+    if (id.length == 0) {
+      return;
+    }
     const proxy = createSheetRef.value as ComponentPublicInstance | null;
     if (proxy != null) {
-      proxy.$callMethod("openEdit", id);
+      proxy.$callMethod("openEdit", id, payload);
     }
   }
 
@@ -497,12 +466,13 @@
   }
 
   .memory__auth {
-    height: 44px;
-    padding: 0 16px;
+    min-width: 48px;
+    min-height: 44px;
+    padding: 0 4px;
     display: flex;
     flex-direction: row;
     align-items: center;
-    justify-content: center;
+    justify-content: flex-end;
   }
 
   .memory__auth-text {

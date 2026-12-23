@@ -8,6 +8,10 @@
  */
 import { t as translateFn, emptyI18nParams, toI18nParams } from "@/utils/i18n";
 import { formatFileSize, fileTypeLabelOf } from "@/utils/imFileCard";
+import { extractFavoriteMessageOrigin, favoriteConversationTitle, extractFavoriteDetailFileUrl, extractFavoriteLocation } from "@/utils/favoriteDetail.uts";
+import { ImLocationCard } from "@/utils/im/imLocationCard";
+import { isIncomingSharePlaceholder } from "@/utils/share/sharePlaceholder";
+import { singleSharedHttpUrl, sharedLinkCaption, siteNameOfUrl } from "@/utils/share/linkPreview";
 import { FavoriteSourceMeta } from "@/utils/favoriteSourceMeta.uts";
 
 /** 顶部分类页签。itemTypes 为空数组表示不限制类型（全部）。 */
@@ -29,7 +33,9 @@ export function buildFavoriteTypeTabs(): FavoriteTypeTab[] {
     new FavoriteTypeTab("file", "Mobile.Favorite.typeFile", ["file"] as string[]),
     new FavoriteTypeTab("link", "Mobile.Favorite.typeLink", ["link"] as string[]),
     new FavoriteTypeTab("chat_record", "Mobile.Favorite.typeChatRecord", ["chat_record"] as string[]),
-    new FavoriteTypeTab("text", "Mobile.Favorite.typeText", ["text", "markdown"] as string[]),
+    new FavoriteTypeTab("text", "Mobile.Favorite.typeText", ["text"] as string[]),
+    new FavoriteTypeTab("markdown", "Mobile.Favorite.typeMarkdown", ["markdown"] as string[]),
+    new FavoriteTypeTab("location", "Mobile.Favorite.typeLocation", ["location"] as string[]),
   ];
 }
 
@@ -63,6 +69,8 @@ export class FavoriteRow {
   isNote: boolean = false;
   /** 笔记首个媒体附件为视频时，列表缩略图叠加播放角标。 */
   noteCoverIsVideo: boolean = false;
+  /** 笔记首个视频附件原地址（本地无首帧时供列表补取封面）。 */
+  noteVideoUrl: string = "";
   /** 笔记包含图片/视频附件（即使暂时没有封面也保留占位缩略图）。 */
   noteHasMedia: boolean = false;
   /** 笔记包含音频/录音附件（无封面时列表展示音频图标）。 */
@@ -76,6 +84,9 @@ export class FavoriteRow {
   /** 是否展示链接地址行：仅纯链接展示，卡片类链接不展示地址。 */
   showLinkUrl: boolean = false;
   plainLinkUrl: string = "";
+  showSharedLinkCard: boolean = false;
+  linkSite: string = "";
+  location: ImLocationCard | null = null;
 }
 
 /** 标签及条数（摘要接口返回）。 */
@@ -106,7 +117,7 @@ function readNumber(raw: UTSJSONObject, key: string): number {
 
 /** 收藏类型 → 单条卡片上的类型文案 key。 */
 export function favoriteTypeLabelKey(itemType: string): string {
-  if (itemType == "markdown") return "Mobile.Favorite.typeText";
+  if (itemType == "markdown") return "Mobile.Favorite.typeMarkdown";
   if (itemType == "image") {
     return "Mobile.Favorite.typeImage";
   }
@@ -238,6 +249,10 @@ export function readFavoriteTags(raw: UTSJSONObject): string[] {
 
 /** 读取服务端可能返回的来源字段（列表 DTO 若补充 source/sourceName 时自动生效）。 */
 export function readFavoriteSourceName(raw: UTSJSONObject): string {
+  const serverName = readText(raw, "itemType") == "chat_record"
+    ? favoriteConversationTitle(raw)
+    : extractFavoriteMessageOrigin(raw).senderName;
+  if (serverName.length > 0) return serverName;
   const candidates = [
     "sourceName",
     "convName",
@@ -361,6 +376,18 @@ export function isPureLinkFavorite(row: FavoriteRow): boolean {
 
 /** 链接卡片正文展示：纯链接只展示链接地址，隐藏标题/摘要；否则恢复正常标题/摘要。 */
 export function syncFavoriteLinkText(row: FavoriteRow): void {
+  if (row.showSharedLinkCard) {
+    row.showLinkUrl = false;
+    row.linkSite = siteNameOfUrl(row.linkUrl);
+    const title = sharedLinkCaption(row.title, row.linkUrl);
+    const markdownLink = /^\[([^\]\r\n]+)\]\((https?:\/\/[^\s]+)\)$/i.exec(row.summary);
+    const summary = markdownLink != null && (markdownLink[2] ?? "") == row.linkUrl
+      ? sharedLinkCaption(markdownLink[1] ?? "", row.linkUrl) : sharedLinkCaption(row.summary, row.linkUrl);
+    row.primaryText = title.length > 0 && !isIncomingSharePlaceholder(title)
+      ? title : (summary.length > 0 && !isIncomingSharePlaceholder(summary) ? summary : row.linkSite);
+    row.secondaryText = summary != row.primaryText && !isIncomingSharePlaceholder(summary) ? summary : "";
+    return;
+  }
   if (row.plainLinkUrl.length > 0 && (row.itemType == "link" || (row.itemType == "text" && !row.isNote))) {
     row.linkUrl = row.plainLinkUrl;
     row.primaryText = "";
@@ -847,7 +874,7 @@ export function applyFavoriteLocalMeta(
   if (row.sourceType.length == 0 && localSourceType.length > 0) {
     row.sourceType = localSourceType;
   }
-  row.isNote = row.itemType == "markdown" || (row.sourceType == "direct" && row.itemType == "text");
+  row.isNote = !row.showSharedLinkCard && (row.itemType == "markdown" || (row.sourceType == "direct" && row.itemType == "text"));
 
   if (row.itemType == "chat_record") {
     row.secondaryText = "";
@@ -877,7 +904,7 @@ export function applyFavoriteLocalMeta(
   if (local != null && local.plainLinkUrl.length > 0) {
     row.plainLinkUrl = local.plainLinkUrl;
   }
-  if (row.itemType == "text" && !row.isNote) syncFavoriteLinkText(row);
+  if (row.showSharedLinkCard || (row.itemType == "text" && !row.isNote)) syncFavoriteLinkText(row);
   if (row.itemType == "text" && row.isNote && row.showLinkUrl) {
     row.showLinkUrl = false;
     row.primaryText = row.title.length > 0 ? row.title : row.summary;
@@ -897,7 +924,10 @@ export function applyFavoriteLocalMeta(
   }
 
   if (row.isNote) {
-    let noteCover = local != null ? local.noteCoverUrl.trim() : "";
+    const localNoteCover = local != null ? local.noteCoverUrl.trim() : "";
+    const hasLocalNoteCover = localNoteCover.length > 0;
+    let noteVideoUrl = local != null && local.noteCoverIsVideo ? local.noteCoverSourceUrl.trim() : "";
+    let noteCover = localNoteCover;
     let noteCoverIsVideo = local != null && local.noteCoverIsVideo;
     let noteHasAudio = local != null && local.noteHasAudio;
     let noteHasMedia = noteCover.length > 0 || noteCoverIsVideo || noteHasAudio;
@@ -907,6 +937,7 @@ export function applyFavoriteLocalMeta(
         noteCover = media.url;
         noteCoverIsVideo = media.kind == "video";
         noteHasMedia = true;
+        if (noteCoverIsVideo && noteVideoUrl.length == 0) noteVideoUrl = media.url;
       }
     }
     if (!noteHasAudio) {
@@ -916,16 +947,24 @@ export function applyFavoriteLocalMeta(
     row.noteHasMedia = noteHasMedia;
     row.noteCoverIsVideo = noteCoverIsVideo;
     row.noteHasAudio = noteHasAudio;
-    if (noteCover.length > 0 && row.coverUrl.length == 0) {
+    row.noteVideoUrl = noteCoverIsVideo ? noteVideoUrl : "";
+    // 本地封面（视频首帧/笔记媒体）优先于正文首个媒体引用：正文引用可能是视频原地址，
+    // 当图片加载必失败；服务端封面同理不能盖掉已落盘的首帧缩略图。
+    if ((hasLocalNoteCover && noteCover.length > 0) || (noteCover.length > 0 && row.coverUrl.length == 0)) {
       row.coverUrl = noteCover;
     }
     const noteLabels = favoriteNoteAttachmentLabels(`${row.title}\n${row.summary}`);
-    const displayTitle = favoriteCardPlainText(stripFavoriteNoteAttachmentTitle(stripFavoritePreviewAttachments(row.title).trim(), noteLabels)).trim();
-    const displaySummary = favoriteCardPlainText(stripFavoriteNoteAttachmentTitle(stripFavoritePreviewAttachments(row.summary).trim(), noteLabels)).trim();
+    let displayTitle = favoriteCardPlainText(stripFavoriteNoteAttachmentTitle(stripFavoritePreviewAttachments(row.title).trim(), noteLabels)).trim();
+    let displaySummary = favoriteCardPlainText(stripFavoriteNoteAttachmentTitle(stripFavoritePreviewAttachments(row.summary).trim(), noteLabels)).trim();
+    if (row.sourceType == "direct" && noteHasMedia) {
+      if (isIncomingSharePlaceholder(displayTitle)) displayTitle = "";
+      if (isIncomingSharePlaceholder(displaySummary)) displaySummary = "";
+    }
     row.primaryText = displayTitle.length > 0 ? displayTitle : displaySummary;
     row.secondaryText = displayTitle.length > 0 && displaySummary != displayTitle ? displaySummary : "";
-    row.metaIcon = "note";
-    row.metaLeftText = myDisplayName.length > 0 ? myDisplayName : row.typeLabel;
+    row.metaIcon = "";
+    row.metaLeftText = row.sourceName.length > 0 ? row.sourceName
+      : (myDisplayName.length > 0 ? myDisplayName : row.typeLabel);
     return;
   }
   row.primaryText = favoriteCardPlainText(stripFavoritePreviewAttachments(row.primaryText)).trim();
@@ -974,7 +1013,21 @@ export function mapFavoriteRow(raw: UTSJSONObject, now: Date): FavoriteRow {
     row.sourceType = "im";
   }
   row.sourceName = readFavoriteSourceName(raw);
+  row.location = extractFavoriteLocation(raw);
+  if (row.location != null) {
+    row.itemType = "location";
+    row.typeLabel = translateFn(favoriteTypeLabelKey("location"), emptyI18nParams(), "");
+  }
   row.isNote = row.itemType == "markdown" || (row.sourceType == "direct" && row.itemType == "text");
+  if (row.sourceType == "direct" && (row.itemType == "link" || row.itemType == "text" || row.itemType == "markdown")) {
+    if (row.linkUrl.length == 0) row.linkUrl = extractFavoriteDetailLinkUrl(raw);
+    // 旧版单链接收藏可能存成一行 Markdown 链接。含附件或多段正文的笔记沿用笔记展示。
+    const legacyLink = row.itemType == "markdown" ? /^\[([^\]\r\n]+)\]\((https?:\/\/[^\s]+)\)$/i.exec(row.summary) : null;
+    if (legacyLink != null && row.linkUrl.length == 0) row.linkUrl = legacyLink[2] ?? "";
+    if (row.linkUrl.length == 0 && row.itemType != "markdown") row.linkUrl = singleSharedHttpUrl(row.summary + "\n" + row.title);
+    row.showSharedLinkCard = row.linkUrl.length > 0 && (row.itemType != "markdown" || legacyLink != null);
+    if (row.showSharedLinkCard) row.isNote = false;
+  }
   if (row.itemType == "link" && row.linkUrl.length == 0) {
     row.linkUrl = extractFavoritePlainLink(row.title);
     if (row.linkUrl.length == 0) row.linkUrl = extractFavoritePlainLink(row.summary);
@@ -995,9 +1048,11 @@ export function mapFavoriteRow(raw: UTSJSONObject, now: Date): FavoriteRow {
   }
 
   row.isMedia = row.itemType == "image" || row.itemType == "video";
+  if (row.itemType == "image" && row.coverUrl.length == 0) row.coverUrl = extractFavoriteDetailFileUrl(raw);
   if (row.isMedia) {
     // 图片/视频不展示图片名称；如接口带摘要且与标题不同，作为说明文字保留
-    row.primaryText = row.summary.length > 0 && row.summary != row.title ? row.summary : "";
+    row.primaryText = row.summary.length > 0 && row.summary != row.title &&
+      !(row.sourceType == "direct" && isIncomingSharePlaceholder(row.summary)) ? row.summary : "";
     row.secondaryText = "";
   } else if (row.itemType == "chat_record") {
     // 合并转发/聊天记录：标题 + 最多两条消息预览（服务端若给摘要按行拆分）
@@ -1139,6 +1194,21 @@ export function computeFavoriteHasMore(
   return receivedCount >= pageSize;
 }
 
+/** 视频文件地址（含受保护 /api/f/...mp4）：不能直接当图片封面加载。 */
+export function isVideoMediaFileUrl(url: string): boolean {
+  const clean = url.trim().split("?")[0].split("#")[0].toLowerCase();
+  return /\.(3gp|avi|m4v|mkv|mov|mp4|mpeg|mpg|webm|wmv)$/.test(clean);
+}
+
+/** 笔记视频缺少可用首帧封面（无本地海报，或封面仍是视频原地址）时需要列表补取。 */
+export function favoriteNoteNeedsVideoCover(row: FavoriteRow): boolean {
+  if (!row.isNote || !row.noteCoverIsVideo || row.id.length == 0) return false;
+  const cover = row.coverUrl.trim();
+  if (cover.length == 0) return true;
+  if (row.noteVideoUrl.length > 0 && cover == row.noteVideoUrl) return true;
+  return isVideoMediaFileUrl(cover);
+}
+
 /** 新列表保留已补齐的展示字段，标题和标签沿用服务端新值。 */
 export function reuseFavoriteListDetails(rows: FavoriteRow[], previous: FavoriteRow[]): void {
   const byKey = new Map<string, FavoriteRow>();
@@ -1148,9 +1218,14 @@ export function reuseFavoriteListDetails(rows: FavoriteRow[], previous: Favorite
     const cached = byKey.get(row.key);
     if (cached == null || cached.itemType != row.itemType) continue;
     if (row.sourceName.length == 0) row.sourceName = cached.sourceName;
+    if (row.itemType == "location" && row.location == null) row.location = cached.location;
     if (row.itemType == "video" && row.coverUrl.length == 0) row.coverUrl = cached.coverUrl;
-    if (row.itemType == "link") {
+    if (row.itemType == "link" || row.showSharedLinkCard) {
       if (row.linkUrl.length == 0) row.linkUrl = cached.linkUrl;
+      if (row.showSharedLinkCard && cached.showSharedLinkCard && row.linkUrl == cached.linkUrl) {
+        if (row.coverUrl.length == 0) row.coverUrl = cached.coverUrl;
+
+      }
       if (row.plainLinkUrl.length == 0) row.plainLinkUrl = cached.plainLinkUrl;
       syncFavoriteLinkText(row);
     }
@@ -1200,7 +1275,7 @@ export function extractFavoriteDetailLinkUrl(raw: any | null): string {
   if (obj == null) {
     return "";
   }
-  const keys = ["url", "linkUrl", "sourceUrl", "targetUrl", "href", "link"];
+  const keys = ["url", "linkUrl", "sourceUrl", "targetUrl", "actionUrl", "href", "link"];
   for (let i = 0; i < keys.length; i++) {
     const direct = readText(obj, keys[i]).trim();
     if (direct.length > 0) {

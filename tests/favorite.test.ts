@@ -12,6 +12,8 @@ import {
   extractFavoriteDetailLinkUrl,
   extractFavoritePlainLink,
   extractFavoriteDetailSourceRef,
+  favoriteNoteNeedsVideoCover,
+  isVideoMediaFileUrl,
   readFavoriteSourceName,
   formatFavoriteTime,
   isPureLinkFavorite,
@@ -21,6 +23,7 @@ import {
 } from "@/utils/favorite.uts";
 import {
   apiFavoriteAddChatRecord,
+  apiFavoriteAddDirect,
   apiFavoriteAddImMessage,
   apiFavoriteAddNote,
   apiFavoriteDelete,
@@ -35,7 +38,9 @@ import { getFavoriteSourceMeta } from "@/utils/favoriteSourceStore.uts";
 import { getFavoriteRevision } from "@/servers/favorite.uts";
 import {
   extractFavoriteDetailBodyText,
+  extractFavoriteLocation,
   extractFavoriteDetailSenderAvatar,
+  extractFavoriteMessageOrigin,
   buildFavoriteChatRecordItemsJson,
   resolveMergeItemSenderId,
   extractFavoriteEditableText,
@@ -78,7 +83,8 @@ vi.mock("@/utils/i18n", () => {
     "Mobile.Favorite.typeFile": "文件",
     "Mobile.Favorite.typeLink": "链接",
     "Mobile.Favorite.typeLocation": "位置",
-    "Mobile.Favorite.typeText": "笔记",
+    "Mobile.Favorite.typeText": "文本",
+    "Mobile.Favorite.typeMarkdown": "富文本",
     "Mobile.Favorite.typeChatRecord": "聊天记录",
     "Mobile.Favorite.typeImage": "图片",
     "Mobile.Favorite.typeVideo": "视频",
@@ -123,10 +129,14 @@ describe("收藏列表", () => {
       "link",
       "chat_record",
       "text",
+      "markdown",
+      "location",
     ]);
     expect(tabs[0].itemTypes).toEqual(["image", "video"]);
     expect(tabs[3].itemTypes).toEqual(["chat_record"]);
-    expect(tabs[4].itemTypes).toEqual(["text", "markdown"]);
+    expect(tabs[4]).toMatchObject({ labelKey: "Mobile.Favorite.typeText", itemTypes: ["text"] });
+    expect(tabs[5]).toMatchObject({ labelKey: "Mobile.Favorite.typeMarkdown", itemTypes: ["markdown"] });
+    expect(tabs[6]).toMatchObject({ labelKey: "Mobile.Favorite.typeLocation", itemTypes: ["location"] });
   });
 
   it("多标签匹配任意所选标签，保留原顺序且不重复", () => {
@@ -153,6 +163,10 @@ describe("收藏列表", () => {
     expect(all["itemTypes"]).toBeUndefined();
     expect(all["tag"]).toBeUndefined();
     expect(all["keyword"]).toBeUndefined();
+
+    const location = tabs.find((tab) => tab.key == "location")!;
+    const locationFilter = buildFavoriteListBody(1, 20, collectFavoriteItemTypes([location]), "", "");
+    expect(locationFilter["itemTypes"]).toEqual(["location"]);
   });
 
   it("列表项映射：int64 id 保留为字符串，文件/链接/文本字段各取所需", () => {
@@ -265,7 +279,7 @@ describe("收藏列表", () => {
     expect(formatFavoriteTime("2025-08-24T08:00:00", today)).toBe("2025年8月24日");
   });
 
-  it("来源文案：会话名优先，笔记显示笔记图标与当前用户名", () => {
+  it("来源文案：会话名优先，笔记显示当前用户名且不带图标", () => {
     const sourceRow = parseFavoriteListData({
       total: 1,
       items: [{
@@ -288,7 +302,7 @@ describe("收藏列表", () => {
     }, now).rows[0];
     applyFavoriteLocalMeta(noteRow, null, "小明");
     expect(noteRow.isNote).toBe(true);
-    expect(noteRow.metaIcon).toBe("note");
+    expect(noteRow.metaIcon).toBe("");
     expect(noteRow.metaLeftText).toBe("小明");
 
     const localRow = parseFavoriteListData({
@@ -680,6 +694,33 @@ describe("收藏列表", () => {
     expect(fallbackRow.noteHasMedia).toBe(true);
     expect(fallbackRow.primaryText).toBe("");
 
+    // 本地首帧缩略图优先于正文首个媒体引用（视频原地址当图片加载必失败）。
+    const localVideoMeta = new FavoriteSourceMeta();
+    localVideoMeta.noteCoverUrl = "unifile://usr/nuwax-favorite-cover/video-62.jpg";
+    localVideoMeta.noteCoverIsVideo = true;
+    applyFavoriteLocalMeta(fallbackRow, localVideoMeta, "小明");
+    expect(fallbackRow.coverUrl).toBe("unifile://usr/nuwax-favorite-cover/video-62.jpg");
+    expect(fallbackRow.noteCoverIsVideo).toBe(true);
+
+    // 富文本/插入视频笔记无本地首帧时保留视频原址，由列表补取封面。
+    const missingCoverRow = parseFavoriteListData({
+      items: [{ id: "131", itemType: "markdown", source: "direct", title: "标题", summary: "正文\n![video](/api/f/clip.mp4)", tags: [] }],
+    }, new Date()).rows[0];
+    expect(isVideoMediaFileUrl("/api/f/clip.mp4")).toBe(true);
+    expect(isVideoMediaFileUrl("/api/f/cover.jpg")).toBe(false);
+    expect(favoriteNoteNeedsVideoCover(missingCoverRow)).toBe(true);
+    const missingMeta = new FavoriteSourceMeta();
+    missingMeta.noteCoverSourceUrl = "/api/f/clip.mp4";
+    missingMeta.noteCoverIsVideo = true;
+    applyFavoriteLocalMeta(missingCoverRow, missingMeta, "小明");
+    expect(missingCoverRow.noteVideoUrl).toBe("/api/f/clip.mp4");
+    expect(missingCoverRow.coverUrl).toBe("/api/f/clip.mp4");
+    expect(favoriteNoteNeedsVideoCover(missingCoverRow)).toBe(true);
+    localVideoMeta.noteCoverSourceUrl = "/api/f/clip.mp4";
+    applyFavoriteLocalMeta(fallbackRow, localVideoMeta, "小明");
+    expect(fallbackRow.noteVideoUrl).toBe("/api/f/clip.mp4");
+    expect(favoriteNoteNeedsVideoCover(fallbackRow)).toBe(false);
+
     const richNote = parseFavoriteListData({
       items: [{ id: "63", itemType: "markdown", source: "direct", title: "旅行记录", summary: note }],
     }, new Date()).rows[0];
@@ -840,7 +881,8 @@ describe("收藏列表", () => {
     const note = parseFavoriteListData({ items: [{ id: "72", itemType: "markdown", summary: "文字" }] }, now).rows[0];
     applyFavoriteLocalMeta(note, null, "作者");
     expect(note.isNote).toBe(true);
-    expect(note.metaIcon).toBe("note");
+    expect(note.typeLabel).toBe("富文本");
+    expect(note.metaIcon).toBe("");
     expect(extractFavoriteEditableText({ content: { text: "文字\n![audio](/api/f/a)" } })).toBe("文字\n![audio](/api/f/a)");
   });
 
@@ -1078,4 +1120,106 @@ describe("收藏列表", () => {
       });
     });
   });
+});
+
+it("sends direct resource fields and itemType to the favorite endpoint", async () => {
+  requestMock.mockResolvedValue({ code: "0000", data: { id: "1" } });
+  await apiFavoriteAddDirect("video", { fileKey: "clip.mp4", fileUrl: "/api/f/clip.mp4", mimeType: "video/mp4" });
+  expect(requestMock).toHaveBeenLastCalledWith({
+    url: "/api/favorite/add", method: "POST", suppressErrorToast: true,
+    data: { source: "direct", itemType: "video", fileKey: "clip.mp4", fileUrl: "/api/f/clip.mp4", mimeType: "video/mp4" },
+  });
+});
+
+it("hides the placeholder in new and legacy direct media favorites", () => {
+  const rows = parseFavoriteListData({ items: [
+    { id: "1", source: "direct", itemType: "image", summary: "分享", fileKey: "photo.png" },
+    { id: "2", source: "direct", itemType: "markdown", title: "分享", summary: "分享\n\n![video](/api/f/clip.mp4)" },
+    { id: "3", source: "direct", itemType: "text", summary: "分享" },
+  ] }, new Date()).rows;
+  expect(rows[0]).toMatchObject({ primaryText: "", coverUrl: "/api/f/photo.png" });
+  expect(rows[1]).toMatchObject({ primaryText: "", secondaryText: "", noteCoverIsVideo: true });
+  expect(rows[2].primaryText).toBe("分享");
+});
+
+it("reads senders from origin for single messages and from each item for merged records", () => {
+  const time = "2026-12-20T10:00:00Z";
+  const sender = { senderId: "225429701454200828", senderName: "雷哥", senderAvatar: "/api/f/avatar", time };
+  const single = { itemType: "text", content: JSON.stringify({ text: "你好", origin: sender }) };
+  expect(extractFavoriteMessageOrigin(single)).toMatchObject({ senderId: sender.senderId, senderName: sender.senderName, senderAvatar: sender.senderAvatar, sendTime: Date.parse(time) });
+  expect(readFavoriteSourceName(single)).toBe("雷哥");
+  const merged = { itemType: "chat_record", content: { conversationTitle: "产品群", conversationType: "GROUP",
+    conversationAvatar: "/api/f/group", items: [{ ...sender, role: "USER", text: "你好", attachments: [], location: null }] } };
+  expect(readFavoriteSourceName(merged)).toBe("产品群");
+  expect(parseFavoriteDetailMergedRecord(merged)).toMatchObject({
+    title: "产品群", conversationType: "GROUP", conversationAvatar: "/api/f/group", items: [
+      { senderId: sender.senderId, senderName: sender.senderName, senderAvatar: sender.senderAvatar, sendTime: Date.parse(time) },
+    ],
+  });
+});
+
+
+it("presents direct article links and recoverable older favorites as cards", () => {
+  const url = "https://m.toutiao.com/is/example/";
+  const rows = parseFavoriteListData({ items: [
+    { id: "71", source: "direct", itemType: "link", content: { actionUrl: url } },
+    { id: "72", source: "direct", itemType: "text", title: "文章标题", summary: "推荐阅读 " + url + "。" },
+    { id: "73", source: "direct", itemType: "markdown", summary: "[文章标题](" + url + ")" },
+    { id: "74", source: "direct", itemType: "markdown", summary: "说明\n![image](/api/f/cover.jpg)" },
+  ] }, new Date()).rows;
+  expect(rows.slice(0, 3).map(row => [row.linkUrl, row.showSharedLinkCard, row.isNote])).toEqual(
+    Array.from({ length: 3 }, () => [url, true, false]));
+  expect(rows[0].primaryText).toBe("m.toutiao.com");
+  expect(rows[2].primaryText).toBe("文章标题");
+  expect(rows[3].isNote).toBe(true);
+});
+
+it("extracts valid location content across list/detail shapes and preserves hydrated points", () => {
+  const point = { latitude: 30.5, longitude: 104.1, name: "广场", address: "成都" };
+  for (const content of [point, { location: point }, JSON.stringify({ location: JSON.stringify(point) })]) {
+    expect(extractFavoriteLocation({ itemType: "location", content })).toMatchObject(point);
+  }
+  expect(extractFavoriteLocation({ itemType: "location", location: point })).toMatchObject(point);
+  expect(extractFavoriteLocation({ itemType: "location", content: { location: { name: "缺少坐标" } } })).toBeNull();
+  expect(extractFavoriteLocation({ itemType: "location", content: { latitude: 91, longitude: 104 } })).toBeNull();
+  const previous = parseFavoriteListData({ items: [{ id: "90", itemType: "location", content: { location: point } }] }, new Date()).rows;
+  expect(previous[0]).toMatchObject({ location: point, isNote: false, typeLabel: "位置" });
+  const next = parseFavoriteListData({ items: [{ id: "90", itemType: "location" }] }, new Date()).rows;
+  reuseFavoriteListDetails(next, previous);
+  expect(next[0].location).toMatchObject(point);
+  const legacy = parseFavoriteListData({ items: [{ id: "91", itemType: "text", source: "direct",
+    summary: "https://uri.amap.com/marker?position=104.1,30.5&name=广场" }] }, new Date()).rows[0];
+  expect(legacy).toMatchObject({ itemType: "location", location: { latitude: 30.5, longitude: 104.1 }, isNote: false });
+});
+
+it("renders IM location favorites from the server lat/lng contract", () => {
+  const location = { lat: 30.5, lng: 104.1, coordType: "gcj02", name: "体育馆", address: "示例路313号" };
+  const content = { ...location, origin: { senderId: "55", senderName: "发送人", time: "2026-12-22T11:05:10Z" } };
+  const detail = { id: "148", itemType: "location", source: "im", sourceRef: "100",
+    title: location.name, summary: location.address, content };
+  const expected = { latitude: location.lat, longitude: location.lng, name: location.name, address: location.address };
+  for (const value of [content, JSON.stringify(content), { location }]) {
+    expect(extractFavoriteLocation({ ...detail, content: value })).toMatchObject(expected);
+  }
+  const row = parseFavoriteListData({ items: [detail] }, now).rows[0];
+  expect(row).toMatchObject({ itemType: "location", location: expected, isNote: false });
+  for (const value of [{ lat: "30.5", lng: 104.1 }, { lat: 91, lng: 104.1 }, { lat: 30.5 },
+    { lat: 30.5, lng: Infinity }]) {
+    expect(extractFavoriteLocation({ ...detail, content: value })).toBeNull();
+  }
+});
+
+it("forwards location favorites with coordinates and retains hydrated locations when detail fails", () => {
+  const point = { latitude: 30.5, longitude: 104.1, name: "体育馆", address: "示例路" };
+  const detail = { itemType: "location", source: "im", content: {
+    lat: point.latitude, lng: point.longitude, coordType: "gcj02", name: point.name, address: point.address,
+  } };
+  const row = parseFavoriteListData({ items: [{ id: "148", itemType: "location", title: point.name }] }, now).rows[0];
+  const forwarded = buildFavoriteForwardItems(row, detail);
+  expect(forwarded).toHaveLength(1);
+  expect(forwarded[0]).toMatchObject({ kind: "location", location: point, text: "" });
+  row.location = extractFavoriteLocation(detail);
+  expect(buildFavoriteForwardItems(row, null)[0]).toMatchObject({ kind: "location", location: point });
+  row.location = null;
+  expect(buildFavoriteForwardItems(row, null)).toEqual([]);
 });

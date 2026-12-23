@@ -7,7 +7,7 @@ const session = vi.hoisted(() => ({ stamp: "one" }));
 vi.mock("@/utils/im/imSessionScope", () => ({
   getImSessionStamp: () => session.stamp, IM_SESSION_CLEARED: "session-cleared",
 }));
-import { locationMapUrl, openLocationPreview, takeLocationPreview } from "@/utils/im/imLocationPreview";
+import { locationMapUrl, openLocationPreview, openFavoriteLocationPreview, takeLocationPreview } from "@/utils/im/imLocationPreview";
 import { ImLocationCard, imLocationMarkerUrl } from "@/utils/im/imLocationCard";
 
 afterEach(() => {
@@ -52,6 +52,20 @@ it("跳转失败立即释放请求，过期回调和聊天行复用不会覆盖�
   point.name = "B";
   const id = navigateTo.mock.calls[1][0].url.split("=")[1];
   expect(takeLocationPreview(id)?.point.name).toBe("A");
+});
+
+it("链接位置保留来源消息供收藏，但不把文本消息当作位置消息转发", () => {
+  const navigateTo = vi.fn();
+  vi.stubGlobal("uni", { navigateTo });
+  openLocationPreview(new ImLocationCard(), false, "123", "", "456");
+  const id = navigateTo.mock.calls[0][0].url.split("=")[1];
+  expect(takeLocationPreview(id)).toMatchObject({ convId: "123", msgId: "", favoriteMsgId: "456" });
+  openFavoriteLocationPreview(new ImLocationCard());
+  const favoriteId = navigateTo.mock.calls[1][0].url.split("=")[1];
+  expect(takeLocationPreview(favoriteId)).toMatchObject({ favorited: true, convId: "", msgId: "" });
+  openLocationPreview(new ImLocationCard(), false, "123", "789", "789");
+  const chatId = navigateTo.mock.calls[2][0].url.split("=")[1];
+  expect(takeLocationPreview(chatId)).toMatchObject({ favorited: false, convId: "123", msgId: "789", favoriteMsgId: "789" });
 });
 
 const demoUrl = locationMapUrl(new ImLocationCard(), true);

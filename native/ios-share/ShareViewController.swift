@@ -2,12 +2,13 @@ import UIKit
 import UniformTypeIdentifiers
 import ObjectiveC
 import ImageIO
+import AVFoundation
 
 /// Share Extension 入口：解析系统分享的文本 / 链接 / 图片 / 视频 / 文件，写入 App Group 收件箱。
 ///
-/// 交互对齐飞书分享扩展：顶部展示分享内容预览卡片，底部提供「发送给伙伴或群」动作。
+/// 交互对齐飞书分享扩展：顶部展示分享内容预览卡片，底部提供「转发给伙伴」和「收藏」动作。
 /// 点击发送后写入 App Group，并通过 nuwax://share-forward?id=<shareId> 尽力拉起主 App；
-/// 主 App 读取指定分享并直接进入 im-forward 选人页。无法唤起时回落到手动打开提示，内容不丢失。
+/// 主 App 读取指定分享并执行所选操作。无法唤起时回落到手动打开提示，内容不丢失。
 final class ShareViewController: UIViewController {
   private typealias OpenURLIMP = @convention(c) (AnyObject, Selector, URL, NSDictionary?, AnyObject?) -> Void
   private typealias SharedAppIMP = @convention(c) (AnyClass, Selector) -> Unmanaged<AnyObject>?
@@ -26,9 +27,11 @@ final class ShareViewController: UIViewController {
   private var totalBytes: Int64 = 0
   private var saved = false
   private var saving = false
+  private var shareAction = "forward"
   private var openAttempt = 0
   private var metadataTask: URLSessionDataTask?
   private var imageTask: URLSessionDataTask?
+  private var videoPreviewGenerator: AVAssetImageGenerator?
 
   private let headerView = UIView()
   private let cancelButton = UIButton(type: .system)
@@ -45,6 +48,7 @@ final class ShareViewController: UIViewController {
   private let spinner = UIActivityIndicatorView(style: .medium)
   private let statusLabel = UILabel()
   private let sendButton = UIButton(type: .system)
+  private let favoriteButton = UIButton(type: .system)
   private let doneButton = UIButton(type: .system)
 
   override func viewDidLoad() {
@@ -251,11 +255,13 @@ final class ShareViewController: UIViewController {
     previewRow.addArrangedSubview(coverView)
     previewRow.addArrangedSubview(previewTextStack)
 
+    let previewBottom = previewRow.bottomAnchor.constraint(equalTo: previewCard.bottomAnchor, constant: -14)
+    previewBottom.priority = .defaultHigh
     NSLayoutConstraint.activate([
       previewRow.topAnchor.constraint(equalTo: previewCard.topAnchor, constant: 14),
       previewRow.leadingAnchor.constraint(equalTo: previewCard.leadingAnchor, constant: 14),
       previewRow.trailingAnchor.constraint(equalTo: previewCard.trailingAnchor, constant: -14),
-      previewRow.bottomAnchor.constraint(equalTo: previewCard.bottomAnchor, constant: -14)
+      previewBottom
     ])
 
     previewTitleLabel.text = "正在读取分享内容…"
@@ -270,8 +276,11 @@ final class ShareViewController: UIViewController {
     statusLabel.textColor = .secondaryLabel
     statusLabel.isHidden = true
 
-    configureActionButton(sendButton, title: "发送给伙伴或群", icon: "person.2.fill", primary: true)
+    configureActionButton(sendButton, title: "转发给伙伴", icon: "person.2.fill", primary: true)
     sendButton.addTarget(self, action: #selector(onSendToConversation), for: .touchUpInside)
+
+    configureActionButton(favoriteButton, title: "收藏", icon: "star", primary: false)
+    favoriteButton.addTarget(self, action: #selector(onFavorite), for: .touchUpInside)
 
     doneButton.setTitle("完成", for: .normal)
     doneButton.titleLabel?.font = .systemFont(ofSize: 16)
@@ -280,7 +289,7 @@ final class ShareViewController: UIViewController {
     doneButton.addTarget(self, action: #selector(onDone), for: .touchUpInside)
 
     setActionsEnabled(false)
-    [previewCard, spinner, statusLabel, sendButton, doneButton].forEach {
+    [previewCard, spinner, statusLabel, sendButton, favoriteButton, doneButton].forEach {
       contentStack.addArrangedSubview($0)
     }
   }
@@ -310,10 +319,8 @@ final class ShareViewController: UIViewController {
   private func setActionsEnabled(_ enabled: Bool) {
     sendButton.isEnabled = enabled
     sendButton.alpha = enabled ? 1.0 : 0.5
-  }
-
-  private func currentShareId() -> String {
-    return shareDir?.lastPathComponent ?? ""
+    favoriteButton.isEnabled = enabled
+    favoriteButton.alpha = enabled ? 1.0 : 0.5
   }
 
   @discardableResult
@@ -327,19 +334,30 @@ final class ShareViewController: UIViewController {
         createdAt: Int64(Date().timeIntervalSince1970 * 1000),
         items: items,
         sourceAppId: sourceAppId.isEmpty ? nil : sourceAppId,
-        sourceAppName: sourceAppName.isEmpty ? nil : sourceAppName
+        sourceAppName: sourceAppName.isEmpty ? nil : sourceAppName,
+        action: shareAction
       )
       try ShareInboxWriter.writeManifest(manifest, to: dir)
       saved = true
       return true
     } catch {
+      statusLabel.isHidden = false
       statusLabel.text = "保存失败，请重试"
       return false
     }
   }
 
   @objc private func onSendToConversation() {
+    openSelectedAction("forward")
+  }
+
+  @objc private func onFavorite() {
+    openSelectedAction("favorite")
+  }
+
+  private func openSelectedAction(_ action: String) {
     guard !saving, let dir = shareDir, !items.isEmpty else { return }
+    shareAction = action
     captureSourceApp()
     guard writeManifestIfNeeded() else { return }
     saving = true
@@ -356,12 +374,15 @@ final class ShareViewController: UIViewController {
     }
   }
 
-  private func showOpenFallback(_ message: String = "内容已准备好\n请打开女娲伙伴完成发送") {
+  private func showOpenFallback() {
     saving = false
     sendButton.isHidden = true
+    favoriteButton.isHidden = true
     doneButton.isHidden = false
     statusLabel.isHidden = false
-    statusLabel.text = message
+    statusLabel.text = shareAction == "favorite"
+      ? "内容已准备好\n请打开女娲伙伴完成收藏"
+      : "内容已准备好\n请打开女娲伙伴完成发送"
   }
 
   /// 通过 responder chain 找到 UIApplication 后调用现代 openURL:options:completionHandler:。
@@ -442,6 +463,8 @@ final class ShareViewController: UIViewController {
   }
 
   private func finishRequest() {
+    videoPreviewGenerator?.cancelAllCGImageGeneration()
+    videoPreviewGenerator = nil
     extensionContext?.completeRequest(returningItems: nil, completionHandler: nil)
   }
 
@@ -503,20 +526,27 @@ final class ShareViewController: UIViewController {
     previewSourceLabel.text = ""
     statusLabel.text = ""
     sendButton.isHidden = true
+    favoriteButton.isHidden = true
     doneButton.isHidden = false
   }
 
   // MARK: - 分享内容预览
 
   private func renderPreview() {
-    guard let primary = items.first else { return }
+    guard let first = items.first else { return }
+    let primary = first.kind == "text" && Self.isSharePlaceholder(first.text ?? "")
+      ? items.first(where: { $0.kind == "image" || $0.kind == "video" }) ?? first
+      : first
     let count = items.count
     let countSuffix = count > 1 ? " · 共 \(count) 项内容" : ""
 
-    if primary.kind == "url", let rawUrl = primary.url, !rawUrl.isEmpty {
+    let link = items.contains(where: { $0.localPath != nil }) ? nil : items.first(where: { $0.kind == "url" })
+    if let link, let rawUrl = link.url, !rawUrl.isEmpty {
       let host = ShareViewController.siteName(of: rawUrl)
-      let initialTitle = (primary.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-      let fallbackTitle = initialTitle.isEmpty ? host : initialTitle
+      let initialTitle = (link.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+      let caption = items.first(where: { $0.kind == "text" && !Self.isSharePlaceholder($0.text ?? "") })?.text ?? ""
+      let fallbackTitle = initialTitle.isEmpty || Self.isSharePlaceholder(initialTitle)
+        ? (caption.isEmpty ? host : caption) : initialTitle
       previewRow.isHidden = false
       previewTitleLabel.text = fallbackTitle
       previewDescLabel.text = rawUrl
@@ -541,7 +571,8 @@ final class ShareViewController: UIViewController {
 
     if primary.kind == "image" {
       previewRow.isHidden = false
-      previewTitleLabel.text = primary.fileName ?? "图片"
+      let name = primary.fileName ?? ""
+      previewTitleLabel.text = Self.isSharePlaceholder(name) || name.isEmpty ? "图片" : name
       previewDescLabel.text = ShareViewController.formatBytes(primary.size ?? 0)
       previewSourceLabel.text = "图片" + countSuffix
       setCover(symbol: "photo")
@@ -558,28 +589,64 @@ final class ShareViewController: UIViewController {
       return
     }
 
-    if primary.kind == "video" || primary.kind == "audio" || primary.kind == "file" {
+    if primary.kind == "video" {
+      previewCard.isHidden = true
+      if let rel = primary.localPath, let dir = shareDir {
+        loadVideoPreview(dir.appendingPathComponent(rel))
+      }
+      return
+    }
+
+    if primary.kind == "audio" || primary.kind == "file" {
       previewRow.isHidden = false
       let name = primary.fileName ?? "分享文件"
       previewTitleLabel.text = name
       let sizeText = ShareViewController.formatBytes(primary.size ?? 0)
       let mime = (primary.mime ?? "").isEmpty ? "" : " · \(primary.mime ?? "")"
       previewDescLabel.text = sizeText + mime
-      let kindLabel = primary.kind == "video" ? "视频" : (primary.kind == "audio" ? "音频" : "文件")
+      let kindLabel = primary.kind == "audio" ? "音频" : "文件"
       previewSourceLabel.text = kindLabel + countSuffix
-      let symbol = primary.kind == "video" ? "play.rectangle" : (primary.kind == "audio" ? "music.note" : "doc.fill")
+      let symbol = primary.kind == "audio" ? "music.note" : "doc.fill"
       setCover(symbol: symbol)
       return
     }
 
     // 纯文本分享：不展示封面，直接显示文本摘要。
+    let text = (primary.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    if Self.isSharePlaceholder(text) {
+      previewCard.isHidden = true
+      return
+    }
     previewRow.isHidden = false
     coverView.isHidden = true
-    let text = (primary.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
     previewTitleLabel.text = "文本内容"
     previewDescLabel.numberOfLines = 5
     previewDescLabel.text = String(text.prefix(400))
     previewSourceLabel.text = "共 \(text.count) 字" + countSuffix
+  }
+
+  private static func isSharePlaceholder(_ text: String) -> Bool {
+    ["分享", "分享内容", "分享內容", "share"].contains(text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+  }
+
+  private func loadVideoPreview(_ url: URL) {
+    let generator = AVAssetImageGenerator(asset: AVURLAsset(url: url))
+    generator.appliesPreferredTrackTransform = true
+    generator.maximumSize = CGSize(width: 320, height: 320)
+    videoPreviewGenerator = generator
+    generator.generateCGImagesAsynchronously(forTimes: [NSValue(time: .zero)]) { [weak self] _, frame, _, _, _ in
+      DispatchQueue.main.async {
+        guard let self, self.videoPreviewGenerator != nil else { return }
+        self.videoPreviewGenerator = nil
+        guard !self.saved, let frame else { return }
+        self.setCover(image: UIImage(cgImage: frame))
+        self.coverView.contentMode = .scaleAspectFit
+        self.previewTitleLabel.text = "视频"
+        self.previewDescLabel.text = nil
+        self.previewSourceLabel.text = nil
+        self.previewCard.isHidden = false
+      }
+    }
   }
 
   private func setCover(symbol: String) {
@@ -742,7 +809,7 @@ final class ShareViewController: UIViewController {
     let ns = text as NSString
     let range = NSRange(location: 0, length: ns.length)
     guard let match = regex.firstMatch(in: text, options: [], range: range) else { return "" }
-    return ns.substring(with: match.range)
+    return ns.substring(with: match.range).trimmingCharacters(in: CharacterSet(charactersIn: "，。；！、）】》"))
   }
 
   private func parse(_ provider: NSItemProvider, filesDir: URL, sourceTitle: String) async -> ShareItem? {

@@ -692,36 +692,66 @@
       :style="{ height: liftPx + 'px', transitionDuration: kbTransDuration }"
       @click="handleMoreDrawerOutsideTap"
     >
-      <!-- 加号面板用四列网格，按当前会话的入口顺序依次换行。 -->
+      <!-- 加号面板按当前会话的入口顺序分页，每页四列、最多两行。 -->
       <view
         v-if="panelMode == 'plus' && multiSelectMode != true"
         class="chat-plus-panel"
         :style="{ marginBottom: 6 + safeBottomPx + 'px' }"
       >
-        <view class="chat-plus-grid">
-          <view
-            v-for="tile in plusPanelTiles"
-            :key="tile.action"
-            class="chat-plus-item"
-            hover-class="chat-plus-item--active"
-            @click="handlePlusPanelTile(tile.action)"
-          >
-            <view class="chat-plus-item__icon">
-              <!-- 图标光学右移：各字形墨迹重心不同，按格用 glyphOffset（px）微调 -->
-              <view class="chat-plus-item__glyph" :style="{ marginLeft: tile.glyphOffset + 'px' }">
-                <!-- 资料格走 nuwax-icons-v2 library.svg；其余格位图 / iconfont 二选一
-                     （img 非空走 <image>，否则 svg-icon） -->
-                <chat-dock-tool-icon v-if="tile.action == 'library'" tool="library" />
-                <image
-                  v-else-if="tile.img.length > 0"
-                  class="chat-plus-item__img"
-                  :src="tile.img"
-                  mode="aspectFit"
-                />
-                <svg-icon v-else :name="tile.icon" size="26" unit="px" color="#1f2329" />
+        <view
+          class="chat-plus-pager"
+          @touchstart.stop="startPlusPanelTouch($event)"
+          @touchmove.stop="movePlusPanelTouch($event)"
+          @touchend.stop="endPlusPanelTouch($event)"
+          @touchcancel.stop="cancelPlusPanelTouch"
+        >
+          <view ref="plusPanelViewport" class="chat-plus-viewport" :style="{ height: plusPanelGridPx + 'px' }">
+            <view
+              class="chat-plus-track"
+              :style="{ width: (plusPanelPageCount * 100) + '%', transform: 'translateX(' + plusPanelOffsetPx + 'px)', transitionDuration: plusPanelDragging ? '0ms' : '220ms' }"
+            >
+              <view
+                v-for="(tiles, page) in plusPanelPages"
+                :key="page"
+                class="chat-plus-grid"
+                :style="{ width: (100 / plusPanelPageCount) + '%' }"
+              >
+                <view
+                  v-for="tile in tiles"
+                  :key="tile.action"
+                  class="chat-plus-item"
+                  hover-class="chat-plus-item--active"
+                  @click="handlePlusPanelTile(tile.action, page)"
+                >
+                  <view class="chat-plus-item__icon">
+                    <!-- 图标光学右移：各字形墨迹重心不同，按格用 glyphOffset（px）微调 -->
+                    <view class="chat-plus-item__glyph" :style="{ marginLeft: tile.glyphOffset + 'px' }">
+                      <!-- 资料格走 nuwax-icons-v2 library.svg；其余格位图 / iconfont 二选一
+                           （img 非空走 <image>，否则 svg-icon） -->
+                      <chat-dock-tool-icon v-if="tile.action == 'library'" tool="library" />
+                      <image
+                        v-else-if="tile.img.length > 0"
+                        class="chat-plus-item__img"
+                        :src="tile.img"
+                        mode="aspectFit"
+                      />
+                      <svg-icon v-else :name="tile.icon" size="26" unit="px" color="#1f2329" />
+                    </view>
+                  </view>
+                  <text class="chat-plus-item__text">{{ t(tile.labelKey) }}</text>
+                </view>
               </view>
             </view>
-            <text class="chat-plus-item__text">{{ t(tile.labelKey) }}</text>
+          </view>
+          <view v-if="plusPanelPageCount > 1" class="chat-plus-pages">
+            <view
+              v-for="page in plusPanelPageCount"
+              :key="page"
+              class="chat-plus-page"
+              @click.stop="selectPlusPanelPage(page - 1)"
+            >
+              <view class="chat-plus-page__dot" :class="{ 'chat-plus-page__dot--active': page - 1 == plusPanelPageIndex }" />
+            </view>
           </view>
         </view>
         <im-chat-create-actions ref="plusCreateActionsRef" :conv-id="convId" :group-conv-id="groupCreateId" :assistant-name="quickCreateAssistantName" @create="handleImCreation" />
@@ -1155,10 +1185,7 @@
 </template>
 
 <script setup lang="uts">
-  import { computed, nextTick, ref, onUnmounted, provide, type ComponentPublicInstance } from "vue";
-  // #ifdef APP-HARMONY
-  import { watch } from "vue";
-  // #endif
+  import { computed, nextTick, ref, onUnmounted, provide, watch, type ComponentPublicInstance } from "vue";
   // #ifdef APP-HARMONY || APP-IOS
   import HarmonyChatImagePreview from "./harmony-chat-image-preview/harmony-chat-image-preview.uvue";
   // #endif
@@ -1387,7 +1414,52 @@
     }
     chat.composer.handleImCreation(kind, mode, sample);
   }
-  const plusPanelTiles = chat.composer.plusPanelTiles;
+  const plusPanelViewport = ref<UniElement | null>(null);
+  const plusPanelPages = chat.composer.plusPanelPages;
+  const plusPanelOffsetPx = chat.composer.plusPanelOffsetPx;
+  const plusPanelDragging = chat.composer.plusPanelDragging;
+  function syncPlusPanelWidth(): void {
+    const viewport = plusPanelViewport.value;
+    const width = viewport == null ? 0 : viewport.getBoundingClientRect().width;
+    // 面板横向内距为 8px，布局尚未完成时按窗口宽度回退。
+    chat.composer.plusPanelWidthPx.value = width > 0 ? width : Math.max(0, chat.composer.chatWindowWidth() - 16);
+  }
+  // #ifdef APP || WEB
+  let plusPanelResizeObserver: UniResizeObserver | null = null;
+  watch(plusPanelViewport, (viewport: UniElement | null): void => {
+    plusPanelResizeObserver?.disconnect();
+    plusPanelResizeObserver = null;
+    if (viewport == null) return;
+    const observer = new UniResizeObserver((entries: Array<UniResizeObserverEntry>): void => {
+      if (plusPanelViewport.value != viewport || entries.length == 0) return;
+      const width = entries[0].contentRect.width;
+      if (width > 0) chat.composer.plusPanelWidthPx.value = width;
+    });
+    observer.observe(viewport);
+    plusPanelResizeObserver = observer;
+  });
+  onUnmounted((): void => { plusPanelResizeObserver?.disconnect(); });
+  // #endif
+  const plusPanelGridPx = chat.composer.plusPanelGridPx;
+  const plusPanelPageCount = chat.composer.plusPanelPageCount;
+  const plusPanelPageIndex = chat.composer.plusPanelPageIndex;
+  function startPlusPanelTouch(eventValue: Any): void {
+    syncPlusPanelWidth();
+    chat.composer.startPlusPanelTouch(eventValue);
+  }
+  function movePlusPanelTouch(eventValue: Any): void {
+    chat.composer.movePlusPanelTouch(eventValue);
+  }
+  function endPlusPanelTouch(eventValue: Any): void {
+    chat.composer.endPlusPanelTouch(eventValue);
+  }
+  function cancelPlusPanelTouch(): void {
+    chat.composer.cancelPlusPanelTouch();
+  }
+  function selectPlusPanelPage(index: number): void {
+    syncPlusPanelWidth();
+    chat.composer.selectPlusPanelPage(index);
+  }
   const knowledgeSheetVisible = chat.composer.knowledgeSheetVisible;
   const composerLocked = chat.composer.composerLocked;
   const canSend = chat.composer.canSend;
@@ -1478,7 +1550,8 @@
   function handleExpandImageTap(): void {
     chat.composer.handleExpandImageTap();
   }
-  function handlePlusPanelTile(kind: string): void {
+  function handlePlusPanelTile(kind: string, page: number): void {
+    if (page != plusPanelPageIndex.value || chat.composer.plusPanelClickBlocked()) return;
     if (chat.composer.handlePlusPanelTile(kind)) return;
     const actions = plusCreateActionsRef.value;
     if (actions != null) actions.$callMethod("openEntry", kind);
@@ -1557,6 +1630,12 @@
   const selectCopyText = chat.messageActions.selectCopyText;
   const confirmModalRef = chat.messageActions.confirmModalRef;
   const multiSelectMode = chat.messageActions.multiSelectMode;
+  watch((): boolean => panelMode.value == "plus" && !multiSelectMode.value, (visible: boolean): void => {
+    if (!visible) chat.composer.resetPlusPanelPage();
+  });
+  watch(plusPanelPageCount, (): void => {
+    chat.composer.syncPlusPanelPage();
+  });
   const recentEmojis = chat.messageActions.recentEmojis;
   const panelRecentEmojis = chat.messageActions.panelRecentEmojis;
   const sheetQuickEmojis = chat.messageActions.sheetQuickEmojis;

@@ -292,6 +292,12 @@ export class ChatComposer {
    *    lift-zone 用 flex-end 贴底，这里的值比实际内容多出的部分会变成**第一行上方**的灰边。 */
   private readonly PLUS_PANEL_CHROME_PX = 10;
 
+  private readonly PLUS_COLUMNS = 4;
+  private readonly PLUS_PAGE_SIZE = 8;
+  private readonly PLUS_PAGE_DOTS_PX = 12;
+  private readonly PLUS_TAP_SLOP_PX = 10;
+  private readonly PLUS_SWIPE_DISTANCE_PX = 40;
+
   /** 表情槽总高 px：内容高 + 底部安全区（槽 paddingBottom 让开 home indicator）。 */
   readonly emojiSlotPx = computed<number>((): number => this.EMOJI_SLOT_CONTENT_PX + this.view.keyboard.safeBottomPx.value);
 
@@ -439,11 +445,133 @@ export class ChatComposer {
     this.pinIosInputCaretAtEnd(value);
   }
 
-  /** 四列网格的总高，加上固定边距和底部安全区。 */
-  readonly plusSlotPx = computed((): number => {
-    const rows = Math.ceil(this.plusPanelTiles.value.length / 4);
-    return rows * this.PLUS_ITEM_ROW_PX + this.PLUS_PANEL_CHROME_PX + this.view.keyboard.safeBottomPx.value;
+  private readonly plusPanelPage = ref<number>(0);
+  readonly plusPanelPages = computed<ChatPlusTile[][]>((): ChatPlusTile[][] => {
+    const tiles = this.plusPanelTiles.value;
+    const pages: ChatPlusTile[][] = [];
+    for (let i = 0; i < tiles.length; i += this.PLUS_PAGE_SIZE) {
+      pages.push(tiles.slice(i, i + this.PLUS_PAGE_SIZE));
+    }
+    return pages;
   });
+  readonly plusPanelPageCount = computed((): number => this.plusPanelPages.value.length);
+  readonly plusPanelPageIndex = computed((): number => Math.min(this.plusPanelPage.value, Math.max(0, this.plusPanelPageCount.value - 1)));
+  readonly plusPanelWidthPx = ref<number>(0);
+  readonly plusPanelDragging = ref<boolean>(false);
+  private readonly plusPanelDragPx = ref<number>(0);
+  readonly plusPanelOffsetPx = computed((): number =>
+    this.plusPanelDragPx.value - this.plusPanelPageIndex.value * this.plusPanelWidthPx.value,
+  );
+  readonly plusPanelGridPx = computed((): number => {
+    const visible = Math.min(this.plusPanelTiles.value.length, this.PLUS_PAGE_SIZE);
+    return Math.ceil(visible / this.PLUS_COLUMNS) * this.PLUS_ITEM_ROW_PX;
+  });
+
+  /** 次页不足两行时也保留网格高度，翻页不会带动输入坞跳动。 */
+  readonly plusSlotPx = computed((): number => {
+    const dots = this.plusPanelPageCount.value > 1 ? this.PLUS_PAGE_DOTS_PX : 0;
+    return this.plusPanelGridPx.value + dots + this.PLUS_PANEL_CHROME_PX + this.view.keyboard.safeBottomPx.value;
+  });
+
+  private plusPanelTouchId = -1;
+  private plusPanelTouchStartX = 0;
+  private plusPanelTouchStartY = 0;
+  private plusPanelTouchMoved = false;
+  private plusPanelVerticalTouch = false;
+  private plusPanelBlockClickUntil = 0;
+
+  resetPlusPanelPage(): void {
+    this.plusPanelPage.value = 0;
+    this.cancelPlusPanelTouch();
+    this.plusPanelBlockClickUntil = 0;
+  }
+
+  syncPlusPanelPage(): void {
+    this.plusPanelPage.value = this.plusPanelPageIndex.value;
+    if (this.plusPanelTouchId != -1) this.cancelPlusPanelTouch();
+  }
+
+  plusPanelClickBlocked(): boolean {
+    return this.plusPanelTouchMoved || Date.now() < this.plusPanelBlockClickUntil;
+  }
+
+  selectPlusPanelPage(index: number): void {
+    if (this.plusPanelClickBlocked()) return;
+    this.plusPanelPage.value = index;
+  }
+
+  startPlusPanelTouch(eventValue: Any): void {
+    const event = eventValue as UniTouchEvent;
+    const touches = event.touches != null && event.touches.length > 0 ? event.touches : event.changedTouches;
+    if (this.plusPanelTouchId != -1 || touches == null || touches.length != 1) {
+      this.cancelPlusPanelTouch();
+      return;
+    }
+    const touch = touches[0];
+    this.plusPanelTouchId = touch.identifier;
+    this.plusPanelTouchStartX = touch.clientX;
+    this.plusPanelTouchStartY = touch.clientY;
+    this.plusPanelTouchMoved = false;
+    this.plusPanelVerticalTouch = false;
+    this.plusPanelBlockClickUntil = 0;
+  }
+
+  movePlusPanelTouch(eventValue: Any): void {
+    if (this.plusPanelTouchId == -1) return;
+    const event = eventValue as UniTouchEvent;
+    const touches = event.touches != null && event.touches.length > 0 ? event.touches : event.changedTouches;
+    if (touches == null || touches.length != 1 || touches[0].identifier != this.plusPanelTouchId) {
+      this.cancelPlusPanelTouch();
+      return;
+    }
+    const touch = touches[0];
+    const dx = touch.clientX - this.plusPanelTouchStartX;
+    const dy = touch.clientY - this.plusPanelTouchStartY;
+    if (!this.plusPanelTouchMoved) {
+      if (Math.max(Math.abs(dx), Math.abs(dy)) <= this.PLUS_TAP_SLOP_PX) return;
+      this.plusPanelTouchMoved = true;
+      this.plusPanelVerticalTouch = Math.abs(dx) <= Math.abs(dy) * 1.25;
+    }
+    if (this.plusPanelVerticalTouch || this.plusPanelPageCount.value < 2) return;
+    const width = this.plusPanelWidthPx.value;
+    const page = this.plusPanelPageIndex.value;
+    const previous = page > 0 ? width : 0;
+    const next = page < this.plusPanelPageCount.value - 1 ? -width : 0;
+    this.plusPanelDragging.value = true;
+    this.plusPanelDragPx.value = Math.max(next, Math.min(previous, dx));
+  }
+
+  endPlusPanelTouch(eventValue: Any): void {
+    if (this.plusPanelTouchId == -1) return;
+    const event = eventValue as UniTouchEvent;
+    const touches = event.changedTouches;
+    if (touches == null || touches.length != 1 || touches[0].identifier != this.plusPanelTouchId) {
+      this.cancelPlusPanelTouch();
+      return;
+    }
+    const dx = touches[0].clientX - this.plusPanelTouchStartX;
+    const dy = touches[0].clientY - this.plusPanelTouchStartY;
+    const horizontal = !this.plusPanelVerticalTouch && Math.abs(dx) > Math.abs(dy) * 1.25;
+    if (horizontal && Math.abs(dx) >= this.PLUS_SWIPE_DISTANCE_PX) {
+      const next = this.plusPanelPageIndex.value + (dx < 0 ? 1 : -1);
+      if (next >= 0 && next < this.plusPanelPageCount.value) this.plusPanelPage.value = next;
+    }
+    if (this.plusPanelTouchMoved || Math.abs(dx) > this.PLUS_TAP_SLOP_PX || Math.abs(dy) > this.PLUS_TAP_SLOP_PX) {
+      this.cancelPlusPanelTouch();
+    } else {
+      this.plusPanelTouchId = -1;
+    }
+  }
+
+  cancelPlusPanelTouch(): void {
+    this.plusPanelTouchId = -1;
+    this.plusPanelTouchMoved = false;
+    this.plusPanelVerticalTouch = false;
+    this.plusPanelDragging.value = false;
+    this.plusPanelDragPx.value = 0;
+    // 部分原生端在滑动或取消后仍派发 click，下一次独立触摸可立即点选。
+    this.plusPanelBlockClickUntil = Date.now() + 250;
+  }
 
   /**
    * 我此刻被禁言（个人禁言 / 全员禁言且我不是群主/管理员）。

@@ -99,10 +99,11 @@
       <view v-if="summaryAttachments.length > 0" class="note-content-padded">
         <favorite-note-content :text="summaryAttachments" />
       </view>
+      <view v-if="scrollTailStyle.length > 0" :style="scrollTailStyle" />
     </scroll-view>
 
     <!-- 底部格式工具栏：复用聊天页点击 Aa 后的格式横条（B/I/S/U + 有序/无序列表），右侧加号打开内容面板 -->
-    <view class="note-fontbar" :style="addPanelVisible ? '' : bottomBarStyle">
+    <view class="note-fontbar" :style="addPanelVisible ? '' : noteFontbarStyle">
       <view
         class="note-fontbar__btn"
         :class="markBold ? 'note-fontbar__btn--on' : ''"
@@ -329,6 +330,9 @@
   } from "@/pages/message/components/chat-view-model/media-permissions";
 // #ifdef APP-HARMONY
   import { pickHarmonyAlbumMedia } from "@/uni_modules/nuwax-harmony-album-picker";
+// #endif
+// #ifdef APP
+  import { buildVideoCover } from "@/uni_modules/nuwax-video-cover";
 // #endif
   import {
     applyNoteMarks,
@@ -698,6 +702,7 @@
   let expectedHistoryValue: string | null = null;
   let noteRecordingTimer = 0;
   const noteVideoPosters = new Map<string, string>();
+  const noteVideoPaths = new Map<string, string>();
 
   let saveTimer = 0;
   let saveTask: Promise<boolean> | null = null;
@@ -722,7 +727,38 @@
     if (voiceStage.value == "editing" && pageLift.value > 0) {
       return `transform: translateY(-${pageLift.value}px);`;
     }
+    // #ifdef APP-HARMONY
+    // 鸿蒙：页面根不缩高（见 applyKeyboardHeight 注释），避免 scroll-view 收缩把
+    // 聚焦的 editor（ArkWeb）裁成不可见后自动暂停、丢焦、收键盘形成抖动循环。
+    return "";
+    // #endif
+    // #ifndef APP-HARMONY
     return `padding-bottom: ${pageLift.value}px;`;
+    // #endif
+  });
+
+  /** 鸿蒙键盘弹起时给 scroll-view 内容尾部垫高，让聚焦段落能滚到键盘上方。 */
+  const scrollTailStyle = computed((): string => {
+    let tail = 0;
+    // #ifdef APP-HARMONY
+    tail = pageLift.value;
+    // #endif
+    if (tail <= 0) return "";
+    return `height: ${tail}px;`;
+  });
+
+  /** 底部工具栏让位：鸿蒙改用 transform 上移，保持 scroll-view 高度不变。 */
+  const noteFontbarStyle = computed((): string => {
+    const base = bottomBarStyle.value;
+    // #ifdef APP-HARMONY
+    // 让位高度在键盘动画开始时一次性到达，工具栏若瞬移会跑到键盘前面露出缝隙；
+    // 用与聊天页一致的 250ms 过渡跟随键盘升降，收起方向也要有 transform 才能补间。
+    const lift = pageLift.value > 0 ? pageLift.value : 0;
+    return `${base} transform: translateY(-${lift}px); transition-property: transform; transition-duration: 250ms; transition-timing-function: cubic-bezier(0.2, 0.9, 0.2, 1);`;
+    // #endif
+    // #ifndef APP-HARMONY
+    return base;
+    // #endif
   });
 
   const voiceMaskHint = computed((): string => {
@@ -787,6 +823,73 @@
     uni.showToast({ title: t("Mobile.Favorite.noteSaveFailed"), icon: "none" });
   }
 
+  /** 相册选择器未产出首帧时（鸿蒙自取帧失败）用本地视频文件补取一帧，保证列表有封面。 */
+  function extractVideoCoverFromFile(videoPath: string): Promise<string> {
+    // #ifdef APP
+    return new Promise<string>((resolve) => {
+      if (videoPath.length == 0) {
+        resolve("");
+        return;
+      }
+      let settled = false;
+      let timer = 0;
+      const finish = (path: string): void => {
+        if (settled) return;
+        settled = true;
+        if (timer != 0) {
+          clearTimeout(timer);
+          timer = 0;
+        }
+        resolve(path);
+      };
+      timer = setTimeout((): void => {
+        timer = 0;
+        finish("");
+      }, 8000) as number;
+      try {
+        buildVideoCover(videoPath, (path: string, _seconds: number): void => {
+          finish(path);
+        }, false);
+      } catch (_e) {
+        finish("");
+      }
+    });
+    // #endif
+    // #ifndef APP
+    return Promise.resolve("");
+    // #endif
+  }
+
+  /** 落盘封面的稳定副本；原生拷贝异常挂起时按原首帧路径返回，不阻塞退出保存。 */
+  function persistCoverWithTimeout(id: string, poster: string): Promise<string> {
+    return new Promise<string>((resolve) => {
+      let settled = false;
+      let timer = 0;
+      const finish = (path: string): void => {
+        if (settled) return;
+        settled = true;
+        if (timer != 0) {
+          clearTimeout(timer);
+          timer = 0;
+        }
+        resolve(path);
+      };
+      timer = setTimeout((): void => {
+        timer = 0;
+        finish("");
+      }, 3000) as number;
+      try {
+        persistFavoriteVideoCover(id, poster).then((path: string): void => {
+          finish(path);
+        }).catch((_e: any | null): void => {
+          finish("");
+        });
+      } catch (_e) {
+        finish("");
+      }
+    });
+  }
+
   async function syncNoteCoverMeta(id: string, savedText: string): Promise<void> {
     if (id.length == 0) {
       return;
@@ -795,15 +898,25 @@
     const media = extractFavoriteNoteFirstMedia(savedText);
     const hasAudio = favoriteNoteHasAudio(savedText);
     let cover = "";
+    let pendingPoster = "";
     let isVideo = false;
     let sourceUrl = "";
     if (media.url.length > 0) {
       sourceUrl = media.url;
       if (media.kind == "video") {
         isVideo = true;
-        const poster = noteVideoPosters.get(media.url);
-        if (poster != null && poster.length > 0) {
-          cover = await persistFavoriteVideoCover(id, poster);
+        let poster = noteVideoPosters.get(media.url) ?? "";
+        if (poster.length == 0) {
+          const videoPath = noteVideoPaths.get(media.url) ?? "";
+          if (videoPath.length > 0) {
+            poster = await extractVideoCoverFromFile(videoPath);
+            if (poster.length > 0) noteVideoPosters.set(media.url, poster);
+          }
+        }
+        if (poster.length > 0) {
+          // 先写入可直接展示的首帧路径，再异步落稳定副本并回写，避免列表先于副本完成时丢封面。
+          pendingPoster = poster;
+          cover = poster;
         } else if (existing != null && existing.noteCoverSourceUrl == media.url) {
           cover = existing.noteCoverUrl;
         }
@@ -819,6 +932,13 @@
       meta.noteCoverIsVideo = isVideo;
       meta.noteHasAudio = hasAudio;
       rememberFavoriteSource(id, meta);
+    }
+    if (pendingPoster.length > 0) {
+      const stableCover = await persistCoverWithTimeout(id, pendingPoster);
+      if (stableCover.length > 0 && stableCover != cover) {
+        meta.noteCoverUrl = stableCover;
+        rememberFavoriteSource(id, meta);
+      }
     }
   }
 
@@ -999,6 +1119,10 @@
    * 键盘高度落地：部分华为机不派发 onKeyboardHeightChange，由 WindowInsets 轮询补齐。
    * 页面标注 softinputMode=adjustResize，但部分机型窗口并未真正收缩，此时按差额给页面垫底，
    * 把格式栏与 scroll-view 视口顶到键盘上方；系统已收缩的机型不重复垫高。
+   * 鸿蒙例外：不给页面根垫底（不让 scroll-view 变矮），改为底栏 transform 上移 +
+   * 滚动内容尾部留白。多段笔记里聚焦的空编辑区常贴在底部，scroll-view 一旦收缩会被裁成
+   * 0 可见面积，ArkWeb 自动暂停 editor → 丢焦收键盘 → 让位回退 → 恢复可见重新聚焦，
+   * 表现为键盘持续抖动加载不出来。
    */
   function applyKeyboardHeight(height: number): void {
     const next = height > 0 ? height : 0;
@@ -1043,7 +1167,11 @@
           return;
         }
         const viewTop = parseFloat(`${view.top}`);
-        const viewBottom = viewTop + parseFloat(`${view.height}`);
+        let viewBottom = viewTop + parseFloat(`${view.height}`);
+        // #ifdef APP-HARMONY
+        // 鸿蒙下 scroll-view 高度不变，底栏被 transform 顶上去让出键盘区域，按键盘让位扣除。
+        viewBottom -= pageLift.value;
+        // #endif
         const blockTop = parseFloat(`${block.top}`);
         const blockBottom = blockTop + parseFloat(`${block.height}`);
         const margin = 16;
@@ -1427,6 +1555,7 @@
           if (poster.length > 0) {
             noteVideoPosters.set(url, poster);
           }
+          noteVideoPaths.set(url, paths[i]);
           appendTextBlock(`![video](${url})`);
         } else {
           appendTextBlock(`![image](${url})`);

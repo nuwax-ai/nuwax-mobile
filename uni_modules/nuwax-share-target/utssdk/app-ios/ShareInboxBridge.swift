@@ -154,6 +154,9 @@ public final class ShareInboxBridge {
                     "createdAt": createdAt,
                     "items": items
                 ]
+                if let action = manifest["action"] as? String, ["forward", "favorite"].contains(action) {
+                    payload["action"] = action
+                }
                 if let sourceAppId = manifest["sourceAppId"] as? String, !sourceAppId.isEmpty {
                     payload["sourceAppId"] = sourceAppId
                 }

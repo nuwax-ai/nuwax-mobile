@@ -190,7 +190,121 @@
     });
   }
 
-  function applyFormatScript(name: string, value: boolean): void {
+  // #ifdef APP-IOS
+  function buildIOSFormatScript(name: string, value: boolean): string {
+    // Quill 的零宽光标可能打断 WKWebView 输入。保留工具栏样式，等拼音上屏后只格式化本次插入的文字。
+    return `(function(name, enabled) {
+      var root = document.querySelector('.ql-container');
+      var Quill = window.Quill;
+      var q = root && Quill && (root.__quill || Quill.find(root));
+      if (!q) return;
+      if (!q.nuwaxNoteFormat) {
+        var Delta = Quill.import('delta');
+        var marks = {};
+        var edits = null;
+        var composing = false;
+        var timer = 0;
+        var caret = null;
+
+        // 基座用 getFormat(range) 上报 statuschange。光标处合并待应用样式，
+        // 让键盘尚未输入或候选词尚未上屏时，工具栏也能保留选中状态。
+        var getFormat = q.getFormat;
+        q.getFormat = function(range) {
+          var current = getFormat.apply(this, arguments);
+          if (range && range.length === 0) {
+            current = Object.assign({}, current);
+            Object.keys(marks).forEach(function(key) {
+              if (marks[key]) current[key] = true;
+              else delete current[key];
+            });
+          }
+          return current;
+        };
+
+        function updateStatus(range) {
+          if (range && typeof editorInstance !== 'undefined' && editorInstance && editorInstance.quill === q) {
+            editorInstance.updateStatus(range);
+          }
+        }
+
+        function applyTypingMarks() {
+          if (composing || !edits) return;
+          var change = edits;
+          edits = null;
+          var style = new Delta();
+          change.ops.forEach(function(op) {
+            if (op.retain) style.retain(op.retain);
+            if (typeof op.insert === 'string') {
+              op.insert.split('\\n').forEach(function(line, index) {
+                if (index > 0) style.retain(1);
+                if (line.length > 0) style.retain(line.length, marks);
+              });
+            } else if (op.insert) {
+              style.retain(1);
+            }
+          });
+          if (style.chop().ops.length > 0) q.updateContents(style, 'user');
+          var range = q.getSelection();
+          caret = range ? range.index : null;
+          updateStatus(range);
+        }
+
+        function scheduleTypingMarks() {
+          if (composing || timer) return;
+          timer = setTimeout(function() {
+            timer = 0;
+            applyTypingMarks();
+          }, 0);
+        }
+
+        q.root.addEventListener('compositionstart', function() { composing = true; });
+        q.root.addEventListener('compositionend', function() {
+          composing = false;
+          scheduleTypingMarks();
+        });
+        q.on('text-change', function(change, old, source) {
+          if (source !== 'user' || !Object.keys(marks).length ||
+            !change.ops.some(function(op) { return op.insert || op.delete; })) return;
+          edits = edits ? edits.compose(change) : change;
+          scheduleTypingMarks();
+        });
+        q.on('selection-change', function(range, old, source) {
+          if (!range || source !== 'user' || composing || edits) return;
+          if (range.length > 0 || (caret !== null && range.index !== caret)) {
+            marks = {};
+            updateStatus(range);
+          }
+          caret = range.index;
+        });
+        q.nuwaxNoteFormat = function(key, active) {
+          applyTypingMarks();
+          var range = q.getSelection(true);
+          if (range && range.length > 0) {
+            marks = {};
+            q.formatText(range.index, range.length, key, active, 'user');
+          } else {
+            marks[key] = active ? true : null;
+            caret = range ? range.index : null;
+          }
+          updateStatus(range);
+        };
+      }
+      q.nuwaxNoteFormat(name, enabled);
+    })(${JSON.stringify(name)}, ${value ? "true" : "false"});`;
+  }
+  // #endif
+
+  function applyEditorFormat(name: string, value: boolean): void {
+    // #ifdef APP-IOS
+    const editor = resolveEditorElement();
+    const web = editor != null ? editor.querySelector("web-view") : null;
+    if (web != null) {
+      (web as UniWebViewElement).evalJS(buildIOSFormatScript(name, value));
+    } else {
+      editorContext?.format(name, null);
+    }
+    // #endif
+    // #ifndef APP-IOS
     const boolLiteral = value ? "true" : "false";
     const js = `(function(){var root=document.querySelector('.ql-container');var q=root&&(root.__quill||(window.Quill&&window.Quill.find(root)));if(!q)return;try{if(document.activeElement!==q.root){q.focus();}q.format('${name}',${boolLiteral});}catch(e){}})();`;
     // #ifdef APP
@@ -202,6 +316,7 @@
     applyFormatInWeb(name, value);
     // #endif
     refreshEditorContents();
+    // #endif
   }
 
   function buildInjectStyleScript(): string {
@@ -271,6 +386,13 @@
       complete: (_res: any): void => {
         syncingContent = false;
         moveCursorToEndSilently();
+        // #ifdef APP-IOS
+        if (pendingFormatName.length > 0) {
+          const name = pendingFormatName;
+          pendingFormatName = "";
+          applyEditorFormat(name, props.formatValue);
+        }
+        // #endif
       },
     });
   }
@@ -287,11 +409,13 @@
         localMarkdown = props.value;
         localPlainText = noteMarkdownPlainText(props.value);
         applyEditorMarkdown(props.value);
+        // #ifndef APP-IOS
         if (pendingFormatName.length > 0) {
           const name = pendingFormatName;
           pendingFormatName = "";
-          applyFormatScript(name, props.formatValue);
+          applyEditorFormat(name, props.formatValue);
         }
+        // #endif
       },
       fail: (_error: UniError): void => {},
     });
@@ -379,7 +503,13 @@
       pendingFormatName = props.formatName;
       return;
     }
-    applyFormatScript(props.formatName, props.formatValue);
+    // #ifdef APP-IOS
+    if (syncingContent) {
+      pendingFormatName = props.formatName;
+      return;
+    }
+    // #endif
+    applyEditorFormat(props.formatName, props.formatValue);
   });
 
   onUnmounted((): void => {

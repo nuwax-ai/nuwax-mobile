@@ -228,7 +228,11 @@ describe("media drafts", () => {
         readCachedTenantConfig: () => null,
         readDefaultIMAgentId: () => 0,
         readDefaultIMAgentUserId: () => "",
-        uni: { $emit: vi.fn() },
+        readCloudAssistantInfo: () => ({ id: 22, uid: "assistant-1", name: "小云" }),
+        apiImCreateAgentConversation: async () => ({ code: "0000", data: { convId, convType: 1, peerName: "小云", peerUserId: "3001" } }),
+        SUCCESS_CODE: "0000", apiResCode: (res: any) => res.code, apiResData: (res: any) => res.data,
+        readString: (obj: any, key: string) => obj[key] != null ? String(obj[key]) : "",
+        uni: { $emit: vi.fn(), hideKeyboard: vi.fn() },
         t: (key: string) => key,
       }, "H5");
       const composer = new Composer({

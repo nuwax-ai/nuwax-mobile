@@ -7,9 +7,11 @@
   python3 scripts/ios-share/prepare_cloud.py --clean         # 清理 stage 到插件目录的 appex
 
 默认会调用 xcodegen + xcodebuild 自动编译扩展（只编译 Share Extension，不需要主 App
-描述文件或页面资源）；也可以传 --appex 使用已导出并签名的 NuwaxShare.appex。
+描述文件或页面资源）；源码、版本和描述文件未变化时复用上次编译产物。
+也可以传 --appex 使用已导出并签名的 NuwaxShare.appex。
 """
 import argparse
+import hashlib
 import json
 import os
 import plistlib
@@ -31,6 +33,7 @@ EXTENSION_CONFIG = ROOT / 'nativeResources/ios/ios-extension.json'
 PROFILE_DIR = ROOT / 'nativeResources/ios'
 DEV_PROFILE = 'NuwaxShareDevelopment.mobileprovision'
 DIST_PROFILE = 'NuwaxShareDistribution.mobileprovision'
+CLOUD_PROFILE = 'NuwaxShare.mobileprovision'
 BUILD_DIR = ROOT / 'out/ios-share-build'
 SIGNING_HOME = Path(os.environ.get('NUWAX_SIGNING_HOME') or (ROOT / 'local-signing' if (ROOT / 'local-signing').is_dir() else ROOT / '.local-signing' if (ROOT / '.local-signing').is_dir() else Path.home() / 'workspace/nuwax-signing'))
 
@@ -295,6 +298,47 @@ def build_share_appex(mode, profile_path, profile_data):
     return appex
 
 
+def share_fingerprint(mode, profile_path):
+    digest = hashlib.sha256()
+    digest.update(mode.encode())
+    files = [Path(__file__), ROOT / 'manifest.json', Path(profile_path)]
+    source_dir = ROOT / 'native/ios-share'
+    if source_dir.is_dir():
+        files += sorted(path for path in source_dir.rglob('*') if path.is_file())
+    for path in files:
+        digest.update(str(path).encode() + b'\0')
+        digest.update(hashlib.sha256(path.read_bytes()).digest())
+    return digest.hexdigest()
+
+
+def cached_share_appex(mode, fingerprint):
+    configuration = 'Release' if mode == 'distribution' else 'Debug'
+    appex = BUILD_DIR / 'build' / (configuration + '-iphoneos') / APPEX_NAME
+    stamp = BUILD_DIR / 'source-fingerprint.json'
+    try:
+        data = json.loads(stamp.read_text())
+        if data == {'fingerprint': fingerprint} and appex.is_dir():
+            return appex
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def ensure_share_appex(mode, profile_path, profile_data):
+    fingerprint = share_fingerprint(mode, profile_path)
+    appex = cached_share_appex(mode, fingerprint)
+    if appex is not None:
+        print('[share] 扩展源码和构建输入未变化，复用已验证产物。')
+        return appex
+    appex = build_share_appex(mode, profile_path, profile_data)
+    if share_fingerprint(mode, profile_path) != fingerprint:
+        fail('编译期间扩展源码或签名输入发生变化，请重新准备。')
+    stamp = BUILD_DIR / 'source-fingerprint.json'
+    stamp.parent.mkdir(parents=True, exist_ok=True)
+    stamp.write_text(json.dumps({'fingerprint': fingerprint}) + '\n')
+    return appex
+
+
 def stage(appex, profile_path, mode):
     mode = mode or 'development'
     profile_path = Path(profile_path).expanduser().resolve()
@@ -303,10 +347,11 @@ def stage(appex, profile_path, mode):
     profile = validate_profile(profile_path, mode)
     validate_appex(appex, profile)
 
-    destination_profile = PROFILE_DIR / profile_path.name
+    destination_profile = PROFILE_DIR / CLOUD_PROFILE
     destination_profile.parent.mkdir(parents=True, exist_ok=True)
     if profile_path != destination_profile.resolve():
         shutil.copyfile(profile_path, destination_profile)
+    os.chmod(destination_profile, 0o600)
 
     plugin_plugins = PLUGIN / 'Plugins'
     plugin_plugins.mkdir(parents=True, exist_ok=True)
@@ -321,7 +366,7 @@ def stage(appex, profile_path, mode):
     config = json.loads(EXTENSION_CONFIG.read_text()) if EXTENSION_CONFIG.exists() else {}
     config[APPEX_NAME] = {
         'identifier': BUNDLE_ID,
-        'profile': destination_profile.name,
+        'profile': CLOUD_PROFILE,
         'entitlements': {'com.apple.security.application-groups': [GROUP]},
     }
     EXTENSION_CONFIG.write_text(json.dumps(config, ensure_ascii=False, indent=2) + '\n')
@@ -333,10 +378,12 @@ def stage(appex, profile_path, mode):
 
 def clean():
     appex = PLUGIN / 'Plugins' / APPEX_NAME
+    profile = PROFILE_DIR / CLOUD_PROFILE
     removed = []
-    if appex.exists():
-        shutil.rmtree(appex)
-        removed.append(str(appex.relative_to(ROOT)))
+    for item in (appex, profile):
+        if item.exists():
+            shutil.rmtree(item) if item.is_dir() else item.unlink()
+            removed.append(str(item.relative_to(ROOT)))
     plugins_dir = PLUGIN / 'Plugins'
     if plugins_dir.is_dir() and not any(plugins_dir.iterdir()):
         plugins_dir.rmdir()
@@ -347,7 +394,7 @@ def clean():
         print('已清理分享扩展材料：' + '、'.join(removed))
     else:
         print('没有需要清理的分享扩展材料')
-    print('ios-extension.json 节点保留，下次执行开发 / 正式命令会自动切换 profile。')
+    print('ios-extension.json 节点保留，下次执行开发 / 正式命令会重新准备固定名称的描述文件。')
 
 
 def main():
@@ -377,7 +424,7 @@ def main():
     else:
         if args.no_auto_build:
             fail('未传 --appex，且指定了 --no-auto-build')
-        appex = build_share_appex(mode, profile_path, profile)
+        appex = ensure_share_appex(mode, profile_path, profile)
 
     stage(appex, profile_path, mode)
 

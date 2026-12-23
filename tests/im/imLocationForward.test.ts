@@ -7,6 +7,7 @@ import { ImForwardItem, ImForwardSession, isValidImForwardTargets } from "@/util
 import { parseImLocationCard } from "@/utils/im/imLocationCard";
 import { parseImTaskLinks } from "@/utils/im/imTaskCard";
 import { buildForwardSnapshot } from "@/pages/message/components/chat-view-model/forward-snapshot.uts";
+import { CachedMyInfo } from "@/utils/im/myInfoCache";
 import { buildFavoriteForwardItems } from "@/utils/favoriteForward.uts";
 import { FavoriteRow } from "@/utils/favorite.uts";
 import { locationEnvelope } from "@/utils/im/imLocationPicker.uts";
@@ -171,4 +172,64 @@ it("合并转发快照对我方本地行的空发送者回落当前用户资料"
   expect(snapshot).toMatchObject({
     senderId: "99", senderName: "我", senderAvatar: "https://cdn/me.png", msgType: "image",
   });
+});
+
+it("合并转发遇到不可跨设备的头像时回落服务端头像，保留可用的历史头像", () => {
+  const localAvatar = "file:///data/storage/me.png";
+  const row = Object.assign(new ImMsgRow(), { senderName: "原昵称", senderAvatar: localAvatar });
+  const fallback = "https://cdn/me.png";
+  expect(buildForwardSnapshot(row, new Map(), () => "", "新昵称", fallback)).toMatchObject({
+    senderName: "原昵称", senderAvatar: fallback,
+  });
+  const origins = new Map([[localAvatar, "https://cdn/old.png"]]);
+  expect(buildForwardSnapshot(row, origins, () => "", "新昵称", fallback).senderAvatar).toBe("https://cdn/old.png");
+});
+
+it.each(["complete", "cancel", "switch-account"])("合并转发等待冷缓存的本人资料时处理 %s", async (result) => {
+  const open = vi.fn();
+  let cached: CachedMyInfo | null = null;
+  let complete!: () => void;
+  const refreshMyUserInfoCache = vi.fn(() => new Promise<void>((resolve) => { complete = resolve; }));
+  const Actions = loadUtsClass("pages/message/components/chat-view-runtime/chat-message-actions.uts", "ChatMessageActions", {
+    ref: (value: unknown) => ({ value }), computed: (read: () => unknown) => ({ get value() { return read(); } }),
+    ImForwardSession, buildForwardSnapshot, openImForward: open, parseImTaskLinks, CachedMyInfo,
+    getCachedMyInfo: () => cached, getMyUserIdSync: () => "99", refreshMyUserInfoCache,
+  }, "APP-HARMONY");
+  const row = (msgId: string, msgType: string, senderId: string, fields = {}) => Object.assign(new ImMsgRow(), {
+    msgId, msgType, senderId, sendTime: 123, status: 1, ...fields,
+  });
+  const isChatCurrent = vi.fn(() => true);
+  const actions = new Actions({
+    session: { convId: { value: "100" }, myUserId: { value: "" }, myDisplayName: { value: "" },
+      myAvatar: { value: "" }, pageVisible: true, isChatCurrent },
+    gestures: { pageTapSwallowed: () => false },
+    presentation: { isConfirmedRow: () => true, mergePreviewTextOf: () => "" },
+    media: { chatMediaOrigins: new Map() },
+    timeline: { refreshNewMsgTipCount: vi.fn(), messages: { value: [
+      row("1", "text", "99"), row("2", "image", "", { local: true }), row("3", "rich_text", "99"),
+      row("4", "text", "77", { senderName: "对方", senderAvatar: "https://cdn/peer.png" }),
+      row("5", "text", "99", { senderName: "智能体", senderType: 2 }),
+    ] } },
+  });
+  actions.multiSelectMode.value = true;
+  actions.multiSelectedIds.value = ["5", "4", "3", "2", "1"];
+  const pending = actions.handleMultiForward("merge");
+  await actions.handleMultiForward("merge");
+  expect(refreshMyUserInfoCache).toHaveBeenCalledOnce();
+  expect(open).not.toHaveBeenCalled();
+  if (result === "cancel") actions.exitMultiSelect();
+  if (result === "switch-account") isChatCurrent.mockReturnValue(false);
+  cached = Object.assign(new CachedMyInfo(), { userId: "99", displayName: "本人", avatar: "https://cdn/me.png" });
+  complete();
+  await pending;
+  if (result !== "complete") {
+    expect(open).not.toHaveBeenCalled();
+    return;
+  }
+  expect(open).toHaveBeenCalledOnce();
+  const items = open.mock.calls[0][0].items as ImForwardItem[];
+  expect(items.map(({ senderId, senderName, senderAvatar }) => [senderId, senderName, senderAvatar])).toEqual([
+    ["99", "本人", "https://cdn/me.png"], ["99", "本人", "https://cdn/me.png"], ["99", "本人", "https://cdn/me.png"],
+    ["77", "对方", "https://cdn/peer.png"], ["99", "智能体", ""],
+  ]);
 });

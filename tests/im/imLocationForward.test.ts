@@ -26,8 +26,13 @@ function locationForwardSession() {
     ImForwardSession, buildForwardSnapshot, openImForward: open, parseImTaskLinks,
   }, "APP-ANDROID");
   const view = {
-    session: { convId: { value: "100" } },
-    presentation: { isConfirmedRow: () => true, mergePreviewTextOf: () => "[位置]" },
+    session: {
+      convId: { value: "100" },
+      myUserId: { value: "1" },
+      myDisplayName: { value: "我" },
+      myAvatar: { value: "https://cdn/me.png" },
+    },
+    presentation: { isMine: () => false, isConfirmedRow: () => true, mergePreviewTextOf: () => "[位置]" },
     media: { chatMediaOrigins: new Map() },
   };
   const row = Object.assign(new ImMsgRow(), {
@@ -154,5 +159,16 @@ it("合并转发快照与发送请求携带发言人 senderId、senderType", () 
   const items = JSON.parse(buildItemsJson([snapshot]));
   expect(items[0]).toMatchObject({
     senderId: 12345, senderType: 2, senderName: "小屿", msgType: "text", text: "你好",
+  });
+});
+
+it("合并转发快照对我方本地行的空发送者回落当前用户资料", () => {
+  const row = Object.assign(new ImMsgRow(), {
+    msgId: "local-c1", msgType: "image", imageUrl: "https://cdn/x.png", senderId: "",
+    senderName: "", senderAvatar: "", sendTime: 123, status: 1, local: true,
+  });
+  const snapshot = buildForwardSnapshot(row, new Map(), () => "[图片]", "我", "https://cdn/me.png", "99");
+  expect(snapshot).toMatchObject({
+    senderId: "99", senderName: "我", senderAvatar: "https://cdn/me.png", msgType: "image",
   });
 });

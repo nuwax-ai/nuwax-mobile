@@ -181,6 +181,54 @@ describe('新版验证码登录', () => {
     f.unmount();
   });
 
+  it('图形验证码换图后撤销高亮，已收到的短信仍可直接登录', async () => {
+    const f = mount();
+    f.apiTenantConfig.mockResolvedValue(ok({ openCaptcha: 0, openImageCaptcha: 1, authType: 1 }));
+    f.start();
+    await settle();
+    const form = f.child;
+    form.handleImageCaptchaChange('first', '');
+    expect(form.loginButtonReady.value).toBe(false);
+    form.handleImageCaptchaChange('first', 'Ab12');
+    expect(form.loginButtonReady.value).toBe(true);
+    form.handleImageCaptchaChange('', '');
+    expect(form.loginButtonReady.value).toBe(false);
+    form.handleGetCode();
+    expect(f.apiSendCode).not.toHaveBeenCalled();
+
+    form.handleImageCaptchaChange('second', 'Xy34');
+    f.apiSendCode.mockResolvedValueOnce(ok({}));
+    form.submitCurrentLogin();
+    await settle();
+    form.changeVerificationTarget();
+    expect(form.loginButtonReady.value).toBe(true);
+    form.submitCurrentLogin();
+    form.codeCountdown.value = 0;
+    form.verifyCode.value = '123456';
+    expect(form.canSendCode.value).toBe(false);
+    expect(form.loginButtonReady.value).toBe(true);
+    form.submitCurrentLogin();
+    expect(f.emitted).toContainEqual(['code-login', '13000000000', '123456']);
+    expect(f.apiSendCode).toHaveBeenCalledOnce();
+    f.unmount();
+  });
+
+  it('账号密码填完后还需填写当前图片的验证码才高亮', async () => {
+    const f = mount();
+    f.apiTenantConfig.mockResolvedValue(ok({ openCaptcha: 0, openImageCaptcha: 1, authType: 1 }));
+    f.start();
+    await settle();
+    f.child.toggleLoginType();
+    f.child.account.value = 'test';
+    f.child.password.value = 'fixture';
+    expect(f.child.loginButtonReady.value).toBe(false);
+    f.child.handleImageCaptchaChange('current', 'Ab12');
+    expect(f.child.loginButtonReady.value).toBe(true);
+    f.child.handleImageCaptchaChange('current', '');
+    expect(f.child.loginButtonReady.value).toBe(false);
+    f.unmount();
+  });
+
   it('发码期间号码变更时不把旧请求结果用于新号码', async () => {
     const f = mount();
     f.apiTenantConfig.mockResolvedValue(ok({ ...enabled, openCaptcha: 0 }));

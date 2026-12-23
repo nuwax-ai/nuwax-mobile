@@ -3,16 +3,16 @@ import { runInNewContext } from 'node:vm';
 import { transformSync } from 'esbuild';
 import { describe, expect, it, vi } from 'vitest';
 
-function mountLayout() {
+function mountLayout(compactOnKeyboard = false) {
   const source = readFileSync('subpackages/pages/login/components/login-layout/login-layout.uvue', 'utf8')
     .split('<script setup lang="uts">')[1].split('</script>')[0]
     .replace(/^\s*import[\s\S]*?from\s+["'][^"']+["'];?\s*$/gm, '');
-  const code = transformSync(source + '\n;({ keyboardInset, keyboardHeight, topBarStyle })', { loader: 'ts' }).code;
+  const code = transformSync(source + '\n;({ keyboardInset, keyboardHeight, topBarStyle, compactKeyboard })', { loader: 'ts' }).code;
   let windowHeight = 800;
   let onKeyboard: (event: { height: number }) => void = () => {};
   let onFocus: (active: boolean) => void = () => {};
   let imeHeight = 0;
-  const props = { inputActive: false };
+  const props = { inputActive: false, compactOnKeyboard };
   let mounted: () => void = () => {};
   let unmounted: () => void = () => {};
   const off = vi.fn();
@@ -44,6 +44,7 @@ describe('登录页键盘让位', () => {
     const h = mountLayout();
     h.emit(300);
     expect(h.layout.keyboardInset.value).toBe(300);
+    expect(h.layout.compactKeyboard.value).toBe(false);
     expect(h.layout.topBarStyle.value).toContain('-300px');
     h.emit(0);
     expect(h.layout.keyboardInset.value).toBe(0);
@@ -53,11 +54,15 @@ describe('登录页键盘让位', () => {
   });
 
   it('系统已经收缩窗口时不重复填充，顶部仍随键盘上移', () => {
-    const h = mountLayout();
+    const h = mountLayout(true);
     h.setWindowHeight(500);
     h.emit(300);
     expect(h.layout.keyboardInset.value).toBe(0);
+    expect(h.layout.compactKeyboard.value).toBe(true);
     expect(h.layout.topBarStyle.value).toContain('-300px');
+    h.setWindowHeight(800);
+    h.emit(0);
+    expect(h.layout.compactKeyboard.value).toBe(false);
     h.unmounted();
   });
   it('Android 返回页面丢失事件时，保留焦点可反复弹起并在失焦后停止', () => {

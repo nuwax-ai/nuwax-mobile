@@ -40,6 +40,7 @@
 <script setup lang="uts">
   import { computed, getCurrentInstance, nextTick, onUnmounted, ref, watch } from "vue";
   import {
+    isFavoriteNoteDocumentDelta,
     noteDeltaPlainText,
     noteDeltaToMarkdown,
     noteMarkdownPlainText,
@@ -75,6 +76,8 @@
 
   const emit = defineEmits<{
     (e: "change", change: NoteEditorChange): void;
+    (e: "cursor", cursor: number): void;
+    (e: "grow"): void;
     (e: "focus"): void;
     (e: "blur"): void;
     (e: "marks", marks: NoteEditorMarks): void;
@@ -85,10 +88,13 @@
   const editorRef = ref<UniEditorElement | null>(null);
   let editorContext: EditorContext | null = null;
   let editorReady = false;
-  let editorFocused = false;
+  const editorFocused = ref<boolean>(false);
   let localMarkdown = "";
   let localPlainText = "";
   let syncingContent = false;
+  let contentRevision = 0;
+  let cursorRequest = 0;
+  let contentSyncRequest = 0;
   let styleRetryTimer = 0;
   let pendingFormatName = "";
   let restoredMarks: NoteEditorMarks | null = null;
@@ -129,7 +135,8 @@
     // iOS 上连字符键会被忽略，须用驼峰键关闭 editor 默认 200px 最小高度
     style["minHeight"] = "0px";
     if (props.autoHeight) {
-      const h = measuredHeight.value;
+      // 为尚未提交的候选词固定预留一行，避免聚焦和失焦时推动下方附件。
+      const h = measuredHeight.value + 24;
       style["height"] = `${h}px`;
       style["maxHeight"] = `${h}px`;
     } else {
@@ -178,24 +185,12 @@
   }
 
   function refreshEditorContents(): void {
-    if (editorContext == null || !editorReady) return;
+    if (editorContext == null || !editorReady || syncingContent) return;
+    const revision = contentRevision;
     editorContext!.getContents({
       success: (res: UniEditorElementGetContentsOptionsRes): void => {
-        if (syncingContent) return;
-        const converted = noteDeltaToMarkdown(res.delta, -1);
-        if (converted.markdown == localMarkdown) return;
-        localPlainText = converted.plainText;
-        localMarkdown = converted.markdown;
-        if (props.autoHeight) {
-          const nextHeight = estimateHeightFromPlain(converted.plainText);
-          if (nextHeight != measuredHeight.value) {
-            measuredHeight.value = nextHeight;
-          }
-        }
-        const change = new NoteEditorChange();
-        change.value = converted.markdown;
-        change.cursor = -1;
-        emit("change", change);
+        if (!editorReady || syncingContent || revision != contentRevision) return;
+        if (isFavoriteNoteDocumentDelta(res.delta)) commitEditorInput(res.delta);
       },
       fail: (_error: UniEditorElementOptionsFailRes): void => {},
     });
@@ -351,7 +346,7 @@
 
   function restoreTypingMarks(): void {
     const marks = currentResumeMarks();
-    if (marks == null || marks == restoredMarks || !editorFocused || !editorReady || syncingContent) return;
+    if (marks == null || marks == restoredMarks || !editorFocused.value || !editorReady || syncingContent) return;
     const formats = new UTSJSONObject();
     formats["bold"] = marks.bold;
     formats["italic"] = marks.italic;
@@ -362,11 +357,76 @@
   }
 
   function buildInjectStyleScript(): string {
+    let harmonyScrollScript = "";
+    // #ifdef APP-HARMONY
+    harmonyScrollScript = `
+      // ArkWeb may keep a touch inside the editor instead of bubbling it to the page.
+      if (!q.__nuwaxNoteScrollDismiss) {
+        var touchStart = null;
+        q.root.addEventListener('touchstart', function(event) {
+          touchStart = event.touches.length === 1 ? event.touches[0] : null;
+        }, { passive: true });
+        q.root.addEventListener('touchmove', function(event) {
+          if (event.touches.length !== 1) {
+            touchStart = null;
+            return;
+          }
+          if (!touchStart || document.activeElement !== q.root) return;
+          var touch = event.touches[0];
+          var dx = Math.abs(touch.clientX - touchStart.clientX);
+          var dy = Math.abs(touch.clientY - touchStart.clientY);
+          if (dy < 12 || dy <= dx) return;
+          touchStart = null;
+          q.root.blur();
+        }, { passive: true });
+        q.__nuwaxNoteScrollDismiss = true;
+      }
+    `;
+    // #endif
     const common = ".ql-container{height:100%!important;min-height:0!important;max-height:100%!important;border:0!important}.ql-editor{box-sizing:border-box!important;padding:14px 16px!important;font-size:16px!important;line-height:24px!important;font-weight:400!important;font-family:sans-serif!important;color:#1f2329!important;background-color:#ffffff!important;-webkit-text-size-adjust:100%}.ql-editor.ql-blank::before{font-style:normal!important;font-weight:400!important;color:#b0aebc!important;font-size:16px!important;line-height:24px!important;left:16px!important;right:16px!important;top:14px!important}";
     const layout = props.autoHeight
       ? ".ql-container{height:auto!important;min-height:0!important;max-height:none!important;overflow:hidden!important}.ql-editor{height:auto!important;min-height:0!important;max-height:none!important;overflow-y:hidden!important}"
       : ".ql-editor{height:100%!important;min-height:0!important;max-height:100%!important;overflow-y:auto!important}.ql-editor::-webkit-scrollbar{display:none!important;width:0!important;height:0!important}";
-    return `(function installStyle(attempt){var root=document.querySelector('.ql-container'),input=document.querySelector('.ql-editor');var q=root&&(root.__quill||(window.Quill&&window.Quill.find(root)));if(!document.head||!root||!input||!q){if((attempt||0)<20)setTimeout(function(){installStyle((attempt||0)+1)},50);return;}var style=document.getElementById('nuwax-note-rich-editor-style');if(!style){style=document.createElement('style');style.id='nuwax-note-rich-editor-style';document.head.appendChild(style);}style.textContent=${JSON.stringify(common + layout)};if(!q.__nuwaxNoteCursorHook){var getFormat=q.getFormat;q.getFormat=function(range){var formats=Object.assign({},getFormat.apply(this,arguments));var index=range&&range.length===0?range.index:-1;formats.fontFamily=index>=0?'__nuwax_cursor_'+index:'';return formats;};q.__nuwaxNoteCursorHook=true;}})();`;
+    return `(function installStyle(attempt) {
+      var root = document.querySelector('.ql-container');
+      var q = root && (root.__quill || (window.Quill && window.Quill.find(root)));
+      if (!document.head || !q) {
+        if ((attempt || 0) < 20) setTimeout(function() { installStyle((attempt || 0) + 1); }, 50);
+        return;
+      }
+      var style = document.getElementById('nuwax-note-rich-editor-style');
+      if (!style) {
+        style = document.createElement('style');
+        style.id = 'nuwax-note-rich-editor-style';
+        document.head.appendChild(style);
+      }
+      style.textContent = ${JSON.stringify(common + layout)};
+      ${harmonyScrollScript}
+      var editor = typeof editorInstance !== 'undefined' ? editorInstance : null;
+      if (!editor || editor.quill !== q || typeof editor.updateStatus !== 'function') {
+        if ((attempt || 0) < 20) setTimeout(function() { installStyle((attempt || 0) + 1); }, 50);
+        return;
+      }
+      if (q.__nuwaxNoteCursorHook) return;
+      var updateStatus = editor.updateStatus;
+      // Quill 在处理回车时也读取 getFormat，并把行内格式应用到新行。
+      // 只在基座读取工具栏状态时附带光标，避免回车把标记应用成真实字体。
+      editor.updateStatus = function(range) {
+        if (!range || range.length !== 0) return updateStatus.apply(this, arguments);
+        var getFormat = q.getFormat;
+        q.getFormat = function() {
+          var formats = Object.assign({}, getFormat.apply(this, arguments));
+          formats.fontFamily = '__nuwax_cursor_' + range.index;
+          return formats;
+        };
+        try {
+          return updateStatus.apply(this, arguments);
+        } finally {
+          q.getFormat = getFormat;
+        }
+      };
+      q.__nuwaxNoteCursorHook = true;
+    })();`;
   }
 
   function installWebCursorTracking(): void {
@@ -380,14 +440,11 @@
       const ctor = (window as any).Quill;
       if (ctor != null && ctor.find != null) q = ctor.find(root);
     }
-    if (q == null || q.__nuwaxNoteCursorHook) return;
-    const getFormat = q.getFormat;
-    q.getFormat = function(range: any): UTSJSONObject {
-      const formats = Object.assign({}, getFormat.call(q, range)) as UTSJSONObject;
-      formats["fontFamily"] = range != null && range.length == 0 ? "__nuwax_cursor_" + range.index : "";
-      return formats;
-    };
-    q.__nuwaxNoteCursorHook = true;
+    if (q == null) return;
+    q.on("selection-change", (range: any): void => {
+      const index = range != null && range.length == 0 ? range.index as number : -1;
+      reportEditorCursor(index);
+    });
     // #endif
   }
 
@@ -445,9 +502,11 @@
     if (editorContext == null || !editorReady) return;
     const delta = noteMarkdownToDelta(markdown);
     syncingContent = true;
+    const request = ++contentSyncRequest;
     editorContext!.setContents({
       delta: delta,
       complete: (_res: any): void => {
+        if (!editorReady || request != contentSyncRequest) return;
         syncingContent = false;
         moveCursorToEndSilently();
         // #ifdef APP-IOS
@@ -474,7 +533,8 @@
         editorReady = true;
         localMarkdown = props.value;
         localPlainText = noteMarkdownPlainText(props.value);
-        applyEditorMarkdown(props.value);
+        if (props.value.length > 0) applyEditorMarkdown(props.value);
+        else restoreTypingMarks();
         // #ifndef APP-IOS
         if (pendingFormatName.length > 0) {
           const name = pendingFormatName;
@@ -488,8 +548,17 @@
   }
 
   function handleEditorInput(event: UniEditorInputEvent): void {
-    if (syncingContent) return;
+    if (!editorReady || syncingContent) return;
+    contentRevision++;
     const delta = event.detail.delta;
+    if (isFavoriteNoteDocumentDelta(delta)) {
+      commitEditorInput(delta);
+    } else {
+      refreshEditorContents();
+    }
+  }
+
+  function commitEditorInput(delta: any | null): void {
     const plain = noteDeltaPlainText(delta);
     // 与聊天页同口径：新旧纯文本后缀差分推导光标位置；纯样式变更不动光标
     let cursorPlain = -1;
@@ -508,13 +577,15 @@
       if (cursorPlain > plain.length) cursorPlain = plain.length;
     }
     const converted = noteDeltaToMarkdown(delta, cursorPlain);
+    if (converted.markdown == localMarkdown) return;
+    contentRevision++;
     localPlainText = converted.plainText;
     localMarkdown = converted.markdown;
     if (props.autoHeight) {
       const nextHeight = estimateHeightFromPlain(converted.plainText);
-      if (nextHeight != measuredHeight.value) {
-        measuredHeight.value = nextHeight;
-      }
+      const grew = nextHeight > measuredHeight.value;
+      measuredHeight.value = nextHeight;
+      if (grew && editorFocused.value) emit("grow");
     }
     const change = new NoteEditorChange();
     change.value = converted.markdown;
@@ -535,7 +606,7 @@
   }
 
   function handleStatusChange(event: UniEditorStatusChangeEvent): void {
-    if (!editorFocused) return;
+    if (!editorFocused.value) return;
     const detail = event.detail;
     const marks = new NoteEditorMarks();
     marks.editorId = props.editorId;
@@ -550,36 +621,41 @@
     if (cursorMarker.startsWith(cursorPrefix)) {
       cursorValue = parseInt(cursorMarker.substring(cursorPrefix.length));
     }
-    if (cursorValue == null || cursorValue < 0 || editorContext == null || !editorReady) return;
+    if (cursorValue != null) reportEditorCursor(cursorValue);
+  }
+
+  function reportEditorCursor(cursorValue: number): void {
+    const request = ++cursorRequest;
+    if (cursorValue < 0 || !editorFocused.value || editorContext == null || !editorReady || syncingContent) return;
+    const revision = contentRevision;
     editorContext!.getContents({
       success: (res: UniEditorElementGetContentsOptionsRes): void => {
-        if (!editorFocused) return;
+        if (!editorFocused.value || syncingContent || request != cursorRequest || revision != contentRevision) return;
+        if (!isFavoriteNoteDocumentDelta(res.delta)) return;
         const converted = noteDeltaToMarkdown(res.delta, cursorValue);
-        localPlainText = converted.plainText;
-        localMarkdown = converted.markdown;
-        const change = new NoteEditorChange();
-        change.value = converted.markdown;
-        change.cursor = converted.cursor;
-        emit("change", change);
+        // 光标通知只更新坐标，旧 getContents 快照不能回写正在输入的正文。
+        if (converted.markdown == localMarkdown) emit("cursor", converted.cursor);
       },
       fail: (_error: UniEditorElementOptionsFailRes): void => {},
     });
   }
 
   function handleFocus(): void {
-    editorFocused = true;
+    editorFocused.value = true;
     emit("focus");
     nextTick((): void => restoreTypingMarks());
   }
 
   function handleBlur(): void {
-    editorFocused = false;
+    editorFocused.value = false;
+    cursorRequest++;
     restoredMarks = null;
     emit("blur");
   }
 
   watch((): string => props.value, (value: string): void => {
     if (value == localMarkdown) return;
+    contentRevision++;
     localMarkdown = value;
     localPlainText = noteMarkdownPlainText(value);
     if (props.autoHeight) {
@@ -610,7 +686,7 @@
   watch((): NoteEditorMarks | null => currentResumeMarks(), (): void => restoreTypingMarks());
 
   onUnmounted((): void => {
-    editorFocused = false;
+    editorFocused.value = false;
     if (styleRetryTimer != 0) {
       clearTimeout(styleRetryTimer);
       styleRetryTimer = 0;

@@ -157,7 +157,10 @@
                     color="#ffffff"
                   />
                 </view>
-                <view class="favorite__card-content" :class="item.isNote && cardHasBody(item) ? 'favorite__card-content--note' : ''">
+                <view v-if="item.location != null" class="favorite__card-location">
+                  <chat-location-card :location="item.location!" :allow-tiles="true" hide-sent compact @open="onCardTap(item)" />
+                </view>
+                <view v-else class="favorite__card-content" :class="item.isNote && cardHasBody(item) ? 'favorite__card-content--note' : ''">
                   <!-- 独立媒体靠左，笔记只展示首个媒体缩略图；笔记无文案时缩略图靠左。 -->
                   <view v-if="item.isMedia || (item.isNote && item.noteHasMedia)" class="favorite__card-media" :class="item.isNote && cardHasBody(item) ? 'favorite__card-media--right' : 'favorite__card-media--left'">
                     <favorite-cover
@@ -201,6 +204,8 @@
                       v-if="item.showLinkUrl"
                       class="favorite__card-link"
                     >{{ item.linkUrl }}</text>
+                    <text v-if="item.showSharedLinkCard && item.linkSite.length > 0"
+                      class="favorite__card-link-site" :lines="1">{{ item.linkSite }}</text>
                     <view v-if="item.previewLines.length > 0" class="favorite__card-previews">
                       <text
                         v-for="(line, lineIndex) in item.previewLines"
@@ -225,21 +230,19 @@
                     <file-type-icon :file-name="item.fileName" :size="44" unit="px" />
                   </view>
                   <view
-                    v-else-if="item.itemType == 'link' && item.coverUrl.length > 0"
+                    v-else-if="item.showSharedLinkCard || (item.itemType == 'link' && item.coverUrl.length > 0)"
                     class="favorite__card-cover"
                   >
                     <favorite-cover
                       :url="item.coverUrl"
                       :alt="item.primaryText"
+                      :link-fallback="item.showSharedLinkCard"
                     />
                   </view>
                 </view>
               </view>
               <view class="favorite__card-meta">
                 <view class="favorite__card-meta-left">
-                  <view v-if="item.metaIcon == 'note'" class="favorite__meta-source-icon">
-                    <svg-icon name="icon-a-Filetext" size="14" unit="px" color="#9a9aa5" />
-                  </view>
                   <text class="favorite__card-meta-left-text" :lines="1">{{ item.metaLeftText }}</text>
                   <view
                     v-for="(tag, tagIndex) in item.tags"
@@ -403,6 +406,8 @@
 </template>
 
 <script setup lang="uts">
+  import ChatLocationCard from "@/components/im-message-cards/chat-location-card.uvue";
+  import { openFavoriteLocationPreview } from "@/utils/im/imLocationPreview";
   import { computed, getCurrentInstance, nextTick, onMounted, onUnmounted, ref, watch, type ComponentPublicInstance } from "vue";
   import { onBackPress, onLoad, onShow } from "@dcloudio/uni-app";
   import CustomNavBar from "@/components/custom-nav-bar/custom-nav-bar.uvue";
@@ -423,6 +428,7 @@
   import { apiUserInfo } from "@/servers/account";
   import { apiImConvDetail } from "@/servers/im";
   import { getCachedContactRemarks } from "@/utils/im/contactRemarkCache.uts";
+  import { loadSharedLinkPreview } from "@/utils/share/linkPreview";
   import { openImCardLink } from "@/utils/im/imCardRoute";
   import { openImFileOnTap } from "@/utils/imFileAction";
   import { ImMergeRecordSession, openImMergeRecord } from "@/utils/im/imMergeRecordSession.uts";
@@ -430,6 +436,7 @@
   import { ImForwardFavoriteItem } from "@/types/interfaces/favoriteForward.uts";
   import { buildFavoriteForwardItems } from "@/utils/favoriteForward.uts";
   import {
+    extractFavoriteLocation,
     extractFavoriteDetailFileUrl,
     extractFavoriteDetailFileName,
     extractFavoriteVideoCoverUrl,
@@ -437,6 +444,7 @@
     extractFavoriteDetailTitle,
     extractFavoriteEditableText,
     parseFavoriteDetailMergedRecord,
+    favoriteConversationTitle,
   } from "@/utils/favoriteDetail.uts";
   import { deliverFavoritePickerResult } from "@/utils/favoritePicker.uts";
   import { getCachedMyInfo } from "@/utils/im/myInfoCache.uts";
@@ -889,13 +897,14 @@
       if (!current()) return;
       const row = rows[i];
       if (row.id.length == 0) continue;
-      const enrichLink = row.itemType == "link" && !row.showLinkUrl;
+      const enrichLink = (row.itemType == "link" && !row.showLinkUrl) || row.showSharedLinkCard;
+      const needsLocation = row.itemType == "location" && row.location == null;
       // 缺封面的视频由取帧队列复用同一次收藏详情请求。
       const needsSource = row.sourceName.length == 0 &&
         (row.itemType == "link" || row.itemType == "chat_record" || (row.itemType == "video" && row.coverUrl.length > 0));
-      if (!enrichLink && !needsSource) continue;
+      if (!enrichLink && !needsSource && !needsLocation) continue;
       try {
-        if (needsSource && !enrichLink && row.sourceRef.length > 0 && row.sourceRef != "0") {
+        if (needsSource && !enrichLink && !needsLocation && row.sourceRef.length > 0 && row.sourceRef != "0") {
           await restoreFavoriteSourceName(row, null, current);
           if (!current()) return;
           if (row.sourceName.length > 0) continue;
@@ -904,9 +913,18 @@
         if (!current()) return;
         if (apiResCode(res) != SUCCESS_CODE) continue;
         const data = apiResData<any>(res);
-        if (enrichLink) {
+        if (needsLocation || enrichLink) {
+          const point = extractFavoriteLocation(data);
+          if (point != null) {
+            row.location = point;
+            row.isNote = false;
+            row.showSharedLinkCard = false;
+            changed = true;
+          }
+        }
+        if (enrichLink && row.location == null) {
           const originalText = extractFavoriteEditableText(data);
-          if (originalText != null && row.plainLinkUrl.length == 0) {
+          if (!row.showSharedLinkCard && originalText != null && row.plainLinkUrl.length == 0) {
             const plainUrl = extractFavoritePlainLink(originalText);
             if (plainUrl.length > 0) {
               row.plainLinkUrl = plainUrl;
@@ -920,6 +938,16 @@
             rememberFavoriteLinkUrl(row.id, url);
             changed = true;
           }
+          if (row.itemType == "link" && row.sourceType == "direct" && row.linkUrl.length > 0) {
+            row.showSharedLinkCard = true;
+          }
+          if (row.showSharedLinkCard) {
+            const title = extractFavoriteDetailTitle(data);
+            const cover = extractFavoriteVideoCoverUrl(data);
+            if (title.length > 0) row.title = title;
+            if (cover.length > 0) row.coverUrl = cover;
+            changed = true;
+          }
           syncFavoriteLinkText(row);
           applyFavoriteLocalMeta(row, getFavoriteSourceMeta(row.id), myDisplayName.value);
         }
@@ -929,6 +957,25 @@
       }
     }
     if (changed && current()) items.value = items.value.slice();
+  }
+
+  // 新收藏未保存网页封面、旧收藏只有分享文案时，按现存地址补全卡片。
+  async function enrichSharedLinkCards(rows: FavoriteRow[], seq: number): Promise<void> {
+    const stamp = getImSessionStamp();
+    for (let i = 0; i < rows.length; i++) {
+      if (componentUnmounted || seq != loadSeq || stamp != getImSessionStamp()) return;
+      const row = rows[i];
+      if (!row.showSharedLinkCard || row.coverUrl.length > 0) continue;
+      const url = row.linkUrl;
+      const preview = await loadSharedLinkPreview(url);
+      if (componentUnmounted || seq != loadSeq || stamp != getImSessionStamp()) return;
+      if (preview == null || row.linkUrl != url) continue;
+      if (preview.title.length > 0) row.title = preview.title;
+      if (preview.desc.length > 0) row.summary = preview.desc;
+      if (preview.imageUrl.length > 0) row.coverUrl = preview.imageUrl;
+      syncFavoriteLinkText(row);
+      items.value = items.value.slice();
+    }
   }
 
   async function resolveFavoriteVideoCover(row: FavoriteRow, current: () => boolean): Promise<string> {
@@ -1059,7 +1106,7 @@
       reuseFavoriteListDetails(result.rows, items.value);
       const rows = applyRowsLocalMeta(result.rows);
       items.value = rows;
-      enrichFavoriteSourcesAndLinks(rows, seq);
+      enrichFavoriteSourcesAndLinks(rows, seq).then((): void => { void enrichSharedLinkCards(rows, seq); });
       enqueueFavoriteVideoCovers(rows, seq);
       page.value = result.page;
       hasMore.value = result.hasMore;
@@ -1098,7 +1145,7 @@
       const incomingRows = applyRowsLocalMeta(result.rows);
       const merged = appendUniqueFavoriteRows(items.value, incomingRows);
       items.value = merged;
-      enrichFavoriteSourcesAndLinks(incomingRows, seq);
+      enrichFavoriteSourcesAndLinks(incomingRows, seq).then((): void => { void enrichSharedLinkCards(incomingRows, seq); });
       enqueueFavoriteVideoCovers(incomingRows, seq);
       page.value = result.page;
       hasMore.value = result.hasMore;
@@ -1620,6 +1667,24 @@
     uni.navigateTo({ url: url + "&plainUrl=" + encodeURIComponent(plainUrl) });
   }
 
+  async function openFavoriteLocation(item: FavoriteRow): Promise<void> {
+    const stamp = getImSessionStamp();
+    const point = item.location;
+    if (point != null) {
+      openFavoriteLocationPreview(point);
+      return;
+    }
+    const data = await fetchFavoriteDetailData(item.id);
+    if (componentUnmounted || stamp != getImSessionStamp()) return;
+    const resolved = extractFavoriteLocation(data);
+    if (resolved == null) {
+      openFavoriteDetail(item);
+      return;
+    }
+    item.location = resolved;
+    openFavoriteLocationPreview(resolved);
+  }
+
   function openFavoriteLink(item: FavoriteRow): void {
     const existing = item.linkUrl.trim();
     if (existing.length > 0) {
@@ -1696,8 +1761,10 @@
       }
       const session = new ImMergeRecordSession();
       const fallbackTitle = item.primaryText.length > 0 ? item.primaryText : t("Mobile.Message.mergeForwardFallbackTitle");
+      const conversationTitle = favoriteConversationTitle(data);
       const savedTitle = extractFavoriteDetailTitle(data);
-      session.title = savedTitle.length > 0 ? savedTitle : (record.title.length > 0 ? record.title : fallbackTitle);
+      session.title = conversationTitle.length > 0 ? conversationTitle
+        : (savedTitle.length > 0 ? savedTitle : (record.title.length > 0 ? record.title : fallbackTitle));
       session.convId = record.convId;
       session.items = record.items;
       openImMergeRecord(session);
@@ -1765,11 +1832,15 @@
     if (Date.now() - lastLongPressAt < 600) {
       return;
     }
+    if (item.itemType == "location" || item.location != null) {
+      void openFavoriteLocation(item);
+      return;
+    }
     if (item.isNote) {
       openFavoriteNote(item);
       return;
     }
-    if (item.itemType == "link" && !item.showLinkUrl) {
+    if (item.showSharedLinkCard || (item.itemType == "link" && !item.showLinkUrl)) {
       openFavoriteLink(item);
       return;
     }
@@ -1889,6 +1960,7 @@
 </script>
 
 <style lang="scss" scoped>
+  .favorite__card-location { flex: 1; min-width: 0; }
   .favorite {
     flex: 1;
     height: 100%;
@@ -2312,6 +2384,12 @@
     line-height: 20px;
     color: #86909c;
     margin-bottom: 2px;
+  }
+
+  .favorite__card-link-site {
+    margin-top: 4px;
+    font-size: 12px;
+    color: #868690;
   }
 
   .favorite__card-cover {

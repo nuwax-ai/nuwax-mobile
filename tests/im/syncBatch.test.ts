@@ -14,16 +14,16 @@ function fixture() {
     ...chatTimelineImports, ...record, IM_AGENT_STATUS_PROCESSING,
     createListDiagnosticPerformance: () => ({}),
     parseAgentStatusDetail: () => [], mergeAgentStatusItems: () => null,
-    ChatReadReporter: class {},
+    ChatReadReporter: class {}, removeFailedSend: vi.fn(),
   };
   const Timeline = loadUtsClass("pages/message/components/chat-view-runtime/chat-timeline.uts", "ChatTimeline", imports, "APP-ANDROID");
   const Realtime = loadUtsClass("pages/message/components/chat-view-runtime/chat-realtime.uts", "ChatRealtime", imports, "APP-ANDROID");
   const view = {
     timeline: null as any, realtime: null as any, gestures: { pullEntryDialog: false },
-    session: { convId: { value: "a" }, isChatActive: () => true, isChatCurrent: () => true, isAgentP2p: { value: false }, chatUiTimerCount: () => 0 },
+    session: { convId: { value: "a" }, myUserId: { value: "me" }, isChatActive: () => true, isChatCurrent: () => true, isAgentP2p: { value: false }, chatUiTimerCount: () => 0 },
     media: { scheduleChatMediaRefresh },
     presentation: {
-      isMine: () => false,
+      isMine: (row: ImMsgRow) => row.local || row.senderId === "me",
       readMsgRow: (obj: any) => Object.assign(new ImMsgRow(), { senderId: "peer", revisionAt: Math.max(obj.editTime ?? 0, obj.revokeTime ?? 0), revoked: obj.msgStatus === 2, ...obj }),
     },
   };
@@ -43,6 +43,21 @@ function fixture() {
   };
 }
 const record = (seq: number, convId = "a") => ({ msgId: `m${seq}`, convId, seq });
+
+it("keeps a new send below the visible exchange on a slow clock, including during a sync", () => {
+  const f = fixture();
+  const serverTime = Date.now() + 60_000;
+  f.timeline.mergeSyncedMessages([
+    { ...record(3701), sendTime: serverTime - 1 },
+    { ...record(3619), sendTime: serverTime },
+  ]);
+  const draft = Object.assign(new ImMsgRow(), { msgId: "local", clientMsgId: "mine", local: true });
+  f.timeline.appendOutgoingMessage(draft);
+  f.timeline.mergeSyncedMessages([{ ...record(3620), sendTime: serverTime + 10 }]);
+  expect(f.messages.value.map((row: ImMsgRow) => row.msgId)).toEqual(["old", "m3701", "m3619", "local", "m3620"]);
+  expect(draft.status).toBe(0);
+  expect(f.timeline.maxSeq()).toBe(3701);
+});
 
 it("prepends one sorted history page without shifting existing row references", () => {
   const f = fixture();
@@ -120,10 +135,36 @@ describe("IM snapshot revisions", () => {
   });
   it("reconciles confirmed messages with a local clientMsgId and preserves other drafts at the end", () => {
     const f = fixture();
-    f.messages.value.push({ msgId: "temp", convId: "a", seq: 0, clientMsgId: "client", local: true, revisionAt: 0, revoked: false });
-    f.messages.value.push({ msgId: "pending", convId: "a", seq: 0, clientMsgId: "pending", local: true, revisionAt: 0, revoked: false });
-    f.handleImMessagesSynced({ records: [{ ...record(2), clientMsgId: "client" }] });
-    expect(f.messages.value.map((m: any) => m.msgId)).toEqual(["old", "m2", "pending"]);
+    f.messages.value.push(Object.assign(new ImMsgRow(), { msgId: "temp", clientMsgId: "client", local: true, status: 0 }));
+    f.messages.value.push(Object.assign(new ImMsgRow(), { msgId: "pending", clientMsgId: "pending", local: true, status: 0 }));
+    f.handleImMessagesSynced({ records: [
+      { ...record(2), senderId: "peer", clientMsgId: "client" },
+      { ...record(3), senderId: "me", clientMsgId: "client" },
+    ] });
+    expect(f.messages.value.map((m: any) => m.msgId)).toEqual(["old", "m2", "m3", "pending"]);
+  });
+
+  it("coalesces a live echo, a reply and late HTTP confirmation without reviving the sending bubble", () => {
+    const f = fixture();
+    const pending = Object.assign(new ImMsgRow(), {
+      msgId: "local-a", local: true, status: 0, clientMsgId: "a", anchorSeq: 1, sendTime: 10,
+    });
+    f.messages.value.push(pending);
+    const accepted = { ...record(2), clientMsgId: "a", senderId: "me", sendTime: 11 };
+    f.handleImMessageReceived({ convId: "a", raw: { ...accepted, bodyText: "edited", editTime: 15 } });
+    f.handleImMessageReceived({ convId: "a", raw: { ...record(3), clientMsgId: "a", senderId: "peer", sendTime: 12 } });
+    const ids = () => f.messages.value.map((row: ImMsgRow) => row.msgId);
+    expect(ids()).toEqual(["old", "m2", "m3"]);
+    const Outbox = loadUtsClass("pages/message/components/chat-view-model/outbox.uts", "ChatOutbox", {
+      ...chatTimelineImports, UTSJSONObject: class {}, EVENT_TYPE: {}, eventBus: { emit: vi.fn() },
+      removeFailedSend: vi.fn(),
+    });
+    const outbox = new Outbox({ value: "a" }, f.messages);
+    outbox.markRowFailed("a");
+    expect(f.messages.value[1].status).toBe(1);
+    outbox.replaceByClientMsgId(Object.assign(new ImMsgRow(), accepted, { local: true }));
+    expect(ids()).toEqual(["old", "m2", "m3"]);
+    expect(f.messages.value[1]).toMatchObject({ status: 1, bodyText: "edited" });
   });
 });
 

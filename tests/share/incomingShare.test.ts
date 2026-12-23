@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { cleanSharedHttpUrl, singleSharedHttpUrl, sharedLinkCaption } from "@/utils/share/linkPreview.uts";
 import { loadUtsClass } from "../im/runtimeHarness";
 
 const forward = loadUtsClass("utils/im/imForwardSession.uts", "({ ImForwardAttachment, ImForwardSession })", {});
@@ -26,6 +27,7 @@ function loadIncomingShare(options: {
   const scope = {
     ...(forward as Record<string, unknown>),
     extractFirstHttpUrl: linkPreview.extractFirstHttpUrl,
+    cleanSharedHttpUrl, singleSharedHttpUrl, sharedLinkCaption,
     hasAppPrivacyConsent: () => options.privacy !== false,
     hasLoginSession: () => options.login !== false,
     isOnLoginPage: () => false,
@@ -145,6 +147,17 @@ describe("incoming share", () => {
     await expect(api.consumePendingIncomingShare()).resolves.toBe(true);
     expect(opened[0].linkUrl).toBe("https://example.com/post/1");
     expect(opened[0].linkTitle).toBe("文章标题");
+  });
+
+  it("recognizes an article title, caption and short URL sent as separate fields", async () => {
+    const url = "https://m.toutiao.com/is/example/";
+    const { api, opened } = loadIncomingShare({ raw: JSON.stringify([{ id: "article", items: [
+      { kind: "text", text: "推荐阅读" },
+      { kind: "url", text: "文章标题", url: url + "。" },
+    ] }]) });
+    await expect(api.consumePendingIncomingShare()).resolves.toBe(true);
+    expect(opened[0]).toMatchObject({ linkUrl: url, linkTitle: "文章标题" });
+    expect(singleSharedHttpUrl(opened[0].shareBody)).toBe(url);
   });
 
   it("parses Open Graph metadata for link card previews", () => {

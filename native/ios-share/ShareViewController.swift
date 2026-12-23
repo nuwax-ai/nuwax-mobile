@@ -2,6 +2,7 @@ import UIKit
 import UniformTypeIdentifiers
 import ObjectiveC
 import ImageIO
+import AVFoundation
 
 /// Share Extension 入口：解析系统分享的文本 / 链接 / 图片 / 视频 / 文件，写入 App Group 收件箱。
 ///
@@ -30,6 +31,7 @@ final class ShareViewController: UIViewController {
   private var openAttempt = 0
   private var metadataTask: URLSessionDataTask?
   private var imageTask: URLSessionDataTask?
+  private var videoPreviewGenerator: AVAssetImageGenerator?
 
   private let headerView = UIView()
   private let cancelButton = UIButton(type: .system)
@@ -253,11 +255,13 @@ final class ShareViewController: UIViewController {
     previewRow.addArrangedSubview(coverView)
     previewRow.addArrangedSubview(previewTextStack)
 
+    let previewBottom = previewRow.bottomAnchor.constraint(equalTo: previewCard.bottomAnchor, constant: -14)
+    previewBottom.priority = .defaultHigh
     NSLayoutConstraint.activate([
       previewRow.topAnchor.constraint(equalTo: previewCard.topAnchor, constant: 14),
       previewRow.leadingAnchor.constraint(equalTo: previewCard.leadingAnchor, constant: 14),
       previewRow.trailingAnchor.constraint(equalTo: previewCard.trailingAnchor, constant: -14),
-      previewRow.bottomAnchor.constraint(equalTo: previewCard.bottomAnchor, constant: -14)
+      previewBottom
     ])
 
     previewTitleLabel.text = "正在读取分享内容…"
@@ -459,6 +463,8 @@ final class ShareViewController: UIViewController {
   }
 
   private func finishRequest() {
+    videoPreviewGenerator?.cancelAllCGImageGeneration()
+    videoPreviewGenerator = nil
     extensionContext?.completeRequest(returningItems: nil, completionHandler: nil)
   }
 
@@ -527,14 +533,20 @@ final class ShareViewController: UIViewController {
   // MARK: - 分享内容预览
 
   private func renderPreview() {
-    guard let primary = items.first else { return }
+    guard let first = items.first else { return }
+    let primary = first.kind == "text" && Self.isSharePlaceholder(first.text ?? "")
+      ? items.first(where: { $0.kind == "image" || $0.kind == "video" }) ?? first
+      : first
     let count = items.count
     let countSuffix = count > 1 ? " · 共 \(count) 项内容" : ""
 
-    if primary.kind == "url", let rawUrl = primary.url, !rawUrl.isEmpty {
+    let link = items.contains(where: { $0.localPath != nil }) ? nil : items.first(where: { $0.kind == "url" })
+    if let link, let rawUrl = link.url, !rawUrl.isEmpty {
       let host = ShareViewController.siteName(of: rawUrl)
-      let initialTitle = (primary.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-      let fallbackTitle = initialTitle.isEmpty ? host : initialTitle
+      let initialTitle = (link.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+      let caption = items.first(where: { $0.kind == "text" && !Self.isSharePlaceholder($0.text ?? "") })?.text ?? ""
+      let fallbackTitle = initialTitle.isEmpty || Self.isSharePlaceholder(initialTitle)
+        ? (caption.isEmpty ? host : caption) : initialTitle
       previewRow.isHidden = false
       previewTitleLabel.text = fallbackTitle
       previewDescLabel.text = rawUrl
@@ -559,7 +571,8 @@ final class ShareViewController: UIViewController {
 
     if primary.kind == "image" {
       previewRow.isHidden = false
-      previewTitleLabel.text = primary.fileName ?? "图片"
+      let name = primary.fileName ?? ""
+      previewTitleLabel.text = Self.isSharePlaceholder(name) || name.isEmpty ? "图片" : name
       previewDescLabel.text = ShareViewController.formatBytes(primary.size ?? 0)
       previewSourceLabel.text = "图片" + countSuffix
       setCover(symbol: "photo")
@@ -576,28 +589,64 @@ final class ShareViewController: UIViewController {
       return
     }
 
-    if primary.kind == "video" || primary.kind == "audio" || primary.kind == "file" {
+    if primary.kind == "video" {
+      previewCard.isHidden = true
+      if let rel = primary.localPath, let dir = shareDir {
+        loadVideoPreview(dir.appendingPathComponent(rel))
+      }
+      return
+    }
+
+    if primary.kind == "audio" || primary.kind == "file" {
       previewRow.isHidden = false
       let name = primary.fileName ?? "分享文件"
       previewTitleLabel.text = name
       let sizeText = ShareViewController.formatBytes(primary.size ?? 0)
       let mime = (primary.mime ?? "").isEmpty ? "" : " · \(primary.mime ?? "")"
       previewDescLabel.text = sizeText + mime
-      let kindLabel = primary.kind == "video" ? "视频" : (primary.kind == "audio" ? "音频" : "文件")
+      let kindLabel = primary.kind == "audio" ? "音频" : "文件"
       previewSourceLabel.text = kindLabel + countSuffix
-      let symbol = primary.kind == "video" ? "play.rectangle" : (primary.kind == "audio" ? "music.note" : "doc.fill")
+      let symbol = primary.kind == "audio" ? "music.note" : "doc.fill"
       setCover(symbol: symbol)
       return
     }
 
     // 纯文本分享：不展示封面，直接显示文本摘要。
+    let text = (primary.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    if Self.isSharePlaceholder(text) {
+      previewCard.isHidden = true
+      return
+    }
     previewRow.isHidden = false
     coverView.isHidden = true
-    let text = (primary.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
     previewTitleLabel.text = "文本内容"
     previewDescLabel.numberOfLines = 5
     previewDescLabel.text = String(text.prefix(400))
     previewSourceLabel.text = "共 \(text.count) 字" + countSuffix
+  }
+
+  private static func isSharePlaceholder(_ text: String) -> Bool {
+    ["分享", "分享内容", "分享內容", "share"].contains(text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+  }
+
+  private func loadVideoPreview(_ url: URL) {
+    let generator = AVAssetImageGenerator(asset: AVURLAsset(url: url))
+    generator.appliesPreferredTrackTransform = true
+    generator.maximumSize = CGSize(width: 320, height: 320)
+    videoPreviewGenerator = generator
+    generator.generateCGImagesAsynchronously(forTimes: [NSValue(time: .zero)]) { [weak self] _, frame, _, _, _ in
+      DispatchQueue.main.async {
+        guard let self, self.videoPreviewGenerator != nil else { return }
+        self.videoPreviewGenerator = nil
+        guard !self.saved, let frame else { return }
+        self.setCover(image: UIImage(cgImage: frame))
+        self.coverView.contentMode = .scaleAspectFit
+        self.previewTitleLabel.text = "视频"
+        self.previewDescLabel.text = nil
+        self.previewSourceLabel.text = nil
+        self.previewCard.isHidden = false
+      }
+    }
   }
 
   private func setCover(symbol: String) {
@@ -760,7 +809,7 @@ final class ShareViewController: UIViewController {
     let ns = text as NSString
     let range = NSRange(location: 0, length: ns.length)
     guard let match = regex.firstMatch(in: text, options: [], range: range) else { return "" }
-    return ns.substring(with: match.range)
+    return ns.substring(with: match.range).trimmingCharacters(in: CharacterSet(charactersIn: "，。；！、）】》"))
   }
 
   private func parse(_ provider: NSItemProvider, filesDir: URL, sourceTitle: String) async -> ShareItem? {

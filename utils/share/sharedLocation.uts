@@ -1,0 +1,94 @@
+import { ImLocationCard, parseImAmapLinks, parseImLocationCard } from "@/utils/im/imLocationCard";
+import { systemLocationPoint } from "@/utils/im/imLocationPicker";
+import { singleSharedHttpUrl } from "./linkPreview";
+
+function parameter(query: string, key: string): string {
+  const parts = query.split("&");
+  for (let i = 0; i < parts.length; i++) {
+    if (!parts[i].startsWith(key + "=")) continue;
+    try { return decodeURIComponent(parts[i].substring(key.length + 1).replace(/\+/g, " ")) ?? ""; }
+    catch (_error) { return ""; }
+  }
+  return "";
+}
+
+function coordinate(raw: string): number {
+  return /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/.test(raw.trim()) ? parseFloat(raw) : NaN;
+}
+
+/** Only recognized map domains may be fetched to resolve a shared short link. */
+export function isSharedMapUrl(url: string): boolean {
+  return /^https?:\/\/(?:[a-z0-9-]+\.)*(?:amap\.com|autonavi\.com|map\.qq\.com|maps\.qq\.com|map\.baidu\.com)\//i.test(url);
+}
+
+function pointFromPair(pair: string, name: string, address: string, coordType: string): ImLocationCard | null {
+  const parts = pair.split(",");
+  if (parts.length != 2) return null;
+  const lat = coordinate(parts[0]);
+  const lng = coordinate(parts[1]);
+  let point = parseImLocationCard({ latitude: lat, longitude: lng, name: name, address: address } as UTSJSONObject);
+  if (point == null) return null;
+  if (coordType == "wgs84" || coordType == "wgs84ll" || coordType == "gps") {
+    const converted = systemLocationPoint(lat, lng);
+    converted.name = point.name;
+    converted.address = point.address;
+    point = converted;
+  } else if (coordType == "bd09" || coordType == "bd09ll") {
+    const x = lng - 0.0065;
+    const y = lat - 0.006;
+    const factor = Math.PI * 3000 / 180;
+    const z = Math.sqrt(x * x + y * y) - 0.00002 * Math.sin(y * factor);
+    const theta = Math.atan2(y, x) - 0.000003 * Math.cos(x * factor);
+    point.latitude = z * Math.sin(theta);
+    point.longitude = z * Math.cos(theta);
+  } else if (coordType != "gcj02" && coordType != "gcj02ll" && coordType != "gaode") {
+    return null;
+  }
+  point.latitude = parseFloat(point.latitude.toFixed(6));
+  point.longitude = parseFloat(point.longitude.toFixed(6));
+  return Math.abs(point.latitude) <= 90 && Math.abs(point.longitude) <= 180 ? point : null;
+}
+
+/** External maps are normalized to the GCJ-02 point used by chat cards. */
+export function parseSharedLocation(text: string): ImLocationCard | null {
+  const body = text.trim();
+  const geo = /^geo:([^;?]+)(?:;[^?]*)?(?:\?(.*))?$/i.exec(body);
+  if (geo != null) {
+    const query = parameter(geo[2] ?? "", "q");
+    const label = /^([^()]+)(?:\(([^)]+)\))?$/.exec(query);
+    return pointFromPair(label != null ? label[1] ?? "" : geo[1] ?? "",
+      label != null ? label[2] ?? "" : "", "", "wgs84");
+  }
+  const shared = singleSharedHttpUrl(body);
+  const url = shared.length > 0 ? shared : body;
+  const amap = parseImAmapLinks(url);
+  if (amap.length == 1) {
+    const point = amap[0];
+    const type = parameter(url.substring(url.indexOf("?") + 1).split("#")[0], "coordinate");
+    return pointFromPair(point.latitude + "," + point.longitude, point.name, point.address,
+      type.length > 0 ? type : "gcj02");
+  }
+  const match = /^(https?:\/\/[^/?#]+|qqmap:\/\/map|baidumap:\/\/map|androidamap:\/\/[^?]*|iosamap:\/\/[^?]*)[^?]*\?([^#]+)(?:#.*)?$/i.exec(url);
+  if (match == null) return null;
+  const origin = (match[1] ?? "").toLowerCase();
+  const query = match[2] ?? "";
+  if (origin == "qqmap://map" || /^https?:\/\/(?:[a-z0-9-]+\.)*(?:map|maps)\.qq\.com$/.test(origin)) {
+    const marker = parameter(query, "marker");
+    const coord = /(?:^|;)coord:([^;]+)/.exec(marker);
+    const title = /(?:^|;)title:([^;]+)/.exec(marker);
+    const addr = /(?:^|;)addr:([^;]+)/.exec(marker);
+    return pointFromPair(coord != null ? coord[1] ?? "" : parameter(query, "coord"),
+      title != null ? title[1] ?? "" : parameter(query, "title"),
+      addr != null ? addr[1] ?? "" : parameter(query, "addr"), "gcj02");
+  }
+  if (origin == "baidumap://map" || /^https?:\/\/(?:[a-z0-9-]+\.)*map\.baidu\.com$/.test(origin)) {
+    const type = parameter(query, "coord_type");
+    return pointFromPair(parameter(query, "location"), parameter(query, "title"), parameter(query, "content"),
+      type.length > 0 ? type : "bd09ll");
+  }
+  if (origin.startsWith("androidamap://") || origin.startsWith("iosamap://")) {
+    return pointFromPair(parameter(query, "lat") + "," + parameter(query, "lon"),
+      parameter(query, "poiname"), "", parameter(query, "dev") == "1" ? "wgs84" : "gcj02");
+  }
+  return null;
+}

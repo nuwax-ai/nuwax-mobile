@@ -2,19 +2,29 @@ import { expect, it } from "vitest";
 import { imChatPlusActions, imCreationFormUrl, imMessageBizType } from "@/utils/im/imCreationEntries.uts";
 
 const common = ["album", "camera", "call", "file"];
-const groupActions = [...common, "library", "vote", "todo", "schedule"];
+const groupActions = [...common, "vote", "todo", "schedule", "library"];
 
 it.each([
   [1, "ChatBot", true, false, common],
-  [1, "CloudAssistant", true, true, [...common, "library", "task", "lightApp", "inspiration", "todo", "schedule", "vote", "bot"]],
-  [1, "LocalAssistant", true, true, [...common, "library", "task", "lightApp", "inspiration", "todo", "schedule", "vote", "bot"]],
-  [1, "CloudBot", true, false, [...common, "library", "task", "lightApp", "inspiration"]],
-  [1, "LocalBot", true, false, [...common, "library", "task", "lightApp", "inspiration"]],
-  [1, "", false, false, [...common, "library", "todo", "schedule"]],
+  [1, "CloudAssistant", true, true, [...common, "vote", "todo", "schedule", "task", "lightApp", "library", "inspiration", "bot"]],
+  [1, "LocalAssistant", true, true, [...common, "vote", "todo", "schedule", "task", "lightApp", "library", "inspiration", "bot"]],
+  [1, "CloudBot", true, false, [...common, "task", "lightApp", "library", "inspiration"]],
+  [1, "LocalBot", true, false, [...common, "task", "lightApp", "library", "inspiration"]],
+  [1, "", false, false, [...common, "todo", "schedule", "library"]],
   [2, "", false, false, groupActions],
   [4, "", false, false, groupActions],
 ] as const)("按格位顺序显示会话 %i %s 的入口", (type, tag, agent, assistant, expected) => {
   expect(imChatPlusActions(type, type === 2 || type === 4, tag, agent, assistant, false, false, true, true)).toEqual(expected);
+});
+
+it("位置入口在 App 所有会话中均按固定顺序展示", () => {
+  const appOrder = ["location", "vote", "todo", "schedule", "task", "lightApp", "library", "inspiration", "bot"];
+  expect(imChatPlusActions(1, false, "", true, true, false, false, true, true, true))
+    .toEqual([...common, ...appOrder]);
+  expect(imChatPlusActions(1, false, "ChatBot", true, false, false, false, true, true, true))
+    .toEqual([...common, "location"]);
+  expect(imChatPlusActions(1, false, "", false, false, false, true, true, true, true))
+    .toEqual(["file", "location", "library"]);
 });
 
 it("按平台和租户能力隐藏通话和资料，并保留其他按钮的次序", () => {

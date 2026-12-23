@@ -41,7 +41,7 @@ it("群聊保留入口顺序，每页最多八项，左右滑动时面板高度�
   const visibleActions = () => pages[composer.plusPanelPageIndex.value].map((tile: { action: string }) => tile.action);
   const height = composer.plusSlotPx.value;
   expect(composer.plusPanelPageCount.value).toBe(2);
-  expect(visibleActions()).toEqual(["album", "camera", "call", "file", "library", "location", "vote", "todo"]);
+  expect(visibleActions()).toEqual(["album", "camera", "call", "file", "location", "vote", "todo", "schedule"]);
 
   composer.startPlusPanelTouch({ touches: [], changedTouches: [touch(100)] });
   composer.movePlusPanelTouch({ touches: [touch(70)] });
@@ -51,7 +51,7 @@ it("群聊保留入口顺序，每页最多八项，左右滑动时面板高度�
   composer.endPlusPanelTouch({ changedTouches: [touch(45)] });
   expect(composer.plusPanelOffsetPx.value).toBe(-360);
   expect(composer.plusPanelDragging.value).toBe(false);
-  expect(visibleActions()).toEqual(["schedule"]);
+  expect(visibleActions()).toEqual(["library"]);
   expect(composer.plusSlotPx.value).toBe(height);
   expect(composer.plusPanelClickBlocked()).toBe(true);
 

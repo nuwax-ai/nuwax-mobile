@@ -22,13 +22,13 @@ afterEach(() => {
 
 const sample = locationPoint(30.53733344, 104.0989581, 'MOD·鼎冠 "A" & B', "成都\n吉龙一街");
 
-it("单聊、群聊开放 App 位置入口，系统、机器人及不支持的平台不展示", () => {
+it("App 所有会话页面均展示位置入口，不支持的平台不展示", () => {
   const menu = (type: number, agent: boolean, system: boolean, app: boolean) =>
     imChatPlusActions(type, type === 2, "", agent, false, false, system, true, true, app);
   expect(menu(1, false, false, true)).toContain("location");
   expect(menu(2, false, false, true)).toContain("location");
-  expect(menu(1, true, false, true)).not.toContain("location");
-  expect(menu(2, false, true, true)).not.toContain("location");
+  expect(menu(1, true, false, true)).toContain("location");
+  expect(menu(2, false, true, true)).toContain("location");
   expect(menu(1, false, false, false)).not.toContain("location");
 });
 

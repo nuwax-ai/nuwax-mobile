@@ -95,7 +95,9 @@ function main() {
 
   const version = hxVersion();
   let src = readFileSync(MAIN_JS, 'utf8');
-  const hasIsAppPatch = src.includes(ISAPP_NEW);
+  // 新版 HBuilderX 自带 --user 0 回退，但第一次查询仍不带用户；
+  // 在三星上该次调用直接抛错，回退代码不会执行，不能仅凭回退片段判定已修复。
+  const hasIsAppPatch = src.includes(ISAPP_NEW) && !src.includes(ISAPP_OLD);
   const hasInstallPatch = src.includes(INSTALL_NEW);
   const backups = listBackups();
 

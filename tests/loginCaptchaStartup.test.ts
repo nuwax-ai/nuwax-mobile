@@ -15,9 +15,9 @@ function script(path: string, expose: string) {
     .replace(/^\s*import[\s\S]*?from\s+["'][^"']+["'];?\s*$/gm, '');
   return transformSync(source + '\n;({' + expose + '})', { loader: 'ts' }).code;
 }
-const content = script('login-content', 'loginPolicy,configLoading,configCheckedAt,handleInlineCodeLogin,inlineCodeLoginLoading,fetchTenantConfig,applyTenantConfig,tenantConfigRevision,handleEnterpriseLogin,handleValidateDomain,handlePersonalLogin,domainInput,domainConfigured');
+const content = script('login-content', 'loginPolicy,configLoading,configFailed,configCheckedAt,handleInlineCodeLogin,inlineCodeLoginLoading,fetchTenantConfig,applyTenantConfig,tenantConfigRevision,handleEnterpriseLogin,handleValidateDomain,handlePersonalLogin,domainInput,domainConfigured');
 const form = script('components/login-form/login-form',
-  'loginButtonDisabled,loginButtonRenderKey,handleLoginTypeChange,handleImageCaptchaChange,needImageCaptcha,codeCountdown,canSendCode,phoneNumber,account,password,submitCurrentLogin,handleGetCode,retryConfig,showAppCaptcha,handleAppCaptchaMessage,closeAppCaptcha,appCaptchaUrl');
+  'showConfigStatus,loginButtonDisabled,loginButtonRenderKey,handleLoginTypeChange,handleImageCaptchaChange,needImageCaptcha,codeCountdown,canSendCode,phoneNumber,account,password,submitCurrentLogin,handleGetCode,retryConfig,showAppCaptcha,handleAppCaptchaMessage,closeAppCaptcha,appCaptchaUrl');
 const ok = (data: object) => ({ code: '0000', data });
 const enabled = { openCaptcha: 1, captchaPrefix: 'a+b', captchaSceneId: 'scene', authType: 1 };
 const settle = () => new Promise<void>(resolve => setImmediate(resolve));
@@ -75,6 +75,7 @@ function mount() {
       get loginPolicy() { return page.loginPolicy.value; },
       get configCheckedAt() { return page.configCheckedAt.value; },
       get configLoading() { return page.configLoading.value; },
+      get configFailed() { return page.configFailed.value; },
     }),
     defineEmits: () => (name: string) => { if (name === 'retry-config') page.fetchTenantConfig(); },
   });
@@ -438,6 +439,46 @@ describe('NW-049 App 首次发码', () => {
     f.child.handleGetCode();
     expect(f.apiSendCode).toHaveBeenCalledTimes(1);
     expect(f.child.showAppCaptcha.value).toBe(false);
+  });
+});
+
+describe('首次配置状态提示', () => {
+  it('首次和慢加载均不显示重试区域，成功后仍不显示', async () => {
+    const f = mount();
+    let complete!: (value: object) => void;
+    f.apiTenantConfig.mockReturnValueOnce(new Promise(resolve => { complete = resolve; }));
+    expect(f.child.showConfigStatus.value).toBe(false);
+    expect(f.child.canSendCode.value).toBe(false);
+    f.start();
+    expect(f.child.showConfigStatus.value).toBe(false);
+    expect(f.child.canSendCode.value).toBe(false);
+    complete(ok(enabled));
+    await settle();
+    f.flush();
+    expect(f.child.showConfigStatus.value).toBe(false);
+    expect(f.child.canSendCode.value).toBe(true);
+    expect(f.apiSendCode).not.toHaveBeenCalled();
+    f.unmount();
+  });
+
+  it.each(['offline', 'invalid'])('确实失败后显示重试，自动恢复后消失 %s', async mode => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const f = mount();
+      if (mode === 'offline') f.apiTenantConfig.mockRejectedValueOnce(new Error('offline'));
+      else f.apiTenantConfig.mockResolvedValueOnce(ok({}));
+      f.apiTenantConfig.mockResolvedValueOnce(ok(enabled));
+      f.start();
+      await settle();
+      expect(f.child.showConfigStatus.value).toBe(true);
+      expect(f.child.canSendCode.value).toBe(false);
+      await vi.advanceTimersByTimeAsync(2000);
+      f.flush();
+      expect(f.child.showConfigStatus.value).toBe(false);
+      expect(f.child.canSendCode.value).toBe(true);
+      expect(f.apiSendCode).not.toHaveBeenCalled();
+      f.unmount();
+    } finally { vi.useRealTimers(); }
   });
 });
 

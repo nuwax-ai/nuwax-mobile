@@ -5,16 +5,17 @@ import { fileURLToPath } from 'node:url';
 
 const RUNTIME_VERSION = '5.33.2026102101';
 const ORIGINAL_SHA256 = '518da5790cb74a31a2af6a2051925ae0d30ba47f308afebf6e4b6cd8b324d0c5';
-const PATCHED_SHA256 = 'e8184a9d55fb84d6f7f271b558f4dda0e4ffb5203f0c6c1b1ddf955dfdbfb95e';
+const PREVIOUS_PATCHED_SHA256 = 'e8184a9d55fb84d6f7f271b558f4dda0e4ffb5203f0c6c1b1ddf955dfdbfb95e';
+const PATCHED_SHA256 = '5761f2e3ea1ea0cd63eb98edac1069a11ee5d812094b72b78653da36f7facb47';
 const digest = value => createHash('sha256').update(value).digest('hex');
 const patchFile = join(dirname(fileURLToPath(import.meta.url)), 'harmony-webview-shared-callbacks.ets');
 
 /** Fail closed if either the upstream source or the reviewed replacement changes. */
-export function patchWebviewSource(source, patched, originalHash = ORIGINAL_SHA256, patchedHash = PATCHED_SHA256) {
+export function patchWebviewSource(source, patched, originalHash = ORIGINAL_SHA256, patchedHash = PATCHED_SHA256, previousHash = PREVIOUS_PATCHED_SHA256) {
   if (digest(patched) !== patchedHash) throw new Error('鸿蒙 WebView 修复内容校验失败');
   const current = digest(source);
   if (current === patchedHash) return { changed: false, source };
-  if (current !== originalHash) throw new Error('鸿蒙 WebView 运行时源码已变化，请重新核验修复');
+  if (current !== originalHash && current !== previousHash) throw new Error('鸿蒙 WebView 运行时源码已变化，请重新核验修复');
   return { changed: true, source: patched };
 }
 

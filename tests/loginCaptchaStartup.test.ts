@@ -102,6 +102,33 @@ describe('NW-049 App 首次发码', () => {
     } finally { vi.useRealTimers(); }
   });
 
+  it('配置返回失败或残缺时退避重试，恢复后仍须用户主动发码', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const f = mount();
+      f.apiTenantConfig.mockResolvedValueOnce({ code: '500', data: null })
+        .mockResolvedValueOnce(ok({ ...enabled, captchaSceneId: ' ' }))
+        .mockResolvedValueOnce(ok(enabled));
+      f.start();
+      await settle();
+      expect(f.page.loginPolicy.value).toBe('');
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(f.apiTenantConfig).toHaveBeenCalledTimes(2);
+      expect(f.page.loginPolicy.value).toBe('');
+      await vi.advanceTimersByTimeAsync(3999);
+      expect(f.apiTenantConfig).toHaveBeenCalledTimes(2);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(f.apiTenantConfig).toHaveBeenCalledTimes(3);
+      expect(f.page.loginPolicy.value).not.toBe('');
+      expect(f.apiSendCode).not.toHaveBeenCalled();
+      expect(vi.getTimerCount()).toBe(0);
+      f.child.handleGetCode();
+      expect(f.child.showAppCaptcha.value).toBe(true);
+      expect(f.apiSendCode).not.toHaveBeenCalled();
+      f.unmount();
+    } finally { vi.useRealTimers(); }
+  });
+
   it('联网过早再次失败，后台暂停重试，回前台刷新，卸载后取消', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     try {

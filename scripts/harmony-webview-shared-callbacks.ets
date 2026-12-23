@@ -16,12 +16,19 @@ function nuwaxBeforeDownload(webDownloadItem: harmonyWebView.WebDownloadItem): v
   documentSaveOptions.newFileNames = [suggestedFileName];
   const documentPicker = new picker.DocumentViewPicker(getAbilityContext()!);
   documentPicker.save(documentSaveOptions).then((documentSaveResult: Array<string>): void => {
+    if (documentSaveResult.length == 0 || documentSaveResult[0].length == 0) {
+      webDownloadItem.cancel();
+      return;
+    }
     const downloadItemSaveUri = documentSaveResult[0];
     const downloadTmpPath = getEnv().TEMP_PATH + '/download/' + suggestedFileName + '.' + uniqueDownloadId++;
     const downloadGuid = webDownloadItem.getGuid();
     downloadTaskMap.set(downloadGuid, { downloadItemSaveUri, downloadTmpPath });
     webDownloadItem.start(downloadTmpPath);
-  }).catch((err: Error): void => { webDownloadItem.cancel(); });
+  }).catch((err: Error): void => {
+    downloadTaskMap.delete(webDownloadItem.getGuid());
+    webDownloadItem.cancel();
+  });
 }
 function nuwaxDownloadFailed(webDownloadItem: harmonyWebView.WebDownloadItem): void {
   const downloadGuid = webDownloadItem.getGuid();
@@ -33,10 +40,16 @@ async function nuwaxDownloadFinish(webDownloadItem: harmonyWebView.WebDownloadIt
   downloadTaskMap.delete(downloadGuid);
   if (!downloadTask) return;
   const fromFile = await fs.open(downloadTask.downloadTmpPath, fs.OpenMode.READ_ONLY);
-  const toFile = await fs.open(downloadTask.downloadItemSaveUri, fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY);
-  await fs.copyFile(fromFile.fd, toFile.fd);
-  await fs.close(fromFile);
-  await fs.close(toFile);
+  try {
+    const toFile = await fs.open(downloadTask.downloadItemSaveUri, fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY);
+    try {
+      await fs.copyFile(fromFile.fd, toFile.fd);
+    } finally {
+      await fs.close(toFile);
+    }
+  } finally {
+    await fs.close(fromFile);
+  }
 }
 function nuwaxTelRequest(request: harmonyWebView.WebSchemeHandlerRequest): boolean {
   const url = request.getRequestUrl();

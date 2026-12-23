@@ -1,0 +1,117 @@
+import { createHash } from 'node:crypto';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { runInNewContext } from 'node:vm';
+import { transformSync } from 'esbuild';
+import { describe, expect, it, vi } from 'vitest';
+import { patchWebviewSource, prepareHarmonyWebview } from '../../scripts/harmony-webview-shared-callbacks.mjs';
+
+const source = readFileSync('scripts/harmony-webview-shared-callbacks.ets', 'utf8');
+const hash = (s: string) => createHash('sha256').update(s).digest('hex');
+
+function harness() {
+  const save = vi.fn();
+  const open = vi.fn(async (path: string) => ({ fd: path }));
+  const copyFile = vi.fn(async () => {});
+  const close = vi.fn(async () => {});
+  const makeCall = vi.fn();
+  class Delegate {
+    before: any; failed: any; finish: any;
+    onBeforeDownload(cb: any) { this.before = cb; }
+    onDownloadFailed(cb: any) { this.failed = cb; }
+    onDownloadFinish(cb: any) { this.finish = cb; }
+  }
+  class Handler { start: any; onRequestStart(cb: any) { this.start = cb; } }
+  class Options { newFileNames: string[] = []; }
+  class Picker { save = save; }
+  const code = source.replace(/^import .*;\s*$/gm, '').replace(/^export /gm, '') +
+    '\n;({createDownloadDelegate, createTelSchemeHandler})';
+  const compiled = transformSync(code, { loader: 'ts', target: 'es2020' }).code;
+  const api = runInNewContext(compiled, {
+    harmonyWebView: { WebDownloadDelegate: Delegate, WebSchemeHandler: Handler },
+    picker: { DocumentSaveOptions: Options, DocumentViewPicker: Picker },
+    fs: { OpenMode: { READ_ONLY: 1, CREATE: 2, WRITE_ONLY: 4 }, open, copyFile, close },
+    getAbilityContext: () => ({}), getEnv: () => ({ TEMP_PATH: '/tmp' }), call: { makeCall },
+  });
+  return { api, save, open, copyFile, close, makeCall };
+}
+
+describe('鸿蒙 WebView 共享回调', () => {
+  it('保留独立委托与处理器，复用无状态回调', () => {
+    const { api, makeCall } = harness();
+    const a = api.createDownloadDelegate(), b = api.createDownloadDelegate();
+    const ta = api.createTelSchemeHandler(), tb = api.createTelSchemeHandler();
+    expect(a).not.toBe(b);
+    expect(ta).not.toBe(tb);
+    expect(a.before).toBe(b.before);
+    expect(a.failed).toBe(b.failed);
+    expect(a.finish).toBe(b.finish);
+    expect(ta.start).toBe(tb.start);
+    expect(ta.start({ getRequestUrl: () => 'tel: 10086 ' })).toBe(true);
+    expect(makeCall).toHaveBeenCalledWith('10086');
+    a.onBeforeDownload(undefined);
+    ta.onRequestStart(undefined);
+    expect(b.before).toBeTypeOf('function');
+    expect(tb.start({ getRequestUrl: () => 'tel:10010' })).toBe(true);
+    expect(makeCall).toHaveBeenLastCalledWith('10010');
+  });
+
+  it('并发下载以 GUID 区分保存路径，完成后各自复制并关闭文件', async () => {
+    const h = harness();
+    h.save.mockResolvedValueOnce(['uri-a']).mockResolvedValueOnce(['uri-b']);
+    const a = h.api.createDownloadDelegate(), b = h.api.createDownloadDelegate();
+    const ia = { getSuggestedFileName: () => 'a.txt', getGuid: () => 'a', start: vi.fn(), cancel: vi.fn() };
+    const ib = { getSuggestedFileName: () => 'b.txt', getGuid: () => 'b', start: vi.fn(), cancel: vi.fn() };
+    a.before(ia); b.before(ib);
+    await vi.waitFor(() => expect(ib.start).toHaveBeenCalled());
+    expect(ia.start).toHaveBeenCalledWith('/tmp/download/a.txt.0');
+    expect(ib.start).toHaveBeenCalledWith('/tmp/download/b.txt.1');
+    await Promise.all([b.finish(ib), a.finish(ia)]);
+    expect(h.copyFile).toHaveBeenCalledWith('/tmp/download/a.txt.0', 'uri-a');
+    expect(h.copyFile).toHaveBeenCalledWith('/tmp/download/b.txt.1', 'uri-b');
+    expect(h.close).toHaveBeenCalledTimes(4);
+  });
+
+  it('文件选择失败时取消下载，失败任务不再执行复制', async () => {
+    const h = harness(); h.save.mockRejectedValueOnce(new Error('cancelled'));
+    const delegate = h.api.createDownloadDelegate();
+    const item = { getSuggestedFileName: () => 'x', getGuid: () => 'x', start: vi.fn(), cancel: vi.fn() };
+    delegate.before(item);
+    await vi.waitFor(() => expect(item.cancel).toHaveBeenCalledOnce());
+    delegate.failed(item);
+    await delegate.finish(item);
+    expect(h.copyFile).not.toHaveBeenCalled();
+  });
+
+  it('只替换已核验的运行时源码，重复执行幂等', () => {
+    const old = 'known upstream';
+    expect(patchWebviewSource(old, source, hash(old), hash(source))).toEqual({ changed: true, source });
+    expect(patchWebviewSource(source, source, hash(old), hash(source)).changed).toBe(false);
+    expect(() => patchWebviewSource('unknown', source, hash(old), hash(source))).toThrow();
+    expect(() => patchWebviewSource(old, source + ' ', hash(old), hash(source))).toThrow();
+    expect(patchWebviewSource(source, source).changed).toBe(false);
+    expect(() => patchWebviewSource(source, source + ' ')).toThrow('修复内容校验失败');
+  });
+
+  it('构建时拒绝未经核验的运行时版本或源码，不改写已有文件', async () => {
+    const project = mkdtempSync(join(tmpdir(), 'nuwax-webview-'));
+    const runtime = join(project, 'oh_modules', '@dcloudio', 'uni-app-x-runtime');
+    const helper = join(runtime, 'src', 'main', 'ets', 'runtime', 'helper');
+    const file = join(helper, 'webview.ets');
+    try {
+      mkdirSync(helper, { recursive: true });
+      writeFileSync(join(runtime, 'oh-package.json5'), JSON.stringify({ version: '5.33.2026102101' }));
+      writeFileSync(file, source);
+      await expect(prepareHarmonyWebview(project)).resolves.toBe(false);
+      writeFileSync(file, 'unknown upstream');
+      await expect(prepareHarmonyWebview(project)).rejects.toThrow('运行时源码已变化');
+      expect(readFileSync(file, 'utf8')).toBe('unknown upstream');
+      writeFileSync(join(runtime, 'oh-package.json5'), JSON.stringify({ version: 'unreviewed' }));
+      await expect(prepareHarmonyWebview(project)).rejects.toThrow('不支持的鸿蒙运行时');
+      expect(readFileSync(file, 'utf8')).toBe('unknown upstream');
+    } finally {
+      rmSync(project, { recursive: true, force: true });
+    }
+  });
+});

@@ -36,23 +36,41 @@ function touch(x: number, y = 0, identifier = 0) {
 
 it("群聊保留入口顺序，每页最多八项，左右滑动时面板高度固定", () => {
   const composer = createComposer();
-  const visibleActions = () => composer.plusPanelVisibleTiles.value.map((tile: { action: string }) => tile.action);
+  composer.plusPanelWidthPx.value = 360;
+  const pages = composer.plusPanelPages.value;
+  const visibleActions = () => pages[composer.plusPanelPageIndex.value].map((tile: { action: string }) => tile.action);
   const height = composer.plusSlotPx.value;
   expect(composer.plusPanelPageCount.value).toBe(2);
   expect(visibleActions()).toEqual(["album", "camera", "call", "file", "library", "location", "vote", "todo"]);
 
   composer.startPlusPanelTouch({ touches: [], changedTouches: [touch(100)] });
+  composer.movePlusPanelTouch({ touches: [touch(70)] });
+  expect(composer.plusPanelOffsetPx.value).toBe(-30);
+  expect(composer.plusPanelDragging.value).toBe(true);
+  expect(composer.plusPanelPageIndex.value).toBe(0);
   composer.endPlusPanelTouch({ changedTouches: [touch(45)] });
+  expect(composer.plusPanelOffsetPx.value).toBe(-360);
+  expect(composer.plusPanelDragging.value).toBe(false);
   expect(visibleActions()).toEqual(["schedule"]);
   expect(composer.plusSlotPx.value).toBe(height);
   expect(composer.plusPanelClickBlocked()).toBe(true);
 
   composer.startPlusPanelTouch({ touches: [touch(90)] });
+  composer.movePlusPanelTouch({ touches: [touch(30)] });
+  expect(composer.plusPanelOffsetPx.value).toBe(-360);
   composer.endPlusPanelTouch({ changedTouches: [touch(30)] });
   expect(composer.plusPanelPageIndex.value).toBe(1);
 
   composer.startPlusPanelTouch({ touches: [touch(40)] });
+  composer.movePlusPanelTouch({ touches: [touch(70)] });
+  expect(composer.plusPanelOffsetPx.value).toBe(-330);
+  composer.endPlusPanelTouch({ changedTouches: [touch(70)] });
+  expect(composer.plusPanelOffsetPx.value).toBe(-360);
+  expect(composer.plusPanelPageIndex.value).toBe(1);
+
+  composer.startPlusPanelTouch({ touches: [touch(40)] });
   composer.endPlusPanelTouch({ changedTouches: [touch(95)] });
+  expect(composer.plusPanelOffsetPx.value).toBe(0);
   expect(composer.plusPanelPageIndex.value).toBe(0);
 
   composer.startPlusPanelTouch({ touches: [touch(50)] });
@@ -86,7 +104,7 @@ it("纵滑、取消和多指触摸不翻页或触发入口", () => {
 
 it("恰好八个入口时使用单页，面板高度不含页码圆点", () => {
   const composer = createComposer(false);
-  expect(composer.plusPanelVisibleTiles.value).toHaveLength(8);
+  expect(composer.plusPanelPages.value[0]).toHaveLength(8);
   expect(composer.plusPanelPageCount.value).toBe(1);
   expect(composer.plusSlotPx.value).toBe(composer.plusPanelGridPx.value + 10 + 20);
 });

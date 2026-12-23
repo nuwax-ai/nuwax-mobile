@@ -1,0 +1,515 @@
+/**
+ * 会话级积分不足提示（移动端本地实现，对齐 PC CreditInsufficientNotice / UnifiedChatSession）。
+ *
+ * - 条件 A：消息列表任一 finalResult 为积分扣减失败（默认展示，余额查询为正时收起）
+ * - 条件 B：最后一条消息正文包含「积分已用完 / 积分不足」，且积分总览查询成功且 totalCredit <= 0
+ * - 仅在开启订阅（enableSubscription == 1）时生效
+ * - 条件命中期间且页面前台时按需查询积分总览，并每 60s 轮询；条件消失/离开页面即停
+ * - 关闭只作用于当前这一轮提示：条件消失或切换会话后重置
+ */
+import { ref, watch, type Ref } from "vue";
+import { SUCCESS_CODE } from "@/constants/codes.constants";
+import { appForegroundRevision, isAppInBackground } from "@/utils/appLifecycle.uts";
+import { apiGetCreditSummary } from "@/subpackages/servers/subscription";
+import { apiResCode, apiResData } from "@/utils/apiResponse";
+import type { RequestResponse } from "@/types/interfaces/request.uts";
+import type { MessageInfo } from "@/types/interfaces/conversationInfo.uts";
+import {
+  collectCreditDeductionInsufficientErrorKeys,
+  lastMessageIndicatesCreditExhausted,
+  readCreditSummaryTotalCredit,
+  readLastMessageIdentityKey,
+} from "@/subpackages/utils/creditInsufficient.uts";
+
+const DEFAULT_POLL_INTERVAL_MS = 60000;
+const DEFAULT_SCAN_DEBOUNCE_MS = 250;
+
+export class CreditInsufficientNoticeOptions {
+  messageList: Ref<MessageInfo[]> | null = null;
+  conversationId: Ref<number | null> | null = null;
+  /** 租户配置 enableSubscription，等于 1 才启用 */
+  enableSubscription: Ref<number> | null = null;
+  historyExhaustedKeyword: string = "";
+  historyInsufficientKeyword: string = "";
+  /** 可注入的积分总览查询（测试用）；为空时走 apiGetCreditSummary */
+  fetchCreditSummary: (() => Promise<RequestResponse<any>>) | null = null;
+  pollIntervalMs: number = DEFAULT_POLL_INTERVAL_MS;
+  scanDebounceMs: number = DEFAULT_SCAN_DEBOUNCE_MS;
+}
+
+export class CreditInsufficientNoticeController {
+  visible: Ref<boolean>;
+
+  private options: CreditInsufficientNoticeOptions;
+  private dismissed: Ref<boolean>;
+  private conditionA: boolean = false;
+  private conditionB: boolean = false;
+  private currentErrorKeys: string[] = [];
+  private currentConditionBKey: string = "";
+  private dismissedErrorKeys: string[] = [];
+  private dismissedConditionBKey: string = "";
+  private hasSummary: boolean = false;
+  private knownTotalCredit: number | null = null;
+  private candidateActive: boolean = false;
+  private pageVisible: boolean = true;
+  private isFetching: boolean = false;
+  private pendingRefresh: boolean = false;
+  private purchaseRefreshPending: boolean = false;
+  private pollingStoppedAfterPurchase: boolean = false;
+  private stoppedErrorKeys: string[] = [];
+  private stoppedConditionBKey: string = "";
+  private pollTimer: number = 0;
+  private scanTimer: number = 0;
+  private disposed: boolean = false;
+
+  constructor(options: CreditInsufficientNoticeOptions) {
+    this.options = options;
+    this.visible = ref<boolean>(false);
+    this.dismissed = ref<boolean>(false);
+  }
+
+  private isEnabled(): boolean {
+    const enableRef = this.options.enableSubscription;
+    if (enableRef == null) {
+      return false;
+    }
+    return enableRef.value == 1;
+  }
+
+  /** 立即重扫消息并按当前状态刷新提示与轮询 */
+  evaluateNow(): void {
+    if (this.disposed == true) {
+      return;
+    }
+    this.conditionA = false;
+    this.conditionB = false;
+    this.currentErrorKeys = [];
+    this.currentConditionBKey = "";
+    if (this.isEnabled() == true) {
+      const listRef = this.options.messageList;
+      let list: any[] = [];
+      if (listRef != null && listRef.value != null) {
+        list = listRef.value as any[];
+      }
+      const errorKeys = collectCreditDeductionInsufficientErrorKeys(
+        list,
+        this.options.historyInsufficientKeyword,
+      );
+      this.currentErrorKeys = errorKeys;
+      this.conditionA = errorKeys.length > 0;
+      this.conditionB = lastMessageIndicatesCreditExhausted(
+        list,
+        this.options.historyExhaustedKeyword,
+        this.options.historyInsufficientKeyword,
+      );
+      if (this.conditionB == true) {
+        this.currentConditionBKey = readLastMessageIdentityKey(list);
+      }
+    }
+    this.applyState();
+  }
+
+  /** 消息列表变化时防抖重扫，避免流式每 40ms 冲刷都全量扫描 */
+  scheduleEvaluate(): void {
+    if (this.disposed == true) {
+      return;
+    }
+    this.clearScanTimer();
+    const delay =
+      this.options.scanDebounceMs >= 0
+        ? this.options.scanDebounceMs
+        : DEFAULT_SCAN_DEBOUNCE_MS;
+    this.scanTimer = setTimeout((): void => {
+      this.scanTimer = 0;
+      this.evaluateNow();
+    }, delay) as number;
+  }
+
+  handleConversationChange(): void {
+    if (this.disposed == true) {
+      return;
+    }
+    this.clearScanTimer();
+    this.clearDismissedState();
+    this.clearStoppedAfterPurchase();
+    this.purchaseRefreshPending = false;
+    this.conditionA = false;
+    this.conditionB = false;
+    this.currentErrorKeys = [];
+    this.currentConditionBKey = "";
+    this.applyState();
+    this.scheduleEvaluate();
+  }
+
+  dismiss(): void {
+    if (this.disposed == true) {
+      return;
+    }
+    this.dismissed.value = true;
+    // 记录关闭时已出现的错误证据：同一轮旧错误保持关闭，
+    // 后续发送产生新的积分不足错误时才重新提示。
+    this.dismissedErrorKeys = this.copyKeys(this.currentErrorKeys);
+    this.dismissedConditionBKey =
+      this.conditionB == true ? this.currentConditionBKey : "";
+    this.applyState();
+  }
+
+  handlePageShow(): void {
+    if (this.disposed == true || this.pageVisible == true) {
+      return;
+    }
+    this.pageVisible = true;
+    this.evaluateNow();
+    if (
+      this.isPageForegroundUsable() == true &&
+      this.candidateActive == true &&
+      this.isFetching == false &&
+      this.pollingStoppedAfterPurchase != true
+    ) {
+      this.refreshSummary();
+    }
+  }
+
+  /** App 回前台：页面 onShow 不一定触发，补一次立即刷新并恢复轮询 */
+  handleAppForeground(): void {
+    if (this.disposed == true || this.pageVisible != true) {
+      return;
+    }
+    this.evaluateNow();
+    if (
+      this.isPageForegroundUsable() == true &&
+      this.candidateActive == true &&
+      this.isFetching == false &&
+      this.pollingStoppedAfterPurchase != true
+    ) {
+      this.refreshSummary();
+    }
+  }
+
+  handlePageHide(): void {
+    if (this.disposed == true || this.pageVisible == false) {
+      return;
+    }
+    this.pageVisible = false;
+    this.stopPollTimer();
+  }
+
+  handlePurchaseSuccess(): void {
+    if (this.disposed == true || this.isEnabled() != true) {
+      return;
+    }
+    this.purchaseRefreshPending = true;
+    this.refreshSummary();
+  }
+
+  refreshSummary(): void {
+    if (
+      this.disposed == true ||
+      this.isEnabled() != true ||
+      this.isPageForegroundUsable() != true
+    ) {
+      return;
+    }
+    if (this.isFetching == true) {
+      this.pendingRefresh = true;
+      return;
+    }
+    this.isFetching = true;
+    this.fetchSummaryOnce();
+  }
+
+  dispose(): void {
+    if (this.disposed == true) {
+      return;
+    }
+    this.disposed = true;
+    this.pendingRefresh = false;
+    this.purchaseRefreshPending = false;
+    this.clearStoppedAfterPurchase();
+    this.clearScanTimer();
+    this.stopPollTimer();
+    this.visible.value = false;
+  }
+
+  private applyState(): void {
+    if (this.disposed == true) {
+      this.visible.value = false;
+      return;
+    }
+    const enabled = this.isEnabled();
+    const hasKnown = this.hasSummary == true && this.knownTotalCredit != null;
+    const total = this.knownTotalCredit != null ? (this.knownTotalCredit as number) : 0;
+    const positive = hasKnown && total > 0;
+    const exhaustedKnown = hasKnown && total <= 0;
+    const noticeActive =
+      enabled && (this.conditionA || (this.conditionB && exhaustedKnown)) && !positive;
+    if (noticeActive == false) {
+      // 本轮提示条件消失（余额恢复 / 条件解除 / 关闭订阅）：重置关闭状态
+      this.clearDismissedState();
+    } else if (
+      this.dismissed.value == true &&
+      this.hasNewEvidenceSinceDismiss() == true
+    ) {
+      // 关闭后再次发送出现新的积分不足错误：开启新一轮提示
+      this.clearDismissedState();
+    }
+    this.visible.value = noticeActive && this.dismissed.value != true;
+
+    const nextCandidate = enabled && (this.conditionA || this.conditionB);
+    let resumedAfterPurchaseStop = false;
+    if (nextCandidate == false) {
+      this.clearStoppedAfterPurchase();
+    } else if (
+      this.pollingStoppedAfterPurchase == true &&
+      this.hasNewEvidenceAgainst(
+        this.stoppedErrorKeys,
+        this.stoppedConditionBKey,
+      ) == true
+    ) {
+      // 购后余额恢复已停止轮询，后续又出现新的积分不足错误时恢复查询
+      this.clearStoppedAfterPurchase();
+      resumedAfterPurchaseStop = true;
+    }
+    const becameCandidate = nextCandidate && !this.candidateActive;
+    const lostCandidate = !nextCandidate && this.candidateActive;
+    this.candidateActive = nextCandidate;
+    if (lostCandidate == true) {
+      this.stopPollTimer();
+    }
+    if (
+      nextCandidate == true &&
+      this.isPageForegroundUsable() == true &&
+      this.pollingStoppedAfterPurchase != true
+    ) {
+      this.schedulePollTimer();
+      if (becameCandidate == true || resumedAfterPurchaseStop == true) {
+        this.refreshSummary();
+      }
+    } else {
+      this.stopPollTimer();
+    }
+  }
+
+  private isPageForegroundUsable(): boolean {
+    return this.pageVisible == true && isAppInBackground() != true;
+  }
+
+  private copyKeys(keys: string[]): string[] {
+    const copied: string[] = [];
+    for (let i = 0; i < keys.length; i++) {
+      copied.push(keys[i]);
+    }
+    return copied;
+  }
+
+  private clearDismissedState(): void {
+    this.dismissed.value = false;
+    this.dismissedErrorKeys = [];
+    this.dismissedConditionBKey = "";
+  }
+
+  private hasNewEvidenceSinceDismiss(): boolean {
+    return this.hasNewEvidenceAgainst(
+      this.dismissedErrorKeys,
+      this.dismissedConditionBKey,
+    );
+  }
+
+  private hasNewEvidenceAgainst(
+    baselineErrorKeys: string[],
+    baselineConditionBKey: string,
+  ): boolean {
+    for (let i = 0; i < this.currentErrorKeys.length; i++) {
+      const key = this.currentErrorKeys[i];
+      let seen = false;
+      for (let j = 0; j < baselineErrorKeys.length; j++) {
+        if (baselineErrorKeys[j] == key) {
+          seen = true;
+          break;
+        }
+      }
+      if (seen == false) {
+        return true;
+      }
+    }
+    if (this.conditionB == true && this.currentConditionBKey.length > 0) {
+      if (baselineConditionBKey.length == 0) {
+        return true;
+      }
+      if (this.currentConditionBKey != baselineConditionBKey) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private stopPollingAfterPurchase(): void {
+    this.pollingStoppedAfterPurchase = true;
+    this.stoppedErrorKeys = this.copyKeys(this.currentErrorKeys);
+    this.stoppedConditionBKey =
+      this.conditionB == true ? this.currentConditionBKey : "";
+    this.stopPollTimer();
+  }
+
+  private clearStoppedAfterPurchase(): void {
+    this.pollingStoppedAfterPurchase = false;
+    this.stoppedErrorKeys = [];
+    this.stoppedConditionBKey = "";
+  }
+
+  private schedulePollTimer(): void {
+    if (this.disposed == true || this.pollTimer != 0) {
+      return;
+    }
+    if (
+      this.candidateActive != true ||
+      this.isPageForegroundUsable() != true ||
+      this.isEnabled() != true ||
+      this.pollingStoppedAfterPurchase == true
+    ) {
+      return;
+    }
+    const interval =
+      this.options.pollIntervalMs > 0
+        ? this.options.pollIntervalMs
+        : DEFAULT_POLL_INTERVAL_MS;
+    this.pollTimer = setTimeout((): void => {
+      this.pollTimer = 0;
+      if (this.disposed == true) {
+        return;
+      }
+      if (
+        this.candidateActive != true ||
+        this.isPageForegroundUsable() != true ||
+        this.isEnabled() != true ||
+        this.pollingStoppedAfterPurchase == true
+      ) {
+        return;
+      }
+      this.refreshSummary();
+      this.schedulePollTimer();
+    }, interval) as number;
+  }
+
+  private stopPollTimer(): void {
+    if (this.pollTimer != 0) {
+      clearTimeout(this.pollTimer);
+      this.pollTimer = 0;
+    }
+  }
+
+  private clearScanTimer(): void {
+    if (this.scanTimer != 0) {
+      clearTimeout(this.scanTimer);
+      this.scanTimer = 0;
+    }
+  }
+
+  private async fetchSummaryOnce(): Promise<void> {
+    let res: RequestResponse<any> | null = null;
+    try {
+      const fetchFn = this.options.fetchCreditSummary;
+      if (fetchFn != null) {
+        res = await fetchFn();
+      } else {
+        res = await apiGetCreditSummary();
+      }
+    } catch (_e) {
+      res = null;
+    }
+    this.isFetching = false;
+    if (this.disposed == true) {
+      return;
+    }
+    let fetchedTotalValid = false;
+    try {
+      if (res != null && apiResCode(res) == SUCCESS_CODE) {
+        const data = apiResData<any>(res);
+        const total = readCreditSummaryTotalCredit(data);
+        if (total != null) {
+          this.knownTotalCredit = total;
+          this.hasSummary = true;
+          fetchedTotalValid = true;
+        }
+      }
+    } catch (_eParse) {
+      // 响应解析失败按查询失败处理：保留上一次已知余额；条件 B 从未成功查询时不展示
+    }
+    if (this.pendingRefresh == true) {
+      this.applyState();
+      this.pendingRefresh = false;
+      this.refreshSummary();
+      return;
+    }
+    if (this.purchaseRefreshPending == true) {
+      this.purchaseRefreshPending = false;
+      if (fetchedTotalValid == true) {
+        if (this.knownTotalCredit != null && (this.knownTotalCredit as number) > 0) {
+          // 购买成功后余额恢复：停止 summary 轮询，直到出现新的积分不足错误
+          this.stopPollingAfterPurchase();
+        } else {
+          this.clearStoppedAfterPurchase();
+        }
+      }
+    }
+    this.applyState();
+  }
+}
+
+export function useCreditInsufficientNotice(
+  options: CreditInsufficientNoticeOptions,
+): CreditInsufficientNoticeController {
+  const controller = new CreditInsufficientNoticeController(options);
+
+  const messageListRef = options.messageList;
+  if (messageListRef != null) {
+    watch(
+      (): MessageInfo[] => {
+        const list = messageListRef.value;
+        return list != null ? list : ([] as MessageInfo[]);
+      },
+      (): void => {
+        controller.scheduleEvaluate();
+      },
+    );
+    watch(
+      (): number => {
+        const list = messageListRef.value;
+        return list != null ? list.length : 0;
+      },
+      (): void => {
+        controller.scheduleEvaluate();
+      },
+    );
+  }
+
+  const conversationIdRef = options.conversationId;
+  if (conversationIdRef != null) {
+    watch(
+      (): number | null => conversationIdRef.value,
+      (): void => {
+        controller.handleConversationChange();
+      },
+    );
+  }
+
+  const enableSubscriptionRef = options.enableSubscription;
+  if (enableSubscriptionRef != null) {
+    watch(
+      (): number => enableSubscriptionRef.value,
+      (): void => {
+        controller.evaluateNow();
+      },
+    );
+  }
+
+  watch(
+    (): number => appForegroundRevision.value,
+    (): void => {
+      controller.handleAppForeground();
+    },
+  );
+
+  controller.evaluateNow();
+  return controller;
+}

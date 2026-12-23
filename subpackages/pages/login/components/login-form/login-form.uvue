@@ -200,6 +200,7 @@
 <script setup lang="uts">
   import { ref, computed, onMounted, onUnmounted, watch, getCurrentInstance } from "vue";
   // #ifdef APP
+  import { isAppInBackground } from "@/utils/appLifecycle";
   import { onResize } from "@dcloudio/uni-app";
   // #endif
   import { apiLogin, apiSendCode } from "@/servers/account";
@@ -277,6 +278,7 @@
     submitting?: boolean;
     loginPolicy: string;
     configLoading: boolean;
+    configCheckedAt: number;
   }
   const props = defineProps<LoginFormProps>();
 
@@ -380,7 +382,19 @@
   const needImageCaptcha = computed((): boolean => isImageCaptchaEnabled(tenantConfigInfoVal.value));
   let authRequestRunning = false;
 
+  // #ifdef APP
+  const policyMaxAgeMs = 60000;
+  let imageLoadedAt = 0;
+  function policyExpired(): boolean {
+    return Date.now() - props.configCheckedAt >= policyMaxAgeMs;
+  }
+  // #endif
+
   function handleImageCaptchaChange(captchaId: string, captchaCode: string): void {
+    // #ifdef APP
+    // 输入也会触发 change，只有新图片才能重置有效期。
+    if (captchaId != imageCaptchaId.value) imageLoadedAt = Date.now();
+    // #endif
     imageCaptchaId.value = captchaId;
     imageCaptchaCode.value = captchaCode;
   }
@@ -392,6 +406,13 @@
   }
 
   function validateImageCaptcha(): boolean {
+    // #ifdef APP
+    if (needImageCaptcha.value && imageCaptchaId.value.length > 0 && Date.now() - imageLoadedAt >= policyMaxAgeMs) {
+      refreshImageCaptcha();
+      uni.showToast({ title: t("Mobile.Auth.imageCaptchaRequired"), icon: "none" });
+      return false;
+    }
+    // #endif
     const key = imageCaptchaValidationKey(needImageCaptcha.value, imageCaptchaId.value, imageCaptchaCode.value);
     if (key.length == 0) return true;
     uni.showToast({ title: t(key), icon: "none" });
@@ -403,6 +424,8 @@
     uni.showToast({ title: message.length > 0 ? message : t("Mobile.Common.operationFailed"), icon: "none" });
   }
   const loginCompleted = ref<boolean>(false);
+  let loginFormDisposed = false;
+  let loginSuccessTimer: number | null = null;
   const isSubmitting = computed((): boolean => {
     return loading.value || idpBusy.value || loginCompleted.value || props.submitting == true;
   });
@@ -670,7 +693,9 @@
         title: t("Mobile.Auth.loginSuccess"),
         icon: "success",
       });
-      setTimeout(() => {
+      loginSuccessTimer = setTimeout(() => {
+        loginSuccessTimer = null;
+        if (loginFormDisposed) return;
         if (data != null) {
           const token = data["token"];
           const tokenStr = token != null ? `${token}` : "";
@@ -733,6 +758,7 @@
     try {
       loading.value = true;
       const result = await apiLogin(params);
+      if (loginFormDisposed) return false;
       handleLoginSuccess(result as UTSJSONObject);
       // #ifdef H5 || WEB
       return isCaptchaParamAccepted(result);
@@ -741,10 +767,10 @@
       return true;
       // #endif
     } catch (error) {
-      showAuthError(error);
+      if (!loginFormDisposed) showAuthError(error);
       return false;
     } finally {
-      if (!loginCompleted.value) refreshImageCaptcha();
+      if (!loginFormDisposed && !loginCompleted.value) refreshImageCaptcha();
       loading.value = false;
     }
   }
@@ -770,6 +796,7 @@
     try {
       loading.value = true;
       const res = await apiSendCode(params);
+      if (loginFormDisposed) return false;
       const resObj = res as UTSJSONObject;
       // #ifdef H5 || WEB
       const captchaAccepted = isCaptchaParamAccepted(res);
@@ -816,16 +843,17 @@
       return true;
       // #endif
     } catch (error) {
-      showAuthError(error);
+      if (!loginFormDisposed) showAuthError(error);
       return false;
     } finally {
-      refreshImageCaptcha();
+      if (!loginFormDisposed) refreshImageCaptcha();
       loading.value = false;
     }
   }
 
   // ====== 阿里云验证码成功回调 ======
   async function handlerSuccess(captchaVerifyParam: string): Promise<void> {
+    if (loginFormDisposed) return;
     if (authRequestRunning || loginCompleted.value) {
       // #ifdef H5 || WEB
       settleH5Captcha(false);
@@ -858,7 +886,7 @@
       authRequestRunning = false;
       loading.value = false;
       // #ifdef H5 || WEB
-      settleH5Captcha(captchaPassed);
+      if (!loginFormDisposed) settleH5Captcha(captchaPassed);
       // #endif
     }
   }
@@ -918,7 +946,7 @@
 
   function finishAppCaptcha(timedOut: boolean = false): void {
     if (deferredCaptchaParam.length == 0 || !showAppCaptcha.value) return;
-    if (timedOut || pendingCaptchaPolicy != captchaPolicyKey.value || Date.now() >= deferredCaptchaUntil) {
+    if (timedOut || isAppInBackground() || pendingCaptchaPolicy != captchaPolicyKey.value || Date.now() >= deferredCaptchaUntil) {
       closeAppCaptcha();
       uni.showToast({ title: t("Mobile.Auth.captchaVerifyFailed"), icon: "none" });
       return;
@@ -943,7 +971,9 @@
       deferredCaptchaParam = param;
       // 刷新时只暂存当前轮一次回调。等待过久或退后台导致定时器暂停时均要求重验。
       deferredCaptchaUntil = Date.now() + captchaRefreshWaitMs;
-      if (props.configLoading) {
+      if (props.configLoading || policyExpired()) {
+        // 用户可能在滑块上停留很久，沿用回前台时的限时等待和轮次校验。
+        retryConfig();
         const round = pendingCaptchaRound;
         deferredCaptchaTimer = setTimeout(() => {
           if (pendingCaptchaRound == round) finishAppCaptcha(true);
@@ -991,6 +1021,7 @@
   // #endif
 
   onMounted(() => {
+    loginFormDisposed = false;
     // #ifdef APP
     const windowInfo = uni.getWindowInfo();
     loginWindowWidth = windowInfo.windowWidth;
@@ -1004,6 +1035,10 @@
   });
 
   onUnmounted(() => {
+    loginFormDisposed = true;
+    const timer = loginSuccessTimer;
+    if (timer != null) clearTimeout(timer);
+    loginSuccessTimer = null;
     // #ifdef APP
     clearPendingCaptcha();
     // #endif
@@ -1014,11 +1049,34 @@
   });
 
   // ====== 执行登录 / 触发验证码 ======
-  const doLogin = () => {
+  // #ifdef APP
+  let pendingTarget = "";
+  const loginTarget = computed((): string => isCaptchaVerify.value ? verificationTarget.value : account.value);
+  // 复查期间改了密码或撤回协议，不能代用户提交新的内容。
+  function cancelPendingPassword(): void {
+    if (isCaptchaVerify.value || pendingTarget.length == 0) return;
+    pendingTarget = "";
+    loading.value = false;
+  }
+  watch((): string => password.value, (): void => { cancelPendingPassword(); });
+  watch((): boolean => agreeTerms.value, (agreed: boolean): void => {
+    if (!agreed) cancelPendingPassword();
+  });
+  // #endif
+
+  function doLogin(): void {
     if (configUnavailable.value) {
       loading.value = false;
       return;
     }
+    // #ifdef APP
+    if (policyExpired()) {
+      pendingTarget = loginTarget.value;
+      loading.value = true;
+      retryConfig();
+      return;
+    }
+    // #endif
     if (!validateImageCaptcha()) {
       loading.value = false;
       return;
@@ -1069,7 +1127,20 @@
     } else {
       handlerSuccess("");
     }
-  };
+  }
+
+  // #ifdef APP
+  // 成功和失败都结束这一次点击。失败后的自动重试只恢复配置，不重放操作。
+  watch((): number => props.configCheckedAt, (): void => {
+    if (pendingTarget.length == 0) return;
+    const target = pendingTarget;
+    pendingTarget = "";
+    loading.value = false;
+    if (loginFormDisposed || isAppInBackground() || configUnavailable.value || target != loginTarget.value) return;
+    if (needImageCaptcha.value && imageCaptchaId.value.length == 0) return;
+    doLogin();
+  });
+  // #endif
 
   const handleGetCode = () => {
     if (!canSendCode.value) return;
@@ -1185,7 +1256,7 @@
     line-height: 40px;
     font-size: 14px;
     border-radius: 8px;
-    background-color: #2455da;
+    background-color: #111111;
     color: #ffffff;
   }
 

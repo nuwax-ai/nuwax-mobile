@@ -389,6 +389,14 @@
           :is-conversation-active="isConversationActive"
           :conversation-key="voiceConversationKey"
         />
+        <!-- 积分余额不足提示（输入框上方） -->
+        <!-- #ifndef APP-IOS -->
+        <credit-insufficient-banner
+          v-if="isRenderInputPhone && creditInsufficientVisible"
+          @upgrade="handleOpenCreditPurchase"
+          @dismiss="handleDismissCreditInsufficient"
+        />
+        <!-- #endif -->
         <!-- 输入框 -->
         <conversation-input
           v-if="isRenderInputPhone"
@@ -506,6 +514,12 @@
       :is-need-subscription="subscriptionRequired"
       @purchase-success="handlePurchaseSuccess"
       @update-visible="handleUpdateModalVisible"
+    />
+    <!-- 积分增购弹窗（首次点击增购时再挂载，避免影响聊天页既有生命周期） -->
+    <purchase-modal
+      v-if="creditPurchaseModalMounted"
+      ref="creditPurchaseModalRef"
+      :on-payment-success="handleCreditPurchaseSuccess"
     />
     <!-- #endif -->
     <!-- uni-ai-x 在 App 上通过隐藏 WebView 将数学公式渲染为图片 -->
@@ -651,6 +665,13 @@
   // 组件
   import MorePopup from "./components/more-popup/more-popup.uvue";
   import AgentSubscriptionModal from "./components/agent-subscription-modal/agent-subscription-modal.uvue";
+  import CreditInsufficientBanner from "./components/credit-insufficient-banner/credit-insufficient-banner.uvue";
+  import PurchaseModal from "@/subpackages/pages/my-subscriptions/components/purchase-modal/purchase-modal.uvue";
+  import {
+    CreditInsufficientNoticeOptions,
+    CreditInsufficientNoticeController,
+    useCreditInsufficientNotice,
+  } from "./hooks/useCreditInsufficientNotice.uts";
   import ConversationInput from "@/components/conversation-input/conversation-input.uvue";
   import NewConversationSet from "./components/new-conversation-set/new-conversation-set.uvue";
   import FileTree from "./components/file-tree/file-tree.uvue";
@@ -1303,6 +1324,67 @@
     localCalledTrialCount,
   } = data;
   let contextFileSearchTimer: number = 0;
+
+  // ==================== 积分不足提示（输入框上方） ====================
+  // iOS 上架版无应用内购买渠道（3.1.1/2.1(b)）：不创建提示与增购逻辑。
+  const creditPurchaseModalRef = ref<any | null>(null);
+  const creditPurchaseModalMounted = ref<boolean>(false);
+  let creditInsufficientNotice: CreditInsufficientNoticeController | null = null;
+  // #ifndef APP-IOS
+  const creditInsufficientNoticeOptions = new CreditInsufficientNoticeOptions();
+  creditInsufficientNoticeOptions.messageList = messageList;
+  creditInsufficientNoticeOptions.conversationId = conversationId;
+  creditInsufficientNoticeOptions.enableSubscription = data.enableSubscription;
+  creditInsufficientNoticeOptions.historyExhaustedKeyword = t(
+    "Mobile.CreditInsufficient.historyExhausted",
+  );
+  creditInsufficientNoticeOptions.historyInsufficientKeyword = t(
+    "Mobile.CreditInsufficient.historyInsufficient",
+  );
+  creditInsufficientNotice = useCreditInsufficientNotice(creditInsufficientNoticeOptions);
+  // #endif
+  const creditInsufficientVisible = computed((): boolean => {
+    const controller = creditInsufficientNotice;
+    if (controller == null) {
+      return false;
+    }
+    return controller.visible.value == true;
+  });
+
+  const handleOpenCreditPurchase = (): void => {
+    // #ifndef APP-IOS
+    const openModal = (): void => {
+      const modalInst = creditPurchaseModalRef.value as any | null;
+      if (modalInst == null) {
+        return;
+      }
+      const proxy = modalInst as ComponentPublicInstance;
+      proxy.$callMethod("open");
+    };
+    if (creditPurchaseModalMounted.value != true) {
+      creditPurchaseModalMounted.value = true;
+      nextTick((): void => {
+        openModal();
+      });
+      return;
+    }
+    openModal();
+    // #endif
+  };
+
+  const handleDismissCreditInsufficient = (): void => {
+    const controller = creditInsufficientNotice;
+    if (controller != null) {
+      controller.dismiss();
+    }
+  };
+
+  const handleCreditPurchaseSuccess = (plan?: any): void => {
+    const controller = creditInsufficientNotice;
+    if (controller != null) {
+      controller.handlePurchaseSuccess();
+    }
+  };
 
   /** 按当前会话详情识别常规项目，覆盖个人电脑指定目录隐式建项目的无 pType 路径。 */
   function readNormalProjectIdFromConversation(): number {
@@ -3601,6 +3683,10 @@
   function onChatPageForeground(): void {
     syncVoiceAutoPlayFromStorage();
     if (pageSystemOverlay.noteShow()) resumePollingForCurrentConversation();
+    const notice = creditInsufficientNotice;
+    if (notice != null) {
+      notice.handlePageShow();
+    }
   }
   function onChatPageHide(): void {
     // #ifdef H5 || WEB
@@ -3609,6 +3695,10 @@
     // 仅暂停会话状态轮询；不 abort SSE、不停 TTS（后台由系统决定连接是否存活）
     if (pageSystemOverlay.noteHide() == true) {
       pauseConversationPolling();
+    }
+    const notice = creditInsufficientNotice;
+    if (notice != null) {
+      notice.handlePageHide();
     }
   }
   const pageResumeOptions = new PageResumeOptions();
@@ -3770,6 +3860,11 @@
     invokeTriggerResume();
     // #endif
 
+    const notice = creditInsufficientNotice;
+    if (notice != null) {
+      notice.handlePageShow();
+    }
+
     // H5/WEB：不挂 triggerHide/Resume（避免与 visibilitychange 双触发），
     // 但 OpenUI 续作消费必须执行——单独注册 onShow 只做消费。
     handlePendingOpenUiAction();
@@ -3779,6 +3874,10 @@
     // #ifndef H5 || WEB
     invokeTriggerHide();
     // #endif
+    const notice = creditInsufficientNotice;
+    if (notice != null) {
+      notice.handlePageHide();
+    }
     resumeEventPollingAfterChat();
   });
 
@@ -4723,6 +4822,10 @@
     service.detachConversationStreams();
     destroyConversationPolling();
     scrollManager.dispose();
+    const notice = creditInsufficientNotice;
+    if (notice != null) {
+      notice.dispose();
+    }
 
     if (touchEndTimer != 0) {
       clearTimeout(touchEndTimer);
@@ -4782,6 +4885,10 @@
     service.detachConversationStreams();
     destroyConversationPolling();
     scrollManager.dispose();
+    const notice = creditInsufficientNotice;
+    if (notice != null) {
+      notice.dispose();
+    }
 
     if (touchEndTimer != 0) {
       clearTimeout(touchEndTimer);

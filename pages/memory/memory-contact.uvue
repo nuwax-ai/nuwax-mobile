@@ -1,9 +1,9 @@
 <template>
-  <!-- 记忆联系人详情：联系人信息、分类记忆列表、给 TA 记一条 / 不再记这个人 -->
+  <!-- 记忆联系人详情：联系人信息、分类记忆列表、给 TA 记一条 / 删除联系人 -->
   <view class="memory-contact">
     <custom-nav-bar :title="pageTitle" :subtitle="contactRemark" className="border-b" hasSafetyZone :show-back="true" :center-title="true">
       <template #right>
-        <view class="memory-contact__edit-btn" @click="openEditContact">
+        <view v-if="contactMatched" class="memory-contact__edit-btn" @click="openEditContact">
           <text class="memory-contact__edit-text">{{ t("Mobile.Memory.contactEditRemark") }}</text>
         </view>
       </template>
@@ -63,13 +63,13 @@
       </directional-pager>
     </view>
 
-    <!-- 页面底部操作：给 TA 记一条 / 不再记这个人 -->
+    <!-- 页面底部操作：给 TA 记一条 / 删除联系人 -->
     <view class="memory-contact__bottom" :style="bottomStyle">
       <view class="memory-contact__add" hover-class="memory-contact__add--active" :hover-stay-time="80" @click="openAddMemory">
         <svg-icon name="icon-a-Pluscircle" size="18" unit="px" color="#5949df" />
         <text class="memory-contact__add-text">{{ t("Mobile.Memory.contactAddMemory") }}</text>
       </view>
-      <view v-if="hasSummaryData" class="memory-contact__delete" hover-class="memory-contact__delete--active" :hover-stay-time="80" @click="openDeleteConfirm">
+      <view class="memory-contact__delete" hover-class="memory-contact__delete--active" :hover-stay-time="80" @click="openDeleteConfirm">
         <text class="memory-contact__delete-text">{{ t("Mobile.Memory.contactDelete") }}</text>
       </view>
     </view>
@@ -83,7 +83,7 @@
     />
     <memory-contact-create-sheet ref="contactSheetRef" @saved="onContactSaved" />
 
-    <!-- 不再记这个人：删除确认弹窗 -->
+    <!-- 删除联系人：确认弹窗 -->
     <uni-modal-popup
       ref="deleteSheetRef"
       position="bottom"
@@ -94,11 +94,12 @@
       :close-on-slide-down="false"
       :lazy-mount="true"
       :z-index="1700"
+      @afterleave="onDeleteSheetAfterLeave"
     >
       <view class="memory-contact__delete-sheet" :style="bottomStyle">
         <view class="memory-contact__delete-handle"></view>
         <text class="memory-contact__delete-title">{{ deleteTitleText }}</text>
-        <text class="memory-contact__delete-desc"><text class="memory-contact__delete-desc-seg">{{ t("Mobile.Memory.contactDeleteDescPrefix") }}</text><text class="memory-contact__delete-desc-strong">{{ deleteCountText }}</text><text class="memory-contact__delete-desc-seg">{{ t("Mobile.Memory.contactDeleteDescMid") }}</text><text class="memory-contact__delete-desc-strong">{{ t("Mobile.Memory.contactDeleteDescEmphasis") }}</text><text class="memory-contact__delete-desc-seg">{{ t("Mobile.Memory.contactDeleteDescSuffix") }}</text></text>
+        <text class="memory-contact__delete-desc"><text class="memory-contact__delete-desc-strong">{{ t("Mobile.Memory.contactDeleteDescEmphasis") }}</text><text class="memory-contact__delete-desc-seg">{{ t("Mobile.Memory.contactDeleteDescSuffix") }}</text></text>
         <view class="memory-contact__delete-actions">
           <view
             class="memory-contact__delete-cancel"
@@ -119,7 +120,7 @@
             <view v-if="deletingContact" class="memory-contact__delete-btn-loading">
               <spin-loading size="16px" color="#ffffff" />
             </view>
-            <text class="memory-contact__delete-confirm-text">{{ deletingContact ? t("Mobile.Common.deleting") : deleteConfirmText }}</text>
+            <text class="memory-contact__delete-confirm-text">{{ deletingContact ? t("Mobile.Common.deleting") : t("Mobile.Memory.contactDeleteConfirm") }}</text>
           </view>
         </view>
       </view>
@@ -128,7 +129,7 @@
 </template>
 
 <script setup lang="uts">
-  import { computed, getCurrentInstance, onMounted, ref, type ComponentPublicInstance } from "vue";
+  import { computed, getCurrentInstance, onMounted, onUnmounted, ref, type ComponentPublicInstance } from "vue";
   import { onLoad, onShow } from "@dcloudio/uni-app";
   import DirectionalPager from "@/components/directional-pager/directional-pager.uvue";
   import { SUCCESS_CODE } from "@/constants/codes.constants";
@@ -166,14 +167,18 @@
   const t = (key: string): string => translateFn(key, emptyI18nParams(), "");
 
   const contactIdValue = ref<string>("");
+  const contactMatched = ref<boolean>(false);
   const contactName = ref<string>("");
   const contactRemark = ref<string>("");
-  const fallbackMemoryCount = ref<string>("");
   const activeIndex = ref<number>(0);
   const previewIndex = ref<number>(-1);
   const categoryTotals = ref<string[]>(["0", "0", "0", "0", "0"]);
   const refreshToken = ref<number>(0);
   const deletingContact = ref<boolean>(false);
+  /** closeImmediately 的 afterleave 兜底时长（正常无动画，afterleave 紧随关闭触发）。 */
+  const DELETE_POPUP_LEAVE_FALLBACK_MS = 400;
+  let pendingDeleteBack = false;
+  let pendingDeleteBackTimer = 0;
   const memorySheetRef = ref<ComponentPublicInstance | null>(null);
   const contactSheetRef = ref<ComponentPublicInstance | null>(null);
   const deleteSheetRef = ref<ComponentPublicInstance | null>(null);
@@ -183,7 +188,12 @@
   let infoSeq = 0;
   let countsSeq = 0;
 
-  const pageTitle = computed((): string => contactName.value.length > 0 ? contactName.value : t("Mobile.Memory.tabContact"));
+  const pageTitle = computed((): string => {
+    if (!contactMatched.value) {
+      return "";
+    }
+    return contactName.value.length > 0 ? contactName.value : t("Mobile.Memory.tabContact");
+  });
 
   const tabItems = computed((): ContactTabView[] => {
     const result: ContactTabView[] = [];
@@ -207,19 +217,12 @@
     return total;
   });
 
-  /** 联系人 summary 有记忆数据时才展示「不再记这个人」。 */
+  /** 联系人 summary 是否有记忆数据，用于区分空状态文案。 */
   const hasSummaryData = computed((): boolean => totalMemoryCount.value > 0);
 
   /** 全部客户分类都没有记忆时提示「还没记过 TA 的事」，否则提示该分类为空。 */
   const contactEmptyTitle = computed((): string => {
     return hasSummaryData.value ? t("Mobile.Memory.contactCategoryEmptyTitle") : t("Mobile.Memory.contactEmptyTitle");
-  });
-
-  const totalCountText = computed((): string => {
-    if (totalMemoryCount.value > 0) {
-      return `${totalMemoryCount.value}`;
-    }
-    return fallbackMemoryCount.value.length > 0 ? fallbackMemoryCount.value : "0";
   });
 
   const deleteTitleText = computed((): string => {
@@ -230,18 +233,6 @@
     const params = new Map<string, string | number>();
     params.set("name", name);
     return translateFn("Mobile.Memory.contactDeleteTitle", toI18nParams(params), "");
-  });
-
-  const deleteCountText = computed((): string => {
-    const params = new Map<string, string | number>();
-    params.set("count", totalCountText.value);
-    return translateFn("Mobile.Memory.contactDeleteDescCount", toI18nParams(params), "");
-  });
-
-  const deleteConfirmText = computed((): string => {
-    const params = new Map<string, string | number>();
-    params.set("count", totalCountText.value);
-    return translateFn("Mobile.Memory.contactDeleteConfirm", toI18nParams(params), "");
   });
 
   function categoryForIndex(index: number): string {
@@ -372,6 +363,7 @@
         return;
       }
       const list = raw as any[];
+      let matched = false;
       for (let i = 0; i < list.length; i++) {
         const item = list[i];
         if (item == null || typeof item != "object" || Array.isArray(item)) {
@@ -381,14 +373,18 @@
         if (memoryReadText(obj, "id") != contactIdValue.value) {
           continue;
         }
+        matched = true;
         const name = memoryReadText(obj, "name");
         if (name.length > 0) {
           contactName.value = name;
         }
         contactRemark.value = memoryReadText(obj, "remark");
-        fallbackMemoryCount.value = memoryReadCountText(obj["memoryCount"]);
         break;
       }
+      if (seq != infoSeq) {
+        return;
+      }
+      contactMatched.value = matched;
     } catch (_e) {
       // 联系人信息刷新失败保留已有展示
     }
@@ -507,7 +503,7 @@
   }
 
   function openDeleteConfirm(): void {
-    if (!hasSummaryData.value || deletingContact.value || contactIdValue.value.length == 0) {
+    if (deletingContact.value || contactIdValue.value.length == 0) {
       return;
     }
     const proxy = deleteSheetRef.value as ComponentPublicInstance | null;
@@ -526,6 +522,57 @@
     }
   }
 
+  function clearPendingDeleteBackTimer(): void {
+    if (pendingDeleteBackTimer != 0) {
+      clearTimeout(pendingDeleteBackTimer);
+      pendingDeleteBackTimer = 0;
+    }
+  }
+
+  /** 删除成功后弹窗完全关闭再退栈；若页面栈只有一层则兜底回到记忆首页。 */
+  function finishPendingDeleteBack(): void {
+    clearPendingDeleteBackTimer();
+    if (!pendingDeleteBack) {
+      return;
+    }
+    pendingDeleteBack = false;
+    const pages = getCurrentPages();
+    if (pages.length > 1) {
+      uni.navigateBack({
+        delta: 1,
+        fail: () => {
+          uni.redirectTo({ url: "/pages/memory/memory" });
+        },
+      });
+    } else {
+      uni.redirectTo({ url: "/pages/memory/memory" });
+    }
+    setTimeout((): void => {
+      uni.showToast({ title: t("Mobile.Memory.contactDeleted"), icon: "none" });
+    }, 220);
+  }
+
+  /**
+   * 先关闭删除确认弹层，再等其离开动画结束返回上一页。
+   * Android 上 page-container 打开时会拦截 navigateBack（只关弹层不退页面），
+   * H5 上其 onBackPress 钩子挂在页面实例上，都须等 page-container 关闭完成后再退栈。
+   */
+  function closeDeletePopupThenBack(): void {
+    const proxy = deleteSheetRef.value as ComponentPublicInstance | null;
+    pendingDeleteBack = true;
+    if (proxy == null) {
+      finishPendingDeleteBack();
+      return;
+    }
+    clearPendingDeleteBackTimer();
+    pendingDeleteBackTimer = setTimeout(finishPendingDeleteBack, DELETE_POPUP_LEAVE_FALLBACK_MS) as number;
+    proxy.$callMethod("closeImmediately");
+  }
+
+  function onDeleteSheetAfterLeave(): void {
+    finishPendingDeleteBack();
+  }
+
   async function onDeleteContact(): Promise<void> {
     if (deletingContact.value || contactIdValue.value.length == 0) {
       return;
@@ -542,10 +589,7 @@
     }
     deletingContact.value = false;
     if (ok) {
-      uni.navigateBack();
-      setTimeout((): void => {
-        uni.showToast({ title: t("Mobile.Memory.contactDeleted"), icon: "none" });
-      }, 220);
+      closeDeletePopupThenBack();
     } else {
       closeDeleteConfirm();
       uni.showToast({ title: t("Mobile.Memory.deleteFailed"), icon: "none" });
@@ -567,14 +611,6 @@
       if (idRaw != null) {
         contactIdValue.value = decodeQuery(`${idRaw}`.trim());
       }
-      const nameRaw = query["name"];
-      if (nameRaw != null) {
-        contactName.value = decodeQuery(`${nameRaw}`.trim());
-      }
-      const remarkRaw = query["remark"];
-      if (remarkRaw != null) {
-        contactRemark.value = decodeQuery(`${remarkRaw}`.trim());
-      }
     }
   });
 
@@ -587,6 +623,11 @@
 
   onMounted((): void => {
     scheduleMeasureTabRow();
+  });
+
+  onUnmounted((): void => {
+    clearPendingDeleteBackTimer();
+    pendingDeleteBack = false;
   });
 </script>
 

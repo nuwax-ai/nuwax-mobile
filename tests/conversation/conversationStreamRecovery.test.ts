@@ -85,6 +85,7 @@ it.each(["page", "native"])("%s 回前台后为待恢复的会话启动或重新
     `${code}\n({ onChatPageForeground, onNativeAppForeground });`,
     {
       Date, CHAT_PAGE_LONG_HIDE_MS: 30_000, chatPageDisposed: false,
+      creditInsufficientNotice: null,
       data: { conversationId: { value: cid } }, props: { isTempChat: false },
       pageSystemOverlay: { noteShow: () => true }, syncVoiceAutoPlayFromStorage: vi.fn(),
       service: { isStreamResumePending: true, recoverStreamAfterBackground: () => false },

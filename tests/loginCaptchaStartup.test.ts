@@ -17,7 +17,7 @@ function script(path: string, expose: string) {
 }
 const content = script('login-content', 'loginPolicy,configLoading,configCheckedAt,handleInlineCodeLogin,inlineCodeLoginLoading,fetchTenantConfig,applyTenantConfig,tenantConfigRevision,handleEnterpriseLogin,handleValidateDomain,handlePersonalLogin,domainInput,domainConfigured');
 const form = script('components/login-form/login-form',
-  'handleLoginTypeChange,handleImageCaptchaChange,needImageCaptcha,codeCountdown,canSendCode,phoneNumber,account,password,submitCurrentLogin,handleGetCode,retryConfig,showAppCaptcha,handleAppCaptchaMessage,closeAppCaptcha,appCaptchaUrl');
+  'loginButtonDisabled,loginButtonRenderKey,handleLoginTypeChange,handleImageCaptchaChange,needImageCaptcha,codeCountdown,canSendCode,phoneNumber,account,password,submitCurrentLogin,handleGetCode,retryConfig,showAppCaptcha,handleAppCaptchaMessage,closeAppCaptcha,appCaptchaUrl');
 const ok = (data: object) => ({ code: '0000', data });
 const enabled = { openCaptcha: 1, captchaPrefix: 'a+b', captchaSceneId: 'scene', authType: 1 };
 const settle = () => new Promise<void>(resolve => setImmediate(resolve));
@@ -438,6 +438,28 @@ describe('NW-049 App 首次发码', () => {
     f.child.handleGetCode();
     expect(f.apiSendCode).toHaveBeenCalledTimes(1);
     expect(f.child.showAppCaptcha.value).toBe(false);
+  });
+});
+
+describe('首次加载时登录按钮状态', () => {
+  it('配置加载和恢复时禁用状态同步，原生按钮获得新实例', async () => {
+    const f = mount();
+    let complete!: (value: object) => void;
+    f.apiTenantConfig.mockReturnValueOnce(new Promise(resolve => { complete = resolve; }));
+    f.start();
+    f.child.handleLoginTypeChange('password', 0);
+    expect(f.child.loginButtonDisabled.value).toBe(true);
+    const loadingKey = f.child.loginButtonRenderKey.value;
+    f.child.account.value = 'test';
+    f.child.password.value = 'example';
+    f.child.submitCurrentLogin();
+    expect(f.apiLogin).not.toHaveBeenCalled();
+    complete(ok(enabled));
+    await settle();
+    f.flush();
+    expect(f.child.loginButtonDisabled.value).toBe(false);
+    expect(f.child.loginButtonRenderKey.value).not.toBe(loadingKey);
+    f.unmount();
   });
 });
 

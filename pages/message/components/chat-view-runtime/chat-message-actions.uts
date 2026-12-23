@@ -2,9 +2,9 @@ import { computed, ref, type ComponentPublicInstance } from "vue";
 import { ImCardAction, ImMsgRow, ImReaction, ImReactionChip } from "../chat-view-model/message-types";
 import { plainBodyForCopy } from "../chat-view-model/message-rich-text";
 import { parseReactions, readString } from "../chat-view-model/message-record";
-import { buildForwardSnapshot } from "../chat-view-model/forward-snapshot";
+import { buildForwardSnapshot, forwardMediaUrlOf } from "../chat-view-model/forward-snapshot";
 import { SUCCESS_CODE } from "@/constants/codes.constants";
-import { apiImDeleteMsg, apiImMsgAddReaction, apiImRecentEmojis, apiImRecordEmojiUsage, apiImMsgRemoveReaction, apiImMsgRunAction, apiImPinMsg, apiImRevokeMsg, apiImUnpinMsg } from "@/servers/im";
+import { apiImDeleteMsg, apiImMsgAddReaction, apiImMsgDetail, apiImRecentEmojis, apiImRecordEmojiUsage, apiImMsgRemoveReaction, apiImMsgRunAction, apiImPinMsg, apiImRevokeMsg, apiImUnpinMsg } from "@/servers/im";
 import { apiFavoriteAddImMessage } from "@/servers/favorite";
 import { getCachedContactRemarks } from "@/utils/im/contactRemarkCache";
 import { getCachedMyInfo, CachedMyInfo } from "@/utils/im/myInfoCache";
@@ -612,17 +612,35 @@ export class ChatMessageActions {
 
   private isOwnForwardSender(message: ImMsgRow, userId: string): boolean {
     if (message.senderType != 1) return false;
+    // local 由本页发件箱设置；发送确认行的 senderId 来自占位行，历史同步前可能为空或尚未校准。
+    if (message.local) return true;
     const senderId = message.senderId.trim();
-    if (senderId.length == 0 || userId.length == 0) return message.local;
-    return senderId == userId;
+    return userId.length > 0 && senderId == userId;
   }
 
-  private buildForwardItemOf(message: ImMsgRow, mineInfo: CachedMyInfo | null = null): ImForwardItem {
+  private async loadLocalForwardSender(convId: string, msgId: string): Promise<CachedMyInfo | null> {
+    try {
+      const res = await apiImMsgDetail(convId, msgId, 4000);
+      if (apiResCode(res) != SUCCESS_CODE) return null;
+      const detail = apiResData<any>(res) as UTSJSONObject | null;
+      if (detail == null || readString(detail, "msgId") != msgId || readString(detail, "convId") != convId ||
+          readString(detail, "senderType") != "1") return null;
+      const info = new CachedMyInfo();
+      info.userId = readString(detail, "senderId").trim();
+      info.displayName = readString(detail, "senderName");
+      info.avatar = readString(detail, "senderAvatar");
+      return info.userId.length > 0 ? info : null;
+    } catch (_error) {
+      return null;
+    }
+  }
+
+  private buildForwardItemOf(message: ImMsgRow, mineInfo: CachedMyInfo | null = null, sourceSender: CachedMyInfo | null = null): ImForwardItem {
     const mine = mineInfo != null && this.isOwnForwardSender(message, mineInfo.userId);
     const nameFallback = mine && mineInfo != null ? mineInfo.displayName : "";
     const avatarFallback = mine && mineInfo != null ? mineInfo.avatar : "";
     const idFallback = mine && mineInfo != null ? mineInfo.userId : "";
-    return buildForwardSnapshot(
+    const item = buildForwardSnapshot(
       message,
       this.view.media.chatMediaOrigins,
       this.view.presentation.mergePreviewTextOf,
@@ -630,6 +648,13 @@ export class ChatMessageActions {
       avatarFallback,
       idFallback,
     );
+    if (mine && message.local && idFallback.length > 0) item.senderId = idFallback;
+    if (message.local && message.senderType == 1 && sourceSender != null) {
+      if (sourceSender.displayName.trim().length > 0) item.senderName = sourceSender.displayName;
+      const avatar = forwardMediaUrlOf(sourceSender.avatar.trim(), this.view.media.chatMediaOrigins);
+      if (avatar.length > 0) item.senderAvatar = avatar;
+    }
+    return item;
   }
 
   /** 按时间线顺序取仍可转发的已选消息。 */
@@ -654,6 +679,7 @@ export class ChatMessageActions {
   async handleMultiForward(mode: string): Promise<void> {
     if (this.preparingMergeForward || this.view.gestures.pageTapSwallowed()) return;
     const session = this.view.session;
+    if (mode == "merge" && !session.isChatCurrent()) return;
     let rows = this.selectedForwardRows();
     if (rows.length == 0) {
       return;
@@ -663,35 +689,51 @@ export class ChatMessageActions {
       return;
     }
     let mineInfo: CachedMyInfo | null = null;
+    let sourceSender: CachedMyInfo | null = null;
     if (mode == "merge") {
       const info = this.forwardMyInfo();
       mineInfo = info;
+      // 首次转发可能拿到刚确认的本地行。只查一条已落库的本人消息，同批本地行共用发送者资料。
+      const localRow = rows.find((row: ImMsgRow): boolean => row.local && row.senderType == 1 && (
+        row.senderId.trim().length == 0 || row.senderId.trim() != info.userId ||
+        row.senderName.trim().length == 0 ||
+        forwardMediaUrlOf(row.senderAvatar.trim(), this.view.media.chatMediaOrigins).length == 0
+      ));
       const needsInfo = rows.some((row: ImMsgRow): boolean => {
         if (row.senderType != 1) return false;
         if (info.userId.length == 0) return row.local || row.senderName.trim().length == 0;
-        if (!this.isOwnForwardSender(row, info.userId) || info.displayName.trim().length > 0) return false;
-        return row.senderName.trim().length == 0 ||
+        if (!this.isOwnForwardSender(row, info.userId)) return false;
+        return (row.senderName.trim().length == 0 && info.displayName.trim().length == 0) ||
           (row.senderAvatar.trim().length == 0 && info.avatar.trim().length == 0);
       });
-      if (needsInfo) {
+      if (localRow != null || needsInfo) {
         const selection = this.multiSelectedIds.value.join(",");
+        const sourceConvId = session.convId.value;
         this.preparingMergeForward = true;
         try {
-          // 资料缓存按登录会话隔离，刷新复用并发请求并有超时兜底。
-          await refreshMyUserInfoCache();
+          if (localRow != null) {
+            sourceSender = await this.loadLocalForwardSender(sourceConvId, localRow.msgId);
+          } else {
+            await refreshMyUserInfoCache();
+          }
         } catch (_error) {
           // 查询失败时仍可使用已有的消息快照。
         } finally {
           this.preparingMergeForward = false;
         }
-        if (!session.isChatCurrent() || !session.pageVisible ||
+        if (!session.isChatCurrent() || !session.pageVisible || session.convId.value != sourceConvId ||
             selection != this.multiSelectedIds.value.join(",")) return;
         rows = this.selectedForwardRows();
         if (rows.length == 0) return;
-        mineInfo = this.forwardMyInfo();
+        const currentInfo = this.forwardMyInfo();
+        if (sourceSender != null && sourceSender.userId == currentInfo.userId) {
+          if (sourceSender.displayName.trim().length == 0) sourceSender.displayName = currentInfo.displayName;
+          if (sourceSender.avatar.trim().length == 0) sourceSender.avatar = currentInfo.avatar;
+        }
+        mineInfo = sourceSender != null ? sourceSender : currentInfo;
       }
     }
-    const items = rows.map((row: ImMsgRow): ImForwardItem => this.buildForwardItemOf(row, mineInfo));
+    const items = rows.map((row: ImMsgRow): ImForwardItem => this.buildForwardItemOf(row, mineInfo, sourceSender));
     const s = new ImForwardSession();
     s.mode = mode;
     s.sourceConvId = session.convId.value;

@@ -20,7 +20,7 @@ function fixture() {
   const Realtime = loadUtsClass("pages/message/components/chat-view-runtime/chat-realtime.uts", "ChatRealtime", imports, "APP-ANDROID");
   const view = {
     timeline: null as any, realtime: null as any, gestures: { pullEntryDialog: false },
-    session: { convId: { value: "a" }, myUserId: { value: "me" }, isChatActive: () => true, isChatCurrent: () => true, isAgentP2p: { value: false }, chatUiTimerCount: () => 0 },
+    session: { convId: { value: "a" }, myUserId: { value: "me" }, myDisplayName: { value: "Me" }, myAvatar: { value: "" }, isChatActive: () => true, isChatCurrent: () => true, isAgentP2p: { value: false }, chatUiTimerCount: () => 0 },
     media: { scheduleChatMediaRefresh },
     presentation: {
       isMine: (row: ImMsgRow) => row.local || row.senderId === "me",

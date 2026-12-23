@@ -73,6 +73,37 @@ describe('鸿蒙 WebView 共享回调', () => {
     expect(h.close).toHaveBeenCalledTimes(4);
   });
 
+  it('选择保存位置期间下载失败，迟到的选择结果不能重启该任务或影响其他下载', async () => {
+    const h = harness();
+    let completeFirst!: (result: string[]) => void;
+    h.save.mockReturnValueOnce(new Promise(resolve => { completeFirst = resolve; }))
+      .mockResolvedValueOnce(['uri-b']);
+    const a = h.api.createDownloadDelegate(), b = h.api.createDownloadDelegate();
+    const ia = { getSuggestedFileName: () => 'a', getGuid: () => 'a', start: vi.fn(), cancel: vi.fn() };
+    const ib = { getSuggestedFileName: () => 'b', getGuid: () => 'b', start: vi.fn(), cancel: vi.fn() };
+    a.before(ia);
+    b.before(ib);
+    a.failed(ia);
+    completeFirst(['uri-a']);
+    await vi.waitFor(() => expect(ib.start).toHaveBeenCalledOnce());
+    expect(ia.start).not.toHaveBeenCalled();
+    expect(ia.cancel).not.toHaveBeenCalled();
+    await a.finish(ia);
+    await b.finish(ib);
+    expect(h.copyFile).toHaveBeenCalledTimes(1);
+    expect(h.copyFile).toHaveBeenCalledWith('/tmp/download/b.0', 'uri-b');
+  });
+
+  it('选择器同步抛错时取消对应下载', () => {
+    const h = harness();
+    h.save.mockImplementationOnce(() => { throw new Error('picker unavailable'); });
+    const delegate = h.api.createDownloadDelegate();
+    const item = { getSuggestedFileName: () => 'x', getGuid: () => 'x', start: vi.fn(), cancel: vi.fn() };
+    delegate.before(item);
+    expect(item.start).not.toHaveBeenCalled();
+    expect(item.cancel).toHaveBeenCalledOnce();
+  });
+
   it('文件选择失败时取消下载，失败任务不再执行复制', async () => {
     const h = harness(); h.save.mockRejectedValueOnce(new Error('cancelled'));
     const delegate = h.api.createDownloadDelegate();
@@ -122,7 +153,7 @@ describe('鸿蒙 WebView 共享回调', () => {
     expect(patchWebviewSource(old, source, hash(old), hash(source))).toEqual({ changed: true, source });
     expect(patchWebviewSource(source, source, hash(old), hash(source)).changed).toBe(false);
     expect(() => patchWebviewSource('unknown', source, hash(old), hash(source))).toThrow();
-    expect(patchWebviewSource('previous', source, hash(old), hash(source), hash('previous'))).toEqual({ changed: true, source });
+    expect(patchWebviewSource('previous', source, hash(old), hash(source), [hash('previous')])).toEqual({ changed: true, source });
     expect(() => patchWebviewSource(old, source + ' ', hash(old), hash(source))).toThrow();
     expect(patchWebviewSource(source, source).changed).toBe(false);
     expect(() => patchWebviewSource(source, source + ' ')).toThrow('修复内容校验失败');

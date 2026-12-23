@@ -15,7 +15,7 @@ function script(path: string, expose: string) {
     .replace(/^\s*import[\s\S]*?from\s+["'][^"']+["'];?\s*$/gm, '');
   return transformSync(source + '\n;({' + expose + '})', { loader: 'ts' }).code;
 }
-const content = script('login-content', 'loginPolicy,configLoading,configFailed,configCheckedAt,handleInlineCodeLogin,inlineCodeLoginLoading,fetchTenantConfig,applyTenantConfig,tenantConfigRevision,handleEnterpriseLogin,handleValidateDomain,handlePersonalLogin,domainInput,domainConfigured');
+const content = script('login-content', 'loginPolicy,configLoading,configFailed,configCheckedAt,handleInlineCodeLogin,inlineCodeLoginLoading,fetchTenantConfig,applyTenantConfig,tenantConfigRevision,handleEnterpriseLogin,handleDomainBack,handleValidateDomain,handlePersonalLogin,domainInput,domainConfigured,domainReady,domainValidating,currentFormType');
 const form = script('components/login-form/login-form',
   'showConfigStatus,loginButtonDisabled,loginButtonRenderKey,handleLoginTypeChange,toggleLoginType,changeVerificationTarget,handleImageCaptchaChange,needImageCaptcha,codeCountdown,codeSent,agreeTerms,loginButtonReady,canSendCode,phoneNumber,verifyCode,account,password,submitCurrentLogin,handleGetCode,retryConfig,showAppCaptcha,handleAppCaptchaMessage,closeAppCaptcha,appCaptchaUrl');
 const ok = (data: object) => ({ code: '0000', data });
@@ -95,6 +95,29 @@ function mount() {
     getBaseUrl: () => baseUrl, setBaseUrl: (value: string) => { baseUrl = value; } };
 }
 
+describe('企业登录入口', () => {
+  it('填写域名后显示可用态，验证期间禁止返回和重复提交', async () => {
+    const f = mount();
+    f.child.agreeTerms.value = true;
+    f.page.handleEnterpriseLogin();
+    expect(f.page.domainReady.value).toBe(false);
+    f.page.domainInput.value = 'https://company.example';
+    expect(f.page.domainReady.value).toBe(true);
+    let finish!: (result: unknown) => void;
+    f.apiTenantConfigWithUrl.mockReturnValue(new Promise(resolve => { finish = resolve; }));
+    const pending = f.page.handleValidateDomain();
+    expect(f.page.domainReady.value).toBe(false);
+    f.page.handleDomainBack();
+    expect(f.page.currentFormType.value).toBe('domain');
+    await f.page.handleValidateDomain();
+    expect(f.apiTenantConfigWithUrl).toHaveBeenCalledTimes(1);
+    finish({ code: '500', message: 'failed' });
+    await pending;
+    expect(f.page.domainReady.value).toBe(true);
+    f.unmount();
+  });
+});
+
 describe('新版验证码登录', () => {
   it('只有发码成功才进入验证码步骤，并用原号码和验证码提交', async () => {
     const f = mount();
@@ -137,14 +160,14 @@ describe('新版验证码登录', () => {
     f.unmount();
   });
 
-  it('按钮随输入和协议切换状态，倒计时内可回到已发码步骤', async () => {
+  it('按钮随输入切换状态，倒计时内可回到已发码步骤', async () => {
     const f = mount();
     f.apiTenantConfig.mockResolvedValue(ok({ ...enabled, openCaptcha: 0 }));
     f.start();
     await settle();
     expect(f.child.loginButtonReady.value).toBe(true);
     f.child.agreeTerms.value = false;
-    expect(f.child.loginButtonReady.value).toBe(false);
+    expect(f.child.loginButtonReady.value).toBe(true);
     f.child.agreeTerms.value = true;
     f.apiSendCode.mockResolvedValue(ok({}));
     f.child.submitCurrentLogin();

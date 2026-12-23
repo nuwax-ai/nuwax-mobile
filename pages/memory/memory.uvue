@@ -47,9 +47,10 @@
     <view v-if="!contactMode" class="memory__pager">
       <swiper
         class="memory__pager-swiper"
-        :current="activeIndex"
+        :style="pagerSwiperStyle"
+        :current="swiperCurrent"
         :circular="false"
-        :duration="220"
+        :duration="swiperDuration"
         @change="handleSwiperChange"
       >
         <swiper-item v-for="(tab, index) in tabItems" :key="index" class="memory__pager-swiper-item">
@@ -108,7 +109,7 @@
 </template>
 
 <script setup lang="uts">
-  import { computed, getCurrentInstance, ref, onMounted, type ComponentPublicInstance } from "vue";
+  import { computed, getCurrentInstance, nextTick, onMounted, onUnmounted, ref, type ComponentPublicInstance } from "vue";
   import { onLoad, onShow } from "@dcloudio/uni-app";
   import MemoryListPane from "./components/memory-list-pane.uvue";
   import MemoryCreateSheet from "./components/memory-create-sheet.uvue";
@@ -138,6 +139,9 @@
   const t = (key: string): string => translateFn(key, emptyI18nParams(), "");
 
   const activeIndex = ref<number>(0);
+  /** swiper 实际绑定的页码。鸿蒙在高度变化后可能丢掉 current，需要单独回写。 */
+  const swiperCurrent = ref<number>(0);
+  const swiperDuration = ref<number>(220);
   const contactMode = ref<boolean>(false);
   const contactIdValue = ref<string>("");
   const contactNameValue = ref<string>("");
@@ -152,6 +156,8 @@
   const recentCount = ref<string>("0");
   const tabScrollInto = ref<string>("");
   const tabRowWidthPx = ref<number>(0);
+  /** 鸿蒙 swiper 必须有明确 px 高度，点击 Tab 改 current 才会切列表。量的是分页剩余区域，不是列表内容。 */
+  const pagerHeightPx = ref<number>(0);
   const pageInstance = getCurrentInstance();
   const createSheetRef = ref<ComponentPublicInstance | null>(null);
   const contactCreateSheetRef = ref<ComponentPublicInstance | null>(null);
@@ -211,6 +217,38 @@
     }
     return style;
   });
+
+  /** 鸿蒙首屏实测完成前先给一个剩余高度近似值，保证 swiper 一开始就有 px 高度。 */
+  function harmonyPagerFallbackHeight(): number {
+    try {
+      const info = uni.getWindowInfo();
+      const windowHeight = info.windowHeight;
+      if (windowHeight > 280) {
+        return Math.floor(windowHeight - 220);
+      }
+    } catch (_e) {
+      // 取不到窗口高度时用常见剩余高度
+    }
+    return 420;
+  }
+
+  const pagerSwiperStyle = computed((): string => {
+    // #ifdef APP-HARMONY
+    const height = pagerHeightPx.value > 0 ? pagerHeightPx.value : harmonyPagerFallbackHeight();
+    return `height:${height}px;`;
+    // #endif
+    return "";
+  });
+
+  /** 鸿蒙高度或布局变化后，把 swiper 重新对齐到当前 Tab，避免列表停在旧页。 */
+  function resyncHarmonySwiperCurrent(): void {
+    // #ifdef APP-HARMONY
+    nextTick((): void => {
+      // 必须读最新 Tab，快速连点时不能把上一拍捕获的旧下标写回去
+      swiperCurrent.value = activeIndex.value;
+    });
+    // #endif
+  }
 
   const hasRecentMemories = computed((): boolean => {
     const count = parseInt(recentCount.value);
@@ -289,6 +327,70 @@
     }, 120);
   }
 
+  /**
+   * 鸿蒙端量分页容器剩余高度，写给 swiper。
+   * 与应用页按列表内容算高不同：这里只是让 swiper 拿到真实高度，点击 Tab 才能切页。
+   */
+  function measurePagerHeight(attempt: number): void {
+    // #ifndef APP-HARMONY
+    return;
+    // #endif
+    // #ifdef APP-HARMONY
+    if (contactMode.value || pageInstance == null || pageInstance.proxy == null) {
+      return;
+    }
+    uni.createSelectorQuery()
+      .in(pageInstance.proxy)
+      .select(".memory__pager")
+      .boundingClientRect()
+      .exec((results: Array<any>) => {
+        const ready = results.length >= 1 && results[0] != null;
+        if (ready != true) {
+          if (attempt < 3) {
+            setTimeout((): void => {
+              measurePagerHeight(attempt + 1);
+            }, 120);
+          }
+          return;
+        }
+        const rect = results[0] as NodeInfo;
+        const height = rect.height != null ? parseFloat(`${rect.height}`) : 0;
+        if (height <= 0) {
+          if (attempt < 3) {
+            setTimeout((): void => {
+              measurePagerHeight(attempt + 1);
+            }, 120);
+          }
+          return;
+        }
+        const nextHeight = Math.ceil(height);
+        if (nextHeight != pagerHeightPx.value) {
+          pagerHeightPx.value = nextHeight;
+          resyncHarmonySwiperCurrent();
+        }
+      });
+    // #endif
+  }
+
+  let pagerMeasureTimer: number = 0;
+
+  function clearPagerMeasureTimer(): void {
+    if (pagerMeasureTimer != 0) {
+      clearTimeout(pagerMeasureTimer);
+      pagerMeasureTimer = 0;
+    }
+  }
+
+  function scheduleMeasurePagerHeight(delayMs: number = 120): void {
+    // #ifdef APP-HARMONY
+    clearPagerMeasureTimer();
+    pagerMeasureTimer = setTimeout((): void => {
+      pagerMeasureTimer = 0;
+      measurePagerHeight(0);
+    }, delayMs) as number;
+    // #endif
+  }
+
   function parseSummary(raw: any | null): void {
     if (raw == null || typeof raw != "object" || Array.isArray(raw)) {
       return;
@@ -315,6 +417,7 @@
     tabCounts.value = next;
     recentCount.value = memoryReadCountText(obj["recentAddedCount"]);
     scheduleMeasureTabRow();
+    scheduleMeasurePagerHeight();
   }
 
   async function loadSummary(): Promise<void> {
@@ -339,26 +442,74 @@
     tabScrollInto.value = "memory-tab-" + `${index}`;
   }
 
+  /** 点击 Tab 后等待 swiper 落到目标页；快速连点时只认最后一次点击。 */
+  let pendingClickIndex: number = -1;
+  let pendingClickTimer: number = 0;
+
+  function clearPendingClickTimer(): void {
+    if (pendingClickTimer != 0) {
+      clearTimeout(pendingClickTimer);
+      pendingClickTimer = 0;
+    }
+  }
+
+  function restoreSwiperDuration(): void {
+    swiperDuration.value = 220;
+  }
+
+  function armPendingTabClick(index: number): void {
+    pendingClickIndex = index;
+    clearPendingClickTimer();
+    pendingClickTimer = setTimeout((): void => {
+      pendingClickTimer = 0;
+      pendingClickIndex = -1;
+      restoreSwiperDuration();
+      if (swiperCurrent.value != activeIndex.value) {
+        resyncHarmonySwiperCurrent();
+      }
+    }, 520) as number;
+  }
+
   function selectTab(index: number): void {
     if (index == activeIndex.value) {
       return;
     }
+    // #ifdef APP-HARMONY
+    // 连点时关掉过渡，避免上一次动画的 change 把列表带回旧页
+    swiperDuration.value = 0;
+    // #endif
+    armPendingTabClick(index);
     activeIndex.value = index;
+    swiperCurrent.value = index;
     scrollTabIntoView(index);
+    // 空态 Tab 会收起提示条，等切页完成后再量剩余高度
+    scheduleMeasurePagerHeight(360);
   }
 
   function handlePagerChange(index: number): void {
     if (index == activeIndex.value) {
+      swiperCurrent.value = index;
       return;
     }
     activeIndex.value = index;
+    swiperCurrent.value = index;
     scrollTabIntoView(index);
+    scheduleMeasurePagerHeight(360);
   }
 
   /** 原生 swiper 切换后同步选中 Tab；滑动当拍屏蔽列表行点击，避免松手误触编辑弹窗。 */
   function handleSwiperChange(e: UniSwiperChangeEvent): void {
     const nextIndex = e.detail.current;
+    if (pendingClickIndex >= 0) {
+      if (nextIndex != activeIndex.value) {
+        resyncHarmonySwiperCurrent();
+      } else {
+        swiperCurrent.value = nextIndex;
+      }
+      return;
+    }
     if (nextIndex == activeIndex.value) {
+      swiperCurrent.value = nextIndex;
       return;
     }
     blockMemoryRowTap(200);
@@ -378,6 +529,7 @@
       next.push(i == index ? isEmpty : emptyTabs.value[i]);
     }
     emptyTabs.value = next;
+    scheduleMeasurePagerHeight();
   }
 
   function openRecent(): void {
@@ -447,11 +599,19 @@
     refreshToken.value = refreshToken.value + 1;
     if (!contactMode.value) {
       scheduleMeasureTabRow();
+      scheduleMeasurePagerHeight();
     }
   });
 
   onMounted((): void => {
     scheduleMeasureTabRow();
+    scheduleMeasurePagerHeight();
+  });
+
+  onUnmounted((): void => {
+    clearPendingClickTimer();
+    clearPagerMeasureTimer();
+    pendingClickIndex = -1;
   });
 </script>
 
@@ -586,8 +746,11 @@
     height: 0;
     min-height: 0;
     /* #ifdef APP-HARMONY */
-    /* 鸿蒙不吃 height:0；分页区已由 flex 占满剩余高度，swiper 直接铺满即可 */
-    height: 100%;
+    /* 鸿蒙 swiper 不吃 height:0 / 百分比高度，需实测剩余区域后写 px */
+    flex: none;
+    flex-shrink: 0;
+    width: 100%;
+    height: auto;
     /* #endif */
   }
 

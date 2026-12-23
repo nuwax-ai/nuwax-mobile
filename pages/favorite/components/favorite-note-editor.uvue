@@ -38,7 +38,7 @@
 </template>
 
 <script setup lang="uts">
-  import { computed, getCurrentInstance, onUnmounted, ref, watch } from "vue";
+  import { computed, getCurrentInstance, nextTick, onUnmounted, ref, watch } from "vue";
   import {
     noteDeltaPlainText,
     noteDeltaToMarkdown,
@@ -59,6 +59,7 @@
     formatTarget?: string;
     formatName?: string;
     formatValue?: boolean;
+    resumeMarks?: NoteEditorMarks | null;
   }>(), {
     anchorId: "",
     value: "",
@@ -69,6 +70,7 @@
     formatTarget: "",
     formatName: "",
     formatValue: false,
+    resumeMarks: null,
   });
 
   const emit = defineEmits<{
@@ -76,17 +78,20 @@
     (e: "focus"): void;
     (e: "blur"): void;
     (e: "marks", marks: NoteEditorMarks): void;
+    (e: "marks-resumed", marks: NoteEditorMarks): void;
   }>();
 
   const componentInstance = getCurrentInstance();
   const editorRef = ref<UniEditorElement | null>(null);
   let editorContext: EditorContext | null = null;
   let editorReady = false;
+  let editorFocused = false;
   let localMarkdown = "";
   let localPlainText = "";
   let syncingContent = false;
   let styleRetryTimer = 0;
   let pendingFormatName = "";
+  let restoredMarks: NoteEditorMarks | null = null;
 
   /** 按可见文本估算多段笔记的编辑区高度（App 原生 editor 无 auto-height）。 */
   function estimateHeightFromPlain(plainText: string): number {
@@ -140,7 +145,7 @@
     return element != null ? element as UniEditorElement : null;
   }
 
-  function applyFormatInWeb(name: string, value: boolean): void {
+  function applyFormatInWeb(formats: UTSJSONObject, atCaret: boolean): void {
     // #ifdef H5 || WEB
     const selector = `#${props.editorId}.ql-container, #${props.editorId} .ql-container`;
     const root = document.querySelector(selector) as any | null;
@@ -156,10 +161,16 @@
     }
     if (q == null) return;
     try {
-      if (document.activeElement != q.root) {
+      if (atCaret) {
+        const range = q.getSelection();
+        if (range == null || range.length != 0) return;
+      } else if (document.activeElement != q.root) {
         q.focus();
       }
-      q.format(name, value);
+      const keys = Object.keys(formats);
+      for (let i = 0; i < keys.length; i++) {
+        q.format(keys[i], formats[keys[i]] == true);
+      }
     } catch (_e) {
       // 编辑器尚未挂载完成时忽略，下次输入后在编辑器内手动格式化
     }
@@ -191,9 +202,9 @@
   }
 
   // #ifdef APP-IOS
-  function buildIOSFormatScript(name: string, value: boolean): string {
+  function buildIOSFormatScript(formats: UTSJSONObject, atCaret: boolean): string {
     // Quill 的零宽光标可能打断 WKWebView 输入。保留工具栏样式，等拼音上屏后只格式化本次插入的文字。
-    return `(function(name, enabled) {
+    return `(function(formats, atCaret) {
       var root = document.querySelector('.ql-container');
       var Quill = window.Quill;
       var q = root && Quill && (root.__quill || Quill.find(root));
@@ -276,47 +287,78 @@
           }
           caret = range.index;
         });
-        q.nuwaxNoteFormat = function(key, active) {
+        q.nuwaxNoteFormat = function(formats, atCaret) {
           applyTypingMarks();
-          var range = q.getSelection(true);
+          var range = q.getSelection(!atCaret);
+          if (atCaret && (!range || range.length > 0)) return;
+          var keys = Object.keys(formats);
           if (range && range.length > 0) {
             marks = {};
-            q.formatText(range.index, range.length, key, active, 'user');
+            q.formatText(range.index, range.length, formats, 'user');
           } else {
-            marks[key] = active ? true : null;
+            keys.forEach(function(key) { marks[key] = formats[key] ? true : null; });
             caret = range ? range.index : null;
           }
           updateStatus(range);
         };
       }
-      q.nuwaxNoteFormat(name, enabled);
-    })(${JSON.stringify(name)}, ${value ? "true" : "false"});`;
+      q.nuwaxNoteFormat(formats, atCaret);
+    })(${JSON.stringify(formats)}, ${atCaret ? "true" : "false"});`;
   }
   // #endif
+
+  function applyEditorFormats(formats: UTSJSONObject, atCaret: boolean): void {
+    // #ifdef APP
+    const editor = resolveEditorElement();
+    const web = editor != null ? editor.querySelector("web-view") : null;
+    if (web != null) {
+      // #ifdef APP-IOS
+      (web as UniWebViewElement).evalJS(buildIOSFormatScript(formats, atCaret));
+      // #endif
+      // #ifndef APP-IOS
+      const js = `(function(formats, atCaret){var root=document.querySelector('.ql-container');var q=root&&(root.__quill||(window.Quill&&window.Quill.find(root)));if(!q)return;try{var range=q.getSelection(!atCaret);if(atCaret&&(!range||range.length>0))return;Object.keys(formats).forEach(function(name){q.format(name,formats[name]);});}catch(e){}})(${JSON.stringify(formats)},${atCaret ? "true" : "false"});`;
+      (web as UniWebViewElement).evalJS(js);
+      // #endif
+    }
+    // #endif
+    // #ifdef H5 || WEB
+    applyFormatInWeb(formats, atCaret);
+    // #endif
+  }
 
   function applyEditorFormat(name: string, value: boolean): void {
     // #ifdef APP-IOS
     const editor = resolveEditorElement();
-    const web = editor != null ? editor.querySelector("web-view") : null;
-    if (web != null) {
-      (web as UniWebViewElement).evalJS(buildIOSFormatScript(name, value));
-    } else {
+    if (editor == null || editor.querySelector("web-view") == null) {
       editorContext?.format(name, null);
+      return;
     }
     // #endif
+    const formats = new UTSJSONObject();
+    formats[name] = value;
+    applyEditorFormats(formats, false);
     // #ifndef APP-IOS
-    const boolLiteral = value ? "true" : "false";
-    const js = `(function(){var root=document.querySelector('.ql-container');var q=root&&(root.__quill||(window.Quill&&window.Quill.find(root)));if(!q)return;try{if(document.activeElement!==q.root){q.focus();}q.format('${name}',${boolLiteral});}catch(e){}})();`;
-    // #ifdef APP
-    const editor = resolveEditorElement();
-    const web = editor != null ? editor.querySelector("web-view") : null;
-    if (web != null) (web as UniWebViewElement).evalJS(js);
-    // #endif
-    // #ifdef H5 || WEB
-    applyFormatInWeb(name, value);
-    // #endif
     refreshEditorContents();
     // #endif
+  }
+
+  // 类实例 prop 在 uni-app x 里被推断成 Any，统一走类型断言读取
+  function currentResumeMarks(): NoteEditorMarks | null {
+    const value = props.resumeMarks;
+    if (value == null) return null;
+    return value as NoteEditorMarks;
+  }
+
+  function restoreTypingMarks(): void {
+    const marks = currentResumeMarks();
+    if (marks == null || marks == restoredMarks || !editorFocused || !editorReady || syncingContent) return;
+    const formats = new UTSJSONObject();
+    formats["bold"] = marks.bold;
+    formats["italic"] = marks.italic;
+    formats["strike"] = marks.strike;
+    formats["underline"] = marks.underline;
+    restoredMarks = marks;
+    applyEditorFormats(formats, true);
   }
 
   function buildInjectStyleScript(): string {
@@ -393,6 +435,7 @@
           applyEditorFormat(name, props.formatValue);
         }
         // #endif
+        restoreTypingMarks();
       },
     });
   }
@@ -428,6 +471,10 @@
     // 与聊天页同口径：新旧纯文本后缀差分推导光标位置；纯样式变更不动光标
     let cursorPlain = -1;
     if (plain != localPlainText) {
+      const resumed = restoredMarks;
+      if (resumed != null && resumed == currentResumeMarks()) {
+        emit("marks-resumed", resumed);
+      }
       let suffix = 0;
       while (suffix < localPlainText.length && suffix < plain.length &&
         localPlainText.charAt(localPlainText.length - suffix - 1) == plain.charAt(plain.length - suffix - 1)) {
@@ -465,6 +512,7 @@
   }
 
   function handleStatusChange(event: UniEditorStatusChangeEvent): void {
+    if (!editorFocused) return;
     const detail = event.detail;
     const marks = new NoteEditorMarks();
     marks.editorId = props.editorId;
@@ -476,10 +524,14 @@
   }
 
   function handleFocus(): void {
+    editorFocused = true;
     emit("focus");
+    nextTick((): void => restoreTypingMarks());
   }
 
   function handleBlur(): void {
+    editorFocused = false;
+    restoredMarks = null;
     emit("blur");
   }
 
@@ -512,7 +564,10 @@
     applyEditorFormat(props.formatName, props.formatValue);
   });
 
+  watch((): NoteEditorMarks | null => currentResumeMarks(), (): void => restoreTypingMarks());
+
   onUnmounted((): void => {
+    editorFocused = false;
     if (styleRetryTimer != 0) {
       clearTimeout(styleRetryTimer);
       styleRetryTimer = 0;

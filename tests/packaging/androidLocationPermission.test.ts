@@ -26,3 +26,17 @@ with tempfile.TemporaryDirectory() as temp:
     cwd: resolve(import.meta.dirname, '../..'), env: { ...process.env, DCLOUD_APPKEY: 'fixture' },
   })).not.toThrow();
 });
+
+it('云打包插件不会将应用的精确定位权限限制到 Android 11', () => {
+  const script = `
+import xml.etree.ElementTree as ET
+android = '{http://schemas.android.com/apk/res/android}'
+path = 'uni_modules/nuwax-esp-provisioning/utssdk/app-android/AndroidManifest.xml'
+permissions = ET.parse(path).getroot().findall('uses-permission')
+fine = [p for p in permissions if p.get(android+'name') == 'android.permission.ACCESS_FINE_LOCATION']
+assert len(fine) == 1 and fine[0].get(android+'maxSdkVersion') is None
+`;
+  expect(() => execFileSync('python3', ['-c', script], {
+    cwd: resolve(import.meta.dirname, '../..'),
+  })).not.toThrow();
+});

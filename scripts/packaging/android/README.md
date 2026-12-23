@@ -103,6 +103,14 @@ python3 scripts/packaging/android/check_apk_network_security.py <apk> --expect-u
 
 ## 注意
 
+位置选点需要粗略和精确定位权限。云打包和离线打包完成后，必须检查**实际交付的 APK**，不能仅凭源码清单或调试基座判断：
+
+```bash
+"$ANDROID_HOME/build-tools/<版本>/aapt" dump permissions <APK路径> | grep -E 'ACCESS_(FINE|COARSE)_LOCATION'
+```
+
+两项均须存在，且不能带 `maxSdkVersion`。例如精确定位带 `maxSdkVersion='30'` 时，Android 12 及以上无法授予精确定位。原生清单变更需要重新打包；旧 APK 不会自动修复。
+
 - 官方 SDK zip 常缺 `gradle-wrapper.jar`，`ensure_env.sh` 会自动补齐。
 - 个推 / 广告 AAR 等非配网必需依赖会在 `configure_app.py` 中排除。
 - Debug 产物：`unpackage/debug/android_debug.apk` → HX「使用自定义基座运行」。

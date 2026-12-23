@@ -4,8 +4,8 @@ import { transformSync } from 'esbuild';
 import { describe, expect, it, vi } from 'vitest';
 import { appLoginPolicy, appCaptchaResult, LEGACY_CAPTCHA_ROUND_SCRIPT } from '@/utils/aliyunCaptcha.uts';
 import { isImageCaptchaEnabled, imageCaptchaValidationKey } from '@/utils/imageCaptcha.uts';
-import { apiResCode, apiResData } from '@/utils/apiResponse.uts';
-import { LoginFieldType, SendCode } from '@/types/interfaces/login.uts';
+import { apiResCode, apiResData, apiResMessage } from '@/utils/apiResponse.uts';
+import { LoginFieldType, SendCode, CodeLogin } from '@/types/interfaces/login.uts';
 
 // 运行 App 父子组件的实际点击、回调和配置请求逻辑。只替代 Vue 生命周期与外部接口。
 function script(path: string, expose: string) {
@@ -15,9 +15,9 @@ function script(path: string, expose: string) {
     .replace(/^\s*import[\s\S]*?from\s+["'][^"']+["'];?\s*$/gm, '');
   return transformSync(source + '\n;({' + expose + '})', { loader: 'ts' }).code;
 }
-const content = script('login-content', 'loginPolicy,configLoading,fetchTenantConfig,applyTenantConfig,tenantConfigRevision,handleEnterpriseLogin,handleValidateDomain,handlePersonalLogin,domainInput,domainConfigured');
+const content = script('login-content', 'loginPolicy,configLoading,configCheckedAt,handleInlineCodeLogin,inlineCodeLoginLoading,fetchTenantConfig,applyTenantConfig,tenantConfigRevision,handleEnterpriseLogin,handleValidateDomain,handlePersonalLogin,domainInput,domainConfigured');
 const form = script('components/login-form/login-form',
-  'handleLoginTypeChange,phoneNumber,account,password,submitCurrentLogin,handleGetCode,retryConfig,showAppCaptcha,handleAppCaptchaMessage,closeAppCaptcha,appCaptchaUrl');
+  'handleLoginTypeChange,handleImageCaptchaChange,needImageCaptcha,codeCountdown,canSendCode,phoneNumber,account,password,submitCurrentLogin,handleGetCode,retryConfig,showAppCaptcha,handleAppCaptchaMessage,closeAppCaptcha,appCaptchaUrl');
 const ok = (data: object) => ({ code: '0000', data });
 const enabled = { openCaptcha: 1, captchaPrefix: 'a+b', captchaSceneId: 'scene', authType: 1 };
 const settle = () => new Promise<void>(resolve => setImmediate(resolve));
@@ -26,6 +26,7 @@ function mount() {
   const apiTenantConfigWithUrl = vi.fn();
   const apiSendCode = vi.fn().mockResolvedValue({ code: '0001', message: 'rejected' });
   const apiLogin = vi.fn();
+  const apiLoginCode = vi.fn();
   const clearAccessToken = vi.fn();
   const saveAccessToken = vi.fn();
   const redirectTo = vi.fn();
@@ -51,9 +52,9 @@ function mount() {
   const flush = () => updates.forEach(fn => fn());
   const env = {
     getCurrentInstance: noop, appLoginPolicy, appCaptchaResult, isImageCaptchaEnabled, imageCaptchaValidationKey,
-    apiResCode, apiResData, LoginFieldType, SendCode, apiTenantConfig, apiTenantConfigWithUrl, apiSendCode, apiLogin,
+    apiResCode, apiResData, apiResMessage, LoginFieldType, SendCode, CodeLogin, apiTenantConfig, apiTenantConfigWithUrl, apiSendCode, apiLogin, apiLoginCode,
     SUCCESS_CODE: '0000', TENANT_CONFIG_INFO: 'config',
-    appForegroundRevision, isAppInBackground, setTimeout, clearTimeout, Date,
+    appForegroundRevision, isAppInBackground, setTimeout, clearTimeout, setInterval, clearInterval, Date,
     uni: {
       onNetworkStatusChange: (fn: typeof network) => { network = fn; return 17; },
       offNetworkStatusChange,
@@ -72,6 +73,7 @@ function mount() {
     ...env, onMounted: noop,
     defineProps: () => ({
       get loginPolicy() { return page.loginPolicy.value; },
+      get configCheckedAt() { return page.configCheckedAt.value; },
       get configLoading() { return page.configLoading.value; },
     }),
     defineEmits: () => (name: string) => { if (name === 'retry-config') page.fetchTenantConfig(); },
@@ -86,7 +88,7 @@ function mount() {
   const online = (isConnected: boolean) => network({ isConnected });
   const unmount = () => cleanup.forEach(fn => fn());
   return { start, page, child, post, round, flush, online, unmount, foreground, isAppInBackground, offNetworkStatusChange,
-    apiTenantConfig, apiTenantConfigWithUrl, apiSendCode, apiLogin, clearAccessToken, saveAccessToken, redirectTo, showToast,
+    apiTenantConfig, apiTenantConfigWithUrl, apiSendCode, apiLogin, apiLoginCode, clearAccessToken, saveAccessToken, redirectTo, showToast,
     getBaseUrl: () => baseUrl, setBaseUrl: (value: string) => { baseUrl = value; } };
 }
 
@@ -436,5 +438,168 @@ describe('NW-049 App 首次发码', () => {
     f.child.handleGetCode();
     expect(f.apiSendCode).toHaveBeenCalledTimes(1);
     expect(f.child.showAppCaptcha.value).toBe(false);
+  });
+});
+
+describe('NW-049 登录页停留后复查', () => {
+  const initial = { openCaptcha: 0, authType: 1, openImageCaptcha: 0 };
+  async function start(config: object = initial) {
+    const f = mount();
+    f.apiTenantConfig.mockResolvedValue(ok(config));
+    f.start();
+    await settle();
+    f.flush();
+    return f;
+  }
+
+  it.each(['first', 'resend', 'password'])('%s 过期后复查一次，新开启的图片与滑块都通过才提交', async mode => {
+    vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval'] });
+    try {
+      const f = await start();
+      if (mode === 'resend') {
+        f.apiSendCode.mockResolvedValueOnce(ok({}));
+        f.child.handleGetCode();
+        await settle();
+        expect(f.child.codeCountdown.value).toBe(60);
+        f.apiSendCode.mockClear();
+      }
+      if (mode === 'password') {
+        f.child.handleLoginTypeChange('password', 0);
+        f.child.account.value = 'test';
+        f.child.password.value = 'fixture';
+        f.apiLogin.mockResolvedValue({ code: '0001' });
+        f.flush();
+      }
+      const submit = mode === 'password' ? f.child.submitCurrentLogin : f.child.handleGetCode;
+      const request = mode === 'password' ? f.apiLogin : f.apiSendCode;
+      f.apiTenantConfig.mockResolvedValue(ok({ ...enabled, openImageCaptcha: 1 }));
+      await vi.advanceTimersByTimeAsync(60000);
+      submit();
+      submit();
+      await settle();
+      f.flush();
+      expect(f.apiTenantConfig).toHaveBeenCalledTimes(2);
+      expect(f.child.needImageCaptcha.value).toBe(true);
+      expect(f.child.showAppCaptcha.value).toBe(false);
+      expect(request).not.toHaveBeenCalled();
+      f.child.handleImageCaptchaChange('new-id', 'answer');
+      submit();
+      expect(f.child.showAppCaptcha.value).toBe(true);
+      f.post('fresh');
+      f.post('fresh');
+      expect(request).toHaveBeenCalledOnce();
+      expect(request.mock.calls[0][0]).toMatchObject({
+        captchaId: 'new-id', captchaCode: 'answer', captchaVerifyParam: 'fresh',
+      });
+      await settle();
+      f.unmount();
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('图片按加载时间过期，输入不续期，复查不作废刚换的新图', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      const f = await start({ ...initial, openImageCaptcha: 1 });
+      f.child.handleImageCaptchaChange('old', '');
+      vi.advanceTimersByTime(61000);
+      f.child.handleImageCaptchaChange('old', 'answer');
+      f.child.handleGetCode();
+      await settle();
+      f.flush();
+      expect(f.apiSendCode).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(61000);
+      f.child.handleImageCaptchaChange('new', 'answer');
+      f.child.handleGetCode();
+      await settle();
+      f.flush();
+      expect(f.apiSendCode).toHaveBeenCalledOnce();
+      expect(f.apiSendCode.mock.calls[0][0].captchaId).toBe('new');
+      f.unmount();
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('复查期间更换号码会取消旧点击，新号码仍需用户确认', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      const f = await start();
+      vi.advanceTimersByTime(60000);
+      f.child.handleGetCode();
+      f.child.phoneNumber.value = '13100000000';
+      await settle();
+      f.flush();
+      expect(f.apiSendCode).not.toHaveBeenCalled();
+      f.child.handleGetCode();
+      expect(f.apiSendCode.mock.calls[0][0].phone).toBe('13100000000');
+      f.unmount();
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('刷新失败不沿用旧策略，自动恢复后需重新点击', async () => {
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+    try {
+      const f = await start();
+      vi.advanceTimersByTime(60000);
+      f.apiTenantConfig.mockRejectedValueOnce(new Error('offline'));
+      f.child.handleGetCode();
+      await settle();
+      f.flush();
+      expect(f.child.canSendCode.value).toBe(false);
+      await vi.advanceTimersByTimeAsync(2000);
+      f.flush();
+      expect(f.child.canSendCode.value).toBe(true);
+      expect(f.apiSendCode).not.toHaveBeenCalled();
+      f.child.handleGetCode();
+      expect(f.apiSendCode).toHaveBeenCalledOnce();
+      f.unmount();
+    } finally { vi.useRealTimers(); }
+  });
+
+  it.each(['same', 'changed'])('滑块上停留超时，只有复查策略未变才使用本轮回调 %s', async mode => {
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+    try {
+      const f = await start(enabled);
+      f.child.handleGetCode();
+      vi.advanceTimersByTime(61000);
+      if (mode === 'changed') f.apiTenantConfig.mockResolvedValue(ok({ ...enabled, captchaSceneId: 'new' }));
+      f.post('verified');
+      f.flush();
+      expect(f.apiSendCode).not.toHaveBeenCalled();
+      await settle();
+      f.flush();
+      expect(f.apiTenantConfig).toHaveBeenCalledTimes(2);
+      expect(f.apiSendCode).toHaveBeenCalledTimes(mode === 'same' ? 1 : 0);
+      expect(vi.getTimerCount()).toBe(0);
+      f.unmount();
+    } finally { vi.useRealTimers(); }
+  });
+});
+
+describe('短信码登录回包', () => {
+  it('业务失败有提示，缺少登录数据不锁住表单', async () => {
+    const f = mount();
+    f.apiLoginCode.mockResolvedValueOnce({ code: '0001', message: '验证码错误' })
+      .mockResolvedValueOnce({ code: '0000', data: null });
+    await f.page.handleInlineCodeLogin('13000000000', '111111');
+    expect(f.showToast).toHaveBeenCalledWith(expect.objectContaining({ title: '验证码错误' }));
+    await f.page.handleInlineCodeLogin('13000000000', '222222');
+    expect(f.apiLoginCode).toHaveBeenCalledTimes(2);
+    expect(f.page.inlineCodeLoginLoading.value).toBe(false);
+    expect(f.saveAccessToken).not.toHaveBeenCalled();
+    expect(f.apiTenantConfig).not.toHaveBeenCalled();
+  });
+
+  it.each(['pending', 'redirect'])('离开登录页后不处理迟到的登录结果或跳转 %s', async phase => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const f = mount();
+      f.apiLoginCode.mockResolvedValue(ok({ token: 'fixture' }));
+      const login = f.page.handleInlineCodeLogin('13000000000', '111111');
+      if (phase === 'redirect') await login;
+      f.unmount();
+      await login;
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(f.saveAccessToken).toHaveBeenCalledTimes(phase === 'pending' ? 0 : 1);
+      expect(f.redirectTo).not.toHaveBeenCalled();
+    } finally { vi.useRealTimers(); }
   });
 });

@@ -198,26 +198,10 @@ function setupPicker(platform: "APP-ANDROID" | "APP-IOS" | "APP-HARMONY" = "APP-
     reverseImPlace: () => reverse.promise, searchImNearby, nearbyPlaces, distanceMeters,
   };
   vi.useFakeTimers();
-  const picker = new Function(...Object.keys(scope), code + "\nreturn { input, results, select, pickPoint, cancel, canSend, locate, notice, dragSheet, finishSheetDrag, sheetDragHeight, sheetExpanded, keyboard };")(...Object.values(scope));
+  const picker = new Function(...Object.keys(scope), code + "\nreturn { input, results, select, pickPoint, cancel, canSend, locate, notice };")(...Object.values(scope));
   onLoad!({ id: "1" });
   return { picker, permission, ready: ready!, show: show!, showModal, openAppAuthorizeSetting, getAppAuthorizeSetting, getSystemSetting, locationOptions: () => locationOptions, locationCallback: () => locate, locationFailure: () => locationFailure, send, back, old, reverse, searchImNearby };
 }
-
-it("选点面板拖动时跟随位移并限制高度，键盘打开时不调整", () => {
-  const { picker } = setupPicker();
-  picker.dragSheet(-50);
-  expect(parseFloat(picker.sheetDragHeight.value)).toBeCloseTo(418);
-  picker.dragSheet(-1000);
-  expect(parseFloat(picker.sheetDragHeight.value)).toBeCloseTo(560);
-  picker.finishSheetDrag();
-  picker.sheetExpanded.value = true;
-  picker.dragSheet(1000);
-  expect(parseFloat(picker.sheetDragHeight.value)).toBeCloseTo(368);
-  picker.finishSheetDrag();
-  picker.keyboard.value = "300px";
-  picker.dragSheet(50);
-  expect(picker.sheetDragHeight.value).toBe("");
-});
 
 it("鸿蒙请求高精度定位并留出授权时间，超时后不接受迟到结果", async () => {
   const { picker, ready, locationOptions, locationCallback, searchImNearby, reverse } = setupPicker("APP-HARMONY");

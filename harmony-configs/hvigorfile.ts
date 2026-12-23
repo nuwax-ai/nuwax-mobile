@@ -34,6 +34,12 @@ const prepareNetwork: HvigorPlugin = {
     });
     if (result.error) throw result.error;
     if (result.status !== 0) throw new Error('[harmony-network] 鸿蒙网络运行时修复准备失败，请检查上方日志');
+    const webview = spawnSync(process.execPath, [join(source, 'scripts', 'harmony-webview-shared-callbacks.mjs'), project], {
+      cwd: source,
+      stdio: 'inherit',
+    });
+    if (webview.error) throw webview.error;
+    if (webview.status !== 0) throw new Error('[harmony-webview] 鸿蒙 WebView 运行时修复准备失败，请检查上方日志');
   },
 };
 

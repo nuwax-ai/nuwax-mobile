@@ -1,5 +1,12 @@
 <template>
-  <view class="note-page" :style="notePageStyle">
+  <view class="note-page" :style="notePageStyle"
+    <!-- #ifdef APP-HARMONY -->
+    @touchstart="onHarmonyNoteTouchStart($event)"
+    @touchmove="onHarmonyNoteTouchMove($event)"
+    @touchend="onHarmonyNoteTouchEnd"
+    @touchcancel="onHarmonyNoteTouchEnd"
+    <!-- #endif -->
+  >
     <custom-nav-bar
       :title="t('Mobile.Favorite.noteTitle')"
       className="border-b"
@@ -38,7 +45,7 @@
       <text>{{ t(editorLoading ? 'Mobile.Common.loading' : 'Mobile.Favorite.loadFailed') }}</text>
     </view>
     <template v-else>
-    <view v-if="editorBlocks.length == 1 && summaryAttachments.length == 0 && !noteRecordingCardVisible" class="note-editor-wrap">
+    <view v-if="usesFullEditor()" class="note-editor-wrap">
       <favorite-note-editor
         :editor-id="fullEditorId"
         :value="noteText"
@@ -52,6 +59,7 @@
         :resume-marks="resumeMarks"
         @marks-resumed="onMarksResumed"
         @change="onFullNoteChange"
+        @cursor="onFullNoteCursor"
         @focus="onEditorFocus"
         @blur="onEditorBlur"
         @marks="onFullEditorMarks"
@@ -73,7 +81,9 @@
           :format-value="formatValue"
           :resume-marks="resumeMarks"
           @marks-resumed="onMarksResumed"
-          @change="onNoteSectionChange(block, index, $event)"
+          @change="onNoteSectionChange(block.key, index, $event)"
+          @cursor="onNoteSectionCursor(block.key, index, $event)"
+          @grow="onNoteSectionGrow(index)"
           @focus="onSectionFocus(index)"
           @blur="onEditorBlur"
           @marks="onSectionEditorMarks(index, $event)"
@@ -358,6 +368,7 @@
     favoriteRowNoteContent,
     FavoriteNoteBlock,
     splitFavoriteNoteEditor,
+    replaceFavoriteNoteEditorSection,
     noteListKindOf,
     toggleNoteListPrefix,
     NoteEditorChange,
@@ -441,8 +452,16 @@
     noteText.value = current.substring(0, start) + current.substring(cutEnd);
   }
 
+  function usesFullEditor(): boolean {
+    return editorBlocks.value.length == 1 && summaryAttachments.value.length == 0 && !noteRecordingCardVisible.value;
+  }
+
+  function onFullNoteCursor(cursor: number): void {
+    if (editorFocused && activeEditorId.value == fullEditorId && usesFullEditor()) fullNoteCursor = cursor;
+  }
+
   function onFullNoteChange(event: Any): void {
-    if (editSaving.value) return;
+    if (editSaving.value || !usesFullEditor()) return;
     const change = event as NoteEditorChange;
     noteText.value = change.value;
     fullNoteCursor = change.cursor >= 0 ? change.cursor : -1;
@@ -451,34 +470,40 @@
     activeEditorId.value = fullEditorId;
   }
 
-  function onNoteSectionChange(block: NoteDisplayBlock, index: number, event: Any): void {
+  function currentNoteSection(key: string, index: number): NoteDisplayBlock | null {
+    if (usesFullEditor()) return null;
+    const blocks = noteDisplayBlocks.value;
+    if (index < 0 || index >= blocks.length) return null;
+    const block = blocks[index];
+    return block.kind == "text" && block.key == key ? block : null;
+  }
+
+  function setNoteSectionCursor(block: NoteDisplayBlock, index: number, cursor: number): void {
+    const source = editorBlocks.value[block.sourceIndex];
+    insertSectionIndex = block.sourceIndex;
+    insertSectionCursor = cursor >= 0 ? cursor + block.start - source.start : -1;
+    activeEditorId.value = sectionEditorId(index);
+  }
+
+  function onNoteSectionCursor(key: string, index: number, cursor: number): void {
+    if (!editorFocused || activeEditorId.value != sectionEditorId(index)) return;
+    const block = currentNoteSection(key, index);
+    if (block != null) setNoteSectionCursor(block, index, cursor);
+  }
+
+  function onNoteSectionChange(key: string, index: number, event: Any): void {
     if (editSaving.value) return;
+    // 原生输入可能在下一次渲染之前连续到达，始终从当前正文重新取得范围。
+    const block = currentNoteSection(key, index);
+    if (block == null) return;
     const change = event as NoteEditorChange;
     const current = noteText.value;
-    let value = change.value;
-    const cursorValue = change.cursor >= 0 ? change.cursor : -1;
-    // 相邻附件之间的空段要补一个换行，保留下一条独立附件行。
-    if (block.start == block.end && block.start < current.length && current.charAt(block.end) != "\n" && value.length > 0) {
-      value += "\n";
+    const next = replaceFavoriteNoteEditorSection(current, block.start, block.end, change.value);
+    setNoteSectionCursor(block, index, change.cursor);
+    if (noteRecordingCardVisible.value && block.end < noteRecordingInsertOffset.value) {
+      noteRecordingInsertOffset.value += next.length - current.length;
     }
-    // 兼容历史笔记最后一个附件后没有换行的情况。
-    if (block.start == current.length && current.length > 0 && !current.endsWith("\n") && value.length > 0) {
-      value = "\n" + value;
-    }
-    noteText.value = current.substring(0, block.start) + value + current.substring(block.end);
-    const sourceIndex = block.sourceIndex >= 0 ? block.sourceIndex : index;
-    const sourceBlocks = editorBlocks.value;
-    let cursorInSource: number = -1;
-    if (cursorValue >= 0) {
-      let baseStart = block.start;
-      if (sourceIndex >= 0 && sourceIndex < sourceBlocks.length) {
-        baseStart = sourceBlocks[sourceIndex].start;
-      }
-      cursorInSource = cursorValue + (block.start - baseStart);
-    }
-    insertSectionIndex = sourceIndex;
-    insertSectionCursor = cursorInSource;
-    activeEditorId.value = sectionEditorId(index);
+    noteText.value = next;
   }
 
   const attachmentBubbleVisible = ref<boolean>(false);
@@ -634,9 +659,9 @@
   });
   const noteRecordingInsertOffset = ref<number>(-1);
 
-  function makeDisplayBlock(block: FavoriteNoteBlock, sourceIndex: number, text: string, start: number, end: number): NoteDisplayBlock {
+  function makeDisplayBlock(block: FavoriteNoteBlock, sourceIndex: number, text: string, start: number, end: number, part: string = ""): NoteDisplayBlock {
     const item = new NoteDisplayBlock();
-    item.key = `${block.kind}-${sourceIndex}-${start}`;
+    item.key = block.kind + "-" + sourceIndex + part;
     item.kind = block.kind;
     item.text = text;
     item.url = block.url;
@@ -689,7 +714,7 @@
         if (afterStart < beforeEnd) afterStart = beforeEnd;
         if (afterStart > block.end) afterStart = block.end;
         if (beforeEnd > block.start) {
-          result.push(makeDisplayBlock(block, i, current.substring(block.start, beforeEnd), block.start, beforeEnd));
+          result.push(makeDisplayBlock(block, i, current.substring(block.start, beforeEnd), block.start, beforeEnd, "-before-recording"));
         }
         const recording = new NoteDisplayBlock();
         recording.key = "recording";
@@ -698,7 +723,7 @@
         result.push(recording);
         inserted = true;
         if (block.end > afterStart) {
-          result.push(makeDisplayBlock(block, i, current.substring(afterStart, block.end), afterStart, block.end));
+          result.push(makeDisplayBlock(block, i, current.substring(afterStart, block.end), afterStart, block.end, "-after-recording"));
         }
         continue;
       }
@@ -1160,12 +1185,61 @@
     }
   }
 
+  // #ifdef APP-HARMONY
+  let noteTouchTracking = false;
+  let noteTouchStartX = 0;
+  let noteTouchStartY = 0;
+  let manualNoteScroll = false;
+  let noteScrollRequest = 0;
+
+  function onHarmonyNoteTouchStart(event: Any): void {
+    const touch = event as UniTouchEvent;
+    noteTouchTracking = touch.touches.length == 1;
+    if (!noteTouchTracking) return;
+    manualNoteScroll = false;
+    noteTouchStartX = touch.touches[0].clientX;
+    noteTouchStartY = touch.touches[0].clientY;
+  }
+
+  function onHarmonyNoteTouchMove(event: Any): void {
+    if (!noteTouchTracking || manualNoteScroll || (!editorFocused && keyboardHeight.value <= 0)) return;
+    const touch = event as UniTouchEvent;
+    if (touch.touches.length != 1) {
+      noteTouchTracking = false;
+      return;
+    }
+    const dx = Math.abs(touch.touches[0].clientX - noteTouchStartX);
+    const dy = Math.abs(touch.touches[0].clientY - noteTouchStartY);
+    if (dy >= 12 && dy > dx) dismissHarmonyNoteKeyboardForScroll();
+  }
+
+  function onHarmonyNoteTouchEnd(): void {
+    noteTouchTracking = false;
+  }
+
+  function dismissHarmonyNoteKeyboardForScroll(): void {
+    manualNoteScroll = true;
+    noteScrollRequest++;
+    clearKeyboardEnsureTimers();
+    const editor = uni.getElementById(activeEditorId.value);
+    const web = editor != null ? editor.querySelector("web-view") : null;
+    if (web != null) {
+      (web as UniWebViewElement).evalJS("var input=document.querySelector('.ql-editor');if(input&&document.activeElement===input)input.blur();");
+    }
+    uni.hideKeyboard({ complete: () => {} });
+  }
+  // #endif
+
   function onNoteScroll(event: UniScrollEvent): void {
     noteScrollCurrent = event.detail.scrollTop;
   }
 
   /** 键盘弹起后滚动到聚焦段落，保证输入区不被键盘遮挡。 */
   function ensureFocusedSectionVisible(): void {
+    // #ifdef APP-HARMONY
+    if (manualNoteScroll || keyboardHeight.value <= 0) return;
+    const request = noteScrollRequest;
+    // #endif
     const index = focusedSectionIndex;
     if (index < 0 || pageInstance == null || pageInstance.proxy == null) {
       return;
@@ -1178,6 +1252,9 @@
       .boundingClientRect()
       .exec((results: Array<any>) => {
         if (focusedSectionIndex != index) return;
+        // #ifdef APP-HARMONY
+        if (manualNoteScroll || request != noteScrollRequest || keyboardHeight.value <= 0) return;
+        // #endif
         const view = results.length > 0 ? results[0] as NodeInfo | null : null;
         const block = results.length > 1 ? results[1] as NodeInfo | null : null;
         if (view == null || block == null || view.top == null || view.height == null || block.top == null || block.height == null) {
@@ -1193,6 +1270,11 @@
         const blockBottom = blockTop + parseFloat(`${block.height}`);
         const margin = 16;
         let delta = 0;
+        // #ifdef APP-HARMONY
+        // 长段落无法整个放进视口。已有一部分可见时由用户决定滚动位置。
+        if (blockBottom - blockTop > viewBottom - viewTop - margin * 2 &&
+          blockTop < viewBottom - margin && blockBottom > viewTop + margin) return;
+        // #endif
         if (blockBottom > viewBottom - margin) {
           delta = blockBottom - (viewBottom - margin);
         } else if (blockTop < viewTop + margin) {
@@ -1299,6 +1381,10 @@
       clearTimeout(blurResetTimer);
       blurResetTimer = 0;
     }
+  }
+
+  function onNoteSectionGrow(index: number): void {
+    if (focusedSectionIndex == index && keyboardHeight.value > 0) scheduleKeyboardEnsure(60);
   }
 
   function onSectionFocus(index: number): void {
@@ -2455,9 +2541,19 @@
     flex-shrink: 0;
   }
 
+  /* #ifndef APP-HARMONY */
   .note-fontbar__btn--active {
     background-color: #e9eaef;
   }
+  /* #endif */
+
+  /* #ifdef APP-HARMONY */
+  /* 鸿蒙 hover-class 与 class 样式共用内联 style：抬起后延迟还原 backgroundColor 会抹掉
+     点击切换的 --on 激活底色，按压反馈改用 opacity。 */
+  .note-fontbar__btn--active {
+    opacity: 0.6;
+  }
+  /* #endif */
 
   .note-fontbar__btn--on {
     background-color: rgba(51, 126, 255, 0.14);

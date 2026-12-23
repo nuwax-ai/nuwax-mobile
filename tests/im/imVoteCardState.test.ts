@@ -52,6 +52,24 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
+it("投票不存在时显示原因，重试期间共享加载状态并在成功后恢复", async () => {
+  mock.request.mockResolvedValueOnce({ ...ok, data: null });
+  const card = mount();
+  await tick();
+  expect(card.failed.value).toBe(true);
+  expect(card.failureMessage.value).toBe("Mobile.Message.voteMissing");
+  const finish = hold();
+  card.retry(); card.retry();
+  expect(card.loading.value).toBe(true);
+  expect(card.failed.value).toBe(false);
+  expect(mock.request).toHaveBeenCalledTimes(2);
+  finish(detail());
+  await tick();
+  expect(card.loading.value).toBe(false);
+  expect(card.failed.value).toBe(false);
+  expect(card.view.value.title).toBe("secret-title");
+});
+
 it("同一投票两处显示共享首查、提交后重查和推送，最后一处卸载才取消监听", async () => {
   vi.useFakeTimers({ toFake: ["Date"] });
   mock.request.mockResolvedValueOnce(detail()).mockImplementationOnce(async () => {

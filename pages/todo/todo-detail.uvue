@@ -47,18 +47,31 @@
             <view class="detail__faces">
               <view
                 v-for="(person, personIndex) in assigneePreview"
-                :key="personIndex"
+                :key="person.userId.length > 0 ? person.userId : personIndex"
                 class="detail__face"
                 :class="personIndex > 0 ? 'detail__face--overlap' : ''"
               >
-                <image
-                  v-if="person.avatar.length > 0"
+                <!-- 分享弹窗「转发给」同款：兜底垫底，真图叠在上面；鸿蒙等可展示地址再绑 image -->
+                <view
+                  v-if="showAssigneeAvatarFallback(person)"
                   class="detail__face-img"
-                  :src="person.avatar"
-                  mode="aspectFill"
-                />
-                <view v-else class="detail__face-img" :style="assigneeAvatarStyle(person.name)">
+                  :style="assigneeAvatarStyle(person.name)"
+                >
                   <text class="detail__face-text">{{ assigneeLetters(person.name) }}</text>
+                </view>
+                <view
+                  v-if="assigneeImgOn && assigneeAvatarSrc(person).length > 0 && assigneeAvatarFailed(person) != true"
+                  class="detail__face-img detail__face-img--clip"
+                >
+                  <image
+                    :key="person.userId + '|' + assigneeAvatarSrc(person)"
+                    class="detail__face-photo"
+                    :src="assigneeAvatarSrc(person)"
+                    mode="aspectFill"
+                    :fade-show="false"
+                    @load="onAssigneeAvatarLoad(person.userId)"
+                    @error="onAssigneeAvatarError(person.userId)"
+                  />
                 </view>
               </view>
             </view>
@@ -67,15 +80,29 @@
               <svg-icon name="icon-a-Chevronright" size="12" unit="px" color="#8f959e" />
             </view>
           </view>
-          <view v-for="(person, personIndex) in assigneeChips" :key="personIndex" class="detail__assignee detail__assignee--single" :class="canEditAssignees ? '' : 'detail__assignee--disabled'" @click="onAssigneeTap">
-            <image
-              v-if="person.avatar.length > 0"
-              class="detail__assignee-avatar"
-              :src="person.avatar"
-              mode="aspectFill"
-            />
-            <view v-else class="detail__assignee-avatar" :style="assigneeAvatarStyle(person.name)">
-              <text class="detail__assignee-letters">{{ assigneeLetters(person.name) }}</text>
+          <view v-for="(person, personIndex) in assigneeChips" :key="person.userId.length > 0 ? person.userId : personIndex" class="detail__assignee detail__assignee--single" :class="canEditAssignees ? '' : 'detail__assignee--disabled'" @click="onAssigneeTap">
+            <view class="detail__assignee-avatar-wrap">
+              <view
+                v-if="showAssigneeAvatarFallback(person)"
+                class="detail__assignee-avatar"
+                :style="assigneeAvatarStyle(person.name)"
+              >
+                <text class="detail__assignee-letters">{{ assigneeLetters(person.name) }}</text>
+              </view>
+              <view
+                v-if="assigneeImgOn && assigneeAvatarSrc(person).length > 0 && assigneeAvatarFailed(person) != true"
+                class="detail__assignee-avatar detail__assignee-avatar--clip"
+              >
+                <image
+                  :key="person.userId + '|' + assigneeAvatarSrc(person)"
+                  class="detail__assignee-photo"
+                  :src="assigneeAvatarSrc(person)"
+                  mode="aspectFill"
+                  :fade-show="false"
+                  @load="onAssigneeAvatarLoad(person.userId)"
+                  @error="onAssigneeAvatarError(person.userId)"
+                />
+              </view>
             </view>
             <text class="detail__assignee-name text-ellipsis">{{ person.name }}</text>
             <view class="detail__assignee-arrow">
@@ -474,8 +501,10 @@
   import { addPendingUploadKey, clearPendingUploadKeys, readPendingUploadKeys, removePendingUploadKey, writePendingUploadKeys } from "@/utils/todoPendingUploads.uts";
   // #ifdef APP
   import { downloadFileInApp } from "@/subpackages/utils/fileTree.uts";
-  import { isAuthProtectedFileUrl, resolveAuthProtectedFileFetchUrl } from "@/utils/authProtectedFileUrl.uts";
   // #endif
+  import { isAuthProtectedFileUrl, resolveAuthProtectedFileFetchUrl } from "@/utils/authProtectedFileUrl.uts";
+  import { isBundledStaticPath, resolveBundledStaticUrl } from "@/utils/remoteSvgImage";
+  import { imAvatarDisplayUrl, resolveImAvatarDisplay } from "@/utils/imAvatarDisplay";
   // #ifndef APP
   import { openRemoteFileUrl } from "@/utils/authProtectedFileUrl.uts";
   // #endif
@@ -741,8 +770,36 @@
     return isCreator.value && editStatus.value != `${CalendarEventStatusEnum.COMPLETED}`;
   });
   const editAssignees = ref<TodoAssignee[]>([]);
+  /** 责任人芯片头像展示尺寸（rpx）：单人 28px / 叠头像 20px，取 56 供换链。 */
+  const ASSIGNEE_AVATAR_SIZE = 56;
+  /** 原始地址 → 可展示地址（受保护 /api/f/、相对路径由统一头像缓存换链）。 */
+  const assigneeAvatarDisplays = new Map<string, string>();
+  /** 在途去重：同一原始地址只发起一次换链。 */
+  const assigneeAvatarPending = new Set<string>();
+  /** 换链完成计数：驱动模板重读展示地址。 */
+  const assigneeAvatarTick = ref<number>(0);
+  /** 真图加载失败的 userId：回落到名称首字。 */
+  const assigneeAvatarFailedIds = new Set<string>();
+  /** 真图已 @load 的 userId：非鸿蒙加载完成前继续露兜底。 */
+  const assigneeAvatarLoadedIds = new Set<string>();
+
+  /**
+   * 鸿蒙：<image> 节点在首帧/隐藏态创建时不会补绘（UniImageElement 建出来即 Hidden）。
+   * 参考分享弹窗「转发给」列表：等页面 onReady 后再放行真图；其余平台恒 true。
+   */
+  function assigneeImgInitiallyOn(): boolean {
+    // #ifdef APP-HARMONY
+    return false;
+    // #endif
+    // #ifndef APP-HARMONY
+    return true;
+    // #endif
+  }
+
+  const assigneeImgOn = ref<boolean>(assigneeImgInitiallyOn());
   /** 多人时收成一枚摘要芯片，只露出前四张头像（与新建待办一致）。 */
   const assigneePreview = computed((): TodoAssignee[] => {
+    assigneeAvatarTick.value;
     const current = editAssignees.value;
     const next: TodoAssignee[] = [];
     if (current.length <= 1) {
@@ -756,6 +813,7 @@
   });
   /** 只有一人时用单人芯片；多人时由摘要芯片展示。 */
   const assigneeChips = computed((): TodoAssignee[] => {
+    assigneeAvatarTick.value;
     if (editAssignees.value.length > 1) {
       const empty: TodoAssignee[] = [];
       return empty;
@@ -1320,6 +1378,153 @@
 
   function assigneeAvatarStyle(name: string): string {
     return "background-image: " + avatarGradient(name.length > 0 ? name : "#") + ";";
+  }
+
+  /** 首绑地址：与分享弹窗「转发给」同口径。鸿蒙受保护地址先空着，等换链后再绑真图。 */
+  function assigneeAvatarInitialDisplay(raw: string): string {
+    if (raw.length == 0) {
+      return "";
+    }
+    let display = imAvatarDisplayUrl(raw, ASSIGNEE_AVATAR_SIZE);
+    let directBind = raw.length > 0;
+    // #ifdef APP-HARMONY
+    // 与伙伴页一致：鸿蒙不把受保护地址直接绑给 image，等换成可展示地址后再显示。
+    if (isAuthProtectedFileUrl(raw)) {
+      directBind = false;
+    }
+    // #endif
+    if (directBind) {
+      display = isBundledStaticPath(raw) ? resolveBundledStaticUrl(raw) : resolveAuthProtectedFileFetchUrl(raw);
+    }
+    return display;
+  }
+
+  /** 责任人芯片当前可绑的展示地址。模板通过 assigneePreview / assigneeChips 订阅 tick。 */
+  function assigneeAvatarSrc(person: TodoAssignee): string {
+    assigneeAvatarTick.value;
+    const raw = person.avatar;
+    if (raw.length == 0) {
+      return "";
+    }
+    const hit = assigneeAvatarDisplays.get(raw);
+    if (hit != null && hit.length > 0) {
+      return hit;
+    }
+    return assigneeAvatarInitialDisplay(raw);
+  }
+
+  function assigneeAvatarFailed(person: TodoAssignee): boolean {
+    assigneeAvatarTick.value;
+    return assigneeAvatarFailedIds.has(person.userId);
+  }
+
+  function showAssigneeAvatarFallback(person: TodoAssignee): boolean {
+    const src = assigneeAvatarSrc(person);
+    if (assigneeAvatarFailed(person) || person.avatar.length == 0 || src.length == 0) {
+      return true;
+    }
+    // #ifdef APP-HARMONY
+    // 鸿蒙页面就绪后直接绑真图，仅无头像或加载失败时兜底。
+    return assigneeImgOn.value != true;
+    // #endif
+    // #ifndef APP-HARMONY
+    return assigneeAvatarLoadedIds.has(person.userId) != true;
+    // #endif
+  }
+
+  function bumpAssigneeAvatarTick(): void {
+    assigneeAvatarTick.value = assigneeAvatarTick.value + 1;
+  }
+
+  function writeAssigneeAvatarDisplay(raw: string, resolved: string): void {
+    if (raw.length == 0 || resolved.length == 0) {
+      return;
+    }
+    assigneeAvatarDisplays.set(raw, resolved);
+    const current = editAssignees.value;
+    for (let i = 0; i < current.length; i++) {
+      if (current[i].avatar == raw) {
+        assigneeAvatarFailedIds.delete(current[i].userId);
+        assigneeAvatarLoadedIds.delete(current[i].userId);
+      }
+    }
+    bumpAssigneeAvatarTick();
+  }
+
+  function markAssigneeAvatarFailedByRaw(raw: string): void {
+    const current = editAssignees.value;
+    for (let i = 0; i < current.length; i++) {
+      if (current[i].avatar == raw) {
+        assigneeAvatarFailedIds.add(current[i].userId);
+        assigneeAvatarLoadedIds.delete(current[i].userId);
+      }
+    }
+    bumpAssigneeAvatarTick();
+  }
+
+  function onAssigneeAvatarLoad(userId: string): void {
+    if (userId.length == 0) {
+      return;
+    }
+    assigneeAvatarFailedIds.delete(userId);
+    assigneeAvatarLoadedIds.add(userId);
+    bumpAssigneeAvatarTick();
+  }
+
+  function onAssigneeAvatarError(userId: string): void {
+    if (userId.length == 0) {
+      return;
+    }
+    assigneeAvatarFailedIds.add(userId);
+    assigneeAvatarLoadedIds.delete(userId);
+    bumpAssigneeAvatarTick();
+  }
+
+  function resetAssigneeAvatarFlags(): void {
+    assigneeAvatarFailedIds.clear();
+    assigneeAvatarLoadedIds.clear();
+  }
+
+  /**
+   * 受保护头像换成可展示地址后再绑定。换不出来就标记失败走兜底，不把原地址绑上去。
+   * 对齐分享弹窗 resolveRecentAvatars。
+   */
+  function resolveAssigneeAvatars(): void {
+    const list = editAssignees.value;
+    for (let i = 0; i < list.length; i++) {
+      const raw = list[i].avatar;
+      if (raw.length == 0 || assigneeAvatarDisplays.has(raw) || assigneeAvatarPending.has(raw)) {
+        continue;
+      }
+      const initial = assigneeAvatarInitialDisplay(raw);
+      if (initial.length > 0) {
+        assigneeAvatarDisplays.set(raw, initial);
+      }
+      assigneeAvatarPending.add(raw);
+      // #ifdef APP-HARMONY
+      // 使用统一头像缓存：再次进入时可同步取到已换好的展示地址，直接渲染真图。
+      resolveImAvatarDisplay(raw, ASSIGNEE_AVATAR_SIZE).then((resolved: string) => {
+        assigneeAvatarPending.delete(raw);
+        if (resolved.length == 0 || resolved == raw) {
+          if (assigneeAvatarInitialDisplay(raw).length == 0 && (assigneeAvatarDisplays.get(raw) == null || assigneeAvatarDisplays.get(raw) == "")) {
+            markAssigneeAvatarFailedByRaw(raw);
+          }
+          return;
+        }
+        writeAssigneeAvatarDisplay(raw, resolved);
+      });
+      // #endif
+      // #ifndef APP-HARMONY
+      resolveImAvatarDisplay(raw, ASSIGNEE_AVATAR_SIZE).then((resolved: string) => {
+        assigneeAvatarPending.delete(raw);
+        if (resolved.length == 0 || resolved == raw) {
+          return;
+        }
+        writeAssigneeAvatarDisplay(raw, resolved);
+      });
+      // #endif
+    }
+    bumpAssigneeAvatarTick();
   }
 
   /** 字符串数组是否已包含某值。 */
@@ -1966,6 +2171,7 @@
         assignees.push(item);
       }
       editAssignees.value = assignees;
+      resolveAssigneeAvatars();
     }
     if (filesChanged) {
       submitFiles.value = nextFiles;
@@ -2724,6 +2930,8 @@
       nextAssignees.push(item);
     }
     editAssignees.value = nextAssignees;
+    resetAssigneeAvatarFlags();
+    resolveAssigneeAvatars();
     originalAssigneeSignature = assigneeSignature();
     if (!hasMultipleEditAssignees()) {
       editCompleteMode.value = "single";
@@ -2934,6 +3142,8 @@
     }
     awaitingAssigneeReturn = false;
     editAssignees.value = getTodoAssignees();
+    resetAssigneeAvatarFlags();
+    resolveAssigneeAvatars();
     if (!hasMultipleEditAssignees()) {
       editCompleteMode.value = "single";
     }
@@ -3692,6 +3902,14 @@
   onShow(() => {
     safeBottomPx.value = getSafeAreaBottom();
     resumeAfterAssignees();
+  });
+
+  /** 页面首帧完成后再放行责任人真图（鸿蒙 image 闸门，见 assigneeImgInitiallyOn 注释）。 */
+  onReady(() => {
+    // #ifdef APP-HARMONY
+    assigneeImgOn.value = true;
+    bumpAssigneeAvatarTick();
+    // #endif
   });
 
   /** 卸载时作废进行中的群权限 / 资料补全请求。 */
@@ -4466,6 +4684,7 @@
     flex-direction: row;
     align-items: center;
     justify-content: center;
+    position: relative;
   }
 
   .detail__face--overlap {
@@ -4480,6 +4699,20 @@
     align-items: center;
     justify-content: center;
     overflow: hidden;
+    position: absolute;
+    top: 0;
+    left: 0;
+    z-index: 0;
+  }
+
+  .detail__face-img--clip {
+    z-index: 1;
+  }
+
+  .detail__face-photo {
+    width: 20px;
+    height: 20px;
+    border-radius: 10px;
   }
 
   .detail__face-text {
@@ -4493,6 +4726,15 @@
     color: #1f2329;
   }
 
+  .detail__assignee-avatar-wrap {
+    width: 28px;
+    height: 28px;
+    border-radius: 14px;
+    overflow: hidden;
+    flex-shrink: 0;
+    position: relative;
+  }
+
   .detail__assignee-avatar {
     width: 28px;
     height: 28px;
@@ -4501,7 +4743,20 @@
     align-items: center;
     justify-content: center;
     overflow: hidden;
-    flex-shrink: 0;
+    position: absolute;
+    top: 0;
+    left: 0;
+    z-index: 0;
+  }
+
+  .detail__assignee-avatar--clip {
+    z-index: 1;
+  }
+
+  .detail__assignee-photo {
+    width: 28px;
+    height: 28px;
+    border-radius: 14px;
   }
 
   .detail__assignee-letters {

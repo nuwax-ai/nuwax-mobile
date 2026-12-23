@@ -103,6 +103,7 @@ elif [[ -n "${NUWAX_IOS_QA_PROJECT:-}" || "${NUWAX_IOS_STANDALONE:-0}" == 1 ]]; 
 fi
 ipa_name="$package_prefix-$(date +%Y%m%d-%H%M%S).ipa"
 (cd "$stage_dir" && zip -qry "$ipa_name" Payload)
+python3 "$repo_root/scripts/verify-im-location-resources.py" "$stage_dir/$ipa_name"
 if [[ -n "${NUWAX_IOS_QA_PROJECT:-}" || "${NUWAX_IOS_STANDALONE:-0}" == 1 ]]; then
   python3 scripts/ios-broadcast/check_package.py --ipa "$stage_dir/$ipa_name"
 fi

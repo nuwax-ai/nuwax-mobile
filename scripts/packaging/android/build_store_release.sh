@@ -208,6 +208,9 @@ if contains_format aab; then
 fi
 
 echo "==== 4) 正式产物验收 ===="
+for artifact in "$APK_DEST" "$AAB_DEST"; do
+  [[ -z "$artifact" ]] || python3 "$ROOT_DIR/scripts/verify-im-location-resources.py" "$artifact"
+done
 if [[ -n "$APK_DEST" ]]; then
   AAPT="$(find "$ANDROID_HOME/build-tools" -type f -name aapt | sort | tail -1)"
   BUILD_TOOLS="$(dirname "$AAPT")"

@@ -115,6 +115,7 @@ if [[ -z "${APK:-}" || ! -f "$APK" ]]; then
   echo "✗ 未找到 ${BUILD_TYPE} apk" >&2
   exit 1
 fi
+python3 "$WT_ROOT/scripts/verify-im-location-resources.py" "$APK"
 
 STAMP="$(date +%Y%m%d-%H%M%S)"
 DEST="$OUT_DIR/${OUT_NAME}-$STAMP.apk"

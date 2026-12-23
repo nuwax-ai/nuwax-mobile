@@ -10,6 +10,40 @@ function deferred<T>() {
   return { promise, resolve };
 }
 
+it("日程详情为空时说明内容不存在，重试中显示加载并恢复正常内容", async () => {
+  const response = deferred<unknown>();
+  const detail = vi.fn().mockResolvedValueOnce({ code: "0000", data: null }).mockReturnValueOnce(response.promise);
+  const source = readFileSync("components/im-message-cards/chat-calendar-ref-card.uvue", "utf8").split('<script setup lang="uts">')[1].split("</script>")[0]
+    .replace(/^import[\s\S]*?from\s+["'][^"']+["'];\s*$/gm, "");
+  const code = transformSync(source, { loader: "ts" }).code;
+  const scope = {
+    computed: (fn: () => unknown) => ({ get value() { return fn(); } }), ref: (value: unknown) => ({ value }), onUnmounted: () => {},
+    defineProps: () => ({ dataId: "2", wireKind: "schedule", preview: null, canActivate: () => true }), defineEmits: () => () => {},
+    ImCalendarCardView, parseImCalendarCard, fetchImCalendarConflicts: async () => null,
+    ensureMyUserIdReady: async () => "1", resolveMyUserId: () => "1", getImSessionStamp: () => "s",
+    CalendarIdReq: class { id = ""; }, apiCalendarDetail: detail, validateImVoteId: () => true,
+    isApiSuccess: (r: { code: string }) => r.code === "0000", apiResData: (r: { data: unknown }) => r.data,
+    apiResMessage: (r: { message?: string }) => r.message ?? "",
+    eventBus: { on: () => {}, off: () => {} }, EVENT_TYPE: { ImCustomEvent: "custom" }, t: (key: string) => key,
+  };
+  const state = new Function(...Object.keys(scope), `${code}; return { load, retry, loading, failed, failureMessage, view };`)(...Object.values(scope));
+  await vi.waitFor(() => expect(state.failed.value).toBe(true));
+  expect(state.failureMessage.value).toBe("Mobile.Message.scheduleMissing");
+  state.retry(); state.retry();
+  expect(state.loading.value).toBe(true);
+  await vi.waitFor(() => expect(detail).toHaveBeenCalledTimes(2));
+  response.resolve({ code: "0000", data: { id: "2", category: "WORK", title: "评审" } });
+  await vi.waitFor(() => expect(state.loading.value).toBe(false));
+  expect(state.failed.value).toBe(false);
+  expect(state.view.value.title).toBe("评审");
+  detail.mockRejectedValueOnce(new Error("network"));
+  await state.load();
+  expect(state.failureMessage.value).toBe("Mobile.Message.cardLoadFailed");
+  detail.mockResolvedValueOnce({ code: "403", message: "无权查看日程" });
+  await state.load();
+  expect(state.failureMessage.value).toBe("无权查看日程");
+});
+
 it("旧忙闲响应及卸载后的响应不能覆盖更新后的卡片", async () => {
   const first = deferred<number | null>();
   const second = deferred<number | null>();

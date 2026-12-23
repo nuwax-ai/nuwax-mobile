@@ -1,5 +1,6 @@
 <template>
   <view class="container page-container">
+    <image class="login-background" src="/static/images/login-bg.png" mode="scaleToFill" />
     <safety-zone />
     <!-- #ifdef MP-WEIXIN -->
     <custom-nav-bar
@@ -10,26 +11,34 @@
     />
     <!-- #endif -->
     <view class="content-weixin">
-      <!-- #ifdef H5 || APP -->
-      <login-lang-switcher />
-      <!-- #endif -->
-      <view class="header-content">
-        <image
-          class="icon"
-          :src="logoVal"
-          mode="aspectFill"
-          :alt="t('Mobile.Common.appLogoAlt')"
-        />
-        <view class="title"> {{ titleVal }} </view>
+      <view class="login-top-bar" :style="topBarStyle">
+        <!-- #ifdef H5 || APP -->
+        <login-lang-switcher />
+        <!-- #endif -->
+        <view class="header-content">
+          <image
+            class="icon"
+            :src="logoVal"
+            mode="aspectFill"
+            :alt="t('Mobile.Common.appLogoAlt')"
+          />
+          <view class="title"> {{ titleVal }} </view>
+        </view>
+      </view>
+      <view class="login-hero">
+        <view class="hero-accent"><view class="accent-start" /><view class="accent-middle" /><view class="accent-end" /></view>
+        <text class="hero-title">{{ t("Mobile.Auth.redesignHeroTitle") }}</text>
+        <text class="hero-subtitle">{{ t("Mobile.Auth.redesignHeroSubtitle") }}</text>
       </view>
       <!-- #ifdef APP -->
       <view
         class="form-content"
-        style="background-color: transparent; width: 100%;"
+        style="width: 100%;"
       >
-        <view class="form-content-body" style="background-color: transparent; width: 100%;">
+        <view class="form-content-body" style="width: 100%;">
           <slot name="default"></slot>
         </view>
+        <view class="powered-footer"><text class="powered-footer-text">Powered by nuwax</text></view>
       </view>
       <!-- #endif -->
       <!-- #ifndef APP -->
@@ -37,15 +46,18 @@
         <view class="form-content-body">
           <slot name="default"></slot>
         </view>
+        <view class="powered-footer"><text class="powered-footer-text">Powered by nuwax</text></view>
       </view>
       <!-- #endif -->
     </view>
-    <view class="powered-footer"><text class="powered-footer-text">Powered by nuwax</text></view>
+    <!-- #ifdef APP -->
+    <view v-if="keyboardInset > 0" class="keyboard-spacer" :style="keyboardSpacerStyle" />
+    <!-- #endif -->
   </view>
 </template>
 
 <script setup lang="uts">
-  import { computed } from "vue";
+  import { computed, ref, watch, onMounted, onUnmounted } from "vue";
   import { useI18n, emptyI18nParams } from "@/utils/i18n";
   import LoginLangSwitcher from "../login-lang-switcher/login-lang-switcher.uvue";
   const { t: tFn } = useI18n();
@@ -59,6 +71,7 @@
     logo?: string;
     showNavBar?: boolean;
     showBack?: boolean;
+    inputActive?: boolean;
   }
 
   const props = defineProps<LoginLayoutProps>();
@@ -68,9 +81,92 @@
   const logoVal = computed((): string => props.logo != null && props.logo.length > 0 ? props.logo : "/static/logo.png");
   const showNavBarVal = computed((): boolean => props.showNavBar == true);
   const showBackVal = computed((): boolean => props.showBack == true);
+
+  const keyboardInset = ref<number>(0);
+  const keyboardHeight = ref<number>(0);
+  const topBarStyle = computed((): string => `transform: translateY(-${keyboardHeight.value}px);`);
+  // #ifdef APP
+  // adjustResize 在部分全面屏设备上只调整 insets、不收缩窗口；只补窗口未收缩的差额。
+  const keyboardSpacerStyle = computed((): string => `height: ${keyboardInset.value}px;`);
+  let baseWindowHeight = 0;
+  let keyboardListener = 0;
+
+  function applyKeyboardHeight(height: number): void {
+    keyboardHeight.value = Math.max(0, height);
+    const currentHeight = uni.getWindowInfo().windowHeight;
+    if (height <= 0) {
+      keyboardInset.value = 0;
+      if (currentHeight > 0) baseWindowHeight = currentHeight;
+      return;
+    }
+    const resized = baseWindowHeight > 0 && currentHeight > 0
+      ? Math.max(0, baseWindowHeight - currentHeight) : 0;
+    keyboardInset.value = Math.max(0, height - resized);
+  }
+
+  // #ifdef APP-ANDROID
+  // 某些基座在页面返回后不再发键盘事件，仅在用户聚焦输入时读取系统高度。
+  let keyboardPoll = 0;
+  function stopKeyboardPoll(): void {
+    if (keyboardPoll != 0) clearInterval(keyboardPoll);
+    keyboardPoll = 0;
+  }
+  function readAndroidKeyboardHeight(): number {
+    try {
+      const activity = UTSAndroid.getUniActivity();
+      if (activity == null) return 0;
+      const window = activity.getWindow();
+      if (window == null) return 0;
+      const decor = window.getDecorView();
+      if (decor == null) return 0;
+      const insets = decor.getRootWindowInsets();
+      if (insets == null) return 0;
+      const ime = insets.getInsets(8);
+      return ime != null && ime.bottom > 0 ? UTSAndroid.devicePX2px(ime.bottom) : 0;
+    } catch (_e) {
+      return 0;
+    }
+  }
+  function startKeyboardPoll(): void {
+    stopKeyboardPoll();
+    keyboardPoll = setInterval((): void => {
+      const height = readAndroidKeyboardHeight();
+      if (height != keyboardHeight.value) applyKeyboardHeight(height);
+      // 返回键可能只收起键盘而保留输入焦点；保持低频检查以覆盖再次点击。
+      if (height <= 0 && props.inputActive != true) stopKeyboardPoll();
+    }, 300);
+  }
+  watch((): boolean => props.inputActive == true, (active: boolean): void => {
+    if (active) startKeyboardPoll();
+    else if (keyboardHeight.value <= 0) stopKeyboardPoll();
+  });
+  // #endif
+
+  onMounted((): void => {
+    baseWindowHeight = uni.getWindowInfo().windowHeight;
+    keyboardListener = uni.onKeyboardHeightChange((res) => { applyKeyboardHeight(res.height); });
+  });
+  onUnmounted((): void => {
+    // #ifdef APP-ANDROID
+    stopKeyboardPoll();
+    // #endif
+    if (keyboardListener != 0) uni.offKeyboardHeightChange(keyboardListener);
+  });
+  // #endif
 </script>
 
 <style lang="scss" scoped>
+  .login-top-bar { position: absolute; top: 0; left: 0; right: 0; height: 76px; z-index: 2; }
+  .keyboard-spacer { flex-shrink: 0; width: 100%; }
+  .login-background { position: absolute; top: 0; left: 0; width: 100%; height: 100%; }
+  .login-hero { margin-top: auto; padding: 0 26px 30px; }
+  .hero-accent { width: 34px; height: 4px; border-radius: 2px; flex-direction: row; overflow: hidden; margin-bottom: 16px; }
+  .accent-start { width: 11px; height: 4px; background-color: #2fd093; }
+  .accent-middle { width: 12px; height: 4px; background-color: #1457F0; }
+  .accent-end { width: 11px; height: 4px; background-color: #ff5f6d; }
+  .hero-title { font-size: 28px; line-height: 38px; font-weight: 700; color: #15171f; }
+  .hero-subtitle { margin-top: 10px; font-size: 18px; line-height: 26px; color: #50586a; }
+
   .container {
     width: 100%;
     display: flex;
@@ -106,7 +202,7 @@
       /* #ifndef H5 */
       overflow: hidden;
       /* #endif */
-      padding: 0 24px;
+      padding: 0;
       /* 隐藏滚动条 */
       /* #ifndef APP */
       scrollbar-width: none; /* Firefox */
@@ -154,15 +250,14 @@
       .form-content {
         position: relative;
         flex-shrink: 0; /* 防止内容被压缩 */
-        margin-top: auto;
-        margin-bottom: auto;
+        margin-top: 0;
+        margin-bottom: 0;
         width: 100%;
-        padding: 20px 0 14px;
-        border-radius: 0;
+        padding: 26px 26px 0;
+        border-top-left-radius: 28px;
+        border-top-right-radius: 28px;
         overflow: hidden;
-        /* #ifndef APP */
-        background-color: transparent;
-        /* #endif */
+        background-color: #f7f8fb;
       }
 
       .form-content-body {
@@ -176,9 +271,10 @@
       flex-direction: row;
       justify-content: center;
       align-items: center;
+      margin-top: 14px;
 
       .powered-footer-text {
-        color: #888888;
+        color: #b0afb8;
         font-size: 11px;
         letter-spacing: 1px;
         margin-bottom: env(safe-area-inset-bottom);

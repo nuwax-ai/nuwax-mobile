@@ -15,9 +15,9 @@ function script(path: string, expose: string) {
     .replace(/^\s*import[\s\S]*?from\s+["'][^"']+["'];?\s*$/gm, '');
   return transformSync(source + '\n;({' + expose + '})', { loader: 'ts' }).code;
 }
-const content = script('login-content', 'loginPolicy,configLoading,configFailed,configCheckedAt,handleInlineCodeLogin,inlineCodeLoginLoading,fetchTenantConfig,applyTenantConfig,tenantConfigRevision,handleEnterpriseLogin,handleValidateDomain,handlePersonalLogin,domainInput,domainConfigured');
+const content = script('login-content', 'loginPolicy,configLoading,configFailed,configCheckedAt,handleInlineCodeLogin,inlineCodeLoginLoading,fetchTenantConfig,applyTenantConfig,tenantConfigRevision,handleEnterpriseLogin,handleDomainBack,handleValidateDomain,handlePersonalLogin,domainInput,domainConfigured,domainReady,domainValidating,currentFormType');
 const form = script('components/login-form/login-form',
-  'showConfigStatus,loginButtonDisabled,loginButtonRenderKey,handleLoginTypeChange,handleImageCaptchaChange,needImageCaptcha,codeCountdown,canSendCode,phoneNumber,account,password,submitCurrentLogin,handleGetCode,retryConfig,showAppCaptcha,handleAppCaptchaMessage,closeAppCaptcha,appCaptchaUrl');
+  'showConfigStatus,loginButtonDisabled,loginButtonRenderKey,handleLoginTypeChange,toggleLoginType,changeVerificationTarget,handleImageCaptchaChange,needImageCaptcha,codeCountdown,codeSent,agreeTerms,loginButtonReady,canSendCode,phoneNumber,verifyCode,account,password,submitCurrentLogin,handleGetCode,retryConfig,showAppCaptcha,handleAppCaptchaMessage,closeAppCaptcha,appCaptchaUrl');
 const ok = (data: object) => ({ code: '0000', data });
 const enabled = { openCaptcha: 1, captchaPrefix: 'a+b', captchaSceneId: 'scene', authType: 1 };
 const settle = () => new Promise<void>(resolve => setImmediate(resolve));
@@ -27,6 +27,7 @@ function mount() {
   const apiSendCode = vi.fn().mockResolvedValue({ code: '0001', message: 'rejected' });
   const apiLogin = vi.fn();
   const apiLoginCode = vi.fn();
+  const emitted: unknown[][] = [];
   const clearAccessToken = vi.fn();
   const saveAccessToken = vi.fn();
   const redirectTo = vi.fn();
@@ -77,9 +78,10 @@ function mount() {
       get configLoading() { return page.configLoading.value; },
       get configFailed() { return page.configFailed.value; },
     }),
-    defineEmits: () => (name: string) => { if (name === 'retry-config') page.fetchTenantConfig(); },
+    defineEmits: () => (name: string, ...args: unknown[]) => { emitted.push([name, ...args]); if (name === 'retry-config') page.fetchTenantConfig(); },
   });
   child.handleLoginTypeChange('phone', 1);
+  child.agreeTerms.value = true;
   child.phoneNumber.value = '13000000000';
   const round = () => new URL(child.appCaptchaUrl.value).searchParams.get('captchaRound');
   const post = (captchaVerifyParam: string, captchaRound = round()) => child.handleAppCaptchaMessage({
@@ -89,9 +91,111 @@ function mount() {
   const online = (isConnected: boolean) => network({ isConnected });
   const unmount = () => cleanup.forEach(fn => fn());
   return { start, page, child, post, round, flush, online, unmount, foreground, isAppInBackground, offNetworkStatusChange,
-    apiTenantConfig, apiTenantConfigWithUrl, apiSendCode, apiLogin, apiLoginCode, clearAccessToken, saveAccessToken, redirectTo, showToast,
+    apiTenantConfig, apiTenantConfigWithUrl, apiSendCode, apiLogin, apiLoginCode, clearAccessToken, saveAccessToken, redirectTo, showToast, emitted,
     getBaseUrl: () => baseUrl, setBaseUrl: (value: string) => { baseUrl = value; } };
 }
+
+describe('企业登录入口', () => {
+  it('填写域名后显示可用态，验证期间禁止返回和重复提交', async () => {
+    const f = mount();
+    f.child.agreeTerms.value = true;
+    f.page.handleEnterpriseLogin();
+    expect(f.page.domainReady.value).toBe(false);
+    f.page.domainInput.value = 'https://company.example';
+    expect(f.page.domainReady.value).toBe(true);
+    let finish!: (result: unknown) => void;
+    f.apiTenantConfigWithUrl.mockReturnValue(new Promise(resolve => { finish = resolve; }));
+    const pending = f.page.handleValidateDomain();
+    expect(f.page.domainReady.value).toBe(false);
+    f.page.handleDomainBack();
+    expect(f.page.currentFormType.value).toBe('domain');
+    await f.page.handleValidateDomain();
+    expect(f.apiTenantConfigWithUrl).toHaveBeenCalledTimes(1);
+    finish({ code: '500', message: 'failed' });
+    await pending;
+    expect(f.page.domainReady.value).toBe(true);
+    f.unmount();
+  });
+});
+
+describe('新版验证码登录', () => {
+  it('只有发码成功才进入验证码步骤，并用原号码和验证码提交', async () => {
+    const f = mount();
+    f.apiTenantConfig.mockResolvedValue(ok({ ...enabled, openCaptcha: 0 }));
+    f.start();
+    await settle();
+    f.apiSendCode.mockResolvedValueOnce({ code: '500', message: 'failed' });
+    f.child.submitCurrentLogin();
+    await settle();
+    expect(f.child.codeSent.value).toBe(false);
+    f.apiSendCode.mockResolvedValueOnce(ok({}));
+    f.child.submitCurrentLogin();
+    await settle();
+    expect(f.child.codeSent.value).toBe(true);
+    f.child.verifyCode.value = '123456';
+    f.child.submitCurrentLogin();
+    expect(f.emitted).toContainEqual(['code-login', '13000000000', '123456']);
+    f.unmount();
+  });
+
+  it('重发需要协议，切换登录方式或修改号码会清空验证码步骤', async () => {
+    const f = mount();
+    f.apiTenantConfig.mockResolvedValue(ok({ ...enabled, openCaptcha: 0 }));
+    f.start();
+    await settle();
+    f.child.agreeTerms.value = false;
+    f.child.handleGetCode();
+    expect(f.apiSendCode).not.toHaveBeenCalled();
+    f.child.agreeTerms.value = true;
+    f.apiSendCode.mockResolvedValue(ok({}));
+    f.child.submitCurrentLogin();
+    await settle();
+    f.child.verifyCode.value = '123456';
+    f.child.toggleLoginType();
+    expect(f.child.codeSent.value).toBe(false);
+    expect(f.child.verifyCode.value).toBe('');
+    f.child.toggleLoginType();
+    f.child.changeVerificationTarget();
+    expect(f.child.codeSent.value).toBe(false);
+    f.unmount();
+  });
+
+  it('按钮随输入切换状态，倒计时内可回到已发码步骤', async () => {
+    const f = mount();
+    f.apiTenantConfig.mockResolvedValue(ok({ ...enabled, openCaptcha: 0 }));
+    f.start();
+    await settle();
+    expect(f.child.loginButtonReady.value).toBe(true);
+    f.child.agreeTerms.value = false;
+    expect(f.child.loginButtonReady.value).toBe(true);
+    f.child.agreeTerms.value = true;
+    f.apiSendCode.mockResolvedValue(ok({}));
+    f.child.submitCurrentLogin();
+    await settle();
+    expect(f.child.loginButtonReady.value).toBe(false);
+    f.child.changeVerificationTarget();
+    expect(f.child.loginButtonReady.value).toBe(true);
+    f.child.submitCurrentLogin();
+    expect(f.child.codeSent.value).toBe(true);
+    expect(f.apiSendCode).toHaveBeenCalledTimes(1);
+    f.unmount();
+  });
+
+  it('发码期间号码变更时不把旧请求结果用于新号码', async () => {
+    const f = mount();
+    f.apiTenantConfig.mockResolvedValue(ok({ ...enabled, openCaptcha: 0 }));
+    f.start();
+    await settle();
+    let complete!: (value: unknown) => void;
+    f.apiSendCode.mockReturnValue(new Promise(resolve => { complete = resolve; }));
+    f.child.submitCurrentLogin();
+    f.child.phoneNumber.value = '13100000000';
+    complete(ok({}));
+    await settle();
+    expect(f.child.codeSent.value).toBe(false);
+    f.unmount();
+  });
+});
 
 describe('NW-049 App 首次发码', () => {
   it('断网启动且一直没有联网回调，延迟恢复后保留输入，用户点击才出现滑块', async () => {

@@ -46,7 +46,7 @@
         :style="pagerSwiperStyle"
         :current="swiperCurrent"
         :circular="false"
-        :duration="220"
+        :duration="swiperDuration"
         @change="handleSwiperChange"
       >
         <swiper-item v-for="(tab, index) in tabItems" :key="index" class="memory-contact__pager-swiper-item">
@@ -175,6 +175,7 @@
   const activeIndex = ref<number>(0);
   /** swiper 实际绑定的页码。鸿蒙在高度变化后可能丢掉 current，需要单独回写。 */
   const swiperCurrent = ref<number>(0);
+  const swiperDuration = ref<number>(220);
   const categoryTotals = ref<string[]>(["0", "0", "0", "0", "0"]);
   const refreshToken = ref<number>(0);
   const deletingContact = ref<boolean>(false);
@@ -304,9 +305,9 @@
   /** 鸿蒙高度或布局变化后，把 swiper 重新对齐到当前 Tab，避免列表停在旧页。 */
   function resyncHarmonySwiperCurrent(): void {
     // #ifdef APP-HARMONY
-    const idx = activeIndex.value;
     nextTick((): void => {
-      swiperCurrent.value = idx;
+      // 必须读最新 Tab，快速连点时不能把上一拍捕获的旧下标写回去
+      swiperCurrent.value = activeIndex.value;
     });
     // #endif
   }
@@ -409,11 +410,22 @@
     // #endif
   }
 
+  let pagerMeasureTimer: number = 0;
+
+  function clearPagerMeasureTimer(): void {
+    if (pagerMeasureTimer != 0) {
+      clearTimeout(pagerMeasureTimer);
+      pagerMeasureTimer = 0;
+    }
+  }
+
   function scheduleMeasurePagerHeight(delayMs: number = 120): void {
     // #ifdef APP-HARMONY
-    setTimeout((): void => {
+    clearPagerMeasureTimer();
+    pagerMeasureTimer = setTimeout((): void => {
+      pagerMeasureTimer = 0;
       measurePagerHeight(0);
-    }, delayMs);
+    }, delayMs) as number;
     // #endif
   }
 
@@ -523,18 +535,43 @@
     }
   }
 
-  /** 点击 Tab 后短时间内忽略 swiper 回写的旧页码，避免鸿蒙把列表打回上一页。 */
-  let tabClickLockUntil: number = 0;
+  /** 点击 Tab 后等待 swiper 落到目标页；快速连点时只认最后一次点击。 */
+  let pendingClickIndex: number = -1;
+  let pendingClickTimer: number = 0;
 
-  function lockTabClickSync(): void {
-    tabClickLockUntil = Date.now() + 480;
+  function clearPendingClickTimer(): void {
+    if (pendingClickTimer != 0) {
+      clearTimeout(pendingClickTimer);
+      pendingClickTimer = 0;
+    }
+  }
+
+  function restoreSwiperDuration(): void {
+    swiperDuration.value = 220;
+  }
+
+  function armPendingTabClick(index: number): void {
+    pendingClickIndex = index;
+    clearPendingClickTimer();
+    pendingClickTimer = setTimeout((): void => {
+      pendingClickTimer = 0;
+      pendingClickIndex = -1;
+      restoreSwiperDuration();
+      if (swiperCurrent.value != activeIndex.value) {
+        resyncHarmonySwiperCurrent();
+      }
+    }, 520) as number;
   }
 
   function selectTab(index: number): void {
     if (activeIndex.value == index) {
       return;
     }
-    lockTabClickSync();
+    // #ifdef APP-HARMONY
+    // 连点时关掉过渡，避免上一次动画的 change 把列表带回旧页
+    swiperDuration.value = 0;
+    // #endif
+    armPendingTabClick(index);
     activeIndex.value = index;
     swiperCurrent.value = index;
     scrollTabIntoView(index);
@@ -555,7 +592,7 @@
   /** 原生 swiper 切换后同步选中 Tab；滑动当拍屏蔽列表行点击，避免松手误触编辑弹窗。 */
   function handleSwiperChange(e: UniSwiperChangeEvent): void {
     const nextIndex = e.detail.current;
-    if (Date.now() < tabClickLockUntil) {
+    if (pendingClickIndex >= 0) {
       if (nextIndex != activeIndex.value) {
         resyncHarmonySwiperCurrent();
       } else {
@@ -744,6 +781,9 @@
   });
 
   onUnmounted((): void => {
+    clearPendingClickTimer();
+    clearPagerMeasureTimer();
+    pendingClickIndex = -1;
     clearPendingDeleteBackTimer();
     pendingDeleteBack = false;
   });

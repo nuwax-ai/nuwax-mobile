@@ -69,6 +69,7 @@
 - 网络请求统一走 `servers/` 目录的 UTS 模块，不要在页面里直接写 `uni.request`
 - `unpackage/` 下仅 `unpackage/dist/build/web/` 被允许提交（用于 H5 部署），其余产物不进版本库
 - 样式变量统一放在 [uni.scss](uni.scss)
+- 统一主色（品牌蓝）为 `#1457F0`（SCSS：`$nuwax-selection-color`，UTS：`NUWAX_SELECTION_COLOR`，见 [constants/ui-colors.uts](constants/ui-colors.uts)）。后续需求中凡提到「蓝色」「淡蓝色」或「项目中统一的蓝色」，一律使用该色值，不要另起新的蓝色；淡色需求用该色的透明/浅色衍生值，不更换色相。
 - 业务接入本地诊断日志、性能采集和导出验收，先看 [docs/engineering/local-diagnostics.md](docs/engineering/local-diagnostics.md)，复用统一接口并遵守其中的隐私与平台边界。
 
 ## 鸿蒙聊天输入框

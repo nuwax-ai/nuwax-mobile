@@ -66,6 +66,8 @@ import {
   noteListKindOf,
   splitFavoriteNote,
   splitFavoriteNoteEditor,
+  isFavoriteNoteDocumentDelta,
+  replaceFavoriteNoteEditorSection,
   favoriteNoteSummaryAttachments,
   toggleNoteListPrefix,
 } from "@/utils/favoriteNote.uts";
@@ -639,15 +641,31 @@ describe("收藏列表", () => {
     expect(blocks[3].text).toContain("![示例](/api/f/demo)");
   });
 
-  it("编辑笔记只替换附件两侧的文字，保留原始附件引用", () => {
-    const source = "前文\n![image](/api/f/photo)\n[录音.mp3](/api/f/voice)\n后文";
-    const blocks = splitFavoriteNoteEditor(source);
-    expect(blocks.map((block) => block.kind)).toEqual(["text", "image", "audio", "text"]);
-    expect(blocks.map((block) => block.text)).toEqual([
-      "前文", "![image](/api/f/photo)", "[录音.mp3](/api/f/voice)", "后文",
-    ]);
-    expect(source.slice(0, blocks[3].start) + "更新" + source.slice(blocks[3].end))
-      .toBe("前文\n![image](/api/f/photo)\n[录音.mp3](/api/f/voice)\n更新");
+  it("连续在附件前后插入和删除中文，保留原始附件引用及空段", () => {
+    const photo = "![image](/api/f/photo)";
+    const audio = "[录音.mp3](/api/f/voice)";
+    let note = "前文\n" + photo + "\n" + audio + "\n后文";
+    const writeSection = (index: number, value: string) => {
+      const section = splitFavoriteNoteEditor(note)[index];
+      expect(section.kind).toBe("text");
+      note = replaceFavoriteNoteEditorSection(note, section.start, section.end, value);
+    };
+    expect(splitFavoriteNoteEditor(note).map((block) => block.kind))
+      .toEqual(["text", "image", "text", "audio", "text"]);
+    writeSection(2, "图片说明");
+    writeSection(2, "图片说明\n补充内容");
+    writeSection(0, "前");
+    writeSection(0, "");
+    writeSection(0, "重新输入");
+    writeSection(4, "更新");
+    expect(note).toBe(["重新输入", photo, "图片说明", "补充内容", audio, "更新"].join("\n"));
+  });
+
+  it("中文换行的文档快照保留正文，编辑增量不作为文档使用", () => {
+    const delta = { ops: [{ insert: "第一行\n第二行\n" }] };
+    expect(isFavoriteNoteDocumentDelta(delta)).toBe(true);
+    expect(noteDeltaToMarkdown(delta).markdown).toBe("第一行\n第二行");
+    expect(isFavoriteNoteDocumentDelta({ ops: [{ retain: 4 }, { insert: "第二行\n" }] })).toBe(false);
   });
 
   it("详情中的同一行附件可渲染，摘要仅补充正文缺失的预览", () => {
@@ -656,7 +674,8 @@ describe("收藏列表", () => {
     expect(blocks.filter((block) => block.kind != "text").map((block) => [block.kind, block.url])).toEqual([
       ["image", "/api/f/s3/photo.jpg"], ["audio", "/api/f/voice"], ["video", "/api/f/clip"], ["file", "/api/f/report"],
     ]);
-    expect(blocks[1].text).toBe(" **对的对的** ");
+    expect(blocks.filter((block) => block.kind == "text" && block.text.trim().length > 0).map((block) => block.text))
+      .toEqual([" **对的对的** "]);
     expect(blocks.map((block) => block.text).join("")).toBe(summary);
     const body = "完整正文\n![image](/api/f/s3/photo.jpg)";
     expect(splitFavoriteNote(favoriteNoteSummaryAttachments(summary, body)).map((block) => block.kind)).toEqual(["audio", "video", "file"]);

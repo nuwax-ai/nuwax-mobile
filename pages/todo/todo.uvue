@@ -272,6 +272,7 @@
       ref="addMenuRef"
       :quick-hint="quickCreateHint"
       :custom-hint="customCreateHint"
+      :show-quick="showQuickCreate"
       @select="selectCreateMode"
     />
     <!-- 新建待办 -->
@@ -287,12 +288,14 @@
   import { computed, getCurrentInstance, nextTick, onMounted, ref, watch, type ComponentPublicInstance } from "vue";
   import { onLoad, onShow, onUnload } from "@dcloudio/uni-app";
   import { emptyI18nParams, t as translateFn, toI18nParams } from "@/utils/i18n";
+  import { objectI18nParams } from "@/utils/i18nParams";
   import { SUCCESS_CODE } from "@/constants/codes.constants";
   import { apiErrorMessage, apiResCode, apiResData, apiResMessage } from "@/utils/apiResponse";
   import { apiCalendarListByGroup, apiCalendarListMyCreated, apiCalendarListMyParticipated, apiCalendarParticipantSubmit, apiCalendarSubmit } from "@/servers/calendar/calendar.uts";
   import { apiImCreateAgentConversation } from "@/servers/im.uts";
-  import { resolveDefaultIMAgentId, resolveDefaultIMAgentName } from "@/utils/tenantAgentConfig";
-  import { armGroupTodoCompose } from "@/utils/chatTodoCompose";
+  import { ensureCloudAssistantCache, readCloudAssistantInfo } from "@/utils/im/cloudAssistant";
+  import { setChatDraft } from "@/utils/im/chatDrafts";
+  import { ChatStagedMedia as StagedImage } from "@/utils/im/chatStagedMedia";
   import { CalendarEventPageQueryReq, CalendarEventQueryReq, CalendarSubmitReq } from "@/types/interfaces/calendar";
   import { CalendarCategoryEnum, CalendarEventStatusEnum } from "@/types/enums/calendar";
   import { calendarTimeToLocalHm, calendarTimeToLocalYmd } from "@/utils/calendarTime";
@@ -355,12 +358,26 @@
   const createdRefreshing = ref<boolean>(false);
   const openRefreshing = ref<boolean>(false);
   const doneRefreshing = ref<boolean>(false);
+  const showQuickCreate = ref<boolean>(readCloudAssistantInfo() != null);
+  const cloudAssistantName = ref<string>("");
   const quickCreateHint = computed((): string => {
-    if (groupMode.value) {
-      return t("Mobile.Discover.todoQuickCreateGroupHint");
-    }
-    return t("Mobile.Discover.todoQuickCreateHint");
+    const name = cloudAssistantName.value.trim();
+    const assistant = name.length > 0 ? name : t("Mobile.Message.tagCloudAssistant");
+    return translateFn("Mobile.ImCreate.todoQuickHintGroup", objectI18nParams({ assistant: assistant }), "");
   });
+
+  function refreshCloudAssistantState(): void {
+    const assistant = readCloudAssistantInfo();
+    showQuickCreate.value = assistant != null;
+    cloudAssistantName.value = assistant != null ? assistant.name : "";
+  }
+
+  async function syncCloudAssistantQuickCreate(): Promise<void> {
+    refreshCloudAssistantState();
+    await ensureCloudAssistantCache();
+    refreshCloudAssistantState();
+  }
+
   const customCreateHint = computed((): string => {
     if (groupMode.value) {
       return t("Mobile.Discover.todoCustomCreateGroupHint");
@@ -1471,6 +1488,7 @@
     }
     groupConvId = incoming;
     groupMode.value = groupConvId.length > 0;
+    void syncCloudAssistantQuickCreate();
   });
 
   onMounted((): void => {
@@ -1506,6 +1524,7 @@
   }
 
   onShow(() => {
+    refreshCloudAssistantState();
     const proxy = createSheetRef.value as ComponentPublicInstance | null;
     if (proxy != null) {
       proxy.$callMethod("resumeAfterAssignees");
@@ -1640,6 +1659,7 @@
   }
 
   function onAdd(): void {
+    refreshCloudAssistantState();
     const popup = addMenuRef.value as ComponentPublicInstance | null;
     if (popup != null) popup.$callMethod("open");
   }
@@ -1656,86 +1676,52 @@
     return text;
   }
 
-  function groupChatUrl(convId: string): string {
-    return "/pages/message/chat?convId=" + convId + "&convType=2";
-  }
-
-  /**
-   * 群待办的快速创建回到当前群输入框。
-   * 加号弹层用 page-container，没关完时 navigateBack 会被它的 onBackPress 吃掉。
-   * 先等弹层关掉再返回；返回仍失败就重新打开这个群的聊天页。
-   */
-  function openGroupComposer(convId: string): void {
-    armGroupTodoCompose(convId);
-    const pages = getCurrentPages();
-    let fromChat = false;
-    if (pages.length > 1) {
-      const prev = pages[pages.length - 2];
-      const route = prev.route != null ? `${prev.route}` : "";
-      fromChat = route == "pages/message/chat";
-    }
-    if (!fromChat) {
-      uni.navigateTo({ url: groupChatUrl(convId) });
-      return;
-    }
-    setTimeout(() => {
-      uni.navigateBack({
-        delta: 1,
-        success: () => {},
-        fail: () => {
-          uni.navigateTo({ url: groupChatUrl(convId) });
-        },
-      });
-    }, 320);
-  }
-
-  /** 快速创建：个人待办打开女娲会话；群待办留在当前群里 @女娲。 */
+  /** 快速创建：打开云助理单聊页并预填待办指令草稿（与 IM 消息页加号入口一致）。 */
   async function quickCreate(): Promise<void> {
     if (quickCreating) {
       return;
     }
     quickCreating = true;
-    if (groupMode.value) {
-      const convId = resolveGroupConvId();
-      if (convId.length == 0) {
-        uni.showToast({ title: t("Mobile.Message.openChatFailed"), icon: "none" });
-        quickCreating = false;
-        return;
-      }
-      openGroupComposer(convId);
-      quickCreating = false;
-      return;
-    }
     try {
-      const agentId = await resolveDefaultIMAgentId();
-      if (agentId <= 0) {
-        uni.showToast({ title: t("Mobile.Message.openChatFailed"), icon: "none" });
-        quickCreating = false;
+      const assistant = readCloudAssistantInfo();
+      if (assistant == null || assistant.id <= 0) {
         return;
       }
-      const res = await apiImCreateAgentConversation(`${agentId}`, "", true);
+      const res = await apiImCreateAgentConversation(`${assistant.id}`, "", true);
       const dataRaw = apiResCode(res) == SUCCESS_CODE ? apiResData<any>(res) : null;
       const data = dataRaw != null ? (dataRaw as UTSJSONObject) : null;
       const convId = data != null ? fieldText(data, "convId") : "";
       if (data == null || convId.length == 0) {
         uni.showToast({ title: t("Mobile.Message.openChatFailed"), icon: "none" });
-        quickCreating = false;
         return;
       }
-      let name = fieldText(data, "peerName");
-      if (name.length == 0) {
-        name = await resolveDefaultIMAgentName(agentId);
+      const responseName = fieldText(data, "peerName");
+      const displayName = responseName.length > 0
+        ? responseName
+        : (assistant.name.length > 0 ? assistant.name : t("Mobile.Message.tagCloudAssistant"));
+      const peerId = fieldText(data, "peerUserId");
+      const draftText = t("Mobile.Discover.todoQuickComposeLead");
+      try {
+        setChatDraft(convId, draftText, [], [] as StagedImage[], "todo");
+      } catch (_draftError) {
+        // 草稿写入失败不阻断进入云助理会话。
       }
-      if (name.length == 0) {
-        name = t("Mobile.Share.appName");
-      }
-      const convType = fieldText(data, "convType");
-      const url = "/pages/message/chat?convId=" + encodeURIComponent(convId) + "&convType=" + (convType.length > 0 ? convType : "1") + "&name=" + encodeURIComponent(name);
-      uni.navigateTo({ url: url });
+      const url = "/pages/message/chat?convId=" + encodeURIComponent(convId)
+        + "&convType=1&name=" + encodeURIComponent(displayName)
+        + "&peerSubject=2&peerTag=CloudAssistant"
+        + "&agentId=" + assistant.id
+        + (peerId.length > 0 ? "&peerId=" + encodeURIComponent(peerId) : "");
+      uni.navigateTo({
+        url: url,
+        fail: (): void => {
+          uni.showToast({ title: t("Mobile.Message.openChatFailed"), icon: "none" });
+        },
+      });
     } catch (_error) {
       uni.showToast({ title: t("Mobile.Message.openChatFailed"), icon: "none" });
+    } finally {
+      quickCreating = false;
     }
-    quickCreating = false;
   }
 
   function selectCreateMode(mode: string): void {

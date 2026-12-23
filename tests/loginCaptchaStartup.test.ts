@@ -17,7 +17,7 @@ function script(path: string, expose: string) {
 }
 const content = script('login-content', 'loginPolicy,configLoading,configFailed,configCheckedAt,handleInlineCodeLogin,inlineCodeLoginLoading,fetchTenantConfig,applyTenantConfig,tenantConfigRevision,handleEnterpriseLogin,handleValidateDomain,handlePersonalLogin,domainInput,domainConfigured');
 const form = script('components/login-form/login-form',
-  'showConfigStatus,loginButtonDisabled,loginButtonRenderKey,handleLoginTypeChange,toggleLoginType,changeVerificationTarget,handleImageCaptchaChange,needImageCaptcha,codeCountdown,codeSent,agreeTerms,canSendCode,phoneNumber,verifyCode,account,password,submitCurrentLogin,handleGetCode,retryConfig,showAppCaptcha,handleAppCaptchaMessage,closeAppCaptcha,appCaptchaUrl');
+  'showConfigStatus,loginButtonDisabled,loginButtonRenderKey,handleLoginTypeChange,toggleLoginType,changeVerificationTarget,handleImageCaptchaChange,needImageCaptcha,codeCountdown,codeSent,agreeTerms,loginButtonReady,canSendCode,phoneNumber,verifyCode,account,password,submitCurrentLogin,handleGetCode,retryConfig,showAppCaptcha,handleAppCaptchaMessage,closeAppCaptcha,appCaptchaUrl');
 const ok = (data: object) => ({ code: '0000', data });
 const enabled = { openCaptcha: 1, captchaPrefix: 'a+b', captchaSceneId: 'scene', authType: 1 };
 const settle = () => new Promise<void>(resolve => setImmediate(resolve));
@@ -134,6 +134,27 @@ describe('新版验证码登录', () => {
     f.child.toggleLoginType();
     f.child.changeVerificationTarget();
     expect(f.child.codeSent.value).toBe(false);
+    f.unmount();
+  });
+
+  it('按钮随输入和协议切换状态，倒计时内可回到已发码步骤', async () => {
+    const f = mount();
+    f.apiTenantConfig.mockResolvedValue(ok({ ...enabled, openCaptcha: 0 }));
+    f.start();
+    await settle();
+    expect(f.child.loginButtonReady.value).toBe(true);
+    f.child.agreeTerms.value = false;
+    expect(f.child.loginButtonReady.value).toBe(false);
+    f.child.agreeTerms.value = true;
+    f.apiSendCode.mockResolvedValue(ok({}));
+    f.child.submitCurrentLogin();
+    await settle();
+    expect(f.child.loginButtonReady.value).toBe(false);
+    f.child.changeVerificationTarget();
+    expect(f.child.loginButtonReady.value).toBe(true);
+    f.child.submitCurrentLogin();
+    expect(f.child.codeSent.value).toBe(true);
+    expect(f.apiSendCode).toHaveBeenCalledTimes(1);
     f.unmount();
   });
 

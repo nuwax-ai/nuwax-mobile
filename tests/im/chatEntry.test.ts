@@ -483,7 +483,7 @@ it("allows retrying failed older history pages without resetting the chat", asyn
 
   await timeline.handleLoadOlder();
   await timeline.handleLoadOlder();
-  expect(apiImMessages.mock.calls).toEqual([["a", 10, 40], ["a", 10, 40]]);
+  expect(apiImMessages.mock.calls).toEqual([["a", 10, 80], ["a", 10, 80]]);
   expect(timeline.loadFailed.value).toBe(false);
   expect(timeline.messages.value).toEqual([oldest]);
 

@@ -79,10 +79,10 @@ export class ChatTimeline {
     this.historyGaps = new ChatHistoryGaps(this, view.session, this.MSG_PAGE_SIZE);
   }
 
-  /** 历史消息单页条数（服务端上限 200，见 im-openapi LimitQueryDefault20）。
-   *  一次多拉减少翻页次数（微信式「多拉+提前」：配合滚动停止后的相邻页/图片预取，
-   *  触顶前数据多已在本地；虚拟窗口渲染不受页大小影响）。 */
+  /** 首屏和历史行缓存的页大小；向上预取单独加大，避免拖慢首屏。 */
   private readonly MSG_PAGE_SIZE = 40;
+  /** 普通上翻每页 80 条，接口上限 200；按需预取一页而非一次挂载全部。 */
+  private readonly OLDER_PAGE_SIZE = 80;
 
   readonly historyDiagnostics = createListDiagnosticPerformance("/pages/message/chat",
     (preparedAt: number, completedAt: number, foregroundRevision: number, listInstance: string, stage: string): void => {
@@ -1349,6 +1349,63 @@ export class ChatTimeline {
 
   private loadOlderHook: (() => void) | null = null;
 
+  // 只预取一页数据，不提前改变列表；触顶后才按当前视口安装锚点并合并。
+  private olderPrefetch: Promise<RequestResponse<any> | null> | null = null;
+  private olderPrefetchConvId = "";
+  private olderPrefetchBefore = 0;
+  private olderPrefetchGeneration = 0;
+  private olderPrefetchDeleteVersion = 0;
+
+  private prefetchOlderHistory(): void {
+    if (!this.view.session.isChatActive() || !this.listSettled.value || this.loading.value ||
+        this.loadingOlder.value || this.loadFailed.value || !this.hasMore.value || this.jumpLocating ||
+        this.unreadLocating || this.pendingJumpId.length > 0) return;
+    const convId = this.view.session.convId.value;
+    const before = this.historyGaps.oldestSeq();
+    if (convId.length == 0 || before <= 0) return;
+    const generation = this.historyGaps.generation;
+    const deleteVersion = chatDeleteVersion(convId);
+    if (this.olderPrefetch != null && this.olderPrefetchConvId == convId &&
+        this.olderPrefetchBefore == before && this.olderPrefetchGeneration == generation &&
+        this.olderPrefetchDeleteVersion == deleteVersion) return;
+    this.olderPrefetchConvId = convId;
+    this.olderPrefetchBefore = before;
+    this.olderPrefetchGeneration = generation;
+    this.olderPrefetchDeleteVersion = deleteVersion;
+    this.olderPrefetch = apiImMessages(convId, before, this.OLDER_PAGE_SIZE).then((response): RequestResponse<any> | null => {
+      return apiResCode(response) == SUCCESS_CODE ? response : null;
+    }).catch((_error): RequestResponse<any> | null => null);
+  }
+
+  private takeOlderPrefetch(convId: string, before: number): Promise<RequestResponse<any> | null> | null {
+    if (this.olderPrefetch == null || this.olderPrefetchConvId != convId || this.olderPrefetchBefore != before ||
+        this.olderPrefetchGeneration != this.historyGaps.generation ||
+        this.olderPrefetchDeleteVersion != chatDeleteVersion(convId)) return null;
+    const pending = this.olderPrefetch;
+    this.olderPrefetch = null;
+    return pending;
+  }
+
+  // 前插请求只能使用发起时的可见视口；隐藏会解除原生锚点守卫。
+  private historyVisibilityRevision = 0;
+  private interruptedOlderPending = false;
+
+  suspendHistoryForHide(): void {
+    this.historyVisibilityRevision++;
+    if (this.loadingOlder.value && !this.jumpLocating && !this.unreadLocating) {
+      this.interruptedOlderPending = true;
+    }
+  }
+
+  resumeInterruptedHistory(): void {
+    if (!this.interruptedOlderPending || !this.view.session.isChatActive() || this.loadingOlder.value) return;
+    this.interruptedOlderPending = false;
+    // 用户已离开顶部或正在定位时，不用旧操作抢占当前阅读位置。
+    if (!this.listSettled.value || this.jumpLocating || this.unreadLocating || this.pendingJumpId.length > 0 || this.chatScrolling.value ||
+        this.chatLastScrollTop > this.chatRowsOrigin + 50) return;
+    this.handleLoadOlder();
+  }
+
   /** Keep one timer during a burst and check the last scroll time when it fires. */
   private waitForChatScrollSettle(delay: number): void {
     this.chatScrollIdleTimer = setTimeout((): void => {
@@ -1421,6 +1478,8 @@ export class ChatTimeline {
     towardTop = e.detail.deltaY < 0 || (e.detail.deltaY == 0 && this.chatLastScrollTop < previousTop);
     if (towardTop && this.chatLastScrollAt < this.historyGestureUntil) {
       this.historyGestureUntil = this.chatLastScrollAt + this.HISTORY_GESTURE_MS;
+      // 上翻开始即取一页，给慢网络更多时间；滑动途中不改变行或滚动位置。
+      if (this.chatLastScrollTop > this.chatRowsOrigin + 50) this.prefetchOlderHistory();
     }
     // #endif
     if (this.listSettled.value && !this.historyLock.value && this.chatLastScrollTop <= this.chatRowsOrigin + 50 && towardTop) {
@@ -1618,6 +1677,7 @@ export class ChatTimeline {
     const pageStartedAt = beforeSeq > 0 && canRecordLocalDiagnosticLogs() ? Date.now() : 0;
     const convId = this.view.session.convId.value;
     const generation = this.historyGaps.generation;
+    const visibilityRevision = this.historyVisibilityRevision;
     const snapshot: ImMsgRow[] = silent ? this.messages.value.slice() : [];
     let retries = 0;
     let cursor = beforeSeq;
@@ -1627,8 +1687,11 @@ export class ChatTimeline {
       // An empty visible page can still have a strictly older continuation.
       while (true) {
         const deleteVersion = chatDeleteVersion(convId);
-        res = await apiImMessages(convId, cursor, this.MSG_PAGE_SIZE);
+        const prefetched = beforeSeq > 0 && cursor == beforeSeq ? this.takeOlderPrefetch(convId, cursor) : null;
+        const prepared = prefetched != null ? await prefetched : null;
+        res = prepared != null ? prepared : await apiImMessages(convId, cursor, beforeSeq > 0 ? this.OLDER_PAGE_SIZE : this.MSG_PAGE_SIZE);
         if (generation != this.historyGaps.generation || !this.view.session.isChatCurrent() || this.view.session.convId.value != convId) return;
+        if (preserveAnchor.length > 0 && visibilityRevision != this.historyVisibilityRevision) return;
         if (deleteVersion != chatDeleteVersion(convId)) {
           retries++;
           if (retries > 2) throw new Error(t("Mobile.Message.loadFailed"));
@@ -1731,6 +1794,7 @@ export class ChatTimeline {
       // #ifdef APP-IOS
       if (anchorId.length > 0 && this.cancelPrependAnchor == null) this.releaseHistoryLock("no-anchor");
       // #endif
+      this.resumeInterruptedHistory();
     }
   }
 

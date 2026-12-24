@@ -899,8 +899,8 @@ it("restores a cached width variant without creating a thumbnail", () => {
   const ref = <T>(value: T) => ({ value });
   const original = "/api/f/s3/b/photo.jpg";
   const source = "unifile://usr/nuwax-media/photo.jpg";
-  const peekLocalChatImage = (url: string, conversation: string) =>
-    url === original + "?w=448" && conversation === "conv" ? source : "";
+  const peekLocalChatImage = vi.fn((url: string, conversation: string) =>
+    url === original + "?w=448" && conversation === "conv" ? source : "");
   const Media = loadUtsClass("pages/message/components/chat-view-runtime/chat-media.uts", "ChatMedia", {
     ref, imageWidthVariant, IMAGE_AVATAR_WIDTH, IMAGE_CHAT_WIDTH, ChatAudioPlayback: class {}, chatVideoFullscreen: ref(false),
     createImWorkSampler: () => () => {}, ChatThumbnailCache, peekLocalChatImage,
@@ -912,6 +912,11 @@ it("restores a cached width variant without creating a thumbnail", () => {
   media.restoreCachedChatWindowRow(row);
   expect(row.imageThumbnailUrl).toBe(source);
   expect(row.imageUrl).toBe(original);
+  const refreshed = Object.assign(new ImMsgRow(), { imageUrl: original + "?ak=updated" });
+  view.timeline.chatRenderProtected.value = true;
+  media.restoreCachedChatWindowRow(refreshed);
+  expect(refreshed.imageThumbnailUrl).toBe(source);
+  expect(peekLocalChatImage).toHaveBeenCalledOnce();
 });
 
 it("reclaims cold entries for local Harmony hits while keeping the incoming window pinned", () => {
@@ -962,4 +967,66 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("limits moving-window file fe
   expect(fetch).toHaveBeenCalledOnce();
   expect(rows[1].imageUrl).toBe("/api/f/s3/images/new");
   expect(rows[1].imageThumbnailUrl).toBe("");
+});
+
+it.each(["APP-HARMONY", "APP-ANDROID", "APP-IOS"])("separates warm admission, cold completion and idle tall decode on %s", async platform => {
+  vi.useFakeTimers();
+  try {
+    const ref = <T>(value: T) => ({ value });
+    const main = "/api/f/s3/main.jpg";
+    const tall = "/api/f/s3/tall.jpg";
+    const cached = "/data/nuwax-media/nuwax-cache-v1-1.jpg";
+    const downloaded = "/data/nuwax-media/nuwax-cache-v1-2.jpg";
+    const small = "/data/nuwax-media/nuwax-cache-v1-3.png";
+    const att = Object.assign(new ImMsgAtt(), { url: tall, width: 448, height: 3360 });
+    const row = Object.assign(new ImMsgRow(), { msgId: "row", imageUrl: main, imageAtts: [att] });
+    const paths = new Map([[main + "?w=448", cached]]);
+    let derivative = "";
+    const cacheTallChatImage = vi.fn(async () => { derivative = small; return small; });
+    const invalidate = vi.fn(() => { derivative = ""; });
+    const Media = loadUtsClass("pages/message/components/chat-view-runtime/chat-media.uts", "ChatMedia", {
+      ref, imageWidthVariant, IMAGE_AVATAR_WIDTH, IMAGE_CHAT_WIDTH, ChatAudioPlayback: class {}, chatVideoFullscreen: ref(false),
+      createImWorkSampler: () => () => {}, ChatThumbnailCache, cacheTallChatImage, CHAT_TALL_VARIANT: "chat-tall-v1-1152",
+      invalidateLocalMediaFile: invalidate,
+      peekLocalChatImage: (url: string, _conv: string, variant = "") => variant ? derivative : paths.get(url) ?? "",
+    }, platform);
+    const timeline = { messages: ref([row]), chatScrolling: ref(true), chatRenderProtected: ref(true),
+      chatRowIndices: new Map([["row", 0]]), chatRenderWindow: ref({ start: 0, end: 1 }), historyDiagnostics: {listInstance: "test"} };
+    const media = new Media({session: {convId: ref("conv"), isChatCurrent: () => true, isChatActive: () => true}, timeline});
+    vi.spyOn(media, "scheduleChatMediaRefresh").mockImplementation(() => {});
+    const fetch = vi.spyOn(media, "resolveChatImage").mockImplementation(async (url: string) => {
+      paths.set(url, downloaded);
+      return downloaded;
+    });
+    media.restoreCachedChatWindowRow(row);
+    expect(row.imageThumbnailUrl || row.imageUrl).toBe(cached);
+    expect(att.thumbnailUrl || att.url).toBe(tall);
+    if (platform !== "APP-HARMONY") {
+      expect(media.chatImageCanMount(row.imageUrl, false)).toBe(true);
+      expect(media.chatImageCanMount(att.url, false)).toBe(false);
+    }
+    expect(fetch).not.toHaveBeenCalled();
+    timeline.chatRenderProtected.value = false;
+    media.refreshChatWindowMedia();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fetch).toHaveBeenCalledExactlyOnceWith(tall + "?w=448", 260, true);
+    expect(att.thumbnailUrl || att.url).toBe(downloaded);
+    media.handleAttImageRenderLoaded(row, att, null);
+    await vi.advanceTimersByTimeAsync(500);
+    expect(cacheTallChatImage).not.toHaveBeenCalled();
+    timeline.chatScrolling.value = false;
+    await vi.advanceTimersByTimeAsync(400);
+    expect(cacheTallChatImage).toHaveBeenCalledExactlyOnceWith(tall + "?w=448", "conv", downloaded);
+    expect(att.thumbnailUrl || att.url).toBe(downloaded);
+    media.releaseChatWindowRow(row);
+    media.restoreCachedChatWindowRow(row);
+    expect(att.thumbnailUrl || att.url).toBe(small);
+    media.handleAttImageRenderError(row, att);
+    expect(invalidate).toHaveBeenCalledExactlyOnceWith(tall + "?w=448", "chat-tall-v1-1152");
+    expect(att.thumbnailUrl || att.url).toBe(downloaded);
+    expect(att.imageFailed).toBe(false);
+    expect(fetch).toHaveBeenCalledOnce();
+  } finally {
+    vi.useRealTimers();
+  }
 });

@@ -913,3 +913,45 @@ it("preserves committed media across an interrupted video batch and a failed flu
     expect(h.files.has(tail)).toBe(false);
   } finally { vi.useRealTimers(); }
 });
+
+it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("keeps the first bubble download, bounded copy and preview isolated on %s", async platform => {
+  const h = recoveryHarness(null, {}, () => "session", LocalMediaEntry, platform);
+  const api = h.open();
+  const url = "/api/f/s3/b/tall.jpg?w=448";
+  const download = vi.fn(async () => "/tmp/source");
+  expect(api.peekLocalChatImage(url, "chat", "", true)).toBe("");
+  const source = await api.resolveLocalMediaFile(url, "image", "chat", download);
+  expect(api.peekLocalChatImage(url, "chat", "", true)).toBe(source);
+  const resize = vi.fn((path: string, edge: number, done: (file: string) => void) => {
+    expect([path, edge]).toEqual([source, 1152]);
+    done("/tmp/limited.png");
+  });
+  const compressImage = vi.fn(({ src, compressedWidth, compressedHeight, success }) => {
+    expect([src, compressedWidth, compressedHeight]).toEqual([source, 154, 1152]);
+    success({ tempFilePath: "/tmp/limited.png" });
+  });
+  const cache = loadUtsClass("utils/im/chatTallImage.uts", "cacheTallChatImage", {
+    ...api, CHAT_TALL_VARIANT: "chat-tall-v1-1152",
+    buildImageThumbnail: resize, deleteImageThumbnail: (path: string) => h.files.delete(path),
+    uni: { getFileSystemManager: () => h.fs, compressImage,
+      getImageInfo: ({ success }) => success({ width: 448, height: 3360 }) },
+  }, platform);
+  h.files.set("/tmp/limited.png", 1234);
+  expect(await cache(url, "chat", "/tmp/source")).toBe("");
+  const limited = await cache(url, "chat", source);
+  expect(limited).toMatch(/nuwax-cache-v1-.*\.png$/);
+  expect(h.files.has("/tmp/limited.png")).toBe(false);
+  expect(await cache(url, "chat", source)).toBe(limited);
+  expect(platform === "APP-HARMONY" ? resize : compressImage).toHaveBeenCalledOnce();
+  const next = h.open();
+  next.getLocalMediaSummary();
+  expect(next.peekLocalChatImage(url + "&ak=renewed", "chat", "", true)).toBe(limited);
+  expect(next.peekVerifiedLocalChatImage(url, "chat")).toBe(source);
+  expect(next.peekLocalChatImage(url.replace("448", "1280"), "chat", "", true)).toBe("");
+  expect(await next.resolveLocalMediaFile(url, "image", "chat", download)).toBe(source);
+  expect(download).toHaveBeenCalledOnce();
+  h.files.delete(limited);
+  const missing = h.open();
+  missing.getLocalMediaSummary();
+  expect(missing.peekLocalChatImage(url, "chat", "", true)).toBe(source);
+});

@@ -26,7 +26,7 @@ it("uses dimensions from the selected video, file or first inline attachment", (
   expect(videoBoxStyle(videoAspectRatio(0, Infinity), true)).toEqual({ width: "150px", height: "112.5px" });
 });
 
-function cachedVideo(platform: string, cachedDuration = 12.5) {
+function cachedVideo(platform: string, cachedDuration = 12.5, indexed = false) {
   const row = decode({ msgType: "video", body: { url: "/old.mp4" } }, [], () => "");
   const cached = "unifile://usr/nuwax-media/old.jpg";
   const peek = vi.fn(() => 0);
@@ -37,6 +37,7 @@ function cachedVideo(platform: string, cachedDuration = 12.5) {
   const resolve = vi.fn(async (_url, _type, _conv, _fetch) => cached);
   const ref = (value: unknown) => ({ value });
   const Media = loadVideoMedia({
+    peekLocalVideoCover: () => indexed ? cached : "",
     buildVideoCover: extract, deleteVideoCover: remove, ref, videoAspectRatio, peekLocalVideoAspect: peek, rememberLocalVideoMetadata: remember, peekLocalVideoDuration: () => cachedDuration, uni: { getImageInfo: read }, resolveLocalMediaFile: resolve,
     getImSessionStamp: () => "session", ChatAudioPlayback: class {}, ChatThumbnailCache: class { size() { return 0; } },
     IMAGE_CHAT_WIDTH: 448, IMAGE_AVATAR_WIDTH: 192, chatVideoFullscreen: ref(false), createImWorkSampler: () => () => {},
@@ -192,4 +193,18 @@ it("fills only the missing duration for an existing local cover", async () => {
   await vi.waitFor(() => expect(row.videoDuration).toBe(12.5));
   expect(extract).toHaveBeenCalledExactlyOnceWith(row.videoLocalSource, expect.any(Function), true);
   expect(remember).toHaveBeenCalledWith(row.videoUrl, "g", cached, 1, 12.5);
+});
+
+it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("stops refreshing when an indexed poster is already bound on %s", platform => {
+  const { media, row, cached, peek, extract } = cachedVideo(platform, 12.5, true);
+  media.refreshVideoCovers();
+  expect(row.videoCoverUrl).toBe(cached);
+  media.refreshVideoCovers();
+  expect(media.scheduleChatMediaRefresh).toHaveBeenCalledOnce();
+  peek.mockReturnValue(9 / 16);
+  media.refreshVideoCovers();
+  media.refreshVideoCovers();
+  expect(row.videoAspect).toBe(9 / 16);
+  expect(media.scheduleChatMediaRefresh).toHaveBeenCalledTimes(2);
+  expect(extract).not.toHaveBeenCalled();
 });

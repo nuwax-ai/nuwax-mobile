@@ -10,6 +10,7 @@ import { LocalMediaEntry, LocalMediaIndex, localMediaResourceKey } from "./local
 import { LocalMediaSummary, mediaEntryUses, mediaUseMatches, summarizeLocalMedia } from "./localMediaManagement";
 
 export const LOCAL_MEDIA_CACHE_CLEARED = "local-media-cache-cleared";
+export const CHAT_TALL_VARIANT = "chat-tall-v1-1152";
 let localMediaCacheRevision = 0;
 export function getLocalMediaCacheRevision(): number { return localMediaCacheRevision; }
 
@@ -26,6 +27,8 @@ let activeSlot = "";
 let indexGeneration = 0;
 const occupiedNames = new Set<string>();
 const unavailablePaths = new Set<string>();
+// Negative lookup only. A matching key must still pass all normal ownership and availability checks.
+const tallImageKeys = new Set<string>();
 // New avatar files remain private until their shared index commit succeeds.
 const pendingAvatarPaths = new Set<string>();
 let batchedIndexTimer = 0;
@@ -474,6 +477,7 @@ function loadIndex(): void {
     for (let i = 0; i < index.entries.length; i++) {
       const entry = index.entries[i];
       indexedPaths.add(entry.path);
+      if (entry.key.endsWith("\n" + CHAT_TALL_VARIANT)) tallImageKeys.add(entry.key);
       // A missing or unreadable single file must not disable every other image.
       // Preserve its metadata and both snapshots; an actual lookup will miss and
       // replace the entry without deleting a file that may still be in use.
@@ -599,7 +603,7 @@ function safeExtension(key: string): string {
 
 // Positions identify immutable byte blocks; never accept arbitrary query text as a variant.
 function supportedMediaVariant(variant: string): boolean {
-  return variant.length == 0 || variant == "chat-thumb-v1-448" || (variant == "video-cover-v1" || variant == "video-cover-v2") || /^video-block-v1-(0|[1-9][0-9]{0,15})$/.test(variant);
+  return variant.length == 0 || variant == "chat-thumb-v1-448" || variant == CHAT_TALL_VARIANT || (variant == "video-cover-v1" || variant == "video-cover-v2") || /^video-block-v1-(0|[1-9][0-9]{0,15})$/.test(variant);
 }
 
 /** Forget a failed resource without deleting a file that a mounted view may still use. */
@@ -618,6 +622,7 @@ export function invalidateLocalMediaFile(url: string, variant: string = ""): voi
   if (!indexWritable) { indexAvailable = false; return; }
   const entry = index.find(key);
   if (entry == null) return;
+  if (variant == CHAT_TALL_VARIANT) tallImageKeys.delete(key);
   entry.key = "";
   if (!saveIndex(true)) {
     entry.key = key;
@@ -829,13 +834,22 @@ export function rememberLocalVideoMetadata(url: string, conversation: string, pa
 }
 
 /** Row admission reuses the resource immediately and batches cleanup references. */
-export function peekLocalChatImage(url: string, conversation: string, variant: string = ""): string {
+export function peekLocalChatImage(url: string, conversation: string, variant: string = "", bubble: boolean = false): string {
   if (!indexLoaded || !indexAvailable || !supportedMediaVariant(variant)) return "";
   const resource = localMediaResourceKey(url, getApiBaseUrl());
   if (resource.length == 0) return "";
   const scope = accountScope();
   if (scope.length == 0) return "";
-  const entry = reusableMediaEntry(`${scope}\n${resource}${variant.length > 0 ? "\n" + variant : ""}`, resource);
+  const key = `${scope}\n${resource}`;
+  // Only the message bubble may substitute a smaller derivative. Preview and download stay exact.
+  let entry: LocalMediaEntry | null = null;
+  if (bubble && variant.length == 0 && tallImageKeys.size > 0) {
+    const tall = key + "\n" + CHAT_TALL_VARIANT;
+    if (tallImageKeys.has(tall)) entry = reusableMediaEntry(tall, resource);
+  }
+  if (entry == null || unavailablePaths.has(entry.path)) {
+    entry = reusableMediaEntry(key + (variant.length > 0 ? "\n" + variant : ""), resource);
+  }
   if (entry == null || unavailablePaths.has(entry.path)) return "";
   rememberPeekReference(entry, "image", conversation);
   hits++; scheduleReport();
@@ -937,7 +951,7 @@ export async function resolveLocalMediaFile(url: string, kind: string, conversat
     const size = await fileSize(source);
     if (scope != accountScope() || stamp != getImSessionStamp() || (invalidationVersions.get(key) ?? 0) != version) return "";
     if (size <= 0) return source;
-    const extension = variant == "chat-thumb-v1-448" ? safeExtension(source) : (variant == "video-cover-v1" || variant == "video-cover-v2") ? "jpg" : (variant.startsWith("video-block-v1-") ? "blk" : safeExtension(resource));
+    const extension = (variant == "chat-thumb-v1-448" || variant == CHAT_TALL_VARIANT) ? safeExtension(source) : (variant == "video-cover-v1" || variant == "video-cover-v2") ? "jpg" : (variant.startsWith("video-block-v1-") ? "blk" : safeExtension(resource));
     let name = `${OWNED_PREFIX}${Date.now()}-${serial++}.${extension}`;
     while (occupiedNames.has(name)) name = `${OWNED_PREFIX}${Date.now()}-${serial++}.${extension}`;
     occupiedNames.add(name);
@@ -987,6 +1001,7 @@ export async function resolveLocalMediaFile(url: string, kind: string, conversat
       return source;
     }
     if (scope != accountScope() || stamp != getImSessionStamp() || (invalidationVersions.get(key) ?? 0) != version) return "";
+    if (variant == CHAT_TALL_VARIANT) tallImageKeys.add(key);
     writes++; bytesWritten += size; scheduleReport();
     return path;
   })();

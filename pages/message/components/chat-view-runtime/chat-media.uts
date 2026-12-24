@@ -29,7 +29,8 @@ import { defaultAvatarInitial, defaultAvatarTone } from "@/utils/im/defaultAvata
 // #ifdef APP-ANDROID
 import { hasCompleteVideoBlocks } from "@/utils/im/localMediaCache";
 // #endif
-import { flushVideoBlockIndex, invalidateLocalMediaFile, lookupLocalMediaFile, peekLocalChatImage, peekLocalVideoAspect, peekLocalVideoCover, peekLocalVideoDuration, rememberLocalVideoMetadata } from "@/utils/im/localMediaCache";
+import { cacheTallChatImage } from "@/utils/im/chatTallImage";
+import { CHAT_TALL_VARIANT, flushVideoBlockIndex, invalidateLocalMediaFile, lookupLocalMediaFile, peekLocalChatImage, peekLocalVideoAspect, peekLocalVideoCover, peekLocalVideoDuration, rememberLocalVideoMetadata } from "@/utils/im/localMediaCache";
 import { localMediaResourceKey } from "@/utils/im/localMediaIndex";
 import { getImSessionStamp } from "@/utils/im/imSessionScope";
 import { getApiBaseUrl } from "@/constants/config";
@@ -150,6 +151,57 @@ export class ChatMedia {
    *  微信式「提前取」——行滚进窗口时缓存/封面已就绪。 */
   private readonly CHAT_WINDOW_PREFETCH_ROWS = 12;
 
+  // #ifdef APP
+  // 只保留小批路径，既不持有行对象，也不在滚动或后台时启动缩图。
+  private readonly tallImageQueue = new Map<string, string>();
+  private readonly tallImagePaths = new Map<string, string>();
+  private tallImageTimer = 0;
+  private tallImageBusy = false;
+
+  private scheduleTallImages(): void {
+    if (this.tallImageBusy || this.tallImageTimer != 0 || this.tallImageQueue.size == 0) return;
+    this.tallImageTimer = setTimeout((): void => {
+      this.tallImageTimer = 0;
+      if (!this.view.session.isChatActive() || this.view.timeline.chatRenderProtected.value) return;
+      if (this.view.timeline.chatScrolling.value || this.chatImageWorkers > 0) {
+        this.scheduleTallImages();
+        return;
+      }
+      let source = "";
+      let request = "";
+      this.tallImageQueue.forEach((url: string, path: string): void => {
+        if (source.length == 0) { source = path; request = url; }
+      });
+      if (source.length == 0) return;
+      const generation = this.chatImageGeneration;
+      const conversation = this.view.session.convId.value;
+      const stamp = getImSessionStamp();
+      this.tallImageBusy = true;
+      cacheTallChatImage(request, conversation, source).then((stored: string): void => {
+        if (stored.length == 0 || generation != this.chatImageGeneration || stamp != getImSessionStamp() ||
+            conversation != this.view.session.convId.value || !this.view.session.isChatCurrent()) return;
+        // 下次入窗再换地址，当前已展示的图片不重挂。
+        this.tallImagePaths.set(source, stored);
+      }).catch((_error: any | null): void => {}).finally((): void => {
+        if (generation != this.chatImageGeneration) return;
+        this.tallImageQueue.delete(source);
+        this.tallImageBusy = false;
+        this.scheduleTallImages();
+      });
+    }, 360);
+  }
+
+  private queueTallImage(url: string, thumbnail: string, width: number, height: number): void {
+    if (!(width > 0 && height > 1152 && height > width * 2.5) || this.tallImageQueue.size >= 6) return;
+    const source = thumbnail.length > 0 ? thumbnail : url;
+    if (source.indexOf("/nuwax-media/nuwax-cache-v1-") < 0 || this.tallImagePaths.has(source) || this.tallImageQueue.has(source)) return;
+    const request = imageWidthVariant(this.chatMediaOrigins.get(url) ?? url, IMAGE_CHAT_WIDTH);
+    if (peekLocalChatImage(request, this.view.session.convId.value, CHAT_TALL_VARIANT) == source) return;
+    this.tallImageQueue.set(source, request);
+    this.scheduleTallImages();
+  }
+  // #endif
+
   /** 图片预取（详见 prefetchChatPictures）：单飞背压 + url 尝试去重
    *  （尝试集超上限整体清空，重试代价只是一次缓存查询）。 */
   private chatPicturePrefetchBusy = false;
@@ -167,15 +219,18 @@ export class ChatMedia {
   private readonly pendingAvatarThumbnails = new Map<string, string>();
 
   private chatThumbnailKey(url: string, edge: number, retry: number): string {
-    return retry == 0 ? `${edge}:${url}` : `${edge}:retry-${retry}:${url}`;
+    const resource = localMediaResourceKey(url, getApiBaseUrl());
+    const identity = resource.length > 0 ? resource : url;
+    return retry == 0 ? `${edge}:${identity}` : `${edge}:retry-${retry}:${identity}`;
   }
 
   private restoreHarmonyPicture(url: string, retry: number, next: ImRowWindow | null = null): string {
     const edge = this.CHAT_ATTACHMENT_THUMBNAIL_EDGE;
     const key = this.chatThumbnailKey(url, edge, retry);
     const path = this.chatThumbnails.cachedPath(key);
-    if (path.length > 0 || retry > 0 || !this.view.session.isChatCurrent()) return path;
-    const cached = peekLocalChatImage(imageWidthVariant(url, edge), this.view.session.convId.value);
+    if (path.length > 0) return this.tallImagePaths.get(path) ?? path;
+    if (retry > 0 || !this.view.session.isChatCurrent()) return "";
+    const cached = peekLocalChatImage(imageWidthVariant(url, edge), this.view.session.convId.value, "", true);
     // 索引已命中时也要先回收离屏项。等异步队列腾位置会使快滑中已缓存的图出现空档。
     if (cached.length > 0 && !this.chatThumbnails.canResolve(key, edge, this.CHAT_THUMBNAIL_MAX_ENTRIES, this.CHAT_THUMBNAIL_MAX_BYTES)) {
       this.trimChatThumbnailCache(1, edge * edge * 4, next);
@@ -726,27 +781,22 @@ export class ChatMedia {
   private videoCoverGeneration = 0;
 
   private restoreVideoCover(row: ImMsgRow): boolean {
-    const known = this.videoCovers.get(row.videoUrl);
+    let known = this.videoCovers.get(row.videoUrl);
+    // #ifdef APP
+    // 持久索引命中也只在字段变化时通知。无条件通知会重建窗口并再次进入封面恢复。
     if (known == null) {
-      // 内存缓存 miss 时同步探一次持久索引（只读内存，不读盘不取帧）：再进会话/
-      // 行滚回窗口时封面随行首帧即达，不再先闪深色占位再等异步回填。
-      // #ifdef APP
       const convId = this.view.session.convId.value;
       const cached = peekLocalVideoCover(row.videoUrl, convId);
       if (cached.length > 0) {
-        row.videoCoverUrl = cached;
-        const aspect = peekLocalVideoAspect(row.videoUrl, convId, cached);
-        if (aspect > 0 && row.videoAspect != aspect) {
-          row.videoAspect = aspect;
-          this.videoFrameAspects.set(row.msgId, aspect);
-        }
-        const duration = peekLocalVideoDuration(row.videoUrl, convId, cached);
-        if (duration > 0 && row.videoDuration != duration) row.videoDuration = duration;
-        return true;
+        known = {
+          path: cached,
+          aspect: peekLocalVideoAspect(row.videoUrl, convId, cached),
+          duration: peekLocalVideoDuration(row.videoUrl, convId, cached),
+        } as ChatVideoCover;
       }
-      // #endif
-      return false;
     }
+    // #endif
+    if (known == null) return false;
     let changed = false;
     if (known.path.length > 0 && row.videoCoverUrl != known.path) {
       row.videoCoverUrl = known.path;
@@ -1420,6 +1470,13 @@ export class ChatMedia {
   releaseChatImages(): void {
     this.chatWindowMediaEpoch++;
     this.chatImageGeneration++;
+    // #ifdef APP
+    if (this.tallImageTimer != 0) clearTimeout(this.tallImageTimer);
+    this.tallImageTimer = 0;
+    this.tallImageBusy = false;
+    this.tallImageQueue.clear();
+    this.tallImagePaths.clear();
+    // #endif
     this.chatImageUrls.forEach((url: string) => { releaseDisplayImageUrl(url); });
     this.chatImageUrls.clear();
     this.chatImageRequests.clear();
@@ -1536,13 +1593,15 @@ export class ChatMedia {
   // #ifdef APP-ANDROID || APP-IOS
   private restoreLocalChatImage(row: ImMsgRow, attachment: ImMsgAtt | null): void {
     const url = attachment == null ? row.imageUrl : attachment.url;
-    if (url.length == 0 || this.chatMediaOrigins.has(url) || isRemoteSvgUrl(url)) return;
+    if (url.length == 0 || isRemoteSvgUrl(url)) return;
     if (attachment == null ? row.imageFailed || row.imageRetry > 0 : attachment.imageFailed || attachment.imageRetry > 0) return;
-    const path = peekLocalChatImage(imageWidthVariant(url, IMAGE_CHAT_WIDTH), this.view.session.convId.value);
+    const original = this.chatMediaOrigins.get(url);
+    const path = original != null ? (this.tallImagePaths.get(url) ?? "") :
+      peekLocalChatImage(imageWidthVariant(url, IMAGE_CHAT_WIDTH), this.view.session.convId.value, "", true);
     if (path.length == 0) return;
     if (attachment == null) row.imageLoading = false;
     else attachment.imageLoading = false;
-    this.bindChatImageSource(row, attachment, url, path);
+    this.bindChatImageSource(row, attachment, original ?? url, path);
   }
   // #endif
 
@@ -1570,7 +1629,6 @@ export class ChatMedia {
     // #endif
     // #ifdef APP-HARMONY
     // 滑动时只复用缓存索引里的缩略图。未命中仍等停稳后进限流队列，不取原图。
-    if (this.view.timeline.chatRenderProtected.value) return;
     if (row.imageUrl.length > 0 && !row.imageFailed && row.imageThumbnailUrl.length == 0) {
       const original = this.chatMediaOrigins.get(row.imageUrl) ?? row.imageUrl;
       row.imageThumbnailUrl = this.restoreHarmonyPicture(original, row.imageRetry, next);
@@ -1671,13 +1729,14 @@ export class ChatMedia {
   }
 
   /** Do not let the native image loader race the persistent-cache lookup. */
-  chatImageCanMount(url: string): boolean {
+  chatImageCanMount(url: string, allowNew: boolean = true): boolean {
     // #ifdef APP-ANDROID || APP-IOS
+    if (this.chatMediaOrigins.has(url) && url.indexOf("/nuwax-media/") >= 0) return true;
     if (!isRemoteSvgUrl(url) && localMediaResourceKey(url, getApiBaseUrl()).length > 0) {
-      return this.chatMediaOrigins.has(url);
+      return allowNew && this.chatMediaOrigins.has(url);
     }
     // #endif
-    return true;
+    return allowNew;
   }
 
   private async prepareChatRowImage(row: ImMsgRow, attachment: ImMsgAtt | null, epoch: number, binding: number, userInitiated: boolean): Promise<void> {
@@ -1783,7 +1842,7 @@ export class ChatMedia {
     if (this.view.timeline.chatScrolling.value) this.harmonyAvaHeldIds.add(row.msgId);
     // #endif
     this.resolveChatAvatarUrl(this.avatarRawOfRow(row));
-    if (row.imageUrl.length > 0 && !row.imageFailed && !row.imageLoaded) {
+    if (row.imageUrl.length > 0 && !row.imageFailed && !row.imageLoaded && row.imageThumbnailUrl.length == 0) {
       await this.prepareChatRowImage(row, null, epoch, binding, userInitiated);
     }
     for (let i = 0; i < row.imageAtts.length; i++) {
@@ -1849,6 +1908,9 @@ export class ChatMedia {
       if (this.view.timeline.chatRenderProtected.value) this.resolveChatAvatarUrl(this.avatarRawOfRow(rows[i]));
       if (this.chatImageWorkers < workerLimit) this.resolveRowMedia(rows[i]);
     }
+    // #ifdef APP
+    this.scheduleTallImages();
+    // #endif
     this.preloadChatVideos();
     this.prefetchChatPictures();
   }
@@ -1868,10 +1930,12 @@ export class ChatMedia {
     const end = moving ? range.end : range.start;
     let pending = "";
     let pendingEdge = 0;
+    let targetIndex = -1;
     for (let i = end - 1; i >= from && pending.length == 0; i--) {
       if (i >= rows.length) continue;
       const row = rows[i];
       if (row.revoked || row.local || row.historyReservedHeight > 0) continue;
+      targetIndex = i;
       if (!row.imageFailed && !row.imageLoaded) pending = this.nextPrefetchPictureUrl(row.imageUrl);
       if (pending.length > 0) {
         pendingEdge = 300;
@@ -1887,8 +1951,20 @@ export class ChatMedia {
     this.chatPicturePrefetchBusy = true;
     this.chatPicturePrefetchAttempts.add(pending);
     if (this.chatPicturePrefetchAttempts.size > 512) this.chatPicturePrefetchAttempts.clear();
+    const target = rows[targetIndex];
+    const generation = this.chatImageGeneration;
     this.resolveChatImage(pending, pendingEdge, true)
-      .catch((_e: any | null): string => "")
+      .then((path: string): void => {
+        // 首次下载完成时可能还在滑动。只按当前行的地址重新读索引，禁止直接回写异步结果。
+        if (path.indexOf("/nuwax-media/") < 0 || generation != this.chatImageGeneration ||
+            timeline.chatRenderProtected.value || !this.chatMediaRowInWindow(target) || target.revoked ||
+            target.historyReservedHeight > 0 || !timeline.chatScrolling.value) return;
+        this.restoreCachedChatWindowRow(target);
+        // #ifdef APP-ANDROID
+        this.scheduleChatMediaRefresh(false);
+        // #endif
+      })
+      .catch((_e: any | null): void => {})
       .finally((): void => {
         this.chatPicturePrefetchBusy = false;
         this.prefetchChatPictures();
@@ -2766,6 +2842,36 @@ export class ChatMedia {
 
   private handleChatPictureError(row: ImMsgRow, attachment: ImMsgAtt | null): void {
     if (!this.chatPictureIsCurrent(row, attachment)) return;
+    // #ifdef APP
+    // 缩图文件被系统清理或解码失败时回退到同一份 w 缓存，保留可用的源文件。
+    const url = attachment == null ? row.imageUrl : attachment.url;
+    const originalUrl = this.chatMediaOrigins.get(url) ?? url;
+    const thumb = attachment == null ? row.imageThumbnailUrl : attachment.thumbnailUrl;
+    const shown = thumb.length > 0 ? thumb : url;
+    if (shown.indexOf("/nuwax-media/nuwax-cache-v1-") >= 0) {
+      const request = imageWidthVariant(originalUrl, IMAGE_CHAT_WIDTH);
+      const conv = this.view.session.convId.value;
+      if (peekLocalChatImage(request, conv, CHAT_TALL_VARIANT) == shown) {
+        invalidateLocalMediaFile(request, CHAT_TALL_VARIANT);
+        const fallback = peekLocalChatImage(request, conv);
+        this.tallImagePaths.delete(fallback);
+        // #ifdef APP-HARMONY
+        this.chatThumbnails.forgetPath(shown);
+        // #endif
+        if (fallback.length > 0 && fallback != shown) {
+          // #ifdef APP-HARMONY
+          if (attachment == null) row.imageThumbnailUrl = fallback;
+          else attachment.thumbnailUrl = fallback;
+          // #endif
+          // #ifdef APP-ANDROID || APP-IOS
+          this.bindChatImageSource(row, attachment, originalUrl, fallback);
+          // #endif
+          this.scheduleChatMediaRefresh(false);
+          return;
+        }
+      }
+    }
+    // #endif
     // #ifdef APP-HARMONY
     // The native image uses a local thumbnail, although the row still holds
     // the protected original URL. A thumbnail render error is actionable.
@@ -2821,7 +2927,12 @@ export class ChatMedia {
       msg.imageNaturalWidth = w;
       msg.imageNaturalHeight = h;
     });
-    if (!msg.imageLoaded && !msg.imageFailed && this.chatPictureIsCurrent(msg, null)) this.setChatPictureResult(msg, null, false);
+    if (!msg.imageLoaded && !msg.imageFailed && this.chatPictureIsCurrent(msg, null)) {
+      this.setChatPictureResult(msg, null, false);
+      // #ifdef APP
+      if (!msg.local) this.queueTallImage(msg.imageUrl, msg.imageThumbnailUrl, msg.imageNaturalWidth, msg.imageNaturalHeight);
+      // #endif
+    }
   }
 
   handleImageRenderError(msg: ImMsgRow): void {
@@ -2833,7 +2944,12 @@ export class ChatMedia {
       att.width = w;
       att.height = h;
     });
-    if (!att.loaded && !att.imageFailed && this.chatPictureIsCurrent(msg, att)) this.setChatPictureResult(msg, att, false);
+    if (!att.loaded && !att.imageFailed && this.chatPictureIsCurrent(msg, att)) {
+      this.setChatPictureResult(msg, att, false);
+      // #ifdef APP
+      if (!msg.local) this.queueTallImage(att.url, att.thumbnailUrl, att.width, att.height);
+      // #endif
+    }
   }
 
   /**

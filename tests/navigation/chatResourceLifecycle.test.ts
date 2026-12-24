@@ -600,7 +600,7 @@ it("cancels an in-progress drawer drag when a second finger lands", () => {
   const { gestures, calls } = loadChatGestures();
   const first = finger(300, 400, 1);
   gestures.handleBodyTouchStart({ touches: [first] });
-  gestures.handlePageTouchMove({ touches: [finger(260, 402, 1)] });
+  gestures.handlePageTouchMove({ touches: [finger(260, 402, 1)], preventDefault() {} });
   expect(calls.map((call) => call.name)).toEqual(["beginOpenDrag", "updateOpenDrag"]);
   gestures.handlePageTouchStart({ touches: [finger(260, 402, 1), finger(120, 402, 0)] });
   expect(calls.at(-1)).toEqual({ name: "endOpenDrag", args: [true] });
@@ -614,7 +614,7 @@ it("still follows a single-finger left swipe after a two-finger tap ends", () =>
   gestures.handlePageTouchStart({ touches: [finger(300, 400, 1), finger(200, 400, 0)] });
   gestures.handlePageTouchEnd({ touches: [], changedTouches: [finger(200, 400, 0)] });
   gestures.handleBodyTouchStart({ touches: [finger(300, 400, 1)] });
-  gestures.handlePageTouchMove({ touches: [finger(250, 402, 1)] });
+  gestures.handlePageTouchMove({ touches: [finger(250, 402, 1)], preventDefault() {} });
   gestures.handlePageTouchEnd({ touches: [], changedTouches: [finger(250, 402, 1)] });
   expect(calls.map((call) => call.name)).toEqual(["beginOpenDrag", "updateOpenDrag", "updateOpenDrag", "endOpenDrag"]);
 });
@@ -622,15 +622,31 @@ it("still follows a single-finger left swipe after a two-finger tap ends", () =>
 it("only opens the drawer from a left swipe that starts in the chat body", () => {
   const root = loadChatGestures();
   root.gestures.handlePageTouchStart({ touches: [finger(300, 400, 1)] });
-  root.gestures.handlePageTouchMove({ touches: [finger(250, 402, 1)] });
+  root.gestures.handlePageTouchMove({ touches: [finger(250, 402, 1)], preventDefault() {} });
   root.gestures.handlePageTouchEnd({ touches: [], changedTouches: [finger(250, 402, 1)] });
   expect(root.calls).toEqual([]);
 
   const body = loadChatGestures();
   body.gestures.handleBodyTouchStart({ touches: [finger(300, 400, 1)] });
-  body.gestures.handlePageTouchMove({ touches: [finger(250, 402, 1)] });
+  body.gestures.handlePageTouchMove({ touches: [finger(250, 402, 1)], preventDefault() {} });
   body.gestures.handlePageTouchEnd({ touches: [], changedTouches: [finger(250, 402, 1)] });
   expect(body.calls.map((call) => call.name)).toEqual(["beginOpenDrag", "updateOpenDrag", "updateOpenDrag", "endOpenDrag"]);
+});
+
+it("Android 左滑拉出抽屉跟手期间阻止消息列表滚动，纵向滚动不受影响", () => {
+  const { gestures, calls } = loadChatGestures();
+  const preventDefault = vi.fn();
+  gestures.handleBodyTouchStart({ touches: [finger(300, 400, 1)] });
+  gestures.handlePageTouchMove({ touches: [finger(260, 402, 1)], preventDefault });
+  expect(calls.map((call) => call.name)).toEqual(["beginOpenDrag", "updateOpenDrag"]);
+  expect(preventDefault).toHaveBeenCalledTimes(1);
+
+  const vertical = loadChatGestures();
+  const verticalPrevent = vi.fn();
+  vertical.gestures.handleBodyTouchStart({ touches: [finger(300, 400, 1)] });
+  vertical.gestures.handlePageTouchMove({ touches: [finger(298, 340, 1)], preventDefault: verticalPrevent });
+  expect(verticalPrevent).not.toHaveBeenCalled();
+  expect(vertical.calls).toEqual([]);
 });
 
 it("ignores split multi-touch events from Android where each finger arrives in its own touches array", () => {
@@ -650,7 +666,7 @@ it("ignores split multi-touch events from Android where each finger arrives in i
 it("ignores a duplicate end event after a completed swipe", () => {
   const { gestures, calls } = loadChatGestures();
   gestures.handlePageTouchStart({ touches: [finger(300, 400, 1)] });
-  gestures.handlePageTouchMove({ touches: [finger(250, 402, 1)] });
+  gestures.handlePageTouchMove({ touches: [finger(250, 402, 1)], preventDefault() {} });
   gestures.handlePageTouchEnd({ touches: [], changedTouches: [finger(250, 402, 1)] });
   gestures.handlePageTouchEnd({ touches: [], changedTouches: [finger(45, 402, 0)] });
   expect(calls.some((call) => call.name === "open" || call.name === "close")).toBe(false);

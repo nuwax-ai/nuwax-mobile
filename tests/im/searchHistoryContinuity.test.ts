@@ -40,9 +40,9 @@ it("reads from search hit 100 through 1000 across the gap without skipping or du
   const { timeline, fetch, show, sequences } = scenario();
   timeline.pendingJumpId = "100";
   await timeline.jumpToMsg("100", 100);
-  expect(fetch.mock.calls.map(call => call[1])).toEqual([101, 121]);
+  expect(fetch.mock.calls.map(call => call[1])).toEqual([101, 141]);
   expect(sequences().slice(29, 50)).toEqual(Array.from({length: 21}, (_, i) => 100 + i));
-  for (let seq = 120; seq < 980; seq += 20) {
+  for (let seq = 140; seq < 980; seq += 40) {
     expect(timeline.historyGaps.has(seq)).toBe(true);
     show(seq);
     timeline.historyGaps.prefetchVisible();
@@ -86,7 +86,7 @@ it("stops the rendered list at the gap on slow or failed requests and lets the r
   await Promise.resolve();
   expect(rendered().at(-1)).toBe(100);
   await timeline.historyGaps.load(100);
-  expect(rendered().at(-1)).toBe(120);
+  expect(rendered().at(-1)).toBe(140);
   timeline.scrollToAnchorWithSettle = vi.fn();
   timeline.scrollToBottom();
   expect(timeline.scrollToAnchorWithSettle).toHaveBeenCalledWith("chat-bottom", false);

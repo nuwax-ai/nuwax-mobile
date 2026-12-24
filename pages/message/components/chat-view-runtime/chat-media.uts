@@ -114,6 +114,12 @@ export class ChatMedia {
   private readonly chatImageRetryVersions = new Map<string, number>();
   private chatImageGeneration = 0;
 
+  /** 窗口外上方相邻区图片预取（微信式「提前取」）：单飞背压 + url 尝试去重
+   *  （尝试集超上限整体清空，重试代价只是一次缓存查询）；详见 prefetchChatPictures。 */
+  private chatPicturePrefetchBusy = false;
+  private readonly chatPicturePrefetchAttempts = new Set<string>();
+  private readonly CHAT_PICTURE_PREFETCH_ROWS = 12;
+
   // #ifdef APP-HARMONY
   private readonly chatThumbnails = new ChatThumbnailCache();
   private readonly CHAT_ATTACHMENT_THUMBNAIL_EDGE = IMAGE_CHAT_WIDTH;
@@ -1718,6 +1724,65 @@ export class ChatMedia {
       if (this.chatImageWorkers < workerLimit) this.resolveRowMedia(rows[i]);
     }
     this.preloadChatVideos();
+    this.prefetchChatPictures();
+  }
+
+  /**
+   * 窗口外上方相邻区图片预取（微信式「提前取」，refreshVideoCovers 同款口径）：
+   * 滚动停止后由 refreshChatWindowMedia 尾部带动，把窗口上缘以上
+   * CHAT_PICTURE_PREFETCH_ROWS 行内受保护图片地址先过 resolveChatImage 落进
+   * 本地文件缓存——行滚进窗口时 prepareChatRowImage 的 lookupLocalMediaFile
+   * 直接命中，挂载不再等网络（鸿蒙 additionally 只差本地缩略图派生）。
+   * 翻历史是主场景，只向上预取；远程直链原生挂载即可拉取、SVG 有独立链，均
+   * 不经此队列。不写行字段（行不在窗口，进窗后由正常解析链绑定）；会话代际
+   * 由 resolveChatImage 内部 stamp 校验兜底。完成一张继续下一张直到队列清空。
+   */
+  private prefetchChatPictures(): void {
+    // #ifdef APP
+    if (this.chatPicturePrefetchBusy || !this.view.session.isChatActive()) return;
+    const timeline = this.view.timeline;
+    if (timeline.chatScrolling.value || timeline.chatRenderProtected.value) return;
+    const range = timeline.chatRenderWindow.value;
+    const rows = timeline.messages.value;
+    const from = Math.max(0, range.start - this.CHAT_PICTURE_PREFETCH_ROWS);
+    let pending = "";
+    let pendingEdge = 0;
+    for (let i = range.start - 1; i >= from && pending.length == 0; i--) {
+      if (i >= rows.length) continue;
+      const row = rows[i];
+      if (row.revoked || row.local) continue;
+      pending = this.nextPrefetchPictureUrl(row.imageUrl);
+      if (pending.length > 0) {
+        pendingEdge = 300;
+        break;
+      }
+      for (let a = 0; a < row.imageAtts.length && pending.length == 0; a++) {
+        pending = this.nextPrefetchPictureUrl(row.imageAtts[a].url);
+      }
+      if (pending.length > 0) pendingEdge = 260;
+    }
+    if (pending.length == 0) return;
+    this.chatPicturePrefetchBusy = true;
+    this.chatPicturePrefetchAttempts.add(pending);
+    if (this.chatPicturePrefetchAttempts.size > 512) this.chatPicturePrefetchAttempts.clear();
+    this.resolveChatImage(pending, pendingEdge, true)
+      .catch((_e: any | null): string => "")
+      .finally((): void => {
+        this.chatPicturePrefetchBusy = false;
+        this.prefetchChatPictures();
+      });
+    // #endif
+  }
+
+  /** 预取候选：受保护地址才值得走缓存管道；换挂载同款宽度变体（缓存 key 才对得上）；
+   *  已在本地缓存的直接跳过，不占尝试名额。 */
+  private nextPrefetchPictureUrl(url: string): string {
+    if (url.length == 0 || isRemoteSvgUrl(url)) return "";
+    const requestUrl = imageWidthVariant(url, IMAGE_CHAT_WIDTH);
+    if (this.chatPicturePrefetchAttempts.has(requestUrl)) return "";
+    if (localMediaResourceKey(requestUrl, getApiBaseUrl()).length == 0) return "";
+    if (peekLocalChatImage(requestUrl, this.view.session.convId.value).length > 0) return "";
+    return requestUrl;
   }
 
   /** 相册图片的上传展示名：路径末段无扩展名（Android content 路径末段是纯数字 id）

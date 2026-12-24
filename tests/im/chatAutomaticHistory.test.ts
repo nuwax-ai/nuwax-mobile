@@ -54,7 +54,7 @@ it.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("%s 无手势的触顶和零�
   scroll(35, -95);
   await vi.advanceTimersByTimeAsync(0);
   await t.handleLoadOlder(true);
-  expect(apiImMessages.mock.calls).toEqual([["test", 10, 20]]);
+  expect(apiImMessages.mock.calls).toEqual([["test", 10, 40]]);
   await t.handleLoadOlder(false);
   expect(apiImMessages).toHaveBeenCalledTimes(2);
 });
@@ -104,7 +104,7 @@ it("iOS 真实前插保留交互锁至锚点稳定，下一次翻页失败可立
   apiImMessages.mockResolvedValueOnce({ code: 503 });
   await t.handleLoadOlder();
   expect(t.historyLock.value).toBe(false);
-  expect(apiImMessages).toHaveBeenLastCalledWith("test", 9, 20);
+  expect(apiImMessages).toHaveBeenLastCalledWith("test", 9, 40);
 });
 
 it("iOS 锚点节点不可用时退回普通定位，保留新增消息且不阻挡手势", async () => {

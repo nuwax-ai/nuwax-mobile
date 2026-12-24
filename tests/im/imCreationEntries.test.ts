@@ -49,3 +49,12 @@ it("创建入口映射到 IM 消息组件 bizType，普通入口不带", () => {
   expect(imMessageBizType("inspiration")).toBe("");
   expect(imMessageBizType("")).toBe("");
 });
+
+
+it("通话和 Bot 开关分别控制加号入口，其他助理功能保持原样", () => {
+  const actions = imChatPlusActions(1, false, "CloudAssistant", true, true, false, false, false, true, true, false);
+  expect(actions).not.toContain("call");
+  expect(actions).not.toContain("bot");
+  expect(actions).toContain("task");
+  expect(actions).toContain("library");
+});

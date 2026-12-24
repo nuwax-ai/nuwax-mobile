@@ -3,7 +3,7 @@ import { loadUtsClass } from "./runtimeHarness";
 import { ImQuickCreateRange } from "@/utils/im/imQuickCreate.uts";
 import { findImCreationEntry, imChatPlusActions } from "@/utils/im/imCreationEntries.uts";
 
-function createComposer(group = true) {
+function createComposer(group = true, features: Record<string, boolean> = {}, assistant = false) {
   const Composer = loadUtsClass("pages/message/components/chat-view-runtime/chat-composer.uts", "ChatComposer", {
     ref: (value: unknown) => ({ value }),
     computed: (read: () => unknown) => ({ get value() { return read(); } }),
@@ -11,6 +11,7 @@ function createComposer(group = true) {
     findImCreationEntry,
     imChatPlusActions,
     isWorkCommercialBlockedSync: () => false,
+    isTenantFeatureEnabled: (key: string) => features[key] !== false,
     readDefaultIMAgentId: () => 0,
     readDefaultIMAgentUserId: () => "",
     readCachedTenantConfig: () => null,
@@ -21,12 +22,13 @@ function createComposer(group = true) {
       convType: { value: group ? 2 : 1 },
       isGroupLike: { value: group },
       peerTag: { value: "" },
-      isAgentPeerConversation: () => false,
-      isBotCreationHost: () => false,
+      isAgentPeerConversation: () => assistant,
+      isBotCreationHost: () => assistant,
       isSelfP2p: { value: false },
       isSystemConvLike: { value: false },
     },
     keyboard: { safeBottomPx: { value: 20 } },
+    gestures: { pageTapSwallowed: () => false },
   });
 }
 
@@ -107,4 +109,25 @@ it("恰好八个入口时使用单页，面板高度不含页码圆点", () => {
   expect(composer.plusPanelPages.value[0]).toHaveLength(8);
   expect(composer.plusPanelPageCount.value).toBe(1);
   expect(composer.plusSlotPx.value).toBe(composer.plusPanelGridPx.value + 10 + 20);
+});
+
+
+it("每次展开加号面板重新读取租户开关", () => {
+  const features: Record<string, boolean> = { videoEnabled: false, paEnabled: false };
+  const composer = createComposer(false, features, true);
+  composer.rejectIfMuted = () => false;
+  composer.setPanel = (mode: string) => { composer.panelMode.value = mode; };
+  composer.refreshCreationAssistant = () => {};
+  composer.refreshQuickCreateAssistant = () => {};
+  composer.togglePlusPanel();
+  let actions = composer.plusPanelTiles.value.map((tile: { action: string }) => tile.action);
+  expect(actions).not.toContain("call");
+  expect(actions).not.toContain("bot");
+  composer.togglePlusPanel();
+  features.videoEnabled = true;
+  features.paEnabled = true;
+  composer.togglePlusPanel();
+  actions = composer.plusPanelTiles.value.map((tile: { action: string }) => tile.action);
+  expect(actions).toContain("call");
+  expect(actions).toContain("bot");
 });

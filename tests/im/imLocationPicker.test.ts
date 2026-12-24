@@ -357,6 +357,39 @@ it("小幅拖图复用附近结果且保持新落点置顶，跨出缓存范围�
   }
 });
 
+it("选择搜索结果时补全详细地址，保留结果名称和坐标；切换搜索后忽略迟到的地址", async () => {
+  const { picker, reverse } = setupPicker();
+  picker.input({ detail: { value: "new" } });
+  await vi.advanceTimersByTimeAsync(301);
+  picker.select(0);
+  expect(picker.canSend.value).toBe(false);
+  reverse.resolve(locationPoint(0, 0, "附近其他地点", "四川省成都市高新区吉龙一街645号"));
+  await vi.advanceTimersByTimeAsync(0);
+  expect(picker.results.value[0]).toEqual({ ...sample, address: "四川省成都市高新区吉龙一街645号 成都\n吉龙一街" });
+  expect(picker.canSend.value).toBe(true);
+
+  const next = setupPicker();
+  next.picker.input({ detail: { value: "new" } });
+  await vi.advanceTimersByTimeAsync(301);
+  next.picker.select(0);
+  next.picker.input({ detail: { value: "other" } });
+  next.reverse.resolve(locationPoint(0, 0, "旧地点", "旧地址"));
+  await vi.advanceTimersByTimeAsync(301);
+  expect(next.picker.results.value).toEqual([sample]);
+  expect(next.picker.canSend.value).toBe(false);
+});
+
+it("搜索结果无法逆解析时保留原始地址并允许发送", async () => {
+  const { picker, reverse } = setupPicker();
+  picker.input({ detail: { value: "new" } });
+  await vi.advanceTimersByTimeAsync(301);
+  picker.select(0);
+  reverse.resolve(null);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(picker.results.value).toEqual([sample]);
+  expect(picker.canSend.value).toBe(true);
+});
+
 it("旧搜索、逆解析和首次定位晚到均不能改写新选择，取消不会发送", async () => {
   const { picker, ready, locationCallback, send, back, old, reverse } = setupPicker();
   ready();

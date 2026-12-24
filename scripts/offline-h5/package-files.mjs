@@ -11,14 +11,17 @@ import { createHash } from 'node:crypto';
  */
 export const RESOURCE_LIST_FILE = 'offline-h5-resources.json';
 export const digest = bytes => createHash('sha256').update(bytes).digest('hex');
-export function sourceFingerprint(root) {
+// Vite 在加载配置时临时写入并异步删除此文件，并不是项目源码。
+export const isViteConfigTemporary = relative => /^vite\.config\.mjs\.timestamp-\d+-[0-9a-f]+\.mjs$/.test(relative);
+
+export function sourceSnapshot(root) {
   const entries = [];
   function walk(dir) {
     for (const name of fs.readdirSync(dir).sort()) {
       if (['.git', 'node_modules', 'unpackage', '.hbuilderx', '.diag', '.local-signing', 'local-signing'].includes(name)) continue;
       const file = path.join(dir, name);
       const relative = path.relative(root, file).split(path.sep).join('/');
-      if (relative === 'out' || relative.startsWith('static/app/')) continue;
+      if (relative === 'out' || relative === '.claude' || relative.startsWith('static/app/') || isViteConfigTemporary(relative)) continue;
       const stat = fs.lstatSync(file);
       if (stat.isSymbolicLink()) continue;
       if (stat.isDirectory()) walk(file);
@@ -26,7 +29,24 @@ export function sourceFingerprint(root) {
     }
   }
   walk(root);
-  return digest(JSON.stringify(entries));
+  return { entries, fingerprint: digest(JSON.stringify(entries)) };
+}
+
+export const sourceFingerprint = root => sourceSnapshot(root).fingerprint;
+
+export function assertSourceUnchanged(before, after) {
+  if (before.fingerprint === after.fingerprint) return;
+  const previous = new Map(before.entries);
+  const current = new Map(after.entries);
+  const changes = [];
+  for (const [file, hash] of previous) {
+    if (!current.has(file)) changes.push(`删除: ${file}`);
+    else if (current.get(file) !== hash) changes.push(`修改: ${file}`);
+  }
+  for (const [file] of current) {
+    if (!previous.has(file)) changes.push(`新增: ${file}`);
+  }
+  throw new Error(`源码在编译期间发生变化，请重新构建\n${changes.join('\n')}`);
 }
 /** macOS 会在资源目录留下 .DS_Store。清单可能记下它，云打包又不会打进 APK。 */
 function isDesktopStoreFile(resourcePath) {

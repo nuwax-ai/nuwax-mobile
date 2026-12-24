@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFileSync, spawn } from 'node:child_process';
-import { sourceFingerprint, verifyResourcePackage } from './offline-h5/package-files.mjs';
+import { assertSourceUnchanged, isViteConfigTemporary, sourceSnapshot, verifyResourcePackage } from './offline-h5/package-files.mjs';
 import { nestedCompilerEnv, sanitizeCompileOutput } from './offline-h5/compile-output.mjs';
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 // HX 根：env 优先；否则按「经 HBuilderX 内置 node 运行」推导（plugins/node/node[.exe] 上溯三级，
@@ -42,7 +42,7 @@ const node = hxNode(hxRoot);
 const esbuildBin = process.env.ESBUILD_BIN
   || path.join(hxRoot, 'plugins/uniapp-cli-vite/node_modules/.bin', process.platform === 'win32' ? 'esbuild.cmd' : 'esbuild');
 const webOutput = path.join(root, 'unpackage/offline-h5-web');
-const before = sourceFingerprint(root);
+const before = sourceSnapshot(root);
 const stage = path.join(root, 'unpackage/offline-h5');
 
 // 离线包 pages 子集：容器只从离线包进这几个页面，其余入口一律经 uni.webView 桥交原生处理，
@@ -73,11 +73,11 @@ const OFFLINE_PAGES = {
 // tabBar」的离线清单，表现为白屏或底栏消失。临时工程既隔离 watcher，也天然避免
 // 已安装离线包被递归复制进 Web 产物。
 const buildRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'nuwax-offline-h5-'));
-const excludedTopLevel = new Set(['.git', 'node_modules', 'unpackage', 'dist', 'out', '.diag', '.local-signing', 'local-signing']);
+const excludedTopLevel = new Set(['.git', '.claude', 'node_modules', 'unpackage', 'dist', 'out', '.diag', '.local-signing', 'local-signing']);
 
 function copyProjectInput() {
   for (const name of fs.readdirSync(root)) {
-    if (excludedTopLevel.has(name)) continue;
+    if (excludedTopLevel.has(name) || isViteConfigTemporary(name)) continue;
     const source = path.join(root, name);
     const target = path.join(buildRoot, name);
     fs.cpSync(source, target, {
@@ -129,8 +129,8 @@ try {
     cwd: buildRoot,
     env: nestedCompilerEnv(process.env, { NODE_ENV: 'production', HX_APP_ROOT: hxRoot, UNI_INPUT_DIR: buildRoot, UNI_OUTPUT_DIR: webOutput, UNI_APP_X: 'true', UNI_PLATFORM: 'h5', UNI_UTS_PLATFORM: 'web', RUN_BY_HBUILDERX: '1' }),
   });
-  if (sourceFingerprint(root) !== before) throw new Error('源码在编译期间发生变化，请重新构建');
-  fs.writeFileSync(path.join(root, 'unpackage/offline-h5-source.json'), JSON.stringify({ sourceFingerprint: before }));
+  assertSourceUnchanged(before, sourceSnapshot(root));
+  fs.writeFileSync(path.join(root, 'unpackage/offline-h5-source.json'), JSON.stringify({ sourceFingerprint: before.fingerprint }));
   execFileSync(process.execPath, [path.join(root, 'scripts/offline-h5/derive-uni-app-x.mjs')], { stdio: 'inherit', env: { ...process.env, WEB_DIST: webOutput, ESBUILD_BIN: esbuildBin } });
   verifyResourcePackage(stage);
   // 打包成功后清理中间 Web 产物（仅派生排查时需要，OFFLINE_H5_KEEP_WEB=1 可保留现场）

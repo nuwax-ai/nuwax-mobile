@@ -32,8 +32,8 @@ function push(voteId = id) {
   eventBus.emit(EVENT_TYPE.ImCustomEvent, { eventType: "vote_changed", payload: { voteId } });
 }
 const mounted: ImVoteCardState[] = [];
-function mount() {
-  const card = acquireImVoteCard(id);
+function mount(deferLoad = false) {
+  const card = acquireImVoteCard(id, deferLoad);
   mounted.push(card);
   return card;
 }
@@ -50,6 +50,39 @@ afterEach(() => {
   while (mounted.length) unmount();
   vi.unstubAllGlobals();
   vi.useRealTimers();
+});
+
+it("快速滑过的投票不发请求，停稳时仍在窗口的同一投票只查一次", async () => {
+  const skipped = mount(true);
+  push();
+  unmount();
+  skipped.startDetail();
+  const a = mount(true), b = mount(true);
+  a.cast(1);
+  expect(a.loading.value).toBe(true);
+  expect(mock.request).not.toHaveBeenCalled();
+  mock.request.mockResolvedValueOnce(detail([2]));
+  a.startDetail();
+  b.startDetail();
+  await tick();
+  expect(b.selected.value).toEqual([2]);
+  const returning = mount(true);
+  expect(returning.loading.value).toBe(false);
+  returning.startDetail();
+  expect(mock.request).toHaveBeenCalledTimes(1);
+});
+
+it("静止的副本能唤起等待的首查，跨账号的延迟回调不再查旧详情", async () => {
+  const previous = mount(true);
+  mock.stamp = "new-session";
+  previous.startDetail();
+  expect(mock.request).not.toHaveBeenCalled();
+  const waiting = mount(true);
+  mock.request.mockResolvedValueOnce(detail([1]));
+  mount();
+  await tick();
+  expect(waiting.selected.value).toEqual([1]);
+  expect(mock.request).toHaveBeenCalledTimes(1);
 });
 
 it("投票不存在时显示原因，重试期间共享加载状态并在成功后恢复", async () => {

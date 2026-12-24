@@ -17,8 +17,10 @@ export function loadVideoMedia(scope: Record<string, unknown>, platform: string)
   return loadUtsClass("pages/message/components/chat-view-runtime/chat-media.uts", "ChatMedia", {
     ChatVideoRangeServer: class { close() {} releaseCover() {} },
     beginChatVideoFullscreen: () => { fullscreen = true; },
+    confirmChatVideoFullscreen: (value: boolean) => { fullscreen = value; },
     isChatVideoFullscreen: () => fullscreen,
     setChatVideoFullscreen: (value: boolean) => { fullscreen = value; },
+    confirmAndroidChatVideoControls: () => {},
     prepareAndroidChatVideoInlineLayout: () => {},
     cancelAndroidChatVideoInlineLayout: () => {},
     // restoreVideoCover 内存 miss 时的持久索引探测（同步回填封面），默认无持久态。

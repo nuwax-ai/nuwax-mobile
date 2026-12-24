@@ -468,6 +468,23 @@ describe.each(["APP-ANDROID", "APP-IOS", "APP-HARMONY"])("video cache on %s", (p
   });
 });
 
+it("delays the fullscreen-exit pause one beat so native controls do not flash on the returning frame", async () => {
+  vi.useFakeTimers();
+  try {
+    const s = setup("APP-ANDROID");
+    s.media.handleVideoFullscreenChange(s.row.msgId, { detail: { fullScreen: false } });
+    // 微信式退出停帧保留，但 pause 推迟一拍：立即暂停会让原生控制器以暂停态
+    // 在返回帧上闪现（真机：退出全屏后底部播放控件在封面上闪一下）。
+    expect(s.pause).not.toHaveBeenCalled();
+    expect(s.media.chatVideoFullscreenSettleTimer).not.toBe(0);
+    vi.advanceTimersByTime(250);
+    expect(s.pause).toHaveBeenCalledOnce();
+    expect(s.media.chatVideoFullscreenSettleTimer).toBe(0);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 it("delays cover feedback, keeps metadata on frame failure and discards timed-out frames", async () => {
   vi.useFakeTimers();
   const loading = vi.fn();

@@ -13,7 +13,7 @@ vi.mock("@/servers/personalAgent", () => ({ apiPersonalAgentList: mock.assistant
 vi.mock("@/utils/workCommercial", () => ({ readCachedWorkCommercialEdition: mock.commercial }));
 
 const keys = ["ACCESS_TOKEN", "ACCESS_TOKEN_ORIGIN", "AUTH_SESSION_ID", "profile_setup_pending",
-  "profile_setup_resume_url", "profile_setup_assistant_only", "PERSONAL_ASSISTANT_LIST"];
+  "profile_setup_resume_url", "profile_setup_assistant_only", "PERSONAL_ASSISTANT_LIST", "TENANT_CONFIG_INFO"];
 
 beforeEach(() => {
   vi.resetModules();
@@ -162,4 +162,36 @@ it("助理接口返回异常数据时不误触发创建，等待重试", async (
   expect(f.gate.peekLoginCheckPending()).toBe(true);
   f.page.promptLoginGuide(); await f.flush();
   expect(f.navigateTo).toHaveBeenCalledOnce();
+});
+
+
+it("租户关闭助理时跳过所有引导并清除未完成状态，重新开启后恢复", async () => {
+  signedIn();
+  uni.setStorageSync("TENANT_CONFIG_INFO", JSON.stringify({ paEnabled: false }));
+  mock.userInfo.mockResolvedValue({ code: "0000", data: { nickName: "" } });
+  const f = await setup();
+  f.gate.markLoginCheckPending();
+  f.guide.prefetchLoginGuideStep();
+  f.page.promptLoginGuide(); await f.flush();
+  expect(mock.userInfo).not.toHaveBeenCalled();
+  expect(mock.assistantList).not.toHaveBeenCalled();
+  expect(f.navigateTo).not.toHaveBeenCalled();
+  expect(f.gate.peekLoginCheckPending()).toBe(false);
+  uni.setStorageSync("TENANT_CONFIG_INFO", JSON.stringify({ paEnabled: true }));
+  f.gate.markLoginCheckPending();
+  f.page.promptLoginGuide(); await f.flush();
+  expect(f.navigateTo.mock.calls[0][0].url).toContain("step=1&assistant=1");
+});
+
+it("助理请求进行中关闭开关时不进入引导", async () => {
+  signedIn();
+  let finish!: (value: unknown) => void;
+  mock.assistantList.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+  const f = await setup();
+  f.page.promptLoginGuide(); await f.flush();
+  uni.setStorageSync("TENANT_CONFIG_INFO", JSON.stringify({ paEnabled: false }));
+  finish({ code: "0000", data: [] });
+  await f.flush();
+  expect(f.navigateTo).not.toHaveBeenCalled();
+  expect(f.gate.peekLoginCheckPending()).toBe(false);
 });
